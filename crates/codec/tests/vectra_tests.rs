@@ -1,0 +1,306 @@
+use baselines::corpus::{Regime, generate_column};
+use codec::{
+    AblationFlags, CodecConfig, Preset, SlaObjective, VectraBlock, VectraCodec, WarehouseProfiler,
+};
+
+fn verify_block_roundtrip_and_queries(
+    blk: &VectraBlock,
+    rows: &[&[u8]],
+    seed: Option<&codec::SeedDictionary>,
+) {
+    // 1. Exact wire roundtrip & honest byte accounting
+    let wire = blk.to_bytes();
+    assert_eq!(
+        blk.compressed_bytes(),
+        wire.len(),
+        "compressed_bytes must equal to_bytes().len()"
+    );
+    let Ok(decoded_blk) = VectraBlock::from_bytes(&wire, seed) else {
+        panic!("wire deserialization must succeed");
+    };
+    assert_eq!(decoded_blk.num_rows, rows.len());
+
+    // 2. Sequential decode_all exactness on both original & wire-deserialized blocks
+    let mut out = Vec::new();
+    let mut offs = Vec::new();
+    blk.decode_all(&mut out, &mut offs);
+    assert_eq!(offs.len(), rows.len() + 1);
+    for (i, &expected) in rows.iter().enumerate() {
+        let actual = &out[offs[i] as usize..offs[i + 1] as usize];
+        assert_eq!(actual, expected, "decode_all mismatch at row {i}");
+    }
+
+    let mut out2 = Vec::new();
+    let mut offs2 = Vec::new();
+    decoded_blk.decode_all(&mut out2, &mut offs2);
+    assert_eq!(out, out2, "wire-deserialized decode_all mismatch");
+    assert_eq!(offs, offs2, "wire-deserialized offsets mismatch");
+
+    // 3. O(1) decode_row & byte_len on sampled/all rows
+    let step = (rows.len() / 200).max(1);
+    let mut row_buf = Vec::new();
+    for i in (0..rows.len()).step_by(step) {
+        assert_eq!(
+            decoded_blk.byte_len(i),
+            rows[i].len(),
+            "byte_len mismatch at row {i}"
+        );
+        decoded_blk.decode_row(i, &mut row_buf);
+        assert_eq!(
+            row_buf.as_slice(),
+            rows[i],
+            "decode_row mismatch at row {i}"
+        );
+    }
+
+    if rows.is_empty() {
+        return;
+    }
+
+    // 4. Compressed-domain query verification against ground truth!
+    let mut needles: Vec<Vec<u8>> = vec![
+        Vec::new(),
+        b"a".to_vec(),
+        b"-".to_vec(),
+        b"https://".to_vec(),
+        b"\"status\"".to_vec(),
+        b"zzzz_never_present_999".to_vec(),
+        vec![0u8],
+        vec![0xFFu8],
+    ];
+    // Add adversarial slices from real rows: full rows, prefixes, suffixes, middle slices across boundaries!
+    for &idx in &[0, rows.len() / 3, rows.len() / 2, rows.len() - 1] {
+        let r = rows[idx];
+        needles.push(r.to_vec());
+        if r.len() >= 4 {
+            needles.push(r[..4].to_vec());
+            needles.push(r[r.len() - 4..].to_vec());
+        }
+        if r.len() >= 12 {
+            let mid = r.len() / 2;
+            needles.push(r[mid - 3..mid + 4].to_vec());
+        }
+        if r.len() >= 24 {
+            needles.push(r[..20].to_vec());
+            needles.push(r[6..16].to_vec());
+        }
+    }
+
+    let mut bm = Vec::new();
+    for needle in &needles {
+        // filter_eq
+        decoded_blk.filter_eq(needle, &mut bm);
+        for (i, &r) in rows.iter().enumerate() {
+            let got = ((bm[i >> 6] >> (i & 63)) & 1) != 0;
+            let want = r == needle.as_slice();
+            assert_eq!(
+                got,
+                want,
+                "filter_eq mismatch at row {i} for needle len={}",
+                needle.len()
+            );
+        }
+
+        // filter_starts_with
+        decoded_blk.filter_starts_with(needle, &mut bm);
+        for (i, &r) in rows.iter().enumerate() {
+            let got = ((bm[i >> 6] >> (i & 63)) & 1) != 0;
+            let want = r.starts_with(needle);
+            assert_eq!(got, want, "filter_starts_with mismatch at row {i}");
+        }
+
+        // filter_lt
+        decoded_blk.filter_lt(needle, &mut bm);
+        for (i, &r) in rows.iter().enumerate() {
+            let got = ((bm[i >> 6] >> (i & 63)) & 1) != 0;
+            let want = r < needle.as_slice();
+            assert_eq!(got, want, "filter_lt mismatch at row {i}");
+        }
+
+        // filter_contains
+        decoded_blk.filter_contains(needle, &mut bm);
+        for (i, &r) in rows.iter().enumerate() {
+            let got = ((bm[i >> 6] >> (i & 63)) & 1) != 0;
+            let want = if needle.is_empty() {
+                true
+            } else {
+                r.windows(needle.len()).any(|w| w == needle.as_slice())
+            };
+            assert_eq!(
+                got,
+                want,
+                "filter_contains mismatch at row {i} (row_len={}, needle={:?})",
+                r.len(),
+                String::from_utf8_lossy(needle)
+            );
+        }
+    }
+
+    // 5. Pairwise row_eq, hash_row, cmp_rows, gt
+    for i in (0..rows.len()).step_by((rows.len() / 40).max(1)) {
+        let j = (i * 7 + 3) % rows.len();
+        assert_eq!(
+            decoded_blk.row_eq(i, j),
+            rows[i] == rows[j],
+            "row_eq({i}, {j})"
+        );
+        assert_eq!(
+            decoded_blk.cmp_rows(i, j),
+            rows[i].cmp(rows[j]),
+            "cmp_rows({i}, {j})"
+        );
+        assert_eq!(
+            decoded_blk.gt(i, rows[j]),
+            rows[i] > rows[j],
+            "gt({i}, rows[{j}])"
+        );
+        if rows[i] == rows[j] {
+            assert_eq!(
+                decoded_blk.hash_row(i),
+                decoded_blk.hash_row(j),
+                "hash_row consistency"
+            );
+        }
+    }
+}
+
+#[test]
+fn edge_cases_and_adversarial_inputs() {
+    let codec = VectraCodec::default();
+
+    // 1. Empty block
+    let empty: Vec<&[u8]> = Vec::new();
+    verify_block_roundtrip_and_queries(&codec.encode(&empty), &empty, None);
+
+    // 2. Single empty row & many empty rows
+    let empties: Vec<&[u8]> = vec![b""; 100];
+    verify_block_roundtrip_and_queries(&codec.encode(&empties), &empties, None);
+
+    // 3. 1-byte rows covering all 256 byte values including 0x00 and 0xFF
+    let all_single_bytes: Vec<Vec<u8>> = (0..=255u8).map(|b| vec![b]).collect();
+    let refs: Vec<&[u8]> = all_single_bytes.iter().map(Vec::as_slice).collect();
+    verify_block_roundtrip_and_queries(&codec.encode(&refs), &refs, None);
+
+    // 4. 64 KB single blob + all-0x00 + all-0xFF + UTF-8 emoji/CJK boundaries
+    let blob64k = vec![0xA5u8; 65_536];
+    let zeros = vec![0u8; 4096];
+    let ones = vec![0xFFu8; 4096];
+    let utf8_mix = "🚀🔥🦀日本語テストالعربية🎉".repeat(40).into_bytes();
+    let mut mixed_storage: Vec<Vec<u8>> = vec![
+        Vec::new(),
+        vec![0],
+        vec![0xFF],
+        b"a".to_vec(),
+        blob64k,
+        zeros,
+        ones,
+        utf8_mix,
+    ];
+    // Add 100 deterministic pseudo-random binary strings of lengths 0..=300
+    let mut state = 0xDEAD_BEEF_CAFE_BABEu64;
+    for k in 0..100 {
+        let len = (k * 17) % 301;
+        let mut v = Vec::with_capacity(len);
+        for _ in 0..len {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            v.push((state >> 56) as u8);
+        }
+        mixed_storage.push(v);
+    }
+    let mixed_refs: Vec<&[u8]> = mixed_storage.iter().map(Vec::as_slice).collect();
+    for preset in [
+        Preset::FastestDecode,
+        Preset::BalancedDefault,
+        Preset::HighRatio,
+        Preset::FastestIngest,
+    ] {
+        let c = VectraCodec::with_config(CodecConfig::from_preset(preset));
+        verify_block_roundtrip_and_queries(&c.encode(&mixed_refs), &mixed_refs, None);
+    }
+}
+
+#[test]
+fn all_8_regimes_all_presets_and_queries() {
+    for regime in Regime::ALL {
+        let col = generate_column(regime, 128 * 1024);
+        let rows = col.rows();
+        let slice = &rows[..rows.len().min(1500)];
+
+        for preset in [
+            Preset::FastestDecode,
+            Preset::BalancedDefault,
+            Preset::HighRatio,
+            Preset::FastestIngest,
+        ] {
+            let codec = VectraCodec::with_config(CodecConfig::from_preset(preset));
+            let blk = codec.encode(slice);
+            verify_block_roundtrip_and_queries(&blk, slice, None);
+        }
+    }
+}
+
+#[test]
+fn warehouse_profiler_and_seed_dictionary_roundtrip() {
+    for regime in Regime::ALL {
+        let col = generate_column(regime, 256 * 1024);
+        let rows = col.rows();
+        let sample = &rows[..rows.len().min(1000)];
+        let page = &rows[rows.len() / 2..(rows.len() / 2 + 500).min(rows.len())];
+
+        for obj in [
+            SlaObjective::MaxDecodeSpeed,
+            SlaObjective::Balanced,
+            SlaObjective::MaxCompressionRatio,
+            SlaObjective::MaxEncodeSpeed,
+        ] {
+            let report = WarehouseProfiler::analyze(sample, obj);
+            let codec = VectraCodec::with_config(report.recommended_config);
+            let blk = if let Some(seed) = &report.seed_dictionary {
+                codec.encode_with_seed(page, seed)
+            } else {
+                codec.encode(page)
+            };
+            verify_block_roundtrip_and_queries(&blk, page, report.seed_dictionary.as_ref());
+        }
+    }
+}
+
+#[test]
+fn all_ablations_roundtrip_exact() {
+    let col = generate_column(Regime::UnsortedUrls, 96 * 1024);
+    let rows = col.rows();
+    let slice = &rows[..rows.len().min(800)];
+
+    let variants = [
+        AblationFlags {
+            enable_anchors: false,
+            ..AblationFlags::default()
+        },
+        AblationFlags {
+            enable_radix: false,
+            ..AblationFlags::default()
+        },
+        AblationFlags {
+            enable_ilp4: false,
+            ..AblationFlags::default()
+        },
+        AblationFlags {
+            enable_wide_phrases: false,
+            ..AblationFlags::default()
+        },
+        AblationFlags {
+            enable_compressed_queries: false,
+            ..AblationFlags::default()
+        },
+    ];
+    for abl in variants {
+        let cfg = CodecConfig {
+            ablations: abl,
+            ..CodecConfig::default()
+        };
+        let codec = VectraCodec::with_config(cfg);
+        verify_block_roundtrip_and_queries(&codec.encode(slice), slice, None);
+    }
+}
