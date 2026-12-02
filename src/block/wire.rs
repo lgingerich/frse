@@ -12,7 +12,7 @@ use super::{
     ResidualMode, WIRE_MAGIC,
 };
 use crate::bytes::fnv1a_64;
-use crate::config::{AblationFlags, CodecError};
+use crate::config::CodecError;
 use crate::mini_block::{GroupKind, MiniBlockIds};
 use crate::radix::{Alpha16, Alpha64, RadixExceptions, SkeletonTemplate};
 use crate::sym::{SeedDictionary, SymDict};
@@ -358,7 +358,6 @@ impl FrseBlock {
             }
 
             return Self {
-                ablations: AblationFlags::default(),
                 num_rows,
                 total_raw_bytes: total_acc as usize,
                 sym_dict,
@@ -468,7 +467,6 @@ impl FrseBlock {
         reader.finish()?;
 
         Self {
-            ablations: AblationFlags::default(),
             num_rows,
             total_raw_bytes: acc as usize,
             sym_dict,

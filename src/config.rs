@@ -1,5 +1,4 @@
-//! Configuration knobs, named presets, ablation controls, and error types for
-//! [`FrseCodec`](crate::FrseCodec).
+//! Numerical configuration parameters and error types for [`FrseCodec`](crate::FrseCodec).
 
 use thiserror::Error;
 
@@ -55,94 +54,30 @@ pub enum CodecError {
     },
 }
 
-/// Named presets along the Decode/Encode Speed <-> Compression Ratio frontier.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Preset {
-    /// L1-resident `U8` phrase tables and 3-round training for maximum decode and ingest speed.
-    Fast,
-    /// Zero-config default (`CodecConfig::default()`): dual-width `U8`/`U12` + 4-round training.
-    Balanced,
-    /// Deeper 5-round `U8`/`U12` training and larger dictionary budget for maximum ratio.
-    HighRatio,
-}
-
-/// Optional ablation toggles for isolating individual codec mechanisms (all `true` by default).
+/// Numerical tuning parameters for [`FrseCodec`](crate::FrseCodec).
 ///
-/// `enable_ilp4` and `enable_compressed_queries` act at decode/query time and are not
-/// serialized: they apply to blocks returned by [`FrseCodec`](crate::FrseCodec) encoding,
-/// while blocks from [`FrseBlock::from_bytes`](crate::FrseBlock::from_bytes) always use the
-/// defaults.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AblationFlags {
-    /// Enable 1-hop Anchor Frame (`WholeDict`, `Stride8Prefix`, `PrefixDict`).
-    pub enable_anchors: bool,
-    /// Enable pure-SIMD Algebraic Radix (`SkeletonNibble16`, `Nibble16`, `Radix64`).
-    pub enable_radix: bool,
-    /// Enable 4-quarter disjoint-slice 4-way ILP vector decode (vs 1-way sequential decode).
-    pub enable_ilp4: bool,
-    /// Enable 16-byte SIMD phrases (vs 8-byte cap).
-    pub enable_wide_phrases: bool,
-    /// Enable compressed-domain filters (`CONTAINS` NFA / radix scan, anchor pre-scan).
-    pub enable_compressed_queries: bool,
-}
-
-impl Default for AblationFlags {
-    fn default() -> Self {
-        Self {
-            enable_anchors: true,
-            enable_radix: true,
-            enable_ilp4: true,
-            enable_wide_phrases: true,
-            enable_compressed_queries: true,
-        }
-    }
-}
-
-/// Orthogonal configuration for [`FrseCodec`](crate::FrseCodec).
+/// All parameters are pure numerical constants — every block uses the same codec architecture and
+/// fast paths regardless of configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CodecConfig {
-    /// Allow 12-bit (`SymWidth::U12`, up to 4096 symbols) dictionaries when they beat `U8`.
-    pub allow_u12: bool,
-    /// Number of pair-merge training rounds (`3` = fast, `4` = balanced, `5` = high ratio).
+    /// Maximum symbol dictionary capacity (`256..=4096`, default `4096`).
+    ///
+    /// Values `<= 256` naturally stay in 8-bit (`SymWidth::U8`, `<= 4 KB` L1d-resident) and skip
+    /// 12-bit candidate evaluation; larger values allow `SymWidth::U12` up to this cap when it
+    /// beats `U8` on total wire bytes.
+    pub max_symbols: usize,
+    /// Number of pair-merge training rounds (`1..=5`, default `4`).
+    ///
+    /// Lower values reduce dictionary training time and sample budget at a modest ratio cost;
+    /// higher values train deeper phrases up to 16 bytes.
     pub train_rounds: u8,
-    /// Maximum dictionary byte budget (controls L1d vs L2 cache footprint).
-    pub max_dict_bytes: usize,
-    /// Ablation controls (all enabled in normal operation).
-    pub ablations: AblationFlags,
 }
 
 impl Default for CodecConfig {
-    /// Fixed zero-config default ([`Preset::Balanced`]).
     fn default() -> Self {
-        Preset::Balanced.into()
-    }
-}
-
-impl From<Preset> for CodecConfig {
-    fn from(preset: Preset) -> Self {
-        let (allow_u12, train_rounds, max_dict_bytes) = match preset {
-            Preset::Fast => (false, 3, 16_384),
-            Preset::Balanced => (true, 4, 49_152),
-            Preset::HighRatio => (true, 5, 131_072),
-        };
         Self {
-            allow_u12,
-            train_rounds,
-            max_dict_bytes,
-            ablations: AblationFlags::default(),
-        }
-    }
-}
-
-impl CodecConfig {
-    /// Maximum phrase length in bytes (`16` -> 1-load/1-store `u8x16` L1d `table16`, or `8`
-    /// when wide phrases are ablated).
-    #[must_use]
-    pub const fn max_phrase_len(&self) -> usize {
-        if self.ablations.enable_wide_phrases {
-            16
-        } else {
-            8
+            max_symbols: 4096,
+            train_rounds: 4,
         }
     }
 }

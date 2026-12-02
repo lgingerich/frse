@@ -35,5 +35,5 @@ mod sym;
 mod wire;
 
 pub use block::{AnchorMode, FrseBlock, FrseCodec, ResidualMode};
-pub use config::{AblationFlags, CodecConfig, CodecError, Preset};
+pub use config::{CodecConfig, CodecError};
 pub use sym::{SeedDictionary, SymWidth};

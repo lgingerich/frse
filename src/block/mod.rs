@@ -14,7 +14,7 @@ mod wire;
 
 use std::sync::Arc;
 
-use crate::config::{AblationFlags, CodecConfig, CodecError};
+use crate::config::{CodecConfig, CodecError};
 use crate::mini_block::MiniBlockIds;
 use crate::radix::{Alpha16, Alpha64, RadixExceptions, SkeletonTemplate};
 use crate::sym::{SeedDictionary, SymDict, SymWidth};
@@ -334,9 +334,6 @@ pub(super) enum BlockData {
 /// Every method taking a `row_id` (or `id_a` / `id_b`) panics if it is `>= self.num_rows()`.
 #[derive(Debug, Clone)]
 pub struct FrseBlock {
-    /// Decode/query-time research toggles (`enable_ilp4`, `enable_compressed_queries`). Not
-    /// serialized: blocks from [`FrseBlock::from_bytes`] always use the defaults.
-    pub(super) ablations: AblationFlags,
     pub(super) num_rows: usize,
     pub(super) total_raw_bytes: usize,
     /// Block-level symbol dictionary shared by compressed anchors and/or `ResidualData::Sym`.

@@ -504,7 +504,6 @@ impl FrseBlock {
                         ids,
                         group_out_offsets,
                         self.num_rows,
-                        self.ablations.enable_ilp4,
                         out,
                         &mut row_offsets[..self.num_rows],
                     );
@@ -527,7 +526,6 @@ impl FrseBlock {
                         residuals,
                         self.num_rows,
                         self.total_raw_bytes,
-                        self.ablations.enable_ilp4,
                         out,
                     );
                 });
@@ -767,14 +765,13 @@ fn decode_whole_dict_simd<S: Simd>(
     ids: &MiniBlockIds,
     group_out_offsets: &[u32],
     num_rows: usize,
-    enable_ilp4: bool,
     out: &mut [u8],
     row_offsets: &mut [u32],
 ) {
     let n_groups = ids.group_count();
     let mut grp_bufs = [[0u32; 64]; 4];
 
-    if enable_ilp4 && n_groups >= 8 {
+    if n_groups >= 8 {
         let (g1, g2, g3) = (n_groups / 4, n_groups / 2, (n_groups * 3) / 4);
         let (o1, o2, o3) = (
             group_out_offsets[g1] as usize,
@@ -1063,7 +1060,6 @@ fn decode_framed_simd<S: Simd>(
     residuals: &ResidualData,
     num_rows: usize,
     total_raw_bytes: usize,
-    enable_ilp4: bool,
     out: &mut [u8],
 ) {
     match (prefix, residuals) {
@@ -1081,7 +1077,7 @@ fn decode_framed_simd<S: Simd>(
                 payload,
             },
         ) => {
-            if enable_ilp4 && num_rows >= 16 {
+            if num_rows >= 16 {
                 let (k1, k2, k3) = (num_rows / 4, num_rows / 2, (num_rows * 3) / 4);
                 let (q0, q1, q2, q3) = split_quarters(
                     out,
@@ -1166,7 +1162,7 @@ fn decode_framed_simd<S: Simd>(
                     );
                 }
             };
-            if enable_ilp4 && num_rows >= 32 {
+            if num_rows >= 32 {
                 let qs = make_quarters(
                     out,
                     row_out_offsets,
@@ -1209,7 +1205,7 @@ fn decode_framed_simd<S: Simd>(
                     }
                 }
             };
-            if enable_ilp4 && num_rows >= 32 {
+            if num_rows >= 32 {
                 let qs = make_quarters(
                     out,
                     row_out_offsets,
@@ -1254,7 +1250,7 @@ fn decode_framed_simd<S: Simd>(
                     );
                 }
             };
-            if enable_ilp4 && num_rows >= 32 {
+            if num_rows >= 32 {
                 let qs = make_quarters(
                     out,
                     row_out_offsets,
@@ -1280,7 +1276,7 @@ fn decode_framed_simd<S: Simd>(
                 offsets,
                 payload,
             },
-        ) if enable_ilp4 && num_rows >= 32 => {
+        ) if num_rows >= 32 => {
             if let Some(qs) =
                 make_token_balanced_prefix_quarters(out, row_out_offsets, offsets, num_rows)
             {
@@ -1307,7 +1303,7 @@ fn decode_framed_simd<S: Simd>(
                 payload,
                 exceptions,
             },
-        ) if enable_ilp4 && num_rows >= 32 => {
+        ) if num_rows >= 32 => {
             if let Some(qs) = make_prefix_quarters(out, row_out_offsets, num_rows) {
                 decode_prefix_nibble16_entry(
                     p,
@@ -1334,7 +1330,7 @@ fn decode_framed_simd<S: Simd>(
                 payload,
                 exceptions,
             },
-        ) if enable_ilp4 && num_rows >= 32 => {
+        ) if num_rows >= 32 => {
             if let Some(qs) = make_prefix_quarters(out, row_out_offsets, num_rows) {
                 decode_prefix_skeleton_entry(
                     p,
@@ -1361,7 +1357,7 @@ fn decode_framed_simd<S: Simd>(
                 payload,
                 exceptions,
             },
-        ) if enable_ilp4 && num_rows >= 32 => {
+        ) if num_rows >= 32 => {
             if let Some(qs) = make_prefix_quarters(out, row_out_offsets, num_rows) {
                 decode_prefix_radix64_entry(
                     p,
@@ -1379,7 +1375,7 @@ fn decode_framed_simd<S: Simd>(
         }
 
         // PrefixFrame + Raw -> 4-quarter hoisted cursor + raw suffix copy.
-        (Some(p), ResidualData::Raw { offsets, payload }) if enable_ilp4 && num_rows >= 32 => {
+        (Some(p), ResidualData::Raw { offsets, payload }) if num_rows >= 32 => {
             if let Some(qs) = make_prefix_quarters(out, row_out_offsets, num_rows) {
                 decode_prefix_raw_entry(p, row_lens, row_out_offsets, offsets, payload, qs);
                 return;

@@ -38,13 +38,10 @@ cargo bench --bench frse -- real92 --full
 # Compressed-domain queries (eq, starts_with, lt, contains) vs official C++ FSST-8 & OnPair16
 cargo bench --bench frse -- queries
 
-# Named presets & cross-page SeedDictionary (@ 64 KB pages)
-cargo bench --bench frse -- presets
+# CodecConfig (max_symbols / train_rounds) sweep & cross-page SeedDictionary (@ 64 KB pages)
+cargo bench --bench frse -- configs
 
-# Mechanism ablation study (anchors, radix, 4-quarter ILP, wide phrases, compressed queries)
-cargo bench --bench frse -- ablation
-
-# Run official_synth, queries, presets, and ablation in sequence
+# Run official_synth, queries, and configs in sequence
 cargo bench --bench frse -- all
 ```
 

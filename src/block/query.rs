@@ -906,16 +906,6 @@ impl FrseBlock {
             });
             return;
         }
-        if !self.ablations.enable_compressed_queries {
-            let (mut full, mut offs) = (Vec::new(), Vec::new());
-            self.decode_all(&mut full, &mut offs);
-            for r in 0..self.num_rows {
-                if slice_contains(&full[offs[r] as usize..offs[r + 1] as usize], needle) {
-                    set_bit(out_bitmap, r);
-                }
-            }
-            return;
-        }
 
         let BlockData::Framed {
             prefix,

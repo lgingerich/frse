@@ -1,9 +1,22 @@
 use crate::corpus::{Regime, generate_column};
 use frse::{
-    AnchorMode, CodecConfig, CodecError, FrseBlock, FrseCodec, Preset, ResidualMode, SeedDictionary,
+    AnchorMode, CodecConfig, CodecError, FrseBlock, FrseCodec, ResidualMode, SeedDictionary,
 };
 
-const PRESETS: [Preset; 3] = [Preset::Fast, Preset::Balanced, Preset::HighRatio];
+const CONFIGS: [CodecConfig; 3] = [
+    CodecConfig {
+        max_symbols: 256,
+        train_rounds: 2,
+    },
+    CodecConfig {
+        max_symbols: 1024,
+        train_rounds: 3,
+    },
+    CodecConfig {
+        max_symbols: 4096,
+        train_rounds: 4,
+    },
+];
 
 fn corrupt(detail: &'static str) -> Option<CodecError> {
     Some(CodecError::CorruptBlock { detail })
@@ -23,7 +36,7 @@ fn header_flags(
         | (u8::from(has_exceptions) << 7)
 }
 
-/// Honest wires for every regime under every preset, plus `Radix64`, `PrefixDict`, dirty PFOR
+/// Honest wires for every regime under every config, plus `Radix64`, `PrefixDict`, dirty PFOR
 /// radix blocks, and seeded wires.
 fn sample_wires(rows_per_block: usize) -> Vec<(String, Vec<u8>, Option<SeedDictionary>)> {
     let mut wires = Vec::new();
@@ -31,13 +44,11 @@ fn sample_wires(rows_per_block: usize) -> Vec<(String, Vec<u8>, Option<SeedDicti
         let col = generate_column(regime, 32 * 1024);
         let rows = col.rows();
         let slice = &rows[..rows.len().min(rows_per_block)];
-        for preset in PRESETS {
-            let wire = FrseCodec::with_config(CodecConfig::from(preset))
-                .encode(slice)
-                .to_bytes();
-            wires.push((format!("{regime:?}/{preset:?}"), wire, None));
+        for cfg in CONFIGS {
+            let wire = FrseCodec::with_config(cfg).encode(slice).to_bytes();
+            wires.push((format!("{regime:?}/{cfg:?}"), wire, None));
         }
-        let cfg = CodecConfig::from(Preset::HighRatio);
+        let cfg = CodecConfig::default();
         let seed = SeedDictionary::train(&rows, &cfg);
         let blk = FrseCodec::with_config(cfg).encode_with_seed(slice, &seed);
         if blk.uses_external_seed() {
@@ -217,7 +228,7 @@ fn rejects_missing_and_mismatched_external_seed() {
     let col = generate_column(Regime::JsonLogs, 128 * 1024);
     let rows = col.rows();
     let sample = &rows[..rows.len().min(600)];
-    let cfg = CodecConfig::from(Preset::HighRatio);
+    let cfg = CodecConfig::default();
     let seed = SeedDictionary::train(sample, &cfg);
     let codec = FrseCodec::with_config(cfg);
     let blk = codec.encode_with_seed(sample, &seed);

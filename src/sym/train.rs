@@ -219,19 +219,38 @@ impl SymDict {
     /// pair merging and out-of-sample total wire-byte gating.
     #[must_use]
     pub(crate) fn train(rows: &[&[u8]], config: &CodecConfig) -> (Self, SymEncoder) {
-        let (total_raw, present) = scan_present_bytes(rows);
-        if total_raw == 0 {
+        Self::train_scaled(rows, 0, config)
+    }
+
+    /// Train a zero-escape dictionary on `rows`, scaling symbol capacity and `U8` vs `U12` wire
+    /// amortization to `target_raw_bytes` when `rows` is a subsample of a larger block.
+    #[must_use]
+    pub(crate) fn train_scaled(
+        rows: &[&[u8]],
+        target_raw_bytes: usize,
+        config: &CodecConfig,
+    ) -> (Self, SymEncoder) {
+        let (scanned_raw, present) = scan_present_bytes(rows);
+        if scanned_raw == 0 {
             return (Self::empty(), SymEncoder::empty());
         }
+        let total_raw = target_raw_bytes.max(scanned_raw);
         let distinct_bytes: usize = present.iter().map(|m| m.count_ones() as usize).sum();
         let rounds = usize::from(config.train_rounds.max(1));
-        let (samples, sample_bytes) = collect_training_sample(rows, total_raw, rounds);
+        let (samples, sample_bytes) = collect_training_sample(rows, scanned_raw, rounds);
         let scale = (total_raw as f64) / (sample_bytes.max(1) as f64);
 
-        let max_phrase_len = config.max_phrase_len();
-        let cfg_cap = (config.max_dict_bytes / 12).clamp(256, MAX_SYMS);
+        const MAX_PHRASE_LEN: usize = 16;
+        let max_symbols = config.max_symbols.clamp(256, MAX_SYMS);
+        let allow_u12 = max_symbols > 256;
         let block_cap = (total_raw / 40).clamp(256, MAX_SYMS);
-        let max_dict_entries = cfg_cap.min(block_cap);
+        // When capped at `<= 256` (`U8` only), keep a compact candidate pool during merge rounds
+        // so the top 256 phrases are still well-selected without paying full 4096-symbol training.
+        let max_dict_entries = if allow_u12 {
+            max_symbols.min(block_cap)
+        } else {
+            (distinct_bytes + 512).min(768)
+        };
 
         TRAIN_SCRATCH.with(|cell| {
             let mut sc = cell.borrow_mut();
@@ -254,7 +273,7 @@ impl SymDict {
                     &mut single_code,
                     &present_bytes[..n_present],
                     RoundParams {
-                        max_phrase_len,
+                        max_phrase_len: MAX_PHRASE_LEN,
                         round_cap,
                         is_final_round,
                         total_raw,
@@ -269,6 +288,17 @@ impl SymDict {
             let (active_wide_syms, u12_est_total) =
                 measure_wide_candidate(&mut sc, &samples, &single_code, total_raw, scale);
 
+            if !allow_u12 {
+                let u8_selected = select_top_u8_syms(&sc.sym_slices, &sc.usage, distinct_bytes);
+                return build_final_dict(
+                    &sc.dict_bytes,
+                    &sc.sym_slices,
+                    &sc.usage,
+                    &u8_selected,
+                    SymWidth::U8,
+                );
+            }
+
             let (u8_selected, u8_est_total) =
                 evaluate_u8_candidate(&mut sc, &samples, distinct_bytes, total_raw);
 
@@ -280,7 +310,6 @@ impl SymDict {
                 &u8_selected,
                 u8_est_total,
                 u12_est_total,
-                config.allow_u12,
             )
         })
     }
@@ -313,7 +342,9 @@ fn collect_training_sample<'a>(
     rounds: usize,
 ) -> (Vec<&'a [u8]>, usize) {
     let sample_budget = match rounds {
-        0..=3 => 10 * 1024,
+        0..=1 => 6 * 1024,
+        2 => 10 * 1024,
+        3 => 16 * 1024,
         4 => {
             if total_raw >= 256 * 1024 {
                 32 * 1024
@@ -583,19 +614,18 @@ fn measure_wide_candidate(
     (active_wide_syms, u12_est_total)
 }
 
-fn evaluate_u8_candidate(
-    sc: &mut TrainScratch,
-    samples: &[&[u8]],
+fn select_top_u8_syms(
+    sym_slices: &[(usize, usize)],
+    usage: &[u64],
     distinct_bytes: usize,
-    total_raw: usize,
-) -> (Vec<usize>, usize) {
+) -> Vec<usize> {
     let mut singles = Vec::with_capacity(distinct_bytes);
-    let mut multis: Vec<(u64, usize)> = Vec::with_capacity(sc.sym_slices.len());
-    for (i, &(_, l)) in sc.sym_slices.iter().enumerate() {
+    let mut multis: Vec<(u64, usize)> = Vec::with_capacity(sym_slices.len());
+    for (i, &(_, l)) in sym_slices.iter().enumerate() {
         if l == 1 {
             singles.push(i);
-        } else if sc.usage[i] >= 1 {
-            multis.push((sc.usage[i] * (l as u64 - 1), i));
+        } else if usage[i] >= 1 {
+            multis.push((usage[i] * (l as u64 - 1), i));
         }
     }
     multis.sort_unstable_by_key(|a| Reverse(a.0));
@@ -606,6 +636,16 @@ fn evaluate_u8_candidate(
     for &(_, sym_i) in multis.iter().take(slots) {
         u8_selected.push(sym_i);
     }
+    u8_selected
+}
+
+fn evaluate_u8_candidate(
+    sc: &mut TrainScratch,
+    samples: &[&[u8]],
+    distinct_bytes: usize,
+    total_raw: usize,
+) -> (Vec<usize>, usize) {
+    let u8_selected = select_top_u8_syms(&sc.sym_slices, &sc.usage, distinct_bytes);
 
     sc.next_bytes.clear();
     sc.next_slices.clear();
@@ -646,11 +686,8 @@ fn choose_and_build_dict(
     u8_selected: &[usize],
     u8_est_total: usize,
     u12_est_total: usize,
-    allow_u12: bool,
 ) -> (SymDict, SymEncoder) {
-    let (selected, width) = if !allow_u12 {
-        (u8_selected, SymWidth::U8)
-    } else if active_wide_syms.len() <= 256 {
+    let (selected, width) = if active_wide_syms.len() <= 256 {
         (active_wide_syms, SymWidth::U8)
     } else if (u8_est_total as f64) <= (u12_est_total as f64) * 1.03 {
         (u8_selected, SymWidth::U8)

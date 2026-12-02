@@ -15,7 +15,7 @@ use std::time::Instant;
 
 use crate::corpus::{Regime, generate_column};
 use fearless_simd::{Level, Simd, SimdBase, dispatch, u8x16};
-use frse::{AblationFlags, CodecConfig, FrseBlock, FrseCodec, Preset, SeedDictionary};
+use frse::{CodecConfig, FrseBlock, FrseCodec, SeedDictionary};
 use official_baselines::{OfficialFsst8, OfficialOnPair, flatten_rows};
 
 fn main() {
@@ -31,16 +31,13 @@ fn main() {
         "official_synth" => real92::run_official_synth(),
         "real92" => real92::run_real92(&args[1..]),
         "queries" => run_queries(),
-        "presets" => run_presets(),
-        "ablation" => run_ablation(),
+        "configs" => run_configs(),
         "all" => {
             real92::run_official_synth();
             println!();
             run_queries();
             println!();
-            run_presets();
-            println!();
-            run_ablation();
+            run_configs();
         }
         "-h" | "--help" | "help" => print_usage(),
         other => {
@@ -59,9 +56,8 @@ fn print_usage() {
          real92 [--full] [--csv <path>] [--filter <substr>]\n                                  \
          92 real-world string columns vs official C++ & Parquet baselines\n  \
          queries                         Compressed-domain queries vs official C++ FSST-8 & OnPair16\n  \
-         presets                         Named presets & SeedDictionary @ 64 KB pages\n  \
-         ablation                        Mechanism ablation study (anchors, radix, ILP4, wide phrases, queries)\n  \
-         all                             Run official_synth, queries, presets, and ablation"
+         configs                         CodecConfig (max_symbols / train_rounds) & SeedDictionary @ 64 KB pages\n  \
+         all                             Run official_synth, queries, and configs"
     );
 }
 
@@ -230,9 +226,9 @@ fn run_queries() {
     black_box(cs);
 }
 
-fn run_presets() {
-    println!("=== Presets & SeedDictionary (@ 64 KB pages) ===");
-    println!("| Regime | Profile | Train us | CF@64K (w/ seed amort.) | Enc MB/s | Dec+RB GB/s |");
+fn run_configs() {
+    println!("=== CodecConfig (max_symbols / train_rounds) & SeedDictionary (@ 64 KB pages) ===");
+    println!("| Regime | Config | Train us | CF@64K (w/ seed amort.) | Enc MB/s | Dec+RB GB/s |");
     println!("|---|---|---:|---:|---:|---:|");
 
     let mut out = Vec::with_capacity(2 * 1024 * 1024);
@@ -253,12 +249,23 @@ fn run_presets() {
         let all_rows = col.rows();
         let sample = &all_rows[..all_rows.len().min(2048)];
 
-        for (label, preset) in [
-            ("Preset::Fast", Preset::Fast),
-            ("Preset::Balanced", Preset::Balanced),
-            ("Preset::HighRatio", Preset::HighRatio),
+        for (label, cfg) in [
+            (
+                "256s/2r (U8 fast)",
+                CodecConfig {
+                    max_symbols: 256,
+                    train_rounds: 2,
+                },
+            ),
+            (
+                "1024s/3r",
+                CodecConfig {
+                    max_symbols: 1024,
+                    train_rounds: 3,
+                },
+            ),
+            ("4096s/4r (default)", CodecConfig::default()),
         ] {
-            let cfg = CodecConfig::from(preset);
             let c = FrseCodec::with_config(cfg);
             let t_enc = Instant::now();
             let blks: Vec<_> = blocks_64k.iter().map(|b| c.encode(b)).collect();
@@ -285,153 +292,37 @@ fn run_presets() {
             );
         }
 
-        for (label, preset) in [
-            ("Balanced+Seed", Preset::Balanced),
-            ("HighRatio+Seed", Preset::HighRatio),
-        ] {
-            let cfg = CodecConfig::from(preset);
-            let t_train = Instant::now();
-            let seed = SeedDictionary::train(sample, &cfg);
-            let train_us = t_train.elapsed().as_micros();
-            let c = FrseCodec::with_config(cfg);
-            let t_enc = Instant::now();
-            let blks: Vec<_> = blocks_64k
-                .iter()
-                .map(|b| c.encode_with_seed(b, &seed))
-                .collect();
-            let enc_mbs = (raw_bytes as f64 / 1e6) / t_enc.elapsed().as_secs_f64();
-            let comp: usize = blks.iter().map(FrseBlock::compressed_bytes).sum::<usize>()
-                + seed.compressed_bytes();
-            let cf = raw_bytes as f64 / comp as f64;
-            let mut it = 0usize;
-            let t_rb = Instant::now();
-            while it < 5 || t_rb.elapsed().as_secs_f64() < 0.04 {
-                for b in &blks {
-                    b.decode_all(&mut out, &mut offsets);
-                    cs ^= simd_checksum(&out);
-                }
-                it += 1;
-            }
-            let rb = (raw_bytes as f64 * it as f64) / t_rb.elapsed().as_secs_f64() / 1e9;
-            println!(
-                "| {} | {} | {} | {:.2}x | {:.1} | {:.2} |",
-                regime.name(),
-                label,
-                train_us,
-                cf,
-                enc_mbs,
-                rb
-            );
-        }
-    }
-    black_box(cs);
-}
-
-fn run_ablation() {
-    println!("=== Ablation Study (Disabling Each Core Mechanism One-by-One) ===");
-    println!(
-        "| Variant | LowCard CF/RB | SortedUrl CF/RB | NaturalText CF/RB | Uuids CF/RB | UnsortedUrl `contains` GB/s |"
-    );
-    println!("|---|---|---|---|---|---:|");
-
-    let mut out = Vec::with_capacity(2 * 1024 * 1024);
-    let mut offsets = Vec::with_capacity(262_144);
-    let mut bm = Vec::with_capacity(16_384);
-    let mut cs = 0u64;
-
-    let abl_variants = [
-        ("Full FRSE::default()", AblationFlags::default()),
-        (
-            "- Anchors (no 1-Hop)",
-            AblationFlags {
-                enable_anchors: false,
-                ..AblationFlags::default()
-            },
-        ),
-        (
-            "- Radix (no SIMD Nib/Skel)",
-            AblationFlags {
-                enable_radix: false,
-                ..AblationFlags::default()
-            },
-        ),
-        (
-            "- 4-Quarter ILP",
-            AblationFlags {
-                enable_ilp4: false,
-                ..AblationFlags::default()
-            },
-        ),
-        (
-            "- Wide 16B Phrases (cap 8B)",
-            AblationFlags {
-                enable_wide_phrases: false,
-                ..AblationFlags::default()
-            },
-        ),
-        (
-            "- Compressed Queries",
-            AblationFlags {
-                enable_compressed_queries: false,
-                ..AblationFlags::default()
-            },
-        ),
-    ];
-
-    let c_lc = generate_column(Regime::LowCardEnums, 2 * 1024 * 1024);
-    let c_su = generate_column(Regime::SortedUrls, 2 * 1024 * 1024);
-    let c_nt = generate_column(Regime::NaturalText, 2 * 1024 * 1024);
-    let c_uu = generate_column(Regime::UuidsHashes, 2 * 1024 * 1024);
-    let c_uu_url = generate_column(Regime::UnsortedUrls, 2 * 1024 * 1024);
-    let b_lc = c_lc.slice_blocks(1024 * 1024);
-    let b_su = c_su.slice_blocks(1024 * 1024);
-    let b_nt = c_nt.slice_blocks(1024 * 1024);
-    let b_uu = c_uu.slice_blocks(1024 * 1024);
-    let b_uurl = c_uu_url.slice_blocks(1024 * 1024);
-
-    for (name, abl) in abl_variants {
-        let cfg = CodecConfig {
-            ablations: abl,
-            ..CodecConfig::default()
-        };
+        let cfg = CodecConfig::default();
+        let t_train = Instant::now();
+        let seed = SeedDictionary::train(sample, &cfg);
+        let train_us = t_train.elapsed().as_micros();
         let c = FrseCodec::with_config(cfg);
-
-        let mut eval = |blks: &[Vec<&[u8]>], raw: usize| -> (f64, f64) {
-            let enc: Vec<_> = blks.iter().map(|b| c.encode(b)).collect();
-            let comp: usize = enc.iter().map(FrseBlock::compressed_bytes).sum();
-            let cf = raw as f64 / comp as f64;
-            let mut it = 0usize;
-            let t = Instant::now();
-            while it < 4 || t.elapsed().as_secs_f64() < 0.04 {
-                for b in &enc {
-                    b.decode_all(&mut out, &mut offsets);
-                    cs ^= simd_checksum(&out);
-                }
-                it += 1;
-            }
-            let rb = (raw as f64 * it as f64) / t.elapsed().as_secs_f64() / 1e9;
-            (cf, rb)
-        };
-        let (lc_cf, lc_rb) = eval(&b_lc, c_lc.raw_bytes());
-        let (su_cf, su_rb) = eval(&b_su, c_su.raw_bytes());
-        let (nt_cf, nt_rb) = eval(&b_nt, c_nt.raw_bytes());
-        let (uu_cf, uu_rb) = eval(&b_uu, c_uu.raw_bytes());
-
-        let enc_url: Vec<_> = b_uurl.iter().map(|b| c.encode(b)).collect();
+        let t_enc = Instant::now();
+        let blks: Vec<_> = blocks_64k
+            .iter()
+            .map(|b| c.encode_with_seed(b, &seed))
+            .collect();
+        let enc_mbs = (raw_bytes as f64 / 1e6) / t_enc.elapsed().as_secs_f64();
+        let comp: usize =
+            blks.iter().map(FrseBlock::compressed_bytes).sum::<usize>() + seed.compressed_bytes();
+        let cf = raw_bytes as f64 / comp as f64;
         let mut it = 0usize;
-        let t = Instant::now();
-        while it < 4 || t.elapsed().as_secs_f64() < 0.04 {
-            for b in &enc_url {
-                b.filter_contains(b"/v2/orders/", &mut bm);
-                cs ^= bm[0];
+        let t_rb = Instant::now();
+        while it < 5 || t_rb.elapsed().as_secs_f64() < 0.04 {
+            for b in &blks {
+                b.decode_all(&mut out, &mut offsets);
+                cs ^= simd_checksum(&out);
             }
             it += 1;
         }
-        let q_ct = (c_uu_url.raw_bytes() as f64 * it as f64) / t.elapsed().as_secs_f64() / 1e9;
-
+        let rb = (raw_bytes as f64 * it as f64) / t_rb.elapsed().as_secs_f64() / 1e9;
         println!(
-            "| {} | {:.2}x / {:.2} | {:.2}x / {:.2} | {:.2}x / {:.2} | {:.2}x / {:.2} | {:.1} |",
-            name, lc_cf, lc_rb, su_cf, su_rb, nt_cf, nt_rb, uu_cf, uu_rb, q_ct
+            "| {} | default+Seed | {} | {:.2}x | {:.1} | {:.2} |",
+            regime.name(),
+            train_us,
+            cf,
+            enc_mbs,
+            rb
         );
     }
     black_box(cs);

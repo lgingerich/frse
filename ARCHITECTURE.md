@@ -13,7 +13,7 @@ Every `FrseBlock` is the composition of two orthogonal, block-uniform layers:
 1. **Stage 1 — 1-Hop Anchor Frame (`AnchorMode`, 2 bits):**
    - `WholeDict = 0`: Whole-value dictionary (optionally `Sym`-compressed anchor table) + `O(1)` 64-row RLE/bit-packed `MiniBlockIds`. Residual mode is always `Empty`.
    - `Stride8Prefix = 1`: Local/sorted prefix frame (`anchor_id = row >> 3`, compact `u16` per-row prefix length).
-   - `PrefixDict = 2`: Global/unsorted prefix dictionary mined via exact LCP intervals on a coprime sample (up to 255 prefix-free prefixes; anchor `0 = ""`, exact full-anchor match in `1B/row` with zero sentinel or `prefix_lens` array).
+   - `PrefixDict = 2`: Global/unsorted prefix dictionary mined via exact LCP intervals on a contiguous block sample (up to 255 prefix-free prefixes; anchor `0 = ""`, exact full-anchor match in `1B/row` with zero sentinel or `prefix_lens` array).
    - `Direct = 3`: Identity frame (zero prefix framing overhead).
    Both prefix modes share a single unified `PrefixFrame` (`AnchorTable` + `PrefixIndex::{Stride8, Dict}`), so 4-quarter SIMD decoding, `O(1)` random access, and compressed-domain queries execute over one code path.
 
@@ -39,7 +39,7 @@ tests/integration           ──▶ frse, plus the same bench modules via #[pa
 
 Inside `src/` (all internal modules are crate-private; `lib.rs` re-exports the curated public API):
 - `bytes.rs`: Leaf byte primitives (`coprime_stride`, `lcp_len`, `fnv1a_64`, `find_substring_pos`, `slice_contains`). Zero internal dependencies.
-- `config.rs`: Leaf configuration types (`CodecConfig`, `Preset`, `AblationFlags`, `CodecError`). Depends only on `thiserror`.
+- `config.rs`: Leaf numerical configuration and error types (`CodecConfig`, `CodecError`). Depends only on `thiserror`.
 - `wire.rs`: `WireSink` (`Vec<u8>` + `CountingSink`), checked `WireReader` cursor, and compact `u16`/`u32` array/offset serialization helpers (all bounds checked before allocation). Depends only on `config.rs`.
 - `mini_block.rs`: 64-row `O(1)` `MiniBlockIds` array (`GroupKind::{Constant, Packed}`) with validated canonical wire deserialization. Depends on `config.rs` and `wire.rs`.
 - `radix.rs`: Generic `Alphabet<const N: usize>` (`Alpha16`, `Alpha64`), `SkeletonTemplate`, `RadixExceptions` PFOR patch table, fused `RadixSample` discovery, pure `fearless_simd` micro-codecs (`Nibble16`, `SkeletonNibble16`, `Radix64`), preloaded SIMD register structs, and compressed-domain nibble `contains` filter. Depends on `bytes.rs`, `config.rs`, `wire.rs`, and `fearless_simd`.
@@ -52,9 +52,9 @@ Inside `src/` (all internal modules are crate-private; `lib.rs` re-exports the c
   - `sym/nfa.rs`: Homomorphic compressed-symbol Shift-And `NfaFilter` for exact compressed-domain `CONTAINS` (with 64-row super-block monotonic skipping on `U8`).
 - `block/`: `FrseCodec` & `FrseBlock` orchestration, split cleanly into:
   - `block/mod.rs`: `AnchorMode`, `ResidualMode`, `FrseCodec`, `FrseBlock`, `AnchorTable`, unified `PrefixFrame`, typed `ResidualData`, and `BlockData::{WholeDict, Framed}`.
-  - `block/encode.rs`: Single-pass fused structural sampling, 1-hop anchor frame selection (`WholeDict`, `Stride8Prefix`, `PrefixDict`, `Direct`), exact 4-byte-prefiltered LCP-interval prefix mining, and MDL-gated uniform residual coding with PFOR exception budgeting.
+  - `block/encode.rs`: Contiguous block sampling, sample-based MDL 1-hop anchor frame selection (`WholeDict`, `Stride8Prefix`, `PrefixDict`, `Direct`) with exact pre-filters and holdout split-sample validation, exact 4-byte-prefiltered LCP-interval prefix mining, and MDL-gated uniform residual coding with PFOR exception budgeting.
   - `block/wire.rs`: Single-source-of-truth `FRSE` serialization (`WireSink` + `HeaderFlags`) and hardened, panic-free untrusted deserialization (`O(wire_bytes)` memory even on huge `WholeDict` constant runs).
-  - `block/decode.rs`: Unified 4-quarter ILP `fearless_simd` sequential decoders (`run_4quarter_rows`, `decode_sym_rows_4quarter`, `WholeDict` 4-quarter) with post-SIMD sparse exception patching and strict `O(1)` random access (`decode_row_into_slice`, `decode_row`).
+  - `block/decode.rs`: Unified 4-quarter ILP `fearless_simd` sequential decoders (`run_4quarter_rows`, `decode_sym_rows_4quarter`, `WholeDict` 4-quarter, L1-batched `PrefixFrame + Sym` 4-quarter) with post-SIMD sparse exception patching and strict `O(1)` random access (`decode_row_into_slice`, `decode_row`).
   - `block/query.rs`: Compressed-domain scalar operations (`byte_len`, `eq`, `row_eq`, `hash_row`, `starts_with`, `cmp_bound`, `lt`, `gt`, `cmp_rows`, `contains`) and vectorized bitmap filters (`filter_eq`, `filter_starts_with`, `filter_lt`, `filter_contains`).
 
 ## Core Invariants
