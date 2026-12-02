@@ -2,12 +2,18 @@
 //! (`cwida/fsst`, `Hedi-Chehaidar/optfsst`, `gargiulofrancesco/onpair_cpp`) and Parquet/block
 //! baselines across the 92-dataset real-world corpus and 8 synthetic regimes.
 
+#[allow(dead_code, reason = "shared with tests/integration")]
+mod baselines;
+#[allow(dead_code, reason = "shared with tests/integration")]
+mod corpus;
+#[allow(dead_code, reason = "shared with tests/integration")]
+mod parquet_codecs;
 mod real92;
 
 use std::hint::black_box;
 use std::time::Instant;
 
-use baselines::corpus::{Regime, generate_column};
+use crate::corpus::{Regime, generate_column};
 use codec::{
     AblationFlags, CodecConfig, Preset, SlaObjective, VectraBlock, VectraCodec, WarehouseProfiler,
 };
@@ -15,7 +21,13 @@ use fearless_simd::{Level, Simd, SimdBase, dispatch, u8x16};
 use official_baselines::{OfficialFsst8, OfficialOnPair, flatten_rows};
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    // `cargo bench` always appends `--bench`. Test runners (`cargo test --all-targets`, nextest)
+    // run bench targets without it, expecting a libtest binary: report no tests and exit.
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let Some(bench_flag) = args.iter().position(|a| a == "--bench") else {
+        return;
+    };
+    args.remove(bench_flag);
     let mode = args.first().map_or("official_synth", String::as_str);
     match mode {
         "official_synth" => real92::run_official_synth(),
@@ -43,7 +55,7 @@ fn main() {
 
 fn print_usage() {
     eprintln!(
-        "Usage: benchmarks <mode> [options]\n\n\
+        "Usage: cargo bench --bench vectra -- <mode> [options]\n\n\
          Modes:\n  \
          official_synth                  8 synthetic regimes vs official C++ & Parquet baselines (default)\n  \
          real92 [--full] [--csv <path>] [--filter <substr>]\n                                  \

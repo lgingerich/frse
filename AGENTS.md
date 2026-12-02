@@ -44,8 +44,9 @@ After code changes, run the CI-equivalent checks (prefix with `RUSTC_WRAPPER=""`
 
 ```bash
 cargo fmt --check
-CARGO_BUILD_WARNINGS=deny cargo clippy --all-targets --all-features -- -D warnings
+CARGO_BUILD_WARNINGS=deny cargo clippy --workspace --all-targets --all-features -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
 cargo test --doc
 cargo nextest run --all-targets --all-features --no-tests pass # or: cargo test --all-targets --all-features
+# --all-targets links the vectra bench, which needs .bench_vendor/; without it use --lib --tests
 ```

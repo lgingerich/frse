@@ -8,8 +8,8 @@ use std::hint::black_box;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use baselines::corpus::{Regime, generate_column};
-use baselines::{BaselineBlock, BaselineKind};
+use crate::baselines::{BaselineBlock, BaselineKind};
+use crate::corpus::{Regime, generate_column};
 use codec::{VectraBlock, VectraCodec};
 use official_baselines::{OfficialFsst8, OfficialFsst12, OfficialOnPair, flatten_rows};
 

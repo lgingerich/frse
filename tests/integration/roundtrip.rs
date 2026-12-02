@@ -1,4 +1,4 @@
-use baselines::corpus::{Regime, generate_column};
+use crate::corpus::{Regime, generate_column};
 use codec::{
     AblationFlags, AnchorMode, CodecConfig, Preset, SeedDictionary, SlaObjective, VectraBlock,
     VectraCodec, WarehouseProfiler,

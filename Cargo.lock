@@ -3,24 +3,6 @@
 version = 4
 
 [[package]]
-name = "baselines"
-version = "0.1.0"
-dependencies = [
- "lz4_flex",
- "zstd",
-]
-
-[[package]]
-name = "benchmarks"
-version = "0.1.0"
-dependencies = [
- "baselines",
- "codec",
- "fearless_simd",
- "official_baselines",
-]
-
-[[package]]
 name = "cc"
 version = "1.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -42,9 +24,11 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 name = "codec"
 version = "0.1.0"
 dependencies = [
- "baselines",
  "fearless_simd",
+ "lz4_flex",
+ "official_baselines",
  "thiserror",
+ "zstd",
 ]
 
 [[package]]

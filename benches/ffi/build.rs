@@ -10,15 +10,23 @@ fn main() {
     };
     let vendor = root.join(".bench_vendor");
 
+    // `.bench_vendor/` holds the prebuilt upstream C++ libraries and is not committed. Without it
+    // (e.g. CI) skip the shims: checks and tests still build, and only linking the `vectra`
+    // bench or this crate's own tests fails, with undefined `off_*` symbols.
+    println!("cargo:rerun-if-changed={}", vendor.display());
+    if !vendor.is_dir() {
+        return;
+    }
+
     let optfsst_dir = vendor.join("optfsst");
     let optfsst_build = vendor.join("build_optfsst");
     let onpair_dir = vendor.join("onpair_cpp");
     let onpair_build = vendor.join("build_onpair");
     let boost_inc = onpair_build.join("_deps/boost-src/libs");
 
-    println!("cargo:rerun-if-changed=ffi/shim_fsst8.cpp");
-    println!("cargo:rerun-if-changed=ffi/shim_fsst12.cpp");
-    println!("cargo:rerun-if-changed=ffi/shim_onpair.cpp");
+    println!("cargo:rerun-if-changed=cpp/shim_fsst8.cpp");
+    println!("cargo:rerun-if-changed=cpp/shim_fsst12.cpp");
+    println!("cargo:rerun-if-changed=cpp/shim_onpair.cpp");
 
     // 1. FSST-8 + OptFSST-8 shim (links prebuilt optfsst/libfsst.a)
     cc::Build::new()
@@ -29,7 +37,7 @@ fn main() {
         .flag("-DNDEBUG")
         .flag("-Wno-c++11-narrowing")
         .include(&optfsst_dir)
-        .file("ffi/shim_fsst8.cpp")
+        .file("cpp/shim_fsst8.cpp")
         .compile("off_fsst8_shim");
 
     // 2. FSST-12 + OptFSST-12 shim (directly compiles libfsst12.cpp with renamed symbols)
@@ -42,7 +50,7 @@ fn main() {
         .flag("-Wno-c++11-narrowing")
         .flag("-Wno-parentheses-equality")
         .include(&optfsst_dir)
-        .file("ffi/shim_fsst12.cpp")
+        .file("cpp/shim_fsst12.cpp")
         .compile("off_fsst12_shim");
 
     // 3. OnPair C++ shim (links prebuilt build_onpair/lib/libonpair.a)
@@ -66,7 +74,7 @@ fn main() {
         }
     }
     op_build
-        .file("ffi/shim_onpair.cpp")
+        .file("cpp/shim_onpair.cpp")
         .compile("off_onpair_shim");
 
     println!("cargo:rustc-link-search=native={}", optfsst_build.display());
