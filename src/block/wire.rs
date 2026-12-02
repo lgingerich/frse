@@ -188,10 +188,12 @@ impl FrseBlock {
                 match residuals {
                     ResidualData::Empty => {}
                     ResidualData::Sym {
-                        offsets, payload, ..
+                        dict,
+                        offsets,
+                        payload,
                     } => {
                         write_compact_u32_lens(offsets, out);
-                        let raw_len = offsets[self.num_rows] as usize;
+                        let raw_len = dict.payload_byte_len(offsets[self.num_rows] as usize);
                         out.write_u32_le(raw_len as u32);
                         out.extend_bytes(&payload[..raw_len]);
                     }
@@ -732,8 +734,18 @@ fn read_residuals(
         ResidualMode::Empty => unreachable!(),
     };
 
+    let expected_plen = if mode == ResidualMode::Sym {
+        let Some(dict) = sym_dict else {
+            return Err(CodecError::CorruptBlock {
+                detail: "Sym residual mode present without symbol dictionary",
+            });
+        };
+        dict.checked_payload_byte_len(offsets[num_rows] as usize)?
+    } else {
+        offsets[num_rows] as usize
+    };
     let plen = reader.read_u32_le()? as usize;
-    if offsets[num_rows] as usize != plen {
+    if expected_plen != plen {
         return Err(CodecError::CorruptBlock {
             detail: "residual payload length does not match sum of row payload lengths",
         });
@@ -749,10 +761,7 @@ fn read_residuals(
                     detail: "Sym residual mode present without symbol dictionary",
                 });
             };
-            for r in 0..num_rows {
-                let comp = &raw_payload[offsets[r] as usize..offsets[r + 1] as usize];
-                dict.validate_payload(comp, res_len(r))?;
-            }
+            dict.validate_rows_stream(raw_payload, &offsets, num_rows, res_len)?;
             let mut payload = Vec::with_capacity(plen + 32);
             payload.extend_from_slice(raw_payload);
             payload.resize(plen + 32, 0);

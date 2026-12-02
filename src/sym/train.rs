@@ -275,6 +275,7 @@ impl SymDict {
             choose_and_build_dict(
                 &sc.dict_bytes,
                 &sc.sym_slices,
+                &sc.usage,
                 &active_wide_syms,
                 &u8_selected,
                 u8_est_total,
@@ -555,13 +556,9 @@ fn measure_wide_candidate(
     sc.usage.clear();
     sc.usage.resize(sc.sym_slices.len(), 0);
     let mut total_tokens_wide = 0usize;
-    let mut odd_rows_wide = 0usize;
     for &row in samples {
         sc.tokenize(row, false, single_code);
         total_tokens_wide += sc.tok_buf.len();
-        if (sc.tok_buf.len() & 1) != 0 {
-            odd_rows_wide += 1;
-        }
         for &id in &sc.tok_buf {
             sc.usage[usize::from(id)] += 1;
         }
@@ -581,7 +578,7 @@ fn measure_wide_candidate(
         .iter()
         .map(|&i| 1 + sc.sym_slices[i].1)
         .sum::<usize>();
-    let u12_sample_bytes = (total_tokens_wide * 3 + odd_rows_wide).div_ceil(2);
+    let u12_sample_bytes = (total_tokens_wide * 3).div_ceil(2);
     let u12_est_total = wide_dict_bytes + ((u12_sample_bytes as f64) * scale) as usize;
     (active_wide_syms, u12_est_total)
 }
@@ -640,9 +637,11 @@ fn evaluate_u8_candidate(
     (u8_selected, u8_est_total)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn choose_and_build_dict(
     dict_bytes: &[u8],
     sym_slices: &[(usize, usize)],
+    usage: &[u64],
     active_wide_syms: &[usize],
     u8_selected: &[usize],
     u8_est_total: usize,
@@ -658,22 +657,28 @@ fn choose_and_build_dict(
     } else {
         (active_wide_syms, SymWidth::U12)
     };
-    build_final_dict(dict_bytes, sym_slices, selected, width)
+    build_final_dict(dict_bytes, sym_slices, usage, selected, width)
 }
 
 fn build_final_dict(
     dict_bytes: &[u8],
     sym_slices: &[(usize, usize)],
+    usage: &[u64],
     selected: &[usize],
     width: SymWidth,
 ) -> (SymDict, SymEncoder) {
-    let n_syms = selected.len();
+    // Assign the lowest symbol IDs to the most frequent symbols so hot phrases pack tightly
+    // into the first cache lines of `table16` / `lens_pad` (deterministic tie-break by index).
+    let mut ordered = selected.to_vec();
+    ordered.sort_unstable_by_key(|&idx| (Reverse(usage.get(idx).copied().unwrap_or(0)), idx));
+
+    let n_syms = ordered.len();
     let mut bytes = Vec::with_capacity(n_syms * 10 + 32);
     let mut offsets = Vec::with_capacity(n_syms);
     let mut lens = Vec::with_capacity(n_syms);
     let mut max_len = 0u8;
 
-    for &old_idx in selected {
+    for &old_idx in &ordered {
         let (o, l) = sym_slices[old_idx];
         offsets.push(bytes.len() as u32);
         bytes.extend_from_slice(&dict_bytes[o..o + l]);
@@ -681,7 +686,7 @@ fn build_final_dict(
         max_len = max_len.max(l as u8);
     }
 
-    let (lens_pad, table16, cap_mask) = build_padded_tables(&bytes, &offsets, &lens);
+    let (lens_pad, table16) = build_padded_tables(width, &bytes, &offsets, &lens);
     bytes.resize(bytes.len() + 32, 0);
 
     let dict = SymDict {
@@ -691,7 +696,6 @@ fn build_final_dict(
         lens,
         lens_pad,
         table16,
-        cap_mask,
         n_syms,
         max_len,
     };

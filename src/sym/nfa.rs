@@ -1,13 +1,13 @@
 //! Homomorphic Compressed-Symbol Shift-And NFA (`NfaFilter`) for exact compressed-domain
-//! `CONTAINS(needle)` directly on `U8` and `U12` symbol streams.
+//! `CONTAINS(needle)` directly on `U8` and continuous `U12` symbol streams.
 
-use super::SymDict;
+use super::{MAX_SYMS, SymDict, read_u12_token};
 use crate::bytes::slice_contains;
 
 /// Homomorphic compressed-symbol Shift-And NFA for compressed-domain `CONTAINS(needle)`.
 ///
 /// Packs each symbol's complete Shift-And transition
-/// `(emit, cont_mask, finish_mask, shift, hit_inside)` into one `u64` (power-of-2 padded,
+/// `(emit, cont_mask, finish_mask, shift, hit_inside)` into one `u64` (fixed-width padded,
 /// zero bounds checks):
 /// - For `needle.len() <= 16`: **100% exact** (`is_exact == true`, zero false positives, zero decoding).
 /// - For `needle.len() > 16`: exact filter on the last 16 bytes of `needle`.
@@ -15,7 +15,6 @@ use crate::bytes::slice_contains;
 #[derive(Debug, Clone)]
 pub(crate) struct NfaFilter {
     table: Vec<u64>,
-    cap_mask: usize,
     char_mask: [u32; 256],
     pat_len: usize,
     state_mask: u32,
@@ -56,8 +55,7 @@ impl NfaFilter {
     #[inline(always)]
     #[must_use]
     pub(crate) fn scan_u8_super(&self, comp: &[u8]) -> bool {
-        let Some(tbl): Option<&[u64; 256]> = self.table.get(..256).and_then(|s| s.try_into().ok())
-        else {
+        let Some(tbl) = self.table.first_chunk::<256>() else {
             return true;
         };
         let mut st = 0u32;
@@ -106,8 +104,7 @@ impl NfaFilter {
     #[inline(always)]
     #[must_use]
     pub(crate) fn scan_u8(&self, comp: &[u8], mut st: u32) -> bool {
-        let Some(tbl): Option<&[u64; 256]> = self.table.get(..256).and_then(|s| s.try_into().ok())
-        else {
+        let Some(tbl) = self.table.first_chunk::<256>() else {
             return true;
         };
         let mut hit = 0u32;
@@ -143,25 +140,28 @@ impl NfaFilter {
         hit != 0
     }
 
-    /// 4-way fast-skipping compressed-code `U12` NFA scan.
+    /// 4-way fast-skipping compressed-code continuous `U12` NFA scan over token range `[ts..te)`
+    /// (zero table bounds checks and zero parity branches; supports arbitrary even/odd token
+    /// offsets and 64-row super-block scans).
     #[inline(always)]
     #[must_use]
-    pub(crate) fn scan_u12(&self, comp: &[u8], mut st: u32) -> bool {
-        let mask = self.cap_mask;
-        let tbl = &self.table;
+    pub(crate) fn scan_u12(&self, payload: &[u8], mut ts: usize, te: usize, mut st: u32) -> bool {
+        let Some(tbl) = self.table.first_chunk::<MAX_SYMS>() else {
+            return true;
+        };
         let mut hit = 0u32;
-        let (chunks6, rem6) = comp.as_chunks::<6>();
-        for ch in chunks6 {
-            let b0 = usize::from(ch[0]);
-            let b1 = usize::from(ch[1]);
-            let b2 = usize::from(ch[2]);
-            let b3 = usize::from(ch[3]);
-            let b4 = usize::from(ch[4]);
-            let b5 = usize::from(ch[5]);
-            let e0 = tbl[(b0 | ((b1 & 0x0F) << 8)) & mask];
-            let e1 = tbl[((b1 >> 4) | (b2 << 4)) & mask];
-            let e2 = tbl[(b3 | ((b4 & 0x0F) << 8)) & mask];
-            let e3 = tbl[((b4 >> 4) | (b5 << 4)) & mask];
+        let sh = (ts & 1) * 4;
+        let mut b = (ts * 3) >> 1;
+        while ts + 4 <= te
+            && let Some(chunk) = payload.get(b..).and_then(|s| s.first_chunk::<8>())
+        {
+            let w = u64::from_le_bytes(*chunk) >> sh;
+            let e0 = tbl[(w & 0xFFF) as usize];
+            let e1 = tbl[((w >> 12) & 0xFFF) as usize];
+            let e2 = tbl[((w >> 24) & 0xFFF) as usize];
+            let e3 = tbl[((w >> 36) & 0xFFF) as usize];
+            b += 6;
+            ts += 4;
             if (e0 | e1 | e2 | e3) == 0 {
                 st = 0;
                 continue;
@@ -174,13 +174,14 @@ impl NfaFilter {
                 return true;
             }
         }
-        let (triples, tail) = rem6.as_chunks::<3>();
-        for ch in triples {
-            let b0 = usize::from(ch[0]);
-            let b1 = usize::from(ch[1]);
-            let b2 = usize::from(ch[2]);
-            let e0 = tbl[(b0 | ((b1 & 0x0F) << 8)) & mask];
-            let e1 = tbl[((b1 >> 4) | (b2 << 4)) & mask];
+        while ts + 2 <= te
+            && let Some(chunk) = payload.get(b..).and_then(|s| s.first_chunk::<4>())
+        {
+            let w = u32::from_le_bytes(*chunk) >> sh;
+            let e0 = tbl[(w & 0xFFF) as usize];
+            let e1 = tbl[((w >> 12) & 0xFFF) as usize];
+            b += 3;
+            ts += 2;
             if (e0 | e1) == 0 {
                 st = 0;
                 continue;
@@ -191,13 +192,17 @@ impl NfaFilter {
                 return true;
             }
         }
-        if tail.len() >= 2 {
-            let b0 = usize::from(tail[0]);
-            let b1 = usize::from(tail[1]);
-            let e0 = tbl[(b0 | ((b1 & 0x0F) << 8)) & mask];
-            if e0 != 0 {
-                Self::step(e0, &mut st, &mut hit);
+        while ts < te {
+            let e = tbl[read_u12_token(payload, ts)];
+            if e != 0 {
+                Self::step(e, &mut st, &mut hit);
+                if hit != 0 {
+                    return true;
+                }
+            } else {
+                st = 0;
             }
+            ts += 1;
         }
         hit != 0
     }
@@ -207,8 +212,7 @@ impl SymDict {
     /// Build a homomorphic compressed-symbol Shift-And NFA for compressed-domain `CONTAINS(needle)`.
     #[must_use]
     pub(crate) fn build_nfa_filter(&self, needle: &[u8]) -> NfaFilter {
-        let cap = self.cap_mask + 1;
-        let mut table = vec![0u64; cap];
+        let mut table = vec![0u64; self.table_cap()];
         let pat = &needle[needle.len().saturating_sub(16)..];
         let m = pat.len();
         let is_exact = needle.len() <= 16;
@@ -222,7 +226,6 @@ impl SymDict {
         if m == 0 {
             return NfaFilter {
                 table,
-                cap_mask: self.cap_mask,
                 char_mask,
                 pat_len: 0,
                 state_mask,
@@ -275,7 +278,6 @@ impl SymDict {
 
         NfaFilter {
             table,
-            cap_mask: self.cap_mask,
             char_mask,
             pat_len: m,
             state_mask,

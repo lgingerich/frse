@@ -3,7 +3,7 @@
 //! Uses a single generic greedy encoder parameterized by the 2-byte lookup strategy:
 //! - single-slice encoding uses an L1d open-addressed [`Short2Map`];
 //! - batch uniform row encoding uses a thread-local direct 64K `[u16; 65536]` LUT with sparse
-//!   setup/teardown.
+//!   setup/teardown, emitting a continuous bit-packed token stream for `U12`.
 
 use std::cell::RefCell;
 
@@ -111,19 +111,34 @@ impl SymEncoder {
         src.iter().all(|&b| self.single[usize::from(b)] != u16::MAX)
     }
 
-    /// Encode `src` into `out` (clears `out` first).
+    /// Encode a single contiguous slice `src` into `out` (clears `out` first).
     #[inline]
     pub(crate) fn encode(&self, src: &[u8], out: &mut Vec<u8>) {
         out.clear();
-        self.encode_with(src, &self.short2, out);
+        match self.width {
+            SymWidth::U8 => self.encode_u8_with(src, &self.short2, out),
+            SymWidth::U12 => {
+                let mut pending = u16::MAX;
+                let mut total_tokens = 0u32;
+                self.encode_u12_stream(src, &self.short2, out, &mut pending, &mut total_tokens);
+                if pending != u16::MAX {
+                    push_u12_single(pending, out);
+                }
+            }
+        }
     }
 
     /// Batch-encode all rows of a uniform `Sym` block using the thread-local 1-load direct
     /// `[u16; 65536]` 2-byte LUT (zero heap alloc, sparse setup/teardown).
+    ///
+    /// Records **token offsets** (`num_rows + 1` entries) in `row_token_offsets`:
+    /// - for `SymWidth::U8`, 1 token == 1 byte (`payload.len() == total_tokens`);
+    /// - for `SymWidth::U12`, tokens are packed continuously across row boundaries with zero
+    ///   per-row alignment padding (`payload.len() == (total_tokens * 3).div_ceil(2)`).
     pub(crate) fn encode_rows_uniform(
         &self,
         rows: &[&[u8]],
-        row_payload_offsets: &mut Vec<u32>,
+        row_token_offsets: &mut Vec<u32>,
         payload: &mut Vec<u8>,
     ) {
         ENC_SHORT2.with(|cell| {
@@ -132,11 +147,33 @@ impl SymEncoder {
             for &(k, code) in &self.short2_entries {
                 lut[usize::from(k)] = code;
             }
-            for &src in rows {
-                row_payload_offsets.push(payload.len() as u32);
-                self.encode_with(src, lut as &[u16], payload);
+            match self.width {
+                SymWidth::U8 => {
+                    for &src in rows {
+                        row_token_offsets.push(payload.len() as u32);
+                        self.encode_u8_with(src, lut as &[u16], payload);
+                    }
+                    row_token_offsets.push(payload.len() as u32);
+                }
+                SymWidth::U12 => {
+                    let mut pending = u16::MAX;
+                    let mut total_tokens = 0u32;
+                    for &src in rows {
+                        row_token_offsets.push(total_tokens);
+                        self.encode_u12_stream(
+                            src,
+                            lut as &[u16],
+                            payload,
+                            &mut pending,
+                            &mut total_tokens,
+                        );
+                    }
+                    row_token_offsets.push(total_tokens);
+                    if pending != u16::MAX {
+                        push_u12_single(pending, payload);
+                    }
+                }
             }
-            row_payload_offsets.push(payload.len() as u32);
             for &(k, _) in &self.short2_entries {
                 lut[usize::from(k)] = u16::MAX;
             }
@@ -144,54 +181,82 @@ impl SymEncoder {
     }
 
     #[inline(always)]
-    fn encode_with<L: Short2Lookup + ?Sized>(&self, src: &[u8], short2: &L, out: &mut Vec<u8>) {
+    fn encode_u8_with<L: Short2Lookup + ?Sized>(&self, src: &[u8], short2: &L, out: &mut Vec<u8>) {
         if src.is_empty() {
             return;
         }
         let n = src.len();
         let mut pos = 0usize;
-        match self.width {
-            SymWidth::U8 => {
-                while pos + 8 <= n {
-                    let (len, code) = self.match_fast8(src, pos, short2);
-                    out.push(code as u8);
-                    pos += len;
-                }
-                while pos < n {
-                    let (len, code) = self.match_tail(src, pos, short2);
-                    out.push(code as u8);
-                    pos += len;
-                }
-            }
-            SymWidth::U12 => {
-                let mut pending: u16 = u16::MAX;
-                while pos + 8 <= n {
-                    let (l0, c0) = self.match_fast8(src, pos, short2);
-                    pos += l0;
-                    if pos + 8 <= n {
-                        let (l1, c1) = self.match_fast8(src, pos, short2);
-                        pos += l1;
-                        push_u12_pair(c0, c1, out);
-                    } else {
-                        pending = c0;
-                        break;
-                    }
-                }
-                while pos < n {
-                    let (len, code) = self.match_tail(src, pos, short2);
-                    pos += len;
-                    if pending == u16::MAX {
-                        pending = code;
-                    } else {
-                        push_u12_pair(pending, code, out);
-                        pending = u16::MAX;
-                    }
-                }
-                if pending != u16::MAX {
-                    push_u12_single(pending, out);
-                }
+        while pos + 8 <= n {
+            let (len, code) = self.match_fast8(src, pos, short2);
+            out.push(code as u8);
+            pos += len;
+        }
+        while pos < n {
+            let (len, code) = self.match_tail(src, pos, short2);
+            out.push(code as u8);
+            pos += len;
+        }
+    }
+
+    #[inline(always)]
+    fn encode_u12_stream<L: Short2Lookup + ?Sized>(
+        &self,
+        src: &[u8],
+        short2: &L,
+        out: &mut Vec<u8>,
+        pending: &mut u16,
+        total_tokens: &mut u32,
+    ) {
+        if src.is_empty() {
+            return;
+        }
+        let n = src.len();
+        let mut pos = 0usize;
+        let mut pend = *pending;
+        let mut toks = *total_tokens;
+
+        if pend != u16::MAX {
+            let (len, code) = if pos + 8 <= n {
+                self.match_fast8(src, pos, short2)
+            } else {
+                self.match_tail(src, pos, short2)
+            };
+            pos += len;
+            push_u12_pair(pend, code, out);
+            pend = u16::MAX;
+            toks += 1;
+        }
+
+        while pos + 8 <= n {
+            let (l0, c0) = self.match_fast8(src, pos, short2);
+            pos += l0;
+            if pos + 8 <= n {
+                let (l1, c1) = self.match_fast8(src, pos, short2);
+                pos += l1;
+                push_u12_pair(c0, c1, out);
+                toks += 2;
+            } else {
+                pend = c0;
+                toks += 1;
+                break;
             }
         }
+
+        while pos < n {
+            let (len, code) = self.match_tail(src, pos, short2);
+            pos += len;
+            toks += 1;
+            if pend == u16::MAX {
+                pend = code;
+            } else {
+                push_u12_pair(pend, code, out);
+                pend = u16::MAX;
+            }
+        }
+
+        *pending = pend;
+        *total_tokens = toks;
     }
 
     #[inline(always)]

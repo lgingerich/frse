@@ -625,3 +625,90 @@ fn mutated_wire_bytes_never_panic_on_decode_or_query() {
         }
     }
 }
+
+#[test]
+fn rejects_non_canonical_continuous_u12_stream() {
+    // Build a minimal canonical Direct/Sym/U12 block with 2 symbols ("ab", "cd"), 2 rows:
+    //   row 0 = "ab"   (1 token: [0] at token offset 0)
+    //   row 1 = "cdab" (2 tokens: [1, 0] at odd token offset 1)
+    // Total = 3 tokens -> ceil(3 * 3 / 2) = 5 packed bytes:
+    //   tok 0 = 0x000, tok 1 = 0x001, tok 2 = 0x000 -> [0x00, 0x10, 0x00, 0x00, 0x00].
+    let make_u12_wire = |row_lens: [u8; 2], tok_counts: [u8; 2], payload: &[u8]| {
+        let mut w = b"FRSE".to_vec();
+        w.push(header_flags(
+            AnchorMode::Direct,
+            false,
+            false,
+            ResidualMode::Sym,
+            false,
+        ));
+        w.extend_from_slice(&2u32.to_le_bytes()); // num_rows = 2
+        // Inline U12 SymDict with 2 symbols: sym 0 = "ab", sym 1 = "cd".
+        w.extend_from_slice(&2u16.to_le_bytes()); // n_syms = 2
+        w.push(1); // wtag = U12
+        w.push(2); // max_len = 2
+        w.extend_from_slice(&[2, 2]); // lens
+        w.extend_from_slice(b"abcd"); // phrase bytes
+        // Compact row_lens (width 1): [len0, len1]
+        w.push(1);
+        w.extend_from_slice(&row_lens);
+        // Compact per-row token counts (width 1): [tc0, tc1]
+        w.push(1);
+        w.extend_from_slice(&tok_counts);
+        // Continuous U12 payload length + bytes
+        w.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        w.extend_from_slice(payload);
+        w
+    };
+
+    let good_payload = [0x00u8, 0x10, 0x00, 0x00, 0x00];
+    let ok_wire = make_u12_wire([2, 4], [1, 2], &good_payload);
+    let Ok(blk) = FrseBlock::from_bytes(&ok_wire, None) else {
+        panic!("canonical continuous U12 control wire must parse");
+    };
+    assert_eq!(blk.compressed_bytes(), ok_wire.len());
+    let mut row = Vec::new();
+    blk.decode_row(0, &mut row);
+    assert_eq!(row, b"ab");
+    blk.decode_row(1, &mut row);
+    assert_eq!(row, b"cdab");
+    assert!(blk.eq(1, b"cdab"));
+    assert!(!blk.row_eq(0, 1));
+    let mut bm = Vec::new();
+    blk.filter_contains(b"da", &mut bm);
+    assert_eq!(bm, [0b10]);
+
+    // 1. Non-zero trailing padding nibble after odd total_tokens (= 3).
+    let bad_pad = [0x00u8, 0x10, 0x00, 0x00, 0x10];
+    assert_eq!(
+        FrseBlock::from_bytes(&make_u12_wire([2, 4], [1, 2], &bad_pad), None).err(),
+        corrupt("non-zero padding nibble after trailing U12 symbol code")
+    );
+
+    // 2. Payload byte length mismatch (6 bytes instead of ceil(3*3/2) = 5).
+    let bad_len = [0x00u8, 0x10, 0x00, 0x00, 0x00, 0x00];
+    assert_eq!(
+        FrseBlock::from_bytes(&make_u12_wire([2, 4], [1, 2], &bad_len), None).err(),
+        corrupt("residual payload length does not match sum of row payload lengths")
+    );
+
+    // 3. Out-of-bounds U12 symbol code at odd token index 1 (code = 2 >= n_syms = 2).
+    let oob_odd_tok = [0x00u8, 0x20, 0x00, 0x00, 0x00];
+    assert_eq!(
+        FrseBlock::from_bytes(&make_u12_wire([2, 4], [1, 2], &oob_odd_tok), None).err(),
+        corrupt("U12 symbol code out of dictionary bounds")
+    );
+
+    // 4. Out-of-bounds trailing U12 symbol code at token index 2 (code = 5 >= n_syms = 2).
+    let oob_tail_tok = [0x00u8, 0x10, 0x00, 0x05, 0x00];
+    assert_eq!(
+        FrseBlock::from_bytes(&make_u12_wire([2, 4], [1, 2], &oob_tail_tok), None).err(),
+        corrupt("trailing U12 symbol code out of dictionary bounds")
+    );
+
+    // 5. Row decoded length mismatch (row 1 claims 3 bytes but 2 tokens decode to 4 bytes).
+    assert_eq!(
+        FrseBlock::from_bytes(&make_u12_wire([2, 3], [1, 2], &good_payload), None).err(),
+        corrupt("symbol payload decoded length does not match row length")
+    );
+}

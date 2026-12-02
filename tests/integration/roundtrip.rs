@@ -1,7 +1,7 @@
 use crate::corpus::{Regime, generate_column};
 use frse::{
     AblationFlags, AnchorMode, CodecConfig, FrseBlock, FrseCodec, Preset, ResidualMode,
-    SeedDictionary,
+    SeedDictionary, SymWidth,
 };
 
 pub(crate) fn verify_block_roundtrip_and_queries(
@@ -703,4 +703,86 @@ fn encoding_is_deterministic() {
             }
         }
     }
+}
+
+/// Continuous bit-packed `U12` token streams allow rows to start at either even or odd token
+/// offsets. Verify `Direct/Sym/U12` and `Stride8Prefix/Sym/U12` across duplicate rows at different
+/// token parities, varying token counts (0, 1, 2, 3, 4, 5, >16), and 64-row super-block boundaries
+/// in `filter_contains`.
+#[test]
+fn continuous_u12_odd_and_even_token_parity_roundtrip_and_queries() {
+    // 1. Direct/Sym/U12: generate rich natural text + explicit duplicate rows spaced by odd-length
+    //    rows so identical strings land on both even and odd U12 token offsets.
+    let col = generate_column(Regime::NaturalText, 512 * 1024);
+    let base_rows = col.rows();
+    let mut direct_storage: Vec<Vec<u8>> = Vec::with_capacity(1600);
+    let probe_a = b"The quick brown fox jumps over the lazy dog near the river!".to_vec();
+    let probe_b = b"short".to_vec();
+    let probe_c = b"x".to_vec();
+    let mut dup_a = Vec::new();
+    let mut dup_b = Vec::new();
+    for i in 0..1600 {
+        if i % 64 == 0 || i % 64 == 1 || i % 64 == 63 {
+            dup_a.push(direct_storage.len());
+            direct_storage.push(probe_a.clone());
+        } else if i % 29 == 3 || i % 29 == 4 {
+            dup_b.push(direct_storage.len());
+            direct_storage.push(probe_b.clone());
+        } else if i % 47 == 0 {
+            direct_storage.push(Vec::new());
+        } else if i % 47 == 1 {
+            direct_storage.push(probe_c.clone());
+        } else {
+            direct_storage.push(base_rows[i % base_rows.len()].to_vec());
+        }
+    }
+    let direct_refs: Vec<&[u8]> = direct_storage.iter().map(Vec::as_slice).collect();
+    let blk_direct = FrseCodec::default().encode(&direct_refs);
+    assert_eq!(blk_direct.anchor_mode(), AnchorMode::Direct);
+    assert_eq!(blk_direct.residual_mode(), ResidualMode::Sym);
+    assert_eq!(blk_direct.sym_width(), SymWidth::U12);
+    verify_block_roundtrip_and_queries(&blk_direct, &direct_refs, None);
+
+    // Every duplicate pair across odd/even token offsets must compare equal via `row_eq` and `eq`.
+    for &i in &dup_a {
+        assert!(blk_direct.eq(i, &probe_a));
+        assert!(blk_direct.starts_with(i, b"The quick brown fox"));
+        assert!(blk_direct.contains(i, b"lazy dog"));
+        for &j in &dup_a {
+            assert!(blk_direct.row_eq(i, j), "Direct U12 row_eq({i}, {j})");
+            assert_eq!(blk_direct.hash_row(i), blk_direct.hash_row(j));
+        }
+    }
+    for &i in &dup_b {
+        assert!(blk_direct.eq(i, &probe_b));
+        for &j in &dup_b {
+            assert!(blk_direct.row_eq(i, j), "Direct U12 short row_eq({i}, {j})");
+        }
+    }
+
+    // 2. Stride8Prefix/Sym/U12: sorted URLs with duplicates and varying odd/even suffix lengths.
+    let url_col = generate_column(Regime::SortedUrls, 1024 * 1024);
+    let url_rows = url_col.rows();
+    let mut url_storage: Vec<Vec<u8>> = url_rows[..url_rows.len().min(4000)]
+        .iter()
+        .map(|r| r.to_vec())
+        .collect();
+    // Duplicate several adjacent and non-adjacent rows so identical suffixes land on different
+    // residual token parities inside Stride8Prefix/Sym/U12.
+    let sample0 = url_storage[10].clone();
+    url_storage.insert(11, sample0.clone());
+    url_storage.insert(12, sample0.clone());
+    let sample1 = url_storage[75].clone();
+    url_storage.insert(76, sample1.clone());
+    url_storage.insert(77, sample1.clone());
+    let url_refs: Vec<&[u8]> = url_storage.iter().map(Vec::as_slice).collect();
+    let blk_s8 = FrseCodec::with_config(CodecConfig::from(Preset::HighRatio)).encode(&url_refs);
+    assert_eq!(blk_s8.anchor_mode(), AnchorMode::Stride8Prefix);
+    assert_eq!(blk_s8.residual_mode(), ResidualMode::Sym);
+    assert_eq!(blk_s8.sym_width(), SymWidth::U12);
+    verify_block_roundtrip_and_queries(&blk_s8, &url_refs, None);
+    assert!(blk_s8.row_eq(10, 11));
+    assert!(blk_s8.row_eq(10, 12));
+    assert!(blk_s8.row_eq(75, 76));
+    assert!(blk_s8.row_eq(75, 77));
 }

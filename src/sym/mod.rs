@@ -4,7 +4,7 @@
 //! - [`index`]: Shared lossless 4-way cache-line `Hash3` (+ overflow) + `Short2` phrase matcher.
 //! - [`train`]: Multi-round conflict-aware pair-merge trainer with thread-local zero-alloc workspace.
 //! - [`encode`]: Greedy zero-escape `U8` / `U12` encoder + batch uniform encoder.
-//! - [`decode`]: Power-of-2 padded 16B fixed-stride `fearless_simd` decoders & wire validation.
+//! - [`decode`]: Fixed-size 16B-stride `fearless_simd` decoders & wire validation.
 //! - [`nfa`]: Homomorphic compressed-symbol Shift-And NFA for exact compressed-domain `CONTAINS`.
 
 mod decode;
@@ -16,7 +16,7 @@ mod train;
 use std::cmp::Ordering;
 use std::sync::Arc;
 
-pub(crate) use decode::{unpack_u12_pair, unpack_u12_single};
+pub(crate) use decode::{read_u12_token, unpack_u12_pair};
 pub(crate) use encode::SymEncoder;
 pub(crate) use nfa::NfaFilter;
 
@@ -63,7 +63,8 @@ pub(crate) enum Verdict {
     Undecided = 2,
 }
 
-/// Zero-escape phrase dictionary with power-of-2 padded 16B fixed-stride L1d decode table.
+/// Zero-escape phrase dictionary with fixed-size 16B-stride L1d decode tables (`256` for `U8`,
+/// `4096` for `U12`) enabling zero-bounds-check safe-Rust indexing.
 #[derive(Debug, Clone)]
 pub(crate) struct SymDict {
     pub(crate) width: SymWidth,
@@ -73,12 +74,10 @@ pub(crate) struct SymDict {
     pub(crate) offsets: Vec<u32>,
     /// Exact phrase lengths (`0..n_syms`, each in `1..=16`).
     pub(crate) lens: Vec<u8>,
-    /// Power-of-2 padded lengths (`256 | 512 | 1024 | 2048 | 4096`) for zero-bounds-check indexing.
+    /// Fixed-width padded lengths (`256` for `U8`, `4096` for `U12`) for zero-bounds-check lookup.
     pub(crate) lens_pad: Vec<u8>,
-    /// Power-of-2 padded 16B fixed-stride phrase entries (`u8x16` load/store).
+    /// Fixed-width padded 16B-stride phrase entries (`256` for `U8`, `4096` for `U12`).
     pub(crate) table16: Vec<[u8; 16]>,
-    /// Power-of-2 capacity mask (`255`, `511`, `1023`, `2047`, or `4095`).
-    pub(crate) cap_mask: usize,
     /// Number of active symbols (`<= 256` for `U8`, `<= 4096` for `U12`).
     pub(crate) n_syms: usize,
     /// Maximum phrase length present in this dictionary (`0` if empty, else `1..=16`).
@@ -174,21 +173,15 @@ impl SeedDictionary {
 }
 
 pub(super) fn build_padded_tables(
+    width: SymWidth,
     bytes: &[u8],
     offsets: &[u32],
     lens: &[u8],
-) -> (Vec<u8>, Vec<[u8; 16]>, usize) {
+) -> (Vec<u8>, Vec<[u8; 16]>) {
     let n_syms = lens.len();
-    let cap = if n_syms <= 256 {
-        256
-    } else if n_syms <= 512 {
-        512
-    } else if n_syms <= 1024 {
-        1024
-    } else if n_syms <= 2048 {
-        2048
-    } else {
-        MAX_SYMS
+    let cap = match width {
+        SymWidth::U8 => 256,
+        SymWidth::U12 => MAX_SYMS,
     };
     let mut lens_pad = vec![0u8; cap];
     lens_pad[..n_syms].copy_from_slice(lens);
@@ -198,7 +191,7 @@ pub(super) fn build_padded_tables(
         let l = usize::from(lens[i]);
         table16[i][..l].copy_from_slice(&bytes[off..off + l]);
     }
-    (lens_pad, table16, cap - 1)
+    (lens_pad, table16)
 }
 
 impl SymDict {
@@ -212,9 +205,49 @@ impl SymDict {
             lens: Vec::new(),
             lens_pad: vec![0u8; 256],
             table16: vec![[0u8; 16]; 256],
-            cap_mask: 255,
             n_syms: 0,
             max_len: 0,
+        }
+    }
+
+    /// Fixed table capacity for this dictionary's code width (`256` for `U8`, `4096` for `U12`).
+    #[inline(always)]
+    #[must_use]
+    pub(crate) const fn table_cap(&self) -> usize {
+        match self.width {
+            SymWidth::U8 => 256,
+            SymWidth::U12 => MAX_SYMS,
+        }
+    }
+
+    /// Packed payload byte length for `total_tokens` continuous symbols.
+    #[inline(always)]
+    #[must_use]
+    pub(crate) const fn payload_byte_len(&self, total_tokens: usize) -> usize {
+        match self.width {
+            SymWidth::U8 => total_tokens,
+            SymWidth::U12 => (total_tokens * 3).div_ceil(2),
+        }
+    }
+
+    /// Overflow-checked packed payload byte length for untrusted wire inputs.
+    #[inline]
+    pub(crate) fn checked_payload_byte_len(
+        &self,
+        total_tokens: usize,
+    ) -> Result<usize, CodecError> {
+        match self.width {
+            SymWidth::U8 => Ok(total_tokens),
+            SymWidth::U12 => {
+                let bytes = (total_tokens as u64)
+                    .checked_mul(3)
+                    .map(|n| n.div_ceil(2))
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or(CodecError::CorruptBlock {
+                        detail: "U12 symbol payload byte length overflow",
+                    })?;
+                Ok(bytes)
+            }
         }
     }
 
@@ -227,6 +260,19 @@ impl SymDict {
         };
         let Some(lens) = self.lens_pad.first_chunk::<256>() else {
             unreachable!("lens_pad is always padded to >= 256 entries");
+        };
+        (tbl, lens)
+    }
+
+    /// Fixed 4096-entry padded decode tables for zero-bounds-check `U12` lookup.
+    #[inline(always)]
+    #[must_use]
+    pub(crate) fn tables_u12(&self) -> (&[[u8; 16]; MAX_SYMS], &[u8; MAX_SYMS]) {
+        let Some(tbl) = self.table16.first_chunk::<MAX_SYMS>() else {
+            unreachable!("U12 table16 is always padded to 4096 entries");
+        };
+        let Some(lens) = self.lens_pad.first_chunk::<MAX_SYMS>() else {
+            unreachable!("U12 lens_pad is always padded to 4096 entries");
         };
         (tbl, lens)
     }
@@ -327,7 +373,7 @@ impl SymDict {
         bytes.extend_from_slice(raw_bytes);
         bytes.resize(total_bytes + 32, 0);
 
-        let (lens_pad, table16, cap_mask) = build_padded_tables(&bytes, &offsets, &lens);
+        let (lens_pad, table16) = build_padded_tables(width, &bytes, &offsets, &lens);
         Ok(Self {
             width,
             bytes,
@@ -335,7 +381,6 @@ impl SymDict {
             lens,
             lens_pad,
             table16,
-            cap_mask,
             n_syms,
             max_len,
         })
@@ -344,7 +389,7 @@ impl SymDict {
     /// Build per-symbol first-token [`Verdict`] table for O(1) `filter_starts_with(prefix)`.
     #[must_use]
     pub(crate) fn build_prefix_verdicts(&self, prefix: &[u8]) -> Vec<Verdict> {
-        let mut st = vec![Verdict::Reject; self.cap_mask + 1];
+        let mut st = vec![Verdict::Reject; self.table_cap()];
         for (s, slot) in st.iter_mut().enumerate().take(self.n_syms) {
             let phrase = self.phrase(s);
             let c = phrase.len().min(prefix.len());
@@ -362,7 +407,7 @@ impl SymDict {
     /// Build per-symbol first-token [`Verdict`] table for O(1) `filter_lt(bound)`.
     #[must_use]
     pub(crate) fn build_lt_verdicts(&self, bound: &[u8]) -> Vec<Verdict> {
-        let mut st = vec![Verdict::Reject; self.cap_mask + 1];
+        let mut st = vec![Verdict::Reject; self.table_cap()];
         for (s, slot) in st.iter_mut().enumerate().take(self.n_syms) {
             let phrase = self.phrase(s);
             let c = phrase.len().min(bound.len());

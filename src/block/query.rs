@@ -14,7 +14,7 @@ use crate::radix::{
     NibbleNeedleSimd, NibbleSimdRegs, Radix64SimdRegs, RadixExceptions, decode_radix64_simd,
     nibble16_compressed_contains_simd,
 };
-use crate::sym::{NfaFilter, SymDict, SymWidth, Verdict, unpack_u12_pair, unpack_u12_single};
+use crate::sym::{NfaFilter, SymDict, SymWidth, Verdict, read_u12_token, unpack_u12_pair};
 
 /// Stack buffer size for zero-allocation scalar row fallback (`256B` row + `64B` SIMD tail pad).
 const STACK_ROW_CAP: usize = 320;
@@ -122,7 +122,9 @@ impl FrseBlock {
                         payload,
                     } => sym_early_exit_eq(
                         dict,
-                        &payload[offsets[row_id] as usize..offsets[row_id + 1] as usize],
+                        payload,
+                        offsets[row_id] as usize,
+                        offsets[row_id + 1] as usize,
                         rem,
                     ),
                     ResidualData::Nibble16 { .. }
@@ -135,10 +137,10 @@ impl FrseBlock {
         }
     }
 
-    /// Exact row-to-row equality (`WholeDict` ID compare or canonical compressed-slice compare).
+    /// Exact row-to-row equality (`WholeDict` ID compare or canonical compressed-token compare).
     ///
     /// Note: on `Sym` blocks produced by [`crate::FrseCodec::encode`], deterministic greedy
-    /// parsing guarantees identical residuals have identical compressed bytes; adversarially
+    /// parsing guarantees identical residuals have identical compressed tokens; adversarially
     /// crafted wire payloads with non-greedy symbol spellings are not re-parsed on load.
     #[inline]
     #[must_use]
@@ -166,12 +168,24 @@ impl FrseBlock {
                     }
                     match residuals {
                         ResidualData::Empty => return true,
-                        ResidualData::Sym {
-                            offsets, payload, ..
-                        }
-                        | ResidualData::Raw { offsets, payload } => {
+                        ResidualData::Raw { offsets, payload } => {
                             return payload[offsets[id_a] as usize..offsets[id_a + 1] as usize]
                                 == payload[offsets[id_b] as usize..offsets[id_b + 1] as usize];
+                        }
+                        ResidualData::Sym {
+                            dict,
+                            offsets,
+                            payload,
+                        } => {
+                            let (sa, ea) = (offsets[id_a] as usize, offsets[id_a + 1] as usize);
+                            let (sb, eb) = (offsets[id_b] as usize, offsets[id_b + 1] as usize);
+                            if ea - sa != eb - sb {
+                                return false;
+                            }
+                            return match dict.width {
+                                SymWidth::U8 => payload[sa..ea] == payload[sb..eb],
+                                SymWidth::U12 => sym_u12_tokens_eq(payload, sa, sb, ea - sa),
+                            };
                         }
                         ResidualData::Nibble16 {
                             offsets,
@@ -251,7 +265,9 @@ impl FrseBlock {
                         payload,
                     } => sym_early_exit_starts_with(
                         dict,
-                        &payload[offsets[row_id] as usize..offsets[row_id + 1] as usize],
+                        payload,
+                        offsets[row_id] as usize,
+                        offsets[row_id + 1] as usize,
                         rem,
                     ),
                     ResidualData::Nibble16 { .. }
@@ -299,7 +315,9 @@ impl FrseBlock {
                         payload,
                     } => sym_early_exit_cmp(
                         dict,
-                        &payload[offsets[row_id] as usize..offsets[row_id + 1] as usize],
+                        payload,
+                        offsets[row_id] as usize,
+                        offsets[row_id + 1] as usize,
                         rem_bound,
                     ),
                     ResidualData::Nibble16 { .. }
@@ -581,7 +599,7 @@ impl FrseBlock {
                     self.num_rows,
                     out_bitmap,
                     |r| (row_lens[r] < plen).then_some(false),
-                    |comp| sym_early_exit_starts_with(dict, comp, prefix_needle),
+                    |ts, te| sym_early_exit_starts_with(dict, payload, ts, te, prefix_needle),
                 );
             }
             ResidualData::Nibble16 {
@@ -750,7 +768,7 @@ impl FrseBlock {
                         self.num_rows,
                         out_bitmap,
                         |r| (row_lens[r] == 0).then_some(true),
-                        |comp| sym_early_exit_cmp(dict, comp, bound) == Ordering::Less,
+                        |ts, te| sym_early_exit_cmp(dict, payload, ts, te, bound) == Ordering::Less,
                     );
                     return;
                 }
@@ -870,7 +888,7 @@ impl FrseBlock {
     /// Vectorized exact compressed-domain `CONTAINS(needle)` filter:
     /// - `WholeDict`: anchor table pre-scan + 64-row mini-block broadcast.
     /// - `Sym`: homomorphic compressed-symbol Shift-And NFA (`NfaFilter`) with 64-row
-    ///   super-block monotonic skipping (`U8`).
+    ///   super-block monotonic skipping (`U8` and continuous `U12`).
     /// - `Nibble16` / `SkeletonNibble16` / `Radix64`: alphabet rejection + SIMD compressed scan
     ///   plus `O(|exceptions|)` PFOR patch scan.
     /// - 100% exact (zero false positives, zero false negatives, arbitrary needle).
@@ -1121,10 +1139,10 @@ impl FrseBlock {
                         f.eval_tail_state(&p.anchors.data[a_off..a_off + plen])
                     }
                 };
-                let comp = &payload[offsets[r] as usize..offsets[r + 1] as usize];
+                let (ts, te) = (offsets[r] as usize, offsets[r + 1] as usize);
                 let matched = match dict.width {
-                    SymWidth::U8 => f.scan_u8(comp, init_st),
-                    SymWidth::U12 => f.scan_u12(comp, init_st),
+                    SymWidth::U8 => f.scan_u8(&payload[ts..te], init_st),
+                    SymWidth::U12 => f.scan_u12(payload, ts, te, init_st),
                 };
                 if !matched {
                     continue;
@@ -1176,7 +1194,7 @@ fn scan_sym_verdicts(
     num_rows: usize,
     out_bitmap: &mut [u64],
     mut precheck: impl FnMut(usize) -> Option<bool>,
-    mut check_undecided: impl FnMut(&[u8]) -> bool,
+    mut check_undecided: impl FnMut(usize, usize) -> bool,
 ) {
     for r in 0..num_rows {
         if let Some(decided) = precheck(r) {
@@ -1185,12 +1203,12 @@ fn scan_sym_verdicts(
             }
             continue;
         }
-        let ps = offsets[r] as usize;
-        match verdicts[first_sym_code(dict, payload, ps)] {
+        let ts = offsets[r] as usize;
+        match verdicts[first_sym_code(dict, payload, ts)] {
             Verdict::Reject => {}
             Verdict::Accept => set_bit(out_bitmap, r),
             Verdict::Undecided => {
-                if check_undecided(&payload[ps..offsets[r + 1] as usize]) {
+                if check_undecided(ts, offsets[r + 1] as usize) {
                     set_bit(out_bitmap, r);
                 }
             }
@@ -1287,11 +1305,27 @@ fn broadcast_whole_dict_hits(
 }
 
 #[inline(always)]
-fn first_sym_code(dict: &SymDict, payload: &[u8], ps: usize) -> usize {
+fn first_sym_code(dict: &SymDict, payload: &[u8], ts: usize) -> usize {
     match dict.width {
-        SymWidth::U8 => usize::from(payload[ps]),
-        SymWidth::U12 => unpack_u12_single(payload[ps], payload[ps + 1], dict.cap_mask),
+        SymWidth::U8 => usize::from(payload[ts]),
+        SymWidth::U12 => read_u12_token(payload, ts),
     }
+}
+
+#[inline(always)]
+fn sym_u12_tokens_eq(payload: &[u8], sa: usize, sb: usize, n_toks: usize) -> bool {
+    if (sa & 1) == 0 && (sb & 1) == 0 && (n_toks & 1) == 0 {
+        let ba = (sa * 3) >> 1;
+        let bb = (sb * 3) >> 1;
+        let blen = (n_toks * 3) >> 1;
+        return payload[ba..ba + blen] == payload[bb..bb + blen];
+    }
+    for k in 0..n_toks {
+        if read_u12_token(payload, sa + k) != read_u12_token(payload, sb + k) {
+            return false;
+        }
+    }
+    true
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1312,8 +1346,8 @@ fn filter_contains_direct_sym(
             for (g, out_w) in out_bitmap.iter_mut().enumerate() {
                 let gs = g * 64;
                 let ge = (gs + 64).min(num_rows);
-                let (ps_g, pe_g) = (offsets[gs] as usize, offsets[ge] as usize);
-                if ps_g == pe_g || !f.scan_u8_super(&payload[ps_g..pe_g]) {
+                let (ts_g, te_g) = (offsets[gs] as usize, offsets[ge] as usize);
+                if ts_g == te_g || !f.scan_u8_super(&payload[ts_g..te_g]) {
                     continue;
                 }
                 let mut bits = 0u64;
@@ -1322,8 +1356,8 @@ fn filter_contains_direct_sym(
                     if rlen < nlen {
                         continue;
                     }
-                    let comp = &payload[offsets[r] as usize..offsets[r + 1] as usize];
-                    if !f.scan_u8(comp, 0) {
+                    let (ts, te) = (offsets[r] as usize, offsets[r + 1] as usize);
+                    if !f.scan_u8(&payload[ts..te], 0) {
                         continue;
                     }
                     if f.is_exact() {
@@ -1332,7 +1366,7 @@ fn filter_contains_direct_sym(
                         if row_buf.len() < rlen + 64 {
                             row_buf.resize(rlen + 64, 0);
                         }
-                        let len = dict.decode_ra_slice(comp, &mut row_buf);
+                        let len = dict.decode_ra_tokens(payload, ts, te, &mut row_buf);
                         if slice_contains(&row_buf[..len], needle) {
                             bits |= 1u64 << (r - gs);
                         }
@@ -1342,55 +1376,73 @@ fn filter_contains_direct_sym(
             }
         }
         SymWidth::U12 => {
-            for r in 0..num_rows {
-                let rlen = row_lens[r] as usize;
-                if rlen < nlen {
+            for (g, out_w) in out_bitmap.iter_mut().enumerate() {
+                let gs = g * 64;
+                let ge = (gs + 64).min(num_rows);
+                let (ts_g, te_g) = (offsets[gs] as usize, offsets[ge] as usize);
+                if ts_g == te_g || !f.scan_u12(payload, ts_g, te_g, 0) {
                     continue;
                 }
-                let comp = &payload[offsets[r] as usize..offsets[r + 1] as usize];
-                if !f.scan_u12(comp, 0) {
-                    continue;
-                }
-                if f.is_exact() {
-                    set_bit(out_bitmap, r);
-                } else {
-                    if row_buf.len() < rlen + 64 {
-                        row_buf.resize(rlen + 64, 0);
+                let mut bits = 0u64;
+                for r in gs..ge {
+                    let rlen = row_lens[r] as usize;
+                    if rlen < nlen {
+                        continue;
                     }
-                    let len = dict.decode_ra_slice(comp, &mut row_buf);
-                    if slice_contains(&row_buf[..len], needle) {
-                        set_bit(out_bitmap, r);
+                    let (ts, te) = (offsets[r] as usize, offsets[r + 1] as usize);
+                    if !f.scan_u12(payload, ts, te, 0) {
+                        continue;
+                    }
+                    if f.is_exact() {
+                        bits |= 1u64 << (r - gs);
+                    } else {
+                        if row_buf.len() < rlen + 64 {
+                            row_buf.resize(rlen + 64, 0);
+                        }
+                        let len = dict.decode_ra_tokens(payload, ts, te, &mut row_buf);
+                        if slice_contains(&row_buf[..len], needle) {
+                            bits |= 1u64 << (r - gs);
+                        }
                     }
                 }
+                *out_w = bits;
             }
         }
     }
 }
 
-/// Iterate over decoded phrase slices in a `Sym` payload (`U8` or `U12`) with zero allocations
-/// and early exit via `ControlFlow`.
+/// Iterate over decoded phrase slices in a `Sym` token range `[ts..te)` (`U8` or continuous `U12`)
+/// with zero allocations and early exit via `ControlFlow`.
 #[inline(always)]
 fn try_for_each_sym_phrase<T>(
     dict: &SymDict,
-    comp: &[u8],
+    payload: &[u8],
+    ts: usize,
+    te: usize,
     mut f: impl FnMut(&[u8]) -> ControlFlow<T>,
 ) -> ControlFlow<T> {
-    let mask = dict.cap_mask;
     match dict.width {
         SymWidth::U8 => {
-            for &c in comp {
+            for &c in &payload[ts..te] {
                 f(dict.phrase(usize::from(c)))?;
             }
         }
         SymWidth::U12 => {
-            let (triples, rem) = comp.as_chunks::<3>();
-            for ch in triples {
-                let (c0, c1) = unpack_u12_pair(*ch, mask);
+            let mut t = ts;
+            if t < te && (t & 1) != 0 {
+                f(dict.phrase(read_u12_token(payload, t)))?;
+                t += 1;
+            }
+            let mut b = (t * 3) >> 1;
+            while t + 2 <= te {
+                let (c0, c1) = unpack_u12_pair([payload[b], payload[b + 1], payload[b + 2]]);
                 f(dict.phrase(c0))?;
                 f(dict.phrase(c1))?;
+                b += 3;
+                t += 2;
             }
-            if rem.len() == 2 {
-                f(dict.phrase(unpack_u12_single(rem[0], rem[1], mask)))?;
+            if t < te {
+                f(dict.phrase(read_u12_token(payload, t)))?;
             }
         }
     }
@@ -1398,9 +1450,9 @@ fn try_for_each_sym_phrase<T>(
 }
 
 #[inline]
-fn sym_early_exit_eq(dict: &SymDict, comp: &[u8], target: &[u8]) -> bool {
+fn sym_early_exit_eq(dict: &SymDict, payload: &[u8], ts: usize, te: usize, target: &[u8]) -> bool {
     let mut tpos = 0usize;
-    match try_for_each_sym_phrase(dict, comp, |phrase| {
+    match try_for_each_sym_phrase(dict, payload, ts, te, |phrase| {
         let len = phrase.len();
         if tpos + len > target.len() || phrase != &target[tpos..tpos + len] {
             return ControlFlow::Break(false);
@@ -1414,9 +1466,15 @@ fn sym_early_exit_eq(dict: &SymDict, comp: &[u8], target: &[u8]) -> bool {
 }
 
 #[inline]
-fn sym_early_exit_starts_with(dict: &SymDict, comp: &[u8], prefix: &[u8]) -> bool {
+fn sym_early_exit_starts_with(
+    dict: &SymDict,
+    payload: &[u8],
+    ts: usize,
+    te: usize,
+    prefix: &[u8],
+) -> bool {
     let mut tpos = 0usize;
-    match try_for_each_sym_phrase(dict, comp, |phrase| {
+    match try_for_each_sym_phrase(dict, payload, ts, te, |phrase| {
         let check = phrase.len().min(prefix.len() - tpos);
         if phrase[..check] != prefix[tpos..tpos + check] {
             return ControlFlow::Break(false);
@@ -1433,9 +1491,15 @@ fn sym_early_exit_starts_with(dict: &SymDict, comp: &[u8], prefix: &[u8]) -> boo
 }
 
 #[inline]
-fn sym_early_exit_cmp(dict: &SymDict, comp: &[u8], bound: &[u8]) -> Ordering {
+fn sym_early_exit_cmp(
+    dict: &SymDict,
+    payload: &[u8],
+    ts: usize,
+    te: usize,
+    bound: &[u8],
+) -> Ordering {
     let mut tpos = 0usize;
-    match try_for_each_sym_phrase(dict, comp, |phrase| {
+    match try_for_each_sym_phrase(dict, payload, ts, te, |phrase| {
         let rem = bound.len() - tpos;
         let check = phrase.len().min(rem);
         let ord = phrase[..check].cmp(&bound[tpos..tpos + check]);
