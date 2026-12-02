@@ -786,3 +786,147 @@ fn continuous_u12_odd_and_even_token_parity_roundtrip_and_queries() {
     assert!(blk_s8.row_eq(75, 76));
     assert!(blk_s8.row_eq(75, 77));
 }
+
+/// Exercises the L1-batched 2-pass `PrefixFrame + Sym` 4-quarter SIMD decoder across:
+/// - all three prefix length tiers (`<= 32`, `33..=64`, `> 64` bytes),
+/// - both `Stride8Prefix` and `PrefixDict`,
+/// - empty, short (`<= 32`), medium (`33..=64`), long (`> 64`), and oversized (`> 8 KB`, exceeding
+///   `PREFIX_SCRATCH_CAP`) suffixes placed in multiple quarters to hit the single-row fallback.
+#[test]
+fn prefix_sym_batched_oversized_and_varied_prefix_tiers_roundtrip() {
+    let huge_suffix_a =
+        "alpha/beta/gamma/delta/segment=12345&flag=true&note=oversized_row_".repeat(160);
+    let huge_suffix_b = "zebra_payload_chunk_0123456789_abcdefghijklmnopqrstuvwxyz_".repeat(180);
+
+    // 1. Stride8Prefix across all three prefix-length tiers (<=32, 33..=64, >64).
+    let tier_prefixes = [
+        "https://short.example.io/v1/u/",
+        "https://medium-prefix.example.com/api/v2/catalog/items/",
+        "https://very-long-prefix.cdn.global-storage.example.org/region/us-east-1/service/warehouse/table/events/shard/",
+    ];
+    for (tier_idx, pfx) in tier_prefixes.iter().enumerate() {
+        let mut storage: Vec<Vec<u8>> = Vec::with_capacity(2048);
+        for i in 0..2048usize {
+            let group_tag = format!("g{:03}/", i / 32);
+            let mut row = Vec::with_capacity(pfx.len() + 64);
+            row.extend_from_slice(pfx.as_bytes());
+            if tier_idx > 0 {
+                row.extend_from_slice(group_tag.as_bytes());
+            }
+            match i {
+                // Place oversized (> 8 KB) rows across all four quarters.
+                100 | 600 | 1100 => row.extend_from_slice(huge_suffix_a.as_bytes()),
+                1600 => row.extend_from_slice(huge_suffix_b.as_bytes()),
+                // Empty suffix (rlen == 0).
+                r if r % 19 == 0 => {}
+                // Short suffix (<= 32B).
+                r if r % 4 != 3 => row.extend_from_slice(format!("id={r:04}").as_bytes()),
+                // Medium suffix (33..=64B).
+                r if r % 8 == 3 => row.extend_from_slice(
+                    format!("partition=2026-12-02/bucket={:03}/item={r:06}.json", r % 31)
+                        .as_bytes(),
+                ),
+                // Long suffix (> 64B, < scratch cap).
+                r => row.extend_from_slice(
+                    format!(
+                        "user=alice_{r:04}/session=sess_{:08x}/action=click/referrer=https://search.example.com/q?term=compression&page={}",
+                        r.wrapping_mul(2_654_435_761),
+                        r % 17
+                    )
+                    .as_bytes(),
+                ),
+            }
+            storage.push(row);
+        }
+        let refs: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
+        let blk = FrseCodec::default().encode(&refs);
+        assert_eq!(
+            blk.anchor_mode(),
+            AnchorMode::Stride8Prefix,
+            "tier {tier_idx} expected Stride8Prefix"
+        );
+        assert_eq!(blk.residual_mode(), ResidualMode::Sym);
+        verify_block_roundtrip_and_queries(&blk, &refs, None);
+
+        // Verify ILP4 and scalar general path agree bit-for-bit.
+        let scalar_cfg = CodecConfig {
+            ablations: AblationFlags {
+                enable_ilp4: false,
+                ..AblationFlags::default()
+            },
+            ..CodecConfig::default()
+        };
+        let blk_scalar = FrseCodec::with_config(scalar_cfg).encode(&refs);
+        verify_block_roundtrip_and_queries(&blk_scalar, &refs, None);
+    }
+
+    // 2. PrefixDict with unsorted prefixes spanning > 64B + oversized suffixes across quarters.
+    let dict_prefixes = [
+        "arn:aws:s3:::prod-analytics-warehouse-us-east-1/events/v2/ingest/",
+        "https://cdn.global-storage.example.com/v2/blobs/immutable/objects/production/",
+        "gs://ml-training-artifacts-europe-west4/checkpoints/run-2026-12-02/shard-",
+        "s3://telemetry-lakehouse-ap-northeast-1/parquet/partition/hourly/batch-",
+    ];
+    let pd_storage: Vec<Vec<u8>> = (0..512usize)
+        .map(|i| {
+            let mut row = dict_prefixes[(i * 7 + 3) % dict_prefixes.len()]
+                .as_bytes()
+                .to_vec();
+            match i {
+                20 | 150 | 290 | 440 => row.extend_from_slice(huge_suffix_a.as_bytes()),
+                r if r % 23 == 0 => {}
+                r => row.extend_from_slice(
+                    format!("Service=Billing/Region=US-West/Item_{r:05}.parquet?q=QuickBrownFoxJumpsOverLazyDog&k={}#v2~!", r % 97).as_bytes(),
+                ),
+            }
+            row
+        })
+        .collect();
+    let pd_refs: Vec<&[u8]> = pd_storage.iter().map(Vec::as_slice).collect();
+    let blk_pd = FrseCodec::default().encode(&pd_refs);
+    assert_eq!(blk_pd.anchor_mode(), AnchorMode::PrefixDict);
+    assert_eq!(blk_pd.residual_mode(), ResidualMode::Sym);
+    verify_block_roundtrip_and_queries(&blk_pd, &pd_refs, None);
+}
+
+/// Exercises the 4-quarter SIMD `PrefixFrame + Nibble16` path with PFOR sparse exceptions across
+/// all four quarters (including empty suffix and dirty sentinel rows).
+#[test]
+fn prefix_nibble16_pfor_exceptions_4quarter_roundtrip() {
+    let mut state = 0xCAFE_BABE_1234_5678u64;
+    let mut next_hex = |n: usize| -> String {
+        (0..n)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                char::from(b"0123456789abcdef"[(state >> 60) as usize])
+            })
+            .collect()
+    };
+
+    let pfx = "https://cdn.example.org/objects/sha256/";
+    let storage: Vec<Vec<u8>> = (0..512usize)
+        .map(|i| match i {
+            12 | 155 | 295 | 445 => format!("{pfx}N/A!err_{i}").into_bytes(),
+            65 | 385 => format!("{pfx}CORRUPT?").into_bytes(),
+            200 => pfx.as_bytes().to_vec(),
+            _ => format!("{pfx}{}", next_hex(24 + (i % 17))).into_bytes(),
+        })
+        .collect();
+    let refs: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
+    for enable_ilp4 in [true, false] {
+        let cfg = CodecConfig {
+            ablations: AblationFlags {
+                enable_ilp4,
+                ..AblationFlags::default()
+            },
+            ..CodecConfig::default()
+        };
+        let blk = FrseCodec::with_config(cfg).encode(&refs);
+        assert_eq!(blk.anchor_mode(), AnchorMode::Stride8Prefix);
+        assert_eq!(blk.residual_mode(), ResidualMode::Nibble16);
+        assert!(blk.radix_exception_count() > 0);
+        verify_block_roundtrip_and_queries(&blk, &refs, None);
+    }
+}

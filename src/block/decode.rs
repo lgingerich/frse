@@ -1,16 +1,17 @@
 //! Sequential 4-quarter ILP `fearless_simd` decoding and strict `O(1)` (`<= 1` hop) random access.
 
+use std::cell::RefCell;
 use std::ops::Range;
 
 use fearless_simd::{Level, Simd, dispatch, prelude::*, u8x16, u8x32};
 
-use super::{AnchorTable, BlockData, FrseBlock, PrefixFrame, ResidualData};
+use super::{AnchorTable, BlockData, FrseBlock, PrefixFrame, PrefixIndex, ResidualData};
 use crate::mini_block::{GroupKind, MiniBlockIds};
 use crate::radix::{
     NibbleSimdRegs, Radix64SimdRegs, RadixExceptions, SkeletonSimdRegs, decode_nibble16_simd,
     decode_radix64_simd,
 };
-use crate::sym::{SymDict, SymWidth, read_u12_token};
+use crate::sym::{SymDict, SymWidth};
 
 /// One disjoint output quarter used by 4-quarter ILP decoders.
 struct Quarter<'a> {
@@ -130,96 +131,344 @@ fn patch_direct_exceptions(
     }
 }
 
-#[inline(always)]
-fn finish_u8_16<S: Simd>(
-    simd: S,
-    comp: &[u8],
-    tbl: &[[u8; 16]; 256],
-    lens: &[u8; 256],
-    dst: &mut [u8],
+/// Patch PFOR sparse radix exceptions after a framed prefix SIMD pass completes.
+#[inline]
+fn patch_prefix_exceptions(
+    exceptions: Option<&RadixExceptions>,
+    prefix: &PrefixFrame,
+    row_out_offsets: &[u32],
+    out: &mut [u8],
 ) {
-    let mut i = 0usize;
-    let mut p = 0usize;
-    while let Some(k) = comp.get(i..).and_then(|s| s.first_chunk::<4>()) {
-        let Some(d) = dst.get_mut(p..).and_then(|s| s.first_chunk_mut::<128>()) else {
-            break;
-        };
-        let x0 = usize::from(k[0]);
-        u8x16::from_slice(simd, &tbl[x0]).store_slice(&mut d[0..16]);
-        let mut lp = usize::from(lens[x0] & 31);
-        let x1 = usize::from(k[1]);
-        u8x16::from_slice(simd, &tbl[x1]).store_slice(&mut d[lp..lp + 16]);
-        lp += usize::from(lens[x1] & 31);
-        let x2 = usize::from(k[2]);
-        u8x16::from_slice(simd, &tbl[x2]).store_slice(&mut d[lp..lp + 16]);
-        lp += usize::from(lens[x2] & 31);
-        let x3 = usize::from(k[3]);
-        u8x16::from_slice(simd, &tbl[x3]).store_slice(&mut d[lp..lp + 16]);
-        p += lp + usize::from(lens[x3] & 31);
-        i += 4;
-    }
-    for &b in &comp[i..] {
-        let x = usize::from(b);
-        u8x16::from_slice(simd, &tbl[x]).store_slice(&mut dst[p..p + 16]);
-        p += usize::from(lens[x]);
+    if let Some(ex) = exceptions {
+        for (r, raw) in ex.iter() {
+            let s = row_out_offsets[r] as usize + prefix.prefix_len(r);
+            out[s..s + raw.len()].copy_from_slice(raw);
+        }
     }
 }
 
+/// Largest row index `e` in `start..=end` such that decoding every row in `start..e` leaves at
+/// least `pad` bytes of scratch slack past `row_out_offsets[e] - base` in `buf`.
 #[inline(always)]
-fn finish_u12_tokens_16<S: Simd>(
-    simd: S,
-    payload: &[u8],
-    mut t: usize,
-    te: usize,
-    tbl: &[[u8; 16]; 4096],
-    lens: &[u8; 4096],
-    dst: &mut [u8],
-) {
-    if t == te {
-        return;
+fn safe_quarter_end(
+    row_out_offsets: &[u32],
+    start: usize,
+    end: usize,
+    base: usize,
+    buf_len: usize,
+    pad: usize,
+) -> usize {
+    if buf_len < pad {
+        return start;
     }
-    let sh = (t & 1) * 4;
-    let mut b = (t * 3) >> 1;
-    let mut p = 0usize;
-    while t + 4 <= te
-        && let Some(chunk) = payload.get(b..).and_then(|s| s.first_chunk::<8>())
-        && let Some(d) = dst.get_mut(p..).and_then(|s| s.first_chunk_mut::<128>())
-    {
-        let w = u64::from_le_bytes(*chunk) >> sh;
-        let a0 = (w & 0xFFF) as usize;
-        let a1 = ((w >> 12) & 0xFFF) as usize;
-        let a2 = ((w >> 24) & 0xFFF) as usize;
-        let a3 = ((w >> 36) & 0xFFF) as usize;
-        u8x16::from_slice(simd, &tbl[a0]).store_slice(&mut d[0..16]);
-        let mut lp = usize::from(lens[a0] & 31);
-        u8x16::from_slice(simd, &tbl[a1]).store_slice(&mut d[lp..lp + 16]);
-        lp += usize::from(lens[a1] & 31);
-        u8x16::from_slice(simd, &tbl[a2]).store_slice(&mut d[lp..lp + 16]);
-        lp += usize::from(lens[a2] & 31);
-        u8x16::from_slice(simd, &tbl[a3]).store_slice(&mut d[lp..lp + 16]);
-        p += lp + usize::from(lens[a3] & 31);
-        b += 6;
-        t += 4;
+    let lim = buf_len - pad;
+    let mut e = end;
+    while e > start && row_out_offsets[e] as usize - base > lim {
+        e -= 1;
     }
-    while t + 2 <= te
-        && let Some(chunk) = payload.get(b..).and_then(|s| s.first_chunk::<4>())
-    {
-        let w = u32::from_le_bytes(*chunk) >> sh;
-        let a0 = (w & 0xFFF) as usize;
-        let a1 = ((w >> 12) & 0xFFF) as usize;
-        u8x16::from_slice(simd, &tbl[a0]).store_slice(&mut dst[p..p + 16]);
-        p += usize::from(lens[a0]);
-        u8x16::from_slice(simd, &tbl[a1]).store_slice(&mut dst[p..p + 16]);
-        p += usize::from(lens[a1]);
-        b += 3;
-        t += 2;
+    e
+}
+
+/// Split `out` into four 8-row-aligned quarters for prefix-framed 4-quarter ILP decoders.
+#[inline(always)]
+fn make_prefix_quarters<'a>(
+    out: &'a mut [u8],
+    row_out_offsets: &[u32],
+    num_rows: usize,
+) -> Option<[Quarter<'a>; 4]> {
+    let k1 = (num_rows / 4) & !7;
+    let k2 = (num_rows / 2) & !7;
+    let k3 = ((num_rows * 3) / 4) & !7;
+    if k1 > 0 && k2 > k1 && k3 > k2 && k3 < num_rows {
+        Some(make_quarters(out, row_out_offsets, num_rows, k1, k2, k3))
+    } else {
+        None
     }
-    while t < te {
-        let a = read_u12_token(payload, t);
-        u8x16::from_slice(simd, &tbl[a]).store_slice(&mut dst[p..p + 16]);
-        p += usize::from(lens[a]);
-        t += 1;
+}
+
+/// Split `out` into four 8-row-aligned quarters balanced by residual token count (`offsets`) so
+/// skewed blocks with uneven suffix lengths across quarters never stall early in 4-way ILP.
+#[inline(always)]
+fn make_token_balanced_prefix_quarters<'a>(
+    out: &'a mut [u8],
+    row_out_offsets: &[u32],
+    offsets: &[u32],
+    num_rows: usize,
+) -> Option<[Quarter<'a>; 4]> {
+    let total_toks = offsets[num_rows] as usize;
+    if total_toks >= 64 {
+        let k1 = offsets.partition_point(|&o| (o as usize) < total_toks / 4) & !7;
+        let k2 = offsets.partition_point(|&o| (o as usize) < total_toks / 2) & !7;
+        let k3 = offsets.partition_point(|&o| (o as usize) < (total_toks * 3) / 4) & !7;
+        if k1 > 0 && k2 > k1 && k3 > k2 && k3 < num_rows {
+            return Some(make_quarters(out, row_out_offsets, num_rows, k1, k2, k3));
+        }
     }
+    make_prefix_quarters(out, row_out_offsets, num_rows)
+}
+
+/// Zero-cost prefix writer specialized once outside hot loops by `(PrefixIndex, anchors.max_len)`.
+///
+/// Caller guarantees `dst.len() >= row_len + 64` (provided by [`safe_quarter_end`]) and
+/// `anchors.data` has `+64B` tail padding.
+trait PrefixCursor<S: Simd>: Clone {
+    fn write_prefix_fast(&mut self, simd: S, row: usize, dst: &mut [u8]) -> usize;
+}
+
+/// `Stride8Prefix` cursor for `anchors.max_len <= 32`: caches one `u8x32` anchor per 8 rows.
+#[derive(Clone)]
+struct Stride8Cursor32<'a, S: Simd> {
+    anchors: &'a AnchorTable,
+    prefix_lens: &'a [u16],
+    cur_group: usize,
+    v0: u8x32<S>,
+}
+
+impl<'a, S: Simd> Stride8Cursor32<'a, S> {
+    #[inline(always)]
+    fn new(simd: S, anchors: &'a AnchorTable, prefix_lens: &'a [u16]) -> Self {
+        Self {
+            anchors,
+            prefix_lens,
+            cur_group: usize::MAX,
+            v0: u8x32::splat(simd, 0),
+        }
+    }
+}
+
+impl<S: Simd> PrefixCursor<S> for Stride8Cursor32<'_, S> {
+    #[inline(always)]
+    fn write_prefix_fast(&mut self, simd: S, row: usize, dst: &mut [u8]) -> usize {
+        let g = row >> 3;
+        if g != self.cur_group {
+            self.cur_group = g;
+            let off = self.anchors.offsets[g] as usize;
+            self.v0 = u8x32::from_slice(simd, &self.anchors.data[off..off + 32]);
+        }
+        self.v0.store_slice(&mut dst[..32]);
+        usize::from(self.prefix_lens[row])
+    }
+}
+
+/// `Stride8Prefix` cursor for `32 < anchors.max_len <= 64`: caches two `u8x32` anchors per 8 rows.
+#[derive(Clone)]
+struct Stride8Cursor64<'a, S: Simd> {
+    anchors: &'a AnchorTable,
+    prefix_lens: &'a [u16],
+    cur_group: usize,
+    v0: u8x32<S>,
+    v1: u8x32<S>,
+}
+
+impl<'a, S: Simd> Stride8Cursor64<'a, S> {
+    #[inline(always)]
+    fn new(simd: S, anchors: &'a AnchorTable, prefix_lens: &'a [u16]) -> Self {
+        Self {
+            anchors,
+            prefix_lens,
+            cur_group: usize::MAX,
+            v0: u8x32::splat(simd, 0),
+            v1: u8x32::splat(simd, 0),
+        }
+    }
+}
+
+impl<S: Simd> PrefixCursor<S> for Stride8Cursor64<'_, S> {
+    #[inline(always)]
+    fn write_prefix_fast(&mut self, simd: S, row: usize, dst: &mut [u8]) -> usize {
+        let g = row >> 3;
+        if g != self.cur_group {
+            self.cur_group = g;
+            let off = self.anchors.offsets[g] as usize;
+            self.v0 = u8x32::from_slice(simd, &self.anchors.data[off..off + 32]);
+            self.v1 = u8x32::from_slice(simd, &self.anchors.data[off + 32..off + 64]);
+        }
+        let plen = usize::from(self.prefix_lens[row]);
+        self.v0.store_slice(&mut dst[..32]);
+        if plen > 32 {
+            self.v1.store_slice(&mut dst[32..64]);
+        }
+        plen
+    }
+}
+
+/// `Stride8Prefix` cursor for `anchors.max_len > 64`: caches first 64B and `a_off` per 8 rows.
+#[derive(Clone)]
+struct Stride8CursorGeneral<'a, S: Simd> {
+    anchors: &'a AnchorTable,
+    prefix_lens: &'a [u16],
+    cur_group: usize,
+    a_off: usize,
+    v0: u8x32<S>,
+    v1: u8x32<S>,
+}
+
+impl<'a, S: Simd> Stride8CursorGeneral<'a, S> {
+    #[inline(always)]
+    fn new(simd: S, anchors: &'a AnchorTable, prefix_lens: &'a [u16]) -> Self {
+        Self {
+            anchors,
+            prefix_lens,
+            cur_group: usize::MAX,
+            a_off: 0,
+            v0: u8x32::splat(simd, 0),
+            v1: u8x32::splat(simd, 0),
+        }
+    }
+}
+
+impl<S: Simd> PrefixCursor<S> for Stride8CursorGeneral<'_, S> {
+    #[inline(always)]
+    fn write_prefix_fast(&mut self, simd: S, row: usize, dst: &mut [u8]) -> usize {
+        let g = row >> 3;
+        if g != self.cur_group {
+            self.cur_group = g;
+            let off = self.anchors.offsets[g] as usize;
+            self.a_off = off;
+            self.v0 = u8x32::from_slice(simd, &self.anchors.data[off..off + 32]);
+            self.v1 = u8x32::from_slice(simd, &self.anchors.data[off + 32..off + 64]);
+        }
+        let plen = usize::from(self.prefix_lens[row]);
+        if plen <= 32 {
+            self.v0.store_slice(&mut dst[..32]);
+        } else if plen <= 64 {
+            self.v0.store_slice(&mut dst[..32]);
+            self.v1.store_slice(&mut dst[32..64]);
+        } else {
+            dst[..plen].copy_from_slice(&self.anchors.data[self.a_off..self.a_off + plen]);
+        }
+        plen
+    }
+}
+
+/// `PrefixDict` cursor for `anchors.max_len <= 32`: single branchless 32B SIMD copy.
+#[derive(Clone)]
+struct DictCursor32<'a> {
+    anchors: &'a AnchorTable,
+    row_anchors: &'a [u8],
+}
+
+impl<'a> DictCursor32<'a> {
+    #[inline(always)]
+    fn new(anchors: &'a AnchorTable, row_anchors: &'a [u8]) -> Self {
+        Self {
+            anchors,
+            row_anchors,
+        }
+    }
+}
+
+impl<S: Simd> PrefixCursor<S> for DictCursor32<'_> {
+    #[inline(always)]
+    fn write_prefix_fast(&mut self, simd: S, row: usize, dst: &mut [u8]) -> usize {
+        let id = usize::from(self.row_anchors[row]);
+        let off = self.anchors.offsets[id] as usize;
+        let plen = self.anchors.offsets[id + 1] as usize - off;
+        u8x32::from_slice(simd, &self.anchors.data[off..off + 32]).store_slice(&mut dst[..32]);
+        plen
+    }
+}
+
+/// `PrefixDict` cursor for `32 < anchors.max_len <= 64`.
+#[derive(Clone)]
+struct DictCursor64<'a> {
+    anchors: &'a AnchorTable,
+    row_anchors: &'a [u8],
+}
+
+impl<'a> DictCursor64<'a> {
+    #[inline(always)]
+    fn new(anchors: &'a AnchorTable, row_anchors: &'a [u8]) -> Self {
+        Self {
+            anchors,
+            row_anchors,
+        }
+    }
+}
+
+impl<S: Simd> PrefixCursor<S> for DictCursor64<'_> {
+    #[inline(always)]
+    fn write_prefix_fast(&mut self, simd: S, row: usize, dst: &mut [u8]) -> usize {
+        let id = usize::from(self.row_anchors[row]);
+        let off = self.anchors.offsets[id] as usize;
+        let plen = self.anchors.offsets[id + 1] as usize - off;
+        u8x32::from_slice(simd, &self.anchors.data[off..off + 32]).store_slice(&mut dst[..32]);
+        if plen > 32 {
+            u8x32::from_slice(simd, &self.anchors.data[off + 32..off + 64])
+                .store_slice(&mut dst[32..64]);
+        }
+        plen
+    }
+}
+
+/// `PrefixDict` cursor for `anchors.max_len > 64`.
+#[derive(Clone)]
+struct DictCursorGeneral<'a> {
+    anchors: &'a AnchorTable,
+    row_anchors: &'a [u8],
+}
+
+impl<'a> DictCursorGeneral<'a> {
+    #[inline(always)]
+    fn new(anchors: &'a AnchorTable, row_anchors: &'a [u8]) -> Self {
+        Self {
+            anchors,
+            row_anchors,
+        }
+    }
+}
+
+impl<S: Simd> PrefixCursor<S> for DictCursorGeneral<'_> {
+    #[inline(always)]
+    fn write_prefix_fast(&mut self, simd: S, row: usize, dst: &mut [u8]) -> usize {
+        let id = usize::from(self.row_anchors[row]);
+        let off = self.anchors.offsets[id] as usize;
+        let plen = self.anchors.offsets[id + 1] as usize - off;
+        if plen <= 32 {
+            u8x32::from_slice(simd, &self.anchors.data[off..off + 32]).store_slice(&mut dst[..32]);
+        } else if plen <= 64 {
+            u8x32::from_slice(simd, &self.anchors.data[off..off + 32]).store_slice(&mut dst[..32]);
+            u8x32::from_slice(simd, &self.anchors.data[off + 32..off + 64])
+                .store_slice(&mut dst[32..64]);
+        } else {
+            dst[..plen].copy_from_slice(&self.anchors.data[off..off + plen]);
+        }
+        plen
+    }
+}
+
+/// Dispatch a [`PrefixFrame`] to its specialized [`PrefixCursor`] once outside hot loops.
+macro_rules! dispatch_prefix_cursor {
+    ($simd:expr, $prefix:expr, |$cursor:ident| $body:expr) => {
+        match &$prefix.index {
+            PrefixIndex::Stride8 { prefix_lens } => {
+                let max_len = $prefix.anchors.max_len;
+                if max_len <= 32 {
+                    let $cursor = Stride8Cursor32::new($simd, &$prefix.anchors, prefix_lens);
+                    $body
+                } else if max_len <= 64 {
+                    let $cursor = Stride8Cursor64::new($simd, &$prefix.anchors, prefix_lens);
+                    $body
+                } else {
+                    let $cursor = Stride8CursorGeneral::new($simd, &$prefix.anchors, prefix_lens);
+                    $body
+                }
+            }
+            PrefixIndex::Dict { row_anchors } => {
+                let max_len = $prefix.anchors.max_len;
+                if max_len <= 32 {
+                    let $cursor = DictCursor32::new(&$prefix.anchors, row_anchors);
+                    $body
+                } else if max_len <= 64 {
+                    let $cursor = DictCursor64::new(&$prefix.anchors, row_anchors);
+                    $body
+                } else {
+                    let $cursor = DictCursorGeneral::new(&$prefix.anchors, row_anchors);
+                    $body
+                }
+            }
+        }
+    };
 }
 
 impl FrseBlock {
@@ -1023,7 +1272,7 @@ fn decode_framed_simd<S: Simd>(
             patch_direct_exceptions(exceptions.as_deref(), row_out_offsets, out);
         }
 
-        // PrefixFrame (`Stride8Prefix` or `PrefixDict`) + Sym -> 4-quarter token-interleaved ILP.
+        // PrefixFrame (`Stride8Prefix` or `PrefixDict`) + Sym -> L1-batched 2-pass 4-quarter ILP.
         (
             Some(p),
             ResidualData::Sym {
@@ -1032,13 +1281,10 @@ fn decode_framed_simd<S: Simd>(
                 payload,
             },
         ) if enable_ilp4 && num_rows >= 32 => {
-            let k1 = (num_rows / 4) & !7;
-            let k2 = (num_rows / 2) & !7;
-            let k3 = ((num_rows * 3) / 4) & !7;
-            if k1 > 0 && k2 > k1 && k3 > k2 && k3 < num_rows {
-                let qs = make_quarters(out, row_out_offsets, num_rows, k1, k2, k3);
-                decode_prefix_sym_4quarter(
-                    simd,
+            if let Some(qs) =
+                make_token_balanced_prefix_quarters(out, row_out_offsets, offsets, num_rows)
+            {
+                decode_prefix_sym_batched_entry(
                     p,
                     dict,
                     row_lens,
@@ -1052,18 +1298,527 @@ fn decode_framed_simd<S: Simd>(
             decode_prefix_general(simd, p, row_lens, row_out_offsets, residuals, num_rows, out);
         }
 
+        // PrefixFrame + Nibble16 -> 4-quarter hoisted cursor + preloaded LUT + PFOR patch.
+        (
+            Some(p),
+            ResidualData::Nibble16 {
+                alpha,
+                offsets,
+                payload,
+                exceptions,
+            },
+        ) if enable_ilp4 && num_rows >= 32 => {
+            if let Some(qs) = make_prefix_quarters(out, row_out_offsets, num_rows) {
+                decode_prefix_nibble16_entry(
+                    p,
+                    alpha,
+                    row_lens,
+                    row_out_offsets,
+                    offsets,
+                    payload,
+                    qs,
+                );
+                patch_prefix_exceptions(exceptions.as_deref(), p, row_out_offsets, out);
+                return;
+            }
+            decode_prefix_general(simd, p, row_lens, row_out_offsets, residuals, num_rows, out);
+        }
+
+        // PrefixFrame + SkeletonNibble16 -> 4-quarter hoisted cursor + fast scatter + PFOR patch.
+        (
+            Some(p),
+            ResidualData::SkeletonNibble16 {
+                alpha,
+                skeleton,
+                offsets,
+                payload,
+                exceptions,
+            },
+        ) if enable_ilp4 && num_rows >= 32 => {
+            if let Some(qs) = make_prefix_quarters(out, row_out_offsets, num_rows) {
+                decode_prefix_skeleton_entry(
+                    p,
+                    alpha,
+                    skeleton,
+                    row_lens,
+                    row_out_offsets,
+                    offsets,
+                    payload,
+                    qs,
+                );
+                patch_prefix_exceptions(exceptions.as_deref(), p, row_out_offsets, out);
+                return;
+            }
+            decode_prefix_general(simd, p, row_lens, row_out_offsets, residuals, num_rows, out);
+        }
+
+        // PrefixFrame + Radix64 -> 4-quarter hoisted cursor + preloaded 64B LUT + PFOR patch.
+        (
+            Some(p),
+            ResidualData::Radix64 {
+                alpha,
+                offsets,
+                payload,
+                exceptions,
+            },
+        ) if enable_ilp4 && num_rows >= 32 => {
+            if let Some(qs) = make_prefix_quarters(out, row_out_offsets, num_rows) {
+                decode_prefix_radix64_entry(
+                    p,
+                    alpha,
+                    row_lens,
+                    row_out_offsets,
+                    offsets,
+                    payload,
+                    qs,
+                );
+                patch_prefix_exceptions(exceptions.as_deref(), p, row_out_offsets, out);
+                return;
+            }
+            decode_prefix_general(simd, p, row_lens, row_out_offsets, residuals, num_rows, out);
+        }
+
+        // PrefixFrame + Raw -> 4-quarter hoisted cursor + raw suffix copy.
+        (Some(p), ResidualData::Raw { offsets, payload }) if enable_ilp4 && num_rows >= 32 => {
+            if let Some(qs) = make_prefix_quarters(out, row_out_offsets, num_rows) {
+                decode_prefix_raw_entry(p, row_lens, row_out_offsets, offsets, payload, qs);
+                return;
+            }
+            decode_prefix_general(simd, p, row_lens, row_out_offsets, residuals, num_rows, out);
+        }
+
         (Some(p), _) => {
             decode_prefix_general(simd, p, row_lens, row_out_offsets, residuals, num_rows, out);
         }
     }
 }
 
-/// 4-quarter token-interleaved `PrefixFrame + Sym` decoder shared by `Stride8Prefix+Sym` and
-/// `PrefixDict+Sym`. Uses branchless parity shifts (`u32`/`u64 >> ((t & 1) * 4)`) and batched
-/// safe output windows for zero per-token bounds checks.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn decode_prefix_nibble16_entry(
+    prefix: &PrefixFrame,
+    alpha: &crate::radix::Alpha16,
+    row_lens: &[u32],
+    row_out_offsets: &[u32],
+    offsets: &[u32],
+    payload: &[u8],
+    qs: [Quarter<'_>; 4],
+) {
+    dispatch!(Level::new(), simd => {
+        let regs = NibbleSimdRegs::load(simd, alpha);
+        dispatch_prefix_cursor!(simd, prefix, |cursor| {
+            decode_prefix_rows_4q(
+                simd,
+                prefix,
+                row_lens,
+                row_out_offsets,
+                qs,
+                cursor,
+                |r, rlen, rdst| {
+                    let (ps, pe) = (offsets[r] as usize, offsets[r + 1] as usize);
+                    if ps < pe {
+                        decode_nibble16_simd(simd, &payload[ps..], rlen, regs, alpha, rdst);
+                    }
+                },
+            );
+        });
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn decode_prefix_skeleton_entry(
+    prefix: &PrefixFrame,
+    alpha: &crate::radix::Alpha16,
+    skeleton: &crate::radix::SkeletonTemplate,
+    row_lens: &[u32],
+    row_out_offsets: &[u32],
+    offsets: &[u32],
+    payload: &[u8],
+    qs: [Quarter<'_>; 4],
+) {
+    dispatch!(Level::new(), simd => {
+        let regs = NibbleSimdRegs::load(simd, alpha);
+        let skel_regs = SkeletonSimdRegs::load(simd, skeleton);
+        dispatch_prefix_cursor!(simd, prefix, |cursor| {
+            decode_prefix_rows_4q(
+                simd,
+                prefix,
+                row_lens,
+                row_out_offsets,
+                qs,
+                cursor,
+                |r, _rlen, rdst| {
+                    let (ps, pe) = (offsets[r] as usize, offsets[r + 1] as usize);
+                    if ps < pe {
+                        if skel_regs.fast && payload.len() - ps >= 16 {
+                            skeleton.decode_fast_simd(simd, &payload[ps..], regs, skel_regs, rdst);
+                        } else {
+                            skeleton.decode_simd(simd, &payload[ps..pe], regs, alpha, rdst);
+                        }
+                    }
+                },
+            );
+        });
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn decode_prefix_radix64_entry(
+    prefix: &PrefixFrame,
+    alpha: &crate::radix::Alpha64,
+    row_lens: &[u32],
+    row_out_offsets: &[u32],
+    offsets: &[u32],
+    payload: &[u8],
+    qs: [Quarter<'_>; 4],
+) {
+    dispatch!(Level::new(), simd => {
+        let regs = Radix64SimdRegs::load(simd, alpha);
+        dispatch_prefix_cursor!(simd, prefix, |cursor| {
+            decode_prefix_rows_4q(
+                simd,
+                prefix,
+                row_lens,
+                row_out_offsets,
+                qs,
+                cursor,
+                |r, rlen, rdst| {
+                    let (ps, pe) = (offsets[r] as usize, offsets[r + 1] as usize);
+                    if ps < pe {
+                        decode_radix64_simd(simd, &payload[ps..], pe - ps, rlen, regs, alpha, rdst);
+                    }
+                },
+            );
+        });
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn decode_prefix_raw_entry(
+    prefix: &PrefixFrame,
+    row_lens: &[u32],
+    row_out_offsets: &[u32],
+    offsets: &[u32],
+    payload: &[u8],
+    qs: [Quarter<'_>; 4],
+) {
+    dispatch!(Level::new(), simd => {
+        dispatch_prefix_cursor!(simd, prefix, |cursor| {
+            decode_prefix_rows_4q(
+                simd,
+                prefix,
+                row_lens,
+                row_out_offsets,
+                qs,
+                cursor,
+                |r, rlen, rdst| {
+                    if rlen > 0 {
+                        let ps = offsets[r] as usize;
+                        rdst[..rlen].copy_from_slice(&payload[ps..ps + rlen]);
+                    }
+                },
+            );
+        });
+    });
+}
+
+/// 4-quarter row-interleaved prefix + residual decoder with hoisted [`PrefixCursor`] and
+/// incremental output cursors (`q.p += row_lens[r]`, zero `row_out_offsets` loads in hot loop).
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn decode_prefix_sym_4quarter<S: Simd>(
+fn decode_prefix_rows_4q<S: Simd, C: PrefixCursor<S>>(
+    simd: S,
+    prefix: &PrefixFrame,
+    row_lens: &[u32],
+    row_out_offsets: &[u32],
+    [q0, q1, q2, q3]: [Quarter<'_>; 4],
+    cursor: C,
+    mut decode_res: impl FnMut(usize, usize, &mut [u8]),
+) {
+    const PAD: usize = 64;
+
+    let se0 = safe_quarter_end(
+        row_out_offsets,
+        q0.range.start,
+        q0.range.end,
+        q0.base,
+        q0.buf.len(),
+        PAD,
+    );
+    let se1 = safe_quarter_end(
+        row_out_offsets,
+        q1.range.start,
+        q1.range.end,
+        q1.base,
+        q1.buf.len(),
+        PAD,
+    );
+    let se2 = safe_quarter_end(
+        row_out_offsets,
+        q2.range.start,
+        q2.range.end,
+        q2.base,
+        q2.buf.len(),
+        PAD,
+    );
+    let se3 = safe_quarter_end(
+        row_out_offsets,
+        q3.range.start,
+        q3.range.end,
+        q3.base,
+        q3.buf.len(),
+        PAD,
+    );
+
+    let (mut c0, mut c1, mut c2, mut c3) = (cursor.clone(), cursor.clone(), cursor.clone(), cursor);
+    let (mut i0, mut i1, mut i2, mut i3) = (
+        q0.range.start,
+        q1.range.start,
+        q2.range.start,
+        q3.range.start,
+    );
+    let (mut p0, mut p1, mut p2, mut p3) = (0usize, 0usize, 0usize, 0usize);
+
+    while i0 < se0 && i1 < se1 && i2 < se2 && i3 < se3 {
+        let tot0 = row_lens[i0] as usize;
+        let plen0 = c0.write_prefix_fast(simd, i0, &mut q0.buf[p0..]);
+        decode_res(i0, tot0 - plen0, &mut q0.buf[p0 + plen0..]);
+        p0 += tot0;
+        i0 += 1;
+
+        let tot1 = row_lens[i1] as usize;
+        let plen1 = c1.write_prefix_fast(simd, i1, &mut q1.buf[p1..]);
+        decode_res(i1, tot1 - plen1, &mut q1.buf[p1 + plen1..]);
+        p1 += tot1;
+        i1 += 1;
+
+        let tot2 = row_lens[i2] as usize;
+        let plen2 = c2.write_prefix_fast(simd, i2, &mut q2.buf[p2..]);
+        decode_res(i2, tot2 - plen2, &mut q2.buf[p2 + plen2..]);
+        p2 += tot2;
+        i2 += 1;
+
+        let tot3 = row_lens[i3] as usize;
+        let plen3 = c3.write_prefix_fast(simd, i3, &mut q3.buf[p3..]);
+        decode_res(i3, tot3 - plen3, &mut q3.buf[p3 + plen3..]);
+        p3 += tot3;
+        i3 += 1;
+    }
+
+    for (range, base, buf) in [
+        (i0..q0.range.end, q0.base, q0.buf),
+        (i1..q1.range.end, q1.base, q1.buf),
+        (i2..q2.range.end, q2.base, q2.buf),
+        (i3..q3.range.end, q3.base, q3.buf),
+    ] {
+        for r in range {
+            let local = row_out_offsets[r] as usize - base;
+            let plen = copy_prefix_simd(simd, prefix, r, &mut buf[local..]);
+            let rlen = row_lens[r] as usize - plen;
+            if rlen > 0 {
+                decode_res(r, rlen, &mut buf[local + plen..]);
+            }
+        }
+    }
+}
+
+/// Find the largest batch end `be` in `start..=end` whose total residual byte length fits within
+/// `max_res_bytes` (capped at `MAX_ROWS` rows so empty-suffix batches stay bounded).
+#[inline(always)]
+fn next_prefix_batch_end(
+    prefix: &PrefixFrame,
+    row_lens: &[u32],
+    start: usize,
+    end: usize,
+    max_res_bytes: usize,
+) -> usize {
+    const MAX_ROWS: usize = 1024;
+    let lim = end.min(start + MAX_ROWS);
+    let mut acc = 0usize;
+    let mut be = start;
+    match &prefix.index {
+        PrefixIndex::Stride8 { prefix_lens } => {
+            while be < lim {
+                let rlen = row_lens[be] as usize - usize::from(prefix_lens[be]);
+                if acc + rlen > max_res_bytes {
+                    break;
+                }
+                acc += rlen;
+                be += 1;
+            }
+        }
+        PrefixIndex::Dict { row_anchors } => {
+            let anc_offs = &prefix.anchors.offsets;
+            while be < lim {
+                let id = usize::from(row_anchors[be]);
+                let plen = (anc_offs[id + 1] - anc_offs[id]) as usize;
+                let rlen = row_lens[be] as usize - plen;
+                if acc + rlen > max_res_bytes {
+                    break;
+                }
+                acc += rlen;
+                be += 1;
+            }
+        }
+    }
+    be
+}
+
+/// Stitch a batch of rows for one quarter: write hoisted cached prefixes and copy L1-hot decoded
+/// suffixes from `scratch` into `buf` starting at `p`.
+#[inline(always)]
+fn stitch_prefix_batch<S: Simd, C: PrefixCursor<S>>(
+    simd: S,
+    cursor: &mut C,
+    row_lens: &[u32],
+    range: Range<usize>,
+    scratch: &[u8],
+    buf: &mut [u8],
+    mut p: usize,
+) -> usize {
+    let mut sp = 0usize;
+    for r in range {
+        let tot = row_lens[r] as usize;
+        let plen = cursor.write_prefix_fast(simd, r, &mut buf[p..]);
+        let rlen = tot - plen;
+        if rlen > 0 {
+            let dst = &mut buf[p + plen..];
+            if rlen <= 32 {
+                u8x32::from_slice(simd, &scratch[sp..sp + 32]).store_slice(&mut dst[..32]);
+            } else if rlen <= 64 {
+                u8x32::from_slice(simd, &scratch[sp..sp + 32]).store_slice(&mut dst[..32]);
+                u8x32::from_slice(simd, &scratch[sp + 32..sp + 64]).store_slice(&mut dst[32..64]);
+            } else {
+                dst[..rlen].copy_from_slice(&scratch[sp..sp + rlen]);
+            }
+            sp += rlen;
+        }
+        p += tot;
+    }
+    p
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn decode_one_prefix_sym_row<S: Simd>(
+    simd: S,
+    prefix: &PrefixFrame,
+    dict: &SymDict,
+    row_lens: &[u32],
+    offsets: &[u32],
+    pay: &[u8],
+    r: usize,
+    buf: &mut [u8],
+    p: &mut usize,
+) {
+    let tot = row_lens[r] as usize;
+    let plen = copy_prefix_simd(simd, prefix, r, &mut buf[*p..]);
+    let (ts, te) = (offsets[r] as usize, offsets[r + 1] as usize);
+    if ts != te {
+        decode_sym_tokens(simd, dict, pay, ts, te, &mut buf[*p + plen..], tot - plen);
+    }
+    *p += tot;
+}
+
+/// Dispatch Pass 2 stitching for one quarter batch (`i..be`) by `(PrefixIndex, max_len)`.
+/// Called once per ~100-row batch (~1 ns), avoiding monomorphizing `decode_4quarter_u12/u8` 6x.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn stitch_prefix_batch_dispatch<S: Simd>(
+    simd: S,
+    prefix: &PrefixFrame,
+    row_lens: &[u32],
+    r0: Range<usize>,
+    s0: &[u8],
+    b0: &mut [u8],
+    p0: &mut usize,
+    r1: Range<usize>,
+    s1: &[u8],
+    b1: &mut [u8],
+    p1: &mut usize,
+    r2: Range<usize>,
+    s2: &[u8],
+    b2: &mut [u8],
+    p2: &mut usize,
+    r3: Range<usize>,
+    s3: &[u8],
+    b3: &mut [u8],
+    p3: &mut usize,
+) {
+    dispatch_prefix_cursor!(simd, prefix, |cursor| {
+        let mut c = cursor;
+        *p0 = stitch_prefix_batch(simd, &mut c, row_lens, r0, s0, b0, *p0);
+        *p1 = stitch_prefix_batch(simd, &mut c, row_lens, r1, s1, b1, *p1);
+        *p2 = stitch_prefix_batch(simd, &mut c, row_lens, r2, s2, b2, *p2);
+        *p3 = stitch_prefix_batch(simd, &mut c, row_lens, r3, s3, b3, *p3);
+    });
+}
+
+const PREFIX_SCRATCH_CAP: usize = 8192;
+
+thread_local! {
+    /// Reusable per-thread L1-resident 4x8 KB suffix scratch buffers (zero per-block `memset`).
+    static PREFIX_SYM_SCRATCH: RefCell<Box<[[u8; PREFIX_SCRATCH_CAP]; 4]>> =
+        RefCell::new(Box::new([[0u8; PREFIX_SCRATCH_CAP]; 4]));
+}
+
+/// L1-batched 2-pass 4-quarter SIMD decoder for `PrefixFrame + Sym` (`U8` and `U12`).
+///
+/// Pass 1 decodes balanced multi-row suffix batches across all four quarters using the flat
+/// 4-quarter `SymDict` decoders into four reusable 8 KB L1-resident scratch buffers (100% 4-way
+/// ILP with zero per-row uneven-suffix stalls and zero per-call zero-initialization). Pass 2
+/// stitches hoisted cached prefixes + L1-hot suffixes sequentially into each output quarter.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn decode_prefix_sym_batched_entry(
+    prefix: &PrefixFrame,
+    dict: &SymDict,
+    row_lens: &[u32],
+    row_out_offsets: &[u32],
+    offsets: &[u32],
+    pay: &[u8],
+    qs: [Quarter<'_>; 4],
+) {
+    PREFIX_SYM_SCRATCH.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            dispatch!(Level::new(), simd => {
+                decode_prefix_sym_batched(
+                    simd,
+                    prefix,
+                    dict,
+                    row_lens,
+                    row_out_offsets,
+                    offsets,
+                    pay,
+                    qs,
+                    &mut guard,
+                );
+            });
+        } else {
+            let mut fallback = [[0u8; PREFIX_SCRATCH_CAP]; 4];
+            dispatch!(Level::new(), simd => {
+                decode_prefix_sym_batched(
+                    simd,
+                    prefix,
+                    dict,
+                    row_lens,
+                    row_out_offsets,
+                    offsets,
+                    pay,
+                    qs,
+                    &mut fallback,
+                );
+            });
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn decode_prefix_sym_batched<S: Simd>(
     simd: S,
     prefix: &PrefixFrame,
     dict: &SymDict,
@@ -1072,8 +1827,45 @@ fn decode_prefix_sym_4quarter<S: Simd>(
     offsets: &[u32],
     pay: &[u8],
     [q0, q1, q2, q3]: [Quarter<'_>; 4],
+    scratch: &mut [[u8; PREFIX_SCRATCH_CAP]; 4],
 ) {
     const PAD: usize = 64;
+    const SCRATCH_LIM: usize = PREFIX_SCRATCH_CAP - 128;
+
+    let se0 = safe_quarter_end(
+        row_out_offsets,
+        q0.range.start,
+        q0.range.end,
+        q0.base,
+        q0.buf.len(),
+        PAD,
+    );
+    let se1 = safe_quarter_end(
+        row_out_offsets,
+        q1.range.start,
+        q1.range.end,
+        q1.base,
+        q1.buf.len(),
+        PAD,
+    );
+    let se2 = safe_quarter_end(
+        row_out_offsets,
+        q2.range.start,
+        q2.range.end,
+        q2.base,
+        q2.buf.len(),
+        PAD,
+    );
+    let se3 = safe_quarter_end(
+        row_out_offsets,
+        q3.range.start,
+        q3.range.end,
+        q3.base,
+        q3.buf.len(),
+        PAD,
+    );
+
+    let [s0, s1, s2, s3] = scratch;
 
     let (mut i0, mut i1, mut i2, mut i3) = (
         q0.range.start,
@@ -1081,196 +1873,94 @@ fn decode_prefix_sym_4quarter<S: Simd>(
         q2.range.start,
         q3.range.start,
     );
-    let (lim0, lim1, lim2, lim3) = (
-        q0.buf.len().saturating_sub(PAD),
-        q1.buf.len().saturating_sub(PAD),
-        q2.buf.len().saturating_sub(PAD),
-        q3.buf.len().saturating_sub(PAD),
-    );
-    let safe_q =
-        q0.buf.len() >= PAD && q1.buf.len() >= PAD && q2.buf.len() >= PAD && q3.buf.len() >= PAD;
+    let (mut p0, mut p1, mut p2, mut p3) = (0usize, 0usize, 0usize, 0usize);
 
-    if safe_q {
-        while i0 < q0.range.end && i1 < q1.range.end && i2 < q2.range.end && i3 < q3.range.end {
-            let mut p0 = row_out_offsets[i0] as usize - q0.base;
-            let mut p1 = row_out_offsets[i1] as usize - q1.base;
-            let mut p2 = row_out_offsets[i2] as usize - q2.base;
-            let mut p3 = row_out_offsets[i3] as usize - q3.base;
-            if row_out_offsets[i0 + 1] as usize - q0.base > lim0
-                || row_out_offsets[i1 + 1] as usize - q1.base > lim1
-                || row_out_offsets[i2 + 1] as usize - q2.base > lim2
-                || row_out_offsets[i3 + 1] as usize - q3.base > lim3
-            {
-                break;
+    while i0 < se0 && i1 < se1 && i2 < se2 && i3 < se3 {
+        let be0 = next_prefix_batch_end(prefix, row_lens, i0, se0, SCRATCH_LIM);
+        let be1 = next_prefix_batch_end(prefix, row_lens, i1, se1, SCRATCH_LIM);
+        let be2 = next_prefix_batch_end(prefix, row_lens, i2, se2, SCRATCH_LIM);
+        let be3 = next_prefix_batch_end(prefix, row_lens, i3, se3, SCRATCH_LIM);
+
+        if be0 == i0 || be1 == i1 || be2 == i2 || be3 == i3 {
+            if be0 == i0 {
+                decode_one_prefix_sym_row(
+                    simd, prefix, dict, row_lens, offsets, pay, i0, q0.buf, &mut p0,
+                );
+                i0 += 1;
             }
-            p0 += copy_prefix_simd(simd, prefix, i0, &mut q0.buf[p0..]);
-            p1 += copy_prefix_simd(simd, prefix, i1, &mut q1.buf[p1..]);
-            p2 += copy_prefix_simd(simd, prefix, i2, &mut q2.buf[p2..]);
-            p3 += copy_prefix_simd(simd, prefix, i3, &mut q3.buf[p3..]);
-
-            let (mut t0, te0) = (offsets[i0] as usize, offsets[i0 + 1] as usize);
-            let (mut t1, te1) = (offsets[i1] as usize, offsets[i1 + 1] as usize);
-            let (mut t2, te2) = (offsets[i2] as usize, offsets[i2 + 1] as usize);
-            let (mut t3, te3) = (offsets[i3] as usize, offsets[i3 + 1] as usize);
-
-            match dict.width {
-                SymWidth::U8 => {
-                    let (tbl256, lens256) = dict.tables_u8();
-                    while t0 + 4 <= te0
-                        && t1 + 4 <= te1
-                        && t2 + 4 <= te2
-                        && t3 + 4 <= te3
-                        && let (Some(k0), Some(k1), Some(k2), Some(k3)) = (
-                            pay.get(t0..).and_then(|s| s.first_chunk::<4>()),
-                            pay.get(t1..).and_then(|s| s.first_chunk::<4>()),
-                            pay.get(t2..).and_then(|s| s.first_chunk::<4>()),
-                            pay.get(t3..).and_then(|s| s.first_chunk::<4>()),
-                        )
-                        && let (Some(d0), Some(d1), Some(d2), Some(d3)) = (
-                            q0.buf
-                                .get_mut(p0..)
-                                .and_then(|s| s.first_chunk_mut::<128>()),
-                            q1.buf
-                                .get_mut(p1..)
-                                .and_then(|s| s.first_chunk_mut::<128>()),
-                            q2.buf
-                                .get_mut(p2..)
-                                .and_then(|s| s.first_chunk_mut::<128>()),
-                            q3.buf
-                                .get_mut(p3..)
-                                .and_then(|s| s.first_chunk_mut::<128>()),
-                        )
-                    {
-                        let (mut lp0, mut lp1, mut lp2, mut lp3) = (0usize, 0usize, 0usize, 0usize);
-                        for step in 0..4 {
-                            let (x0, x1, x2, x3) = (
-                                usize::from(k0[step]),
-                                usize::from(k1[step]),
-                                usize::from(k2[step]),
-                                usize::from(k3[step]),
-                            );
-                            u8x16::from_slice(simd, &tbl256[x0])
-                                .store_slice(&mut d0[lp0..lp0 + 16]);
-                            u8x16::from_slice(simd, &tbl256[x1])
-                                .store_slice(&mut d1[lp1..lp1 + 16]);
-                            u8x16::from_slice(simd, &tbl256[x2])
-                                .store_slice(&mut d2[lp2..lp2 + 16]);
-                            u8x16::from_slice(simd, &tbl256[x3])
-                                .store_slice(&mut d3[lp3..lp3 + 16]);
-                            lp0 += usize::from(lens256[x0] & 31);
-                            lp1 += usize::from(lens256[x1] & 31);
-                            lp2 += usize::from(lens256[x2] & 31);
-                            lp3 += usize::from(lens256[x3] & 31);
-                        }
-                        p0 += lp0;
-                        p1 += lp1;
-                        p2 += lp2;
-                        p3 += lp3;
-                        t0 += 4;
-                        t1 += 4;
-                        t2 += 4;
-                        t3 += 4;
-                    }
-                    while t0 < te0 && t1 < te1 && t2 < te2 && t3 < te3 {
-                        let (x0, x1, x2, x3) = (
-                            usize::from(pay[t0]),
-                            usize::from(pay[t1]),
-                            usize::from(pay[t2]),
-                            usize::from(pay[t3]),
-                        );
-                        u8x16::from_slice(simd, &tbl256[x0]).store_slice(&mut q0.buf[p0..p0 + 16]);
-                        u8x16::from_slice(simd, &tbl256[x1]).store_slice(&mut q1.buf[p1..p1 + 16]);
-                        u8x16::from_slice(simd, &tbl256[x2]).store_slice(&mut q2.buf[p2..p2 + 16]);
-                        u8x16::from_slice(simd, &tbl256[x3]).store_slice(&mut q3.buf[p3..p3 + 16]);
-                        p0 += usize::from(lens256[x0]);
-                        p1 += usize::from(lens256[x1]);
-                        p2 += usize::from(lens256[x2]);
-                        p3 += usize::from(lens256[x3]);
-                        t0 += 1;
-                        t1 += 1;
-                        t2 += 1;
-                        t3 += 1;
-                    }
-                    finish_u8_16(simd, &pay[t0..te0], tbl256, lens256, &mut q0.buf[p0..]);
-                    finish_u8_16(simd, &pay[t1..te1], tbl256, lens256, &mut q1.buf[p1..]);
-                    finish_u8_16(simd, &pay[t2..te2], tbl256, lens256, &mut q2.buf[p2..]);
-                    finish_u8_16(simd, &pay[t3..te3], tbl256, lens256, &mut q3.buf[p3..]);
-                }
-                SymWidth::U12 => {
-                    let (tbl, lens) = dict.tables_u12();
-                    let (sh0, sh1, sh2, sh3) =
-                        ((t0 & 1) * 4, (t1 & 1) * 4, (t2 & 1) * 4, (t3 & 1) * 4);
-                    let (mut b0, mut b1, mut b2, mut b3) =
-                        ((t0 * 3) >> 1, (t1 * 3) >> 1, (t2 * 3) >> 1, (t3 * 3) >> 1);
-                    while t0 + 2 <= te0
-                        && t1 + 2 <= te1
-                        && t2 + 2 <= te2
-                        && t3 + 2 <= te3
-                        && let (Some(w0_b), Some(w1_b), Some(w2_b), Some(w3_b)) = (
-                            pay.get(b0..).and_then(|s| s.first_chunk::<4>()),
-                            pay.get(b1..).and_then(|s| s.first_chunk::<4>()),
-                            pay.get(b2..).and_then(|s| s.first_chunk::<4>()),
-                            pay.get(b3..).and_then(|s| s.first_chunk::<4>()),
-                        )
-                        && let (Some(d0), Some(d1), Some(d2), Some(d3)) = (
-                            q0.buf.get_mut(p0..).and_then(|s| s.first_chunk_mut::<48>()),
-                            q1.buf.get_mut(p1..).and_then(|s| s.first_chunk_mut::<48>()),
-                            q2.buf.get_mut(p2..).and_then(|s| s.first_chunk_mut::<48>()),
-                            q3.buf.get_mut(p3..).and_then(|s| s.first_chunk_mut::<48>()),
-                        )
-                    {
-                        let w0 = u32::from_le_bytes(*w0_b) >> sh0;
-                        let w1 = u32::from_le_bytes(*w1_b) >> sh1;
-                        let w2 = u32::from_le_bytes(*w2_b) >> sh2;
-                        let w3 = u32::from_le_bytes(*w3_b) >> sh3;
-                        let (a0, a1, a2, a3) = (
-                            (w0 & 0xFFF) as usize,
-                            (w1 & 0xFFF) as usize,
-                            (w2 & 0xFFF) as usize,
-                            (w3 & 0xFFF) as usize,
-                        );
-                        let (c0, c1, c2, c3) = (
-                            ((w0 >> 12) & 0xFFF) as usize,
-                            ((w1 >> 12) & 0xFFF) as usize,
-                            ((w2 >> 12) & 0xFFF) as usize,
-                            ((w3 >> 12) & 0xFFF) as usize,
-                        );
-                        u8x16::from_slice(simd, &tbl[a0]).store_slice(&mut d0[0..16]);
-                        u8x16::from_slice(simd, &tbl[a1]).store_slice(&mut d1[0..16]);
-                        u8x16::from_slice(simd, &tbl[a2]).store_slice(&mut d2[0..16]);
-                        u8x16::from_slice(simd, &tbl[a3]).store_slice(&mut d3[0..16]);
-                        let lp0 = usize::from(lens[a0] & 31);
-                        let lp1 = usize::from(lens[a1] & 31);
-                        let lp2 = usize::from(lens[a2] & 31);
-                        let lp3 = usize::from(lens[a3] & 31);
-                        u8x16::from_slice(simd, &tbl[c0]).store_slice(&mut d0[lp0..lp0 + 16]);
-                        u8x16::from_slice(simd, &tbl[c1]).store_slice(&mut d1[lp1..lp1 + 16]);
-                        u8x16::from_slice(simd, &tbl[c2]).store_slice(&mut d2[lp2..lp2 + 16]);
-                        u8x16::from_slice(simd, &tbl[c3]).store_slice(&mut d3[lp3..lp3 + 16]);
-                        p0 += lp0 + usize::from(lens[c0] & 31);
-                        p1 += lp1 + usize::from(lens[c1] & 31);
-                        p2 += lp2 + usize::from(lens[c2] & 31);
-                        p3 += lp3 + usize::from(lens[c3] & 31);
-                        b0 += 3;
-                        b1 += 3;
-                        b2 += 3;
-                        b3 += 3;
-                        t0 += 2;
-                        t1 += 2;
-                        t2 += 2;
-                        t3 += 2;
-                    }
-                    finish_u12_tokens_16(simd, pay, t0, te0, tbl, lens, &mut q0.buf[p0..]);
-                    finish_u12_tokens_16(simd, pay, t1, te1, tbl, lens, &mut q1.buf[p1..]);
-                    finish_u12_tokens_16(simd, pay, t2, te2, tbl, lens, &mut q2.buf[p2..]);
-                    finish_u12_tokens_16(simd, pay, t3, te3, tbl, lens, &mut q3.buf[p3..]);
-                }
+            if be1 == i1 {
+                decode_one_prefix_sym_row(
+                    simd, prefix, dict, row_lens, offsets, pay, i1, q1.buf, &mut p1,
+                );
+                i1 += 1;
             }
-            i0 += 1;
-            i1 += 1;
-            i2 += 1;
-            i3 += 1;
+            if be2 == i2 {
+                decode_one_prefix_sym_row(
+                    simd, prefix, dict, row_lens, offsets, pay, i2, q2.buf, &mut p2,
+                );
+                i2 += 1;
+            }
+            if be3 == i3 {
+                decode_one_prefix_sym_row(
+                    simd, prefix, dict, row_lens, offsets, pay, i3, q3.buf, &mut p3,
+                );
+                i3 += 1;
+            }
+            continue;
         }
+
+        let (ts0, te0) = (offsets[i0] as usize, offsets[be0] as usize);
+        let (ts1, te1) = (offsets[i1] as usize, offsets[be1] as usize);
+        let (ts2, te2) = (offsets[i2] as usize, offsets[be2] as usize);
+        let (ts3, te3) = (offsets[i3] as usize, offsets[be3] as usize);
+
+        match dict.width {
+            SymWidth::U8 => {
+                dict.decode_4quarter_u8(
+                    simd,
+                    &pay[ts0..te0],
+                    s0,
+                    &pay[ts1..te1],
+                    s1,
+                    &pay[ts2..te2],
+                    s2,
+                    &pay[ts3..te3],
+                    s3,
+                );
+            }
+            SymWidth::U12 => {
+                dict.decode_4quarter_u12(
+                    simd, pay, ts0, te0, s0, ts1, te1, s1, ts2, te2, s2, ts3, te3, s3,
+                );
+            }
+        }
+
+        stitch_prefix_batch_dispatch(
+            simd,
+            prefix,
+            row_lens,
+            i0..be0,
+            &*s0,
+            q0.buf,
+            &mut p0,
+            i1..be1,
+            &*s1,
+            q1.buf,
+            &mut p1,
+            i2..be2,
+            &*s2,
+            q2.buf,
+            &mut p2,
+            i3..be3,
+            &*s3,
+            q3.buf,
+            &mut p3,
+        );
+
+        i0 = be0;
+        i1 = be1;
+        i2 = be2;
+        i3 = be3;
     }
 
     for (range, base, buf) in [
@@ -1304,6 +1994,12 @@ fn decode_prefix_general<S: Simd>(
     let nib_regs = match residuals {
         ResidualData::Nibble16 { alpha, .. } | ResidualData::SkeletonNibble16 { alpha, .. } => {
             Some(NibbleSimdRegs::load(simd, alpha))
+        }
+        _ => None,
+    };
+    let skel_regs = match residuals {
+        ResidualData::SkeletonNibble16 { skeleton, .. } => {
+            Some(SkeletonSimdRegs::load(simd, skeleton))
         }
         _ => None,
     };
@@ -1354,8 +2050,14 @@ fn decode_prefix_general<S: Simd>(
             } => {
                 let (ps, pe) = (offsets[r] as usize, offsets[r + 1] as usize);
                 if ps < pe {
-                    let Some(regs) = nib_regs else { unreachable!() };
-                    skeleton.decode_simd(simd, &payload[ps..pe], regs, alpha, rdst);
+                    let (Some(regs), Some(sregs)) = (nib_regs, skel_regs) else {
+                        unreachable!()
+                    };
+                    if sregs.fast && payload.len() - ps >= 16 {
+                        skeleton.decode_fast_simd(simd, &payload[ps..], regs, sregs, rdst);
+                    } else {
+                        skeleton.decode_simd(simd, &payload[ps..pe], regs, alpha, rdst);
+                    }
                 }
             }
             ResidualData::Radix64 {
@@ -1372,14 +2074,8 @@ fn decode_prefix_general<S: Simd>(
             }
         }
     }
-    if let Some(ex) = residuals.exceptions() {
-        for (r, raw) in ex.iter() {
-            let s = row_out_offsets[r] as usize + prefix.prefix_len(r);
-            out[s..s + raw.len()].copy_from_slice(raw);
-        }
-    }
+    patch_prefix_exceptions(residuals.exceptions(), prefix, row_out_offsets, out);
 }
-
 #[inline(always)]
 fn copy_prefix_simd<S: Simd>(simd: S, prefix: &PrefixFrame, r: usize, dst: &mut [u8]) -> usize {
     let (a_off, plen) = prefix.anchor_off_and_len(r);
