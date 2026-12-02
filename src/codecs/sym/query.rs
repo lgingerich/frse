@@ -404,7 +404,7 @@ pub(crate) fn sym_u12_tokens_eq(payload: &[u8], sa: usize, sb: usize, n_toks: us
 pub(crate) fn filter_contains_direct_sym(
     dict: &SymDict,
     f: &NfaFilter,
-    row_lens: &[u32],
+    row_out_offsets: &[u32],
     offsets: &[u32],
     payload: &[u8],
     num_rows: usize,
@@ -424,7 +424,7 @@ pub(crate) fn filter_contains_direct_sym(
                 }
                 let mut bits = 0u64;
                 for r in gs..ge {
-                    let rlen = row_lens[r] as usize;
+                    let rlen = (row_out_offsets[r + 1] - row_out_offsets[r]) as usize;
                     if rlen < nlen {
                         continue;
                     }
@@ -435,8 +435,9 @@ pub(crate) fn filter_contains_direct_sym(
                     if f.is_exact() {
                         bits |= 1u64 << (r - gs);
                     } else {
-                        if row_buf.len() < rlen + 64 {
-                            row_buf.resize(rlen + 64, 0);
+                        let need = rlen.saturating_add(64);
+                        if row_buf.len() < need {
+                            row_buf.resize(need, 0);
                         }
                         let len = dict.decode_ra_tokens(payload, ts, te, &mut row_buf);
                         if slice_contains(&row_buf[..len], needle) {
@@ -457,7 +458,7 @@ pub(crate) fn filter_contains_direct_sym(
                 }
                 let mut bits = 0u64;
                 for r in gs..ge {
-                    let rlen = row_lens[r] as usize;
+                    let rlen = (row_out_offsets[r + 1] - row_out_offsets[r]) as usize;
                     if rlen < nlen {
                         continue;
                     }
@@ -468,8 +469,9 @@ pub(crate) fn filter_contains_direct_sym(
                     if f.is_exact() {
                         bits |= 1u64 << (r - gs);
                     } else {
-                        if row_buf.len() < rlen + 64 {
-                            row_buf.resize(rlen + 64, 0);
+                        let need = rlen.saturating_add(64);
+                        if row_buf.len() < need {
+                            row_buf.resize(need, 0);
                         }
                         let len = dict.decode_ra_tokens(payload, ts, te, &mut row_buf);
                         if slice_contains(&row_buf[..len], needle) {

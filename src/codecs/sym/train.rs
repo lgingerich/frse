@@ -1,16 +1,18 @@
-//! Multi-round conflict-aware pair-merge symbol dictionary trainer.
+//! Multi-round conflict-aware pair-merge symbol dictionary trainer and unified scratch workspace.
 //!
-//! Uses a thread-local zero-alloc [`TrainScratch`] workspace, shared [`PhraseIndex`],
-//! flat phrase deduplication, conflict-aware pruning with lazy max-heap revalidation,
-//! and out-of-sample total wire-byte gating to select `SymWidth::U8` vs `SymWidth::U12`.
+//! Uses a reusable [`SymScratch`] workspace (either caller-supplied or lazy, releasable TLS),
+//! shared [`PhraseIndex`], flat phrase deduplication, conflict-aware pruning with lazy max-heap
+//! revalidation, and out-of-sample total wire-byte gating to select `SymWidth::U8` vs
+//! `SymWidth::U12`.
 
 use std::cell::RefCell;
 use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
+use std::sync::Arc;
 
 use super::encode::SymEncoder;
 use super::index::{IndexScratch, PhraseIndex};
-use super::{MAX_SYMS, SymDict, SymWidth, build_padded_tables};
+use super::{MAX_SYMS, SymDict, SymWidth};
 use crate::config::CodecConfig;
 use crate::util::bytes::{coprime_stride, fnv64_parts};
 
@@ -18,7 +20,41 @@ const HT2_SIZE: usize = 32_768;
 const HT2_MASK: usize = HT2_SIZE - 1;
 
 thread_local! {
-    static TRAIN_SCRATCH: RefCell<TrainScratch> = RefCell::new(TrainScratch::new());
+    static SYM_SCRATCH: RefCell<Option<Box<SymScratch>>> = const { RefCell::new(None) };
+}
+
+/// Lazy allocation slot holding a [`SymScratch`] workspace (allocated only on first `Sym` use).
+pub(crate) type SymScratchSlot = Option<Box<SymScratch>>;
+
+/// Run `f` with either an explicit caller-owned [`SymScratchSlot`] (touching zero TLS and
+/// allocating lazily on first use) or the lazily allocated thread-local scratch (using
+/// `try_borrow_mut` for re-entrancy safety).
+pub(crate) fn with_sym_scratch<R>(
+    explicit: Option<&mut SymScratchSlot>,
+    f: impl FnOnce(&mut SymScratch) -> R,
+) -> R {
+    if let Some(slot) = explicit {
+        let sc = slot.get_or_insert_with(|| Box::new(SymScratch::new()));
+        return f(sc);
+    }
+    SYM_SCRATCH.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            let sc = guard.get_or_insert_with(|| Box::new(SymScratch::new()));
+            f(sc)
+        } else {
+            let mut fallback = SymScratch::new();
+            f(&mut fallback)
+        }
+    })
+}
+
+/// Release the current thread's lazily allocated symbol training/encoding scratch buffer.
+pub(crate) fn release_sym_thread_scratch() {
+    SYM_SCRATCH.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            *guard = None;
+        }
+    });
 }
 
 /// Open-addressed deduplication set of byte slices stored inside `(dict_bytes, sym_slices)`.
@@ -94,7 +130,7 @@ impl FlatPhraseSet {
 }
 
 /// Candidate kind for conflict-aware pruning max-heap.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum CandKind {
     Single(u16),
     Pair(u16, u16, u32),
@@ -109,7 +145,9 @@ struct HeapCand {
 impl Ord for HeapCand {
     #[inline]
     fn cmp(&self, other: &Self) -> Ordering {
-        self.gain.cmp(&other.gain)
+        self.gain
+            .cmp(&other.gain)
+            .then_with(|| self.kind.cmp(&other.kind))
     }
 }
 
@@ -120,10 +158,10 @@ impl PartialOrd for HeapCand {
     }
 }
 
-/// Thread-local reusable training workspace eliminating per-block heap allocations during training.
-struct TrainScratch {
+/// Unified reusable scratch workspace shared by symbol dictionary training and batch encoding.
+pub(crate) struct SymScratch {
     index: PhraseIndex,
-    idx_scratch: IndexScratch,
+    pub(super) idx_scratch: IndexScratch,
     ht2_keys: Vec<u32>,
     ht2_vals: Vec<u32>,
     touched2: Vec<usize>,
@@ -138,8 +176,8 @@ struct TrainScratch {
     heap: BinaryHeap<HeapCand>,
 }
 
-impl TrainScratch {
-    fn new() -> Self {
+impl SymScratch {
+    pub(crate) fn new() -> Self {
         Self {
             index: PhraseIndex::with_buckets(2048),
             idx_scratch: IndexScratch::new(),
@@ -203,11 +241,11 @@ struct RoundParams {
 }
 
 impl SymDict {
-    /// Train the optimal zero-escape dictionary (`U8` vs `U12`) using multi-round conflict-aware
-    /// pair merging and out-of-sample total wire-byte gating.
+    /// Train a column-level seed dictionary (`U12` dictionaries automatically include all 256
+    /// single-byte fallback symbols so unseen bytes on future pages never break coverage).
     #[must_use]
-    pub(crate) fn train(rows: &[&[u8]], config: &CodecConfig) -> (Self, SymEncoder) {
-        Self::train_scaled(rows, 0, config)
+    pub(crate) fn train_seed(rows: &[&[u8]], config: &CodecConfig) -> (Arc<Self>, SymEncoder) {
+        Self::train_impl(rows, 0, config, true, None)
     }
 
     /// Train a zero-escape dictionary on `rows`, scaling symbol capacity and `U8` vs `U12` wire
@@ -217,10 +255,21 @@ impl SymDict {
         rows: &[&[u8]],
         target_raw_bytes: usize,
         config: &CodecConfig,
-    ) -> (Self, SymEncoder) {
+        scratch: Option<&mut SymScratchSlot>,
+    ) -> (Arc<Self>, SymEncoder) {
+        Self::train_impl(rows, target_raw_bytes, config, false, scratch)
+    }
+
+    fn train_impl(
+        rows: &[&[u8]],
+        target_raw_bytes: usize,
+        config: &CodecConfig,
+        universal_u12: bool,
+        scratch: Option<&mut SymScratchSlot>,
+    ) -> (Arc<Self>, SymEncoder) {
         let (scanned_raw, present) = scan_present_bytes(rows);
         if scanned_raw == 0 {
-            return (Self::empty(), SymEncoder::empty());
+            return (Arc::new(Self::empty()), SymEncoder::empty());
         }
         let total_raw = target_raw_bytes.max(scanned_raw);
         let distinct_bytes: usize = present.iter().map(|m| m.count_ones() as usize).sum();
@@ -240,10 +289,20 @@ impl SymDict {
             (distinct_bytes + 512).min(768)
         };
 
-        TRAIN_SCRATCH.with(|cell| {
-            let mut sc = cell.borrow_mut();
+        struct TrainShort2Guard<'a>(&'a mut SymScratch);
+        impl Drop for TrainShort2Guard<'_> {
+            #[inline]
+            fn drop(&mut self) {
+                self.0.idx_scratch.clear_short2();
+            }
+        }
+
+        with_sym_scratch(scratch, |sc| {
+            // RAII guard ensures `idx_scratch.short2` is restored to all `u16::MAX` even on unwind.
+            let guard = TrainShort2Guard(sc);
+            let sc = &mut *guard.0;
             let (mut single_code, present_bytes, n_present) =
-                init_single_byte_generation(&mut sc, present);
+                init_single_byte_generation(sc, present);
 
             for round in 0..rounds {
                 let round_cap = if round == 0 {
@@ -256,7 +315,7 @@ impl SymDict {
                 let is_final_round = round + 1 == rounds;
 
                 let new_merges = run_generation_round(
-                    &mut sc,
+                    sc,
                     &samples,
                     &mut single_code,
                     &present_bytes[..n_present],
@@ -274,31 +333,43 @@ impl SymDict {
             }
 
             let (active_wide_syms, u12_est_total) =
-                measure_wide_candidate(&mut sc, &samples, &single_code, total_raw, scale);
+                measure_wide_candidate(sc, &samples, &single_code, total_raw, scale);
 
             if !allow_u12 {
                 let u8_selected = select_top_u8_syms(&sc.sym_slices, &sc.usage, distinct_bytes);
-                return build_final_dict(
+                build_final_dict(
                     &sc.dict_bytes,
                     &sc.sym_slices,
                     &sc.usage,
                     &u8_selected,
                     SymWidth::U8,
-                );
+                    None,
+                )
+            } else {
+                let (u8_selected, u8_est_total) =
+                    evaluate_u8_candidate(sc, &samples, distinct_bytes, scale);
+
+                let (selected, width) = if active_wide_syms.len() <= 256 {
+                    (&active_wide_syms[..], SymWidth::U8)
+                } else if (u8_est_total as f64) <= (u12_est_total as f64) * 1.03 {
+                    (&u8_selected[..], SymWidth::U8)
+                } else {
+                    (&active_wide_syms[..], SymWidth::U12)
+                };
+                let missing_singles = if universal_u12 && width == SymWidth::U12 {
+                    Some(present)
+                } else {
+                    None
+                };
+                build_final_dict(
+                    &sc.dict_bytes,
+                    &sc.sym_slices,
+                    &sc.usage,
+                    selected,
+                    width,
+                    missing_singles,
+                )
             }
-
-            let (u8_selected, u8_est_total) =
-                evaluate_u8_candidate(&mut sc, &samples, distinct_bytes, total_raw);
-
-            choose_and_build_dict(
-                &sc.dict_bytes,
-                &sc.sym_slices,
-                &sc.usage,
-                &active_wide_syms,
-                &u8_selected,
-                u8_est_total,
-                u12_est_total,
-            )
         })
     }
 }
@@ -372,7 +443,7 @@ fn collect_training_sample<'a>(
 }
 
 fn init_single_byte_generation(
-    sc: &mut TrainScratch,
+    sc: &mut SymScratch,
     present: [u64; 4],
 ) -> ([u16; 256], [u8; 256], usize) {
     sc.dict_bytes.clear();
@@ -395,7 +466,7 @@ fn init_single_byte_generation(
 }
 
 fn run_generation_round(
-    sc: &mut TrainScratch,
+    sc: &mut SymScratch,
     samples: &[&[u8]],
     single_code: &mut [u16; 256],
     present_bytes: &[u8],
@@ -484,7 +555,7 @@ fn run_generation_round(
     }
 
     let mut new_merges = 0usize;
-    let TrainScratch {
+    let SymScratch {
         dict_bytes,
         sym_slices,
         next_bytes,
@@ -564,7 +635,7 @@ fn run_generation_round(
 }
 
 fn measure_wide_candidate(
-    sc: &mut TrainScratch,
+    sc: &mut SymScratch,
     samples: &[&[u8]],
     single_code: &[u16; 256],
     total_raw: usize,
@@ -628,10 +699,10 @@ fn select_top_u8_syms(
 }
 
 fn evaluate_u8_candidate(
-    sc: &mut TrainScratch,
+    sc: &mut SymScratch,
     samples: &[&[u8]],
     distinct_bytes: usize,
-    total_raw: usize,
+    scale: f64,
 ) -> (Vec<usize>, usize) {
     let u8_selected = select_top_u8_syms(&sc.sym_slices, &sc.usage, distinct_bytes);
 
@@ -650,39 +721,13 @@ fn evaluate_u8_candidate(
     sc.index
         .rebuild_sparse(&mut sc.idx_scratch, &sc.next_bytes, &sc.next_slices);
     let mut u8_tokens = 0usize;
-    let mut u8_probe_bytes = 0usize;
     for &row in samples {
         sc.tokenize(row, true, &u8_single);
         u8_tokens += sc.tok_buf.len();
-        u8_probe_bytes += row.len();
-        if u8_probe_bytes >= 16 * 1024 {
-            break;
-        }
     }
-    let u8_scale = (total_raw as f64) / (u8_probe_bytes.max(1) as f64);
     let u8_dict_wire = 4 + u8_selected.len() + sc.next_bytes.len();
-    let u8_est_total = u8_dict_wire + ((u8_tokens as f64) * u8_scale) as usize;
+    let u8_est_total = u8_dict_wire + ((u8_tokens as f64) * scale) as usize;
     (u8_selected, u8_est_total)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn choose_and_build_dict(
-    dict_bytes: &[u8],
-    sym_slices: &[(usize, usize)],
-    usage: &[u64],
-    active_wide_syms: &[usize],
-    u8_selected: &[usize],
-    u8_est_total: usize,
-    u12_est_total: usize,
-) -> (SymDict, SymEncoder) {
-    let (selected, width) = if active_wide_syms.len() <= 256 {
-        (active_wide_syms, SymWidth::U8)
-    } else if (u8_est_total as f64) <= (u12_est_total as f64) * 1.03 {
-        (u8_selected, SymWidth::U8)
-    } else {
-        (active_wide_syms, SymWidth::U12)
-    };
-    build_final_dict(dict_bytes, sym_slices, usage, selected, width)
 }
 
 fn build_final_dict(
@@ -691,39 +736,63 @@ fn build_final_dict(
     usage: &[u64],
     selected: &[usize],
     width: SymWidth,
-) -> (SymDict, SymEncoder) {
+    universal_present: Option<[u64; 4]>,
+) -> (Arc<SymDict>, SymEncoder) {
     // Assign the lowest symbol IDs to the most frequent symbols so hot phrases pack tightly
     // into the first cache lines of `table16` / `lens_pad` (deterministic tie-break by index).
     let mut ordered = selected.to_vec();
     ordered.sort_unstable_by_key(|&idx| (Reverse(usage.get(idx).copied().unwrap_or(0)), idx));
 
-    let n_syms = ordered.len();
-    let mut bytes = Vec::with_capacity(n_syms * 10 + 32);
-    let mut offsets = Vec::with_capacity(n_syms);
-    let mut lens = Vec::with_capacity(n_syms);
-    let mut max_len = 0u8;
-
-    for &old_idx in &ordered {
-        let (o, l) = sym_slices[old_idx];
-        offsets.push(bytes.len() as u32);
-        bytes.extend_from_slice(&dict_bytes[o..o + l]);
-        lens.push(l as u8);
-        max_len = max_len.max(l as u8);
+    let mut missing_bytes = Vec::new();
+    if let Some(present) = universal_present {
+        for b in 0u16..256 {
+            if ((present[usize::from(b >> 6)] >> (b & 63)) & 1) == 0 {
+                missing_bytes.push(b as u8);
+            }
+        }
+        // Evict lowest-usage multi-byte phrases if needed to fit all 256 single bytes in 4096.
+        if ordered.len() + missing_bytes.len() > MAX_SYMS {
+            let mut to_drop = ordered.len() + missing_bytes.len() - MAX_SYMS;
+            let mut i = ordered.len();
+            while to_drop > 0 && i > 0 {
+                i -= 1;
+                if sym_slices[ordered[i]].1 > 1 {
+                    ordered.remove(i);
+                    to_drop -= 1;
+                }
+            }
+        }
     }
 
-    let (lens_pad, table16) = build_padded_tables(width, &bytes, &offsets, &lens);
-    bytes.resize(bytes.len() + 32, 0);
+    let n_syms = ordered.len() + missing_bytes.len();
+    let cap = match width {
+        SymWidth::U8 => 256,
+        SymWidth::U12 => MAX_SYMS,
+    };
+    let mut lens_pad = vec![0u8; cap];
+    let mut table16 = vec![[0u8; 16]; cap];
+    let mut max_len = 0u8;
 
-    let dict = SymDict {
+    for (dst_id, &old_idx) in ordered.iter().enumerate() {
+        let (o, l) = sym_slices[old_idx];
+        lens_pad[dst_id] = l as u8;
+        table16[dst_id][..l].copy_from_slice(&dict_bytes[o..o + l]);
+        max_len = max_len.max(l as u8);
+    }
+    for (offset, &b) in missing_bytes.iter().enumerate() {
+        let dst_id = ordered.len() + offset;
+        lens_pad[dst_id] = 1;
+        table16[dst_id][0] = b;
+        max_len = max_len.max(1);
+    }
+
+    let dict = Arc::new(SymDict {
         width,
-        bytes,
-        offsets,
-        lens,
         lens_pad,
         table16,
         n_syms,
         max_len,
-    };
-    let enc = SymEncoder::from_dict(&dict);
-    (dict, enc)
+    });
+    let encoder = SymEncoder::from_dict(Arc::clone(&dict));
+    (dict, encoder)
 }

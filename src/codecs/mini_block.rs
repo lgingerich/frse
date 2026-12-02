@@ -322,9 +322,22 @@ impl MiniBlockIds {
             });
         }
         let raw_packed = reader.read_bytes(plen)?;
-        let mut packed_data = Vec::with_capacity(plen + 8);
+
+        // Validate packed IDs before allocating padded storage when an out-of-bounds ID is
+        // representable in `bw` bits. When `max_id == 2^bw`, every `bw`-bit ID is `< max_id`.
+        let full_power_of_two = bw > 0 && (1u64 << bw) == (max_id as u64);
+        if !full_power_of_two && bw == 8 && raw_packed.iter().any(|&b| usize::from(b) >= max_id) {
+            return Err(MiniBlockError::Corrupt {
+                detail: "mini-block packed ID out of anchor bounds",
+            });
+        }
+
+        let padded_len = plen.checked_add(8).ok_or(MiniBlockError::Corrupt {
+            detail: "mini-block padded payload overflow",
+        })?;
+        let mut packed_data = Vec::with_capacity(padded_len);
         packed_data.extend_from_slice(raw_packed);
-        packed_data.resize(plen + 8, 0);
+        packed_data.resize(padded_len, 0);
 
         let mini = Self {
             bit_width,
@@ -335,16 +348,18 @@ impl MiniBlockIds {
             id_mask: bit_mask(bit_width),
         };
 
-        let mut grp_buf = [0u32; 64];
-        for g in 0..n_groups {
-            if mini.group_const[g] == PACKED_GROUP {
-                let count = (num_rows - g * 64).min(64);
-                mini.unpack_group(g, count, &mut grp_buf);
-                for &id in grp_buf.iter().take(count) {
-                    if (id as usize) >= max_id {
-                        return Err(MiniBlockError::Corrupt {
-                            detail: "mini-block packed ID out of anchor bounds",
-                        });
+        if !full_power_of_two && bw != 8 {
+            let mut grp_buf = [0u32; 64];
+            for g in 0..n_groups {
+                if mini.group_const[g] == PACKED_GROUP {
+                    let count = (num_rows - g * 64).min(64);
+                    mini.unpack_group(g, count, &mut grp_buf);
+                    for &id in grp_buf.iter().take(count) {
+                        if (id as usize) >= max_id {
+                            return Err(MiniBlockError::Corrupt {
+                                detail: "mini-block packed ID out of anchor bounds",
+                            });
+                        }
                     }
                 }
             }
@@ -410,6 +425,15 @@ mod tests {
         assert_eq!(
             MiniBlockIds::read_wire(&mut r, 64, 300).map(|_| ()),
             bad_width("mini-block bit_width does not match the anchor count")
+        );
+
+        // Corrupt a packed 8-bit ID to exceed max_id (200).
+        let mut bad_u8_wire = wire.clone();
+        *bad_u8_wire.last_mut().unwrap() = 200;
+        let mut r = WireReader::new(&bad_u8_wire);
+        assert_eq!(
+            MiniBlockIds::read_wire(&mut r, 64, 200).map(|_| ()),
+            bad_width("mini-block packed ID out of anchor bounds")
         );
 
         let mut wire = Vec::new();

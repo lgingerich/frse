@@ -107,16 +107,18 @@ impl Alpha64 {
     /// with zero trailing padding bits.
     #[must_use]
     pub(crate) fn is_canonical(&self, comp: &[u8], n: usize, digits: usize) -> bool {
-        let tail_bits = (n * 6) % 8;
+        let tail_bits = (((n as u64) * 6) & 7) as u32;
         if tail_bits != 0 && comp.last().is_some_and(|&b| b >> tail_bits != 0) {
             return false;
         }
         digits >= 64
             || (0..n).all(|i| {
-                let bit = i * 6;
-                let lo = u16::from(comp[bit >> 3]);
-                let hi = u16::from(comp.get((bit >> 3) + 1).copied().unwrap_or(0));
-                usize::from(((lo | (hi << 8)) >> (bit & 7)) & 0x3F) < digits
+                let bit = (i as u64) * 6;
+                let byte_idx = (bit >> 3) as usize;
+                let shift = (bit & 7) as u32;
+                let lo = u16::from(comp[byte_idx]);
+                let hi = u16::from(comp.get(byte_idx + 1).copied().unwrap_or(0));
+                usize::from(((lo | (hi << 8)) >> shift) & 0x3F) < digits
             })
     }
 }

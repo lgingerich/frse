@@ -1,8 +1,8 @@
 //! FRSE (Framed Residual String Encoding) — portable-SIMD columnar string compression
 //! (`fearless_simd`) with strict `O(1)` random access and compressed-domain query execution.
 //!
-//! Public API: [`FrseCodec`], [`FrseBlock`], [`SeedDictionary`], [`CodecConfig`], [`CodecError`],
-//! [`AnchorMode`], [`ResidualMode`], and [`SymWidth`].
+//! Public API: [`FrseCodec`], [`FrseBlock`], [`SeedDictionary`], [`CodecConfig`], [`CodecScratch`],
+//! [`release_thread_scratch`], [`CodecError`], [`AnchorMode`], [`ResidualMode`], and [`SymWidth`].
 //!
 //! Internal architecture is organized in three strict dependency tiers:
 //! - `util`: Pure byte/bitmap primitives, `FRSE` wire I/O (`WireSink`/`WireReader`), and low-level
@@ -37,7 +37,9 @@ mod config;
 mod errors;
 mod util;
 
-pub use block::{AnchorMode, FrseBlock, FrseCodec, ResidualMode};
+pub use block::{
+    AnchorMode, CodecScratch, FrseBlock, FrseCodec, ResidualMode, release_thread_scratch,
+};
 pub use codecs::sym::{SeedDictionary, SymWidth};
 pub use config::CodecConfig;
 pub use errors::CodecError;

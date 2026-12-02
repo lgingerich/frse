@@ -11,5 +11,6 @@ mod corpus;
 mod parquet_codecs;
 
 mod baselines_roundtrip;
+mod codec_invariants;
 mod roundtrip;
 mod wire_safety;

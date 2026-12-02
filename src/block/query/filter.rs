@@ -5,7 +5,10 @@ use std::cmp::Ordering;
 
 use fearless_simd::{Level, dispatch, prelude::*, u8x16};
 
-use super::super::{AnchorTable, BlockData, FrseBlock, PrefixIndex, ResidualData};
+use super::super::{
+    AnchorTable, BlockData, FrseBlock, PrefixIndex, ResidualData, raw_row_span, row_len,
+    skel_row_span,
+};
 use crate::codecs::mini_block::{GroupKind, MiniBlockIds};
 use crate::codecs::radix::{
     NibbleNeedleSimd, NibbleSimdRegs, Radix64SimdRegs, RadixExceptions, decode_radix64_simd,
@@ -46,9 +49,8 @@ impl FrseBlock {
         }
         let BlockData::Framed {
             prefix,
-            row_lens,
+            row_out_offsets,
             residuals,
-            ..
         } = &self.data
         else {
             unreachable!()
@@ -63,11 +65,12 @@ impl FrseBlock {
                     exceptions,
                 } => {
                     if skeleton.matches_row(needle, alpha) {
-                        let mut packed =
-                            Vec::with_capacity(usize::from(skeleton.var_len).div_ceil(2));
+                        let skel_plen = usize::from(skeleton.var_len).div_ceil(2);
+                        let mut packed = Vec::with_capacity(skel_plen);
                         skeleton.encode(needle, alpha, &mut packed);
+                        let offs_ref = offsets.as_deref();
                         for r in 0..self.num_rows {
-                            let (ps, pe) = (offsets[r] as usize, offsets[r + 1] as usize);
+                            let (ps, pe) = skel_row_span(offs_ref, skel_plen, r);
                             if ps < pe && &payload[ps..pe] == packed.as_slice() {
                                 set_bit(out_bitmap, r);
                             }
@@ -83,19 +86,19 @@ impl FrseBlock {
                     exceptions,
                 } => {
                     if alpha.covers(needle) {
-                        let nlen = needle.len() as u32;
+                        let nlen = needle.len();
                         if nlen == 0 {
-                            for (r, &rl) in row_lens.iter().enumerate().take(self.num_rows) {
-                                if rl == 0 {
+                            for r in 0..self.num_rows {
+                                if row_len(row_out_offsets, r) == 0 {
                                     set_bit(out_bitmap, r);
                                 }
                             }
                         } else {
-                            let mut packed = Vec::with_capacity(needle.len().div_ceil(2));
+                            let mut packed = Vec::with_capacity(nlen.div_ceil(2));
                             alpha.encode(needle, &mut packed);
                             for r in 0..self.num_rows {
                                 let (ps, pe) = (offsets[r] as usize, offsets[r + 1] as usize);
-                                if row_lens[r] == nlen
+                                if row_len(row_out_offsets, r) == nlen
                                     && ps < pe
                                     && &payload[ps..pe] == packed.as_slice()
                                 {
@@ -114,19 +117,20 @@ impl FrseBlock {
                     exceptions,
                 } => {
                     if alpha.covers(needle) {
-                        let nlen = needle.len() as u32;
+                        let nlen = needle.len();
                         if nlen == 0 {
-                            for (r, &rl) in row_lens.iter().enumerate().take(self.num_rows) {
-                                if rl == 0 {
+                            for r in 0..self.num_rows {
+                                if row_len(row_out_offsets, r) == 0 {
                                     set_bit(out_bitmap, r);
                                 }
                             }
                         } else {
-                            let mut packed = Vec::with_capacity((needle.len() * 6).div_ceil(8));
+                            let mut packed =
+                                Vec::with_capacity(((nlen as u64) * 6).div_ceil(8) as usize);
                             alpha.encode(needle, &mut packed);
                             for r in 0..self.num_rows {
                                 let (ps, pe) = (offsets[r] as usize, offsets[r + 1] as usize);
-                                if row_lens[r] == nlen
+                                if row_len(row_out_offsets, r) == nlen
                                     && ps < pe
                                     && &payload[ps..pe] == packed.as_slice()
                                 {
@@ -141,9 +145,9 @@ impl FrseBlock {
                 _ => {}
             }
         }
-        let nlen = needle.len() as u32;
-        for (r, &rl) in row_lens.iter().enumerate().take(self.num_rows) {
-            if rl == nlen && self.eq(r, needle) {
+        let nlen = needle.len();
+        for r in 0..self.num_rows {
+            if row_len(row_out_offsets, r) == nlen && self.eq(r, needle) {
                 set_bit(out_bitmap, r);
             }
         }
@@ -166,9 +170,8 @@ impl FrseBlock {
         }
         let BlockData::Framed {
             prefix,
-            row_lens,
+            row_out_offsets,
             residuals,
-            ..
         } = &self.data
         else {
             unreachable!()
@@ -210,13 +213,15 @@ impl FrseBlock {
                             Verdict::Reject
                         };
                     }
-                    let plen_u32 = prefix_needle.len() as u32;
+                    let plen = prefix_needle.len();
                     for (r, &aid) in row_anchors.iter().enumerate() {
                         match anc_verdict[usize::from(aid)] {
                             Verdict::Reject => {}
                             Verdict::Accept => set_bit(out_bitmap, r),
                             Verdict::Undecided => {
-                                if row_lens[r] >= plen_u32 && self.starts_with(r, prefix_needle) {
+                                if row_len(row_out_offsets, r) >= plen
+                                    && self.starts_with(r, prefix_needle)
+                                {
                                     set_bit(out_bitmap, r);
                                 }
                             }
@@ -229,10 +234,10 @@ impl FrseBlock {
         match residuals {
             ResidualData::Empty => {}
             ResidualData::Raw { offsets, payload } => {
+                let offs_ref = offsets.as_deref();
                 for r in 0..self.num_rows {
-                    if payload[offsets[r] as usize..offsets[r + 1] as usize]
-                        .starts_with(prefix_needle)
-                    {
+                    let (ps, pe) = raw_row_span(offs_ref, row_out_offsets, r);
+                    if payload[ps..pe].starts_with(prefix_needle) {
                         set_bit(out_bitmap, r);
                     }
                 }
@@ -243,7 +248,7 @@ impl FrseBlock {
                 payload,
             } => {
                 let verdicts = dict.build_prefix_verdicts(prefix_needle);
-                let plen = prefix_needle.len() as u32;
+                let plen = prefix_needle.len();
                 scan_sym_verdicts(
                     dict,
                     &verdicts,
@@ -251,7 +256,7 @@ impl FrseBlock {
                     payload,
                     self.num_rows,
                     out_bitmap,
-                    |r| (row_lens[r] < plen).then_some(false),
+                    |r| (row_len(row_out_offsets, r) < plen).then_some(false),
                     |ts, te| sym_early_exit_starts_with(dict, payload, ts, te, prefix_needle),
                 );
             }
@@ -269,7 +274,7 @@ impl FrseBlock {
                     let full = plen / 2;
                     for r in 0..self.num_rows {
                         let (ps, pe) = (offsets[r] as usize, offsets[r + 1] as usize);
-                        if (row_lens[r] as usize) < plen || ps == pe {
+                        if row_len(row_out_offsets, r) < plen || ps == pe {
                             continue;
                         }
                         let comp = &payload[ps..pe];
@@ -295,11 +300,11 @@ impl FrseBlock {
                     let plen = prefix_needle.len();
                     let d0 = alpha.inv[usize::from(prefix_needle[0])];
                     let full_bytes = (plen / 4) * 3;
-                    let mut r64_pref = Vec::with_capacity((plen * 6).div_ceil(8));
+                    let mut r64_pref = Vec::with_capacity(((plen as u64) * 6).div_ceil(8) as usize);
                     alpha.encode(prefix_needle, &mut r64_pref);
                     for r in 0..self.num_rows {
                         let (ps, pe) = (offsets[r] as usize, offsets[r + 1] as usize);
-                        if (row_lens[r] as usize) < plen || ps == pe {
+                        if row_len(row_out_offsets, r) < plen || ps == pe {
                             continue;
                         }
                         let comp = &payload[ps..pe];
@@ -334,11 +339,13 @@ impl FrseBlock {
                 if normal_ok {
                     let nib0 = alpha.inv[usize::from(prefix_needle[0])];
                     let first_is_var = (skeleton.const_mask & 1) == 0;
+                    let skel_plen = usize::from(skeleton.var_len).div_ceil(2);
+                    let offs_ref = offsets.as_deref();
                     let mut row_buf = [0u8; 64];
                     dispatch!(Level::new(), simd => {
                         let regs = NibbleSimdRegs::load(simd, alpha);
                         for r in 0..self.num_rows {
-                            let (ps, pe) = (offsets[r] as usize, offsets[r + 1] as usize);
+                            let (ps, pe) = skel_row_span(offs_ref, skel_plen, r);
                             if ps == pe {
                                 continue;
                             }
@@ -371,9 +378,8 @@ impl FrseBlock {
         }
         let BlockData::Framed {
             prefix,
-            row_lens,
+            row_out_offsets,
             residuals,
-            ..
         } = &self.data
         else {
             unreachable!()
@@ -420,7 +426,7 @@ impl FrseBlock {
                         payload,
                         self.num_rows,
                         out_bitmap,
-                        |r| (row_lens[r] == 0).then_some(true),
+                        |r| (row_len(row_out_offsets, r) == 0).then_some(true),
                         |ts, te| sym_early_exit_cmp(dict, payload, ts, te, bound) == Ordering::Less,
                     );
                     return;
@@ -433,7 +439,7 @@ impl FrseBlock {
                 } => {
                     let b0 = bound[0];
                     for r in 0..self.num_rows {
-                        if row_lens[r] == 0 {
+                        if row_len(row_out_offsets, r) == 0 {
                             set_bit(out_bitmap, r);
                             continue;
                         }
@@ -457,7 +463,7 @@ impl FrseBlock {
                 } => {
                     let b0 = bound[0];
                     for r in 0..self.num_rows {
-                        if row_lens[r] == 0 {
+                        if row_len(row_out_offsets, r) == 0 {
                             set_bit(out_bitmap, r);
                             continue;
                         }
@@ -502,10 +508,12 @@ impl FrseBlock {
                     }
                     let mut row_buf = [0u8; 64];
                     let tlen = usize::from(skeleton.total_len);
+                    let skel_plen = usize::from(skeleton.var_len).div_ceil(2);
+                    let offs_ref = offsets.as_deref();
                     dispatch!(Level::new(), simd => {
                         let regs = NibbleSimdRegs::load(simd, alpha);
                         for r in 0..self.num_rows {
-                            let (ps, pe) = (offsets[r] as usize, offsets[r + 1] as usize);
+                            let (ps, pe) = skel_row_span(offs_ref, skel_plen, r);
                             if ps == pe {
                                 continue;
                             }
@@ -562,9 +570,8 @@ impl FrseBlock {
 
         let BlockData::Framed {
             prefix,
-            row_lens,
+            row_out_offsets,
             residuals,
-            ..
         } = &self.data
         else {
             unreachable!()
@@ -575,14 +582,13 @@ impl FrseBlock {
             match residuals {
                 ResidualData::Empty => {}
                 ResidualData::Raw { offsets, payload } => {
+                    let offs_ref = offsets.as_deref();
                     for r in 0..self.num_rows {
-                        if (row_lens[r] as usize) >= nlen
-                            && slice_contains(
-                                &payload[offsets[r] as usize..offsets[r + 1] as usize],
-                                needle,
-                            )
-                        {
-                            set_bit(out_bitmap, r);
+                        if row_len(row_out_offsets, r) >= nlen {
+                            let (ps, pe) = raw_row_span(offs_ref, row_out_offsets, r);
+                            if slice_contains(&payload[ps..pe], needle) {
+                                set_bit(out_bitmap, r);
+                            }
                         }
                     }
                 }
@@ -595,7 +601,7 @@ impl FrseBlock {
                     filter_contains_direct_sym(
                         dict,
                         &nfa,
-                        row_lens,
+                        row_out_offsets,
                         offsets,
                         payload,
                         self.num_rows,
@@ -613,7 +619,7 @@ impl FrseBlock {
                         dispatch!(Level::new(), simd => {
                             let pat = NibbleNeedleSimd::prepare(simd, needle, alpha, true);
                             for r in 0..self.num_rows {
-                                let rlen = row_lens[r] as usize;
+                                let rlen = row_len(row_out_offsets, r);
                                 let (ps, pe) = (offsets[r] as usize, offsets[r + 1] as usize);
                                 if rlen < nlen || ps == pe {
                                     continue;
@@ -646,13 +652,14 @@ impl FrseBlock {
                         dispatch!(Level::new(), simd => {
                             let regs = Radix64SimdRegs::load(simd, alpha);
                             for r in 0..self.num_rows {
-                                let rlen = row_lens[r] as usize;
+                                let rlen = row_len(row_out_offsets, r);
                                 let (ps, pe) = (offsets[r] as usize, offsets[r + 1] as usize);
                                 if rlen < nlen || ps == pe {
                                     continue;
                                 }
-                                if row_buf.len() < rlen + 64 {
-                                    row_buf.resize(rlen + 64, 0);
+                                let needed = rlen.saturating_add(64);
+                                if row_buf.len() < needed {
+                                    row_buf.resize(needed, 0);
                                 }
                                 decode_radix64_simd(
                                     simd,
@@ -692,11 +699,13 @@ impl FrseBlock {
                             usize::from(skeleton.total_len),
                             usize::from(skeleton.var_len),
                         );
+                        let skel_plen = vlen.div_ceil(2);
+                        let offs_ref = offsets.as_deref();
                         dispatch!(Level::new(), simd => {
                             let regs = NibbleSimdRegs::load(simd, alpha);
                             let pat = NibbleNeedleSimd::prepare(simd, needle, alpha, nib_ok);
                             for r in 0..self.num_rows {
-                                let (ps, pe) = (offsets[r] as usize, offsets[r + 1] as usize);
+                                let (ps, pe) = skel_row_span(offs_ref, skel_plen, r);
                                 if ps == pe {
                                     continue;
                                 }
@@ -750,7 +759,7 @@ impl FrseBlock {
 
         let mut row_buf = vec![0u8; 512];
         for r in 0..self.num_rows {
-            let rlen = row_lens[r] as usize;
+            let rlen = row_len(row_out_offsets, r);
             if rlen < nlen {
                 continue;
             }
@@ -795,8 +804,9 @@ impl FrseBlock {
                     continue;
                 }
             }
-            if row_buf.len() < rlen + 64 {
-                row_buf.resize(rlen + 64, 0);
+            let needed = rlen.saturating_add(64);
+            if row_buf.len() < needed {
+                row_buf.resize(needed, 0);
             }
             let len = self.decode_row_into_slice(r, &mut row_buf);
             if slice_contains(&row_buf[..len], needle) {

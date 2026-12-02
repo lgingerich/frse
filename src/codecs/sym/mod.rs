@@ -4,7 +4,7 @@
 //! Submodules:
 //! - [`errors`]: Typed symbol wire and stream validation errors ([`SymError`](errors::SymError)).
 //! - [`index`]: Shared lossless 4-way cache-line `Hash3` (+ overflow) and `Short2` phrase matcher.
-//! - [`train`]: Multi-round conflict-aware pair-merge dictionary trainer.
+//! - [`train`]: Multi-round conflict-aware pair-merge dictionary trainer and unified scratch.
 //! - [`encode`]: Greedy zero-escape `U8` / `U12` single-slice and uniform batch encoders.
 //! - [`decode`]: Fixed-size 16B-stride `fearless_simd` and `O(1)` random-access decoders.
 //! - [`wire`]: `SymDict` / `SeedDictionary` serialization, deserialization, and stream validation.
@@ -18,13 +18,14 @@ pub(crate) mod query;
 mod train;
 mod wire;
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 pub(crate) use encode::SymEncoder;
 pub(crate) use query::{
     Verdict, filter_contains_direct_sym, scan_sym_verdicts, sym_early_exit_cmp, sym_early_exit_eq,
     sym_early_exit_starts_with, sym_u12_tokens_eq,
 };
+pub(crate) use train::{SymScratchSlot, release_sym_thread_scratch};
 
 use crate::config::CodecConfig;
 
@@ -61,12 +62,6 @@ pub enum SymWidth {
 #[derive(Debug, Clone)]
 pub(crate) struct SymDict {
     pub(crate) width: SymWidth,
-    /// Flat contiguous phrase bytes (padded +32B for safe unaligned reads).
-    pub(crate) bytes: Vec<u8>,
-    /// Start offset in `bytes` for each code `0..n_syms`.
-    pub(crate) offsets: Vec<u32>,
-    /// Exact phrase lengths (`0..n_syms`, each in `1..=16`).
-    pub(crate) lens: Vec<u8>,
     /// Fixed-width padded lengths (`256` for `U8`, `4096` for `U12`) for zero-bounds-check lookup.
     pub(crate) lens_pad: Vec<u8>,
     /// Fixed-width padded 16B-stride phrase entries (`256` for `U8`, `4096` for `U12`).
@@ -83,10 +78,15 @@ pub(crate) struct SymDict {
 /// per-page dictionary storage overhead on the wire. Each block encoded with an external seed
 /// records its 64-bit [`fingerprint`](Self::fingerprint) so mismatched seeds fail fast with
 /// [`CodecError::SeedMismatch`](crate::CodecError::SeedMismatch).
+///
+/// Dictionaries trained with [`SymWidth::U12`] include fallback entries for all 256 single-byte
+/// values (`0..=255`) so unseen bytes on future pages never trigger per-page fallback training.
+/// On [`from_bytes`](Self::from_bytes), the encoder lookup table is constructed lazily on first
+/// encode so read-only query/decode paths pay zero encoder memory or CPU.
 #[derive(Debug, Clone)]
 pub struct SeedDictionary {
     pub(crate) dict: Arc<SymDict>,
-    pub(crate) encoder: Arc<SymEncoder>,
+    pub(super) encoder: Arc<OnceLock<SymEncoder>>,
     pub(super) fingerprint: u64,
 }
 
@@ -94,13 +94,21 @@ impl SeedDictionary {
     /// Train a reusable column-level seed dictionary from representative sample rows.
     #[must_use]
     pub fn train(sample_rows: &[&[u8]], config: &CodecConfig) -> Self {
-        let (dict, encoder) = SymDict::train(sample_rows, config);
+        let (dict, encoder) = SymDict::train_seed(sample_rows, config);
         let fingerprint = dict.fingerprint();
         Self {
-            dict: Arc::new(dict),
-            encoder: Arc::new(encoder),
+            dict,
+            encoder: Arc::new(OnceLock::from(encoder)),
             fingerprint,
         }
+    }
+
+    /// Borrow (or lazily construct on first encode) the greedy encoder for this seed dictionary.
+    #[inline]
+    #[must_use]
+    pub(crate) fn encoder(&self) -> &SymEncoder {
+        self.encoder
+            .get_or_init(|| SymEncoder::from_dict(Arc::clone(&self.dict)))
     }
 
     /// Number of symbols in this seed dictionary.
@@ -115,33 +123,11 @@ impl SeedDictionary {
         self.dict.width
     }
 
-    /// 64-bit FNV-1a fingerprint of the serialized dictionary bytes.
+    /// Deterministic 64-bit SipHash-2-4 fingerprint of the canonical dictionary wire bytes.
     #[must_use]
     pub const fn fingerprint(&self) -> u64 {
         self.fingerprint
     }
-}
-
-pub(super) fn build_padded_tables(
-    width: SymWidth,
-    bytes: &[u8],
-    offsets: &[u32],
-    lens: &[u8],
-) -> (Vec<u8>, Vec<[u8; 16]>) {
-    let n_syms = lens.len();
-    let cap = match width {
-        SymWidth::U8 => 256,
-        SymWidth::U12 => MAX_SYMS,
-    };
-    let mut lens_pad = vec![0u8; cap];
-    lens_pad[..n_syms].copy_from_slice(lens);
-    let mut table16 = vec![[0u8; 16]; cap];
-    for i in 0..n_syms {
-        let off = offsets[i] as usize;
-        let l = usize::from(lens[i]);
-        table16[i][..l].copy_from_slice(&bytes[off..off + l]);
-    }
-    (lens_pad, table16)
 }
 
 impl SymDict {
@@ -150,9 +136,6 @@ impl SymDict {
     pub(crate) fn empty() -> Self {
         Self {
             width: SymWidth::U8,
-            bytes: vec![0u8; 32],
-            offsets: Vec::new(),
-            lens: Vec::new(),
             lens_pad: vec![0u8; 256],
             table16: vec![[0u8; 16]; 256],
             n_syms: 0,
@@ -170,14 +153,26 @@ impl SymDict {
         }
     }
 
-    /// Packed payload byte length for `total_tokens` continuous symbols.
+    /// Packed payload byte length for `total_tokens` continuous symbols (overflow-safe on 32-bit).
     #[inline(always)]
     #[must_use]
     pub(crate) const fn payload_byte_len(&self, total_tokens: usize) -> usize {
         match self.width {
             SymWidth::U8 => total_tokens,
-            SymWidth::U12 => (total_tokens * 3).div_ceil(2),
+            SymWidth::U12 => ((total_tokens as u64) * 3).div_ceil(2) as usize,
         }
+    }
+
+    /// Tight `O(1)` upper bound on the number of raw bytes a compressed payload of `comp_len` bytes
+    /// can expand to under this dictionary.
+    #[inline(always)]
+    #[must_use]
+    pub(crate) const fn max_decoded_bytes(&self, comp_len: usize) -> u64 {
+        let max_tokens = match self.width {
+            SymWidth::U8 => comp_len as u64,
+            SymWidth::U12 => ((comp_len as u64) * 2) / 3,
+        };
+        max_tokens.saturating_mul(self.max_len as u64)
     }
 
     /// Fixed 256-entry padded decode tables for zero-bounds-check `U8` lookup.
@@ -210,8 +205,7 @@ impl SymDict {
     #[inline(always)]
     #[must_use]
     pub(crate) fn phrase(&self, idx: usize) -> &[u8] {
-        let off = self.offsets[idx] as usize;
-        let len = usize::from(self.lens[idx]);
-        &self.bytes[off..off + len]
+        let len = usize::from(self.lens_pad[idx]);
+        &self.table16[idx][..len]
     }
 }

@@ -5,27 +5,33 @@
 //! ([`CountingSink`]), guaranteeing `compressed_bytes() == to_bytes().len()` by construction.
 
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use super::errors::BlockError;
 use super::{
     AnchorMode, AnchorTable, BlockData, FrseBlock, PrefixFrame, PrefixIndex, ResidualData,
-    ResidualMode, WIRE_MAGIC,
+    ResidualMode, WIRE_MAGIC, WIRE_VERSION, row_len,
 };
 use crate::codecs::mini_block::{GroupKind, MiniBlockIds};
 use crate::codecs::radix::{Alpha16, Alpha64, RadixExceptions, SkeletonTemplate};
+use crate::codecs::sym::errors::SymError;
 use crate::codecs::sym::{SeedDictionary, SymDict};
 use crate::errors::CodecError;
-use crate::util::bytes::fnv1a_64;
 use crate::util::wire::{
     CountingSink, WireReader, WireSink, read_compact_u16_slice, read_compact_u32_lens,
-    read_compact_u32_slice, write_compact_u16_slice, write_compact_u32_lens,
-    write_compact_u32_slice,
+    write_compact_u16_slice, write_compact_u32_lens,
 };
 
 /// Decoded `FRSE` 1-byte header flags.
 ///
-/// Bit layout:
+/// Header layout (11 bytes):
+/// - `0..4`: magic (`b"FRSE"`)
+/// - `4`: wire format version (`WIRE_VERSION = 1`)
+/// - `5`: `flags` byte (below)
+/// - `6`: `ext_flags` reserved extension byte (must be `0` in version `1`)
+/// - `7..11`: `num_rows` (`u32` little-endian)
+///
+/// `flags` bit layout:
 /// - `0..=1`: [`AnchorMode`] (`0 = WholeDict`, `1 = Stride8Prefix`, `2 = PrefixDict`, `3 = Direct`)
 /// - `2`: `anchor_wire_compressed`
 /// - `3`: `uses_external_seed`
@@ -114,11 +120,13 @@ impl FrseBlock {
 
     fn write_wire(&self, out: &mut impl WireSink) {
         let (anchor_wire_compressed, has_exceptions) = match &self.data {
-            BlockData::WholeDict { anchors, .. } => (anchors.wire_compressed, false),
+            BlockData::WholeDict { anchors, .. } => (anchors.is_wire_compressed(), false),
             BlockData::Framed {
                 prefix, residuals, ..
             } => (
-                prefix.as_ref().is_some_and(|p| p.anchors.wire_compressed),
+                prefix
+                    .as_ref()
+                    .is_some_and(|p| p.anchors.is_wire_compressed()),
                 residuals.exceptions().is_some(),
             ),
         };
@@ -131,7 +139,9 @@ impl FrseBlock {
         };
 
         out.extend_bytes(&WIRE_MAGIC);
+        out.push_byte(WIRE_VERSION);
         out.push_byte(flags.encode());
+        out.push_byte(0u8); // reserved extension flags
         out.write_u32_le(self.num_rows as u32);
 
         // 1. Symbol dictionary (external 8B fingerprint or inline SymDict when needed).
@@ -168,14 +178,13 @@ impl FrseBlock {
             }
             BlockData::Framed {
                 prefix,
-                row_lens,
+                row_out_offsets,
                 residuals,
-                ..
             } => {
                 if let Some(p) = prefix {
                     write_anchor_table(&p.anchors, out);
                 }
-                write_compact_u32_slice(row_lens, out);
+                write_compact_u32_lens(row_out_offsets, out);
                 if let Some(p) = prefix {
                     match &p.index {
                         PrefixIndex::Stride8 { prefix_lens } => {
@@ -199,12 +208,23 @@ impl FrseBlock {
                         out.extend_bytes(&payload[..raw_len]);
                     }
                     ResidualData::SkeletonNibble16 {
+                        skeleton,
                         offsets,
                         payload,
                         exceptions,
                         ..
+                    } => {
+                        if let Some(ex) = exceptions {
+                            ex.write_wire(out);
+                        }
+                        let raw_len = match offsets {
+                            Some(o) => o[self.num_rows] as usize,
+                            None => self.num_rows * usize::from(skeleton.var_len).div_ceil(2),
+                        };
+                        out.write_u32_le(raw_len as u32);
+                        out.extend_bytes(&payload[..raw_len]);
                     }
-                    | ResidualData::Nibble16 {
+                    ResidualData::Nibble16 {
                         offsets,
                         payload,
                         exceptions,
@@ -224,7 +244,10 @@ impl FrseBlock {
                         out.extend_bytes(&payload[..raw_len]);
                     }
                     ResidualData::Raw { offsets, payload } => {
-                        let raw_len = offsets[self.num_rows] as usize;
+                        let raw_len = offsets
+                            .as_deref()
+                            .map_or(row_out_offsets[self.num_rows], |o| o[self.num_rows])
+                            as usize;
                         out.write_u32_le(raw_len as u32);
                         out.extend_bytes(&payload[..raw_len]);
                     }
@@ -250,12 +273,20 @@ impl FrseBlock {
         buf: &[u8],
         external_seed: Option<&SeedDictionary>,
     ) -> Result<Self, BlockError> {
-        if buf.len() < 9 || buf[0..4] != WIRE_MAGIC {
+        if buf.len() < 11 || buf[0..4] != WIRE_MAGIC {
             return Err(BlockError::InvalidHeader);
         }
         let mut reader = WireReader::new(buf);
         let _magic = reader.read_array::<4>()?;
+        let version = reader.read_u8()?;
+        if version != WIRE_VERSION {
+            return Err(BlockError::InvalidHeader);
+        }
         let flags = HeaderFlags::decode(reader.read_u8()?)?;
+        let ext_flags = reader.read_u8()?;
+        if ext_flags != 0 {
+            return Err(BlockError::InvalidHeader);
+        }
         let num_rows = reader.read_u32_le()? as usize;
 
         // 1. Symbol dictionary or external seed verification.
@@ -330,7 +361,10 @@ impl FrseBlock {
             reader.finish()?;
 
             let n_groups = ids.group_count();
-            let mut group_out_offsets = Vec::with_capacity(n_groups + 1);
+            let grp_cap = n_groups.checked_add(1).ok_or(BlockError::Corrupt {
+                detail: "WholeDict group count overflow",
+            })?;
+            let mut group_out_offsets = Vec::with_capacity(grp_cap);
             group_out_offsets.push(0u32);
             let mut total_acc = 0u32;
             let mut grp_buf = [0u32; 64];
@@ -362,7 +396,7 @@ impl FrseBlock {
                 group_out_offsets.push(total_acc);
             }
 
-            return Self {
+            let blk = Self {
                 num_rows,
                 total_raw_bytes: total_acc as usize,
                 sym_dict,
@@ -373,21 +407,15 @@ impl FrseBlock {
                     group_out_offsets,
                 },
                 wire_bytes: buf.len(),
-            }
-            .into_canonical();
+            };
+            debug_assert_eq!(blk.compute_wire_bytes(), buf.len());
+            return Ok(blk);
         }
 
         // 4b. Framed path (`Stride8Prefix`, `PrefixDict`, or `Direct`).
-        let row_lens = read_compact_u32_slice(&mut reader, num_rows)?;
-        let mut row_out_offsets = Vec::with_capacity(num_rows + 1);
-        row_out_offsets.push(0u32);
-        let mut acc = 0u32;
-        for &l in &row_lens {
-            acc = acc.checked_add(l).ok_or(BlockError::Corrupt {
-                detail: "total uncompressed block size exceeds u32::MAX",
-            })?;
-            row_out_offsets.push(acc);
-        }
+        // Single-pass canonical prefix-sum read (no intermediate `row_lens` allocation).
+        let row_out_offsets = read_compact_u32_lens(&mut reader, num_rows)?;
+        let total_raw_bytes = row_out_offsets[num_rows] as usize;
 
         let prefix = match flags.anchor_mode {
             AnchorMode::Stride8Prefix => {
@@ -403,10 +431,10 @@ impl FrseBlock {
                 }
                 let prefix_lens = read_compact_u16_slice(&mut reader, num_rows)?;
                 for (r, &plen) in prefix_lens.iter().enumerate() {
-                    let p = u32::from(plen);
+                    let p = usize::from(plen);
                     let anc_idx = r >> 3;
-                    let anc_len = anchors.offsets[anc_idx + 1] - anchors.offsets[anc_idx];
-                    if p > row_lens[r] || p > anc_len {
+                    let anc_len = anchors.len_of(anc_idx);
+                    if p > row_len(&row_out_offsets, r) || p > anc_len {
                         return Err(BlockError::Corrupt {
                             detail: "Stride8Prefix row prefix length exceeds row or anchor length",
                         });
@@ -442,7 +470,7 @@ impl FrseBlock {
                             detail: "PrefixDict row anchor ID out of bounds",
                         });
                     }
-                    if anchors.len_of(id) > row_lens[r] as usize {
+                    if anchors.len_of(id) > row_len(&row_out_offsets, r) {
                         return Err(BlockError::Corrupt {
                             detail: "PrefixDict row prefix length exceeds row length",
                         });
@@ -462,7 +490,7 @@ impl FrseBlock {
             flags.residual_mode,
             flags.has_exceptions,
             num_rows,
-            &row_lens,
+            &row_out_offsets,
             prefix.as_ref(),
             sym_dict.as_ref(),
             alpha16,
@@ -471,40 +499,29 @@ impl FrseBlock {
         )?;
         reader.finish()?;
 
-        Self {
+        let blk = Self {
             num_rows,
-            total_raw_bytes: acc as usize,
+            total_raw_bytes,
             sym_dict,
             external_seed_fingerprint,
             data: BlockData::Framed {
                 prefix,
-                row_lens,
                 row_out_offsets,
                 residuals,
             },
             wire_bytes: buf.len(),
-        }
-        .into_canonical()
-    }
-
-    /// Reject blocks whose wire bytes parse but differ in size from what `to_bytes` emits (e.g.
-    /// non-minimal integer widths), so `compressed_bytes() == to_bytes().len()` always holds.
-    fn into_canonical(self) -> Result<Self, BlockError> {
-        if self.compute_wire_bytes() == self.wire_bytes {
-            Ok(self)
-        } else {
-            Err(BlockError::Corrupt {
-                detail: "non-canonical encoding (wire size differs from re-serialized size)",
-            })
-        }
+        };
+        debug_assert_eq!(blk.compute_wire_bytes(), buf.len());
+        Ok(blk)
     }
 }
 
 fn write_anchor_table(anchors: &AnchorTable, out: &mut impl WireSink) {
+    let wire = anchors.raw_wire_bytes();
     out.write_u32_le(anchors.count() as u32);
     write_compact_u32_lens(&anchors.offsets, out);
-    out.write_u32_le(anchors.wire_payload.len() as u32);
-    out.extend_bytes(&anchors.wire_payload);
+    out.write_u32_le(wire.len() as u32);
+    out.extend_bytes(wire);
 }
 
 fn read_anchor_table(
@@ -516,38 +533,47 @@ fn read_anchor_table(
     let n_anc = reader.read_u32_le()? as usize;
     let offsets = read_compact_u32_lens(reader, n_anc)?;
     let wlen = reader.read_u32_le()? as usize;
-    let wire_payload = reader.read_bytes(wlen)?.to_vec();
+    let raw_wire = reader.read_bytes(wlen)?;
     let raw_anc_len = offsets[n_anc] as usize;
 
-    let data = if wire_compressed {
+    let (data, wire_compressed_buf) = if wire_compressed {
         let Some(dict) = sym_dict else {
             return Err(BlockError::Corrupt {
                 detail: "compressed anchor payload missing SymDict",
             });
         };
-        // Validate before allocating to prevent OOM from a bogus `raw_anc_len`.
-        dict.validate_payload(&wire_payload, raw_anc_len)?;
-        let mut buf = vec![0u8; raw_anc_len + 64];
-        dict.decode_checked(&wire_payload, raw_anc_len, &mut buf)?;
-        buf
+        // O(1) expansion bound before allocating so a forged `raw_anc_len` cannot trigger OOM.
+        if (raw_anc_len as u64) > dict.max_decoded_bytes(wlen) {
+            return Err(BlockError::Sym(SymError::Corrupt {
+                detail: "symbol payload decoded length does not match row length",
+            }));
+        }
+        let padded = raw_anc_len.checked_add(64).ok_or(BlockError::Corrupt {
+            detail: "anchor table length overflow",
+        })?;
+        let mut buf = vec![0u8; padded];
+        // Single-pass validation + decoding (no redundant pre-scan).
+        dict.decode_checked(raw_wire, raw_anc_len, &mut buf)?;
+        (buf, Some(raw_wire.to_vec()))
     } else {
         if wlen != raw_anc_len {
             return Err(BlockError::Corrupt {
                 detail: "uncompressed anchor payload length mismatch",
             });
         }
-        let mut buf = Vec::with_capacity(raw_anc_len + 64);
-        buf.extend_from_slice(&wire_payload);
-        buf.resize(raw_anc_len + 64, 0);
-        buf
+        let padded = raw_anc_len.checked_add(64).ok_or(BlockError::Corrupt {
+            detail: "anchor table length overflow",
+        })?;
+        let mut buf = Vec::with_capacity(padded);
+        buf.extend_from_slice(raw_wire);
+        buf.resize(padded, 0);
+        (buf, None)
     };
 
     let mut max_len = 0usize;
-    let mut hashes = Vec::new();
     if is_whole_dict {
         // ID equality stands in for value equality (`row_eq`, `cmp_rows`, `filter_eq`),
-        // so every dictionary value must be unique.
-        hashes.reserve(n_anc);
+        // so every dictionary value must be unique. FNV-1a hashes are deferred lazily.
         let mut seen = HashSet::with_capacity(n_anc);
         for i in 0..n_anc {
             let s = &data[offsets[i] as usize..offsets[i + 1] as usize];
@@ -557,7 +583,6 @@ fn read_anchor_table(
                 });
             }
             max_len = max_len.max(s.len());
-            hashes.push(fnv1a_64(s));
         }
     } else {
         for w in offsets.windows(2) {
@@ -568,9 +593,8 @@ fn read_anchor_table(
     Ok(AnchorTable {
         data,
         offsets,
-        hashes,
-        wire_payload,
-        wire_compressed,
+        hashes: OnceLock::new(),
+        wire_compressed: wire_compressed_buf,
         max_len,
     })
 }
@@ -598,7 +622,7 @@ fn read_residuals(
     mode: ResidualMode,
     has_exceptions: bool,
     num_rows: usize,
-    row_lens: &[u32],
+    row_out_offsets: &[u32],
     prefix: Option<&PrefixFrame>,
     sym_dict: Option<&Arc<SymDict>>,
     alpha16: Option<Box<Alpha16>>,
@@ -607,7 +631,7 @@ fn read_residuals(
 ) -> Result<ResidualData, BlockError> {
     let res_len = |r: usize| -> usize {
         let plen = prefix.map_or(0, |p| p.prefix_len(r));
-        row_lens[r] as usize - plen
+        row_len(row_out_offsets, r) - plen
     };
 
     if mode == ResidualMode::Empty {
@@ -627,11 +651,23 @@ fn read_residuals(
         None
     };
 
+    let offs_cap = num_rows.checked_add(1).ok_or(BlockError::Corrupt {
+        detail: "residual offset count overflow",
+    })?;
     let mut ex_cursor = 0usize;
-    let offsets = match mode {
-        ResidualMode::Sym => read_compact_u32_lens(reader, num_rows)?,
+    let (offsets_opt, expected_plen): (Option<Vec<u32>>, usize) = match mode {
+        ResidualMode::Sym => {
+            let Some(dict) = sym_dict else {
+                return Err(BlockError::Corrupt {
+                    detail: "Sym residual mode present without symbol dictionary",
+                });
+            };
+            let offs = read_compact_u32_lens(reader, num_rows)?;
+            let expected = dict.checked_payload_byte_len(offs[num_rows] as usize)?;
+            (Some(offs), expected)
+        }
         ResidualMode::Nibble16 => {
-            let mut offs = Vec::with_capacity(num_rows + 1);
+            let mut offs = Vec::with_capacity(offs_cap);
             offs.push(0u32);
             let mut acc = 0u32;
             for r in 0..num_rows {
@@ -652,7 +688,7 @@ fn read_residuals(
                 })?;
                 offs.push(acc);
             }
-            offs
+            (Some(offs), acc as usize)
         }
         ResidualMode::SkeletonNibble16 => {
             let Some(skel) = &skeleton else {
@@ -665,36 +701,51 @@ fn read_residuals(
                     detail: "skeleton template has zero variable positions",
                 });
             }
-            let skel_plen = usize::from(skel.var_len).div_ceil(2) as u32;
-            let mut offs = Vec::with_capacity(num_rows + 1);
-            offs.push(0u32);
-            let mut acc = 0u32;
-            for r in 0..num_rows {
-                if let Some(ex) = exceptions.as_deref()
-                    && let Some(ei) = next_exception_idx(Some(ex), &mut ex_cursor, r)
-                {
-                    if ex.len_of(ei) != res_len(r) {
+            let skel_plen = usize::from(skel.var_len).div_ceil(2);
+            if exceptions.is_none() {
+                for r in 0..num_rows {
+                    if res_len(r) != usize::from(skel.total_len) {
                         return Err(BlockError::Corrupt {
-                            detail: "radix exception byte length does not match row residual length",
+                            detail: "SkeletonNibble16 residual length mismatch",
                         });
                     }
-                    offs.push(acc);
-                    continue;
                 }
-                if res_len(r) != usize::from(skel.total_len) {
-                    return Err(BlockError::Corrupt {
-                        detail: "SkeletonNibble16 residual length mismatch",
-                    });
-                }
-                acc = acc.checked_add(skel_plen).ok_or(BlockError::Corrupt {
+                let expected = num_rows.checked_mul(skel_plen).ok_or(BlockError::Corrupt {
                     detail: "residual payload offset overflow",
                 })?;
-                offs.push(acc);
+                (None, expected)
+            } else {
+                let skel_plen_u32 = skel_plen as u32;
+                let mut offs = Vec::with_capacity(offs_cap);
+                offs.push(0u32);
+                let mut acc = 0u32;
+                for r in 0..num_rows {
+                    if let Some(ex) = exceptions.as_deref()
+                        && let Some(ei) = next_exception_idx(Some(ex), &mut ex_cursor, r)
+                    {
+                        if ex.len_of(ei) != res_len(r) {
+                            return Err(BlockError::Corrupt {
+                                detail: "radix exception byte length does not match row residual length",
+                            });
+                        }
+                        offs.push(acc);
+                        continue;
+                    }
+                    if res_len(r) != usize::from(skel.total_len) {
+                        return Err(BlockError::Corrupt {
+                            detail: "SkeletonNibble16 residual length mismatch",
+                        });
+                    }
+                    acc = acc.checked_add(skel_plen_u32).ok_or(BlockError::Corrupt {
+                        detail: "residual payload offset overflow",
+                    })?;
+                    offs.push(acc);
+                }
+                (Some(offs), acc as usize)
             }
-            offs
         }
         ResidualMode::Radix64 => {
-            let mut offs = Vec::with_capacity(num_rows + 1);
+            let mut offs = Vec::with_capacity(offs_cap);
             offs.push(0u32);
             let mut acc = 0u32;
             for r in 0..num_rows {
@@ -718,35 +769,29 @@ fn read_residuals(
                 })?;
                 offs.push(acc);
             }
-            offs
+            (Some(offs), acc as usize)
         }
         ResidualMode::Raw => {
-            let mut offs = Vec::with_capacity(num_rows + 1);
-            offs.push(0u32);
-            let mut acc = 0u32;
-            for r in 0..num_rows {
-                acc = acc
-                    .checked_add(res_len(r) as u32)
-                    .ok_or(BlockError::Corrupt {
-                        detail: "residual payload offset overflow",
-                    })?;
-                offs.push(acc);
+            if prefix.is_none() {
+                (None, row_out_offsets[num_rows] as usize)
+            } else {
+                let mut offs = Vec::with_capacity(offs_cap);
+                offs.push(0u32);
+                let mut acc = 0u32;
+                for r in 0..num_rows {
+                    acc = acc
+                        .checked_add(res_len(r) as u32)
+                        .ok_or(BlockError::Corrupt {
+                            detail: "residual payload offset overflow",
+                        })?;
+                    offs.push(acc);
+                }
+                (Some(offs), acc as usize)
             }
-            offs
         }
         ResidualMode::Empty => unreachable!(),
     };
 
-    let expected_plen = if mode == ResidualMode::Sym {
-        let Some(dict) = sym_dict else {
-            return Err(BlockError::Corrupt {
-                detail: "Sym residual mode present without symbol dictionary",
-            });
-        };
-        dict.checked_payload_byte_len(offsets[num_rows] as usize)?
-    } else {
-        offsets[num_rows] as usize
-    };
     let plen = reader.read_u32_le()? as usize;
     if expected_plen != plen {
         return Err(BlockError::Corrupt {
@@ -754,6 +799,9 @@ fn read_residuals(
         });
     }
     let raw_payload = reader.read_bytes(plen)?;
+    let padded_plen = plen.checked_add(32).ok_or(BlockError::Corrupt {
+        detail: "residual payload length overflow",
+    })?;
 
     // Validate every non-exception row's payload bytes against its mode.
     let mut val_ex = 0usize;
@@ -764,10 +812,13 @@ fn read_residuals(
                     detail: "Sym residual mode present without symbol dictionary",
                 });
             };
+            let Some(offsets) = offsets_opt else {
+                unreachable!()
+            };
             dict.validate_rows_stream(raw_payload, &offsets, num_rows, res_len)?;
-            let mut payload = Vec::with_capacity(plen + 32);
+            let mut payload = Vec::with_capacity(padded_plen);
             payload.extend_from_slice(raw_payload);
-            payload.resize(plen + 32, 0);
+            payload.resize(padded_plen, 0);
             Ok(ResidualData::Sym {
                 dict: Arc::clone(dict),
                 offsets,
@@ -779,6 +830,9 @@ fn read_residuals(
                 return Err(BlockError::Corrupt {
                     detail: "Nibble16 residual mode missing alphabet",
                 });
+            };
+            let Some(offsets) = offsets_opt else {
+                unreachable!()
             };
             let digits = alpha.digits();
             for r in 0..num_rows {
@@ -792,9 +846,9 @@ fn read_residuals(
                     });
                 }
             }
-            let mut payload = Vec::with_capacity(plen + 32);
+            let mut payload = Vec::with_capacity(padded_plen);
             payload.extend_from_slice(raw_payload);
-            payload.resize(plen + 32, 0);
+            payload.resize(padded_plen, 0);
             Ok(ResidualData::Nibble16 {
                 alpha,
                 offsets,
@@ -810,24 +864,40 @@ fn read_residuals(
             };
             let digits = alpha.digits();
             let vlen = usize::from(skeleton.var_len);
-            for r in 0..num_rows {
-                if next_exception_idx(exceptions.as_deref(), &mut val_ex, r).is_some() {
-                    continue;
+            let skel_plen = vlen.div_ceil(2);
+            match &offsets_opt {
+                Some(offsets) => {
+                    for r in 0..num_rows {
+                        if next_exception_idx(exceptions.as_deref(), &mut val_ex, r).is_some() {
+                            continue;
+                        }
+                        let comp = &raw_payload[offsets[r] as usize..offsets[r + 1] as usize];
+                        if !alpha.is_canonical(comp, vlen, digits) {
+                            return Err(BlockError::Corrupt {
+                                detail: "SkeletonNibble16 payload has out-of-alphabet digit or non-zero padding",
+                            });
+                        }
+                    }
                 }
-                let comp = &raw_payload[offsets[r] as usize..offsets[r + 1] as usize];
-                if !alpha.is_canonical(comp, vlen, digits) {
-                    return Err(BlockError::Corrupt {
-                        detail: "SkeletonNibble16 payload has out-of-alphabet digit or non-zero padding",
-                    });
+                None => {
+                    for r in 0..num_rows {
+                        let ps = r * skel_plen;
+                        let comp = &raw_payload[ps..ps + skel_plen];
+                        if !alpha.is_canonical(comp, vlen, digits) {
+                            return Err(BlockError::Corrupt {
+                                detail: "SkeletonNibble16 payload has out-of-alphabet digit or non-zero padding",
+                            });
+                        }
+                    }
                 }
             }
-            let mut payload = Vec::with_capacity(plen + 32);
+            let mut payload = Vec::with_capacity(padded_plen);
             payload.extend_from_slice(raw_payload);
-            payload.resize(plen + 32, 0);
+            payload.resize(padded_plen, 0);
             Ok(ResidualData::SkeletonNibble16 {
                 alpha,
                 skeleton,
-                offsets,
+                offsets: offsets_opt,
                 payload,
                 exceptions,
             })
@@ -837,6 +907,9 @@ fn read_residuals(
                 return Err(BlockError::Corrupt {
                     detail: "Radix64 residual mode missing alphabet",
                 });
+            };
+            let Some(offsets) = offsets_opt else {
+                unreachable!()
             };
             let digits = alpha.digits();
             for r in 0..num_rows {
@@ -850,9 +923,9 @@ fn read_residuals(
                     });
                 }
             }
-            let mut payload = Vec::with_capacity(plen + 32);
+            let mut payload = Vec::with_capacity(padded_plen);
             payload.extend_from_slice(raw_payload);
-            payload.resize(plen + 32, 0);
+            payload.resize(padded_plen, 0);
             Ok(ResidualData::Radix64 {
                 alpha,
                 offsets,
@@ -861,10 +934,13 @@ fn read_residuals(
             })
         }
         ResidualMode::Raw => {
-            let mut payload = Vec::with_capacity(plen + 32);
+            let mut payload = Vec::with_capacity(padded_plen);
             payload.extend_from_slice(raw_payload);
-            payload.resize(plen + 32, 0);
-            Ok(ResidualData::Raw { offsets, payload })
+            payload.resize(padded_plen, 0);
+            Ok(ResidualData::Raw {
+                offsets: offsets_opt,
+                payload,
+            })
         }
         ResidualMode::Empty => unreachable!(),
     }

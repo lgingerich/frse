@@ -7,7 +7,7 @@ use super::errors::SymError;
 use super::{SymDict, SymWidth};
 
 impl SymDict {
-    /// Decode a contiguous slice `comp` into `dst[..expected_len]` with full bounds checking
+    /// Validate and decode a contiguous slice `comp` into `dst[..expected_len]` in a single pass
     /// (used during deserialization of compressed anchor tables).
     pub(crate) fn decode_checked(
         &self,
@@ -15,29 +15,103 @@ impl SymDict {
         expected_len: usize,
         dst: &mut [u8],
     ) -> Result<(), SymError> {
-        self.validate_payload(comp, expected_len)?;
         if expected_len == 0 {
-            return Ok(());
+            return if comp.is_empty() {
+                Ok(())
+            } else {
+                Err(SymError::Corrupt {
+                    detail: "non-empty symbol payload for empty residual",
+                })
+            };
+        }
+        if self.n_syms == 0 {
+            return Err(SymError::Corrupt {
+                detail: "Sym residual present with empty symbol dictionary",
+            });
+        }
+        if dst.len() < expected_len {
+            return Err(SymError::Corrupt {
+                detail: "symbol payload decoded length does not match row length",
+            });
         }
         let mut pos = 0usize;
         match self.width {
-            SymWidth::U8 => self.finish_u8_safe(comp, dst, 0),
+            SymWidth::U8 => {
+                for &c in comp {
+                    let idx = usize::from(c);
+                    if idx >= self.n_syms {
+                        return Err(SymError::Corrupt {
+                            detail: "U8 symbol code out of dictionary bounds",
+                        });
+                    }
+                    let p = self.phrase(idx);
+                    if p.len() > expected_len - pos {
+                        return Err(SymError::Corrupt {
+                            detail: "symbol payload decoded length does not match row length",
+                        });
+                    }
+                    dst[pos..pos + p.len()].copy_from_slice(p);
+                    pos += p.len();
+                }
+            }
             SymWidth::U12 => {
+                if comp.len() % 3 == 1 {
+                    return Err(SymError::Corrupt {
+                        detail: "invalid byte length in U12 symbol payload",
+                    });
+                }
                 let (triples, rem) = comp.as_chunks::<3>();
                 for ch in triples {
                     let (c0, c1) = unpack_u12_pair(*ch);
+                    if c0 >= self.n_syms || c1 >= self.n_syms {
+                        return Err(SymError::Corrupt {
+                            detail: "U12 symbol code out of dictionary bounds",
+                        });
+                    }
                     let p0 = self.phrase(c0);
+                    if p0.len() > expected_len - pos {
+                        return Err(SymError::Corrupt {
+                            detail: "symbol payload decoded length does not match row length",
+                        });
+                    }
                     dst[pos..pos + p0.len()].copy_from_slice(p0);
                     pos += p0.len();
                     let p1 = self.phrase(c1);
+                    if p1.len() > expected_len - pos {
+                        return Err(SymError::Corrupt {
+                            detail: "symbol payload decoded length does not match row length",
+                        });
+                    }
                     dst[pos..pos + p1.len()].copy_from_slice(p1);
                     pos += p1.len();
                 }
                 if rem.len() == 2 {
-                    let p0 = self.phrase(usize::from(rem[0]) | ((usize::from(rem[1]) & 0x0F) << 8));
+                    if rem[1] >> 4 != 0 {
+                        return Err(SymError::Corrupt {
+                            detail: "non-zero padding nibble after trailing U12 symbol code",
+                        });
+                    }
+                    let c0 = usize::from(rem[0]) | ((usize::from(rem[1]) & 0x0F) << 8);
+                    if c0 >= self.n_syms {
+                        return Err(SymError::Corrupt {
+                            detail: "trailing U12 symbol code out of dictionary bounds",
+                        });
+                    }
+                    let p0 = self.phrase(c0);
+                    if p0.len() > expected_len - pos {
+                        return Err(SymError::Corrupt {
+                            detail: "symbol payload decoded length does not match row length",
+                        });
+                    }
                     dst[pos..pos + p0.len()].copy_from_slice(p0);
+                    pos += p0.len();
                 }
             }
+        }
+        if pos != expected_len {
+            return Err(SymError::Corrupt {
+                detail: "symbol payload decoded length does not match row length",
+            });
         }
         Ok(())
     }

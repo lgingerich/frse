@@ -27,7 +27,7 @@ impl FrseBlock {
             let len = self.decode_row_into_slice(row_id, &mut stack);
             f(&stack[..len])
         } else {
-            let mut heap = Vec::with_capacity(rlen + 64);
+            let mut heap = Vec::with_capacity(rlen.saturating_add(64));
             self.decode_row(row_id, &mut heap);
             f(&heap)
         }

@@ -5,20 +5,41 @@
 
 use std::cmp::Reverse;
 
-use super::{LEN_MASK, MAX_SYMS};
+use super::{LEN_MASK, MAX_SYMS, SymDict};
 
 /// One 16-byte hash slot inside a 64-byte 4-way cache-line bucket (`[HashSlot; 4]`).
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct HashSlot {
     /// Leading `min(len, 8)` bytes of the symbol (little-endian, high bytes zero).
     pub(super) word: u64,
-    /// Offset in `dict_bytes` (only read when `len > 8`).
+    /// Offset in `dict_bytes` (only read by trainer when `len > 8`; unused by `SymDict::table16`).
     pub(super) off: u32,
     pub(super) code: u16,
     /// Exact phrase length (`0` = empty slot; `3..=16` = occupied).
     pub(super) len: u8,
     /// On `slots[3]`: `1` iff this bucket has lossless overflow entries in `ovf_span[bkt]`.
     pub(super) has_ovf: u8,
+}
+
+/// Zero-cost abstraction for comparing phrase tail bytes (`8..len`) against either a flat
+/// training buffer (`[u8]`) or a finalized dictionary's padded table (`[[u8; 16]]`).
+pub(super) trait PhraseTail {
+    fn tail_eq(&self, slot: &HashSlot, src_tail: &[u8]) -> bool;
+}
+
+impl PhraseTail for [u8] {
+    #[inline(always)]
+    fn tail_eq(&self, slot: &HashSlot, src_tail: &[u8]) -> bool {
+        let off = slot.off as usize;
+        self[off + 8..off + usize::from(slot.len)] == *src_tail
+    }
+}
+
+impl PhraseTail for [[u8; 16]] {
+    #[inline(always)]
+    fn tail_eq(&self, slot: &HashSlot, src_tail: &[u8]) -> bool {
+        self[usize::from(slot.code)][8..usize::from(slot.len)] == *src_tail
+    }
 }
 
 #[inline(always)]
@@ -95,7 +116,8 @@ impl Short2Map {
     }
 }
 
-/// Reusable scratch buffers for sparse-clearing [`PhraseIndex`] across training rounds.
+/// Reusable scratch buffers for sparse-clearing [`PhraseIndex`] across training rounds
+/// and sharing the 64K direct 2-byte LUT with batch row encoding.
 pub(super) struct IndexScratch {
     pub(super) short2: Vec<u16>,
     used2: Vec<u16>,
@@ -113,6 +135,15 @@ impl IndexScratch {
             long_syms: Vec::with_capacity(MAX_SYMS),
             ovf_pending: Vec::with_capacity(512),
         }
+    }
+
+    /// Sparse-reset `short2` back to all `u16::MAX` so batch encoding can safely reuse it.
+    #[inline]
+    pub(super) fn clear_short2(&mut self) {
+        for &k in &self.used2 {
+            self.short2[usize::from(k)] = u16::MAX;
+        }
+        self.used2.clear();
     }
 }
 
@@ -155,22 +186,34 @@ impl PhraseIndex {
         }
     }
 
-    /// Build a fresh `PhraseIndex` from a finalized dictionary's long phrases (`len >= 3`).
-    pub(super) fn build_from_long(
-        n_syms: usize,
-        dict_bytes: &[u8],
-        long_syms: &mut [(u8, u16, u32)],
-    ) -> Self {
-        let n_buckets: usize = if n_syms <= 256 {
+    /// Build a fresh `PhraseIndex` directly from a finalized [`SymDict`]'s `table16` entries.
+    pub(super) fn build_from_dict(dict: &SymDict, long_syms: &mut [(u8, u16)]) -> Self {
+        let n_buckets: usize = if dict.n_syms <= 256 {
             512
-        } else if n_syms <= 1024 {
+        } else if dict.n_syms <= 1024 {
             2048
         } else {
             MAX_SYMS
         };
         let mut idx = Self::with_buckets(n_buckets);
         let mut ovf_pending = Vec::new();
-        idx.insert_sorted_long(dict_bytes, long_syms, &mut ovf_pending, None);
+        long_syms.sort_unstable_by_key(|a| Reverse(a.0));
+        for &(len_u8, code) in long_syms.iter() {
+            let phrase = dict.phrase(usize::from(code));
+            let word = read_le_prefix8(phrase);
+            idx.insert_slot(
+                HashSlot {
+                    word,
+                    off: 0,
+                    code,
+                    len: len_u8,
+                    has_ovf: 0,
+                },
+                &mut ovf_pending,
+                None,
+            );
+        }
+        idx.finalize_overflow(&mut ovf_pending);
         idx
     }
 
@@ -181,10 +224,7 @@ impl PhraseIndex {
         dict_bytes: &[u8],
         sym_slices: &[(usize, usize)],
     ) {
-        for &k in &scratch.used2 {
-            scratch.short2[usize::from(k)] = u16::MAX;
-        }
-        scratch.used2.clear();
+        scratch.clear_short2();
         for &b in &scratch.used3 {
             let bi = usize::from(b);
             self.hash3[bi] = [HashSlot::default(); 4];
@@ -207,80 +247,82 @@ impl PhraseIndex {
                 scratch.long_syms.push((len as u8, id as u16, off as u32));
             }
         }
-        self.insert_sorted_long(
-            dict_bytes,
-            &mut scratch.long_syms,
-            &mut scratch.ovf_pending,
-            Some(&mut scratch.used3),
-        );
-    }
-
-    fn insert_sorted_long(
-        &mut self,
-        dict_bytes: &[u8],
-        long_syms: &mut [(u8, u16, u32)],
-        ovf_pending: &mut Vec<(u16, HashSlot)>,
-        mut used3: Option<&mut Vec<u16>>,
-    ) {
-        long_syms.sort_unstable_by_key(|a| Reverse(a.0));
-        for &(len_u8, code, off_u32) in long_syms.iter() {
+        scratch.long_syms.sort_unstable_by_key(|a| Reverse(a.0));
+        for &(len_u8, code, off_u32) in &scratch.long_syms {
             let off = off_u32 as usize;
             let len = usize::from(len_u8);
             let word = read_le_prefix8(&dict_bytes[off..off + len]);
-            let bkt = hash3_bucket((word & 0x00FF_FFFF) as u32, self.hash_shift, self.hash_mask);
-            let slots = &mut self.hash3[bkt];
-            if slots[0].len == 0 {
-                if let Some(ref mut u) = used3 {
-                    u.push(bkt as u16);
-                }
-                self.bkt_nonempty[bkt >> 6] |= 1u64 << (bkt & 63);
+            self.insert_slot(
+                HashSlot {
+                    word,
+                    off: off_u32,
+                    code,
+                    len: len_u8,
+                    has_ovf: 0,
+                },
+                &mut scratch.ovf_pending,
+                Some(&mut scratch.used3),
+            );
+        }
+        self.finalize_overflow(&mut scratch.ovf_pending);
+    }
+
+    #[inline]
+    fn insert_slot(
+        &mut self,
+        entry: HashSlot,
+        ovf_pending: &mut Vec<(u16, HashSlot)>,
+        used3: Option<&mut Vec<u16>>,
+    ) {
+        let bkt = hash3_bucket(
+            (entry.word & 0x00FF_FFFF) as u32,
+            self.hash_shift,
+            self.hash_mask,
+        );
+        let slots = &mut self.hash3[bkt];
+        if slots[0].len == 0 {
+            if let Some(u) = used3 {
+                u.push(bkt as u16);
             }
-            let entry = HashSlot {
-                word,
-                off: off_u32,
-                code,
-                len: len_u8,
-                has_ovf: 0,
-            };
-            let mut placed = false;
-            for slot in slots.iter_mut() {
-                if slot.len == 0 {
-                    *slot = entry;
-                    placed = true;
-                    break;
-                }
-            }
-            if !placed {
-                ovf_pending.push((bkt as u16, entry));
+            self.bkt_nonempty[bkt >> 6] |= 1u64 << (bkt & 63);
+        }
+        for slot in slots.iter_mut() {
+            if slot.len == 0 {
+                *slot = entry;
+                return;
             }
         }
+        ovf_pending.push((bkt as u16, entry));
+    }
 
-        if !ovf_pending.is_empty() {
-            ovf_pending.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.len.cmp(&a.1.len)));
-            let mut i = 0usize;
-            while i < ovf_pending.len() {
-                let bkt = ovf_pending[i].0 as usize;
-                let start = self.overflow.len();
-                while i < ovf_pending.len() && ovf_pending[i].0 as usize == bkt {
-                    self.overflow.push(ovf_pending[i].1);
-                    i += 1;
-                }
-                let count = self.overflow.len() - start;
-                self.ovf_span[bkt] = (start as u16, count as u16);
-                self.hash3[bkt][3].has_ovf = 1;
+    fn finalize_overflow(&mut self, ovf_pending: &mut [(u16, HashSlot)]) {
+        if ovf_pending.is_empty() {
+            return;
+        }
+        ovf_pending.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.len.cmp(&a.1.len)));
+        let mut i = 0usize;
+        while i < ovf_pending.len() {
+            let bkt = ovf_pending[i].0 as usize;
+            let start = self.overflow.len();
+            while i < ovf_pending.len() && ovf_pending[i].0 as usize == bkt {
+                self.overflow.push(ovf_pending[i].1);
+                i += 1;
             }
+            let count = self.overflow.len() - start;
+            self.ovf_span[bkt] = (start as u16, count as u16);
+            self.hash3[bkt][3].has_ovf = 1;
         }
     }
 
     #[inline(never)]
-    fn match_overflow_fast8(
+    fn match_overflow_fast8<T: PhraseTail + ?Sized>(
         &self,
         bkt: usize,
         w: u64,
         src: &[u8],
         pos: usize,
         rem: usize,
-        dict_bytes: &[u8],
+        tails: &T,
     ) -> Option<(usize, u16)> {
         let (os, oc) = self.ovf_span[bkt];
         for slot in &self.overflow[usize::from(os)..usize::from(os) + usize::from(oc)] {
@@ -289,11 +331,8 @@ impl PhraseIndex {
                 if ((w ^ slot.word) & LEN_MASK[l]) == 0 {
                     return Some((l, slot.code));
                 }
-            } else if l <= rem && w == slot.word {
-                let off = slot.off as usize;
-                if dict_bytes[off + 8..off + l] == src[pos + 8..pos + l] {
-                    return Some((l, slot.code));
-                }
+            } else if l <= rem && w == slot.word && tails.tail_eq(slot, &src[pos + 8..pos + l]) {
+                return Some((l, slot.code));
             }
         }
         None
@@ -313,12 +352,12 @@ impl PhraseIndex {
 
     /// Match a `len >= 3` phrase at `src[pos..]` where `src.len() - pos >= 8` and `w` holds `src[pos..pos+8]`.
     #[inline(always)]
-    pub(super) fn match_fast8(
+    pub(super) fn match_fast8<T: PhraseTail + ?Sized>(
         &self,
         w: u64,
         src: &[u8],
         pos: usize,
-        dict_bytes: &[u8],
+        tails: &T,
     ) -> Option<(usize, u16)> {
         let bkt = hash3_bucket((w & 0x00FF_FFFF) as u32, self.hash_shift, self.hash_mask);
         if ((self.bkt_nonempty[bkt >> 6] >> (bkt & 63)) & 1) == 0 {
@@ -335,15 +374,12 @@ impl PhraseIndex {
                 if ((w ^ slot.word) & LEN_MASK[l]) == 0 {
                     return Some((l, slot.code));
                 }
-            } else if l <= rem && w == slot.word {
-                let off = slot.off as usize;
-                if dict_bytes[off + 8..off + l] == src[pos + 8..pos + l] {
-                    return Some((l, slot.code));
-                }
+            } else if l <= rem && w == slot.word && tails.tail_eq(slot, &src[pos + 8..pos + l]) {
+                return Some((l, slot.code));
             }
         }
         if slots[3].has_ovf != 0 {
-            return self.match_overflow_fast8(bkt, w, src, pos, rem, dict_bytes);
+            return self.match_overflow_fast8(bkt, w, src, pos, rem, tails);
         }
         None
     }

@@ -720,7 +720,11 @@ fn continuous_u12_odd_and_even_token_parity_roundtrip_and_queries() {
         }
     }
     let direct_refs: Vec<&[u8]> = direct_storage.iter().map(Vec::as_slice).collect();
-    let blk_direct = FrseCodec::default().encode(&direct_refs);
+    let blk_direct = FrseCodec::with_config(CodecConfig {
+        max_symbols: 4096,
+        train_rounds: 5,
+    })
+    .encode(&direct_refs);
     assert_eq!(blk_direct.anchor_mode(), AnchorMode::Direct);
     assert_eq!(blk_direct.residual_mode(), ResidualMode::Sym);
     assert_eq!(blk_direct.sym_width(), SymWidth::U12);

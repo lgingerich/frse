@@ -14,16 +14,59 @@ pub(crate) mod errors;
 mod query;
 mod wire;
 
-use std::sync::Arc;
+use std::fmt;
+use std::sync::{Arc, OnceLock};
 
 use crate::codecs::mini_block::MiniBlockIds;
 use crate::codecs::radix::{Alpha16, Alpha64, RadixExceptions, SkeletonTemplate};
-use crate::codecs::sym::{SeedDictionary, SymDict, SymWidth};
+use crate::codecs::sym::{
+    SeedDictionary, SymDict, SymScratchSlot, SymWidth, release_sym_thread_scratch,
+};
 use crate::config::CodecConfig;
 use crate::errors::CodecError;
+use crate::util::bytes::fnv1a_64;
 use crate::util::errors::WireError;
 
 pub(super) const WIRE_MAGIC: [u8; 4] = *b"FRSE";
+pub(super) const WIRE_VERSION: u8 = 1;
+
+/// Reusable encode/decode scratch workspace eliminating thread-local scratch allocations.
+///
+/// Pass a `&mut CodecScratch` to [`FrseCodec::encode_with_scratch`],
+/// [`FrseCodec::encode_with_seed_and_scratch`], or [`FrseBlock::decode_all_with_scratch`]
+/// to keep thread-local storage at zero bytes and account scratch memory inside caller-managed
+/// memory pools (e.g. async runtimes or multi-tenant query engines).
+#[derive(Default)]
+pub struct CodecScratch {
+    pub(super) sym: SymScratchSlot,
+    pub(super) prefix_decode: decode::PrefixDecodeScratchSlot,
+}
+
+impl CodecScratch {
+    /// Create an empty lazy scratch workspace (allocates internal buffers only on first use).
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl fmt::Debug for CodecScratch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CodecScratch")
+            .field("sym_allocated", &self.sym.is_some())
+            .field("prefix_decode_allocated", &self.prefix_decode.is_some())
+            .finish()
+    }
+}
+
+/// Release any lazily allocated per-thread encode/decode scratch buffers on the calling thread.
+///
+/// Useful for short-lived worker threads or memory-constrained pools that use the convenience
+/// methods ([`FrseCodec::encode`], [`FrseBlock::decode_all`]) without an explicit [`CodecScratch`].
+pub fn release_thread_scratch() {
+    release_sym_thread_scratch();
+    decode::release_decode_thread_scratch();
+}
 
 /// Uniform block-level residual representation tag (ordered by information-theoretic code rate).
 #[repr(u8)]
@@ -134,37 +177,84 @@ impl FrseCodec {
     ///
     /// # Panics
     ///
-    /// Panics if any row, or the block as a whole, exceeds `u32::MAX` bytes.
+    /// Panics if `rows.len()`, any individual row's byte length, or the block's total
+    /// uncompressed byte length exceeds `u32::MAX`.
     #[must_use]
     pub fn encode(&self, rows: &[&[u8]]) -> FrseBlock {
-        FrseBlock::encode_internal(rows, &self.config, None)
+        FrseBlock::encode_internal(rows, &self.config, None, None)
+    }
+
+    /// Encode a block of string rows using a caller-owned reusable [`CodecScratch`] (touching
+    /// zero thread-local storage).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `rows.len()`, any individual row's byte length, or the block's total
+    /// uncompressed byte length exceeds `u32::MAX`.
+    #[must_use]
+    pub fn encode_with_scratch(&self, rows: &[&[u8]], scratch: &mut CodecScratch) -> FrseBlock {
+        FrseBlock::encode_internal(rows, &self.config, None, Some(&mut scratch.sym))
     }
 
     /// Encode a block using a pretrained column-level [`SeedDictionary`].
     ///
     /// # Panics
     ///
-    /// Panics if any row, or the block as a whole, exceeds `u32::MAX` bytes.
+    /// Panics if `rows.len()`, any individual row's byte length, or the block's total
+    /// uncompressed byte length exceeds `u32::MAX`.
     #[must_use]
     pub fn encode_with_seed(&self, rows: &[&[u8]], seed: &SeedDictionary) -> FrseBlock {
-        FrseBlock::encode_internal(rows, &self.config, Some(seed))
+        FrseBlock::encode_internal(rows, &self.config, Some(seed), None)
+    }
+
+    /// Encode a block using a pretrained [`SeedDictionary`] and a caller-owned reusable
+    /// [`CodecScratch`] (touching zero thread-local storage).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `rows.len()`, any individual row's byte length, or the block's total
+    /// uncompressed byte length exceeds `u32::MAX`.
+    #[must_use]
+    pub fn encode_with_seed_and_scratch(
+        &self,
+        rows: &[&[u8]],
+        seed: &SeedDictionary,
+        scratch: &mut CodecScratch,
+    ) -> FrseBlock {
+        FrseBlock::encode_internal(rows, &self.config, Some(seed), Some(&mut scratch.sym))
     }
 }
 
-/// Materialized anchor table (`+64B` padded for SIMD loads) plus verbatim wire payload.
-#[derive(Debug, Clone)]
+/// Materialized anchor table (`+64B` padded for SIMD loads) plus optional compressed wire payload.
+#[derive(Debug)]
 pub(super) struct AnchorTable {
     /// Materialized anchor bytes (padded `+64B`).
     pub(super) data: Vec<u8>,
     /// Prefix-sum byte offsets (`n_anchors + 1`).
     pub(super) offsets: Vec<u32>,
-    /// Precomputed FNV-1a hashes (populated for `WholeDict`, empty for prefix frames).
-    pub(super) hashes: Vec<u64>,
-    /// Verbatim wire bytes (either `SymDict`-compressed or raw `data`).
-    pub(super) wire_payload: Vec<u8>,
-    pub(super) wire_compressed: bool,
+    /// Lazily computed FNV-1a hashes per anchor (populated on first `WholeDict::hash_row` call).
+    pub(super) hashes: OnceLock<Vec<u64>>,
+    /// Compressed wire bytes when `SymDict`-compressed; `None` when stored uncompressed on the
+    /// wire (serialized straight from `&data[..raw_len]`, avoiding a duplicate buffer).
+    pub(super) wire_compressed: Option<Vec<u8>>,
     /// Maximum byte length of any anchor in this table.
     pub(super) max_len: usize,
+}
+
+impl Clone for AnchorTable {
+    fn clone(&self) -> Self {
+        let hashes = OnceLock::new();
+        if let Some(h) = self.hashes.get() {
+            let _ = hashes.set(h.clone());
+        }
+        Self {
+            data: self.data.clone(),
+            offsets: self.offsets.clone(),
+            hashes,
+            wire_compressed: self.wire_compressed.clone(),
+            max_len: self.max_len,
+        }
+    }
 }
 
 impl AnchorTable {
@@ -183,6 +273,31 @@ impl AnchorTable {
         let s = self.offsets[id] as usize;
         let e = self.offsets[id + 1] as usize;
         &self.data[s..e]
+    }
+
+    #[inline(always)]
+    pub(super) const fn is_wire_compressed(&self) -> bool {
+        self.wire_compressed.is_some()
+    }
+
+    #[inline(always)]
+    pub(super) fn raw_wire_bytes(&self) -> &[u8] {
+        match &self.wire_compressed {
+            Some(buf) => buf,
+            None => &self.data[..self.offsets[self.count()] as usize],
+        }
+    }
+
+    #[inline]
+    pub(super) fn hashes(&self) -> &[u64] {
+        self.hashes.get_or_init(|| {
+            let n = self.count();
+            let mut h = Vec::with_capacity(n);
+            for i in 0..n {
+                h.push(fnv1a_64(self.slice(i)));
+            }
+            h
+        })
     }
 }
 
@@ -260,6 +375,44 @@ impl PrefixFrame {
     }
 }
 
+/// Exact byte length of `row_id` from a framed block's prefix-sum `row_out_offsets`.
+#[inline(always)]
+pub(super) fn row_len(row_out_offsets: &[u32], row_id: usize) -> usize {
+    (row_out_offsets[row_id + 1] - row_out_offsets[row_id]) as usize
+}
+
+/// Byte span `(start, end)` of `row_id` inside `ResidualData::Raw::payload`.
+///
+/// For `Direct + Raw`, `offsets` is `None` and `row_out_offsets` is reused directly.
+#[inline(always)]
+pub(super) fn raw_row_span(
+    offsets: Option<&[u32]>,
+    row_out_offsets: &[u32],
+    row_id: usize,
+) -> (usize, usize) {
+    let offs = offsets.unwrap_or(row_out_offsets);
+    (offs[row_id] as usize, offs[row_id + 1] as usize)
+}
+
+/// Byte span `(start, end)` of `row_id` inside `ResidualData::SkeletonNibble16::payload`.
+///
+/// For clean skeleton blocks (`exceptions.is_none()`), `offsets` is `None` and every row has
+/// constant packed stride `skel_plen = ceil(skeleton.var_len / 2)`.
+#[inline(always)]
+pub(super) fn skel_row_span(
+    offsets: Option<&[u32]>,
+    skel_plen: usize,
+    row_id: usize,
+) -> (usize, usize) {
+    match offsets {
+        Some(offs) => (offs[row_id] as usize, offs[row_id + 1] as usize),
+        None => {
+            let ps = row_id * skel_plen;
+            (ps, ps + skel_plen)
+        }
+    }
+}
+
 /// Typed uniform block-level residual payload (each variant fits in one cache line).
 #[derive(Debug, Clone)]
 pub(super) enum ResidualData {
@@ -267,7 +420,8 @@ pub(super) enum ResidualData {
     SkeletonNibble16 {
         alpha: Box<Alpha16>,
         skeleton: Box<SkeletonTemplate>,
-        offsets: Vec<u32>,
+        /// `None` when `exceptions.is_none()` (constant packed stride `ceil(var_len / 2)`).
+        offsets: Option<Vec<u32>>,
         /// 4-bit packed variable-position stream (padded `+32B` for SIMD loads).
         payload: Vec<u8>,
         /// Optional PFOR-style sparse exception patch table (`None` for clean blocks).
@@ -296,7 +450,8 @@ pub(super) enum ResidualData {
         payload: Vec<u8>,
     },
     Raw {
-        offsets: Vec<u32>,
+        /// `None` when `Direct` (reuses `BlockData::Framed::row_out_offsets`).
+        offsets: Option<Vec<u32>>,
         /// Raw literal bytes (padded `+32B`).
         payload: Vec<u8>,
     },
@@ -338,7 +493,6 @@ pub(super) enum BlockData {
     },
     Framed {
         prefix: Option<PrefixFrame>,
-        row_lens: Vec<u32>,
         row_out_offsets: Vec<u32>,
         residuals: ResidualData,
     },
@@ -456,9 +610,13 @@ impl FrseBlock {
     pub fn max_row_len(&self) -> usize {
         match &self.data {
             BlockData::WholeDict { anchors, .. } => anchors.max_len,
-            BlockData::Framed { row_lens, .. } => {
-                row_lens.iter().copied().max().unwrap_or(0) as usize
-            }
+            BlockData::Framed {
+                row_out_offsets, ..
+            } => row_out_offsets
+                .windows(2)
+                .map(|w| w[1] - w[0])
+                .max()
+                .unwrap_or(0) as usize,
         }
     }
 }

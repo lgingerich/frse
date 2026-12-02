@@ -36,6 +36,14 @@ fn header_flags(
         | (u8::from(has_exceptions) << 7)
 }
 
+fn push_header(w: &mut Vec<u8>, flags: u8, num_rows: u32) {
+    w.extend_from_slice(b"FRSE");
+    w.push(1); // version = 1
+    w.push(flags);
+    w.push(0); // ext_flags = 0
+    w.extend_from_slice(&num_rows.to_le_bytes());
+}
+
 /// Honest wires for every regime under every config, plus `Radix64`, `PrefixDict`, dirty PFOR
 /// radix blocks, and seeded wires.
 fn sample_wires(rows_per_block: usize) -> Vec<(String, Vec<u8>, Option<SeedDictionary>)> {
@@ -182,33 +190,56 @@ fn rejects_bad_headers_reserved_flags_and_trailing_bytes() {
         Some(CodecError::InvalidHeader)
     );
     assert_eq!(
-        FrseBlock::from_bytes(b"FRS000000", None).err(),
+        FrseBlock::from_bytes(b"FRSE\x01\x00\x00\x00\x00\x00", None).err(),
         Some(CodecError::InvalidHeader)
     );
     assert_eq!(
-        FrseBlock::from_bytes(b"BAD!00000", None).err(),
+        FrseBlock::from_bytes(b"FRS00000000", None).err(),
+        Some(CodecError::InvalidHeader)
+    );
+    assert_eq!(
+        FrseBlock::from_bytes(b"BAD!0000000", None).err(),
         Some(CodecError::InvalidHeader)
     );
 
-    // Valid empty block (ResidualMode::Empty) with has_exceptions bit 7 set must fail.
     let valid = FrseCodec::default().encode(&[]).to_bytes();
+
+    // Unsupported wire format version (byte 4 != 1) must fail with InvalidHeader.
+    for bad_ver in [0u8, 2u8, 255u8] {
+        let mut w = valid.clone();
+        w[4] = bad_ver;
+        assert_eq!(
+            FrseBlock::from_bytes(&w, None).err(),
+            Some(CodecError::InvalidHeader)
+        );
+    }
+
+    // Valid empty block (ResidualMode::Empty) with has_exceptions bit 7 set in flags (byte 5)
+    // must fail with InvalidHeader.
     let mut bad_flags = valid.clone();
-    bad_flags[4] |= 0x80;
+    bad_flags[5] |= 0x80;
     assert_eq!(
         FrseBlock::from_bytes(&bad_flags, None).err(),
         Some(CodecError::InvalidHeader)
     );
 
+    // Reserved extension flags (byte 6 != 0) must fail with InvalidHeader.
+    for bad_ext in [1u8, 0x80u8, 0xFFu8] {
+        let mut w = valid.clone();
+        w[6] = bad_ext;
+        assert_eq!(
+            FrseBlock::from_bytes(&w, None).err(),
+            Some(CodecError::InvalidHeader)
+        );
+    }
+
     // Direct Raw block with has_exceptions bit 7 set must also fail with InvalidHeader.
-    let mut bad_raw_flags = b"FRSE".to_vec();
-    bad_raw_flags.push(header_flags(
-        AnchorMode::Direct,
-        false,
-        false,
-        ResidualMode::Raw,
-        true,
-    ));
-    bad_raw_flags.extend_from_slice(&1u32.to_le_bytes());
+    let mut bad_raw_flags = Vec::new();
+    push_header(
+        &mut bad_raw_flags,
+        header_flags(AnchorMode::Direct, false, false, ResidualMode::Raw, true),
+        1,
+    );
     assert_eq!(
         FrseBlock::from_bytes(&bad_raw_flags, None).err(),
         Some(CodecError::InvalidHeader)
@@ -271,37 +302,29 @@ fn rejects_missing_and_mismatched_external_seed() {
 
 #[test]
 fn rejects_oom_and_overflow_bombs() {
-    // 1. Direct Raw block claiming 2 billion rows in 10 bytes -> must reject without OOM.
+    // 1. Direct Raw block claiming 2 billion rows in 12 bytes -> must reject without OOM.
     let mut bomb = Vec::new();
-    bomb.extend_from_slice(b"FRSE");
-    bomb.push(header_flags(
-        AnchorMode::Direct,
-        false,
-        false,
-        ResidualMode::Raw,
-        false,
-    ));
-    bomb.extend_from_slice(&2_000_000_000u32.to_le_bytes()); // num_rows
+    push_header(
+        &mut bomb,
+        header_flags(AnchorMode::Direct, false, false, ResidualMode::Raw, false),
+        2_000_000_000,
+    );
     bomb.push(1); // compact width = 1
     assert_eq!(
         FrseBlock::from_bytes(&bomb, None).err(),
         Some(CodecError::Truncated {
-            expected: 2_000_000_010,
-            actual: 10
+            expected: 2_000_000_012,
+            actual: 12
         })
     );
 
     // 2. Direct Sym block claiming 10_000 symbols (> MAX_SYMS = 4096).
     let mut sym_bomb = Vec::new();
-    sym_bomb.extend_from_slice(b"FRSE");
-    sym_bomb.push(header_flags(
-        AnchorMode::Direct,
-        false,
-        false,
-        ResidualMode::Sym,
-        false,
-    ));
-    sym_bomb.extend_from_slice(&1u32.to_le_bytes());
+    push_header(
+        &mut sym_bomb,
+        header_flags(AnchorMode::Direct, false, false, ResidualMode::Sym, false),
+        1,
+    );
     sym_bomb.extend_from_slice(&10_000u16.to_le_bytes());
     assert!(matches!(
         FrseBlock::from_bytes(&sym_bomb, None),
@@ -310,15 +333,17 @@ fn rejects_oom_and_overflow_bombs() {
 
     // 3. WholeDict block claiming 100 rows and 0 anchors.
     let mut wd_zero_anc = Vec::new();
-    wd_zero_anc.extend_from_slice(b"FRSE");
-    wd_zero_anc.push(header_flags(
-        AnchorMode::WholeDict,
-        false,
-        false,
-        ResidualMode::Empty,
-        false,
-    ));
-    wd_zero_anc.extend_from_slice(&100u32.to_le_bytes());
+    push_header(
+        &mut wd_zero_anc,
+        header_flags(
+            AnchorMode::WholeDict,
+            false,
+            false,
+            ResidualMode::Empty,
+            false,
+        ),
+        100,
+    );
     wd_zero_anc.extend_from_slice(&0u32.to_le_bytes()); // n_anc = 0
     wd_zero_anc.push(1); // compact width
     wd_zero_anc.extend_from_slice(&0u32.to_le_bytes()); // wlen = 0
@@ -329,15 +354,17 @@ fn rejects_oom_and_overflow_bombs() {
 
     // 4. WholeDict compressed anchor claiming huge raw_anc_len with 0 compressed bytes.
     let mut anc_bomb = Vec::new();
-    anc_bomb.extend_from_slice(b"FRSE");
-    anc_bomb.push(header_flags(
-        AnchorMode::WholeDict,
-        true,
-        false,
-        ResidualMode::Empty,
-        false,
-    ));
-    anc_bomb.extend_from_slice(&1u32.to_le_bytes()); // num_rows = 1
+    push_header(
+        &mut anc_bomb,
+        header_flags(
+            AnchorMode::WholeDict,
+            true,
+            false,
+            ResidualMode::Empty,
+            false,
+        ),
+        1,
+    );
     // Valid 1-symbol U8 dictionary ("a")
     anc_bomb.extend_from_slice(&1u16.to_le_bytes()); // n_syms = 1
     anc_bomb.push(0); // wtag = U8
@@ -349,7 +376,7 @@ fn rejects_oom_and_overflow_bombs() {
     anc_bomb.push(4); // compact width 4
     anc_bomb.extend_from_slice(&1_000_000_000u32.to_le_bytes());
     anc_bomb.extend_from_slice(&0u32.to_le_bytes()); // wlen = 0
-    // Must be rejected by payload validation *before* allocating `raw_anc_len` bytes.
+    // Must be rejected by O(1) expansion check *before* allocating `raw_anc_len` bytes.
     assert_eq!(
         FrseBlock::from_bytes(&anc_bomb, None).err(),
         corrupt("symbol payload decoded length does not match row length")
@@ -382,15 +409,12 @@ fn rejects_oom_and_overflow_bombs() {
 fn rejects_non_canonical_encodings() {
     // Direct block, 1 Raw row "ab": header, row_lens, payload (no inline SymDict!).
     let direct_raw = |row_lens: &[u8]| {
-        let mut w = b"FRSE".to_vec();
-        w.push(header_flags(
-            AnchorMode::Direct,
-            false,
-            false,
-            ResidualMode::Raw,
-            false,
-        ));
-        w.extend_from_slice(&1u32.to_le_bytes());
+        let mut w = Vec::new();
+        push_header(
+            &mut w,
+            header_flags(AnchorMode::Direct, false, false, ResidualMode::Raw, false),
+            1,
+        );
         w.extend_from_slice(row_lens);
         w.extend_from_slice(&2u32.to_le_bytes());
         w.extend_from_slice(b"ab");
@@ -403,20 +427,44 @@ fn rejects_non_canonical_encodings() {
     assert_eq!(blk.compressed_bytes(), ok.len());
     assert_eq!(
         FrseBlock::from_bytes(&direct_raw(&[2, 2, 0]), None).err(),
-        corrupt("non-canonical encoding (wire size differs from re-serialized size)")
+        corrupt("non-canonical compact integer width")
+    );
+
+    // Non-canonical SymDict header `max_len` (claims 5 when actual max phrase len is 2).
+    let mut bad_max_len = Vec::new();
+    push_header(
+        &mut bad_max_len,
+        header_flags(AnchorMode::Direct, false, false, ResidualMode::Sym, false),
+        1,
+    );
+    bad_max_len.extend_from_slice(&1u16.to_le_bytes()); // n_syms = 1
+    bad_max_len.push(0); // wtag = U8
+    bad_max_len.push(5); // non-canonical max_len (actual is 2)
+    bad_max_len.push(2); // lens[0] = 2
+    bad_max_len.extend_from_slice(b"ab");
+    bad_max_len.extend_from_slice(&[1, 2]); // row_lens
+    bad_max_len.extend_from_slice(&[1, 1]); // tok_counts
+    bad_max_len.extend_from_slice(&1u32.to_le_bytes()); // payload len
+    bad_max_len.push(0); // sym 0
+    assert_eq!(
+        FrseBlock::from_bytes(&bad_max_len, None).err(),
+        corrupt("symbol dictionary max_len does not match phrases")
     );
 
     // WholeDict with 2 rows and uncompressed anchors; duplicate values break ID equality.
     let whole_dict = |anchors: &[u8; 2]| {
-        let mut w = b"FRSE".to_vec();
-        w.push(header_flags(
-            AnchorMode::WholeDict,
-            false,
-            false,
-            ResidualMode::Empty,
-            false,
-        ));
-        w.extend_from_slice(&2u32.to_le_bytes());
+        let mut w = Vec::new();
+        push_header(
+            &mut w,
+            header_flags(
+                AnchorMode::WholeDict,
+                false,
+                false,
+                ResidualMode::Empty,
+                false,
+            ),
+            2,
+        );
         w.extend_from_slice(&2u32.to_le_bytes()); // n_anc
         w.extend_from_slice(&[1, 1, 1]); // compact anchor lengths
         w.extend_from_slice(&2u32.to_le_bytes()); // wlen
@@ -441,15 +489,18 @@ fn rejects_non_canonical_encodings() {
     let nibble = |packed: [u8; 2]| {
         let mut alpha = [0u8; 16];
         alpha[..3].copy_from_slice(b"abc");
-        let mut w = b"FRSE".to_vec();
-        w.push(header_flags(
-            AnchorMode::Direct,
-            false,
-            false,
-            ResidualMode::Nibble16,
-            false,
-        ));
-        w.extend_from_slice(&1u32.to_le_bytes());
+        let mut w = Vec::new();
+        push_header(
+            &mut w,
+            header_flags(
+                AnchorMode::Direct,
+                false,
+                false,
+                ResidualMode::Nibble16,
+                false,
+            ),
+            1,
+        );
         w.extend_from_slice(&alpha);
         w.extend_from_slice(&[1, 3]); // row_lens
         w.extend_from_slice(&2u32.to_le_bytes());
@@ -481,15 +532,18 @@ fn rejects_non_canonical_encodings() {
     let nibble_with_ex = |ex_bytes: &[u8]| {
         let mut alpha = [0u8; 16];
         alpha[..3].copy_from_slice(b"abc");
-        let mut w = b"FRSE".to_vec();
-        w.push(header_flags(
-            AnchorMode::Direct,
-            false,
-            false,
-            ResidualMode::Nibble16,
-            true,
-        ));
-        w.extend_from_slice(&2u32.to_le_bytes());
+        let mut w = Vec::new();
+        push_header(
+            &mut w,
+            header_flags(
+                AnchorMode::Direct,
+                false,
+                false,
+                ResidualMode::Nibble16,
+                true,
+            ),
+            2,
+        );
         w.extend_from_slice(&alpha);
         w.extend_from_slice(&[1, 3, 3]); // row_lens = [3, 3]
         // RadixExceptions: count=1, row_ids=[1], lens=[ex_bytes.len()], data=ex_bytes
@@ -517,15 +571,18 @@ fn rejects_non_canonical_encodings() {
     let radix64 = |packed: [u8; 2]| {
         let mut alpha = [0u8; 64];
         alpha[..3].copy_from_slice(b"abc");
-        let mut w = b"FRSE".to_vec();
-        w.push(header_flags(
-            AnchorMode::Direct,
-            false,
-            false,
-            ResidualMode::Radix64,
-            false,
-        ));
-        w.extend_from_slice(&1u32.to_le_bytes());
+        let mut w = Vec::new();
+        push_header(
+            &mut w,
+            header_flags(
+                AnchorMode::Direct,
+                false,
+                false,
+                ResidualMode::Radix64,
+                false,
+            ),
+            1,
+        );
         w.extend_from_slice(&alpha);
         w.extend_from_slice(&[1, 2]); // row_lens = [2]
         w.extend_from_slice(&2u32.to_le_bytes());
@@ -552,15 +609,18 @@ fn rejects_non_canonical_encodings() {
 
     // PrefixDict invariants: anchor 0 must be "", and row_anchors must stay in bounds.
     let prefix_dict = |anc0_len: u8, row_anc: u8| {
-        let mut w = b"FRSE".to_vec();
-        w.push(header_flags(
-            AnchorMode::PrefixDict,
-            false,
-            false,
-            ResidualMode::Raw,
-            false,
-        ));
-        w.extend_from_slice(&1u32.to_le_bytes()); // num_rows = 1
+        let mut w = Vec::new();
+        push_header(
+            &mut w,
+            header_flags(
+                AnchorMode::PrefixDict,
+                false,
+                false,
+                ResidualMode::Raw,
+                false,
+            ),
+            1,
+        );
         w.extend_from_slice(&2u32.to_le_bytes()); // n_anc = 2
         w.extend_from_slice(&[1, anc0_len, 2]); // compact anchor lengths
         let anc_bytes = if anc0_len == 0 {
@@ -645,15 +705,12 @@ fn rejects_non_canonical_continuous_u12_stream() {
     // Total = 3 tokens -> ceil(3 * 3 / 2) = 5 packed bytes:
     //   tok 0 = 0x000, tok 1 = 0x001, tok 2 = 0x000 -> [0x00, 0x10, 0x00, 0x00, 0x00].
     let make_u12_wire = |row_lens: [u8; 2], tok_counts: [u8; 2], payload: &[u8]| {
-        let mut w = b"FRSE".to_vec();
-        w.push(header_flags(
-            AnchorMode::Direct,
-            false,
-            false,
-            ResidualMode::Sym,
-            false,
-        ));
-        w.extend_from_slice(&2u32.to_le_bytes()); // num_rows = 2
+        let mut w = Vec::new();
+        push_header(
+            &mut w,
+            header_flags(AnchorMode::Direct, false, false, ResidualMode::Sym, false),
+            2,
+        );
         // Inline U12 SymDict with 2 symbols: sym 0 = "ab", sym 1 = "cd".
         w.extend_from_slice(&2u16.to_le_bytes()); // n_syms = 2
         w.push(1); // wtag = U12

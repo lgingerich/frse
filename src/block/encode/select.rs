@@ -4,20 +4,27 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use super::{select_sym_dict_scaled, try_encode_radix4, try_encode_radix64};
+use super::{SymChoice, select_sym_dict_scaled, try_encode_radix4, try_encode_radix64};
 use crate::block::ResidualData;
 use crate::codecs::radix::{RadixExceptions, RadixSample, discover_radix64_sample};
-use crate::codecs::sym::{SeedDictionary, SymDict, SymEncoder};
+use crate::codecs::sym::{SeedDictionary, SymDict, SymEncoder, SymScratchSlot};
 use crate::config::CodecConfig;
 use crate::util::bytes::{lcp_len, mask_popcount};
-use crate::util::wire::compact_width;
+use crate::util::wire::{compact_u32_lens_wire_bytes_for, compact_width};
+
+/// Owned `(SymDict, SymEncoder)` trained during full-block MDL probing that can be reused
+/// directly by the final block encoder without re-training.
+pub(super) type TrainedSym = (Arc<SymDict>, Box<SymEncoder>);
 
 /// Selected anchor framing mode for a block.
 pub(super) enum AnchorChoice<'a> {
     WholeDict,
-    Stride8Prefix,
-    PrefixDict(Vec<&'a [u8]>),
-    Direct,
+    Stride8Prefix(Option<TrainedSym>),
+    PrefixDict {
+        prefixes: Vec<&'a [u8]>,
+        trained_sym: Option<TrainedSym>,
+    },
+    Direct(Option<TrainedSym>),
 }
 
 /// Fused contiguous-block sample (`<= 512` rows, aligned to 8-row `Stride8` groups) feeding both
@@ -222,25 +229,27 @@ fn extrapolate_whole_dict_cardinality(
 }
 
 /// Residual sample MDL estimate returned by [`estimate_framed_residuals_wire`].
-struct ResidualEstimate {
+struct ResidualEstimate<'s> {
     wire_bytes: usize,
     /// `true` iff the winning residual representation already pays for `sym_dict` on the wire.
     pays_sym_dict: bool,
-    sym: Option<(Arc<SymDict>, Arc<SymEncoder>, bool)>,
+    sym: Option<SymChoice<'s>>,
 }
 
 /// Estimate full-block residual wire bytes from a sample (`<= 512` rows) across `Radix4`,
 /// `Radix64`, `Sym`, and `Raw`, matching [`FrseBlock::write_wire`](crate::FrseBlock::to_bytes)
 /// byte-for-byte.
-fn estimate_framed_residuals_wire(
+#[allow(clippy::too_many_arguments)]
+fn estimate_framed_residuals_wire<'s>(
     res_rows: &[&[u8]],
     extra_anchors: &[&[u8]],
     res_sample_pre: Option<&RadixSample<'_>>,
     num_rows: usize,
     scale: f64,
     probe_cfg: &CodecConfig,
-    seed: Option<&SeedDictionary>,
-) -> ResidualEstimate {
+    seed: Option<&'s SeedDictionary>,
+    mut scratch: Option<&mut SymScratchSlot>,
+) -> ResidualEstimate<'s> {
     let total_sample_res: usize = res_rows.iter().map(|r| r.len()).sum();
     if total_sample_res == 0 {
         return ResidualEstimate {
@@ -264,6 +273,8 @@ fn estimate_framed_residuals_wire(
     let mut best_pays_sym = false;
 
     // 2. Radix4 (`SkeletonNibble16` / `Nibble16` + optional PFOR exceptions).
+    // Mirrors `encode_direct` / `finish_prefix_frame`: when Radix4 succeeds, skip Radix64 and
+    // Sym training completely.
     if let Some(r4) = try_encode_radix4(res_rows, rsample, total_sample_res) {
         let est = match &r4 {
             ResidualData::SkeletonNibble16 {
@@ -273,7 +284,10 @@ fn estimate_framed_residuals_wire(
                 ..
             } => {
                 let meta = 16 + 9 + skeleton.const_mask.count_ones() as usize;
-                let pay = offsets[res_rows.len()] as usize;
+                let pay = match offsets {
+                    Some(o) => o[res_rows.len()] as usize,
+                    None => res_rows.len() * usize::from(skeleton.var_len).div_ceil(2),
+                };
                 let ex = exceptions.as_deref().map_or(0, RadixExceptions::wire_bytes);
                 meta + 4 + (((pay + ex) as f64) * scale).round() as usize
             }
@@ -289,42 +303,64 @@ fn estimate_framed_residuals_wire(
             _ => usize::MAX,
         };
         if est < best_wire {
-            best_wire = est;
-            best_pays_sym = false;
+            return ResidualEstimate {
+                wire_bytes: est,
+                pays_sym_dict: false,
+                sym: None,
+            };
         }
     }
 
     // 3. Radix64 (`Alpha64` + optional PFOR exceptions).
-    if let Some(cand) = discover_radix64_sample(rsample)
-        && let Some(ResidualData::Radix64 {
+    // High-entropy Radix64 (Base64/ULID/JWT) short-circuits Sym training just like `encode_direct`.
+    if let Some(cand) = discover_radix64_sample(rsample) {
+        let high_entropy = cand.high_entropy;
+        if let Some(ResidualData::Radix64 {
             offsets,
             exceptions,
             ..
         }) = try_encode_radix64(res_rows, total_sample_res, cand)
-    {
-        let pay = offsets[res_rows.len()] as usize;
-        let ex = exceptions.as_deref().map_or(0, RadixExceptions::wire_bytes);
-        let est = 64 + 4 + (((pay + ex) as f64) * scale).round() as usize;
-        if est < best_wire {
-            best_wire = est;
-            best_pays_sym = false;
+        {
+            let pay = offsets[res_rows.len()] as usize;
+            let ex = exceptions.as_deref().map_or(0, RadixExceptions::wire_bytes);
+            let est = 64 + 4 + (((pay + ex) as f64) * scale).round() as usize;
+            if est < best_wire {
+                if high_entropy {
+                    return ResidualEstimate {
+                        wire_bytes: est,
+                        pays_sym_dict: false,
+                        sym: None,
+                    };
+                }
+                best_wire = est;
+                best_pays_sym = false;
+            }
         }
     }
 
     // 4. Sym (`U8` / `U12` zero-escape dictionary + compact token offsets + payload), scaled to
     //    the estimated full-block residual volume so U8/U12 dictionary overhead amortizes fairly.
     let target_res_bytes = ((total_sample_res as f64) * scale).round() as usize;
-    let (dict, enc, seed_fp) =
-        select_sym_dict_scaled(res_rows, extra_anchors, target_res_bytes, probe_cfg, seed);
-    let used_seed = seed_fp.is_some();
-    if !enc.is_empty() {
+    let choice = select_sym_dict_scaled(
+        res_rows,
+        extra_anchors,
+        target_res_bytes,
+        probe_cfg,
+        seed,
+        scratch.as_deref_mut(),
+    );
+    if !choice.encoder().is_empty() {
         let mut offsets = Vec::with_capacity(res_rows.len() + 1);
         let mut payload = Vec::with_capacity(total_sample_res / 2 + 64);
-        enc.encode_rows_uniform(res_rows, &mut offsets, &mut payload);
-        let sample_pay = dict.payload_byte_len(offsets[res_rows.len()] as usize);
+        choice
+            .encoder()
+            .encode_rows_uniform(res_rows, &mut offsets, &mut payload, scratch);
+        let sample_pay = choice
+            .dict()
+            .payload_byte_len(offsets[res_rows.len()] as usize);
         let max_toks = offsets.windows(2).map(|w| w[1] - w[0]).max().unwrap_or(0);
-        let dict_wire = if used_seed { 8 } else { dict.wire_bytes() };
-        let offsets_wire = 1 + num_rows * compact_width(max_toks);
+        let dict_wire = choice.wire_overhead();
+        let offsets_wire = compact_u32_lens_wire_bytes_for(num_rows, max_toks);
         let est_sym = dict_wire + offsets_wire + 4 + ((sample_pay as f64) * scale).round() as usize;
         if est_sym < best_wire {
             best_wire = est_sym;
@@ -335,7 +371,7 @@ fn estimate_framed_residuals_wire(
     ResidualEstimate {
         wire_bytes: best_wire,
         pays_sym_dict: best_pays_sym,
-        sym: Some((dict, enc, used_seed)),
+        sym: Some(choice),
     }
 }
 
@@ -346,9 +382,10 @@ fn estimate_anchor_payload_wire(
     anchor_slices: &[&[u8]],
     raw_sample_bytes: usize,
     anchor_scale: f64,
-    res_est: &ResidualEstimate,
+    res_est: &ResidualEstimate<'_>,
     probe_cfg: &CodecConfig,
     seed: Option<&SeedDictionary>,
+    scratch: Option<&mut SymScratchSlot>,
 ) -> usize {
     let raw_full = ((raw_sample_bytes as f64) * anchor_scale).round() as usize;
     if raw_sample_bytes == 0 {
@@ -360,24 +397,26 @@ fn estimate_anchor_payload_wire(
         flat.extend_from_slice(a);
     }
 
-    let (dict, enc, dict_extra) = if let Some((ref d, ref e, used_seed)) = res_est.sym {
+    let owned_choice;
+    let (choice, dict_extra) = if let Some(ref existing) = res_est.sym {
         let extra = if res_est.pays_sym_dict {
             0
-        } else if used_seed {
-            8
         } else {
-            d.wire_bytes()
+            existing.wire_overhead()
         };
-        (Arc::clone(d), Arc::clone(e), extra)
+        (existing, extra)
+    } else if seed.is_none() && raw_full < 128 {
+        return raw_full;
     } else {
-        let (d, e, seed_fp) = select_sym_dict_scaled(anchor_slices, &[], raw_full, probe_cfg, seed);
-        let extra = if seed_fp.is_some() { 8 } else { d.wire_bytes() };
-        (d, e, extra)
+        owned_choice =
+            select_sym_dict_scaled(anchor_slices, &[], raw_full, probe_cfg, seed, scratch);
+        let extra = owned_choice.wire_overhead();
+        (&owned_choice, extra)
     };
 
-    if dict.n_syms > 0 && enc.covers_all_bytes(&flat) {
+    if choice.dict().n_syms > 0 && choice.encoder().covers_all_bytes(&flat) {
         let mut comp = Vec::with_capacity(flat.len());
-        enc.encode(&flat, &mut comp);
+        choice.encoder().encode(&flat, &mut comp);
         let comp_full = dict_extra + ((comp.len() as f64) * anchor_scale).round() as usize;
         comp_full.min(raw_full)
     } else {
@@ -397,16 +436,17 @@ pub(super) fn select_anchor_mode<'a>(
     num_rows: usize,
     config: &CodecConfig,
     seed: Option<&SeedDictionary>,
+    mut scratch: Option<&mut SymScratchSlot>,
 ) -> AnchorChoice<'a> {
     let m = sample.radix.rows.len();
     if num_rows < 16 || m == 0 {
-        return AnchorChoice::Direct;
+        return AnchorChoice::Direct(None);
     }
 
     let scale_all = (num_rows as f64) / (m as f64);
     let est_total_raw = ((sample.sampled_bytes as f64) * scale_all).round() as usize;
     if est_total_raw == 0 {
-        return AnchorChoice::Direct;
+        return AnchorChoice::Direct(None);
     }
 
     // --- Exact zero-false-negative pre-filters ---
@@ -489,14 +529,21 @@ pub(super) fn select_anchor_mode<'a>(
 
     // Zero extra work on prose / JSON / UUIDs / random columns where no anchor mode is viable.
     if !whole_dict_viable && !stride8_viable && prefix_dict_cands.is_none() {
-        return AnchorChoice::Direct;
+        return AnchorChoice::Direct(None);
     }
 
-    // Compact 3-round / <= 1024-symbol probe keeps MDL selection fast while still building 8-16B
-    // phrases and scaling `U8` vs `U12` wire amortization to full block size.
-    let probe_cfg = CodecConfig {
-        max_symbols: config.max_symbols.min(1024),
-        train_rounds: config.train_rounds.min(3),
+    // On small blocks where the entire block is evaluated (`!use_holdout && m == num_rows`), use
+    // the exact caller `CodecConfig` so the trained `(SymDict, SymEncoder)` can be reused directly
+    // by the winning encoder without re-training. On larger blocks, run a fast 3-round / <= 1024-
+    // symbol probe.
+    let full_block_eval = !use_holdout && m == num_rows;
+    let probe_cfg = if full_block_eval {
+        *config
+    } else {
+        CodecConfig {
+            max_symbols: config.max_symbols.min(1024),
+            train_rounds: config.train_rounds.min(3),
+        }
     };
     let row_lens_wire = 1 + num_rows * compact_width(sample.max_row_len as u32);
 
@@ -513,10 +560,16 @@ pub(super) fn select_anchor_mode<'a>(
         eval_scale,
         &probe_cfg,
         seed,
+        scratch.as_deref_mut(),
     );
     let direct_wire = row_lens_wire + direct_res.wire_bytes;
+    let direct_trained = if full_block_eval {
+        direct_res.sym.and_then(SymChoice::into_trained)
+    } else {
+        None
+    };
 
-    let mut best_choice = AnchorChoice::Direct;
+    let mut best_choice = AnchorChoice::Direct(direct_trained);
     let mut best_wire = direct_wire;
 
     // --- Candidate 1: WholeDict ---
@@ -555,7 +608,8 @@ pub(super) fn select_anchor_mode<'a>(
             uniq_scale,
             &empty_res,
             &probe_cfg,
-            None,
+            seed,
+            scratch.as_deref_mut(),
         );
         let anchor_table_wire =
             8 + est_distinct * compact_width(sample.max_unique_len as u32) + anchor_payload_wire;
@@ -600,6 +654,7 @@ pub(super) fn select_anchor_mode<'a>(
             eval_scale,
             &probe_cfg,
             seed,
+            scratch.as_deref_mut(),
         );
         let anchor_pay_wire = estimate_anchor_payload_wire(
             &s8_anchors,
@@ -608,6 +663,7 @@ pub(super) fn select_anchor_mode<'a>(
             &res_est,
             &probe_cfg,
             seed,
+            scratch.as_deref_mut(),
         );
         let n_anchors_full = num_rows.div_ceil(8);
         let anchor_table_wire =
@@ -617,7 +673,12 @@ pub(super) fn select_anchor_mode<'a>(
 
         if s8_wire <= prefix_ceiling && s8_wire < best_wire {
             best_wire = s8_wire;
-            best_choice = AnchorChoice::Stride8Prefix;
+            let trained = if full_block_eval {
+                res_est.sym.and_then(SymChoice::into_trained)
+            } else {
+                None
+            };
+            best_choice = AnchorChoice::Stride8Prefix(trained);
         }
     }
 
@@ -643,6 +704,7 @@ pub(super) fn select_anchor_mode<'a>(
             eval_scale,
             &probe_cfg,
             seed,
+            scratch.as_deref_mut(),
         );
         // PrefixDict anchors are a fixed dictionary (`anchor_scale = 1.0`), amortized across `num_rows`.
         let anchor_pay_wire = estimate_anchor_payload_wire(
@@ -652,6 +714,7 @@ pub(super) fn select_anchor_mode<'a>(
             &res_est,
             &probe_cfg,
             seed,
+            scratch,
         );
         let anchor_table_wire =
             8 + (prefixes.len() + 1) * compact_width(max_anc_len as u32) + anchor_pay_wire;
@@ -659,7 +722,15 @@ pub(super) fn select_anchor_mode<'a>(
         let pd_wire = row_lens_wire + row_anchors_wire + anchor_table_wire + res_est.wire_bytes;
 
         if pd_wire <= prefix_ceiling && pd_wire < best_wire {
-            best_choice = AnchorChoice::PrefixDict(prefixes);
+            let trained = if full_block_eval {
+                res_est.sym.and_then(SymChoice::into_trained)
+            } else {
+                None
+            };
+            best_choice = AnchorChoice::PrefixDict {
+                prefixes,
+                trained_sym: trained,
+            };
         }
     }
 

@@ -11,7 +11,12 @@ mod whole_dict;
 
 use fearless_simd::{Level, dispatch};
 
-use super::{BlockData, FrseBlock, PrefixFrame, ResidualData};
+pub(super) use framed::{PrefixDecodeScratchSlot, release_decode_thread_scratch};
+
+use super::{
+    BlockData, CodecScratch, FrseBlock, PrefixFrame, ResidualData, raw_row_span, row_len,
+    skel_row_span,
+};
 use crate::codecs::radix::{
     NibbleSimdRegs, Radix64SimdRegs, decode_nibble16_simd, decode_radix64_simd,
 };
@@ -36,13 +41,35 @@ impl FrseBlock {
 
     /// Decode the entire block sequentially into reusable `out` and `row_offsets`.
     pub fn decode_all(&self, out: &mut Vec<u8>, row_offsets: &mut Vec<u32>) {
+        self.decode_all_impl(out, row_offsets, None);
+    }
+
+    /// Decode the entire block sequentially using a caller-owned reusable [`CodecScratch`]
+    /// (touching zero thread-local storage).
+    pub fn decode_all_with_scratch(
+        &self,
+        out: &mut Vec<u8>,
+        row_offsets: &mut Vec<u32>,
+        scratch: &mut CodecScratch,
+    ) {
+        self.decode_all_impl(out, row_offsets, Some(&mut scratch.prefix_decode));
+    }
+
+    fn decode_all_impl(
+        &self,
+        out: &mut Vec<u8>,
+        row_offsets: &mut Vec<u32>,
+        prefix_scratch: Option<&mut PrefixDecodeScratchSlot>,
+    ) {
         if self.num_rows == 0 {
             out.clear();
             row_offsets.clear();
             row_offsets.push(0);
             return;
         }
-        let needed = self.total_raw_bytes + 64;
+        let Some(needed) = self.total_raw_bytes.checked_add(64) else {
+            panic!("decoded output buffer length overflow");
+        };
         if out.len() < needed {
             out.resize(needed, 0);
         }
@@ -53,7 +80,10 @@ impl FrseBlock {
                 ids,
                 group_out_offsets,
             } => {
-                row_offsets.resize(self.num_rows + 1, 0);
+                let Some(off_len) = self.num_rows.checked_add(1) else {
+                    panic!("decoded row_offsets length overflow");
+                };
+                row_offsets.resize(off_len, 0);
                 row_offsets[self.num_rows] = self.total_raw_bytes as u32;
                 dispatch!(Level::new(), simd => {
                     whole_dict::decode_whole_dict_simd(
@@ -69,7 +99,6 @@ impl FrseBlock {
             }
             BlockData::Framed {
                 prefix,
-                row_lens,
                 row_out_offsets,
                 residuals,
             } => {
@@ -79,12 +108,12 @@ impl FrseBlock {
                     framed::decode_framed_simd(
                         simd,
                         prefix.as_ref(),
-                        row_lens,
                         row_out_offsets,
                         residuals,
                         self.num_rows,
                         self.total_raw_bytes,
                         out,
+                        prefix_scratch,
                     );
                 });
             }
@@ -124,18 +153,17 @@ impl FrseBlock {
                     },
                 ..
             } => {
-                // Ultra-fast 1-hop Direct+Sym path: zero `row_lens` load.
+                // Ultra-fast 1-hop Direct+Sym path: zero `row_out_offsets` load.
                 let ts = offsets[row_id] as usize;
                 let te = offsets[row_id + 1] as usize;
                 dict.decode_ra_tokens(payload, ts, te, dst)
             }
             BlockData::Framed {
                 prefix,
-                row_lens,
+                row_out_offsets,
                 residuals,
-                ..
             } => {
-                let total_len = row_lens[row_id] as usize;
+                let total_len = row_len(row_out_offsets, row_id);
                 if total_len == 0 {
                     return 0;
                 }
@@ -159,8 +187,7 @@ impl FrseBlock {
                         dict.decode_ra_tokens(payload, ts, te, rdst);
                     }
                     ResidualData::Raw { offsets, payload } => {
-                        let ps = offsets[row_id] as usize;
-                        let pe = offsets[row_id + 1] as usize;
+                        let (ps, pe) = raw_row_span(offsets.as_deref(), row_out_offsets, row_id);
                         rdst[..rlen].copy_from_slice(&payload[ps..pe]);
                     }
                     ResidualData::Nibble16 {
@@ -188,7 +215,8 @@ impl FrseBlock {
                         payload,
                         exceptions,
                     } => {
-                        let (ps, pe) = (offsets[row_id] as usize, offsets[row_id + 1] as usize);
+                        let skel_plen = usize::from(skeleton.var_len).div_ceil(2);
+                        let (ps, pe) = skel_row_span(offsets.as_deref(), skel_plen, row_id);
                         if ps == pe
                             && let Some(raw) = exceptions.as_deref().and_then(|e| e.get(row_id))
                         {
@@ -245,7 +273,9 @@ impl FrseBlock {
             out.clear();
             return;
         }
-        let needed = total_len + 64;
+        let Some(needed) = total_len.checked_add(64) else {
+            panic!("decoded row buffer length overflow");
+        };
         if out.len() < needed {
             out.resize(needed, 0);
         }
