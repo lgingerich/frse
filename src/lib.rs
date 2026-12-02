@@ -4,11 +4,11 @@
 //! Public API: [`FrseCodec`], [`FrseBlock`], [`SeedDictionary`], [`CodecConfig`], [`CodecScratch`],
 //! [`release_thread_scratch`], [`CodecError`], [`AnchorMode`], [`ResidualMode`], and [`SymWidth`].
 //!
-//! Internal architecture is organized in three strict dependency tiers:
-//! - `util`: Pure byte/bitmap primitives, `FRSE` wire I/O (`WireSink`/`WireReader`), and low-level
-//!   wire errors.
+//! Internal architecture is organized in three strict dependency tiers (plus leaf `config` and
+//! `errors` modules):
+//! - `util`: Pure byte/bitmap primitives and `FRSE` wire I/O (`WireSink`/`WireReader`).
 //! - `codecs`: Self-contained compression building blocks (`mini_block`, `radix`, `sym`), each
-//!   owning its encoding, decoding, wire format, compressed-domain queries, and errors.
+//!   owning its encoding, decoding, wire format, and compressed-domain queries.
 //! - `block`: Top-level columnar block orchestrating 1-hop anchor framing, MDL mode selection,
 //!   block serialization, 4-quarter ILP batch decoding, random access, and query execution.
 //!

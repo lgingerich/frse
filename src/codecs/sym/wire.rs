@@ -4,11 +4,9 @@
 use std::sync::{Arc, OnceLock};
 
 use super::decode::{read_u12_token, unpack_u12_pair};
-use super::errors::SymError;
 use super::{MAX_PHRASE_LEN, MAX_SYMS, SeedDictionary, SymDict, SymWidth};
 use crate::errors::CodecError;
 use crate::util::bytes::siphash24_64;
-use crate::util::errors::WireError;
 use crate::util::wire::{CountingSink, WireReader, WireSink};
 
 const SEED_MAGIC: &[u8; 4] = b"FSD1";
@@ -31,12 +29,8 @@ impl SeedDictionary {
     /// Returns [`CodecError`] on invalid magic, truncated data, corrupt symbol tables, or
     /// unexpected trailing bytes.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, CodecError> {
-        Self::read_seed_wire(bytes).map_err(CodecError::from)
-    }
-
-    fn read_seed_wire(bytes: &[u8]) -> Result<Self, SymError> {
         if bytes.len() < 4 || &bytes[..4] != SEED_MAGIC {
-            return Err(SymError::InvalidHeader);
+            return Err(CodecError::InvalidHeader);
         }
         let mut reader = WireReader::new(bytes);
         let _magic = reader.read_array::<4>()?;
@@ -67,7 +61,10 @@ impl SeedDictionary {
 impl SymDict {
     /// Overflow-checked packed payload byte length for untrusted wire inputs.
     #[inline]
-    pub(crate) fn checked_payload_byte_len(&self, total_tokens: usize) -> Result<usize, SymError> {
+    pub(crate) fn checked_payload_byte_len(
+        &self,
+        total_tokens: usize,
+    ) -> Result<usize, CodecError> {
         match self.width {
             SymWidth::U8 => Ok(total_tokens),
             SymWidth::U12 => {
@@ -75,7 +72,7 @@ impl SymDict {
                     .checked_mul(3)
                     .map(|n| n.div_ceil(2))
                     .and_then(|n| usize::try_from(n).ok())
-                    .ok_or(SymError::Corrupt {
+                    .ok_or(CodecError::CorruptBlock {
                         detail: "U12 symbol payload byte length overflow",
                     })?;
                 Ok(bytes)
@@ -119,27 +116,27 @@ impl SymDict {
     }
 
     /// Deserialize and strictly validate a dictionary from `reader`.
-    pub(crate) fn read_wire(reader: &mut WireReader<'_>) -> Result<Self, SymError> {
+    pub(crate) fn read_wire(reader: &mut WireReader<'_>) -> Result<Self, CodecError> {
         let n_syms = usize::from(reader.read_u16_le()?);
         if n_syms == 0 {
             return Ok(Self::empty());
         }
         if n_syms > MAX_SYMS {
-            return Err(SymError::Corrupt {
+            return Err(CodecError::CorruptBlock {
                 detail: "symbol dictionary exceeds 4096 entries",
             });
         }
         let wtag = reader.read_u8()?;
         let max_len = reader.read_u8()?;
         if max_len == 0 || max_len > MAX_PHRASE_LEN {
-            return Err(SymError::Corrupt {
+            return Err(CodecError::CorruptBlock {
                 detail: "symbol dictionary max_len out of 1..=16 range",
             });
         }
         let width = match wtag {
             0 => {
                 if n_syms > 256 {
-                    return Err(SymError::Corrupt {
+                    return Err(CodecError::CorruptBlock {
                         detail: "SymWidth::U8 dictionary exceeds 256 symbols",
                     });
                 }
@@ -147,10 +144,10 @@ impl SymDict {
             }
             1 => SymWidth::U12,
             other => {
-                return Err(SymError::Wire(WireError::InvalidTag {
+                return Err(CodecError::InvalidTag {
                     field: "SymWidth",
                     tag: other,
-                }));
+                });
             }
         };
 
@@ -159,7 +156,7 @@ impl SymDict {
         let mut actual_max_len = 0u8;
         for &l in raw_lens {
             if l == 0 || l > max_len {
-                return Err(SymError::Corrupt {
+                return Err(CodecError::CorruptBlock {
                     detail: "symbol phrase length is zero or exceeds max_len",
                 });
             }
@@ -167,7 +164,7 @@ impl SymDict {
             total_bytes += usize::from(l);
         }
         if actual_max_len != max_len {
-            return Err(SymError::Corrupt {
+            return Err(CodecError::CorruptBlock {
                 detail: "symbol dictionary max_len does not match phrases",
             });
         }
@@ -205,10 +202,10 @@ impl SymDict {
         offsets: &[u32],
         num_rows: usize,
         res_len: impl Fn(usize) -> usize,
-    ) -> Result<(), SymError> {
+    ) -> Result<(), CodecError> {
         let total_tokens = offsets[num_rows] as usize;
         if total_tokens > 0 && self.n_syms == 0 {
-            return Err(SymError::Corrupt {
+            return Err(CodecError::CorruptBlock {
                 detail: "Sym residual present with empty symbol dictionary",
             });
         }
@@ -219,7 +216,7 @@ impl SymDict {
                     let comp = &payload[offsets[r] as usize..offsets[r + 1] as usize];
                     if expected == 0 {
                         if !comp.is_empty() {
-                            return Err(SymError::Corrupt {
+                            return Err(CodecError::CorruptBlock {
                                 detail: "non-empty symbol payload for empty residual",
                             });
                         }
@@ -229,14 +226,14 @@ impl SymDict {
                     for &c in comp {
                         let idx = usize::from(c);
                         if idx >= self.n_syms {
-                            return Err(SymError::Corrupt {
+                            return Err(CodecError::CorruptBlock {
                                 detail: "U8 symbol code out of dictionary bounds",
                             });
                         }
                         decoded += u64::from(self.lens_pad[idx]);
                     }
                     if decoded != expected as u64 {
-                        return Err(SymError::Corrupt {
+                        return Err(CodecError::CorruptBlock {
                             detail: "symbol payload decoded length does not match row length",
                         });
                     }
@@ -244,7 +241,7 @@ impl SymDict {
             }
             SymWidth::U12 => {
                 if (total_tokens & 1) == 1 && (payload[payload.len() - 1] >> 4) != 0 {
-                    return Err(SymError::Corrupt {
+                    return Err(CodecError::CorruptBlock {
                         detail: "non-zero padding nibble after trailing U12 symbol code",
                     });
                 }
@@ -254,7 +251,7 @@ impl SymDict {
                     let te = offsets[r + 1] as usize;
                     if expected == 0 {
                         if t != te {
-                            return Err(SymError::Corrupt {
+                            return Err(CodecError::CorruptBlock {
                                 detail: "non-empty symbol payload for empty residual",
                             });
                         }
@@ -264,7 +261,7 @@ impl SymDict {
                     if t < te && (t & 1) != 0 {
                         let c = read_u12_token(payload, t);
                         if c >= self.n_syms {
-                            return Err(SymError::Corrupt {
+                            return Err(CodecError::CorruptBlock {
                                 detail: "U12 symbol code out of dictionary bounds",
                             });
                         }
@@ -276,7 +273,7 @@ impl SymDict {
                         let (c0, c1) =
                             unpack_u12_pair([payload[b], payload[b + 1], payload[b + 2]]);
                         if c0 >= self.n_syms || c1 >= self.n_syms {
-                            return Err(SymError::Corrupt {
+                            return Err(CodecError::CorruptBlock {
                                 detail: "U12 symbol code out of dictionary bounds",
                             });
                         }
@@ -287,14 +284,14 @@ impl SymDict {
                     if t < te {
                         let c = read_u12_token(payload, t);
                         if c >= self.n_syms {
-                            return Err(SymError::Corrupt {
+                            return Err(CodecError::CorruptBlock {
                                 detail: "trailing U12 symbol code out of dictionary bounds",
                             });
                         }
                         decoded += u64::from(self.lens_pad[c]);
                     }
                     if decoded != expected as u64 {
-                        return Err(SymError::Corrupt {
+                        return Err(CodecError::CorruptBlock {
                             detail: "symbol payload decoded length does not match row length",
                         });
                     }
@@ -318,28 +315,28 @@ mod tests {
         let mut r = WireReader::new(&buf);
         assert!(matches!(
             SymDict::read_wire(&mut r),
-            Err(SymError::Corrupt { .. })
+            Err(CodecError::CorruptBlock { .. })
         ));
 
         // max_len = 0 with n_syms = 1
         let mut r = WireReader::new(&[1, 0, 0, 0, 1, b'a']);
         assert!(matches!(
             SymDict::read_wire(&mut r),
-            Err(SymError::Corrupt { .. })
+            Err(CodecError::CorruptBlock { .. })
         ));
 
         // max_len = 17 (> 16)
         let mut r = WireReader::new(&[1, 0, 0, 17, 1, b'a']);
         assert!(matches!(
             SymDict::read_wire(&mut r),
-            Err(SymError::Corrupt { .. })
+            Err(CodecError::CorruptBlock { .. })
         ));
 
         // non-canonical max_len (claims 8, longest phrase is 1)
         let mut r = WireReader::new(&[1, 0, 0, 8, 1, b'a']);
         assert!(matches!(
             SymDict::read_wire(&mut r),
-            Err(SymError::Corrupt {
+            Err(CodecError::CorruptBlock {
                 detail: "symbol dictionary max_len does not match phrases"
             })
         ));
@@ -348,14 +345,14 @@ mod tests {
         let mut r = WireReader::new(&[1, 0, 0, 8, 0]);
         assert!(matches!(
             SymDict::read_wire(&mut r),
-            Err(SymError::Corrupt { .. })
+            Err(CodecError::CorruptBlock { .. })
         ));
 
         // invalid wtag = 2
         let mut r = WireReader::new(&[1, 0, 2, 8, 1, b'a']);
         assert!(matches!(
             SymDict::read_wire(&mut r),
-            Err(SymError::Wire(WireError::InvalidTag { tag: 2, .. }))
+            Err(CodecError::InvalidTag { tag: 2, .. })
         ));
     }
 

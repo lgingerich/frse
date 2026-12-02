@@ -2,14 +2,12 @@
 //! with optional PFOR-style sparse exception patching ([`RadixExceptions`]).
 //!
 //! Submodules:
-//! - [`errors`]: Typed wire and metadata errors ([`RadixError`]).
 //! - [`encode`]: Sample telemetry, alphabet/skeleton discovery, and PFOR-patched row encoding.
 //! - [`decode`]: Preloaded-register `fearless_simd` nibble, skeleton, and 6-bit decoders.
 //! - [`query`]: Compressed-domain `Nibble16` SIMD pre-filtering and exact substring matching.
 
 mod decode;
 mod encode;
-pub(crate) mod errors;
 mod query;
 
 pub(crate) use decode::{
@@ -19,9 +17,9 @@ pub(crate) use encode::{
     Radix4Candidate, Radix64Candidate, RadixEncoded, RadixSample, discover_radix64_sample,
     encode_with_pfor_exceptions, refine_radix64_alpha,
 };
-use errors::RadixError;
 pub(crate) use query::{NibbleNeedleSimd, nibble16_compressed_contains_simd};
 
+use crate::errors::CodecError;
 use crate::util::wire::{
     CountingSink, WireReader, WireSink, read_compact_u32_lens, read_compact_u32_slice,
     write_compact_u32_lens, write_compact_u32_slice,
@@ -86,7 +84,7 @@ impl<const N: usize> Alphabet<N> {
         out.extend_bytes(&self.alpha);
     }
 
-    pub(crate) fn read_wire(reader: &mut WireReader<'_>) -> Result<Self, RadixError> {
+    pub(crate) fn read_wire(reader: &mut WireReader<'_>) -> Result<Self, CodecError> {
         Ok(Self::from_alpha(reader.read_array::<N>()?))
     }
 }
@@ -186,17 +184,17 @@ impl RadixExceptions {
     pub(crate) fn read_wire(
         reader: &mut WireReader<'_>,
         num_rows: usize,
-    ) -> Result<Self, RadixError> {
+    ) -> Result<Self, CodecError> {
         let n = reader.read_u32_le()? as usize;
         if n == 0 || n > num_rows {
-            return Err(RadixError::Corrupt {
+            return Err(CodecError::CorruptBlock {
                 detail: "radix exception count must be in 1..=num_rows",
             });
         }
         let row_ids = read_compact_u32_slice(reader, n)?;
         for i in 0..n {
             if (row_ids[i] as usize) >= num_rows || (i > 0 && row_ids[i] <= row_ids[i - 1]) {
-                return Err(RadixError::Corrupt {
+                return Err(CodecError::CorruptBlock {
                     detail: "radix exception row_ids must be strictly ascending and in bounds",
                 });
             }
@@ -274,16 +272,16 @@ impl SkeletonTemplate {
         }
     }
 
-    pub(crate) fn read_wire(reader: &mut WireReader<'_>) -> Result<Self, RadixError> {
+    pub(crate) fn read_wire(reader: &mut WireReader<'_>) -> Result<Self, CodecError> {
         let total_len = reader.read_u8()?;
         if total_len == 0 || total_len > 64 {
-            return Err(RadixError::Corrupt {
+            return Err(CodecError::CorruptBlock {
                 detail: "skeleton template total_len out of 1..=64 range",
             });
         }
         let const_mask = reader.read_u64_le()?;
         if total_len < 64 && (const_mask >> u32::from(total_len)) != 0 {
-            return Err(RadixError::Corrupt {
+            return Err(CodecError::CorruptBlock {
                 detail: "skeleton const_mask sets bits past total_len",
             });
         }
@@ -339,6 +337,7 @@ mod tests {
     use fearless_simd::{Level, dispatch};
 
     use super::*;
+    use crate::util::bytes::slice_contains;
 
     #[test]
     fn nibble16_roundtrip_all_lengths() {
@@ -368,6 +367,156 @@ mod tests {
                 decode_nibble16_simd(simd, &packed, len, regs, &alpha, &mut dst);
             });
             assert_eq!(&dst[..len], src, "nibble16 mismatch at len={len}");
+        }
+    }
+
+    #[test]
+    fn skeleton_decode_row_simd_all_length_boundaries() {
+        let alpha = Alpha16::from_alpha(*b"0123456789abcdef");
+        // Cover var_len <= 30 (previously hit scalar fallback), exact fast-path ceiling
+        // (var_len == 32, total_len == 48), and general 64B scatter (> 32 var / > 48 total).
+        let shapes: &[(usize, usize)] = &[
+            (16, 12),
+            (24, 19),
+            (32, 30),
+            (36, 32),
+            (48, 32),
+            (48, 33),
+            (49, 32),
+            (54, 46),
+            (64, 56),
+            (64, 63),
+        ];
+        for &(total_len, var_len) in shapes {
+            let const_count = total_len - var_len;
+            let mut template_bytes = [0u8; 64];
+            let mut const_mask = 0u64;
+            // Spread constant delimiters across the row (including chunk boundaries 15/16/32/48).
+            let mut placed = 0usize;
+            for (i, slot) in template_bytes.iter_mut().enumerate().take(total_len) {
+                if placed < const_count && (i % (total_len / const_count.max(1)).max(1) == 0) {
+                    const_mask |= 1u64 << i;
+                    *slot = b'-';
+                    placed += 1;
+                }
+            }
+            for i in (0..total_len).rev() {
+                if placed == const_count {
+                    break;
+                }
+                if ((const_mask >> i) & 1) == 0 {
+                    const_mask |= 1u64 << i;
+                    template_bytes[i] = b':';
+                    placed += 1;
+                }
+            }
+            let skel = SkeletonTemplate::from_parts(total_len as u8, template_bytes, const_mask);
+            assert_eq!(usize::from(skel.var_len), var_len);
+
+            let mut row = Vec::with_capacity(total_len);
+            let mut v = 0usize;
+            for (i, &tb) in template_bytes.iter().enumerate().take(total_len) {
+                if ((const_mask >> i) & 1) != 0 {
+                    row.push(tb);
+                } else {
+                    row.push(alpha.alpha[(v * 7 + 3) % 16]);
+                    v += 1;
+                }
+            }
+            assert!(skel.matches_row(&row, &alpha));
+
+            let mut packed = Vec::new();
+            skel.encode(&row, &alpha, &mut packed);
+            packed.resize(packed.len() + 32, 0);
+
+            // Both padded dst (64B) and exact unpadded dst (total_len) must decode bit-exact.
+            let mut padded_dst = [0xAAu8; 64];
+            let mut exact_dst = vec![0x55u8; total_len];
+            dispatch!(Level::new(), simd => {
+                let regs = NibbleSimdRegs::load(simd, &alpha);
+                let skel_regs = SkeletonSimdRegs::load(simd, &skel);
+                assert_eq!(skel_regs.fast, var_len <= 32 && total_len <= 48);
+                skel.decode_row_simd(simd, &packed, regs, skel_regs, &alpha, &mut padded_dst);
+                skel.decode_row_simd(simd, &packed, regs, skel_regs, &alpha, &mut exact_dst);
+            });
+            assert_eq!(
+                &padded_dst[..total_len],
+                row.as_slice(),
+                "padded mismatch for total_len={total_len}, var_len={var_len}"
+            );
+            assert_eq!(
+                exact_dst.as_slice(),
+                row.as_slice(),
+                "exact mismatch for total_len={total_len}, var_len={var_len}"
+            );
+        }
+    }
+
+    #[test]
+    fn nibble16_compressed_contains_simd_all_lengths_and_boundaries() {
+        let alpha = Alpha16::from_alpha(*b"0123456789abcdef");
+        // Deterministic non-repeating hex stream of length 140 (covers comp.len() up to 70).
+        let mut stream = Vec::with_capacity(140);
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        for _ in 0..140 {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            stream.push(alpha.alpha[((state >> 60) as usize) & 0x0F]);
+        }
+
+        // Cover comp.len() across <16, 16, 17, 23, 24, 31, 32, 33, 47, 48, 49, 64, 65 (odd & even rlen).
+        let rlens = [
+            15usize, 16, 31, 32, 33, 34, 35, 45, 46, 47, 48, 61, 62, 63, 64, 65, 66, 94, 95, 96,
+            97, 98, 127, 128, 129, 130,
+        ];
+        for &rlen in &rlens {
+            let row = &stream[..rlen];
+            let mut packed = Vec::new();
+            alpha.encode(row, &mut packed);
+
+            // Collect needles covering start, 16B compressed-chunk crossings (decoded ~30..34,
+            // ~62..66, ~94..98), very tail bytes, and odd-length trailing-nibble traps (appending
+            // alpha[0] == b'0' after the last real byte).
+            let mut needles: Vec<Vec<u8>> = vec![
+                b"0".to_vec(),
+                b"f".to_vec(),
+                b"00".to_vec(),
+                b"ff".to_vec(),
+                b"dead".to_vec(),
+                b"0123456".to_vec(),
+                [row[rlen - 1], alpha.alpha[0]].to_vec(),
+                [row[rlen - 2], row[rlen - 1], alpha.alpha[0]].to_vec(),
+            ];
+            for nlen in [1usize, 2, 3, 4, 5, 7, 16] {
+                if nlen <= rlen {
+                    for raw_pos in [0usize, 1, rlen / 2, 30, 31, 32, 62, 63, rlen - nlen] {
+                        let pos = raw_pos.min(rlen - nlen);
+                        needles.push(row[pos..pos + nlen].to_vec());
+                    }
+                }
+            }
+
+            dispatch!(Level::new(), simd => {
+                for needle in &needles {
+                    let pat = NibbleNeedleSimd::prepare(simd, needle, &alpha, true);
+                    let got = nibble16_compressed_contains_simd(
+                        simd,
+                        &packed,
+                        rlen,
+                        needle,
+                        &alpha,
+                        pat,
+                    );
+                    let want = slice_contains(row, needle);
+                    assert_eq!(
+                        got, want,
+                        "nibble16_compressed_contains_simd mismatch at rlen={rlen} (comp={}) needle={:?}",
+                        packed.len(),
+                        std::str::from_utf8(needle)
+                    );
+                }
+            });
         }
     }
 
@@ -407,7 +556,7 @@ mod tests {
         let mut r = WireReader::new(&wire);
         assert!(matches!(
             SkeletonTemplate::read_wire(&mut r),
-            Err(RadixError::Corrupt { .. })
+            Err(CodecError::CorruptBlock { .. })
         ));
     }
 
@@ -440,7 +589,7 @@ mod tests {
         let mut br = WireReader::new(&bad_wire);
         assert!(matches!(
             RadixExceptions::read_wire(&mut br, 64),
-            Err(RadixError::Corrupt { .. })
+            Err(CodecError::CorruptBlock { .. })
         ));
     }
 }

@@ -1,10 +1,6 @@
-//! Top-level boundary error type composed from the lower-layer `errors.rs` modules.
+//! Crate-wide wire deserialization and structural validation error type.
 
 use thiserror::Error;
-
-use crate::block::errors::BlockError;
-use crate::codecs::errors::{MiniBlockError, RadixError, SymError};
-use crate::util::errors::WireError;
 
 /// Errors returned by wire deserialization of a [`FrseBlock`](crate::FrseBlock) or
 /// [`SeedDictionary`](crate::SeedDictionary).
@@ -56,65 +52,4 @@ pub enum CodecError {
         /// Number of unconsumed bytes at the end of the buffer.
         remaining: usize,
     },
-}
-
-impl From<WireError> for CodecError {
-    #[inline]
-    fn from(err: WireError) -> Self {
-        match err {
-            WireError::Truncated { expected, actual } => Self::Truncated { expected, actual },
-            WireError::InvalidTag { field, tag } => Self::InvalidTag { field, tag },
-            WireError::Corrupt { detail } => Self::CorruptBlock { detail },
-            WireError::TrailingBytes { remaining } => Self::TrailingBytes { remaining },
-        }
-    }
-}
-
-impl From<MiniBlockError> for CodecError {
-    #[inline]
-    fn from(err: MiniBlockError) -> Self {
-        match err {
-            MiniBlockError::Wire(e) => e.into(),
-            MiniBlockError::Corrupt { detail } => Self::CorruptBlock { detail },
-        }
-    }
-}
-
-impl From<RadixError> for CodecError {
-    #[inline]
-    fn from(err: RadixError) -> Self {
-        match err {
-            RadixError::Wire(e) => e.into(),
-            RadixError::Corrupt { detail } => Self::CorruptBlock { detail },
-        }
-    }
-}
-
-impl From<SymError> for CodecError {
-    #[inline]
-    fn from(err: SymError) -> Self {
-        match err {
-            SymError::Wire(e) => e.into(),
-            SymError::InvalidHeader => Self::InvalidHeader,
-            SymError::Corrupt { detail } => Self::CorruptBlock { detail },
-        }
-    }
-}
-
-impl From<BlockError> for CodecError {
-    #[inline]
-    fn from(err: BlockError) -> Self {
-        match err {
-            BlockError::Wire(e) => e.into(),
-            BlockError::Sym(e) => e.into(),
-            BlockError::Radix(e) => e.into(),
-            BlockError::MiniBlock(e) => e.into(),
-            BlockError::InvalidHeader => Self::InvalidHeader,
-            BlockError::MissingExternalSeed => Self::MissingExternalSeed,
-            BlockError::SeedMismatch { expected, actual } => {
-                Self::SeedMismatch { expected, actual }
-            }
-            BlockError::Corrupt { detail } => Self::CorruptBlock { detail },
-        }
-    }
 }

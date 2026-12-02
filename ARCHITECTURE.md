@@ -37,30 +37,27 @@ benches/frse (bench target) ──▶ frse (src/)
 tests/integration           ──▶ frse, plus the same bench modules via #[path]
 ```
 
-Inside `src/`, all internal modules are crate-private (`lib.rs` re-exports the curated public API) and organized into three strict dependency tiers (`block` → `codecs` → `util`), with per-folder `errors.rs` types rolled up into the public `CodecError` in `src/errors.rs`:
+Inside `src/`, all internal modules are crate-private (`lib.rs` re-exports the curated public API) and organized into three strict dependency tiers (`block` → `codecs` → `util`), sharing the standalone public `CodecError` in `src/errors.rs`:
 
 - **Top-level:**
   - `lib.rs`: Crate docs, module tree, and public API re-exports (`FrseCodec`, `FrseBlock`, `SeedDictionary`, `CodecConfig`, `CodecError`, `AnchorMode`, `ResidualMode`, `SymWidth`).
   - `config.rs`: Leaf numerical tuning knobs (`CodecConfig`). Zero internal dependencies.
-  - `errors.rs`: Public `CodecError` enum converting from every tier's local `errors.rs` (`WireError`, `MiniBlockError`, `RadixError`, `SymError`, `BlockError`).
+  - `errors.rs`: Standalone public `CodecError` enum shared across all tiers (zero internal dependencies).
 - **Tier 0 — `util/`** (pure utilities; zero codec or block dependencies):
   - `util/mod.rs`: Module facade.
-  - `util/errors.rs`: Low-level wire cursor/tag errors (`WireError`).
   - `util/bytes.rs`: Byte primitives (`lcp_len`, `coprime_stride`, `fnv1a_64`, `fnv64_parts`, `mask_popcount`, `find_substring_pos`, `slice_contains`).
   - `util/bitmap.rs`: 64-bit output bitmap helpers (`init_bitmap`, `set_bit`, `clear_bit`, `set_all_bits`).
   - `util/wire.rs`: `WireSink` (`Vec<u8>` + `CountingSink`), checked `WireReader` cursor, and compact `u16`/`u32` array/offset serialization helpers (all bounds checked before allocation).
 - **Tier 1 — `codecs/`** (self-contained compression building blocks; depend only on `util/` and `config.rs`):
-  - `codecs/mod.rs` & `codecs/errors.rs`: Codec tier facade and `MiniBlockError` (re-exporting `RadixError`, `SymError`).
+  - `codecs/mod.rs`: Codec tier facade.
   - `codecs/mini_block.rs`: 64-row `O(1)` `MiniBlockIds` array (`GroupKind::{Constant, Packed}`) with validated canonical wire deserialization.
   - `codecs/radix/`: Fixed-width alphabet/template micro-codecs (`SkeletonNibble16`, `Nibble16`, `Radix64`):
     - `codecs/radix/mod.rs`: `Alphabet<const N: usize>` (`Alpha16`, `Alpha64`), `SkeletonTemplate`, `RadixExceptions` PFOR patch table, and wire serialization/validation.
-    - `codecs/radix/errors.rs`: `RadixError`.
     - `codecs/radix/encode.rs`: Fused `RadixSample` discovery, `encode_with_pfor_exceptions`, and bit-packing encoders.
-    - `codecs/radix/decode.rs`: Preloaded `fearless_simd` LUT register structs and SIMD decoders (`decode_nibble16_simd`, `SkeletonTemplate::decode_{fast_,}simd`, `decode_radix64_simd`).
+    - `codecs/radix/decode.rs`: Preloaded `fearless_simd` LUT register structs and SIMD decoders (`decode_nibble16_simd`, `SkeletonTemplate::decode_row_simd`, `decode_radix64_simd`).
     - `codecs/radix/query.rs`: Compressed-domain SIMD nibble `CONTAINS` (`NibbleNeedleSimd`, `nibble16_compressed_contains_simd`).
   - `codecs/sym/`: Zero-escape dual-width (`U8` / `U12`) 16B-phrase engine:
     - `codecs/sym/mod.rs`: `SymWidth`, `SymDict`, `SeedDictionary`, and fixed-size padded `table16`/`lens_pad` tables.
-    - `codecs/sym/errors.rs`: `SymError`.
     - `codecs/sym/index.rs`: Shared `O(1)` lossless 4-way cache-line `PhraseIndex` + `Short2Map` used by both training and encoding.
     - `codecs/sym/train.rs`: 4-round conflict-aware pair-merge trainer with thread-local zero-alloc workspace and out-of-sample `U8`/`U12` wire-byte gating.
     - `codecs/sym/encode.rs`: Single generic greedy longest-match encoder (`SymEncoder`) parameterized over `Short2Lookup`.
@@ -69,7 +66,6 @@ Inside `src/`, all internal modules are crate-private (`lib.rs` re-exports the c
     - `codecs/sym/query.rs`: First-token `Verdict` tables, early-exit token predicates (`eq`/`starts_with`/`cmp`), and homomorphic Shift-And `NfaFilter` for exact compressed-domain `CONTAINS`.
 - **Tier 2 — `block/`** (core `FrseCodec` & `FrseBlock` orchestration):
   - `block/mod.rs`: `AnchorMode`, `ResidualMode`, `FrseCodec`, `FrseBlock`, `AnchorTable`, unified `PrefixFrame`, typed `ResidualData`, and `BlockData::{WholeDict, Framed}`.
-  - `block/errors.rs`: `BlockError`.
   - `block/encode/`:
     - `block/encode/mod.rs`: Top-level `FrseBlock::encode_internal` and per-mode encoders (`WholeDict`, `Stride8Prefix`, `PrefixDict`, `Direct`, and residual encoders).
     - `block/encode/select.rs`: Contiguous block sampling, Chao2 cardinality estimation, holdout split-sample MDL mode selection, and exact 4-byte-prefiltered LCP-interval prefix mining.

@@ -1,6 +1,6 @@
 //! 64-row O(1) mini-block array storing dictionary IDs (constant-run RLE or bit-packed).
 
-use super::errors::MiniBlockError;
+use crate::errors::CodecError;
 use crate::util::wire::{WireReader, WireSink};
 
 /// Internal sentinel indicating a 64-row group is bit-packed in `packed_data`.
@@ -247,16 +247,16 @@ impl MiniBlockIds {
         reader: &mut WireReader<'_>,
         num_rows: usize,
         max_id: usize,
-    ) -> Result<Self, MiniBlockError> {
+    ) -> Result<Self, CodecError> {
         let bit_width = reader.read_u8()?;
         if bit_width != id_bit_width(max_id) {
-            return Err(MiniBlockError::Corrupt {
+            return Err(CodecError::CorruptBlock {
                 detail: "mini-block bit_width does not match the anchor count",
             });
         }
         let n_groups = reader.read_u32_le()? as usize;
         if n_groups != num_rows.div_ceil(64) {
-            return Err(MiniBlockError::Corrupt {
+            return Err(CodecError::CorruptBlock {
                 detail: "mini-block group count does not match num_rows",
             });
         }
@@ -265,7 +265,7 @@ impl MiniBlockIds {
         // Reject non-zero trailing padding bits in the bitmap for canonical wire safety.
         let tail_bits = n_groups & 7;
         if tail_bits != 0 && bmap.last().is_some_and(|&b| b >> tail_bits != 0) {
-            return Err(MiniBlockError::Corrupt {
+            return Err(CodecError::CorruptBlock {
                 detail: "mini-block bitmap has non-zero padding bits",
             });
         }
@@ -284,7 +284,7 @@ impl MiniBlockIds {
                 le[..id_bytes].copy_from_slice(raw_id);
                 let id = u32::from_le_bytes(le);
                 if id == PACKED_GROUP || (id as usize) >= max_id {
-                    return Err(MiniBlockError::Corrupt {
+                    return Err(CodecError::CorruptBlock {
                         detail: "mini-block constant ID out of anchor bounds",
                     });
                 }
@@ -292,11 +292,11 @@ impl MiniBlockIds {
                 group_offsets.push(0);
             } else {
                 if bw == 0 {
-                    return Err(MiniBlockError::Corrupt {
+                    return Err(CodecError::CorruptBlock {
                         detail: "packed mini-block group with zero bit_width",
                     });
                 }
-                let off_u32 = u32::try_from(packed_off).map_err(|_| MiniBlockError::Corrupt {
+                let off_u32 = u32::try_from(packed_off).map_err(|_| CodecError::CorruptBlock {
                     detail: "mini-block packed offset overflow",
                 })?;
                 group_const.push(PACKED_GROUP);
@@ -309,7 +309,7 @@ impl MiniBlockIds {
                 };
                 packed_off = packed_off
                     .checked_add(bytes)
-                    .ok_or(MiniBlockError::Corrupt {
+                    .ok_or(CodecError::CorruptBlock {
                         detail: "mini-block packed size overflow",
                     })?;
             }
@@ -317,7 +317,7 @@ impl MiniBlockIds {
 
         let plen = reader.read_u32_le()? as usize;
         if plen != packed_off {
-            return Err(MiniBlockError::Corrupt {
+            return Err(CodecError::CorruptBlock {
                 detail: "mini-block packed payload length mismatch",
             });
         }
@@ -327,12 +327,12 @@ impl MiniBlockIds {
         // representable in `bw` bits. When `max_id == 2^bw`, every `bw`-bit ID is `< max_id`.
         let full_power_of_two = bw > 0 && (1u64 << bw) == (max_id as u64);
         if !full_power_of_two && bw == 8 && raw_packed.iter().any(|&b| usize::from(b) >= max_id) {
-            return Err(MiniBlockError::Corrupt {
+            return Err(CodecError::CorruptBlock {
                 detail: "mini-block packed ID out of anchor bounds",
             });
         }
 
-        let padded_len = plen.checked_add(8).ok_or(MiniBlockError::Corrupt {
+        let padded_len = plen.checked_add(8).ok_or(CodecError::CorruptBlock {
             detail: "mini-block padded payload overflow",
         })?;
         let mut packed_data = Vec::with_capacity(padded_len);
@@ -356,7 +356,7 @@ impl MiniBlockIds {
                     mini.unpack_group(g, count, &mut grp_buf);
                     for &id in grp_buf.iter().take(count) {
                         if (id as usize) >= max_id {
-                            return Err(MiniBlockError::Corrupt {
+                            return Err(CodecError::CorruptBlock {
                                 detail: "mini-block packed ID out of anchor bounds",
                             });
                         }
@@ -409,7 +409,7 @@ mod tests {
 
     #[test]
     fn rejects_non_canonical_bit_width_and_oob_ids() {
-        let bad_width = |detail| Err(MiniBlockError::Corrupt { detail });
+        let bad_width = |detail| Err(CodecError::CorruptBlock { detail });
 
         let mut r = WireReader::new(&[33, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0]);
         assert_eq!(

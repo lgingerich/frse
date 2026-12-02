@@ -10,7 +10,7 @@ use super::{MAX_SYMS, SymDict, SymWidth};
 use crate::util::bitmap::set_bit;
 use crate::util::bytes::slice_contains;
 
-/// Three-way first-token verdict for O(1) compressed-domain prefix and range filtering.
+/// Three-way first-token verdict for O(1) compressed-domain equality, prefix, and range filtering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub(crate) enum Verdict {
@@ -224,6 +224,27 @@ impl NfaFilter {
 }
 
 impl SymDict {
+    /// Build per-symbol first-token [`Verdict`] table for O(1) `filter_eq(target)`.
+    ///
+    /// Caller must reject rows with `row_len != target.len()` before consulting `Verdict::Accept`
+    /// (since every phrase is non-empty, a row of length `target.len()` whose first token equals
+    /// `target` in full cannot have any remaining tokens).
+    #[must_use]
+    pub(crate) fn build_eq_verdicts(&self, target: &[u8]) -> Vec<Verdict> {
+        let mut st = vec![Verdict::Reject; self.table_cap()];
+        for (s, slot) in st.iter_mut().enumerate().take(self.n_syms) {
+            let phrase = self.phrase(s);
+            *slot = if phrase.len() > target.len() || phrase != &target[..phrase.len()] {
+                Verdict::Reject
+            } else if phrase.len() == target.len() {
+                Verdict::Accept
+            } else {
+                Verdict::Undecided
+            };
+        }
+        st
+    }
+
     /// Build per-symbol first-token [`Verdict`] table for O(1) `filter_starts_with(prefix)`.
     #[must_use]
     pub(crate) fn build_prefix_verdicts(&self, prefix: &[u8]) -> Vec<Verdict> {
@@ -349,7 +370,7 @@ fn first_sym_code(dict: &SymDict, payload: &[u8], ts: usize) -> usize {
     }
 }
 
-/// Shared first-token verdict scanner for `Direct + Sym` prefix and range filters.
+/// Shared first-token verdict scanner for `Direct + Sym` equality, prefix, and range filters.
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
 pub(crate) fn scan_sym_verdicts(
@@ -399,6 +420,57 @@ pub(crate) fn sym_u12_tokens_eq(payload: &[u8], sa: usize, sb: usize, n_toks: us
     true
 }
 
+/// Shared 64-row super-block NFA `CONTAINS` driver parameterized by `(scan_super, scan_row)`.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn filter_contains_direct_sym_with(
+    dict: &SymDict,
+    is_exact: bool,
+    row_out_offsets: &[u32],
+    offsets: &[u32],
+    payload: &[u8],
+    num_rows: usize,
+    needle: &[u8],
+    out_bitmap: &mut [u64],
+    mut scan_super: impl FnMut(usize, usize) -> bool,
+    mut scan_row: impl FnMut(usize, usize) -> bool,
+) {
+    let nlen = needle.len();
+    let mut row_buf = Vec::new();
+    for (g, out_w) in out_bitmap.iter_mut().enumerate() {
+        let gs = g * 64;
+        let ge = (gs + 64).min(num_rows);
+        let (ts_g, te_g) = (offsets[gs] as usize, offsets[ge] as usize);
+        if ts_g == te_g || !scan_super(ts_g, te_g) {
+            continue;
+        }
+        let mut bits = 0u64;
+        for r in gs..ge {
+            let rlen = (row_out_offsets[r + 1] - row_out_offsets[r]) as usize;
+            if rlen < nlen {
+                continue;
+            }
+            let (ts, te) = (offsets[r] as usize, offsets[r + 1] as usize);
+            if !scan_row(ts, te) {
+                continue;
+            }
+            if is_exact {
+                bits |= 1u64 << (r - gs);
+            } else {
+                let need = rlen.saturating_add(64);
+                if row_buf.len() < need {
+                    row_buf.resize(need, 0);
+                }
+                let len = dict.decode_ra_tokens(payload, ts, te, &mut row_buf);
+                if slice_contains(&row_buf[..len], needle) {
+                    bits |= 1u64 << (r - gs);
+                }
+            }
+        }
+        *out_w = bits;
+    }
+}
+
 /// Vectorized `Direct + Sym` `CONTAINS(needle)` filter with 64-row super-block NFA fast-skip.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn filter_contains_direct_sym(
@@ -411,77 +483,31 @@ pub(crate) fn filter_contains_direct_sym(
     needle: &[u8],
     out_bitmap: &mut [u64],
 ) {
-    let nlen = needle.len();
-    let mut row_buf = vec![0u8; 512];
     match dict.width {
-        SymWidth::U8 => {
-            for (g, out_w) in out_bitmap.iter_mut().enumerate() {
-                let gs = g * 64;
-                let ge = (gs + 64).min(num_rows);
-                let (ts_g, te_g) = (offsets[gs] as usize, offsets[ge] as usize);
-                if ts_g == te_g || !f.scan_u8_super(&payload[ts_g..te_g]) {
-                    continue;
-                }
-                let mut bits = 0u64;
-                for r in gs..ge {
-                    let rlen = (row_out_offsets[r + 1] - row_out_offsets[r]) as usize;
-                    if rlen < nlen {
-                        continue;
-                    }
-                    let (ts, te) = (offsets[r] as usize, offsets[r + 1] as usize);
-                    if !f.scan_u8(&payload[ts..te], 0) {
-                        continue;
-                    }
-                    if f.is_exact() {
-                        bits |= 1u64 << (r - gs);
-                    } else {
-                        let need = rlen.saturating_add(64);
-                        if row_buf.len() < need {
-                            row_buf.resize(need, 0);
-                        }
-                        let len = dict.decode_ra_tokens(payload, ts, te, &mut row_buf);
-                        if slice_contains(&row_buf[..len], needle) {
-                            bits |= 1u64 << (r - gs);
-                        }
-                    }
-                }
-                *out_w = bits;
-            }
-        }
-        SymWidth::U12 => {
-            for (g, out_w) in out_bitmap.iter_mut().enumerate() {
-                let gs = g * 64;
-                let ge = (gs + 64).min(num_rows);
-                let (ts_g, te_g) = (offsets[gs] as usize, offsets[ge] as usize);
-                if ts_g == te_g || !f.scan_u12(payload, ts_g, te_g, 0) {
-                    continue;
-                }
-                let mut bits = 0u64;
-                for r in gs..ge {
-                    let rlen = (row_out_offsets[r + 1] - row_out_offsets[r]) as usize;
-                    if rlen < nlen {
-                        continue;
-                    }
-                    let (ts, te) = (offsets[r] as usize, offsets[r + 1] as usize);
-                    if !f.scan_u12(payload, ts, te, 0) {
-                        continue;
-                    }
-                    if f.is_exact() {
-                        bits |= 1u64 << (r - gs);
-                    } else {
-                        let need = rlen.saturating_add(64);
-                        if row_buf.len() < need {
-                            row_buf.resize(need, 0);
-                        }
-                        let len = dict.decode_ra_tokens(payload, ts, te, &mut row_buf);
-                        if slice_contains(&row_buf[..len], needle) {
-                            bits |= 1u64 << (r - gs);
-                        }
-                    }
-                }
-                *out_w = bits;
-            }
-        }
+        SymWidth::U8 => filter_contains_direct_sym_with(
+            dict,
+            f.is_exact(),
+            row_out_offsets,
+            offsets,
+            payload,
+            num_rows,
+            needle,
+            out_bitmap,
+            |ts, te| f.scan_u8_super(&payload[ts..te]),
+            |ts, te| f.scan_u8(&payload[ts..te], 0),
+        ),
+        SymWidth::U12 => filter_contains_direct_sym_with(
+            dict,
+            f.is_exact(),
+            row_out_offsets,
+            offsets,
+            payload,
+            num_rows,
+            needle,
+            out_bitmap,
+            |ts, te| f.scan_u12(payload, ts, te, 0),
+            |ts, te| f.scan_u12(payload, ts, te, 0),
+        ),
     }
 }
 

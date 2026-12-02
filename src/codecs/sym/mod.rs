@@ -2,7 +2,6 @@
 //! phrases) plus reusable column-level [`SeedDictionary`].
 //!
 //! Submodules:
-//! - [`errors`]: Typed symbol wire and stream validation errors ([`SymError`](errors::SymError)).
 //! - [`index`]: Shared lossless 4-way cache-line `Hash3` (+ overflow) and `Short2` phrase matcher.
 //! - [`train`]: Multi-round conflict-aware pair-merge dictionary trainer and unified scratch.
 //! - [`encode`]: Greedy zero-escape `U8` / `U12` single-slice and uniform batch encoders.
@@ -12,7 +11,6 @@
 
 mod decode;
 mod encode;
-pub(crate) mod errors;
 mod index;
 pub(crate) mod query;
 mod train;

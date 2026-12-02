@@ -3,8 +3,111 @@
 
 use fearless_simd::{Simd, prelude::*, u8x16};
 
-use super::errors::SymError;
 use super::{SymDict, SymWidth};
+use crate::errors::CodecError;
+
+/// Unpack 4 consecutive `U8` codes into `usize` table indices (`0..256`).
+#[inline(always)]
+fn unpack_u8_quad(chunk: [u8; 4]) -> [usize; 4] {
+    [
+        usize::from(chunk[0]),
+        usize::from(chunk[1]),
+        usize::from(chunk[2]),
+        usize::from(chunk[3]),
+    ]
+}
+
+/// Unpack 4 consecutive 12-bit `U12` codes from an 8-byte little-endian window shifted by `sh`
+/// (`0` for even start token, `4` for odd start token).
+#[inline(always)]
+fn unpack_u12_quad(chunk: [u8; 8], sh: usize) -> [usize; 4] {
+    let w = u64::from_le_bytes(chunk) >> sh;
+    [
+        (w & 0xFFF) as usize,
+        ((w >> 12) & 0xFFF) as usize,
+        ((w >> 24) & 0xFFF) as usize,
+        ((w >> 36) & 0xFFF) as usize,
+    ]
+}
+
+/// Emit 4 phrases into a proven 128B output window using scalar 16B copies (zero bounds checks).
+#[inline(always)]
+fn emit_4_tokens_128_scalar<const N: usize>(
+    codes: [usize; 4],
+    tbl: &[[u8; 16]; N],
+    lens: &[u8; N],
+    win: &mut [u8; 128],
+) -> usize {
+    win[0..16].copy_from_slice(&tbl[codes[0]]);
+    let mut lp = usize::from(lens[codes[0]] & 31);
+    win[lp..lp + 16].copy_from_slice(&tbl[codes[1]]);
+    lp += usize::from(lens[codes[1]] & 31);
+    win[lp..lp + 16].copy_from_slice(&tbl[codes[2]]);
+    lp += usize::from(lens[codes[2]] & 31);
+    win[lp..lp + 16].copy_from_slice(&tbl[codes[3]]);
+    lp + usize::from(lens[codes[3]] & 31)
+}
+
+/// Emit 4 phrases into a proven 128B output window using `u8x16` SIMD stores (zero bounds checks).
+#[inline(always)]
+fn emit_4_tokens_128_simd<S: Simd, const N: usize>(
+    simd: S,
+    codes: [usize; 4],
+    tbl: &[[u8; 16]; N],
+    lens: &[u8; N],
+    win: &mut [u8; 128],
+) -> usize {
+    u8x16::from_slice(simd, &tbl[codes[0]]).store_slice(&mut win[0..16]);
+    let mut lp = usize::from(lens[codes[0]] & 31);
+    u8x16::from_slice(simd, &tbl[codes[1]]).store_slice(&mut win[lp..lp + 16]);
+    lp += usize::from(lens[codes[1]] & 31);
+    u8x16::from_slice(simd, &tbl[codes[2]]).store_slice(&mut win[lp..lp + 16]);
+    lp += usize::from(lens[codes[2]] & 31);
+    u8x16::from_slice(simd, &tbl[codes[3]]).store_slice(&mut win[lp..lp + 16]);
+    lp + usize::from(lens[codes[3]] & 31)
+}
+
+/// Emit 4 phrases per quarter across four disjoint 128B windows, interleaving token-by-token
+/// across all four quarters for 4-way address-generation ILP with zero per-token bounds checks.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn emit_4_tokens_4q_128_simd<S: Simd, const N: usize>(
+    simd: S,
+    codes: [[usize; 4]; 4],
+    tbl: &[[u8; 16]; N],
+    lens: &[u8; N],
+    d0: &mut [u8; 128],
+    d1: &mut [u8; 128],
+    d2: &mut [u8; 128],
+    d3: &mut [u8; 128],
+) -> [usize; 4] {
+    let [c0, c1, c2, c3] = codes;
+    u8x16::from_slice(simd, &tbl[c0[0]]).store_slice(&mut d0[0..16]);
+    u8x16::from_slice(simd, &tbl[c1[0]]).store_slice(&mut d1[0..16]);
+    u8x16::from_slice(simd, &tbl[c2[0]]).store_slice(&mut d2[0..16]);
+    u8x16::from_slice(simd, &tbl[c3[0]]).store_slice(&mut d3[0..16]);
+    let mut lp0 = usize::from(lens[c0[0]] & 31);
+    let mut lp1 = usize::from(lens[c1[0]] & 31);
+    let mut lp2 = usize::from(lens[c2[0]] & 31);
+    let mut lp3 = usize::from(lens[c3[0]] & 31);
+
+    macro_rules! emit_step {
+        ($idx:literal) => {
+            u8x16::from_slice(simd, &tbl[c0[$idx]]).store_slice(&mut d0[lp0..lp0 + 16]);
+            u8x16::from_slice(simd, &tbl[c1[$idx]]).store_slice(&mut d1[lp1..lp1 + 16]);
+            u8x16::from_slice(simd, &tbl[c2[$idx]]).store_slice(&mut d2[lp2..lp2 + 16]);
+            u8x16::from_slice(simd, &tbl[c3[$idx]]).store_slice(&mut d3[lp3..lp3 + 16]);
+            lp0 += usize::from(lens[c0[$idx]] & 31);
+            lp1 += usize::from(lens[c1[$idx]] & 31);
+            lp2 += usize::from(lens[c2[$idx]] & 31);
+            lp3 += usize::from(lens[c3[$idx]] & 31);
+        };
+    }
+    emit_step!(1);
+    emit_step!(2);
+    emit_step!(3);
+    [lp0, lp1, lp2, lp3]
+}
 
 impl SymDict {
     /// Validate and decode a contiguous slice `comp` into `dst[..expected_len]` in a single pass
@@ -14,23 +117,23 @@ impl SymDict {
         comp: &[u8],
         expected_len: usize,
         dst: &mut [u8],
-    ) -> Result<(), SymError> {
+    ) -> Result<(), CodecError> {
         if expected_len == 0 {
             return if comp.is_empty() {
                 Ok(())
             } else {
-                Err(SymError::Corrupt {
+                Err(CodecError::CorruptBlock {
                     detail: "non-empty symbol payload for empty residual",
                 })
             };
         }
         if self.n_syms == 0 {
-            return Err(SymError::Corrupt {
+            return Err(CodecError::CorruptBlock {
                 detail: "Sym residual present with empty symbol dictionary",
             });
         }
         if dst.len() < expected_len {
-            return Err(SymError::Corrupt {
+            return Err(CodecError::CorruptBlock {
                 detail: "symbol payload decoded length does not match row length",
             });
         }
@@ -40,13 +143,13 @@ impl SymDict {
                 for &c in comp {
                     let idx = usize::from(c);
                     if idx >= self.n_syms {
-                        return Err(SymError::Corrupt {
+                        return Err(CodecError::CorruptBlock {
                             detail: "U8 symbol code out of dictionary bounds",
                         });
                     }
                     let p = self.phrase(idx);
                     if p.len() > expected_len - pos {
-                        return Err(SymError::Corrupt {
+                        return Err(CodecError::CorruptBlock {
                             detail: "symbol payload decoded length does not match row length",
                         });
                     }
@@ -56,7 +159,7 @@ impl SymDict {
             }
             SymWidth::U12 => {
                 if comp.len() % 3 == 1 {
-                    return Err(SymError::Corrupt {
+                    return Err(CodecError::CorruptBlock {
                         detail: "invalid byte length in U12 symbol payload",
                     });
                 }
@@ -64,13 +167,13 @@ impl SymDict {
                 for ch in triples {
                     let (c0, c1) = unpack_u12_pair(*ch);
                     if c0 >= self.n_syms || c1 >= self.n_syms {
-                        return Err(SymError::Corrupt {
+                        return Err(CodecError::CorruptBlock {
                             detail: "U12 symbol code out of dictionary bounds",
                         });
                     }
                     let p0 = self.phrase(c0);
                     if p0.len() > expected_len - pos {
-                        return Err(SymError::Corrupt {
+                        return Err(CodecError::CorruptBlock {
                             detail: "symbol payload decoded length does not match row length",
                         });
                     }
@@ -78,7 +181,7 @@ impl SymDict {
                     pos += p0.len();
                     let p1 = self.phrase(c1);
                     if p1.len() > expected_len - pos {
-                        return Err(SymError::Corrupt {
+                        return Err(CodecError::CorruptBlock {
                             detail: "symbol payload decoded length does not match row length",
                         });
                     }
@@ -87,19 +190,19 @@ impl SymDict {
                 }
                 if rem.len() == 2 {
                     if rem[1] >> 4 != 0 {
-                        return Err(SymError::Corrupt {
+                        return Err(CodecError::CorruptBlock {
                             detail: "non-zero padding nibble after trailing U12 symbol code",
                         });
                     }
                     let c0 = usize::from(rem[0]) | ((usize::from(rem[1]) & 0x0F) << 8);
                     if c0 >= self.n_syms {
-                        return Err(SymError::Corrupt {
+                        return Err(CodecError::CorruptBlock {
                             detail: "trailing U12 symbol code out of dictionary bounds",
                         });
                     }
                     let p0 = self.phrase(c0);
                     if p0.len() > expected_len - pos {
-                        return Err(SymError::Corrupt {
+                        return Err(CodecError::CorruptBlock {
                             detail: "symbol payload decoded length does not match row length",
                         });
                     }
@@ -109,7 +212,7 @@ impl SymDict {
             }
         }
         if pos != expected_len {
-            return Err(SymError::Corrupt {
+            return Err(CodecError::CorruptBlock {
                 detail: "symbol payload decoded length does not match row length",
             });
         }
@@ -153,19 +256,7 @@ impl SymDict {
             && let Some(chunk) = payload.get(b..).and_then(|s| s.first_chunk::<8>())
             && let Some(win) = dst.get_mut(pos..).and_then(|s| s.first_chunk_mut::<128>())
         {
-            let w = u64::from_le_bytes(*chunk) >> sh;
-            let c0 = (w & 0xFFF) as usize;
-            let c1 = ((w >> 12) & 0xFFF) as usize;
-            let c2 = ((w >> 24) & 0xFFF) as usize;
-            let c3 = ((w >> 36) & 0xFFF) as usize;
-            win[0..16].copy_from_slice(&tbl[c0]);
-            let mut lp = usize::from(lens[c0] & 31);
-            win[lp..lp + 16].copy_from_slice(&tbl[c1]);
-            lp += usize::from(lens[c1] & 31);
-            win[lp..lp + 16].copy_from_slice(&tbl[c2]);
-            lp += usize::from(lens[c2] & 31);
-            win[lp..lp + 16].copy_from_slice(&tbl[c3]);
-            pos += lp + usize::from(lens[c3] & 31);
+            pos += emit_4_tokens_128_scalar(unpack_u12_quad(*chunk, sh), tbl, lens, win);
             b += 6;
             t += 4;
         }
@@ -224,31 +315,14 @@ impl SymDict {
         while t + 4 <= te
             && let Some(chunk) = payload.get(b..).and_then(|s| s.first_chunk::<8>())
         {
-            let w = u64::from_le_bytes(*chunk) >> sh;
-            let c0 = (w & 0xFFF) as usize;
-            let c1 = ((w >> 12) & 0xFFF) as usize;
-            let c2 = ((w >> 24) & 0xFFF) as usize;
-            let c3 = ((w >> 36) & 0xFFF) as usize;
+            let codes = unpack_u12_quad(*chunk, sh);
             if let Some(win) = dst.get_mut(pos..).and_then(|s| s.first_chunk_mut::<128>()) {
-                let mut lp = 0usize;
-                u8x16::from_slice(simd, &tbl[c0]).store_slice(&mut win[0..16]);
-                lp += usize::from(lens[c0] & 31);
-                u8x16::from_slice(simd, &tbl[c1]).store_slice(&mut win[lp..lp + 16]);
-                lp += usize::from(lens[c1] & 31);
-                u8x16::from_slice(simd, &tbl[c2]).store_slice(&mut win[lp..lp + 16]);
-                lp += usize::from(lens[c2] & 31);
-                u8x16::from_slice(simd, &tbl[c3]).store_slice(&mut win[lp..lp + 16]);
-                lp += usize::from(lens[c3] & 31);
-                pos += lp;
+                pos += emit_4_tokens_128_simd(simd, codes, tbl, lens, win);
             } else {
-                u8x16::from_slice(simd, &tbl[c0]).store_slice(&mut dst[pos..pos + 16]);
-                pos += usize::from(lens[c0]);
-                u8x16::from_slice(simd, &tbl[c1]).store_slice(&mut dst[pos..pos + 16]);
-                pos += usize::from(lens[c1]);
-                u8x16::from_slice(simd, &tbl[c2]).store_slice(&mut dst[pos..pos + 16]);
-                pos += usize::from(lens[c2]);
-                u8x16::from_slice(simd, &tbl[c3]).store_slice(&mut dst[pos..pos + 16]);
-                pos += usize::from(lens[c3]);
+                for c in codes {
+                    u8x16::from_slice(simd, &tbl[c]).store_slice(&mut dst[pos..pos + 16]);
+                    pos += usize::from(lens[c]);
+                }
             }
             b += 6;
             t += 4;
@@ -311,66 +385,25 @@ impl SymDict {
                 break;
             };
 
-            let (x0, x1, x2, x3) = (
-                usize::from(k0[0]),
-                usize::from(k1[0]),
-                usize::from(k2[0]),
-                usize::from(k3[0]),
+            let adv = emit_4_tokens_4q_128_simd(
+                simd,
+                [
+                    unpack_u8_quad(*k0),
+                    unpack_u8_quad(*k1),
+                    unpack_u8_quad(*k2),
+                    unpack_u8_quad(*k3),
+                ],
+                tbl,
+                lens,
+                d0,
+                d1,
+                d2,
+                d3,
             );
-            u8x16::from_slice(simd, &tbl[x0]).store_slice(&mut d0[0..16]);
-            u8x16::from_slice(simd, &tbl[x1]).store_slice(&mut d1[0..16]);
-            u8x16::from_slice(simd, &tbl[x2]).store_slice(&mut d2[0..16]);
-            u8x16::from_slice(simd, &tbl[x3]).store_slice(&mut d3[0..16]);
-            let mut lp0 = usize::from(lens[x0] & 31);
-            let mut lp1 = usize::from(lens[x1] & 31);
-            let mut lp2 = usize::from(lens[x2] & 31);
-            let mut lp3 = usize::from(lens[x3] & 31);
-
-            let (x0, x1, x2, x3) = (
-                usize::from(k0[1]),
-                usize::from(k1[1]),
-                usize::from(k2[1]),
-                usize::from(k3[1]),
-            );
-            u8x16::from_slice(simd, &tbl[x0]).store_slice(&mut d0[lp0..lp0 + 16]);
-            u8x16::from_slice(simd, &tbl[x1]).store_slice(&mut d1[lp1..lp1 + 16]);
-            u8x16::from_slice(simd, &tbl[x2]).store_slice(&mut d2[lp2..lp2 + 16]);
-            u8x16::from_slice(simd, &tbl[x3]).store_slice(&mut d3[lp3..lp3 + 16]);
-            lp0 += usize::from(lens[x0] & 31);
-            lp1 += usize::from(lens[x1] & 31);
-            lp2 += usize::from(lens[x2] & 31);
-            lp3 += usize::from(lens[x3] & 31);
-
-            let (x0, x1, x2, x3) = (
-                usize::from(k0[2]),
-                usize::from(k1[2]),
-                usize::from(k2[2]),
-                usize::from(k3[2]),
-            );
-            u8x16::from_slice(simd, &tbl[x0]).store_slice(&mut d0[lp0..lp0 + 16]);
-            u8x16::from_slice(simd, &tbl[x1]).store_slice(&mut d1[lp1..lp1 + 16]);
-            u8x16::from_slice(simd, &tbl[x2]).store_slice(&mut d2[lp2..lp2 + 16]);
-            u8x16::from_slice(simd, &tbl[x3]).store_slice(&mut d3[lp3..lp3 + 16]);
-            lp0 += usize::from(lens[x0] & 31);
-            lp1 += usize::from(lens[x1] & 31);
-            lp2 += usize::from(lens[x2] & 31);
-            lp3 += usize::from(lens[x3] & 31);
-
-            let (x0, x1, x2, x3) = (
-                usize::from(k0[3]),
-                usize::from(k1[3]),
-                usize::from(k2[3]),
-                usize::from(k3[3]),
-            );
-            u8x16::from_slice(simd, &tbl[x0]).store_slice(&mut d0[lp0..lp0 + 16]);
-            u8x16::from_slice(simd, &tbl[x1]).store_slice(&mut d1[lp1..lp1 + 16]);
-            u8x16::from_slice(simd, &tbl[x2]).store_slice(&mut d2[lp2..lp2 + 16]);
-            u8x16::from_slice(simd, &tbl[x3]).store_slice(&mut d3[lp3..lp3 + 16]);
-            p0 += lp0 + usize::from(lens[x0] & 31);
-            p1 += lp1 + usize::from(lens[x1] & 31);
-            p2 += lp2 + usize::from(lens[x2] & 31);
-            p3 += lp3 + usize::from(lens[x3] & 31);
-
+            p0 += adv[0];
+            p1 += adv[1];
+            p2 += adv[2];
+            p3 += adv[3];
             i0 += 4;
             i1 += 4;
             i2 += 4;
@@ -440,71 +473,25 @@ impl SymDict {
                 break;
             };
 
-            let w0 = u64::from_le_bytes(*w0_b) >> sh0;
-            let w1 = u64::from_le_bytes(*w1_b) >> sh1;
-            let w2 = u64::from_le_bytes(*w2_b) >> sh2;
-            let w3 = u64::from_le_bytes(*w3_b) >> sh3;
-
-            let (a0, a1, a2, a3) = (
-                (w0 & 0xFFF) as usize,
-                (w1 & 0xFFF) as usize,
-                (w2 & 0xFFF) as usize,
-                (w3 & 0xFFF) as usize,
+            let adv = emit_4_tokens_4q_128_simd(
+                simd,
+                [
+                    unpack_u12_quad(*w0_b, sh0),
+                    unpack_u12_quad(*w1_b, sh1),
+                    unpack_u12_quad(*w2_b, sh2),
+                    unpack_u12_quad(*w3_b, sh3),
+                ],
+                tbl,
+                lens,
+                d0,
+                d1,
+                d2,
+                d3,
             );
-            u8x16::from_slice(simd, &tbl[a0]).store_slice(&mut d0[0..16]);
-            u8x16::from_slice(simd, &tbl[a1]).store_slice(&mut d1[0..16]);
-            u8x16::from_slice(simd, &tbl[a2]).store_slice(&mut d2[0..16]);
-            u8x16::from_slice(simd, &tbl[a3]).store_slice(&mut d3[0..16]);
-            let mut lp0 = usize::from(lens[a0] & 31);
-            let mut lp1 = usize::from(lens[a1] & 31);
-            let mut lp2 = usize::from(lens[a2] & 31);
-            let mut lp3 = usize::from(lens[a3] & 31);
-
-            let (a0, a1, a2, a3) = (
-                ((w0 >> 12) & 0xFFF) as usize,
-                ((w1 >> 12) & 0xFFF) as usize,
-                ((w2 >> 12) & 0xFFF) as usize,
-                ((w3 >> 12) & 0xFFF) as usize,
-            );
-            u8x16::from_slice(simd, &tbl[a0]).store_slice(&mut d0[lp0..lp0 + 16]);
-            u8x16::from_slice(simd, &tbl[a1]).store_slice(&mut d1[lp1..lp1 + 16]);
-            u8x16::from_slice(simd, &tbl[a2]).store_slice(&mut d2[lp2..lp2 + 16]);
-            u8x16::from_slice(simd, &tbl[a3]).store_slice(&mut d3[lp3..lp3 + 16]);
-            lp0 += usize::from(lens[a0] & 31);
-            lp1 += usize::from(lens[a1] & 31);
-            lp2 += usize::from(lens[a2] & 31);
-            lp3 += usize::from(lens[a3] & 31);
-
-            let (a0, a1, a2, a3) = (
-                ((w0 >> 24) & 0xFFF) as usize,
-                ((w1 >> 24) & 0xFFF) as usize,
-                ((w2 >> 24) & 0xFFF) as usize,
-                ((w3 >> 24) & 0xFFF) as usize,
-            );
-            u8x16::from_slice(simd, &tbl[a0]).store_slice(&mut d0[lp0..lp0 + 16]);
-            u8x16::from_slice(simd, &tbl[a1]).store_slice(&mut d1[lp1..lp1 + 16]);
-            u8x16::from_slice(simd, &tbl[a2]).store_slice(&mut d2[lp2..lp2 + 16]);
-            u8x16::from_slice(simd, &tbl[a3]).store_slice(&mut d3[lp3..lp3 + 16]);
-            lp0 += usize::from(lens[a0] & 31);
-            lp1 += usize::from(lens[a1] & 31);
-            lp2 += usize::from(lens[a2] & 31);
-            lp3 += usize::from(lens[a3] & 31);
-
-            let (a0, a1, a2, a3) = (
-                ((w0 >> 36) & 0xFFF) as usize,
-                ((w1 >> 36) & 0xFFF) as usize,
-                ((w2 >> 36) & 0xFFF) as usize,
-                ((w3 >> 36) & 0xFFF) as usize,
-            );
-            u8x16::from_slice(simd, &tbl[a0]).store_slice(&mut d0[lp0..lp0 + 16]);
-            u8x16::from_slice(simd, &tbl[a1]).store_slice(&mut d1[lp1..lp1 + 16]);
-            u8x16::from_slice(simd, &tbl[a2]).store_slice(&mut d2[lp2..lp2 + 16]);
-            u8x16::from_slice(simd, &tbl[a3]).store_slice(&mut d3[lp3..lp3 + 16]);
-            p0 += lp0 + usize::from(lens[a0] & 31);
-            p1 += lp1 + usize::from(lens[a1] & 31);
-            p2 += lp2 + usize::from(lens[a2] & 31);
-            p3 += lp3 + usize::from(lens[a3] & 31);
-
+            p0 += adv[0];
+            p1 += adv[1];
+            p2 += adv[2];
+            p3 += adv[3];
             b0 += 6;
             b1 += 6;
             b2 += 6;
@@ -525,18 +512,7 @@ impl SymDict {
             let Some(d) = dst.get_mut(pos..).and_then(|s| s.first_chunk_mut::<128>()) else {
                 break;
             };
-            let x0 = usize::from(k[0]);
-            u8x16::from_slice(simd, &tbl[x0]).store_slice(&mut d[0..16]);
-            let mut lp = usize::from(lens[x0] & 31);
-            let x1 = usize::from(k[1]);
-            u8x16::from_slice(simd, &tbl[x1]).store_slice(&mut d[lp..lp + 16]);
-            lp += usize::from(lens[x1] & 31);
-            let x2 = usize::from(k[2]);
-            u8x16::from_slice(simd, &tbl[x2]).store_slice(&mut d[lp..lp + 16]);
-            lp += usize::from(lens[x2] & 31);
-            let x3 = usize::from(k[3]);
-            u8x16::from_slice(simd, &tbl[x3]).store_slice(&mut d[lp..lp + 16]);
-            pos += lp + usize::from(lens[x3] & 31);
+            pos += emit_4_tokens_128_simd(simd, unpack_u8_quad(*k), tbl, lens, d);
             i += 4;
         }
         while i < comp.len() && pos + 16 <= dst.len() {
@@ -565,19 +541,7 @@ impl SymDict {
             && let Some(chunk) = payload.get(b..).and_then(|s| s.first_chunk::<8>())
             && let Some(d) = dst.get_mut(pos..).and_then(|s| s.first_chunk_mut::<128>())
         {
-            let w = u64::from_le_bytes(*chunk) >> sh;
-            let a0 = (w & 0xFFF) as usize;
-            let a1 = ((w >> 12) & 0xFFF) as usize;
-            let a2 = ((w >> 24) & 0xFFF) as usize;
-            let a3 = ((w >> 36) & 0xFFF) as usize;
-            u8x16::from_slice(simd, &tbl[a0]).store_slice(&mut d[0..16]);
-            let mut lp = usize::from(lens[a0] & 31);
-            u8x16::from_slice(simd, &tbl[a1]).store_slice(&mut d[lp..lp + 16]);
-            lp += usize::from(lens[a1] & 31);
-            u8x16::from_slice(simd, &tbl[a2]).store_slice(&mut d[lp..lp + 16]);
-            lp += usize::from(lens[a2] & 31);
-            u8x16::from_slice(simd, &tbl[a3]).store_slice(&mut d[lp..lp + 16]);
-            pos += lp + usize::from(lens[a3] & 31);
+            pos += emit_4_tokens_128_simd(simd, unpack_u12_quad(*chunk, sh), tbl, lens, d);
             b += 6;
             t += 4;
         }

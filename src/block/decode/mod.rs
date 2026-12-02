@@ -18,7 +18,7 @@ use super::{
     skel_row_span,
 };
 use crate::codecs::radix::{
-    NibbleSimdRegs, Radix64SimdRegs, decode_nibble16_simd, decode_radix64_simd,
+    NibbleSimdRegs, Radix64SimdRegs, SkeletonSimdRegs, decode_nibble16_simd, decode_radix64_simd,
 };
 
 #[inline(always)]
@@ -104,18 +104,15 @@ impl FrseBlock {
             } => {
                 row_offsets.clear();
                 row_offsets.extend_from_slice(row_out_offsets);
-                dispatch!(Level::new(), simd => {
-                    framed::decode_framed_simd(
-                        simd,
-                        prefix.as_ref(),
-                        row_out_offsets,
-                        residuals,
-                        self.num_rows,
-                        self.total_raw_bytes,
-                        out,
-                        prefix_scratch,
-                    );
-                });
+                framed::decode_framed(
+                    prefix.as_ref(),
+                    row_out_offsets,
+                    residuals,
+                    self.num_rows,
+                    self.total_raw_bytes,
+                    out,
+                    prefix_scratch,
+                );
             }
         }
         out.truncate(self.total_raw_bytes);
@@ -224,7 +221,15 @@ impl FrseBlock {
                         } else {
                             dispatch!(Level::new(), simd => {
                                 let regs = NibbleSimdRegs::load(simd, alpha);
-                                skeleton.decode_simd(simd, &payload[ps..pe], regs, alpha, rdst);
+                                let skel_regs = SkeletonSimdRegs::load(simd, skeleton);
+                                skeleton.decode_row_simd(
+                                    simd,
+                                    &payload[ps..],
+                                    regs,
+                                    skel_regs,
+                                    alpha,
+                                    rdst,
+                                );
                             });
                         }
                     }

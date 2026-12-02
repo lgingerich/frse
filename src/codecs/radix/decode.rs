@@ -68,9 +68,32 @@ impl<S: Simd> SkeletonSimdRegs<S> {
 }
 
 impl SkeletonTemplate {
+    /// Unified pure `fearless_simd` row decoder taking padded `comp_padded` (`&payload[ps..]`).
+    ///
+    /// Dispatches to the preloaded-register fast scatter path when `skel_regs.fast` (`var_len <= 32`
+    /// and `total_len <= 48`, e.g. UUIDs and ISO timestamps) and falls back to the general 64B SIMD
+    /// scatter path otherwise — always passing the padded payload slice so `var_len <= 30` never
+    /// drops to the scalar nibble loop.
+    #[inline(always)]
+    pub(crate) fn decode_row_simd<S: Simd>(
+        &self,
+        simd: S,
+        comp_padded: &[u8],
+        regs: NibbleSimdRegs<S>,
+        skel_regs: SkeletonSimdRegs<S>,
+        alpha: &Alpha16,
+        dst: &mut [u8],
+    ) {
+        if skel_regs.fast && comp_padded.len() >= 16 {
+            self.decode_fast_simd(simd, comp_padded, regs, skel_regs, dst);
+        } else {
+            self.decode_simd(simd, comp_padded, regs, alpha, dst);
+        }
+    }
+
     /// Preloaded-register SIMD decode for `var_len <= 32` and `total_len <= 48` (e.g. 36B UUIDs).
     #[inline(always)]
-    pub(crate) fn decode_fast_simd<S: Simd>(
+    fn decode_fast_simd<S: Simd>(
         &self,
         simd: S,
         comp: &[u8],
@@ -95,10 +118,10 @@ impl SkeletonTemplate {
 
     /// General pure `fearless_simd` decode of any skeleton-nibble row (`total_len <= 64`).
     #[inline(always)]
-    pub(crate) fn decode_simd<S: Simd>(
+    fn decode_simd<S: Simd>(
         &self,
         simd: S,
-        comp: &[u8],
+        comp_padded: &[u8],
         regs: NibbleSimdRegs<S>,
         alpha: &Alpha16,
         dst: &mut [u8],
@@ -109,7 +132,7 @@ impl SkeletonTemplate {
         let req = n_chunks * 16;
 
         let mut var_buf = [0u8; 64];
-        decode_nibble16_simd(simd, comp, vl, regs, alpha, &mut var_buf);
+        decode_nibble16_simd(simd, comp_padded, vl, regs, alpha, &mut var_buf);
         let v_lo = u8x32::from_slice(simd, &var_buf[0..32]);
         let v_hi = u8x32::from_slice(simd, &var_buf[32..64]);
 
@@ -194,6 +217,14 @@ pub(crate) fn decode_nibble16_simd<S: Simd>(
         let lo = regs.lut.swizzle_dyn(p & regs.mask_lo);
         let hi = regs.lut.swizzle_dyn(p >> 4);
         lo.zip_low(hi).store_slice(&mut dst[oi..oi + 16]);
+        return;
+    }
+    if oi < rlen && rlen - oi <= 32 && bi + 16 <= comp.len() && oi + 32 <= dst.len() {
+        let p = u8x16::from_slice(simd, &comp[bi..bi + 16]);
+        let lo = regs.lut.swizzle_dyn(p & regs.mask_lo);
+        let hi = regs.lut.swizzle_dyn(p >> 4);
+        lo.zip_low(hi).store_slice(&mut dst[oi..oi + 16]);
+        lo.zip_high(hi).store_slice(&mut dst[oi + 16..oi + 32]);
         return;
     }
     while oi < rlen {

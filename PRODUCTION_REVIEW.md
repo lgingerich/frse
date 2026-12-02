@@ -61,23 +61,23 @@ Comprehensive review of `src/` (~12.2k LOC across 35 files) organized into three
 *Intended for a dedicated follow-up session after Section 1.*
 
 ### 2.A. Eliminate Double SIMD Dispatch & Combinatorial Monomorphization in `src/block/decode/framed.rs`
-- [ ] Remove the outer `dispatch!(Level::new(), ...)` for `BlockData::Framed` in `src/block/decode/mod.rs` (currently `decode_framed_simd` is monomorphized per SIMD level and then calls 5 `*_entry` functions that each re-run `dispatch!(Level::new(), ...)`).
-- [ ] Collapse the 6 `PrefixCursor` structs (`Stride8Cursor{32,64,General}`, `DictCursor{32,64,General}`) into 2 (`Stride8Cursor`, `DictCursor`) or at most 4 (drop `*Cursor64`—identical to `*General` except 1 predicted-not-taken cold branch). Cuts 30 monomorphized 4-quarter kernels × N SIMD targets by 33–67% with zero hot-loop penalty.
-- [ ] Factor the 3× duplicated `Direct` radix 4-quarter runners (`Nibble16`, `SkeletonNibble16`, `Radix64`) into one shared helper.
+- [x] Remove the outer `dispatch!(Level::new(), ...)` for `BlockData::Framed` in `src/block/decode/mod.rs` (currently `decode_framed_simd` is monomorphized per SIMD level and then calls 5 `*_entry` functions that each re-run `dispatch!(Level::new(), ...)`).
+- [x] Collapse the 6 `PrefixCursor` structs (`Stride8Cursor{32,64,General}`, `DictCursor{32,64,General}`) into 2 (`Stride8Cursor`, `DictCursor`) or at most 4 (drop `*Cursor64`—identical to `*General` except 1 predicted-not-taken cold branch). Cuts 30 monomorphized 4-quarter kernels × N SIMD targets by 33–67% with zero hot-loop penalty.
+- [x] Factor the 3× duplicated `Direct` radix 4-quarter runners (`Nibble16`, `SkeletonNibble16`, `Radix64`) into one shared helper.
 
 ### 2.B. Deduplicate `Sym` Decode & Query Kernels
-- [ ] Extract `#[inline(always)]` 4-token 128B-window helpers in `src/codecs/sym/decode.rs` to eliminate the 4× copy-pasted `U12` loop (`decode_ra_u12`, `decode_u12_tokens_simd`, `finish_u12_quarter`, `decode_4quarter_u12`) and 2× copy-pasted `U8` loop.
-- [ ] Unify the duplicated `SymWidth::U8` and `SymWidth::U12` loops in `filter_contains_direct_sym` (`src/codecs/sym/query.rs`) via a closure-parameterized helper.
+- [x] Extract `#[inline(always)]` 4-token 128B-window helpers in `src/codecs/sym/decode.rs` to eliminate the 4× copy-pasted `U12` loop (`decode_ra_u12`, `decode_u12_tokens_simd`, `finish_u12_quarter`, `decode_4quarter_u12`) and 2× copy-pasted `U8` loop.
+- [x] Unify the duplicated `SymWidth::U8` and `SymWidth::U12` loops in `filter_contains_direct_sym` (`src/codecs/sym/query.rs`) via a closure-parameterized helper.
 
 ### 2.C. Deduplicate Wire Offset/Validation Loops & Simplify Error Layering
-- [ ] Unify the 3× repeated radix offset-accumulation and validation loops in `read_residuals` (`src/block/wire.rs`) into a single parameterized helper.
-- [ ] Consolidate or enrich the 6-file error wrapper hierarchy (`util/errors.rs`, `codecs/errors.rs`, `radix/errors.rs`, `sym/errors.rs`, `block/errors.rs`, `errors.rs`, ~230 LOC) which currently erases all layers back into `CodecError::CorruptBlock { detail: &'static str }`: either collapse to a single error enum or carry structured section/value diagnostics in each layer.
+- [x] Unify the 3× repeated radix offset-accumulation and validation loops in `read_residuals` (`src/block/wire.rs`) into a single parameterized helper.
+- [x] Consolidate or enrich the 6-file error wrapper hierarchy (`util/errors.rs`, `codecs/errors.rs`, `radix/errors.rs`, `sym/errors.rs`, `block/errors.rs`, `errors.rs`, ~230 LOC) which currently erases all layers back into `CodecError::CorruptBlock { detail: &'static str }`: either collapse to a single error enum or carry structured section/value diagnostics in each layer.
 
 ### 2.D. Unify & Fix Query/RA Fast Paths
-- [ ] Extract a single `SkeletonTemplate::decode_row_simd` helper using padded `&payload[ps..]` and `decode_fast_simd` when `skel_regs.fast`; use it across `framed.rs`, `decode_row_into_slice`, `filter_starts_with`, `filter_lt`, and `filter_contains` (fixes scalar fallback when `var_len <= 30`).
-- [ ] Generalize `nibble16_compressed_contains_simd` (`src/codecs/radix/query.rs`) from `comp.len() == 16 || comp.len() == 32` to a chunked 16B SIMD loop covering all lengths `>= 16`.
-- [ ] Fix `filter_eq_whole_dict` (`src/block/query/filter.rs`) to compare `id == tid` directly when `bit_width != 8` instead of re-scanning all anchors and allocating `Vec<bool>` in `broadcast_whole_dict_hits`.
-- [ ] Add fast anchor/first-token verdict paths for `filter_eq` on `PrefixDict` and `Direct + Sym`, and for `filter_lt` on `Stride8Prefix`.
+- [x] Extract a single `SkeletonTemplate::decode_row_simd` helper using padded `&payload[ps..]` and `decode_fast_simd` when `skel_regs.fast`; use it across `framed.rs`, `decode_row_into_slice`, `filter_starts_with`, `filter_lt`, and `filter_contains` (fixes scalar fallback when `var_len <= 30`).
+- [x] Generalize `nibble16_compressed_contains_simd` (`src/codecs/radix/query.rs`) from `comp.len() == 16 || comp.len() == 32` to a chunked 16B SIMD loop covering all lengths `>= 16`.
+- [x] Fix `filter_eq_whole_dict` (`src/block/query/filter.rs`) to compare `id == tid` directly when `bit_width != 8` instead of re-scanning all anchors and allocating `Vec<bool>` in `broadcast_whole_dict_hits`.
+- [x] Add fast anchor/first-token verdict paths for `filter_eq` on `PrefixDict` and `Direct + Sym`, and for `filter_lt` on `Stride8Prefix`.
 
 ---
 

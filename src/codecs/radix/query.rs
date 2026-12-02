@@ -53,6 +53,9 @@ impl<S: Simd> NibbleNeedleSimd<S> {
 }
 
 /// Pure `fearless_simd` pre-filter + exact verifier for compressed-domain `Nibble16` `contains`.
+///
+/// Covers every compressed slice of length `>= 16` via a chunked 16B SIMD loop plus an overlapping
+/// trailing 16B window when `comp.len() % 16 != 0`.
 #[inline(always)]
 #[must_use]
 pub(crate) fn nibble16_compressed_contains_simd<S: Simd>(
@@ -66,40 +69,24 @@ pub(crate) fn nibble16_compressed_contains_simd<S: Simd>(
     if needle.len() < 3 || decoded_len < needle.len() {
         return nibble16_compressed_contains(comp, decoded_len, needle, alpha);
     }
-    if comp.len() == 16 || comp.len() == 32 {
-        let v0 = u8x16::from_slice(simd, &comp[0..16]);
-        let mut m0 = v0.simd_eq(pat.pat_even0);
-        if pat.has_odd {
-            m0 |= v0.simd_eq(pat.pat_odd0);
+    if comp.len() >= 16 && pat.has_odd {
+        let (chunks, rem) = comp.as_chunks::<16>();
+        let scan_pair = |p_even: u8x16<S>, p_odd: u8x16<S>| -> bool {
+            let match_chunk = |v: u8x16<S>| v.simd_eq(p_even) | v.simd_eq(p_odd);
+            let mut acc = match_chunk(u8x16::from_slice(simd, &chunks[0]));
+            for ch in &chunks[1..] {
+                acc |= match_chunk(u8x16::from_slice(simd, ch));
+            }
+            if !rem.is_empty() {
+                acc |= match_chunk(u8x16::from_slice(simd, &comp[comp.len() - 16..]));
+            }
+            acc.to_bitmask() != 0
+        };
+        if !scan_pair(pat.pat_even0, pat.pat_odd0) {
+            return false;
         }
-        if comp.len() == 32 {
-            let v1 = u8x16::from_slice(simd, &comp[16..32]);
-            m0 |= v1.simd_eq(pat.pat_even0);
-            if pat.has_odd {
-                m0 |= v1.simd_eq(pat.pat_odd0);
-            }
-            if m0.to_bitmask() == 0 {
-                return false;
-            }
-            if pat.has_pair2 {
-                let m1 = v0.simd_eq(pat.pat_even1)
-                    | v1.simd_eq(pat.pat_even1)
-                    | v0.simd_eq(pat.pat_odd1)
-                    | v1.simd_eq(pat.pat_odd1);
-                if m1.to_bitmask() == 0 {
-                    return false;
-                }
-            }
-        } else {
-            if m0.to_bitmask() == 0 {
-                return false;
-            }
-            if pat.has_pair2 {
-                let m1 = v0.simd_eq(pat.pat_even1) | v0.simd_eq(pat.pat_odd1);
-                if m1.to_bitmask() == 0 {
-                    return false;
-                }
-            }
+        if pat.has_pair2 && !scan_pair(pat.pat_even1, pat.pat_odd1) {
+            return false;
         }
     }
     nibble16_compressed_contains(comp, decoded_len, needle, alpha)

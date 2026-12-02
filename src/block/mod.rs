@@ -2,7 +2,6 @@
 //! framing, uniform residual coding, wire framing, SIMD decoding, and compressed-domain queries.
 //!
 //! Submodules:
-//! - [`errors`]: Typed block-level wire and structural errors ([`BlockError`](errors::BlockError)).
 //! - [`encode`]: Contiguous sampling, MDL anchor/residual selection, and per-mode block encoders.
 //! - [`wire`]: Exact `FRSE` serialization (`WireSink`) and hardened untrusted deserialization.
 //! - [`decode`]: 4-quarter ILP `fearless_simd` batch decoders and strict `O(1)` random access.
@@ -10,7 +9,6 @@
 
 mod decode;
 mod encode;
-pub(crate) mod errors;
 mod query;
 mod wire;
 
@@ -25,7 +23,6 @@ use crate::codecs::sym::{
 use crate::config::CodecConfig;
 use crate::errors::CodecError;
 use crate::util::bytes::fnv1a_64;
-use crate::util::errors::WireError;
 
 pub(super) const WIRE_MAGIC: [u8; 4] = *b"FRSE";
 pub(super) const WIRE_VERSION: u8 = 1;
@@ -88,7 +85,7 @@ pub enum ResidualMode {
 
 impl ResidualMode {
     #[inline]
-    pub(super) fn from_tag(tag: u8) -> Result<Self, WireError> {
+    pub(super) fn from_tag(tag: u8) -> Result<Self, CodecError> {
         match tag {
             0 => Ok(Self::Empty),
             1 => Ok(Self::SkeletonNibble16),
@@ -96,7 +93,7 @@ impl ResidualMode {
             3 => Ok(Self::Radix64),
             4 => Ok(Self::Sym),
             5 => Ok(Self::Raw),
-            _ => Err(WireError::InvalidTag {
+            _ => Err(CodecError::InvalidTag {
                 field: "ResidualMode",
                 tag,
             }),
@@ -109,7 +106,7 @@ impl TryFrom<u8> for ResidualMode {
 
     #[inline]
     fn try_from(tag: u8) -> Result<Self, Self::Error> {
-        Self::from_tag(tag).map_err(CodecError::from)
+        Self::from_tag(tag)
     }
 }
 
@@ -129,13 +126,13 @@ pub enum AnchorMode {
 
 impl AnchorMode {
     #[inline]
-    pub(super) fn from_tag(tag: u8) -> Result<Self, WireError> {
+    pub(super) fn from_tag(tag: u8) -> Result<Self, CodecError> {
         match tag {
             0 => Ok(Self::WholeDict),
             1 => Ok(Self::Stride8Prefix),
             2 => Ok(Self::PrefixDict),
             3 => Ok(Self::Direct),
-            _ => Err(WireError::InvalidTag {
+            _ => Err(CodecError::InvalidTag {
                 field: "AnchorMode",
                 tag,
             }),
@@ -148,7 +145,7 @@ impl TryFrom<u8> for AnchorMode {
 
     #[inline]
     fn try_from(tag: u8) -> Result<Self, Self::Error> {
-        Self::from_tag(tag).map_err(CodecError::from)
+        Self::from_tag(tag)
     }
 }
 
