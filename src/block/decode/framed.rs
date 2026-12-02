@@ -274,13 +274,13 @@ fn make_token_balanced_prefix_quarters<'a>(
 ///
 /// Caller guarantees `dst.len() >= row_len + 64` (provided by [`safe_quarter_end`]) and
 /// `anchors.data` has `+64B` tail padding.
-trait PrefixCursor<S: Simd>: Clone {
+pub(super) trait PrefixCursor<S: Simd>: Clone {
     fn write_prefix_fast(&mut self, simd: S, row: usize, dst: &mut [u8]) -> usize;
 }
 
 /// `Stride8Prefix` cursor for `anchors.max_len <= 32`: caches one `u8x32` anchor per 8 rows.
 #[derive(Clone)]
-struct Stride8Cursor32<'a, S: Simd> {
+pub(super) struct Stride8Cursor32<'a, S: Simd> {
     anchors: &'a AnchorTable,
     prefix_lens: &'a [u16],
     cur_group: usize,
@@ -289,7 +289,7 @@ struct Stride8Cursor32<'a, S: Simd> {
 
 impl<'a, S: Simd> Stride8Cursor32<'a, S> {
     #[inline(always)]
-    fn new(simd: S, anchors: &'a AnchorTable, prefix_lens: &'a [u16]) -> Self {
+    pub(super) fn new(simd: S, anchors: &'a AnchorTable, prefix_lens: &'a [u16]) -> Self {
         Self {
             anchors,
             prefix_lens,
@@ -315,7 +315,7 @@ impl<S: Simd> PrefixCursor<S> for Stride8Cursor32<'_, S> {
 
 /// `Stride8Prefix` cursor for `anchors.max_len > 32`: caches first 64B and `a_off` per 8 rows.
 #[derive(Clone)]
-struct Stride8CursorGeneral<'a, S: Simd> {
+pub(super) struct Stride8CursorGeneral<'a, S: Simd> {
     anchors: &'a AnchorTable,
     prefix_lens: &'a [u16],
     cur_group: usize,
@@ -326,7 +326,7 @@ struct Stride8CursorGeneral<'a, S: Simd> {
 
 impl<'a, S: Simd> Stride8CursorGeneral<'a, S> {
     #[inline(always)]
-    fn new(simd: S, anchors: &'a AnchorTable, prefix_lens: &'a [u16]) -> Self {
+    pub(super) fn new(simd: S, anchors: &'a AnchorTable, prefix_lens: &'a [u16]) -> Self {
         Self {
             anchors,
             prefix_lens,
@@ -364,14 +364,14 @@ impl<S: Simd> PrefixCursor<S> for Stride8CursorGeneral<'_, S> {
 
 /// `PrefixDict` cursor for `anchors.max_len <= 32`: single branchless 32B SIMD copy.
 #[derive(Clone)]
-struct DictCursor32<'a> {
+pub(super) struct DictCursor32<'a> {
     anchors: &'a AnchorTable,
     row_anchors: &'a [u8],
 }
 
 impl<'a> DictCursor32<'a> {
     #[inline(always)]
-    fn new(anchors: &'a AnchorTable, row_anchors: &'a [u8]) -> Self {
+    pub(super) fn new(anchors: &'a AnchorTable, row_anchors: &'a [u8]) -> Self {
         Self {
             anchors,
             row_anchors,
@@ -392,14 +392,14 @@ impl<S: Simd> PrefixCursor<S> for DictCursor32<'_> {
 
 /// `PrefixDict` cursor for `anchors.max_len > 32`: SIMD fast path up to 64B, slice copy beyond.
 #[derive(Clone)]
-struct DictCursorGeneral<'a> {
+pub(super) struct DictCursorGeneral<'a> {
     anchors: &'a AnchorTable,
     row_anchors: &'a [u8],
 }
 
 impl<'a> DictCursorGeneral<'a> {
     #[inline(always)]
-    fn new(anchors: &'a AnchorTable, row_anchors: &'a [u8]) -> Self {
+    pub(super) fn new(anchors: &'a AnchorTable, row_anchors: &'a [u8]) -> Self {
         Self {
             anchors,
             row_anchors,
@@ -451,6 +451,7 @@ macro_rules! dispatch_prefix_cursor {
         }
     };
 }
+pub(super) use dispatch_prefix_cursor;
 
 /// Decode a `BlockData::Framed` block, performing at most one SIMD runtime dispatch per call.
 #[allow(clippy::too_many_arguments)]
@@ -526,15 +527,17 @@ pub(super) fn decode_framed(
                     let s = row_out_offsets[r] as usize;
                     let ts = offsets[r] as usize;
                     let te = offsets[r + 1] as usize;
-                    decode_sym_tokens(
-                        simd,
-                        dict,
-                        payload,
-                        ts,
-                        te,
-                        &mut out[s..],
-                        row_len(row_out_offsets, r),
-                    );
+                    if ts != te {
+                        decode_sym_tokens(
+                            simd,
+                            dict,
+                            payload,
+                            ts,
+                            te,
+                            &mut out[s..],
+                            row_len(row_out_offsets, r),
+                        );
+                    }
                 }
             });
         }
@@ -574,6 +577,7 @@ pub(super) fn decode_framed(
             },
         ) => {
             let skel_plen = usize::from(skeleton.var_len).div_ceil(2);
+            let tlen = usize::from(skeleton.total_len);
             let offs_ref = offsets.as_deref();
             dispatch!(Level::new(), simd => {
                 let regs = NibbleSimdRegs::load(simd, alpha);
@@ -589,6 +593,8 @@ pub(super) fn decode_framed(
                             alpha,
                             dst,
                         );
+                    } else if skel_plen == 0 && row_len(row_out_offsets, r) == tlen {
+                        dst[..tlen].copy_from_slice(&skeleton.template_bytes[..tlen]);
                     }
                 });
             });
@@ -770,6 +776,7 @@ fn decode_prefix_skeleton_entry(
     qs: [Quarter<'_>; 4],
 ) {
     let skel_plen = usize::from(skeleton.var_len).div_ceil(2);
+    let tlen = usize::from(skeleton.total_len);
     dispatch!(Level::new(), simd => {
         let regs = NibbleSimdRegs::load(simd, alpha);
         let skel_regs = SkeletonSimdRegs::load(simd, skeleton);
@@ -780,7 +787,7 @@ fn decode_prefix_skeleton_entry(
                 row_out_offsets,
                 qs,
                 cursor,
-                |r, _rlen, rdst| {
+                |r, rlen, rdst| {
                     let (ps, pe) = skel_row_span(offsets, skel_plen, r);
                     if ps < pe {
                         skeleton.decode_row_simd(
@@ -791,6 +798,8 @@ fn decode_prefix_skeleton_entry(
                             alpha,
                             rdst,
                         );
+                    } else if skel_plen == 0 && rlen == tlen {
+                        rdst[..tlen].copy_from_slice(&skeleton.template_bytes[..tlen]);
                     }
                 },
             );
@@ -1086,11 +1095,6 @@ fn stitch_prefix_batch_dispatch<S: Simd>(
 }
 
 /// L1-batched 2-pass 4-quarter SIMD decoder for `PrefixFrame + Sym` (`U8` and `U12`).
-///
-/// Pass 1 decodes balanced multi-row suffix batches across all four quarters using the flat
-/// 4-quarter `SymDict` decoders into four reusable 8 KB L1-resident scratch buffers (100% 4-way
-/// ILP with zero per-row uneven-suffix stalls and zero per-call zero-initialization). Pass 2
-/// stitches hoisted cached prefixes + L1-hot suffixes sequentially into each output quarter.
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
 fn decode_prefix_sym_batched_entry(
@@ -1353,11 +1357,12 @@ fn decode_prefix_general<S: Simd>(
         ResidualData::Radix64 { alpha, .. } => Some(Radix64SimdRegs::load(simd, alpha)),
         _ => None,
     };
-    let skel_plen = match residuals {
-        ResidualData::SkeletonNibble16 { skeleton, .. } => {
-            usize::from(skeleton.var_len).div_ceil(2)
-        }
-        _ => 0,
+    let (skel_plen, skel_tlen) = match residuals {
+        ResidualData::SkeletonNibble16 { skeleton, .. } => (
+            usize::from(skeleton.var_len).div_ceil(2),
+            usize::from(skeleton.total_len),
+        ),
+        _ => (0, 0),
     };
     for r in 0..num_rows {
         let start = row_out_offsets[r] as usize;
@@ -1406,6 +1411,8 @@ fn decode_prefix_general<S: Simd>(
                         unreachable!()
                     };
                     skeleton.decode_row_simd(simd, &payload[ps..], regs, sregs, alpha, rdst);
+                } else if skel_plen == 0 && rlen == skel_tlen {
+                    rdst[..skel_tlen].copy_from_slice(&skeleton.template_bytes[..skel_tlen]);
                 }
             }
             ResidualData::Radix64 {
@@ -1425,7 +1432,12 @@ fn decode_prefix_general<S: Simd>(
 }
 
 #[inline(always)]
-fn copy_prefix_simd<S: Simd>(simd: S, prefix: &PrefixFrame, r: usize, dst: &mut [u8]) -> usize {
+pub(super) fn copy_prefix_simd<S: Simd>(
+    simd: S,
+    prefix: &PrefixFrame,
+    r: usize,
+    dst: &mut [u8],
+) -> usize {
     let (a_off, plen) = prefix.anchor_off_and_len(r);
     if plen == 0 {
         return 0;
@@ -1444,7 +1456,7 @@ fn copy_prefix_simd<S: Simd>(simd: S, prefix: &PrefixFrame, r: usize, dst: &mut 
 }
 
 #[inline(always)]
-fn decode_sym_tokens<S: Simd>(
+pub(super) fn decode_sym_tokens<S: Simd>(
     simd: S,
     dict: &SymDict,
     payload: &[u8],

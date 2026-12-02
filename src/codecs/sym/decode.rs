@@ -245,6 +245,69 @@ impl SymDict {
         }
     }
 
+    /// Exact-capacity single-row random-access decode of token range `[ts..te)` into `dst`
+    /// without requiring tail padding on either `dst` or `payload`.
+    ///
+    /// Uses fast 16B-stride writes while `pos + 16 <= dst.len()` and switches to exact phrase
+    /// copies only for the final `<= 15` bytes.
+    #[inline]
+    pub(crate) fn decode_ra_tokens_exact(
+        &self,
+        payload: &[u8],
+        ts: usize,
+        te: usize,
+        dst: &mut [u8],
+    ) -> usize {
+        match self.width {
+            SymWidth::U8 => {
+                let (tbl, lens) = self.tables_u8();
+                let mut pos = 0usize;
+                let mut i = ts;
+                while i < te && pos + 16 <= dst.len() {
+                    let idx = usize::from(payload[i]);
+                    dst[pos..pos + 16].copy_from_slice(&tbl[idx]);
+                    pos += usize::from(lens[idx]);
+                    i += 1;
+                }
+                while i < te {
+                    let phrase = self.phrase(usize::from(payload[i]));
+                    dst[pos..pos + phrase.len()].copy_from_slice(phrase);
+                    pos += phrase.len();
+                    i += 1;
+                }
+                pos
+            }
+            SymWidth::U12 => {
+                let (tbl, lens) = self.tables_u12();
+                let mut t = ts;
+                let sh = (t & 1) * 4;
+                let mut b = (t * 3) >> 1;
+                let mut pos = 0usize;
+                while t + 4 <= te
+                    && let Some(chunk) = payload.get(b..).and_then(|s| s.first_chunk::<8>())
+                    && let Some(win) = dst.get_mut(pos..).and_then(|s| s.first_chunk_mut::<128>())
+                {
+                    pos += emit_4_tokens_128_scalar(unpack_u12_quad(*chunk, sh), tbl, lens, win);
+                    b += 6;
+                    t += 4;
+                }
+                while t < te && pos + 16 <= dst.len() {
+                    let c = read_u12_token(payload, t);
+                    dst[pos..pos + 16].copy_from_slice(&tbl[c]);
+                    pos += usize::from(lens[c]);
+                    t += 1;
+                }
+                while t < te {
+                    let phrase = self.phrase(read_u12_token(payload, t));
+                    dst[pos..pos + phrase.len()].copy_from_slice(phrase);
+                    pos += phrase.len();
+                    t += 1;
+                }
+                pos
+            }
+        }
+    }
+
     #[inline]
     fn decode_ra_u12(&self, payload: &[u8], ts: usize, te: usize, dst: &mut [u8]) -> usize {
         let (tbl, lens) = self.tables_u12();

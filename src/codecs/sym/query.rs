@@ -1,14 +1,14 @@
 //! Compressed-domain query primitives for `SymDict` (`U8` and continuous `U12`): first-token
-//! verdicts, early-exit token equality/prefix/range comparisons, and the homomorphic Shift-And NFA
-//! ([`NfaFilter`]) for exact `CONTAINS(needle)`.
+//! verdicts, early-exit token equality/prefix/suffix/range/case-insensitive comparisons, and the
+//! homomorphic Shift-And NFA ([`NfaFilter`]) for exact `CONTAINS(needle)`.
 
 use std::cmp::Ordering;
 use std::ops::ControlFlow;
 
 use super::decode::{read_u12_token, unpack_u12_pair};
 use super::{MAX_SYMS, SymDict, SymWidth};
-use crate::util::bitmap::set_bit;
-use crate::util::bytes::slice_contains;
+use crate::util::bitmap::{active_word, set_bit};
+use crate::util::bytes::{ascii_contains_ignore_case, ascii_eq_ignore_case, slice_contains};
 
 /// Three-way first-token verdict for O(1) compressed-domain equality, prefix, and range filtering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -245,6 +245,25 @@ impl SymDict {
         st
     }
 
+    /// Build per-symbol first-token [`Verdict`] table for O(1) ASCII case-insensitive equality.
+    #[must_use]
+    pub(crate) fn build_eq_ignore_ascii_case_verdicts(&self, target: &[u8]) -> Vec<Verdict> {
+        let mut st = vec![Verdict::Reject; self.table_cap()];
+        for (s, slot) in st.iter_mut().enumerate().take(self.n_syms) {
+            let phrase = self.phrase(s);
+            *slot = if phrase.len() > target.len()
+                || !ascii_eq_ignore_case(phrase, &target[..phrase.len()])
+            {
+                Verdict::Reject
+            } else if phrase.len() == target.len() {
+                Verdict::Accept
+            } else {
+                Verdict::Undecided
+            };
+        }
+        st
+    }
+
     /// Build per-symbol first-token [`Verdict`] table for O(1) `filter_starts_with(prefix)`.
     #[must_use]
     pub(crate) fn build_prefix_verdicts(&self, prefix: &[u8]) -> Vec<Verdict> {
@@ -255,6 +274,63 @@ impl SymDict {
             *slot = if phrase[..c] != prefix[..c] {
                 Verdict::Reject
             } else if phrase.len() >= prefix.len() {
+                Verdict::Accept
+            } else {
+                Verdict::Undecided
+            };
+        }
+        st
+    }
+
+    /// Build per-symbol first-token [`Verdict`] table for O(1) ASCII case-insensitive prefix.
+    #[must_use]
+    pub(crate) fn build_prefix_ignore_ascii_case_verdicts(&self, prefix: &[u8]) -> Vec<Verdict> {
+        let mut st = vec![Verdict::Reject; self.table_cap()];
+        for (s, slot) in st.iter_mut().enumerate().take(self.n_syms) {
+            let phrase = self.phrase(s);
+            let c = phrase.len().min(prefix.len());
+            *slot = if !ascii_eq_ignore_case(&phrase[..c], &prefix[..c]) {
+                Verdict::Reject
+            } else if phrase.len() >= prefix.len() {
+                Verdict::Accept
+            } else {
+                Verdict::Undecided
+            };
+        }
+        st
+    }
+
+    /// Build per-symbol last-token [`Verdict`] table for O(1) `filter_ends_with(suffix)`.
+    #[must_use]
+    pub(crate) fn build_suffix_verdicts(&self, suffix: &[u8]) -> Vec<Verdict> {
+        let mut st = vec![Verdict::Reject; self.table_cap()];
+        for (s, slot) in st.iter_mut().enumerate().take(self.n_syms) {
+            let phrase = self.phrase(s);
+            let c = phrase.len().min(suffix.len());
+            *slot = if phrase[phrase.len() - c..] != suffix[suffix.len() - c..] {
+                Verdict::Reject
+            } else if phrase.len() >= suffix.len() {
+                Verdict::Accept
+            } else {
+                Verdict::Undecided
+            };
+        }
+        st
+    }
+
+    /// Build per-symbol last-token [`Verdict`] table for O(1) ASCII case-insensitive suffix.
+    #[must_use]
+    pub(crate) fn build_suffix_ignore_ascii_case_verdicts(&self, suffix: &[u8]) -> Vec<Verdict> {
+        let mut st = vec![Verdict::Reject; self.table_cap()];
+        for (s, slot) in st.iter_mut().enumerate().take(self.n_syms) {
+            let phrase = self.phrase(s);
+            let c = phrase.len().min(suffix.len());
+            *slot = if !ascii_eq_ignore_case(
+                &phrase[phrase.len() - c..],
+                &suffix[suffix.len() - c..],
+            ) {
+                Verdict::Reject
+            } else if phrase.len() >= suffix.len() {
                 Verdict::Accept
             } else {
                 Verdict::Undecided
@@ -285,9 +361,107 @@ impl SymDict {
         st
     }
 
+    /// Build per-symbol first-token [`Verdict`] table for O(1) `filter_le(bound)`.
+    #[must_use]
+    pub(crate) fn build_le_verdicts(&self, bound: &[u8]) -> Vec<Verdict> {
+        let mut st = vec![Verdict::Reject; self.table_cap()];
+        for (s, slot) in st.iter_mut().enumerate().take(self.n_syms) {
+            let phrase = self.phrase(s);
+            let c = phrase.len().min(bound.len());
+            *slot = match phrase[..c].cmp(&bound[..c]) {
+                Ordering::Less => Verdict::Accept,
+                Ordering::Greater => Verdict::Reject,
+                Ordering::Equal => {
+                    if phrase.len() > bound.len() {
+                        Verdict::Reject
+                    } else {
+                        // Even when `phrase.len() == bound.len()`, subsequent tokens would make
+                        // the row strictly greater than `bound`, so check row/remaining tokens.
+                        Verdict::Undecided
+                    }
+                }
+            };
+        }
+        st
+    }
+
+    /// Build per-symbol first-token [`Verdict`] table for O(1) `filter_gt(bound)`.
+    #[must_use]
+    pub(crate) fn build_gt_verdicts(&self, bound: &[u8]) -> Vec<Verdict> {
+        let mut st = vec![Verdict::Reject; self.table_cap()];
+        for (s, slot) in st.iter_mut().enumerate().take(self.n_syms) {
+            let phrase = self.phrase(s);
+            let c = phrase.len().min(bound.len());
+            *slot = match phrase[..c].cmp(&bound[..c]) {
+                Ordering::Greater => Verdict::Accept,
+                Ordering::Less => Verdict::Reject,
+                Ordering::Equal => {
+                    if phrase.len() > bound.len() {
+                        Verdict::Accept
+                    } else {
+                        Verdict::Undecided
+                    }
+                }
+            };
+        }
+        st
+    }
+
+    /// Build per-symbol first-token [`Verdict`] table for O(1) `filter_ge(bound)`.
+    #[must_use]
+    pub(crate) fn build_ge_verdicts(&self, bound: &[u8]) -> Vec<Verdict> {
+        let mut st = vec![Verdict::Reject; self.table_cap()];
+        for (s, slot) in st.iter_mut().enumerate().take(self.n_syms) {
+            let phrase = self.phrase(s);
+            let c = phrase.len().min(bound.len());
+            *slot = match phrase[..c].cmp(&bound[..c]) {
+                Ordering::Greater => Verdict::Accept,
+                Ordering::Less => Verdict::Reject,
+                Ordering::Equal => {
+                    if phrase.len() >= bound.len() {
+                        Verdict::Accept
+                    } else {
+                        Verdict::Undecided
+                    }
+                }
+            };
+        }
+        st
+    }
+
+    /// Build per-symbol first-token [`Verdict`] table for O(1) `filter_in(targets)` rejection.
+    ///
+    /// Returns `Reject` if `phrase` is not a prefix of any target in `targets`, otherwise
+    /// `Undecided` (safe fast rejection for multi-target `IN` lists).
+    #[must_use]
+    pub(crate) fn build_in_verdicts(&self, targets: &[&[u8]]) -> Vec<Verdict> {
+        let mut st = vec![Verdict::Reject; self.table_cap()];
+        for (s, slot) in st.iter_mut().enumerate().take(self.n_syms) {
+            let phrase = self.phrase(s);
+            for &t in targets {
+                if phrase.len() <= t.len() && phrase == &t[..phrase.len()] {
+                    *slot = Verdict::Undecided;
+                    break;
+                }
+            }
+        }
+        st
+    }
+
     /// Build a homomorphic compressed-symbol Shift-And NFA for compressed-domain `CONTAINS(needle)`.
     #[must_use]
     pub(crate) fn build_nfa_filter(&self, needle: &[u8]) -> NfaFilter {
+        self.build_nfa_filter_inner(needle, false)
+    }
+
+    /// Build a homomorphic compressed-symbol Shift-And NFA for ASCII case-insensitive
+    /// `CONTAINS(needle)`.
+    #[must_use]
+    pub(crate) fn build_nfa_filter_ignore_ascii_case(&self, needle: &[u8]) -> NfaFilter {
+        self.build_nfa_filter_inner(needle, true)
+    }
+
+    fn build_nfa_filter_inner(&self, needle: &[u8], ignore_ascii_case: bool) -> NfaFilter {
         let mut table = vec![0u64; self.table_cap()];
         let pat = &needle[needle.len().saturating_sub(16)..];
         let m = pat.len();
@@ -295,7 +469,12 @@ impl SymDict {
 
         let mut char_mask = [0u32; 256];
         for (j, &b) in pat.iter().enumerate() {
-            char_mask[usize::from(b)] |= 1u32 << j;
+            if ignore_ascii_case && b.is_ascii_alphabetic() {
+                char_mask[usize::from(b.to_ascii_lowercase())] |= 1u32 << j;
+                char_mask[usize::from(b.to_ascii_uppercase())] |= 1u32 << j;
+            } else {
+                char_mask[usize::from(b)] |= 1u32 << j;
+            }
         }
         let state_mask = if m <= 1 { 0 } else { (1u32 << (m - 1)) - 1 };
 
@@ -309,10 +488,25 @@ impl SymDict {
             };
         }
 
+        let eq_slice = |a: &[u8], b: &[u8]| -> bool {
+            if ignore_ascii_case {
+                ascii_eq_ignore_case(a, b)
+            } else {
+                a == b
+            }
+        };
+
         for (s, slot) in table.iter_mut().enumerate().take(self.n_syms) {
             let phrase = self.phrase(s);
             let l = phrase.len();
-            let hit_inside = u64::from(l >= m && slice_contains(phrase, pat));
+            let hit_inside = u64::from(
+                l >= m
+                    && if ignore_ascii_case {
+                        ascii_contains_ignore_case(phrase, pat)
+                    } else {
+                        slice_contains(phrase, pat)
+                    },
+            );
 
             let mut emit = 0u16;
             let mut finish_mask = 0u16;
@@ -323,19 +517,19 @@ impl SymDict {
                 let max_k = (m - 1).min(l);
                 for k in 0..max_k {
                     let plen = k + 1;
-                    if phrase[l - plen..] == pat[..plen] {
+                    if eq_slice(&phrase[l - plen..], &pat[..plen]) {
                         emit |= 1u16 << k;
                     }
                 }
                 for p in 0..(m - 1) {
                     let rem = m - (p + 1);
-                    if l >= rem && phrase[..rem] == pat[p + 1..m] {
+                    if l >= rem && eq_slice(&phrase[..rem], &pat[p + 1..m]) {
                         finish_mask |= 1u16 << p;
                     }
                 }
                 if l < m - 1 {
                     for k in l..(m - 1) {
-                        if phrase == &pat[k + 1 - l..k + 1] {
+                        if eq_slice(phrase, &pat[k + 1 - l..k + 1]) {
                             cont_mask |= 1u16 << k;
                         }
                     }
@@ -363,14 +557,15 @@ impl SymDict {
 }
 
 #[inline(always)]
-fn first_sym_code(dict: &SymDict, payload: &[u8], ts: usize) -> usize {
+fn sym_code_at(dict: &SymDict, payload: &[u8], tok_idx: usize) -> usize {
     match dict.width {
-        SymWidth::U8 => usize::from(payload[ts]),
-        SymWidth::U12 => read_u12_token(payload, ts),
+        SymWidth::U8 => usize::from(payload[tok_idx]),
+        SymWidth::U12 => read_u12_token(payload, tok_idx),
     }
 }
 
-/// Shared first-token verdict scanner for `Direct + Sym` equality, prefix, and range filters.
+/// Shared first-token (or last-token when `use_last_token == true`) verdict scanner for
+/// `Direct + Sym` filters, supporting active selection-mask pushdown and NULL exclusion.
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
 pub(crate) fn scan_sym_verdicts(
@@ -379,27 +574,70 @@ pub(crate) fn scan_sym_verdicts(
     offsets: &[u32],
     payload: &[u8],
     num_rows: usize,
+    in_mask: Option<&[u64]>,
+    validity: Option<&[u8]>,
+    use_last_token: bool,
     out_bitmap: &mut [u64],
     mut precheck: impl FnMut(usize) -> Option<bool>,
     mut check_undecided: impl FnMut(usize, usize) -> bool,
 ) {
-    for r in 0..num_rows {
-        if let Some(decided) = precheck(r) {
-            if decided {
-                set_bit(out_bitmap, r);
-            }
-            continue;
-        }
-        let ts = offsets[r] as usize;
-        match verdicts[first_sym_code(dict, payload, ts)] {
-            Verdict::Reject => {}
-            Verdict::Accept => set_bit(out_bitmap, r),
-            Verdict::Undecided => {
-                if check_undecided(ts, offsets[r + 1] as usize) {
+    if in_mask.is_none() && validity.is_none() {
+        // Zero-overhead fast path for dense non-nullable full scans.
+        for r in 0..num_rows {
+            if let Some(decided) = precheck(r) {
+                if decided {
                     set_bit(out_bitmap, r);
+                }
+                continue;
+            }
+            let ts = offsets[r] as usize;
+            let te = offsets[r + 1] as usize;
+            let probe = if use_last_token { te - 1 } else { ts };
+            match verdicts[sym_code_at(dict, payload, probe)] {
+                Verdict::Reject => {}
+                Verdict::Accept => set_bit(out_bitmap, r),
+                Verdict::Undecided => {
+                    if check_undecided(ts, te) {
+                        set_bit(out_bitmap, r);
+                    }
                 }
             }
         }
+        return;
+    }
+
+    let n_words = num_rows.div_ceil(64);
+    for (w, out_w) in out_bitmap.iter_mut().enumerate().take(n_words) {
+        let mut active = active_word(in_mask, validity, w, num_rows);
+        if active == 0 {
+            continue;
+        }
+        let base = w * 64;
+        let mut bits = 0u64;
+        while active != 0 {
+            let bit = active.trailing_zeros() as usize;
+            active &= active - 1;
+            let r = base + bit;
+            if let Some(decided) = precheck(r) {
+                if decided {
+                    bits |= 1u64 << bit;
+                }
+                continue;
+            }
+            let ts = offsets[r] as usize;
+            let te = offsets[r + 1] as usize;
+            let probe = if use_last_token { te - 1 } else { ts };
+            match verdicts[sym_code_at(dict, payload, probe)] {
+                Verdict::Reject => {}
+                Verdict::Accept => bits |= 1u64 << bit,
+                Verdict::Undecided => {
+                    if check_undecided(ts, te) {
+                        bits |= 1u64 << bit;
+                    }
+                }
+            }
+        }
+        *out_w = bits;
     }
 }
 
@@ -420,7 +658,8 @@ pub(crate) fn sym_u12_tokens_eq(payload: &[u8], sa: usize, sb: usize, n_toks: us
     true
 }
 
-/// Shared 64-row super-block NFA `CONTAINS` driver parameterized by `(scan_super, scan_row)`.
+/// Shared 64-row super-block NFA `CONTAINS` driver parameterized by `(scan_super, scan_row,
+/// verify_decoded)`.
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
 fn filter_contains_direct_sym_with(
@@ -430,14 +669,21 @@ fn filter_contains_direct_sym_with(
     offsets: &[u32],
     payload: &[u8],
     num_rows: usize,
-    needle: &[u8],
+    needle_len: usize,
+    in_mask: Option<&[u64]>,
+    validity: Option<&[u8]>,
     out_bitmap: &mut [u64],
     mut scan_super: impl FnMut(usize, usize) -> bool,
     mut scan_row: impl FnMut(usize, usize) -> bool,
+    mut verify_decoded: impl FnMut(&[u8]) -> bool,
 ) {
-    let nlen = needle.len();
     let mut row_buf = Vec::new();
-    for (g, out_w) in out_bitmap.iter_mut().enumerate() {
+    let n_words = num_rows.div_ceil(64);
+    for (g, out_w) in out_bitmap.iter_mut().enumerate().take(n_words) {
+        let mut active = active_word(in_mask, validity, g, num_rows);
+        if active == 0 {
+            continue;
+        }
         let gs = g * 64;
         let ge = (gs + 64).min(num_rows);
         let (ts_g, te_g) = (offsets[gs] as usize, offsets[ge] as usize);
@@ -445,9 +691,12 @@ fn filter_contains_direct_sym_with(
             continue;
         }
         let mut bits = 0u64;
-        for r in gs..ge {
+        while active != 0 {
+            let bit = active.trailing_zeros() as usize;
+            active &= active - 1;
+            let r = gs + bit;
             let rlen = (row_out_offsets[r + 1] - row_out_offsets[r]) as usize;
-            if rlen < nlen {
+            if rlen < needle_len {
                 continue;
             }
             let (ts, te) = (offsets[r] as usize, offsets[r + 1] as usize);
@@ -455,15 +704,15 @@ fn filter_contains_direct_sym_with(
                 continue;
             }
             if is_exact {
-                bits |= 1u64 << (r - gs);
+                bits |= 1u64 << bit;
             } else {
                 let need = rlen.saturating_add(64);
                 if row_buf.len() < need {
                     row_buf.resize(need, 0);
                 }
-                let len = dict.decode_ra_tokens(payload, ts, te, &mut row_buf);
-                if slice_contains(&row_buf[..len], needle) {
-                    bits |= 1u64 << (r - gs);
+                let len = dict.decode_ra_tokens_exact(payload, ts, te, &mut row_buf[..rlen]);
+                if verify_decoded(&row_buf[..len]) {
+                    bits |= 1u64 << bit;
                 }
             }
         }
@@ -481,6 +730,8 @@ pub(crate) fn filter_contains_direct_sym(
     payload: &[u8],
     num_rows: usize,
     needle: &[u8],
+    in_mask: Option<&[u64]>,
+    validity: Option<&[u8]>,
     out_bitmap: &mut [u64],
 ) {
     match dict.width {
@@ -491,10 +742,13 @@ pub(crate) fn filter_contains_direct_sym(
             offsets,
             payload,
             num_rows,
-            needle,
+            needle.len(),
+            in_mask,
+            validity,
             out_bitmap,
             |ts, te| f.scan_u8_super(&payload[ts..te]),
             |ts, te| f.scan_u8(&payload[ts..te], 0),
+            |row| slice_contains(row, needle),
         ),
         SymWidth::U12 => filter_contains_direct_sym_with(
             dict,
@@ -503,10 +757,61 @@ pub(crate) fn filter_contains_direct_sym(
             offsets,
             payload,
             num_rows,
-            needle,
+            needle.len(),
+            in_mask,
+            validity,
             out_bitmap,
             |ts, te| f.scan_u12(payload, ts, te, 0),
             |ts, te| f.scan_u12(payload, ts, te, 0),
+            |row| slice_contains(row, needle),
+        ),
+    }
+}
+
+/// Vectorized `Direct + Sym` ASCII case-insensitive `CONTAINS(needle)` filter.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn filter_contains_direct_sym_ignore_ascii_case(
+    dict: &SymDict,
+    f: &NfaFilter,
+    row_out_offsets: &[u32],
+    offsets: &[u32],
+    payload: &[u8],
+    num_rows: usize,
+    needle: &[u8],
+    in_mask: Option<&[u64]>,
+    validity: Option<&[u8]>,
+    out_bitmap: &mut [u64],
+) {
+    match dict.width {
+        SymWidth::U8 => filter_contains_direct_sym_with(
+            dict,
+            f.is_exact(),
+            row_out_offsets,
+            offsets,
+            payload,
+            num_rows,
+            needle.len(),
+            in_mask,
+            validity,
+            out_bitmap,
+            |ts, te| f.scan_u8_super(&payload[ts..te]),
+            |ts, te| f.scan_u8(&payload[ts..te], 0),
+            |row| ascii_contains_ignore_case(row, needle),
+        ),
+        SymWidth::U12 => filter_contains_direct_sym_with(
+            dict,
+            f.is_exact(),
+            row_out_offsets,
+            offsets,
+            payload,
+            num_rows,
+            needle.len(),
+            in_mask,
+            validity,
+            out_bitmap,
+            |ts, te| f.scan_u12(payload, ts, te, 0),
+            |ts, te| f.scan_u12(payload, ts, te, 0),
+            |row| ascii_contains_ignore_case(row, needle),
         ),
     }
 }
@@ -549,6 +854,33 @@ fn try_for_each_sym_phrase<T>(
     ControlFlow::Continue(())
 }
 
+/// Iterate backward over decoded phrase slices in a `Sym` token range `[ts..te)` (`U8` or `U12`)
+/// with zero allocations and early exit via `ControlFlow`.
+#[inline(always)]
+fn try_for_each_sym_phrase_rev<T>(
+    dict: &SymDict,
+    payload: &[u8],
+    ts: usize,
+    te: usize,
+    mut f: impl FnMut(&[u8]) -> ControlFlow<T>,
+) -> ControlFlow<T> {
+    match dict.width {
+        SymWidth::U8 => {
+            for &c in payload[ts..te].iter().rev() {
+                f(dict.phrase(usize::from(c)))?;
+            }
+        }
+        SymWidth::U12 => {
+            let mut t = te;
+            while t > ts {
+                t -= 1;
+                f(dict.phrase(read_u12_token(payload, t)))?;
+            }
+        }
+    }
+    ControlFlow::Continue(())
+}
+
 /// Early-exit equality check over a compressed `Sym` token range `[ts..te)`.
 #[inline]
 pub(crate) fn sym_early_exit_eq(
@@ -562,6 +894,29 @@ pub(crate) fn sym_early_exit_eq(
     match try_for_each_sym_phrase(dict, payload, ts, te, |phrase| {
         let len = phrase.len();
         if tpos + len > target.len() || phrase != &target[tpos..tpos + len] {
+            return ControlFlow::Break(false);
+        }
+        tpos += len;
+        ControlFlow::Continue(())
+    }) {
+        ControlFlow::Break(res) => res,
+        ControlFlow::Continue(()) => tpos == target.len(),
+    }
+}
+
+/// Early-exit ASCII case-insensitive equality check over a compressed `Sym` token range `[ts..te)`.
+#[inline]
+pub(crate) fn sym_early_exit_eq_ignore_ascii_case(
+    dict: &SymDict,
+    payload: &[u8],
+    ts: usize,
+    te: usize,
+    target: &[u8],
+) -> bool {
+    let mut tpos = 0usize;
+    match try_for_each_sym_phrase(dict, payload, ts, te, |phrase| {
+        let len = phrase.len();
+        if tpos + len > target.len() || !ascii_eq_ignore_case(phrase, &target[tpos..tpos + len]) {
             return ControlFlow::Break(false);
         }
         tpos += len;
@@ -595,6 +950,90 @@ pub(crate) fn sym_early_exit_starts_with(
     }) {
         ControlFlow::Break(res) => res,
         ControlFlow::Continue(()) => tpos == prefix.len(),
+    }
+}
+
+/// Early-exit ASCII case-insensitive prefix check over a compressed `Sym` token range `[ts..te)`.
+#[inline]
+pub(crate) fn sym_early_exit_starts_with_ignore_ascii_case(
+    dict: &SymDict,
+    payload: &[u8],
+    ts: usize,
+    te: usize,
+    prefix: &[u8],
+) -> bool {
+    let mut tpos = 0usize;
+    match try_for_each_sym_phrase(dict, payload, ts, te, |phrase| {
+        let check = phrase.len().min(prefix.len() - tpos);
+        if !ascii_eq_ignore_case(&phrase[..check], &prefix[tpos..tpos + check]) {
+            return ControlFlow::Break(false);
+        }
+        tpos += check;
+        if tpos == prefix.len() {
+            return ControlFlow::Break(true);
+        }
+        ControlFlow::Continue(())
+    }) {
+        ControlFlow::Break(res) => res,
+        ControlFlow::Continue(()) => tpos == prefix.len(),
+    }
+}
+
+/// Early-exit backward suffix check over a compressed `Sym` token range `[ts..te)`.
+#[inline]
+pub(crate) fn sym_early_exit_ends_with(
+    dict: &SymDict,
+    payload: &[u8],
+    ts: usize,
+    te: usize,
+    suffix: &[u8],
+) -> bool {
+    let mut rem = suffix.len();
+    if rem == 0 {
+        return true;
+    }
+    match try_for_each_sym_phrase_rev(dict, payload, ts, te, |phrase| {
+        let check = phrase.len().min(rem);
+        if phrase[phrase.len() - check..] != suffix[rem - check..rem] {
+            return ControlFlow::Break(false);
+        }
+        rem -= check;
+        if rem == 0 {
+            return ControlFlow::Break(true);
+        }
+        ControlFlow::Continue(())
+    }) {
+        ControlFlow::Break(res) => res,
+        ControlFlow::Continue(()) => rem == 0,
+    }
+}
+
+/// Early-exit backward ASCII case-insensitive suffix check over `[ts..te)`.
+#[inline]
+pub(crate) fn sym_early_exit_ends_with_ignore_ascii_case(
+    dict: &SymDict,
+    payload: &[u8],
+    ts: usize,
+    te: usize,
+    suffix: &[u8],
+) -> bool {
+    let mut rem = suffix.len();
+    if rem == 0 {
+        return true;
+    }
+    match try_for_each_sym_phrase_rev(dict, payload, ts, te, |phrase| {
+        let check = phrase.len().min(rem);
+        if !ascii_eq_ignore_case(&phrase[phrase.len() - check..], &suffix[rem - check..rem]) {
+            return ControlFlow::Break(false);
+        }
+        rem -= check;
+        if rem == 0 {
+            return ControlFlow::Break(true);
+        }
+        ControlFlow::Continue(())
+    }) {
+        ControlFlow::Break(res) => res,
+        ControlFlow::Continue(()) => rem == 0,
     }
 }
 

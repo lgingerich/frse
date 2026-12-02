@@ -5,14 +5,17 @@ const TEST_CONFIGS: [CodecConfig; 3] = [
     CodecConfig {
         max_symbols: 256,
         train_rounds: 2,
+        checksum: false,
     },
     CodecConfig {
         max_symbols: 1024,
         train_rounds: 3,
+        checksum: false,
     },
     CodecConfig {
         max_symbols: 4096,
         train_rounds: 4,
+        checksum: false,
     },
 ];
 
@@ -118,7 +121,7 @@ fn verify_reads_and_queries(blk: &FrseBlock, rows: &[&[u8]]) {
 
     let mut bm = Vec::new();
     for needle in &needles {
-        blk.filter_eq(needle, &mut bm);
+        blk.filter_eq(needle, None, &mut bm);
         for (i, &r) in rows.iter().enumerate() {
             let got = ((bm[i >> 6] >> (i & 63)) & 1) != 0;
             let want = r == needle.as_slice();
@@ -130,21 +133,21 @@ fn verify_reads_and_queries(blk: &FrseBlock, rows: &[&[u8]]) {
             );
         }
 
-        blk.filter_starts_with(needle, &mut bm);
+        blk.filter_starts_with(needle, None, &mut bm);
         for (i, &r) in rows.iter().enumerate() {
             let got = ((bm[i >> 6] >> (i & 63)) & 1) != 0;
             let want = r.starts_with(needle);
             assert_eq!(got, want, "filter_starts_with mismatch at row {i}");
         }
 
-        blk.filter_lt(needle, &mut bm);
+        blk.filter_lt(needle, None, &mut bm);
         for (i, &r) in rows.iter().enumerate() {
             let got = ((bm[i >> 6] >> (i & 63)) & 1) != 0;
             let want = r < needle.as_slice();
             assert_eq!(got, want, "filter_lt mismatch at row {i}");
         }
 
-        blk.filter_contains(needle, &mut bm);
+        blk.filter_contains(needle, None, &mut bm);
         for (i, &r) in rows.iter().enumerate() {
             let got = ((bm[i >> 6] >> (i & 63)) & 1) != 0;
             let want = if needle.is_empty() {
@@ -168,7 +171,7 @@ fn verify_reads_and_queries(blk: &FrseBlock, rows: &[&[u8]]) {
         assert_eq!(blk.row_eq(i, j), rows[i] == rows[j], "row_eq({i}, {j})");
         assert_eq!(
             blk.cmp_rows(i, j),
-            rows[i].cmp(rows[j]),
+            Some(rows[i].cmp(rows[j])),
             "cmp_rows({i}, {j})"
         );
         assert_eq!(blk.gt(i, rows[j]), rows[i] > rows[j], "gt({i}, rows[{j}])");
@@ -189,16 +192,16 @@ fn edge_cases_and_adversarial_inputs() {
 
     // 1. Empty block.
     let empty: Vec<&[u8]> = Vec::new();
-    verify_block_roundtrip_and_queries(&codec.encode(&empty), &empty, None);
+    verify_block_roundtrip_and_queries(&codec.encode(&empty).unwrap(), &empty, None);
 
     // 2. Single empty row & many empty rows.
     let empties: Vec<&[u8]> = vec![b""; 100];
-    verify_block_roundtrip_and_queries(&codec.encode(&empties), &empties, None);
+    verify_block_roundtrip_and_queries(&codec.encode(&empties).unwrap(), &empties, None);
 
     // 3. 1-byte rows covering all 256 byte values including 0x00 and 0xFF.
     let all_single_bytes: Vec<Vec<u8>> = (0..=255u8).map(|b| vec![b]).collect();
     let refs: Vec<&[u8]> = all_single_bytes.iter().map(Vec::as_slice).collect();
-    verify_block_roundtrip_and_queries(&codec.encode(&refs), &refs, None);
+    verify_block_roundtrip_and_queries(&codec.encode(&refs).unwrap(), &refs, None);
 
     // 4. 64 KB single blob + all-0x00 + all-0xFF + UTF-8 emoji/CJK boundaries.
     let blob64k = vec![0xA5u8; 65_536];
@@ -230,7 +233,7 @@ fn edge_cases_and_adversarial_inputs() {
     let mixed_refs: Vec<&[u8]> = mixed_storage.iter().map(Vec::as_slice).collect();
     for cfg in TEST_CONFIGS {
         let c = FrseCodec::with_config(cfg);
-        verify_block_roundtrip_and_queries(&c.encode(&mixed_refs), &mixed_refs, None);
+        verify_block_roundtrip_and_queries(&c.encode(&mixed_refs).unwrap(), &mixed_refs, None);
     }
 }
 
@@ -243,7 +246,7 @@ fn all_8_regimes_all_configs_and_queries() {
 
         for cfg in TEST_CONFIGS {
             let codec = FrseCodec::with_config(cfg);
-            let blk = codec.encode(slice);
+            let blk = codec.encode(slice).unwrap();
             verify_block_roundtrip_and_queries(&blk, slice, None);
         }
     }
@@ -269,7 +272,7 @@ fn seed_dictionary_train_wire_and_roundtrip() {
             assert_eq!(seed_rt.sym_width(), seed.sym_width());
 
             let codec = FrseCodec::with_config(cfg);
-            let blk = codec.encode_with_seed(page, &seed);
+            let blk = codec.encode_with_seed(page, &seed).unwrap();
             verify_block_roundtrip_and_queries(&blk, page, Some(&seed_rt));
         }
     }
@@ -299,7 +302,7 @@ fn prefix_dict_and_radix64_workloads_roundtrip_and_queries() {
         })
         .collect();
     let b64_refs: Vec<&[u8]> = b64_storage.iter().map(Vec::as_slice).collect();
-    let blk_r64 = FrseCodec::default().encode(&b64_refs);
+    let blk_r64 = FrseCodec::default().encode(&b64_refs).unwrap();
     assert_eq!(blk_r64.anchor_mode(), AnchorMode::Direct);
     assert_eq!(blk_r64.residual_mode(), ResidualMode::Radix64);
     verify_block_roundtrip_and_queries(&blk_r64, &b64_refs, None);
@@ -326,7 +329,7 @@ fn prefix_dict_and_radix64_workloads_roundtrip_and_queries() {
         })
         .collect();
     let pdict_r64_refs: Vec<&[u8]> = pdict_r64_storage.iter().map(Vec::as_slice).collect();
-    let blk_pd = FrseCodec::default().encode(&pdict_r64_refs);
+    let blk_pd = FrseCodec::default().encode(&pdict_r64_refs).unwrap();
     assert_eq!(blk_pd.anchor_mode(), AnchorMode::PrefixDict);
     verify_block_roundtrip_and_queries(&blk_pd, &pdict_r64_refs, None);
 
@@ -342,7 +345,7 @@ fn prefix_dict_and_radix64_workloads_roundtrip_and_queries() {
         })
         .collect();
     let pdict_sym_refs: Vec<&[u8]> = pdict_sym_storage.iter().map(Vec::as_slice).collect();
-    let blk_pd_sym = FrseCodec::default().encode(&pdict_sym_refs);
+    let blk_pd_sym = FrseCodec::default().encode(&pdict_sym_refs).unwrap();
     assert_eq!(blk_pd_sym.anchor_mode(), AnchorMode::PrefixDict);
     assert_eq!(blk_pd_sym.residual_mode(), ResidualMode::Sym);
     verify_block_roundtrip_and_queries(&blk_pd_sym, &pdict_sym_refs, None);
@@ -388,19 +391,19 @@ fn dirty_radix_pfor_exceptions_roundtrip_and_queries() {
         ];
         let mut bm = Vec::new();
         for &needle in extra_needles {
-            blk.filter_eq(needle, &mut bm);
+            blk.filter_eq(needle, None, &mut bm);
             for (i, &r) in rows.iter().enumerate() {
                 assert_eq!(((bm[i >> 6] >> (i & 63)) & 1) != 0, r == needle);
             }
-            blk.filter_starts_with(needle, &mut bm);
+            blk.filter_starts_with(needle, None, &mut bm);
             for (i, &r) in rows.iter().enumerate() {
                 assert_eq!(((bm[i >> 6] >> (i & 63)) & 1) != 0, r.starts_with(needle));
             }
-            blk.filter_lt(needle, &mut bm);
+            blk.filter_lt(needle, None, &mut bm);
             for (i, &r) in rows.iter().enumerate() {
                 assert_eq!(((bm[i >> 6] >> (i & 63)) & 1) != 0, r < needle);
             }
-            blk.filter_contains(needle, &mut bm);
+            blk.filter_contains(needle, None, &mut bm);
             for (i, &r) in rows.iter().enumerate() {
                 let want = needle.is_empty() || r.windows(needle.len()).any(|w| w == needle);
                 assert_eq!(((bm[i >> 6] >> (i & 63)) & 1) != 0, want);
@@ -414,14 +417,14 @@ fn dirty_radix_pfor_exceptions_roundtrip_and_queries() {
             assert_eq!(row_buf.as_slice(), rows[i]);
             for &j in ex_indices {
                 assert_eq!(blk.row_eq(i, j), rows[i] == rows[j], "ex row_eq({i},{j})");
-                assert_eq!(blk.cmp_rows(i, j), rows[i].cmp(rows[j]));
+                assert_eq!(blk.cmp_rows(i, j), Some(rows[i].cmp(rows[j])));
                 if rows[i] == rows[j] {
                     assert_eq!(blk.hash_row(i), blk.hash_row(j));
                 }
             }
             let normal = if i == 0 { 1 } else { 0 };
             assert_eq!(blk.row_eq(i, normal), rows[i] == rows[normal]);
-            assert_eq!(blk.cmp_rows(i, normal), rows[i].cmp(rows[normal]));
+            assert_eq!(blk.cmp_rows(i, normal), Some(rows[i].cmp(rows[normal])));
         }
     };
 
@@ -461,7 +464,7 @@ fn dirty_radix_pfor_exceptions_roundtrip_and_queries() {
         })
         .collect();
     let uuid_refs: Vec<&[u8]> = uuid_storage.iter().map(Vec::as_slice).collect();
-    let blk_skel = FrseCodec::default().encode(&uuid_refs);
+    let blk_skel = FrseCodec::default().encode(&uuid_refs).unwrap();
     assert_eq!(blk_skel.anchor_mode(), AnchorMode::Direct);
     assert_eq!(blk_skel.residual_mode(), ResidualMode::SkeletonNibble16);
     assert_eq!(blk_skel.radix_exception_count(), uuid_ex.len());
@@ -491,7 +494,7 @@ fn dirty_radix_pfor_exceptions_roundtrip_and_queries() {
         })
         .collect();
     let hex_refs: Vec<&[u8]> = hex_storage.iter().map(Vec::as_slice).collect();
-    let blk_nib = FrseCodec::default().encode(&hex_refs);
+    let blk_nib = FrseCodec::default().encode(&hex_refs).unwrap();
     assert_eq!(blk_nib.anchor_mode(), AnchorMode::Direct);
     assert_eq!(blk_nib.residual_mode(), ResidualMode::Nibble16);
     assert_eq!(blk_nib.radix_exception_count(), hex_ex.len());
@@ -519,7 +522,7 @@ fn dirty_radix_pfor_exceptions_roundtrip_and_queries() {
         })
         .collect();
     let r64_refs: Vec<&[u8]> = r64_storage.iter().map(Vec::as_slice).collect();
-    let blk_r64 = FrseCodec::default().encode(&r64_refs);
+    let blk_r64 = FrseCodec::default().encode(&r64_refs).unwrap();
     assert_eq!(blk_r64.anchor_mode(), AnchorMode::Direct);
     assert_eq!(blk_r64.residual_mode(), ResidualMode::Radix64);
     assert_eq!(blk_r64.radix_exception_count(), r64_ex.len());
@@ -551,7 +554,7 @@ fn prefix_mode_with_unused_external_seed_roundtrip() {
         })
         .collect();
     let pdict_refs: Vec<&[u8]> = pdict_rows.iter().map(Vec::as_slice).collect();
-    let blk_pd = codec.encode_with_seed(&pdict_refs, &seed);
+    let blk_pd = codec.encode_with_seed(&pdict_refs, &seed).unwrap();
     assert_eq!(blk_pd.anchor_mode(), AnchorMode::PrefixDict);
     verify_block_roundtrip_and_queries(&blk_pd, &pdict_refs, Some(&seed));
 
@@ -569,7 +572,7 @@ fn prefix_mode_with_unused_external_seed_roundtrip() {
         })
         .collect();
     let stride8_refs: Vec<&[u8]> = stride8_rows.iter().map(Vec::as_slice).collect();
-    let blk_s8 = codec.encode_with_seed(&stride8_refs, &seed);
+    let blk_s8 = codec.encode_with_seed(&stride8_refs, &seed).unwrap();
     assert_eq!(blk_s8.anchor_mode(), AnchorMode::Stride8Prefix);
     verify_block_roundtrip_and_queries(&blk_s8, &stride8_refs, Some(&seed));
 }
@@ -606,12 +609,12 @@ fn filter_contains_two_byte_needles_on_nibble_packed_rows() {
 
     for storage in [hex32, uuids] {
         let rows: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
-        let blk = FrseCodec::default().encode(&rows);
+        let blk = FrseCodec::default().encode(&rows).unwrap();
         let mut bm = Vec::new();
         for a in b"0123456789abcdef" {
             for b in b"0123456789abcdef" {
                 let needle = [*a, *b];
-                blk.filter_contains(&needle, &mut bm);
+                blk.filter_contains(&needle, None, &mut bm);
                 for (i, r) in rows.iter().enumerate() {
                     let got = ((bm[i >> 6] >> (i & 63)) & 1) != 0;
                     let want = r.windows(2).any(|w| w == needle);
@@ -646,7 +649,7 @@ fn decode_strategies_agree_across_row_count_thresholds() {
         let mut saw_expected_mode = false;
         for n in counts.clone() {
             let slice = &rows[..n.min(rows.len())];
-            let blk = FrseCodec::default().encode(slice);
+            let blk = FrseCodec::default().encode(slice).unwrap();
             saw_expected_mode |= blk.anchor_mode() == expected_mode;
             let mut out = Vec::new();
             let mut offs = Vec::new();
@@ -675,10 +678,10 @@ fn encoding_is_deterministic() {
         let slice = &rows[..rows.len().min(1500)];
         for cfg in TEST_CONFIGS {
             let codec = FrseCodec::with_config(cfg);
-            let first = codec.encode(slice).to_bytes();
+            let first = codec.encode(slice).unwrap().to_bytes();
             for attempt in 0..16 {
                 assert!(
-                    codec.encode(slice).to_bytes() == first,
+                    codec.encode(slice).unwrap().to_bytes() == first,
                     "{regime:?}/{cfg:?} encode #{attempt} differs from the first"
                 );
             }
@@ -723,8 +726,10 @@ fn continuous_u12_odd_and_even_token_parity_roundtrip_and_queries() {
     let blk_direct = FrseCodec::with_config(CodecConfig {
         max_symbols: 4096,
         train_rounds: 5,
+        checksum: false,
     })
-    .encode(&direct_refs);
+    .encode(&direct_refs)
+    .unwrap();
     assert_eq!(blk_direct.anchor_mode(), AnchorMode::Direct);
     assert_eq!(blk_direct.residual_mode(), ResidualMode::Sym);
     assert_eq!(blk_direct.sym_width(), SymWidth::U12);
@@ -769,8 +774,10 @@ fn continuous_u12_odd_and_even_token_parity_roundtrip_and_queries() {
     let blk_s8 = FrseCodec::with_config(CodecConfig {
         max_symbols: 4096,
         train_rounds: 5,
+        checksum: false,
     })
-    .encode(&url_refs);
+    .encode(&url_refs)
+    .unwrap();
     assert_eq!(blk_s8.anchor_mode(), AnchorMode::Stride8Prefix);
     assert_eq!(blk_s8.residual_mode(), ResidualMode::Sym);
     assert_eq!(blk_s8.sym_width(), SymWidth::U12);
@@ -830,7 +837,7 @@ fn prefix_sym_batched_oversized_and_varied_prefix_tiers_roundtrip() {
             storage.push(row);
         }
         let refs: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
-        let blk = FrseCodec::default().encode(&refs);
+        let blk = FrseCodec::default().encode(&refs).unwrap();
         assert_eq!(
             blk.anchor_mode(),
             AnchorMode::Stride8Prefix,
@@ -863,7 +870,7 @@ fn prefix_sym_batched_oversized_and_varied_prefix_tiers_roundtrip() {
         })
         .collect();
     let pd_refs: Vec<&[u8]> = pd_storage.iter().map(Vec::as_slice).collect();
-    let blk_pd = FrseCodec::default().encode(&pd_refs);
+    let blk_pd = FrseCodec::default().encode(&pd_refs).unwrap();
     assert_eq!(blk_pd.anchor_mode(), AnchorMode::PrefixDict);
     assert_eq!(blk_pd.residual_mode(), ResidualMode::Sym);
     verify_block_roundtrip_and_queries(&blk_pd, &pd_refs, None);
@@ -897,7 +904,7 @@ fn prefix_nibble16_pfor_exceptions_4quarter_roundtrip() {
         .collect();
     let pd_refs: Vec<&[u8]> = pd_storage.iter().map(Vec::as_slice).collect();
     for slice in [&pd_refs[..], &pd_refs[..24]] {
-        let blk = FrseCodec::default().encode(slice);
+        let blk = FrseCodec::default().encode(slice).unwrap();
         assert_eq!(blk.anchor_mode(), AnchorMode::PrefixDict);
         assert_eq!(blk.residual_mode(), ResidualMode::Nibble16);
         assert!(blk.radix_exception_count() > 0);
@@ -918,7 +925,7 @@ fn prefix_nibble16_pfor_exceptions_4quarter_roundtrip() {
         .collect();
     let s8_refs: Vec<&[u8]> = s8_storage.iter().map(Vec::as_slice).collect();
     for slice in [&s8_refs[..], &s8_refs[..24]] {
-        let blk = FrseCodec::default().encode(slice);
+        let blk = FrseCodec::default().encode(slice).unwrap();
         assert_eq!(blk.anchor_mode(), AnchorMode::Stride8Prefix);
         assert_eq!(blk.residual_mode(), ResidualMode::Nibble16);
         assert!(blk.radix_exception_count() > 0);
@@ -936,14 +943,16 @@ fn codec_config_max_symbols_bounds_sym_width() {
     let blk_u8 = FrseCodec::with_config(CodecConfig {
         max_symbols: 256,
         train_rounds: 2,
+        checksum: false,
     })
-    .encode(&rows);
+    .encode(&rows)
+    .unwrap();
     assert_eq!(blk_u8.residual_mode(), ResidualMode::Sym);
     assert_eq!(blk_u8.sym_width(), SymWidth::U8);
     assert!(blk_u8.sym_count() <= 256);
     verify_block_roundtrip_and_queries(&blk_u8, &rows, None);
 
-    let blk_u12 = FrseCodec::default().encode(&rows);
+    let blk_u12 = FrseCodec::default().encode(&rows).unwrap();
     assert_eq!(blk_u12.residual_mode(), ResidualMode::Sym);
     assert_eq!(blk_u12.sym_width(), SymWidth::U12);
     assert!(blk_u12.sym_count() > 256);

@@ -12,5 +12,10 @@ mod parquet_codecs;
 
 mod baselines_roundtrip;
 mod codec_invariants;
+mod columnar_io;
+mod nullability;
+mod property_differential;
+mod query_surface;
 mod roundtrip;
+mod wire_golden;
 mod wire_safety;

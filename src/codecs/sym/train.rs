@@ -15,6 +15,7 @@ use super::index::{IndexScratch, PhraseIndex};
 use super::{MAX_SYMS, SymDict, SymWidth};
 use crate::config::CodecConfig;
 use crate::util::bytes::{coprime_stride, fnv64_parts};
+use crate::util::input::RowSource;
 
 const HT2_SIZE: usize = 32_768;
 const HT2_MASK: usize = HT2_SIZE - 1;
@@ -244,37 +245,54 @@ impl SymDict {
     /// Train a column-level seed dictionary (`U12` dictionaries automatically include all 256
     /// single-byte fallback symbols so unseen bytes on future pages never break coverage).
     #[must_use]
-    pub(crate) fn train_seed(rows: &[&[u8]], config: &CodecConfig) -> (Arc<Self>, SymEncoder) {
-        Self::train_impl(rows, 0, config, true, None)
+    pub(crate) fn train_seed<'a, R: RowSource<'a>>(
+        rows: R,
+        config: &CodecConfig,
+    ) -> (Arc<Self>, SymEncoder) {
+        Self::train_impl(&rows, &[], 0, config, true, None)
     }
 
     /// Train a zero-escape dictionary on `rows`, scaling symbol capacity and `U8` vs `U12` wire
     /// amortization to `target_raw_bytes` when `rows` is a subsample of a larger block.
     #[must_use]
-    pub(crate) fn train_scaled(
-        rows: &[&[u8]],
+    pub(crate) fn train_scaled<'a, R: RowSource<'a>>(
+        rows: &R,
         target_raw_bytes: usize,
         config: &CodecConfig,
         scratch: Option<&mut SymScratchSlot>,
     ) -> (Arc<Self>, SymEncoder) {
-        Self::train_impl(rows, target_raw_bytes, config, false, scratch)
+        Self::train_impl(rows, &[], target_raw_bytes, config, false, scratch)
     }
 
-    fn train_impl(
-        rows: &[&[u8]],
+    /// Train a zero-escape dictionary covering both `rows` and `extra` slices (e.g. anchor table
+    /// bytes) without allocating a combined `Vec<&[u8]>`.
+    #[must_use]
+    pub(crate) fn train_scaled_with_extra<'a, R: RowSource<'a>>(
+        rows: &R,
+        extra: &[&'a [u8]],
+        target_raw_bytes: usize,
+        config: &CodecConfig,
+        scratch: Option<&mut SymScratchSlot>,
+    ) -> (Arc<Self>, SymEncoder) {
+        Self::train_impl(rows, extra, target_raw_bytes, config, false, scratch)
+    }
+
+    fn train_impl<'a, R: RowSource<'a>>(
+        rows: &R,
+        extra: &[&'a [u8]],
         target_raw_bytes: usize,
         config: &CodecConfig,
         universal_u12: bool,
         scratch: Option<&mut SymScratchSlot>,
     ) -> (Arc<Self>, SymEncoder) {
-        let (scanned_raw, present) = scan_present_bytes(rows);
+        let (scanned_raw, present) = scan_present_bytes(rows, extra);
         if scanned_raw == 0 {
             return (Arc::new(Self::empty()), SymEncoder::empty());
         }
         let total_raw = target_raw_bytes.max(scanned_raw);
         let distinct_bytes: usize = present.iter().map(|m| m.count_ones() as usize).sum();
         let rounds = usize::from(config.train_rounds.max(1));
-        let (samples, sample_bytes) = collect_training_sample(rows, scanned_raw, rounds);
+        let (samples, sample_bytes) = collect_training_sample(rows, extra, scanned_raw, rounds);
         let scale = (total_raw as f64) / (sample_bytes.max(1) as f64);
 
         const MAX_PHRASE_LEN: usize = 16;
@@ -374,29 +392,41 @@ impl SymDict {
     }
 }
 
-/// Single fused pass computing total raw bytes and a 256-bit byte-presence bitmap
-/// (guaranteeing zero escapes for every byte occurring in the block).
-fn scan_present_bytes(rows: &[&[u8]]) -> (usize, [u64; 4]) {
-    let mut total_raw = 0usize;
-    let mut present = [0u64; 4];
-    for &r in rows {
-        total_raw += r.len();
-        let (chunks, rem) = r.as_chunks::<8>();
-        for ch in chunks {
-            for &b in ch {
-                present[usize::from(b >> 6)] |= 1u64 << (b & 63);
-            }
-        }
-        for &b in rem {
+#[inline(always)]
+fn accumulate_present(r: &[u8], total_raw: &mut usize, present: &mut [u64; 4]) {
+    *total_raw += r.len();
+    let (chunks, rem) = r.as_chunks::<8>();
+    for ch in chunks {
+        for &b in ch {
             present[usize::from(b >> 6)] |= 1u64 << (b & 63);
         }
+    }
+    for &b in rem {
+        present[usize::from(b >> 6)] |= 1u64 << (b & 63);
+    }
+}
+
+/// Single fused pass computing total raw bytes and a 256-bit byte-presence bitmap
+/// (guaranteeing zero escapes for every byte occurring in the block).
+fn scan_present_bytes<'a, R: RowSource<'a>>(rows: &R, extra: &[&'a [u8]]) -> (usize, [u64; 4]) {
+    let mut total_raw = 0usize;
+    let mut present = [0u64; 4];
+    for i in 0..rows.len() {
+        if !rows.is_valid(i) {
+            continue;
+        }
+        accumulate_present(rows.row(i), &mut total_raw, &mut present);
+    }
+    for &r in extra {
+        accumulate_present(r, &mut total_raw, &mut present);
     }
     (total_raw, present)
 }
 
 /// Collect a coprime-strided training sample (never aliases periodic multi-format columns).
-fn collect_training_sample<'a>(
-    rows: &[&'a [u8]],
+fn collect_training_sample<'a, R: RowSource<'a>>(
+    rows: &R,
+    extra: &[&'a [u8]],
     total_raw: usize,
     rounds: usize,
 ) -> (Vec<&'a [u8]>, usize) {
@@ -413,28 +443,60 @@ fn collect_training_sample<'a>(
         }
         _ => 48 * 1024,
     };
+    let total_items = rows.len() + extra.len();
     let stride = coprime_stride((total_raw / sample_budget).max(1));
-    let mut samples: Vec<&'a [u8]> = Vec::with_capacity((rows.len() / stride).min(MAX_SYMS) + 16);
+    let mut samples: Vec<&'a [u8]> = Vec::with_capacity((total_items / stride).min(MAX_SYMS) + 16);
     let mut sample_bytes = 0usize;
     let mut idx = 0usize;
     while idx < rows.len() {
-        let r = rows[idx];
-        if !r.is_empty() {
-            samples.push(r);
-            sample_bytes += r.len();
-            if sample_bytes >= sample_budget + 4096 {
-                break;
+        if rows.is_valid(idx) {
+            let r = rows.row(idx);
+            if !r.is_empty() {
+                samples.push(r);
+                sample_bytes += r.len();
+                if sample_bytes >= sample_budget + 4096 {
+                    break;
+                }
             }
         }
         idx += stride;
     }
+    if sample_bytes < sample_budget + 4096 && !extra.is_empty() {
+        let mut eidx = 0usize;
+        while eidx < extra.len() {
+            let r = extra[eidx];
+            if !r.is_empty() {
+                samples.push(r);
+                sample_bytes += r.len();
+                if sample_bytes >= sample_budget + 4096 {
+                    break;
+                }
+            }
+            eidx += stride;
+        }
+    }
     if samples.is_empty() {
-        for &r in rows {
+        for i in 0..rows.len() {
+            if !rows.is_valid(i) {
+                continue;
+            }
+            let r = rows.row(i);
             if !r.is_empty() {
                 samples.push(r);
                 sample_bytes += r.len();
                 if samples.len() >= 256 || sample_bytes >= sample_budget {
                     break;
+                }
+            }
+        }
+        if samples.is_empty() {
+            for &r in extra {
+                if !r.is_empty() {
+                    samples.push(r);
+                    sample_bytes += r.len();
+                    if samples.len() >= 256 || sample_bytes >= sample_budget {
+                        break;
+                    }
                 }
             }
         }

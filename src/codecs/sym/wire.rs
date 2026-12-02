@@ -6,7 +6,7 @@ use std::sync::{Arc, OnceLock};
 use super::decode::{read_u12_token, unpack_u12_pair};
 use super::{MAX_PHRASE_LEN, MAX_SYMS, SeedDictionary, SymDict, SymWidth};
 use crate::errors::CodecError;
-use crate::util::bytes::siphash24_64;
+use crate::util::bytes::siphash24_128;
 use crate::util::wire::{CountingSink, WireReader, WireSink};
 
 const SEED_MAGIC: &[u8; 4] = b"FSD1";
@@ -88,12 +88,12 @@ impl SymDict {
         sink.0
     }
 
-    /// Deterministic 64-bit SipHash-2-4 fingerprint over the canonical wire representation.
+    /// Deterministic 128-bit SipHash-2-4 fingerprint over the canonical wire representation.
     #[must_use]
-    pub(crate) fn fingerprint(&self) -> u64 {
+    pub(crate) fn fingerprint(&self) -> u128 {
         let mut buf = Vec::with_capacity(self.wire_bytes());
         self.write_wire(&mut buf);
-        siphash24_64(&buf)
+        siphash24_128(&buf)
     }
 
     /// Serialize dictionary into `out`.

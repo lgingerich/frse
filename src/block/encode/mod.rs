@@ -22,6 +22,7 @@ use crate::codecs::radix::{
 use crate::codecs::sym::{SeedDictionary, SymDict, SymEncoder, SymScratchSlot};
 use crate::config::CodecConfig;
 use crate::util::bytes::lcp_len;
+use crate::util::input::RowSource;
 use crate::util::wire::compact_u32_lens_wire_bytes;
 
 /// Selected symbol dictionary & encoder (either a borrowed external [`SeedDictionary`] or a
@@ -57,7 +58,7 @@ impl<'s> SymChoice<'s> {
     }
 
     #[inline]
-    pub(super) fn seed_fingerprint(&self) -> Option<u64> {
+    pub(super) fn seed_fingerprint(&self) -> Option<u128> {
         match self {
             Self::Seed(s) => Some(s.fingerprint()),
             Self::Trained(_, _) => None,
@@ -67,7 +68,7 @@ impl<'s> SymChoice<'s> {
     #[inline]
     pub(super) fn wire_overhead(&self) -> usize {
         match self {
-            Self::Seed(_) => 8,
+            Self::Seed(_) => 16,
             Self::Trained(d, _) => d.wire_bytes(),
         }
     }
@@ -81,27 +82,153 @@ impl<'s> SymChoice<'s> {
     }
 }
 
+/// Zero-allocation `RowSource` view of `Stride8Prefix` residuals (`&rows.row(i)[prefix_lens[i]..]`).
+struct Stride8Residuals<'b, R> {
+    rows: &'b R,
+    prefix_lens: &'b [u16],
+}
+
+impl<'a, 'b, R: RowSource<'a>> RowSource<'b> for Stride8Residuals<'b, R>
+where
+    'a: 'b,
+{
+    #[inline(always)]
+    fn len(&self) -> usize {
+        self.rows.len()
+    }
+    #[inline(always)]
+    fn is_valid(&self, idx: usize) -> bool {
+        self.rows.is_valid(idx)
+    }
+    #[inline(always)]
+    fn has_nulls(&self) -> bool {
+        self.rows.has_nulls()
+    }
+    #[inline(always)]
+    fn null_count(&self) -> usize {
+        self.rows.null_count()
+    }
+    #[inline(always)]
+    fn row(&self, idx: usize) -> &'b [u8] {
+        if !self.rows.is_valid(idx) {
+            return &[];
+        }
+        let r = self.rows.row(idx);
+        &r[usize::from(self.prefix_lens[idx])..]
+    }
+}
+
+/// Zero-allocation `RowSource` view of `PrefixDict` residuals.
+struct PrefixDictResiduals<'b, R> {
+    rows: &'b R,
+    row_anchors: &'b [u8],
+    anchor_offsets: &'b [u32],
+}
+
+impl<'a, 'b, R: RowSource<'a>> RowSource<'b> for PrefixDictResiduals<'b, R>
+where
+    'a: 'b,
+{
+    #[inline(always)]
+    fn len(&self) -> usize {
+        self.rows.len()
+    }
+    #[inline(always)]
+    fn is_valid(&self, idx: usize) -> bool {
+        self.rows.is_valid(idx)
+    }
+    #[inline(always)]
+    fn has_nulls(&self) -> bool {
+        self.rows.has_nulls()
+    }
+    #[inline(always)]
+    fn null_count(&self) -> usize {
+        self.rows.null_count()
+    }
+    #[inline(always)]
+    fn row(&self, idx: usize) -> &'b [u8] {
+        if !self.rows.is_valid(idx) {
+            return &[];
+        }
+        let id = usize::from(self.row_anchors[idx]);
+        let plen = (self.anchor_offsets[id + 1] - self.anchor_offsets[id]) as usize;
+        &self.rows.row(idx)[plen..]
+    }
+}
+
+/// Ownership helper to extract canonical validity bytes out of a validated `RowSource`.
+pub(super) trait OwnedRowSource<'a>: RowSource<'a> + Sized {
+    fn into_validity(self) -> (Option<Vec<u8>>, usize);
+}
+
+impl<'a> OwnedRowSource<'a> for crate::util::input::SliceRows<'a> {
+    #[inline]
+    fn into_validity(self) -> (Option<Vec<u8>>, usize) {
+        self.take_validity()
+    }
+}
+
+impl<'a, O: crate::util::input::ColumnOffset> OwnedRowSource<'a>
+    for crate::util::input::FlatRows<'a, O>
+{
+    #[inline]
+    fn into_validity(self) -> (Option<Vec<u8>>, usize) {
+        self.take_validity()
+    }
+}
+
+type PrefixFramePayload = (
+    ResidualData,
+    Option<Vec<u8>>,
+    Option<Arc<SymDict>>,
+    Option<u128>,
+);
+
 impl FrseBlock {
-    pub(super) fn encode_internal(
-        rows: &[&[u8]],
+    pub(super) fn encode_source<'a, R: OwnedRowSource<'a>>(
+        rows: R,
         config: &CodecConfig,
         seed: Option<&SeedDictionary>,
         mut scratch: Option<&mut SymScratchSlot>,
     ) -> Self {
         let num_rows = rows.len();
-        assert!(
-            u32::try_from(num_rows).is_ok(),
-            "block row count exceeds u32::MAX"
-        );
         if num_rows == 0 {
-            return Self::empty_block();
+            return Self::empty_block(config.checksum);
         }
 
-        let sample = collect_anchor_sample(rows);
-        match select_anchor_mode(&sample, num_rows, config, seed, scratch.as_deref_mut()) {
+        // All-NULL block: store compactly as `WholeDict` (1 constant `""` anchor -> 4B per 64 rows)
+        // for `>= 16` rows, or `Direct + Empty` for tiny blocks.
+        if rows.null_count() == num_rows {
+            if num_rows >= 16 {
+                return Self::encode_whole_dict(rows, config, seed, scratch);
+            }
+            let (row_out_offsets, total_raw_bytes) = collect_row_offsets(&rows);
+            let (validity, null_count) = rows.into_validity();
+            return Self::finish_direct(
+                num_rows,
+                total_raw_bytes,
+                validity,
+                null_count,
+                config.checksum,
+                row_out_offsets,
+                ResidualData::Empty,
+                None,
+                None,
+            );
+        }
+
+        let sample = collect_anchor_sample(&rows);
+        match select_anchor_mode(
+            &sample,
+            num_rows,
+            rows.has_nulls(),
+            config,
+            seed,
+            scratch.as_deref_mut(),
+        ) {
             AnchorChoice::WholeDict => Self::encode_whole_dict(rows, config, seed, scratch),
             AnchorChoice::Stride8Prefix(trained_sym) => {
-                let (row_out_offsets, total_raw_bytes) = collect_row_offsets(rows);
+                let (row_out_offsets, total_raw_bytes) = collect_row_offsets(&rows);
                 Self::encode_stride8_prefix(
                     rows,
                     row_out_offsets,
@@ -116,7 +243,7 @@ impl FrseBlock {
                 prefixes,
                 trained_sym,
             } => {
-                let (row_out_offsets, total_raw_bytes) = collect_row_offsets(rows);
+                let (row_out_offsets, total_raw_bytes) = collect_row_offsets(&rows);
                 Self::encode_prefix_dict(
                     rows,
                     &prefixes,
@@ -129,7 +256,7 @@ impl FrseBlock {
                 )
             }
             AnchorChoice::Direct(trained_sym) => {
-                let (row_out_offsets, total_raw_bytes) = collect_row_offsets(rows);
+                let (row_out_offsets, total_raw_bytes) = collect_row_offsets(&rows);
                 Self::encode_direct(
                     rows,
                     &sample.radix,
@@ -144,10 +271,14 @@ impl FrseBlock {
         }
     }
 
-    fn empty_block() -> Self {
+    fn empty_block(has_checksum: bool) -> Self {
         let mut blk = Self {
             num_rows: 0,
             total_raw_bytes: 0,
+            validity: None,
+            null_count: 0,
+            has_checksum,
+            zone_map: OnceLock::new(),
             sym_dict: None,
             external_seed_fingerprint: None,
             data: BlockData::Framed {
@@ -161,8 +292,8 @@ impl FrseBlock {
         blk
     }
 
-    fn encode_whole_dict(
-        rows: &[&[u8]],
+    fn encode_whole_dict<'a, R: OwnedRowSource<'a>>(
+        rows: R,
         config: &CodecConfig,
         seed: Option<&SeedDictionary>,
         scratch: Option<&mut SymScratchSlot>,
@@ -175,15 +306,30 @@ impl FrseBlock {
         let mut ids = Vec::with_capacity(num_rows);
         let mut total_raw = 0u32;
         let mut max_anc_len = 0usize;
+        let mut empty_id: Option<u32> = None;
 
-        for &row in rows {
-            let Ok(rlen) = u32::try_from(row.len()) else {
-                panic!("row byte length exceeds u32::MAX");
-            };
-            let Some(next) = total_raw.checked_add(rlen) else {
-                panic!("block uncompressed size exceeds u32::MAX");
-            };
-            total_raw = next;
+        for i in 0..num_rows {
+            if !rows.is_valid(i) {
+                let id = match empty_id {
+                    Some(eid) => eid,
+                    None => {
+                        let eid = if let Some(&ex) = map.get(&b""[..]) {
+                            ex
+                        } else {
+                            let nid = (anchor_offsets.len() - 1) as u32;
+                            anchor_offsets.push(anchor_data.len() as u32);
+                            map.insert(&b""[..], nid);
+                            nid
+                        };
+                        empty_id = Some(eid);
+                        eid
+                    }
+                };
+                ids.push(id);
+                continue;
+            }
+            let row = rows.row(i);
+            total_raw += row.len() as u32;
             let id = if let Some(&ex) = map.get(row) {
                 ex
             } else {
@@ -192,6 +338,9 @@ impl FrseBlock {
                 anchor_offsets.push(anchor_data.len() as u32);
                 max_anc_len = max_anc_len.max(row.len());
                 map.insert(row, nid);
+                if row.is_empty() {
+                    empty_id = Some(nid);
+                }
                 nid
             };
             ids.push(id);
@@ -200,8 +349,6 @@ impl FrseBlock {
         let distinct = anchor_offsets.len() - 1;
         let mini = MiniBlockIds::encode(&ids, distinct);
 
-        // Compute group_out_offsets (`n_groups + 1`) so decode_all runs in 4-quarter ILP without
-        // storing per-row `row_out_offsets`.
         let n_groups = mini.group_count();
         let mut group_out_offsets = Vec::with_capacity(n_groups + 1);
         group_out_offsets.push(0u32);
@@ -227,8 +374,6 @@ impl FrseBlock {
             .map(|i| &anchor_data[anchor_offsets[i] as usize..anchor_offsets[i + 1] as usize])
             .collect();
 
-        // Compress the anchor table on the wire as one contiguous slice (reusing external seed
-        // when provided and worthwhile, otherwise training a per-block dictionary).
         let (wire_compressed, final_dict, final_seed_fp) =
             compress_anchors_standalone(&anchor_data, &anchor_slices, config, seed, scratch);
 
@@ -242,9 +387,14 @@ impl FrseBlock {
             max_len: max_anc_len,
         };
 
+        let (validity, null_count) = rows.into_validity();
         let mut blk = Self {
             num_rows,
             total_raw_bytes: total_raw as usize,
+            validity,
+            null_count,
+            has_checksum: config.checksum,
+            zone_map: OnceLock::new(),
             sym_dict: final_dict,
             external_seed_fingerprint: final_seed_fp,
             data: BlockData::WholeDict {
@@ -259,8 +409,8 @@ impl FrseBlock {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn encode_stride8_prefix(
-        rows: &[&[u8]],
+    fn encode_stride8_prefix<'a, R: OwnedRowSource<'a>>(
+        rows: R,
         row_out_offsets: Vec<u32>,
         total_raw_bytes: usize,
         config: &CodecConfig,
@@ -274,45 +424,86 @@ impl FrseBlock {
         let mut anchor_offsets = Vec::with_capacity(n_anchors + 1);
         anchor_offsets.push(0u32);
         let mut prefix_lens = Vec::with_capacity(num_rows);
-        let mut residuals: Vec<&[u8]> = Vec::with_capacity(num_rows);
         let mut max_anc_len = 0usize;
+        let mut total_res_bytes = 0usize;
 
         for g in 0..n_anchors {
             let base = g * 8;
-            let anchor = rows[base];
+            let end = (base + 8).min(num_rows);
+            let mut anchor: &[u8] = &[];
+            for i in base..end {
+                if rows.is_valid(i) {
+                    anchor = rows.row(i);
+                    break;
+                }
+            }
             anchor_data.extend_from_slice(anchor);
             anchor_offsets.push(anchor_data.len() as u32);
             max_anc_len = max_anc_len.max(anchor.len());
-            let alen = anchor.len().min(usize::from(u16::MAX));
-            prefix_lens.push(alen as u16);
-            residuals.push(&anchor[alen..]);
 
-            let end = (base + 8).min(num_rows);
-            for &r in &rows[base + 1..end] {
+            for i in base..end {
+                if !rows.is_valid(i) {
+                    prefix_lens.push(0u16);
+                    continue;
+                }
+                let r = rows.row(i);
                 let p = lcp_len(anchor, r).min(usize::from(u16::MAX));
                 prefix_lens.push(p as u16);
-                residuals.push(&r[p..]);
+                total_res_bytes += r.len() - p;
             }
         }
 
-        Self::finish_prefix_frame(
-            anchor_data,
-            anchor_offsets,
-            max_anc_len,
-            PrefixIndex::Stride8 { prefix_lens },
-            &residuals,
-            row_out_offsets,
+        let res_view = Stride8Residuals {
+            rows: &rows,
+            prefix_lens: &prefix_lens,
+        };
+        let (residual_data, wire_compressed, final_dict, final_seed_fp) =
+            encode_prefix_frame_payload(
+                &anchor_data,
+                &anchor_offsets,
+                &res_view,
+                total_res_bytes,
+                config,
+                seed,
+                trained_sym,
+                scratch,
+            );
+
+        anchor_data.resize(anchor_data.len() + 64, 0);
+        let prefix = PrefixFrame {
+            anchors: AnchorTable {
+                data: anchor_data,
+                offsets: anchor_offsets,
+                hashes: OnceLock::new(),
+                wire_compressed,
+                max_len: max_anc_len,
+            },
+            index: PrefixIndex::Stride8 { prefix_lens },
+        };
+        let (validity, null_count) = rows.into_validity();
+        let mut blk = Self {
+            num_rows,
             total_raw_bytes,
-            config,
-            seed,
-            trained_sym,
-            scratch,
-        )
+            validity,
+            null_count,
+            has_checksum: config.checksum,
+            zone_map: OnceLock::new(),
+            sym_dict: final_dict,
+            external_seed_fingerprint: final_seed_fp,
+            data: BlockData::Framed {
+                prefix: Some(prefix),
+                row_out_offsets,
+                residuals: residual_data,
+            },
+            wire_bytes: 0,
+        };
+        blk.wire_bytes = blk.compute_wire_bytes();
+        blk
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn encode_prefix_dict(
-        rows: &[&[u8]],
+    fn encode_prefix_dict<'a, R: OwnedRowSource<'a>>(
+        rows: R,
         sorted_prefixes: &[&[u8]],
         row_out_offsets: Vec<u32>,
         total_raw_bytes: usize,
@@ -347,8 +538,13 @@ impl FrseBlock {
         }
 
         let mut row_anchors = Vec::with_capacity(num_rows);
-        let mut residuals: Vec<&[u8]> = Vec::with_capacity(num_rows);
-        for &r in rows {
+        let mut total_res_bytes = 0usize;
+        for i in 0..num_rows {
+            if !rows.is_valid(i) {
+                row_anchors.push(0u8);
+                continue;
+            }
+            let r = rows.row(i);
             let mut matched: Option<(usize, &[u8])> = None;
             if let Some(&b0) = r.first() {
                 let (s, e) = buckets[usize::from(b0)];
@@ -370,140 +566,31 @@ impl FrseBlock {
             }
             if let Some((p_idx, p)) = matched {
                 row_anchors.push((p_idx + 1) as u8);
-                residuals.push(&r[p.len()..]);
+                total_res_bytes += r.len() - p.len();
             } else {
                 row_anchors.push(0u8);
-                residuals.push(r);
+                total_res_bytes += r.len();
             }
         }
 
-        Self::finish_prefix_frame(
-            anchor_data,
-            anchor_offsets,
-            max_anc_len,
-            PrefixIndex::Dict { row_anchors },
-            &residuals,
-            row_out_offsets,
-            total_raw_bytes,
-            config,
-            seed,
-            trained_sym,
-            scratch,
-        )
-    }
-
-    /// Shared uniform residual coding + MDL-gated anchor-compression pipeline for both
-    /// `Stride8Prefix` and `PrefixDict`.
-    ///
-    /// Evaluates `Empty`, `Radix4`, and high-entropy `Radix64` residuals *before* training a
-    /// `SymDict`, and gates anchor compression on exact total wire savings
-    /// (`dict_cost + comp_anchors.len() < anchor_data.len()`) after residual selection.
-    #[allow(clippy::too_many_arguments)]
-    fn finish_prefix_frame(
-        mut anchor_data: Vec<u8>,
-        anchor_offsets: Vec<u32>,
-        max_anc_len: usize,
-        index: PrefixIndex,
-        residuals: &[&[u8]],
-        row_out_offsets: Vec<u32>,
-        total_raw_bytes: usize,
-        config: &CodecConfig,
-        seed: Option<&SeedDictionary>,
-        trained_sym: Option<TrainedSym>,
-        mut scratch: Option<&mut SymScratchSlot>,
-    ) -> Self {
-        let num_rows = row_out_offsets.len() - 1;
-        let n_anchors = anchor_offsets.len() - 1;
-        let anchor_slices: Vec<&[u8]> = (0..n_anchors)
-            .map(|i| &anchor_data[anchor_offsets[i] as usize..anchor_offsets[i + 1] as usize])
-            .collect();
-
-        let total_res_bytes: usize = residuals.iter().map(|r| r.len()).sum();
-        let res_sample = if total_res_bytes > 0 {
-            Some(RadixSample::from_rows(residuals))
-        } else {
-            None
+        let res_view = PrefixDictResiduals {
+            rows: &rows,
+            row_anchors: &row_anchors,
+            anchor_offsets: &anchor_offsets,
         };
-
-        let mut fast_residual: Option<ResidualData> = None;
-        let mut deferred_r64: Option<Radix64Candidate> = None;
-        if total_res_bytes == 0 {
-            fast_residual = Some(ResidualData::Empty);
-        } else if let Some(ref sample) = res_sample {
-            if let Some(r4) = try_encode_radix4(residuals, sample, total_res_bytes) {
-                fast_residual = Some(r4);
-            } else if let Some(cand) = discover_radix64_sample(sample) {
-                if cand.high_entropy {
-                    if let Some(r64) = try_encode_radix64(residuals, total_res_bytes, cand) {
-                        fast_residual = Some(r64);
-                    }
-                } else {
-                    deferred_r64 = Some(cand);
-                }
-            }
-        }
-
-        let (residual_data, wire_compressed, final_dict, final_seed_fp) = if let Some(res_data) =
-            fast_residual
-        {
-            // Non-Sym residual already won: only compress anchors when they amortize their
-            // own dictionary (or external seed fingerprint) cost.
-            let (wire_comp, dict, seed_fp) =
-                compress_anchors_standalone(&anchor_data, &anchor_slices, config, seed, scratch);
-            (res_data, wire_comp, dict, seed_fp)
-        } else {
-            let choice = match trained_sym {
-                Some((d, e)) => SymChoice::Trained(d, e),
-                None => select_sym_dict(
-                    residuals,
-                    &anchor_slices,
-                    config,
-                    seed,
-                    scratch.as_deref_mut(),
-                ),
-            };
-
-            let residual_data = encode_sym_or_radix64_or_raw(
-                residuals,
+        let (residual_data, wire_compressed, final_dict, final_seed_fp) =
+            encode_prefix_frame_payload(
+                &anchor_data,
+                &anchor_offsets,
+                &res_view,
                 total_res_bytes,
-                Some(&choice),
-                deferred_r64,
-                choice.wire_overhead(),
-                false,
+                config,
+                seed,
+                trained_sym,
                 scratch,
             );
 
-            // Gate anchor compression on exact marginal wire cost: 0 if residuals already pay
-            // for the dictionary/seed, otherwise the full dictionary/seed overhead.
-            let res_uses_sym = matches!(residual_data, ResidualData::Sym { .. });
-            let anchor_dict_cost = if res_uses_sym {
-                0
-            } else {
-                choice.wire_overhead()
-            };
-            let wire_compressed = if choice.dict().n_syms > 0
-                && !anchor_data.is_empty()
-                && choice.encoder().covers_all_bytes(&anchor_data)
-            {
-                let mut comp = Vec::with_capacity(anchor_data.len());
-                choice.encoder().encode(&anchor_data, &mut comp);
-                (anchor_dict_cost + comp.len() < anchor_data.len()).then_some(comp)
-            } else {
-                None
-            };
-
-            let uses_sym = wire_compressed.is_some() || res_uses_sym;
-            let final_dict = uses_sym.then(|| choice.dict_arc());
-            let final_seed_fp = if uses_sym {
-                choice.seed_fingerprint()
-            } else {
-                None
-            };
-            (residual_data, wire_compressed, final_dict, final_seed_fp)
-        };
-
         anchor_data.resize(anchor_data.len() + 64, 0);
-
         let prefix = PrefixFrame {
             anchors: AnchorTable {
                 data: anchor_data,
@@ -512,12 +599,16 @@ impl FrseBlock {
                 wire_compressed,
                 max_len: max_anc_len,
             },
-            index,
+            index: PrefixIndex::Dict { row_anchors },
         };
-
+        let (validity, null_count) = rows.into_validity();
         let mut blk = Self {
             num_rows,
             total_raw_bytes,
+            validity,
+            null_count,
+            has_checksum: config.checksum,
+            zone_map: OnceLock::new(),
             sym_dict: final_dict,
             external_seed_fingerprint: final_seed_fp,
             data: BlockData::Framed {
@@ -532,8 +623,8 @@ impl FrseBlock {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn encode_direct(
-        rows: &[&[u8]],
+    fn encode_direct<'a, R: OwnedRowSource<'a>>(
+        rows: R,
         sample: &RadixSample<'_>,
         row_out_offsets: Vec<u32>,
         total_raw_bytes: usize,
@@ -542,10 +633,15 @@ impl FrseBlock {
         trained_sym: Option<TrainedSym>,
         mut scratch: Option<&mut SymScratchSlot>,
     ) -> Self {
+        let num_rows = rows.len();
         if total_raw_bytes == 0 {
+            let (validity, null_count) = rows.into_validity();
             return Self::finish_direct(
-                rows.len(),
+                num_rows,
                 0,
+                validity,
+                null_count,
+                config.checksum,
                 row_out_offsets,
                 ResidualData::Empty,
                 None,
@@ -553,15 +649,15 @@ impl FrseBlock {
             );
         }
 
-        // Fast algebraic radix check using already-collected fused sample telemetry (zero
-        // redundant sampling and zero full-block scans for prose/JSON/UTF-8):
-        // 1. 4-bit (`SkeletonNibble16` / `Nibble16`, with PFOR sparse exceptions): UUIDs, hex, DNA.
-        // 2. High-entropy 6-bit (`Radix64`): Base64, Base62, ULID, JWT tokens (skips `Sym`).
         let mut deferred_r64: Option<Radix64Candidate> = None;
-        if let Some(radix_res) = try_encode_radix4(rows, sample, total_raw_bytes) {
+        if let Some(radix_res) = try_encode_radix4(&rows, sample, total_raw_bytes) {
+            let (validity, null_count) = rows.into_validity();
             return Self::finish_direct(
-                rows.len(),
+                num_rows,
                 total_raw_bytes,
+                validity,
+                null_count,
+                config.checksum,
                 row_out_offsets,
                 radix_res,
                 None,
@@ -570,10 +666,14 @@ impl FrseBlock {
         }
         if let Some(cand) = discover_radix64_sample(sample) {
             if cand.high_entropy {
-                if let Some(r64_res) = try_encode_radix64(rows, total_raw_bytes, cand) {
+                if let Some(r64_res) = try_encode_radix64(&rows, total_raw_bytes, cand) {
+                    let (validity, null_count) = rows.into_validity();
                     return Self::finish_direct(
-                        rows.len(),
+                        num_rows,
                         total_raw_bytes,
+                        validity,
+                        null_count,
+                        config.checksum,
                         row_out_offsets,
                         r64_res,
                         None,
@@ -581,18 +681,16 @@ impl FrseBlock {
                     );
                 }
             } else {
-                // Defer full-block Radix64 check until after `Sym` (only runs if `Sym` fails
-                // to beat 1.33x).
                 deferred_r64 = Some(cand);
             }
         }
 
         let choice = match trained_sym {
             Some((d, e)) => SymChoice::Trained(d, e),
-            None => select_sym_dict(rows, &[], config, seed, scratch.as_deref_mut()),
+            None => select_sym_dict(&rows, &[], config, seed, scratch.as_deref_mut()),
         };
         let residual_data = encode_sym_or_radix64_or_raw(
-            rows,
+            &rows,
             total_raw_bytes,
             Some(&choice),
             deferred_r64,
@@ -601,32 +699,46 @@ impl FrseBlock {
             scratch,
         );
         let uses_sym = matches!(residual_data, ResidualData::Sym { .. });
+        let sym_dict = uses_sym.then(|| choice.dict_arc());
+        let seed_fp = if uses_sym {
+            choice.seed_fingerprint()
+        } else {
+            None
+        };
+        let (validity, null_count) = rows.into_validity();
 
         Self::finish_direct(
-            rows.len(),
+            num_rows,
             total_raw_bytes,
+            validity,
+            null_count,
+            config.checksum,
             row_out_offsets,
             residual_data,
-            uses_sym.then(|| choice.dict_arc()),
-            if uses_sym {
-                choice.seed_fingerprint()
-            } else {
-                None
-            },
+            sym_dict,
+            seed_fp,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn finish_direct(
         num_rows: usize,
         total_raw_bytes: usize,
+        validity: Option<Vec<u8>>,
+        null_count: usize,
+        has_checksum: bool,
         row_out_offsets: Vec<u32>,
         residuals: ResidualData,
         sym_dict: Option<Arc<SymDict>>,
-        external_seed_fingerprint: Option<u64>,
+        external_seed_fingerprint: Option<u128>,
     ) -> Self {
         let mut blk = Self {
             num_rows,
             total_raw_bytes,
+            validity,
+            null_count,
+            has_checksum,
+            zone_map: OnceLock::new(),
             sym_dict,
             external_seed_fingerprint,
             data: BlockData::Framed {
@@ -641,6 +753,102 @@ impl FrseBlock {
     }
 }
 
+/// Shared uniform residual coding + MDL-gated anchor-compression pipeline for both
+/// `Stride8Prefix` and `PrefixDict`.
+#[allow(clippy::too_many_arguments)]
+fn encode_prefix_frame_payload<'a, R: RowSource<'a>>(
+    anchor_data: &'a [u8],
+    anchor_offsets: &[u32],
+    residuals: &R,
+    total_res_bytes: usize,
+    config: &CodecConfig,
+    seed: Option<&SeedDictionary>,
+    trained_sym: Option<TrainedSym>,
+    mut scratch: Option<&mut SymScratchSlot>,
+) -> PrefixFramePayload {
+    let n_anchors = anchor_offsets.len() - 1;
+    let anchor_slices: Vec<&[u8]> = (0..n_anchors)
+        .map(|i| &anchor_data[anchor_offsets[i] as usize..anchor_offsets[i + 1] as usize])
+        .collect();
+
+    let res_sample = if total_res_bytes > 0 {
+        Some(RadixSample::from_source(residuals))
+    } else {
+        None
+    };
+
+    let mut fast_residual: Option<ResidualData> = None;
+    let mut deferred_r64: Option<Radix64Candidate> = None;
+    if total_res_bytes == 0 {
+        fast_residual = Some(ResidualData::Empty);
+    } else if let Some(ref sample) = res_sample {
+        if let Some(r4) = try_encode_radix4(residuals, sample, total_res_bytes) {
+            fast_residual = Some(r4);
+        } else if let Some(cand) = discover_radix64_sample(sample) {
+            if cand.high_entropy {
+                if let Some(r64) = try_encode_radix64(residuals, total_res_bytes, cand) {
+                    fast_residual = Some(r64);
+                }
+            } else {
+                deferred_r64 = Some(cand);
+            }
+        }
+    }
+
+    if let Some(res_data) = fast_residual {
+        let (wire_comp, dict, seed_fp) =
+            compress_anchors_standalone(anchor_data, &anchor_slices, config, seed, scratch);
+        return (res_data, wire_comp, dict, seed_fp);
+    }
+
+    let choice = match trained_sym {
+        Some((d, e)) => SymChoice::Trained(d, e),
+        None => select_sym_dict(
+            residuals,
+            &anchor_slices,
+            config,
+            seed,
+            scratch.as_deref_mut(),
+        ),
+    };
+
+    let residual_data = encode_sym_or_radix64_or_raw(
+        residuals,
+        total_res_bytes,
+        Some(&choice),
+        deferred_r64,
+        choice.wire_overhead(),
+        false,
+        scratch,
+    );
+
+    let res_uses_sym = matches!(residual_data, ResidualData::Sym { .. });
+    let anchor_dict_cost = if res_uses_sym {
+        0
+    } else {
+        choice.wire_overhead()
+    };
+    let wire_compressed = if choice.dict().n_syms > 0
+        && !anchor_data.is_empty()
+        && choice.encoder().covers_all_bytes(anchor_data)
+    {
+        let mut comp = Vec::with_capacity(anchor_data.len());
+        choice.encoder().encode(anchor_data, &mut comp);
+        (anchor_dict_cost + comp.len() < anchor_data.len()).then_some(comp)
+    } else {
+        None
+    };
+
+    let uses_sym = wire_compressed.is_some() || res_uses_sym;
+    let final_dict = uses_sym.then(|| choice.dict_arc());
+    let final_seed_fp = if uses_sym {
+        choice.seed_fingerprint()
+    } else {
+        None
+    };
+    (residual_data, wire_compressed, final_dict, final_seed_fp)
+}
+
 /// Compress standalone `anchor_data` (used by `WholeDict` and by `PrefixFrame` blocks whose
 /// residuals did not use `Sym`), reusing `seed` if it covers `anchor_data` or training a
 /// per-block dictionary only when `anchor_data` is large enough to amortize it.
@@ -650,7 +858,7 @@ fn compress_anchors_standalone(
     config: &CodecConfig,
     seed: Option<&SeedDictionary>,
     scratch: Option<&mut SymScratchSlot>,
-) -> (Option<Vec<u8>>, Option<Arc<SymDict>>, Option<u64>) {
+) -> (Option<Vec<u8>>, Option<Arc<SymDict>>, Option<u128>) {
     if anchor_data.is_empty() {
         return (None, None, None);
     }
@@ -659,19 +867,17 @@ fn compress_anchors_standalone(
         if s.dict.n_syms > 0 && enc.covers_all_bytes(anchor_data) {
             let mut comp = Vec::with_capacity(anchor_data.len());
             enc.encode(anchor_data, &mut comp);
-            return if 8 + comp.len() < anchor_data.len() {
+            return if 16 + comp.len() < anchor_data.len() {
                 (Some(comp), Some(Arc::clone(&s.dict)), Some(s.fingerprint()))
             } else {
                 (None, None, None)
             };
         }
     }
-    // Avoid paying dictionary training CPU on tiny anchor tables that cannot amortize an inline
-    // `SymDict` on the wire.
     if anchor_data.len() < 128 {
         return (None, None, None);
     }
-    let (dict, enc) = SymDict::train_scaled(anchor_slices, 0, config, scratch);
+    let (dict, enc) = SymDict::train_scaled(&anchor_slices, 0, config, scratch);
     if dict.n_syms > 0 {
         let mut comp = Vec::with_capacity(anchor_data.len());
         enc.encode(anchor_data, &mut comp);
@@ -682,26 +888,22 @@ fn compress_anchors_standalone(
     (None, None, None)
 }
 
-fn collect_row_offsets(rows: &[&[u8]]) -> (Vec<u32>, usize) {
+fn collect_row_offsets<'a, R: RowSource<'a>>(rows: &R) -> (Vec<u32>, usize) {
     let mut row_out_offsets = Vec::with_capacity(rows.len() + 1);
     row_out_offsets.push(0u32);
     let mut acc = 0u32;
-    for &r in rows {
-        let Ok(l) = u32::try_from(r.len()) else {
-            panic!("row byte length exceeds u32::MAX");
-        };
-        let Some(next_acc) = acc.checked_add(l) else {
-            panic!("block uncompressed size exceeds u32::MAX");
-        };
-        acc = next_acc;
+    for i in 0..rows.len() {
+        if rows.is_valid(i) {
+            acc += rows.row(i).len() as u32;
+        }
         row_out_offsets.push(acc);
     }
     (row_out_offsets, acc as usize)
 }
 
-fn select_sym_dict<'s>(
-    residuals: &[&[u8]],
-    extra: &[&[u8]],
+fn select_sym_dict<'a, 's, R: RowSource<'a>>(
+    residuals: &R,
+    extra: &[&'a [u8]],
     config: &CodecConfig,
     seed: Option<&'s SeedDictionary>,
     scratch: Option<&mut SymScratchSlot>,
@@ -709,9 +911,9 @@ fn select_sym_dict<'s>(
     select_sym_dict_scaled(residuals, extra, 0, config, seed, scratch)
 }
 
-pub(super) fn select_sym_dict_scaled<'s>(
-    residuals: &[&[u8]],
-    extra: &[&[u8]],
+pub(super) fn select_sym_dict_scaled<'a, 's, R: RowSource<'a>>(
+    residuals: &R,
+    extra: &[&'a [u8]],
     target_raw_bytes: usize,
     config: &CodecConfig,
     seed: Option<&'s SeedDictionary>,
@@ -719,8 +921,8 @@ pub(super) fn select_sym_dict_scaled<'s>(
 ) -> SymChoice<'s> {
     if let Some(s) = seed {
         let enc = s.encoder();
-        let all_ok = residuals.iter().all(|r| enc.covers_all_bytes(r))
-            && extra.iter().all(|r| enc.covers_all_bytes(r));
+        let all_ok =
+            enc.covers_all_source(residuals) && extra.iter().all(|r| enc.covers_all_bytes(r));
         if all_ok {
             return SymChoice::Seed(s);
         }
@@ -728,25 +930,23 @@ pub(super) fn select_sym_dict_scaled<'s>(
     let (d, e) = if extra.is_empty() {
         SymDict::train_scaled(residuals, target_raw_bytes, config, scratch)
     } else {
-        let mut combined = Vec::with_capacity(residuals.len() + extra.len());
-        combined.extend_from_slice(residuals);
-        combined.extend_from_slice(extra);
-        SymDict::train_scaled(&combined, target_raw_bytes, config, scratch)
+        SymDict::train_scaled_with_extra(residuals, extra, target_raw_bytes, config, scratch)
     };
     SymChoice::Trained(d, Box::new(e))
 }
 
 /// Try uniform `SkeletonNibble16` or `Nibble16` encoding with optional PFOR sparse exceptions.
-/// Returns `Some(ResidualData)` only when exceptions stay within budget (`<= 6.25%` rows and
-/// `<= 10%` raw bytes) and total wire bytes strictly beat `Raw`.
-pub(super) fn try_encode_radix4(
-    rows: &[&[u8]],
+/// Returns `Some(ResidualData)` only when exceptions stay within budget (`<= 6.25%` valid rows
+/// and `<= 10%` raw bytes) and total wire bytes strictly beat `Raw`.
+pub(super) fn try_encode_radix4<'a, R: RowSource<'a>>(
+    rows: &R,
     sample: &RadixSample<'_>,
     total_raw_bytes: usize,
 ) -> Option<ResidualData> {
     let cand = Radix4Candidate::discover(sample, rows)?;
     match cand {
         Radix4Candidate::SkeletonNibble16 { alpha, skeleton } => {
+            let valid_count = rows.len() - rows.null_count();
             let per_row = usize::from(skeleton.var_len).div_ceil(2);
             let meta_bytes = 16 + 9 + skeleton.const_mask.count_ones() as usize;
             let RadixEncoded {
@@ -756,13 +956,13 @@ pub(super) fn try_encode_radix4(
             } = encode_with_pfor_exceptions(
                 rows,
                 total_raw_bytes,
-                rows.len() * per_row,
+                valid_count * per_row,
                 meta_bytes,
                 total_raw_bytes,
                 |r| skeleton.matches_row(r, &alpha),
                 |r, out| skeleton.encode(r, &alpha, out),
             )?;
-            let offsets_opt = exceptions.is_some().then_some(offsets);
+            let offsets_opt = (exceptions.is_some() || rows.has_nulls()).then_some(offsets);
             Some(ResidualData::SkeletonNibble16 {
                 alpha,
                 skeleton,
@@ -772,7 +972,12 @@ pub(super) fn try_encode_radix4(
             })
         }
         Radix4Candidate::Nibble16 { alpha } => {
-            let nonempty = rows.iter().filter(|r| !r.is_empty()).count();
+            let mut nonempty = 0usize;
+            for i in 0..rows.len() {
+                if rows.is_valid(i) && !rows.row(i).is_empty() {
+                    nonempty += 1;
+                }
+            }
             if nonempty == 0 || total_raw_bytes < nonempty * 6 {
                 return None;
             }
@@ -801,23 +1006,26 @@ pub(super) fn try_encode_radix4(
 
 /// Encode `rows` as uniform `Radix64` (with optional PFOR sparse exceptions) when total wire
 /// bytes (`payload + 64B alpha + exceptions`) strictly beat `ceiling_bytes`.
-pub(super) fn try_encode_radix64(
-    rows: &[&[u8]],
+pub(super) fn try_encode_radix64<'a, R: RowSource<'a>>(
+    rows: &R,
     ceiling_bytes: usize,
     cand: Radix64Candidate,
 ) -> Option<ResidualData> {
-    // Fast lower-bound wire check before touching any bytes of `rows`.
-    let est_payload: u64 = rows
-        .iter()
-        .map(|r| ((r.len() as u64) * 6).div_ceil(8))
-        .sum();
+    let mut est_payload = 0u64;
+    let mut total_raw_bytes = 0usize;
+    for i in 0..rows.len() {
+        if rows.is_valid(i) {
+            let l = rows.row(i).len();
+            total_raw_bytes += l;
+            est_payload += ((l as u64) * 6).div_ceil(8);
+        }
+    }
     if est_payload.saturating_add(64) >= ceiling_bytes as u64 {
         return None;
     }
     let est_payload = est_payload as usize;
 
     let alpha = refine_radix64_alpha(cand, rows);
-    let total_raw_bytes: usize = rows.iter().map(|r| r.len()).sum();
     let RadixEncoded {
         offsets,
         payload,
@@ -840,8 +1048,8 @@ pub(super) fn try_encode_radix64(
 }
 
 /// MDL residual selector across `Sym`, deferred `Radix64`, and `Raw`.
-fn encode_sym_or_radix64_or_raw(
-    residuals: &[&[u8]],
+fn encode_sym_or_radix64_or_raw<'a, R: RowSource<'a>>(
+    residuals: &R,
     total_res_bytes: usize,
     sym: Option<&SymChoice<'_>>,
     r64_cand: Option<Radix64Candidate>,
@@ -888,15 +1096,19 @@ fn encode_sym_or_radix64_or_raw(
 
     let mut payload = Vec::with_capacity(total_res_bytes + 32);
     let offsets = if is_direct {
-        for &res in residuals {
-            payload.extend_from_slice(res);
+        for i in 0..residuals.len() {
+            if residuals.is_valid(i) {
+                payload.extend_from_slice(residuals.row(i));
+            }
         }
         None
     } else {
         let mut offs = Vec::with_capacity(residuals.len() + 1);
-        for &res in residuals {
+        for i in 0..residuals.len() {
             offs.push(payload.len() as u32);
-            payload.extend_from_slice(res);
+            if residuals.is_valid(i) {
+                payload.extend_from_slice(residuals.row(i));
+            }
         }
         offs.push(payload.len() as u32);
         Some(offs)

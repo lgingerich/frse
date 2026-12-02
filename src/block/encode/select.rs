@@ -10,6 +10,7 @@ use crate::codecs::radix::{RadixExceptions, RadixSample, discover_radix64_sample
 use crate::codecs::sym::{SeedDictionary, SymDict, SymEncoder, SymScratchSlot};
 use crate::config::CodecConfig;
 use crate::util::bytes::{lcp_len, mask_popcount};
+use crate::util::input::RowSource;
 use crate::util::wire::{compact_u32_lens_wire_bytes_for, compact_width};
 
 /// Owned `(SymDict, SymEncoder)` trained during full-block MDL probing that can be reused
@@ -31,11 +32,13 @@ pub(super) enum AnchorChoice<'a> {
 /// anchor-frame MDL selection and `Direct` radix discovery in a single pass.
 pub(super) struct AnchorSample<'a> {
     pub(super) radix: RadixSample<'a>,
+    /// Number of sampled rows (including NULL slots) so chunk scaling matches `num_rows`.
+    sampled_slots: usize,
     sampled_bytes: usize,
     max_row_len: usize,
     n_chunks: usize,
     constant_chunks: usize,
-    /// Distinct sample rows in deterministic first-seen order (never iterated from `HashMap`).
+    /// Distinct non-null sample rows in deterministic first-seen order (never iterated from `HashMap`).
     uniq_rows: Vec<&'a [u8]>,
     unique_bytes: usize,
     max_unique_len: usize,
@@ -52,7 +55,11 @@ pub(super) struct AnchorSample<'a> {
 /// Collect up to `512` rows as `<= 16` contiguous 32-row chunks (each containing 4 exact aligned
 /// 8-row `Stride8` groups), inspired by BtrBlocks/Vortex/DuckDB block-level sampling so both
 /// local prefix correlation and constant mini-blocks are observed faithfully.
-pub(super) fn collect_anchor_sample<'a>(rows: &[&'a [u8]]) -> AnchorSample<'a> {
+///
+/// `NULL` rows are excluded from `radix` (so sparse-NULL structured columns still discover
+/// `SkeletonNibble16`/`Nibble16`/`Radix64` cleanly) while preserving chunk alignment for
+/// `Stride8Prefix` and `WholeDict` cardinality estimation.
+pub(super) fn collect_anchor_sample<'a, R: RowSource<'a>>(rows: &R) -> AnchorSample<'a> {
     const CHUNK_ROWS: usize = 32;
     const MAX_CHUNKS: usize = 16;
 
@@ -60,11 +67,21 @@ pub(super) fn collect_anchor_sample<'a>(rows: &[&'a [u8]]) -> AnchorSample<'a> {
     let full_sample = num_rows <= CHUNK_ROWS * MAX_CHUNKS;
     let cap = num_rows.min(CHUNK_ROWS * MAX_CHUNKS);
 
-    let mut sample_rows: Vec<&'a [u8]> = Vec::with_capacity(cap);
+    // Track sampled `(is_valid, slice)` pairs for chunked anchor stats, while collecting only
+    // valid rows into `radix_rows`.
+    let mut sample_slots: Vec<(bool, &'a [u8])> = Vec::with_capacity(cap);
+    let mut radix_rows: Vec<&'a [u8]> = Vec::with_capacity(cap);
     let mut chunk_bounds: Vec<(usize, usize)> = Vec::with_capacity(MAX_CHUNKS);
 
     if full_sample {
-        sample_rows.extend_from_slice(rows);
+        for i in 0..num_rows {
+            let valid = rows.is_valid(i);
+            let r = if valid { rows.row(i) } else { &[] };
+            sample_slots.push((valid, r));
+            if valid {
+                radix_rows.push(r);
+            }
+        }
         let mut s = 0usize;
         while s < num_rows {
             let e = (s + CHUNK_ROWS).min(num_rows);
@@ -76,8 +93,15 @@ pub(super) fn collect_anchor_sample<'a>(rows: &[&'a [u8]]) -> AnchorSample<'a> {
         let max_start_8g = total_8g - 4; // 4 eight-row groups = 32 rows per chunk.
         for c in 0..MAX_CHUNKS {
             let start = ((c * max_start_8g) / (MAX_CHUNKS - 1)) * 8;
-            let dst_start = sample_rows.len();
-            sample_rows.extend_from_slice(&rows[start..start + CHUNK_ROWS]);
+            let dst_start = sample_slots.len();
+            for i in start..start + CHUNK_ROWS {
+                let valid = rows.is_valid(i);
+                let r = if valid { rows.row(i) } else { &[] };
+                sample_slots.push((valid, r));
+                if valid {
+                    radix_rows.push(r);
+                }
+            }
             chunk_bounds.push((dst_start, dst_start + CHUNK_ROWS));
         }
     }
@@ -88,8 +112,8 @@ pub(super) fn collect_anchor_sample<'a>(rows: &[&'a [u8]]) -> AnchorSample<'a> {
     let mut max_row_len = 0usize;
 
     // Map distinct row -> (last_chunk_id, chunk_incidence_count).
-    let mut uniq_map: HashMap<&'a [u8], (u16, u16)> = HashMap::with_capacity(sample_rows.len());
-    let mut uniq_rows: Vec<&'a [u8]> = Vec::with_capacity(sample_rows.len());
+    let mut uniq_map: HashMap<&'a [u8], (u16, u16)> = HashMap::with_capacity(radix_rows.len());
+    let mut uniq_rows: Vec<&'a [u8]> = Vec::with_capacity(radix_rows.len());
     let mut unique_bytes = 0usize;
     let mut max_unique_len = 0usize;
     let mut constant_chunks = 0usize;
@@ -99,14 +123,17 @@ pub(super) fn collect_anchor_sample<'a>(rows: &[&'a [u8]]) -> AnchorSample<'a> {
     let mut stride8_max_plen = 0usize;
 
     for (cid, &(cs, ce)) in chunk_bounds.iter().enumerate() {
-        let chunk = &sample_rows[cs..ce];
-        let first = chunk[0];
+        let chunk = &sample_slots[cs..ce];
+        let first_bytes = chunk[0].1;
         let mut all_same = true;
         let cid_u16 = cid as u16;
 
-        for &r in chunk {
-            if r != first {
+        for &(valid, r) in chunk {
+            if r != first_bytes {
                 all_same = false;
+            }
+            if !valid {
+                continue;
             }
             sampled_bytes += r.len();
             max_row_len = max_row_len.max(r.len());
@@ -138,15 +165,39 @@ pub(super) fn collect_anchor_sample<'a>(rows: &[&'a [u8]]) -> AnchorSample<'a> {
         // Exact 8-row Stride8Prefix group stats within this aligned chunk.
         for grp in chunk.chunks(8) {
             stride8_groups += 1;
-            let anchor = grp[0];
+            let Some((_, anchor)) = grp.iter().copied().find(|&(v, _)| v) else {
+                continue;
+            };
             stride8_max_plen = stride8_max_plen.max(anchor.len().min(usize::from(u16::MAX)));
-            for &r in &grp[1..] {
+            let mut seen_anchor = false;
+            for &(valid, r) in grp {
+                if !valid {
+                    continue;
+                }
+                if !seen_anchor {
+                    seen_anchor = true;
+                    continue;
+                }
                 let p = lcp_len(anchor, r).min(usize::from(u16::MAX));
                 stride8_non_anchor_lcp += p;
                 stride8_max_plen = stride8_max_plen.max(p);
             }
         }
     }
+
+    // On very sparse-valid blocks (>90% NULLs), backfill `radix` from `RadixSample::from_source`
+    // so structured radix columns (e.g. sparse UUIDs) are still discovered cleanly.
+    let valid_count = rows.len() - rows.null_count();
+    let radix = if rows.has_nulls() && valid_count > 0 && radix_rows.len() < valid_count.min(64) {
+        RadixSample::from_source(rows)
+    } else {
+        RadixSample {
+            rows: radix_rows,
+            byte_mask,
+            distinct_bytes: mask_popcount(byte_mask),
+            len_hist,
+        }
+    };
 
     let mut q1_count = 0usize;
     let mut q2_count = 0usize;
@@ -162,12 +213,8 @@ pub(super) fn collect_anchor_sample<'a>(rows: &[&'a [u8]]) -> AnchorSample<'a> {
     }
 
     AnchorSample {
-        radix: RadixSample {
-            rows: sample_rows,
-            byte_mask,
-            distinct_bytes: mask_popcount(byte_mask),
-            len_hist,
-        },
+        radix,
+        sampled_slots: sample_slots.len(),
         sampled_bytes,
         max_row_len,
         n_chunks: chunk_bounds.len().max(1),
@@ -194,7 +241,7 @@ fn extrapolate_whole_dict_cardinality(
     sample: &AnchorSample<'_>,
     num_rows: usize,
 ) -> (usize, usize) {
-    let m = sample.radix.rows.len();
+    let m = sample.sampled_slots;
     let u = sample.uniq_rows.len();
     if m >= num_rows || sample.q1_count == 0 {
         return (u, sample.unique_bytes);
@@ -263,7 +310,7 @@ fn estimate_framed_residuals_wire<'s>(
     let rsample = match res_sample_pre {
         Some(s) => s,
         None => {
-            owned_sample = RadixSample::from_rows(res_rows);
+            owned_sample = RadixSample::from_source(&res_rows);
             &owned_sample
         }
     };
@@ -275,7 +322,7 @@ fn estimate_framed_residuals_wire<'s>(
     // 2. Radix4 (`SkeletonNibble16` / `Nibble16` + optional PFOR exceptions).
     // Mirrors `encode_direct` / `finish_prefix_frame`: when Radix4 succeeds, skip Radix64 and
     // Sym training completely.
-    if let Some(r4) = try_encode_radix4(res_rows, rsample, total_sample_res) {
+    if let Some(r4) = try_encode_radix4(&res_rows, rsample, total_sample_res) {
         let est = match &r4 {
             ResidualData::SkeletonNibble16 {
                 skeleton,
@@ -319,7 +366,7 @@ fn estimate_framed_residuals_wire<'s>(
             offsets,
             exceptions,
             ..
-        }) = try_encode_radix64(res_rows, total_sample_res, cand)
+        }) = try_encode_radix64(&res_rows, total_sample_res, cand)
         {
             let pay = offsets[res_rows.len()] as usize;
             let ex = exceptions.as_deref().map_or(0, RadixExceptions::wire_bytes);
@@ -342,7 +389,7 @@ fn estimate_framed_residuals_wire<'s>(
     //    the estimated full-block residual volume so U8/U12 dictionary overhead amortizes fairly.
     let target_res_bytes = ((total_sample_res as f64) * scale).round() as usize;
     let choice = select_sym_dict_scaled(
-        res_rows,
+        &res_rows,
         extra_anchors,
         target_res_bytes,
         probe_cfg,
@@ -354,7 +401,7 @@ fn estimate_framed_residuals_wire<'s>(
         let mut payload = Vec::with_capacity(total_sample_res / 2 + 64);
         choice
             .encoder()
-            .encode_rows_uniform(res_rows, &mut offsets, &mut payload, scratch);
+            .encode_rows_uniform(&res_rows, &mut offsets, &mut payload, scratch);
         let sample_pay = choice
             .dict()
             .payload_byte_len(offsets[res_rows.len()] as usize);
@@ -409,7 +456,7 @@ fn estimate_anchor_payload_wire(
         return raw_full;
     } else {
         owned_choice =
-            select_sym_dict_scaled(anchor_slices, &[], raw_full, probe_cfg, seed, scratch);
+            select_sym_dict_scaled(&anchor_slices, &[], raw_full, probe_cfg, seed, scratch);
         let extra = owned_choice.wire_overhead();
         (&owned_choice, extra)
     };
@@ -424,16 +471,10 @@ fn estimate_anchor_payload_wire(
     }
 }
 
-// NOTE(anchor-mdl): Initial sample-based MDL anchor selector inspired by BtrBlocks (contiguous
-// block sampling), Vortex (compressor-cascade size estimation), and DuckDB (wire-byte MDL).
-// Uses holdout split-sample evaluation (mine PrefixDict on even chunks, score all candidates on
-// held-out odd chunks) to eliminate in-sample overfitting, and enforces WholeDict's in-memory
-// deduplication invariant so high-cardinality blocks cannot abuse WholeDict as a solid stream.
-// Revisit, pressure-test on skewed/adversarial real-world distributions, and refine with newer
-// cardinality/compression-estimation research once the baseline is proven out.
 pub(super) fn select_anchor_mode<'a>(
     sample: &AnchorSample<'a>,
     num_rows: usize,
+    has_nulls: bool,
     config: &CodecConfig,
     seed: Option<&SeedDictionary>,
     mut scratch: Option<&mut SymScratchSlot>,
@@ -443,17 +484,15 @@ pub(super) fn select_anchor_mode<'a>(
         return AnchorChoice::Direct(None);
     }
 
-    let scale_all = (num_rows as f64) / (m as f64);
+    let scale_all = (num_rows as f64) / (sample.sampled_slots.max(1) as f64);
     let est_total_raw = ((sample.sampled_bytes as f64) * scale_all).round() as usize;
     if est_total_raw == 0 {
         return AnchorChoice::Direct(None);
     }
 
     // --- Exact zero-false-negative pre-filters ---
-    // 1. WholeDict: must genuinely deduplicate the column in RAM (anchors are held uncompressed
-    //    in memory for O(1) random access), not merely smuggle solid-block Sym compression on a
-    //    near-unique column.
-    let (est_distinct, est_unique_bytes) = extrapolate_whole_dict_cardinality(sample, num_rows);
+    let (est_distinct_raw, est_unique_bytes) = extrapolate_whole_dict_cardinality(sample, num_rows);
+    let est_distinct = est_distinct_raw + usize::from(has_nulls);
     let n_groups = num_rows.div_ceil(64);
     let const_frac = (sample.constant_chunks as f64) / (sample.n_chunks as f64);
     let bits = if est_distinct <= 1 {
@@ -467,26 +506,18 @@ pub(super) fn select_anchor_mode<'a>(
         .round() as usize;
     let whole_dict_ram = est_unique_bytes + mini_ids_wire;
 
-    // Fast path: when raw dictionary deduplication alone shrinks the column by >= 4x (e.g. low-
-    // cardinality enums or long constant runs), WholeDict dominates without running Sym probes.
-    if sample.uniq_rows.len() < m && whole_dict_ram * 4 <= est_total_raw {
+    if sample.uniq_rows.len() < sample.sampled_slots && whole_dict_ram * 4 <= est_total_raw {
         return AnchorChoice::WholeDict;
     }
 
-    // Genuine deduplication in RAM: either raw byte volume shrinks >= 35% OR >= 50% of rows are
-    // duplicates (e.g. skewed columns with 95% short `[]` + 5% long JSON blobs).
-    let whole_dict_viable = sample.uniq_rows.len() < m
+    let whole_dict_viable = sample.uniq_rows.len() < sample.sampled_slots
         && est_distinct < num_rows
         && (whole_dict_ram * 100 <= est_total_raw * 65 || est_distinct * 2 <= num_rows);
 
-    // 2. Stride8Prefix: impossible to beat Direct if stripped non-anchor prefix bytes don't even
-    //    exceed prefix metadata (`prefix_lens` + `anchor_offsets`).
-    let s8_sample_meta =
-        m * compact_width(sample.stride8_max_plen as u32) + sample.stride8_groups * 4;
+    let s8_sample_meta = sample.sampled_slots * compact_width(sample.stride8_max_plen as u32)
+        + sample.stride8_groups * 4;
     let stride8_viable = sample.stride8_non_anchor_lcp > s8_sample_meta;
 
-    // 3. PrefixDict: mine on even chunks (`n_chunks >= 4`) and evaluate on held-out odd chunks
-    //    so PrefixDict cannot overfit spurious prefixes in-sample.
     let use_holdout = sample.n_chunks >= 4 && m >= 128;
     let mut mine_rows: Vec<&'a [u8]> = Vec::new();
     let mut eval_rows: Vec<&'a [u8]> = Vec::new();
@@ -498,8 +529,6 @@ pub(super) fn select_anchor_mode<'a>(
             if cid % 2 == 0 {
                 mine_rows.extend_from_slice(chunk);
             } else {
-                // Take 1 or 2 aligned 8-row groups per odd chunk (capped around ~8 KB / ~96 rows)
-                // so MDL probing stays fast while preserving exact 8-row Stride8 alignment.
                 let take = if eval_bytes >= 6 * 1024 {
                     8.min(chunk.len())
                 } else {
@@ -523,26 +552,26 @@ pub(super) fn select_anchor_mode<'a>(
         &sample.radix.rows
     };
     let eval_m = eval_slice.len().max(1);
-    let eval_scale = (num_rows as f64) / (eval_m as f64);
+    // Scale valid sample rows to full-block valid volume (when `has_nulls` is false,
+    // `sampled_slots == m`).
+    let valid_frac = (m as f64) / (sample.sampled_slots.max(1) as f64);
+    let est_valid_rows = ((num_rows as f64) * valid_frac).max(1.0);
+    let eval_scale = est_valid_rows / (eval_m as f64);
 
     let prefix_dict_cands = mine_frequent_prefixes(mine_slice, num_rows);
 
-    // Zero extra work on prose / JSON / UUIDs / random columns where no anchor mode is viable.
     if !whole_dict_viable && !stride8_viable && prefix_dict_cands.is_none() {
         return AnchorChoice::Direct(None);
     }
 
-    // On small blocks where the entire block is evaluated (`!use_holdout && m == num_rows`), use
-    // the exact caller `CodecConfig` so the trained `(SymDict, SymEncoder)` can be reused directly
-    // by the winning encoder without re-training. On larger blocks, run a fast 3-round / <= 1024-
-    // symbol probe.
-    let full_block_eval = !use_holdout && m == num_rows;
+    let full_block_eval = !use_holdout && !has_nulls && m == num_rows;
     let probe_cfg = if full_block_eval {
         *config
     } else {
         CodecConfig {
             max_symbols: config.max_symbols.min(1024),
             train_rounds: config.train_rounds.min(3),
+            ..*config
         }
     };
     let row_lens_wire = 1 + num_rows * compact_width(sample.max_row_len as u32);
@@ -622,8 +651,6 @@ pub(super) fn select_anchor_mode<'a>(
     }
 
     // --- Candidate 2: Stride8Prefix ---
-    // Require a small 5% wire-byte margin over Direct so marginal prefix gains stay on the
-    // faster single-pass Direct decoder; compare Stride8Prefix vs PrefixDict purely on bytes.
     let prefix_ceiling = (direct_wire * 95) / 100;
 
     if stride8_viable {
@@ -706,7 +733,6 @@ pub(super) fn select_anchor_mode<'a>(
             seed,
             scratch.as_deref_mut(),
         );
-        // PrefixDict anchors are a fixed dictionary (`anchor_scale = 1.0`), amortized across `num_rows`.
         let anchor_pay_wire = estimate_anchor_payload_wire(
             &prefixes,
             dict_raw_bytes,
@@ -718,7 +744,7 @@ pub(super) fn select_anchor_mode<'a>(
         );
         let anchor_table_wire =
             8 + (prefixes.len() + 1) * compact_width(max_anc_len as u32) + anchor_pay_wire;
-        let row_anchors_wire = num_rows; // 1 byte/row anchor ID.
+        let row_anchors_wire = num_rows;
         let pd_wire = row_lens_wire + row_anchors_wire + anchor_table_wire + res_est.wire_bytes;
 
         if pd_wire <= prefix_ceiling && pd_wire < best_wire {
@@ -748,8 +774,6 @@ fn mine_frequent_prefixes<'a>(sample: &[&'a [u8]], num_rows: usize) -> Option<Ve
     let min_sup = (m / 64).max(4);
     let min_len = 12usize;
 
-    // Exact zero-false-negative pre-filter: any `len >= min_len` prefix occurring `>= min_sup`
-    // times must hash its 4-byte head into a bucket of count `>= min_sup`.
     let mut head_buckets = [0u16; 256];
     let mut any_frequent_head = false;
     for &r in sample {
@@ -770,7 +794,6 @@ fn mine_frequent_prefixes<'a>(sample: &[&'a [u8]], num_rows: usize) -> Option<Ve
     let mut sorted = sample.to_vec();
     sorted.sort_unstable();
 
-    // Monotone stack over the adjacent LCP array yields every maximal shared prefix interval.
     let mut candidates: Vec<(&'a [u8], usize)> = Vec::new();
     let mut stack: Vec<(usize, usize)> = Vec::with_capacity(64);
     for i in 0..m {
@@ -799,7 +822,6 @@ fn mine_frequent_prefixes<'a>(sample: &[&'a [u8]], num_rows: usize) -> Option<Ve
         return None;
     }
 
-    // Greedily pick up to 255 prefix-free prefixes maximizing estimated byte savings.
     candidates.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
     let mut selected: Vec<&'a [u8]> = Vec::new();
     for (p, _) in candidates {
@@ -826,8 +848,6 @@ fn mine_frequent_prefixes<'a>(sample: &[&'a [u8]], num_rows: usize) -> Option<Ve
             matched_bytes += selected[idx - 1].len();
         }
     }
-    // Exact full-block necessary condition: total stripped bytes must exceed dictionary storage
-    // plus 1B/row anchor IDs before handing the candidate to sample-based MDL scoring.
     let dict_bytes: usize = selected.iter().map(|p| p.len()).sum();
     let est_matched_full = ((matched_bytes as f64) * (num_rows as f64) / (m as f64)) as usize;
     if est_matched_full > dict_bytes + selected.len() * 4 + num_rows {

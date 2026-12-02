@@ -1,9 +1,10 @@
-//! Crate-wide wire deserialization and structural validation error type.
+//! Crate-wide encoding, wire deserialization, and runtime validation error type.
 
 use thiserror::Error;
 
-/// Errors returned by wire deserialization of a [`FrseBlock`](crate::FrseBlock) or
-/// [`SeedDictionary`](crate::SeedDictionary).
+/// Errors returned by [`FrseCodec`](crate::FrseCodec) encoding, wire deserialization of a
+/// [`FrseBlock`](crate::FrseBlock) / [`FrseBlockRef`](crate::FrseBlockRef) /
+/// [`SeedDictionary`](crate::SeedDictionary), or checked decode/index operations.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum CodecError {
     /// Input buffer is truncated or shorter than required by the wire stream.
@@ -26,20 +27,31 @@ pub enum CodecError {
         tag: u8,
     },
     /// The block requires an externally supplied [`SeedDictionary`](crate::SeedDictionary),
-    /// but `None` was provided to [`FrseBlock::from_bytes`](crate::FrseBlock::from_bytes).
+    /// but `None` was provided to deserialization.
     #[error("block requires an external seed dictionary, but none was provided")]
     MissingExternalSeed,
     /// The supplied external [`SeedDictionary`](crate::SeedDictionary) does not match the
-    /// fingerprint recorded in the block header.
+    /// 128-bit fingerprint recorded in the block header.
     #[error(
-        "external seed dictionary fingerprint mismatch: expected {expected:#018x}, got {actual:#018x}"
+        "external seed dictionary fingerprint mismatch: expected {expected:#034x}, got {actual:#034x}"
     )]
     SeedMismatch {
-        /// 64-bit fingerprint recorded in the block header.
-        expected: u64,
-        /// 64-bit fingerprint of the supplied seed dictionary.
-        actual: u64,
+        /// 128-bit fingerprint recorded in the block header.
+        expected: u128,
+        /// 128-bit fingerprint of the supplied seed dictionary.
+        actual: u128,
     },
+    /// CRC32C integrity checksum verification failed.
+    #[error("block CRC32C checksum mismatch: expected {expected:#010x}, got {actual:#010x}")]
+    ChecksumMismatch {
+        /// Checksum stored at the end of the block.
+        expected: u32,
+        /// Checksum computed from the block bytes.
+        actual: u32,
+    },
+    /// A checksum-verified load was requested, but the block header does not include a checksum.
+    #[error("block does not carry an integrity checksum")]
+    MissingChecksum,
     /// Structural invariant violation inside the serialized block payload or metadata.
     #[error("corrupt compressed block: {detail}")]
     CorruptBlock {
@@ -51,5 +63,41 @@ pub enum CodecError {
     TrailingBytes {
         /// Number of unconsumed bytes at the end of the buffer.
         remaining: usize,
+    },
+    /// Caller-supplied encode input violated a structural precondition (e.g. non-monotonic
+    /// offsets, out-of-bounds offset, or short validity bitmap).
+    #[error("invalid encoder input: {detail}")]
+    InvalidInput {
+        /// Human-readable description of the violated input invariant.
+        detail: &'static str,
+    },
+    /// Input exceeded a wire-format capacity limit (such as `> u32::MAX` rows or `> 4 GiB`
+    /// uncompressed bytes in a single block).
+    #[error("block capacity limit exceeded: {detail}")]
+    LimitExceeded {
+        /// Human-readable description of the exceeded limit.
+        detail: &'static str,
+    },
+    /// Target offset type (e.g. Arrow `i32` `Utf8` offsets) cannot represent the decoded byte size.
+    #[error("decoded offset overflow: {detail}")]
+    OffsetOverflow {
+        /// Human-readable description of the overflow.
+        detail: &'static str,
+    },
+    /// A requested row index in a selection vector is out of bounds.
+    #[error("row index {index} out of bounds for block with {num_rows} rows")]
+    IndexOutOfBounds {
+        /// Out-of-range row index.
+        index: u32,
+        /// Total number of rows in the block.
+        num_rows: usize,
+    },
+    /// Caller-provided destination slice is smaller than the required exact byte length.
+    #[error("destination buffer too small: required {required} bytes, got {provided}")]
+    BufferTooSmall {
+        /// Exact number of bytes required.
+        required: usize,
+        /// Length of the caller-provided slice.
+        provided: usize,
     },
 }

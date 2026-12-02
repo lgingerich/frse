@@ -1,16 +1,26 @@
 //! FRSE (Framed Residual String Encoding) — portable-SIMD columnar string compression
-//! (`fearless_simd`) with strict `O(1)` random access and compressed-domain query execution.
+//! (`fearless_simd`) with strict `O(1)` random access, SQL `NULL` validity bitmaps, flat-buffer
+//! columnar I/O, optional CRC32C integrity checksums, zero-copy borrowed views, and
+//! compressed-domain query execution.
 //!
-//! Public API: [`FrseCodec`], [`FrseBlock`], [`SeedDictionary`], [`CodecConfig`], [`CodecScratch`],
-//! [`release_thread_scratch`], [`CodecError`], [`AnchorMode`], [`ResidualMode`], and [`SymWidth`].
+//! Public API: [`FrseCodec`], [`FrseBlock`], [`FrseBlockRef`], [`SeedDictionary`],
+//! [`CodecConfig`], [`CodecScratch`], [`release_thread_scratch`], [`CodecError`], [`AnchorMode`],
+//! [`ResidualMode`], [`SymWidth`], [`ColumnOffset`], [`WholeDictExport`], [`CompareOp`],
+//! [`Collation`], [`BinaryCollation`], [`AsciiCaseInsensitiveCollation`], and
+//! [`verify_block_checksum`].
+//!
+//! For Apache Arrow integration (`StringArray`, `LargeStringArray`, `StringViewArray`,
+//! `DictionaryArray`, etc.), see the companion `frse-arrow` crate.
 //!
 //! Internal architecture is organized in three strict dependency tiers (plus leaf `config` and
 //! `errors` modules):
-//! - `util`: Pure byte/bitmap primitives and `FRSE` wire I/O (`WireSink`/`WireReader`).
+//! - `util`: Pure byte/bitmap/CRC32C/input-source primitives and `FRSE` wire I/O
+//!   (`WireSink`/`WireReader`).
 //! - `codecs`: Self-contained compression building blocks (`mini_block`, `radix`, `sym`), each
 //!   owning its encoding, decoding, wire format, and compressed-domain queries.
 //! - `block`: Top-level columnar block orchestrating 1-hop anchor framing, MDL mode selection,
-//!   block serialization, 4-quarter ILP batch decoding, random access, and query execution.
+//!   block serialization, borrowed zero-copy views, 4-quarter ILP batch decoding, columnar I/O,
+//!   random access, pruning, and query execution.
 //!
 //! # Example
 //!
@@ -18,7 +28,7 @@
 //! use frse::{FrseBlock, FrseCodec};
 //!
 //! let rows: Vec<&[u8]> = vec![b"https://example.com/a", b"https://example.com/b"];
-//! let block = FrseCodec::default().encode(&rows);
+//! let block = FrseCodec::default().encode(&rows)?;
 //! let wire = block.to_bytes();
 //! assert_eq!(wire.len(), block.compressed_bytes());
 //!
@@ -38,8 +48,11 @@ mod errors;
 mod util;
 
 pub use block::{
-    AnchorMode, CodecScratch, FrseBlock, FrseCodec, ResidualMode, release_thread_scratch,
+    AnchorMode, AsciiCaseInsensitiveCollation, BinaryCollation, CodecScratch, Collation, CompareOp,
+    FrseBlock, FrseBlockRef, FrseCodec, ResidualMode, WholeDictExport, release_thread_scratch,
+    verify_block_checksum,
 };
 pub use codecs::sym::{SeedDictionary, SymWidth};
 pub use config::CodecConfig;
 pub use errors::CodecError;
+pub use util::input::ColumnOffset;

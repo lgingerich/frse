@@ -1,39 +1,33 @@
 # `frse` open issues
 
-Tracking items from the December 2026 architecture review. Most structural, wire-safety, and duplication items were resolved in the `FRSE` two-stage (`AnchorFrame × UniformResidualCodec`) simplification.
+Tracking items from the December 2026 architecture and production-readiness reviews (`PRODUCTION_REVIEW.md` Sections 1–3). All structural, wire-safety, streamlining, and data-ecosystem readiness items (`1.A`–`1.H`, `2.A`–`2.D`, `3.A`–`3.E`) have been completed.
 
-## Resolved in `FRSE`
+## Resolved
 
 - **#1 `WholeDict` `O(wire_bytes)` deserialization:** `BlockData::WholeDict` replaced per-row `row_lens` / `row_out_offsets` with per-64-row `group_out_offsets`, bounding deserialization memory strictly to `O(wire_bytes)`.
-- **#2 `SeedDictionary` persistence, identity, and `Arc` sharing:** Added `SeedDictionary::to_bytes` / `from_bytes` (`FSD1`), 64-bit `fingerprint()` stored in the `FRSE` header, `CodecError::SeedMismatch`, and `Arc<SymDict>` sharing across pages.
+- **#2 `SeedDictionary` persistence, 128-bit identity, and `Arc` sharing:** `SeedDictionary::to_bytes` / `from_bytes` (`FSD1`), 128-bit SipHash-2-4-128 `fingerprint()` stored in the `FRSE` v1 header, `CodecError::SeedMismatch`, universal 256-byte coverage for `U12` seeds, lazy `OnceLock<SymEncoder>`, and `Arc<SymDict>` sharing across pages.
 - **#4 Typed `BlockData` / `PrefixFrame` / `ResidualData`:** Eliminated 50+ `anchor_mode` branches, `u8::MAX` sentinel checks, and mode-specific `Option`/`Vec` fields via typed `BlockData::{WholeDict, Framed}`, unified `PrefixFrame` (`PrefixIndex::{Stride8, Dict}`), and uniform block-level `ResidualData`.
-- **#5 Simplified `Sym` decode kernels:** Dropped `SymWidth::U16`, general `BitPacked`, and `table32` (`16B = u8x16` single-register phrases only); added `SymDict::tables_u8()` to remove dead `try_from` fallbacks; unified 4-quarter decoders (`run_4quarter_rows`, `decode_sym_rows_4quarter`).
-- **#6 Single-source-of-truth wire serialization:** Added `WireSink` (`Vec<u8>` + `CountingSink`), `HeaderFlags`, and section-owned `write_wire` / `read_wire` methods (`SymDict`, `MiniBlockIds`, `Alphabet<N>`, `SkeletonTemplate`).
+- **#5 Simplified `Sym` decode kernels:** Dropped `SymWidth::U16`, general `BitPacked`, and `table32` (`16B = u8x16` single-register phrases only); unified 4-quarter decoders and 4-token 128B-window SIMD helpers.
+- **#6 Single-source-of-truth wire serialization & canonical v1 spec:** Added `WireSink` (`Vec<u8>` + `CountingSink`), `HeaderFlags`, `ext_flags` (`EXT_HAS_NULLS`, `EXT_HAS_CHECKSUM` CRC32C), zero-copy `FrseBlockRef<'a>`, `WIRE_FORMAT.md`, and 6 pinned cross-language golden binary vectors.
 - **#7 Unified phrase index & single greedy parser:** Extracted shared `sym/index.rs` (`PhraseIndex` + `Short2Map`) and unified `sym/encode.rs` into one generic `encode_with<L: Short2Lookup>`.
-- **#8 Typed `Verdict` & factored filter helpers:** Added `enum Verdict { Reject, Accept, Undecided }` and shared `scan_sym_verdicts` / `broadcast_whole_dict_hits`.
-- **#10 & #17 Removed `WarehouseProfiler`:** Replaced the redundant profiler and its 19 public-field report types with direct `SeedDictionary::train` (and unified `compressed_bytes()` naming).
-- **#11 Shared `bytes.rs` & encapsulated types:** Moved `coprime_stride`, `lcp_len`, `fnv1a_64`, and substring helpers to leaf `bytes.rs`; hid `PACKED_GROUP` behind `GroupKind::{Constant, Packed}`; unified `Alphabet<const N: usize>` with `covers()`.
-- **#12 Removed `SymWidth::BitPacked`:** Replaced with exact two-tier `SymWidth::{U8, U12}`.
+- **#8 Typed `Verdict`, `in_mask` pushdown & full SQL query surface:** Added `enum Verdict { Reject, Accept, Undecided }`, active selection-mask pushdown (`in_mask: Option<&[u64]>`), SQL 3-valued nullability, full comparison/range/IN/ends-with/ASCII-CI/pluggable-collation filters, lazily cached zone-map + `O(1)` alphabet block pruning, and pluggable batch hashing (`hash_all` / `hash_all_with`).
+- **#10–#12 & #17 API & Ecosystem Readiness:** Removed `WarehouseProfiler`, removed `AblationFlags`, added fallible `Result<FrseBlock, CodecError>` encode APIs, flat-buffer `i32`/`u32`/`i64` offset inputs, range/indices late materialization, dedicated zero-`unsafe` `crates/frse-arrow` workspace crate (`FrseCodecArrowExt` / `FrseBlockArrowExt` for `StringArray`, `LargeStringArray`, `BinaryArray`, `LargeBinaryArray`, `StringViewArray`, `BinaryViewArray`, `DictionaryArray`), `cargo-fuzz` targets, `proptest` differential suites, and relaxed MSRV to Rust `1.89.0` with a CI check.
 
 ## Remaining Open Items
 
 ### 1. `row_eq` on adversarially crafted `Sym` payloads
 
-- **Where:** `src/block/query.rs` (`FrseBlock::row_eq`).
-- **Note:** On `Sym` blocks, `row_eq` compares compressed byte slices when prefixes match. Blocks produced by `FrseCodec::encode` use deterministic greedy longest-match encoding so equal residuals always have identical wire bytes; an adversarially crafted `FRSE` wire could spell the same residual with two different valid symbol sequences.
+- **Where:** `src/block/query/scalar.rs` (`FrseBlock::row_eq`).
+- **Note:** On `Sym` blocks, `row_eq` compares compressed byte slices when prefixes match. Blocks produced by `FrseCodec::encode*` use deterministic greedy longest-match encoding so equal residuals always have identical wire bytes; an adversarially crafted `FRSE` wire could spell the same residual with two different valid symbol sequences.
 - **Status:** Accepted tradeoff (checking canonical greedy parses in `from_bytes` would require re-encoding every row on load).
 
-### 2. Granular per-section error types
+### 2. Blocks exceeding 4 GiB uncompressed (`u32::MAX`)
 
-- **Where:** `src/config.rs` (`CodecError::CorruptBlock { detail: &'static str }`).
-- **Note:** Splitting `CorruptBlock` into per-section error enums carrying offending values would be a public API change; deferred until the `FRSE` API freezes.
+- **Where:** `src/util/input.rs`, `src/block/mod.rs` (`CodecError::LimitExceeded`).
+- **Note:** Individual `FRSE` blocks cap `num_rows` and `total_raw_bytes` at `u32::MAX` (4 GiB) so in-memory row offsets remain 4 bytes/row (`Vec<u32>`). Inputs exceeding 4 GiB are cleanly rejected with `CodecError::LimitExceeded` rather than panicking or truncating; callers with multi-gigabyte columns should partition into standard 64 KB–16 MB columnar pages framed by their host container format.
+- **Status:** Accepted design boundary for columnar page compression.
 
-### 3. Clippy function-size lints & property tests (`proptest`)
+### 3. Optional pedantic function-size clippy lints
 
-- **Where:** `clippy.toml`, `Cargo.toml`.
-- **Note:** Enabling pedantic `too_many_lines` / `cognitive_complexity` lints and adding a `proptest` dev-dependency remain optional follow-ups.
-
-### 4. Research knobs behind a Cargo feature
-
-- **Where:** `src/config.rs` (`AblationFlags`).
-- **Note:** `AblationFlags` currently lives on `CodecConfig` for the ablation benchmark harness; gating it behind a `research` Cargo feature is a clean pre-1.0 API polish step.
+- **Where:** `clippy.toml`.
+- **Note:** Enabling pedantic `too_many_lines` / `cognitive_complexity` lints across large SIMD/filter dispatch functions remains an optional polish step.

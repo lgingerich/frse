@@ -7,14 +7,17 @@ const CONFIGS: [CodecConfig; 3] = [
     CodecConfig {
         max_symbols: 256,
         train_rounds: 2,
+        checksum: false,
     },
     CodecConfig {
         max_symbols: 1024,
         train_rounds: 3,
+        checksum: false,
     },
     CodecConfig {
         max_symbols: 4096,
         train_rounds: 4,
+        checksum: false,
     },
 ];
 
@@ -53,12 +56,17 @@ fn sample_wires(rows_per_block: usize) -> Vec<(String, Vec<u8>, Option<SeedDicti
         let rows = col.rows();
         let slice = &rows[..rows.len().min(rows_per_block)];
         for cfg in CONFIGS {
-            let wire = FrseCodec::with_config(cfg).encode(slice).to_bytes();
+            let wire = FrseCodec::with_config(cfg)
+                .encode(slice)
+                .unwrap()
+                .to_bytes();
             wires.push((format!("{regime:?}/{cfg:?}"), wire, None));
         }
         let cfg = CodecConfig::default();
         let seed = SeedDictionary::train(&rows, &cfg);
-        let blk = FrseCodec::with_config(cfg).encode_with_seed(slice, &seed);
+        let blk = FrseCodec::with_config(cfg)
+            .encode_with_seed(slice, &seed)
+            .unwrap();
         if blk.uses_external_seed() {
             wires.push((format!("{regime:?}/seeded"), blk.to_bytes(), Some(seed)));
         }
@@ -81,7 +89,7 @@ fn sample_wires(rows_per_block: usize) -> Vec<(String, Vec<u8>, Option<SeedDicti
         })
         .collect();
     let b64_refs: Vec<&[u8]> = b64_storage.iter().map(Vec::as_slice).collect();
-    let r64_blk = FrseCodec::default().encode(&b64_refs);
+    let r64_blk = FrseCodec::default().encode(&b64_refs).unwrap();
     assert_eq!(r64_blk.residual_mode(), ResidualMode::Radix64);
     wires.push(("Direct/Radix64".to_string(), r64_blk.to_bytes(), None));
 
@@ -107,7 +115,7 @@ fn sample_wires(rows_per_block: usize) -> Vec<(String, Vec<u8>, Option<SeedDicti
         })
         .collect();
     let dirty_uuid_refs: Vec<&[u8]> = dirty_uuid_storage.iter().map(Vec::as_slice).collect();
-    let dirty_skel_blk = FrseCodec::default().encode(&dirty_uuid_refs);
+    let dirty_skel_blk = FrseCodec::default().encode(&dirty_uuid_refs).unwrap();
     assert_eq!(
         dirty_skel_blk.residual_mode(),
         ResidualMode::SkeletonNibble16
@@ -123,7 +131,7 @@ fn sample_wires(rows_per_block: usize) -> Vec<(String, Vec<u8>, Option<SeedDicti
     let mut dirty_b64_storage = b64_storage;
     dirty_b64_storage[5] = b"<null>".to_vec();
     let dirty_b64_refs: Vec<&[u8]> = dirty_b64_storage.iter().map(Vec::as_slice).collect();
-    let dirty_r64_blk = FrseCodec::default().encode(&dirty_b64_refs);
+    let dirty_r64_blk = FrseCodec::default().encode(&dirty_b64_refs).unwrap();
     assert_eq!(dirty_r64_blk.residual_mode(), ResidualMode::Radix64);
     assert_eq!(dirty_r64_blk.radix_exception_count(), 1);
     wires.push((
@@ -144,7 +152,7 @@ fn sample_wires(rows_per_block: usize) -> Vec<(String, Vec<u8>, Option<SeedDicti
         })
         .collect();
     let pd_refs: Vec<&[u8]> = pd_storage.iter().map(Vec::as_slice).collect();
-    let pd_blk = FrseCodec::default().encode(&pd_refs);
+    let pd_blk = FrseCodec::default().encode(&pd_refs).unwrap();
     assert_eq!(pd_blk.anchor_mode(), AnchorMode::PrefixDict);
     wires.push(("PrefixDict/Sym".to_string(), pd_blk.to_bytes(), None));
 
@@ -159,10 +167,10 @@ fn exercise_block_panic_free(blk: &FrseBlock) {
     assert_eq!(offs.len(), blk.num_rows() + 1);
 
     let mut bm = Vec::new();
-    blk.filter_eq(b"probe", &mut bm);
-    blk.filter_starts_with(b"pr", &mut bm);
-    blk.filter_lt(b"m", &mut bm);
-    blk.filter_contains(b"abc", &mut bm);
+    blk.filter_eq(b"probe", None, &mut bm);
+    blk.filter_starts_with(b"pr", None, &mut bm);
+    blk.filter_lt(b"m", None, &mut bm);
+    blk.filter_contains(b"abc", None, &mut bm);
 
     let mut row_buf = Vec::new();
     let step = (blk.num_rows() / 16).max(1);
@@ -202,7 +210,7 @@ fn rejects_bad_headers_reserved_flags_and_trailing_bytes() {
         Some(CodecError::InvalidHeader)
     );
 
-    let valid = FrseCodec::default().encode(&[]).to_bytes();
+    let valid = FrseCodec::default().encode(&[]).unwrap().to_bytes();
 
     // Unsupported wire format version (byte 4 != 1) must fail with InvalidHeader.
     for bad_ver in [0u8, 2u8, 255u8] {
@@ -224,7 +232,7 @@ fn rejects_bad_headers_reserved_flags_and_trailing_bytes() {
     );
 
     // Reserved extension flags (byte 6 != 0) must fail with InvalidHeader.
-    for bad_ext in [1u8, 0x80u8, 0xFFu8] {
+    for bad_ext in [0x08u8, 0x10u8, 0x80u8, 0xFFu8] {
         let mut w = valid.clone();
         w[6] = bad_ext;
         assert_eq!(
@@ -262,7 +270,7 @@ fn rejects_missing_and_mismatched_external_seed() {
     let cfg = CodecConfig::default();
     let seed = SeedDictionary::train(sample, &cfg);
     let codec = FrseCodec::with_config(cfg);
-    let blk = codec.encode_with_seed(sample, &seed);
+    let blk = codec.encode_with_seed(sample, &seed).unwrap();
     assert!(blk.uses_external_seed());
 
     let wire = blk.to_bytes();
@@ -385,7 +393,7 @@ fn rejects_oom_and_overflow_bombs() {
     // 5. WholeDict constant-run block with 100_000 identical rows deserializes in O(wire_bytes)
     //    memory without allocating per-row arrays.
     let many_identical = vec![b"constant_value".as_slice(); 100_000];
-    let blk = FrseCodec::default().encode(&many_identical);
+    let blk = FrseCodec::default().encode(&many_identical).unwrap();
     assert_eq!(blk.anchor_mode(), AnchorMode::WholeDict);
     let wire = blk.to_bytes();
     assert!(
@@ -514,7 +522,7 @@ fn rejects_non_canonical_encodings() {
     blk.decode_row(0, &mut row);
     assert_eq!(row, b"abc");
     let mut bm = Vec::new();
-    blk.filter_eq(b"abc", &mut bm);
+    blk.filter_eq(b"abc", None, &mut bm);
     assert_eq!(bm, [1]);
     let bad_nibble = corrupt("Nibble16 payload has out-of-alphabet digit or non-zero padding");
     // Non-zero padding nibble after the odd final character.
@@ -743,7 +751,7 @@ fn rejects_non_canonical_continuous_u12_stream() {
     assert!(blk.eq(1, b"cdab"));
     assert!(!blk.row_eq(0, 1));
     let mut bm = Vec::new();
-    blk.filter_contains(b"da", &mut bm);
+    blk.filter_contains(b"da", None, &mut bm);
     assert_eq!(bm, [0b10]);
 
     // 1. Non-zero trailing padding nibble after odd total_tokens (= 3).
@@ -778,5 +786,142 @@ fn rejects_non_canonical_continuous_u12_stream() {
     assert_eq!(
         FrseBlock::from_bytes(&make_u12_wire([2, 3], [1, 2], &good_payload), None).err(),
         corrupt("symbol payload decoded length does not match row length")
+    );
+}
+
+/// Regression tests for canonical wire validation:
+/// - Reserved `ext_flags` bits (bits `2..=7`, including `0x04`) rejected by both `FrseBlock` and `FrseBlockRef`
+/// - Non-zero trailing padding bits in partial `MiniBlockIds` packed groups rejected
+/// - Non-zero garbage bytes after duplicate in `Alpha16` / `Alpha64` rejected
+/// - `SkeletonTemplate` with `var_len == 0` rejected by both `FrseBlock` and `FrseBlockRef`
+#[test]
+fn rejects_reserved_ext_flags_and_non_canonical_mini_block_alphabet_skeleton() {
+    use frse::FrseBlockRef;
+
+    // 1. Reserved ext_flags bits (bits 2..=7, e.g. 0x04, 0x08, 0x80) must be rejected.
+    let valid_wire = FrseCodec::default()
+        .encode(&[b"apple", b"zebra"])
+        .unwrap()
+        .to_bytes();
+    for bit in 2u8..8 {
+        let mut bad = valid_wire.clone();
+        bad[6] |= 1u8 << bit;
+        assert_eq!(
+            FrseBlock::from_bytes(&bad, None).err(),
+            Some(CodecError::InvalidHeader),
+            "FrseBlock must reject reserved ext_flags bit {bit}"
+        );
+        assert_eq!(
+            FrseBlockRef::from_bytes_trusted(&bad, None).err(),
+            Some(CodecError::InvalidHeader),
+            "FrseBlockRef must reject reserved ext_flags bit {bit}"
+        );
+    }
+
+    // 2. Non-zero trailing padding bits in a partial packed MiniBlockIds group.
+    let mut mb_wire = Vec::new();
+    push_header(
+        &mut mb_wire,
+        header_flags(
+            AnchorMode::WholeDict,
+            false,
+            false,
+            ResidualMode::Empty,
+            false,
+        ),
+        2,
+    );
+    mb_wire.extend_from_slice(&2u32.to_le_bytes()); // n_anc = 2
+    mb_wire.extend_from_slice(&[1, 1, 1]); // lens = [1, 1]
+    mb_wire.extend_from_slice(&2u32.to_le_bytes());
+    mb_wire.extend_from_slice(b"xy");
+    mb_wire.push(1); // bw = 1
+    mb_wire.extend_from_slice(&1u32.to_le_bytes()); // n_groups = 1
+    mb_wire.push(0); // group 0 packed
+    mb_wire.extend_from_slice(&1u32.to_le_bytes()); // packed_len = 1
+    mb_wire.push(0b1000_0010); // rows [0, 1], illegal high pad bit 7 set!
+    assert_eq!(
+        FrseBlock::from_bytes(&mb_wire, None).err(),
+        corrupt("mini-block packed group has non-zero padding bits")
+    );
+
+    // 3. Non-zero garbage bytes after duplicate in Alpha16 and Alpha64.
+    let mut bad_a16 = Vec::new();
+    push_header(
+        &mut bad_a16,
+        header_flags(
+            AnchorMode::Direct,
+            false,
+            false,
+            ResidualMode::Nibble16,
+            false,
+        ),
+        1,
+    );
+    let mut alpha16 = [0u8; 16];
+    alpha16[0] = b'a';
+    alpha16[1] = b'a'; // duplicate!
+    alpha16[2] = b'z'; // illegal trailing garbage!
+    bad_a16.extend_from_slice(&alpha16);
+    bad_a16.extend_from_slice(&[1, 1]);
+    bad_a16.extend_from_slice(&1u32.to_le_bytes());
+    bad_a16.push(0x00);
+    assert_eq!(
+        FrseBlock::from_bytes(&bad_a16, None).err(),
+        corrupt("alphabet has non-zero entries after first duplicate")
+    );
+
+    let mut bad_a64 = Vec::new();
+    push_header(
+        &mut bad_a64,
+        header_flags(
+            AnchorMode::Direct,
+            false,
+            false,
+            ResidualMode::Radix64,
+            false,
+        ),
+        1,
+    );
+    let mut alpha64 = [0u8; 64];
+    alpha64[0] = b'a';
+    alpha64[1] = 0;
+    alpha64[2] = 0; // duplicate 0
+    alpha64[5] = b'Z'; // illegal trailing garbage!
+    bad_a64.extend_from_slice(&alpha64);
+    bad_a64.extend_from_slice(&[1, 1]);
+    bad_a64.extend_from_slice(&1u32.to_le_bytes());
+    bad_a64.push(0x00);
+    assert_eq!(
+        FrseBlock::from_bytes(&bad_a64, None).err(),
+        corrupt("alphabet has non-zero entries after first duplicate")
+    );
+
+    // 4. SkeletonTemplate with var_len == 0 rejected by BOTH FrseBlock and FrseBlockRef::from_bytes_trusted.
+    let mut zero_var_skel = Vec::new();
+    push_header(
+        &mut zero_var_skel,
+        header_flags(
+            AnchorMode::Direct,
+            false,
+            false,
+            ResidualMode::SkeletonNibble16,
+            false,
+        ),
+        1,
+    );
+    zero_var_skel.extend_from_slice(b"0123456789abcdef"); // valid Alpha16
+    zero_var_skel.push(4); // total_len = 4
+    zero_var_skel.extend_from_slice(&0b1111u64.to_le_bytes()); // all 4 positions constant -> var_len == 0!
+    zero_var_skel.extend_from_slice(b"----");
+    zero_var_skel.extend_from_slice(&[1, 4]);
+    zero_var_skel.extend_from_slice(&0u32.to_le_bytes());
+    assert_eq!(
+        FrseBlock::from_bytes(&zero_var_skel, None).err(),
+        corrupt("skeleton template has zero variable positions")
+    );
+    assert_eq!(
+        FrseBlockRef::from_bytes_trusted(&zero_var_skel, None).err(),
+        corrupt("skeleton template has zero variable positions")
     );
 }

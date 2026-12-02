@@ -4,7 +4,7 @@ Comprehensive review of `src/` (~12.2k LOC across 35 files) organized into three
 
 1. **Architectural Issues & Bugs** — correctness, wire-accounting, memory amplification, load latency, `SeedDictionary`, wire versioning, TLS memory retention, and encoding redundancy.
 2. **Streamlining & Simplification Opportunities** — cutting codegen/monomorphization bloat, duplicated SIMD/query loops, and boilerplate while preserving or improving performance.
-3. **Production & Broader Data Ecosystem Readiness** — nullability, Arrow/columnar engine I/O, Wire v2/zero-copy lazy loading, expanded query surface, and operational/packaging polish.
+3. **Production & Broader Data Ecosystem Readiness** — nullability, Arrow/columnar engine I/O, canonical wire framing/integrity/zero-copy lazy loading, expanded query surface, and operational/packaging polish.
 
 ---
 
@@ -83,29 +83,29 @@ Comprehensive review of `src/` (~12.2k LOC across 35 files) organized into three
 
 ## 3. Production & Broader Data Ecosystem Readiness
 
-*Intended for a dedicated follow-up session targeting Arrow / Parquet / Vortex / Lance / DataFusion / DuckDB / Polars / Velox integration.*
+*Completed in the canonical pre-1.0 `version = 1` wire format and public API targeting Arrow / Parquet / Vortex / Lance / DataFusion / DuckDB / Polars / Velox integration.*
 
 ### 3.A. First-Class Nullability (`NULL` Validity Bitmaps)
-- [ ] Add optional validity-bitmap support to encode, wire format (`ext_flags` bit), decode, and all query predicates so SQL `NULL`s are distinct from `""`, never consume the 6.25% `SkeletonNibble16` / `Nibble16` / `Radix64` PFOR exception budget, and obey SQL three-valued predicate semantics.
+- [x] Add optional validity-bitmap support to encode, canonical wire format (`ext_flags` bit `0` = `EXT_HAS_NULLS`), decode, and all query predicates so SQL `NULL`s are distinct from `""`, never consume the 6.25% `SkeletonNibble16` / `Nibble16` / `Radix64` PFOR exception budget, and obey SQL three-valued predicate semantics (with zero overhead on non-nullable blocks).
 
 ### 3.B. Zero-Copy Columnar Engine I/O & Late Materialization
-- [ ] Add flat-buffer offset-array encode inputs (`data: &[u8], offsets: &[i32/u32/i64], validity: Option<&[u8]>`) so Arrow / DuckDB / Polars callers avoid allocating a 16 B/row `Vec<&[u8]>` staging vector.
-- [ ] Add decode targets for Arrow `Utf8` (`i32` offsets), `LargeUtf8` (`i64` offsets), and `Utf8View` / German Strings (`16B` views; zero-copy string bytes for `WholeDict`), plus direct Arrow `DictionaryArray` export for `WholeDict`.
-- [ ] Add range/batch decode (`decode_range(start..end, ...)`) for 1024/2048-row vectorized execution engines.
-- [ ] Add vectorized late materialization (`decode_indices(&[u32], ...)` / `take`) hoisting `Level::new()` SIMD dispatch, LUT registers, and prefix cursors once across a selection vector, and provide exact-slice `decode_row_exact` without mandatory `+64B` caller padding.
+- [x] Add flat-buffer offset-array encode inputs (`data: &[u8], offsets: &[i32/u32/i64], validity: Option<&[u8]>`) so Arrow / DuckDB / Polars callers avoid allocating a 16 B/row `Vec<&[u8]>` staging vector.
+- [x] Add zero-`unsafe` Arrow encode/decode extension traits (`FrseCodecArrowExt`, `FrseBlockArrowExt`) in the dedicated `crates/frse-arrow` crate targeting `StringArray` (`i32` offsets), `LargeStringArray` (`i64` offsets), `BinaryArray`, `LargeBinaryArray`, `StringViewArray` / `BinaryViewArray` (16B German Strings; zero-copy string bytes for `WholeDict`), and direct `DictionaryArray<UInt32Type>` export (`WholeDictExport` in `frse`).
+- [x] Add range/batch decode (`decode_range(start..end, ...)`, `copy_validity_range` in `frse`; `range_to_string_array` / `range_to_string_view_array` in `frse-arrow`) for 1024/2048-row vectorized execution engines.
+- [x] Add vectorized late materialization (`decode_indices(&[u32], ...)`, `copy_validity_indices` in `frse`; `take_to_string_array` / `take_to_string_view_array` in `frse-arrow`) hoisting `Level::new()` SIMD dispatch, LUT registers, and prefix cursors once across a selection vector, and provide exact-slice `decode_row_exact` without mandatory `+64B` caller padding.
 
-### 3.C. Wire Format v2: Framing, Integrity & Zero-Copy Lazy Loading
-- [ ] Add optional block integrity checksum (CRC32C / XXH3) via `ext_flags` and a self-framing length-prefixed envelope for streaming/concatenated storage.
-- [ ] Design a borrowed/zero-copy `FrseBlockRef<'a>` (or `bytes::Bytes`-backed) view with `O(1) + O(|dict|)` load on checksum-verified trusted pages (separating header/checksum verification from full-payload untrusted canonical scan so `O(1)` random access on cold/mmap pages is truly `O(1)`).
-- [ ] Upgrade `SeedDictionary` fingerprint to 128-bit (XXH3-128 / BLAKE3-128) in v2 and publish a formal wire specification + cross-language golden binary test vectors.
+### 3.C. Canonical Wire Format (`version = 1`): Framing, Integrity & Zero-Copy Lazy Loading
+- [x] Add optional block integrity checksum (pure-Rust slicing-by-8 Castagnoli CRC32C, zero `unsafe`) via `ext_flags` bit `1` (`EXT_HAS_CHECKSUM`); block framing/envelopes are intentionally left to host container formats (Parquet/Vortex/Iceberg/Lance).
+- [x] Design a borrowed/zero-copy `FrseBlockRef<'a>` view with `O(1) + O(|dict|)` load on checksum-verified (`from_bytes_checksummed`) and trusted (`from_bytes_trusted`) pages (separating header/checksum verification from full-payload untrusted canonical scan `from_bytes` so cold/mmap `O(1)` metadata, radix alphabet/skeleton pruning, and clean `Direct + SkeletonNibble16` random access are truly `O(1)`).
+- [x] Upgrade `SeedDictionary` fingerprint directly to 128-bit (pure-Rust deterministic SipHash-2-4-128) in canonical `version = 1` and publish formal wire specification (`WIRE_FORMAT.md`) + 6 pinned cross-language golden binary test vectors (`tests/integration/wire_golden.rs`).
 
 ### 3.D. Expanded Compressed-Domain Query & Pruning Surface
-- [ ] Add active selection-mask pushdown (`in_mask: Option<&[u64]>`) to all `filter_*` methods for conjunctive predicate evaluation.
-- [ ] Add missing SQL operators: `filter_le`, `filter_gt`, `filter_ge`, `filter_between`, `filter_ne`, `filter_in(&[&[u8]])`, `filter_ends_with`, and case-insensitive / UTF-8 collation hooks.
-- [ ] Add block-level pruning metadata/APIs: `min_value()`, `max_value()`, `might_contain()` (zone maps + `Alpha16`/`Alpha64` character-set rejection).
-- [ ] Add pluggable / vectorized batch hashing (`hash_all` with caller-chosen hasher or XXH3/AHash) alongside `hash_row`.
+- [x] Add active selection-mask pushdown (`in_mask: Option<&[u64]>`) to all `filter_*` methods for conjunctive predicate evaluation with word-skipping hot paths.
+- [x] Add missing SQL operators: `filter_le`, `filter_gt`, `filter_ge`, `filter_between`, `filter_ne`, `filter_in(&[&[u8]])`, `filter_ends_with`, `filter_is_null`, `filter_is_not_null`, ASCII case-insensitive filters (`filter_*_ignore_ascii_case`), and pluggable collation/predicate hooks (`Collation`, `BinaryCollation`, `AsciiCaseInsensitiveCollation`, `filter_with_collation`, `filter_predicate`).
+- [x] Add block-level pruning metadata/APIs: `min_value()`, `max_value()`, `might_contain()`, `might_contain_range()`, `might_contain_prefix()`, `might_contain_substring()` (lazily cached in-memory zone maps for host-container footers + `O(1)` `Alpha16`/`Alpha64`/`SkeletonTemplate` character-set rejection; see `ARCHITECTURE.md` and `WIRE_FORMAT.md` for the wire zone-map vs. external-footer tradeoff).
+- [x] Add pluggable / vectorized batch hashing (`hash_all`, `hash_all_with` with caller-chosen hasher) alongside `hash_row`.
 
 ### 3.E. Operational, API & Ecosystem Packaging
-- [ ] Provide fallible non-panicking `try_encode` / `try_encode_with_seed` (or `Result`-returning `encode` in pre-1.0 break) and support `> 4 GB` blocks if needed via `u64` offsets.
-- [ ] Add `cargo-fuzz` targets (`FrseBlock::from_bytes`, `SeedDictionary::from_bytes`) and differential `proptest` suites covering all modes, SIMD boundary lengths, and PFOR + `PrefixFrame` interactions.
-- [ ] Evaluate relaxing MSRV from `1.100.0` for wider Rust data-ecosystem compatibility (`arrow-rs` / `datafusion` / `vortex`), add crates.io package metadata (`description`, `keywords`, `categories`, `exclude`), optional `arrow` / C-ABI integration crates, and sync `OPEN_ISSUES.md` (currently references removed `AblationFlags` and old `src/block/query.rs` path).
+- [x] Make all `FrseCodec::encode*` methods directly fallible (`Result<FrseBlock, CodecError>`) in pre-1.0 clean break, rejecting invalid inputs and `> 4 GiB` / `> u32::MAX`-row inputs cleanly with `CodecError::{InvalidInput, LimitExceeded}` instead of panicking.
+- [x] Add `cargo-fuzz` targets (`fuzz/fuzz_targets/{frse_block_from_bytes,seed_dictionary_from_bytes,frse_block_ref_from_bytes}.rs`) and differential `proptest` suites (`tests/integration/property_differential.rs`) covering all modes, nullability, SIMD boundary lengths, and PFOR + `PrefixFrame` interactions.
+- [x] Relaxed MSRV from `1.100.0` to `1.89.0` (minimum required by `fearless_simd 1.3.0`, verified locally and enforced via a dedicated `msrv` CI job), added crates.io package metadata (`description`, `readme`, `keywords`, `categories`, `exclude`), isolated zero-`unsafe` Apache Arrow integration into a separate `crates/frse-arrow` workspace crate (avoiding SemVer coupling to `arrow-rs` major bumps; C-ABI deferred until needed), and synced `ARCHITECTURE.md` and `OPEN_ISSUES.md`.

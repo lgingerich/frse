@@ -85,7 +85,19 @@ impl<const N: usize> Alphabet<N> {
     }
 
     pub(crate) fn read_wire(reader: &mut WireReader<'_>) -> Result<Self, CodecError> {
-        Ok(Self::from_alpha(reader.read_array::<N>()?))
+        let alpha = reader.read_array::<N>()?;
+        let mut seen = [false; 256];
+        let mut digits = 0usize;
+        while digits < N && !seen[usize::from(alpha[digits])] {
+            seen[usize::from(alpha[digits])] = true;
+            digits += 1;
+        }
+        if alpha[digits..].iter().any(|&b| b != 0) {
+            return Err(CodecError::CorruptBlock {
+                detail: "alphabet has non-zero entries after first duplicate",
+            });
+        }
+        Ok(Self::from_alpha(alpha))
     }
 }
 
@@ -292,7 +304,13 @@ impl SkeletonTemplate {
             template_bytes[p] = reader.read_u8()?;
             m &= m - 1;
         }
-        Ok(Self::from_parts(total_len, template_bytes, const_mask))
+        let skel = Self::from_parts(total_len, template_bytes, const_mask);
+        if skel.var_len == 0 {
+            return Err(CodecError::CorruptBlock {
+                detail: "skeleton template has zero variable positions",
+            });
+        }
+        Ok(skel)
     }
 
     /// True iff `b` appears as one of this skeleton's constant delimiter bytes.
@@ -347,8 +365,9 @@ mod tests {
             b"deadbeefcafebabe0123456789abcdef",
             b"00112233445566778899aabbccddeeff",
         ];
-        let sample = RadixSample::from_rows(&hex);
-        let Some(Radix4Candidate::Nibble16 { alpha }) = Radix4Candidate::discover(&sample, &hex)
+        let sample = RadixSample::from_rows(hex.as_slice());
+        let Some(Radix4Candidate::Nibble16 { alpha }) =
+            Radix4Candidate::discover(&sample, &hex.as_slice())
         else {
             panic!("hex rows should discover uniform Nibble16");
         };

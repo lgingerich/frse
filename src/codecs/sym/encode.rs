@@ -10,6 +10,7 @@ use std::sync::Arc;
 use super::index::{PhraseIndex, Short2Map, read_le_prefix8};
 use super::train::{SymScratchSlot, with_sym_scratch};
 use super::{SymDict, SymWidth};
+use crate::util::input::RowSource;
 
 /// Zero-cost abstraction over the 2-byte symbol lookup table (`Short2Map` vs 64K direct LUT).
 trait Short2Lookup {
@@ -109,6 +110,18 @@ impl SymEncoder {
         src.iter().all(|&b| self.single[usize::from(b)] != u16::MAX)
     }
 
+    /// True iff every byte in every valid row of `rows` has a single-byte fallback code.
+    #[inline]
+    #[must_use]
+    pub(crate) fn covers_all_source<'a, R: RowSource<'a>>(&self, rows: &R) -> bool {
+        for i in 0..rows.len() {
+            if rows.is_valid(i) && !self.covers_all_bytes(rows.row(i)) {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Encode a single contiguous slice `src` into `out` (clears `out` first).
     #[inline]
     pub(crate) fn encode(&self, src: &[u8], out: &mut Vec<u8>) {
@@ -135,9 +148,9 @@ impl SymEncoder {
     /// - for `SymWidth::U8`, 1 token == 1 byte (`payload.len() == total_tokens`);
     /// - for `SymWidth::U12`, tokens are packed continuously across row boundaries with zero
     ///   per-row alignment padding (`payload.len() == (total_tokens * 3).div_ceil(2)`).
-    pub(crate) fn encode_rows_uniform(
+    pub(crate) fn encode_rows_uniform<'a, R: RowSource<'a>>(
         &self,
-        rows: &[&[u8]],
+        rows: &R,
         row_token_offsets: &mut Vec<u32>,
         payload: &mut Vec<u8>,
         scratch: Option<&mut SymScratchSlot>,
@@ -168,18 +181,28 @@ impl SymEncoder {
             let lut: &[u16] = guard.lut;
             match self.dict.width {
                 SymWidth::U8 => {
-                    for &src in rows {
+                    for i in 0..rows.len() {
                         row_token_offsets.push(payload.len() as u32);
-                        self.encode_u8_with(src, lut, payload);
+                        if rows.is_valid(i) {
+                            self.encode_u8_with(rows.row(i), lut, payload);
+                        }
                     }
                     row_token_offsets.push(payload.len() as u32);
                 }
                 SymWidth::U12 => {
                     let mut pending = u16::MAX;
                     let mut total_tokens = 0u32;
-                    for &src in rows {
+                    for i in 0..rows.len() {
                         row_token_offsets.push(total_tokens);
-                        self.encode_u12_stream(src, lut, payload, &mut pending, &mut total_tokens);
+                        if rows.is_valid(i) {
+                            self.encode_u12_stream(
+                                rows.row(i),
+                                lut,
+                                payload,
+                                &mut pending,
+                                &mut total_tokens,
+                            );
+                        }
                     }
                     row_token_offsets.push(total_tokens);
                     if pending != u16::MAX {

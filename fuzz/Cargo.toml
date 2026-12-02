@@ -1,0 +1,35 @@
+[package]
+name = "frse-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+frse = { path = ".." }
+
+[[bin]]
+name = "frse_block_from_bytes"
+path = "fuzz_targets/frse_block_from_bytes.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "seed_dictionary_from_bytes"
+path = "fuzz_targets/seed_dictionary_from_bytes.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "frse_block_ref_from_bytes"
+path = "fuzz_targets/frse_block_ref_from_bytes.rs"
+test = false
+doc = false
+bench = false

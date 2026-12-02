@@ -121,7 +121,9 @@ fn bench_frse(
     let mut enc_blocks = Vec::with_capacity(blocks.len());
     let mut comp_bytes = 0usize;
     for blk in blocks {
-        let b = codec.encode(blk);
+        let b = codec
+            .encode(blk)
+            .unwrap_or_else(|e| panic!("bench encode failed: {e}"));
         comp_bytes += b.compressed_bytes();
         enc_blocks.push(b);
     }
@@ -165,7 +167,7 @@ fn bench_frse(
     // Verify exact random-access roundtrip on first 64 queries
     if let Some(r0) = blocks.first() {
         for &r in &ra_ids[..ra_ids.len().min(64)] {
-            let len = b0.decode_row_into_slice(r as usize, row_buf);
+            let len = b0.decode_row_into_slice(r as usize, row_buf).unwrap_or(0);
             assert_eq!(
                 &row_buf[..len],
                 r0[r as usize],
@@ -176,7 +178,7 @@ fn bench_frse(
     let t_ra = Instant::now();
     let mut acc = 0u64;
     for &r in ra_ids {
-        let len = b0.decode_row_into_slice(r as usize, row_buf);
+        let len = b0.decode_row_into_slice(r as usize, row_buf).unwrap_or(0);
         acc += len as u64;
         if len > 0 {
             acc ^= u64::from(row_buf[0]);
@@ -616,7 +618,7 @@ pub fn run_official_synth() {
         let mut vec_cnt = 0usize;
         let mut op_cnt = 0usize;
         for (vb, ob) in vec_blocks.iter().zip(&op_blocks) {
-            vb.filter_contains(&needle, &mut bm);
+            vb.filter_contains(&needle, None, &mut bm);
             vec_cnt += bm.iter().map(|w| w.count_ones() as usize).sum::<usize>();
             op_cnt += ob.contains_count(&needle);
         }
@@ -632,7 +634,7 @@ pub fn run_official_synth() {
         let t_vc = Instant::now();
         while q_iters < 3 || t_vc.elapsed().as_secs_f64() < 0.03 {
             for vb in &vec_blocks {
-                vb.filter_contains(&needle, &mut bm);
+                vb.filter_contains(&needle, None, &mut bm);
                 cs ^= bm.first().copied().unwrap_or(0);
             }
             q_iters += 1;
@@ -919,7 +921,7 @@ pub fn run_real92(args: &[String]) {
         let t_vc = Instant::now();
         while q_iters < 2 || t_vc.elapsed().as_secs_f64() < 0.008 {
             for vb in &vec_blocks {
-                vb.filter_contains(&needle, &mut bm);
+                vb.filter_contains(&needle, None, &mut bm);
                 cs ^= bm.first().copied().unwrap_or(0);
             }
             q_iters += 1;

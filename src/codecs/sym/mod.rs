@@ -20,8 +20,11 @@ use std::sync::{Arc, OnceLock};
 
 pub(crate) use encode::SymEncoder;
 pub(crate) use query::{
-    Verdict, filter_contains_direct_sym, scan_sym_verdicts, sym_early_exit_cmp, sym_early_exit_eq,
-    sym_early_exit_starts_with, sym_u12_tokens_eq,
+    Verdict, filter_contains_direct_sym, filter_contains_direct_sym_ignore_ascii_case,
+    scan_sym_verdicts, sym_early_exit_cmp, sym_early_exit_ends_with,
+    sym_early_exit_ends_with_ignore_ascii_case, sym_early_exit_eq,
+    sym_early_exit_eq_ignore_ascii_case, sym_early_exit_starts_with,
+    sym_early_exit_starts_with_ignore_ascii_case, sym_u12_tokens_eq,
 };
 pub(crate) use train::{SymScratchSlot, release_sym_thread_scratch};
 
@@ -74,7 +77,7 @@ pub(crate) struct SymDict {
 ///
 /// Sharing a single `SeedDictionary` eliminates both per-page dictionary training time and
 /// per-page dictionary storage overhead on the wire. Each block encoded with an external seed
-/// records its 64-bit [`fingerprint`](Self::fingerprint) so mismatched seeds fail fast with
+/// records its 128-bit [`fingerprint`](Self::fingerprint) so mismatched seeds fail fast with
 /// [`CodecError::SeedMismatch`](crate::CodecError::SeedMismatch).
 ///
 /// Dictionaries trained with [`SymWidth::U12`] include fallback entries for all 256 single-byte
@@ -85,7 +88,7 @@ pub(crate) struct SymDict {
 pub struct SeedDictionary {
     pub(crate) dict: Arc<SymDict>,
     pub(super) encoder: Arc<OnceLock<SymEncoder>>,
-    pub(super) fingerprint: u64,
+    pub(super) fingerprint: u128,
 }
 
 impl SeedDictionary {
@@ -121,9 +124,9 @@ impl SeedDictionary {
         self.dict.width
     }
 
-    /// Deterministic 64-bit SipHash-2-4 fingerprint of the canonical dictionary wire bytes.
+    /// Deterministic 128-bit SipHash-2-4 fingerprint of the canonical dictionary wire bytes.
     #[must_use]
-    pub const fn fingerprint(&self) -> u64 {
+    pub const fn fingerprint(&self) -> u128 {
         self.fingerprint
     }
 }

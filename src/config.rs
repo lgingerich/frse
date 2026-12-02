@@ -1,8 +1,8 @@
-//! Numerical configuration parameters for [`FrseCodec`](crate::FrseCodec).
+//! Numerical and wire-feature configuration parameters for [`FrseCodec`](crate::FrseCodec).
 
-/// Numerical tuning parameters for [`FrseCodec`](crate::FrseCodec).
+/// Configuration parameters for [`FrseCodec`](crate::FrseCodec).
 ///
-/// All parameters are pure numerical constants — every block uses the same codec architecture and
+/// All parameters are plain value fields — every block uses the same codec architecture and
 /// fast paths regardless of configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CodecConfig {
@@ -17,6 +17,12 @@ pub struct CodecConfig {
     /// Lower values reduce dictionary training time and sample budget at a modest ratio cost;
     /// higher values train deeper phrases up to 16 bytes.
     pub train_rounds: u8,
+    /// Emit a trailing 4-byte CRC32C integrity checksum on serialized wire blocks (default `false`).
+    ///
+    /// Enabled via `ext_flags` bit `1` (`HAS_CHECKSUM`), allowing zero-copy
+    /// [`FrseBlockRef::from_bytes_checksummed`](crate::FrseBlockRef::from_bytes_checksummed)
+    /// verification on cold/mmap storage pages.
+    pub checksum: bool,
 }
 
 impl Default for CodecConfig {
@@ -24,6 +30,17 @@ impl Default for CodecConfig {
         Self {
             max_symbols: 4096,
             train_rounds: 4,
+            checksum: false,
         }
+    }
+}
+
+impl CodecConfig {
+    /// Enable or disable trailing CRC32C block integrity checksums.
+    #[inline]
+    #[must_use]
+    pub const fn with_checksum(mut self, checksum: bool) -> Self {
+        self.checksum = checksum;
+        self
     }
 }

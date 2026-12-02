@@ -31,7 +31,7 @@ fn short_high_entropy_rows_prefer_raw_over_inflated_sym() {
     let refs: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
     let raw_bytes: usize = refs.iter().map(|r| r.len()).sum();
 
-    let blk = FrseCodec::default().encode(&refs);
+    let blk = FrseCodec::default().encode(&refs).unwrap();
     assert_eq!(blk.residual_mode(), ResidualMode::Raw);
     // 11B header + (1 + 256)B row_lens + 4B payload len + raw_bytes.
     assert!(
@@ -65,7 +65,7 @@ fn prefix_frame_non_sym_residuals_skip_unprofitable_anchor_sym_dict() {
         .collect();
     let refs: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
 
-    let blk = FrseCodec::default().encode(&refs);
+    let blk = FrseCodec::default().encode(&refs).unwrap();
     assert_eq!(blk.anchor_mode(), AnchorMode::PrefixDict);
     assert!(matches!(
         blk.residual_mode(),
@@ -121,6 +121,7 @@ fn u12_seed_dictionary_covers_unseen_binary_bytes_on_future_pages() {
     let cfg = CodecConfig {
         max_symbols: 2048,
         train_rounds: 4,
+        checksum: false,
     };
     let seed = SeedDictionary::train(&train_refs, &cfg);
     assert_eq!(seed.sym_width(), SymWidth::U12);
@@ -140,8 +141,8 @@ fn u12_seed_dictionary_covers_unseen_binary_bytes_on_future_pages() {
     let page_refs: Vec<&[u8]> = page_storage.iter().map(Vec::as_slice).collect();
 
     let codec = FrseCodec::with_config(cfg);
-    let blk1 = codec.encode_with_seed(&page_refs, &seed);
-    let blk2 = codec.encode_with_seed(&page_refs, &rt_seed);
+    let blk1 = codec.encode_with_seed(&page_refs, &seed).unwrap();
+    let blk2 = codec.encode_with_seed(&page_refs, &rt_seed).unwrap();
     assert!(blk1.uses_external_seed());
     assert!(blk2.uses_external_seed());
     assert_eq!(blk1.to_bytes(), blk2.to_bytes());
@@ -170,14 +171,14 @@ fn whole_dict_uses_external_seed_dictionary_when_profitable() {
     let cfg = CodecConfig::default();
     let seed = SeedDictionary::train(&refs, &cfg);
     let codec = FrseCodec::with_config(cfg);
-    let blk = codec.encode_with_seed(&refs, &seed);
+    let blk = codec.encode_with_seed(&refs, &seed).unwrap();
 
     assert_eq!(blk.anchor_mode(), AnchorMode::WholeDict);
     assert!(blk.uses_external_seed());
     verify_block_roundtrip_and_queries(&blk, &refs, Some(&seed));
 
     // External seed must actually save wire bytes vs inline SymDict on the same WholeDict page.
-    let unseeded = codec.encode(&refs);
+    let unseeded = codec.encode(&refs).unwrap();
     assert_eq!(unseeded.anchor_mode(), AnchorMode::WholeDict);
     assert!(
         blk.compressed_bytes() < unseeded.compressed_bytes(),
@@ -201,8 +202,8 @@ fn explicit_codec_scratch_and_tls_release_are_bit_exact() {
         let rows = col.rows();
         let slice = &rows[..rows.len().min(400)];
 
-        let blk_tls = codec.encode(slice);
-        let blk_explicit = codec.encode_with_scratch(slice, &mut scratch);
+        let blk_tls = codec.encode(slice).unwrap();
+        let blk_explicit = codec.encode_with_scratch(slice, &mut scratch).unwrap();
         assert_eq!(
             blk_tls.to_bytes(),
             blk_explicit.to_bytes(),
@@ -220,8 +221,10 @@ fn explicit_codec_scratch_and_tls_release_are_bit_exact() {
         assert_eq!(offs_tls, offs_sc);
 
         let seed = SeedDictionary::train(slice, &cfg);
-        let blk_seed_tls = codec.encode_with_seed(slice, &seed);
-        let blk_seed_sc = codec.encode_with_seed_and_scratch(slice, &seed, &mut scratch);
+        let blk_seed_tls = codec.encode_with_seed(slice, &seed).unwrap();
+        let blk_seed_sc = codec
+            .encode_with_seed_and_scratch(slice, &seed, &mut scratch)
+            .unwrap();
         assert_eq!(
             blk_seed_tls.to_bytes(),
             blk_seed_sc.to_bytes(),
@@ -233,7 +236,7 @@ fn explicit_codec_scratch_and_tls_release_are_bit_exact() {
     release_thread_scratch();
     let col = generate_column(Regime::SortedUrls, 32 * 1024);
     let rows = col.rows();
-    let blk = codec.encode(&rows);
+    let blk = codec.encode(&rows).unwrap();
     verify_block_roundtrip_and_queries(&blk, &rows, None);
     release_thread_scratch();
 }
@@ -247,7 +250,7 @@ fn codec_scratch_allocates_lazily_only_on_first_use() {
     assert!(format!("{scratch:?}").contains("prefix_decode_allocated: false"));
 
     let codec = FrseCodec::default();
-    let empty = codec.encode_with_scratch(&[], &mut scratch);
+    let empty = codec.encode_with_scratch(&[], &mut scratch).unwrap();
     let mut out = Vec::new();
     let mut offs = Vec::new();
     empty.decode_all_with_scratch(&mut out, &mut offs, &mut scratch);
@@ -256,7 +259,7 @@ fn codec_scratch_allocates_lazily_only_on_first_use() {
 
     // Fast-path WholeDict (constant run) touches neither SymScratch nor PrefixDecodeScratch.
     let constant = vec![b"steady_state_value".as_slice(); 512];
-    let wd = codec.encode_with_scratch(&constant, &mut scratch);
+    let wd = codec.encode_with_scratch(&constant, &mut scratch).unwrap();
     assert_eq!(wd.anchor_mode(), AnchorMode::WholeDict);
     wd.decode_all_with_scratch(&mut out, &mut offs, &mut scratch);
     assert!(format!("{scratch:?}").contains("sym_allocated: false"));
@@ -265,7 +268,7 @@ fn codec_scratch_allocates_lazily_only_on_first_use() {
     // SortedUrls uses Stride8Prefix + Sym -> lazily allocates both buffers on demand.
     let urls = generate_column(Regime::SortedUrls, 64 * 1024);
     let url_rows = urls.rows();
-    let blk = codec.encode_with_scratch(&url_rows, &mut scratch);
+    let blk = codec.encode_with_scratch(&url_rows, &mut scratch).unwrap();
     assert!(format!("{scratch:?}").contains("sym_allocated: true"));
     blk.decode_all_with_scratch(&mut out, &mut offs, &mut scratch);
     assert!(format!("{scratch:?}").contains("prefix_decode_allocated: true"));
@@ -283,13 +286,13 @@ fn periodic_needles_after_partial_mismatch_match_in_contains_queries() {
         b"x/api/v1/api/v1/api/v1/end",
         b"z/api/v1/api/v2/end",
     ];
-    let blk = FrseCodec::default().encode(&rows);
+    let blk = FrseCodec::default().encode(&rows).unwrap();
     for (needle, expected_hits) in [
         (b"ababa".as_slice(), vec![0usize, 1, 2]),
         (b"/api/v1/api/v1".as_slice(), vec![4usize]),
     ] {
         let mut bm = Vec::new();
-        blk.filter_contains(needle, &mut bm);
+        blk.filter_contains(needle, None, &mut bm);
         for r in 0..rows.len() {
             let want = expected_hits.contains(&r);
             assert_eq!(blk.contains(r, needle), want, "contains({r}, {needle:?})");
@@ -374,7 +377,7 @@ fn skeleton_nibble16_simd_boundaries_with_and_without_pfor_exceptions() {
                 }
 
                 let refs: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
-                let blk = codec.encode(&refs);
+                let blk = codec.encode(&refs).unwrap();
                 assert_eq!(
                     blk.residual_mode(),
                     ResidualMode::SkeletonNibble16,
@@ -391,7 +394,7 @@ fn skeleton_nibble16_simd_boundaries_with_and_without_pfor_exceptions() {
                     b"EXCEPTION_ROW_OUTSIDE_ALPHA".as_slice(),
                     b"zzzz-nonexistent".as_slice(),
                 ] {
-                    blk.filter_eq(probe, &mut bm);
+                    blk.filter_eq(probe, None, &mut bm);
                     assert_bitmap_matches(&refs, &bm, |r| r == probe, &format!("{name}/eq"));
                 }
                 for pref in [
@@ -400,7 +403,7 @@ fn skeleton_nibble16_simd_boundaries_with_and_without_pfor_exceptions() {
                     &sample_row[..total_len.min(20)],
                     b"EXC".as_slice(),
                 ] {
-                    blk.filter_starts_with(pref, &mut bm);
+                    blk.filter_starts_with(pref, None, &mut bm);
                     assert_bitmap_matches(
                         &refs,
                         &bm,
@@ -414,7 +417,7 @@ fn skeleton_nibble16_simd_boundaries_with_and_without_pfor_exceptions() {
                     sample_row,
                     b"~".as_slice(),
                 ] {
-                    blk.filter_lt(bound, &mut bm);
+                    blk.filter_lt(bound, None, &mut bm);
                     assert_bitmap_matches(&refs, &bm, |r| r < bound, &format!("{name}/lt"));
                 }
                 for needle in [
@@ -423,7 +426,7 @@ fn skeleton_nibble16_simd_boundaries_with_and_without_pfor_exceptions() {
                     b"EXCEPTION".as_slice(),
                     b"000000".as_slice(),
                 ] {
-                    blk.filter_contains(needle, &mut bm);
+                    blk.filter_contains(needle, None, &mut bm);
                     assert_bitmap_matches(
                         &refs,
                         &bm,
@@ -468,7 +471,7 @@ fn nibble16_compressed_contains_across_odd_and_even_long_lengths() {
     storage[0] = b"OUTLIER_EXCEPTION_WITH_fed0".to_vec();
 
     let refs: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
-    let blk = FrseCodec::default().encode(&refs);
+    let blk = FrseCodec::default().encode(&refs).unwrap();
     assert_eq!(blk.anchor_mode(), AnchorMode::Direct);
     assert_eq!(blk.residual_mode(), ResidualMode::Nibble16);
     verify_block_roundtrip_and_queries(&blk, &refs, None);
@@ -486,7 +489,7 @@ fn nibble16_compressed_contains_across_odd_and_even_long_lengths() {
         b"OUTLIER",
         b"ffffffeeee",
     ] {
-        blk.filter_contains(needle, &mut bm);
+        blk.filter_contains(needle, None, &mut bm);
         assert_bitmap_matches(
             &refs,
             &bm,
@@ -522,7 +525,7 @@ fn whole_dict_filter_eq_encoded_blocks_across_bit_widths() {
             storage.push(vocab[(i * 7 + 3) % distinct].clone());
         }
         let refs: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
-        let blk = codec.encode(&refs);
+        let blk = codec.encode(&refs).unwrap();
         assert_eq!(
             blk.anchor_mode(),
             AnchorMode::WholeDict,
@@ -536,7 +539,7 @@ fn whole_dict_filter_eq_encoded_blocks_across_bit_widths() {
             vocab[distinct - 1].as_slice(),
             b"__missing_whole_dict_probe__".as_slice(),
         ] {
-            blk.filter_eq(probe, &mut bm);
+            blk.filter_eq(probe, None, &mut bm);
             assert_bitmap_matches(
                 &refs,
                 &bm,
@@ -576,7 +579,7 @@ fn filter_eq_prefix_dict_and_direct_sym_early_verdicts() {
         pd_storage.push(format!("{p}item_{v:016x}_{i}").into_bytes());
     }
     let pd_refs: Vec<&[u8]> = pd_storage.iter().map(Vec::as_slice).collect();
-    let pd_blk = FrseCodec::default().encode(&pd_refs);
+    let pd_blk = FrseCodec::default().encode(&pd_refs).unwrap();
     assert_eq!(pd_blk.anchor_mode(), AnchorMode::PrefixDict);
 
     let mut bm = Vec::new();
@@ -588,7 +591,7 @@ fn filter_eq_prefix_dict_and_direct_sym_early_verdicts() {
         format!("{}exact_mismt", prefixes[0]).as_bytes(), // same len, Undecided mismatch
         b"https://unknown.example.com/v9/",
     ] {
-        pd_blk.filter_eq(probe, &mut bm);
+        pd_blk.filter_eq(probe, None, &mut bm);
         assert_bitmap_matches(
             &pd_refs,
             &bm,
@@ -628,8 +631,9 @@ fn filter_eq_prefix_dict_and_direct_sym_early_verdicts() {
         let cfg = CodecConfig {
             max_symbols,
             train_rounds: 4,
+            checksum: false,
         };
-        let blk = FrseCodec::with_config(cfg).encode(&sym_refs);
+        let blk = FrseCodec::with_config(cfg).encode(&sym_refs).unwrap();
         assert_eq!(blk.anchor_mode(), AnchorMode::Direct);
         assert_eq!(blk.residual_mode(), ResidualMode::Sym);
         assert_eq!(blk.sym_width(), want_width);
@@ -643,7 +647,7 @@ fn filter_eq_prefix_dict_and_direct_sym_early_verdicts() {
             sym_refs[10],
             b"\xff\xfe_never_in_dict", // all-Reject early return
         ] {
-            blk.filter_eq(probe, &mut bm);
+            blk.filter_eq(probe, None, &mut bm);
             assert_bitmap_matches(
                 &sym_refs,
                 &bm,
@@ -684,7 +688,7 @@ fn filter_lt_stride8_prefix_early_verdicts_and_edge_cases() {
     storage.sort();
 
     let refs: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
-    let blk = FrseCodec::default().encode(&refs);
+    let blk = FrseCodec::default().encode(&refs).unwrap();
     assert_eq!(blk.anchor_mode(), AnchorMode::Stride8Prefix);
     verify_block_roundtrip_and_queries(&blk, &refs, None);
 
@@ -708,7 +712,7 @@ fn filter_lt_stride8_prefix_early_verdicts_and_edge_cases() {
         b"\xff",
     ];
     for &bound in bounds {
-        blk.filter_lt(bound, &mut bm);
+        blk.filter_lt(bound, None, &mut bm);
         assert_bitmap_matches(
             &refs,
             &bm,
@@ -735,7 +739,7 @@ fn prefix_cursor_tiers_32_64_and_long_roundtrip() {
             .collect();
         s8_storage.sort();
         let s8_refs: Vec<&[u8]> = s8_storage.iter().map(Vec::as_slice).collect();
-        let s8_blk = codec.encode(&s8_refs);
+        let s8_blk = codec.encode(&s8_refs).unwrap();
         assert_eq!(
             s8_blk.anchor_mode(),
             AnchorMode::Stride8Prefix,
@@ -766,7 +770,7 @@ fn prefix_cursor_tiers_32_64_and_long_roundtrip() {
             })
             .collect();
         let pd_refs: Vec<&[u8]> = pd_storage.iter().map(Vec::as_slice).collect();
-        let pd_blk = codec.encode(&pd_refs);
+        let pd_blk = codec.encode(&pd_refs).unwrap();
         assert_eq!(
             pd_blk.anchor_mode(),
             AnchorMode::PrefixDict,

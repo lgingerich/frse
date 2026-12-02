@@ -1,11 +1,15 @@
-//! Block-level sequential batch decoding and strict `O(1)` (`<= 1` hop) random access.
+//! Block-level sequential batch decoding, Arrow columnar targets, range/take late materialization,
+//! and strict `O(1)` (`<= 1` hop) random access.
 //!
 //! Submodules:
 //! - [`whole_dict`]: 4-quarter SIMD `WholeDict` decoder (writes output bytes and row offsets in
 //!   one pass).
 //! - [`framed`]: 4-quarter ILP decoders for `Direct`, `Stride8Prefix`, and `PrefixDict` blocks
 //!   across all residual codecs, including L1-batched two-pass `Prefix + Sym`.
+//! - [`columnar`]: Vectorized range/batch decode (`decode_range`) and hoisted-SIMD late
+//!   decode (`decode_range*`), and hoisted-SIMD late materialization (`decode_indices*`).
 
+mod columnar;
 mod framed;
 mod whole_dict;
 
@@ -20,6 +24,8 @@ use super::{
 use crate::codecs::radix::{
     NibbleSimdRegs, Radix64SimdRegs, SkeletonSimdRegs, decode_nibble16_simd, decode_radix64_simd,
 };
+use crate::errors::CodecError;
+use crate::util::bitmap::is_valid_bit;
 
 #[inline(always)]
 pub(super) fn split_quarters<T>(
@@ -40,6 +46,9 @@ impl FrseBlock {
     // ============================================================================================
 
     /// Decode the entire block sequentially into reusable `out` and `row_offsets`.
+    ///
+    /// For nullable blocks, `NULL` rows emit zero bytes (`row_offsets[r + 1] == row_offsets[r]`).
+    /// Inspect [`Self::validity_bitmap`] or [`Self::is_valid`] to distinguish `NULL` from `""`.
     pub fn decode_all(&self, out: &mut Vec<u8>, row_offsets: &mut Vec<u32>) {
         self.decode_all_impl(out, row_offsets, None);
     }
@@ -124,14 +133,27 @@ impl FrseBlock {
 
     /// Strict `O(|row_i|)` zero-allocation random-access decode directly into pre-allocated `dst`.
     ///
-    /// Returns the exact decoded byte length; bytes of `dst` past it are scratch space for
-    /// fixed-width SIMD stores.
+    /// Returns `None` if `row_id` is `NULL`, or `Some(len)` with the exact decoded byte length
+    /// (bytes of `dst` past `len` are scratch space for fixed-width SIMD stores).
     ///
     /// # Panics
     ///
-    /// Panics if `dst.len() < self.byte_len(row_id) + 64` or `row_id >= self.num_rows()`.
+    /// Panics if `row_id >= self.num_rows()`, or if `row_id` is valid and
+    /// `dst.len() < self.byte_len(row_id) + 64`.
     #[inline(always)]
-    pub fn decode_row_into_slice(&self, row_id: usize, dst: &mut [u8]) -> usize {
+    pub fn decode_row_into_slice(&self, row_id: usize, dst: &mut [u8]) -> Option<usize> {
+        if self.validity.is_some() {
+            assert!(row_id < self.num_rows, "row_id out of bounds");
+            if !is_valid_bit(self.validity.as_deref(), row_id) {
+                return None;
+            }
+        }
+        Some(self.decode_valid_row_into_slice(row_id, dst))
+    }
+
+    /// Inner unchecked-validity helper for `decode_row_into_slice` (zero overhead when non-null).
+    #[inline(always)]
+    pub(super) fn decode_valid_row_into_slice(&self, row_id: usize, dst: &mut [u8]) -> usize {
         match &self.data {
             BlockData::WholeDict { anchors, ids, .. } => {
                 let id = ids.get(row_id) as usize;
@@ -218,6 +240,9 @@ impl FrseBlock {
                             && let Some(raw) = exceptions.as_deref().and_then(|e| e.get(row_id))
                         {
                             rdst[..raw.len()].copy_from_slice(raw);
+                        } else if skel_plen == 0 {
+                            let tlen = usize::from(skeleton.total_len);
+                            rdst[..tlen].copy_from_slice(&skeleton.template_bytes[..tlen]);
                         } else {
                             dispatch!(Level::new(), simd => {
                                 let regs = NibbleSimdRegs::load(simd, alpha);
@@ -265,18 +290,182 @@ impl FrseBlock {
         }
     }
 
-    /// Strict `O(|row_i|)` random-access decode of a single row into a reusable `Vec<u8>`.
+    /// Strict `O(|row_i|)` zero-allocation random-access decode into an **exact-sized** caller
+    /// buffer (`dst.len() >= self.byte_len(row_id)` — **no `+64B` tail padding required**).
+    ///
+    /// Returns:
+    /// - `Ok(None)` if `row_id` is `NULL` (`dst` is untouched).
+    /// - `Ok(Some(len))` with the exact decoded byte length written into `dst[..len]`.
+    /// - `Err(CodecError::IndexOutOfBounds)` if `row_id >= self.num_rows()`.
+    /// - `Err(CodecError::BufferTooSmall)` if `dst.len() < self.byte_len(row_id)`.
     #[inline]
-    pub fn decode_row(&self, row_id: usize, out: &mut Vec<u8>) {
+    pub fn decode_row_exact(
+        &self,
+        row_id: usize,
+        dst: &mut [u8],
+    ) -> Result<Option<usize>, CodecError> {
+        if row_id >= self.num_rows {
+            return Err(CodecError::IndexOutOfBounds {
+                index: u32::try_from(row_id).unwrap_or(u32::MAX),
+                num_rows: self.num_rows,
+            });
+        }
+        if !is_valid_bit(self.validity.as_deref(), row_id) {
+            return Ok(None);
+        }
+        let total_len = self.byte_len(row_id);
+        if dst.len() < total_len {
+            return Err(CodecError::BufferTooSmall {
+                required: total_len,
+                provided: dst.len(),
+            });
+        }
+        if total_len == 0 {
+            return Ok(Some(0));
+        }
+
+        match &self.data {
+            BlockData::WholeDict { anchors, ids, .. } => {
+                let s = anchors.slice(ids.get(row_id) as usize);
+                dst[..total_len].copy_from_slice(s);
+            }
+            BlockData::Framed {
+                prefix,
+                row_out_offsets,
+                residuals,
+            } => {
+                let plen = prefix.as_ref().map_or(0, |p| {
+                    let s = p.prefix_slice(row_id);
+                    dst[..s.len()].copy_from_slice(s);
+                    s.len()
+                });
+                let rlen = total_len - plen;
+                if rlen == 0 {
+                    return Ok(Some(total_len));
+                }
+                let rdst = &mut dst[plen..total_len];
+                match residuals {
+                    ResidualData::Empty => {}
+                    ResidualData::Sym {
+                        dict,
+                        offsets,
+                        payload,
+                    } => {
+                        let ts = offsets[row_id] as usize;
+                        let te = offsets[row_id + 1] as usize;
+                        let written = dict.decode_ra_tokens_exact(payload, ts, te, rdst);
+                        debug_assert_eq!(written, rlen);
+                    }
+                    ResidualData::Raw { offsets, payload } => {
+                        let (ps, pe) = raw_row_span(offsets.as_deref(), row_out_offsets, row_id);
+                        rdst.copy_from_slice(&payload[ps..pe]);
+                    }
+                    ResidualData::Nibble16 {
+                        alpha,
+                        offsets,
+                        payload,
+                        exceptions,
+                    } => {
+                        let (ps, pe) = (offsets[row_id] as usize, offsets[row_id + 1] as usize);
+                        if ps == pe
+                            && let Some(raw) = exceptions.as_deref().and_then(|e| e.get(row_id))
+                        {
+                            rdst.copy_from_slice(raw);
+                        } else {
+                            dispatch!(Level::new(), simd => {
+                                let regs = NibbleSimdRegs::load(simd, alpha);
+                                decode_nibble16_simd(simd, &payload[ps..], rlen, regs, alpha, rdst);
+                            });
+                        }
+                    }
+                    ResidualData::SkeletonNibble16 {
+                        alpha,
+                        skeleton,
+                        offsets,
+                        payload,
+                        exceptions,
+                    } => {
+                        let skel_plen = usize::from(skeleton.var_len).div_ceil(2);
+                        let (ps, pe) = skel_row_span(offsets.as_deref(), skel_plen, row_id);
+                        if ps == pe
+                            && let Some(raw) = exceptions.as_deref().and_then(|e| e.get(row_id))
+                        {
+                            rdst.copy_from_slice(raw);
+                        } else if skel_plen == 0 {
+                            let tlen = usize::from(skeleton.total_len);
+                            rdst[..tlen].copy_from_slice(&skeleton.template_bytes[..tlen]);
+                        } else {
+                            dispatch!(Level::new(), simd => {
+                                let regs = NibbleSimdRegs::load(simd, alpha);
+                                let skel_regs = SkeletonSimdRegs::load(simd, skeleton);
+                                skeleton.decode_row_simd(
+                                    simd,
+                                    &payload[ps..],
+                                    regs,
+                                    skel_regs,
+                                    alpha,
+                                    rdst,
+                                );
+                            });
+                        }
+                    }
+                    ResidualData::Radix64 {
+                        alpha,
+                        offsets,
+                        payload,
+                        exceptions,
+                    } => {
+                        let (ps, pe) = (offsets[row_id] as usize, offsets[row_id + 1] as usize);
+                        if ps == pe
+                            && let Some(raw) = exceptions.as_deref().and_then(|e| e.get(row_id))
+                        {
+                            rdst.copy_from_slice(raw);
+                        } else {
+                            dispatch!(Level::new(), simd => {
+                                let regs = Radix64SimdRegs::load(simd, alpha);
+                                decode_radix64_simd(
+                                    simd,
+                                    &payload[ps..],
+                                    pe - ps,
+                                    rlen,
+                                    regs,
+                                    alpha,
+                                    rdst,
+                                );
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        Ok(Some(total_len))
+    }
+
+    /// Strict `O(|row_i|)` random-access decode of a single row into a reusable `Vec<u8>`.
+    ///
+    /// Returns `true` if `row_id` is non-null (writing its bytes into `out`), or `false` if
+    /// `row_id` is `NULL` (clearing `out`).
+    ///
+    /// # Panics
+    /// Panics if `row_id >= self.num_rows()`.
+    #[inline]
+    pub fn decode_row(&self, row_id: usize, out: &mut Vec<u8>) -> bool {
+        if self.validity.is_some() {
+            assert!(row_id < self.num_rows, "row_id out of bounds");
+            if !is_valid_bit(self.validity.as_deref(), row_id) {
+                out.clear();
+                return false;
+            }
+        }
         if let BlockData::WholeDict { anchors, ids, .. } = &self.data {
             out.clear();
             out.extend_from_slice(anchors.slice(ids.get(row_id) as usize));
-            return;
+            return true;
         }
         let total_len = self.byte_len(row_id);
         if total_len == 0 {
             out.clear();
-            return;
+            return true;
         }
         let Some(needed) = total_len.checked_add(64) else {
             panic!("decoded row buffer length overflow");
@@ -284,8 +473,9 @@ impl FrseBlock {
         if out.len() < needed {
             out.resize(needed, 0);
         }
-        let len = self.decode_row_into_slice(row_id, out);
+        let len = self.decode_valid_row_into_slice(row_id, out);
         out.truncate(len);
+        true
     }
 }
 
@@ -301,7 +491,7 @@ fn copy_prefix_fast(prefix: &PrefixFrame, r: usize, dst: &mut [u8]) -> usize {
 
 /// Fixed-width copy helper when both `src` and `dst` have at least `+64B` tail padding.
 #[inline(always)]
-fn copy_padded_slice(src: &[u8], len: usize, dst: &mut [u8]) {
+pub(super) fn copy_padded_slice(src: &[u8], len: usize, dst: &mut [u8]) {
     if len <= 16 {
         dst[..16].copy_from_slice(&src[..16]);
     } else if len <= 32 {

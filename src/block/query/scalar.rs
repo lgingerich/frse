@@ -1,16 +1,19 @@
-//! Scalar compressed-domain row operations (`byte_len`, `eq`, `row_eq`, `hash_row`,
-//! `starts_with`, `cmp_bound`, `lt`, `gt`, `cmp_rows`, `contains`).
+//! Scalar compressed-domain row operations and vectorized batch hashing with SQL three-valued
+//! `NULL` semantics.
 
 use std::cmp::Ordering;
 
 use super::super::{BlockData, FrseBlock, ResidualData, raw_row_span, row_len, skel_row_span};
+use crate::codecs::mini_block::GroupKind;
 use crate::codecs::sym::{
-    SymWidth, sym_early_exit_cmp, sym_early_exit_eq, sym_early_exit_starts_with, sym_u12_tokens_eq,
+    SymWidth, sym_early_exit_cmp, sym_early_exit_ends_with, sym_early_exit_eq,
+    sym_early_exit_starts_with, sym_u12_tokens_eq,
 };
+use crate::util::bitmap::{is_valid_bit, validity_word};
 use crate::util::bytes::{fnv1a_64, slice_contains};
 
 impl FrseBlock {
-    /// Exact uncompressed byte length of `row_id` in strict `O(1)` time.
+    /// Exact uncompressed byte length of `row_id` in strict `O(1)` time (`0` for `NULL` rows).
     #[inline(always)]
     #[must_use]
     pub fn byte_len(&self, row_id: usize) -> usize {
@@ -22,11 +25,37 @@ impl FrseBlock {
         }
     }
 
-    /// Exact equality check `row == needle` with `O(1)` length reject, 1-hop anchor prefix
-    /// short-circuit, and token-level early exit.
+    /// Exact equality check `row == needle` with SQL `NULL` semantics (`false` if `row_id` is
+    /// `NULL`), `O(1)` length reject, 1-hop anchor prefix short-circuit, and token early exit.
     #[inline]
     #[must_use]
     pub fn eq(&self, row_id: usize, needle: &[u8]) -> bool {
+        if self.validity.is_some() {
+            assert!(row_id < self.num_rows, "row_id out of bounds");
+            if !is_valid_bit(self.validity.as_deref(), row_id) {
+                return false;
+            }
+        }
+        self.eq_valid(row_id, needle)
+    }
+
+    /// Exact inequality check `row != needle` with SQL `NULL` semantics (`false` if `row_id` is
+    /// `NULL`).
+    #[inline]
+    #[must_use]
+    pub fn ne(&self, row_id: usize, needle: &[u8]) -> bool {
+        if self.validity.is_some() {
+            assert!(row_id < self.num_rows, "row_id out of bounds");
+            if !is_valid_bit(self.validity.as_deref(), row_id) {
+                return false;
+            }
+        }
+        !self.eq_valid(row_id, needle)
+    }
+
+    /// Inner equality check assuming `row_id` is known non-null.
+    #[inline]
+    pub(super) fn eq_valid(&self, row_id: usize, needle: &[u8]) -> bool {
         if self.byte_len(row_id) != needle.len() {
             return false;
         }
@@ -75,22 +104,32 @@ impl FrseBlock {
                     ResidualData::Nibble16 { .. }
                     | ResidualData::SkeletonNibble16 { .. }
                     | ResidualData::Radix64 { .. } => {
-                        self.with_decoded_row(row_id, |decoded| decoded == needle)
+                        self.with_decoded_valid_row(row_id, |decoded| decoded == needle)
                     }
                 }
             }
         }
     }
 
-    /// Exact row-to-row equality (`WholeDict` ID compare or canonical compressed-token compare).
-    ///
-    /// Note: on `Sym` blocks produced by [`crate::FrseCodec::encode`], deterministic greedy
-    /// parsing guarantees identical residuals have identical compressed tokens; adversarially
-    /// crafted wire payloads with non-greedy symbol spellings are not re-parsed on load.
+    /// Exact row-to-row equality (`WholeDict` ID compare or canonical compressed-token compare)
+    /// with SQL `NULL` semantics: returns `false` if either `id_a` or `id_b` is `NULL` (even when
+    /// `id_a == id_b`).
     #[inline]
     #[must_use]
     pub fn row_eq(&self, id_a: usize, id_b: usize) -> bool {
+        if self.validity.is_some() {
+            assert!(
+                id_a < self.num_rows && id_b < self.num_rows,
+                "row_id out of bounds"
+            );
+            if !is_valid_bit(self.validity.as_deref(), id_a)
+                || !is_valid_bit(self.validity.as_deref(), id_b)
+            {
+                return false;
+            }
+        }
         if id_a == id_b {
+            assert!(id_a < self.num_rows, "row_id out of bounds");
             return true;
         }
         match &self.data {
@@ -168,25 +207,146 @@ impl FrseBlock {
                         }
                     }
                 }
-                self.with_decoded_row(id_a, |a| self.with_decoded_row(id_b, |b| a == b))
+                self.with_decoded_valid_row(id_a, |a| self.with_decoded_valid_row(id_b, |b| a == b))
             }
         }
     }
 
-    /// 64-bit FNV-1a hash of `row_id` (`O(1)` lazily cached anchor hash in `WholeDict`).
+    /// 64-bit FNV-1a hash of `row_id` (`O(1)` lazily cached anchor hash in `WholeDict`), returning
+    /// `None` if `row_id` is `NULL`.
     #[inline]
     #[must_use]
-    pub fn hash_row(&self, row_id: usize) -> u64 {
-        if let BlockData::WholeDict { anchors, ids, .. } = &self.data {
-            return anchors.hashes()[ids.get(row_id) as usize];
+    pub fn hash_row(&self, row_id: usize) -> Option<u64> {
+        if self.validity.is_some() {
+            assert!(row_id < self.num_rows, "row_id out of bounds");
+            if !is_valid_bit(self.validity.as_deref(), row_id) {
+                return None;
+            }
         }
-        self.with_decoded_row(row_id, fnv1a_64)
+        if let BlockData::WholeDict { anchors, ids, .. } = &self.data {
+            return Some(anchors.hashes()[ids.get(row_id) as usize]);
+        }
+        Some(self.with_decoded_valid_row(row_id, fnv1a_64))
     }
 
-    /// Exact prefix check `row.starts_with(prefix)` with anchor short-circuit and early exit.
+    /// Vectorized batch 64-bit FNV-1a hashing across all rows into `out` (`out.len() == num_rows`).
+    ///
+    /// - For `WholeDict`, reuses lazily cached per-anchor FNV-1a hashes and broadcasts across
+    ///   64-row mini-blocks without rehashing duplicate values.
+    /// - For `NULL` rows, writes `0u64` (inspect [`Self::validity_bitmap`] to identify `NULL`s).
+    pub fn hash_all(&self, out: &mut Vec<u64>) {
+        if let BlockData::WholeDict { anchors, ids, .. } = &self.data {
+            let hashes = anchors.hashes();
+            broadcast_whole_dict_hashes(hashes, ids, self.num_rows, self.validity.as_deref(), out);
+            return;
+        }
+        self.hash_all_with(fnv1a_64, out);
+    }
+
+    /// Vectorized batch hashing across all rows using a caller-supplied hash function `hasher`
+    /// (e.g. `ahash`, `xxh3`, `wyhash`, `SipHash`, or DuckDB/DataFusion join hashers).
+    ///
+    /// - For `WholeDict`, invokes `hasher` **once per distinct dictionary entry** and broadcasts
+    ///   the resulting hashes across all `num_rows` rows.
+    /// - For `Direct + Raw`, hashes each row slice in place with zero copy.
+    /// - For other framed modes, decodes in L1/L2-friendly 2048-row batches and hashes directly.
+    /// - For `NULL` rows, writes `0u64` without invoking `hasher`.
+    pub fn hash_all_with<F>(&self, mut hasher: F, out: &mut Vec<u64>)
+    where
+        F: FnMut(&[u8]) -> u64,
+    {
+        out.clear();
+        if self.num_rows == 0 {
+            return;
+        }
+        out.reserve(self.num_rows);
+        let validity = self.validity.as_deref();
+
+        match &self.data {
+            BlockData::WholeDict { anchors, ids, .. } => {
+                let mut anchor_hashes = Vec::with_capacity(anchors.count());
+                for a in 0..anchors.count() {
+                    anchor_hashes.push(hasher(anchors.slice(a)));
+                }
+                broadcast_whole_dict_hashes(&anchor_hashes, ids, self.num_rows, validity, out);
+            }
+            BlockData::Framed {
+                prefix: None,
+                row_out_offsets,
+                residuals: ResidualData::Raw { offsets, payload },
+            } => {
+                let offs_ref = offsets.as_deref();
+                for r in 0..self.num_rows {
+                    if !is_valid_bit(validity, r) {
+                        out.push(0);
+                    } else {
+                        let (ps, pe) = raw_row_span(offs_ref, row_out_offsets, r);
+                        out.push(hasher(&payload[ps..pe]));
+                    }
+                }
+            }
+            BlockData::Framed {
+                prefix: None,
+                residuals: ResidualData::Empty,
+                ..
+            } => {
+                let empty_hash = if self.valid_count() > 0 {
+                    hasher(b"")
+                } else {
+                    0
+                };
+                if let Some(val) = validity {
+                    for r in 0..self.num_rows {
+                        out.push(if is_valid_bit(Some(val), r) {
+                            empty_hash
+                        } else {
+                            0
+                        });
+                    }
+                } else {
+                    out.resize(self.num_rows, empty_hash);
+                }
+            }
+            BlockData::Framed { .. } => {
+                const BATCH: usize = 2048;
+                let mut buf = Vec::new();
+                let mut offs = Vec::new();
+                let mut start = 0usize;
+                while start < self.num_rows {
+                    let end = (start + BATCH).min(self.num_rows);
+                    let _ = self.decode_range(start..end, &mut buf, &mut offs);
+                    for i in 0..(end - start) {
+                        let r = start + i;
+                        if !is_valid_bit(validity, r) {
+                            out.push(0);
+                        } else {
+                            let s = offs[i] as usize;
+                            let e = offs[i + 1] as usize;
+                            out.push(hasher(&buf[s..e]));
+                        }
+                    }
+                    start = end;
+                }
+            }
+        }
+    }
+
+    /// Exact prefix check `row.starts_with(prefix)` with SQL `NULL` semantics (`false` if `row_id`
+    /// is `NULL`), anchor short-circuit, and early exit.
     #[inline]
     #[must_use]
     pub fn starts_with(&self, row_id: usize, prefix_needle: &[u8]) -> bool {
+        if self.validity.is_some() {
+            assert!(row_id < self.num_rows, "row_id out of bounds");
+            if !is_valid_bit(self.validity.as_deref(), row_id) {
+                return false;
+            }
+        }
+        self.starts_with_valid(row_id, prefix_needle)
+    }
+
+    #[inline]
+    pub(super) fn starts_with_valid(&self, row_id: usize, prefix_needle: &[u8]) -> bool {
         if prefix_needle.is_empty() {
             return true;
         }
@@ -230,18 +390,130 @@ impl FrseBlock {
                     ),
                     ResidualData::Nibble16 { .. }
                     | ResidualData::SkeletonNibble16 { .. }
-                    | ResidualData::Radix64 { .. } => {
-                        self.with_decoded_row(row_id, |decoded| decoded.starts_with(prefix_needle))
+                    | ResidualData::Radix64 { .. } => self
+                        .with_decoded_valid_row(row_id, |decoded| {
+                            decoded.starts_with(prefix_needle)
+                        }),
+                }
+            }
+        }
+    }
+
+    /// Exact suffix check `row.ends_with(suffix)` with SQL `NULL` semantics (`false` if `row_id`
+    /// is `NULL`) and `O(|suffix|)` backward token early exit on `Sym` blocks.
+    #[inline]
+    #[must_use]
+    pub fn ends_with(&self, row_id: usize, suffix_needle: &[u8]) -> bool {
+        if self.validity.is_some() {
+            assert!(row_id < self.num_rows, "row_id out of bounds");
+            if !is_valid_bit(self.validity.as_deref(), row_id) {
+                return false;
+            }
+        }
+        self.ends_with_valid(row_id, suffix_needle)
+    }
+
+    #[inline]
+    pub(super) fn ends_with_valid(&self, row_id: usize, suffix_needle: &[u8]) -> bool {
+        if suffix_needle.is_empty() {
+            return true;
+        }
+        let total_len = self.byte_len(row_id);
+        if total_len < suffix_needle.len() {
+            return false;
+        }
+        match &self.data {
+            BlockData::WholeDict { anchors, ids, .. } => anchors
+                .slice(ids.get(row_id) as usize)
+                .ends_with(suffix_needle),
+            BlockData::Framed {
+                prefix,
+                row_out_offsets,
+                residuals,
+            } => {
+                let pslice = prefix.as_ref().map_or(&[][..], |p| p.prefix_slice(row_id));
+                let rlen = total_len - pslice.len();
+                if suffix_needle.len() <= rlen {
+                    match residuals {
+                        ResidualData::Empty => false,
+                        ResidualData::Raw { offsets, payload } => {
+                            let (ps, pe) =
+                                raw_row_span(offsets.as_deref(), row_out_offsets, row_id);
+                            payload[ps..pe].ends_with(suffix_needle)
+                        }
+                        ResidualData::Sym {
+                            dict,
+                            offsets,
+                            payload,
+                        } => sym_early_exit_ends_with(
+                            dict,
+                            payload,
+                            offsets[row_id] as usize,
+                            offsets[row_id + 1] as usize,
+                            suffix_needle,
+                        ),
+                        ResidualData::Nibble16 { .. }
+                        | ResidualData::SkeletonNibble16 { .. }
+                        | ResidualData::Radix64 { .. } => self
+                            .with_decoded_valid_row(row_id, |decoded| {
+                                decoded.ends_with(suffix_needle)
+                            }),
+                    }
+                } else {
+                    let need_pref = suffix_needle.len() - rlen;
+                    if !pslice.ends_with(&suffix_needle[..need_pref]) {
+                        return false;
+                    }
+                    let rem_suf = &suffix_needle[need_pref..];
+                    if rem_suf.is_empty() {
+                        return true;
+                    }
+                    match residuals {
+                        ResidualData::Empty => false,
+                        ResidualData::Raw { offsets, payload } => {
+                            let (ps, pe) =
+                                raw_row_span(offsets.as_deref(), row_out_offsets, row_id);
+                            &payload[ps..pe] == rem_suf
+                        }
+                        ResidualData::Sym {
+                            dict,
+                            offsets,
+                            payload,
+                        } => sym_early_exit_eq(
+                            dict,
+                            payload,
+                            offsets[row_id] as usize,
+                            offsets[row_id + 1] as usize,
+                            rem_suf,
+                        ),
+                        ResidualData::Nibble16 { .. }
+                        | ResidualData::SkeletonNibble16 { .. }
+                        | ResidualData::Radix64 { .. } => self
+                            .with_decoded_valid_row(row_id, |decoded| {
+                                decoded.ends_with(suffix_needle)
+                            }),
                     }
                 }
             }
         }
     }
 
-    /// Lexicographic comparison `row.cmp(bound)` with anchor short-circuit and token early exit.
+    /// Lexicographic comparison `row.cmp(bound)` returning `None` if `row_id` is `NULL`, with
+    /// anchor short-circuit and token early exit.
     #[inline]
     #[must_use]
-    pub fn cmp_bound(&self, row_id: usize, bound: &[u8]) -> Ordering {
+    pub fn cmp_bound(&self, row_id: usize, bound: &[u8]) -> Option<Ordering> {
+        if self.validity.is_some() {
+            assert!(row_id < self.num_rows, "row_id out of bounds");
+            if !is_valid_bit(self.validity.as_deref(), row_id) {
+                return None;
+            }
+        }
+        Some(self.cmp_bound_valid(row_id, bound))
+    }
+
+    #[inline]
+    pub(super) fn cmp_bound_valid(&self, row_id: usize, bound: &[u8]) -> Ordering {
         match &self.data {
             BlockData::WholeDict { anchors, ids, .. } => {
                 anchors.slice(ids.get(row_id) as usize).cmp(bound)
@@ -281,49 +553,87 @@ impl FrseBlock {
                     ResidualData::Nibble16 { .. }
                     | ResidualData::SkeletonNibble16 { .. }
                     | ResidualData::Radix64 { .. } => {
-                        self.with_decoded_row(row_id, |decoded| decoded.cmp(bound))
+                        self.with_decoded_valid_row(row_id, |decoded| decoded.cmp(bound))
                     }
                 }
             }
         }
     }
 
-    /// Exact lexicographic less-than check `row < bound`.
+    /// Exact lexicographic less-than check `row < bound` (`false` if `NULL`).
     #[inline]
     #[must_use]
     pub fn lt(&self, row_id: usize, bound: &[u8]) -> bool {
-        self.cmp_bound(row_id, bound) == Ordering::Less
+        self.cmp_bound(row_id, bound) == Some(Ordering::Less)
     }
 
-    /// Exact lexicographic greater-than check `row > bound`.
+    /// Exact lexicographic less-than-or-equal check `row <= bound` (`false` if `NULL`).
+    #[inline]
+    #[must_use]
+    pub fn le(&self, row_id: usize, bound: &[u8]) -> bool {
+        matches!(
+            self.cmp_bound(row_id, bound),
+            Some(Ordering::Less | Ordering::Equal)
+        )
+    }
+
+    /// Exact lexicographic greater-than check `row > bound` (`false` if `NULL`).
     #[inline]
     #[must_use]
     pub fn gt(&self, row_id: usize, bound: &[u8]) -> bool {
-        self.cmp_bound(row_id, bound) == Ordering::Greater
+        self.cmp_bound(row_id, bound) == Some(Ordering::Greater)
     }
 
-    /// Exact lexicographic comparison between two rows in this block.
+    /// Exact lexicographic greater-than-or-equal check `row >= bound` (`false` if `NULL`).
     #[inline]
     #[must_use]
-    pub fn cmp_rows(&self, id_a: usize, id_b: usize) -> Ordering {
+    pub fn ge(&self, row_id: usize, bound: &[u8]) -> bool {
+        matches!(
+            self.cmp_bound(row_id, bound),
+            Some(Ordering::Greater | Ordering::Equal)
+        )
+    }
+
+    /// Exact lexicographic comparison between two rows in this block (`None` if either is `NULL`).
+    #[inline]
+    #[must_use]
+    pub fn cmp_rows(&self, id_a: usize, id_b: usize) -> Option<Ordering> {
+        if self.validity.is_some() {
+            assert!(
+                id_a < self.num_rows && id_b < self.num_rows,
+                "row_id out of bounds"
+            );
+            if !is_valid_bit(self.validity.as_deref(), id_a)
+                || !is_valid_bit(self.validity.as_deref(), id_b)
+            {
+                return None;
+            }
+        }
         if id_a == id_b {
-            return Ordering::Equal;
+            assert!(id_a < self.num_rows, "row_id out of bounds");
+            return Some(Ordering::Equal);
         }
         if let BlockData::WholeDict { anchors, ids, .. } = &self.data {
             let (ia, ib) = (ids.get(id_a) as usize, ids.get(id_b) as usize);
-            return if ia == ib {
+            return Some(if ia == ib {
                 Ordering::Equal
             } else {
                 anchors.slice(ia).cmp(anchors.slice(ib))
-            };
+            });
         }
-        self.with_decoded_row(id_a, |a| self.with_decoded_row(id_b, |b| a.cmp(b)))
+        Some(self.with_decoded_valid_row(id_a, |a| self.with_decoded_valid_row(id_b, |b| a.cmp(b))))
     }
 
-    /// Exact single-row substring check `row.contains(needle)`.
+    /// Exact single-row substring check `row.contains(needle)` (`false` if `row_id` is `NULL`).
     #[inline]
     #[must_use]
     pub fn contains(&self, row_id: usize, needle: &[u8]) -> bool {
+        if self.validity.is_some() {
+            assert!(row_id < self.num_rows, "row_id out of bounds");
+            if !is_valid_bit(self.validity.as_deref(), row_id) {
+                return false;
+            }
+        }
         if needle.is_empty() {
             return true;
         }
@@ -333,6 +643,52 @@ impl FrseBlock {
         if let BlockData::WholeDict { anchors, ids, .. } = &self.data {
             return slice_contains(anchors.slice(ids.get(row_id) as usize), needle);
         }
-        self.with_decoded_row(row_id, |decoded| slice_contains(decoded, needle))
+        self.with_decoded_valid_row(row_id, |decoded| slice_contains(decoded, needle))
+    }
+}
+
+/// Broadcast per-anchor 64-bit hashes across all 64-row mini-blocks (`0` for `NULL` rows).
+fn broadcast_whole_dict_hashes(
+    anchor_hashes: &[u64],
+    ids: &crate::codecs::mini_block::MiniBlockIds,
+    num_rows: usize,
+    validity: Option<&[u8]>,
+    out: &mut Vec<u64>,
+) {
+    out.clear();
+    out.reserve(num_rows);
+    let mut grp_ids = [0u32; 64];
+    for g in 0..ids.group_count() {
+        let count = (num_rows - g * 64).min(64);
+        let vw = validity_word(validity, g, num_rows);
+        let all_valid = count == 64 && vw == u64::MAX || (count < 64 && vw == (1u64 << count) - 1);
+        match ids.group_kind(g) {
+            GroupKind::Constant(c) => {
+                let h = anchor_hashes[c as usize];
+                if all_valid {
+                    out.resize(out.len() + count, h);
+                } else {
+                    for lane in 0..count {
+                        out.push(if ((vw >> lane) & 1) != 0 { h } else { 0 });
+                    }
+                }
+            }
+            GroupKind::Packed => {
+                ids.unpack_group(g, count, &mut grp_ids);
+                if all_valid {
+                    for &id in grp_ids.iter().take(count) {
+                        out.push(anchor_hashes[id as usize]);
+                    }
+                } else {
+                    for (lane, &id) in grp_ids.iter().take(count).enumerate() {
+                        out.push(if ((vw >> lane) & 1) != 0 {
+                            anchor_hashes[id as usize]
+                        } else {
+                            0
+                        });
+                    }
+                }
+            }
+        }
     }
 }

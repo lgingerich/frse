@@ -1,31 +1,51 @@
-//! Core FRSE columnar string block ([`FrseCodec`], [`FrseBlock`]) orchestrating 1-hop anchor
-//! framing, uniform residual coding, wire framing, SIMD decoding, and compressed-domain queries.
+//! Core FRSE columnar string block ([`FrseCodec`], [`FrseBlock`], [`FrseBlockRef`]) orchestrating
+//! 1-hop anchor framing, uniform residual coding, wire serialization, SIMD decoding, and
+//! compressed-domain queries.
 //!
 //! Submodules:
 //! - [`encode`]: Contiguous sampling, MDL anchor/residual selection, and per-mode block encoders.
-//! - [`wire`]: Exact `FRSE` serialization (`WireSink`) and hardened untrusted deserialization.
-//! - [`decode`]: 4-quarter ILP `fearless_simd` batch decoders and strict `O(1)` random access.
-//! - [`query`]: Scalar predicates and vectorized bitmap filters directly over compressed blocks.
+//! - [`wire`]: Exact `FRSE` serialization (`WireSink`), CRC32C integrity, and hardened untrusted
+//!   deserialization.
+//! - [`block_ref`]: Zero-copy borrowed [`FrseBlockRef`] view with `O(1) + O(|dict|)` trusted /
+//!   checksummed loading.
+//! - [`decode`]: 4-quarter ILP `fearless_simd` batch decoders, columnar flat-buffer targets,
+//!   range/take late materialization, and strict `O(1)` random access.
+//! - [`query`]: Scalar predicates, vectorized bitmap filters with selection-mask pushdown,
+//!   block-level zone-map/alphabet pruning, and batch hashing.
 
+mod block_ref;
 mod decode;
 mod encode;
 mod query;
 mod wire;
 
+use std::cmp::Ordering;
 use std::fmt;
+use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
-use crate::codecs::mini_block::MiniBlockIds;
+pub use block_ref::FrseBlockRef;
+pub use wire::verify_block_checksum;
+
+use crate::codecs::mini_block::{GroupKind, MiniBlockIds};
 use crate::codecs::radix::{Alpha16, Alpha64, RadixExceptions, SkeletonTemplate};
 use crate::codecs::sym::{
     SeedDictionary, SymDict, SymScratchSlot, SymWidth, release_sym_thread_scratch,
 };
 use crate::config::CodecConfig;
 use crate::errors::CodecError;
+use crate::util::bitmap::is_valid_bit;
 use crate::util::bytes::fnv1a_64;
+use crate::util::input::{ColumnOffset, FlatRows, SliceRows};
 
 pub(super) const WIRE_MAGIC: [u8; 4] = *b"FRSE";
 pub(super) const WIRE_VERSION: u8 = 1;
+
+/// `ext_flags` bit 0: block carries an Arrow-compatible LSB-first validity bitmap (`null_count > 0`).
+pub(super) const EXT_HAS_NULLS: u8 = 0x01;
+/// `ext_flags` bit 1: block carries a trailing 4-byte little-endian CRC32C checksum.
+pub(super) const EXT_HAS_CHECKSUM: u8 = 0x02;
+pub(super) const EXT_KNOWN_MASK: u8 = EXT_HAS_NULLS | EXT_HAS_CHECKSUM;
 
 /// Reusable encode/decode scratch workspace eliminating thread-local scratch allocations.
 ///
@@ -149,6 +169,217 @@ impl TryFrom<u8> for AnchorMode {
     }
 }
 
+/// Zero-copy dictionary export handle for [`AnchorMode::WholeDict`] blocks.
+///
+/// Allows columnar query engines (Arrow `DictionaryArray<UInt32Type>`, DuckDB, Velox) to
+/// consume the deduplicated dictionary values directly without materializing expanded row strings
+/// and unpack compact `u32` row IDs on demand.
+#[derive(Debug, Clone, Copy)]
+pub struct WholeDictExport<'a> {
+    dict_data: &'a [u8],
+    dict_offsets: &'a [u32],
+    ids: &'a MiniBlockIds,
+    num_rows: usize,
+    validity: Option<&'a [u8]>,
+}
+
+impl<'a> WholeDictExport<'a> {
+    /// Contiguous UTF-8 / binary dictionary values buffer (exact unpadded length).
+    #[inline]
+    #[must_use]
+    pub const fn dict_data(&self) -> &'a [u8] {
+        self.dict_data
+    }
+
+    /// Prefix-sum byte offsets into [`Self::dict_data`] (`dict_count() + 1` entries).
+    #[inline]
+    #[must_use]
+    pub const fn dict_offsets(&self) -> &'a [u32] {
+        self.dict_offsets
+    }
+
+    /// Number of distinct dictionary entries.
+    #[inline]
+    #[must_use]
+    pub const fn dict_count(&self) -> usize {
+        self.dict_offsets.len().saturating_sub(1)
+    }
+
+    /// Borrow dictionary entry `dict_id`.
+    ///
+    /// # Panics
+    /// Panics if `dict_id >= self.dict_count()`.
+    #[inline]
+    #[must_use]
+    pub fn value(&self, dict_id: usize) -> &'a [u8] {
+        let s = self.dict_offsets[dict_id] as usize;
+        let e = self.dict_offsets[dict_id + 1] as usize;
+        &self.dict_data[s..e]
+    }
+
+    /// Total number of rows in the block.
+    #[inline]
+    #[must_use]
+    pub const fn num_rows(&self) -> usize {
+        self.num_rows
+    }
+
+    /// Optional Arrow-compatible LSB-first validity bitmap (`None` when non-nullable).
+    #[inline]
+    #[must_use]
+    pub const fn validity_bitmap(&self) -> Option<&'a [u8]> {
+        self.validity
+    }
+
+    /// `O(1)` dictionary ID lookup for `row_id`.
+    ///
+    /// # Panics
+    /// Panics if `row_id >= self.num_rows()`.
+    #[inline]
+    #[must_use]
+    pub fn id_at(&self, row_id: usize) -> u32 {
+        assert!(row_id < self.num_rows, "row_id out of bounds");
+        self.ids.get(row_id)
+    }
+
+    /// Unpack all `num_rows` dictionary IDs into `out` (`out.len() >= num_rows`).
+    ///
+    /// # Panics
+    /// Panics if `out.len() < self.num_rows()`.
+    pub fn unpack_ids(&self, out: &mut [u32]) {
+        assert!(
+            out.len() >= self.num_rows,
+            "out slice smaller than num_rows"
+        );
+        self.unpack_ids_range(0..self.num_rows, &mut out[..self.num_rows]);
+    }
+
+    /// Unpack dictionary IDs for `range` into `out` (`out.len() >= range.len()`).
+    ///
+    /// # Panics
+    /// Panics if `range` is out of bounds or `out.len() < range.len()`.
+    pub fn unpack_ids_range(&self, range: Range<usize>, out: &mut [u32]) {
+        assert!(
+            range.start <= range.end && range.end <= self.num_rows,
+            "range out of bounds"
+        );
+        let len = range.end - range.start;
+        assert!(out.len() >= len, "out slice smaller than range length");
+        if len == 0 {
+            return;
+        }
+        let mut pos = range.start;
+        let mut dst = 0usize;
+        let mut grp_buf = [0u32; 64];
+        while pos < range.end {
+            let g = pos >> 6;
+            let lane = pos & 63;
+            let grp_total = (self.num_rows - (g << 6)).min(64);
+            let take = (grp_total - lane).min(range.end - pos);
+            match self.ids.group_kind(g) {
+                GroupKind::Constant(c) => {
+                    out[dst..dst + take].fill(c);
+                }
+                GroupKind::Packed => {
+                    if lane == 0
+                        && let Some(chunk) = out[dst..].first_chunk_mut::<64>()
+                        && take == 64
+                    {
+                        self.ids.unpack_group(g, 64, chunk);
+                    } else {
+                        self.ids.unpack_group(g, grp_total, &mut grp_buf);
+                        out[dst..dst + take].copy_from_slice(&grp_buf[lane..lane + take]);
+                    }
+                }
+            }
+            pos += take;
+            dst += take;
+        }
+    }
+}
+
+/// Comparison operator for [`FrseBlock::filter_with_collation`] and generic range/equality queries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompareOp {
+    /// Equal (`=`)
+    Eq,
+    /// Not equal (`!=` / `<>`)
+    Ne,
+    /// Strictly less than (`<`)
+    Lt,
+    /// Less than or equal (`<=`)
+    Le,
+    /// Strictly greater than (`>`)
+    Gt,
+    /// Greater than or equal (`>=`)
+    Ge,
+}
+
+impl CompareOp {
+    #[inline(always)]
+    #[must_use]
+    pub(crate) const fn matches(self, ord: Ordering) -> bool {
+        match self {
+            Self::Eq => matches!(ord, Ordering::Equal),
+            Self::Ne => !matches!(ord, Ordering::Equal),
+            Self::Lt => matches!(ord, Ordering::Less),
+            Self::Le => matches!(ord, Ordering::Less | Ordering::Equal),
+            Self::Gt => matches!(ord, Ordering::Greater),
+            Self::Ge => matches!(ord, Ordering::Greater | Ordering::Equal),
+        }
+    }
+}
+
+/// Pluggable string collation hook for custom SQL / ICU / case-insensitive comparison filters.
+pub trait Collation {
+    /// Compare two byte slices under this collation's total order.
+    fn compare(&self, a: &[u8], b: &[u8]) -> Ordering;
+
+    /// Check equality under this collation (defaults to `compare(a, b) == Ordering::Equal`).
+    #[inline]
+    fn eq(&self, a: &[u8], b: &[u8]) -> bool {
+        self.compare(a, b) == Ordering::Equal
+    }
+}
+
+/// Standard unsigned byte-order (UTF-8 code-point order) collation.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BinaryCollation;
+
+impl Collation for BinaryCollation {
+    #[inline(always)]
+    fn compare(&self, a: &[u8], b: &[u8]) -> Ordering {
+        a.cmp(b)
+    }
+
+    #[inline(always)]
+    fn eq(&self, a: &[u8], b: &[u8]) -> bool {
+        a == b
+    }
+}
+
+/// ASCII case-insensitive collation (`'A'..='Z'` folded to `'a'..='z'`; non-ASCII compared by byte).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AsciiCaseInsensitiveCollation;
+
+impl Collation for AsciiCaseInsensitiveCollation {
+    #[inline]
+    fn compare(&self, a: &[u8], b: &[u8]) -> Ordering {
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            let ord = x.to_ascii_lowercase().cmp(&y.to_ascii_lowercase());
+            if ord != Ordering::Equal {
+                return ord;
+            }
+        }
+        a.len().cmp(&b.len())
+    }
+
+    #[inline]
+    fn eq(&self, a: &[u8], b: &[u8]) -> bool {
+        a.eq_ignore_ascii_case(b)
+    }
+}
+
 /// Top-level configurable codec entry point.
 ///
 /// `FrseCodec::default()` uses zero-config defaults (`CodecConfig::default()`).
@@ -170,55 +401,151 @@ impl FrseCodec {
         self.config
     }
 
-    /// Encode a block of string rows using this codec's configuration.
+    /// Encode a non-nullable block of string rows using this codec's configuration.
     ///
-    /// # Panics
-    ///
-    /// Panics if `rows.len()`, any individual row's byte length, or the block's total
-    /// uncompressed byte length exceeds `u32::MAX`.
-    #[must_use]
-    pub fn encode(&self, rows: &[&[u8]]) -> FrseBlock {
-        FrseBlock::encode_internal(rows, &self.config, None, None)
+    /// # Errors
+    /// Returns [`CodecError::LimitExceeded`] if `rows.len()`, any row's length, or the block's
+    /// total uncompressed byte length exceeds `u32::MAX`.
+    pub fn encode(&self, rows: &[&[u8]]) -> Result<FrseBlock, CodecError> {
+        let src = SliceRows::new(rows, None)?;
+        Ok(FrseBlock::encode_source(src, &self.config, None, None))
     }
 
-    /// Encode a block of string rows using a caller-owned reusable [`CodecScratch`] (touching
-    /// zero thread-local storage).
+    /// Encode a non-nullable block of string rows using a caller-owned reusable [`CodecScratch`]
+    /// (touching zero thread-local storage).
     ///
-    /// # Panics
-    ///
-    /// Panics if `rows.len()`, any individual row's byte length, or the block's total
-    /// uncompressed byte length exceeds `u32::MAX`.
-    #[must_use]
-    pub fn encode_with_scratch(&self, rows: &[&[u8]], scratch: &mut CodecScratch) -> FrseBlock {
-        FrseBlock::encode_internal(rows, &self.config, None, Some(&mut scratch.sym))
+    /// # Errors
+    /// Returns [`CodecError::LimitExceeded`] if block dimensions exceed `u32::MAX`.
+    pub fn encode_with_scratch(
+        &self,
+        rows: &[&[u8]],
+        scratch: &mut CodecScratch,
+    ) -> Result<FrseBlock, CodecError> {
+        let src = SliceRows::new(rows, None)?;
+        Ok(FrseBlock::encode_source(
+            src,
+            &self.config,
+            None,
+            Some(&mut scratch.sym),
+        ))
     }
 
-    /// Encode a block using a pretrained column-level [`SeedDictionary`].
+    /// Encode a non-nullable block using a pretrained column-level [`SeedDictionary`].
     ///
-    /// # Panics
-    ///
-    /// Panics if `rows.len()`, any individual row's byte length, or the block's total
-    /// uncompressed byte length exceeds `u32::MAX`.
-    #[must_use]
-    pub fn encode_with_seed(&self, rows: &[&[u8]], seed: &SeedDictionary) -> FrseBlock {
-        FrseBlock::encode_internal(rows, &self.config, Some(seed), None)
+    /// # Errors
+    /// Returns [`CodecError::LimitExceeded`] if block dimensions exceed `u32::MAX`.
+    pub fn encode_with_seed(
+        &self,
+        rows: &[&[u8]],
+        seed: &SeedDictionary,
+    ) -> Result<FrseBlock, CodecError> {
+        let src = SliceRows::new(rows, None)?;
+        Ok(FrseBlock::encode_source(
+            src,
+            &self.config,
+            Some(seed),
+            None,
+        ))
     }
 
-    /// Encode a block using a pretrained [`SeedDictionary`] and a caller-owned reusable
-    /// [`CodecScratch`] (touching zero thread-local storage).
+    /// Encode a non-nullable block using a pretrained [`SeedDictionary`] and a caller-owned
+    /// reusable [`CodecScratch`] (touching zero thread-local storage).
     ///
-    /// # Panics
-    ///
-    /// Panics if `rows.len()`, any individual row's byte length, or the block's total
-    /// uncompressed byte length exceeds `u32::MAX`.
-    #[must_use]
+    /// # Errors
+    /// Returns [`CodecError::LimitExceeded`] if block dimensions exceed `u32::MAX`.
     pub fn encode_with_seed_and_scratch(
         &self,
         rows: &[&[u8]],
         seed: &SeedDictionary,
         scratch: &mut CodecScratch,
-    ) -> FrseBlock {
-        FrseBlock::encode_internal(rows, &self.config, Some(seed), Some(&mut scratch.sym))
+    ) -> Result<FrseBlock, CodecError> {
+        let src = SliceRows::new(rows, None)?;
+        Ok(FrseBlock::encode_source(
+            src,
+            &self.config,
+            Some(seed),
+            Some(&mut scratch.sym),
+        ))
+    }
+
+    /// Encode a nullable block of string rows with an optional Arrow-compatible LSB-first
+    /// validity bitmap (`1` = valid, `0` = `NULL`).
+    ///
+    /// When `validity` is `None` or every row bit is `1`, the block is encoded as non-nullable
+    /// with zero overhead.
+    ///
+    /// # Errors
+    /// Returns [`CodecError::InvalidInput`] if `validity` is shorter than `ceil(rows.len() / 8)`
+    /// bytes, or [`CodecError::LimitExceeded`] if block dimensions exceed `u32::MAX`.
+    pub fn encode_nullable(
+        &self,
+        rows: &[&[u8]],
+        validity: Option<&[u8]>,
+    ) -> Result<FrseBlock, CodecError> {
+        let src = SliceRows::new(rows, validity)?;
+        Ok(FrseBlock::encode_source(src, &self.config, None, None))
+    }
+
+    /// Encode a nullable block with optional [`SeedDictionary`] and optional [`CodecScratch`].
+    ///
+    /// # Errors
+    /// Returns [`CodecError`] on invalid validity bitmap or exceeded block limits.
+    pub fn encode_nullable_with_seed_and_scratch(
+        &self,
+        rows: &[&[u8]],
+        validity: Option<&[u8]>,
+        seed: Option<&SeedDictionary>,
+        scratch: Option<&mut CodecScratch>,
+    ) -> Result<FrseBlock, CodecError> {
+        let src = SliceRows::new(rows, validity)?;
+        Ok(FrseBlock::encode_source(
+            src,
+            &self.config,
+            seed,
+            scratch.map(|s| &mut s.sym),
+        ))
+    }
+
+    /// Zero-copy encode directly from an Arrow/DuckDB-style flat byte buffer and monotonic
+    /// offset array (`i32` for Arrow `Utf8`, `u32` for compact buffers, `i64` for Arrow
+    /// `LargeUtf8`) with optional LSB-first validity bitmap.
+    ///
+    /// Avoids allocating an intermediate 16 B/row `Vec<&[u8]>` staging vector.
+    ///
+    /// # Errors
+    /// Returns [`CodecError::InvalidInput`] if offsets are negative, non-monotonic, or out of
+    /// bounds of `data`, or if `validity` is too short; returns [`CodecError::LimitExceeded`] if
+    /// row count or valid byte volume exceeds `u32::MAX`.
+    pub fn encode_offsets<O: ColumnOffset>(
+        &self,
+        data: &[u8],
+        offsets: &[O],
+        validity: Option<&[u8]>,
+    ) -> Result<FrseBlock, CodecError> {
+        let src = FlatRows::new(data, offsets, validity)?;
+        Ok(FrseBlock::encode_source(src, &self.config, None, None))
+    }
+
+    /// Zero-copy flat-buffer offset-array encode with optional [`SeedDictionary`] and optional
+    /// reusable [`CodecScratch`].
+    ///
+    /// # Errors
+    /// Returns [`CodecError`] on invalid offsets/validity or exceeded block limits.
+    pub fn encode_offsets_with_seed_and_scratch<O: ColumnOffset>(
+        &self,
+        data: &[u8],
+        offsets: &[O],
+        validity: Option<&[u8]>,
+        seed: Option<&SeedDictionary>,
+        scratch: Option<&mut CodecScratch>,
+    ) -> Result<FrseBlock, CodecError> {
+        let src = FlatRows::new(data, offsets, validity)?;
+        Ok(FrseBlock::encode_source(
+            src,
+            &self.config,
+            seed,
+            scratch.map(|s| &mut s.sym),
+        ))
     }
 }
 
@@ -283,6 +610,11 @@ impl AnchorTable {
             Some(buf) => buf,
             None => &self.data[..self.offsets[self.count()] as usize],
         }
+    }
+
+    #[inline(always)]
+    pub(super) fn raw_data_slice(&self) -> &[u8] {
+        &self.data[..self.offsets[self.count()] as usize]
     }
 
     #[inline]
@@ -393,8 +725,8 @@ pub(super) fn raw_row_span(
 
 /// Byte span `(start, end)` of `row_id` inside `ResidualData::SkeletonNibble16::payload`.
 ///
-/// For clean skeleton blocks (`exceptions.is_none()`), `offsets` is `None` and every row has
-/// constant packed stride `skel_plen = ceil(skeleton.var_len / 2)`.
+/// For clean non-nullable skeleton blocks (`exceptions.is_none()` and no NULLs), `offsets` is
+/// `None` and every row has constant packed stride `skel_plen = ceil(skeleton.var_len / 2)`.
 #[inline(always)]
 pub(super) fn skel_row_span(
     offsets: Option<&[u32]>,
@@ -417,7 +749,8 @@ pub(super) enum ResidualData {
     SkeletonNibble16 {
         alpha: Box<Alpha16>,
         skeleton: Box<SkeletonTemplate>,
-        /// `None` when `exceptions.is_none()` (constant packed stride `ceil(var_len / 2)`).
+        /// `None` when `exceptions.is_none()` and the block has no `NULL`s (constant packed stride
+        /// `ceil(var_len / 2)`).
         offsets: Option<Vec<u32>>,
         /// 4-bit packed variable-position stream (padded `+32B` for SIMD loads).
         payload: Vec<u8>,
@@ -496,22 +829,53 @@ pub(super) enum BlockData {
 }
 
 /// A self-describing compressed columnar string block with strict `O(1)` random access
-/// (`<= 1` anchor hop) and exact compressed-domain query execution.
+/// (`<= 1` anchor hop), optional SQL `NULL` validity bitmaps, optional CRC32C integrity
+/// checksums, lazily cached zone-map statistics, and exact compressed-domain query execution.
 ///
 /// # Panics
 ///
 /// Every method taking a `row_id` (or `id_a` / `id_b`) panics if it is `>= self.num_rows()`.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct FrseBlock {
     pub(super) num_rows: usize,
     pub(super) total_raw_bytes: usize,
+    /// Optional Arrow-compatible LSB-first validity bitmap (`None` iff `null_count == 0`).
+    pub(super) validity: Option<Vec<u8>>,
+    /// Number of `NULL` rows (`0` iff `validity.is_none()`).
+    pub(super) null_count: usize,
+    /// Whether this block emits a trailing CRC32C checksum on the wire (`EXT_HAS_CHECKSUM`).
+    pub(super) has_checksum: bool,
+    /// Lazily populated exact `(min, max)` over non-null rows (`None` iff
+    /// `num_rows == 0 || null_count == num_rows`).
+    pub(super) zone_map: OnceLock<Option<(Vec<u8>, Vec<u8>)>>,
     /// Block-level symbol dictionary shared by compressed anchors and/or `ResidualData::Sym`.
     pub(super) sym_dict: Option<Arc<SymDict>>,
     /// If `Some(fp)`, `sym_dict` is supplied externally via a [`SeedDictionary`] matching `fp`.
-    pub(super) external_seed_fingerprint: Option<u64>,
+    pub(super) external_seed_fingerprint: Option<u128>,
     pub(super) data: BlockData,
     /// Exact serialized wire byte count (`== self.to_bytes().len()`).
     pub(super) wire_bytes: usize,
+}
+
+impl Clone for FrseBlock {
+    fn clone(&self) -> Self {
+        let zone_map = OnceLock::new();
+        if let Some(zm) = self.zone_map.get() {
+            let _ = zone_map.set(zm.clone());
+        }
+        Self {
+            num_rows: self.num_rows,
+            total_raw_bytes: self.total_raw_bytes,
+            validity: self.validity.clone(),
+            null_count: self.null_count,
+            has_checksum: self.has_checksum,
+            zone_map,
+            sym_dict: self.sym_dict.clone(),
+            external_seed_fingerprint: self.external_seed_fingerprint,
+            data: self.data.clone(),
+            wire_bytes: self.wire_bytes,
+        }
+    }
 }
 
 impl FrseBlock {
@@ -522,7 +886,7 @@ impl FrseBlock {
         self.wire_bytes
     }
 
-    /// Number of rows stored in this block.
+    /// Number of rows stored in this block (including any `NULL` rows).
     #[inline]
     #[must_use]
     pub const fn num_rows(&self) -> usize {
@@ -536,11 +900,67 @@ impl FrseBlock {
         self.num_rows == 0
     }
 
-    /// Total uncompressed string payload size in bytes across all rows.
+    /// Total uncompressed string payload size in bytes across all valid (non-null) rows.
     #[inline]
     #[must_use]
     pub const fn total_raw_bytes(&self) -> usize {
         self.total_raw_bytes
+    }
+
+    /// Returns `true` iff this block contains at least one `NULL` row.
+    #[inline]
+    #[must_use]
+    pub const fn has_nulls(&self) -> bool {
+        self.null_count > 0
+    }
+
+    /// Number of `NULL` rows in this block (`0` for non-nullable blocks).
+    #[inline]
+    #[must_use]
+    pub const fn null_count(&self) -> usize {
+        self.null_count
+    }
+
+    /// Number of non-null rows in this block (`num_rows() - null_count()`).
+    #[inline]
+    #[must_use]
+    pub const fn valid_count(&self) -> usize {
+        self.num_rows - self.null_count
+    }
+
+    /// Returns `true` iff `row_id` is non-null (`O(1)`).
+    ///
+    /// # Panics
+    /// Panics if `row_id >= self.num_rows()`.
+    #[inline(always)]
+    #[must_use]
+    pub fn is_valid(&self, row_id: usize) -> bool {
+        assert!(row_id < self.num_rows, "row_id out of bounds");
+        is_valid_bit(self.validity.as_deref(), row_id)
+    }
+
+    /// Returns `true` iff `row_id` is `NULL` (`O(1)`).
+    ///
+    /// # Panics
+    /// Panics if `row_id >= self.num_rows()`.
+    #[inline(always)]
+    #[must_use]
+    pub fn is_null(&self, row_id: usize) -> bool {
+        !self.is_valid(row_id)
+    }
+
+    /// Borrow the Arrow-compatible LSB-first validity bitmap (`None` when `null_count() == 0`).
+    #[inline]
+    #[must_use]
+    pub fn validity_bitmap(&self) -> Option<&[u8]> {
+        self.validity.as_deref()
+    }
+
+    /// Returns `true` if this block emits/carries a wire-level CRC32C integrity checksum.
+    #[inline]
+    #[must_use]
+    pub const fn has_checksum(&self) -> bool {
+        self.has_checksum
     }
 
     /// Selected 1-hop anchor frame mode for this block.
@@ -599,6 +1019,29 @@ impl FrseBlock {
     #[must_use]
     pub const fn uses_external_seed(&self) -> bool {
         self.external_seed_fingerprint.is_some()
+    }
+
+    /// External [`SeedDictionary`] 128-bit fingerprint if this block uses an external seed.
+    #[inline]
+    #[must_use]
+    pub const fn external_seed_fingerprint(&self) -> Option<u128> {
+        self.external_seed_fingerprint
+    }
+
+    /// Zero-copy dictionary export handle when this block uses [`AnchorMode::WholeDict`].
+    #[inline]
+    #[must_use]
+    pub fn as_whole_dict(&self) -> Option<WholeDictExport<'_>> {
+        let BlockData::WholeDict { anchors, ids, .. } = &self.data else {
+            return None;
+        };
+        Some(WholeDictExport {
+            dict_data: anchors.raw_data_slice(),
+            dict_offsets: &anchors.offsets,
+            ids,
+            num_rows: self.num_rows,
+            validity: self.validity.as_deref(),
+        })
     }
 
     /// Maximum uncompressed row byte length in this block (useful for sizing scratch buffers).

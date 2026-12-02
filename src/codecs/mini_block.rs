@@ -323,6 +323,26 @@ impl MiniBlockIds {
         }
         let raw_packed = reader.read_bytes(plen)?;
 
+        // Reject non-zero unused high padding bits in the final byte of any partial packed group.
+        if bw != 8 {
+            for g in 0..n_groups {
+                if group_const[g] == PACKED_GROUP {
+                    let count = (num_rows - g * 64).min(64);
+                    let total_bits = count * bw;
+                    let rem = total_bits & 7;
+                    if rem != 0 {
+                        let off = group_offsets[g] as usize;
+                        let bytes = total_bits.div_ceil(8);
+                        if (raw_packed[off + bytes - 1] >> rem) != 0 {
+                            return Err(CodecError::CorruptBlock {
+                                detail: "mini-block packed group has non-zero padding bits",
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
         // Validate packed IDs before allocating padded storage when an out-of-bounds ID is
         // representable in `bw` bits. When `max_id == 2^bw`, every `bw`-bit ID is `< max_id`.
         let full_power_of_two = bw > 0 && (1u64 << bw) == (max_id as u64);

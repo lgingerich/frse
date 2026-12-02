@@ -163,7 +163,14 @@ fn run_queries() {
             .iter()
             .map(|(flat, offs, max_len)| OfficialOnPair::encode_flat(flat, offs, *max_len, 16))
             .collect();
-        let vec_blks: Vec<_> = blocks.iter().map(|b| codec_def.encode(b)).collect();
+        let vec_blks: Vec<_> = blocks
+            .iter()
+            .map(|b| {
+                codec_def
+                    .encode(b)
+                    .unwrap_or_else(|e| panic!("bench encode failed: {e}"))
+            })
+            .collect();
 
         // Official C++ FSST-8 decode + substring scan
         let mut it = 0usize;
@@ -207,10 +214,10 @@ fn run_queries() {
             }
             (raw_bytes as f64 * it as f64) / t.elapsed().as_secs_f64() / 1e9
         };
-        let v_eq = bench_q(&|b, bm| b.filter_eq(&eq_n, bm));
-        let v_sw = bench_q(&|b, bm| b.filter_starts_with(&pref_n, bm));
-        let v_lt = bench_q(&|b, bm| b.filter_lt(&lt_b, bm));
-        let v_ct = bench_q(&|b, bm| b.filter_contains(&cont_n, bm));
+        let v_eq = bench_q(&|b, bm| b.filter_eq(&eq_n, None, bm));
+        let v_sw = bench_q(&|b, bm| b.filter_starts_with(&pref_n, None, bm));
+        let v_lt = bench_q(&|b, bm| b.filter_lt(&lt_b, None, bm));
+        let v_ct = bench_q(&|b, bm| b.filter_contains(&cont_n, None, bm));
 
         println!(
             "| {} | {:.2} | {:.2} | **{:.1}** | **{:.1}** | **{:.1}** | **{:.1}** |",
@@ -255,6 +262,7 @@ fn run_configs() {
                 CodecConfig {
                     max_symbols: 256,
                     train_rounds: 2,
+                    checksum: false,
                 },
             ),
             (
@@ -262,13 +270,20 @@ fn run_configs() {
                 CodecConfig {
                     max_symbols: 1024,
                     train_rounds: 3,
+                    checksum: false,
                 },
             ),
             ("4096s/4r (default)", CodecConfig::default()),
         ] {
             let c = FrseCodec::with_config(cfg);
             let t_enc = Instant::now();
-            let blks: Vec<_> = blocks_64k.iter().map(|b| c.encode(b)).collect();
+            let blks: Vec<_> = blocks_64k
+                .iter()
+                .map(|b| {
+                    c.encode(b)
+                        .unwrap_or_else(|e| panic!("bench encode failed: {e}"))
+                })
+                .collect();
             let enc_mbs = (raw_bytes as f64 / 1e6) / t_enc.elapsed().as_secs_f64();
             let comp: usize = blks.iter().map(FrseBlock::compressed_bytes).sum();
             let cf = raw_bytes as f64 / comp as f64;
@@ -300,7 +315,10 @@ fn run_configs() {
         let t_enc = Instant::now();
         let blks: Vec<_> = blocks_64k
             .iter()
-            .map(|b| c.encode_with_seed(b, &seed))
+            .map(|b| {
+                c.encode_with_seed(b, &seed)
+                    .unwrap_or_else(|e| panic!("bench encode failed: {e}"))
+            })
             .collect();
         let enc_mbs = (raw_bytes as f64 / 1e6) / t_enc.elapsed().as_secs_f64();
         let comp: usize =

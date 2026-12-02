@@ -1,20 +1,24 @@
-//! Exact `FRSE` wire serialization (`WireSink`) and hardened untrusted deserialization.
+//! Exact `FRSE` wire serialization (`WireSink`), CRC32C integrity verification, and hardened
+//! untrusted deserialization.
 //!
-//! Single-source-of-truth serialization: [`FrseBlock::write_wire`] drives both
-//! [`FrseBlock::to_bytes`] (`Vec<u8>`) and [`FrseBlock::compute_wire_bytes`]
-//! ([`CountingSink`]), guaranteeing `compressed_bytes() == to_bytes().len()` by construction.
+//! Single-source-of-truth serialization: [`FrseBlock::write_wire_body`] drives both
+//! [`FrseBlock::to_bytes`] (`Vec<u8>`) and [`FrseBlock::compute_wire_bytes`] ([`CountingSink`]),
+//! guaranteeing `compressed_bytes() == to_bytes().len()` by construction.
 
 use std::collections::HashSet;
 use std::sync::{Arc, OnceLock};
 
 use super::{
-    AnchorMode, AnchorTable, BlockData, FrseBlock, PrefixFrame, PrefixIndex, ResidualData,
-    ResidualMode, WIRE_MAGIC, WIRE_VERSION, row_len, skel_row_span,
+    AnchorMode, AnchorTable, BlockData, EXT_HAS_CHECKSUM, EXT_HAS_NULLS, EXT_KNOWN_MASK, FrseBlock,
+    PrefixFrame, PrefixIndex, ResidualData, ResidualMode, WIRE_MAGIC, WIRE_VERSION, row_len,
+    skel_row_span,
 };
 use crate::codecs::mini_block::{GroupKind, MiniBlockIds};
 use crate::codecs::radix::{Alpha16, Alpha64, RadixExceptions, SkeletonTemplate};
 use crate::codecs::sym::{SeedDictionary, SymDict};
 use crate::errors::CodecError;
+use crate::util::bitmap::{is_valid_bit, validity_word};
+use crate::util::crc32c::crc32c;
 use crate::util::wire::{
     CountingSink, WireReader, WireSink, read_compact_u16_slice, read_compact_u32_lens,
     write_compact_u16_slice, write_compact_u32_lens,
@@ -26,7 +30,7 @@ use crate::util::wire::{
 /// - `0..4`: magic (`b"FRSE"`)
 /// - `4`: wire format version (`WIRE_VERSION = 1`)
 /// - `5`: `flags` byte (below)
-/// - `6`: `ext_flags` reserved extension byte (must be `0` in version `1`)
+/// - `6`: `ext_flags` byte (`0x01` = `HAS_NULLS`, `0x02` = `HAS_CHECKSUM`; bits `2..=7` reserved)
 /// - `7..11`: `num_rows` (`u32` little-endian)
 ///
 /// `flags` bit layout:
@@ -36,17 +40,17 @@ use crate::util::wire::{
 /// - `4..=6`: [`ResidualMode`] (`0..=5`)
 /// - `7`: `has_exceptions` (PFOR sparse exception table; valid only for radix residual modes)
 #[derive(Debug, Clone, Copy)]
-struct HeaderFlags {
-    anchor_mode: AnchorMode,
-    anchor_wire_compressed: bool,
-    uses_external_seed: bool,
-    residual_mode: ResidualMode,
-    has_exceptions: bool,
+pub(super) struct HeaderFlags {
+    pub(super) anchor_mode: AnchorMode,
+    pub(super) anchor_wire_compressed: bool,
+    pub(super) uses_external_seed: bool,
+    pub(super) residual_mode: ResidualMode,
+    pub(super) has_exceptions: bool,
 }
 
 impl HeaderFlags {
     #[inline]
-    fn encode(self) -> u8 {
+    pub(super) fn encode(self) -> u8 {
         (self.anchor_mode as u8)
             | (u8::from(self.anchor_wire_compressed) << 2)
             | (u8::from(self.uses_external_seed) << 3)
@@ -54,7 +58,7 @@ impl HeaderFlags {
             | (u8::from(self.has_exceptions) << 7)
     }
 
-    fn decode(byte: u8) -> Result<Self, CodecError> {
+    pub(super) fn decode(byte: u8) -> Result<Self, CodecError> {
         let anchor_mode = AnchorMode::from_tag(byte & 0x03)?;
         let anchor_wire_compressed = ((byte >> 2) & 1) != 0;
         let uses_external_seed = ((byte >> 3) & 1) != 0;
@@ -94,9 +98,102 @@ impl HeaderFlags {
     }
 
     #[inline]
-    const fn needs_sym_dict(self) -> bool {
+    pub(super) const fn needs_sym_dict(self) -> bool {
         self.anchor_wire_compressed || matches!(self.residual_mode, ResidualMode::Sym)
     }
+}
+
+/// Decoded and verified 11-byte `FRSE` block header plus CRC32C-stripped body slice.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ParsedHeader<'a> {
+    pub(super) flags: HeaderFlags,
+    pub(super) num_rows: usize,
+    pub(super) has_nulls: bool,
+    pub(super) has_checksum: bool,
+    /// Slice covering the entire block *excluding* any trailing 4-byte CRC32C checksum.
+    pub(super) body: &'a [u8],
+}
+
+/// Parse the 11-byte `FRSE` header and verify any trailing CRC32C checksum.
+pub(super) fn parse_header_and_verify_checksum(buf: &[u8]) -> Result<ParsedHeader<'_>, CodecError> {
+    if buf.len() < 11 || buf[0..4] != WIRE_MAGIC {
+        return Err(CodecError::InvalidHeader);
+    }
+    if buf[4] != WIRE_VERSION {
+        return Err(CodecError::InvalidHeader);
+    }
+    let flags = HeaderFlags::decode(buf[5])?;
+    let ext_flags = buf[6];
+    if (ext_flags & !EXT_KNOWN_MASK) != 0 {
+        return Err(CodecError::InvalidHeader);
+    }
+    let num_rows = u32::from_le_bytes([buf[7], buf[8], buf[9], buf[10]]) as usize;
+    let has_nulls = (ext_flags & EXT_HAS_NULLS) != 0;
+    let has_checksum = (ext_flags & EXT_HAS_CHECKSUM) != 0;
+
+    let body = if has_checksum {
+        if buf.len() < 15 {
+            return Err(CodecError::Truncated {
+                expected: 15,
+                actual: buf.len(),
+            });
+        }
+        let split = buf.len() - 4;
+        let expected =
+            u32::from_le_bytes([buf[split], buf[split + 1], buf[split + 2], buf[split + 3]]);
+        let actual = crc32c(&buf[..split]);
+        if actual != expected {
+            return Err(CodecError::ChecksumMismatch { expected, actual });
+        }
+        &buf[..split]
+    } else {
+        buf
+    };
+
+    Ok(ParsedHeader {
+        flags,
+        num_rows,
+        has_nulls,
+        has_checksum,
+        body,
+    })
+}
+
+/// Validate and count nulls in a borrowed canonical validity bitmap slice.
+pub(super) fn validate_borrowed_validity(raw: &[u8], num_rows: usize) -> Result<usize, CodecError> {
+    if num_rows == 0 {
+        return Err(CodecError::CorruptBlock {
+            detail: "EXT_HAS_NULLS flag set on empty block",
+        });
+    }
+    let rem = num_rows & 7;
+    if rem != 0 {
+        let last = raw[raw.len() - 1];
+        if (last >> rem) != 0 {
+            return Err(CodecError::CorruptBlock {
+                detail: "non-zero trailing padding bits in validity bitmap",
+            });
+        }
+    }
+    let valid_ones: usize = raw.iter().map(|b| b.count_ones() as usize).sum();
+    let null_count = num_rows - valid_ones;
+    if null_count == 0 {
+        return Err(CodecError::CorruptBlock {
+            detail: "EXT_HAS_NULLS flag set on block with zero NULL rows",
+        });
+    }
+    Ok(null_count)
+}
+
+/// Verify the optional CRC32C integrity checksum of a raw `FRSE` block buffer without
+/// deserializing it.
+///
+/// Returns `Ok(true)` if the block carries a checksum and it matches, `Ok(false)` if the block
+/// was encoded without a checksum (`CodecConfig::checksum == false`), or an error on invalid
+/// header, truncation, or [`CodecError::ChecksumMismatch`].
+pub fn verify_block_checksum(buf: &[u8]) -> Result<bool, CodecError> {
+    let hdr = parse_header_and_verify_checksum(buf)?;
+    Ok(hdr.has_checksum)
 }
 
 impl FrseBlock {
@@ -106,17 +203,21 @@ impl FrseBlock {
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.wire_bytes.max(64));
-        self.write_wire(&mut out);
+        self.write_wire_body(&mut out);
+        if self.has_checksum {
+            let sum = crc32c(&out);
+            out.extend_from_slice(&sum.to_le_bytes());
+        }
         out
     }
 
     pub(super) fn compute_wire_bytes(&self) -> usize {
         let mut sink = CountingSink::default();
-        self.write_wire(&mut sink);
-        sink.0
+        self.write_wire_body(&mut sink);
+        sink.0 + if self.has_checksum { 4 } else { 0 }
     }
 
-    fn write_wire(&self, out: &mut impl WireSink) {
+    fn write_wire_body(&self, out: &mut impl WireSink) {
         let (anchor_wire_compressed, has_exceptions) = match &self.data {
             BlockData::WholeDict { anchors, .. } => (anchors.is_wire_compressed(), false),
             BlockData::Framed {
@@ -135,16 +236,28 @@ impl FrseBlock {
             residual_mode: self.residual_mode(),
             has_exceptions,
         };
+        let mut ext_flags = 0u8;
+        if self.validity.is_some() {
+            ext_flags |= EXT_HAS_NULLS;
+        }
+        if self.has_checksum {
+            ext_flags |= EXT_HAS_CHECKSUM;
+        }
 
         out.extend_bytes(&WIRE_MAGIC);
         out.push_byte(WIRE_VERSION);
         out.push_byte(flags.encode());
-        out.push_byte(0u8); // reserved extension flags
+        out.push_byte(ext_flags);
         out.write_u32_le(self.num_rows as u32);
 
-        // 1. Symbol dictionary (external 8B fingerprint or inline SymDict when needed).
+        // 0. Optional validity bitmap (`ceil(num_rows / 8)` bytes, Arrow LSB-first).
+        if let Some(val) = &self.validity {
+            out.extend_bytes(val);
+        }
+
+        // 1. Symbol dictionary (external 16B u128 fingerprint or inline SymDict when needed).
         if let Some(fp) = self.external_seed_fingerprint {
-            out.write_u64_le(fp);
+            out.write_u128_le(fp);
         } else if flags.needs_sym_dict() {
             if let Some(dict) = &self.sym_dict {
                 dict.write_wire(out);
@@ -257,32 +370,35 @@ impl FrseBlock {
     /// Deserialize and structurally validate a [`FrseBlock`] from `FRSE` wire bytes produced by
     /// [`FrseBlock::to_bytes`].
     ///
-    /// Returns a typed [`CodecError`] on any truncated, corrupted, inconsistent, trailing,
-    /// seed-mismatched, or non-canonical input without panicking. Memory allocation is strictly
-    /// bounded by the input wire size (including for `WholeDict` blocks with huge constant runs).
+    /// Returns a typed [`CodecError`] on any truncated, corrupted, checksum-mismatched,
+    /// inconsistent, trailing, seed-mismatched, or non-canonical input without panicking. Memory
+    /// allocation is strictly bounded by the input wire size (including for `WholeDict` blocks
+    /// with huge constant runs).
     pub fn from_bytes(
         buf: &[u8],
         external_seed: Option<&SeedDictionary>,
     ) -> Result<Self, CodecError> {
-        if buf.len() < 11 || buf[0..4] != WIRE_MAGIC {
-            return Err(CodecError::InvalidHeader);
-        }
-        let mut reader = WireReader::new(buf);
-        let _magic = reader.read_array::<4>()?;
-        let version = reader.read_u8()?;
-        if version != WIRE_VERSION {
-            return Err(CodecError::InvalidHeader);
-        }
-        let flags = HeaderFlags::decode(reader.read_u8()?)?;
-        let ext_flags = reader.read_u8()?;
-        if ext_flags != 0 {
-            return Err(CodecError::InvalidHeader);
-        }
-        let num_rows = reader.read_u32_le()? as usize;
+        let hdr = parse_header_and_verify_checksum(buf)?;
+        let flags = hdr.flags;
+        let num_rows = hdr.num_rows;
 
-        // 1. Symbol dictionary or external seed verification.
+        let mut reader = WireReader::new(hdr.body);
+        let _hdr_bytes = reader.read_bytes(11)?;
+
+        // 0. Optional validity bitmap.
+        let (validity, null_count) = if hdr.has_nulls {
+            let vlen = num_rows.div_ceil(8);
+            let raw_val = reader.read_bytes(vlen)?;
+            let nc = validate_borrowed_validity(raw_val, num_rows)?;
+            (Some(raw_val.to_vec()), nc)
+        } else {
+            (None, 0)
+        };
+        let val_ref = validity.as_deref();
+
+        // 1. Symbol dictionary or external 128-bit seed verification.
         let (sym_dict, external_seed_fingerprint) = if flags.uses_external_seed {
-            let expected_fp = reader.read_u64_le()?;
+            let expected_fp = reader.read_u128_le()?;
             let Some(seed) = external_seed else {
                 return Err(CodecError::MissingExternalSeed);
             };
@@ -361,9 +477,20 @@ impl FrseBlock {
             let mut grp_buf = [0u32; 64];
             for g in 0..n_groups {
                 let count = (num_rows - g * 64).min(64);
+                let vw = validity_word(val_ref, g, num_rows);
+                let all_valid_mask = if count == 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << count) - 1
+                };
                 match ids.group_kind(g) {
                     GroupKind::Constant(c) => {
                         let l = anchors.offsets[c as usize + 1] - anchors.offsets[c as usize];
+                        if vw != all_valid_mask && l != 0 {
+                            return Err(CodecError::CorruptBlock {
+                                detail: "WholeDict NULL row points to non-empty anchor",
+                            });
+                        }
                         let grp_bytes =
                             l.checked_mul(count as u32)
                                 .ok_or(CodecError::CorruptBlock {
@@ -378,8 +505,13 @@ impl FrseBlock {
                     }
                     GroupKind::Packed => {
                         ids.unpack_group(g, count, &mut grp_buf);
-                        for &id in grp_buf.iter().take(count) {
+                        for (lane, &id) in grp_buf.iter().enumerate().take(count) {
                             let l = anchors.offsets[id as usize + 1] - anchors.offsets[id as usize];
+                            if ((vw >> lane) & 1) == 0 && l != 0 {
+                                return Err(CodecError::CorruptBlock {
+                                    detail: "WholeDict NULL row points to non-empty anchor",
+                                });
+                            }
                             total_acc =
                                 total_acc.checked_add(l).ok_or(CodecError::CorruptBlock {
                                     detail: "WholeDict total uncompressed length overflow",
@@ -393,6 +525,10 @@ impl FrseBlock {
             let blk = Self {
                 num_rows,
                 total_raw_bytes: total_acc as usize,
+                validity,
+                null_count,
+                has_checksum: hdr.has_checksum,
+                zone_map: OnceLock::new(),
                 sym_dict,
                 external_seed_fingerprint,
                 data: BlockData::WholeDict {
@@ -407,9 +543,18 @@ impl FrseBlock {
         }
 
         // 4b. Framed path (`Stride8Prefix`, `PrefixDict`, or `Direct`).
-        // Single-pass canonical prefix-sum read (no intermediate `row_lens` allocation).
         let row_out_offsets = read_compact_u32_lens(&mut reader, num_rows)?;
         let total_raw_bytes = row_out_offsets[num_rows] as usize;
+
+        if let Some(val) = val_ref {
+            for r in 0..num_rows {
+                if !is_valid_bit(Some(val), r) && row_len(&row_out_offsets, r) != 0 {
+                    return Err(CodecError::CorruptBlock {
+                        detail: "NULL row has non-zero uncompressed length",
+                    });
+                }
+            }
+        }
 
         let prefix = match flags.anchor_mode {
             AnchorMode::Stride8Prefix => {
@@ -464,6 +609,11 @@ impl FrseBlock {
                             detail: "PrefixDict row anchor ID out of bounds",
                         });
                     }
+                    if !is_valid_bit(val_ref, r) && id != 0 {
+                        return Err(CodecError::CorruptBlock {
+                            detail: "PrefixDict NULL row must reference anchor 0",
+                        });
+                    }
                     if anchors.len_of(id) > row_len(&row_out_offsets, r) {
                         return Err(CodecError::CorruptBlock {
                             detail: "PrefixDict row prefix length exceeds row length",
@@ -484,6 +634,7 @@ impl FrseBlock {
             flags.residual_mode,
             flags.has_exceptions,
             num_rows,
+            val_ref,
             &row_out_offsets,
             prefix.as_ref(),
             sym_dict.as_ref(),
@@ -496,6 +647,10 @@ impl FrseBlock {
         let blk = Self {
             num_rows,
             total_raw_bytes,
+            validity,
+            null_count,
+            has_checksum: hdr.has_checksum,
+            zone_map: OnceLock::new(),
             sym_dict,
             external_seed_fingerprint,
             data: BlockData::Framed {
@@ -518,7 +673,7 @@ fn write_anchor_table(anchors: &AnchorTable, out: &mut impl WireSink) {
     out.extend_bytes(wire);
 }
 
-fn read_anchor_table(
+pub(super) fn read_anchor_table(
     reader: &mut WireReader<'_>,
     is_whole_dict: bool,
     wire_compressed: bool,
@@ -536,7 +691,6 @@ fn read_anchor_table(
                 detail: "compressed anchor payload missing SymDict",
             });
         };
-        // O(1) expansion bound before allocating so a forged `raw_anc_len` cannot trigger OOM.
         if (raw_anc_len as u64) > dict.max_decoded_bytes(wlen) {
             return Err(CodecError::CorruptBlock {
                 detail: "symbol payload decoded length does not match row length",
@@ -548,7 +702,6 @@ fn read_anchor_table(
                 detail: "anchor table length overflow",
             })?;
         let mut buf = vec![0u8; padded];
-        // Single-pass validation + decoding (no redundant pre-scan).
         dict.decode_checked(raw_wire, raw_anc_len, &mut buf)?;
         (buf, Some(raw_wire.to_vec()))
     } else {
@@ -570,8 +723,6 @@ fn read_anchor_table(
 
     let mut max_len = 0usize;
     if is_whole_dict {
-        // ID equality stands in for value equality (`row_eq`, `cmp_rows`, `filter_eq`),
-        // so every dictionary value must be unique. FNV-1a hashes are deferred lazily.
         let mut seen = HashSet::with_capacity(n_anc);
         for i in 0..n_anc {
             let s = &data[offsets[i] as usize..offsets[i + 1] as usize];
@@ -614,10 +765,12 @@ fn next_exception_idx(
     }
 }
 
-/// Accumulate per-row packed byte offsets for radix residual modes (`Nibble16`, dirty
-/// `SkeletonNibble16`, `Radix64`), validating each PFOR exception row's byte length inline.
+/// Accumulate per-row packed byte offsets for radix residual modes (`Nibble16`, dirty/nullable
+/// `SkeletonNibble16`, `Radix64`), skipping NULL rows (0 packed bytes) and validating each PFOR
+/// exception row's byte length inline.
 fn accumulate_radix_offsets(
     num_rows: usize,
+    validity: Option<&[u8]>,
     exceptions: Option<&RadixExceptions>,
     res_len: impl Fn(usize) -> usize,
     mut row_packed_len: impl FnMut(usize) -> Result<u32, CodecError>,
@@ -630,14 +783,24 @@ fn accumulate_radix_offsets(
     let mut acc = 0u32;
     let mut ex_cursor = 0usize;
     for r in 0..num_rows {
+        let is_valid = is_valid_bit(validity, r);
         if let Some(ex) = exceptions
             && let Some(ei) = next_exception_idx(Some(ex), &mut ex_cursor, r)
         {
+            if !is_valid {
+                return Err(CodecError::CorruptBlock {
+                    detail: "radix exception cannot reference a NULL row",
+                });
+            }
             if ex.len_of(ei) != res_len(r) {
                 return Err(CodecError::CorruptBlock {
                     detail: "radix exception byte length does not match row residual length",
                 });
             }
+            offs.push(acc);
+            continue;
+        }
+        if !is_valid {
             offs.push(acc);
             continue;
         }
@@ -650,13 +813,14 @@ fn accumulate_radix_offsets(
     Ok((offs, acc as usize))
 }
 
-/// Validate every non-exception row slice in a radix residual payload against `is_valid`.
+/// Validate every non-null, non-exception row slice in a radix residual payload against `is_valid`.
 fn validate_radix_rows(
     num_rows: usize,
+    validity: Option<&[u8]>,
     exceptions: Option<&RadixExceptions>,
     raw_payload: &[u8],
     row_span: impl Fn(usize) -> (usize, usize),
-    is_valid: impl Fn(usize, &[u8]) -> bool,
+    is_valid_row: impl Fn(usize, &[u8]) -> bool,
     detail: &'static str,
 ) -> Result<(), CodecError> {
     let mut val_ex = 0usize;
@@ -664,8 +828,11 @@ fn validate_radix_rows(
         if next_exception_idx(exceptions, &mut val_ex, r).is_some() {
             continue;
         }
+        if !is_valid_bit(validity, r) {
+            continue;
+        }
         let (ps, pe) = row_span(r);
-        if !is_valid(r, &raw_payload[ps..pe]) {
+        if !is_valid_row(r, &raw_payload[ps..pe]) {
             return Err(CodecError::CorruptBlock { detail });
         }
     }
@@ -687,6 +854,7 @@ fn read_residuals(
     mode: ResidualMode,
     has_exceptions: bool,
     num_rows: usize,
+    validity: Option<&[u8]>,
     row_out_offsets: &[u32],
     prefix: Option<&PrefixFrame>,
     sym_dict: Option<&Arc<SymDict>>,
@@ -728,10 +896,13 @@ fn read_residuals(
             (Some(offs), expected)
         }
         ResidualMode::Nibble16 => {
-            let (offs, expected) =
-                accumulate_radix_offsets(num_rows, exceptions.as_deref(), res_len, |r| {
-                    Ok((res_len(r) as u32).div_ceil(2))
-                })?;
+            let (offs, expected) = accumulate_radix_offsets(
+                num_rows,
+                validity,
+                exceptions.as_deref(),
+                res_len,
+                |r| Ok((res_len(r) as u32).div_ceil(2)),
+            )?;
             (Some(offs), expected)
         }
         ResidualMode::SkeletonNibble16 => {
@@ -747,7 +918,7 @@ fn read_residuals(
             }
             let skel_plen = usize::from(skel.var_len).div_ceil(2);
             let total_len = usize::from(skel.total_len);
-            if exceptions.is_none() {
+            if exceptions.is_none() && validity.is_none() {
                 for r in 0..num_rows {
                     if res_len(r) != total_len {
                         return Err(CodecError::CorruptBlock {
@@ -763,26 +934,36 @@ fn read_residuals(
                 (None, expected)
             } else {
                 let skel_plen_u32 = skel_plen as u32;
-                let (offs, expected) =
-                    accumulate_radix_offsets(num_rows, exceptions.as_deref(), res_len, |r| {
+                let (offs, expected) = accumulate_radix_offsets(
+                    num_rows,
+                    validity,
+                    exceptions.as_deref(),
+                    res_len,
+                    |r| {
                         if res_len(r) != total_len {
                             return Err(CodecError::CorruptBlock {
                                 detail: "SkeletonNibble16 residual length mismatch",
                             });
                         }
                         Ok(skel_plen_u32)
-                    })?;
+                    },
+                )?;
                 (Some(offs), expected)
             }
         }
         ResidualMode::Radix64 => {
-            let (offs, expected) =
-                accumulate_radix_offsets(num_rows, exceptions.as_deref(), res_len, |r| {
+            let (offs, expected) = accumulate_radix_offsets(
+                num_rows,
+                validity,
+                exceptions.as_deref(),
+                res_len,
+                |r| {
                     let bits = (res_len(r) as u64) * 6;
                     u32::try_from(bits.div_ceil(8)).map_err(|_| CodecError::CorruptBlock {
                         detail: "residual payload offset overflow",
                     })
-                })?;
+                },
+            )?;
             (Some(offs), expected)
         }
         ResidualMode::Raw => {
@@ -790,7 +971,9 @@ fn read_residuals(
                 (None, row_out_offsets[num_rows] as usize)
             } else {
                 let (offs, expected) =
-                    accumulate_radix_offsets(num_rows, None, res_len, |r| Ok(res_len(r) as u32))?;
+                    accumulate_radix_offsets(num_rows, validity, None, res_len, |r| {
+                        Ok(res_len(r) as u32)
+                    })?;
                 (Some(offs), expected)
             }
         }
@@ -808,7 +991,6 @@ fn read_residuals(
         detail: "residual payload length overflow",
     })?;
 
-    // Validate every non-exception row's payload bytes against its mode before allocating.
     match mode {
         ResidualMode::Sym => {
             let Some(dict) = sym_dict else {
@@ -838,6 +1020,7 @@ fn read_residuals(
             let digits = alpha.digits();
             validate_radix_rows(
                 num_rows,
+                validity,
                 exceptions.as_deref(),
                 raw_payload,
                 |r| (offsets[r] as usize, offsets[r + 1] as usize),
@@ -862,6 +1045,7 @@ fn read_residuals(
             let skel_plen = vlen.div_ceil(2);
             validate_radix_rows(
                 num_rows,
+                validity,
                 exceptions.as_deref(),
                 raw_payload,
                 |r| skel_row_span(offsets_opt.as_deref(), skel_plen, r),
@@ -888,6 +1072,7 @@ fn read_residuals(
             let digits = alpha.digits();
             validate_radix_rows(
                 num_rows,
+                validity,
                 exceptions.as_deref(),
                 raw_payload,
                 |r| (offsets[r] as usize, offsets[r + 1] as usize),

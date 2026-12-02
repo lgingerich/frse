@@ -3,6 +3,7 @@
 
 use super::{Alpha16, Alpha64, RadixExceptions, SkeletonTemplate};
 use crate::util::bytes::{coprime_stride, mask_popcount};
+use crate::util::input::RowSource;
 
 impl Alpha16 {
     /// Pack bytes into 4-bit nibbles (2 chars -> 1 byte, 2.0x compression).
@@ -79,11 +80,14 @@ pub(crate) struct RadixEncoded {
 
 /// Encode `rows` into a uniform radix payload with optional PFOR sparse exceptions.
 ///
-/// Returns `None` if exceptions exceed budget (`<= 6.25%` rows and `<= 10%` raw bytes) or if total
-/// wire bytes (`payload + meta_bytes + exceptions`) fail to strictly beat `ceiling_bytes`.
+/// `NULL` rows emit 0 payload bytes, are never placed in `RadixExceptions`, and never consume
+/// the 6.25% PFOR exception budget (`max_ex_rows = valid_count / 16`).
+///
+/// Returns `None` if exceptions exceed budget (`<= 6.25%` valid rows and `<= 10%` raw bytes) or if
+/// total wire bytes (`payload + meta_bytes + exceptions`) fail to strictly beat `ceiling_bytes`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn encode_with_pfor_exceptions(
-    rows: &[&[u8]],
+pub(crate) fn encode_with_pfor_exceptions<'a, R: RowSource<'a>>(
+    rows: &R,
     total_raw_bytes: usize,
     est_payload: usize,
     meta_bytes: usize,
@@ -91,7 +95,8 @@ pub(crate) fn encode_with_pfor_exceptions(
     matches: impl Fn(&[u8]) -> bool,
     encode_row: impl Fn(&[u8], &mut Vec<u8>),
 ) -> Option<RadixEncoded> {
-    let max_ex_rows = rows.len() / 16;
+    let valid_count = rows.len() - rows.null_count();
+    let max_ex_rows = valid_count / 16;
     let max_ex_bytes = total_raw_bytes / 10;
 
     let mut offsets = Vec::with_capacity(rows.len() + 1);
@@ -100,8 +105,12 @@ pub(crate) fn encode_with_pfor_exceptions(
     let mut ex_offs = Vec::new();
     let mut ex_data = Vec::new();
 
-    for (r_idx, &r) in rows.iter().enumerate() {
+    for r_idx in 0..rows.len() {
         offsets.push(payload.len() as u32);
+        if !rows.is_valid(r_idx) {
+            continue;
+        }
+        let r = rows.row(r_idx);
         if matches(r) {
             encode_row(r, &mut payload);
         } else {
@@ -140,7 +149,8 @@ pub(crate) fn encode_with_pfor_exceptions(
 }
 
 /// Fused sample telemetry reused across anchor selection and radix discovery (zero redundant
-/// sampling passes).
+/// sampling passes). Samples exclusively non-null rows so high-NULL columns still discover
+/// algebraic radix formats cleanly.
 pub(crate) struct RadixSample<'a> {
     pub(crate) rows: Vec<&'a [u8]>,
     pub(crate) byte_mask: [u64; 4],
@@ -149,22 +159,73 @@ pub(crate) struct RadixSample<'a> {
 }
 
 impl<'a> RadixSample<'a> {
-    /// Collect a coprime-strided sample of up to 512 rows with byte-presence and length telemetry.
+    /// Collect a coprime-strided sample of up to 512 valid rows with byte-presence and length
+    /// telemetry.
     #[must_use]
-    pub(crate) fn from_rows(rows: &[&'a [u8]]) -> Self {
-        let sample_n = rows.len().min(512);
+    pub(crate) fn from_source<R: RowSource<'a>>(rows: &R) -> Self {
+        let valid_count = rows.len() - rows.null_count();
+        if valid_count == 0 {
+            return Self {
+                rows: Vec::new(),
+                byte_mask: [0u64; 4],
+                distinct_bytes: 0,
+                len_hist: [0u16; 65],
+            };
+        }
+        let sample_n = valid_count.min(512);
         let step = coprime_stride((rows.len() / sample_n.max(1)).max(1));
         let mut sample_rows = Vec::with_capacity(sample_n + 1);
         let mut byte_mask = [0u64; 4];
         let mut len_hist = [0u16; 65];
-        for idx in (0..rows.len()).step_by(step) {
-            let r = rows[idx];
+        #[inline]
+        fn push_sample<'a>(
+            r: &'a [u8],
+            sample_rows: &mut Vec<&'a [u8]>,
+            len_hist: &mut [u16; 65],
+            byte_mask: &mut [u64; 4],
+        ) {
             sample_rows.push(r);
             if r.len() <= 64 {
                 len_hist[r.len()] += 1;
             }
             for &b in r {
                 byte_mask[usize::from(b >> 6)] |= 1u64 << (b & 63);
+            }
+        }
+        for idx in (0..rows.len()).step_by(step) {
+            if rows.is_valid(idx) {
+                push_sample(
+                    rows.row(idx),
+                    &mut sample_rows,
+                    &mut len_hist,
+                    &mut byte_mask,
+                );
+            }
+        }
+        // On very sparse-valid blocks (>90% NULLs), the strided pass may hit mostly NULLs; fall
+        // back to scanning linearly for up to `sample_n` valid rows so discovery stays accurate.
+        if sample_rows.is_empty() || (rows.has_nulls() && sample_rows.len() < sample_n.min(64)) {
+            sample_rows.clear();
+            byte_mask = [0u64; 4];
+            len_hist = [0u16; 65];
+            let valid_step = coprime_stride((valid_count / sample_n.max(1)).max(1));
+            let mut seen_valid = 0usize;
+            for idx in 0..rows.len() {
+                if !rows.is_valid(idx) {
+                    continue;
+                }
+                if seen_valid.is_multiple_of(valid_step) {
+                    push_sample(
+                        rows.row(idx),
+                        &mut sample_rows,
+                        &mut len_hist,
+                        &mut byte_mask,
+                    );
+                    if sample_rows.len() >= sample_n {
+                        break;
+                    }
+                }
+                seen_valid += 1;
             }
         }
         let distinct_bytes = mask_popcount(byte_mask);
@@ -174,6 +235,13 @@ impl<'a> RadixSample<'a> {
             distinct_bytes,
             len_hist,
         }
+    }
+
+    /// Convenience wrapper for unit tests over non-null slices.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn from_rows(rows: &[&'a [u8]]) -> Self {
+        Self::from_source(&rows)
     }
 }
 
@@ -200,10 +268,15 @@ impl Radix4Candidate {
     /// Discover a 4-bit (`SkeletonNibble16` or `Nibble16`) candidate using fused sample telemetry.
     ///
     /// Supports both clean 100%-matching blocks (`exceptions == None`) and dirty columns where
-    /// `>= 95%` of sampled rows match the skeleton/alphabet (outliers isolated in `RadixExceptions`).
+    /// `>= 95%` of sampled valid rows match the skeleton/alphabet (outliers isolated in
+    /// `RadixExceptions`).
     #[must_use]
-    pub(crate) fn discover(sample: &RadixSample<'_>, rows: &[&[u8]]) -> Option<Self> {
-        if rows.is_empty() || sample.rows.is_empty() {
+    pub(crate) fn discover<'a, R: RowSource<'a>>(
+        sample: &RadixSample<'_>,
+        rows: &R,
+    ) -> Option<Self> {
+        let valid_count = rows.len() - rows.null_count();
+        if valid_count == 0 || sample.rows.is_empty() {
             return None;
         }
         let n_sample = sample.rows.len();
@@ -235,12 +308,15 @@ impl Radix4Candidate {
         }
 
         if sample.distinct_bytes <= 16 {
-            // Fast exact path: try to cover 100% of rows within <= 16 bytes so clean blocks get
-            // zero exceptions even when a rare alphabet digit was absent from the 512-row sample.
+            // Fast exact path: try to cover 100% of valid rows within <= 16 bytes so clean blocks
+            // get zero exceptions even when a rare alphabet digit was absent from the sample.
             let mut full_mask = sample.byte_mask;
             let mut all_fit = true;
-            for &r in rows {
-                for &b in r {
+            for i in 0..rows.len() {
+                if !rows.is_valid(i) {
+                    continue;
+                }
+                for &b in rows.row(i) {
                     full_mask[usize::from(b >> 6)] |= 1u64 << (b & 63);
                 }
                 if mask_popcount(full_mask) > 16 {
@@ -256,8 +332,8 @@ impl Radix4Candidate {
         }
 
         // Dirty-column PFOR fallback (17..=48 distinct sample bytes, or a clean sample with rare
-        // dirty rows): take top-16 bytes from the sample and require >= 95% row coverage.
-        if sample.distinct_bytes <= 48 && rows.len() >= 16 {
+        // dirty rows): take top-16 bytes from the sample and require >= 95% valid-row coverage.
+        if sample.distinct_bytes <= 48 && valid_count >= 16 {
             let mut counts = [0u32; 256];
             for &r in &sample.rows {
                 for &b in r {
@@ -341,14 +417,20 @@ pub(crate) fn discover_radix64_sample(sample: &RadixSample<'_>) -> Option<Radix6
 /// absorb any remaining valid alphabet characters up to 64 so clean columns with a rare 63rd
 /// character stay zero-exception.
 #[must_use]
-pub(crate) fn refine_radix64_alpha(cand: Radix64Candidate, rows: &[&[u8]]) -> Box<Alpha64> {
+pub(crate) fn refine_radix64_alpha<'a, R: RowSource<'a>>(
+    cand: Radix64Candidate,
+    rows: &R,
+) -> Box<Alpha64> {
     if !cand.sample_exact || mask_popcount(cand.sample_mask) >= 64 {
         return cand.alpha;
     }
     let mut full_mask = cand.sample_mask;
-    for &r in rows {
+    for i in 0..rows.len() {
+        if !rows.is_valid(i) {
+            continue;
+        }
         let mut next_mask = full_mask;
-        for &b in r {
+        for &b in rows.row(i) {
             next_mask[usize::from(b >> 6)] |= 1u64 << (b & 63);
         }
         if mask_popcount(next_mask) <= 64 {
@@ -361,9 +443,9 @@ pub(crate) fn refine_radix64_alpha(cand: Radix64Candidate, rows: &[&[u8]]) -> Bo
     Box::new(Alpha64::from_mask(full_mask))
 }
 
-fn discover_skeleton(
+fn discover_skeleton<'a, R: RowSource<'a>>(
     sample: &[&[u8]],
-    rows: &[&[u8]],
+    rows: &R,
     len: usize,
 ) -> Option<(Alpha16, SkeletonTemplate)> {
     let matching_len: Vec<&[u8]> = sample.iter().copied().filter(|r| r.len() == len).collect();
@@ -428,14 +510,19 @@ fn discover_skeleton(
         return None;
     }
 
+    let valid_count = rows.len() - rows.null_count();
     let v_distinct = mask_popcount(vmask);
     if v_distinct <= 16 {
-        // Absorb any rare valid variable bytes up to 16 from clean skeleton-matching rows so
+        // Absorb any rare valid variable bytes up to 16 from clean skeleton-matching valid rows so
         // clean columns never suffer spurious exceptions.
         if v_distinct < 16 {
-            let max_scan_outliers = rows.len() / 16;
+            let max_scan_outliers = valid_count / 16;
             let mut outliers = 0usize;
-            for &r in rows {
+            for i in 0..rows.len() {
+                if !rows.is_valid(i) {
+                    continue;
+                }
+                let r = rows.row(i);
                 if r.len() != len {
                     outliers += 1;
                     if outliers > max_scan_outliers {
@@ -481,7 +568,7 @@ fn discover_skeleton(
         return Some((Alpha16::from_mask(vmask), skeleton));
     }
 
-    if v_distinct <= 48 && rows.len() >= 16 {
+    if v_distinct <= 48 && valid_count >= 16 {
         let alpha = Alpha16::from_mask(top_k_mask::<16>(&vcounts));
         let covered = sample
             .iter()
