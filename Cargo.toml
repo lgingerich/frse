@@ -1,5 +1,5 @@
 [package]
-name = "vectra"
+name = "frse"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,10 +14,10 @@ lz4_flex = "0.14.2"
 official_baselines = { path = "benches/ffi" }
 zstd = "0.14.5"
 
-# Benchmark CLI, run with `cargo bench --bench vectra -- <mode>`. `test = false` keeps
+# Benchmark CLI, run with `cargo bench --bench frse -- <mode>`. `test = false` keeps
 # `cargo test --all-targets` from running the (minutes-long) default suite.
 [[bench]]
-name = "vectra"
+name = "frse"
 harness = false
 test = false
 

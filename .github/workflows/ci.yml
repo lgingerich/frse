@@ -53,6 +53,6 @@ jobs:
       - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
       - run: cargo doc --locked --no-deps --all-features
       - run: cargo test --locked --doc
-      # Not `--all-targets`: the `vectra` bench links the official C++ baselines from the untracked
+      # Not `--all-targets`: the `frse` bench links the official C++ baselines from the untracked
       # `.bench_vendor/`, which CI does not have. Clippy above still type-checks it.
       - run: cargo nextest run --locked --lib --tests --all-features --no-tests pass

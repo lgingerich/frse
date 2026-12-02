@@ -1,9 +1,10 @@
-//! Configuration knobs, named presets, SLA objectives, ablation controls, and errors for
-//! [`VectraCodec`](crate::VectraCodec).
+//! Configuration knobs, named presets, ablation controls, and error types for
+//! [`FrseCodec`](crate::FrseCodec).
 
 use thiserror::Error;
 
-/// Errors returned by wire deserialization of a [`VectraBlock`](crate::VectraBlock).
+/// Errors returned by wire deserialization of a [`FrseBlock`](crate::FrseBlock) or
+/// [`SeedDictionary`](crate::SeedDictionary).
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum CodecError {
     /// Input buffer is truncated or shorter than required by the wire stream.
@@ -26,9 +27,20 @@ pub enum CodecError {
         tag: u8,
     },
     /// The block requires an externally supplied [`SeedDictionary`](crate::SeedDictionary),
-    /// but `None` was provided to [`VectraBlock::from_bytes`](crate::VectraBlock::from_bytes).
+    /// but `None` was provided to [`FrseBlock::from_bytes`](crate::FrseBlock::from_bytes).
     #[error("block requires an external seed dictionary, but none was provided")]
     MissingExternalSeed,
+    /// The supplied external [`SeedDictionary`](crate::SeedDictionary) does not match the
+    /// fingerprint recorded in the block header.
+    #[error(
+        "external seed dictionary fingerprint mismatch: expected {expected:#018x}, got {actual:#018x}"
+    )]
+    SeedMismatch {
+        /// 64-bit fingerprint recorded in the block header.
+        expected: u64,
+        /// 64-bit fingerprint of the supplied seed dictionary.
+        actual: u64,
+    },
     /// Structural invariant violation inside the serialized block payload or metadata.
     #[error("corrupt compressed block: {detail}")]
     CorruptBlock {
@@ -43,36 +55,34 @@ pub enum CodecError {
     },
 }
 
-/// Named presets along the Decode Speed <-> Compression Ratio <-> Encode Speed simplex.
+/// Named presets along the Decode/Encode Speed <-> Compression Ratio frontier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Preset {
-    /// Maximum SIMD decode throughput, L1d-resident tables, fastest encoding.
-    FastestDecode,
-    /// Zero-config default (`CodecConfig::default()`): balanced across all string regimes.
-    BalancedDefault,
-    /// Deeper phrase banks, compact bit-packed symbol codes, and DP/Viterbi parsing.
+    /// L1-resident `U8` phrase tables and 3-round training for maximum decode and ingest speed.
+    Fast,
+    /// Zero-config default (`CodecConfig::default()`): dual-width `U8`/`U12` + 4-round training.
+    Balanced,
+    /// Deeper 5-round `U8`/`U12` training and larger dictionary budget for maximum ratio.
     HighRatio,
-    /// Ultra-fast ingestion with minimal dictionary training overhead.
-    FastestIngest,
 }
 
 /// Optional ablation toggles for isolating individual codec mechanisms (all `true` by default).
 ///
 /// `enable_ilp4` and `enable_compressed_queries` act at decode/query time and are not
-/// serialized: they apply to blocks returned by [`VectraCodec`](crate::VectraCodec) encoding,
-/// while blocks from [`VectraBlock::from_bytes`](crate::VectraBlock::from_bytes) always use the
+/// serialized: they apply to blocks returned by [`FrseCodec`](crate::FrseCodec) encoding,
+/// while blocks from [`FrseBlock::from_bytes`](crate::FrseBlock::from_bytes) always use the
 /// defaults.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AblationFlags {
-    /// Enable 1-hop Anchor Frame (`WholeDict`, `Stride8Prefix`, `MinedPrefix`).
+    /// Enable 1-hop Anchor Frame (`WholeDict`, `Stride8Prefix`, `PrefixDict`).
     pub enable_anchors: bool,
-    /// Enable pure-SIMD Algebraic Radix (`Nibble16`, `SkeletonNibble16`, `Radix64`).
+    /// Enable pure-SIMD Algebraic Radix (`SkeletonNibble16`, `Nibble16`, `Radix64`).
     pub enable_radix: bool,
-    /// Enable 4-quarter disjoint-slice 4-way ILP vector decode (vs 1-way scalar-row decode).
+    /// Enable 4-quarter disjoint-slice 4-way ILP vector decode (vs 1-way sequential decode).
     pub enable_ilp4: bool,
-    /// Enable 16B/32B wide phrases (`Sym16Wide` vs 8B cap).
+    /// Enable 16-byte SIMD phrases (vs 8-byte cap).
     pub enable_wide_phrases: bool,
-    /// Enable compressed-domain SIMD filters (`CONTAINS` NFA / nibble scan, anchor pre-scan).
+    /// Enable compressed-domain filters (`CONTAINS` NFA / radix scan, anchor pre-scan).
     pub enable_compressed_queries: bool,
 }
 
@@ -88,19 +98,13 @@ impl Default for AblationFlags {
     }
 }
 
-/// Orthogonal configuration for [`VectraCodec`](crate::VectraCodec).
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// Orthogonal configuration for [`FrseCodec`](crate::FrseCodec).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CodecConfig {
-    /// Continuous speed-vs-ratio knob in `0.0..=1.0`:
-    /// - `0.0`: pure fast L1 tables, zero bit-packing overhead, max decode GB/s.
-    /// - `0.5`: balanced default.
-    /// - `1.0`: deeper phrase dictionary + 32B phrases + exact bit-packed symbol codes.
-    pub decode_vs_ratio: f32,
-    /// Encoding effort level:
-    /// - `0`: fast sub-sampled greedy encoding.
-    /// - `1`: default multi-round OptFSST training + O(1) lossless Hash3 greedy parse.
-    /// - `2`: deep OptFSST training + optimal DP/Viterbi segmentation.
-    pub encode_effort: u8,
+    /// Allow 12-bit (`SymWidth::U12`, up to 4096 symbols) dictionaries when they beat `U8`.
+    pub allow_u12: bool,
+    /// Number of pair-merge training rounds (`3` = fast, `4` = balanced, `5` = high ratio).
+    pub train_rounds: u8,
     /// Maximum dictionary byte budget (controls L1d vs L2 cache footprint).
     pub max_dict_bytes: usize,
     /// Ablation controls (all enabled in normal operation).
@@ -108,24 +112,22 @@ pub struct CodecConfig {
 }
 
 impl Default for CodecConfig {
-    /// Fixed zero-config default ([`Preset::BalancedDefault`]) — evaluated head-to-head against
-    /// all baselines without tuning.
+    /// Fixed zero-config default ([`Preset::Balanced`]).
     fn default() -> Self {
-        Preset::BalancedDefault.into()
+        Preset::Balanced.into()
     }
 }
 
 impl From<Preset> for CodecConfig {
     fn from(preset: Preset) -> Self {
-        let (decode_vs_ratio, encode_effort, max_dict_bytes) = match preset {
-            Preset::FastestDecode => (0.0, 0, 16_384),
-            Preset::BalancedDefault => (0.50, 1, 49_152),
-            Preset::HighRatio => (1.0, 2, 131_072),
-            Preset::FastestIngest => (0.25, 0, 24_576),
+        let (allow_u12, train_rounds, max_dict_bytes) = match preset {
+            Preset::Fast => (false, 3, 16_384),
+            Preset::Balanced => (true, 4, 49_152),
+            Preset::HighRatio => (true, 5, 131_072),
         };
         Self {
-            decode_vs_ratio,
-            encode_effort,
+            allow_u12,
+            train_rounds,
             max_dict_bytes,
             ablations: AblationFlags::default(),
         }
@@ -133,35 +135,14 @@ impl From<Preset> for CodecConfig {
 }
 
 impl CodecConfig {
-    /// Whether general bit-packed symbol code compression is enabled for `Sym16Wide`.
+    /// Maximum phrase length in bytes (`16` -> 1-load/1-store `u8x16` L1d `table16`, or `8`
+    /// when wide phrases are ablated).
     #[must_use]
-    pub fn use_bitpacked_codes(&self) -> bool {
-        self.decode_vs_ratio >= 0.78
-    }
-
-    /// Maximum phrase length in bytes (`16` at default -> 1-load/1-store `u8x16` L1d `table16`,
-    /// `32` at `HighRatio`, `8` when wide phrases are ablated).
-    #[must_use]
-    pub fn max_phrase_len(&self) -> usize {
-        if !self.ablations.enable_wide_phrases {
-            8
-        } else if self.decode_vs_ratio >= 0.78 {
-            32
-        } else {
+    pub const fn max_phrase_len(&self) -> usize {
+        if self.ablations.enable_wide_phrases {
             16
+        } else {
+            8
         }
     }
-}
-
-/// High-level user SLA objective passed to [`WarehouseProfiler::analyze`](crate::WarehouseProfiler::analyze).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SlaObjective {
-    /// Maximize sequential decode & compressed-domain query speed.
-    MaxDecodeSpeed,
-    /// Balanced decode speed, compression ratio, and encode speed.
-    Balanced,
-    /// Minimize storage footprint while preserving O(1) random access.
-    MaxCompressionRatio,
-    /// Maximize ingestion / encoding throughput.
-    MaxEncodeSpeed,
 }

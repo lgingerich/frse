@@ -1,11 +1,11 @@
 use crate::corpus::{Regime, generate_column};
-use vectra::{
-    AblationFlags, AnchorMode, CodecConfig, Preset, SeedDictionary, SlaObjective, VectraBlock,
-    VectraCodec, WarehouseProfiler,
+use frse::{
+    AblationFlags, AnchorMode, CodecConfig, FrseBlock, FrseCodec, Preset, ResidualMode,
+    SeedDictionary,
 };
 
 pub(crate) fn verify_block_roundtrip_and_queries(
-    blk: &VectraBlock,
+    blk: &FrseBlock,
     rows: &[&[u8]],
     seed: Option<&SeedDictionary>,
 ) {
@@ -16,13 +16,18 @@ pub(crate) fn verify_block_roundtrip_and_queries(
         wire.len(),
         "compressed_bytes must equal to_bytes().len()"
     );
-    let Ok(decoded_blk) = VectraBlock::from_bytes(&wire, seed) else {
+    let Ok(decoded_blk) = FrseBlock::from_bytes(&wire, seed) else {
         panic!("wire deserialization must succeed");
     };
     assert_eq!(decoded_blk.num_rows(), rows.len());
     assert_eq!(decoded_blk.is_empty(), rows.is_empty());
     assert_eq!(decoded_blk.total_raw_bytes(), blk.total_raw_bytes());
     assert_eq!(decoded_blk.anchor_mode(), blk.anchor_mode());
+    assert_eq!(decoded_blk.residual_mode(), blk.residual_mode());
+    assert_eq!(
+        decoded_blk.radix_exception_count(),
+        blk.radix_exception_count()
+    );
 
     // 2. Sequential decode_all exactness on both original & wire-deserialized blocks.
     let mut out = Vec::new();
@@ -45,7 +50,7 @@ pub(crate) fn verify_block_roundtrip_and_queries(
     verify_reads_and_queries(&decoded_blk, rows);
 }
 
-fn verify_reads_and_queries(blk: &VectraBlock, rows: &[&[u8]]) {
+fn verify_reads_and_queries(blk: &FrseBlock, rows: &[&[u8]]) {
     // 3. O(1) decode_row & byte_len on sampled/all rows.
     let step = (rows.len() / 200).max(1);
     let mut row_buf = Vec::new();
@@ -169,7 +174,7 @@ fn verify_reads_and_queries(blk: &VectraBlock, rows: &[&[u8]]) {
 
 #[test]
 fn edge_cases_and_adversarial_inputs() {
-    let codec = VectraCodec::default();
+    let codec = FrseCodec::default();
 
     // 1. Empty block.
     let empty: Vec<&[u8]> = Vec::new();
@@ -212,13 +217,8 @@ fn edge_cases_and_adversarial_inputs() {
         mixed_storage.push(v);
     }
     let mixed_refs: Vec<&[u8]> = mixed_storage.iter().map(Vec::as_slice).collect();
-    for preset in [
-        Preset::FastestDecode,
-        Preset::BalancedDefault,
-        Preset::HighRatio,
-        Preset::FastestIngest,
-    ] {
-        let c = VectraCodec::with_config(CodecConfig::from(preset));
+    for preset in [Preset::Fast, Preset::Balanced, Preset::HighRatio] {
+        let c = FrseCodec::with_config(CodecConfig::from(preset));
         verify_block_roundtrip_and_queries(&c.encode(&mixed_refs), &mixed_refs, None);
     }
 }
@@ -230,13 +230,8 @@ fn all_8_regimes_all_presets_and_queries() {
         let rows = col.rows();
         let slice = &rows[..rows.len().min(1500)];
 
-        for preset in [
-            Preset::FastestDecode,
-            Preset::BalancedDefault,
-            Preset::HighRatio,
-            Preset::FastestIngest,
-        ] {
-            let codec = VectraCodec::with_config(CodecConfig::from(preset));
+        for preset in [Preset::Fast, Preset::Balanced, Preset::HighRatio] {
+            let codec = FrseCodec::with_config(CodecConfig::from(preset));
             let blk = codec.encode(slice);
             verify_block_roundtrip_and_queries(&blk, slice, None);
         }
@@ -244,49 +239,297 @@ fn all_8_regimes_all_presets_and_queries() {
 }
 
 #[test]
-fn warehouse_profiler_and_seed_dictionary_roundtrip() {
+fn seed_dictionary_train_wire_and_roundtrip() {
     for regime in Regime::ALL {
         let col = generate_column(regime, 256 * 1024);
         let rows = col.rows();
         let sample = &rows[..rows.len().min(1000)];
         let page = &rows[rows.len() / 2..(rows.len() / 2 + 500).min(rows.len())];
 
-        for obj in [
-            SlaObjective::MaxDecodeSpeed,
-            SlaObjective::Balanced,
-            SlaObjective::MaxCompressionRatio,
-            SlaObjective::MaxEncodeSpeed,
-        ] {
-            let report = WarehouseProfiler::analyze(sample, obj);
-            let codec = VectraCodec::with_config(report.recommended_config);
-            let blk = if let Some(seed) = &report.seed_dictionary {
-                codec.encode_with_seed(page, seed)
-            } else {
-                codec.encode(page)
+        for preset in [Preset::Fast, Preset::Balanced, Preset::HighRatio] {
+            let cfg = CodecConfig::from(preset);
+            let seed = SeedDictionary::train(sample, &cfg);
+            let seed_wire = seed.to_bytes();
+            assert_eq!(seed.compressed_bytes(), seed_wire.len());
+            let Ok(seed_rt) = SeedDictionary::from_bytes(&seed_wire) else {
+                panic!("seed dictionary wire roundtrip must succeed");
             };
-            verify_block_roundtrip_and_queries(&blk, page, report.seed_dictionary.as_ref());
+            assert_eq!(seed_rt.fingerprint(), seed.fingerprint());
+            assert_eq!(seed_rt.sym_count(), seed.sym_count());
+            assert_eq!(seed_rt.sym_width(), seed.sym_width());
+
+            let codec = FrseCodec::with_config(cfg);
+            let blk = codec.encode_with_seed(page, &seed);
+            verify_block_roundtrip_and_queries(&blk, page, Some(&seed_rt));
         }
     }
 }
 
-/// Regression test: passing a `SeedDictionary` to a `Stride8Prefix` or `MinedPrefix` block whose
-/// residuals are purely Radix/Raw (zero `Sym` usage) must NOT set `uses_external_seed = true`
-/// while dropping `sym_dict`, otherwise `from_bytes(..., Some(seed))` would read missing
-/// `row_payload_offsets`.
+/// Unsorted long shared prefixes (e.g. cloud ARNs, multi-tenant URLs) trigger `PrefixDict`
+/// with 1B/row framing, exact compressed-domain queries, and clean composition with `Radix64`
+/// or `Nibble16` or `Sym` residuals.
 #[test]
-fn prefix_modes_with_unused_external_seed_roundtrip() {
-    // Build a full-alphabet seed dictionary from text so it covers all bytes.
+fn prefix_dict_and_radix64_workloads_roundtrip_and_queries() {
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next_u64 = || {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        state
+    };
+    const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+    // 1. High-entropy Base64url token column -> Direct + Radix64 (~1.33x).
+    let b64_storage: Vec<Vec<u8>> = (0..600)
+        .map(|i| {
+            let len = 24 + (i % 19);
+            (0..len)
+                .map(|_| B64[((next_u64() >> 58) & 63) as usize])
+                .collect()
+        })
+        .collect();
+    let b64_refs: Vec<&[u8]> = b64_storage.iter().map(Vec::as_slice).collect();
+    let blk_r64 = FrseCodec::default().encode(&b64_refs);
+    assert_eq!(blk_r64.anchor_mode(), AnchorMode::Direct);
+    assert_eq!(blk_r64.residual_mode(), ResidualMode::Radix64);
+    verify_block_roundtrip_and_queries(&blk_r64, &b64_refs, None);
+
+    // 2. Unsorted multi-tenant ARN/URL column -> PrefixDict + Radix64 / Sym.
+    let prefixes = [
+        "arn:aws:s3:::prod-analytics-warehouse-us-east-1/events/",
+        "https://cdn.global-storage.example.com/v2/blobs/immutable/",
+        "gs://ml-training-artifacts-europe-west4/checkpoints/run-",
+        "s3://telemetry-lakehouse-ap-northeast-1/parquet/shard-",
+    ];
+    let pdict_r64_storage: Vec<Vec<u8>> = (0..600)
+        .map(|i| {
+            let p = if i % 13 == 0 {
+                "outlier-short-"
+            } else {
+                prefixes[(i * 7 + 1) % prefixes.len()]
+            };
+            let mut row = p.as_bytes().to_vec();
+            for _ in 0..24 {
+                row.push(B64[((next_u64() >> 58) & 63) as usize]);
+            }
+            row
+        })
+        .collect();
+    let pdict_r64_refs: Vec<&[u8]> = pdict_r64_storage.iter().map(Vec::as_slice).collect();
+    let blk_pd = FrseCodec::default().encode(&pdict_r64_refs);
+    assert_eq!(blk_pd.anchor_mode(), AnchorMode::PrefixDict);
+    verify_block_roundtrip_and_queries(&blk_pd, &pdict_r64_refs, None);
+
+    // 3. Unsorted long prefixes + natural-text suffixes -> PrefixDict + Sym.
+    let pdict_sym_storage: Vec<Vec<u8>> = (0..600)
+        .map(|i| {
+            let p = prefixes[(i * 5 + 3) % prefixes.len()];
+            format!(
+                "{p}region=us-west/service=billing/partition={}/file_{i:06}.parquet",
+                i % 37
+            )
+            .into_bytes()
+        })
+        .collect();
+    let pdict_sym_refs: Vec<&[u8]> = pdict_sym_storage.iter().map(Vec::as_slice).collect();
+    let blk_pd_sym = FrseCodec::default().encode(&pdict_sym_refs);
+    assert_eq!(blk_pd_sym.anchor_mode(), AnchorMode::PrefixDict);
+    assert_eq!(blk_pd_sym.residual_mode(), ResidualMode::Sym);
+    verify_block_roundtrip_and_queries(&blk_pd_sym, &pdict_sym_refs, None);
+}
+
+/// PFOR-style sparse exception sidecar: dirty sentinel/malformed rows (`"N/A"`, `"ERR"`, `"null"`,
+/// `""`, UTF-8, wrong delimiter) must NOT poison `SkeletonNibble16`, `Nibble16`, or `Radix64`
+/// blocks, and all sequential, random-access, and compressed-domain queries must match ground truth
+/// across both normal and exception rows (including equal-length distinct exceptions).
+#[test]
+fn dirty_radix_pfor_exceptions_roundtrip_and_queries() {
+    let mut state = 0x517C_C1B7_2722_0A95u64;
+    let mut next_u64 = || {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        state
+    };
+    let mut next_hex = |n: usize| -> String {
+        (0..n)
+            .map(|_| char::from(b"0123456789abcdef"[(next_u64() >> 60) as usize]))
+            .collect()
+    };
+    const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+    let assert_exception_queries = |blk: &FrseBlock, rows: &[&[u8]], ex_indices: &[usize]| {
+        verify_block_roundtrip_and_queries(blk, rows, None);
+
+        // Explicitly verify exception-specific needles (including equal-length distinct exceptions
+        // like "N/A" vs "ERR", empty string "", and sentinel prefixes/substrings).
+        let extra_needles: &[&[u8]] = &[
+            b"",
+            b"N/A",
+            b"ERR",
+            b"null",
+            b"N/",
+            b"ER",
+            b"/A",
+            b"ul",
+            b"!",
+            b"bad_delimiter",
+            "🚀".as_bytes(),
+        ];
+        let mut bm = Vec::new();
+        for &needle in extra_needles {
+            blk.filter_eq(needle, &mut bm);
+            for (i, &r) in rows.iter().enumerate() {
+                assert_eq!(((bm[i >> 6] >> (i & 63)) & 1) != 0, r == needle);
+            }
+            blk.filter_starts_with(needle, &mut bm);
+            for (i, &r) in rows.iter().enumerate() {
+                assert_eq!(((bm[i >> 6] >> (i & 63)) & 1) != 0, r.starts_with(needle));
+            }
+            blk.filter_lt(needle, &mut bm);
+            for (i, &r) in rows.iter().enumerate() {
+                assert_eq!(((bm[i >> 6] >> (i & 63)) & 1) != 0, r < needle);
+            }
+            blk.filter_contains(needle, &mut bm);
+            for (i, &r) in rows.iter().enumerate() {
+                let want = needle.is_empty() || r.windows(needle.len()).any(|w| w == needle);
+                assert_eq!(((bm[i >> 6] >> (i & 63)) & 1) != 0, want);
+            }
+        }
+
+        // Pairwise row_eq / cmp_rows / hash_row across all exception pairs and exception-vs-normal.
+        let mut row_buf = Vec::new();
+        for &i in ex_indices {
+            blk.decode_row(i, &mut row_buf);
+            assert_eq!(row_buf.as_slice(), rows[i]);
+            for &j in ex_indices {
+                assert_eq!(blk.row_eq(i, j), rows[i] == rows[j], "ex row_eq({i},{j})");
+                assert_eq!(blk.cmp_rows(i, j), rows[i].cmp(rows[j]));
+                if rows[i] == rows[j] {
+                    assert_eq!(blk.hash_row(i), blk.hash_row(j));
+                }
+            }
+            let normal = if i == 0 { 1 } else { 0 };
+            assert_eq!(blk.row_eq(i, normal), rows[i] == rows[normal]);
+            assert_eq!(blk.cmp_rows(i, normal), rows[i].cmp(rows[normal]));
+        }
+    };
+
+    // 1. Dirty UUIDs (SkeletonNibble16 + PFOR exceptions: "N/A", "ERR", "null", "", wrong delim).
+    let mut uuid_ex = Vec::new();
+    let uuid_storage: Vec<Vec<u8>> = (0..640)
+        .map(|i| match i {
+            7 | 311 => {
+                uuid_ex.push(i);
+                b"N/A".to_vec()
+            }
+            19 | 503 => {
+                uuid_ex.push(i);
+                b"ERR".to_vec()
+            }
+            88 => {
+                uuid_ex.push(i);
+                b"null".to_vec()
+            }
+            144 => {
+                uuid_ex.push(i);
+                Vec::new()
+            }
+            275 => {
+                uuid_ex.push(i);
+                b"00000000_0000_0000_0000_000000000000".to_vec()
+            }
+            _ => format!(
+                "{}-{}-{}-{}-{}",
+                next_hex(8),
+                next_hex(4),
+                next_hex(4),
+                next_hex(4),
+                next_hex(12)
+            )
+            .into_bytes(),
+        })
+        .collect();
+    let uuid_refs: Vec<&[u8]> = uuid_storage.iter().map(Vec::as_slice).collect();
+    let blk_skel = FrseCodec::default().encode(&uuid_refs);
+    assert_eq!(blk_skel.anchor_mode(), AnchorMode::Direct);
+    assert_eq!(blk_skel.residual_mode(), ResidualMode::SkeletonNibble16);
+    assert_eq!(blk_skel.radix_exception_count(), uuid_ex.len());
+    assert_exception_queries(&blk_skel, &uuid_refs, &uuid_ex);
+
+    // 2. Dirty variable-length hex (Nibble16 + PFOR exceptions including "N/A" & "ERR").
+    let mut hex_ex = Vec::new();
+    let hex_storage: Vec<Vec<u8>> = (0..640)
+        .map(|i| match i {
+            5 | 400 => {
+                hex_ex.push(i);
+                b"N/A".to_vec()
+            }
+            64 => {
+                hex_ex.push(i);
+                b"ERR".to_vec()
+            }
+            199 => {
+                hex_ex.push(i);
+                b"null".to_vec()
+            }
+            512 => {
+                hex_ex.push(i);
+                "🚀bad_delimiter!".as_bytes().to_vec()
+            }
+            _ => next_hex(24 + (i % 17)).into_bytes(),
+        })
+        .collect();
+    let hex_refs: Vec<&[u8]> = hex_storage.iter().map(Vec::as_slice).collect();
+    let blk_nib = FrseCodec::default().encode(&hex_refs);
+    assert_eq!(blk_nib.anchor_mode(), AnchorMode::Direct);
+    assert_eq!(blk_nib.residual_mode(), ResidualMode::Nibble16);
+    assert_eq!(blk_nib.radix_exception_count(), hex_ex.len());
+    assert_exception_queries(&blk_nib, &hex_refs, &hex_ex);
+
+    // 3. Dirty Base64url tokens (Radix64 + PFOR exceptions with out-of-alphabet punctuation/UTF-8).
+    let mut r64_ex = Vec::new();
+    let r64_storage: Vec<Vec<u8>> = (0..640)
+        .map(|i| match i {
+            11 | 333 => {
+                r64_ex.push(i);
+                b"N/A!".to_vec()
+            }
+            128 => {
+                r64_ex.push(i);
+                b"<redacted>".to_vec()
+            }
+            444 => {
+                r64_ex.push(i);
+                "🚀!".as_bytes().to_vec()
+            }
+            _ => (0..28 + (i % 13))
+                .map(|_| B64[((next_u64() >> 58) & 63) as usize])
+                .collect(),
+        })
+        .collect();
+    let r64_refs: Vec<&[u8]> = r64_storage.iter().map(Vec::as_slice).collect();
+    let blk_r64 = FrseCodec::default().encode(&r64_refs);
+    assert_eq!(blk_r64.anchor_mode(), AnchorMode::Direct);
+    assert_eq!(blk_r64.residual_mode(), ResidualMode::Radix64);
+    assert_eq!(blk_r64.radix_exception_count(), r64_ex.len());
+    assert_exception_queries(&blk_r64, &r64_refs, &r64_ex);
+}
+
+/// Regression test: passing a `SeedDictionary` to a `Stride8Prefix` or `PrefixDict` block whose
+/// residuals are purely Radix/Raw (zero `Sym` usage) must NOT set `uses_external_seed = true`
+/// when the seed is not needed by either anchor compression or residuals.
+#[test]
+fn prefix_mode_with_unused_external_seed_roundtrip() {
     let train_data: Vec<Vec<u8>> = (0..200)
         .map(|i| format!("https://example.com/resource/item/{i:08x}/detail?v=1").into_bytes())
         .collect();
     let train_refs: Vec<&[u8]> = train_data.iter().map(Vec::as_slice).collect();
-    let report = WarehouseProfiler::analyze(&train_refs, SlaObjective::MaxCompressionRatio);
-    let Some(seed) = report.seed_dictionary.as_ref() else {
-        panic!("profiler should produce a seed dictionary");
-    };
-    let codec = VectraCodec::with_config(report.recommended_config);
+    let cfg = CodecConfig::from(Preset::HighRatio);
+    let seed = SeedDictionary::train(&train_refs, &cfg);
+    let codec = FrseCodec::with_config(cfg);
 
-    // 1. Stride8Prefix with pure hex residuals (beats Sym via Nibble16 -> zero Sym residuals).
+    // Stride8Prefix with pure hex residuals (beats Sym via Nibble16 -> zero Sym residuals).
     let stride8_rows: Vec<Vec<u8>> = (0..256u32)
         .map(|i| {
             format!(
@@ -298,31 +541,9 @@ fn prefix_modes_with_unused_external_seed_roundtrip() {
         })
         .collect();
     let stride8_refs: Vec<&[u8]> = stride8_rows.iter().map(Vec::as_slice).collect();
-    let blk_s8 = codec.encode_with_seed(&stride8_refs, seed);
+    let blk_s8 = codec.encode_with_seed(&stride8_refs, &seed);
     assert_eq!(blk_s8.anchor_mode(), AnchorMode::Stride8Prefix);
-    verify_block_roundtrip_and_queries(&blk_s8, &stride8_refs, Some(seed));
-
-    // 2. MinedPrefix (unsorted interleaved hot prefixes) with pure hex residuals.
-    let prefixes = [
-        "https://storage-alpha.example.net/v2/blobs/",
-        "https://storage-bravo.example.net/v2/blobs/",
-        "https://storage-charl.example.net/v2/blobs/",
-    ];
-    let mined_rows: Vec<Vec<u8>> = (0..300u32)
-        .map(|i| {
-            let p = prefixes[(i as usize) % prefixes.len()];
-            format!(
-                "{p}{:016x}{:016x}",
-                u64::from(i).wrapping_mul(0x9E37_79B9_7F4A_7C15),
-                u64::from(i.wrapping_add(17)).wrapping_mul(0x94D0_49BB_1331_11EB),
-            )
-            .into_bytes()
-        })
-        .collect();
-    let mined_refs: Vec<&[u8]> = mined_rows.iter().map(Vec::as_slice).collect();
-    let blk_mp = codec.encode_with_seed(&mined_refs, seed);
-    assert_eq!(blk_mp.anchor_mode(), AnchorMode::MinedPrefix);
-    verify_block_roundtrip_and_queries(&blk_mp, &mined_refs, Some(seed));
+    verify_block_roundtrip_and_queries(&blk_s8, &stride8_refs, Some(&seed));
 }
 
 #[test]
@@ -358,7 +579,7 @@ fn all_ablations_roundtrip_exact() {
             ablations: abl,
             ..CodecConfig::default()
         };
-        let codec = VectraCodec::with_config(cfg);
+        let codec = FrseCodec::with_config(cfg);
         verify_block_roundtrip_and_queries(&codec.encode(slice), slice, None);
     }
 }
@@ -395,7 +616,7 @@ fn filter_contains_two_byte_needles_on_nibble_packed_rows() {
 
     for storage in [hex32, uuids] {
         let rows: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
-        let blk = VectraCodec::default().encode(&rows);
+        let blk = FrseCodec::default().encode(&rows);
         let mut bm = Vec::new();
         for a in b"0123456789abcdef" {
             for b in b"0123456789abcdef" {
@@ -443,7 +664,7 @@ fn decode_strategies_agree_across_row_count_thresholds() {
                     },
                     ..CodecConfig::default()
                 };
-                let blk = VectraCodec::with_config(cfg).encode(slice);
+                let blk = FrseCodec::with_config(cfg).encode(slice);
                 saw_expected_mode |= blk.anchor_mode() == expected_mode;
                 let mut out = Vec::new();
                 let mut offs = Vec::new();
@@ -464,16 +685,15 @@ fn decode_strategies_agree_across_row_count_thresholds() {
     }
 }
 
-/// `HashMap` iteration order is randomized per map, so any selection that depends on it makes
-/// the encoder emit different bytes for identical input. Encoding must be deterministic.
+/// Encoding must be completely deterministic across repeated invocations.
 #[test]
 fn encoding_is_deterministic() {
     for regime in Regime::ALL {
         let col = generate_column(regime, 64 * 1024);
         let rows = col.rows();
         let slice = &rows[..rows.len().min(1500)];
-        for preset in [Preset::BalancedDefault, Preset::HighRatio] {
-            let codec = VectraCodec::with_config(CodecConfig::from(preset));
+        for preset in [Preset::Fast, Preset::Balanced, Preset::HighRatio] {
+            let codec = FrseCodec::with_config(CodecConfig::from(preset));
             let first = codec.encode(slice).to_bytes();
             for attempt in 0..16 {
                 assert!(

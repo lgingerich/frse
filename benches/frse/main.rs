@@ -1,4 +1,4 @@
-//! Benchmark harness for `VectraCodec` against official upstream C++ baselines
+//! Benchmark harness for `FrseCodec` against official upstream C++ baselines
 //! (`cwida/fsst`, `Hedi-Chehaidar/optfsst`, `gargiulofrancesco/onpair_cpp`) and Parquet/block
 //! baselines across the 92-dataset real-world corpus and 8 synthetic regimes.
 
@@ -15,10 +15,8 @@ use std::time::Instant;
 
 use crate::corpus::{Regime, generate_column};
 use fearless_simd::{Level, Simd, SimdBase, dispatch, u8x16};
+use frse::{AblationFlags, CodecConfig, FrseBlock, FrseCodec, Preset, SeedDictionary};
 use official_baselines::{OfficialFsst8, OfficialOnPair, flatten_rows};
-use vectra::{
-    AblationFlags, CodecConfig, Preset, SlaObjective, VectraBlock, VectraCodec, WarehouseProfiler,
-};
 
 fn main() {
     // `cargo bench` always appends `--bench`. Test runners (`cargo test --all-targets`, nextest)
@@ -55,13 +53,13 @@ fn main() {
 
 fn print_usage() {
     eprintln!(
-        "Usage: cargo bench --bench vectra -- <mode> [options]\n\n\
+        "Usage: cargo bench --bench frse -- <mode> [options]\n\n\
          Modes:\n  \
          official_synth                  8 synthetic regimes vs official C++ & Parquet baselines (default)\n  \
          real92 [--full] [--csv <path>] [--filter <substr>]\n                                  \
          92 real-world string columns vs official C++ & Parquet baselines\n  \
          queries                         Compressed-domain queries vs official C++ FSST-8 & OnPair16\n  \
-         presets                         Named presets & WarehouseProfiler + SeedDictionary @ 64 KB pages\n  \
+         presets                         Named presets & SeedDictionary @ 64 KB pages\n  \
          ablation                        Mechanism ablation study (anchors, radix, ILP4, wide phrases, queries)\n  \
          all                             Run official_synth, queries, presets, and ablation"
     );
@@ -144,11 +142,11 @@ fn run_queries() {
         "=== Compressed-Domain Query Execution (Effective GB/s vs Official C++ Baselines) ==="
     );
     println!(
-        "| Regime | Off-FSST8 (Dec+Scan) | Off-OnPair16 (Contains) | Vectra `eq` | Vectra `starts_with` | Vectra `lt` | Vectra `contains` |"
+        "| Regime | Off-FSST8 (Dec+Scan) | Off-OnPair16 (Contains) | FRSE `eq` | FRSE `starts_with` | FRSE `lt` | FRSE `contains` |"
     );
     println!("|---|---:|---:|---:|---:|---:|---:|");
 
-    let codec_def = VectraCodec::default();
+    let codec_def = FrseCodec::default();
     let mut out = Vec::with_capacity(2 * 1024 * 1024);
     let mut offsets = Vec::with_capacity(262_144);
     let mut bm = Vec::with_capacity(16_384);
@@ -201,7 +199,7 @@ fn run_queries() {
         }
         let onp_q = (raw_bytes as f64 * it as f64) / t.elapsed().as_secs_f64() / 1e9;
 
-        let mut bench_q = |f: &dyn Fn(&VectraBlock, &mut Vec<u64>)| -> f64 {
+        let mut bench_q = |f: &dyn Fn(&FrseBlock, &mut Vec<u64>)| -> f64 {
             let mut it = 0usize;
             let t = Instant::now();
             while it < 5 || t.elapsed().as_secs_f64() < 0.04 {
@@ -233,8 +231,8 @@ fn run_queries() {
 }
 
 fn run_presets() {
-    println!("=== Presets & WarehouseProfiler + SeedDictionary (@ 64 KB pages) ===");
-    println!("| Regime | Profile | Prof us | CF@64K (w/ seed amort.) | Enc MB/s | Dec+RB GB/s |");
+    println!("=== Presets & SeedDictionary (@ 64 KB pages) ===");
+    println!("| Regime | Profile | Train us | CF@64K (w/ seed amort.) | Enc MB/s | Dec+RB GB/s |");
     println!("|---|---|---:|---:|---:|---:|");
 
     let mut out = Vec::with_capacity(2 * 1024 * 1024);
@@ -255,23 +253,17 @@ fn run_presets() {
         let all_rows = col.rows();
         let sample = &all_rows[..all_rows.len().min(2048)];
 
-        for (label, cfg) in [
-            (
-                "Preset::FastestDecode",
-                CodecConfig::from(Preset::FastestDecode),
-            ),
-            ("Preset::BalancedDefault", CodecConfig::default()),
-            ("Preset::HighRatio", CodecConfig::from(Preset::HighRatio)),
-            (
-                "Preset::FastestIngest",
-                CodecConfig::from(Preset::FastestIngest),
-            ),
+        for (label, preset) in [
+            ("Preset::Fast", Preset::Fast),
+            ("Preset::Balanced", Preset::Balanced),
+            ("Preset::HighRatio", Preset::HighRatio),
         ] {
-            let c = VectraCodec::with_config(cfg);
+            let cfg = CodecConfig::from(preset);
+            let c = FrseCodec::with_config(cfg);
             let t_enc = Instant::now();
             let blks: Vec<_> = blocks_64k.iter().map(|b| c.encode(b)).collect();
             let enc_mbs = (raw_bytes as f64 / 1e6) / t_enc.elapsed().as_secs_f64();
-            let comp: usize = blks.iter().map(VectraBlock::compressed_bytes).sum();
+            let comp: usize = blks.iter().map(FrseBlock::compressed_bytes).sum();
             let cf = raw_bytes as f64 / comp as f64;
             let mut it = 0usize;
             let t_rb = Instant::now();
@@ -293,35 +285,23 @@ fn run_presets() {
             );
         }
 
-        for (label, obj) in [
-            ("Profiler(MaxDecode)", SlaObjective::MaxDecodeSpeed),
-            ("Profiler(Balanced+Seed)", SlaObjective::Balanced),
-            ("Profiler(MaxRatio+Seed)", SlaObjective::MaxCompressionRatio),
-            ("Profiler(MaxEncode+Seed)", SlaObjective::MaxEncodeSpeed),
+        for (label, preset) in [
+            ("Balanced+Seed", Preset::Balanced),
+            ("HighRatio+Seed", Preset::HighRatio),
         ] {
-            let rep = WarehouseProfiler::analyze(sample, obj);
-            let c = VectraCodec::with_config(rep.recommended_config);
+            let cfg = CodecConfig::from(preset);
+            let t_train = Instant::now();
+            let seed = SeedDictionary::train(sample, &cfg);
+            let train_us = t_train.elapsed().as_micros();
+            let c = FrseCodec::with_config(cfg);
             let t_enc = Instant::now();
             let blks: Vec<_> = blocks_64k
                 .iter()
-                .map(|b| {
-                    if let Some(seed) = &rep.seed_dictionary {
-                        c.encode_with_seed(b, seed)
-                    } else {
-                        c.encode(b)
-                    }
-                })
+                .map(|b| c.encode_with_seed(b, &seed))
                 .collect();
             let enc_mbs = (raw_bytes as f64 / 1e6) / t_enc.elapsed().as_secs_f64();
-            let seed_bytes = rep
-                .seed_dictionary
-                .as_ref()
-                .map_or(0, vectra::SeedDictionary::wire_bytes);
-            let comp: usize = blks
-                .iter()
-                .map(VectraBlock::compressed_bytes)
-                .sum::<usize>()
-                + seed_bytes;
+            let comp: usize = blks.iter().map(FrseBlock::compressed_bytes).sum::<usize>()
+                + seed.compressed_bytes();
             let cf = raw_bytes as f64 / comp as f64;
             let mut it = 0usize;
             let t_rb = Instant::now();
@@ -337,7 +317,7 @@ fn run_presets() {
                 "| {} | {} | {} | {:.2}x | {:.1} | {:.2} |",
                 regime.name(),
                 label,
-                rep.telemetry.profile_time_us,
+                train_us,
                 cf,
                 enc_mbs,
                 rb
@@ -360,7 +340,7 @@ fn run_ablation() {
     let mut cs = 0u64;
 
     let abl_variants = [
-        ("Full Vectra::default()", AblationFlags::default()),
+        ("Full FRSE::default()", AblationFlags::default()),
         (
             "- Anchors (no 1-Hop)",
             AblationFlags {
@@ -369,7 +349,7 @@ fn run_ablation() {
             },
         ),
         (
-            "- Radix (no SIMD Nib/Skel/R64)",
+            "- Radix (no SIMD Nib/Skel)",
             AblationFlags {
                 enable_radix: false,
                 ..AblationFlags::default()
@@ -383,7 +363,7 @@ fn run_ablation() {
             },
         ),
         (
-            "- Wide 32B Phrases (cap 8B)",
+            "- Wide 16B Phrases (cap 8B)",
             AblationFlags {
                 enable_wide_phrases: false,
                 ..AblationFlags::default()
@@ -414,11 +394,11 @@ fn run_ablation() {
             ablations: abl,
             ..CodecConfig::default()
         };
-        let c = VectraCodec::with_config(cfg);
+        let c = FrseCodec::with_config(cfg);
 
         let mut eval = |blks: &[Vec<&[u8]>], raw: usize| -> (f64, f64) {
             let enc: Vec<_> = blks.iter().map(|b| c.encode(b)).collect();
-            let comp: usize = enc.iter().map(VectraBlock::compressed_bytes).sum();
+            let comp: usize = enc.iter().map(FrseBlock::compressed_bytes).sum();
             let cf = raw as f64 / comp as f64;
             let mut it = 0usize;
             let t = Instant::now();

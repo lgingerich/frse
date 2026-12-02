@@ -1,5 +1,7 @@
 # Research Log: Unified Portable-SIMD Columnar String Codec (`fearless_simd`)
 
+> **Note:** Historical research log — originally developed under the working name `Vectra` (`VCT1`/`VCT2`), later renamed to **FRSE** (*Framed Residual String Encoding*).
+
 Hardware: **Apple M3 Max** (`aarch64-apple-darwin`, 14 cores, 36 GB RAM)
 Toolchain: `rustc 1.100.0`, `fearless_simd 1.3.0`, `#![deny(unsafe_code)]`, zero platform intrinsics.
 

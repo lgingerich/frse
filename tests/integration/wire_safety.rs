@@ -1,22 +1,30 @@
 use crate::corpus::{Regime, generate_column};
-use vectra::{
-    AnchorMode, CodecConfig, CodecError, Preset, SeedDictionary, SlaObjective, VectraBlock,
-    VectraCodec, WarehouseProfiler,
+use frse::{
+    AnchorMode, CodecConfig, CodecError, FrseBlock, FrseCodec, Preset, ResidualMode, SeedDictionary,
 };
 
-const PRESETS: [Preset; 4] = [
-    Preset::FastestDecode,
-    Preset::BalancedDefault,
-    Preset::HighRatio,
-    Preset::FastestIngest,
-];
+const PRESETS: [Preset; 3] = [Preset::Fast, Preset::Balanced, Preset::HighRatio];
 
 fn corrupt(detail: &'static str) -> Option<CodecError> {
     Some(CodecError::CorruptBlock { detail })
 }
 
-/// Honest wires for every regime under every preset, plus one seeded block per regime, so the
-/// mutation tests cover bit-packed widths, prefix modes, and external-seed blocks.
+fn header_flags(
+    anchor: AnchorMode,
+    anchor_compressed: bool,
+    ext_seed: bool,
+    residual: ResidualMode,
+    has_exceptions: bool,
+) -> u8 {
+    (anchor as u8)
+        | (u8::from(anchor_compressed) << 2)
+        | (u8::from(ext_seed) << 3)
+        | ((residual as u8) << 4)
+        | (u8::from(has_exceptions) << 7)
+}
+
+/// Honest wires for every regime under every preset, plus `Radix64`, `PrefixDict`, dirty PFOR
+/// radix blocks, and seeded wires.
 fn sample_wires(rows_per_block: usize) -> Vec<(String, Vec<u8>, Option<SeedDictionary>)> {
     let mut wires = Vec::new();
     for regime in Regime::ALL {
@@ -24,25 +32,108 @@ fn sample_wires(rows_per_block: usize) -> Vec<(String, Vec<u8>, Option<SeedDicti
         let rows = col.rows();
         let slice = &rows[..rows.len().min(rows_per_block)];
         for preset in PRESETS {
-            let wire = VectraCodec::with_config(CodecConfig::from(preset))
+            let wire = FrseCodec::with_config(CodecConfig::from(preset))
                 .encode(slice)
                 .to_bytes();
             wires.push((format!("{regime:?}/{preset:?}"), wire, None));
         }
-        let report = WarehouseProfiler::analyze(&rows, SlaObjective::MaxCompressionRatio);
-        if let Some(seed) = report.seed_dictionary {
-            let blk =
-                VectraCodec::with_config(report.recommended_config).encode_with_seed(slice, &seed);
-            if blk.uses_external_seed() {
-                wires.push((format!("{regime:?}/seeded"), blk.to_bytes(), Some(seed)));
-            }
+        let cfg = CodecConfig::from(Preset::HighRatio);
+        let seed = SeedDictionary::train(&rows, &cfg);
+        let blk = FrseCodec::with_config(cfg).encode_with_seed(slice, &seed);
+        if blk.uses_external_seed() {
+            wires.push((format!("{regime:?}/seeded"), blk.to_bytes(), Some(seed)));
         }
     }
+
+    // Explicitly include Direct+Radix64, PrefixDict, and PFOR dirty radix wires in fuzzing.
+    let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next_u64 = || {
+        rng = rng
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        rng
+    };
+    const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let b64_storage: Vec<Vec<u8>> = (0..rows_per_block.max(64))
+        .map(|i| {
+            (0..24 + (i % 13))
+                .map(|_| B64[((next_u64() >> 58) & 63) as usize])
+                .collect()
+        })
+        .collect();
+    let b64_refs: Vec<&[u8]> = b64_storage.iter().map(Vec::as_slice).collect();
+    let r64_blk = FrseCodec::default().encode(&b64_refs);
+    assert_eq!(r64_blk.residual_mode(), ResidualMode::Radix64);
+    wires.push(("Direct/Radix64".to_string(), r64_blk.to_bytes(), None));
+
+    // Dirty SkeletonNibble16 (UUIDs with "N/A" and "" exceptions).
+    let mut next_hex = |n: usize| -> String {
+        (0..n)
+            .map(|_| char::from(b"0123456789abcdef"[(next_u64() >> 60) as usize]))
+            .collect()
+    };
+    let dirty_uuid_storage: Vec<Vec<u8>> = (0..rows_per_block.max(64))
+        .map(|i| match i {
+            3 => b"N/A".to_vec(),
+            29 => Vec::new(),
+            _ => format!(
+                "{}-{}-{}-{}-{}",
+                next_hex(8),
+                next_hex(4),
+                next_hex(4),
+                next_hex(4),
+                next_hex(12)
+            )
+            .into_bytes(),
+        })
+        .collect();
+    let dirty_uuid_refs: Vec<&[u8]> = dirty_uuid_storage.iter().map(Vec::as_slice).collect();
+    let dirty_skel_blk = FrseCodec::default().encode(&dirty_uuid_refs);
+    assert_eq!(
+        dirty_skel_blk.residual_mode(),
+        ResidualMode::SkeletonNibble16
+    );
+    assert_eq!(dirty_skel_blk.radix_exception_count(), 2);
+    wires.push((
+        "Direct/SkeletonNibble16+PFOR".to_string(),
+        dirty_skel_blk.to_bytes(),
+        None,
+    ));
+
+    // Dirty Radix64 (Base64url with "<null>" exception).
+    let mut dirty_b64_storage = b64_storage;
+    dirty_b64_storage[5] = b"<null>".to_vec();
+    let dirty_b64_refs: Vec<&[u8]> = dirty_b64_storage.iter().map(Vec::as_slice).collect();
+    let dirty_r64_blk = FrseCodec::default().encode(&dirty_b64_refs);
+    assert_eq!(dirty_r64_blk.residual_mode(), ResidualMode::Radix64);
+    assert_eq!(dirty_r64_blk.radix_exception_count(), 1);
+    wires.push((
+        "Direct/Radix64+PFOR".to_string(),
+        dirty_r64_blk.to_bytes(),
+        None,
+    ));
+
+    let prefixes = [
+        "arn:aws:s3:::prod-analytics-warehouse-us-east-1/events/",
+        "https://cdn.global-storage.example.com/v2/blobs/immutable/",
+        "gs://ml-training-artifacts-europe-west4/checkpoints/run-",
+    ];
+    let pd_storage: Vec<Vec<u8>> = (0..rows_per_block.max(64))
+        .map(|i| {
+            let p = prefixes[(i * 7 + 1) % prefixes.len()];
+            format!("{p}tenant={}/item_{i:06}", i % 19).into_bytes()
+        })
+        .collect();
+    let pd_refs: Vec<&[u8]> = pd_storage.iter().map(Vec::as_slice).collect();
+    let pd_blk = FrseCodec::default().encode(&pd_refs);
+    assert_eq!(pd_blk.anchor_mode(), AnchorMode::PrefixDict);
+    wires.push(("PrefixDict/Sym".to_string(), pd_blk.to_bytes(), None));
+
     wires
 }
 
 /// Exercise every public read/query path on a deserialized block to prove it can never panic.
-fn exercise_block_panic_free(blk: &VectraBlock) {
+fn exercise_block_panic_free(blk: &FrseBlock) {
     let mut out = Vec::new();
     let mut offs = Vec::new();
     blk.decode_all(&mut out, &mut offs);
@@ -72,24 +163,43 @@ fn exercise_block_panic_free(blk: &VectraBlock) {
 #[test]
 fn rejects_bad_headers_reserved_flags_and_trailing_bytes() {
     assert_eq!(
-        VectraBlock::from_bytes(&[], None).err(),
+        FrseBlock::from_bytes(&[], None).err(),
         Some(CodecError::InvalidHeader)
     );
     assert_eq!(
-        VectraBlock::from_bytes(b"VCT1", None).err(),
+        FrseBlock::from_bytes(b"FRSE", None).err(),
         Some(CodecError::InvalidHeader)
     );
     assert_eq!(
-        VectraBlock::from_bytes(b"BAD!00000", None).err(),
+        FrseBlock::from_bytes(b"FRS000000", None).err(),
+        Some(CodecError::InvalidHeader)
+    );
+    assert_eq!(
+        FrseBlock::from_bytes(b"BAD!00000", None).err(),
         Some(CodecError::InvalidHeader)
     );
 
-    // Valid empty block with reserved flag bit 7 set must fail.
-    let valid = VectraCodec::default().encode(&[]).to_bytes();
+    // Valid empty block (ResidualMode::Empty) with has_exceptions bit 7 set must fail.
+    let valid = FrseCodec::default().encode(&[]).to_bytes();
     let mut bad_flags = valid.clone();
     bad_flags[4] |= 0x80;
     assert_eq!(
-        VectraBlock::from_bytes(&bad_flags, None).err(),
+        FrseBlock::from_bytes(&bad_flags, None).err(),
+        Some(CodecError::InvalidHeader)
+    );
+
+    // Direct Raw block with has_exceptions bit 7 set must also fail with InvalidHeader.
+    let mut bad_raw_flags = b"FRSE".to_vec();
+    bad_raw_flags.push(header_flags(
+        AnchorMode::Direct,
+        false,
+        false,
+        ResidualMode::Raw,
+        true,
+    ));
+    bad_raw_flags.extend_from_slice(&1u32.to_le_bytes());
+    assert_eq!(
+        FrseBlock::from_bytes(&bad_raw_flags, None).err(),
         Some(CodecError::InvalidHeader)
     );
 
@@ -97,78 +207,125 @@ fn rejects_bad_headers_reserved_flags_and_trailing_bytes() {
     let mut with_trailing = valid;
     with_trailing.extend_from_slice(&[0xDE, 0xAD]);
     assert_eq!(
-        VectraBlock::from_bytes(&with_trailing, None).err(),
+        FrseBlock::from_bytes(&with_trailing, None).err(),
         Some(CodecError::TrailingBytes { remaining: 2 })
     );
 }
 
 #[test]
-fn rejects_missing_external_seed() {
+fn rejects_missing_and_mismatched_external_seed() {
     let col = generate_column(Regime::JsonLogs, 128 * 1024);
     let rows = col.rows();
     let sample = &rows[..rows.len().min(600)];
-    let report = WarehouseProfiler::analyze(sample, SlaObjective::MaxCompressionRatio);
-    let Some(seed) = report.seed_dictionary.as_ref() else {
-        panic!("JsonLogs should produce a seed dictionary");
-    };
-    let codec = VectraCodec::with_config(report.recommended_config);
-    let blk = codec.encode_with_seed(sample, seed);
+    let cfg = CodecConfig::from(Preset::HighRatio);
+    let seed = SeedDictionary::train(sample, &cfg);
+    let codec = FrseCodec::with_config(cfg);
+    let blk = codec.encode_with_seed(sample, &seed);
     assert!(blk.uses_external_seed());
 
     let wire = blk.to_bytes();
     assert_eq!(
-        VectraBlock::from_bytes(&wire, None).err(),
+        FrseBlock::from_bytes(&wire, None).err(),
         Some(CodecError::MissingExternalSeed)
     );
-    assert!(VectraBlock::from_bytes(&wire, Some(seed)).is_ok());
+
+    // Passing a different SeedDictionary must fail with SeedMismatch (not silently decode garbage).
+    let other_col = generate_column(Regime::NaturalText, 64 * 1024);
+    let other_rows = other_col.rows();
+    let wrong_seed = SeedDictionary::train(&other_rows[..other_rows.len().min(400)], &cfg);
+    assert_ne!(wrong_seed.fingerprint(), seed.fingerprint());
+    assert_eq!(
+        FrseBlock::from_bytes(&wire, Some(&wrong_seed)).err(),
+        Some(CodecError::SeedMismatch {
+            expected: seed.fingerprint(),
+            actual: wrong_seed.fingerprint(),
+        })
+    );
+
+    // Corrupting the seed wire itself must fail cleanly.
+    let seed_wire = seed.to_bytes();
+    assert_eq!(
+        SeedDictionary::from_bytes(&seed_wire[..3]).err(),
+        Some(CodecError::InvalidHeader)
+    );
+    let mut bad_seed = seed_wire.clone();
+    bad_seed.push(0);
+    assert_eq!(
+        SeedDictionary::from_bytes(&bad_seed).err(),
+        Some(CodecError::TrailingBytes { remaining: 1 })
+    );
+
+    assert!(FrseBlock::from_bytes(&wire, Some(&seed)).is_ok());
 }
 
 #[test]
 fn rejects_oom_and_overflow_bombs() {
-    // 1. Direct block claiming 2 billion rows in 12 bytes -> must reject without OOM.
+    // 1. Direct Raw block claiming 2 billion rows in 10 bytes -> must reject without OOM.
     let mut bomb = Vec::new();
-    bomb.extend_from_slice(b"VCT1");
-    bomb.push(AnchorMode::Direct as u8);
+    bomb.extend_from_slice(b"FRSE");
+    bomb.push(header_flags(
+        AnchorMode::Direct,
+        false,
+        false,
+        ResidualMode::Raw,
+        false,
+    ));
     bomb.extend_from_slice(&2_000_000_000u32.to_le_bytes()); // num_rows
-    bomb.extend_from_slice(&0u16.to_le_bytes()); // n_syms = 0
     bomb.push(1); // compact width = 1
     assert_eq!(
-        VectraBlock::from_bytes(&bomb, None).err(),
+        FrseBlock::from_bytes(&bomb, None).err(),
         Some(CodecError::Truncated {
-            expected: 2_000_000_012,
-            actual: 12
+            expected: 2_000_000_010,
+            actual: 10
         })
     );
 
-    // 2. Direct block claiming 10_000 symbols (> MAX_SYMS = 4096).
+    // 2. Direct Sym block claiming 10_000 symbols (> MAX_SYMS = 4096).
     let mut sym_bomb = Vec::new();
-    sym_bomb.extend_from_slice(b"VCT1");
-    sym_bomb.push(AnchorMode::Direct as u8);
+    sym_bomb.extend_from_slice(b"FRSE");
+    sym_bomb.push(header_flags(
+        AnchorMode::Direct,
+        false,
+        false,
+        ResidualMode::Sym,
+        false,
+    ));
     sym_bomb.extend_from_slice(&1u32.to_le_bytes());
     sym_bomb.extend_from_slice(&10_000u16.to_le_bytes());
     assert!(matches!(
-        VectraBlock::from_bytes(&sym_bomb, None),
+        FrseBlock::from_bytes(&sym_bomb, None),
         Err(CodecError::CorruptBlock { .. })
     ));
 
     // 3. WholeDict block claiming 100 rows and 0 anchors.
     let mut wd_zero_anc = Vec::new();
-    wd_zero_anc.extend_from_slice(b"VCT1");
-    wd_zero_anc.push(AnchorMode::WholeDict as u8);
+    wd_zero_anc.extend_from_slice(b"FRSE");
+    wd_zero_anc.push(header_flags(
+        AnchorMode::WholeDict,
+        false,
+        false,
+        ResidualMode::Empty,
+        false,
+    ));
     wd_zero_anc.extend_from_slice(&100u32.to_le_bytes());
-    wd_zero_anc.extend_from_slice(&0u16.to_le_bytes()); // empty sym dict
     wd_zero_anc.extend_from_slice(&0u32.to_le_bytes()); // n_anc = 0
     wd_zero_anc.push(1); // compact width
     wd_zero_anc.extend_from_slice(&0u32.to_le_bytes()); // wlen = 0
     assert_eq!(
-        VectraBlock::from_bytes(&wd_zero_anc, None).err(),
+        FrseBlock::from_bytes(&wd_zero_anc, None).err(),
         corrupt("WholeDict block has rows but zero anchors")
     );
 
     // 4. WholeDict compressed anchor claiming huge raw_anc_len with 0 compressed bytes.
     let mut anc_bomb = Vec::new();
-    anc_bomb.extend_from_slice(b"VCT1");
-    anc_bomb.push((AnchorMode::WholeDict as u8) | (1 << 2)); // anchor_wire_compressed = 1
+    anc_bomb.extend_from_slice(b"FRSE");
+    anc_bomb.push(header_flags(
+        AnchorMode::WholeDict,
+        true,
+        false,
+        ResidualMode::Empty,
+        false,
+    ));
     anc_bomb.extend_from_slice(&1u32.to_le_bytes()); // num_rows = 1
     // Valid 1-symbol U8 dictionary ("a")
     anc_bomb.extend_from_slice(&1u16.to_le_bytes()); // n_syms = 1
@@ -183,43 +340,72 @@ fn rejects_oom_and_overflow_bombs() {
     anc_bomb.extend_from_slice(&0u32.to_le_bytes()); // wlen = 0
     // Must be rejected by payload validation *before* allocating `raw_anc_len` bytes.
     assert_eq!(
-        VectraBlock::from_bytes(&anc_bomb, None).err(),
+        FrseBlock::from_bytes(&anc_bomb, None).err(),
         corrupt("symbol payload decoded length does not match row length")
     );
+
+    // 5. WholeDict constant-run block with 100_000 identical rows deserializes in O(wire_bytes)
+    //    memory without allocating per-row arrays.
+    let many_identical = vec![b"constant_value".as_slice(); 100_000];
+    let blk = FrseCodec::default().encode(&many_identical);
+    assert_eq!(blk.anchor_mode(), AnchorMode::WholeDict);
+    let wire = blk.to_bytes();
+    assert!(
+        wire.len() < 12_000,
+        "WholeDict constant runs must stay tiny: {}B",
+        wire.len()
+    );
+    let Ok(rt) = FrseBlock::from_bytes(&wire, None) else {
+        panic!("WholeDict constant-run wire must parse");
+    };
+    assert_eq!(rt.num_rows(), 100_000);
+    assert_eq!(rt.byte_len(99_999), b"constant_value".len());
+    let mut row_buf = Vec::new();
+    rt.decode_row(99_999, &mut row_buf);
+    assert_eq!(row_buf, b"constant_value");
 }
 
 /// Wires that parse but are not what `to_bytes` emits would break `compressed_bytes()` or let
 /// compressed-domain queries disagree with decoded rows, so they must be rejected.
 #[test]
 fn rejects_non_canonical_encodings() {
-    // Direct block, 1 Raw row "ab": header, empty dict, row_lens, uniform mode, payload.
+    // Direct block, 1 Raw row "ab": header, row_lens, payload (no inline SymDict!).
     let direct_raw = |row_lens: &[u8]| {
-        let mut w = b"VCT1".to_vec();
-        w.push(AnchorMode::Direct as u8);
+        let mut w = b"FRSE".to_vec();
+        w.push(header_flags(
+            AnchorMode::Direct,
+            false,
+            false,
+            ResidualMode::Raw,
+            false,
+        ));
         w.extend_from_slice(&1u32.to_le_bytes());
-        w.extend_from_slice(&0u16.to_le_bytes());
         w.extend_from_slice(row_lens);
-        w.push(0x80 | 5); // uniform Raw
         w.extend_from_slice(&2u32.to_le_bytes());
         w.extend_from_slice(b"ab");
         w
     };
     let ok = direct_raw(&[1, 2]);
-    let Ok(blk) = VectraBlock::from_bytes(&ok, None) else {
+    let Ok(blk) = FrseBlock::from_bytes(&ok, None) else {
         panic!("canonical control wire must parse");
     };
     assert_eq!(blk.compressed_bytes(), ok.len());
     assert_eq!(
-        VectraBlock::from_bytes(&direct_raw(&[2, 2, 0]), None).err(),
+        FrseBlock::from_bytes(&direct_raw(&[2, 2, 0]), None).err(),
         corrupt("non-canonical encoding (wire size differs from re-serialized size)")
     );
 
     // WholeDict with 2 rows and uncompressed anchors; duplicate values break ID equality.
     let whole_dict = |anchors: &[u8; 2]| {
-        let mut w = b"VCT1".to_vec();
-        w.push(AnchorMode::WholeDict as u8);
+        let mut w = b"FRSE".to_vec();
+        w.push(header_flags(
+            AnchorMode::WholeDict,
+            false,
+            false,
+            ResidualMode::Empty,
+            false,
+        ));
         w.extend_from_slice(&2u32.to_le_bytes());
-        w.extend_from_slice(&0u16.to_le_bytes());
         w.extend_from_slice(&2u32.to_le_bytes()); // n_anc
         w.extend_from_slice(&[1, 1, 1]); // compact anchor lengths
         w.extend_from_slice(&2u32.to_le_bytes()); // wlen
@@ -231,12 +417,12 @@ fn rejects_non_canonical_encodings() {
         w.push(0b10); // ids [0, 1]
         w
     };
-    let Ok(blk) = VectraBlock::from_bytes(&whole_dict(b"xy"), None) else {
+    let Ok(blk) = FrseBlock::from_bytes(&whole_dict(b"xy"), None) else {
         panic!("canonical WholeDict control wire must parse");
     };
     assert!(!blk.row_eq(0, 1));
     assert_eq!(
-        VectraBlock::from_bytes(&whole_dict(b"xx"), None).err(),
+        FrseBlock::from_bytes(&whole_dict(b"xx"), None).err(),
         corrupt("WholeDict anchor table contains duplicate values")
     );
 
@@ -244,18 +430,22 @@ fn rejects_non_canonical_encodings() {
     let nibble = |packed: [u8; 2]| {
         let mut alpha = [0u8; 16];
         alpha[..3].copy_from_slice(b"abc");
-        let mut w = b"VCT1".to_vec();
-        w.push(AnchorMode::Direct as u8 | (1 << 4)); // has_alpha16
+        let mut w = b"FRSE".to_vec();
+        w.push(header_flags(
+            AnchorMode::Direct,
+            false,
+            false,
+            ResidualMode::Nibble16,
+            false,
+        ));
         w.extend_from_slice(&1u32.to_le_bytes());
-        w.extend_from_slice(&0u16.to_le_bytes());
         w.extend_from_slice(&alpha);
         w.extend_from_slice(&[1, 3]); // row_lens
-        w.push(0x80 | 2); // uniform Nibble16
         w.extend_from_slice(&2u32.to_le_bytes());
         w.extend_from_slice(&packed);
         w
     };
-    let Ok(blk) = VectraBlock::from_bytes(&nibble([0x10, 0x02]), None) else {
+    let Ok(blk) = FrseBlock::from_bytes(&nibble([0x10, 0x02]), None) else {
         panic!("canonical Nibble16 control wire must parse");
     };
     let mut row = Vec::new();
@@ -267,13 +457,126 @@ fn rejects_non_canonical_encodings() {
     let bad_nibble = corrupt("Nibble16 payload has out-of-alphabet digit or non-zero padding");
     // Non-zero padding nibble after the odd final character.
     assert_eq!(
-        VectraBlock::from_bytes(&nibble([0x10, 0xF2]), None).err(),
+        FrseBlock::from_bytes(&nibble([0x10, 0xF2]), None).err(),
         bad_nibble
     );
     // Digit 5 decodes to the zero padding byte that digit 3 already encodes.
     assert_eq!(
-        VectraBlock::from_bytes(&nibble([0x50, 0x02]), None).err(),
+        FrseBlock::from_bytes(&nibble([0x50, 0x02]), None).err(),
         bad_nibble
+    );
+
+    // Direct Nibble16 with PFOR exception sidecar: row 0 = "abc" (normal), row 1 = "N/A" (exception).
+    let nibble_with_ex = |ex_bytes: &[u8]| {
+        let mut alpha = [0u8; 16];
+        alpha[..3].copy_from_slice(b"abc");
+        let mut w = b"FRSE".to_vec();
+        w.push(header_flags(
+            AnchorMode::Direct,
+            false,
+            false,
+            ResidualMode::Nibble16,
+            true,
+        ));
+        w.extend_from_slice(&2u32.to_le_bytes());
+        w.extend_from_slice(&alpha);
+        w.extend_from_slice(&[1, 3, 3]); // row_lens = [3, 3]
+        // RadixExceptions: count=1, row_ids=[1], lens=[ex_bytes.len()], data=ex_bytes
+        w.extend_from_slice(&1u32.to_le_bytes());
+        w.extend_from_slice(&[1, 1]);
+        w.extend_from_slice(&[1, ex_bytes.len() as u8]);
+        w.extend_from_slice(ex_bytes);
+        // Nibble payload for row 0 only (2 bytes); row 1 has 0 compressed bytes.
+        w.extend_from_slice(&2u32.to_le_bytes());
+        w.extend_from_slice(&[0x10, 0x02]);
+        w
+    };
+    let Ok(ex_blk) = FrseBlock::from_bytes(&nibble_with_ex(b"N/A"), None) else {
+        panic!("canonical Nibble16+PFOR control wire must parse");
+    };
+    assert_eq!(ex_blk.radix_exception_count(), 1);
+    ex_blk.decode_row(1, &mut row);
+    assert_eq!(row, b"N/A");
+    assert_eq!(
+        FrseBlock::from_bytes(&nibble_with_ex(b"NA"), None).err(),
+        corrupt("radix exception byte length does not match row residual length")
+    );
+
+    // Direct Radix64 row of 2 chars ("ab") packed into 12 bits (2 bytes) with 4 trailing pad bits.
+    let radix64 = |packed: [u8; 2]| {
+        let mut alpha = [0u8; 64];
+        alpha[..3].copy_from_slice(b"abc");
+        let mut w = b"FRSE".to_vec();
+        w.push(header_flags(
+            AnchorMode::Direct,
+            false,
+            false,
+            ResidualMode::Radix64,
+            false,
+        ));
+        w.extend_from_slice(&1u32.to_le_bytes());
+        w.extend_from_slice(&alpha);
+        w.extend_from_slice(&[1, 2]); // row_lens = [2]
+        w.extend_from_slice(&2u32.to_le_bytes());
+        w.extend_from_slice(&packed);
+        w
+    };
+    // digit 0 ('a') | (digit 1 ('b') << 6) = 0x0040 -> [0x40, 0x00].
+    let Ok(r64_blk) = FrseBlock::from_bytes(&radix64([0x40, 0x00]), None) else {
+        panic!("canonical Radix64 control wire must parse");
+    };
+    r64_blk.decode_row(0, &mut row);
+    assert_eq!(row, b"ab");
+    let bad_r64 = corrupt("Radix64 payload has out-of-alphabet digit or non-zero padding");
+    // Non-zero trailing padding bits in high nibble of byte 1.
+    assert_eq!(
+        FrseBlock::from_bytes(&radix64([0x40, 0x10]), None).err(),
+        bad_r64
+    );
+    // Out-of-alphabet digit 10 (>= 3 distinct leading digits).
+    assert_eq!(
+        FrseBlock::from_bytes(&radix64([0x4A, 0x00]), None).err(),
+        bad_r64
+    );
+
+    // PrefixDict invariants: anchor 0 must be "", and row_anchors must stay in bounds.
+    let prefix_dict = |anc0_len: u8, row_anc: u8| {
+        let mut w = b"FRSE".to_vec();
+        w.push(header_flags(
+            AnchorMode::PrefixDict,
+            false,
+            false,
+            ResidualMode::Raw,
+            false,
+        ));
+        w.extend_from_slice(&1u32.to_le_bytes()); // num_rows = 1
+        w.extend_from_slice(&2u32.to_le_bytes()); // n_anc = 2
+        w.extend_from_slice(&[1, anc0_len, 2]); // compact anchor lengths
+        let anc_bytes = if anc0_len == 0 {
+            b"hi".as_slice()
+        } else {
+            b"xhi".as_slice()
+        };
+        w.extend_from_slice(&(anc_bytes.len() as u32).to_le_bytes());
+        w.extend_from_slice(anc_bytes);
+        w.extend_from_slice(&[1, 3]); // row_lens = [3]
+        w.push(row_anc); // row_anchors = [row_anc]
+        w.extend_from_slice(&1u32.to_le_bytes()); // residual len = 1
+        w.push(b'!');
+        w
+    };
+    let Ok(pd_blk) = FrseBlock::from_bytes(&prefix_dict(0, 1), None) else {
+        panic!("canonical PrefixDict control wire must parse");
+    };
+    pd_blk.decode_row(0, &mut row);
+    assert_eq!(row, b"hi!");
+    assert_eq!(
+        FrseBlock::from_bytes(&prefix_dict(1, 1), None).err(),
+        corrupt("PrefixDict anchor 0 must be the empty prefix")
+    );
+    assert_eq!(
+        FrseBlock::from_bytes(&prefix_dict(0, 2), None).err(),
+        corrupt("PrefixDict row anchor ID out of bounds")
     );
 }
 
@@ -282,10 +585,10 @@ fn truncation_at_every_offset_never_panics() {
     let wires = sample_wires(128);
     assert!(wires.iter().any(|(_, _, seed)| seed.is_some()));
     for (name, wire, seed) in wires {
-        assert!(VectraBlock::from_bytes(&wire, seed.as_ref()).is_ok());
+        assert!(FrseBlock::from_bytes(&wire, seed.as_ref()).is_ok());
         for cut in 0..wire.len() {
             assert!(
-                VectraBlock::from_bytes(&wire[..cut], seed.as_ref()).is_err(),
+                FrseBlock::from_bytes(&wire[..cut], seed.as_ref()).is_err(),
                 "truncated wire at {cut}/{} for {name} must fail",
                 wire.len()
             );
@@ -315,7 +618,7 @@ fn mutated_wire_bytes_never_panic_on_decode_or_query() {
             let delta = ((next_u64() & 0xFE) as u8) | 1;
             mutated[pos] ^= delta;
 
-            if let Ok(blk) = VectraBlock::from_bytes(&mutated, seed.as_ref()) {
+            if let Ok(blk) = FrseBlock::from_bytes(&mutated, seed.as_ref()) {
                 assert_eq!(blk.compressed_bytes(), blk.to_bytes().len());
                 exercise_block_panic_free(&blk);
             }

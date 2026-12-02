@@ -1,24 +1,29 @@
 //! 64-row O(1) mini-block array storing dictionary IDs (constant-run RLE or bit-packed).
 
 use crate::config::CodecError;
-use crate::wire::WireReader;
+use crate::wire::{WireReader, WireSink};
 
-/// Sentinel in `group_const` indicating that a 64-row group is bit-packed in `packed_data`.
-pub(crate) const PACKED_GROUP: u32 = u32::MAX;
+/// Internal sentinel indicating a 64-row group is bit-packed in `packed_data`.
+const PACKED_GROUP: u32 = u32::MAX;
 
-/// 64-row O(1) mini-block array storing dictionary IDs (constant-run = 1..=4B, or compact bit-packed).
+/// Representation of a single 64-row group inside [`MiniBlockIds`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GroupKind {
+    /// All rows in the group share a single dictionary ID.
+    Constant(u32),
+    /// Row IDs are bit-packed in `packed_data`.
+    Packed,
+}
+
+/// 64-row O(1) mini-block array storing dictionary IDs (constant-run RLE or bit-packed).
 #[derive(Debug, Clone)]
 pub(crate) struct MiniBlockIds {
     bit_width: u8,
-    /// Per 64-row group: `PACKED_GROUP` (`u32::MAX`) => packed in `packed_data`; otherwise constant ID.
     group_const: Vec<u32>,
-    /// Start byte offset in `packed_data` for each packed group.
     group_offsets: Vec<u32>,
     /// Packed bytes padded with +8 trailing zero bytes for branchless 1-load `get()`.
     packed_data: Vec<u8>,
-    /// Exact wire length of `packed_data` (excluding the 8-byte in-memory tail pad).
     packed_wire_len: usize,
-    /// Precomputed bitmask `(1 << bit_width) - 1` for branchless `get()`.
     id_mask: u64,
 }
 
@@ -99,13 +104,18 @@ impl MiniBlockIds {
     }
 
     #[inline(always)]
-    pub(crate) fn group_consts(&self) -> &[u32] {
-        &self.group_const
+    pub(crate) fn group_count(&self) -> usize {
+        self.group_const.len()
     }
 
     #[inline(always)]
-    pub(crate) fn group_count(&self) -> usize {
-        self.group_const.len()
+    pub(crate) fn group_kind(&self, g: usize) -> GroupKind {
+        let c = self.group_const[g];
+        if c == PACKED_GROUP {
+            GroupKind::Packed
+        } else {
+            GroupKind::Constant(c)
+        }
     }
 
     /// Borrow the raw packed bytes for an 8-bit group `g` of length `count`.
@@ -159,7 +169,6 @@ impl MiniBlockIds {
         }
         let mask = self.id_mask;
         if bw <= 12 && count == 64 && base + 8 <= self.packed_data.len() {
-            // Unrolled word-loaded bit unpack (4 IDs per u64 load).
             let data = &self.packed_data[base..];
             let mut bit_pos = 0usize;
             for k in (0..64).step_by(4) {
@@ -206,36 +215,29 @@ impl MiniBlockIds {
         }
     }
 
-    #[must_use]
-    pub(crate) fn wire_bytes(&self) -> usize {
+    pub(crate) fn write_wire(&self, out: &mut impl WireSink) {
+        out.push_byte(self.bit_width);
         let n_groups = self.group_const.len();
+        out.write_u32_le(n_groups as u32);
         let bmap_bytes = n_groups.div_ceil(8);
         let id_bytes = usize::from(self.bit_width).div_ceil(8).max(1);
-        let const_cnt = self
-            .group_const
-            .iter()
-            .filter(|&&c| c != PACKED_GROUP)
-            .count();
-        1 + 4 + bmap_bytes + const_cnt * id_bytes + 4 + self.packed_wire_len
-    }
-
-    pub(crate) fn write_wire(&self, out: &mut Vec<u8>) {
-        out.push(self.bit_width);
-        let n_groups = self.group_const.len();
-        out.extend_from_slice(&(n_groups as u32).to_le_bytes());
-        let bmap_bytes = n_groups.div_ceil(8);
-        let bmap_start = out.len();
-        out.resize(bmap_start + bmap_bytes, 0);
-        let id_bytes = usize::from(self.bit_width).div_ceil(8).max(1);
-        for (g, &c) in self.group_const.iter().enumerate() {
+        for byte_idx in 0..bmap_bytes {
+            let mut b = 0u8;
+            let base = byte_idx * 8;
+            for bit in 0..8 {
+                if base + bit < n_groups && self.group_const[base + bit] != PACKED_GROUP {
+                    b |= 1u8 << bit;
+                }
+            }
+            out.push_byte(b);
+        }
+        for &c in &self.group_const {
             if c != PACKED_GROUP {
-                out[bmap_start + (g >> 3)] |= 1u8 << (g & 7);
-                let le = c.to_le_bytes();
-                out.extend_from_slice(&le[..id_bytes]);
+                out.extend_bytes(&c.to_le_bytes()[..id_bytes]);
             }
         }
-        out.extend_from_slice(&(self.packed_wire_len as u32).to_le_bytes());
-        out.extend_from_slice(&self.packed_data[..self.packed_wire_len]);
+        out.write_u32_le(self.packed_wire_len as u32);
+        out.extend_bytes(&self.packed_data[..self.packed_wire_len]);
     }
 
     /// Deserialize and fully validate a `MiniBlockIds` array from `reader`.
@@ -247,22 +249,26 @@ impl MiniBlockIds {
         max_id: usize,
     ) -> Result<Self, CodecError> {
         let bit_width = reader.read_u8()?;
-        // Query fast paths pick their ID representation from `bit_width` (e.g. byte-wide
-        // compares when it is 8), so it must be exactly the width the encoder derives.
         if bit_width != id_bit_width(max_id) {
             return Err(CodecError::CorruptBlock {
                 detail: "mini-block bit_width does not match the anchor count",
             });
         }
         let n_groups = reader.read_u32_le()? as usize;
-        let expected_groups = num_rows.div_ceil(64);
-        if n_groups != expected_groups {
+        if n_groups != num_rows.div_ceil(64) {
             return Err(CodecError::CorruptBlock {
                 detail: "mini-block group count does not match num_rows",
             });
         }
         let bmap_bytes = n_groups.div_ceil(8);
         let bmap = reader.read_bytes(bmap_bytes)?;
+        // Reject non-zero trailing padding bits in the bitmap for canonical wire safety.
+        let tail_bits = n_groups & 7;
+        if tail_bits != 0 && bmap.last().is_some_and(|&b| b >> tail_bits != 0) {
+            return Err(CodecError::CorruptBlock {
+                detail: "mini-block bitmap has non-zero padding bits",
+            });
+        }
         let bw = usize::from(bit_width);
         let id_bytes = bw.div_ceil(8).max(1);
 
@@ -329,7 +335,6 @@ impl MiniBlockIds {
             id_mask: bit_mask(bit_width),
         };
 
-        // Validate every packed ID against `max_id` so subsequent O(1) lookups can never OOB.
         let mut grp_buf = [0u32; 64];
         for g in 0..n_groups {
             if mini.group_const[g] == PACKED_GROUP {
@@ -352,6 +357,7 @@ impl MiniBlockIds {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wire::CountingSink;
 
     #[test]
     fn roundtrip_various_bit_widths_and_lengths() {
@@ -359,7 +365,6 @@ mod tests {
             for len in [0usize, 1, 63, 64, 65, 130, 200] {
                 let mut ids = Vec::with_capacity(len);
                 for i in 0..len {
-                    // Mix constant groups and packed groups.
                     let v = if (i / 64) % 2 == 0 {
                         (i % distinct) as u32
                     } else {
@@ -370,7 +375,9 @@ mod tests {
                 let mini = MiniBlockIds::encode(&ids, distinct);
                 let mut wire = Vec::new();
                 mini.write_wire(&mut wire);
-                assert_eq!(wire.len(), mini.wire_bytes());
+                let mut counter = CountingSink::default();
+                mini.write_wire(&mut counter);
+                assert_eq!(wire.len(), counter.0);
 
                 let mut reader = WireReader::new(&wire);
                 let Ok(decoded) = MiniBlockIds::read_wire(&mut reader, len, distinct) else {
@@ -389,14 +396,12 @@ mod tests {
     fn rejects_non_canonical_bit_width_and_oob_ids() {
         let bad_width = |detail| Err(CodecError::CorruptBlock { detail });
 
-        // bit_width = 33 must be rejected without panicking.
         let mut r = WireReader::new(&[33, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0]);
         assert_eq!(
             MiniBlockIds::read_wire(&mut r, 1, 10).map(|_| ()),
             bad_width("mini-block bit_width does not match the anchor count")
         );
 
-        // 8-bit IDs declared for 300 anchors would alias IDs >= 256 in byte-wide fast paths.
         let ids: Vec<u32> = (0..64).map(|i| i % 10).collect();
         let mut wire = Vec::new();
         MiniBlockIds::encode(&ids, 200).write_wire(&mut wire);
@@ -407,7 +412,6 @@ mod tests {
             bad_width("mini-block bit_width does not match the anchor count")
         );
 
-        // Constant ID >= max_id must be rejected.
         let mut wire = Vec::new();
         MiniBlockIds::encode(&[5u32; 64], 5).write_wire(&mut wire);
         let mut r = WireReader::new(&wire);

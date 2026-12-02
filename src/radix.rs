@@ -1,43 +1,286 @@
-//! Pure `fearless_simd` Algebraic Radix Micro-Codecs & Skeleton-Template Engine.
+//! Pure `fearless_simd` Algebraic Radix micro-codecs (`Nibble16`, `SkeletonNibble16`, `Radix64`)
+//! with optional PFOR-style sparse exception patching ([`RadixExceptions`]).
 //!
-//! Zero platform intrinsics, zero `unsafe`:
-//! - `Nibble16`: 4-bit alphabet unpack via `u8x16::swizzle_dyn` (`vqtbl1q_u8`, 2.0x ratio).
-//! - `SkeletonNibble16`: general fixed-delimiter template (discovers UUIDs, ISO timestamps, MACs)
-//!   + `Nibble16` (up to 2.25x ratio).
-//! - `Radix64`: 6-bit alphabet unpack via `u32x4` bit-scatter + `u8x32::concat_swizzle_dyn`
-//!   (`vqtbl4q_u8`, 1.33x ratio).
-
-use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashMap};
+//! Information-theoretic bounded-alphabet SIMD layer (zero platform intrinsics, zero `unsafe`):
+//! - [`Alpha16`] (`Nibble16`, `|Σ| <= 16`): 4-bit alphabet unpack via `u8x16::swizzle_dyn` (`2.0x`).
+//! - [`SkeletonTemplate`] (`SkeletonNibble16`): fixed-length constant-delimiter mask + 4-bit
+//!   variable alphabet (UUIDs, ISO-8601 timestamps, MAC addresses, structured IDs).
+//! - [`Alpha64`] (`Radix64`, `|Σ| <= 64`): 6-bit alphabet unpack via `u32x4` bit-scatter +
+//!   `u8x32::concat_swizzle_dyn` (`1.33x`, exact Shannon bound for Base64/Base62/ULID/JWT tokens).
+//! - [`RadixExceptions`]: PFOR-style sparse patch table isolating dirty/sentinel rows (e.g.
+//!   `"N/A"`, `"null"`, `""`) without disqualifying the block from uniform SIMD radix decoding.
 
 use fearless_simd::{Simd, prelude::*, u8x16, u8x32, u32x4};
 
+use crate::bytes::coprime_stride;
 use crate::config::CodecError;
-use crate::sym::coprime_stride;
-use crate::wire::WireReader;
+use crate::wire::{
+    CountingSink, WireReader, WireSink, read_compact_u32_lens, read_compact_u32_slice,
+    write_compact_u32_lens, write_compact_u32_slice,
+};
 
-/// Preloaded `fearless_simd` LUT registers shared across hot batch decode & filter loops.
-#[derive(Clone, Copy)]
-pub(crate) struct RadixSimdRegs<S: Simd> {
-    pub(crate) nib_lut: u8x16<S>,
-    pub(crate) mask_lo: u8x16<S>,
-    pub(crate) r64_lo: u8x32<S>,
-    pub(crate) r64_hi: u8x32<S>,
+/// Bounded `N`-byte alphabet (`16` for 4-bit nibbles, `64` for 6-bit radix) with inverse LUT
+/// (`255` = absent).
+#[derive(Debug, Clone)]
+pub(crate) struct Alphabet<const N: usize> {
+    pub(crate) alpha: [u8; N],
+    pub(crate) inv: [u8; 256],
 }
 
-impl<S: Simd> RadixSimdRegs<S> {
+pub(crate) type Alpha16 = Alphabet<16>;
+pub(crate) type Alpha64 = Alphabet<64>;
+
+impl<const N: usize> Alphabet<N> {
+    #[must_use]
+    pub(crate) fn from_alpha(alpha: [u8; N]) -> Self {
+        let mut inv = [255u8; 256];
+        for (i, &b) in alpha.iter().enumerate() {
+            if inv[usize::from(b)] == 255 {
+                inv[usize::from(b)] = i as u8;
+            }
+        }
+        Self { alpha, inv }
+    }
+
+    #[must_use]
+    pub(crate) fn from_mask(mask: [u64; 4]) -> Self {
+        let mut alpha = [0u8; N];
+        let mut inv = [255u8; 256];
+        let mut idx = 0usize;
+        for b in 0u16..256 {
+            if ((mask[usize::from(b >> 6)] >> (b & 63)) & 1) != 0 && idx < N {
+                alpha[idx] = b as u8;
+                inv[usize::from(b)] = idx as u8;
+                idx += 1;
+            }
+        }
+        Self { alpha, inv }
+    }
+
+    /// True iff every byte in `slice` belongs to this alphabet.
+    #[inline]
+    #[must_use]
+    pub(crate) fn covers(&self, slice: &[u8]) -> bool {
+        slice.iter().all(|&b| self.inv[usize::from(b)] != 255)
+    }
+
+    /// Leading run of pairwise-distinct entries in `alpha` (number of canonical digits).
+    #[must_use]
+    pub(crate) fn digits(&self) -> usize {
+        let mut seen = [false; 256];
+        self.alpha
+            .iter()
+            .take_while(|&&b| !std::mem::replace(&mut seen[usize::from(b)], true))
+            .count()
+    }
+
+    pub(crate) fn write_wire(&self, out: &mut impl WireSink) {
+        out.extend_bytes(&self.alpha);
+    }
+
+    pub(crate) fn read_wire(reader: &mut WireReader<'_>) -> Result<Self, CodecError> {
+        Ok(Self::from_alpha(reader.read_array::<N>()?))
+    }
+}
+
+impl Alpha16 {
+    /// Pack bytes into 4-bit nibbles (2 chars -> 1 byte, 2.0x compression).
+    #[inline]
+    pub(crate) fn encode(&self, src: &[u8], out: &mut Vec<u8>) {
+        let mut i = 0usize;
+        while i + 1 < src.len() {
+            out.push(self.inv[usize::from(src[i])] | (self.inv[usize::from(src[i + 1])] << 4));
+            i += 2;
+        }
+        if i < src.len() {
+            out.push(self.inv[usize::from(src[i])]);
+        }
+    }
+
+    /// True iff `comp` (`n.div_ceil(2)` bytes) holds `n` canonical 4-bit digits `< digits`.
+    #[must_use]
+    pub(crate) fn is_canonical(&self, comp: &[u8], n: usize, digits: usize) -> bool {
+        if n % 2 == 1 && comp.get(n / 2).is_some_and(|&b| b >> 4 != 0) {
+            return false;
+        }
+        digits >= 16 || (0..n).all(|i| usize::from((comp[i >> 1] >> ((i & 1) * 4)) & 0x0F) < digits)
+    }
+}
+
+impl Alpha64 {
+    /// Pack bytes into 6-bit triples (4 chars -> 3 bytes, 1.333x compression).
+    #[inline]
+    pub(crate) fn encode(&self, src: &[u8], out: &mut Vec<u8>) {
+        let (chunks, rem) = src.as_chunks::<4>();
+        for ch in chunks {
+            let w = u32::from(self.inv[usize::from(ch[0])])
+                | (u32::from(self.inv[usize::from(ch[1])]) << 6)
+                | (u32::from(self.inv[usize::from(ch[2])]) << 12)
+                | (u32::from(self.inv[usize::from(ch[3])]) << 18);
+            out.push((w & 0xFF) as u8);
+            out.push(((w >> 8) & 0xFF) as u8);
+            out.push(((w >> 16) & 0xFF) as u8);
+        }
+        if !rem.is_empty() {
+            let mut w = 0u32;
+            let mut bits = 0u32;
+            for &b in rem {
+                w |= u32::from(self.inv[usize::from(b)]) << bits;
+                bits += 6;
+                while bits >= 8 {
+                    out.push((w & 0xFF) as u8);
+                    w >>= 8;
+                    bits -= 8;
+                }
+            }
+            if bits > 0 {
+                out.push((w & 0xFF) as u8);
+            }
+        }
+    }
+
+    /// True iff `comp` (`(n * 6).div_ceil(8)` bytes) holds `n` canonical 6-bit digits `< digits`
+    /// with zero trailing padding bits.
+    #[must_use]
+    pub(crate) fn is_canonical(&self, comp: &[u8], n: usize, digits: usize) -> bool {
+        let tail_bits = (n * 6) % 8;
+        if tail_bits != 0 && comp.last().is_some_and(|&b| b >> tail_bits != 0) {
+            return false;
+        }
+        digits >= 64
+            || (0..n).all(|i| {
+                let bit = i * 6;
+                let lo = u16::from(comp[bit >> 3]);
+                let hi = u16::from(comp.get((bit >> 3) + 1).copied().unwrap_or(0));
+                usize::from(((lo | (hi << 8)) >> (bit & 7)) & 0x3F) < digits
+            })
+    }
+}
+
+/// PFOR-style sparse exception table for block-uniform radix codecs (`SkeletonNibble16`,
+/// `Nibble16`, `Radix64`).
+///
+/// Only allocated and serialized when at least one row violates the block's radix alphabet or
+/// skeleton (`HeaderFlags::has_exceptions == true`); clean blocks store `None` at zero overhead.
+#[derive(Debug, Clone)]
+pub(crate) struct RadixExceptions {
+    /// Strictly ascending row IDs (`1 <= row_ids.len() <= num_rows`).
+    pub(crate) row_ids: Vec<u32>,
+    /// Prefix-sum byte offsets into `data` (`row_ids.len() + 1`).
+    pub(crate) offsets: Vec<u32>,
+    /// Concatenated raw residual bytes for each exception row.
+    pub(crate) data: Vec<u8>,
+}
+
+impl RadixExceptions {
+    #[inline]
+    #[must_use]
+    pub(crate) fn len(&self) -> usize {
+        self.row_ids.len()
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn len_of(&self, ex_idx: usize) -> usize {
+        (self.offsets[ex_idx + 1] - self.offsets[ex_idx]) as usize
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn get(&self, row_id: usize) -> Option<&[u8]> {
+        let idx = self.row_ids.binary_search(&(row_id as u32)).ok()?;
+        let s = self.offsets[idx] as usize;
+        let e = self.offsets[idx + 1] as usize;
+        Some(&self.data[s..e])
+    }
+
+    #[inline]
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (usize, &[u8])> + '_ {
+        self.row_ids.iter().enumerate().map(|(i, &r)| {
+            let s = self.offsets[i] as usize;
+            let e = self.offsets[i + 1] as usize;
+            (r as usize, &self.data[s..e])
+        })
+    }
+
+    #[must_use]
+    pub(crate) fn wire_bytes(&self) -> usize {
+        let mut sink = CountingSink::default();
+        self.write_wire(&mut sink);
+        sink.0
+    }
+
+    pub(crate) fn write_wire(&self, out: &mut impl WireSink) {
+        out.write_u32_le(self.row_ids.len() as u32);
+        write_compact_u32_slice(&self.row_ids, out);
+        write_compact_u32_lens(&self.offsets, out);
+        out.extend_bytes(&self.data);
+    }
+
+    pub(crate) fn read_wire(
+        reader: &mut WireReader<'_>,
+        num_rows: usize,
+    ) -> Result<Self, CodecError> {
+        let n = reader.read_u32_le()? as usize;
+        if n == 0 || n > num_rows {
+            return Err(CodecError::CorruptBlock {
+                detail: "radix exception count must be in 1..=num_rows",
+            });
+        }
+        let row_ids = read_compact_u32_slice(reader, n)?;
+        for i in 0..n {
+            if (row_ids[i] as usize) >= num_rows || (i > 0 && row_ids[i] <= row_ids[i - 1]) {
+                return Err(CodecError::CorruptBlock {
+                    detail: "radix exception row_ids must be strictly ascending and in bounds",
+                });
+            }
+        }
+        let offsets = read_compact_u32_lens(reader, n)?;
+        let total = offsets[n] as usize;
+        let data = reader.read_bytes(total)?.to_vec();
+        Ok(Self {
+            row_ids,
+            offsets,
+            data,
+        })
+    }
+}
+
+/// Preloaded `fearless_simd` LUT registers for hot `Nibble16` / `SkeletonNibble16` loops.
+#[derive(Clone, Copy)]
+pub(crate) struct NibbleSimdRegs<S: Simd> {
+    pub(crate) lut: u8x16<S>,
+    pub(crate) mask_lo: u8x16<S>,
+}
+
+impl<S: Simd> NibbleSimdRegs<S> {
     #[inline(always)]
-    pub(crate) fn load(simd: S, radix: &RadixModel) -> Self {
+    pub(crate) fn load(simd: S, alpha: &Alpha16) -> Self {
         Self {
-            nib_lut: u8x16::from_slice(simd, &radix.alpha16),
+            lut: u8x16::from_slice(simd, &alpha.alpha),
             mask_lo: u8x16::splat(simd, 0x0F),
-            r64_lo: u8x32::from_slice(simd, &radix.alpha64[0..32]),
-            r64_hi: u8x32::from_slice(simd, &radix.alpha64[32..64]),
         }
     }
 }
 
-/// Preloaded `SkeletonNibble16` scatter registers for <=48B templates with <=32 variable bytes.
+/// Preloaded `fearless_simd` LUT registers for hot `Radix64` loops.
+#[derive(Clone, Copy)]
+pub(crate) struct Radix64SimdRegs<S: Simd> {
+    pub(crate) lo: u8x32<S>,
+    pub(crate) hi: u8x32<S>,
+}
+
+impl<S: Simd> Radix64SimdRegs<S> {
+    #[inline(always)]
+    pub(crate) fn load(simd: S, alpha: &Alpha64) -> Self {
+        Self {
+            lo: u8x32::from_slice(simd, &alpha.alpha[0..32]),
+            hi: u8x32::from_slice(simd, &alpha.alpha[32..64]),
+        }
+    }
+}
+
+/// Preloaded `SkeletonNibble16` scatter registers for `<= 48B` templates with `<= 32` variable bytes.
 #[derive(Clone, Copy)]
 pub(crate) struct SkeletonSimdRegs<S: Simd> {
     pub(crate) fast: bool,
@@ -50,7 +293,7 @@ impl<S: Simd> SkeletonSimdRegs<S> {
     #[inline(always)]
     pub(crate) fn load(simd: S, skel: &SkeletonTemplate) -> Self {
         Self {
-            fast: skel.active && skel.var_len <= 32 && skel.total_len <= 48,
+            fast: skel.var_len <= 32 && skel.total_len <= 48,
             chunks: usize::from(skel.total_len).div_ceil(16),
             idx: [
                 u8x16::from_slice(simd, &skel.out_src_idx[0]),
@@ -66,7 +309,7 @@ impl<S: Simd> SkeletonSimdRegs<S> {
     }
 }
 
-/// Precomputed SIMD patterns for compressed-domain `Nibble16` substring pre-filtering.
+/// Precomputed SIMD byte-pair patterns for compressed-domain `Nibble16` substring pre-filtering.
 #[derive(Clone, Copy)]
 pub(crate) struct NibbleNeedleSimd<S: Simd> {
     pub(crate) pat_even0: u8x16<S>,
@@ -79,8 +322,8 @@ pub(crate) struct NibbleNeedleSimd<S: Simd> {
 
 impl<S: Simd> NibbleNeedleSimd<S> {
     #[inline(always)]
-    pub(crate) fn prepare(simd: S, needle: &[u8], inv16: &[u8; 256], possible: bool) -> Self {
-        let pack_pair = |a: u8, b: u8| inv16[usize::from(a)] | (inv16[usize::from(b)] << 4);
+    pub(crate) fn prepare(simd: S, needle: &[u8], alpha: &Alpha16, possible: bool) -> Self {
+        let pack_pair = |a: u8, b: u8| alpha.inv[usize::from(a)] | (alpha.inv[usize::from(b)] << 4);
         let pat_even0 = if possible && needle.len() >= 2 {
             pack_pair(needle[0], needle[1])
         } else {
@@ -115,10 +358,9 @@ impl<S: Simd> NibbleNeedleSimd<S> {
 }
 
 /// Fixed-length skeleton template: constant delimiter bytes at fixed positions plus variable
-/// payload positions packed via `Nibble16` (4 bits/char).
+/// payload positions packed via [`Alpha16`] (4 bits/char).
 #[derive(Debug, Clone)]
 pub(crate) struct SkeletonTemplate {
-    pub(crate) active: bool,
     pub(crate) total_len: u8,
     pub(crate) template_bytes: [u8; 64],
     pub(crate) const_mask: u64,
@@ -128,28 +370,10 @@ pub(crate) struct SkeletonTemplate {
     pub(crate) out_const_vals: [[u8; 16]; 4],
 }
 
-impl Default for SkeletonTemplate {
-    fn default() -> Self {
-        Self {
-            active: false,
-            total_len: 0,
-            template_bytes: [0u8; 64],
-            const_mask: 0,
-            var_len: 0,
-            var_positions: [0u8; 64],
-            out_src_idx: [[0u8; 16]; 4],
-            out_const_vals: [[0u8; 16]; 4],
-        }
-    }
-}
-
 impl SkeletonTemplate {
     /// Build precomputed SIMD scatter tables from `(total_len, template_bytes, const_mask)`.
     #[must_use]
     pub(crate) fn from_parts(total_len: u8, template_bytes: [u8; 64], const_mask: u64) -> Self {
-        if total_len == 0 || total_len > 64 {
-            return Self::default();
-        }
         let mut var_positions = [0u8; 64];
         let mut var_len = 0usize;
         let mut out_src_idx = [[64u8; 16]; 4];
@@ -163,7 +387,7 @@ impl SkeletonTemplate {
             let chunk = i / 16;
             let lane = i % 16;
             if ((const_mask >> i) & 1) != 0 {
-                out_src_idx[chunk][lane] = 64; // out-of-range -> zero in precise swizzle
+                out_src_idx[chunk][lane] = 64;
                 out_const_vals[chunk][lane] = tb;
             } else {
                 out_src_idx[chunk][lane] = var_len as u8;
@@ -174,7 +398,6 @@ impl SkeletonTemplate {
         }
 
         Self {
-            active: true,
             total_len,
             template_bytes,
             const_mask,
@@ -185,7 +408,17 @@ impl SkeletonTemplate {
         }
     }
 
-    /// Deserialize and validate a skeleton template from the wire stream.
+    pub(crate) fn write_wire(&self, out: &mut impl WireSink) {
+        out.push_byte(self.total_len);
+        out.write_u64_le(self.const_mask);
+        let mut m = self.const_mask;
+        while m != 0 {
+            let p = m.trailing_zeros() as usize;
+            out.push_byte(self.template_bytes[p]);
+            m &= m - 1;
+        }
+    }
+
     pub(crate) fn read_wire(reader: &mut WireReader<'_>) -> Result<Self, CodecError> {
         let total_len = reader.read_u8()?;
         if total_len == 0 || total_len > 64 {
@@ -209,27 +442,7 @@ impl SkeletonTemplate {
         Ok(Self::from_parts(total_len, template_bytes, const_mask))
     }
 
-    /// Check if `row` matches this skeleton's constant bytes and all variable positions are in `inv16`.
-    #[inline]
-    #[must_use]
-    pub(crate) fn matches(&self, row: &[u8], inv16: &[u8; 256]) -> bool {
-        if !self.active || row.len() != usize::from(self.total_len) {
-            return false;
-        }
-        let mut mask = self.const_mask;
-        while mask != 0 {
-            let pos = mask.trailing_zeros() as usize;
-            if row[pos] != self.template_bytes[pos] {
-                return false;
-            }
-            mask &= mask - 1;
-        }
-        self.var_positions[..usize::from(self.var_len)]
-            .iter()
-            .all(|&vp| inv16[usize::from(row[usize::from(vp)])] != 255)
-    }
-
-    /// Check whether `b` appears as one of this skeleton's constant delimiter bytes.
+    /// True iff `b` appears as one of this skeleton's constant delimiter bytes.
     #[inline]
     #[must_use]
     pub(crate) fn has_const_byte(&self, b: u8) -> bool {
@@ -244,35 +457,56 @@ impl SkeletonTemplate {
         false
     }
 
+    /// True iff `row` matches this skeleton's exact length, constant delimiters, and variable
+    /// 4-bit alphabet `alpha`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn matches_row(&self, row: &[u8], alpha: &Alpha16) -> bool {
+        if row.len() != usize::from(self.total_len) {
+            return false;
+        }
+        let mut m = self.const_mask;
+        while m != 0 {
+            let pos = m.trailing_zeros() as usize;
+            if row[pos] != self.template_bytes[pos] {
+                return false;
+            }
+            m &= m - 1;
+        }
+        self.var_positions[..usize::from(self.var_len)]
+            .iter()
+            .all(|&vp| alpha.inv[usize::from(row[usize::from(vp)])] != 255)
+    }
+
     /// Pack variable bytes of `row` into 4-bit nibbles.
     #[inline]
-    pub(crate) fn encode(&self, row: &[u8], inv16: &[u8; 256], out: &mut Vec<u8>) {
+    pub(crate) fn encode(&self, row: &[u8], alpha: &Alpha16, out: &mut Vec<u8>) {
         let vl = usize::from(self.var_len);
         let mut k = 0usize;
         while k + 1 < vl {
-            let n0 = inv16[usize::from(row[usize::from(self.var_positions[k])])];
-            let n1 = inv16[usize::from(row[usize::from(self.var_positions[k + 1])])];
+            let n0 = alpha.inv[usize::from(row[usize::from(self.var_positions[k])])];
+            let n1 = alpha.inv[usize::from(row[usize::from(self.var_positions[k + 1])])];
             out.push(n0 | (n1 << 4));
             k += 2;
         }
         if k < vl {
-            out.push(inv16[usize::from(row[usize::from(self.var_positions[k])])]);
+            out.push(alpha.inv[usize::from(row[usize::from(self.var_positions[k])])]);
         }
     }
 
     /// Preloaded-register SIMD decode for `var_len <= 32` and `total_len <= 48` (e.g. 36B UUIDs).
     #[inline(always)]
-    pub(crate) fn decode_32var_simd<S: Simd>(
+    pub(crate) fn decode_fast_simd<S: Simd>(
         &self,
         simd: S,
         comp: &[u8],
-        regs: RadixSimdRegs<S>,
+        regs: NibbleSimdRegs<S>,
         skel_regs: SkeletonSimdRegs<S>,
         dst: &mut [u8],
     ) {
         let p = u8x16::from_slice(simd, &comp[0..16]);
-        let lo = regs.nib_lut.swizzle_dyn(p & regs.mask_lo);
-        let hi = regs.nib_lut.swizzle_dyn(p >> 4);
+        let lo = regs.lut.swizzle_dyn(p & regs.mask_lo);
+        let hi = regs.lut.swizzle_dyn(p >> 4);
         let v0 = lo.zip_low(hi);
         let v1 = lo.zip_high(hi);
         let req = skel_regs.chunks * 16;
@@ -281,20 +515,18 @@ impl SkeletonTemplate {
         } else {
             let mut tmp = [0u8; 64];
             scatter_32var_chunks(v0, v1, skel_regs, &mut tmp);
-            let tlen = usize::from(self.total_len);
-            dst[..tlen].copy_from_slice(&tmp[..tlen]);
+            dst[..usize::from(self.total_len)].copy_from_slice(&tmp[..usize::from(self.total_len)]);
         }
     }
 
-    /// General pure `fearless_simd` decode of a skeleton-nibble row (`total_len <= 64`).
+    /// General pure `fearless_simd` decode of any skeleton-nibble row (`total_len <= 64`).
     #[inline(always)]
     pub(crate) fn decode_simd<S: Simd>(
         &self,
         simd: S,
         comp: &[u8],
-        nib_lut: u8x16<S>,
-        mask_lo: u8x16<S>,
-        alpha16: &[u8; 16],
+        regs: NibbleSimdRegs<S>,
+        alpha: &Alpha16,
         dst: &mut [u8],
     ) {
         let vl = usize::from(self.var_len);
@@ -302,89 +534,27 @@ impl SkeletonTemplate {
         let n_chunks = tlen.div_ceil(16);
         let req = n_chunks * 16;
 
-        if vl <= 32 && comp.len() >= 16 {
-            let p = u8x16::from_slice(simd, &comp[0..16]);
-            let lo = nib_lut.swizzle_dyn(p & mask_lo);
-            let hi = nib_lut.swizzle_dyn(p >> 4);
-            let v0 = lo.zip_low(hi);
-            let v1 = lo.zip_high(hi);
-            if dst.len() >= req {
-                self.scatter_v32(simd, v0, v1, n_chunks, dst);
-            } else {
-                let mut tmp = [0u8; 64];
-                self.scatter_v32(simd, v0, v1, n_chunks, &mut tmp);
-                dst[..tlen].copy_from_slice(&tmp[..tlen]);
-            }
-            return;
-        }
-
-        // General path for arbitrary `vl <= 64` (or `comp.len() < 16`).
         let mut var_buf = [0u8; 64];
-        let mut bi = 0usize;
-        let mut vi = 0usize;
-        while bi + 16 <= comp.len() && vi + 32 <= 64 {
-            let p = u8x16::from_slice(simd, &comp[bi..bi + 16]);
-            let lo = nib_lut.swizzle_dyn(p & mask_lo);
-            let hi = nib_lut.swizzle_dyn(p >> 4);
-            lo.zip_low(hi).store_slice(&mut var_buf[vi..vi + 16]);
-            lo.zip_high(hi).store_slice(&mut var_buf[vi + 16..vi + 32]);
-            bi += 16;
-            vi += 32;
-        }
-        while vi < vl {
-            let byte = comp[bi];
-            bi += 1;
-            var_buf[vi] = alpha16[usize::from(byte & 0x0F)];
-            vi += 1;
-            if vi < vl {
-                var_buf[vi] = alpha16[usize::from(byte >> 4)];
-                vi += 1;
-            }
-        }
+        decode_nibble16_simd(simd, comp, vl, regs, alpha, &mut var_buf);
         let v_lo = u8x32::from_slice(simd, &var_buf[0..32]);
         let v_hi = u8x32::from_slice(simd, &var_buf[32..64]);
+
+        let scatter = |out: &mut [u8]| {
+            for c in 0..n_chunks {
+                let idx = u8x16::from_slice(simd, &self.out_src_idx[c]);
+                let (scattered, _) = v_lo
+                    .concat_swizzle_dyn_precise(v_hi, idx.combine(idx))
+                    .split();
+                let cvals = u8x16::from_slice(simd, &self.out_const_vals[c]);
+                (scattered | cvals).store_slice(&mut out[c * 16..c * 16 + 16]);
+            }
+        };
         if dst.len() >= req {
-            self.scatter_v64(simd, v_lo, v_hi, n_chunks, dst);
+            scatter(dst);
         } else {
             let mut tmp = [0u8; 64];
-            self.scatter_v64(simd, v_lo, v_hi, n_chunks, &mut tmp);
+            scatter(&mut tmp);
             dst[..tlen].copy_from_slice(&tmp[..tlen]);
-        }
-    }
-
-    #[inline(always)]
-    fn scatter_v32<S: Simd>(
-        &self,
-        simd: S,
-        v0: u8x16<S>,
-        v1: u8x16<S>,
-        n_chunks: usize,
-        out: &mut [u8],
-    ) {
-        for c in 0..n_chunks {
-            let idx = u8x16::from_slice(simd, &self.out_src_idx[c]);
-            let scattered = v0.concat_swizzle_dyn_precise(v1, idx);
-            let cvals = u8x16::from_slice(simd, &self.out_const_vals[c]);
-            (scattered | cvals).store_slice(&mut out[c * 16..c * 16 + 16]);
-        }
-    }
-
-    #[inline(always)]
-    fn scatter_v64<S: Simd>(
-        &self,
-        simd: S,
-        v_lo: u8x32<S>,
-        v_hi: u8x32<S>,
-        n_chunks: usize,
-        out: &mut [u8],
-    ) {
-        for c in 0..n_chunks {
-            let idx = u8x16::from_slice(simd, &self.out_src_idx[c]);
-            let (scattered, _) = v_lo
-                .concat_swizzle_dyn_precise(v_hi, idx.combine(idx))
-                .split();
-            let cvals = u8x16::from_slice(simd, &self.out_const_vals[c]);
-            (scattered | cvals).store_slice(&mut out[c * 16..c * 16 + 16]);
         }
     }
 }
@@ -408,423 +578,413 @@ fn scatter_32var_chunks<S: Simd>(
     }
 }
 
-/// Discovered block-level algebraic radix metadata (alphabets + optional skeleton template).
-#[derive(Debug, Clone)]
-pub(crate) struct RadixModel {
-    pub(crate) alpha16: [u8; 16],
-    pub(crate) inv16: [u8; 256],
-    pub(crate) has_alpha16: bool,
-    pub(crate) alpha64: [u8; 64],
-    pub(crate) inv64: [u8; 256],
-    pub(crate) has_alpha64: bool,
-    pub(crate) skeleton: SkeletonTemplate,
+/// Fused sample telemetry reused across anchor selection and radix discovery (zero redundant
+/// sampling passes).
+pub(crate) struct RadixSample<'a> {
+    pub(crate) rows: Vec<&'a [u8]>,
+    pub(crate) byte_mask: [u64; 4],
+    pub(crate) distinct_bytes: u32,
+    pub(crate) len_hist: [u16; 65],
 }
 
-impl RadixModel {
-    /// Empty disabled model (for ablation or non-radix blocks).
+impl<'a> RadixSample<'a> {
+    /// Collect a coprime-strided sample of up to 512 rows with byte-presence and length telemetry.
     #[must_use]
-    pub(crate) fn disabled() -> Self {
-        Self {
-            alpha16: [0; 16],
-            inv16: [255; 256],
-            has_alpha16: false,
-            alpha64: [0; 64],
-            inv64: [255; 256],
-            has_alpha64: false,
-            skeleton: SkeletonTemplate::default(),
-        }
-    }
-
-    /// Number of usable `Nibble16` digits: the leading run of pairwise-distinct `alpha16` entries.
-    /// Higher digits only decode to a byte an earlier digit already encodes (zero padding), so
-    /// canonical payloads never contain them.
-    #[must_use]
-    pub(crate) fn alpha16_digits(&self) -> usize {
-        distinct_prefix_len(&self.alpha16)
-    }
-
-    /// Number of usable `Radix64` digits (see [`Self::alpha16_digits`]).
-    #[must_use]
-    pub(crate) fn alpha64_digits(&self) -> usize {
-        distinct_prefix_len(&self.alpha64)
-    }
-
-    /// True if any algebraic radix representation is active.
-    #[inline]
-    #[must_use]
-    pub(crate) const fn is_any_active(&self) -> bool {
-        self.skeleton.active || self.has_alpha16 || self.has_alpha64
-    }
-
-    /// Discover row-consistent 16-char alphabet, 64-char alphabet, and fixed-delimiter skeleton
-    /// template from a strided sample (handles mixed-regime blocks cleanly).
-    #[must_use]
-    pub(crate) fn discover(rows: &[&[u8]]) -> Self {
-        if rows.is_empty() {
-            return Self::disabled();
-        }
-        let step = coprime_stride((rows.len() / 512).max(1));
-        let sample: Vec<&[u8]> = (0..rows.len())
-            .step_by(step)
-            .map(|idx| rows[idx])
-            .filter(|r| !r.is_empty())
-            .collect();
-        if sample.is_empty() {
-            return Self::disabled();
-        }
-
-        let mut set16_counts: HashMap<[u64; 4], usize> = HashMap::with_capacity(64);
-        let mut global_counts = [0u64; 256];
-        // Ordered by length so ties in `discover_skeleton` resolve identically on every run.
-        let mut len_groups: BTreeMap<usize, Vec<&[u8]>> = BTreeMap::new();
-
-        for &r in &sample {
-            let mut mask = [0u64; 4];
+    pub(crate) fn from_rows(rows: &[&'a [u8]]) -> Self {
+        let sample_n = rows.len().min(512);
+        let step = coprime_stride((rows.len() / sample_n.max(1)).max(1));
+        let mut sample_rows = Vec::with_capacity(sample_n + 1);
+        let mut byte_mask = [0u64; 4];
+        let mut len_hist = [0u16; 65];
+        for idx in (0..rows.len()).step_by(step) {
+            let r = rows[idx];
+            sample_rows.push(r);
+            if r.len() <= 64 {
+                len_hist[r.len()] += 1;
+            }
             for &b in r {
-                global_counts[usize::from(b)] += 1;
-                mask[usize::from(b >> 6)] |= 1u64 << (b & 63);
-            }
-            if r.len() >= 8 && mask_popcount(mask) <= 16 {
-                *set16_counts.entry(mask).or_insert(0) += r.len();
-            }
-            if (12..=64).contains(&r.len()) {
-                len_groups.entry(r.len()).or_default().push(r);
+                byte_mask[usize::from(b >> 6)] |= 1u64 << (b & 63);
             }
         }
-
-        let (mut best_mask16, mut best_weight16) = merge_compatible_alpha16(set16_counts);
-        let (mut skeleton, skel_var_mask, best_skel_score) =
-            discover_skeleton(&len_groups, sample.len());
-
-        if skeleton.active {
-            let combined = mask_or(best_mask16, skel_var_mask);
-            if mask_popcount(combined) <= 16 {
-                best_mask16 = combined;
-                best_weight16 += best_skel_score;
-            } else if best_skel_score > best_weight16 {
-                best_mask16 = skel_var_mask;
-                best_weight16 = best_skel_score;
-            } else {
-                skeleton = SkeletonTemplate::default();
-            }
-        }
-
-        let total_sample_bytes: usize = sample.iter().map(|r| r.len()).sum();
-        let has_alpha16 = skeleton.active
-            || (best_weight16 > 0 && best_weight16 * 100 >= total_sample_bytes * 15);
-        let (alpha16, inv16) = build_alpha16(best_mask16, has_alpha16);
-        let (has_alpha64, alpha64, inv64) = discover_alpha64(
-            &global_counts,
-            &sample,
-            total_sample_bytes,
-            has_alpha16,
-            &inv16,
-        );
-
+        let distinct_bytes = mask_popcount(byte_mask);
         Self {
-            alpha16,
-            inv16,
-            has_alpha16,
-            alpha64,
-            inv64,
-            has_alpha64,
-            skeleton,
+            rows: sample_rows,
+            byte_mask,
+            distinct_bytes,
+            len_hist,
         }
     }
+}
 
-    /// Reconstruct inverse lookup tables from deserialized wire alphabets.
+/// Candidate 4-bit algebraic radix encoding discovered from a block (clean or PFOR-patched).
+pub(crate) enum Radix4Candidate {
+    SkeletonNibble16 {
+        alpha: Box<Alpha16>,
+        skeleton: Box<SkeletonTemplate>,
+    },
+    Nibble16 {
+        alpha: Box<Alpha16>,
+    },
+}
+
+/// Sample-discovered 6-bit (`Radix64`) candidate (zero full-block scan until committed).
+pub(crate) struct Radix64Candidate {
+    pub(crate) alpha: Box<Alpha64>,
+    pub(crate) high_entropy: bool,
+    pub(crate) sample_mask: [u64; 4],
+    pub(crate) sample_exact: bool,
+}
+
+impl Radix4Candidate {
+    /// Discover a 4-bit (`SkeletonNibble16` or `Nibble16`) candidate using fused sample telemetry.
+    ///
+    /// Supports both clean 100%-matching blocks (`exceptions == None`) and dirty columns where
+    /// `>= 95%` of sampled rows match the skeleton/alphabet (outliers isolated in `RadixExceptions`).
     #[must_use]
-    pub(crate) fn from_wire(
-        has_alpha16: bool,
-        alpha16: [u8; 16],
-        has_alpha64: bool,
-        alpha64: [u8; 64],
-        skeleton: SkeletonTemplate,
-    ) -> Self {
-        let mut inv16 = [255u8; 256];
-        if has_alpha16 {
-            for (i, &b) in alpha16.iter().enumerate() {
-                if inv16[usize::from(b)] == 255 {
-                    inv16[usize::from(b)] = i as u8;
-                }
+    pub(crate) fn discover(sample: &RadixSample<'_>, rows: &[&[u8]]) -> Option<Self> {
+        if rows.is_empty() || sample.rows.is_empty() {
+            return None;
+        }
+        let n_sample = sample.rows.len();
+
+        // Check whether a single length in `12..=64` accounts for >= 92% of sampled rows.
+        let mut best_len = 0usize;
+        let mut best_cnt = 0usize;
+        for (len, &cnt) in sample.len_hist.iter().enumerate().skip(12) {
+            let c = usize::from(cnt);
+            if c > best_cnt {
+                best_cnt = c;
+                best_len = len;
             }
         }
-        let mut inv64 = [255u8; 256];
-        if has_alpha64 {
-            for (i, &b) in alpha64.iter().enumerate() {
-                if inv64[usize::from(b)] == 255 {
-                    inv64[usize::from(b)] = i as u8;
+        let skel_viable = best_cnt * 100 >= n_sample * 92;
+
+        // Fast O(1) reject for prose/JSON/UTF-8 columns with wide byte alphabets and no skeleton.
+        if !skel_viable && sample.distinct_bytes > 48 {
+            return None;
+        }
+
+        if skel_viable
+            && let Some((alpha, skeleton)) = discover_skeleton(&sample.rows, rows, best_len)
+        {
+            return Some(Self::SkeletonNibble16 {
+                alpha: Box::new(alpha),
+                skeleton: Box::new(skeleton),
+            });
+        }
+
+        if sample.distinct_bytes <= 16 {
+            // Fast exact path: try to cover 100% of rows within <= 16 bytes so clean blocks get
+            // zero exceptions even when a rare alphabet digit was absent from the 512-row sample.
+            let mut full_mask = sample.byte_mask;
+            let mut all_fit = true;
+            for &r in rows {
+                for &b in r {
+                    full_mask[usize::from(b >> 6)] |= 1u64 << (b & 63);
+                }
+                if mask_popcount(full_mask) > 16 {
+                    all_fit = false;
+                    break;
                 }
             }
+            if all_fit {
+                return Some(Self::Nibble16 {
+                    alpha: Box::new(Alpha16::from_mask(full_mask)),
+                });
+            }
         }
-        Self {
-            alpha16,
-            inv16,
-            has_alpha16,
-            alpha64,
-            inv64,
-            has_alpha64,
-            skeleton,
+
+        // Dirty-column PFOR fallback (17..=48 distinct sample bytes, or a clean sample with rare
+        // dirty rows): take top-16 bytes from the sample and require >= 95% row coverage.
+        if sample.distinct_bytes <= 48 && rows.len() >= 16 {
+            let mut counts = [0u32; 256];
+            for &r in &sample.rows {
+                for &b in r {
+                    counts[usize::from(b)] += 1;
+                }
+            }
+            let alpha = Alpha16::from_mask(top_k_mask::<16>(&counts));
+            let covered = sample.rows.iter().filter(|&&r| alpha.covers(r)).count();
+            if covered * 100 >= n_sample * 95 {
+                return Some(Self::Nibble16 {
+                    alpha: Box::new(alpha),
+                });
+            }
         }
+
+        None
     }
 }
 
-#[inline]
-fn mask_popcount(mask: [u64; 4]) -> u32 {
-    mask.iter().map(|m| m.count_ones()).sum()
-}
+/// Sample-only `Radix64` discovery (zero full-block byte scan).
+///
+/// Fast-rejects in `O(1)` when `sample.distinct_bytes > 96`, estimates bigram entropy on the
+/// already-collected sample rows, and builds either an exact `<= 64`-byte alphabet or a PFOR
+/// top-64 alphabet covering `>= 95%` of sampled rows.
+#[must_use]
+pub(crate) fn discover_radix64_sample(sample: &RadixSample<'_>) -> Option<Radix64Candidate> {
+    if sample.rows.is_empty() || sample.distinct_bytes > 96 {
+        return None;
+    }
 
-#[inline]
-fn mask_or(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
-    [a[0] | b[0], a[1] | b[1], a[2] | b[2], a[3] | b[3]]
-}
+    let (alpha, sample_exact, alpha_size) = if sample.distinct_bytes <= 64 {
+        (
+            Alpha64::from_mask(sample.byte_mask),
+            true,
+            sample.distinct_bytes,
+        )
+    } else {
+        let mut counts = [0u32; 256];
+        for &r in &sample.rows {
+            for &b in r {
+                counts[usize::from(b)] += 1;
+            }
+        }
+        let alpha = Alpha64::from_mask(top_k_mask::<64>(&counts));
+        let covered = sample.rows.iter().filter(|&&r| alpha.covers(r)).count();
+        if covered * 100 < sample.rows.len() * 95 {
+            return None;
+        }
+        (alpha, false, 64)
+    };
 
-fn merge_compatible_alpha16(set16_counts: HashMap<[u64; 4], usize>) -> ([u64; 4], usize) {
-    let mut masks16: Vec<(usize, [u64; 4])> =
-        set16_counts.into_iter().map(|(m, w)| (w, m)).collect();
-    // Break weight ties by mask so the merge order never depends on `HashMap` iteration order.
-    masks16.sort_unstable_by_key(|&(w, m)| (Reverse(w), m));
-    let mut best_mask = [0u64; 4];
-    let mut best_weight = 0usize;
-    for &(w, m) in &masks16 {
-        let merged = mask_or(best_mask, m);
-        if mask_popcount(merged) <= 16 {
-            best_mask = merged;
-            best_weight += w;
+    // 4096-bit hashed bigram bloom filter for entropy check (Base64/Base62/ULID vs ASCII prose).
+    let mut seen_bi = [0u64; 64];
+    let mut bi_total = 0usize;
+    let mut bi_distinct = 0usize;
+    for &r in &sample.rows {
+        for w in r.windows(2) {
+            let h = ((usize::from(w[0]) * 131) ^ usize::from(w[1])) & 4095;
+            let bit = 1u64 << (h & 63);
+            if (seen_bi[h >> 6] & bit) == 0 {
+                seen_bi[h >> 6] |= bit;
+                bi_distinct += 1;
+            }
+            bi_total += 1;
         }
     }
-    (best_mask, best_weight)
+    if bi_total == 0 {
+        return None;
+    }
+    let high_entropy =
+        alpha_size >= 24 && bi_total >= 256 && bi_distinct * 100 >= bi_total.min(3000) * 55;
+    Some(Radix64Candidate {
+        alpha: Box::new(alpha),
+        high_entropy,
+        sample_mask: sample.byte_mask,
+        sample_exact,
+    })
+}
+
+/// Before encoding a committed `Radix64` candidate whose sample saw `< 64` distinct bytes,
+/// absorb any remaining valid alphabet characters up to 64 so clean columns with a rare 63rd
+/// character stay zero-exception.
+#[must_use]
+pub(crate) fn refine_radix64_alpha(cand: Radix64Candidate, rows: &[&[u8]]) -> Box<Alpha64> {
+    if !cand.sample_exact || mask_popcount(cand.sample_mask) >= 64 {
+        return cand.alpha;
+    }
+    let mut full_mask = cand.sample_mask;
+    for &r in rows {
+        let mut next_mask = full_mask;
+        for &b in r {
+            next_mask[usize::from(b >> 6)] |= 1u64 << (b & 63);
+        }
+        if mask_popcount(next_mask) <= 64 {
+            full_mask = next_mask;
+            if mask_popcount(full_mask) == 64 {
+                break;
+            }
+        }
+    }
+    Box::new(Alpha64::from_mask(full_mask))
 }
 
 fn discover_skeleton(
-    len_groups: &BTreeMap<usize, Vec<&[u8]>>,
-    sample_len: usize,
-) -> (SkeletonTemplate, [u64; 4], usize) {
-    let min_group = (sample_len / 12).max(4);
-    let mut skeleton = SkeletonTemplate::default();
-    let mut best_score = 0usize;
-    let mut best_var_mask = [0u64; 4];
+    sample: &[&[u8]],
+    rows: &[&[u8]],
+    len: usize,
+) -> Option<(Alpha16, SkeletonTemplate)> {
+    let matching_len: Vec<&[u8]> = sample.iter().copied().filter(|r| r.len() == len).collect();
+    if matching_len.is_empty() {
+        return None;
+    }
+    let n_ml = matching_len.len();
+    let min_const_match = (n_ml * 98).div_ceil(100);
 
-    for (&len, group) in len_groups {
-        if group.len() < min_group {
-            continue;
-        }
-        let first = group[0];
-        let mut const_mask = 0u64;
-        let mut template_bytes = [0u8; 64];
-        let mut const_cnt = 0usize;
-        for pos in 0..len {
-            let b0 = first[pos];
-            if group.iter().all(|r| r[pos] == b0) {
-                const_mask |= 1u64 << pos;
-                template_bytes[pos] = b0;
-                const_cnt += 1;
+    let mut const_mask = 0u64;
+    let mut template_bytes = [0u8; 64];
+    let mut const_cnt = 0usize;
+    for pos in 0..len {
+        // Test candidate constant bytes from up to the first 3 length-matching rows so a dirty
+        // row 0 never breaks delimiter detection.
+        let mut found = None;
+        for &probe_row in matching_len.iter().take(3) {
+            let cand = probe_row[pos];
+            if matching_len.iter().filter(|r| r[pos] == cand).count() >= min_const_match {
+                found = Some(cand);
+                break;
             }
         }
-        if const_cnt < 3 || const_cnt >= len - 4 {
+        if let Some(b0) = found {
+            const_mask |= 1u64 << pos;
+            template_bytes[pos] = b0;
+            const_cnt += 1;
+        }
+    }
+    if const_cnt < 3 || const_cnt >= len - 4 {
+        return None;
+    }
+
+    let skeleton = SkeletonTemplate::from_parts(len as u8, template_bytes, const_mask);
+
+    // Collect variable-position byte frequencies across delimiter-matching sampled rows.
+    let mut vmask = [0u64; 4];
+    let mut vcounts = [0u32; 256];
+    let mut delim_matches = 0usize;
+    for &r in &matching_len {
+        let mut m = const_mask;
+        let mut ok = true;
+        while m != 0 {
+            let pos = m.trailing_zeros() as usize;
+            if r[pos] != template_bytes[pos] {
+                ok = false;
+                break;
+            }
+            m &= m - 1;
+        }
+        if !ok {
             continue;
         }
-        let mut vmask = [0u64; 4];
-        for &r in group {
-            for (pos, &b) in r.iter().enumerate().take(len) {
-                if ((const_mask >> pos) & 1) == 0 {
-                    vmask[usize::from(b >> 6)] |= 1u64 << (b & 63);
+        delim_matches += 1;
+        for &vp in &skeleton.var_positions[..usize::from(skeleton.var_len)] {
+            let b = r[usize::from(vp)];
+            vmask[usize::from(b >> 6)] |= 1u64 << (b & 63);
+            vcounts[usize::from(b)] += 1;
+        }
+    }
+    if delim_matches * 100 < sample.len() * 92 {
+        return None;
+    }
+
+    let v_distinct = mask_popcount(vmask);
+    if v_distinct <= 16 {
+        // Absorb any rare valid variable bytes up to 16 from clean skeleton-matching rows so
+        // clean columns never suffer spurious exceptions.
+        if v_distinct < 16 {
+            let max_scan_outliers = rows.len() / 16;
+            let mut outliers = 0usize;
+            for &r in rows {
+                if r.len() != len {
+                    outliers += 1;
+                    if outliers > max_scan_outliers {
+                        return None;
+                    }
+                    continue;
+                }
+                let mut m = const_mask;
+                let mut ok = true;
+                while m != 0 {
+                    let pos = m.trailing_zeros() as usize;
+                    if r[pos] != template_bytes[pos] {
+                        ok = false;
+                        break;
+                    }
+                    m &= m - 1;
+                }
+                if !ok {
+                    outliers += 1;
+                    if outliers > max_scan_outliers {
+                        return None;
+                    }
+                    continue;
+                }
+                let mut next_mask = vmask;
+                for &vp in &skeleton.var_positions[..usize::from(skeleton.var_len)] {
+                    let b = r[usize::from(vp)];
+                    next_mask[usize::from(b >> 6)] |= 1u64 << (b & 63);
+                }
+                if mask_popcount(next_mask) <= 16 {
+                    vmask = next_mask;
+                    if mask_popcount(vmask) == 16 {
+                        break;
+                    }
+                } else {
+                    outliers += 1;
+                    if outliers > max_scan_outliers {
+                        return None;
+                    }
                 }
             }
         }
-        let score = group.len() * len;
-        if mask_popcount(vmask) <= 16 && score > best_score {
-            best_score = score;
-            best_var_mask = vmask;
-            skeleton = SkeletonTemplate::from_parts(len as u8, template_bytes, const_mask);
+        return Some((Alpha16::from_mask(vmask), skeleton));
+    }
+
+    if v_distinct <= 48 && rows.len() >= 16 {
+        let alpha = Alpha16::from_mask(top_k_mask::<16>(&vcounts));
+        let covered = sample
+            .iter()
+            .filter(|&&r| skeleton.matches_row(r, &alpha))
+            .count();
+        if covered * 100 >= sample.len() * 95 {
+            return Some((alpha, skeleton));
         }
     }
-    (skeleton, best_var_mask, best_score)
+
+    None
 }
 
-fn build_alpha16(mask: [u64; 4], active: bool) -> ([u8; 16], [u8; 256]) {
-    let mut alpha16 = [0u8; 16];
-    let mut inv16 = [255u8; 256];
-    if !active {
-        return (alpha16, inv16);
-    }
-    let mut idx = 0usize;
-    for b in 0u16..256 {
-        if ((mask[usize::from(b >> 6)] >> (b & 63)) & 1) != 0 && idx < 16 {
-            alpha16[idx] = b as u8;
-            inv16[usize::from(b)] = idx as u8;
-            idx += 1;
+/// Build a 256-bit mask of the `K` most frequent non-zero bytes (deterministic tie-break by byte).
+fn top_k_mask<const K: usize>(counts: &[u32; 256]) -> [u64; 4] {
+    let mut pairs: [(u32, u8); 256] = std::array::from_fn(|i| (counts[i], i as u8));
+    pairs.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let mut mask = [0u64; 4];
+    for &(cnt, b) in pairs.iter().take(K) {
+        if cnt == 0 {
+            break;
         }
+        mask[usize::from(b >> 6)] |= 1u64 << (b & 63);
     }
-    (alpha16, inv16)
+    mask
 }
 
-fn discover_alpha64(
-    global_counts: &[u64; 256],
-    sample: &[&[u8]],
-    total_sample_bytes: usize,
-    has_alpha16: bool,
-    inv16: &[u8; 256],
-) -> (bool, [u8; 64], [u8; 256]) {
-    let mut order: Vec<(u64, u8)> = global_counts
-        .iter()
-        .enumerate()
-        .filter(|&(_, &c)| c > 0)
-        .map(|(b, &c)| (c, b as u8))
-        .collect();
-    order.sort_unstable_by_key(|a| Reverse(a.0));
-    let mut alpha64 = [0u8; 64];
-    let mut inv64 = [255u8; 256];
-    for (i, &(_, b)) in order.iter().take(64).enumerate() {
-        alpha64[i] = b;
-        inv64[usize::from(b)] = i as u8;
-    }
-    // Only enable Radix64 if >= 10% of sampled bytes are token-like (>=12B, no spaces, <=64 alpha)
-    // and not already covered by Nibble16/Skeleton.
-    let r64_bytes: usize = sample
-        .iter()
-        .filter(|r| {
-            r.len() >= 12
-                && !r.contains(&b' ')
-                && (!has_alpha16 || !r.iter().all(|&b| inv16[usize::from(b)] != 255))
-                && r.iter().all(|&b| inv64[usize::from(b)] != 255)
-        })
-        .map(|r| r.len())
-        .sum();
-    let has_alpha64 = r64_bytes * 100 >= total_sample_bytes.max(1) * 10;
-    (has_alpha64, alpha64, inv64)
-}
-
-fn distinct_prefix_len(alpha: &[u8]) -> usize {
-    let mut seen = [false; 256];
-    alpha
-        .iter()
-        .take_while(|&&b| !std::mem::replace(&mut seen[usize::from(b)], true))
-        .count()
-}
-
-/// True iff `comp` (exactly `n.div_ceil(2)` bytes) holds `n` 4-bit digits all `< digits`, with
-/// a zero padding nibble when `n` is odd — the exact form [`pack_nibble16`] emits.
-#[must_use]
-pub(crate) fn nibbles_canonical(comp: &[u8], n: usize, digits: usize) -> bool {
-    if n % 2 == 1 && comp.get(n / 2).is_some_and(|&b| b >> 4 != 0) {
-        return false;
-    }
-    digits >= 16 || (0..n).all(|i| usize::from((comp[i >> 1] >> ((i & 1) * 4)) & 0x0F) < digits)
-}
-
-/// True iff `comp` (exactly `(6 * n).div_ceil(8)` bytes) holds `n` 6-bit digits all `< digits`,
-/// with zero padding bits after the last digit — the exact form [`pack_radix64`] emits.
-#[must_use]
-pub(crate) fn radix64_canonical(comp: &[u8], n: usize, digits: usize) -> bool {
-    let tail_bits = (n * 6) % 8;
-    if tail_bits != 0 && comp.last().is_some_and(|&b| b >> tail_bits != 0) {
-        return false;
-    }
-    digits >= 64
-        || (0..n).all(|i| {
-            let bit = i * 6;
-            let lo = u16::from(comp[bit >> 3]);
-            let hi = u16::from(comp.get((bit >> 3) + 1).copied().unwrap_or(0));
-            usize::from(((lo | (hi << 8)) >> (bit & 7)) & 0x3F) < digits
-        })
-}
-
-/// Pack bytes into 4-bit nibbles (2:1 compression).
 #[inline]
-pub(crate) fn pack_nibble16(src: &[u8], inv16: &[u8; 256], out: &mut Vec<u8>) {
-    let mut i = 0usize;
-    while i + 1 < src.len() {
-        out.push(inv16[usize::from(src[i])] | (inv16[usize::from(src[i + 1])] << 4));
-        i += 2;
-    }
-    if i < src.len() {
-        out.push(inv16[usize::from(src[i])]);
-    }
+pub(crate) fn mask_popcount(mask: [u64; 4]) -> u32 {
+    mask.iter().map(|m| m.count_ones()).sum()
 }
 
-/// Pack bytes into 6-bit triples (4 chars -> 3 bytes, 1.333:1 compression).
-#[inline]
-pub(crate) fn pack_radix64(src: &[u8], inv64: &[u8; 256], out: &mut Vec<u8>) {
-    let mut i = 0usize;
-    while i + 4 <= src.len() {
-        let c0 = u32::from(inv64[usize::from(src[i])]);
-        let c1 = u32::from(inv64[usize::from(src[i + 1])]);
-        let c2 = u32::from(inv64[usize::from(src[i + 2])]);
-        let c3 = u32::from(inv64[usize::from(src[i + 3])]);
-        let w = c0 | (c1 << 6) | (c2 << 12) | (c3 << 18);
-        out.push((w & 0xFF) as u8);
-        out.push(((w >> 8) & 0xFF) as u8);
-        out.push(((w >> 16) & 0xFF) as u8);
-        i += 4;
-    }
-    if i < src.len() {
-        let mut w = 0u32;
-        let mut bits = 0u32;
-        while i < src.len() {
-            w |= u32::from(inv64[usize::from(src[i])]) << bits;
-            bits += 6;
-            while bits >= 8 {
-                out.push((w & 0xFF) as u8);
-                w >>= 8;
-                bits -= 8;
-            }
-            i += 1;
-        }
-        if bits > 0 {
-            out.push((w & 0xFF) as u8);
-        }
-    }
-}
-
-/// Pure `fearless_simd` Nibble16 row decode (`vqtbl1q_u8` + `zip`, 1-shot short-row + 2x unrolled).
+/// Pure `fearless_simd` `Nibble16` row decode (`vqtbl1q_u8` + `zip`).
 /// Caller may pass padded `comp` (`&payload[ps..]`) and padded `dst` (`>= rlen + 32`).
 #[inline(always)]
 pub(crate) fn decode_nibble16_simd<S: Simd>(
     simd: S,
     comp: &[u8],
     rlen: usize,
-    nib_lut: u8x16<S>,
-    mask_lo: u8x16<S>,
-    alpha16: &[u8; 16],
+    regs: NibbleSimdRegs<S>,
+    alpha: &Alpha16,
     dst: &mut [u8],
 ) {
-    // 1-shot SIMD fast paths for short strings (e.g., 9B genome, 12-32B IDs/timestamps).
     if rlen <= 16 && comp.len() >= 16 && dst.len() >= 16 {
         let p = u8x16::from_slice(simd, &comp[0..16]);
-        let lo = nib_lut.swizzle_dyn(p & mask_lo);
-        let hi = nib_lut.swizzle_dyn(p >> 4);
+        let lo = regs.lut.swizzle_dyn(p & regs.mask_lo);
+        let hi = regs.lut.swizzle_dyn(p >> 4);
         lo.zip_low(hi).store_slice(&mut dst[0..16]);
         return;
     }
     if rlen <= 32 && comp.len() >= 16 && dst.len() >= 32 {
         let p = u8x16::from_slice(simd, &comp[0..16]);
-        let lo = nib_lut.swizzle_dyn(p & mask_lo);
-        let hi = nib_lut.swizzle_dyn(p >> 4);
+        let lo = regs.lut.swizzle_dyn(p & regs.mask_lo);
+        let hi = regs.lut.swizzle_dyn(p >> 4);
         lo.zip_low(hi).store_slice(&mut dst[0..16]);
         lo.zip_high(hi).store_slice(&mut dst[16..32]);
         return;
     }
     let mut bi = 0usize;
     let mut oi = 0usize;
-    while oi + 64 <= rlen && bi + 32 <= comp.len() && oi + 64 <= dst.len() {
-        let p0 = u8x16::from_slice(simd, &comp[bi..bi + 16]);
-        let p1 = u8x16::from_slice(simd, &comp[bi + 16..bi + 32]);
-        let lo0 = nib_lut.swizzle_dyn(p0 & mask_lo);
-        let hi0 = nib_lut.swizzle_dyn(p0 >> 4);
-        let lo1 = nib_lut.swizzle_dyn(p1 & mask_lo);
-        let hi1 = nib_lut.swizzle_dyn(p1 >> 4);
-        lo0.zip_low(hi0).store_slice(&mut dst[oi..oi + 16]);
-        lo0.zip_high(hi0).store_slice(&mut dst[oi + 16..oi + 32]);
-        lo1.zip_low(hi1).store_slice(&mut dst[oi + 32..oi + 48]);
-        lo1.zip_high(hi1).store_slice(&mut dst[oi + 48..oi + 64]);
-        bi += 32;
-        oi += 64;
-    }
     while oi + 32 <= rlen && bi + 16 <= comp.len() && oi + 32 <= dst.len() {
         let p = u8x16::from_slice(simd, &comp[bi..bi + 16]);
-        let lo = nib_lut.swizzle_dyn(p & mask_lo);
-        let hi = nib_lut.swizzle_dyn(p >> 4);
+        let lo = regs.lut.swizzle_dyn(p & regs.mask_lo);
+        let hi = regs.lut.swizzle_dyn(p >> 4);
         lo.zip_low(hi).store_slice(&mut dst[oi..oi + 16]);
         lo.zip_high(hi).store_slice(&mut dst[oi + 16..oi + 32]);
         bi += 16;
@@ -832,34 +992,32 @@ pub(crate) fn decode_nibble16_simd<S: Simd>(
     }
     if oi < rlen && rlen - oi <= 16 && bi + 16 <= comp.len() && oi + 16 <= dst.len() {
         let p = u8x16::from_slice(simd, &comp[bi..bi + 16]);
-        let lo = nib_lut.swizzle_dyn(p & mask_lo);
-        let hi = nib_lut.swizzle_dyn(p >> 4);
+        let lo = regs.lut.swizzle_dyn(p & regs.mask_lo);
+        let hi = regs.lut.swizzle_dyn(p >> 4);
         lo.zip_low(hi).store_slice(&mut dst[oi..oi + 16]);
         return;
     }
     while oi < rlen {
         let byte = comp[bi];
         bi += 1;
-        dst[oi] = alpha16[usize::from(byte & 0x0F)];
+        dst[oi] = alpha.alpha[usize::from(byte & 0x0F)];
         oi += 1;
         if oi < rlen {
-            dst[oi] = alpha16[usize::from(byte >> 4)];
+            dst[oi] = alpha.alpha[usize::from(byte >> 4)];
             oi += 1;
         }
     }
 }
 
-/// Pure `fearless_simd` `u32x4` Radix64 decode (`vqtbl4q_u8`, zero scalar bit-loops in hot path).
-#[allow(clippy::too_many_arguments)]
+/// Pure `fearless_simd` `Radix64` row decode (`u32x4` bit-scatter + `concat_swizzle_dyn`).
 #[inline(always)]
 pub(crate) fn decode_radix64_simd<S: Simd>(
     simd: S,
     comp_padded: &[u8],
     comp_len: usize,
     rlen: usize,
-    r64_lo: u8x32<S>,
-    r64_hi: u8x32<S>,
-    alpha64: &[u8; 64],
+    regs: Radix64SimdRegs<S>,
+    alpha: &Alpha64,
     dst: &mut [u8],
 ) {
     let shuf = u8x16::from_slice(
@@ -874,26 +1032,26 @@ pub(crate) fn decode_radix64_simd<S: Simd>(
     let mut bi = 0usize;
     let mut oi = 0usize;
     while oi < rlen && bi + 28 <= comp_padded.len() && oi + 32 <= dst.len() {
-        let v0 = u8x16::from_slice(simd, &comp_padded[bi..bi + 16]);
-        let v1 = u8x16::from_slice(simd, &comp_padded[bi + 12..bi + 28]);
-
-        let w0 = v0.swizzle_dyn_precise(shuf).bitcast::<u32x4<S>>();
-        let w1 = v1.swizzle_dyn_precise(shuf).bitcast::<u32x4<S>>();
-
+        let w0 = u8x16::from_slice(simd, &comp_padded[bi..bi + 16])
+            .swizzle_dyn_precise(shuf)
+            .bitcast::<u32x4<S>>();
+        let w1 = u8x16::from_slice(simd, &comp_padded[bi + 12..bi + 28])
+            .swizzle_dyn_precise(shuf)
+            .bitcast::<u32x4<S>>();
         let i0 = ((w0 & m0) | ((w0 << 2) & m1) | ((w0 << 4) & m2) | ((w0 << 6) & m3)).to_bytes();
         let i1 = ((w1 & m0) | ((w1 << 2) & m1) | ((w1 << 4) & m2) | ((w1 << 6) & m3)).to_bytes();
-
-        r64_lo
-            .concat_swizzle_dyn(r64_hi, i0.combine(i1))
+        regs.lo
+            .concat_swizzle_dyn(regs.hi, i0.combine(i1))
             .store_slice(&mut dst[oi..oi + 32]);
         bi += 24;
         oi += 32;
     }
     while oi < rlen && bi + 16 <= comp_padded.len() && oi + 16 <= dst.len() {
-        let v0 = u8x16::from_slice(simd, &comp_padded[bi..bi + 16]);
-        let w0 = v0.swizzle_dyn_precise(shuf).bitcast::<u32x4<S>>();
+        let w0 = u8x16::from_slice(simd, &comp_padded[bi..bi + 16])
+            .swizzle_dyn_precise(shuf)
+            .bitcast::<u32x4<S>>();
         let i0 = ((w0 & m0) | ((w0 << 2) & m1) | ((w0 << 4) & m2) | ((w0 << 6) & m3)).to_bytes();
-        let (out16, _) = r64_lo.concat_swizzle_dyn(r64_hi, i0.combine(i0)).split();
+        let (out16, _) = regs.lo.concat_swizzle_dyn(regs.hi, i0.combine(i0)).split();
         out16.store_slice(&mut dst[oi..oi + 16]);
         bi += 12;
         oi += 16;
@@ -906,15 +1064,14 @@ pub(crate) fn decode_radix64_simd<S: Simd>(
             nbits += 8;
             bi += 1;
         }
-        dst[oi] = alpha64[(bits & 0x3F) as usize];
+        dst[oi] = alpha.alpha[(bits & 0x3F) as usize];
         bits >>= 6;
-        nbits -= 6;
+        nbits = nbits.saturating_sub(6);
         oi += 1;
     }
 }
 
-/// Pure `fearless_simd` pre-filter + exact verifier for compressed-domain Nibble16 `contains`:
-/// tests 32 chars (16 packed bytes) in one combined `to_bitmask` for >99.6% instant reject.
+/// Pure `fearless_simd` pre-filter + exact verifier for compressed-domain `Nibble16` `contains`.
 #[inline(always)]
 #[must_use]
 pub(crate) fn nibble16_compressed_contains_simd<S: Simd>(
@@ -922,79 +1079,68 @@ pub(crate) fn nibble16_compressed_contains_simd<S: Simd>(
     comp: &[u8],
     decoded_len: usize,
     needle: &[u8],
-    inv16: &[u8; 256],
+    alpha: &Alpha16,
     pat: NibbleNeedleSimd<S>,
 ) -> bool {
-    // A 2-char needle at an odd nibble offset straddles two packed bytes, so no single-byte
-    // pattern can pre-filter it; only `len >= 3` guarantees a whole packed pair at either parity.
     if needle.len() < 3 || decoded_len < needle.len() {
-        return nibble16_compressed_contains(comp, decoded_len, needle, inv16);
+        return nibble16_compressed_contains(comp, decoded_len, needle, alpha);
     }
-    if comp.len() == 16 {
-        let v = u8x16::from_slice(simd, &comp[0..16]);
-        let mut m0 = v.simd_eq(pat.pat_even0);
-        if pat.has_odd {
-            m0 |= v.simd_eq(pat.pat_odd0);
-        }
-        if m0.to_bitmask() == 0 {
-            return false;
-        }
-        if pat.has_pair2 {
-            let m1 = v.simd_eq(pat.pat_even1) | v.simd_eq(pat.pat_odd1);
-            if m1.to_bitmask() == 0 {
-                return false;
-            }
-        }
-        return nibble16_compressed_contains(comp, decoded_len, needle, inv16);
-    }
-    if comp.len() == 32 {
+    if comp.len() == 16 || comp.len() == 32 {
         let v0 = u8x16::from_slice(simd, &comp[0..16]);
-        let v1 = u8x16::from_slice(simd, &comp[16..32]);
-        let mut m0 = v0.simd_eq(pat.pat_even0) | v1.simd_eq(pat.pat_even0);
+        let mut m0 = v0.simd_eq(pat.pat_even0);
         if pat.has_odd {
-            m0 = m0 | v0.simd_eq(pat.pat_odd0) | v1.simd_eq(pat.pat_odd0);
+            m0 |= v0.simd_eq(pat.pat_odd0);
         }
-        if m0.to_bitmask() == 0 {
-            return false;
-        }
-        if pat.has_pair2 {
-            let m1 = v0.simd_eq(pat.pat_even1)
-                | v1.simd_eq(pat.pat_even1)
-                | v0.simd_eq(pat.pat_odd1)
-                | v1.simd_eq(pat.pat_odd1);
-            if m1.to_bitmask() == 0 {
+        if comp.len() == 32 {
+            let v1 = u8x16::from_slice(simd, &comp[16..32]);
+            m0 |= v1.simd_eq(pat.pat_even0);
+            if pat.has_odd {
+                m0 |= v1.simd_eq(pat.pat_odd0);
+            }
+            if m0.to_bitmask() == 0 {
                 return false;
             }
+            if pat.has_pair2 {
+                let m1 = v0.simd_eq(pat.pat_even1)
+                    | v1.simd_eq(pat.pat_even1)
+                    | v0.simd_eq(pat.pat_odd1)
+                    | v1.simd_eq(pat.pat_odd1);
+                if m1.to_bitmask() == 0 {
+                    return false;
+                }
+            }
+        } else {
+            if m0.to_bitmask() == 0 {
+                return false;
+            }
+            if pat.has_pair2 {
+                let m1 = v0.simd_eq(pat.pat_even1) | v0.simd_eq(pat.pat_odd1);
+                if m1.to_bitmask() == 0 {
+                    return false;
+                }
+            }
         }
-        return nibble16_compressed_contains(comp, decoded_len, needle, inv16);
     }
-    nibble16_compressed_contains(comp, decoded_len, needle, inv16)
+    nibble16_compressed_contains(comp, decoded_len, needle, alpha)
 }
 
-/// Compressed-domain Nibble16 `contains`: encodes `needle` into the 4-bit nibble alphabet and
-/// searches the 2x smaller compressed bytes directly across both even and odd nibble alignments.
+/// Exact compressed-domain `Nibble16` substring scan across even and odd nibble alignments.
 #[inline]
 #[must_use]
 pub(crate) fn nibble16_compressed_contains(
     comp: &[u8],
     rlen: usize,
     needle: &[u8],
-    inv16: &[u8; 256],
+    alpha: &Alpha16,
 ) -> bool {
     if needle.is_empty() {
         return true;
     }
-    if needle.len() > rlen {
+    if needle.len() > rlen || !alpha.covers(needle) {
         return false;
     }
-    for &b in needle {
-        if inv16[usize::from(b)] == 255 {
-            return false;
-        }
-    }
-    let nlen = needle.len();
-    let max_pos = rlen - nlen;
-    let first_nib = inv16[usize::from(needle[0])];
+    let max_pos = rlen - needle.len();
+    let first_nib = alpha.inv[usize::from(needle[0])];
     for pos in 0..=max_pos {
         let byte = comp[pos >> 1];
         let nib = if (pos & 1) == 0 {
@@ -1008,7 +1154,7 @@ pub(crate) fn nibble16_compressed_contains(
                 let p = pos + k;
                 let nb = comp[p >> 1];
                 let nn = if (p & 1) == 0 { nb & 0x0F } else { nb >> 4 };
-                if nn != inv16[usize::from(nb_target)] {
+                if nn != alpha.inv[usize::from(nb_target)] {
                     ok = false;
                     break;
                 }
@@ -1028,60 +1174,59 @@ mod tests {
     use super::*;
 
     #[test]
-    fn nibble16_and_radix64_roundtrip_all_lengths() {
+    fn nibble16_roundtrip_all_lengths() {
         let hex: Vec<&[u8]> = vec![
             b"0123456789abcdef0123456789abcdef",
             b"fedcba9876543210fedcba9876543210",
             b"deadbeefcafebabe0123456789abcdef",
             b"00112233445566778899aabbccddeeff",
         ];
-        let model = RadixModel::discover(&hex);
-        assert!(model.has_alpha16);
+        let sample = RadixSample::from_rows(&hex);
+        let Some(Radix4Candidate::Nibble16 { alpha }) = Radix4Candidate::discover(&sample, &hex)
+        else {
+            panic!("hex rows should discover uniform Nibble16");
+        };
 
         let full =
             b"0123456789abcdefdeadbeefcafebabe0123456789abcdef00112233445566778899aabbccddeeff";
         for len in 1..=full.len() {
             let src = &full[..len];
             let mut packed = Vec::new();
-            pack_nibble16(src, &model.inv16, &mut packed);
+            alpha.encode(src, &mut packed);
+            assert!(alpha.is_canonical(&packed, len, alpha.digits()));
             packed.resize(packed.len() + 32, 0);
             let mut dst = vec![0u8; len + 64];
             dispatch!(Level::new(), simd => {
-                let regs = RadixSimdRegs::load(simd, &model);
-                decode_nibble16_simd(simd, &packed, len, regs.nib_lut, regs.mask_lo, &model.alpha16, &mut dst);
+                let regs = NibbleSimdRegs::load(simd, &alpha);
+                decode_nibble16_simd(simd, &packed, len, regs, &alpha, &mut dst);
             });
             assert_eq!(&dst[..len], src, "nibble16 mismatch at len={len}");
         }
+    }
 
-        let b64_rows: Vec<&[u8]> = vec![
+    #[test]
+    fn radix64_roundtrip_all_lengths() {
+        let b64: Vec<&[u8]> = vec![
             b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/",
-            b"0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
-            b"zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA9876543210/+",
-            b"aB3dE6gH9jK2mN5pQ8sT1vW4yZ7+0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+            b"9876543210zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA/+",
         ];
-        let model64 = RadixModel::discover(&b64_rows);
-        assert!(model64.has_alpha64);
-
-        let src64 = b64_rows[0];
-        for len in 1..=src64.len() {
-            let src = &src64[..len];
+        let sample = RadixSample::from_rows(&b64);
+        let Some(cand) = discover_radix64_sample(&sample) else {
+            panic!("base64 rows should discover uniform Radix64");
+        };
+        let full =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/0123456789abcdef";
+        for len in 1..=full.len() {
+            let src = &full[..len];
             let mut packed = Vec::new();
-            pack_radix64(src, &model64.inv64, &mut packed);
+            cand.alpha.encode(src, &mut packed);
             let comp_len = packed.len();
+            assert!(cand.alpha.is_canonical(&packed, len, cand.alpha.digits()));
             packed.resize(comp_len + 32, 0);
             let mut dst = vec![0u8; len + 64];
             dispatch!(Level::new(), simd => {
-                let regs = RadixSimdRegs::load(simd, &model64);
-                decode_radix64_simd(
-                    simd,
-                    &packed,
-                    comp_len,
-                    len,
-                    regs.r64_lo,
-                    regs.r64_hi,
-                    &model64.alpha64,
-                    &mut dst,
-                );
+                let regs = Radix64SimdRegs::load(simd, &cand.alpha);
+                decode_radix64_simd(simd, &packed, comp_len, len, regs, &cand.alpha, &mut dst);
             });
             assert_eq!(&dst[..len], src, "radix64 mismatch at len={len}");
         }
@@ -1089,13 +1234,45 @@ mod tests {
 
     #[test]
     fn skeleton_wire_rejects_invalid_mask() {
-        // total_len = 8, but const_mask sets bit 10 (>= total_len).
         let mut wire = vec![8u8];
         wire.extend_from_slice(&(1u64 << 10).to_le_bytes());
         wire.push(b'-');
         let mut r = WireReader::new(&wire);
         assert!(matches!(
             SkeletonTemplate::read_wire(&mut r),
+            Err(CodecError::CorruptBlock { .. })
+        ));
+    }
+
+    #[test]
+    fn radix_exceptions_wire_roundtrip_and_rejects_unsorted() {
+        let ex = RadixExceptions {
+            row_ids: vec![2, 17, 40],
+            offsets: vec![0, 3, 3, 7],
+            data: b"N/Anull".to_vec(),
+        };
+        let mut wire = Vec::new();
+        ex.write_wire(&mut wire);
+        assert_eq!(wire.len(), ex.wire_bytes());
+        let mut r = WireReader::new(&wire);
+        let rt = RadixExceptions::read_wire(&mut r, 64).expect("valid exceptions");
+        r.finish().expect("no trailing bytes");
+        assert_eq!(rt.get(2), Some(&b"N/A"[..]));
+        assert_eq!(rt.get(17), Some(&b""[..]));
+        assert_eq!(rt.get(40), Some(&b"null"[..]));
+        assert_eq!(rt.get(3), None);
+
+        // Unsorted row_ids must be rejected.
+        let bad = RadixExceptions {
+            row_ids: vec![10, 5],
+            offsets: vec![0, 1, 2],
+            data: b"ab".to_vec(),
+        };
+        let mut bad_wire = Vec::new();
+        bad.write_wire(&mut bad_wire);
+        let mut br = WireReader::new(&bad_wire);
+        assert!(matches!(
+            RadixExceptions::read_wire(&mut br, 64),
             Err(CodecError::CorruptBlock { .. })
         ));
     }

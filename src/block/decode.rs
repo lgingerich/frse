@@ -4,10 +4,13 @@ use std::ops::Range;
 
 use fearless_simd::{Level, Simd, dispatch, prelude::*, u8x16, u8x32};
 
-use super::{AnchorMode, ResidualMode, VectraBlock};
-use crate::mini_block::{MiniBlockIds, PACKED_GROUP};
-use crate::radix::{RadixSimdRegs, SkeletonSimdRegs, decode_nibble16_simd, decode_radix64_simd};
-use crate::sym::SymWidth;
+use super::{AnchorTable, BlockData, FrseBlock, PrefixFrame, ResidualData};
+use crate::mini_block::{GroupKind, MiniBlockIds};
+use crate::radix::{
+    NibbleSimdRegs, Radix64SimdRegs, RadixExceptions, SkeletonSimdRegs, decode_nibble16_simd,
+    decode_radix64_simd,
+};
+use crate::sym::{SymDict, SymWidth, unpack_u12_pair, unpack_u12_single};
 
 /// One disjoint output quarter used by 4-quarter ILP decoders.
 struct Quarter<'a> {
@@ -16,14 +19,24 @@ struct Quarter<'a> {
     buf: &'a mut [u8],
 }
 
+/// One disjoint group quarter used by the 4-quarter `WholeDict` decoder.
+struct WholeQuarter<'a> {
+    groups: Range<usize>,
+    base: usize,
+    buf: &'a mut [u8],
+    r_dst: &'a mut [u32],
+    pos: usize,
+    ri: usize,
+}
+
 #[inline(always)]
-fn split_quarters(
-    out: &mut [u8],
+fn split_quarters<T>(
+    slice: &mut [T],
     o1: usize,
     o2: usize,
     o3: usize,
-) -> (&mut [u8], &mut [u8], &mut [u8], &mut [u8]) {
-    let (left, right) = out.split_at_mut(o2);
+) -> (&mut [T], &mut [T], &mut [T], &mut [T]) {
+    let (left, right) = slice.split_at_mut(o2);
     let (q0, q1) = left.split_at_mut(o1);
     let (q2, q3) = right.split_at_mut(o3 - o2);
     (q0, q1, q2, q3)
@@ -38,9 +51,11 @@ fn make_quarters<'a>(
     k2: usize,
     k3: usize,
 ) -> [Quarter<'a>; 4] {
-    let o1 = row_out_offsets[k1] as usize;
-    let o2 = row_out_offsets[k2] as usize;
-    let o3 = row_out_offsets[k3] as usize;
+    let (o1, o2, o3) = (
+        row_out_offsets[k1] as usize,
+        row_out_offsets[k2] as usize,
+        row_out_offsets[k3] as usize,
+    );
     let (q0, q1, q2, q3) = split_quarters(out, o1, o2, o3);
     [
         Quarter {
@@ -66,9 +81,54 @@ fn make_quarters<'a>(
     ]
 }
 
-// ================================================================================================
-// Inline tail helpers shared by 4-quarter lockstep Sym decoders
-// ================================================================================================
+/// Interleave per-row decoding across four disjoint output quarters for 4-way memory-level ILP.
+#[inline(always)]
+fn run_4quarter_rows(
+    [q0, q1, q2, q3]: [Quarter<'_>; 4],
+    mut decode_row: impl FnMut(usize, usize, &mut [u8]),
+) {
+    let (mut i0, mut i1, mut i2, mut i3) = (
+        q0.range.start,
+        q1.range.start,
+        q2.range.start,
+        q3.range.start,
+    );
+    while i0 < q0.range.end && i1 < q1.range.end && i2 < q2.range.end && i3 < q3.range.end {
+        decode_row(i0, q0.base, q0.buf);
+        decode_row(i1, q1.base, q1.buf);
+        decode_row(i2, q2.base, q2.buf);
+        decode_row(i3, q3.base, q3.buf);
+        i0 += 1;
+        i1 += 1;
+        i2 += 1;
+        i3 += 1;
+    }
+    for (range, base, buf) in [
+        (i0..q0.range.end, q0.base, q0.buf),
+        (i1..q1.range.end, q1.base, q1.buf),
+        (i2..q2.range.end, q2.base, q2.buf),
+        (i3..q3.range.end, q3.base, q3.buf),
+    ] {
+        for r in range {
+            decode_row(r, base, buf);
+        }
+    }
+}
+
+/// Patch PFOR sparse radix exceptions after the uniform SIMD pass completes.
+#[inline]
+fn patch_direct_exceptions(
+    exceptions: Option<&RadixExceptions>,
+    row_out_offsets: &[u32],
+    out: &mut [u8],
+) {
+    if let Some(ex) = exceptions {
+        for (r, raw) in ex.iter() {
+            let s = row_out_offsets[r] as usize;
+            out[s..s + raw.len()].copy_from_slice(raw);
+        }
+    }
+}
 
 #[inline(always)]
 fn finish_u8_16<S: Simd>(
@@ -87,37 +147,6 @@ fn finish_u8_16<S: Simd>(
 }
 
 #[inline(always)]
-fn finish_u8_32<S: Simd>(
-    simd: S,
-    comp: &[u8],
-    tbl: &[[u8; 32]; 256],
-    lens: &[u8; 256],
-    dst: &mut [u8],
-) {
-    let mut p = 0usize;
-    for &b in comp {
-        let x = usize::from(b);
-        u8x32::from_slice(simd, &tbl[x]).store_slice(&mut dst[p..p + 32]);
-        p += usize::from(lens[x]);
-    }
-}
-
-#[inline(always)]
-fn unpack_u12_pair(pay: &[u8], c: usize, cap_mask: usize) -> (usize, usize) {
-    let b0 = usize::from(pay[c]);
-    let b1 = usize::from(pay[c + 1]);
-    let b2 = usize::from(pay[c + 2]);
-    let a = (b0 | ((b1 & 0x0F) << 8)) & cap_mask;
-    let b = ((b1 >> 4) | (b2 << 4)) & cap_mask;
-    (a, b)
-}
-
-#[inline(always)]
-fn unpack_u12_single(pay: &[u8], c: usize, cap_mask: usize) -> usize {
-    (usize::from(pay[c]) | ((usize::from(pay[c + 1]) & 0x0F) << 8)) & cap_mask
-}
-
-#[inline(always)]
 fn finish_u12_16<S: Simd>(
     simd: S,
     comp: &[u8],
@@ -126,1235 +155,89 @@ fn finish_u12_16<S: Simd>(
     lens: &[u8],
     dst: &mut [u8],
 ) {
-    let mut c = 0usize;
     let mut p = 0usize;
-    while c + 3 <= comp.len() {
-        let (a, b) = unpack_u12_pair(comp, c, cap_mask);
+    let (triples, rem) = comp.as_chunks::<3>();
+    for ch in triples {
+        let (a, b) = unpack_u12_pair(*ch, cap_mask);
         u8x16::from_slice(simd, &tbl[a]).store_slice(&mut dst[p..p + 16]);
         p += usize::from(lens[a]);
         u8x16::from_slice(simd, &tbl[b]).store_slice(&mut dst[p..p + 16]);
         p += usize::from(lens[b]);
-        c += 3;
     }
-    if c + 2 <= comp.len() {
-        let a = unpack_u12_single(comp, c, cap_mask);
+    if rem.len() >= 2 {
+        let a = unpack_u12_single(rem[0], rem[1], cap_mask);
         u8x16::from_slice(simd, &tbl[a]).store_slice(&mut dst[p..p + 16]);
     }
 }
 
-#[inline(always)]
-fn finish_u12_32<S: Simd>(
-    simd: S,
-    comp: &[u8],
-    cap_mask: usize,
-    tbl: &[[u8; 32]],
-    lens: &[u8],
-    dst: &mut [u8],
-) {
-    let mut c = 0usize;
-    let mut p = 0usize;
-    while c + 3 <= comp.len() {
-        let (a, b) = unpack_u12_pair(comp, c, cap_mask);
-        u8x32::from_slice(simd, &tbl[a]).store_slice(&mut dst[p..p + 32]);
-        p += usize::from(lens[a]);
-        u8x32::from_slice(simd, &tbl[b]).store_slice(&mut dst[p..p + 32]);
-        p += usize::from(lens[b]);
-        c += 3;
-    }
-    if c + 2 <= comp.len() {
-        let a = unpack_u12_single(comp, c, cap_mask);
-        u8x32::from_slice(simd, &tbl[a]).store_slice(&mut dst[p..p + 32]);
-    }
-}
-
-#[inline(always)]
-fn finish_u16_16<S: Simd>(
-    simd: S,
-    comp: &[u8],
-    cap_mask: usize,
-    tbl: &[[u8; 16]],
-    lens: &[u8],
-    dst: &mut [u8],
-) {
-    let mut p = 0usize;
-    for pair in comp.as_chunks::<2>().0 {
-        let x = (u16::from_le_bytes(*pair) as usize) & cap_mask;
-        u8x16::from_slice(simd, &tbl[x]).store_slice(&mut dst[p..p + 16]);
-        p += usize::from(lens[x]);
-    }
-}
-
-#[inline(always)]
-fn finish_u16_32<S: Simd>(
-    simd: S,
-    comp: &[u8],
-    cap_mask: usize,
-    tbl: &[[u8; 32]],
-    lens: &[u8],
-    dst: &mut [u8],
-) {
-    let mut p = 0usize;
-    for pair in comp.as_chunks::<2>().0 {
-        let x = (u16::from_le_bytes(*pair) as usize) & cap_mask;
-        u8x32::from_slice(simd, &tbl[x]).store_slice(&mut dst[p..p + 32]);
-        p += usize::from(lens[x]);
-    }
-}
-
-impl VectraBlock {
+impl FrseBlock {
     // ============================================================================================
     // SEQUENTIAL DECODE (4-QUARTER ILP + PURE `fearless_simd` FAST PATHS)
     // ============================================================================================
 
     /// Decode the entire block sequentially into reusable `out` and `row_offsets`.
     pub fn decode_all(&self, out: &mut Vec<u8>, row_offsets: &mut Vec<u32>) {
-        row_offsets.clear();
-        row_offsets.extend_from_slice(&self.row_out_offsets);
         if self.num_rows == 0 {
             out.clear();
+            row_offsets.clear();
+            row_offsets.push(0);
             return;
         }
         let needed = self.total_raw_bytes + 64;
         if out.len() < needed {
             out.resize(needed, 0);
         }
-        dispatch!(Level::new(), simd => self.decode_all_simd(simd, out));
+
+        match &self.data {
+            BlockData::WholeDict {
+                anchors,
+                ids,
+                group_out_offsets,
+            } => {
+                row_offsets.resize(self.num_rows + 1, 0);
+                row_offsets[self.num_rows] = self.total_raw_bytes as u32;
+                dispatch!(Level::new(), simd => {
+                    decode_whole_dict_simd(
+                        simd,
+                        anchors,
+                        ids,
+                        group_out_offsets,
+                        self.num_rows,
+                        self.ablations.enable_ilp4,
+                        out,
+                        &mut row_offsets[..self.num_rows],
+                    );
+                });
+            }
+            BlockData::Framed {
+                prefix,
+                row_lens,
+                row_out_offsets,
+                residuals,
+            } => {
+                row_offsets.clear();
+                row_offsets.extend_from_slice(row_out_offsets);
+                dispatch!(Level::new(), simd => {
+                    decode_framed_simd(
+                        simd,
+                        prefix.as_ref(),
+                        row_lens,
+                        row_out_offsets,
+                        residuals,
+                        self.num_rows,
+                        self.total_raw_bytes,
+                        self.ablations.enable_ilp4,
+                        out,
+                    );
+                });
+            }
+        }
         out.truncate(self.total_raw_bytes);
-    }
-
-    #[inline(always)]
-    fn decode_all_simd<S: Simd>(&self, simd: S, out: &mut [u8]) {
-        // FAST PATH 1: WholeDict -> 4-quarter disjoint-slice SIMD + constant-run doubling.
-        if self.anchor_mode == AnchorMode::WholeDict {
-            self.decode_whole_dict_simd(simd, out);
-            return;
-        }
-
-        // FAST PATH 2a: Direct Sym12 (`BitPacked { bit_width: 12 }`) -> 4-quarter row-interleaved SIMD.
-        if self.anchor_mode == AnchorMode::Direct
-            && self.all_sym_or_empty()
-            && self.ablations.enable_ilp4
-            && self.num_rows >= 16
-            && self.sym_dict.width == (SymWidth::BitPacked { bit_width: 12 })
-        {
-            let qs = make_quarters(
-                out,
-                &self.row_out_offsets,
-                self.num_rows,
-                self.num_rows / 4,
-                self.num_rows / 2,
-                (self.num_rows * 3) / 4,
-            );
-            self.decode_direct_u12_4quarter(simd, qs);
-            return;
-        }
-
-        // FAST PATH 2b: Direct Sym8 / Sym16Wide -> 4-quarter continuous fixed-stride ILP.
-        if self.anchor_mode == AnchorMode::Direct
-            && self.all_sym_or_empty()
-            && self.ablations.enable_ilp4
-            && self.num_rows >= 16
-            && matches!(self.sym_dict.width, SymWidth::U8 | SymWidth::U16)
-        {
-            let k1 = self.num_rows / 4;
-            let k2 = self.num_rows / 2;
-            let k3 = (self.num_rows * 3) / 4;
-            let o1 = self.row_out_offsets[k1] as usize;
-            let o2 = self.row_out_offsets[k2] as usize;
-            let o3 = self.row_out_offsets[k3] as usize;
-
-            let c0 = &self.payload[0..self.row_payload_offsets[k1] as usize];
-            let c1 = &self.payload
-                [self.row_payload_offsets[k1] as usize..self.row_payload_offsets[k2] as usize];
-            let c2 = &self.payload
-                [self.row_payload_offsets[k2] as usize..self.row_payload_offsets[k3] as usize];
-            let c3 = &self.payload[self.row_payload_offsets[k3] as usize
-                ..self.row_payload_offsets[self.num_rows] as usize];
-
-            let (q0, q1, q2, q3) = split_quarters(out, o1, o2, o3);
-            match self.sym_dict.width {
-                SymWidth::U8 => self
-                    .sym_dict
-                    .decode_4quarter_u8(simd, c0, q0, c1, q1, c2, q2, c3, q3),
-                SymWidth::U16 => self
-                    .sym_dict
-                    .decode_4quarter_u16(simd, c0, q0, c1, q1, c2, q2, c3, q3),
-                SymWidth::BitPacked { .. } => {}
-            }
-            return;
-        }
-
-        // FAST PATH 3: Prefix (`Stride8Prefix` / `MinedPrefix`) + `Sym` -> 4-way token-interleaved ILP.
-        if self.ablations.enable_ilp4
-            && self.num_rows >= 32
-            && matches!(
-                self.anchor_mode,
-                AnchorMode::Stride8Prefix | AnchorMode::MinedPrefix
-            )
-            && self.all_sym_or_empty()
-            && matches!(
-                self.sym_dict.width,
-                SymWidth::U8 | SymWidth::U16 | SymWidth::BitPacked { bit_width: 12 }
-            )
-        {
-            let k1 = (self.num_rows / 4) & !7;
-            let k2 = (self.num_rows / 2) & !7;
-            let k3 = ((self.num_rows * 3) / 4) & !7;
-            if k1 > 0 && k2 > k1 && k3 > k2 && k3 < self.num_rows {
-                let qs = make_quarters(out, &self.row_out_offsets, self.num_rows, k1, k2, k3);
-                self.decode_prefix_sym_4quarter(simd, qs);
-                return;
-            }
-        }
-
-        let regs = RadixSimdRegs::load(simd, &self.radix);
-
-        // FAST PATH 4: Direct Pure-Radix/Raw (`sym_dict.n_syms == 0`) -> 4-quarter preloaded SIMD.
-        if self.anchor_mode == AnchorMode::Direct
-            && self.sym_dict.n_syms == 0
-            && self.ablations.enable_ilp4
-            && self.num_rows >= 32
-        {
-            let qs = make_quarters(
-                out,
-                &self.row_out_offsets,
-                self.num_rows,
-                self.num_rows / 4,
-                self.num_rows / 2,
-                (self.num_rows * 3) / 4,
-            );
-            self.decode_direct_radix_4quarter(simd, qs, regs);
-            return;
-        }
-
-        // FAST PATH 5: 4-quarter disjoint-slice mixed decoder (heterogeneous blocks).
-        if self.ablations.enable_ilp4 && self.num_rows >= 32 {
-            let k1 = (self.num_rows / 4) & !7;
-            let k2 = (self.num_rows / 2) & !7;
-            let k3 = ((self.num_rows * 3) / 4) & !7;
-            if k1 > 0 && k2 > k1 && k3 > k2 && k3 < self.num_rows {
-                let [q0, q1, q2, q3] =
-                    make_quarters(out, &self.row_out_offsets, self.num_rows, k1, k2, k3);
-                let (mut i0, mut i1, mut i2, mut i3) = (
-                    q0.range.start,
-                    q1.range.start,
-                    q2.range.start,
-                    q3.range.start,
-                );
-                while i0 < q0.range.end
-                    && i1 < q1.range.end
-                    && i2 < q2.range.end
-                    && i3 < q3.range.end
-                {
-                    self.decode_mixed_row_in_q(simd, i0, q0.base, q0.buf, regs);
-                    self.decode_mixed_row_in_q(simd, i1, q1.base, q1.buf, regs);
-                    self.decode_mixed_row_in_q(simd, i2, q2.base, q2.buf, regs);
-                    self.decode_mixed_row_in_q(simd, i3, q3.base, q3.buf, regs);
-                    i0 += 1;
-                    i1 += 1;
-                    i2 += 1;
-                    i3 += 1;
-                }
-                for i in i0..q0.range.end {
-                    self.decode_mixed_row_in_q(simd, i, q0.base, q0.buf, regs);
-                }
-                for i in i1..q1.range.end {
-                    self.decode_mixed_row_in_q(simd, i, q1.base, q1.buf, regs);
-                }
-                for i in i2..q2.range.end {
-                    self.decode_mixed_row_in_q(simd, i, q2.base, q2.buf, regs);
-                }
-                for i in i3..q3.range.end {
-                    self.decode_mixed_row_in_q(simd, i, q3.base, q3.buf, regs);
-                }
-                return;
-            }
-        }
-
-        // General SIMD row loop.
-        for r in 0..self.num_rows {
-            let start = self.row_out_offsets[r] as usize;
-            let end = self.row_out_offsets[r + 1] as usize;
-            let safe_end = (end + 32).min(out.len());
-            self.decode_row_into(simd, r, &mut out[start..safe_end], end - start, regs);
-        }
-    }
-
-    #[inline(always)]
-    fn decode_mixed_row_in_q<S: Simd>(
-        &self,
-        simd: S,
-        row_id: usize,
-        q_base: usize,
-        q_buf: &mut [u8],
-        regs: RadixSimdRegs<S>,
-    ) {
-        let s = self.row_out_offsets[row_id] as usize - q_base;
-        let len = self.row_lens[row_id] as usize;
-        let e = (s + len + 32).min(q_buf.len());
-        self.decode_row_into(simd, row_id, &mut q_buf[s..e], len, regs);
-    }
-
-    #[inline(always)]
-    fn copy_anchor_simd64<S: Simd>(
-        &self,
-        simd: S,
-        anchor_id: usize,
-        dst: &mut [u8],
-        pos: usize,
-    ) -> usize {
-        let s = self.anchor_offsets[anchor_id] as usize;
-        let len = self.anchor_offsets[anchor_id + 1] as usize - s;
-        if len <= 64 {
-            u8x32::from_slice(simd, &self.anchor_data[s..s + 32])
-                .store_slice(&mut dst[pos..pos + 32]);
-            if len > 32 {
-                u8x32::from_slice(simd, &self.anchor_data[s + 32..s + 64])
-                    .store_slice(&mut dst[pos + 32..pos + 64]);
-            }
-        } else {
-            dst[pos..pos + len].copy_from_slice(&self.anchor_data[s..s + len]);
-        }
-        pos + len
-    }
-
-    /// 4-quarter disjoint-slice `WholeDict` SIMD decoder (zero store-forwarding stalls).
-    #[inline(always)]
-    fn decode_whole_dict_simd<S: Simd>(&self, simd: S, out: &mut [u8]) {
-        let Some(mini) = &self.whole_ids else {
-            return;
-        };
-        let n_groups = mini.group_count();
-        let max_anc_len = self
-            .anchor_offsets
-            .windows(2)
-            .map(|w| (w[1] - w[0]) as usize)
-            .max()
-            .unwrap_or(0);
-
-        if self.ablations.enable_ilp4 && n_groups >= 8 {
-            let g1 = n_groups / 4;
-            let g2 = n_groups / 2;
-            let g3 = (n_groups * 3) / 4;
-            let o1 = self.row_out_offsets[(g1 * 64).min(self.num_rows)] as usize;
-            let o2 = self.row_out_offsets[(g2 * 64).min(self.num_rows)] as usize;
-            let o3 = self.row_out_offsets[(g3 * 64).min(self.num_rows)] as usize;
-            let (q0, q1, q2, q3) = split_quarters(out, o1, o2, o3);
-
-            let (mut i0, mut i1, mut i2, mut i3) = (0usize, g1, g2, g3);
-            let (mut p0, mut p1, mut p2, mut p3) = (0usize, 0usize, 0usize, 0usize);
-            let mut ids0 = [0u32; 64];
-            let mut ids1 = [0u32; 64];
-            let mut ids2 = [0u32; 64];
-            let mut ids3 = [0u32; 64];
-            let consts = mini.group_consts();
-
-            while i0 < g1 && i1 < g2 && i2 < g3 && i3 + 1 < n_groups {
-                if consts[i0] == PACKED_GROUP
-                    && consts[i1] == PACKED_GROUP
-                    && consts[i2] == PACKED_GROUP
-                    && consts[i3] == PACKED_GROUP
-                {
-                    mini.unpack_group(i0, 64, &mut ids0);
-                    mini.unpack_group(i1, 64, &mut ids1);
-                    mini.unpack_group(i2, 64, &mut ids2);
-                    mini.unpack_group(i3, 64, &mut ids3);
-                    let lim0 = q0.len().saturating_sub(64);
-                    let lim1 = q1.len().saturating_sub(64);
-                    let lim2 = q2.len().saturating_sub(64);
-                    let lim3 = q3.len().saturating_sub(64);
-                    let has_pad =
-                        q0.len() >= 64 && q1.len() >= 64 && q2.len() >= 64 && q3.len() >= 64;
-                    for k in 0..64 {
-                        if has_pad && p0 <= lim0 && p1 <= lim1 && p2 <= lim2 && p3 <= lim3 {
-                            p0 = self.copy_anchor_simd64(simd, ids0[k] as usize, q0, p0);
-                            p1 = self.copy_anchor_simd64(simd, ids1[k] as usize, q1, p1);
-                            p2 = self.copy_anchor_simd64(simd, ids2[k] as usize, q2, p2);
-                            p3 = self.copy_anchor_simd64(simd, ids3[k] as usize, q3, p3);
-                        } else {
-                            p0 = self.copy_anchor_exact(ids0[k] as usize, q0, p0);
-                            p1 = self.copy_anchor_exact(ids1[k] as usize, q1, p1);
-                            p2 = self.copy_anchor_exact(ids2[k] as usize, q2, p2);
-                            p3 = self.copy_anchor_exact(ids3[k] as usize, q3, p3);
-                        }
-                    }
-                } else {
-                    p0 = self.decode_whole_group(simd, mini, i0, max_anc_len, q0, p0, &mut ids0);
-                    p1 = self.decode_whole_group(simd, mini, i1, max_anc_len, q1, p1, &mut ids1);
-                    p2 = self.decode_whole_group(simd, mini, i2, max_anc_len, q2, p2, &mut ids2);
-                    p3 = self.decode_whole_group(simd, mini, i3, max_anc_len, q3, p3, &mut ids3);
-                }
-                i0 += 1;
-                i1 += 1;
-                i2 += 1;
-                i3 += 1;
-            }
-            for i in i0..g1 {
-                p0 = self.decode_whole_group(simd, mini, i, max_anc_len, q0, p0, &mut ids0);
-            }
-            for i in i1..g2 {
-                p1 = self.decode_whole_group(simd, mini, i, max_anc_len, q1, p1, &mut ids1);
-            }
-            for i in i2..g3 {
-                p2 = self.decode_whole_group(simd, mini, i, max_anc_len, q2, p2, &mut ids2);
-            }
-            for i in i3..n_groups {
-                p3 = self.decode_whole_group(simd, mini, i, max_anc_len, q3, p3, &mut ids3);
-            }
-            return;
-        }
-
-        let mut pos = 0usize;
-        let mut grp_ids = [0u32; 64];
-        for g in 0..n_groups {
-            pos = self.decode_whole_group(simd, mini, g, max_anc_len, out, pos, &mut grp_ids);
-        }
-    }
-
-    #[inline(always)]
-    fn copy_anchor_exact(&self, idx: usize, dst: &mut [u8], pos: usize) -> usize {
-        let s = self.anchor_offsets[idx] as usize;
-        let e = self.anchor_offsets[idx + 1] as usize;
-        let len = e - s;
-        dst[pos..pos + len].copy_from_slice(&self.anchor_data[s..e]);
-        pos + len
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    #[inline(always)]
-    fn decode_whole_group<S: Simd>(
-        &self,
-        simd: S,
-        mini: &MiniBlockIds,
-        g: usize,
-        max_anc_len: usize,
-        dst: &mut [u8],
-        mut pos: usize,
-        grp_ids: &mut [u32; 64],
-    ) -> usize {
-        let count = (self.num_rows - g * 64).min(64);
-        let c = mini.group_consts()[g];
-        if c != PACKED_GROUP {
-            let idx = c as usize;
-            let s = self.anchor_offsets[idx] as usize;
-            let e = self.anchor_offsets[idx + 1] as usize;
-            let len = e - s;
-            if len > 0 && count > 0 {
-                dst[pos..pos + len].copy_from_slice(&self.anchor_data[s..e]);
-                let total = len * count;
-                let mut filled = len;
-                while filled < total {
-                    let step = filled.min(total - filled);
-                    dst.copy_within(pos..pos + step, pos + filled);
-                    filled += step;
-                }
-                pos += total;
-            }
-            return pos;
-        }
-        mini.unpack_group(g, count, grp_ids);
-        let lim = dst.len().saturating_sub(64);
-        if max_anc_len <= 64 && dst.len() >= 64 {
-            for &id in grp_ids.iter().take(count) {
-                let idx = id as usize;
-                if pos <= lim {
-                    pos = self.copy_anchor_simd64(simd, idx, dst, pos);
-                } else {
-                    pos = self.copy_anchor_exact(idx, dst, pos);
-                }
-            }
-        } else {
-            for &id in grp_ids.iter().take(count) {
-                pos = self.copy_anchor_exact(id as usize, dst, pos);
-            }
-        }
-        pos
-    }
-
-    /// 4-quarter row-interleaved SIMD decoder for Direct `Sym12` (`BitPacked { bit_width: 12 }`).
-    #[inline(always)]
-    fn decode_direct_u12_4quarter<S: Simd>(&self, simd: S, [q0, q1, q2, q3]: [Quarter<'_>; 4]) {
-        let stride16 = self.sym_dict.is_stride16();
-        let cap_mask = self.sym_dict.cap_mask;
-        let lens = &self.sym_dict.lens_pad;
-        let pay = &self.payload;
-
-        let (mut i0, mut i1, mut i2, mut i3) = (
-            q0.range.start,
-            q1.range.start,
-            q2.range.start,
-            q3.range.start,
-        );
-        let lim0 = q0.buf.len().saturating_sub(64);
-        let lim1 = q1.buf.len().saturating_sub(64);
-        let lim2 = q2.buf.len().saturating_sub(64);
-        let lim3 = q3.buf.len().saturating_sub(64);
-        let safe_q =
-            q0.buf.len() >= 64 && q1.buf.len() >= 64 && q2.buf.len() >= 64 && q3.buf.len() >= 64;
-
-        if safe_q {
-            while i0 < q0.range.end && i1 < q1.range.end && i2 < q2.range.end && i3 < q3.range.end {
-                let mut p0 = self.row_out_offsets[i0] as usize - q0.base;
-                let mut p1 = self.row_out_offsets[i1] as usize - q1.base;
-                let mut p2 = self.row_out_offsets[i2] as usize - q2.base;
-                let mut p3 = self.row_out_offsets[i3] as usize - q3.base;
-                let e_out0 = self.row_out_offsets[i0 + 1] as usize - q0.base;
-                let e_out1 = self.row_out_offsets[i1 + 1] as usize - q1.base;
-                let e_out2 = self.row_out_offsets[i2 + 1] as usize - q2.base;
-                let e_out3 = self.row_out_offsets[i3 + 1] as usize - q3.base;
-                if e_out0 > lim0 || e_out1 > lim1 || e_out2 > lim2 || e_out3 > lim3 {
-                    break;
-                }
-                let mut c0 = self.row_payload_offsets[i0] as usize;
-                let ce0 = self.row_payload_offsets[i0 + 1] as usize;
-                let mut c1 = self.row_payload_offsets[i1] as usize;
-                let ce1 = self.row_payload_offsets[i1 + 1] as usize;
-                let mut c2 = self.row_payload_offsets[i2] as usize;
-                let ce2 = self.row_payload_offsets[i2 + 1] as usize;
-                let mut c3 = self.row_payload_offsets[i3] as usize;
-                let ce3 = self.row_payload_offsets[i3 + 1] as usize;
-
-                if stride16 {
-                    let tbl = &self.sym_dict.table16;
-                    while c0 + 3 <= ce0 && c1 + 3 <= ce1 && c2 + 3 <= ce2 && c3 + 3 <= ce3 {
-                        let (a0, b0c) = unpack_u12_pair(pay, c0, cap_mask);
-                        let (a1, b1c) = unpack_u12_pair(pay, c1, cap_mask);
-                        let (a2, b2c) = unpack_u12_pair(pay, c2, cap_mask);
-                        let (a3, b3c) = unpack_u12_pair(pay, c3, cap_mask);
-
-                        u8x16::from_slice(simd, &tbl[a0]).store_slice(&mut q0.buf[p0..p0 + 16]);
-                        u8x16::from_slice(simd, &tbl[a1]).store_slice(&mut q1.buf[p1..p1 + 16]);
-                        u8x16::from_slice(simd, &tbl[a2]).store_slice(&mut q2.buf[p2..p2 + 16]);
-                        u8x16::from_slice(simd, &tbl[a3]).store_slice(&mut q3.buf[p3..p3 + 16]);
-                        p0 += usize::from(lens[a0]);
-                        p1 += usize::from(lens[a1]);
-                        p2 += usize::from(lens[a2]);
-                        p3 += usize::from(lens[a3]);
-
-                        u8x16::from_slice(simd, &tbl[b0c]).store_slice(&mut q0.buf[p0..p0 + 16]);
-                        u8x16::from_slice(simd, &tbl[b1c]).store_slice(&mut q1.buf[p1..p1 + 16]);
-                        u8x16::from_slice(simd, &tbl[b2c]).store_slice(&mut q2.buf[p2..p2 + 16]);
-                        u8x16::from_slice(simd, &tbl[b3c]).store_slice(&mut q3.buf[p3..p3 + 16]);
-                        p0 += usize::from(lens[b0c]);
-                        p1 += usize::from(lens[b1c]);
-                        p2 += usize::from(lens[b2c]);
-                        p3 += usize::from(lens[b3c]);
-
-                        c0 += 3;
-                        c1 += 3;
-                        c2 += 3;
-                        c3 += 3;
-                    }
-                    finish_u12_16(simd, &pay[c0..ce0], cap_mask, tbl, lens, &mut q0.buf[p0..]);
-                    finish_u12_16(simd, &pay[c1..ce1], cap_mask, tbl, lens, &mut q1.buf[p1..]);
-                    finish_u12_16(simd, &pay[c2..ce2], cap_mask, tbl, lens, &mut q2.buf[p2..]);
-                    finish_u12_16(simd, &pay[c3..ce3], cap_mask, tbl, lens, &mut q3.buf[p3..]);
-                } else {
-                    let tbl = &self.sym_dict.table32;
-                    while c0 + 3 <= ce0 && c1 + 3 <= ce1 && c2 + 3 <= ce2 && c3 + 3 <= ce3 {
-                        let (a0, b0c) = unpack_u12_pair(pay, c0, cap_mask);
-                        let (a1, b1c) = unpack_u12_pair(pay, c1, cap_mask);
-                        let (a2, b2c) = unpack_u12_pair(pay, c2, cap_mask);
-                        let (a3, b3c) = unpack_u12_pair(pay, c3, cap_mask);
-
-                        u8x32::from_slice(simd, &tbl[a0]).store_slice(&mut q0.buf[p0..p0 + 32]);
-                        u8x32::from_slice(simd, &tbl[a1]).store_slice(&mut q1.buf[p1..p1 + 32]);
-                        u8x32::from_slice(simd, &tbl[a2]).store_slice(&mut q2.buf[p2..p2 + 32]);
-                        u8x32::from_slice(simd, &tbl[a3]).store_slice(&mut q3.buf[p3..p3 + 32]);
-                        p0 += usize::from(lens[a0]);
-                        p1 += usize::from(lens[a1]);
-                        p2 += usize::from(lens[a2]);
-                        p3 += usize::from(lens[a3]);
-
-                        u8x32::from_slice(simd, &tbl[b0c]).store_slice(&mut q0.buf[p0..p0 + 32]);
-                        u8x32::from_slice(simd, &tbl[b1c]).store_slice(&mut q1.buf[p1..p1 + 32]);
-                        u8x32::from_slice(simd, &tbl[b2c]).store_slice(&mut q2.buf[p2..p2 + 32]);
-                        u8x32::from_slice(simd, &tbl[b3c]).store_slice(&mut q3.buf[p3..p3 + 32]);
-                        p0 += usize::from(lens[b0c]);
-                        p1 += usize::from(lens[b1c]);
-                        p2 += usize::from(lens[b2c]);
-                        p3 += usize::from(lens[b3c]);
-
-                        c0 += 3;
-                        c1 += 3;
-                        c2 += 3;
-                        c3 += 3;
-                    }
-                    finish_u12_32(simd, &pay[c0..ce0], cap_mask, tbl, lens, &mut q0.buf[p0..]);
-                    finish_u12_32(simd, &pay[c1..ce1], cap_mask, tbl, lens, &mut q1.buf[p1..]);
-                    finish_u12_32(simd, &pay[c2..ce2], cap_mask, tbl, lens, &mut q2.buf[p2..]);
-                    finish_u12_32(simd, &pay[c3..ce3], cap_mask, tbl, lens, &mut q3.buf[p3..]);
-                }
-                i0 += 1;
-                i1 += 1;
-                i2 += 1;
-                i3 += 1;
-            }
-        }
-        for i in i0..q0.range.end {
-            self.decode_u12_row_in_q(simd, i, q0.base, q0.buf);
-        }
-        for i in i1..q1.range.end {
-            self.decode_u12_row_in_q(simd, i, q1.base, q1.buf);
-        }
-        for i in i2..q2.range.end {
-            self.decode_u12_row_in_q(simd, i, q2.base, q2.buf);
-        }
-        for i in i3..q3.range.end {
-            self.decode_u12_row_in_q(simd, i, q3.base, q3.buf);
-        }
-    }
-
-    #[inline(always)]
-    fn decode_u12_row_in_q<S: Simd>(&self, simd: S, r: usize, q_base: usize, q: &mut [u8]) {
-        let len = self.row_lens[r] as usize;
-        if len == 0 {
-            return;
-        }
-        let local = self.row_out_offsets[r] as usize - q_base;
-        let ps = self.row_payload_offsets[r] as usize;
-        let pe = self.row_payload_offsets[r + 1] as usize;
-        let comp = &self.payload[ps..pe];
-        let dst = &mut q[local..];
-        if dst.len() >= len + 32 {
-            self.sym_dict
-                .decode_bitpacked_single(simd, comp, 12, len, dst);
-        } else {
-            self.decode_sym_exact(comp, len, dst);
-        }
-    }
-
-    /// 4-way token-interleaved fixed-stride SIMD decoder for `Stride8Prefix` and `MinedPrefix`.
-    #[inline(always)]
-    fn decode_prefix_sym_4quarter<S: Simd>(&self, simd: S, [q0, q1, q2, q3]: [Quarter<'_>; 4]) {
-        let is_u8 = self.sym_dict.width == SymWidth::U8;
-        let is_u12 = self.sym_dict.width == (SymWidth::BitPacked { bit_width: 12 });
-        let stride16 = self.sym_dict.is_stride16();
-        let cap_mask = self.sym_dict.cap_mask;
-        let lens = &self.sym_dict.lens_pad;
-        let pay = &self.payload;
-
-        let (mut i0, mut i1, mut i2, mut i3) = (
-            q0.range.start,
-            q1.range.start,
-            q2.range.start,
-            q3.range.start,
-        );
-        let lim0 = q0.buf.len().saturating_sub(64);
-        let lim1 = q1.buf.len().saturating_sub(64);
-        let lim2 = q2.buf.len().saturating_sub(64);
-        let lim3 = q3.buf.len().saturating_sub(64);
-        let safe_q =
-            q0.buf.len() >= 64 && q1.buf.len() >= 64 && q2.buf.len() >= 64 && q3.buf.len() >= 64;
-
-        if safe_q {
-            while i0 < q0.range.end && i1 < q1.range.end && i2 < q2.range.end && i3 < q3.range.end {
-                let mut p0 = self.row_out_offsets[i0] as usize - q0.base;
-                let mut p1 = self.row_out_offsets[i1] as usize - q1.base;
-                let mut p2 = self.row_out_offsets[i2] as usize - q2.base;
-                let mut p3 = self.row_out_offsets[i3] as usize - q3.base;
-                let e_out0 = self.row_out_offsets[i0 + 1] as usize - q0.base;
-                let e_out1 = self.row_out_offsets[i1 + 1] as usize - q1.base;
-                let e_out2 = self.row_out_offsets[i2 + 1] as usize - q2.base;
-                let e_out3 = self.row_out_offsets[i3 + 1] as usize - q3.base;
-
-                if e_out0 > lim0 || e_out1 > lim1 || e_out2 > lim2 || e_out3 > lim3 {
-                    break;
-                }
-
-                // 1. Copy 4 prefixes in parallel.
-                p0 += self.copy_prefix_simd(simd, i0, &mut q0.buf[p0..]);
-                p1 += self.copy_prefix_simd(simd, i1, &mut q1.buf[p1..]);
-                p2 += self.copy_prefix_simd(simd, i2, &mut q2.buf[p2..]);
-                p3 += self.copy_prefix_simd(simd, i3, &mut q3.buf[p3..]);
-
-                // 2. Lockstep 4-way token-interleaved decode with fixed-stride tables.
-                let mut c0 = self.row_payload_offsets[i0] as usize;
-                let ce0 = self.row_payload_offsets[i0 + 1] as usize;
-                let mut c1 = self.row_payload_offsets[i1] as usize;
-                let ce1 = self.row_payload_offsets[i1 + 1] as usize;
-                let mut c2 = self.row_payload_offsets[i2] as usize;
-                let ce2 = self.row_payload_offsets[i2 + 1] as usize;
-                let mut c3 = self.row_payload_offsets[i3] as usize;
-                let ce3 = self.row_payload_offsets[i3 + 1] as usize;
-
-                if is_u8 {
-                    if let Ok(lens256) = <&[u8; 256]>::try_from(&lens[..256]) {
-                        if stride16 {
-                            if let Ok(tbl) =
-                                <&[[u8; 16]; 256]>::try_from(&self.sym_dict.table16[..256])
-                            {
-                                while c0 < ce0 && c1 < ce1 && c2 < ce2 && c3 < ce3 {
-                                    let x0 = usize::from(pay[c0]);
-                                    let x1 = usize::from(pay[c1]);
-                                    let x2 = usize::from(pay[c2]);
-                                    let x3 = usize::from(pay[c3]);
-                                    u8x16::from_slice(simd, &tbl[x0])
-                                        .store_slice(&mut q0.buf[p0..p0 + 16]);
-                                    u8x16::from_slice(simd, &tbl[x1])
-                                        .store_slice(&mut q1.buf[p1..p1 + 16]);
-                                    u8x16::from_slice(simd, &tbl[x2])
-                                        .store_slice(&mut q2.buf[p2..p2 + 16]);
-                                    u8x16::from_slice(simd, &tbl[x3])
-                                        .store_slice(&mut q3.buf[p3..p3 + 16]);
-                                    p0 += usize::from(lens256[x0]);
-                                    p1 += usize::from(lens256[x1]);
-                                    p2 += usize::from(lens256[x2]);
-                                    p3 += usize::from(lens256[x3]);
-                                    c0 += 1;
-                                    c1 += 1;
-                                    c2 += 1;
-                                    c3 += 1;
-                                }
-                                finish_u8_16(simd, &pay[c0..ce0], tbl, lens256, &mut q0.buf[p0..]);
-                                finish_u8_16(simd, &pay[c1..ce1], tbl, lens256, &mut q1.buf[p1..]);
-                                finish_u8_16(simd, &pay[c2..ce2], tbl, lens256, &mut q2.buf[p2..]);
-                                finish_u8_16(simd, &pay[c3..ce3], tbl, lens256, &mut q3.buf[p3..]);
-                            }
-                        } else if let Ok(tbl) =
-                            <&[[u8; 32]; 256]>::try_from(&self.sym_dict.table32[..256])
-                        {
-                            while c0 < ce0 && c1 < ce1 && c2 < ce2 && c3 < ce3 {
-                                let x0 = usize::from(pay[c0]);
-                                let x1 = usize::from(pay[c1]);
-                                let x2 = usize::from(pay[c2]);
-                                let x3 = usize::from(pay[c3]);
-                                u8x32::from_slice(simd, &tbl[x0])
-                                    .store_slice(&mut q0.buf[p0..p0 + 32]);
-                                u8x32::from_slice(simd, &tbl[x1])
-                                    .store_slice(&mut q1.buf[p1..p1 + 32]);
-                                u8x32::from_slice(simd, &tbl[x2])
-                                    .store_slice(&mut q2.buf[p2..p2 + 32]);
-                                u8x32::from_slice(simd, &tbl[x3])
-                                    .store_slice(&mut q3.buf[p3..p3 + 32]);
-                                p0 += usize::from(lens256[x0]);
-                                p1 += usize::from(lens256[x1]);
-                                p2 += usize::from(lens256[x2]);
-                                p3 += usize::from(lens256[x3]);
-                                c0 += 1;
-                                c1 += 1;
-                                c2 += 1;
-                                c3 += 1;
-                            }
-                            finish_u8_32(simd, &pay[c0..ce0], tbl, lens256, &mut q0.buf[p0..]);
-                            finish_u8_32(simd, &pay[c1..ce1], tbl, lens256, &mut q1.buf[p1..]);
-                            finish_u8_32(simd, &pay[c2..ce2], tbl, lens256, &mut q2.buf[p2..]);
-                            finish_u8_32(simd, &pay[c3..ce3], tbl, lens256, &mut q3.buf[p3..]);
-                        }
-                    }
-                } else if is_u12 {
-                    if stride16 {
-                        let tbl = &self.sym_dict.table16;
-                        while c0 + 3 <= ce0 && c1 + 3 <= ce1 && c2 + 3 <= ce2 && c3 + 3 <= ce3 {
-                            let (a0, b0c) = unpack_u12_pair(pay, c0, cap_mask);
-                            let (a1, b1c) = unpack_u12_pair(pay, c1, cap_mask);
-                            let (a2, b2c) = unpack_u12_pair(pay, c2, cap_mask);
-                            let (a3, b3c) = unpack_u12_pair(pay, c3, cap_mask);
-                            u8x16::from_slice(simd, &tbl[a0]).store_slice(&mut q0.buf[p0..p0 + 16]);
-                            u8x16::from_slice(simd, &tbl[a1]).store_slice(&mut q1.buf[p1..p1 + 16]);
-                            u8x16::from_slice(simd, &tbl[a2]).store_slice(&mut q2.buf[p2..p2 + 16]);
-                            u8x16::from_slice(simd, &tbl[a3]).store_slice(&mut q3.buf[p3..p3 + 16]);
-                            p0 += usize::from(lens[a0]);
-                            p1 += usize::from(lens[a1]);
-                            p2 += usize::from(lens[a2]);
-                            p3 += usize::from(lens[a3]);
-                            u8x16::from_slice(simd, &tbl[b0c])
-                                .store_slice(&mut q0.buf[p0..p0 + 16]);
-                            u8x16::from_slice(simd, &tbl[b1c])
-                                .store_slice(&mut q1.buf[p1..p1 + 16]);
-                            u8x16::from_slice(simd, &tbl[b2c])
-                                .store_slice(&mut q2.buf[p2..p2 + 16]);
-                            u8x16::from_slice(simd, &tbl[b3c])
-                                .store_slice(&mut q3.buf[p3..p3 + 16]);
-                            p0 += usize::from(lens[b0c]);
-                            p1 += usize::from(lens[b1c]);
-                            p2 += usize::from(lens[b2c]);
-                            p3 += usize::from(lens[b3c]);
-                            c0 += 3;
-                            c1 += 3;
-                            c2 += 3;
-                            c3 += 3;
-                        }
-                        finish_u12_16(simd, &pay[c0..ce0], cap_mask, tbl, lens, &mut q0.buf[p0..]);
-                        finish_u12_16(simd, &pay[c1..ce1], cap_mask, tbl, lens, &mut q1.buf[p1..]);
-                        finish_u12_16(simd, &pay[c2..ce2], cap_mask, tbl, lens, &mut q2.buf[p2..]);
-                        finish_u12_16(simd, &pay[c3..ce3], cap_mask, tbl, lens, &mut q3.buf[p3..]);
-                    } else {
-                        let tbl = &self.sym_dict.table32;
-                        while c0 + 3 <= ce0 && c1 + 3 <= ce1 && c2 + 3 <= ce2 && c3 + 3 <= ce3 {
-                            let (a0, b0c) = unpack_u12_pair(pay, c0, cap_mask);
-                            let (a1, b1c) = unpack_u12_pair(pay, c1, cap_mask);
-                            let (a2, b2c) = unpack_u12_pair(pay, c2, cap_mask);
-                            let (a3, b3c) = unpack_u12_pair(pay, c3, cap_mask);
-                            u8x32::from_slice(simd, &tbl[a0]).store_slice(&mut q0.buf[p0..p0 + 32]);
-                            u8x32::from_slice(simd, &tbl[a1]).store_slice(&mut q1.buf[p1..p1 + 32]);
-                            u8x32::from_slice(simd, &tbl[a2]).store_slice(&mut q2.buf[p2..p2 + 32]);
-                            u8x32::from_slice(simd, &tbl[a3]).store_slice(&mut q3.buf[p3..p3 + 32]);
-                            p0 += usize::from(lens[a0]);
-                            p1 += usize::from(lens[a1]);
-                            p2 += usize::from(lens[a2]);
-                            p3 += usize::from(lens[a3]);
-                            u8x32::from_slice(simd, &tbl[b0c])
-                                .store_slice(&mut q0.buf[p0..p0 + 32]);
-                            u8x32::from_slice(simd, &tbl[b1c])
-                                .store_slice(&mut q1.buf[p1..p1 + 32]);
-                            u8x32::from_slice(simd, &tbl[b2c])
-                                .store_slice(&mut q2.buf[p2..p2 + 32]);
-                            u8x32::from_slice(simd, &tbl[b3c])
-                                .store_slice(&mut q3.buf[p3..p3 + 32]);
-                            p0 += usize::from(lens[b0c]);
-                            p1 += usize::from(lens[b1c]);
-                            p2 += usize::from(lens[b2c]);
-                            p3 += usize::from(lens[b3c]);
-                            c0 += 3;
-                            c1 += 3;
-                            c2 += 3;
-                            c3 += 3;
-                        }
-                        finish_u12_32(simd, &pay[c0..ce0], cap_mask, tbl, lens, &mut q0.buf[p0..]);
-                        finish_u12_32(simd, &pay[c1..ce1], cap_mask, tbl, lens, &mut q1.buf[p1..]);
-                        finish_u12_32(simd, &pay[c2..ce2], cap_mask, tbl, lens, &mut q2.buf[p2..]);
-                        finish_u12_32(simd, &pay[c3..ce3], cap_mask, tbl, lens, &mut q3.buf[p3..]);
-                    }
-                } else if stride16 {
-                    let tbl = &self.sym_dict.table16;
-                    while c0 + 1 < ce0 && c1 + 1 < ce1 && c2 + 1 < ce2 && c3 + 1 < ce3 {
-                        let x0 = (u16::from_le_bytes([pay[c0], pay[c0 + 1]]) as usize) & cap_mask;
-                        let x1 = (u16::from_le_bytes([pay[c1], pay[c1 + 1]]) as usize) & cap_mask;
-                        let x2 = (u16::from_le_bytes([pay[c2], pay[c2 + 1]]) as usize) & cap_mask;
-                        let x3 = (u16::from_le_bytes([pay[c3], pay[c3 + 1]]) as usize) & cap_mask;
-                        u8x16::from_slice(simd, &tbl[x0]).store_slice(&mut q0.buf[p0..p0 + 16]);
-                        u8x16::from_slice(simd, &tbl[x1]).store_slice(&mut q1.buf[p1..p1 + 16]);
-                        u8x16::from_slice(simd, &tbl[x2]).store_slice(&mut q2.buf[p2..p2 + 16]);
-                        u8x16::from_slice(simd, &tbl[x3]).store_slice(&mut q3.buf[p3..p3 + 16]);
-                        p0 += usize::from(lens[x0]);
-                        p1 += usize::from(lens[x1]);
-                        p2 += usize::from(lens[x2]);
-                        p3 += usize::from(lens[x3]);
-                        c0 += 2;
-                        c1 += 2;
-                        c2 += 2;
-                        c3 += 2;
-                    }
-                    finish_u16_16(simd, &pay[c0..ce0], cap_mask, tbl, lens, &mut q0.buf[p0..]);
-                    finish_u16_16(simd, &pay[c1..ce1], cap_mask, tbl, lens, &mut q1.buf[p1..]);
-                    finish_u16_16(simd, &pay[c2..ce2], cap_mask, tbl, lens, &mut q2.buf[p2..]);
-                    finish_u16_16(simd, &pay[c3..ce3], cap_mask, tbl, lens, &mut q3.buf[p3..]);
-                } else {
-                    let tbl = &self.sym_dict.table32;
-                    while c0 + 1 < ce0 && c1 + 1 < ce1 && c2 + 1 < ce2 && c3 + 1 < ce3 {
-                        let x0 = (u16::from_le_bytes([pay[c0], pay[c0 + 1]]) as usize) & cap_mask;
-                        let x1 = (u16::from_le_bytes([pay[c1], pay[c1 + 1]]) as usize) & cap_mask;
-                        let x2 = (u16::from_le_bytes([pay[c2], pay[c2 + 1]]) as usize) & cap_mask;
-                        let x3 = (u16::from_le_bytes([pay[c3], pay[c3 + 1]]) as usize) & cap_mask;
-                        u8x32::from_slice(simd, &tbl[x0]).store_slice(&mut q0.buf[p0..p0 + 32]);
-                        u8x32::from_slice(simd, &tbl[x1]).store_slice(&mut q1.buf[p1..p1 + 32]);
-                        u8x32::from_slice(simd, &tbl[x2]).store_slice(&mut q2.buf[p2..p2 + 32]);
-                        u8x32::from_slice(simd, &tbl[x3]).store_slice(&mut q3.buf[p3..p3 + 32]);
-                        p0 += usize::from(lens[x0]);
-                        p1 += usize::from(lens[x1]);
-                        p2 += usize::from(lens[x2]);
-                        p3 += usize::from(lens[x3]);
-                        c0 += 2;
-                        c1 += 2;
-                        c2 += 2;
-                        c3 += 2;
-                    }
-                    finish_u16_32(simd, &pay[c0..ce0], cap_mask, tbl, lens, &mut q0.buf[p0..]);
-                    finish_u16_32(simd, &pay[c1..ce1], cap_mask, tbl, lens, &mut q1.buf[p1..]);
-                    finish_u16_32(simd, &pay[c2..ce2], cap_mask, tbl, lens, &mut q2.buf[p2..]);
-                    finish_u16_32(simd, &pay[c3..ce3], cap_mask, tbl, lens, &mut q3.buf[p3..]);
-                }
-
-                i0 += 1;
-                i1 += 1;
-                i2 += 1;
-                i3 += 1;
-            }
-        }
-        for i in i0..q0.range.end {
-            self.decode_prefix_sym_row(simd, i, q0.base, q0.buf);
-        }
-        for i in i1..q1.range.end {
-            self.decode_prefix_sym_row(simd, i, q1.base, q1.buf);
-        }
-        for i in i2..q2.range.end {
-            self.decode_prefix_sym_row(simd, i, q2.base, q2.buf);
-        }
-        for i in i3..q3.range.end {
-            self.decode_prefix_sym_row(simd, i, q3.base, q3.buf);
-        }
-    }
-
-    #[inline(always)]
-    fn decode_prefix_sym_row<S: Simd>(&self, simd: S, r: usize, q_base: usize, q: &mut [u8]) {
-        let local = self.row_out_offsets[r] as usize - q_base;
-        let plen = self.copy_prefix_simd(simd, r, &mut q[local..]);
-        let ps = self.row_payload_offsets[r] as usize;
-        let pe = self.row_payload_offsets[r + 1] as usize;
-        if ps == pe {
-            return;
-        }
-        let dst = &mut q[local + plen..];
-        let comp = &self.payload[ps..pe];
-        let rlen = self.row_lens[r] as usize - plen;
-        if dst.len() >= rlen + 32 {
-            match self.sym_dict.width {
-                SymWidth::U8 => {
-                    self.sym_dict.decode_u8_single(simd, comp, dst);
-                }
-                SymWidth::U16 => {
-                    self.sym_dict.decode_u16_single(simd, comp, dst);
-                }
-                SymWidth::BitPacked { bit_width } => {
-                    self.sym_dict
-                        .decode_bitpacked_single(simd, comp, bit_width, rlen, dst);
-                }
-            }
-        } else {
-            self.decode_sym_exact(comp, rlen, dst);
-        }
-    }
-
-    /// 4-quarter disjoint-slice pure-SIMD Radix decoder with preloaded registers.
-    #[inline(always)]
-    fn decode_direct_radix_4quarter<S: Simd>(
-        &self,
-        simd: S,
-        [q0, q1, q2, q3]: [Quarter<'_>; 4],
-        regs: RadixSimdRegs<S>,
-    ) {
-        let skel_regs = SkeletonSimdRegs::load(simd, &self.radix.skeleton);
-        let (mut i0, mut i1, mut i2, mut i3) = (
-            q0.range.start,
-            q1.range.start,
-            q2.range.start,
-            q3.range.start,
-        );
-        while i0 < q0.range.end && i1 < q1.range.end && i2 < q2.range.end && i3 < q3.range.end {
-            self.decode_direct_radix_one(simd, i0, q0.base, q0.buf, regs, skel_regs);
-            self.decode_direct_radix_one(simd, i1, q1.base, q1.buf, regs, skel_regs);
-            self.decode_direct_radix_one(simd, i2, q2.base, q2.buf, regs, skel_regs);
-            self.decode_direct_radix_one(simd, i3, q3.base, q3.buf, regs, skel_regs);
-            i0 += 1;
-            i1 += 1;
-            i2 += 1;
-            i3 += 1;
-        }
-        for i in i0..q0.range.end {
-            self.decode_direct_radix_one(simd, i, q0.base, q0.buf, regs, skel_regs);
-        }
-        for i in i1..q1.range.end {
-            self.decode_direct_radix_one(simd, i, q1.base, q1.buf, regs, skel_regs);
-        }
-        for i in i2..q2.range.end {
-            self.decode_direct_radix_one(simd, i, q2.base, q2.buf, regs, skel_regs);
-        }
-        for i in i3..q3.range.end {
-            self.decode_direct_radix_one(simd, i, q3.base, q3.buf, regs, skel_regs);
-        }
-    }
-
-    #[inline(always)]
-    fn decode_direct_radix_one<S: Simd>(
-        &self,
-        simd: S,
-        r: usize,
-        q_base: usize,
-        q: &mut [u8],
-        regs: RadixSimdRegs<S>,
-        skel_regs: SkeletonSimdRegs<S>,
-    ) {
-        let local = self.row_out_offsets[r] as usize - q_base;
-        let len = self.row_lens[r] as usize;
-        if len == 0 {
-            return;
-        }
-        let mode = self.row_mode(r);
-        let ps = self.row_payload_offsets[r] as usize;
-        let pe = self.row_payload_offsets[r + 1] as usize;
-        let dst = &mut q[local..];
-
-        if mode == ResidualMode::SkeletonNibble16 {
-            if skel_regs.fast && dst.len() >= 48 && pe - ps >= 16 {
-                self.radix.skeleton.decode_32var_simd(
-                    simd,
-                    &self.payload[ps..pe],
-                    regs,
-                    skel_regs,
-                    dst,
-                );
-            } else {
-                let mut tmp = [0u8; 64];
-                self.radix.skeleton.decode_simd(
-                    simd,
-                    &self.payload[ps..pe],
-                    regs.nib_lut,
-                    regs.mask_lo,
-                    &self.radix.alpha16,
-                    &mut tmp,
-                );
-                dst[..len].copy_from_slice(&tmp[..len]);
-            }
-        } else if mode == ResidualMode::Nibble16 {
-            decode_nibble16_simd(
-                simd,
-                &self.payload[ps..],
-                len,
-                regs.nib_lut,
-                regs.mask_lo,
-                &self.radix.alpha16,
-                dst,
-            );
-        } else if mode == ResidualMode::Radix64 {
-            decode_radix64_simd(
-                simd,
-                &self.payload[ps..],
-                pe - ps,
-                len,
-                regs.r64_lo,
-                regs.r64_hi,
-                &self.radix.alpha64,
-                dst,
-            );
-        } else if mode == ResidualMode::Raw {
-            dst[..len].copy_from_slice(&self.payload[ps..pe]);
-        }
-    }
-
-    #[inline(always)]
-    fn copy_prefix_simd<S: Simd>(&self, simd: S, r: usize, dst: &mut [u8]) -> usize {
-        let (plen, a_off) = match self.anchor_mode {
-            AnchorMode::Stride8Prefix => (
-                usize::from(self.row_prefix_len[r]),
-                self.anchor_offsets[r >> 3] as usize,
-            ),
-            AnchorMode::MinedPrefix => {
-                let aid = self.row_anchor_id[r];
-                if aid == u8::MAX {
-                    return 0;
-                }
-                (
-                    usize::from(self.row_prefix_len[r]),
-                    self.anchor_offsets[usize::from(aid)] as usize,
-                )
-            }
-            AnchorMode::WholeDict | AnchorMode::Direct => return 0,
-        };
-        if plen == 0 {
-            return 0;
-        }
-        if plen <= 64 && dst.len() >= 64 {
-            u8x32::from_slice(simd, &self.anchor_data[a_off..a_off + 32])
-                .store_slice(&mut dst[0..32]);
-            if plen > 32 {
-                u8x32::from_slice(simd, &self.anchor_data[a_off + 32..a_off + 64])
-                    .store_slice(&mut dst[32..64]);
-            }
-        } else {
-            dst[..plen].copy_from_slice(&self.anchor_data[a_off..a_off + plen]);
-        }
-        plen
-    }
-
-    #[inline(always)]
-    pub(super) fn decode_row_into<S: Simd>(
-        &self,
-        simd: S,
-        r: usize,
-        dst: &mut [u8],
-        total_len: usize,
-        regs: RadixSimdRegs<S>,
-    ) {
-        let plen = self.copy_prefix_simd(simd, r, dst);
-        let rlen = total_len - plen;
-        let mode = self.row_mode(r);
-        if mode == ResidualMode::Empty || rlen == 0 {
-            return;
-        }
-        let ps = self.row_payload_offsets[r] as usize;
-        let pe = self.row_payload_offsets[r + 1] as usize;
-        let comp = &self.payload[ps..pe];
-        let rdst = &mut dst[plen..];
-
-        match mode {
-            ResidualMode::Raw => {
-                rdst[..rlen].copy_from_slice(comp);
-            }
-            ResidualMode::Nibble16 => {
-                decode_nibble16_simd(
-                    simd,
-                    &self.payload[ps..],
-                    rlen,
-                    regs.nib_lut,
-                    regs.mask_lo,
-                    &self.radix.alpha16,
-                    rdst,
-                );
-            }
-            ResidualMode::SkeletonNibble16 => {
-                self.radix.skeleton.decode_simd(
-                    simd,
-                    comp,
-                    regs.nib_lut,
-                    regs.mask_lo,
-                    &self.radix.alpha16,
-                    rdst,
-                );
-            }
-            ResidualMode::Radix64 => {
-                decode_radix64_simd(
-                    simd,
-                    &self.payload[ps..],
-                    pe - ps,
-                    rlen,
-                    regs.r64_lo,
-                    regs.r64_hi,
-                    &self.radix.alpha64,
-                    rdst,
-                );
-            }
-            ResidualMode::Sym | ResidualMode::Empty => {
-                if rdst.len() >= rlen + 32 {
-                    match self.sym_dict.width {
-                        SymWidth::U8 => {
-                            self.sym_dict.decode_u8_single(simd, comp, rdst);
-                        }
-                        SymWidth::U16 => {
-                            self.sym_dict.decode_u16_single(simd, comp, rdst);
-                        }
-                        SymWidth::BitPacked { bit_width } => {
-                            self.sym_dict
-                                .decode_bitpacked_single(simd, comp, bit_width, rlen, rdst);
-                        }
-                    }
-                } else {
-                    self.decode_sym_exact(comp, rlen, rdst);
-                }
-            }
-        }
-    }
-
-    #[inline(always)]
-    fn decode_sym_exact(&self, comp: &[u8], rlen: usize, dst: &mut [u8]) {
-        let mut pos = 0usize;
-        match self.sym_dict.width {
-            SymWidth::U8 => {
-                for &c in comp {
-                    let phrase = self.sym_dict.phrase(usize::from(c));
-                    dst[pos..pos + phrase.len()].copy_from_slice(phrase);
-                    pos += phrase.len();
-                }
-            }
-            SymWidth::U16 => {
-                for pair in comp.as_chunks::<2>().0 {
-                    let phrase = self.sym_dict.phrase(usize::from(u16::from_le_bytes(*pair)));
-                    dst[pos..pos + phrase.len()].copy_from_slice(phrase);
-                    pos += phrase.len();
-                }
-            }
-            SymWidth::BitPacked { bit_width } => {
-                let bw = usize::from(bit_width);
-                let mask = (1u64 << bw) - 1;
-                let mut bi = 0usize;
-                let mut bit_buf = 0u64;
-                let mut bits = 0usize;
-                while pos < rlen {
-                    while bits < bw && bi < comp.len() {
-                        bit_buf |= u64::from(comp[bi]) << bits;
-                        bits += 8;
-                        bi += 1;
-                    }
-                    let idx = (bit_buf & mask) as usize;
-                    bit_buf >>= bw;
-                    bits -= bw;
-                    let phrase = self.sym_dict.phrase(idx);
-                    dst[pos..pos + phrase.len()].copy_from_slice(phrase);
-                    pos += phrase.len();
-                }
-            }
-        }
     }
 
     // ============================================================================================
     // STRICT O(1) RANDOM ACCESS (`<= 1 HOP`)
     // ============================================================================================
-
-    #[inline(always)]
-    fn copy_prefix_fast(&self, r: usize, dst: &mut [u8]) -> usize {
-        let (plen, a_off) = match self.anchor_mode {
-            AnchorMode::Direct | AnchorMode::WholeDict => return 0,
-            AnchorMode::Stride8Prefix => (
-                usize::from(self.row_prefix_len[r]),
-                self.anchor_offsets[r >> 3] as usize,
-            ),
-            AnchorMode::MinedPrefix => {
-                let aid = self.row_anchor_id[r];
-                if aid == u8::MAX {
-                    return 0;
-                }
-                (
-                    usize::from(self.row_prefix_len[r]),
-                    self.anchor_offsets[usize::from(aid)] as usize,
-                )
-            }
-        };
-        if plen == 0 {
-            return 0;
-        }
-        copy_padded_slice(&self.anchor_data[a_off..], plen, dst);
-        plen
-    }
-
-    #[inline(always)]
-    fn decode_radix_ra(
-        &self,
-        mode: ResidualMode,
-        ps: usize,
-        pe: usize,
-        rlen: usize,
-        rdst: &mut [u8],
-    ) {
-        dispatch!(Level::new(), simd => {
-            if mode == ResidualMode::SkeletonNibble16 {
-                let nib_lut = u8x16::from_slice(simd, &self.radix.alpha16);
-                let mask_lo = u8x16::splat(simd, 0x0F);
-                self.radix.skeleton.decode_simd(
-                    simd,
-                    &self.payload[ps..pe],
-                    nib_lut,
-                    mask_lo,
-                    &self.radix.alpha16,
-                    rdst,
-                );
-            } else if mode == ResidualMode::Nibble16 {
-                let nib_lut = u8x16::from_slice(simd, &self.radix.alpha16);
-                let mask_lo = u8x16::splat(simd, 0x0F);
-                decode_nibble16_simd(
-                    simd,
-                    &self.payload[ps..],
-                    rlen,
-                    nib_lut,
-                    mask_lo,
-                    &self.radix.alpha16,
-                    rdst,
-                );
-            } else if mode == ResidualMode::Radix64 {
-                let r64_lo = u8x32::from_slice(simd, &self.radix.alpha64[0..32]);
-                let r64_hi = u8x32::from_slice(simd, &self.radix.alpha64[32..64]);
-                decode_radix64_simd(
-                    simd,
-                    &self.payload[ps..],
-                    pe - ps,
-                    rlen,
-                    r64_lo,
-                    r64_hi,
-                    &self.radix.alpha64,
-                    rdst,
-                );
-            }
-        });
-    }
 
     /// Strict `O(|row_i|)` zero-allocation random-access decode directly into pre-allocated `dst`.
     ///
@@ -1366,69 +249,141 @@ impl VectraBlock {
     /// Panics if `dst.len() < self.byte_len(row_id) + 64` or `row_id >= self.num_rows()`.
     #[inline(always)]
     pub fn decode_row_into_slice(&self, row_id: usize, dst: &mut [u8]) -> usize {
-        // Ultra-fast 1-hop Direct+Sym path: zero `row_lens` load, zero `row_modes` load.
-        if self.anchor_mode == AnchorMode::Direct
-            && self.uniform_mode == Some(ResidualMode::Sym)
-            && self.sym_dict.ra_self_delimited()
-        {
-            let ps = self.row_payload_offsets[row_id] as usize;
-            let pe = self.row_payload_offsets[row_id + 1] as usize;
-            return self.sym_dict.decode_ra_slice(&self.payload[ps..pe], 0, dst);
-        }
-        if self.anchor_mode == AnchorMode::WholeDict {
-            if let Some(mini) = &self.whole_ids {
-                let id = mini.get(row_id) as usize;
-                let s = self.anchor_offsets[id] as usize;
-                let e = self.anchor_offsets[id + 1] as usize;
-                let len = e - s;
-                copy_padded_slice(&self.anchor_data[s..], len, dst);
-                return len;
+        match &self.data {
+            BlockData::WholeDict { anchors, ids, .. } => {
+                let id = ids.get(row_id) as usize;
+                let s = anchors.offsets[id] as usize;
+                let len = anchors.offsets[id + 1] as usize - s;
+                copy_padded_slice(&anchors.data[s..], len, dst);
+                len
             }
-            return 0;
+            BlockData::Framed {
+                prefix: None,
+                residuals:
+                    ResidualData::Sym {
+                        dict,
+                        offsets,
+                        payload,
+                    },
+                ..
+            } => {
+                // Ultra-fast 1-hop Direct+Sym path: zero `row_lens` load.
+                let ps = offsets[row_id] as usize;
+                let pe = offsets[row_id + 1] as usize;
+                dict.decode_ra_slice(&payload[ps..pe], dst)
+            }
+            BlockData::Framed {
+                prefix,
+                row_lens,
+                residuals,
+                ..
+            } => {
+                let total_len = row_lens[row_id] as usize;
+                if total_len == 0 {
+                    return 0;
+                }
+                let plen = prefix
+                    .as_ref()
+                    .map_or(0, |p| copy_prefix_fast(p, row_id, dst));
+                let rlen = total_len - plen;
+                if rlen == 0 {
+                    return total_len;
+                }
+                let rdst = &mut dst[plen..];
+                match residuals {
+                    ResidualData::Empty => {}
+                    ResidualData::Sym {
+                        dict,
+                        offsets,
+                        payload,
+                    } => {
+                        let ps = offsets[row_id] as usize;
+                        let pe = offsets[row_id + 1] as usize;
+                        dict.decode_ra_slice(&payload[ps..pe], rdst);
+                    }
+                    ResidualData::Raw { offsets, payload } => {
+                        let ps = offsets[row_id] as usize;
+                        let pe = offsets[row_id + 1] as usize;
+                        rdst[..rlen].copy_from_slice(&payload[ps..pe]);
+                    }
+                    ResidualData::Nibble16 {
+                        alpha,
+                        offsets,
+                        payload,
+                        exceptions,
+                    } => {
+                        let (ps, pe) = (offsets[row_id] as usize, offsets[row_id + 1] as usize);
+                        if ps == pe
+                            && let Some(raw) = exceptions.as_deref().and_then(|e| e.get(row_id))
+                        {
+                            rdst[..raw.len()].copy_from_slice(raw);
+                        } else {
+                            dispatch!(Level::new(), simd => {
+                                let regs = NibbleSimdRegs::load(simd, alpha);
+                                decode_nibble16_simd(simd, &payload[ps..], rlen, regs, alpha, rdst);
+                            });
+                        }
+                    }
+                    ResidualData::SkeletonNibble16 {
+                        alpha,
+                        skeleton,
+                        offsets,
+                        payload,
+                        exceptions,
+                    } => {
+                        let (ps, pe) = (offsets[row_id] as usize, offsets[row_id + 1] as usize);
+                        if ps == pe
+                            && let Some(raw) = exceptions.as_deref().and_then(|e| e.get(row_id))
+                        {
+                            rdst[..raw.len()].copy_from_slice(raw);
+                        } else {
+                            dispatch!(Level::new(), simd => {
+                                let regs = NibbleSimdRegs::load(simd, alpha);
+                                skeleton.decode_simd(simd, &payload[ps..pe], regs, alpha, rdst);
+                            });
+                        }
+                    }
+                    ResidualData::Radix64 {
+                        alpha,
+                        offsets,
+                        payload,
+                        exceptions,
+                    } => {
+                        let (ps, pe) = (offsets[row_id] as usize, offsets[row_id + 1] as usize);
+                        if ps == pe
+                            && let Some(raw) = exceptions.as_deref().and_then(|e| e.get(row_id))
+                        {
+                            rdst[..raw.len()].copy_from_slice(raw);
+                        } else {
+                            dispatch!(Level::new(), simd => {
+                                let regs = Radix64SimdRegs::load(simd, alpha);
+                                decode_radix64_simd(
+                                    simd,
+                                    &payload[ps..],
+                                    pe - ps,
+                                    rlen,
+                                    regs,
+                                    alpha,
+                                    rdst,
+                                );
+                            });
+                        }
+                    }
+                }
+                total_len
+            }
         }
-        let total_len = self.row_lens[row_id] as usize;
-        if total_len == 0 {
-            return 0;
-        }
-        let plen = if self.anchor_mode == AnchorMode::Direct {
-            0
-        } else {
-            self.copy_prefix_fast(row_id, dst)
-        };
-        let rlen = total_len - plen;
-        if rlen == 0 {
-            return total_len;
-        }
-        let mode = self.row_mode(row_id);
-        let ps = self.row_payload_offsets[row_id] as usize;
-        let pe = self.row_payload_offsets[row_id + 1] as usize;
-        let comp = &self.payload[ps..pe];
-        let rdst = &mut dst[plen..];
-
-        if mode == ResidualMode::Sym {
-            self.sym_dict.decode_ra_slice(comp, rlen, rdst);
-        } else if mode == ResidualMode::Raw {
-            rdst[..rlen].copy_from_slice(comp);
-        } else if mode != ResidualMode::Empty {
-            self.decode_radix_ra(mode, ps, pe, rlen, rdst);
-        }
-        total_len
     }
 
     /// Strict `O(|row_i|)` random-access decode of a single row into a reusable `Vec<u8>`.
     #[inline]
     pub fn decode_row(&self, row_id: usize, out: &mut Vec<u8>) {
-        if self.anchor_mode == AnchorMode::WholeDict {
+        if let BlockData::WholeDict { anchors, ids, .. } = &self.data {
             out.clear();
-            if let Some(mini) = &self.whole_ids {
-                let id = mini.get(row_id) as usize;
-                let s = self.anchor_offsets[id] as usize;
-                let e = self.anchor_offsets[id + 1] as usize;
-                out.extend_from_slice(&self.anchor_data[s..e]);
-            }
+            out.extend_from_slice(anchors.slice(ids.get(row_id) as usize));
             return;
         }
-        let total_len = self.row_lens[row_id] as usize;
+        let total_len = self.byte_len(row_id);
         if total_len == 0 {
             out.clear();
             return;
@@ -1439,6 +394,800 @@ impl VectraBlock {
         }
         let len = self.decode_row_into_slice(row_id, out);
         out.truncate(len);
+    }
+}
+
+// ================================================================================================
+// WHOLE-DICT 4-QUARTER SIMD DECODER (WRITES `out` AND `row_offsets` IN ONE PASS)
+// ================================================================================================
+
+#[inline(always)]
+fn copy_anchor_simd64<S: Simd>(
+    simd: S,
+    anchors: &AnchorTable,
+    id: usize,
+    dst: &mut [u8],
+    pos: usize,
+) -> usize {
+    let s = anchors.offsets[id] as usize;
+    let len = anchors.offsets[id + 1] as usize - s;
+    if len <= 64 {
+        u8x32::from_slice(simd, &anchors.data[s..s + 32]).store_slice(&mut dst[pos..pos + 32]);
+        if len > 32 {
+            u8x32::from_slice(simd, &anchors.data[s + 32..s + 64])
+                .store_slice(&mut dst[pos + 32..pos + 64]);
+        }
+    } else {
+        dst[pos..pos + len].copy_from_slice(&anchors.data[s..s + len]);
+    }
+    pos + len
+}
+
+#[inline(always)]
+fn copy_anchor_exact(anchors: &AnchorTable, id: usize, dst: &mut [u8], pos: usize) -> usize {
+    let slice = anchors.slice(id);
+    dst[pos..pos + slice.len()].copy_from_slice(slice);
+    pos + slice.len()
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn decode_whole_dict_simd<S: Simd>(
+    simd: S,
+    anchors: &AnchorTable,
+    ids: &MiniBlockIds,
+    group_out_offsets: &[u32],
+    num_rows: usize,
+    enable_ilp4: bool,
+    out: &mut [u8],
+    row_offsets: &mut [u32],
+) {
+    let n_groups = ids.group_count();
+    let mut grp_bufs = [[0u32; 64]; 4];
+
+    if enable_ilp4 && n_groups >= 8 {
+        let (g1, g2, g3) = (n_groups / 4, n_groups / 2, (n_groups * 3) / 4);
+        let (o1, o2, o3) = (
+            group_out_offsets[g1] as usize,
+            group_out_offsets[g2] as usize,
+            group_out_offsets[g3] as usize,
+        );
+        let (b0, b1, b2, b3) = split_quarters(out, o1, o2, o3);
+        let (r0, r1, r2, r3) = split_quarters(row_offsets, g1 * 64, g2 * 64, g3 * 64);
+        let mut qs = [
+            WholeQuarter {
+                groups: 0..g1,
+                base: 0,
+                buf: b0,
+                r_dst: r0,
+                pos: 0,
+                ri: 0,
+            },
+            WholeQuarter {
+                groups: g1..g2,
+                base: o1,
+                buf: b1,
+                r_dst: r1,
+                pos: 0,
+                ri: 0,
+            },
+            WholeQuarter {
+                groups: g2..g3,
+                base: o2,
+                buf: b2,
+                r_dst: r2,
+                pos: 0,
+                ri: 0,
+            },
+            WholeQuarter {
+                groups: g3..n_groups,
+                base: o3,
+                buf: b3,
+                r_dst: r3,
+                pos: 0,
+                ri: 0,
+            },
+        ];
+        let lims = qs.each_ref().map(|q| q.buf.len().saturating_sub(64));
+        let has_pad = qs.iter().all(|q| q.buf.len() >= 64);
+        let [q0, q1, q2, q3] = &mut qs;
+        let [ids0, ids1, ids2, ids3] = &mut grp_bufs;
+
+        while q0.groups.start < q0.groups.end
+            && q1.groups.start < q1.groups.end
+            && q2.groups.start < q2.groups.end
+            && q3.groups.start + 1 < q3.groups.end
+        {
+            if matches!(
+                (
+                    ids.group_kind(q0.groups.start),
+                    ids.group_kind(q1.groups.start),
+                    ids.group_kind(q2.groups.start),
+                    ids.group_kind(q3.groups.start),
+                ),
+                (
+                    GroupKind::Packed,
+                    GroupKind::Packed,
+                    GroupKind::Packed,
+                    GroupKind::Packed
+                )
+            ) {
+                ids.unpack_group(q0.groups.start, 64, ids0);
+                ids.unpack_group(q1.groups.start, 64, ids1);
+                ids.unpack_group(q2.groups.start, 64, ids2);
+                ids.unpack_group(q3.groups.start, 64, ids3);
+                for k in 0..64 {
+                    q0.r_dst[q0.ri + k] = q0.pos as u32;
+                    q1.r_dst[q1.ri + k] = (q1.base + q1.pos) as u32;
+                    q2.r_dst[q2.ri + k] = (q2.base + q2.pos) as u32;
+                    q3.r_dst[q3.ri + k] = (q3.base + q3.pos) as u32;
+                    if has_pad
+                        && q0.pos <= lims[0]
+                        && q1.pos <= lims[1]
+                        && q2.pos <= lims[2]
+                        && q3.pos <= lims[3]
+                    {
+                        q0.pos =
+                            copy_anchor_simd64(simd, anchors, ids0[k] as usize, q0.buf, q0.pos);
+                        q1.pos =
+                            copy_anchor_simd64(simd, anchors, ids1[k] as usize, q1.buf, q1.pos);
+                        q2.pos =
+                            copy_anchor_simd64(simd, anchors, ids2[k] as usize, q2.buf, q2.pos);
+                        q3.pos =
+                            copy_anchor_simd64(simd, anchors, ids3[k] as usize, q3.buf, q3.pos);
+                    } else {
+                        q0.pos = copy_anchor_exact(anchors, ids0[k] as usize, q0.buf, q0.pos);
+                        q1.pos = copy_anchor_exact(anchors, ids1[k] as usize, q1.buf, q1.pos);
+                        q2.pos = copy_anchor_exact(anchors, ids2[k] as usize, q2.buf, q2.pos);
+                        q3.pos = copy_anchor_exact(anchors, ids3[k] as usize, q3.buf, q3.pos);
+                    }
+                }
+                q0.ri += 64;
+                q1.ri += 64;
+                q2.ri += 64;
+                q3.ri += 64;
+            } else {
+                decode_whole_group(simd, anchors, ids, q0, q0.groups.start, 64, ids0);
+                decode_whole_group(simd, anchors, ids, q1, q1.groups.start, 64, ids1);
+                decode_whole_group(simd, anchors, ids, q2, q2.groups.start, 64, ids2);
+                decode_whole_group(simd, anchors, ids, q3, q3.groups.start, 64, ids3);
+            }
+            q0.groups.start += 1;
+            q1.groups.start += 1;
+            q2.groups.start += 1;
+            q3.groups.start += 1;
+        }
+        for (q, id_buf) in qs.iter_mut().zip(&mut grp_bufs) {
+            for g in q.groups.clone() {
+                let count = (num_rows - g * 64).min(64);
+                decode_whole_group(simd, anchors, ids, q, g, count, id_buf);
+            }
+        }
+        return;
+    }
+
+    let mut q = WholeQuarter {
+        groups: 0..n_groups,
+        base: 0,
+        buf: out,
+        r_dst: row_offsets,
+        pos: 0,
+        ri: 0,
+    };
+    for g in 0..n_groups {
+        let count = (num_rows - g * 64).min(64);
+        decode_whole_group(simd, anchors, ids, &mut q, g, count, &mut grp_bufs[0]);
+    }
+}
+
+#[inline(always)]
+fn decode_whole_group<S: Simd>(
+    simd: S,
+    anchors: &AnchorTable,
+    ids: &MiniBlockIds,
+    q: &mut WholeQuarter<'_>,
+    g: usize,
+    count: usize,
+    grp_ids: &mut [u32; 64],
+) {
+    let r_dst = &mut q.r_dst[q.ri..q.ri + count];
+    match ids.group_kind(g) {
+        GroupKind::Constant(c) => {
+            let slice = anchors.slice(c as usize);
+            let len = slice.len();
+            let mut abs = (q.base + q.pos) as u32;
+            for slot in r_dst.iter_mut() {
+                *slot = abs;
+                abs += len as u32;
+            }
+            if len > 0 && count > 0 {
+                q.buf[q.pos..q.pos + len].copy_from_slice(slice);
+                let total = len * count;
+                let mut filled = len;
+                while filled < total {
+                    let step = filled.min(total - filled);
+                    q.buf.copy_within(q.pos..q.pos + step, q.pos + filled);
+                    filled += step;
+                }
+                q.pos += total;
+            }
+        }
+        GroupKind::Packed => {
+            ids.unpack_group(g, count, grp_ids);
+            let lim = q.buf.len().saturating_sub(64);
+            let fast = anchors.max_len <= 64 && q.buf.len() >= 64;
+            for (slot, &id) in r_dst.iter_mut().zip(grp_ids.iter()).take(count) {
+                *slot = (q.base + q.pos) as u32;
+                let idx = id as usize;
+                q.pos = if fast && q.pos <= lim {
+                    copy_anchor_simd64(simd, anchors, idx, q.buf, q.pos)
+                } else {
+                    copy_anchor_exact(anchors, idx, q.buf, q.pos)
+                };
+            }
+        }
+    }
+    q.ri += count;
+}
+
+// ================================================================================================
+// FRAMED (`Direct` / `Stride8Prefix` / `PrefixDict`) 4-QUARTER SIMD DECODERS
+// ================================================================================================
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn decode_framed_simd<S: Simd>(
+    simd: S,
+    prefix: Option<&PrefixFrame>,
+    row_lens: &[u32],
+    row_out_offsets: &[u32],
+    residuals: &ResidualData,
+    num_rows: usize,
+    total_raw_bytes: usize,
+    enable_ilp4: bool,
+    out: &mut [u8],
+) {
+    match (prefix, residuals) {
+        (None, ResidualData::Empty) => {}
+        (None, ResidualData::Raw { payload, .. }) => {
+            out[..total_raw_bytes].copy_from_slice(&payload[..total_raw_bytes]);
+        }
+
+        // Direct + Sym (`U8` continuous 4-quarter / `U12` row-interleaved 4-quarter).
+        (
+            None,
+            ResidualData::Sym {
+                dict,
+                offsets,
+                payload,
+            },
+        ) => {
+            if enable_ilp4 && num_rows >= 16 {
+                let (k1, k2, k3) = (num_rows / 4, num_rows / 2, (num_rows * 3) / 4);
+                match dict.width {
+                    SymWidth::U8 => {
+                        let (q0, q1, q2, q3) = split_quarters(
+                            out,
+                            row_out_offsets[k1] as usize,
+                            row_out_offsets[k2] as usize,
+                            row_out_offsets[k3] as usize,
+                        );
+                        dict.decode_4quarter_u8(
+                            simd,
+                            &payload[0..offsets[k1] as usize],
+                            q0,
+                            &payload[offsets[k1] as usize..offsets[k2] as usize],
+                            q1,
+                            &payload[offsets[k2] as usize..offsets[k3] as usize],
+                            q2,
+                            &payload[offsets[k3] as usize..offsets[num_rows] as usize],
+                            q3,
+                        );
+                        return;
+                    }
+                    SymWidth::U12 => {
+                        let qs = make_quarters(out, row_out_offsets, num_rows, k1, k2, k3);
+                        decode_sym_rows_4quarter(
+                            simd,
+                            None,
+                            dict,
+                            row_lens,
+                            row_out_offsets,
+                            offsets,
+                            payload,
+                            qs,
+                        );
+                        return;
+                    }
+                }
+            }
+            for r in 0..num_rows {
+                let s = row_out_offsets[r] as usize;
+                let ps = offsets[r] as usize;
+                let pe = offsets[r + 1] as usize;
+                decode_sym_slice(
+                    simd,
+                    dict,
+                    &payload[ps..pe],
+                    &mut out[s..],
+                    row_lens[r] as usize,
+                );
+            }
+        }
+
+        // Direct + Nibble16 (4-quarter preloaded LUT + optional PFOR exception post-pass).
+        (
+            None,
+            ResidualData::Nibble16 {
+                alpha,
+                offsets,
+                payload,
+                exceptions,
+            },
+        ) => {
+            let regs = NibbleSimdRegs::load(simd, alpha);
+            let decode_row = |r: usize, base: usize, dst_q: &mut [u8]| {
+                let (ps, pe) = (offsets[r] as usize, offsets[r + 1] as usize);
+                if ps < pe {
+                    let len = row_lens[r] as usize;
+                    let local = row_out_offsets[r] as usize - base;
+                    decode_nibble16_simd(
+                        simd,
+                        &payload[ps..],
+                        len,
+                        regs,
+                        alpha,
+                        &mut dst_q[local..],
+                    );
+                }
+            };
+            if enable_ilp4 && num_rows >= 32 {
+                let qs = make_quarters(
+                    out,
+                    row_out_offsets,
+                    num_rows,
+                    num_rows / 4,
+                    num_rows / 2,
+                    (num_rows * 3) / 4,
+                );
+                run_4quarter_rows(qs, decode_row);
+            } else {
+                for r in 0..num_rows {
+                    decode_row(r, 0, out);
+                }
+            }
+            patch_direct_exceptions(exceptions.as_deref(), row_out_offsets, out);
+        }
+
+        // Direct + SkeletonNibble16 (4-quarter preloaded LUT + scatter + optional PFOR patch).
+        (
+            None,
+            ResidualData::SkeletonNibble16 {
+                alpha,
+                skeleton,
+                offsets,
+                payload,
+                exceptions,
+            },
+        ) => {
+            let regs = NibbleSimdRegs::load(simd, alpha);
+            let skel_regs = SkeletonSimdRegs::load(simd, skeleton);
+            let decode_row = |r: usize, base: usize, dst_q: &mut [u8]| {
+                let (ps, pe) = (offsets[r] as usize, offsets[r + 1] as usize);
+                if ps < pe {
+                    let local = row_out_offsets[r] as usize - base;
+                    let dst = &mut dst_q[local..];
+                    if skel_regs.fast && dst.len() >= 48 && pe - ps >= 16 {
+                        skeleton.decode_fast_simd(simd, &payload[ps..pe], regs, skel_regs, dst);
+                    } else {
+                        skeleton.decode_simd(simd, &payload[ps..pe], regs, alpha, dst);
+                    }
+                }
+            };
+            if enable_ilp4 && num_rows >= 32 {
+                let qs = make_quarters(
+                    out,
+                    row_out_offsets,
+                    num_rows,
+                    num_rows / 4,
+                    num_rows / 2,
+                    (num_rows * 3) / 4,
+                );
+                run_4quarter_rows(qs, decode_row);
+            } else {
+                for r in 0..num_rows {
+                    decode_row(r, 0, out);
+                }
+            }
+            patch_direct_exceptions(exceptions.as_deref(), row_out_offsets, out);
+        }
+
+        // Direct + Radix64 (4-quarter preloaded 64B LUT + optional PFOR exception post-pass).
+        (
+            None,
+            ResidualData::Radix64 {
+                alpha,
+                offsets,
+                payload,
+                exceptions,
+            },
+        ) => {
+            let regs = Radix64SimdRegs::load(simd, alpha);
+            let decode_row = |r: usize, base: usize, dst_q: &mut [u8]| {
+                let (ps, pe) = (offsets[r] as usize, offsets[r + 1] as usize);
+                if ps < pe {
+                    let len = row_lens[r] as usize;
+                    let local = row_out_offsets[r] as usize - base;
+                    decode_radix64_simd(
+                        simd,
+                        &payload[ps..],
+                        pe - ps,
+                        len,
+                        regs,
+                        alpha,
+                        &mut dst_q[local..],
+                    );
+                }
+            };
+            if enable_ilp4 && num_rows >= 32 {
+                let qs = make_quarters(
+                    out,
+                    row_out_offsets,
+                    num_rows,
+                    num_rows / 4,
+                    num_rows / 2,
+                    (num_rows * 3) / 4,
+                );
+                run_4quarter_rows(qs, decode_row);
+            } else {
+                for r in 0..num_rows {
+                    decode_row(r, 0, out);
+                }
+            }
+            patch_direct_exceptions(exceptions.as_deref(), row_out_offsets, out);
+        }
+
+        // PrefixFrame (`Stride8Prefix` or `PrefixDict`) + Sym -> 4-quarter token-interleaved ILP.
+        (
+            Some(p),
+            ResidualData::Sym {
+                dict,
+                offsets,
+                payload,
+            },
+        ) if enable_ilp4 && num_rows >= 32 => {
+            let k1 = (num_rows / 4) & !7;
+            let k2 = (num_rows / 2) & !7;
+            let k3 = ((num_rows * 3) / 4) & !7;
+            if k1 > 0 && k2 > k1 && k3 > k2 && k3 < num_rows {
+                let qs = make_quarters(out, row_out_offsets, num_rows, k1, k2, k3);
+                decode_sym_rows_4quarter(
+                    simd,
+                    Some(p),
+                    dict,
+                    row_lens,
+                    row_out_offsets,
+                    offsets,
+                    payload,
+                    qs,
+                );
+                return;
+            }
+            decode_prefix_general(simd, p, row_lens, row_out_offsets, residuals, num_rows, out);
+        }
+
+        (Some(p), _) => {
+            decode_prefix_general(simd, p, row_lens, row_out_offsets, residuals, num_rows, out);
+        }
+    }
+}
+
+/// Unified 4-quarter token-interleaved `Sym` decoder shared by `Direct+U12`, `Stride8Prefix+Sym`,
+/// and `PrefixDict+Sym`. Because `prefix` is passed as a compile-time `None`/`Some` to an
+/// `#[inline(always)]` callee, the prefix branch folds out completely on `Direct+U12`.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn decode_sym_rows_4quarter<S: Simd>(
+    simd: S,
+    prefix: Option<&PrefixFrame>,
+    dict: &SymDict,
+    row_lens: &[u32],
+    row_out_offsets: &[u32],
+    offsets: &[u32],
+    pay: &[u8],
+    [q0, q1, q2, q3]: [Quarter<'_>; 4],
+) {
+    let cap_mask = dict.cap_mask;
+    let lens = &dict.lens_pad;
+    let tbl = &dict.table16;
+    let pad = if prefix.is_some() { 64 } else { 32 };
+
+    let (mut i0, mut i1, mut i2, mut i3) = (
+        q0.range.start,
+        q1.range.start,
+        q2.range.start,
+        q3.range.start,
+    );
+    let (lim0, lim1, lim2, lim3) = (
+        q0.buf.len().saturating_sub(pad),
+        q1.buf.len().saturating_sub(pad),
+        q2.buf.len().saturating_sub(pad),
+        q3.buf.len().saturating_sub(pad),
+    );
+    let safe_q =
+        q0.buf.len() >= pad && q1.buf.len() >= pad && q2.buf.len() >= pad && q3.buf.len() >= pad;
+
+    if safe_q {
+        while i0 < q0.range.end && i1 < q1.range.end && i2 < q2.range.end && i3 < q3.range.end {
+            let mut p0 = row_out_offsets[i0] as usize - q0.base;
+            let mut p1 = row_out_offsets[i1] as usize - q1.base;
+            let mut p2 = row_out_offsets[i2] as usize - q2.base;
+            let mut p3 = row_out_offsets[i3] as usize - q3.base;
+            if row_out_offsets[i0 + 1] as usize - q0.base > lim0
+                || row_out_offsets[i1 + 1] as usize - q1.base > lim1
+                || row_out_offsets[i2 + 1] as usize - q2.base > lim2
+                || row_out_offsets[i3 + 1] as usize - q3.base > lim3
+            {
+                break;
+            }
+            if let Some(p) = prefix {
+                p0 += copy_prefix_simd(simd, p, i0, &mut q0.buf[p0..]);
+                p1 += copy_prefix_simd(simd, p, i1, &mut q1.buf[p1..]);
+                p2 += copy_prefix_simd(simd, p, i2, &mut q2.buf[p2..]);
+                p3 += copy_prefix_simd(simd, p, i3, &mut q3.buf[p3..]);
+            }
+
+            let (mut c0, ce0) = (offsets[i0] as usize, offsets[i0 + 1] as usize);
+            let (mut c1, ce1) = (offsets[i1] as usize, offsets[i1 + 1] as usize);
+            let (mut c2, ce2) = (offsets[i2] as usize, offsets[i2 + 1] as usize);
+            let (mut c3, ce3) = (offsets[i3] as usize, offsets[i3 + 1] as usize);
+
+            match dict.width {
+                SymWidth::U8 => {
+                    let (tbl256, lens256) = dict.tables_u8();
+                    while c0 < ce0 && c1 < ce1 && c2 < ce2 && c3 < ce3 {
+                        let (x0, x1, x2, x3) = (
+                            usize::from(pay[c0]),
+                            usize::from(pay[c1]),
+                            usize::from(pay[c2]),
+                            usize::from(pay[c3]),
+                        );
+                        u8x16::from_slice(simd, &tbl256[x0]).store_slice(&mut q0.buf[p0..p0 + 16]);
+                        u8x16::from_slice(simd, &tbl256[x1]).store_slice(&mut q1.buf[p1..p1 + 16]);
+                        u8x16::from_slice(simd, &tbl256[x2]).store_slice(&mut q2.buf[p2..p2 + 16]);
+                        u8x16::from_slice(simd, &tbl256[x3]).store_slice(&mut q3.buf[p3..p3 + 16]);
+                        p0 += usize::from(lens256[x0]);
+                        p1 += usize::from(lens256[x1]);
+                        p2 += usize::from(lens256[x2]);
+                        p3 += usize::from(lens256[x3]);
+                        c0 += 1;
+                        c1 += 1;
+                        c2 += 1;
+                        c3 += 1;
+                    }
+                    finish_u8_16(simd, &pay[c0..ce0], tbl256, lens256, &mut q0.buf[p0..]);
+                    finish_u8_16(simd, &pay[c1..ce1], tbl256, lens256, &mut q1.buf[p1..]);
+                    finish_u8_16(simd, &pay[c2..ce2], tbl256, lens256, &mut q2.buf[p2..]);
+                    finish_u8_16(simd, &pay[c3..ce3], tbl256, lens256, &mut q3.buf[p3..]);
+                }
+                SymWidth::U12 => {
+                    while c0 + 3 <= ce0 && c1 + 3 <= ce1 && c2 + 3 <= ce2 && c3 + 3 <= ce3 {
+                        let (a0, b0) =
+                            unpack_u12_pair([pay[c0], pay[c0 + 1], pay[c0 + 2]], cap_mask);
+                        let (a1, b1) =
+                            unpack_u12_pair([pay[c1], pay[c1 + 1], pay[c1 + 2]], cap_mask);
+                        let (a2, b2) =
+                            unpack_u12_pair([pay[c2], pay[c2 + 1], pay[c2 + 2]], cap_mask);
+                        let (a3, b3) =
+                            unpack_u12_pair([pay[c3], pay[c3 + 1], pay[c3 + 2]], cap_mask);
+                        u8x16::from_slice(simd, &tbl[a0]).store_slice(&mut q0.buf[p0..p0 + 16]);
+                        u8x16::from_slice(simd, &tbl[a1]).store_slice(&mut q1.buf[p1..p1 + 16]);
+                        u8x16::from_slice(simd, &tbl[a2]).store_slice(&mut q2.buf[p2..p2 + 16]);
+                        u8x16::from_slice(simd, &tbl[a3]).store_slice(&mut q3.buf[p3..p3 + 16]);
+                        p0 += usize::from(lens[a0]);
+                        p1 += usize::from(lens[a1]);
+                        p2 += usize::from(lens[a2]);
+                        p3 += usize::from(lens[a3]);
+                        u8x16::from_slice(simd, &tbl[b0]).store_slice(&mut q0.buf[p0..p0 + 16]);
+                        u8x16::from_slice(simd, &tbl[b1]).store_slice(&mut q1.buf[p1..p1 + 16]);
+                        u8x16::from_slice(simd, &tbl[b2]).store_slice(&mut q2.buf[p2..p2 + 16]);
+                        u8x16::from_slice(simd, &tbl[b3]).store_slice(&mut q3.buf[p3..p3 + 16]);
+                        p0 += usize::from(lens[b0]);
+                        p1 += usize::from(lens[b1]);
+                        p2 += usize::from(lens[b2]);
+                        p3 += usize::from(lens[b3]);
+                        c0 += 3;
+                        c1 += 3;
+                        c2 += 3;
+                        c3 += 3;
+                    }
+                    finish_u12_16(simd, &pay[c0..ce0], cap_mask, tbl, lens, &mut q0.buf[p0..]);
+                    finish_u12_16(simd, &pay[c1..ce1], cap_mask, tbl, lens, &mut q1.buf[p1..]);
+                    finish_u12_16(simd, &pay[c2..ce2], cap_mask, tbl, lens, &mut q2.buf[p2..]);
+                    finish_u12_16(simd, &pay[c3..ce3], cap_mask, tbl, lens, &mut q3.buf[p3..]);
+                }
+            }
+            i0 += 1;
+            i1 += 1;
+            i2 += 1;
+            i3 += 1;
+        }
+    }
+
+    for (range, base, buf) in [
+        (i0..q0.range.end, q0.base, q0.buf),
+        (i1..q1.range.end, q1.base, q1.buf),
+        (i2..q2.range.end, q2.base, q2.buf),
+        (i3..q3.range.end, q3.base, q3.buf),
+    ] {
+        for r in range {
+            let local = row_out_offsets[r] as usize - base;
+            let plen = prefix.map_or(0, |p| copy_prefix_simd(simd, p, r, &mut buf[local..]));
+            let (ps, pe) = (offsets[r] as usize, offsets[r + 1] as usize);
+            if ps != pe {
+                let rlen = row_lens[r] as usize - plen;
+                decode_sym_slice(simd, dict, &pay[ps..pe], &mut buf[local + plen..], rlen);
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn decode_prefix_general<S: Simd>(
+    simd: S,
+    prefix: &PrefixFrame,
+    row_lens: &[u32],
+    row_out_offsets: &[u32],
+    residuals: &ResidualData,
+    num_rows: usize,
+    out: &mut [u8],
+) {
+    let nib_regs = match residuals {
+        ResidualData::Nibble16 { alpha, .. } | ResidualData::SkeletonNibble16 { alpha, .. } => {
+            Some(NibbleSimdRegs::load(simd, alpha))
+        }
+        _ => None,
+    };
+    let r64_regs = match residuals {
+        ResidualData::Radix64 { alpha, .. } => Some(Radix64SimdRegs::load(simd, alpha)),
+        _ => None,
+    };
+    for r in 0..num_rows {
+        let start = row_out_offsets[r] as usize;
+        let plen = copy_prefix_simd(simd, prefix, r, &mut out[start..]);
+        let rlen = row_lens[r] as usize - plen;
+        if rlen == 0 {
+            continue;
+        }
+        let rdst = &mut out[start + plen..];
+        match residuals {
+            ResidualData::Empty => {}
+            ResidualData::Raw { offsets, payload } => {
+                let (ps, pe) = (offsets[r] as usize, offsets[r + 1] as usize);
+                rdst[..rlen].copy_from_slice(&payload[ps..pe]);
+            }
+            ResidualData::Sym {
+                dict,
+                offsets,
+                payload,
+            } => {
+                let (ps, pe) = (offsets[r] as usize, offsets[r + 1] as usize);
+                decode_sym_slice(simd, dict, &payload[ps..pe], rdst, rlen);
+            }
+            ResidualData::Nibble16 {
+                alpha,
+                offsets,
+                payload,
+                ..
+            } => {
+                let (ps, pe) = (offsets[r] as usize, offsets[r + 1] as usize);
+                if ps < pe {
+                    let Some(regs) = nib_regs else { unreachable!() };
+                    decode_nibble16_simd(simd, &payload[ps..], rlen, regs, alpha, rdst);
+                }
+            }
+            ResidualData::SkeletonNibble16 {
+                alpha,
+                skeleton,
+                offsets,
+                payload,
+                ..
+            } => {
+                let (ps, pe) = (offsets[r] as usize, offsets[r + 1] as usize);
+                if ps < pe {
+                    let Some(regs) = nib_regs else { unreachable!() };
+                    skeleton.decode_simd(simd, &payload[ps..pe], regs, alpha, rdst);
+                }
+            }
+            ResidualData::Radix64 {
+                alpha,
+                offsets,
+                payload,
+                ..
+            } => {
+                let (ps, pe) = (offsets[r] as usize, offsets[r + 1] as usize);
+                if ps < pe {
+                    let Some(regs) = r64_regs else { unreachable!() };
+                    decode_radix64_simd(simd, &payload[ps..], pe - ps, rlen, regs, alpha, rdst);
+                }
+            }
+        }
+    }
+    if let Some(ex) = residuals.exceptions() {
+        for (r, raw) in ex.iter() {
+            let s = row_out_offsets[r] as usize + prefix.prefix_len(r);
+            out[s..s + raw.len()].copy_from_slice(raw);
+        }
+    }
+}
+
+#[inline(always)]
+fn copy_prefix_simd<S: Simd>(simd: S, prefix: &PrefixFrame, r: usize, dst: &mut [u8]) -> usize {
+    let (a_off, plen) = prefix.anchor_off_and_len(r);
+    if plen == 0 {
+        return 0;
+    }
+    if plen <= 64 && dst.len() >= 64 {
+        u8x32::from_slice(simd, &prefix.anchors.data[a_off..a_off + 32])
+            .store_slice(&mut dst[0..32]);
+        if plen > 32 {
+            u8x32::from_slice(simd, &prefix.anchors.data[a_off + 32..a_off + 64])
+                .store_slice(&mut dst[32..64]);
+        }
+    } else {
+        dst[..plen].copy_from_slice(&prefix.anchors.data[a_off..a_off + plen]);
+    }
+    plen
+}
+
+#[inline(always)]
+fn copy_prefix_fast(prefix: &PrefixFrame, r: usize, dst: &mut [u8]) -> usize {
+    let (a_off, plen) = prefix.anchor_off_and_len(r);
+    if plen == 0 {
+        return 0;
+    }
+    copy_padded_slice(&prefix.anchors.data[a_off..], plen, dst);
+    plen
+}
+
+#[inline(always)]
+fn decode_sym_slice<S: Simd>(simd: S, dict: &SymDict, comp: &[u8], dst: &mut [u8], rlen: usize) {
+    if dst.len() >= rlen + 16 {
+        match dict.width {
+            SymWidth::U8 => {
+                dict.decode_u8_single(simd, comp, dst);
+            }
+            SymWidth::U12 => {
+                dict.decode_u12_single(simd, comp, dst);
+            }
+        }
+    } else {
+        decode_sym_exact(dict, comp, dst);
+    }
+}
+
+#[inline(always)]
+fn decode_sym_exact(dict: &SymDict, comp: &[u8], dst: &mut [u8]) {
+    let mut pos = 0usize;
+    match dict.width {
+        SymWidth::U8 => dict.finish_u8_safe(comp, dst, 0),
+        SymWidth::U12 => {
+            let mask = dict.cap_mask;
+            let (triples, rem) = comp.as_chunks::<3>();
+            for ch in triples {
+                let (c0, c1) = unpack_u12_pair(*ch, mask);
+                let p0 = dict.phrase(c0);
+                dst[pos..pos + p0.len()].copy_from_slice(p0);
+                pos += p0.len();
+                let p1 = dict.phrase(c1);
+                dst[pos..pos + p1.len()].copy_from_slice(p1);
+                pos += p1.len();
+            }
+            if rem.len() >= 2 {
+                let p0 = dict.phrase(unpack_u12_single(rem[0], rem[1], mask));
+                dst[pos..pos + p0.len()].copy_from_slice(p0);
+            }
+        }
     }
 }
 

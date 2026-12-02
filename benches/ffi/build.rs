@@ -11,7 +11,7 @@ fn main() {
     let vendor = root.join(".bench_vendor");
 
     // `.bench_vendor/` holds the prebuilt upstream C++ libraries and is not committed. Without it
-    // (e.g. CI) skip the shims: checks and tests still build, and only linking the `vectra`
+    // (e.g. CI) skip the shims: checks and tests still build, and only linking the `frse`
     // bench or this crate's own tests fails, with undefined `off_*` symbols.
     println!("cargo:rerun-if-changed={}", vendor.display());
     if !vendor.is_dir() {

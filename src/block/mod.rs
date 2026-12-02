@@ -1,8 +1,9 @@
-//! Unified `VectraCodec` and `VectraBlock` implementation.
+//! Unified `FrseCodec` and `FrseBlock` implementation.
 //!
 //! Splits responsibilities into four focused submodules:
-//! - [`encode`]: Structural sampling, anchor frame selection, radix/dictionary training, and encoding.
-//! - [`wire`]: Exact `VCT1` serialization and hardened, panic-free untrusted deserialization.
+//! - [`encode`]: Structural sampling, 1-hop anchor frame selection, radix/dictionary training,
+//!   and uniform residual encoding (with PFOR-style sparse exception patching on radix modes).
+//! - [`wire`]: Exact `FRSE` serialization (`WireSink`) and hardened, panic-free deserialization.
 //! - [`decode`]: 4-quarter ILP `fearless_simd` sequential decoding and strict `O(1)` random access.
 //! - [`query`]: Compressed-domain equality, prefix, range, hashing, and exact `CONTAINS` execution.
 
@@ -11,28 +12,29 @@ mod encode;
 mod query;
 mod wire;
 
+use std::sync::Arc;
+
 use crate::config::{AblationFlags, CodecConfig, CodecError};
 use crate::mini_block::MiniBlockIds;
-use crate::radix::RadixModel;
+use crate::radix::{Alpha16, Alpha64, RadixExceptions, SkeletonTemplate};
 use crate::sym::{SeedDictionary, SymDict, SymWidth};
 
-pub(super) const WIRE_MAGIC: [u8; 4] = *b"VCT1";
+pub(super) const WIRE_MAGIC: [u8; 4] = *b"FRSE";
 
-/// Per-row residual representation tag (one 4-bit nibble per row on the wire, or a single byte
-/// when every row shares the same mode).
+/// Uniform block-level residual representation tag (ordered by information-theoretic code rate).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResidualMode {
-    /// Zero-length residual (entire row represented by prefix or empty string).
+    /// Zero-length residuals (`WholeDict`, empty block, or all-empty residuals).
     Empty = 0,
-    /// Zero-escape phrase dictionary codes (`Sym8` / `Sym12` / `Sym16Wide` / `BitPacked`).
-    Sym = 1,
-    /// 4-bit nibble-packed 16-character alphabet.
-    Nibble16 = 2,
     /// Fixed-length delimiter skeleton template + 4-bit nibble-packed variable positions.
-    SkeletonNibble16 = 3,
-    /// 6-bit packed 64-character alphabet.
-    Radix64 = 4,
+    SkeletonNibble16 = 1,
+    /// 4-bit nibble-packed 16-character alphabet (`|Σ| <= 16`, 2.0x).
+    Nibble16 = 2,
+    /// 6-bit packed 64-character alphabet (`|Σ| <= 64`, 1.33x, Base64/Base62/ULID/JWT).
+    Radix64 = 3,
+    /// Zero-escape phrase dictionary codes (`SymWidth::U8` or `SymWidth::U12`).
+    Sym = 4,
     /// Uncompressed literal bytes.
     Raw = 5,
 }
@@ -44,10 +46,10 @@ impl TryFrom<u8> for ResidualMode {
     fn try_from(tag: u8) -> Result<Self, Self::Error> {
         match tag {
             0 => Ok(Self::Empty),
-            1 => Ok(Self::Sym),
+            1 => Ok(Self::SkeletonNibble16),
             2 => Ok(Self::Nibble16),
-            3 => Ok(Self::SkeletonNibble16),
-            4 => Ok(Self::Radix64),
+            3 => Ok(Self::Radix64),
+            4 => Ok(Self::Sym),
             5 => Ok(Self::Raw),
             _ => Err(CodecError::InvalidTag {
                 field: "ResidualMode",
@@ -63,11 +65,11 @@ impl TryFrom<u8> for ResidualMode {
 pub enum AnchorMode {
     /// Whole-value dictionary (compressed anchor table + `O(1)` 64-row RLE/bit-packed IDs).
     WholeDict = 0,
-    /// Stride-8 local anchors (every 8th row is an anchor; others share prefix + residual).
+    /// Stride-8 local prefix frame (every 8th row is an anchor; others share prefix + residual).
     Stride8Prefix = 1,
-    /// Mined top frequent prefixes (unsorted URLs, JSON logs, UTF-8) + residual.
-    MinedPrefix = 2,
-    /// Direct residual coding (no prefix anchors).
+    /// Global prefix dictionary (up to 255 frequent shared prefixes + anchor `0 = ""`, 1B/row).
+    PrefixDict = 2,
+    /// Identity frame (no prefix anchors; direct uniform residual coding).
     Direct = 3,
 }
 
@@ -79,7 +81,7 @@ impl TryFrom<u8> for AnchorMode {
         match tag {
             0 => Ok(Self::WholeDict),
             1 => Ok(Self::Stride8Prefix),
-            2 => Ok(Self::MinedPrefix),
+            2 => Ok(Self::PrefixDict),
             3 => Ok(Self::Direct),
             _ => Err(CodecError::InvalidTag {
                 field: "AnchorMode",
@@ -91,13 +93,13 @@ impl TryFrom<u8> for AnchorMode {
 
 /// Top-level configurable codec entry point.
 ///
-/// `VectraCodec::default()` uses zero-config defaults (`CodecConfig::default()`).
+/// `FrseCodec::default()` uses zero-config defaults (`CodecConfig::default()`).
 #[derive(Debug, Clone, Copy, Default)]
-pub struct VectraCodec {
+pub struct FrseCodec {
     config: CodecConfig,
 }
 
-impl VectraCodec {
+impl FrseCodec {
     /// Create a codec with explicit [`CodecConfig`].
     #[must_use]
     pub const fn with_config(config: CodecConfig) -> Self {
@@ -116,20 +118,212 @@ impl VectraCodec {
     ///
     /// Panics if any row, or the block as a whole, exceeds `u32::MAX` bytes.
     #[must_use]
-    pub fn encode(&self, rows: &[&[u8]]) -> VectraBlock {
-        VectraBlock::encode_internal(rows, &self.config, None)
+    pub fn encode(&self, rows: &[&[u8]]) -> FrseBlock {
+        FrseBlock::encode_internal(rows, &self.config, None)
     }
 
-    /// Encode a block using a pretrained column-level [`SeedDictionary`] from
-    /// [`WarehouseProfiler`](crate::WarehouseProfiler).
+    /// Encode a block using a pretrained column-level [`SeedDictionary`].
     ///
     /// # Panics
     ///
     /// Panics if any row, or the block as a whole, exceeds `u32::MAX` bytes.
     #[must_use]
-    pub fn encode_with_seed(&self, rows: &[&[u8]], seed: &SeedDictionary) -> VectraBlock {
-        VectraBlock::encode_internal(rows, &self.config, Some(seed))
+    pub fn encode_with_seed(&self, rows: &[&[u8]], seed: &SeedDictionary) -> FrseBlock {
+        FrseBlock::encode_internal(rows, &self.config, Some(seed))
     }
+}
+
+/// Materialized anchor table (`+64B` padded for SIMD loads) plus verbatim wire payload.
+#[derive(Debug, Clone)]
+pub(super) struct AnchorTable {
+    /// Materialized anchor bytes (padded `+64B`).
+    pub(super) data: Vec<u8>,
+    /// Prefix-sum byte offsets (`n_anchors + 1`).
+    pub(super) offsets: Vec<u32>,
+    /// Precomputed FNV-1a hashes (populated for `WholeDict`, empty for prefix frames).
+    pub(super) hashes: Vec<u64>,
+    /// Verbatim wire bytes (either `SymDict`-compressed or raw `data`).
+    pub(super) wire_payload: Vec<u8>,
+    pub(super) wire_compressed: bool,
+    /// Maximum byte length of any anchor in this table.
+    pub(super) max_len: usize,
+}
+
+impl AnchorTable {
+    #[inline(always)]
+    pub(super) fn count(&self) -> usize {
+        self.offsets.len().saturating_sub(1)
+    }
+
+    #[inline(always)]
+    pub(super) fn len_of(&self, id: usize) -> usize {
+        (self.offsets[id + 1] - self.offsets[id]) as usize
+    }
+
+    #[inline(always)]
+    pub(super) fn slice(&self, id: usize) -> &[u8] {
+        let s = self.offsets[id] as usize;
+        let e = self.offsets[id + 1] as usize;
+        &self.data[s..e]
+    }
+}
+
+/// Prefix indexing strategy inside a [`PrefixFrame`].
+#[derive(Debug, Clone)]
+pub(super) enum PrefixIndex {
+    /// Local stride-8 anchor (`anchor_id = row >> 3`) with variable per-row prefix length.
+    Stride8 { prefix_lens: Vec<u16> },
+    /// Global prefix dictionary (`anchor_id = row_anchors[row]`, exact full-anchor match;
+    /// anchor `0` is always the empty prefix `""`).
+    Dict { row_anchors: Vec<u8> },
+}
+
+/// Unified 1-hop prefix frame shared by `Stride8Prefix` and `PrefixDict`.
+#[derive(Debug, Clone)]
+pub(super) struct PrefixFrame {
+    pub(super) anchors: AnchorTable,
+    pub(super) index: PrefixIndex,
+}
+
+impl PrefixFrame {
+    #[inline(always)]
+    pub(super) const fn mode(&self) -> AnchorMode {
+        match self.index {
+            PrefixIndex::Stride8 { .. } => AnchorMode::Stride8Prefix,
+            PrefixIndex::Dict { .. } => AnchorMode::PrefixDict,
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn anchor_id(&self, row_id: usize) -> usize {
+        match &self.index {
+            PrefixIndex::Stride8 { .. } => row_id >> 3,
+            PrefixIndex::Dict { row_anchors } => usize::from(row_anchors[row_id]),
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn prefix_len(&self, row_id: usize) -> usize {
+        match &self.index {
+            PrefixIndex::Stride8 { prefix_lens } => usize::from(prefix_lens[row_id]),
+            PrefixIndex::Dict { row_anchors } => {
+                self.anchors.len_of(usize::from(row_anchors[row_id]))
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn prefix_slice(&self, row_id: usize) -> &[u8] {
+        match &self.index {
+            PrefixIndex::Stride8 { prefix_lens } => {
+                let plen = usize::from(prefix_lens[row_id]);
+                let a_off = self.anchors.offsets[row_id >> 3] as usize;
+                &self.anchors.data[a_off..a_off + plen]
+            }
+            PrefixIndex::Dict { row_anchors } => {
+                self.anchors.slice(usize::from(row_anchors[row_id]))
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn anchor_off_and_len(&self, row_id: usize) -> (usize, usize) {
+        match &self.index {
+            PrefixIndex::Stride8 { prefix_lens } => (
+                self.anchors.offsets[row_id >> 3] as usize,
+                usize::from(prefix_lens[row_id]),
+            ),
+            PrefixIndex::Dict { row_anchors } => {
+                let id = usize::from(row_anchors[row_id]);
+                let off = self.anchors.offsets[id] as usize;
+                (off, self.anchors.offsets[id + 1] as usize - off)
+            }
+        }
+    }
+}
+
+/// Typed uniform block-level residual payload (each variant fits in one cache line).
+#[derive(Debug, Clone)]
+pub(super) enum ResidualData {
+    Empty,
+    SkeletonNibble16 {
+        alpha: Box<Alpha16>,
+        skeleton: Box<SkeletonTemplate>,
+        offsets: Vec<u32>,
+        /// 4-bit packed variable-position stream (padded `+32B` for SIMD loads).
+        payload: Vec<u8>,
+        /// Optional PFOR-style sparse exception patch table (`None` for clean blocks).
+        exceptions: Option<Box<RadixExceptions>>,
+    },
+    Nibble16 {
+        alpha: Box<Alpha16>,
+        offsets: Vec<u32>,
+        /// 4-bit packed nibble stream (padded `+32B` for SIMD loads).
+        payload: Vec<u8>,
+        /// Optional PFOR-style sparse exception patch table (`None` for clean blocks).
+        exceptions: Option<Box<RadixExceptions>>,
+    },
+    Radix64 {
+        alpha: Box<Alpha64>,
+        offsets: Vec<u32>,
+        /// 6-bit packed radix stream (padded `+32B` for SIMD loads).
+        payload: Vec<u8>,
+        /// Optional PFOR-style sparse exception patch table (`None` for clean blocks).
+        exceptions: Option<Box<RadixExceptions>>,
+    },
+    Sym {
+        dict: Arc<SymDict>,
+        offsets: Vec<u32>,
+        /// Compressed symbol stream (padded `+32B` for SIMD loads).
+        payload: Vec<u8>,
+    },
+    Raw {
+        offsets: Vec<u32>,
+        /// Raw literal bytes (padded `+32B`).
+        payload: Vec<u8>,
+    },
+}
+
+impl ResidualData {
+    #[inline(always)]
+    pub(super) const fn mode(&self) -> ResidualMode {
+        match self {
+            Self::Empty => ResidualMode::Empty,
+            Self::SkeletonNibble16 { .. } => ResidualMode::SkeletonNibble16,
+            Self::Nibble16 { .. } => ResidualMode::Nibble16,
+            Self::Radix64 { .. } => ResidualMode::Radix64,
+            Self::Sym { .. } => ResidualMode::Sym,
+            Self::Raw { .. } => ResidualMode::Raw,
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn exceptions(&self) -> Option<&RadixExceptions> {
+        match self {
+            Self::SkeletonNibble16 { exceptions, .. }
+            | Self::Nibble16 { exceptions, .. }
+            | Self::Radix64 { exceptions, .. } => exceptions.as_deref(),
+            Self::Empty | Self::Sym { .. } | Self::Raw { .. } => None,
+        }
+    }
+}
+
+/// Typed internal block storage eliminating mode-specific Option/empty-Vec clutter.
+#[derive(Debug, Clone)]
+pub(super) enum BlockData {
+    WholeDict {
+        anchors: AnchorTable,
+        ids: MiniBlockIds,
+        /// Byte offset at the start of each 64-row mini-block (`n_groups + 1`), enabling
+        /// `O(wire_bytes)` deserialization memory and 4-quarter ILP decode.
+        group_out_offsets: Vec<u32>,
+    },
+    Framed {
+        prefix: Option<PrefixFrame>,
+        row_lens: Vec<u32>,
+        row_out_offsets: Vec<u32>,
+        residuals: ResidualData,
+    },
 }
 
 /// A self-describing compressed columnar string block with strict `O(1)` random access
@@ -139,50 +333,22 @@ impl VectraCodec {
 ///
 /// Every method taking a `row_id` (or `id_a` / `id_b`) panics if it is `>= self.num_rows()`.
 #[derive(Debug, Clone)]
-pub struct VectraBlock {
+pub struct FrseBlock {
     /// Decode/query-time research toggles (`enable_ilp4`, `enable_compressed_queries`). Not
-    /// serialized: blocks from [`VectraBlock::from_bytes`] always use the defaults.
+    /// serialized: blocks from [`FrseBlock::from_bytes`] always use the defaults.
     pub(super) ablations: AblationFlags,
-    pub(super) anchor_mode: AnchorMode,
     pub(super) num_rows: usize,
     pub(super) total_raw_bytes: usize,
-    /// `WholeDict` mode: `O(1)` 64-row mini-blocks of dictionary IDs.
-    pub(super) whole_ids: Option<MiniBlockIds>,
-    /// Materialized anchor table bytes (padded `+64B` for SIMD loads); compressed on wire.
-    pub(super) anchor_data: Vec<u8>,
-    pub(super) anchor_offsets: Vec<u32>,
-    /// Precomputed anchor hashes (for `O(1)` `hash_row` in `WholeDict`).
-    pub(super) anchor_hashes: Vec<u64>,
-    /// Serialized anchor payload bytes stored verbatim on the wire.
-    pub(super) anchor_wire_payload: Vec<u8>,
-    pub(super) anchor_wire_compressed: bool,
-    /// Per-row anchor ID (for `MinedPrefix`; `u8::MAX` = no prefix anchor).
-    pub(super) row_anchor_id: Vec<u8>,
-    /// Per-row prefix length (for `Stride8Prefix` and `MinedPrefix`).
-    pub(super) row_prefix_len: Vec<u16>,
-    /// Exact uncompressed byte lengths per row (strict `O(1)` `byte_len`).
-    pub(super) row_lens: Vec<u32>,
-    /// Precomputed output offsets (`num_rows + 1`) for 4-quarter ILP decoding.
-    pub(super) row_out_offsets: Vec<u32>,
-    /// Homogeneous residual mode (`Some(mode)` iff every row shares the same residual mode).
-    pub(super) uniform_mode: Option<ResidualMode>,
-    /// Per-row residual mode; empty when `uniform_mode.is_some()`.
-    pub(super) row_modes: Vec<ResidualMode>,
-    /// Residual payload offsets (`num_rows + 1`).
-    pub(super) row_payload_offsets: Vec<u32>,
-    /// Residual encoded payload bytes (padded `+32B` for SIMD loads).
-    pub(super) payload: Vec<u8>,
-    /// Zero-escape phrase dictionary (`Sym8` / `Sym12` / `Sym16Wide` / `BitPacked`).
-    pub(super) sym_dict: SymDict,
-    /// True iff `sym_dict` is supplied externally via a shared column [`SeedDictionary`].
-    pub(super) uses_external_seed: bool,
-    /// Discovered algebraic radix model (`Nibble16`, `Radix64`, `SkeletonNibble16`).
-    pub(super) radix: RadixModel,
+    /// Block-level symbol dictionary shared by compressed anchors and/or `ResidualData::Sym`.
+    pub(super) sym_dict: Option<Arc<SymDict>>,
+    /// If `Some(fp)`, `sym_dict` is supplied externally via a [`SeedDictionary`] matching `fp`.
+    pub(super) external_seed_fingerprint: Option<u64>,
+    pub(super) data: BlockData,
     /// Exact serialized wire byte count (`== self.to_bytes().len()`).
     pub(super) wire_bytes: usize,
 }
 
-impl VectraBlock {
+impl FrseBlock {
     /// Exact total compressed bytes on the wire (`== self.to_bytes().len()`).
     #[inline]
     #[must_use]
@@ -215,28 +381,50 @@ impl VectraBlock {
     #[inline]
     #[must_use]
     pub const fn anchor_mode(&self) -> AnchorMode {
-        self.anchor_mode
+        match &self.data {
+            BlockData::WholeDict { .. } => AnchorMode::WholeDict,
+            BlockData::Framed { prefix, .. } => match prefix {
+                Some(p) => p.mode(),
+                None => AnchorMode::Direct,
+            },
+        }
     }
 
-    /// Homogeneous residual mode if all rows use the same mode, or `None` for mixed blocks.
+    /// Uniform residual mode for this block (`ResidualMode::Empty` for `WholeDict` or empty blocks).
     #[inline]
     #[must_use]
-    pub const fn uniform_mode(&self) -> Option<ResidualMode> {
-        self.uniform_mode
+    pub const fn residual_mode(&self) -> ResidualMode {
+        match &self.data {
+            BlockData::WholeDict { .. } => ResidualMode::Empty,
+            BlockData::Framed { residuals, .. } => residuals.mode(),
+        }
     }
 
-    /// Code width of this block's phrase dictionary.
+    /// Number of PFOR sparse exception rows stored alongside a radix residual mode (`0` for clean
+    /// radix blocks and all non-radix blocks).
     #[inline]
     #[must_use]
-    pub const fn sym_width(&self) -> SymWidth {
-        self.sym_dict.width
+    pub fn radix_exception_count(&self) -> usize {
+        match &self.data {
+            BlockData::WholeDict { .. } => 0,
+            BlockData::Framed { residuals, .. } => {
+                residuals.exceptions().map_or(0, RadixExceptions::len)
+            }
+        }
+    }
+
+    /// Code width of this block's phrase dictionary (`SymWidth::U8` if no dictionary is used).
+    #[inline]
+    #[must_use]
+    pub fn sym_width(&self) -> SymWidth {
+        self.sym_dict.as_deref().map_or(SymWidth::U8, |d| d.width)
     }
 
     /// Number of symbols in this block's phrase dictionary (`0` if unused).
     #[inline]
     #[must_use]
-    pub const fn sym_count(&self) -> usize {
-        self.sym_dict.n_syms
+    pub fn sym_count(&self) -> usize {
+        self.sym_dict.as_deref().map_or(0, |d| d.n_syms)
     }
 
     /// Returns `true` if this block omits its dictionary on the wire because it references a
@@ -244,129 +432,18 @@ impl VectraBlock {
     #[inline]
     #[must_use]
     pub const fn uses_external_seed(&self) -> bool {
-        self.uses_external_seed
+        self.external_seed_fingerprint.is_some()
     }
 
     /// Maximum uncompressed row byte length in this block (useful for sizing scratch buffers).
     #[inline]
     #[must_use]
     pub fn max_row_len(&self) -> usize {
-        self.row_lens.iter().copied().max().unwrap_or(0) as usize
-    }
-
-    #[inline(always)]
-    pub(super) fn all_sym_or_empty(&self) -> bool {
-        match self.uniform_mode {
-            Some(ResidualMode::Sym | ResidualMode::Empty) => true,
-            Some(_) => false,
-            None => self
-                .row_modes
-                .iter()
-                .all(|&m| matches!(m, ResidualMode::Sym | ResidualMode::Empty)),
-        }
-    }
-
-    #[inline(always)]
-    pub(super) fn row_mode(&self, row_id: usize) -> ResidualMode {
-        if let Some(um) = self.uniform_mode {
-            um
-        } else {
-            self.row_modes[row_id]
-        }
-    }
-
-    #[inline(always)]
-    pub(super) fn prefix_slice(&self, row_id: usize) -> Option<&[u8]> {
-        match self.anchor_mode {
-            AnchorMode::Stride8Prefix => {
-                let plen = usize::from(self.row_prefix_len[row_id]);
-                let a_off = self.anchor_offsets[row_id >> 3] as usize;
-                Some(&self.anchor_data[a_off..a_off + plen])
+        match &self.data {
+            BlockData::WholeDict { anchors, .. } => anchors.max_len,
+            BlockData::Framed { row_lens, .. } => {
+                row_lens.iter().copied().max().unwrap_or(0) as usize
             }
-            AnchorMode::MinedPrefix => {
-                let aid = self.row_anchor_id[row_id];
-                if aid == u8::MAX {
-                    None
-                } else {
-                    let plen = usize::from(self.row_prefix_len[row_id]);
-                    let a_off = self.anchor_offsets[usize::from(aid)] as usize;
-                    Some(&self.anchor_data[a_off..a_off + plen])
-                }
-            }
-            AnchorMode::WholeDict | AnchorMode::Direct => None,
         }
     }
-}
-
-/// Fast 8-byte word-wise longest common prefix length.
-#[inline]
-pub(crate) fn lcp_len(a: &[u8], b: &[u8]) -> usize {
-    let n = a.len().min(b.len());
-    let mut i = 0usize;
-    while i + 8 <= n {
-        let wa = u64::from_le_bytes([
-            a[i],
-            a[i + 1],
-            a[i + 2],
-            a[i + 3],
-            a[i + 4],
-            a[i + 5],
-            a[i + 6],
-            a[i + 7],
-        ]);
-        let wb = u64::from_le_bytes([
-            b[i],
-            b[i + 1],
-            b[i + 2],
-            b[i + 3],
-            b[i + 4],
-            b[i + 5],
-            b[i + 6],
-            b[i + 7],
-        ]);
-        let x = wa ^ wb;
-        if x != 0 {
-            return i + (x.trailing_zeros() >> 3) as usize;
-        }
-        i += 8;
-    }
-    while i < n && a[i] == b[i] {
-        i += 1;
-    }
-    i
-}
-
-#[inline]
-pub(super) fn fnv1a_64(bytes: &[u8]) -> u64 {
-    let mut h = 0xCBF2_9CE4_8422_2325u64;
-    for &b in bytes {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0000_0100_0000_01B3);
-    }
-    h
-}
-
-#[inline]
-pub(super) fn find_substring_pos(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() {
-        return Some(0);
-    }
-    if needle.len() > haystack.len() {
-        return None;
-    }
-    let first = needle[0];
-    let last = haystack.len() - needle.len();
-    let mut i = 0usize;
-    while i <= last {
-        if haystack[i] == first && haystack[i..i + needle.len()] == *needle {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
-}
-
-#[inline]
-pub(super) fn slice_contains(haystack: &[u8], needle: &[u8]) -> bool {
-    find_substring_pos(haystack, needle).is_some()
 }

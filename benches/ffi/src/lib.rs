@@ -3,7 +3,7 @@
 //! - `Hedi-Chehaidar/optfsst` (`OfficialOptFsst8`, `OfficialOptFsst12`)
 //! - `gargiulofrancesco/onpair_cpp` (`OfficialOnPair`)
 //!
-//! Used ONLY by the benchmark harness so the `vectra` library remains 100% safe Rust
+//! Used ONLY by the benchmark harness so the `frse` library remains 100% safe Rust
 //! (`#![deny(unsafe_code)]`, zero platform intrinsics, zero FFI).
 
 use std::ptr::NonNull;

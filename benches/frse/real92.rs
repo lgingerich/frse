@@ -10,8 +10,8 @@ use std::time::Instant;
 
 use crate::baselines::{BaselineBlock, BaselineKind};
 use crate::corpus::{Regime, generate_column};
+use frse::{FrseBlock, FrseCodec};
 use official_baselines::{OfficialFsst8, OfficialFsst12, OfficialOnPair, flatten_rows};
-use vectra::{VectraBlock, VectraCodec};
 
 #[derive(Clone, Copy, Debug, Default)]
 struct Metric {
@@ -28,8 +28,8 @@ struct DatasetRow {
     name: String,
     n_rows: usize,
     raw_bytes: usize,
-    vectra_mode: String,
-    vectra: Metric,
+    frse_mode: String,
+    frse: Metric,
     fsst8: Metric,
     optfsst8: Metric,
     fsst12: Metric,
@@ -39,7 +39,7 @@ struct DatasetRow {
     delta_ba: Metric,
     lz4: Metric,
     zstd3: Metric,
-    vectra_contains_gbps: f64,
+    frse_contains_gbps: f64,
     onpair_contains_gbps: f64,
 }
 
@@ -106,7 +106,7 @@ fn verify_flat(name: &str, expected: &[&[u8]], flat: &[u8], offs: &[u32]) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn bench_vectra(
+fn bench_frse(
     blocks: &[Vec<&[u8]>],
     raw_bytes: usize,
     ra_ids: &[u32],
@@ -115,8 +115,8 @@ fn bench_vectra(
     row_buf: &mut Vec<u8>,
     cs: &mut u64,
     min_bench_secs: f64,
-) -> (Metric, Vec<VectraBlock>, String) {
-    let codec = VectraCodec::default();
+) -> (Metric, Vec<FrseBlock>, String) {
+    let codec = FrseCodec::default();
     let t_enc = Instant::now();
     let mut enc_blocks = Vec::with_capacity(blocks.len());
     let mut comp_bytes = 0usize;
@@ -131,7 +131,7 @@ fn bench_vectra(
     // Verify exact roundtrip on block 0
     if let (Some(b0), Some(r0)) = (enc_blocks.first(), blocks.first()) {
         b0.decode_all(out, offs);
-        verify_flat("Vectra", r0, out, offs);
+        verify_flat("FRSE", r0, out, offs);
     }
 
     let mut iters = 0usize;
@@ -169,7 +169,7 @@ fn bench_vectra(
             assert_eq!(
                 &row_buf[..len],
                 r0[r as usize],
-                "Vectra decode_row_into_slice mismatch"
+                "FRSE decode_row_into_slice mismatch"
             );
         }
     }
@@ -188,7 +188,7 @@ fn bench_vectra(
     let mode = format!(
         "{:?}/{:?}/{:?}({})",
         b0.anchor_mode(),
-        b0.uniform_mode(),
+        b0.residual_mode(),
         b0.sym_width(),
         b0.sym_count()
     );
@@ -483,7 +483,7 @@ fn geomean(vals: impl Iterator<Item = f64>) -> f64 {
 /// Head-to-head benchmark on the 8 synthetic regimes against OFFICIAL C++ baselines.
 pub fn run_official_synth() {
     println!(
-        "=== OFFICIAL C++ BASELINES vs VectraCodec::default() (8 Synthetic Regimes, 4 MB/regime, 1 MB blocks) ==="
+        "=== OFFICIAL C++ BASELINES vs FrseCodec::default() (8 Synthetic Regimes, 4 MB/regime, 1 MB blocks) ==="
     );
     let col_bytes = 4 * 1024 * 1024;
     let mut out = Vec::with_capacity(2 * 1024 * 1024);
@@ -503,7 +503,7 @@ pub fn run_official_synth() {
         let ra_ids = gen_ra_indices(blocks[0].len(), 10_000);
         let needle = pick_needle(&blocks[0]);
 
-        let (m_vec, vec_blocks, vmode) = bench_vectra(
+        let (m_vec, vec_blocks, vmode) = bench_frse(
             &blocks,
             raw_bytes,
             &ra_ids,
@@ -650,7 +650,7 @@ pub fn run_official_synth() {
         let op_ct = (raw_bytes as f64 * q_iters as f64) / t_oc.elapsed().as_secs_f64() / 1e9;
 
         println!(
-            "\n--- {} ({} rows, {:.2} MB raw) | Vectra: {} ---",
+            "\n--- {} ({} rows, {:.2} MB raw) | FRSE: {} ---",
             regime.name(),
             col.len(),
             raw_bytes as f64 / 1e6,
@@ -662,7 +662,7 @@ pub fn run_official_synth() {
         );
         println!("{}", "-".repeat(70));
         for (lbl, m) in [
-            ("Vectra", m_vec),
+            ("FRSE", m_vec),
             ("Off-FSST8", m_fsst8),
             ("Off-OptFSST8", m_opt8),
             ("Off-FSST12", m_fsst12),
@@ -679,7 +679,7 @@ pub fn run_official_synth() {
             );
         }
         println!(
-            "  Compressed contains({:?}, matches={}): Vectra={:.2} GB/s vs Off-OnPair16={:.2} GB/s",
+            "  Compressed contains({:?}, matches={}): FRSE={:.2} GB/s vs Off-OnPair16={:.2} GB/s",
             String::from_utf8_lossy(&needle),
             vec_cnt,
             vec_ct,
@@ -691,8 +691,8 @@ pub fn run_official_synth() {
             name: regime.name().to_string(),
             n_rows: col.len(),
             raw_bytes,
-            vectra_mode: vmode,
-            vectra: m_vec,
+            frse_mode: vmode,
+            frse: m_vec,
             fsst8: m_fsst8,
             optfsst8: m_opt8,
             fsst12: m_fsst12,
@@ -702,7 +702,7 @@ pub fn run_official_synth() {
             delta_ba: m_dba,
             lz4: m_lz4,
             zstd3: m_zstd,
-            vectra_contains_gbps: vec_ct,
+            frse_contains_gbps: vec_ct,
             onpair_contains_gbps: op_ct,
         });
     }
@@ -805,7 +805,7 @@ pub fn run_real92(args: &[String]) {
         let ra_ids = gen_ra_indices(blocks[0].len(), 4_000);
         let needle = pick_needle(&blocks[0]);
 
-        let (m_vec, vec_blocks, vmode) = bench_vectra(
+        let (m_vec, vec_blocks, vmode) = bench_frse(
             &blocks,
             raw_bytes,
             &ra_ids,
@@ -959,8 +959,8 @@ pub fn run_real92(args: &[String]) {
             name: rel,
             n_rows: rows.len(),
             raw_bytes,
-            vectra_mode: vmode,
-            vectra: m_vec,
+            frse_mode: vmode,
+            frse: m_vec,
             fsst8: m_fsst8,
             optfsst8: m_opt8,
             fsst12: m_fsst12,
@@ -970,7 +970,7 @@ pub fn run_real92(args: &[String]) {
             delta_ba: m_dba,
             lz4: m_lz4,
             zstd3: m_zstd,
-            vectra_contains_gbps: vec_ct,
+            frse_contains_gbps: vec_ct,
             onpair_contains_gbps: op_ct,
         });
     }
@@ -995,58 +995,58 @@ pub fn run_real92(args: &[String]) {
         &results,
     );
 
-    // Worst-case diagnostics for Vectra vs OptFSST12 (CF), vs OnPair16 (RA), vs FSST8 (Enc)
-    println!("\n--- Top 8 Datasets Where Vectra Trails Off-OptFSST12 on CF ---");
+    // Worst-case diagnostics for FRSE vs OptFSST12 (CF), vs OnPair16 (RA), vs FSST8 (Enc)
+    println!("\n--- Top 8 Datasets Where FRSE Trails Off-OptFSST12 on CF ---");
     let mut by_cf = results.clone();
     by_cf.sort_by(|a, b| {
-        (a.vectra.cf / a.optfsst12.cf)
-            .partial_cmp(&(b.vectra.cf / b.optfsst12.cf))
+        (a.frse.cf / a.optfsst12.cf)
+            .partial_cmp(&(b.frse.cf / b.optfsst12.cf))
             .unwrap_or(std::cmp::Ordering::Equal)
     });
     for r in by_cf.iter().take(8) {
         println!(
             "  {:<52} | V={:>5.2}x vs OF12={:>5.2}x ({:>5.2}x) | {}",
             r.name.chars().take(52).collect::<String>(),
-            r.vectra.cf,
+            r.frse.cf,
             r.optfsst12.cf,
-            r.vectra.cf / r.optfsst12.cf,
-            r.vectra_mode
+            r.frse.cf / r.optfsst12.cf,
+            r.frse_mode
         );
     }
 
-    println!("\n--- Top 8 Datasets Where Vectra Trails Off-OnPair16 on RA (ns/op) ---");
+    println!("\n--- Top 8 Datasets Where FRSE Trails Off-OnPair16 on RA (ns/op) ---");
     let mut by_ra = results.clone();
     by_ra.sort_by(|a, b| {
-        (b.vectra.ra_ns / b.onpair16.ra_ns)
-            .partial_cmp(&(a.vectra.ra_ns / a.onpair16.ra_ns))
+        (b.frse.ra_ns / b.onpair16.ra_ns)
+            .partial_cmp(&(a.frse.ra_ns / a.onpair16.ra_ns))
             .unwrap_or(std::cmp::Ordering::Equal)
     });
     for r in by_ra.iter().take(8) {
         println!(
             "  {:<52} | V={:>5.1}ns vs OP16={:>5.1}ns ({:>4.2}x slower) | {}",
             r.name.chars().take(52).collect::<String>(),
-            r.vectra.ra_ns,
+            r.frse.ra_ns,
             r.onpair16.ra_ns,
-            r.vectra.ra_ns / r.onpair16.ra_ns,
-            r.vectra_mode
+            r.frse.ra_ns / r.onpair16.ra_ns,
+            r.frse_mode
         );
     }
 
-    println!("\n--- Top 8 Datasets Where Vectra Trails Off-FSST8 on Enc (MB/s) ---");
+    println!("\n--- Top 8 Datasets Where FRSE Trails Off-FSST8 on Enc (MB/s) ---");
     let mut by_enc = results.clone();
     by_enc.sort_by(|a, b| {
-        (a.vectra.enc_mbs / a.fsst8.enc_mbs)
-            .partial_cmp(&(b.vectra.enc_mbs / b.fsst8.enc_mbs))
+        (a.frse.enc_mbs / a.fsst8.enc_mbs)
+            .partial_cmp(&(b.frse.enc_mbs / b.fsst8.enc_mbs))
             .unwrap_or(std::cmp::Ordering::Equal)
     });
     for r in by_enc.iter().take(8) {
         println!(
             "  {:<52} | V={:>6.1} vs F8={:>6.1} MB/s ({:>4.2}x) | {}",
             r.name.chars().take(52).collect::<String>(),
-            r.vectra.enc_mbs,
+            r.frse.enc_mbs,
             r.fsst8.enc_mbs,
-            r.vectra.enc_mbs / r.fsst8.enc_mbs,
-            r.vectra_mode
+            r.frse.enc_mbs / r.fsst8.enc_mbs,
+            r.frse_mode
         );
     }
 
@@ -1054,15 +1054,15 @@ pub fn run_real92(args: &[String]) {
     let mut modes: BTreeMap<String, usize> = BTreeMap::new();
     for r in &results {
         let key = r
-            .vectra_mode
+            .frse_mode
             .split('(')
             .next()
-            .unwrap_or(&r.vectra_mode)
+            .unwrap_or(&r.frse_mode)
             .to_string();
         *modes.entry(key).or_default() += 1;
     }
     println!(
-        "\n--- Vectra Mode Breakdown Across {} Columns ---",
+        "\n--- FRSE Mode Breakdown Across {} Columns ---",
         results.len()
     );
     for (k, v) in &modes {
@@ -1071,7 +1071,7 @@ pub fn run_real92(args: &[String]) {
 
     if let Some(csv) = csv_path {
         let mut s = String::from(
-            "suite,name,n_rows,raw_bytes,mode,v_cf,v_enc,v_dec,v_rb,v_ra,f8_cf,f8_enc,f8_rb,f8_ra,of8_cf,of8_enc,of8_rb,of8_ra,f12_cf,f12_enc,f12_rb,f12_ra,of12_cf,of12_enc,of12_rb,of12_ra,op16_cf,op16_enc,op16_rb,op16_ra,rle_cf,dba_cf,lz4_cf,zstd3_cf,v_ct,op_ct\n",
+            "suite,name,n_rows,raw_bytes,mode,frse_cf,frse_enc,frse_dec,frse_rb,frse_ra,f8_cf,f8_enc,f8_rb,f8_ra,of8_cf,of8_enc,of8_rb,of8_ra,f12_cf,f12_enc,f12_rb,f12_ra,of12_cf,of12_enc,of12_rb,of12_ra,op16_cf,op16_enc,op16_rb,op16_ra,rle_cf,dba_cf,lz4_cf,zstd3_cf,frse_ct,op_ct\n",
         );
         for r in &results {
             s.push_str(&format!(
@@ -1080,15 +1080,15 @@ pub fn run_real92(args: &[String]) {
                 r.name.replace(',', "_"),
                 r.n_rows,
                 r.raw_bytes,
-                r.vectra_mode.replace(',', "_"),
-                r.vectra.cf, r.vectra.enc_mbs, r.vectra.dec_gbps, r.vectra.rb_gbps, r.vectra.ra_ns,
+                r.frse_mode.replace(',', "_"),
+                r.frse.cf, r.frse.enc_mbs, r.frse.dec_gbps, r.frse.rb_gbps, r.frse.ra_ns,
                 r.fsst8.cf, r.fsst8.enc_mbs, r.fsst8.rb_gbps, r.fsst8.ra_ns,
                 r.optfsst8.cf, r.optfsst8.enc_mbs, r.optfsst8.rb_gbps, r.optfsst8.ra_ns,
                 r.fsst12.cf, r.fsst12.enc_mbs, r.fsst12.rb_gbps, r.fsst12.ra_ns,
                 r.optfsst12.cf, r.optfsst12.enc_mbs, r.optfsst12.rb_gbps, r.optfsst12.ra_ns,
                 r.onpair16.cf, r.onpair16.enc_mbs, r.onpair16.rb_gbps, r.onpair16.ra_ns,
                 r.rle_dict.cf, r.delta_ba.cf, r.lz4.cf, r.zstd3.cf,
-                r.vectra_contains_gbps, r.onpair_contains_gbps
+                r.frse_contains_gbps, r.onpair_contains_gbps
             ));
         }
         if let Err(e) = fs::write(&csv, s) {
@@ -1114,7 +1114,7 @@ fn print_aggregate_summary(title: &str, rows: &[DatasetRow]) {
     println!("{}", "-".repeat(70));
     type MetricFn = fn(&DatasetRow) -> Metric;
     let codecs: [(&str, MetricFn); 10] = [
-        ("Vectra", |r| r.vectra),
+        ("FRSE", |r| r.frse),
         ("Off-FSST8", |r| r.fsst8),
         ("Off-OptFSST8", |r| r.optfsst8),
         ("Off-FSST12", |r| r.fsst12),
@@ -1137,37 +1137,37 @@ fn print_aggregate_summary(title: &str, rows: &[DatasetRow]) {
         );
     }
 
-    let gm_v_ct = geomean(rows.iter().map(|r| r.vectra_contains_gbps));
+    let gm_v_ct = geomean(rows.iter().map(|r| r.frse_contains_gbps));
     let gm_op_ct = geomean(rows.iter().map(|r| r.onpair_contains_gbps));
     println!(
-        "  Compressed contains geomean: Vectra={gm_v_ct:.2} GB/s vs Off-OnPair16={gm_op_ct:.2} GB/s ({:.2}x)",
+        "  Compressed contains geomean: FRSE={gm_v_ct:.2} GB/s vs Off-OnPair16={gm_op_ct:.2} GB/s ({:.2}x)",
         gm_v_ct / gm_op_ct.max(1e-9)
     );
 
     // Win counts
-    let win_cf_f8 = rows.iter().filter(|r| r.vectra.cf > r.fsst8.cf).count();
-    let win_cf_of8 = rows.iter().filter(|r| r.vectra.cf > r.optfsst8.cf).count();
-    let win_cf_f12 = rows.iter().filter(|r| r.vectra.cf > r.fsst12.cf).count();
-    let win_cf_of12 = rows.iter().filter(|r| r.vectra.cf > r.optfsst12.cf).count();
-    let win_cf_op16 = rows.iter().filter(|r| r.vectra.cf > r.onpair16.cf).count();
+    let win_cf_f8 = rows.iter().filter(|r| r.frse.cf > r.fsst8.cf).count();
+    let win_cf_of8 = rows.iter().filter(|r| r.frse.cf > r.optfsst8.cf).count();
+    let win_cf_f12 = rows.iter().filter(|r| r.frse.cf > r.fsst12.cf).count();
+    let win_cf_of12 = rows.iter().filter(|r| r.frse.cf > r.optfsst12.cf).count();
+    let win_cf_op16 = rows.iter().filter(|r| r.frse.cf > r.onpair16.cf).count();
     let win_enc_f8 = rows
         .iter()
-        .filter(|r| r.vectra.enc_mbs > r.fsst8.enc_mbs)
+        .filter(|r| r.frse.enc_mbs > r.fsst8.enc_mbs)
         .count();
     let win_rb_op16 = rows
         .iter()
-        .filter(|r| r.vectra.rb_gbps > r.onpair16.rb_gbps)
+        .filter(|r| r.frse.rb_gbps > r.onpair16.rb_gbps)
         .count();
     let win_ra_op16 = rows
         .iter()
-        .filter(|r| r.vectra.ra_ns < r.onpair16.ra_ns)
+        .filter(|r| r.frse.ra_ns < r.onpair16.ra_ns)
         .count();
     let win_ct_op16 = rows
         .iter()
-        .filter(|r| r.vectra_contains_gbps > r.onpair_contains_gbps)
+        .filter(|r| r.frse_contains_gbps > r.onpair_contains_gbps)
         .count();
 
     println!(
-        "  Vectra wins (/{n}): CF vs [F8:{win_cf_f8}, OF8:{win_cf_of8}, F12:{win_cf_f12}, OF12:{win_cf_of12}, OP16:{win_cf_op16}] | Enc>F8:{win_enc_f8} | Dec+RB>OP16:{win_rb_op16} | RA<OP16:{win_ra_op16} | Contains>OP16:{win_ct_op16}"
+        "  FRSE wins (/{n}): CF vs [F8:{win_cf_f8}, OF8:{win_cf_of8}, F12:{win_cf_f12}, OF12:{win_cf_of12}, OP16:{win_cf_op16}] | Enc>F8:{win_enc_f8} | Dec+RB>OP16:{win_rb_op16} | RA<OP16:{win_ra_op16} | Contains>OP16:{win_ct_op16}"
     );
 }

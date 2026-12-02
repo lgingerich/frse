@@ -1,24 +1,21 @@
-//! OptFSST-inspired multi-round symbol dictionary trainer.
+//! Multi-round conflict-aware pair-merge symbol dictionary trainer.
 //!
-//! Uses a thread-local zero-alloc [`TrainScratch`] workspace, flat phrase deduplication,
-//! pair + triple (`count3`) frequency counting, conflict-aware pruning with lazy max-heap
-//! revalidation, and out-of-sample total wire-byte gating to pick `U8` vs `U12` vs `U16`.
+//! Uses a thread-local zero-alloc [`TrainScratch`] workspace, shared [`PhraseIndex`],
+//! flat phrase deduplication, conflict-aware pruning with lazy max-heap revalidation,
+//! and out-of-sample total wire-byte gating to select `SymWidth::U8` vs `SymWidth::U12`.
 
 use std::cell::RefCell;
 use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
 
-use super::encode::{Short2Map, SymEncoder};
-use super::{
-    HashSlot, LEN_MASK, MAX_SYMS, SymDict, SymWidth, build_padded_tables, coprime_stride,
-    hash3_bucket, read_le_prefix8,
-};
+use super::encode::SymEncoder;
+use super::index::{IndexScratch, PhraseIndex};
+use super::{MAX_SYMS, SymDict, SymWidth, build_padded_tables};
+use crate::bytes::coprime_stride;
 use crate::config::CodecConfig;
 
 const HT2_SIZE: usize = 32_768;
 const HT2_MASK: usize = HT2_SIZE - 1;
-const HT3_SIZE: usize = 32_768;
-const HT3_MASK: usize = HT3_SIZE - 1;
 
 thread_local! {
     static TRAIN_SCRATCH: RefCell<TrainScratch> = RefCell::new(TrainScratch::new());
@@ -108,260 +105,11 @@ impl FlatPhraseSet {
     }
 }
 
-/// Reusable sparse-cleared lossless O(1) Hash3 (+ overflow) + Short2 training index.
-struct TrainIndex {
-    short2: Vec<u16>,
-    used2: Vec<u16>,
-    bkt_nonempty: Vec<u64>,
-    hash3: Vec<[HashSlot; 4]>,
-    ovf_span: Vec<(u16, u16)>,
-    overflow: Vec<HashSlot>,
-    used3: Vec<u16>,
-    long_syms: Vec<(u8, u16)>,
-    ovf_pending: Vec<(u16, HashSlot)>,
-    hash_mask: usize,
-    hash_shift: u32,
-}
-
-impl TrainIndex {
-    fn new(n_buckets: usize) -> Self {
-        let shift = 32 - n_buckets.trailing_zeros();
-        Self {
-            short2: vec![u16::MAX; 65_536],
-            used2: Vec::with_capacity(1024),
-            bkt_nonempty: vec![0u64; n_buckets >> 6],
-            hash3: vec![[HashSlot::default(); 4]; n_buckets],
-            ovf_span: vec![(0, 0); n_buckets],
-            overflow: Vec::with_capacity(512),
-            used3: Vec::with_capacity(2048),
-            long_syms: Vec::with_capacity(MAX_SYMS),
-            ovf_pending: Vec::with_capacity(512),
-            hash_mask: n_buckets - 1,
-            hash_shift: shift,
-        }
-    }
-
-    fn rebuild(&mut self, dict_bytes: &[u8], sym_slices: &[(usize, usize)]) {
-        for &k in &self.used2 {
-            self.short2[usize::from(k)] = u16::MAX;
-        }
-        self.used2.clear();
-        for &b in &self.used3 {
-            let bi = usize::from(b);
-            self.hash3[bi] = [HashSlot::default(); 4];
-            self.ovf_span[bi] = (0, 0);
-            self.bkt_nonempty[bi >> 6] &= !(1u64 << (bi & 63));
-        }
-        self.used3.clear();
-        self.overflow.clear();
-        self.long_syms.clear();
-        self.ovf_pending.clear();
-
-        for (id, &(off, len)) in sym_slices.iter().enumerate() {
-            if len == 2 {
-                let key = usize::from(dict_bytes[off]) | (usize::from(dict_bytes[off + 1]) << 8);
-                if self.short2[key] == u16::MAX {
-                    self.used2.push(key as u16);
-                }
-                self.short2[key] = id as u16;
-            } else if len >= 3 {
-                self.long_syms.push((len as u8, id as u16));
-            }
-        }
-        self.long_syms.sort_unstable_by_key(|a| Reverse(a.0));
-
-        for &(len_u8, id) in &self.long_syms {
-            let (off, len) = sym_slices[usize::from(id)];
-            let slice = &dict_bytes[off..off + len];
-            let word = read_le_prefix8(slice);
-            let bkt = hash3_bucket((word & 0x00FF_FFFF) as u32, self.hash_shift, self.hash_mask);
-            let slots = &mut self.hash3[bkt];
-            if slots[0].len == 0 {
-                self.used3.push(bkt as u16);
-                self.bkt_nonempty[bkt >> 6] |= 1u64 << (bkt & 63);
-            }
-            let entry = HashSlot {
-                word,
-                off: off as u32,
-                code: id,
-                len: len_u8,
-                has_ovf: 0,
-            };
-            let mut placed = false;
-            for slot in slots.iter_mut() {
-                if slot.len == 0 {
-                    *slot = entry;
-                    placed = true;
-                    break;
-                }
-            }
-            if !placed {
-                self.ovf_pending.push((bkt as u16, entry));
-            }
-        }
-
-        if !self.ovf_pending.is_empty() {
-            self.ovf_pending
-                .sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.len.cmp(&a.1.len)));
-            let mut i = 0usize;
-            while i < self.ovf_pending.len() {
-                let bkt = self.ovf_pending[i].0 as usize;
-                let start = self.overflow.len();
-                while i < self.ovf_pending.len() && self.ovf_pending[i].0 as usize == bkt {
-                    self.overflow.push(self.ovf_pending[i].1);
-                    i += 1;
-                }
-                let count = self.overflow.len() - start;
-                self.ovf_span[bkt] = (start as u16, count as u16);
-                self.hash3[bkt][3].has_ovf = 1;
-            }
-        }
-    }
-
-    #[inline(always)]
-    fn tokenize(&self, src: &[u8], dict_bytes: &[u8], single: &[u16; 256], out: &mut Vec<u16>) {
-        out.clear();
-        let n = src.len();
-        let mut pos = 0usize;
-        while pos + 8 <= n {
-            let w = u64::from_le_bytes([
-                src[pos],
-                src[pos + 1],
-                src[pos + 2],
-                src[pos + 3],
-                src[pos + 4],
-                src[pos + 5],
-                src[pos + 6],
-                src[pos + 7],
-            ]);
-            let rem = n - pos;
-            if let Some((len, code)) = self.match_hash3_fast8(w, src, pos, rem, dict_bytes) {
-                out.push(code);
-                pos += len;
-                continue;
-            }
-            let c2 = self.short2[(w & 0xFFFF) as usize];
-            if c2 != u16::MAX {
-                out.push(c2);
-                pos += 2;
-            } else {
-                out.push(single[(w & 0xFF) as usize]);
-                pos += 1;
-            }
-        }
-        while pos < n {
-            let rem = n - pos;
-            if rem >= 3 {
-                let w = read_le_prefix8(&src[pos..n]);
-                if let Some((len, code)) = self.match_hash3_tail(w, rem) {
-                    out.push(code);
-                    pos += len;
-                    continue;
-                }
-                let c2 = self.short2[(w & 0xFFFF) as usize];
-                if c2 != u16::MAX {
-                    out.push(c2);
-                    pos += 2;
-                    continue;
-                }
-            } else if rem == 2 {
-                let key = usize::from(src[pos]) | (usize::from(src[pos + 1]) << 8);
-                let c2 = self.short2[key];
-                if c2 != u16::MAX {
-                    out.push(c2);
-                    pos += 2;
-                    continue;
-                }
-            }
-            out.push(single[usize::from(src[pos])]);
-            pos += 1;
-        }
-    }
-
-    #[inline(always)]
-    fn match_hash3_fast8(
-        &self,
-        w: u64,
-        src: &[u8],
-        pos: usize,
-        rem: usize,
-        dict_bytes: &[u8],
-    ) -> Option<(usize, u16)> {
-        let bkt = hash3_bucket((w & 0x00FF_FFFF) as u32, self.hash_shift, self.hash_mask);
-        if ((self.bkt_nonempty[bkt >> 6] >> (bkt & 63)) & 1) == 0 {
-            return None;
-        }
-        let slots = &self.hash3[bkt];
-        for slot in slots {
-            let l = usize::from(slot.len);
-            if l == 0 {
-                break;
-            }
-            if l <= 8 {
-                if ((w ^ slot.word) & LEN_MASK[l]) == 0 {
-                    return Some((l, slot.code));
-                }
-            } else if l <= rem && w == slot.word {
-                let off = slot.off as usize;
-                if dict_bytes[off + 8..off + l] == src[pos + 8..pos + l] {
-                    return Some((l, slot.code));
-                }
-            }
-        }
-        if slots[3].has_ovf != 0 {
-            let (os, oc) = self.ovf_span[bkt];
-            for slot in &self.overflow[usize::from(os)..usize::from(os) + usize::from(oc)] {
-                let l = usize::from(slot.len);
-                if l <= 8 {
-                    if ((w ^ slot.word) & LEN_MASK[l]) == 0 {
-                        return Some((l, slot.code));
-                    }
-                } else if l <= rem && w == slot.word {
-                    let off = slot.off as usize;
-                    if dict_bytes[off + 8..off + l] == src[pos + 8..pos + l] {
-                        return Some((l, slot.code));
-                    }
-                }
-            }
-        }
-        None
-    }
-
-    #[inline(always)]
-    fn match_hash3_tail(&self, w: u64, rem: usize) -> Option<(usize, u16)> {
-        let bkt = hash3_bucket((w & 0x00FF_FFFF) as u32, self.hash_shift, self.hash_mask);
-        if ((self.bkt_nonempty[bkt >> 6] >> (bkt & 63)) & 1) == 0 {
-            return None;
-        }
-        let slots = &self.hash3[bkt];
-        for slot in slots {
-            let l = usize::from(slot.len);
-            if l == 0 {
-                break;
-            }
-            if l <= rem && ((w ^ slot.word) & LEN_MASK[l]) == 0 {
-                return Some((l, slot.code));
-            }
-        }
-        if slots[3].has_ovf != 0 {
-            let (os, oc) = self.ovf_span[bkt];
-            for slot in &self.overflow[usize::from(os)..usize::from(os) + usize::from(oc)] {
-                let l = usize::from(slot.len);
-                if l <= rem && ((w ^ slot.word) & LEN_MASK[l]) == 0 {
-                    return Some((l, slot.code));
-                }
-            }
-        }
-        None
-    }
-}
-
-/// Candidate kind for OptFSST conflict-aware pruning max-heap.
+/// Candidate kind for conflict-aware pruning max-heap.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CandKind {
     Single(u16),
     Pair(u16, u16, u32),
-    Triple(u16, u16, u16, u32),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -386,13 +134,11 @@ impl PartialOrd for HeapCand {
 
 /// Thread-local reusable training workspace eliminating per-block heap allocations during training.
 struct TrainScratch {
-    train_idx: TrainIndex,
+    index: PhraseIndex,
+    idx_scratch: IndexScratch,
     ht2_keys: Vec<u32>,
     ht2_vals: Vec<u32>,
     touched2: Vec<usize>,
-    ht3_keys: Vec<u64>,
-    ht3_vals: Vec<u32>,
-    touched3: Vec<usize>,
     dedup: FlatPhraseSet,
     dict_bytes: Vec<u8>,
     sym_slices: Vec<(usize, usize)>,
@@ -407,13 +153,11 @@ struct TrainScratch {
 impl TrainScratch {
     fn new() -> Self {
         Self {
-            train_idx: TrainIndex::new(2048),
+            index: PhraseIndex::with_buckets(2048),
+            idx_scratch: IndexScratch::new(),
             ht2_keys: vec![u32::MAX; HT2_SIZE],
             ht2_vals: vec![0u32; HT2_SIZE],
             touched2: Vec::with_capacity(MAX_SYMS),
-            ht3_keys: vec![u64::MAX; HT3_SIZE],
-            ht3_vals: vec![0u32; HT3_SIZE],
-            touched3: Vec::with_capacity(MAX_SYMS),
             dedup: FlatPhraseSet::new(16_384),
             dict_bytes: Vec::with_capacity(48_000),
             sym_slices: Vec::with_capacity(MAX_SYMS),
@@ -434,17 +178,45 @@ impl TrainScratch {
             self.ht2_vals[slot] = 0;
         }
         self.touched2.clear();
-        for &slot in &self.touched3 {
-            self.ht3_keys[slot] = u64::MAX;
-            self.ht3_vals[slot] = 0;
+    }
+
+    #[inline(always)]
+    fn tokenize(&mut self, src: &[u8], use_next: bool, single: &[u16; 256]) {
+        let dict_bytes = if use_next {
+            &self.next_bytes
+        } else {
+            &self.dict_bytes
+        };
+        let short2 = &self.idx_scratch.short2;
+        self.tok_buf.clear();
+        let n = src.len();
+        let mut pos = 0usize;
+        while pos + 8 <= n {
+            let (len, code) = self
+                .index
+                .match_fast8_lut(src, pos, dict_bytes, single, short2);
+            self.tok_buf.push(code);
+            pos += len;
         }
-        self.touched3.clear();
+        while pos < n {
+            let (len, code) = self.index.match_tail_lut(src, pos, single, short2);
+            self.tok_buf.push(code);
+            pos += len;
+        }
     }
 }
 
+struct RoundParams {
+    max_phrase_len: usize,
+    round_cap: usize,
+    is_final_round: bool,
+    total_raw: usize,
+    scale: f64,
+}
+
 impl SymDict {
-    /// Train the optimal zero-escape dictionary (`U8` vs `U12` vs `U16`) using OptFSST-inspired
-    /// generation training (triples `count3` + conflict-aware pruning + dict-cost gating).
+    /// Train the optimal zero-escape dictionary (`U8` vs `U12`) using multi-round conflict-aware
+    /// pair merging and out-of-sample total wire-byte gating.
     #[must_use]
     pub(crate) fn train(rows: &[&[u8]], config: &CodecConfig) -> (Self, SymEncoder) {
         let (total_raw, present) = scan_present_bytes(rows);
@@ -452,16 +224,11 @@ impl SymDict {
             return (Self::empty(), SymEncoder::empty());
         }
         let distinct_bytes: usize = present.iter().map(|m| m.count_ones() as usize).sum();
-        let (samples, sample_bytes) =
-            collect_training_sample(rows, total_raw, config.encode_effort);
+        let rounds = usize::from(config.train_rounds.max(1));
+        let (samples, sample_bytes) = collect_training_sample(rows, total_raw, rounds);
         let scale = (total_raw as f64) / (sample_bytes.max(1) as f64);
 
         let max_phrase_len = config.max_phrase_len();
-        let rounds = match config.encode_effort {
-            0 | 1 => 3usize,
-            _ => 5usize,
-        };
-        let enable_triples = config.encode_effort >= 1;
         let cfg_cap = (config.max_dict_bytes / 12).clamp(256, MAX_SYMS);
         let block_cap = (total_raw / 40).clamp(256, MAX_SYMS);
         let max_dict_entries = cfg_cap.min(block_cap);
@@ -479,7 +246,6 @@ impl SymDict {
                 } else {
                     max_dict_entries
                 };
-                let do_triples = enable_triples && round < if rounds <= 3 { 2 } else { 3 };
                 let is_final_round = round + 1 == rounds;
 
                 let new_merges = run_generation_round(
@@ -490,7 +256,6 @@ impl SymDict {
                     RoundParams {
                         max_phrase_len,
                         round_cap,
-                        do_triples,
                         is_final_round,
                         total_raw,
                         scale,
@@ -501,38 +266,23 @@ impl SymDict {
                 }
             }
 
-            let (active_wide_syms, u16_est_total, u12_est_total) =
-                measure_wide_candidates(&mut sc, &samples, &single_code, total_raw, scale);
+            let (active_wide_syms, u12_est_total) =
+                measure_wide_candidate(&mut sc, &samples, &single_code, total_raw, scale);
 
-            let can_u8 = distinct_bytes <= 240;
-            let (u8_selected, u8_est_total) = if can_u8 {
-                evaluate_u8_candidate(&mut sc, &samples, distinct_bytes, total_raw)
-            } else {
-                (Vec::new(), usize::MAX)
-            };
+            let (u8_selected, u8_est_total) =
+                evaluate_u8_candidate(&mut sc, &samples, distinct_bytes, total_raw);
 
             choose_and_build_dict(
                 &sc.dict_bytes,
                 &sc.sym_slices,
                 &active_wide_syms,
                 &u8_selected,
-                can_u8,
                 u8_est_total,
                 u12_est_total,
-                u16_est_total,
-                config,
+                config.allow_u12,
             )
         })
     }
-}
-
-struct RoundParams {
-    max_phrase_len: usize,
-    round_cap: usize,
-    do_triples: bool,
-    is_final_round: bool,
-    total_raw: usize,
-    scale: f64,
 }
 
 /// Single fused pass computing total raw bytes and a 256-bit byte-presence bitmap
@@ -559,11 +309,11 @@ fn scan_present_bytes(rows: &[&[u8]]) -> (usize, [u64; 4]) {
 fn collect_training_sample<'a>(
     rows: &[&'a [u8]],
     total_raw: usize,
-    effort: u8,
+    rounds: usize,
 ) -> (Vec<&'a [u8]>, usize) {
-    let sample_budget = match effort {
-        0 => 10 * 1024,
-        1 => {
+    let sample_budget = match rounds {
+        0..=3 => 10 * 1024,
+        4 => {
             if total_raw >= 256 * 1024 {
                 32 * 1024
             } else {
@@ -631,13 +381,13 @@ fn run_generation_round(
     present_bytes: &[u8],
     params: RoundParams,
 ) -> usize {
-    sc.train_idx.rebuild(&sc.dict_bytes, &sc.sym_slices);
+    sc.index
+        .rebuild_sparse(&mut sc.idx_scratch, &sc.dict_bytes, &sc.sym_slices);
     sc.reset_counts(sc.sym_slices.len());
 
-    // 1. Tokenize sample rows and accumulate single, pair, and triple frequencies.
+    // 1. Tokenize sample rows and accumulate single and adjacent-pair frequencies.
     for &row in samples {
-        sc.train_idx
-            .tokenize(row, &sc.dict_bytes, single_code, &mut sc.tok_buf);
+        sc.tokenize(row, false, single_code);
         let tlen = sc.tok_buf.len();
         for i in 0..tlen {
             let a = sc.tok_buf[i];
@@ -661,30 +411,6 @@ fn run_generation_round(
                             break;
                         }
                         h = (h + 1) & HT2_MASK;
-                    }
-                    if params.do_triples && i + 2 < tlen {
-                        let c = sc.tok_buf[i + 2];
-                        let lc = sc.sym_slices[usize::from(c)].1;
-                        if lab + lc <= params.max_phrase_len {
-                            let key3 = (u64::from(a) << 32) | (u64::from(b) << 16) | u64::from(c);
-                            let mut h3 = ((key3.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 49)
-                                as usize)
-                                & HT3_MASK;
-                            for _ in 0..6 {
-                                let cur = sc.ht3_keys[h3];
-                                if cur == key3 {
-                                    sc.ht3_vals[h3] += 1;
-                                    break;
-                                }
-                                if cur == u64::MAX {
-                                    sc.ht3_keys[h3] = key3;
-                                    sc.ht3_vals[h3] = 1;
-                                    sc.touched3.push(h3);
-                                    break;
-                                }
-                                h3 = (h3 + 1) & HT3_MASK;
-                            }
-                        }
                     }
                 }
             }
@@ -723,23 +449,6 @@ fn run_generation_round(
             kind: CandKind::Pair(a, b, slot as u32),
         });
     }
-    for &slot in &sc.touched3 {
-        let cnt = sc.ht3_vals[slot];
-        if cnt < min_merge_cnt {
-            continue;
-        }
-        let key = sc.ht3_keys[slot];
-        let a = ((key >> 32) & 0xFFFF) as u16;
-        let b = ((key >> 16) & 0xFFFF) as u16;
-        let c = (key & 0xFFFF) as u16;
-        let l = sc.sym_slices[usize::from(a)].1
-            + sc.sym_slices[usize::from(b)].1
-            + sc.sym_slices[usize::from(c)].1;
-        sc.heap.push(HeapCand {
-            gain: u64::from(cnt) * (l as u64 - 1),
-            kind: CandKind::Triple(a, b, c, slot as u32),
-        });
-    }
 
     // 3. Build next generation starting with mandatory single bytes.
     sc.next_bytes.clear();
@@ -761,9 +470,7 @@ fn run_generation_round(
         next_bytes,
         next_slices,
         c1,
-        ht2_keys,
         ht2_vals,
-        ht3_vals,
         dedup,
         heap,
         ..
@@ -828,41 +535,6 @@ fn run_generation_round(
                     new_merges += 1;
                 }
             }
-            CandKind::Triple(a, b, c, slot) => {
-                let live = ht3_vals[slot as usize];
-                if live < min_merge_cnt {
-                    continue;
-                }
-                let (oa, la) = sym_slices[usize::from(a)];
-                let (ob, lb) = sym_slices[usize::from(b)];
-                let (oc, lc) = sym_slices[usize::from(c)];
-                let labc = la + lb + lc;
-                let live_gain = u64::from(live) * (labc as u64 - 1);
-                if live_gain < top.gain {
-                    heap.push(HeapCand {
-                        gain: live_gain,
-                        kind: top.kind,
-                    });
-                    continue;
-                }
-                if params.is_final_round
-                    && ((live.saturating_sub(1) as f64) * params.scale * 3.0 <= (1 + labc) as f64)
-                {
-                    continue;
-                }
-                let sa = &dict_bytes[oa..oa + la];
-                let sb = &dict_bytes[ob..ob + lb];
-                let sc_slice = &dict_bytes[oc..oc + lc];
-                let h = fnv64_parts(&[sa, sb, sc_slice]);
-                if dedup.insert_if_new(h, &[sa, sb, sc_slice], labc, next_bytes, next_slices) {
-                    c1[usize::from(a)] = c1[usize::from(a)].saturating_sub(live);
-                    c1[usize::from(b)] = c1[usize::from(b)].saturating_sub(live);
-                    c1[usize::from(c)] = c1[usize::from(c)].saturating_sub(live);
-                    debit_pair(ht2_keys, ht2_vals, HT2_MASK, a, b, live);
-                    debit_pair(ht2_keys, ht2_vals, HT2_MASK, b, c, live);
-                    new_merges += 1;
-                }
-            }
         }
     }
 
@@ -871,38 +543,21 @@ fn run_generation_round(
     new_merges
 }
 
-#[inline(always)]
-fn debit_pair(keys: &[u32], vals: &mut [u32], mask: usize, a: u16, b: u16, amount: u32) {
-    let key2 = (u32::from(a) << 16) | u32::from(b);
-    let mut h = (key2.wrapping_mul(0x9E37_79B1) >> 17) as usize & mask;
-    for _ in 0..10 {
-        let cur = keys[h];
-        if cur == key2 {
-            vals[h] = vals[h].saturating_sub(amount);
-            return;
-        }
-        if cur == u32::MAX {
-            return;
-        }
-        h = (h + 1) & mask;
-    }
-}
-
-fn measure_wide_candidates(
+fn measure_wide_candidate(
     sc: &mut TrainScratch,
     samples: &[&[u8]],
     single_code: &[u16; 256],
     total_raw: usize,
     scale: f64,
-) -> (Vec<usize>, usize, usize) {
-    sc.train_idx.rebuild(&sc.dict_bytes, &sc.sym_slices);
+) -> (Vec<usize>, usize) {
+    sc.index
+        .rebuild_sparse(&mut sc.idx_scratch, &sc.dict_bytes, &sc.sym_slices);
     sc.usage.clear();
     sc.usage.resize(sc.sym_slices.len(), 0);
     let mut total_tokens_wide = 0usize;
     let mut odd_rows_wide = 0usize;
     for &row in samples {
-        sc.train_idx
-            .tokenize(row, &sc.dict_bytes, single_code, &mut sc.tok_buf);
+        sc.tokenize(row, false, single_code);
         total_tokens_wide += sc.tok_buf.len();
         if (sc.tok_buf.len() & 1) != 0 {
             odd_rows_wide += 1;
@@ -926,10 +581,9 @@ fn measure_wide_candidates(
         .iter()
         .map(|&i| 1 + sc.sym_slices[i].1)
         .sum::<usize>();
-    let u16_est_total = wide_dict_bytes + ((total_tokens_wide as f64) * 2.0 * scale) as usize;
     let u12_sample_bytes = (total_tokens_wide * 3 + odd_rows_wide).div_ceil(2);
     let u12_est_total = wide_dict_bytes + ((u12_sample_bytes as f64) * scale) as usize;
-    (active_wide_syms, u16_est_total, u12_est_total)
+    (active_wide_syms, u12_est_total)
 }
 
 fn evaluate_u8_candidate(
@@ -968,12 +622,12 @@ fn evaluate_u8_candidate(
             u8_single[usize::from(sc.dict_bytes[o])] = nid as u16;
         }
     }
-    sc.train_idx.rebuild(&sc.next_bytes, &sc.next_slices);
+    sc.index
+        .rebuild_sparse(&mut sc.idx_scratch, &sc.next_bytes, &sc.next_slices);
     let mut u8_tokens = 0usize;
     let mut u8_probe_bytes = 0usize;
     for &row in samples {
-        sc.train_idx
-            .tokenize(row, &sc.next_bytes, &u8_single, &mut sc.tok_buf);
+        sc.tokenize(row, true, &u8_single);
         u8_tokens += sc.tok_buf.len();
         u8_probe_bytes += row.len();
         if u8_probe_bytes >= 16 * 1024 {
@@ -986,50 +640,25 @@ fn evaluate_u8_candidate(
     (u8_selected, u8_est_total)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn choose_and_build_dict(
     dict_bytes: &[u8],
     sym_slices: &[(usize, usize)],
     active_wide_syms: &[usize],
     u8_selected: &[usize],
-    can_u8: bool,
     u8_est_total: usize,
     u12_est_total: usize,
-    u16_est_total: usize,
-    config: &CodecConfig,
+    allow_u12: bool,
 ) -> (SymDict, SymEncoder) {
-    let allow_u12 = config.decode_vs_ratio >= 0.40 && active_wide_syms.len() > 256;
-    let best_wide_est = if allow_u12 {
-        u12_est_total.min(u16_est_total)
-    } else {
-        u16_est_total
-    };
-
-    if can_u8 && (u8_est_total as f64) <= (best_wide_est as f64) * 1.03 {
-        build_final_dict(dict_bytes, sym_slices, u8_selected, SymWidth::U8)
+    let (selected, width) = if !allow_u12 {
+        (u8_selected, SymWidth::U8)
     } else if active_wide_syms.len() <= 256 {
-        build_final_dict(dict_bytes, sym_slices, active_wide_syms, SymWidth::U8)
-    } else if allow_u12 && (u12_est_total as f64) < (u16_est_total as f64) * 0.94 {
-        build_final_dict(
-            dict_bytes,
-            sym_slices,
-            active_wide_syms,
-            SymWidth::BitPacked { bit_width: 12 },
-        )
+        (active_wide_syms, SymWidth::U8)
+    } else if (u8_est_total as f64) <= (u12_est_total as f64) * 1.03 {
+        (u8_selected, SymWidth::U8)
     } else {
-        let width = if config.use_bitpacked_codes() {
-            let n = active_wide_syms.len().max(2);
-            let bw = (u32::BITS - (n as u32 - 1).leading_zeros()) as u8;
-            if bw < 16 {
-                SymWidth::BitPacked { bit_width: bw }
-            } else {
-                SymWidth::U16
-            }
-        } else {
-            SymWidth::U16
-        };
-        build_final_dict(dict_bytes, sym_slices, active_wide_syms, width)
-    }
+        (active_wide_syms, SymWidth::U12)
+    };
+    build_final_dict(dict_bytes, sym_slices, selected, width)
 }
 
 fn build_final_dict(
@@ -1043,102 +672,18 @@ fn build_final_dict(
     let mut offsets = Vec::with_capacity(n_syms);
     let mut lens = Vec::with_capacity(n_syms);
     let mut max_len = 0u8;
-    let mut single = [u16::MAX; 256];
-    let mut short2_entries: Vec<(u16, u16)> = Vec::with_capacity(n_syms.min(512));
-    let mut long_syms: Vec<(u8, u16, usize)> = Vec::with_capacity(n_syms);
 
-    for (new_id, &old_idx) in selected.iter().enumerate() {
+    for &old_idx in selected {
         let (o, l) = sym_slices[old_idx];
-        let off = bytes.len();
+        offsets.push(bytes.len() as u32);
         bytes.extend_from_slice(&dict_bytes[o..o + l]);
-        offsets.push(off as u32);
         lens.push(l as u8);
         max_len = max_len.max(l as u8);
-        if l == 1 {
-            single[usize::from(dict_bytes[o])] = new_id as u16;
-        } else if l == 2 {
-            let key = u16::from(dict_bytes[o]) | (u16::from(dict_bytes[o + 1]) << 8);
-            short2_entries.push((key, new_id as u16));
-        } else if l >= 3 {
-            long_syms.push((l as u8, new_id as u16, off));
-        }
     }
 
-    let (lens_pad, table16, table32, cap_mask) =
-        build_padded_tables(&bytes, &offsets, &lens, max_len);
+    let (lens_pad, table16, cap_mask) = build_padded_tables(&bytes, &offsets, &lens);
     bytes.resize(bytes.len() + 32, 0);
 
-    let short2 = Short2Map::build(&short2_entries);
-    let n_buckets: usize = if n_syms <= 256 {
-        512
-    } else if n_syms <= 1024 {
-        2048
-    } else {
-        MAX_SYMS
-    };
-    let hash_mask = n_buckets - 1;
-    let hash_shift = 32 - n_buckets.trailing_zeros();
-    let mut bkt_nonempty = vec![0u64; n_buckets >> 6];
-    let mut hash3 = vec![[HashSlot::default(); 4]; n_buckets];
-    let mut ovf_span = vec![(0u16, 0u16); n_buckets];
-    let mut ovf_pending: Vec<(u16, HashSlot)> = Vec::new();
-
-    long_syms.sort_unstable_by_key(|a| Reverse(a.0));
-    for (len_u8, code, off) in long_syms {
-        let len = usize::from(len_u8);
-        let word = read_le_prefix8(&bytes[off..off + len]);
-        let bkt = hash3_bucket((word & 0x00FF_FFFF) as u32, hash_shift, hash_mask);
-        bkt_nonempty[bkt >> 6] |= 1u64 << (bkt & 63);
-        let entry = HashSlot {
-            word,
-            off: off as u32,
-            code,
-            len: len_u8,
-            has_ovf: 0,
-        };
-        let mut placed = false;
-        for slot in &mut hash3[bkt] {
-            if slot.len == 0 {
-                *slot = entry;
-                placed = true;
-                break;
-            }
-        }
-        if !placed {
-            ovf_pending.push((bkt as u16, entry));
-        }
-    }
-
-    let mut overflow = Vec::with_capacity(ovf_pending.len());
-    if !ovf_pending.is_empty() {
-        ovf_pending.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.len.cmp(&a.1.len)));
-        let mut i = 0usize;
-        while i < ovf_pending.len() {
-            let bkt = ovf_pending[i].0 as usize;
-            let start = overflow.len();
-            while i < ovf_pending.len() && ovf_pending[i].0 as usize == bkt {
-                overflow.push(ovf_pending[i].1);
-                i += 1;
-            }
-            let count = overflow.len() - start;
-            ovf_span[bkt] = (start as u16, count as u16);
-            hash3[bkt][3].has_ovf = 1;
-        }
-    }
-
-    let enc = SymEncoder {
-        width,
-        bytes: bytes.clone(),
-        single,
-        short2,
-        short2_entries,
-        bkt_nonempty,
-        hash3,
-        ovf_span,
-        overflow,
-        hash_mask,
-        hash_shift,
-    };
     let dict = SymDict {
         width,
         bytes,
@@ -1146,10 +691,10 @@ fn build_final_dict(
         lens,
         lens_pad,
         table16,
-        table32,
         cap_mask,
         n_syms,
         max_len,
     };
+    let enc = SymEncoder::from_dict(&dict);
     (dict, enc)
 }

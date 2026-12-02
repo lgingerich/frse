@@ -1,7 +1,8 @@
 //! Homomorphic Compressed-Symbol Shift-And NFA (`NfaFilter`) for exact compressed-domain
-//! `CONTAINS(needle)` directly on `U8`, `U12`, and `U16` symbol streams.
+//! `CONTAINS(needle)` directly on `U8` and `U12` symbol streams.
 
 use super::SymDict;
+use crate::bytes::slice_contains;
 
 /// Homomorphic compressed-symbol Shift-And NFA for compressed-domain `CONTAINS(needle)`.
 ///
@@ -142,46 +143,7 @@ impl NfaFilter {
         hit != 0
     }
 
-    /// 4-way fast-skipping compressed-code `U16` NFA scan (zero bounds checks).
-    #[inline(always)]
-    #[must_use]
-    pub(crate) fn scan_u16(&self, comp: &[u8], mut st: u32) -> bool {
-        let mask = self.cap_mask;
-        let tbl = &self.table;
-        let mut hit = 0u32;
-        let (chunks, rem) = comp.as_chunks::<8>();
-        for ch in chunks {
-            let e0 = tbl[(u16::from_le_bytes([ch[0], ch[1]]) as usize) & mask];
-            let e1 = tbl[(u16::from_le_bytes([ch[2], ch[3]]) as usize) & mask];
-            let e2 = tbl[(u16::from_le_bytes([ch[4], ch[5]]) as usize) & mask];
-            let e3 = tbl[(u16::from_le_bytes([ch[6], ch[7]]) as usize) & mask];
-            if (e0 | e1 | e2 | e3) == 0 {
-                st = 0;
-                continue;
-            }
-            Self::step(e0, &mut st, &mut hit);
-            Self::step(e1, &mut st, &mut hit);
-            Self::step(e2, &mut st, &mut hit);
-            Self::step(e3, &mut st, &mut hit);
-            if hit != 0 {
-                return true;
-            }
-        }
-        for pair in rem.as_chunks::<2>().0 {
-            let e = tbl[(u16::from_le_bytes(*pair) as usize) & mask];
-            if e == 0 {
-                st = 0;
-                continue;
-            }
-            Self::step(e, &mut st, &mut hit);
-            if hit != 0 {
-                return true;
-            }
-        }
-        hit != 0
-    }
-
-    /// 4-way fast-skipping compressed-code `U12` (`BitPacked { bit_width: 12 }`) NFA scan.
+    /// 4-way fast-skipping compressed-code `U12` NFA scan.
     #[inline(always)]
     #[must_use]
     pub(crate) fn scan_u12(&self, comp: &[u8], mut st: u32) -> bool {
@@ -271,7 +233,7 @@ impl SymDict {
         for (s, slot) in table.iter_mut().enumerate().take(self.n_syms) {
             let phrase = self.phrase(s);
             let l = phrase.len();
-            let hit_inside = u64::from(l >= m && phrase_contains(phrase, pat));
+            let hit_inside = u64::from(l >= m && slice_contains(phrase, pat));
 
             let mut emit = 0u16;
             let mut finish_mask = 0u16;
@@ -320,26 +282,4 @@ impl SymDict {
             is_exact,
         }
     }
-}
-
-#[inline]
-fn phrase_contains(hay: &[u8], needle: &[u8]) -> bool {
-    if needle.len() > hay.len() {
-        return false;
-    }
-    if needle.len() == 1 {
-        return hay.contains(&needle[0]);
-    }
-    let first = needle[0];
-    let last = needle[needle.len() - 1];
-    let max_i = hay.len() - needle.len();
-    for i in 0..=max_i {
-        if hay[i] == first
-            && hay[i + needle.len() - 1] == last
-            && hay[i..i + needle.len()] == *needle
-        {
-            return true;
-        }
-    }
-    false
 }
