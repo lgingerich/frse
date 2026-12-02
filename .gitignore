@@ -14,3 +14,6 @@ mutants.out*/
 
 # macOS metadata
 .DS_Store
+
+.bench_vendor/
+.datasets/

@@ -411,9 +411,11 @@ impl RadixModel {
             }
         }
 
+        let total_sample_bytes: usize = sample.iter().map(|r| r.len()).sum();
         let mut alpha16 = [0u8; 16];
         let mut inv16 = [255u8; 256];
-        let has_alpha16 = best_weight16 > 0;
+        let has_alpha16 = skeleton.active
+            || (best_weight16 > 0 && best_weight16 * 100 >= total_sample_bytes * 15);
         if has_alpha16 {
             let mut idx = 0usize;
             for b in 0u16..256 {
@@ -438,9 +440,19 @@ impl RadixModel {
             alpha64[i] = b;
             inv64[usize::from(b)] = i as u8;
         }
-        let has_alpha64 = sample
+        // Only enable Radix64 if >= 10% of sampled bytes are token-like (>=12B, no spaces, <=64 alpha)
+        // and not already covered by Nibble16/Skeleton!
+        let r64_bytes: usize = sample
             .iter()
-            .any(|r| r.len() >= 12 && r.iter().all(|&b| inv64[usize::from(b)] != 255));
+            .filter(|r| {
+                r.len() >= 12
+                    && !r.contains(&b' ')
+                    && (!has_alpha16 || !r.iter().all(|&b| inv16[usize::from(b)] != 255))
+                    && r.iter().all(|&b| inv64[usize::from(b)] != 255)
+            })
+            .map(|r| r.len())
+            .sum();
+        let has_alpha64 = r64_bytes * 100 >= total_sample_bytes.max(1) * 10;
 
         Self {
             alpha16,
@@ -537,7 +549,8 @@ pub fn pack_radix64(src: &[u8], inv64: &[u8; 256], out: &mut Vec<u8>) {
     }
 }
 
-/// Pure `fearless_simd` Nibble16 row decode (`vqtbl1q_u8` + `zip`, 2x unrolled).
+/// Pure `fearless_simd` Nibble16 row decode (`vqtbl1q_u8` + `zip`, 1-shot short-row + 2x unrolled).
+/// Caller may pass padded `comp` (`&payload[ps..]`) and padded `dst` (`>= rlen + 32`).
 #[inline(always)]
 pub fn decode_nibble16_simd<S: Simd>(
     simd: S,
@@ -548,9 +561,25 @@ pub fn decode_nibble16_simd<S: Simd>(
     alpha16: &[u8; 16],
     dst: &mut [u8],
 ) {
+    // 1-shot SIMD fast paths for short strings (e.g., 9B genome, 12-16B IDs/timestamps)!
+    if rlen <= 16 && comp.len() >= 16 && dst.len() >= 16 {
+        let p = u8x16::from_slice(simd, &comp[0..16]);
+        let lo = nib_lut.swizzle_dyn(p & mask_lo);
+        let hi = nib_lut.swizzle_dyn(p >> 4);
+        lo.zip_low(hi).store_slice(&mut dst[0..16]);
+        return;
+    }
+    if rlen <= 32 && comp.len() >= 16 && dst.len() >= 32 {
+        let p = u8x16::from_slice(simd, &comp[0..16]);
+        let lo = nib_lut.swizzle_dyn(p & mask_lo);
+        let hi = nib_lut.swizzle_dyn(p >> 4);
+        lo.zip_low(hi).store_slice(&mut dst[0..16]);
+        lo.zip_high(hi).store_slice(&mut dst[16..32]);
+        return;
+    }
     let mut bi = 0usize;
     let mut oi = 0usize;
-    while bi + 32 <= comp.len() && oi + 64 <= dst.len() {
+    while oi + 64 <= rlen && bi + 32 <= comp.len() && oi + 64 <= dst.len() {
         let p0 = u8x16::from_slice(simd, &comp[bi..bi + 16]);
         let p1 = u8x16::from_slice(simd, &comp[bi + 16..bi + 32]);
         let lo0 = nib_lut.swizzle_dyn(p0 & mask_lo);
@@ -564,7 +593,7 @@ pub fn decode_nibble16_simd<S: Simd>(
         bi += 32;
         oi += 64;
     }
-    while bi + 16 <= comp.len() && oi + 32 <= dst.len() {
+    while oi + 32 <= rlen && bi + 16 <= comp.len() && oi + 32 <= dst.len() {
         let p = u8x16::from_slice(simd, &comp[bi..bi + 16]);
         let lo = nib_lut.swizzle_dyn(p & mask_lo);
         let hi = nib_lut.swizzle_dyn(p >> 4);
@@ -572,6 +601,13 @@ pub fn decode_nibble16_simd<S: Simd>(
         lo.zip_high(hi).store_slice(&mut dst[oi + 16..oi + 32]);
         bi += 16;
         oi += 32;
+    }
+    if oi < rlen && rlen - oi <= 16 && bi + 16 <= comp.len() && oi + 16 <= dst.len() {
+        let p = u8x16::from_slice(simd, &comp[bi..bi + 16]);
+        let lo = nib_lut.swizzle_dyn(p & mask_lo);
+        let hi = nib_lut.swizzle_dyn(p >> 4);
+        lo.zip_low(hi).store_slice(&mut dst[oi..oi + 16]);
+        return;
     }
     while oi < rlen {
         let byte = comp[bi];

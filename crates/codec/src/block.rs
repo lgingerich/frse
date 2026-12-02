@@ -53,7 +53,12 @@ pub struct MiniBlockIds {
     pub group_const: Vec<u32>,
     /// Start byte offset in `packed_data` for each packed group.
     pub group_offsets: Vec<u32>,
+    /// Packed bytes padded with +8 trailing zero bytes for branchless 1-load `get()`.
     pub packed_data: Vec<u8>,
+    /// Exact wire length of `packed_data` (excluding the 8-byte in-memory tail pad).
+    pub packed_wire_len: usize,
+    /// Precomputed bitmask `(1 << bit_width) - 1` for branchless `get()`.
+    pub id_mask: u64,
 }
 
 impl MiniBlockIds {
@@ -102,12 +107,23 @@ impl MiniBlockIds {
                 }
             }
         }
+        let packed_wire_len = packed_data.len();
+        packed_data.resize(packed_wire_len + 8, 0);
+        let id_mask = if bw == 32 {
+            u64::from(u32::MAX)
+        } else if bw == 0 {
+            0
+        } else {
+            (1u64 << bw) - 1
+        };
         Self {
             bit_width,
             num_rows: ids.len(),
             group_const,
             group_offsets,
             packed_data,
+            packed_wire_len,
+            id_mask,
         }
     }
 
@@ -124,20 +140,21 @@ impl MiniBlockIds {
         if bw == 8 {
             return u32::from(self.packed_data[self.group_offsets[g] as usize + lane]);
         }
-        let mask = if bw == 32 {
-            u64::from(u32::MAX)
-        } else {
-            (1u64 << bw) - 1
-        };
         let bit_off = lane * bw;
         let base = self.group_offsets[g] as usize + (bit_off >> 3);
         let shift = bit_off & 7;
-        let avail = (self.packed_data.len() - base).min(8);
-        let mut word = 0u64;
-        for k in 0..avail {
-            word |= u64::from(self.packed_data[base + k]) << (k * 8);
-        }
-        ((word >> shift) & mask) as u32
+        let d = &self.packed_data;
+        let word = u64::from_le_bytes([
+            d[base],
+            d[base + 1],
+            d[base + 2],
+            d[base + 3],
+            d[base + 4],
+            d[base + 5],
+            d[base + 6],
+            d[base + 7],
+        ]);
+        ((word >> shift) & self.id_mask) as u32
     }
 
     /// Unpack a single 64-row packed group into `buf` (zero heap allocation!).
@@ -204,6 +221,15 @@ impl MiniBlockIds {
         }
     }
 
+    #[must_use]
+    pub fn wire_bytes(&self) -> usize {
+        let n_groups = self.group_const.len();
+        let bmap_bytes = n_groups.div_ceil(8);
+        let id_bytes = usize::from(self.bit_width).div_ceil(8).max(1);
+        let const_cnt = self.group_const.iter().filter(|&&c| c != u32::MAX).count();
+        1 + 4 + bmap_bytes + const_cnt * id_bytes + 4 + self.packed_wire_len
+    }
+
     pub fn write_wire(&self, out: &mut Vec<u8>) {
         out.push(self.bit_width);
         let n_groups = self.group_const.len();
@@ -220,8 +246,8 @@ impl MiniBlockIds {
                 out.extend_from_slice(&le[..id_bytes]);
             }
         }
-        out.extend_from_slice(&(self.packed_data.len() as u32).to_le_bytes());
-        out.extend_from_slice(&self.packed_data);
+        out.extend_from_slice(&(self.packed_wire_len as u32).to_le_bytes());
+        out.extend_from_slice(&self.packed_data[..self.packed_wire_len]);
     }
 
     pub fn read_wire(buf: &[u8], pos: &mut usize, num_rows: usize) -> Result<Self, CodecError> {
@@ -292,14 +318,25 @@ impl MiniBlockIds {
                 actual: buf.len(),
             });
         }
-        let packed_data = buf[*pos..*pos + plen].to_vec();
+        let mut packed_data = Vec::with_capacity(plen + 8);
+        packed_data.extend_from_slice(&buf[*pos..*pos + plen]);
+        packed_data.resize(plen + 8, 0);
         *pos += plen;
+        let id_mask = if bw == 32 {
+            u64::from(u32::MAX)
+        } else if bw == 0 {
+            0
+        } else {
+            (1u64 << bw) - 1
+        };
         Ok(Self {
             bit_width,
             num_rows,
             group_const,
             group_offsets,
             packed_data,
+            packed_wire_len: plen,
+            id_mask,
         })
     }
 }
@@ -386,7 +423,9 @@ impl VectraBlock {
         seed: Option<&SeedDictionary>,
     ) -> Self {
         let num_rows = rows.len();
-        let total_raw_bytes: usize = rows.iter().map(|r| r.len()).sum();
+        if num_rows == 0 {
+            return Self::empty_block(*config);
+        }
 
         let mut row_lens = Vec::with_capacity(num_rows);
         let mut row_out_offsets = Vec::with_capacity(num_rows + 1);
@@ -398,10 +437,7 @@ impl VectraBlock {
             acc += l;
             row_out_offsets.push(acc);
         }
-
-        if num_rows == 0 {
-            return Self::empty_block(*config);
-        }
+        let total_raw_bytes = acc as usize;
 
         // Fast structural telemetry on up to 512 sampled rows (< 0.08 ms)
         if config.ablations.enable_anchors && num_rows >= 16 {
@@ -411,10 +447,17 @@ impl VectraBlock {
             let mut adj_lcp = 0usize;
             let mut adj_cnt = 0usize;
             let mut sampled = 0usize;
+            let mut sampled_bytes = 0usize;
+            let mut unique_bytes = 0usize;
             for idx in (0..num_rows).step_by(step) {
                 let r = rows[idx];
-                *uniq.entry(r).or_insert(0) += 1;
                 sampled += 1;
+                sampled_bytes += r.len();
+                let entry = uniq.entry(r).or_insert(0);
+                if *entry == 0 {
+                    unique_bytes += r.len();
+                }
+                *entry += 1;
                 if idx + 1 < num_rows {
                     adj_lcp += lcp_len(r, rows[idx + 1]);
                     adj_cnt += 1;
@@ -428,7 +471,11 @@ impl VectraBlock {
             };
             let avg_len = total_raw_bytes as f64 / num_rows as f64;
 
-            if distinct_ratio < 0.45 {
+            // Byte-weighted deduplication check prevents trapping columns with many empty/short
+            // repeats + long unique strings inside WholeDict!
+            if distinct_ratio < 0.25
+                || (distinct_ratio < 0.45 && unique_bytes * 100 <= sampled_bytes.max(1) * 70)
+            {
                 return Self::encode_whole_dict(
                     rows,
                     row_lens,
@@ -621,7 +668,7 @@ impl VectraBlock {
         // Train or reuse seed dictionary on both residuals + anchors
         let (sym_dict, sym_enc, uses_external_seed) =
             select_sym_dict(&residuals, &anchor_slices, config, seed);
-        let radix = if config.ablations.enable_radix {
+        let mut radix = if config.ablations.enable_radix {
             RadixModel::discover(&residuals)
         } else {
             RadixModel::disabled()
@@ -643,7 +690,14 @@ impl VectraBlock {
             };
 
         let (uniform_mode, row_modes, row_payload_offsets, mut payload) =
-            encode_residual_rows(&residuals, &sym_enc, &radix, config.encode_effort);
+            encode_residual_rows(&residuals, &sym_enc, &mut radix, config.encode_effort);
+        let uses_sym = anchor_wire_compressed
+            || match uniform_mode {
+                Some(ResidualMode::Sym) => true,
+                Some(_) => false,
+                None => row_modes.contains(&(ResidualMode::Sym as u8)),
+            };
+        let sym_dict = if uses_sym { sym_dict } else { SymDict::empty() };
         payload.resize(payload.len() + 32, 0);
         anchor_data.resize(anchor_data.len() + 64, 0);
 
@@ -733,13 +787,19 @@ impl VectraBlock {
 
         let (sym_dict, sym_enc, uses_external_seed) =
             select_sym_dict(&residuals, &[], config, seed);
-        let radix = if config.ablations.enable_radix {
+        let mut radix = if config.ablations.enable_radix {
             RadixModel::discover(&residuals)
         } else {
             RadixModel::disabled()
         };
         let (uniform_mode, row_modes, row_payload_offsets, mut payload) =
-            encode_residual_rows(&residuals, &sym_enc, &radix, config.encode_effort);
+            encode_residual_rows(&residuals, &sym_enc, &mut radix, config.encode_effort);
+        let uses_sym = match uniform_mode {
+            Some(ResidualMode::Sym) => true,
+            Some(_) => false,
+            None => row_modes.contains(&(ResidualMode::Sym as u8)),
+        };
+        let sym_dict = if uses_sym { sym_dict } else { SymDict::empty() };
         payload.resize(payload.len() + 32, 0);
         let anchor_wire_payload = anchor_data.clone();
         anchor_data.resize(anchor_data.len() + 64, 0);
@@ -780,7 +840,7 @@ impl VectraBlock {
         config: &CodecConfig,
         seed: Option<&SeedDictionary>,
     ) -> Self {
-        let radix = if config.ablations.enable_radix {
+        let mut radix = if config.ablations.enable_radix {
             RadixModel::discover(rows)
         } else {
             RadixModel::disabled()
@@ -823,7 +883,7 @@ impl VectraBlock {
         };
 
         let (uniform_mode, row_modes, row_payload_offsets, mut payload) =
-            encode_residual_rows(rows, &sym_enc, &radix, config.encode_effort);
+            encode_residual_rows(rows, &sym_enc, &mut radix, config.encode_effort);
 
         // Drop unused SymDict if no row actually used Sym mode
         let uses_sym = match uniform_mode {
@@ -1342,7 +1402,49 @@ impl VectraBlock {
     }
 
     fn compute_wire_bytes(&self) -> usize {
-        self.to_bytes().len()
+        let mut bytes = 9usize; // WIRE_MAGIC (4) + flags (1) + num_rows (4)
+        if !self.uses_external_seed {
+            bytes += self.sym_dict.wire_bytes();
+        }
+        if self.radix.has_alpha16 {
+            bytes += 16;
+        }
+        if self.radix.has_alpha64 {
+            bytes += 64;
+        }
+        if self.radix.skeleton.active {
+            bytes += 1 + 8 + self.radix.skeleton.const_mask.count_ones() as usize;
+        }
+        if self.anchor_mode != AnchorMode::Direct {
+            bytes += 4
+                + compact_u32_lens_bytes(&self.anchor_offsets)
+                + 4
+                + self.anchor_wire_payload.len();
+        }
+        if self.anchor_mode == AnchorMode::WholeDict {
+            if let Some(mini) = &self.whole_ids {
+                bytes += mini.wire_bytes();
+            }
+            return bytes;
+        }
+        bytes += compact_u32_slice_bytes(&self.row_lens);
+        if self.anchor_mode == AnchorMode::Stride8Prefix {
+            let max_p = self.row_prefix_len.iter().copied().max().unwrap_or(0);
+            bytes += 1 + self.row_prefix_len.len() * if max_p < 256 { 1 } else { 2 };
+        } else if self.anchor_mode == AnchorMode::MinedPrefix {
+            bytes += self.row_anchor_id.len();
+        }
+        if self.uniform_mode.is_some() {
+            bytes += 1;
+        } else {
+            bytes += 1 + self.row_modes.len().div_ceil(2);
+        }
+        if self.sym_dict.n_syms > 0 {
+            bytes += compact_u32_lens_bytes(&self.row_payload_offsets);
+        }
+        let raw_payload_len = self.row_payload_offsets[self.num_rows] as usize;
+        bytes += 4 + raw_payload_len;
+        bytes
     }
 
     #[inline(always)]
@@ -1374,11 +1476,14 @@ impl VectraBlock {
     pub fn decode_all(&self, out: &mut Vec<u8>, row_offsets: &mut Vec<u32>) {
         row_offsets.clear();
         row_offsets.extend_from_slice(&self.row_out_offsets);
-        out.clear();
         if self.num_rows == 0 {
+            out.clear();
             return;
         }
-        out.resize(self.total_raw_bytes + 64, 0);
+        let needed = self.total_raw_bytes + 64;
+        if out.len() < needed {
+            out.resize(needed, 0);
+        }
         dispatch!(Level::new(), simd => self.decode_all_simd(simd, out));
         out.truncate(self.total_raw_bytes);
     }
@@ -1388,6 +1493,40 @@ impl VectraBlock {
         // FAST PATH 1: WholeDict -> 4-QUARTER DISJOINT-SLICE SIMD + constant-run doubling!
         if self.anchor_mode == AnchorMode::WholeDict {
             self.decode_whole_dict_simd(simd, out);
+            return;
+        }
+
+        // FAST PATH 2b: Direct Sym12 (`BitPacked { bit_width: 12 }`) -> 4-QUARTER ROW-INTERLEAVED SIMD!
+        if self.anchor_mode == AnchorMode::Direct
+            && self.all_sym_or_empty()
+            && self.config.ablations.enable_ilp4
+            && self.num_rows >= 16
+            && self.sym_dict.width == (SymWidth::BitPacked { bit_width: 12 })
+        {
+            let k1 = self.num_rows / 4;
+            let k2 = self.num_rows / 2;
+            let k3 = (self.num_rows * 3) / 4;
+            let o1 = self.row_out_offsets[k1] as usize;
+            let o2 = self.row_out_offsets[k2] as usize;
+            let o3 = self.row_out_offsets[k3] as usize;
+            let (left, right) = out.split_at_mut(o2);
+            let (q0, q1) = left.split_at_mut(o1);
+            let (q2, q3) = right.split_at_mut(o3 - o2);
+            self.decode_direct_u12_4quarter(
+                simd,
+                0..k1,
+                0,
+                q0,
+                k1..k2,
+                o1,
+                q1,
+                k2..k3,
+                o2,
+                q2,
+                k3..self.num_rows,
+                o3,
+                q3,
+            );
             return;
         }
 
@@ -1437,7 +1576,10 @@ impl VectraBlock {
                 AnchorMode::Stride8Prefix | AnchorMode::MinedPrefix
             )
             && self.all_sym_or_empty()
-            && matches!(self.sym_dict.width, SymWidth::U8 | SymWidth::U16)
+            && matches!(
+                self.sym_dict.width,
+                SymWidth::U8 | SymWidth::U16 | SymWidth::BitPacked { bit_width: 12 }
+            )
         {
             let k1 = (self.num_rows / 4) & !7;
             let k2 = (self.num_rows / 2) & !7;
@@ -1900,6 +2042,324 @@ impl VectraBlock {
     /// Decodes 4 independent rows AND steps all 4 residual token streams in lockstep with ZERO offset indirection!
     #[allow(clippy::too_many_arguments)]
     #[inline(always)]
+    fn decode_direct_u12_4quarter<S: Simd>(
+        &self,
+        simd: S,
+        r0: std::ops::Range<usize>,
+        b0: usize,
+        q0: &mut [u8],
+        r1: std::ops::Range<usize>,
+        b1: usize,
+        q1: &mut [u8],
+        r2: std::ops::Range<usize>,
+        b2: usize,
+        q2: &mut [u8],
+        r3: std::ops::Range<usize>,
+        b3: usize,
+        q3: &mut [u8],
+    ) {
+        let stride16 = self.sym_dict.is_stride16();
+        let cap_mask = self.sym_dict.cap_mask;
+        let lens = &self.sym_dict.lens_pad;
+        let pay = &self.payload;
+
+        let (mut i0, mut i1, mut i2, mut i3) = (r0.start, r1.start, r2.start, r3.start);
+        let lim0 = q0.len().saturating_sub(64);
+        let lim1 = q1.len().saturating_sub(64);
+        let lim2 = q2.len().saturating_sub(64);
+        let lim3 = q3.len().saturating_sub(64);
+        let safe_q = q0.len() >= 64 && q1.len() >= 64 && q2.len() >= 64 && q3.len() >= 64;
+
+        if safe_q {
+            while i0 < r0.end && i1 < r1.end && i2 < r2.end && i3 < r3.end {
+                let mut p0 = self.row_out_offsets[i0] as usize - b0;
+                let mut p1 = self.row_out_offsets[i1] as usize - b1;
+                let mut p2 = self.row_out_offsets[i2] as usize - b2;
+                let mut p3 = self.row_out_offsets[i3] as usize - b3;
+                let e_out0 = self.row_out_offsets[i0 + 1] as usize - b0;
+                let e_out1 = self.row_out_offsets[i1 + 1] as usize - b1;
+                let e_out2 = self.row_out_offsets[i2 + 1] as usize - b2;
+                let e_out3 = self.row_out_offsets[i3 + 1] as usize - b3;
+                if e_out0 > lim0 || e_out1 > lim1 || e_out2 > lim2 || e_out3 > lim3 {
+                    break;
+                }
+                let mut c0 = self.row_payload_offsets[i0] as usize;
+                let ce0 = self.row_payload_offsets[i0 + 1] as usize;
+                let mut c1 = self.row_payload_offsets[i1] as usize;
+                let ce1 = self.row_payload_offsets[i1 + 1] as usize;
+                let mut c2 = self.row_payload_offsets[i2] as usize;
+                let ce2 = self.row_payload_offsets[i2 + 1] as usize;
+                let mut c3 = self.row_payload_offsets[i3] as usize;
+                let ce3 = self.row_payload_offsets[i3 + 1] as usize;
+
+                if stride16 {
+                    let tbl = &self.sym_dict.table16;
+                    while c0 + 3 <= ce0 && c1 + 3 <= ce1 && c2 + 3 <= ce2 && c3 + 3 <= ce3 {
+                        let a0 = (usize::from(pay[c0]) | ((usize::from(pay[c0 + 1]) & 0x0F) << 8))
+                            & cap_mask;
+                        let b0c = ((usize::from(pay[c0 + 1]) >> 4)
+                            | (usize::from(pay[c0 + 2]) << 4))
+                            & cap_mask;
+                        let a1 = (usize::from(pay[c1]) | ((usize::from(pay[c1 + 1]) & 0x0F) << 8))
+                            & cap_mask;
+                        let b1c = ((usize::from(pay[c1 + 1]) >> 4)
+                            | (usize::from(pay[c1 + 2]) << 4))
+                            & cap_mask;
+                        let a2 = (usize::from(pay[c2]) | ((usize::from(pay[c2 + 1]) & 0x0F) << 8))
+                            & cap_mask;
+                        let b2c = ((usize::from(pay[c2 + 1]) >> 4)
+                            | (usize::from(pay[c2 + 2]) << 4))
+                            & cap_mask;
+                        let a3 = (usize::from(pay[c3]) | ((usize::from(pay[c3 + 1]) & 0x0F) << 8))
+                            & cap_mask;
+                        let b3c = ((usize::from(pay[c3 + 1]) >> 4)
+                            | (usize::from(pay[c3 + 2]) << 4))
+                            & cap_mask;
+
+                        u8x16::from_slice(simd, &tbl[a0]).store_slice(&mut q0[p0..p0 + 16]);
+                        u8x16::from_slice(simd, &tbl[a1]).store_slice(&mut q1[p1..p1 + 16]);
+                        u8x16::from_slice(simd, &tbl[a2]).store_slice(&mut q2[p2..p2 + 16]);
+                        u8x16::from_slice(simd, &tbl[a3]).store_slice(&mut q3[p3..p3 + 16]);
+                        p0 += usize::from(lens[a0]);
+                        p1 += usize::from(lens[a1]);
+                        p2 += usize::from(lens[a2]);
+                        p3 += usize::from(lens[a3]);
+
+                        u8x16::from_slice(simd, &tbl[b0c]).store_slice(&mut q0[p0..p0 + 16]);
+                        u8x16::from_slice(simd, &tbl[b1c]).store_slice(&mut q1[p1..p1 + 16]);
+                        u8x16::from_slice(simd, &tbl[b2c]).store_slice(&mut q2[p2..p2 + 16]);
+                        u8x16::from_slice(simd, &tbl[b3c]).store_slice(&mut q3[p3..p3 + 16]);
+                        p0 += usize::from(lens[b0c]);
+                        p1 += usize::from(lens[b1c]);
+                        p2 += usize::from(lens[b2c]);
+                        p3 += usize::from(lens[b3c]);
+
+                        c0 += 3;
+                        c1 += 3;
+                        c2 += 3;
+                        c3 += 3;
+                    }
+                    while c0 + 3 <= ce0 {
+                        let a = (usize::from(pay[c0]) | ((usize::from(pay[c0 + 1]) & 0x0F) << 8))
+                            & cap_mask;
+                        let b = ((usize::from(pay[c0 + 1]) >> 4) | (usize::from(pay[c0 + 2]) << 4))
+                            & cap_mask;
+                        u8x16::from_slice(simd, &tbl[a]).store_slice(&mut q0[p0..p0 + 16]);
+                        p0 += usize::from(lens[a]);
+                        u8x16::from_slice(simd, &tbl[b]).store_slice(&mut q0[p0..p0 + 16]);
+                        p0 += usize::from(lens[b]);
+                        c0 += 3;
+                    }
+                    if c0 + 2 <= ce0 {
+                        let a = (usize::from(pay[c0]) | ((usize::from(pay[c0 + 1]) & 0x0F) << 8))
+                            & cap_mask;
+                        u8x16::from_slice(simd, &tbl[a]).store_slice(&mut q0[p0..p0 + 16]);
+                    }
+                    while c1 + 3 <= ce1 {
+                        let a = (usize::from(pay[c1]) | ((usize::from(pay[c1 + 1]) & 0x0F) << 8))
+                            & cap_mask;
+                        let b = ((usize::from(pay[c1 + 1]) >> 4) | (usize::from(pay[c1 + 2]) << 4))
+                            & cap_mask;
+                        u8x16::from_slice(simd, &tbl[a]).store_slice(&mut q1[p1..p1 + 16]);
+                        p1 += usize::from(lens[a]);
+                        u8x16::from_slice(simd, &tbl[b]).store_slice(&mut q1[p1..p1 + 16]);
+                        p1 += usize::from(lens[b]);
+                        c1 += 3;
+                    }
+                    if c1 + 2 <= ce1 {
+                        let a = (usize::from(pay[c1]) | ((usize::from(pay[c1 + 1]) & 0x0F) << 8))
+                            & cap_mask;
+                        u8x16::from_slice(simd, &tbl[a]).store_slice(&mut q1[p1..p1 + 16]);
+                    }
+                    while c2 + 3 <= ce2 {
+                        let a = (usize::from(pay[c2]) | ((usize::from(pay[c2 + 1]) & 0x0F) << 8))
+                            & cap_mask;
+                        let b = ((usize::from(pay[c2 + 1]) >> 4) | (usize::from(pay[c2 + 2]) << 4))
+                            & cap_mask;
+                        u8x16::from_slice(simd, &tbl[a]).store_slice(&mut q2[p2..p2 + 16]);
+                        p2 += usize::from(lens[a]);
+                        u8x16::from_slice(simd, &tbl[b]).store_slice(&mut q2[p2..p2 + 16]);
+                        p2 += usize::from(lens[b]);
+                        c2 += 3;
+                    }
+                    if c2 + 2 <= ce2 {
+                        let a = (usize::from(pay[c2]) | ((usize::from(pay[c2 + 1]) & 0x0F) << 8))
+                            & cap_mask;
+                        u8x16::from_slice(simd, &tbl[a]).store_slice(&mut q2[p2..p2 + 16]);
+                    }
+                    while c3 + 3 <= ce3 {
+                        let a = (usize::from(pay[c3]) | ((usize::from(pay[c3 + 1]) & 0x0F) << 8))
+                            & cap_mask;
+                        let b = ((usize::from(pay[c3 + 1]) >> 4) | (usize::from(pay[c3 + 2]) << 4))
+                            & cap_mask;
+                        u8x16::from_slice(simd, &tbl[a]).store_slice(&mut q3[p3..p3 + 16]);
+                        p3 += usize::from(lens[a]);
+                        u8x16::from_slice(simd, &tbl[b]).store_slice(&mut q3[p3..p3 + 16]);
+                        p3 += usize::from(lens[b]);
+                        c3 += 3;
+                    }
+                    if c3 + 2 <= ce3 {
+                        let a = (usize::from(pay[c3]) | ((usize::from(pay[c3 + 1]) & 0x0F) << 8))
+                            & cap_mask;
+                        u8x16::from_slice(simd, &tbl[a]).store_slice(&mut q3[p3..p3 + 16]);
+                    }
+                } else {
+                    let tbl = &self.sym_dict.table32;
+                    while c0 + 3 <= ce0 && c1 + 3 <= ce1 && c2 + 3 <= ce2 && c3 + 3 <= ce3 {
+                        let a0 = (usize::from(pay[c0]) | ((usize::from(pay[c0 + 1]) & 0x0F) << 8))
+                            & cap_mask;
+                        let b0c = ((usize::from(pay[c0 + 1]) >> 4)
+                            | (usize::from(pay[c0 + 2]) << 4))
+                            & cap_mask;
+                        let a1 = (usize::from(pay[c1]) | ((usize::from(pay[c1 + 1]) & 0x0F) << 8))
+                            & cap_mask;
+                        let b1c = ((usize::from(pay[c1 + 1]) >> 4)
+                            | (usize::from(pay[c1 + 2]) << 4))
+                            & cap_mask;
+                        let a2 = (usize::from(pay[c2]) | ((usize::from(pay[c2 + 1]) & 0x0F) << 8))
+                            & cap_mask;
+                        let b2c = ((usize::from(pay[c2 + 1]) >> 4)
+                            | (usize::from(pay[c2 + 2]) << 4))
+                            & cap_mask;
+                        let a3 = (usize::from(pay[c3]) | ((usize::from(pay[c3 + 1]) & 0x0F) << 8))
+                            & cap_mask;
+                        let b3c = ((usize::from(pay[c3 + 1]) >> 4)
+                            | (usize::from(pay[c3 + 2]) << 4))
+                            & cap_mask;
+
+                        u8x32::from_slice(simd, &tbl[a0]).store_slice(&mut q0[p0..p0 + 32]);
+                        u8x32::from_slice(simd, &tbl[a1]).store_slice(&mut q1[p1..p1 + 32]);
+                        u8x32::from_slice(simd, &tbl[a2]).store_slice(&mut q2[p2..p2 + 32]);
+                        u8x32::from_slice(simd, &tbl[a3]).store_slice(&mut q3[p3..p3 + 32]);
+                        p0 += usize::from(lens[a0]);
+                        p1 += usize::from(lens[a1]);
+                        p2 += usize::from(lens[a2]);
+                        p3 += usize::from(lens[a3]);
+
+                        u8x32::from_slice(simd, &tbl[b0c]).store_slice(&mut q0[p0..p0 + 32]);
+                        u8x32::from_slice(simd, &tbl[b1c]).store_slice(&mut q1[p1..p1 + 32]);
+                        u8x32::from_slice(simd, &tbl[b2c]).store_slice(&mut q2[p2..p2 + 32]);
+                        u8x32::from_slice(simd, &tbl[b3c]).store_slice(&mut q3[p3..p3 + 32]);
+                        p0 += usize::from(lens[b0c]);
+                        p1 += usize::from(lens[b1c]);
+                        p2 += usize::from(lens[b2c]);
+                        p3 += usize::from(lens[b3c]);
+
+                        c0 += 3;
+                        c1 += 3;
+                        c2 += 3;
+                        c3 += 3;
+                    }
+                    while c0 + 3 <= ce0 {
+                        let a = (usize::from(pay[c0]) | ((usize::from(pay[c0 + 1]) & 0x0F) << 8))
+                            & cap_mask;
+                        let b = ((usize::from(pay[c0 + 1]) >> 4) | (usize::from(pay[c0 + 2]) << 4))
+                            & cap_mask;
+                        u8x32::from_slice(simd, &tbl[a]).store_slice(&mut q0[p0..p0 + 32]);
+                        p0 += usize::from(lens[a]);
+                        u8x32::from_slice(simd, &tbl[b]).store_slice(&mut q0[p0..p0 + 32]);
+                        p0 += usize::from(lens[b]);
+                        c0 += 3;
+                    }
+                    if c0 + 2 <= ce0 {
+                        let a = (usize::from(pay[c0]) | ((usize::from(pay[c0 + 1]) & 0x0F) << 8))
+                            & cap_mask;
+                        u8x32::from_slice(simd, &tbl[a]).store_slice(&mut q0[p0..p0 + 32]);
+                    }
+                    while c1 + 3 <= ce1 {
+                        let a = (usize::from(pay[c1]) | ((usize::from(pay[c1 + 1]) & 0x0F) << 8))
+                            & cap_mask;
+                        let b = ((usize::from(pay[c1 + 1]) >> 4) | (usize::from(pay[c1 + 2]) << 4))
+                            & cap_mask;
+                        u8x32::from_slice(simd, &tbl[a]).store_slice(&mut q1[p1..p1 + 32]);
+                        p1 += usize::from(lens[a]);
+                        u8x32::from_slice(simd, &tbl[b]).store_slice(&mut q1[p1..p1 + 32]);
+                        p1 += usize::from(lens[b]);
+                        c1 += 3;
+                    }
+                    if c1 + 2 <= ce1 {
+                        let a = (usize::from(pay[c1]) | ((usize::from(pay[c1 + 1]) & 0x0F) << 8))
+                            & cap_mask;
+                        u8x32::from_slice(simd, &tbl[a]).store_slice(&mut q1[p1..p1 + 32]);
+                    }
+                    while c2 + 3 <= ce2 {
+                        let a = (usize::from(pay[c2]) | ((usize::from(pay[c2 + 1]) & 0x0F) << 8))
+                            & cap_mask;
+                        let b = ((usize::from(pay[c2 + 1]) >> 4) | (usize::from(pay[c2 + 2]) << 4))
+                            & cap_mask;
+                        u8x32::from_slice(simd, &tbl[a]).store_slice(&mut q2[p2..p2 + 32]);
+                        p2 += usize::from(lens[a]);
+                        u8x32::from_slice(simd, &tbl[b]).store_slice(&mut q2[p2..p2 + 32]);
+                        p2 += usize::from(lens[b]);
+                        c2 += 3;
+                    }
+                    if c2 + 2 <= ce2 {
+                        let a = (usize::from(pay[c2]) | ((usize::from(pay[c2 + 1]) & 0x0F) << 8))
+                            & cap_mask;
+                        u8x32::from_slice(simd, &tbl[a]).store_slice(&mut q2[p2..p2 + 32]);
+                    }
+                    while c3 + 3 <= ce3 {
+                        let a = (usize::from(pay[c3]) | ((usize::from(pay[c3 + 1]) & 0x0F) << 8))
+                            & cap_mask;
+                        let b = ((usize::from(pay[c3 + 1]) >> 4) | (usize::from(pay[c3 + 2]) << 4))
+                            & cap_mask;
+                        u8x32::from_slice(simd, &tbl[a]).store_slice(&mut q3[p3..p3 + 32]);
+                        p3 += usize::from(lens[a]);
+                        u8x32::from_slice(simd, &tbl[b]).store_slice(&mut q3[p3..p3 + 32]);
+                        p3 += usize::from(lens[b]);
+                        c3 += 3;
+                    }
+                    if c3 + 2 <= ce3 {
+                        let a = (usize::from(pay[c3]) | ((usize::from(pay[c3 + 1]) & 0x0F) << 8))
+                            & cap_mask;
+                        u8x32::from_slice(simd, &tbl[a]).store_slice(&mut q3[p3..p3 + 32]);
+                    }
+                }
+                i0 += 1;
+                i1 += 1;
+                i2 += 1;
+                i3 += 1;
+            }
+        }
+        while i0 < r0.end {
+            self.decode_u12_row_in_q(simd, i0, b0, q0);
+            i0 += 1;
+        }
+        while i1 < r1.end {
+            self.decode_u12_row_in_q(simd, i1, b1, q1);
+            i1 += 1;
+        }
+        while i2 < r2.end {
+            self.decode_u12_row_in_q(simd, i2, b2, q2);
+            i2 += 1;
+        }
+        while i3 < r3.end {
+            self.decode_u12_row_in_q(simd, i3, b3, q3);
+            i3 += 1;
+        }
+    }
+
+    #[inline(always)]
+    fn decode_u12_row_in_q<S: Simd>(&self, simd: S, r: usize, q_base: usize, q: &mut [u8]) {
+        let len = self.row_lens[r] as usize;
+        if len == 0 {
+            return;
+        }
+        let local = self.row_out_offsets[r] as usize - q_base;
+        let ps = self.row_payload_offsets[r] as usize;
+        let pe = self.row_payload_offsets[r + 1] as usize;
+        let comp = &self.payload[ps..pe];
+        let dst = &mut q[local..];
+        if dst.len() >= len + 32 {
+            self.sym_dict
+                .decode_bitpacked_single(simd, comp, 12, len, dst);
+        } else {
+            self.decode_sym_exact(comp, len, dst);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
     fn decode_prefix_sym_4quarter<S: Simd>(
         &self,
         simd: S,
@@ -1917,6 +2377,7 @@ impl VectraBlock {
         q3: &mut [u8],
     ) {
         let is_u8 = self.sym_dict.width == SymWidth::U8;
+        let is_u12 = self.sym_dict.width == (SymWidth::BitPacked { bit_width: 12 });
         let stride16 = self.sym_dict.is_stride16();
         let cap_mask = self.sym_dict.cap_mask;
         let lens = &self.sym_dict.lens_pad;
@@ -2062,6 +2523,256 @@ impl VectraBlock {
                                 p3 += usize::from(lens256[x]);
                                 c3 += 1;
                             }
+                        }
+                    }
+                } else if is_u12 {
+                    if stride16 {
+                        let tbl = &self.sym_dict.table16;
+                        while c0 + 3 <= ce0 && c1 + 3 <= ce1 && c2 + 3 <= ce2 && c3 + 3 <= ce3 {
+                            let a0 = (usize::from(pay[c0])
+                                | ((usize::from(pay[c0 + 1]) & 0x0F) << 8))
+                                & cap_mask;
+                            let b0c = ((usize::from(pay[c0 + 1]) >> 4)
+                                | (usize::from(pay[c0 + 2]) << 4))
+                                & cap_mask;
+                            let a1 = (usize::from(pay[c1])
+                                | ((usize::from(pay[c1 + 1]) & 0x0F) << 8))
+                                & cap_mask;
+                            let b1c = ((usize::from(pay[c1 + 1]) >> 4)
+                                | (usize::from(pay[c1 + 2]) << 4))
+                                & cap_mask;
+                            let a2 = (usize::from(pay[c2])
+                                | ((usize::from(pay[c2 + 1]) & 0x0F) << 8))
+                                & cap_mask;
+                            let b2c = ((usize::from(pay[c2 + 1]) >> 4)
+                                | (usize::from(pay[c2 + 2]) << 4))
+                                & cap_mask;
+                            let a3 = (usize::from(pay[c3])
+                                | ((usize::from(pay[c3 + 1]) & 0x0F) << 8))
+                                & cap_mask;
+                            let b3c = ((usize::from(pay[c3 + 1]) >> 4)
+                                | (usize::from(pay[c3 + 2]) << 4))
+                                & cap_mask;
+                            u8x16::from_slice(simd, &tbl[a0]).store_slice(&mut q0[p0..p0 + 16]);
+                            u8x16::from_slice(simd, &tbl[a1]).store_slice(&mut q1[p1..p1 + 16]);
+                            u8x16::from_slice(simd, &tbl[a2]).store_slice(&mut q2[p2..p2 + 16]);
+                            u8x16::from_slice(simd, &tbl[a3]).store_slice(&mut q3[p3..p3 + 16]);
+                            p0 += usize::from(lens[a0]);
+                            p1 += usize::from(lens[a1]);
+                            p2 += usize::from(lens[a2]);
+                            p3 += usize::from(lens[a3]);
+                            u8x16::from_slice(simd, &tbl[b0c]).store_slice(&mut q0[p0..p0 + 16]);
+                            u8x16::from_slice(simd, &tbl[b1c]).store_slice(&mut q1[p1..p1 + 16]);
+                            u8x16::from_slice(simd, &tbl[b2c]).store_slice(&mut q2[p2..p2 + 16]);
+                            u8x16::from_slice(simd, &tbl[b3c]).store_slice(&mut q3[p3..p3 + 16]);
+                            p0 += usize::from(lens[b0c]);
+                            p1 += usize::from(lens[b1c]);
+                            p2 += usize::from(lens[b2c]);
+                            p3 += usize::from(lens[b3c]);
+                            c0 += 3;
+                            c1 += 3;
+                            c2 += 3;
+                            c3 += 3;
+                        }
+                        while c0 + 3 <= ce0 {
+                            let a = (usize::from(pay[c0])
+                                | ((usize::from(pay[c0 + 1]) & 0x0F) << 8))
+                                & cap_mask;
+                            let b = ((usize::from(pay[c0 + 1]) >> 4)
+                                | (usize::from(pay[c0 + 2]) << 4))
+                                & cap_mask;
+                            u8x16::from_slice(simd, &tbl[a]).store_slice(&mut q0[p0..p0 + 16]);
+                            p0 += usize::from(lens[a]);
+                            u8x16::from_slice(simd, &tbl[b]).store_slice(&mut q0[p0..p0 + 16]);
+                            p0 += usize::from(lens[b]);
+                            c0 += 3;
+                        }
+                        if c0 + 2 <= ce0 {
+                            let a = (usize::from(pay[c0])
+                                | ((usize::from(pay[c0 + 1]) & 0x0F) << 8))
+                                & cap_mask;
+                            u8x16::from_slice(simd, &tbl[a]).store_slice(&mut q0[p0..p0 + 16]);
+                        }
+                        while c1 + 3 <= ce1 {
+                            let a = (usize::from(pay[c1])
+                                | ((usize::from(pay[c1 + 1]) & 0x0F) << 8))
+                                & cap_mask;
+                            let b = ((usize::from(pay[c1 + 1]) >> 4)
+                                | (usize::from(pay[c1 + 2]) << 4))
+                                & cap_mask;
+                            u8x16::from_slice(simd, &tbl[a]).store_slice(&mut q1[p1..p1 + 16]);
+                            p1 += usize::from(lens[a]);
+                            u8x16::from_slice(simd, &tbl[b]).store_slice(&mut q1[p1..p1 + 16]);
+                            p1 += usize::from(lens[b]);
+                            c1 += 3;
+                        }
+                        if c1 + 2 <= ce1 {
+                            let a = (usize::from(pay[c1])
+                                | ((usize::from(pay[c1 + 1]) & 0x0F) << 8))
+                                & cap_mask;
+                            u8x16::from_slice(simd, &tbl[a]).store_slice(&mut q1[p1..p1 + 16]);
+                        }
+                        while c2 + 3 <= ce2 {
+                            let a = (usize::from(pay[c2])
+                                | ((usize::from(pay[c2 + 1]) & 0x0F) << 8))
+                                & cap_mask;
+                            let b = ((usize::from(pay[c2 + 1]) >> 4)
+                                | (usize::from(pay[c2 + 2]) << 4))
+                                & cap_mask;
+                            u8x16::from_slice(simd, &tbl[a]).store_slice(&mut q2[p2..p2 + 16]);
+                            p2 += usize::from(lens[a]);
+                            u8x16::from_slice(simd, &tbl[b]).store_slice(&mut q2[p2..p2 + 16]);
+                            p2 += usize::from(lens[b]);
+                            c2 += 3;
+                        }
+                        if c2 + 2 <= ce2 {
+                            let a = (usize::from(pay[c2])
+                                | ((usize::from(pay[c2 + 1]) & 0x0F) << 8))
+                                & cap_mask;
+                            u8x16::from_slice(simd, &tbl[a]).store_slice(&mut q2[p2..p2 + 16]);
+                        }
+                        while c3 + 3 <= ce3 {
+                            let a = (usize::from(pay[c3])
+                                | ((usize::from(pay[c3 + 1]) & 0x0F) << 8))
+                                & cap_mask;
+                            let b = ((usize::from(pay[c3 + 1]) >> 4)
+                                | (usize::from(pay[c3 + 2]) << 4))
+                                & cap_mask;
+                            u8x16::from_slice(simd, &tbl[a]).store_slice(&mut q3[p3..p3 + 16]);
+                            p3 += usize::from(lens[a]);
+                            u8x16::from_slice(simd, &tbl[b]).store_slice(&mut q3[p3..p3 + 16]);
+                            p3 += usize::from(lens[b]);
+                            c3 += 3;
+                        }
+                        if c3 + 2 <= ce3 {
+                            let a = (usize::from(pay[c3])
+                                | ((usize::from(pay[c3 + 1]) & 0x0F) << 8))
+                                & cap_mask;
+                            u8x16::from_slice(simd, &tbl[a]).store_slice(&mut q3[p3..p3 + 16]);
+                        }
+                    } else {
+                        let tbl = &self.sym_dict.table32;
+                        while c0 + 3 <= ce0 && c1 + 3 <= ce1 && c2 + 3 <= ce2 && c3 + 3 <= ce3 {
+                            let a0 = (usize::from(pay[c0])
+                                | ((usize::from(pay[c0 + 1]) & 0x0F) << 8))
+                                & cap_mask;
+                            let b0c = ((usize::from(pay[c0 + 1]) >> 4)
+                                | (usize::from(pay[c0 + 2]) << 4))
+                                & cap_mask;
+                            let a1 = (usize::from(pay[c1])
+                                | ((usize::from(pay[c1 + 1]) & 0x0F) << 8))
+                                & cap_mask;
+                            let b1c = ((usize::from(pay[c1 + 1]) >> 4)
+                                | (usize::from(pay[c1 + 2]) << 4))
+                                & cap_mask;
+                            let a2 = (usize::from(pay[c2])
+                                | ((usize::from(pay[c2 + 1]) & 0x0F) << 8))
+                                & cap_mask;
+                            let b2c = ((usize::from(pay[c2 + 1]) >> 4)
+                                | (usize::from(pay[c2 + 2]) << 4))
+                                & cap_mask;
+                            let a3 = (usize::from(pay[c3])
+                                | ((usize::from(pay[c3 + 1]) & 0x0F) << 8))
+                                & cap_mask;
+                            let b3c = ((usize::from(pay[c3 + 1]) >> 4)
+                                | (usize::from(pay[c3 + 2]) << 4))
+                                & cap_mask;
+                            u8x32::from_slice(simd, &tbl[a0]).store_slice(&mut q0[p0..p0 + 32]);
+                            u8x32::from_slice(simd, &tbl[a1]).store_slice(&mut q1[p1..p1 + 32]);
+                            u8x32::from_slice(simd, &tbl[a2]).store_slice(&mut q2[p2..p2 + 32]);
+                            u8x32::from_slice(simd, &tbl[a3]).store_slice(&mut q3[p3..p3 + 32]);
+                            p0 += usize::from(lens[a0]);
+                            p1 += usize::from(lens[a1]);
+                            p2 += usize::from(lens[a2]);
+                            p3 += usize::from(lens[a3]);
+                            u8x32::from_slice(simd, &tbl[b0c]).store_slice(&mut q0[p0..p0 + 32]);
+                            u8x32::from_slice(simd, &tbl[b1c]).store_slice(&mut q1[p1..p1 + 32]);
+                            u8x32::from_slice(simd, &tbl[b2c]).store_slice(&mut q2[p2..p2 + 32]);
+                            u8x32::from_slice(simd, &tbl[b3c]).store_slice(&mut q3[p3..p3 + 32]);
+                            p0 += usize::from(lens[b0c]);
+                            p1 += usize::from(lens[b1c]);
+                            p2 += usize::from(lens[b2c]);
+                            p3 += usize::from(lens[b3c]);
+                            c0 += 3;
+                            c1 += 3;
+                            c2 += 3;
+                            c3 += 3;
+                        }
+                        while c0 + 3 <= ce0 {
+                            let a = (usize::from(pay[c0])
+                                | ((usize::from(pay[c0 + 1]) & 0x0F) << 8))
+                                & cap_mask;
+                            let b = ((usize::from(pay[c0 + 1]) >> 4)
+                                | (usize::from(pay[c0 + 2]) << 4))
+                                & cap_mask;
+                            u8x32::from_slice(simd, &tbl[a]).store_slice(&mut q0[p0..p0 + 32]);
+                            p0 += usize::from(lens[a]);
+                            u8x32::from_slice(simd, &tbl[b]).store_slice(&mut q0[p0..p0 + 32]);
+                            p0 += usize::from(lens[b]);
+                            c0 += 3;
+                        }
+                        if c0 + 2 <= ce0 {
+                            let a = (usize::from(pay[c0])
+                                | ((usize::from(pay[c0 + 1]) & 0x0F) << 8))
+                                & cap_mask;
+                            u8x32::from_slice(simd, &tbl[a]).store_slice(&mut q0[p0..p0 + 32]);
+                        }
+                        while c1 + 3 <= ce1 {
+                            let a = (usize::from(pay[c1])
+                                | ((usize::from(pay[c1 + 1]) & 0x0F) << 8))
+                                & cap_mask;
+                            let b = ((usize::from(pay[c1 + 1]) >> 4)
+                                | (usize::from(pay[c1 + 2]) << 4))
+                                & cap_mask;
+                            u8x32::from_slice(simd, &tbl[a]).store_slice(&mut q1[p1..p1 + 32]);
+                            p1 += usize::from(lens[a]);
+                            u8x32::from_slice(simd, &tbl[b]).store_slice(&mut q1[p1..p1 + 32]);
+                            p1 += usize::from(lens[b]);
+                            c1 += 3;
+                        }
+                        if c1 + 2 <= ce1 {
+                            let a = (usize::from(pay[c1])
+                                | ((usize::from(pay[c1 + 1]) & 0x0F) << 8))
+                                & cap_mask;
+                            u8x32::from_slice(simd, &tbl[a]).store_slice(&mut q1[p1..p1 + 32]);
+                        }
+                        while c2 + 3 <= ce2 {
+                            let a = (usize::from(pay[c2])
+                                | ((usize::from(pay[c2 + 1]) & 0x0F) << 8))
+                                & cap_mask;
+                            let b = ((usize::from(pay[c2 + 1]) >> 4)
+                                | (usize::from(pay[c2 + 2]) << 4))
+                                & cap_mask;
+                            u8x32::from_slice(simd, &tbl[a]).store_slice(&mut q2[p2..p2 + 32]);
+                            p2 += usize::from(lens[a]);
+                            u8x32::from_slice(simd, &tbl[b]).store_slice(&mut q2[p2..p2 + 32]);
+                            p2 += usize::from(lens[b]);
+                            c2 += 3;
+                        }
+                        if c2 + 2 <= ce2 {
+                            let a = (usize::from(pay[c2])
+                                | ((usize::from(pay[c2 + 1]) & 0x0F) << 8))
+                                & cap_mask;
+                            u8x32::from_slice(simd, &tbl[a]).store_slice(&mut q2[p2..p2 + 32]);
+                        }
+                        while c3 + 3 <= ce3 {
+                            let a = (usize::from(pay[c3])
+                                | ((usize::from(pay[c3 + 1]) & 0x0F) << 8))
+                                & cap_mask;
+                            let b = ((usize::from(pay[c3 + 1]) >> 4)
+                                | (usize::from(pay[c3 + 2]) << 4))
+                                & cap_mask;
+                            u8x32::from_slice(simd, &tbl[a]).store_slice(&mut q3[p3..p3 + 32]);
+                            p3 += usize::from(lens[a]);
+                            u8x32::from_slice(simd, &tbl[b]).store_slice(&mut q3[p3..p3 + 32]);
+                            p3 += usize::from(lens[b]);
+                            c3 += 3;
+                        }
+                        if c3 + 2 <= ce3 {
+                            let a = (usize::from(pay[c3])
+                                | ((usize::from(pay[c3 + 1]) & 0x0F) << 8))
+                                & cap_mask;
+                            u8x32::from_slice(simd, &tbl[a]).store_slice(&mut q3[p3..p3 + 32]);
                         }
                     }
                 } else if stride16 {
@@ -2472,7 +3183,7 @@ impl VectraBlock {
         } else if mode == ResidualMode::Nibble16 as u8 {
             decode_nibble16_simd(
                 simd,
-                &self.payload[ps..pe],
+                &self.payload[ps..],
                 len,
                 nib_lut,
                 mask_lo,
@@ -2561,7 +3272,7 @@ impl VectraBlock {
             m if m == ResidualMode::Nibble16 as u8 => {
                 decode_nibble16_simd(
                     simd,
-                    comp,
+                    &self.payload[ps..],
                     rlen,
                     nib_lut,
                     mask_lo,
@@ -2662,11 +3373,157 @@ impl VectraBlock {
     // STRICT O(1) RANDOM ACCESS (`<= 1 HOP`)
     // ============================================================================================
 
-    /// Strict `O(|row_i|)` random-access decode of a single row.
+    /// Maximum uncompressed row byte length in this block (for sizing scratch buffers once).
+    #[inline]
+    #[must_use]
+    pub fn max_row_len(&self) -> usize {
+        self.row_lens.iter().copied().max().unwrap_or(0) as usize
+    }
+
+    #[inline(always)]
+    fn copy_prefix_fast(&self, r: usize, dst: &mut [u8]) -> usize {
+        let (plen, a_off) = match self.anchor_mode {
+            AnchorMode::Direct | AnchorMode::WholeDict => return 0,
+            AnchorMode::Stride8Prefix => (
+                usize::from(self.row_prefix_len[r]),
+                self.anchor_offsets[r >> 3] as usize,
+            ),
+            AnchorMode::MinedPrefix => {
+                let aid = self.row_anchor_id[r];
+                if aid == u8::MAX {
+                    return 0;
+                }
+                (
+                    usize::from(self.row_prefix_len[r]),
+                    self.anchor_offsets[usize::from(aid)] as usize,
+                )
+            }
+        };
+        if plen == 0 {
+            return 0;
+        }
+        if plen <= 16 {
+            dst[..16].copy_from_slice(&self.anchor_data[a_off..a_off + 16]);
+        } else if plen <= 32 {
+            dst[..32].copy_from_slice(&self.anchor_data[a_off..a_off + 32]);
+        } else if plen <= 64 {
+            dst[..64].copy_from_slice(&self.anchor_data[a_off..a_off + 64]);
+        } else {
+            dst[..plen].copy_from_slice(&self.anchor_data[a_off..a_off + plen]);
+        }
+        plen
+    }
+
+    #[inline(always)]
+    fn decode_radix_ra(&self, mode: u8, ps: usize, pe: usize, rlen: usize, rdst: &mut [u8]) {
+        dispatch!(Level::new(), simd => {
+            if mode == ResidualMode::SkeletonNibble16 as u8 {
+                let nib_lut = u8x16::from_slice(simd, &self.radix.alpha16);
+                let mask_lo = u8x16::splat(simd, 0x0F);
+                self.radix.skeleton.decode_simd(
+                    simd,
+                    &self.payload[ps..pe],
+                    nib_lut,
+                    mask_lo,
+                    &self.radix.alpha16,
+                    rdst,
+                );
+            } else if mode == ResidualMode::Nibble16 as u8 {
+                let nib_lut = u8x16::from_slice(simd, &self.radix.alpha16);
+                let mask_lo = u8x16::splat(simd, 0x0F);
+                decode_nibble16_simd(
+                    simd,
+                    &self.payload[ps..],
+                    rlen,
+                    nib_lut,
+                    mask_lo,
+                    &self.radix.alpha16,
+                    rdst,
+                );
+            } else if mode == ResidualMode::Radix64 as u8 {
+                let r64_lo = u8x32::from_slice(simd, &self.radix.alpha64[0..32]);
+                let r64_hi = u8x32::from_slice(simd, &self.radix.alpha64[32..64]);
+                decode_radix64_simd(
+                    simd,
+                    &self.payload[ps..],
+                    pe - ps,
+                    rlen,
+                    r64_lo,
+                    r64_hi,
+                    &self.radix.alpha64,
+                    rdst,
+                );
+            }
+        });
+    }
+
+    /// Strict `O(|row_i|)` zero-allocation random-access decode directly into pre-allocated `dst`.
+    /// Caller ensures `dst.len() >= self.byte_len(row_id) + 64`. Returns exact decoded byte length.
+    /// ZERO `Level::new()` dispatch, ZERO zero-fill, ZERO unused Radix LUT loads!
+    #[inline(always)]
+    pub fn decode_row_into_slice(&self, row_id: usize, dst: &mut [u8]) -> usize {
+        // Ultra-fast 1-hop Direct+Sym path: ZERO `row_lens` load, ZERO `row_modes` load!
+        if self.anchor_mode == AnchorMode::Direct
+            && self.uniform_mode == Some(ResidualMode::Sym)
+            && self.sym_dict.ra_self_delimited()
+        {
+            let ps = self.row_payload_offsets[row_id] as usize;
+            let pe = self.row_payload_offsets[row_id + 1] as usize;
+            return self.sym_dict.decode_ra_slice(&self.payload[ps..pe], 0, dst);
+        }
+        if self.anchor_mode == AnchorMode::WholeDict {
+            if let Some(mini) = &self.whole_ids {
+                let id = mini.get(row_id) as usize;
+                let s = self.anchor_offsets[id] as usize;
+                let e = self.anchor_offsets[id + 1] as usize;
+                let len = e - s;
+                if len <= 16 {
+                    dst[..16].copy_from_slice(&self.anchor_data[s..s + 16]);
+                } else if len <= 32 {
+                    dst[..32].copy_from_slice(&self.anchor_data[s..s + 32]);
+                } else if len <= 64 {
+                    dst[..64].copy_from_slice(&self.anchor_data[s..s + 64]);
+                } else {
+                    dst[..len].copy_from_slice(&self.anchor_data[s..e]);
+                }
+                return len;
+            }
+            return 0;
+        }
+        let total_len = self.row_lens[row_id] as usize;
+        if total_len == 0 {
+            return 0;
+        }
+        let plen = if self.anchor_mode == AnchorMode::Direct {
+            0
+        } else {
+            self.copy_prefix_fast(row_id, dst)
+        };
+        let rlen = total_len - plen;
+        if rlen == 0 {
+            return total_len;
+        }
+        let mode = self.row_mode(row_id);
+        let ps = self.row_payload_offsets[row_id] as usize;
+        let pe = self.row_payload_offsets[row_id + 1] as usize;
+        let comp = &self.payload[ps..pe];
+        let rdst = &mut dst[plen..];
+
+        if mode == ResidualMode::Sym as u8 {
+            self.sym_dict.decode_ra_slice(comp, rlen, rdst);
+        } else if mode == ResidualMode::Raw as u8 {
+            rdst[..rlen].copy_from_slice(comp);
+        } else if mode != ResidualMode::Empty as u8 {
+            self.decode_radix_ra(mode, ps, pe, rlen, rdst);
+        }
+        total_len
+    }
+
+    /// Strict `O(|row_i|)` random-access decode of a single row into a `Vec<u8>`.
     #[inline]
     pub fn decode_row(&self, row_id: usize, out: &mut Vec<u8>) {
-        out.clear();
         if self.anchor_mode == AnchorMode::WholeDict {
+            out.clear();
             if let Some(mini) = &self.whole_ids {
                 let id = mini.get(row_id) as usize;
                 let s = self.anchor_offsets[id] as usize;
@@ -2677,17 +3534,16 @@ impl VectraBlock {
         }
         let total_len = self.row_lens[row_id] as usize;
         if total_len == 0 {
+            out.clear();
             return;
         }
-        out.resize(total_len + 64, 0);
-        dispatch!(Level::new(), simd => {
-            let nib_lut = u8x16::from_slice(simd, &self.radix.alpha16);
-            let mask_lo = u8x16::splat(simd, 0x0F);
-            let r64_lo = u8x32::from_slice(simd, &self.radix.alpha64[0..32]);
-            let r64_hi = u8x32::from_slice(simd, &self.radix.alpha64[32..64]);
-            self.decode_row_into(simd, row_id, out, total_len, nib_lut, mask_lo, r64_lo, r64_hi);
-        });
-        out.truncate(total_len);
+        // Only extend when out.len() < needed; avoids zero-filling on reused buffers!
+        let needed = total_len + 64;
+        if out.len() < needed {
+            out.resize(needed, 0);
+        }
+        let len = self.decode_row_into_slice(row_id, out);
+        out.truncate(len);
     }
 
     // ============================================================================================
@@ -3249,14 +4105,15 @@ impl VectraBlock {
             });
             return;
         }
-        // Direct Sym8 / Sym16 O(1) first-token state-table fast path (rejects/accepts 95%+ in 1 load!)
+        // Direct Sym8 / Sym12 / Sym16 O(1) first-token state-table fast path (rejects/accepts 95%+ in 1 load!)
         if self.anchor_mode == AnchorMode::Direct
             && self.sym_dict.n_syms > 0
-            && matches!(self.sym_dict.width, SymWidth::U8 | SymWidth::U16)
+            && self.sym_dict.ra_self_delimited()
         {
             let st_tbl = self.sym_dict.build_prefix_state_table(prefix);
             let mask = self.sym_dict.cap_mask;
             let is_u8 = self.sym_dict.width == SymWidth::U8;
+            let is_u12 = self.sym_dict.width == (SymWidth::BitPacked { bit_width: 12 });
             let plen = prefix.len() as u32;
             for r in 0..self.num_rows {
                 if self.row_lens[r] < plen {
@@ -3266,6 +4123,10 @@ impl VectraBlock {
                     let ps = self.row_payload_offsets[r] as usize;
                     let sym0 = if is_u8 {
                         usize::from(self.payload[ps])
+                    } else if is_u12 {
+                        (usize::from(self.payload[ps])
+                            | ((usize::from(self.payload[ps + 1]) & 0x0F) << 8))
+                            & mask
                     } else {
                         (u16::from_le_bytes([self.payload[ps], self.payload[ps + 1]]) as usize)
                             & mask
@@ -3382,14 +4243,15 @@ impl VectraBlock {
             });
             return;
         }
-        // Direct Sym8 / Sym16 O(1) first-token state-table fast path (resolves 95%+ in 1 load!)
+        // Direct Sym8 / Sym12 / Sym16 O(1) first-token state-table fast path (resolves 95%+ in 1 load!)
         if self.anchor_mode == AnchorMode::Direct
             && self.sym_dict.n_syms > 0
-            && matches!(self.sym_dict.width, SymWidth::U8 | SymWidth::U16)
+            && self.sym_dict.ra_self_delimited()
         {
             let st_tbl = self.sym_dict.build_lt_state_table(bound);
             let mask = self.sym_dict.cap_mask;
             let is_u8 = self.sym_dict.width == SymWidth::U8;
+            let is_u12 = self.sym_dict.width == (SymWidth::BitPacked { bit_width: 12 });
             for r in 0..self.num_rows {
                 if self.row_lens[r] == 0 {
                     out_bitmap[r >> 6] |= 1u64 << (r & 63);
@@ -3399,6 +4261,10 @@ impl VectraBlock {
                     let ps = self.row_payload_offsets[r] as usize;
                     let sym0 = if is_u8 {
                         usize::from(self.payload[ps])
+                    } else if is_u12 {
+                        (usize::from(self.payload[ps])
+                            | ((usize::from(self.payload[ps + 1]) & 0x0F) << 8))
+                            & mask
                     } else {
                         (u16::from_le_bytes([self.payload[ps], self.payload[ps + 1]]) as usize)
                             & mask
@@ -3524,6 +4390,129 @@ impl VectraBlock {
         } else {
             None
         };
+
+        // Level 1b: 64-Row Super-Block Monotonic NFA Skipping for Direct + Uniform Sym!
+        // Because `NfaFilter::step` is bitwise monotone in state `st`, scanning a 64-row contiguous
+        // U8/U16 payload chunk has ZERO false negatives: if `false`, skip all 64 rows at once!
+        if self.anchor_mode == AnchorMode::Direct
+            && self.uniform_mode == Some(ResidualMode::Sym)
+            && let Some(f) = &nfa
+        {
+            let nlen = needle.len();
+            let mut row_buf = vec![0u8; 512];
+            match self.sym_dict.width {
+                SymWidth::U8 => {
+                    for (g, out_w) in out_bitmap.iter_mut().enumerate().take(n_words) {
+                        let gs = g * 64;
+                        let ge = (gs + 64).min(self.num_rows);
+                        let ps_g = self.row_payload_offsets[gs] as usize;
+                        let pe_g = self.row_payload_offsets[ge] as usize;
+                        if ps_g == pe_g || !f.scan_u8_super(&self.payload[ps_g..pe_g]) {
+                            continue;
+                        }
+                        let mut bits = 0u64;
+                        for r in gs..ge {
+                            let rlen = self.row_lens[r] as usize;
+                            if rlen < nlen {
+                                continue;
+                            }
+                            let ps = self.row_payload_offsets[r] as usize;
+                            let pe = self.row_payload_offsets[r + 1] as usize;
+                            if !f.scan_u8(&self.payload[ps..pe], 0) {
+                                continue;
+                            }
+                            if f.is_exact {
+                                bits |= 1u64 << (r - gs);
+                            } else {
+                                if row_buf.len() < rlen + 64 {
+                                    row_buf.resize(rlen + 64, 0);
+                                }
+                                let len = self.sym_dict.decode_ra_slice(
+                                    &self.payload[ps..pe],
+                                    rlen,
+                                    &mut row_buf,
+                                );
+                                if slice_contains(&row_buf[..len], needle) {
+                                    bits |= 1u64 << (r - gs);
+                                }
+                            }
+                        }
+                        *out_w = bits;
+                    }
+                    return;
+                }
+                SymWidth::U16 => {
+                    for (g, out_w) in out_bitmap.iter_mut().enumerate().take(n_words) {
+                        let gs = g * 64;
+                        let ge = (gs + 64).min(self.num_rows);
+                        let ps_g = self.row_payload_offsets[gs] as usize;
+                        let pe_g = self.row_payload_offsets[ge] as usize;
+                        if ps_g == pe_g || !f.scan_u16(&self.payload[ps_g..pe_g], 0) {
+                            continue;
+                        }
+                        let mut bits = 0u64;
+                        for r in gs..ge {
+                            let rlen = self.row_lens[r] as usize;
+                            if rlen < nlen {
+                                continue;
+                            }
+                            let ps = self.row_payload_offsets[r] as usize;
+                            let pe = self.row_payload_offsets[r + 1] as usize;
+                            if !f.scan_u16(&self.payload[ps..pe], 0) {
+                                continue;
+                            }
+                            if f.is_exact {
+                                bits |= 1u64 << (r - gs);
+                            } else {
+                                if row_buf.len() < rlen + 64 {
+                                    row_buf.resize(rlen + 64, 0);
+                                }
+                                let len = self.sym_dict.decode_ra_slice(
+                                    &self.payload[ps..pe],
+                                    rlen,
+                                    &mut row_buf,
+                                );
+                                if slice_contains(&row_buf[..len], needle) {
+                                    bits |= 1u64 << (r - gs);
+                                }
+                            }
+                        }
+                        *out_w = bits;
+                    }
+                    return;
+                }
+                SymWidth::BitPacked { bit_width: 12 } => {
+                    for r in 0..self.num_rows {
+                        let rlen = self.row_lens[r] as usize;
+                        if rlen < nlen {
+                            continue;
+                        }
+                        let ps = self.row_payload_offsets[r] as usize;
+                        let pe = self.row_payload_offsets[r + 1] as usize;
+                        if !f.scan_u12(&self.payload[ps..pe], 0) {
+                            continue;
+                        }
+                        if f.is_exact {
+                            out_bitmap[r >> 6] |= 1u64 << (r & 63);
+                        } else {
+                            if row_buf.len() < rlen + 64 {
+                                row_buf.resize(rlen + 64, 0);
+                            }
+                            let len = self.sym_dict.decode_ra_slice(
+                                &self.payload[ps..pe],
+                                rlen,
+                                &mut row_buf,
+                            );
+                            if slice_contains(&row_buf[..len], needle) {
+                                out_bitmap[r >> 6] |= 1u64 << (r & 63);
+                            }
+                        }
+                    }
+                    return;
+                }
+                SymWidth::BitPacked { .. } => {}
+            }
+        }
 
         // Pre-scan MinedPrefix / Stride8Prefix anchors ONCE!
         let pat = &needle[needle.len().saturating_sub(16)..];
@@ -3760,6 +4749,16 @@ impl VectraBlock {
                                         continue; // 100% EXACT ACCEPT — ZERO DECODING!
                                     }
                                 }
+                                SymWidth::BitPacked { bit_width: 12 } => {
+                                    let matched = f.scan_u12(comp, init_st);
+                                    if !matched {
+                                        continue; // 100% EXACT REJECT — ZERO DECODING!
+                                    }
+                                    if f.is_exact {
+                                        out_bitmap[r >> 6] |= 1u64 << (r & 63);
+                                        continue; // 100% EXACT ACCEPT — ZERO DECODING!
+                                    }
+                                }
                                 SymWidth::BitPacked { .. } => {}
                             }
                         }
@@ -3951,33 +4950,105 @@ fn select_sym_dict(
 fn encode_residual_rows(
     residuals: &[&[u8]],
     sym_enc: &SymEncoder,
-    radix: &RadixModel,
+    radix: &mut RadixModel,
     effort: u8,
 ) -> (Option<ResidualMode>, Vec<u8>, Vec<u32>, Vec<u8>) {
     let n = residuals.len();
     let has_sym = !sym_enc.bytes.is_empty();
-    let mut row_modes = Vec::with_capacity(n);
+    let total_res_bytes: usize = residuals.iter().map(|r| r.len()).sum();
     let mut row_payload_offsets = Vec::with_capacity(n + 1);
-    let mut payload = Vec::with_capacity(residuals.iter().map(|r| r.len()).sum::<usize>() / 2 + 64);
-    let mut sym_tmp = Vec::with_capacity(512);
+    let mut payload = Vec::with_capacity(total_res_bytes / 2 + 64);
+
+    // ROI-gated Radix check: when `has_sym` is active, verify on 64 strided rows that Radix
+    // (SkeletonNibble16 / Nibble16 / Radix64) beats Sym on >= 10% of sampled bytes AND saves
+    // more bytes than the 0.5B/row `row_modes` + header overhead. Otherwise disable Radix so
+    // the entire block stays uniform `Some(Sym)` (0B modes, 4-quarter SIMD decode, super-block NFA!).
+    let any_radix_init = radix.skeleton.active || radix.has_alpha16 || radix.has_alpha64;
+    if has_sym && any_radix_init && n >= 16 {
+        let step = coprime_stride((n / 64).max(1));
+        let mut radix_win_b = 0usize;
+        let mut radix_saved_b = 0usize;
+        let mut sampled_b = 0usize;
+        let mut sampled_n = 0usize;
+        let mut probe_tmp = Vec::with_capacity(256);
+        for idx in (0..n).step_by(step) {
+            let res = residuals[idx];
+            sampled_n += 1;
+            sampled_b += res.len();
+            if res.is_empty() {
+                continue;
+            }
+            let len_rad = if radix.skeleton.active && radix.skeleton.matches(res, &radix.inv16) {
+                usize::from(radix.skeleton.var_len).div_ceil(2)
+            } else if radix.has_alpha16
+                && res.len() >= 6
+                && res.iter().all(|&b| radix.inv16[usize::from(b)] != 255)
+            {
+                res.len().div_ceil(2)
+            } else if radix.has_alpha64
+                && res.len() >= 12
+                && res.iter().all(|&b| radix.inv64[usize::from(b)] != 255)
+            {
+                (res.len() * 6).div_ceil(8)
+            } else {
+                usize::MAX
+            };
+            if len_rad != usize::MAX {
+                sym_enc.encode(res, 0, &mut probe_tmp);
+                if len_rad < probe_tmp.len() {
+                    radix_win_b += res.len();
+                    radix_saved_b += probe_tmp.len() - len_rad;
+                }
+            }
+        }
+        let est_saved = (radix_saved_b * n) / sampled_n.max(1);
+        if radix_win_b * 100 < sampled_b.max(1) * 10 || est_saved <= (n / 2) + 64 {
+            radix.has_alpha16 = false;
+            radix.has_alpha64 = false;
+            radix.skeleton.active = false;
+        }
+    }
 
     let any_radix = radix.skeleton.active || radix.has_alpha16 || radix.has_alpha64;
+
+    // ULTRA-FAST UNIFORM `Sym` PATH: direct-to-payload encoding, ZERO `sym_tmp`, ZERO `row_modes`!
+    // Empty rows emit 0 compressed bytes (which decode to 0 bytes cleanly under Sym!).
+    if !any_radix && has_sym {
+        sym_enc.encode_rows_uniform(residuals, effort, &mut row_payload_offsets, &mut payload);
+        // Whole-block safety guard: if incompressible random data expanded under Sym, store uniform Raw!
+        if payload.len() >= total_res_bytes && total_res_bytes > 0 {
+            payload.clear();
+            row_payload_offsets.clear();
+            for &res in residuals {
+                row_payload_offsets.push(payload.len() as u32);
+                payload.extend_from_slice(res);
+            }
+            row_payload_offsets.push(payload.len() as u32);
+            return (
+                Some(ResidualMode::Raw),
+                Vec::new(),
+                row_payload_offsets,
+                payload,
+            );
+        }
+        return (
+            Some(ResidualMode::Sym),
+            Vec::new(),
+            row_payload_offsets,
+            payload,
+        );
+    }
+
+    let mut row_modes = Vec::with_capacity(n);
+    let mut sym_tmp = Vec::with_capacity(512);
     for &res in residuals {
         row_payload_offsets.push(payload.len() as u32);
         if res.is_empty() {
-            row_modes.push(ResidualMode::Empty as u8);
-            continue;
-        }
-
-        if !any_radix && has_sym {
-            sym_enc.encode(res, effort, &mut sym_tmp);
-            if sym_tmp.len() <= res.len() {
-                row_modes.push(ResidualMode::Sym as u8);
-                payload.extend_from_slice(&sym_tmp);
+            row_modes.push(if has_sym && total_res_bytes > 0 {
+                ResidualMode::Sym as u8
             } else {
-                row_modes.push(ResidualMode::Raw as u8);
-                payload.extend_from_slice(res);
-            }
+                ResidualMode::Empty as u8
+            });
             continue;
         }
 
@@ -4052,6 +5123,28 @@ fn encode_residual_rows(
     } else {
         Some(ResidualMode::Empty)
     };
+    // Prune unused radix metadata so wire header stays minimal!
+    let mut used_nib = false;
+    let mut used_skel = false;
+    let mut used_r64 = false;
+    for &m in &row_modes {
+        if m == ResidualMode::Nibble16 as u8 {
+            used_nib = true;
+        } else if m == ResidualMode::SkeletonNibble16 as u8 {
+            used_skel = true;
+        } else if m == ResidualMode::Radix64 as u8 {
+            used_r64 = true;
+        }
+    }
+    if !used_nib && !used_skel {
+        radix.has_alpha16 = false;
+    }
+    if !used_skel {
+        radix.skeleton.active = false;
+    }
+    if !used_r64 {
+        radix.has_alpha64 = false;
+    }
     if uniform.is_some() {
         row_modes.clear();
     }
@@ -4071,6 +5164,33 @@ fn mode_from_u8(tag: u8) -> Result<ResidualMode, CodecError> {
             tag,
         }),
     }
+}
+
+#[inline]
+fn compact_u32_slice_bytes(vals: &[u32]) -> usize {
+    let max_v = vals.iter().copied().max().unwrap_or(0);
+    let w = if max_v < 256 {
+        1
+    } else if max_v < 65536 {
+        2
+    } else {
+        4
+    };
+    1 + vals.len() * w
+}
+
+#[inline]
+fn compact_u32_lens_bytes(offsets: &[u32]) -> usize {
+    let n = offsets.len().saturating_sub(1);
+    let max_l = offsets.windows(2).map(|w| w[1] - w[0]).max().unwrap_or(0);
+    let w = if max_l < 256 {
+        1
+    } else if max_l < 65536 {
+        2
+    } else {
+        4
+    };
+    1 + n * w
 }
 
 fn write_compact_u32_slice(vals: &[u32], out: &mut Vec<u8>) {

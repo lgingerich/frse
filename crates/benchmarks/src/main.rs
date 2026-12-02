@@ -1,6 +1,8 @@
 //! Comprehensive benchmark suite for `fearless_simd` micro-kernels, baselines, prototypes,
 //! flagship unified codec, WarehouseProfiler, and ablations.
 
+mod real92;
+
 use std::hint::black_box;
 use std::time::Instant;
 
@@ -27,9 +29,14 @@ fn main() {
         "prototypes" => run_prototype_tournament(),
         "flagship" => run_flagship_diag(),
         "full" => run_full_phase5_report(),
+        "official_synth" => real92::run_official_synth(),
+        "real92" => {
+            let rest: Vec<String> = std::env::args().skip(2).collect();
+            real92::run_real92(&rest);
+        }
         other => {
             eprintln!(
-                "Unknown mode: {other}. Supported: micro, baselines, prototypes, flagship, full"
+                "Unknown mode: {other}. Supported: micro, baselines, prototypes, flagship, full, official_synth, real92"
             );
         }
     }

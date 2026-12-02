@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 codec = { path = "../codec" }
 baselines = { path = "../baselines" }
+official_baselines = { path = "../official_baselines" }
 fearless_simd.workspace = true
 
 [lints]

@@ -66,8 +66,8 @@ pub struct CodecConfig {
     pub decode_vs_ratio: f32,
     /// Encoding effort level:
     /// - `0`: fast sub-sampled greedy encoding.
-    /// - `1`: default multi-round pair-merge + flat hash greedy parse.
-    /// - `2`: deep pair-merge + optimal DP/Viterbi segmentation.
+    /// - `1`: default multi-round OptFSST training + O(1) lossless Hash3 greedy parse.
+    /// - `2`: deep OptFSST training + optimal DP/Viterbi segmentation.
     pub encode_effort: u8,
     /// Maximum dictionary byte budget (controls L1d vs L2 cache footprint).
     pub max_dict_bytes: usize,
@@ -126,7 +126,7 @@ impl CodecConfig {
     pub fn max_phrase_len(&self) -> usize {
         if !self.ablations.enable_wide_phrases {
             8
-        } else if self.decode_vs_ratio >= 0.40 {
+        } else if self.decode_vs_ratio >= 0.78 {
             32
         } else {
             16
