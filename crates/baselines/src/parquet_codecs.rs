@@ -3,8 +3,6 @@
 
 use std::collections::HashMap;
 
-use crate::fsst_baselines::Fsst8Block;
-
 #[inline]
 fn write_varint(mut v: usize, out: &mut Vec<u8>) {
     while v >= 0x80 {
@@ -618,80 +616,6 @@ impl PlainZstd3Block {
         let data_base = 4 + (num_rows + 1) * 4;
         out.clear();
         out.extend_from_slice(&tmp[data_base + s..data_base + e]);
-    }
-}
-
-/// Composite `FSST + LZ4` block baseline.
-#[derive(Debug, Clone)]
-pub struct FsstLz4Block {
-    pub symbols: [u64; 255],
-    pub lengths: [u8; 255],
-    pub n_symbols: usize,
-    pub num_rows: usize,
-    pub compressed_payload: Vec<u8>,
-    pub raw_payload_len: usize,
-    pub compressed_offsets: Vec<u8>,
-    pub raw_offsets_len: usize,
-    pub serialized_bytes: usize,
-}
-
-impl FsstLz4Block {
-    #[must_use]
-    pub fn encode(rows: &[&[u8]]) -> Self {
-        let fsst = Fsst8Block::encode(rows);
-        let compressed_payload = lz4_flex::block::compress(&fsst.payload);
-        let mut off_bytes = Vec::with_capacity(fsst.offsets.len() * 4);
-        for &o in &fsst.offsets {
-            off_bytes.extend_from_slice(&o.to_le_bytes());
-        }
-        let compressed_offsets = lz4_flex::block::compress(&off_bytes);
-        let mut table_bytes = 2usize;
-        for &l in &fsst.lengths[..fsst.n_symbols] {
-            table_bytes += 1 + usize::from(l);
-        }
-        let serialized_bytes =
-            12 + table_bytes + compressed_payload.len() + compressed_offsets.len();
-        Self {
-            symbols: fsst.symbols,
-            lengths: fsst.lengths,
-            n_symbols: fsst.n_symbols,
-            num_rows: fsst.num_rows,
-            compressed_payload,
-            raw_payload_len: fsst.payload.len(),
-            compressed_offsets,
-            raw_offsets_len: off_bytes.len(),
-            serialized_bytes,
-        }
-    }
-
-    fn decompress_fsst(&self) -> Fsst8Block {
-        let mut payload = vec![0u8; self.raw_payload_len];
-        let _ = lz4_flex::block::decompress_into(&self.compressed_payload, &mut payload);
-        let mut off_bytes = vec![0u8; self.raw_offsets_len];
-        let _ = lz4_flex::block::decompress_into(&self.compressed_offsets, &mut off_bytes);
-        let mut offsets = Vec::with_capacity(self.num_rows + 1);
-        for chunk in off_bytes.as_chunks::<4>().0 {
-            offsets.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
-        }
-        Fsst8Block {
-            symbols: self.symbols,
-            lengths: self.lengths,
-            n_symbols: self.n_symbols,
-            num_rows: self.num_rows,
-            payload,
-            offsets,
-            serialized_bytes: self.serialized_bytes,
-        }
-    }
-
-    pub fn decode_all(&self, out: &mut Vec<u8>, row_offsets: &mut Vec<u32>) {
-        let fsst = self.decompress_fsst();
-        fsst.decode_all(out, row_offsets);
-    }
-
-    pub fn decode_row(&self, row_id: usize, out: &mut Vec<u8>) {
-        let fsst = self.decompress_fsst();
-        fsst.decode_row(row_id, out);
     }
 }
 

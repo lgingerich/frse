@@ -150,7 +150,7 @@ fn bench_vectra(
     while rb_iters < 2 || t_rb.elapsed().as_secs_f64() < min_bench_secs {
         for b in &enc_blocks {
             b.decode_all(out, offs);
-            *cs ^= codec::simd_kernels::simd_checksum(out);
+            *cs ^= crate::simd_checksum(out);
         }
         rb_iters += 1;
     }
@@ -242,7 +242,7 @@ fn bench_official_fsst8(
     while rb_iters < 2 || t_rb.elapsed().as_secs_f64() < min_bench_secs {
         for b in &enc_blocks {
             b.decode_all(out, offs);
-            *cs ^= codec::simd_kernels::simd_checksum(out);
+            *cs ^= crate::simd_checksum(out);
         }
         rb_iters += 1;
     }
@@ -302,7 +302,7 @@ fn bench_official_fsst12(
     while rb_iters < 2 || t_rb.elapsed().as_secs_f64() < min_bench_secs {
         for b in &enc_blocks {
             b.decode_all(out, offs);
-            *cs ^= codec::simd_kernels::simd_checksum(out);
+            *cs ^= crate::simd_checksum(out);
         }
         rb_iters += 1;
     }
@@ -361,7 +361,7 @@ fn bench_official_onpair16(
     while rb_iters < 2 || t_rb.elapsed().as_secs_f64() < min_bench_secs {
         for b in &enc_blocks {
             b.decode_all(out, offs);
-            *cs ^= codec::simd_kernels::simd_checksum(out);
+            *cs ^= crate::simd_checksum(out);
         }
         rb_iters += 1;
     }
@@ -424,7 +424,7 @@ fn bench_rust_baseline(
     while rb_iters < 2 || t_rb.elapsed().as_secs_f64() < min_bench_secs {
         for b in &enc_blocks {
             b.decode_all(out, offs);
-            *cs ^= codec::simd_kernels::simd_checksum(out);
+            *cs ^= crate::simd_checksum(out);
         }
         rb_iters += 1;
     }

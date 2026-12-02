@@ -65,21 +65,6 @@ pub struct NfaFilter {
 }
 
 impl NfaFilter {
-    /// Compute exact `(matched_inside, end_state)` over a raw byte slice `s`.
-    #[inline]
-    #[must_use]
-    pub fn eval_raw_slice(&self, s: &[u8]) -> (bool, u32) {
-        let mut st = 0u32;
-        let mut hit = false;
-        for &b in s {
-            st = ((st << 1) | 1) & self.char_mask[usize::from(b)];
-            if (st & self.match_bit) != 0 {
-                hit = true;
-            }
-        }
-        (hit, st & self.state_mask)
-    }
-
     /// Compute exact `end_state` for a prefix known NOT to already contain `pat` (scans at most 15 tail bytes!).
     #[inline(always)]
     #[must_use]
@@ -304,8 +289,6 @@ pub struct SymDict {
     pub lens: Vec<u8>,
     /// Power-of-2 padded lengths (`cap = 256 | 512 | 1024 | 2048 | 4096`) for zero-bounds-check indexing!
     pub lens_pad: Vec<u8>,
-    /// Power-of-2 padded compact `(len << 24) | off` metadata.
-    pub meta: Vec<u32>,
     /// Power-of-2 padded 16B fixed-stride entries (populated when `max_len <= 16`).
     pub table16: Vec<[u8; 16]>,
     /// Power-of-2 padded 32B fixed-stride entries (populated when `max_len > 16`).
@@ -894,7 +877,7 @@ thread_local! {
     static ENC_SHORT2: RefCell<Vec<u16>> = RefCell::new(vec![u16::MAX; 65_536]);
 }
 
-type PaddedTables = (Vec<u8>, Vec<u32>, Vec<[u8; 16]>, Vec<[u8; 32]>, usize);
+type PaddedTables = (Vec<u8>, Vec<[u8; 16]>, Vec<[u8; 32]>, usize);
 
 fn build_padded_tables(bytes: &[u8], offsets: &[u32], lens: &[u8], max_len: u8) -> PaddedTables {
     let n_syms = lens.len();
@@ -911,10 +894,6 @@ fn build_padded_tables(bytes: &[u8], offsets: &[u32], lens: &[u8], max_len: u8) 
     };
     let mut lens_pad = vec![0u8; cap];
     lens_pad[..n_syms].copy_from_slice(lens);
-    let mut meta = vec![0u32; cap];
-    for i in 0..n_syms {
-        meta[i] = (u32::from(lens[i]) << 24) | offsets[i];
-    }
     if max_len <= 16 {
         let mut t16 = vec![[0u8; 16]; cap];
         for i in 0..n_syms {
@@ -922,7 +901,7 @@ fn build_padded_tables(bytes: &[u8], offsets: &[u32], lens: &[u8], max_len: u8) 
             let l = usize::from(lens[i]);
             t16[i][..l].copy_from_slice(&bytes[off..off + l]);
         }
-        (lens_pad, meta, t16, Vec::new(), cap - 1)
+        (lens_pad, t16, Vec::new(), cap - 1)
     } else {
         let mut t32 = vec![[0u8; 32]; cap];
         for i in 0..n_syms {
@@ -930,7 +909,7 @@ fn build_padded_tables(bytes: &[u8], offsets: &[u32], lens: &[u8], max_len: u8) 
             let l = usize::from(lens[i]);
             t32[i][..l].copy_from_slice(&bytes[off..off + l]);
         }
-        (lens_pad, meta, Vec::new(), t32, cap - 1)
+        (lens_pad, Vec::new(), t32, cap - 1)
     }
 }
 
@@ -944,7 +923,6 @@ impl SymDict {
             offsets: Vec::new(),
             lens: Vec::new(),
             lens_pad: vec![0u8; 256],
-            meta: vec![0u32; 256],
             table16: vec![[0u8; 16]; 256],
             table32: Vec::new(),
             cap_mask: 255,
@@ -1036,7 +1014,7 @@ impl SymDict {
         bytes.extend_from_slice(&buf[*pos..*pos + total_bytes]);
         bytes.resize(total_bytes + 32, 0);
         *pos += total_bytes;
-        let (lens_pad, meta, table16, table32, cap_mask) =
+        let (lens_pad, table16, table32, cap_mask) =
             build_padded_tables(&bytes, &offsets, &lens, max_len);
         Some(Self {
             width,
@@ -1044,7 +1022,6 @@ impl SymDict {
             offsets,
             lens,
             lens_pad,
-            meta,
             table16,
             table32,
             cap_mask,
@@ -2607,12 +2584,6 @@ impl SymEncoder {
         (1, self.single[usize::from(src[pos])])
     }
 
-    #[inline]
-    pub fn encode_u8(&self, src: &[u8], out: &mut Vec<u8>) {
-        out.clear();
-        self.encode_u8_append(src, out);
-    }
-
     #[inline(always)]
     pub fn encode_u8_append(&self, src: &[u8], out: &mut Vec<u8>) {
         let n = src.len();
@@ -2627,12 +2598,6 @@ impl SymEncoder {
             out.push(code as u8);
             pos += len;
         }
-    }
-
-    #[inline]
-    pub fn encode_u16(&self, src: &[u8], out: &mut Vec<u8>) {
-        out.clear();
-        self.encode_u16_append(src, out);
     }
 
     #[inline(always)]
@@ -2881,7 +2846,7 @@ fn build_final_dict(
         }
     }
 
-    let (lens_pad, meta, table16, table32, cap_mask) =
+    let (lens_pad, table16, table32, cap_mask) =
         build_padded_tables(&bytes, &offsets, &lens, max_len);
     bytes.resize(bytes.len() + 32, 0);
 
@@ -2966,7 +2931,6 @@ fn build_final_dict(
         offsets,
         lens,
         lens_pad,
-        meta,
         table16,
         table32,
         cap_mask,

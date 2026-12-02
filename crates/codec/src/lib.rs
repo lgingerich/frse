@@ -1,11 +1,11 @@
 //! Unified portable-SIMD columnar string codec (`fearless_simd`).
 
+#![deny(unsafe_code)]
+
 pub mod block;
 pub mod config;
 pub mod profiler;
-pub mod prototypes;
 pub mod radix;
-pub mod simd_kernels;
 pub mod sym_engine;
 
 pub use block::{AnchorMode, ResidualMode, VectraBlock, VectraCodec};

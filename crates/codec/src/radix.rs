@@ -27,8 +27,6 @@ pub struct SkeletonTemplate {
     pub var_positions: [u8; 64],
     /// Precomputed `u8x16` swizzle indices into the 64-byte unpacked variable buffer for each output chunk.
     pub out_src_idx: [[u8; 16]; 4],
-    /// Precomputed byte-level constant masks (`0xFF` = constant, `0x00` = variable) for each 16B chunk.
-    pub out_const_mask: [[u8; 16]; 4],
     /// Precomputed constant bytes for each 16B chunk.
     pub out_const_vals: [[u8; 16]; 4],
 }
@@ -43,7 +41,6 @@ impl Default for SkeletonTemplate {
             var_len: 0,
             var_positions: [0u8; 64],
             out_src_idx: [[0u8; 16]; 4],
-            out_const_mask: [[0u8; 16]; 4],
             out_const_vals: [[0u8; 16]; 4],
         }
     }
@@ -59,7 +56,6 @@ impl SkeletonTemplate {
         let mut var_positions = [0u8; 64];
         let mut var_len = 0usize;
         let mut out_src_idx = [[64u8; 16]; 4];
-        let mut out_const_mask = [[0u8; 16]; 4];
         let mut out_const_vals = [[0u8; 16]; 4];
 
         for (i, &tb) in template_bytes
@@ -71,11 +67,9 @@ impl SkeletonTemplate {
             let lane = i % 16;
             if ((const_mask >> i) & 1) != 0 {
                 out_src_idx[chunk][lane] = 64; // out-of-range -> 0
-                out_const_mask[chunk][lane] = 0xFF;
                 out_const_vals[chunk][lane] = tb;
             } else {
                 out_src_idx[chunk][lane] = var_len as u8;
-                out_const_mask[chunk][lane] = 0x00;
                 out_const_vals[chunk][lane] = 0;
                 var_positions[var_len] = i as u8;
                 var_len += 1;
@@ -90,7 +84,6 @@ impl SkeletonTemplate {
             var_len: var_len as u8,
             var_positions,
             out_src_idx,
-            out_const_mask,
             out_const_vals,
         }
     }

@@ -6,7 +6,6 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-fsst-rs.workspace = true
 lz4_flex.workspace = true
 zstd.workspace = true
 

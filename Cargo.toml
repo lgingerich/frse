@@ -17,7 +17,6 @@ license = "MIT"
 fearless_simd = "1.3.0"
 lz4_flex = "0.14.2"
 zstd = "0.14.5"
-fsst-rs = "0.7.0"
 thiserror = "2"
 
 [profile.release]

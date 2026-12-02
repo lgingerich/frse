@@ -29,7 +29,7 @@ pub enum Preset {
     FastestIngest,
 }
 
-/// Optional ablation toggles for Phase 5 ablation study (all `true` by default).
+/// Optional ablation toggles for isolating individual codec mechanisms (all `true` by default).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AblationFlags {
     /// Enable 1-hop Anchor Frame (`WholeDict`, `Stride8Prefix`, `MinedPrefix`).
