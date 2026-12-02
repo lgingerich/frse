@@ -5,7 +5,7 @@
 
 use crate::parquet_codecs::{
     DeltaByteArrayBlock, DeltaByteArrayZstd3Block, DeltaLengthByteArrayBlock, PlainLz4Block,
-    PlainZstd3Block, RleDictBlock, RleDictZstd3Block, slice_contains,
+    PlainZstd3Block, RleDictBlock, RleDictZstd3Block,
 };
 
 /// All 7 Parquet and general-compressor baseline codecs.
@@ -115,30 +115,6 @@ impl BaselineBlock {
             Self::PlainZstd3(b) => b.decode_row(row_id, out),
             Self::RleDictZstd3(b) => b.decode_row(row_id, out),
             Self::DeltaByteArrayZstd3(b) => b.decode_row(row_id, out),
-        }
-    }
-
-    /// Evaluate `contains(row, needle)` over the entire block (`RLE_DICTIONARY` uses its native
-    /// dictionary-level filter; other baselines decode & scan).
-    pub fn filter_contains(
-        &self,
-        needle: &[u8],
-        out_matches: &mut Vec<bool>,
-        scratch: &mut Vec<u8>,
-        offsets: &mut Vec<u32>,
-    ) {
-        if let Self::RleDictionary(b) = self {
-            b.filter_contains(needle, out_matches);
-            return;
-        }
-        self.decode_all(scratch, offsets);
-        let n = offsets.len().saturating_sub(1);
-        out_matches.clear();
-        out_matches.reserve(n);
-        for i in 0..n {
-            let s = offsets[i] as usize;
-            let e = offsets[i + 1] as usize;
-            out_matches.push(slice_contains(&scratch[s..e], needle));
         }
     }
 }

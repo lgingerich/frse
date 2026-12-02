@@ -1,4 +1,4 @@
-# `codec` open issues
+# `vectra` open issues
 
 Findings from the December 2026 thermo review of `42130e9` that were **not** fixed in the follow-up,
 because each one needs a product decision, a benchmark, a dependency or lint change, or a

@@ -14,11 +14,11 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use crate::corpus::{Regime, generate_column};
-use codec::{
-    AblationFlags, CodecConfig, Preset, SlaObjective, VectraBlock, VectraCodec, WarehouseProfiler,
-};
 use fearless_simd::{Level, Simd, SimdBase, dispatch, u8x16};
 use official_baselines::{OfficialFsst8, OfficialOnPair, flatten_rows};
+use vectra::{
+    AblationFlags, CodecConfig, Preset, SlaObjective, VectraBlock, VectraCodec, WarehouseProfiler,
+};
 
 fn main() {
     // `cargo bench` always appends `--bench`. Test runners (`cargo test --all-targets`, nextest)
@@ -316,7 +316,7 @@ fn run_presets() {
             let seed_bytes = rep
                 .seed_dictionary
                 .as_ref()
-                .map_or(0, codec::SeedDictionary::wire_bytes);
+                .map_or(0, vectra::SeedDictionary::wire_bytes);
             let comp: usize = blks
                 .iter()
                 .map(VectraBlock::compressed_bytes)

@@ -10,8 +10,8 @@ use std::time::Instant;
 
 use crate::baselines::{BaselineBlock, BaselineKind};
 use crate::corpus::{Regime, generate_column};
-use codec::{VectraBlock, VectraCodec};
 use official_baselines::{OfficialFsst8, OfficialFsst12, OfficialOnPair, flatten_rows};
+use vectra::{VectraBlock, VectraCodec};
 
 #[derive(Clone, Copy, Debug, Default)]
 struct Metric {

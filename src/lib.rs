@@ -8,7 +8,7 @@
 //! # Example
 //!
 //! ```
-//! use codec::{VectraBlock, VectraCodec};
+//! use vectra::{VectraBlock, VectraCodec};
 //!
 //! let rows: Vec<&[u8]> = vec![b"https://example.com/a", b"https://example.com/b"];
 //! let block = VectraCodec::default().encode(&rows);
@@ -18,7 +18,7 @@
 //! let decoded = VectraBlock::from_bytes(&wire, None)?;
 //! assert!(decoded.starts_with(0, b"https://example.com/"));
 //! assert!(decoded.contains(1, b"/b"));
-//! # Ok::<(), codec::CodecError>(())
+//! # Ok::<(), vectra::CodecError>(())
 //! ```
 
 #![deny(unsafe_code)]

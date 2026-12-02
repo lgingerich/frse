@@ -176,24 +176,6 @@ impl RleDictBlock {
         let e = self.dict_offsets[id + 1] as usize;
         out.extend_from_slice(&self.dict_data[s..e]);
     }
-
-    /// Native dictionary-accelerated `filter_contains` (fair comparison for `RLE_DICTIONARY`!).
-    pub fn filter_contains(&self, needle: &[u8], out_matches: &mut Vec<bool>) {
-        let distinct = self.dict_offsets.len() - 1;
-        let mut dict_hit = vec![false; distinct];
-        for i in 0..distinct {
-            let s = self.dict_offsets[i] as usize;
-            let e = self.dict_offsets[i + 1] as usize;
-            dict_hit[i] = slice_contains(&self.dict_data[s..e], needle);
-        }
-        let mut ids = Vec::with_capacity(self.num_rows);
-        decode_rle_bitpacked(&self.rle_stream, self.bit_width, self.num_rows, &mut ids);
-        out_matches.clear();
-        out_matches.reserve(self.num_rows);
-        for id in ids {
-            out_matches.push(dict_hit[id as usize]);
-        }
-    }
 }
 
 fn encode_rle_bitpacked(ids: &[u32], bit_width: u8) -> Vec<u8> {
@@ -698,24 +680,4 @@ impl DeltaByteArrayZstd3Block {
         };
         dba.decode_row(row_id, out);
     }
-}
-
-#[inline]
-pub(crate) fn slice_contains(haystack: &[u8], needle: &[u8]) -> bool {
-    if needle.is_empty() {
-        return true;
-    }
-    if needle.len() > haystack.len() {
-        return false;
-    }
-    let first = needle[0];
-    let last_start = haystack.len() - needle.len();
-    let mut i = 0usize;
-    while i <= last_start {
-        if haystack[i] == first && haystack[i..i + needle.len()] == *needle {
-            return true;
-        }
-        i += 1;
-    }
-    false
 }

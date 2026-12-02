@@ -1,5 +1,5 @@
 use crate::corpus::{Regime, generate_column};
-use codec::{
+use vectra::{
     AnchorMode, CodecConfig, CodecError, Preset, SeedDictionary, SlaObjective, VectraBlock,
     VectraCodec, WarehouseProfiler,
 };

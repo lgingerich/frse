@@ -4,17 +4,17 @@ Project-specific architecture and invariants for `VectraCodec`. Universal Rust w
 
 ## Purpose
 
-The `codec` library (`src/`) implements **Vectra**, a self-describing, portable-SIMD columnar string codec (`VCT1` wire format) designed for analytical databases and data warehouses. It provides high compression ratios, multi-GB/s sequential decoding, strict `O(1)` random access, and compressed-domain predicate evaluation without sacrificing memory safety or CPU portability. It does **not** perform file/network I/O, framing/container multiplexing, or unsafe/architecture-specific FFI.
+The `vectra` library (`src/`) implements **Vectra**, a self-describing, portable-SIMD columnar string codec (`VCT1` wire format) designed for analytical databases and data warehouses. It provides high compression ratios, multi-GB/s sequential decoding, strict `O(1)` random access, and compressed-domain predicate evaluation without sacrificing memory safety or CPU portability. It does **not** perform file/network I/O, framing/container multiplexing, or unsafe/architecture-specific FFI.
 
 ## Module Boundaries
 
-One package (`codec`) plus one dev-only crate. Dependency direction is strictly acyclic:
+One package (`vectra`) plus one dev-only crate. Dependency direction is strictly acyclic:
 
 ```
-benches/vectra (bench target) ──▶ codec (src/)
+benches/vectra (bench target) ──▶ vectra (src/)
                               ──▶ official_baselines (benches/ffi; C++ FFI isolated here only)
                               ──▶ corpus.rs, baselines.rs, parquet_codecs.rs (bench modules)
-tests/integration             ──▶ codec, plus the same bench modules via #[path]
+tests/integration             ──▶ vectra, plus the same bench modules via #[path]
 ```
 
 Inside `src/` (all internal modules are crate-private; `lib.rs` re-exports the curated public API):
@@ -42,7 +42,7 @@ Inside `src/` (all internal modules are crate-private; `lib.rs` re-exports the c
 2. **Strict `O(1)` Random Access**: Every `AnchorMode` (`WholeDict`, `Stride8Prefix`, `MinedPrefix`, `Direct`) resolves any row in at most 1 anchor hop plus decoding that single row's residual (`decode_row_into_slice` / `decode_row`). `byte_len(row_id)` is `O(1)`.
 3. **Honest Byte Accounting**: `VectraBlock::compressed_bytes()` must always equal `VectraBlock::to_bytes().len()`, covering headers, dictionaries (unless externally shared via `SeedDictionary`), anchor tables, row offsets/lengths, and payloads.
 4. **Exact Roundtrip & Query Semantics**: `to_bytes()` / `from_bytes()` and `decode_all()` / `decode_row()` are byte-exact for arbitrary byte sequences (empty blocks, empty rows, `0x00`/`0xFF`, multibyte UTF-8, 64 KB+ blobs). Untrusted wire deserialization returns typed `CodecError` without panicking or unbounded allocation. All compressed-domain predicates (`filter_eq`, `filter_starts_with`, `filter_lt`, `filter_contains`, `row_eq`, `cmp_rows`, `hash_row`) must match uncompressed ground truth identically.
-5. **Isolated Benchmark Baselines**: Official upstream C++ baselines live exclusively in the `official_baselines` crate (`benches/ffi`), a dev-dependency linked only by the `vectra` bench (never by the `codec` library).
+5. **Isolated Benchmark Baselines**: Official upstream C++ baselines live exclusively in the `official_baselines` crate (`benches/ffi`), a dev-dependency linked only by the `vectra` bench (never by the `vectra` library).
 
 ## Forbidden Patterns / Dependencies
 

@@ -4,7 +4,7 @@ Unified, 100% safe, portable-SIMD (`fearless_simd`) columnar string codec with s
 
 ## Layout
 
-One Rust package, `codec`. The library is the whole of `src/`; everything else exists to test or benchmark it.
+One Rust package, `vectra`. The library is the whole of `src/`; everything else exists to test or benchmark it.
 
 - [`src/`](src): Core `VectraCodec` / `VectraBlock` implementation (`#![deny(unsafe_code)]`, zero `core::arch` / `std::arch` / `asm!` / FFI). See [ARCHITECTURE.md](ARCHITECTURE.md) for the module map.
 - [`tests/integration/`](tests/integration): Roundtrip, query and wire-safety integration tests.

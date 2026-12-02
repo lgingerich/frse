@@ -53,7 +53,6 @@ impl Regime {
 /// A materialized column of strings stored contiguously with row boundaries.
 #[derive(Debug, Clone)]
 pub struct StringColumn {
-    pub regime: Regime,
     pub data: Vec<u8>,
     pub offsets: Vec<usize>,
 }
@@ -63,12 +62,6 @@ impl StringColumn {
     #[must_use]
     pub fn len(&self) -> usize {
         self.offsets.len().saturating_sub(1)
-    }
-
-    /// Returns true if the column has zero rows.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
     }
 
     /// Total raw uncompressed string bytes (excluding offset array).
@@ -160,11 +153,7 @@ pub fn generate_column(regime: Regime, target_bytes: usize) -> StringColumn {
         Regime::HeterogeneousMix => gen_heterogeneous_mix(target_bytes, &mut data, &mut offsets),
     }
 
-    StringColumn {
-        regime,
-        data,
-        offsets,
-    }
+    StringColumn { data, offsets }
 }
 
 fn push_row(row: &[u8], data: &mut Vec<u8>, offsets: &mut Vec<usize>) {
