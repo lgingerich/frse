@@ -187,7 +187,10 @@ fn bench_vectra(
 
     let mode = format!(
         "{:?}/{:?}/{:?}({})",
-        b0.anchor_mode, b0.uniform_mode, b0.sym_dict.width, b0.sym_dict.n_syms
+        b0.anchor_mode(),
+        b0.uniform_mode(),
+        b0.sym_width(),
+        b0.sym_count()
     );
 
     (

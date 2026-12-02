@@ -307,7 +307,7 @@ fn run_presets() {
             let seed_bytes = rep
                 .seed_dictionary
                 .as_ref()
-                .map_or(0, |s| s.dict.wire_bytes());
+                .map_or(0, codec::SeedDictionary::wire_bytes);
             let comp: usize = blks
                 .iter()
                 .map(VectraBlock::compressed_bytes)

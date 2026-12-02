@@ -1,19 +1,46 @@
-//! Configuration knobs, named presets, SLA objectives, and ablation controls for `VectraCodec`.
+//! Configuration knobs, named presets, SLA objectives, ablation controls, and errors for
+//! [`VectraCodec`](crate::VectraCodec).
 
 use thiserror::Error;
 
-/// Errors returned by wire serialization/deserialization of `VectraBlock`.
+/// Errors returned by wire deserialization of a [`VectraBlock`](crate::VectraBlock).
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum CodecError {
-    /// Input buffer is truncated or shorter than required by header.
+    /// Input buffer is truncated or shorter than required by the wire stream.
     #[error("truncated compressed block: expected at least {expected} bytes, got {actual}")]
-    Truncated { expected: usize, actual: usize },
-    /// Magic bytes or format version mismatch.
-    #[error("invalid block magic or unsupported version")]
+    Truncated {
+        /// Minimum total buffer length required to read the next field.
+        expected: usize,
+        /// Actual length of the provided buffer.
+        actual: usize,
+    },
+    /// Magic bytes, reserved flag bits, or format version mismatch.
+    #[error("invalid block magic or unsupported header")]
     InvalidHeader,
-    /// Invalid enum tag inside serialized stream.
+    /// Invalid enum or width tag inside the serialized stream.
     #[error("invalid tag {tag} in {field}")]
-    InvalidTag { field: &'static str, tag: u8 },
+    InvalidTag {
+        /// Name of the serialized field containing the invalid tag.
+        field: &'static str,
+        /// Raw tag byte encountered in the stream.
+        tag: u8,
+    },
+    /// The block requires an externally supplied [`SeedDictionary`](crate::SeedDictionary),
+    /// but `None` was provided to [`VectraBlock::from_bytes`](crate::VectraBlock::from_bytes).
+    #[error("block requires an external seed dictionary, but none was provided")]
+    MissingExternalSeed,
+    /// Structural invariant violation inside the serialized block payload or metadata.
+    #[error("corrupt compressed block: {detail}")]
+    CorruptBlock {
+        /// Human-readable description of the violated invariant.
+        detail: &'static str,
+    },
+    /// Unconsumed trailing bytes remained after deserializing the block.
+    #[error("unexpected {remaining} trailing bytes after compressed block")]
+    TrailingBytes {
+        /// Number of unconsumed bytes at the end of the buffer.
+        remaining: usize,
+    },
 }
 
 /// Named presets along the Decode Speed <-> Compression Ratio <-> Encode Speed simplex.
@@ -21,11 +48,11 @@ pub enum CodecError {
 pub enum Preset {
     /// Maximum SIMD decode throughput, L1d-resident tables, fastest encoding.
     FastestDecode,
-    /// Zero-config default (`CodecConfig::default()`): wins across the full 8-regime matrix.
+    /// Zero-config default (`CodecConfig::default()`): balanced across all string regimes.
     BalancedDefault,
-    /// Deeper phrase banks + compact bit-packed symbol codes + DP parsing.
+    /// Deeper phrase banks, compact bit-packed symbol codes, and DP/Viterbi parsing.
     HighRatio,
-    /// Ultra-fast ingestion with minimal training overhead.
+    /// Ultra-fast ingestion with minimal dictionary training overhead.
     FastestIngest,
 }
 
@@ -56,7 +83,7 @@ impl Default for AblationFlags {
     }
 }
 
-/// Clean 3-knob orthogonal configuration for `VectraCodec`.
+/// Orthogonal configuration for [`VectraCodec`](crate::VectraCodec).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CodecConfig {
     /// Continuous speed-vs-ratio knob in `0.0..=1.0`:
@@ -87,41 +114,59 @@ impl Default for CodecConfig {
     }
 }
 
+impl From<Preset> for CodecConfig {
+    fn from(preset: Preset) -> Self {
+        Self::from_preset(preset)
+    }
+}
+
 impl CodecConfig {
-    /// Construct a `CodecConfig` from a named preset.
+    /// Construct a `CodecConfig` from a named [`Preset`].
     #[must_use]
-    pub fn from_preset(preset: Preset) -> Self {
+    pub const fn from_preset(preset: Preset) -> Self {
+        let ablations = AblationFlags {
+            enable_anchors: true,
+            enable_radix: true,
+            enable_ilp4: true,
+            enable_wide_phrases: true,
+            enable_compressed_queries: true,
+        };
         match preset {
             Preset::FastestDecode => Self {
                 decode_vs_ratio: 0.0,
                 encode_effort: 0,
                 max_dict_bytes: 16_384,
-                ablations: AblationFlags::default(),
+                ablations,
             },
-            Preset::BalancedDefault => Self::default(),
+            Preset::BalancedDefault => Self {
+                decode_vs_ratio: 0.50,
+                encode_effort: 1,
+                max_dict_bytes: 49_152,
+                ablations,
+            },
             Preset::HighRatio => Self {
                 decode_vs_ratio: 1.0,
                 encode_effort: 2,
                 max_dict_bytes: 131_072,
-                ablations: AblationFlags::default(),
+                ablations,
             },
             Preset::FastestIngest => Self {
                 decode_vs_ratio: 0.25,
                 encode_effort: 0,
                 max_dict_bytes: 24_576,
-                ablations: AblationFlags::default(),
+                ablations,
             },
         }
     }
 
-    /// Whether bit-packed symbol code compression is enabled for `Sym16Wide`.
+    /// Whether general bit-packed symbol code compression is enabled for `Sym16Wide`.
     #[must_use]
     pub fn use_bitpacked_codes(&self) -> bool {
         self.decode_vs_ratio >= 0.78
     }
 
     /// Maximum phrase length in bytes (`16` at default -> 1-load/1-store `u8x16` L1d `table16`,
-    /// `32` at `HighRatio`, `8` when wide phrases ablated).
+    /// `32` at `HighRatio`, `8` when wide phrases are ablated).
     #[must_use]
     pub fn max_phrase_len(&self) -> usize {
         if !self.ablations.enable_wide_phrases {
@@ -134,7 +179,7 @@ impl CodecConfig {
     }
 }
 
-/// High-level user SLA objective passed to `WarehouseProfiler::analyze`.
+/// High-level user SLA objective passed to [`WarehouseProfiler::analyze`](crate::WarehouseProfiler::analyze).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SlaObjective {
     /// Maximize sequential decode & compressed-domain query speed.

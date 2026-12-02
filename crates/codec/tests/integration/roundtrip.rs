@@ -1,14 +1,15 @@
 use baselines::corpus::{Regime, generate_column};
 use codec::{
-    AblationFlags, CodecConfig, Preset, SlaObjective, VectraBlock, VectraCodec, WarehouseProfiler,
+    AblationFlags, AnchorMode, CodecConfig, Preset, SeedDictionary, SlaObjective, VectraBlock,
+    VectraCodec, WarehouseProfiler,
 };
 
-fn verify_block_roundtrip_and_queries(
+pub(crate) fn verify_block_roundtrip_and_queries(
     blk: &VectraBlock,
     rows: &[&[u8]],
-    seed: Option<&codec::SeedDictionary>,
+    seed: Option<&SeedDictionary>,
 ) {
-    // 1. Exact wire roundtrip & honest byte accounting
+    // 1. Exact wire roundtrip & honest byte accounting.
     let wire = blk.to_bytes();
     assert_eq!(
         blk.compressed_bytes(),
@@ -18,9 +19,12 @@ fn verify_block_roundtrip_and_queries(
     let Ok(decoded_blk) = VectraBlock::from_bytes(&wire, seed) else {
         panic!("wire deserialization must succeed");
     };
-    assert_eq!(decoded_blk.num_rows, rows.len());
+    assert_eq!(decoded_blk.num_rows(), rows.len());
+    assert_eq!(decoded_blk.is_empty(), rows.is_empty());
+    assert_eq!(decoded_blk.total_raw_bytes(), blk.total_raw_bytes());
+    assert_eq!(decoded_blk.anchor_mode(), blk.anchor_mode());
 
-    // 2. Sequential decode_all exactness on both original & wire-deserialized blocks
+    // 2. Sequential decode_all exactness on both original & wire-deserialized blocks.
     let mut out = Vec::new();
     let mut offs = Vec::new();
     blk.decode_all(&mut out, &mut offs);
@@ -36,7 +40,7 @@ fn verify_block_roundtrip_and_queries(
     assert_eq!(out, out2, "wire-deserialized decode_all mismatch");
     assert_eq!(offs, offs2, "wire-deserialized offsets mismatch");
 
-    // 3. O(1) decode_row & byte_len on sampled/all rows
+    // 3. O(1) decode_row & byte_len on sampled/all rows.
     let step = (rows.len() / 200).max(1);
     let mut row_buf = Vec::new();
     for i in (0..rows.len()).step_by(step) {
@@ -57,7 +61,7 @@ fn verify_block_roundtrip_and_queries(
         return;
     }
 
-    // 4. Compressed-domain query verification against ground truth!
+    // 4. Compressed-domain query verification against ground truth.
     let mut needles: Vec<Vec<u8>> = vec![
         Vec::new(),
         b"a".to_vec(),
@@ -68,7 +72,6 @@ fn verify_block_roundtrip_and_queries(
         vec![0u8],
         vec![0xFFu8],
     ];
-    // Add adversarial slices from real rows: full rows, prefixes, suffixes, middle slices across boundaries!
     for &idx in &[0, rows.len() / 3, rows.len() / 2, rows.len() - 1] {
         let r = rows[idx];
         needles.push(r.to_vec());
@@ -88,7 +91,6 @@ fn verify_block_roundtrip_and_queries(
 
     let mut bm = Vec::new();
     for needle in &needles {
-        // filter_eq
         decoded_blk.filter_eq(needle, &mut bm);
         for (i, &r) in rows.iter().enumerate() {
             let got = ((bm[i >> 6] >> (i & 63)) & 1) != 0;
@@ -101,7 +103,6 @@ fn verify_block_roundtrip_and_queries(
             );
         }
 
-        // filter_starts_with
         decoded_blk.filter_starts_with(needle, &mut bm);
         for (i, &r) in rows.iter().enumerate() {
             let got = ((bm[i >> 6] >> (i & 63)) & 1) != 0;
@@ -109,7 +110,6 @@ fn verify_block_roundtrip_and_queries(
             assert_eq!(got, want, "filter_starts_with mismatch at row {i}");
         }
 
-        // filter_lt
         decoded_blk.filter_lt(needle, &mut bm);
         for (i, &r) in rows.iter().enumerate() {
             let got = ((bm[i >> 6] >> (i & 63)) & 1) != 0;
@@ -117,7 +117,6 @@ fn verify_block_roundtrip_and_queries(
             assert_eq!(got, want, "filter_lt mismatch at row {i}");
         }
 
-        // filter_contains
         decoded_blk.filter_contains(needle, &mut bm);
         for (i, &r) in rows.iter().enumerate() {
             let got = ((bm[i >> 6] >> (i & 63)) & 1) != 0;
@@ -136,7 +135,7 @@ fn verify_block_roundtrip_and_queries(
         }
     }
 
-    // 5. Pairwise row_eq, hash_row, cmp_rows, gt
+    // 5. Pairwise row_eq, hash_row, cmp_rows, gt, contains.
     for i in (0..rows.len()).step_by((rows.len() / 40).max(1)) {
         let j = (i * 7 + 3) % rows.len();
         assert_eq!(
@@ -154,6 +153,11 @@ fn verify_block_roundtrip_and_queries(
             rows[i] > rows[j],
             "gt({i}, rows[{j}])"
         );
+        assert_eq!(
+            decoded_blk.contains(i, rows[j]),
+            rows[j].is_empty() || rows[i].windows(rows[j].len()).any(|w| w == rows[j]),
+            "contains({i}, rows[{j}])"
+        );
         if rows[i] == rows[j] {
             assert_eq!(
                 decoded_blk.hash_row(i),
@@ -168,20 +172,20 @@ fn verify_block_roundtrip_and_queries(
 fn edge_cases_and_adversarial_inputs() {
     let codec = VectraCodec::default();
 
-    // 1. Empty block
+    // 1. Empty block.
     let empty: Vec<&[u8]> = Vec::new();
     verify_block_roundtrip_and_queries(&codec.encode(&empty), &empty, None);
 
-    // 2. Single empty row & many empty rows
+    // 2. Single empty row & many empty rows.
     let empties: Vec<&[u8]> = vec![b""; 100];
     verify_block_roundtrip_and_queries(&codec.encode(&empties), &empties, None);
 
-    // 3. 1-byte rows covering all 256 byte values including 0x00 and 0xFF
+    // 3. 1-byte rows covering all 256 byte values including 0x00 and 0xFF.
     let all_single_bytes: Vec<Vec<u8>> = (0..=255u8).map(|b| vec![b]).collect();
     let refs: Vec<&[u8]> = all_single_bytes.iter().map(Vec::as_slice).collect();
     verify_block_roundtrip_and_queries(&codec.encode(&refs), &refs, None);
 
-    // 4. 64 KB single blob + all-0x00 + all-0xFF + UTF-8 emoji/CJK boundaries
+    // 4. 64 KB single blob + all-0x00 + all-0xFF + UTF-8 emoji/CJK boundaries.
     let blob64k = vec![0xA5u8; 65_536];
     let zeros = vec![0u8; 4096];
     let ones = vec![0xFFu8; 4096];
@@ -196,15 +200,14 @@ fn edge_cases_and_adversarial_inputs() {
         ones,
         utf8_mix,
     ];
-    // Add 100 deterministic pseudo-random binary strings of lengths 0..=300
     let mut state = 0xDEAD_BEEF_CAFE_BABEu64;
     for k in 0..100 {
         let len = (k * 17) % 301;
         let mut v = Vec::with_capacity(len);
         for _ in 0..len {
             state = state
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
             v.push((state >> 56) as u8);
         }
         mixed_storage.push(v);
@@ -216,7 +219,7 @@ fn edge_cases_and_adversarial_inputs() {
         Preset::HighRatio,
         Preset::FastestIngest,
     ] {
-        let c = VectraCodec::with_config(CodecConfig::from_preset(preset));
+        let c = VectraCodec::with_config(CodecConfig::from(preset));
         verify_block_roundtrip_and_queries(&c.encode(&mixed_refs), &mixed_refs, None);
     }
 }
@@ -265,6 +268,62 @@ fn warehouse_profiler_and_seed_dictionary_roundtrip() {
             verify_block_roundtrip_and_queries(&blk, page, report.seed_dictionary.as_ref());
         }
     }
+}
+
+/// Regression test: passing a `SeedDictionary` to a `Stride8Prefix` or `MinedPrefix` block whose
+/// residuals are purely Radix/Raw (zero `Sym` usage) must NOT set `uses_external_seed = true`
+/// while dropping `sym_dict`, otherwise `from_bytes(..., Some(seed))` would read missing
+/// `row_payload_offsets`.
+#[test]
+fn prefix_modes_with_unused_external_seed_roundtrip() {
+    // Build a full-alphabet seed dictionary from text so it covers all bytes.
+    let train_data: Vec<Vec<u8>> = (0..200)
+        .map(|i| format!("https://example.com/resource/item/{i:08x}/detail?v=1").into_bytes())
+        .collect();
+    let train_refs: Vec<&[u8]> = train_data.iter().map(Vec::as_slice).collect();
+    let report = WarehouseProfiler::analyze(&train_refs, SlaObjective::MaxCompressionRatio);
+    let Some(seed) = report.seed_dictionary.as_ref() else {
+        panic!("profiler should produce a seed dictionary");
+    };
+    let codec = VectraCodec::with_config(report.recommended_config);
+
+    // 1. Stride8Prefix with pure hex residuals (beats Sym via Nibble16 -> zero Sym residuals).
+    let stride8_rows: Vec<Vec<u8>> = (0..256u32)
+        .map(|i| {
+            format!(
+                "https://cdn.example.org/objects/sha256/{:016x}{:016x}",
+                u64::from(i).wrapping_mul(0x9E37_79B9_7F4A_7C15),
+                u64::from(i ^ 0x55AA).wrapping_mul(0xBF58_476D_1CE4_E5B9),
+            )
+            .into_bytes()
+        })
+        .collect();
+    let stride8_refs: Vec<&[u8]> = stride8_rows.iter().map(Vec::as_slice).collect();
+    let blk_s8 = codec.encode_with_seed(&stride8_refs, seed);
+    assert_eq!(blk_s8.anchor_mode(), AnchorMode::Stride8Prefix);
+    verify_block_roundtrip_and_queries(&blk_s8, &stride8_refs, Some(seed));
+
+    // 2. MinedPrefix (unsorted interleaved hot prefixes) with pure hex residuals.
+    let prefixes = [
+        "https://storage-alpha.example.net/v2/blobs/",
+        "https://storage-bravo.example.net/v2/blobs/",
+        "https://storage-charl.example.net/v2/blobs/",
+    ];
+    let mined_rows: Vec<Vec<u8>> = (0..300u32)
+        .map(|i| {
+            let p = prefixes[(i as usize) % prefixes.len()];
+            format!(
+                "{p}{:016x}{:016x}",
+                u64::from(i).wrapping_mul(0x9E37_79B9_7F4A_7C15),
+                u64::from(i.wrapping_add(17)).wrapping_mul(0x94D0_49BB_1331_11EB),
+            )
+            .into_bytes()
+        })
+        .collect();
+    let mined_refs: Vec<&[u8]> = mined_rows.iter().map(Vec::as_slice).collect();
+    let blk_mp = codec.encode_with_seed(&mined_refs, seed);
+    assert_eq!(blk_mp.anchor_mode(), AnchorMode::MinedPrefix);
+    verify_block_roundtrip_and_queries(&blk_mp, &mined_refs, Some(seed));
 }
 
 #[test]

@@ -2,52 +2,60 @@
 //!
 //! Runs in a single fast pass (`< 1–2 ms` on 1,000–4,096 sampled rows) to extract structural
 //! column telemetry and deterministically map `(ColumnTelemetry, SlaObjective) -> CalibrationReport`
-//! (recommended `CodecConfig` + optional column-level `SeedDictionary` for 64 KB pages).
+//! (recommended [`CodecConfig`] + optional column-level [`SeedDictionary`] for 64 KB pages).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use crate::block::lcp_len;
 use crate::config::{CodecConfig, Preset, SlaObjective};
-use crate::sym_engine::{SeedDictionary, SymDict};
+use crate::sym::{SeedDictionary, SymDict};
 
 /// Structural telemetry measured in a single pass over sampled warehouse strings.
 #[derive(Debug, Clone)]
 pub struct ColumnTelemetry {
+    /// Number of rows inspected during sampling.
     pub sampled_rows: usize,
+    /// Total uncompressed bytes across sampled rows.
     pub sampled_bytes: usize,
-    /// Distinct strings / total sampled strings (`0.0..=1.0`).
+    /// Distinct strings divided by total sampled strings (`0.0..=1.0`).
     pub distinct_ratio: f64,
-    /// Fraction of adjacent row pairs that are byte-identical (`RLE` run density).
+    /// Fraction of adjacent row pairs that are byte-identical (RLE run density).
     pub rle_run_density: f64,
-    /// Average adjacent longest common prefix divided by average row length (`DELTA` potential).
+    /// Average adjacent longest common prefix divided by average row length.
     pub sorted_lcp_ratio: f64,
     /// Fraction of sampled rows sharing a hot 16-byte prefix (unsorted prefix clustering).
     pub clustered_prefix_ratio: f64,
-    /// Fraction of rows that are purely hex/UUID-like (`0-9a-fA-F-`).
+    /// Fraction of rows that are purely hex/UUID-like (`0-9a-fA-F-`) with length `>= 8`.
     pub hex_row_ratio: f64,
     /// Fraction of rows that are purely ASCII digits (`0-9`).
     pub digit_row_ratio: f64,
-    /// Fraction of bytes with high bit set (`>= 0x80`, multibyte UTF-8 / binary).
+    /// Fraction of bytes with high bit set (`>= 0x80`, multibyte UTF-8 or binary).
     pub utf8_multibyte_ratio: f64,
-    /// Distinct 4-grams / total 4-grams (`0.0..=1.0`, proxy for structural redundancy vs randomness).
+    /// Distinct 4-grams divided by total sampled 4-grams (`0.0..=1.0`).
     pub fourgram_uniqueness: f64,
-    /// Length quantiles & mean.
+    /// Mean row length in bytes.
     pub len_avg: f64,
+    /// Median (50th percentile) row length in bytes.
     pub len_p50: usize,
+    /// 95th percentile row length in bytes.
     pub len_p95: usize,
     /// Wall-clock profiling time in microseconds.
     pub profile_time_us: u64,
 }
 
-/// Output of `WarehouseProfiler::analyze`.
+/// Output of [`WarehouseProfiler::analyze`].
 #[derive(Debug, Clone)]
 pub struct CalibrationReport {
+    /// Measured structural column telemetry.
     pub telemetry: ColumnTelemetry,
+    /// Requested optimization objective.
     pub objective: SlaObjective,
+    /// Recommended codec configuration for the column and objective.
     pub recommended_config: CodecConfig,
-    /// Optional column-level shared seed dictionary (eliminates per-page dict bloat & training on 64 KB pages).
+    /// Optional column-level shared seed dictionary (eliminates per-page dict bloat & training).
     pub seed_dictionary: Option<SeedDictionary>,
+    /// Human-readable rationale explaining the chosen configuration.
     pub rationale: &'static str,
 }
 
@@ -55,20 +63,17 @@ pub struct CalibrationReport {
 pub struct WarehouseProfiler;
 
 impl WarehouseProfiler {
-    /// Analyze up to `4,096` evenly-strided sample rows from a warehouse column in `< 1–2 ms`
-    /// and recommend a `CodecConfig` + optional column-level `SeedDictionary` for `objective`.
+    /// Analyze up to `2,048` evenly-strided sample rows from a warehouse column in `< 1–2 ms`
+    /// and recommend a [`CodecConfig`] plus optional column-level [`SeedDictionary`] for
+    /// `objective`.
     #[must_use]
     pub fn analyze(sample_rows: &[&[u8]], objective: SlaObjective) -> CalibrationReport {
         let t0 = Instant::now();
-        let telemetry = Self::measure_telemetry(sample_rows);
+        let mut telemetry = Self::measure_telemetry(sample_rows);
 
-        // Deterministic mapping: (Telemetry, SlaObjective) -> CodecConfig
         let (recommended_config, rationale, want_seed) = match objective {
             SlaObjective::MaxDecodeSpeed => {
-                let mut cfg = CodecConfig::from_preset(Preset::FastestDecode);
-                cfg.decode_vs_ratio = 0.0;
-                cfg.encode_effort = 0;
-                cfg.max_dict_bytes = 16_384;
+                let cfg = CodecConfig::from_preset(Preset::FastestDecode);
                 let seed = telemetry.distinct_ratio >= 0.45
                     && telemetry.hex_row_ratio < 0.70
                     && telemetry.fourgram_uniqueness < 0.85;
@@ -79,9 +84,7 @@ impl WarehouseProfiler {
                 )
             }
             SlaObjective::MaxEncodeSpeed => {
-                let mut cfg = CodecConfig::from_preset(Preset::FastestIngest);
-                cfg.encode_effort = 0;
-                cfg.decode_vs_ratio = 0.25;
+                let cfg = CodecConfig::from_preset(Preset::FastestIngest);
                 let seed = telemetry.distinct_ratio >= 0.45 && telemetry.hex_row_ratio < 0.70;
                 (
                     cfg,
@@ -91,8 +94,6 @@ impl WarehouseProfiler {
             }
             SlaObjective::MaxCompressionRatio => {
                 let mut cfg = CodecConfig::from_preset(Preset::HighRatio);
-                cfg.decode_vs_ratio = 1.0;
-                cfg.encode_effort = 2;
                 cfg.max_dict_bytes = if telemetry.fourgram_uniqueness < 0.35 {
                     131_072
                 } else {
@@ -151,7 +152,6 @@ impl WarehouseProfiler {
             }
         };
 
-        // Optionally train a shared column-level `SeedDictionary` covering all 256 bytes or observed alphabet
         let seed_dictionary = if want_seed && !sample_rows.is_empty() {
             Some(Self::build_seed_dictionary(
                 sample_rows,
@@ -161,8 +161,7 @@ impl WarehouseProfiler {
             None
         };
 
-        let mut telemetry = telemetry;
-        telemetry.profile_time_us = t0.elapsed().as_micros() as u64;
+        telemetry.profile_time_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
 
         CalibrationReport {
             telemetry,
@@ -198,7 +197,7 @@ impl WarehouseProfiler {
         let step = (n / cap).max(1);
         let mut uniq: HashMap<&[u8], usize> = HashMap::with_capacity(cap);
         let mut pref16: HashMap<&[u8], usize> = HashMap::with_capacity(cap);
-        let mut fourgrams: HashMap<[u8; 4], ()> = HashMap::with_capacity(4096);
+        let mut fourgrams: HashSet<[u8; 4]> = HashSet::with_capacity(4096);
         let mut lens = Vec::with_capacity(cap);
 
         let mut sampled_rows = 0usize;
@@ -255,11 +254,11 @@ impl WarehouseProfiler {
                 }
             }
 
-            // Sample up to 32 four-grams per row for O(1) entropy estimation
+            // Sample up to 32 four-grams per row for O(1) entropy estimation.
             if r.len() >= 4 && total_4grams < 16_384 {
                 let lim = (r.len() - 3).min(32);
-                for p in 0..lim {
-                    fourgrams.insert([r[p], r[p + 1], r[p + 2], r[p + 3]], ());
+                for w in r[..lim + 3].windows(4) {
+                    fourgrams.insert([w[0], w[1], w[2], w[3]]);
                     total_4grams += 1;
                 }
             }
@@ -294,20 +293,14 @@ impl WarehouseProfiler {
     }
 
     /// Build a column-level shared `SeedDictionary` from sample rows.
-    /// Ensures all 256 single bytes are covered when using `Sym16Wide` (so every 64 KB page
-    /// in the column can safely reuse it with ZERO per-page dictionary bloat and ZERO training!).
+    ///
+    /// Includes a full 256-byte alphabet sentinel when `decode_vs_ratio >= 0.45` (`Sym16Wide`)
+    /// so every 64 KB page in the column can safely reuse the seed without escapes.
     fn build_seed_dictionary(sample_rows: &[&[u8]], config: &CodecConfig) -> SeedDictionary {
-        // Include a 256-byte full-alphabet sentinel row for `Sym16Wide` or ASCII coverage for `Sym8`
-        // so pages with an unseen byte don't silently miss the seed!
-        let mut all_bytes = [0u8; 256];
-        for (i, b) in all_bytes.iter_mut().enumerate() {
-            *b = i as u8;
-        }
+        let all_bytes: [u8; 256] = std::array::from_fn(|i| i as u8);
         let step = (sample_rows.len() / 2048).max(1);
         let mut train_rows: Vec<&[u8]> = sample_rows.iter().step_by(step).copied().collect();
         if config.decode_vs_ratio >= 0.45 {
-            // Sym16Wide has up to 4096 entries -> adding 256 single-byte fallbacks costs ~0.2%
-            // and guarantees 100% page hit rate across the entire column!
             train_rows.push(&all_bytes);
         }
         let (dict, encoder) = SymDict::train(&train_rows, config);
