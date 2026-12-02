@@ -81,10 +81,10 @@ impl VectraBlock {
         let pe = self.row_payload_offsets[row_id + 1] as usize;
         let comp = &self.payload[ps..pe];
 
-        if mode == ResidualMode::Raw as u8 {
+        if mode == ResidualMode::Raw {
             return comp == rem;
         }
-        if mode == ResidualMode::Sym as u8 && self.sym_dict.ra_self_delimited() {
+        if mode == ResidualMode::Sym && self.sym_dict.ra_self_delimited() {
             return self.sym_early_exit_eq(comp, rem);
         }
         self.with_decoded_row(row_id, |decoded| decoded == needle)
@@ -159,10 +159,10 @@ impl VectraBlock {
         let pe = self.row_payload_offsets[row_id + 1] as usize;
         let comp = &self.payload[ps..pe];
 
-        if mode == ResidualMode::Raw as u8 {
+        if mode == ResidualMode::Raw {
             return comp.starts_with(rem);
         }
-        if mode == ResidualMode::Sym as u8 && self.sym_dict.ra_self_delimited() {
+        if mode == ResidualMode::Sym && self.sym_dict.ra_self_delimited() {
             return self.sym_early_exit_starts_with(comp, rem);
         }
         self.with_decoded_row(row_id, |decoded| decoded.starts_with(prefix))
@@ -192,10 +192,10 @@ impl VectraBlock {
         let pe = self.row_payload_offsets[row_id + 1] as usize;
         let comp = &self.payload[ps..pe];
 
-        if mode == ResidualMode::Raw as u8 {
+        if mode == ResidualMode::Raw {
             return comp.cmp(rem_bound);
         }
-        if mode == ResidualMode::Sym as u8 && self.sym_dict.ra_self_delimited() {
+        if mode == ResidualMode::Sym && self.sym_dict.ra_self_delimited() {
             return self.sym_early_exit_cmp(comp, rem_bound);
         }
         self.with_decoded_row(row_id, |decoded| decoded.cmp(bound))
@@ -377,11 +377,11 @@ impl VectraBlock {
                 let pe = self.row_payload_offsets[r + 1] as usize;
                 let comp = &self.payload[ps..pe];
                 let m = self.row_mode(r);
-                let hit = if m == ResidualMode::SkeletonNibble16 as u8 {
+                let hit = if m == ResidualMode::SkeletonNibble16 {
                     skel_ok && comp == packed_skel.as_slice()
-                } else if m == ResidualMode::Nibble16 as u8 {
+                } else if m == ResidualMode::Nibble16 {
                     nib_ok && comp == packed_nib.as_slice()
-                } else if m == ResidualMode::Radix64 as u8 {
+                } else if m == ResidualMode::Radix64 {
                     r64_ok && comp == packed_r64.as_slice()
                 } else {
                     comp == needle
@@ -507,7 +507,7 @@ impl VectraBlock {
                     let pe = self.row_payload_offsets[r + 1] as usize;
                     let comp = &self.payload[ps..pe];
                     let m = self.row_mode(r);
-                    if m == ResidualMode::Nibble16 as u8 {
+                    if m == ResidualMode::Nibble16 {
                         if !nib_ok || (comp[0] & 0x0F) != nib0 {
                             continue;
                         }
@@ -518,7 +518,7 @@ impl VectraBlock {
                         {
                             set_bit(out_bitmap, r);
                         }
-                    } else if m == ResidualMode::SkeletonNibble16 as u8 {
+                    } else if m == ResidualMode::SkeletonNibble16 {
                         if !skel_first_ok {
                             continue;
                         }
@@ -536,7 +536,7 @@ impl VectraBlock {
                         if row_buf[..plen] == *prefix {
                             set_bit(out_bitmap, r);
                         }
-                    } else if m == ResidualMode::Radix64 as u8 {
+                    } else if m == ResidualMode::Radix64 {
                         if r64_0 == 255 || (comp[0] & 0x3F) != r64_0 {
                             continue;
                         }
@@ -575,7 +575,7 @@ impl VectraBlock {
                 if self.row_lens[r] < plen {
                     continue;
                 }
-                if self.row_mode(r) == ResidualMode::Sym as u8 {
+                if self.row_mode(r) == ResidualMode::Sym {
                     let sym0 = self.first_sym_code(self.row_payload_offsets[r] as usize);
                     match st_tbl[sym0] {
                         0 => continue,
@@ -629,15 +629,15 @@ impl VectraBlock {
                     let pe = self.row_payload_offsets[r + 1] as usize;
                     let comp = &self.payload[ps..pe];
                     let m = self.row_mode(r);
-                    let first_byte = if m == ResidualMode::Nibble16 as u8 {
+                    let first_byte = if m == ResidualMode::Nibble16 {
                         self.radix.alpha16[usize::from(comp[0] & 0x0F)]
-                    } else if m == ResidualMode::SkeletonNibble16 as u8 {
+                    } else if m == ResidualMode::SkeletonNibble16 {
                         if (self.radix.skeleton.const_mask & 1) != 0 {
                             self.radix.skeleton.template_bytes[0]
                         } else {
                             self.radix.alpha16[usize::from(comp[0] & 0x0F)]
                         }
-                    } else if m == ResidualMode::Radix64 as u8 {
+                    } else if m == ResidualMode::Radix64 {
                         self.radix.alpha64[usize::from(comp[0] & 0x3F)]
                     } else {
                         comp[0]
@@ -669,7 +669,7 @@ impl VectraBlock {
                     set_bit(out_bitmap, r);
                     continue;
                 }
-                if self.row_mode(r) == ResidualMode::Sym as u8 {
+                if self.row_mode(r) == ResidualMode::Sym {
                     let sym0 = self.first_sym_code(self.row_payload_offsets[r] as usize);
                     match st_tbl[sym0] {
                         0 => continue,
@@ -720,7 +720,7 @@ impl VectraBlock {
         }
 
         // Ablation fallback: decode-and-scan.
-        if !self.config.ablations.enable_compressed_queries {
+        if !self.ablations.enable_compressed_queries {
             let mut full = Vec::new();
             let mut offs = Vec::new();
             self.decode_all(&mut full, &mut offs);
@@ -852,8 +852,8 @@ impl VectraBlock {
                 let comp = &self.payload[ps..pe];
 
                 match mode {
-                    m if m == ResidualMode::Empty as u8 => continue,
-                    m if m == ResidualMode::Nibble16 as u8 && self.anchor_mode == AnchorMode::Direct => {
+                    ResidualMode::Empty => continue,
+                    ResidualMode::Nibble16 if self.anchor_mode == AnchorMode::Direct => {
                         if nib16_possible
                             && nibble16_compressed_contains_simd(
                                 simd, comp, rlen, needle, &self.radix.inv16, nib_pat,
@@ -863,7 +863,7 @@ impl VectraBlock {
                         }
                         continue;
                     }
-                    m if m == ResidualMode::SkeletonNibble16 as u8 && self.anchor_mode == AnchorMode::Direct => {
+                    ResidualMode::SkeletonNibble16 if self.anchor_mode == AnchorMode::Direct => {
                         if !skel_possible {
                             continue;
                         }
@@ -881,7 +881,7 @@ impl VectraBlock {
                             continue;
                         }
                     }
-                    m if m == ResidualMode::Radix64 as u8 && self.anchor_mode == AnchorMode::Direct => {
+                    ResidualMode::Radix64 if self.anchor_mode == AnchorMode::Direct => {
                         if !r64_possible {
                             continue;
                         }
@@ -912,13 +912,13 @@ impl VectraBlock {
                             continue;
                         }
                     }
-                    m if m == ResidualMode::Raw as u8 && self.anchor_mode == AnchorMode::Direct => {
+                    ResidualMode::Raw if self.anchor_mode == AnchorMode::Direct => {
                         if slice_contains(comp, needle) {
                             set_bit(out_bitmap, r);
                         }
                         continue;
                     }
-                    m if m == ResidualMode::Sym as u8 => {
+                    ResidualMode::Sym => {
                         if !prefix_has_pat
                             && let Some(f) = &nfa
                             && let Some(matched) = self.nfa_scan_row(f, comp, init_st)

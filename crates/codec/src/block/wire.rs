@@ -3,10 +3,12 @@
 //! Every length, offset, tag, anchor ID, prefix length, and compressed symbol code is validated
 //! before allocation or decoding so malformed wire inputs always return a typed [`CodecError`].
 
+use std::collections::HashSet;
+
 use super::{AnchorMode, ResidualMode, VectraBlock, WIRE_MAGIC, fnv1a_64};
-use crate::config::{CodecConfig, CodecError};
+use crate::config::{AblationFlags, CodecError};
 use crate::mini_block::{MiniBlockIds, PACKED_GROUP};
-use crate::radix::{RadixModel, SkeletonTemplate};
+use crate::radix::{RadixModel, SkeletonTemplate, nibbles_canonical, radix64_canonical};
 use crate::sym::{SeedDictionary, SymDict};
 use crate::wire::{
     WireReader, compact_u32_lens_bytes, compact_u32_slice_bytes, read_compact_u32_lens,
@@ -94,10 +96,10 @@ impl VectraBlock {
             out.push(0);
             let (pairs, rem) = self.row_modes.as_chunks::<2>();
             for &[m0, m1] in pairs {
-                out.push((m0 & 0x0F) | ((m1 & 0x0F) << 4));
+                out.push((m0 as u8) | ((m1 as u8) << 4));
             }
             if let &[last] = rem {
-                out.push(last & 0x0F);
+                out.push(last as u8);
             }
         }
 
@@ -115,8 +117,15 @@ impl VectraBlock {
     /// Deserialize and structurally validate a [`VectraBlock`] from wire bytes produced by
     /// [`VectraBlock::to_bytes`].
     ///
-    /// Returns a typed [`CodecError`] on any truncated, corrupted, inconsistent, or trailing
-    /// input without panicking or performing unbounded allocations.
+    /// Returns a typed [`CodecError`] on any truncated, corrupted, inconsistent, trailing, or
+    /// non-canonical input (anything [`VectraBlock::to_bytes`] would not emit) without panicking.
+    /// Allocation is proportional to the input length, except that `WholeDict` per-row length and
+    /// offset tables grow with the declared row count (8 bytes per row, while a run of identical
+    /// rows costs about 1 wire byte per 64 rows).
+    ///
+    /// The returned block always uses the default (all-enabled) decode and query paths:
+    /// [`AblationFlags`](crate::AblationFlags) are encode-session research toggles and are not
+    /// stored on the wire.
     pub fn from_bytes(
         buf: &[u8],
         external_seed: Option<&SeedDictionary>,
@@ -204,10 +213,18 @@ impl VectraBlock {
             }
 
             if anchor_mode == AnchorMode::WholeDict {
+                // ID equality stands in for value equality (`row_eq`, `cmp_rows`, `filter_eq`),
+                // so every dictionary value must be unique.
                 anchor_hashes.reserve(n_anc);
+                let mut seen = HashSet::with_capacity(n_anc);
                 for i in 0..n_anc {
                     let s =
                         &anchor_data[anchor_offsets[i] as usize..anchor_offsets[i + 1] as usize];
+                    if !seen.insert(s) {
+                        return Err(CodecError::CorruptBlock {
+                            detail: "WholeDict anchor table contains duplicate values",
+                        });
+                    }
                     anchor_hashes.push(fnv1a_64(s));
                 }
             }
@@ -250,8 +267,8 @@ impl VectraBlock {
                     }
                 }
             }
-            return Ok(Self {
-                config: CodecConfig::default(),
+            return Self {
+                ablations: AblationFlags::default(),
                 anchor_mode,
                 num_rows,
                 total_raw_bytes: acc as usize,
@@ -273,7 +290,8 @@ impl VectraBlock {
                 uses_external_seed,
                 radix,
                 wire_bytes: buf.len(),
-            });
+            }
+            .into_canonical();
         }
 
         let row_lens = read_compact_u32_slice(&mut reader, num_rows)?;
@@ -338,8 +356,8 @@ impl VectraBlock {
         payload.extend_from_slice(raw_payload);
         payload.resize(plen + 32, 0);
 
-        Ok(Self {
-            config: CodecConfig::default(),
+        Self {
+            ablations: AblationFlags::default(),
             anchor_mode,
             num_rows,
             total_raw_bytes: acc as usize,
@@ -361,7 +379,20 @@ impl VectraBlock {
             uses_external_seed,
             radix,
             wire_bytes: buf.len(),
-        })
+        }
+        .into_canonical()
+    }
+
+    /// Reject blocks whose wire bytes parse but differ in size from what `to_bytes` emits (e.g.
+    /// non-minimal integer widths), so `compressed_bytes() == to_bytes().len()` always holds.
+    fn into_canonical(self) -> Result<Self, CodecError> {
+        if self.compute_wire_bytes() == self.wire_bytes {
+            Ok(self)
+        } else {
+            Err(CodecError::CorruptBlock {
+                detail: "non-canonical encoding (wire size differs from re-serialized size)",
+            })
+        }
     }
 
     pub(super) fn compute_wire_bytes(&self) -> usize {
@@ -495,7 +526,7 @@ fn read_prefix_metadata(
 fn read_residual_modes(
     reader: &mut WireReader<'_>,
     num_rows: usize,
-) -> Result<(Option<ResidualMode>, Vec<u8>), CodecError> {
+) -> Result<(Option<ResidualMode>, Vec<ResidualMode>), CodecError> {
     let mtag = reader.read_u8()?;
     if (mtag & 0x80) != 0 {
         if (mtag & 0x70) != 0 {
@@ -511,13 +542,13 @@ fn read_residual_modes(
         let raw = reader.read_bytes(mbytes)?;
         let mut modes = Vec::with_capacity(num_rows);
         for &b in raw {
-            let m0 = b & 0x0F;
-            let _ = ResidualMode::try_from(m0)?;
-            modes.push(m0);
+            modes.push(ResidualMode::try_from(b & 0x0F)?);
             if modes.len() < num_rows {
-                let m1 = b >> 4;
-                let _ = ResidualMode::try_from(m1)?;
-                modes.push(m1);
+                modes.push(ResidualMode::try_from(b >> 4)?);
+            } else if b >> 4 != 0 {
+                return Err(CodecError::CorruptBlock {
+                    detail: "non-zero padding nibble after last residual mode",
+                });
             }
         }
         Ok((None, modes))
@@ -535,7 +566,7 @@ fn derive_deterministic_payload_offsets(
     row_lens: &[u32],
     row_prefix_len: &[u16],
     uniform_mode: Option<ResidualMode>,
-    row_modes: &[u8],
+    row_modes: &[ResidualMode],
     radix: &RadixModel,
 ) -> Result<Vec<u32>, CodecError> {
     let mut offs = Vec::with_capacity(num_rows + 1);
@@ -543,7 +574,7 @@ fn derive_deterministic_payload_offsets(
     let mut pacc = 0u32;
     let skel_plen = usize::from(radix.skeleton.var_len).div_ceil(2) as u32;
     for r in 0..num_rows {
-        let m = uniform_mode.map_or_else(|| row_modes[r], |um| um as u8);
+        let m = uniform_mode.unwrap_or_else(|| row_modes[r]);
         let plen = if anchor_mode == AnchorMode::Direct {
             0
         } else {
@@ -551,27 +582,21 @@ fn derive_deterministic_payload_offsets(
         };
         let rlen = row_lens[r] - plen;
         let pl = match m {
-            0 => 0,
-            1 => {
+            ResidualMode::Empty => 0,
+            ResidualMode::Sym => {
                 return Err(CodecError::CorruptBlock {
                     detail: "Sym residual mode present with empty symbol dictionary",
                 });
             }
-            2 => rlen.div_ceil(2),
-            3 => skel_plen,
-            4 => {
+            ResidualMode::Nibble16 => rlen.div_ceil(2),
+            ResidualMode::SkeletonNibble16 => skel_plen,
+            ResidualMode::Radix64 => {
                 let bits = u64::from(rlen) * 6;
                 u32::try_from(bits.div_ceil(8)).map_err(|_| CodecError::CorruptBlock {
                     detail: "Radix64 payload length overflow",
                 })?
             }
-            5 => rlen,
-            other => {
-                return Err(CodecError::InvalidTag {
-                    field: "ResidualMode",
-                    tag: other,
-                });
-            }
+            ResidualMode::Raw => rlen,
         };
         pacc = pacc.checked_add(pl).ok_or(CodecError::CorruptBlock {
             detail: "residual payload offset overflow",
@@ -588,15 +613,17 @@ fn validate_row_payloads(
     row_lens: &[u32],
     row_prefix_len: &[u16],
     uniform_mode: Option<ResidualMode>,
-    row_modes: &[u8],
+    row_modes: &[ResidualMode],
     row_payload_offsets: &[u32],
     raw_payload: &[u8],
     sym_dict: &SymDict,
     radix: &RadixModel,
 ) -> Result<(), CodecError> {
     let skel_plen = usize::from(radix.skeleton.var_len).div_ceil(2);
+    let digits16 = radix.alpha16_digits();
+    let digits64 = radix.alpha64_digits();
     for r in 0..num_rows {
-        let mode = uniform_mode.map_or_else(|| row_modes[r], |um| um as u8);
+        let mode = uniform_mode.unwrap_or_else(|| row_modes[r]);
         let plen = if anchor_mode == AnchorMode::Direct {
             0
         } else {
@@ -607,25 +634,31 @@ fn validate_row_payloads(
         let pe = row_payload_offsets[r + 1] as usize;
         let comp_len = pe - ps;
 
+        let comp = &raw_payload[ps..pe];
         match mode {
-            0 => {
+            ResidualMode::Empty => {
                 if rlen != 0 || comp_len != 0 {
                     return Err(CodecError::CorruptBlock {
                         detail: "Empty residual mode has non-zero row or payload length",
                     });
                 }
             }
-            1 => {
-                sym_dict.validate_payload(&raw_payload[ps..pe], rlen)?;
+            ResidualMode::Sym => {
+                sym_dict.validate_payload(comp, rlen)?;
             }
-            2 => {
+            ResidualMode::Nibble16 => {
                 if !radix.has_alpha16 || comp_len != rlen.div_ceil(2) {
                     return Err(CodecError::CorruptBlock {
                         detail: "invalid Nibble16 residual metadata or payload length",
                     });
                 }
+                if !nibbles_canonical(comp, rlen, digits16) {
+                    return Err(CodecError::CorruptBlock {
+                        detail: "Nibble16 payload has out-of-alphabet digit or non-zero padding",
+                    });
+                }
             }
-            3 => {
+            ResidualMode::SkeletonNibble16 => {
                 if !radix.has_alpha16
                     || !radix.skeleton.active
                     || rlen != usize::from(radix.skeleton.total_len)
@@ -635,27 +668,31 @@ fn validate_row_payloads(
                         detail: "invalid SkeletonNibble16 residual metadata or length",
                     });
                 }
+                if !nibbles_canonical(comp, usize::from(radix.skeleton.var_len), digits16) {
+                    return Err(CodecError::CorruptBlock {
+                        detail: "SkeletonNibble16 payload has out-of-alphabet digit or non-zero padding",
+                    });
+                }
             }
-            4 => {
+            ResidualMode::Radix64 => {
                 let expected = (rlen as u64 * 6).div_ceil(8) as usize;
                 if !radix.has_alpha64 || comp_len != expected {
                     return Err(CodecError::CorruptBlock {
                         detail: "invalid Radix64 residual metadata or payload length",
                     });
                 }
+                if !radix64_canonical(comp, rlen, digits64) {
+                    return Err(CodecError::CorruptBlock {
+                        detail: "Radix64 payload has out-of-alphabet digit or non-zero padding",
+                    });
+                }
             }
-            5 => {
+            ResidualMode::Raw => {
                 if comp_len != rlen {
                     return Err(CodecError::CorruptBlock {
                         detail: "Raw residual payload length does not match residual length",
                     });
                 }
-            }
-            other => {
-                return Err(CodecError::InvalidTag {
-                    field: "ResidualMode",
-                    tag: other,
-                });
             }
         }
     }

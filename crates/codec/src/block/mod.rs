@@ -11,14 +11,15 @@ mod encode;
 mod query;
 mod wire;
 
-use crate::config::{CodecConfig, CodecError};
+use crate::config::{AblationFlags, CodecConfig, CodecError};
 use crate::mini_block::MiniBlockIds;
 use crate::radix::RadixModel;
 use crate::sym::{SeedDictionary, SymDict, SymWidth};
 
 pub(super) const WIRE_MAGIC: [u8; 4] = *b"VCT1";
 
-/// Per-row residual representation tag (encoded in 3 bits on the wire).
+/// Per-row residual representation tag (one 4-bit nibble per row on the wire, or a single byte
+/// when every row shares the same mode).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResidualMode {
@@ -110,6 +111,10 @@ impl VectraCodec {
     }
 
     /// Encode a block of string rows using this codec's configuration.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any row, or the block as a whole, exceeds `u32::MAX` bytes.
     #[must_use]
     pub fn encode(&self, rows: &[&[u8]]) -> VectraBlock {
         VectraBlock::encode_internal(rows, &self.config, None)
@@ -117,6 +122,10 @@ impl VectraCodec {
 
     /// Encode a block using a pretrained column-level [`SeedDictionary`] from
     /// [`WarehouseProfiler`](crate::WarehouseProfiler).
+    ///
+    /// # Panics
+    ///
+    /// Panics if any row, or the block as a whole, exceeds `u32::MAX` bytes.
     #[must_use]
     pub fn encode_with_seed(&self, rows: &[&[u8]], seed: &SeedDictionary) -> VectraBlock {
         VectraBlock::encode_internal(rows, &self.config, Some(seed))
@@ -125,9 +134,15 @@ impl VectraCodec {
 
 /// A self-describing compressed columnar string block with strict `O(1)` random access
 /// (`<= 1` anchor hop) and exact compressed-domain query execution.
+///
+/// # Panics
+///
+/// Every method taking a `row_id` (or `id_a` / `id_b`) panics if it is `>= self.num_rows()`.
 #[derive(Debug, Clone)]
 pub struct VectraBlock {
-    pub(super) config: CodecConfig,
+    /// Decode/query-time research toggles (`enable_ilp4`, `enable_compressed_queries`). Not
+    /// serialized: blocks from [`VectraBlock::from_bytes`] always use the defaults.
+    pub(super) ablations: AblationFlags,
     pub(super) anchor_mode: AnchorMode,
     pub(super) num_rows: usize,
     pub(super) total_raw_bytes: usize,
@@ -151,8 +166,8 @@ pub struct VectraBlock {
     pub(super) row_out_offsets: Vec<u32>,
     /// Homogeneous residual mode (`Some(mode)` iff every row shares the same residual mode).
     pub(super) uniform_mode: Option<ResidualMode>,
-    /// Per-row residual mode (`ResidualMode as u8`); empty when `uniform_mode.is_some()`.
-    pub(super) row_modes: Vec<u8>,
+    /// Per-row residual mode; empty when `uniform_mode.is_some()`.
+    pub(super) row_modes: Vec<ResidualMode>,
     /// Residual payload offsets (`num_rows + 1`).
     pub(super) row_payload_offsets: Vec<u32>,
     /// Residual encoded payload bytes (padded `+32B` for SIMD loads).
@@ -232,13 +247,6 @@ impl VectraBlock {
         self.uses_external_seed
     }
 
-    /// Codec configuration associated with this block.
-    #[inline]
-    #[must_use]
-    pub const fn config(&self) -> CodecConfig {
-        self.config
-    }
-
     /// Maximum uncompressed row byte length in this block (useful for sizing scratch buffers).
     #[inline]
     #[must_use]
@@ -254,14 +262,14 @@ impl VectraBlock {
             None => self
                 .row_modes
                 .iter()
-                .all(|&m| m == ResidualMode::Sym as u8 || m == ResidualMode::Empty as u8),
+                .all(|&m| matches!(m, ResidualMode::Sym | ResidualMode::Empty)),
         }
     }
 
     #[inline(always)]
-    pub(super) fn row_mode(&self, row_id: usize) -> u8 {
+    pub(super) fn row_mode(&self, row_id: usize) -> ResidualMode {
         if let Some(um) = self.uniform_mode {
-            um as u8
+            um
         } else {
             self.row_modes[row_id]
         }

@@ -40,16 +40,22 @@ pub(crate) fn verify_block_roundtrip_and_queries(
     assert_eq!(out, out2, "wire-deserialized decode_all mismatch");
     assert_eq!(offs, offs2, "wire-deserialized offsets mismatch");
 
+    // The in-memory block keeps its encode-time ablations; the deserialized one uses defaults.
+    verify_reads_and_queries(blk, rows);
+    verify_reads_and_queries(&decoded_blk, rows);
+}
+
+fn verify_reads_and_queries(blk: &VectraBlock, rows: &[&[u8]]) {
     // 3. O(1) decode_row & byte_len on sampled/all rows.
     let step = (rows.len() / 200).max(1);
     let mut row_buf = Vec::new();
     for i in (0..rows.len()).step_by(step) {
         assert_eq!(
-            decoded_blk.byte_len(i),
+            blk.byte_len(i),
             rows[i].len(),
             "byte_len mismatch at row {i}"
         );
-        decoded_blk.decode_row(i, &mut row_buf);
+        blk.decode_row(i, &mut row_buf);
         assert_eq!(
             row_buf.as_slice(),
             rows[i],
@@ -75,6 +81,11 @@ pub(crate) fn verify_block_roundtrip_and_queries(
     for &idx in &[0, rows.len() / 3, rows.len() / 2, rows.len() - 1] {
         let r = rows[idx];
         needles.push(r.to_vec());
+        if r.len() >= 3 {
+            // 2-byte needles at even and odd offsets (odd ones straddle packed nibble pairs).
+            needles.push(r[..2].to_vec());
+            needles.push(r[1..3].to_vec());
+        }
         if r.len() >= 4 {
             needles.push(r[..4].to_vec());
             needles.push(r[r.len() - 4..].to_vec());
@@ -91,7 +102,7 @@ pub(crate) fn verify_block_roundtrip_and_queries(
 
     let mut bm = Vec::new();
     for needle in &needles {
-        decoded_blk.filter_eq(needle, &mut bm);
+        blk.filter_eq(needle, &mut bm);
         for (i, &r) in rows.iter().enumerate() {
             let got = ((bm[i >> 6] >> (i & 63)) & 1) != 0;
             let want = r == needle.as_slice();
@@ -103,21 +114,21 @@ pub(crate) fn verify_block_roundtrip_and_queries(
             );
         }
 
-        decoded_blk.filter_starts_with(needle, &mut bm);
+        blk.filter_starts_with(needle, &mut bm);
         for (i, &r) in rows.iter().enumerate() {
             let got = ((bm[i >> 6] >> (i & 63)) & 1) != 0;
             let want = r.starts_with(needle);
             assert_eq!(got, want, "filter_starts_with mismatch at row {i}");
         }
 
-        decoded_blk.filter_lt(needle, &mut bm);
+        blk.filter_lt(needle, &mut bm);
         for (i, &r) in rows.iter().enumerate() {
             let got = ((bm[i >> 6] >> (i & 63)) & 1) != 0;
             let want = r < needle.as_slice();
             assert_eq!(got, want, "filter_lt mismatch at row {i}");
         }
 
-        decoded_blk.filter_contains(needle, &mut bm);
+        blk.filter_contains(needle, &mut bm);
         for (i, &r) in rows.iter().enumerate() {
             let got = ((bm[i >> 6] >> (i & 63)) & 1) != 0;
             let want = if needle.is_empty() {
@@ -138,32 +149,20 @@ pub(crate) fn verify_block_roundtrip_and_queries(
     // 5. Pairwise row_eq, hash_row, cmp_rows, gt, contains.
     for i in (0..rows.len()).step_by((rows.len() / 40).max(1)) {
         let j = (i * 7 + 3) % rows.len();
+        assert_eq!(blk.row_eq(i, j), rows[i] == rows[j], "row_eq({i}, {j})");
         assert_eq!(
-            decoded_blk.row_eq(i, j),
-            rows[i] == rows[j],
-            "row_eq({i}, {j})"
-        );
-        assert_eq!(
-            decoded_blk.cmp_rows(i, j),
+            blk.cmp_rows(i, j),
             rows[i].cmp(rows[j]),
             "cmp_rows({i}, {j})"
         );
+        assert_eq!(blk.gt(i, rows[j]), rows[i] > rows[j], "gt({i}, rows[{j}])");
         assert_eq!(
-            decoded_blk.gt(i, rows[j]),
-            rows[i] > rows[j],
-            "gt({i}, rows[{j}])"
-        );
-        assert_eq!(
-            decoded_blk.contains(i, rows[j]),
+            blk.contains(i, rows[j]),
             rows[j].is_empty() || rows[i].windows(rows[j].len()).any(|w| w == rows[j]),
             "contains({i}, rows[{j}])"
         );
         if rows[i] == rows[j] {
-            assert_eq!(
-                decoded_blk.hash_row(i),
-                decoded_blk.hash_row(j),
-                "hash_row consistency"
-            );
+            assert_eq!(blk.hash_row(i), blk.hash_row(j), "hash_row consistency");
         }
     }
 }
@@ -237,7 +236,7 @@ fn all_8_regimes_all_presets_and_queries() {
             Preset::HighRatio,
             Preset::FastestIngest,
         ] {
-            let codec = VectraCodec::with_config(CodecConfig::from_preset(preset));
+            let codec = VectraCodec::with_config(CodecConfig::from(preset));
             let blk = codec.encode(slice);
             verify_block_roundtrip_and_queries(&blk, slice, None);
         }
@@ -361,5 +360,127 @@ fn all_ablations_roundtrip_exact() {
         };
         let codec = VectraCodec::with_config(cfg);
         verify_block_roundtrip_and_queries(&codec.encode(slice), slice, None);
+    }
+}
+
+/// Regression: 2-byte `filter_contains` needles that start at an odd character offset straddle
+/// two packed nibble bytes in `Nibble16` / `SkeletonNibble16` rows and must still match.
+#[test]
+fn filter_contains_two_byte_needles_on_nibble_packed_rows() {
+    let mut state = 0x0123_4567_89AB_CDEFu64;
+    let mut next_hex = |n: usize| -> String {
+        (0..n)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                char::from(b"0123456789abcdef"[(state >> 60) as usize])
+            })
+            .collect()
+    };
+    let hex32: Vec<Vec<u8>> = (0..128).map(|_| next_hex(32).into_bytes()).collect();
+    let uuids: Vec<Vec<u8>> = (0..128)
+        .map(|_| {
+            format!(
+                "{}-{}-{}-{}-{}",
+                next_hex(8),
+                next_hex(4),
+                next_hex(4),
+                next_hex(4),
+                next_hex(12)
+            )
+            .into_bytes()
+        })
+        .collect();
+
+    for storage in [hex32, uuids] {
+        let rows: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
+        let blk = VectraCodec::default().encode(&rows);
+        let mut bm = Vec::new();
+        for a in b"0123456789abcdef" {
+            for b in b"0123456789abcdef" {
+                let needle = [*a, *b];
+                blk.filter_contains(&needle, &mut bm);
+                for (i, r) in rows.iter().enumerate() {
+                    let got = ((bm[i >> 6] >> (i & 63)) & 1) != 0;
+                    let want = r.windows(2).any(|w| w == needle);
+                    assert_eq!(
+                        got,
+                        want,
+                        "filter_contains({:?}) mismatch on row {i} ({:?})",
+                        String::from_utf8_lossy(&needle),
+                        String::from_utf8_lossy(r)
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Every sequential decode strategy is chosen by row-count thresholds (`>= 16`, `>= 32`,
+/// quarter boundaries rounded to multiples of 8, `>= 8` mini-block groups); sweep across them so
+/// each strategy and its fallback agree with `decode_row` and the source rows.
+#[test]
+fn decode_strategies_agree_across_row_count_thresholds() {
+    let cases = [
+        (Regime::LowCardEnums, AnchorMode::WholeDict),
+        (Regime::SortedUrls, AnchorMode::Stride8Prefix),
+        (Regime::UuidsHashes, AnchorMode::Direct),
+        (Regime::NaturalText, AnchorMode::Direct),
+    ];
+    let counts = (0..=72).chain([127, 128, 129, 255, 256, 511, 512, 513, 520]);
+    for (regime, expected_mode) in cases {
+        let col = generate_column(regime, 256 * 1024);
+        let rows = col.rows();
+        let mut saw_expected_mode = false;
+        for n in counts.clone() {
+            let slice = &rows[..n.min(rows.len())];
+            for enable_ilp4 in [true, false] {
+                let cfg = CodecConfig {
+                    ablations: AblationFlags {
+                        enable_ilp4,
+                        ..AblationFlags::default()
+                    },
+                    ..CodecConfig::default()
+                };
+                let blk = VectraCodec::with_config(cfg).encode(slice);
+                saw_expected_mode |= blk.anchor_mode() == expected_mode;
+                let mut out = Vec::new();
+                let mut offs = Vec::new();
+                blk.decode_all(&mut out, &mut offs);
+                let mut row_buf = Vec::new();
+                for (i, &want) in slice.iter().enumerate() {
+                    let got = &out[offs[i] as usize..offs[i + 1] as usize];
+                    assert_eq!(got, want, "{regime:?} n={n} ilp4={enable_ilp4} row {i}");
+                    blk.decode_row(i, &mut row_buf);
+                    assert_eq!(row_buf.as_slice(), want, "{regime:?} n={n} decode_row {i}");
+                }
+            }
+        }
+        assert!(
+            saw_expected_mode,
+            "{regime:?} never produced {expected_mode:?}"
+        );
+    }
+}
+
+/// `HashMap` iteration order is randomized per map, so any selection that depends on it makes
+/// the encoder emit different bytes for identical input. Encoding must be deterministic.
+#[test]
+fn encoding_is_deterministic() {
+    for regime in Regime::ALL {
+        let col = generate_column(regime, 64 * 1024);
+        let rows = col.rows();
+        let slice = &rows[..rows.len().min(1500)];
+        for preset in [Preset::BalancedDefault, Preset::HighRatio] {
+            let codec = VectraCodec::with_config(CodecConfig::from(preset));
+            let first = codec.encode(slice).to_bytes();
+            for attempt in 0..16 {
+                assert!(
+                    codec.encode(slice).to_bytes() == first,
+                    "{regime:?}/{preset:?} encode #{attempt} differs from the first"
+                );
+            }
+        }
     }
 }

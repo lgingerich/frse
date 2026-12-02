@@ -5,18 +5,12 @@ use std::cmp::Reverse;
 use std::collections::HashMap;
 
 use super::{AnchorMode, ResidualMode, VectraBlock, fnv1a_64, lcp_len};
-use crate::config::CodecConfig;
+use crate::config::{AblationFlags, CodecConfig};
 use crate::mini_block::MiniBlockIds;
 use crate::radix::{RadixModel, pack_nibble16, pack_radix64};
 use crate::sym::{SeedDictionary, SymDict, SymEncoder, coprime_stride};
 
 impl VectraBlock {
-    /// Encode a block with default zero-config settings (`VectraCodec::default()`).
-    #[must_use]
-    pub fn encode_default(rows: &[&[u8]]) -> Self {
-        Self::encode_internal(rows, &CodecConfig::default(), None)
-    }
-
     pub(super) fn encode_internal(
         rows: &[&[u8]],
         config: &CodecConfig,
@@ -24,7 +18,7 @@ impl VectraBlock {
     ) -> Self {
         let num_rows = rows.len();
         if num_rows == 0 {
-            return Self::empty_block(*config);
+            return Self::empty_block(config.ablations);
         }
 
         let mut row_lens = Vec::with_capacity(num_rows);
@@ -123,9 +117,9 @@ impl VectraBlock {
         )
     }
 
-    fn empty_block(config: CodecConfig) -> Self {
+    fn empty_block(ablations: AblationFlags) -> Self {
         let mut blk = Self {
-            config,
+            ablations,
             anchor_mode: AnchorMode::Direct,
             num_rows: 0,
             total_raw_bytes: 0,
@@ -205,7 +199,7 @@ impl VectraBlock {
         anchor_data.resize(anchor_data.len() + 64, 0);
 
         let mut blk = Self {
-            config: *config,
+            ablations: config.ablations,
             anchor_mode: AnchorMode::WholeDict,
             num_rows: rows.len(),
             total_raw_bytes,
@@ -300,7 +294,7 @@ impl VectraBlock {
         anchor_data.resize(anchor_data.len() + 64, 0);
 
         let mut blk = Self {
-            config: *config,
+            ablations: config.ablations,
             anchor_mode: AnchorMode::Stride8Prefix,
             num_rows,
             total_raw_bytes,
@@ -399,7 +393,7 @@ impl VectraBlock {
         anchor_data.resize(anchor_data.len() + 64, 0);
 
         let mut blk = Self {
-            config: *config,
+            ablations: config.ablations,
             anchor_mode: AnchorMode::MinedPrefix,
             num_rows,
             total_raw_bytes,
@@ -457,7 +451,7 @@ impl VectraBlock {
         payload.resize(payload.len() + 32, 0);
 
         let mut blk = Self {
-            config: *config,
+            ablations: config.ablations,
             anchor_mode: AnchorMode::Direct,
             num_rows: rows.len(),
             total_raw_bytes,
@@ -486,11 +480,11 @@ impl VectraBlock {
 }
 
 #[inline]
-fn uses_sym_mode(uniform_mode: Option<ResidualMode>, row_modes: &[u8]) -> bool {
+fn uses_sym_mode(uniform_mode: Option<ResidualMode>, row_modes: &[ResidualMode]) -> bool {
     match uniform_mode {
         Some(ResidualMode::Sym) => true,
         Some(_) => false,
-        None => row_modes.contains(&(ResidualMode::Sym as u8)),
+        None => row_modes.contains(&ResidualMode::Sym),
     }
 }
 
@@ -553,7 +547,7 @@ fn encode_residual_rows(
     sym_enc: &SymEncoder,
     radix: &mut RadixModel,
     effort: u8,
-) -> (Option<ResidualMode>, Vec<u8>, Vec<u32>, Vec<u8>) {
+) -> (Option<ResidualMode>, Vec<ResidualMode>, Vec<u32>, Vec<u8>) {
     let n = residuals.len();
     let has_sym = !sym_enc.is_empty();
     let total_res_bytes: usize = residuals.iter().map(|r| r.len()).sum();
@@ -640,9 +634,9 @@ fn encode_residual_rows(
         row_payload_offsets.push(payload.len() as u32);
         if res.is_empty() {
             row_modes.push(if has_sym && total_res_bytes > 0 {
-                ResidualMode::Sym as u8
+                ResidualMode::Sym
             } else {
-                ResidualMode::Empty as u8
+                ResidualMode::Empty
             });
             continue;
         }
@@ -687,19 +681,19 @@ fn encode_residual_rows(
             .min(len_sym)
             .min(res.len());
         if best == len_skel {
-            row_modes.push(ResidualMode::SkeletonNibble16 as u8);
+            row_modes.push(ResidualMode::SkeletonNibble16);
             radix.skeleton.encode(res, &radix.inv16, &mut payload);
         } else if best == len_nib16 {
-            row_modes.push(ResidualMode::Nibble16 as u8);
+            row_modes.push(ResidualMode::Nibble16);
             pack_nibble16(res, &radix.inv16, &mut payload);
         } else if best == len_sym && len_sym <= res.len() {
-            row_modes.push(ResidualMode::Sym as u8);
+            row_modes.push(ResidualMode::Sym);
             payload.extend_from_slice(&sym_tmp);
         } else if best == len_r64 && len_r64 < res.len() {
-            row_modes.push(ResidualMode::Radix64 as u8);
+            row_modes.push(ResidualMode::Radix64);
             pack_radix64(res, &radix.inv64, &mut payload);
         } else {
-            row_modes.push(ResidualMode::Raw as u8);
+            row_modes.push(ResidualMode::Raw);
             payload.extend_from_slice(res);
         }
     }
@@ -707,7 +701,7 @@ fn encode_residual_rows(
 
     let uniform = if let Some(&first) = row_modes.first() {
         if row_modes.iter().all(|&m| m == first) {
-            ResidualMode::try_from(first).ok()
+            Some(first)
         } else {
             None
         }
@@ -720,12 +714,11 @@ fn encode_residual_rows(
     let mut used_skel = false;
     let mut used_r64 = false;
     for &m in &row_modes {
-        if m == ResidualMode::Nibble16 as u8 {
-            used_nib = true;
-        } else if m == ResidualMode::SkeletonNibble16 as u8 {
-            used_skel = true;
-        } else if m == ResidualMode::Radix64 as u8 {
-            used_r64 = true;
+        match m {
+            ResidualMode::Nibble16 => used_nib = true,
+            ResidualMode::SkeletonNibble16 => used_skel = true,
+            ResidualMode::Radix64 => used_r64 = true,
+            ResidualMode::Empty | ResidualMode::Sym | ResidualMode::Raw => {}
         }
     }
     if !used_nib && !used_skel {
@@ -770,7 +763,8 @@ fn mine_frequent_prefixes(rows: &[&[u8]], max_prefixes: usize) -> Vec<Vec<u8>> {
             }
         })
         .collect();
-    cands.sort_unstable_by_key(|a| Reverse(a.0));
+    // Break score ties by prefix bytes so selection never depends on `HashMap` iteration order.
+    cands.sort_unstable_by_key(|&(score, p)| (Reverse(score), p));
 
     let mut chosen: Vec<Vec<u8>> = Vec::new();
     let mut covered_bytes = 0usize;

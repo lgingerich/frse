@@ -31,14 +31,20 @@ const fn bit_mask(bit_width: u8) -> u64 {
     }
 }
 
+/// Minimal bit width able to address `distinct` IDs (`0` when there is at most one ID).
+#[inline]
+const fn id_bit_width(distinct: usize) -> u8 {
+    if distinct <= 1 {
+        0
+    } else {
+        (usize::BITS - (distinct - 1).leading_zeros()) as u8
+    }
+}
+
 impl MiniBlockIds {
     #[must_use]
     pub(crate) fn encode(ids: &[u32], distinct: usize) -> Self {
-        let bit_width = if distinct <= 1 {
-            0u8
-        } else {
-            (u32::BITS - (distinct as u32 - 1).leading_zeros()) as u8
-        };
+        let bit_width = id_bit_width(distinct);
         let bw = usize::from(bit_width);
         let n_groups = ids.len().div_ceil(64);
         let mut group_const = Vec::with_capacity(n_groups);
@@ -241,9 +247,11 @@ impl MiniBlockIds {
         max_id: usize,
     ) -> Result<Self, CodecError> {
         let bit_width = reader.read_u8()?;
-        if bit_width > 32 {
+        // Query fast paths pick their ID representation from `bit_width` (e.g. byte-wide
+        // compares when it is 8), so it must be exactly the width the encoder derives.
+        if bit_width != id_bit_width(max_id) {
             return Err(CodecError::CorruptBlock {
-                detail: "mini-block bit_width exceeds 32",
+                detail: "mini-block bit_width does not match the anchor count",
             });
         }
         let n_groups = reader.read_u32_le()? as usize;
@@ -378,22 +386,34 @@ mod tests {
     }
 
     #[test]
-    fn rejects_invalid_bit_width_and_oob_ids() {
+    fn rejects_non_canonical_bit_width_and_oob_ids() {
+        let bad_width = |detail| Err(CodecError::CorruptBlock { detail });
+
         // bit_width = 33 must be rejected without panicking.
         let mut r = WireReader::new(&[33, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0]);
-        assert!(matches!(
-            MiniBlockIds::read_wire(&mut r, 1, 10),
-            Err(CodecError::CorruptBlock { .. })
-        ));
+        assert_eq!(
+            MiniBlockIds::read_wire(&mut r, 1, 10).map(|_| ()),
+            bad_width("mini-block bit_width does not match the anchor count")
+        );
+
+        // 8-bit IDs declared for 300 anchors would alias IDs >= 256 in byte-wide fast paths.
+        let ids: Vec<u32> = (0..64).map(|i| i % 10).collect();
+        let mut wire = Vec::new();
+        MiniBlockIds::encode(&ids, 200).write_wire(&mut wire);
+        assert_eq!(wire[0], 8);
+        let mut r = WireReader::new(&wire);
+        assert_eq!(
+            MiniBlockIds::read_wire(&mut r, 64, 300).map(|_| ()),
+            bad_width("mini-block bit_width does not match the anchor count")
+        );
 
         // Constant ID >= max_id must be rejected.
-        let mini = MiniBlockIds::encode(&[5u32; 64], 10);
         let mut wire = Vec::new();
-        mini.write_wire(&mut wire);
+        MiniBlockIds::encode(&[5u32; 64], 5).write_wire(&mut wire);
         let mut r = WireReader::new(&wire);
-        assert!(matches!(
-            MiniBlockIds::read_wire(&mut r, 64, 5),
-            Err(CodecError::CorruptBlock { .. })
-        ));
+        assert_eq!(
+            MiniBlockIds::read_wire(&mut r, 64, 5).map(|_| ()),
+            bad_width("mini-block constant ID out of anchor bounds")
+        );
     }
 }

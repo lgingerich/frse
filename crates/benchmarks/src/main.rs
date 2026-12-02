@@ -246,16 +246,13 @@ fn run_presets() {
         for (label, cfg) in [
             (
                 "Preset::FastestDecode",
-                CodecConfig::from_preset(Preset::FastestDecode),
+                CodecConfig::from(Preset::FastestDecode),
             ),
             ("Preset::BalancedDefault", CodecConfig::default()),
-            (
-                "Preset::HighRatio",
-                CodecConfig::from_preset(Preset::HighRatio),
-            ),
+            ("Preset::HighRatio", CodecConfig::from(Preset::HighRatio)),
             (
                 "Preset::FastestIngest",
-                CodecConfig::from_preset(Preset::FastestIngest),
+                CodecConfig::from(Preset::FastestIngest),
             ),
         ] {
             let c = VectraCodec::with_config(cfg);

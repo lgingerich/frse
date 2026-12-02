@@ -46,7 +46,8 @@ pub enum SymWidth {
     U8,
     /// 2-byte `u16` codes (`0..n_syms`, up to 4096), zero escapes.
     U16,
-    /// Bit-packed `k`-bit codes (`k = 12` fast 3B->2-code path, or general `1..=16`), zero escapes.
+    /// Bit-packed `k`-bit codes, zero escapes. `k = 12` takes the fast 3B->2-code path; the
+    /// trainer emits `9..=12` and the wire format accepts `1..=16`.
     BitPacked {
         /// Number of bits per symbol code.
         bit_width: u8,
@@ -103,7 +104,7 @@ impl SeedDictionary {
 
     /// Symbol code width selected for this seed dictionary.
     #[must_use]
-    pub const fn width(&self) -> SymWidth {
+    pub const fn sym_width(&self) -> SymWidth {
         self.dict.width
     }
 }

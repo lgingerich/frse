@@ -8,7 +8,7 @@
 //!   (`vqtbl4q_u8`, 1.33x ratio).
 
 use std::cmp::Reverse;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use fearless_simd::{Simd, prelude::*, u8x16, u8x32, u32x4};
 
@@ -435,6 +435,20 @@ impl RadixModel {
         }
     }
 
+    /// Number of usable `Nibble16` digits: the leading run of pairwise-distinct `alpha16` entries.
+    /// Higher digits only decode to a byte an earlier digit already encodes (zero padding), so
+    /// canonical payloads never contain them.
+    #[must_use]
+    pub(crate) fn alpha16_digits(&self) -> usize {
+        distinct_prefix_len(&self.alpha16)
+    }
+
+    /// Number of usable `Radix64` digits (see [`Self::alpha16_digits`]).
+    #[must_use]
+    pub(crate) fn alpha64_digits(&self) -> usize {
+        distinct_prefix_len(&self.alpha64)
+    }
+
     /// True if any algebraic radix representation is active.
     #[inline]
     #[must_use]
@@ -461,7 +475,8 @@ impl RadixModel {
 
         let mut set16_counts: HashMap<[u64; 4], usize> = HashMap::with_capacity(64);
         let mut global_counts = [0u64; 256];
-        let mut len_groups: HashMap<usize, Vec<&[u8]>> = HashMap::new();
+        // Ordered by length so ties in `discover_skeleton` resolve identically on every run.
+        let mut len_groups: BTreeMap<usize, Vec<&[u8]>> = BTreeMap::new();
 
         for &r in &sample {
             let mut mask = [0u64; 4];
@@ -567,7 +582,8 @@ fn mask_or(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
 fn merge_compatible_alpha16(set16_counts: HashMap<[u64; 4], usize>) -> ([u64; 4], usize) {
     let mut masks16: Vec<(usize, [u64; 4])> =
         set16_counts.into_iter().map(|(m, w)| (w, m)).collect();
-    masks16.sort_unstable_by_key(|a| Reverse(a.0));
+    // Break weight ties by mask so the merge order never depends on `HashMap` iteration order.
+    masks16.sort_unstable_by_key(|&(w, m)| (Reverse(w), m));
     let mut best_mask = [0u64; 4];
     let mut best_weight = 0usize;
     for &(w, m) in &masks16 {
@@ -581,7 +597,7 @@ fn merge_compatible_alpha16(set16_counts: HashMap<[u64; 4], usize>) -> ([u64; 4]
 }
 
 fn discover_skeleton(
-    len_groups: &HashMap<usize, Vec<&[u8]>>,
+    len_groups: &BTreeMap<usize, Vec<&[u8]>>,
     sample_len: usize,
 ) -> (SkeletonTemplate, [u64; 4], usize) {
     let min_group = (sample_len / 12).max(4);
@@ -677,6 +693,41 @@ fn discover_alpha64(
         .sum();
     let has_alpha64 = r64_bytes * 100 >= total_sample_bytes.max(1) * 10;
     (has_alpha64, alpha64, inv64)
+}
+
+fn distinct_prefix_len(alpha: &[u8]) -> usize {
+    let mut seen = [false; 256];
+    alpha
+        .iter()
+        .take_while(|&&b| !std::mem::replace(&mut seen[usize::from(b)], true))
+        .count()
+}
+
+/// True iff `comp` (exactly `n.div_ceil(2)` bytes) holds `n` 4-bit digits all `< digits`, with
+/// a zero padding nibble when `n` is odd — the exact form [`pack_nibble16`] emits.
+#[must_use]
+pub(crate) fn nibbles_canonical(comp: &[u8], n: usize, digits: usize) -> bool {
+    if n % 2 == 1 && comp.get(n / 2).is_some_and(|&b| b >> 4 != 0) {
+        return false;
+    }
+    digits >= 16 || (0..n).all(|i| usize::from((comp[i >> 1] >> ((i & 1) * 4)) & 0x0F) < digits)
+}
+
+/// True iff `comp` (exactly `(6 * n).div_ceil(8)` bytes) holds `n` 6-bit digits all `< digits`,
+/// with zero padding bits after the last digit — the exact form [`pack_radix64`] emits.
+#[must_use]
+pub(crate) fn radix64_canonical(comp: &[u8], n: usize, digits: usize) -> bool {
+    let tail_bits = (n * 6) % 8;
+    if tail_bits != 0 && comp.last().is_some_and(|&b| b >> tail_bits != 0) {
+        return false;
+    }
+    digits >= 64
+        || (0..n).all(|i| {
+            let bit = i * 6;
+            let lo = u16::from(comp[bit >> 3]);
+            let hi = u16::from(comp.get((bit >> 3) + 1).copied().unwrap_or(0));
+            usize::from(((lo | (hi << 8)) >> (bit & 7)) & 0x3F) < digits
+        })
 }
 
 /// Pack bytes into 4-bit nibbles (2:1 compression).
@@ -874,7 +925,9 @@ pub(crate) fn nibble16_compressed_contains_simd<S: Simd>(
     inv16: &[u8; 256],
     pat: NibbleNeedleSimd<S>,
 ) -> bool {
-    if needle.len() < 2 || decoded_len < needle.len() {
+    // A 2-char needle at an odd nibble offset straddles two packed bytes, so no single-byte
+    // pattern can pre-filter it; only `len >= 3` guarantees a whole packed pair at either parity.
+    if needle.len() < 3 || decoded_len < needle.len() {
         return nibble16_compressed_contains(comp, decoded_len, needle, inv16);
     }
     if comp.len() == 16 {

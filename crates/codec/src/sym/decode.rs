@@ -7,9 +7,10 @@ use super::{SymDict, SymWidth};
 use crate::config::CodecError;
 
 impl SymDict {
-    /// Validate that compressed `comp` contains only in-bounds symbol codes and decodes to
-    /// exactly `expected_len` bytes. Used by `VectraBlock::from_bytes` to guarantee panic-free
-    /// subsequent SIMD decoding and queries on untrusted wire data.
+    /// Validate that compressed `comp` contains only in-bounds symbol codes, decodes to exactly
+    /// `expected_len` bytes, and has no trailing bytes or non-zero padding bits. Used by
+    /// `VectraBlock::from_bytes` to guarantee panic-free subsequent SIMD decoding and queries on
+    /// untrusted wire data.
     pub(crate) fn validate_payload(
         &self,
         comp: &[u8],
@@ -79,6 +80,11 @@ impl SymDict {
                     decoded += usize::from(self.lens[c0]) + usize::from(self.lens[c1]);
                 }
                 if rem.len() == 2 {
+                    if rem[1] >> 4 != 0 {
+                        return Err(CodecError::CorruptBlock {
+                            detail: "non-zero padding nibble after trailing U12 symbol code",
+                        });
+                    }
                     let c0 = usize::from(rem[0]) | ((usize::from(rem[1]) & 0x0F) << 8);
                     if c0 >= self.n_syms {
                         return Err(CodecError::CorruptBlock {
@@ -114,6 +120,11 @@ impl SymDict {
                         });
                     }
                     decoded += usize::from(self.lens[idx]);
+                }
+                if bi != comp.len() || bit_buf != 0 {
+                    return Err(CodecError::CorruptBlock {
+                        detail: "trailing bytes or non-zero padding bits in BitPacked symbol payload",
+                    });
                 }
             }
         }

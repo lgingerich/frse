@@ -57,6 +57,11 @@ pub enum Preset {
 }
 
 /// Optional ablation toggles for isolating individual codec mechanisms (all `true` by default).
+///
+/// `enable_ilp4` and `enable_compressed_queries` act at decode/query time and are not
+/// serialized: they apply to blocks returned by [`VectraCodec`](crate::VectraCodec) encoding,
+/// while blocks from [`VectraBlock::from_bytes`](crate::VectraBlock::from_bytes) always use the
+/// defaults.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AblationFlags {
     /// Enable 1-hop Anchor Frame (`WholeDict`, `Stride8Prefix`, `MinedPrefix`).
@@ -103,62 +108,31 @@ pub struct CodecConfig {
 }
 
 impl Default for CodecConfig {
-    /// Fixed zero-config default — evaluated head-to-head against all baselines without tuning.
+    /// Fixed zero-config default ([`Preset::BalancedDefault`]) — evaluated head-to-head against
+    /// all baselines without tuning.
     fn default() -> Self {
-        Self {
-            decode_vs_ratio: 0.50,
-            encode_effort: 1,
-            max_dict_bytes: 49_152,
-            ablations: AblationFlags::default(),
-        }
+        Preset::BalancedDefault.into()
     }
 }
 
 impl From<Preset> for CodecConfig {
     fn from(preset: Preset) -> Self {
-        Self::from_preset(preset)
+        let (decode_vs_ratio, encode_effort, max_dict_bytes) = match preset {
+            Preset::FastestDecode => (0.0, 0, 16_384),
+            Preset::BalancedDefault => (0.50, 1, 49_152),
+            Preset::HighRatio => (1.0, 2, 131_072),
+            Preset::FastestIngest => (0.25, 0, 24_576),
+        };
+        Self {
+            decode_vs_ratio,
+            encode_effort,
+            max_dict_bytes,
+            ablations: AblationFlags::default(),
+        }
     }
 }
 
 impl CodecConfig {
-    /// Construct a `CodecConfig` from a named [`Preset`].
-    #[must_use]
-    pub const fn from_preset(preset: Preset) -> Self {
-        let ablations = AblationFlags {
-            enable_anchors: true,
-            enable_radix: true,
-            enable_ilp4: true,
-            enable_wide_phrases: true,
-            enable_compressed_queries: true,
-        };
-        match preset {
-            Preset::FastestDecode => Self {
-                decode_vs_ratio: 0.0,
-                encode_effort: 0,
-                max_dict_bytes: 16_384,
-                ablations,
-            },
-            Preset::BalancedDefault => Self {
-                decode_vs_ratio: 0.50,
-                encode_effort: 1,
-                max_dict_bytes: 49_152,
-                ablations,
-            },
-            Preset::HighRatio => Self {
-                decode_vs_ratio: 1.0,
-                encode_effort: 2,
-                max_dict_bytes: 131_072,
-                ablations,
-            },
-            Preset::FastestIngest => Self {
-                decode_vs_ratio: 0.25,
-                encode_effort: 0,
-                max_dict_bytes: 24_576,
-                ablations,
-            },
-        }
-    }
-
     /// Whether general bit-packed symbol code compression is enabled for `Sym16Wide`.
     #[must_use]
     pub fn use_bitpacked_codes(&self) -> bool {

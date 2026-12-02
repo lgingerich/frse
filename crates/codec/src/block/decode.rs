@@ -233,7 +233,7 @@ impl VectraBlock {
         // FAST PATH 2a: Direct Sym12 (`BitPacked { bit_width: 12 }`) -> 4-quarter row-interleaved SIMD.
         if self.anchor_mode == AnchorMode::Direct
             && self.all_sym_or_empty()
-            && self.config.ablations.enable_ilp4
+            && self.ablations.enable_ilp4
             && self.num_rows >= 16
             && self.sym_dict.width == (SymWidth::BitPacked { bit_width: 12 })
         {
@@ -252,7 +252,7 @@ impl VectraBlock {
         // FAST PATH 2b: Direct Sym8 / Sym16Wide -> 4-quarter continuous fixed-stride ILP.
         if self.anchor_mode == AnchorMode::Direct
             && self.all_sym_or_empty()
-            && self.config.ablations.enable_ilp4
+            && self.ablations.enable_ilp4
             && self.num_rows >= 16
             && matches!(self.sym_dict.width, SymWidth::U8 | SymWidth::U16)
         {
@@ -285,7 +285,7 @@ impl VectraBlock {
         }
 
         // FAST PATH 3: Prefix (`Stride8Prefix` / `MinedPrefix`) + `Sym` -> 4-way token-interleaved ILP.
-        if self.config.ablations.enable_ilp4
+        if self.ablations.enable_ilp4
             && self.num_rows >= 32
             && matches!(
                 self.anchor_mode,
@@ -312,7 +312,7 @@ impl VectraBlock {
         // FAST PATH 4: Direct Pure-Radix/Raw (`sym_dict.n_syms == 0`) -> 4-quarter preloaded SIMD.
         if self.anchor_mode == AnchorMode::Direct
             && self.sym_dict.n_syms == 0
-            && self.config.ablations.enable_ilp4
+            && self.ablations.enable_ilp4
             && self.num_rows >= 32
         {
             let qs = make_quarters(
@@ -328,7 +328,7 @@ impl VectraBlock {
         }
 
         // FAST PATH 5: 4-quarter disjoint-slice mixed decoder (heterogeneous blocks).
-        if self.config.ablations.enable_ilp4 && self.num_rows >= 32 {
+        if self.ablations.enable_ilp4 && self.num_rows >= 32 {
             let k1 = (self.num_rows / 4) & !7;
             let k2 = (self.num_rows / 2) & !7;
             let k3 = ((self.num_rows * 3) / 4) & !7;
@@ -432,7 +432,7 @@ impl VectraBlock {
             .max()
             .unwrap_or(0);
 
-        if self.config.ablations.enable_ilp4 && n_groups >= 8 {
+        if self.ablations.enable_ilp4 && n_groups >= 8 {
             let g1 = n_groups / 4;
             let g2 = n_groups / 2;
             let g3 = (n_groups * 3) / 4;
@@ -1075,7 +1075,7 @@ impl VectraBlock {
         let pe = self.row_payload_offsets[r + 1] as usize;
         let dst = &mut q[local..];
 
-        if mode == ResidualMode::SkeletonNibble16 as u8 {
+        if mode == ResidualMode::SkeletonNibble16 {
             if skel_regs.fast && dst.len() >= 48 && pe - ps >= 16 {
                 self.radix.skeleton.decode_32var_simd(
                     simd,
@@ -1096,7 +1096,7 @@ impl VectraBlock {
                 );
                 dst[..len].copy_from_slice(&tmp[..len]);
             }
-        } else if mode == ResidualMode::Nibble16 as u8 {
+        } else if mode == ResidualMode::Nibble16 {
             decode_nibble16_simd(
                 simd,
                 &self.payload[ps..],
@@ -1106,7 +1106,7 @@ impl VectraBlock {
                 &self.radix.alpha16,
                 dst,
             );
-        } else if mode == ResidualMode::Radix64 as u8 {
+        } else if mode == ResidualMode::Radix64 {
             decode_radix64_simd(
                 simd,
                 &self.payload[ps..],
@@ -1117,7 +1117,7 @@ impl VectraBlock {
                 &self.radix.alpha64,
                 dst,
             );
-        } else if mode == ResidualMode::Raw as u8 {
+        } else if mode == ResidualMode::Raw {
             dst[..len].copy_from_slice(&self.payload[ps..pe]);
         }
     }
@@ -1169,7 +1169,7 @@ impl VectraBlock {
         let plen = self.copy_prefix_simd(simd, r, dst);
         let rlen = total_len - plen;
         let mode = self.row_mode(r);
-        if mode == ResidualMode::Empty as u8 || rlen == 0 {
+        if mode == ResidualMode::Empty || rlen == 0 {
             return;
         }
         let ps = self.row_payload_offsets[r] as usize;
@@ -1178,10 +1178,10 @@ impl VectraBlock {
         let rdst = &mut dst[plen..];
 
         match mode {
-            m if m == ResidualMode::Raw as u8 => {
+            ResidualMode::Raw => {
                 rdst[..rlen].copy_from_slice(comp);
             }
-            m if m == ResidualMode::Nibble16 as u8 => {
+            ResidualMode::Nibble16 => {
                 decode_nibble16_simd(
                     simd,
                     &self.payload[ps..],
@@ -1192,7 +1192,7 @@ impl VectraBlock {
                     rdst,
                 );
             }
-            m if m == ResidualMode::SkeletonNibble16 as u8 => {
+            ResidualMode::SkeletonNibble16 => {
                 self.radix.skeleton.decode_simd(
                     simd,
                     comp,
@@ -1202,7 +1202,7 @@ impl VectraBlock {
                     rdst,
                 );
             }
-            m if m == ResidualMode::Radix64 as u8 => {
+            ResidualMode::Radix64 => {
                 decode_radix64_simd(
                     simd,
                     &self.payload[ps..],
@@ -1214,7 +1214,7 @@ impl VectraBlock {
                     rdst,
                 );
             }
-            _ => {
+            ResidualMode::Sym | ResidualMode::Empty => {
                 if rdst.len() >= rlen + 32 {
                     match self.sym_dict.width {
                         SymWidth::U8 => {
@@ -1307,9 +1307,16 @@ impl VectraBlock {
     }
 
     #[inline(always)]
-    fn decode_radix_ra(&self, mode: u8, ps: usize, pe: usize, rlen: usize, rdst: &mut [u8]) {
+    fn decode_radix_ra(
+        &self,
+        mode: ResidualMode,
+        ps: usize,
+        pe: usize,
+        rlen: usize,
+        rdst: &mut [u8],
+    ) {
         dispatch!(Level::new(), simd => {
-            if mode == ResidualMode::SkeletonNibble16 as u8 {
+            if mode == ResidualMode::SkeletonNibble16 {
                 let nib_lut = u8x16::from_slice(simd, &self.radix.alpha16);
                 let mask_lo = u8x16::splat(simd, 0x0F);
                 self.radix.skeleton.decode_simd(
@@ -1320,7 +1327,7 @@ impl VectraBlock {
                     &self.radix.alpha16,
                     rdst,
                 );
-            } else if mode == ResidualMode::Nibble16 as u8 {
+            } else if mode == ResidualMode::Nibble16 {
                 let nib_lut = u8x16::from_slice(simd, &self.radix.alpha16);
                 let mask_lo = u8x16::splat(simd, 0x0F);
                 decode_nibble16_simd(
@@ -1332,7 +1339,7 @@ impl VectraBlock {
                     &self.radix.alpha16,
                     rdst,
                 );
-            } else if mode == ResidualMode::Radix64 as u8 {
+            } else if mode == ResidualMode::Radix64 {
                 let r64_lo = u8x32::from_slice(simd, &self.radix.alpha64[0..32]);
                 let r64_hi = u8x32::from_slice(simd, &self.radix.alpha64[32..64]);
                 decode_radix64_simd(
@@ -1351,8 +1358,12 @@ impl VectraBlock {
 
     /// Strict `O(|row_i|)` zero-allocation random-access decode directly into pre-allocated `dst`.
     ///
-    /// Caller must ensure `dst.len() >= self.byte_len(row_id) + 64`. Returns the exact decoded
-    /// byte length.
+    /// Returns the exact decoded byte length; bytes of `dst` past it are scratch space for
+    /// fixed-width SIMD stores.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `dst.len() < self.byte_len(row_id) + 64` or `row_id >= self.num_rows()`.
     #[inline(always)]
     pub fn decode_row_into_slice(&self, row_id: usize, dst: &mut [u8]) -> usize {
         // Ultra-fast 1-hop Direct+Sym path: zero `row_lens` load, zero `row_modes` load.
@@ -1394,11 +1405,11 @@ impl VectraBlock {
         let comp = &self.payload[ps..pe];
         let rdst = &mut dst[plen..];
 
-        if mode == ResidualMode::Sym as u8 {
+        if mode == ResidualMode::Sym {
             self.sym_dict.decode_ra_slice(comp, rlen, rdst);
-        } else if mode == ResidualMode::Raw as u8 {
+        } else if mode == ResidualMode::Raw {
             rdst[..rlen].copy_from_slice(comp);
-        } else if mode != ResidualMode::Empty as u8 {
+        } else if mode != ResidualMode::Empty {
             self.decode_radix_ra(mode, ps, pe, rlen, rdst);
         }
         total_len

@@ -73,7 +73,7 @@ impl WarehouseProfiler {
 
         let (recommended_config, rationale, want_seed) = match objective {
             SlaObjective::MaxDecodeSpeed => {
-                let cfg = CodecConfig::from_preset(Preset::FastestDecode);
+                let cfg = CodecConfig::from(Preset::FastestDecode);
                 let seed = telemetry.distinct_ratio >= 0.45
                     && telemetry.hex_row_ratio < 0.70
                     && telemetry.fourgram_uniqueness < 0.85;
@@ -84,7 +84,7 @@ impl WarehouseProfiler {
                 )
             }
             SlaObjective::MaxEncodeSpeed => {
-                let cfg = CodecConfig::from_preset(Preset::FastestIngest);
+                let cfg = CodecConfig::from(Preset::FastestIngest);
                 let seed = telemetry.distinct_ratio >= 0.45 && telemetry.hex_row_ratio < 0.70;
                 (
                     cfg,
@@ -93,7 +93,7 @@ impl WarehouseProfiler {
                 )
             }
             SlaObjective::MaxCompressionRatio => {
-                let mut cfg = CodecConfig::from_preset(Preset::HighRatio);
+                let mut cfg = CodecConfig::from(Preset::HighRatio);
                 cfg.max_dict_bytes = if telemetry.fourgram_uniqueness < 0.35 {
                     131_072
                 } else {
