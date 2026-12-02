@@ -1,195 +1,12 @@
-//! Fixed-size 16B-stride `fearless_simd` & branchless random-access decoders for `SymWidth::U8`
-//! and continuous bit-packed `SymWidth::U12`, plus strict validation for untrusted wire data.
+//! Fixed-size 16B-stride `fearless_simd` and branchless random-access decoders for `SymWidth::U8`
+//! and continuous bit-packed `SymWidth::U12`.
 
 use fearless_simd::{Simd, prelude::*, u8x16};
 
+use super::errors::SymError;
 use super::{SymDict, SymWidth};
-use crate::config::CodecError;
 
 impl SymDict {
-    /// Validate that a single contiguous compressed slice `comp` contains only in-bounds symbol
-    /// codes, decodes to exactly `expected_len` bytes, and has no trailing bytes or non-zero
-    /// padding nibbles (used for compressed `AnchorTable` payloads).
-    pub(crate) fn validate_payload(
-        &self,
-        comp: &[u8],
-        expected_len: usize,
-    ) -> Result<(), CodecError> {
-        if expected_len == 0 {
-            return if comp.is_empty() {
-                Ok(())
-            } else {
-                Err(CodecError::CorruptBlock {
-                    detail: "non-empty symbol payload for empty residual",
-                })
-            };
-        }
-        if self.n_syms == 0 {
-            return Err(CodecError::CorruptBlock {
-                detail: "Sym residual present with empty symbol dictionary",
-            });
-        }
-        let mut decoded = 0usize;
-        match self.width {
-            SymWidth::U8 => {
-                for &c in comp {
-                    let idx = usize::from(c);
-                    if idx >= self.n_syms {
-                        return Err(CodecError::CorruptBlock {
-                            detail: "U8 symbol code out of dictionary bounds",
-                        });
-                    }
-                    decoded += usize::from(self.lens[idx]);
-                }
-            }
-            SymWidth::U12 => {
-                if comp.len() % 3 == 1 {
-                    return Err(CodecError::CorruptBlock {
-                        detail: "invalid byte length in U12 symbol payload",
-                    });
-                }
-                let (triples, rem) = comp.as_chunks::<3>();
-                for ch in triples {
-                    let (c0, c1) = unpack_u12_pair(*ch);
-                    if c0 >= self.n_syms || c1 >= self.n_syms {
-                        return Err(CodecError::CorruptBlock {
-                            detail: "U12 symbol code out of dictionary bounds",
-                        });
-                    }
-                    decoded += usize::from(self.lens[c0]) + usize::from(self.lens[c1]);
-                }
-                if rem.len() == 2 {
-                    if rem[1] >> 4 != 0 {
-                        return Err(CodecError::CorruptBlock {
-                            detail: "non-zero padding nibble after trailing U12 symbol code",
-                        });
-                    }
-                    let c0 = usize::from(rem[0]) | ((usize::from(rem[1]) & 0x0F) << 8);
-                    if c0 >= self.n_syms {
-                        return Err(CodecError::CorruptBlock {
-                            detail: "trailing U12 symbol code out of dictionary bounds",
-                        });
-                    }
-                    decoded += usize::from(self.lens[c0]);
-                }
-            }
-        }
-        if decoded != expected_len {
-            return Err(CodecError::CorruptBlock {
-                detail: "symbol payload decoded length does not match row length",
-            });
-        }
-        Ok(())
-    }
-
-    /// Validate a continuous per-row symbol stream (`offsets` holds token offsets) against every
-    /// row's expected residual length `res_len(r)`, dictionary bounds, and canonical `U12` tail
-    /// padding. Caller has already verified `payload.len() == self.payload_byte_len(total_tokens)`.
-    pub(crate) fn validate_rows_stream(
-        &self,
-        payload: &[u8],
-        offsets: &[u32],
-        num_rows: usize,
-        res_len: impl Fn(usize) -> usize,
-    ) -> Result<(), CodecError> {
-        let total_tokens = offsets[num_rows] as usize;
-        if total_tokens > 0 && self.n_syms == 0 {
-            return Err(CodecError::CorruptBlock {
-                detail: "Sym residual present with empty symbol dictionary",
-            });
-        }
-        match self.width {
-            SymWidth::U8 => {
-                for r in 0..num_rows {
-                    let expected = res_len(r);
-                    let comp = &payload[offsets[r] as usize..offsets[r + 1] as usize];
-                    if expected == 0 {
-                        if !comp.is_empty() {
-                            return Err(CodecError::CorruptBlock {
-                                detail: "non-empty symbol payload for empty residual",
-                            });
-                        }
-                        continue;
-                    }
-                    let mut decoded = 0usize;
-                    for &c in comp {
-                        let idx = usize::from(c);
-                        if idx >= self.n_syms {
-                            return Err(CodecError::CorruptBlock {
-                                detail: "U8 symbol code out of dictionary bounds",
-                            });
-                        }
-                        decoded += usize::from(self.lens[idx]);
-                    }
-                    if decoded != expected {
-                        return Err(CodecError::CorruptBlock {
-                            detail: "symbol payload decoded length does not match row length",
-                        });
-                    }
-                }
-            }
-            SymWidth::U12 => {
-                if (total_tokens & 1) == 1 && (payload[payload.len() - 1] >> 4) != 0 {
-                    return Err(CodecError::CorruptBlock {
-                        detail: "non-zero padding nibble after trailing U12 symbol code",
-                    });
-                }
-                for r in 0..num_rows {
-                    let expected = res_len(r);
-                    let mut t = offsets[r] as usize;
-                    let te = offsets[r + 1] as usize;
-                    if expected == 0 {
-                        if t != te {
-                            return Err(CodecError::CorruptBlock {
-                                detail: "non-empty symbol payload for empty residual",
-                            });
-                        }
-                        continue;
-                    }
-                    let mut decoded = 0usize;
-                    if t < te && (t & 1) != 0 {
-                        let c = read_u12_token(payload, t);
-                        if c >= self.n_syms {
-                            return Err(CodecError::CorruptBlock {
-                                detail: "U12 symbol code out of dictionary bounds",
-                            });
-                        }
-                        decoded += usize::from(self.lens[c]);
-                        t += 1;
-                    }
-                    let mut b = (t * 3) >> 1;
-                    while t + 2 <= te {
-                        let (c0, c1) =
-                            unpack_u12_pair([payload[b], payload[b + 1], payload[b + 2]]);
-                        if c0 >= self.n_syms || c1 >= self.n_syms {
-                            return Err(CodecError::CorruptBlock {
-                                detail: "U12 symbol code out of dictionary bounds",
-                            });
-                        }
-                        decoded += usize::from(self.lens[c0]) + usize::from(self.lens[c1]);
-                        b += 3;
-                        t += 2;
-                    }
-                    if t < te {
-                        let c = read_u12_token(payload, t);
-                        if c >= self.n_syms {
-                            return Err(CodecError::CorruptBlock {
-                                detail: "trailing U12 symbol code out of dictionary bounds",
-                            });
-                        }
-                        decoded += usize::from(self.lens[c]);
-                    }
-                    if decoded != expected {
-                        return Err(CodecError::CorruptBlock {
-                            detail: "symbol payload decoded length does not match row length",
-                        });
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
     /// Decode a contiguous slice `comp` into `dst[..expected_len]` with full bounds checking
     /// (used during deserialization of compressed anchor tables).
     pub(crate) fn decode_checked(
@@ -197,7 +14,7 @@ impl SymDict {
         comp: &[u8],
         expected_len: usize,
         dst: &mut [u8],
-    ) -> Result<(), CodecError> {
+    ) -> Result<(), SymError> {
         self.validate_payload(comp, expected_len)?;
         if expected_len == 0 {
             return Ok(());
@@ -728,7 +545,7 @@ impl SymDict {
 
 /// Branchless single 12-bit token read at arbitrary (even or odd) token index `tok_idx`.
 #[inline(always)]
-pub(crate) fn read_u12_token(payload: &[u8], tok_idx: usize) -> usize {
+pub(super) fn read_u12_token(payload: &[u8], tok_idx: usize) -> usize {
     let b = (tok_idx * 3) >> 1;
     let word = u16::from_le_bytes([payload[b], payload[b + 1]]);
     usize::from((word >> ((tok_idx & 1) * 4)) & 0x0FFF)
@@ -736,7 +553,7 @@ pub(crate) fn read_u12_token(payload: &[u8], tok_idx: usize) -> usize {
 
 /// Unpack a 3-byte little-endian 12-bit pair `(c0, c1)` (both guaranteed `< 4096`).
 #[inline(always)]
-pub(crate) fn unpack_u12_pair(ch: [u8; 3]) -> (usize, usize) {
+pub(super) fn unpack_u12_pair(ch: [u8; 3]) -> (usize, usize) {
     let (b0, b1, b2) = (usize::from(ch[0]), usize::from(ch[1]), usize::from(ch[2]));
     let c0 = b0 | ((b1 & 0x0F) << 8);
     let c1 = (b1 >> 4) | (b2 << 4);

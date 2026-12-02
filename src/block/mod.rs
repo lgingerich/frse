@@ -1,23 +1,27 @@
-//! Unified `FrseCodec` and `FrseBlock` implementation.
+//! Core FRSE columnar string block ([`FrseCodec`], [`FrseBlock`]) orchestrating 1-hop anchor
+//! framing, uniform residual coding, wire framing, SIMD decoding, and compressed-domain queries.
 //!
-//! Splits responsibilities into four focused submodules:
-//! - [`encode`]: Structural sampling, 1-hop anchor frame selection, radix/dictionary training,
-//!   and uniform residual encoding (with PFOR-style sparse exception patching on radix modes).
-//! - [`wire`]: Exact `FRSE` serialization (`WireSink`) and hardened, panic-free deserialization.
-//! - [`decode`]: 4-quarter ILP `fearless_simd` sequential decoding and strict `O(1)` random access.
-//! - [`query`]: Compressed-domain equality, prefix, range, hashing, and exact `CONTAINS` execution.
+//! Submodules:
+//! - [`errors`]: Typed block-level wire and structural errors ([`BlockError`](errors::BlockError)).
+//! - [`encode`]: Contiguous sampling, MDL anchor/residual selection, and per-mode block encoders.
+//! - [`wire`]: Exact `FRSE` serialization (`WireSink`) and hardened untrusted deserialization.
+//! - [`decode`]: 4-quarter ILP `fearless_simd` batch decoders and strict `O(1)` random access.
+//! - [`query`]: Scalar predicates and vectorized bitmap filters directly over compressed blocks.
 
 mod decode;
 mod encode;
+pub(crate) mod errors;
 mod query;
 mod wire;
 
 use std::sync::Arc;
 
-use crate::config::{CodecConfig, CodecError};
-use crate::mini_block::MiniBlockIds;
-use crate::radix::{Alpha16, Alpha64, RadixExceptions, SkeletonTemplate};
-use crate::sym::{SeedDictionary, SymDict, SymWidth};
+use crate::codecs::mini_block::MiniBlockIds;
+use crate::codecs::radix::{Alpha16, Alpha64, RadixExceptions, SkeletonTemplate};
+use crate::codecs::sym::{SeedDictionary, SymDict, SymWidth};
+use crate::config::CodecConfig;
+use crate::errors::CodecError;
+use crate::util::errors::WireError;
 
 pub(super) const WIRE_MAGIC: [u8; 4] = *b"FRSE";
 
@@ -39,11 +43,9 @@ pub enum ResidualMode {
     Raw = 5,
 }
 
-impl TryFrom<u8> for ResidualMode {
-    type Error = CodecError;
-
+impl ResidualMode {
     #[inline]
-    fn try_from(tag: u8) -> Result<Self, Self::Error> {
+    pub(super) fn from_tag(tag: u8) -> Result<Self, WireError> {
         match tag {
             0 => Ok(Self::Empty),
             1 => Ok(Self::SkeletonNibble16),
@@ -51,11 +53,20 @@ impl TryFrom<u8> for ResidualMode {
             3 => Ok(Self::Radix64),
             4 => Ok(Self::Sym),
             5 => Ok(Self::Raw),
-            _ => Err(CodecError::InvalidTag {
+            _ => Err(WireError::InvalidTag {
                 field: "ResidualMode",
                 tag,
             }),
         }
+    }
+}
+
+impl TryFrom<u8> for ResidualMode {
+    type Error = CodecError;
+
+    #[inline]
+    fn try_from(tag: u8) -> Result<Self, Self::Error> {
+        Self::from_tag(tag).map_err(CodecError::from)
     }
 }
 
@@ -73,21 +84,28 @@ pub enum AnchorMode {
     Direct = 3,
 }
 
-impl TryFrom<u8> for AnchorMode {
-    type Error = CodecError;
-
+impl AnchorMode {
     #[inline]
-    fn try_from(tag: u8) -> Result<Self, Self::Error> {
+    pub(super) fn from_tag(tag: u8) -> Result<Self, WireError> {
         match tag {
             0 => Ok(Self::WholeDict),
             1 => Ok(Self::Stride8Prefix),
             2 => Ok(Self::PrefixDict),
             3 => Ok(Self::Direct),
-            _ => Err(CodecError::InvalidTag {
+            _ => Err(WireError::InvalidTag {
                 field: "AnchorMode",
                 tag,
             }),
         }
+    }
+}
+
+impl TryFrom<u8> for AnchorMode {
+    type Error = CodecError;
+
+    #[inline]
+    fn try_from(tag: u8) -> Result<Self, Self::Error> {
+        Self::from_tag(tag).map_err(CodecError::from)
     }
 }
 

@@ -1,11 +1,16 @@
-//! FRSE (Framed Residual String Encoding) — unified portable-SIMD columnar string codec
-//! (`fearless_simd`).
+//! FRSE (Framed Residual String Encoding) — portable-SIMD columnar string compression
+//! (`fearless_simd`) with strict `O(1)` random access and compressed-domain query execution.
 //!
-//! Provides [`FrseCodec`], [`FrseBlock`], and [`SeedDictionary`] for compressing arbitrary
-//! byte-string columns with strict `O(1)` random access (`<= 1` anchor hop), exact `FRSE` wire
-//! roundtrip, and first-class compressed-domain queries (`byte_len`, `eq`, `row_eq`, `hash_row`,
-//! `starts_with`, `cmp_bound`, `lt`, `gt`, `cmp_rows`, `contains`, and vectorized `filter_*`
-//! bitmaps).
+//! Public API: [`FrseCodec`], [`FrseBlock`], [`SeedDictionary`], [`CodecConfig`], [`CodecError`],
+//! [`AnchorMode`], [`ResidualMode`], and [`SymWidth`].
+//!
+//! Internal architecture is organized in three strict dependency tiers:
+//! - `util`: Pure byte/bitmap primitives, `FRSE` wire I/O (`WireSink`/`WireReader`), and low-level
+//!   wire errors.
+//! - `codecs`: Self-contained compression building blocks (`mini_block`, `radix`, `sym`), each
+//!   owning its encoding, decoding, wire format, compressed-domain queries, and errors.
+//! - `block`: Top-level columnar block orchestrating 1-hop anchor framing, MDL mode selection,
+//!   block serialization, 4-quarter ILP batch decoding, random access, and query execution.
 //!
 //! # Example
 //!
@@ -27,13 +32,12 @@
 #![warn(missing_docs)]
 
 mod block;
-mod bytes;
+mod codecs;
 mod config;
-mod mini_block;
-mod radix;
-mod sym;
-mod wire;
+mod errors;
+mod util;
 
 pub use block::{AnchorMode, FrseBlock, FrseCodec, ResidualMode};
-pub use config::{CodecConfig, CodecError};
-pub use sym::{SeedDictionary, SymWidth};
+pub use codecs::sym::{SeedDictionary, SymWidth};
+pub use config::CodecConfig;
+pub use errors::CodecError;

@@ -1,7 +1,5 @@
-//! Shared byte-slice utilities (`lcp_len`, `coprime_stride`, `fnv1a_64`, substring search).
-//!
-//! Kept in a leaf module so `radix`, `sym`, and `block` share these helpers without
-//! cross-module dependency cycles.
+//! Shared byte-slice utilities (`lcp_len`, `coprime_stride`, FNV-1a hashing, byte-mask popcount,
+//! and substring search).
 
 /// Fast 8-byte word-wise longest common prefix length.
 #[inline]
@@ -66,6 +64,28 @@ pub(crate) fn fnv1a_64(bytes: &[u8]) -> u64 {
         h = h.wrapping_mul(0x0000_0100_0000_01B3);
     }
     h
+}
+
+/// Non-zero 64-bit FNV-1a hash across concatenated byte-slice parts (LSB forced to `1` for
+/// open-addressed hash tables using `0` as the empty-slot sentinel).
+#[inline(always)]
+#[must_use]
+pub(crate) fn fnv64_parts(parts: &[&[u8]]) -> u64 {
+    let mut h = 0xCBF2_9CE4_8422_2325u64;
+    for part in parts {
+        for &b in *part {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01B3);
+        }
+    }
+    h | 1
+}
+
+/// Population count of a 256-bit byte-presence bitmask.
+#[inline]
+#[must_use]
+pub(crate) fn mask_popcount(mask: [u64; 4]) -> u32 {
+    mask.iter().map(|m| m.count_ones()).sum()
 }
 
 /// First byte offset of `needle` inside `haystack`, or `None`.

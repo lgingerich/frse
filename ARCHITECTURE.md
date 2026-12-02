@@ -37,25 +37,51 @@ benches/frse (bench target) ──▶ frse (src/)
 tests/integration           ──▶ frse, plus the same bench modules via #[path]
 ```
 
-Inside `src/` (all internal modules are crate-private; `lib.rs` re-exports the curated public API):
-- `bytes.rs`: Leaf byte primitives (`coprime_stride`, `lcp_len`, `fnv1a_64`, `find_substring_pos`, `slice_contains`). Zero internal dependencies.
-- `config.rs`: Leaf numerical configuration and error types (`CodecConfig`, `CodecError`). Depends only on `thiserror`.
-- `wire.rs`: `WireSink` (`Vec<u8>` + `CountingSink`), checked `WireReader` cursor, and compact `u16`/`u32` array/offset serialization helpers (all bounds checked before allocation). Depends only on `config.rs`.
-- `mini_block.rs`: 64-row `O(1)` `MiniBlockIds` array (`GroupKind::{Constant, Packed}`) with validated canonical wire deserialization. Depends on `config.rs` and `wire.rs`.
-- `radix.rs`: Generic `Alphabet<const N: usize>` (`Alpha16`, `Alpha64`), `SkeletonTemplate`, `RadixExceptions` PFOR patch table, fused `RadixSample` discovery, pure `fearless_simd` micro-codecs (`Nibble16`, `SkeletonNibble16`, `Radix64`), preloaded SIMD register structs, and compressed-domain nibble `contains` filter. Depends on `bytes.rs`, `config.rs`, `wire.rs`, and `fearless_simd`.
-- `sym/`: Zero-escape two-tier (`U8` / `U12`) 16B-phrase engine, split cleanly into:
-  - `sym/mod.rs`: `SymWidth`, `SymDict`, `SeedDictionary` (with `to_bytes` / `from_bytes` / 64-bit `fingerprint` / `Arc` sharing), `Verdict`, `table16` fixed-stride tables, validated wire deserialization, and first-token query verdict tables.
-  - `sym/index.rs`: Shared O(1) lossless 4-way cache-line `PhraseIndex` + `Short2Map` used by both training and encoding.
-  - `sym/train.rs`: 4-round conflict-aware pair-merge trainer with thread-local zero-alloc workspace and out-of-sample `U8`/`U12` wire-byte gating.
-  - `sym/encode.rs`: Single generic greedy longest-match encoder (`SymEncoder`) parameterized over `Short2Lookup`.
-  - `sym/decode.rs`: Power-of-2 padded `table16` `fearless_simd` decoders (4-quarter ILP `U8`, single-stream `U8`/`U12`, branchless RA) and bounded wire payload validation.
-  - `sym/nfa.rs`: Homomorphic compressed-symbol Shift-And `NfaFilter` for exact compressed-domain `CONTAINS` (with 64-row super-block monotonic skipping on `U8`).
-- `block/`: `FrseCodec` & `FrseBlock` orchestration, split cleanly into:
+Inside `src/`, all internal modules are crate-private (`lib.rs` re-exports the curated public API) and organized into three strict dependency tiers (`block` → `codecs` → `util`), with per-folder `errors.rs` types rolled up into the public `CodecError` in `src/errors.rs`:
+
+- **Top-level:**
+  - `lib.rs`: Crate docs, module tree, and public API re-exports (`FrseCodec`, `FrseBlock`, `SeedDictionary`, `CodecConfig`, `CodecError`, `AnchorMode`, `ResidualMode`, `SymWidth`).
+  - `config.rs`: Leaf numerical tuning knobs (`CodecConfig`). Zero internal dependencies.
+  - `errors.rs`: Public `CodecError` enum converting from every tier's local `errors.rs` (`WireError`, `MiniBlockError`, `RadixError`, `SymError`, `BlockError`).
+- **Tier 0 — `util/`** (pure utilities; zero codec or block dependencies):
+  - `util/mod.rs`: Module facade.
+  - `util/errors.rs`: Low-level wire cursor/tag errors (`WireError`).
+  - `util/bytes.rs`: Byte primitives (`lcp_len`, `coprime_stride`, `fnv1a_64`, `fnv64_parts`, `mask_popcount`, `find_substring_pos`, `slice_contains`).
+  - `util/bitmap.rs`: 64-bit output bitmap helpers (`init_bitmap`, `set_bit`, `clear_bit`, `set_all_bits`).
+  - `util/wire.rs`: `WireSink` (`Vec<u8>` + `CountingSink`), checked `WireReader` cursor, and compact `u16`/`u32` array/offset serialization helpers (all bounds checked before allocation).
+- **Tier 1 — `codecs/`** (self-contained compression building blocks; depend only on `util/` and `config.rs`):
+  - `codecs/mod.rs` & `codecs/errors.rs`: Codec tier facade and `MiniBlockError` (re-exporting `RadixError`, `SymError`).
+  - `codecs/mini_block.rs`: 64-row `O(1)` `MiniBlockIds` array (`GroupKind::{Constant, Packed}`) with validated canonical wire deserialization.
+  - `codecs/radix/`: Fixed-width alphabet/template micro-codecs (`SkeletonNibble16`, `Nibble16`, `Radix64`):
+    - `codecs/radix/mod.rs`: `Alphabet<const N: usize>` (`Alpha16`, `Alpha64`), `SkeletonTemplate`, `RadixExceptions` PFOR patch table, and wire serialization/validation.
+    - `codecs/radix/errors.rs`: `RadixError`.
+    - `codecs/radix/encode.rs`: Fused `RadixSample` discovery, `encode_with_pfor_exceptions`, and bit-packing encoders.
+    - `codecs/radix/decode.rs`: Preloaded `fearless_simd` LUT register structs and SIMD decoders (`decode_nibble16_simd`, `SkeletonTemplate::decode_{fast_,}simd`, `decode_radix64_simd`).
+    - `codecs/radix/query.rs`: Compressed-domain SIMD nibble `CONTAINS` (`NibbleNeedleSimd`, `nibble16_compressed_contains_simd`).
+  - `codecs/sym/`: Zero-escape dual-width (`U8` / `U12`) 16B-phrase engine:
+    - `codecs/sym/mod.rs`: `SymWidth`, `SymDict`, `SeedDictionary`, and fixed-size padded `table16`/`lens_pad` tables.
+    - `codecs/sym/errors.rs`: `SymError`.
+    - `codecs/sym/index.rs`: Shared `O(1)` lossless 4-way cache-line `PhraseIndex` + `Short2Map` used by both training and encoding.
+    - `codecs/sym/train.rs`: 4-round conflict-aware pair-merge trainer with thread-local zero-alloc workspace and out-of-sample `U8`/`U12` wire-byte gating.
+    - `codecs/sym/encode.rs`: Single generic greedy longest-match encoder (`SymEncoder`) parameterized over `Short2Lookup`.
+    - `codecs/sym/decode.rs`: Fixed-size 16B-stride `fearless_simd` decoders (4-quarter ILP `U8`/`U12`, single-stream, branchless RA).
+    - `codecs/sym/wire.rs`: `SymDict` / `SeedDictionary` serialization, deserialization, and bounded stream validation.
+    - `codecs/sym/query.rs`: First-token `Verdict` tables, early-exit token predicates (`eq`/`starts_with`/`cmp`), and homomorphic Shift-And `NfaFilter` for exact compressed-domain `CONTAINS`.
+- **Tier 2 — `block/`** (core `FrseCodec` & `FrseBlock` orchestration):
   - `block/mod.rs`: `AnchorMode`, `ResidualMode`, `FrseCodec`, `FrseBlock`, `AnchorTable`, unified `PrefixFrame`, typed `ResidualData`, and `BlockData::{WholeDict, Framed}`.
-  - `block/encode.rs`: Contiguous block sampling, sample-based MDL 1-hop anchor frame selection (`WholeDict`, `Stride8Prefix`, `PrefixDict`, `Direct`) with exact pre-filters and holdout split-sample validation, exact 4-byte-prefiltered LCP-interval prefix mining, and MDL-gated uniform residual coding with PFOR exception budgeting.
+  - `block/errors.rs`: `BlockError`.
+  - `block/encode/`:
+    - `block/encode/mod.rs`: Top-level `FrseBlock::encode_internal` and per-mode encoders (`WholeDict`, `Stride8Prefix`, `PrefixDict`, `Direct`, and residual encoders).
+    - `block/encode/select.rs`: Contiguous block sampling, Chao2 cardinality estimation, holdout split-sample MDL mode selection, and exact 4-byte-prefiltered LCP-interval prefix mining.
   - `block/wire.rs`: Single-source-of-truth `FRSE` serialization (`WireSink` + `HeaderFlags`) and hardened, panic-free untrusted deserialization (`O(wire_bytes)` memory even on huge `WholeDict` constant runs).
-  - `block/decode.rs`: Unified 4-quarter ILP `fearless_simd` sequential decoders (`run_4quarter_rows`, `decode_sym_rows_4quarter`, `WholeDict` 4-quarter, L1-batched `PrefixFrame + Sym` 4-quarter) with post-SIMD sparse exception patching and strict `O(1)` random access (`decode_row_into_slice`, `decode_row`).
-  - `block/query.rs`: Compressed-domain scalar operations (`byte_len`, `eq`, `row_eq`, `hash_row`, `starts_with`, `cmp_bound`, `lt`, `gt`, `cmp_rows`, `contains`) and vectorized bitmap filters (`filter_eq`, `filter_starts_with`, `filter_lt`, `filter_contains`).
+  - `block/decode/`:
+    - `block/decode/mod.rs`: `FrseBlock::{decode_all, decode_row_into_slice, decode_row}` and shared quarter-split/padded-copy helpers.
+    - `block/decode/whole_dict.rs`: 4-quarter SIMD `WholeDict` decoder writing bytes and `row_offsets` in one pass.
+    - `block/decode/framed.rs`: 4-quarter ILP `fearless_simd` decoders for `Direct` and `PrefixFrame` blocks (hoisted `PrefixCursor`, L1-batched two-pass `Prefix + Sym`, post-SIMD PFOR exception patching).
+  - `block/query/`:
+    - `block/query/mod.rs`: Shared stack-buffered row fallback (`with_decoded_row`).
+    - `block/query/scalar.rs`: Scalar predicates (`byte_len`, `eq`, `row_eq`, `hash_row`, `starts_with`, `cmp_bound`, `lt`, `gt`, `cmp_rows`, `contains`).
+    - `block/query/filter.rs`: Vectorized 64-bit bitmap filters (`filter_eq`, `filter_starts_with`, `filter_lt`, `filter_contains`).
 
 ## Core Invariants
 

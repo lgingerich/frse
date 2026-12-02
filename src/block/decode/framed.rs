@@ -1,46 +1,24 @@
-//! Sequential 4-quarter ILP `fearless_simd` decoding and strict `O(1)` (`<= 1` hop) random access.
+//! Framed (`Direct` / `Stride8Prefix` / `PrefixDict`) 4-quarter ILP `fearless_simd` decoders
+//! including specialized [`PrefixCursor`] writers and L1-batched two-pass `Prefix + Sym`.
 
 use std::cell::RefCell;
 use std::ops::Range;
 
-use fearless_simd::{Level, Simd, dispatch, prelude::*, u8x16, u8x32};
+use fearless_simd::{Level, Simd, dispatch, prelude::*, u8x32};
 
-use super::{AnchorTable, BlockData, FrseBlock, PrefixFrame, PrefixIndex, ResidualData};
-use crate::mini_block::{GroupKind, MiniBlockIds};
-use crate::radix::{
-    NibbleSimdRegs, Radix64SimdRegs, RadixExceptions, SkeletonSimdRegs, decode_nibble16_simd,
-    decode_radix64_simd,
+use super::super::{AnchorTable, PrefixFrame, PrefixIndex, ResidualData};
+use super::split_quarters;
+use crate::codecs::radix::{
+    Alpha16, Alpha64, NibbleSimdRegs, Radix64SimdRegs, RadixExceptions, SkeletonSimdRegs,
+    SkeletonTemplate, decode_nibble16_simd, decode_radix64_simd,
 };
-use crate::sym::{SymDict, SymWidth};
+use crate::codecs::sym::{SymDict, SymWidth};
 
 /// One disjoint output quarter used by 4-quarter ILP decoders.
 struct Quarter<'a> {
     range: Range<usize>,
     base: usize,
     buf: &'a mut [u8],
-}
-
-/// One disjoint group quarter used by the 4-quarter `WholeDict` decoder.
-struct WholeQuarter<'a> {
-    groups: Range<usize>,
-    base: usize,
-    buf: &'a mut [u8],
-    r_dst: &'a mut [u32],
-    pos: usize,
-    ri: usize,
-}
-
-#[inline(always)]
-fn split_quarters<T>(
-    slice: &mut [T],
-    o1: usize,
-    o2: usize,
-    o3: usize,
-) -> (&mut [T], &mut [T], &mut [T], &mut [T]) {
-    let (left, right) = slice.split_at_mut(o2);
-    let (q0, q1) = left.split_at_mut(o1);
-    let (q2, q3) = right.split_at_mut(o3 - o2);
-    (q0, q1, q2, q3)
 }
 
 #[inline(always)]
@@ -471,588 +449,9 @@ macro_rules! dispatch_prefix_cursor {
     };
 }
 
-impl FrseBlock {
-    // ============================================================================================
-    // SEQUENTIAL DECODE (4-QUARTER ILP + PURE `fearless_simd` FAST PATHS)
-    // ============================================================================================
-
-    /// Decode the entire block sequentially into reusable `out` and `row_offsets`.
-    pub fn decode_all(&self, out: &mut Vec<u8>, row_offsets: &mut Vec<u32>) {
-        if self.num_rows == 0 {
-            out.clear();
-            row_offsets.clear();
-            row_offsets.push(0);
-            return;
-        }
-        let needed = self.total_raw_bytes + 64;
-        if out.len() < needed {
-            out.resize(needed, 0);
-        }
-
-        match &self.data {
-            BlockData::WholeDict {
-                anchors,
-                ids,
-                group_out_offsets,
-            } => {
-                row_offsets.resize(self.num_rows + 1, 0);
-                row_offsets[self.num_rows] = self.total_raw_bytes as u32;
-                dispatch!(Level::new(), simd => {
-                    decode_whole_dict_simd(
-                        simd,
-                        anchors,
-                        ids,
-                        group_out_offsets,
-                        self.num_rows,
-                        out,
-                        &mut row_offsets[..self.num_rows],
-                    );
-                });
-            }
-            BlockData::Framed {
-                prefix,
-                row_lens,
-                row_out_offsets,
-                residuals,
-            } => {
-                row_offsets.clear();
-                row_offsets.extend_from_slice(row_out_offsets);
-                dispatch!(Level::new(), simd => {
-                    decode_framed_simd(
-                        simd,
-                        prefix.as_ref(),
-                        row_lens,
-                        row_out_offsets,
-                        residuals,
-                        self.num_rows,
-                        self.total_raw_bytes,
-                        out,
-                    );
-                });
-            }
-        }
-        out.truncate(self.total_raw_bytes);
-    }
-
-    // ============================================================================================
-    // STRICT O(1) RANDOM ACCESS (`<= 1 HOP`)
-    // ============================================================================================
-
-    /// Strict `O(|row_i|)` zero-allocation random-access decode directly into pre-allocated `dst`.
-    ///
-    /// Returns the exact decoded byte length; bytes of `dst` past it are scratch space for
-    /// fixed-width SIMD stores.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `dst.len() < self.byte_len(row_id) + 64` or `row_id >= self.num_rows()`.
-    #[inline(always)]
-    pub fn decode_row_into_slice(&self, row_id: usize, dst: &mut [u8]) -> usize {
-        match &self.data {
-            BlockData::WholeDict { anchors, ids, .. } => {
-                let id = ids.get(row_id) as usize;
-                let s = anchors.offsets[id] as usize;
-                let len = anchors.offsets[id + 1] as usize - s;
-                copy_padded_slice(&anchors.data[s..], len, dst);
-                len
-            }
-            BlockData::Framed {
-                prefix: None,
-                residuals:
-                    ResidualData::Sym {
-                        dict,
-                        offsets,
-                        payload,
-                    },
-                ..
-            } => {
-                // Ultra-fast 1-hop Direct+Sym path: zero `row_lens` load.
-                let ts = offsets[row_id] as usize;
-                let te = offsets[row_id + 1] as usize;
-                dict.decode_ra_tokens(payload, ts, te, dst)
-            }
-            BlockData::Framed {
-                prefix,
-                row_lens,
-                residuals,
-                ..
-            } => {
-                let total_len = row_lens[row_id] as usize;
-                if total_len == 0 {
-                    return 0;
-                }
-                let plen = prefix
-                    .as_ref()
-                    .map_or(0, |p| copy_prefix_fast(p, row_id, dst));
-                let rlen = total_len - plen;
-                if rlen == 0 {
-                    return total_len;
-                }
-                let rdst = &mut dst[plen..];
-                match residuals {
-                    ResidualData::Empty => {}
-                    ResidualData::Sym {
-                        dict,
-                        offsets,
-                        payload,
-                    } => {
-                        let ts = offsets[row_id] as usize;
-                        let te = offsets[row_id + 1] as usize;
-                        dict.decode_ra_tokens(payload, ts, te, rdst);
-                    }
-                    ResidualData::Raw { offsets, payload } => {
-                        let ps = offsets[row_id] as usize;
-                        let pe = offsets[row_id + 1] as usize;
-                        rdst[..rlen].copy_from_slice(&payload[ps..pe]);
-                    }
-                    ResidualData::Nibble16 {
-                        alpha,
-                        offsets,
-                        payload,
-                        exceptions,
-                    } => {
-                        let (ps, pe) = (offsets[row_id] as usize, offsets[row_id + 1] as usize);
-                        if ps == pe
-                            && let Some(raw) = exceptions.as_deref().and_then(|e| e.get(row_id))
-                        {
-                            rdst[..raw.len()].copy_from_slice(raw);
-                        } else {
-                            dispatch!(Level::new(), simd => {
-                                let regs = NibbleSimdRegs::load(simd, alpha);
-                                decode_nibble16_simd(simd, &payload[ps..], rlen, regs, alpha, rdst);
-                            });
-                        }
-                    }
-                    ResidualData::SkeletonNibble16 {
-                        alpha,
-                        skeleton,
-                        offsets,
-                        payload,
-                        exceptions,
-                    } => {
-                        let (ps, pe) = (offsets[row_id] as usize, offsets[row_id + 1] as usize);
-                        if ps == pe
-                            && let Some(raw) = exceptions.as_deref().and_then(|e| e.get(row_id))
-                        {
-                            rdst[..raw.len()].copy_from_slice(raw);
-                        } else {
-                            dispatch!(Level::new(), simd => {
-                                let regs = NibbleSimdRegs::load(simd, alpha);
-                                skeleton.decode_simd(simd, &payload[ps..pe], regs, alpha, rdst);
-                            });
-                        }
-                    }
-                    ResidualData::Radix64 {
-                        alpha,
-                        offsets,
-                        payload,
-                        exceptions,
-                    } => {
-                        let (ps, pe) = (offsets[row_id] as usize, offsets[row_id + 1] as usize);
-                        if ps == pe
-                            && let Some(raw) = exceptions.as_deref().and_then(|e| e.get(row_id))
-                        {
-                            rdst[..raw.len()].copy_from_slice(raw);
-                        } else {
-                            dispatch!(Level::new(), simd => {
-                                let regs = Radix64SimdRegs::load(simd, alpha);
-                                decode_radix64_simd(
-                                    simd,
-                                    &payload[ps..],
-                                    pe - ps,
-                                    rlen,
-                                    regs,
-                                    alpha,
-                                    rdst,
-                                );
-                            });
-                        }
-                    }
-                }
-                total_len
-            }
-        }
-    }
-
-    /// Strict `O(|row_i|)` random-access decode of a single row into a reusable `Vec<u8>`.
-    #[inline]
-    pub fn decode_row(&self, row_id: usize, out: &mut Vec<u8>) {
-        if let BlockData::WholeDict { anchors, ids, .. } = &self.data {
-            out.clear();
-            out.extend_from_slice(anchors.slice(ids.get(row_id) as usize));
-            return;
-        }
-        let total_len = self.byte_len(row_id);
-        if total_len == 0 {
-            out.clear();
-            return;
-        }
-        let needed = total_len + 64;
-        if out.len() < needed {
-            out.resize(needed, 0);
-        }
-        let len = self.decode_row_into_slice(row_id, out);
-        out.truncate(len);
-    }
-}
-
-// ================================================================================================
-// WHOLE-DICT 4-QUARTER SIMD DECODER (WRITES `out` AND `row_offsets` IN ONE PASS)
-// ================================================================================================
-
-#[inline(always)]
-fn copy_anchor_simd16<S: Simd>(
-    simd: S,
-    anchors: &AnchorTable,
-    id: usize,
-    dst: &mut [u8],
-    pos: usize,
-) -> usize {
-    let s = anchors.offsets[id] as usize;
-    let len = anchors.offsets[id + 1] as usize - s;
-    u8x16::from_slice(simd, &anchors.data[s..s + 16]).store_slice(&mut dst[pos..pos + 16]);
-    pos + len
-}
-
-#[inline(always)]
-fn copy_anchor_simd32<S: Simd>(
-    simd: S,
-    anchors: &AnchorTable,
-    id: usize,
-    dst: &mut [u8],
-    pos: usize,
-) -> usize {
-    let s = anchors.offsets[id] as usize;
-    let len = anchors.offsets[id + 1] as usize - s;
-    u8x32::from_slice(simd, &anchors.data[s..s + 32]).store_slice(&mut dst[pos..pos + 32]);
-    pos + len
-}
-
-#[inline(always)]
-fn copy_anchor_simd64<S: Simd>(
-    simd: S,
-    anchors: &AnchorTable,
-    id: usize,
-    dst: &mut [u8],
-    pos: usize,
-) -> usize {
-    let s = anchors.offsets[id] as usize;
-    let len = anchors.offsets[id + 1] as usize - s;
-    if len <= 64 {
-        u8x32::from_slice(simd, &anchors.data[s..s + 32]).store_slice(&mut dst[pos..pos + 32]);
-        if len > 32 {
-            u8x32::from_slice(simd, &anchors.data[s + 32..s + 64])
-                .store_slice(&mut dst[pos + 32..pos + 64]);
-        }
-    } else {
-        dst[pos..pos + len].copy_from_slice(&anchors.data[s..s + len]);
-    }
-    pos + len
-}
-
-#[inline(always)]
-fn copy_anchor_exact(anchors: &AnchorTable, id: usize, dst: &mut [u8], pos: usize) -> usize {
-    let slice = anchors.slice(id);
-    dst[pos..pos + slice.len()].copy_from_slice(slice);
-    pos + slice.len()
-}
-
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn decode_whole_dict_simd<S: Simd>(
-    simd: S,
-    anchors: &AnchorTable,
-    ids: &MiniBlockIds,
-    group_out_offsets: &[u32],
-    num_rows: usize,
-    out: &mut [u8],
-    row_offsets: &mut [u32],
-) {
-    let n_groups = ids.group_count();
-    let mut grp_bufs = [[0u32; 64]; 4];
-
-    if n_groups >= 8 {
-        let (g1, g2, g3) = (n_groups / 4, n_groups / 2, (n_groups * 3) / 4);
-        let (o1, o2, o3) = (
-            group_out_offsets[g1] as usize,
-            group_out_offsets[g2] as usize,
-            group_out_offsets[g3] as usize,
-        );
-        let (b0, b1, b2, b3) = split_quarters(out, o1, o2, o3);
-        let (r0, r1, r2, r3) = split_quarters(row_offsets, g1 * 64, g2 * 64, g3 * 64);
-        let mut qs = [
-            WholeQuarter {
-                groups: 0..g1,
-                base: 0,
-                buf: b0,
-                r_dst: r0,
-                pos: 0,
-                ri: 0,
-            },
-            WholeQuarter {
-                groups: g1..g2,
-                base: o1,
-                buf: b1,
-                r_dst: r1,
-                pos: 0,
-                ri: 0,
-            },
-            WholeQuarter {
-                groups: g2..g3,
-                base: o2,
-                buf: b2,
-                r_dst: r2,
-                pos: 0,
-                ri: 0,
-            },
-            WholeQuarter {
-                groups: g3..n_groups,
-                base: o3,
-                buf: b3,
-                r_dst: r3,
-                pos: 0,
-                ri: 0,
-            },
-        ];
-        let [q0, q1, q2, q3] = &mut qs;
-        let [ids0, ids1, ids2, ids3] = &mut grp_bufs;
-
-        while q0.groups.start < q0.groups.end
-            && q1.groups.start < q1.groups.end
-            && q2.groups.start < q2.groups.end
-            && q3.groups.start + 1 < q3.groups.end
-        {
-            let (cg0, cg1, cg2, cg3) = (
-                q0.groups.start,
-                q1.groups.start,
-                q2.groups.start,
-                q3.groups.start,
-            );
-            if matches!(
-                (
-                    ids.group_kind(cg0),
-                    ids.group_kind(cg1),
-                    ids.group_kind(cg2),
-                    ids.group_kind(cg3),
-                ),
-                (
-                    GroupKind::Packed,
-                    GroupKind::Packed,
-                    GroupKind::Packed,
-                    GroupKind::Packed
-                )
-            ) {
-                ids.unpack_group(cg0, 64, ids0);
-                ids.unpack_group(cg1, 64, ids1);
-                ids.unpack_group(cg2, 64, ids2);
-                ids.unpack_group(cg3, 64, ids3);
-
-                let end0 = group_out_offsets[cg0 + 1] as usize - q0.base;
-                let end1 = group_out_offsets[cg1 + 1] as usize - q1.base;
-                let end2 = group_out_offsets[cg2 + 1] as usize - q2.base;
-                let end3 = group_out_offsets[cg3 + 1] as usize - q3.base;
-
-                let (Some(rd0), Some(rd1), Some(rd2), Some(rd3)) = (
-                    q0.r_dst[q0.ri..].first_chunk_mut::<64>(),
-                    q1.r_dst[q1.ri..].first_chunk_mut::<64>(),
-                    q2.r_dst[q2.ri..].first_chunk_mut::<64>(),
-                    q3.r_dst[q3.ri..].first_chunk_mut::<64>(),
-                ) else {
-                    unreachable!("packed whole-dict group always has 64 rows");
-                };
-
-                // Hoist the per-group padding check and specialize by `anchors.max_len` so the
-                // 64-row inner loop executes with zero length or fallback branches.
-                if anchors.max_len <= 16
-                    && end0 + 16 <= q0.buf.len()
-                    && end1 + 16 <= q1.buf.len()
-                    && end2 + 16 <= q2.buf.len()
-                    && end3 + 16 <= q3.buf.len()
-                {
-                    for k in 0..64 {
-                        rd0[k] = q0.pos as u32;
-                        rd1[k] = (q1.base + q1.pos) as u32;
-                        rd2[k] = (q2.base + q2.pos) as u32;
-                        rd3[k] = (q3.base + q3.pos) as u32;
-                        q0.pos =
-                            copy_anchor_simd16(simd, anchors, ids0[k] as usize, q0.buf, q0.pos);
-                        q1.pos =
-                            copy_anchor_simd16(simd, anchors, ids1[k] as usize, q1.buf, q1.pos);
-                        q2.pos =
-                            copy_anchor_simd16(simd, anchors, ids2[k] as usize, q2.buf, q2.pos);
-                        q3.pos =
-                            copy_anchor_simd16(simd, anchors, ids3[k] as usize, q3.buf, q3.pos);
-                    }
-                } else if anchors.max_len <= 32
-                    && end0 + 32 <= q0.buf.len()
-                    && end1 + 32 <= q1.buf.len()
-                    && end2 + 32 <= q2.buf.len()
-                    && end3 + 32 <= q3.buf.len()
-                {
-                    for k in 0..64 {
-                        rd0[k] = q0.pos as u32;
-                        rd1[k] = (q1.base + q1.pos) as u32;
-                        rd2[k] = (q2.base + q2.pos) as u32;
-                        rd3[k] = (q3.base + q3.pos) as u32;
-                        q0.pos =
-                            copy_anchor_simd32(simd, anchors, ids0[k] as usize, q0.buf, q0.pos);
-                        q1.pos =
-                            copy_anchor_simd32(simd, anchors, ids1[k] as usize, q1.buf, q1.pos);
-                        q2.pos =
-                            copy_anchor_simd32(simd, anchors, ids2[k] as usize, q2.buf, q2.pos);
-                        q3.pos =
-                            copy_anchor_simd32(simd, anchors, ids3[k] as usize, q3.buf, q3.pos);
-                    }
-                } else if end0 + 64 <= q0.buf.len()
-                    && end1 + 64 <= q1.buf.len()
-                    && end2 + 64 <= q2.buf.len()
-                    && end3 + 64 <= q3.buf.len()
-                {
-                    for k in 0..64 {
-                        rd0[k] = q0.pos as u32;
-                        rd1[k] = (q1.base + q1.pos) as u32;
-                        rd2[k] = (q2.base + q2.pos) as u32;
-                        rd3[k] = (q3.base + q3.pos) as u32;
-                        q0.pos =
-                            copy_anchor_simd64(simd, anchors, ids0[k] as usize, q0.buf, q0.pos);
-                        q1.pos =
-                            copy_anchor_simd64(simd, anchors, ids1[k] as usize, q1.buf, q1.pos);
-                        q2.pos =
-                            copy_anchor_simd64(simd, anchors, ids2[k] as usize, q2.buf, q2.pos);
-                        q3.pos =
-                            copy_anchor_simd64(simd, anchors, ids3[k] as usize, q3.buf, q3.pos);
-                    }
-                } else {
-                    for k in 0..64 {
-                        rd0[k] = q0.pos as u32;
-                        rd1[k] = (q1.base + q1.pos) as u32;
-                        rd2[k] = (q2.base + q2.pos) as u32;
-                        rd3[k] = (q3.base + q3.pos) as u32;
-                        q0.pos = copy_anchor_exact(anchors, ids0[k] as usize, q0.buf, q0.pos);
-                        q1.pos = copy_anchor_exact(anchors, ids1[k] as usize, q1.buf, q1.pos);
-                        q2.pos = copy_anchor_exact(anchors, ids2[k] as usize, q2.buf, q2.pos);
-                        q3.pos = copy_anchor_exact(anchors, ids3[k] as usize, q3.buf, q3.pos);
-                    }
-                }
-                q0.ri += 64;
-                q1.ri += 64;
-                q2.ri += 64;
-                q3.ri += 64;
-            } else {
-                decode_whole_group(simd, anchors, ids, q0, cg0, 64, ids0);
-                decode_whole_group(simd, anchors, ids, q1, cg1, 64, ids1);
-                decode_whole_group(simd, anchors, ids, q2, cg2, 64, ids2);
-                decode_whole_group(simd, anchors, ids, q3, cg3, 64, ids3);
-            }
-            q0.groups.start += 1;
-            q1.groups.start += 1;
-            q2.groups.start += 1;
-            q3.groups.start += 1;
-        }
-        for (q, id_buf) in qs.iter_mut().zip(&mut grp_bufs) {
-            for g in q.groups.clone() {
-                let count = (num_rows - g * 64).min(64);
-                decode_whole_group(simd, anchors, ids, q, g, count, id_buf);
-            }
-        }
-        return;
-    }
-
-    let mut q = WholeQuarter {
-        groups: 0..n_groups,
-        base: 0,
-        buf: out,
-        r_dst: row_offsets,
-        pos: 0,
-        ri: 0,
-    };
-    for g in 0..n_groups {
-        let count = (num_rows - g * 64).min(64);
-        decode_whole_group(simd, anchors, ids, &mut q, g, count, &mut grp_bufs[0]);
-    }
-}
-
-#[inline(always)]
-fn decode_whole_group<S: Simd>(
-    simd: S,
-    anchors: &AnchorTable,
-    ids: &MiniBlockIds,
-    q: &mut WholeQuarter<'_>,
-    g: usize,
-    count: usize,
-    grp_ids: &mut [u32; 64],
-) {
-    let r_dst = &mut q.r_dst[q.ri..q.ri + count];
-    match ids.group_kind(g) {
-        GroupKind::Constant(c) => {
-            let slice = anchors.slice(c as usize);
-            let len = slice.len();
-            let mut abs = (q.base + q.pos) as u32;
-            for slot in r_dst.iter_mut() {
-                *slot = abs;
-                abs += len as u32;
-            }
-            if len > 0 && count > 0 {
-                q.buf[q.pos..q.pos + len].copy_from_slice(slice);
-                let total = len * count;
-                let mut filled = len;
-                while filled < total {
-                    let step = filled.min(total - filled);
-                    q.buf.copy_within(q.pos..q.pos + step, q.pos + filled);
-                    filled += step;
-                }
-                q.pos += total;
-            }
-        }
-        GroupKind::Packed => {
-            ids.unpack_group(g, count, grp_ids);
-            if anchors.max_len <= 16 && q.buf.len() >= 16 {
-                let lim = q.buf.len() - 16;
-                for (slot, &id) in r_dst.iter_mut().zip(grp_ids.iter()).take(count) {
-                    *slot = (q.base + q.pos) as u32;
-                    let idx = id as usize;
-                    q.pos = if q.pos <= lim {
-                        copy_anchor_simd16(simd, anchors, idx, q.buf, q.pos)
-                    } else {
-                        copy_anchor_exact(anchors, idx, q.buf, q.pos)
-                    };
-                }
-            } else if anchors.max_len <= 32 && q.buf.len() >= 32 {
-                let lim = q.buf.len() - 32;
-                for (slot, &id) in r_dst.iter_mut().zip(grp_ids.iter()).take(count) {
-                    *slot = (q.base + q.pos) as u32;
-                    let idx = id as usize;
-                    q.pos = if q.pos <= lim {
-                        copy_anchor_simd32(simd, anchors, idx, q.buf, q.pos)
-                    } else {
-                        copy_anchor_exact(anchors, idx, q.buf, q.pos)
-                    };
-                }
-            } else {
-                let lim = q.buf.len().saturating_sub(64);
-                let fast = anchors.max_len <= 64 && q.buf.len() >= 64;
-                for (slot, &id) in r_dst.iter_mut().zip(grp_ids.iter()).take(count) {
-                    *slot = (q.base + q.pos) as u32;
-                    let idx = id as usize;
-                    q.pos = if fast && q.pos <= lim {
-                        copy_anchor_simd64(simd, anchors, idx, q.buf, q.pos)
-                    } else {
-                        copy_anchor_exact(anchors, idx, q.buf, q.pos)
-                    };
-                }
-            }
-        }
-    }
-    q.ri += count;
-}
-
-// ================================================================================================
-// FRAMED (`Direct` / `Stride8Prefix` / `PrefixDict`) 4-QUARTER SIMD DECODERS
-// ================================================================================================
-
-#[allow(clippy::too_many_arguments)]
-#[inline(always)]
-fn decode_framed_simd<S: Simd>(
+pub(super) fn decode_framed_simd<S: Simd>(
     simd: S,
     prefix: Option<&PrefixFrame>,
     row_lens: &[u32],
@@ -1393,7 +792,7 @@ fn decode_framed_simd<S: Simd>(
 #[inline(never)]
 fn decode_prefix_nibble16_entry(
     prefix: &PrefixFrame,
-    alpha: &crate::radix::Alpha16,
+    alpha: &Alpha16,
     row_lens: &[u32],
     row_out_offsets: &[u32],
     offsets: &[u32],
@@ -1425,8 +824,8 @@ fn decode_prefix_nibble16_entry(
 #[inline(never)]
 fn decode_prefix_skeleton_entry(
     prefix: &PrefixFrame,
-    alpha: &crate::radix::Alpha16,
-    skeleton: &crate::radix::SkeletonTemplate,
+    alpha: &Alpha16,
+    skeleton: &SkeletonTemplate,
     row_lens: &[u32],
     row_out_offsets: &[u32],
     offsets: &[u32],
@@ -1463,7 +862,7 @@ fn decode_prefix_skeleton_entry(
 #[inline(never)]
 fn decode_prefix_radix64_entry(
     prefix: &PrefixFrame,
-    alpha: &crate::radix::Alpha64,
+    alpha: &Alpha64,
     row_lens: &[u32],
     row_out_offsets: &[u32],
     offsets: &[u32],
@@ -2072,6 +1471,7 @@ fn decode_prefix_general<S: Simd>(
     }
     patch_prefix_exceptions(residuals.exceptions(), prefix, row_out_offsets, out);
 }
+
 #[inline(always)]
 fn copy_prefix_simd<S: Simd>(simd: S, prefix: &PrefixFrame, r: usize, dst: &mut [u8]) -> usize {
     let (a_off, plen) = prefix.anchor_off_and_len(r);
@@ -2088,16 +1488,6 @@ fn copy_prefix_simd<S: Simd>(simd: S, prefix: &PrefixFrame, r: usize, dst: &mut 
     } else {
         dst[..plen].copy_from_slice(&prefix.anchors.data[a_off..a_off + plen]);
     }
-    plen
-}
-
-#[inline(always)]
-fn copy_prefix_fast(prefix: &PrefixFrame, r: usize, dst: &mut [u8]) -> usize {
-    let (a_off, plen) = prefix.anchor_off_and_len(r);
-    if plen == 0 {
-        return 0;
-    }
-    copy_padded_slice(&prefix.anchors.data[a_off..], plen, dst);
     plen
 }
 
@@ -2125,19 +1515,5 @@ fn decode_sym_tokens<S: Simd>(
             SymWidth::U8 => dict.finish_u8_safe(&payload[ts..te], dst, 0),
             SymWidth::U12 => dict.finish_u12_safe(payload, ts, te, dst, 0),
         }
-    }
-}
-
-/// Fixed-width copy helper when both `src` and `dst` have at least `+64B` tail padding.
-#[inline(always)]
-fn copy_padded_slice(src: &[u8], len: usize, dst: &mut [u8]) {
-    if len <= 16 {
-        dst[..16].copy_from_slice(&src[..16]);
-    } else if len <= 32 {
-        dst[..32].copy_from_slice(&src[..32]);
-    } else if len <= 64 {
-        dst[..64].copy_from_slice(&src[..64]);
-    } else {
-        dst[..len].copy_from_slice(&src[..len]);
     }
 }

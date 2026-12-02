@@ -7,16 +7,17 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use super::errors::BlockError;
 use super::{
     AnchorMode, AnchorTable, BlockData, FrseBlock, PrefixFrame, PrefixIndex, ResidualData,
     ResidualMode, WIRE_MAGIC,
 };
-use crate::bytes::fnv1a_64;
-use crate::config::CodecError;
-use crate::mini_block::{GroupKind, MiniBlockIds};
-use crate::radix::{Alpha16, Alpha64, RadixExceptions, SkeletonTemplate};
-use crate::sym::{SeedDictionary, SymDict};
-use crate::wire::{
+use crate::codecs::mini_block::{GroupKind, MiniBlockIds};
+use crate::codecs::radix::{Alpha16, Alpha64, RadixExceptions, SkeletonTemplate};
+use crate::codecs::sym::{SeedDictionary, SymDict};
+use crate::errors::CodecError;
+use crate::util::bytes::fnv1a_64;
+use crate::util::wire::{
     CountingSink, WireReader, WireSink, read_compact_u16_slice, read_compact_u32_lens,
     read_compact_u32_slice, write_compact_u16_slice, write_compact_u32_lens,
     write_compact_u32_slice,
@@ -49,11 +50,11 @@ impl HeaderFlags {
             | (u8::from(self.has_exceptions) << 7)
     }
 
-    fn decode(byte: u8) -> Result<Self, CodecError> {
-        let anchor_mode = AnchorMode::try_from(byte & 0x03)?;
+    fn decode(byte: u8) -> Result<Self, BlockError> {
+        let anchor_mode = AnchorMode::from_tag(byte & 0x03)?;
         let anchor_wire_compressed = ((byte >> 2) & 1) != 0;
         let uses_external_seed = ((byte >> 3) & 1) != 0;
-        let residual_mode = ResidualMode::try_from((byte >> 4) & 0x07)?;
+        let residual_mode = ResidualMode::from_tag((byte >> 4) & 0x07)?;
         let has_exceptions = (byte & 0x80) != 0;
 
         if has_exceptions
@@ -62,20 +63,20 @@ impl HeaderFlags {
                 ResidualMode::SkeletonNibble16 | ResidualMode::Nibble16 | ResidualMode::Radix64
             )
         {
-            return Err(CodecError::InvalidHeader);
+            return Err(BlockError::InvalidHeader);
         }
         if anchor_mode == AnchorMode::Direct && anchor_wire_compressed {
-            return Err(CodecError::CorruptBlock {
+            return Err(BlockError::Corrupt {
                 detail: "Direct block cannot have compressed anchor payload",
             });
         }
         if anchor_mode == AnchorMode::WholeDict && residual_mode != ResidualMode::Empty {
-            return Err(CodecError::CorruptBlock {
+            return Err(BlockError::Corrupt {
                 detail: "WholeDict block must have Empty residual mode",
             });
         }
         if uses_external_seed && !anchor_wire_compressed && residual_mode != ResidualMode::Sym {
-            return Err(CodecError::CorruptBlock {
+            return Err(BlockError::Corrupt {
                 detail: "external seed flag set on block that does not use SymDict",
             });
         }
@@ -242,8 +243,15 @@ impl FrseBlock {
         buf: &[u8],
         external_seed: Option<&SeedDictionary>,
     ) -> Result<Self, CodecError> {
+        Self::read_block_wire(buf, external_seed).map_err(CodecError::from)
+    }
+
+    fn read_block_wire(
+        buf: &[u8],
+        external_seed: Option<&SeedDictionary>,
+    ) -> Result<Self, BlockError> {
         if buf.len() < 9 || buf[0..4] != WIRE_MAGIC {
-            return Err(CodecError::InvalidHeader);
+            return Err(BlockError::InvalidHeader);
         }
         let mut reader = WireReader::new(buf);
         let _magic = reader.read_array::<4>()?;
@@ -254,10 +262,10 @@ impl FrseBlock {
         let (sym_dict, external_seed_fingerprint) = if flags.uses_external_seed {
             let expected_fp = reader.read_u64_le()?;
             let Some(seed) = external_seed else {
-                return Err(CodecError::MissingExternalSeed);
+                return Err(BlockError::MissingExternalSeed);
             };
             if seed.fingerprint() != expected_fp {
-                return Err(CodecError::SeedMismatch {
+                return Err(BlockError::SeedMismatch {
                     expected: expected_fp,
                     actual: seed.fingerprint(),
                 });
@@ -266,7 +274,7 @@ impl FrseBlock {
         } else if flags.needs_sym_dict() {
             let dict = SymDict::read_wire(&mut reader)?;
             if dict.n_syms == 0 {
-                return Err(CodecError::CorruptBlock {
+                return Err(BlockError::Corrupt {
                     detail: "SymDict required by header flags is empty",
                 });
             }
@@ -308,13 +316,13 @@ impl FrseBlock {
         // 4a. WholeDict path: O(wire_bytes) memory via `group_out_offsets` (no per-row arrays).
         if flags.anchor_mode == AnchorMode::WholeDict {
             let Some(anchors) = anchors else {
-                return Err(CodecError::CorruptBlock {
+                return Err(BlockError::Corrupt {
                     detail: "missing WholeDict anchor table",
                 });
             };
             let n_anc = anchors.count();
             if num_rows > 0 && n_anc == 0 {
-                return Err(CodecError::CorruptBlock {
+                return Err(BlockError::Corrupt {
                     detail: "WholeDict block has rows but zero anchors",
                 });
             }
@@ -331,15 +339,13 @@ impl FrseBlock {
                 match ids.group_kind(g) {
                     GroupKind::Constant(c) => {
                         let l = anchors.offsets[c as usize + 1] - anchors.offsets[c as usize];
-                        let grp_bytes =
-                            l.checked_mul(count as u32)
-                                .ok_or(CodecError::CorruptBlock {
-                                    detail: "WholeDict total uncompressed length overflow",
-                                })?;
+                        let grp_bytes = l.checked_mul(count as u32).ok_or(BlockError::Corrupt {
+                            detail: "WholeDict total uncompressed length overflow",
+                        })?;
                         total_acc =
                             total_acc
                                 .checked_add(grp_bytes)
-                                .ok_or(CodecError::CorruptBlock {
+                                .ok_or(BlockError::Corrupt {
                                     detail: "WholeDict total uncompressed length overflow",
                                 })?;
                     }
@@ -347,10 +353,9 @@ impl FrseBlock {
                         ids.unpack_group(g, count, &mut grp_buf);
                         for &id in grp_buf.iter().take(count) {
                             let l = anchors.offsets[id as usize + 1] - anchors.offsets[id as usize];
-                            total_acc =
-                                total_acc.checked_add(l).ok_or(CodecError::CorruptBlock {
-                                    detail: "WholeDict total uncompressed length overflow",
-                                })?;
+                            total_acc = total_acc.checked_add(l).ok_or(BlockError::Corrupt {
+                                detail: "WholeDict total uncompressed length overflow",
+                            })?;
                         }
                     }
                 }
@@ -378,7 +383,7 @@ impl FrseBlock {
         row_out_offsets.push(0u32);
         let mut acc = 0u32;
         for &l in &row_lens {
-            acc = acc.checked_add(l).ok_or(CodecError::CorruptBlock {
+            acc = acc.checked_add(l).ok_or(BlockError::Corrupt {
                 detail: "total uncompressed block size exceeds u32::MAX",
             })?;
             row_out_offsets.push(acc);
@@ -387,12 +392,12 @@ impl FrseBlock {
         let prefix = match flags.anchor_mode {
             AnchorMode::Stride8Prefix => {
                 let Some(anchors) = anchors else {
-                    return Err(CodecError::CorruptBlock {
+                    return Err(BlockError::Corrupt {
                         detail: "missing Stride8Prefix anchor table",
                     });
                 };
                 if anchors.count() != num_rows.div_ceil(8) {
-                    return Err(CodecError::CorruptBlock {
+                    return Err(BlockError::Corrupt {
                         detail: "Stride8Prefix anchor count does not match ceil(num_rows / 8)",
                     });
                 }
@@ -402,7 +407,7 @@ impl FrseBlock {
                     let anc_idx = r >> 3;
                     let anc_len = anchors.offsets[anc_idx + 1] - anchors.offsets[anc_idx];
                     if p > row_lens[r] || p > anc_len {
-                        return Err(CodecError::CorruptBlock {
+                        return Err(BlockError::Corrupt {
                             detail: "Stride8Prefix row prefix length exceeds row or anchor length",
                         });
                     }
@@ -414,17 +419,17 @@ impl FrseBlock {
             }
             AnchorMode::PrefixDict => {
                 let Some(anchors) = anchors else {
-                    return Err(CodecError::CorruptBlock {
+                    return Err(BlockError::Corrupt {
                         detail: "missing PrefixDict anchor table",
                     });
                 };
                 if anchors.count() == 0 || anchors.count() > 256 {
-                    return Err(CodecError::CorruptBlock {
+                    return Err(BlockError::Corrupt {
                         detail: "PrefixDict anchor count must be in 1..=256",
                     });
                 }
                 if anchors.len_of(0) != 0 {
-                    return Err(CodecError::CorruptBlock {
+                    return Err(BlockError::Corrupt {
                         detail: "PrefixDict anchor 0 must be the empty prefix",
                     });
                 }
@@ -433,12 +438,12 @@ impl FrseBlock {
                 for (r, &aid) in row_anchors.iter().enumerate() {
                     let id = usize::from(aid);
                     if id >= n_anc {
-                        return Err(CodecError::CorruptBlock {
+                        return Err(BlockError::Corrupt {
                             detail: "PrefixDict row anchor ID out of bounds",
                         });
                     }
                     if anchors.len_of(id) > row_lens[r] as usize {
-                        return Err(CodecError::CorruptBlock {
+                        return Err(BlockError::Corrupt {
                             detail: "PrefixDict row prefix length exceeds row length",
                         });
                     }
@@ -484,11 +489,11 @@ impl FrseBlock {
 
     /// Reject blocks whose wire bytes parse but differ in size from what `to_bytes` emits (e.g.
     /// non-minimal integer widths), so `compressed_bytes() == to_bytes().len()` always holds.
-    fn into_canonical(self) -> Result<Self, CodecError> {
+    fn into_canonical(self) -> Result<Self, BlockError> {
         if self.compute_wire_bytes() == self.wire_bytes {
             Ok(self)
         } else {
-            Err(CodecError::CorruptBlock {
+            Err(BlockError::Corrupt {
                 detail: "non-canonical encoding (wire size differs from re-serialized size)",
             })
         }
@@ -507,7 +512,7 @@ fn read_anchor_table(
     is_whole_dict: bool,
     wire_compressed: bool,
     sym_dict: Option<&SymDict>,
-) -> Result<AnchorTable, CodecError> {
+) -> Result<AnchorTable, BlockError> {
     let n_anc = reader.read_u32_le()? as usize;
     let offsets = read_compact_u32_lens(reader, n_anc)?;
     let wlen = reader.read_u32_le()? as usize;
@@ -516,7 +521,7 @@ fn read_anchor_table(
 
     let data = if wire_compressed {
         let Some(dict) = sym_dict else {
-            return Err(CodecError::CorruptBlock {
+            return Err(BlockError::Corrupt {
                 detail: "compressed anchor payload missing SymDict",
             });
         };
@@ -527,7 +532,7 @@ fn read_anchor_table(
         buf
     } else {
         if wlen != raw_anc_len {
-            return Err(CodecError::CorruptBlock {
+            return Err(BlockError::Corrupt {
                 detail: "uncompressed anchor payload length mismatch",
             });
         }
@@ -547,7 +552,7 @@ fn read_anchor_table(
         for i in 0..n_anc {
             let s = &data[offsets[i] as usize..offsets[i + 1] as usize];
             if !seen.insert(s) {
-                return Err(CodecError::CorruptBlock {
+                return Err(BlockError::Corrupt {
                     detail: "WholeDict anchor table contains duplicate values",
                 });
             }
@@ -599,7 +604,7 @@ fn read_residuals(
     alpha16: Option<Box<Alpha16>>,
     skeleton: Option<Box<SkeletonTemplate>>,
     alpha64: Option<Box<Alpha64>>,
-) -> Result<ResidualData, CodecError> {
+) -> Result<ResidualData, BlockError> {
     let res_len = |r: usize| -> usize {
         let plen = prefix.map_or(0, |p| p.prefix_len(r));
         row_lens[r] as usize - plen
@@ -608,7 +613,7 @@ fn read_residuals(
     if mode == ResidualMode::Empty {
         for r in 0..num_rows {
             if res_len(r) != 0 {
-                return Err(CodecError::CorruptBlock {
+                return Err(BlockError::Corrupt {
                     detail: "Empty residual mode has non-zero residual length",
                 });
             }
@@ -634,7 +639,7 @@ fn read_residuals(
                     && let Some(ei) = next_exception_idx(Some(ex), &mut ex_cursor, r)
                 {
                     if ex.len_of(ei) != res_len(r) {
-                        return Err(CodecError::CorruptBlock {
+                        return Err(BlockError::Corrupt {
                             detail: "radix exception byte length does not match row residual length",
                         });
                     }
@@ -642,7 +647,7 @@ fn read_residuals(
                     continue;
                 }
                 let pl = (res_len(r) as u32).div_ceil(2);
-                acc = acc.checked_add(pl).ok_or(CodecError::CorruptBlock {
+                acc = acc.checked_add(pl).ok_or(BlockError::Corrupt {
                     detail: "residual payload offset overflow",
                 })?;
                 offs.push(acc);
@@ -651,12 +656,12 @@ fn read_residuals(
         }
         ResidualMode::SkeletonNibble16 => {
             let Some(skel) = &skeleton else {
-                return Err(CodecError::CorruptBlock {
+                return Err(BlockError::Corrupt {
                     detail: "missing skeleton template",
                 });
             };
             if skel.var_len == 0 {
-                return Err(CodecError::CorruptBlock {
+                return Err(BlockError::Corrupt {
                     detail: "skeleton template has zero variable positions",
                 });
             }
@@ -669,7 +674,7 @@ fn read_residuals(
                     && let Some(ei) = next_exception_idx(Some(ex), &mut ex_cursor, r)
                 {
                     if ex.len_of(ei) != res_len(r) {
-                        return Err(CodecError::CorruptBlock {
+                        return Err(BlockError::Corrupt {
                             detail: "radix exception byte length does not match row residual length",
                         });
                     }
@@ -677,11 +682,11 @@ fn read_residuals(
                     continue;
                 }
                 if res_len(r) != usize::from(skel.total_len) {
-                    return Err(CodecError::CorruptBlock {
+                    return Err(BlockError::Corrupt {
                         detail: "SkeletonNibble16 residual length mismatch",
                     });
                 }
-                acc = acc.checked_add(skel_plen).ok_or(CodecError::CorruptBlock {
+                acc = acc.checked_add(skel_plen).ok_or(BlockError::Corrupt {
                     detail: "residual payload offset overflow",
                 })?;
                 offs.push(acc);
@@ -697,7 +702,7 @@ fn read_residuals(
                     && let Some(ei) = next_exception_idx(Some(ex), &mut ex_cursor, r)
                 {
                     if ex.len_of(ei) != res_len(r) {
-                        return Err(CodecError::CorruptBlock {
+                        return Err(BlockError::Corrupt {
                             detail: "radix exception byte length does not match row residual length",
                         });
                     }
@@ -705,10 +710,10 @@ fn read_residuals(
                     continue;
                 }
                 let bits = (res_len(r) as u64) * 6;
-                let pl = u32::try_from(bits.div_ceil(8)).map_err(|_| CodecError::CorruptBlock {
+                let pl = u32::try_from(bits.div_ceil(8)).map_err(|_| BlockError::Corrupt {
                     detail: "residual payload offset overflow",
                 })?;
-                acc = acc.checked_add(pl).ok_or(CodecError::CorruptBlock {
+                acc = acc.checked_add(pl).ok_or(BlockError::Corrupt {
                     detail: "residual payload offset overflow",
                 })?;
                 offs.push(acc);
@@ -722,7 +727,7 @@ fn read_residuals(
             for r in 0..num_rows {
                 acc = acc
                     .checked_add(res_len(r) as u32)
-                    .ok_or(CodecError::CorruptBlock {
+                    .ok_or(BlockError::Corrupt {
                         detail: "residual payload offset overflow",
                     })?;
                 offs.push(acc);
@@ -734,7 +739,7 @@ fn read_residuals(
 
     let expected_plen = if mode == ResidualMode::Sym {
         let Some(dict) = sym_dict else {
-            return Err(CodecError::CorruptBlock {
+            return Err(BlockError::Corrupt {
                 detail: "Sym residual mode present without symbol dictionary",
             });
         };
@@ -744,7 +749,7 @@ fn read_residuals(
     };
     let plen = reader.read_u32_le()? as usize;
     if expected_plen != plen {
-        return Err(CodecError::CorruptBlock {
+        return Err(BlockError::Corrupt {
             detail: "residual payload length does not match sum of row payload lengths",
         });
     }
@@ -755,7 +760,7 @@ fn read_residuals(
     match mode {
         ResidualMode::Sym => {
             let Some(dict) = sym_dict else {
-                return Err(CodecError::CorruptBlock {
+                return Err(BlockError::Corrupt {
                     detail: "Sym residual mode present without symbol dictionary",
                 });
             };
@@ -771,7 +776,7 @@ fn read_residuals(
         }
         ResidualMode::Nibble16 => {
             let Some(alpha) = alpha16 else {
-                return Err(CodecError::CorruptBlock {
+                return Err(BlockError::Corrupt {
                     detail: "Nibble16 residual mode missing alphabet",
                 });
             };
@@ -782,7 +787,7 @@ fn read_residuals(
                 }
                 let comp = &raw_payload[offsets[r] as usize..offsets[r + 1] as usize];
                 if !alpha.is_canonical(comp, res_len(r), digits) {
-                    return Err(CodecError::CorruptBlock {
+                    return Err(BlockError::Corrupt {
                         detail: "Nibble16 payload has out-of-alphabet digit or non-zero padding",
                     });
                 }
@@ -799,7 +804,7 @@ fn read_residuals(
         }
         ResidualMode::SkeletonNibble16 => {
             let (Some(alpha), Some(skeleton)) = (alpha16, skeleton) else {
-                return Err(CodecError::CorruptBlock {
+                return Err(BlockError::Corrupt {
                     detail: "SkeletonNibble16 residual mode missing metadata",
                 });
             };
@@ -811,7 +816,7 @@ fn read_residuals(
                 }
                 let comp = &raw_payload[offsets[r] as usize..offsets[r + 1] as usize];
                 if !alpha.is_canonical(comp, vlen, digits) {
-                    return Err(CodecError::CorruptBlock {
+                    return Err(BlockError::Corrupt {
                         detail: "SkeletonNibble16 payload has out-of-alphabet digit or non-zero padding",
                     });
                 }
@@ -829,7 +834,7 @@ fn read_residuals(
         }
         ResidualMode::Radix64 => {
             let Some(alpha) = alpha64 else {
-                return Err(CodecError::CorruptBlock {
+                return Err(BlockError::Corrupt {
                     detail: "Radix64 residual mode missing alphabet",
                 });
             };
@@ -840,7 +845,7 @@ fn read_residuals(
                 }
                 let comp = &raw_payload[offsets[r] as usize..offsets[r + 1] as usize];
                 if !alpha.is_canonical(comp, res_len(r), digits) {
-                    return Err(CodecError::CorruptBlock {
+                    return Err(BlockError::Corrupt {
                         detail: "Radix64 payload has out-of-alphabet digit or non-zero padding",
                     });
                 }

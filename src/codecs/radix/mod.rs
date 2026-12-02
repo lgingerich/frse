@@ -1,0 +1,444 @@
+//! Bounded-alphabet portable-SIMD radix codecs (`Nibble16`, `SkeletonNibble16`, `Radix64`)
+//! with optional PFOR-style sparse exception patching ([`RadixExceptions`]).
+//!
+//! Submodules:
+//! - [`errors`]: Typed wire and metadata errors ([`RadixError`]).
+//! - [`encode`]: Sample telemetry, alphabet/skeleton discovery, and PFOR-patched row encoding.
+//! - [`decode`]: Preloaded-register `fearless_simd` nibble, skeleton, and 6-bit decoders.
+//! - [`query`]: Compressed-domain `Nibble16` SIMD pre-filtering and exact substring matching.
+
+mod decode;
+mod encode;
+pub(crate) mod errors;
+mod query;
+
+pub(crate) use decode::{
+    NibbleSimdRegs, Radix64SimdRegs, SkeletonSimdRegs, decode_nibble16_simd, decode_radix64_simd,
+};
+pub(crate) use encode::{
+    Radix4Candidate, Radix64Candidate, RadixEncoded, RadixSample, discover_radix64_sample,
+    encode_with_pfor_exceptions, refine_radix64_alpha,
+};
+use errors::RadixError;
+pub(crate) use query::{NibbleNeedleSimd, nibble16_compressed_contains_simd};
+
+use crate::util::wire::{
+    CountingSink, WireReader, WireSink, read_compact_u32_lens, read_compact_u32_slice,
+    write_compact_u32_lens, write_compact_u32_slice,
+};
+
+/// Bounded `N`-byte alphabet (`16` for 4-bit nibbles, `64` for 6-bit radix) with inverse LUT
+/// (`255` = absent).
+#[derive(Debug, Clone)]
+pub(crate) struct Alphabet<const N: usize> {
+    pub(crate) alpha: [u8; N],
+    pub(crate) inv: [u8; 256],
+}
+
+pub(crate) type Alpha16 = Alphabet<16>;
+pub(crate) type Alpha64 = Alphabet<64>;
+
+impl<const N: usize> Alphabet<N> {
+    #[must_use]
+    pub(crate) fn from_alpha(alpha: [u8; N]) -> Self {
+        let mut inv = [255u8; 256];
+        for (i, &b) in alpha.iter().enumerate() {
+            if inv[usize::from(b)] == 255 {
+                inv[usize::from(b)] = i as u8;
+            }
+        }
+        Self { alpha, inv }
+    }
+
+    #[must_use]
+    pub(crate) fn from_mask(mask: [u64; 4]) -> Self {
+        let mut alpha = [0u8; N];
+        let mut inv = [255u8; 256];
+        let mut idx = 0usize;
+        for b in 0u16..256 {
+            if ((mask[usize::from(b >> 6)] >> (b & 63)) & 1) != 0 && idx < N {
+                alpha[idx] = b as u8;
+                inv[usize::from(b)] = idx as u8;
+                idx += 1;
+            }
+        }
+        Self { alpha, inv }
+    }
+
+    /// True iff every byte in `slice` belongs to this alphabet.
+    #[inline]
+    #[must_use]
+    pub(crate) fn covers(&self, slice: &[u8]) -> bool {
+        slice.iter().all(|&b| self.inv[usize::from(b)] != 255)
+    }
+
+    /// Leading run of pairwise-distinct entries in `alpha` (number of canonical digits).
+    #[must_use]
+    pub(crate) fn digits(&self) -> usize {
+        let mut seen = [false; 256];
+        self.alpha
+            .iter()
+            .take_while(|&&b| !std::mem::replace(&mut seen[usize::from(b)], true))
+            .count()
+    }
+
+    pub(crate) fn write_wire(&self, out: &mut impl WireSink) {
+        out.extend_bytes(&self.alpha);
+    }
+
+    pub(crate) fn read_wire(reader: &mut WireReader<'_>) -> Result<Self, RadixError> {
+        Ok(Self::from_alpha(reader.read_array::<N>()?))
+    }
+}
+
+impl Alpha16 {
+    /// True iff `comp` (`n.div_ceil(2)` bytes) holds `n` canonical 4-bit digits `< digits`.
+    #[must_use]
+    pub(crate) fn is_canonical(&self, comp: &[u8], n: usize, digits: usize) -> bool {
+        if n % 2 == 1 && comp.get(n / 2).is_some_and(|&b| b >> 4 != 0) {
+            return false;
+        }
+        digits >= 16 || (0..n).all(|i| usize::from((comp[i >> 1] >> ((i & 1) * 4)) & 0x0F) < digits)
+    }
+}
+
+impl Alpha64 {
+    /// True iff `comp` (`(n * 6).div_ceil(8)` bytes) holds `n` canonical 6-bit digits `< digits`
+    /// with zero trailing padding bits.
+    #[must_use]
+    pub(crate) fn is_canonical(&self, comp: &[u8], n: usize, digits: usize) -> bool {
+        let tail_bits = (n * 6) % 8;
+        if tail_bits != 0 && comp.last().is_some_and(|&b| b >> tail_bits != 0) {
+            return false;
+        }
+        digits >= 64
+            || (0..n).all(|i| {
+                let bit = i * 6;
+                let lo = u16::from(comp[bit >> 3]);
+                let hi = u16::from(comp.get((bit >> 3) + 1).copied().unwrap_or(0));
+                usize::from(((lo | (hi << 8)) >> (bit & 7)) & 0x3F) < digits
+            })
+    }
+}
+
+/// PFOR-style sparse exception table for block-uniform radix codecs (`SkeletonNibble16`,
+/// `Nibble16`, `Radix64`).
+///
+/// Only allocated and serialized when at least one row violates the block's radix alphabet or
+/// skeleton (`HeaderFlags::has_exceptions == true`); clean blocks store `None` at zero overhead.
+#[derive(Debug, Clone)]
+pub(crate) struct RadixExceptions {
+    /// Strictly ascending row IDs (`1 <= row_ids.len() <= num_rows`).
+    pub(crate) row_ids: Vec<u32>,
+    /// Prefix-sum byte offsets into `data` (`row_ids.len() + 1`).
+    pub(crate) offsets: Vec<u32>,
+    /// Concatenated raw residual bytes for each exception row.
+    pub(crate) data: Vec<u8>,
+}
+
+impl RadixExceptions {
+    #[inline]
+    #[must_use]
+    pub(crate) fn len(&self) -> usize {
+        self.row_ids.len()
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn len_of(&self, ex_idx: usize) -> usize {
+        (self.offsets[ex_idx + 1] - self.offsets[ex_idx]) as usize
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn get(&self, row_id: usize) -> Option<&[u8]> {
+        let idx = self.row_ids.binary_search(&(row_id as u32)).ok()?;
+        let s = self.offsets[idx] as usize;
+        let e = self.offsets[idx + 1] as usize;
+        Some(&self.data[s..e])
+    }
+
+    #[inline]
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (usize, &[u8])> + '_ {
+        self.row_ids.iter().enumerate().map(|(i, &r)| {
+            let s = self.offsets[i] as usize;
+            let e = self.offsets[i + 1] as usize;
+            (r as usize, &self.data[s..e])
+        })
+    }
+
+    #[must_use]
+    pub(crate) fn wire_bytes(&self) -> usize {
+        let mut sink = CountingSink::default();
+        self.write_wire(&mut sink);
+        sink.0
+    }
+
+    pub(crate) fn write_wire(&self, out: &mut impl WireSink) {
+        out.write_u32_le(self.row_ids.len() as u32);
+        write_compact_u32_slice(&self.row_ids, out);
+        write_compact_u32_lens(&self.offsets, out);
+        out.extend_bytes(&self.data);
+    }
+
+    pub(crate) fn read_wire(
+        reader: &mut WireReader<'_>,
+        num_rows: usize,
+    ) -> Result<Self, RadixError> {
+        let n = reader.read_u32_le()? as usize;
+        if n == 0 || n > num_rows {
+            return Err(RadixError::Corrupt {
+                detail: "radix exception count must be in 1..=num_rows",
+            });
+        }
+        let row_ids = read_compact_u32_slice(reader, n)?;
+        for i in 0..n {
+            if (row_ids[i] as usize) >= num_rows || (i > 0 && row_ids[i] <= row_ids[i - 1]) {
+                return Err(RadixError::Corrupt {
+                    detail: "radix exception row_ids must be strictly ascending and in bounds",
+                });
+            }
+        }
+        let offsets = read_compact_u32_lens(reader, n)?;
+        let total = offsets[n] as usize;
+        let data = reader.read_bytes(total)?.to_vec();
+        Ok(Self {
+            row_ids,
+            offsets,
+            data,
+        })
+    }
+}
+
+/// Fixed-length skeleton template: constant delimiter bytes at fixed positions plus variable
+/// payload positions packed via [`Alpha16`] (4 bits/char).
+#[derive(Debug, Clone)]
+pub(crate) struct SkeletonTemplate {
+    pub(crate) total_len: u8,
+    pub(crate) template_bytes: [u8; 64],
+    pub(crate) const_mask: u64,
+    pub(crate) var_len: u8,
+    pub(crate) var_positions: [u8; 64],
+    pub(crate) out_src_idx: [[u8; 16]; 4],
+    pub(crate) out_const_vals: [[u8; 16]; 4],
+}
+
+impl SkeletonTemplate {
+    /// Build precomputed SIMD scatter tables from `(total_len, template_bytes, const_mask)`.
+    #[must_use]
+    pub(crate) fn from_parts(total_len: u8, template_bytes: [u8; 64], const_mask: u64) -> Self {
+        let mut var_positions = [0u8; 64];
+        let mut var_len = 0usize;
+        let mut out_src_idx = [[64u8; 16]; 4];
+        let mut out_const_vals = [[0u8; 16]; 4];
+
+        for (i, &tb) in template_bytes
+            .iter()
+            .enumerate()
+            .take(usize::from(total_len))
+        {
+            let chunk = i / 16;
+            let lane = i % 16;
+            if ((const_mask >> i) & 1) != 0 {
+                out_src_idx[chunk][lane] = 64;
+                out_const_vals[chunk][lane] = tb;
+            } else {
+                out_src_idx[chunk][lane] = var_len as u8;
+                out_const_vals[chunk][lane] = 0;
+                var_positions[var_len] = i as u8;
+                var_len += 1;
+            }
+        }
+
+        Self {
+            total_len,
+            template_bytes,
+            const_mask,
+            var_len: var_len as u8,
+            var_positions,
+            out_src_idx,
+            out_const_vals,
+        }
+    }
+
+    pub(crate) fn write_wire(&self, out: &mut impl WireSink) {
+        out.push_byte(self.total_len);
+        out.write_u64_le(self.const_mask);
+        let mut m = self.const_mask;
+        while m != 0 {
+            let p = m.trailing_zeros() as usize;
+            out.push_byte(self.template_bytes[p]);
+            m &= m - 1;
+        }
+    }
+
+    pub(crate) fn read_wire(reader: &mut WireReader<'_>) -> Result<Self, RadixError> {
+        let total_len = reader.read_u8()?;
+        if total_len == 0 || total_len > 64 {
+            return Err(RadixError::Corrupt {
+                detail: "skeleton template total_len out of 1..=64 range",
+            });
+        }
+        let const_mask = reader.read_u64_le()?;
+        if total_len < 64 && (const_mask >> u32::from(total_len)) != 0 {
+            return Err(RadixError::Corrupt {
+                detail: "skeleton const_mask sets bits past total_len",
+            });
+        }
+        let mut template_bytes = [0u8; 64];
+        let mut m = const_mask;
+        while m != 0 {
+            let p = m.trailing_zeros() as usize;
+            template_bytes[p] = reader.read_u8()?;
+            m &= m - 1;
+        }
+        Ok(Self::from_parts(total_len, template_bytes, const_mask))
+    }
+
+    /// True iff `b` appears as one of this skeleton's constant delimiter bytes.
+    #[inline]
+    #[must_use]
+    pub(crate) fn has_const_byte(&self, b: u8) -> bool {
+        let mut m = self.const_mask;
+        while m != 0 {
+            let p = m.trailing_zeros() as usize;
+            if self.template_bytes[p] == b {
+                return true;
+            }
+            m &= m - 1;
+        }
+        false
+    }
+
+    /// True iff `row` matches this skeleton's exact length, constant delimiters, and variable
+    /// 4-bit alphabet `alpha`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn matches_row(&self, row: &[u8], alpha: &Alpha16) -> bool {
+        if row.len() != usize::from(self.total_len) {
+            return false;
+        }
+        let mut m = self.const_mask;
+        while m != 0 {
+            let pos = m.trailing_zeros() as usize;
+            if row[pos] != self.template_bytes[pos] {
+                return false;
+            }
+            m &= m - 1;
+        }
+        self.var_positions[..usize::from(self.var_len)]
+            .iter()
+            .all(|&vp| alpha.inv[usize::from(row[usize::from(vp)])] != 255)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use fearless_simd::{Level, dispatch};
+
+    use super::*;
+
+    #[test]
+    fn nibble16_roundtrip_all_lengths() {
+        let hex: Vec<&[u8]> = vec![
+            b"0123456789abcdef0123456789abcdef",
+            b"fedcba9876543210fedcba9876543210",
+            b"deadbeefcafebabe0123456789abcdef",
+            b"00112233445566778899aabbccddeeff",
+        ];
+        let sample = RadixSample::from_rows(&hex);
+        let Some(Radix4Candidate::Nibble16 { alpha }) = Radix4Candidate::discover(&sample, &hex)
+        else {
+            panic!("hex rows should discover uniform Nibble16");
+        };
+
+        let full =
+            b"0123456789abcdefdeadbeefcafebabe0123456789abcdef00112233445566778899aabbccddeeff";
+        for len in 1..=full.len() {
+            let src = &full[..len];
+            let mut packed = Vec::new();
+            alpha.encode(src, &mut packed);
+            assert!(alpha.is_canonical(&packed, len, alpha.digits()));
+            packed.resize(packed.len() + 32, 0);
+            let mut dst = vec![0u8; len + 64];
+            dispatch!(Level::new(), simd => {
+                let regs = NibbleSimdRegs::load(simd, &alpha);
+                decode_nibble16_simd(simd, &packed, len, regs, &alpha, &mut dst);
+            });
+            assert_eq!(&dst[..len], src, "nibble16 mismatch at len={len}");
+        }
+    }
+
+    #[test]
+    fn radix64_roundtrip_all_lengths() {
+        let b64: Vec<&[u8]> = vec![
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/",
+            b"9876543210zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA/+",
+        ];
+        let sample = RadixSample::from_rows(&b64);
+        let Some(cand) = discover_radix64_sample(&sample) else {
+            panic!("base64 rows should discover uniform Radix64");
+        };
+        let full =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/0123456789abcdef";
+        for len in 1..=full.len() {
+            let src = &full[..len];
+            let mut packed = Vec::new();
+            cand.alpha.encode(src, &mut packed);
+            let comp_len = packed.len();
+            assert!(cand.alpha.is_canonical(&packed, len, cand.alpha.digits()));
+            packed.resize(comp_len + 32, 0);
+            let mut dst = vec![0u8; len + 64];
+            dispatch!(Level::new(), simd => {
+                let regs = Radix64SimdRegs::load(simd, &cand.alpha);
+                decode_radix64_simd(simd, &packed, comp_len, len, regs, &cand.alpha, &mut dst);
+            });
+            assert_eq!(&dst[..len], src, "radix64 mismatch at len={len}");
+        }
+    }
+
+    #[test]
+    fn skeleton_wire_rejects_invalid_mask() {
+        let mut wire = vec![8u8];
+        wire.extend_from_slice(&(1u64 << 10).to_le_bytes());
+        wire.push(b'-');
+        let mut r = WireReader::new(&wire);
+        assert!(matches!(
+            SkeletonTemplate::read_wire(&mut r),
+            Err(RadixError::Corrupt { .. })
+        ));
+    }
+
+    #[test]
+    fn radix_exceptions_wire_roundtrip_and_rejects_unsorted() {
+        let ex = RadixExceptions {
+            row_ids: vec![2, 17, 40],
+            offsets: vec![0, 3, 3, 7],
+            data: b"N/Anull".to_vec(),
+        };
+        let mut wire = Vec::new();
+        ex.write_wire(&mut wire);
+        assert_eq!(wire.len(), ex.wire_bytes());
+        let mut r = WireReader::new(&wire);
+        let rt = RadixExceptions::read_wire(&mut r, 64).expect("valid exceptions");
+        r.finish().expect("no trailing bytes");
+        assert_eq!(rt.get(2), Some(&b"N/A"[..]));
+        assert_eq!(rt.get(17), Some(&b""[..]));
+        assert_eq!(rt.get(40), Some(&b"null"[..]));
+        assert_eq!(rt.get(3), None);
+
+        // Unsorted row_ids must be rejected.
+        let bad = RadixExceptions {
+            row_ids: vec![10, 5],
+            offsets: vec![0, 1, 2],
+            data: b"ab".to_vec(),
+        };
+        let mut bad_wire = Vec::new();
+        bad.write_wire(&mut bad_wire);
+        let mut br = WireReader::new(&bad_wire);
+        assert!(matches!(
+            RadixExceptions::read_wire(&mut br, 64),
+            Err(RadixError::Corrupt { .. })
+        ));
+    }
+}

@@ -11,26 +11,14 @@ use std::collections::BinaryHeap;
 use super::encode::SymEncoder;
 use super::index::{IndexScratch, PhraseIndex};
 use super::{MAX_SYMS, SymDict, SymWidth, build_padded_tables};
-use crate::bytes::coprime_stride;
 use crate::config::CodecConfig;
+use crate::util::bytes::{coprime_stride, fnv64_parts};
 
 const HT2_SIZE: usize = 32_768;
 const HT2_MASK: usize = HT2_SIZE - 1;
 
 thread_local! {
     static TRAIN_SCRATCH: RefCell<TrainScratch> = RefCell::new(TrainScratch::new());
-}
-
-#[inline(always)]
-fn fnv64_parts(parts: &[&[u8]]) -> u64 {
-    let mut h = 0xCBF2_9CE4_8422_2325u64;
-    for part in parts {
-        for &b in *part {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(0x0100_0000_01B3);
-        }
-    }
-    h | 1
 }
 
 /// Open-addressed deduplication set of byte slices stored inside `(dict_bytes, sym_slices)`.
