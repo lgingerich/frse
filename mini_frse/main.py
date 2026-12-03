@@ -9,9 +9,8 @@ Start here to run the 8-regime walkthrough + roundtrip verifier, or follow the p
     6. `mini_block.py` — 64-row `O(1)` `MiniBlockIds` (`Constant` RLE or minimal bit-packing)
     7. `common.py`     — Shared mode enums (`AnchorMode`, `ResidualMode`, `SymbolWidth`) & helpers
 
-Run directly or as a package:
-    python3 mini_frse/main.py
-    python3 -m mini_frse
+Run from `mini_frse/`:
+    uv run main.py
 """
 
 from __future__ import annotations
