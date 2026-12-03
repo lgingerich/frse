@@ -105,20 +105,20 @@ impl<'a> SliceRows<'a> {
             });
         }
         let (norm_validity, null_count) = normalize_validity(validity, num_rows)?;
-        let val_ref = norm_validity.as_deref();
+        let validity_ref = norm_validity.as_deref();
         let max_bytes = MAX_BLOCK_UNCOMPRESSED_BYTES as u64;
         let mut total_bytes = 0u64;
-        for (i, &r) in rows.iter().enumerate() {
-            if !is_valid_bit(val_ref, i) {
+        for (row_idx, &row) in rows.iter().enumerate() {
+            if !is_valid_bit(validity_ref, row_idx) {
                 continue;
             }
-            let rlen = r.len() as u64;
-            if rlen > max_bytes {
+            let row_len = row.len() as u64;
+            if row_len > max_bytes {
                 return Err(CodecError::LimitExceeded {
                     detail: "row byte length exceeds MAX_BLOCK_UNCOMPRESSED_BYTES",
                 });
             }
-            total_bytes = total_bytes.saturating_add(rlen);
+            total_bytes = total_bytes.saturating_add(row_len);
             if total_bytes > max_bytes {
                 return Err(CodecError::LimitExceeded {
                     detail: "block uncompressed size exceeds MAX_BLOCK_UNCOMPRESSED_BYTES",
@@ -211,39 +211,39 @@ impl<'a, O: ColumnOffset> FlatRows<'a, O> {
             });
         }
         let (norm_validity, null_count) = normalize_validity(validity, num_rows)?;
-        let val_ref = norm_validity.as_deref();
-        let mut prev = first;
+        let validity_ref = norm_validity.as_deref();
+        let mut prev_offset = first;
         let max_bytes = MAX_BLOCK_UNCOMPRESSED_BYTES as u64;
         let mut total_bytes = 0u64;
-        for (i, &off) in offsets[1..].iter().enumerate() {
-            let cur = off.to_usize_checked().ok_or(CodecError::InvalidInput {
+        for (row_idx, &offset) in offsets[1..].iter().enumerate() {
+            let current_offset = offset.to_usize_checked().ok_or(CodecError::InvalidInput {
                 detail: "negative or out-of-range offset",
             })?;
-            if cur < prev {
+            if current_offset < prev_offset {
                 return Err(CodecError::InvalidInput {
                     detail: "offsets must be monotonically non-decreasing",
                 });
             }
-            if cur > data.len() {
+            if current_offset > data.len() {
                 return Err(CodecError::InvalidInput {
                     detail: "offset exceeds data buffer length",
                 });
             }
-            if is_valid_bit(val_ref, i) {
-                let rlen = (cur - prev) as u64;
-                if rlen > max_bytes {
+            if is_valid_bit(validity_ref, row_idx) {
+                let row_len = (current_offset - prev_offset) as u64;
+                if row_len > max_bytes {
                     return Err(CodecError::LimitExceeded {
                         detail: "row byte length exceeds MAX_BLOCK_UNCOMPRESSED_BYTES",
                     });
                 }
-                total_bytes = total_bytes.saturating_add(rlen);
+                total_bytes = total_bytes.saturating_add(row_len);
                 if total_bytes > max_bytes {
                     return Err(CodecError::LimitExceeded {
                         detail: "block uncompressed size exceeds MAX_BLOCK_UNCOMPRESSED_BYTES",
                     });
                 }
             }
-            prev = cur;
+            prev_offset = current_offset;
         }
         Ok(Self {
             data,
@@ -287,8 +287,8 @@ impl<'a, O: ColumnOffset> RowSource<'a> for FlatRows<'a, O> {
             return &[];
         }
         // Bounds and monotonicity were validated in `FlatRows::new`.
-        let s = self.offsets[idx].to_usize_checked().unwrap_or(0);
-        let e = self.offsets[idx + 1].to_usize_checked().unwrap_or(s);
-        &self.data[s..e]
+        let start = self.offsets[idx].to_usize_checked().unwrap_or(0);
+        let end = self.offsets[idx + 1].to_usize_checked().unwrap_or(start);
+        &self.data[start..end]
     }
 }

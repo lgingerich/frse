@@ -3,71 +3,95 @@ use std::cmp::Ordering;
 
 fn build_validity(mask: &[bool]) -> Vec<u8> {
     let mut bytes = vec![0u8; mask.len().div_ceil(8)];
-    for (i, &valid) in mask.iter().enumerate() {
+    for (row_idx, &valid) in mask.iter().enumerate() {
         if valid {
-            bytes[i >> 3] |= 1u8 << (i & 7);
+            bytes[row_idx >> 3] |= 1u8 << (row_idx & 7);
         }
     }
     bytes
 }
 
-fn bit_is_set(bm: &[u64], row: usize) -> bool {
-    ((bm[row >> 6] >> (row & 63)) & 1) != 0
+fn bit_is_set(bitmap: &[u64], row_idx: usize) -> bool {
+    ((bitmap[row_idx >> 6] >> (row_idx & 63)) & 1) != 0
 }
 
-fn assert_bm(rows: &[Option<&[u8]>], bm: &[u64], pred: impl Fn(Option<&[u8]>) -> bool, ctx: &str) {
-    assert_eq!(bm.len(), rows.len().div_ceil(64), "{ctx}: word count");
-    for (i, &opt) in rows.iter().enumerate() {
-        assert_eq!(bit_is_set(bm, i), pred(opt), "{ctx}: row {i}");
+fn assert_bitmap(
+    rows: &[Option<&[u8]>],
+    bitmap: &[u64],
+    predicate: impl Fn(Option<&[u8]>) -> bool,
+    context: &str,
+) {
+    assert_eq!(
+        bitmap.len(),
+        rows.len().div_ceil(64),
+        "{context}: word count"
+    );
+    for (row_idx, &opt_row) in rows.iter().enumerate() {
+        assert_eq!(
+            bit_is_set(bitmap, row_idx),
+            predicate(opt_row),
+            "{context}: row {row_idx}"
+        );
     }
-    let rem = rows.len() % 64;
-    if rem != 0
-        && let Some(&last) = bm.last()
+    let trailing_bits = rows.len() % 64;
+    if trailing_bits != 0
+        && let Some(&last_word) = bitmap.last()
     {
-        assert_eq!(last >> rem, 0, "{ctx}: dirty tail bits");
+        assert_eq!(last_word >> trailing_bits, 0, "{context}: dirty tail bits");
     }
 }
 
-fn verify_nullable_block_full(blk: &FrseBlock, expected: &[Option<&[u8]>], label: &str) {
-    let n = expected.len();
-    let want_nulls = expected.iter().filter(|o| o.is_none()).count();
-    assert_eq!(blk.num_rows(), n, "{label}: num_rows");
-    assert_eq!(blk.null_count(), want_nulls, "{label}: null_count");
-    assert_eq!(blk.has_nulls(), want_nulls > 0, "{label}: has_nulls");
+fn verify_nullable_block_full(block: &FrseBlock, expected: &[Option<&[u8]>], label: &str) {
+    let num_rows = expected.len();
+    let expected_nulls = expected.iter().filter(|opt| opt.is_none()).count();
+    assert_eq!(block.row_count(), num_rows, "{label}: num_rows");
+    assert_eq!(block.null_count(), expected_nulls, "{label}: null_count");
+    assert_eq!(block.has_nulls(), expected_nulls > 0, "{label}: has_nulls");
 
     // Wire roundtrip & exact accounting.
-    let wire = blk.to_bytes();
-    assert_eq!(blk.compressed_bytes(), wire.len(), "{label}: wire len");
-    let rt = FrseBlock::from_bytes(&wire, &ReadOptions::default())
+    let wire = block.to_bytes();
+    assert_eq!(block.compressed_bytes(), wire.len(), "{label}: wire len");
+    let roundtrip = FrseBlock::from_bytes(&wire, &ReadOptions::default())
         .expect("nullable wire roundtrip must succeed");
-    assert_eq!(rt.null_count(), want_nulls, "{label}: rt null_count");
-    assert_eq!(rt.to_bytes(), wire, "{label}: rt canonical wire");
+    assert_eq!(
+        roundtrip.null_count(),
+        expected_nulls,
+        "{label}: roundtrip null_count"
+    );
+    assert_eq!(
+        roundtrip.to_bytes(),
+        wire,
+        "{label}: roundtrip canonical wire"
+    );
 
-    for (tag, b) in [("orig", blk), ("rt", &rt)] {
+    for (tag, current_block) in [("orig", block), ("roundtrip", &roundtrip)] {
         // Sequential decode_all + validity bitmap.
-        let mut out = Vec::new();
-        let mut offs = Vec::new();
-        b.decode_all(&mut out, &mut offs);
-        assert_eq!(offs.len(), n + 1);
-        for (i, &want) in expected.iter().enumerate() {
+        let mut decoded_data = Vec::new();
+        let mut offsets = Vec::new();
+        current_block.decode_all(&mut decoded_data, &mut offsets);
+        assert_eq!(offsets.len(), num_rows + 1);
+        for (row_idx, &expected_opt) in expected.iter().enumerate() {
             assert_eq!(
-                b.is_valid(i).unwrap(),
-                want.is_some(),
-                "{label}/{tag}: is_valid({i})"
+                current_block.is_valid(row_idx).unwrap(),
+                expected_opt.is_some(),
+                "{label}/{tag}: is_valid({row_idx})"
             );
             assert_eq!(
-                b.is_null(i).unwrap(),
-                want.is_none(),
-                "{label}/{tag}: is_null({i})"
+                current_block.is_null(row_idx).unwrap(),
+                expected_opt.is_none(),
+                "{label}/{tag}: is_null({row_idx})"
             );
-            let slice = &out[offs[i] as usize..offs[i + 1] as usize];
-            match want {
-                Some(w) => {
-                    assert_eq!(slice, w, "{label}/{tag}: decode_all row {i}");
+            let slice = &decoded_data[offsets[row_idx] as usize..offsets[row_idx + 1] as usize];
+            match expected_opt {
+                Some(expected_bytes) => {
                     assert_eq!(
-                        b.byte_len(i).unwrap(),
-                        w.len(),
-                        "{label}/{tag}: byte_len({i})"
+                        slice, expected_bytes,
+                        "{label}/{tag}: decode_all row {row_idx}"
+                    );
+                    assert_eq!(
+                        current_block.byte_len(row_idx).unwrap(),
+                        expected_bytes.len(),
+                        "{label}/{tag}: byte_len({row_idx})"
                     );
                 }
                 None => {
@@ -76,9 +100,9 @@ fn verify_nullable_block_full(blk: &FrseBlock, expected: &[Option<&[u8]>], label
                         "{label}/{tag}: NULL decode_all slice must be empty"
                     );
                     assert_eq!(
-                        b.byte_len(i).unwrap(),
+                        current_block.byte_len(row_idx).unwrap(),
                         0,
-                        "{label}/{tag}: NULL byte_len({i})"
+                        "{label}/{tag}: NULL byte_len({row_idx})"
                     );
                 }
             }
@@ -86,28 +110,38 @@ fn verify_nullable_block_full(blk: &FrseBlock, expected: &[Option<&[u8]>], label
 
         // O(1) decode_row / decode_row_into_slice / decode_row_exact.
         let mut row_buf = Vec::new();
-        let mut padded = vec![0u8; b.max_row_len() + 64];
-        for (i, &want) in expected.iter().enumerate() {
-            let valid = b.decode_row(i, &mut row_buf).unwrap();
-            let slice_res = b.decode_row_into_slice(i, &mut padded).unwrap();
-            let mut exact = vec![0u8; want.map_or(0, |w| w.len())];
-            let exact_res = b.decode_row_exact(i, &mut exact).unwrap();
-            match want {
-                Some(w) => {
-                    assert!(valid, "{label}/{tag}: decode_row({i}) should be valid");
-                    assert_eq!(row_buf.as_slice(), w);
-                    assert_eq!(slice_res, Some(w.len()));
-                    assert_eq!(&padded[..w.len()], w);
-                    assert_eq!(exact_res, Some(w.len()));
-                    assert_eq!(exact.as_slice(), w);
-                    assert!(b.hash_row(i).unwrap().is_some());
+        let mut padded_buf = vec![0u8; current_block.max_row_len() + 64];
+        for (row_idx, &expected_opt) in expected.iter().enumerate() {
+            let valid = current_block.decode_row(row_idx, &mut row_buf).unwrap();
+            let slice_result = current_block
+                .decode_row_into_slice(row_idx, &mut padded_buf)
+                .unwrap();
+            let mut exact_buf = vec![0u8; expected_opt.map_or(0, |slice| slice.len())];
+            let exact_result = current_block
+                .decode_row_exact(row_idx, &mut exact_buf)
+                .unwrap();
+            match expected_opt {
+                Some(expected_bytes) => {
+                    assert!(
+                        valid,
+                        "{label}/{tag}: decode_row({row_idx}) should be valid"
+                    );
+                    assert_eq!(row_buf.as_slice(), expected_bytes);
+                    assert_eq!(slice_result, Some(expected_bytes.len()));
+                    assert_eq!(&padded_buf[..expected_bytes.len()], expected_bytes);
+                    assert_eq!(exact_result, Some(expected_bytes.len()));
+                    assert_eq!(exact_buf.as_slice(), expected_bytes);
+                    assert!(current_block.hash_row(row_idx).unwrap().is_some());
                 }
                 None => {
-                    assert!(!valid, "{label}/{tag}: decode_row({i}) should be NULL");
+                    assert!(
+                        !valid,
+                        "{label}/{tag}: decode_row({row_idx}) should be NULL"
+                    );
                     assert!(row_buf.is_empty());
-                    assert_eq!(slice_res, None);
-                    assert_eq!(exact_res, None);
-                    assert_eq!(b.hash_row(i).unwrap(), None);
+                    assert_eq!(slice_result, None);
+                    assert_eq!(exact_result, None);
+                    assert_eq!(current_block.hash_row(row_idx).unwrap(), None);
                 }
             }
         }
@@ -115,159 +149,180 @@ fn verify_nullable_block_full(blk: &FrseBlock, expected: &[Option<&[u8]>], label
         // SQL 3-valued scalar predicates.
         let first_valid = expected.iter().position(Option::is_some);
         let first_null = expected.iter().position(Option::is_none);
-        if let Some(ni) = first_null {
+        if let Some(null_idx) = first_null {
             assert!(
-                !b.eq(ni, b"").unwrap(),
+                !current_block.eq(null_idx, b"").unwrap(),
                 "{label}: NULL == \"\" must be false"
             );
             assert!(
-                !b.ne(ni, b"").unwrap(),
+                !current_block.ne(null_idx, b"").unwrap(),
                 "{label}: NULL != \"\" must be false"
             );
-            assert!(!b.lt(ni, b"z").unwrap(), "{label}: NULL < z must be false");
-            assert!(!b.le(ni, b"z").unwrap(), "{label}: NULL <= z must be false");
             assert!(
-                !b.gt(ni, b"").unwrap(),
+                !current_block.lt(null_idx, b"z").unwrap(),
+                "{label}: NULL < z must be false"
+            );
+            assert!(
+                !current_block.le(null_idx, b"z").unwrap(),
+                "{label}: NULL <= z must be false"
+            );
+            assert!(
+                !current_block.gt(null_idx, b"").unwrap(),
                 "{label}: NULL > \"\" must be false"
             );
             assert!(
-                !b.ge(ni, b"").unwrap(),
+                !current_block.ge(null_idx, b"").unwrap(),
                 "{label}: NULL >= \"\" must be false"
             );
             assert!(
-                !b.starts_with(ni, b"").unwrap(),
+                !current_block.starts_with(null_idx, b"").unwrap(),
                 "{label}: NULL starts_with \"\" must be false"
             );
             assert!(
-                !b.ends_with(ni, b"").unwrap(),
+                !current_block.ends_with(null_idx, b"").unwrap(),
                 "{label}: NULL ends_with \"\" must be false"
             );
             assert!(
-                !b.contains(ni, b"").unwrap(),
+                !current_block.contains(null_idx, b"").unwrap(),
                 "{label}: NULL contains \"\" must be false"
             );
-            assert_eq!(b.cmp_bound(ni, b"").unwrap(), None);
+            assert_eq!(current_block.compare_bound(null_idx, b"").unwrap(), None);
             assert!(
-                !b.row_eq(ni, ni).unwrap(),
+                !current_block.row_eq(null_idx, null_idx).unwrap(),
                 "{label}: NULL == NULL must be false in SQL"
             );
-            assert_eq!(b.cmp_rows(ni, ni).unwrap(), None);
-            if let Some(vi) = first_valid {
-                assert!(!b.row_eq(ni, vi).unwrap());
-                assert!(!b.row_eq(vi, ni).unwrap());
-                assert_eq!(b.cmp_rows(ni, vi).unwrap(), None);
-                assert_eq!(b.cmp_rows(vi, ni).unwrap(), None);
+            assert_eq!(
+                current_block.compare_rows(null_idx, null_idx).unwrap(),
+                None
+            );
+            if let Some(valid_idx) = first_valid {
+                assert!(!current_block.row_eq(null_idx, valid_idx).unwrap());
+                assert!(!current_block.row_eq(valid_idx, null_idx).unwrap());
+                assert_eq!(
+                    current_block.compare_rows(null_idx, valid_idx).unwrap(),
+                    None
+                );
+                assert_eq!(
+                    current_block.compare_rows(valid_idx, null_idx).unwrap(),
+                    None
+                );
             }
         }
-        if let Some(vi) = first_valid {
-            let v = expected[vi].unwrap();
-            assert!(b.eq(vi, v).unwrap());
-            assert!(!b.ne(vi, v).unwrap());
-            assert_eq!(b.cmp_bound(vi, v).unwrap(), Some(Ordering::Equal));
-            assert!(b.row_eq(vi, vi).unwrap());
-            assert_eq!(b.cmp_rows(vi, vi).unwrap(), Some(Ordering::Equal));
+        if let Some(valid_idx) = first_valid {
+            let value = expected[valid_idx].unwrap();
+            assert!(current_block.eq(valid_idx, value).unwrap());
+            assert!(!current_block.ne(valid_idx, value).unwrap());
+            assert_eq!(
+                current_block.compare_bound(valid_idx, value).unwrap(),
+                Some(Ordering::Equal)
+            );
+            assert!(current_block.row_eq(valid_idx, valid_idx).unwrap());
+            assert_eq!(
+                current_block.compare_rows(valid_idx, valid_idx).unwrap(),
+                Some(Ordering::Equal)
+            );
         }
 
         // SQL 3-valued filter predicates (NULL always produces 0 except filter_is_null).
-        let mut bm = Vec::new();
-        b.filter_is_null(None, &mut bm);
-        assert_bm(
+        let mut bitmap = Vec::new();
+        current_block.filter_is_null(None, &mut bitmap);
+        assert_bitmap(
             expected,
-            &bm,
-            |o| o.is_none(),
+            &bitmap,
+            |opt| opt.is_none(),
             &format!("{label}/{tag}/is_null"),
         );
 
-        b.filter_is_not_null(None, &mut bm);
-        assert_bm(
+        current_block.filter_is_not_null(None, &mut bitmap);
+        assert_bitmap(
             expected,
-            &bm,
-            |o| o.is_some(),
+            &bitmap,
+            |opt| opt.is_some(),
             &format!("{label}/{tag}/is_not_null"),
         );
 
         let mut probes: Vec<&[u8]> = vec![b"", b"a", b"zzzz_absent"];
-        if let Some(vi) = first_valid
-            && let Some(v) = expected[vi]
+        if let Some(valid_idx) = first_valid
+            && let Some(value) = expected[valid_idx]
         {
-            probes.push(v);
-            if v.len() >= 3 {
-                probes.push(&v[..2]);
-                probes.push(&v[v.len() - 2..]);
+            probes.push(value);
+            if value.len() >= 3 {
+                probes.push(&value[..2]);
+                probes.push(&value[value.len() - 2..]);
             }
         }
         for probe in probes {
-            b.filter_eq(probe, None, &mut bm);
-            assert_bm(
+            current_block.filter_eq(probe, None, &mut bitmap);
+            assert_bitmap(
                 expected,
-                &bm,
-                |o| o == Some(probe),
+                &bitmap,
+                |opt| opt == Some(probe),
                 &format!("{label}/{tag}/eq"),
             );
 
-            b.filter_ne(probe, None, &mut bm);
-            assert_bm(
+            current_block.filter_ne(probe, None, &mut bitmap);
+            assert_bitmap(
                 expected,
-                &bm,
-                |o| o.is_some_and(|r| r != probe),
+                &bitmap,
+                |opt| opt.is_some_and(|row| row != probe),
                 &format!("{label}/{tag}/ne"),
             );
 
-            b.filter_lt(probe, None, &mut bm);
-            assert_bm(
+            current_block.filter_lt(probe, None, &mut bitmap);
+            assert_bitmap(
                 expected,
-                &bm,
-                |o| o.is_some_and(|r| r < probe),
+                &bitmap,
+                |opt| opt.is_some_and(|row| row < probe),
                 &format!("{label}/{tag}/lt"),
             );
 
-            b.filter_le(probe, None, &mut bm);
-            assert_bm(
+            current_block.filter_le(probe, None, &mut bitmap);
+            assert_bitmap(
                 expected,
-                &bm,
-                |o| o.is_some_and(|r| r <= probe),
+                &bitmap,
+                |opt| opt.is_some_and(|row| row <= probe),
                 &format!("{label}/{tag}/le"),
             );
 
-            b.filter_gt(probe, None, &mut bm);
-            assert_bm(
+            current_block.filter_gt(probe, None, &mut bitmap);
+            assert_bitmap(
                 expected,
-                &bm,
-                |o| o.is_some_and(|r| r > probe),
+                &bitmap,
+                |opt| opt.is_some_and(|row| row > probe),
                 &format!("{label}/{tag}/gt"),
             );
 
-            b.filter_ge(probe, None, &mut bm);
-            assert_bm(
+            current_block.filter_ge(probe, None, &mut bitmap);
+            assert_bitmap(
                 expected,
-                &bm,
-                |o| o.is_some_and(|r| r >= probe),
+                &bitmap,
+                |opt| opt.is_some_and(|row| row >= probe),
                 &format!("{label}/{tag}/ge"),
             );
 
-            b.filter_starts_with(probe, None, &mut bm);
-            assert_bm(
+            current_block.filter_starts_with(probe, None, &mut bitmap);
+            assert_bitmap(
                 expected,
-                &bm,
-                |o| o.is_some_and(|r| r.starts_with(probe)),
-                &format!("{label}/{tag}/sw"),
+                &bitmap,
+                |opt| opt.is_some_and(|row| row.starts_with(probe)),
+                &format!("{label}/{tag}/starts_with"),
             );
 
-            b.filter_ends_with(probe, None, &mut bm);
-            assert_bm(
+            current_block.filter_ends_with(probe, None, &mut bitmap);
+            assert_bitmap(
                 expected,
-                &bm,
-                |o| o.is_some_and(|r| r.ends_with(probe)),
-                &format!("{label}/{tag}/ew"),
+                &bitmap,
+                |opt| opt.is_some_and(|row| row.ends_with(probe)),
+                &format!("{label}/{tag}/ends_with"),
             );
 
-            b.filter_contains(probe, None, &mut bm);
-            assert_bm(
+            current_block.filter_contains(probe, None, &mut bitmap);
+            assert_bitmap(
                 expected,
-                &bm,
-                |o| {
-                    o.is_some_and(|r| {
-                        probe.is_empty() || r.windows(probe.len()).any(|w| w == probe)
+                &bitmap,
+                |opt| {
+                    opt.is_some_and(|row| {
+                        probe.is_empty() || row.windows(probe.len()).any(|window| window == probe)
                     })
                 },
                 &format!("{label}/{tag}/contains"),
@@ -280,16 +335,16 @@ fn verify_nullable_block_full(blk: &FrseBlock, expected: &[Option<&[u8]>], label
 /// explicitly testing `NULL` vs `""` distinction.
 #[test]
 fn nullable_all_anchor_and_residual_modes_and_null_vs_empty() {
-    let mut rng = 0x517C_C1B7_2722_0A95u64;
-    fn step(r: &mut u64) -> u64 {
-        *r = r
+    let mut rng_state = 0x517C_C1B7_2722_0A95u64;
+    fn step_rng(state: &mut u64) -> u64 {
+        *state = state
             .wrapping_mul(6_364_136_223_846_793_005)
             .wrapping_add(1_442_695_040_888_963_407);
-        *r
+        *state
     }
-    fn next_hex(r: &mut u64, n: usize) -> Vec<u8> {
-        (0..n)
-            .map(|_| b"0123456789abcdef"[(step(r) >> 60) as usize])
+    fn next_hex(state: &mut u64, len: usize) -> Vec<u8> {
+        (0..len)
+            .map(|_| b"0123456789abcdef"[(step_rng(state) >> 60) as usize])
             .collect()
     }
     const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
@@ -298,96 +353,103 @@ fn nullable_all_anchor_and_residual_modes_and_null_vs_empty() {
 
     // 1. All-NULL block (0 valid rows, 130 NULL rows) -> Direct + Empty.
     {
-        let raw = vec![b"ignored_for_null".as_slice(); 130];
-        let val = build_validity(&[false; 130]);
-        let blk = codec.encode_nullable(&raw, Some(&val)).unwrap();
-        assert_eq!(blk.residual_mode(), ResidualMode::Empty);
-        assert_eq!(blk.null_count(), 130);
-        assert_eq!(blk.min_value(), None);
-        assert_eq!(blk.max_value(), None);
-        let exp = vec![None; 130];
-        verify_nullable_block_full(&blk, &exp, "all_null");
+        let raw_rows = vec![b"ignored_for_null".as_slice(); 130];
+        let validity = build_validity(&[false; 130]);
+        let block = codec.encode_nullable(&raw_rows, Some(&validity)).unwrap();
+        assert_eq!(block.residual_mode(), ResidualMode::Empty);
+        assert_eq!(block.null_count(), 130);
+        assert_eq!(block.min_value(), None);
+        assert_eq!(block.max_value(), None);
+        let expected = vec![None; 130];
+        verify_nullable_block_full(&block, &expected, "all_null");
     }
 
     // 2. Mix of NULL and "" (empty string) only -> must distinguish NULL from ""!
     {
-        let raw = vec![b"".as_slice(); 128];
-        let mask: Vec<bool> = (0..128).map(|i| i % 2 == 0).collect();
-        let val = build_validity(&mask);
-        let blk = codec.encode_nullable(&raw, Some(&val)).unwrap();
-        let exp: Vec<Option<&[u8]>> = mask.iter().map(|&v| v.then_some(b"".as_slice())).collect();
-        verify_nullable_block_full(&blk, &exp, "null_vs_empty_only");
-        assert_eq!(blk.min_value(), Some(b"".as_slice()));
-        assert_eq!(blk.max_value(), Some(b"".as_slice()));
+        let raw_rows = vec![b"".as_slice(); 128];
+        let mask: Vec<bool> = (0..128).map(|row_idx| row_idx % 2 == 0).collect();
+        let validity = build_validity(&mask);
+        let block = codec.encode_nullable(&raw_rows, Some(&validity)).unwrap();
+        let expected: Vec<Option<&[u8]>> = mask
+            .iter()
+            .map(|&is_valid| is_valid.then_some(b"".as_slice()))
+            .collect();
+        verify_nullable_block_full(&block, &expected, "null_vs_empty_only");
+        assert_eq!(block.min_value(), Some(b"".as_slice()));
+        assert_eq!(block.max_value(), Some(b"".as_slice()));
     }
 
-    // 3. WholeDict with NULLs AND valid "" (plus a variant where "" is NOT a valid row).
+    // 3. WholeDictionary with NULLs AND valid "" (plus a variant where "" is NOT a valid row).
     for include_empty_row in [false, true] {
         let vocab: &[&[u8]] = &[b"alpha_cat", b"beta_cat", b"gamma_cat", b"delta_cat"];
         let mut storage: Vec<Vec<u8>> = Vec::with_capacity(200);
         let mut mask = Vec::with_capacity(200);
-        for i in 0..200usize {
-            if i % 5 == 0 {
+        for row_idx in 0..200usize {
+            if row_idx % 5 == 0 {
                 storage.push(b"should_be_ignored".to_vec());
                 mask.push(false);
-            } else if include_empty_row && i % 17 == 1 {
+            } else if include_empty_row && row_idx % 17 == 1 {
                 storage.push(Vec::new());
                 mask.push(true);
             } else {
-                storage.push(vocab[i % vocab.len()].to_vec());
+                storage.push(vocab[row_idx % vocab.len()].to_vec());
                 mask.push(true);
             }
         }
-        let refs: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
-        let val = build_validity(&mask);
-        let blk = codec.encode_nullable(&refs, Some(&val)).unwrap();
-        assert_eq!(blk.anchor_mode(), AnchorMode::WholeDict);
-        let exp: Vec<Option<&[u8]>> = refs
+        let row_refs: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
+        let validity = build_validity(&mask);
+        let block = codec.encode_nullable(&row_refs, Some(&validity)).unwrap();
+        assert_eq!(block.anchor_mode(), AnchorMode::WholeDictionary);
+        let expected: Vec<Option<&[u8]>> = row_refs
             .iter()
             .zip(&mask)
-            .map(|(&r, &v)| v.then_some(r))
+            .map(|(&row, &is_valid)| is_valid.then_some(row))
             .collect();
-        verify_nullable_block_full(&blk, &exp, &format!("whole_dict/empty={include_empty_row}"));
+        verify_nullable_block_full(
+            &block,
+            &expected,
+            &format!("whole_dict/empty={include_empty_row}"),
+        );
         if include_empty_row {
-            assert_eq!(blk.min_value(), Some(b"".as_slice()));
+            assert_eq!(block.min_value(), Some(b"".as_slice()));
         } else {
-            // Even if WholeDict uses "" internally for NULL slots, min_value must be "alpha_cat"!
-            assert_eq!(blk.min_value(), Some(b"alpha_cat".as_slice()));
+            // Even if WholeDictionary uses "" internally for NULL slots, min_value must be "alpha_cat"!
+            assert_eq!(block.min_value(), Some(b"alpha_cat".as_slice()));
         }
-        assert_eq!(blk.max_value(), Some(b"gamma_cat".as_slice()));
+        assert_eq!(block.max_value(), Some(b"gamma_cat".as_slice()));
     }
 
     // 4. Direct + Raw (short high-entropy binary rows) with dense NULLs + "".
     {
         let mut storage: Vec<Vec<u8>> = (0..180usize)
-            .map(|i| {
-                if i == 11 {
+            .map(|row_idx| {
+                if row_idx == 11 {
                     Vec::new()
                 } else {
                     vec![
-                        i as u8,
-                        (step(&mut rng) >> 56) as u8,
-                        (step(&mut rng) >> 56) as u8,
-                        (step(&mut rng) >> 56) as u8,
-                        (step(&mut rng) >> 56) as u8,
+                        row_idx as u8,
+                        (step_rng(&mut rng_state) >> 56) as u8,
+                        (step_rng(&mut rng_state) >> 56) as u8,
+                        (step_rng(&mut rng_state) >> 56) as u8,
+                        (step_rng(&mut rng_state) >> 56) as u8,
                     ]
                 }
             })
             .collect();
-        let mask: Vec<bool> = (0..180).map(|i| i % 3 != 0).collect();
+        let mask: Vec<bool> = (0..180).map(|row_idx| row_idx % 3 != 0).collect();
         // Put garbage in a NULL slot to verify encoder ignores NULL payload bytes.
         storage[0] = b"MUST_NOT_APPEAR".to_vec();
-        let refs: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
-        let val = build_validity(&mask);
-        let blk = codec.encode_nullable(&refs, Some(&val)).unwrap();
-        assert_eq!(blk.anchor_mode(), AnchorMode::Direct);
-        assert_eq!(blk.residual_mode(), ResidualMode::Raw);
-        let exp: Vec<Option<&[u8]>> = refs
+        let row_refs: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
+        let validity = build_validity(&mask);
+        let block = codec.encode_nullable(&row_refs, Some(&validity)).unwrap();
+        assert_eq!(block.anchor_mode(), AnchorMode::Direct);
+        assert_eq!(block.residual_mode(), ResidualMode::Raw);
+        let expected: Vec<Option<&[u8]>> = row_refs
             .iter()
             .zip(&mask)
-            .map(|(&r, &v)| v.then_some(r))
+            .map(|(&row, &is_valid)| is_valid.then_some(row))
             .collect();
-        verify_nullable_block_full(&blk, &exp, "direct_raw_nullable");
+        verify_nullable_block_full(&block, &expected, "direct_raw_nullable");
     }
 
     // 5. Direct + Sym (U8 and U12) with sparse & dense NULLs.
@@ -403,36 +465,36 @@ fn nullable_all_anchor_and_residual_modes_and_null_vs_empty() {
             "execution",
         ];
         let storage: Vec<Vec<u8>> = (0..300usize)
-            .map(|i| {
-                if i == 7 {
+            .map(|row_idx| {
+                if row_idx == 7 {
                     Vec::new()
                 } else {
                     format!(
-                        "r{i:03}:{}-{}-{}-msg_{:04}",
-                        words[i % words.len()],
-                        words[(i * 3 + 1) % words.len()],
-                        words[(i * 5 + 2) % words.len()],
-                        (i * 97) % 1000
+                        "r{row_idx:03}:{}-{}-{}-msg_{:04}",
+                        words[row_idx % words.len()],
+                        words[(row_idx * 3 + 1) % words.len()],
+                        words[(row_idx * 5 + 2) % words.len()],
+                        (row_idx * 97) % 1000
                     )
                     .into_bytes()
                 }
             })
             .collect();
-        let mask: Vec<bool> = (0..300).map(|i| i % 4 != 0).collect();
-        let refs: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
-        let val = build_validity(&mask);
-        let blk = codec.encode_nullable(&refs, Some(&val)).unwrap();
-        assert_eq!(blk.anchor_mode(), AnchorMode::Direct);
-        assert_eq!(blk.residual_mode(), ResidualMode::Sym);
-        let exp: Vec<Option<&[u8]>> = refs
+        let mask: Vec<bool> = (0..300).map(|row_idx| row_idx % 4 != 0).collect();
+        let row_refs: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
+        let validity = build_validity(&mask);
+        let block = codec.encode_nullable(&row_refs, Some(&validity)).unwrap();
+        assert_eq!(block.anchor_mode(), AnchorMode::Direct);
+        assert_eq!(block.residual_mode(), ResidualMode::Symbol);
+        let expected: Vec<Option<&[u8]>> = row_refs
             .iter()
             .zip(&mask)
-            .map(|(&r, &v)| v.then_some(r))
+            .map(|(&row, &is_valid)| is_valid.then_some(row))
             .collect();
-        verify_nullable_block_full(&blk, &exp, "direct_sym_nullable");
+        verify_nullable_block_full(&block, &expected, "direct_sym_nullable");
     }
 
-    // 6. PrefixDict + Sym with NULLs + "".
+    // 6. PrefixDictionary + Sym with NULLs + "".
     {
         let prefixes = [
             "arn:aws:s3:::prod-analytics-warehouse-us-east-1/events/",
@@ -440,57 +502,59 @@ fn nullable_all_anchor_and_residual_modes_and_null_vs_empty() {
             "gs://ml-training-artifacts-europe-west4/checkpoints/run-",
         ];
         let storage: Vec<Vec<u8>> = (0..260usize)
-            .map(|i| {
-                if i == 13 {
+            .map(|row_idx| {
+                if row_idx == 13 {
                     Vec::new()
                 } else {
                     format!(
-                        "{}tenant={}/item_{i:06}",
-                        prefixes[i % prefixes.len()],
-                        i % 19
+                        "{}tenant={}/item_{row_idx:06}",
+                        prefixes[row_idx % prefixes.len()],
+                        row_idx % 19
                     )
                     .into_bytes()
                 }
             })
             .collect();
-        let mask: Vec<bool> = (0..260).map(|i| i % 6 != 0).collect();
-        let refs: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
-        let val = build_validity(&mask);
-        let blk = codec.encode_nullable(&refs, Some(&val)).unwrap();
-        assert_eq!(blk.anchor_mode(), AnchorMode::PrefixDict);
-        let exp: Vec<Option<&[u8]>> = refs
+        let mask: Vec<bool> = (0..260).map(|row_idx| row_idx % 6 != 0).collect();
+        let row_refs: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
+        let validity = build_validity(&mask);
+        let block = codec.encode_nullable(&row_refs, Some(&validity)).unwrap();
+        assert_eq!(block.anchor_mode(), AnchorMode::PrefixDictionary);
+        let expected: Vec<Option<&[u8]>> = row_refs
             .iter()
             .zip(&mask)
-            .map(|(&r, &v)| v.then_some(r))
+            .map(|(&row, &is_valid)| is_valid.then_some(row))
             .collect();
-        verify_nullable_block_full(&blk, &exp, "prefix_dict_nullable");
+        verify_nullable_block_full(&block, &expected, "prefix_dict_nullable");
     }
 
-    // 7. Stride8Prefix + Sym with NULLs (including NULL at group anchor row i % 8 == 0!).
+    // 7. Stride8Prefix + Sym with NULLs (including NULL at group anchor row row_idx % 8 == 0!).
     {
         let storage: Vec<Vec<u8>> = (0..640usize)
-            .map(|i| {
+            .map(|row_idx| {
                 format!(
-                    "https://group{:04}.tenant{:03}.archive.example.org/docs/v2/partition={:02}/item_{i:06}",
-                    i / 8,
-                    (i / 8 * 73) % 997,
-                    i % 13
+                    "https://group{:04}.tenant{:03}.archive.example.org/docs/v2/partition={:02}/item_{row_idx:06}",
+                    row_idx / 8,
+                    (row_idx / 8 * 73) % 997,
+                    row_idx % 13
                 )
                 .into_bytes()
             })
             .collect();
         // Make row 0, 8, 16 (anchor rows!) NULL as well as interior rows.
-        let mask: Vec<bool> = (0..640).map(|i| i % 8 != 0 && i % 11 != 3).collect();
-        let refs: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
-        let val = build_validity(&mask);
-        let blk = codec.encode_nullable(&refs, Some(&val)).unwrap();
-        assert_eq!(blk.anchor_mode(), AnchorMode::Stride8Prefix);
-        let exp: Vec<Option<&[u8]>> = refs
+        let mask: Vec<bool> = (0..640)
+            .map(|row_idx| row_idx % 8 != 0 && row_idx % 11 != 3)
+            .collect();
+        let row_refs: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
+        let validity = build_validity(&mask);
+        let block = codec.encode_nullable(&row_refs, Some(&validity)).unwrap();
+        assert_eq!(block.anchor_mode(), AnchorMode::Stride8Prefix);
+        let expected: Vec<Option<&[u8]>> = row_refs
             .iter()
             .zip(&mask)
-            .map(|(&r, &v)| v.then_some(r))
+            .map(|(&row, &is_valid)| is_valid.then_some(row))
             .collect();
-        verify_nullable_block_full(&blk, &exp, "stride8_prefix_nullable");
+        verify_nullable_block_full(&block, &expected, "stride8_prefix_nullable");
     }
 
     // 8. PFOR exception budget exclusion: 35% NULLs (> 6.25%!) in SkeletonNibble16, Nibble16,
@@ -499,92 +563,96 @@ fn nullable_all_anchor_and_residual_modes_and_null_vs_empty() {
     {
         let storage: Vec<Vec<u8>> = (0..400usize)
             .map(|_| {
-                let mut u = Vec::with_capacity(36);
-                u.extend_from_slice(&next_hex(&mut rng, 8));
-                u.push(b'-');
-                u.extend_from_slice(&next_hex(&mut rng, 4));
-                u.push(b'-');
-                u.extend_from_slice(&next_hex(&mut rng, 4));
-                u.push(b'-');
-                u.extend_from_slice(&next_hex(&mut rng, 4));
-                u.push(b'-');
-                u.extend_from_slice(&next_hex(&mut rng, 12));
-                u
+                let mut uuid = Vec::with_capacity(36);
+                uuid.extend_from_slice(&next_hex(&mut rng_state, 8));
+                uuid.push(b'-');
+                uuid.extend_from_slice(&next_hex(&mut rng_state, 4));
+                uuid.push(b'-');
+                uuid.extend_from_slice(&next_hex(&mut rng_state, 4));
+                uuid.push(b'-');
+                uuid.extend_from_slice(&next_hex(&mut rng_state, 4));
+                uuid.push(b'-');
+                uuid.extend_from_slice(&next_hex(&mut rng_state, 12));
+                uuid
             })
             .collect();
-        let mask: Vec<bool> = (0..400).map(|i| i % 3 != 0).collect(); // ~33.5% NULL!
-        let refs: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
-        let val = build_validity(&mask);
-        let blk = codec.encode_nullable(&refs, Some(&val)).unwrap();
-        assert_eq!(blk.residual_mode(), ResidualMode::SkeletonNibble16);
+        let mask: Vec<bool> = (0..400).map(|row_idx| row_idx % 3 != 0).collect(); // ~33.5% NULL!
+        let row_refs: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
+        let validity = build_validity(&mask);
+        let block = codec.encode_nullable(&row_refs, Some(&validity)).unwrap();
+        assert_eq!(block.residual_mode(), ResidualMode::SkeletonNibble16);
         assert_eq!(
-            blk.radix_exception_count(),
+            block.radix_exception_count(),
             0,
             "NULL rows must NEVER consume SkeletonNibble16 PFOR exception budget"
         );
-        let exp: Vec<Option<&[u8]>> = refs
+        let expected: Vec<Option<&[u8]>> = row_refs
             .iter()
             .zip(&mask)
-            .map(|(&r, &v)| v.then_some(r))
+            .map(|(&row, &is_valid)| is_valid.then_some(row))
             .collect();
-        verify_nullable_block_full(&blk, &exp, "skeleton_nibble16_33pct_nulls");
+        verify_nullable_block_full(&block, &expected, "skeleton_nibble16_33pct_nulls");
 
         // Also with 33% NULLs + 2 actual dirty exception rows -> exactly 2 PFOR exceptions!
         let mut dirty_storage = storage;
         dirty_storage[1] = b"N/A".to_vec();
         dirty_storage[4] = Vec::new(); // valid "" exception, distinct from NULL!
-        let drefs: Vec<&[u8]> = dirty_storage.iter().map(Vec::as_slice).collect();
-        let dblk = codec.encode_nullable(&drefs, Some(&val)).unwrap();
-        assert_eq!(dblk.residual_mode(), ResidualMode::SkeletonNibble16);
-        assert_eq!(dblk.radix_exception_count(), 2);
-        let dexp: Vec<Option<&[u8]>> = drefs
+        let dirty_refs: Vec<&[u8]> = dirty_storage.iter().map(Vec::as_slice).collect();
+        let dirty_block = codec.encode_nullable(&dirty_refs, Some(&validity)).unwrap();
+        assert_eq!(dirty_block.residual_mode(), ResidualMode::SkeletonNibble16);
+        assert_eq!(dirty_block.radix_exception_count(), 2);
+        let dirty_expected: Vec<Option<&[u8]>> = dirty_refs
             .iter()
             .zip(&mask)
-            .map(|(&r, &v)| v.then_some(r))
+            .map(|(&row, &is_valid)| is_valid.then_some(row))
             .collect();
-        verify_nullable_block_full(&dblk, &dexp, "skeleton_nibble16_nulls_plus_pfor");
+        verify_nullable_block_full(
+            &dirty_block,
+            &dirty_expected,
+            "skeleton_nibble16_nulls_plus_pfor",
+        );
     }
 
     // 8b. Nibble16 (variable-length hex) with 40% NULLs -> 0 PFOR exceptions!
     {
         let storage: Vec<Vec<u8>> = (0..400usize)
-            .map(|i| next_hex(&mut rng, 24 + (i % 17)))
+            .map(|row_idx| next_hex(&mut rng_state, 24 + (row_idx % 17)))
             .collect();
-        let mask: Vec<bool> = (0..400).map(|i| i % 5 >= 2).collect(); // 40% NULL
-        let refs: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
-        let val = build_validity(&mask);
-        let blk = codec.encode_nullable(&refs, Some(&val)).unwrap();
-        assert_eq!(blk.residual_mode(), ResidualMode::Nibble16);
-        assert_eq!(blk.radix_exception_count(), 0);
-        let exp: Vec<Option<&[u8]>> = refs
+        let mask: Vec<bool> = (0..400).map(|row_idx| row_idx % 5 >= 2).collect(); // 40% NULL
+        let row_refs: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
+        let validity = build_validity(&mask);
+        let block = codec.encode_nullable(&row_refs, Some(&validity)).unwrap();
+        assert_eq!(block.residual_mode(), ResidualMode::Nibble16);
+        assert_eq!(block.radix_exception_count(), 0);
+        let expected: Vec<Option<&[u8]>> = row_refs
             .iter()
             .zip(&mask)
-            .map(|(&r, &v)| v.then_some(r))
+            .map(|(&row, &is_valid)| is_valid.then_some(row))
             .collect();
-        verify_nullable_block_full(&blk, &exp, "nibble16_40pct_nulls");
+        verify_nullable_block_full(&block, &expected, "nibble16_40pct_nulls");
     }
 
     // 8c. Radix64 (base64url) with 40% NULLs -> 0 PFOR exceptions!
     {
         let storage: Vec<Vec<u8>> = (0..400usize)
-            .map(|i| {
-                (0..28 + (i % 15))
-                    .map(|_| B64[((step(&mut rng) >> 58) & 63) as usize])
+            .map(|row_idx| {
+                (0..28 + (row_idx % 15))
+                    .map(|_| B64[((step_rng(&mut rng_state) >> 58) & 63) as usize])
                     .collect()
             })
             .collect();
-        let mask: Vec<bool> = (0..400).map(|i| i % 5 >= 2).collect(); // 40% NULL
-        let refs: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
-        let val = build_validity(&mask);
-        let blk = codec.encode_nullable(&refs, Some(&val)).unwrap();
-        assert_eq!(blk.residual_mode(), ResidualMode::Radix64);
-        assert_eq!(blk.radix_exception_count(), 0);
-        let exp: Vec<Option<&[u8]>> = refs
+        let mask: Vec<bool> = (0..400).map(|row_idx| row_idx % 5 >= 2).collect(); // 40% NULL
+        let row_refs: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
+        let validity = build_validity(&mask);
+        let block = codec.encode_nullable(&row_refs, Some(&validity)).unwrap();
+        assert_eq!(block.residual_mode(), ResidualMode::Radix64);
+        assert_eq!(block.radix_exception_count(), 0);
+        let expected: Vec<Option<&[u8]>> = row_refs
             .iter()
             .zip(&mask)
-            .map(|(&r, &v)| v.then_some(r))
+            .map(|(&row, &is_valid)| is_valid.then_some(row))
             .collect();
-        verify_nullable_block_full(&blk, &exp, "radix64_40pct_nulls");
+        verify_nullable_block_full(&block, &expected, "radix64_40pct_nulls");
     }
 }
 
@@ -595,12 +663,12 @@ fn all_valid_bitmap_has_zero_overhead() {
     let rows: Vec<&[u8]> = [b"alpha".as_slice(), b"beta", b"gamma", b"", b"delta"].repeat(30);
     let all_valid = build_validity(&vec![true; rows.len()]);
     let codec = FrseCodec::default();
-    let blk_plain = codec.encode(&rows).unwrap();
-    let blk_with_mask = codec.encode_nullable(&rows, Some(&all_valid)).unwrap();
-    assert!(!blk_with_mask.has_nulls());
-    assert_eq!(blk_with_mask.null_count(), 0);
-    assert_eq!(blk_with_mask.validity_bitmap(), None);
-    assert_eq!(blk_plain.to_bytes(), blk_with_mask.to_bytes());
+    let plain_block = codec.encode(&rows).unwrap();
+    let masked_block = codec.encode_nullable(&rows, Some(&all_valid)).unwrap();
+    assert!(!masked_block.has_nulls());
+    assert_eq!(masked_block.null_count(), 0);
+    assert_eq!(masked_block.validity_bitmap(), None);
+    assert_eq!(plain_block.to_bytes(), masked_block.to_bytes());
 }
 
 /// Canonical wire rejection tests for malformed validity bitmaps.
@@ -615,9 +683,9 @@ fn rejects_malformed_validity_bitmaps_on_encode_and_wire() {
     ));
 
     // Take a valid nullable wire (9 rows, 1 NULL at row 0 -> validity = [0xFE, 0x01]) and mutate it.
-    let val = build_validity(&[false, true, true, true, true, true, true, true, true]);
-    let blk = codec.encode_nullable(&rows, Some(&val)).unwrap();
-    let wire = blk.to_bytes();
+    let validity = build_validity(&[false, true, true, true, true, true, true, true, true]);
+    let block = codec.encode_nullable(&rows, Some(&validity)).unwrap();
+    let wire = block.to_bytes();
     assert_eq!(wire[6] & 0x01, 0x01); // EXT_HAS_NULLS set
 
     // 1. Set dirty trailing bit (bit 1 of byte 1, row index 9 >= num_rows=9).

@@ -3,22 +3,22 @@ use proptest::prelude::*;
 
 fn build_validity(mask: &[bool]) -> Vec<u8> {
     let mut bytes = vec![0u8; mask.len().div_ceil(8)];
-    for (i, &valid) in mask.iter().enumerate() {
+    for (row_idx, &valid) in mask.iter().enumerate() {
         if valid {
-            bytes[i >> 3] |= 1u8 << (i & 7);
+            bytes[row_idx >> 3] |= 1u8 << (row_idx & 7);
         }
     }
     bytes
 }
 
-fn bit_is_set(bm: &[u64], row: usize) -> bool {
-    ((bm[row >> 6] >> (row & 63)) & 1) != 0
+fn bit_is_set(bitmap: &[u64], row_idx: usize) -> bool {
+    ((bitmap[row_idx >> 6] >> (row_idx & 63)) & 1) != 0
 }
 
 /// Strategy producing columns exercising SIMD boundary lengths (0, 1, 7, 8, 12, 13, 15, 16, 17,
 /// 31, 32, 33, 48, 63, 64, 65), structured prefixes, hex/UUID + PFOR outliers, and arbitrary bytes.
-fn arb_column() -> impl Strategy<Value = Vec<Option<Vec<u8>>>> {
-    let boundary_lens = prop::sample::select(vec![
+fn arbitrary_column() -> impl Strategy<Value = Vec<Option<Vec<u8>>>> {
+    let boundary_lengths = prop::sample::select(vec![
         0usize, 1, 2, 7, 8, 12, 13, 15, 16, 17, 31, 32, 33, 48, 63, 64, 65,
     ]);
     prop_oneof![
@@ -26,11 +26,11 @@ fn arb_column() -> impl Strategy<Value = Vec<Option<Vec<u8>>>> {
         prop::collection::vec(
             prop::option::weighted(
                 0.82,
-                boundary_lens.prop_flat_map(|len| prop::collection::vec(any::<u8>(), len)),
+                boundary_lengths.prop_flat_map(|len| prop::collection::vec(any::<u8>(), len)),
             ),
             0..90
         ),
-        // 2. Structured prefix + suffix (triggers PrefixDict / Stride8Prefix + Sym / Nibble16 + PFOR).
+        // 2. Structured prefix + suffix (triggers PrefixDictionary / Stride8Prefix + Sym / Nibble16 + PFOR).
         prop::collection::vec(
             (
                 0u8..4,
@@ -55,20 +55,20 @@ fn arb_column() -> impl Strategy<Value = Vec<Option<Vec<u8>>>> {
             items
                 .into_iter()
                 .enumerate()
-                .map(|(i, (p, opt_suf, make_dirty))| {
-                    opt_suf.map(|mut suf| {
-                        let mut row = prefixes[p as usize].to_vec();
-                        if make_dirty && i % 23 == 0 {
+                .map(|(row_idx, (prefix_idx, opt_suffix, make_dirty))| {
+                    opt_suffix.map(|mut suffix| {
+                        let mut row = prefixes[prefix_idx as usize].to_vec();
+                        if make_dirty && row_idx % 23 == 0 {
                             row.extend_from_slice(b"N/A!dirty");
                         } else {
-                            row.append(&mut suf);
+                            row.append(&mut suffix);
                         }
                         row
                     })
                 })
                 .collect()
         }),
-        // 3. Low-cardinality WholeDict with NULLs and "".
+        // 3. Low-cardinality WholeDictionary with NULLs and "".
         prop::collection::vec(
             prop::sample::select(vec![
                 None,
@@ -93,149 +93,195 @@ proptest! {
     /// against naive `Vec<Option<Vec<u8>>>` ground truth.
     #[test]
     fn differential_roundtrip_columnar_ref_and_queries(
-        col in arb_column(),
+        column in arbitrary_column(),
         checksum in any::<bool>(),
         use_u8_only in any::<bool>(),
         probe in prop::collection::vec(any::<u8>(), 0..20),
     ) {
-        let raw_slices: Vec<&[u8]> = col
+        let raw_slices: Vec<&[u8]> = column
             .iter()
-            .map(|o| o.as_deref().unwrap_or(&[]))
+            .map(|opt| opt.as_deref().unwrap_or(&[]))
             .collect();
-        let mask: Vec<bool> = col.iter().map(Option::is_some).collect();
-        let has_any_null = mask.iter().any(|&v| !v);
-        let val_bytes = build_validity(&mask);
+        let mask: Vec<bool> = column.iter().map(Option::is_some).collect();
+        let has_any_null = mask.iter().any(|&valid| !valid);
+        let validity_bytes = build_validity(&mask);
 
-        let cfg = crate::test_config(if use_u8_only { 256 } else { 1024 }, 2).with_checksum(checksum);
-        let codec = FrseCodec::with_config(cfg);
-        let blk = codec
-            .encode_nullable(&raw_slices, has_any_null.then_some(val_bytes.as_slice()))
+        let config = crate::test_config(if use_u8_only { 256 } else { 1024 }, 2)
+            .with_checksum(checksum);
+        let codec = FrseCodec::with_config(config);
+        let block = codec
+            .encode_nullable(&raw_slices, has_any_null.then_some(validity_bytes.as_slice()))
             .unwrap();
 
         // 1. Wire roundtrip + exact accounting + framing + FrseBlockRef parity.
-        let wire = blk.to_bytes();
-        prop_assert_eq!(blk.compressed_bytes(), wire.len());
-        let rt = FrseBlock::from_bytes(&wire, &ReadOptions::default()).unwrap();
-        prop_assert_eq!(rt.to_bytes(), wire.as_slice());
+        let wire = block.to_bytes();
+        prop_assert_eq!(block.compressed_bytes(), wire.len());
+        let roundtrip = FrseBlock::from_bytes(&wire, &ReadOptions::default()).unwrap();
+        prop_assert_eq!(roundtrip.to_bytes(), wire.as_slice());
 
-        let bref = if checksum {
+        let block_ref = if checksum {
             FrseBlockRef::from_bytes_checksummed(&wire, &ReadOptions::default()).unwrap()
         } else {
             FrseBlockRef::from_bytes(&wire, &ReadOptions::default()).unwrap()
         };
-        prop_assert_eq!(bref.num_rows(), col.len());
-        prop_assert_eq!(bref.null_count(), col.iter().filter(|o| o.is_none()).count());
+        prop_assert_eq!(block_ref.row_count(), column.len());
+        prop_assert_eq!(
+            block_ref.null_count(),
+            column.iter().filter(|opt| opt.is_none()).count()
+        );
 
         // 2. Sequential decode_all, range, indices, exact RA.
-        let mut out = Vec::new();
-        let mut offs = Vec::new();
-        rt.decode_all(&mut out, &mut offs);
-        prop_assert_eq!(offs.len(), col.len() + 1);
+        let mut decoded_data = Vec::new();
+        let mut offsets = Vec::new();
+        roundtrip.decode_all(&mut decoded_data, &mut offsets);
+        prop_assert_eq!(offsets.len(), column.len() + 1);
 
         let mut row_buf = Vec::new();
-        for (i, want) in col.iter().enumerate() {
-            prop_assert_eq!(rt.is_valid(i).unwrap(), want.is_some());
-            let got = &out[offs[i] as usize..offs[i + 1] as usize];
-            let valid = rt.decode_row(i, &mut row_buf).unwrap();
-            let mut exact = vec![0u8; want.as_ref().map_or(0, Vec::len)];
-            let exact_res = rt.decode_row_exact(i, &mut exact).unwrap();
-            let mut ref_exact = vec![0u8; want.as_ref().map_or(0, Vec::len)];
-            let ref_res = bref.decode_row_exact(i, &mut ref_exact).unwrap();
-            match want {
-                Some(w) => {
-                    prop_assert_eq!(got, w.as_slice());
+        for (row_idx, expected_opt) in column.iter().enumerate() {
+            prop_assert_eq!(roundtrip.is_valid(row_idx).unwrap(), expected_opt.is_some());
+            let actual = &decoded_data[offsets[row_idx] as usize..offsets[row_idx + 1] as usize];
+            let valid = roundtrip.decode_row(row_idx, &mut row_buf).unwrap();
+            let mut exact_buf = vec![0u8; expected_opt.as_ref().map_or(0, Vec::len)];
+            let exact_result = roundtrip.decode_row_exact(row_idx, &mut exact_buf).unwrap();
+            let mut ref_exact_buf = vec![0u8; expected_opt.as_ref().map_or(0, Vec::len)];
+            let ref_result = block_ref
+                .decode_row_exact(row_idx, &mut ref_exact_buf)
+                .unwrap();
+            match expected_opt {
+                Some(expected_bytes) => {
+                    prop_assert_eq!(actual, expected_bytes.as_slice());
                     prop_assert!(valid);
-                    prop_assert_eq!(row_buf.as_slice(), w.as_slice());
-                    prop_assert_eq!(exact_res, Some(w.len()));
-                    prop_assert_eq!(exact.as_slice(), w.as_slice());
-                    prop_assert_eq!(ref_res, Some(w.len()));
-                    prop_assert_eq!(ref_exact.as_slice(), w.as_slice());
+                    prop_assert_eq!(row_buf.as_slice(), expected_bytes.as_slice());
+                    prop_assert_eq!(exact_result, Some(expected_bytes.len()));
+                    prop_assert_eq!(exact_buf.as_slice(), expected_bytes.as_slice());
+                    prop_assert_eq!(ref_result, Some(expected_bytes.len()));
+                    prop_assert_eq!(ref_exact_buf.as_slice(), expected_bytes.as_slice());
                 }
                 None => {
-                    prop_assert!(got.is_empty());
+                    prop_assert!(actual.is_empty());
                     prop_assert!(!valid);
-                    prop_assert_eq!(exact_res, None);
-                    prop_assert_eq!(ref_res, None);
+                    prop_assert_eq!(exact_result, None);
+                    prop_assert_eq!(ref_result, None);
                 }
             }
         }
 
-        if !col.is_empty() {
-            let mid = col.len() / 2;
-            let mut rout = Vec::new();
-            let mut roffs = Vec::new();
-            rt.decode_range(mid..col.len(), &mut rout, &mut roffs).unwrap();
-            for (k, i) in (mid..col.len()).enumerate() {
-                let got = &rout[roffs[k] as usize..roffs[k + 1] as usize];
-                prop_assert_eq!(got, col[i].as_deref().unwrap_or(&[]));
+        if !column.is_empty() {
+            let mid = column.len() / 2;
+            let mut range_data = Vec::new();
+            let mut range_offsets = Vec::new();
+            roundtrip
+                .decode_range(mid..column.len(), &mut range_data, &mut range_offsets)
+                .unwrap();
+            for (local_idx, row_idx) in (mid..column.len()).enumerate() {
+                let actual =
+                    &range_data[range_offsets[local_idx] as usize..range_offsets[local_idx + 1] as usize];
+                prop_assert_eq!(actual, column[row_idx].as_deref().unwrap_or(&[]));
             }
 
-            let idxs: Vec<u32> = [col.len() - 1, 0, mid, 0].into_iter().map(|x| x as u32).collect();
-            let mut iout = Vec::new();
-            let mut ioffs = Vec::new();
-            rt.decode_indices(&idxs, &mut iout, &mut ioffs).unwrap();
-            for (k, &row_id) in idxs.iter().enumerate() {
-                let got = &iout[ioffs[k] as usize..ioffs[k + 1] as usize];
-                prop_assert_eq!(got, col[row_id as usize].as_deref().unwrap_or(&[]));
+            let indices: Vec<u32> = [column.len() - 1, 0, mid, 0]
+                .into_iter()
+                .map(|idx| idx as u32)
+                .collect();
+            let mut indexed_data = Vec::new();
+            let mut indexed_offsets = Vec::new();
+            roundtrip
+                .decode_indices(&indices, &mut indexed_data, &mut indexed_offsets)
+                .unwrap();
+            for (local_idx, &row_id) in indices.iter().enumerate() {
+                let actual = &indexed_data
+                    [indexed_offsets[local_idx] as usize..indexed_offsets[local_idx + 1] as usize];
+                prop_assert_eq!(actual, column[row_id as usize].as_deref().unwrap_or(&[]));
             }
         }
 
         // 3. Zone-map / pruning zero-false-negative invariant.
-        let true_min = col.iter().filter_map(Option::as_deref).min();
-        let true_max = col.iter().filter_map(Option::as_deref).max();
-        prop_assert_eq!(rt.min_value(), true_min);
-        prop_assert_eq!(rt.max_value(), true_max);
-        prop_assert_eq!(bref.min_value().unwrap(), true_min);
-        prop_assert_eq!(bref.max_value().unwrap(), true_max);
-        for row in col.iter().filter_map(Option::as_deref) {
-            prop_assert!(rt.might_contain(row));
-            prop_assert!(bref.might_contain(row).unwrap());
+        let true_min = column.iter().filter_map(Option::as_deref).min();
+        let true_max = column.iter().filter_map(Option::as_deref).max();
+        prop_assert_eq!(roundtrip.min_value(), true_min);
+        prop_assert_eq!(roundtrip.max_value(), true_max);
+        prop_assert_eq!(block_ref.min_value().unwrap(), true_min);
+        prop_assert_eq!(block_ref.max_value().unwrap(), true_max);
+        for row in column.iter().filter_map(Option::as_deref) {
+            prop_assert!(roundtrip.might_contain(row));
+            prop_assert!(block_ref.might_contain(row).unwrap());
         }
 
-        // 4. Filter operators with & without in_mask match naive ground truth.
-        let nw = col.len().div_ceil(64);
-        let alt_mask = vec![0x5555_AAAA_5555_AAAAu64; nw];
-        let mut bm = Vec::new();
-        for in_mask in [None, Some(alt_mask.as_slice())] {
-            let allowed = |i: usize| match in_mask {
+        // 4. Filter operators with & without selection_mask match naive ground truth.
+        let word_count = column.len().div_ceil(64);
+        let alternating_mask = vec![0x5555_AAAA_5555_AAAAu64; word_count];
+        let mut bitmap = Vec::new();
+        for selection_mask in [None, Some(alternating_mask.as_slice())] {
+            let is_allowed = |row_idx: usize| match selection_mask {
                 None => true,
-                Some(m) => (i >> 6) < m.len() && ((m[i >> 6] >> (i & 63)) & 1) != 0,
+                Some(mask_words) => {
+                    (row_idx >> 6) < mask_words.len()
+                        && ((mask_words[row_idx >> 6] >> (row_idx & 63)) & 1) != 0
+                }
             };
 
-            rt.filter_eq(&probe, in_mask, &mut bm);
-            for (i, opt) in col.iter().enumerate() {
-                prop_assert_eq!(bit_is_set(&bm, i), allowed(i) && opt.as_deref() == Some(probe.as_slice()));
+            roundtrip.filter_eq(&probe, selection_mask, &mut bitmap);
+            for (row_idx, opt_row) in column.iter().enumerate() {
+                prop_assert_eq!(
+                    bit_is_set(&bitmap, row_idx),
+                    is_allowed(row_idx) && opt_row.as_deref() == Some(probe.as_slice())
+                );
             }
-            rt.filter_ne(&probe, in_mask, &mut bm);
-            for (i, opt) in col.iter().enumerate() {
-                prop_assert_eq!(bit_is_set(&bm, i), allowed(i) && opt.as_deref().is_some_and(|r| r != probe.as_slice()));
+            roundtrip.filter_ne(&probe, selection_mask, &mut bitmap);
+            for (row_idx, opt_row) in column.iter().enumerate() {
+                prop_assert_eq!(
+                    bit_is_set(&bitmap, row_idx),
+                    is_allowed(row_idx)
+                        && opt_row.as_deref().is_some_and(|row| row != probe.as_slice())
+                );
             }
-            rt.filter_lt(&probe, in_mask, &mut bm);
-            for (i, opt) in col.iter().enumerate() {
-                prop_assert_eq!(bit_is_set(&bm, i), allowed(i) && opt.as_deref().is_some_and(|r| r < probe.as_slice()));
+            roundtrip.filter_lt(&probe, selection_mask, &mut bitmap);
+            for (row_idx, opt_row) in column.iter().enumerate() {
+                prop_assert_eq!(
+                    bit_is_set(&bitmap, row_idx),
+                    is_allowed(row_idx)
+                        && opt_row.as_deref().is_some_and(|row| row < probe.as_slice())
+                );
             }
-            rt.filter_le(&probe, in_mask, &mut bm);
-            for (i, opt) in col.iter().enumerate() {
-                prop_assert_eq!(bit_is_set(&bm, i), allowed(i) && opt.as_deref().is_some_and(|r| r <= probe.as_slice()));
+            roundtrip.filter_le(&probe, selection_mask, &mut bitmap);
+            for (row_idx, opt_row) in column.iter().enumerate() {
+                prop_assert_eq!(
+                    bit_is_set(&bitmap, row_idx),
+                    is_allowed(row_idx)
+                        && opt_row.as_deref().is_some_and(|row| row <= probe.as_slice())
+                );
             }
-            rt.filter_starts_with(&probe, in_mask, &mut bm);
-            for (i, opt) in col.iter().enumerate() {
-                prop_assert_eq!(bit_is_set(&bm, i), allowed(i) && opt.as_deref().is_some_and(|r| r.starts_with(&probe)));
+            roundtrip.filter_starts_with(&probe, selection_mask, &mut bitmap);
+            for (row_idx, opt_row) in column.iter().enumerate() {
+                prop_assert_eq!(
+                    bit_is_set(&bitmap, row_idx),
+                    is_allowed(row_idx)
+                        && opt_row.as_deref().is_some_and(|row| row.starts_with(&probe))
+                );
             }
-            rt.filter_ends_with(&probe, in_mask, &mut bm);
-            for (i, opt) in col.iter().enumerate() {
-                prop_assert_eq!(bit_is_set(&bm, i), allowed(i) && opt.as_deref().is_some_and(|r| r.ends_with(&probe)));
+            roundtrip.filter_ends_with(&probe, selection_mask, &mut bitmap);
+            for (row_idx, opt_row) in column.iter().enumerate() {
+                prop_assert_eq!(
+                    bit_is_set(&bitmap, row_idx),
+                    is_allowed(row_idx)
+                        && opt_row.as_deref().is_some_and(|row| row.ends_with(&probe))
+                );
             }
-            rt.filter_contains(&probe, in_mask, &mut bm);
-            for (i, opt) in col.iter().enumerate() {
-                let want = allowed(i) && opt.as_deref().is_some_and(|r| {
-                    probe.is_empty() || r.windows(probe.len()).any(|w| w == probe.as_slice())
-                });
-                prop_assert_eq!(bit_is_set(&bm, i), want);
+            roundtrip.filter_contains(&probe, selection_mask, &mut bitmap);
+            for (row_idx, opt_row) in column.iter().enumerate() {
+                let expected_match = is_allowed(row_idx)
+                    && opt_row.as_deref().is_some_and(|row| {
+                        probe.is_empty()
+                            || row.windows(probe.len()).any(|window| window == probe.as_slice())
+                    });
+                prop_assert_eq!(bit_is_set(&bitmap, row_idx), expected_match);
             }
-            rt.filter_is_null(in_mask, &mut bm);
-            for (i, opt) in col.iter().enumerate() {
-                prop_assert_eq!(bit_is_set(&bm, i), allowed(i) && opt.is_none());
+            roundtrip.filter_is_null(selection_mask, &mut bitmap);
+            for (row_idx, opt_row) in column.iter().enumerate() {
+                prop_assert_eq!(
+                    bit_is_set(&bitmap, row_idx),
+                    is_allowed(row_idx) && opt_row.is_none()
+                );
             }
         }
     }

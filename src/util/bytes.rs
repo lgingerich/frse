@@ -4,40 +4,40 @@
 /// Fast 8-byte word-wise longest common prefix length.
 #[inline]
 #[must_use]
-pub(crate) fn lcp_len(a: &[u8], b: &[u8]) -> usize {
-    let n = a.len().min(b.len());
-    let mut i = 0usize;
-    while i + 8 <= n {
-        let wa = u64::from_le_bytes([
-            a[i],
-            a[i + 1],
-            a[i + 2],
-            a[i + 3],
-            a[i + 4],
-            a[i + 5],
-            a[i + 6],
-            a[i + 7],
+pub(crate) fn lcp_len(left: &[u8], right: &[u8]) -> usize {
+    let min_len = left.len().min(right.len());
+    let mut offset = 0usize;
+    while offset + 8 <= min_len {
+        let left_word = u64::from_le_bytes([
+            left[offset],
+            left[offset + 1],
+            left[offset + 2],
+            left[offset + 3],
+            left[offset + 4],
+            left[offset + 5],
+            left[offset + 6],
+            left[offset + 7],
         ]);
-        let wb = u64::from_le_bytes([
-            b[i],
-            b[i + 1],
-            b[i + 2],
-            b[i + 3],
-            b[i + 4],
-            b[i + 5],
-            b[i + 6],
-            b[i + 7],
+        let right_word = u64::from_le_bytes([
+            right[offset],
+            right[offset + 1],
+            right[offset + 2],
+            right[offset + 3],
+            right[offset + 4],
+            right[offset + 5],
+            right[offset + 6],
+            right[offset + 7],
         ]);
-        let x = wa ^ wb;
-        if x != 0 {
-            return i + (x.trailing_zeros() >> 3) as usize;
+        let diff = left_word ^ right_word;
+        if diff != 0 {
+            return offset + (diff.trailing_zeros() >> 3) as usize;
         }
-        i += 8;
+        offset += 8;
     }
-    while i < n && a[i] == b[i] {
-        i += 1;
+    while offset < min_len && left[offset] == right[offset] {
+        offset += 1;
     }
-    i
+    offset
 }
 
 /// Choose a sampling stride coprime to `2, 3, 5` so periodic multi-format columns never alias.
@@ -47,23 +47,23 @@ pub(crate) fn coprime_stride(raw_stride: usize) -> usize {
     if raw_stride <= 1 {
         return 1;
     }
-    let mut s = raw_stride | 1;
-    while s.is_multiple_of(3) || s.is_multiple_of(5) {
-        s += 2;
+    let mut stride = raw_stride | 1;
+    while stride.is_multiple_of(3) || stride.is_multiple_of(5) {
+        stride += 2;
     }
-    s
+    stride
 }
 
 /// 64-bit FNV-1a hash of a byte slice.
 #[inline]
 #[must_use]
 pub(crate) fn fnv1a_64(bytes: &[u8]) -> u64 {
-    let mut h = 0xCBF2_9CE4_8422_2325u64;
-    for &b in bytes {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0000_0100_0000_01B3);
+    let mut hash = 0xCBF2_9CE4_8422_2325u64;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01B3);
     }
-    h
+    hash
 }
 
 /// Non-zero 64-bit FNV-1a hash across concatenated byte-slice parts (LSB forced to `1` for
@@ -71,197 +71,216 @@ pub(crate) fn fnv1a_64(bytes: &[u8]) -> u64 {
 #[inline(always)]
 #[must_use]
 pub(crate) fn fnv64_parts(parts: &[&[u8]]) -> u64 {
-    let mut h = 0xCBF2_9CE4_8422_2325u64;
+    let mut hash = 0xCBF2_9CE4_8422_2325u64;
     for part in parts {
-        for &b in *part {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(0x0000_0100_0000_01B3);
+        for &byte in *part {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01B3);
         }
     }
-    h | 1
+    hash | 1
 }
 
 #[inline(always)]
-fn sipround(v0: &mut u64, v1: &mut u64, v2: &mut u64, v3: &mut u64) {
-    *v0 = v0.wrapping_add(*v1);
-    *v1 = v1.rotate_left(13);
-    *v1 ^= *v0;
-    *v0 = v0.rotate_left(32);
-    *v2 = v2.wrapping_add(*v3);
-    *v3 = v3.rotate_left(16);
-    *v3 ^= *v2;
-    *v0 = v0.wrapping_add(*v3);
-    *v3 = v3.rotate_left(21);
-    *v3 ^= *v0;
-    *v2 = v2.wrapping_add(*v1);
-    *v1 = v1.rotate_left(17);
-    *v1 ^= *v2;
-    *v2 = v2.rotate_left(32);
+fn sipround(state0: &mut u64, state1: &mut u64, state2: &mut u64, state3: &mut u64) {
+    *state0 = state0.wrapping_add(*state1);
+    *state1 = state1.rotate_left(13);
+    *state1 ^= *state0;
+    *state0 = state0.rotate_left(32);
+    *state2 = state2.wrapping_add(*state3);
+    *state3 = state3.rotate_left(16);
+    *state3 ^= *state2;
+    *state0 = state0.wrapping_add(*state3);
+    *state3 = state3.rotate_left(21);
+    *state3 ^= *state0;
+    *state2 = state2.wrapping_add(*state1);
+    *state1 = state1.rotate_left(17);
+    *state1 ^= *state2;
+    *state2 = state2.rotate_left(32);
 }
 
 /// Deterministic keyed SipHash-2-4-128 (Aumasson & Bernstein 128-bit variant, little-endian `u128`).
 #[inline]
 #[must_use]
-pub(crate) fn siphash24_128_keyed(bytes: &[u8], k0: u64, k1: u64) -> u128 {
-    let mut v0 = 0x736f_6d65_7073_6575u64 ^ k0;
-    let mut v1 = 0x646f_7261_6e64_6f6du64 ^ k1 ^ 0xee;
-    let mut v2 = 0x6c79_6765_6e65_7261u64 ^ k0;
-    let mut v3 = 0x7465_6462_7974_6573u64 ^ k1;
+pub(crate) fn siphash24_128_keyed(bytes: &[u8], key0: u64, key1: u64) -> u128 {
+    let mut state0 = 0x736f_6d65_7073_6575u64 ^ key0;
+    let mut state1 = 0x646f_7261_6e64_6f6du64 ^ key1 ^ 0xee;
+    let mut state2 = 0x6c79_6765_6e65_7261u64 ^ key0;
+    let mut state3 = 0x7465_6462_7974_6573u64 ^ key1;
 
     let (chunks, tail) = bytes.as_chunks::<8>();
     for chunk in chunks {
-        let m = u64::from_le_bytes(*chunk);
-        v3 ^= m;
-        sipround(&mut v0, &mut v1, &mut v2, &mut v3);
-        sipround(&mut v0, &mut v1, &mut v2, &mut v3);
-        v0 ^= m;
+        let word = u64::from_le_bytes(*chunk);
+        state3 ^= word;
+        sipround(&mut state0, &mut state1, &mut state2, &mut state3);
+        sipround(&mut state0, &mut state1, &mut state2, &mut state3);
+        state0 ^= word;
     }
 
-    let mut last = ((bytes.len() as u64) & 0xff) << 56;
-    for (i, &b) in tail.iter().enumerate() {
-        last |= u64::from(b) << (i * 8);
+    let mut last_word = ((bytes.len() as u64) & 0xff) << 56;
+    for (byte_idx, &byte) in tail.iter().enumerate() {
+        last_word |= u64::from(byte) << (byte_idx * 8);
     }
-    v3 ^= last;
-    sipround(&mut v0, &mut v1, &mut v2, &mut v3);
-    sipround(&mut v0, &mut v1, &mut v2, &mut v3);
-    v0 ^= last;
+    state3 ^= last_word;
+    sipround(&mut state0, &mut state1, &mut state2, &mut state3);
+    sipround(&mut state0, &mut state1, &mut state2, &mut state3);
+    state0 ^= last_word;
 
-    v2 ^= 0xee;
-    sipround(&mut v0, &mut v1, &mut v2, &mut v3);
-    sipround(&mut v0, &mut v1, &mut v2, &mut v3);
-    sipround(&mut v0, &mut v1, &mut v2, &mut v3);
-    sipround(&mut v0, &mut v1, &mut v2, &mut v3);
-    let h0 = v0 ^ v1 ^ v2 ^ v3;
+    state2 ^= 0xee;
+    sipround(&mut state0, &mut state1, &mut state2, &mut state3);
+    sipround(&mut state0, &mut state1, &mut state2, &mut state3);
+    sipround(&mut state0, &mut state1, &mut state2, &mut state3);
+    sipround(&mut state0, &mut state1, &mut state2, &mut state3);
+    let hash_lo = state0 ^ state1 ^ state2 ^ state3;
 
-    v1 ^= 0xdd;
-    sipround(&mut v0, &mut v1, &mut v2, &mut v3);
-    sipround(&mut v0, &mut v1, &mut v2, &mut v3);
-    sipround(&mut v0, &mut v1, &mut v2, &mut v3);
-    sipround(&mut v0, &mut v1, &mut v2, &mut v3);
-    let h1 = v0 ^ v1 ^ v2 ^ v3;
+    state1 ^= 0xdd;
+    sipround(&mut state0, &mut state1, &mut state2, &mut state3);
+    sipround(&mut state0, &mut state1, &mut state2, &mut state3);
+    sipround(&mut state0, &mut state1, &mut state2, &mut state3);
+    sipround(&mut state0, &mut state1, &mut state2, &mut state3);
+    let hash_hi = state0 ^ state1 ^ state2 ^ state3;
 
-    u128::from(h0) | (u128::from(h1) << 64)
+    u128::from(hash_lo) | (u128::from(hash_hi) << 64)
 }
 
 /// Deterministic 128-bit SipHash-2-4-128 fingerprint with fixed FRSE domain keys.
 #[inline]
 #[must_use]
 pub(crate) fn siphash24_128(bytes: &[u8]) -> u128 {
-    const FRSE_SIP_K0: u64 = 0x4652_5345_5359_4d31; // "FRSESYM1"
-    const FRSE_SIP_K1: u64 = 0x5345_4544_4449_4354; // "SEEDDICT"
-    siphash24_128_keyed(bytes, FRSE_SIP_K0, FRSE_SIP_K1)
+    const FRSE_SIP_KEY0: u64 = 0x4652_5345_5359_4d31; // "FRSESYM1"
+    const FRSE_SIP_KEY1: u64 = 0x5345_4544_4449_4354; // "SEEDDICT"
+    siphash24_128_keyed(bytes, FRSE_SIP_KEY0, FRSE_SIP_KEY1)
 }
 
 /// Population count of a 256-bit byte-presence bitmask.
 #[inline]
 #[must_use]
 pub(crate) fn mask_popcount(mask: [u64; 4]) -> u32 {
-    mask.iter().map(|m| m.count_ones()).sum()
+    mask.iter().map(|word| word.count_ones()).sum()
 }
 
 /// Zero-sized byte normalizer for allocation-free exact and ASCII case-insensitive Two-Way search.
-trait ByteNorm {
-    fn norm(b: u8) -> u8;
+trait ByteNormalizer {
+    fn normalize(byte: u8) -> u8;
 }
 
 struct ExactByte;
-impl ByteNorm for ExactByte {
+impl ByteNormalizer for ExactByte {
     #[inline(always)]
-    fn norm(b: u8) -> u8 {
-        b
+    fn normalize(byte: u8) -> u8 {
+        byte
     }
 }
 
 struct AsciiLowerByte;
-impl ByteNorm for AsciiLowerByte {
+impl ByteNormalizer for AsciiLowerByte {
     #[inline(always)]
-    fn norm(b: u8) -> u8 {
-        b.to_ascii_lowercase()
+    fn normalize(byte: u8) -> u8 {
+        byte.to_ascii_lowercase()
     }
 }
 
 /// Maximal suffix helper for Crochemore-Perrin Two-Way substring search.
 #[inline]
-fn two_way_max_suffix<N: ByteNorm>(needle: &[u8], reverse: bool) -> (usize, usize) {
-    let m = needle.len();
-    let mut ms = usize::MAX; // represents -1
-    let mut j = 0usize;
-    let mut k = 1usize;
-    let mut p = 1usize;
-    while j + k < m {
-        let a = N::norm(needle[j + k]);
-        let b = N::norm(needle[ms.wrapping_add(k)]);
-        let less = if reverse { a > b } else { a < b };
-        if less {
-            j += k;
-            k = 1;
-            p = j.wrapping_sub(ms);
-        } else if a == b {
-            if k != p {
-                k += 1;
+fn two_way_max_suffix<N: ByteNormalizer>(needle: &[u8], reverse: bool) -> (usize, usize) {
+    let needle_len = needle.len();
+    let mut max_suffix = usize::MAX; // represents -1
+    let mut candidate = 0usize;
+    let mut offset = 1usize;
+    let mut period = 1usize;
+    while candidate + offset < needle_len {
+        let candidate_byte = N::normalize(needle[candidate + offset]);
+        let suffix_byte = N::normalize(needle[max_suffix.wrapping_add(offset)]);
+        let is_smaller = if reverse {
+            candidate_byte > suffix_byte
+        } else {
+            candidate_byte < suffix_byte
+        };
+        if is_smaller {
+            candidate += offset;
+            offset = 1;
+            period = candidate.wrapping_sub(max_suffix);
+        } else if candidate_byte == suffix_byte {
+            if offset != period {
+                offset += 1;
             } else {
-                j += p;
-                k = 1;
+                candidate += period;
+                offset = 1;
             }
         } else {
-            ms = j;
-            j = ms + 1;
-            k = 1;
-            p = 1;
+            max_suffix = candidate;
+            candidate = max_suffix + 1;
+            offset = 1;
+            period = 1;
         }
     }
-    (ms.wrapping_add(1), p)
+    (max_suffix.wrapping_add(1), period)
 }
 
 /// Crochemore-Perrin Two-Way substring search: `O(n + m)` worst-case time, `O(1)` space,
 /// zero heap allocation for both exact and ASCII case-insensitive matching.
-fn find_substring_two_way<N: ByteNorm>(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    let m = needle.len();
-    let max_pos = haystack.len() - m;
-    let (ell1, p1) = two_way_max_suffix::<N>(needle, false);
-    let (ell2, p2) = two_way_max_suffix::<N>(needle, true);
-    let (ell, p) = if ell1 > ell2 { (ell1, p1) } else { (ell2, p2) };
+fn find_substring_two_way<N: ByteNormalizer>(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    let needle_len = needle.len();
+    let max_pos = haystack.len() - needle_len;
+    let (split_forward, period_forward) = two_way_max_suffix::<N>(needle, false);
+    let (split_reverse, period_reverse) = two_way_max_suffix::<N>(needle, true);
+    let (split, period) = if split_forward > split_reverse {
+        (split_forward, period_forward)
+    } else {
+        (split_reverse, period_reverse)
+    };
 
-    let prefix_periodic = (0..ell).all(|k| N::norm(needle[k]) == N::norm(needle[p + k]));
+    let prefix_periodic =
+        (0..split).all(|idx| N::normalize(needle[idx]) == N::normalize(needle[period + idx]));
     if prefix_periodic {
         let mut pos = 0usize;
         let mut memory = 0usize;
         while pos <= max_pos {
-            let mut i = ell.max(memory);
-            while i < m && N::norm(needle[i]) == N::norm(haystack[pos + i]) {
-                i += 1;
+            let mut right_idx = split.max(memory);
+            while right_idx < needle_len
+                && N::normalize(needle[right_idx]) == N::normalize(haystack[pos + right_idx])
+            {
+                right_idx += 1;
             }
-            if i < m {
-                pos += i - ell + 1;
+            if right_idx < needle_len {
+                pos += right_idx - split + 1;
                 memory = 0;
             } else {
-                let mut j = ell;
-                while j > memory && N::norm(needle[j - 1]) == N::norm(haystack[pos + j - 1]) {
-                    j -= 1;
+                let mut left_idx = split;
+                while left_idx > memory
+                    && N::normalize(needle[left_idx - 1])
+                        == N::normalize(haystack[pos + left_idx - 1])
+                {
+                    left_idx -= 1;
                 }
-                if j <= memory {
+                if left_idx <= memory {
                     return Some(pos);
                 }
-                pos += p;
-                memory = m - p;
+                pos += period;
+                memory = needle_len - period;
             }
         }
     } else {
-        let shift = ell.max(m - ell) + 1;
+        let shift = split.max(needle_len - split) + 1;
         let mut pos = 0usize;
         while pos <= max_pos {
-            let mut i = ell;
-            while i < m && N::norm(needle[i]) == N::norm(haystack[pos + i]) {
-                i += 1;
+            let mut right_idx = split;
+            while right_idx < needle_len
+                && N::normalize(needle[right_idx]) == N::normalize(haystack[pos + right_idx])
+            {
+                right_idx += 1;
             }
-            if i < m {
-                pos += i - ell + 1;
+            if right_idx < needle_len {
+                pos += right_idx - split + 1;
             } else {
-                let mut j = ell;
-                while j > 0 && N::norm(needle[j - 1]) == N::norm(haystack[pos + j - 1]) {
-                    j -= 1;
+                let mut left_idx = split;
+                while left_idx > 0
+                    && N::normalize(needle[left_idx - 1])
+                        == N::normalize(haystack[pos + left_idx - 1])
+                {
+                    left_idx -= 1;
                 }
-                if j == 0 {
+                if left_idx == 0 {
                     return Some(pos);
                 }
                 pos += shift;
@@ -275,26 +294,26 @@ fn find_substring_two_way<N: ByteNorm>(haystack: &[u8], needle: &[u8]) -> Option
 #[inline]
 #[must_use]
 pub(crate) fn find_substring_pos(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    let m = needle.len();
-    if m == 0 {
+    let needle_len = needle.len();
+    if needle_len == 0 {
         return Some(0);
     }
-    if m > haystack.len() {
+    if needle_len > haystack.len() {
         return None;
     }
-    let first = needle[0];
-    if m == 1 {
-        return haystack.iter().position(|&b| b == first);
+    let first_byte = needle[0];
+    if needle_len == 1 {
+        return haystack.iter().position(|&byte| byte == first_byte);
     }
-    if m <= 4 {
-        let last_b = needle[m - 1];
-        let max_i = haystack.len() - m;
-        for i in 0..=max_i {
-            if haystack[i] == first
-                && haystack[i + m - 1] == last_b
-                && haystack[i..i + m] == *needle
+    if needle_len <= 4 {
+        let last_byte = needle[needle_len - 1];
+        let max_pos = haystack.len() - needle_len;
+        for pos in 0..=max_pos {
+            if haystack[pos] == first_byte
+                && haystack[pos + needle_len - 1] == last_byte
+                && haystack[pos..pos + needle_len] == *needle
             {
-                return Some(i);
+                return Some(pos);
             }
         }
         return None;
@@ -309,11 +328,11 @@ pub(crate) fn slice_contains(haystack: &[u8], needle: &[u8]) -> bool {
     find_substring_pos(haystack, needle).is_some()
 }
 
-/// ASCII case-insensitive equality (`a.eq_ignore_ascii_case(b)`).
+/// ASCII case-insensitive equality (`left.eq_ignore_ascii_case(right)`).
 #[inline]
 #[must_use]
-pub(crate) fn ascii_eq_ignore_case(a: &[u8], b: &[u8]) -> bool {
-    a.eq_ignore_ascii_case(b)
+pub(crate) fn ascii_eq_ignore_case(left: &[u8], right: &[u8]) -> bool {
+    left.eq_ignore_ascii_case(right)
 }
 
 /// ASCII case-insensitive prefix check.
@@ -336,24 +355,26 @@ pub(crate) fn ascii_ends_with_ignore_case(haystack: &[u8], suffix: &[u8]) -> boo
 #[inline]
 #[must_use]
 pub(crate) fn ascii_contains_ignore_case(haystack: &[u8], needle: &[u8]) -> bool {
-    let m = needle.len();
-    if m == 0 {
+    let needle_len = needle.len();
+    if needle_len == 0 {
         return true;
     }
-    if m > haystack.len() {
+    if needle_len > haystack.len() {
         return false;
     }
-    let first_lo = needle[0].to_ascii_lowercase();
-    if m == 1 {
-        return haystack.iter().any(|&b| b.to_ascii_lowercase() == first_lo);
+    let first_lower = needle[0].to_ascii_lowercase();
+    if needle_len == 1 {
+        return haystack
+            .iter()
+            .any(|&byte| byte.to_ascii_lowercase() == first_lower);
     }
-    if m <= 8 {
-        let last_lo = needle[m - 1].to_ascii_lowercase();
-        let max_i = haystack.len() - m;
-        for i in 0..=max_i {
-            if haystack[i].to_ascii_lowercase() == first_lo
-                && haystack[i + m - 1].to_ascii_lowercase() == last_lo
-                && haystack[i..i + m].eq_ignore_ascii_case(needle)
+    if needle_len <= 8 {
+        let last_lower = needle[needle_len - 1].to_ascii_lowercase();
+        let max_pos = haystack.len() - needle_len;
+        for pos in 0..=max_pos {
+            if haystack[pos].to_ascii_lowercase() == first_lower
+                && haystack[pos + needle_len - 1].to_ascii_lowercase() == last_lower
+                && haystack[pos..pos + needle_len].eq_ignore_ascii_case(needle)
             {
                 return true;
             }
@@ -367,7 +388,7 @@ pub(crate) fn ascii_contains_ignore_case(haystack: &[u8], needle: &[u8]) -> bool
 /// with `prefix`, or `None` if `prefix` consists solely of `0xFF` bytes (or is empty).
 #[must_use]
 pub(crate) fn next_prefix_upper_bound(prefix: &[u8]) -> Option<Vec<u8>> {
-    let pos = prefix.iter().rposition(|&b| b != 0xFF)?;
+    let pos = prefix.iter().rposition(|&byte| byte != 0xFF)?;
     let mut upper = prefix[..=pos].to_vec();
     upper[pos] += 1;
     Some(upper)
@@ -380,8 +401,8 @@ mod tests {
     #[test]
     fn siphash24_128_reference_vectors() {
         // Official SipHash-2-4-128 test vectors (Aumasson & Bernstein, k = 00..0f, msg = 00..len-1).
-        let k0 = 0x0706_0504_0302_0100u64;
-        let k1 = 0x0f0e_0d0c_0b0a_0908u64;
+        let key0 = 0x0706_0504_0302_0100u64;
+        let key1 = 0x0f0e_0d0c_0b0a_0908u64;
         let expected: [[u8; 16]; 4] = [
             [
                 0xa3, 0x81, 0x7f, 0x04, 0xba, 0x25, 0xa8, 0xe6, 0x6d, 0xf6, 0x72, 0x14, 0xc7, 0x55,
@@ -400,20 +421,25 @@ mod tests {
                 0xed, 0x51,
             ],
         ];
-        let buf: Vec<u8> = (0u8..64).collect();
-        for (len, exp) in expected.iter().enumerate() {
-            let got = siphash24_128_keyed(&buf[..len], k0, k1).to_le_bytes();
-            assert_eq!(&got, exp, "siphash24-128 mismatch at len={len}");
+        let input_buf: Vec<u8> = (0u8..64).collect();
+        for (len, expected_bytes) in expected.iter().enumerate() {
+            let actual = siphash24_128_keyed(&input_buf[..len], key0, key1).to_le_bytes();
+            assert_eq!(
+                &actual, expected_bytes,
+                "siphash24-128 mismatch at len={len}"
+            );
         }
     }
 
     #[test]
     fn two_way_matches_naive_across_binary_patterns() {
-        fn naive(h: &[u8], n: &[u8]) -> Option<usize> {
-            if n.is_empty() {
+        fn naive_find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+            if needle.is_empty() {
                 return Some(0);
             }
-            h.windows(n.len()).position(|w| w == n)
+            haystack
+                .windows(needle.len())
+                .position(|window| window == needle)
         }
 
         let haystacks: &[&[u8]] = &[
@@ -438,14 +464,22 @@ mod tests {
             Some(1)
         );
         for bits in 0u8..128 {
-            let mut needle = [0u8; 7];
-            for (i, slot) in needle.iter_mut().enumerate() {
-                *slot = if (bits >> i) & 1 == 1 { b'b' } else { b'a' };
+            let mut needle_buf = [0u8; 7];
+            for (bit_idx, slot) in needle_buf.iter_mut().enumerate() {
+                *slot = if (bits >> bit_idx) & 1 == 1 {
+                    b'b'
+                } else {
+                    b'a'
+                };
             }
             for len in [5usize, 6, 7] {
-                let n = &needle[..len];
-                for &h in haystacks {
-                    assert_eq!(find_substring_pos(h, n), naive(h, n), "h={h:?}, n={n:?}");
+                let needle = &needle_buf[..len];
+                for &haystack in haystacks {
+                    assert_eq!(
+                        find_substring_pos(haystack, needle),
+                        naive_find(haystack, needle),
+                        "haystack={haystack:?}, needle={needle:?}"
+                    );
                 }
             }
         }
@@ -462,7 +496,7 @@ mod tests {
     }
 
     #[test]
-    fn ascii_ci_and_next_prefix_helpers() {
+    fn ascii_case_insensitive_and_next_prefix_helpers() {
         assert!(ascii_contains_ignore_case(b"Hello World", b"WORLD"));
         assert!(ascii_contains_ignore_case(
             b"prefix/Api/V2/Users/Profile",
@@ -470,22 +504,22 @@ mod tests {
         ));
         assert!(!ascii_contains_ignore_case(b"Hello", b"World"));
         // Long periodic needle exercises zero-allocation Two-Way ASCII-CI path.
-        let mut hay = b"aBaBaBaBaBaBaBaBaBaBaB".to_vec();
-        assert!(!ascii_contains_ignore_case(&hay, b"ABABABABABAC"));
-        hay.extend_from_slice(b"aC");
-        assert!(ascii_contains_ignore_case(&hay, b"ABABABABABAC"));
+        let mut haystack = b"aBaBaBaBaBaBaBaBaBaBaB".to_vec();
+        assert!(!ascii_contains_ignore_case(&haystack, b"ABABABABABAC"));
+        haystack.extend_from_slice(b"aC");
+        assert!(ascii_contains_ignore_case(&haystack, b"ABABABABABAC"));
         // Adversarial periodic linear-time ASCII-CI check.
-        let mut big_hay = vec![b'a'; 20_000];
-        for (i, b) in big_hay.iter_mut().enumerate() {
-            if i & 1 == 1 {
-                *b = b'A';
+        let mut big_haystack = vec![b'a'; 20_000];
+        for (idx, byte) in big_haystack.iter_mut().enumerate() {
+            if idx & 1 == 1 {
+                *byte = b'A';
             }
         }
         let mut big_needle = vec![b'A'; 10_000];
         big_needle.push(b'z');
-        assert!(!ascii_contains_ignore_case(&big_hay, &big_needle));
-        big_hay[15_000] = b'Z';
-        assert!(ascii_contains_ignore_case(&big_hay, &big_needle));
+        assert!(!ascii_contains_ignore_case(&big_haystack, &big_needle));
+        big_haystack[15_000] = b'Z';
+        assert!(ascii_contains_ignore_case(&big_haystack, &big_needle));
 
         assert_eq!(next_prefix_upper_bound(b"abc"), Some(b"abd".to_vec()));
         assert_eq!(next_prefix_upper_bound(&[b'a', 0xFF]), Some(vec![b'b']));

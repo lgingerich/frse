@@ -5,7 +5,7 @@ fn main() {
         panic!("CARGO_MANIFEST_DIR not set");
     };
     let manifest_dir = PathBuf::from(manifest);
-    let Some(root) = manifest_dir.parent().and_then(|p| p.parent()) else {
+    let Some(root) = manifest_dir.parent().and_then(|parent| parent.parent()) else {
         panic!("workspace root not found");
     };
     let vendor = root.join(".bench_vendor");
@@ -22,7 +22,7 @@ fn main() {
     let optfsst_build = vendor.join("build_optfsst");
     let onpair_dir = vendor.join("onpair_cpp");
     let onpair_build = vendor.join("build_onpair");
-    let boost_inc = onpair_build.join("_deps/boost-src/libs");
+    let boost_include_dir = onpair_build.join("_deps/boost-src/libs");
 
     println!("cargo:rerun-if-changed=cpp/shim_fsst8.cpp");
     println!("cargo:rerun-if-changed=cpp/shim_fsst12.cpp");
@@ -54,8 +54,8 @@ fn main() {
         .compile("off_fsst12_shim");
 
     // 3. OnPair C++ shim (links prebuilt build_onpair/lib/libonpair.a)
-    let mut op_build = cc::Build::new();
-    op_build
+    let mut onpair_cc_build = cc::Build::new();
+    onpair_cc_build
         .cpp(true)
         .std("c++20")
         .opt_level(3)
@@ -65,15 +65,15 @@ fn main() {
         .include(onpair_dir.join("include"));
 
     // Add all Boost header subdirectories fetched by OnPair's CMake
-    if let Ok(entries) = std::fs::read_dir(&boost_inc) {
+    if let Ok(entries) = std::fs::read_dir(&boost_include_dir) {
         for entry in entries.flatten() {
-            let inc = entry.path().join("include");
-            if inc.is_dir() {
-                op_build.include(inc);
+            let include_dir = entry.path().join("include");
+            if include_dir.is_dir() {
+                onpair_cc_build.include(include_dir);
             }
         }
     }
-    op_build
+    onpair_cc_build
         .file("cpp/shim_onpair.cpp")
         .compile("off_onpair_shim");
 

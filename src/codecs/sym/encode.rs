@@ -2,14 +2,14 @@
 //!
 //! Uses a single generic greedy encoder parameterized by the 2-byte lookup strategy:
 //! - single-slice encoding uses an L1d open-addressed [`Short2Map`];
-//! - batch uniform row encoding reuses the unified [`SymScratch`] 64K direct `[u16; 65536]` LUT
+//! - batch uniform row encoding reuses the unified [`SymbolTrainScratch`] 64K direct `[u16; 65536]` LUT
 //!   with sparse setup/teardown, emitting a continuous bit-packed token stream for `U12`.
 
 use std::sync::Arc;
 
 use super::index::{PhraseIndex, Short2Map, read_le_prefix8};
-use super::train::{SymScratchSlot, with_sym_scratch};
-use super::{SymDict, SymWidth};
+use super::train::{SymbolScratchSlot, with_symbol_scratch};
+use super::{SymbolTable, SymbolWidth};
 use crate::util::input::RowSource;
 
 /// Zero-cost abstraction over the 2-byte symbol lookup table (`Short2Map` vs 64K direct LUT).
@@ -33,8 +33,8 @@ impl Short2Lookup for [u16] {
 
 /// O(1) lossless 4-way cache-line `Hash3` (+ overflow) + `Short2` zero-escape encoder.
 #[derive(Debug, Clone)]
-pub(crate) struct SymEncoder {
-    dict: Arc<SymDict>,
+pub(crate) struct SymbolEncoder {
+    table: Arc<SymbolTable>,
     /// Single-byte direct map (`byte -> code`). Valid for every byte present in the block.
     single: [u16; 256],
     /// Compact L1d-resident 2-byte LUT (`key16 -> code`, `u16::MAX` if absent).
@@ -44,11 +44,11 @@ pub(crate) struct SymEncoder {
     index: PhraseIndex,
 }
 
-impl SymEncoder {
+impl SymbolEncoder {
     #[must_use]
     pub(crate) fn empty() -> Self {
         Self {
-            dict: Arc::new(SymDict::empty()),
+            table: Arc::new(SymbolTable::empty()),
             single: [u16::MAX; 256],
             short2: Short2Map::empty(),
             short2_entries: Vec::new(),
@@ -56,12 +56,12 @@ impl SymEncoder {
         }
     }
 
-    /// Build a [`SymEncoder`] sharing an [`Arc<SymDict>`] (zero phrase-buffer duplication).
+    /// Build a [`SymbolEncoder`] sharing an [`Arc<SymbolTable>`] (zero phrase-buffer duplication).
     #[must_use]
-    pub(crate) fn from_dict(dict: Arc<SymDict>) -> Self {
-        if dict.n_syms == 0 {
+    pub(crate) fn from_table(dict: Arc<SymbolTable>) -> Self {
+        if dict.symbol_count == 0 {
             return Self {
-                dict,
+                table: dict,
                 single: [u16::MAX; 256],
                 short2: Short2Map::empty(),
                 short2_entries: Vec::new(),
@@ -69,26 +69,26 @@ impl SymEncoder {
             };
         }
         let mut single = [u16::MAX; 256];
-        let mut short2_entries: Vec<(u16, u16)> = Vec::with_capacity(dict.n_syms.min(512));
-        let mut long_syms: Vec<(u8, u16)> = Vec::with_capacity(dict.n_syms);
+        let mut short2_entries: Vec<(u16, u16)> = Vec::with_capacity(dict.symbol_count.min(512));
+        let mut long_syms: Vec<(u8, u16)> = Vec::with_capacity(dict.symbol_count);
 
-        for id in 0..dict.n_syms {
-            let len = dict.lens_pad[id];
-            let entry = &dict.table16[id];
+        for symbol_id in 0..dict.symbol_count {
+            let len = dict.lens_pad[symbol_id];
+            let entry = &dict.table16[symbol_id];
             if len == 1 {
-                single[usize::from(entry[0])] = id as u16;
+                single[usize::from(entry[0])] = symbol_id as u16;
             } else if len == 2 {
                 let key = u16::from(entry[0]) | (u16::from(entry[1]) << 8);
-                short2_entries.push((key, id as u16));
+                short2_entries.push((key, symbol_id as u16));
             } else if len >= 3 {
-                long_syms.push((len, id as u16));
+                long_syms.push((len, symbol_id as u16));
             }
         }
 
         let short2 = Short2Map::build(&short2_entries);
-        let index = PhraseIndex::build_from_dict(&dict, &mut long_syms);
+        let index = PhraseIndex::build_from_table(&dict, &mut long_syms);
         Self {
-            dict,
+            table: dict,
             single,
             short2,
             short2_entries,
@@ -100,22 +100,23 @@ impl SymEncoder {
     #[inline]
     #[must_use]
     pub(crate) fn is_empty(&self) -> bool {
-        self.dict.n_syms == 0
+        self.table.symbol_count == 0
     }
 
     /// True iff every byte in `src` has a single-byte fallback code in this encoder.
     #[inline]
     #[must_use]
     pub(crate) fn covers_all_bytes(&self, src: &[u8]) -> bool {
-        src.iter().all(|&b| self.single[usize::from(b)] != u16::MAX)
+        src.iter()
+            .all(|&byte| self.single[usize::from(byte)] != u16::MAX)
     }
 
     /// True iff every byte in every valid row of `rows` has a single-byte fallback code.
     #[inline]
     #[must_use]
     pub(crate) fn covers_all_source<'a, R: RowSource<'a>>(&self, rows: &R) -> bool {
-        for i in 0..rows.len() {
-            if rows.is_valid(i) && !self.covers_all_bytes(rows.row(i)) {
+        for row_idx in 0..rows.len() {
+            if rows.is_valid(row_idx) && !self.covers_all_bytes(rows.row(row_idx)) {
                 return false;
             }
         }
@@ -126,9 +127,9 @@ impl SymEncoder {
     #[inline]
     pub(crate) fn encode(&self, src: &[u8], out: &mut Vec<u8>) {
         out.clear();
-        match self.dict.width {
-            SymWidth::U8 => self.encode_u8_with(src, &self.short2, out),
-            SymWidth::U12 => {
+        match self.table.width {
+            SymbolWidth::U8 => self.encode_u8_with(src, &self.short2, out),
+            SymbolWidth::U12 => {
                 let mut pending = u16::MAX;
                 let mut total_tokens = 0u32;
                 self.encode_u12_stream(src, &self.short2, out, &mut pending, &mut total_tokens);
@@ -139,21 +140,21 @@ impl SymEncoder {
         }
     }
 
-    /// Batch-encode all rows of a uniform `Sym` block using the unified 1-load direct
+    /// Batch-encode all rows of a uniform `Symbol` block using the unified 1-load direct
     /// `[u16; 65536]` 2-byte LUT (zero heap alloc, sparse setup/teardown).
     ///
-    /// When `scratch` is `Some`, uses the caller-provided [`SymScratch`] with zero TLS access.
+    /// When `scratch` is `Some`, uses the caller-provided [`SymbolTrainScratch`] with zero TLS access.
     ///
     /// Records **token offsets** (`num_rows + 1` entries) in `row_token_offsets`:
-    /// - for `SymWidth::U8`, 1 token == 1 byte (`payload.len() == total_tokens`);
-    /// - for `SymWidth::U12`, tokens are packed continuously across row boundaries with zero
+    /// - for `SymbolWidth::U8`, 1 token == 1 byte (`payload.len() == total_tokens`);
+    /// - for `SymbolWidth::U12`, tokens are packed continuously across row boundaries with zero
     ///   per-row alignment padding (`payload.len() == (total_tokens * 3).div_ceil(2)`).
     pub(crate) fn encode_rows_uniform<'a, R: RowSource<'a>>(
         &self,
         rows: &R,
         row_token_offsets: &mut Vec<u32>,
         payload: &mut Vec<u8>,
-        scratch: Option<&mut SymScratchSlot>,
+        scratch: Option<&mut SymbolScratchSlot>,
     ) {
         struct Short2Guard<'a> {
             lut: &'a mut [u16],
@@ -162,16 +163,16 @@ impl SymEncoder {
         impl Drop for Short2Guard<'_> {
             #[inline]
             fn drop(&mut self) {
-                for &(k, _) in self.entries {
-                    self.lut[usize::from(k)] = u16::MAX;
+                for &(key, _) in self.entries {
+                    self.lut[usize::from(key)] = u16::MAX;
                 }
             }
         }
 
-        with_sym_scratch(scratch, |sc| {
-            let lut: &mut [u16] = &mut sc.idx_scratch.short2;
-            for &(k, code) in &self.short2_entries {
-                lut[usize::from(k)] = code;
+        with_symbol_scratch(scratch, |sym_scratch| {
+            let lut: &mut [u16] = &mut sym_scratch.index_scratch.short2;
+            for &(key, code) in &self.short2_entries {
+                lut[usize::from(key)] = code;
             }
             // RAII guard ensures `short2` is restored to all `u16::MAX` even if encoding unwinds.
             let guard = Short2Guard {
@@ -179,24 +180,24 @@ impl SymEncoder {
                 entries: &self.short2_entries,
             };
             let lut: &[u16] = guard.lut;
-            match self.dict.width {
-                SymWidth::U8 => {
-                    for i in 0..rows.len() {
+            match self.table.width {
+                SymbolWidth::U8 => {
+                    for row_idx in 0..rows.len() {
                         row_token_offsets.push(payload.len() as u32);
-                        if rows.is_valid(i) {
-                            self.encode_u8_with(rows.row(i), lut, payload);
+                        if rows.is_valid(row_idx) {
+                            self.encode_u8_with(rows.row(row_idx), lut, payload);
                         }
                     }
                     row_token_offsets.push(payload.len() as u32);
                 }
-                SymWidth::U12 => {
+                SymbolWidth::U12 => {
                     let mut pending = u16::MAX;
                     let mut total_tokens = 0u32;
-                    for i in 0..rows.len() {
+                    for row_idx in 0..rows.len() {
                         row_token_offsets.push(total_tokens);
-                        if rows.is_valid(i) {
+                        if rows.is_valid(row_idx) {
                             self.encode_u12_stream(
-                                rows.row(i),
+                                rows.row(row_idx),
                                 lut,
                                 payload,
                                 &mut pending,
@@ -218,14 +219,14 @@ impl SymEncoder {
         if src.is_empty() {
             return;
         }
-        let n = src.len();
+        let src_len = src.len();
         let mut pos = 0usize;
-        while pos + 8 <= n {
+        while pos + 8 <= src_len {
             let (len, code) = self.match_fast8(src, pos, short2);
             out.push(code as u8);
             pos += len;
         }
-        while pos < n {
+        while pos < src_len {
             let (len, code) = self.match_tail(src, pos, short2);
             out.push(code as u8);
             pos += len;
@@ -244,52 +245,52 @@ impl SymEncoder {
         if src.is_empty() {
             return;
         }
-        let n = src.len();
+        let src_len = src.len();
         let mut pos = 0usize;
-        let mut pend = *pending;
-        let mut toks = *total_tokens;
+        let mut pending_code = *pending;
+        let mut token_count = *total_tokens;
 
-        if pend != u16::MAX {
-            let (len, code) = if pos + 8 <= n {
+        if pending_code != u16::MAX {
+            let (len, code) = if pos + 8 <= src_len {
                 self.match_fast8(src, pos, short2)
             } else {
                 self.match_tail(src, pos, short2)
             };
             pos += len;
-            push_u12_pair(pend, code, out);
-            pend = u16::MAX;
-            toks += 1;
+            push_u12_pair(pending_code, code, out);
+            pending_code = u16::MAX;
+            token_count += 1;
         }
 
-        while pos + 8 <= n {
-            let (l0, c0) = self.match_fast8(src, pos, short2);
-            pos += l0;
-            if pos + 8 <= n {
-                let (l1, c1) = self.match_fast8(src, pos, short2);
-                pos += l1;
-                push_u12_pair(c0, c1, out);
-                toks += 2;
+        while pos + 8 <= src_len {
+            let (len0, code0) = self.match_fast8(src, pos, short2);
+            pos += len0;
+            if pos + 8 <= src_len {
+                let (len1, code1) = self.match_fast8(src, pos, short2);
+                pos += len1;
+                push_u12_pair(code0, code1, out);
+                token_count += 2;
             } else {
-                pend = c0;
-                toks += 1;
+                pending_code = code0;
+                token_count += 1;
                 break;
             }
         }
 
-        while pos < n {
+        while pos < src_len {
             let (len, code) = self.match_tail(src, pos, short2);
             pos += len;
-            toks += 1;
-            if pend == u16::MAX {
-                pend = code;
+            token_count += 1;
+            if pending_code == u16::MAX {
+                pending_code = code;
             } else {
-                push_u12_pair(pend, code, out);
-                pend = u16::MAX;
+                push_u12_pair(pending_code, code, out);
+                pending_code = u16::MAX;
             }
         }
 
-        *pending = pend;
-        *total_tokens = toks;
+        *pending = pending_code;
+        *total_tokens = token_count;
     }
 
     #[inline(always)]
@@ -299,7 +300,7 @@ impl SymEncoder {
         pos: usize,
         short2: &L,
     ) -> (usize, u16) {
-        let w = u64::from_le_bytes([
+        let word = u64::from_le_bytes([
             src[pos],
             src[pos + 1],
             src[pos + 2],
@@ -309,14 +310,17 @@ impl SymEncoder {
             src[pos + 6],
             src[pos + 7],
         ]);
-        if let Some(hit) = self.index.match_fast8(w, src, pos, &self.dict.table16[..]) {
+        if let Some(hit) = self
+            .index
+            .match_fast8(word, src, pos, &self.table.table16[..])
+        {
             return hit;
         }
-        let c2 = short2.lookup((w & 0xFFFF) as u16);
-        if c2 != u16::MAX {
-            return (2, c2);
+        let pair_code = short2.lookup((word & 0xFFFF) as u16);
+        if pair_code != u16::MAX {
+            return (2, pair_code);
         }
-        (1, self.single[(w & 0xFF) as usize])
+        (1, self.single[(word & 0xFF) as usize])
     }
 
     #[inline(always)]
@@ -326,21 +330,21 @@ impl SymEncoder {
         pos: usize,
         short2: &L,
     ) -> (usize, u16) {
-        let rem = src.len() - pos;
-        if rem >= 3 {
-            let w = read_le_prefix8(&src[pos..]);
-            if let Some(hit) = self.index.match_tail(w, rem) {
+        let remaining = src.len() - pos;
+        if remaining >= 3 {
+            let word = read_le_prefix8(&src[pos..]);
+            if let Some(hit) = self.index.match_tail(word, remaining) {
                 return hit;
             }
-            let c2 = short2.lookup((w & 0xFFFF) as u16);
-            if c2 != u16::MAX {
-                return (2, c2);
+            let pair_code = short2.lookup((word & 0xFFFF) as u16);
+            if pair_code != u16::MAX {
+                return (2, pair_code);
             }
-        } else if rem == 2 {
+        } else if remaining == 2 {
             let key = u16::from(src[pos]) | (u16::from(src[pos + 1]) << 8);
-            let c2 = short2.lookup(key);
-            if c2 != u16::MAX {
-                return (2, c2);
+            let pair_code = short2.lookup(key);
+            if pair_code != u16::MAX {
+                return (2, pair_code);
             }
         }
         (1, self.single[usize::from(src[pos])])
@@ -348,14 +352,14 @@ impl SymEncoder {
 }
 
 #[inline(always)]
-fn push_u12_pair(c0: u16, c1: u16, out: &mut Vec<u8>) {
-    out.push(c0 as u8);
-    out.push(((c0 >> 8) as u8) | ((c1 as u8) << 4));
-    out.push((c1 >> 4) as u8);
+fn push_u12_pair(code0: u16, code1: u16, out: &mut Vec<u8>) {
+    out.push(code0 as u8);
+    out.push(((code0 >> 8) as u8) | ((code1 as u8) << 4));
+    out.push((code1 >> 4) as u8);
 }
 
 #[inline(always)]
-fn push_u12_single(c0: u16, out: &mut Vec<u8>) {
-    out.push(c0 as u8);
-    out.push((c0 >> 8) as u8);
+fn push_u12_single(code: u16, out: &mut Vec<u8>) {
+    out.push(code as u8);
+    out.push((code >> 8) as u8);
 }

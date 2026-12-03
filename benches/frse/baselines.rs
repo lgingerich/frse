@@ -82,39 +82,39 @@ impl BaselineBlock {
     #[must_use]
     pub fn compressed_bytes(&self) -> usize {
         match self {
-            Self::RleDictionary(b) => b.serialized_bytes,
-            Self::DeltaByteArray(b) => b.serialized_bytes,
-            Self::DeltaLengthByteArray(b) => b.serialized_bytes,
-            Self::PlainLz4(b) => b.serialized_bytes,
-            Self::PlainZstd3(b) => b.serialized_bytes,
-            Self::RleDictZstd3(b) => b.serialized_bytes,
-            Self::DeltaByteArrayZstd3(b) => b.serialized_bytes,
+            Self::RleDictionary(block) => block.serialized_bytes,
+            Self::DeltaByteArray(block) => block.serialized_bytes,
+            Self::DeltaLengthByteArray(block) => block.serialized_bytes,
+            Self::PlainLz4(block) => block.serialized_bytes,
+            Self::PlainZstd3(block) => block.serialized_bytes,
+            Self::RleDictZstd3(block) => block.serialized_bytes,
+            Self::DeltaByteArrayZstd3(block) => block.serialized_bytes,
         }
     }
 
     /// Decode the entire block sequentially into reusable `out` and `row_offsets`.
     pub fn decode_all(&self, out: &mut Vec<u8>, row_offsets: &mut Vec<u32>) {
         match self {
-            Self::RleDictionary(b) => b.decode_all(out, row_offsets),
-            Self::DeltaByteArray(b) => b.decode_all(out, row_offsets),
-            Self::DeltaLengthByteArray(b) => b.decode_all(out, row_offsets),
-            Self::PlainLz4(b) => b.decode_all(out, row_offsets),
-            Self::PlainZstd3(b) => b.decode_all(out, row_offsets),
-            Self::RleDictZstd3(b) => b.decode_all(out, row_offsets),
-            Self::DeltaByteArrayZstd3(b) => b.decode_all(out, row_offsets),
+            Self::RleDictionary(block) => block.decode_all(out, row_offsets),
+            Self::DeltaByteArray(block) => block.decode_all(out, row_offsets),
+            Self::DeltaLengthByteArray(block) => block.decode_all(out, row_offsets),
+            Self::PlainLz4(block) => block.decode_all(out, row_offsets),
+            Self::PlainZstd3(block) => block.decode_all(out, row_offsets),
+            Self::RleDictZstd3(block) => block.decode_all(out, row_offsets),
+            Self::DeltaByteArrayZstd3(block) => block.decode_all(out, row_offsets),
         }
     }
 
     /// Decode a single row at `row_id`.
     pub fn decode_row(&self, row_id: usize, out: &mut Vec<u8>) {
         match self {
-            Self::RleDictionary(b) => b.decode_row(row_id, out),
-            Self::DeltaByteArray(b) => b.decode_row(row_id, out),
-            Self::DeltaLengthByteArray(b) => b.decode_row(row_id, out),
-            Self::PlainLz4(b) => b.decode_row(row_id, out),
-            Self::PlainZstd3(b) => b.decode_row(row_id, out),
-            Self::RleDictZstd3(b) => b.decode_row(row_id, out),
-            Self::DeltaByteArrayZstd3(b) => b.decode_row(row_id, out),
+            Self::RleDictionary(block) => block.decode_row(row_id, out),
+            Self::DeltaByteArray(block) => block.decode_row(row_id, out),
+            Self::DeltaLengthByteArray(block) => block.decode_row(row_id, out),
+            Self::PlainLz4(block) => block.decode_row(row_id, out),
+            Self::PlainZstd3(block) => block.decode_row(row_id, out),
+            Self::RleDictZstd3(block) => block.decode_row(row_id, out),
+            Self::DeltaByteArrayZstd3(block) => block.decode_row(row_id, out),
         }
     }
 }

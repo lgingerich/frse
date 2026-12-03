@@ -7,7 +7,7 @@
 //! [`CodecConfig`], [`ReadOptions`], [`DecodeLimits`], [`CodecScratch`],
 //! [`release_thread_scratch`], [`CodecError`], [`RowError`],
 //! [`MAX_BLOCK_ROWS`], [`MAX_BLOCK_UNCOMPRESSED_BYTES`], [`DECODE_BUFFER_PADDING`],
-//! [`AnchorMode`], [`ResidualMode`], [`SymWidth`], [`ColumnOffset`], [`WholeDictExport`],
+//! [`AnchorMode`], [`ResidualMode`], [`SymbolWidth`], [`ColumnOffset`], [`WholeDictionaryExport`],
 //! [`CompareOp`], [`Collation`], [`BinaryCollation`], [`AsciiCaseInsensitiveCollation`], and
 //! [`verify_block_checksum`].
 //!
@@ -51,10 +51,10 @@ mod util;
 
 pub use block::{
     AnchorMode, AsciiCaseInsensitiveCollation, BinaryCollation, CodecScratch, Collation, CompareOp,
-    FrseBlock, FrseBlockRef, FrseCodec, ReadOptions, ResidualMode, WholeDictExport,
+    FrseBlock, FrseBlockRef, FrseCodec, ReadOptions, ResidualMode, WholeDictionaryExport,
     release_thread_scratch, verify_block_checksum,
 };
-pub use codecs::sym::{SeedDictionary, SymWidth};
+pub use codecs::sym::{SeedDictionary, SymbolWidth};
 pub use config::{
     CodecConfig, DECODE_BUFFER_PADDING, DecodeLimits, MAX_BLOCK_ROWS, MAX_BLOCK_UNCOMPRESSED_BYTES,
 };

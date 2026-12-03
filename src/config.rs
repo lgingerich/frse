@@ -26,31 +26,31 @@ pub const MAX_BLOCK_UNCOMPRESSED_BYTES: usize = u32::MAX as usize;
 /// [`FrseBlock::decode_row_into_slice`](crate::FrseBlock::decode_row_into_slice).
 pub const DECODE_BUFFER_PADDING: usize = 64;
 
-/// Maximum byte length of any single slice fed into the `SymDict` pair-merge trainer.
+/// Maximum byte length of any single slice fed into the `SymbolTable` pair-merge trainer.
 ///
 /// Long rows are chunked into `<= MAX_TRAINING_SAMPLE_CHUNK_BYTES` pieces (analogous to FSST's
-/// 512-byte sample chunking) so per-thread training scratch (`tok_buf`) remains strictly bounded
+/// 512-byte sample chunking) so per-thread training scratch (`token_buf`) remains strictly bounded
 /// (`<= 1 KiB`) even when a column contains multi-megabyte blobs.
 pub(crate) const MAX_TRAINING_SAMPLE_CHUNK_BYTES: usize = 512;
 
-/// Minimum block row count before mid-encode `WholeDict` cardinality / byte-budget fallback
+/// Minimum block row count before mid-encode `WholeDictionary` cardinality / byte-budget fallback
 /// activates.
 pub(crate) const WHOLE_DICT_FALLBACK_MIN_ROWS: usize = 256;
 
-/// Maximum distinct-value percentage of `num_rows` tolerated during `WholeDict` encoding before
+/// Maximum distinct-value percentage of `num_rows` tolerated during `WholeDictionary` encoding before
 /// aborting and falling back to framed encoding (`65%`).
 pub(crate) const WHOLE_DICT_MAX_DISTINCT_PCT: usize = 65;
 
-/// Parquet-style dictionary byte ceiling (`16 MiB`) enforced during `WholeDict` encoding once
+/// Parquet-style dictionary byte ceiling (`16 MiB`) enforced during `WholeDictionary` encoding once
 /// distinct entries reach [`WHOLE_DICT_FALLBACK_MIN_ROWS`].
 pub(crate) const WHOLE_DICT_MAX_ANCHOR_BYTES: usize = 16 * 1024 * 1024;
 
-/// Anchor-count threshold above which untrusted `WholeDict` wire duplicate detection switches from
+/// Anchor-count threshold above which untrusted `WholeDictionary` wire duplicate detection switches from
 /// a `HashSet<&[u8]>` to a compact 4 B/entry sorted index scan (`<= 4x` wire bytes).
 pub(crate) const WHOLE_DICT_HASH_DEDUP_LIMIT: usize = 65_536;
 
-/// Initial capacity cap for the `WholeDict` wire duplicate-check `HashSet` so crafted early
-/// duplicates fail before reserving memory proportional to `n_anc`.
+/// Initial capacity cap for the `WholeDictionary` wire duplicate-check `HashSet` so crafted early
+/// duplicates fail before reserving memory proportional to `anchor_count`.
 pub(crate) const WHOLE_DICT_HASH_INIT_CAP: usize = 1024;
 
 /// Maximum rows decoded per streaming scratch batch in internal scans (`hash_all_with` and
@@ -152,8 +152,8 @@ impl CodecConfig {
 
     /// Maximum symbol dictionary capacity (default `4096`).
     ///
-    /// Values `<= 256` naturally stay in 8-bit (`SymWidth::U8`, `<= 4 KB` L1d-resident) and skip
-    /// 12-bit candidate evaluation; larger values allow `SymWidth::U12` up to this cap when it
+    /// Values `<= 256` naturally stay in 8-bit (`SymbolWidth::U8`, `<= 4 KB` L1d-resident) and skip
+    /// 12-bit candidate evaluation; larger values allow `SymbolWidth::U12` up to this cap when it
     /// beats `U8` on total wire bytes.
     #[must_use]
     pub const fn max_symbols(&self) -> usize {

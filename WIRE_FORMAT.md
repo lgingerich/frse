@@ -3,7 +3,7 @@
 This document specifies the canonical binary wire formats for **FRSE** (*Framed Residual String Encoding*):
 
 1. **`FRSE` Block (`version = 1`)** — self-describing columnar string block supporting optional nullability, CRC32C integrity checksums, and external 128-bit seed dictionaries.
-2. **`FSD1` Seed Dictionary** — portable serialized `SymDict` with a deterministic 128-bit SipHash-2-4-128 fingerprint.
+2. **`FSD1` Seed Dictionary** — portable serialized `SymbolTable` with a deterministic 128-bit SipHash-2-4-128 fingerprint.
 
 All multi-byte integers are **little-endian (LE)**. Every conforming decoder MUST reject non-canonical encodings, unknown flags/versions, out-of-bounds indices, and trailing bytes.
 
@@ -49,7 +49,7 @@ Block framing (length prefixes, page indices, row-group footers, and persisted p
 - Fixed FRSE domain keys:
   - `k0 = 0x4652_5345_5359_4D31` (ASCII `"FRSESYM1"`)
   - `k1 = 0x5345_4544_4449_4354` (ASCII `"SEEDDICT"`)
-- Computed over the canonical `SymDict` wire bytes (§3.1, excluding the `FSD1` magic).
+- Computed over the canonical `SymbolTable` wire bytes (§3.1, excluding the `FSD1` magic).
 - Stored in `FRSE` blocks as `u128 LE` (`16` bytes).
 
 ---
@@ -70,15 +70,15 @@ Block framing (length prefixes, page indices, row-group footers, and persisted p
 
 | Bits | Mask | Field | Values |
 |---|---|---|---|
-| `0..2` | `0x03` | `anchor_mode` | `0` = `WholeDict`, `1` = `Stride8Prefix`, `2` = `PrefixDict`, `3` = `Direct` |
-| `2` | `0x04` | `anchor_compressed` | `1` if `AnchorTable` bytes are `Sym`-compressed (MUST be `0` for `Direct`) |
+| `0..2` | `0x03` | `anchor_mode` | `0` = `WholeDictionary`, `1` = `Stride8Prefix`, `2` = `PrefixDictionary`, `3` = `Direct` |
+| `2` | `0x04` | `anchor_compressed` | `1` if `AnchorTable` bytes are `Symbol`-compressed (MUST be `0` for `Direct`) |
 | `3` | `0x08` | `uses_external_seed` | `1` if block references an external 128-bit `SeedDictionary` |
-| `4..7` | `0x70` | `residual_mode` | `0` = `Empty`, `1` = `SkeletonNibble16`, `2` = `Nibble16`, `3` = `Radix64`, `4` = `Sym`, `5` = `Raw` (`6, 7` invalid) |
+| `4..7` | `0x70` | `residual_mode` | `0` = `Empty`, `1` = `SkeletonNibble16`, `2` = `Nibble16`, `3` = `Radix64`, `4` = `Symbol`, `5` = `Raw` (`6, 7` invalid) |
 | `7` | `0x80` | `has_exceptions` | `1` if `RadixExceptions` PFOR sidecar is present (valid ONLY for `SkeletonNibble16`, `Nibble16`, `Radix64`) |
 
 Additional header invariants:
-- If `anchor_mode == WholeDict`: `residual_mode` MUST be `Empty`, and `has_exceptions` MUST be `0`.
-- If `uses_external_seed == 1`: at least one of `anchor_compressed == 1` or `residual_mode == Sym` MUST hold.
+- If `anchor_mode == WholeDictionary`: `residual_mode` MUST be `Empty`, and `has_exceptions` MUST be `0`.
+- If `uses_external_seed == 1`: at least one of `anchor_compressed == 1` or `residual_mode == Symbol` MUST hold.
 
 ### 2.3 `ext_flags` Byte Layout
 
@@ -114,27 +114,27 @@ Additional header invariants:
 
 1. **Optional Validity Bitmap** *(present iff `EXT_HAS_NULLS`)*:
    - `ceil(num_rows / 8)` bytes (§1.2).
-2. **Symbol Dictionary Section** *(present iff `uses_external_seed || anchor_compressed || residual_mode == Sym`)*:
+2. **Symbol Dictionary Section** *(present iff `uses_external_seed || anchor_compressed || residual_mode == Symbol`)*:
    - If `uses_external_seed == 1`: `expected_fingerprint: u128 LE` (`16` bytes).
-   - Else: inline `SymDict` (§3.1; MUST have `n_syms >= 1`).
-3. **Residual Metadata** *(only when `anchor_mode != WholeDict`)*:
-   - **Canonical `Alpha16` (`16` bytes) / `Alpha64` (`64` bytes) rule:** Let `digits` be the length of the leading run of pairwise-distinct bytes in `alpha`. Every entry at index `>= digits` MUST be `0x00` (so no duplicate non-zero byte or trailing garbage byte may appear past `digits`).
-   - `SkeletonNibble16`: `Alpha16` (`16` bytes) + `SkeletonTemplate` (`total_len: u8` in `1..=64`, `const_mask: u64 LE` with no bits `>= total_len` and `popcount(const_mask) < total_len` so `var_len = total_len - popcount(const_mask) >= 1`, `const_bytes: [u8; popcount(const_mask)]`).
-   - `Nibble16`: `Alpha16` (`16` bytes).
-   - `Radix64`: `Alpha64` (`64` bytes).
-   - `Empty`, `Sym`, `Raw`: `0` bytes.
+   - Else: inline `SymbolTable` (§3.1; MUST have `n_syms >= 1`).
+3. **Residual Metadata** *(only when `anchor_mode != WholeDictionary`)*:
+   - **Canonical `Alphabet16` (`16` bytes) / `Alphabet64` (`64` bytes) rule:** Let `digits` be the length of the leading run of pairwise-distinct bytes in `alpha`. Every entry at index `>= digits` MUST be `0x00` (so no duplicate non-zero byte or trailing garbage byte may appear past `digits`).
+   - `SkeletonNibble16`: `Alphabet16` (`16` bytes) + `SkeletonTemplate` (`total_len: u8` in `1..=64`, `const_mask: u64 LE` with no bits `>= total_len` and `popcount(const_mask) < total_len` so `var_len = total_len - popcount(const_mask) >= 1`, `const_bytes: [u8; popcount(const_mask)]`).
+   - `Nibble16`: `Alphabet16` (`16` bytes).
+   - `Radix64`: `Alphabet64` (`64` bytes).
+   - `Empty`, `Symbol`, `Raw`: `0` bytes.
 4. **Anchor Table & Payload**:
-   - **If `anchor_mode == WholeDict`:**
+   - **If `anchor_mode == WholeDictionary`:**
      - `AnchorTable` (§2.5).
      - `MiniBlockIds` (§2.6).
-   - **Else (`Stride8Prefix`, `PrefixDict`, `Direct`):**
-     - If `Stride8Prefix` or `PrefixDict`: `AnchorTable` (§2.5).
+   - **Else (`Stride8Prefix`, `PrefixDictionary`, `Direct`):**
+     - If `Stride8Prefix` or `PrefixDictionary`: `AnchorTable` (§2.5).
      - `row_lens`: `compact_u32_lens(row_out_offsets)` (`num_rows` lengths).
      - If `Stride8Prefix`: `prefix_lens`: `compact_u16_slice(num_rows)`.
-     - If `PrefixDict`: `row_anchors`: `[u8; num_rows]` (anchor `0` MUST be `""`, every ID `< n_anchors`, every `NULL` row MUST reference anchor `0`).
+     - If `PrefixDictionary`: `row_anchors`: `[u8; num_rows]` (anchor `0` MUST be `""`, every ID `< n_anchors`, every `NULL` row MUST reference anchor `0`).
      - **Residual Payload:**
        - `Empty`: `0` bytes.
-       - `Sym`: `tok_counts: compact_u32_lens(offsets)`, `raw_len: u32 LE`, `payload: [u8; raw_len]` (continuous `U8` or packed `U12` stream; trailing odd `U12` high nibble MUST be `0`).
+       - `Symbol`: `tok_counts: compact_u32_lens(offsets)`, `raw_len: u32 LE`, `payload: [u8; raw_len]` (continuous `U8` or packed `U12` stream; trailing odd `U12` high nibble MUST be `0`).
        - `SkeletonNibble16`: optional `RadixExceptions` (§2.7) if `has_exceptions == 1`, then `raw_len: u32 LE`, `payload: [u8; raw_len]` (4-bit LSB-first nibbles per row; trailing odd nibble MUST be `0`; `NULL` and exception rows occupy `0` bytes).
        - `Nibble16`: optional `RadixExceptions` (§2.7), `raw_len: u32 LE`, `payload: [u8; raw_len]`.
        - `Radix64`: optional `RadixExceptions` (§2.7), `raw_len: u32 LE`, `payload: [u8; raw_len]` (6-bit LSB-first packed digits per row; trailing pad bits MUST be `0`).
@@ -147,8 +147,8 @@ Additional header invariants:
 - `n_anchors: u32 LE`
 - `anchor_lens: compact_u32_slice(n_anchors)`
 - `wire_len: u32 LE`
-- `wire_bytes: [u8; wire_len]` (raw concatenation if `anchor_compressed == 0`, else `Sym`-encoded stream decoding to `sum(anchor_lens)` bytes).
-- For `WholeDict`, all anchor byte slices MUST be distinct (no duplicates).
+- `wire_bytes: [u8; wire_len]` (raw concatenation if `anchor_compressed == 0`, else `Symbol`-encoded stream decoding to `sum(anchor_lens)` bytes).
+- For `WholeDictionary`, all anchor byte slices MUST be distinct (no duplicates).
 
 ### 2.6 `MiniBlockIds` (64-Row Groups)
 
@@ -172,9 +172,9 @@ Additional header invariants:
 
 ---
 
-## 3. `SymDict` & `FSD1` Seed Dictionary Format
+## 3. `SymbolTable` & `FSD1` Seed Dictionary Format
 
-### 3.1 Inline `SymDict`
+### 3.1 Inline `SymbolTable`
 
 - First field is `n_syms: u16 LE` (`0..=4096`).
 - **If `n_syms == 0`:** encoding terminates immediately (`2` bytes total; valid only in standalone `FSD1` seed files — inline block dictionaries required by header flags MUST have `n_syms >= 1`).
@@ -183,7 +183,7 @@ Additional header invariants:
 | Field | Type | Description |
 |---|---|---|
 | `n_syms` | `u16 LE` | Symbol count (`1..=256` for `U8`, `1..=4096` for `U12`) |
-| `width_tag` | `u8` | `0` = `SymWidth::U8`, `1` = `SymWidth::U12` |
+| `width_tag` | `u8` | `0` = `SymbolWidth::U8`, `1` = `SymbolWidth::U12` |
 | `max_len` | `u8` | Maximum phrase length (`1..=16`; MUST equal `max(lens)`) |
 | `lens` | `[u8; n_syms]` | Each length MUST be in `1..=16` |
 | `phrases` | `[u8; sum(lens)]` | Concatenated raw phrase bytes |
@@ -191,7 +191,7 @@ Additional header invariants:
 ### 3.2 `FSD1` Standalone Seed File
 
 - `magic`: `b"FSD1"` (`46 53 44 31`)
-- Followed immediately by an inline `SymDict` (§3.1).
+- Followed immediately by an inline `SymbolTable` (§3.1).
 - Fingerprint = `siphash24_128(&fsd1_bytes[4..])` (§1.4).
 
 ---
@@ -227,7 +227,7 @@ All vectors below are verified byte-for-byte by `tests/integration/wire_golden.r
   - Payload: `len=5`, `"hibye"`.
   - Trailing CRC32C: `0x9528E4BF` (`bfe42895` LE).
 
-### Vector 3 — `WholeDict` Single Packed Group (`43` bytes)
+### Vector 3 — `WholeDictionary` Single Packed Group (`43` bytes)
 
 - Input: 16 alternating rows `["alpha", "beta", "alpha", "beta", ...]`.
 - Hex:
@@ -236,7 +236,7 @@ All vectors below are verified byte-for-byte by `tests/integration/wire_golden.r
   02000000 01 0504 09000000 616c70686162657461
   01 01000000 00 02000000 aaaa
   ```
-- Breakdown: `FRSE` | `v1` | `flags=0x00 (WholeDict, Empty)` | `num_rows=16` | `n_anc=2`, `lens=[5, 4]`, `"alphabeta"` | `MiniBlockIds`: `bit_width=1`, `n_groups=1`, `is_const_bitmap=0x00` (group 0 packed), `const_ids=[]`, `packed_wire_len=2`, `packed_data=aaaa`.
+- Breakdown: `FRSE` | `v1` | `flags=0x00 (WholeDictionary, Empty)` | `num_rows=16` | `n_anc=2`, `lens=[5, 4]`, `"alphabeta"` | `MiniBlockIds`: `bit_width=1`, `n_groups=1`, `is_const_bitmap=0x00` (group 0 packed), `const_ids=[]`, `packed_wire_len=2`, `packed_data=aaaa`.
 
 ### Vector 4 — `Direct + SkeletonNibble16` (`134` bytes)
 
@@ -252,7 +252,7 @@ All vectors below are verified byte-for-byte by `tests/integration/wire_golden.r
   0123abcd0123abcd 4567ef014567ef01 89ab234589ab2345 cdef6789cdef6789
   0011223344556677 8899aabbccddeeff
   ```
-- Breakdown: `FRSE` | `v1` | `flags=0x13 (Direct, SkeletonNibble16)` | `num_rows=10` | `Alpha16="0123456789abcdef"` | `total_len=19`, `const_mask=0x4210`, `const_bytes="---"` | `row_lens=10x19` | `payload_len=80` + packed LSB-first nibbles.
+- Breakdown: `FRSE` | `v1` | `flags=0x13 (Direct, SkeletonNibble16)` | `num_rows=10` | `Alphabet16="0123456789abcdef"` | `total_len=19`, `const_mask=0x4210`, `const_bytes="---"` | `row_lens=10x19` | `payload_len=80` + packed LSB-first nibbles.
 
 ### Vector 5 — `FSD1` Seed Dictionary & 128-Bit Fingerprint (`30` bytes)
 
@@ -263,7 +263,7 @@ All vectors below are verified byte-for-byte by `tests/integration/wire_golden.r
   ```
 - `fingerprint()` (`u128`): `0xb34b3851_dc2e86bf_cafb049f_3f24ef7c`.
 
-### Vector 6 — `WholeDict` Multi-Group (`Constant` + Partial `Packed`, `43` bytes)
+### Vector 6 — `WholeDictionary` Multi-Group (`Constant` + Partial `Packed`, `43` bytes)
 
 - Input: `70` rows — rows `0..64` all `"alpha"`, rows `64..70` alternating `["alpha", "beta", "alpha", "beta", "alpha", "beta"]`.
 - Hex:
@@ -272,4 +272,4 @@ All vectors below are verified byte-for-byte by `tests/integration/wire_golden.r
   02000000 01 0504 09000000 616c70686162657461
   01 02000000 01 00 01000000 2a
   ```
-- Breakdown: `FRSE` | `v1` | `flags=0x00 (WholeDict, Empty)` | `num_rows=70 (0x46)` | `AnchorTable`: `n_anc=2`, `lens=[5, 4]`, `"alphabeta"` | `MiniBlockIds`: `bit_width=1`, `n_groups=2`, `is_const_bitmap=0x01` (group 0 constant, group 1 packed), `const_ids=[0x00]` (1 byte since `id_bytes=1`), `packed_wire_len=1`, `packed_data=[0x2a]` (`0b0010_1010`, top 2 pad bits `0`).
+- Breakdown: `FRSE` | `v1` | `flags=0x00 (WholeDictionary, Empty)` | `num_rows=70 (0x46)` | `AnchorTable`: `n_anc=2`, `lens=[5, 4]`, `"alphabeta"` | `MiniBlockIds`: `bit_width=1`, `n_groups=2`, `is_const_bitmap=0x01` (group 0 constant, group 1 packed), `const_ids=[0x00]` (1 byte since `id_bytes=1`), `packed_wire_len=1`, `packed_data=[0x2a]` (`0b0010_1010`, top 2 pad bits `0`).

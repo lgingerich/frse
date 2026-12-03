@@ -34,7 +34,7 @@ const fn bit_mask(bit_width: u8) -> u64 {
     match bit_width {
         0 => 0,
         32 => u32::MAX as u64,
-        bw => (1u64 << bw) - 1,
+        width => (1u64 << width) - 1,
     }
 }
 
@@ -49,20 +49,20 @@ const fn id_bit_width(distinct: usize) -> u8 {
 }
 
 #[inline]
-const fn packed_group_bytes(count: usize, bw: usize) -> usize {
-    if bw == 8 {
+const fn packed_group_bytes(count: usize, bit_width: usize) -> usize {
+    if bit_width == 8 {
         count
     } else {
-        (count * bw).div_ceil(8)
+        (count * bit_width).div_ceil(8)
     }
 }
 
 struct ParsedMiniBlockHeader<'a> {
     bit_width: u8,
-    n_groups: usize,
+    group_count: usize,
     id_bytes: usize,
-    bmap: &'a [u8],
-    n_const: usize,
+    const_bitmap: &'a [u8],
+    const_group_count: usize,
     expected_packed: usize,
 }
 
@@ -79,59 +79,66 @@ fn parse_and_precheck_header<'a>(
             detail: "mini-block bit_width does not match the anchor count",
         });
     }
-    let n_groups = reader.read_u32_le()? as usize;
-    if n_groups != num_rows.div_ceil(64) {
+    let group_count = reader.read_u32_le()? as usize;
+    if group_count != num_rows.div_ceil(64) {
         return Err(CodecError::CorruptBlock {
             detail: "mini-block group count does not match num_rows",
         });
     }
-    let bmap = reader.read_bytes(n_groups.div_ceil(8))?;
+    let const_bitmap = reader.read_bytes(group_count.div_ceil(8))?;
     // Reject non-zero trailing padding bits in the bitmap for canonical wire safety.
-    let tail_bits = n_groups & 7;
-    if tail_bits != 0 && bmap.last().is_some_and(|&b| b >> tail_bits != 0) {
+    let tail_bits = group_count & 7;
+    if tail_bits != 0
+        && const_bitmap
+            .last()
+            .is_some_and(|&byte| byte >> tail_bits != 0)
+    {
         return Err(CodecError::CorruptBlock {
             detail: "mini-block bitmap has non-zero padding bits",
         });
     }
-    let bw = usize::from(bit_width);
-    let id_bytes = bw.div_ceil(8).max(1);
+    let width = usize::from(bit_width);
+    let id_bytes = width.div_ceil(8).max(1);
 
-    let n_const: usize = bmap.iter().map(|b| b.count_ones() as usize).sum();
-    let n_packed = n_groups - n_const;
-    if bw == 0 && n_packed > 0 {
+    let const_group_count: usize = const_bitmap
+        .iter()
+        .map(|byte| byte.count_ones() as usize)
+        .sum();
+    let packed_group_count = group_count - const_group_count;
+    if width == 0 && packed_group_count > 0 {
         return Err(CodecError::CorruptBlock {
             detail: "packed mini-block group with zero bit_width",
         });
     }
 
-    let expected_packed = if n_packed == 0 {
+    let expected_packed = if packed_group_count == 0 {
         0usize
     } else {
-        let last_g = n_groups - 1;
-        let last_is_const = ((bmap[last_g >> 3] >> (last_g & 7)) & 1) != 0;
+        let last_group = group_count - 1;
+        let last_is_const = ((const_bitmap[last_group >> 3] >> (last_group & 7)) & 1) != 0;
         let full_packed = if last_is_const {
-            n_packed
+            packed_group_count
         } else {
-            n_packed - 1
+            packed_group_count - 1
         };
         let last_bytes = if last_is_const {
             0
         } else {
-            let last_count = num_rows - last_g * 64;
-            packed_group_bytes(last_count, bw)
+            let last_count = num_rows - last_group * 64;
+            packed_group_bytes(last_count, width)
         };
         full_packed
-            .checked_mul(packed_group_bytes(64, bw))
-            .and_then(|n| n.checked_add(last_bytes))
+            .checked_mul(packed_group_bytes(64, width))
+            .and_then(|bytes| bytes.checked_add(last_bytes))
             .ok_or(CodecError::CorruptBlock {
                 detail: "mini-block packed size overflow",
             })?
     };
 
-    let required_wire = n_const
+    let required_wire = const_group_count
         .checked_mul(id_bytes)
-        .and_then(|n| n.checked_add(4))
-        .and_then(|n| n.checked_add(expected_packed))
+        .and_then(|bytes| bytes.checked_add(4))
+        .and_then(|bytes| bytes.checked_add(expected_packed))
         .ok_or(CodecError::CorruptBlock {
             detail: "mini-block wire size overflow",
         })?;
@@ -139,10 +146,10 @@ fn parse_and_precheck_header<'a>(
 
     Ok(ParsedMiniBlockHeader {
         bit_width,
-        n_groups,
+        group_count,
         id_bytes,
-        bmap,
-        n_const,
+        const_bitmap,
+        const_group_count,
         expected_packed,
     })
 }
@@ -154,37 +161,37 @@ impl MiniBlockIds {
     #[must_use]
     pub(crate) fn encode(ids: &[u32], distinct: usize) -> Option<Self> {
         let bit_width = id_bit_width(distinct);
-        let bw = usize::from(bit_width);
-        let n_groups = ids.len().div_ceil(64);
-        let mut group_const = Vec::with_capacity(n_groups);
+        let width = usize::from(bit_width);
+        let group_count = ids.len().div_ceil(64);
+        let mut group_const = Vec::with_capacity(group_count);
         let mut group_offsets: Vec<u32> = Vec::new();
         let mut packed_data = Vec::new();
 
-        for g in 0..n_groups {
-            let s = g * 64;
-            let e = (s + 64).min(ids.len());
-            let first = ids[s];
-            if bw == 0 || ids[s..e].iter().all(|&v| v == first) {
+        for group_idx in 0..group_count {
+            let start = group_idx * 64;
+            let end = (start + 64).min(ids.len());
+            let first = ids[start];
+            if width == 0 || ids[start..end].iter().all(|&id| id == first) {
                 group_const.push(first);
                 if !group_offsets.is_empty() {
                     group_offsets.push(0);
                 }
             } else {
                 if group_offsets.is_empty() {
-                    group_offsets.reserve_exact(n_groups);
-                    group_offsets.resize(g, 0);
+                    group_offsets.reserve_exact(group_count);
+                    group_offsets.resize(group_idx, 0);
                 }
-                let group_off = u32::try_from(packed_data.len()).ok()?;
+                let group_offset = u32::try_from(packed_data.len()).ok()?;
                 group_const.push(PACKED_GROUP);
-                group_offsets.push(group_off);
-                if bw == 8 {
-                    packed_data.extend(ids[s..e].iter().map(|&v| v as u8));
+                group_offsets.push(group_offset);
+                if width == 8 {
+                    packed_data.extend(ids[start..end].iter().map(|&id| id as u8));
                 } else {
                     let mut bit_buf = 0u64;
                     let mut bits = 0usize;
-                    for &v in &ids[s..e] {
-                        bit_buf |= u64::from(v) << bits;
-                        bits += bw;
+                    for &id in &ids[start..end] {
+                        bit_buf |= u64::from(id) << bits;
+                        bits += width;
                         while bits >= 8 {
                             packed_data.push((bit_buf & 0xFF) as u8);
                             bit_buf >>= 8;
@@ -226,19 +233,19 @@ impl MiniBlockIds {
     }
 
     #[inline(always)]
-    pub(crate) fn group_kind(&self, g: usize) -> GroupKind {
-        let c = self.group_const[g];
-        if c == PACKED_GROUP {
+    pub(crate) fn group_kind(&self, group_idx: usize) -> GroupKind {
+        let const_id = self.group_const[group_idx];
+        if const_id == PACKED_GROUP {
             GroupKind::Packed
         } else {
-            GroupKind::Constant(c)
+            GroupKind::Constant(const_id)
         }
     }
 
-    /// Borrow the raw packed bytes for an 8-bit group `g` of length `count`.
+    /// Borrow the raw packed bytes for an 8-bit group `group_idx` of length `count`.
     #[inline(always)]
-    pub(crate) fn packed_u8_group(&self, g: usize, count: usize) -> &[u8] {
-        let base = self.group_offsets[g] as usize;
+    pub(crate) fn packed_u8_group(&self, group_idx: usize, count: usize) -> &[u8] {
+        let base = self.group_offsets[group_idx] as usize;
         &self.packed_data[base..base + count]
     }
 
@@ -246,111 +253,111 @@ impl MiniBlockIds {
     #[inline(always)]
     #[must_use]
     pub(crate) fn get(&self, row_id: usize) -> u32 {
-        let g = row_id >> 6;
-        let c = self.group_const[g];
-        if c != PACKED_GROUP {
-            return c;
+        let group_idx = row_id >> 6;
+        let const_id = self.group_const[group_idx];
+        if const_id != PACKED_GROUP {
+            return const_id;
         }
-        let bw = usize::from(self.bit_width);
+        let width = usize::from(self.bit_width);
         let lane = row_id & 63;
-        if bw == 8 {
-            return u32::from(self.packed_data[self.group_offsets[g] as usize + lane]);
+        if width == 8 {
+            return u32::from(self.packed_data[self.group_offsets[group_idx] as usize + lane]);
         }
-        let bit_off = lane * bw;
-        let base = self.group_offsets[g] as usize + (bit_off >> 3);
-        let shift = bit_off & 7;
-        let d = &self.packed_data;
+        let bit_offset = lane * width;
+        let base = self.group_offsets[group_idx] as usize + (bit_offset >> 3);
+        let shift = bit_offset & 7;
+        let packed = &self.packed_data;
         let word = u64::from_le_bytes([
-            d[base],
-            d[base + 1],
-            d[base + 2],
-            d[base + 3],
-            d[base + 4],
-            d[base + 5],
-            d[base + 6],
-            d[base + 7],
+            packed[base],
+            packed[base + 1],
+            packed[base + 2],
+            packed[base + 3],
+            packed[base + 4],
+            packed[base + 5],
+            packed[base + 6],
+            packed[base + 7],
         ]);
         ((word >> shift) & self.id_mask) as u32
     }
 
     /// Unpack a single 64-row packed group into `buf` (zero heap allocation).
     #[inline(always)]
-    pub(crate) fn unpack_group(&self, g: usize, count: usize, buf: &mut [u32; 64]) {
-        let bw = usize::from(self.bit_width);
-        let base = self.group_offsets[g] as usize;
-        if bw == 8 {
+    pub(crate) fn unpack_group(&self, group_idx: usize, count: usize, buf: &mut [u32; 64]) {
+        let width = usize::from(self.bit_width);
+        let base = self.group_offsets[group_idx] as usize;
+        if width == 8 {
             for (dst, &src) in buf.iter_mut().zip(&self.packed_data[base..base + count]) {
                 *dst = u32::from(src);
             }
             return;
         }
         let mask = self.id_mask;
-        if bw <= 12 && count == 64 && base + 8 <= self.packed_data.len() {
+        if width <= 12 && count == 64 && base + 8 <= self.packed_data.len() {
             let data = &self.packed_data[base..];
             let mut bit_pos = 0usize;
-            for k in (0..64).step_by(4) {
-                let byte_off = bit_pos >> 3;
+            for lane in (0..64).step_by(4) {
+                let byte_offset = bit_pos >> 3;
                 let shift = bit_pos & 7;
-                let w = if byte_off + 8 <= data.len() {
+                let word = if byte_offset + 8 <= data.len() {
                     u64::from_le_bytes([
-                        data[byte_off],
-                        data[byte_off + 1],
-                        data[byte_off + 2],
-                        data[byte_off + 3],
-                        data[byte_off + 4],
-                        data[byte_off + 5],
-                        data[byte_off + 6],
-                        data[byte_off + 7],
+                        data[byte_offset],
+                        data[byte_offset + 1],
+                        data[byte_offset + 2],
+                        data[byte_offset + 3],
+                        data[byte_offset + 4],
+                        data[byte_offset + 5],
+                        data[byte_offset + 6],
+                        data[byte_offset + 7],
                     ]) >> shift
                 } else {
-                    let mut tmp = 0u64;
-                    for j in 0..(data.len() - byte_off).min(8) {
-                        tmp |= u64::from(data[byte_off + j]) << (j * 8);
+                    let mut tail_word = 0u64;
+                    for byte_idx in 0..(data.len() - byte_offset).min(8) {
+                        tail_word |= u64::from(data[byte_offset + byte_idx]) << (byte_idx * 8);
                     }
-                    tmp >> shift
+                    tail_word >> shift
                 };
-                buf[k] = (w & mask) as u32;
-                buf[k + 1] = ((w >> bw) & mask) as u32;
-                buf[k + 2] = ((w >> (bw * 2)) & mask) as u32;
-                buf[k + 3] = ((w >> (bw * 3)) & mask) as u32;
-                bit_pos += bw * 4;
+                buf[lane] = (word & mask) as u32;
+                buf[lane + 1] = ((word >> width) & mask) as u32;
+                buf[lane + 2] = ((word >> (width * 2)) & mask) as u32;
+                buf[lane + 3] = ((word >> (width * 3)) & mask) as u32;
+                bit_pos += width * 4;
             }
             return;
         }
-        let mut bi = base;
+        let mut byte_idx = base;
         let mut bit_buf = 0u64;
         let mut bits = 0usize;
         for slot in buf.iter_mut().take(count) {
-            while bits < bw && bi < self.packed_data.len() {
-                bit_buf |= u64::from(self.packed_data[bi]) << bits;
+            while bits < width && byte_idx < self.packed_data.len() {
+                bit_buf |= u64::from(self.packed_data[byte_idx]) << bits;
                 bits += 8;
-                bi += 1;
+                byte_idx += 1;
             }
             *slot = (bit_buf & mask) as u32;
-            bit_buf >>= bw;
-            bits -= bw;
+            bit_buf >>= width;
+            bits -= width;
         }
     }
 
     pub(crate) fn write_wire(&self, out: &mut impl WireSink) {
         out.push_byte(self.bit_width);
-        let n_groups = self.group_const.len();
-        out.write_u32_le(n_groups as u32);
-        let bmap_bytes = n_groups.div_ceil(8);
+        let group_count = self.group_const.len();
+        out.write_u32_le(group_count as u32);
+        let bitmap_bytes = group_count.div_ceil(8);
         let id_bytes = usize::from(self.bit_width).div_ceil(8).max(1);
-        for byte_idx in 0..bmap_bytes {
-            let mut b = 0u8;
+        for byte_idx in 0..bitmap_bytes {
+            let mut byte = 0u8;
             let base = byte_idx * 8;
             for bit in 0..8 {
-                if base + bit < n_groups && self.group_const[base + bit] != PACKED_GROUP {
-                    b |= 1u8 << bit;
+                if base + bit < group_count && self.group_const[base + bit] != PACKED_GROUP {
+                    byte |= 1u8 << bit;
                 }
             }
-            out.push_byte(b);
+            out.push_byte(byte);
         }
-        for &c in &self.group_const {
-            if c != PACKED_GROUP {
-                out.extend_bytes(&c.to_le_bytes()[..id_bytes]);
+        for &const_id in &self.group_const {
+            if const_id != PACKED_GROUP {
+                out.extend_bytes(&const_id.to_le_bytes()[..id_bytes]);
             }
         }
         out.write_u32_le(self.packed_wire_len as u32);
@@ -369,30 +376,30 @@ impl MiniBlockIds {
     ) -> Result<Self, CodecError> {
         let ParsedMiniBlockHeader {
             bit_width,
-            n_groups,
+            group_count,
             id_bytes,
-            bmap,
-            n_const,
+            const_bitmap,
+            const_group_count,
             expected_packed,
         } = parse_and_precheck_header(reader, num_rows, max_id)?;
-        let bw = usize::from(bit_width);
-        let has_packed = n_const < n_groups;
+        let width = usize::from(bit_width);
+        let has_packed = const_group_count < group_count;
 
-        let mut group_const = Vec::with_capacity(n_groups);
+        let mut group_const = Vec::with_capacity(group_count);
         let mut group_offsets = if has_packed {
-            Vec::with_capacity(n_groups)
+            Vec::with_capacity(group_count)
         } else {
             Vec::new()
         };
-        let mut packed_off = 0usize;
+        let mut packed_offset = 0usize;
 
-        for g in 0..n_groups {
-            let is_const = ((bmap[g >> 3] >> (g & 7)) & 1) != 0;
+        for group_idx in 0..group_count {
+            let is_const = ((const_bitmap[group_idx >> 3] >> (group_idx & 7)) & 1) != 0;
             if is_const {
                 let raw_id = reader.read_bytes(id_bytes)?;
-                let mut le = [0u8; 4];
-                le[..id_bytes].copy_from_slice(raw_id);
-                let id = u32::from_le_bytes(le);
+                let mut id_le = [0u8; 4];
+                id_le[..id_bytes].copy_from_slice(raw_id);
+                let id = u32::from_le_bytes(id_le);
                 if id == PACKED_GROUP || (id as usize) >= max_id {
                     return Err(CodecError::CorruptBlock {
                         detail: "mini-block constant ID out of anchor bounds",
@@ -403,43 +410,45 @@ impl MiniBlockIds {
                     group_offsets.push(0);
                 }
             } else {
-                let off_u32 = u32::try_from(packed_off).map_err(|_| CodecError::CorruptBlock {
-                    detail: "mini-block packed offset overflow",
-                })?;
-                group_const.push(PACKED_GROUP);
-                group_offsets.push(off_u32);
-                let count = (num_rows - g * 64).min(64);
-                let bytes = packed_group_bytes(count, bw);
-                packed_off = packed_off
-                    .checked_add(bytes)
-                    .ok_or(CodecError::CorruptBlock {
-                        detail: "mini-block packed size overflow",
+                let offset_u32 =
+                    u32::try_from(packed_offset).map_err(|_| CodecError::CorruptBlock {
+                        detail: "mini-block packed offset overflow",
                     })?;
+                group_const.push(PACKED_GROUP);
+                group_offsets.push(offset_u32);
+                let count = (num_rows - group_idx * 64).min(64);
+                let bytes = packed_group_bytes(count, width);
+                packed_offset =
+                    packed_offset
+                        .checked_add(bytes)
+                        .ok_or(CodecError::CorruptBlock {
+                            detail: "mini-block packed size overflow",
+                        })?;
             }
         }
-        debug_assert_eq!(packed_off, expected_packed);
+        debug_assert_eq!(packed_offset, expected_packed);
 
-        let plen = reader.read_u32_le()? as usize;
-        if plen != packed_off {
+        let packed_len = reader.read_u32_le()? as usize;
+        if packed_len != packed_offset {
             return Err(CodecError::CorruptBlock {
                 detail: "mini-block packed payload length mismatch",
             });
         }
-        let raw_packed = reader.read_bytes(plen)?;
+        let raw_packed = reader.read_bytes(packed_len)?;
 
-        let full_power_of_two = bw > 0 && (1u64 << bw) == (max_id as u64);
+        let full_power_of_two = width > 0 && (1u64 << width) == (max_id as u64);
         validate_raw_packed_groups(
             raw_packed,
             &group_const,
             &group_offsets,
             num_rows,
-            bw,
+            width,
             max_id,
             full_power_of_two,
         )?;
 
-        let packed_data = if plen > 0 {
-            let padded_len = plen.checked_add(8).ok_or(CodecError::CorruptBlock {
+        let packed_data = if packed_len > 0 {
+            let padded_len = packed_len.checked_add(8).ok_or(CodecError::CorruptBlock {
                 detail: "mini-block padded payload overflow",
             })?;
             let mut buf = Vec::with_capacity(padded_len);
@@ -455,10 +464,10 @@ impl MiniBlockIds {
             group_const,
             group_offsets,
             packed_data,
-            packed_wire_len: plen,
+            packed_wire_len: packed_len,
             id_mask: bit_mask(bit_width),
         };
-        if !full_power_of_two && bw != 8 {
+        if !full_power_of_two && width != 8 {
             mini.validate_packed_oob_ids(num_rows, max_id)?;
         }
         Ok(mini)
@@ -474,104 +483,105 @@ impl MiniBlockIds {
     ) -> Result<usize, CodecError> {
         let ParsedMiniBlockHeader {
             bit_width,
-            n_groups,
+            group_count,
             id_bytes,
-            bmap,
-            n_const,
+            const_bitmap,
+            const_group_count,
             expected_packed,
         } = parse_and_precheck_header(reader, num_rows, max_id)?;
-        let bw = usize::from(bit_width);
+        let width = usize::from(bit_width);
         let mask = bit_mask(bit_width);
-        let const_raw = reader.read_bytes(n_const * id_bytes)?;
-        let plen = reader.read_u32_le()? as usize;
-        if plen != expected_packed {
+        let const_raw = reader.read_bytes(const_group_count * id_bytes)?;
+        let packed_len = reader.read_u32_le()? as usize;
+        if packed_len != expected_packed {
             return Err(CodecError::CorruptBlock {
                 detail: "mini-block packed payload length mismatch",
             });
         }
-        let raw_packed = reader.read_bytes(plen)?;
+        let raw_packed = reader.read_bytes(packed_len)?;
 
-        let mut total_acc = 0u32;
+        let mut total_bytes = 0u32;
         let mut const_pos = 0usize;
         let mut packed_pos = 0usize;
-        for g in 0..n_groups {
-            let count = (num_rows - g * 64).min(64);
-            let is_const = ((bmap[g >> 3] >> (g & 7)) & 1) != 0;
+        for group_idx in 0..group_count {
+            let count = (num_rows - group_idx * 64).min(64);
+            let is_const = ((const_bitmap[group_idx >> 3] >> (group_idx & 7)) & 1) != 0;
             if is_const {
-                let mut le = [0u8; 4];
-                le[..id_bytes].copy_from_slice(&const_raw[const_pos..const_pos + id_bytes]);
+                let mut id_le = [0u8; 4];
+                id_le[..id_bytes].copy_from_slice(&const_raw[const_pos..const_pos + id_bytes]);
                 const_pos += id_bytes;
-                let id = u32::from_le_bytes(le);
+                let id = u32::from_le_bytes(id_le);
                 if id == PACKED_GROUP || (id as usize) >= max_id {
                     return Err(CodecError::CorruptBlock {
                         detail: "mini-block constant ID out of anchor bounds",
                     });
                 }
-                let grp_bytes = anchor_len(id as usize).checked_mul(count as u32).ok_or(
+                let group_bytes = anchor_len(id as usize).checked_mul(count as u32).ok_or(
                     CodecError::CorruptBlock {
-                        detail: "WholeDict total uncompressed length overflow",
+                        detail: "WholeDictionary total uncompressed length overflow",
                     },
                 )?;
-                total_acc = total_acc
-                    .checked_add(grp_bytes)
-                    .ok_or(CodecError::CorruptBlock {
-                        detail: "WholeDict total uncompressed length overflow",
-                    })?;
+                total_bytes =
+                    total_bytes
+                        .checked_add(group_bytes)
+                        .ok_or(CodecError::CorruptBlock {
+                            detail: "WholeDictionary total uncompressed length overflow",
+                        })?;
             } else {
-                let gbytes = packed_group_bytes(count, bw);
-                let gslice = &raw_packed[packed_pos..packed_pos + gbytes];
-                packed_pos += gbytes;
-                if bw == 8 {
-                    for &b in gslice {
-                        let id = usize::from(b);
+                let group_bytes = packed_group_bytes(count, width);
+                let group_slice = &raw_packed[packed_pos..packed_pos + group_bytes];
+                packed_pos += group_bytes;
+                if width == 8 {
+                    for &byte in group_slice {
+                        let id = usize::from(byte);
                         if id >= max_id {
                             return Err(CodecError::CorruptBlock {
                                 detail: "mini-block packed ID out of anchor bounds",
                             });
                         }
-                        total_acc = total_acc.checked_add(anchor_len(id)).ok_or(
+                        total_bytes = total_bytes.checked_add(anchor_len(id)).ok_or(
                             CodecError::CorruptBlock {
-                                detail: "WholeDict total uncompressed length overflow",
+                                detail: "WholeDictionary total uncompressed length overflow",
                             },
                         )?;
                     }
                 } else {
-                    let mut bi = 0usize;
+                    let mut byte_idx = 0usize;
                     let mut bit_buf = 0u64;
                     let mut bits = 0usize;
                     for _ in 0..count {
-                        while bits < bw && bi < gslice.len() {
-                            bit_buf |= u64::from(gslice[bi]) << bits;
+                        while bits < width && byte_idx < group_slice.len() {
+                            bit_buf |= u64::from(group_slice[byte_idx]) << bits;
                             bits += 8;
-                            bi += 1;
+                            byte_idx += 1;
                         }
                         let id = (bit_buf & mask) as usize;
-                        bit_buf >>= bw;
-                        bits -= bw;
+                        bit_buf >>= width;
+                        bits -= width;
                         if id >= max_id {
                             return Err(CodecError::CorruptBlock {
                                 detail: "mini-block packed ID out of anchor bounds",
                             });
                         }
-                        total_acc = total_acc.checked_add(anchor_len(id)).ok_or(
+                        total_bytes = total_bytes.checked_add(anchor_len(id)).ok_or(
                             CodecError::CorruptBlock {
-                                detail: "WholeDict total uncompressed length overflow",
+                                detail: "WholeDictionary total uncompressed length overflow",
                             },
                         )?;
                     }
                 }
             }
         }
-        Ok(total_acc as usize)
+        Ok(total_bytes as usize)
     }
 
     fn validate_packed_oob_ids(&self, num_rows: usize, max_id: usize) -> Result<(), CodecError> {
-        let mut grp_buf = [0u32; 64];
-        for g in 0..self.group_const.len() {
-            if self.group_const[g] == PACKED_GROUP {
-                let count = (num_rows - g * 64).min(64);
-                self.unpack_group(g, count, &mut grp_buf);
-                for &id in grp_buf.iter().take(count) {
+        let mut group_buf = [0u32; 64];
+        for group_idx in 0..self.group_const.len() {
+            if self.group_const[group_idx] == PACKED_GROUP {
+                let count = (num_rows - group_idx * 64).min(64);
+                self.unpack_group(group_idx, count, &mut group_buf);
+                for &id in group_buf.iter().take(count) {
                     if (id as usize) >= max_id {
                         return Err(CodecError::CorruptBlock {
                             detail: "mini-block packed ID out of anchor bounds",
@@ -591,27 +601,27 @@ fn validate_raw_packed_groups(
     group_const: &[u32],
     group_offsets: &[u32],
     num_rows: usize,
-    bw: usize,
+    width: usize,
     max_id: usize,
     full_power_of_two: bool,
 ) -> Result<(), CodecError> {
-    if bw == 8 {
-        if !full_power_of_two && raw_packed.iter().any(|&b| usize::from(b) >= max_id) {
+    if width == 8 {
+        if !full_power_of_two && raw_packed.iter().any(|&byte| usize::from(byte) >= max_id) {
             return Err(CodecError::CorruptBlock {
                 detail: "mini-block packed ID out of anchor bounds",
             });
         }
         return Ok(());
     }
-    for (g, &c) in group_const.iter().enumerate() {
-        if c == PACKED_GROUP {
-            let count = (num_rows - g * 64).min(64);
-            let total_bits = count * bw;
-            let rem = total_bits & 7;
-            if rem != 0 {
-                let off = group_offsets[g] as usize;
+    for (group_idx, &const_id) in group_const.iter().enumerate() {
+        if const_id == PACKED_GROUP {
+            let count = (num_rows - group_idx * 64).min(64);
+            let total_bits = count * width;
+            let trailing_bits = total_bits & 7;
+            if trailing_bits != 0 {
+                let group_offset = group_offsets[group_idx] as usize;
                 let bytes = total_bits.div_ceil(8);
-                if (raw_packed[off + bytes - 1] >> rem) != 0 {
+                if (raw_packed[group_offset + bytes - 1] >> trailing_bits) != 0 {
                     return Err(CodecError::CorruptBlock {
                         detail: "mini-block packed group has non-zero padding bits",
                     });
@@ -632,13 +642,13 @@ mod tests {
         for distinct in [1usize, 2, 16, 256, 300, 4096, 70_000] {
             for len in [0usize, 1, 63, 64, 65, 130, 200] {
                 let mut ids = Vec::with_capacity(len);
-                for i in 0..len {
-                    let v = if (i / 64) % 2 == 0 {
-                        (i % distinct) as u32
+                for row_idx in 0..len {
+                    let id = if (row_idx / 64) % 2 == 0 {
+                        (row_idx % distinct) as u32
                     } else {
                         (distinct - 1) as u32
                     };
-                    ids.push(v);
+                    ids.push(id);
                 }
                 let mini = MiniBlockIds::encode(&ids, distinct).unwrap();
                 let mut wire = Vec::new();
@@ -653,8 +663,8 @@ mod tests {
                 };
                 assert!(reader.finish().is_ok());
                 assert_eq!(decoded.group_count(), len.div_ceil(64));
-                for (i, &expected) in ids.iter().enumerate() {
-                    assert_eq!(decoded.get(i), expected, "mismatch at row {i}");
+                for (row_idx, &expected) in ids.iter().enumerate() {
+                    assert_eq!(decoded.get(row_idx), expected, "mismatch at row {row_idx}");
                 }
             }
         }
@@ -664,30 +674,30 @@ mod tests {
     fn rejects_non_canonical_bit_width_and_oob_ids() {
         let bad_width = |detail| Err(CodecError::CorruptBlock { detail });
 
-        let mut r = WireReader::new(&[33, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0]);
+        let mut reader = WireReader::new(&[33, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0]);
         assert_eq!(
-            MiniBlockIds::read_wire(&mut r, 1, 10).map(|_| ()),
+            MiniBlockIds::read_wire(&mut reader, 1, 10).map(|_| ()),
             bad_width("mini-block bit_width does not match the anchor count")
         );
 
-        let ids: Vec<u32> = (0..64).map(|i| i % 10).collect();
+        let ids: Vec<u32> = (0..64).map(|idx| idx % 10).collect();
         let mut wire = Vec::new();
         MiniBlockIds::encode(&ids, 200)
             .unwrap()
             .write_wire(&mut wire);
         assert_eq!(wire[0], 8);
-        let mut r = WireReader::new(&wire);
+        let mut reader = WireReader::new(&wire);
         assert_eq!(
-            MiniBlockIds::read_wire(&mut r, 64, 300).map(|_| ()),
+            MiniBlockIds::read_wire(&mut reader, 64, 300).map(|_| ()),
             bad_width("mini-block bit_width does not match the anchor count")
         );
 
         // Corrupt a packed 8-bit ID to exceed max_id (200).
         let mut bad_u8_wire = wire.clone();
         *bad_u8_wire.last_mut().unwrap() = 200;
-        let mut r = WireReader::new(&bad_u8_wire);
+        let mut reader = WireReader::new(&bad_u8_wire);
         assert_eq!(
-            MiniBlockIds::read_wire(&mut r, 64, 200).map(|_| ()),
+            MiniBlockIds::read_wire(&mut reader, 64, 200).map(|_| ()),
             bad_width("mini-block packed ID out of anchor bounds")
         );
 
@@ -695,9 +705,9 @@ mod tests {
         MiniBlockIds::encode(&[5u32; 64], 5)
             .unwrap()
             .write_wire(&mut wire);
-        let mut r = WireReader::new(&wire);
+        let mut reader = WireReader::new(&wire);
         assert_eq!(
-            MiniBlockIds::read_wire(&mut r, 64, 5).map(|_| ()),
+            MiniBlockIds::read_wire(&mut reader, 64, 5).map(|_| ()),
             bad_width("mini-block constant ID out of anchor bounds")
         );
     }
@@ -705,15 +715,15 @@ mod tests {
     #[test]
     fn rejects_truncated_before_reserving_large_group_vecs() {
         // 65,536 groups with 1-bit bitmap (8 KiB), but missing the constant IDs (64 KiB+ needed).
-        let n_groups = 65_536usize;
-        let num_rows = n_groups * 64;
-        let mut wire = Vec::with_capacity(5 + n_groups / 8);
+        let group_count = 65_536usize;
+        let num_rows = group_count * 64;
+        let mut wire = Vec::with_capacity(5 + group_count / 8);
         wire.push(0u8); // bit_width = 0 (max_id = 1)
-        wire.extend_from_slice(&(n_groups as u32).to_le_bytes());
-        wire.resize(5 + n_groups / 8, 0xFF); // all constant groups, zero bytes left
-        let mut r = WireReader::new(&wire);
+        wire.extend_from_slice(&(group_count as u32).to_le_bytes());
+        wire.resize(5 + group_count / 8, 0xFF); // all constant groups, zero bytes left
+        let mut reader = WireReader::new(&wire);
         assert!(matches!(
-            MiniBlockIds::read_wire(&mut r, num_rows, 1),
+            MiniBlockIds::read_wire(&mut reader, num_rows, 1),
             Err(CodecError::Truncated { .. })
         ));
     }

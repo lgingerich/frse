@@ -1,35 +1,35 @@
 //! Pure safe-Rust CRC32C (Castagnoli, reflected polynomial `0x82F6_3B78`) using compile-time
 //! slicing-by-8 lookup tables (zero `unsafe`, zero runtime initialization).
 
-const POLY_REV: u32 = 0x82F6_3B78;
+const REVERSED_POLYNOMIAL: u32 = 0x82F6_3B78;
 
 const fn build_tables() -> [[u32; 256]; 8] {
     let mut tables = [[0u32; 256]; 8];
-    let mut i = 0usize;
-    while i < 256 {
-        let mut crc = i as u32;
+    let mut byte_idx = 0usize;
+    while byte_idx < 256 {
+        let mut crc = byte_idx as u32;
         let mut bit = 0;
         while bit < 8 {
             if (crc & 1) != 0 {
-                crc = (crc >> 1) ^ POLY_REV;
+                crc = (crc >> 1) ^ REVERSED_POLYNOMIAL;
             } else {
                 crc >>= 1;
             }
             bit += 1;
         }
-        tables[0][i] = crc;
-        i += 1;
+        tables[0][byte_idx] = crc;
+        byte_idx += 1;
     }
 
-    let mut t = 1usize;
-    while t < 8 {
-        let mut i = 0usize;
-        while i < 256 {
-            let prev = tables[t - 1][i];
-            tables[t][i] = (prev >> 8) ^ tables[0][(prev & 0xFF) as usize];
-            i += 1;
+    let mut table_idx = 1usize;
+    while table_idx < 8 {
+        let mut byte_idx = 0usize;
+        while byte_idx < 256 {
+            let prev = tables[table_idx - 1][byte_idx];
+            tables[table_idx][byte_idx] = (prev >> 8) ^ tables[0][(prev & 0xFF) as usize];
+            byte_idx += 1;
         }
-        t += 1;
+        table_idx += 1;
     }
     tables
 }
@@ -49,20 +49,20 @@ pub(crate) fn crc32c(bytes: &[u8]) -> u32 {
 pub(crate) fn crc32c_append(crc: u32, bytes: &[u8]) -> u32 {
     let mut state = !crc;
     let (chunks, tail) = bytes.as_chunks::<8>();
-    for c in chunks {
-        let lo = u32::from_le_bytes([c[0], c[1], c[2], c[3]]) ^ state;
-        let hi = u32::from_le_bytes([c[4], c[5], c[6], c[7]]);
-        state = TABLES[7][(lo & 0xFF) as usize]
-            ^ TABLES[6][((lo >> 8) & 0xFF) as usize]
-            ^ TABLES[5][((lo >> 16) & 0xFF) as usize]
-            ^ TABLES[4][(lo >> 24) as usize]
-            ^ TABLES[3][(hi & 0xFF) as usize]
-            ^ TABLES[2][((hi >> 8) & 0xFF) as usize]
-            ^ TABLES[1][((hi >> 16) & 0xFF) as usize]
-            ^ TABLES[0][(hi >> 24) as usize];
+    for chunk in chunks {
+        let low_word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) ^ state;
+        let high_word = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        state = TABLES[7][(low_word & 0xFF) as usize]
+            ^ TABLES[6][((low_word >> 8) & 0xFF) as usize]
+            ^ TABLES[5][((low_word >> 16) & 0xFF) as usize]
+            ^ TABLES[4][(low_word >> 24) as usize]
+            ^ TABLES[3][(high_word & 0xFF) as usize]
+            ^ TABLES[2][((high_word >> 8) & 0xFF) as usize]
+            ^ TABLES[1][((high_word >> 16) & 0xFF) as usize]
+            ^ TABLES[0][(high_word >> 24) as usize];
     }
-    for &b in tail {
-        state = (state >> 8) ^ TABLES[0][((state ^ u32::from(b)) & 0xFF) as usize];
+    for &byte in tail {
+        state = (state >> 8) ^ TABLES[0][((state ^ u32::from(byte)) & 0xFF) as usize];
     }
     !state
 }
@@ -84,16 +84,16 @@ mod tests {
         let ones = [0xFFu8; 32];
         assert_eq!(crc32c(&ones), 0x62A8_AB43);
 
-        let inc: [u8; 32] = std::array::from_fn(|i| i as u8);
-        assert_eq!(crc32c(&inc), 0x46DD_794E);
+        let ascending: [u8; 32] = std::array::from_fn(|index| index as u8);
+        assert_eq!(crc32c(&ascending), 0x46DD_794E);
 
-        let dec: [u8; 32] = std::array::from_fn(|i| (31 - i) as u8);
-        assert_eq!(crc32c(&dec), 0x113F_DB5C);
+        let descending: [u8; 32] = std::array::from_fn(|index| (31 - index) as u8);
+        assert_eq!(crc32c(&descending), 0x113F_DB5C);
 
         // Incremental append matches single-shot across all split points.
-        for split in 0..=inc.len() {
-            let h = crc32c_append(crc32c(&inc[..split]), &inc[split..]);
-            assert_eq!(h, 0x46DD_794E, "split={split}");
+        for split in 0..=ascending.len() {
+            let combined = crc32c_append(crc32c(&ascending[..split]), &ascending[split..]);
+            assert_eq!(combined, 0x46DD_794E, "split={split}");
         }
     }
 }

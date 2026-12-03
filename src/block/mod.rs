@@ -28,9 +28,9 @@ pub use block_ref::FrseBlockRef;
 pub use wire::{ReadOptions, verify_block_checksum};
 
 use crate::codecs::mini_block::{GroupKind, MiniBlockIds};
-use crate::codecs::radix::{Alpha16, Alpha64, RadixExceptions, SkeletonTemplate};
+use crate::codecs::radix::{Alphabet16, Alphabet64, RadixExceptions, SkeletonTemplate};
 use crate::codecs::sym::{
-    SeedDictionary, SymDict, SymScratchSlot, SymWidth, release_sym_thread_scratch,
+    SeedDictionary, SymbolScratchSlot, SymbolTable, SymbolWidth, release_symbol_thread_scratch,
 };
 use crate::config::CodecConfig;
 use crate::errors::{CodecError, RowError};
@@ -55,7 +55,7 @@ pub(super) const EXT_KNOWN_MASK: u8 = EXT_HAS_NULLS | EXT_HAS_CHECKSUM;
 /// memory pools (e.g. async runtimes or multi-tenant query engines).
 #[derive(Default)]
 pub struct CodecScratch {
-    pub(super) sym: SymScratchSlot,
+    pub(super) symbol: SymbolScratchSlot,
     pub(super) prefix_decode: decode::PrefixDecodeScratchSlot,
 }
 
@@ -68,9 +68,10 @@ impl CodecScratch {
 }
 
 impl fmt::Debug for CodecScratch {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("CodecScratch")
-            .field("sym_allocated", &self.sym.is_some())
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("CodecScratch")
+            .field("symbol_allocated", &self.symbol.is_some())
             .field("prefix_decode_allocated", &self.prefix_decode.is_some())
             .finish()
     }
@@ -81,7 +82,7 @@ impl fmt::Debug for CodecScratch {
 /// Useful for short-lived worker threads or memory-constrained pools that use the convenience
 /// methods ([`FrseCodec::encode`], [`FrseBlock::decode_all`]) without an explicit [`CodecScratch`].
 pub fn release_thread_scratch() {
-    release_sym_thread_scratch();
+    release_symbol_thread_scratch();
     decode::release_decode_thread_scratch();
 }
 
@@ -89,7 +90,7 @@ pub fn release_thread_scratch() {
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResidualMode {
-    /// Zero-length residuals (`WholeDict`, empty block, or all-empty residuals).
+    /// Zero-length residuals (`WholeDictionary`, empty block, or all-empty residuals).
     Empty = 0,
     /// Fixed-length delimiter skeleton template + 4-bit nibble-packed variable positions.
     SkeletonNibble16 = 1,
@@ -97,8 +98,8 @@ pub enum ResidualMode {
     Nibble16 = 2,
     /// 6-bit packed 64-character alphabet (`|Σ| <= 64`, 1.33x, Base64/Base62/ULID/JWT).
     Radix64 = 3,
-    /// Zero-escape phrase dictionary codes (`SymWidth::U8` or `SymWidth::U12`).
-    Sym = 4,
+    /// Zero-escape phrase dictionary codes (`SymbolWidth::U8` or `SymbolWidth::U12`).
+    Symbol = 4,
     /// Uncompressed literal bytes.
     Raw = 5,
 }
@@ -111,7 +112,7 @@ impl ResidualMode {
             1 => Ok(Self::SkeletonNibble16),
             2 => Ok(Self::Nibble16),
             3 => Ok(Self::Radix64),
-            4 => Ok(Self::Sym),
+            4 => Ok(Self::Symbol),
             5 => Ok(Self::Raw),
             _ => Err(CodecError::InvalidTag {
                 field: "ResidualMode",
@@ -135,11 +136,11 @@ impl TryFrom<u8> for ResidualMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AnchorMode {
     /// Whole-value dictionary (compressed anchor table + `O(1)` 64-row RLE/bit-packed IDs).
-    WholeDict = 0,
+    WholeDictionary = 0,
     /// Stride-8 local prefix frame (every 8th row is an anchor; others share prefix + residual).
     Stride8Prefix = 1,
     /// Global prefix dictionary (up to 255 frequent shared prefixes + anchor `0 = ""`, 1B/row).
-    PrefixDict = 2,
+    PrefixDictionary = 2,
     /// Identity frame (no prefix anchors; direct uniform residual coding).
     Direct = 3,
 }
@@ -148,9 +149,9 @@ impl AnchorMode {
     #[inline]
     pub(super) fn from_tag(tag: u8) -> Result<Self, CodecError> {
         match tag {
-            0 => Ok(Self::WholeDict),
+            0 => Ok(Self::WholeDictionary),
             1 => Ok(Self::Stride8Prefix),
-            2 => Ok(Self::PrefixDict),
+            2 => Ok(Self::PrefixDictionary),
             3 => Ok(Self::Direct),
             _ => Err(CodecError::InvalidTag {
                 field: "AnchorMode",
@@ -169,60 +170,60 @@ impl TryFrom<u8> for AnchorMode {
     }
 }
 
-/// Zero-copy dictionary export handle for [`AnchorMode::WholeDict`] blocks.
+/// Zero-copy dictionary export handle for [`AnchorMode::WholeDictionary`] blocks.
 ///
 /// Allows columnar query engines (Arrow `DictionaryArray<UInt32Type>`, DuckDB, Velox) to
 /// consume the deduplicated dictionary values directly without materializing expanded row strings
 /// and unpack compact `u32` row IDs on demand.
 #[derive(Debug, Clone, Copy)]
-pub struct WholeDictExport<'a> {
-    dict_data: &'a [u8],
-    dict_offsets: &'a [u32],
+pub struct WholeDictionaryExport<'a> {
+    dictionary_data: &'a [u8],
+    dictionary_offsets: &'a [u32],
     ids: &'a MiniBlockIds,
     num_rows: usize,
     validity: Option<&'a [u8]>,
 }
 
-impl<'a> WholeDictExport<'a> {
+impl<'a> WholeDictionaryExport<'a> {
     /// Contiguous UTF-8 / binary dictionary values buffer (exact unpadded length).
     #[inline]
     #[must_use]
-    pub const fn dict_data(&self) -> &'a [u8] {
-        self.dict_data
+    pub const fn dictionary_data(&self) -> &'a [u8] {
+        self.dictionary_data
     }
 
-    /// Prefix-sum byte offsets into [`Self::dict_data`] (`dict_count() + 1` entries).
+    /// Prefix-sum byte offsets into [`Self::dictionary_data`] (`dictionary_count() + 1` entries).
     #[inline]
     #[must_use]
-    pub const fn dict_offsets(&self) -> &'a [u32] {
-        self.dict_offsets
+    pub const fn dictionary_offsets(&self) -> &'a [u32] {
+        self.dictionary_offsets
     }
 
     /// Number of distinct dictionary entries.
     #[inline]
     #[must_use]
-    pub const fn dict_count(&self) -> usize {
-        self.dict_offsets.len().saturating_sub(1)
+    pub const fn dictionary_count(&self) -> usize {
+        self.dictionary_offsets.len().saturating_sub(1)
     }
 
-    /// Borrow dictionary entry `dict_id`.
+    /// Borrow dictionary entry `dictionary_id`.
     ///
     /// # Errors
-    /// Returns [`RowError::OutOfBounds`] if `dict_id >= self.dict_count()`.
+    /// Returns [`RowError::OutOfBounds`] if `dictionary_id >= self.dictionary_count()`.
     #[inline]
-    pub fn value(&self, dict_id: usize) -> Result<&'a [u8], RowError> {
-        if dict_id >= self.dict_count() {
-            return Err(RowError::out_of_bounds(dict_id));
+    pub fn value(&self, dictionary_id: usize) -> Result<&'a [u8], RowError> {
+        if dictionary_id >= self.dictionary_count() {
+            return Err(RowError::out_of_bounds(dictionary_id));
         }
-        let s = self.dict_offsets[dict_id] as usize;
-        let e = self.dict_offsets[dict_id + 1] as usize;
-        Ok(&self.dict_data[s..e])
+        let start = self.dictionary_offsets[dictionary_id] as usize;
+        let end = self.dictionary_offsets[dictionary_id + 1] as usize;
+        Ok(&self.dictionary_data[start..end])
     }
 
     /// Total number of rows in the block.
     #[inline]
     #[must_use]
-    pub const fn num_rows(&self) -> usize {
+    pub const fn row_count(&self) -> usize {
         self.num_rows
     }
 
@@ -236,7 +237,7 @@ impl<'a> WholeDictExport<'a> {
     /// `O(1)` dictionary ID lookup for `row_id`.
     ///
     /// # Errors
-    /// Returns [`RowError::OutOfBounds`] if `row_id >= self.num_rows()`.
+    /// Returns [`RowError::OutOfBounds`] if `row_id >= self.row_count()`.
     #[inline]
     pub fn id_at(&self, row_id: usize) -> Result<u32, RowError> {
         if row_id >= self.num_rows {
@@ -245,56 +246,61 @@ impl<'a> WholeDictExport<'a> {
         Ok(self.ids.get(row_id))
     }
 
-    /// Unpack all `num_rows` dictionary IDs into `out` (`out.len() >= num_rows`).
+    /// Unpack all `num_rows` dictionary IDs into `output` (`output.len() >= num_rows`).
     ///
     /// # Errors
-    /// Returns [`RowError::BufferTooSmall`] if `out.len() < self.num_rows()`.
-    pub fn unpack_ids(&self, out: &mut [u32]) -> Result<(), RowError> {
-        self.unpack_ids_range(0..self.num_rows, out)
+    /// Returns [`RowError::BufferTooSmall`] if `output.len() < self.row_count()`.
+    pub fn unpack_ids(&self, output: &mut [u32]) -> Result<(), RowError> {
+        self.unpack_ids_range(0..self.num_rows, output)
     }
 
-    /// Unpack dictionary IDs for `range` into `out` (`out.len() >= range.len()`).
+    /// Unpack dictionary IDs for `range` into `output` (`output.len() >= range.len()`).
     ///
     /// # Errors
-    /// Returns [`RowError::OutOfBounds`] if `range` is reversed or ends past `self.num_rows()`,
-    /// and [`RowError::BufferTooSmall`] if `out.len() < range.len()`.
-    pub fn unpack_ids_range(&self, range: Range<usize>, out: &mut [u32]) -> Result<(), RowError> {
+    /// Returns [`RowError::OutOfBounds`] if `range` is reversed or ends past `self.row_count()`,
+    /// and [`RowError::BufferTooSmall`] if `output.len() < range.len()`.
+    pub fn unpack_ids_range(
+        &self,
+        range: Range<usize>,
+        output: &mut [u32],
+    ) -> Result<(), RowError> {
         if range.start > range.end || range.end > self.num_rows {
             return Err(RowError::out_of_bounds(range.end.max(range.start)));
         }
         let len = range.end - range.start;
-        if out.len() < len {
+        if output.len() < len {
             return Err(RowError::buffer_too_small(len));
         }
         if len == 0 {
             return Ok(());
         }
-        let mut pos = range.start;
-        let mut dst = 0usize;
-        let mut grp_buf = [0u32; 64];
-        while pos < range.end {
-            let g = pos >> 6;
-            let lane = pos & 63;
-            let grp_total = (self.num_rows - (g << 6)).min(64);
-            let take = (grp_total - lane).min(range.end - pos);
-            match self.ids.group_kind(g) {
-                GroupKind::Constant(c) => {
-                    out[dst..dst + take].fill(c);
+        let mut row_pos = range.start;
+        let mut out_pos = 0usize;
+        let mut group_buf = [0u32; 64];
+        while row_pos < range.end {
+            let group_idx = row_pos >> 6;
+            let lane = row_pos & 63;
+            let group_len = (self.num_rows - (group_idx << 6)).min(64);
+            let take = (group_len - lane).min(range.end - row_pos);
+            match self.ids.group_kind(group_idx) {
+                GroupKind::Constant(const_id) => {
+                    output[out_pos..out_pos + take].fill(const_id);
                 }
                 GroupKind::Packed => {
                     if lane == 0
-                        && let Some(chunk) = out[dst..].first_chunk_mut::<64>()
+                        && let Some(chunk) = output[out_pos..].first_chunk_mut::<64>()
                         && take == 64
                     {
-                        self.ids.unpack_group(g, 64, chunk);
+                        self.ids.unpack_group(group_idx, 64, chunk);
                     } else {
-                        self.ids.unpack_group(g, grp_total, &mut grp_buf);
-                        out[dst..dst + take].copy_from_slice(&grp_buf[lane..lane + take]);
+                        self.ids.unpack_group(group_idx, group_len, &mut group_buf);
+                        output[out_pos..out_pos + take]
+                            .copy_from_slice(&group_buf[lane..lane + take]);
                     }
                 }
             }
-            pos += take;
-            dst += take;
+            row_pos += take;
+            out_pos += take;
         }
         Ok(())
     }
@@ -335,12 +341,12 @@ impl CompareOp {
 /// Pluggable string collation hook for custom SQL / ICU / case-insensitive comparison filters.
 pub trait Collation {
     /// Compare two byte slices under this collation's total order.
-    fn compare(&self, a: &[u8], b: &[u8]) -> Ordering;
+    fn compare(&self, left: &[u8], right: &[u8]) -> Ordering;
 
-    /// Check equality under this collation (defaults to `compare(a, b) == Ordering::Equal`).
+    /// Check equality under this collation (defaults to `compare(left, right) == Ordering::Equal`).
     #[inline]
-    fn eq(&self, a: &[u8], b: &[u8]) -> bool {
-        self.compare(a, b) == Ordering::Equal
+    fn eq(&self, left: &[u8], right: &[u8]) -> bool {
+        self.compare(left, right) == Ordering::Equal
     }
 }
 
@@ -350,13 +356,13 @@ pub struct BinaryCollation;
 
 impl Collation for BinaryCollation {
     #[inline(always)]
-    fn compare(&self, a: &[u8], b: &[u8]) -> Ordering {
-        a.cmp(b)
+    fn compare(&self, left: &[u8], right: &[u8]) -> Ordering {
+        left.cmp(right)
     }
 
     #[inline(always)]
-    fn eq(&self, a: &[u8], b: &[u8]) -> bool {
-        a == b
+    fn eq(&self, left: &[u8], right: &[u8]) -> bool {
+        left == right
     }
 }
 
@@ -366,19 +372,21 @@ pub struct AsciiCaseInsensitiveCollation;
 
 impl Collation for AsciiCaseInsensitiveCollation {
     #[inline]
-    fn compare(&self, a: &[u8], b: &[u8]) -> Ordering {
-        for (&x, &y) in a.iter().zip(b.iter()) {
-            let ord = x.to_ascii_lowercase().cmp(&y.to_ascii_lowercase());
+    fn compare(&self, left: &[u8], right: &[u8]) -> Ordering {
+        for (&left_byte, &right_byte) in left.iter().zip(right.iter()) {
+            let ord = left_byte
+                .to_ascii_lowercase()
+                .cmp(&right_byte.to_ascii_lowercase());
             if ord != Ordering::Equal {
                 return ord;
             }
         }
-        a.len().cmp(&b.len())
+        left.len().cmp(&right.len())
     }
 
     #[inline]
-    fn eq(&self, a: &[u8], b: &[u8]) -> bool {
-        a.eq_ignore_ascii_case(b)
+    fn eq(&self, left: &[u8], right: &[u8]) -> bool {
+        left.eq_ignore_ascii_case(right)
     }
 }
 
@@ -410,8 +418,13 @@ impl FrseCodec {
     /// [`MAX_BLOCK_ROWS`](crate::MAX_BLOCK_ROWS) or valid uncompressed bytes exceed
     /// [`MAX_BLOCK_UNCOMPRESSED_BYTES`](crate::MAX_BLOCK_UNCOMPRESSED_BYTES).
     pub fn encode(&self, rows: &[&[u8]]) -> Result<FrseBlock, CodecError> {
-        let src = SliceRows::new(rows, None)?;
-        Ok(FrseBlock::encode_source(src, &self.config, None, None))
+        let rows_source = SliceRows::new(rows, None)?;
+        Ok(FrseBlock::encode_source(
+            rows_source,
+            &self.config,
+            None,
+            None,
+        ))
     }
 
     /// Encode a non-nullable block of string rows using a caller-owned reusable [`CodecScratch`]
@@ -426,12 +439,12 @@ impl FrseCodec {
         rows: &[&[u8]],
         scratch: &mut CodecScratch,
     ) -> Result<FrseBlock, CodecError> {
-        let src = SliceRows::new(rows, None)?;
+        let rows_source = SliceRows::new(rows, None)?;
         Ok(FrseBlock::encode_source(
-            src,
+            rows_source,
             &self.config,
             None,
-            Some(&mut scratch.sym),
+            Some(&mut scratch.symbol),
         ))
     }
 
@@ -446,9 +459,9 @@ impl FrseCodec {
         rows: &[&[u8]],
         seed: &SeedDictionary,
     ) -> Result<FrseBlock, CodecError> {
-        let src = SliceRows::new(rows, None)?;
+        let rows_source = SliceRows::new(rows, None)?;
         Ok(FrseBlock::encode_source(
-            src,
+            rows_source,
             &self.config,
             Some(seed),
             None,
@@ -468,12 +481,12 @@ impl FrseCodec {
         seed: &SeedDictionary,
         scratch: &mut CodecScratch,
     ) -> Result<FrseBlock, CodecError> {
-        let src = SliceRows::new(rows, None)?;
+        let rows_source = SliceRows::new(rows, None)?;
         Ok(FrseBlock::encode_source(
-            src,
+            rows_source,
             &self.config,
             Some(seed),
-            Some(&mut scratch.sym),
+            Some(&mut scratch.symbol),
         ))
     }
 
@@ -493,8 +506,13 @@ impl FrseCodec {
         rows: &[&[u8]],
         validity: Option<&[u8]>,
     ) -> Result<FrseBlock, CodecError> {
-        let src = SliceRows::new(rows, validity)?;
-        Ok(FrseBlock::encode_source(src, &self.config, None, None))
+        let rows_source = SliceRows::new(rows, validity)?;
+        Ok(FrseBlock::encode_source(
+            rows_source,
+            &self.config,
+            None,
+            None,
+        ))
     }
 
     /// Encode a nullable block with optional [`SeedDictionary`] and optional [`CodecScratch`].
@@ -508,12 +526,12 @@ impl FrseCodec {
         seed: Option<&SeedDictionary>,
         scratch: Option<&mut CodecScratch>,
     ) -> Result<FrseBlock, CodecError> {
-        let src = SliceRows::new(rows, validity)?;
+        let rows_source = SliceRows::new(rows, validity)?;
         Ok(FrseBlock::encode_source(
-            src,
+            rows_source,
             &self.config,
             seed,
-            scratch.map(|s| &mut s.sym),
+            scratch.map(|slot| &mut slot.symbol),
         ))
     }
 
@@ -534,8 +552,13 @@ impl FrseCodec {
         offsets: &[O],
         validity: Option<&[u8]>,
     ) -> Result<FrseBlock, CodecError> {
-        let src = FlatRows::new(data, offsets, validity)?;
-        Ok(FrseBlock::encode_source(src, &self.config, None, None))
+        let rows_source = FlatRows::new(data, offsets, validity)?;
+        Ok(FrseBlock::encode_source(
+            rows_source,
+            &self.config,
+            None,
+            None,
+        ))
     }
 
     /// Zero-copy flat-buffer offset-array encode with optional [`SeedDictionary`] and optional
@@ -551,12 +574,12 @@ impl FrseCodec {
         seed: Option<&SeedDictionary>,
         scratch: Option<&mut CodecScratch>,
     ) -> Result<FrseBlock, CodecError> {
-        let src = FlatRows::new(data, offsets, validity)?;
+        let rows_source = FlatRows::new(data, offsets, validity)?;
         Ok(FrseBlock::encode_source(
-            src,
+            rows_source,
             &self.config,
             seed,
-            scratch.map(|s| &mut s.sym),
+            scratch.map(|slot| &mut slot.symbol),
         ))
     }
 }
@@ -566,11 +589,11 @@ impl FrseCodec {
 pub(super) struct AnchorTable {
     /// Materialized anchor bytes (padded `+64B`).
     pub(super) data: Vec<u8>,
-    /// Prefix-sum byte offsets (`n_anchors + 1`).
+    /// Prefix-sum byte offsets (`anchor_count + 1`).
     pub(super) offsets: Vec<u32>,
-    /// Lazily computed FNV-1a hashes per anchor (populated on first `WholeDict::hash_row` call).
+    /// Lazily computed FNV-1a hashes per anchor (populated on first `WholeDictionary::hash_row` call).
     pub(super) hashes: OnceLock<Vec<u64>>,
-    /// Compressed wire bytes when `SymDict`-compressed; `None` when stored uncompressed on the
+    /// Compressed wire bytes when `SymbolTable`-compressed; `None` when stored uncompressed on the
     /// wire (serialized straight from `&data[..raw_len]`, avoiding a duplicate buffer).
     pub(super) wire_compressed: Option<Vec<u8>>,
     /// Maximum byte length of any anchor in this table.
@@ -580,8 +603,8 @@ pub(super) struct AnchorTable {
 impl Clone for AnchorTable {
     fn clone(&self) -> Self {
         let hashes = OnceLock::new();
-        if let Some(h) = self.hashes.get() {
-            let _ = hashes.set(h.clone());
+        if let Some(cached_hashes) = self.hashes.get() {
+            let _ = hashes.set(cached_hashes.clone());
         }
         Self {
             data: self.data.clone(),
@@ -600,15 +623,15 @@ impl AnchorTable {
     }
 
     #[inline(always)]
-    pub(super) fn len_of(&self, id: usize) -> usize {
-        (self.offsets[id + 1] - self.offsets[id]) as usize
+    pub(super) fn len_of(&self, anchor_id: usize) -> usize {
+        (self.offsets[anchor_id + 1] - self.offsets[anchor_id]) as usize
     }
 
     #[inline(always)]
-    pub(super) fn slice(&self, id: usize) -> &[u8] {
-        let s = self.offsets[id] as usize;
-        let e = self.offsets[id + 1] as usize;
-        &self.data[s..e]
+    pub(super) fn slice(&self, anchor_id: usize) -> &[u8] {
+        let start = self.offsets[anchor_id] as usize;
+        let end = self.offsets[anchor_id + 1] as usize;
+        &self.data[start..end]
     }
 
     #[inline(always)]
@@ -632,12 +655,12 @@ impl AnchorTable {
     #[inline]
     pub(super) fn hashes(&self) -> &[u64] {
         self.hashes.get_or_init(|| {
-            let n = self.count();
-            let mut h = Vec::with_capacity(n);
-            for i in 0..n {
-                h.push(fnv1a_64(self.slice(i)));
+            let anchor_count = self.count();
+            let mut hashes = Vec::with_capacity(anchor_count);
+            for anchor_id in 0..anchor_count {
+                hashes.push(fnv1a_64(self.slice(anchor_id)));
             }
-            h
+            hashes
         })
     }
 }
@@ -649,10 +672,10 @@ pub(super) enum PrefixIndex {
     Stride8 { prefix_lens: Vec<u16> },
     /// Global prefix dictionary (`anchor_id = row_anchors[row]`, exact full-anchor match;
     /// anchor `0` is always the empty prefix `""`).
-    Dict { row_anchors: Vec<u8> },
+    Dictionary { row_anchors: Vec<u8> },
 }
 
-/// Unified 1-hop prefix frame shared by `Stride8Prefix` and `PrefixDict`.
+/// Unified 1-hop prefix frame shared by `Stride8Prefix` and `PrefixDictionary`.
 #[derive(Debug, Clone)]
 pub(super) struct PrefixFrame {
     pub(super) anchors: AnchorTable,
@@ -664,7 +687,7 @@ impl PrefixFrame {
     pub(super) const fn mode(&self) -> AnchorMode {
         match self.index {
             PrefixIndex::Stride8 { .. } => AnchorMode::Stride8Prefix,
-            PrefixIndex::Dict { .. } => AnchorMode::PrefixDict,
+            PrefixIndex::Dictionary { .. } => AnchorMode::PrefixDictionary,
         }
     }
 
@@ -672,7 +695,7 @@ impl PrefixFrame {
     pub(super) fn anchor_id(&self, row_id: usize) -> usize {
         match &self.index {
             PrefixIndex::Stride8 { .. } => row_id >> 3,
-            PrefixIndex::Dict { row_anchors } => usize::from(row_anchors[row_id]),
+            PrefixIndex::Dictionary { row_anchors } => usize::from(row_anchors[row_id]),
         }
     }
 
@@ -680,7 +703,7 @@ impl PrefixFrame {
     pub(super) fn prefix_len(&self, row_id: usize) -> usize {
         match &self.index {
             PrefixIndex::Stride8 { prefix_lens } => usize::from(prefix_lens[row_id]),
-            PrefixIndex::Dict { row_anchors } => {
+            PrefixIndex::Dictionary { row_anchors } => {
                 self.anchors.len_of(usize::from(row_anchors[row_id]))
             }
         }
@@ -690,27 +713,30 @@ impl PrefixFrame {
     pub(super) fn prefix_slice(&self, row_id: usize) -> &[u8] {
         match &self.index {
             PrefixIndex::Stride8 { prefix_lens } => {
-                let plen = usize::from(prefix_lens[row_id]);
-                let a_off = self.anchors.offsets[row_id >> 3] as usize;
-                &self.anchors.data[a_off..a_off + plen]
+                let prefix_len = usize::from(prefix_lens[row_id]);
+                let anchor_offset = self.anchors.offsets[row_id >> 3] as usize;
+                &self.anchors.data[anchor_offset..anchor_offset + prefix_len]
             }
-            PrefixIndex::Dict { row_anchors } => {
+            PrefixIndex::Dictionary { row_anchors } => {
                 self.anchors.slice(usize::from(row_anchors[row_id]))
             }
         }
     }
 
     #[inline(always)]
-    pub(super) fn anchor_off_and_len(&self, row_id: usize) -> (usize, usize) {
+    pub(super) fn anchor_offset_and_len(&self, row_id: usize) -> (usize, usize) {
         match &self.index {
             PrefixIndex::Stride8 { prefix_lens } => (
                 self.anchors.offsets[row_id >> 3] as usize,
                 usize::from(prefix_lens[row_id]),
             ),
-            PrefixIndex::Dict { row_anchors } => {
-                let id = usize::from(row_anchors[row_id]);
-                let off = self.anchors.offsets[id] as usize;
-                (off, self.anchors.offsets[id + 1] as usize - off)
+            PrefixIndex::Dictionary { row_anchors } => {
+                let anchor_id = usize::from(row_anchors[row_id]);
+                let anchor_offset = self.anchors.offsets[anchor_id] as usize;
+                (
+                    anchor_offset,
+                    self.anchors.offsets[anchor_id + 1] as usize - anchor_offset,
+                )
             }
         }
     }
@@ -731,25 +757,31 @@ pub(super) fn raw_row_span(
     row_out_offsets: &[u32],
     row_id: usize,
 ) -> (usize, usize) {
-    let offs = offsets.unwrap_or(row_out_offsets);
-    (offs[row_id] as usize, offs[row_id + 1] as usize)
+    let active_offsets = offsets.unwrap_or(row_out_offsets);
+    (
+        active_offsets[row_id] as usize,
+        active_offsets[row_id + 1] as usize,
+    )
 }
 
 /// Byte span `(start, end)` of `row_id` inside `ResidualData::SkeletonNibble16::payload`.
 ///
 /// For clean non-nullable skeleton blocks (`exceptions.is_none()` and no NULLs), `offsets` is
-/// `None` and every row has constant packed stride `skel_plen = ceil(skeleton.var_len / 2)`.
+/// `None` and every row has constant packed stride `skeleton_packed_len = ceil(skeleton.var_len / 2)`.
 #[inline(always)]
-pub(super) fn skel_row_span(
+pub(super) fn skeleton_row_span(
     offsets: Option<&[u32]>,
-    skel_plen: usize,
+    skeleton_packed_len: usize,
     row_id: usize,
 ) -> (usize, usize) {
     match offsets {
-        Some(offs) => (offs[row_id] as usize, offs[row_id + 1] as usize),
+        Some(row_offsets) => (
+            row_offsets[row_id] as usize,
+            row_offsets[row_id + 1] as usize,
+        ),
         None => {
-            let ps = row_id * skel_plen;
-            (ps, ps + skel_plen)
+            let packed_start = row_id * skeleton_packed_len;
+            (packed_start, packed_start + skeleton_packed_len)
         }
     }
 }
@@ -759,7 +791,7 @@ pub(super) fn skel_row_span(
 pub(super) enum ResidualData {
     Empty,
     SkeletonNibble16 {
-        alpha: Box<Alpha16>,
+        alphabet: Box<Alphabet16>,
         skeleton: Box<SkeletonTemplate>,
         /// `None` when `exceptions.is_none()` and the block has no `NULL`s (constant packed stride
         /// `ceil(var_len / 2)`).
@@ -770,7 +802,7 @@ pub(super) enum ResidualData {
         exceptions: Option<Box<RadixExceptions>>,
     },
     Nibble16 {
-        alpha: Box<Alpha16>,
+        alphabet: Box<Alphabet16>,
         offsets: Vec<u32>,
         /// 4-bit packed nibble stream (padded `+32B` for SIMD loads).
         payload: Vec<u8>,
@@ -778,15 +810,15 @@ pub(super) enum ResidualData {
         exceptions: Option<Box<RadixExceptions>>,
     },
     Radix64 {
-        alpha: Box<Alpha64>,
+        alphabet: Box<Alphabet64>,
         offsets: Vec<u32>,
         /// 6-bit packed radix stream (padded `+32B` for SIMD loads).
         payload: Vec<u8>,
         /// Optional PFOR-style sparse exception patch table (`None` for clean blocks).
         exceptions: Option<Box<RadixExceptions>>,
     },
-    Sym {
-        dict: Arc<SymDict>,
+    Symbol {
+        dict: Arc<SymbolTable>,
         offsets: Vec<u32>,
         /// Compressed symbol stream (padded `+32B` for SIMD loads).
         payload: Vec<u8>,
@@ -807,7 +839,7 @@ impl ResidualData {
             Self::SkeletonNibble16 { .. } => ResidualMode::SkeletonNibble16,
             Self::Nibble16 { .. } => ResidualMode::Nibble16,
             Self::Radix64 { .. } => ResidualMode::Radix64,
-            Self::Sym { .. } => ResidualMode::Sym,
+            Self::Symbol { .. } => ResidualMode::Symbol,
             Self::Raw { .. } => ResidualMode::Raw,
         }
     }
@@ -818,14 +850,14 @@ impl ResidualData {
             Self::SkeletonNibble16 { exceptions, .. }
             | Self::Nibble16 { exceptions, .. }
             | Self::Radix64 { exceptions, .. } => exceptions.as_deref(),
-            Self::Empty | Self::Sym { .. } | Self::Raw { .. } => None,
+            Self::Empty | Self::Symbol { .. } | Self::Raw { .. } => None,
         }
     }
 }
 
 /// Compact cached exact `(min, max)` zone-map bounds over non-null rows.
 ///
-/// For `WholeDict` and `Direct + Raw`, stores lightweight indices/spans into existing block
+/// For `WholeDictionary` and `Direct + Raw`, stores lightweight indices/spans into existing block
 /// buffers (zero extra byte allocations); for other modes stores exact shrunk owned bytes.
 #[derive(Debug, Clone)]
 pub(super) enum ZoneMapCache {
@@ -837,10 +869,10 @@ pub(super) enum ZoneMapCache {
 /// Typed internal block storage eliminating mode-specific Option/empty-Vec clutter.
 #[derive(Debug, Clone)]
 pub(super) enum BlockData {
-    WholeDict {
+    WholeDictionary {
         anchors: AnchorTable,
         ids: MiniBlockIds,
-        /// Byte offset at the start of each 64-row mini-block (`n_groups + 1`), enabling
+        /// Byte offset at the start of each 64-row mini-block (`group_count + 1`), enabling
         /// `O(wire_bytes)` deserialization memory and 4-quarter ILP decode.
         group_out_offsets: Vec<u32>,
     },
@@ -857,8 +889,8 @@ pub(super) enum BlockData {
 ///
 /// # Errors
 ///
-/// Every method taking a `row_id` (or `id_a` / `id_b`) returns [`RowError::OutOfBounds`] if it is
-/// `>= self.num_rows()`. No caller-supplied id or buffer makes these methods panic.
+/// Every method taking a `row_id` (or `left_row_id` / `right_row_id`) returns [`RowError::OutOfBounds`] if it is
+/// `>= self.row_count()`. No caller-supplied id or buffer makes these methods panic.
 #[derive(Debug)]
 pub struct FrseBlock {
     pub(super) num_rows: usize,
@@ -872,8 +904,8 @@ pub struct FrseBlock {
     /// Lazily populated exact `(min, max)` over non-null rows (`None` iff
     /// `num_rows == 0 || null_count == num_rows`).
     pub(super) zone_map: OnceLock<Option<ZoneMapCache>>,
-    /// Block-level symbol dictionary shared by compressed anchors and/or `ResidualData::Sym`.
-    pub(super) sym_dict: Option<Arc<SymDict>>,
+    /// Block-level symbol dictionary shared by compressed anchors and/or `ResidualData::Symbol`.
+    pub(super) symbol_table: Option<Arc<SymbolTable>>,
     /// If `Some(fp)`, `sym_dict` is supplied externally via a [`SeedDictionary`] matching `fp`.
     pub(super) external_seed_fingerprint: Option<u128>,
     pub(super) data: BlockData,
@@ -884,8 +916,8 @@ pub struct FrseBlock {
 impl Clone for FrseBlock {
     fn clone(&self) -> Self {
         let zone_map = OnceLock::new();
-        if let Some(zm) = self.zone_map.get() {
-            let _ = zone_map.set(zm.clone());
+        if let Some(cached_zone_map) = self.zone_map.get() {
+            let _ = zone_map.set(cached_zone_map.clone());
         }
         Self {
             num_rows: self.num_rows,
@@ -894,7 +926,7 @@ impl Clone for FrseBlock {
             null_count: self.null_count,
             has_checksum: self.has_checksum,
             zone_map,
-            sym_dict: self.sym_dict.clone(),
+            symbol_table: self.symbol_table.clone(),
             external_seed_fingerprint: self.external_seed_fingerprint,
             data: self.data.clone(),
             wire_bytes: self.wire_bytes,
@@ -913,7 +945,7 @@ impl FrseBlock {
     /// Number of rows stored in this block (including any `NULL` rows).
     #[inline]
     #[must_use]
-    pub const fn num_rows(&self) -> usize {
+    pub const fn row_count(&self) -> usize {
         self.num_rows
     }
 
@@ -955,7 +987,7 @@ impl FrseBlock {
     /// Returns `true` iff `row_id` is non-null (`O(1)`).
     ///
     /// # Errors
-    /// Returns [`RowError::OutOfBounds`] if `row_id >= self.num_rows()`.
+    /// Returns [`RowError::OutOfBounds`] if `row_id >= self.row_count()`.
     #[inline(always)]
     pub fn is_valid(&self, row_id: usize) -> Result<bool, RowError> {
         if row_id >= self.num_rows {
@@ -967,7 +999,7 @@ impl FrseBlock {
     /// Returns `true` iff `row_id` is `NULL` (`O(1)`).
     ///
     /// # Errors
-    /// Returns [`RowError::OutOfBounds`] if `row_id >= self.num_rows()`.
+    /// Returns [`RowError::OutOfBounds`] if `row_id >= self.row_count()`.
     #[inline(always)]
     pub fn is_null(&self, row_id: usize) -> Result<bool, RowError> {
         Ok(!self.is_valid(row_id)?)
@@ -992,20 +1024,20 @@ impl FrseBlock {
     #[must_use]
     pub const fn anchor_mode(&self) -> AnchorMode {
         match &self.data {
-            BlockData::WholeDict { .. } => AnchorMode::WholeDict,
+            BlockData::WholeDictionary { .. } => AnchorMode::WholeDictionary,
             BlockData::Framed { prefix, .. } => match prefix {
-                Some(p) => p.mode(),
+                Some(prefix_frame) => prefix_frame.mode(),
                 None => AnchorMode::Direct,
             },
         }
     }
 
-    /// Uniform residual mode for this block (`ResidualMode::Empty` for `WholeDict` or empty blocks).
+    /// Uniform residual mode for this block (`ResidualMode::Empty` for `WholeDictionary` or empty blocks).
     #[inline]
     #[must_use]
     pub const fn residual_mode(&self) -> ResidualMode {
         match &self.data {
-            BlockData::WholeDict { .. } => ResidualMode::Empty,
+            BlockData::WholeDictionary { .. } => ResidualMode::Empty,
             BlockData::Framed { residuals, .. } => residuals.mode(),
         }
     }
@@ -1016,25 +1048,29 @@ impl FrseBlock {
     #[must_use]
     pub fn radix_exception_count(&self) -> usize {
         match &self.data {
-            BlockData::WholeDict { .. } => 0,
+            BlockData::WholeDictionary { .. } => 0,
             BlockData::Framed { residuals, .. } => {
                 residuals.exceptions().map_or(0, RadixExceptions::len)
             }
         }
     }
 
-    /// Code width of this block's phrase dictionary (`SymWidth::U8` if no dictionary is used).
+    /// Code width of this block's phrase dictionary (`SymbolWidth::U8` if no dictionary is used).
     #[inline]
     #[must_use]
-    pub fn sym_width(&self) -> SymWidth {
-        self.sym_dict.as_deref().map_or(SymWidth::U8, |d| d.width)
+    pub fn symbol_width(&self) -> SymbolWidth {
+        self.symbol_table
+            .as_deref()
+            .map_or(SymbolWidth::U8, |dict| dict.width)
     }
 
     /// Number of symbols in this block's phrase dictionary (`0` if unused).
     #[inline]
     #[must_use]
-    pub fn sym_count(&self) -> usize {
-        self.sym_dict.as_deref().map_or(0, |d| d.n_syms)
+    pub fn symbol_count(&self) -> usize {
+        self.symbol_table
+            .as_deref()
+            .map_or(0, |dict| dict.symbol_count)
     }
 
     /// Returns `true` if this block omits its dictionary on the wire because it references a
@@ -1052,16 +1088,16 @@ impl FrseBlock {
         self.external_seed_fingerprint
     }
 
-    /// Zero-copy dictionary export handle when this block uses [`AnchorMode::WholeDict`].
+    /// Zero-copy dictionary export handle when this block uses [`AnchorMode::WholeDictionary`].
     #[inline]
     #[must_use]
-    pub fn as_whole_dict(&self) -> Option<WholeDictExport<'_>> {
-        let BlockData::WholeDict { anchors, ids, .. } = &self.data else {
+    pub fn as_whole_dictionary(&self) -> Option<WholeDictionaryExport<'_>> {
+        let BlockData::WholeDictionary { anchors, ids, .. } = &self.data else {
             return None;
         };
-        Some(WholeDictExport {
-            dict_data: anchors.raw_data_slice(),
-            dict_offsets: &anchors.offsets,
+        Some(WholeDictionaryExport {
+            dictionary_data: anchors.raw_data_slice(),
+            dictionary_offsets: &anchors.offsets,
             ids,
             num_rows: self.num_rows,
             validity: self.validity.as_deref(),
@@ -1073,12 +1109,12 @@ impl FrseBlock {
     #[must_use]
     pub fn max_row_len(&self) -> usize {
         match &self.data {
-            BlockData::WholeDict { anchors, .. } => anchors.max_len,
+            BlockData::WholeDictionary { anchors, .. } => anchors.max_len,
             BlockData::Framed {
                 row_out_offsets, ..
             } => row_out_offsets
                 .windows(2)
-                .map(|w| w[1] - w[0])
+                .map(|pair| pair[1] - pair[0])
                 .max()
                 .unwrap_or(0) as usize,
         }

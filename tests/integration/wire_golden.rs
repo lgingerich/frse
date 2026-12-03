@@ -6,7 +6,7 @@ use frse::{
 fn hex_decode(hex: &str) -> Vec<u8> {
     let clean: Vec<u8> = hex
         .bytes()
-        .filter(|b| !b.is_ascii_whitespace() && *b != b'_')
+        .filter(|byte| !byte.is_ascii_whitespace() && *byte != b'_')
         .collect();
     assert_eq!(clean.len() % 2, 0, "odd hex length");
     clean
@@ -14,9 +14,9 @@ fn hex_decode(hex: &str) -> Vec<u8> {
         .0
         .iter()
         .map(|pair| {
-            let hi = (pair[0] as char).to_digit(16).expect("valid hex") as u8;
-            let lo = (pair[1] as char).to_digit(16).expect("valid hex") as u8;
-            (hi << 4) | lo
+            let high_nibble = (pair[0] as char).to_digit(16).expect("valid hex") as u8;
+            let low_nibble = (pair[1] as char).to_digit(16).expect("valid hex") as u8;
+            (high_nibble << 4) | low_nibble
         })
         .collect()
 }
@@ -40,39 +40,42 @@ fn crc32c_checksum_detects_corruption_at_every_byte_offset() {
     );
 
     let codec_crc = FrseCodec::with_config(CodecConfig::default().with_checksum(true));
-    let blk = codec_crc.encode(&rows).unwrap();
-    assert!(blk.has_checksum());
-    let wire = blk.to_bytes();
-    assert_eq!(blk.compressed_bytes(), wire.len());
+    let block = codec_crc.encode(&rows).unwrap();
+    assert!(block.has_checksum());
+    let wire = block.to_bytes();
+    assert_eq!(block.compressed_bytes(), wire.len());
     assert_eq!(verify_block_checksum(&wire), Ok(true));
 
     // Flip 1 bit at EVERY offset in the wire. Bytes 0..7 are header (may trigger InvalidHeader
     // or ChecksumMismatch); bytes 7..wire.len() MUST trigger ChecksumMismatch!
     for pos in 0..wire.len() {
-        let mut bad = wire.clone();
-        bad[pos] ^= 0x01;
-        let res_owned = FrseBlock::from_bytes(&bad, &ReadOptions::default());
-        let res_ref = FrseBlockRef::from_bytes_checksummed(&bad, &ReadOptions::default());
+        let mut corrupted = wire.clone();
+        corrupted[pos] ^= 0x01;
+        let owned_result = FrseBlock::from_bytes(&corrupted, &ReadOptions::default());
+        let ref_result = FrseBlockRef::from_bytes_checksummed(&corrupted, &ReadOptions::default());
         if pos >= 7 {
             assert!(
-                matches!(res_owned, Err(CodecError::ChecksumMismatch { .. })),
-                "owned from_bytes must detect bit flip at offset {pos}: {res_owned:?}"
+                matches!(owned_result, Err(CodecError::ChecksumMismatch { .. })),
+                "owned from_bytes must detect bit flip at offset {pos}: {owned_result:?}"
             );
             assert!(
-                matches!(res_ref, Err(CodecError::ChecksumMismatch { .. })),
-                "FrseBlockRef::from_bytes_checksummed must detect bit flip at offset {pos}: {res_ref:?}"
+                matches!(ref_result, Err(CodecError::ChecksumMismatch { .. })),
+                "FrseBlockRef::from_bytes_checksummed must detect bit flip at offset {pos}: {ref_result:?}"
             );
             assert!(
                 matches!(
-                    verify_block_checksum(&bad),
+                    verify_block_checksum(&corrupted),
                     Err(CodecError::ChecksumMismatch { .. })
                 ),
                 "verify_block_checksum must detect bit flip at offset {pos}"
             );
         } else {
-            assert!(res_owned.is_err(), "header flip at offset {pos} must fail");
             assert!(
-                res_ref.is_err(),
+                owned_result.is_err(),
+                "header flip at offset {pos} must fail"
+            );
+            assert!(
+                ref_result.is_err(),
                 "ref header flip at offset {pos} must fail"
             );
         }
@@ -88,14 +91,14 @@ fn frse_block_ref_zero_copy_fast_paths_and_full_parity() {
     let codec = FrseCodec::with_config(CodecConfig::default().with_checksum(true));
 
     // 1. Clean Direct + SkeletonNibble16 (UUIDs): O(1) zero-copy RA without materializing!
-    let mut rng = 0xCAFE_BABE_1234_5678u64;
-    let mut next_hex = |n: usize| -> String {
-        (0..n)
+    let mut rng_state = 0xCAFE_BABE_1234_5678u64;
+    let mut next_hex = |len: usize| -> String {
+        (0..len)
             .map(|_| {
-                rng = rng
+                rng_state = rng_state
                     .wrapping_mul(6_364_136_223_846_793_005)
                     .wrapping_add(1_442_695_040_888_963_407);
-                char::from(b"0123456789abcdef"[(rng >> 60) as usize])
+                char::from(b"0123456789abcdef"[(rng_state >> 60) as usize])
             })
             .collect()
     };
@@ -113,53 +116,55 @@ fn frse_block_ref_zero_copy_fast_paths_and_full_parity() {
         })
         .collect();
     let uuid_refs: Vec<&[u8]> = uuid_storage.iter().map(Vec::as_slice).collect();
-    let uuid_blk = codec.encode(&uuid_refs).unwrap();
-    assert_eq!(uuid_blk.anchor_mode(), AnchorMode::Direct);
-    assert_eq!(uuid_blk.residual_mode(), ResidualMode::SkeletonNibble16);
-    assert_eq!(uuid_blk.radix_exception_count(), 0);
-    let uuid_wire = uuid_blk.to_bytes();
+    let uuid_block = codec.encode(&uuid_refs).unwrap();
+    assert_eq!(uuid_block.anchor_mode(), AnchorMode::Direct);
+    assert_eq!(uuid_block.residual_mode(), ResidualMode::SkeletonNibble16);
+    assert_eq!(uuid_block.radix_exception_count(), 0);
+    let uuid_wire = uuid_block.to_bytes();
 
-    for bref in [
+    for block_ref in [
         FrseBlockRef::from_bytes_checksummed(&uuid_wire, &ReadOptions::default()).unwrap(),
         FrseBlockRef::from_bytes_trusted(&uuid_wire, &ReadOptions::default()).unwrap(),
     ] {
-        assert!(!bref.is_materialized());
-        assert_eq!(bref.num_rows(), 128);
-        assert_eq!(bref.null_count(), 0);
+        assert!(!block_ref.is_materialized());
+        assert_eq!(block_ref.row_count(), 128);
+        assert_eq!(block_ref.null_count(), 0);
         // O(1) skeleton/alphabet rejection stays unmaterialized!
-        assert!(!bref.might_contain(b"zzzz-not-a-uuid").unwrap());
-        assert!(!bref.might_contain_prefix(b"ZZZZ").unwrap());
-        assert!(!bref.might_contain_substring(b"xyz"));
-        assert_eq!(bref.byte_len(2).unwrap(), 36);
-        assert_eq!(bref.byte_len(5).unwrap(), 36);
+        assert!(!block_ref.might_contain(b"zzzz-not-a-uuid").unwrap());
+        assert!(!block_ref.might_contain_prefix(b"ZZZZ").unwrap());
+        assert!(!block_ref.might_contain_substring(b"xyz"));
+        assert_eq!(block_ref.byte_len(2).unwrap(), 36);
+        assert_eq!(block_ref.byte_len(5).unwrap(), 36);
 
         let mut dst = [0u8; 36];
-        assert_eq!(bref.decode_row_exact(2, &mut dst).unwrap(), Some(36));
+        assert_eq!(block_ref.decode_row_exact(2, &mut dst).unwrap(), Some(36));
         assert_eq!(&dst, uuid_refs[2]);
-        assert_eq!(bref.decode_row_exact(5, &mut dst).unwrap(), Some(36));
+        assert_eq!(block_ref.decode_row_exact(5, &mut dst).unwrap(), Some(36));
         assert_eq!(&dst, uuid_refs[5]);
         assert!(
-            !bref.is_materialized(),
+            !block_ref.is_materialized(),
             "O(1) alphabet pruning, byte_len, and clean Direct+SkeletonNibble16 RA must NOT materialize!"
         );
 
         // Zone-map stats & full filters lazily materialize once and match owned block.
-        assert_eq!(bref.min_value().unwrap(), uuid_blk.min_value());
-        assert_eq!(bref.max_value().unwrap(), uuid_blk.max_value());
-        assert!(bref.might_contain(uuid_refs[5]).unwrap());
-        let mut bm_ref = Vec::new();
-        let mut bm_own = Vec::new();
-        bref.filter_eq(uuid_refs[5], None, &mut bm_ref).unwrap();
-        uuid_blk.filter_eq(uuid_refs[5], None, &mut bm_own);
-        assert_eq!(bm_ref, bm_own);
-        assert!(bref.is_materialized());
+        assert_eq!(block_ref.min_value().unwrap(), uuid_block.min_value());
+        assert_eq!(block_ref.max_value().unwrap(), uuid_block.max_value());
+        assert!(block_ref.might_contain(uuid_refs[5]).unwrap());
+        let mut ref_bitmap = Vec::new();
+        let mut owned_bitmap = Vec::new();
+        block_ref
+            .filter_eq(uuid_refs[5], None, &mut ref_bitmap)
+            .unwrap();
+        uuid_block.filter_eq(uuid_refs[5], None, &mut owned_bitmap);
+        assert_eq!(ref_bitmap, owned_bitmap);
+        assert!(block_ref.is_materialized());
     }
 
     // 1b. Nullable Direct + SkeletonNibble16: O(1) alphabet pruning, byte_len, & NULL decode stay unmaterialized.
-    let mut val = vec![0xFFu8; 16];
-    val[0] &= !0b100; // row 2 is NULL
-    let null_uuid_blk = codec.encode_nullable(&uuid_refs, Some(&val)).unwrap();
-    let null_uuid_wire = null_uuid_blk.to_bytes();
+    let mut validity = vec![0xFFu8; 16];
+    validity[0] &= !0b100; // row 2 is NULL
+    let null_uuid_block = codec.encode_nullable(&uuid_refs, Some(&validity)).unwrap();
+    let null_uuid_wire = null_uuid_block.to_bytes();
     let null_ref =
         FrseBlockRef::from_bytes_checksummed(&null_uuid_wire, &ReadOptions::default()).unwrap();
     assert!(!null_ref.is_materialized());
@@ -174,25 +179,25 @@ fn frse_block_ref_zero_copy_fast_paths_and_full_parity() {
 
     // 2. External SeedDictionary with 128-bit fingerprint + FrseBlockRef parity.
     let text_storage: Vec<Vec<u8>> = (0..256usize)
-        .map(|i| {
+        .map(|row_idx| {
             format!(
-                "{{\"service\":\"payments\",\"region\":\"us-east-1\",\"status\":\"ok\",\"req\":\"r_{i:05}\"}}"
+                "{{\"service\":\"payments\",\"region\":\"us-east-1\",\"status\":\"ok\",\"req\":\"r_{row_idx:05}\"}}"
             )
             .into_bytes()
         })
         .collect();
     let text_refs: Vec<&[u8]> = text_storage.iter().map(Vec::as_slice).collect();
-    let cfg = CodecConfig::default().with_checksum(true);
-    let seed = SeedDictionary::train(&text_refs, &cfg);
-    let fp: u128 = seed.fingerprint();
-    assert_ne!(fp, 0);
-    assert_ne!(fp >> 64, 0); // genuine 128-bit fingerprint
+    let config = CodecConfig::default().with_checksum(true);
+    let seed = SeedDictionary::train(&text_refs, &config);
+    let fingerprint: u128 = seed.fingerprint();
+    assert_ne!(fingerprint, 0);
+    assert_ne!(fingerprint >> 64, 0); // genuine 128-bit fingerprint
 
-    let seeded_blk = FrseCodec::with_config(cfg)
+    let seeded_block = FrseCodec::with_config(config)
         .encode_with_seed(&text_refs, &seed)
         .unwrap();
-    assert!(seeded_blk.uses_external_seed());
-    let seeded_wire = seeded_blk.to_bytes();
+    assert!(seeded_block.uses_external_seed());
+    let seeded_wire = seeded_block.to_bytes();
 
     // Missing seed or mismatched 128-bit seed fingerprint must fail on both FrseBlock & FrseBlockRef.
     assert_eq!(
@@ -201,9 +206,9 @@ fn frse_block_ref_zero_copy_fast_paths_and_full_parity() {
     );
     let wrong_seed = SeedDictionary::train(
         &[b"completely_different_corpus_strings".as_slice(); 64],
-        &cfg,
+        &config,
     );
-    assert_ne!(wrong_seed.fingerprint(), fp);
+    assert_ne!(wrong_seed.fingerprint(), fingerprint);
     assert_eq!(
         FrseBlockRef::from_bytes_checksummed(
             &seeded_wire,
@@ -211,7 +216,7 @@ fn frse_block_ref_zero_copy_fast_paths_and_full_parity() {
         )
         .err(),
         Some(CodecError::SeedMismatch {
-            expected: fp,
+            expected: fingerprint,
             actual: wrong_seed.fingerprint(),
         })
     );
@@ -220,11 +225,14 @@ fn frse_block_ref_zero_copy_fast_paths_and_full_parity() {
         FrseBlockRef::from_bytes_checksummed(&seeded_wire, &ReadOptions::new().with_seed(&seed))
             .unwrap();
     assert!(!seeded_ref.is_materialized());
-    assert_eq!(seeded_ref.min_value().unwrap(), seeded_blk.min_value());
-    let mut dst = vec![0u8; seeded_blk.max_row_len()];
-    for i in [0, 17, 255] {
-        let n = seeded_ref.decode_row_exact(i, &mut dst).unwrap().unwrap();
-        assert_eq!(&dst[..n], text_refs[i]);
+    assert_eq!(seeded_ref.min_value().unwrap(), seeded_block.min_value());
+    let mut dst = vec![0u8; seeded_block.max_row_len()];
+    for row_idx in [0, 17, 255] {
+        let decoded_len = seeded_ref
+            .decode_row_exact(row_idx, &mut dst)
+            .unwrap()
+            .unwrap();
+        assert_eq!(&dst[..decoded_len], text_refs[row_idx]);
     }
 }
 
@@ -236,10 +244,14 @@ fn frse_block_ref_zero_copy_fast_paths_and_full_parity() {
 fn golden_binary_wire_vectors_match_spec() {
     // Vector 1: Empty FRSE v1 block (12 bytes).
     let v1_golden = hex_decode("46525345 01 03 00 00000000 01");
-    let v1_blk = FrseCodec::default().encode(&[]).unwrap();
-    assert_eq!(v1_blk.to_bytes(), v1_golden, "Vector 1 (empty block) drift");
-    let v1_rt = FrseBlock::from_bytes(&v1_golden, &ReadOptions::default()).unwrap();
-    assert_eq!(v1_rt.num_rows(), 0);
+    let v1_block = FrseCodec::default().encode(&[]).unwrap();
+    assert_eq!(
+        v1_block.to_bytes(),
+        v1_golden,
+        "Vector 1 (empty block) drift"
+    );
+    let v1_roundtrip = FrseBlock::from_bytes(&v1_golden, &ReadOptions::default()).unwrap();
+    assert_eq!(v1_roundtrip.row_count(), 0);
 
     // Vector 2: Direct + Raw, 3 rows ["hi", NULL, "bye"], HAS_NULLS | HAS_CHECKSUM (29 bytes).
     let v2_golden = hex_decode(
@@ -249,41 +261,45 @@ fn golden_binary_wire_vectors_match_spec() {
          05000000 6869627965 \
          bfe42895",
     );
-    let cfg_crc = CodecConfig::default().with_checksum(true);
-    let v2_blk = FrseCodec::with_config(cfg_crc)
+    let config_crc = CodecConfig::default().with_checksum(true);
+    let v2_block = FrseCodec::with_config(config_crc)
         .encode_nullable(&[b"hi", b"ignored", b"bye"], Some(&[0b101]))
         .unwrap();
     assert_eq!(
-        v2_blk.to_bytes(),
+        v2_block.to_bytes(),
         v2_golden,
         "Vector 2 (Direct+Raw+Nulls+CRC32C) drift"
     );
-    let v2_rt = FrseBlock::from_bytes(&v2_golden, &ReadOptions::default()).unwrap();
-    assert_eq!(v2_rt.null_count(), 1);
-    assert_eq!(v2_rt.min_value(), Some(b"bye".as_slice()));
-    assert_eq!(v2_rt.max_value(), Some(b"hi".as_slice()));
+    let v2_roundtrip = FrseBlock::from_bytes(&v2_golden, &ReadOptions::default()).unwrap();
+    assert_eq!(v2_roundtrip.null_count(), 1);
+    assert_eq!(v2_roundtrip.min_value(), Some(b"bye".as_slice()));
+    assert_eq!(v2_roundtrip.max_value(), Some(b"hi".as_slice()));
     let mut row = Vec::new();
-    assert!(v2_rt.decode_row(0, &mut row).unwrap());
+    assert!(v2_roundtrip.decode_row(0, &mut row).unwrap());
     assert_eq!(row, b"hi");
-    assert!(!v2_rt.decode_row(1, &mut row).unwrap());
-    assert!(v2_rt.decode_row(2, &mut row).unwrap());
+    assert!(!v2_roundtrip.decode_row(1, &mut row).unwrap());
+    assert!(v2_roundtrip.decode_row(2, &mut row).unwrap());
     assert_eq!(row, b"bye");
 
-    // Vector 3: WholeDict, 16 alternating ["alpha", "beta", ...] rows (43 bytes).
+    // Vector 3: WholeDictionary, 16 alternating ["alpha", "beta", ...] rows (43 bytes).
     let v3_golden = hex_decode(
         "46525345 01 00 00 10000000 \
          02000000 01 0504 09000000 616c70686162657461 \
          01 01000000 00 02000000 aaaa",
     );
-    let wd_rows: Vec<&[u8]> = [b"alpha".as_slice(), b"beta", b"alpha", b"beta"].repeat(4);
-    let v3_blk = FrseCodec::default().encode(&wd_rows).unwrap();
-    assert_eq!(v3_blk.anchor_mode(), AnchorMode::WholeDict);
-    assert_eq!(v3_blk.to_bytes(), v3_golden, "Vector 3 (WholeDict) drift");
-    let v3_rt = FrseBlock::from_bytes(&v3_golden, &ReadOptions::default()).unwrap();
-    assert_eq!(v3_rt.num_rows(), 16);
-    assert!(v3_rt.eq(0, b"alpha").unwrap());
-    assert!(v3_rt.eq(1, b"beta").unwrap());
-    assert!(v3_rt.eq(15, b"beta").unwrap());
+    let whole_dict_rows: Vec<&[u8]> = [b"alpha".as_slice(), b"beta", b"alpha", b"beta"].repeat(4);
+    let v3_block = FrseCodec::default().encode(&whole_dict_rows).unwrap();
+    assert_eq!(v3_block.anchor_mode(), AnchorMode::WholeDictionary);
+    assert_eq!(
+        v3_block.to_bytes(),
+        v3_golden,
+        "Vector 3 (WholeDictionary) drift"
+    );
+    let v3_roundtrip = FrseBlock::from_bytes(&v3_golden, &ReadOptions::default()).unwrap();
+    assert_eq!(v3_roundtrip.row_count(), 16);
+    assert!(v3_roundtrip.eq(0, b"alpha").unwrap());
+    assert!(v3_roundtrip.eq(1, b"beta").unwrap());
+    assert!(v3_roundtrip.eq(15, b"beta").unwrap());
 
     // Vector 4: Direct + SkeletonNibble16, 10 structured hex rows with '-' skeleton (134 bytes).
     let v4_golden = hex_decode(
@@ -296,7 +312,7 @@ fn golden_binary_wire_vectors_match_spec() {
          0123abcd0123abcd 4567ef014567ef01 89ab234589ab2345 cdef6789cdef6789 \
          0011223344556677 8899aabbccddeeff",
     );
-    let skel_rows: Vec<&[u8]> = vec![
+    let skeleton_rows: Vec<&[u8]> = vec![
         b"0123-abcd-0123-abcd",
         b"4567-ef01-4567-ef01",
         b"89ab-2345-89ab-2345",
@@ -308,30 +324,30 @@ fn golden_binary_wire_vectors_match_spec() {
         b"0011-2233-4455-6677",
         b"8899-aabb-ccdd-eeff",
     ];
-    let v4_blk = FrseCodec::default().encode(&skel_rows).unwrap();
-    assert_eq!(v4_blk.residual_mode(), ResidualMode::SkeletonNibble16);
+    let v4_block = FrseCodec::default().encode(&skeleton_rows).unwrap();
+    assert_eq!(v4_block.residual_mode(), ResidualMode::SkeletonNibble16);
     assert_eq!(
-        v4_blk.to_bytes(),
+        v4_block.to_bytes(),
         v4_golden,
         "Vector 4 (Direct+SkeletonNibble16) drift"
     );
-    let v4_rt = FrseBlock::from_bytes(&v4_golden, &ReadOptions::default()).unwrap();
-    for (i, &want) in skel_rows.iter().enumerate() {
-        assert!(v4_rt.decode_row(i, &mut row).unwrap());
+    let v4_roundtrip = FrseBlock::from_bytes(&v4_golden, &ReadOptions::default()).unwrap();
+    for (row_idx, &want) in skeleton_rows.iter().enumerate() {
+        assert!(v4_roundtrip.decode_row(row_idx, &mut row).unwrap());
         assert_eq!(row.as_slice(), want);
     }
 
     // Vector 5: FSD1 SeedDictionary + deterministic 128-bit SipHash-2-4-128 fingerprint (30 bytes).
     let v5_golden = hex_decode("46534431 0b00 00 01 0101010101010101010101 615f656c6d746268706764");
-    let v5_fp_golden: u128 = 0xb34b_3851_dc2e_86bf_cafb_049f_3f24_ef7c;
-    let v5_cfg = crate::test_config(256, 2);
+    let v5_fingerprint_golden: u128 = 0xb34b_3851_dc2e_86bf_cafb_049f_3f24_ef7c;
+    let v5_config = crate::test_config(256, 2);
     let v5_seed = SeedDictionary::train(
         &[
             b"alpha_beta_gamma",
             b"alpha_beta_delta",
             b"alpha_beta_gamma",
         ],
-        &v5_cfg,
+        &v5_config,
     );
     assert_eq!(
         v5_seed.to_bytes(),
@@ -340,13 +356,13 @@ fn golden_binary_wire_vectors_match_spec() {
     );
     assert_eq!(
         v5_seed.fingerprint(),
-        v5_fp_golden,
+        v5_fingerprint_golden,
         "Vector 5 128-bit fingerprint drift"
     );
-    let v5_rt = SeedDictionary::from_bytes(&v5_golden).unwrap();
-    assert_eq!(v5_rt.fingerprint(), v5_fp_golden);
+    let v5_roundtrip = SeedDictionary::from_bytes(&v5_golden).unwrap();
+    assert_eq!(v5_roundtrip.fingerprint(), v5_fingerprint_golden);
 
-    // Vector 6: WholeDict multi-group (64-row Constant group + 6-row partial Packed group, 43 bytes).
+    // Vector 6: WholeDictionary multi-group (64-row Constant group + 6-row partial Packed group, 43 bytes).
     let v6_golden = hex_decode(
         "46525345 01 00 00 46000000 \
          02000000 01 0504 09000000 616c70686162657461 \
@@ -354,15 +370,17 @@ fn golden_binary_wire_vectors_match_spec() {
     );
     let mut v6_rows: Vec<&[u8]> = vec![b"alpha"; 64];
     v6_rows.extend_from_slice(&[b"alpha", b"beta", b"alpha", b"beta", b"alpha", b"beta"]);
-    let v6_blk = FrseCodec::default().encode(&v6_rows).unwrap();
-    assert_eq!(v6_blk.anchor_mode(), AnchorMode::WholeDict);
+    let v6_block = FrseCodec::default().encode(&v6_rows).unwrap();
+    assert_eq!(v6_block.anchor_mode(), AnchorMode::WholeDictionary);
     assert_eq!(
-        v6_blk.to_bytes(),
+        v6_block.to_bytes(),
         v6_golden,
-        "Vector 6 (WholeDict Constant + partial Packed) drift"
+        "Vector 6 (WholeDictionary Constant + partial Packed) drift"
     );
-    let v6_rt = FrseBlock::from_bytes(&v6_golden, &ReadOptions::default()).unwrap();
-    let export = v6_rt.as_whole_dict().expect("WholeDict export");
+    let v6_roundtrip = FrseBlock::from_bytes(&v6_golden, &ReadOptions::default()).unwrap();
+    let export = v6_roundtrip
+        .as_whole_dictionary()
+        .expect("WholeDictionary export");
     let mut ids = vec![99u32; 70];
     export.unpack_ids(&mut ids).unwrap();
     assert!(ids[..64].iter().all(|&id| id == 0));

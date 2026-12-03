@@ -1,4 +1,4 @@
-//! Compressed-domain query primitives for `SymDict` (`U8` and continuous `U12`): first-token
+//! Compressed-domain query primitives for `SymbolTable` (`U8` and continuous `U12`): first-token
 //! verdicts, early-exit token equality/prefix/suffix/range/case-insensitive comparisons, and the
 //! homomorphic Shift-And NFA ([`NfaFilter`]) for exact `CONTAINS(needle)`.
 
@@ -6,7 +6,7 @@ use std::cmp::Ordering;
 use std::ops::ControlFlow;
 
 use super::decode::{read_u12_token, unpack_u12_pair};
-use super::{MAX_SYMS, SymDict, SymWidth};
+use super::{MAX_SYMS, SymbolTable, SymbolWidth};
 use crate::util::bitmap::{active_word, set_bit};
 use crate::util::bytes::{
     ascii_contains_ignore_case, ascii_eq_ignore_case, lcp_len, slice_contains,
@@ -28,12 +28,12 @@ pub(crate) enum Verdict {
 /// zero bounds checks):
 /// - For `needle.len() <= 16`: **100% exact** (`is_exact == true`, zero false positives, zero decoding).
 /// - For `needle.len() > 16`: exact filter on the last 16 bytes of `needle`.
-/// - 4-way/8-way chunk fast-skip: `(e0 | ... | e7) == 0` skips 8 whole phrases in one check.
+/// - 4-way/8-way chunk fast-skip: `(entry0 | ... | entry7) == 0` skips 8 whole phrases in one check.
 #[derive(Debug, Clone)]
 pub(crate) struct NfaFilter {
     table: Vec<u64>,
     char_mask: [u32; 256],
-    pat_len: usize,
+    pattern_len: usize,
     state_mask: u32,
     is_exact: bool,
 }
@@ -46,73 +46,75 @@ impl NfaFilter {
         self.is_exact
     }
 
-    /// Compute exact `end_state` for a prefix known not to already contain `pat`
+    /// Compute exact `end_state` for a prefix known not to already contain `pattern`
     /// (scans at most 15 tail bytes).
     #[inline(always)]
     #[must_use]
     pub(crate) fn eval_tail_state(&self, prefix: &[u8]) -> u32 {
-        if self.pat_len <= 1 || prefix.is_empty() {
+        if self.pattern_len <= 1 || prefix.is_empty() {
             return 0;
         }
-        let start = prefix.len().saturating_sub(self.pat_len - 1);
-        let mut st = 0u32;
-        for &b in &prefix[start..] {
-            st = ((st << 1) | 1) & self.char_mask[usize::from(b)];
+        let start = prefix.len().saturating_sub(self.pattern_len - 1);
+        let mut state = 0u32;
+        for &byte in &prefix[start..] {
+            state = ((state << 1) | 1) & self.char_mask[usize::from(byte)];
         }
-        st & self.state_mask
+        state & self.state_mask
     }
 
     #[inline(always)]
-    fn step(e: u64, st: &mut u32, hit: &mut u32) {
-        *hit |= ((e >> 56) as u32) | (*st & ((e >> 32) as u32) & 0xFFFF);
-        *st = (((*st << ((e >> 48) & 15)) & ((e >> 16) as u32)) | (e as u32)) & 0xFFFF;
+    fn step(transition: u64, state: &mut u32, hit: &mut u32) {
+        *hit |= ((transition >> 56) as u32) | (*state & ((transition >> 32) as u32) & 0xFFFF);
+        *state = (((*state << ((transition >> 48) & 15)) & ((transition >> 16) as u32))
+            | (transition as u32))
+            & 0xFFFF;
     }
 
     /// 8-way super-block monotonic fast-skipping `U8` NFA scan (for 64-row group pre-filter).
     #[inline(always)]
     #[must_use]
-    pub(crate) fn scan_u8_super(&self, comp: &[u8]) -> bool {
-        if comp.is_empty() || self.table.is_empty() {
-            return self.pat_len == 0;
+    pub(crate) fn scan_u8_super(&self, compressed: &[u8]) -> bool {
+        if compressed.is_empty() || self.table.is_empty() {
+            return self.pattern_len == 0;
         }
-        let Some(tbl) = self.table.first_chunk::<256>() else {
+        let Some(table) = self.table.first_chunk::<256>() else {
             return true;
         };
-        let mut st = 0u32;
+        let mut state = 0u32;
         let mut hit = 0u32;
-        let (chunks8, rem8) = comp.as_chunks::<8>();
-        for ch in chunks8 {
-            let e0 = tbl[usize::from(ch[0])];
-            let e1 = tbl[usize::from(ch[1])];
-            let e2 = tbl[usize::from(ch[2])];
-            let e3 = tbl[usize::from(ch[3])];
-            let e4 = tbl[usize::from(ch[4])];
-            let e5 = tbl[usize::from(ch[5])];
-            let e6 = tbl[usize::from(ch[6])];
-            let e7 = tbl[usize::from(ch[7])];
-            if (e0 | e1 | e2 | e3 | e4 | e5 | e6 | e7) == 0 {
-                st = 0;
+        let (chunks8, remainder8) = compressed.as_chunks::<8>();
+        for chunk in chunks8 {
+            let entry0 = table[usize::from(chunk[0])];
+            let entry1 = table[usize::from(chunk[1])];
+            let entry2 = table[usize::from(chunk[2])];
+            let entry3 = table[usize::from(chunk[3])];
+            let entry4 = table[usize::from(chunk[4])];
+            let entry5 = table[usize::from(chunk[5])];
+            let entry6 = table[usize::from(chunk[6])];
+            let entry7 = table[usize::from(chunk[7])];
+            if (entry0 | entry1 | entry2 | entry3 | entry4 | entry5 | entry6 | entry7) == 0 {
+                state = 0;
                 continue;
             }
-            Self::step(e0, &mut st, &mut hit);
-            Self::step(e1, &mut st, &mut hit);
-            Self::step(e2, &mut st, &mut hit);
-            Self::step(e3, &mut st, &mut hit);
-            Self::step(e4, &mut st, &mut hit);
-            Self::step(e5, &mut st, &mut hit);
-            Self::step(e6, &mut st, &mut hit);
-            Self::step(e7, &mut st, &mut hit);
+            Self::step(entry0, &mut state, &mut hit);
+            Self::step(entry1, &mut state, &mut hit);
+            Self::step(entry2, &mut state, &mut hit);
+            Self::step(entry3, &mut state, &mut hit);
+            Self::step(entry4, &mut state, &mut hit);
+            Self::step(entry5, &mut state, &mut hit);
+            Self::step(entry6, &mut state, &mut hit);
+            Self::step(entry7, &mut state, &mut hit);
             if hit != 0 {
                 return true;
             }
         }
-        for &c in rem8 {
-            let e = tbl[usize::from(c)];
-            if e == 0 {
-                st = 0;
+        for &code in remainder8 {
+            let entry = table[usize::from(code)];
+            if entry == 0 {
+                state = 0;
                 continue;
             }
-            Self::step(e, &mut st, &mut hit);
+            Self::step(entry, &mut state, &mut hit);
             if hit != 0 {
                 return true;
             }
@@ -123,39 +125,39 @@ impl NfaFilter {
     /// 4-way fast-skipping compressed-code `U8` NFA scan (zero bounds checks).
     #[inline(always)]
     #[must_use]
-    pub(crate) fn scan_u8(&self, comp: &[u8], mut st: u32) -> bool {
-        if comp.is_empty() || self.table.is_empty() {
-            return self.pat_len == 0;
+    pub(crate) fn scan_u8(&self, compressed: &[u8], mut state: u32) -> bool {
+        if compressed.is_empty() || self.table.is_empty() {
+            return self.pattern_len == 0;
         }
-        let Some(tbl) = self.table.first_chunk::<256>() else {
+        let Some(table) = self.table.first_chunk::<256>() else {
             return true;
         };
         let mut hit = 0u32;
-        let (chunks, rem) = comp.as_chunks::<4>();
-        for ch in chunks {
-            let e0 = tbl[usize::from(ch[0])];
-            let e1 = tbl[usize::from(ch[1])];
-            let e2 = tbl[usize::from(ch[2])];
-            let e3 = tbl[usize::from(ch[3])];
-            if (e0 | e1 | e2 | e3) == 0 {
-                st = 0;
+        let (chunks, remainder) = compressed.as_chunks::<4>();
+        for chunk in chunks {
+            let entry0 = table[usize::from(chunk[0])];
+            let entry1 = table[usize::from(chunk[1])];
+            let entry2 = table[usize::from(chunk[2])];
+            let entry3 = table[usize::from(chunk[3])];
+            if (entry0 | entry1 | entry2 | entry3) == 0 {
+                state = 0;
                 continue;
             }
-            Self::step(e0, &mut st, &mut hit);
-            Self::step(e1, &mut st, &mut hit);
-            Self::step(e2, &mut st, &mut hit);
-            Self::step(e3, &mut st, &mut hit);
+            Self::step(entry0, &mut state, &mut hit);
+            Self::step(entry1, &mut state, &mut hit);
+            Self::step(entry2, &mut state, &mut hit);
+            Self::step(entry3, &mut state, &mut hit);
             if hit != 0 {
                 return true;
             }
         }
-        for &c in rem {
-            let e = tbl[usize::from(c)];
-            if e == 0 {
-                st = 0;
+        for &code in remainder {
+            let entry = table[usize::from(code)];
+            if entry == 0 {
+                state = 0;
                 continue;
             }
-            Self::step(e, &mut st, &mut hit);
+            Self::step(entry, &mut state, &mut hit);
             if hit != 0 {
                 return true;
             }
@@ -163,100 +165,110 @@ impl NfaFilter {
         hit != 0
     }
 
-    /// 4-way fast-skipping compressed-code continuous `U12` NFA scan over token range `[ts..te)`
-    /// (zero table bounds checks and zero parity branches; supports arbitrary even/odd token
-    /// offsets, power-of-two table tiers, and 64-row super-block scans).
+    /// 4-way fast-skipping compressed-code continuous `U12` NFA scan over token range
+    /// `[token_start..token_end)` (zero table bounds checks and zero parity branches; supports
+    /// arbitrary even/odd token offsets, power-of-two table tiers, and 64-row super-block scans).
     #[inline(always)]
     #[must_use]
-    pub(crate) fn scan_u12(&self, payload: &[u8], ts: usize, te: usize, st: u32) -> bool {
-        if ts >= te || self.table.is_empty() {
-            return self.pat_len == 0;
+    pub(crate) fn scan_u12(
+        &self,
+        payload: &[u8],
+        token_start: usize,
+        token_end: usize,
+        state: u32,
+    ) -> bool {
+        if token_start >= token_end || self.table.is_empty() {
+            return self.pattern_len == 0;
         }
         match self.table.len() {
-            16 => self.scan_u12_n::<16>(payload, ts, te, st),
-            64 => self.scan_u12_n::<64>(payload, ts, te, st),
-            256 => self.scan_u12_n::<256>(payload, ts, te, st),
-            512 => self.scan_u12_n::<512>(payload, ts, te, st),
-            1024 => self.scan_u12_n::<1024>(payload, ts, te, st),
-            2048 => self.scan_u12_n::<2048>(payload, ts, te, st),
-            _ => self.scan_u12_n::<MAX_SYMS>(payload, ts, te, st),
+            16 => self.scan_u12_tier::<16>(payload, token_start, token_end, state),
+            64 => self.scan_u12_tier::<64>(payload, token_start, token_end, state),
+            256 => self.scan_u12_tier::<256>(payload, token_start, token_end, state),
+            512 => self.scan_u12_tier::<512>(payload, token_start, token_end, state),
+            1024 => self.scan_u12_tier::<1024>(payload, token_start, token_end, state),
+            2048 => self.scan_u12_tier::<2048>(payload, token_start, token_end, state),
+            _ => self.scan_u12_tier::<MAX_SYMS>(payload, token_start, token_end, state),
         }
     }
 
     #[inline(always)]
-    fn scan_u12_n<const N: usize>(
+    fn scan_u12_tier<const N: usize>(
         &self,
         payload: &[u8],
-        mut ts: usize,
-        te: usize,
-        mut st: u32,
+        mut token_idx: usize,
+        token_end: usize,
+        mut state: u32,
     ) -> bool {
-        let Some(tbl) = self.table.first_chunk::<N>() else {
+        let Some(table) = self.table.first_chunk::<N>() else {
             return true;
         };
         let mask64 = (N - 1) as u64;
         let mask32 = (N - 1) as u32;
         let mask = N - 1;
         let mut hit = 0u32;
-        let sh = (ts & 1) * 4;
-        let mut b = (ts * 3) >> 1;
-        while ts + 4 <= te
-            && let Some(chunk) = payload.get(b..).and_then(|s| s.first_chunk::<8>())
+        let bit_shift = (token_idx & 1) * 4;
+        let mut byte_pos = (token_idx * 3) >> 1;
+        while token_idx + 4 <= token_end
+            && let Some(chunk) = payload
+                .get(byte_pos..)
+                .and_then(|slice| slice.first_chunk::<8>())
         {
-            let w = u64::from_le_bytes(*chunk) >> sh;
-            let e0 = tbl[(w & mask64) as usize];
-            let e1 = tbl[((w >> 12) & mask64) as usize];
-            let e2 = tbl[((w >> 24) & mask64) as usize];
-            let e3 = tbl[((w >> 36) & mask64) as usize];
-            b += 6;
-            ts += 4;
-            if (e0 | e1 | e2 | e3) == 0 {
-                st = 0;
+            let word = u64::from_le_bytes(*chunk) >> bit_shift;
+            let entry0 = table[(word & mask64) as usize];
+            let entry1 = table[((word >> 12) & mask64) as usize];
+            let entry2 = table[((word >> 24) & mask64) as usize];
+            let entry3 = table[((word >> 36) & mask64) as usize];
+            byte_pos += 6;
+            token_idx += 4;
+            if (entry0 | entry1 | entry2 | entry3) == 0 {
+                state = 0;
                 continue;
             }
-            Self::step(e0, &mut st, &mut hit);
-            Self::step(e1, &mut st, &mut hit);
-            Self::step(e2, &mut st, &mut hit);
-            Self::step(e3, &mut st, &mut hit);
+            Self::step(entry0, &mut state, &mut hit);
+            Self::step(entry1, &mut state, &mut hit);
+            Self::step(entry2, &mut state, &mut hit);
+            Self::step(entry3, &mut state, &mut hit);
             if hit != 0 {
                 return true;
             }
         }
-        while ts + 2 <= te
-            && let Some(chunk) = payload.get(b..).and_then(|s| s.first_chunk::<4>())
+        while token_idx + 2 <= token_end
+            && let Some(chunk) = payload
+                .get(byte_pos..)
+                .and_then(|slice| slice.first_chunk::<4>())
         {
-            let w = u32::from_le_bytes(*chunk) >> sh;
-            let e0 = tbl[(w & mask32) as usize];
-            let e1 = tbl[((w >> 12) & mask32) as usize];
-            b += 3;
-            ts += 2;
-            if (e0 | e1) == 0 {
-                st = 0;
+            let word = u32::from_le_bytes(*chunk) >> bit_shift;
+            let entry0 = table[(word & mask32) as usize];
+            let entry1 = table[((word >> 12) & mask32) as usize];
+            byte_pos += 3;
+            token_idx += 2;
+            if (entry0 | entry1) == 0 {
+                state = 0;
                 continue;
             }
-            Self::step(e0, &mut st, &mut hit);
-            Self::step(e1, &mut st, &mut hit);
+            Self::step(entry0, &mut state, &mut hit);
+            Self::step(entry1, &mut state, &mut hit);
             if hit != 0 {
                 return true;
             }
         }
-        while ts < te {
-            let e = tbl[read_u12_token(payload, ts) & mask];
-            if e != 0 {
-                Self::step(e, &mut st, &mut hit);
+        while token_idx < token_end {
+            let entry = table[read_u12_token(payload, token_idx) & mask];
+            if entry != 0 {
+                Self::step(entry, &mut state, &mut hit);
                 if hit != 0 {
                     return true;
                 }
             } else {
-                st = 0;
+                state = 0;
             }
-            ts += 1;
+            token_idx += 1;
         }
         hit != 0
     }
 }
 
-impl SymDict {
+impl SymbolTable {
     /// Build per-symbol first-token [`Verdict`] table for O(1) `filter_eq(target)`.
     ///
     /// Caller must reject rows with `row_len != target.len()` before consulting `Verdict::Accept`
@@ -264,9 +276,9 @@ impl SymDict {
     /// `target` in full cannot have any remaining tokens).
     #[must_use]
     pub(crate) fn build_eq_verdicts(&self, target: &[u8]) -> Vec<Verdict> {
-        let mut st = vec![Verdict::Reject; self.table_cap()];
-        for (s, slot) in st.iter_mut().enumerate().take(self.n_syms) {
-            let phrase = self.phrase(s);
+        let mut verdicts = vec![Verdict::Reject; self.table_cap()];
+        for (symbol_idx, slot) in verdicts.iter_mut().enumerate().take(self.symbol_count) {
+            let phrase = self.phrase(symbol_idx);
             *slot = if phrase.len() > target.len() || phrase != &target[..phrase.len()] {
                 Verdict::Reject
             } else if phrase.len() == target.len() {
@@ -275,15 +287,15 @@ impl SymDict {
                 Verdict::Undecided
             };
         }
-        st
+        verdicts
     }
 
     /// Build per-symbol first-token [`Verdict`] table for O(1) ASCII case-insensitive equality.
     #[must_use]
     pub(crate) fn build_eq_ignore_ascii_case_verdicts(&self, target: &[u8]) -> Vec<Verdict> {
-        let mut st = vec![Verdict::Reject; self.table_cap()];
-        for (s, slot) in st.iter_mut().enumerate().take(self.n_syms) {
-            let phrase = self.phrase(s);
+        let mut verdicts = vec![Verdict::Reject; self.table_cap()];
+        for (symbol_idx, slot) in verdicts.iter_mut().enumerate().take(self.symbol_count) {
+            let phrase = self.phrase(symbol_idx);
             *slot = if phrase.len() > target.len()
                 || !ascii_eq_ignore_case(phrase, &target[..phrase.len()])
             {
@@ -294,17 +306,17 @@ impl SymDict {
                 Verdict::Undecided
             };
         }
-        st
+        verdicts
     }
 
     /// Build per-symbol first-token [`Verdict`] table for O(1) `filter_starts_with(prefix)`.
     #[must_use]
     pub(crate) fn build_prefix_verdicts(&self, prefix: &[u8]) -> Vec<Verdict> {
-        let mut st = vec![Verdict::Reject; self.table_cap()];
-        for (s, slot) in st.iter_mut().enumerate().take(self.n_syms) {
-            let phrase = self.phrase(s);
-            let c = phrase.len().min(prefix.len());
-            *slot = if phrase[..c] != prefix[..c] {
+        let mut verdicts = vec![Verdict::Reject; self.table_cap()];
+        for (symbol_idx, slot) in verdicts.iter_mut().enumerate().take(self.symbol_count) {
+            let phrase = self.phrase(symbol_idx);
+            let check_len = phrase.len().min(prefix.len());
+            *slot = if phrase[..check_len] != prefix[..check_len] {
                 Verdict::Reject
             } else if phrase.len() >= prefix.len() {
                 Verdict::Accept
@@ -312,17 +324,17 @@ impl SymDict {
                 Verdict::Undecided
             };
         }
-        st
+        verdicts
     }
 
     /// Build per-symbol first-token [`Verdict`] table for O(1) ASCII case-insensitive prefix.
     #[must_use]
     pub(crate) fn build_prefix_ignore_ascii_case_verdicts(&self, prefix: &[u8]) -> Vec<Verdict> {
-        let mut st = vec![Verdict::Reject; self.table_cap()];
-        for (s, slot) in st.iter_mut().enumerate().take(self.n_syms) {
-            let phrase = self.phrase(s);
-            let c = phrase.len().min(prefix.len());
-            *slot = if !ascii_eq_ignore_case(&phrase[..c], &prefix[..c]) {
+        let mut verdicts = vec![Verdict::Reject; self.table_cap()];
+        for (symbol_idx, slot) in verdicts.iter_mut().enumerate().take(self.symbol_count) {
+            let phrase = self.phrase(symbol_idx);
+            let check_len = phrase.len().min(prefix.len());
+            *slot = if !ascii_eq_ignore_case(&phrase[..check_len], &prefix[..check_len]) {
                 Verdict::Reject
             } else if phrase.len() >= prefix.len() {
                 Verdict::Accept
@@ -330,17 +342,17 @@ impl SymDict {
                 Verdict::Undecided
             };
         }
-        st
+        verdicts
     }
 
     /// Build per-symbol last-token [`Verdict`] table for O(1) `filter_ends_with(suffix)`.
     #[must_use]
     pub(crate) fn build_suffix_verdicts(&self, suffix: &[u8]) -> Vec<Verdict> {
-        let mut st = vec![Verdict::Reject; self.table_cap()];
-        for (s, slot) in st.iter_mut().enumerate().take(self.n_syms) {
-            let phrase = self.phrase(s);
-            let c = phrase.len().min(suffix.len());
-            *slot = if phrase[phrase.len() - c..] != suffix[suffix.len() - c..] {
+        let mut verdicts = vec![Verdict::Reject; self.table_cap()];
+        for (symbol_idx, slot) in verdicts.iter_mut().enumerate().take(self.symbol_count) {
+            let phrase = self.phrase(symbol_idx);
+            let check_len = phrase.len().min(suffix.len());
+            *slot = if phrase[phrase.len() - check_len..] != suffix[suffix.len() - check_len..] {
                 Verdict::Reject
             } else if phrase.len() >= suffix.len() {
                 Verdict::Accept
@@ -348,19 +360,19 @@ impl SymDict {
                 Verdict::Undecided
             };
         }
-        st
+        verdicts
     }
 
     /// Build per-symbol last-token [`Verdict`] table for O(1) ASCII case-insensitive suffix.
     #[must_use]
     pub(crate) fn build_suffix_ignore_ascii_case_verdicts(&self, suffix: &[u8]) -> Vec<Verdict> {
-        let mut st = vec![Verdict::Reject; self.table_cap()];
-        for (s, slot) in st.iter_mut().enumerate().take(self.n_syms) {
-            let phrase = self.phrase(s);
-            let c = phrase.len().min(suffix.len());
+        let mut verdicts = vec![Verdict::Reject; self.table_cap()];
+        for (symbol_idx, slot) in verdicts.iter_mut().enumerate().take(self.symbol_count) {
+            let phrase = self.phrase(symbol_idx);
+            let check_len = phrase.len().min(suffix.len());
             *slot = if !ascii_eq_ignore_case(
-                &phrase[phrase.len() - c..],
-                &suffix[suffix.len() - c..],
+                &phrase[phrase.len() - check_len..],
+                &suffix[suffix.len() - check_len..],
             ) {
                 Verdict::Reject
             } else if phrase.len() >= suffix.len() {
@@ -369,17 +381,17 @@ impl SymDict {
                 Verdict::Undecided
             };
         }
-        st
+        verdicts
     }
 
     /// Build per-symbol first-token [`Verdict`] table for O(1) `filter_lt(bound)`.
     #[must_use]
     pub(crate) fn build_lt_verdicts(&self, bound: &[u8]) -> Vec<Verdict> {
-        let mut st = vec![Verdict::Reject; self.table_cap()];
-        for (s, slot) in st.iter_mut().enumerate().take(self.n_syms) {
-            let phrase = self.phrase(s);
-            let c = phrase.len().min(bound.len());
-            *slot = match phrase[..c].cmp(&bound[..c]) {
+        let mut verdicts = vec![Verdict::Reject; self.table_cap()];
+        for (symbol_idx, slot) in verdicts.iter_mut().enumerate().take(self.symbol_count) {
+            let phrase = self.phrase(symbol_idx);
+            let check_len = phrase.len().min(bound.len());
+            *slot = match phrase[..check_len].cmp(&bound[..check_len]) {
                 Ordering::Less => Verdict::Accept,
                 Ordering::Greater => Verdict::Reject,
                 Ordering::Equal => {
@@ -391,17 +403,17 @@ impl SymDict {
                 }
             };
         }
-        st
+        verdicts
     }
 
     /// Build per-symbol first-token [`Verdict`] table for O(1) `filter_le(bound)`.
     #[must_use]
     pub(crate) fn build_le_verdicts(&self, bound: &[u8]) -> Vec<Verdict> {
-        let mut st = vec![Verdict::Reject; self.table_cap()];
-        for (s, slot) in st.iter_mut().enumerate().take(self.n_syms) {
-            let phrase = self.phrase(s);
-            let c = phrase.len().min(bound.len());
-            *slot = match phrase[..c].cmp(&bound[..c]) {
+        let mut verdicts = vec![Verdict::Reject; self.table_cap()];
+        for (symbol_idx, slot) in verdicts.iter_mut().enumerate().take(self.symbol_count) {
+            let phrase = self.phrase(symbol_idx);
+            let check_len = phrase.len().min(bound.len());
+            *slot = match phrase[..check_len].cmp(&bound[..check_len]) {
                 Ordering::Less => Verdict::Accept,
                 Ordering::Greater => Verdict::Reject,
                 Ordering::Equal => {
@@ -415,17 +427,17 @@ impl SymDict {
                 }
             };
         }
-        st
+        verdicts
     }
 
     /// Build per-symbol first-token [`Verdict`] table for O(1) `filter_gt(bound)`.
     #[must_use]
     pub(crate) fn build_gt_verdicts(&self, bound: &[u8]) -> Vec<Verdict> {
-        let mut st = vec![Verdict::Reject; self.table_cap()];
-        for (s, slot) in st.iter_mut().enumerate().take(self.n_syms) {
-            let phrase = self.phrase(s);
-            let c = phrase.len().min(bound.len());
-            *slot = match phrase[..c].cmp(&bound[..c]) {
+        let mut verdicts = vec![Verdict::Reject; self.table_cap()];
+        for (symbol_idx, slot) in verdicts.iter_mut().enumerate().take(self.symbol_count) {
+            let phrase = self.phrase(symbol_idx);
+            let check_len = phrase.len().min(bound.len());
+            *slot = match phrase[..check_len].cmp(&bound[..check_len]) {
                 Ordering::Greater => Verdict::Accept,
                 Ordering::Less => Verdict::Reject,
                 Ordering::Equal => {
@@ -437,17 +449,17 @@ impl SymDict {
                 }
             };
         }
-        st
+        verdicts
     }
 
     /// Build per-symbol first-token [`Verdict`] table for O(1) `filter_ge(bound)`.
     #[must_use]
     pub(crate) fn build_ge_verdicts(&self, bound: &[u8]) -> Vec<Verdict> {
-        let mut st = vec![Verdict::Reject; self.table_cap()];
-        for (s, slot) in st.iter_mut().enumerate().take(self.n_syms) {
-            let phrase = self.phrase(s);
-            let c = phrase.len().min(bound.len());
-            *slot = match phrase[..c].cmp(&bound[..c]) {
+        let mut verdicts = vec![Verdict::Reject; self.table_cap()];
+        for (symbol_idx, slot) in verdicts.iter_mut().enumerate().take(self.symbol_count) {
+            let phrase = self.phrase(symbol_idx);
+            let check_len = phrase.len().min(bound.len());
+            *slot = match phrase[..check_len].cmp(&bound[..check_len]) {
                 Ordering::Greater => Verdict::Accept,
                 Ordering::Less => Verdict::Reject,
                 Ordering::Equal => {
@@ -459,7 +471,7 @@ impl SymDict {
                 }
             };
         }
-        st
+        verdicts
     }
 
     /// Build per-symbol first-token [`Verdict`] table for O(1) `filter_in(targets)` rejection.
@@ -468,17 +480,17 @@ impl SymDict {
     /// `Undecided` (safe fast rejection for multi-target `IN` lists).
     #[must_use]
     pub(crate) fn build_in_verdicts(&self, targets: &[&[u8]]) -> Vec<Verdict> {
-        let mut st = vec![Verdict::Reject; self.table_cap()];
-        for (s, slot) in st.iter_mut().enumerate().take(self.n_syms) {
-            let phrase = self.phrase(s);
-            for &t in targets {
-                if phrase.len() <= t.len() && phrase == &t[..phrase.len()] {
+        let mut verdicts = vec![Verdict::Reject; self.table_cap()];
+        for (symbol_idx, slot) in verdicts.iter_mut().enumerate().take(self.symbol_count) {
+            let phrase = self.phrase(symbol_idx);
+            for &target in targets {
+                if phrase.len() <= target.len() && phrase == &target[..phrase.len()] {
                     *slot = Verdict::Undecided;
                     break;
                 }
             }
         }
-        st
+        verdicts
     }
 
     /// Build a homomorphic compressed-symbol Shift-And NFA for compressed-domain `CONTAINS(needle)`.
@@ -496,48 +508,52 @@ impl SymDict {
 
     fn build_nfa_filter_inner(&self, needle: &[u8], ignore_ascii_case: bool) -> NfaFilter {
         let mut table = vec![0u64; self.table_cap()];
-        let pat = &needle[needle.len().saturating_sub(16)..];
-        let m = pat.len();
+        let pattern = &needle[needle.len().saturating_sub(16)..];
+        let pattern_len = pattern.len();
         let is_exact = needle.len() <= 16;
 
         let mut char_mask = [0u32; 256];
-        for (j, &b) in pat.iter().enumerate() {
-            if ignore_ascii_case && b.is_ascii_alphabetic() {
-                char_mask[usize::from(b.to_ascii_lowercase())] |= 1u32 << j;
-                char_mask[usize::from(b.to_ascii_uppercase())] |= 1u32 << j;
+        for (bit_pos, &byte) in pattern.iter().enumerate() {
+            if ignore_ascii_case && byte.is_ascii_alphabetic() {
+                char_mask[usize::from(byte.to_ascii_lowercase())] |= 1u32 << bit_pos;
+                char_mask[usize::from(byte.to_ascii_uppercase())] |= 1u32 << bit_pos;
             } else {
-                char_mask[usize::from(b)] |= 1u32 << j;
+                char_mask[usize::from(byte)] |= 1u32 << bit_pos;
             }
         }
-        let state_mask = if m <= 1 { 0 } else { (1u32 << (m - 1)) - 1 };
+        let state_mask = if pattern_len <= 1 {
+            0
+        } else {
+            (1u32 << (pattern_len - 1)) - 1
+        };
 
-        if m == 0 {
+        if pattern_len == 0 {
             return NfaFilter {
                 table,
                 char_mask,
-                pat_len: 0,
+                pattern_len: 0,
                 state_mask,
                 is_exact: true,
             };
         }
 
-        let eq_slice = |a: &[u8], b: &[u8]| -> bool {
+        let eq_slice = |left: &[u8], right: &[u8]| -> bool {
             if ignore_ascii_case {
-                ascii_eq_ignore_case(a, b)
+                ascii_eq_ignore_case(left, right)
             } else {
-                a == b
+                left == right
             }
         };
 
-        for (s, slot) in table.iter_mut().enumerate().take(self.n_syms) {
-            let phrase = self.phrase(s);
-            let l = phrase.len();
+        for (symbol_idx, slot) in table.iter_mut().enumerate().take(self.symbol_count) {
+            let phrase = self.phrase(symbol_idx);
+            let phrase_len = phrase.len();
             let hit_inside = u64::from(
-                l >= m
+                phrase_len >= pattern_len
                     && if ignore_ascii_case {
-                        ascii_contains_ignore_case(phrase, pat)
+                        ascii_contains_ignore_case(phrase, pattern)
                     } else {
-                        slice_contains(phrase, pat)
+                        slice_contains(phrase, pattern)
                     },
             );
 
@@ -546,28 +562,30 @@ impl SymDict {
             let mut cont_mask = 0u16;
             let mut shift = 0u8;
 
-            if m > 1 {
-                let max_k = (m - 1).min(l);
-                for k in 0..max_k {
-                    let plen = k + 1;
-                    if eq_slice(&phrase[l - plen..], &pat[..plen]) {
-                        emit |= 1u16 << k;
+            if pattern_len > 1 {
+                let max_prefix = (pattern_len - 1).min(phrase_len);
+                for bit_idx in 0..max_prefix {
+                    let prefix_len = bit_idx + 1;
+                    if eq_slice(&phrase[phrase_len - prefix_len..], &pattern[..prefix_len]) {
+                        emit |= 1u16 << bit_idx;
                     }
                 }
-                for p in 0..(m - 1) {
-                    let rem = m - (p + 1);
-                    if l >= rem && eq_slice(&phrase[..rem], &pat[p + 1..m]) {
-                        finish_mask |= 1u16 << p;
+                for state_bit in 0..(pattern_len - 1) {
+                    let suffix_rem = pattern_len - (state_bit + 1);
+                    if phrase_len >= suffix_rem
+                        && eq_slice(&phrase[..suffix_rem], &pattern[state_bit + 1..pattern_len])
+                    {
+                        finish_mask |= 1u16 << state_bit;
                     }
                 }
-                if l < m - 1 {
-                    for k in l..(m - 1) {
-                        if eq_slice(phrase, &pat[k + 1 - l..k + 1]) {
-                            cont_mask |= 1u16 << k;
+                if phrase_len < pattern_len - 1 {
+                    for end_bit in phrase_len..(pattern_len - 1) {
+                        if eq_slice(phrase, &pattern[end_bit + 1 - phrase_len..end_bit + 1]) {
+                            cont_mask |= 1u16 << end_bit;
                         }
                     }
                     if cont_mask != 0 {
-                        shift = l as u8;
+                        shift = phrase_len as u8;
                     }
                 }
             }
@@ -582,7 +600,7 @@ impl SymDict {
         NfaFilter {
             table,
             char_mask,
-            pat_len: m,
+            pattern_len,
             state_mask,
             is_exact,
         }
@@ -590,10 +608,10 @@ impl SymDict {
 }
 
 #[inline(always)]
-fn sym_code_at(dict: &SymDict, payload: &[u8], tok_idx: usize) -> usize {
+fn symbol_code_at(dict: &SymbolTable, payload: &[u8], token_idx: usize) -> usize {
     match dict.width {
-        SymWidth::U8 => usize::from(payload[tok_idx]),
-        SymWidth::U12 => read_u12_token(payload, tok_idx),
+        SymbolWidth::U8 => usize::from(payload[token_idx]),
+        SymbolWidth::U12 => read_u12_token(payload, token_idx),
     }
 }
 
@@ -601,37 +619,41 @@ fn sym_code_at(dict: &SymDict, payload: &[u8], tok_idx: usize) -> usize {
 /// `Direct + Sym` filters, supporting active selection-mask pushdown and NULL exclusion.
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-pub(crate) fn scan_sym_verdicts(
-    dict: &SymDict,
+pub(crate) fn scan_symbol_verdicts(
+    dict: &SymbolTable,
     verdicts: &[Verdict],
     offsets: &[u32],
     payload: &[u8],
     num_rows: usize,
-    in_mask: Option<&[u64]>,
+    selection_mask: Option<&[u64]>,
     validity: Option<&[u8]>,
     use_last_token: bool,
-    out_bitmap: &mut [u64],
+    output_bitmap: &mut [u64],
     mut precheck: impl FnMut(usize) -> Option<bool>,
     mut check_undecided: impl FnMut(usize, usize) -> bool,
 ) {
-    if in_mask.is_none() && validity.is_none() {
+    if selection_mask.is_none() && validity.is_none() {
         // Zero-overhead fast path for dense non-nullable full scans.
-        for r in 0..num_rows {
-            if let Some(decided) = precheck(r) {
+        for row_id in 0..num_rows {
+            if let Some(decided) = precheck(row_id) {
                 if decided {
-                    set_bit(out_bitmap, r);
+                    set_bit(output_bitmap, row_id);
                 }
                 continue;
             }
-            let ts = offsets[r] as usize;
-            let te = offsets[r + 1] as usize;
-            let probe = if use_last_token { te - 1 } else { ts };
-            match verdicts[sym_code_at(dict, payload, probe)] {
+            let token_start = offsets[row_id] as usize;
+            let token_end = offsets[row_id + 1] as usize;
+            let probe = if use_last_token {
+                token_end - 1
+            } else {
+                token_start
+            };
+            match verdicts[symbol_code_at(dict, payload, probe)] {
                 Verdict::Reject => {}
-                Verdict::Accept => set_bit(out_bitmap, r),
+                Verdict::Accept => set_bit(output_bitmap, row_id),
                 Verdict::Undecided => {
-                    if check_undecided(ts, te) {
-                        set_bit(out_bitmap, r);
+                    if check_undecided(token_start, token_end) {
+                        set_bit(output_bitmap, row_id);
                     }
                 }
             }
@@ -639,111 +661,116 @@ pub(crate) fn scan_sym_verdicts(
         return;
     }
 
-    let n_words = num_rows.div_ceil(64);
-    for (w, out_w) in out_bitmap.iter_mut().enumerate().take(n_words) {
-        let mut active = active_word(in_mask, validity, w, num_rows);
+    let word_count = num_rows.div_ceil(64);
+    for (word_idx, out_word) in output_bitmap.iter_mut().enumerate().take(word_count) {
+        let mut active = active_word(selection_mask, validity, word_idx, num_rows);
         if active == 0 {
             continue;
         }
-        let base = w * 64;
+        let base = word_idx * 64;
         let mut bits = 0u64;
         while active != 0 {
             let bit = active.trailing_zeros() as usize;
             active &= active - 1;
-            let r = base + bit;
-            if let Some(decided) = precheck(r) {
+            let row_id = base + bit;
+            if let Some(decided) = precheck(row_id) {
                 if decided {
                     bits |= 1u64 << bit;
                 }
                 continue;
             }
-            let ts = offsets[r] as usize;
-            let te = offsets[r + 1] as usize;
-            let probe = if use_last_token { te - 1 } else { ts };
-            match verdicts[sym_code_at(dict, payload, probe)] {
+            let token_start = offsets[row_id] as usize;
+            let token_end = offsets[row_id + 1] as usize;
+            let probe = if use_last_token {
+                token_end - 1
+            } else {
+                token_start
+            };
+            match verdicts[symbol_code_at(dict, payload, probe)] {
                 Verdict::Reject => {}
                 Verdict::Accept => bits |= 1u64 << bit,
                 Verdict::Undecided => {
-                    if check_undecided(ts, te) {
+                    if check_undecided(token_start, token_end) {
                         bits |= 1u64 << bit;
                     }
                 }
             }
         }
-        *out_w = bits;
+        *out_word = bits;
     }
 }
 
-/// Exact decoded-byte equality between two compressed `Sym` token ranges `[sa..ea)` and
-/// `[sb..eb)`.
+/// Exact decoded-byte equality between two compressed `Symbol` token ranges
+/// `[left_start..left_end)` and `[right_start..right_end)`.
 ///
 /// Fast-skips identical aligned tokens without dictionary lookups (preserving word-wise speed on
 /// canonically encoded rows) and resolves differing tokens by comparing decoded phrase slices
 /// without allocating, ensuring exactness even on non-greedy or adversarially crafted wires.
 #[inline]
-pub(crate) fn sym_streams_eq(
-    dict: &SymDict,
+pub(crate) fn symbol_streams_eq(
+    dict: &SymbolTable,
     payload: &[u8],
-    mut sa: usize,
-    ea: usize,
-    mut sb: usize,
-    eb: usize,
+    mut left_pos: usize,
+    left_end: usize,
+    mut right_pos: usize,
+    right_end: usize,
 ) -> bool {
-    let mut pa: &[u8] = &[];
-    let mut pb: &[u8] = &[];
+    let mut left_phrase: &[u8] = &[];
+    let mut right_phrase: &[u8] = &[];
     loop {
-        if pa.is_empty() && pb.is_empty() {
+        if left_phrase.is_empty() && right_phrase.is_empty() {
             match dict.width {
-                SymWidth::U8 => {
-                    let skip = lcp_len(&payload[sa..ea], &payload[sb..eb]);
-                    sa += skip;
-                    sb += skip;
+                SymbolWidth::U8 => {
+                    let skip =
+                        lcp_len(&payload[left_pos..left_end], &payload[right_pos..right_end]);
+                    left_pos += skip;
+                    right_pos += skip;
                 }
-                SymWidth::U12 => {
-                    while sa < ea && sb < eb {
-                        let ca = read_u12_token(payload, sa);
-                        let cb = read_u12_token(payload, sb);
-                        if ca != cb {
-                            pa = dict.phrase(ca);
-                            pb = dict.phrase(cb);
-                            sa += 1;
-                            sb += 1;
+                SymbolWidth::U12 => {
+                    while left_pos < left_end && right_pos < right_end {
+                        let left_code = read_u12_token(payload, left_pos);
+                        let right_code = read_u12_token(payload, right_pos);
+                        if left_code != right_code {
+                            left_phrase = dict.phrase(left_code);
+                            right_phrase = dict.phrase(right_code);
+                            left_pos += 1;
+                            right_pos += 1;
                             break;
                         }
-                        sa += 1;
-                        sb += 1;
+                        left_pos += 1;
+                        right_pos += 1;
                     }
                 }
             }
-            if pa.is_empty() && pb.is_empty() {
-                if sa == ea || sb == eb {
-                    return sa == ea && sb == eb;
+            if left_phrase.is_empty() && right_phrase.is_empty() {
+                if left_pos == left_end || right_pos == right_end {
+                    return left_pos == left_end && right_pos == right_end;
                 }
-                pa = dict.phrase(sym_code_at(dict, payload, sa));
-                pb = dict.phrase(sym_code_at(dict, payload, sb));
-                sa += 1;
-                sb += 1;
+                left_phrase = dict.phrase(symbol_code_at(dict, payload, left_pos));
+                right_phrase = dict.phrase(symbol_code_at(dict, payload, right_pos));
+                left_pos += 1;
+                right_pos += 1;
             }
-        } else if pa.is_empty() {
-            if sa == ea {
+        } else if left_phrase.is_empty() {
+            if left_pos == left_end {
                 return false;
             }
-            pa = dict.phrase(sym_code_at(dict, payload, sa));
-            sa += 1;
-        } else if pb.is_empty() {
-            if sb == eb {
+            left_phrase = dict.phrase(symbol_code_at(dict, payload, left_pos));
+            left_pos += 1;
+        } else if right_phrase.is_empty() {
+            if right_pos == right_end {
                 return false;
             }
-            pb = dict.phrase(sym_code_at(dict, payload, sb));
-            sb += 1;
+            right_phrase = dict.phrase(symbol_code_at(dict, payload, right_pos));
+            right_pos += 1;
         }
 
-        let n = pa.len().min(pb.len());
-        if pa[..n] != pb[..n] {
+        let common_len = left_phrase.len().min(right_phrase.len());
+        if left_phrase[..common_len] != right_phrase[..common_len] {
             return false;
         }
-        pa = &pa[n..];
-        pb = &pb[n..];
+        left_phrase = &left_phrase[common_len..];
+        right_phrase = &right_phrase[common_len..];
     }
 }
 
@@ -751,107 +778,113 @@ pub(crate) fn sym_streams_eq(
 /// verify_decoded)`.
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn filter_contains_direct_sym_with(
-    dict: &SymDict,
+fn filter_contains_direct_symbol_with(
+    dict: &SymbolTable,
     is_exact: bool,
     row_out_offsets: &[u32],
     offsets: &[u32],
     payload: &[u8],
     num_rows: usize,
     needle_len: usize,
-    in_mask: Option<&[u64]>,
+    selection_mask: Option<&[u64]>,
     validity: Option<&[u8]>,
-    out_bitmap: &mut [u64],
+    output_bitmap: &mut [u64],
     mut scan_super: impl FnMut(usize, usize) -> bool,
     mut scan_row: impl FnMut(usize, usize) -> bool,
     mut verify_decoded: impl FnMut(&[u8]) -> bool,
 ) {
     let mut row_buf = Vec::new();
-    let n_words = num_rows.div_ceil(64);
-    for (g, out_w) in out_bitmap.iter_mut().enumerate().take(n_words) {
-        let mut active = active_word(in_mask, validity, g, num_rows);
+    let word_count = num_rows.div_ceil(64);
+    for (group_idx, out_word) in output_bitmap.iter_mut().enumerate().take(word_count) {
+        let mut active = active_word(selection_mask, validity, group_idx, num_rows);
         if active == 0 {
             continue;
         }
-        let gs = g * 64;
-        let ge = (gs + 64).min(num_rows);
-        let (ts_g, te_g) = (offsets[gs] as usize, offsets[ge] as usize);
-        if ts_g == te_g || !scan_super(ts_g, te_g) {
+        let group_start = group_idx * 64;
+        let group_end = (group_start + 64).min(num_rows);
+        let (group_token_start, group_token_end) =
+            (offsets[group_start] as usize, offsets[group_end] as usize);
+        if group_token_start == group_token_end || !scan_super(group_token_start, group_token_end) {
             continue;
         }
         let mut bits = 0u64;
         while active != 0 {
             let bit = active.trailing_zeros() as usize;
             active &= active - 1;
-            let r = gs + bit;
-            let rlen = (row_out_offsets[r + 1] - row_out_offsets[r]) as usize;
-            if rlen < needle_len {
+            let row_id = group_start + bit;
+            let row_len = (row_out_offsets[row_id + 1] - row_out_offsets[row_id]) as usize;
+            if row_len < needle_len {
                 continue;
             }
-            let (ts, te) = (offsets[r] as usize, offsets[r + 1] as usize);
-            if !scan_row(ts, te) {
+            let (token_start, token_end) = (offsets[row_id] as usize, offsets[row_id + 1] as usize);
+            if !scan_row(token_start, token_end) {
                 continue;
             }
             if is_exact {
                 bits |= 1u64 << bit;
             } else {
-                let need = rlen.saturating_add(64);
-                if row_buf.len() < need {
-                    row_buf.resize(need, 0);
+                let required = row_len.saturating_add(64);
+                if row_buf.len() < required {
+                    row_buf.resize(required, 0);
                 }
-                let len = dict.decode_ra_tokens_exact(payload, ts, te, &mut row_buf[..rlen]);
-                if verify_decoded(&row_buf[..len]) {
+                let decoded_len = dict.decode_random_access_tokens_exact(
+                    payload,
+                    token_start,
+                    token_end,
+                    &mut row_buf[..row_len],
+                );
+                if verify_decoded(&row_buf[..decoded_len]) {
                     bits |= 1u64 << bit;
                 }
             }
         }
-        *out_w = bits;
+        *out_word = bits;
     }
 }
 
 /// Vectorized `Direct + Sym` `CONTAINS(needle)` filter with 64-row super-block NFA fast-skip.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn filter_contains_direct_sym(
-    dict: &SymDict,
-    f: &NfaFilter,
+pub(crate) fn filter_contains_direct_symbol(
+    dict: &SymbolTable,
+    filter: &NfaFilter,
     row_out_offsets: &[u32],
     offsets: &[u32],
     payload: &[u8],
     num_rows: usize,
     needle: &[u8],
-    in_mask: Option<&[u64]>,
+    selection_mask: Option<&[u64]>,
     validity: Option<&[u8]>,
-    out_bitmap: &mut [u64],
+    output_bitmap: &mut [u64],
 ) {
     match dict.width {
-        SymWidth::U8 => filter_contains_direct_sym_with(
+        SymbolWidth::U8 => filter_contains_direct_symbol_with(
             dict,
-            f.is_exact(),
+            filter.is_exact(),
             row_out_offsets,
             offsets,
             payload,
             num_rows,
             needle.len(),
-            in_mask,
+            selection_mask,
             validity,
-            out_bitmap,
-            |ts, te| f.scan_u8_super(&payload[ts..te]),
-            |ts, te| f.scan_u8(&payload[ts..te], 0),
+            output_bitmap,
+            |token_start, token_end| filter.scan_u8_super(&payload[token_start..token_end]),
+            |token_start, token_end| filter.scan_u8(&payload[token_start..token_end], 0),
             |row| slice_contains(row, needle),
         ),
-        SymWidth::U12 => filter_contains_direct_sym_with(
+        SymbolWidth::U12 => filter_contains_direct_symbol_with(
             dict,
-            f.is_exact(),
+            filter.is_exact(),
             row_out_offsets,
             offsets,
             payload,
             num_rows,
             needle.len(),
-            in_mask,
+            selection_mask,
             validity,
-            out_bitmap,
-            |ts, te| f.scan_u12(payload, ts, te, 0),
-            |ts, te| f.scan_u12(payload, ts, te, 0),
+            output_bitmap,
+            |token_start, token_end| filter.scan_u12(payload, token_start, token_end, 0),
+            |token_start, token_end| filter.scan_u12(payload, token_start, token_end, 0),
             |row| slice_contains(row, needle),
         ),
     }
@@ -859,297 +892,309 @@ pub(crate) fn filter_contains_direct_sym(
 
 /// Vectorized `Direct + Sym` ASCII case-insensitive `CONTAINS(needle)` filter.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn filter_contains_direct_sym_ignore_ascii_case(
-    dict: &SymDict,
-    f: &NfaFilter,
+pub(crate) fn filter_contains_direct_symbol_ignore_ascii_case(
+    dict: &SymbolTable,
+    filter: &NfaFilter,
     row_out_offsets: &[u32],
     offsets: &[u32],
     payload: &[u8],
     num_rows: usize,
     needle: &[u8],
-    in_mask: Option<&[u64]>,
+    selection_mask: Option<&[u64]>,
     validity: Option<&[u8]>,
-    out_bitmap: &mut [u64],
+    output_bitmap: &mut [u64],
 ) {
     match dict.width {
-        SymWidth::U8 => filter_contains_direct_sym_with(
+        SymbolWidth::U8 => filter_contains_direct_symbol_with(
             dict,
-            f.is_exact(),
+            filter.is_exact(),
             row_out_offsets,
             offsets,
             payload,
             num_rows,
             needle.len(),
-            in_mask,
+            selection_mask,
             validity,
-            out_bitmap,
-            |ts, te| f.scan_u8_super(&payload[ts..te]),
-            |ts, te| f.scan_u8(&payload[ts..te], 0),
+            output_bitmap,
+            |token_start, token_end| filter.scan_u8_super(&payload[token_start..token_end]),
+            |token_start, token_end| filter.scan_u8(&payload[token_start..token_end], 0),
             |row| ascii_contains_ignore_case(row, needle),
         ),
-        SymWidth::U12 => filter_contains_direct_sym_with(
+        SymbolWidth::U12 => filter_contains_direct_symbol_with(
             dict,
-            f.is_exact(),
+            filter.is_exact(),
             row_out_offsets,
             offsets,
             payload,
             num_rows,
             needle.len(),
-            in_mask,
+            selection_mask,
             validity,
-            out_bitmap,
-            |ts, te| f.scan_u12(payload, ts, te, 0),
-            |ts, te| f.scan_u12(payload, ts, te, 0),
+            output_bitmap,
+            |token_start, token_end| filter.scan_u12(payload, token_start, token_end, 0),
+            |token_start, token_end| filter.scan_u12(payload, token_start, token_end, 0),
             |row| ascii_contains_ignore_case(row, needle),
         ),
     }
 }
 
-/// Iterate over decoded phrase slices in a `Sym` token range `[ts..te)` (`U8` or continuous `U12`)
-/// with zero allocations and early exit via `ControlFlow`.
+/// Iterate over decoded phrase slices in a `Symbol` token range `[token_start..token_end)` (`U8` or
+/// continuous `U12`) with zero allocations and early exit via `ControlFlow`.
 #[inline(always)]
-fn try_for_each_sym_phrase<T>(
-    dict: &SymDict,
+fn try_for_each_symbol_phrase<T>(
+    dict: &SymbolTable,
     payload: &[u8],
-    ts: usize,
-    te: usize,
-    mut f: impl FnMut(&[u8]) -> ControlFlow<T>,
+    token_start: usize,
+    token_end: usize,
+    mut visitor: impl FnMut(&[u8]) -> ControlFlow<T>,
 ) -> ControlFlow<T> {
     match dict.width {
-        SymWidth::U8 => {
-            for &c in &payload[ts..te] {
-                f(dict.phrase(usize::from(c)))?;
+        SymbolWidth::U8 => {
+            for &code in &payload[token_start..token_end] {
+                visitor(dict.phrase(usize::from(code)))?;
             }
         }
-        SymWidth::U12 => {
-            let mut t = ts;
-            if t < te && (t & 1) != 0 {
-                f(dict.phrase(read_u12_token(payload, t)))?;
-                t += 1;
+        SymbolWidth::U12 => {
+            let mut token_idx = token_start;
+            if token_idx < token_end && (token_idx & 1) != 0 {
+                visitor(dict.phrase(read_u12_token(payload, token_idx)))?;
+                token_idx += 1;
             }
-            let mut b = (t * 3) >> 1;
-            while t + 2 <= te {
-                let (c0, c1) = unpack_u12_pair([payload[b], payload[b + 1], payload[b + 2]]);
-                f(dict.phrase(c0))?;
-                f(dict.phrase(c1))?;
-                b += 3;
-                t += 2;
+            let mut byte_pos = (token_idx * 3) >> 1;
+            while token_idx + 2 <= token_end {
+                let (code0, code1) = unpack_u12_pair([
+                    payload[byte_pos],
+                    payload[byte_pos + 1],
+                    payload[byte_pos + 2],
+                ]);
+                visitor(dict.phrase(code0))?;
+                visitor(dict.phrase(code1))?;
+                byte_pos += 3;
+                token_idx += 2;
             }
-            if t < te {
-                f(dict.phrase(read_u12_token(payload, t)))?;
+            if token_idx < token_end {
+                visitor(dict.phrase(read_u12_token(payload, token_idx)))?;
             }
         }
     }
     ControlFlow::Continue(())
 }
 
-/// Iterate backward over decoded phrase slices in a `Sym` token range `[ts..te)` (`U8` or `U12`)
-/// with zero allocations and early exit via `ControlFlow`.
+/// Iterate backward over decoded phrase slices in a `Symbol` token range `[token_start..token_end)`
+/// (`U8` or `U12`) with zero allocations and early exit via `ControlFlow`.
 #[inline(always)]
-fn try_for_each_sym_phrase_rev<T>(
-    dict: &SymDict,
+fn try_for_each_symbol_phrase_reverse<T>(
+    dict: &SymbolTable,
     payload: &[u8],
-    ts: usize,
-    te: usize,
-    mut f: impl FnMut(&[u8]) -> ControlFlow<T>,
+    token_start: usize,
+    token_end: usize,
+    mut visitor: impl FnMut(&[u8]) -> ControlFlow<T>,
 ) -> ControlFlow<T> {
     match dict.width {
-        SymWidth::U8 => {
-            for &c in payload[ts..te].iter().rev() {
-                f(dict.phrase(usize::from(c)))?;
+        SymbolWidth::U8 => {
+            for &code in payload[token_start..token_end].iter().rev() {
+                visitor(dict.phrase(usize::from(code)))?;
             }
         }
-        SymWidth::U12 => {
-            let mut t = te;
-            while t > ts {
-                t -= 1;
-                f(dict.phrase(read_u12_token(payload, t)))?;
+        SymbolWidth::U12 => {
+            let mut token_idx = token_end;
+            while token_idx > token_start {
+                token_idx -= 1;
+                visitor(dict.phrase(read_u12_token(payload, token_idx)))?;
             }
         }
     }
     ControlFlow::Continue(())
 }
 
-/// Early-exit equality check over a compressed `Sym` token range `[ts..te)`.
+/// Early-exit equality check over a compressed `Symbol` token range `[token_start..token_end)`.
 #[inline]
-pub(crate) fn sym_early_exit_eq(
-    dict: &SymDict,
+pub(crate) fn symbol_early_exit_eq(
+    dict: &SymbolTable,
     payload: &[u8],
-    ts: usize,
-    te: usize,
+    token_start: usize,
+    token_end: usize,
     target: &[u8],
 ) -> bool {
-    let mut tpos = 0usize;
-    match try_for_each_sym_phrase(dict, payload, ts, te, |phrase| {
+    let mut target_pos = 0usize;
+    match try_for_each_symbol_phrase(dict, payload, token_start, token_end, |phrase| {
         let len = phrase.len();
-        if tpos + len > target.len() || phrase != &target[tpos..tpos + len] {
+        if target_pos + len > target.len() || phrase != &target[target_pos..target_pos + len] {
             return ControlFlow::Break(false);
         }
-        tpos += len;
+        target_pos += len;
         ControlFlow::Continue(())
     }) {
-        ControlFlow::Break(res) => res,
-        ControlFlow::Continue(()) => tpos == target.len(),
+        ControlFlow::Break(result) => result,
+        ControlFlow::Continue(()) => target_pos == target.len(),
     }
 }
 
-/// Early-exit ASCII case-insensitive equality check over a compressed `Sym` token range `[ts..te)`.
+/// Early-exit ASCII case-insensitive equality check over a compressed `Symbol` token range
+/// `[token_start..token_end)`.
 #[inline]
-pub(crate) fn sym_early_exit_eq_ignore_ascii_case(
-    dict: &SymDict,
+pub(crate) fn symbol_early_exit_eq_ignore_ascii_case(
+    dict: &SymbolTable,
     payload: &[u8],
-    ts: usize,
-    te: usize,
+    token_start: usize,
+    token_end: usize,
     target: &[u8],
 ) -> bool {
-    let mut tpos = 0usize;
-    match try_for_each_sym_phrase(dict, payload, ts, te, |phrase| {
+    let mut target_pos = 0usize;
+    match try_for_each_symbol_phrase(dict, payload, token_start, token_end, |phrase| {
         let len = phrase.len();
-        if tpos + len > target.len() || !ascii_eq_ignore_case(phrase, &target[tpos..tpos + len]) {
+        if target_pos + len > target.len()
+            || !ascii_eq_ignore_case(phrase, &target[target_pos..target_pos + len])
+        {
             return ControlFlow::Break(false);
         }
-        tpos += len;
+        target_pos += len;
         ControlFlow::Continue(())
     }) {
-        ControlFlow::Break(res) => res,
-        ControlFlow::Continue(()) => tpos == target.len(),
+        ControlFlow::Break(result) => result,
+        ControlFlow::Continue(()) => target_pos == target.len(),
     }
 }
 
-/// Early-exit prefix check over a compressed `Sym` token range `[ts..te)`.
+/// Early-exit prefix check over a compressed `Symbol` token range `[token_start..token_end)`.
 #[inline]
-pub(crate) fn sym_early_exit_starts_with(
-    dict: &SymDict,
+pub(crate) fn symbol_early_exit_starts_with(
+    dict: &SymbolTable,
     payload: &[u8],
-    ts: usize,
-    te: usize,
+    token_start: usize,
+    token_end: usize,
     prefix: &[u8],
 ) -> bool {
-    let mut tpos = 0usize;
-    match try_for_each_sym_phrase(dict, payload, ts, te, |phrase| {
-        let check = phrase.len().min(prefix.len() - tpos);
-        if phrase[..check] != prefix[tpos..tpos + check] {
+    let mut prefix_pos = 0usize;
+    match try_for_each_symbol_phrase(dict, payload, token_start, token_end, |phrase| {
+        let check = phrase.len().min(prefix.len() - prefix_pos);
+        if phrase[..check] != prefix[prefix_pos..prefix_pos + check] {
             return ControlFlow::Break(false);
         }
-        tpos += check;
-        if tpos == prefix.len() {
+        prefix_pos += check;
+        if prefix_pos == prefix.len() {
             return ControlFlow::Break(true);
         }
         ControlFlow::Continue(())
     }) {
-        ControlFlow::Break(res) => res,
-        ControlFlow::Continue(()) => tpos == prefix.len(),
+        ControlFlow::Break(result) => result,
+        ControlFlow::Continue(()) => prefix_pos == prefix.len(),
     }
 }
 
-/// Early-exit ASCII case-insensitive prefix check over a compressed `Sym` token range `[ts..te)`.
+/// Early-exit ASCII case-insensitive prefix check over a compressed `Symbol` token range
+/// `[token_start..token_end)`.
 #[inline]
-pub(crate) fn sym_early_exit_starts_with_ignore_ascii_case(
-    dict: &SymDict,
+pub(crate) fn symbol_early_exit_starts_with_ignore_ascii_case(
+    dict: &SymbolTable,
     payload: &[u8],
-    ts: usize,
-    te: usize,
+    token_start: usize,
+    token_end: usize,
     prefix: &[u8],
 ) -> bool {
-    let mut tpos = 0usize;
-    match try_for_each_sym_phrase(dict, payload, ts, te, |phrase| {
-        let check = phrase.len().min(prefix.len() - tpos);
-        if !ascii_eq_ignore_case(&phrase[..check], &prefix[tpos..tpos + check]) {
+    let mut prefix_pos = 0usize;
+    match try_for_each_symbol_phrase(dict, payload, token_start, token_end, |phrase| {
+        let check = phrase.len().min(prefix.len() - prefix_pos);
+        if !ascii_eq_ignore_case(&phrase[..check], &prefix[prefix_pos..prefix_pos + check]) {
             return ControlFlow::Break(false);
         }
-        tpos += check;
-        if tpos == prefix.len() {
+        prefix_pos += check;
+        if prefix_pos == prefix.len() {
             return ControlFlow::Break(true);
         }
         ControlFlow::Continue(())
     }) {
-        ControlFlow::Break(res) => res,
-        ControlFlow::Continue(()) => tpos == prefix.len(),
+        ControlFlow::Break(result) => result,
+        ControlFlow::Continue(()) => prefix_pos == prefix.len(),
     }
 }
 
-/// Early-exit backward suffix check over a compressed `Sym` token range `[ts..te)`.
+/// Early-exit backward suffix check over a compressed `Symbol` token range `[token_start..token_end)`.
 #[inline]
-pub(crate) fn sym_early_exit_ends_with(
-    dict: &SymDict,
+pub(crate) fn symbol_early_exit_ends_with(
+    dict: &SymbolTable,
     payload: &[u8],
-    ts: usize,
-    te: usize,
+    token_start: usize,
+    token_end: usize,
     suffix: &[u8],
 ) -> bool {
-    let mut rem = suffix.len();
-    if rem == 0 {
+    let mut remaining = suffix.len();
+    if remaining == 0 {
         return true;
     }
-    match try_for_each_sym_phrase_rev(dict, payload, ts, te, |phrase| {
-        let check = phrase.len().min(rem);
-        if phrase[phrase.len() - check..] != suffix[rem - check..rem] {
+    match try_for_each_symbol_phrase_reverse(dict, payload, token_start, token_end, |phrase| {
+        let check = phrase.len().min(remaining);
+        if phrase[phrase.len() - check..] != suffix[remaining - check..remaining] {
             return ControlFlow::Break(false);
         }
-        rem -= check;
-        if rem == 0 {
+        remaining -= check;
+        if remaining == 0 {
             return ControlFlow::Break(true);
         }
         ControlFlow::Continue(())
     }) {
-        ControlFlow::Break(res) => res,
-        ControlFlow::Continue(()) => rem == 0,
+        ControlFlow::Break(result) => result,
+        ControlFlow::Continue(()) => remaining == 0,
     }
 }
 
-/// Early-exit backward ASCII case-insensitive suffix check over `[ts..te)`.
+/// Early-exit backward ASCII case-insensitive suffix check over `[token_start..token_end)`.
 #[inline]
-pub(crate) fn sym_early_exit_ends_with_ignore_ascii_case(
-    dict: &SymDict,
+pub(crate) fn symbol_early_exit_ends_with_ignore_ascii_case(
+    dict: &SymbolTable,
     payload: &[u8],
-    ts: usize,
-    te: usize,
+    token_start: usize,
+    token_end: usize,
     suffix: &[u8],
 ) -> bool {
-    let mut rem = suffix.len();
-    if rem == 0 {
+    let mut remaining = suffix.len();
+    if remaining == 0 {
         return true;
     }
-    match try_for_each_sym_phrase_rev(dict, payload, ts, te, |phrase| {
-        let check = phrase.len().min(rem);
-        if !ascii_eq_ignore_case(&phrase[phrase.len() - check..], &suffix[rem - check..rem]) {
+    match try_for_each_symbol_phrase_reverse(dict, payload, token_start, token_end, |phrase| {
+        let check = phrase.len().min(remaining);
+        if !ascii_eq_ignore_case(
+            &phrase[phrase.len() - check..],
+            &suffix[remaining - check..remaining],
+        ) {
             return ControlFlow::Break(false);
         }
-        rem -= check;
-        if rem == 0 {
+        remaining -= check;
+        if remaining == 0 {
             return ControlFlow::Break(true);
         }
         ControlFlow::Continue(())
     }) {
-        ControlFlow::Break(res) => res,
-        ControlFlow::Continue(()) => rem == 0,
+        ControlFlow::Break(result) => result,
+        ControlFlow::Continue(()) => remaining == 0,
     }
 }
 
-/// Early-exit lexicographic comparison over a compressed `Sym` token range `[ts..te)`.
+/// Early-exit lexicographic comparison over a compressed `Symbol` token range
+/// `[token_start..token_end)`.
 #[inline]
-pub(crate) fn sym_early_exit_cmp(
-    dict: &SymDict,
+pub(crate) fn symbol_early_exit_compare(
+    dict: &SymbolTable,
     payload: &[u8],
-    ts: usize,
-    te: usize,
+    token_start: usize,
+    token_end: usize,
     bound: &[u8],
 ) -> Ordering {
-    let mut tpos = 0usize;
-    match try_for_each_sym_phrase(dict, payload, ts, te, |phrase| {
-        let rem = bound.len() - tpos;
-        let check = phrase.len().min(rem);
-        let ord = phrase[..check].cmp(&bound[tpos..tpos + check]);
-        if ord != Ordering::Equal {
-            return ControlFlow::Break(ord);
+    let mut bound_pos = 0usize;
+    match try_for_each_symbol_phrase(dict, payload, token_start, token_end, |phrase| {
+        let remaining = bound.len() - bound_pos;
+        let check = phrase.len().min(remaining);
+        let ordering = phrase[..check].cmp(&bound[bound_pos..bound_pos + check]);
+        if ordering != Ordering::Equal {
+            return ControlFlow::Break(ordering);
         }
-        tpos += check;
-        if phrase.len() > rem {
+        bound_pos += check;
+        if phrase.len() > remaining {
             return ControlFlow::Break(Ordering::Greater);
         }
         ControlFlow::Continue(())
     }) {
-        ControlFlow::Break(ord) => ord,
-        ControlFlow::Continue(()) => tpos.cmp(&bound.len()),
+        ControlFlow::Break(ordering) => ordering,
+        ControlFlow::Continue(()) => bound_pos.cmp(&bound.len()),
     }
 }

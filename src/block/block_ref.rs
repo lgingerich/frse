@@ -12,7 +12,7 @@
 //!   with zero dictionary allocation.
 //!
 //! Metadata, validity queries, [`FrseBlockRef::total_raw_bytes`], clean `Direct` radix-alphabet /
-//! skeleton pruning (`might_contain*`), `Direct` / `Stride8Prefix` / `PrefixDict` `byte_len`, and
+//! skeleton pruning (`might_contain*`), `Direct` / `Stride8Prefix` / `PrefixDictionary` `byte_len`, and
 //! clean `Direct + SkeletonNibble16` / `Direct + Empty` exact random access execute directly over
 //! the borrowed `&'a [u8]` slice with zero block materialization. Full batch decodes, general
 //! filters, zone-map statistics, and variable-offset random access lazily materialize a cached
@@ -29,8 +29,10 @@ use super::{
     WIRE_MAGIC, WIRE_VERSION,
 };
 use crate::codecs::mini_block::MiniBlockIds;
-use crate::codecs::radix::{Alpha16, Alpha64, NibbleSimdRegs, SkeletonSimdRegs, SkeletonTemplate};
-use crate::codecs::sym::{SeedDictionary, SymDict};
+use crate::codecs::radix::{
+    Alphabet16, Alphabet64, NibbleSimdRegisters, SkeletonSimdRegisters, SkeletonTemplate,
+};
+use crate::codecs::sym::{SeedDictionary, SymbolTable};
 use crate::config::{DECODE_BUFFER_PADDING, DecodeLimits};
 use crate::errors::{CodecError, RowError};
 use crate::util::bitmap::is_valid_bit;
@@ -41,7 +43,7 @@ use crate::util::wire::{WireReader, borrow_compact_u32_slice, read_compact_u32_a
 /// Borrowed residual and framing metadata parsed in `O(1)` from the `FRSE` wire slice for
 /// zero-copy pruning, `byte_len`, `total_raw_bytes`, and direct random access.
 #[derive(Debug, Clone)]
-enum BorrowedMeta<'a> {
+enum BorrowedMetadata<'a> {
     DirectEmpty {
         row_lens_width: u8,
         row_lens_raw: &'a [u8],
@@ -51,19 +53,19 @@ enum BorrowedMeta<'a> {
         row_lens_raw: &'a [u8],
     },
     DirectNibble16 {
-        alpha: Box<Alpha16>,
+        alphabet: Box<Alphabet16>,
         has_exceptions: bool,
         row_lens_width: u8,
         row_lens_raw: &'a [u8],
     },
     DirectRadix64 {
-        alpha: Box<Alpha64>,
+        alphabet: Box<Alphabet64>,
         has_exceptions: bool,
         row_lens_width: u8,
         row_lens_raw: &'a [u8],
     },
     DirectSkeleton {
-        alpha: Box<Alpha16>,
+        alphabet: Box<Alphabet16>,
         skeleton: Box<SkeletonTemplate>,
         has_exceptions: bool,
         row_lens_width: u8,
@@ -76,23 +78,23 @@ enum BorrowedMeta<'a> {
         row_lens_width: u8,
         row_lens_raw: &'a [u8],
     },
-    /// Borrowed `row_lens` for `Stride8Prefix` and `PrefixDict` blocks (enables `O(1)` zero-copy
+    /// Borrowed `row_lens` for `Stride8Prefix` and `PrefixDictionary` blocks (enables `O(1)` zero-copy
     /// `byte_len` and zero-allocation `total_raw_bytes`).
     PrefixFramed {
         row_lens_width: u8,
         row_lens_raw: &'a [u8],
     },
-    /// Borrowed anchor lengths and mini-block ID stream for `WholeDict` blocks (enables
+    /// Borrowed anchor lengths and mini-block ID stream for `WholeDictionary` blocks (enables
     /// zero-allocation `total_raw_bytes` without decompressing anchors or materializing).
-    WholeDict {
+    WholeDictionary {
         anchor_lens_width: u8,
         anchor_lens_raw: &'a [u8],
-        n_anc: usize,
+        anchor_count: usize,
         mini_block_raw: &'a [u8],
     },
 }
 
-impl<'a> BorrowedMeta<'a> {
+impl<'a> BorrowedMetadata<'a> {
     #[inline]
     const fn borrowed_row_lens(&self) -> Option<(u8, &'a [u8])> {
         match *self {
@@ -127,7 +129,7 @@ impl<'a> BorrowedMeta<'a> {
                 row_lens_width,
                 row_lens_raw,
             } => Some((row_lens_width, row_lens_raw)),
-            Self::WholeDict { .. } => None,
+            Self::WholeDictionary { .. } => None,
         }
     }
 }
@@ -135,7 +137,7 @@ impl<'a> BorrowedMeta<'a> {
 /// Zero-copy borrowed view over a serialized `FRSE` block buffer (`&'a [u8]`).
 #[derive(Debug)]
 pub struct FrseBlockRef<'a> {
-    buf: &'a [u8],
+    bytes: &'a [u8],
     flags: HeaderFlags,
     num_rows: usize,
     validity: Option<&'a [u8]>,
@@ -145,7 +147,7 @@ pub struct FrseBlockRef<'a> {
     external_seed_fingerprint: Option<u128>,
     seed: Option<SeedDictionary>,
     limits: DecodeLimits,
-    meta: BorrowedMeta<'a>,
+    metadata: BorrowedMetadata<'a>,
     owned: OnceLock<Result<FrseBlock, CodecError>>,
 }
 
@@ -156,14 +158,14 @@ impl<'a> FrseBlockRef<'a> {
     /// identically to [`FrseBlock::from_bytes`], then drops the temporary validated block so the
     /// returned view stays unmaterialized (`is_materialized() == false`) with zero retained heap
     /// buffers until [`Self::as_block`] or a full-decode/query method is called.
-    pub fn from_bytes(buf: &'a [u8], options: &ReadOptions<'_>) -> Result<Self, CodecError> {
-        let validated = FrseBlock::from_bytes(buf, options)?;
-        let nc = validated.null_count;
-        let total = validated.total_raw_bytes;
+    pub fn from_bytes(bytes: &'a [u8], options: &ReadOptions<'_>) -> Result<Self, CodecError> {
+        let validated = FrseBlock::from_bytes(bytes, options)?;
+        let null_count = validated.null_count;
+        let total_raw_bytes = validated.total_raw_bytes;
         drop(validated);
-        let view = Self::parse_borrowed(buf, options, false)?;
-        let _ = view.null_count.set(nc);
-        let _ = view.total_raw_bytes.set(Ok(total));
+        let view = Self::parse_borrowed(bytes, options, false)?;
+        let _ = view.null_count.set(null_count);
+        let _ = view.total_raw_bytes.set(Ok(total_raw_bytes));
         Ok(view)
     }
 
@@ -177,20 +179,20 @@ impl<'a> FrseBlockRef<'a> {
     /// metadata, [`Self::total_raw_bytes`], alphabet pruning, and `O(1)` borrowed random access
     /// stay fast on cold mmap pages.
     pub fn from_bytes_checksummed(
-        buf: &'a [u8],
+        bytes: &'a [u8],
         options: &ReadOptions<'_>,
     ) -> Result<Self, CodecError> {
-        let hdr = parse_header_and_verify_checksum(buf)?;
-        if !hdr.has_checksum {
+        let header = parse_header_and_verify_checksum(bytes)?;
+        if !header.has_checksum {
             return Err(CodecError::MissingChecksum);
         }
         Self::parse_borrowed_from_header(
-            buf,
-            hdr.body,
-            hdr.flags,
-            hdr.num_rows,
-            hdr.has_nulls,
-            hdr.has_checksum,
+            bytes,
+            header.body,
+            header.flags,
+            header.num_rows,
+            header.has_nulls,
+            header.has_checksum,
             options,
         )
     }
@@ -199,57 +201,57 @@ impl<'a> FrseBlockRef<'a> {
     /// symbol-dictionary allocation).
     ///
     /// Intended for storage pages already integrity-verified by the caller's page cache or
-    /// filesystem (e.g. Parquet/Vortex page checksums). Enforces [`DecodeLimits::max_rows`]
+    /// filesystem (e.g. Parquet/Vortex page checksums). Enforces [`DecodeLimits::max_rows`]\
     /// immediately and retains [`DecodeLimits`] for any subsequent materialization, while
     /// skipping full per-row canonical validation until/unless [`Self::as_block`] runs.
     pub fn from_bytes_trusted(
-        buf: &'a [u8],
+        bytes: &'a [u8],
         options: &ReadOptions<'_>,
     ) -> Result<Self, CodecError> {
-        Self::parse_borrowed(buf, options, false)
+        Self::parse_borrowed(bytes, options, false)
     }
 
     fn parse_borrowed(
-        buf: &'a [u8],
+        bytes: &'a [u8],
         options: &ReadOptions<'_>,
         verify_crc: bool,
     ) -> Result<Self, CodecError> {
         if verify_crc {
-            let hdr = parse_header_and_verify_checksum(buf)?;
+            let header = parse_header_and_verify_checksum(bytes)?;
             return Self::parse_borrowed_from_header(
-                buf,
-                hdr.body,
-                hdr.flags,
-                hdr.num_rows,
-                hdr.has_nulls,
-                hdr.has_checksum,
+                bytes,
+                header.body,
+                header.flags,
+                header.num_rows,
+                header.has_nulls,
+                header.has_checksum,
                 options,
             );
         }
-        if buf.len() < 11 || buf[0..4] != WIRE_MAGIC || buf[4] != WIRE_VERSION {
+        if bytes.len() < 11 || bytes[0..4] != WIRE_MAGIC || bytes[4] != WIRE_VERSION {
             return Err(CodecError::InvalidHeader);
         }
-        let flags = HeaderFlags::decode(buf[5])?;
-        let ext_flags = buf[6];
+        let flags = HeaderFlags::decode(bytes[5])?;
+        let ext_flags = bytes[6];
         if (ext_flags & !EXT_KNOWN_MASK) != 0 {
             return Err(CodecError::InvalidHeader);
         }
-        let num_rows = u32::from_le_bytes([buf[7], buf[8], buf[9], buf[10]]) as usize;
+        let num_rows = u32::from_le_bytes([bytes[7], bytes[8], bytes[9], bytes[10]]) as usize;
         let has_nulls = (ext_flags & EXT_HAS_NULLS) != 0;
         let has_checksum = (ext_flags & EXT_HAS_CHECKSUM) != 0;
         let body = if has_checksum {
-            if buf.len() < 15 {
+            if bytes.len() < 15 {
                 return Err(CodecError::Truncated {
                     expected: 15,
-                    actual: buf.len(),
+                    actual: bytes.len(),
                 });
             }
-            &buf[..buf.len() - 4]
+            &bytes[..bytes.len() - 4]
         } else {
-            buf
+            bytes
         };
         Self::parse_borrowed_from_header(
-            buf,
+            bytes,
             body,
             flags,
             num_rows,
@@ -284,29 +286,29 @@ impl<'a> FrseBlockRef<'a> {
                     detail: "EXT_HAS_NULLS flag set on empty block",
                 });
             }
-            let val_len = num_rows.div_ceil(8);
-            Some(reader.read_bytes(val_len)?)
+            let validity_len = num_rows.div_ceil(8);
+            Some(reader.read_bytes(validity_len)?)
         } else {
             None
         };
 
-        // 1. Seed fingerprint check or zero-allocation `SymDict::skip_wire`.
+        // 1. Seed fingerprint check or zero-allocation `SymbolTable::skip_wire`.
         let external_seed_fingerprint = if flags.uses_external_seed {
-            let expected_fp = reader.read_u128_le()?;
+            let expected_fingerprint = reader.read_u128_le()?;
             let seed = external_seed.ok_or(CodecError::MissingExternalSeed)?;
-            if seed.fingerprint() != expected_fp {
+            if seed.fingerprint() != expected_fingerprint {
                 return Err(CodecError::SeedMismatch {
-                    expected: expected_fp,
+                    expected: expected_fingerprint,
                     actual: seed.fingerprint(),
                 });
             }
-            Some(expected_fp)
+            Some(expected_fingerprint)
         } else {
-            if flags.needs_sym_dict() {
-                let n_syms = SymDict::skip_wire(&mut reader)?;
-                if n_syms == 0 {
+            if flags.needs_symbol_table() {
+                let symbol_count = SymbolTable::skip_wire(&mut reader)?;
+                if symbol_count == 0 {
                     return Err(CodecError::CorruptBlock {
-                        detail: "SymDict required by header flags is empty",
+                        detail: "SymbolTable required by header flags is empty",
                     });
                 }
             }
@@ -314,12 +316,16 @@ impl<'a> FrseBlockRef<'a> {
         };
 
         // 2. Borrowed metadata (`O(1)` zero-copy across all anchor modes).
-        let meta = match flags.anchor_mode {
-            AnchorMode::Direct => parse_direct_borrowed_meta(reader, flags, num_rows, has_nulls)?,
-            AnchorMode::Stride8Prefix | AnchorMode::PrefixDict => {
-                parse_prefix_borrowed_meta(reader, flags, num_rows)?
+        let metadata = match flags.anchor_mode {
+            AnchorMode::Direct => {
+                parse_direct_borrowed_metadata(reader, flags, num_rows, has_nulls)?
             }
-            AnchorMode::WholeDict => parse_whole_dict_borrowed_meta(reader, num_rows)?,
+            AnchorMode::Stride8Prefix | AnchorMode::PrefixDictionary => {
+                parse_prefix_borrowed_metadata(reader, flags, num_rows)?
+            }
+            AnchorMode::WholeDictionary => {
+                parse_whole_dictionary_borrowed_metadata(reader, num_rows)?
+            }
         };
 
         let null_count = OnceLock::new();
@@ -332,7 +338,7 @@ impl<'a> FrseBlockRef<'a> {
         }
 
         Ok(Self {
-            buf,
+            bytes: buf,
             flags,
             num_rows,
             validity,
@@ -342,7 +348,7 @@ impl<'a> FrseBlockRef<'a> {
             external_seed_fingerprint,
             seed: external_seed.cloned(),
             limits: options.limits,
-            meta,
+            metadata,
             owned: OnceLock::new(),
         })
     }
@@ -355,20 +361,20 @@ impl<'a> FrseBlockRef<'a> {
     #[inline]
     #[must_use]
     pub const fn wire_bytes(&self) -> &'a [u8] {
-        self.buf
+        self.bytes
     }
 
     /// Exact serialized wire byte count (`== self.wire_bytes().len()`).
     #[inline]
     #[must_use]
     pub const fn compressed_bytes(&self) -> usize {
-        self.buf.len()
+        self.bytes.len()
     }
 
     /// Number of rows in this block (including any `NULL` rows).
     #[inline]
     #[must_use]
-    pub const fn num_rows(&self) -> usize {
+    pub const fn row_count(&self) -> usize {
         self.num_rows
     }
 
@@ -384,7 +390,7 @@ impl<'a> FrseBlockRef<'a> {
     ///
     /// Callers enforcing per-page or query-engine memory budgets (e.g. rejecting decompression
     /// bombs before calling [`Self::decode_all`] or [`Self::decode_all_into`]) can inspect this
-    /// size up front on any `Direct`, `Stride8Prefix`, `PrefixDict`, or `WholeDict` block.
+    /// size up front on any `Direct`, `Stride8Prefix`, `PrefixDictionary`, or `WholeDictionary` block.
     ///
     /// # Errors
     /// Returns [`CodecError`] if the borrowed wire stream is truncated, corrupt, or overflows the
@@ -395,7 +401,7 @@ impl<'a> FrseBlockRef<'a> {
             .clone()
     }
 
-    /// Minimum byte length required for the `out` slice passed to [`Self::decode_all_into`]`
+    /// Minimum byte length required for the `out` slice passed to [`Self::decode_all_into`]
     /// (`0` for empty blocks, otherwise `total_raw_bytes + DECODE_BUFFER_PADDING`), computed
     /// without materializing the block.
     ///
@@ -405,37 +411,41 @@ impl<'a> FrseBlockRef<'a> {
         if self.num_rows == 0 {
             return Ok(0);
         }
-        let raw = self.total_raw_bytes()?;
-        raw.checked_add(DECODE_BUFFER_PADDING)
+        let raw_bytes = self.total_raw_bytes()?;
+        raw_bytes
+            .checked_add(DECODE_BUFFER_PADDING)
             .ok_or(CodecError::LimitExceeded {
                 detail: "decoded output buffer length overflow",
             })
     }
 
     fn compute_total_raw_bytes_borrowed(&self) -> Result<usize, CodecError> {
-        if let Some((w, raw)) = self.meta.borrowed_row_lens() {
+        if let Some((width, raw_lens)) = self.metadata.borrowed_row_lens() {
             let mut total = 0u32;
-            for r in 0..self.num_rows {
-                let len = read_compact_u32_at(w, raw, r);
+            for row_idx in 0..self.num_rows {
+                let len = read_compact_u32_at(width, raw_lens, row_idx);
                 total = total.checked_add(len).ok_or(CodecError::CorruptBlock {
                     detail: "compact length prefix-sum overflow",
                 })?;
             }
             return Ok(total as usize);
         }
-        let BorrowedMeta::WholeDict {
+        let BorrowedMetadata::WholeDictionary {
             anchor_lens_width,
             anchor_lens_raw,
-            n_anc,
+            anchor_count,
             mini_block_raw,
-        } = self.meta
+        } = self.metadata
         else {
             unreachable!()
         };
         let mut reader = WireReader::new(mini_block_raw);
-        let total = MiniBlockIds::sum_wire_lengths(&mut reader, self.num_rows, n_anc, |id| {
-            read_compact_u32_at(anchor_lens_width, anchor_lens_raw, id)
-        })?;
+        let total = MiniBlockIds::sum_wire_lengths(
+            &mut reader,
+            self.num_rows,
+            anchor_count,
+            |anchor_id| read_compact_u32_at(anchor_lens_width, anchor_lens_raw, anchor_id),
+        )?;
         reader.finish()?;
         Ok(total)
     }
@@ -453,14 +463,14 @@ impl<'a> FrseBlockRef<'a> {
     #[must_use]
     pub fn null_count(&self) -> usize {
         *self.null_count.get_or_init(|| {
-            let Some(val) = self.validity else {
+            let Some(validity_bytes) = self.validity else {
                 return 0;
             };
             let mut valid = 0usize;
-            for (i, &b) in val.iter().enumerate() {
-                let bits = (self.num_rows - i * 8).min(8);
+            for (byte_idx, &byte) in validity_bytes.iter().enumerate() {
+                let bits = (self.num_rows - byte_idx * 8).min(8);
                 let mask = if bits == 8 { 0xFF } else { (1u8 << bits) - 1 };
-                valid += (b & mask).count_ones() as usize;
+                valid += (byte & mask).count_ones() as usize;
             }
             self.num_rows - valid
         })
@@ -476,7 +486,7 @@ impl<'a> FrseBlockRef<'a> {
     /// Strict `O(1)` validity check directly over the borrowed validity bitmap.
     ///
     /// # Errors
-    /// Returns [`RowError::OutOfBounds`] if `row_id >= self.num_rows()`.
+    /// Returns [`RowError::OutOfBounds`] if `row_id >= self.row_count()`.
     #[inline(always)]
     pub fn is_valid(&self, row_id: usize) -> Result<bool, RowError> {
         if row_id >= self.num_rows {
@@ -488,7 +498,7 @@ impl<'a> FrseBlockRef<'a> {
     /// Strict `O(1)` null check directly over the borrowed validity bitmap.
     ///
     /// # Errors
-    /// Returns [`RowError::OutOfBounds`] if `row_id >= self.num_rows()`.
+    /// Returns [`RowError::OutOfBounds`] if `row_id >= self.row_count()`.
     #[inline(always)]
     pub fn is_null(&self, row_id: usize) -> Result<bool, RowError> {
         Ok(!self.is_valid(row_id)?)
@@ -552,14 +562,14 @@ impl<'a> FrseBlockRef<'a> {
         if !self.has_checksum {
             return Err(CodecError::MissingChecksum);
         }
-        let split = self.buf.len() - 4;
+        let split = self.bytes.len() - 4;
         let expected = u32::from_le_bytes([
-            self.buf[split],
-            self.buf[split + 1],
-            self.buf[split + 2],
-            self.buf[split + 3],
+            self.bytes[split],
+            self.bytes[split + 1],
+            self.bytes[split + 2],
+            self.bytes[split + 3],
         ]);
-        let actual = crc32c(&self.buf[..split]);
+        let actual = crc32c(&self.bytes[..split]);
         if actual != expected {
             return Err(CodecError::ChecksumMismatch { expected, actual });
         }
@@ -594,24 +604,24 @@ impl<'a> FrseBlockRef<'a> {
         if self.num_rows == 0 {
             return Ok(false);
         }
-        match &self.meta {
-            BorrowedMeta::DirectEmpty { .. } if !needle.is_empty() => return Ok(false),
-            BorrowedMeta::DirectNibble16 {
-                alpha,
+        match &self.metadata {
+            BorrowedMetadata::DirectEmpty { .. } if !needle.is_empty() => return Ok(false),
+            BorrowedMetadata::DirectNibble16 {
+                alphabet,
                 has_exceptions: false,
                 ..
-            } if !alpha.covers(needle) => return Ok(false),
-            BorrowedMeta::DirectRadix64 {
-                alpha,
+            } if !alphabet.covers(needle) => return Ok(false),
+            BorrowedMetadata::DirectRadix64 {
+                alphabet,
                 has_exceptions: false,
                 ..
-            } if !alpha.covers(needle) => return Ok(false),
-            BorrowedMeta::DirectSkeleton {
-                alpha,
+            } if !alphabet.covers(needle) => return Ok(false),
+            BorrowedMetadata::DirectSkeleton {
+                alphabet,
                 skeleton,
                 has_exceptions: false,
                 ..
-            } if !skeleton.matches_row(needle, alpha) => return Ok(false),
+            } if !skeleton.matches_row(needle, alphabet) => return Ok(false),
             _ => {}
         }
         Ok(self.as_block()?.might_contain(needle))
@@ -620,18 +630,20 @@ impl<'a> FrseBlockRef<'a> {
     /// Zero-false-negative block-level range pruning.
     pub fn might_contain_range(
         &self,
-        lo: Option<(&[u8], bool)>,
-        hi: Option<(&[u8], bool)>,
+        lower: Option<(&[u8], bool)>,
+        upper: Option<(&[u8], bool)>,
     ) -> Result<bool, CodecError> {
         if self.num_rows == 0 {
             return Ok(false);
         }
-        if let (Some((l, inc_l)), Some((h, inc_h))) = (lo, hi)
-            && (l > h || (l == h && !(inc_l && inc_h)))
+        if let (Some((low_bound, low_inclusive)), Some((high_bound, high_inclusive))) =
+            (lower, upper)
+            && (low_bound > high_bound
+                || (low_bound == high_bound && !(low_inclusive && high_inclusive)))
         {
             return Ok(false);
         }
-        Ok(self.as_block()?.might_contain_range(lo, hi))
+        Ok(self.as_block()?.might_contain_range(lower, upper))
     }
 
     /// Zero-false-negative block-level prefix pruning (`O(1)` zero-copy rejection on borrowed clean
@@ -643,20 +655,20 @@ impl<'a> FrseBlockRef<'a> {
         if prefix.is_empty() {
             return Ok(self.valid_count() > 0);
         }
-        match &self.meta {
-            BorrowedMeta::DirectEmpty { .. } => return Ok(false),
-            BorrowedMeta::DirectNibble16 {
-                alpha,
+        match &self.metadata {
+            BorrowedMetadata::DirectEmpty { .. } => return Ok(false),
+            BorrowedMetadata::DirectNibble16 {
+                alphabet,
                 has_exceptions: false,
                 ..
-            } if !alpha.covers(prefix) => return Ok(false),
-            BorrowedMeta::DirectRadix64 {
-                alpha,
+            } if !alphabet.covers(prefix) => return Ok(false),
+            BorrowedMetadata::DirectRadix64 {
+                alphabet,
                 has_exceptions: false,
                 ..
-            } if !alpha.covers(prefix) => return Ok(false),
-            BorrowedMeta::DirectSkeleton {
-                alpha,
+            } if !alphabet.covers(prefix) => return Ok(false),
+            BorrowedMetadata::DirectSkeleton {
+                alphabet,
                 skeleton,
                 has_exceptions: false,
                 ..
@@ -664,12 +676,12 @@ impl<'a> FrseBlockRef<'a> {
                 if prefix.len() > usize::from(skeleton.total_len) {
                     return Ok(false);
                 }
-                for (pos, &b) in prefix.iter().enumerate() {
+                for (pos, &byte) in prefix.iter().enumerate() {
                     if ((skeleton.const_mask >> pos) & 1) != 0 {
-                        if skeleton.template_bytes[pos] != b {
+                        if skeleton.template_bytes[pos] != byte {
                             return Ok(false);
                         }
-                    } else if alpha.inv[usize::from(b)] == 255 {
+                    } else if alphabet.inverse[usize::from(byte)] == 255 {
                         return Ok(false);
                     }
                 }
@@ -677,7 +689,10 @@ impl<'a> FrseBlockRef<'a> {
             _ => {}
         }
         let upper = next_prefix_upper_bound(prefix);
-        self.might_contain_range(Some((prefix, true)), upper.as_deref().map(|u| (u, false)))
+        self.might_contain_range(
+            Some((prefix, true)),
+            upper.as_deref().map(|bound| (bound, false)),
+        )
     }
 
     /// Zero-false-negative block-level substring pruning (`O(1)` zero-copy, never materializes).
@@ -689,28 +704,28 @@ impl<'a> FrseBlockRef<'a> {
         if needle.is_empty() {
             return self.valid_count() > 0;
         }
-        match &self.meta {
-            BorrowedMeta::DirectEmpty { .. } => false,
-            BorrowedMeta::DirectNibble16 {
-                alpha,
+        match &self.metadata {
+            BorrowedMetadata::DirectEmpty { .. } => false,
+            BorrowedMetadata::DirectNibble16 {
+                alphabet,
                 has_exceptions: false,
                 ..
-            } => alpha.covers(needle),
-            BorrowedMeta::DirectRadix64 {
-                alpha,
+            } => alphabet.covers(needle),
+            BorrowedMetadata::DirectRadix64 {
+                alphabet,
                 has_exceptions: false,
                 ..
-            } => alpha.covers(needle),
-            BorrowedMeta::DirectSkeleton {
-                alpha,
+            } => alphabet.covers(needle),
+            BorrowedMetadata::DirectSkeleton {
+                alphabet,
                 skeleton,
                 has_exceptions: false,
                 ..
             } => {
                 needle.len() <= usize::from(skeleton.total_len)
-                    && needle
-                        .iter()
-                        .all(|&b| alpha.inv[usize::from(b)] != 255 || skeleton.has_const_byte(b))
+                    && needle.iter().all(|&byte| {
+                        alphabet.inverse[usize::from(byte)] != 255 || skeleton.has_const_byte(byte)
+                    })
             }
             _ => true,
         }
@@ -721,13 +736,13 @@ impl<'a> FrseBlockRef<'a> {
     // ============================================================================================
 
     /// Exact uncompressed byte length of `row_id` (`O(1)` zero-copy directly from the borrowed wire
-    /// slice on all `Direct`, `Stride8Prefix`, and `PrefixDict` blocks).
+    /// slice on all `Direct`, `Stride8Prefix`, and `PrefixDictionary` blocks).
     pub fn byte_len(&self, row_id: usize) -> Result<usize, CodecError> {
         if row_id >= self.num_rows {
             return Err(RowError::out_of_bounds(row_id).into());
         }
-        if let Some((w, raw)) = self.meta.borrowed_row_lens() {
-            return Ok(read_compact_u32_at(w, raw, row_id) as usize);
+        if let Some((width, raw_lens)) = self.metadata.borrowed_row_lens() {
+            return Ok(read_compact_u32_at(width, raw_lens, row_id) as usize);
         }
         Ok(self.as_block()?.byte_len(row_id)?)
     }
@@ -741,7 +756,7 @@ impl<'a> FrseBlockRef<'a> {
     pub fn decode_row_exact(
         &self,
         row_id: usize,
-        dst: &mut [u8],
+        output: &mut [u8],
     ) -> Result<Option<usize>, CodecError> {
         if row_id >= self.num_rows {
             return Err(RowError::out_of_bounds(row_id).into());
@@ -749,301 +764,305 @@ impl<'a> FrseBlockRef<'a> {
         if !is_valid_bit(self.validity, row_id) {
             return Ok(None);
         }
-        match &self.meta {
-            BorrowedMeta::DirectEmpty { .. } => return Ok(Some(0)),
-            BorrowedMeta::DirectSkeleton {
-                alpha,
+        match &self.metadata {
+            BorrowedMetadata::DirectEmpty { .. } => return Ok(Some(0)),
+            BorrowedMetadata::DirectSkeleton {
+                alphabet,
                 skeleton,
-                clean_payload: Some(raw_pay),
+                clean_payload: Some(raw_payload),
                 ..
             } => {
-                let tlen = usize::from(skeleton.total_len);
-                if dst.len() < tlen {
-                    return Err(RowError::buffer_too_small(tlen).into());
+                let total_len = usize::from(skeleton.total_len);
+                if output.len() < total_len {
+                    return Err(RowError::buffer_too_small(total_len).into());
                 }
-                let skel_plen = usize::from(skeleton.var_len).div_ceil(2);
-                if skel_plen == 0 {
-                    dst[..tlen].copy_from_slice(&skeleton.template_bytes[..tlen]);
-                    return Ok(Some(tlen));
+                let skeleton_packed_len = usize::from(skeleton.var_len).div_ceil(2);
+                if skeleton_packed_len == 0 {
+                    output[..total_len].copy_from_slice(&skeleton.template_bytes[..total_len]);
+                    return Ok(Some(total_len));
                 }
-                let ps = row_id * skel_plen;
-                let pe = ps + skel_plen;
-                if pe > raw_pay.len() {
+                let packed_start = row_id * skeleton_packed_len;
+                let packed_end = packed_start + skeleton_packed_len;
+                if packed_end > raw_payload.len() {
                     return Err(CodecError::Truncated {
-                        expected: pe,
-                        actual: raw_pay.len(),
+                        expected: packed_end,
+                        actual: raw_payload.len(),
                     });
                 }
                 let mut padded = [0u8; 64];
-                padded[..skel_plen].copy_from_slice(&raw_pay[ps..pe]);
+                padded[..skeleton_packed_len]
+                    .copy_from_slice(&raw_payload[packed_start..packed_end]);
                 dispatch!(Level::new(), simd => {
-                    let regs = NibbleSimdRegs::load(simd, alpha);
-                    let skel_regs = SkeletonSimdRegs::load(simd, skeleton);
+                    let nibble_regs = NibbleSimdRegisters::load(simd, alphabet);
+                    let skeleton_regs = SkeletonSimdRegisters::load(simd, skeleton);
                     skeleton.decode_row_simd(
                         simd,
                         &padded,
-                        regs,
-                        skel_regs,
-                        alpha,
-                        &mut dst[..tlen],
+                        nibble_regs,
+                        skeleton_regs,
+                        alphabet,
+                        &mut output[..total_len],
                     );
                 });
-                return Ok(Some(tlen));
+                return Ok(Some(total_len));
             }
             _ => {}
         }
-        Ok(self.as_block()?.decode_row_exact(row_id, dst)?)
+        Ok(self.as_block()?.decode_row_exact(row_id, output)?)
     }
 
     /// Borrow the fully materialized [`FrseBlock`], lazily deserializing and caching it once
     /// across concurrent readers via [`OnceLock::get_or_init`].
     pub fn as_block(&self) -> Result<&FrseBlock, CodecError> {
         match self.owned.get_or_init(|| {
-            let opts = ReadOptions::new()
+            let options = ReadOptions::new()
                 .with_optional_seed(self.seed.as_ref())
                 .with_limits(self.limits);
-            FrseBlock::from_bytes(self.buf, &opts)
+            FrseBlock::from_bytes(self.bytes, &options)
         }) {
-            Ok(blk) => Ok(blk),
+            Ok(block) => Ok(block),
             Err(err) => Err(err.clone()),
         }
     }
 
     /// Convert (or clone) into an owned [`FrseBlock`].
     pub fn to_owned_block(&self) -> Result<FrseBlock, CodecError> {
-        if let Some(Ok(blk)) = self.owned.get() {
-            return Ok(blk.clone());
+        if let Some(Ok(block)) = self.owned.get() {
+            return Ok(block.clone());
         }
-        let opts = ReadOptions::new()
+        let options = ReadOptions::new()
             .with_optional_seed(self.seed.as_ref())
             .with_limits(self.limits);
-        FrseBlock::from_bytes(self.buf, &opts)
+        FrseBlock::from_bytes(self.bytes, &options)
     }
 
-    /// Decode the entire block sequentially into `out` and `row_offsets`.
+    /// Decode the entire block sequentially into `output` and `row_offsets`.
     pub fn decode_all(
         &self,
-        out: &mut Vec<u8>,
+        output: &mut Vec<u8>,
         row_offsets: &mut Vec<u32>,
     ) -> Result<(), CodecError> {
-        self.as_block()?.decode_all(out, row_offsets);
+        self.as_block()?.decode_all(output, row_offsets);
         Ok(())
     }
 
     /// Decode the entire block sequentially into caller-sized slices without growing or
     /// allocating output buffers.
     ///
-    /// Inspect [`Self::decoded_buffer_len`] before calling to size `out` (and `self.num_rows() + 1`
+    /// Inspect [`Self::decoded_buffer_len`] before calling to size `output` (and `self.row_count() + 1`
     /// for `row_offsets`) without materializing the block first. Returns `Ok(total_raw_bytes)`.
     ///
     /// # Errors
-    /// Returns [`CodecError::Row`] wrapping [`RowError::BufferTooSmall`] if `out` or `row_offsets`
+    /// Returns [`CodecError::Row`] wrapping [`RowError::BufferTooSmall`] if `output` or `row_offsets`
     /// is smaller than required,
     /// or any deserialization error if lazy materialization fails.
     pub fn decode_all_into(
         &self,
-        out: &mut [u8],
+        output: &mut [u8],
         row_offsets: &mut [u32],
     ) -> Result<usize, CodecError> {
-        self.as_block()?.decode_all_into(out, row_offsets)
+        self.as_block()?.decode_all_into(output, row_offsets)
     }
 
-    /// Decode a contiguous range of rows into `out` and 0-based `row_offsets`.
+    /// Decode a contiguous range of rows into `output` and 0-based `row_offsets`.
     pub fn decode_range(
         &self,
         range: Range<usize>,
-        out: &mut Vec<u8>,
+        output: &mut Vec<u8>,
         row_offsets: &mut Vec<u32>,
     ) -> Result<(), CodecError> {
-        self.as_block()?.decode_range(range, out, row_offsets)
+        self.as_block()?.decode_range(range, output, row_offsets)
     }
 
     /// Vectorized late materialization (`take`) for `indices`.
     pub fn decode_indices(
         &self,
         indices: &[u32],
-        out: &mut Vec<u8>,
+        output: &mut Vec<u8>,
         row_offsets: &mut Vec<u32>,
     ) -> Result<(), CodecError> {
-        self.as_block()?.decode_indices(indices, out, row_offsets)
+        self.as_block()?
+            .decode_indices(indices, output, row_offsets)
     }
 
-    /// Vectorized equality filter (`row == needle`) with optional `in_mask`.
+    /// Vectorized equality filter (`row == needle`) with optional `selection_mask`.
     pub fn filter_eq(
         &self,
         needle: &[u8],
-        in_mask: Option<&[u64]>,
-        out_bitmap: &mut Vec<u64>,
+        selection_mask: Option<&[u64]>,
+        output_bitmap: &mut Vec<u64>,
     ) -> Result<(), CodecError> {
-        self.as_block()?.filter_eq(needle, in_mask, out_bitmap);
+        self.as_block()?
+            .filter_eq(needle, selection_mask, output_bitmap);
         Ok(())
     }
 
-    /// Vectorized prefix filter (`row.starts_with(prefix)`) with optional `in_mask`.
+    /// Vectorized prefix filter (`row.starts_with(prefix)`) with optional `selection_mask`.
     pub fn filter_starts_with(
         &self,
         prefix_needle: &[u8],
-        in_mask: Option<&[u64]>,
-        out_bitmap: &mut Vec<u64>,
+        selection_mask: Option<&[u64]>,
+        output_bitmap: &mut Vec<u64>,
     ) -> Result<(), CodecError> {
         self.as_block()?
-            .filter_starts_with(prefix_needle, in_mask, out_bitmap);
+            .filter_starts_with(prefix_needle, selection_mask, output_bitmap);
         Ok(())
     }
 
-    /// Vectorized substring filter (`row.contains(needle)`) with optional `in_mask`.
+    /// Vectorized substring filter (`row.contains(needle)`) with optional `selection_mask`.
     pub fn filter_contains(
         &self,
         needle: &[u8],
-        in_mask: Option<&[u64]>,
-        out_bitmap: &mut Vec<u64>,
+        selection_mask: Option<&[u64]>,
+        output_bitmap: &mut Vec<u64>,
     ) -> Result<(), CodecError> {
         self.as_block()?
-            .filter_contains(needle, in_mask, out_bitmap);
+            .filter_contains(needle, selection_mask, output_bitmap);
         Ok(())
     }
 }
 
 /// Skip the serialized anchor table in `O(1)` (without allocating or decompressing) and return
-/// `(n_anc, anchor_lens_width, anchor_lens_raw)`.
+/// `(anchor_count, anchor_lens_width, anchor_lens_raw)`.
 fn borrow_anchor_table_lens<'a>(
     reader: &mut WireReader<'a>,
 ) -> Result<(usize, u8, &'a [u8]), CodecError> {
-    let n_anc = reader.read_u32_le()? as usize;
-    let (w, raw_lens) = borrow_compact_u32_slice(reader, n_anc)?;
-    let wlen = reader.read_u32_le()? as usize;
-    let _raw_wire = reader.read_bytes(wlen)?;
-    Ok((n_anc, w, raw_lens))
+    let anchor_count = reader.read_u32_le()? as usize;
+    let (width, raw_lens) = borrow_compact_u32_slice(reader, anchor_count)?;
+    let wire_len = reader.read_u32_le()? as usize;
+    let _raw_wire = reader.read_bytes(wire_len)?;
+    Ok((anchor_count, width, raw_lens))
 }
 
-/// Skip any residual metadata (`Alpha16` / `SkeletonTemplate` / `Alpha64`) before the anchor table
-/// in `Stride8Prefix` / `PrefixDict` blocks, then borrow `row_lens` in `O(1)`.
-fn parse_prefix_borrowed_meta<'a>(
+/// Skip any residual metadata (`Alphabet16` / `SkeletonTemplate` / `Alphabet64`) before the anchor table
+/// in `Stride8Prefix` / `PrefixDictionary` blocks, then borrow `row_lens` in `O(1)`.
+fn parse_prefix_borrowed_metadata<'a>(
     mut reader: WireReader<'a>,
     flags: HeaderFlags,
     num_rows: usize,
-) -> Result<BorrowedMeta<'a>, CodecError> {
+) -> Result<BorrowedMetadata<'a>, CodecError> {
     match flags.residual_mode {
         ResidualMode::Nibble16 => {
-            let _ = Alpha16::read_wire(&mut reader)?;
+            let _ = Alphabet16::read_wire(&mut reader)?;
         }
         ResidualMode::SkeletonNibble16 => {
-            let _ = Alpha16::read_wire(&mut reader)?;
+            let _ = Alphabet16::read_wire(&mut reader)?;
             let _ = SkeletonTemplate::read_wire(&mut reader)?;
         }
         ResidualMode::Radix64 => {
-            let _ = Alpha64::read_wire(&mut reader)?;
+            let _ = Alphabet64::read_wire(&mut reader)?;
         }
-        ResidualMode::Empty | ResidualMode::Sym | ResidualMode::Raw => {}
+        ResidualMode::Empty | ResidualMode::Symbol | ResidualMode::Raw => {}
     }
     let _ = borrow_anchor_table_lens(&mut reader)?;
     let (row_lens_width, row_lens_raw) = borrow_compact_u32_slice(&mut reader, num_rows)?;
-    Ok(BorrowedMeta::PrefixFramed {
+    Ok(BorrowedMetadata::PrefixFramed {
         row_lens_width,
         row_lens_raw,
     })
 }
 
-/// Borrow `WholeDict` anchor lengths and `MiniBlockIds` wire slice in `O(1)`.
-fn parse_whole_dict_borrowed_meta<'a>(
+/// Borrow `WholeDictionary` anchor lengths and `MiniBlockIds` wire slice in `O(1)`.
+fn parse_whole_dictionary_borrowed_metadata<'a>(
     mut reader: WireReader<'a>,
     num_rows: usize,
-) -> Result<BorrowedMeta<'a>, CodecError> {
-    let (n_anc, anchor_lens_width, anchor_lens_raw) = borrow_anchor_table_lens(&mut reader)?;
-    if num_rows > 0 && n_anc == 0 {
+) -> Result<BorrowedMetadata<'a>, CodecError> {
+    let (anchor_count, anchor_lens_width, anchor_lens_raw) = borrow_anchor_table_lens(&mut reader)?;
+    if num_rows > 0 && anchor_count == 0 {
         return Err(CodecError::CorruptBlock {
-            detail: "WholeDict block has rows but zero anchors",
+            detail: "WholeDictionary block has rows but zero anchors",
         });
     }
-    let rem = reader.remaining();
-    let mini_block_raw = reader.read_bytes(rem)?;
-    Ok(BorrowedMeta::WholeDict {
+    let remaining = reader.remaining();
+    let mini_block_raw = reader.read_bytes(remaining)?;
+    Ok(BorrowedMetadata::WholeDictionary {
         anchor_lens_width,
         anchor_lens_raw,
-        n_anc,
+        anchor_count,
         mini_block_raw,
     })
 }
 
 /// Parse `O(1)` borrowed metadata (`row_lens`, radix alphabets, and clean skeleton payload) for a
 /// `Direct` block.
-fn parse_direct_borrowed_meta<'a>(
+fn parse_direct_borrowed_metadata<'a>(
     mut reader: WireReader<'a>,
     flags: HeaderFlags,
     num_rows: usize,
     has_nulls: bool,
-) -> Result<BorrowedMeta<'a>, CodecError> {
+) -> Result<BorrowedMetadata<'a>, CodecError> {
     Ok(match flags.residual_mode {
         ResidualMode::Empty => {
-            let (w, raw) = borrow_compact_u32_slice(&mut reader, num_rows)?;
-            BorrowedMeta::DirectEmpty {
-                row_lens_width: w,
-                row_lens_raw: raw,
+            let (width, raw_lens) = borrow_compact_u32_slice(&mut reader, num_rows)?;
+            BorrowedMetadata::DirectEmpty {
+                row_lens_width: width,
+                row_lens_raw: raw_lens,
             }
         }
         ResidualMode::Raw => {
-            let (w, raw) = borrow_compact_u32_slice(&mut reader, num_rows)?;
-            BorrowedMeta::DirectRaw {
-                row_lens_width: w,
-                row_lens_raw: raw,
+            let (width, raw_lens) = borrow_compact_u32_slice(&mut reader, num_rows)?;
+            BorrowedMetadata::DirectRaw {
+                row_lens_width: width,
+                row_lens_raw: raw_lens,
             }
         }
-        ResidualMode::Sym => {
-            let (w, raw) = borrow_compact_u32_slice(&mut reader, num_rows)?;
-            BorrowedMeta::DirectSym {
-                row_lens_width: w,
-                row_lens_raw: raw,
+        ResidualMode::Symbol => {
+            let (width, raw_lens) = borrow_compact_u32_slice(&mut reader, num_rows)?;
+            BorrowedMetadata::DirectSym {
+                row_lens_width: width,
+                row_lens_raw: raw_lens,
             }
         }
         ResidualMode::Nibble16 => {
-            let alpha = Box::new(Alpha16::read_wire(&mut reader)?);
-            let (w, raw) = borrow_compact_u32_slice(&mut reader, num_rows)?;
-            BorrowedMeta::DirectNibble16 {
-                alpha,
+            let alphabet = Box::new(Alphabet16::read_wire(&mut reader)?);
+            let (width, raw_lens) = borrow_compact_u32_slice(&mut reader, num_rows)?;
+            BorrowedMetadata::DirectNibble16 {
+                alphabet,
                 has_exceptions: flags.has_exceptions,
-                row_lens_width: w,
-                row_lens_raw: raw,
+                row_lens_width: width,
+                row_lens_raw: raw_lens,
             }
         }
         ResidualMode::Radix64 => {
-            let alpha = Box::new(Alpha64::read_wire(&mut reader)?);
-            let (w, raw) = borrow_compact_u32_slice(&mut reader, num_rows)?;
-            BorrowedMeta::DirectRadix64 {
-                alpha,
+            let alphabet = Box::new(Alphabet64::read_wire(&mut reader)?);
+            let (width, raw_lens) = borrow_compact_u32_slice(&mut reader, num_rows)?;
+            BorrowedMetadata::DirectRadix64 {
+                alphabet,
                 has_exceptions: flags.has_exceptions,
-                row_lens_width: w,
-                row_lens_raw: raw,
+                row_lens_width: width,
+                row_lens_raw: raw_lens,
             }
         }
         ResidualMode::SkeletonNibble16 => {
-            let alpha = Box::new(Alpha16::read_wire(&mut reader)?);
+            let alphabet = Box::new(Alphabet16::read_wire(&mut reader)?);
             let skeleton = Box::new(SkeletonTemplate::read_wire(&mut reader)?);
-            let (w, raw) = borrow_compact_u32_slice(&mut reader, num_rows)?;
+            let (width, raw_lens) = borrow_compact_u32_slice(&mut reader, num_rows)?;
             let clean_payload = if !flags.has_exceptions && !has_nulls {
-                let plen = reader.read_u32_le()? as usize;
-                let skel_plen = usize::from(skeleton.var_len).div_ceil(2);
-                let expected = num_rows
-                    .checked_mul(skel_plen)
-                    .ok_or(CodecError::CorruptBlock {
-                        detail: "skeleton payload length overflow",
-                    })?;
-                if plen != expected {
+                let payload_len = reader.read_u32_le()? as usize;
+                let skeleton_packed_len = usize::from(skeleton.var_len).div_ceil(2);
+                let expected =
+                    num_rows
+                        .checked_mul(skeleton_packed_len)
+                        .ok_or(CodecError::CorruptBlock {
+                            detail: "skeleton payload length overflow",
+                        })?;
+                if payload_len != expected {
                     return Err(CodecError::CorruptBlock {
                         detail: "clean skeleton payload length mismatch",
                     });
                 }
-                let slice = reader.read_bytes(plen)?;
+                let slice = reader.read_bytes(payload_len)?;
                 reader.finish()?;
                 Some(slice)
             } else {
                 None
             };
-            BorrowedMeta::DirectSkeleton {
-                alpha,
+            BorrowedMetadata::DirectSkeleton {
+                alphabet,
                 skeleton,
                 has_exceptions: flags.has_exceptions,
-                row_lens_width: w,
-                row_lens_raw: raw,
+                row_lens_width: width,
+                row_lens_raw: raw_lens,
                 clean_payload,
             }
         }

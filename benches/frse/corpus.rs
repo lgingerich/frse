@@ -74,8 +74,8 @@ impl StringColumn {
     #[must_use]
     pub fn rows(&self) -> Vec<&[u8]> {
         let mut out = Vec::with_capacity(self.len());
-        for i in 0..self.len() {
-            out.push(&self.data[self.offsets[i]..self.offsets[i + 1]]);
+        for row_idx in 0..self.len() {
+            out.push(&self.data[self.offsets[row_idx]..self.offsets[row_idx + 1]]);
         }
         out
     }
@@ -85,19 +85,19 @@ impl StringColumn {
     pub fn slice_blocks(&self, target_block_bytes: usize) -> Vec<Vec<&[u8]>> {
         let rows = self.rows();
         let mut blocks = Vec::new();
-        let mut cur = Vec::new();
-        let mut cur_bytes = 0usize;
+        let mut current_block = Vec::new();
+        let mut current_bytes = 0usize;
         for row in rows {
-            if !cur.is_empty() && cur_bytes + row.len() > target_block_bytes {
-                blocks.push(cur);
-                cur = Vec::new();
-                cur_bytes = 0;
+            if !current_block.is_empty() && current_bytes + row.len() > target_block_bytes {
+                blocks.push(current_block);
+                current_block = Vec::new();
+                current_bytes = 0;
             }
-            cur_bytes += row.len();
-            cur.push(row);
+            current_bytes += row.len();
+            current_block.push(row);
         }
-        if !cur.is_empty() {
-            blocks.push(cur);
+        if !current_block.is_empty() {
+            blocks.push(current_block);
         }
         blocks
     }
@@ -113,12 +113,12 @@ impl Rng {
 
     #[inline]
     fn next_u64(&mut self) -> u64 {
-        let mut x = self.0;
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        self.0 = x;
-        x
+        let mut state = self.0;
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        self.0 = state;
+        state
     }
 
     #[inline]
@@ -126,12 +126,12 @@ impl Rng {
         (self.next_u64() as usize) % upper
     }
 
-    /// Zipf-like skewed index in `0..n`.
+    /// Zipf-like skewed index in `0..count`.
     #[inline]
-    fn zipf_idx(&mut self, n: usize) -> usize {
-        let u = (self.next_u64() as f64) / (u64::MAX as f64);
-        let idx = ((n as f64).powf(u * u * u) - 1.0).max(0.0) as usize;
-        idx.min(n - 1)
+    fn zipf_idx(&mut self, count: usize) -> usize {
+        let uniform = (self.next_u64() as f64) / (u64::MAX as f64);
+        let idx = ((count as f64).powf(uniform * uniform * uniform) - 1.0).max(0.0) as usize;
+        idx.min(count - 1)
     }
 }
 
@@ -185,24 +185,24 @@ fn gen_low_card_enums(target_bytes: usize, data: &mut Vec<u8>, offsets: &mut Vec
         "FLAGGED_FRAUD",
     ];
     let mut vocab = Vec::with_capacity(384);
-    for r in regions {
-        for t in tiers {
-            for s in statuses {
-                vocab.push(format!("region={r}|tier={t}|status={s}").into_bytes());
+    for region in regions {
+        for tier in tiers {
+            for status in statuses {
+                vocab.push(format!("region={region}|tier={tier}|status={status}").into_bytes());
             }
         }
     }
 
     while data.len() < target_bytes {
-        let idx = rng.zipf_idx(vocab.len());
+        let vocab_idx = rng.zipf_idx(vocab.len());
         // Realistic RLE clustering: ~50% chance of a run of length 2..14
-        let run = if rng.gen_range(10) < 5 {
+        let run_len = if rng.gen_range(10) < 5 {
             2 + rng.gen_range(13)
         } else {
             1
         };
-        for _ in 0..run {
-            push_row(&vocab[idx], data, offsets);
+        for _ in 0..run_len {
+            push_row(&vocab[vocab_idx], data, offsets);
             if data.len() >= target_bytes {
                 break;
             }
@@ -229,7 +229,7 @@ fn build_urls(rng: &mut Rng, target_bytes: usize) -> Vec<Vec<u8>> {
         "category=apparel/brand=north/sku_",
         "service=billing/env=prod/trace_",
     ];
-    let exts = [
+    let extensions = [
         ".parquet",
         ".json?v=2&fmt=compact",
         ".html#section-4",
@@ -237,15 +237,15 @@ fn build_urls(rng: &mut Rng, target_bytes: usize) -> Vec<Vec<u8>> {
     ];
 
     let mut rows = Vec::new();
-    let mut total = 0usize;
+    let mut total_bytes = 0usize;
     let mut seq = 0u64;
-    while total < target_bytes {
-        let h = hosts[rng.gen_range(hosts.len())];
-        let s = subpaths[rng.gen_range(subpaths.len())];
-        let e = exts[rng.gen_range(exts.len())];
-        let tok = rng.next_u64() & 0xFFFF_FFFF;
-        let row = format!("{h}{s}{seq:08}_{tok:08x}{e}").into_bytes();
-        total += row.len();
+    while total_bytes < target_bytes {
+        let host = hosts[rng.gen_range(hosts.len())];
+        let subpath = subpaths[rng.gen_range(subpaths.len())];
+        let extension = extensions[rng.gen_range(extensions.len())];
+        let token = rng.next_u64() & 0xFFFF_FFFF;
+        let row = format!("{host}{subpath}{seq:08}_{token:08x}{extension}").into_bytes();
+        total_bytes += row.len();
         rows.push(row);
         seq += 1;
     }
@@ -256,16 +256,16 @@ fn gen_sorted_urls(target_bytes: usize, data: &mut Vec<u8>, offsets: &mut Vec<us
     let mut rng = Rng::new(2002);
     let mut rows = build_urls(&mut rng, target_bytes);
     rows.sort();
-    for r in rows {
-        push_row(&r, data, offsets);
+    for row in rows {
+        push_row(&row, data, offsets);
     }
 }
 
 fn gen_unsorted_urls(target_bytes: usize, data: &mut Vec<u8>, offsets: &mut Vec<usize>) {
     let mut rng = Rng::new(3003);
     let rows = build_urls(&mut rng, target_bytes);
-    for r in rows {
-        push_row(&r, data, offsets);
+    for row in rows {
+        push_row(&row, data, offsets);
     }
 }
 
@@ -287,7 +287,7 @@ fn gen_json_logs(target_bytes: usize, data: &mut Vec<u8>, offsets: &mut Vec<usiz
         "/internal/v1/healthcheck",
         "/api/v2/webhooks/stripe",
     ];
-    let msgs = [
+    let messages = [
         "request completed cleanly",
         "cache miss falling back to replica",
         "upstream latency exceeded soft threshold",
@@ -297,24 +297,24 @@ fn gen_json_logs(target_bytes: usize, data: &mut Vec<u8>, offsets: &mut Vec<usiz
 
     let mut seq = 0u64;
     while data.len() < target_bytes {
-        let lvl = levels[rng.zipf_idx(levels.len())];
-        let svc = services[rng.gen_range(services.len())];
+        let level = levels[rng.zipf_idx(levels.len())];
+        let service = services[rng.gen_range(services.len())];
         let path = paths[rng.gen_range(paths.len())];
-        let msg = msgs[rng.gen_range(msgs.len())];
-        let ms = 1 + rng.gen_range(850);
-        let status = if lvl == "ERROR" {
+        let message = messages[rng.gen_range(messages.len())];
+        let latency_ms = 1 + rng.gen_range(850);
+        let status = if level == "ERROR" {
             503
-        } else if lvl == "WARN" {
+        } else if level == "WARN" {
             429
         } else {
             200
         };
         let req_id = rng.next_u64();
-        let sec = seq % 60;
-        let min = (seq / 60) % 60;
-        let hr = (seq / 3600) % 24;
+        let second = seq % 60;
+        let minute = (seq / 60) % 60;
+        let hour = (seq / 3600) % 24;
         let line = format!(
-            "{{\"ts\":\"2026-04-12T{hr:02}:{min:02}:{sec:02}.{:03}Z\",\"lvl\":\"{lvl}\",\"svc\":\"{svc}\",\"path\":\"{path}\",\"status\":{status},\"ms\":{ms},\"req\":\"{req_id:016x}\",\"msg\":\"{msg}\"}}",
+            "{{\"ts\":\"2026-04-12T{hour:02}:{minute:02}:{second:02}.{:03}Z\",\"lvl\":\"{level}\",\"svc\":\"{service}\",\"path\":\"{path}\",\"status\":{status},\"ms\":{latency_ms},\"req\":\"{req_id:016x}\",\"msg\":\"{message}\"}}",
             seq % 1000
         );
         push_row(line.as_bytes(), data, offsets);
@@ -365,39 +365,39 @@ fn gen_natural_text(target_bytes: usize, data: &mut Vec<u8>, offsets: &mut Vec<u
         " even when keys arrive completely unsorted.",
     ];
 
-    let mut id = 0u64;
+    let mut row_num = 0u64;
     while data.len() < target_bytes {
-        let s = subjects[rng.gen_range(subjects.len())];
-        let v = verbs[rng.gen_range(verbs.len())];
-        let o = objects[rng.gen_range(objects.len())];
-        let t = tails[rng.gen_range(tails.len())];
+        let subject = subjects[rng.gen_range(subjects.len())];
+        let verb = verbs[rng.gen_range(verbs.len())];
+        let object = objects[rng.gen_range(objects.len())];
+        let tail = tails[rng.gen_range(tails.len())];
         let row = if rng.gen_range(4) == 0 {
-            format!("#{id}: {s} {v} {o}{t}")
+            format!("#{row_num}: {subject} {verb} {object}{tail}")
         } else {
-            format!("{s} {v} {o}{t} (rev {})", id % 997)
+            format!("{subject} {verb} {object}{tail} (rev {})", row_num % 997)
         };
         push_row(row.as_bytes(), data, offsets);
-        id += 1;
+        row_num += 1;
     }
 }
 
 fn gen_uuids_hashes(target_bytes: usize, data: &mut Vec<u8>, offsets: &mut Vec<usize>) {
     let mut rng = Rng::new(6006);
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    const B62: &[u8; 62] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    const BASE62: &[u8; 62] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 
     let mut row = Vec::with_capacity(64);
-    let mut i = 0usize;
+    let mut row_idx = 0usize;
     while data.len() < target_bytes {
         row.clear();
-        match i % 3 {
+        match row_idx % 3 {
             0 => {
                 // Canonical UUIDv4: 8-4-4-4-12 lowercase hex (36 bytes)
-                let a = rng.next_u64();
-                let b = rng.next_u64();
-                let bytes = [a.to_le_bytes(), b.to_le_bytes()].concat();
-                for (idx, &byte) in bytes.iter().enumerate() {
-                    if matches!(idx, 4 | 6 | 8 | 10) {
+                let low_half = rng.next_u64();
+                let high_half = rng.next_u64();
+                let bytes = [low_half.to_le_bytes(), high_half.to_le_bytes()].concat();
+                for (byte_idx, &byte) in bytes.iter().enumerate() {
+                    if matches!(byte_idx, 4 | 6 | 8 | 10) {
                         row.push(b'-');
                     }
                     row.push(HEX[(byte >> 4) as usize]);
@@ -407,22 +407,22 @@ fn gen_uuids_hashes(target_bytes: usize, data: &mut Vec<u8>, offsets: &mut Vec<u
             1 => {
                 // SHA-256 hex digest (64 bytes)
                 for _ in 0..4 {
-                    let mut v = rng.next_u64();
+                    let mut word = rng.next_u64();
                     for _ in 0..16 {
-                        row.push(HEX[(v & 0xF) as usize]);
-                        v >>= 4;
+                        row.push(HEX[(word & 0xF) as usize]);
+                        word >>= 4;
                     }
                 }
             }
             _ => {
                 // Base62 high-entropy ID (24 bytes)
                 for _ in 0..24 {
-                    row.push(B62[rng.gen_range(62)]);
+                    row.push(BASE62[rng.gen_range(62)]);
                 }
             }
         }
         push_row(&row, data, offsets);
-        i += 1;
+        row_idx += 1;
     }
 }
 
@@ -446,26 +446,26 @@ fn gen_utf8_multibyte(target_bytes: usize, data: &mut Vec<u8>, offsets: &mut Vec
     ];
     let emojis = ["🚀🔥⚡", "📊📈💾", "🌍🛰️🧭", "✅🎯🔍", "🦀⚙️🏎️"];
 
-    let mut id = 0u64;
+    let mut row_num = 0u64;
     while data.len() < target_bytes {
-        let row = match id % 4 {
+        let row = match row_num % 4 {
             0 => format!(
                 "{} — {} [{}]",
                 cjk[rng.gen_range(cjk.len())],
                 emojis[rng.gen_range(emojis.len())],
-                id % 10_000
+                row_num % 10_000
             ),
             1 => format!(
                 "{} {} ({})",
                 arabic[rng.gen_range(arabic.len())],
                 emojis[rng.gen_range(emojis.len())],
-                id % 10_000
+                row_num % 10_000
             ),
             2 => format!(
                 "{} — {} #{}",
                 cyrillic[rng.gen_range(cyrillic.len())],
                 cjk[rng.gen_range(cjk.len())],
-                id % 10_000
+                row_num % 10_000
             ),
             _ => format!(
                 "{} | {} | {}",
@@ -475,7 +475,7 @@ fn gen_utf8_multibyte(target_bytes: usize, data: &mut Vec<u8>, offsets: &mut Vec
             ),
         };
         push_row(row.as_bytes(), data, offsets);
-        id += 1;
+        row_num += 1;
     }
 }
 
@@ -492,10 +492,10 @@ fn gen_heterogeneous_mix(target_bytes: usize, data: &mut Vec<u8>, offsets: &mut 
         b"ACTIVE",
     ];
     let mut blob = Vec::with_capacity(4096);
-    let mut i = 0usize;
+    let mut row_idx = 0usize;
 
     while data.len() < target_bytes {
-        match i % 20 {
+        match row_idx % 20 {
             0 | 1 => {
                 // Empty string (null/empty sentinel)
                 push_row(&[], data, offsets);
@@ -506,12 +506,12 @@ fn gen_heterogeneous_mix(target_bytes: usize, data: &mut Vec<u8>, offsets: &mut 
             }
             8..=13 => {
                 // Medium JSON/text payload
-                let s = format!(
+                let json_row = format!(
                     "{{\"item\":{},\"tag\":\"warehouse-item-{}\",\"ok\":true}}",
-                    i,
-                    i % 37
+                    row_idx,
+                    row_idx % 37
                 );
-                push_row(s.as_bytes(), data, offsets);
+                push_row(json_row.as_bytes(), data, offsets);
             }
             14..=17 => {
                 // Random binary payload (64..256 bytes, includes 0x00 and 0xFF)
@@ -529,12 +529,12 @@ fn gen_heterogeneous_mix(target_bytes: usize, data: &mut Vec<u8>, offsets: &mut 
             18 => {
                 // Large 2KB-4KB semi-structured text blob
                 blob.clear();
-                let reps = 30 + rng.gen_range(30);
-                for k in 0..reps {
+                let repetitions = 30 + rng.gen_range(30);
+                for record_idx in 0..repetitions {
                     blob.extend_from_slice(
                         format!(
-                            "record[{k}]=value_{:04x};status=ACTIVE;region=us-east-1;\n",
-                            (i + k) & 0xFFFF
+                            "record[{record_idx}]=value_{:04x};status=ACTIVE;region=us-east-1;\n",
+                            (row_idx + record_idx) & 0xFFFF
                         )
                         .as_bytes(),
                     );
@@ -543,10 +543,10 @@ fn gen_heterogeneous_mix(target_bytes: usize, data: &mut Vec<u8>, offsets: &mut 
             }
             _ => {
                 // High-entropy hex token
-                let h = format!("{:016x}{:016x}", rng.next_u64(), rng.next_u64());
-                push_row(h.as_bytes(), data, offsets);
+                let hex_token = format!("{:016x}{:016x}", rng.next_u64(), rng.next_u64());
+                push_row(hex_token.as_bytes(), data, offsets);
             }
         }
-        i += 1;
+        row_idx += 1;
     }
 }

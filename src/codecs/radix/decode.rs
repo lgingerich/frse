@@ -2,92 +2,92 @@
 
 use fearless_simd::{Simd, prelude::*, u8x16, u8x32, u32x4};
 
-use super::{Alpha16, Alpha64, SkeletonTemplate};
+use super::{Alphabet16, Alphabet64, SkeletonTemplate};
 
 /// Preloaded `fearless_simd` LUT registers for hot `Nibble16` / `SkeletonNibble16` loops.
 #[derive(Clone, Copy)]
-pub(crate) struct NibbleSimdRegs<S: Simd> {
+pub(crate) struct NibbleSimdRegisters<S: Simd> {
     pub(crate) lut: u8x16<S>,
-    pub(crate) mask_lo: u8x16<S>,
+    pub(crate) low_nibble_mask: u8x16<S>,
 }
 
-impl<S: Simd> NibbleSimdRegs<S> {
+impl<S: Simd> NibbleSimdRegisters<S> {
     #[inline(always)]
-    pub(crate) fn load(simd: S, alpha: &Alpha16) -> Self {
+    pub(crate) fn load(simd: S, alphabet: &Alphabet16) -> Self {
         Self {
-            lut: u8x16::from_slice(simd, &alpha.alpha),
-            mask_lo: u8x16::splat(simd, 0x0F),
+            lut: u8x16::from_slice(simd, &alphabet.table),
+            low_nibble_mask: u8x16::splat(simd, 0x0F),
         }
     }
 }
 
 /// Preloaded `fearless_simd` LUT registers for hot `Radix64` loops.
 #[derive(Clone, Copy)]
-pub(crate) struct Radix64SimdRegs<S: Simd> {
-    pub(crate) lo: u8x32<S>,
-    pub(crate) hi: u8x32<S>,
+pub(crate) struct Radix64SimdRegisters<S: Simd> {
+    pub(crate) low_half: u8x32<S>,
+    pub(crate) high_half: u8x32<S>,
 }
 
-impl<S: Simd> Radix64SimdRegs<S> {
+impl<S: Simd> Radix64SimdRegisters<S> {
     #[inline(always)]
-    pub(crate) fn load(simd: S, alpha: &Alpha64) -> Self {
+    pub(crate) fn load(simd: S, alphabet: &Alphabet64) -> Self {
         Self {
-            lo: u8x32::from_slice(simd, &alpha.alpha[0..32]),
-            hi: u8x32::from_slice(simd, &alpha.alpha[32..64]),
+            low_half: u8x32::from_slice(simd, &alphabet.table[0..32]),
+            high_half: u8x32::from_slice(simd, &alphabet.table[32..64]),
         }
     }
 }
 
 /// Preloaded `SkeletonNibble16` scatter registers for `<= 48B` templates with `<= 32` variable bytes.
 #[derive(Clone, Copy)]
-pub(crate) struct SkeletonSimdRegs<S: Simd> {
-    pub(crate) fast: bool,
-    pub(crate) chunks: usize,
-    pub(crate) idx: [u8x16<S>; 3],
-    pub(crate) cval: [u8x16<S>; 3],
+pub(crate) struct SkeletonSimdRegisters<S: Simd> {
+    pub(crate) use_fast_path: bool,
+    pub(crate) chunk_count: usize,
+    pub(crate) source_indices: [u8x16<S>; 3],
+    pub(crate) const_values: [u8x16<S>; 3],
 }
 
-impl<S: Simd> SkeletonSimdRegs<S> {
+impl<S: Simd> SkeletonSimdRegisters<S> {
     #[inline(always)]
-    pub(crate) fn load(simd: S, skel: &SkeletonTemplate) -> Self {
+    pub(crate) fn load(simd: S, skeleton: &SkeletonTemplate) -> Self {
         Self {
-            fast: skel.var_len <= 32 && skel.total_len <= 48,
-            chunks: usize::from(skel.total_len).div_ceil(16),
-            idx: [
-                u8x16::from_slice(simd, &skel.out_src_idx[0]),
-                u8x16::from_slice(simd, &skel.out_src_idx[1]),
-                u8x16::from_slice(simd, &skel.out_src_idx[2]),
+            use_fast_path: skeleton.var_len <= 32 && skeleton.total_len <= 48,
+            chunk_count: usize::from(skeleton.total_len).div_ceil(16),
+            source_indices: [
+                u8x16::from_slice(simd, &skeleton.output_source_indices[0]),
+                u8x16::from_slice(simd, &skeleton.output_source_indices[1]),
+                u8x16::from_slice(simd, &skeleton.output_source_indices[2]),
             ],
-            cval: [
-                u8x16::from_slice(simd, &skel.out_const_vals[0]),
-                u8x16::from_slice(simd, &skel.out_const_vals[1]),
-                u8x16::from_slice(simd, &skel.out_const_vals[2]),
+            const_values: [
+                u8x16::from_slice(simd, &skeleton.output_const_values[0]),
+                u8x16::from_slice(simd, &skeleton.output_const_values[1]),
+                u8x16::from_slice(simd, &skeleton.output_const_values[2]),
             ],
         }
     }
 }
 
 impl SkeletonTemplate {
-    /// Unified pure `fearless_simd` row decoder taking padded `comp_padded` (`&payload[ps..]`).
+    /// Unified pure `fearless_simd` row decoder taking padded `compressed_padded` (`&payload[start..]`).
     ///
-    /// Dispatches to the preloaded-register fast scatter path when `skel_regs.fast` (`var_len <= 32`
-    /// and `total_len <= 48`, e.g. UUIDs and ISO timestamps) and falls back to the general 64B SIMD
-    /// scatter path otherwise — always passing the padded payload slice so `var_len <= 30` never
-    /// drops to the scalar nibble loop.
+    /// Dispatches to the preloaded-register fast scatter path when `skeleton_regs.use_fast_path`
+    /// (`var_len <= 32` and `total_len <= 48`, e.g. UUIDs and ISO timestamps) and falls back to
+    /// the general 64B SIMD scatter path otherwise — always passing the padded payload slice so
+    /// `var_len <= 30` never drops to the scalar nibble loop.
     #[inline(always)]
     pub(crate) fn decode_row_simd<S: Simd>(
         &self,
         simd: S,
-        comp_padded: &[u8],
-        regs: NibbleSimdRegs<S>,
-        skel_regs: SkeletonSimdRegs<S>,
-        alpha: &Alpha16,
+        compressed_padded: &[u8],
+        nibble_regs: NibbleSimdRegisters<S>,
+        skeleton_regs: SkeletonSimdRegisters<S>,
+        alphabet: &Alphabet16,
         dst: &mut [u8],
     ) {
-        if skel_regs.fast && comp_padded.len() >= 16 {
-            self.decode_fast_simd(simd, comp_padded, regs, skel_regs, dst);
+        if skeleton_regs.use_fast_path && compressed_padded.len() >= 16 {
+            self.decode_fast_simd(simd, compressed_padded, nibble_regs, skeleton_regs, dst);
         } else {
-            self.decode_simd(simd, comp_padded, regs, alpha, dst);
+            self.decode_simd(simd, compressed_padded, nibble_regs, alphabet, dst);
         }
     }
 
@@ -96,23 +96,26 @@ impl SkeletonTemplate {
     fn decode_fast_simd<S: Simd>(
         &self,
         simd: S,
-        comp: &[u8],
-        regs: NibbleSimdRegs<S>,
-        skel_regs: SkeletonSimdRegs<S>,
+        compressed: &[u8],
+        nibble_regs: NibbleSimdRegisters<S>,
+        skeleton_regs: SkeletonSimdRegisters<S>,
         dst: &mut [u8],
     ) {
-        let p = u8x16::from_slice(simd, &comp[0..16]);
-        let lo = regs.lut.swizzle_dyn(p & regs.mask_lo);
-        let hi = regs.lut.swizzle_dyn(p >> 4);
-        let v0 = lo.zip_low(hi);
-        let v1 = lo.zip_high(hi);
-        let req = skel_regs.chunks * 16;
-        if dst.len() >= req {
-            scatter_32var_chunks(v0, v1, skel_regs, dst);
+        let packed = u8x16::from_slice(simd, &compressed[0..16]);
+        let low_decoded = nibble_regs
+            .lut
+            .swizzle_dyn(packed & nibble_regs.low_nibble_mask);
+        let high_decoded = nibble_regs.lut.swizzle_dyn(packed >> 4);
+        let var_chunk0 = low_decoded.zip_low(high_decoded);
+        let var_chunk1 = low_decoded.zip_high(high_decoded);
+        let required_len = skeleton_regs.chunk_count * 16;
+        if dst.len() >= required_len {
+            scatter_32var_chunks(var_chunk0, var_chunk1, skeleton_regs, dst);
         } else {
-            let mut tmp = [0u8; 64];
-            scatter_32var_chunks(v0, v1, skel_regs, &mut tmp);
-            dst[..usize::from(self.total_len)].copy_from_slice(&tmp[..usize::from(self.total_len)]);
+            let mut scratch = [0u8; 64];
+            scatter_32var_chunks(var_chunk0, var_chunk1, skeleton_regs, &mut scratch);
+            let total_len = usize::from(self.total_len);
+            dst[..total_len].copy_from_slice(&scratch[..total_len]);
         }
     }
 
@@ -121,120 +124,167 @@ impl SkeletonTemplate {
     fn decode_simd<S: Simd>(
         &self,
         simd: S,
-        comp_padded: &[u8],
-        regs: NibbleSimdRegs<S>,
-        alpha: &Alpha16,
+        compressed_padded: &[u8],
+        nibble_regs: NibbleSimdRegisters<S>,
+        alphabet: &Alphabet16,
         dst: &mut [u8],
     ) {
-        let vl = usize::from(self.var_len);
-        let tlen = usize::from(self.total_len);
-        let n_chunks = tlen.div_ceil(16);
-        let req = n_chunks * 16;
+        let var_len = usize::from(self.var_len);
+        let total_len = usize::from(self.total_len);
+        let chunk_count = total_len.div_ceil(16);
+        let required_len = chunk_count * 16;
 
         let mut var_buf = [0u8; 64];
-        decode_nibble16_simd(simd, comp_padded, vl, regs, alpha, &mut var_buf);
-        let v_lo = u8x32::from_slice(simd, &var_buf[0..32]);
-        let v_hi = u8x32::from_slice(simd, &var_buf[32..64]);
+        decode_nibble16_simd(
+            simd,
+            compressed_padded,
+            var_len,
+            nibble_regs,
+            alphabet,
+            &mut var_buf,
+        );
+        let var_low = u8x32::from_slice(simd, &var_buf[0..32]);
+        let var_high = u8x32::from_slice(simd, &var_buf[32..64]);
 
         let scatter = |out: &mut [u8]| {
-            for c in 0..n_chunks {
-                let idx = u8x16::from_slice(simd, &self.out_src_idx[c]);
-                let (scattered, _) = v_lo
-                    .concat_swizzle_dyn_precise(v_hi, idx.combine(idx))
+            for chunk_idx in 0..chunk_count {
+                let source_idx = u8x16::from_slice(simd, &self.output_source_indices[chunk_idx]);
+                let (scattered, _) = var_low
+                    .concat_swizzle_dyn_precise(var_high, source_idx.combine(source_idx))
                     .split();
-                let cvals = u8x16::from_slice(simd, &self.out_const_vals[c]);
-                (scattered | cvals).store_slice(&mut out[c * 16..c * 16 + 16]);
+                let const_vals = u8x16::from_slice(simd, &self.output_const_values[chunk_idx]);
+                (scattered | const_vals).store_slice(&mut out[chunk_idx * 16..chunk_idx * 16 + 16]);
             }
         };
-        if dst.len() >= req {
+        if dst.len() >= required_len {
             scatter(dst);
         } else {
-            let mut tmp = [0u8; 64];
-            scatter(&mut tmp);
-            dst[..tlen].copy_from_slice(&tmp[..tlen]);
+            let mut scratch = [0u8; 64];
+            scatter(&mut scratch);
+            dst[..total_len].copy_from_slice(&scratch[..total_len]);
         }
     }
 }
 
 #[inline(always)]
 fn scatter_32var_chunks<S: Simd>(
-    v0: u8x16<S>,
-    v1: u8x16<S>,
-    skel_regs: SkeletonSimdRegs<S>,
+    var_chunk0: u8x16<S>,
+    var_chunk1: u8x16<S>,
+    skeleton_regs: SkeletonSimdRegisters<S>,
     out: &mut [u8],
 ) {
-    (v0.concat_swizzle_dyn_precise(v1, skel_regs.idx[0]) | skel_regs.cval[0])
+    (var_chunk0.concat_swizzle_dyn_precise(var_chunk1, skeleton_regs.source_indices[0])
+        | skeleton_regs.const_values[0])
         .store_slice(&mut out[0..16]);
-    if skel_regs.chunks >= 2 {
-        (v0.concat_swizzle_dyn_precise(v1, skel_regs.idx[1]) | skel_regs.cval[1])
+    if skeleton_regs.chunk_count >= 2 {
+        (var_chunk0.concat_swizzle_dyn_precise(var_chunk1, skeleton_regs.source_indices[1])
+            | skeleton_regs.const_values[1])
             .store_slice(&mut out[16..32]);
-        if skel_regs.chunks >= 3 {
-            (v0.concat_swizzle_dyn_precise(v1, skel_regs.idx[2]) | skel_regs.cval[2])
+        if skeleton_regs.chunk_count >= 3 {
+            (var_chunk0.concat_swizzle_dyn_precise(var_chunk1, skeleton_regs.source_indices[2])
+                | skeleton_regs.const_values[2])
                 .store_slice(&mut out[32..48]);
         }
     }
 }
 
 /// Pure `fearless_simd` `Nibble16` row decode (`vqtbl1q_u8` + `zip`).
-/// Caller may pass padded `comp` (`&payload[ps..]`) and padded `dst` (`>= rlen + 32`).
+/// Caller may pass padded `compressed` (`&payload[start..]`) and padded `dst` (`>= decoded_len + 32`).
 #[inline(always)]
 pub(crate) fn decode_nibble16_simd<S: Simd>(
     simd: S,
-    comp: &[u8],
-    rlen: usize,
-    regs: NibbleSimdRegs<S>,
-    alpha: &Alpha16,
+    compressed: &[u8],
+    decoded_len: usize,
+    registers: NibbleSimdRegisters<S>,
+    alphabet: &Alphabet16,
     dst: &mut [u8],
 ) {
-    if rlen <= 16 && comp.len() >= 16 && dst.len() >= 16 {
-        let p = u8x16::from_slice(simd, &comp[0..16]);
-        let lo = regs.lut.swizzle_dyn(p & regs.mask_lo);
-        let hi = regs.lut.swizzle_dyn(p >> 4);
-        lo.zip_low(hi).store_slice(&mut dst[0..16]);
+    if decoded_len <= 16 && compressed.len() >= 16 && dst.len() >= 16 {
+        let packed = u8x16::from_slice(simd, &compressed[0..16]);
+        let low_decoded = registers
+            .lut
+            .swizzle_dyn(packed & registers.low_nibble_mask);
+        let high_decoded = registers.lut.swizzle_dyn(packed >> 4);
+        low_decoded
+            .zip_low(high_decoded)
+            .store_slice(&mut dst[0..16]);
         return;
     }
-    if rlen <= 32 && comp.len() >= 16 && dst.len() >= 32 {
-        let p = u8x16::from_slice(simd, &comp[0..16]);
-        let lo = regs.lut.swizzle_dyn(p & regs.mask_lo);
-        let hi = regs.lut.swizzle_dyn(p >> 4);
-        lo.zip_low(hi).store_slice(&mut dst[0..16]);
-        lo.zip_high(hi).store_slice(&mut dst[16..32]);
+    if decoded_len <= 32 && compressed.len() >= 16 && dst.len() >= 32 {
+        let packed = u8x16::from_slice(simd, &compressed[0..16]);
+        let low_decoded = registers
+            .lut
+            .swizzle_dyn(packed & registers.low_nibble_mask);
+        let high_decoded = registers.lut.swizzle_dyn(packed >> 4);
+        low_decoded
+            .zip_low(high_decoded)
+            .store_slice(&mut dst[0..16]);
+        low_decoded
+            .zip_high(high_decoded)
+            .store_slice(&mut dst[16..32]);
         return;
     }
-    let mut bi = 0usize;
-    let mut oi = 0usize;
-    while oi + 32 <= rlen && bi + 16 <= comp.len() && oi + 32 <= dst.len() {
-        let p = u8x16::from_slice(simd, &comp[bi..bi + 16]);
-        let lo = regs.lut.swizzle_dyn(p & regs.mask_lo);
-        let hi = regs.lut.swizzle_dyn(p >> 4);
-        lo.zip_low(hi).store_slice(&mut dst[oi..oi + 16]);
-        lo.zip_high(hi).store_slice(&mut dst[oi + 16..oi + 32]);
-        bi += 16;
-        oi += 32;
+    let mut in_pos = 0usize;
+    let mut out_pos = 0usize;
+    while out_pos + 32 <= decoded_len
+        && in_pos + 16 <= compressed.len()
+        && out_pos + 32 <= dst.len()
+    {
+        let packed = u8x16::from_slice(simd, &compressed[in_pos..in_pos + 16]);
+        let low_decoded = registers
+            .lut
+            .swizzle_dyn(packed & registers.low_nibble_mask);
+        let high_decoded = registers.lut.swizzle_dyn(packed >> 4);
+        low_decoded
+            .zip_low(high_decoded)
+            .store_slice(&mut dst[out_pos..out_pos + 16]);
+        low_decoded
+            .zip_high(high_decoded)
+            .store_slice(&mut dst[out_pos + 16..out_pos + 32]);
+        in_pos += 16;
+        out_pos += 32;
     }
-    if oi < rlen && rlen - oi <= 16 && bi + 16 <= comp.len() && oi + 16 <= dst.len() {
-        let p = u8x16::from_slice(simd, &comp[bi..bi + 16]);
-        let lo = regs.lut.swizzle_dyn(p & regs.mask_lo);
-        let hi = regs.lut.swizzle_dyn(p >> 4);
-        lo.zip_low(hi).store_slice(&mut dst[oi..oi + 16]);
+    if out_pos < decoded_len
+        && decoded_len - out_pos <= 16
+        && in_pos + 16 <= compressed.len()
+        && out_pos + 16 <= dst.len()
+    {
+        let packed = u8x16::from_slice(simd, &compressed[in_pos..in_pos + 16]);
+        let low_decoded = registers
+            .lut
+            .swizzle_dyn(packed & registers.low_nibble_mask);
+        let high_decoded = registers.lut.swizzle_dyn(packed >> 4);
+        low_decoded
+            .zip_low(high_decoded)
+            .store_slice(&mut dst[out_pos..out_pos + 16]);
         return;
     }
-    if oi < rlen && rlen - oi <= 32 && bi + 16 <= comp.len() && oi + 32 <= dst.len() {
-        let p = u8x16::from_slice(simd, &comp[bi..bi + 16]);
-        let lo = regs.lut.swizzle_dyn(p & regs.mask_lo);
-        let hi = regs.lut.swizzle_dyn(p >> 4);
-        lo.zip_low(hi).store_slice(&mut dst[oi..oi + 16]);
-        lo.zip_high(hi).store_slice(&mut dst[oi + 16..oi + 32]);
+    if out_pos < decoded_len
+        && decoded_len - out_pos <= 32
+        && in_pos + 16 <= compressed.len()
+        && out_pos + 32 <= dst.len()
+    {
+        let packed = u8x16::from_slice(simd, &compressed[in_pos..in_pos + 16]);
+        let low_decoded = registers
+            .lut
+            .swizzle_dyn(packed & registers.low_nibble_mask);
+        let high_decoded = registers.lut.swizzle_dyn(packed >> 4);
+        low_decoded
+            .zip_low(high_decoded)
+            .store_slice(&mut dst[out_pos..out_pos + 16]);
+        low_decoded
+            .zip_high(high_decoded)
+            .store_slice(&mut dst[out_pos + 16..out_pos + 32]);
         return;
     }
-    while oi < rlen {
-        let byte = comp[bi];
-        bi += 1;
-        dst[oi] = alpha.alpha[usize::from(byte & 0x0F)];
-        oi += 1;
-        if oi < rlen {
-            dst[oi] = alpha.alpha[usize::from(byte >> 4)];
-            oi += 1;
+    while out_pos < decoded_len {
+        let byte = compressed[in_pos];
+        in_pos += 1;
+        dst[out_pos] = alphabet.table[usize::from(byte & 0x0F)];
+        out_pos += 1;
+        if out_pos < decoded_len {
+            dst[out_pos] = alphabet.table[usize::from(byte >> 4)];
+            out_pos += 1;
         }
     }
 }
@@ -243,60 +293,82 @@ pub(crate) fn decode_nibble16_simd<S: Simd>(
 #[inline(always)]
 pub(crate) fn decode_radix64_simd<S: Simd>(
     simd: S,
-    comp_padded: &[u8],
-    comp_len: usize,
-    rlen: usize,
-    regs: Radix64SimdRegs<S>,
-    alpha: &Alpha64,
+    compressed_padded: &[u8],
+    compressed_len: usize,
+    decoded_len: usize,
+    registers: Radix64SimdRegisters<S>,
+    alphabet: &Alphabet64,
     dst: &mut [u8],
 ) {
-    let shuf = u8x16::from_slice(
+    let shuffle = u8x16::from_slice(
         simd,
         &[0, 1, 2, 16, 3, 4, 5, 16, 6, 7, 8, 16, 9, 10, 11, 16],
     );
-    let m0 = u32x4::splat(simd, 0x0000_003F);
-    let m1 = u32x4::splat(simd, 0x0000_3F00);
-    let m2 = u32x4::splat(simd, 0x003F_0000);
-    let m3 = u32x4::splat(simd, 0x3F00_0000);
+    let mask_digit0 = u32x4::splat(simd, 0x0000_003F);
+    let mask_digit1 = u32x4::splat(simd, 0x0000_3F00);
+    let mask_digit2 = u32x4::splat(simd, 0x003F_0000);
+    let mask_digit3 = u32x4::splat(simd, 0x3F00_0000);
 
-    let mut bi = 0usize;
-    let mut oi = 0usize;
-    while oi < rlen && bi + 28 <= comp_padded.len() && oi + 32 <= dst.len() {
-        let w0 = u8x16::from_slice(simd, &comp_padded[bi..bi + 16])
-            .swizzle_dyn_precise(shuf)
+    let mut in_pos = 0usize;
+    let mut out_pos = 0usize;
+    while out_pos < decoded_len
+        && in_pos + 28 <= compressed_padded.len()
+        && out_pos + 32 <= dst.len()
+    {
+        let word0 = u8x16::from_slice(simd, &compressed_padded[in_pos..in_pos + 16])
+            .swizzle_dyn_precise(shuffle)
             .bitcast::<u32x4<S>>();
-        let w1 = u8x16::from_slice(simd, &comp_padded[bi + 12..bi + 28])
-            .swizzle_dyn_precise(shuf)
+        let word1 = u8x16::from_slice(simd, &compressed_padded[in_pos + 12..in_pos + 28])
+            .swizzle_dyn_precise(shuffle)
             .bitcast::<u32x4<S>>();
-        let i0 = ((w0 & m0) | ((w0 << 2) & m1) | ((w0 << 4) & m2) | ((w0 << 6) & m3)).to_bytes();
-        let i1 = ((w1 & m0) | ((w1 << 2) & m1) | ((w1 << 4) & m2) | ((w1 << 6) & m3)).to_bytes();
-        regs.lo
-            .concat_swizzle_dyn(regs.hi, i0.combine(i1))
-            .store_slice(&mut dst[oi..oi + 32]);
-        bi += 24;
-        oi += 32;
+        let indices0 = ((word0 & mask_digit0)
+            | ((word0 << 2) & mask_digit1)
+            | ((word0 << 4) & mask_digit2)
+            | ((word0 << 6) & mask_digit3))
+            .to_bytes();
+        let indices1 = ((word1 & mask_digit0)
+            | ((word1 << 2) & mask_digit1)
+            | ((word1 << 4) & mask_digit2)
+            | ((word1 << 6) & mask_digit3))
+            .to_bytes();
+        registers
+            .low_half
+            .concat_swizzle_dyn(registers.high_half, indices0.combine(indices1))
+            .store_slice(&mut dst[out_pos..out_pos + 32]);
+        in_pos += 24;
+        out_pos += 32;
     }
-    while oi < rlen && bi + 16 <= comp_padded.len() && oi + 16 <= dst.len() {
-        let w0 = u8x16::from_slice(simd, &comp_padded[bi..bi + 16])
-            .swizzle_dyn_precise(shuf)
+    while out_pos < decoded_len
+        && in_pos + 16 <= compressed_padded.len()
+        && out_pos + 16 <= dst.len()
+    {
+        let word0 = u8x16::from_slice(simd, &compressed_padded[in_pos..in_pos + 16])
+            .swizzle_dyn_precise(shuffle)
             .bitcast::<u32x4<S>>();
-        let i0 = ((w0 & m0) | ((w0 << 2) & m1) | ((w0 << 4) & m2) | ((w0 << 6) & m3)).to_bytes();
-        let (out16, _) = regs.lo.concat_swizzle_dyn(regs.hi, i0.combine(i0)).split();
-        out16.store_slice(&mut dst[oi..oi + 16]);
-        bi += 12;
-        oi += 16;
+        let indices0 = ((word0 & mask_digit0)
+            | ((word0 << 2) & mask_digit1)
+            | ((word0 << 4) & mask_digit2)
+            | ((word0 << 6) & mask_digit3))
+            .to_bytes();
+        let (out16, _) = registers
+            .low_half
+            .concat_swizzle_dyn(registers.high_half, indices0.combine(indices0))
+            .split();
+        out16.store_slice(&mut dst[out_pos..out_pos + 16]);
+        in_pos += 12;
+        out_pos += 16;
     }
-    let mut bits = 0u32;
-    let mut nbits = 0u32;
-    while oi < rlen {
-        while nbits < 6 && bi < comp_len {
-            bits |= u32::from(comp_padded[bi]) << nbits;
-            nbits += 8;
-            bi += 1;
+    let mut bit_buf = 0u32;
+    let mut bits_buffered = 0u32;
+    while out_pos < decoded_len {
+        while bits_buffered < 6 && in_pos < compressed_len {
+            bit_buf |= u32::from(compressed_padded[in_pos]) << bits_buffered;
+            bits_buffered += 8;
+            in_pos += 1;
         }
-        dst[oi] = alpha.alpha[(bits & 0x3F) as usize];
-        bits >>= 6;
-        nbits = nbits.saturating_sub(6);
-        oi += 1;
+        dst[out_pos] = alphabet.table[(bit_buf & 0x3F) as usize];
+        bit_buf >>= 6;
+        bits_buffered = bits_buffered.saturating_sub(6);
+        out_pos += 1;
     }
 }

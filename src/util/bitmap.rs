@@ -41,7 +41,7 @@ pub(crate) const fn word_tail_mask(count: usize) -> u64 {
 pub(crate) fn is_valid_bit(validity: Option<&[u8]>, row_id: usize) -> bool {
     match validity {
         None => true,
-        Some(v) => ((v[row_id >> 3] >> (row_id & 7)) & 1) != 0,
+        Some(validity_bytes) => ((validity_bytes[row_id >> 3] >> (row_id & 7)) & 1) != 0,
     }
 }
 
@@ -55,88 +55,89 @@ pub(crate) fn validity_word(validity: Option<&[u8]>, word_idx: usize, num_rows: 
     let mask = word_tail_mask(num_rows - base);
     match validity {
         None => mask,
-        Some(v) => {
-            let b0 = word_idx * 8;
-            let raw = if b0 + 8 <= v.len() {
+        Some(validity_bytes) => {
+            let byte_offset = word_idx * 8;
+            let raw = if byte_offset + 8 <= validity_bytes.len() {
                 u64::from_le_bytes([
-                    v[b0],
-                    v[b0 + 1],
-                    v[b0 + 2],
-                    v[b0 + 3],
-                    v[b0 + 4],
-                    v[b0 + 5],
-                    v[b0 + 6],
-                    v[b0 + 7],
+                    validity_bytes[byte_offset],
+                    validity_bytes[byte_offset + 1],
+                    validity_bytes[byte_offset + 2],
+                    validity_bytes[byte_offset + 3],
+                    validity_bytes[byte_offset + 4],
+                    validity_bytes[byte_offset + 5],
+                    validity_bytes[byte_offset + 6],
+                    validity_bytes[byte_offset + 7],
                 ])
             } else {
-                let mut arr = [0u8; 8];
-                let avail = v.len().saturating_sub(b0).min(8);
-                arr[..avail].copy_from_slice(&v[b0..b0 + avail]);
-                u64::from_le_bytes(arr)
+                let mut tail_bytes = [0u8; 8];
+                let available = validity_bytes.len().saturating_sub(byte_offset).min(8);
+                tail_bytes[..available]
+                    .copy_from_slice(&validity_bytes[byte_offset..byte_offset + available]);
+                u64::from_le_bytes(tail_bytes)
             };
             raw & mask
         }
     }
 }
 
-/// Return the `word_idx`-th 64-bit active mask word (`in_mask & validity`, masked to `num_rows`).
+/// Return the `word_idx`-th 64-bit active mask word (`selection_mask & validity`, masked to `num_rows`).
 #[inline(always)]
 pub(crate) fn active_word(
-    in_mask: Option<&[u64]>,
+    selection_mask: Option<&[u64]>,
     validity: Option<&[u8]>,
     word_idx: usize,
     num_rows: usize,
 ) -> u64 {
-    let v = validity_word(validity, word_idx, num_rows);
-    match in_mask {
-        None => v,
-        Some(m) => v & m.get(word_idx).copied().unwrap_or(0),
+    let valid_word = validity_word(validity, word_idx, num_rows);
+    match selection_mask {
+        None => valid_word,
+        Some(mask_words) => valid_word & mask_words.get(word_idx).copied().unwrap_or(0),
     }
 }
 
-/// True iff row `row_id` is both valid (non-null) and enabled in `in_mask`.
+/// True iff row `row_id` is both valid (non-null) and enabled in `selection_mask`.
 #[inline(always)]
 pub(crate) fn is_row_active(
-    in_mask: Option<&[u64]>,
+    selection_mask: Option<&[u64]>,
     validity: Option<&[u8]>,
     row_id: usize,
 ) -> bool {
     if !is_valid_bit(validity, row_id) {
         return false;
     }
-    match in_mask {
+    match selection_mask {
         None => true,
-        Some(m) => {
-            let w = m.get(row_id >> 6).copied().unwrap_or(0);
-            ((w >> (row_id & 63)) & 1) != 0
+        Some(mask_words) => {
+            let mask_word = mask_words.get(row_id >> 6).copied().unwrap_or(0);
+            ((mask_word >> (row_id & 63)) & 1) != 0
         }
     }
 }
 
-/// Fill `bitmap` with `active_word(in_mask, validity, w, num_rows)` for every word.
+/// Fill `bitmap` with `active_word(selection_mask, validity, word_idx, num_rows)` for every word.
 #[inline]
 pub(crate) fn fill_active_bits(
     bitmap: &mut [u64],
-    in_mask: Option<&[u64]>,
+    selection_mask: Option<&[u64]>,
     validity: Option<&[u8]>,
     num_rows: usize,
 ) {
-    for (w, slot) in bitmap.iter_mut().enumerate() {
-        *slot = active_word(in_mask, validity, w, num_rows);
+    for (word_idx, slot) in bitmap.iter_mut().enumerate() {
+        *slot = active_word(selection_mask, validity, word_idx, num_rows);
     }
 }
 
 /// Replace `bitmap` with `active_word & !bitmap` (used for SQL `!=`, `>`, `>=` with exact NULL
-/// and `in_mask` semantics).
+/// and `selection_mask` semantics).
 #[inline]
 pub(crate) fn invert_within_active(
     bitmap: &mut [u64],
-    in_mask: Option<&[u64]>,
+    selection_mask: Option<&[u64]>,
     validity: Option<&[u8]>,
     num_rows: usize,
 ) {
-    for (w, slot) in bitmap.iter_mut().enumerate() {
-        *slot = active_word(in_mask, validity, w, num_rows) & !*slot;
+    for (word_idx, slot) in bitmap.iter_mut().enumerate() {
+        *slot = active_word(selection_mask, validity, word_idx, num_rows) & !*slot;
     }
 }
 
@@ -154,18 +155,18 @@ pub(crate) fn normalize_validity(
     if num_rows == 0 {
         return Ok((None, 0));
     }
-    let need_bytes = num_rows.div_ceil(8);
-    if raw.len() < need_bytes {
+    let required_bytes = num_rows.div_ceil(8);
+    if raw.len() < required_bytes {
         return Err(CodecError::InvalidInput {
             detail: "validity bitmap shorter than ceil(num_rows / 8)",
         });
     }
-    let mut bytes = raw[..need_bytes].to_vec();
+    let mut bytes = raw[..required_bytes].to_vec();
     let tail_bits = num_rows & 7;
     if tail_bits != 0 {
-        bytes[need_bytes - 1] &= (1u8 << tail_bits) - 1;
+        bytes[required_bytes - 1] &= (1u8 << tail_bits) - 1;
     }
-    let valid_count: usize = bytes.iter().map(|&b| b.count_ones() as usize).sum();
+    let valid_count: usize = bytes.iter().map(|&byte| byte.count_ones() as usize).sum();
     let null_count = num_rows - valid_count;
     if null_count == 0 {
         Ok((None, 0))
@@ -186,7 +187,7 @@ pub(crate) fn copy_validity_range(
 ) -> bool {
     out.clear();
     let len = range.len();
-    let Some(v) = validity else {
+    let Some(validity_bytes) = validity else {
         return false;
     };
     if len == 0 {
@@ -197,20 +198,24 @@ pub(crate) fn copy_validity_range(
     let bit_shift = range.start & 7;
     let byte_start = range.start >> 3;
     if bit_shift == 0 {
-        out.copy_from_slice(&v[byte_start..byte_start + out_bytes]);
+        out.copy_from_slice(&validity_bytes[byte_start..byte_start + out_bytes]);
     } else {
-        let inv_shift = 8 - bit_shift;
-        for (i, dst) in out.iter_mut().enumerate() {
-            let lo = v[byte_start + i] >> bit_shift;
-            let hi = v.get(byte_start + i + 1).copied().unwrap_or(0) << inv_shift;
-            *dst = lo | hi;
+        let inverse_shift = 8 - bit_shift;
+        for (byte_idx, dst) in out.iter_mut().enumerate() {
+            let low_bits = validity_bytes[byte_start + byte_idx] >> bit_shift;
+            let high_bits = validity_bytes
+                .get(byte_start + byte_idx + 1)
+                .copied()
+                .unwrap_or(0)
+                << inverse_shift;
+            *dst = low_bits | high_bits;
         }
     }
     let tail_bits = len & 7;
     if tail_bits != 0 {
         out[out_bytes - 1] &= (1u8 << tail_bits) - 1;
     }
-    let valid_count: usize = out.iter().map(|&b| b.count_ones() as usize).sum();
+    let valid_count: usize = out.iter().map(|&byte| byte.count_ones() as usize).sum();
     if valid_count == len {
         out.clear();
         false
@@ -229,7 +234,7 @@ pub(crate) fn copy_validity_indices(
     out: &mut Vec<u8>,
 ) -> bool {
     out.clear();
-    let Some(v) = validity else {
+    let Some(validity_bytes) = validity else {
         return false;
     };
     if indices.is_empty() {
@@ -238,10 +243,10 @@ pub(crate) fn copy_validity_indices(
     let out_bytes = indices.len().div_ceil(8);
     out.resize(out_bytes, 0);
     let mut any_null = false;
-    for (pos, &row) in indices.iter().enumerate() {
-        let r = row as usize;
-        if ((v[r >> 3] >> (r & 7)) & 1) != 0 {
-            out[pos >> 3] |= 1u8 << (pos & 7);
+    for (out_pos, &row) in indices.iter().enumerate() {
+        let row_idx = row as usize;
+        if ((validity_bytes[row_idx >> 3] >> (row_idx & 7)) & 1) != 0 {
+            out[out_pos >> 3] |= 1u8 << (out_pos & 7);
         } else {
             any_null = true;
         }

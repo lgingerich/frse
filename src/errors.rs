@@ -145,7 +145,7 @@ impl From<RowError> for CodecError {
 
 /// A row id, index list, row range, or output buffer that a call on
 /// [`FrseBlock`](crate::FrseBlock), [`FrseBlockRef`](crate::FrseBlockRef), or
-/// [`WholeDictExport`](crate::WholeDictExport) rejected.
+/// [`WholeDictionaryExport`](crate::WholeDictionaryExport) rejected.
 ///
 /// Per-row calls return it directly. Batch calls, which can fail in other ways too, return it
 /// wrapped in [`CodecError::Row`].

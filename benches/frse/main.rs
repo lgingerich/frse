@@ -28,7 +28,7 @@ fn main() {
     // `cargo bench` always appends `--bench`. Test runners (`cargo test --all-targets`, nextest)
     // run bench targets without it, expecting a libtest binary: report no tests and exit.
     let mut args: Vec<String> = std::env::args().skip(1).collect();
-    let Some(bench_flag) = args.iter().position(|a| a == "--bench") else {
+    let Some(bench_flag) = args.iter().position(|arg| arg == "--bench") else {
         return;
     };
     args.remove(bench_flag);
@@ -81,43 +81,43 @@ fn simd_checksum_impl<S: Simd>(simd: S, bytes: &[u8]) -> u64 {
     let mut acc2 = u8x16::splat(simd, 0);
     let mut acc3 = u8x16::splat(simd, 0);
 
-    let (chunks64, rem) = bytes.as_chunks::<64>();
+    let (chunks64, remainder) = bytes.as_chunks::<64>();
     for chunk in chunks64 {
-        let v0 = u8x16::from_slice(simd, &chunk[0..16]);
-        let v1 = u8x16::from_slice(simd, &chunk[16..32]);
-        let v2 = u8x16::from_slice(simd, &chunk[32..48]);
-        let v3 = u8x16::from_slice(simd, &chunk[48..64]);
-        acc0 += v0;
-        acc1 += v1;
-        acc2 += v2;
-        acc3 += v3;
+        let vec0 = u8x16::from_slice(simd, &chunk[0..16]);
+        let vec1 = u8x16::from_slice(simd, &chunk[16..32]);
+        let vec2 = u8x16::from_slice(simd, &chunk[32..48]);
+        let vec3 = u8x16::from_slice(simd, &chunk[48..64]);
+        acc0 += vec0;
+        acc1 += vec1;
+        acc2 += vec2;
+        acc3 += vec3;
     }
 
-    let (chunks16, tail) = rem.as_chunks::<16>();
+    let (chunks16, tail) = remainder.as_chunks::<16>();
     for chunk in chunks16 {
-        let v = u8x16::from_slice(simd, chunk);
-        acc0 += v;
+        let vec = u8x16::from_slice(simd, chunk);
+        acc0 += vec;
     }
 
     let combined = acc0 + acc1 + acc2 + acc3;
-    let arr: [u8; 16] = *combined;
+    let lanes: [u8; 16] = *combined;
     let mut out = u64::from_le_bytes([
-        arr[0], arr[1], arr[2], arr[3], arr[4], arr[5], arr[6], arr[7],
+        lanes[0], lanes[1], lanes[2], lanes[3], lanes[4], lanes[5], lanes[6], lanes[7],
     ]) ^ u64::from_le_bytes([
-        arr[8], arr[9], arr[10], arr[11], arr[12], arr[13], arr[14], arr[15],
+        lanes[8], lanes[9], lanes[10], lanes[11], lanes[12], lanes[13], lanes[14], lanes[15],
     ]);
-    for &b in tail {
+    for &byte in tail {
         out = out
             .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-            .wrapping_add(u64::from(b));
+            .wrapping_add(u64::from(byte));
     }
     out
 }
 
 fn pick_query_probes(regime: Regime, rows: &[&[u8]]) -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
     let sample = rows[rows.len() / 2];
-    let eq_n = sample.to_vec();
-    let pref_n = match regime {
+    let eq_needle = sample.to_vec();
+    let prefix_needle = match regime {
         Regime::SortedUrls | Regime::UnsortedUrls => b"https://api.service-0".to_vec(),
         Regime::JsonLogs => b"{\"ts\":\"2026-0".to_vec(),
         Regime::NaturalText => b"The ".to_vec(),
@@ -126,8 +126,8 @@ fn pick_query_probes(regime: Regime, rows: &[&[u8]]) -> (Vec<u8>, Vec<u8>, Vec<u
         Regime::Utf8Multibyte => sample[..sample.len().min(6)].to_vec(),
         Regime::HeterogeneousMix => b"ERR-".to_vec(),
     };
-    let lt_b = sample.to_vec();
-    let cont_n = match regime {
+    let lt_bound = sample.to_vec();
+    let contains_needle = match regime {
         Regime::LowCardEnums => b"us-west-2".to_vec(),
         Regime::SortedUrls | Regime::UnsortedUrls => b"/v2/orders/".to_vec(),
         Regime::JsonLogs => b"\"status\":500".to_vec(),
@@ -136,7 +136,7 @@ fn pick_query_probes(regime: Regime, rows: &[&[u8]]) -> (Vec<u8>, Vec<u8>, Vec<u
         Regime::Utf8Multibyte => "東京".as_bytes().to_vec(),
         Regime::HeterogeneousMix => b"critical".to_vec(),
     };
-    (eq_n, pref_n, lt_b, cont_n)
+    (eq_needle, prefix_needle, lt_bound, contains_needle)
 }
 
 fn run_queries() {
@@ -148,95 +148,111 @@ fn run_queries() {
     );
     println!("|---|---:|---:|---:|---:|---:|---:|");
 
-    let codec_def = FrseCodec::default();
+    let default_codec = FrseCodec::default();
     let mut out = Vec::with_capacity(2 * 1024 * 1024);
     let mut offsets = Vec::with_capacity(262_144);
-    let mut bm = Vec::with_capacity(16_384);
-    let mut cs = 0u64;
+    let mut bitmap = Vec::with_capacity(16_384);
+    let mut checksum = 0u64;
 
     for regime in Regime::ALL {
-        let col = generate_column(regime, 4 * 1024 * 1024);
-        let blocks = col.slice_blocks(1024 * 1024);
-        let raw_bytes = col.raw_bytes();
-        let (eq_n, pref_n, lt_b, cont_n) = pick_query_probes(regime, &blocks[0]);
+        let column = generate_column(regime, 4 * 1024 * 1024);
+        let blocks = column.slice_blocks(1024 * 1024);
+        let raw_bytes = column.raw_bytes();
+        let (eq_needle, prefix_needle, lt_bound, contains_needle) =
+            pick_query_probes(regime, &blocks[0]);
 
-        let flat_blocks: Vec<_> = blocks.iter().map(|b| flatten_rows(b)).collect();
-        let fsst_blks: Vec<_> = flat_blocks
+        let flat_blocks: Vec<_> = blocks.iter().map(|block| flatten_rows(block)).collect();
+        let fsst_blocks: Vec<_> = flat_blocks
             .iter()
-            .map(|(flat, offs, max_len)| OfficialFsst8::encode_flat(flat, offs, *max_len, false))
+            .map(|(flat, row_offsets, max_len)| {
+                OfficialFsst8::encode_flat(flat, row_offsets, *max_len, false)
+            })
             .collect();
-        let onp_blks: Vec<_> = flat_blocks
+        let onpair_blocks: Vec<_> = flat_blocks
             .iter()
-            .map(|(flat, offs, max_len)| OfficialOnPair::encode_flat(flat, offs, *max_len, 16))
+            .map(|(flat, row_offsets, max_len)| {
+                OfficialOnPair::encode_flat(flat, row_offsets, *max_len, 16)
+            })
             .collect();
-        let vec_blks: Vec<_> = blocks
+        let frse_blocks: Vec<_> = blocks
             .iter()
-            .map(|b| {
-                codec_def
-                    .encode(b)
-                    .unwrap_or_else(|e| panic!("bench encode failed: {e}"))
+            .map(|block| {
+                default_codec
+                    .encode(block)
+                    .unwrap_or_else(|err| panic!("bench encode failed: {err}"))
             })
             .collect();
 
         // Official C++ FSST-8 decode + substring scan
-        let mut it = 0usize;
-        let t = Instant::now();
-        while it < 3 || t.elapsed().as_secs_f64() < 0.04 {
-            for b in &fsst_blks {
-                b.decode_all(&mut out, &mut offsets);
+        let mut iters = 0usize;
+        let start = Instant::now();
+        while iters < 3 || start.elapsed().as_secs_f64() < 0.04 {
+            for block in &fsst_blocks {
+                block.decode_all(&mut out, &mut offsets);
                 let mut hits = 0u64;
-                for w in offsets.windows(2) {
-                    let s = &out[w[0] as usize..w[1] as usize];
-                    if s.windows(cont_n.len()).any(|c| c == cont_n.as_slice()) {
+                for pair in offsets.windows(2) {
+                    let row = &out[pair[0] as usize..pair[1] as usize];
+                    if row
+                        .windows(contains_needle.len())
+                        .any(|window| window == contains_needle.as_slice())
+                    {
                         hits += 1;
                     }
                 }
-                cs ^= hits;
+                checksum ^= hits;
             }
-            it += 1;
+            iters += 1;
         }
-        let fsst_q = (raw_bytes as f64 * it as f64) / t.elapsed().as_secs_f64() / 1e9;
+        let fsst_gbps = (raw_bytes as f64 * iters as f64) / start.elapsed().as_secs_f64() / 1e9;
 
         // Official C++ OnPair16 native contains
-        let mut it = 0usize;
-        let t = Instant::now();
-        while it < 3 || t.elapsed().as_secs_f64() < 0.04 {
-            for b in &onp_blks {
-                cs ^= b.contains_count(&cont_n) as u64;
+        let mut iters = 0usize;
+        let start = Instant::now();
+        while iters < 3 || start.elapsed().as_secs_f64() < 0.04 {
+            for block in &onpair_blocks {
+                checksum ^= block.contains_count(&contains_needle) as u64;
             }
-            it += 1;
+            iters += 1;
         }
-        let onp_q = (raw_bytes as f64 * it as f64) / t.elapsed().as_secs_f64() / 1e9;
+        let onpair_gbps = (raw_bytes as f64 * iters as f64) / start.elapsed().as_secs_f64() / 1e9;
 
-        let mut bench_q = |f: &dyn Fn(&FrseBlock, &mut Vec<u64>)| -> f64 {
-            let mut it = 0usize;
-            let t = Instant::now();
-            while it < 5 || t.elapsed().as_secs_f64() < 0.04 {
-                for b in &vec_blks {
-                    f(b, &mut bm);
-                    cs ^= bm.first().copied().unwrap_or(0);
+        let mut bench_query = |query_fn: &dyn Fn(&FrseBlock, &mut Vec<u64>)| -> f64 {
+            let mut iters = 0usize;
+            let start = Instant::now();
+            while iters < 5 || start.elapsed().as_secs_f64() < 0.04 {
+                for block in &frse_blocks {
+                    query_fn(block, &mut bitmap);
+                    checksum ^= bitmap.first().copied().unwrap_or(0);
                 }
-                it += 1;
+                iters += 1;
             }
-            (raw_bytes as f64 * it as f64) / t.elapsed().as_secs_f64() / 1e9
+            (raw_bytes as f64 * iters as f64) / start.elapsed().as_secs_f64() / 1e9
         };
-        let v_eq = bench_q(&|b, bm| b.filter_eq(&eq_n, None, bm));
-        let v_sw = bench_q(&|b, bm| b.filter_starts_with(&pref_n, None, bm));
-        let v_lt = bench_q(&|b, bm| b.filter_lt(&lt_b, None, bm));
-        let v_ct = bench_q(&|b, bm| b.filter_contains(&cont_n, None, bm));
+        let frse_eq_gbps = bench_query(&|block, output_bitmap| {
+            block.filter_eq(&eq_needle, None, output_bitmap);
+        });
+        let frse_starts_with_gbps = bench_query(&|block, output_bitmap| {
+            block.filter_starts_with(&prefix_needle, None, output_bitmap);
+        });
+        let frse_lt_gbps = bench_query(&|block, output_bitmap| {
+            block.filter_lt(&lt_bound, None, output_bitmap);
+        });
+        let frse_contains_gbps = bench_query(&|block, output_bitmap| {
+            block.filter_contains(&contains_needle, None, output_bitmap);
+        });
 
         println!(
             "| {} | {:.2} | {:.2} | **{:.1}** | **{:.1}** | **{:.1}** | **{:.1}** |",
             regime.name(),
-            fsst_q,
-            onp_q,
-            v_eq,
-            v_sw,
-            v_lt,
-            v_ct
+            fsst_gbps,
+            onpair_gbps,
+            frse_eq_gbps,
+            frse_starts_with_gbps,
+            frse_lt_gbps,
+            frse_contains_gbps
         );
     }
-    black_box(cs);
+    black_box(checksum);
 }
 
 /// Build a sweep [`CodecConfig`] from values known to be in range.
@@ -244,7 +260,7 @@ fn sweep_config(max_symbols: usize, train_rounds: u8) -> CodecConfig {
     CodecConfig::default()
         .with_max_symbols(max_symbols)
         .and_then(|config| config.with_train_rounds(train_rounds))
-        .unwrap_or_else(|e| panic!("bench config out of range: {e}"))
+        .unwrap_or_else(|err| panic!("bench config out of range: {err}"))
 }
 
 fn run_configs() {
@@ -254,7 +270,7 @@ fn run_configs() {
 
     let mut out = Vec::with_capacity(2 * 1024 * 1024);
     let mut offsets = Vec::with_capacity(262_144);
-    let mut cs = 0u64;
+    let mut checksum = 0u64;
 
     for regime in [
         Regime::SortedUrls,
@@ -264,84 +280,92 @@ fn run_configs() {
         Regime::UuidsHashes,
         Regime::Utf8Multibyte,
     ] {
-        let col = generate_column(regime, 2 * 1024 * 1024);
-        let blocks_64k = col.slice_blocks(64 * 1024);
-        let raw_bytes = col.raw_bytes();
-        let all_rows = col.rows();
+        let column = generate_column(regime, 2 * 1024 * 1024);
+        let blocks_64k = column.slice_blocks(64 * 1024);
+        let raw_bytes = column.raw_bytes();
+        let all_rows = column.rows();
         let sample = &all_rows[..all_rows.len().min(2048)];
 
-        for (label, cfg) in [
+        for (label, config) in [
             ("256s/2r (U8 fast)", sweep_config(256, 2)),
             ("1024s/3r", sweep_config(1024, 3)),
             ("4096s/4r (default)", CodecConfig::default()),
         ] {
-            let c = FrseCodec::with_config(cfg);
-            let t_enc = Instant::now();
-            let blks: Vec<_> = blocks_64k
+            let codec = FrseCodec::with_config(config);
+            let encode_start = Instant::now();
+            let encoded_blocks: Vec<_> = blocks_64k
                 .iter()
-                .map(|b| {
-                    c.encode(b)
-                        .unwrap_or_else(|e| panic!("bench encode failed: {e}"))
+                .map(|block| {
+                    codec
+                        .encode(block)
+                        .unwrap_or_else(|err| panic!("bench encode failed: {err}"))
                 })
                 .collect();
-            let enc_mbs = (raw_bytes as f64 / 1e6) / t_enc.elapsed().as_secs_f64();
-            let comp: usize = blks.iter().map(FrseBlock::compressed_bytes).sum();
-            let cf = raw_bytes as f64 / comp as f64;
-            let mut it = 0usize;
-            let t_rb = Instant::now();
-            while it < 5 || t_rb.elapsed().as_secs_f64() < 0.04 {
-                for b in &blks {
-                    b.decode_all(&mut out, &mut offsets);
-                    cs ^= simd_checksum(&out);
+            let encode_mb_per_sec = (raw_bytes as f64 / 1e6) / encode_start.elapsed().as_secs_f64();
+            let compressed_bytes: usize =
+                encoded_blocks.iter().map(FrseBlock::compressed_bytes).sum();
+            let compression_factor = raw_bytes as f64 / compressed_bytes as f64;
+            let mut iters = 0usize;
+            let readback_start = Instant::now();
+            while iters < 5 || readback_start.elapsed().as_secs_f64() < 0.04 {
+                for block in &encoded_blocks {
+                    block.decode_all(&mut out, &mut offsets);
+                    checksum ^= simd_checksum(&out);
                 }
-                it += 1;
+                iters += 1;
             }
-            let rb = (raw_bytes as f64 * it as f64) / t_rb.elapsed().as_secs_f64() / 1e9;
+            let readback_gbps =
+                (raw_bytes as f64 * iters as f64) / readback_start.elapsed().as_secs_f64() / 1e9;
             println!(
                 "| {} | {} | 0 | {:.2}x | {:.1} | {:.2} |",
                 regime.name(),
                 label,
-                cf,
-                enc_mbs,
-                rb
+                compression_factor,
+                encode_mb_per_sec,
+                readback_gbps
             );
         }
 
-        let cfg = CodecConfig::default();
-        let t_train = Instant::now();
-        let seed = SeedDictionary::train(sample, &cfg);
-        let train_us = t_train.elapsed().as_micros();
-        let c = FrseCodec::with_config(cfg);
-        let t_enc = Instant::now();
-        let blks: Vec<_> = blocks_64k
+        let config = CodecConfig::default();
+        let train_start = Instant::now();
+        let seed = SeedDictionary::train(sample, &config);
+        let train_us = train_start.elapsed().as_micros();
+        let codec = FrseCodec::with_config(config);
+        let encode_start = Instant::now();
+        let encoded_blocks: Vec<_> = blocks_64k
             .iter()
-            .map(|b| {
-                c.encode_with_seed(b, &seed)
-                    .unwrap_or_else(|e| panic!("bench encode failed: {e}"))
+            .map(|block| {
+                codec
+                    .encode_with_seed(block, &seed)
+                    .unwrap_or_else(|err| panic!("bench encode failed: {err}"))
             })
             .collect();
-        let enc_mbs = (raw_bytes as f64 / 1e6) / t_enc.elapsed().as_secs_f64();
-        let comp: usize =
-            blks.iter().map(FrseBlock::compressed_bytes).sum::<usize>() + seed.compressed_bytes();
-        let cf = raw_bytes as f64 / comp as f64;
-        let mut it = 0usize;
-        let t_rb = Instant::now();
-        while it < 5 || t_rb.elapsed().as_secs_f64() < 0.04 {
-            for b in &blks {
-                b.decode_all(&mut out, &mut offsets);
-                cs ^= simd_checksum(&out);
+        let encode_mb_per_sec = (raw_bytes as f64 / 1e6) / encode_start.elapsed().as_secs_f64();
+        let compressed_bytes: usize = encoded_blocks
+            .iter()
+            .map(FrseBlock::compressed_bytes)
+            .sum::<usize>()
+            + seed.compressed_bytes();
+        let compression_factor = raw_bytes as f64 / compressed_bytes as f64;
+        let mut iters = 0usize;
+        let readback_start = Instant::now();
+        while iters < 5 || readback_start.elapsed().as_secs_f64() < 0.04 {
+            for block in &encoded_blocks {
+                block.decode_all(&mut out, &mut offsets);
+                checksum ^= simd_checksum(&out);
             }
-            it += 1;
+            iters += 1;
         }
-        let rb = (raw_bytes as f64 * it as f64) / t_rb.elapsed().as_secs_f64() / 1e9;
+        let readback_gbps =
+            (raw_bytes as f64 * iters as f64) / readback_start.elapsed().as_secs_f64() / 1e9;
         println!(
             "| {} | default+Seed | {} | {:.2}x | {:.1} | {:.2} |",
             regime.name(),
             train_us,
-            cf,
-            enc_mbs,
-            rb
+            compression_factor,
+            encode_mb_per_sec,
+            readback_gbps
         );
     }
-    black_box(cs);
+    black_box(checksum);
 }

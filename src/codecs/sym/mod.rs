@@ -6,7 +6,7 @@
 //! - [`train`]: Multi-round conflict-aware pair-merge dictionary trainer and unified scratch.
 //! - [`encode`]: Greedy zero-escape `U8` / `U12` single-slice and uniform batch encoders.
 //! - [`decode`]: Fixed-size 16B-stride `fearless_simd` and `O(1)` random-access decoders.
-//! - [`wire`]: `SymDict` / `SeedDictionary` serialization, deserialization, and stream validation.
+//! - [`wire`]: `SymbolTable` / `SeedDictionary` serialization, deserialization, and stream validation.
 //! - [`query`]: First-token verdicts, early-exit token predicates, and Shift-And NFA `CONTAINS`.
 
 mod decode;
@@ -18,15 +18,15 @@ mod wire;
 
 use std::sync::{Arc, OnceLock};
 
-pub(crate) use encode::SymEncoder;
+pub(crate) use encode::SymbolEncoder;
 pub(crate) use query::{
-    Verdict, filter_contains_direct_sym, filter_contains_direct_sym_ignore_ascii_case,
-    scan_sym_verdicts, sym_early_exit_cmp, sym_early_exit_ends_with,
-    sym_early_exit_ends_with_ignore_ascii_case, sym_early_exit_eq,
-    sym_early_exit_eq_ignore_ascii_case, sym_early_exit_starts_with,
-    sym_early_exit_starts_with_ignore_ascii_case, sym_streams_eq,
+    Verdict, filter_contains_direct_symbol, filter_contains_direct_symbol_ignore_ascii_case,
+    scan_symbol_verdicts, symbol_early_exit_compare, symbol_early_exit_ends_with,
+    symbol_early_exit_ends_with_ignore_ascii_case, symbol_early_exit_eq,
+    symbol_early_exit_eq_ignore_ascii_case, symbol_early_exit_starts_with,
+    symbol_early_exit_starts_with_ignore_ascii_case, symbol_streams_eq,
 };
-pub(crate) use train::{SymScratchSlot, release_sym_thread_scratch};
+pub(crate) use train::{SymbolScratchSlot, release_symbol_thread_scratch};
 
 use crate::config::CodecConfig;
 
@@ -51,38 +51,38 @@ pub(super) const MAX_PHRASE_LEN: u8 = 16;
 
 /// Code width of the zero-escape symbol dictionary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SymWidth {
+pub enum SymbolWidth {
     /// 1-byte codes (`0..=255`), zero escapes.
     U8,
     /// Packed 12-bit codes (`0..4096`, 3 bytes per 2 codes), zero escapes.
     U12,
 }
 
-/// Minimum power-of-two table capacity covering `n_syms` symbols for zero-bounds-check indexing.
+/// Minimum power-of-two table capacity covering `symbol_count` symbols for zero-bounds-check indexing.
 ///
-/// - `n_syms == 0`: `0` (zero heap allocation for empty dictionaries).
-/// - `SymWidth::U8`: `256` (fixed 4.25 KiB L1d table).
-/// - `SymWidth::U12`: smallest tier in `{16, 64, 256, 512, 1024, 2048, 4096}` covering `n_syms`.
+/// - `symbol_count == 0`: `0` (zero heap allocation for empty dictionaries).
+/// - `SymbolWidth::U8`: `256` (fixed 4.25 KiB L1d table).
+/// - `SymbolWidth::U12`: smallest tier in `{16, 64, 256, 512, 1024, 2048, 4096}` covering `symbol_count`.
 #[inline]
 #[must_use]
-pub(crate) const fn sym_table_cap(width: SymWidth, n_syms: usize) -> usize {
-    if n_syms == 0 {
+pub(crate) const fn symbol_table_capacity(width: SymbolWidth, symbol_count: usize) -> usize {
+    if symbol_count == 0 {
         return 0;
     }
     match width {
-        SymWidth::U8 => 256,
-        SymWidth::U12 => {
-            if n_syms <= 16 {
+        SymbolWidth::U8 => 256,
+        SymbolWidth::U12 => {
+            if symbol_count <= 16 {
                 16
-            } else if n_syms <= 64 {
+            } else if symbol_count <= 64 {
                 64
-            } else if n_syms <= 256 {
+            } else if symbol_count <= 256 {
                 256
-            } else if n_syms <= 512 {
+            } else if symbol_count <= 512 {
                 512
-            } else if n_syms <= 1024 {
+            } else if symbol_count <= 1024 {
                 1024
-            } else if n_syms <= 2048 {
+            } else if symbol_count <= 2048 {
                 2048
             } else {
                 MAX_SYMS
@@ -95,14 +95,14 @@ pub(crate) const fn sym_table_cap(width: SymWidth, n_syms: usize) -> usize {
 /// `U8`, `{16, 64, 256, 512, 1024, 2048, 4096}` for `U12`) enabling zero-bounds-check safe-Rust
 /// indexing.
 #[derive(Debug, Clone)]
-pub(crate) struct SymDict {
-    pub(crate) width: SymWidth,
+pub(crate) struct SymbolTable {
+    pub(crate) width: SymbolWidth,
     /// Power-of-two padded phrase lengths (`0` when empty) for zero-bounds-check lookup.
     pub(crate) lens_pad: Vec<u8>,
     /// Power-of-two padded 16B-stride phrase entries (`0` when empty).
     pub(crate) table16: Vec<[u8; 16]>,
     /// Number of active symbols (`<= 256` for `U8`, `<= 4096` for `U12`).
-    pub(crate) n_syms: usize,
+    pub(crate) symbol_count: usize,
     /// Maximum phrase length present in this dictionary (`0` if empty, else `1..=16`).
     pub(crate) max_len: u8,
 }
@@ -114,14 +114,14 @@ pub(crate) struct SymDict {
 /// records its 128-bit [`fingerprint`](Self::fingerprint) so mismatched seeds fail fast with
 /// [`CodecError::SeedMismatch`](crate::CodecError::SeedMismatch).
 ///
-/// Dictionaries trained with [`SymWidth::U12`] include fallback entries for all 256 single-byte
+/// Dictionaries trained with [`SymbolWidth::U12`] include fallback entries for all 256 single-byte
 /// values (`0..=255`) so unseen bytes on future pages never trigger per-page fallback training.
 /// On [`from_bytes`](Self::from_bytes), the encoder lookup table is constructed lazily on first
 /// encode so read-only query/decode paths pay zero encoder memory or CPU.
 #[derive(Debug, Clone)]
 pub struct SeedDictionary {
-    pub(crate) dict: Arc<SymDict>,
-    pub(super) encoder: Arc<OnceLock<SymEncoder>>,
+    pub(crate) table: Arc<SymbolTable>,
+    pub(super) encoder: Arc<OnceLock<SymbolEncoder>>,
     pub(super) fingerprint: u128,
 }
 
@@ -129,10 +129,10 @@ impl SeedDictionary {
     /// Train a reusable column-level seed dictionary from representative sample rows.
     #[must_use]
     pub fn train(sample_rows: &[&[u8]], config: &CodecConfig) -> Self {
-        let (dict, encoder) = SymDict::train_seed(sample_rows, config);
+        let (dict, encoder) = SymbolTable::train_seed(sample_rows, config);
         let fingerprint = dict.fingerprint();
         Self {
-            dict,
+            table: dict,
             encoder: Arc::new(OnceLock::from(encoder)),
             fingerprint,
         }
@@ -141,21 +141,21 @@ impl SeedDictionary {
     /// Borrow (or lazily construct on first encode) the greedy encoder for this seed dictionary.
     #[inline]
     #[must_use]
-    pub(crate) fn encoder(&self) -> &SymEncoder {
+    pub(crate) fn encoder(&self) -> &SymbolEncoder {
         self.encoder
-            .get_or_init(|| SymEncoder::from_dict(Arc::clone(&self.dict)))
+            .get_or_init(|| SymbolEncoder::from_table(Arc::clone(&self.table)))
     }
 
     /// Number of symbols in this seed dictionary.
     #[must_use]
-    pub fn sym_count(&self) -> usize {
-        self.dict.n_syms
+    pub fn symbol_count(&self) -> usize {
+        self.table.symbol_count
     }
 
     /// Symbol code width selected for this seed dictionary.
     #[must_use]
-    pub fn sym_width(&self) -> SymWidth {
-        self.dict.width
+    pub fn symbol_width(&self) -> SymbolWidth {
+        self.table.width
     }
 
     /// Deterministic 128-bit SipHash-2-4 fingerprint of the canonical dictionary wire bytes.
@@ -165,15 +165,15 @@ impl SeedDictionary {
     }
 }
 
-impl SymDict {
+impl SymbolTable {
     /// Empty stub dictionary (zero heap allocation).
     #[must_use]
     pub(crate) fn empty() -> Self {
         Self {
-            width: SymWidth::U8,
+            width: SymbolWidth::U8,
             lens_pad: Vec::new(),
             table16: Vec::new(),
-            n_syms: 0,
+            symbol_count: 0,
             max_len: 0,
         }
     }
@@ -191,19 +191,19 @@ impl SymDict {
     #[must_use]
     pub(crate) const fn payload_byte_len(&self, total_tokens: usize) -> usize {
         match self.width {
-            SymWidth::U8 => total_tokens,
-            SymWidth::U12 => ((total_tokens as u64) * 3).div_ceil(2) as usize,
+            SymbolWidth::U8 => total_tokens,
+            SymbolWidth::U12 => ((total_tokens as u64) * 3).div_ceil(2) as usize,
         }
     }
 
-    /// Tight `O(1)` upper bound on the number of raw bytes a compressed payload of `comp_len` bytes
-    /// can expand to under this dictionary.
+    /// Tight `O(1)` upper bound on the number of raw bytes a compressed payload of `compressed_len`
+    /// bytes can expand to under this dictionary.
     #[inline(always)]
     #[must_use]
-    pub(crate) const fn max_decoded_bytes(&self, comp_len: usize) -> u64 {
+    pub(crate) const fn max_decoded_bytes(&self, compressed_len: usize) -> u64 {
         let max_tokens = match self.width {
-            SymWidth::U8 => comp_len as u64,
-            SymWidth::U12 => ((comp_len as u64) * 2) / 3,
+            SymbolWidth::U8 => compressed_len as u64,
+            SymbolWidth::U12 => ((compressed_len as u64) * 2) / 3,
         };
         max_tokens.saturating_mul(self.max_len as u64)
     }
@@ -219,20 +219,20 @@ impl SymDict {
     #[inline(always)]
     #[must_use]
     pub(crate) fn tables_const<const N: usize>(&self) -> (&[[u8; 16]; N], &[u8; N]) {
-        let Some(tbl) = self.table16.first_chunk::<N>() else {
+        let Some(table) = self.table16.first_chunk::<N>() else {
             unreachable!("table16 capacity must match dispatched power-of-two tier");
         };
         let Some(lens) = self.lens_pad.first_chunk::<N>() else {
             unreachable!("lens_pad capacity must match dispatched power-of-two tier");
         };
-        (tbl, lens)
+        (table, lens)
     }
 
-    /// Borrow the exact byte slice for symbol `idx` (`idx < self.n_syms`).
+    /// Borrow the exact byte slice for symbol `symbol_idx` (`symbol_idx < self.symbol_count`).
     #[inline(always)]
     #[must_use]
-    pub(crate) fn phrase(&self, idx: usize) -> &[u8] {
-        let len = usize::from(self.lens_pad[idx]);
-        &self.table16[idx][..len]
+    pub(crate) fn phrase(&self, symbol_idx: usize) -> &[u8] {
+        let len = usize::from(self.lens_pad[symbol_idx]);
+        &self.table16[symbol_idx][..len]
     }
 }

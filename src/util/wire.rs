@@ -11,34 +11,34 @@ use crate::errors::CodecError;
 
 /// Byte sink shared by `to_bytes()` (`Vec<u8>`) and exact byte counting ([`CountingSink`]).
 pub(crate) trait WireSink {
-    fn push_byte(&mut self, b: u8);
+    fn push_byte(&mut self, byte: u8);
     fn extend_bytes(&mut self, slice: &[u8]);
 
     #[inline]
-    fn write_u16_le(&mut self, v: u16) {
-        self.extend_bytes(&v.to_le_bytes());
+    fn write_u16_le(&mut self, value: u16) {
+        self.extend_bytes(&value.to_le_bytes());
     }
 
     #[inline]
-    fn write_u32_le(&mut self, v: u32) {
-        self.extend_bytes(&v.to_le_bytes());
+    fn write_u32_le(&mut self, value: u32) {
+        self.extend_bytes(&value.to_le_bytes());
     }
 
     #[inline]
-    fn write_u64_le(&mut self, v: u64) {
-        self.extend_bytes(&v.to_le_bytes());
+    fn write_u64_le(&mut self, value: u64) {
+        self.extend_bytes(&value.to_le_bytes());
     }
 
     #[inline]
-    fn write_u128_le(&mut self, v: u128) {
-        self.extend_bytes(&v.to_le_bytes());
+    fn write_u128_le(&mut self, value: u128) {
+        self.extend_bytes(&value.to_le_bytes());
     }
 }
 
 impl WireSink for Vec<u8> {
     #[inline]
-    fn push_byte(&mut self, b: u8) {
-        self.push(b);
+    fn push_byte(&mut self, byte: u8) {
+        self.push(byte);
     }
 
     #[inline]
@@ -53,7 +53,7 @@ pub(crate) struct CountingSink(pub(crate) usize);
 
 impl WireSink for CountingSink {
     #[inline]
-    fn push_byte(&mut self, _b: u8) {
+    fn push_byte(&mut self, _byte: u8) {
         self.0 += 1;
     }
 
@@ -65,19 +65,19 @@ impl WireSink for CountingSink {
 
 /// Bounds-checked cursor over a serialized byte buffer.
 pub(crate) struct WireReader<'a> {
-    buf: &'a [u8],
+    bytes: &'a [u8],
     pos: usize,
 }
 
 impl<'a> WireReader<'a> {
     #[inline]
-    pub(crate) const fn new(buf: &'a [u8]) -> Self {
-        Self { buf, pos: 0 }
+    pub(crate) const fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0 }
     }
 
     #[inline]
     pub(crate) const fn remaining(&self) -> usize {
-        self.buf.len() - self.pos
+        self.bytes.len() - self.pos
     }
 
     /// Verify that at least `len` bytes remain without advancing the cursor.
@@ -88,10 +88,10 @@ impl<'a> WireReader<'a> {
                 detail: "wire offset overflow",
             });
         };
-        if end > self.buf.len() {
+        if end > self.bytes.len() {
             return Err(CodecError::Truncated {
                 expected: end,
-                actual: self.buf.len(),
+                actual: self.bytes.len(),
             });
         }
         Ok(())
@@ -102,21 +102,21 @@ impl<'a> WireReader<'a> {
         self.ensure_remaining(len)?;
         let start = self.pos;
         self.pos += len;
-        Ok(&self.buf[start..self.pos])
+        Ok(&self.bytes[start..self.pos])
     }
 
     #[inline]
     pub(crate) fn read_array<const N: usize>(&mut self) -> Result<[u8; N], CodecError> {
         let slice = self.read_bytes(N)?;
-        let mut arr = [0u8; N];
-        arr.copy_from_slice(slice);
-        Ok(arr)
+        let mut array = [0u8; N];
+        array.copy_from_slice(slice);
+        Ok(array)
     }
 
     #[inline]
     pub(crate) fn read_u8(&mut self) -> Result<u8, CodecError> {
-        let [b] = self.read_array::<1>()?;
-        Ok(b)
+        let [byte] = self.read_array::<1>()?;
+        Ok(byte)
     }
 
     #[inline]
@@ -142,9 +142,9 @@ impl<'a> WireReader<'a> {
     /// Ensure all bytes in the input buffer have been consumed.
     #[inline]
     pub(crate) fn finish(self) -> Result<(), CodecError> {
-        let rem = self.remaining();
-        if rem != 0 {
-            return Err(CodecError::TrailingBytes { remaining: rem });
+        let remaining = self.remaining();
+        if remaining != 0 {
+            return Err(CodecError::TrailingBytes { remaining });
         }
         Ok(())
     }
@@ -153,10 +153,10 @@ impl<'a> WireReader<'a> {
 /// Fixed byte width (`1`, `2`, or `4`) used by compact `u16`/`u32` wire slices for a given maximum.
 #[inline]
 #[must_use]
-pub(crate) const fn compact_width(max_val: u32) -> usize {
-    if max_val < 256 {
+pub(crate) const fn compact_width(max_value: u32) -> usize {
+    if max_value < 256 {
         1
-    } else if max_val < 65_536 {
+    } else if max_value < 65_536 {
         2
     } else {
         4
@@ -164,11 +164,11 @@ pub(crate) const fn compact_width(max_val: u32) -> usize {
 }
 
 /// Exact wire byte count written by [`write_compact_u32_lens`] for `count` deltas bounded by
-/// `max_val`.
+/// `max_value`.
 #[inline]
 #[must_use]
-pub(crate) const fn compact_u32_lens_wire_bytes_for(count: usize, max_val: u32) -> usize {
-    1 + count * compact_width(max_val)
+pub(crate) const fn compact_u32_lens_wire_bytes_for(count: usize, max_value: u32) -> usize {
+    1 + count * compact_width(max_value)
 }
 
 /// Exact wire byte count written by [`write_compact_u32_lens`] for `offsets`.
@@ -176,47 +176,51 @@ pub(crate) const fn compact_u32_lens_wire_bytes_for(count: usize, max_val: u32) 
 #[must_use]
 pub(crate) fn compact_u32_lens_wire_bytes(offsets: &[u32]) -> usize {
     let count = offsets.len().saturating_sub(1);
-    let max_l = offsets.windows(2).map(|w| w[1] - w[0]).max().unwrap_or(0);
-    compact_u32_lens_wire_bytes_for(count, max_l)
+    let max_len = offsets
+        .windows(2)
+        .map(|pair| pair[1] - pair[0])
+        .max()
+        .unwrap_or(0);
+    compact_u32_lens_wire_bytes_for(count, max_len)
 }
 
 /// Write a slice of `u32` values using the smallest fixed byte width (`1`, `2`, or `4`).
-pub(crate) fn write_compact_u32_slice(vals: &[u32], out: &mut impl WireSink) {
-    let max_v = vals.iter().copied().max().unwrap_or(0);
-    match compact_width(max_v) {
+pub(crate) fn write_compact_u32_slice(values: &[u32], out: &mut impl WireSink) {
+    let max_value = values.iter().copied().max().unwrap_or(0);
+    match compact_width(max_value) {
         1 => {
             out.push_byte(1);
-            for &v in vals {
-                out.push_byte(v as u8);
+            for &value in values {
+                out.push_byte(value as u8);
             }
         }
         2 => {
             out.push_byte(2);
-            for &v in vals {
-                out.write_u16_le(v as u16);
+            for &value in values {
+                out.write_u16_le(value as u16);
             }
         }
         _ => {
             out.push_byte(4);
-            for &v in vals {
-                out.write_u32_le(v);
+            for &value in values {
+                out.write_u32_le(value);
             }
         }
     }
 }
 
 /// Write a slice of `u16` values using `1` or `2` bytes per element.
-pub(crate) fn write_compact_u16_slice(vals: &[u16], out: &mut impl WireSink) {
-    let max_v = vals.iter().copied().max().unwrap_or(0);
-    if max_v < 256 {
+pub(crate) fn write_compact_u16_slice(values: &[u16], out: &mut impl WireSink) {
+    let max_value = values.iter().copied().max().unwrap_or(0);
+    if max_value < 256 {
         out.push_byte(1);
-        for &v in vals {
-            out.push_byte(v as u8);
+        for &value in values {
+            out.push_byte(value as u8);
         }
     } else {
         out.push_byte(2);
-        for &v in vals {
-            out.write_u16_le(v);
+        for &value in values {
+            out.write_u16_le(value);
         }
     }
 }
@@ -277,12 +281,17 @@ pub(crate) fn read_compact_u32_at(width: u8, raw: &[u8], idx: usize) -> u32 {
     match width {
         1 => u32::from(raw[idx]),
         2 => {
-            let p = idx * 2;
-            u32::from(u16::from_le_bytes([raw[p], raw[p + 1]]))
+            let byte_offset = idx * 2;
+            u32::from(u16::from_le_bytes([raw[byte_offset], raw[byte_offset + 1]]))
         }
         _ => {
-            let p = idx * 4;
-            u32::from_le_bytes([raw[p], raw[p + 1], raw[p + 2], raw[p + 3]])
+            let byte_offset = idx * 4;
+            u32::from_le_bytes([
+                raw[byte_offset],
+                raw[byte_offset + 1],
+                raw[byte_offset + 2],
+                raw[byte_offset + 3],
+            ])
         }
     }
 }
@@ -293,23 +302,23 @@ pub(crate) fn read_compact_u16_slice(
     count: usize,
 ) -> Result<Vec<u16>, CodecError> {
     let (width, raw) = borrow_compact_u16_slice(reader, count)?;
-    let mut vals = Vec::with_capacity(count);
+    let mut values = Vec::with_capacity(count);
     if width == 1 {
-        vals.extend(raw.iter().map(|&b| u16::from(b)));
+        values.extend(raw.iter().map(|&byte| u16::from(byte)));
     } else {
-        let mut acc_or = 0u16;
-        for c in raw.as_chunks::<2>().0 {
-            let v = u16::from_le_bytes(*c);
-            acc_or |= v;
-            vals.push(v);
+        let mut or_accum = 0u16;
+        for chunk in raw.as_chunks::<2>().0 {
+            let value = u16::from_le_bytes(*chunk);
+            or_accum |= value;
+            values.push(value);
         }
-        if acc_or < 256 {
+        if or_accum < 256 {
             return Err(CodecError::CorruptBlock {
                 detail: "non-canonical compact integer width",
             });
         }
     }
-    Ok(vals)
+    Ok(values)
 }
 
 /// Read `count` compactly encoded `u32` values, validating width tag, bounds, and minimal width.
@@ -318,30 +327,30 @@ pub(crate) fn read_compact_u32_slice(
     count: usize,
 ) -> Result<Vec<u32>, CodecError> {
     let (width, raw) = borrow_compact_u32_slice(reader, count)?;
-    let mut vals = Vec::with_capacity(count);
+    let mut values = Vec::with_capacity(count);
     match width {
-        1 => vals.extend(raw.iter().map(|&b| u32::from(b))),
+        1 => values.extend(raw.iter().map(|&byte| u32::from(byte))),
         2 => {
-            let mut acc_or = 0u32;
-            for c in raw.as_chunks::<2>().0 {
-                let v = u32::from(u16::from_le_bytes(*c));
-                acc_or |= v;
-                vals.push(v);
+            let mut or_accum = 0u32;
+            for chunk in raw.as_chunks::<2>().0 {
+                let value = u32::from(u16::from_le_bytes(*chunk));
+                or_accum |= value;
+                values.push(value);
             }
-            if acc_or < 256 {
+            if or_accum < 256 {
                 return Err(CodecError::CorruptBlock {
                     detail: "non-canonical compact integer width",
                 });
             }
         }
         4 => {
-            let mut acc_or = 0u32;
-            for c in raw.as_chunks::<4>().0 {
-                let v = u32::from_le_bytes(*c);
-                acc_or |= v;
-                vals.push(v);
+            let mut or_accum = 0u32;
+            for chunk in raw.as_chunks::<4>().0 {
+                let value = u32::from_le_bytes(*chunk);
+                or_accum |= value;
+                values.push(value);
             }
-            if acc_or < 65_536 {
+            if or_accum < 65_536 {
                 return Err(CodecError::CorruptBlock {
                     detail: "non-canonical compact integer width",
                 });
@@ -349,29 +358,33 @@ pub(crate) fn read_compact_u32_slice(
         }
         _ => unreachable!(),
     }
-    Ok(vals)
+    Ok(values)
 }
 
 /// Write prefix-sum offsets as compact element lengths (`offsets[i + 1] - offsets[i]`).
 pub(crate) fn write_compact_u32_lens(offsets: &[u32], out: &mut impl WireSink) {
-    let max_l = offsets.windows(2).map(|w| w[1] - w[0]).max().unwrap_or(0);
-    match compact_width(max_l) {
+    let max_len = offsets
+        .windows(2)
+        .map(|pair| pair[1] - pair[0])
+        .max()
+        .unwrap_or(0);
+    match compact_width(max_len) {
         1 => {
             out.push_byte(1);
-            for w in offsets.windows(2) {
-                out.push_byte((w[1] - w[0]) as u8);
+            for pair in offsets.windows(2) {
+                out.push_byte((pair[1] - pair[0]) as u8);
             }
         }
         2 => {
             out.push_byte(2);
-            for w in offsets.windows(2) {
-                out.write_u16_le((w[1] - w[0]) as u16);
+            for pair in offsets.windows(2) {
+                out.write_u16_le((pair[1] - pair[0]) as u16);
             }
         }
         _ => {
             out.push_byte(4);
-            for w in offsets.windows(2) {
-                out.write_u32_le(w[1] - w[0]);
+            for pair in offsets.windows(2) {
+                out.write_u32_le(pair[1] - pair[0]);
             }
         }
     }
@@ -384,50 +397,56 @@ pub(crate) fn read_compact_u32_lens(
     count: usize,
 ) -> Result<Vec<u32>, CodecError> {
     let (width, raw) = borrow_compact_u32_slice(reader, count)?;
-    let cap = count.checked_add(1).ok_or(CodecError::CorruptBlock {
+    let offset_count = count.checked_add(1).ok_or(CodecError::CorruptBlock {
         detail: "prefix-sum offset count overflow",
     })?;
-    let mut offsets = Vec::with_capacity(cap);
+    let mut offsets = Vec::with_capacity(offset_count);
     offsets.push(0u32);
-    let mut acc = 0u32;
+    let mut running_offset = 0u32;
     match width {
         1 => {
-            for &b in raw {
-                acc = acc
-                    .checked_add(u32::from(b))
-                    .ok_or(CodecError::CorruptBlock {
+            for &byte in raw {
+                running_offset = running_offset.checked_add(u32::from(byte)).ok_or(
+                    CodecError::CorruptBlock {
                         detail: "prefix-sum offset overflow",
-                    })?;
-                offsets.push(acc);
+                    },
+                )?;
+                offsets.push(running_offset);
             }
         }
         2 => {
-            let mut acc_or = 0u32;
-            for c in raw.as_chunks::<2>().0 {
-                let l = u32::from(u16::from_le_bytes(*c));
-                acc_or |= l;
-                acc = acc.checked_add(l).ok_or(CodecError::CorruptBlock {
-                    detail: "prefix-sum offset overflow",
-                })?;
-                offsets.push(acc);
+            let mut or_accum = 0u32;
+            for chunk in raw.as_chunks::<2>().0 {
+                let elem_len = u32::from(u16::from_le_bytes(*chunk));
+                or_accum |= elem_len;
+                running_offset =
+                    running_offset
+                        .checked_add(elem_len)
+                        .ok_or(CodecError::CorruptBlock {
+                            detail: "prefix-sum offset overflow",
+                        })?;
+                offsets.push(running_offset);
             }
-            if acc_or < 256 {
+            if or_accum < 256 {
                 return Err(CodecError::CorruptBlock {
                     detail: "non-canonical compact integer width",
                 });
             }
         }
         4 => {
-            let mut acc_or = 0u32;
-            for c in raw.as_chunks::<4>().0 {
-                let l = u32::from_le_bytes(*c);
-                acc_or |= l;
-                acc = acc.checked_add(l).ok_or(CodecError::CorruptBlock {
-                    detail: "prefix-sum offset overflow",
-                })?;
-                offsets.push(acc);
+            let mut or_accum = 0u32;
+            for chunk in raw.as_chunks::<4>().0 {
+                let elem_len = u32::from_le_bytes(*chunk);
+                or_accum |= elem_len;
+                running_offset =
+                    running_offset
+                        .checked_add(elem_len)
+                        .ok_or(CodecError::CorruptBlock {
+                            detail: "prefix-sum offset overflow",
+                        })?;
+                offsets.push(running_offset);
             }
-            if acc_or < 65_536 {
+            if or_accum < 65_536 {
                 return Err(CodecError::CorruptBlock {
                     detail: "non-canonical compact integer width",
                 });
@@ -444,58 +463,58 @@ mod tests {
 
     #[test]
     fn compact_u32_roundtrip_all_widths() {
-        for vals in [
+        for values in [
             vec![],
             vec![0u32, 1, 255],
             vec![0u32, 256, 65_535],
             vec![0u32, 65_536, 1_000_000],
         ] {
             let mut buf = Vec::new();
-            write_compact_u32_slice(&vals, &mut buf);
+            write_compact_u32_slice(&values, &mut buf);
             let mut counter = CountingSink::default();
-            write_compact_u32_slice(&vals, &mut counter);
+            write_compact_u32_slice(&values, &mut counter);
             assert_eq!(buf.len(), counter.0);
-            let mut r = WireReader::new(&buf);
-            let Ok(decoded) = read_compact_u32_slice(&mut r, vals.len()) else {
+            let mut reader = WireReader::new(&buf);
+            let Ok(decoded) = read_compact_u32_slice(&mut reader, values.len()) else {
                 panic!("read_compact_u32_slice should succeed");
             };
-            assert_eq!(decoded, vals);
-            assert!(r.finish().is_ok());
+            assert_eq!(decoded, values);
+            assert!(reader.finish().is_ok());
         }
     }
 
     #[test]
     fn compact_u32_rejects_bad_width_non_canonical_and_overflow() {
-        let mut r = WireReader::new(&[3, 0, 0, 0]);
+        let mut reader = WireReader::new(&[3, 0, 0, 0]);
         assert!(matches!(
-            read_compact_u32_slice(&mut r, 1),
+            read_compact_u32_slice(&mut reader, 1),
             Err(CodecError::InvalidTag { tag: 3, .. })
         ));
 
-        let mut r = WireReader::new(&[2, 5, 0, 10, 0]);
+        let mut reader = WireReader::new(&[2, 5, 0, 10, 0]);
         assert!(matches!(
-            read_compact_u32_slice(&mut r, 2),
+            read_compact_u32_slice(&mut reader, 2),
             Err(CodecError::CorruptBlock {
                 detail: "non-canonical compact integer width"
             })
         ));
-        let mut r = WireReader::new(&[2, 5, 0, 10, 0]);
+        let mut reader = WireReader::new(&[2, 5, 0, 10, 0]);
         assert!(matches!(
-            read_compact_u32_lens(&mut r, 2),
+            read_compact_u32_lens(&mut reader, 2),
             Err(CodecError::CorruptBlock {
                 detail: "non-canonical compact integer width"
             })
         ));
-        let mut r = WireReader::new(&[4, 0, 1, 0, 0]);
+        let mut reader = WireReader::new(&[4, 0, 1, 0, 0]);
         assert!(matches!(
-            read_compact_u32_slice(&mut r, 1),
+            read_compact_u32_slice(&mut reader, 1),
             Err(CodecError::CorruptBlock {
                 detail: "non-canonical compact integer width"
             })
         ));
-        let mut r = WireReader::new(&[2, 7, 0]);
+        let mut reader = WireReader::new(&[2, 7, 0]);
         assert!(matches!(
-            read_compact_u16_slice(&mut r, 1),
+            read_compact_u16_slice(&mut reader, 1),
             Err(CodecError::CorruptBlock {
                 detail: "non-canonical compact integer width"
             })
@@ -503,9 +522,9 @@ mod tests {
 
         let mut buf = Vec::new();
         write_compact_u32_slice(&[u32::MAX, 1], &mut buf);
-        let mut r = WireReader::new(&buf);
+        let mut reader = WireReader::new(&buf);
         assert!(matches!(
-            read_compact_u32_lens(&mut r, 2),
+            read_compact_u32_lens(&mut reader, 2),
             Err(CodecError::CorruptBlock { .. })
         ));
     }

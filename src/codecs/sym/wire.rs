@@ -1,10 +1,12 @@
-//! `SymDict` and `SeedDictionary` wire serialization, deserialization, and strict token-stream
+//! `SymbolTable` and `SeedDictionary` wire serialization, deserialization, and strict token-stream
 //! validation for untrusted inputs.
 
 use std::sync::{Arc, OnceLock};
 
 use super::decode::{read_u12_token, unpack_u12_pair};
-use super::{MAX_PHRASE_LEN, MAX_SYMS, SeedDictionary, SymDict, SymWidth, sym_table_cap};
+use super::{
+    MAX_PHRASE_LEN, MAX_SYMS, SeedDictionary, SymbolTable, SymbolWidth, symbol_table_capacity,
+};
 use crate::errors::CodecError;
 use crate::util::bytes::siphash24_128;
 use crate::util::wire::{CountingSink, WireReader, WireSink};
@@ -34,11 +36,11 @@ impl SeedDictionary {
         }
         let mut reader = WireReader::new(bytes);
         let _magic = reader.read_array::<4>()?;
-        let dict = SymDict::read_wire(&mut reader)?;
+        let dict = SymbolTable::read_wire(&mut reader)?;
         reader.finish()?;
         let fingerprint = dict.fingerprint();
         Ok(Self {
-            dict: Arc::new(dict),
+            table: Arc::new(dict),
             encoder: Arc::new(OnceLock::new()),
             fingerprint,
         })
@@ -46,7 +48,7 @@ impl SeedDictionary {
 
     fn write_wire(&self, out: &mut impl WireSink) {
         out.extend_bytes(SEED_MAGIC);
-        self.dict.write_wire(out);
+        self.table.write_wire(out);
     }
 
     /// Exact serialized byte length of [`Self::to_bytes`].
@@ -58,7 +60,7 @@ impl SeedDictionary {
     }
 }
 
-impl SymDict {
+impl SymbolTable {
     /// Overflow-checked packed payload byte length for untrusted wire inputs.
     #[inline]
     pub(crate) fn checked_payload_byte_len(
@@ -66,12 +68,12 @@ impl SymDict {
         total_tokens: usize,
     ) -> Result<usize, CodecError> {
         match self.width {
-            SymWidth::U8 => Ok(total_tokens),
-            SymWidth::U12 => {
+            SymbolWidth::U8 => Ok(total_tokens),
+            SymbolWidth::U12 => {
                 let bytes = (total_tokens as u64)
                     .checked_mul(3)
-                    .map(|n| n.div_ceil(2))
-                    .and_then(|n| usize::try_from(n).ok())
+                    .map(|nibbles| nibbles.div_ceil(2))
+                    .and_then(|bytes_u64| usize::try_from(bytes_u64).ok())
                     .ok_or(CodecError::CorruptBlock {
                         detail: "U12 symbol payload byte length overflow",
                     })?;
@@ -98,74 +100,74 @@ impl SymDict {
 
     /// Serialize dictionary into `out`.
     pub(crate) fn write_wire(&self, out: &mut impl WireSink) {
-        out.write_u16_le(self.n_syms as u16);
-        if self.n_syms == 0 {
+        out.write_u16_le(self.symbol_count as u16);
+        if self.symbol_count == 0 {
             return;
         }
-        let wtag = match self.width {
-            SymWidth::U8 => 0u8,
-            SymWidth::U12 => 1u8,
+        let width_tag = match self.width {
+            SymbolWidth::U8 => 0u8,
+            SymbolWidth::U12 => 1u8,
         };
-        out.push_byte(wtag);
+        out.push_byte(width_tag);
         out.push_byte(self.max_len);
-        out.extend_bytes(&self.lens_pad[..self.n_syms]);
-        for i in 0..self.n_syms {
-            let l = usize::from(self.lens_pad[i]);
-            out.extend_bytes(&self.table16[i][..l]);
+        out.extend_bytes(&self.lens_pad[..self.symbol_count]);
+        for symbol_idx in 0..self.symbol_count {
+            let phrase_len = usize::from(self.lens_pad[symbol_idx]);
+            out.extend_bytes(&self.table16[symbol_idx][..phrase_len]);
         }
     }
 
     /// Parse and strictly validate a dictionary's wire slices without allocating decode tables.
-    /// Returns `Ok(None)` when `n_syms == 0`.
+    /// Returns `Ok(None)` when `symbol_count == 0`.
     #[allow(clippy::type_complexity)]
     fn parse_wire_slices<'a>(
         reader: &mut WireReader<'a>,
-    ) -> Result<Option<(SymWidth, usize, u8, &'a [u8], &'a [u8])>, CodecError> {
-        let n_syms = usize::from(reader.read_u16_le()?);
-        if n_syms == 0 {
+    ) -> Result<Option<(SymbolWidth, usize, u8, &'a [u8], &'a [u8])>, CodecError> {
+        let symbol_count = usize::from(reader.read_u16_le()?);
+        if symbol_count == 0 {
             return Ok(None);
         }
-        if n_syms > MAX_SYMS {
+        if symbol_count > MAX_SYMS {
             return Err(CodecError::CorruptBlock {
                 detail: "symbol dictionary exceeds 4096 entries",
             });
         }
-        let wtag = reader.read_u8()?;
+        let width_tag = reader.read_u8()?;
         let max_len = reader.read_u8()?;
         if max_len == 0 || max_len > MAX_PHRASE_LEN {
             return Err(CodecError::CorruptBlock {
                 detail: "symbol dictionary max_len out of 1..=16 range",
             });
         }
-        let width = match wtag {
+        let width = match width_tag {
             0 => {
-                if n_syms > 256 {
+                if symbol_count > 256 {
                     return Err(CodecError::CorruptBlock {
-                        detail: "SymWidth::U8 dictionary exceeds 256 symbols",
+                        detail: "SymbolWidth::U8 dictionary exceeds 256 symbols",
                     });
                 }
-                SymWidth::U8
+                SymbolWidth::U8
             }
-            1 => SymWidth::U12,
+            1 => SymbolWidth::U12,
             other => {
                 return Err(CodecError::InvalidTag {
-                    field: "SymWidth",
+                    field: "SymbolWidth",
                     tag: other,
                 });
             }
         };
 
-        let raw_lens = reader.read_bytes(n_syms)?;
+        let raw_lens = reader.read_bytes(symbol_count)?;
         let mut total_bytes = 0usize;
         let mut actual_max_len = 0u8;
-        for &l in raw_lens {
-            if l == 0 || l > max_len {
+        for &phrase_len in raw_lens {
+            if phrase_len == 0 || phrase_len > max_len {
                 return Err(CodecError::CorruptBlock {
                     detail: "symbol phrase length is zero or exceeds max_len",
                 });
             }
-            actual_max_len = actual_max_len.max(l);
-            total_bytes += usize::from(l);
+            actual_max_len = actual_max_len.max(phrase_len);
+            total_bytes += usize::from(phrase_len);
         }
         if actual_max_len != max_len {
             return Err(CodecError::CorruptBlock {
@@ -174,64 +176,68 @@ impl SymDict {
         }
 
         let raw_bytes = reader.read_bytes(total_bytes)?;
-        Ok(Some((width, n_syms, max_len, raw_lens, raw_bytes)))
+        Ok(Some((width, symbol_count, max_len, raw_lens, raw_bytes)))
     }
 
     /// Strictly validate and advance past a serialized dictionary in `reader` without allocating
     /// any heap buffers. Returns the number of symbols (`0..=4096`).
     pub(crate) fn skip_wire(reader: &mut WireReader<'_>) -> Result<usize, CodecError> {
-        Ok(Self::parse_wire_slices(reader)?.map_or(0, |(_, n_syms, _, _, _)| n_syms))
+        Ok(Self::parse_wire_slices(reader)?.map_or(0, |(_, symbol_count, _, _, _)| symbol_count))
     }
 
     /// Deserialize and strictly validate a dictionary from `reader`.
     pub(crate) fn read_wire(reader: &mut WireReader<'_>) -> Result<Self, CodecError> {
-        let Some((width, n_syms, max_len, raw_lens, raw_bytes)) = Self::parse_wire_slices(reader)?
+        let Some((width, symbol_count, max_len, raw_lens, raw_bytes)) =
+            Self::parse_wire_slices(reader)?
         else {
             return Ok(Self::empty());
         };
-        let cap = sym_table_cap(width, n_syms);
-        let mut lens_pad = vec![0u8; cap];
-        lens_pad[..n_syms].copy_from_slice(raw_lens);
-        let mut table16 = vec![[0u8; 16]; cap];
-        let mut off = 0usize;
-        for i in 0..n_syms {
-            let l = usize::from(lens_pad[i]);
-            table16[i][..l].copy_from_slice(&raw_bytes[off..off + l]);
-            off += l;
+        let table_cap = symbol_table_capacity(width, symbol_count);
+        let mut lens_pad = vec![0u8; table_cap];
+        lens_pad[..symbol_count].copy_from_slice(raw_lens);
+        let mut table16 = vec![[0u8; 16]; table_cap];
+        let mut offset = 0usize;
+        for symbol_idx in 0..symbol_count {
+            let phrase_len = usize::from(lens_pad[symbol_idx]);
+            table16[symbol_idx][..phrase_len]
+                .copy_from_slice(&raw_bytes[offset..offset + phrase_len]);
+            offset += phrase_len;
         }
 
         Ok(Self {
             width,
             lens_pad,
             table16,
-            n_syms,
+            symbol_count,
             max_len,
         })
     }
 
     /// Validate a continuous per-row symbol stream (`offsets` holds token offsets) against every
-    /// row's expected residual length `res_len(r)`, dictionary bounds, and canonical `U12` tail
-    /// padding. Caller has already verified `payload.len() == self.payload_byte_len(total_tokens)`.
+    /// row's expected residual length `residual_len(row_id)`, dictionary bounds, and canonical
+    /// `U12` tail padding. Caller has already verified
+    /// `payload.len() == self.payload_byte_len(total_tokens)`.
     pub(crate) fn validate_rows_stream(
         &self,
         payload: &[u8],
         offsets: &[u32],
         num_rows: usize,
-        res_len: impl Fn(usize) -> usize,
+        residual_len: impl Fn(usize) -> usize,
     ) -> Result<(), CodecError> {
         let total_tokens = offsets[num_rows] as usize;
-        if total_tokens > 0 && self.n_syms == 0 {
+        if total_tokens > 0 && self.symbol_count == 0 {
             return Err(CodecError::CorruptBlock {
                 detail: "Sym residual present with empty symbol dictionary",
             });
         }
         match self.width {
-            SymWidth::U8 => {
-                for r in 0..num_rows {
-                    let expected = res_len(r);
-                    let comp = &payload[offsets[r] as usize..offsets[r + 1] as usize];
+            SymbolWidth::U8 => {
+                for row_id in 0..num_rows {
+                    let expected = residual_len(row_id);
+                    let compressed =
+                        &payload[offsets[row_id] as usize..offsets[row_id + 1] as usize];
                     if expected == 0 {
-                        if !comp.is_empty() {
+                        if !compressed.is_empty() {
                             return Err(CodecError::CorruptBlock {
                                 detail: "non-empty symbol payload for empty residual",
                             });
@@ -239,14 +245,14 @@ impl SymDict {
                         continue;
                     }
                     let mut decoded = 0u64;
-                    for &c in comp {
-                        let idx = usize::from(c);
-                        if idx >= self.n_syms {
+                    for &code in compressed {
+                        let symbol_idx = usize::from(code);
+                        if symbol_idx >= self.symbol_count {
                             return Err(CodecError::CorruptBlock {
                                 detail: "U8 symbol code out of dictionary bounds",
                             });
                         }
-                        decoded += u64::from(self.lens_pad[idx]);
+                        decoded += u64::from(self.lens_pad[symbol_idx]);
                     }
                     if decoded != expected as u64 {
                         return Err(CodecError::CorruptBlock {
@@ -255,18 +261,18 @@ impl SymDict {
                     }
                 }
             }
-            SymWidth::U12 => {
+            SymbolWidth::U12 => {
                 if (total_tokens & 1) == 1 && (payload[payload.len() - 1] >> 4) != 0 {
                     return Err(CodecError::CorruptBlock {
                         detail: "non-zero padding nibble after trailing U12 symbol code",
                     });
                 }
-                for r in 0..num_rows {
-                    let expected = res_len(r);
-                    let mut t = offsets[r] as usize;
-                    let te = offsets[r + 1] as usize;
+                for row_id in 0..num_rows {
+                    let expected = residual_len(row_id);
+                    let mut token_idx = offsets[row_id] as usize;
+                    let token_end = offsets[row_id + 1] as usize;
                     if expected == 0 {
-                        if t != te {
+                        if token_idx != token_end {
                             return Err(CodecError::CorruptBlock {
                                 detail: "non-empty symbol payload for empty residual",
                             });
@@ -274,37 +280,41 @@ impl SymDict {
                         continue;
                     }
                     let mut decoded = 0u64;
-                    if t < te && (t & 1) != 0 {
-                        let c = read_u12_token(payload, t);
-                        if c >= self.n_syms {
+                    if token_idx < token_end && (token_idx & 1) != 0 {
+                        let code = read_u12_token(payload, token_idx);
+                        if code >= self.symbol_count {
                             return Err(CodecError::CorruptBlock {
                                 detail: "U12 symbol code out of dictionary bounds",
                             });
                         }
-                        decoded += u64::from(self.lens_pad[c]);
-                        t += 1;
+                        decoded += u64::from(self.lens_pad[code]);
+                        token_idx += 1;
                     }
-                    let mut b = (((t as u64) * 3) >> 1) as usize;
-                    while t + 2 <= te {
-                        let (c0, c1) =
-                            unpack_u12_pair([payload[b], payload[b + 1], payload[b + 2]]);
-                        if c0 >= self.n_syms || c1 >= self.n_syms {
+                    let mut byte_pos = (((token_idx as u64) * 3) >> 1) as usize;
+                    while token_idx + 2 <= token_end {
+                        let (code0, code1) = unpack_u12_pair([
+                            payload[byte_pos],
+                            payload[byte_pos + 1],
+                            payload[byte_pos + 2],
+                        ]);
+                        if code0 >= self.symbol_count || code1 >= self.symbol_count {
                             return Err(CodecError::CorruptBlock {
                                 detail: "U12 symbol code out of dictionary bounds",
                             });
                         }
-                        decoded += u64::from(self.lens_pad[c0]) + u64::from(self.lens_pad[c1]);
-                        b += 3;
-                        t += 2;
+                        decoded +=
+                            u64::from(self.lens_pad[code0]) + u64::from(self.lens_pad[code1]);
+                        byte_pos += 3;
+                        token_idx += 2;
                     }
-                    if t < te {
-                        let c = read_u12_token(payload, t);
-                        if c >= self.n_syms {
+                    if token_idx < token_end {
+                        let code = read_u12_token(payload, token_idx);
+                        if code >= self.symbol_count {
                             return Err(CodecError::CorruptBlock {
                                 detail: "trailing U12 symbol code out of dictionary bounds",
                             });
                         }
-                        decoded += u64::from(self.lens_pad[c]);
+                        decoded += u64::from(self.lens_pad[code]);
                     }
                     if decoded != expected as u64 {
                         return Err(CodecError::CorruptBlock {
@@ -325,94 +335,97 @@ mod tests {
 
     #[test]
     fn read_wire_rejects_malformed_dictionaries() {
-        // n_syms = 4097 (> 4096)
+        // symbol_count = 4097 (> 4096)
         let mut buf = (4097u16).to_le_bytes().to_vec();
         buf.extend_from_slice(&[0, 1]);
-        let mut r = WireReader::new(&buf);
+        let mut reader = WireReader::new(&buf);
         assert!(matches!(
-            SymDict::read_wire(&mut r),
+            SymbolTable::read_wire(&mut reader),
             Err(CodecError::CorruptBlock { .. })
         ));
 
-        // max_len = 0 with n_syms = 1
-        let mut r = WireReader::new(&[1, 0, 0, 0, 1, b'a']);
+        // max_len = 0 with symbol_count = 1
+        let mut reader = WireReader::new(&[1, 0, 0, 0, 1, b'a']);
         assert!(matches!(
-            SymDict::read_wire(&mut r),
+            SymbolTable::read_wire(&mut reader),
             Err(CodecError::CorruptBlock { .. })
         ));
 
         // max_len = 17 (> 16)
-        let mut r = WireReader::new(&[1, 0, 0, 17, 1, b'a']);
+        let mut reader = WireReader::new(&[1, 0, 0, 17, 1, b'a']);
         assert!(matches!(
-            SymDict::read_wire(&mut r),
+            SymbolTable::read_wire(&mut reader),
             Err(CodecError::CorruptBlock { .. })
         ));
 
         // non-canonical max_len (claims 8, longest phrase is 1)
-        let mut r = WireReader::new(&[1, 0, 0, 8, 1, b'a']);
+        let mut reader = WireReader::new(&[1, 0, 0, 8, 1, b'a']);
         assert!(matches!(
-            SymDict::read_wire(&mut r),
+            SymbolTable::read_wire(&mut reader),
             Err(CodecError::CorruptBlock {
                 detail: "symbol dictionary max_len does not match phrases"
             })
         ));
 
         // symbol length = 0
-        let mut r = WireReader::new(&[1, 0, 0, 8, 0]);
+        let mut reader = WireReader::new(&[1, 0, 0, 8, 0]);
         assert!(matches!(
-            SymDict::read_wire(&mut r),
+            SymbolTable::read_wire(&mut reader),
             Err(CodecError::CorruptBlock { .. })
         ));
 
-        // invalid wtag = 2
-        let mut r = WireReader::new(&[1, 0, 2, 8, 1, b'a']);
+        // invalid width_tag = 2
+        let mut reader = WireReader::new(&[1, 0, 2, 8, 1, b'a']);
         assert!(matches!(
-            SymDict::read_wire(&mut r),
+            SymbolTable::read_wire(&mut reader),
             Err(CodecError::InvalidTag { tag: 2, .. })
         ));
 
         // 1-symbol U12 dictionary allocates only the smallest power-of-two tier (16 entries).
-        let mut r = WireReader::new(&[1, 0, 1, 1, 1, b'a']);
-        let d = SymDict::read_wire(&mut r).expect("1-symbol U12 dict should parse");
-        assert_eq!(d.width, SymWidth::U12);
-        assert_eq!(d.table_cap(), 16);
-        let mut r2 = WireReader::new(&[1, 0, 1, 1, 1, b'a']);
-        assert_eq!(SymDict::skip_wire(&mut r2).expect("skip_wire"), 1);
+        let mut reader = WireReader::new(&[1, 0, 1, 1, 1, b'a']);
+        let dict = SymbolTable::read_wire(&mut reader).expect("1-symbol U12 dict should parse");
+        assert_eq!(dict.width, SymbolWidth::U12);
+        assert_eq!(dict.table_cap(), 16);
+        let mut skip_reader = WireReader::new(&[1, 0, 1, 1, 1, b'a']);
+        assert_eq!(
+            SymbolTable::skip_wire(&mut skip_reader).expect("skip_wire"),
+            1
+        );
     }
 
     #[test]
     fn seed_dictionary_wire_roundtrip_lazy_encoder_and_u12_universal_bytes() {
         // Build a rich ASCII corpus with 500+ distinct repeated 8-byte words so U12 wins cleanly.
         let words: Vec<String> = (0..600)
-            .map(|w| {
-                let mut s = String::with_capacity(8);
-                let mut x = (w as u32).wrapping_mul(2_654_435_761) ^ 0x5A3C_1E7D;
+            .map(|word_idx| {
+                let mut word = String::with_capacity(8);
+                let mut state = (word_idx as u32).wrapping_mul(2_654_435_761) ^ 0x5A3C_1E7D;
                 for _ in 0..8 {
-                    let c = b'a' + (x % 26) as u8;
-                    s.push(c as char);
-                    x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    let ascii_byte = b'a' + (state % 26) as u8;
+                    word.push(ascii_byte as char);
+                    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
                 }
-                s
+                word
             })
             .collect();
         let rows: Vec<String> = (0..2048)
-            .map(|i| {
+            .map(|row_idx| {
                 format!(
                     "{}/{}/{}/{}/{}/{}/{}/{}",
-                    words[(i * 7) % words.len()],
-                    words[(i * 13 + 3) % words.len()],
-                    words[(i * 19 + 11) % words.len()],
-                    words[(i * 29 + 17) % words.len()],
-                    words[(i * 37 + 23) % words.len()],
-                    words[(i * 43 + 31) % words.len()],
-                    words[(i * 53 + 41) % words.len()],
-                    words[(i * 61 + 47) % words.len()],
+                    words[(row_idx * 7) % words.len()],
+                    words[(row_idx * 13 + 3) % words.len()],
+                    words[(row_idx * 19 + 11) % words.len()],
+                    words[(row_idx * 29 + 17) % words.len()],
+                    words[(row_idx * 37 + 23) % words.len()],
+                    words[(row_idx * 43 + 31) % words.len()],
+                    words[(row_idx * 53 + 41) % words.len()],
+                    words[(row_idx * 61 + 47) % words.len()],
                 )
             })
             .collect();
         let refs: Vec<&[u8]> = rows.iter().map(String::as_bytes).collect();
         let seed = SeedDictionary::train(&refs, &CodecConfig::default());
-        assert_eq!(seed.sym_width(), SymWidth::U12);
+        assert_eq!(seed.symbol_width(), SymbolWidth::U12);
 
         // U12 seed must cover ALL 256 byte values even though training rows were pure ASCII.
         let all_bytes: Vec<u8> = (0u8..=255).collect();
@@ -422,8 +435,8 @@ mod tests {
         assert_eq!(wire.len(), seed.compressed_bytes());
         let restored = SeedDictionary::from_bytes(&wire).expect("seed roundtrip should succeed");
         assert_eq!(restored.fingerprint(), seed.fingerprint());
-        assert_eq!(restored.sym_count(), seed.sym_count());
-        assert_eq!(restored.sym_width(), seed.sym_width());
+        assert_eq!(restored.symbol_count(), seed.symbol_count());
+        assert_eq!(restored.symbol_width(), seed.symbol_width());
         // Encoder must remain lazily uninitialized after `from_bytes` until requested.
         assert!(restored.encoder.get().is_none());
         assert!(restored.encoder().covers_all_bytes(&all_bytes));
