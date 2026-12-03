@@ -1,7 +1,9 @@
-//! FRSE (Framed Residual String Encoding) — portable-SIMD columnar string compression
-//! (`fearless_simd`) with strict `O(1)` random access, SQL `NULL` validity bitmaps, flat-buffer
-//! columnar I/O, optional CRC32C integrity checksums, zero-copy borrowed views, and
-//! compressed-domain query execution.
+//! FRSE (Framed Residual String Encoding): adaptive, queryable string-column compression for
+//! analytical engines and file formats.
+//!
+//! Strict `O(1)` random access, compressed-domain query execution, SQL `NULL` validity bitmaps,
+//! flat-buffer columnar I/O, optional CRC32C integrity checksums, zero-copy borrowed views, and
+//! portable SIMD via `fearless_simd`.
 //!
 //! Public API: [`FrseCodec`], [`FrseBlock`], [`FrseBlockRef`], [`SeedDictionary`],
 //! [`CodecConfig`], [`ReadOptions`], [`DecodeLimits`], [`CodecScratch`],

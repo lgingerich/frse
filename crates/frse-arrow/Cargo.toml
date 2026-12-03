@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Zero-unsafe Apache Arrow integration for FRSE columnar string compression"
+description = "Apache Arrow integration for FRSE: adaptive, queryable string-column compression"
 keywords = ["compression", "columnar", "arrow", "string", "frse"]
 categories = ["compression", "database", "encoding"]
 

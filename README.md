@@ -1,6 +1,6 @@
 # FRSE — Framed Residual String Encoding
 
-**FRSE** *(pronounced "freeze")* is a compression format for string columns in analytical databases, file formats, and query engines. One encoding adapts to whatever the column holds, and the data stays queryable while compressed.
+**FRSE** *(pronounced "freeze")* is adaptive, queryable string-column compression for analytical engines and file formats. One encoding fits itself to whatever each column holds, and the data stays filterable and randomly accessible while compressed.
 
 ## Why
 
