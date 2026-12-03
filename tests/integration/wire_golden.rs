@@ -236,7 +236,7 @@ fn frse_block_ref_zero_copy_fast_paths_and_full_parity() {
     }
 }
 
-/// Cross-language pinned golden binary test vectors matching `WIRE_FORMAT.md`.
+/// Cross-language pinned golden binary test vectors matching `docs/WIRE_FORMAT.md`.
 ///
 /// Any unintentional wire format, CRC32C, or 128-bit SipHash fingerprint drift immediately fails
 /// this test.

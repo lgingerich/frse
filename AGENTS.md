@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Read `ARCHITECTURE.md` before non-trivial changes.
+Read `docs/ARCHITECTURE.md` before non-trivial changes.
 
 ## Workflow & Behavior
 - Ask before assuming when requirements, architecture, or intent are unclear.

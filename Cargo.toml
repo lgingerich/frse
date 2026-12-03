@@ -8,7 +8,7 @@ description = "Portable-SIMD columnar string compression with strict O(1) random
 readme = "README.md"
 keywords = ["compression", "columnar", "simd", "string", "database"]
 categories = ["compression", "database", "encoding", "algorithms"]
-exclude = ["benches/data/", "fuzz/artifacts/", "fuzz/corpus/", "FUNDAMENTALS.md"]
+exclude = ["benches/data/", "fuzz/artifacts/", "fuzz/corpus/", "docs/FUNDAMENTALS.md"]
 
 [dependencies]
 fearless_simd = "1.3.0"

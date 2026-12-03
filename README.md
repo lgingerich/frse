@@ -95,7 +95,7 @@ The name describes the design: each value is split into a shared **frame** and a
 1. **Frame:** what rows share. Repeated whole values go into a dictionary (`WholeDictionary`); common prefixes are factored out across sorted runs (`Stride8Prefix`) or unsorted rows (`PrefixDictionary`); or there is no frame at all (`Direct`).
 2. **Residual:** what is left of each row, compressed with the tightest fit for the block: a fixed-delimiter template for UUIDs and timestamps (`SkeletonNibble16`), 4-bit or 6-bit packing for small alphabets like hex and Base64 (`Nibble16`, `Radix64`), learned phrase compression for text (`Symbol`), or stored as-is (`Raw`).
 
-The encoder picks both halves by trying candidates on a sample of the block. Reading a row takes at most one frame lookup plus that row's own residual, which is why random access stays `O(1)` for every combination. See [ARCHITECTURE.md](ARCHITECTURE.md) for details.
+The encoder picks both halves by trying candidates on a sample of the block. Reading a row takes at most one frame lookup plus that row's own residual, which is why random access stays `O(1)` for every combination. See [ARCHITECTURE.md](docs/ARCHITECTURE.md) for details.
 
 ## Development
 
@@ -108,9 +108,9 @@ cargo bench --bench frse -- real92          # benchmark on 92 real-world columns
 
 ## Documentation
 
-- [ARCHITECTURE.md](ARCHITECTURE.md) — Module boundaries, internal design, and invariants.
-- [WIRE_FORMAT.md](WIRE_FORMAT.md) — Normative binary format specification and golden test vectors.
-- [RESEARCH_LOG.md](RESEARCH_LOG.md) — Experimental logs and benchmark history.
+- [ARCHITECTURE.md](docs/ARCHITECTURE.md) — Module boundaries, internal design, and invariants.
+- [WIRE_FORMAT.md](docs/WIRE_FORMAT.md) — Normative binary format specification and golden test vectors.
+- [RESEARCH_LOG.md](docs/RESEARCH_LOG.md) — Experimental logs and benchmark history.
 
 ## License
 

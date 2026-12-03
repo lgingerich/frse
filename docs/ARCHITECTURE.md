@@ -1,6 +1,6 @@
 # Architecture
 
-Project-specific architecture and invariants for `FrseCodec`. Universal Rust workflow lives in [AGENTS.md](AGENTS.md). The normative binary specification and golden test vectors live in [WIRE_FORMAT.md](WIRE_FORMAT.md).
+Project-specific architecture and invariants for `FrseCodec`. Universal Rust workflow lives in [AGENTS.md](../AGENTS.md). The normative binary specification and golden test vectors live in [WIRE_FORMAT.md](WIRE_FORMAT.md).
 
 ## Purpose
 
