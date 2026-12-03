@@ -8,7 +8,9 @@ use std::ops::ControlFlow;
 use super::decode::{read_u12_token, unpack_u12_pair};
 use super::{MAX_SYMS, SymDict, SymWidth};
 use crate::util::bitmap::{active_word, set_bit};
-use crate::util::bytes::{ascii_contains_ignore_case, ascii_eq_ignore_case, slice_contains};
+use crate::util::bytes::{
+    ascii_contains_ignore_case, ascii_eq_ignore_case, lcp_len, slice_contains,
+};
 
 /// Three-way first-token verdict for O(1) compressed-domain equality, prefix, and range filtering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -641,21 +643,77 @@ pub(crate) fn scan_sym_verdicts(
     }
 }
 
-/// Exact token-stream equality over two `n_toks`-token slices of a continuous `U12` stream.
-#[inline(always)]
-pub(crate) fn sym_u12_tokens_eq(payload: &[u8], sa: usize, sb: usize, n_toks: usize) -> bool {
-    if (sa & 1) == 0 && (sb & 1) == 0 && (n_toks & 1) == 0 {
-        let ba = (sa * 3) >> 1;
-        let bb = (sb * 3) >> 1;
-        let blen = (n_toks * 3) >> 1;
-        return payload[ba..ba + blen] == payload[bb..bb + blen];
-    }
-    for k in 0..n_toks {
-        if read_u12_token(payload, sa + k) != read_u12_token(payload, sb + k) {
+/// Exact decoded-byte equality between two compressed `Sym` token ranges `[sa..ea)` and
+/// `[sb..eb)`.
+///
+/// Fast-skips identical aligned tokens without dictionary lookups (preserving word-wise speed on
+/// canonically encoded rows) and resolves differing tokens by comparing decoded phrase slices
+/// without allocating, ensuring exactness even on non-greedy or adversarially crafted wires.
+#[inline]
+pub(crate) fn sym_streams_eq(
+    dict: &SymDict,
+    payload: &[u8],
+    mut sa: usize,
+    ea: usize,
+    mut sb: usize,
+    eb: usize,
+) -> bool {
+    let mut pa: &[u8] = &[];
+    let mut pb: &[u8] = &[];
+    loop {
+        if pa.is_empty() && pb.is_empty() {
+            match dict.width {
+                SymWidth::U8 => {
+                    let skip = lcp_len(&payload[sa..ea], &payload[sb..eb]);
+                    sa += skip;
+                    sb += skip;
+                }
+                SymWidth::U12 => {
+                    while sa < ea && sb < eb {
+                        let ca = read_u12_token(payload, sa);
+                        let cb = read_u12_token(payload, sb);
+                        if ca != cb {
+                            pa = dict.phrase(ca);
+                            pb = dict.phrase(cb);
+                            sa += 1;
+                            sb += 1;
+                            break;
+                        }
+                        sa += 1;
+                        sb += 1;
+                    }
+                }
+            }
+            if pa.is_empty() && pb.is_empty() {
+                if sa == ea || sb == eb {
+                    return sa == ea && sb == eb;
+                }
+                pa = dict.phrase(sym_code_at(dict, payload, sa));
+                pb = dict.phrase(sym_code_at(dict, payload, sb));
+                sa += 1;
+                sb += 1;
+            }
+        } else if pa.is_empty() {
+            if sa == ea {
+                return false;
+            }
+            pa = dict.phrase(sym_code_at(dict, payload, sa));
+            sa += 1;
+        } else if pb.is_empty() {
+            if sb == eb {
+                return false;
+            }
+            pb = dict.phrase(sym_code_at(dict, payload, sb));
+            sb += 1;
+        }
+
+        let n = pa.len().min(pb.len());
+        if pa[..n] != pb[..n] {
             return false;
         }
+        pa = &pa[n..];
+        pb = &pb[n..];
     }
-    true
 }
 
 /// Shared 64-row super-block NFA `CONTAINS` driver parameterized by `(scan_super, scan_row,

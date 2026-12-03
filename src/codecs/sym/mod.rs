@@ -24,7 +24,7 @@ pub(crate) use query::{
     scan_sym_verdicts, sym_early_exit_cmp, sym_early_exit_ends_with,
     sym_early_exit_ends_with_ignore_ascii_case, sym_early_exit_eq,
     sym_early_exit_eq_ignore_ascii_case, sym_early_exit_starts_with,
-    sym_early_exit_starts_with_ignore_ascii_case, sym_u12_tokens_eq,
+    sym_early_exit_starts_with_ignore_ascii_case, sym_streams_eq,
 };
 pub(crate) use train::{SymScratchSlot, release_sym_thread_scratch};
 

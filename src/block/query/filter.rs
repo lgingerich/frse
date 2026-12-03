@@ -2252,7 +2252,7 @@ mod tests {
                 };
                 row_ids.push(id);
             }
-            let ids = MiniBlockIds::encode(&row_ids, distinct);
+            let ids = MiniBlockIds::encode(&row_ids, distinct).unwrap();
             assert_eq!(
                 ids.bit_width(),
                 bw,

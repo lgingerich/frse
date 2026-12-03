@@ -12,22 +12,17 @@ Tracking items from the December 2026 architecture and production-readiness revi
 - **#7 Unified phrase index & single greedy parser:** Extracted shared `sym/index.rs` (`PhraseIndex` + `Short2Map`) and unified `sym/encode.rs` into one generic `encode_with<L: Short2Lookup>`.
 - **#8 Typed `Verdict`, `in_mask` pushdown & full SQL query surface:** Added `enum Verdict { Reject, Accept, Undecided }`, active selection-mask pushdown (`in_mask: Option<&[u64]>`), SQL 3-valued nullability, full comparison/range/IN/ends-with/ASCII-CI/pluggable-collation filters, lazily cached zone-map + `O(1)` alphabet block pruning, and pluggable batch hashing (`hash_all` / `hash_all_with`).
 - **#10–#12 & #17 API & Ecosystem Readiness:** Removed `WarehouseProfiler`, removed `AblationFlags`, added fallible `Result<FrseBlock, CodecError>` encode APIs, flat-buffer `i32`/`u32`/`i64` offset inputs, range/indices late materialization, dedicated zero-`unsafe` `crates/frse-arrow` workspace crate (`FrseCodecArrowExt` / `FrseBlockArrowExt` for `StringArray`, `LargeStringArray`, `BinaryArray`, `LargeBinaryArray`, `StringViewArray`, `BinaryViewArray`, `DictionaryArray`), `cargo-fuzz` targets, `proptest` differential suites, and relaxed MSRV to Rust `1.89.0` with a CI check.
+- **Streaming `row_eq` on `Sym` blocks:** Replaced raw compressed-token comparison in `FrseBlock::row_eq` with zero-allocation streaming `sym_streams_eq`, fast-skipping identical aligned tokens while resolving differing token boundaries by decoded phrase bytes (exact even on non-greedy / adversarially crafted `U8` and `U12` wires).
 
 ## Remaining Open Items
 
-### 1. `row_eq` on adversarially crafted `Sym` payloads
+### 1. Blocks exceeding 4 GiB uncompressed (`u32::MAX`)
 
-- **Where:** `src/block/query/scalar.rs` (`FrseBlock::row_eq`).
-- **Note:** On `Sym` blocks, `row_eq` compares compressed byte slices when prefixes match. Blocks produced by `FrseCodec::encode*` use deterministic greedy longest-match encoding so equal residuals always have identical wire bytes; an adversarially crafted `FRSE` wire could spell the same residual with two different valid symbol sequences.
-- **Status:** Accepted tradeoff (checking canonical greedy parses in `from_bytes` would require re-encoding every row on load).
+- **Where:** `src/util/input.rs`, `src/block/mod.rs` (`CodecError::LimitExceeded`), `src/codecs/mini_block.rs`.
+- **Note:** Individual `FRSE` blocks cap `num_rows` and `total_raw_bytes` at `u32::MAX` (4 GiB) so in-memory row offsets remain 4 bytes/row (`Vec<u32>`). Inputs exceeding 4 GiB are cleanly rejected with `CodecError::LimitExceeded` (covered by integration tests in `tests/integration/columnar_io.rs`), and `MiniBlockIds::encode` guards against packed-ID `u32` overflow by falling back to `Direct`. Callers with multi-gigabyte columns should partition into standard 64 KB–16 MB columnar pages framed by their host container format.
+- **Status:** Under review / design boundary for columnar page compression.
 
-### 2. Blocks exceeding 4 GiB uncompressed (`u32::MAX`)
-
-- **Where:** `src/util/input.rs`, `src/block/mod.rs` (`CodecError::LimitExceeded`).
-- **Note:** Individual `FRSE` blocks cap `num_rows` and `total_raw_bytes` at `u32::MAX` (4 GiB) so in-memory row offsets remain 4 bytes/row (`Vec<u32>`). Inputs exceeding 4 GiB are cleanly rejected with `CodecError::LimitExceeded` rather than panicking or truncating; callers with multi-gigabyte columns should partition into standard 64 KB–16 MB columnar pages framed by their host container format.
-- **Status:** Accepted design boundary for columnar page compression.
-
-### 3. Optional pedantic function-size clippy lints
+### 2. Optional pedantic function-size clippy lints
 
 - **Where:** `clippy.toml`.
 - **Note:** Enabling pedantic `too_many_lines` / `cognitive_complexity` lints across large SIMD/filter dispatch functions remains an optional polish step.

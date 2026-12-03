@@ -925,3 +925,140 @@ fn rejects_reserved_ext_flags_and_non_canonical_mini_block_alphabet_skeleton() {
         corrupt("skeleton template has zero variable positions")
     );
 }
+
+/// `row_eq` must compare decoded row content even when an adversarial/non-greedy `Sym` wire
+/// spells the same bytes with different valid symbol sequences (both `U8` and `U12`, including
+/// mixed token-offset parity and `PrefixDict + Sym`).
+#[test]
+fn row_eq_handles_non_canonical_sym_tokenizations() {
+    // 6-symbol dictionary with overlapping phrases:
+    //   0 = "a", 1 = "b", 2 = "c", 3 = "ab", 4 = "bc", 5 = "d"
+    let push_dict = |w: &mut Vec<u8>, wtag: u8| {
+        w.extend_from_slice(&6u16.to_le_bytes());
+        w.push(wtag);
+        w.push(2); // max_len
+        w.extend_from_slice(&[1, 1, 1, 2, 2, 1]);
+        w.extend_from_slice(b"abcabbcd");
+    };
+
+    // Rows (note odd/even token counts to exercise both U12 parities):
+    //   0: "abc"  -> [3 ("ab"), 2 ("c")]             (2 tokens, off 0)
+    //   1: "abc"  -> [0 ("a"), 4 ("bc")]             (2 tokens, off 2)
+    //   2: "abc"  -> [0 ("a"), 1 ("b"), 2 ("c")]     (3 tokens, off 4)
+    //   3: "abc"  -> [3 ("ab"), 2 ("c")]             (2 tokens, off 7 — odd start!)
+    //   4: "abd"  -> [3 ("ab"), 5 ("d")]             (2 tokens, off 9 — odd start!)
+    //   5: "aba"  -> [0 ("a"), 1 ("b"), 0 ("a")]     (3 tokens, off 11 — odd start!)
+    //   6: "abca" -> [3 ("ab"), 2 ("c"), 0 ("a")]    (3 tokens, off 14)
+    let expected: [&[u8]; 7] = [b"abc", b"abc", b"abc", b"abc", b"abd", b"aba", b"abca"];
+    let row_tokens: [&[u16]; 7] = [
+        &[3, 2],
+        &[0, 4],
+        &[0, 1, 2],
+        &[3, 2],
+        &[3, 5],
+        &[0, 1, 0],
+        &[3, 2, 0],
+    ];
+    let row_lens: Vec<u8> = expected.iter().map(|r| r.len() as u8).collect();
+    let tok_counts: Vec<u8> = row_tokens.iter().map(|t| t.len() as u8).collect();
+
+    let pack_u12 = |tokens: &[u16]| -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i + 2 <= tokens.len() {
+            let c0 = tokens[i];
+            let c1 = tokens[i + 1];
+            out.push(c0 as u8);
+            out.push(((c0 >> 8) as u8) | ((c1 as u8) << 4));
+            out.push((c1 >> 4) as u8);
+            i += 2;
+        }
+        if i < tokens.len() {
+            let c0 = tokens[i];
+            out.push(c0 as u8);
+            out.push((c0 >> 8) as u8);
+        }
+        out
+    };
+    let flat_tokens: Vec<u16> = row_tokens.iter().copied().flatten().copied().collect();
+
+    for (label, wtag, payload) in [
+        (
+            "Direct+U8",
+            0u8,
+            flat_tokens.iter().map(|&t| t as u8).collect::<Vec<u8>>(),
+        ),
+        ("Direct+U12", 1u8, pack_u12(&flat_tokens)),
+    ] {
+        let mut wire = Vec::new();
+        push_header(
+            &mut wire,
+            header_flags(AnchorMode::Direct, false, false, ResidualMode::Sym, false),
+            expected.len() as u32,
+        );
+        push_dict(&mut wire, wtag);
+        wire.push(1);
+        wire.extend_from_slice(&row_lens);
+        wire.push(1);
+        wire.extend_from_slice(&tok_counts);
+        wire.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        wire.extend_from_slice(&payload);
+
+        let Ok(blk) = FrseBlock::from_bytes(&wire, None) else {
+            panic!("{label}: valid non-greedy Sym wire must deserialize");
+        };
+        let mut row_buf = Vec::new();
+        for (i, &exp) in expected.iter().enumerate() {
+            blk.decode_row(i, &mut row_buf);
+            assert_eq!(row_buf.as_slice(), exp, "{label}: decode_row({i})");
+        }
+        for i in 0..expected.len() {
+            for j in 0..expected.len() {
+                assert_eq!(
+                    blk.row_eq(i, j),
+                    expected[i] == expected[j],
+                    "{label}: row_eq({i}, {j})"
+                );
+            }
+        }
+    }
+
+    // PrefixDict + Sym (U8) with shared prefix "pre_" and differently tokenized residuals:
+    //   0: "pre_abc" -> anchor 1 ("pre_") + [3 ("ab"), 2 ("c")]
+    //   1: "pre_abc" -> anchor 1 ("pre_") + [0 ("a"), 4 ("bc")]
+    //   2: "pre_abd" -> anchor 1 ("pre_") + [3 ("ab"), 5 ("d")]
+    let mut pref_wire = Vec::new();
+    push_header(
+        &mut pref_wire,
+        header_flags(
+            AnchorMode::PrefixDict,
+            false,
+            false,
+            ResidualMode::Sym,
+            false,
+        ),
+        3,
+    );
+    push_dict(&mut pref_wire, 0);
+    // Anchor table: anchor 0 = "", anchor 1 = "pre_"
+    pref_wire.extend_from_slice(&2u32.to_le_bytes());
+    pref_wire.extend_from_slice(&[1, 0, 4]);
+    pref_wire.extend_from_slice(&4u32.to_le_bytes());
+    pref_wire.extend_from_slice(b"pre_");
+    // row_lens = [7, 7, 7]
+    pref_wire.extend_from_slice(&[1, 7, 7, 7]);
+    // row_anchors = [1, 1, 1]
+    pref_wire.extend_from_slice(&[1, 1, 1]);
+    // tok_counts = [2, 2, 2], payload = [3, 2, 0, 4, 3, 5]
+    pref_wire.extend_from_slice(&[1, 2, 2, 2]);
+    pref_wire.extend_from_slice(&6u32.to_le_bytes());
+    pref_wire.extend_from_slice(&[3, 2, 0, 4, 3, 5]);
+
+    let Ok(blk) = FrseBlock::from_bytes(&pref_wire, None) else {
+        panic!("PrefixDict+U8: valid non-greedy Sym wire must deserialize");
+    };
+    assert!(blk.row_eq(0, 1));
+    assert!(blk.row_eq(1, 0));
+    assert!(!blk.row_eq(0, 2));
+    assert!(!blk.row_eq(1, 2));
+}

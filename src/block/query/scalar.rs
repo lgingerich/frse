@@ -6,8 +6,8 @@ use std::cmp::Ordering;
 use super::super::{BlockData, FrseBlock, ResidualData, raw_row_span, row_len, skel_row_span};
 use crate::codecs::mini_block::GroupKind;
 use crate::codecs::sym::{
-    SymWidth, sym_early_exit_cmp, sym_early_exit_ends_with, sym_early_exit_eq,
-    sym_early_exit_starts_with, sym_u12_tokens_eq,
+    sym_early_exit_cmp, sym_early_exit_ends_with, sym_early_exit_eq, sym_early_exit_starts_with,
+    sym_streams_eq,
 };
 use crate::util::bitmap::{is_valid_bit, validity_word};
 use crate::util::bytes::{fnv1a_64, slice_contains};
@@ -111,7 +111,7 @@ impl FrseBlock {
         }
     }
 
-    /// Exact row-to-row equality (`WholeDict` ID compare or canonical compressed-token compare)
+    /// Exact row-to-row equality (`WholeDict` ID compare or compressed-domain streaming compare)
     /// with SQL `NULL` semantics: returns `false` if either `id_a` or `id_b` is `NULL` (even when
     /// `id_a == id_b`).
     #[inline]
@@ -165,13 +165,7 @@ impl FrseBlock {
                         } => {
                             let (sa, ea) = (offsets[id_a] as usize, offsets[id_a + 1] as usize);
                             let (sb, eb) = (offsets[id_b] as usize, offsets[id_b + 1] as usize);
-                            if ea - sa != eb - sb {
-                                return false;
-                            }
-                            return match dict.width {
-                                SymWidth::U8 => payload[sa..ea] == payload[sb..eb],
-                                SymWidth::U12 => sym_u12_tokens_eq(payload, sa, sb, ea - sa),
-                            };
+                            return sym_streams_eq(dict, payload, sa, ea, sb, eb);
                         }
                         ResidualData::SkeletonNibble16 {
                             skeleton,

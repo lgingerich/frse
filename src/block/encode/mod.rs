@@ -199,9 +199,14 @@ impl FrseBlock {
         // All-NULL block: store compactly as `WholeDict` (1 constant `""` anchor -> 4B per 64 rows)
         // for `>= 16` rows, or `Direct + Empty` for tiny blocks.
         if rows.null_count() == num_rows {
-            if num_rows >= 16 {
-                return Self::encode_whole_dict(rows, config, seed, scratch);
-            }
+            let rows = if num_rows >= 16 {
+                match Self::encode_whole_dict(rows, config, seed, scratch) {
+                    Ok(blk) => return blk,
+                    Err(rows) => rows,
+                }
+            } else {
+                rows
+            };
             let (row_out_offsets, total_raw_bytes) = collect_row_offsets(&rows);
             let (validity, null_count) = rows.into_validity();
             return Self::finish_direct(
@@ -226,7 +231,24 @@ impl FrseBlock {
             seed,
             scratch.as_deref_mut(),
         ) {
-            AnchorChoice::WholeDict => Self::encode_whole_dict(rows, config, seed, scratch),
+            AnchorChoice::WholeDict => {
+                match Self::encode_whole_dict(rows, config, seed, scratch.as_deref_mut()) {
+                    Ok(blk) => blk,
+                    Err(rows) => {
+                        let (row_out_offsets, total_raw_bytes) = collect_row_offsets(&rows);
+                        Self::encode_direct(
+                            rows,
+                            &sample.radix,
+                            row_out_offsets,
+                            total_raw_bytes,
+                            config,
+                            seed,
+                            None,
+                            scratch,
+                        )
+                    }
+                }
+            }
             AnchorChoice::Stride8Prefix(trained_sym) => {
                 let (row_out_offsets, total_raw_bytes) = collect_row_offsets(&rows);
                 Self::encode_stride8_prefix(
@@ -297,7 +319,7 @@ impl FrseBlock {
         config: &CodecConfig,
         seed: Option<&SeedDictionary>,
         scratch: Option<&mut SymScratchSlot>,
-    ) -> Self {
+    ) -> Result<Self, R> {
         let num_rows = rows.len();
         let mut anchor_data = Vec::new();
         let mut anchor_offsets = Vec::with_capacity(512);
@@ -347,7 +369,9 @@ impl FrseBlock {
         }
 
         let distinct = anchor_offsets.len() - 1;
-        let mini = MiniBlockIds::encode(&ids, distinct);
+        let Some(mini) = MiniBlockIds::encode(&ids, distinct) else {
+            return Err(rows);
+        };
 
         let n_groups = mini.group_count();
         let mut group_out_offsets = Vec::with_capacity(n_groups + 1);
@@ -405,7 +429,7 @@ impl FrseBlock {
             wire_bytes: 0,
         };
         blk.wire_bytes = blk.compute_wire_bytes();
-        blk
+        Ok(blk)
     }
 
     #[allow(clippy::too_many_arguments)]

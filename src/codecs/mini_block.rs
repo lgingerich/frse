@@ -47,8 +47,11 @@ const fn id_bit_width(distinct: usize) -> u8 {
 }
 
 impl MiniBlockIds {
+    /// Encode dictionary IDs into 64-row mini-blocks.
+    ///
+    /// Returns `None` if the bit-packed payload would exceed the `u32::MAX` wire length limit.
     #[must_use]
-    pub(crate) fn encode(ids: &[u32], distinct: usize) -> Self {
+    pub(crate) fn encode(ids: &[u32], distinct: usize) -> Option<Self> {
         let bit_width = id_bit_width(distinct);
         let bw = usize::from(bit_width);
         let n_groups = ids.len().div_ceil(64);
@@ -64,8 +67,9 @@ impl MiniBlockIds {
                 group_const.push(first);
                 group_offsets.push(0);
             } else {
+                let group_off = u32::try_from(packed_data.len()).ok()?;
                 group_const.push(PACKED_GROUP);
-                group_offsets.push(packed_data.len() as u32);
+                group_offsets.push(group_off);
                 if bw == 8 {
                     packed_data.extend(ids[s..e].iter().map(|&v| v as u8));
                 } else {
@@ -87,15 +91,18 @@ impl MiniBlockIds {
             }
         }
         let packed_wire_len = packed_data.len();
+        if u32::try_from(packed_wire_len).is_err() {
+            return None;
+        }
         packed_data.resize(packed_wire_len + 8, 0);
-        Self {
+        Some(Self {
             bit_width,
             group_const,
             group_offsets,
             packed_data,
             packed_wire_len,
             id_mask: bit_mask(bit_width),
-        }
+        })
     }
 
     #[inline(always)]
@@ -407,7 +414,7 @@ mod tests {
                     };
                     ids.push(v);
                 }
-                let mini = MiniBlockIds::encode(&ids, distinct);
+                let mini = MiniBlockIds::encode(&ids, distinct).unwrap();
                 let mut wire = Vec::new();
                 mini.write_wire(&mut wire);
                 let mut counter = CountingSink::default();
@@ -439,7 +446,9 @@ mod tests {
 
         let ids: Vec<u32> = (0..64).map(|i| i % 10).collect();
         let mut wire = Vec::new();
-        MiniBlockIds::encode(&ids, 200).write_wire(&mut wire);
+        MiniBlockIds::encode(&ids, 200)
+            .unwrap()
+            .write_wire(&mut wire);
         assert_eq!(wire[0], 8);
         let mut r = WireReader::new(&wire);
         assert_eq!(
@@ -457,7 +466,9 @@ mod tests {
         );
 
         let mut wire = Vec::new();
-        MiniBlockIds::encode(&[5u32; 64], 5).write_wire(&mut wire);
+        MiniBlockIds::encode(&[5u32; 64], 5)
+            .unwrap()
+            .write_wire(&mut wire);
         let mut r = WireReader::new(&wire);
         assert_eq!(
             MiniBlockIds::read_wire(&mut r, 64, 5).map(|_| ()),
