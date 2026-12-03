@@ -130,8 +130,8 @@ fn frse_block_ref_zero_copy_fast_paths_and_full_parity() {
         assert_eq!(block_ref.row_count(), 128);
         assert_eq!(block_ref.null_count(), 0);
         // O(1) skeleton/alphabet rejection stays unmaterialized!
-        assert!(!block_ref.might_contain(b"zzzz-not-a-uuid").unwrap());
-        assert!(!block_ref.might_contain_prefix(b"ZZZZ").unwrap());
+        assert!(!block_ref.might_contain(b"zzzz-not-a-uuid"));
+        assert!(!block_ref.might_contain_prefix(b"ZZZZ"));
         assert!(!block_ref.might_contain_substring(b"xyz"));
         assert_eq!(block_ref.byte_len(2).unwrap(), 36);
         assert_eq!(block_ref.byte_len(5).unwrap(), 36);
@@ -141,20 +141,20 @@ fn frse_block_ref_zero_copy_fast_paths_and_full_parity() {
         assert_eq!(&dst, uuid_refs[2]);
         assert_eq!(block_ref.decode_row_exact(5, &mut dst).unwrap(), Some(36));
         assert_eq!(&dst, uuid_refs[5]);
+        assert!(block_ref.might_contain(uuid_refs[5]));
+        assert!(block_ref.might_contain_prefix(&uuid_refs[5][..8]));
         assert!(
             !block_ref.is_materialized(),
-            "O(1) alphabet pruning, byte_len, and clean Direct+SkeletonNibble16 RA must NOT materialize!"
+            "pruning, byte_len, and clean Direct+SkeletonNibble16 RA must NOT materialize!"
         );
 
-        // Zone-map stats & full filters lazily materialize once and match owned block.
-        assert_eq!(block_ref.min_value().unwrap(), uuid_block.min_value());
-        assert_eq!(block_ref.max_value().unwrap(), uuid_block.max_value());
-        assert!(block_ref.might_contain(uuid_refs[5]).unwrap());
+        // Zone-map stats & filters live on the block materialized once via `as_block`.
+        let materialized = block_ref.as_block().unwrap();
+        assert_eq!(materialized.min_value(), uuid_block.min_value());
+        assert_eq!(materialized.max_value(), uuid_block.max_value());
         let mut ref_bitmap = Vec::new();
         let mut owned_bitmap = Vec::new();
-        block_ref
-            .filter_eq(uuid_refs[5], None, &mut ref_bitmap)
-            .unwrap();
+        materialized.filter_eq(uuid_refs[5], None, &mut ref_bitmap);
         uuid_block.filter_eq(uuid_refs[5], None, &mut owned_bitmap);
         assert_eq!(ref_bitmap, owned_bitmap);
         assert!(block_ref.is_materialized());
@@ -225,7 +225,10 @@ fn frse_block_ref_zero_copy_fast_paths_and_full_parity() {
         FrseBlockRef::from_bytes_checksummed(&seeded_wire, &ReadOptions::new().with_seed(&seed))
             .unwrap();
     assert!(!seeded_ref.is_materialized());
-    assert_eq!(seeded_ref.min_value().unwrap(), seeded_block.min_value());
+    assert_eq!(
+        seeded_ref.as_block().unwrap().min_value(),
+        seeded_block.min_value()
+    );
     let mut dst = vec![0u8; seeded_block.max_row_len()];
     for row_idx in [0, 17, 255] {
         let decoded_len = seeded_ref

@@ -122,7 +122,7 @@ proptest! {
         let block_ref = if checksum {
             FrseBlockRef::from_bytes_checksummed(&wire, &ReadOptions::default()).unwrap()
         } else {
-            FrseBlockRef::from_bytes(&wire, &ReadOptions::default()).unwrap()
+            FrseBlockRef::from_bytes_trusted(&wire, &ReadOptions::default()).unwrap()
         };
         prop_assert_eq!(block_ref.row_count(), column.len());
         prop_assert_eq!(
@@ -200,11 +200,11 @@ proptest! {
         let true_max = column.iter().filter_map(Option::as_deref).max();
         prop_assert_eq!(roundtrip.min_value(), true_min);
         prop_assert_eq!(roundtrip.max_value(), true_max);
-        prop_assert_eq!(block_ref.min_value().unwrap(), true_min);
-        prop_assert_eq!(block_ref.max_value().unwrap(), true_max);
         for row in column.iter().filter_map(Option::as_deref) {
             prop_assert!(roundtrip.might_contain(row));
-            prop_assert!(block_ref.might_contain(row).unwrap());
+            prop_assert!(block_ref.might_contain(row));
+            prop_assert!(block_ref.might_contain_prefix(&row[..row.len() / 2]));
+            prop_assert!(block_ref.might_contain_substring(&row[row.len() / 2..]));
         }
 
         // 4. Filter operators with & without selection_mask match naive ground truth.
@@ -290,7 +290,7 @@ proptest! {
     #[test]
     fn arbitrary_untrusted_bytes_never_panic(data in prop::collection::vec(any::<u8>(), 0..512)) {
         let _ = FrseBlock::from_bytes(&data, &ReadOptions::default());
-        let _ = FrseBlockRef::from_bytes(&data, &ReadOptions::default());
+        let _ = FrseBlockRef::from_bytes_trusted(&data, &ReadOptions::default());
         let _ = FrseBlockRef::from_bytes_checksummed(&data, &ReadOptions::default());
         let _ = SeedDictionary::from_bytes(&data);
     }

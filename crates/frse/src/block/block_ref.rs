@@ -1,9 +1,8 @@
 //! Zero-copy borrowed [`FrseBlockRef<'a>`] view over mmap / page-cache `FRSE` byte buffers.
 //!
-//! Separates three loading trust levels:
-//! - [`FrseBlockRef::from_bytes`]: Untrusted, panic-free canonical validation (identical security
-//!   posture to [`FrseBlock::from_bytes`]), then drops the temporary validation block so the
-//!   returned view stays genuinely zero-copy until materialized on demand.
+//! A lazy handle for pages whose integrity is already established, so that pages a query prunes
+//! never pay for a full parse. Untrusted, unchecksummed bytes go through [`FrseBlock::from_bytes`]
+//! instead. Two loaders:
 //! - [`FrseBlockRef::from_bytes_checksummed`]: Requires and verifies the wire CRC32C checksum,
 //!   then performs an `O(1) + O(|dict|)` zero-allocation borrowed parse without the `O(N)` per-row
 //!   canonical scan.
@@ -11,14 +10,14 @@
 //!   for storage pages already verified by the caller's page cache, loading in `O(1) + O(|dict|)`
 //!   with zero dictionary allocation.
 //!
-//! Metadata, validity queries, [`FrseBlockRef::total_raw_bytes`], clean `Direct` radix-alphabet /
-//! skeleton pruning (`might_contain*`), `Direct` / `Stride8Prefix` / `PrefixDictionary` `byte_len`, and
-//! clean `Direct + SkeletonNibble16` / `Direct + Empty` exact random access execute directly over
-//! the borrowed `&'a [u8]` slice with zero block materialization. Full batch decodes, general
-//! filters, zone-map statistics, and variable-offset random access lazily materialize a cached
-//! [`FrseBlock`] once on demand via [`OnceLock`].
+//! The view exposes only what the borrowed `&'a [u8]` slice can answer: metadata, validity
+//! queries, [`FrseBlockRef::total_raw_bytes`], non-materializing pruning (`might_contain*`),
+//! `byte_len`, and exact random access. Everything else (batch decodes, filters, zone-map
+//! statistics) lives on [`FrseBlock`], reached through the one explicit materialization boundary,
+//! [`FrseBlockRef::as_block`], which deserializes once and caches the result in a [`OnceLock`].
+//! Only `byte_len` on `WholeDictionary` blocks and `decode_row_exact` on variable-offset layouts
+//! materialize implicitly.
 
-use std::ops::Range;
 use std::sync::OnceLock;
 
 use fearless_simd::{Level, dispatch};
@@ -36,7 +35,6 @@ use crate::codecs::symbol::{SeedDictionary, SymbolTable};
 use crate::config::{DECODE_BUFFER_PADDING, DecodeLimits};
 use crate::errors::{CodecError, RowError};
 use crate::util::bitmap::is_valid_bit;
-use crate::util::bytes::next_prefix_upper_bound;
 use crate::util::crc32c::crc32c;
 use crate::util::wire::{WireReader, borrow_compact_u32_slice, read_compact_u32_at};
 
@@ -152,23 +150,6 @@ pub struct FrseBlockRef<'a> {
 }
 
 impl<'a> FrseBlockRef<'a> {
-    /// Untrusted, hardened deserialization into a borrowed [`FrseBlockRef`].
-    ///
-    /// Performs full canonical validation (and CRC32C verification if `EXT_HAS_CHECKSUM` is set)
-    /// identically to [`FrseBlock::from_bytes`], then drops the temporary validated block so the
-    /// returned view stays unmaterialized (`is_materialized() == false`) with zero retained heap
-    /// buffers until [`Self::as_block`] or a full-decode/query method is called.
-    pub fn from_bytes(bytes: &'a [u8], options: &ReadOptions<'_>) -> Result<Self, CodecError> {
-        let validated = FrseBlock::from_bytes(bytes, options)?;
-        let null_count = validated.null_count;
-        let total_raw_bytes = validated.total_raw_bytes;
-        drop(validated);
-        let view = Self::parse_borrowed(bytes, options, false)?;
-        let _ = view.null_count.set(null_count);
-        let _ = view.total_raw_bytes.set(Ok(total_raw_bytes));
-        Ok(view)
-    }
-
     /// Checksum-verified zero-copy load (`O(wire_bytes)` CRC32C + `O(1) + O(|dict|)` header parse).
     ///
     /// Requires the block to carry a trailing CRC32C checksum (`EXT_HAS_CHECKSUM`), returning
@@ -208,26 +189,6 @@ impl<'a> FrseBlockRef<'a> {
         bytes: &'a [u8],
         options: &ReadOptions<'_>,
     ) -> Result<Self, CodecError> {
-        Self::parse_borrowed(bytes, options, false)
-    }
-
-    fn parse_borrowed(
-        bytes: &'a [u8],
-        options: &ReadOptions<'_>,
-        verify_crc: bool,
-    ) -> Result<Self, CodecError> {
-        if verify_crc {
-            let header = parse_header_and_verify_checksum(bytes)?;
-            return Self::parse_borrowed_from_header(
-                bytes,
-                header.body,
-                header.flags,
-                header.num_rows,
-                header.has_nulls,
-                header.has_checksum,
-                options,
-            );
-        }
         if bytes.len() < WIRE_HEADER_BYTES || bytes[0..4] != WIRE_MAGIC || bytes[4] != WIRE_VERSION
         {
             return Err(CodecError::InvalidHeader);
@@ -390,8 +351,9 @@ impl<'a> FrseBlockRef<'a> {
     /// from the borrowed wire buffer with **zero block materialization and zero heap allocation**.
     ///
     /// Callers enforcing per-page or query-engine memory budgets (e.g. rejecting decompression
-    /// bombs before calling [`Self::decode_all`] or [`Self::decode_all_into`]) can inspect this
-    /// size up front on any `Direct`, `Stride8Prefix`, `PrefixDictionary`, or `WholeDictionary` block.
+    /// bombs before calling [`FrseBlock::decode_all`] or [`FrseBlock::decode_all_into`]) can inspect
+    /// this size up front on any `Direct`, `Stride8Prefix`, `PrefixDictionary`, or `WholeDictionary`
+    /// block.
     ///
     /// # Errors
     /// Returns [`CodecError`] if the borrowed wire stream is truncated, corrupt, or overflows the
@@ -402,7 +364,7 @@ impl<'a> FrseBlockRef<'a> {
             .clone()
     }
 
-    /// Minimum byte length required for the `out` slice passed to [`Self::decode_all_into`]
+    /// Minimum byte length required for the `out` slice passed to [`FrseBlock::decode_all_into`]
     /// (`0` for empty blocks, otherwise `total_raw_bytes + DECODE_BUFFER_PADDING`), computed
     /// without materializing the block.
     ///
@@ -581,93 +543,62 @@ impl<'a> FrseBlockRef<'a> {
     // BLOCK-LEVEL PRUNING
     // ============================================================================================
 
-    /// Minimum non-null value in this block (materializes the block lazily once and caches its
-    /// zone-map bounds).
-    pub fn min_value(&self) -> Result<Option<&[u8]>, CodecError> {
+    /// Zero-false-negative block-level point pruning (`O(1)` zero-copy, never materializes).
+    ///
+    /// Rejects only on borrowed clean `Direct` radix alphabet/skeleton metadata and answers
+    /// `true` otherwise. [`FrseBlock::might_contain`] on [`Self::as_block`] adds zone-map bounds.
+    #[must_use]
+    pub fn might_contain(&self, needle: &[u8]) -> bool {
         if self.num_rows == 0 {
-            return Ok(None);
-        }
-        Ok(self.as_block()?.min_value())
-    }
-
-    /// Maximum non-null value in this block (materializes the block lazily once and caches its
-    /// zone-map bounds).
-    pub fn max_value(&self) -> Result<Option<&[u8]>, CodecError> {
-        if self.num_rows == 0 {
-            return Ok(None);
-        }
-        Ok(self.as_block()?.max_value())
-    }
-
-    /// Zero-false-negative block-level point pruning (`O(1)` zero-copy rejection on borrowed clean
-    /// `Direct` radix alphabet/skeleton metadata; otherwise delegates to [`FrseBlock::might_contain`]).
-    pub fn might_contain(&self, needle: &[u8]) -> Result<bool, CodecError> {
-        if self.num_rows == 0 {
-            return Ok(false);
+            return false;
         }
         match &self.metadata {
-            BorrowedMetadata::DirectEmpty { .. } if !needle.is_empty() => return Ok(false),
+            BorrowedMetadata::DirectEmpty { .. } => needle.is_empty(),
             BorrowedMetadata::DirectNibble16 {
                 alphabet,
                 has_exceptions: false,
                 ..
-            } if !alphabet.covers(needle) => return Ok(false),
+            } => alphabet.covers(needle),
             BorrowedMetadata::DirectRadix64 {
                 alphabet,
                 has_exceptions: false,
                 ..
-            } if !alphabet.covers(needle) => return Ok(false),
+            } => alphabet.covers(needle),
             BorrowedMetadata::DirectSkeleton {
                 alphabet,
                 skeleton,
                 has_exceptions: false,
                 ..
-            } if !skeleton.matches_row(needle, alphabet) => return Ok(false),
-            _ => {}
+            } => skeleton.matches_row(needle, alphabet),
+            _ => true,
         }
-        Ok(self.as_block()?.might_contain(needle))
     }
 
-    /// Zero-false-negative block-level range pruning.
-    pub fn might_contain_range(
-        &self,
-        lower: Option<(&[u8], bool)>,
-        upper: Option<(&[u8], bool)>,
-    ) -> Result<bool, CodecError> {
+    /// Zero-false-negative block-level prefix pruning (`O(1)` zero-copy, never materializes).
+    ///
+    /// Rejects only on borrowed clean `Direct` radix alphabet/skeleton metadata and answers
+    /// `true` otherwise. [`FrseBlock::might_contain_prefix`] on [`Self::as_block`] adds zone-map
+    /// bounds.
+    #[must_use]
+    pub fn might_contain_prefix(&self, prefix: &[u8]) -> bool {
         if self.num_rows == 0 {
-            return Ok(false);
-        }
-        if let (Some((low_bound, low_inclusive)), Some((high_bound, high_inclusive))) =
-            (lower, upper)
-            && (low_bound > high_bound
-                || (low_bound == high_bound && !(low_inclusive && high_inclusive)))
-        {
-            return Ok(false);
-        }
-        Ok(self.as_block()?.might_contain_range(lower, upper))
-    }
-
-    /// Zero-false-negative block-level prefix pruning (`O(1)` zero-copy rejection on borrowed clean
-    /// `Direct` radix alphabet/skeleton metadata).
-    pub fn might_contain_prefix(&self, prefix: &[u8]) -> Result<bool, CodecError> {
-        if self.num_rows == 0 {
-            return Ok(false);
+            return false;
         }
         if prefix.is_empty() {
-            return Ok(self.valid_count() > 0);
+            return self.valid_count() > 0;
         }
         match &self.metadata {
-            BorrowedMetadata::DirectEmpty { .. } => return Ok(false),
+            BorrowedMetadata::DirectEmpty { .. } => return false,
             BorrowedMetadata::DirectNibble16 {
                 alphabet,
                 has_exceptions: false,
                 ..
-            } if !alphabet.covers(prefix) => return Ok(false),
+            } if !alphabet.covers(prefix) => return false,
             BorrowedMetadata::DirectRadix64 {
                 alphabet,
                 has_exceptions: false,
                 ..
-            } if !alphabet.covers(prefix) => return Ok(false),
+            } if !alphabet.covers(prefix) => return false,
             BorrowedMetadata::DirectSkeleton {
                 alphabet,
                 skeleton,
@@ -675,25 +606,21 @@ impl<'a> FrseBlockRef<'a> {
                 ..
             } => {
                 if prefix.len() > usize::from(skeleton.total_len) {
-                    return Ok(false);
+                    return false;
                 }
                 for (pos, &byte) in prefix.iter().enumerate() {
                     if ((skeleton.const_mask >> pos) & 1) != 0 {
                         if skeleton.template_bytes[pos] != byte {
-                            return Ok(false);
+                            return false;
                         }
                     } else if alphabet.inverse[usize::from(byte)] == 255 {
-                        return Ok(false);
+                        return false;
                     }
                 }
             }
             _ => {}
         }
-        let upper = next_prefix_upper_bound(prefix);
-        self.might_contain_range(
-            Some((prefix, true)),
-            upper.as_deref().map(|bound| (bound, false)),
-        )
+        true
     }
 
     /// Zero-false-negative block-level substring pruning (`O(1)` zero-copy, never materializes).
@@ -835,91 +762,6 @@ impl<'a> FrseBlockRef<'a> {
             .with_optional_seed(self.seed.as_ref())
             .with_limits(self.limits);
         FrseBlock::from_bytes(self.bytes, &options)
-    }
-
-    /// Decode the entire block sequentially into `output` and `row_offsets`.
-    pub fn decode_all(
-        &self,
-        output: &mut Vec<u8>,
-        row_offsets: &mut Vec<u32>,
-    ) -> Result<(), CodecError> {
-        self.as_block()?.decode_all(output, row_offsets);
-        Ok(())
-    }
-
-    /// Decode the entire block sequentially into caller-sized slices without growing or
-    /// allocating output buffers.
-    ///
-    /// Inspect [`Self::decoded_buffer_len`] before calling to size `output` (and `self.row_count() + 1`
-    /// for `row_offsets`) without materializing the block first. Returns `Ok(total_raw_bytes)`.
-    ///
-    /// # Errors
-    /// Returns [`CodecError::Row`] wrapping [`RowError::BufferTooSmall`] if `output` or `row_offsets`
-    /// is smaller than required,
-    /// or any deserialization error if lazy materialization fails.
-    pub fn decode_all_into(
-        &self,
-        output: &mut [u8],
-        row_offsets: &mut [u32],
-    ) -> Result<usize, CodecError> {
-        self.as_block()?.decode_all_into(output, row_offsets)
-    }
-
-    /// Decode a contiguous range of rows into `output` and 0-based `row_offsets`.
-    pub fn decode_range(
-        &self,
-        range: Range<usize>,
-        output: &mut Vec<u8>,
-        row_offsets: &mut Vec<u32>,
-    ) -> Result<(), CodecError> {
-        self.as_block()?.decode_range(range, output, row_offsets)
-    }
-
-    /// Vectorized late materialization (`take`) for `indices`.
-    pub fn decode_indices(
-        &self,
-        indices: &[u32],
-        output: &mut Vec<u8>,
-        row_offsets: &mut Vec<u32>,
-    ) -> Result<(), CodecError> {
-        self.as_block()?
-            .decode_indices(indices, output, row_offsets)
-    }
-
-    /// Vectorized equality filter (`row == needle`) with optional `selection_mask`.
-    pub fn filter_eq(
-        &self,
-        needle: &[u8],
-        selection_mask: Option<&[u64]>,
-        output_bitmap: &mut Vec<u64>,
-    ) -> Result<(), CodecError> {
-        self.as_block()?
-            .filter_eq(needle, selection_mask, output_bitmap);
-        Ok(())
-    }
-
-    /// Vectorized prefix filter (`row.starts_with(prefix)`) with optional `selection_mask`.
-    pub fn filter_starts_with(
-        &self,
-        prefix_needle: &[u8],
-        selection_mask: Option<&[u64]>,
-        output_bitmap: &mut Vec<u64>,
-    ) -> Result<(), CodecError> {
-        self.as_block()?
-            .filter_starts_with(prefix_needle, selection_mask, output_bitmap);
-        Ok(())
-    }
-
-    /// Vectorized substring filter (`row.contains(needle)`) with optional `selection_mask`.
-    pub fn filter_contains(
-        &self,
-        needle: &[u8],
-        selection_mask: Option<&[u64]>,
-        output_bitmap: &mut Vec<u64>,
-    ) -> Result<(), CodecError> {
-        self.as_block()?
-            .filter_contains(needle, selection_mask, output_bitmap);
-        Ok(())
     }
 }
 

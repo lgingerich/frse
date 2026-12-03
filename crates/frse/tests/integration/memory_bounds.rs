@@ -90,10 +90,6 @@ fn block_ref_zero_copy_total_raw_bytes_and_no_materialization() {
 
         for (label, block_ref) in [
             (
-                "from_bytes",
-                FrseBlockRef::from_bytes(&wire, &ReadOptions::default()).unwrap(),
-            ),
-            (
                 "checksummed",
                 FrseBlockRef::from_bytes_checksummed(&wire, &ReadOptions::default()).unwrap(),
             ),
@@ -222,7 +218,7 @@ fn decode_all_into_caller_sized_buffers_and_error_paths() {
         let opt_slices: Vec<Option<&[u8]>> = owned.iter().map(|opt| opt.as_deref()).collect();
         let block = encode_options(&codec, &opt_slices);
         let wire = block.to_bytes();
-        let block_ref = FrseBlockRef::from_bytes(&wire, &ReadOptions::default()).unwrap();
+        let block_ref = FrseBlockRef::from_bytes_trusted(&wire, &ReadOptions::default()).unwrap();
 
         let mut expected_data = Vec::new();
         let mut expected_offsets = Vec::new();
@@ -253,16 +249,6 @@ fn decode_all_into_caller_sized_buffers_and_error_paths() {
             .unwrap();
         assert_eq!(written_scratch, block.total_raw_bytes());
         assert_eq!(&decoded_data[..written_scratch], expected_data.as_slice());
-        assert_eq!(decoded_offsets, expected_offsets);
-
-        // Via FrseBlockRef::decode_all_into.
-        decoded_data.fill(0x33);
-        decoded_offsets.fill(u32::MAX);
-        let written_ref = block_ref
-            .decode_all_into(&mut decoded_data, &mut decoded_offsets)
-            .unwrap();
-        assert_eq!(written_ref, block.total_raw_bytes());
-        assert_eq!(&decoded_data[..written_ref], expected_data.as_slice());
         assert_eq!(decoded_offsets, expected_offsets);
 
         // BufferTooSmall error checks on both `out` and `row_offsets`.
@@ -624,14 +610,10 @@ fn read_options_and_decode_limits_reject_bombs_and_enforce_boundaries() {
         bomb.len()
     );
 
-    // Tight byte budget rejects during parsing on both FrseBlock::from_bytes and FrseBlockRef::from_bytes.
+    // Tight byte budget rejects during parsing on FrseBlock::from_bytes.
     let tight_bytes = ReadOptions::new().with_max_decoded_bytes(1 << 20);
     assert!(matches!(
         FrseBlock::from_bytes(&bomb, &tight_bytes),
-        Err(CodecError::LimitExceeded { .. })
-    ));
-    assert!(matches!(
-        FrseBlockRef::from_bytes(&bomb, &tight_bytes),
         Err(CodecError::LimitExceeded { .. })
     ));
 
@@ -639,10 +621,6 @@ fn read_options_and_decode_limits_reject_bombs_and_enforce_boundaries() {
     let tight_rows = ReadOptions::new().with_max_rows(65_536);
     assert!(matches!(
         FrseBlock::from_bytes(&bomb, &tight_rows),
-        Err(CodecError::LimitExceeded { .. })
-    ));
-    assert!(matches!(
-        FrseBlockRef::from_bytes(&bomb, &tight_rows),
         Err(CodecError::LimitExceeded { .. })
     ));
     assert!(matches!(
@@ -664,13 +642,6 @@ fn read_options_and_decode_limits_reject_bombs_and_enforce_boundaries() {
         trusted_ref.to_owned_block(),
         Err(CodecError::LimitExceeded { .. })
     ));
-    let mut decoded_data = Vec::new();
-    let mut offsets = Vec::new();
-    assert!(matches!(
-        trusted_ref.decode_all(&mut decoded_data, &mut offsets),
-        Err(CodecError::LimitExceeded { .. })
-    ));
-    assert!(decoded_data.is_empty());
 
     // Exact boundary succeeds on the same bomb when caller explicitly opts into >= 512 MiB.
     let exact_ok = ReadOptions::new().with_limits(

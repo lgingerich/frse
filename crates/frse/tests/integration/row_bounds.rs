@@ -79,7 +79,7 @@ fn out_of_range_row_ids_are_rejected_on_every_layout() {
         seen_whole_dict |= block.anchor_mode() == AnchorMode::WholeDictionary;
         seen_framed |= block.anchor_mode() != AnchorMode::WholeDictionary;
         let wire = block.to_bytes();
-        let block_ref = FrseBlockRef::from_bytes(&wire, &ReadOptions::default()).unwrap();
+        let block_ref = FrseBlockRef::from_bytes_trusted(&wire, &ReadOptions::default()).unwrap();
         let mut vec_out = Vec::new();
         let mut slice_out = vec![0u8; 256];
 
@@ -338,7 +338,7 @@ fn batch_calls_report_the_same_row_error_wrapped() {
     }
     for (label, block) in layouts() {
         let wire = block.to_bytes();
-        let block_ref = FrseBlockRef::from_bytes(&wire, &ReadOptions::default()).unwrap();
+        let block_ref = FrseBlockRef::from_bytes_trusted(&wire, &ReadOptions::default()).unwrap();
         let (mut decoded_data, mut offsets, mut validity) = (Vec::new(), Vec::new(), Vec::new());
         let past_end = NUM_ROWS + 1;
         let bad_index = u32::try_from(NUM_ROWS).unwrap();
@@ -360,16 +360,6 @@ fn batch_calls_report_the_same_row_error_wrapped() {
         );
         assert_eq!(
             block.copy_validity_indices(&[bad_index], &mut validity),
-            wrapped(out_of_bounds_error(NUM_ROWS)),
-            "{label}"
-        );
-        assert_eq!(
-            block_ref.decode_range(0..past_end, &mut decoded_data, &mut offsets),
-            wrapped(out_of_bounds_error(past_end)),
-            "{label}"
-        );
-        assert_eq!(
-            block_ref.decode_indices(&[bad_index], &mut decoded_data, &mut offsets),
             wrapped(out_of_bounds_error(NUM_ROWS)),
             "{label}"
         );

@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc e01be0406111db6a8ac0eca78c3d1f1c0356fce87a039d60865c26fc207f4c9a # shrinks to column = [Some([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 148, 146, 228, 205, 43, 26, 67, 151, 19, 67, 227, 229, 20, 26, 253, 162, 205, 249, 203, 182, 26, 142, 22, 135, 66, 32])], checksum = false, use_u8_only = false, probe = [25, 29]
