@@ -24,6 +24,9 @@ use crate::config::DECODE_BUFFER_PADDING;
 pub(super) const STACK_ROW_CAP: usize = 256 + DECODE_BUFFER_PADDING;
 pub(super) const STACK_ROW_MAX: usize = STACK_ROW_CAP - DECODE_BUFFER_PADDING;
 
+const _: () = assert!(STACK_ROW_MAX > 0);
+const _: () = assert!(STACK_ROW_CAP == STACK_ROW_MAX + DECODE_BUFFER_PADDING);
+
 impl FrseBlock {
     /// Decode a known-valid `row_id` into a stack buffer for rows `<= 256B` (zero heap
     /// allocation), falling back to a `Vec` only for long rows.

@@ -27,7 +27,9 @@ use std::sync::{Arc, OnceLock};
 pub use block_ref::FrseBlockRef;
 pub use wire::{ReadOptions, verify_block_checksum};
 
-use crate::codecs::mini_block::{GroupKind, MiniBlockIds};
+use crate::codecs::mini_block::{
+    GroupKind, MINI_BLOCK_ROW_MASK, MINI_BLOCK_ROW_SHIFT, MINI_BLOCK_ROWS, MiniBlockIds,
+};
 use crate::codecs::radix::{Alphabet16, Alphabet64, RadixExceptions, SkeletonTemplate};
 use crate::codecs::sym::{
     SeedDictionary, SymbolScratchSlot, SymbolTable, SymbolWidth, release_symbol_thread_scratch,
@@ -40,12 +42,23 @@ use crate::util::input::{ColumnOffset, FlatRows, SliceRows};
 
 pub(super) const WIRE_MAGIC: [u8; 4] = *b"FRSE";
 pub(super) const WIRE_VERSION: u8 = 1;
+/// Fixed length of the `FRSE` v1 wire header: `magic (4) + version (1) + flags (1) + ext_flags (1) + num_rows (4)`.
+pub(super) const WIRE_HEADER_BYTES: usize = WIRE_MAGIC.len() + 1 + 1 + 1 + size_of::<u32>();
+/// Length of the optional trailing little-endian Castagnoli CRC32C checksum (`u32`).
+pub(super) const WIRE_CHECKSUM_BYTES: usize = size_of::<u32>();
+/// Minimum byte length of a valid checksummed wire block (`WIRE_HEADER_BYTES + WIRE_CHECKSUM_BYTES`).
+pub(super) const WIRE_MIN_CHECKSUMMED_BYTES: usize = WIRE_HEADER_BYTES + WIRE_CHECKSUM_BYTES;
 
 /// `ext_flags` bit 0: block carries an Arrow-compatible LSB-first validity bitmap (`null_count > 0`).
 pub(super) const EXT_HAS_NULLS: u8 = 0x01;
 /// `ext_flags` bit 1: block carries a trailing 4-byte little-endian CRC32C checksum.
 pub(super) const EXT_HAS_CHECKSUM: u8 = 0x02;
 pub(super) const EXT_KNOWN_MASK: u8 = EXT_HAS_NULLS | EXT_HAS_CHECKSUM;
+
+const _: () = assert!(WIRE_HEADER_BYTES == 11);
+const _: () = assert!(WIRE_CHECKSUM_BYTES == 4);
+const _: () = assert!(WIRE_MIN_CHECKSUMMED_BYTES == WIRE_HEADER_BYTES + WIRE_CHECKSUM_BYTES);
+const _: () = assert!((EXT_HAS_NULLS & EXT_HAS_CHECKSUM) == 0);
 
 /// Reusable encode/decode scratch workspace eliminating thread-local scratch allocations.
 ///
@@ -276,11 +289,12 @@ impl<'a> WholeDictionaryExport<'a> {
         }
         let mut row_pos = range.start;
         let mut out_pos = 0usize;
-        let mut group_buf = [0u32; 64];
+        let mut group_buf = [0u32; MINI_BLOCK_ROWS];
         while row_pos < range.end {
-            let group_idx = row_pos >> 6;
-            let lane = row_pos & 63;
-            let group_len = (self.num_rows - (group_idx << 6)).min(64);
+            let group_idx = row_pos >> MINI_BLOCK_ROW_SHIFT;
+            let lane = row_pos & MINI_BLOCK_ROW_MASK;
+            let group_len =
+                (self.num_rows - (group_idx << MINI_BLOCK_ROW_SHIFT)).min(MINI_BLOCK_ROWS);
             let take = (group_len - lane).min(range.end - row_pos);
             match self.ids.group_kind(group_idx) {
                 GroupKind::Constant(const_id) => {
@@ -288,10 +302,10 @@ impl<'a> WholeDictionaryExport<'a> {
                 }
                 GroupKind::Packed => {
                     if lane == 0
-                        && let Some(chunk) = output[out_pos..].first_chunk_mut::<64>()
-                        && take == 64
+                        && let Some(chunk) = output[out_pos..].first_chunk_mut::<MINI_BLOCK_ROWS>()
+                        && take == MINI_BLOCK_ROWS
                     {
-                        self.ids.unpack_group(group_idx, 64, chunk);
+                        self.ids.unpack_group(group_idx, MINI_BLOCK_ROWS, chunk);
                     } else {
                         self.ids.unpack_group(group_idx, group_len, &mut group_buf);
                         output[out_pos..out_pos + take]

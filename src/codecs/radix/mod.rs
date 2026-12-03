@@ -405,6 +405,7 @@ mod tests {
     use fearless_simd::{Level, dispatch};
 
     use super::*;
+    use crate::config::DECODE_BUFFER_PADDING;
     use crate::util::bytes::slice_contains;
 
     #[test]
@@ -433,7 +434,7 @@ mod tests {
                 assert_eq!(alphabet.byte_at(&packed, char_idx), byte);
             }
             packed.resize(packed.len() + 32, 0);
-            let mut dst = vec![0u8; len + 64];
+            let mut dst = vec![0u8; len + DECODE_BUFFER_PADDING];
             dispatch!(Level::new(), simd => {
                 let registers = NibbleSimdRegisters::load(simd, &alphabet);
                 decode_nibble16_simd(simd, &packed, len, registers, &alphabet, &mut dst);
@@ -643,7 +644,7 @@ mod tests {
                 assert_eq!(candidate.alphabet.byte_at(&packed, char_idx), byte);
             }
             packed.resize(compressed_len + 32, 0);
-            let mut dst = vec![0u8; len + 64];
+            let mut dst = vec![0u8; len + DECODE_BUFFER_PADDING];
             dispatch!(Level::new(), simd => {
                 let registers = Radix64SimdRegisters::load(simd, &candidate.alphabet);
                 decode_radix64_simd(

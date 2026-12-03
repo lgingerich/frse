@@ -14,7 +14,7 @@ use std::sync::{Arc, OnceLock};
 use select::{AnchorChoice, TrainedSymbol, collect_anchor_sample, select_anchor_mode};
 
 use super::{AnchorTable, BlockData, FrseBlock, PrefixFrame, PrefixIndex, ResidualData};
-use crate::codecs::mini_block::{GroupKind, MiniBlockIds};
+use crate::codecs::mini_block::{GroupKind, MINI_BLOCK_ROWS, MiniBlockIds};
 use crate::codecs::radix::{
     Alphabet64, Radix4Candidate, Radix64Candidate, RadixEncoded, RadixSample,
     discover_radix64_sample, encode_with_pfor_exceptions, radix64_beats_ceiling,
@@ -22,7 +22,7 @@ use crate::codecs::radix::{
 };
 use crate::codecs::sym::{SeedDictionary, SymbolEncoder, SymbolScratchSlot, SymbolTable};
 use crate::config::{
-    CodecConfig, WHOLE_DICT_FALLBACK_MIN_ROWS, WHOLE_DICT_MAX_ANCHOR_BYTES,
+    CodecConfig, DECODE_BUFFER_PADDING, WHOLE_DICT_FALLBACK_MIN_ROWS, WHOLE_DICT_MAX_ANCHOR_BYTES,
     WHOLE_DICT_MAX_DISTINCT_PCT,
 };
 use crate::util::bytes::lcp_len;
@@ -435,8 +435,8 @@ impl FrseBlock {
         group_out_offsets.push(0u32);
         let mut running_bytes = 0u32;
         for group_idx in 0..group_count {
-            let base = group_idx * 64;
-            let count = (num_rows - base).min(64);
+            let base = group_idx * MINI_BLOCK_ROWS;
+            let count = (num_rows - base).min(MINI_BLOCK_ROWS);
             match mini_ids.group_kind(group_idx) {
                 GroupKind::Constant(const_id) => {
                     let entry_len =
@@ -465,7 +465,7 @@ impl FrseBlock {
             compress_anchors_standalone(&anchor_data, &anchor_slices, config, seed, scratch);
         drop(anchor_slices);
 
-        anchor_data.resize(anchor_data.len() + 64, 0);
+        anchor_data.resize(anchor_data.len() + DECODE_BUFFER_PADDING, 0);
         shrink_if_oversized(&mut anchor_data);
         shrink_if_oversized(&mut anchor_offsets);
         if let Some(ref mut compressed_buf) = wire_compressed {
@@ -562,7 +562,7 @@ impl FrseBlock {
                 scratch,
             );
 
-        anchor_data.resize(anchor_data.len() + 64, 0);
+        anchor_data.resize(anchor_data.len() + DECODE_BUFFER_PADDING, 0);
         shrink_if_oversized(&mut anchor_data);
         if let Some(ref mut compressed_buf) = wire_compressed {
             shrink_if_oversized(compressed_buf);
@@ -688,7 +688,7 @@ impl FrseBlock {
                 scratch,
             );
 
-        anchor_data.resize(anchor_data.len() + 64, 0);
+        anchor_data.resize(anchor_data.len() + DECODE_BUFFER_PADDING, 0);
         shrink_if_oversized(&mut anchor_data);
         if let Some(ref mut compressed_buf) = wire_compressed {
             shrink_if_oversized(compressed_buf);

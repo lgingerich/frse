@@ -26,7 +26,7 @@ use fearless_simd::{Level, dispatch};
 use super::wire::{HeaderFlags, ReadOptions, parse_header_and_verify_checksum};
 use super::{
     AnchorMode, EXT_HAS_CHECKSUM, EXT_HAS_NULLS, EXT_KNOWN_MASK, FrseBlock, ResidualMode,
-    WIRE_MAGIC, WIRE_VERSION,
+    WIRE_CHECKSUM_BYTES, WIRE_HEADER_BYTES, WIRE_MAGIC, WIRE_MIN_CHECKSUMMED_BYTES, WIRE_VERSION,
 };
 use crate::codecs::mini_block::MiniBlockIds;
 use crate::codecs::radix::{
@@ -228,7 +228,8 @@ impl<'a> FrseBlockRef<'a> {
                 options,
             );
         }
-        if bytes.len() < 11 || bytes[0..4] != WIRE_MAGIC || bytes[4] != WIRE_VERSION {
+        if bytes.len() < WIRE_HEADER_BYTES || bytes[0..4] != WIRE_MAGIC || bytes[4] != WIRE_VERSION
+        {
             return Err(CodecError::InvalidHeader);
         }
         let flags = HeaderFlags::decode(bytes[5])?;
@@ -240,13 +241,13 @@ impl<'a> FrseBlockRef<'a> {
         let has_nulls = (ext_flags & EXT_HAS_NULLS) != 0;
         let has_checksum = (ext_flags & EXT_HAS_CHECKSUM) != 0;
         let body = if has_checksum {
-            if bytes.len() < 15 {
+            if bytes.len() < WIRE_MIN_CHECKSUMMED_BYTES {
                 return Err(CodecError::Truncated {
-                    expected: 15,
+                    expected: WIRE_MIN_CHECKSUMMED_BYTES,
                     actual: bytes.len(),
                 });
             }
-            &bytes[..bytes.len() - 4]
+            &bytes[..bytes.len() - WIRE_CHECKSUM_BYTES]
         } else {
             bytes
         };
@@ -277,7 +278,7 @@ impl<'a> FrseBlockRef<'a> {
             });
         }
         let external_seed = options.external_seed;
-        let mut reader = WireReader::new(&body[11..]);
+        let mut reader = WireReader::new(&body[WIRE_HEADER_BYTES..]);
 
         // 0. Optional validity bitmap (`O(1)` borrow).
         let validity = if has_nulls {

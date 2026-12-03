@@ -14,11 +14,14 @@ use super::framed::{
     PrefixCursor, PrefixDictionaryCursor32, PrefixDictionaryCursorGeneral, Stride8Cursor32,
     Stride8CursorGeneral, decode_symbol_tokens, dispatch_prefix_cursor,
 };
-use crate::codecs::mini_block::{GroupKind, MiniBlockIds};
+use crate::codecs::mini_block::{
+    GroupKind, MINI_BLOCK_ROW_MASK, MINI_BLOCK_ROW_SHIFT, MINI_BLOCK_ROWS, MiniBlockIds,
+};
 use crate::codecs::radix::{
     NibbleSimdRegisters, Radix64SimdRegisters, SkeletonSimdRegisters, decode_nibble16_simd,
     decode_radix64_simd,
 };
+use crate::config::DECODE_BUFFER_PADDING;
 use crate::errors::{CodecError, RowError};
 use crate::util::bitmap::{copy_validity_indices, copy_validity_range};
 
@@ -38,12 +41,12 @@ fn decode_whole_dictionary_range(
 
     // Pass 1: exact total bytes for `range` (uses O(1) `group_out_offsets` for full groups).
     let mut total = 0usize;
-    let mut group_ids = [0u32; 64];
+    let mut group_ids = [0u32; MINI_BLOCK_ROWS];
     let mut row_pos = range.start;
     while row_pos < range.end {
-        let group_idx = row_pos >> 6;
-        let lane = row_pos & 63;
-        let group_len = (num_rows - (group_idx << 6)).min(64);
+        let group_idx = row_pos >> MINI_BLOCK_ROW_SHIFT;
+        let lane = row_pos & MINI_BLOCK_ROW_MASK;
+        let group_len = (num_rows - (group_idx << MINI_BLOCK_ROW_SHIFT)).min(MINI_BLOCK_ROWS);
         let take = (group_len - lane).min(range.end - row_pos);
         if lane == 0 && take == group_len {
             total += (group_out_offsets[group_idx + 1] - group_out_offsets[group_idx]) as usize;
@@ -63,7 +66,7 @@ fn decode_whole_dictionary_range(
         row_pos += take;
     }
 
-    let Some(needed) = total.checked_add(64) else {
+    let Some(needed) = total.checked_add(DECODE_BUFFER_PADDING) else {
         panic!("decoded range buffer length overflow");
     };
     if out.len() < needed {
@@ -74,9 +77,9 @@ fn decode_whole_dictionary_range(
     let mut write_pos = 0usize;
     let mut row_pos = range.start;
     while row_pos < range.end {
-        let group_idx = row_pos >> 6;
-        let lane = row_pos & 63;
-        let group_len = (num_rows - (group_idx << 6)).min(64);
+        let group_idx = row_pos >> MINI_BLOCK_ROW_SHIFT;
+        let lane = row_pos & MINI_BLOCK_ROW_MASK;
+        let group_len = (num_rows - (group_idx << MINI_BLOCK_ROW_SHIFT)).min(MINI_BLOCK_ROWS);
         let take = (group_len - lane).min(range.end - row_pos);
         match ids.group_kind(group_idx) {
             GroupKind::Constant(const_id) => {
@@ -503,7 +506,7 @@ impl FrseBlock {
                 for &offset in &row_out_offsets[range.start..=range.end] {
                     row_offsets.push(offset - base);
                 }
-                let Some(needed) = total.checked_add(64) else {
+                let Some(needed) = total.checked_add(DECODE_BUFFER_PADDING) else {
                     return Err(CodecError::OffsetOverflow {
                         detail: "decoded byte length exceeds u32::MAX",
                     });
@@ -592,7 +595,7 @@ impl FrseBlock {
             output.clear();
             return Ok(());
         }
-        let Some(needed) = total.checked_add(64) else {
+        let Some(needed) = total.checked_add(DECODE_BUFFER_PADDING) else {
             return Err(CodecError::OffsetOverflow {
                 detail: "decoded byte length exceeds u32::MAX",
             });

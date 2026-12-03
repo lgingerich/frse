@@ -10,13 +10,15 @@ use std::sync::{Arc, OnceLock};
 
 use super::{
     AnchorMode, AnchorTable, BlockData, EXT_HAS_CHECKSUM, EXT_HAS_NULLS, EXT_KNOWN_MASK, FrseBlock,
-    PrefixFrame, PrefixIndex, ResidualData, ResidualMode, WIRE_MAGIC, WIRE_VERSION, row_len,
-    skeleton_row_span,
+    PrefixFrame, PrefixIndex, ResidualData, ResidualMode, WIRE_CHECKSUM_BYTES, WIRE_HEADER_BYTES,
+    WIRE_MAGIC, WIRE_MIN_CHECKSUMMED_BYTES, WIRE_VERSION, row_len, skeleton_row_span,
 };
-use crate::codecs::mini_block::{GroupKind, MiniBlockIds};
+use crate::codecs::mini_block::{GroupKind, MINI_BLOCK_ROWS, MiniBlockIds};
 use crate::codecs::radix::{Alphabet16, Alphabet64, RadixExceptions, SkeletonTemplate};
 use crate::codecs::sym::{SeedDictionary, SymbolTable};
-use crate::config::{DecodeLimits, WHOLE_DICT_HASH_DEDUP_LIMIT, WHOLE_DICT_HASH_INIT_CAP};
+use crate::config::{
+    DECODE_BUFFER_PADDING, DecodeLimits, WHOLE_DICT_HASH_DEDUP_LIMIT, WHOLE_DICT_HASH_INIT_CAP,
+};
 use crate::errors::CodecError;
 use crate::util::bitmap::{is_valid_bit, validity_word};
 use crate::util::crc32c::crc32c;
@@ -206,7 +208,7 @@ pub(super) struct ParsedHeader<'a> {
 
 /// Parse the 11-byte `FRSE` header and verify any trailing CRC32C checksum.
 pub(super) fn parse_header_and_verify_checksum(buf: &[u8]) -> Result<ParsedHeader<'_>, CodecError> {
-    if buf.len() < 11 || buf[0..4] != WIRE_MAGIC {
+    if buf.len() < WIRE_HEADER_BYTES || buf[0..4] != WIRE_MAGIC {
         return Err(CodecError::InvalidHeader);
     }
     if buf[4] != WIRE_VERSION {
@@ -222,13 +224,13 @@ pub(super) fn parse_header_and_verify_checksum(buf: &[u8]) -> Result<ParsedHeade
     let has_checksum = (ext_flags & EXT_HAS_CHECKSUM) != 0;
 
     let body = if has_checksum {
-        if buf.len() < 15 {
+        if buf.len() < WIRE_MIN_CHECKSUMMED_BYTES {
             return Err(CodecError::Truncated {
-                expected: 15,
+                expected: WIRE_MIN_CHECKSUMMED_BYTES,
                 actual: buf.len(),
             });
         }
-        let split = buf.len() - 4;
+        let split = buf.len() - WIRE_CHECKSUM_BYTES;
         let expected =
             u32::from_le_bytes([buf[split], buf[split + 1], buf[split + 2], buf[split + 3]]);
         let actual = crc32c(&buf[..split]);
@@ -304,7 +306,12 @@ impl FrseBlock {
     pub(super) fn compute_wire_bytes(&self) -> usize {
         let mut sink = CountingSink::default();
         self.write_wire_body(&mut sink);
-        sink.0 + if self.has_checksum { 4 } else { 0 }
+        sink.0
+            + if self.has_checksum {
+                WIRE_CHECKSUM_BYTES
+            } else {
+                0
+            }
     }
 
     fn write_wire_body(&self, out: &mut impl WireSink) {
@@ -421,7 +428,7 @@ impl FrseBlock {
         }
 
         let mut reader = WireReader::new(header.body);
-        let _header_bytes = reader.read_bytes(11)?;
+        let _header_bytes = reader.read_bytes(WIRE_HEADER_BYTES)?;
 
         // 0. Optional validity bitmap.
         let (validity, null_count) = if header.has_nulls {
@@ -709,11 +716,11 @@ fn read_whole_dictionary_body(
     let mut group_out_offsets = Vec::with_capacity(group_cap);
     group_out_offsets.push(0u32);
     let mut running_total = 0u32;
-    let mut group_buf = [0u32; 64];
+    let mut group_buf = [0u32; MINI_BLOCK_ROWS];
     for group_idx in 0..group_count {
-        let count = (num_rows - group_idx * 64).min(64);
+        let count = (num_rows - group_idx * MINI_BLOCK_ROWS).min(MINI_BLOCK_ROWS);
         let valid_mask = validity_word(validity_ref, group_idx, num_rows);
-        let all_valid_mask = if count == 64 {
+        let all_valid_mask = if count == MINI_BLOCK_ROWS {
             u64::MAX
         } else {
             (1u64 << count) - 1
@@ -976,11 +983,11 @@ pub(super) fn read_anchor_table(
                 detail: "symbol payload decoded length does not match row length",
             });
         }
-        let padded = raw_anchor_bytes
-            .checked_add(64)
-            .ok_or(CodecError::CorruptBlock {
+        let padded = raw_anchor_bytes.checked_add(DECODE_BUFFER_PADDING).ok_or(
+            CodecError::CorruptBlock {
                 detail: "anchor table length overflow",
-            })?;
+            },
+        )?;
         let mut buf = vec![0u8; padded];
         dict.decode_checked(raw_wire, raw_anchor_bytes, &mut buf)?;
         (buf, Some(raw_wire.to_vec()))
@@ -990,11 +997,11 @@ pub(super) fn read_anchor_table(
                 detail: "uncompressed anchor payload length mismatch",
             });
         }
-        let padded = raw_anchor_bytes
-            .checked_add(64)
-            .ok_or(CodecError::CorruptBlock {
+        let padded = raw_anchor_bytes.checked_add(DECODE_BUFFER_PADDING).ok_or(
+            CodecError::CorruptBlock {
                 detail: "anchor table length overflow",
-            })?;
+            },
+        )?;
         let mut buf = Vec::with_capacity(padded);
         buf.extend_from_slice(raw_wire);
         buf.resize(padded, 0);

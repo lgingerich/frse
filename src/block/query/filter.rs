@@ -12,7 +12,7 @@ use super::super::{
     ResidualData, raw_row_span, row_len, skeleton_row_span,
 };
 use super::{STACK_ROW_CAP, STACK_ROW_MAX};
-use crate::codecs::mini_block::{GroupKind, MiniBlockIds};
+use crate::codecs::mini_block::{GroupKind, MINI_BLOCK_ROWS, MiniBlockIds};
 use crate::codecs::radix::{
     Alphabet16, Alphabet64, NibbleNeedleSimd, NibbleSimdRegisters, Radix64SimdRegisters,
     RadixExceptions, SkeletonSimdRegisters, SkeletonTemplate, decode_radix64_simd,
@@ -28,8 +28,8 @@ use crate::codecs::sym::{
 };
 use crate::config::DECODE_BUFFER_PADDING;
 use crate::util::bitmap::{
-    active_word, clear_bit, fill_active_bits, init_bitmap, invert_within_active, is_row_active,
-    set_bit, validity_word, word_tail_mask,
+    BITMAP_WORD_BITS, active_word, clear_bit, fill_active_bits, init_bitmap, invert_within_active,
+    is_row_active, set_bit, validity_word, word_tail_mask,
 };
 use crate::util::bytes::{
     ascii_contains_ignore_case, ascii_ends_with_ignore_case, ascii_eq_ignore_case,
@@ -78,10 +78,10 @@ fn for_each_active_row(
         }
         return;
     }
-    let word_count = num_rows.div_ceil(64);
+    let word_count = num_rows.div_ceil(BITMAP_WORD_BITS);
     for word_idx in 0..word_count {
         let mut active = active_word(selection_mask, validity, word_idx, num_rows);
-        let base_row = word_idx * 64;
+        let base_row = word_idx * BITMAP_WORD_BITS;
         while active != 0 {
             let bit = active.trailing_zeros() as usize;
             active &= active - 1;
@@ -170,9 +170,9 @@ impl FrseBlock {
             return;
         }
         let validity = self.validity.as_deref();
-        let word_count = self.num_rows.div_ceil(64);
+        let word_count = self.num_rows.div_ceil(BITMAP_WORD_BITS);
         for (word_idx, out_word) in output_bitmap.iter_mut().enumerate().take(word_count) {
-            let count = (self.num_rows - word_idx * 64).min(64);
+            let count = (self.num_rows - word_idx * BITMAP_WORD_BITS).min(BITMAP_WORD_BITS);
             let mask = selection_mask.map_or(u64::MAX, |mask_words| {
                 mask_words.get(word_idx).copied().unwrap_or(0)
             });
@@ -2681,7 +2681,7 @@ fn filter_eq_whole_dictionary(
         dispatch!(Level::new(), simd => {
             let target_vec = u8x16::splat(simd, target_u8);
             for (group_idx, out_word) in output_bitmap.iter_mut().enumerate().take(ids.group_count()) {
-                let count = (num_rows - group_idx * 64).min(64);
+                let count = (num_rows - group_idx * MINI_BLOCK_ROWS).min(MINI_BLOCK_ROWS);
                 let active_bits = if masked {
                     let active = active_word(selection_mask, validity, group_idx, num_rows);
                     if active == 0 {
@@ -2696,8 +2696,8 @@ fn filter_eq_whole_dictionary(
                         *out_word = active_bits;
                     }
                     GroupKind::Constant(_) => {}
-                    GroupKind::Packed if count == 64 => {
-                        let group_bytes = ids.packed_u8_group(group_idx, 64);
+                    GroupKind::Packed if count == MINI_BLOCK_ROWS => {
+                        let group_bytes = ids.packed_u8_group(group_idx, MINI_BLOCK_ROWS);
                         let mask0 = u64::from(u8x16::from_slice(simd, &group_bytes[0..16]).simd_eq(target_vec).to_bitmask() as u16);
                         let mask1 = u64::from(u8x16::from_slice(simd, &group_bytes[16..32]).simd_eq(target_vec).to_bitmask() as u16);
                         let mask2 = u64::from(u8x16::from_slice(simd, &group_bytes[32..48]).simd_eq(target_vec).to_bitmask() as u16);
@@ -2718,9 +2718,9 @@ fn filter_eq_whole_dictionary(
         });
         return;
     }
-    let mut group_ids = [0u32; 64];
+    let mut group_ids = [0u32; MINI_BLOCK_ROWS];
     for (group_idx, out_word) in output_bitmap.iter_mut().enumerate().take(ids.group_count()) {
-        let count = (num_rows - group_idx * 64).min(64);
+        let count = (num_rows - group_idx * MINI_BLOCK_ROWS).min(MINI_BLOCK_ROWS);
         let active_bits = if masked {
             let active = active_word(selection_mask, validity, group_idx, num_rows);
             if active == 0 {
@@ -2765,9 +2765,9 @@ fn broadcast_whole_dictionary_hits(
         *slot = predicate(anchors.slice(anchor_idx));
     }
     let masked = selection_mask.is_some() || validity.is_some();
-    let mut group_ids = [0u32; 64];
+    let mut group_ids = [0u32; MINI_BLOCK_ROWS];
     for (group_idx, out_word) in output_bitmap.iter_mut().enumerate().take(ids.group_count()) {
-        let count = (num_rows - group_idx * 64).min(64);
+        let count = (num_rows - group_idx * MINI_BLOCK_ROWS).min(MINI_BLOCK_ROWS);
         let active_bits = if masked {
             let active = active_word(selection_mask, validity, group_idx, num_rows);
             if active == 0 {
@@ -2899,7 +2899,7 @@ mod tests {
     use super::*;
 
     fn build_anchor_table(count: usize) -> AnchorTable {
-        let mut data = Vec::with_capacity(count * 8 + 64);
+        let mut data = Vec::with_capacity(count * 8 + DECODE_BUFFER_PADDING);
         let mut offsets = Vec::with_capacity(count + 1);
         offsets.push(0);
         let mut max_len = 0usize;
@@ -2909,7 +2909,7 @@ mod tests {
             data.extend_from_slice(entry.as_bytes());
             offsets.push(data.len() as u32);
         }
-        data.resize(data.len() + 64, 0);
+        data.resize(data.len() + DECODE_BUFFER_PADDING, 0);
         AnchorTable {
             data,
             offsets,

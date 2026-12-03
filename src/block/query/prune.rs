@@ -7,7 +7,7 @@
 //!   format rejection in `O(1)`.
 
 use super::super::{AnchorTable, BlockData, FrseBlock, ResidualData, ZoneMapCache, raw_row_span};
-use crate::codecs::mini_block::{GroupKind, MiniBlockIds};
+use crate::codecs::mini_block::{GroupKind, MINI_BLOCK_ROWS, MiniBlockIds};
 use crate::config::{STREAM_BATCH_BYTES, STREAM_BATCH_ROWS};
 use crate::util::bitmap::{is_valid_bit, validity_word};
 use crate::util::bytes::next_prefix_upper_bound;
@@ -138,7 +138,13 @@ impl FrseBlock {
             {
                 batch_end += 1;
             }
-            let _ = self.decode_range(batch_start..batch_end, &mut decoded_buf, &mut batch_offsets);
+            if let Err(err) =
+                self.decode_range(batch_start..batch_end, &mut decoded_buf, &mut batch_offsets)
+            {
+                panic!(
+                    "internal decode_range invariant violated in compute_zone_map_framed: {err}"
+                );
+            }
             for local_row in 0..(batch_end - batch_start) {
                 if !is_valid_bit(validity, batch_start + local_row) {
                     continue;
@@ -391,9 +397,9 @@ fn compute_zone_map_whole_dictionary(
     validity: Option<&[u8]>,
 ) -> Option<ZoneMapCache> {
     let mut used_anchors = vec![false; anchors.count()];
-    let mut group_ids = [0u32; 64];
+    let mut group_ids = [0u32; MINI_BLOCK_ROWS];
     for group_idx in 0..ids.group_count() {
-        let count = (num_rows - group_idx * 64).min(64);
+        let count = (num_rows - group_idx * MINI_BLOCK_ROWS).min(MINI_BLOCK_ROWS);
         let valid_word = validity_word(validity, group_idx, num_rows);
         if valid_word == 0 {
             continue;

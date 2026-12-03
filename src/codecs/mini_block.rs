@@ -1,8 +1,24 @@
 //! 64-row O(1) mini-block array storing dictionary IDs (constant-run RLE or bit-packed).
 
 use crate::errors::CodecError;
+use crate::util::bitmap::BITMAP_WORD_BITS;
 use crate::util::shrink_if_oversized;
 use crate::util::wire::{WireReader, WireSink};
+
+/// Number of rows per [`MiniBlockIds`] group (`2^MINI_BLOCK_ROW_SHIFT == 64`).
+///
+/// Matches [`BITMAP_WORD_BITS`] (`64`) so whole-dictionary filters, hashes, and zone maps
+/// process one mini-block group per `u64` bitmap word.
+pub(crate) const MINI_BLOCK_ROWS: usize = 64;
+/// Base-2 logarithm of [`MINI_BLOCK_ROWS`] (`row_id >> MINI_BLOCK_ROW_SHIFT` gives `group_idx`).
+pub(crate) const MINI_BLOCK_ROW_SHIFT: usize = 6;
+/// Bitmask for a row's lane inside its [`MINI_BLOCK_ROWS`]-row group (`MINI_BLOCK_ROWS - 1`).
+pub(crate) const MINI_BLOCK_ROW_MASK: usize = MINI_BLOCK_ROWS - 1;
+
+const _: () = assert!(MINI_BLOCK_ROWS == (1usize << MINI_BLOCK_ROW_SHIFT));
+const _: () = assert!(MINI_BLOCK_ROW_MASK == MINI_BLOCK_ROWS - 1);
+const _: () = assert!(MINI_BLOCK_ROWS == BITMAP_WORD_BITS);
+const _: () = assert!(MINI_BLOCK_ROWS.is_multiple_of(4));
 
 /// Internal sentinel indicating a 64-row group is bit-packed in `packed_data`.
 const PACKED_GROUP: u32 = u32::MAX;
@@ -80,7 +96,7 @@ fn parse_and_precheck_header<'a>(
         });
     }
     let group_count = reader.read_u32_le()? as usize;
-    if group_count != num_rows.div_ceil(64) {
+    if group_count != num_rows.div_ceil(MINI_BLOCK_ROWS) {
         return Err(CodecError::CorruptBlock {
             detail: "mini-block group count does not match num_rows",
         });
@@ -124,11 +140,11 @@ fn parse_and_precheck_header<'a>(
         let last_bytes = if last_is_const {
             0
         } else {
-            let last_count = num_rows - last_group * 64;
+            let last_count = num_rows - last_group * MINI_BLOCK_ROWS;
             packed_group_bytes(last_count, width)
         };
         full_packed
-            .checked_mul(packed_group_bytes(64, width))
+            .checked_mul(packed_group_bytes(MINI_BLOCK_ROWS, width))
             .and_then(|bytes| bytes.checked_add(last_bytes))
             .ok_or(CodecError::CorruptBlock {
                 detail: "mini-block packed size overflow",
@@ -162,14 +178,14 @@ impl MiniBlockIds {
     pub(crate) fn encode(ids: &[u32], distinct: usize) -> Option<Self> {
         let bit_width = id_bit_width(distinct);
         let width = usize::from(bit_width);
-        let group_count = ids.len().div_ceil(64);
+        let group_count = ids.len().div_ceil(MINI_BLOCK_ROWS);
         let mut group_const = Vec::with_capacity(group_count);
         let mut group_offsets: Vec<u32> = Vec::new();
         let mut packed_data = Vec::new();
 
         for group_idx in 0..group_count {
-            let start = group_idx * 64;
-            let end = (start + 64).min(ids.len());
+            let start = group_idx * MINI_BLOCK_ROWS;
+            let end = (start + MINI_BLOCK_ROWS).min(ids.len());
             let first = ids[start];
             if width == 0 || ids[start..end].iter().all(|&id| id == first) {
                 group_const.push(first);
@@ -253,13 +269,13 @@ impl MiniBlockIds {
     #[inline(always)]
     #[must_use]
     pub(crate) fn get(&self, row_id: usize) -> u32 {
-        let group_idx = row_id >> 6;
+        let group_idx = row_id >> MINI_BLOCK_ROW_SHIFT;
         let const_id = self.group_const[group_idx];
         if const_id != PACKED_GROUP {
             return const_id;
         }
         let width = usize::from(self.bit_width);
-        let lane = row_id & 63;
+        let lane = row_id & MINI_BLOCK_ROW_MASK;
         if width == 8 {
             return u32::from(self.packed_data[self.group_offsets[group_idx] as usize + lane]);
         }
@@ -282,7 +298,12 @@ impl MiniBlockIds {
 
     /// Unpack a single 64-row packed group into `buf` (zero heap allocation).
     #[inline(always)]
-    pub(crate) fn unpack_group(&self, group_idx: usize, count: usize, buf: &mut [u32; 64]) {
+    pub(crate) fn unpack_group(
+        &self,
+        group_idx: usize,
+        count: usize,
+        buf: &mut [u32; MINI_BLOCK_ROWS],
+    ) {
         let width = usize::from(self.bit_width);
         let base = self.group_offsets[group_idx] as usize;
         if width == 8 {
@@ -292,10 +313,10 @@ impl MiniBlockIds {
             return;
         }
         let mask = self.id_mask;
-        if width <= 12 && count == 64 && base + 8 <= self.packed_data.len() {
+        if width <= 12 && count == MINI_BLOCK_ROWS && base + 8 <= self.packed_data.len() {
             let data = &self.packed_data[base..];
             let mut bit_pos = 0usize;
-            for lane in (0..64).step_by(4) {
+            for lane in (0..MINI_BLOCK_ROWS).step_by(4) {
                 let byte_offset = bit_pos >> 3;
                 let shift = bit_pos & 7;
                 let word = if byte_offset + 8 <= data.len() {
@@ -416,7 +437,7 @@ impl MiniBlockIds {
                     })?;
                 group_const.push(PACKED_GROUP);
                 group_offsets.push(offset_u32);
-                let count = (num_rows - group_idx * 64).min(64);
+                let count = (num_rows - group_idx * MINI_BLOCK_ROWS).min(MINI_BLOCK_ROWS);
                 let bytes = packed_group_bytes(count, width);
                 packed_offset =
                     packed_offset
@@ -504,7 +525,7 @@ impl MiniBlockIds {
         let mut const_pos = 0usize;
         let mut packed_pos = 0usize;
         for group_idx in 0..group_count {
-            let count = (num_rows - group_idx * 64).min(64);
+            let count = (num_rows - group_idx * MINI_BLOCK_ROWS).min(MINI_BLOCK_ROWS);
             let is_const = ((const_bitmap[group_idx >> 3] >> (group_idx & 7)) & 1) != 0;
             if is_const {
                 let mut id_le = [0u8; 4];
@@ -576,10 +597,10 @@ impl MiniBlockIds {
     }
 
     fn validate_packed_oob_ids(&self, num_rows: usize, max_id: usize) -> Result<(), CodecError> {
-        let mut group_buf = [0u32; 64];
+        let mut group_buf = [0u32; MINI_BLOCK_ROWS];
         for group_idx in 0..self.group_const.len() {
             if self.group_const[group_idx] == PACKED_GROUP {
-                let count = (num_rows - group_idx * 64).min(64);
+                let count = (num_rows - group_idx * MINI_BLOCK_ROWS).min(MINI_BLOCK_ROWS);
                 self.unpack_group(group_idx, count, &mut group_buf);
                 for &id in group_buf.iter().take(count) {
                     if (id as usize) >= max_id {
@@ -615,7 +636,7 @@ fn validate_raw_packed_groups(
     }
     for (group_idx, &const_id) in group_const.iter().enumerate() {
         if const_id == PACKED_GROUP {
-            let count = (num_rows - group_idx * 64).min(64);
+            let count = (num_rows - group_idx * MINI_BLOCK_ROWS).min(MINI_BLOCK_ROWS);
             let total_bits = count * width;
             let trailing_bits = total_bits & 7;
             if trailing_bits != 0 {

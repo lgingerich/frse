@@ -7,7 +7,8 @@ use std::ops::ControlFlow;
 
 use super::decode::{read_u12_token, unpack_u12_pair};
 use super::{MAX_SYMS, SymbolTable, SymbolWidth};
-use crate::util::bitmap::{active_word, set_bit};
+use crate::config::DECODE_BUFFER_PADDING;
+use crate::util::bitmap::{BITMAP_WORD_BITS, active_word, set_bit};
 use crate::util::bytes::{
     ascii_contains_ignore_case, ascii_eq_ignore_case, lcp_len, slice_contains,
 };
@@ -661,13 +662,13 @@ pub(crate) fn scan_symbol_verdicts(
         return;
     }
 
-    let word_count = num_rows.div_ceil(64);
+    let word_count = num_rows.div_ceil(BITMAP_WORD_BITS);
     for (word_idx, out_word) in output_bitmap.iter_mut().enumerate().take(word_count) {
         let mut active = active_word(selection_mask, validity, word_idx, num_rows);
         if active == 0 {
             continue;
         }
-        let base = word_idx * 64;
+        let base = word_idx * BITMAP_WORD_BITS;
         let mut bits = 0u64;
         while active != 0 {
             let bit = active.trailing_zeros() as usize;
@@ -794,14 +795,14 @@ fn filter_contains_direct_symbol_with(
     mut verify_decoded: impl FnMut(&[u8]) -> bool,
 ) {
     let mut row_buf = Vec::new();
-    let word_count = num_rows.div_ceil(64);
+    let word_count = num_rows.div_ceil(BITMAP_WORD_BITS);
     for (group_idx, out_word) in output_bitmap.iter_mut().enumerate().take(word_count) {
         let mut active = active_word(selection_mask, validity, group_idx, num_rows);
         if active == 0 {
             continue;
         }
-        let group_start = group_idx * 64;
-        let group_end = (group_start + 64).min(num_rows);
+        let group_start = group_idx * BITMAP_WORD_BITS;
+        let group_end = (group_start + BITMAP_WORD_BITS).min(num_rows);
         let (group_token_start, group_token_end) =
             (offsets[group_start] as usize, offsets[group_end] as usize);
         if group_token_start == group_token_end || !scan_super(group_token_start, group_token_end) {
@@ -823,7 +824,7 @@ fn filter_contains_direct_symbol_with(
             if is_exact {
                 bits |= 1u64 << bit;
             } else {
-                let required = row_len.saturating_add(64);
+                let required = row_len.saturating_add(DECODE_BUFFER_PADDING);
                 if row_buf.len() < required {
                     row_buf.resize(required, 0);
                 }

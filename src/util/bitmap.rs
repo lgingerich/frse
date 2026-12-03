@@ -4,30 +4,40 @@ use std::ops::Range;
 
 use crate::errors::CodecError;
 
+/// Number of row bits packed into each `u64` selection/filter bitmap word.
+pub(crate) const BITMAP_WORD_BITS: usize = u64::BITS as usize;
+/// Base-2 logarithm of [`BITMAP_WORD_BITS`] (`row_id >> BITMAP_WORD_SHIFT` gives `word_idx`).
+const BITMAP_WORD_SHIFT: usize = 6;
+/// Bitmask for a row's bit position inside its `u64` bitmap word (`BITMAP_WORD_BITS - 1`).
+const BITMAP_WORD_MASK: usize = BITMAP_WORD_BITS - 1;
+
+const _: () = assert!(BITMAP_WORD_BITS == (1usize << BITMAP_WORD_SHIFT));
+const _: () = assert!(BITMAP_WORD_MASK == BITMAP_WORD_BITS - 1);
+
 /// Clear and zero-initialize `bitmap` to hold `num_rows` bits; returns `true` iff `num_rows > 0`.
 #[inline(always)]
 pub(crate) fn init_bitmap(bitmap: &mut Vec<u64>, num_rows: usize) -> bool {
     bitmap.clear();
-    bitmap.resize(num_rows.div_ceil(64), 0);
+    bitmap.resize(num_rows.div_ceil(BITMAP_WORD_BITS), 0);
     num_rows > 0
 }
 
 /// Set the bit corresponding to `row_id`.
 #[inline(always)]
 pub(crate) fn set_bit(bitmap: &mut [u64], row_id: usize) {
-    bitmap[row_id >> 6] |= 1u64 << (row_id & 63);
+    bitmap[row_id >> BITMAP_WORD_SHIFT] |= 1u64 << (row_id & BITMAP_WORD_MASK);
 }
 
 /// Clear the bit corresponding to `row_id`.
 #[inline(always)]
 pub(crate) fn clear_bit(bitmap: &mut [u64], row_id: usize) {
-    bitmap[row_id >> 6] &= !(1u64 << (row_id & 63));
+    bitmap[row_id >> BITMAP_WORD_SHIFT] &= !(1u64 << (row_id & BITMAP_WORD_MASK));
 }
 
 /// Bitmask with the low `count` (`0..=64`) bits set to `1`.
 #[inline(always)]
 pub(crate) const fn word_tail_mask(count: usize) -> u64 {
-    if count >= 64 {
+    if count >= BITMAP_WORD_BITS {
         u64::MAX
     } else if count == 0 {
         0
@@ -48,7 +58,7 @@ pub(crate) fn is_valid_bit(validity: Option<&[u8]>, row_id: usize) -> bool {
 /// Return the `word_idx`-th 64-bit validity word (`1` = valid, `0` = NULL or past `num_rows`).
 #[inline(always)]
 pub(crate) fn validity_word(validity: Option<&[u8]>, word_idx: usize, num_rows: usize) -> u64 {
-    let base = word_idx * 64;
+    let base = word_idx * BITMAP_WORD_BITS;
     if base >= num_rows {
         return 0;
     }
@@ -108,8 +118,11 @@ pub(crate) fn is_row_active(
     match selection_mask {
         None => true,
         Some(mask_words) => {
-            let mask_word = mask_words.get(row_id >> 6).copied().unwrap_or(0);
-            ((mask_word >> (row_id & 63)) & 1) != 0
+            let mask_word = mask_words
+                .get(row_id >> BITMAP_WORD_SHIFT)
+                .copied()
+                .unwrap_or(0);
+            ((mask_word >> (row_id & BITMAP_WORD_MASK)) & 1) != 0
         }
     }
 }

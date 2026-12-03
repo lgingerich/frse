@@ -15,8 +15,12 @@ use crate::codecs::radix::{
     SkeletonSimdRegisters, SkeletonTemplate, decode_nibble16_simd, decode_radix64_simd,
 };
 use crate::codecs::sym::{SymbolTable, SymbolWidth};
+use crate::config::DECODE_BUFFER_PADDING;
 
 const PREFIX_SCRATCH_CAP: usize = 8192;
+
+const _: () = assert!(DECODE_BUFFER_PADDING >= 64);
+const _: () = assert!(PREFIX_SCRATCH_CAP > 2 * DECODE_BUFFER_PADDING);
 
 /// Reusable L1-resident 4x8 KB suffix scratch buffer for 2-pass `PrefixFrame + Sym` decoding.
 pub(crate) struct PrefixDecodeScratch {
@@ -951,15 +955,13 @@ fn decode_prefix_rows_four_quarter<S: Simd, C: PrefixCursor<S>>(
     cursor: C,
     mut decode_residual: impl FnMut(usize, usize, &mut [u8]),
 ) {
-    const PAD: usize = 64;
-
     let safe_end0 = safe_quarter_end(
         row_out_offsets,
         quarter0.range.start,
         quarter0.range.end,
         quarter0.base,
         quarter0.output.len(),
-        PAD,
+        DECODE_BUFFER_PADDING,
     );
     let safe_end1 = safe_quarter_end(
         row_out_offsets,
@@ -967,7 +969,7 @@ fn decode_prefix_rows_four_quarter<S: Simd, C: PrefixCursor<S>>(
         quarter1.range.end,
         quarter1.base,
         quarter1.output.len(),
-        PAD,
+        DECODE_BUFFER_PADDING,
     );
     let safe_end2 = safe_quarter_end(
         row_out_offsets,
@@ -975,7 +977,7 @@ fn decode_prefix_rows_four_quarter<S: Simd, C: PrefixCursor<S>>(
         quarter2.range.end,
         quarter2.base,
         quarter2.output.len(),
-        PAD,
+        DECODE_BUFFER_PADDING,
     );
     let safe_end3 = safe_quarter_end(
         row_out_offsets,
@@ -983,7 +985,7 @@ fn decode_prefix_rows_four_quarter<S: Simd, C: PrefixCursor<S>>(
         quarter3.range.end,
         quarter3.base,
         quarter3.output.len(),
-        PAD,
+        DECODE_BUFFER_PADDING,
     );
 
     let (mut cur0, mut cur1, mut cur2, mut cur3) =
@@ -1275,8 +1277,7 @@ fn decode_prefix_symbol_batched<S: Simd>(
     [quarter0, quarter1, quarter2, quarter3]: [Quarter<'_>; 4],
     scratch: &mut [[u8; PREFIX_SCRATCH_CAP]; 4],
 ) {
-    const PAD: usize = 64;
-    const SCRATCH_LIMIT: usize = PREFIX_SCRATCH_CAP - 128;
+    const SCRATCH_LIMIT: usize = PREFIX_SCRATCH_CAP - 2 * DECODE_BUFFER_PADDING;
 
     let safe_end0 = safe_quarter_end(
         row_out_offsets,
@@ -1284,7 +1285,7 @@ fn decode_prefix_symbol_batched<S: Simd>(
         quarter0.range.end,
         quarter0.base,
         quarter0.output.len(),
-        PAD,
+        DECODE_BUFFER_PADDING,
     );
     let safe_end1 = safe_quarter_end(
         row_out_offsets,
@@ -1292,7 +1293,7 @@ fn decode_prefix_symbol_batched<S: Simd>(
         quarter1.range.end,
         quarter1.base,
         quarter1.output.len(),
-        PAD,
+        DECODE_BUFFER_PADDING,
     );
     let safe_end2 = safe_quarter_end(
         row_out_offsets,
@@ -1300,7 +1301,7 @@ fn decode_prefix_symbol_batched<S: Simd>(
         quarter2.range.end,
         quarter2.base,
         quarter2.output.len(),
-        PAD,
+        DECODE_BUFFER_PADDING,
     );
     let safe_end3 = safe_quarter_end(
         row_out_offsets,
@@ -1308,7 +1309,7 @@ fn decode_prefix_symbol_batched<S: Simd>(
         quarter3.range.end,
         quarter3.base,
         quarter3.output.len(),
-        PAD,
+        DECODE_BUFFER_PADDING,
     );
 
     let [scratch0, scratch1, scratch2, scratch3] = scratch;

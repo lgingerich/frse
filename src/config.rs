@@ -65,6 +65,19 @@ pub(crate) const STREAM_BATCH_BYTES: u32 = 65_536;
 /// finished [`FrseBlock`](crate::FrseBlock).
 pub(crate) const VEC_SHRINK_SLACK_BYTES: usize = 256;
 
+const _: () = assert!(MAX_BLOCK_ROWS <= u32::MAX as usize);
+const _: () = assert!(MAX_BLOCK_UNCOMPRESSED_BYTES <= u32::MAX as usize);
+const _: () = assert!(DECODE_BUFFER_PADDING >= 64);
+const _: () = assert!(STREAM_BATCH_ROWS > 0 && STREAM_BATCH_BYTES > 0);
+const _: () = assert!(WHOLE_DICT_MAX_DISTINCT_PCT > 0 && WHOLE_DICT_MAX_DISTINCT_PCT <= 100);
+const _: () = assert!(*CodecConfig::MAX_SYMBOLS_RANGE.start() >= 256);
+const _: () =
+    assert!(*CodecConfig::MAX_SYMBOLS_RANGE.start() <= *CodecConfig::MAX_SYMBOLS_RANGE.end());
+const _: () = assert!(
+    *CodecConfig::TRAIN_ROUNDS_RANGE.start() >= 1
+        && *CodecConfig::TRAIN_ROUNDS_RANGE.start() <= *CodecConfig::TRAIN_ROUNDS_RANGE.end()
+);
+
 /// Configuration parameters for [`FrseCodec`](crate::FrseCodec).
 ///
 /// Every value is validated when it is set, so a `CodecConfig` that exists is always in range and

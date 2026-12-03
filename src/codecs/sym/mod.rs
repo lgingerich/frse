@@ -28,7 +28,7 @@ pub(crate) use query::{
 };
 pub(crate) use train::{SymbolScratchSlot, release_symbol_thread_scratch};
 
-use crate::config::CodecConfig;
+use crate::config::{CodecConfig, DECODE_BUFFER_PADDING};
 
 /// Masks for matching `0..=8` leading bytes of a little-endian `u64` in 1 cycle.
 pub(super) const LEN_MASK: [u64; 9] = [
@@ -48,6 +48,12 @@ pub(super) const MAX_SYMS: usize = 4096;
 
 /// Maximum byte length of a single phrase (`16` bytes -> single 128-bit `u8x16` load/store).
 pub(super) const MAX_PHRASE_LEN: u8 = 16;
+
+const _: () = assert!(MAX_SYMS == (1usize << 12));
+const _: () = assert!(MAX_SYMS.is_power_of_two());
+const _: () = assert!(MAX_PHRASE_LEN as usize == 16);
+// 4-phrase unrolled SIMD decode writes up to `4 * MAX_PHRASE_LEN` bytes within output tail padding.
+const _: () = assert!(DECODE_BUFFER_PADDING >= 4 * (MAX_PHRASE_LEN as usize));
 
 /// Code width of the zero-escape symbol dictionary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

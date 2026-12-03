@@ -4,7 +4,7 @@
 use std::cmp::Ordering;
 
 use super::super::{BlockData, FrseBlock, ResidualData, raw_row_span, row_len, skeleton_row_span};
-use crate::codecs::mini_block::GroupKind;
+use crate::codecs::mini_block::{GroupKind, MINI_BLOCK_ROWS};
 use crate::codecs::sym::{
     symbol_early_exit_compare, symbol_early_exit_ends_with, symbol_early_exit_eq,
     symbol_early_exit_starts_with, symbol_streams_eq,
@@ -410,11 +410,13 @@ impl FrseBlock {
                     {
                         batch_end += 1;
                     }
-                    let _ = self.decode_range(
+                    if let Err(err) = self.decode_range(
                         batch_start..batch_end,
                         &mut decoded_buf,
                         &mut batch_offsets,
-                    );
+                    ) {
+                        panic!("internal decode_range invariant violated in hash_all_with: {err}");
+                    }
                     for local_row in 0..(batch_end - batch_start) {
                         let row_idx = batch_start + local_row;
                         if !is_valid_bit(validity, row_idx) {
@@ -984,12 +986,12 @@ fn broadcast_whole_dictionary_hashes(
 ) {
     out.clear();
     out.reserve(num_rows);
-    let mut group_ids = [0u32; 64];
+    let mut group_ids = [0u32; MINI_BLOCK_ROWS];
     for group_idx in 0..ids.group_count() {
-        let count = (num_rows - group_idx * 64).min(64);
+        let count = (num_rows - group_idx * MINI_BLOCK_ROWS).min(MINI_BLOCK_ROWS);
         let valid_word = validity_word(validity, group_idx, num_rows);
-        let all_valid = count == 64 && valid_word == u64::MAX
-            || (count < 64 && valid_word == (1u64 << count) - 1);
+        let all_valid = count == MINI_BLOCK_ROWS && valid_word == u64::MAX
+            || (count < MINI_BLOCK_ROWS && valid_word == (1u64 << count) - 1);
         match ids.group_kind(group_idx) {
             GroupKind::Constant(const_id) => {
                 let const_hash = anchor_hashes[const_id as usize];

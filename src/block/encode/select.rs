@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use super::{SymbolChoice, select_symbol_table_scaled, try_encode_radix4, try_encode_radix64};
 use crate::block::ResidualData;
+use crate::codecs::mini_block::MINI_BLOCK_ROWS;
 use crate::codecs::radix::{RadixExceptions, RadixSample, discover_radix64_sample};
 use crate::codecs::sym::{SeedDictionary, SymbolEncoder, SymbolScratchSlot, SymbolTable};
 use crate::config::CodecConfig;
@@ -696,14 +697,14 @@ fn estimate_whole_dictionary_prefilter(
     let (est_distinct_raw, est_unique_bytes) =
         extrapolate_whole_dictionary_cardinality(sample, num_rows);
     let est_distinct = est_distinct_raw + usize::from(has_nulls);
-    let group_count = num_rows.div_ceil(64);
+    let group_count = num_rows.div_ceil(MINI_BLOCK_ROWS);
     let const_fraction = (sample.constant_chunks as f64) / (sample.chunk_count as f64);
     let bit_width = if est_distinct <= 1 {
         0usize
     } else {
         (est_distinct - 1).ilog2() as usize + 1
     };
-    let packed_group_bytes = 2 + (64 * bit_width).div_ceil(8);
+    let packed_group_bytes = 2 + (MINI_BLOCK_ROWS * bit_width).div_ceil(8);
     let mini_ids_wire = ((group_count as f64)
         * (const_fraction * 4.0 + (1.0 - const_fraction) * (packed_group_bytes as f64)))
         .round() as usize;
