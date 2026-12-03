@@ -4,7 +4,7 @@
 
 - [`frse/`](frse): the benchmark CLI.
 - [`ffi/`](ffi): dev-only FFI wrappers (`official_baselines`) around the upstream C++ codecs, linked against prebuilt libraries in `.bench_vendor/`. Not needed to build or test the library.
-- [`../.datasets/`](../.datasets): the 92-column real-world string corpus, its downloader, and a baseline reference CSV.
+- [`.datasets/`](../../../.datasets): the 92-column real-world string corpus, its downloader, and a baseline reference CSV.
 
 `cargo bench` builds with the `release` profile settings (fat LTO, one codegen unit). Use `--profile release-profiling` to keep symbols for a profiler.
 

@@ -4,7 +4,7 @@ Project-specific architecture and invariants for `FrseCodec`. Universal Rust wor
 
 ## Purpose
 
-The `frse` library (`src/`) implements **FRSE** (*Framed Residual String Encoding*), a self-describing, portable-SIMD columnar string codec (`FRSE` wire format) designed for analytical databases and data warehouses (Arrow, Parquet, Vortex, Lance, DataFusion, DuckDB, Polars, Velox). It provides high compression ratios, multi-GB/s sequential decoding, strict `O(1)` random access, first-class SQL `NULL` validity bitmaps, zero-copy lazy page views (`FrseBlockRef`), and compressed-domain predicate evaluation without sacrificing memory safety or CPU portability. Core `src/` does **not** perform file/network I/O, carry Arrow dependencies, or contain unsafe/architecture-specific FFI (zero-`unsafe` Apache Arrow integration lives in the separate `crates/frse-arrow` workspace crate so `arrow-rs` major bumps never break `frse` SemVer).
+The `frse` library (`crates/frse/`) implements **FRSE** (*Framed Residual String Encoding*), a self-describing, portable-SIMD columnar string codec (`FRSE` wire format) designed for analytical databases and data warehouses (Arrow, Parquet, Vortex, Lance, DataFusion, DuckDB, Polars, Velox). It provides high compression ratios, multi-GB/s sequential decoding, strict `O(1)` random access, first-class SQL `NULL` validity bitmaps, zero-copy lazy page views (`FrseBlockRef`), and compressed-domain predicate evaluation without sacrificing memory safety or CPU portability. Core `src/` does **not** perform file/network I/O, carry Arrow dependencies, or contain unsafe/architecture-specific FFI (zero-`unsafe` Apache Arrow integration lives in the separate `crates/frse-arrow` workspace crate so `arrow-rs` major bumps never break `frse` SemVer).
 
 ## Two-Stage Algebraic Architecture (`AnchorFrame × UniformResidualCodec`)
 
@@ -33,7 +33,7 @@ Every `FrseBlock` is the composition of two orthogonal, block-uniform layers plu
 
 ## Module Boundaries
 
-Workspace members are `.` (`frse`), `benches/ffi` (`official_baselines`, dev-only), and `crates/frse-arrow` (`frse-arrow`, zero-`unsafe` Apache Arrow adapter). `fuzz/` is a standalone `cargo-fuzz` package excluded from the default workspace. Dependency direction is strictly acyclic:
+Workspace members are `crates/frse` (`frse`), `crates/frse-arrow` (`frse-arrow`, zero-`unsafe` Apache Arrow adapter), and `crates/frse/benches/ffi` (`official_baselines`, dev-only, excluded from `default-members`). `fuzz/` is a standalone `cargo-fuzz` package excluded from the workspace. Unless prefixed with `crates/`, paths below (`src/`, `tests/`, `benches/`) are relative to `crates/frse/`. Dependency direction is strictly acyclic:
 
 ```text
 benches/frse (bench target) ──▶ frse (src/)

@@ -8,7 +8,7 @@ This guide explains **how FRSE (*Framed Residual String Encoding*) works from fi
 
 ## 1. The Core Idea: `AnchorFrame × UniformResidualCodec`
 
-Every [`FrseBlock`](../src/block/mod.rs) compresses a column of arbitrary byte strings by factoring the problem into **two orthogonal, block-uniform phases**:
+Every [`FrseBlock`](../crates/frse/src/block/mod.rs) compresses a column of arbitrary byte strings by factoring the problem into **two orthogonal, block-uniform phases**:
 
 1. **Phase 1 — 1-Hop Anchor Frame (`AnchorMode`):** Removes *inter-row* redundancy (duplicate whole rows, shared sorted prefixes, or shared global prefixes) while guaranteeing **at most 1 lookup hop** to reconstruct any row.
 2. **Phase 2 — Uniform Block Residual Codec (`ResidualMode`):** Removes *intra-row* redundancy from whatever bytes remain after Phase 1 (the *residuals*), using **one uniform codec for the entire block**.
@@ -72,9 +72,9 @@ Phase 1 runs a **priority waterfall** over the sampled rows (when `enable_anchor
 ### Details on Each Phase 1 Option
 
 #### `0: WholeDict` — Whole-Value Dictionary + `MiniBlockIds`
-- **How it works:** Every unique string in the block is stored once in an [`AnchorTable`](../src/block/mod.rs), and rows are represented by integer dictionary IDs.
+- **How it works:** Every unique string in the block is stored once in an [`AnchorTable`](../crates/frse/src/block/mod.rs), and rows are represented by integer dictionary IDs.
 - **Exact early-reject during sampling:** Because distinct count is monotonic, sampling stops tracking unique rows as soon as `uniq.len() / expected_sampled >= 0.45`, avoiding hash-map overhead on high-cardinality columns.
-- **64-row `MiniBlockIds` ([`src/mini_block.rs`](../src/mini_block.rs)):** Row IDs are grouped into 64-row mini-blocks. Each group is stored as either:
+- **64-row `MiniBlockIds` ([`src/mini_block.rs`](../crates/frse/src/mini_block.rs)):** Row IDs are grouped into 64-row mini-blocks. Each group is stored as either:
   - `GroupKind::Constant(id)` — all 64 rows share one ID (RLE in 1–4 bytes total!), or
   - `GroupKind::Packed` — bit-packed using the exact minimal `bit_width = ceil(log2(distinct))`.
 - **Self-compressing anchor table:** If training a `SymDict` on the unique dictionary values shrinks the anchor table (including the dictionary's own wire cost), the anchor table is stored `Sym`-compressed on the wire and materialized once at load time.
@@ -86,7 +86,7 @@ Phase 1 runs a **priority waterfall** over the sampled rows (when `enable_anchor
 
 #### `2: PrefixDict` — Global Prefix Dictionary
 - **How it works:** Designed for *unsorted* columns where adjacent rows don't share prefixes, but a few dozen global prefixes dominate (e.g., `https://api.example.com/v1/`, `arn:aws:s3:::`, `/var/log/nginx/`).
-- **Exact LCP-interval mining (`mine_frequent_prefixes` in [`src/block/encode.rs`](../src/block/encode.rs)):**
+- **Exact LCP-interval mining (`mine_frequent_prefixes` in [`src/block/encode.rs`](../crates/frse/src/block/encode.rs)):**
   1. **Zero-false-negative 4-byte head pre-filter:** Hashes the first 4 bytes of every sampled row with `len >= 20` into a 256-slot stack array. If fewer than 40% of rows are `>= 20B` or no 4-byte bucket reaches `min_sup = max(4, m / 64)`, mining aborts in `O(m)` without sorting or allocating.
   2. **Monotone stack over sorted sample:** Sorts the sample and scans adjacent LCPs to enumerate every maximal frequent prefix interval (`len >= 20`, `count >= min_sup`), scored by `count * (len - 4)`.
   3. **Prefix-free greedy selection:** Picks up to **255** prefix-free strings (none is a prefix of another) and sorts them lexicographically so matching any row is a single binary search (`partition_point`).
@@ -95,7 +95,7 @@ Phase 1 runs a **priority waterfall** over the sampled rows (when `enable_anchor
 #### `3: Direct` — Identity Frame
 - **How it works:** Does not split rows at all (`prefix = None`). Every full row passes straight into Phase 2 with zero anchor table and zero per-row prefix metadata.
 
-> **Unified Runtime Abstraction:** Both `Stride8Prefix` and `PrefixDict` compile down to a single [`PrefixFrame`](../src/block/mod.rs) (`AnchorTable` + `PrefixIndex::{Stride8, Dict}`), so bulk SIMD decoding, `O(1)` random access, and compressed-domain queries all share one code path.
+> **Unified Runtime Abstraction:** Both `Stride8Prefix` and `PrefixDict` compile down to a single [`PrefixFrame`](../crates/frse/src/block/mod.rs) (`AnchorTable` + `PrefixIndex::{Stride8, Dict}`), so bulk SIMD decoding, `O(1)` random access, and compressed-domain queries all share one code path.
 
 ---
 
@@ -138,7 +138,7 @@ Used when every residual has length 0 (`WholeDict`, empty block, or every row ex
 
 #### `1: SkeletonNibble16` — Constant Delimiters + 4-Bit Variable Packing
 - **Discovery:** Triggered when a single length `L` in `12..=64` accounts for `>= 92%` of sampled rows. Positions where a byte repeats in `>= 98%` of length-matching sampled rows become constant template bytes (requiring `>= 3` constant positions and `>= 5` variable positions).
-- **Encoding:** Constant bytes are stored **once** in a [`SkeletonTemplate`](../src/radix.rs) (`total_len`, 64-bit `const_mask`, and the constant bytes). Only the `var_len` variable characters are extracted and packed 2-per-byte into 4-bit nibbles using [`Alpha16`](../src/radix.rs) (`n0 | (n1 << 4)`).
+- **Encoding:** Constant bytes are stored **once** in a [`SkeletonTemplate`](../crates/frse/src/radix.rs) (`total_len`, 64-bit `const_mask`, and the constant bytes). Only the `var_len` variable characters are extracted and packed 2-per-byte into 4-bit nibbles using [`Alpha16`](../crates/frse/src/radix.rs) (`n0 | (n1 << 4)`).
 - **Result:** For a 36-byte UUID (`32` hex chars + `4` hyphens), every row compresses to **16 bytes** (`2.25x` compression, `3.56 bits/char`)!
 
 #### `2: Nibble16` — 4-Bit Alphabet Packing
@@ -154,11 +154,11 @@ Used when every residual has length 0 (`WholeDict`, empty block, or every row ex
 - **Encoding:** Packs every 4 characters (`4 × 6 = 24 bits`) into 3 bytes (little-endian bit order). Just like `Nibble16`, row payload offsets are deterministic (`ceil(res_len * 6 / 8)`) and omitted from the wire.
 
 #### `4: Sym` — Zero-Escape Dual-Width 16B Phrase Dictionary
-FRSE's general-purpose compressor ([`src/codecs/symbol/`](../src/codecs/symbol/mod.rs)), inspired by FSST/OptFSST but engineered around four key properties:
+FRSE's general-purpose compressor ([`src/codecs/symbol/`](../crates/frse/src/codecs/symbol/mod.rs)), inspired by FSST/OptFSST but engineered around four key properties:
 
 1. **Strictly Zero Escapes:** Before training starts, a single pass records every distinct byte present in the block into a 256-bit mask and guarantees a 1-byte symbol for each of them. Because *every* byte is representable as a symbol, there is **no escape code** and **no escape branch** in the encoder or decoder.
 2. **16-Byte Phrases (`u8x16` Single-Register Loads/Stores):** Phrases grow up to 16 bytes (`max_phrase_len = 16`, or `8` if `enable_wide_phrases` is ablated). Every phrase fits in a single 128-bit SIMD register.
-3. **4-Round Conflict-Aware Pair-Merge Trainer ([`src/codecs/symbol/train.rs`](../src/codecs/symbol/train.rs)):**
+3. **4-Round Conflict-Aware Pair-Merge Trainer ([`src/codecs/symbol/train.rs`](../crates/frse/src/codecs/symbol/train.rs)):**
    - Starts from present 1-byte symbols (`len = 1`). Each round can double maximum phrase length (`1 → 2 → 4 → 8 → 16`, hence `4` default rounds in `Preset::Balanced`).
    - Tokenizes a coprime sample using a shared 4-way cache-line `PhraseIndex`, counts single-symbol (`c1`) and adjacent-pair (`ht2`) occurrences, and ranks candidates by byte savings `count * (len - 1)` in a max-heap.
    - **Conflict-aware lazy revalidation:** When merging pair `(A, B)` with count `live`, `c1[A]` and `c1[B]` are immediately decremented by `live`, preventing redundant sub-phrases from hogging dictionary slots.
@@ -175,7 +175,7 @@ Stores literal residual bytes verbatim with zero compression overhead whenever n
 #### Cross-Cutting: PFOR-Style Sparse Radix Exceptions (`RadixExceptions`)
 Real-world structured columns are rarely 100% clean — a UUID column has occasional `"N/A"`, `"null"`, `""`, or malformed rows. Without patching, a single `"N/A"` would disqualify the entire block from `SkeletonNibble16`, `Nibble16`, or `Radix64`.
 
-- **How it works:** If a radix candidate covers `>= 95%` of sampled rows, the encoder proceeds uniformly. Any row violating the alphabet or skeleton is routed to [`RadixExceptions`](../src/radix.rs) (sorted `row_ids`, `offsets`, and raw `data`), and receives **0 bytes** in the compressed stream (`offsets[r] == offsets[r + 1]`).
+- **How it works:** If a radix candidate covers `>= 95%` of sampled rows, the encoder proceeds uniformly. Any row violating the alphabet or skeleton is routed to [`RadixExceptions`](../crates/frse/src/radix.rs) (sorted `row_ids`, `offsets`, and raw `data`), and receives **0 bytes** in the compressed stream (`offsets[r] == offsets[r + 1]`).
 - **Strict budget:** Exceptions are accepted only if they account for `<= 6.25%` of rows (`rows.len() / 16`), `<= 10%` of raw bytes, and total wire bytes (including exception sidecar) still strictly beat the ceiling.
 - **Zero cost on clean blocks:** When there are no outliers, `HeaderFlags` bit 7 (`has_exceptions`) is `0`, `exceptions` is `None`, and zero wire bytes or decode branches are paid.
 
@@ -380,7 +380,7 @@ Two codecs pack sub-byte-aligned units continuously in little-endian bit order:
 
 ## 5. Exact `FRSE` Wire Format Layout
 
-Every [`FrseBlock::to_bytes()`](../src/block/wire.rs) writes a single self-describing byte stream (and `compressed_bytes()` runs the exact same `write_wire` method through a zero-alloc `CountingSink`, guaranteeing `compressed_bytes() == to_bytes().len()` by construction):
+Every [`FrseBlock::to_bytes()`](../crates/frse/src/block/wire.rs) writes a single self-describing byte stream (and `compressed_bytes()` runs the exact same `write_wire` method through a zero-alloc `CountingSink`, guaranteeing `compressed_bytes() == to_bytes().len()` by construction):
 
 ```text
 ┌───────────────────┬───────────────┬──────────────────┐
@@ -420,7 +420,7 @@ Followed sequentially by:
 
 ## 6. Decoding: Why It Is Much More Than Reversing Encoding
 
-A naive decoder would simply invert Phase 2 then Phase 1 one row at a time. FRSE's decoder ([`src/block/wire.rs`](../src/block/wire.rs), [`src/block/decode.rs`](../src/block/decode.rs), [`src/codecs/symbol/decode.rs`](../src/codecs/symbol/decode.rs), [`src/radix.rs`](../src/radix.rs)) is split into **wire deserialization (`from_bytes`)** and **materialization (`decode_all` / `decode_row`)**, using several non-obvious techniques to reach multi-GB/s throughput in 100% safe Rust.
+A naive decoder would simply invert Phase 2 then Phase 1 one row at a time. FRSE's decoder ([`src/block/wire.rs`](../crates/frse/src/block/wire.rs), [`src/block/decode.rs`](../crates/frse/src/block/decode.rs), [`src/codecs/symbol/decode.rs`](../crates/frse/src/codecs/symbol/decode.rs), [`src/radix.rs`](../crates/frse/src/radix.rs)) is split into **wire deserialization (`from_bytes`)** and **materialization (`decode_all` / `decode_row`)**, using several non-obvious techniques to reach multi-GB/s throughput in 100% safe Rust.
 
 ### A. What Happens Upfront in `FrseBlock::from_bytes()`
 
@@ -527,12 +527,12 @@ Random access takes a specialized low-latency path rather than reusing the bulk 
 
 ### D. Bonus: Skipping Decoding Altogether (Compressed-Domain Queries)
 
-Because Phase 1 and Phase 2 preserve algebraic structure, [`src/block/query.rs`](../src/block/query.rs) evaluates analytical predicates directly on compressed blocks without materializing rows:
+Because Phase 1 and Phase 2 preserve algebraic structure, [`src/block/query.rs`](../crates/frse/src/block/query.rs) evaluates analytical predicates directly on compressed blocks without materializing rows:
 
 - **`byte_len(row_id)`:** Strict `O(1)` (`anchors.len_of(id)` or `row_lens[row_id]`).
 - **`eq` / `filter_eq`:** `O(1)` length reject → 1-hop anchor prefix short-circuit → compressed token/nibble comparison (or direct dictionary ID comparison on `WholeDict`).
 - **`starts_with` / `lt` / `gt` / `filter_starts_with` / `filter_lt`:** Evaluates anchor prefixes once per unique anchor, then uses a precomputed 3-way first-token **`Verdict::{Accept, Reject, Undecided}`** table on `Sym` so most rows are decided in a single 1-byte table lookup.
 - **`contains` / `filter_contains`:**
-  - On `Sym`: compiles the needle into a homomorphic compressed-symbol **Shift-And NFA** ([`src/codecs/symbol/nfa.rs`](../src/codecs/symbol/nfa.rs)) that transitions directly over symbol codes (with 64-row super-block monotonic skipping on `U8`).
+  - On `Sym`: compiles the needle into a homomorphic compressed-symbol **Shift-And NFA** ([`src/codecs/symbol/nfa.rs`](../crates/frse/src/codecs/symbol/nfa.rs)) that transitions directly over symbol codes (with 64-row super-block monotonic skipping on `U8`).
   - On `Nibble16`: runs a SIMD packed byte-pair pre-filter directly over the 4-bit stream (`nibble16_compressed_contains_simd`).
   - On `WholeDict`: evaluates the predicate once per distinct dictionary entry, then projects matches across `MiniBlockIds` (skipping entire 64-row `Constant` groups in 1 check).

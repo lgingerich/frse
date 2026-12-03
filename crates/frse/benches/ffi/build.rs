@@ -5,7 +5,8 @@ fn main() {
         panic!("CARGO_MANIFEST_DIR not set");
     };
     let manifest_dir = PathBuf::from(manifest);
-    let Some(root) = manifest_dir.parent().and_then(|parent| parent.parent()) else {
+    // crates/frse/benches/ffi -> workspace root
+    let Some(root) = manifest_dir.ancestors().nth(4) else {
         panic!("workspace root not found");
     };
     let vendor = root.join(".bench_vendor");

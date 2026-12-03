@@ -11,7 +11,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-frse = { path = ".." }
+frse = { path = "../crates/frse" }
 
 [[bin]]
 name = "frse_block_from_bytes"

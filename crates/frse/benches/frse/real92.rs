@@ -792,7 +792,10 @@ pub fn run_real92(args: &[String]) {
         .find(|pair| pair[0] == "--filter")
         .map(|pair| pair[1].clone());
 
-    let root = Path::new(".datasets/real92");
+    let root = Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../.datasets/real92"
+    ));
     let mut files = Vec::new();
     collect_files(root, &mut files);
     if let Some(ref filter) = filter_sub {
