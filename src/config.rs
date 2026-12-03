@@ -1,5 +1,22 @@
 //! Numerical and wire-feature configuration parameters for [`FrseCodec`](crate::FrseCodec).
 
+/// Maximum number of rows permitted in a single [`FrseBlock`](crate::FrseBlock) (`u32::MAX`).
+///
+/// Matches the 4-byte `num_rows: u32` wire header field and keeps in-memory row offsets at
+/// 4 bytes/row (`Vec<u32>`). Multi-gigabyte columns should be partitioned into standard
+/// 64 KiB–16 MiB pages by the host container for multi-core decode and zone-map pruning.
+pub const MAX_BLOCK_ROWS: usize = u32::MAX as usize;
+
+/// Maximum total valid uncompressed byte length permitted in a single
+/// [`FrseBlock`](crate::FrseBlock) (`u32::MAX`, ~4 GiB).
+///
+/// Keeps in-memory `row_out_offsets` and residual `offsets` at 4 bytes/row (`Vec<u32>`) instead
+/// of doubling offset metadata to `Vec<u64>`, while exceeding every mainstream columnar page
+/// format (Parquet/Arrow `StringArray`/ORC ≤ 2 GiB; Vortex/Lance/DuckDB/ClickHouse use `u32`
+/// offsets over 64 KiB–16 MiB pages). Larger columns should be split across multiple blocks by
+/// the host container.
+pub const MAX_BLOCK_UNCOMPRESSED_BYTES: usize = u32::MAX as usize;
+
 /// Configuration parameters for [`FrseCodec`](crate::FrseCodec).
 ///
 /// All parameters are plain value fields — every block uses the same codec architecture and

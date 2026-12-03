@@ -102,6 +102,14 @@ Additional header invariants:
 > `mmap` page pruning is required in the future, reserved `ext_flags` bit `2` (`0x04`) can be allocated
 > for an opt-in (possibly prefix-truncated) wire zone-map section without breaking existing v1 blocks.
 
+> **Design note — Single-Block Capacity Limits (`MAX_BLOCK_ROWS` / `MAX_BLOCK_UNCOMPRESSED_BYTES` = `u32::MAX`):**
+> Each `FRSE` v1 block caps `num_rows` and total valid uncompressed bytes at `u32::MAX` (~4 GiB),
+> keeping in-memory row/residual offsets at 4 B/row (`Vec<u32>`) instead of doubling metadata to
+> `u64` while remaining a strict superset of mainstream columnar page formats (Parquet/Arrow
+> `StringArray`/ORC ≤ 2 GiB; Vortex/Lance/DuckDB/ClickHouse use `u32` offsets over 64 KiB–16 MiB
+> pages). Multi-gigabyte columns should be partitioned across multiple blocks by the host container
+> for multi-core parallelism and fine-grained zone-map pruning.
+
 ### 2.4 Block Body Sections (In Exact Wire Order)
 
 1. **Optional Validity Bitmap** *(present iff `EXT_HAS_NULLS`)*:

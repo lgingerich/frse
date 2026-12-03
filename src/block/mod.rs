@@ -404,8 +404,9 @@ impl FrseCodec {
     /// Encode a non-nullable block of string rows using this codec's configuration.
     ///
     /// # Errors
-    /// Returns [`CodecError::LimitExceeded`] if `rows.len()`, any row's length, or the block's
-    /// total uncompressed byte length exceeds `u32::MAX`.
+    /// Returns [`CodecError::LimitExceeded`] if `rows.len()` exceeds
+    /// [`MAX_BLOCK_ROWS`](crate::MAX_BLOCK_ROWS) or valid uncompressed bytes exceed
+    /// [`MAX_BLOCK_UNCOMPRESSED_BYTES`](crate::MAX_BLOCK_UNCOMPRESSED_BYTES).
     pub fn encode(&self, rows: &[&[u8]]) -> Result<FrseBlock, CodecError> {
         let src = SliceRows::new(rows, None)?;
         Ok(FrseBlock::encode_source(src, &self.config, None, None))
@@ -415,7 +416,9 @@ impl FrseCodec {
     /// (touching zero thread-local storage).
     ///
     /// # Errors
-    /// Returns [`CodecError::LimitExceeded`] if block dimensions exceed `u32::MAX`.
+    /// Returns [`CodecError::LimitExceeded`] if block dimensions exceed
+    /// [`MAX_BLOCK_ROWS`](crate::MAX_BLOCK_ROWS) or
+    /// [`MAX_BLOCK_UNCOMPRESSED_BYTES`](crate::MAX_BLOCK_UNCOMPRESSED_BYTES).
     pub fn encode_with_scratch(
         &self,
         rows: &[&[u8]],
@@ -433,7 +436,9 @@ impl FrseCodec {
     /// Encode a non-nullable block using a pretrained column-level [`SeedDictionary`].
     ///
     /// # Errors
-    /// Returns [`CodecError::LimitExceeded`] if block dimensions exceed `u32::MAX`.
+    /// Returns [`CodecError::LimitExceeded`] if block dimensions exceed
+    /// [`MAX_BLOCK_ROWS`](crate::MAX_BLOCK_ROWS) or
+    /// [`MAX_BLOCK_UNCOMPRESSED_BYTES`](crate::MAX_BLOCK_UNCOMPRESSED_BYTES).
     pub fn encode_with_seed(
         &self,
         rows: &[&[u8]],
@@ -452,7 +457,9 @@ impl FrseCodec {
     /// reusable [`CodecScratch`] (touching zero thread-local storage).
     ///
     /// # Errors
-    /// Returns [`CodecError::LimitExceeded`] if block dimensions exceed `u32::MAX`.
+    /// Returns [`CodecError::LimitExceeded`] if block dimensions exceed
+    /// [`MAX_BLOCK_ROWS`](crate::MAX_BLOCK_ROWS) or
+    /// [`MAX_BLOCK_UNCOMPRESSED_BYTES`](crate::MAX_BLOCK_UNCOMPRESSED_BYTES).
     pub fn encode_with_seed_and_scratch(
         &self,
         rows: &[&[u8]],
@@ -476,7 +483,9 @@ impl FrseCodec {
     ///
     /// # Errors
     /// Returns [`CodecError::InvalidInput`] if `validity` is shorter than `ceil(rows.len() / 8)`
-    /// bytes, or [`CodecError::LimitExceeded`] if block dimensions exceed `u32::MAX`.
+    /// bytes, or [`CodecError::LimitExceeded`] if block dimensions exceed
+    /// [`MAX_BLOCK_ROWS`](crate::MAX_BLOCK_ROWS) or
+    /// [`MAX_BLOCK_UNCOMPRESSED_BYTES`](crate::MAX_BLOCK_UNCOMPRESSED_BYTES).
     pub fn encode_nullable(
         &self,
         rows: &[&[u8]],
@@ -515,7 +524,8 @@ impl FrseCodec {
     /// # Errors
     /// Returns [`CodecError::InvalidInput`] if offsets are negative, non-monotonic, or out of
     /// bounds of `data`, or if `validity` is too short; returns [`CodecError::LimitExceeded`] if
-    /// row count or valid byte volume exceeds `u32::MAX`.
+    /// row count exceeds [`MAX_BLOCK_ROWS`](crate::MAX_BLOCK_ROWS) or valid byte volume exceeds
+    /// [`MAX_BLOCK_UNCOMPRESSED_BYTES`](crate::MAX_BLOCK_UNCOMPRESSED_BYTES).
     pub fn encode_offsets<O: ColumnOffset>(
         &self,
         data: &[u8],

@@ -4,10 +4,10 @@
 //! compressed-domain query execution.
 //!
 //! Public API: [`FrseCodec`], [`FrseBlock`], [`FrseBlockRef`], [`SeedDictionary`],
-//! [`CodecConfig`], [`CodecScratch`], [`release_thread_scratch`], [`CodecError`], [`AnchorMode`],
-//! [`ResidualMode`], [`SymWidth`], [`ColumnOffset`], [`WholeDictExport`], [`CompareOp`],
-//! [`Collation`], [`BinaryCollation`], [`AsciiCaseInsensitiveCollation`], and
-//! [`verify_block_checksum`].
+//! [`CodecConfig`], [`CodecScratch`], [`release_thread_scratch`], [`CodecError`],
+//! [`MAX_BLOCK_ROWS`], [`MAX_BLOCK_UNCOMPRESSED_BYTES`], [`AnchorMode`], [`ResidualMode`],
+//! [`SymWidth`], [`ColumnOffset`], [`WholeDictExport`], [`CompareOp`], [`Collation`],
+//! [`BinaryCollation`], [`AsciiCaseInsensitiveCollation`], and [`verify_block_checksum`].
 //!
 //! For Apache Arrow integration (`StringArray`, `LargeStringArray`, `StringViewArray`,
 //! `DictionaryArray`, etc.), see the companion `frse-arrow` crate.
@@ -53,6 +53,6 @@ pub use block::{
     verify_block_checksum,
 };
 pub use codecs::sym::{SeedDictionary, SymWidth};
-pub use config::CodecConfig;
+pub use config::{CodecConfig, MAX_BLOCK_ROWS, MAX_BLOCK_UNCOMPRESSED_BYTES};
 pub use errors::CodecError;
 pub use util::input::ColumnOffset;

@@ -1,6 +1,7 @@
 //! Zero-copy columnar row input sources (`&[&[u8]]` and Arrow-style flat-buffer offset arrays
 //! over `i32`, `u32`, `i64` with optional LSB-first validity bitmaps).
 
+use crate::config::{MAX_BLOCK_ROWS, MAX_BLOCK_UNCOMPRESSED_BYTES};
 use crate::errors::CodecError;
 use crate::util::bitmap::{is_valid_bit, normalize_validity};
 
@@ -98,26 +99,31 @@ pub(crate) struct SliceRows<'a> {
 impl<'a> SliceRows<'a> {
     pub(crate) fn new(rows: &'a [&'a [u8]], validity: Option<&[u8]>) -> Result<Self, CodecError> {
         let num_rows = rows.len();
-        if u32::try_from(num_rows).is_err() {
+        if (num_rows as u64) > (MAX_BLOCK_ROWS as u64) {
             return Err(CodecError::LimitExceeded {
-                detail: "block row count exceeds u32::MAX",
+                detail: "block row count exceeds MAX_BLOCK_ROWS",
             });
         }
         let (norm_validity, null_count) = normalize_validity(validity, num_rows)?;
         let val_ref = norm_validity.as_deref();
-        let mut total_bytes = 0u32;
+        let max_bytes = MAX_BLOCK_UNCOMPRESSED_BYTES as u64;
+        let mut total_bytes = 0u64;
         for (i, &r) in rows.iter().enumerate() {
             if !is_valid_bit(val_ref, i) {
                 continue;
             }
-            let rlen = u32::try_from(r.len()).map_err(|_| CodecError::LimitExceeded {
-                detail: "row byte length exceeds u32::MAX",
-            })?;
-            total_bytes = total_bytes
-                .checked_add(rlen)
-                .ok_or(CodecError::LimitExceeded {
-                    detail: "block uncompressed size exceeds 4 GiB (u32::MAX)",
-                })?;
+            let rlen = r.len() as u64;
+            if rlen > max_bytes {
+                return Err(CodecError::LimitExceeded {
+                    detail: "row byte length exceeds MAX_BLOCK_UNCOMPRESSED_BYTES",
+                });
+            }
+            total_bytes = total_bytes.saturating_add(rlen);
+            if total_bytes > max_bytes {
+                return Err(CodecError::LimitExceeded {
+                    detail: "block uncompressed size exceeds MAX_BLOCK_UNCOMPRESSED_BYTES",
+                });
+            }
         }
         Ok(Self {
             rows,
@@ -189,9 +195,9 @@ impl<'a, O: ColumnOffset> FlatRows<'a, O> {
             });
         }
         let num_rows = offsets.len() - 1;
-        if u32::try_from(num_rows).is_err() {
+        if (num_rows as u64) > (MAX_BLOCK_ROWS as u64) {
             return Err(CodecError::LimitExceeded {
-                detail: "block row count exceeds u32::MAX",
+                detail: "block row count exceeds MAX_BLOCK_ROWS",
             });
         }
         let first = offsets[0]
@@ -207,7 +213,8 @@ impl<'a, O: ColumnOffset> FlatRows<'a, O> {
         let (norm_validity, null_count) = normalize_validity(validity, num_rows)?;
         let val_ref = norm_validity.as_deref();
         let mut prev = first;
-        let mut total_bytes = 0u32;
+        let max_bytes = MAX_BLOCK_UNCOMPRESSED_BYTES as u64;
+        let mut total_bytes = 0u64;
         for (i, &off) in offsets[1..].iter().enumerate() {
             let cur = off.to_usize_checked().ok_or(CodecError::InvalidInput {
                 detail: "negative or out-of-range offset",
@@ -223,14 +230,18 @@ impl<'a, O: ColumnOffset> FlatRows<'a, O> {
                 });
             }
             if is_valid_bit(val_ref, i) {
-                let rlen = u32::try_from(cur - prev).map_err(|_| CodecError::LimitExceeded {
-                    detail: "row byte length exceeds u32::MAX",
-                })?;
-                total_bytes = total_bytes
-                    .checked_add(rlen)
-                    .ok_or(CodecError::LimitExceeded {
-                        detail: "block uncompressed size exceeds 4 GiB (u32::MAX)",
-                    })?;
+                let rlen = (cur - prev) as u64;
+                if rlen > max_bytes {
+                    return Err(CodecError::LimitExceeded {
+                        detail: "row byte length exceeds MAX_BLOCK_UNCOMPRESSED_BYTES",
+                    });
+                }
+                total_bytes = total_bytes.saturating_add(rlen);
+                if total_bytes > max_bytes {
+                    return Err(CodecError::LimitExceeded {
+                        detail: "block uncompressed size exceeds MAX_BLOCK_UNCOMPRESSED_BYTES",
+                    });
+                }
             }
             prev = cur;
         }

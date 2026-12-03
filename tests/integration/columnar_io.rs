@@ -610,13 +610,18 @@ fn decode_row_exact_never_clobbers_trailing_canary_bytes() {
     }
 }
 
-/// Blocks whose total valid uncompressed byte length exceeds `u32::MAX` (4 GiB) are cleanly
-/// rejected with [`CodecError::LimitExceeded`] without allocating 4 GiB, while `NULL` rows do not
-/// count toward the 4 GiB valid-byte cap.
+/// Blocks whose total valid uncompressed byte length exceeds `MAX_BLOCK_UNCOMPRESSED_BYTES`
+/// (4 GiB) are cleanly rejected with [`CodecError::LimitExceeded`] without allocating 4 GiB, while
+/// `NULL` rows do not count toward the valid-byte cap.
 #[test]
 fn rejects_inputs_exceeding_4gib_with_limit_exceeded() {
-    let chunk = vec![b'x'; 1024 * 1024]; // 1 MiB reused across 4097 row slices (~1 MiB RAM)
-    let rows: Vec<&[u8]> = vec![chunk.as_slice(); 4097];
+    assert_eq!(frse::MAX_BLOCK_ROWS, u32::MAX as usize);
+    assert_eq!(frse::MAX_BLOCK_UNCOMPRESSED_BYTES, u32::MAX as usize);
+
+    let chunk_len = 1024 * 1024; // 1 MiB reused across row slices (~1 MiB RAM)
+    let over_limit_rows = (frse::MAX_BLOCK_UNCOMPRESSED_BYTES / chunk_len) + 2;
+    let chunk = vec![b'x'; chunk_len];
+    let rows: Vec<&[u8]> = vec![chunk.as_slice(); over_limit_rows];
     let codec = FrseCodec::default();
 
     assert!(matches!(
@@ -635,8 +640,8 @@ fn rejects_inputs_exceeding_4gib_with_limit_exceeded() {
     let blk = codec
         .encode_nullable(&rows, Some(&val))
         .expect("nullable block with 1 MiB valid bytes must succeed");
-    assert_eq!(blk.num_rows(), 4097);
-    assert_eq!(blk.null_count(), 4096);
+    assert_eq!(blk.num_rows(), over_limit_rows);
+    assert_eq!(blk.null_count(), over_limit_rows - 1);
     assert_eq!(blk.total_raw_bytes(), 1024 * 1024);
     assert!(blk.is_valid(0));
     assert!(blk.is_null(1));

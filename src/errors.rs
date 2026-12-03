@@ -71,8 +71,8 @@ pub enum CodecError {
         /// Human-readable description of the violated input invariant.
         detail: &'static str,
     },
-    /// Input exceeded a wire-format capacity limit (such as `> u32::MAX` rows or `> 4 GiB`
-    /// uncompressed bytes in a single block).
+    /// Input exceeded a wire-format capacity limit ([`MAX_BLOCK_ROWS`](crate::MAX_BLOCK_ROWS) or
+    /// [`MAX_BLOCK_UNCOMPRESSED_BYTES`](crate::MAX_BLOCK_UNCOMPRESSED_BYTES)).
     #[error("block capacity limit exceeded: {detail}")]
     LimitExceeded {
         /// Human-readable description of the exceeded limit.
