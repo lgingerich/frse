@@ -1,14 +1,18 @@
 //! Zero-copy borrowed [`FrseBlockRef<'a>`] view over mmap / page-cache `FRSE` byte buffers.
 //!
 //! A lazy handle for pages whose integrity is already established, so that pages a query prunes
-//! never pay for a full parse. Untrusted, unchecksummed bytes go through [`FrseBlock::from_bytes`]
-//! instead. Two loaders:
+//! never pay for a full parse. Two loaders:
 //! - [`FrseBlockRef::from_bytes_checksummed`]: Requires and verifies the wire CRC32C checksum,
 //!   then performs an `O(1) + O(|dict|)` zero-allocation borrowed parse without the `O(N)` per-row
 //!   canonical scan.
 //! - [`FrseBlockRef::from_bytes_trusted`]: Skips both CRC32C and the `O(N)` per-row canonical scan
 //!   for storage pages already verified by the caller's page cache, loading in `O(1) + O(|dict|)`
 //!   with zero dictionary allocation.
+//!
+//! There is deliberately no untrusted loader. Bytes with no checksum and no trusted source must be
+//! validated row by row before use, and that full scan is [`FrseBlock::from_bytes`], which already
+//! yields the parsed block. A lazy view over such bytes would pay for the scan up front and again
+//! on materialization.
 //!
 //! The view exposes only what the borrowed `&'a [u8]` slice can answer: metadata, validity
 //! queries, [`FrseBlockRef::total_raw_bytes`], non-materializing pruning (`might_contain*`),
