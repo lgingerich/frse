@@ -104,13 +104,14 @@ cargo test --lib --tests                    # library and integration tests
 cargo bench --bench frse -- real92          # benchmark on 92 real-world columns (needs .bench_vendor/)
 ```
 
-`.cargo/config.toml` uses `kache` as the compiler wrapper; prefix commands with `RUSTC_WRAPPER=""` if it isn't installed. The full benchmark suite, including comparisons against FSST, OnPair, and Parquet encodings, is described in [benches/README.md](benches/README.md). The Arrow adapter lives in [`crates/frse-arrow/`](crates/frse-arrow).
+`.cargo/config.toml` uses `kache` as the compiler wrapper; prefix commands with `RUSTC_WRAPPER=""` if it isn't installed. The full benchmark suite, including comparisons against FSST, OnPair, and Parquet encodings, is described in [crates/frse/benches/README.md](crates/frse/benches/README.md). The Arrow adapter lives in [`crates/frse-arrow/`](crates/frse-arrow).
 
 ## Documentation
 
 - [ARCHITECTURE.md](docs/ARCHITECTURE.md) — Module boundaries, internal design, and invariants.
 - [WIRE_FORMAT.md](docs/WIRE_FORMAT.md) — Normative binary format specification and golden test vectors.
 - [RESEARCH_LOG.md](docs/RESEARCH_LOG.md) — Experimental logs and benchmark history.
+- [python_reference/](docs/python_reference) — A small Python version of FRSE, for learning how it works.
 
 ## License
 

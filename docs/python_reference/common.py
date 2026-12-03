@@ -1,4 +1,4 @@
-"""Shared mode enums and small helpers for `mini_frse`.
+"""Shared mode enums and small helpers for the FRSE Python reference.
 
 Mirrors the public enums in `src/block/mod.rs` / `src/codecs/symbol/mod.rs` and byte/wire
 primitives in `src/util/bytes.rs` / `src/util/wire.rs`.

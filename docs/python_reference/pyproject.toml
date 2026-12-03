@@ -1,5 +1,5 @@
 [project]
-name = "mini-frse"
+name = "frse-python-reference"
 version = "0.1.0"
 description = "Minimal Python reference implementation of FRSE, for learning"
 requires-python = ">=3.11"

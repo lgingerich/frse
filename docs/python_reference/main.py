@@ -1,4 +1,4 @@
-"""Main entrypoint and guided tour of `mini_frse`.
+"""Main entrypoint and guided tour of the FRSE Python reference.
 
 Start here to run the 10-regime walkthrough + roundtrip verifier, or follow the pipeline:
     1. `frse_block.py`  — Top-level `encode_block` and `O(1)` 1-hop `MiniFrseBlock.decode_row`
@@ -9,7 +9,7 @@ Start here to run the 10-regime walkthrough + roundtrip verifier, or follow the 
     6. `mini_block.py`  — 64-row `O(1)` `MiniBlockIds` (`Constant` RLE or minimal bit-packing)
     7. `common.py`      — Shared mode enums (`AnchorMode`, `ResidualMode`, `SymbolWidth`) & helpers
 
-Run from `mini_frse/`:
+Run from `docs/python_reference/`:
     uv run main.py
 """
 
@@ -116,7 +116,7 @@ def make_example_datasets() -> list[tuple[str, list[bytes]]]:
 
 
 def main() -> None:
-    print("Mini-FRSE: Minimal Educational Implementation\n" + "=" * 78)
+    print("FRSE Python reference\n" + "=" * 78)
     for name, rows in make_example_datasets():
         block = encode_block(rows)
 
