@@ -152,13 +152,27 @@ class MiniFrseBlock:
         )
 
 
-def _encode_whole_dictionary(rows: list[bytes], sampled_rows: int) -> MiniFrseBlock:
+# Limits that make `WholeDictionary` give up mid-encode (`src/config.rs`). Sampling can miss a
+# high-cardinality column, so the full pass checks again and returns `None` to trigger re-selection.
+WHOLE_DICTIONARY_FALLBACK_MIN_ROWS = 256  # Smaller blocks never abort
+WHOLE_DICTIONARY_MAX_DISTINCT_PCT = 65  # Abort once distinct values exceed 65% of rows
+WHOLE_DICTIONARY_MAX_ANCHOR_BYTES = 16 * 1024 * 1024  # Abort once distinct values exceed 16 MiB
+
+
+def _encode_whole_dictionary(rows: list[bytes], sampled_rows: int) -> MiniFrseBlock | None:
+    """Encode a whole-value dictionary, or return `None` if the block has too many distinct values."""
+    can_abort = len(rows) >= WHOLE_DICTIONARY_FALLBACK_MIN_ROWS
+    max_distinct = len(rows) * WHOLE_DICTIONARY_MAX_DISTINCT_PCT // 100
     unique_to_id: dict[bytes, int] = {}
     anchors: list[bytes] = []
+    anchor_bytes = 0
     ids: list[int] = []
     for row in rows:
         anchor_id = unique_to_id.get(row)
         if anchor_id is None:
+            anchor_bytes += len(row)
+            if can_abort and (len(anchors) + 1 > max_distinct or anchor_bytes > WHOLE_DICTIONARY_MAX_ANCHOR_BYTES):
+                return None
             anchor_id = len(anchors)
             unique_to_id[row] = anchor_id
             anchors.append(row)
@@ -175,6 +189,16 @@ def _encode_whole_dictionary(rows: list[bytes], sampled_rows: int) -> MiniFrseBl
     )
 
 
+def _encode_prefix_frame_payload(anchors: list[bytes], residuals: list[bytes]) -> tuple[ResidualData, AnchorTable]:
+    """Shared back half of both prefix modes (`encode_prefix_frame_payload` in `src/block/encode/mod.rs`).
+
+    Encodes the residuals, then builds the anchor table, compressing the anchors with the residuals'
+    `SymbolTable` when that helps. The table is trained on the anchors too so it covers both.
+    """
+    residual = encode_residuals(residuals, extra_anchors=anchors)
+    return residual, AnchorTable.build(anchors, shared_symbol_table=residual.symbol_table)
+
+
 def _encode_stride8_prefix(rows: list[bytes], sampled_rows: int) -> MiniFrseBlock:
     anchors: list[bytes] = []
     prefix_lens: list[int] = []
@@ -187,14 +211,13 @@ def _encode_stride8_prefix(rows: list[bytes], sampled_rows: int) -> MiniFrseBloc
             prefix_len = min(lcp_len(anchor, row), 0xFFFF)
             prefix_lens.append(prefix_len)
             residuals.append(row[prefix_len:])
-    # Pass `extra_anchors=anchors` so a SymbolTable trained for residuals also covers the anchors
-    residual = encode_residuals(residuals, extra_anchors=anchors)
+    residual, anchor_table = _encode_prefix_frame_payload(anchors, residuals)
     return MiniFrseBlock(
         anchor_mode=AnchorMode.STRIDE8_PREFIX,
         row_count=len(rows),
         total_raw_bytes=sum(len(row) for row in rows),
         residual=residual,
-        anchor_table=AnchorTable.build(anchors, shared_symbol_table=residual.symbol_table),
+        anchor_table=anchor_table,
         prefix_lens=prefix_lens,
         max_row_len=max((len(row) for row in rows), default=0),
         sampled_rows_for_selection=sampled_rows,
@@ -217,13 +240,13 @@ def _encode_prefix_dictionary(
         else:
             row_anchors.append(0)
             residuals.append(row)
-    residual = encode_residuals(residuals, extra_anchors=prefixes)
+    residual, anchor_table = _encode_prefix_frame_payload(anchors, residuals)
     return MiniFrseBlock(
         anchor_mode=AnchorMode.PREFIX_DICTIONARY,
         row_count=len(rows),
         total_raw_bytes=sum(len(row) for row in rows),
         residual=residual,
-        anchor_table=AnchorTable.build(anchors, shared_symbol_table=residual.symbol_table),
+        anchor_table=anchor_table,
         row_anchors=row_anchors,
         max_row_len=max((len(row) for row in rows), default=0),
         sampled_rows_for_selection=sampled_rows,
@@ -250,7 +273,11 @@ def encode_block(rows: list[bytes]) -> MiniFrseBlock:
     # Phase 1 selection happens on <= 512 sampled rows, so the full block is only encoded once!
     choice = select_anchor_mode(rows)
     if choice.mode == AnchorMode.WHOLE_DICTIONARY:
-        return _encode_whole_dictionary(rows, choice.sampled_rows)
+        block = _encode_whole_dictionary(rows, choice.sampled_rows)
+        if block is not None:
+            return block
+        # The sample looked low-cardinality but the full block isn't: choose again without it.
+        choice = select_anchor_mode(rows, allow_whole_dictionary=False)
     if choice.mode == AnchorMode.STRIDE8_PREFIX:
         return _encode_stride8_prefix(rows, choice.sampled_rows)
     if choice.mode == AnchorMode.PREFIX_DICTIONARY:

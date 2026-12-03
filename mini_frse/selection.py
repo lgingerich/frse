@@ -265,7 +265,7 @@ def _estimate_anchor_payload_wire(
     return raw_full
 
 
-def select_anchor_mode(rows: list[bytes]) -> AnchorChoice:
+def select_anchor_mode(rows: list[bytes], allow_whole_dictionary: bool = True) -> AnchorChoice:
     """Sample-based MDL selector choosing `WholeDictionary`, `Stride8Prefix`, `PrefixDictionary`, or `Direct`."""
     row_count = len(rows)
     if row_count < 16:
@@ -287,11 +287,12 @@ def select_anchor_mode(rows: list[bytes]) -> AnchorChoice:
     whole_dict_ram = est_unique_bytes + mini_ids_wire
 
     # Fast-accept obvious low-cardinality columns (>= 4x smaller before even compressing anchors)
-    if len(sample.unique_rows) < sample.sampled_rows and whole_dict_ram * 4 <= est_total_raw:
+    if allow_whole_dictionary and len(sample.unique_rows) < sample.sampled_rows and whole_dict_ram * 4 <= est_total_raw:
         return AnchorChoice(mode=AnchorMode.WHOLE_DICTIONARY, prefixes=[], sampled_rows=sample.sampled_rows)
 
     whole_dict_viable = (
-        len(sample.unique_rows) < sample.sampled_rows
+        allow_whole_dictionary
+        and len(sample.unique_rows) < sample.sampled_rows
         and est_distinct < row_count
         and (whole_dict_ram * 100 <= est_total_raw * 65 or est_distinct * 2 <= row_count)
     )

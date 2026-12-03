@@ -4,7 +4,7 @@ A small, pure-Python version of [FRSE](../README.md), written for learning. It i
 
 ```bash
 cd mini_frse
-uv run main.py   # encodes 9 kinds of string columns and verifies every row decodes back
+uv run main.py   # encodes 10 kinds of string columns and verifies every row decodes back
 ```
 
 ## How it maps to the Rust code
@@ -14,7 +14,7 @@ uv run main.py   # encodes 9 kinds of string columns and verifies every row deco
 | Block: frame + residual, `O(1)` row decode | [`frse_block.py`](frse_block.py) | [`src/block/mod.rs`](../src/block/mod.rs), [`src/block/decode/`](../src/block/decode/mod.rs) |
 | Choosing the frame and residual from a sample | [`selection.py`](selection.py) | [`src/block/encode/select.rs`](../src/block/encode/select.rs) |
 | Encoding residuals | [`residual.py`](residual.py) | [`src/block/encode/mod.rs`](../src/block/encode/mod.rs) |
-| Phrase compression (`Symbol`) | [`symbol.py`](symbol.py) | [`src/codecs/sym/`](../src/codecs/sym/mod.rs) |
+| Phrase compression (`Symbol`) | [`symbol.py`](symbol.py) | [`src/codecs/symbol/`](../src/codecs/symbol/mod.rs) |
 | Templates and bit-packing (`SkeletonNibble16`, `Nibble16`, `Radix64`) | [`radix.py`](radix.py) | [`src/codecs/radix/`](../src/codecs/radix/mod.rs) |
 | Dictionary ids per row | [`mini_block.py`](mini_block.py) | [`src/codecs/mini_block.rs`](../src/codecs/mini_block.rs) |
 | Mode enums and helpers | [`common.py`](common.py) | [`src/block/mod.rs`](../src/block/mod.rs), [`src/util/`](../src/util/mod.rs) |
