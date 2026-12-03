@@ -84,22 +84,10 @@ pub enum CodecError {
         /// Human-readable description of the overflow.
         detail: &'static str,
     },
-    /// A requested row index in a selection vector is out of bounds.
-    IndexOutOfBounds {
-        /// Out-of-range row index.
-        index: u32,
-        /// Total number of rows in the block.
-        num_rows: usize,
-    },
-    /// A per-row call was rejected (converted from [`RowError`]).
+    /// A row id, index list, row range, or output buffer was rejected. This is the only spelling
+    /// of those conditions: per-row calls return the [`RowError`] directly, and batch calls
+    /// return it wrapped here.
     Row(RowError),
-    /// Caller-provided destination slice is smaller than the required exact byte length.
-    BufferTooSmall {
-        /// Exact number of bytes required.
-        required: usize,
-        /// Length of the caller-provided slice.
-        provided: usize,
-    },
 }
 
 impl fmt::Display for CodecError {
@@ -142,15 +130,7 @@ impl fmt::Display for CodecError {
             ),
             Self::LimitExceeded { detail } => write!(f, "block capacity limit exceeded: {detail}"),
             Self::OffsetOverflow { detail } => write!(f, "decoded offset overflow: {detail}"),
-            Self::IndexOutOfBounds { index, num_rows } => write!(
-                f,
-                "row index {index} out of bounds for block with {num_rows} rows"
-            ),
             Self::Row(err) => fmt::Display::fmt(err, f),
-            Self::BufferTooSmall { required, provided } => write!(
-                f,
-                "destination buffer too small: required {required} bytes, got {provided}"
-            ),
         }
     }
 }
@@ -163,8 +143,12 @@ impl From<RowError> for CodecError {
     }
 }
 
-/// Why a per-row call on [`FrseBlock`](crate::FrseBlock), [`FrseBlockRef`](crate::FrseBlockRef),
-/// or [`WholeDictExport`](crate::WholeDictExport) was rejected.
+/// A row id, index list, row range, or output buffer that a call on
+/// [`FrseBlock`](crate::FrseBlock), [`FrseBlockRef`](crate::FrseBlockRef), or
+/// [`WholeDictExport`](crate::WholeDictExport) rejected.
+///
+/// Per-row calls return it directly. Batch calls, which can fail in other ways too, return it
+/// wrapped in [`CodecError::Row`].
 ///
 /// Each variant carries a single `u32` so that every `Result` a per-row call returns fits in
 /// registers.

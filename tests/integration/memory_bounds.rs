@@ -4,7 +4,7 @@
 
 use frse::{
     AnchorMode, CodecConfig, CodecError, CodecScratch, DECODE_BUFFER_PADDING, DecodeLimits,
-    FrseBlock, FrseBlockRef, FrseCodec, ReadOptions, ResidualMode, SeedDictionary,
+    FrseBlock, FrseBlockRef, FrseCodec, ReadOptions, ResidualMode, RowError, SeedDictionary,
 };
 
 fn decode_bitmap(bm: &[u64], n: usize) -> Vec<bool> {
@@ -160,10 +160,7 @@ fn decode_all_into_caller_sized_buffers_and_error_paths() {
     assert_eq!(off_empty[0], 0);
     assert!(matches!(
         empty.decode_all_into(&mut [], &mut []),
-        Err(CodecError::BufferTooSmall {
-            required: 1,
-            provided: 0
-        })
+        Err(CodecError::Row(RowError::BufferTooSmall { required: 1 }))
     ));
 
     let datasets: Vec<Vec<Option<Vec<u8>>>> = vec![
@@ -247,17 +244,15 @@ fn decode_all_into_caller_sized_buffers_and_error_paths() {
         // BufferTooSmall error checks on both `out` and `row_offsets`.
         assert_eq!(
             blk.decode_all_into(&mut out[..need_bytes - 1], &mut offs),
-            Err(CodecError::BufferTooSmall {
-                required: need_bytes,
-                provided: need_bytes - 1,
-            })
+            Err(CodecError::Row(RowError::BufferTooSmall {
+                required: u32::try_from(need_bytes).unwrap()
+            }))
         );
         assert_eq!(
             blk.decode_all_into(&mut out, &mut offs[..blk.num_rows()]),
-            Err(CodecError::BufferTooSmall {
-                required: blk.num_rows() + 1,
-                provided: blk.num_rows(),
-            })
+            Err(CodecError::Row(RowError::BufferTooSmall {
+                required: u32::try_from(blk.num_rows() + 1).unwrap()
+            }))
         );
     }
 }

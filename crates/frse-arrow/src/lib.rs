@@ -32,7 +32,9 @@ use arrow_array::{
     PrimitiveArray, StringArray, StringViewArray,
 };
 use arrow_buffer::{BooleanBuffer, Buffer, NullBuffer, OffsetBuffer, ScalarBuffer};
-use frse::{CodecError, ColumnOffset, FrseBlock, FrseCodec, SeedDictionary, WholeDictExport};
+use frse::{
+    CodecError, ColumnOffset, FrseBlock, FrseCodec, RowError, SeedDictionary, WholeDictExport,
+};
 
 mod sealed {
     pub trait Sealed {}
@@ -196,7 +198,7 @@ pub trait FrseBlockArrowExt: sealed::Sealed {
     /// Decode a contiguous row `range` (e.g. 1024/2048-row batch) into an Arrow [`StringArray`].
     ///
     /// # Errors
-    /// Returns [`CodecError::IndexOutOfBounds`], [`CodecError::OffsetOverflow`], or
+    /// Returns [`CodecError::Row`], [`CodecError::OffsetOverflow`], or
     /// [`CodecError::InvalidInput`] (invalid UTF-8).
     fn range_to_string_array(&self, range: Range<usize>) -> Result<StringArray, CodecError>;
 
@@ -204,7 +206,7 @@ pub trait FrseBlockArrowExt: sealed::Sealed {
     /// copying for `WholeDict`).
     ///
     /// # Errors
-    /// Returns [`CodecError::IndexOutOfBounds`], [`CodecError::OffsetOverflow`], or
+    /// Returns [`CodecError::Row`], [`CodecError::OffsetOverflow`], or
     /// [`CodecError::InvalidInput`] (invalid UTF-8).
     fn range_to_string_view_array(
         &self,
@@ -214,7 +216,7 @@ pub trait FrseBlockArrowExt: sealed::Sealed {
     /// Vectorized late materialization (`take`) of `indices` into an Arrow [`StringArray`].
     ///
     /// # Errors
-    /// Returns [`CodecError::IndexOutOfBounds`], [`CodecError::OffsetOverflow`], or
+    /// Returns [`CodecError::Row`], [`CodecError::OffsetOverflow`], or
     /// [`CodecError::InvalidInput`] (invalid UTF-8).
     fn take_to_string_array(&self, indices: &[u32]) -> Result<StringArray, CodecError>;
 
@@ -222,7 +224,7 @@ pub trait FrseBlockArrowExt: sealed::Sealed {
     /// (zero string-byte copying for `WholeDict`).
     ///
     /// # Errors
-    /// Returns [`CodecError::IndexOutOfBounds`], [`CodecError::OffsetOverflow`], or
+    /// Returns [`CodecError::Row`], [`CodecError::OffsetOverflow`], or
     /// [`CodecError::InvalidInput`] (invalid UTF-8).
     fn take_to_string_view_array(&self, indices: &[u32]) -> Result<StringViewArray, CodecError>;
 }
@@ -353,10 +355,9 @@ impl FrseBlockArrowExt for FrseBlock {
         range: Range<usize>,
     ) -> Result<StringViewArray, CodecError> {
         if range.start > range.end || range.end > self.num_rows() {
-            return Err(CodecError::IndexOutOfBounds {
+            return Err(CodecError::Row(RowError::OutOfBounds {
                 index: u32::try_from(range.end.max(range.start)).unwrap_or(u32::MAX),
-                num_rows: self.num_rows(),
-            });
+            }));
         }
         let (raw_views, buffers) = if let Some(export) = self.as_whole_dict() {
             let dict_bytes = export.dict_data();
@@ -445,10 +446,7 @@ impl FrseBlockArrowExt for FrseBlock {
             let n = self.num_rows();
             for &idx in indices {
                 if (idx as usize) >= n {
-                    return Err(CodecError::IndexOutOfBounds {
-                        index: idx,
-                        num_rows: n,
-                    });
+                    return Err(CodecError::Row(RowError::OutOfBounds { index: idx }));
                 }
             }
             let dict_views = build_dict_views(&export);

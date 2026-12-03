@@ -26,7 +26,6 @@ use crate::codecs::radix::{
 };
 use crate::config::DECODE_BUFFER_PADDING;
 use crate::errors::{CodecError, RowError};
-use crate::util::bitmap::is_valid_bit;
 
 #[inline(always)]
 pub(super) fn split_quarters<T>(
@@ -72,7 +71,8 @@ impl FrseBlock {
     /// Inspect [`Self::validity_bitmap`] or [`Self::is_valid`] to distinguish `NULL` from `""`.
     ///
     /// # Errors
-    /// Returns [`CodecError::BufferTooSmall`] if `out` or `row_offsets` is smaller than required,
+    /// Returns [`CodecError::Row`] wrapping [`RowError::BufferTooSmall`] if `out` or `row_offsets`
+    /// is smaller than required,
     /// or [`CodecError::LimitExceeded`] on length arithmetic overflow.
     pub fn decode_all_into(
         &self,
@@ -86,7 +86,8 @@ impl FrseBlock {
     /// reusable [`CodecScratch`] (touching zero thread-local storage).
     ///
     /// # Errors
-    /// Returns [`CodecError::BufferTooSmall`] if `out` or `row_offsets` is smaller than required,
+    /// Returns [`CodecError::Row`] wrapping [`RowError::BufferTooSmall`] if `out` or `row_offsets`
+    /// is smaller than required,
     /// or [`CodecError::LimitExceeded`] on length arithmetic overflow.
     pub fn decode_all_into_with_scratch(
         &self,
@@ -129,10 +130,7 @@ impl FrseBlock {
                 detail: "decoded row_offsets length overflow",
             })?;
         if row_offsets.len() < need_offsets {
-            return Err(CodecError::BufferTooSmall {
-                required: need_offsets,
-                provided: row_offsets.len(),
-            });
+            return Err(RowError::buffer_too_small(need_offsets).into());
         }
         if self.num_rows == 0 {
             row_offsets[0] = 0;
@@ -145,10 +143,7 @@ impl FrseBlock {
                 detail: "decoded output buffer length overflow",
             })?;
         if out.len() < need_bytes {
-            return Err(CodecError::BufferTooSmall {
-                required: need_bytes,
-                provided: out.len(),
-            });
+            return Err(RowError::buffer_too_small(need_bytes).into());
         }
 
         let out_slice = &mut out[..need_bytes];
@@ -339,32 +334,24 @@ impl FrseBlock {
     /// Strict `O(|row_i|)` zero-allocation random-access decode into an **exact-sized** caller
     /// buffer (`dst.len() >= self.byte_len(row_id)` — **no `+64B` tail padding required**).
     ///
-    /// Returns:
-    /// - `Ok(None)` if `row_id` is `NULL` (`dst` is untouched).
-    /// - `Ok(Some(len))` with the exact decoded byte length written into `dst[..len]`.
-    /// - `Err(CodecError::IndexOutOfBounds)` if `row_id >= self.num_rows()`.
-    /// - `Err(CodecError::BufferTooSmall)` if `dst.len() < self.byte_len(row_id)`.
+    /// Returns `Ok(None)` if `row_id` is `NULL` (`dst` is untouched), or `Ok(Some(len))` with the
+    /// exact decoded byte length written into `dst[..len]`.
+    ///
+    /// # Errors
+    /// Returns [`RowError::OutOfBounds`] if `row_id >= self.num_rows()`, and
+    /// [`RowError::BufferTooSmall`] if `dst.len() < self.byte_len(row_id)`.
     #[inline]
     pub fn decode_row_exact(
         &self,
         row_id: usize,
         dst: &mut [u8],
-    ) -> Result<Option<usize>, CodecError> {
-        if row_id >= self.num_rows {
-            return Err(CodecError::IndexOutOfBounds {
-                index: u32::try_from(row_id).unwrap_or(u32::MAX),
-                num_rows: self.num_rows,
-            });
-        }
-        if !is_valid_bit(self.validity.as_deref(), row_id) {
+    ) -> Result<Option<usize>, RowError> {
+        if !self.is_valid(row_id)? {
             return Ok(None);
         }
         let total_len = self.row_byte_len(row_id);
         if dst.len() < total_len {
-            return Err(CodecError::BufferTooSmall {
-                required: total_len,
-                provided: dst.len(),
-            });
+            return Err(RowError::buffer_too_small(total_len));
         }
         if total_len == 0 {
             return Ok(Some(0));

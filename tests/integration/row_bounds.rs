@@ -99,6 +99,11 @@ fn out_of_range_row_ids_are_rejected_on_every_layout() {
             assert_eq!(block.ge(row_id, b"m"), oob(row_id), "{ctx}");
             assert_eq!(block.cmp_bound(row_id, b"m"), oob(row_id), "{ctx}");
             assert_eq!(block.hash_row(row_id), oob(row_id), "{ctx}");
+            assert_eq!(
+                block.decode_row_exact(row_id, &mut slice_out),
+                oob(row_id),
+                "{ctx}"
+            );
             // Either position, including next to a valid row, a NULL row, and itself.
             for other in [0, 1, row_id] {
                 assert_eq!(block.row_eq(row_id, other), oob(row_id), "{ctx}");
@@ -213,4 +218,102 @@ fn row_error_keeps_its_number_through_codec_error() {
         CodecError::from(RowError::BufferTooSmall { required: 69 }).to_string(),
         "output buffer too small: need at least 69"
     );
+}
+
+/// Batch calls can fail in other ways too, so they return `CodecError`, but a bad id, range, or
+/// buffer is reported through the same `RowError` that per-row calls return, never a second
+/// spelling of the same condition.
+#[test]
+fn batch_calls_report_the_same_row_error_wrapped() {
+    fn wrapped<T>(err: Result<T, RowError>) -> Result<T, CodecError> {
+        err.map_err(CodecError::Row)
+    }
+    for (label, block) in layouts() {
+        let wire = block.to_bytes();
+        let block_ref = FrseBlockRef::from_bytes(&wire, &ReadOptions::default()).unwrap();
+        let (mut out, mut offs, mut validity) = (Vec::new(), Vec::new(), Vec::new());
+        let past = NUM_ROWS + 1;
+        let bad_index = u32::try_from(NUM_ROWS).unwrap();
+
+        assert_eq!(
+            block.decode_range(0..past, &mut out, &mut offs),
+            wrapped(oob(past)),
+            "{label}"
+        );
+        assert_eq!(
+            block.decode_indices(&[0, bad_index], &mut out, &mut offs),
+            wrapped(oob(NUM_ROWS)),
+            "{label}"
+        );
+        assert_eq!(
+            block.copy_validity_range(0..past, &mut validity),
+            wrapped(oob(past)),
+            "{label}"
+        );
+        assert_eq!(
+            block.copy_validity_indices(&[bad_index], &mut validity),
+            wrapped(oob(NUM_ROWS)),
+            "{label}"
+        );
+        assert_eq!(
+            block_ref.decode_range(0..past, &mut out, &mut offs),
+            wrapped(oob(past)),
+            "{label}"
+        );
+        assert_eq!(
+            block_ref.decode_indices(&[bad_index], &mut out, &mut offs),
+            wrapped(oob(NUM_ROWS)),
+            "{label}"
+        );
+        assert_eq!(
+            block_ref.byte_len(NUM_ROWS),
+            wrapped(oob(NUM_ROWS)),
+            "{label}"
+        );
+        assert_eq!(
+            block_ref.decode_row_exact(NUM_ROWS, &mut [0u8; 64]),
+            wrapped(oob(NUM_ROWS)),
+            "{label}"
+        );
+
+        // Short buffers: the exact-size decode on both views, and the whole-block decode.
+        let last = NUM_ROWS - 1;
+        let len = block.byte_len(last).unwrap();
+        assert!(len > 0, "{label}");
+        let mut one_short = vec![0u8; len - 1];
+        assert_eq!(
+            block.decode_row_exact(last, &mut one_short),
+            too_small(len),
+            "{label}"
+        );
+        assert_eq!(
+            block_ref.decode_row_exact(last, &mut one_short),
+            wrapped(too_small(len)),
+            "{label}"
+        );
+        let mut exact = vec![0u8; len];
+        assert_eq!(
+            block.decode_row_exact(last, &mut exact),
+            Ok(Some(len)),
+            "{label}"
+        );
+
+        let need_bytes = block.decoded_buffer_len();
+        let mut bytes = vec![0u8; need_bytes];
+        let mut row_offsets = vec![0u32; NUM_ROWS + 1];
+        assert_eq!(
+            block.decode_all_into(&mut bytes[..need_bytes - 1], &mut row_offsets),
+            wrapped(too_small(need_bytes)),
+            "{label}"
+        );
+        assert_eq!(
+            block.decode_all_into(&mut bytes, &mut row_offsets[..NUM_ROWS]),
+            wrapped(too_small(NUM_ROWS + 1)),
+            "{label}"
+        );
+        assert!(
+            block.decode_all_into(&mut bytes, &mut row_offsets).is_ok(),
+            "{label}"
+        );
+    }
 }

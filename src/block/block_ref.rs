@@ -724,10 +724,7 @@ impl<'a> FrseBlockRef<'a> {
     /// slice on all `Direct`, `Stride8Prefix`, and `PrefixDict` blocks).
     pub fn byte_len(&self, row_id: usize) -> Result<usize, CodecError> {
         if row_id >= self.num_rows {
-            return Err(CodecError::IndexOutOfBounds {
-                index: u32::try_from(row_id).unwrap_or(u32::MAX),
-                num_rows: self.num_rows,
-            });
+            return Err(RowError::out_of_bounds(row_id).into());
         }
         if let Some((w, raw)) = self.meta.borrowed_row_lens() {
             return Ok(read_compact_u32_at(w, raw, row_id) as usize);
@@ -747,10 +744,7 @@ impl<'a> FrseBlockRef<'a> {
         dst: &mut [u8],
     ) -> Result<Option<usize>, CodecError> {
         if row_id >= self.num_rows {
-            return Err(CodecError::IndexOutOfBounds {
-                index: u32::try_from(row_id).unwrap_or(u32::MAX),
-                num_rows: self.num_rows,
-            });
+            return Err(RowError::out_of_bounds(row_id).into());
         }
         if !is_valid_bit(self.validity, row_id) {
             return Ok(None);
@@ -765,10 +759,7 @@ impl<'a> FrseBlockRef<'a> {
             } => {
                 let tlen = usize::from(skeleton.total_len);
                 if dst.len() < tlen {
-                    return Err(CodecError::BufferTooSmall {
-                        required: tlen,
-                        provided: dst.len(),
-                    });
+                    return Err(RowError::buffer_too_small(tlen).into());
                 }
                 let skel_plen = usize::from(skeleton.var_len).div_ceil(2);
                 if skel_plen == 0 {
@@ -801,7 +792,7 @@ impl<'a> FrseBlockRef<'a> {
             }
             _ => {}
         }
-        self.as_block()?.decode_row_exact(row_id, dst)
+        Ok(self.as_block()?.decode_row_exact(row_id, dst)?)
     }
 
     /// Borrow the fully materialized [`FrseBlock`], lazily deserializing and caching it once
@@ -846,7 +837,8 @@ impl<'a> FrseBlockRef<'a> {
     /// for `row_offsets`) without materializing the block first. Returns `Ok(total_raw_bytes)`.
     ///
     /// # Errors
-    /// Returns [`CodecError::BufferTooSmall`] if `out` or `row_offsets` is smaller than required,
+    /// Returns [`CodecError::Row`] wrapping [`RowError::BufferTooSmall`] if `out` or `row_offsets`
+    /// is smaller than required,
     /// or any deserialization error if lazy materialization fails.
     pub fn decode_all_into(
         &self,

@@ -18,7 +18,7 @@ use crate::codecs::mini_block::{GroupKind, MiniBlockIds};
 use crate::codecs::radix::{
     NibbleSimdRegs, Radix64SimdRegs, SkeletonSimdRegs, decode_nibble16_simd, decode_radix64_simd,
 };
-use crate::errors::CodecError;
+use crate::errors::{CodecError, RowError};
 use crate::util::bitmap::{copy_validity_indices, copy_validity_range};
 
 /// Decode a `WholeDict` row range into `out` and 0-based `row_offsets`.
@@ -399,7 +399,7 @@ impl FrseBlock {
     /// and 0-based `row_offsets` without decompressing the rest of the block.
     ///
     /// # Errors
-    /// Returns [`CodecError::IndexOutOfBounds`] if `range.start > range.end` or
+    /// Returns [`CodecError::Row`] wrapping [`RowError::OutOfBounds`] if `range.start > range.end` or
     /// `range.end > self.num_rows()`.
     pub fn decode_range(
         &self,
@@ -408,10 +408,7 @@ impl FrseBlock {
         row_offsets: &mut Vec<u32>,
     ) -> Result<(), CodecError> {
         if range.start > range.end || range.end > self.num_rows {
-            return Err(CodecError::IndexOutOfBounds {
-                index: u32::try_from(range.end.max(range.start)).unwrap_or(u32::MAX),
-                num_rows: self.num_rows,
-            });
+            return Err(RowError::out_of_bounds(range.end.max(range.start)).into());
         }
         if range.is_empty() {
             out.clear();
@@ -473,17 +470,14 @@ impl FrseBlock {
     /// bytes to `out`), or `Ok(false)` if all rows in `range` are non-null (clearing `out`).
     ///
     /// # Errors
-    /// Returns [`CodecError::IndexOutOfBounds`] if `range` is out of bounds.
+    /// Returns [`CodecError::Row`] wrapping [`RowError::OutOfBounds`] if `range` is out of bounds.
     pub fn copy_validity_range(
         &self,
         range: Range<usize>,
         out: &mut Vec<u8>,
     ) -> Result<bool, CodecError> {
         if range.start > range.end || range.end > self.num_rows {
-            return Err(CodecError::IndexOutOfBounds {
-                index: u32::try_from(range.end.max(range.start)).unwrap_or(u32::MAX),
-                num_rows: self.num_rows,
-            });
+            return Err(RowError::out_of_bounds(range.end.max(range.start)).into());
         }
         Ok(copy_validity_range(self.validity.as_deref(), range, out))
     }
@@ -497,7 +491,7 @@ impl FrseBlock {
     /// hoisting SIMD dispatch, LUT registers, and prefix cursors **once** across the entire batch.
     ///
     /// # Errors
-    /// Returns [`CodecError::IndexOutOfBounds`] if any index `>= self.num_rows()`, or
+    /// Returns [`CodecError::Row`] wrapping [`RowError::OutOfBounds`] if any index `>= self.num_rows()`, or
     /// [`CodecError::OffsetOverflow`] if the materialized output exceeds `u32::MAX` bytes.
     pub fn decode_indices(
         &self,
@@ -517,10 +511,7 @@ impl FrseBlock {
         for &idx in indices {
             let r = idx as usize;
             if r >= self.num_rows {
-                return Err(CodecError::IndexOutOfBounds {
-                    index: u32::try_from(r).unwrap_or(u32::MAX),
-                    num_rows: self.num_rows,
-                });
+                return Err(RowError::out_of_bounds(r).into());
             }
             let len = self.row_byte_len(r) as u64;
             total_u64 = total_u64
@@ -587,7 +578,7 @@ impl FrseBlock {
     /// valid (clearing `out`).
     ///
     /// # Errors
-    /// Returns [`CodecError::IndexOutOfBounds`] if any index `>= self.num_rows()`.
+    /// Returns [`CodecError::Row`] wrapping [`RowError::OutOfBounds`] if any index `>= self.num_rows()`.
     pub fn copy_validity_indices(
         &self,
         indices: &[u32],
@@ -596,10 +587,7 @@ impl FrseBlock {
         for &idx in indices {
             let r = idx as usize;
             if r >= self.num_rows {
-                return Err(CodecError::IndexOutOfBounds {
-                    index: u32::try_from(r).unwrap_or(u32::MAX),
-                    num_rows: self.num_rows,
-                });
+                return Err(RowError::out_of_bounds(r).into());
             }
         }
         Ok(copy_validity_indices(

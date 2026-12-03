@@ -1,6 +1,6 @@
 type TestBlock = (&'static str, FrseBlock, Vec<Option<Vec<u8>>>);
 
-use frse::{AnchorMode, CodecConfig, CodecError, FrseBlock, FrseCodec, ResidualMode};
+use frse::{AnchorMode, CodecConfig, CodecError, FrseBlock, FrseCodec, ResidualMode, RowError};
 
 fn build_validity(mask: &[bool]) -> Vec<u8> {
     let mut bytes = vec![0u8; mask.len().div_ceil(8)];
@@ -392,10 +392,12 @@ fn columnar_decode_targets_range_indices_and_exact_ra() {
             assert_eq!(has_null_in_range, saw_null);
         }
         // Out-of-bounds range must error cleanly.
-        assert!(matches!(
+        assert_eq!(
             blk.decode_range(0..(n + 1), &mut Vec::new(), &mut Vec::new()),
-            Err(CodecError::IndexOutOfBounds { .. })
-        ));
+            Err(CodecError::Row(RowError::OutOfBounds {
+                index: u32::try_from(n + 1).unwrap()
+            }))
+        );
 
         // 4. decode_indices (empty, sorted, unsorted, heavily duplicated, OOB).
         let idx_sets: Vec<Vec<u32>> = vec![
@@ -442,10 +444,10 @@ fn columnar_decode_targets_range_indices_and_exact_ra() {
             }
             assert_eq!(has_null, saw_null);
         }
-        assert!(matches!(
+        assert_eq!(
             blk.decode_indices(&[n as u32], &mut Vec::new(), &mut Vec::new()),
-            Err(CodecError::IndexOutOfBounds { .. })
-        ));
+            Err(CodecError::Row(RowError::OutOfBounds { index: n as u32 }))
+        );
 
         // 5. decode_row_exact without +64B caller padding + error paths.
         for i in [0usize, 1, n / 2, n - 1] {
@@ -458,9 +460,8 @@ fn columnar_decode_targets_range_indices_and_exact_ra() {
                         let mut too_small = vec![0u8; w.len() - 1];
                         assert_eq!(
                             blk.decode_row_exact(i, &mut too_small),
-                            Err(CodecError::BufferTooSmall {
-                                required: w.len(),
-                                provided: w.len() - 1,
+                            Err(RowError::BufferTooSmall {
+                                required: u32::try_from(w.len()).unwrap()
                             })
                         );
                     }
@@ -470,10 +471,10 @@ fn columnar_decode_targets_range_indices_and_exact_ra() {
                 }
             }
         }
-        assert!(matches!(
+        assert_eq!(
             blk.decode_row_exact(n, &mut []),
-            Err(CodecError::IndexOutOfBounds { .. })
-        ));
+            Err(RowError::OutOfBounds { index: n as u32 })
+        );
     }
 }
 
