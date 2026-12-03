@@ -118,4 +118,4 @@ cargo bench --bench frse -- real92          # benchmark on 92 real-world columns
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+Apache-2.0. See [LICENSE](LICENSE).
