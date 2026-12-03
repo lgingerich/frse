@@ -256,7 +256,7 @@ All vectors below are verified byte-for-byte by `tests/integration/wire_golden.r
 
 ### Vector 5 — `FSD1` Seed Dictionary & 128-Bit Fingerprint (`30` bytes)
 
-- Input: `SeedDictionary::train(&["alpha_beta_gamma", "alpha_beta_delta", "alpha_beta_gamma"], &CodecConfig { max_symbols: 256, train_rounds: 2, .. })`.
+- Input: `SeedDictionary::train(&["alpha_beta_gamma", "alpha_beta_delta", "alpha_beta_gamma"], &CodecConfig::default().with_max_symbols(256)?.with_train_rounds(2)?)`.
 - Hex:
   ```text
   46534431 0b00 00 01 0101010101010101010101 615f656c6d746268706764

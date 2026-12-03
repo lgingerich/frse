@@ -118,11 +118,7 @@ fn u12_seed_dictionary_covers_unseen_binary_bytes_on_future_pages() {
         .collect();
     let train_refs: Vec<&[u8]> = train_storage.iter().map(Vec::as_slice).collect();
 
-    let cfg = CodecConfig {
-        max_symbols: 2048,
-        train_rounds: 4,
-        checksum: false,
-    };
+    let cfg = crate::test_config(2048, 4);
     let seed = SeedDictionary::train(&train_refs, &cfg);
     assert_eq!(seed.sym_width(), SymWidth::U12);
     assert!(seed.sym_count() > 256);
@@ -628,11 +624,7 @@ fn filter_eq_prefix_dict_and_direct_sym_early_verdicts() {
     let sym_refs: Vec<&[u8]> = sym_storage.iter().map(Vec::as_slice).collect();
 
     for (max_symbols, want_width) in [(256usize, SymWidth::U8), (2048usize, SymWidth::U12)] {
-        let cfg = CodecConfig {
-            max_symbols,
-            train_rounds: 4,
-            checksum: false,
-        };
+        let cfg = crate::test_config(max_symbols, 4);
         let blk = FrseCodec::with_config(cfg).encode(&sym_refs).unwrap();
         assert_eq!(blk.anchor_mode(), AnchorMode::Direct);
         assert_eq!(blk.residual_mode(), ResidualMode::Sym);

@@ -3,7 +3,7 @@
 
 use fearless_simd::{Simd, prelude::*, u8x16};
 
-use super::{SymDict, SymWidth};
+use super::{MAX_SYMS, SymDict, SymWidth};
 use crate::errors::CodecError;
 
 /// Unpack 4 consecutive `U8` codes into `usize` table indices (`0..256`).
@@ -17,16 +17,19 @@ fn unpack_u8_quad(chunk: [u8; 4]) -> [usize; 4] {
     ]
 }
 
-/// Unpack 4 consecutive 12-bit `U12` codes from an 8-byte little-endian window shifted by `sh`
-/// (`0` for even start token, `4` for odd start token).
+/// Unpack 4 consecutive 12-bit `U12` codes masked to power-of-two table capacity `N`
+/// (`N` in `{16, 64, 256, 512, 1024, 2048, 4096}`), shifted by `sh` (`0` for even start token,
+/// `4` for odd start token). Every valid code is `< n_syms <= N`, so `& (N - 1)` is a no-op
+/// on valid streams while letting LLVM statically elide table bounds checks.
 #[inline(always)]
-fn unpack_u12_quad(chunk: [u8; 8], sh: usize) -> [usize; 4] {
+fn unpack_u12_quad<const N: usize>(chunk: [u8; 8], sh: usize) -> [usize; 4] {
+    let mask = (N - 1) as u64;
     let w = u64::from_le_bytes(chunk) >> sh;
     [
-        (w & 0xFFF) as usize,
-        ((w >> 12) & 0xFFF) as usize,
-        ((w >> 24) & 0xFFF) as usize,
-        ((w >> 36) & 0xFFF) as usize,
+        (w & mask) as usize,
+        ((w >> 12) & mask) as usize,
+        ((w >> 24) & mask) as usize,
+        ((w >> 36) & mask) as usize,
     ]
 }
 
@@ -107,6 +110,21 @@ fn emit_4_tokens_4q_128_simd<S: Simd, const N: usize>(
     emit_step!(2);
     emit_step!(3);
     [lp0, lp1, lp2, lp3]
+}
+
+/// Dispatch a const-generic `U12` helper once per call based on `self.table_cap()`.
+macro_rules! dispatch_u12_tier {
+    ($self:expr, $method:ident $(, $arg:expr)*) => {
+        match $self.table_cap() {
+            16 => $self.$method::<16>($($arg),*),
+            64 => $self.$method::<64>($($arg),*),
+            256 => $self.$method::<256>($($arg),*),
+            512 => $self.$method::<512>($($arg),*),
+            1024 => $self.$method::<1024>($($arg),*),
+            2048 => $self.$method::<2048>($($arg),*),
+            _ => $self.$method::<MAX_SYMS>($($arg),*),
+        }
+    };
 }
 
 impl SymDict {
@@ -230,6 +248,9 @@ impl SymDict {
         te: usize,
         dst: &mut [u8],
     ) -> usize {
+        if ts >= te || self.n_syms == 0 {
+            return 0;
+        }
         match self.width {
             SymWidth::U8 => {
                 let (tbl, lens) = self.tables_u8();
@@ -241,7 +262,7 @@ impl SymDict {
                 }
                 pos
             }
-            SymWidth::U12 => self.decode_ra_u12(payload, ts, te, dst),
+            SymWidth::U12 => dispatch_u12_tier!(self, decode_ra_u12_n, payload, ts, te, dst),
         }
     }
 
@@ -258,6 +279,9 @@ impl SymDict {
         te: usize,
         dst: &mut [u8],
     ) -> usize {
+        if ts >= te || self.n_syms == 0 {
+            return 0;
+        }
         match self.width {
             SymWidth::U8 => {
                 let (tbl, lens) = self.tables_u8();
@@ -277,40 +301,20 @@ impl SymDict {
                 }
                 pos
             }
-            SymWidth::U12 => {
-                let (tbl, lens) = self.tables_u12();
-                let mut t = ts;
-                let sh = (t & 1) * 4;
-                let mut b = (t * 3) >> 1;
-                let mut pos = 0usize;
-                while t + 4 <= te
-                    && let Some(chunk) = payload.get(b..).and_then(|s| s.first_chunk::<8>())
-                    && let Some(win) = dst.get_mut(pos..).and_then(|s| s.first_chunk_mut::<128>())
-                {
-                    pos += emit_4_tokens_128_scalar(unpack_u12_quad(*chunk, sh), tbl, lens, win);
-                    b += 6;
-                    t += 4;
-                }
-                while t < te && pos + 16 <= dst.len() {
-                    let c = read_u12_token(payload, t);
-                    dst[pos..pos + 16].copy_from_slice(&tbl[c]);
-                    pos += usize::from(lens[c]);
-                    t += 1;
-                }
-                while t < te {
-                    let phrase = self.phrase(read_u12_token(payload, t));
-                    dst[pos..pos + phrase.len()].copy_from_slice(phrase);
-                    pos += phrase.len();
-                    t += 1;
-                }
-                pos
-            }
+            SymWidth::U12 => dispatch_u12_tier!(self, decode_ra_u12_exact_n, payload, ts, te, dst),
         }
     }
 
     #[inline]
-    fn decode_ra_u12(&self, payload: &[u8], ts: usize, te: usize, dst: &mut [u8]) -> usize {
-        let (tbl, lens) = self.tables_u12();
+    fn decode_ra_u12_exact_n<const N: usize>(
+        &self,
+        payload: &[u8],
+        ts: usize,
+        te: usize,
+        dst: &mut [u8],
+    ) -> usize {
+        let (tbl, lens) = self.tables_const::<N>();
+        let mask = N - 1;
         let mut t = ts;
         let sh = (t & 1) * 4;
         let mut b = (t * 3) >> 1;
@@ -319,7 +323,45 @@ impl SymDict {
             && let Some(chunk) = payload.get(b..).and_then(|s| s.first_chunk::<8>())
             && let Some(win) = dst.get_mut(pos..).and_then(|s| s.first_chunk_mut::<128>())
         {
-            pos += emit_4_tokens_128_scalar(unpack_u12_quad(*chunk, sh), tbl, lens, win);
+            pos += emit_4_tokens_128_scalar(unpack_u12_quad::<N>(*chunk, sh), tbl, lens, win);
+            b += 6;
+            t += 4;
+        }
+        while t < te && pos + 16 <= dst.len() {
+            let c = read_u12_token(payload, t) & mask;
+            dst[pos..pos + 16].copy_from_slice(&tbl[c]);
+            pos += usize::from(lens[c]);
+            t += 1;
+        }
+        while t < te {
+            let phrase = self.phrase(read_u12_token(payload, t));
+            dst[pos..pos + phrase.len()].copy_from_slice(phrase);
+            pos += phrase.len();
+            t += 1;
+        }
+        pos
+    }
+
+    #[inline]
+    fn decode_ra_u12_n<const N: usize>(
+        &self,
+        payload: &[u8],
+        ts: usize,
+        te: usize,
+        dst: &mut [u8],
+    ) -> usize {
+        let (tbl, lens) = self.tables_const::<N>();
+        let mask32 = (N - 1) as u32;
+        let mask = N - 1;
+        let mut t = ts;
+        let sh = (t & 1) * 4;
+        let mut b = (t * 3) >> 1;
+        let mut pos = 0usize;
+        while t + 4 <= te
+            && let Some(chunk) = payload.get(b..).and_then(|s| s.first_chunk::<8>())
+            && let Some(win) = dst.get_mut(pos..).and_then(|s| s.first_chunk_mut::<128>())
+        {
+            pos += emit_4_tokens_128_scalar(unpack_u12_quad::<N>(*chunk, sh), tbl, lens, win);
             b += 6;
             t += 4;
         }
@@ -328,8 +370,8 @@ impl SymDict {
             && let Some(win) = dst.get_mut(pos..).and_then(|s| s.first_chunk_mut::<48>())
         {
             let w = u32::from_le_bytes(*chunk) >> sh;
-            let c0 = (w & 0xFFF) as usize;
-            let c1 = ((w >> 12) & 0xFFF) as usize;
+            let c0 = (w & mask32) as usize;
+            let c1 = ((w >> 12) & mask32) as usize;
             win[0..16].copy_from_slice(&tbl[c0]);
             let lp = usize::from(lens[c0] & 31);
             win[lp..lp + 16].copy_from_slice(&tbl[c1]);
@@ -338,7 +380,7 @@ impl SymDict {
             t += 2;
         }
         while t < te {
-            let c = read_u12_token(payload, t);
+            let c = read_u12_token(payload, t) & mask;
             dst[pos..pos + 16].copy_from_slice(&tbl[c]);
             pos += usize::from(lens[c]);
             t += 1;
@@ -349,6 +391,9 @@ impl SymDict {
     /// Single-stream `Sym8` SIMD decode into `dst` (caller ensures `dst` has >= 16B tail padding).
     #[inline(always)]
     pub(crate) fn decode_u8_single<S: Simd>(&self, simd: S, comp: &[u8], dst: &mut [u8]) -> usize {
+        if comp.is_empty() || self.n_syms == 0 {
+            return 0;
+        }
         let (tbl, lens) = self.tables_u8();
         let mut pos = 0usize;
         for &c in comp {
@@ -370,7 +415,32 @@ impl SymDict {
         te: usize,
         dst: &mut [u8],
     ) -> usize {
-        let (tbl, lens) = self.tables_u12();
+        if ts >= te || self.n_syms == 0 {
+            return 0;
+        }
+        match self.table_cap() {
+            16 => self.decode_u12_tokens_simd_n::<S, 16>(simd, payload, ts, te, dst),
+            64 => self.decode_u12_tokens_simd_n::<S, 64>(simd, payload, ts, te, dst),
+            256 => self.decode_u12_tokens_simd_n::<S, 256>(simd, payload, ts, te, dst),
+            512 => self.decode_u12_tokens_simd_n::<S, 512>(simd, payload, ts, te, dst),
+            1024 => self.decode_u12_tokens_simd_n::<S, 1024>(simd, payload, ts, te, dst),
+            2048 => self.decode_u12_tokens_simd_n::<S, 2048>(simd, payload, ts, te, dst),
+            _ => self.decode_u12_tokens_simd_n::<S, MAX_SYMS>(simd, payload, ts, te, dst),
+        }
+    }
+
+    #[inline(always)]
+    fn decode_u12_tokens_simd_n<S: Simd, const N: usize>(
+        &self,
+        simd: S,
+        payload: &[u8],
+        ts: usize,
+        te: usize,
+        dst: &mut [u8],
+    ) -> usize {
+        let (tbl, lens) = self.tables_const::<N>();
+        let mask32 = (N - 1) as u32;
+        let mask = N - 1;
         let mut t = ts;
         let sh = (t & 1) * 4;
         let mut b = (t * 3) >> 1;
@@ -378,7 +448,7 @@ impl SymDict {
         while t + 4 <= te
             && let Some(chunk) = payload.get(b..).and_then(|s| s.first_chunk::<8>())
         {
-            let codes = unpack_u12_quad(*chunk, sh);
+            let codes = unpack_u12_quad::<N>(*chunk, sh);
             if let Some(win) = dst.get_mut(pos..).and_then(|s| s.first_chunk_mut::<128>()) {
                 pos += emit_4_tokens_128_simd(simd, codes, tbl, lens, win);
             } else {
@@ -394,8 +464,8 @@ impl SymDict {
             && let Some(chunk) = payload.get(b..).and_then(|s| s.first_chunk::<4>())
         {
             let w = u32::from_le_bytes(*chunk) >> sh;
-            let c0 = (w & 0xFFF) as usize;
-            let c1 = ((w >> 12) & 0xFFF) as usize;
+            let c0 = (w & mask32) as usize;
+            let c1 = ((w >> 12) & mask32) as usize;
             u8x16::from_slice(simd, &tbl[c0]).store_slice(&mut dst[pos..pos + 16]);
             pos += usize::from(lens[c0]);
             u8x16::from_slice(simd, &tbl[c1]).store_slice(&mut dst[pos..pos + 16]);
@@ -404,7 +474,7 @@ impl SymDict {
             t += 2;
         }
         while t < te {
-            let c = read_u12_token(payload, t);
+            let c = read_u12_token(payload, t) & mask;
             u8x16::from_slice(simd, &tbl[c]).store_slice(&mut dst[pos..pos + 16]);
             pos += usize::from(lens[c]);
             t += 1;
@@ -427,6 +497,9 @@ impl SymDict {
         c3: &[u8],
         q3: &mut [u8],
     ) {
+        if self.n_syms == 0 || (c0.is_empty() && c1.is_empty() && c2.is_empty() && c3.is_empty()) {
+            return;
+        }
         let (tbl, lens) = self.tables_u8();
         let (mut i0, mut i1, mut i2, mut i3) = (0usize, 0usize, 0usize, 0usize);
         let (mut p0, mut p1, mut p2, mut p3) = (0usize, 0usize, 0usize, 0usize);
@@ -501,7 +574,47 @@ impl SymDict {
         te3: usize,
         q3: &mut [u8],
     ) {
-        let (tbl, lens) = self.tables_u12();
+        if self.n_syms == 0 || (ts0 >= te0 && ts1 >= te1 && ts2 >= te2 && ts3 >= te3) {
+            return;
+        }
+        macro_rules! go {
+            ($n:expr) => {
+                self.decode_4quarter_u12_n::<S, $n>(
+                    simd, payload, ts0, te0, q0, ts1, te1, q1, ts2, te2, q2, ts3, te3, q3,
+                )
+            };
+        }
+        match self.table_cap() {
+            16 => go!(16),
+            64 => go!(64),
+            256 => go!(256),
+            512 => go!(512),
+            1024 => go!(1024),
+            2048 => go!(2048),
+            _ => go!(MAX_SYMS),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn decode_4quarter_u12_n<S: Simd, const N: usize>(
+        &self,
+        simd: S,
+        payload: &[u8],
+        ts0: usize,
+        te0: usize,
+        q0: &mut [u8],
+        ts1: usize,
+        te1: usize,
+        q1: &mut [u8],
+        ts2: usize,
+        te2: usize,
+        q2: &mut [u8],
+        ts3: usize,
+        te3: usize,
+        q3: &mut [u8],
+    ) {
+        let (tbl, lens) = self.tables_const::<N>();
         let (sh0, sh1, sh2, sh3) = ((ts0 & 1) * 4, (ts1 & 1) * 4, (ts2 & 1) * 4, (ts3 & 1) * 4);
 
         let pay_window = |ts: usize, te: usize| -> &[u8] {
@@ -539,10 +652,10 @@ impl SymDict {
             let adv = emit_4_tokens_4q_128_simd(
                 simd,
                 [
-                    unpack_u12_quad(*w0_b, sh0),
-                    unpack_u12_quad(*w1_b, sh1),
-                    unpack_u12_quad(*w2_b, sh2),
-                    unpack_u12_quad(*w3_b, sh3),
+                    unpack_u12_quad::<N>(*w0_b, sh0),
+                    unpack_u12_quad::<N>(*w1_b, sh1),
+                    unpack_u12_quad::<N>(*w2_b, sh2),
+                    unpack_u12_quad::<N>(*w3_b, sh3),
                 ],
                 tbl,
                 lens,
@@ -561,10 +674,10 @@ impl SymDict {
             b3 += 6;
         }
 
-        self.finish_u12_quarter(simd, payload, ts0 + (b0 / 6) * 4, te0, q0, p0);
-        self.finish_u12_quarter(simd, payload, ts1 + (b1 / 6) * 4, te1, q1, p1);
-        self.finish_u12_quarter(simd, payload, ts2 + (b2 / 6) * 4, te2, q2, p2);
-        self.finish_u12_quarter(simd, payload, ts3 + (b3 / 6) * 4, te3, q3, p3);
+        self.finish_u12_quarter_n::<S, N>(simd, payload, ts0 + (b0 / 6) * 4, te0, q0, p0);
+        self.finish_u12_quarter_n::<S, N>(simd, payload, ts1 + (b1 / 6) * 4, te1, q1, p1);
+        self.finish_u12_quarter_n::<S, N>(simd, payload, ts2 + (b2 / 6) * 4, te2, q2, p2);
+        self.finish_u12_quarter_n::<S, N>(simd, payload, ts3 + (b3 / 6) * 4, te3, q3, p3);
     }
 
     #[inline(always)]
@@ -588,7 +701,7 @@ impl SymDict {
     }
 
     #[inline(always)]
-    fn finish_u12_quarter<S: Simd>(
+    fn finish_u12_quarter_n<S: Simd, const N: usize>(
         &self,
         simd: S,
         payload: &[u8],
@@ -597,19 +710,20 @@ impl SymDict {
         dst: &mut [u8],
         mut pos: usize,
     ) {
-        let (tbl, lens) = self.tables_u12();
+        let (tbl, lens) = self.tables_const::<N>();
+        let mask = N - 1;
         let sh = (t & 1) * 4;
         let mut b = (t * 3) >> 1;
         while t + 4 <= te
             && let Some(chunk) = payload.get(b..).and_then(|s| s.first_chunk::<8>())
             && let Some(d) = dst.get_mut(pos..).and_then(|s| s.first_chunk_mut::<128>())
         {
-            pos += emit_4_tokens_128_simd(simd, unpack_u12_quad(*chunk, sh), tbl, lens, d);
+            pos += emit_4_tokens_128_simd(simd, unpack_u12_quad::<N>(*chunk, sh), tbl, lens, d);
             b += 6;
             t += 4;
         }
         while t < te && pos + 16 <= dst.len() {
-            let c = read_u12_token(payload, t);
+            let c = read_u12_token(payload, t) & mask;
             u8x16::from_slice(simd, &tbl[c]).store_slice(&mut dst[pos..pos + 16]);
             pos += usize::from(lens[c]);
             t += 1;

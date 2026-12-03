@@ -72,6 +72,9 @@ impl NfaFilter {
     #[inline(always)]
     #[must_use]
     pub(crate) fn scan_u8_super(&self, comp: &[u8]) -> bool {
+        if comp.is_empty() || self.table.is_empty() {
+            return self.pat_len == 0;
+        }
         let Some(tbl) = self.table.first_chunk::<256>() else {
             return true;
         };
@@ -121,6 +124,9 @@ impl NfaFilter {
     #[inline(always)]
     #[must_use]
     pub(crate) fn scan_u8(&self, comp: &[u8], mut st: u32) -> bool {
+        if comp.is_empty() || self.table.is_empty() {
+            return self.pat_len == 0;
+        }
         let Some(tbl) = self.table.first_chunk::<256>() else {
             return true;
         };
@@ -159,13 +165,38 @@ impl NfaFilter {
 
     /// 4-way fast-skipping compressed-code continuous `U12` NFA scan over token range `[ts..te)`
     /// (zero table bounds checks and zero parity branches; supports arbitrary even/odd token
-    /// offsets and 64-row super-block scans).
+    /// offsets, power-of-two table tiers, and 64-row super-block scans).
     #[inline(always)]
     #[must_use]
-    pub(crate) fn scan_u12(&self, payload: &[u8], mut ts: usize, te: usize, mut st: u32) -> bool {
-        let Some(tbl) = self.table.first_chunk::<MAX_SYMS>() else {
+    pub(crate) fn scan_u12(&self, payload: &[u8], ts: usize, te: usize, st: u32) -> bool {
+        if ts >= te || self.table.is_empty() {
+            return self.pat_len == 0;
+        }
+        match self.table.len() {
+            16 => self.scan_u12_n::<16>(payload, ts, te, st),
+            64 => self.scan_u12_n::<64>(payload, ts, te, st),
+            256 => self.scan_u12_n::<256>(payload, ts, te, st),
+            512 => self.scan_u12_n::<512>(payload, ts, te, st),
+            1024 => self.scan_u12_n::<1024>(payload, ts, te, st),
+            2048 => self.scan_u12_n::<2048>(payload, ts, te, st),
+            _ => self.scan_u12_n::<MAX_SYMS>(payload, ts, te, st),
+        }
+    }
+
+    #[inline(always)]
+    fn scan_u12_n<const N: usize>(
+        &self,
+        payload: &[u8],
+        mut ts: usize,
+        te: usize,
+        mut st: u32,
+    ) -> bool {
+        let Some(tbl) = self.table.first_chunk::<N>() else {
             return true;
         };
+        let mask64 = (N - 1) as u64;
+        let mask32 = (N - 1) as u32;
+        let mask = N - 1;
         let mut hit = 0u32;
         let sh = (ts & 1) * 4;
         let mut b = (ts * 3) >> 1;
@@ -173,10 +204,10 @@ impl NfaFilter {
             && let Some(chunk) = payload.get(b..).and_then(|s| s.first_chunk::<8>())
         {
             let w = u64::from_le_bytes(*chunk) >> sh;
-            let e0 = tbl[(w & 0xFFF) as usize];
-            let e1 = tbl[((w >> 12) & 0xFFF) as usize];
-            let e2 = tbl[((w >> 24) & 0xFFF) as usize];
-            let e3 = tbl[((w >> 36) & 0xFFF) as usize];
+            let e0 = tbl[(w & mask64) as usize];
+            let e1 = tbl[((w >> 12) & mask64) as usize];
+            let e2 = tbl[((w >> 24) & mask64) as usize];
+            let e3 = tbl[((w >> 36) & mask64) as usize];
             b += 6;
             ts += 4;
             if (e0 | e1 | e2 | e3) == 0 {
@@ -195,8 +226,8 @@ impl NfaFilter {
             && let Some(chunk) = payload.get(b..).and_then(|s| s.first_chunk::<4>())
         {
             let w = u32::from_le_bytes(*chunk) >> sh;
-            let e0 = tbl[(w & 0xFFF) as usize];
-            let e1 = tbl[((w >> 12) & 0xFFF) as usize];
+            let e0 = tbl[(w & mask32) as usize];
+            let e1 = tbl[((w >> 12) & mask32) as usize];
             b += 3;
             ts += 2;
             if (e0 | e1) == 0 {
@@ -210,7 +241,7 @@ impl NfaFilter {
             }
         }
         while ts < te {
-            let e = tbl[read_u12_token(payload, ts)];
+            let e = tbl[read_u12_token(payload, ts) & mask];
             if e != 0 {
                 Self::step(e, &mut st, &mut hit);
                 if hit != 0 {

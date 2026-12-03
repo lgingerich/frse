@@ -27,6 +27,7 @@ Understand the problem and trace the real flow first, then stop at the first run
 
 ## Rust & API Rules
 `Cargo.toml` and `clippy.toml` enforce formatting, `unsafe` bans, docs, panics, complexity, and common perf lints. Beyond those:
+- **Pure by default**: a function's result should depend only on its arguments. Reject invalid input with a typed error where the value is constructed; never silently clamp, default, or repair it. This is a default, not a ban: caches and scratch buffers that change speed but not results are fine.
 - **No internal back-compat**: when internal semantics change, update the method/type and migrate callers. Never add parallel `*_trusted`/`*_unchecked` helpers or duplicate constructors.
 - **Conversions on the type**: implement `Display`/`FromStr`, `From`/`TryFrom`/`AsRef`/`Borrow` rather than one-off `to_*`/`from_*` free functions.
 - **Public APIs**: private fields with `pub fn` accessors; accept borrowed inputs (`&str`, `&[T]`) and return owned values unless zero-copy is explicit; keep external/wire types at crate boundaries; use identical accessor names across sibling types.

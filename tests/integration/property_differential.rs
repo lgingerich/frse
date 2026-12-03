@@ -1,4 +1,4 @@
-use frse::{CodecConfig, FrseBlock, FrseBlockRef, FrseCodec, SeedDictionary};
+use frse::{FrseBlock, FrseBlockRef, FrseCodec, ReadOptions, SeedDictionary};
 use proptest::prelude::*;
 
 fn build_validity(mask: &[bool]) -> Vec<u8> {
@@ -106,11 +106,7 @@ proptest! {
         let has_any_null = mask.iter().any(|&v| !v);
         let val_bytes = build_validity(&mask);
 
-        let cfg = CodecConfig {
-            max_symbols: if use_u8_only { 256 } else { 1024 },
-            train_rounds: 2,
-            checksum,
-        };
+        let cfg = crate::test_config(if use_u8_only { 256 } else { 1024 }, 2).with_checksum(checksum);
         let codec = FrseCodec::with_config(cfg);
         let blk = codec
             .encode_nullable(&raw_slices, has_any_null.then_some(val_bytes.as_slice()))
@@ -119,13 +115,13 @@ proptest! {
         // 1. Wire roundtrip + exact accounting + framing + FrseBlockRef parity.
         let wire = blk.to_bytes();
         prop_assert_eq!(blk.compressed_bytes(), wire.len());
-        let rt = FrseBlock::from_bytes(&wire, None).unwrap();
+        let rt = FrseBlock::from_bytes(&wire, &ReadOptions::default()).unwrap();
         prop_assert_eq!(rt.to_bytes(), wire.as_slice());
 
         let bref = if checksum {
-            FrseBlockRef::from_bytes_checksummed(&wire, None).unwrap()
+            FrseBlockRef::from_bytes_checksummed(&wire, &ReadOptions::default()).unwrap()
         } else {
-            FrseBlockRef::from_bytes(&wire, None).unwrap()
+            FrseBlockRef::from_bytes(&wire, &ReadOptions::default()).unwrap()
         };
         prop_assert_eq!(bref.num_rows(), col.len());
         prop_assert_eq!(bref.null_count(), col.iter().filter(|o| o.is_none()).count());
@@ -247,9 +243,9 @@ proptest! {
     /// Arbitrary untrusted bytes must NEVER panic in any deserialization entry point.
     #[test]
     fn arbitrary_untrusted_bytes_never_panic(data in prop::collection::vec(any::<u8>(), 0..512)) {
-        let _ = FrseBlock::from_bytes(&data, None);
-        let _ = FrseBlockRef::from_bytes(&data, None);
-        let _ = FrseBlockRef::from_bytes_checksummed(&data, None);
+        let _ = FrseBlock::from_bytes(&data, &ReadOptions::default());
+        let _ = FrseBlockRef::from_bytes(&data, &ReadOptions::default());
+        let _ = FrseBlockRef::from_bytes_checksummed(&data, &ReadOptions::default());
         let _ = SeedDictionary::from_bytes(&data);
     }
 }

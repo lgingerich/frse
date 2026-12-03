@@ -6,9 +6,9 @@
 //! - Clean `Direct` radix alphabet (`Alpha16` / `Alpha64`) and `SkeletonTemplate` character-set /
 //!   format rejection in `O(1)`.
 
-use super::super::{AnchorTable, BlockData, FrseBlock, ResidualData, raw_row_span};
-use crate::codecs::mini_block::GroupKind;
-use crate::codecs::mini_block::MiniBlockIds;
+use super::super::{AnchorTable, BlockData, FrseBlock, ResidualData, ZoneMapCache, raw_row_span};
+use crate::codecs::mini_block::{GroupKind, MiniBlockIds};
+use crate::config::{STREAM_BATCH_BYTES, STREAM_BATCH_ROWS};
 use crate::util::bitmap::{is_valid_bit, validity_word};
 use crate::util::bytes::next_prefix_upper_bound;
 
@@ -35,17 +35,54 @@ impl FrseBlock {
         self.zone_map_bounds().map(|(_, max)| max)
     }
 
+    /// Borrow already-cached `(min, max)` bounds if populated, without triggering computation.
+    #[inline]
+    pub(super) fn cached_zone_map_bounds(&self) -> Option<(&[u8], &[u8])> {
+        self.zone_map
+            .get()
+            .and_then(|opt| opt.as_ref())
+            .map(|cache| self.resolve_zone_map_cache(cache))
+    }
+
     /// Borrow `(min, max)` over non-null rows, populating `self.zone_map` lazily on first call.
     #[inline]
     pub(super) fn zone_map_bounds(&self) -> Option<(&[u8], &[u8])> {
         self.zone_map
             .get_or_init(|| self.compute_zone_map())
             .as_ref()
-            .map(|(min, max)| (min.as_slice(), max.as_slice()))
+            .map(|cache| self.resolve_zone_map_cache(cache))
+    }
+
+    #[inline]
+    fn resolve_zone_map_cache<'a>(&'a self, cache: &'a ZoneMapCache) -> (&'a [u8], &'a [u8]) {
+        match cache {
+            ZoneMapCache::WholeDictAnchors(min_i, max_i) => {
+                if let BlockData::WholeDict { anchors, .. } = &self.data {
+                    (
+                        anchors.slice(*min_i as usize),
+                        anchors.slice(*max_i as usize),
+                    )
+                } else {
+                    (&[], &[])
+                }
+            }
+            ZoneMapCache::RawSpans((ms, me), (xs, xe)) => {
+                if let BlockData::Framed {
+                    residuals: ResidualData::Raw { payload, .. },
+                    ..
+                } = &self.data
+                {
+                    (&payload[*ms..*me], &payload[*xs..*xe])
+                } else {
+                    (&[], &[])
+                }
+            }
+            ZoneMapCache::Owned(min, max) => (min.as_slice(), max.as_slice()),
+        }
     }
 
     /// Compute exact `(min, max)` over all non-null rows in this block.
-    fn compute_zone_map(&self) -> Option<(Vec<u8>, Vec<u8>)> {
+    fn compute_zone_map(&self) -> Option<ZoneMapCache> {
         if self.valid_count() == 0 {
             return None;
         }
@@ -69,7 +106,7 @@ impl FrseBlock {
                 prefix: None,
                 residuals: ResidualData::Empty,
                 ..
-            } => Some((Vec::new(), Vec::new())),
+            } => Some(ZoneMapCache::Owned(Vec::new(), Vec::new())),
             BlockData::Framed {
                 row_out_offsets, ..
             } => self.compute_zone_map_framed(row_out_offsets, validity),
@@ -80,20 +117,19 @@ impl FrseBlock {
         &self,
         row_out_offsets: &[u32],
         validity: Option<&[u8]>,
-    ) -> Option<(Vec<u8>, Vec<u8>)> {
-        const MAX_BATCH_ROWS: usize = 2048;
-        const MAX_BATCH_BYTES: u32 = 65_536;
+    ) -> Option<ZoneMapCache> {
         let mut buf = Vec::new();
         let mut offs = Vec::new();
-        let mut min_v: Option<Vec<u8>> = None;
-        let mut max_v: Option<Vec<u8>> = None;
+        let mut min_buf = Vec::new();
+        let mut max_buf = Vec::new();
+        let mut has_bounds = false;
         let mut start = 0usize;
         while start < self.num_rows {
-            let row_limit = (start + MAX_BATCH_ROWS).min(self.num_rows);
+            let row_limit = (start + STREAM_BATCH_ROWS).min(self.num_rows);
             let base_off = row_out_offsets[start];
             let mut end = start + 1;
             while end < row_limit
-                && row_out_offsets[end + 1].saturating_sub(base_off) <= MAX_BATCH_BYTES
+                && row_out_offsets[end + 1].saturating_sub(base_off) <= STREAM_BATCH_BYTES
             {
                 end += 1;
             }
@@ -103,16 +139,29 @@ impl FrseBlock {
                     continue;
                 }
                 let s = &buf[offs[i] as usize..offs[i + 1] as usize];
-                if min_v.as_deref().is_none_or(|cur| s < cur) {
-                    min_v = Some(s.to_vec());
-                }
-                if max_v.as_deref().is_none_or(|cur| s > cur) {
-                    max_v = Some(s.to_vec());
+                if !has_bounds {
+                    min_buf.extend_from_slice(s);
+                    max_buf.extend_from_slice(s);
+                    has_bounds = true;
+                } else {
+                    if s < min_buf.as_slice() {
+                        min_buf.clear();
+                        min_buf.extend_from_slice(s);
+                    }
+                    if s > max_buf.as_slice() {
+                        max_buf.clear();
+                        max_buf.extend_from_slice(s);
+                    }
                 }
             }
             start = end;
         }
-        Some((min_v?, max_v?))
+        if !has_bounds {
+            return None;
+        }
+        min_buf.shrink_to_fit();
+        max_buf.shrink_to_fit();
+        Some(ZoneMapCache::Owned(min_buf, max_buf))
     }
 
     /// Block-level point pruning predicate with **zero false negatives**: returns `false` only when
@@ -320,27 +369,14 @@ impl FrseBlock {
     }
 }
 
-fn update_slice_bounds<'a>(
-    min_s: &mut Option<&'a [u8]>,
-    max_s: &mut Option<&'a [u8]>,
-    s: &'a [u8],
-) {
-    if min_s.is_none_or(|cur| s < cur) {
-        *min_s = Some(s);
-    }
-    if max_s.is_none_or(|cur| s > cur) {
-        *max_s = Some(s);
-    }
-}
-
 /// Track which anchors are referenced by at least one valid row so a NULL-only `""` placeholder
-/// anchor never skews `min_value()`.
+/// anchor never skews `min_value()`. Stores lightweight anchor indices (zero byte duplication).
 fn compute_zone_map_whole_dict(
     anchors: &AnchorTable,
     ids: &MiniBlockIds,
     num_rows: usize,
     validity: Option<&[u8]>,
-) -> Option<(Vec<u8>, Vec<u8>)> {
+) -> Option<ZoneMapCache> {
     let mut used = vec![false; anchors.count()];
     let mut grp_ids = [0u32; 64];
     for g in 0..ids.group_count() {
@@ -362,31 +398,45 @@ fn compute_zone_map_whole_dict(
             }
         }
     }
-    let mut min_s: Option<&[u8]> = None;
-    let mut max_s: Option<&[u8]> = None;
+    let mut min_entry: Option<(u32, &[u8])> = None;
+    let mut max_entry: Option<(u32, &[u8])> = None;
     for (a, &is_used) in used.iter().enumerate() {
-        if is_used {
-            update_slice_bounds(&mut min_s, &mut max_s, anchors.slice(a));
+        if !is_used {
+            continue;
+        }
+        let s = anchors.slice(a);
+        if min_entry.is_none_or(|(_, cur)| s < cur) {
+            min_entry = Some((a as u32, s));
+        }
+        if max_entry.is_none_or(|(_, cur)| s > cur) {
+            max_entry = Some((a as u32, s));
         }
     }
-    Some((min_s?.to_vec(), max_s?.to_vec()))
+    Some(ZoneMapCache::WholeDictAnchors(min_entry?.0, max_entry?.0))
 }
 
+/// Find `(min, max)` spans directly in `Direct + Raw` payload (zero byte duplication).
 fn compute_zone_map_direct_raw(
     offsets: Option<&[u32]>,
     row_out_offsets: &[u32],
     payload: &[u8],
     num_rows: usize,
     validity: Option<&[u8]>,
-) -> Option<(Vec<u8>, Vec<u8>)> {
-    let mut min_s: Option<&[u8]> = None;
-    let mut max_s: Option<&[u8]> = None;
+) -> Option<ZoneMapCache> {
+    let mut min_entry: Option<((usize, usize), &[u8])> = None;
+    let mut max_entry: Option<((usize, usize), &[u8])> = None;
     for r in 0..num_rows {
         if !is_valid_bit(validity, r) {
             continue;
         }
-        let (ps, pe) = raw_row_span(offsets, row_out_offsets, r);
-        update_slice_bounds(&mut min_s, &mut max_s, &payload[ps..pe]);
+        let span = raw_row_span(offsets, row_out_offsets, r);
+        let s = &payload[span.0..span.1];
+        if min_entry.is_none_or(|(_, cur)| s < cur) {
+            min_entry = Some((span, s));
+        }
+        if max_entry.is_none_or(|(_, cur)| s > cur) {
+            max_entry = Some((span, s));
+        }
     }
-    Some((min_s?.to_vec(), max_s?.to_vec()))
+    Some(ZoneMapCache::RawSpans(min_entry?.0, max_entry?.0))
 }

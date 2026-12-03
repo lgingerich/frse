@@ -1,23 +1,16 @@
 use crate::corpus::{Regime, generate_column};
-use frse::{AnchorMode, CodecConfig, FrseBlock, FrseCodec, ResidualMode, SeedDictionary, SymWidth};
+use frse::{
+    AnchorMode, CodecConfig, CodecError, FrseBlock, FrseCodec, ReadOptions, ResidualMode,
+    SeedDictionary, SymWidth,
+};
 
-const TEST_CONFIGS: [CodecConfig; 3] = [
-    CodecConfig {
-        max_symbols: 256,
-        train_rounds: 2,
-        checksum: false,
-    },
-    CodecConfig {
-        max_symbols: 1024,
-        train_rounds: 3,
-        checksum: false,
-    },
-    CodecConfig {
-        max_symbols: 4096,
-        train_rounds: 4,
-        checksum: false,
-    },
-];
+fn test_configs() -> [CodecConfig; 3] {
+    [
+        crate::test_config(256, 2),
+        crate::test_config(1024, 3),
+        crate::test_config(4096, 4),
+    ]
+}
 
 pub(crate) fn verify_block_roundtrip_and_queries(
     blk: &FrseBlock,
@@ -31,7 +24,9 @@ pub(crate) fn verify_block_roundtrip_and_queries(
         wire.len(),
         "compressed_bytes must equal to_bytes().len()"
     );
-    let Ok(decoded_blk) = FrseBlock::from_bytes(&wire, seed) else {
+    let Ok(decoded_blk) =
+        FrseBlock::from_bytes(&wire, &ReadOptions::new().with_optional_seed(seed))
+    else {
         panic!("wire deserialization must succeed");
     };
     assert_eq!(decoded_blk.num_rows(), rows.len());
@@ -231,7 +226,7 @@ fn edge_cases_and_adversarial_inputs() {
         mixed_storage.push(v);
     }
     let mixed_refs: Vec<&[u8]> = mixed_storage.iter().map(Vec::as_slice).collect();
-    for cfg in TEST_CONFIGS {
+    for cfg in test_configs() {
         let c = FrseCodec::with_config(cfg);
         verify_block_roundtrip_and_queries(&c.encode(&mixed_refs).unwrap(), &mixed_refs, None);
     }
@@ -244,7 +239,7 @@ fn all_8_regimes_all_configs_and_queries() {
         let rows = col.rows();
         let slice = &rows[..rows.len().min(1500)];
 
-        for cfg in TEST_CONFIGS {
+        for cfg in test_configs() {
             let codec = FrseCodec::with_config(cfg);
             let blk = codec.encode(slice).unwrap();
             verify_block_roundtrip_and_queries(&blk, slice, None);
@@ -260,7 +255,7 @@ fn seed_dictionary_train_wire_and_roundtrip() {
         let sample = &rows[..rows.len().min(1000)];
         let page = &rows[rows.len() / 2..(rows.len() / 2 + 500).min(rows.len())];
 
-        for cfg in TEST_CONFIGS {
+        for cfg in test_configs() {
             let seed = SeedDictionary::train(sample, &cfg);
             let seed_wire = seed.to_bytes();
             assert_eq!(seed.compressed_bytes(), seed_wire.len());
@@ -676,7 +671,7 @@ fn encoding_is_deterministic() {
         let col = generate_column(regime, 64 * 1024);
         let rows = col.rows();
         let slice = &rows[..rows.len().min(1500)];
-        for cfg in TEST_CONFIGS {
+        for cfg in test_configs() {
             let codec = FrseCodec::with_config(cfg);
             let first = codec.encode(slice).unwrap().to_bytes();
             for attempt in 0..16 {
@@ -723,13 +718,9 @@ fn continuous_u12_odd_and_even_token_parity_roundtrip_and_queries() {
         }
     }
     let direct_refs: Vec<&[u8]> = direct_storage.iter().map(Vec::as_slice).collect();
-    let blk_direct = FrseCodec::with_config(CodecConfig {
-        max_symbols: 4096,
-        train_rounds: 5,
-        checksum: false,
-    })
-    .encode(&direct_refs)
-    .unwrap();
+    let blk_direct = FrseCodec::with_config(crate::test_config(4096, 5))
+        .encode(&direct_refs)
+        .unwrap();
     assert_eq!(blk_direct.anchor_mode(), AnchorMode::Direct);
     assert_eq!(blk_direct.residual_mode(), ResidualMode::Sym);
     assert_eq!(blk_direct.sym_width(), SymWidth::U12);
@@ -771,13 +762,9 @@ fn continuous_u12_odd_and_even_token_parity_roundtrip_and_queries() {
     url_storage.insert(76, sample1.clone());
     url_storage.insert(77, sample1.clone());
     let url_refs: Vec<&[u8]> = url_storage.iter().map(Vec::as_slice).collect();
-    let blk_s8 = FrseCodec::with_config(CodecConfig {
-        max_symbols: 4096,
-        train_rounds: 5,
-        checksum: false,
-    })
-    .encode(&url_refs)
-    .unwrap();
+    let blk_s8 = FrseCodec::with_config(crate::test_config(4096, 5))
+        .encode(&url_refs)
+        .unwrap();
     assert_eq!(blk_s8.anchor_mode(), AnchorMode::Stride8Prefix);
     assert_eq!(blk_s8.residual_mode(), ResidualMode::Sym);
     assert_eq!(blk_s8.sym_width(), SymWidth::U12);
@@ -940,13 +927,9 @@ fn codec_config_max_symbols_bounds_sym_width() {
     let col = generate_column(Regime::NaturalText, 256 * 1024);
     let rows = col.rows();
 
-    let blk_u8 = FrseCodec::with_config(CodecConfig {
-        max_symbols: 256,
-        train_rounds: 2,
-        checksum: false,
-    })
-    .encode(&rows)
-    .unwrap();
+    let blk_u8 = FrseCodec::with_config(crate::test_config(256, 2))
+        .encode(&rows)
+        .unwrap();
     assert_eq!(blk_u8.residual_mode(), ResidualMode::Sym);
     assert_eq!(blk_u8.sym_width(), SymWidth::U8);
     assert!(blk_u8.sym_count() <= 256);
@@ -957,4 +940,43 @@ fn codec_config_max_symbols_bounds_sym_width() {
     assert_eq!(blk_u12.sym_width(), SymWidth::U12);
     assert!(blk_u12.sym_count() > 256);
     verify_block_roundtrip_and_queries(&blk_u12, &rows, None);
+}
+
+/// Out-of-range `CodecConfig` values are rejected when set and never clamped; the boundary values
+/// are accepted and read back exactly as written.
+#[test]
+fn codec_config_rejects_out_of_range_values_at_construction() {
+    let base = CodecConfig::default();
+    for bad in [0usize, 255, 4097, usize::MAX] {
+        assert_eq!(
+            base.with_max_symbols(bad),
+            Err(CodecError::InvalidConfig {
+                field: "max_symbols",
+                min: 256,
+                max: 4096,
+                actual: bad,
+            })
+        );
+    }
+    for bad in [0u8, 6, u8::MAX] {
+        assert_eq!(
+            base.with_train_rounds(bad),
+            Err(CodecError::InvalidConfig {
+                field: "train_rounds",
+                min: 1,
+                max: 5,
+                actual: usize::from(bad),
+            })
+        );
+    }
+    for ok in [256usize, 4096] {
+        assert_eq!(base.with_max_symbols(ok).unwrap().max_symbols(), ok);
+    }
+    for ok in [1u8, 5] {
+        assert_eq!(base.with_train_rounds(ok).unwrap().train_rounds(), ok);
+    }
+    assert_eq!(
+        base.with_max_symbols(100).unwrap_err().to_string(),
+        "invalid config: max_symbols must be in 256..=4096, got 100"
+    );
 }

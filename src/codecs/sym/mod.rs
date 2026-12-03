@@ -58,14 +58,48 @@ pub enum SymWidth {
     U12,
 }
 
-/// Zero-escape phrase dictionary with fixed-size 16B-stride L1d decode tables (`256` for `U8`,
-/// `4096` for `U12`) enabling zero-bounds-check safe-Rust indexing.
+/// Minimum power-of-two table capacity covering `n_syms` symbols for zero-bounds-check indexing.
+///
+/// - `n_syms == 0`: `0` (zero heap allocation for empty dictionaries).
+/// - `SymWidth::U8`: `256` (fixed 4.25 KiB L1d table).
+/// - `SymWidth::U12`: smallest tier in `{16, 64, 256, 512, 1024, 2048, 4096}` covering `n_syms`.
+#[inline]
+#[must_use]
+pub(crate) const fn sym_table_cap(width: SymWidth, n_syms: usize) -> usize {
+    if n_syms == 0 {
+        return 0;
+    }
+    match width {
+        SymWidth::U8 => 256,
+        SymWidth::U12 => {
+            if n_syms <= 16 {
+                16
+            } else if n_syms <= 64 {
+                64
+            } else if n_syms <= 256 {
+                256
+            } else if n_syms <= 512 {
+                512
+            } else if n_syms <= 1024 {
+                1024
+            } else if n_syms <= 2048 {
+                2048
+            } else {
+                MAX_SYMS
+            }
+        }
+    }
+}
+
+/// Zero-escape phrase dictionary with power-of-two padded 16B-stride L1d decode tables (`256` for
+/// `U8`, `{16, 64, 256, 512, 1024, 2048, 4096}` for `U12`) enabling zero-bounds-check safe-Rust
+/// indexing.
 #[derive(Debug, Clone)]
 pub(crate) struct SymDict {
     pub(crate) width: SymWidth,
-    /// Fixed-width padded lengths (`256` for `U8`, `4096` for `U12`) for zero-bounds-check lookup.
+    /// Power-of-two padded phrase lengths (`0` when empty) for zero-bounds-check lookup.
     pub(crate) lens_pad: Vec<u8>,
-    /// Fixed-width padded 16B-stride phrase entries (`256` for `U8`, `4096` for `U12`).
+    /// Power-of-two padded 16B-stride phrase entries (`0` when empty).
     pub(crate) table16: Vec<[u8; 16]>,
     /// Number of active symbols (`<= 256` for `U8`, `<= 4096` for `U12`).
     pub(crate) n_syms: usize,
@@ -132,26 +166,24 @@ impl SeedDictionary {
 }
 
 impl SymDict {
-    /// Empty stub dictionary.
+    /// Empty stub dictionary (zero heap allocation).
     #[must_use]
     pub(crate) fn empty() -> Self {
         Self {
             width: SymWidth::U8,
-            lens_pad: vec![0u8; 256],
-            table16: vec![[0u8; 16]; 256],
+            lens_pad: Vec::new(),
+            table16: Vec::new(),
             n_syms: 0,
             max_len: 0,
         }
     }
 
-    /// Fixed table capacity for this dictionary's code width (`256` for `U8`, `4096` for `U12`).
+    /// Allocated padded table capacity (`0` if empty, `256` for `U8`, or a power-of-two tier
+    /// in `{16, 64, 256, 512, 1024, 2048, 4096}` for `U12`).
     #[inline(always)]
     #[must_use]
-    pub(crate) const fn table_cap(&self) -> usize {
-        match self.width {
-            SymWidth::U8 => 256,
-            SymWidth::U12 => MAX_SYMS,
-        }
+    pub(crate) fn table_cap(&self) -> usize {
+        self.table16.len()
     }
 
     /// Packed payload byte length for `total_tokens` continuous symbols (overflow-safe on 32-bit).
@@ -176,28 +208,22 @@ impl SymDict {
         max_tokens.saturating_mul(self.max_len as u64)
     }
 
-    /// Fixed 256-entry padded decode tables for zero-bounds-check `U8` lookup.
+    /// Fixed 256-entry padded decode tables for zero-bounds-check `U8` lookup (non-empty `U8` dict).
     #[inline(always)]
     #[must_use]
     pub(crate) fn tables_u8(&self) -> (&[[u8; 16]; 256], &[u8; 256]) {
-        let Some(tbl) = self.table16.first_chunk::<256>() else {
-            unreachable!("table16 is always padded to >= 256 entries");
-        };
-        let Some(lens) = self.lens_pad.first_chunk::<256>() else {
-            unreachable!("lens_pad is always padded to >= 256 entries");
-        };
-        (tbl, lens)
+        self.tables_const::<256>()
     }
 
-    /// Fixed 4096-entry padded decode tables for zero-bounds-check `U12` lookup.
+    /// Fixed `N`-entry padded decode tables for zero-bounds-check lookup (`N == self.table_cap()`).
     #[inline(always)]
     #[must_use]
-    pub(crate) fn tables_u12(&self) -> (&[[u8; 16]; MAX_SYMS], &[u8; MAX_SYMS]) {
-        let Some(tbl) = self.table16.first_chunk::<MAX_SYMS>() else {
-            unreachable!("U12 table16 is always padded to 4096 entries");
+    pub(crate) fn tables_const<const N: usize>(&self) -> (&[[u8; 16]; N], &[u8; N]) {
+        let Some(tbl) = self.table16.first_chunk::<N>() else {
+            unreachable!("table16 capacity must match dispatched power-of-two tier");
         };
-        let Some(lens) = self.lens_pad.first_chunk::<MAX_SYMS>() else {
-            unreachable!("U12 lens_pad is always padded to 4096 entries");
+        let Some(lens) = self.lens_pad.first_chunk::<N>() else {
+            unreachable!("lens_pad capacity must match dispatched power-of-two tier");
         };
         (tbl, lens)
     }

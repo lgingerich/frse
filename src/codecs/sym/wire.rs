@@ -4,7 +4,7 @@
 use std::sync::{Arc, OnceLock};
 
 use super::decode::{read_u12_token, unpack_u12_pair};
-use super::{MAX_PHRASE_LEN, MAX_SYMS, SeedDictionary, SymDict, SymWidth};
+use super::{MAX_PHRASE_LEN, MAX_SYMS, SeedDictionary, SymDict, SymWidth, sym_table_cap};
 use crate::errors::CodecError;
 use crate::util::bytes::siphash24_128;
 use crate::util::wire::{CountingSink, WireReader, WireSink};
@@ -115,11 +115,15 @@ impl SymDict {
         }
     }
 
-    /// Deserialize and strictly validate a dictionary from `reader`.
-    pub(crate) fn read_wire(reader: &mut WireReader<'_>) -> Result<Self, CodecError> {
+    /// Parse and strictly validate a dictionary's wire slices without allocating decode tables.
+    /// Returns `Ok(None)` when `n_syms == 0`.
+    #[allow(clippy::type_complexity)]
+    fn parse_wire_slices<'a>(
+        reader: &mut WireReader<'a>,
+    ) -> Result<Option<(SymWidth, usize, u8, &'a [u8], &'a [u8])>, CodecError> {
         let n_syms = usize::from(reader.read_u16_le()?);
         if n_syms == 0 {
-            return Ok(Self::empty());
+            return Ok(None);
         }
         if n_syms > MAX_SYMS {
             return Err(CodecError::CorruptBlock {
@@ -170,10 +174,22 @@ impl SymDict {
         }
 
         let raw_bytes = reader.read_bytes(total_bytes)?;
-        let cap = match width {
-            SymWidth::U8 => 256,
-            SymWidth::U12 => MAX_SYMS,
+        Ok(Some((width, n_syms, max_len, raw_lens, raw_bytes)))
+    }
+
+    /// Strictly validate and advance past a serialized dictionary in `reader` without allocating
+    /// any heap buffers. Returns the number of symbols (`0..=4096`).
+    pub(crate) fn skip_wire(reader: &mut WireReader<'_>) -> Result<usize, CodecError> {
+        Ok(Self::parse_wire_slices(reader)?.map_or(0, |(_, n_syms, _, _, _)| n_syms))
+    }
+
+    /// Deserialize and strictly validate a dictionary from `reader`.
+    pub(crate) fn read_wire(reader: &mut WireReader<'_>) -> Result<Self, CodecError> {
+        let Some((width, n_syms, max_len, raw_lens, raw_bytes)) = Self::parse_wire_slices(reader)?
+        else {
+            return Ok(Self::empty());
         };
+        let cap = sym_table_cap(width, n_syms);
         let mut lens_pad = vec![0u8; cap];
         lens_pad[..n_syms].copy_from_slice(raw_lens);
         let mut table16 = vec![[0u8; 16]; cap];
@@ -354,6 +370,14 @@ mod tests {
             SymDict::read_wire(&mut r),
             Err(CodecError::InvalidTag { tag: 2, .. })
         ));
+
+        // 1-symbol U12 dictionary allocates only the smallest power-of-two tier (16 entries).
+        let mut r = WireReader::new(&[1, 0, 1, 1, 1, b'a']);
+        let d = SymDict::read_wire(&mut r).expect("1-symbol U12 dict should parse");
+        assert_eq!(d.width, SymWidth::U12);
+        assert_eq!(d.table_cap(), 16);
+        let mut r2 = WireReader::new(&[1, 0, 1, 1, 1, b'a']);
+        assert_eq!(SymDict::skip_wire(&mut r2).expect("skip_wire"), 1);
     }
 
     #[test]

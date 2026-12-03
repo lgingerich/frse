@@ -18,10 +18,11 @@ mod prune;
 mod scalar;
 
 use super::FrseBlock;
+use crate::config::DECODE_BUFFER_PADDING;
 
 /// Stack buffer size for zero-allocation scalar row fallback (`256B` row + `64B` SIMD tail pad).
-const STACK_ROW_CAP: usize = 320;
-const STACK_ROW_MAX: usize = STACK_ROW_CAP - 64;
+pub(super) const STACK_ROW_CAP: usize = 256 + DECODE_BUFFER_PADDING;
+pub(super) const STACK_ROW_MAX: usize = STACK_ROW_CAP - DECODE_BUFFER_PADDING;
 
 impl FrseBlock {
     /// Decode a known-valid `row_id` into a stack buffer for rows `<= 256B` (zero heap
@@ -36,9 +37,35 @@ impl FrseBlock {
             let len = self.decode_valid_row_into_slice(row_id, &mut stack);
             f(&stack[..len])
         } else {
-            let mut heap = Vec::with_capacity(rlen.saturating_add(64));
+            let mut heap = Vec::with_capacity(rlen.saturating_add(DECODE_BUFFER_PADDING));
             let _ = self.decode_row(row_id, &mut heap);
             f(&heap)
+        }
+    }
+
+    /// Decode a known-valid `row_id` using a stack buffer for rows `<= 256B` and reusing a
+    /// caller-owned scratch `Vec` for longer rows (avoiding per-row heap allocations in loops).
+    ///
+    /// Caller must ensure `row_id < self.num_rows()` and `self.is_valid(row_id)`.
+    #[inline]
+    pub(super) fn with_decoded_valid_row_buf<R>(
+        &self,
+        row_id: usize,
+        buf: &mut Vec<u8>,
+        f: impl FnOnce(&[u8]) -> R,
+    ) -> R {
+        let rlen = self.byte_len(row_id);
+        if rlen <= STACK_ROW_MAX {
+            let mut stack = [0u8; STACK_ROW_CAP];
+            let len = self.decode_valid_row_into_slice(row_id, &mut stack);
+            f(&stack[..len])
+        } else {
+            let needed = rlen.saturating_add(DECODE_BUFFER_PADDING);
+            if buf.len() < needed {
+                buf.resize(needed, 0);
+            }
+            let len = self.decode_valid_row_into_slice(row_id, buf);
+            f(&buf[..len])
         }
     }
 }

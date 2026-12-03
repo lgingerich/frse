@@ -564,7 +564,8 @@ fn decode_row_exact_never_clobbers_trailing_canary_bytes() {
     const CANARY: u8 = 0xA5;
     for (name, blk, expected) in build_diverse_blocks() {
         let wire = blk.to_bytes();
-        let bref = frse::FrseBlockRef::from_bytes_trusted(&wire, None).unwrap();
+        let bref =
+            frse::FrseBlockRef::from_bytes_trusted(&wire, &frse::ReadOptions::default()).unwrap();
         let n = expected.len();
         for row_id in [0usize, 1, n / 2, n - 1] {
             let Some(want) = &expected[row_id] else {

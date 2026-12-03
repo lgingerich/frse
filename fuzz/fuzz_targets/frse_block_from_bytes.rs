@@ -1,11 +1,11 @@
 #![no_main]
 
-use frse::{FrseBlock, SeedDictionary};
+use frse::{ReadOptions, FrseBlock, SeedDictionary};
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
     // 1. Raw FRSE block deserialization (untrusted canonical validation).
-    if let Ok(block) = FrseBlock::from_bytes(data, None) {
+    if let Ok(block) = FrseBlock::from_bytes(data, &ReadOptions::default()) {
         let n = block.num_rows();
         let _ = block.compressed_bytes();
         let _ = block.null_count();
@@ -68,7 +68,7 @@ fuzz_target!(|data: &[u8]| {
         let seed_end = 2 + split.min(data.len() - 2);
         if let Ok(seed) = SeedDictionary::from_bytes(&data[2..seed_end]) {
             let block_slice = &data[seed_end..];
-            let _ = FrseBlock::from_bytes(block_slice, Some(&seed));
+            let _ = FrseBlock::from_bytes(block_slice, &ReadOptions::new().with_seed(&seed));
         }
     }
 });

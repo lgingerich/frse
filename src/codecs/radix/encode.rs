@@ -4,6 +4,8 @@
 use super::{Alpha16, Alpha64, RadixExceptions, SkeletonTemplate};
 use crate::util::bytes::{coprime_stride, mask_popcount};
 use crate::util::input::RowSource;
+use crate::util::shrink_if_oversized;
+use crate::util::wire::{compact_u32_lens_wire_bytes_for, compact_width};
 
 impl Alpha16 {
     /// Pack bytes into 4-bit nibbles (2 chars -> 1 byte, 2.0x compression).
@@ -78,6 +80,50 @@ pub(crate) struct RadixEncoded {
     pub(crate) exceptions: Option<Box<RadixExceptions>>,
 }
 
+/// Zero-allocation exact wire-byte check determining whether `Radix64` with `alpha` fits within
+/// the PFOR exception budget and strictly beats `ceiling_bytes`.
+pub(crate) fn radix64_beats_ceiling<'a, R: RowSource<'a>>(
+    rows: &R,
+    total_raw_bytes: usize,
+    ceiling_bytes: usize,
+    alpha: &Alpha64,
+) -> bool {
+    let valid_count = rows.len() - rows.null_count();
+    let max_ex_rows = valid_count / 16;
+    let max_ex_bytes = total_raw_bytes / 10;
+    let mut payload_bytes = 0usize;
+    let mut ex_count = 0usize;
+    let mut ex_data_bytes = 0usize;
+    let mut max_ex_row_id = 0u32;
+    let mut max_ex_len = 0u32;
+
+    for r_idx in 0..rows.len() {
+        if !rows.is_valid(r_idx) {
+            continue;
+        }
+        let r = rows.row(r_idx);
+        if alpha.covers(r) {
+            payload_bytes += ((r.len() as u64) * 6).div_ceil(8) as usize;
+        } else {
+            if ex_count >= max_ex_rows || ex_data_bytes + r.len() > max_ex_bytes {
+                return false;
+            }
+            ex_count += 1;
+            ex_data_bytes += r.len();
+            max_ex_row_id = r_idx as u32;
+            max_ex_len = max_ex_len.max(r.len() as u32);
+        }
+    }
+    let ex_wire = if ex_count == 0 {
+        0
+    } else {
+        4 + (1 + ex_count * compact_width(max_ex_row_id))
+            + compact_u32_lens_wire_bytes_for(ex_count, max_ex_len)
+            + ex_data_bytes
+    };
+    payload_bytes + 64 + ex_wire < ceiling_bytes
+}
+
 /// Encode `rows` into a uniform radix payload with optional PFOR sparse exceptions.
 ///
 /// `NULL` rows emit 0 payload bytes, are never placed in `RadixExceptions`, and never consume
@@ -130,6 +176,9 @@ pub(crate) fn encode_with_pfor_exceptions<'a, R: RowSource<'a>>(
     let exceptions = if ex_ids.is_empty() {
         None
     } else {
+        shrink_if_oversized(&mut ex_ids);
+        shrink_if_oversized(&mut ex_offs);
+        shrink_if_oversized(&mut ex_data);
         Some(Box::new(RadixExceptions {
             row_ids: ex_ids,
             offsets: ex_offs,
@@ -141,6 +190,7 @@ pub(crate) fn encode_with_pfor_exceptions<'a, R: RowSource<'a>>(
         return None;
     }
     payload.resize(payload.len() + 32, 0);
+    shrink_if_oversized(&mut payload);
     Some(RadixEncoded {
         offsets,
         payload,

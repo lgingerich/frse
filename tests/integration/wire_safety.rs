@@ -1,25 +1,16 @@
 use crate::corpus::{Regime, generate_column};
 use frse::{
-    AnchorMode, CodecConfig, CodecError, FrseBlock, FrseCodec, ResidualMode, SeedDictionary,
+    AnchorMode, CodecConfig, CodecError, FrseBlock, FrseCodec, ReadOptions, ResidualMode,
+    SeedDictionary,
 };
 
-const CONFIGS: [CodecConfig; 3] = [
-    CodecConfig {
-        max_symbols: 256,
-        train_rounds: 2,
-        checksum: false,
-    },
-    CodecConfig {
-        max_symbols: 1024,
-        train_rounds: 3,
-        checksum: false,
-    },
-    CodecConfig {
-        max_symbols: 4096,
-        train_rounds: 4,
-        checksum: false,
-    },
-];
+fn configs() -> [CodecConfig; 3] {
+    [
+        crate::test_config(256, 2),
+        crate::test_config(1024, 3),
+        crate::test_config(4096, 4),
+    ]
+}
 
 fn corrupt(detail: &'static str) -> Option<CodecError> {
     Some(CodecError::CorruptBlock { detail })
@@ -55,7 +46,7 @@ fn sample_wires(rows_per_block: usize) -> Vec<(String, Vec<u8>, Option<SeedDicti
         let col = generate_column(regime, 32 * 1024);
         let rows = col.rows();
         let slice = &rows[..rows.len().min(rows_per_block)];
-        for cfg in CONFIGS {
+        for cfg in configs() {
             let wire = FrseCodec::with_config(cfg)
                 .encode(slice)
                 .unwrap()
@@ -190,23 +181,23 @@ fn exercise_block_panic_free(blk: &FrseBlock) {
 #[test]
 fn rejects_bad_headers_reserved_flags_and_trailing_bytes() {
     assert_eq!(
-        FrseBlock::from_bytes(&[], None).err(),
+        FrseBlock::from_bytes(&[], &ReadOptions::default()).err(),
         Some(CodecError::InvalidHeader)
     );
     assert_eq!(
-        FrseBlock::from_bytes(b"FRSE", None).err(),
+        FrseBlock::from_bytes(b"FRSE", &ReadOptions::default()).err(),
         Some(CodecError::InvalidHeader)
     );
     assert_eq!(
-        FrseBlock::from_bytes(b"FRSE\x01\x00\x00\x00\x00\x00", None).err(),
+        FrseBlock::from_bytes(b"FRSE\x01\x00\x00\x00\x00\x00", &ReadOptions::default()).err(),
         Some(CodecError::InvalidHeader)
     );
     assert_eq!(
-        FrseBlock::from_bytes(b"FRS00000000", None).err(),
+        FrseBlock::from_bytes(b"FRS00000000", &ReadOptions::default()).err(),
         Some(CodecError::InvalidHeader)
     );
     assert_eq!(
-        FrseBlock::from_bytes(b"BAD!0000000", None).err(),
+        FrseBlock::from_bytes(b"BAD!0000000", &ReadOptions::default()).err(),
         Some(CodecError::InvalidHeader)
     );
 
@@ -217,7 +208,7 @@ fn rejects_bad_headers_reserved_flags_and_trailing_bytes() {
         let mut w = valid.clone();
         w[4] = bad_ver;
         assert_eq!(
-            FrseBlock::from_bytes(&w, None).err(),
+            FrseBlock::from_bytes(&w, &ReadOptions::default()).err(),
             Some(CodecError::InvalidHeader)
         );
     }
@@ -227,7 +218,7 @@ fn rejects_bad_headers_reserved_flags_and_trailing_bytes() {
     let mut bad_flags = valid.clone();
     bad_flags[5] |= 0x80;
     assert_eq!(
-        FrseBlock::from_bytes(&bad_flags, None).err(),
+        FrseBlock::from_bytes(&bad_flags, &ReadOptions::default()).err(),
         Some(CodecError::InvalidHeader)
     );
 
@@ -236,7 +227,7 @@ fn rejects_bad_headers_reserved_flags_and_trailing_bytes() {
         let mut w = valid.clone();
         w[6] = bad_ext;
         assert_eq!(
-            FrseBlock::from_bytes(&w, None).err(),
+            FrseBlock::from_bytes(&w, &ReadOptions::default()).err(),
             Some(CodecError::InvalidHeader)
         );
     }
@@ -249,7 +240,7 @@ fn rejects_bad_headers_reserved_flags_and_trailing_bytes() {
         1,
     );
     assert_eq!(
-        FrseBlock::from_bytes(&bad_raw_flags, None).err(),
+        FrseBlock::from_bytes(&bad_raw_flags, &ReadOptions::default()).err(),
         Some(CodecError::InvalidHeader)
     );
 
@@ -257,7 +248,7 @@ fn rejects_bad_headers_reserved_flags_and_trailing_bytes() {
     let mut with_trailing = valid;
     with_trailing.extend_from_slice(&[0xDE, 0xAD]);
     assert_eq!(
-        FrseBlock::from_bytes(&with_trailing, None).err(),
+        FrseBlock::from_bytes(&with_trailing, &ReadOptions::default()).err(),
         Some(CodecError::TrailingBytes { remaining: 2 })
     );
 }
@@ -275,7 +266,7 @@ fn rejects_missing_and_mismatched_external_seed() {
 
     let wire = blk.to_bytes();
     assert_eq!(
-        FrseBlock::from_bytes(&wire, None).err(),
+        FrseBlock::from_bytes(&wire, &ReadOptions::default()).err(),
         Some(CodecError::MissingExternalSeed)
     );
 
@@ -285,7 +276,7 @@ fn rejects_missing_and_mismatched_external_seed() {
     let wrong_seed = SeedDictionary::train(&other_rows[..other_rows.len().min(400)], &cfg);
     assert_ne!(wrong_seed.fingerprint(), seed.fingerprint());
     assert_eq!(
-        FrseBlock::from_bytes(&wire, Some(&wrong_seed)).err(),
+        FrseBlock::from_bytes(&wire, &ReadOptions::new().with_seed(&wrong_seed)).err(),
         Some(CodecError::SeedMismatch {
             expected: seed.fingerprint(),
             actual: wrong_seed.fingerprint(),
@@ -305,7 +296,7 @@ fn rejects_missing_and_mismatched_external_seed() {
         Some(CodecError::TrailingBytes { remaining: 1 })
     );
 
-    assert!(FrseBlock::from_bytes(&wire, Some(&seed)).is_ok());
+    assert!(FrseBlock::from_bytes(&wire, &ReadOptions::new().with_seed(&seed)).is_ok());
 }
 
 #[test]
@@ -319,7 +310,7 @@ fn rejects_oom_and_overflow_bombs() {
     );
     bomb.push(1); // compact width = 1
     assert_eq!(
-        FrseBlock::from_bytes(&bomb, None).err(),
+        FrseBlock::from_bytes(&bomb, &ReadOptions::default()).err(),
         Some(CodecError::Truncated {
             expected: 2_000_000_012,
             actual: 12
@@ -335,7 +326,7 @@ fn rejects_oom_and_overflow_bombs() {
     );
     sym_bomb.extend_from_slice(&10_000u16.to_le_bytes());
     assert!(matches!(
-        FrseBlock::from_bytes(&sym_bomb, None),
+        FrseBlock::from_bytes(&sym_bomb, &ReadOptions::default()),
         Err(CodecError::CorruptBlock { .. })
     ));
 
@@ -356,7 +347,7 @@ fn rejects_oom_and_overflow_bombs() {
     wd_zero_anc.push(1); // compact width
     wd_zero_anc.extend_from_slice(&0u32.to_le_bytes()); // wlen = 0
     assert_eq!(
-        FrseBlock::from_bytes(&wd_zero_anc, None).err(),
+        FrseBlock::from_bytes(&wd_zero_anc, &ReadOptions::default()).err(),
         corrupt("WholeDict block has rows but zero anchors")
     );
 
@@ -386,7 +377,7 @@ fn rejects_oom_and_overflow_bombs() {
     anc_bomb.extend_from_slice(&0u32.to_le_bytes()); // wlen = 0
     // Must be rejected by O(1) expansion check *before* allocating `raw_anc_len` bytes.
     assert_eq!(
-        FrseBlock::from_bytes(&anc_bomb, None).err(),
+        FrseBlock::from_bytes(&anc_bomb, &ReadOptions::default()).err(),
         corrupt("symbol payload decoded length does not match row length")
     );
 
@@ -401,7 +392,7 @@ fn rejects_oom_and_overflow_bombs() {
         "WholeDict constant runs must stay tiny: {}B",
         wire.len()
     );
-    let Ok(rt) = FrseBlock::from_bytes(&wire, None) else {
+    let Ok(rt) = FrseBlock::from_bytes(&wire, &ReadOptions::default()) else {
         panic!("WholeDict constant-run wire must parse");
     };
     assert_eq!(rt.num_rows(), 100_000);
@@ -429,12 +420,12 @@ fn rejects_non_canonical_encodings() {
         w
     };
     let ok = direct_raw(&[1, 2]);
-    let Ok(blk) = FrseBlock::from_bytes(&ok, None) else {
+    let Ok(blk) = FrseBlock::from_bytes(&ok, &ReadOptions::default()) else {
         panic!("canonical control wire must parse");
     };
     assert_eq!(blk.compressed_bytes(), ok.len());
     assert_eq!(
-        FrseBlock::from_bytes(&direct_raw(&[2, 2, 0]), None).err(),
+        FrseBlock::from_bytes(&direct_raw(&[2, 2, 0]), &ReadOptions::default()).err(),
         corrupt("non-canonical compact integer width")
     );
 
@@ -455,7 +446,7 @@ fn rejects_non_canonical_encodings() {
     bad_max_len.extend_from_slice(&1u32.to_le_bytes()); // payload len
     bad_max_len.push(0); // sym 0
     assert_eq!(
-        FrseBlock::from_bytes(&bad_max_len, None).err(),
+        FrseBlock::from_bytes(&bad_max_len, &ReadOptions::default()).err(),
         corrupt("symbol dictionary max_len does not match phrases")
     );
 
@@ -484,12 +475,12 @@ fn rejects_non_canonical_encodings() {
         w.push(0b10); // ids [0, 1]
         w
     };
-    let Ok(blk) = FrseBlock::from_bytes(&whole_dict(b"xy"), None) else {
+    let Ok(blk) = FrseBlock::from_bytes(&whole_dict(b"xy"), &ReadOptions::default()) else {
         panic!("canonical WholeDict control wire must parse");
     };
     assert!(!blk.row_eq(0, 1));
     assert_eq!(
-        FrseBlock::from_bytes(&whole_dict(b"xx"), None).err(),
+        FrseBlock::from_bytes(&whole_dict(b"xx"), &ReadOptions::default()).err(),
         corrupt("WholeDict anchor table contains duplicate values")
     );
 
@@ -515,7 +506,7 @@ fn rejects_non_canonical_encodings() {
         w.extend_from_slice(&packed);
         w
     };
-    let Ok(blk) = FrseBlock::from_bytes(&nibble([0x10, 0x02]), None) else {
+    let Ok(blk) = FrseBlock::from_bytes(&nibble([0x10, 0x02]), &ReadOptions::default()) else {
         panic!("canonical Nibble16 control wire must parse");
     };
     let mut row = Vec::new();
@@ -527,12 +518,12 @@ fn rejects_non_canonical_encodings() {
     let bad_nibble = corrupt("Nibble16 payload has out-of-alphabet digit or non-zero padding");
     // Non-zero padding nibble after the odd final character.
     assert_eq!(
-        FrseBlock::from_bytes(&nibble([0x10, 0xF2]), None).err(),
+        FrseBlock::from_bytes(&nibble([0x10, 0xF2]), &ReadOptions::default()).err(),
         bad_nibble
     );
     // Digit 5 decodes to the zero padding byte that digit 3 already encodes.
     assert_eq!(
-        FrseBlock::from_bytes(&nibble([0x50, 0x02]), None).err(),
+        FrseBlock::from_bytes(&nibble([0x50, 0x02]), &ReadOptions::default()).err(),
         bad_nibble
     );
 
@@ -564,14 +555,14 @@ fn rejects_non_canonical_encodings() {
         w.extend_from_slice(&[0x10, 0x02]);
         w
     };
-    let Ok(ex_blk) = FrseBlock::from_bytes(&nibble_with_ex(b"N/A"), None) else {
+    let Ok(ex_blk) = FrseBlock::from_bytes(&nibble_with_ex(b"N/A"), &ReadOptions::default()) else {
         panic!("canonical Nibble16+PFOR control wire must parse");
     };
     assert_eq!(ex_blk.radix_exception_count(), 1);
     ex_blk.decode_row(1, &mut row);
     assert_eq!(row, b"N/A");
     assert_eq!(
-        FrseBlock::from_bytes(&nibble_with_ex(b"NA"), None).err(),
+        FrseBlock::from_bytes(&nibble_with_ex(b"NA"), &ReadOptions::default()).err(),
         corrupt("radix exception byte length does not match row residual length")
     );
 
@@ -598,7 +589,7 @@ fn rejects_non_canonical_encodings() {
         w
     };
     // digit 0 ('a') | (digit 1 ('b') << 6) = 0x0040 -> [0x40, 0x00].
-    let Ok(r64_blk) = FrseBlock::from_bytes(&radix64([0x40, 0x00]), None) else {
+    let Ok(r64_blk) = FrseBlock::from_bytes(&radix64([0x40, 0x00]), &ReadOptions::default()) else {
         panic!("canonical Radix64 control wire must parse");
     };
     r64_blk.decode_row(0, &mut row);
@@ -606,12 +597,12 @@ fn rejects_non_canonical_encodings() {
     let bad_r64 = corrupt("Radix64 payload has out-of-alphabet digit or non-zero padding");
     // Non-zero trailing padding bits in high nibble of byte 1.
     assert_eq!(
-        FrseBlock::from_bytes(&radix64([0x40, 0x10]), None).err(),
+        FrseBlock::from_bytes(&radix64([0x40, 0x10]), &ReadOptions::default()).err(),
         bad_r64
     );
     // Out-of-alphabet digit 10 (>= 3 distinct leading digits).
     assert_eq!(
-        FrseBlock::from_bytes(&radix64([0x4A, 0x00]), None).err(),
+        FrseBlock::from_bytes(&radix64([0x4A, 0x00]), &ReadOptions::default()).err(),
         bad_r64
     );
 
@@ -644,17 +635,17 @@ fn rejects_non_canonical_encodings() {
         w.push(b'!');
         w
     };
-    let Ok(pd_blk) = FrseBlock::from_bytes(&prefix_dict(0, 1), None) else {
+    let Ok(pd_blk) = FrseBlock::from_bytes(&prefix_dict(0, 1), &ReadOptions::default()) else {
         panic!("canonical PrefixDict control wire must parse");
     };
     pd_blk.decode_row(0, &mut row);
     assert_eq!(row, b"hi!");
     assert_eq!(
-        FrseBlock::from_bytes(&prefix_dict(1, 1), None).err(),
+        FrseBlock::from_bytes(&prefix_dict(1, 1), &ReadOptions::default()).err(),
         corrupt("PrefixDict anchor 0 must be the empty prefix")
     );
     assert_eq!(
-        FrseBlock::from_bytes(&prefix_dict(0, 2), None).err(),
+        FrseBlock::from_bytes(&prefix_dict(0, 2), &ReadOptions::default()).err(),
         corrupt("PrefixDict row anchor ID out of bounds")
     );
 }
@@ -664,10 +655,17 @@ fn truncation_at_every_offset_never_panics() {
     let wires = sample_wires(128);
     assert!(wires.iter().any(|(_, _, seed)| seed.is_some()));
     for (name, wire, seed) in wires {
-        assert!(FrseBlock::from_bytes(&wire, seed.as_ref()).is_ok());
+        assert!(
+            FrseBlock::from_bytes(&wire, &ReadOptions::new().with_optional_seed(seed.as_ref()))
+                .is_ok()
+        );
         for cut in 0..wire.len() {
             assert!(
-                FrseBlock::from_bytes(&wire[..cut], seed.as_ref()).is_err(),
+                FrseBlock::from_bytes(
+                    &wire[..cut],
+                    &ReadOptions::new().with_optional_seed(seed.as_ref())
+                )
+                .is_err(),
                 "truncated wire at {cut}/{} for {name} must fail",
                 wire.len()
             );
@@ -697,7 +695,10 @@ fn mutated_wire_bytes_never_panic_on_decode_or_query() {
             let delta = ((next_u64() & 0xFE) as u8) | 1;
             mutated[pos] ^= delta;
 
-            if let Ok(blk) = FrseBlock::from_bytes(&mutated, seed.as_ref()) {
+            if let Ok(blk) = FrseBlock::from_bytes(
+                &mutated,
+                &ReadOptions::new().with_optional_seed(seed.as_ref()),
+            ) {
                 assert_eq!(blk.compressed_bytes(), blk.to_bytes().len());
                 exercise_block_panic_free(&blk);
             }
@@ -739,7 +740,7 @@ fn rejects_non_canonical_continuous_u12_stream() {
 
     let good_payload = [0x00u8, 0x10, 0x00, 0x00, 0x00];
     let ok_wire = make_u12_wire([2, 4], [1, 2], &good_payload);
-    let Ok(blk) = FrseBlock::from_bytes(&ok_wire, None) else {
+    let Ok(blk) = FrseBlock::from_bytes(&ok_wire, &ReadOptions::default()) else {
         panic!("canonical continuous U12 control wire must parse");
     };
     assert_eq!(blk.compressed_bytes(), ok_wire.len());
@@ -757,34 +758,54 @@ fn rejects_non_canonical_continuous_u12_stream() {
     // 1. Non-zero trailing padding nibble after odd total_tokens (= 3).
     let bad_pad = [0x00u8, 0x10, 0x00, 0x00, 0x10];
     assert_eq!(
-        FrseBlock::from_bytes(&make_u12_wire([2, 4], [1, 2], &bad_pad), None).err(),
+        FrseBlock::from_bytes(
+            &make_u12_wire([2, 4], [1, 2], &bad_pad),
+            &ReadOptions::default()
+        )
+        .err(),
         corrupt("non-zero padding nibble after trailing U12 symbol code")
     );
 
     // 2. Payload byte length mismatch (6 bytes instead of ceil(3*3/2) = 5).
     let bad_len = [0x00u8, 0x10, 0x00, 0x00, 0x00, 0x00];
     assert_eq!(
-        FrseBlock::from_bytes(&make_u12_wire([2, 4], [1, 2], &bad_len), None).err(),
+        FrseBlock::from_bytes(
+            &make_u12_wire([2, 4], [1, 2], &bad_len),
+            &ReadOptions::default()
+        )
+        .err(),
         corrupt("residual payload length does not match sum of row payload lengths")
     );
 
     // 3. Out-of-bounds U12 symbol code at odd token index 1 (code = 2 >= n_syms = 2).
     let oob_odd_tok = [0x00u8, 0x20, 0x00, 0x00, 0x00];
     assert_eq!(
-        FrseBlock::from_bytes(&make_u12_wire([2, 4], [1, 2], &oob_odd_tok), None).err(),
+        FrseBlock::from_bytes(
+            &make_u12_wire([2, 4], [1, 2], &oob_odd_tok),
+            &ReadOptions::default()
+        )
+        .err(),
         corrupt("U12 symbol code out of dictionary bounds")
     );
 
     // 4. Out-of-bounds trailing U12 symbol code at token index 2 (code = 5 >= n_syms = 2).
     let oob_tail_tok = [0x00u8, 0x10, 0x00, 0x05, 0x00];
     assert_eq!(
-        FrseBlock::from_bytes(&make_u12_wire([2, 4], [1, 2], &oob_tail_tok), None).err(),
+        FrseBlock::from_bytes(
+            &make_u12_wire([2, 4], [1, 2], &oob_tail_tok),
+            &ReadOptions::default()
+        )
+        .err(),
         corrupt("trailing U12 symbol code out of dictionary bounds")
     );
 
     // 5. Row decoded length mismatch (row 1 claims 3 bytes but 2 tokens decode to 4 bytes).
     assert_eq!(
-        FrseBlock::from_bytes(&make_u12_wire([2, 3], [1, 2], &good_payload), None).err(),
+        FrseBlock::from_bytes(
+            &make_u12_wire([2, 3], [1, 2], &good_payload),
+            &ReadOptions::default()
+        )
+        .err(),
         corrupt("symbol payload decoded length does not match row length")
     );
 }
@@ -807,12 +828,12 @@ fn rejects_reserved_ext_flags_and_non_canonical_mini_block_alphabet_skeleton() {
         let mut bad = valid_wire.clone();
         bad[6] |= 1u8 << bit;
         assert_eq!(
-            FrseBlock::from_bytes(&bad, None).err(),
+            FrseBlock::from_bytes(&bad, &ReadOptions::default()).err(),
             Some(CodecError::InvalidHeader),
             "FrseBlock must reject reserved ext_flags bit {bit}"
         );
         assert_eq!(
-            FrseBlockRef::from_bytes_trusted(&bad, None).err(),
+            FrseBlockRef::from_bytes_trusted(&bad, &ReadOptions::default()).err(),
             Some(CodecError::InvalidHeader),
             "FrseBlockRef must reject reserved ext_flags bit {bit}"
         );
@@ -841,7 +862,7 @@ fn rejects_reserved_ext_flags_and_non_canonical_mini_block_alphabet_skeleton() {
     mb_wire.extend_from_slice(&1u32.to_le_bytes()); // packed_len = 1
     mb_wire.push(0b1000_0010); // rows [0, 1], illegal high pad bit 7 set!
     assert_eq!(
-        FrseBlock::from_bytes(&mb_wire, None).err(),
+        FrseBlock::from_bytes(&mb_wire, &ReadOptions::default()).err(),
         corrupt("mini-block packed group has non-zero padding bits")
     );
 
@@ -867,7 +888,7 @@ fn rejects_reserved_ext_flags_and_non_canonical_mini_block_alphabet_skeleton() {
     bad_a16.extend_from_slice(&1u32.to_le_bytes());
     bad_a16.push(0x00);
     assert_eq!(
-        FrseBlock::from_bytes(&bad_a16, None).err(),
+        FrseBlock::from_bytes(&bad_a16, &ReadOptions::default()).err(),
         corrupt("alphabet has non-zero entries after first duplicate")
     );
 
@@ -893,7 +914,7 @@ fn rejects_reserved_ext_flags_and_non_canonical_mini_block_alphabet_skeleton() {
     bad_a64.extend_from_slice(&1u32.to_le_bytes());
     bad_a64.push(0x00);
     assert_eq!(
-        FrseBlock::from_bytes(&bad_a64, None).err(),
+        FrseBlock::from_bytes(&bad_a64, &ReadOptions::default()).err(),
         corrupt("alphabet has non-zero entries after first duplicate")
     );
 
@@ -917,11 +938,11 @@ fn rejects_reserved_ext_flags_and_non_canonical_mini_block_alphabet_skeleton() {
     zero_var_skel.extend_from_slice(&[1, 4]);
     zero_var_skel.extend_from_slice(&0u32.to_le_bytes());
     assert_eq!(
-        FrseBlock::from_bytes(&zero_var_skel, None).err(),
+        FrseBlock::from_bytes(&zero_var_skel, &ReadOptions::default()).err(),
         corrupt("skeleton template has zero variable positions")
     );
     assert_eq!(
-        FrseBlockRef::from_bytes_trusted(&zero_var_skel, None).err(),
+        FrseBlockRef::from_bytes_trusted(&zero_var_skel, &ReadOptions::default()).err(),
         corrupt("skeleton template has zero variable positions")
     );
 }
@@ -1004,7 +1025,7 @@ fn row_eq_handles_non_canonical_sym_tokenizations() {
         wire.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         wire.extend_from_slice(&payload);
 
-        let Ok(blk) = FrseBlock::from_bytes(&wire, None) else {
+        let Ok(blk) = FrseBlock::from_bytes(&wire, &ReadOptions::default()) else {
             panic!("{label}: valid non-greedy Sym wire must deserialize");
         };
         let mut row_buf = Vec::new();
@@ -1054,7 +1075,7 @@ fn row_eq_handles_non_canonical_sym_tokenizations() {
     pref_wire.extend_from_slice(&6u32.to_le_bytes());
     pref_wire.extend_from_slice(&[3, 2, 0, 4, 3, 5]);
 
-    let Ok(blk) = FrseBlock::from_bytes(&pref_wire, None) else {
+    let Ok(blk) = FrseBlock::from_bytes(&pref_wire, &ReadOptions::default()) else {
         panic!("PrefixDict+U8: valid non-greedy Sym wire must deserialize");
     };
     assert!(blk.row_eq(0, 1));

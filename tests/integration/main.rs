@@ -19,9 +19,18 @@ mod parquet_codecs;
 mod baselines_roundtrip;
 mod codec_invariants;
 mod columnar_io;
+mod memory_bounds;
 mod nullability;
 mod property_differential;
 mod query_surface;
 mod roundtrip;
 mod wire_golden;
 mod wire_safety;
+
+/// Build a [`frse::CodecConfig`] from values the test knows are in range.
+fn test_config(max_symbols: usize, train_rounds: u8) -> frse::CodecConfig {
+    frse::CodecConfig::default()
+        .with_max_symbols(max_symbols)
+        .and_then(|config| config.with_train_rounds(train_rounds))
+        .unwrap()
+}

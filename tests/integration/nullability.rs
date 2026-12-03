@@ -1,4 +1,4 @@
-use frse::{AnchorMode, CodecConfig, CodecError, FrseBlock, FrseCodec, ResidualMode};
+use frse::{AnchorMode, CodecConfig, CodecError, FrseBlock, FrseCodec, ReadOptions, ResidualMode};
 use std::cmp::Ordering;
 
 fn build_validity(mask: &[bool]) -> Vec<u8> {
@@ -38,7 +38,8 @@ fn verify_nullable_block_full(blk: &FrseBlock, expected: &[Option<&[u8]>], label
     // Wire roundtrip & exact accounting.
     let wire = blk.to_bytes();
     assert_eq!(blk.compressed_bytes(), wire.len(), "{label}: wire len");
-    let rt = FrseBlock::from_bytes(&wire, None).expect("nullable wire roundtrip must succeed");
+    let rt = FrseBlock::from_bytes(&wire, &ReadOptions::default())
+        .expect("nullable wire roundtrip must succeed");
     assert_eq!(rt.null_count(), want_nulls, "{label}: rt null_count");
     assert_eq!(rt.to_bytes(), wire, "{label}: rt canonical wire");
 
@@ -599,7 +600,7 @@ fn rejects_malformed_validity_bitmaps_on_encode_and_wire() {
     let mut dirty_tail = wire.clone();
     dirty_tail[12] |= 0x02;
     assert!(matches!(
-        FrseBlock::from_bytes(&dirty_tail, None),
+        FrseBlock::from_bytes(&dirty_tail, &ReadOptions::default()),
         Err(CodecError::CorruptBlock { .. })
     ));
 
@@ -607,7 +608,7 @@ fn rejects_malformed_validity_bitmaps_on_encode_and_wire() {
     let mut all_ones = wire;
     all_ones[11] |= 0x01;
     assert!(matches!(
-        FrseBlock::from_bytes(&all_ones, None),
+        FrseBlock::from_bytes(&all_ones, &ReadOptions::default()),
         Err(CodecError::CorruptBlock { .. })
     ));
 
@@ -615,7 +616,7 @@ fn rejects_malformed_validity_bitmaps_on_encode_and_wire() {
     let mut empty_with_nulls = codec.encode(&[]).unwrap().to_bytes();
     empty_with_nulls[6] |= 0x01;
     assert!(matches!(
-        FrseBlock::from_bytes(&empty_with_nulls, None),
+        FrseBlock::from_bytes(&empty_with_nulls, &ReadOptions::default()),
         Err(CodecError::CorruptBlock { .. })
     ));
 }

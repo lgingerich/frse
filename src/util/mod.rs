@@ -13,3 +13,15 @@ pub(crate) mod bytes;
 pub(crate) mod crc32c;
 pub(crate) mod input;
 pub(crate) mod wire;
+
+use crate::config::VEC_SHRINK_SLACK_BYTES;
+
+/// Reclaim excess heap capacity from a finished `Vec` when slack exceeds `max(len/8, 256B)`.
+#[inline]
+pub(crate) fn shrink_if_oversized<T>(v: &mut Vec<T>) {
+    let elem = std::mem::size_of::<T>().max(1);
+    let slack = (v.len() >> 3).max(VEC_SHRINK_SLACK_BYTES / elem);
+    if v.capacity() > v.len().saturating_add(slack) {
+        v.shrink_to_fit();
+    }
+}

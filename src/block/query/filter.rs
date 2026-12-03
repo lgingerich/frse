@@ -1,6 +1,7 @@
 //! Vectorized compressed-domain bitmap filters with active selection-mask pushdown (`in_mask`)
 //! and SQL three-valued `NULL` semantics across all SQL operators and pluggable collations.
 
+use std::cell::Cell;
 use std::cmp::Ordering;
 use std::collections::HashSet;
 
@@ -10,6 +11,7 @@ use super::super::{
     AnchorTable, BlockData, Collation, CompareOp, FrseBlock, PrefixFrame, PrefixIndex,
     ResidualData, raw_row_span, row_len, skel_row_span,
 };
+use super::{STACK_ROW_CAP, STACK_ROW_MAX};
 use crate::codecs::mini_block::{GroupKind, MiniBlockIds};
 use crate::codecs::radix::{
     Alpha16, Alpha64, NibbleNeedleSimd, NibbleSimdRegs, Radix64SimdRegs, RadixExceptions,
@@ -22,6 +24,7 @@ use crate::codecs::sym::{
     sym_early_exit_eq_ignore_ascii_case, sym_early_exit_starts_with,
     sym_early_exit_starts_with_ignore_ascii_case,
 };
+use crate::config::DECODE_BUFFER_PADDING;
 use crate::util::bitmap::{
     active_word, clear_bit, fill_active_bits, init_bitmap, invert_within_active, is_row_active,
     set_bit, validity_word, word_tail_mask,
@@ -30,6 +33,34 @@ use crate::util::bytes::{
     ascii_contains_ignore_case, ascii_ends_with_ignore_case, ascii_eq_ignore_case,
     ascii_starts_with_ignore_case, find_substring_pos, lcp_len, slice_contains,
 };
+
+/// Maximum needle count for linear `IN` membership probing before building a `HashSet`.
+const LINEAR_IN_MAX: usize = 8;
+
+/// Zero-allocation linear probe for tiny `IN` lists, switching to `HashSet` above `LINEAR_IN_MAX`.
+enum NeedleLookup<'a> {
+    Linear(&'a [&'a [u8]]),
+    Hash(HashSet<&'a [u8]>),
+}
+
+impl<'a> NeedleLookup<'a> {
+    #[inline]
+    fn new(needles: &'a [&'a [u8]]) -> Self {
+        if needles.len() <= LINEAR_IN_MAX {
+            Self::Linear(needles)
+        } else {
+            Self::Hash(needles.iter().copied().collect())
+        }
+    }
+
+    #[inline]
+    fn contains(&self, s: &[u8]) -> bool {
+        match self {
+            Self::Linear(slice) => slice.contains(&s),
+            Self::Hash(set) => set.contains(s),
+        }
+    }
+}
 
 /// Iterate every active (`in_mask == 1 && validity == 1`) row index with 64-row word skipping.
 #[inline(always)]
@@ -204,8 +235,9 @@ impl FrseBlock {
             return;
         }
         let nlen = needle.len();
+        let mut row_buf = Vec::new();
         for_each_active_row(in_mask, validity, self.num_rows, |r| {
-            if row_len(row_out_offsets, r) == nlen && self.eq_valid(r, needle) {
+            if row_len(row_out_offsets, r) == nlen && self.eq_valid_buf(r, needle, &mut row_buf) {
                 set_bit(out_bitmap, r);
             }
         });
@@ -238,6 +270,7 @@ impl FrseBlock {
                 Verdict::Undecided
             };
         }
+        let mut row_buf = Vec::new();
         for_each_active_row(in_mask, validity, self.num_rows, |r| {
             match anc_verdict[usize::from(row_anchors[r])] {
                 Verdict::Reject => {}
@@ -247,7 +280,9 @@ impl FrseBlock {
                     }
                 }
                 Verdict::Undecided => {
-                    if row_len(row_out_offsets, r) == nlen && self.eq_valid(r, needle) {
+                    if row_len(row_out_offsets, r) == nlen
+                        && self.eq_valid_buf(r, needle, &mut row_buf)
+                    {
                         set_bit(out_bitmap, r);
                     }
                 }
@@ -404,7 +439,7 @@ impl FrseBlock {
             return;
         }
         let validity = self.validity.as_deref();
-        let set: HashSet<&[u8]> = needles.iter().copied().collect();
+        let lookup = NeedleLookup::new(needles);
         if let BlockData::WholeDict { anchors, ids, .. } = &self.data {
             broadcast_whole_dict_hits(
                 anchors,
@@ -413,7 +448,7 @@ impl FrseBlock {
                 in_mask,
                 validity,
                 out_bitmap,
-                |s| set.contains(s),
+                |s| lookup.contains(s),
             );
             return;
         }
@@ -428,8 +463,11 @@ impl FrseBlock {
 
         let mut min_len = usize::MAX;
         let mut max_len = 0usize;
-        let has_empty = set.contains(&b""[..]);
-        for &n in &set {
+        let mut has_empty = false;
+        for &n in needles {
+            if n.is_empty() {
+                has_empty = true;
+            }
             min_len = min_len.min(n.len());
             max_len = max_len.max(n.len());
         }
@@ -441,32 +479,18 @@ impl FrseBlock {
                 payload,
             } = residuals
         {
-            let verdicts = dict.build_in_verdicts(needles);
-            let mut row_buf = vec![0u8; max_len.saturating_add(64)];
-            scan_sym_verdicts(
+            Self::filter_in_direct_sym(
                 dict,
-                &verdicts,
                 offsets,
                 payload,
+                row_out_offsets,
+                needles,
+                &lookup,
+                (min_len, max_len, has_empty),
                 self.num_rows,
                 in_mask,
                 validity,
-                false,
                 out_bitmap,
-                |r| {
-                    let rlen = row_len(row_out_offsets, r);
-                    if rlen == 0 {
-                        Some(has_empty)
-                    } else if rlen < min_len || rlen > max_len {
-                        Some(false)
-                    } else {
-                        None
-                    }
-                },
-                |ts, te| {
-                    let len = dict.decode_ra_tokens(payload, ts, te, &mut row_buf);
-                    set.contains(&row_buf[..len])
-                },
             );
             return;
         }
@@ -479,7 +503,7 @@ impl FrseBlock {
                 let rlen = row_len(row_out_offsets, r);
                 if rlen >= min_len && rlen <= max_len {
                     let (ps, pe) = raw_row_span(offs_ref, row_out_offsets, r);
-                    if set.contains(&payload[ps..pe]) {
+                    if lookup.contains(&payload[ps..pe]) {
                         set_bit(out_bitmap, r);
                     }
                 }
@@ -487,7 +511,7 @@ impl FrseBlock {
             return;
         }
 
-        let mut row_buf = vec![0u8; max_len.saturating_add(64)];
+        let mut row_buf = Vec::new();
         for_each_active_row(in_mask, validity, self.num_rows, |r| {
             let rlen = row_len(row_out_offsets, r);
             if rlen < min_len || rlen > max_len {
@@ -499,11 +523,68 @@ impl FrseBlock {
                 }
                 return;
             }
-            let len = self.decode_valid_row_into_slice(r, &mut row_buf);
-            if set.contains(&row_buf[..len]) {
+            if self.with_decoded_valid_row_buf(r, &mut row_buf, |decoded| lookup.contains(decoded))
+            {
                 set_bit(out_bitmap, r);
             }
         });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn filter_in_direct_sym(
+        dict: &crate::codecs::sym::SymDict,
+        offsets: &[u32],
+        payload: &[u8],
+        row_out_offsets: &[u32],
+        needles: &[&[u8]],
+        lookup: &NeedleLookup<'_>,
+        bounds: (usize, usize, bool),
+        num_rows: usize,
+        in_mask: Option<&[u64]>,
+        validity: Option<&[u8]>,
+        out_bitmap: &mut [u64],
+    ) {
+        let (min_len, max_len, has_empty) = bounds;
+        let verdicts = dict.build_in_verdicts(needles);
+        let cur_rlen = Cell::new(0usize);
+        let mut heap_buf = Vec::new();
+        scan_sym_verdicts(
+            dict,
+            &verdicts,
+            offsets,
+            payload,
+            num_rows,
+            in_mask,
+            validity,
+            false,
+            out_bitmap,
+            |r| {
+                let rlen = row_len(row_out_offsets, r);
+                if rlen == 0 {
+                    Some(has_empty)
+                } else if rlen < min_len || rlen > max_len {
+                    Some(false)
+                } else {
+                    cur_rlen.set(rlen);
+                    None
+                }
+            },
+            |ts, te| {
+                let rlen = cur_rlen.get();
+                if rlen <= STACK_ROW_MAX {
+                    let mut stack = [0u8; STACK_ROW_CAP];
+                    let len = dict.decode_ra_tokens(payload, ts, te, &mut stack);
+                    lookup.contains(&stack[..len])
+                } else {
+                    let needed = rlen.saturating_add(DECODE_BUFFER_PADDING);
+                    if heap_buf.len() < needed {
+                        heap_buf.resize(needed, 0);
+                    }
+                    let len = dict.decode_ra_tokens(payload, ts, te, &mut heap_buf);
+                    lookup.contains(&heap_buf[..len])
+                }
+            },
+        );
     }
 
     // ============================================================================================
@@ -576,6 +657,7 @@ impl FrseBlock {
         validity: Option<&[u8]>,
         out_bitmap: &mut [u64],
     ) {
+        let mut row_buf = Vec::new();
         match &p.index {
             PrefixIndex::Stride8 { prefix_lens } => {
                 for g in 0..p.anchors.count() {
@@ -592,7 +674,7 @@ impl FrseBlock {
                             set_bit(out_bitmap, r);
                         } else if anc_lcp < plen && anc_lcp < prefix_needle.len() {
                             continue;
-                        } else if self.starts_with_valid(r, prefix_needle) {
+                        } else if self.starts_with_valid_buf(r, prefix_needle, &mut row_buf) {
                             set_bit(out_bitmap, r);
                         }
                     }
@@ -621,7 +703,7 @@ impl FrseBlock {
                         Verdict::Accept => set_bit(out_bitmap, r),
                         Verdict::Undecided => {
                             if row_len(row_out_offsets, r) >= plen
-                                && self.starts_with_valid(r, prefix_needle)
+                                && self.starts_with_valid_buf(r, prefix_needle, &mut row_buf)
                             {
                                 set_bit(out_bitmap, r);
                             }
@@ -712,31 +794,17 @@ impl FrseBlock {
                 payload,
                 exceptions,
             } => {
-                if alpha.covers(prefix_needle) {
-                    let d0 = alpha.inv[usize::from(prefix_needle[0])];
-                    let full_bytes = (plen / 4) * 3;
-                    let mut r64_pref = Vec::with_capacity(((plen as u64) * 6).div_ceil(8) as usize);
-                    alpha.encode(prefix_needle, &mut r64_pref);
-                    for_each_active_row(in_mask, validity, self.num_rows, |r| {
-                        let (ps, pe) = (offsets[r] as usize, offsets[r + 1] as usize);
-                        if row_len(row_out_offsets, r) < plen || ps == pe {
-                            return;
-                        }
-                        let comp = &payload[ps..pe];
-                        if (comp[0] & 0x3F) != d0 || comp[..full_bytes] != r64_pref[..full_bytes] {
-                            return;
-                        }
-                        if plen.is_multiple_of(4) || self.starts_with_valid(r, prefix_needle) {
-                            set_bit(out_bitmap, r);
-                        }
-                    });
-                }
-                patch_filter_exceptions(
+                Self::filter_starts_with_direct_radix64(
+                    alpha,
+                    offsets,
+                    payload,
                     exceptions.as_deref(),
+                    row_out_offsets,
+                    prefix_needle,
+                    self.num_rows,
                     in_mask,
                     validity,
                     out_bitmap,
-                    |raw| raw.starts_with(prefix_needle),
                 );
             }
             ResidualData::SkeletonNibble16 {
@@ -761,6 +829,45 @@ impl FrseBlock {
                 );
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn filter_starts_with_direct_radix64(
+        alpha: &Alpha64,
+        offsets: &[u32],
+        payload: &[u8],
+        exceptions: Option<&RadixExceptions>,
+        row_out_offsets: &[u32],
+        prefix_needle: &[u8],
+        num_rows: usize,
+        in_mask: Option<&[u64]>,
+        validity: Option<&[u8]>,
+        out_bitmap: &mut [u64],
+    ) {
+        let plen = prefix_needle.len();
+        if alpha.covers(prefix_needle) {
+            let d0 = alpha.inv[usize::from(prefix_needle[0])];
+            let full_bytes = (plen / 4) * 3;
+            let tail_start = plen & !3;
+            let mut r64_pref = Vec::with_capacity(((plen as u64) * 6).div_ceil(8) as usize);
+            alpha.encode(prefix_needle, &mut r64_pref);
+            for_each_active_row(in_mask, validity, num_rows, |r| {
+                let (ps, pe) = (offsets[r] as usize, offsets[r + 1] as usize);
+                if row_len(row_out_offsets, r) < plen || ps == pe {
+                    return;
+                }
+                let comp = &payload[ps..pe];
+                if (comp[0] & 0x3F) != d0 || comp[..full_bytes] != r64_pref[..full_bytes] {
+                    return;
+                }
+                if (tail_start..plen).all(|i| alpha.byte_at(comp, i) == prefix_needle[i]) {
+                    set_bit(out_bitmap, r);
+                }
+            });
+        }
+        patch_filter_exceptions(exceptions, in_mask, validity, out_bitmap, |raw| {
+            raw.starts_with(prefix_needle)
+        });
     }
 
     /// Vectorized compressed-domain suffix filter (`row.ends_with(suffix)`) with last-token
@@ -814,8 +921,11 @@ impl FrseBlock {
             return;
         }
         let slen = suffix_needle.len();
+        let mut row_buf = Vec::new();
         for_each_active_row(in_mask, validity, self.num_rows, |r| {
-            if row_len(row_out_offsets, r) >= slen && self.ends_with_valid(r, suffix_needle) {
+            if row_len(row_out_offsets, r) >= slen
+                && self.ends_with_valid_buf(r, suffix_needle, &mut row_buf)
+            {
                 set_bit(out_bitmap, r);
             }
         });
@@ -874,9 +984,7 @@ impl FrseBlock {
             Ordering::Less => {}
         }
         // O(1) zone-map reject if bounds are already cached or wire-loaded.
-        if let Some(Some((min, max))) = self.zone_map.get() {
-            let max_s = max.as_slice();
-            let min_s = min.as_slice();
+        if let Some((min_s, max_s)) = self.cached_zone_map_bounds() {
             if max_s < lo || (!inclusive_lo && max_s == lo) {
                 return;
             }
@@ -942,7 +1050,7 @@ impl FrseBlock {
             }
             return;
         }
-        if let Some(Some((min, max))) = self.zone_map.get() {
+        if let Some((min, max)) = self.cached_zone_map_bounds() {
             match zone_map_cmp_verdict(op, bound, min, max) {
                 Verdict::Reject => return,
                 Verdict::Accept => {
@@ -998,6 +1106,7 @@ impl FrseBlock {
         validity: Option<&[u8]>,
         out_bitmap: &mut [u64],
     ) {
+        let mut row_buf = Vec::new();
         match &p.index {
             PrefixIndex::Stride8 { prefix_lens } => {
                 for g in 0..p.anchors.count() {
@@ -1017,14 +1126,14 @@ impl FrseBlock {
                             } else if row_len(row_out_offsets, r) == plen {
                                 op.matches(Ordering::Less)
                             } else {
-                                op.matches(self.cmp_bound_valid(r, bound))
+                                op.matches(self.cmp_bound_valid_buf(r, bound, &mut row_buf))
                             }
                         } else if anc_lcp == bound.len() && plen >= bound.len() {
                             op.matches(row_len(row_out_offsets, r).cmp(&bound.len()))
                         } else if row_len(row_out_offsets, r) == plen {
                             op.matches(Ordering::Less)
                         } else {
-                            op.matches(self.cmp_bound_valid(r, bound))
+                            op.matches(self.cmp_bound_valid_buf(r, bound, &mut row_buf))
                         };
                         if matched {
                             set_bit(out_bitmap, r);
@@ -1064,7 +1173,7 @@ impl FrseBlock {
                             }
                         }
                         _ => {
-                            if op.matches(self.cmp_bound_valid(r, bound)) {
+                            if op.matches(self.cmp_bound_valid_buf(r, bound, &mut row_buf)) {
                                 set_bit(out_bitmap, r);
                             }
                         }
@@ -1210,6 +1319,7 @@ impl FrseBlock {
         let b0 = bound[0];
         let less_matches = op.matches(Ordering::Less);
         let greater_matches = op.matches(Ordering::Greater);
+        let mut row_buf = Vec::new();
         for_each_active_row(in_mask, validity, self.num_rows, |r| {
             if row_len(row_out_offsets, r) == 0 {
                 if less_matches {
@@ -1224,7 +1334,7 @@ impl FrseBlock {
             let matched = match first_byte(payload[ps]).cmp(&b0) {
                 Ordering::Less => less_matches,
                 Ordering::Greater => greater_matches,
-                Ordering::Equal => op.matches(self.cmp_bound_valid(r, bound)),
+                Ordering::Equal => op.matches(self.cmp_bound_valid_buf(r, bound, &mut row_buf)),
             };
             if matched {
                 set_bit(out_bitmap, r);
@@ -1338,7 +1448,7 @@ impl FrseBlock {
             anc_pat_end.push(pe);
         }
 
-        let mut row_buf = vec![0u8; 512];
+        let mut row_buf = Vec::new();
         for_each_active_row(in_mask, validity, self.num_rows, |r| {
             let rlen = row_len(row_out_offsets, r);
             if rlen < nlen {
@@ -1385,12 +1495,9 @@ impl FrseBlock {
                     return;
                 }
             }
-            let needed = rlen.saturating_add(64);
-            if row_buf.len() < needed {
-                row_buf.resize(needed, 0);
-            }
-            let len = self.decode_valid_row_into_slice(r, &mut row_buf);
-            if slice_contains(&row_buf[..len], needle) {
+            if self.with_decoded_valid_row_buf(r, &mut row_buf, |decoded| {
+                slice_contains(decoded, needle)
+            }) {
                 set_bit(out_bitmap, r);
             }
         });
@@ -1479,7 +1586,7 @@ impl FrseBlock {
             });
             return;
         }
-        let mut row_buf = vec![0u8; nlen.saturating_add(64)];
+        let mut row_buf = Vec::new();
         for_each_active_row(in_mask, validity, self.num_rows, |r| {
             if row_len(row_out_offsets, r) != nlen {
                 return;
@@ -1488,8 +1595,9 @@ impl FrseBlock {
                 set_bit(out_bitmap, r);
                 return;
             }
-            let len = self.decode_valid_row_into_slice(r, &mut row_buf);
-            if ascii_eq_ignore_case(&row_buf[..len], needle) {
+            if self.with_decoded_valid_row_buf(r, &mut row_buf, |decoded| {
+                ascii_eq_ignore_case(decoded, needle)
+            }) {
                 set_bit(out_bitmap, r);
             }
         });
@@ -1768,7 +1876,7 @@ impl FrseBlock {
             BlockData::Framed {
                 row_out_offsets, ..
             } => {
-                let mut row_buf = vec![0u8; 512];
+                let mut row_buf = Vec::new();
                 for_each_active_row(in_mask, validity, self.num_rows, |r| {
                     let rlen = row_len(row_out_offsets, r);
                     if rlen == 0 {
@@ -1777,12 +1885,7 @@ impl FrseBlock {
                         }
                         return;
                     }
-                    let needed = rlen.saturating_add(64);
-                    if row_buf.len() < needed {
-                        row_buf.resize(needed, 0);
-                    }
-                    let len = self.decode_valid_row_into_slice(r, &mut row_buf);
-                    if pred(&row_buf[..len]) {
+                    if self.with_decoded_valid_row_buf(r, &mut row_buf, |decoded| pred(decoded)) {
                         set_bit(out_bitmap, r);
                     }
                 });
@@ -2483,7 +2586,8 @@ fn filter_contains_direct_radix64(
 ) {
     let nlen = needle.len();
     if alpha.covers(needle) {
-        let mut row_buf = vec![0u8; 512];
+        let mut heap_buf = Vec::new();
+        let mut stack_buf = [0u8; STACK_ROW_CAP];
         dispatch!(Level::new(), simd => {
             let regs = Radix64SimdRegs::load(simd, alpha);
             for_each_active_row(in_mask, validity, num_rows, |r| {
@@ -2492,10 +2596,15 @@ fn filter_contains_direct_radix64(
                 if rlen < nlen || ps == pe {
                     return;
                 }
-                let needed = rlen.saturating_add(64);
-                if row_buf.len() < needed {
-                    row_buf.resize(needed, 0);
-                }
+                let dst: &mut [u8] = if rlen <= STACK_ROW_MAX {
+                    &mut stack_buf
+                } else {
+                    let needed = rlen.saturating_add(DECODE_BUFFER_PADDING);
+                    if heap_buf.len() < needed {
+                        heap_buf.resize(needed, 0);
+                    }
+                    &mut heap_buf
+                };
                 decode_radix64_simd(
                     simd,
                     &payload[ps..],
@@ -2503,9 +2612,9 @@ fn filter_contains_direct_radix64(
                     rlen,
                     regs,
                     alpha,
-                    &mut row_buf,
+                    dst,
                 );
-                if slice_contains(&row_buf[..rlen], needle) {
+                if slice_contains(&dst[..rlen], needle) {
                     set_bit(out_bitmap, r);
                 }
             });

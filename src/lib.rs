@@ -4,10 +4,12 @@
 //! compressed-domain query execution.
 //!
 //! Public API: [`FrseCodec`], [`FrseBlock`], [`FrseBlockRef`], [`SeedDictionary`],
-//! [`CodecConfig`], [`CodecScratch`], [`release_thread_scratch`], [`CodecError`],
-//! [`MAX_BLOCK_ROWS`], [`MAX_BLOCK_UNCOMPRESSED_BYTES`], [`AnchorMode`], [`ResidualMode`],
-//! [`SymWidth`], [`ColumnOffset`], [`WholeDictExport`], [`CompareOp`], [`Collation`],
-//! [`BinaryCollation`], [`AsciiCaseInsensitiveCollation`], and [`verify_block_checksum`].
+//! [`CodecConfig`], [`ReadOptions`], [`DecodeLimits`], [`CodecScratch`],
+//! [`release_thread_scratch`], [`CodecError`],
+//! [`MAX_BLOCK_ROWS`], [`MAX_BLOCK_UNCOMPRESSED_BYTES`], [`DECODE_BUFFER_PADDING`],
+//! [`AnchorMode`], [`ResidualMode`], [`SymWidth`], [`ColumnOffset`], [`WholeDictExport`],
+//! [`CompareOp`], [`Collation`], [`BinaryCollation`], [`AsciiCaseInsensitiveCollation`], and
+//! [`verify_block_checksum`].
 //!
 //! For Apache Arrow integration (`StringArray`, `LargeStringArray`, `StringViewArray`,
 //! `DictionaryArray`, etc.), see the companion `frse-arrow` crate.
@@ -25,14 +27,14 @@
 //! # Example
 //!
 //! ```
-//! use frse::{FrseBlock, FrseCodec};
+//! use frse::{FrseBlock, FrseCodec, ReadOptions};
 //!
 //! let rows: Vec<&[u8]> = vec![b"https://example.com/a", b"https://example.com/b"];
 //! let block = FrseCodec::default().encode(&rows)?;
 //! let wire = block.to_bytes();
 //! assert_eq!(wire.len(), block.compressed_bytes());
 //!
-//! let decoded = FrseBlock::from_bytes(&wire, None)?;
+//! let decoded = FrseBlock::from_bytes(&wire, &ReadOptions::default())?;
 //! assert!(decoded.starts_with(0, b"https://example.com/"));
 //! assert!(decoded.contains(1, b"/b"));
 //! # Ok::<(), frse::CodecError>(())
@@ -49,10 +51,12 @@ mod util;
 
 pub use block::{
     AnchorMode, AsciiCaseInsensitiveCollation, BinaryCollation, CodecScratch, Collation, CompareOp,
-    FrseBlock, FrseBlockRef, FrseCodec, ResidualMode, WholeDictExport, release_thread_scratch,
-    verify_block_checksum,
+    FrseBlock, FrseBlockRef, FrseCodec, ReadOptions, ResidualMode, WholeDictExport,
+    release_thread_scratch, verify_block_checksum,
 };
 pub use codecs::sym::{SeedDictionary, SymWidth};
-pub use config::{CodecConfig, MAX_BLOCK_ROWS, MAX_BLOCK_UNCOMPRESSED_BYTES};
+pub use config::{
+    CodecConfig, DECODE_BUFFER_PADDING, DecodeLimits, MAX_BLOCK_ROWS, MAX_BLOCK_UNCOMPRESSED_BYTES,
+};
 pub use errors::CodecError;
 pub use util::input::ColumnOffset;

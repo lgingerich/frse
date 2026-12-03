@@ -7,7 +7,7 @@
 //! - [`framed`]: 4-quarter ILP decoders for `Direct`, `Stride8Prefix`, and `PrefixDict` blocks
 //!   across all residual codecs, including L1-batched two-pass `Prefix + Sym`.
 //! - [`columnar`]: Vectorized range/batch decode (`decode_range`) and hoisted-SIMD late
-//!   decode (`decode_range*`), and hoisted-SIMD late materialization (`decode_indices*`).
+//!   materialization (`decode_indices`).
 
 mod columnar;
 mod framed;
@@ -24,6 +24,7 @@ use super::{
 use crate::codecs::radix::{
     NibbleSimdRegs, Radix64SimdRegs, SkeletonSimdRegs, decode_nibble16_simd, decode_radix64_simd,
 };
+use crate::config::DECODE_BUFFER_PADDING;
 use crate::errors::CodecError;
 use crate::util::bitmap::is_valid_bit;
 
@@ -45,6 +46,57 @@ impl FrseBlock {
     // SEQUENTIAL DECODE (4-QUARTER ILP + PURE `fearless_simd` FAST PATHS)
     // ============================================================================================
 
+    /// Minimum byte length required for the `out` slice passed to [`Self::decode_all_into`]
+    /// (`0` for empty blocks, otherwise `self.total_raw_bytes() + DECODE_BUFFER_PADDING`).
+    ///
+    /// Callers enforcing a memory budget can inspect this size before allocating or reuse a
+    /// fixed-capacity arena across pages.
+    #[inline]
+    #[must_use]
+    pub const fn decoded_buffer_len(&self) -> usize {
+        if self.num_rows == 0 {
+            0
+        } else {
+            self.total_raw_bytes.saturating_add(DECODE_BUFFER_PADDING)
+        }
+    }
+
+    /// Decode the entire block sequentially into caller-sized buffers without growing or
+    /// allocating output memory.
+    ///
+    /// Requires `out.len() >= self.decoded_buffer_len()` and
+    /// `row_offsets.len() >= self.num_rows() + 1`. Returns `Ok(self.total_raw_bytes())`; the
+    /// exact decoded bytes live in `&out[..n]` (bytes past `n` are SIMD tail scratch space).
+    ///
+    /// For nullable blocks, `NULL` rows emit zero bytes (`row_offsets[r + 1] == row_offsets[r]`).
+    /// Inspect [`Self::validity_bitmap`] or [`Self::is_valid`] to distinguish `NULL` from `""`.
+    ///
+    /// # Errors
+    /// Returns [`CodecError::BufferTooSmall`] if `out` or `row_offsets` is smaller than required,
+    /// or [`CodecError::LimitExceeded`] on length arithmetic overflow.
+    pub fn decode_all_into(
+        &self,
+        out: &mut [u8],
+        row_offsets: &mut [u32],
+    ) -> Result<usize, CodecError> {
+        self.decode_all_into_impl(out, row_offsets, None)
+    }
+
+    /// Decode the entire block sequentially into caller-sized buffers using a caller-owned
+    /// reusable [`CodecScratch`] (touching zero thread-local storage).
+    ///
+    /// # Errors
+    /// Returns [`CodecError::BufferTooSmall`] if `out` or `row_offsets` is smaller than required,
+    /// or [`CodecError::LimitExceeded`] on length arithmetic overflow.
+    pub fn decode_all_into_with_scratch(
+        &self,
+        out: &mut [u8],
+        row_offsets: &mut [u32],
+        scratch: &mut CodecScratch,
+    ) -> Result<usize, CodecError> {
+        self.decode_all_into_impl(out, row_offsets, Some(&mut scratch.prefix_decode))
+    }
+
     /// Decode the entire block sequentially into reusable `out` and `row_offsets`.
     ///
     /// For nullable blocks, `NULL` rows emit zero bytes (`row_offsets[r + 1] == row_offsets[r]`).
@@ -64,6 +116,82 @@ impl FrseBlock {
         self.decode_all_impl(out, row_offsets, Some(&mut scratch.prefix_decode));
     }
 
+    fn decode_all_into_impl(
+        &self,
+        out: &mut [u8],
+        row_offsets: &mut [u32],
+        prefix_scratch: Option<&mut PrefixDecodeScratchSlot>,
+    ) -> Result<usize, CodecError> {
+        let need_offsets = self
+            .num_rows
+            .checked_add(1)
+            .ok_or(CodecError::LimitExceeded {
+                detail: "decoded row_offsets length overflow",
+            })?;
+        if row_offsets.len() < need_offsets {
+            return Err(CodecError::BufferTooSmall {
+                required: need_offsets,
+                provided: row_offsets.len(),
+            });
+        }
+        if self.num_rows == 0 {
+            row_offsets[0] = 0;
+            return Ok(0);
+        }
+        let need_bytes = self
+            .total_raw_bytes
+            .checked_add(DECODE_BUFFER_PADDING)
+            .ok_or(CodecError::LimitExceeded {
+                detail: "decoded output buffer length overflow",
+            })?;
+        if out.len() < need_bytes {
+            return Err(CodecError::BufferTooSmall {
+                required: need_bytes,
+                provided: out.len(),
+            });
+        }
+
+        let out_slice = &mut out[..need_bytes];
+        let off_slice = &mut row_offsets[..need_offsets];
+        match &self.data {
+            BlockData::WholeDict {
+                anchors,
+                ids,
+                group_out_offsets,
+            } => {
+                off_slice[self.num_rows] = self.total_raw_bytes as u32;
+                dispatch!(Level::new(), simd => {
+                    whole_dict::decode_whole_dict_simd(
+                        simd,
+                        anchors,
+                        ids,
+                        group_out_offsets,
+                        self.num_rows,
+                        out_slice,
+                        &mut off_slice[..self.num_rows],
+                    );
+                });
+            }
+            BlockData::Framed {
+                prefix,
+                row_out_offsets,
+                residuals,
+            } => {
+                off_slice.copy_from_slice(row_out_offsets);
+                framed::decode_framed(
+                    prefix.as_ref(),
+                    row_out_offsets,
+                    residuals,
+                    self.num_rows,
+                    self.total_raw_bytes,
+                    out_slice,
+                    prefix_scratch,
+                );
+            }
+        }
+        Ok(self.total_raw_bytes)
+    }
+
     fn decode_all_impl(
         &self,
         out: &mut Vec<u8>,
@@ -76,53 +204,18 @@ impl FrseBlock {
             row_offsets.push(0);
             return;
         }
-        let Some(needed) = self.total_raw_bytes.checked_add(64) else {
+        let Some(needed) = self.total_raw_bytes.checked_add(DECODE_BUFFER_PADDING) else {
             panic!("decoded output buffer length overflow");
+        };
+        let Some(off_len) = self.num_rows.checked_add(1) else {
+            panic!("decoded row_offsets length overflow");
         };
         if out.len() < needed {
             out.resize(needed, 0);
         }
-
-        match &self.data {
-            BlockData::WholeDict {
-                anchors,
-                ids,
-                group_out_offsets,
-            } => {
-                let Some(off_len) = self.num_rows.checked_add(1) else {
-                    panic!("decoded row_offsets length overflow");
-                };
-                row_offsets.resize(off_len, 0);
-                row_offsets[self.num_rows] = self.total_raw_bytes as u32;
-                dispatch!(Level::new(), simd => {
-                    whole_dict::decode_whole_dict_simd(
-                        simd,
-                        anchors,
-                        ids,
-                        group_out_offsets,
-                        self.num_rows,
-                        out,
-                        &mut row_offsets[..self.num_rows],
-                    );
-                });
-            }
-            BlockData::Framed {
-                prefix,
-                row_out_offsets,
-                residuals,
-            } => {
-                row_offsets.clear();
-                row_offsets.extend_from_slice(row_out_offsets);
-                framed::decode_framed(
-                    prefix.as_ref(),
-                    row_out_offsets,
-                    residuals,
-                    self.num_rows,
-                    self.total_raw_bytes,
-                    out,
-                    prefix_scratch,
-                );
-            }
+        row_offsets.resize(off_len, 0);
+        if let Err(err) = self.decode_all_into_impl(out, row_offsets, prefix_scratch) {
+            panic!("internal decode_all buffer sizing invariant violated: {err}");
         }
         out.truncate(self.total_raw_bytes);
     }
@@ -294,7 +387,7 @@ impl FrseBlock {
             out.clear();
             return true;
         }
-        let Some(needed) = total_len.checked_add(64) else {
+        let Some(needed) = total_len.checked_add(DECODE_BUFFER_PADDING) else {
             panic!("decoded row buffer length overflow");
         };
         if out.len() < needed {

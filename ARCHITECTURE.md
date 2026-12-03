@@ -47,7 +47,7 @@ Inside `src/`, all internal modules are crate-private (`lib.rs` re-exports the c
 
 - **Top-level:**
   - `lib.rs`: Crate docs, module tree, and public API re-exports (`FrseCodec`, `FrseBlock`, `FrseBlockRef`, `SeedDictionary`, `CodecConfig`, `CodecError`, `CodecScratch`, `AnchorMode`, `ResidualMode`, `SymWidth`, `WholeDictExport`, `ColumnOffset`, `CompareOp`, `Collation`, `BinaryCollation`, `AsciiCaseInsensitiveCollation`, `verify_block_checksum`, and `release_thread_scratch`).
-  - `config.rs`: Leaf numerical & wire-extension knobs (`CodecConfig`). Zero internal dependencies.
+  - `config.rs`: Numerical & wire-extension knobs (`CodecConfig`, validated when set; out-of-range values are rejected, never clamped). Depends only on `errors.rs`.
   - `errors.rs`: Standalone public `CodecError` enum shared across all tiers (zero internal dependencies).
   - `crates/frse-arrow/`: Separate zero-`unsafe` workspace crate exposing idiomatic extension traits (`ArrowByteArray`, `FrseCodecArrowExt`, `FrseBlockArrowExt`) for `arrow-array` / `arrow-buffer` encode/decode (`StringArray`, `LargeStringArray`, `BinaryArray`, `LargeBinaryArray`, `StringViewArray`, `BinaryViewArray`, range/indices decode, and `WholeDict` `DictionaryArray<UInt32Type>` export, including sliced `NullBuffer` handling).
 - **Tier 0 — `util/`** (pure utilities; zero codec or block dependencies):

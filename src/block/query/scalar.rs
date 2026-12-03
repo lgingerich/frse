@@ -9,6 +9,7 @@ use crate::codecs::sym::{
     sym_early_exit_cmp, sym_early_exit_ends_with, sym_early_exit_eq, sym_early_exit_starts_with,
     sym_streams_eq,
 };
+use crate::config::{STREAM_BATCH_BYTES, STREAM_BATCH_ROWS};
 use crate::util::bitmap::{is_valid_bit, validity_word};
 use crate::util::bytes::{fnv1a_64, slice_contains};
 
@@ -56,6 +57,14 @@ impl FrseBlock {
     /// Inner equality check assuming `row_id` is known non-null.
     #[inline]
     pub(super) fn eq_valid(&self, row_id: usize, needle: &[u8]) -> bool {
+        let mut scratch = Vec::new();
+        self.eq_valid_buf(row_id, needle, &mut scratch)
+    }
+
+    /// Inner equality check reusing a caller-owned scratch buffer if a long exception row must be
+    /// decoded.
+    #[inline]
+    pub(super) fn eq_valid_buf(&self, row_id: usize, needle: &[u8], buf: &mut Vec<u8>) -> bool {
         if self.byte_len(row_id) != needle.len() {
             return false;
         }
@@ -101,10 +110,46 @@ impl FrseBlock {
                         offsets[row_id + 1] as usize,
                         rem,
                     ),
-                    ResidualData::Nibble16 { .. }
-                    | ResidualData::SkeletonNibble16 { .. }
-                    | ResidualData::Radix64 { .. } => {
-                        self.with_decoded_valid_row(row_id, |decoded| decoded == needle)
+                    ResidualData::Nibble16 {
+                        alpha,
+                        offsets,
+                        payload,
+                        exceptions,
+                    } => {
+                        let (ps, pe) = (offsets[row_id] as usize, offsets[row_id + 1] as usize);
+                        if ps == pe {
+                            exceptions
+                                .as_deref()
+                                .and_then(|e| e.get(row_id))
+                                .is_some_and(|raw| raw == rem)
+                        } else {
+                            let comp = &payload[ps..pe];
+                            rem.iter()
+                                .enumerate()
+                                .all(|(i, &b)| alpha.byte_at(comp, i) == b)
+                        }
+                    }
+                    ResidualData::Radix64 {
+                        alpha,
+                        offsets,
+                        payload,
+                        exceptions,
+                    } => {
+                        let (ps, pe) = (offsets[row_id] as usize, offsets[row_id + 1] as usize);
+                        if ps == pe {
+                            exceptions
+                                .as_deref()
+                                .and_then(|e| e.get(row_id))
+                                .is_some_and(|raw| raw == rem)
+                        } else {
+                            let comp = &payload[ps..pe];
+                            rem.iter()
+                                .enumerate()
+                                .all(|(i, &b)| alpha.byte_at(comp, i) == b)
+                        }
+                    }
+                    ResidualData::SkeletonNibble16 { .. } => {
+                        self.with_decoded_valid_row_buf(row_id, buf, |decoded| decoded == needle)
                     }
                 }
             }
@@ -243,7 +288,8 @@ impl FrseBlock {
     /// - For `WholeDict`, invokes `hasher` **once per distinct dictionary entry** and broadcasts
     ///   the resulting hashes across all `num_rows` rows.
     /// - For `Direct + Raw`, hashes each row slice in place with zero copy.
-    /// - For other framed modes, decodes in L1/L2-friendly 2048-row batches and hashes directly.
+    /// - For other framed modes, decodes in L1/L2-friendly row- and byte-bounded streaming batches
+    ///   and hashes directly.
     /// - For `NULL` rows, writes `0u64` without invoking `hasher`.
     pub fn hash_all_with<F>(&self, mut hasher: F, out: &mut Vec<u64>)
     where
@@ -301,13 +347,21 @@ impl FrseBlock {
                     out.resize(self.num_rows, empty_hash);
                 }
             }
-            BlockData::Framed { .. } => {
-                const BATCH: usize = 2048;
+            BlockData::Framed {
+                row_out_offsets, ..
+            } => {
                 let mut buf = Vec::new();
                 let mut offs = Vec::new();
                 let mut start = 0usize;
                 while start < self.num_rows {
-                    let end = (start + BATCH).min(self.num_rows);
+                    let row_limit = (start + STREAM_BATCH_ROWS).min(self.num_rows);
+                    let base_off = row_out_offsets[start];
+                    let mut end = start + 1;
+                    while end < row_limit
+                        && row_out_offsets[end + 1].saturating_sub(base_off) <= STREAM_BATCH_BYTES
+                    {
+                        end += 1;
+                    }
                     let _ = self.decode_range(start..end, &mut buf, &mut offs);
                     for i in 0..(end - start) {
                         let r = start + i;
@@ -341,6 +395,17 @@ impl FrseBlock {
 
     #[inline]
     pub(super) fn starts_with_valid(&self, row_id: usize, prefix_needle: &[u8]) -> bool {
+        let mut scratch = Vec::new();
+        self.starts_with_valid_buf(row_id, prefix_needle, &mut scratch)
+    }
+
+    #[inline]
+    pub(super) fn starts_with_valid_buf(
+        &self,
+        row_id: usize,
+        prefix_needle: &[u8],
+        buf: &mut Vec<u8>,
+    ) -> bool {
         if prefix_needle.is_empty() {
             return true;
         }
@@ -382,12 +447,49 @@ impl FrseBlock {
                         offsets[row_id + 1] as usize,
                         rem,
                     ),
-                    ResidualData::Nibble16 { .. }
-                    | ResidualData::SkeletonNibble16 { .. }
-                    | ResidualData::Radix64 { .. } => self
-                        .with_decoded_valid_row(row_id, |decoded| {
+                    ResidualData::Nibble16 {
+                        alpha,
+                        offsets,
+                        payload,
+                        exceptions,
+                    } => {
+                        let (ps, pe) = (offsets[row_id] as usize, offsets[row_id + 1] as usize);
+                        if ps == pe {
+                            exceptions
+                                .as_deref()
+                                .and_then(|e| e.get(row_id))
+                                .is_some_and(|raw| raw.starts_with(rem))
+                        } else {
+                            let comp = &payload[ps..pe];
+                            rem.iter()
+                                .enumerate()
+                                .all(|(i, &b)| alpha.byte_at(comp, i) == b)
+                        }
+                    }
+                    ResidualData::Radix64 {
+                        alpha,
+                        offsets,
+                        payload,
+                        exceptions,
+                    } => {
+                        let (ps, pe) = (offsets[row_id] as usize, offsets[row_id + 1] as usize);
+                        if ps == pe {
+                            exceptions
+                                .as_deref()
+                                .and_then(|e| e.get(row_id))
+                                .is_some_and(|raw| raw.starts_with(rem))
+                        } else {
+                            let comp = &payload[ps..pe];
+                            rem.iter()
+                                .enumerate()
+                                .all(|(i, &b)| alpha.byte_at(comp, i) == b)
+                        }
+                    }
+                    ResidualData::SkeletonNibble16 { .. } => {
+                        self.with_decoded_valid_row_buf(row_id, buf, |decoded| {
                             decoded.starts_with(prefix_needle)
-                        }),
+                        })
+                    }
                 }
             }
         }
@@ -409,6 +511,17 @@ impl FrseBlock {
 
     #[inline]
     pub(super) fn ends_with_valid(&self, row_id: usize, suffix_needle: &[u8]) -> bool {
+        let mut scratch = Vec::new();
+        self.ends_with_valid_buf(row_id, suffix_needle, &mut scratch)
+    }
+
+    #[inline]
+    pub(super) fn ends_with_valid_buf(
+        &self,
+        row_id: usize,
+        suffix_needle: &[u8],
+        buf: &mut Vec<u8>,
+    ) -> bool {
         if suffix_needle.is_empty() {
             return true;
         }
@@ -428,31 +541,16 @@ impl FrseBlock {
                 let pslice = prefix.as_ref().map_or(&[][..], |p| p.prefix_slice(row_id));
                 let rlen = total_len - pslice.len();
                 if suffix_needle.len() <= rlen {
-                    match residuals {
-                        ResidualData::Empty => false,
-                        ResidualData::Raw { offsets, payload } => {
-                            let (ps, pe) =
-                                raw_row_span(offsets.as_deref(), row_out_offsets, row_id);
-                            payload[ps..pe].ends_with(suffix_needle)
-                        }
-                        ResidualData::Sym {
-                            dict,
-                            offsets,
-                            payload,
-                        } => sym_early_exit_ends_with(
-                            dict,
-                            payload,
-                            offsets[row_id] as usize,
-                            offsets[row_id + 1] as usize,
-                            suffix_needle,
-                        ),
-                        ResidualData::Nibble16 { .. }
-                        | ResidualData::SkeletonNibble16 { .. }
-                        | ResidualData::Radix64 { .. } => self
-                            .with_decoded_valid_row(row_id, |decoded| {
-                                decoded.ends_with(suffix_needle)
-                            }),
-                    }
+                    self.residual_matches_suffix(
+                        residuals,
+                        row_out_offsets,
+                        row_id,
+                        rlen,
+                        suffix_needle,
+                        false,
+                        suffix_needle,
+                        buf,
+                    )
                 } else {
                     let need_pref = suffix_needle.len() - rlen;
                     if !pslice.ends_with(&suffix_needle[..need_pref]) {
@@ -462,32 +560,112 @@ impl FrseBlock {
                     if rem_suf.is_empty() {
                         return true;
                     }
-                    match residuals {
-                        ResidualData::Empty => false,
-                        ResidualData::Raw { offsets, payload } => {
-                            let (ps, pe) =
-                                raw_row_span(offsets.as_deref(), row_out_offsets, row_id);
-                            &payload[ps..pe] == rem_suf
-                        }
-                        ResidualData::Sym {
-                            dict,
-                            offsets,
-                            payload,
-                        } => sym_early_exit_eq(
-                            dict,
-                            payload,
-                            offsets[row_id] as usize,
-                            offsets[row_id + 1] as usize,
-                            rem_suf,
-                        ),
-                        ResidualData::Nibble16 { .. }
-                        | ResidualData::SkeletonNibble16 { .. }
-                        | ResidualData::Radix64 { .. } => self
-                            .with_decoded_valid_row(row_id, |decoded| {
-                                decoded.ends_with(suffix_needle)
-                            }),
-                    }
+                    self.residual_matches_suffix(
+                        residuals,
+                        row_out_offsets,
+                        row_id,
+                        rlen,
+                        rem_suf,
+                        true,
+                        suffix_needle,
+                        buf,
+                    )
                 }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn residual_matches_suffix(
+        &self,
+        residuals: &ResidualData,
+        row_out_offsets: &[u32],
+        row_id: usize,
+        rlen: usize,
+        target: &[u8],
+        exact: bool,
+        full_suffix: &[u8],
+        buf: &mut Vec<u8>,
+    ) -> bool {
+        let start = if exact { 0 } else { rlen - target.len() };
+        match residuals {
+            ResidualData::Empty => false,
+            ResidualData::Raw { offsets, payload } => {
+                let (ps, pe) = raw_row_span(offsets.as_deref(), row_out_offsets, row_id);
+                if exact {
+                    &payload[ps..pe] == target
+                } else {
+                    payload[ps..pe].ends_with(target)
+                }
+            }
+            ResidualData::Sym {
+                dict,
+                offsets,
+                payload,
+            } => {
+                let (ts, te) = (offsets[row_id] as usize, offsets[row_id + 1] as usize);
+                if exact {
+                    sym_early_exit_eq(dict, payload, ts, te, target)
+                } else {
+                    sym_early_exit_ends_with(dict, payload, ts, te, target)
+                }
+            }
+            ResidualData::Nibble16 {
+                alpha,
+                offsets,
+                payload,
+                exceptions,
+            } => {
+                let (ps, pe) = (offsets[row_id] as usize, offsets[row_id + 1] as usize);
+                if ps == pe {
+                    exceptions
+                        .as_deref()
+                        .and_then(|e| e.get(row_id))
+                        .is_some_and(|raw| {
+                            if exact {
+                                raw == target
+                            } else {
+                                raw.ends_with(target)
+                            }
+                        })
+                } else {
+                    let comp = &payload[ps..pe];
+                    target
+                        .iter()
+                        .enumerate()
+                        .all(|(i, &b)| alpha.byte_at(comp, start + i) == b)
+                }
+            }
+            ResidualData::Radix64 {
+                alpha,
+                offsets,
+                payload,
+                exceptions,
+            } => {
+                let (ps, pe) = (offsets[row_id] as usize, offsets[row_id + 1] as usize);
+                if ps == pe {
+                    exceptions
+                        .as_deref()
+                        .and_then(|e| e.get(row_id))
+                        .is_some_and(|raw| {
+                            if exact {
+                                raw == target
+                            } else {
+                                raw.ends_with(target)
+                            }
+                        })
+                } else {
+                    let comp = &payload[ps..pe];
+                    target
+                        .iter()
+                        .enumerate()
+                        .all(|(i, &b)| alpha.byte_at(comp, start + i) == b)
+                }
+            }
+            ResidualData::SkeletonNibble16 { .. } => {
+                self.with_decoded_valid_row_buf(row_id, buf, |decoded| {
+                    decoded.ends_with(full_suffix)
+                })
             }
         }
     }
@@ -508,6 +686,17 @@ impl FrseBlock {
 
     #[inline]
     pub(super) fn cmp_bound_valid(&self, row_id: usize, bound: &[u8]) -> Ordering {
+        let mut scratch = Vec::new();
+        self.cmp_bound_valid_buf(row_id, bound, &mut scratch)
+    }
+
+    #[inline]
+    pub(super) fn cmp_bound_valid_buf(
+        &self,
+        row_id: usize,
+        bound: &[u8],
+        buf: &mut Vec<u8>,
+    ) -> Ordering {
         match &self.data {
             BlockData::WholeDict { anchors, ids, .. } => {
                 anchors.slice(ids.get(row_id) as usize).cmp(bound)
@@ -523,8 +712,13 @@ impl FrseBlock {
                 if ord != Ordering::Equal {
                     return ord;
                 }
+                let total_len = row_len(row_out_offsets, row_id);
                 if bound.len() <= pslice.len() {
-                    return row_len(row_out_offsets, row_id).cmp(&bound.len());
+                    return total_len.cmp(&bound.len());
+                }
+                let rlen = total_len - pslice.len();
+                if rlen == 0 {
+                    return Ordering::Less;
                 }
                 let rem_bound = &bound[pslice.len()..];
                 match residuals {
@@ -544,10 +738,54 @@ impl FrseBlock {
                         offsets[row_id + 1] as usize,
                         rem_bound,
                     ),
-                    ResidualData::Nibble16 { .. }
-                    | ResidualData::SkeletonNibble16 { .. }
-                    | ResidualData::Radix64 { .. } => {
-                        self.with_decoded_valid_row(row_id, |decoded| decoded.cmp(bound))
+                    ResidualData::Nibble16 {
+                        alpha,
+                        offsets,
+                        payload,
+                        exceptions,
+                    } => {
+                        let (ps, pe) = (offsets[row_id] as usize, offsets[row_id + 1] as usize);
+                        if ps == pe {
+                            if let Some(raw) = exceptions.as_deref().and_then(|e| e.get(row_id)) {
+                                return raw.cmp(rem_bound);
+                            }
+                            return self.with_decoded_valid_row_buf(row_id, buf, |d| d.cmp(bound));
+                        }
+                        let comp = &payload[ps..pe];
+                        let n = rlen.min(rem_bound.len());
+                        for (i, &b) in rem_bound[..n].iter().enumerate() {
+                            let c = alpha.byte_at(comp, i).cmp(&b);
+                            if c != Ordering::Equal {
+                                return c;
+                            }
+                        }
+                        rlen.cmp(&rem_bound.len())
+                    }
+                    ResidualData::Radix64 {
+                        alpha,
+                        offsets,
+                        payload,
+                        exceptions,
+                    } => {
+                        let (ps, pe) = (offsets[row_id] as usize, offsets[row_id + 1] as usize);
+                        if ps == pe {
+                            if let Some(raw) = exceptions.as_deref().and_then(|e| e.get(row_id)) {
+                                return raw.cmp(rem_bound);
+                            }
+                            return self.with_decoded_valid_row_buf(row_id, buf, |d| d.cmp(bound));
+                        }
+                        let comp = &payload[ps..pe];
+                        let n = rlen.min(rem_bound.len());
+                        for (i, &b) in rem_bound[..n].iter().enumerate() {
+                            let c = alpha.byte_at(comp, i).cmp(&b);
+                            if c != Ordering::Equal {
+                                return c;
+                            }
+                        }
+                        rlen.cmp(&rem_bound.len())
+                    }
+                    ResidualData::SkeletonNibble16 { .. } => {
+                        self.with_decoded_valid_row_buf(row_id, buf, |decoded| decoded.cmp(bound))
                     }
                 }
             }

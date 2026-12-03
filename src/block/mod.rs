@@ -25,7 +25,7 @@ use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
 pub use block_ref::FrseBlockRef;
-pub use wire::verify_block_checksum;
+pub use wire::{ReadOptions, verify_block_checksum};
 
 use crate::codecs::mini_block::{GroupKind, MiniBlockIds};
 use crate::codecs::radix::{Alpha16, Alpha64, RadixExceptions, SkeletonTemplate};
@@ -821,6 +821,17 @@ impl ResidualData {
     }
 }
 
+/// Compact cached exact `(min, max)` zone-map bounds over non-null rows.
+///
+/// For `WholeDict` and `Direct + Raw`, stores lightweight indices/spans into existing block
+/// buffers (zero extra byte allocations); for other modes stores exact shrunk owned bytes.
+#[derive(Debug, Clone)]
+pub(super) enum ZoneMapCache {
+    WholeDictAnchors(u32, u32),
+    RawSpans((usize, usize), (usize, usize)),
+    Owned(Vec<u8>, Vec<u8>),
+}
+
 /// Typed internal block storage eliminating mode-specific Option/empty-Vec clutter.
 #[derive(Debug, Clone)]
 pub(super) enum BlockData {
@@ -857,7 +868,7 @@ pub struct FrseBlock {
     pub(super) has_checksum: bool,
     /// Lazily populated exact `(min, max)` over non-null rows (`None` iff
     /// `num_rows == 0 || null_count == num_rows`).
-    pub(super) zone_map: OnceLock<Option<(Vec<u8>, Vec<u8>)>>,
+    pub(super) zone_map: OnceLock<Option<ZoneMapCache>>,
     /// Block-level symbol dictionary shared by compressed anchors and/or `ResidualData::Sym`.
     pub(super) sym_dict: Option<Arc<SymDict>>,
     /// If `Some(fp)`, `sym_dict` is supplied externally via a [`SeedDictionary`] matching `fp`.

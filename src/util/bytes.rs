@@ -159,17 +159,38 @@ pub(crate) fn mask_popcount(mask: [u64; 4]) -> u32 {
     mask.iter().map(|m| m.count_ones()).sum()
 }
 
+/// Zero-sized byte normalizer for allocation-free exact and ASCII case-insensitive Two-Way search.
+trait ByteNorm {
+    fn norm(b: u8) -> u8;
+}
+
+struct ExactByte;
+impl ByteNorm for ExactByte {
+    #[inline(always)]
+    fn norm(b: u8) -> u8 {
+        b
+    }
+}
+
+struct AsciiLowerByte;
+impl ByteNorm for AsciiLowerByte {
+    #[inline(always)]
+    fn norm(b: u8) -> u8 {
+        b.to_ascii_lowercase()
+    }
+}
+
 /// Maximal suffix helper for Crochemore-Perrin Two-Way substring search.
 #[inline]
-fn two_way_max_suffix(needle: &[u8], reverse: bool) -> (usize, usize) {
+fn two_way_max_suffix<N: ByteNorm>(needle: &[u8], reverse: bool) -> (usize, usize) {
     let m = needle.len();
     let mut ms = usize::MAX; // represents -1
     let mut j = 0usize;
     let mut k = 1usize;
     let mut p = 1usize;
     while j + k < m {
-        let a = needle[j + k];
-        let b = needle[ms.wrapping_add(k)];
+        let a = N::norm(needle[j + k]);
+        let b = N::norm(needle[ms.wrapping_add(k)]);
         let less = if reverse { a > b } else { a < b };
         if less {
             j += k;
@@ -192,20 +213,22 @@ fn two_way_max_suffix(needle: &[u8], reverse: bool) -> (usize, usize) {
     (ms.wrapping_add(1), p)
 }
 
-/// Crochemore-Perrin Two-Way substring search: `O(n + m)` worst-case time, `O(1)` space.
-fn find_substring_two_way(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+/// Crochemore-Perrin Two-Way substring search: `O(n + m)` worst-case time, `O(1)` space,
+/// zero heap allocation for both exact and ASCII case-insensitive matching.
+fn find_substring_two_way<N: ByteNorm>(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     let m = needle.len();
     let max_pos = haystack.len() - m;
-    let (ell1, p1) = two_way_max_suffix(needle, false);
-    let (ell2, p2) = two_way_max_suffix(needle, true);
+    let (ell1, p1) = two_way_max_suffix::<N>(needle, false);
+    let (ell2, p2) = two_way_max_suffix::<N>(needle, true);
     let (ell, p) = if ell1 > ell2 { (ell1, p1) } else { (ell2, p2) };
 
-    if needle[..ell] == needle[p..p + ell] {
+    let prefix_periodic = (0..ell).all(|k| N::norm(needle[k]) == N::norm(needle[p + k]));
+    if prefix_periodic {
         let mut pos = 0usize;
         let mut memory = 0usize;
         while pos <= max_pos {
             let mut i = ell.max(memory);
-            while i < m && needle[i] == haystack[pos + i] {
+            while i < m && N::norm(needle[i]) == N::norm(haystack[pos + i]) {
                 i += 1;
             }
             if i < m {
@@ -213,7 +236,7 @@ fn find_substring_two_way(haystack: &[u8], needle: &[u8]) -> Option<usize> {
                 memory = 0;
             } else {
                 let mut j = ell;
-                while j > memory && needle[j - 1] == haystack[pos + j - 1] {
+                while j > memory && N::norm(needle[j - 1]) == N::norm(haystack[pos + j - 1]) {
                     j -= 1;
                 }
                 if j <= memory {
@@ -228,14 +251,14 @@ fn find_substring_two_way(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         let mut pos = 0usize;
         while pos <= max_pos {
             let mut i = ell;
-            while i < m && needle[i] == haystack[pos + i] {
+            while i < m && N::norm(needle[i]) == N::norm(haystack[pos + i]) {
                 i += 1;
             }
             if i < m {
                 pos += i - ell + 1;
             } else {
                 let mut j = ell;
-                while j > 0 && needle[j - 1] == haystack[pos + j - 1] {
+                while j > 0 && N::norm(needle[j - 1]) == N::norm(haystack[pos + j - 1]) {
                     j -= 1;
                 }
                 if j == 0 {
@@ -276,7 +299,7 @@ pub(crate) fn find_substring_pos(haystack: &[u8], needle: &[u8]) -> Option<usize
         }
         return None;
     }
-    find_substring_two_way(haystack, needle)
+    find_substring_two_way::<ExactByte>(haystack, needle)
 }
 
 /// Returns `true` iff `needle` occurs anywhere inside `haystack`.
@@ -308,8 +331,8 @@ pub(crate) fn ascii_ends_with_ignore_case(haystack: &[u8], suffix: &[u8]) -> boo
         && haystack[haystack.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
 }
 
-/// ASCII case-insensitive substring check (`O(n + m)` via Two-Way on lowercase needle/haystack
-/// for long needles, guarded fast scan for short needles).
+/// ASCII case-insensitive substring check (`O(n + m)` worst-case time, `O(1)` space, zero heap
+/// allocations for all needle lengths).
 #[inline]
 #[must_use]
 pub(crate) fn ascii_contains_ignore_case(haystack: &[u8], needle: &[u8]) -> bool {
@@ -337,10 +360,7 @@ pub(crate) fn ascii_contains_ignore_case(haystack: &[u8], needle: &[u8]) -> bool
         }
         return false;
     }
-    // Lowercase both slices for linear-time Two-Way search (no quadratic DoS).
-    let n_lo: Vec<u8> = needle.iter().map(u8::to_ascii_lowercase).collect();
-    let h_lo: Vec<u8> = haystack.iter().map(u8::to_ascii_lowercase).collect();
-    find_substring_two_way(&h_lo, &n_lo).is_some()
+    find_substring_two_way::<AsciiLowerByte>(haystack, needle).is_some()
 }
 
 /// Compute the lexicographically smallest byte string strictly greater than every string starting
@@ -449,6 +469,24 @@ mod tests {
             b"API/v2/users"
         ));
         assert!(!ascii_contains_ignore_case(b"Hello", b"World"));
+        // Long periodic needle exercises zero-allocation Two-Way ASCII-CI path.
+        let mut hay = b"aBaBaBaBaBaBaBaBaBaBaB".to_vec();
+        assert!(!ascii_contains_ignore_case(&hay, b"ABABABABABAC"));
+        hay.extend_from_slice(b"aC");
+        assert!(ascii_contains_ignore_case(&hay, b"ABABABABABAC"));
+        // Adversarial periodic linear-time ASCII-CI check.
+        let mut big_hay = vec![b'a'; 20_000];
+        for (i, b) in big_hay.iter_mut().enumerate() {
+            if i & 1 == 1 {
+                *b = b'A';
+            }
+        }
+        let mut big_needle = vec![b'A'; 10_000];
+        big_needle.push(b'z');
+        assert!(!ascii_contains_ignore_case(&big_hay, &big_needle));
+        big_hay[15_000] = b'Z';
+        assert!(ascii_contains_ignore_case(&big_hay, &big_needle));
+
         assert_eq!(next_prefix_upper_bound(b"abc"), Some(b"abd".to_vec()));
         assert_eq!(next_prefix_upper_bound(&[b'a', 0xFF]), Some(vec![b'b']));
         assert_eq!(next_prefix_upper_bound(&[0xFF, 0xFF]), None);

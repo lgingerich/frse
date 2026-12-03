@@ -239,6 +239,14 @@ fn run_queries() {
     black_box(cs);
 }
 
+/// Build a sweep [`CodecConfig`] from values known to be in range.
+fn sweep_config(max_symbols: usize, train_rounds: u8) -> CodecConfig {
+    CodecConfig::default()
+        .with_max_symbols(max_symbols)
+        .and_then(|config| config.with_train_rounds(train_rounds))
+        .unwrap_or_else(|e| panic!("bench config out of range: {e}"))
+}
+
 fn run_configs() {
     println!("=== CodecConfig (max_symbols / train_rounds) & SeedDictionary (@ 64 KB pages) ===");
     println!("| Regime | Config | Train us | CF@64K (w/ seed amort.) | Enc MB/s | Dec+RB GB/s |");
@@ -263,22 +271,8 @@ fn run_configs() {
         let sample = &all_rows[..all_rows.len().min(2048)];
 
         for (label, cfg) in [
-            (
-                "256s/2r (U8 fast)",
-                CodecConfig {
-                    max_symbols: 256,
-                    train_rounds: 2,
-                    checksum: false,
-                },
-            ),
-            (
-                "1024s/3r",
-                CodecConfig {
-                    max_symbols: 1024,
-                    train_rounds: 3,
-                    checksum: false,
-                },
-            ),
+            ("256s/2r (U8 fast)", sweep_config(256, 2)),
+            ("1024s/3r", sweep_config(1024, 3)),
             ("4096s/4r (default)", CodecConfig::default()),
         ] {
             let c = FrseCodec::with_config(cfg);

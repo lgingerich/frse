@@ -15,7 +15,7 @@ pub(crate) use decode::{
 };
 pub(crate) use encode::{
     Radix4Candidate, Radix64Candidate, RadixEncoded, RadixSample, discover_radix64_sample,
-    encode_with_pfor_exceptions, refine_radix64_alpha,
+    encode_with_pfor_exceptions, radix64_beats_ceiling, refine_radix64_alpha,
 };
 pub(crate) use query::{NibbleNeedleSimd, nibble16_compressed_contains_simd};
 
@@ -102,6 +102,14 @@ impl<const N: usize> Alphabet<N> {
 }
 
 impl Alpha16 {
+    /// Decode the single byte at logical character index `i` directly from a 4-bit nibble slice.
+    #[inline(always)]
+    #[must_use]
+    pub(crate) fn byte_at(&self, comp: &[u8], i: usize) -> u8 {
+        let nib = (comp[i >> 1] >> ((i & 1) * 4)) & 0x0F;
+        self.alpha[usize::from(nib)]
+    }
+
     /// True iff `comp` (`n.div_ceil(2)` bytes) holds `n` canonical 4-bit digits `< digits`.
     #[must_use]
     pub(crate) fn is_canonical(&self, comp: &[u8], n: usize, digits: usize) -> bool {
@@ -113,6 +121,19 @@ impl Alpha16 {
 }
 
 impl Alpha64 {
+    /// Decode the single byte at logical character index `i` directly from a 6-bit packed slice.
+    #[inline(always)]
+    #[must_use]
+    pub(crate) fn byte_at(&self, comp: &[u8], i: usize) -> u8 {
+        let bit = (i as u64) * 6;
+        let byte_idx = (bit >> 3) as usize;
+        let shift = (bit & 7) as u32;
+        let lo = u16::from(comp[byte_idx]);
+        let hi = u16::from(comp.get(byte_idx + 1).copied().unwrap_or(0));
+        let digit = usize::from(((lo | (hi << 8)) >> shift) & 0x3F);
+        self.alpha[digit]
+    }
+
     /// True iff `comp` (`(n * 6).div_ceil(8)` bytes) holds `n` canonical 6-bit digits `< digits`
     /// with zero trailing padding bits.
     #[must_use]
@@ -379,6 +400,9 @@ mod tests {
             let mut packed = Vec::new();
             alpha.encode(src, &mut packed);
             assert!(alpha.is_canonical(&packed, len, alpha.digits()));
+            for (i, &b) in src.iter().enumerate() {
+                assert_eq!(alpha.byte_at(&packed, i), b);
+            }
             packed.resize(packed.len() + 32, 0);
             let mut dst = vec![0u8; len + 64];
             dispatch!(Level::new(), simd => {
@@ -557,6 +581,9 @@ mod tests {
             cand.alpha.encode(src, &mut packed);
             let comp_len = packed.len();
             assert!(cand.alpha.is_canonical(&packed, len, cand.alpha.digits()));
+            for (i, &b) in src.iter().enumerate() {
+                assert_eq!(cand.alpha.byte_at(&packed, i), b);
+            }
             packed.resize(comp_len + 32, 0);
             let mut dst = vec![0u8; len + 64];
             dispatch!(Level::new(), simd => {

@@ -1,6 +1,7 @@
 //! 64-row O(1) mini-block array storing dictionary IDs (constant-run RLE or bit-packed).
 
 use crate::errors::CodecError;
+use crate::util::shrink_if_oversized;
 use crate::util::wire::{WireReader, WireSink};
 
 /// Internal sentinel indicating a 64-row group is bit-packed in `packed_data`.
@@ -20,6 +21,7 @@ pub(crate) enum GroupKind {
 pub(crate) struct MiniBlockIds {
     bit_width: u8,
     group_const: Vec<u32>,
+    /// Byte offsets into `packed_data` per group (empty when all groups are constant).
     group_offsets: Vec<u32>,
     /// Packed bytes padded with +8 trailing zero bytes for branchless 1-load `get()`.
     packed_data: Vec<u8>,
@@ -46,6 +48,105 @@ const fn id_bit_width(distinct: usize) -> u8 {
     }
 }
 
+#[inline]
+const fn packed_group_bytes(count: usize, bw: usize) -> usize {
+    if bw == 8 {
+        count
+    } else {
+        (count * bw).div_ceil(8)
+    }
+}
+
+struct ParsedMiniBlockHeader<'a> {
+    bit_width: u8,
+    n_groups: usize,
+    id_bytes: usize,
+    bmap: &'a [u8],
+    n_const: usize,
+    expected_packed: usize,
+}
+
+/// Pre-validate the mini-block header and bitmap, and verify the wire buffer contains all required
+/// constant IDs and packed payload bytes **before** allocating any per-group vectors.
+fn parse_and_precheck_header<'a>(
+    reader: &mut WireReader<'a>,
+    num_rows: usize,
+    max_id: usize,
+) -> Result<ParsedMiniBlockHeader<'a>, CodecError> {
+    let bit_width = reader.read_u8()?;
+    if bit_width != id_bit_width(max_id) {
+        return Err(CodecError::CorruptBlock {
+            detail: "mini-block bit_width does not match the anchor count",
+        });
+    }
+    let n_groups = reader.read_u32_le()? as usize;
+    if n_groups != num_rows.div_ceil(64) {
+        return Err(CodecError::CorruptBlock {
+            detail: "mini-block group count does not match num_rows",
+        });
+    }
+    let bmap = reader.read_bytes(n_groups.div_ceil(8))?;
+    // Reject non-zero trailing padding bits in the bitmap for canonical wire safety.
+    let tail_bits = n_groups & 7;
+    if tail_bits != 0 && bmap.last().is_some_and(|&b| b >> tail_bits != 0) {
+        return Err(CodecError::CorruptBlock {
+            detail: "mini-block bitmap has non-zero padding bits",
+        });
+    }
+    let bw = usize::from(bit_width);
+    let id_bytes = bw.div_ceil(8).max(1);
+
+    let n_const: usize = bmap.iter().map(|b| b.count_ones() as usize).sum();
+    let n_packed = n_groups - n_const;
+    if bw == 0 && n_packed > 0 {
+        return Err(CodecError::CorruptBlock {
+            detail: "packed mini-block group with zero bit_width",
+        });
+    }
+
+    let expected_packed = if n_packed == 0 {
+        0usize
+    } else {
+        let last_g = n_groups - 1;
+        let last_is_const = ((bmap[last_g >> 3] >> (last_g & 7)) & 1) != 0;
+        let full_packed = if last_is_const {
+            n_packed
+        } else {
+            n_packed - 1
+        };
+        let last_bytes = if last_is_const {
+            0
+        } else {
+            let last_count = num_rows - last_g * 64;
+            packed_group_bytes(last_count, bw)
+        };
+        full_packed
+            .checked_mul(packed_group_bytes(64, bw))
+            .and_then(|n| n.checked_add(last_bytes))
+            .ok_or(CodecError::CorruptBlock {
+                detail: "mini-block packed size overflow",
+            })?
+    };
+
+    let required_wire = n_const
+        .checked_mul(id_bytes)
+        .and_then(|n| n.checked_add(4))
+        .and_then(|n| n.checked_add(expected_packed))
+        .ok_or(CodecError::CorruptBlock {
+            detail: "mini-block wire size overflow",
+        })?;
+    reader.ensure_remaining(required_wire)?;
+
+    Ok(ParsedMiniBlockHeader {
+        bit_width,
+        n_groups,
+        id_bytes,
+        bmap,
+        n_const,
+        expected_packed,
+    })
+}
+
 impl MiniBlockIds {
     /// Encode dictionary IDs into 64-row mini-blocks.
     ///
@@ -56,7 +157,7 @@ impl MiniBlockIds {
         let bw = usize::from(bit_width);
         let n_groups = ids.len().div_ceil(64);
         let mut group_const = Vec::with_capacity(n_groups);
-        let mut group_offsets = Vec::with_capacity(n_groups);
+        let mut group_offsets: Vec<u32> = Vec::new();
         let mut packed_data = Vec::new();
 
         for g in 0..n_groups {
@@ -65,8 +166,14 @@ impl MiniBlockIds {
             let first = ids[s];
             if bw == 0 || ids[s..e].iter().all(|&v| v == first) {
                 group_const.push(first);
-                group_offsets.push(0);
+                if !group_offsets.is_empty() {
+                    group_offsets.push(0);
+                }
             } else {
+                if group_offsets.is_empty() {
+                    group_offsets.reserve_exact(n_groups);
+                    group_offsets.resize(g, 0);
+                }
                 let group_off = u32::try_from(packed_data.len()).ok()?;
                 group_const.push(PACKED_GROUP);
                 group_offsets.push(group_off);
@@ -94,7 +201,10 @@ impl MiniBlockIds {
         if u32::try_from(packed_wire_len).is_err() {
             return None;
         }
-        packed_data.resize(packed_wire_len + 8, 0);
+        if packed_wire_len > 0 {
+            packed_data.resize(packed_wire_len + 8, 0);
+            shrink_if_oversized(&mut packed_data);
+        }
         Some(Self {
             bit_width,
             group_const,
@@ -250,36 +360,30 @@ impl MiniBlockIds {
     /// Deserialize and fully validate a `MiniBlockIds` array from `reader`.
     ///
     /// Every constant and bit-packed dictionary ID is verified to be strictly less than `max_id`.
+    /// Wire length is verified before allocating per-group metadata so malformed inputs cannot
+    /// trigger oversized reservations.
     pub(crate) fn read_wire(
         reader: &mut WireReader<'_>,
         num_rows: usize,
         max_id: usize,
     ) -> Result<Self, CodecError> {
-        let bit_width = reader.read_u8()?;
-        if bit_width != id_bit_width(max_id) {
-            return Err(CodecError::CorruptBlock {
-                detail: "mini-block bit_width does not match the anchor count",
-            });
-        }
-        let n_groups = reader.read_u32_le()? as usize;
-        if n_groups != num_rows.div_ceil(64) {
-            return Err(CodecError::CorruptBlock {
-                detail: "mini-block group count does not match num_rows",
-            });
-        }
-        let bmap = reader.read_bytes(n_groups.div_ceil(8))?;
-        // Reject non-zero trailing padding bits in the bitmap for canonical wire safety.
-        let tail_bits = n_groups & 7;
-        if tail_bits != 0 && bmap.last().is_some_and(|&b| b >> tail_bits != 0) {
-            return Err(CodecError::CorruptBlock {
-                detail: "mini-block bitmap has non-zero padding bits",
-            });
-        }
+        let ParsedMiniBlockHeader {
+            bit_width,
+            n_groups,
+            id_bytes,
+            bmap,
+            n_const,
+            expected_packed,
+        } = parse_and_precheck_header(reader, num_rows, max_id)?;
         let bw = usize::from(bit_width);
-        let id_bytes = bw.div_ceil(8).max(1);
+        let has_packed = n_const < n_groups;
 
         let mut group_const = Vec::with_capacity(n_groups);
-        let mut group_offsets = Vec::with_capacity(n_groups);
+        let mut group_offsets = if has_packed {
+            Vec::with_capacity(n_groups)
+        } else {
+            Vec::new()
+        };
         let mut packed_off = 0usize;
 
         for g in 0..n_groups {
@@ -295,24 +399,17 @@ impl MiniBlockIds {
                     });
                 }
                 group_const.push(id);
-                group_offsets.push(0);
-            } else {
-                if bw == 0 {
-                    return Err(CodecError::CorruptBlock {
-                        detail: "packed mini-block group with zero bit_width",
-                    });
+                if has_packed {
+                    group_offsets.push(0);
                 }
+            } else {
                 let off_u32 = u32::try_from(packed_off).map_err(|_| CodecError::CorruptBlock {
                     detail: "mini-block packed offset overflow",
                 })?;
                 group_const.push(PACKED_GROUP);
                 group_offsets.push(off_u32);
                 let count = (num_rows - g * 64).min(64);
-                let bytes = if bw == 8 {
-                    count
-                } else {
-                    (count * bw).div_ceil(8)
-                };
+                let bytes = packed_group_bytes(count, bw);
                 packed_off = packed_off
                     .checked_add(bytes)
                     .ok_or(CodecError::CorruptBlock {
@@ -320,6 +417,7 @@ impl MiniBlockIds {
                     })?;
             }
         }
+        debug_assert_eq!(packed_off, expected_packed);
 
         let plen = reader.read_u32_le()? as usize;
         if plen != packed_off {
@@ -340,12 +438,17 @@ impl MiniBlockIds {
             full_power_of_two,
         )?;
 
-        let padded_len = plen.checked_add(8).ok_or(CodecError::CorruptBlock {
-            detail: "mini-block padded payload overflow",
-        })?;
-        let mut packed_data = Vec::with_capacity(padded_len);
-        packed_data.extend_from_slice(raw_packed);
-        packed_data.resize(padded_len, 0);
+        let packed_data = if plen > 0 {
+            let padded_len = plen.checked_add(8).ok_or(CodecError::CorruptBlock {
+                detail: "mini-block padded payload overflow",
+            })?;
+            let mut buf = Vec::with_capacity(padded_len);
+            buf.extend_from_slice(raw_packed);
+            buf.resize(padded_len, 0);
+            buf
+        } else {
+            Vec::new()
+        };
 
         let mini = Self {
             bit_width,
@@ -359,6 +462,107 @@ impl MiniBlockIds {
             mini.validate_packed_oob_ids(num_rows, max_id)?;
         }
         Ok(mini)
+    }
+
+    /// Sum uncompressed row lengths directly from borrowed `MiniBlockIds` wire bytes with **zero
+    /// heap allocation** (used by [`FrseBlockRef::total_raw_bytes`](crate::FrseBlockRef::total_raw_bytes)).
+    pub(crate) fn sum_wire_lengths(
+        reader: &mut WireReader<'_>,
+        num_rows: usize,
+        max_id: usize,
+        anchor_len: impl Fn(usize) -> u32,
+    ) -> Result<usize, CodecError> {
+        let ParsedMiniBlockHeader {
+            bit_width,
+            n_groups,
+            id_bytes,
+            bmap,
+            n_const,
+            expected_packed,
+        } = parse_and_precheck_header(reader, num_rows, max_id)?;
+        let bw = usize::from(bit_width);
+        let mask = bit_mask(bit_width);
+        let const_raw = reader.read_bytes(n_const * id_bytes)?;
+        let plen = reader.read_u32_le()? as usize;
+        if plen != expected_packed {
+            return Err(CodecError::CorruptBlock {
+                detail: "mini-block packed payload length mismatch",
+            });
+        }
+        let raw_packed = reader.read_bytes(plen)?;
+
+        let mut total_acc = 0u32;
+        let mut const_pos = 0usize;
+        let mut packed_pos = 0usize;
+        for g in 0..n_groups {
+            let count = (num_rows - g * 64).min(64);
+            let is_const = ((bmap[g >> 3] >> (g & 7)) & 1) != 0;
+            if is_const {
+                let mut le = [0u8; 4];
+                le[..id_bytes].copy_from_slice(&const_raw[const_pos..const_pos + id_bytes]);
+                const_pos += id_bytes;
+                let id = u32::from_le_bytes(le);
+                if id == PACKED_GROUP || (id as usize) >= max_id {
+                    return Err(CodecError::CorruptBlock {
+                        detail: "mini-block constant ID out of anchor bounds",
+                    });
+                }
+                let grp_bytes = anchor_len(id as usize).checked_mul(count as u32).ok_or(
+                    CodecError::CorruptBlock {
+                        detail: "WholeDict total uncompressed length overflow",
+                    },
+                )?;
+                total_acc = total_acc
+                    .checked_add(grp_bytes)
+                    .ok_or(CodecError::CorruptBlock {
+                        detail: "WholeDict total uncompressed length overflow",
+                    })?;
+            } else {
+                let gbytes = packed_group_bytes(count, bw);
+                let gslice = &raw_packed[packed_pos..packed_pos + gbytes];
+                packed_pos += gbytes;
+                if bw == 8 {
+                    for &b in gslice {
+                        let id = usize::from(b);
+                        if id >= max_id {
+                            return Err(CodecError::CorruptBlock {
+                                detail: "mini-block packed ID out of anchor bounds",
+                            });
+                        }
+                        total_acc = total_acc.checked_add(anchor_len(id)).ok_or(
+                            CodecError::CorruptBlock {
+                                detail: "WholeDict total uncompressed length overflow",
+                            },
+                        )?;
+                    }
+                } else {
+                    let mut bi = 0usize;
+                    let mut bit_buf = 0u64;
+                    let mut bits = 0usize;
+                    for _ in 0..count {
+                        while bits < bw && bi < gslice.len() {
+                            bit_buf |= u64::from(gslice[bi]) << bits;
+                            bits += 8;
+                            bi += 1;
+                        }
+                        let id = (bit_buf & mask) as usize;
+                        bit_buf >>= bw;
+                        bits -= bw;
+                        if id >= max_id {
+                            return Err(CodecError::CorruptBlock {
+                                detail: "mini-block packed ID out of anchor bounds",
+                            });
+                        }
+                        total_acc = total_acc.checked_add(anchor_len(id)).ok_or(
+                            CodecError::CorruptBlock {
+                                detail: "WholeDict total uncompressed length overflow",
+                            },
+                        )?;
+                    }
+                }
+            }
+        }
+        Ok(total_acc as usize)
     }
 
     fn validate_packed_oob_ids(&self, num_rows: usize, max_id: usize) -> Result<(), CodecError> {
@@ -496,5 +700,21 @@ mod tests {
             MiniBlockIds::read_wire(&mut r, 64, 5).map(|_| ()),
             bad_width("mini-block constant ID out of anchor bounds")
         );
+    }
+
+    #[test]
+    fn rejects_truncated_before_reserving_large_group_vecs() {
+        // 65,536 groups with 1-bit bitmap (8 KiB), but missing the constant IDs (64 KiB+ needed).
+        let n_groups = 65_536usize;
+        let num_rows = n_groups * 64;
+        let mut wire = Vec::with_capacity(5 + n_groups / 8);
+        wire.push(0u8); // bit_width = 0 (max_id = 1)
+        wire.extend_from_slice(&(n_groups as u32).to_le_bytes());
+        wire.resize(5 + n_groups / 8, 0xFF); // all constant groups, zero bytes left
+        let mut r = WireReader::new(&wire);
+        assert!(matches!(
+            MiniBlockIds::read_wire(&mut r, num_rows, 1),
+            Err(CodecError::Truncated { .. })
+        ));
     }
 }

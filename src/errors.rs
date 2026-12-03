@@ -5,7 +5,10 @@ use std::fmt;
 /// Errors returned by [`FrseCodec`](crate::FrseCodec) encoding, wire deserialization of a
 /// [`FrseBlock`](crate::FrseBlock) / [`FrseBlockRef`](crate::FrseBlockRef) /
 /// [`SeedDictionary`](crate::SeedDictionary), or checked decode/index operations.
+///
+/// New variants may be added in minor releases, so a `match` on this type needs a wildcard arm.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum CodecError {
     /// Input buffer is truncated or shorter than required by the wire stream.
     Truncated {
@@ -58,6 +61,17 @@ pub enum CodecError {
     InvalidInput {
         /// Human-readable description of the violated input invariant.
         detail: &'static str,
+    },
+    /// A [`CodecConfig`](crate::CodecConfig) value was outside its accepted range.
+    InvalidConfig {
+        /// Name of the rejected configuration field.
+        field: &'static str,
+        /// Smallest accepted value.
+        min: usize,
+        /// Largest accepted value.
+        max: usize,
+        /// Value that was supplied.
+        actual: usize,
     },
     /// Input exceeded a wire-format capacity limit ([`MAX_BLOCK_ROWS`](crate::MAX_BLOCK_ROWS) or
     /// [`MAX_BLOCK_UNCOMPRESSED_BYTES`](crate::MAX_BLOCK_UNCOMPRESSED_BYTES)).
@@ -115,6 +129,15 @@ impl fmt::Display for CodecError {
                 )
             }
             Self::InvalidInput { detail } => write!(f, "invalid encoder input: {detail}"),
+            Self::InvalidConfig {
+                field,
+                min,
+                max,
+                actual,
+            } => write!(
+                f,
+                "invalid config: {field} must be in {min}..={max}, got {actual}"
+            ),
             Self::LimitExceeded { detail } => write!(f, "block capacity limit exceeded: {detail}"),
             Self::OffsetOverflow { detail } => write!(f, "decoded offset overflow: {detail}"),
             Self::IndexOutOfBounds { index, num_rows } => write!(

@@ -12,13 +12,17 @@ use std::sync::Arc;
 
 use super::encode::SymEncoder;
 use super::index::{IndexScratch, PhraseIndex};
-use super::{MAX_SYMS, SymDict, SymWidth};
-use crate::config::CodecConfig;
+use super::{MAX_SYMS, SymDict, SymWidth, sym_table_cap};
+use crate::config::{CodecConfig, MAX_TRAINING_SAMPLE_CHUNK_BYTES};
 use crate::util::bytes::{coprime_stride, fnv64_parts};
 use crate::util::input::RowSource;
 
 const HT2_SIZE: usize = 32_768;
 const HT2_MASK: usize = HT2_SIZE - 1;
+
+// The trainer's fixed-size tables hold `MAX_SYMS` entries and `CodecConfig::max_symbols` is used
+// exactly as written, so the largest value the config accepts must equal that capacity.
+const _: () = assert!(*CodecConfig::MAX_SYMBOLS_RANGE.end() == MAX_SYMS);
 
 thread_local! {
     static SYM_SCRATCH: RefCell<Option<Box<SymScratch>>> = const { RefCell::new(None) };
@@ -190,7 +194,7 @@ impl SymScratch {
             sym_slices: Vec::with_capacity(MAX_SYMS),
             next_bytes: Vec::with_capacity(48_000),
             next_slices: Vec::with_capacity(MAX_SYMS),
-            tok_buf: Vec::with_capacity(2048),
+            tok_buf: Vec::with_capacity(MAX_TRAINING_SAMPLE_CHUNK_BYTES),
             c1: Vec::with_capacity(MAX_SYMS),
             usage: Vec::with_capacity(MAX_SYMS),
             heap: BinaryHeap::with_capacity(8192),
@@ -291,12 +295,12 @@ impl SymDict {
         }
         let total_raw = target_raw_bytes.max(scanned_raw);
         let distinct_bytes: usize = present.iter().map(|m| m.count_ones() as usize).sum();
-        let rounds = usize::from(config.train_rounds.max(1));
+        let rounds = usize::from(config.train_rounds);
         let (samples, sample_bytes) = collect_training_sample(rows, extra, scanned_raw, rounds);
         let scale = (total_raw as f64) / (sample_bytes.max(1) as f64);
 
         const MAX_PHRASE_LEN: usize = 16;
-        let max_symbols = config.max_symbols.clamp(256, MAX_SYMS);
+        let max_symbols = config.max_symbols;
         let allow_u12 = max_symbols > 256;
         let block_cap = (total_raw / 40).clamp(256, MAX_SYMS);
         // When capped at `<= 256` (`U8` only), keep a compact candidate pool during merge rounds
@@ -423,7 +427,63 @@ fn scan_present_bytes<'a, R: RowSource<'a>>(rows: &R, extra: &[&'a [u8]]) -> (us
     (total_raw, present)
 }
 
+/// Push a single bounded (`<= MAX_TRAINING_SAMPLE_CHUNK_BYTES`) slice from `row` into `samples`.
+///
+/// For rows longer than `MAX_TRAINING_SAMPLE_CHUNK_BYTES`, selects a deterministic offset across
+/// the row so repeated long rows sample prefixes, middles, and tails without growing `tok_buf`.
+#[inline]
+fn push_bounded_sample_slice<'a>(
+    row: &'a [u8],
+    samples: &mut Vec<&'a [u8]>,
+    sample_bytes: &mut usize,
+) {
+    let slice = if row.len() <= MAX_TRAINING_SAMPLE_CHUNK_BYTES {
+        row
+    } else {
+        let slack = row.len() - MAX_TRAINING_SAMPLE_CHUNK_BYTES;
+        let off = if samples.is_empty() {
+            0
+        } else {
+            samples.len().wrapping_mul(317) % (slack + 1)
+        };
+        &row[off..off + MAX_TRAINING_SAMPLE_CHUNK_BYTES]
+    };
+    samples.push(slice);
+    *sample_bytes += slice.len();
+}
+
+/// Append strided `MAX_TRAINING_SAMPLE_CHUNK_BYTES` windows from long rows when the per-row pass
+/// collected fewer bytes than `target_bytes` (e.g., a small number of multi-megabyte rows).
+fn fill_from_long_row<'a>(
+    row: &'a [u8],
+    target_bytes: usize,
+    samples: &mut Vec<&'a [u8]>,
+    sample_bytes: &mut usize,
+) {
+    if row.len() <= MAX_TRAINING_SAMPLE_CHUNK_BYTES || *sample_bytes >= target_bytes {
+        return;
+    }
+    let need_chunks = (target_bytes - *sample_bytes)
+        .div_ceil(MAX_TRAINING_SAMPLE_CHUNK_BYTES)
+        .max(1);
+    let avail = row.len() - MAX_TRAINING_SAMPLE_CHUNK_BYTES;
+    let step = (avail / need_chunks).max(MAX_TRAINING_SAMPLE_CHUNK_BYTES);
+    let mut off = MAX_TRAINING_SAMPLE_CHUNK_BYTES.min(avail);
+    while *sample_bytes < target_bytes && off <= avail {
+        samples.push(&row[off..off + MAX_TRAINING_SAMPLE_CHUNK_BYTES]);
+        *sample_bytes += MAX_TRAINING_SAMPLE_CHUNK_BYTES;
+        if let Some(next) = off.checked_add(step) {
+            off = next;
+        } else {
+            break;
+        }
+    }
+}
+
 /// Collect a coprime-strided training sample (never aliases periodic multi-format columns).
+///
+/// Every returned slice is strictly `<= MAX_TRAINING_SAMPLE_CHUNK_BYTES` so `SymScratch::tok_buf`
+/// never grows past `2 * MAX_TRAINING_SAMPLE_CHUNK_BYTES` regardless of row length.
 fn collect_training_sample<'a, R: RowSource<'a>>(
     rows: &R,
     extra: &[&'a [u8]],
@@ -443,6 +503,7 @@ fn collect_training_sample<'a, R: RowSource<'a>>(
         }
         _ => 48 * 1024,
     };
+    let hard_cap = sample_budget + 4096;
     let total_items = rows.len() + extra.len();
     let stride = coprime_stride((total_raw / sample_budget).max(1));
     let mut samples: Vec<&'a [u8]> = Vec::with_capacity((total_items / stride).min(MAX_SYMS) + 16);
@@ -452,23 +513,21 @@ fn collect_training_sample<'a, R: RowSource<'a>>(
         if rows.is_valid(idx) {
             let r = rows.row(idx);
             if !r.is_empty() {
-                samples.push(r);
-                sample_bytes += r.len();
-                if sample_bytes >= sample_budget + 4096 {
+                push_bounded_sample_slice(r, &mut samples, &mut sample_bytes);
+                if sample_bytes >= hard_cap {
                     break;
                 }
             }
         }
         idx += stride;
     }
-    if sample_bytes < sample_budget + 4096 && !extra.is_empty() {
+    if sample_bytes < hard_cap && !extra.is_empty() {
         let mut eidx = 0usize;
         while eidx < extra.len() {
             let r = extra[eidx];
             if !r.is_empty() {
-                samples.push(r);
-                sample_bytes += r.len();
-                if sample_bytes >= sample_budget + 4096 {
+                push_bounded_sample_slice(r, &mut samples, &mut sample_bytes);
+                if sample_bytes >= hard_cap {
                     break;
                 }
             }
@@ -476,32 +535,78 @@ fn collect_training_sample<'a, R: RowSource<'a>>(
         }
     }
     if samples.is_empty() {
-        for i in 0..rows.len() {
-            if !rows.is_valid(i) {
-                continue;
+        collect_fallback_samples(rows, extra, sample_budget, &mut samples, &mut sample_bytes);
+    }
+    // If a few very long rows caused the single-chunk-per-row pass to undershoot `sample_budget`,
+    // sample additional strided 512B windows across those long rows.
+    if sample_bytes < sample_budget && total_raw > sample_bytes {
+        top_up_long_row_samples(
+            rows,
+            extra,
+            stride,
+            sample_budget,
+            &mut samples,
+            &mut sample_bytes,
+        );
+    }
+    (samples, sample_bytes)
+}
+
+fn collect_fallback_samples<'a, R: RowSource<'a>>(
+    rows: &R,
+    extra: &[&'a [u8]],
+    sample_budget: usize,
+    samples: &mut Vec<&'a [u8]>,
+    sample_bytes: &mut usize,
+) {
+    for i in 0..rows.len() {
+        if !rows.is_valid(i) {
+            continue;
+        }
+        let r = rows.row(i);
+        if !r.is_empty() {
+            push_bounded_sample_slice(r, samples, sample_bytes);
+            if samples.len() >= 256 || *sample_bytes >= sample_budget {
+                break;
             }
-            let r = rows.row(i);
+        }
+    }
+    if samples.is_empty() {
+        for &r in extra {
             if !r.is_empty() {
-                samples.push(r);
-                sample_bytes += r.len();
-                if samples.len() >= 256 || sample_bytes >= sample_budget {
+                push_bounded_sample_slice(r, samples, sample_bytes);
+                if samples.len() >= 256 || *sample_bytes >= sample_budget {
                     break;
                 }
             }
         }
-        if samples.is_empty() {
-            for &r in extra {
-                if !r.is_empty() {
-                    samples.push(r);
-                    sample_bytes += r.len();
-                    if samples.len() >= 256 || sample_bytes >= sample_budget {
-                        break;
-                    }
-                }
+    }
+}
+
+fn top_up_long_row_samples<'a, R: RowSource<'a>>(
+    rows: &R,
+    extra: &[&'a [u8]],
+    stride: usize,
+    sample_budget: usize,
+    samples: &mut Vec<&'a [u8]>,
+    sample_bytes: &mut usize,
+) {
+    let mut idx = 0usize;
+    let step = stride.min(rows.len().max(1));
+    while idx < rows.len() && *sample_bytes < sample_budget {
+        if rows.is_valid(idx) {
+            fill_from_long_row(rows.row(idx), sample_budget, samples, sample_bytes);
+        }
+        idx += step;
+    }
+    if *sample_bytes < sample_budget {
+        for &r in extra {
+            fill_from_long_row(r, sample_budget, samples, sample_bytes);
+            if *sample_bytes >= sample_budget {
+                break;
             }
         }
     }
-    (samples, sample_bytes)
 }
 
 fn init_single_byte_generation(
@@ -840,10 +945,7 @@ fn build_final_dict(
     }
 
     let n_syms = ordered.len() + missing_bytes.len();
-    let cap = match width {
-        SymWidth::U8 => 256,
-        SymWidth::U12 => MAX_SYMS,
-    };
+    let cap = sym_table_cap(width, n_syms);
     let mut lens_pad = vec![0u8; cap];
     let mut table16 = vec![[0u8; 16]; cap];
     let mut max_len = 0u8;

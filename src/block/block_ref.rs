@@ -2,41 +2,46 @@
 //!
 //! Separates three loading trust levels:
 //! - [`FrseBlockRef::from_bytes`]: Untrusted, panic-free canonical validation (identical security
-//!   posture to [`FrseBlock::from_bytes`]).
+//!   posture to [`FrseBlock::from_bytes`]), then drops the temporary validation block so the
+//!   returned view stays genuinely zero-copy until materialized on demand.
 //! - [`FrseBlockRef::from_bytes_checksummed`]: Requires and verifies the wire CRC32C checksum,
-//!   then performs an `O(1) + O(|dict|)` borrowed parse without the `O(N)` per-row canonical scan.
+//!   then performs an `O(1) + O(|dict|)` zero-allocation borrowed parse without the `O(N)` per-row
+//!   canonical scan.
 //! - [`FrseBlockRef::from_bytes_trusted`]: Skips both CRC32C and the `O(N)` per-row canonical scan
-//!   for storage pages already verified by the caller's page cache, loading in `O(1) + O(|dict|)`.
+//!   for storage pages already verified by the caller's page cache, loading in `O(1) + O(|dict|)`
+//!   with zero dictionary allocation.
 //!
-//! Metadata, validity queries, clean `Direct` radix-alphabet/skeleton pruning (`might_contain*`),
-//! `Direct` `byte_len`, and clean `Direct + SkeletonNibble16` / `Direct + Empty` exact random
-//! access execute directly over the borrowed `&'a [u8]` slice with zero block materialization.
-//! Full batch decodes, general filters, zone-map statistics, and variable-offset random access
-//! lazily materialize a cached [`FrseBlock`] once on demand via [`OnceLock`].
+//! Metadata, validity queries, [`FrseBlockRef::total_raw_bytes`], clean `Direct` radix-alphabet /
+//! skeleton pruning (`might_contain*`), `Direct` / `Stride8Prefix` / `PrefixDict` `byte_len`, and
+//! clean `Direct + SkeletonNibble16` / `Direct + Empty` exact random access execute directly over
+//! the borrowed `&'a [u8]` slice with zero block materialization. Full batch decodes, general
+//! filters, zone-map statistics, and variable-offset random access lazily materialize a cached
+//! [`FrseBlock`] once on demand via [`OnceLock`].
 
 use std::ops::Range;
 use std::sync::OnceLock;
 
 use fearless_simd::{Level, dispatch};
 
-use super::wire::{HeaderFlags, parse_header_and_verify_checksum};
+use super::wire::{HeaderFlags, ReadOptions, parse_header_and_verify_checksum};
 use super::{
     AnchorMode, EXT_HAS_CHECKSUM, EXT_HAS_NULLS, EXT_KNOWN_MASK, FrseBlock, ResidualMode,
     WIRE_MAGIC, WIRE_VERSION,
 };
+use crate::codecs::mini_block::MiniBlockIds;
 use crate::codecs::radix::{Alpha16, Alpha64, NibbleSimdRegs, SkeletonSimdRegs, SkeletonTemplate};
 use crate::codecs::sym::{SeedDictionary, SymDict};
+use crate::config::{DECODE_BUFFER_PADDING, DecodeLimits};
 use crate::errors::CodecError;
 use crate::util::bitmap::is_valid_bit;
 use crate::util::bytes::next_prefix_upper_bound;
 use crate::util::crc32c::crc32c;
 use crate::util::wire::{WireReader, borrow_compact_u32_slice, read_compact_u32_at};
 
-/// Borrowed residual metadata parsed in `O(1)` from the `FRSE` header for zero-copy pruning and
-/// direct random access.
+/// Borrowed residual and framing metadata parsed in `O(1)` from the `FRSE` wire slice for
+/// zero-copy pruning, `byte_len`, `total_raw_bytes`, and direct random access.
 #[derive(Debug, Clone)]
 enum BorrowedMeta<'a> {
-    None,
     DirectEmpty {
         row_lens_width: u8,
         row_lens_raw: &'a [u8],
@@ -71,6 +76,60 @@ enum BorrowedMeta<'a> {
         row_lens_width: u8,
         row_lens_raw: &'a [u8],
     },
+    /// Borrowed `row_lens` for `Stride8Prefix` and `PrefixDict` blocks (enables `O(1)` zero-copy
+    /// `byte_len` and zero-allocation `total_raw_bytes`).
+    PrefixFramed {
+        row_lens_width: u8,
+        row_lens_raw: &'a [u8],
+    },
+    /// Borrowed anchor lengths and mini-block ID stream for `WholeDict` blocks (enables
+    /// zero-allocation `total_raw_bytes` without decompressing anchors or materializing).
+    WholeDict {
+        anchor_lens_width: u8,
+        anchor_lens_raw: &'a [u8],
+        n_anc: usize,
+        mini_block_raw: &'a [u8],
+    },
+}
+
+impl<'a> BorrowedMeta<'a> {
+    #[inline]
+    const fn borrowed_row_lens(&self) -> Option<(u8, &'a [u8])> {
+        match *self {
+            Self::DirectEmpty {
+                row_lens_width,
+                row_lens_raw,
+            }
+            | Self::DirectRaw {
+                row_lens_width,
+                row_lens_raw,
+            }
+            | Self::DirectSym {
+                row_lens_width,
+                row_lens_raw,
+            }
+            | Self::DirectNibble16 {
+                row_lens_width,
+                row_lens_raw,
+                ..
+            }
+            | Self::DirectRadix64 {
+                row_lens_width,
+                row_lens_raw,
+                ..
+            }
+            | Self::DirectSkeleton {
+                row_lens_width,
+                row_lens_raw,
+                ..
+            }
+            | Self::PrefixFramed {
+                row_lens_width,
+                row_lens_raw,
+            } => Some((row_lens_width, row_lens_raw)),
+            Self::WholeDict { .. } => None,
+        }
+    }
 }
 
 /// Zero-copy borrowed view over a serialized `FRSE` block buffer (`&'a [u8]`).
@@ -81,27 +140,30 @@ pub struct FrseBlockRef<'a> {
     num_rows: usize,
     validity: Option<&'a [u8]>,
     null_count: OnceLock<usize>,
+    total_raw_bytes: OnceLock<Result<usize, CodecError>>,
     has_checksum: bool,
     external_seed_fingerprint: Option<u128>,
     seed: Option<SeedDictionary>,
+    limits: DecodeLimits,
     meta: BorrowedMeta<'a>,
-    owned: OnceLock<FrseBlock>,
+    owned: OnceLock<Result<FrseBlock, CodecError>>,
 }
 
 impl<'a> FrseBlockRef<'a> {
     /// Untrusted, hardened deserialization into a borrowed [`FrseBlockRef`].
     ///
     /// Performs full canonical validation (and CRC32C verification if `EXT_HAS_CHECKSUM` is set)
-    /// identically to [`FrseBlock::from_bytes`], returning a typed [`CodecError`] without panicking
-    /// on any malformed input.
-    pub fn from_bytes(
-        buf: &'a [u8],
-        external_seed: Option<&SeedDictionary>,
-    ) -> Result<Self, CodecError> {
-        let owned = FrseBlock::from_bytes(buf, external_seed)?;
-        let view = Self::parse_borrowed(buf, external_seed, false)?;
-        let _ = view.null_count.set(owned.null_count);
-        let _ = view.owned.set(owned);
+    /// identically to [`FrseBlock::from_bytes`], then drops the temporary validated block so the
+    /// returned view stays unmaterialized (`is_materialized() == false`) with zero retained heap
+    /// buffers until [`Self::as_block`] or a full-decode/query method is called.
+    pub fn from_bytes(buf: &'a [u8], options: &ReadOptions<'_>) -> Result<Self, CodecError> {
+        let validated = FrseBlock::from_bytes(buf, options)?;
+        let nc = validated.null_count;
+        let total = validated.total_raw_bytes;
+        drop(validated);
+        let view = Self::parse_borrowed(buf, options, false)?;
+        let _ = view.null_count.set(nc);
+        let _ = view.total_raw_bytes.set(Ok(total));
         Ok(view)
     }
 
@@ -109,11 +171,14 @@ impl<'a> FrseBlockRef<'a> {
     ///
     /// Requires the block to carry a trailing CRC32C checksum (`EXT_HAS_CHECKSUM`), returning
     /// [`CodecError::MissingChecksum`] if absent or [`CodecError::ChecksumMismatch`] on corruption.
-    /// Skips the `O(N)` per-row canonical validation scan so metadata, alphabet pruning, and `O(1)`
-    /// borrowed random access stay fast on cold mmap pages.
+    /// Enforces [`DecodeLimits::max_rows`] immediately and retains [`DecodeLimits`] for any
+    /// subsequent materialization via [`Self::as_block`] or [`Self::to_owned_block`]. Skips the
+    /// `O(N)` per-row canonical validation scan and avoids allocating the symbol dictionary so
+    /// metadata, [`Self::total_raw_bytes`], alphabet pruning, and `O(1)` borrowed random access
+    /// stay fast on cold mmap pages.
     pub fn from_bytes_checksummed(
         buf: &'a [u8],
-        external_seed: Option<&SeedDictionary>,
+        options: &ReadOptions<'_>,
     ) -> Result<Self, CodecError> {
         let hdr = parse_header_and_verify_checksum(buf)?;
         if !hdr.has_checksum {
@@ -126,25 +191,27 @@ impl<'a> FrseBlockRef<'a> {
             hdr.num_rows,
             hdr.has_nulls,
             hdr.has_checksum,
-            external_seed,
+            options,
         )
     }
 
-    /// Trusted zero-copy load (`O(1) + O(|dict|)`, zero payload scan, zero CRC32C scan).
+    /// Trusted zero-copy load (`O(1) + O(|dict|)`, zero payload scan, zero CRC32C scan, zero
+    /// symbol-dictionary allocation).
     ///
     /// Intended for storage pages already integrity-verified by the caller's page cache or
-    /// filesystem (e.g. Parquet/Vortex page checksums). Does not perform full per-row canonical
-    /// validation until/unless [`Self::as_block`] materializes the full block.
+    /// filesystem (e.g. Parquet/Vortex page checksums). Enforces [`DecodeLimits::max_rows`]
+    /// immediately and retains [`DecodeLimits`] for any subsequent materialization, while
+    /// skipping full per-row canonical validation until/unless [`Self::as_block`] runs.
     pub fn from_bytes_trusted(
         buf: &'a [u8],
-        external_seed: Option<&SeedDictionary>,
+        options: &ReadOptions<'_>,
     ) -> Result<Self, CodecError> {
-        Self::parse_borrowed(buf, external_seed, false)
+        Self::parse_borrowed(buf, options, false)
     }
 
     fn parse_borrowed(
         buf: &'a [u8],
-        external_seed: Option<&SeedDictionary>,
+        options: &ReadOptions<'_>,
         verify_crc: bool,
     ) -> Result<Self, CodecError> {
         if verify_crc {
@@ -156,7 +223,7 @@ impl<'a> FrseBlockRef<'a> {
                 hdr.num_rows,
                 hdr.has_nulls,
                 hdr.has_checksum,
-                external_seed,
+                options,
             );
         }
         if buf.len() < 11 || buf[0..4] != WIRE_MAGIC || buf[4] != WIRE_VERSION {
@@ -188,7 +255,7 @@ impl<'a> FrseBlockRef<'a> {
             num_rows,
             has_nulls,
             has_checksum,
-            external_seed,
+            options,
         )
     }
 
@@ -200,8 +267,14 @@ impl<'a> FrseBlockRef<'a> {
         num_rows: usize,
         has_nulls: bool,
         has_checksum: bool,
-        external_seed: Option<&SeedDictionary>,
+        options: &ReadOptions<'_>,
     ) -> Result<Self, CodecError> {
+        if num_rows > options.limits.max_rows {
+            return Err(CodecError::LimitExceeded {
+                detail: "num_rows exceeds DecodeLimits::max_rows",
+            });
+        }
+        let external_seed = options.external_seed;
         let mut reader = WireReader::new(&body[11..]);
 
         // 0. Optional validity bitmap (`O(1)` borrow).
@@ -217,7 +290,7 @@ impl<'a> FrseBlockRef<'a> {
             None
         };
 
-        // 1. Seed fingerprint check or `O(|dict|)` dictionary skip/parse.
+        // 1. Seed fingerprint check or zero-allocation `SymDict::skip_wire`.
         let external_seed_fingerprint = if flags.uses_external_seed {
             let expected_fp = reader.read_u128_le()?;
             let seed = external_seed.ok_or(CodecError::MissingExternalSeed)?;
@@ -230,22 +303,32 @@ impl<'a> FrseBlockRef<'a> {
             Some(expected_fp)
         } else {
             if flags.needs_sym_dict() {
-                // Skip embedded `SymDict` in `O(|dict|)` (`<= 64 KB`).
-                let _ = SymDict::read_wire(&mut reader)?;
+                let n_syms = SymDict::skip_wire(&mut reader)?;
+                if n_syms == 0 {
+                    return Err(CodecError::CorruptBlock {
+                        detail: "SymDict required by header flags is empty",
+                    });
+                }
             }
             None
         };
 
-        // 2. Residual metadata (`O(1)`) + `Direct` borrowed row_lens / clean skeleton payload.
-        let meta = if flags.anchor_mode == AnchorMode::Direct {
-            parse_direct_borrowed_meta(reader, flags, num_rows, has_nulls)?
-        } else {
-            BorrowedMeta::None
+        // 2. Borrowed metadata (`O(1)` zero-copy across all anchor modes).
+        let meta = match flags.anchor_mode {
+            AnchorMode::Direct => parse_direct_borrowed_meta(reader, flags, num_rows, has_nulls)?,
+            AnchorMode::Stride8Prefix | AnchorMode::PrefixDict => {
+                parse_prefix_borrowed_meta(reader, flags, num_rows)?
+            }
+            AnchorMode::WholeDict => parse_whole_dict_borrowed_meta(reader, num_rows)?,
         };
 
         let null_count = OnceLock::new();
         if validity.is_none() {
             let _ = null_count.set(0);
+        }
+        let total_raw_bytes = OnceLock::new();
+        if num_rows == 0 {
+            let _ = total_raw_bytes.set(Ok(0));
         }
 
         Ok(Self {
@@ -254,9 +337,11 @@ impl<'a> FrseBlockRef<'a> {
             num_rows,
             validity,
             null_count,
+            total_raw_bytes,
             has_checksum,
             external_seed_fingerprint,
             seed: external_seed.cloned(),
+            limits: options.limits,
             meta,
             owned: OnceLock::new(),
         })
@@ -292,6 +377,67 @@ impl<'a> FrseBlockRef<'a> {
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.num_rows == 0
+    }
+
+    /// Total uncompressed string payload size in bytes across all valid rows, computed directly
+    /// from the borrowed wire buffer with **zero block materialization and zero heap allocation**.
+    ///
+    /// Callers enforcing per-page or query-engine memory budgets (e.g. rejecting decompression
+    /// bombs before calling [`Self::decode_all`] or [`Self::decode_all_into`]) can inspect this
+    /// size up front on any `Direct`, `Stride8Prefix`, `PrefixDict`, or `WholeDict` block.
+    ///
+    /// # Errors
+    /// Returns [`CodecError`] if the borrowed wire stream is truncated, corrupt, or overflows the
+    /// 32-bit uncompressed block length ceiling.
+    pub fn total_raw_bytes(&self) -> Result<usize, CodecError> {
+        self.total_raw_bytes
+            .get_or_init(|| self.compute_total_raw_bytes_borrowed())
+            .clone()
+    }
+
+    /// Minimum byte length required for the `out` slice passed to [`Self::decode_all_into`]`
+    /// (`0` for empty blocks, otherwise `total_raw_bytes + DECODE_BUFFER_PADDING`), computed
+    /// without materializing the block.
+    ///
+    /// # Errors
+    /// Propagates any wire validation error from [`Self::total_raw_bytes`].
+    pub fn decoded_buffer_len(&self) -> Result<usize, CodecError> {
+        if self.num_rows == 0 {
+            return Ok(0);
+        }
+        let raw = self.total_raw_bytes()?;
+        raw.checked_add(DECODE_BUFFER_PADDING)
+            .ok_or(CodecError::LimitExceeded {
+                detail: "decoded output buffer length overflow",
+            })
+    }
+
+    fn compute_total_raw_bytes_borrowed(&self) -> Result<usize, CodecError> {
+        if let Some((w, raw)) = self.meta.borrowed_row_lens() {
+            let mut total = 0u32;
+            for r in 0..self.num_rows {
+                let len = read_compact_u32_at(w, raw, r);
+                total = total.checked_add(len).ok_or(CodecError::CorruptBlock {
+                    detail: "compact length prefix-sum overflow",
+                })?;
+            }
+            return Ok(total as usize);
+        }
+        let BorrowedMeta::WholeDict {
+            anchor_lens_width,
+            anchor_lens_raw,
+            n_anc,
+            mini_block_raw,
+        } = self.meta
+        else {
+            unreachable!()
+        };
+        let mut reader = WireReader::new(mini_block_raw);
+        let total = MiniBlockIds::sum_wire_lengths(&mut reader, self.num_rows, n_anc, |id| {
+            read_compact_u32_at(anchor_lens_width, anchor_lens_raw, id)
+        })?;
+        reader.finish()?;
+        Ok(total)
     }
 
     /// Returns `true` if this block carries a wire validity bitmap (`EXT_HAS_NULLS`).
@@ -394,7 +540,7 @@ impl<'a> FrseBlockRef<'a> {
     #[inline]
     #[must_use]
     pub fn is_materialized(&self) -> bool {
-        self.owned.get().is_some()
+        self.owned.get().is_some_and(Result::is_ok)
     }
 
     /// Verify the block's trailing CRC32C checksum on demand.
@@ -574,8 +720,8 @@ impl<'a> FrseBlockRef<'a> {
     // O(1) ZERO-COPY RANDOM ACCESS & LAZY MATERIALIZATION
     // ============================================================================================
 
-    /// Exact uncompressed byte length of `row_id` (`O(1)` zero-copy directly from borrowed wire
-    /// slice on all `Direct` blocks).
+    /// Exact uncompressed byte length of `row_id` (`O(1)` zero-copy directly from the borrowed wire
+    /// slice on all `Direct`, `Stride8Prefix`, and `PrefixDict` blocks).
     pub fn byte_len(&self, row_id: usize) -> Result<usize, CodecError> {
         if row_id >= self.num_rows {
             return Err(CodecError::IndexOutOfBounds {
@@ -583,36 +729,10 @@ impl<'a> FrseBlockRef<'a> {
                 num_rows: self.num_rows,
             });
         }
-        match &self.meta {
-            BorrowedMeta::DirectEmpty {
-                row_lens_width,
-                row_lens_raw,
-            }
-            | BorrowedMeta::DirectRaw {
-                row_lens_width,
-                row_lens_raw,
-            }
-            | BorrowedMeta::DirectSym {
-                row_lens_width,
-                row_lens_raw,
-            }
-            | BorrowedMeta::DirectNibble16 {
-                row_lens_width,
-                row_lens_raw,
-                ..
-            }
-            | BorrowedMeta::DirectRadix64 {
-                row_lens_width,
-                row_lens_raw,
-                ..
-            }
-            | BorrowedMeta::DirectSkeleton {
-                row_lens_width,
-                row_lens_raw,
-                ..
-            } => Ok(read_compact_u32_at(*row_lens_width, row_lens_raw, row_id) as usize),
-            BorrowedMeta::None => Ok(self.as_block()?.byte_len(row_id)),
+        if let Some((w, raw)) = self.meta.borrowed_row_lens() {
+            return Ok(read_compact_u32_at(w, raw, row_id) as usize);
         }
+        Ok(self.as_block()?.byte_len(row_id))
     }
 
     /// Exact-slice `O(|row_i|)` random-access decode without `+64B` caller padding.
@@ -684,25 +804,29 @@ impl<'a> FrseBlockRef<'a> {
         self.as_block()?.decode_row_exact(row_id, dst)
     }
 
-    /// Borrow the fully materialized [`FrseBlock`], lazily deserializing and caching it once if
-    /// constructed via [`Self::from_bytes_trusted`] or [`Self::from_bytes_checksummed`].
+    /// Borrow the fully materialized [`FrseBlock`], lazily deserializing and caching it once
+    /// across concurrent readers via [`OnceLock::get_or_init`].
     pub fn as_block(&self) -> Result<&FrseBlock, CodecError> {
-        if let Some(blk) = self.owned.get() {
-            return Ok(blk);
+        match self.owned.get_or_init(|| {
+            let opts = ReadOptions::new()
+                .with_optional_seed(self.seed.as_ref())
+                .with_limits(self.limits);
+            FrseBlock::from_bytes(self.buf, &opts)
+        }) {
+            Ok(blk) => Ok(blk),
+            Err(err) => Err(err.clone()),
         }
-        let blk = FrseBlock::from_bytes(self.buf, self.seed.as_ref())?;
-        let _ = self.owned.set(blk);
-        self.owned.get().ok_or(CodecError::CorruptBlock {
-            detail: "failed to cache materialized block",
-        })
     }
 
     /// Convert (or clone) into an owned [`FrseBlock`].
     pub fn to_owned_block(&self) -> Result<FrseBlock, CodecError> {
-        if let Some(blk) = self.owned.get() {
+        if let Some(Ok(blk)) = self.owned.get() {
             return Ok(blk.clone());
         }
-        FrseBlock::from_bytes(self.buf, self.seed.as_ref())
+        let opts = ReadOptions::new()
+            .with_optional_seed(self.seed.as_ref())
+            .with_limits(self.limits);
+        FrseBlock::from_bytes(self.buf, &opts)
     }
 
     /// Decode the entire block sequentially into `out` and `row_offsets`.
@@ -713,6 +837,23 @@ impl<'a> FrseBlockRef<'a> {
     ) -> Result<(), CodecError> {
         self.as_block()?.decode_all(out, row_offsets);
         Ok(())
+    }
+
+    /// Decode the entire block sequentially into caller-sized slices without growing or
+    /// allocating output buffers.
+    ///
+    /// Inspect [`Self::decoded_buffer_len`] before calling to size `out` (and `self.num_rows() + 1`
+    /// for `row_offsets`) without materializing the block first. Returns `Ok(total_raw_bytes)`.
+    ///
+    /// # Errors
+    /// Returns [`CodecError::BufferTooSmall`] if `out` or `row_offsets` is smaller than required,
+    /// or any deserialization error if lazy materialization fails.
+    pub fn decode_all_into(
+        &self,
+        out: &mut [u8],
+        row_offsets: &mut [u32],
+    ) -> Result<usize, CodecError> {
+        self.as_block()?.decode_all_into(out, row_offsets)
     }
 
     /// Decode a contiguous range of rows into `out` and 0-based `row_offsets`.
@@ -769,6 +910,67 @@ impl<'a> FrseBlockRef<'a> {
             .filter_contains(needle, in_mask, out_bitmap);
         Ok(())
     }
+}
+
+/// Skip the serialized anchor table in `O(1)` (without allocating or decompressing) and return
+/// `(n_anc, anchor_lens_width, anchor_lens_raw)`.
+fn borrow_anchor_table_lens<'a>(
+    reader: &mut WireReader<'a>,
+) -> Result<(usize, u8, &'a [u8]), CodecError> {
+    let n_anc = reader.read_u32_le()? as usize;
+    let (w, raw_lens) = borrow_compact_u32_slice(reader, n_anc)?;
+    let wlen = reader.read_u32_le()? as usize;
+    let _raw_wire = reader.read_bytes(wlen)?;
+    Ok((n_anc, w, raw_lens))
+}
+
+/// Skip any residual metadata (`Alpha16` / `SkeletonTemplate` / `Alpha64`) before the anchor table
+/// in `Stride8Prefix` / `PrefixDict` blocks, then borrow `row_lens` in `O(1)`.
+fn parse_prefix_borrowed_meta<'a>(
+    mut reader: WireReader<'a>,
+    flags: HeaderFlags,
+    num_rows: usize,
+) -> Result<BorrowedMeta<'a>, CodecError> {
+    match flags.residual_mode {
+        ResidualMode::Nibble16 => {
+            let _ = Alpha16::read_wire(&mut reader)?;
+        }
+        ResidualMode::SkeletonNibble16 => {
+            let _ = Alpha16::read_wire(&mut reader)?;
+            let _ = SkeletonTemplate::read_wire(&mut reader)?;
+        }
+        ResidualMode::Radix64 => {
+            let _ = Alpha64::read_wire(&mut reader)?;
+        }
+        ResidualMode::Empty | ResidualMode::Sym | ResidualMode::Raw => {}
+    }
+    let _ = borrow_anchor_table_lens(&mut reader)?;
+    let (row_lens_width, row_lens_raw) = borrow_compact_u32_slice(&mut reader, num_rows)?;
+    Ok(BorrowedMeta::PrefixFramed {
+        row_lens_width,
+        row_lens_raw,
+    })
+}
+
+/// Borrow `WholeDict` anchor lengths and `MiniBlockIds` wire slice in `O(1)`.
+fn parse_whole_dict_borrowed_meta<'a>(
+    mut reader: WireReader<'a>,
+    num_rows: usize,
+) -> Result<BorrowedMeta<'a>, CodecError> {
+    let (n_anc, anchor_lens_width, anchor_lens_raw) = borrow_anchor_table_lens(&mut reader)?;
+    if num_rows > 0 && n_anc == 0 {
+        return Err(CodecError::CorruptBlock {
+            detail: "WholeDict block has rows but zero anchors",
+        });
+    }
+    let rem = reader.remaining();
+    let mini_block_raw = reader.read_bytes(rem)?;
+    Ok(BorrowedMeta::WholeDict {
+        anchor_lens_width,
+        anchor_lens_raw,
+        n_anc,
+        mini_block_raw,
+    })
 }
 
 /// Parse `O(1)` borrowed metadata (`row_lens`, radix alphabets, and clean skeleton payload) for a

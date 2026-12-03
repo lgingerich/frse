@@ -699,6 +699,7 @@ fn estimate_whole_dict_prefilter(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn select_anchor_mode<'a>(
     sample: &AnchorSample<'a>,
     num_rows: usize,
@@ -706,6 +707,7 @@ pub(super) fn select_anchor_mode<'a>(
     config: &CodecConfig,
     seed: Option<&SeedDictionary>,
     mut scratch: Option<&mut SymScratchSlot>,
+    allow_whole_dict: bool,
 ) -> AnchorChoice<'a> {
     let m = sample.radix.rows.len();
     if num_rows < 16 || m == 0 {
@@ -722,11 +724,15 @@ pub(super) fn select_anchor_mode<'a>(
     let (est_distinct, est_unique_bytes, mini_ids_wire, whole_dict_ram) =
         estimate_whole_dict_prefilter(sample, num_rows, has_nulls);
 
-    if sample.uniq_rows.len() < sample.sampled_slots && whole_dict_ram * 4 <= est_total_raw {
+    if allow_whole_dict
+        && sample.uniq_rows.len() < sample.sampled_slots
+        && whole_dict_ram * 4 <= est_total_raw
+    {
         return AnchorChoice::WholeDict;
     }
 
-    let whole_dict_viable = sample.uniq_rows.len() < sample.sampled_slots
+    let whole_dict_viable = allow_whole_dict
+        && sample.uniq_rows.len() < sample.sampled_slots
         && est_distinct < num_rows
         && (whole_dict_ram * 100 <= est_total_raw * 65 || est_distinct * 2 <= num_rows);
     let s8_sample_meta = sample.sampled_slots * compact_width(sample.stride8_max_plen as u32)

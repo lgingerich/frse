@@ -16,6 +16,7 @@ use super::{
 use crate::codecs::mini_block::{GroupKind, MiniBlockIds};
 use crate::codecs::radix::{Alpha16, Alpha64, RadixExceptions, SkeletonTemplate};
 use crate::codecs::sym::{SeedDictionary, SymDict};
+use crate::config::{DecodeLimits, WHOLE_DICT_HASH_DEDUP_LIMIT, WHOLE_DICT_HASH_INIT_CAP};
 use crate::errors::CodecError;
 use crate::util::bitmap::{is_valid_bit, validity_word};
 use crate::util::crc32c::crc32c;
@@ -23,6 +24,95 @@ use crate::util::wire::{
     CountingSink, WireReader, WireSink, read_compact_u16_slice, read_compact_u32_lens,
     write_compact_u16_slice, write_compact_u32_lens,
 };
+
+/// Options controlling [`FrseBlock::from_bytes`] and [`FrseBlockRef`](crate::FrseBlockRef)
+/// deserialization.
+///
+/// Bundles an optional external [`SeedDictionary`] with caller-enforced [`DecodeLimits`].
+///
+/// ```
+/// use frse::{DecodeLimits, FrseBlock, FrseCodec, ReadOptions};
+///
+/// let rows: Vec<&[u8]> = vec![b"alpha", b"beta"];
+/// let wire = FrseCodec::default().encode(&rows)?.to_bytes();
+///
+/// let opts = ReadOptions::default()
+///     .with_limits(DecodeLimits::default().with_max_decoded_bytes(64 << 20));
+/// let block = FrseBlock::from_bytes(&wire, &opts)?;
+/// assert_eq!(block.num_rows(), 2);
+/// # Ok::<(), frse::CodecError>(())
+/// ```
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ReadOptions<'a> {
+    pub(crate) external_seed: Option<&'a SeedDictionary>,
+    pub(crate) limits: DecodeLimits,
+}
+
+impl<'a> ReadOptions<'a> {
+    /// Construct default read options (no external seed, wire-format [`DecodeLimits`]).
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            external_seed: None,
+            limits: DecodeLimits::new(),
+        }
+    }
+
+    /// Supply an external [`SeedDictionary`] required to deserialize blocks encoded with that seed.
+    #[inline]
+    #[must_use]
+    pub const fn with_seed(mut self, seed: &'a SeedDictionary) -> Self {
+        self.external_seed = Some(seed);
+        self
+    }
+
+    /// Supply an optional external [`SeedDictionary`].
+    #[inline]
+    #[must_use]
+    pub const fn with_optional_seed(mut self, seed: Option<&'a SeedDictionary>) -> Self {
+        self.external_seed = seed;
+        self
+    }
+
+    /// Set the [`DecodeLimits`] enforced during deserialization.
+    #[inline]
+    #[must_use]
+    pub const fn with_limits(mut self, limits: DecodeLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    /// Convenience setter for [`DecodeLimits::with_max_rows`].
+    #[inline]
+    #[must_use]
+    pub const fn with_max_rows(mut self, max_rows: usize) -> Self {
+        self.limits = self.limits.with_max_rows(max_rows);
+        self
+    }
+
+    /// Convenience setter for [`DecodeLimits::with_max_decoded_bytes`].
+    #[inline]
+    #[must_use]
+    pub const fn with_max_decoded_bytes(mut self, max_decoded_bytes: usize) -> Self {
+        self.limits = self.limits.with_max_decoded_bytes(max_decoded_bytes);
+        self
+    }
+
+    /// Configured external [`SeedDictionary`], if any.
+    #[inline]
+    #[must_use]
+    pub const fn seed(&self) -> Option<&'a SeedDictionary> {
+        self.external_seed
+    }
+
+    /// Configured [`DecodeLimits`].
+    #[inline]
+    #[must_use]
+    pub const fn limits(&self) -> DecodeLimits {
+        self.limits
+    }
+}
 
 /// Decoded `FRSE` 1-byte header flags.
 ///
@@ -315,16 +405,20 @@ impl FrseBlock {
     /// [`FrseBlock::to_bytes`].
     ///
     /// Returns a typed [`CodecError`] on any truncated, corrupted, checksum-mismatched,
-    /// inconsistent, trailing, seed-mismatched, or non-canonical input without panicking. Memory
-    /// allocation is strictly bounded by the input wire size (including for `WholeDict` blocks
-    /// with huge constant runs).
-    pub fn from_bytes(
-        buf: &[u8],
-        external_seed: Option<&SeedDictionary>,
-    ) -> Result<Self, CodecError> {
+    /// inconsistent, trailing, seed-mismatched, limit-exceeded, or non-canonical input without
+    /// panicking. Memory allocation is strictly bounded by the input wire size (including for
+    /// `WholeDict` blocks with huge constant runs), and caller-supplied [`DecodeLimits`] in
+    /// `options` reject oversized blocks during parsing before any decoded output is allocated.
+    pub fn from_bytes(buf: &[u8], options: &ReadOptions<'_>) -> Result<Self, CodecError> {
         let hdr = parse_header_and_verify_checksum(buf)?;
         let flags = hdr.flags;
         let num_rows = hdr.num_rows;
+        let limits = options.limits;
+        if num_rows > limits.max_rows {
+            return Err(CodecError::LimitExceeded {
+                detail: "num_rows exceeds DecodeLimits::max_rows",
+            });
+        }
 
         let mut reader = WireReader::new(hdr.body);
         let _hdr_bytes = reader.read_bytes(11)?;
@@ -341,7 +435,7 @@ impl FrseBlock {
 
         // 1. Symbol dictionary or external 128-bit seed verification.
         let (sym_dict, external_seed_fingerprint) =
-            read_sym_dict_or_seed(&mut reader, flags, external_seed)?;
+            read_sym_dict_or_seed(&mut reader, flags, options.external_seed)?;
 
         // 2. Residual metadata.
         let alpha16 = match flags.residual_mode {
@@ -365,7 +459,8 @@ impl FrseBlock {
         let anchors = if flags.anchor_mode != AnchorMode::Direct {
             Some(read_anchor_table(
                 &mut reader,
-                flags.anchor_mode == AnchorMode::WholeDict,
+                flags.anchor_mode,
+                num_rows,
                 flags.anchor_wire_compressed,
                 sym_dict.as_deref(),
             )?)
@@ -380,8 +475,13 @@ impl FrseBlock {
                     detail: "missing WholeDict anchor table",
                 });
             };
-            let (ids, group_out_offsets, total_raw_bytes) =
-                read_whole_dict_body(reader, &anchors, num_rows, val_ref)?;
+            let (ids, group_out_offsets, total_raw_bytes) = read_whole_dict_body(
+                reader,
+                &anchors,
+                num_rows,
+                val_ref,
+                limits.max_decoded_bytes,
+            )?;
             let blk = Self {
                 num_rows,
                 total_raw_bytes,
@@ -403,42 +503,18 @@ impl FrseBlock {
         }
 
         // 4b. Framed path (`Stride8Prefix`, `PrefixDict`, or `Direct`).
-        let row_out_offsets = read_compact_u32_lens(&mut reader, num_rows)?;
-        let total_raw_bytes = row_out_offsets[num_rows] as usize;
-
-        if let Some(val) = val_ref {
-            for r in 0..num_rows {
-                if !is_valid_bit(Some(val), r) && row_len(&row_out_offsets, r) != 0 {
-                    return Err(CodecError::CorruptBlock {
-                        detail: "NULL row has non-zero uncompressed length",
-                    });
-                }
-            }
-        }
-
-        let prefix = read_prefix_frame(
-            &mut reader,
-            flags.anchor_mode,
+        let (data, total_raw_bytes) = read_framed_body(
+            reader,
+            flags,
             anchors,
             num_rows,
             val_ref,
-            &row_out_offsets,
-        )?;
-        let residuals = read_residuals(
-            &mut reader,
-            flags.residual_mode,
-            flags.has_exceptions,
-            num_rows,
-            val_ref,
-            &row_out_offsets,
-            prefix.as_ref(),
             sym_dict.as_ref(),
             alpha16,
             skeleton,
             alpha64,
+            limits.max_decoded_bytes,
         )?;
-        reader.finish()?;
-
         let blk = Self {
             num_rows,
             total_raw_bytes,
@@ -448,16 +524,73 @@ impl FrseBlock {
             zone_map: OnceLock::new(),
             sym_dict,
             external_seed_fingerprint,
-            data: BlockData::Framed {
-                prefix,
-                row_out_offsets,
-                residuals,
-            },
+            data,
             wire_bytes: buf.len(),
         };
         debug_assert_eq!(blk.compute_wire_bytes(), buf.len());
         Ok(blk)
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_framed_body(
+    mut reader: WireReader<'_>,
+    flags: HeaderFlags,
+    anchors: Option<AnchorTable>,
+    num_rows: usize,
+    val_ref: Option<&[u8]>,
+    sym_dict: Option<&Arc<SymDict>>,
+    alpha16: Option<Box<Alpha16>>,
+    skeleton: Option<Box<SkeletonTemplate>>,
+    alpha64: Option<Box<Alpha64>>,
+    max_decoded_bytes: usize,
+) -> Result<(BlockData, usize), CodecError> {
+    let row_out_offsets = read_compact_u32_lens(&mut reader, num_rows)?;
+    let total_raw_bytes = row_out_offsets[num_rows] as usize;
+    if total_raw_bytes > max_decoded_bytes {
+        return Err(CodecError::LimitExceeded {
+            detail: "decoded size exceeds DecodeLimits::max_decoded_bytes",
+        });
+    }
+    if let Some(val) = val_ref {
+        for r in 0..num_rows {
+            if !is_valid_bit(Some(val), r) && row_len(&row_out_offsets, r) != 0 {
+                return Err(CodecError::CorruptBlock {
+                    detail: "NULL row has non-zero uncompressed length",
+                });
+            }
+        }
+    }
+    let prefix = read_prefix_frame(
+        &mut reader,
+        flags.anchor_mode,
+        anchors,
+        num_rows,
+        val_ref,
+        &row_out_offsets,
+    )?;
+    let residuals = read_residuals(
+        &mut reader,
+        flags.residual_mode,
+        flags.has_exceptions,
+        num_rows,
+        val_ref,
+        &row_out_offsets,
+        prefix.as_ref(),
+        sym_dict,
+        alpha16,
+        skeleton,
+        alpha64,
+    )?;
+    reader.finish()?;
+    Ok((
+        BlockData::Framed {
+            prefix,
+            row_out_offsets,
+            residuals,
+        },
+        total_raw_bytes,
+    ))
 }
 
 fn write_residuals_wire(
@@ -560,13 +693,9 @@ fn read_whole_dict_body(
     anchors: &AnchorTable,
     num_rows: usize,
     val_ref: Option<&[u8]>,
+    max_decoded_bytes: usize,
 ) -> Result<(MiniBlockIds, Vec<u32>, usize), CodecError> {
     let n_anc = anchors.count();
-    if num_rows > 0 && n_anc == 0 {
-        return Err(CodecError::CorruptBlock {
-            detail: "WholeDict block has rows but zero anchors",
-        });
-    }
     let ids = MiniBlockIds::read_wire(&mut reader, num_rows, n_anc)?;
     reader.finish()?;
 
@@ -620,6 +749,11 @@ fn read_whole_dict_body(
                 }
             }
         }
+        if (total_acc as usize) > max_decoded_bytes {
+            return Err(CodecError::LimitExceeded {
+                detail: "decoded size exceeds DecodeLimits::max_decoded_bytes",
+            });
+        }
         group_out_offsets.push(total_acc);
     }
     Ok((ids, group_out_offsets, total_acc as usize))
@@ -640,11 +774,6 @@ fn read_prefix_frame(
                     detail: "missing Stride8Prefix anchor table",
                 });
             };
-            if anchors.count() != num_rows.div_ceil(8) {
-                return Err(CodecError::CorruptBlock {
-                    detail: "Stride8Prefix anchor count does not match ceil(num_rows / 8)",
-                });
-            }
             let prefix_lens = read_compact_u16_slice(reader, num_rows)?;
             for (r, &plen) in prefix_lens.iter().enumerate() {
                 let p = usize::from(plen);
@@ -666,16 +795,6 @@ fn read_prefix_frame(
                     detail: "missing PrefixDict anchor table",
                 });
             };
-            if anchors.count() == 0 || anchors.count() > 256 {
-                return Err(CodecError::CorruptBlock {
-                    detail: "PrefixDict anchor count must be in 1..=256",
-                });
-            }
-            if anchors.len_of(0) != 0 {
-                return Err(CodecError::CorruptBlock {
-                    detail: "PrefixDict anchor 0 must be the empty prefix",
-                });
-            }
             let row_anchors = reader.read_bytes(num_rows)?.to_vec();
             let n_anc = anchors.count();
             for (r, &aid) in row_anchors.iter().enumerate() {
@@ -714,14 +833,122 @@ fn write_anchor_table(anchors: &AnchorTable, out: &mut impl WireSink) {
     out.extend_bytes(wire);
 }
 
+/// Validate `WholeDict` anchor uniqueness and compute `max_len` with bounded auxiliary memory.
+///
+/// - Pigeonhole pre-checks reject `> 1` empty anchors, `> 256` 1-byte anchors, or `> 65_536`
+///   2-byte anchors in zero bytes of extra memory.
+/// - Moderate tables (`<= WHOLE_DICT_HASH_DEDUP_LIMIT`) grow a `HashSet` lazily from a small
+///   initial capacity (`<= WHOLE_DICT_HASH_INIT_CAP`), failing fast on early duplicates.
+/// - Large tables probe the first `WHOLE_DICT_HASH_INIT_CAP` anchors for early duplicates, then
+///   sort compact 4-byte `u32` indices (`~7x` smaller than `HashSet<&[u8]>`).
+fn validate_whole_dict_unique(
+    data: &[u8],
+    offsets: &[u32],
+    n_anc: usize,
+) -> Result<usize, CodecError> {
+    let mut max_len = 0usize;
+    let mut len0 = 0usize;
+    let mut len1 = 0usize;
+    let mut len2 = 0usize;
+    for w in offsets.windows(2) {
+        let l = (w[1] - w[0]) as usize;
+        max_len = max_len.max(l);
+        match l {
+            0 => len0 += 1,
+            1 => len1 += 1,
+            2 => len2 += 1,
+            _ => {}
+        }
+    }
+    if len0 > 1 || len1 > 256 || len2 > 65_536 {
+        return Err(CodecError::CorruptBlock {
+            detail: "WholeDict anchor table contains duplicate values",
+        });
+    }
+    if n_anc <= 1 {
+        return Ok(max_len);
+    }
+
+    let anc_slice =
+        |idx: usize| -> &[u8] { &data[offsets[idx] as usize..offsets[idx + 1] as usize] };
+
+    if n_anc <= WHOLE_DICT_HASH_DEDUP_LIMIT {
+        let mut seen = HashSet::with_capacity(n_anc.min(WHOLE_DICT_HASH_INIT_CAP));
+        for i in 0..n_anc {
+            if !seen.insert(anc_slice(i)) {
+                return Err(CodecError::CorruptBlock {
+                    detail: "WholeDict anchor table contains duplicate values",
+                });
+            }
+        }
+        return Ok(max_len);
+    }
+
+    // Quick bounded HashSet probe to catch early duplicates in O(1) memory/time.
+    let probe_n = n_anc.min(WHOLE_DICT_HASH_INIT_CAP);
+    let mut probe = HashSet::with_capacity(probe_n);
+    for i in 0..probe_n {
+        if !probe.insert(anc_slice(i)) {
+            return Err(CodecError::CorruptBlock {
+                detail: "WholeDict anchor table contains duplicate values",
+            });
+        }
+    }
+    drop(probe);
+
+    // Compact 4B/entry index sort for very large anchor tables.
+    let mut order: Vec<u32> = (0..n_anc as u32).collect();
+    order.sort_unstable_by(|&a, &b| anc_slice(a as usize).cmp(anc_slice(b as usize)));
+    for pair in order.windows(2) {
+        if anc_slice(pair[0] as usize) == anc_slice(pair[1] as usize) {
+            return Err(CodecError::CorruptBlock {
+                detail: "WholeDict anchor table contains duplicate values",
+            });
+        }
+    }
+    Ok(max_len)
+}
+
 pub(super) fn read_anchor_table(
     reader: &mut WireReader<'_>,
-    is_whole_dict: bool,
+    anchor_mode: AnchorMode,
+    num_rows: usize,
     wire_compressed: bool,
     sym_dict: Option<&SymDict>,
 ) -> Result<AnchorTable, CodecError> {
     let n_anc = reader.read_u32_le()? as usize;
+    // Validate structural anchor counts BEFORE reading offsets or allocating/decompressing data.
+    match anchor_mode {
+        AnchorMode::WholeDict => {
+            if num_rows > 0 && n_anc == 0 {
+                return Err(CodecError::CorruptBlock {
+                    detail: "WholeDict block has rows but zero anchors",
+                });
+            }
+        }
+        AnchorMode::Stride8Prefix => {
+            if n_anc != num_rows.div_ceil(8) {
+                return Err(CodecError::CorruptBlock {
+                    detail: "Stride8Prefix anchor count does not match ceil(num_rows / 8)",
+                });
+            }
+        }
+        AnchorMode::PrefixDict => {
+            if n_anc == 0 || n_anc > 256 {
+                return Err(CodecError::CorruptBlock {
+                    detail: "PrefixDict anchor count must be in 1..=256",
+                });
+            }
+        }
+        AnchorMode::Direct => unreachable!(),
+    }
+
     let offsets = read_compact_u32_lens(reader, n_anc)?;
+    if anchor_mode == AnchorMode::PrefixDict && offsets[1] != 0 {
+        return Err(CodecError::CorruptBlock {
+            detail: "PrefixDict anchor 0 must be the empty prefix",
+        });
+    }
     let wlen = reader.read_u32_le()? as usize;
     let raw_wire = reader.read_bytes(wlen)?;
     let raw_anc_len = offsets[n_anc] as usize;
@@ -762,23 +989,15 @@ pub(super) fn read_anchor_table(
         (buf, None)
     };
 
-    let mut max_len = 0usize;
-    if is_whole_dict {
-        let mut seen = HashSet::with_capacity(n_anc);
-        for i in 0..n_anc {
-            let s = &data[offsets[i] as usize..offsets[i + 1] as usize];
-            if !seen.insert(s) {
-                return Err(CodecError::CorruptBlock {
-                    detail: "WholeDict anchor table contains duplicate values",
-                });
-            }
-            max_len = max_len.max(s.len());
-        }
+    let max_len = if anchor_mode == AnchorMode::WholeDict {
+        validate_whole_dict_unique(&data, &offsets, n_anc)?
     } else {
-        for w in offsets.windows(2) {
-            max_len = max_len.max((w[1] - w[0]) as usize);
-        }
-    }
+        offsets
+            .windows(2)
+            .map(|w| (w[1] - w[0]) as usize)
+            .max()
+            .unwrap_or(0)
+    };
 
     Ok(AnchorTable {
         data,
