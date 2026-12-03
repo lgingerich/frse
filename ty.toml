@@ -1,4 +1,0 @@
-# The only Python in this repo is mini_frse/, whose modules import each other as siblings.
-# Without this, ty adds the Rust src/ directory as a search path and resolves `block` to src/block/.
-[environment]
-root = ["mini_frse"]

@@ -1,7 +1,7 @@
 """Main entrypoint and guided tour of `mini_frse`.
 
 Start here to run the 9-regime walkthrough + roundtrip verifier, or follow the pipeline:
-    1. `block.py`       — Top-level `encode_block` and `O(1)` 1-hop `MiniFrseBlock.decode_row`
+    1. `frse_block.py`  — Top-level `encode_block` and `O(1)` 1-hop `MiniFrseBlock.decode_row`
     2. `selection.py`   — Phase 1 sample-based MDL selection (32-row chunks, Chao2, holdout LCP)
     3. `residual.py`    — Phase 2 uniform residual coding (`Empty`, `Skeleton`, `Radix`, `Symbol`, `Raw`)
     4. `symbol.py`      — Zero-escape `U8`/`U12` `SymbolTable` + 4-round conflict-aware trainer
@@ -17,8 +17,8 @@ from __future__ import annotations
 
 import random
 
-from block import encode_block
 from common import AnchorMode, ResidualMode
+from frse_block import encode_block
 
 
 def make_example_datasets() -> list[tuple[str, list[bytes]]]:
