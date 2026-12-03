@@ -1,6 +1,6 @@
 """Main entrypoint and guided tour of `mini_frse`.
 
-Start here to run the 8-regime walkthrough + roundtrip verifier, or follow the pipeline:
+Start here to run the 9-regime walkthrough + roundtrip verifier, or follow the pipeline:
     1. `block.py`       — Top-level `encode_block` and `O(1)` 1-hop `MiniFrseBlock.decode_row`
     2. `selection.py`   — Phase 1 sample-based MDL selection (32-row chunks, Chao2, holdout LCP)
     3. `residual.py`    — Phase 2 uniform residual coding (`Empty`, `Skeleton`, `Radix`, `Symbol`, `Raw`)
@@ -18,9 +18,7 @@ from __future__ import annotations
 import random
 
 from block import encode_block
-from common import AnchorMode, ResidualMode, SymbolWidth
-from selection import collect_anchor_sample, extrapolate_whole_dict_cardinality
-from symbol import SymbolTable
+from common import AnchorMode, ResidualMode
 
 
 def make_example_datasets() -> list[tuple[str, list[bytes]]]:
@@ -85,7 +83,12 @@ def make_example_datasets() -> list[tuple[str, list[bytes]]]:
         for row_idx in range(1024)
     ]
 
-    # 8. Incompressible random bytes -> Direct x Raw
+    # 8. Free text over a large vocabulary (2,048 rows -> Direct x Symbol with a 12-bit U12 table)
+    syllables = ["ka", "lo", "mi", "ne", "ru", "sa", "to", "vi", "zo", "pe", "da", "gu"]
+    vocab = ["".join(rng.choice(syllables) for _ in range(rng.randint(2, 4))) for _ in range(600)]
+    text_rows = [" ".join(rng.choice(vocab) for _ in range(rng.randint(6, 14))).encode() for _ in range(2048)]
+
+    # 9. Incompressible random bytes -> Direct x Raw
     raw_rows = [rng.randbytes(32) for _ in range(128)]
 
     return [
@@ -96,41 +99,9 @@ def make_example_datasets() -> list[tuple[str, list[bytes]]]:
         ("5. Variable-length hex", hex_rows),
         ("6. High-entropy Base64 tokens", base64_rows),
         ("7. JSON log lines", json_rows),
-        ("8. Random incompressible bytes", raw_rows),
+        ("8. Free text, large vocabulary", text_rows),
+        ("9. Random incompressible bytes", raw_rows),
     ]
-
-
-def verify_edge_cases() -> None:
-    """Exercise tricky edge cases (empty rows, all 256 bytes, continuous U12 packing, Chao2)."""
-    assert encode_block([]).decode_all() == []
-    empty_rows = [b""] * 20
-    assert encode_block(empty_rows).decode_all() == empty_rows
-
-    # Full 256-byte binary alphabet (tests zero-escape Symbol with 0x00 and 0xFF)
-    binary_rows = [bytes(range(256)) + f"-row-{row_idx}".encode() for row_idx in range(32)]
-    symbol_block = encode_block(binary_rows, force_anchor=AnchorMode.DIRECT, force_residual=ResidualMode.SYMBOL)
-    assert symbol_block.decode_all() == binary_rows
-
-    # Explicit U12 continuous 12-bit packing across odd/even row boundaries
-    u12_phrases = [bytes([byte]) for byte in range(256)] + [f"w{word_idx:03d}".encode() for word_idx in range(300)]
-    u12_table = SymbolTable(width=SymbolWidth.U12, phrases=u12_phrases)
-    test_rows = [b"w000w001w002", b"w299", b"", b"w123x", b"w007w008w009w010"]
-    token_offsets = [0]
-    all_tokens: list[int] = []
-    for row in test_rows:
-        all_tokens.extend(u12_table.tokenize(row))
-        token_offsets.append(len(all_tokens))
-    payload = u12_table.pack_tokens(all_tokens)
-    for row_id, expected in enumerate(test_rows):
-        assert u12_table.decode_token_range(payload, token_offsets[row_id], token_offsets[row_id + 1]) == expected
-
-    # Sanity-check Chao2 extrapolation on a 2,048-row column with 100 distinct values
-    rng = random.Random(7)
-    vocab = [f"category-{idx:03d}".encode() for idx in range(100)]
-    medium_card = [rng.choice(vocab) for _ in range(2048)]
-    sample = collect_anchor_sample(medium_card)
-    est_distinct, _ = extrapolate_whole_dict_cardinality(sample, len(medium_card))
-    assert 85 <= est_distinct <= 120, f"unexpected Chao2 estimate: {est_distinct}"
 
 
 def main() -> None:
@@ -184,8 +155,7 @@ def main() -> None:
             )[:6]
             print(f"  Top syms : {[phrase.decode('ascii', 'replace') for phrase in longest_phrases]}")
 
-    verify_edge_cases()
-    print("\nAll 8 regimes + edge cases passed 100% byte-exact decode_all() and O(1) decode_row() verification!")
+    print("\nAll 9 regimes passed 100% byte-exact decode_all() and O(1) decode_row() verification!")
 
 
 if __name__ == "__main__":

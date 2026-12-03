@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from common import AnchorMode, ResidualMode, compact_width, lcp_len
 from mini_block import MiniBlockIds
 from residual import ResidualData, encode_residuals
-from selection import mine_frequent_prefixes, select_anchor_mode
+from selection import select_anchor_mode
 from symbol import SymbolTable, train_symbol_table
 
 
@@ -175,9 +175,7 @@ def _encode_whole_dictionary(rows: list[bytes], sampled_rows: int) -> MiniFrseBl
     )
 
 
-def _encode_stride8_prefix(
-    rows: list[bytes], force_residual: ResidualMode | str | None, sampled_rows: int
-) -> MiniFrseBlock:
+def _encode_stride8_prefix(rows: list[bytes], sampled_rows: int) -> MiniFrseBlock:
     anchors: list[bytes] = []
     prefix_lens: list[int] = []
     residuals: list[bytes] = []
@@ -190,7 +188,7 @@ def _encode_stride8_prefix(
             prefix_lens.append(prefix_len)
             residuals.append(row[prefix_len:])
     # Pass `extra_anchors=anchors` so a SymbolTable trained for residuals also covers the anchors
-    residual = encode_residuals(residuals, extra_anchors=anchors, force_mode=force_residual)
+    residual = encode_residuals(residuals, extra_anchors=anchors)
     return MiniFrseBlock(
         anchor_mode=AnchorMode.STRIDE8_PREFIX,
         row_count=len(rows),
@@ -206,7 +204,6 @@ def _encode_stride8_prefix(
 def _encode_prefix_dictionary(
     rows: list[bytes],
     prefixes: list[bytes],
-    force_residual: ResidualMode | str | None,
     sampled_rows: int,
 ) -> MiniFrseBlock:
     anchors = [b"", *prefixes]  # Slot 0 is always b"" so unmatched rows need no special sentinel
@@ -220,7 +217,7 @@ def _encode_prefix_dictionary(
         else:
             row_anchors.append(0)
             residuals.append(row)
-    residual = encode_residuals(residuals, extra_anchors=prefixes, force_mode=force_residual)
+    residual = encode_residuals(residuals, extra_anchors=prefixes)
     return MiniFrseBlock(
         anchor_mode=AnchorMode.PREFIX_DICTIONARY,
         row_count=len(rows),
@@ -233,8 +230,8 @@ def _encode_prefix_dictionary(
     )
 
 
-def _encode_direct(rows: list[bytes], force_residual: ResidualMode | str | None, sampled_rows: int) -> MiniFrseBlock:
-    residual = encode_residuals(rows, force_mode=force_residual)
+def _encode_direct(rows: list[bytes], sampled_rows: int) -> MiniFrseBlock:
+    residual = encode_residuals(rows)
     return MiniFrseBlock(
         anchor_mode=AnchorMode.DIRECT,
         row_count=len(rows),
@@ -245,32 +242,17 @@ def _encode_direct(rows: list[bytes], force_residual: ResidualMode | str | None,
     )
 
 
-def encode_block(
-    rows: list[bytes],
-    force_anchor: AnchorMode | str | None = None,
-    force_residual: ResidualMode | str | None = None,
-) -> MiniFrseBlock:
+def encode_block(rows: list[bytes]) -> MiniFrseBlock:
     """Encode a block: choose Phase-1 mode via sample-based MDL, then encode the full block once."""
     if not rows:
         return MiniFrseBlock(AnchorMode.DIRECT, 0, 0, ResidualData(ResidualMode.EMPTY, 0))
 
-    if force_anchor is not None:
-        forced_anchor = AnchorMode(force_anchor)
-        if forced_anchor == AnchorMode.WHOLE_DICTIONARY:
-            return _encode_whole_dictionary(rows, sampled_rows=0)
-        if forced_anchor == AnchorMode.STRIDE8_PREFIX:
-            return _encode_stride8_prefix(rows, force_residual, sampled_rows=0)
-        if forced_anchor == AnchorMode.PREFIX_DICTIONARY:
-            prefixes = mine_frequent_prefixes(rows[:512], len(rows))
-            return _encode_prefix_dictionary(rows, prefixes, force_residual, sampled_rows=0)
-        return _encode_direct(rows, force_residual, sampled_rows=0)
-
     # Phase 1 selection happens on <= 512 sampled rows, so the full block is only encoded once!
-    choice = select_anchor_mode(rows, force_residual=force_residual)
+    choice = select_anchor_mode(rows)
     if choice.mode == AnchorMode.WHOLE_DICTIONARY:
         return _encode_whole_dictionary(rows, choice.sampled_rows)
     if choice.mode == AnchorMode.STRIDE8_PREFIX:
-        return _encode_stride8_prefix(rows, force_residual, choice.sampled_rows)
+        return _encode_stride8_prefix(rows, choice.sampled_rows)
     if choice.mode == AnchorMode.PREFIX_DICTIONARY:
-        return _encode_prefix_dictionary(rows, choice.prefixes, force_residual, choice.sampled_rows)
-    return _encode_direct(rows, force_residual, choice.sampled_rows)
+        return _encode_prefix_dictionary(rows, choice.prefixes, choice.sampled_rows)
+    return _encode_direct(rows, choice.sampled_rows)

@@ -4,7 +4,7 @@ A small, pure-Python version of [FRSE](../README.md), written for learning. It i
 
 ```bash
 cd mini_frse
-uv run main.py   # encodes 8 kinds of string columns and verifies every row decodes back
+uv run main.py   # encodes 9 kinds of string columns and verifies every row decodes back
 ```
 
 ## How it maps to the Rust code

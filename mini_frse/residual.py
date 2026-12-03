@@ -124,7 +124,6 @@ class ResidualData:
 def encode_residuals(
     residuals: list[bytes],
     extra_anchors: list[bytes] | None = None,
-    force_mode: ResidualMode | str | None = None,
     target_raw_bytes: int = 0,
     train_rounds: int = 4,
     full_row_count: int | None = None,
@@ -138,9 +137,8 @@ def encode_residuals(
     row_count = len(residuals)
     eval_row_count = full_row_count if full_row_count is not None else row_count
     total_raw_bytes = sum(len(row) for row in residuals)
-    forced = ResidualMode(force_mode) if force_mode is not None else None
 
-    if total_raw_bytes == 0 and forced in (None, ResidualMode.EMPTY):
+    if total_raw_bytes == 0:
         return ResidualData(mode=ResidualMode.EMPTY, row_count=row_count)
 
     def make_raw() -> ResidualData:
@@ -158,7 +156,7 @@ def encode_residuals(
         alphabet, skeleton = discovered
         inverse = {byte: digit for digit, byte in enumerate(alphabet)}
         meta_bytes = 16 + 9 + skeleton.const_mask.bit_count()
-        ceiling_bytes = total_raw_bytes + 4 if forced is None else (1 << 60)
+        ceiling_bytes = total_raw_bytes + 4
         encoded = encode_with_pfor_exceptions(
             residuals,
             total_raw_bytes,
@@ -186,7 +184,7 @@ def encode_residuals(
         if alphabet is None:
             return None
         inverse = {byte: digit for digit, byte in enumerate(alphabet)}
-        ceiling_bytes = total_raw_bytes + 4 if forced is None else (1 << 60)
+        ceiling_bytes = total_raw_bytes + 4
         encoded = encode_with_pfor_exceptions(
             residuals,
             total_raw_bytes,
@@ -213,7 +211,7 @@ def encode_residuals(
         if alphabet is None:
             return None
         inverse = {byte: digit for digit, byte in enumerate(alphabet)}
-        ceiling_bytes = total_raw_bytes + 4 if forced is None else (1 << 60)
+        ceiling_bytes = total_raw_bytes + 4
         encoded = encode_with_pfor_exceptions(
             residuals,
             total_raw_bytes,
@@ -258,19 +256,6 @@ def encode_residuals(
             offsets=token_offsets,
             symbol_table=symbol_table,
         )
-
-    if forced is not None:
-        builders = {
-            ResidualMode.SKELETON_NIBBLE16: try_skeleton,
-            ResidualMode.NIBBLE16: try_nibble16,
-            ResidualMode.RADIX64: try_radix64,
-            ResidualMode.SYMBOL: try_symbol,
-            ResidualMode.RAW: make_raw,
-        }
-        residual = builders[forced]()
-        if residual is None:
-            raise ValueError(f"ResidualMode {forced!r} cannot represent this input")
-        return residual
 
     # Automatic rate-ordered + MDL selection:
     # 1. Try 4-bit algebraic codecs first (<4 or 4 bits/char beats Symbol on structured IDs)

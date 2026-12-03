@@ -23,7 +23,7 @@ from __future__ import annotations
 from bisect import bisect_right
 from dataclasses import dataclass
 
-from common import AnchorMode, ResidualMode, ceil_div, compact_width, lcp_len
+from common import AnchorMode, ceil_div, compact_width, lcp_len
 from residual import encode_residuals
 from symbol import SymbolTable, train_symbol_table
 
@@ -265,10 +265,7 @@ def _estimate_anchor_payload_wire(
     return raw_full
 
 
-def select_anchor_mode(
-    rows: list[bytes],
-    force_residual: ResidualMode | str | None = None,
-) -> AnchorChoice:
+def select_anchor_mode(rows: list[bytes]) -> AnchorChoice:
     """Sample-based MDL selector choosing `WholeDictionary`, `Stride8Prefix`, `PrefixDictionary`, or `Direct`."""
     row_count = len(rows)
     if row_count < 16:
@@ -324,7 +321,6 @@ def select_anchor_mode(
     # --- Candidate 0: Direct (baseline) ---
     direct_res = encode_residuals(
         eval_rows,
-        force_mode=force_residual,
         target_raw_bytes=round(sum(len(row) for row in eval_rows) * eval_scale),
         train_rounds=probe_rounds,
         full_row_count=row_count,
@@ -364,7 +360,6 @@ def select_anchor_mode(
         s8_res = encode_residuals(
             s8_residuals,
             extra_anchors=s8_anchors,
-            force_mode=force_residual,
             target_raw_bytes=round(sum(len(row) for row in s8_residuals) * eval_scale),
             train_rounds=probe_rounds,
             full_row_count=row_count,
@@ -398,7 +393,6 @@ def select_anchor_mode(
         pd_res = encode_residuals(
             pd_residuals,
             extra_anchors=mined_prefixes,
-            force_mode=force_residual,
             target_raw_bytes=round(sum(len(row) for row in pd_residuals) * eval_scale),
             train_rounds=probe_rounds,
             full_row_count=row_count,
