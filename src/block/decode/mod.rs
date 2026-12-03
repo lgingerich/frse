@@ -25,7 +25,7 @@ use crate::codecs::radix::{
     NibbleSimdRegs, Radix64SimdRegs, SkeletonSimdRegs, decode_nibble16_simd, decode_radix64_simd,
 };
 use crate::config::DECODE_BUFFER_PADDING;
-use crate::errors::CodecError;
+use crate::errors::{CodecError, RowError};
 use crate::util::bitmap::is_valid_bit;
 
 #[inline(always)]
@@ -229,46 +229,82 @@ impl FrseBlock {
     /// Returns `None` if `row_id` is `NULL`, or `Some(len)` with the exact decoded byte length
     /// (bytes of `dst` past `len` are scratch space for fixed-width SIMD stores).
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Panics if `row_id >= self.num_rows()`, or if `row_id` is valid and
-    /// `dst.len() < self.byte_len(row_id) + 64`.
+    /// Returns [`RowError::OutOfBounds`] if `row_id >= self.num_rows()`, and
+    /// [`RowError::BufferTooSmall`] if `row_id` is valid and
+    /// `dst.len() < self.byte_len(row_id) + DECODE_BUFFER_PADDING`.
     #[inline(always)]
-    pub fn decode_row_into_slice(&self, row_id: usize, dst: &mut [u8]) -> Option<usize> {
-        if self.validity.is_some() {
-            assert!(row_id < self.num_rows, "row_id out of bounds");
-            if !is_valid_bit(self.validity.as_deref(), row_id) {
-                return None;
-            }
+    pub fn decode_row_into_slice(
+        &self,
+        row_id: usize,
+        dst: &mut [u8],
+    ) -> Result<Option<usize>, RowError> {
+        if !self.is_valid(row_id)? {
+            return Ok(None);
         }
-        Some(self.decode_valid_row_into_slice(row_id, dst))
+        self.decode_valid_row_impl::<true>(row_id, dst).map(Some)
     }
 
-    /// Inner unchecked-validity helper for `decode_row_into_slice` (zero overhead when non-null).
+    /// Inner helper for `decode_row_into_slice`: the caller guarantees `row_id` is in bounds and
+    /// non-null and that `dst` holds the row plus `DECODE_BUFFER_PADDING` bytes.
     #[inline(always)]
     pub(super) fn decode_valid_row_into_slice(&self, row_id: usize, dst: &mut [u8]) -> usize {
+        match self.decode_valid_row_impl::<false>(row_id, dst) {
+            Ok(len) => len,
+            Err(_) => unreachable!("the unchecked decode never reports a short buffer"),
+        }
+    }
+
+    /// Decode in-bounds, non-null `row_id` into `dst`.
+    ///
+    /// With `CHECK_BUFFER`, a `dst` shorter than the row plus `DECODE_BUFFER_PADDING` is rejected
+    /// before anything is written. Without it the caller guarantees the size and no length is
+    /// loaded just for the check. Each arm checks where it already knows the row length, so the
+    /// check never repeats a dictionary or offset lookup.
+    #[inline(always)]
+    fn decode_valid_row_impl<const CHECK_BUFFER: bool>(
+        &self,
+        row_id: usize,
+        dst: &mut [u8],
+    ) -> Result<usize, RowError> {
+        let dst_len = dst.len();
+        let check_fits = |len: usize| {
+            let required = len.saturating_add(DECODE_BUFFER_PADDING);
+            if dst_len >= required {
+                Ok(())
+            } else {
+                Err(RowError::buffer_too_small(required))
+            }
+        };
         match &self.data {
             BlockData::WholeDict { anchors, ids, .. } => {
                 let id = ids.get(row_id) as usize;
                 let s = anchors.offsets[id] as usize;
                 let len = anchors.offsets[id + 1] as usize - s;
+                if CHECK_BUFFER {
+                    check_fits(len)?;
+                }
                 copy_padded_slice(&anchors.data[s..], len, dst);
-                len
+                Ok(len)
             }
             BlockData::Framed {
                 prefix: None,
+                row_out_offsets,
                 residuals:
                     ResidualData::Sym {
                         dict,
                         offsets,
                         payload,
                     },
-                ..
             } => {
-                // Ultra-fast 1-hop Direct+Sym path: zero `row_out_offsets` load.
+                if CHECK_BUFFER {
+                    check_fits(row_len(row_out_offsets, row_id))?;
+                }
+                // Ultra-fast 1-hop Direct+Sym path: zero `row_out_offsets` load when unchecked.
                 let ts = offsets[row_id] as usize;
                 let te = offsets[row_id + 1] as usize;
-                dict.decode_ra_tokens(payload, ts, te, dst)
+                Ok(dict.decode_ra_tokens(payload, ts, te, dst))
             }
             BlockData::Framed {
                 prefix,
@@ -276,8 +312,11 @@ impl FrseBlock {
                 residuals,
             } => {
                 let total_len = row_len(row_out_offsets, row_id);
+                if CHECK_BUFFER {
+                    check_fits(total_len)?;
+                }
                 if total_len == 0 {
-                    return 0;
+                    return Ok(0);
                 }
                 let plen = prefix
                     .as_ref()
@@ -292,7 +331,7 @@ impl FrseBlock {
                         &mut dst[plen..],
                     );
                 }
-                total_len
+                Ok(total_len)
             }
         }
     }
@@ -320,7 +359,7 @@ impl FrseBlock {
         if !is_valid_bit(self.validity.as_deref(), row_id) {
             return Ok(None);
         }
-        let total_len = self.byte_len(row_id);
+        let total_len = self.row_byte_len(row_id);
         if dst.len() < total_len {
             return Err(CodecError::BufferTooSmall {
                 required: total_len,
@@ -366,26 +405,30 @@ impl FrseBlock {
     /// Returns `true` if `row_id` is non-null (writing its bytes into `out`), or `false` if
     /// `row_id` is `NULL` (clearing `out`).
     ///
-    /// # Panics
-    /// Panics if `row_id >= self.num_rows()`.
+    /// # Errors
+    /// Returns [`RowError::OutOfBounds`] if `row_id >= self.num_rows()`.
     #[inline]
-    pub fn decode_row(&self, row_id: usize, out: &mut Vec<u8>) -> bool {
-        if self.validity.is_some() {
-            assert!(row_id < self.num_rows, "row_id out of bounds");
-            if !is_valid_bit(self.validity.as_deref(), row_id) {
-                out.clear();
-                return false;
-            }
+    pub fn decode_row(&self, row_id: usize, out: &mut Vec<u8>) -> Result<bool, RowError> {
+        if !self.is_valid(row_id)? {
+            out.clear();
+            return Ok(false);
         }
+        self.decode_valid_row(row_id, out);
+        Ok(true)
+    }
+
+    /// Decode `row_id` into `out`; the caller guarantees it is in bounds and non-null.
+    #[inline]
+    pub(super) fn decode_valid_row(&self, row_id: usize, out: &mut Vec<u8>) {
         if let BlockData::WholeDict { anchors, ids, .. } = &self.data {
             out.clear();
             out.extend_from_slice(anchors.slice(ids.get(row_id) as usize));
-            return true;
+            return;
         }
-        let total_len = self.byte_len(row_id);
+        let total_len = self.row_byte_len(row_id);
         if total_len == 0 {
             out.clear();
-            return true;
+            return;
         }
         let Some(needed) = total_len.checked_add(DECODE_BUFFER_PADDING) else {
             panic!("decoded row buffer length overflow");
@@ -395,7 +438,6 @@ impl FrseBlock {
         }
         let len = self.decode_valid_row_into_slice(row_id, out);
         out.truncate(len);
-        true
     }
 }
 

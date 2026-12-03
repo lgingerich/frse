@@ -619,12 +619,12 @@ fn batch_hashing_matches_row_hashing_and_custom_hasher() {
                 Some(_) => {
                     assert_eq!(
                         Some(hashes[i]),
-                        blk.hash_row(i),
+                        blk.hash_row(i).unwrap(),
                         "{name}: hash_all vs hash_row {i}"
                     );
                 }
                 None => {
-                    assert_eq!(blk.hash_row(i), None, "{name}: NULL hash_row");
+                    assert_eq!(blk.hash_row(i).unwrap(), None, "{name}: NULL hash_row");
                     assert_eq!(hashes[i], 0, "{name}: NULL hash_all slot");
                 }
             }

@@ -134,9 +134,9 @@ proptest! {
 
         let mut row_buf = Vec::new();
         for (i, want) in col.iter().enumerate() {
-            prop_assert_eq!(rt.is_valid(i), want.is_some());
+            prop_assert_eq!(rt.is_valid(i).unwrap(), want.is_some());
             let got = &out[offs[i] as usize..offs[i + 1] as usize];
-            let valid = rt.decode_row(i, &mut row_buf);
+            let valid = rt.decode_row(i, &mut row_buf).unwrap();
             let mut exact = vec![0u8; want.as_ref().map_or(0, Vec::len)];
             let exact_res = rt.decode_row_exact(i, &mut exact).unwrap();
             let mut ref_exact = vec![0u8; want.as_ref().map_or(0, Vec::len)];

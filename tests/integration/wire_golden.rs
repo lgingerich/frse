@@ -263,10 +263,10 @@ fn golden_binary_wire_vectors_match_spec() {
     assert_eq!(v2_rt.min_value(), Some(b"bye".as_slice()));
     assert_eq!(v2_rt.max_value(), Some(b"hi".as_slice()));
     let mut row = Vec::new();
-    assert!(v2_rt.decode_row(0, &mut row));
+    assert!(v2_rt.decode_row(0, &mut row).unwrap());
     assert_eq!(row, b"hi");
-    assert!(!v2_rt.decode_row(1, &mut row));
-    assert!(v2_rt.decode_row(2, &mut row));
+    assert!(!v2_rt.decode_row(1, &mut row).unwrap());
+    assert!(v2_rt.decode_row(2, &mut row).unwrap());
     assert_eq!(row, b"bye");
 
     // Vector 3: WholeDict, 16 alternating ["alpha", "beta", ...] rows (43 bytes).
@@ -281,9 +281,9 @@ fn golden_binary_wire_vectors_match_spec() {
     assert_eq!(v3_blk.to_bytes(), v3_golden, "Vector 3 (WholeDict) drift");
     let v3_rt = FrseBlock::from_bytes(&v3_golden, &ReadOptions::default()).unwrap();
     assert_eq!(v3_rt.num_rows(), 16);
-    assert!(v3_rt.eq(0, b"alpha"));
-    assert!(v3_rt.eq(1, b"beta"));
-    assert!(v3_rt.eq(15, b"beta"));
+    assert!(v3_rt.eq(0, b"alpha").unwrap());
+    assert!(v3_rt.eq(1, b"beta").unwrap());
+    assert!(v3_rt.eq(15, b"beta").unwrap());
 
     // Vector 4: Direct + SkeletonNibble16, 10 structured hex rows with '-' skeleton (134 bytes).
     let v4_golden = hex_decode(
@@ -317,7 +317,7 @@ fn golden_binary_wire_vectors_match_spec() {
     );
     let v4_rt = FrseBlock::from_bytes(&v4_golden, &ReadOptions::default()).unwrap();
     for (i, &want) in skel_rows.iter().enumerate() {
-        assert!(v4_rt.decode_row(i, &mut row));
+        assert!(v4_rt.decode_row(i, &mut row).unwrap());
         assert_eq!(row.as_slice(), want);
     }
 
@@ -364,7 +364,7 @@ fn golden_binary_wire_vectors_match_spec() {
     let v6_rt = FrseBlock::from_bytes(&v6_golden, &ReadOptions::default()).unwrap();
     let export = v6_rt.as_whole_dict().expect("WholeDict export");
     let mut ids = vec![99u32; 70];
-    export.unpack_ids(&mut ids);
+    export.unpack_ids(&mut ids).unwrap();
     assert!(ids[..64].iter().all(|&id| id == 0));
     assert_eq!(&ids[64..], &[0, 1, 0, 1, 0, 1]);
 }

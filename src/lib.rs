@@ -5,7 +5,7 @@
 //!
 //! Public API: [`FrseCodec`], [`FrseBlock`], [`FrseBlockRef`], [`SeedDictionary`],
 //! [`CodecConfig`], [`ReadOptions`], [`DecodeLimits`], [`CodecScratch`],
-//! [`release_thread_scratch`], [`CodecError`],
+//! [`release_thread_scratch`], [`CodecError`], [`RowError`],
 //! [`MAX_BLOCK_ROWS`], [`MAX_BLOCK_UNCOMPRESSED_BYTES`], [`DECODE_BUFFER_PADDING`],
 //! [`AnchorMode`], [`ResidualMode`], [`SymWidth`], [`ColumnOffset`], [`WholeDictExport`],
 //! [`CompareOp`], [`Collation`], [`BinaryCollation`], [`AsciiCaseInsensitiveCollation`], and
@@ -35,8 +35,8 @@
 //! assert_eq!(wire.len(), block.compressed_bytes());
 //!
 //! let decoded = FrseBlock::from_bytes(&wire, &ReadOptions::default())?;
-//! assert!(decoded.starts_with(0, b"https://example.com/"));
-//! assert!(decoded.contains(1, b"/b"));
+//! assert!(decoded.starts_with(0, b"https://example.com/")?);
+//! assert!(decoded.contains(1, b"/b")?);
 //! # Ok::<(), frse::CodecError>(())
 //! ```
 
@@ -58,5 +58,5 @@ pub use codecs::sym::{SeedDictionary, SymWidth};
 pub use config::{
     CodecConfig, DECODE_BUFFER_PADDING, DecodeLimits, MAX_BLOCK_ROWS, MAX_BLOCK_UNCOMPRESSED_BYTES,
 };
-pub use errors::CodecError;
+pub use errors::{CodecError, RowError};
 pub use util::input::ColumnOffset;

@@ -319,7 +319,7 @@ impl FrseBlockArrowExt for FrseBlock {
             detail: "WholeDict dictionary contains invalid UTF-8 bytes",
         })?;
         let mut keys = vec![0u32; export.num_rows()];
-        export.unpack_ids(&mut keys);
+        export.unpack_ids(&mut keys)?;
         let nulls = build_arrow_nulls(self.validity_bitmap(), self.num_rows());
         let key_arr = PrimitiveArray::<UInt32Type>::new(ScalarBuffer::from(keys), nulls);
         DictionaryArray::try_new(key_arr, Arc::new(values))
@@ -372,7 +372,7 @@ impl FrseBlockArrowExt for FrseBlock {
             while pos < range.end {
                 let end = (pos + 64).min(range.end);
                 let len = end - pos;
-                export.unpack_ids_range(pos..end, &mut id_chunk[..len]);
+                export.unpack_ids_range(pos..end, &mut id_chunk[..len])?;
                 for &id in &id_chunk[..len] {
                     raw_views.push(dict_views[id as usize]);
                 }
@@ -454,7 +454,7 @@ impl FrseBlockArrowExt for FrseBlock {
             let dict_views = build_dict_views(&export);
             let mut raw_views = Vec::with_capacity(indices.len());
             for &idx in indices {
-                let id = export.id_at(idx as usize) as usize;
+                let id = export.id_at(idx as usize)? as usize;
                 raw_views.push(dict_views[id]);
             }
             let buffers = if dict_bytes.is_empty() {
@@ -554,7 +554,7 @@ fn build_block_views(block: &FrseBlock) -> Result<(Vec<u128>, Vec<Buffer>), Code
         while pos < n {
             let end = (pos + 64).min(n);
             let len = end - pos;
-            export.unpack_ids_range(pos..end, &mut id_chunk[..len]);
+            export.unpack_ids_range(pos..end, &mut id_chunk[..len])?;
             for &id in &id_chunk[..len] {
                 raw_views.push(dict_views[id as usize]);
             }

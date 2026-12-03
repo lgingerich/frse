@@ -65,11 +65,11 @@ fn verify_reads_and_queries(blk: &FrseBlock, rows: &[&[u8]]) {
     let mut row_buf = Vec::new();
     for i in (0..rows.len()).step_by(step) {
         assert_eq!(
-            blk.byte_len(i),
+            blk.byte_len(i).unwrap(),
             rows[i].len(),
             "byte_len mismatch at row {i}"
         );
-        blk.decode_row(i, &mut row_buf);
+        blk.decode_row(i, &mut row_buf).unwrap();
         assert_eq!(
             row_buf.as_slice(),
             rows[i],
@@ -163,20 +163,32 @@ fn verify_reads_and_queries(blk: &FrseBlock, rows: &[&[u8]]) {
     // 5. Pairwise row_eq, hash_row, cmp_rows, gt, contains.
     for i in (0..rows.len()).step_by((rows.len() / 40).max(1)) {
         let j = (i * 7 + 3) % rows.len();
-        assert_eq!(blk.row_eq(i, j), rows[i] == rows[j], "row_eq({i}, {j})");
         assert_eq!(
-            blk.cmp_rows(i, j),
+            blk.row_eq(i, j).unwrap(),
+            rows[i] == rows[j],
+            "row_eq({i}, {j})"
+        );
+        assert_eq!(
+            blk.cmp_rows(i, j).unwrap(),
             Some(rows[i].cmp(rows[j])),
             "cmp_rows({i}, {j})"
         );
-        assert_eq!(blk.gt(i, rows[j]), rows[i] > rows[j], "gt({i}, rows[{j}])");
         assert_eq!(
-            blk.contains(i, rows[j]),
+            blk.gt(i, rows[j]).unwrap(),
+            rows[i] > rows[j],
+            "gt({i}, rows[{j}])"
+        );
+        assert_eq!(
+            blk.contains(i, rows[j]).unwrap(),
             rows[j].is_empty() || rows[i].windows(rows[j].len()).any(|w| w == rows[j]),
             "contains({i}, rows[{j}])"
         );
         if rows[i] == rows[j] {
-            assert_eq!(blk.hash_row(i), blk.hash_row(j), "hash_row consistency");
+            assert_eq!(
+                blk.hash_row(i).unwrap(),
+                blk.hash_row(j).unwrap(),
+                "hash_row consistency"
+            );
         }
     }
 }
@@ -408,18 +420,25 @@ fn dirty_radix_pfor_exceptions_roundtrip_and_queries() {
         // Pairwise row_eq / cmp_rows / hash_row across all exception pairs and exception-vs-normal.
         let mut row_buf = Vec::new();
         for &i in ex_indices {
-            blk.decode_row(i, &mut row_buf);
+            blk.decode_row(i, &mut row_buf).unwrap();
             assert_eq!(row_buf.as_slice(), rows[i]);
             for &j in ex_indices {
-                assert_eq!(blk.row_eq(i, j), rows[i] == rows[j], "ex row_eq({i},{j})");
-                assert_eq!(blk.cmp_rows(i, j), Some(rows[i].cmp(rows[j])));
+                assert_eq!(
+                    blk.row_eq(i, j).unwrap(),
+                    rows[i] == rows[j],
+                    "ex row_eq({i},{j})"
+                );
+                assert_eq!(blk.cmp_rows(i, j).unwrap(), Some(rows[i].cmp(rows[j])));
                 if rows[i] == rows[j] {
-                    assert_eq!(blk.hash_row(i), blk.hash_row(j));
+                    assert_eq!(blk.hash_row(i).unwrap(), blk.hash_row(j).unwrap());
                 }
             }
             let normal = if i == 0 { 1 } else { 0 };
-            assert_eq!(blk.row_eq(i, normal), rows[i] == rows[normal]);
-            assert_eq!(blk.cmp_rows(i, normal), Some(rows[i].cmp(rows[normal])));
+            assert_eq!(blk.row_eq(i, normal).unwrap(), rows[i] == rows[normal]);
+            assert_eq!(
+                blk.cmp_rows(i, normal).unwrap(),
+                Some(rows[i].cmp(rows[normal]))
+            );
         }
     };
 
@@ -653,7 +672,7 @@ fn decode_strategies_agree_across_row_count_thresholds() {
             for (i, &want) in slice.iter().enumerate() {
                 let got = &out[offs[i] as usize..offs[i + 1] as usize];
                 assert_eq!(got, want, "{regime:?} n={n} row {i}");
-                blk.decode_row(i, &mut row_buf);
+                blk.decode_row(i, &mut row_buf).unwrap();
                 assert_eq!(row_buf.as_slice(), want, "{regime:?} n={n} decode_row {i}");
             }
         }
@@ -728,18 +747,27 @@ fn continuous_u12_odd_and_even_token_parity_roundtrip_and_queries() {
 
     // Every duplicate pair across odd/even token offsets must compare equal via `row_eq` and `eq`.
     for &i in &dup_a {
-        assert!(blk_direct.eq(i, &probe_a));
-        assert!(blk_direct.starts_with(i, b"The quick brown fox"));
-        assert!(blk_direct.contains(i, b"lazy dog"));
+        assert!(blk_direct.eq(i, &probe_a).unwrap());
+        assert!(blk_direct.starts_with(i, b"The quick brown fox").unwrap());
+        assert!(blk_direct.contains(i, b"lazy dog").unwrap());
         for &j in &dup_a {
-            assert!(blk_direct.row_eq(i, j), "Direct U12 row_eq({i}, {j})");
-            assert_eq!(blk_direct.hash_row(i), blk_direct.hash_row(j));
+            assert!(
+                blk_direct.row_eq(i, j).unwrap(),
+                "Direct U12 row_eq({i}, {j})"
+            );
+            assert_eq!(
+                blk_direct.hash_row(i).unwrap(),
+                blk_direct.hash_row(j).unwrap()
+            );
         }
     }
     for &i in &dup_b {
-        assert!(blk_direct.eq(i, &probe_b));
+        assert!(blk_direct.eq(i, &probe_b).unwrap());
         for &j in &dup_b {
-            assert!(blk_direct.row_eq(i, j), "Direct U12 short row_eq({i}, {j})");
+            assert!(
+                blk_direct.row_eq(i, j).unwrap(),
+                "Direct U12 short row_eq({i}, {j})"
+            );
         }
     }
 
@@ -769,10 +797,10 @@ fn continuous_u12_odd_and_even_token_parity_roundtrip_and_queries() {
     assert_eq!(blk_s8.residual_mode(), ResidualMode::Sym);
     assert_eq!(blk_s8.sym_width(), SymWidth::U12);
     verify_block_roundtrip_and_queries(&blk_s8, &url_refs, None);
-    assert!(blk_s8.row_eq(10, 11));
-    assert!(blk_s8.row_eq(10, 12));
-    assert!(blk_s8.row_eq(75, 76));
-    assert!(blk_s8.row_eq(75, 77));
+    assert!(blk_s8.row_eq(10, 11).unwrap());
+    assert!(blk_s8.row_eq(10, 12).unwrap());
+    assert!(blk_s8.row_eq(75, 76).unwrap());
+    assert!(blk_s8.row_eq(75, 77).unwrap());
 }
 
 /// Exercises the L1-batched 2-pass `PrefixFrame + Sym` 4-quarter SIMD decoder across:

@@ -91,6 +91,8 @@ pub enum CodecError {
         /// Total number of rows in the block.
         num_rows: usize,
     },
+    /// A per-row call was rejected (converted from [`RowError`]).
+    Row(RowError),
     /// Caller-provided destination slice is smaller than the required exact byte length.
     BufferTooSmall {
         /// Exact number of bytes required.
@@ -144,6 +146,7 @@ impl fmt::Display for CodecError {
                 f,
                 "row index {index} out of bounds for block with {num_rows} rows"
             ),
+            Self::Row(err) => fmt::Display::fmt(err, f),
             Self::BufferTooSmall { required, provided } => write!(
                 f,
                 "destination buffer too small: required {required} bytes, got {provided}"
@@ -153,3 +156,64 @@ impl fmt::Display for CodecError {
 }
 
 impl std::error::Error for CodecError {}
+
+impl From<RowError> for CodecError {
+    fn from(err: RowError) -> Self {
+        Self::Row(err)
+    }
+}
+
+/// Why a per-row call on [`FrseBlock`](crate::FrseBlock), [`FrseBlockRef`](crate::FrseBlockRef),
+/// or [`WholeDictExport`](crate::WholeDictExport) was rejected.
+///
+/// Each variant carries a single `u32` so that every `Result` a per-row call returns fits in
+/// registers.
+///
+/// New variants may be added in minor releases, so a `match` on this type needs a wildcard arm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RowError {
+    /// A row id, dictionary id, or row range was past the end of the block.
+    OutOfBounds {
+        /// The rejected id, or the far end of a rejected range (saturates at `u32::MAX`).
+        index: u32,
+    },
+    /// The caller's output buffer was too small for the requested rows.
+    BufferTooSmall {
+        /// Smallest buffer length that would have been accepted, counted in the buffer's own
+        /// elements: bytes for a decode, ids for an unpack (saturates at `u32::MAX`).
+        required: u32,
+    },
+}
+
+// Per-row results must fit in registers; a larger payload would push them into memory.
+const _: () = assert!(size_of::<Result<Option<usize>, RowError>>() <= 2 * size_of::<usize>());
+
+impl fmt::Display for RowError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::OutOfBounds { index } => {
+                write!(f, "row or dictionary index {index} out of bounds")
+            }
+            Self::BufferTooSmall { required } => {
+                write!(f, "output buffer too small: need at least {required}")
+            }
+        }
+    }
+}
+
+impl RowError {
+    pub(crate) fn out_of_bounds(index: usize) -> Self {
+        Self::OutOfBounds {
+            index: u32::try_from(index).unwrap_or(u32::MAX),
+        }
+    }
+
+    pub(crate) fn buffer_too_small(required: usize) -> Self {
+        Self::BufferTooSmall {
+            required: u32::try_from(required).unwrap_or(u32::MAX),
+        }
+    }
+}
+
+impl std::error::Error for RowError {}

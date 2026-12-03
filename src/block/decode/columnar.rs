@@ -522,7 +522,7 @@ impl FrseBlock {
                     num_rows: self.num_rows,
                 });
             }
-            let len = self.byte_len(r) as u64;
+            let len = self.row_byte_len(r) as u64;
             total_u64 = total_u64
                 .checked_add(len)
                 .ok_or(CodecError::OffsetOverflow {

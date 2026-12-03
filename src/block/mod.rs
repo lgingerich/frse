@@ -33,7 +33,7 @@ use crate::codecs::sym::{
     SeedDictionary, SymDict, SymScratchSlot, SymWidth, release_sym_thread_scratch,
 };
 use crate::config::CodecConfig;
-use crate::errors::CodecError;
+use crate::errors::{CodecError, RowError};
 use crate::util::bitmap::is_valid_bit;
 use crate::util::bytes::fnv1a_64;
 use crate::util::input::{ColumnOffset, FlatRows, SliceRows};
@@ -207,14 +207,16 @@ impl<'a> WholeDictExport<'a> {
 
     /// Borrow dictionary entry `dict_id`.
     ///
-    /// # Panics
-    /// Panics if `dict_id >= self.dict_count()`.
+    /// # Errors
+    /// Returns [`RowError::OutOfBounds`] if `dict_id >= self.dict_count()`.
     #[inline]
-    #[must_use]
-    pub fn value(&self, dict_id: usize) -> &'a [u8] {
+    pub fn value(&self, dict_id: usize) -> Result<&'a [u8], RowError> {
+        if dict_id >= self.dict_count() {
+            return Err(RowError::out_of_bounds(dict_id));
+        }
         let s = self.dict_offsets[dict_id] as usize;
         let e = self.dict_offsets[dict_id + 1] as usize;
-        &self.dict_data[s..e]
+        Ok(&self.dict_data[s..e])
     }
 
     /// Total number of rows in the block.
@@ -233,40 +235,39 @@ impl<'a> WholeDictExport<'a> {
 
     /// `O(1)` dictionary ID lookup for `row_id`.
     ///
-    /// # Panics
-    /// Panics if `row_id >= self.num_rows()`.
+    /// # Errors
+    /// Returns [`RowError::OutOfBounds`] if `row_id >= self.num_rows()`.
     #[inline]
-    #[must_use]
-    pub fn id_at(&self, row_id: usize) -> u32 {
-        assert!(row_id < self.num_rows, "row_id out of bounds");
-        self.ids.get(row_id)
+    pub fn id_at(&self, row_id: usize) -> Result<u32, RowError> {
+        if row_id >= self.num_rows {
+            return Err(RowError::out_of_bounds(row_id));
+        }
+        Ok(self.ids.get(row_id))
     }
 
     /// Unpack all `num_rows` dictionary IDs into `out` (`out.len() >= num_rows`).
     ///
-    /// # Panics
-    /// Panics if `out.len() < self.num_rows()`.
-    pub fn unpack_ids(&self, out: &mut [u32]) {
-        assert!(
-            out.len() >= self.num_rows,
-            "out slice smaller than num_rows"
-        );
-        self.unpack_ids_range(0..self.num_rows, &mut out[..self.num_rows]);
+    /// # Errors
+    /// Returns [`RowError::BufferTooSmall`] if `out.len() < self.num_rows()`.
+    pub fn unpack_ids(&self, out: &mut [u32]) -> Result<(), RowError> {
+        self.unpack_ids_range(0..self.num_rows, out)
     }
 
     /// Unpack dictionary IDs for `range` into `out` (`out.len() >= range.len()`).
     ///
-    /// # Panics
-    /// Panics if `range` is out of bounds or `out.len() < range.len()`.
-    pub fn unpack_ids_range(&self, range: Range<usize>, out: &mut [u32]) {
-        assert!(
-            range.start <= range.end && range.end <= self.num_rows,
-            "range out of bounds"
-        );
+    /// # Errors
+    /// Returns [`RowError::OutOfBounds`] if `range` is reversed or ends past `self.num_rows()`,
+    /// and [`RowError::BufferTooSmall`] if `out.len() < range.len()`.
+    pub fn unpack_ids_range(&self, range: Range<usize>, out: &mut [u32]) -> Result<(), RowError> {
+        if range.start > range.end || range.end > self.num_rows {
+            return Err(RowError::out_of_bounds(range.end.max(range.start)));
+        }
         let len = range.end - range.start;
-        assert!(out.len() >= len, "out slice smaller than range length");
+        if out.len() < len {
+            return Err(RowError::buffer_too_small(len));
+        }
         if len == 0 {
-            return;
+            return Ok(());
         }
         let mut pos = range.start;
         let mut dst = 0usize;
@@ -295,6 +296,7 @@ impl<'a> WholeDictExport<'a> {
             pos += take;
             dst += take;
         }
+        Ok(())
     }
 }
 
@@ -853,9 +855,10 @@ pub(super) enum BlockData {
 /// (`<= 1` anchor hop), optional SQL `NULL` validity bitmaps, optional CRC32C integrity
 /// checksums, lazily cached zone-map statistics, and exact compressed-domain query execution.
 ///
-/// # Panics
+/// # Errors
 ///
-/// Every method taking a `row_id` (or `id_a` / `id_b`) panics if it is `>= self.num_rows()`.
+/// Every method taking a `row_id` (or `id_a` / `id_b`) returns [`RowError::OutOfBounds`] if it is
+/// `>= self.num_rows()`. No caller-supplied id or buffer makes these methods panic.
 #[derive(Debug)]
 pub struct FrseBlock {
     pub(super) num_rows: usize,
@@ -951,23 +954,23 @@ impl FrseBlock {
 
     /// Returns `true` iff `row_id` is non-null (`O(1)`).
     ///
-    /// # Panics
-    /// Panics if `row_id >= self.num_rows()`.
+    /// # Errors
+    /// Returns [`RowError::OutOfBounds`] if `row_id >= self.num_rows()`.
     #[inline(always)]
-    #[must_use]
-    pub fn is_valid(&self, row_id: usize) -> bool {
-        assert!(row_id < self.num_rows, "row_id out of bounds");
-        is_valid_bit(self.validity.as_deref(), row_id)
+    pub fn is_valid(&self, row_id: usize) -> Result<bool, RowError> {
+        if row_id >= self.num_rows {
+            return Err(RowError::out_of_bounds(row_id));
+        }
+        Ok(is_valid_bit(self.validity.as_deref(), row_id))
     }
 
     /// Returns `true` iff `row_id` is `NULL` (`O(1)`).
     ///
-    /// # Panics
-    /// Panics if `row_id >= self.num_rows()`.
+    /// # Errors
+    /// Returns [`RowError::OutOfBounds`] if `row_id >= self.num_rows()`.
     #[inline(always)]
-    #[must_use]
-    pub fn is_null(&self, row_id: usize) -> bool {
-        !self.is_valid(row_id)
+    pub fn is_null(&self, row_id: usize) -> Result<bool, RowError> {
+        Ok(!self.is_valid(row_id)?)
     }
 
     /// Borrow the Arrow-compatible LSB-first validity bitmap (`None` when `null_count() == 0`).

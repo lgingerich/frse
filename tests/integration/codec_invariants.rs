@@ -291,7 +291,11 @@ fn periodic_needles_after_partial_mismatch_match_in_contains_queries() {
         blk.filter_contains(needle, None, &mut bm);
         for r in 0..rows.len() {
             let want = expected_hits.contains(&r);
-            assert_eq!(blk.contains(r, needle), want, "contains({r}, {needle:?})");
+            assert_eq!(
+                blk.contains(r, needle).unwrap(),
+                want,
+                "contains({r}, {needle:?})"
+            );
             let got = ((bm[r / 64] >> (r % 64)) & 1) != 0;
             assert_eq!(got, want, "filter_contains({r}, {needle:?})");
         }

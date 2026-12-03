@@ -167,7 +167,10 @@ fn bench_frse(
     // Verify exact random-access roundtrip on first 64 queries
     if let Some(r0) = blocks.first() {
         for &r in &ra_ids[..ra_ids.len().min(64)] {
-            let len = b0.decode_row_into_slice(r as usize, row_buf).unwrap_or(0);
+            let len = b0
+                .decode_row_into_slice(r as usize, row_buf)
+                .unwrap_or_else(|e| panic!("FRSE decode_row_into_slice failed: {e}"))
+                .unwrap_or(0);
             assert_eq!(
                 &row_buf[..len],
                 r0[r as usize],
@@ -178,7 +181,10 @@ fn bench_frse(
     let t_ra = Instant::now();
     let mut acc = 0u64;
     for &r in ra_ids {
-        let len = b0.decode_row_into_slice(r as usize, row_buf).unwrap_or(0);
+        let len = b0
+            .decode_row_into_slice(r as usize, row_buf)
+            .unwrap_or_else(|e| panic!("FRSE decode_row_into_slice failed: {e}"))
+            .unwrap_or(0);
         acc += len as u64;
         if len > 0 {
             acc ^= u64::from(row_buf[0]);

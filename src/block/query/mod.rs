@@ -31,14 +31,14 @@ impl FrseBlock {
     /// Caller must ensure `row_id < self.num_rows()` and `self.is_valid(row_id)`.
     #[inline]
     pub(super) fn with_decoded_valid_row<R>(&self, row_id: usize, f: impl FnOnce(&[u8]) -> R) -> R {
-        let rlen = self.byte_len(row_id);
+        let rlen = self.row_byte_len(row_id);
         if rlen <= STACK_ROW_MAX {
             let mut stack = [0u8; STACK_ROW_CAP];
             let len = self.decode_valid_row_into_slice(row_id, &mut stack);
             f(&stack[..len])
         } else {
             let mut heap = Vec::with_capacity(rlen.saturating_add(DECODE_BUFFER_PADDING));
-            let _ = self.decode_row(row_id, &mut heap);
+            self.decode_valid_row(row_id, &mut heap);
             f(&heap)
         }
     }
@@ -54,7 +54,7 @@ impl FrseBlock {
         buf: &mut Vec<u8>,
         f: impl FnOnce(&[u8]) -> R,
     ) -> R {
-        let rlen = self.byte_len(row_id);
+        let rlen = self.row_byte_len(row_id);
         if rlen <= STACK_ROW_MAX {
             let mut stack = [0u8; STACK_ROW_CAP];
             let len = self.decode_valid_row_into_slice(row_id, &mut stack);

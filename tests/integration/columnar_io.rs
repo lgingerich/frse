@@ -341,7 +341,7 @@ fn columnar_decode_targets_range_indices_and_exact_ra() {
                 .as_whole_dict()
                 .expect("WholeDict must export dictionary");
             let mut ids = vec![0u32; n];
-            export.unpack_ids(&mut ids);
+            export.unpack_ids(&mut ids).unwrap();
             for (i, want) in expected.iter().enumerate() {
                 if let Some(w) = want {
                     let id = ids[i] as usize;
@@ -529,10 +529,10 @@ fn whole_dict_export_handles_constant_groups_across_bit_widths() {
 
         // Full unpack_ids.
         let mut all_ids = vec![u32::MAX; rows.len()];
-        export.unpack_ids(&mut all_ids);
+        export.unpack_ids(&mut all_ids).unwrap();
         for (i, &want) in rows.iter().enumerate() {
             let id = all_ids[i] as usize;
-            assert_eq!(export.id_at(i) as usize, id, "{label}: id_at({i})");
+            assert_eq!(export.id_at(i).unwrap() as usize, id, "{label}: id_at({i})");
             let s = &export.dict_data()
                 [export.dict_offsets()[id] as usize..export.dict_offsets()[id + 1] as usize];
             assert_eq!(s, want, "{label}: full unpack_ids row {i}");
@@ -547,7 +547,7 @@ fn whole_dict_export_handles_constant_groups_across_bit_widths() {
             rows.len().saturating_sub(70)..rows.len(),
         ] {
             let mut sub = vec![u32::MAX; range.len()];
-            export.unpack_ids_range(range.clone(), &mut sub);
+            export.unpack_ids_range(range.clone(), &mut sub).unwrap();
             assert_eq!(
                 &sub[..],
                 &all_ids[range.clone()],
@@ -644,8 +644,8 @@ fn rejects_inputs_exceeding_4gib_with_limit_exceeded() {
     assert_eq!(blk.num_rows(), over_limit_rows);
     assert_eq!(blk.null_count(), over_limit_rows - 1);
     assert_eq!(blk.total_raw_bytes(), 1024 * 1024);
-    assert!(blk.is_valid(0));
-    assert!(blk.is_null(1));
-    assert_eq!(blk.byte_len(0), 1024 * 1024);
-    assert_eq!(blk.byte_len(1), 0);
+    assert!(blk.is_valid(0).unwrap());
+    assert!(blk.is_null(1).unwrap());
+    assert_eq!(blk.byte_len(0).unwrap(), 1024 * 1024);
+    assert_eq!(blk.byte_len(1).unwrap(), 0);
 }

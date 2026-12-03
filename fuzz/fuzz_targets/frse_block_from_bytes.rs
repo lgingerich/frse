@@ -23,7 +23,7 @@ fuzz_target!(|data: &[u8]| {
             block.decode_all(&mut out, &mut offs);
             if let Some(export) = block.as_whole_dict() {
                 let mut ids = vec![0u32; n];
-                export.unpack_ids(&mut ids);
+                export.unpack_ids(&mut ids).expect("ids holds num_rows entries");
             }
             let _ = block.decode_range(0..n.min(64), &mut out, &mut offs);
             let sample_idx: Vec<u32> = [0, n / 2, n.saturating_sub(1)]
@@ -40,6 +40,20 @@ fuzz_target!(|data: &[u8]| {
                 let _ = block.byte_len(r);
                 let _ = block.row_eq(0, r);
                 let _ = block.cmp_rows(0, r);
+            }
+            // Ids at and past the end, and a too-small buffer, must be rejected without panicking.
+            for r in [n, n + 1, n.div_ceil(64) * 64, usize::MAX] {
+                assert!(block.byte_len(r).is_err());
+                assert!(block.is_valid(r).is_err());
+                assert!(block.eq(r, b"a").is_err());
+                assert!(block.contains(r, b"a").is_err());
+                assert!(block.hash_row(r).is_err());
+                assert!(block.row_eq(0, r).is_err());
+                assert!(block.decode_row(r, &mut out).is_err());
+                assert!(block.decode_row_into_slice(r, &mut scratch).is_err());
+            }
+            if n > 0 {
+                let _ = block.decode_row_into_slice(0, &mut []);
             }
             let mut bm = Vec::new();
             block.filter_eq(b"a", None, &mut bm);

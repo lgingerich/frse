@@ -51,23 +51,35 @@ fn verify_nullable_block_full(blk: &FrseBlock, expected: &[Option<&[u8]>], label
         assert_eq!(offs.len(), n + 1);
         for (i, &want) in expected.iter().enumerate() {
             assert_eq!(
-                b.is_valid(i),
+                b.is_valid(i).unwrap(),
                 want.is_some(),
                 "{label}/{tag}: is_valid({i})"
             );
-            assert_eq!(b.is_null(i), want.is_none(), "{label}/{tag}: is_null({i})");
+            assert_eq!(
+                b.is_null(i).unwrap(),
+                want.is_none(),
+                "{label}/{tag}: is_null({i})"
+            );
             let slice = &out[offs[i] as usize..offs[i + 1] as usize];
             match want {
                 Some(w) => {
                     assert_eq!(slice, w, "{label}/{tag}: decode_all row {i}");
-                    assert_eq!(b.byte_len(i), w.len(), "{label}/{tag}: byte_len({i})");
+                    assert_eq!(
+                        b.byte_len(i).unwrap(),
+                        w.len(),
+                        "{label}/{tag}: byte_len({i})"
+                    );
                 }
                 None => {
                     assert!(
                         slice.is_empty(),
                         "{label}/{tag}: NULL decode_all slice must be empty"
                     );
-                    assert_eq!(b.byte_len(i), 0, "{label}/{tag}: NULL byte_len({i})");
+                    assert_eq!(
+                        b.byte_len(i).unwrap(),
+                        0,
+                        "{label}/{tag}: NULL byte_len({i})"
+                    );
                 }
             }
         }
@@ -76,8 +88,8 @@ fn verify_nullable_block_full(blk: &FrseBlock, expected: &[Option<&[u8]>], label
         let mut row_buf = Vec::new();
         let mut padded = vec![0u8; b.max_row_len() + 64];
         for (i, &want) in expected.iter().enumerate() {
-            let valid = b.decode_row(i, &mut row_buf);
-            let slice_res = b.decode_row_into_slice(i, &mut padded);
+            let valid = b.decode_row(i, &mut row_buf).unwrap();
+            let slice_res = b.decode_row_into_slice(i, &mut padded).unwrap();
             let mut exact = vec![0u8; want.map_or(0, |w| w.len())];
             let exact_res = b.decode_row_exact(i, &mut exact).unwrap();
             match want {
@@ -88,14 +100,14 @@ fn verify_nullable_block_full(blk: &FrseBlock, expected: &[Option<&[u8]>], label
                     assert_eq!(&padded[..w.len()], w);
                     assert_eq!(exact_res, Some(w.len()));
                     assert_eq!(exact.as_slice(), w);
-                    assert!(b.hash_row(i).is_some());
+                    assert!(b.hash_row(i).unwrap().is_some());
                 }
                 None => {
                     assert!(!valid, "{label}/{tag}: decode_row({i}) should be NULL");
                     assert!(row_buf.is_empty());
                     assert_eq!(slice_res, None);
                     assert_eq!(exact_res, None);
-                    assert_eq!(b.hash_row(i), None);
+                    assert_eq!(b.hash_row(i).unwrap(), None);
                 }
             }
         }
@@ -104,44 +116,56 @@ fn verify_nullable_block_full(blk: &FrseBlock, expected: &[Option<&[u8]>], label
         let first_valid = expected.iter().position(Option::is_some);
         let first_null = expected.iter().position(Option::is_none);
         if let Some(ni) = first_null {
-            assert!(!b.eq(ni, b""), "{label}: NULL == \"\" must be false");
-            assert!(!b.ne(ni, b""), "{label}: NULL != \"\" must be false");
-            assert!(!b.lt(ni, b"z"), "{label}: NULL < z must be false");
-            assert!(!b.le(ni, b"z"), "{label}: NULL <= z must be false");
-            assert!(!b.gt(ni, b""), "{label}: NULL > \"\" must be false");
-            assert!(!b.ge(ni, b""), "{label}: NULL >= \"\" must be false");
             assert!(
-                !b.starts_with(ni, b""),
+                !b.eq(ni, b"").unwrap(),
+                "{label}: NULL == \"\" must be false"
+            );
+            assert!(
+                !b.ne(ni, b"").unwrap(),
+                "{label}: NULL != \"\" must be false"
+            );
+            assert!(!b.lt(ni, b"z").unwrap(), "{label}: NULL < z must be false");
+            assert!(!b.le(ni, b"z").unwrap(), "{label}: NULL <= z must be false");
+            assert!(
+                !b.gt(ni, b"").unwrap(),
+                "{label}: NULL > \"\" must be false"
+            );
+            assert!(
+                !b.ge(ni, b"").unwrap(),
+                "{label}: NULL >= \"\" must be false"
+            );
+            assert!(
+                !b.starts_with(ni, b"").unwrap(),
                 "{label}: NULL starts_with \"\" must be false"
             );
             assert!(
-                !b.ends_with(ni, b""),
+                !b.ends_with(ni, b"").unwrap(),
                 "{label}: NULL ends_with \"\" must be false"
             );
             assert!(
-                !b.contains(ni, b""),
+                !b.contains(ni, b"").unwrap(),
                 "{label}: NULL contains \"\" must be false"
             );
-            assert_eq!(b.cmp_bound(ni, b""), None);
+            assert_eq!(b.cmp_bound(ni, b"").unwrap(), None);
             assert!(
-                !b.row_eq(ni, ni),
+                !b.row_eq(ni, ni).unwrap(),
                 "{label}: NULL == NULL must be false in SQL"
             );
-            assert_eq!(b.cmp_rows(ni, ni), None);
+            assert_eq!(b.cmp_rows(ni, ni).unwrap(), None);
             if let Some(vi) = first_valid {
-                assert!(!b.row_eq(ni, vi));
-                assert!(!b.row_eq(vi, ni));
-                assert_eq!(b.cmp_rows(ni, vi), None);
-                assert_eq!(b.cmp_rows(vi, ni), None);
+                assert!(!b.row_eq(ni, vi).unwrap());
+                assert!(!b.row_eq(vi, ni).unwrap());
+                assert_eq!(b.cmp_rows(ni, vi).unwrap(), None);
+                assert_eq!(b.cmp_rows(vi, ni).unwrap(), None);
             }
         }
         if let Some(vi) = first_valid {
             let v = expected[vi].unwrap();
-            assert!(b.eq(vi, v));
-            assert!(!b.ne(vi, v));
-            assert_eq!(b.cmp_bound(vi, v), Some(Ordering::Equal));
-            assert!(b.row_eq(vi, vi));
-            assert_eq!(b.cmp_rows(vi, vi), Some(Ordering::Equal));
+            assert!(b.eq(vi, v).unwrap());
+            assert!(!b.ne(vi, v).unwrap());
+            assert_eq!(b.cmp_bound(vi, v).unwrap(), Some(Ordering::Equal));
+            assert!(b.row_eq(vi, vi).unwrap());
+            assert_eq!(b.cmp_rows(vi, vi).unwrap(), Some(Ordering::Equal));
         }
 
         // SQL 3-valued filter predicates (NULL always produces 0 except filter_is_null).

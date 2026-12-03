@@ -335,9 +335,9 @@ fn large_row_sym_training_and_radix_zero_alloc_queries() {
     for (i, want) in big_slices.iter().enumerate() {
         assert_eq!(&out[offs[i] as usize..offs[i + 1] as usize], *want);
     }
-    assert!(big_blk.starts_with(3, b"record_id=03,chunk=0000"));
-    assert!(!big_blk.starts_with(3, b"record_id=04,chunk=0000"));
-    assert!(big_blk.ends_with(5, b"region=us-west-2;\n"));
+    assert!(big_blk.starts_with(3, b"record_id=03,chunk=0000").unwrap());
+    assert!(!big_blk.starts_with(3, b"record_id=04,chunk=0000").unwrap());
+    assert!(big_blk.ends_with(5, b"region=us-west-2;\n").unwrap());
 
     // 2. Direct + Radix64 (with all length mod-4 remainders and a PFOR exception) parity check.
     let alpha = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_-";
@@ -379,13 +379,16 @@ fn large_row_sym_training_and_radix_zero_alloc_queries() {
         r64_blk.filter_lt(probe, None, &mut bm);
         let got_lt = decode_bitmap(&bm, r64_slices.len());
         for (i, row) in r64_slices.iter().enumerate() {
-            assert_eq!(r64_blk.starts_with(i, probe), row.starts_with(probe));
+            assert_eq!(
+                r64_blk.starts_with(i, probe).unwrap(),
+                row.starts_with(probe)
+            );
             assert_eq!(got_sw[i], row.starts_with(probe));
-            assert_eq!(r64_blk.ends_with(i, probe), row.ends_with(probe));
+            assert_eq!(r64_blk.ends_with(i, probe).unwrap(), row.ends_with(probe));
             assert_eq!(got_ew[i], row.ends_with(probe));
-            assert_eq!(r64_blk.cmp_bound(i, probe), Some(row.cmp(&probe)));
+            assert_eq!(r64_blk.cmp_bound(i, probe).unwrap(), Some(row.cmp(&probe)));
             assert_eq!(got_lt[i], *row < probe);
-            assert_eq!(r64_blk.eq(i, probe), *row == probe);
+            assert_eq!(r64_blk.eq(i, probe).unwrap(), *row == probe);
         }
     }
 }

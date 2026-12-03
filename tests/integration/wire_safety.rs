@@ -166,15 +166,15 @@ fn exercise_block_panic_free(blk: &FrseBlock) {
     let mut row_buf = Vec::new();
     let step = (blk.num_rows() / 16).max(1);
     for r in (0..blk.num_rows()).step_by(step) {
-        let _ = blk.byte_len(r);
-        blk.decode_row(r, &mut row_buf);
-        let _ = blk.eq(r, b"probe");
-        let _ = blk.starts_with(r, b"pr");
-        let _ = blk.lt(r, b"m");
-        let _ = blk.hash_row(r);
-        let _ = blk.contains(r, b"abc");
-        let _ = blk.row_eq(0, r);
-        let _ = blk.cmp_rows(0, r);
+        let _ = blk.byte_len(r).unwrap();
+        blk.decode_row(r, &mut row_buf).unwrap();
+        let _ = blk.eq(r, b"probe").unwrap();
+        let _ = blk.starts_with(r, b"pr").unwrap();
+        let _ = blk.lt(r, b"m").unwrap();
+        let _ = blk.hash_row(r).unwrap();
+        let _ = blk.contains(r, b"abc").unwrap();
+        let _ = blk.row_eq(0, r).unwrap();
+        let _ = blk.cmp_rows(0, r).unwrap();
     }
 }
 
@@ -396,9 +396,9 @@ fn rejects_oom_and_overflow_bombs() {
         panic!("WholeDict constant-run wire must parse");
     };
     assert_eq!(rt.num_rows(), 100_000);
-    assert_eq!(rt.byte_len(99_999), b"constant_value".len());
+    assert_eq!(rt.byte_len(99_999).unwrap(), b"constant_value".len());
     let mut row_buf = Vec::new();
-    rt.decode_row(99_999, &mut row_buf);
+    rt.decode_row(99_999, &mut row_buf).unwrap();
     assert_eq!(row_buf, b"constant_value");
 }
 
@@ -478,7 +478,7 @@ fn rejects_non_canonical_encodings() {
     let Ok(blk) = FrseBlock::from_bytes(&whole_dict(b"xy"), &ReadOptions::default()) else {
         panic!("canonical WholeDict control wire must parse");
     };
-    assert!(!blk.row_eq(0, 1));
+    assert!(!blk.row_eq(0, 1).unwrap());
     assert_eq!(
         FrseBlock::from_bytes(&whole_dict(b"xx"), &ReadOptions::default()).err(),
         corrupt("WholeDict anchor table contains duplicate values")
@@ -510,7 +510,7 @@ fn rejects_non_canonical_encodings() {
         panic!("canonical Nibble16 control wire must parse");
     };
     let mut row = Vec::new();
-    blk.decode_row(0, &mut row);
+    blk.decode_row(0, &mut row).unwrap();
     assert_eq!(row, b"abc");
     let mut bm = Vec::new();
     blk.filter_eq(b"abc", None, &mut bm);
@@ -559,7 +559,7 @@ fn rejects_non_canonical_encodings() {
         panic!("canonical Nibble16+PFOR control wire must parse");
     };
     assert_eq!(ex_blk.radix_exception_count(), 1);
-    ex_blk.decode_row(1, &mut row);
+    ex_blk.decode_row(1, &mut row).unwrap();
     assert_eq!(row, b"N/A");
     assert_eq!(
         FrseBlock::from_bytes(&nibble_with_ex(b"NA"), &ReadOptions::default()).err(),
@@ -592,7 +592,7 @@ fn rejects_non_canonical_encodings() {
     let Ok(r64_blk) = FrseBlock::from_bytes(&radix64([0x40, 0x00]), &ReadOptions::default()) else {
         panic!("canonical Radix64 control wire must parse");
     };
-    r64_blk.decode_row(0, &mut row);
+    r64_blk.decode_row(0, &mut row).unwrap();
     assert_eq!(row, b"ab");
     let bad_r64 = corrupt("Radix64 payload has out-of-alphabet digit or non-zero padding");
     // Non-zero trailing padding bits in high nibble of byte 1.
@@ -638,7 +638,7 @@ fn rejects_non_canonical_encodings() {
     let Ok(pd_blk) = FrseBlock::from_bytes(&prefix_dict(0, 1), &ReadOptions::default()) else {
         panic!("canonical PrefixDict control wire must parse");
     };
-    pd_blk.decode_row(0, &mut row);
+    pd_blk.decode_row(0, &mut row).unwrap();
     assert_eq!(row, b"hi!");
     assert_eq!(
         FrseBlock::from_bytes(&prefix_dict(1, 1), &ReadOptions::default()).err(),
@@ -745,12 +745,12 @@ fn rejects_non_canonical_continuous_u12_stream() {
     };
     assert_eq!(blk.compressed_bytes(), ok_wire.len());
     let mut row = Vec::new();
-    blk.decode_row(0, &mut row);
+    blk.decode_row(0, &mut row).unwrap();
     assert_eq!(row, b"ab");
-    blk.decode_row(1, &mut row);
+    blk.decode_row(1, &mut row).unwrap();
     assert_eq!(row, b"cdab");
-    assert!(blk.eq(1, b"cdab"));
-    assert!(!blk.row_eq(0, 1));
+    assert!(blk.eq(1, b"cdab").unwrap());
+    assert!(!blk.row_eq(0, 1).unwrap());
     let mut bm = Vec::new();
     blk.filter_contains(b"da", None, &mut bm);
     assert_eq!(bm, [0b10]);
@@ -1030,13 +1030,13 @@ fn row_eq_handles_non_canonical_sym_tokenizations() {
         };
         let mut row_buf = Vec::new();
         for (i, &exp) in expected.iter().enumerate() {
-            blk.decode_row(i, &mut row_buf);
+            blk.decode_row(i, &mut row_buf).unwrap();
             assert_eq!(row_buf.as_slice(), exp, "{label}: decode_row({i})");
         }
         for i in 0..expected.len() {
             for j in 0..expected.len() {
                 assert_eq!(
-                    blk.row_eq(i, j),
+                    blk.row_eq(i, j).unwrap(),
                     expected[i] == expected[j],
                     "{label}: row_eq({i}, {j})"
                 );
@@ -1078,8 +1078,8 @@ fn row_eq_handles_non_canonical_sym_tokenizations() {
     let Ok(blk) = FrseBlock::from_bytes(&pref_wire, &ReadOptions::default()) else {
         panic!("PrefixDict+U8: valid non-greedy Sym wire must deserialize");
     };
-    assert!(blk.row_eq(0, 1));
-    assert!(blk.row_eq(1, 0));
-    assert!(!blk.row_eq(0, 2));
-    assert!(!blk.row_eq(1, 2));
+    assert!(blk.row_eq(0, 1).unwrap());
+    assert!(blk.row_eq(1, 0).unwrap());
+    assert!(!blk.row_eq(0, 2).unwrap());
+    assert!(!blk.row_eq(1, 2).unwrap());
 }

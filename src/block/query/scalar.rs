@@ -10,14 +10,26 @@ use crate::codecs::sym::{
     sym_streams_eq,
 };
 use crate::config::{STREAM_BATCH_BYTES, STREAM_BATCH_ROWS};
+use crate::errors::RowError;
 use crate::util::bitmap::{is_valid_bit, validity_word};
 use crate::util::bytes::{fnv1a_64, slice_contains};
 
 impl FrseBlock {
     /// Exact uncompressed byte length of `row_id` in strict `O(1)` time (`0` for `NULL` rows).
+    ///
+    /// # Errors
+    /// Returns [`RowError::OutOfBounds`] if `row_id >= self.num_rows()`.
     #[inline(always)]
-    #[must_use]
-    pub fn byte_len(&self, row_id: usize) -> usize {
+    pub fn byte_len(&self, row_id: usize) -> Result<usize, RowError> {
+        if row_id >= self.num_rows {
+            return Err(RowError::out_of_bounds(row_id));
+        }
+        Ok(self.row_byte_len(row_id))
+    }
+
+    /// Byte length of `row_id`, which the caller guarantees is `< self.num_rows()`.
+    #[inline(always)]
+    pub(in crate::block) fn row_byte_len(&self, row_id: usize) -> usize {
         match &self.data {
             BlockData::WholeDict { anchors, ids, .. } => anchors.len_of(ids.get(row_id) as usize),
             BlockData::Framed {
@@ -28,30 +40,22 @@ impl FrseBlock {
 
     /// Exact equality check `row == needle` with SQL `NULL` semantics (`false` if `row_id` is
     /// `NULL`), `O(1)` length reject, 1-hop anchor prefix short-circuit, and token early exit.
+    ///
+    /// # Errors
+    /// Returns [`RowError::OutOfBounds`] if `row_id >= self.num_rows()`.
     #[inline]
-    #[must_use]
-    pub fn eq(&self, row_id: usize, needle: &[u8]) -> bool {
-        if self.validity.is_some() {
-            assert!(row_id < self.num_rows, "row_id out of bounds");
-            if !is_valid_bit(self.validity.as_deref(), row_id) {
-                return false;
-            }
-        }
-        self.eq_valid(row_id, needle)
+    pub fn eq(&self, row_id: usize, needle: &[u8]) -> Result<bool, RowError> {
+        Ok(self.is_valid(row_id)? && self.eq_valid(row_id, needle))
     }
 
     /// Exact inequality check `row != needle` with SQL `NULL` semantics (`false` if `row_id` is
     /// `NULL`).
+    ///
+    /// # Errors
+    /// Returns [`RowError::OutOfBounds`] if `row_id >= self.num_rows()`.
     #[inline]
-    #[must_use]
-    pub fn ne(&self, row_id: usize, needle: &[u8]) -> bool {
-        if self.validity.is_some() {
-            assert!(row_id < self.num_rows, "row_id out of bounds");
-            if !is_valid_bit(self.validity.as_deref(), row_id) {
-                return false;
-            }
-        }
-        !self.eq_valid(row_id, needle)
+    pub fn ne(&self, row_id: usize, needle: &[u8]) -> Result<bool, RowError> {
+        Ok(self.is_valid(row_id)? && !self.eq_valid(row_id, needle))
     }
 
     /// Inner equality check assuming `row_id` is known non-null.
@@ -65,7 +69,7 @@ impl FrseBlock {
     /// decoded.
     #[inline]
     pub(super) fn eq_valid_buf(&self, row_id: usize, needle: &[u8], buf: &mut Vec<u8>) -> bool {
-        if self.byte_len(row_id) != needle.len() {
+        if self.row_byte_len(row_id) != needle.len() {
             return false;
         }
         if needle.is_empty() {
@@ -159,24 +163,18 @@ impl FrseBlock {
     /// Exact row-to-row equality (`WholeDict` ID compare or compressed-domain streaming compare)
     /// with SQL `NULL` semantics: returns `false` if either `id_a` or `id_b` is `NULL` (even when
     /// `id_a == id_b`).
+    ///
+    /// # Errors
+    /// Returns [`RowError::OutOfBounds`] if `id_a` or `id_b` is `>= self.num_rows()`.
     #[inline]
-    #[must_use]
-    pub fn row_eq(&self, id_a: usize, id_b: usize) -> bool {
-        if self.validity.is_some() {
-            assert!(
-                id_a < self.num_rows && id_b < self.num_rows,
-                "row_id out of bounds"
-            );
-            if !is_valid_bit(self.validity.as_deref(), id_a)
-                || !is_valid_bit(self.validity.as_deref(), id_b)
-            {
-                return false;
-            }
-        }
-        if id_a == id_b {
-            assert!(id_a < self.num_rows, "row_id out of bounds");
-            return true;
-        }
+    pub fn row_eq(&self, id_a: usize, id_b: usize) -> Result<bool, RowError> {
+        // `&`, not `&&`: both ids are bounds-checked even when the first row is `NULL`.
+        let both_valid = self.is_valid(id_a)? & self.is_valid(id_b)?;
+        Ok(both_valid && (id_a == id_b || self.row_eq_valid(id_a, id_b)))
+    }
+
+    /// Inner row-to-row equality assuming `id_a` and `id_b` are distinct, in bounds, and non-null.
+    fn row_eq_valid(&self, id_a: usize, id_b: usize) -> bool {
         match &self.data {
             BlockData::WholeDict { ids, .. } => ids.get(id_a) == ids.get(id_b),
             BlockData::Framed {
@@ -253,19 +251,18 @@ impl FrseBlock {
 
     /// 64-bit FNV-1a hash of `row_id` (`O(1)` lazily cached anchor hash in `WholeDict`), returning
     /// `None` if `row_id` is `NULL`.
+    ///
+    /// # Errors
+    /// Returns [`RowError::OutOfBounds`] if `row_id >= self.num_rows()`.
     #[inline]
-    #[must_use]
-    pub fn hash_row(&self, row_id: usize) -> Option<u64> {
-        if self.validity.is_some() {
-            assert!(row_id < self.num_rows, "row_id out of bounds");
-            if !is_valid_bit(self.validity.as_deref(), row_id) {
-                return None;
-            }
+    pub fn hash_row(&self, row_id: usize) -> Result<Option<u64>, RowError> {
+        if !self.is_valid(row_id)? {
+            return Ok(None);
         }
         if let BlockData::WholeDict { anchors, ids, .. } = &self.data {
-            return Some(anchors.hashes()[ids.get(row_id) as usize]);
+            return Ok(Some(anchors.hashes()[ids.get(row_id) as usize]));
         }
-        Some(self.with_decoded_valid_row(row_id, fnv1a_64))
+        Ok(Some(self.with_decoded_valid_row(row_id, fnv1a_64)))
     }
 
     /// Vectorized batch 64-bit FNV-1a hashing across all rows into `out` (`out.len() == num_rows`).
@@ -381,16 +378,12 @@ impl FrseBlock {
 
     /// Exact prefix check `row.starts_with(prefix)` with SQL `NULL` semantics (`false` if `row_id`
     /// is `NULL`), anchor short-circuit, and early exit.
+    ///
+    /// # Errors
+    /// Returns [`RowError::OutOfBounds`] if `row_id >= self.num_rows()`.
     #[inline]
-    #[must_use]
-    pub fn starts_with(&self, row_id: usize, prefix_needle: &[u8]) -> bool {
-        if self.validity.is_some() {
-            assert!(row_id < self.num_rows, "row_id out of bounds");
-            if !is_valid_bit(self.validity.as_deref(), row_id) {
-                return false;
-            }
-        }
-        self.starts_with_valid(row_id, prefix_needle)
+    pub fn starts_with(&self, row_id: usize, prefix_needle: &[u8]) -> Result<bool, RowError> {
+        Ok(self.is_valid(row_id)? && self.starts_with_valid(row_id, prefix_needle))
     }
 
     #[inline]
@@ -409,7 +402,7 @@ impl FrseBlock {
         if prefix_needle.is_empty() {
             return true;
         }
-        if self.byte_len(row_id) < prefix_needle.len() {
+        if self.row_byte_len(row_id) < prefix_needle.len() {
             return false;
         }
         match &self.data {
@@ -497,16 +490,12 @@ impl FrseBlock {
 
     /// Exact suffix check `row.ends_with(suffix)` with SQL `NULL` semantics (`false` if `row_id`
     /// is `NULL`) and `O(|suffix|)` backward token early exit on `Sym` blocks.
+    ///
+    /// # Errors
+    /// Returns [`RowError::OutOfBounds`] if `row_id >= self.num_rows()`.
     #[inline]
-    #[must_use]
-    pub fn ends_with(&self, row_id: usize, suffix_needle: &[u8]) -> bool {
-        if self.validity.is_some() {
-            assert!(row_id < self.num_rows, "row_id out of bounds");
-            if !is_valid_bit(self.validity.as_deref(), row_id) {
-                return false;
-            }
-        }
-        self.ends_with_valid(row_id, suffix_needle)
+    pub fn ends_with(&self, row_id: usize, suffix_needle: &[u8]) -> Result<bool, RowError> {
+        Ok(self.is_valid(row_id)? && self.ends_with_valid(row_id, suffix_needle))
     }
 
     #[inline]
@@ -525,7 +514,7 @@ impl FrseBlock {
         if suffix_needle.is_empty() {
             return true;
         }
-        let total_len = self.byte_len(row_id);
+        let total_len = self.row_byte_len(row_id);
         if total_len < suffix_needle.len() {
             return false;
         }
@@ -672,16 +661,14 @@ impl FrseBlock {
 
     /// Lexicographic comparison `row.cmp(bound)` returning `None` if `row_id` is `NULL`, with
     /// anchor short-circuit and token early exit.
+    ///
+    /// # Errors
+    /// Returns [`RowError::OutOfBounds`] if `row_id >= self.num_rows()`.
     #[inline]
-    #[must_use]
-    pub fn cmp_bound(&self, row_id: usize, bound: &[u8]) -> Option<Ordering> {
-        if self.validity.is_some() {
-            assert!(row_id < self.num_rows, "row_id out of bounds");
-            if !is_valid_bit(self.validity.as_deref(), row_id) {
-                return None;
-            }
-        }
-        Some(self.cmp_bound_valid(row_id, bound))
+    pub fn cmp_bound(&self, row_id: usize, bound: &[u8]) -> Result<Option<Ordering>, RowError> {
+        Ok(self
+            .is_valid(row_id)?
+            .then(|| self.cmp_bound_valid(row_id, bound)))
     }
 
     #[inline]
@@ -793,89 +780,95 @@ impl FrseBlock {
     }
 
     /// Exact lexicographic less-than check `row < bound` (`false` if `NULL`).
+    ///
+    /// # Errors
+    /// Returns [`RowError::OutOfBounds`] if `row_id >= self.num_rows()`.
     #[inline]
-    #[must_use]
-    pub fn lt(&self, row_id: usize, bound: &[u8]) -> bool {
-        self.cmp_bound(row_id, bound) == Some(Ordering::Less)
+    pub fn lt(&self, row_id: usize, bound: &[u8]) -> Result<bool, RowError> {
+        Ok(self.cmp_bound(row_id, bound)? == Some(Ordering::Less))
     }
 
     /// Exact lexicographic less-than-or-equal check `row <= bound` (`false` if `NULL`).
+    ///
+    /// # Errors
+    /// Returns [`RowError::OutOfBounds`] if `row_id >= self.num_rows()`.
     #[inline]
-    #[must_use]
-    pub fn le(&self, row_id: usize, bound: &[u8]) -> bool {
-        matches!(
-            self.cmp_bound(row_id, bound),
+    pub fn le(&self, row_id: usize, bound: &[u8]) -> Result<bool, RowError> {
+        Ok(matches!(
+            self.cmp_bound(row_id, bound)?,
             Some(Ordering::Less | Ordering::Equal)
-        )
+        ))
     }
 
     /// Exact lexicographic greater-than check `row > bound` (`false` if `NULL`).
+    ///
+    /// # Errors
+    /// Returns [`RowError::OutOfBounds`] if `row_id >= self.num_rows()`.
     #[inline]
-    #[must_use]
-    pub fn gt(&self, row_id: usize, bound: &[u8]) -> bool {
-        self.cmp_bound(row_id, bound) == Some(Ordering::Greater)
+    pub fn gt(&self, row_id: usize, bound: &[u8]) -> Result<bool, RowError> {
+        Ok(self.cmp_bound(row_id, bound)? == Some(Ordering::Greater))
     }
 
     /// Exact lexicographic greater-than-or-equal check `row >= bound` (`false` if `NULL`).
+    ///
+    /// # Errors
+    /// Returns [`RowError::OutOfBounds`] if `row_id >= self.num_rows()`.
     #[inline]
-    #[must_use]
-    pub fn ge(&self, row_id: usize, bound: &[u8]) -> bool {
-        matches!(
-            self.cmp_bound(row_id, bound),
+    pub fn ge(&self, row_id: usize, bound: &[u8]) -> Result<bool, RowError> {
+        Ok(matches!(
+            self.cmp_bound(row_id, bound)?,
             Some(Ordering::Greater | Ordering::Equal)
-        )
+        ))
     }
 
     /// Exact lexicographic comparison between two rows in this block (`None` if either is `NULL`).
+    ///
+    /// # Errors
+    /// Returns [`RowError::OutOfBounds`] if `id_a` or `id_b` is `>= self.num_rows()`.
     #[inline]
-    #[must_use]
-    pub fn cmp_rows(&self, id_a: usize, id_b: usize) -> Option<Ordering> {
-        if self.validity.is_some() {
-            assert!(
-                id_a < self.num_rows && id_b < self.num_rows,
-                "row_id out of bounds"
-            );
-            if !is_valid_bit(self.validity.as_deref(), id_a)
-                || !is_valid_bit(self.validity.as_deref(), id_b)
-            {
-                return None;
-            }
+    pub fn cmp_rows(&self, id_a: usize, id_b: usize) -> Result<Option<Ordering>, RowError> {
+        // `&`, not `&&`: both ids are bounds-checked even when the first row is `NULL`.
+        if !(self.is_valid(id_a)? & self.is_valid(id_b)?) {
+            return Ok(None);
         }
         if id_a == id_b {
-            assert!(id_a < self.num_rows, "row_id out of bounds");
-            return Some(Ordering::Equal);
+            return Ok(Some(Ordering::Equal));
         }
         if let BlockData::WholeDict { anchors, ids, .. } = &self.data {
             let (ia, ib) = (ids.get(id_a) as usize, ids.get(id_b) as usize);
-            return Some(if ia == ib {
+            return Ok(Some(if ia == ib {
                 Ordering::Equal
             } else {
                 anchors.slice(ia).cmp(anchors.slice(ib))
-            });
+            }));
         }
-        Some(self.with_decoded_valid_row(id_a, |a| self.with_decoded_valid_row(id_b, |b| a.cmp(b))))
+        Ok(Some(self.with_decoded_valid_row(id_a, |a| {
+            self.with_decoded_valid_row(id_b, |b| a.cmp(b))
+        })))
     }
 
     /// Exact single-row substring check `row.contains(needle)` (`false` if `row_id` is `NULL`).
+    ///
+    /// # Errors
+    /// Returns [`RowError::OutOfBounds`] if `row_id >= self.num_rows()`.
     #[inline]
-    #[must_use]
-    pub fn contains(&self, row_id: usize, needle: &[u8]) -> bool {
-        if self.validity.is_some() {
-            assert!(row_id < self.num_rows, "row_id out of bounds");
-            if !is_valid_bit(self.validity.as_deref(), row_id) {
-                return false;
-            }
+    pub fn contains(&self, row_id: usize, needle: &[u8]) -> Result<bool, RowError> {
+        if !self.is_valid(row_id)? {
+            return Ok(false);
         }
         if needle.is_empty() {
-            return true;
+            return Ok(true);
         }
-        if self.byte_len(row_id) < needle.len() {
-            return false;
+        if self.row_byte_len(row_id) < needle.len() {
+            return Ok(false);
         }
         if let BlockData::WholeDict { anchors, ids, .. } = &self.data {
-            return slice_contains(anchors.slice(ids.get(row_id) as usize), needle);
+            return Ok(slice_contains(
+                anchors.slice(ids.get(row_id) as usize),
+                needle,
+            ));
         }
-        self.with_decoded_valid_row(row_id, |decoded| slice_contains(decoded, needle))
+        Ok(self.with_decoded_valid_row(row_id, |decoded| slice_contains(decoded, needle)))
     }
 }
 

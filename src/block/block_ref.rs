@@ -32,7 +32,7 @@ use crate::codecs::mini_block::MiniBlockIds;
 use crate::codecs::radix::{Alpha16, Alpha64, NibbleSimdRegs, SkeletonSimdRegs, SkeletonTemplate};
 use crate::codecs::sym::{SeedDictionary, SymDict};
 use crate::config::{DECODE_BUFFER_PADDING, DecodeLimits};
-use crate::errors::CodecError;
+use crate::errors::{CodecError, RowError};
 use crate::util::bitmap::is_valid_bit;
 use crate::util::bytes::next_prefix_upper_bound;
 use crate::util::crc32c::crc32c;
@@ -475,23 +475,23 @@ impl<'a> FrseBlockRef<'a> {
 
     /// Strict `O(1)` validity check directly over the borrowed validity bitmap.
     ///
-    /// # Panics
-    /// Panics if `row_id >= self.num_rows()`.
+    /// # Errors
+    /// Returns [`RowError::OutOfBounds`] if `row_id >= self.num_rows()`.
     #[inline(always)]
-    #[must_use]
-    pub fn is_valid(&self, row_id: usize) -> bool {
-        assert!(row_id < self.num_rows, "row_id out of bounds");
-        is_valid_bit(self.validity, row_id)
+    pub fn is_valid(&self, row_id: usize) -> Result<bool, RowError> {
+        if row_id >= self.num_rows {
+            return Err(RowError::out_of_bounds(row_id));
+        }
+        Ok(is_valid_bit(self.validity, row_id))
     }
 
     /// Strict `O(1)` null check directly over the borrowed validity bitmap.
     ///
-    /// # Panics
-    /// Panics if `row_id >= self.num_rows()`.
+    /// # Errors
+    /// Returns [`RowError::OutOfBounds`] if `row_id >= self.num_rows()`.
     #[inline(always)]
-    #[must_use]
-    pub fn is_null(&self, row_id: usize) -> bool {
-        !self.is_valid(row_id)
+    pub fn is_null(&self, row_id: usize) -> Result<bool, RowError> {
+        Ok(!self.is_valid(row_id)?)
     }
 
     /// Borrow the Arrow-compatible LSB-first validity bitmap directly from the wire buffer.
@@ -732,7 +732,7 @@ impl<'a> FrseBlockRef<'a> {
         if let Some((w, raw)) = self.meta.borrowed_row_lens() {
             return Ok(read_compact_u32_at(w, raw, row_id) as usize);
         }
-        Ok(self.as_block()?.byte_len(row_id))
+        Ok(self.as_block()?.byte_len(row_id)?)
     }
 
     /// Exact-slice `O(|row_i|)` random-access decode without `+64B` caller padding.
