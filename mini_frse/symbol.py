@@ -1,6 +1,6 @@
 """Zero-escape two-tier `SymbolTable` (`U8` / `U12`) and conflict-aware pair-merge trainer.
 
-Mirrors `src/codecs/sym/`:
+Mirrors `src/codecs/symbol/`:
 - Every distinct byte present in the block is always included as a 1-byte symbol -> zero escapes.
 - `SymbolWidth.U8` packs up to 256 symbols at 1 byte/token (L1d-friendly in Rust).
 - `SymbolWidth.U12` packs up to 4096 symbols continuously at 1.5 bytes/token (2 tokens -> 3 bytes,
@@ -111,7 +111,7 @@ def train_symbol_table(
     train_rounds: int = 4,
     max_phrase_len: int = 16,
 ) -> SymbolTable | None:
-    """4-round conflict-aware pair-merge trainer (`src/codecs/sym/train.rs`).
+    """4-round conflict-aware pair-merge trainer (`src/codecs/symbol/train.rs`).
 
     `target_raw_bytes` lets sample-based MDL selection scale dictionary capacity and U8/U12 wire
     amortization to the estimated full-block size when `rows` is a subsample of a larger block.

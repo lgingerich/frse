@@ -1,6 +1,6 @@
 """Shared mode enums and small helpers for `mini_frse`.
 
-Mirrors the public enums in `src/block/mod.rs` / `src/codecs/sym/mod.rs` and byte/wire
+Mirrors the public enums in `src/block/mod.rs` / `src/codecs/symbol/mod.rs` and byte/wire
 primitives in `src/util/bytes.rs` / `src/util/wire.rs`.
 """
 

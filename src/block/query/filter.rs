@@ -18,7 +18,7 @@ use crate::codecs::radix::{
     RadixExceptions, SkeletonSimdRegisters, SkeletonTemplate, decode_radix64_simd,
     nibble16_compressed_contains_simd,
 };
-use crate::codecs::sym::{
+use crate::codecs::symbol::{
     SymbolWidth, Verdict, filter_contains_direct_symbol,
     filter_contains_direct_symbol_ignore_ascii_case, scan_symbol_verdicts,
     symbol_early_exit_compare, symbol_early_exit_ends_with,
@@ -583,7 +583,7 @@ impl FrseBlock {
 
     #[allow(clippy::too_many_arguments)]
     fn filter_in_direct_symbol(
-        dict: &crate::codecs::sym::SymbolTable,
+        dict: &crate::codecs::symbol::SymbolTable,
         offsets: &[u32],
         payload: &[u8],
         row_out_offsets: &[u32],

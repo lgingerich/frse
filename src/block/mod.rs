@@ -31,7 +31,7 @@ use crate::codecs::mini_block::{
     GroupKind, MINI_BLOCK_ROW_MASK, MINI_BLOCK_ROW_SHIFT, MINI_BLOCK_ROWS, MiniBlockIds,
 };
 use crate::codecs::radix::{Alphabet16, Alphabet64, RadixExceptions, SkeletonTemplate};
-use crate::codecs::sym::{
+use crate::codecs::symbol::{
     SeedDictionary, SymbolScratchSlot, SymbolTable, SymbolWidth, release_symbol_thread_scratch,
 };
 use crate::config::CodecConfig;

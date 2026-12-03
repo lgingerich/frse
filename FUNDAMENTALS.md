@@ -154,11 +154,11 @@ Used when every residual has length 0 (`WholeDict`, empty block, or every row ex
 - **Encoding:** Packs every 4 characters (`4 × 6 = 24 bits`) into 3 bytes (little-endian bit order). Just like `Nibble16`, row payload offsets are deterministic (`ceil(res_len * 6 / 8)`) and omitted from the wire.
 
 #### `4: Sym` — Zero-Escape Dual-Width 16B Phrase Dictionary
-FRSE's general-purpose compressor ([`src/sym/`](src/sym/mod.rs)), inspired by FSST/OptFSST but engineered around four key properties:
+FRSE's general-purpose compressor ([`src/codecs/symbol/`](src/codecs/symbol/mod.rs)), inspired by FSST/OptFSST but engineered around four key properties:
 
 1. **Strictly Zero Escapes:** Before training starts, a single pass records every distinct byte present in the block into a 256-bit mask and guarantees a 1-byte symbol for each of them. Because *every* byte is representable as a symbol, there is **no escape code** and **no escape branch** in the encoder or decoder.
 2. **16-Byte Phrases (`u8x16` Single-Register Loads/Stores):** Phrases grow up to 16 bytes (`max_phrase_len = 16`, or `8` if `enable_wide_phrases` is ablated). Every phrase fits in a single 128-bit SIMD register.
-3. **4-Round Conflict-Aware Pair-Merge Trainer ([`src/sym/train.rs`](src/sym/train.rs)):**
+3. **4-Round Conflict-Aware Pair-Merge Trainer ([`src/codecs/symbol/train.rs`](src/codecs/symbol/train.rs)):**
    - Starts from present 1-byte symbols (`len = 1`). Each round can double maximum phrase length (`1 → 2 → 4 → 8 → 16`, hence `4` default rounds in `Preset::Balanced`).
    - Tokenizes a coprime sample using a shared 4-way cache-line `PhraseIndex`, counts single-symbol (`c1`) and adjacent-pair (`ht2`) occurrences, and ranks candidates by byte savings `count * (len - 1)` in a max-heap.
    - **Conflict-aware lazy revalidation:** When merging pair `(A, B)` with count `live`, `c1[A]` and `c1[B]` are immediately decremented by `live`, preventing redundant sub-phrases from hogging dictionary slots.
@@ -420,7 +420,7 @@ Followed sequentially by:
 
 ## 6. Decoding: Why It Is Much More Than Reversing Encoding
 
-A naive decoder would simply invert Phase 2 then Phase 1 one row at a time. FRSE's decoder ([`src/block/wire.rs`](src/block/wire.rs), [`src/block/decode.rs`](src/block/decode.rs), [`src/sym/decode.rs`](src/sym/decode.rs), [`src/radix.rs`](src/radix.rs)) is split into **wire deserialization (`from_bytes`)** and **materialization (`decode_all` / `decode_row`)**, using several non-obvious techniques to reach multi-GB/s throughput in 100% safe Rust.
+A naive decoder would simply invert Phase 2 then Phase 1 one row at a time. FRSE's decoder ([`src/block/wire.rs`](src/block/wire.rs), [`src/block/decode.rs`](src/block/decode.rs), [`src/codecs/symbol/decode.rs`](src/codecs/symbol/decode.rs), [`src/radix.rs`](src/radix.rs)) is split into **wire deserialization (`from_bytes`)** and **materialization (`decode_all` / `decode_row`)**, using several non-obvious techniques to reach multi-GB/s throughput in 100% safe Rust.
 
 ### A. What Happens Upfront in `FrseBlock::from_bytes()`
 
@@ -533,6 +533,6 @@ Because Phase 1 and Phase 2 preserve algebraic structure, [`src/block/query.rs`]
 - **`eq` / `filter_eq`:** `O(1)` length reject → 1-hop anchor prefix short-circuit → compressed token/nibble comparison (or direct dictionary ID comparison on `WholeDict`).
 - **`starts_with` / `lt` / `gt` / `filter_starts_with` / `filter_lt`:** Evaluates anchor prefixes once per unique anchor, then uses a precomputed 3-way first-token **`Verdict::{Accept, Reject, Undecided}`** table on `Sym` so most rows are decided in a single 1-byte table lookup.
 - **`contains` / `filter_contains`:**
-  - On `Sym`: compiles the needle into a homomorphic compressed-symbol **Shift-And NFA** ([`src/sym/nfa.rs`](src/sym/nfa.rs)) that transitions directly over symbol codes (with 64-row super-block monotonic skipping on `U8`).
+  - On `Sym`: compiles the needle into a homomorphic compressed-symbol **Shift-And NFA** ([`src/codecs/symbol/nfa.rs`](src/codecs/symbol/nfa.rs)) that transitions directly over symbol codes (with 64-row super-block monotonic skipping on `U8`).
   - On `Nibble16`: runs a SIMD packed byte-pair pre-filter directly over the 4-bit stream (`nibble16_compressed_contains_simd`).
   - On `WholeDict`: evaluates the predicate once per distinct dictionary entry, then projects matches across `MiniBlockIds` (skipping entire 64-row `Constant` groups in 1 check).

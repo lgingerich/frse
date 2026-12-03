@@ -20,7 +20,7 @@ use crate::codecs::radix::{
     discover_radix64_sample, encode_with_pfor_exceptions, radix64_beats_ceiling,
     refine_radix64_alphabet,
 };
-use crate::codecs::sym::{SeedDictionary, SymbolEncoder, SymbolScratchSlot, SymbolTable};
+use crate::codecs::symbol::{SeedDictionary, SymbolEncoder, SymbolScratchSlot, SymbolTable};
 use crate::config::{
     CodecConfig, DECODE_BUFFER_PADDING, WHOLE_DICT_FALLBACK_MIN_ROWS, WHOLE_DICT_MAX_ANCHOR_BYTES,
     WHOLE_DICT_MAX_DISTINCT_PCT,

@@ -14,7 +14,7 @@ use crate::codecs::radix::{
     Alphabet16, Alphabet64, NibbleSimdRegisters, Radix64SimdRegisters, RadixExceptions,
     SkeletonSimdRegisters, SkeletonTemplate, decode_nibble16_simd, decode_radix64_simd,
 };
-use crate::codecs::sym::{SymbolTable, SymbolWidth};
+use crate::codecs::symbol::{SymbolTable, SymbolWidth};
 use crate::config::DECODE_BUFFER_PADDING;
 
 const PREFIX_SCRATCH_CAP: usize = 8192;

@@ -65,14 +65,14 @@ Inside `src/`, all internal modules are crate-private (`lib.rs` re-exports the c
     - `codecs/radix/encode.rs`: NULL-skipping `RadixSample` discovery, `encode_with_pfor_exceptions`, and bit-packing encoders.
     - `codecs/radix/decode.rs`: Preloaded `fearless_simd` LUT register structs and SIMD decoders (`decode_nibble16_simd`, `SkeletonTemplate::decode_row_simd`, `decode_radix64_simd`).
     - `codecs/radix/query.rs`: Compressed-domain SIMD nibble `CONTAINS` (`NibbleNeedleSimd`, `nibble16_compressed_contains_simd`).
-  - `codecs/sym/`: Zero-escape dual-width (`U8` / `U12`) 16B-phrase engine:
-    - `codecs/sym/mod.rs`: `SymbolWidth`, `SymbolTable`, `SeedDictionary` (128-bit SipHash fingerprint + lazy `OnceLock<SymbolEncoder>`), and fixed-size padded `table16`/`lens_pad` tables.
-    - `codecs/sym/index.rs`: Shared `O(1)` lossless 4-way cache-line `PhraseIndex` + `Short2Map`.
-    - `codecs/sym/train.rs`: 4-round conflict-aware pair-merge trainer with reusable `SymbolScratchSlot`, universal 256-byte coverage for `U12` seeds, and out-of-sample `U8`/`U12` wire-byte gating.
-    - `codecs/sym/encode.rs`: Single generic greedy longest-match encoder (`SymbolEncoder`) parameterized over `Short2Lookup`.
-    - `codecs/sym/decode.rs`: Fixed-size 16B-stride `fearless_simd` decoders (4-quarter ILP `U8`/`U12`, single-stream, branchless RA, exact-slice RA).
-    - `codecs/sym/wire.rs`: `SymbolTable` / `SeedDictionary` (`FSD1`) serialization, deserialization, and bounded stream validation.
-    - `codecs/sym/query.rs`: First-token `Verdict` tables, word-skipping `selection_mask`+`validity` verdict scanners, backward `O(suffix_len)` `ends_with` early exits, ASCII-CI NFA & early-exit helpers, and homomorphic Shift-And `NfaFilter`.
+  - `codecs/symbol/`: Zero-escape dual-width (`U8` / `U12`) 16B-phrase engine:
+    - `codecs/symbol/mod.rs`: `SymbolWidth`, `SymbolTable`, `SeedDictionary` (128-bit SipHash fingerprint + lazy `OnceLock<SymbolEncoder>`), and fixed-size padded `table16`/`lens_pad` tables.
+    - `codecs/symbol/index.rs`: Shared `O(1)` lossless 4-way cache-line `PhraseIndex` + `Short2Map`.
+    - `codecs/symbol/train.rs`: 4-round conflict-aware pair-merge trainer with reusable `SymbolScratchSlot`, universal 256-byte coverage for `U12` seeds, and out-of-sample `U8`/`U12` wire-byte gating.
+    - `codecs/symbol/encode.rs`: Single generic greedy longest-match encoder (`SymbolEncoder`) parameterized over `Short2Lookup`.
+    - `codecs/symbol/decode.rs`: Fixed-size 16B-stride `fearless_simd` decoders (4-quarter ILP `U8`/`U12`, single-stream, branchless RA, exact-slice RA).
+    - `codecs/symbol/wire.rs`: `SymbolTable` / `SeedDictionary` (`FSD1`) serialization, deserialization, and bounded stream validation.
+    - `codecs/symbol/query.rs`: First-token `Verdict` tables, word-skipping `selection_mask`+`validity` verdict scanners, backward `O(suffix_len)` `ends_with` early exits, ASCII-CI NFA & early-exit helpers, and homomorphic Shift-And `NfaFilter`.
 - **Tier 2 — `block/`** (core `FrseCodec`, `FrseBlock`, & `FrseBlockRef` orchestration):
   - `block/mod.rs`: `AnchorMode`, `ResidualMode`, `WholeDictionaryExport`, `CompareOp`, `Collation` + built-in collations (`BinaryCollation`, `AsciiCaseInsensitiveCollation`), fallible `FrseCodec::encode*` / `encode_nullable*` / `encode_offsets*`, `FrseBlock`, `AnchorTable`, unified `PrefixFrame`, typed `ResidualData`, and `BlockData::{WholeDictionary, Framed}`.
   - `block/encode/`:
@@ -82,7 +82,7 @@ Inside `src/`, all internal modules are crate-private (`lib.rs` re-exports the c
   - `block/block_ref.rs`: Borrowed zero-copy `FrseBlockRef<'a>` view (`from_bytes`, `from_bytes_checksummed`, `from_bytes_trusted`) with `O(1) + O(|dict|)` open on verified/trusted pages, zero-copy metadata / clean `Direct` radix pruning / `Direct` `byte_len` / clean `SkeletonNibble16` RA, and lazy `OnceLock<FrseBlock>` materialization.
   - `block/decode/`:
     - `block/decode/mod.rs`: `FrseBlock::{decode_all, decode_row_into_slice, decode_row, decode_row_exact}` and shared quarter-split/padded-copy helpers.
-    - `block/decode/whole_dict.rs`: 4-quarter SIMD `WholeDictionary` decoder writing bytes and `row_offsets` in one pass.
+    - `block/decode/whole_dictionary.rs`: 4-quarter SIMD `WholeDictionary` decoder writing bytes and `row_offsets` in one pass.
     - `block/decode/framed.rs`: 4-quarter ILP `fearless_simd` decoders for `Direct` and `PrefixFrame` blocks (hoisted `PrefixCursor`, L1-batched two-pass `Prefix + Symbol`, post-SIMD PFOR exception patching).
     - `block/decode/columnar.rs`: Vectorized range decode (`decode_range`), hoisted-SIMD late materialization (`decode_indices`), and validity slice/gather helpers (`copy_validity_range`, `copy_validity_indices`).
   - `block/query/`:

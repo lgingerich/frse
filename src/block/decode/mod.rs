@@ -2,7 +2,7 @@
 //! and strict `O(1)` (`<= 1` hop) random access.
 //!
 //! Submodules:
-//! - [`whole_dict`]: 4-quarter SIMD `WholeDictionary` decoder (writes output bytes and row offsets in
+//! - [`whole_dictionary`]: 4-quarter SIMD `WholeDictionary` decoder (writes output bytes and row offsets in
 //!   one pass).
 //! - [`framed`]: 4-quarter ILP decoders for `Direct`, `Stride8Prefix`, and `PrefixDictionary` blocks
 //!   across all residual codecs, including L1-batched two-pass `Prefix + Sym`.
@@ -11,7 +11,7 @@
 
 mod columnar;
 mod framed;
-mod whole_dict;
+mod whole_dictionary;
 
 use fearless_simd::{Level, dispatch};
 
@@ -157,7 +157,7 @@ impl FrseBlock {
             } => {
                 offsets_slice[self.num_rows] = self.total_raw_bytes as u32;
                 dispatch!(Level::new(), simd => {
-                    whole_dict::decode_whole_dictionary_simd(
+                    whole_dictionary::decode_whole_dictionary_simd(
                         simd,
                         anchors,
                         ids,

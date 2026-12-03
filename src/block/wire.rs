@@ -15,7 +15,7 @@ use super::{
 };
 use crate::codecs::mini_block::{GroupKind, MINI_BLOCK_ROWS, MiniBlockIds};
 use crate::codecs::radix::{Alphabet16, Alphabet64, RadixExceptions, SkeletonTemplate};
-use crate::codecs::sym::{SeedDictionary, SymbolTable};
+use crate::codecs::symbol::{SeedDictionary, SymbolTable};
 use crate::config::{
     DECODE_BUFFER_PADDING, DecodeLimits, WHOLE_DICT_HASH_DEDUP_LIMIT, WHOLE_DICT_HASH_INIT_CAP,
 };

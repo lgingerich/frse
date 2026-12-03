@@ -8,7 +8,7 @@ use super::{SymbolChoice, select_symbol_table_scaled, try_encode_radix4, try_enc
 use crate::block::ResidualData;
 use crate::codecs::mini_block::MINI_BLOCK_ROWS;
 use crate::codecs::radix::{RadixExceptions, RadixSample, discover_radix64_sample};
-use crate::codecs::sym::{SeedDictionary, SymbolEncoder, SymbolScratchSlot, SymbolTable};
+use crate::codecs::symbol::{SeedDictionary, SymbolEncoder, SymbolScratchSlot, SymbolTable};
 use crate::config::CodecConfig;
 use crate::util::bytes::{lcp_len, mask_popcount};
 use crate::util::input::RowSource;

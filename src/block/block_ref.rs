@@ -32,7 +32,7 @@ use crate::codecs::mini_block::MiniBlockIds;
 use crate::codecs::radix::{
     Alphabet16, Alphabet64, NibbleSimdRegisters, SkeletonSimdRegisters, SkeletonTemplate,
 };
-use crate::codecs::sym::{SeedDictionary, SymbolTable};
+use crate::codecs::symbol::{SeedDictionary, SymbolTable};
 use crate::config::{DECODE_BUFFER_PADDING, DecodeLimits};
 use crate::errors::{CodecError, RowError};
 use crate::util::bitmap::is_valid_bit;

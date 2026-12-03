@@ -5,7 +5,7 @@ use std::cmp::Ordering;
 
 use super::super::{BlockData, FrseBlock, ResidualData, raw_row_span, row_len, skeleton_row_span};
 use crate::codecs::mini_block::{GroupKind, MINI_BLOCK_ROWS};
-use crate::codecs::sym::{
+use crate::codecs::symbol::{
     symbol_early_exit_compare, symbol_early_exit_ends_with, symbol_early_exit_eq,
     symbol_early_exit_starts_with, symbol_streams_eq,
 };

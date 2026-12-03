@@ -18,7 +18,7 @@
 //! `errors` modules):
 //! - `util`: Pure byte/bitmap/CRC32C/input-source primitives and `FRSE` wire I/O
 //!   (`WireSink`/`WireReader`).
-//! - `codecs`: Self-contained compression building blocks (`mini_block`, `radix`, `sym`), each
+//! - `codecs`: Self-contained compression building blocks (`mini_block`, `radix`, `symbol`), each
 //!   owning its encoding, decoding, wire format, and compressed-domain queries.
 //! - `block`: Top-level columnar block orchestrating 1-hop anchor framing, MDL mode selection,
 //!   block serialization, borrowed zero-copy views, 4-quarter ILP batch decoding, columnar I/O,
@@ -54,7 +54,7 @@ pub use block::{
     FrseBlock, FrseBlockRef, FrseCodec, ReadOptions, ResidualMode, WholeDictionaryExport,
     release_thread_scratch, verify_block_checksum,
 };
-pub use codecs::sym::{SeedDictionary, SymbolWidth};
+pub use codecs::symbol::{SeedDictionary, SymbolWidth};
 pub use config::{
     CodecConfig, DECODE_BUFFER_PADDING, DecodeLimits, MAX_BLOCK_ROWS, MAX_BLOCK_UNCOMPRESSED_BYTES,
 };
