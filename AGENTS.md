@@ -30,7 +30,7 @@ Understand the problem and trace the real flow first, then stop at the first run
 - **No internal back-compat**: when internal semantics change, update the method/type and migrate callers. Never add parallel `*_trusted`/`*_unchecked` helpers or duplicate constructors.
 - **Conversions on the type**: implement `Display`/`FromStr`, `From`/`TryFrom`/`AsRef`/`Borrow` rather than one-off `to_*`/`from_*` free functions.
 - **Public APIs**: private fields with `pub fn` accessors; accept borrowed inputs (`&str`, `&[T]`) and return owned values unless zero-copy is explicit; keep external/wire types at crate boundaries; use identical accessor names across sibling types.
-- **Errors**: typed `thiserror` in libraries, `anyhow` in binaries/tests/examples, no `Box<dyn Error>`. Layer bottom-up with `#[from]` (`leaf -> domain -> boundary`); leaf errors name the bad input/constraint. Avoid `map_err` unless injecting boundary-only context or crossing orphan-rule limits.
+- **Errors**: typed enums with hand-written `Display` and `std::error::Error` in libraries (no derive-macro dependency), `anyhow` in binaries/tests/examples, no `Box<dyn Error>`. Layer bottom-up with `From` impls (`leaf -> domain -> boundary`); leaf errors name the bad input/constraint. Avoid `map_err` unless injecting boundary-only context or crossing orphan-rule limits.
 - **Performance**: measure a release-with-symbols build before optimizing, and keep the benchmark justifying any `#[inline]`, `#[cold]`, or custom hasher. Keep hot paths zero-allocation, bounded, contiguous, and statically dispatched (`dyn Trait`/`Arc`/`Box` at boundaries). Never add `unsafe` for speed without measurements and sign-off.
 
 ## Tests
