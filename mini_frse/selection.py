@@ -23,9 +23,9 @@ from __future__ import annotations
 from bisect import bisect_right
 from dataclasses import dataclass
 
-from .common import AnchorMode, ResidualMode, ceil_div, compact_width, lcp_len
-from .residual import encode_residuals
-from .symbol import SymbolTable, train_symbol_table
+from common import AnchorMode, ResidualMode, ceil_div, compact_width, lcp_len
+from residual import encode_residuals
+from symbol import SymbolTable, train_symbol_table
 
 CHUNK_ROWS = 32
 MAX_SAMPLE_CHUNKS = 16
@@ -203,11 +203,7 @@ def mine_frequent_prefixes(sample_rows: list[bytes], full_row_count: int, min_le
     stack: list[tuple[int, int]] = []
     candidates: list[tuple[bytes, int]] = []
     for row_idx in range(sample_len):
-        next_lcp = (
-            min(lcp_len(sorted_rows[row_idx], sorted_rows[row_idx + 1]), 256)
-            if row_idx + 1 < sample_len
-            else 0
-        )
+        next_lcp = min(lcp_len(sorted_rows[row_idx], sorted_rows[row_idx + 1]), 256) if row_idx + 1 < sample_len else 0
         start = row_idx
         while stack and stack[-1][1] > next_lcp:
             interval_start, depth = stack.pop()
@@ -304,10 +300,7 @@ def select_anchor_mode(
     )
 
     # --- Pre-filter 2: Stride8Prefix local LCP vs prefix_lens metadata ---
-    stride8_sample_meta = (
-        sample.sampled_rows * compact_width(sample.stride8_max_prefix_len)
-        + sample.stride8_groups * 4
-    )
+    stride8_sample_meta = sample.sampled_rows * compact_width(sample.stride8_max_prefix_len) + sample.stride8_groups * 4
     stride8_viable = sample.stride8_lcp_saved > stride8_sample_meta
 
     # --- Holdout split: mine prefixes on even chunks, evaluate all candidates on odd chunks ---
@@ -351,9 +344,7 @@ def select_anchor_mode(
         probe_bytes = sum(len(row) for row in unique_probe)
         unique_scale = (est_unique_bytes / probe_bytes) if probe_bytes > 0 else 1.0
         anchor_pay_wire = _estimate_anchor_payload_wire(unique_probe, unique_scale, None)
-        whole_dict_wire = (
-            8 + est_distinct * compact_width(sample.max_unique_len) + anchor_pay_wire + mini_ids_wire
-        )
+        whole_dict_wire = 8 + est_distinct * compact_width(sample.max_unique_len) + anchor_pay_wire + mini_ids_wire
         if whole_dict_wire < best_wire:
             best_wire = whole_dict_wire
             best_mode = AnchorMode.WHOLE_DICTIONARY
@@ -418,10 +409,7 @@ def select_anchor_mode(
         max_anchor_len = max((len(prefix) for prefix in mined_prefixes), default=0)
         anchor_table_wire = 8 + (len(mined_prefixes) + 1) * compact_width(max_anchor_len) + anchor_pay_wire
         prefix_dict_wire = (
-            row_lens_wire
-            + row_count
-            + anchor_table_wire
-            + pd_res.estimated_scaled_wire_bytes(row_count, eval_scale)
+            row_lens_wire + row_count + anchor_table_wire + pd_res.estimated_scaled_wire_bytes(row_count, eval_scale)
         )
         if prefix_dict_wire <= prefix_ceiling and prefix_dict_wire < best_wire:
             best_mode = AnchorMode.PREFIX_DICTIONARY

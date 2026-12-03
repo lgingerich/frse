@@ -11,11 +11,11 @@ Mirrors `src/codecs/sym/`:
 
 from __future__ import annotations
 
+import heapq
 from collections import Counter
 from dataclasses import dataclass, field
-import heapq
 
-from .common import SymbolWidth, ceil_div
+from common import SymbolWidth, ceil_div
 
 
 @dataclass

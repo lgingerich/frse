@@ -1,13 +1,13 @@
 """Main entrypoint and guided tour of `mini_frse`.
 
 Start here to run the 8-regime walkthrough + roundtrip verifier, or follow the pipeline:
-    1. `block.py`      — Top-level `encode_block` and `O(1)` 1-hop `MiniFrseBlock.decode_row`
-    2. `select.py`     — Phase 1 sample-based MDL selection (32-row chunks, Chao2, holdout LCP)
-    3. `residual.py`   — Phase 2 uniform residual coding (`Empty`, `Skeleton`, `Radix`, `Symbol`, `Raw`)
-    4. `symbol.py`     — Zero-escape `U8`/`U12` `SymbolTable` + 4-round conflict-aware trainer
-    5. `radix.py`      — Constant-delimiter `SkeletonTemplate`, 4b/6b bit-packing, PFOR exceptions
-    6. `mini_block.py` — 64-row `O(1)` `MiniBlockIds` (`Constant` RLE or minimal bit-packing)
-    7. `common.py`     — Shared mode enums (`AnchorMode`, `ResidualMode`, `SymbolWidth`) & helpers
+    1. `block.py`       — Top-level `encode_block` and `O(1)` 1-hop `MiniFrseBlock.decode_row`
+    2. `selection.py`   — Phase 1 sample-based MDL selection (32-row chunks, Chao2, holdout LCP)
+    3. `residual.py`    — Phase 2 uniform residual coding (`Empty`, `Skeleton`, `Radix`, `Symbol`, `Raw`)
+    4. `symbol.py`      — Zero-escape `U8`/`U12` `SymbolTable` + 4-round conflict-aware trainer
+    5. `radix.py`       — Constant-delimiter `SkeletonTemplate`, 4b/6b bit-packing, PFOR exceptions
+    6. `mini_block.py`  — 64-row `O(1)` `MiniBlockIds` (`Constant` RLE or minimal bit-packing)
+    7. `common.py`      — Shared mode enums (`AnchorMode`, `ResidualMode`, `SymbolWidth`) & helpers
 
 Run from `mini_frse/`:
     uv run main.py
@@ -16,18 +16,11 @@ Run from `mini_frse/`:
 from __future__ import annotations
 
 import random
-import sys
-from pathlib import Path
 
-# Support direct execution (`python3 mini_frse/main.py`) in addition to `python3 -m mini_frse`.
-if __package__ in (None, ""):
-    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-    __package__ = "mini_frse"
-
-from .block import encode_block
-from .common import AnchorMode, ResidualMode, SymbolWidth
-from .select import collect_anchor_sample, extrapolate_whole_dict_cardinality
-from .symbol import SymbolTable
+from block import encode_block
+from common import AnchorMode, ResidualMode, SymbolWidth
+from selection import collect_anchor_sample, extrapolate_whole_dict_cardinality
+from symbol import SymbolTable
 
 
 def make_example_datasets() -> list[tuple[str, list[bytes]]]:
@@ -41,7 +34,10 @@ def make_example_datasets() -> list[tuple[str, list[bytes]]]:
     tenants = ["acme-corp", "globex", "initech-analytics", "umbrella-bio", "soylent", "waystar"]
     subtrees = ["raw-events", "curated/daily", "ml-features/v3/embeddings", "audit-logs/eu-west"]
     sorted_paths = sorted(
-        f"/mnt/lakehouse/tenants/{rng.choice(tenants)}/{rng.choice(subtrees)}/part-{row_idx:05d}-{rng.randint(100, 99999)}.parquet".encode()
+        (
+            f"/mnt/lakehouse/tenants/{rng.choice(tenants)}/{rng.choice(subtrees)}"
+            f"/part-{row_idx:05d}-{rng.randint(100, 99999)}.parquet"
+        ).encode()
         for row_idx in range(1024)
     )
 
@@ -70,16 +66,12 @@ def make_example_datasets() -> list[tuple[str, list[bytes]]]:
 
     # 5. Variable-length hex digests -> Direct x Nibble16
     hex_rows = [
-        "".join(rng.choice(hex_chars) for _ in range(rng.choice([16, 24, 32, 40]))).encode()
-        for _ in range(256)
+        "".join(rng.choice(hex_chars) for _ in range(rng.choice([16, 24, 32, 40]))).encode() for _ in range(256)
     ]
 
     # 6. Random Base64 tokens -> Direct x Radix64
     base64_chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-    base64_rows = [
-        "".join(rng.choice(base64_chars) for _ in range(rng.randint(24, 48))).encode()
-        for _ in range(256)
-    ]
+    base64_rows = ["".join(rng.choice(base64_chars) for _ in range(rng.randint(24, 48))).encode() for _ in range(256)]
 
     # 7. Diverse JSON logs (high cardinality, rich recurring phrases) -> Direct x Symbol
     services = ["payment-gateway", "checkout-api", "inventory-sync", "search-ranker", "shipping-calc", "auth-token"]
@@ -174,10 +166,7 @@ def main() -> None:
             print(f"  Mined    : {len(block.anchor_table.anchors) - 1} prefixes, e.g. {preview}")
         elif block.anchor_mode == AnchorMode.STRIDE8_PREFIX and block.anchor_table is not None:
             avg_prefix_len = sum(block.prefix_lens) / len(block.prefix_lens)
-            print(
-                f"  Stride-8 : {len(block.anchor_table.anchors)} anchors, "
-                f"avg shared prefix = {avg_prefix_len:.1f}B"
-            )
+            print(f"  Stride-8 : {len(block.anchor_table.anchors)} anchors, avg shared prefix = {avg_prefix_len:.1f}B")
 
         if block.residual_mode == ResidualMode.SKELETON_NIBBLE16 and block.residual.skeleton:
             print(f"  Skeleton : '{block.residual.skeleton.pattern_str()}'")

@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from .common import ceil_div
+from common import ceil_div
 
 
 @dataclass

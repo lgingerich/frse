@@ -1,6 +1,6 @@
 """Top-level `AnchorFrame x UniformResidualCodec` block orchestration (`src/block/`).
 
-Composes Phase 1 (`AnchorMode` chosen via sample-based MDL in `select.py`) with Phase 2
+Composes Phase 1 (`AnchorMode` chosen via sample-based MDL in `selection.py`) with Phase 2
 (`ResidualMode` chosen in `residual.py`) and exposes strict O(1) 1-hop random access via
 `MiniFrseBlock.decode_row`.
 
@@ -14,11 +14,11 @@ from __future__ import annotations
 from bisect import bisect_right
 from dataclasses import dataclass, field
 
-from .common import AnchorMode, ResidualMode, SymbolWidth, compact_width, lcp_len
-from .mini_block import MiniBlockIds
-from .residual import ResidualData, encode_residuals
-from .select import mine_frequent_prefixes, select_anchor_mode
-from .symbol import SymbolTable, train_symbol_table
+from common import AnchorMode, ResidualMode, compact_width, lcp_len
+from mini_block import MiniBlockIds
+from residual import ResidualData, encode_residuals
+from selection import mine_frequent_prefixes, select_anchor_mode
+from symbol import SymbolTable, train_symbol_table
 
 
 @dataclass
@@ -86,10 +86,6 @@ class MiniFrseBlock:
         return self.residual.mode
 
     @property
-    def symbol_width(self) -> SymbolWidth | None:
-        return self.residual.symbol_table.width if self.residual.symbol_table else None
-
-    @property
     def symbol_count(self) -> int:
         return self.residual.symbol_table.symbol_count if self.residual.symbol_table else 0
 
@@ -142,8 +138,7 @@ class MiniFrseBlock:
         residual_desc = str(self.residual.mode)
         if self.residual.mode == ResidualMode.SYMBOL and self.residual.symbol_table:
             residual_desc += (
-                f"(U{int(self.residual.symbol_table.width)}, "
-                f"{self.residual.symbol_table.symbol_count} syms)"
+                f"(U{int(self.residual.symbol_table.width)}, {self.residual.symbol_table.symbol_count} syms)"
             )
         if self.residual.exceptions:
             residual_desc += f"+PFOR({len(self.residual.exceptions)} ex)"
@@ -214,7 +209,7 @@ def _encode_prefix_dictionary(
     force_residual: ResidualMode | str | None,
     sampled_rows: int,
 ) -> MiniFrseBlock:
-    anchors = [b""] + prefixes  # Slot 0 is always b"" so unmatched rows need no special sentinel
+    anchors = [b"", *prefixes]  # Slot 0 is always b"" so unmatched rows need no special sentinel
     row_anchors: list[int] = []
     residuals: list[bytes] = []
     for row in rows:
@@ -238,9 +233,7 @@ def _encode_prefix_dictionary(
     )
 
 
-def _encode_direct(
-    rows: list[bytes], force_residual: ResidualMode | str | None, sampled_rows: int
-) -> MiniFrseBlock:
+def _encode_direct(rows: list[bytes], force_residual: ResidualMode | str | None, sampled_rows: int) -> MiniFrseBlock:
     residual = encode_residuals(rows, force_mode=force_residual)
     return MiniFrseBlock(
         anchor_mode=AnchorMode.DIRECT,

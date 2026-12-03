@@ -12,10 +12,10 @@ Mirrors `src/codecs/radix/`:
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Callable
 
-from .common import ceil_div
+from common import ceil_div
 
 
 @dataclass

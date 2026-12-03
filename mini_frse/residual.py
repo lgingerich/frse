@@ -12,8 +12,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from .common import ResidualMode, ceil_div, compact_width
-from .radix import (
+from common import ResidualMode, ceil_div, compact_width
+from radix import (
     SkeletonTemplate,
     discover_alphabet,
     discover_skeleton,
@@ -23,7 +23,7 @@ from .radix import (
     unpack_nibbles,
     unpack_radix64,
 )
-from .symbol import SymbolTable, train_symbol_table
+from symbol import SymbolTable, train_symbol_table
 
 
 @dataclass
@@ -64,7 +64,7 @@ class ResidualData:
             nibbles = unpack_nibbles(compressed, len(skeleton.var_positions))
             # Start from constant template and scatter decoded variable bytes into their slots
             output = bytearray(skeleton.template_bytes)
-            for pos, nibble in zip(skeleton.var_positions, nibbles):
+            for pos, nibble in zip(skeleton.var_positions, nibbles, strict=True):
                 output[pos] = self.alphabet[nibble]
             return bytes(output)
 
@@ -80,9 +80,7 @@ class ResidualData:
 
         if self.mode == ResidualMode.SYMBOL:
             assert self.symbol_table is not None
-            return self.symbol_table.decode_token_range(
-                self.payload, self.offsets[row_id], self.offsets[row_id + 1]
-            )
+            return self.symbol_table.decode_token_range(self.payload, self.offsets[row_id], self.offsets[row_id + 1])
 
         raise ValueError(f"unknown residual mode: {self.mode}")
 
