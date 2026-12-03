@@ -464,94 +464,38 @@ pub(super) fn decode_framed(
     out: &mut [u8],
     prefix_scratch: Option<&mut PrefixDecodeScratchSlot>,
 ) {
-    match (prefix, residuals) {
-        (None, ResidualData::Empty) => {}
-        (None, ResidualData::Raw { payload, .. }) => {
+    match prefix {
+        None => decode_framed_direct(row_out_offsets, residuals, num_rows, total_raw_bytes, out),
+        Some(p) => {
+            decode_framed_prefix(p, row_out_offsets, residuals, num_rows, out, prefix_scratch)
+        }
+    }
+}
+
+/// Decode a `Direct` framed block (no prefix frame) across all residual codecs.
+fn decode_framed_direct(
+    row_out_offsets: &[u32],
+    residuals: &ResidualData,
+    num_rows: usize,
+    total_raw_bytes: usize,
+    out: &mut [u8],
+) {
+    match residuals {
+        ResidualData::Empty => {}
+        ResidualData::Raw { payload, .. } => {
             out[..total_raw_bytes].copy_from_slice(&payload[..total_raw_bytes]);
         }
-
-        // Direct + Sym (flat continuous 4-quarter ILP for both `U8` and `U12`).
-        (
-            None,
-            ResidualData::Sym {
-                dict,
-                offsets,
-                payload,
-            },
-        ) => {
-            dispatch!(Level::new(), simd => {
-                if num_rows >= 16 {
-                    let (k1, k2, k3) = (num_rows / 4, num_rows / 2, (num_rows * 3) / 4);
-                    let (q0, q1, q2, q3) = split_quarters(
-                        out,
-                        row_out_offsets[k1] as usize,
-                        row_out_offsets[k2] as usize,
-                        row_out_offsets[k3] as usize,
-                    );
-                    match dict.width {
-                        SymWidth::U8 => {
-                            dict.decode_4quarter_u8(
-                                simd,
-                                &payload[0..offsets[k1] as usize],
-                                q0,
-                                &payload[offsets[k1] as usize..offsets[k2] as usize],
-                                q1,
-                                &payload[offsets[k2] as usize..offsets[k3] as usize],
-                                q2,
-                                &payload[offsets[k3] as usize..offsets[num_rows] as usize],
-                                q3,
-                            );
-                        }
-                        SymWidth::U12 => {
-                            dict.decode_4quarter_u12(
-                                simd,
-                                payload,
-                                0,
-                                offsets[k1] as usize,
-                                q0,
-                                offsets[k1] as usize,
-                                offsets[k2] as usize,
-                                q1,
-                                offsets[k2] as usize,
-                                offsets[k3] as usize,
-                                q2,
-                                offsets[k3] as usize,
-                                offsets[num_rows] as usize,
-                                q3,
-                            );
-                        }
-                    }
-                    return;
-                }
-                for r in 0..num_rows {
-                    let s = row_out_offsets[r] as usize;
-                    let ts = offsets[r] as usize;
-                    let te = offsets[r + 1] as usize;
-                    if ts != te {
-                        decode_sym_tokens(
-                            simd,
-                            dict,
-                            payload,
-                            ts,
-                            te,
-                            &mut out[s..],
-                            row_len(row_out_offsets, r),
-                        );
-                    }
-                }
-            });
-        }
-
-        // Direct + Nibble16 (4-quarter preloaded LUT + optional PFOR exception post-pass).
-        (
-            None,
-            ResidualData::Nibble16 {
-                alpha,
-                offsets,
-                payload,
-                exceptions,
-            },
-        ) => {
+        ResidualData::Sym {
+            dict,
+            offsets,
+            payload,
+        } => decode_direct_sym(dict, row_out_offsets, offsets, payload, num_rows, out),
+        ResidualData::Nibble16 {
+            alpha,
+            offsets,
+            payload,
+            exceptions,
+        } => {
             dispatch!(Level::new(), simd => {
                 let regs = NibbleSimdRegs::load(simd, alpha);
                 run_direct_rows_4q(out, row_out_offsets, num_rows, |r, dst| {
@@ -564,18 +508,13 @@ pub(super) fn decode_framed(
             });
             patch_direct_exceptions(exceptions.as_deref(), row_out_offsets, out);
         }
-
-        // Direct + SkeletonNibble16 (4-quarter preloaded LUT + scatter + optional PFOR patch).
-        (
-            None,
-            ResidualData::SkeletonNibble16 {
-                alpha,
-                skeleton,
-                offsets,
-                payload,
-                exceptions,
-            },
-        ) => {
+        ResidualData::SkeletonNibble16 {
+            alpha,
+            skeleton,
+            offsets,
+            payload,
+            exceptions,
+        } => {
             let skel_plen = usize::from(skeleton.var_len).div_ceil(2);
             let tlen = usize::from(skeleton.total_len);
             let offs_ref = offsets.as_deref();
@@ -600,17 +539,12 @@ pub(super) fn decode_framed(
             });
             patch_direct_exceptions(exceptions.as_deref(), row_out_offsets, out);
         }
-
-        // Direct + Radix64 (4-quarter preloaded 64B LUT + optional PFOR exception post-pass).
-        (
-            None,
-            ResidualData::Radix64 {
-                alpha,
-                offsets,
-                payload,
-                exceptions,
-            },
-        ) => {
+        ResidualData::Radix64 {
+            alpha,
+            offsets,
+            payload,
+            exceptions,
+        } => {
             dispatch!(Level::new(), simd => {
                 let regs = Radix64SimdRegs::load(simd, alpha);
                 run_direct_rows_4q(out, row_out_offsets, num_rows, |r, dst| {
@@ -623,16 +557,99 @@ pub(super) fn decode_framed(
             });
             patch_direct_exceptions(exceptions.as_deref(), row_out_offsets, out);
         }
+    }
+}
 
-        // PrefixFrame (`Stride8Prefix` or `PrefixDict`) + Sym -> L1-batched 2-pass 4-quarter ILP.
-        (
-            Some(p),
-            ResidualData::Sym {
-                dict,
-                offsets,
-                payload,
-            },
-        ) if num_rows >= 32 => {
+fn decode_direct_sym(
+    dict: &SymDict,
+    row_out_offsets: &[u32],
+    offsets: &[u32],
+    payload: &[u8],
+    num_rows: usize,
+    out: &mut [u8],
+) {
+    dispatch!(Level::new(), simd => {
+        if num_rows >= 16 {
+            let (k1, k2, k3) = (num_rows / 4, num_rows / 2, (num_rows * 3) / 4);
+            let (q0, q1, q2, q3) = split_quarters(
+                out,
+                row_out_offsets[k1] as usize,
+                row_out_offsets[k2] as usize,
+                row_out_offsets[k3] as usize,
+            );
+            match dict.width {
+                SymWidth::U8 => {
+                    dict.decode_4quarter_u8(
+                        simd,
+                        &payload[0..offsets[k1] as usize],
+                        q0,
+                        &payload[offsets[k1] as usize..offsets[k2] as usize],
+                        q1,
+                        &payload[offsets[k2] as usize..offsets[k3] as usize],
+                        q2,
+                        &payload[offsets[k3] as usize..offsets[num_rows] as usize],
+                        q3,
+                    );
+                }
+                SymWidth::U12 => {
+                    dict.decode_4quarter_u12(
+                        simd,
+                        payload,
+                        0,
+                        offsets[k1] as usize,
+                        q0,
+                        offsets[k1] as usize,
+                        offsets[k2] as usize,
+                        q1,
+                        offsets[k2] as usize,
+                        offsets[k3] as usize,
+                        q2,
+                        offsets[k3] as usize,
+                        offsets[num_rows] as usize,
+                        q3,
+                    );
+                }
+            }
+            return;
+        }
+        for r in 0..num_rows {
+            let s = row_out_offsets[r] as usize;
+            let ts = offsets[r] as usize;
+            let te = offsets[r + 1] as usize;
+            if ts != te {
+                decode_sym_tokens(
+                    simd,
+                    dict,
+                    payload,
+                    ts,
+                    te,
+                    &mut out[s..],
+                    row_len(row_out_offsets, r),
+                );
+            }
+        }
+    });
+}
+
+/// Decode a `PrefixFrame` (`Stride8Prefix` / `PrefixDict`) block across all residual codecs.
+fn decode_framed_prefix(
+    p: &PrefixFrame,
+    row_out_offsets: &[u32],
+    residuals: &ResidualData,
+    num_rows: usize,
+    out: &mut [u8],
+    prefix_scratch: Option<&mut PrefixDecodeScratchSlot>,
+) {
+    if num_rows < 32 {
+        decode_prefix_general_entry(p, row_out_offsets, residuals, num_rows, out);
+        return;
+    }
+    match residuals {
+        ResidualData::Sym {
+            dict,
+            offsets,
+            payload,
+        } => {
             if let Some(qs) =
                 make_token_balanced_prefix_quarters(out, row_out_offsets, offsets, num_rows)
             {
@@ -647,38 +664,26 @@ pub(super) fn decode_framed(
                 );
                 return;
             }
-            decode_prefix_general_entry(p, row_out_offsets, residuals, num_rows, out);
         }
-
-        // PrefixFrame + Nibble16 -> 4-quarter hoisted cursor + preloaded LUT + PFOR patch.
-        (
-            Some(p),
-            ResidualData::Nibble16 {
-                alpha,
-                offsets,
-                payload,
-                exceptions,
-            },
-        ) if num_rows >= 32 => {
+        ResidualData::Nibble16 {
+            alpha,
+            offsets,
+            payload,
+            exceptions,
+        } => {
             if let Some(qs) = make_prefix_quarters(out, row_out_offsets, num_rows) {
                 decode_prefix_nibble16_entry(p, alpha, row_out_offsets, offsets, payload, qs);
                 patch_prefix_exceptions(exceptions.as_deref(), p, row_out_offsets, out);
                 return;
             }
-            decode_prefix_general_entry(p, row_out_offsets, residuals, num_rows, out);
         }
-
-        // PrefixFrame + SkeletonNibble16 -> 4-quarter hoisted cursor + fast scatter + PFOR patch.
-        (
-            Some(p),
-            ResidualData::SkeletonNibble16 {
-                alpha,
-                skeleton,
-                offsets,
-                payload,
-                exceptions,
-            },
-        ) if num_rows >= 32 => {
+        ResidualData::SkeletonNibble16 {
+            alpha,
+            skeleton,
+            offsets,
+            payload,
+            exceptions,
+        } => {
             if let Some(qs) = make_prefix_quarters(out, row_out_offsets, num_rows) {
                 decode_prefix_skeleton_entry(
                     p,
@@ -692,29 +697,20 @@ pub(super) fn decode_framed(
                 patch_prefix_exceptions(exceptions.as_deref(), p, row_out_offsets, out);
                 return;
             }
-            decode_prefix_general_entry(p, row_out_offsets, residuals, num_rows, out);
         }
-
-        // PrefixFrame + Radix64 -> 4-quarter hoisted cursor + preloaded 64B LUT + PFOR patch.
-        (
-            Some(p),
-            ResidualData::Radix64 {
-                alpha,
-                offsets,
-                payload,
-                exceptions,
-            },
-        ) if num_rows >= 32 => {
+        ResidualData::Radix64 {
+            alpha,
+            offsets,
+            payload,
+            exceptions,
+        } => {
             if let Some(qs) = make_prefix_quarters(out, row_out_offsets, num_rows) {
                 decode_prefix_radix64_entry(p, alpha, row_out_offsets, offsets, payload, qs);
                 patch_prefix_exceptions(exceptions.as_deref(), p, row_out_offsets, out);
                 return;
             }
-            decode_prefix_general_entry(p, row_out_offsets, residuals, num_rows, out);
         }
-
-        // PrefixFrame + Raw -> 4-quarter hoisted cursor + raw suffix copy.
-        (Some(p), ResidualData::Raw { offsets, payload }) if num_rows >= 32 => {
+        ResidualData::Raw { offsets, payload } => {
             if let Some(qs) = make_prefix_quarters(out, row_out_offsets, num_rows) {
                 decode_prefix_raw_entry(
                     p,
@@ -725,13 +721,10 @@ pub(super) fn decode_framed(
                 );
                 return;
             }
-            decode_prefix_general_entry(p, row_out_offsets, residuals, num_rows, out);
         }
-
-        (Some(p), _) => {
-            decode_prefix_general_entry(p, row_out_offsets, residuals, num_rows, out);
-        }
+        ResidualData::Empty => {}
     }
+    decode_prefix_general_entry(p, row_out_offsets, residuals, num_rows, out);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1122,7 +1115,9 @@ fn decode_prefix_sym_batched_entry(
     });
 }
 
-#[allow(clippy::too_many_arguments)]
+// Flat 4-quarter unrolled SIMD batch kernel: keeping all 4 quarter cursors in one function avoids
+// borrow/register splitting across the hot 2-pass loop.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 #[inline(always)]
 fn decode_prefix_sym_batched<S: Simd>(
     simd: S,

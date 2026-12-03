@@ -443,6 +443,62 @@ pub(crate) fn refine_radix64_alpha<'a, R: RowSource<'a>>(
     Box::new(Alpha64::from_mask(full_mask))
 }
 
+#[inline]
+fn matches_const_mask(row: &[u8], template_bytes: &[u8; 64], mut const_mask: u64) -> bool {
+    while const_mask != 0 {
+        let pos = const_mask.trailing_zeros() as usize;
+        if row[pos] != template_bytes[pos] {
+            return false;
+        }
+        const_mask &= const_mask - 1;
+    }
+    true
+}
+
+/// Absorb any rare valid variable bytes up to 16 from clean skeleton-matching valid rows so
+/// clean columns never suffer spurious exceptions. Returns `false` if outliers exceed budget.
+fn absorb_skeleton_var_bytes<'a, R: RowSource<'a>>(
+    rows: &R,
+    skeleton: &SkeletonTemplate,
+    len: usize,
+    valid_count: usize,
+    vmask: &mut [u64; 4],
+) -> bool {
+    let max_scan_outliers = valid_count / 16;
+    let mut outliers = 0usize;
+    let var_positions = &skeleton.var_positions[..usize::from(skeleton.var_len)];
+    for i in 0..rows.len() {
+        if !rows.is_valid(i) {
+            continue;
+        }
+        let r = rows.row(i);
+        if r.len() != len || !matches_const_mask(r, &skeleton.template_bytes, skeleton.const_mask) {
+            outliers += 1;
+            if outliers > max_scan_outliers {
+                return false;
+            }
+            continue;
+        }
+        let mut next_mask = *vmask;
+        for &vp in var_positions {
+            let b = r[usize::from(vp)];
+            next_mask[usize::from(b >> 6)] |= 1u64 << (b & 63);
+        }
+        if mask_popcount(next_mask) <= 16 {
+            *vmask = next_mask;
+            if mask_popcount(*vmask) == 16 {
+                break;
+            }
+        } else {
+            outliers += 1;
+            if outliers > max_scan_outliers {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 fn discover_skeleton<'a, R: RowSource<'a>>(
     sample: &[&[u8]],
     rows: &R,
@@ -452,8 +508,7 @@ fn discover_skeleton<'a, R: RowSource<'a>>(
     if matching_len.is_empty() {
         return None;
     }
-    let n_ml = matching_len.len();
-    let min_const_match = (n_ml * 98).div_ceil(100);
+    let min_const_match = (matching_len.len() * 98).div_ceil(100);
 
     let mut const_mask = 0u64;
     let mut template_bytes = [0u8; 64];
@@ -461,14 +516,11 @@ fn discover_skeleton<'a, R: RowSource<'a>>(
     for pos in 0..len {
         // Test candidate constant bytes from up to the first 3 length-matching rows so a dirty
         // row 0 never breaks delimiter detection.
-        let mut found = None;
-        for &probe_row in matching_len.iter().take(3) {
+        let found = matching_len.iter().take(3).find_map(|probe_row| {
             let cand = probe_row[pos];
-            if matching_len.iter().filter(|r| r[pos] == cand).count() >= min_const_match {
-                found = Some(cand);
-                break;
-            }
-        }
+            (matching_len.iter().filter(|r| r[pos] == cand).count() >= min_const_match)
+                .then_some(cand)
+        });
         if let Some(b0) = found {
             const_mask |= 1u64 << pos;
             template_bytes[pos] = b0;
@@ -485,22 +537,13 @@ fn discover_skeleton<'a, R: RowSource<'a>>(
     let mut vmask = [0u64; 4];
     let mut vcounts = [0u32; 256];
     let mut delim_matches = 0usize;
+    let var_positions = &skeleton.var_positions[..usize::from(skeleton.var_len)];
     for &r in &matching_len {
-        let mut m = const_mask;
-        let mut ok = true;
-        while m != 0 {
-            let pos = m.trailing_zeros() as usize;
-            if r[pos] != template_bytes[pos] {
-                ok = false;
-                break;
-            }
-            m &= m - 1;
-        }
-        if !ok {
+        if !matches_const_mask(r, &template_bytes, const_mask) {
             continue;
         }
         delim_matches += 1;
-        for &vp in &skeleton.var_positions[..usize::from(skeleton.var_len)] {
+        for &vp in var_positions {
             let b = r[usize::from(vp)];
             vmask[usize::from(b >> 6)] |= 1u64 << (b & 63);
             vcounts[usize::from(b)] += 1;
@@ -513,57 +556,10 @@ fn discover_skeleton<'a, R: RowSource<'a>>(
     let valid_count = rows.len() - rows.null_count();
     let v_distinct = mask_popcount(vmask);
     if v_distinct <= 16 {
-        // Absorb any rare valid variable bytes up to 16 from clean skeleton-matching valid rows so
-        // clean columns never suffer spurious exceptions.
-        if v_distinct < 16 {
-            let max_scan_outliers = valid_count / 16;
-            let mut outliers = 0usize;
-            for i in 0..rows.len() {
-                if !rows.is_valid(i) {
-                    continue;
-                }
-                let r = rows.row(i);
-                if r.len() != len {
-                    outliers += 1;
-                    if outliers > max_scan_outliers {
-                        return None;
-                    }
-                    continue;
-                }
-                let mut m = const_mask;
-                let mut ok = true;
-                while m != 0 {
-                    let pos = m.trailing_zeros() as usize;
-                    if r[pos] != template_bytes[pos] {
-                        ok = false;
-                        break;
-                    }
-                    m &= m - 1;
-                }
-                if !ok {
-                    outliers += 1;
-                    if outliers > max_scan_outliers {
-                        return None;
-                    }
-                    continue;
-                }
-                let mut next_mask = vmask;
-                for &vp in &skeleton.var_positions[..usize::from(skeleton.var_len)] {
-                    let b = r[usize::from(vp)];
-                    next_mask[usize::from(b >> 6)] |= 1u64 << (b & 63);
-                }
-                if mask_popcount(next_mask) <= 16 {
-                    vmask = next_mask;
-                    if mask_popcount(vmask) == 16 {
-                        break;
-                    }
-                } else {
-                    outliers += 1;
-                    if outliers > max_scan_outliers {
-                        return None;
-                    }
-                }
-            }
+        if v_distinct < 16
+            && !absorb_skeleton_var_bytes(rows, &skeleton, len, valid_count, &mut vmask)
+        {
+            return None;
         }
         return Some((Alpha16::from_mask(vmask), skeleton));
     }

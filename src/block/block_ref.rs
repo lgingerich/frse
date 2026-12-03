@@ -238,82 +238,7 @@ impl<'a> FrseBlockRef<'a> {
 
         // 2. Residual metadata (`O(1)`) + `Direct` borrowed row_lens / clean skeleton payload.
         let meta = if flags.anchor_mode == AnchorMode::Direct {
-            match flags.residual_mode {
-                ResidualMode::Empty => {
-                    let (w, raw) = borrow_compact_u32_slice(&mut reader, num_rows)?;
-                    BorrowedMeta::DirectEmpty {
-                        row_lens_width: w,
-                        row_lens_raw: raw,
-                    }
-                }
-                ResidualMode::Raw => {
-                    let (w, raw) = borrow_compact_u32_slice(&mut reader, num_rows)?;
-                    BorrowedMeta::DirectRaw {
-                        row_lens_width: w,
-                        row_lens_raw: raw,
-                    }
-                }
-                ResidualMode::Sym => {
-                    let (w, raw) = borrow_compact_u32_slice(&mut reader, num_rows)?;
-                    BorrowedMeta::DirectSym {
-                        row_lens_width: w,
-                        row_lens_raw: raw,
-                    }
-                }
-                ResidualMode::Nibble16 => {
-                    let alpha = Box::new(Alpha16::read_wire(&mut reader)?);
-                    let (w, raw) = borrow_compact_u32_slice(&mut reader, num_rows)?;
-                    BorrowedMeta::DirectNibble16 {
-                        alpha,
-                        has_exceptions: flags.has_exceptions,
-                        row_lens_width: w,
-                        row_lens_raw: raw,
-                    }
-                }
-                ResidualMode::Radix64 => {
-                    let alpha = Box::new(Alpha64::read_wire(&mut reader)?);
-                    let (w, raw) = borrow_compact_u32_slice(&mut reader, num_rows)?;
-                    BorrowedMeta::DirectRadix64 {
-                        alpha,
-                        has_exceptions: flags.has_exceptions,
-                        row_lens_width: w,
-                        row_lens_raw: raw,
-                    }
-                }
-                ResidualMode::SkeletonNibble16 => {
-                    let alpha = Box::new(Alpha16::read_wire(&mut reader)?);
-                    let skeleton = Box::new(SkeletonTemplate::read_wire(&mut reader)?);
-                    let (w, raw) = borrow_compact_u32_slice(&mut reader, num_rows)?;
-                    let clean_payload = if !flags.has_exceptions && !has_nulls {
-                        let plen = reader.read_u32_le()? as usize;
-                        let skel_plen = usize::from(skeleton.var_len).div_ceil(2);
-                        let expected =
-                            num_rows
-                                .checked_mul(skel_plen)
-                                .ok_or(CodecError::CorruptBlock {
-                                    detail: "skeleton payload length overflow",
-                                })?;
-                        if plen != expected {
-                            return Err(CodecError::CorruptBlock {
-                                detail: "clean skeleton payload length mismatch",
-                            });
-                        }
-                        let slice = reader.read_bytes(plen)?;
-                        reader.finish()?;
-                        Some(slice)
-                    } else {
-                        None
-                    };
-                    BorrowedMeta::DirectSkeleton {
-                        alpha,
-                        skeleton,
-                        has_exceptions: flags.has_exceptions,
-                        row_lens_width: w,
-                        row_lens_raw: raw,
-                        clean_payload,
-                    }
-                }
-            }
+            parse_direct_borrowed_meta(reader, flags, num_rows, has_nulls)?
         } else {
             BorrowedMeta::None
         };
@@ -844,4 +769,89 @@ impl<'a> FrseBlockRef<'a> {
             .filter_contains(needle, in_mask, out_bitmap);
         Ok(())
     }
+}
+
+/// Parse `O(1)` borrowed metadata (`row_lens`, radix alphabets, and clean skeleton payload) for a
+/// `Direct` block.
+fn parse_direct_borrowed_meta<'a>(
+    mut reader: WireReader<'a>,
+    flags: HeaderFlags,
+    num_rows: usize,
+    has_nulls: bool,
+) -> Result<BorrowedMeta<'a>, CodecError> {
+    Ok(match flags.residual_mode {
+        ResidualMode::Empty => {
+            let (w, raw) = borrow_compact_u32_slice(&mut reader, num_rows)?;
+            BorrowedMeta::DirectEmpty {
+                row_lens_width: w,
+                row_lens_raw: raw,
+            }
+        }
+        ResidualMode::Raw => {
+            let (w, raw) = borrow_compact_u32_slice(&mut reader, num_rows)?;
+            BorrowedMeta::DirectRaw {
+                row_lens_width: w,
+                row_lens_raw: raw,
+            }
+        }
+        ResidualMode::Sym => {
+            let (w, raw) = borrow_compact_u32_slice(&mut reader, num_rows)?;
+            BorrowedMeta::DirectSym {
+                row_lens_width: w,
+                row_lens_raw: raw,
+            }
+        }
+        ResidualMode::Nibble16 => {
+            let alpha = Box::new(Alpha16::read_wire(&mut reader)?);
+            let (w, raw) = borrow_compact_u32_slice(&mut reader, num_rows)?;
+            BorrowedMeta::DirectNibble16 {
+                alpha,
+                has_exceptions: flags.has_exceptions,
+                row_lens_width: w,
+                row_lens_raw: raw,
+            }
+        }
+        ResidualMode::Radix64 => {
+            let alpha = Box::new(Alpha64::read_wire(&mut reader)?);
+            let (w, raw) = borrow_compact_u32_slice(&mut reader, num_rows)?;
+            BorrowedMeta::DirectRadix64 {
+                alpha,
+                has_exceptions: flags.has_exceptions,
+                row_lens_width: w,
+                row_lens_raw: raw,
+            }
+        }
+        ResidualMode::SkeletonNibble16 => {
+            let alpha = Box::new(Alpha16::read_wire(&mut reader)?);
+            let skeleton = Box::new(SkeletonTemplate::read_wire(&mut reader)?);
+            let (w, raw) = borrow_compact_u32_slice(&mut reader, num_rows)?;
+            let clean_payload = if !flags.has_exceptions && !has_nulls {
+                let plen = reader.read_u32_le()? as usize;
+                let skel_plen = usize::from(skeleton.var_len).div_ceil(2);
+                let expected = num_rows
+                    .checked_mul(skel_plen)
+                    .ok_or(CodecError::CorruptBlock {
+                        detail: "skeleton payload length overflow",
+                    })?;
+                if plen != expected {
+                    return Err(CodecError::CorruptBlock {
+                        detail: "clean skeleton payload length mismatch",
+                    });
+                }
+                let slice = reader.read_bytes(plen)?;
+                reader.finish()?;
+                Some(slice)
+            } else {
+                None
+            };
+            BorrowedMeta::DirectSkeleton {
+                alpha,
+                skeleton,
+                has_exceptions: flags.has_exceptions,
+                row_lens_width: w,
+                row_lens_raw: raw,
+                clean_payload,
+            }
+        }
+    })
 }

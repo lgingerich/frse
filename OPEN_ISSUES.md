@@ -13,6 +13,7 @@ Tracking items from the December 2026 architecture and production-readiness revi
 - **#8 Typed `Verdict`, `in_mask` pushdown & full SQL query surface:** Added `enum Verdict { Reject, Accept, Undecided }`, active selection-mask pushdown (`in_mask: Option<&[u64]>`), SQL 3-valued nullability, full comparison/range/IN/ends-with/ASCII-CI/pluggable-collation filters, lazily cached zone-map + `O(1)` alphabet block pruning, and pluggable batch hashing (`hash_all` / `hash_all_with`).
 - **#10–#12 & #17 API & Ecosystem Readiness:** Removed `WarehouseProfiler`, removed `AblationFlags`, added fallible `Result<FrseBlock, CodecError>` encode APIs, flat-buffer `i32`/`u32`/`i64` offset inputs, range/indices late materialization, dedicated zero-`unsafe` `crates/frse-arrow` workspace crate (`FrseCodecArrowExt` / `FrseBlockArrowExt` for `StringArray`, `LargeStringArray`, `BinaryArray`, `LargeBinaryArray`, `StringViewArray`, `BinaryViewArray`, `DictionaryArray`), `cargo-fuzz` targets, `proptest` differential suites, and relaxed MSRV to Rust `1.89.0` with a CI check.
 - **Streaming `row_eq` on `Sym` blocks:** Replaced raw compressed-token comparison in `FrseBlock::row_eq` with zero-allocation streaming `sym_streams_eq`, fast-skipping identical aligned tokens while resolving differing token boundaries by decoded phrase bytes (exact even on non-greedy / adversarially crafted `U8` and `U12` wires).
+- **Function-size & cognitive-complexity clippy lints:** Enabled `too_many_lines` (`120` lines) and `cognitive_complexity` (`20`) in `Cargo.toml` / `clippy.toml` and decomposed large dispatch/wire/filter/selection functions into focused helpers, retaining only two narrowly-justified `#[allow(clippy::too_many_lines)]` attributes on 4-quarter unrolled SIMD decode kernels (`decode_whole_dict_simd`, `decode_prefix_sym_batched`).
 
 ## Remaining Open Items
 
@@ -21,8 +22,3 @@ Tracking items from the December 2026 architecture and production-readiness revi
 - **Where:** `src/util/input.rs`, `src/block/mod.rs` (`CodecError::LimitExceeded`), `src/codecs/mini_block.rs`.
 - **Note:** Individual `FRSE` blocks cap `num_rows` and `total_raw_bytes` at `u32::MAX` (4 GiB) so in-memory row offsets remain 4 bytes/row (`Vec<u32>`). Inputs exceeding 4 GiB are cleanly rejected with `CodecError::LimitExceeded` (covered by integration tests in `tests/integration/columnar_io.rs`), and `MiniBlockIds::encode` guards against packed-ID `u32` overflow by falling back to `Direct`. Callers with multi-gigabyte columns should partition into standard 64 KB–16 MB columnar pages framed by their host container format.
 - **Status:** Under review / design boundary for columnar page compression.
-
-### 2. Optional pedantic function-size clippy lints
-
-- **Where:** `clippy.toml`.
-- **Note:** Enabling pedantic `too_many_lines` / `cognitive_complexity` lints across large SIMD/filter dispatch functions remains an optional polish step.

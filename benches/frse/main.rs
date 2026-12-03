@@ -2,6 +2,12 @@
 //! (`cwida/fsst`, `Hedi-Chehaidar/optfsst`, `gargiulofrancesco/onpair_cpp`) and Parquet/block
 //! baselines across the 92-dataset real-world corpus and 8 synthetic regimes.
 
+#![allow(
+    clippy::too_many_lines,
+    clippy::cognitive_complexity,
+    reason = "benchmark harness drivers intentionally group table reporting and mode dispatch"
+)]
+
 #[allow(dead_code, reason = "shared with tests/integration")]
 mod baselines;
 #[allow(dead_code, reason = "shared with tests/integration")]

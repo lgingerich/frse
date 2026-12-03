@@ -190,100 +190,14 @@ impl FrseBlock {
                     .as_ref()
                     .map_or(0, |p| copy_prefix_fast(p, row_id, dst));
                 let rlen = total_len - plen;
-                if rlen == 0 {
-                    return total_len;
-                }
-                let rdst = &mut dst[plen..];
-                match residuals {
-                    ResidualData::Empty => {}
-                    ResidualData::Sym {
-                        dict,
-                        offsets,
-                        payload,
-                    } => {
-                        let ts = offsets[row_id] as usize;
-                        let te = offsets[row_id + 1] as usize;
-                        dict.decode_ra_tokens(payload, ts, te, rdst);
-                    }
-                    ResidualData::Raw { offsets, payload } => {
-                        let (ps, pe) = raw_row_span(offsets.as_deref(), row_out_offsets, row_id);
-                        rdst[..rlen].copy_from_slice(&payload[ps..pe]);
-                    }
-                    ResidualData::Nibble16 {
-                        alpha,
-                        offsets,
-                        payload,
-                        exceptions,
-                    } => {
-                        let (ps, pe) = (offsets[row_id] as usize, offsets[row_id + 1] as usize);
-                        if ps == pe
-                            && let Some(raw) = exceptions.as_deref().and_then(|e| e.get(row_id))
-                        {
-                            rdst[..raw.len()].copy_from_slice(raw);
-                        } else {
-                            dispatch!(Level::new(), simd => {
-                                let regs = NibbleSimdRegs::load(simd, alpha);
-                                decode_nibble16_simd(simd, &payload[ps..], rlen, regs, alpha, rdst);
-                            });
-                        }
-                    }
-                    ResidualData::SkeletonNibble16 {
-                        alpha,
-                        skeleton,
-                        offsets,
-                        payload,
-                        exceptions,
-                    } => {
-                        let skel_plen = usize::from(skeleton.var_len).div_ceil(2);
-                        let (ps, pe) = skel_row_span(offsets.as_deref(), skel_plen, row_id);
-                        if ps == pe
-                            && let Some(raw) = exceptions.as_deref().and_then(|e| e.get(row_id))
-                        {
-                            rdst[..raw.len()].copy_from_slice(raw);
-                        } else if skel_plen == 0 {
-                            let tlen = usize::from(skeleton.total_len);
-                            rdst[..tlen].copy_from_slice(&skeleton.template_bytes[..tlen]);
-                        } else {
-                            dispatch!(Level::new(), simd => {
-                                let regs = NibbleSimdRegs::load(simd, alpha);
-                                let skel_regs = SkeletonSimdRegs::load(simd, skeleton);
-                                skeleton.decode_row_simd(
-                                    simd,
-                                    &payload[ps..],
-                                    regs,
-                                    skel_regs,
-                                    alpha,
-                                    rdst,
-                                );
-                            });
-                        }
-                    }
-                    ResidualData::Radix64 {
-                        alpha,
-                        offsets,
-                        payload,
-                        exceptions,
-                    } => {
-                        let (ps, pe) = (offsets[row_id] as usize, offsets[row_id + 1] as usize);
-                        if ps == pe
-                            && let Some(raw) = exceptions.as_deref().and_then(|e| e.get(row_id))
-                        {
-                            rdst[..raw.len()].copy_from_slice(raw);
-                        } else {
-                            dispatch!(Level::new(), simd => {
-                                let regs = Radix64SimdRegs::load(simd, alpha);
-                                decode_radix64_simd(
-                                    simd,
-                                    &payload[ps..],
-                                    pe - ps,
-                                    rlen,
-                                    regs,
-                                    alpha,
-                                    rdst,
-                                );
-                            });
-                        }
-                    }
+                if rlen > 0 {
+                    decode_residual_row::<false>(
+                        residuals,
+                        row_out_offsets,
+                        row_id,
+                        rlen,
+                        &mut dst[plen..],
+                    );
                 }
                 total_len
             }
@@ -340,101 +254,14 @@ impl FrseBlock {
                     s.len()
                 });
                 let rlen = total_len - plen;
-                if rlen == 0 {
-                    return Ok(Some(total_len));
-                }
-                let rdst = &mut dst[plen..total_len];
-                match residuals {
-                    ResidualData::Empty => {}
-                    ResidualData::Sym {
-                        dict,
-                        offsets,
-                        payload,
-                    } => {
-                        let ts = offsets[row_id] as usize;
-                        let te = offsets[row_id + 1] as usize;
-                        let written = dict.decode_ra_tokens_exact(payload, ts, te, rdst);
-                        debug_assert_eq!(written, rlen);
-                    }
-                    ResidualData::Raw { offsets, payload } => {
-                        let (ps, pe) = raw_row_span(offsets.as_deref(), row_out_offsets, row_id);
-                        rdst.copy_from_slice(&payload[ps..pe]);
-                    }
-                    ResidualData::Nibble16 {
-                        alpha,
-                        offsets,
-                        payload,
-                        exceptions,
-                    } => {
-                        let (ps, pe) = (offsets[row_id] as usize, offsets[row_id + 1] as usize);
-                        if ps == pe
-                            && let Some(raw) = exceptions.as_deref().and_then(|e| e.get(row_id))
-                        {
-                            rdst.copy_from_slice(raw);
-                        } else {
-                            dispatch!(Level::new(), simd => {
-                                let regs = NibbleSimdRegs::load(simd, alpha);
-                                decode_nibble16_simd(simd, &payload[ps..], rlen, regs, alpha, rdst);
-                            });
-                        }
-                    }
-                    ResidualData::SkeletonNibble16 {
-                        alpha,
-                        skeleton,
-                        offsets,
-                        payload,
-                        exceptions,
-                    } => {
-                        let skel_plen = usize::from(skeleton.var_len).div_ceil(2);
-                        let (ps, pe) = skel_row_span(offsets.as_deref(), skel_plen, row_id);
-                        if ps == pe
-                            && let Some(raw) = exceptions.as_deref().and_then(|e| e.get(row_id))
-                        {
-                            rdst.copy_from_slice(raw);
-                        } else if skel_plen == 0 {
-                            let tlen = usize::from(skeleton.total_len);
-                            rdst[..tlen].copy_from_slice(&skeleton.template_bytes[..tlen]);
-                        } else {
-                            dispatch!(Level::new(), simd => {
-                                let regs = NibbleSimdRegs::load(simd, alpha);
-                                let skel_regs = SkeletonSimdRegs::load(simd, skeleton);
-                                skeleton.decode_row_simd(
-                                    simd,
-                                    &payload[ps..],
-                                    regs,
-                                    skel_regs,
-                                    alpha,
-                                    rdst,
-                                );
-                            });
-                        }
-                    }
-                    ResidualData::Radix64 {
-                        alpha,
-                        offsets,
-                        payload,
-                        exceptions,
-                    } => {
-                        let (ps, pe) = (offsets[row_id] as usize, offsets[row_id + 1] as usize);
-                        if ps == pe
-                            && let Some(raw) = exceptions.as_deref().and_then(|e| e.get(row_id))
-                        {
-                            rdst.copy_from_slice(raw);
-                        } else {
-                            dispatch!(Level::new(), simd => {
-                                let regs = Radix64SimdRegs::load(simd, alpha);
-                                decode_radix64_simd(
-                                    simd,
-                                    &payload[ps..],
-                                    pe - ps,
-                                    rlen,
-                                    regs,
-                                    alpha,
-                                    rdst,
-                                );
-                            });
-                        }
-                    }
+                if rlen > 0 {
+                    decode_residual_row::<true>(
+                        residuals,
+                        row_out_offsets,
+                        row_id,
+                        rlen,
+                        &mut dst[plen..total_len],
+                    );
                 }
             }
         }
@@ -476,6 +303,101 @@ impl FrseBlock {
         let len = self.decode_valid_row_into_slice(row_id, out);
         out.truncate(len);
         true
+    }
+}
+
+/// Decode a single non-empty residual row into `rdst`.
+///
+/// When `EXACT` is `true`, `rdst.len() == rlen` (no tail scratch padding required); when `false`,
+/// `rdst` has at least `+64B` tail padding for fixed-width SIMD stores.
+#[inline(always)]
+fn decode_residual_row<const EXACT: bool>(
+    residuals: &ResidualData,
+    row_out_offsets: &[u32],
+    row_id: usize,
+    rlen: usize,
+    rdst: &mut [u8],
+) {
+    match residuals {
+        ResidualData::Empty => {}
+        ResidualData::Sym {
+            dict,
+            offsets,
+            payload,
+        } => {
+            let ts = offsets[row_id] as usize;
+            let te = offsets[row_id + 1] as usize;
+            if EXACT {
+                let written = dict.decode_ra_tokens_exact(payload, ts, te, rdst);
+                debug_assert_eq!(written, rlen);
+            } else {
+                dict.decode_ra_tokens(payload, ts, te, rdst);
+            }
+        }
+        ResidualData::Raw { offsets, payload } => {
+            let (ps, pe) = raw_row_span(offsets.as_deref(), row_out_offsets, row_id);
+            rdst[..rlen].copy_from_slice(&payload[ps..pe]);
+        }
+        ResidualData::Nibble16 {
+            alpha,
+            offsets,
+            payload,
+            exceptions,
+        } => {
+            let (ps, pe) = (offsets[row_id] as usize, offsets[row_id + 1] as usize);
+            if ps == pe
+                && let Some(raw) = exceptions.as_deref().and_then(|e| e.get(row_id))
+            {
+                rdst[..raw.len()].copy_from_slice(raw);
+            } else {
+                dispatch!(Level::new(), simd => {
+                    let regs = NibbleSimdRegs::load(simd, alpha);
+                    decode_nibble16_simd(simd, &payload[ps..], rlen, regs, alpha, rdst);
+                });
+            }
+        }
+        ResidualData::SkeletonNibble16 {
+            alpha,
+            skeleton,
+            offsets,
+            payload,
+            exceptions,
+        } => {
+            let skel_plen = usize::from(skeleton.var_len).div_ceil(2);
+            let (ps, pe) = skel_row_span(offsets.as_deref(), skel_plen, row_id);
+            if ps == pe
+                && let Some(raw) = exceptions.as_deref().and_then(|e| e.get(row_id))
+            {
+                rdst[..raw.len()].copy_from_slice(raw);
+            } else if skel_plen == 0 {
+                let tlen = usize::from(skeleton.total_len);
+                rdst[..tlen].copy_from_slice(&skeleton.template_bytes[..tlen]);
+            } else {
+                dispatch!(Level::new(), simd => {
+                    let regs = NibbleSimdRegs::load(simd, alpha);
+                    let skel_regs = SkeletonSimdRegs::load(simd, skeleton);
+                    skeleton.decode_row_simd(simd, &payload[ps..], regs, skel_regs, alpha, rdst);
+                });
+            }
+        }
+        ResidualData::Radix64 {
+            alpha,
+            offsets,
+            payload,
+            exceptions,
+        } => {
+            let (ps, pe) = (offsets[row_id] as usize, offsets[row_id + 1] as usize);
+            if ps == pe
+                && let Some(raw) = exceptions.as_deref().and_then(|e| e.get(row_id))
+            {
+                rdst[..raw.len()].copy_from_slice(raw);
+            } else {
+                dispatch!(Level::new(), simd => {
+                    let regs = Radix64SimdRegs::load(simd, alpha);
+                    decode_radix64_simd(simd, &payload[ps..], pe - ps, rlen, regs, alpha, rdst);
+                });
+            }
+        }
     }
 }
 

@@ -527,18 +527,14 @@ fn init_single_byte_generation(
     (single_code, present_bytes, n_present)
 }
 
-fn run_generation_round(
+/// Tokenize `samples` under the current generation and accumulate single-symbol and adjacent-pair
+/// frequencies into `sc.c1` and `sc.ht2_*`.
+fn accumulate_sample_pair_counts(
     sc: &mut SymScratch,
     samples: &[&[u8]],
-    single_code: &mut [u16; 256],
-    present_bytes: &[u8],
-    params: RoundParams,
-) -> usize {
-    sc.index
-        .rebuild_sparse(&mut sc.idx_scratch, &sc.dict_bytes, &sc.sym_slices);
-    sc.reset_counts(sc.sym_slices.len());
-
-    // 1. Tokenize sample rows and accumulate single and adjacent-pair frequencies.
+    single_code: &[u16; 256],
+    max_phrase_len: usize,
+) {
     for &row in samples {
         sc.tokenize(row, false, single_code);
         let tlen = sc.tok_buf.len();
@@ -548,7 +544,7 @@ fn run_generation_round(
             if i + 1 < tlen {
                 let b = sc.tok_buf[i + 1];
                 let lab = sc.sym_slices[usize::from(a)].1 + sc.sym_slices[usize::from(b)].1;
-                if lab <= params.max_phrase_len {
+                if lab <= max_phrase_len {
                     let key2 = (u32::from(a) << 16) | u32::from(b);
                     let mut h = (key2.wrapping_mul(0x9E37_79B1) >> 17) as usize & HT2_MASK;
                     for _ in 0..10 {
@@ -569,16 +565,11 @@ fn run_generation_round(
             }
         }
     }
+}
 
-    // 2. Push candidates into max-heap for conflict-aware lazy-revalidated pruning.
+/// Populate `sc.heap` with single-symbol and pair-merge candidates for conflict-aware pruning.
+fn push_round_candidates(sc: &mut SymScratch, min_keep_cnt: u32, min_merge_cnt: u32) {
     sc.heap.clear();
-    let min_merge_cnt: u32 = 2;
-    let min_keep_cnt: u32 = if params.is_final_round && params.total_raw <= 128 * 1024 {
-        2
-    } else {
-        1
-    };
-
     for (id, &cnt) in sc.c1.iter().enumerate() {
         let l = sc.sym_slices[id].1;
         if l >= 2 && cnt >= min_keep_cnt {
@@ -602,8 +593,30 @@ fn run_generation_round(
             kind: CandKind::Pair(a, b, slot as u32),
         });
     }
+}
 
-    // 3. Build next generation starting with mandatory single bytes.
+fn run_generation_round(
+    sc: &mut SymScratch,
+    samples: &[&[u8]],
+    single_code: &mut [u16; 256],
+    present_bytes: &[u8],
+    params: RoundParams,
+) -> usize {
+    sc.index
+        .rebuild_sparse(&mut sc.idx_scratch, &sc.dict_bytes, &sc.sym_slices);
+    sc.reset_counts(sc.sym_slices.len());
+
+    accumulate_sample_pair_counts(sc, samples, single_code, params.max_phrase_len);
+
+    let min_merge_cnt: u32 = 2;
+    let min_keep_cnt: u32 = if params.is_final_round && params.total_raw <= 128 * 1024 {
+        2
+    } else {
+        1
+    };
+    push_round_candidates(sc, min_keep_cnt, min_merge_cnt);
+
+    // Build next generation starting with mandatory single bytes.
     sc.next_bytes.clear();
     sc.next_slices.clear();
     sc.dedup.clear();

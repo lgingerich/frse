@@ -627,6 +627,11 @@ fn u32_offsets_to_i64(offsets: Vec<u32>) -> OffsetBuffer<i64> {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::too_many_lines,
+    clippy::cognitive_complexity,
+    reason = "integration-style unit test covers all Arrow array types in one roundtrip"
+)]
 mod tests {
     use arrow_array::cast::AsArray;
     use frse::AnchorMode;

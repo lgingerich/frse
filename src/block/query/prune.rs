@@ -6,8 +6,9 @@
 //! - Clean `Direct` radix alphabet (`Alpha16` / `Alpha64`) and `SkeletonTemplate` character-set /
 //!   format rejection in `O(1)`.
 
-use super::super::{BlockData, FrseBlock, ResidualData, raw_row_span};
+use super::super::{AnchorTable, BlockData, FrseBlock, ResidualData, raw_row_span};
 use crate::codecs::mini_block::GroupKind;
+use crate::codecs::mini_block::MiniBlockIds;
 use crate::util::bitmap::{is_valid_bit, validity_word};
 use crate::util::bytes::next_prefix_upper_bound;
 
@@ -51,75 +52,19 @@ impl FrseBlock {
         let validity = self.validity.as_deref();
         match &self.data {
             BlockData::WholeDict { anchors, ids, .. } => {
-                // Track which anchors are actually referenced by at least one valid row so a
-                // NULL-only `""` placeholder anchor never skews `min_value()`.
-                let n_anc = anchors.count();
-                let mut used = vec![false; n_anc];
-                let mut grp_ids = [0u32; 64];
-                for g in 0..ids.group_count() {
-                    let count = (self.num_rows - g * 64).min(64);
-                    let vw = validity_word(validity, g, self.num_rows);
-                    if vw == 0 {
-                        continue;
-                    }
-                    match ids.group_kind(g) {
-                        GroupKind::Constant(c) => {
-                            used[c as usize] = true;
-                        }
-                        GroupKind::Packed => {
-                            ids.unpack_group(g, count, &mut grp_ids);
-                            let mut m = vw;
-                            while m != 0 {
-                                let lane = m.trailing_zeros() as usize;
-                                used[grp_ids[lane] as usize] = true;
-                                m &= m - 1;
-                            }
-                        }
-                    }
-                }
-                let mut min_s: Option<&[u8]> = None;
-                let mut max_s: Option<&[u8]> = None;
-                for (a, &is_used) in used.iter().enumerate() {
-                    if !is_used {
-                        continue;
-                    }
-                    let s = anchors.slice(a);
-                    min_s = Some(match min_s {
-                        Some(cur) if cur <= s => cur,
-                        _ => s,
-                    });
-                    max_s = Some(match max_s {
-                        Some(cur) if cur >= s => cur,
-                        _ => s,
-                    });
-                }
-                Some((min_s?.to_vec(), max_s?.to_vec()))
+                compute_zone_map_whole_dict(anchors, ids, self.num_rows, validity)
             }
             BlockData::Framed {
                 prefix: None,
                 row_out_offsets,
                 residuals: ResidualData::Raw { offsets, payload },
-            } => {
-                let offs_ref = offsets.as_deref();
-                let mut min_s: Option<&[u8]> = None;
-                let mut max_s: Option<&[u8]> = None;
-                for r in 0..self.num_rows {
-                    if !is_valid_bit(validity, r) {
-                        continue;
-                    }
-                    let (ps, pe) = raw_row_span(offs_ref, row_out_offsets, r);
-                    let s = &payload[ps..pe];
-                    min_s = Some(match min_s {
-                        Some(cur) if cur <= s => cur,
-                        _ => s,
-                    });
-                    max_s = Some(match max_s {
-                        Some(cur) if cur >= s => cur,
-                        _ => s,
-                    });
-                }
-                Some((min_s?.to_vec(), max_s?.to_vec()))
-            }
+            } => compute_zone_map_direct_raw(
+                offsets.as_deref(),
+                row_out_offsets,
+                payload,
+                self.num_rows,
+                validity,
+            ),
             BlockData::Framed {
                 prefix: None,
                 residuals: ResidualData::Empty,
@@ -127,42 +72,47 @@ impl FrseBlock {
             } => Some((Vec::new(), Vec::new())),
             BlockData::Framed {
                 row_out_offsets, ..
-            } => {
-                const MAX_BATCH_ROWS: usize = 2048;
-                const MAX_BATCH_BYTES: u32 = 65_536;
-                let mut buf = Vec::new();
-                let mut offs = Vec::new();
-                let mut min_v: Option<Vec<u8>> = None;
-                let mut max_v: Option<Vec<u8>> = None;
-                let mut start = 0usize;
-                while start < self.num_rows {
-                    let row_limit = (start + MAX_BATCH_ROWS).min(self.num_rows);
-                    let base_off = row_out_offsets[start];
-                    let mut end = start + 1;
-                    while end < row_limit
-                        && row_out_offsets[end + 1].saturating_sub(base_off) <= MAX_BATCH_BYTES
-                    {
-                        end += 1;
-                    }
-                    let _ = self.decode_range(start..end, &mut buf, &mut offs);
-                    for i in 0..(end - start) {
-                        let r = start + i;
-                        if !is_valid_bit(validity, r) {
-                            continue;
-                        }
-                        let s = &buf[offs[i] as usize..offs[i + 1] as usize];
-                        if min_v.as_deref().is_none_or(|cur| s < cur) {
-                            min_v = Some(s.to_vec());
-                        }
-                        if max_v.as_deref().is_none_or(|cur| s > cur) {
-                            max_v = Some(s.to_vec());
-                        }
-                    }
-                    start = end;
-                }
-                Some((min_v?, max_v?))
-            }
+            } => self.compute_zone_map_framed(row_out_offsets, validity),
         }
+    }
+
+    fn compute_zone_map_framed(
+        &self,
+        row_out_offsets: &[u32],
+        validity: Option<&[u8]>,
+    ) -> Option<(Vec<u8>, Vec<u8>)> {
+        const MAX_BATCH_ROWS: usize = 2048;
+        const MAX_BATCH_BYTES: u32 = 65_536;
+        let mut buf = Vec::new();
+        let mut offs = Vec::new();
+        let mut min_v: Option<Vec<u8>> = None;
+        let mut max_v: Option<Vec<u8>> = None;
+        let mut start = 0usize;
+        while start < self.num_rows {
+            let row_limit = (start + MAX_BATCH_ROWS).min(self.num_rows);
+            let base_off = row_out_offsets[start];
+            let mut end = start + 1;
+            while end < row_limit
+                && row_out_offsets[end + 1].saturating_sub(base_off) <= MAX_BATCH_BYTES
+            {
+                end += 1;
+            }
+            let _ = self.decode_range(start..end, &mut buf, &mut offs);
+            for i in 0..(end - start) {
+                if !is_valid_bit(validity, start + i) {
+                    continue;
+                }
+                let s = &buf[offs[i] as usize..offs[i + 1] as usize];
+                if min_v.as_deref().is_none_or(|cur| s < cur) {
+                    min_v = Some(s.to_vec());
+                }
+                if max_v.as_deref().is_none_or(|cur| s > cur) {
+                    max_v = Some(s.to_vec());
+                }
+            }
+            start = end;
+        }
+        Some((min_v?, max_v?))
     }
 
     /// Block-level point pruning predicate with **zero false negatives**: returns `false` only when
@@ -368,4 +318,75 @@ impl FrseBlock {
         }
         true
     }
+}
+
+fn update_slice_bounds<'a>(
+    min_s: &mut Option<&'a [u8]>,
+    max_s: &mut Option<&'a [u8]>,
+    s: &'a [u8],
+) {
+    if min_s.is_none_or(|cur| s < cur) {
+        *min_s = Some(s);
+    }
+    if max_s.is_none_or(|cur| s > cur) {
+        *max_s = Some(s);
+    }
+}
+
+/// Track which anchors are referenced by at least one valid row so a NULL-only `""` placeholder
+/// anchor never skews `min_value()`.
+fn compute_zone_map_whole_dict(
+    anchors: &AnchorTable,
+    ids: &MiniBlockIds,
+    num_rows: usize,
+    validity: Option<&[u8]>,
+) -> Option<(Vec<u8>, Vec<u8>)> {
+    let mut used = vec![false; anchors.count()];
+    let mut grp_ids = [0u32; 64];
+    for g in 0..ids.group_count() {
+        let count = (num_rows - g * 64).min(64);
+        let vw = validity_word(validity, g, num_rows);
+        if vw == 0 {
+            continue;
+        }
+        match ids.group_kind(g) {
+            GroupKind::Constant(c) => used[c as usize] = true,
+            GroupKind::Packed => {
+                ids.unpack_group(g, count, &mut grp_ids);
+                let mut m = vw;
+                while m != 0 {
+                    let lane = m.trailing_zeros() as usize;
+                    used[grp_ids[lane] as usize] = true;
+                    m &= m - 1;
+                }
+            }
+        }
+    }
+    let mut min_s: Option<&[u8]> = None;
+    let mut max_s: Option<&[u8]> = None;
+    for (a, &is_used) in used.iter().enumerate() {
+        if is_used {
+            update_slice_bounds(&mut min_s, &mut max_s, anchors.slice(a));
+        }
+    }
+    Some((min_s?.to_vec(), max_s?.to_vec()))
+}
+
+fn compute_zone_map_direct_raw(
+    offsets: Option<&[u32]>,
+    row_out_offsets: &[u32],
+    payload: &[u8],
+    num_rows: usize,
+    validity: Option<&[u8]>,
+) -> Option<(Vec<u8>, Vec<u8>)> {
+    let mut min_s: Option<&[u8]> = None;
+    let mut max_s: Option<&[u8]> = None;
+    for r in 0..num_rows {
+        if !is_valid_bit(validity, r) {
+            continue;
+        }
+        let (ps, pe) = raw_row_span(offsets, row_out_offsets, r);
+        update_slice_bounds(&mut min_s, &mut max_s, &payload[ps..pe]);
+    }
+    Some((min_s?.to_vec(), max_s?.to_vec()))
 }

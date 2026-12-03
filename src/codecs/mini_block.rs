@@ -267,8 +267,7 @@ impl MiniBlockIds {
                 detail: "mini-block group count does not match num_rows",
             });
         }
-        let bmap_bytes = n_groups.div_ceil(8);
-        let bmap = reader.read_bytes(bmap_bytes)?;
+        let bmap = reader.read_bytes(n_groups.div_ceil(8))?;
         // Reject non-zero trailing padding bits in the bitmap for canonical wire safety.
         let tail_bits = n_groups & 7;
         if tail_bits != 0 && bmap.last().is_some_and(|&b| b >> tail_bits != 0) {
@@ -330,34 +329,16 @@ impl MiniBlockIds {
         }
         let raw_packed = reader.read_bytes(plen)?;
 
-        // Reject non-zero unused high padding bits in the final byte of any partial packed group.
-        if bw != 8 {
-            for g in 0..n_groups {
-                if group_const[g] == PACKED_GROUP {
-                    let count = (num_rows - g * 64).min(64);
-                    let total_bits = count * bw;
-                    let rem = total_bits & 7;
-                    if rem != 0 {
-                        let off = group_offsets[g] as usize;
-                        let bytes = total_bits.div_ceil(8);
-                        if (raw_packed[off + bytes - 1] >> rem) != 0 {
-                            return Err(CodecError::CorruptBlock {
-                                detail: "mini-block packed group has non-zero padding bits",
-                            });
-                        }
-                    }
-                }
-            }
-        }
-
-        // Validate packed IDs before allocating padded storage when an out-of-bounds ID is
-        // representable in `bw` bits. When `max_id == 2^bw`, every `bw`-bit ID is `< max_id`.
         let full_power_of_two = bw > 0 && (1u64 << bw) == (max_id as u64);
-        if !full_power_of_two && bw == 8 && raw_packed.iter().any(|&b| usize::from(b) >= max_id) {
-            return Err(CodecError::CorruptBlock {
-                detail: "mini-block packed ID out of anchor bounds",
-            });
-        }
+        validate_raw_packed_groups(
+            raw_packed,
+            &group_const,
+            &group_offsets,
+            num_rows,
+            bw,
+            max_id,
+            full_power_of_two,
+        )?;
 
         let padded_len = plen.checked_add(8).ok_or(CodecError::CorruptBlock {
             detail: "mini-block padded payload overflow",
@@ -374,26 +355,67 @@ impl MiniBlockIds {
             packed_wire_len: plen,
             id_mask: bit_mask(bit_width),
         };
-
         if !full_power_of_two && bw != 8 {
-            let mut grp_buf = [0u32; 64];
-            for g in 0..n_groups {
-                if mini.group_const[g] == PACKED_GROUP {
-                    let count = (num_rows - g * 64).min(64);
-                    mini.unpack_group(g, count, &mut grp_buf);
-                    for &id in grp_buf.iter().take(count) {
-                        if (id as usize) >= max_id {
-                            return Err(CodecError::CorruptBlock {
-                                detail: "mini-block packed ID out of anchor bounds",
-                            });
-                        }
+            mini.validate_packed_oob_ids(num_rows, max_id)?;
+        }
+        Ok(mini)
+    }
+
+    fn validate_packed_oob_ids(&self, num_rows: usize, max_id: usize) -> Result<(), CodecError> {
+        let mut grp_buf = [0u32; 64];
+        for g in 0..self.group_const.len() {
+            if self.group_const[g] == PACKED_GROUP {
+                let count = (num_rows - g * 64).min(64);
+                self.unpack_group(g, count, &mut grp_buf);
+                for &id in grp_buf.iter().take(count) {
+                    if (id as usize) >= max_id {
+                        return Err(CodecError::CorruptBlock {
+                            detail: "mini-block packed ID out of anchor bounds",
+                        });
                     }
                 }
             }
         }
-
-        Ok(mini)
+        Ok(())
     }
+}
+
+/// Reject non-zero trailing padding bits on partial packed groups and out-of-bounds 8-bit IDs
+/// before allocating the padded payload buffer.
+fn validate_raw_packed_groups(
+    raw_packed: &[u8],
+    group_const: &[u32],
+    group_offsets: &[u32],
+    num_rows: usize,
+    bw: usize,
+    max_id: usize,
+    full_power_of_two: bool,
+) -> Result<(), CodecError> {
+    if bw == 8 {
+        if !full_power_of_two && raw_packed.iter().any(|&b| usize::from(b) >= max_id) {
+            return Err(CodecError::CorruptBlock {
+                detail: "mini-block packed ID out of anchor bounds",
+            });
+        }
+        return Ok(());
+    }
+    for (g, &c) in group_const.iter().enumerate() {
+        if c == PACKED_GROUP {
+            let count = (num_rows - g * 64).min(64);
+            let total_bits = count * bw;
+            let rem = total_bits & 7;
+            if rem != 0 {
+                let off = group_offsets[g] as usize;
+                let bytes = total_bits.div_ceil(8);
+                if (raw_packed[off + bytes - 1] >> rem) != 0 {
+                    return Err(CodecError::CorruptBlock {
+                        detail: "mini-block packed group has non-zero padding bits",
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
