@@ -2,8 +2,8 @@
 
 use fearless_simd::{Level, dispatch};
 
+use super::patch_filter_exceptions;
 use super::whole_dictionary::broadcast_whole_dictionary_hits;
-use super::{for_each_active_row, patch_filter_exceptions};
 use crate::block::query::{STACK_ROW_CAP, STACK_ROW_MAX};
 use crate::block::{
     BlockData, FrseBlock, PrefixFrame, RadixResidual, ResidualData, raw_row_span, row_len,
@@ -16,7 +16,7 @@ use crate::codecs::radix::{
 };
 use crate::codecs::symbol::{SymbolWidth, filter_contains_direct_symbol};
 use crate::config::DECODE_BUFFER_PADDING;
-use crate::util::bitmap::{fill_active_bits, init_bitmap, set_bit};
+use crate::util::bitmap::{ActiveRows, init_bitmap, set_bit};
 use crate::util::bytes::{find_substring_pos, slice_contains};
 
 impl FrseBlock {
@@ -37,18 +37,16 @@ impl FrseBlock {
         if !init_bitmap(output_bitmap, self.num_rows) || self.valid_count() == 0 {
             return;
         }
-        let validity = self.validity.as_deref();
+        let active_rows = ActiveRows::new(selection_mask, self.validity.as_deref(), self.num_rows);
         if needle.is_empty() {
-            fill_active_bits(output_bitmap, selection_mask, validity, self.num_rows);
+            active_rows.fill(output_bitmap);
             return;
         }
         if let BlockData::WholeDictionary { anchors, ids, .. } = &self.data {
             broadcast_whole_dictionary_hits(
                 anchors,
                 ids,
-                self.num_rows,
-                selection_mask,
-                validity,
+                active_rows,
                 output_bitmap,
                 |anchor_slice| slice_contains(anchor_slice, needle),
             );
@@ -68,8 +66,7 @@ impl FrseBlock {
                 row_out_offsets,
                 residuals,
                 needle,
-                selection_mask,
-                validity,
+                active_rows,
                 output_bitmap,
             );
         } else {
@@ -77,23 +74,19 @@ impl FrseBlock {
                 row_out_offsets,
                 residuals,
                 needle,
-                self.num_rows,
-                selection_mask,
-                validity,
+                active_rows,
                 output_bitmap,
             );
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn filter_contains_prefix(
         &self,
         prefix_frame: &PrefixFrame,
         row_out_offsets: &[u32],
         residuals: &ResidualData,
         needle: &[u8],
-        selection_mask: Option<&[u64]>,
-        validity: Option<&[u8]>,
+        active_rows: ActiveRows<'_>,
         output_bitmap: &mut [u64],
     ) {
         let needle_len = needle.len();
@@ -125,7 +118,7 @@ impl FrseBlock {
         }
 
         let mut row_buf = Vec::new();
-        for_each_active_row(selection_mask, validity, self.num_rows, |row_idx| {
+        active_rows.for_each(|row_idx| {
             let row_byte_len = row_len(row_out_offsets, row_idx);
             if row_byte_len < needle_len {
                 return;
@@ -192,9 +185,7 @@ fn filter_contains_direct(
     row_out_offsets: &[u32],
     residuals: &ResidualData,
     needle: &[u8],
-    num_rows: usize,
-    selection_mask: Option<&[u64]>,
-    validity: Option<&[u8]>,
+    active_rows: ActiveRows<'_>,
     output_bitmap: &mut [u64],
 ) {
     let needle_len = needle.len();
@@ -202,7 +193,7 @@ fn filter_contains_direct(
         ResidualData::Empty => {}
         ResidualData::Raw { offsets, payload } => {
             let offsets_ref = offsets.as_deref();
-            for_each_active_row(selection_mask, validity, num_rows, |row_idx| {
+            active_rows.for_each(|row_idx| {
                 if row_len(row_out_offsets, row_idx) >= needle_len {
                     let (payload_start, payload_end) =
                         raw_row_span(offsets_ref, row_out_offsets, row_idx);
@@ -224,10 +215,8 @@ fn filter_contains_direct(
                 row_out_offsets,
                 offsets,
                 payload,
-                num_rows,
                 needle,
-                selection_mask,
-                validity,
+                active_rows,
                 output_bitmap,
             );
         }
@@ -240,7 +229,7 @@ fn filter_contains_direct(
             if alphabet.covers(needle) {
                 dispatch!(Level::new(), simd => {
                     let needle_simd = NibbleNeedleSimd::prepare(simd, needle, alphabet, true);
-                    for_each_active_row(selection_mask, validity, num_rows, |row_idx| {
+                    active_rows.for_each(|row_idx| {
                         let row_byte_len = row_len(row_out_offsets, row_idx);
                         let (payload_start, payload_end) =
                             (offsets[row_idx] as usize, offsets[row_idx + 1] as usize);
@@ -260,13 +249,9 @@ fn filter_contains_direct(
                     });
                 });
             }
-            patch_filter_exceptions(
-                exceptions.as_deref(),
-                selection_mask,
-                validity,
-                output_bitmap,
-                |raw| slice_contains(raw, needle),
-            );
+            patch_filter_exceptions(exceptions.as_deref(), active_rows, output_bitmap, |raw| {
+                slice_contains(raw, needle)
+            });
         }
         ResidualData::Radix(RadixResidual::Radix64 {
             alphabet,
@@ -280,9 +265,7 @@ fn filter_contains_direct(
             exceptions.as_deref(),
             row_out_offsets,
             needle,
-            num_rows,
-            selection_mask,
-            validity,
+            active_rows,
             output_bitmap,
         ),
         ResidualData::Radix(RadixResidual::SkeletonNibble16 {
@@ -300,9 +283,7 @@ fn filter_contains_direct(
                 exceptions.as_deref(),
                 row_out_offsets,
                 needle,
-                num_rows,
-                selection_mask,
-                validity,
+                active_rows,
                 output_bitmap,
             );
         }
@@ -318,9 +299,7 @@ fn filter_contains_direct_skeleton(
     exceptions: Option<&RadixExceptions>,
     row_out_offsets: &[u32],
     needle: &[u8],
-    num_rows: usize,
-    selection_mask: Option<&[u64]>,
-    validity: Option<&[u8]>,
+    active_rows: ActiveRows<'_>,
     output_bitmap: &mut [u64],
 ) {
     let needle_len = needle.len();
@@ -339,7 +318,7 @@ fn filter_contains_direct_skeleton(
             let nibble_regs = NibbleSimdRegisters::load(simd, alphabet);
             let skeleton_regs = SkeletonSimdRegisters::load(simd, skeleton);
             let needle_simd = NibbleNeedleSimd::prepare(simd, needle, alphabet, nibble_covered);
-            for_each_active_row(selection_mask, validity, num_rows, |row_idx| {
+            active_rows.for_each(|row_idx| {
                 let (payload_start, payload_end) =
                     skeleton_row_span(offsets, packed_var_len, row_idx);
                 if payload_start == payload_end {
@@ -379,7 +358,7 @@ fn filter_contains_direct_skeleton(
             });
         });
     }
-    patch_filter_exceptions(exceptions, selection_mask, validity, output_bitmap, |raw| {
+    patch_filter_exceptions(exceptions, active_rows, output_bitmap, |raw| {
         slice_contains(raw, needle)
     });
 }
@@ -392,9 +371,7 @@ fn filter_contains_direct_radix64(
     exceptions: Option<&RadixExceptions>,
     row_out_offsets: &[u32],
     needle: &[u8],
-    num_rows: usize,
-    selection_mask: Option<&[u64]>,
-    validity: Option<&[u8]>,
+    active_rows: ActiveRows<'_>,
     output_bitmap: &mut [u64],
 ) {
     let needle_len = needle.len();
@@ -403,7 +380,7 @@ fn filter_contains_direct_radix64(
         let mut stack_buf = [0u8; STACK_ROW_CAP];
         dispatch!(Level::new(), simd => {
             let radix_regs = Radix64SimdRegisters::load(simd, alphabet);
-            for_each_active_row(selection_mask, validity, num_rows, |row_idx| {
+            active_rows.for_each(|row_idx| {
                 let row_byte_len = row_len(row_out_offsets, row_idx);
                 let (payload_start, payload_end) =
                     (offsets[row_idx] as usize, offsets[row_idx + 1] as usize);
@@ -434,7 +411,7 @@ fn filter_contains_direct_radix64(
             });
         });
     }
-    patch_filter_exceptions(exceptions, selection_mask, validity, output_bitmap, |raw| {
+    patch_filter_exceptions(exceptions, active_rows, output_bitmap, |raw| {
         slice_contains(raw, needle)
     });
 }

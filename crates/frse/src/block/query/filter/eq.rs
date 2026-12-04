@@ -3,8 +3,8 @@
 use std::cell::Cell;
 use std::collections::HashSet;
 
+use super::patch_filter_exceptions;
 use super::whole_dictionary::{broadcast_whole_dictionary_hits, filter_eq_whole_dictionary};
-use super::{for_each_active_row, patch_filter_exceptions};
 use crate::block::query::{STACK_ROW_CAP, STACK_ROW_MAX};
 use crate::block::{
     BlockData, FrseBlock, PrefixFrame, PrefixIndex, RadixResidual, ResidualData, raw_row_span,
@@ -13,7 +13,7 @@ use crate::block::{
 use crate::codecs::radix::{Alphabet16, RadixExceptions, SkeletonTemplate};
 use crate::codecs::symbol::{Verdict, scan_symbol_verdicts, symbol_early_exit_eq};
 use crate::config::DECODE_BUFFER_PADDING;
-use crate::util::bitmap::{init_bitmap, invert_within_active, set_bit};
+use crate::util::bitmap::{ActiveRows, init_bitmap, set_bit};
 
 /// Maximum needle count for linear `IN` membership probing before building a `HashSet`.
 const LINEAR_IN_MAX: usize = 8;
@@ -55,17 +55,9 @@ impl FrseBlock {
         if !init_bitmap(output_bitmap, self.num_rows) || self.valid_count() == 0 {
             return;
         }
-        let validity = self.validity.as_deref();
+        let active_rows = ActiveRows::new(selection_mask, self.validity.as_deref(), self.num_rows);
         if let BlockData::WholeDictionary { anchors, ids, .. } = &self.data {
-            filter_eq_whole_dictionary(
-                anchors,
-                ids,
-                self.num_rows,
-                needle,
-                selection_mask,
-                validity,
-                output_bitmap,
-            );
+            filter_eq_whole_dictionary(anchors, ids, needle, active_rows, output_bitmap);
             return;
         }
         let BlockData::Framed {
@@ -84,8 +76,7 @@ impl FrseBlock {
                     row_out_offsets,
                     residuals,
                     needle,
-                    selection_mask,
-                    validity,
+                    active_rows,
                     output_bitmap,
                 );
                 return;
@@ -94,15 +85,14 @@ impl FrseBlock {
             row_out_offsets,
             residuals,
             needle,
-            selection_mask,
-            validity,
+            active_rows,
             output_bitmap,
         ) {
             return;
         }
         let needle_len = needle.len();
         let mut row_buf = Vec::new();
-        for_each_active_row(selection_mask, validity, self.num_rows, |row_idx| {
+        active_rows.for_each(|row_idx| {
             if row_len(row_out_offsets, row_idx) == needle_len
                 && self.eq_valid_buf(row_idx, needle, &mut row_buf)
             {
@@ -119,8 +109,7 @@ impl FrseBlock {
         row_out_offsets: &[u32],
         residuals: &ResidualData,
         needle: &[u8],
-        selection_mask: Option<&[u64]>,
-        validity: Option<&[u8]>,
+        active_rows: ActiveRows<'_>,
         output_bitmap: &mut [u64],
     ) {
         let needle_len = needle.len();
@@ -143,10 +132,7 @@ impl FrseBlock {
             };
         }
         let mut row_buf = Vec::new();
-        for_each_active_row(
-            selection_mask,
-            validity,
-            self.num_rows,
+        active_rows.for_each(
             |row_idx| match anchor_verdicts[usize::from(row_anchors[row_idx])] {
                 Verdict::Reject => {}
                 Verdict::Accept => {
@@ -172,8 +158,7 @@ impl FrseBlock {
         row_out_offsets: &[u32],
         residuals: &ResidualData,
         needle: &[u8],
-        selection_mask: Option<&[u64]>,
-        validity: Option<&[u8]>,
+        active_rows: ActiveRows<'_>,
         output_bitmap: &mut [u64],
     ) -> bool {
         let needle_len = needle.len();
@@ -184,7 +169,7 @@ impl FrseBlock {
                 payload,
             } => {
                 if needle_len == 0 {
-                    for_each_active_row(selection_mask, validity, self.num_rows, |row_idx| {
+                    active_rows.for_each(|row_idx| {
                         if row_len(row_out_offsets, row_idx) == 0 {
                             set_bit(output_bitmap, row_idx);
                         }
@@ -203,9 +188,7 @@ impl FrseBlock {
                     &verdicts,
                     offsets,
                     payload,
-                    self.num_rows,
-                    selection_mask,
-                    validity,
+                    active_rows,
                     false,
                     output_bitmap,
                     |row_idx| (row_len(row_out_offsets, row_idx) != needle_len).then_some(false),
@@ -230,9 +213,7 @@ impl FrseBlock {
                     exceptions.as_deref(),
                     row_out_offsets,
                     needle,
-                    self.num_rows,
-                    selection_mask,
-                    validity,
+                    active_rows,
                     output_bitmap,
                 );
                 true
@@ -257,9 +238,7 @@ impl FrseBlock {
                     exceptions.as_deref(),
                     needle,
                     packed.as_deref(),
-                    self.num_rows,
-                    selection_mask,
-                    validity,
+                    active_rows,
                     output_bitmap,
                 );
                 true
@@ -285,9 +264,7 @@ impl FrseBlock {
                     exceptions.as_deref(),
                     needle,
                     packed.as_deref(),
-                    self.num_rows,
-                    selection_mask,
-                    validity,
+                    active_rows,
                     output_bitmap,
                 );
                 true
@@ -306,12 +283,8 @@ impl FrseBlock {
     ) {
         self.filter_eq(needle, selection_mask, output_bitmap);
         if self.num_rows > 0 {
-            invert_within_active(
-                output_bitmap,
-                selection_mask,
-                self.validity.as_deref(),
-                self.num_rows,
-            );
+            ActiveRows::new(selection_mask, self.validity.as_deref(), self.num_rows)
+                .invert_within(output_bitmap);
         }
     }
 
@@ -333,15 +306,13 @@ impl FrseBlock {
             self.filter_eq(needles[0], selection_mask, output_bitmap);
             return;
         }
-        let validity = self.validity.as_deref();
+        let active_rows = ActiveRows::new(selection_mask, self.validity.as_deref(), self.num_rows);
         let lookup = NeedleLookup::new(needles);
         if let BlockData::WholeDictionary { anchors, ids, .. } = &self.data {
             broadcast_whole_dictionary_hits(
                 anchors,
                 ids,
-                self.num_rows,
-                selection_mask,
-                validity,
+                active_rows,
                 output_bitmap,
                 |anchor_slice| lookup.contains(anchor_slice),
             );
@@ -382,9 +353,7 @@ impl FrseBlock {
                 needles,
                 &lookup,
                 (min_len, max_len, has_empty),
-                self.num_rows,
-                selection_mask,
-                validity,
+                active_rows,
                 output_bitmap,
             );
             return;
@@ -394,7 +363,7 @@ impl FrseBlock {
             && let ResidualData::Raw { offsets, payload } = residuals
         {
             let offsets_ref = offsets.as_deref();
-            for_each_active_row(selection_mask, validity, self.num_rows, |row_idx| {
+            active_rows.for_each(|row_idx| {
                 let row_byte_len = row_len(row_out_offsets, row_idx);
                 if row_byte_len >= min_len && row_byte_len <= max_len {
                     let (payload_start, payload_end) =
@@ -408,7 +377,7 @@ impl FrseBlock {
         }
 
         let mut row_buf = Vec::new();
-        for_each_active_row(selection_mask, validity, self.num_rows, |row_idx| {
+        active_rows.for_each(|row_idx| {
             let row_byte_len = row_len(row_out_offsets, row_idx);
             if row_byte_len < min_len || row_byte_len > max_len {
                 return;
@@ -436,9 +405,7 @@ impl FrseBlock {
         needles: &[&[u8]],
         lookup: &NeedleLookup<'_>,
         bounds: (usize, usize, bool),
-        num_rows: usize,
-        selection_mask: Option<&[u64]>,
-        validity: Option<&[u8]>,
+        active_rows: ActiveRows<'_>,
         output_bitmap: &mut [u64],
     ) {
         let (min_len, max_len, has_empty) = bounds;
@@ -450,9 +417,7 @@ impl FrseBlock {
             &verdicts,
             offsets,
             payload,
-            num_rows,
-            selection_mask,
-            validity,
+            active_rows,
             false,
             output_bitmap,
             |row_idx| {
@@ -503,21 +468,19 @@ fn filter_eq_direct_packed(
     exceptions: Option<&RadixExceptions>,
     needle: &[u8],
     packed: Option<&[u8]>,
-    num_rows: usize,
-    selection_mask: Option<&[u64]>,
-    validity: Option<&[u8]>,
+    active_rows: ActiveRows<'_>,
     output_bitmap: &mut [u64],
 ) {
     if let Some(packed_needle) = packed {
         let needle_len = needle.len();
         if needle_len == 0 {
-            for_each_active_row(selection_mask, validity, num_rows, |row_idx| {
+            active_rows.for_each(|row_idx| {
                 if row_len(row_out_offsets, row_idx) == 0 {
                     set_bit(output_bitmap, row_idx);
                 }
             });
         } else {
-            for_each_active_row(selection_mask, validity, num_rows, |row_idx| {
+            active_rows.for_each(|row_idx| {
                 let (payload_start, payload_end) =
                     (offsets[row_idx] as usize, offsets[row_idx + 1] as usize);
                 if row_len(row_out_offsets, row_idx) == needle_len
@@ -529,9 +492,7 @@ fn filter_eq_direct_packed(
             });
         }
     }
-    patch_filter_exceptions(exceptions, selection_mask, validity, output_bitmap, |raw| {
-        raw == needle
-    });
+    patch_filter_exceptions(exceptions, active_rows, output_bitmap, |raw| raw == needle);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -543,9 +504,7 @@ fn filter_eq_direct_skeleton(
     exceptions: Option<&RadixExceptions>,
     row_out_offsets: &[u32],
     needle: &[u8],
-    num_rows: usize,
-    selection_mask: Option<&[u64]>,
-    validity: Option<&[u8]>,
+    active_rows: ActiveRows<'_>,
     output_bitmap: &mut [u64],
 ) {
     if skeleton.matches_row(needle, alphabet) {
@@ -553,7 +512,7 @@ fn filter_eq_direct_skeleton(
         let total_len = usize::from(skeleton.total_len);
         let mut packed = Vec::with_capacity(packed_var_len);
         skeleton.encode(needle, alphabet, &mut packed);
-        for_each_active_row(selection_mask, validity, num_rows, |row_idx| {
+        active_rows.for_each(|row_idx| {
             let (payload_start, payload_end) = skeleton_row_span(offsets, packed_var_len, row_idx);
             if payload_start < payload_end {
                 if &payload[payload_start..payload_end] == packed.as_slice() {
@@ -569,7 +528,5 @@ fn filter_eq_direct_skeleton(
             }
         });
     }
-    patch_filter_exceptions(exceptions, selection_mask, validity, output_bitmap, |raw| {
-        raw == needle
-    });
+    patch_filter_exceptions(exceptions, active_rows, output_bitmap, |raw| raw == needle);
 }

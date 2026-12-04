@@ -8,7 +8,7 @@ use std::ops::ControlFlow;
 use super::decode::{read_u12_token, unpack_u12_pair};
 use super::{MAX_SYMS, SymbolTable, SymbolWidth};
 use crate::config::DECODE_BUFFER_PADDING;
-use crate::util::bitmap::{BITMAP_WORD_BITS, active_word, set_bit};
+use crate::util::bitmap::{ActiveRows, BITMAP_WORD_BITS, set_bit};
 use crate::util::bytes::{
     ascii_contains_ignore_case, ascii_eq_ignore_case, lcp_len, slice_contains,
 };
@@ -625,15 +625,14 @@ pub(crate) fn scan_symbol_verdicts(
     verdicts: &[Verdict],
     offsets: &[u32],
     payload: &[u8],
-    num_rows: usize,
-    selection_mask: Option<&[u64]>,
-    validity: Option<&[u8]>,
+    active_rows: ActiveRows<'_>,
     use_last_token: bool,
     output_bitmap: &mut [u64],
     mut precheck: impl FnMut(usize) -> Option<bool>,
     mut check_undecided: impl FnMut(usize, usize) -> bool,
 ) {
-    if selection_mask.is_none() && validity.is_none() {
+    let num_rows = active_rows.num_rows();
+    if !active_rows.is_masked() {
         // Zero-overhead fast path for dense non-nullable full scans.
         for row_id in 0..num_rows {
             if let Some(decided) = precheck(row_id) {
@@ -664,7 +663,7 @@ pub(crate) fn scan_symbol_verdicts(
 
     let word_count = num_rows.div_ceil(BITMAP_WORD_BITS);
     for (word_idx, out_word) in output_bitmap.iter_mut().enumerate().take(word_count) {
-        let mut active = active_word(selection_mask, validity, word_idx, num_rows);
+        let mut active = active_rows.word(word_idx);
         if active == 0 {
             continue;
         }
@@ -785,19 +784,18 @@ fn filter_contains_direct_symbol_with(
     row_out_offsets: &[u32],
     offsets: &[u32],
     payload: &[u8],
-    num_rows: usize,
     needle_len: usize,
-    selection_mask: Option<&[u64]>,
-    validity: Option<&[u8]>,
+    active_rows: ActiveRows<'_>,
     output_bitmap: &mut [u64],
     mut scan_super: impl FnMut(usize, usize) -> bool,
     mut scan_row: impl FnMut(usize, usize) -> bool,
     mut verify_decoded: impl FnMut(&[u8]) -> bool,
 ) {
+    let num_rows = active_rows.num_rows();
     let mut row_buf = Vec::new();
     let word_count = num_rows.div_ceil(BITMAP_WORD_BITS);
     for (group_idx, out_word) in output_bitmap.iter_mut().enumerate().take(word_count) {
-        let mut active = active_word(selection_mask, validity, group_idx, num_rows);
+        let mut active = active_rows.word(group_idx);
         if active == 0 {
             continue;
         }
@@ -851,10 +849,8 @@ pub(crate) fn filter_contains_direct_symbol(
     row_out_offsets: &[u32],
     offsets: &[u32],
     payload: &[u8],
-    num_rows: usize,
     needle: &[u8],
-    selection_mask: Option<&[u64]>,
-    validity: Option<&[u8]>,
+    active_rows: ActiveRows<'_>,
     output_bitmap: &mut [u64],
 ) {
     match dict.width {
@@ -864,10 +860,8 @@ pub(crate) fn filter_contains_direct_symbol(
             row_out_offsets,
             offsets,
             payload,
-            num_rows,
             needle.len(),
-            selection_mask,
-            validity,
+            active_rows,
             output_bitmap,
             |token_start, token_end| filter.scan_u8_super(&payload[token_start..token_end]),
             |token_start, token_end| filter.scan_u8(&payload[token_start..token_end], 0),
@@ -879,10 +873,8 @@ pub(crate) fn filter_contains_direct_symbol(
             row_out_offsets,
             offsets,
             payload,
-            num_rows,
             needle.len(),
-            selection_mask,
-            validity,
+            active_rows,
             output_bitmap,
             |token_start, token_end| filter.scan_u12(payload, token_start, token_end, 0),
             |token_start, token_end| filter.scan_u12(payload, token_start, token_end, 0),
@@ -899,10 +891,8 @@ pub(crate) fn filter_contains_direct_symbol_ignore_ascii_case(
     row_out_offsets: &[u32],
     offsets: &[u32],
     payload: &[u8],
-    num_rows: usize,
     needle: &[u8],
-    selection_mask: Option<&[u64]>,
-    validity: Option<&[u8]>,
+    active_rows: ActiveRows<'_>,
     output_bitmap: &mut [u64],
 ) {
     match dict.width {
@@ -912,10 +902,8 @@ pub(crate) fn filter_contains_direct_symbol_ignore_ascii_case(
             row_out_offsets,
             offsets,
             payload,
-            num_rows,
             needle.len(),
-            selection_mask,
-            validity,
+            active_rows,
             output_bitmap,
             |token_start, token_end| filter.scan_u8_super(&payload[token_start..token_end]),
             |token_start, token_end| filter.scan_u8(&payload[token_start..token_end], 0),
@@ -927,10 +915,8 @@ pub(crate) fn filter_contains_direct_symbol_ignore_ascii_case(
             row_out_offsets,
             offsets,
             payload,
-            num_rows,
             needle.len(),
-            selection_mask,
-            validity,
+            active_rows,
             output_bitmap,
             |token_start, token_end| filter.scan_u12(payload, token_start, token_end, 0),
             |token_start, token_end| filter.scan_u12(payload, token_start, token_end, 0),

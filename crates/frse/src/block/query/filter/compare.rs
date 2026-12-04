@@ -4,8 +4,8 @@ use std::cmp::Ordering;
 
 use fearless_simd::{Level, dispatch};
 
+use super::patch_filter_exceptions;
 use super::whole_dictionary::filter_id_range_whole_dictionary;
-use super::{for_each_active_row, patch_filter_exceptions};
 use crate::block::{
     BlockData, CompareOp, FrseBlock, PrefixFrame, PrefixIndex, RadixResidual, ResidualData,
     raw_row_span, row_len, skeleton_row_span,
@@ -15,7 +15,7 @@ use crate::codecs::radix::{
     SkeletonTemplate,
 };
 use crate::codecs::symbol::{Verdict, scan_symbol_verdicts, symbol_early_exit_compare};
-use crate::util::bitmap::{clear_bit, fill_active_bits, init_bitmap, is_row_active, set_bit};
+use crate::util::bitmap::{ActiveRows, clear_bit, init_bitmap, set_bit};
 use crate::util::bytes::lcp_len;
 
 /// Check whether cached block zone-map bounds `(min_val, max_val)` decisively resolve
@@ -146,7 +146,7 @@ impl FrseBlock {
                 return;
             }
         }
-        let validity = self.validity.as_deref();
+        let active_rows = ActiveRows::new(selection_mask, self.validity.as_deref(), self.num_rows);
         if let BlockData::WholeDictionary { anchors, ids, .. } = &self.data {
             let lo = anchors.partition_point(|anchor_slice| {
                 if inclusive_lower {
@@ -164,12 +164,10 @@ impl FrseBlock {
             });
             filter_id_range_whole_dictionary(
                 ids,
-                self.num_rows,
                 anchors.count(),
                 lo as u32,
                 hi as u32,
-                selection_mask,
-                validity,
+                active_rows,
                 output_bitmap,
             );
             return;
@@ -199,14 +197,12 @@ impl FrseBlock {
         if !init_bitmap(output_bitmap, self.num_rows) || self.valid_count() == 0 {
             return;
         }
-        let validity = self.validity.as_deref();
+        let active_rows = ActiveRows::new(selection_mask, self.validity.as_deref(), self.num_rows);
         if bound.is_empty() {
             match op {
                 CompareOp::Lt => {}
                 CompareOp::Le | CompareOp::Eq => self.filter_eq(b"", selection_mask, output_bitmap),
-                CompareOp::Ge => {
-                    fill_active_bits(output_bitmap, selection_mask, validity, self.num_rows)
-                }
+                CompareOp::Ge => active_rows.fill(output_bitmap),
                 CompareOp::Gt | CompareOp::Ne => self.filter_ne(b"", selection_mask, output_bitmap),
             }
             return;
@@ -215,7 +211,7 @@ impl FrseBlock {
             match zone_map_compare_verdict(op, bound, min_val, max_val) {
                 Verdict::Reject => return,
                 Verdict::Accept => {
-                    fill_active_bits(output_bitmap, selection_mask, validity, self.num_rows);
+                    active_rows.fill(output_bitmap);
                     return;
                 }
                 Verdict::Undecided => {}
@@ -250,12 +246,10 @@ impl FrseBlock {
             };
             filter_id_range_whole_dictionary(
                 ids,
-                self.num_rows,
                 anchors.count(),
                 lo as u32,
                 hi as u32,
-                selection_mask,
-                validity,
+                active_rows,
                 output_bitmap,
             );
             return;
@@ -274,8 +268,7 @@ impl FrseBlock {
                 row_out_offsets,
                 op,
                 bound,
-                selection_mask,
-                validity,
+                active_rows,
                 output_bitmap,
             );
         } else {
@@ -284,22 +277,19 @@ impl FrseBlock {
                 residuals,
                 op,
                 bound,
-                selection_mask,
-                validity,
+                active_rows,
                 output_bitmap,
             );
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn filter_compare_prefix(
         &self,
         prefix_frame: &PrefixFrame,
         row_out_offsets: &[u32],
         op: CompareOp,
         bound: &[u8],
-        selection_mask: Option<&[u64]>,
-        validity: Option<&[u8]>,
+        active_rows: ActiveRows<'_>,
         output_bitmap: &mut [u64],
     ) {
         let mut row_buf = Vec::new();
@@ -314,7 +304,7 @@ impl FrseBlock {
                         prefix_lens[base_row..end_row].iter().enumerate()
                     {
                         let row_idx = base_row + row_offset;
-                        if !is_row_active(selection_mask, validity, row_idx) {
+                        if !active_rows.contains(row_idx) {
                             continue;
                         }
                         let prefix_len = usize::from(prefix_len_u8);
@@ -374,7 +364,7 @@ impl FrseBlock {
                     };
                 }
                 let bound_len = bound.len();
-                for_each_active_row(selection_mask, validity, self.num_rows, |row_idx| {
+                active_rows.for_each(|row_idx| {
                     match anchor_verdicts[usize::from(row_anchors[row_idx])] {
                         0 => {}
                         1 => set_bit(output_bitmap, row_idx),
@@ -398,15 +388,13 @@ impl FrseBlock {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn filter_compare_direct(
         &self,
         row_out_offsets: &[u32],
         residuals: &ResidualData,
         op: CompareOp,
         bound: &[u8],
-        selection_mask: Option<&[u64]>,
-        validity: Option<&[u8]>,
+        active_rows: ActiveRows<'_>,
         output_bitmap: &mut [u64],
     ) {
         let less_matches = op.matches(Ordering::Less);
@@ -414,12 +402,12 @@ impl FrseBlock {
         match residuals {
             ResidualData::Empty => {
                 if less_matches {
-                    fill_active_bits(output_bitmap, selection_mask, validity, self.num_rows);
+                    active_rows.fill(output_bitmap);
                 }
             }
             ResidualData::Raw { offsets, payload } => {
                 let offsets_ref = offsets.as_deref();
-                for_each_active_row(selection_mask, validity, self.num_rows, |row_idx| {
+                active_rows.for_each(|row_idx| {
                     let (payload_start, payload_end) =
                         raw_row_span(offsets_ref, row_out_offsets, row_idx);
                     if op.matches(payload[payload_start..payload_end].cmp(bound)) {
@@ -444,9 +432,7 @@ impl FrseBlock {
                     &verdicts,
                     offsets,
                     payload,
-                    self.num_rows,
-                    selection_mask,
-                    validity,
+                    active_rows,
                     false,
                     output_bitmap,
                     |row_idx| (row_len(row_out_offsets, row_idx) == 0).then_some(less_matches),
@@ -474,8 +460,7 @@ impl FrseBlock {
                     exceptions.as_deref(),
                     op,
                     bound,
-                    selection_mask,
-                    validity,
+                    active_rows,
                     output_bitmap,
                     |first_packed_byte| alphabet.first_decoded_byte(first_packed_byte),
                 );
@@ -493,8 +478,7 @@ impl FrseBlock {
                     exceptions.as_deref(),
                     op,
                     bound,
-                    selection_mask,
-                    validity,
+                    active_rows,
                     output_bitmap,
                     |first_packed_byte| alphabet.first_decoded_byte(first_packed_byte),
                 );
@@ -517,9 +501,7 @@ impl FrseBlock {
                     bound,
                     less_matches,
                     greater_matches,
-                    self.num_rows,
-                    selection_mask,
-                    validity,
+                    active_rows,
                     output_bitmap,
                 );
             }
@@ -535,8 +517,7 @@ impl FrseBlock {
         exceptions: Option<&RadixExceptions>,
         op: CompareOp,
         bound: &[u8],
-        selection_mask: Option<&[u64]>,
-        validity: Option<&[u8]>,
+        active_rows: ActiveRows<'_>,
         output_bitmap: &mut [u64],
         first_byte: impl Fn(u8) -> u8,
     ) {
@@ -544,7 +525,7 @@ impl FrseBlock {
         let less_matches = op.matches(Ordering::Less);
         let greater_matches = op.matches(Ordering::Greater);
         let mut row_buf = Vec::new();
-        for_each_active_row(selection_mask, validity, self.num_rows, |row_idx| {
+        active_rows.for_each(|row_idx| {
             if row_len(row_out_offsets, row_idx) == 0 {
                 if less_matches {
                     set_bit(output_bitmap, row_idx);
@@ -567,7 +548,7 @@ impl FrseBlock {
                 set_bit(output_bitmap, row_idx);
             }
         });
-        patch_filter_exceptions(exceptions, selection_mask, validity, output_bitmap, |raw| {
+        patch_filter_exceptions(exceptions, active_rows, output_bitmap, |raw| {
             op.matches(raw.cmp(bound))
         });
     }
@@ -585,9 +566,7 @@ fn filter_compare_direct_skeleton(
     bound: &[u8],
     less_matches: bool,
     greater_matches: bool,
-    num_rows: usize,
-    selection_mask: Option<&[u64]>,
-    validity: Option<&[u8]>,
+    active_rows: ActiveRows<'_>,
     output_bitmap: &mut [u64],
 ) {
     let first_bound_byte = bound[0];
@@ -595,18 +574,16 @@ fn filter_compare_direct_skeleton(
     let const_first_byte = skeleton.template_bytes[0];
     if first_is_const && const_first_byte != first_bound_byte {
         if op.matches(const_first_byte.cmp(&first_bound_byte)) {
-            fill_active_bits(output_bitmap, selection_mask, validity, num_rows);
+            active_rows.fill(output_bitmap);
             if let Some(exc_store) = exceptions {
                 for (row_idx, raw) in exc_store.iter() {
-                    if is_row_active(selection_mask, validity, row_idx)
-                        && !op.matches(raw.cmp(bound))
-                    {
+                    if active_rows.contains(row_idx) && !op.matches(raw.cmp(bound)) {
                         clear_bit(output_bitmap, row_idx);
                     }
                 }
             }
         } else {
-            patch_filter_exceptions(exceptions, selection_mask, validity, output_bitmap, |raw| {
+            patch_filter_exceptions(exceptions, active_rows, output_bitmap, |raw| {
                 op.matches(raw.cmp(bound))
             });
         }
@@ -618,7 +595,7 @@ fn filter_compare_direct_skeleton(
     dispatch!(Level::new(), simd => {
         let nibble_regs = NibbleSimdRegisters::load(simd, alphabet);
         let skeleton_regs = SkeletonSimdRegisters::load(simd, skeleton);
-        for_each_active_row(selection_mask, validity, num_rows, |row_idx| {
+        active_rows.for_each(|row_idx| {
             let (payload_start, payload_end) =
                 skeleton_row_span(offsets, packed_var_len, row_idx);
             if payload_start == payload_end {
@@ -656,7 +633,7 @@ fn filter_compare_direct_skeleton(
             }
         });
     });
-    patch_filter_exceptions(exceptions, selection_mask, validity, output_bitmap, |raw| {
+    patch_filter_exceptions(exceptions, active_rows, output_bitmap, |raw| {
         op.matches(raw.cmp(bound))
     });
 }

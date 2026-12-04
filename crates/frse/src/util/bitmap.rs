@@ -90,67 +90,107 @@ pub(crate) fn validity_word(validity: Option<&[u8]>, word_idx: usize, num_rows: 
     }
 }
 
-/// Return the `word_idx`-th 64-bit active mask word (`selection_mask & validity`, masked to `num_rows`).
-#[inline(always)]
-pub(crate) fn active_word(
-    selection_mask: Option<&[u64]>,
-    validity: Option<&[u8]>,
-    word_idx: usize,
+/// Rows a filter may emit: enabled in an optional `selection_mask` and valid (non-null) under an
+/// optional Arrow validity bitmap, bounded by `num_rows`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ActiveRows<'a> {
+    selection_mask: Option<&'a [u64]>,
+    validity: Option<&'a [u8]>,
     num_rows: usize,
-) -> u64 {
-    let valid_word = validity_word(validity, word_idx, num_rows);
-    match selection_mask {
-        None => valid_word,
-        Some(mask_words) => valid_word & mask_words.get(word_idx).copied().unwrap_or(0),
-    }
 }
 
-/// True iff row `row_id` is both valid (non-null) and enabled in `selection_mask`.
-#[inline(always)]
-pub(crate) fn is_row_active(
-    selection_mask: Option<&[u64]>,
-    validity: Option<&[u8]>,
-    row_id: usize,
-) -> bool {
-    if !is_valid_bit(validity, row_id) {
-        return false;
-    }
-    match selection_mask {
-        None => true,
-        Some(mask_words) => {
-            let mask_word = mask_words
-                .get(row_id >> BITMAP_WORD_SHIFT)
-                .copied()
-                .unwrap_or(0);
-            ((mask_word >> (row_id & BITMAP_WORD_MASK)) & 1) != 0
+impl<'a> ActiveRows<'a> {
+    #[inline(always)]
+    pub(crate) const fn new(
+        selection_mask: Option<&'a [u64]>,
+        validity: Option<&'a [u8]>,
+        num_rows: usize,
+    ) -> Self {
+        Self {
+            selection_mask,
+            validity,
+            num_rows,
         }
     }
-}
 
-/// Fill `bitmap` with `active_word(selection_mask, validity, word_idx, num_rows)` for every word.
-#[inline]
-pub(crate) fn fill_active_bits(
-    bitmap: &mut [u64],
-    selection_mask: Option<&[u64]>,
-    validity: Option<&[u8]>,
-    num_rows: usize,
-) {
-    for (word_idx, slot) in bitmap.iter_mut().enumerate() {
-        *slot = active_word(selection_mask, validity, word_idx, num_rows);
+    /// Total row count of the block (active or not).
+    #[inline(always)]
+    pub(crate) const fn num_rows(self) -> usize {
+        self.num_rows
     }
-}
 
-/// Replace `bitmap` with `active_word & !bitmap` (used for SQL `!=`, `>`, `>=` with exact NULL
-/// and `selection_mask` semantics).
-#[inline]
-pub(crate) fn invert_within_active(
-    bitmap: &mut [u64],
-    selection_mask: Option<&[u64]>,
-    validity: Option<&[u8]>,
-    num_rows: usize,
-) {
-    for (word_idx, slot) in bitmap.iter_mut().enumerate() {
-        *slot = active_word(selection_mask, validity, word_idx, num_rows) & !*slot;
+    /// The `word_idx`-th 64-bit active mask word (`selection_mask & validity`, masked to `num_rows`).
+    #[inline(always)]
+    pub(crate) fn word(self, word_idx: usize) -> u64 {
+        let valid_word = validity_word(self.validity, word_idx, self.num_rows);
+        match self.selection_mask {
+            None => valid_word,
+            Some(mask_words) => valid_word & mask_words.get(word_idx).copied().unwrap_or(0),
+        }
+    }
+
+    /// True iff row `row_id` is both valid (non-null) and enabled in `selection_mask`.
+    #[inline(always)]
+    pub(crate) fn contains(self, row_id: usize) -> bool {
+        if !is_valid_bit(self.validity, row_id) {
+            return false;
+        }
+        match self.selection_mask {
+            None => true,
+            Some(mask_words) => {
+                let mask_word = mask_words
+                    .get(row_id >> BITMAP_WORD_SHIFT)
+                    .copied()
+                    .unwrap_or(0);
+                ((mask_word >> (row_id & BITMAP_WORD_MASK)) & 1) != 0
+            }
+        }
+    }
+
+    /// True iff a selection mask or validity bitmap may exclude rows (otherwise every row is active).
+    #[inline(always)]
+    pub(crate) const fn is_masked(self) -> bool {
+        self.selection_mask.is_some() || self.validity.is_some()
+    }
+
+    /// Iterate every active row index with 64-row word skipping.
+    #[inline(always)]
+    pub(crate) fn for_each(self, mut callback: impl FnMut(usize)) {
+        if !self.is_masked() {
+            for row_idx in 0..self.num_rows {
+                callback(row_idx);
+            }
+            return;
+        }
+        for word_idx in 0..self.num_rows.div_ceil(BITMAP_WORD_BITS) {
+            let mut active = self.word(word_idx);
+            let base_row = word_idx * BITMAP_WORD_BITS;
+            while active != 0 {
+                let bit = active.trailing_zeros() as usize;
+                active &= active - 1;
+                callback(base_row + bit);
+            }
+        }
+    }
+
+    /// Overwrite `bitmap` with the active mask (every active row matches).
+    // `inline(always)`: an out-of-line call takes `self` (40 B) by memory and spills the caller's
+    // hot-loop registers (`cargo bench --bench frse -- queries`, `7_Utf8Multibyte` `starts_with`:
+    // ~2.3x slower).
+    #[inline(always)]
+    pub(crate) fn fill(self, bitmap: &mut [u64]) {
+        for (word_idx, slot) in bitmap.iter_mut().enumerate() {
+            *slot = self.word(word_idx);
+        }
+    }
+
+    /// Replace `bitmap` with `active & !bitmap` (used for SQL `!=`, `>`, `>=` with exact NULL and
+    /// `selection_mask` semantics).
+    #[inline]
+    pub(crate) fn invert_within(self, bitmap: &mut [u64]) {
+        for (word_idx, slot) in bitmap.iter_mut().enumerate() {
+            *slot = self.word(word_idx) & !*slot;
+        }
     }
 }
 

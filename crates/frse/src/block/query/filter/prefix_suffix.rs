@@ -2,8 +2,8 @@
 
 use fearless_simd::{Level, dispatch};
 
+use super::patch_filter_exceptions;
 use super::whole_dictionary::{broadcast_whole_dictionary_hits, filter_id_range_whole_dictionary};
-use super::{for_each_active_row, patch_filter_exceptions};
 use crate::block::{
     BlockData, FrseBlock, PrefixFrame, PrefixIndex, RadixResidual, ResidualData, raw_row_span,
     row_len, skeleton_row_span,
@@ -15,7 +15,7 @@ use crate::codecs::radix::{
 use crate::codecs::symbol::{
     Verdict, scan_symbol_verdicts, symbol_early_exit_ends_with, symbol_early_exit_starts_with,
 };
-use crate::util::bitmap::{fill_active_bits, init_bitmap, is_row_active, set_bit};
+use crate::util::bitmap::{ActiveRows, init_bitmap, set_bit};
 use crate::util::bytes::{lcp_len, next_prefix_upper_bound};
 
 impl FrseBlock {
@@ -30,9 +30,9 @@ impl FrseBlock {
         if !init_bitmap(output_bitmap, self.num_rows) || self.valid_count() == 0 {
             return;
         }
-        let validity = self.validity.as_deref();
+        let active_rows = ActiveRows::new(selection_mask, self.validity.as_deref(), self.num_rows);
         if prefix_needle.is_empty() {
-            fill_active_bits(output_bitmap, selection_mask, validity, self.num_rows);
+            active_rows.fill(output_bitmap);
             return;
         }
         if let BlockData::WholeDictionary { anchors, ids, .. } = &self.data {
@@ -45,12 +45,10 @@ impl FrseBlock {
             };
             filter_id_range_whole_dictionary(
                 ids,
-                self.num_rows,
                 anchors.count(),
                 lo as u32,
                 hi as u32,
-                selection_mask,
-                validity,
+                active_rows,
                 output_bitmap,
             );
             return;
@@ -68,8 +66,7 @@ impl FrseBlock {
                 prefix_frame,
                 row_out_offsets,
                 prefix_needle,
-                selection_mask,
-                validity,
+                active_rows,
                 output_bitmap,
             );
         } else {
@@ -77,8 +74,7 @@ impl FrseBlock {
                 row_out_offsets,
                 residuals,
                 prefix_needle,
-                selection_mask,
-                validity,
+                active_rows,
                 output_bitmap,
             );
         }
@@ -89,8 +85,7 @@ impl FrseBlock {
         prefix_frame: &PrefixFrame,
         row_out_offsets: &[u32],
         prefix_needle: &[u8],
-        selection_mask: Option<&[u64]>,
-        validity: Option<&[u8]>,
+        active_rows: ActiveRows<'_>,
         output_bitmap: &mut [u64],
     ) {
         let mut row_buf = Vec::new();
@@ -104,7 +99,7 @@ impl FrseBlock {
                         prefix_lens[base_row..end_row].iter().enumerate()
                     {
                         let row_idx = base_row + row_offset;
-                        if !is_row_active(selection_mask, validity, row_idx) {
+                        if !active_rows.contains(row_idx) {
                             continue;
                         }
                         let prefix_len = usize::from(prefix_len_u8);
@@ -139,7 +134,10 @@ impl FrseBlock {
                     };
                 }
                 let prefix_len = prefix_needle.len();
-                for_each_active_row(selection_mask, validity, self.num_rows, |row_idx| {
+                // Bind the slice once: `set_bit` stores may alias the `Vec` header, which would
+                // otherwise force a header reload per row.
+                let row_anchors = row_anchors.as_slice();
+                active_rows.for_each(|row_idx| {
                     match anchor_verdicts[usize::from(row_anchors[row_idx])] {
                         Verdict::Reject => {}
                         Verdict::Accept => set_bit(output_bitmap, row_idx),
@@ -161,8 +159,7 @@ impl FrseBlock {
         row_out_offsets: &[u32],
         residuals: &ResidualData,
         prefix_needle: &[u8],
-        selection_mask: Option<&[u64]>,
-        validity: Option<&[u8]>,
+        active_rows: ActiveRows<'_>,
         output_bitmap: &mut [u64],
     ) {
         let prefix_len = prefix_needle.len();
@@ -170,7 +167,7 @@ impl FrseBlock {
             ResidualData::Empty => {}
             ResidualData::Raw { offsets, payload } => {
                 let offsets_ref = offsets.as_deref();
-                for_each_active_row(selection_mask, validity, self.num_rows, |row_idx| {
+                active_rows.for_each(|row_idx| {
                     let (payload_start, payload_end) =
                         raw_row_span(offsets_ref, row_out_offsets, row_idx);
                     if payload[payload_start..payload_end].starts_with(prefix_needle) {
@@ -189,9 +186,7 @@ impl FrseBlock {
                     &verdicts,
                     offsets,
                     payload,
-                    self.num_rows,
-                    selection_mask,
-                    validity,
+                    active_rows,
                     false,
                     output_bitmap,
                     |row_idx| (row_len(row_out_offsets, row_idx) < prefix_len).then_some(false),
@@ -217,7 +212,7 @@ impl FrseBlock {
                     let mut packed_prefix = Vec::with_capacity(prefix_len.div_ceil(2));
                     alphabet.encode(prefix_needle, &mut packed_prefix);
                     let full_bytes = prefix_len / 2;
-                    for_each_active_row(selection_mask, validity, self.num_rows, |row_idx| {
+                    active_rows.for_each(|row_idx| {
                         let (payload_start, payload_end) =
                             (offsets[row_idx] as usize, offsets[row_idx + 1] as usize);
                         if row_len(row_out_offsets, row_idx) < prefix_len
@@ -236,13 +231,9 @@ impl FrseBlock {
                         }
                     });
                 }
-                patch_filter_exceptions(
-                    exceptions.as_deref(),
-                    selection_mask,
-                    validity,
-                    output_bitmap,
-                    |raw| raw.starts_with(prefix_needle),
-                );
+                patch_filter_exceptions(exceptions.as_deref(), active_rows, output_bitmap, |raw| {
+                    raw.starts_with(prefix_needle)
+                });
             }
             ResidualData::Radix(RadixResidual::Radix64 {
                 alphabet,
@@ -257,9 +248,7 @@ impl FrseBlock {
                     exceptions.as_deref(),
                     row_out_offsets,
                     prefix_needle,
-                    self.num_rows,
-                    selection_mask,
-                    validity,
+                    active_rows,
                     output_bitmap,
                 );
             }
@@ -278,9 +267,7 @@ impl FrseBlock {
                     exceptions.as_deref(),
                     row_out_offsets,
                     prefix_needle,
-                    self.num_rows,
-                    selection_mask,
-                    validity,
+                    active_rows,
                     output_bitmap,
                 );
             }
@@ -295,9 +282,7 @@ impl FrseBlock {
         exceptions: Option<&RadixExceptions>,
         row_out_offsets: &[u32],
         prefix_needle: &[u8],
-        num_rows: usize,
-        selection_mask: Option<&[u64]>,
-        validity: Option<&[u8]>,
+        active_rows: ActiveRows<'_>,
         output_bitmap: &mut [u64],
     ) {
         let prefix_len = prefix_needle.len();
@@ -308,7 +293,7 @@ impl FrseBlock {
             let mut packed_prefix =
                 Vec::with_capacity(((prefix_len as u64) * 6).div_ceil(8) as usize);
             alphabet.encode(prefix_needle, &mut packed_prefix);
-            for_each_active_row(selection_mask, validity, num_rows, |row_idx| {
+            active_rows.for_each(|row_idx| {
                 let (payload_start, payload_end) =
                     (offsets[row_idx] as usize, offsets[row_idx + 1] as usize);
                 if row_len(row_out_offsets, row_idx) < prefix_len || payload_start == payload_end {
@@ -327,7 +312,7 @@ impl FrseBlock {
                 }
             });
         }
-        patch_filter_exceptions(exceptions, selection_mask, validity, output_bitmap, |raw| {
+        patch_filter_exceptions(exceptions, active_rows, output_bitmap, |raw| {
             raw.starts_with(prefix_needle)
         });
     }
@@ -344,18 +329,16 @@ impl FrseBlock {
         if !init_bitmap(output_bitmap, self.num_rows) || self.valid_count() == 0 {
             return;
         }
-        let validity = self.validity.as_deref();
+        let active_rows = ActiveRows::new(selection_mask, self.validity.as_deref(), self.num_rows);
         if suffix_needle.is_empty() {
-            fill_active_bits(output_bitmap, selection_mask, validity, self.num_rows);
+            active_rows.fill(output_bitmap);
             return;
         }
         if let BlockData::WholeDictionary { anchors, ids, .. } = &self.data {
             broadcast_whole_dictionary_hits(
                 anchors,
                 ids,
-                self.num_rows,
-                selection_mask,
-                validity,
+                active_rows,
                 output_bitmap,
                 |anchor_slice| anchor_slice.ends_with(suffix_needle),
             );
@@ -374,9 +357,7 @@ impl FrseBlock {
                 row_out_offsets,
                 residuals,
                 suffix_needle,
-                self.num_rows,
-                selection_mask,
-                validity,
+                active_rows,
                 output_bitmap,
             )
         {
@@ -384,7 +365,7 @@ impl FrseBlock {
         }
         let suffix_len = suffix_needle.len();
         let mut row_buf = Vec::new();
-        for_each_active_row(selection_mask, validity, self.num_rows, |row_idx| {
+        active_rows.for_each(|row_idx| {
             if row_len(row_out_offsets, row_idx) >= suffix_len
                 && self.ends_with_valid_buf(row_idx, suffix_needle, &mut row_buf)
             {
@@ -403,9 +384,7 @@ fn filter_starts_with_direct_skeleton(
     exceptions: Option<&RadixExceptions>,
     row_out_offsets: &[u32],
     prefix_needle: &[u8],
-    num_rows: usize,
-    selection_mask: Option<&[u64]>,
-    validity: Option<&[u8]>,
+    active_rows: ActiveRows<'_>,
     output_bitmap: &mut [u64],
 ) {
     let prefix_len = prefix_needle.len();
@@ -426,7 +405,7 @@ fn filter_starts_with_direct_skeleton(
         dispatch!(Level::new(), simd => {
             let nibble_regs = NibbleSimdRegisters::load(simd, alphabet);
             let skeleton_regs = SkeletonSimdRegisters::load(simd, skeleton);
-            for_each_active_row(selection_mask, validity, num_rows, |row_idx| {
+            active_rows.for_each(|row_idx| {
                 let (payload_start, payload_end) =
                     skeleton_row_span(offsets, packed_var_len, row_idx);
                 if payload_start == payload_end {
@@ -455,7 +434,7 @@ fn filter_starts_with_direct_skeleton(
             });
         });
     }
-    patch_filter_exceptions(exceptions, selection_mask, validity, output_bitmap, |raw| {
+    patch_filter_exceptions(exceptions, active_rows, output_bitmap, |raw| {
         raw.starts_with(prefix_needle)
     });
 }
@@ -483,12 +462,11 @@ fn skeleton_suffix_possible(
 
 fn patch_ends_with_exceptions(
     exceptions: Option<&RadixExceptions>,
-    selection_mask: Option<&[u64]>,
-    validity: Option<&[u8]>,
+    active_rows: ActiveRows<'_>,
     suffix_needle: &[u8],
     output_bitmap: &mut [u64],
 ) {
-    patch_filter_exceptions(exceptions, selection_mask, validity, output_bitmap, |raw| {
+    patch_filter_exceptions(exceptions, active_rows, output_bitmap, |raw| {
         raw.ends_with(suffix_needle)
     });
 }
@@ -497,9 +475,7 @@ fn filter_ends_with_direct_skeleton(
     row_out_offsets: &[u32],
     residuals: &ResidualData,
     suffix_needle: &[u8],
-    num_rows: usize,
-    selection_mask: Option<&[u64]>,
-    validity: Option<&[u8]>,
+    active_rows: ActiveRows<'_>,
     output_bitmap: &mut [u64],
 ) {
     let ResidualData::Radix(RadixResidual::SkeletonNibble16 {
@@ -521,7 +497,7 @@ fn filter_ends_with_direct_skeleton(
         dispatch!(Level::new(), simd => {
             let nibble_regs = NibbleSimdRegisters::load(simd, alphabet);
             let skeleton_regs = SkeletonSimdRegisters::load(simd, skeleton);
-            for_each_active_row(selection_mask, validity, num_rows, |row_idx| {
+            active_rows.for_each(|row_idx| {
                 let (payload_start, payload_end) =
                     skeleton_row_span(offsets_ref, packed_var_len, row_idx);
                 if payload_start == payload_end {
@@ -552,8 +528,7 @@ fn filter_ends_with_direct_skeleton(
     }
     patch_ends_with_exceptions(
         exceptions.as_deref(),
-        selection_mask,
-        validity,
+        active_rows,
         suffix_needle,
         output_bitmap,
     );
@@ -563,9 +538,7 @@ fn filter_ends_with_direct(
     row_out_offsets: &[u32],
     residuals: &ResidualData,
     suffix_needle: &[u8],
-    num_rows: usize,
-    selection_mask: Option<&[u64]>,
-    validity: Option<&[u8]>,
+    active_rows: ActiveRows<'_>,
     output_bitmap: &mut [u64],
 ) -> bool {
     let suffix_len = suffix_needle.len();
@@ -573,7 +546,7 @@ fn filter_ends_with_direct(
         ResidualData::Empty => true,
         ResidualData::Raw { offsets, payload } => {
             let offsets_ref = offsets.as_deref();
-            for_each_active_row(selection_mask, validity, num_rows, |row_idx| {
+            active_rows.for_each(|row_idx| {
                 let (payload_start, payload_end) =
                     raw_row_span(offsets_ref, row_out_offsets, row_idx);
                 if payload[payload_start..payload_end].ends_with(suffix_needle) {
@@ -593,9 +566,7 @@ fn filter_ends_with_direct(
                 &verdicts,
                 offsets,
                 payload,
-                num_rows,
-                selection_mask,
-                validity,
+                active_rows,
                 true,
                 output_bitmap,
                 |row_idx| (row_len(row_out_offsets, row_idx) < suffix_len).then_some(false),
@@ -618,8 +589,7 @@ fn filter_ends_with_direct(
         }) if !alphabet.covers(suffix_needle) => {
             patch_ends_with_exceptions(
                 exceptions.as_deref(),
-                selection_mask,
-                validity,
+                active_rows,
                 suffix_needle,
                 output_bitmap,
             );
@@ -632,8 +602,7 @@ fn filter_ends_with_direct(
         }) if !alphabet.covers(suffix_needle) => {
             patch_ends_with_exceptions(
                 exceptions.as_deref(),
-                selection_mask,
-                validity,
+                active_rows,
                 suffix_needle,
                 output_bitmap,
             );
@@ -644,9 +613,7 @@ fn filter_ends_with_direct(
                 row_out_offsets,
                 residuals,
                 suffix_needle,
-                num_rows,
-                selection_mask,
-                validity,
+                active_rows,
                 output_bitmap,
             );
             true

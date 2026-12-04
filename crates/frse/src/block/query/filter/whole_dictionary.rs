@@ -5,39 +5,29 @@ use crate::block::AnchorTable;
 use fearless_simd::{Level, dispatch, prelude::*, u8x16};
 
 use crate::codecs::mini_block::{GroupKind, MINI_BLOCK_ROWS, MiniBlockIds};
-use crate::util::bitmap::{active_word, fill_active_bits, word_tail_mask};
+use crate::util::bitmap::{ActiveRows, word_tail_mask};
 
 pub(super) fn filter_eq_whole_dictionary(
     anchors: &AnchorTable,
     ids: &MiniBlockIds,
-    num_rows: usize,
     needle: &[u8],
-    selection_mask: Option<&[u64]>,
-    validity: Option<&[u8]>,
+    active_rows: ActiveRows<'_>,
     output_bitmap: &mut [u64],
 ) {
     let Ok(target_idx) = anchors.binary_search(needle) else {
         return;
     };
-    filter_id_eq_whole_dictionary(
-        ids,
-        num_rows,
-        target_idx as u32,
-        selection_mask,
-        validity,
-        output_bitmap,
-    );
+    filter_id_eq_whole_dictionary(ids, target_idx as u32, active_rows, output_bitmap);
 }
 
 fn filter_id_eq_whole_dictionary(
     ids: &MiniBlockIds,
-    num_rows: usize,
     target_id: u32,
-    selection_mask: Option<&[u64]>,
-    validity: Option<&[u8]>,
+    active_rows: ActiveRows<'_>,
     output_bitmap: &mut [u64],
 ) {
-    let masked = selection_mask.is_some() || validity.is_some();
+    let num_rows = active_rows.num_rows();
+    let masked = active_rows.is_masked();
     if ids.bit_width() == 8 {
         let target_u8 = target_id as u8;
         dispatch!(Level::new(), simd => {
@@ -45,7 +35,7 @@ fn filter_id_eq_whole_dictionary(
             for (group_idx, out_word) in output_bitmap.iter_mut().enumerate().take(ids.group_count()) {
                 let count = (num_rows - group_idx * MINI_BLOCK_ROWS).min(MINI_BLOCK_ROWS);
                 let active_bits = if masked {
-                    let active = active_word(selection_mask, validity, group_idx, num_rows);
+                    let active = active_rows.word(group_idx);
                     if active == 0 {
                         continue;
                     }
@@ -105,7 +95,7 @@ fn filter_id_eq_whole_dictionary(
     for (group_idx, out_word) in output_bitmap.iter_mut().enumerate().take(ids.group_count()) {
         let count = (num_rows - group_idx * MINI_BLOCK_ROWS).min(MINI_BLOCK_ROWS);
         let active_bits = if masked {
-            let active = active_word(selection_mask, validity, group_idx, num_rows);
+            let active = active_rows.word(group_idx);
             if active == 0 {
                 continue;
             }
@@ -225,36 +215,34 @@ fn match_sparse_id_range_general(
     bits & active_bits
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn filter_id_range_whole_dictionary(
     ids: &MiniBlockIds,
-    num_rows: usize,
     anchor_count: usize,
     lo: u32,
     hi: u32,
-    selection_mask: Option<&[u64]>,
-    validity: Option<&[u8]>,
+    active_rows: ActiveRows<'_>,
     output_bitmap: &mut [u64],
 ) {
+    let num_rows = active_rows.num_rows();
     if lo >= hi {
         return;
     }
     if lo == 0 && (hi as usize) == anchor_count {
-        fill_active_bits(output_bitmap, selection_mask, validity, num_rows);
+        active_rows.fill(output_bitmap);
         return;
     }
     if hi - lo == 1 {
-        filter_id_eq_whole_dictionary(ids, num_rows, lo, selection_mask, validity, output_bitmap);
+        filter_id_eq_whole_dictionary(ids, lo, active_rows, output_bitmap);
         return;
     }
-    let masked = selection_mask.is_some() || validity.is_some();
+    let masked = active_rows.is_masked();
     if ids.bit_width() == 8 {
         let lo_u8 = lo as u8;
         let hi_incl_u8 = (hi - 1) as u8;
         for (group_idx, out_word) in output_bitmap.iter_mut().enumerate().take(ids.group_count()) {
             let count = (num_rows - group_idx * MINI_BLOCK_ROWS).min(MINI_BLOCK_ROWS);
             let active_bits = if masked {
-                let active = active_word(selection_mask, validity, group_idx, num_rows);
+                let active = active_rows.word(group_idx);
                 if active == 0 {
                     continue;
                 }
@@ -295,7 +283,7 @@ pub(super) fn filter_id_range_whole_dictionary(
     for (group_idx, out_word) in output_bitmap.iter_mut().enumerate().take(ids.group_count()) {
         let count = (num_rows - group_idx * MINI_BLOCK_ROWS).min(MINI_BLOCK_ROWS);
         let active_bits = if masked {
-            let active = active_word(selection_mask, validity, group_idx, num_rows);
+            let active = active_rows.word(group_idx);
             if active == 0 {
                 continue;
             }
@@ -339,22 +327,21 @@ pub(super) fn filter_id_range_whole_dictionary(
 pub(super) fn broadcast_whole_dictionary_hits(
     anchors: &AnchorTable,
     ids: &MiniBlockIds,
-    num_rows: usize,
-    selection_mask: Option<&[u64]>,
-    validity: Option<&[u8]>,
+    active_rows: ActiveRows<'_>,
     output_bitmap: &mut [u64],
     mut predicate: impl FnMut(&[u8]) -> bool,
 ) {
+    let num_rows = active_rows.num_rows();
     let mut anchor_matches = vec![false; anchors.count()];
     for (anchor_idx, slot) in anchor_matches.iter_mut().enumerate() {
         *slot = predicate(anchors.slice(anchor_idx));
     }
-    let masked = selection_mask.is_some() || validity.is_some();
+    let masked = active_rows.is_masked();
     let mut group_ids = [0u32; MINI_BLOCK_ROWS];
     for (group_idx, out_word) in output_bitmap.iter_mut().enumerate().take(ids.group_count()) {
         let count = (num_rows - group_idx * MINI_BLOCK_ROWS).min(MINI_BLOCK_ROWS);
         let active_bits = if masked {
-            let active = active_word(selection_mask, validity, group_idx, num_rows);
+            let active = active_rows.word(group_idx);
             if active == 0 {
                 continue;
             }
@@ -476,10 +463,8 @@ mod tests {
                 filter_eq_whole_dictionary(
                     &anchors,
                     &ids,
-                    row_ids.len(),
                     &probe,
-                    None,
-                    None,
+                    ActiveRows::new(None, None, row_ids.len()),
                     &mut bitmap,
                 );
                 for (row_idx, &anchor_id) in row_ids.iter().enumerate() {

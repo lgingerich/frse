@@ -24,49 +24,21 @@ use crate::block::{
 };
 use crate::codecs::radix::RadixExceptions;
 use crate::util::bitmap::{
-    BITMAP_WORD_BITS, active_word, fill_active_bits, init_bitmap, is_row_active, set_bit,
-    validity_word, word_tail_mask,
+    ActiveRows, BITMAP_WORD_BITS, init_bitmap, set_bit, validity_word, word_tail_mask,
 };
-
-/// Iterate every active (`selection_mask == 1 && validity == 1`) row index with 64-row word skipping.
-#[inline(always)]
-pub(super) fn for_each_active_row(
-    selection_mask: Option<&[u64]>,
-    validity: Option<&[u8]>,
-    num_rows: usize,
-    mut callback: impl FnMut(usize),
-) {
-    if selection_mask.is_none() && validity.is_none() {
-        for row_idx in 0..num_rows {
-            callback(row_idx);
-        }
-        return;
-    }
-    let word_count = num_rows.div_ceil(BITMAP_WORD_BITS);
-    for word_idx in 0..word_count {
-        let mut active = active_word(selection_mask, validity, word_idx, num_rows);
-        let base_row = word_idx * BITMAP_WORD_BITS;
-        while active != 0 {
-            let bit = active.trailing_zeros() as usize;
-            active &= active - 1;
-            callback(base_row + bit);
-        }
-    }
-}
 
 /// Evaluate `predicate` over active PFOR sparse radix exception rows (`O(|exceptions|)`, zero cost
 /// when `None`).
 #[inline]
 pub(super) fn patch_filter_exceptions(
     exceptions: Option<&RadixExceptions>,
-    selection_mask: Option<&[u64]>,
-    validity: Option<&[u8]>,
+    active_rows: ActiveRows<'_>,
     output_bitmap: &mut [u64],
     mut predicate: impl FnMut(&[u8]) -> bool,
 ) {
     if let Some(exc_store) = exceptions {
         for (row_idx, raw) in exc_store.iter() {
-            if is_row_active(selection_mask, validity, row_idx) && predicate(raw) {
+            if active_rows.contains(row_idx) && predicate(raw) {
                 set_bit(output_bitmap, row_idx);
             }
         }
@@ -100,12 +72,8 @@ impl FrseBlock {
         if !init_bitmap(output_bitmap, self.num_rows) {
             return;
         }
-        fill_active_bits(
-            output_bitmap,
-            selection_mask,
-            self.validity.as_deref(),
-            self.num_rows,
-        );
+        ActiveRows::new(selection_mask, self.validity.as_deref(), self.num_rows)
+            .fill(output_bitmap);
     }
 
     // ============================================================================================
@@ -151,15 +119,13 @@ impl FrseBlock {
         if !init_bitmap(output_bitmap, self.num_rows) || self.valid_count() == 0 {
             return;
         }
-        let validity = self.validity.as_deref();
+        let active_rows = ActiveRows::new(selection_mask, self.validity.as_deref(), self.num_rows);
         match &self.data {
             BlockData::WholeDictionary { anchors, ids, .. } => {
                 broadcast_whole_dictionary_hits(
                     anchors,
                     ids,
-                    self.num_rows,
-                    selection_mask,
-                    validity,
+                    active_rows,
                     output_bitmap,
                     predicate,
                 );
@@ -170,7 +136,7 @@ impl FrseBlock {
                 residuals: ResidualData::Raw { offsets, payload },
             } => {
                 let offsets_ref = offsets.as_deref();
-                for_each_active_row(selection_mask, validity, self.num_rows, |row_idx| {
+                active_rows.for_each(|row_idx| {
                     let (payload_start, payload_end) =
                         raw_row_span(offsets_ref, row_out_offsets, row_idx);
                     if predicate(&payload[payload_start..payload_end]) {
@@ -182,7 +148,7 @@ impl FrseBlock {
                 row_out_offsets, ..
             } => {
                 let mut row_buf = Vec::new();
-                for_each_active_row(selection_mask, validity, self.num_rows, |row_idx| {
+                active_rows.for_each(|row_idx| {
                     let row_byte_len = row_len(row_out_offsets, row_idx);
                     if row_byte_len == 0 {
                         if predicate(b"") {

@@ -1,6 +1,5 @@
 //! ASCII case-insensitive bitmap filters (`eq`, `starts_with`, `ends_with`, `contains`).
 
-use super::for_each_active_row;
 use super::whole_dictionary::broadcast_whole_dictionary_hits;
 use crate::block::{BlockData, FrseBlock, ResidualData, raw_row_span, row_len};
 use crate::codecs::symbol::{
@@ -8,7 +7,7 @@ use crate::codecs::symbol::{
     symbol_early_exit_ends_with_ignore_ascii_case, symbol_early_exit_eq_ignore_ascii_case,
     symbol_early_exit_starts_with_ignore_ascii_case,
 };
-use crate::util::bitmap::{fill_active_bits, init_bitmap, set_bit};
+use crate::util::bitmap::{ActiveRows, init_bitmap, set_bit};
 use crate::util::bytes::{
     ascii_contains_ignore_case, ascii_ends_with_ignore_case, ascii_eq_ignore_case,
     ascii_starts_with_ignore_case,
@@ -27,14 +26,12 @@ impl FrseBlock {
         if !init_bitmap(output_bitmap, self.num_rows) || self.valid_count() == 0 {
             return;
         }
-        let validity = self.validity.as_deref();
+        let active_rows = ActiveRows::new(selection_mask, self.validity.as_deref(), self.num_rows);
         if let BlockData::WholeDictionary { anchors, ids, .. } = &self.data {
             broadcast_whole_dictionary_hits(
                 anchors,
                 ids,
-                self.num_rows,
-                selection_mask,
-                validity,
+                active_rows,
                 output_bitmap,
                 |anchor_slice| ascii_eq_ignore_case(anchor_slice, needle),
             );
@@ -57,7 +54,7 @@ impl FrseBlock {
             } = residuals
         {
             if needle_len == 0 {
-                for_each_active_row(selection_mask, validity, self.num_rows, |row_idx| {
+                active_rows.for_each(|row_idx| {
                     if row_len(row_out_offsets, row_idx) == 0 {
                         set_bit(output_bitmap, row_idx);
                     }
@@ -70,9 +67,7 @@ impl FrseBlock {
                 &verdicts,
                 offsets,
                 payload,
-                self.num_rows,
-                selection_mask,
-                validity,
+                active_rows,
                 false,
                 output_bitmap,
                 |row_idx| (row_len(row_out_offsets, row_idx) != needle_len).then_some(false),
@@ -92,7 +87,7 @@ impl FrseBlock {
             && let ResidualData::Raw { offsets, payload } = residuals
         {
             let offsets_ref = offsets.as_deref();
-            for_each_active_row(selection_mask, validity, self.num_rows, |row_idx| {
+            active_rows.for_each(|row_idx| {
                 if row_len(row_out_offsets, row_idx) == needle_len {
                     let (payload_start, payload_end) =
                         raw_row_span(offsets_ref, row_out_offsets, row_idx);
@@ -104,7 +99,7 @@ impl FrseBlock {
             return;
         }
         let mut row_buf = Vec::new();
-        for_each_active_row(selection_mask, validity, self.num_rows, |row_idx| {
+        active_rows.for_each(|row_idx| {
             if row_len(row_out_offsets, row_idx) != needle_len {
                 return;
             }
@@ -131,18 +126,16 @@ impl FrseBlock {
         if !init_bitmap(output_bitmap, self.num_rows) || self.valid_count() == 0 {
             return;
         }
-        let validity = self.validity.as_deref();
+        let active_rows = ActiveRows::new(selection_mask, self.validity.as_deref(), self.num_rows);
         if prefix_needle.is_empty() {
-            fill_active_bits(output_bitmap, selection_mask, validity, self.num_rows);
+            active_rows.fill(output_bitmap);
             return;
         }
         if let BlockData::WholeDictionary { anchors, ids, .. } = &self.data {
             broadcast_whole_dictionary_hits(
                 anchors,
                 ids,
-                self.num_rows,
-                selection_mask,
-                validity,
+                active_rows,
                 output_bitmap,
                 |anchor_slice| ascii_starts_with_ignore_case(anchor_slice, prefix_needle),
             );
@@ -170,9 +163,7 @@ impl FrseBlock {
                 &verdicts,
                 offsets,
                 payload,
-                self.num_rows,
-                selection_mask,
-                validity,
+                active_rows,
                 false,
                 output_bitmap,
                 |row_idx| (row_len(row_out_offsets, row_idx) < prefix_len).then_some(false),
@@ -206,18 +197,16 @@ impl FrseBlock {
         if !init_bitmap(output_bitmap, self.num_rows) || self.valid_count() == 0 {
             return;
         }
-        let validity = self.validity.as_deref();
+        let active_rows = ActiveRows::new(selection_mask, self.validity.as_deref(), self.num_rows);
         if suffix_needle.is_empty() {
-            fill_active_bits(output_bitmap, selection_mask, validity, self.num_rows);
+            active_rows.fill(output_bitmap);
             return;
         }
         if let BlockData::WholeDictionary { anchors, ids, .. } = &self.data {
             broadcast_whole_dictionary_hits(
                 anchors,
                 ids,
-                self.num_rows,
-                selection_mask,
-                validity,
+                active_rows,
                 output_bitmap,
                 |anchor_slice| ascii_ends_with_ignore_case(anchor_slice, suffix_needle),
             );
@@ -245,9 +234,7 @@ impl FrseBlock {
                 &verdicts,
                 offsets,
                 payload,
-                self.num_rows,
-                selection_mask,
-                validity,
+                active_rows,
                 true,
                 output_bitmap,
                 |row_idx| (row_len(row_out_offsets, row_idx) < suffix_len).then_some(false),
@@ -281,18 +268,16 @@ impl FrseBlock {
         if !init_bitmap(output_bitmap, self.num_rows) || self.valid_count() == 0 {
             return;
         }
-        let validity = self.validity.as_deref();
+        let active_rows = ActiveRows::new(selection_mask, self.validity.as_deref(), self.num_rows);
         if needle.is_empty() {
-            fill_active_bits(output_bitmap, selection_mask, validity, self.num_rows);
+            active_rows.fill(output_bitmap);
             return;
         }
         if let BlockData::WholeDictionary { anchors, ids, .. } = &self.data {
             broadcast_whole_dictionary_hits(
                 anchors,
                 ids,
-                self.num_rows,
-                selection_mask,
-                validity,
+                active_rows,
                 output_bitmap,
                 |anchor_slice| ascii_contains_ignore_case(anchor_slice, needle),
             );
@@ -316,10 +301,8 @@ impl FrseBlock {
                 row_out_offsets,
                 offsets,
                 payload,
-                self.num_rows,
                 needle,
-                selection_mask,
-                validity,
+                active_rows,
                 output_bitmap,
             );
             return;

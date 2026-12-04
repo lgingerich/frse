@@ -80,7 +80,7 @@ Inside `src/`, all internal modules are crate-private (`lib.rs` re-exports the c
   - `util/mod.rs`: Module facade.
   - `util/bytes.rs`: Byte primitives (`lcp_len`, `coprime_stride`, `fnv1a_64`, `fnv64_parts`, deterministic `siphash24_128`, `mask_popcount`, linear-time Crochemore-Perrin Two-Way `find_substring_pos`, ASCII case-insensitive helpers, `next_prefix_upper_bound`).
   - `util/crc32c.rs`: Pure safe Rust slicing-by-8 Castagnoli CRC32C (`0x82F63B78`).
-  - `util/bitmap.rs`: 64-bit output bitmap & Arrow LSB-first validity / `selection_mask` active-word helpers (`init_bitmap`, `active_word`, `is_valid_bit`, `normalize_validity`, `validate_borrowed_validity`, `invert_within_active`, etc.).
+  - `util/bitmap.rs`: 64-bit output bitmap & Arrow LSB-first validity / `selection_mask` active-row helpers (`init_bitmap`, `ActiveRows` (`selection_mask` ∧ validity view: `word`, `contains`, `for_each`, `fill`, `invert_within`), `is_valid_bit`, `normalize_validity`, `validate_borrowed_validity`, etc.).
   - `util/wire.rs`: `WireSink` (`Vec<u8>` + `CountingSink`), checked `WireReader` cursor, and compact `u16`/`u32` (including 64-element sparse mini-blocks) serialization + zero-copy borrowed random-access helpers (`borrow_compact_u16/u32_slice`, `read_compact_u32_at`).
   - `util/input.rs`: Sealed `ColumnOffset` (`i32`/`u32`/`i64`), zero-copy `RowSource<'a>` trait, `SliceRows`, and `FlatRows` (flat-buffer offset-array encode inputs avoiding a 16 B/row `Vec<&[u8]>` staging allocation).
 - **Tier 1 — `codecs/`** (self-contained compression building blocks; depend only on `util/` and `config.rs`):
