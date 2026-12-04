@@ -1,6 +1,6 @@
 //! Repository rules that the compiler and clippy cannot see, checked over source text.
 //!
-//! Each test replaces a sentence that used to live in `AGENTS.md` or `docs/ARCHITECTURE.md`.
+//! Each test replaces a rule that used to be prose in `AGENTS.md` or the architecture doc.
 //! The scans are line-based and skip `//` comment lines; they are a fence, not a parser.
 
 use std::fs;
