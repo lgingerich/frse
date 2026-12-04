@@ -11,7 +11,9 @@ use crate::block::{
     ResidualData, SkeletonResidual, raw_row_span, row_len, skeleton_row_span,
 };
 use crate::codecs::radix::{NibbleSimdRegisters, PackedAlphabet, SkeletonSimdRegisters};
-use crate::codecs::symbol::{Verdict, scan_symbol_verdicts, symbol_early_exit_compare};
+use crate::codecs::symbol::{
+    SymbolStream, Verdict, scan_symbol_verdicts, symbol_early_exit_compare,
+};
 use crate::util::bitmap::{ActiveRows, clear_bit, init_bitmap, set_bit};
 use crate::util::bytes::lcp_len;
 
@@ -424,10 +426,8 @@ impl FrseBlock {
                     CompareOp::Eq | CompareOp::Ne => unreachable!(),
                 };
                 scan_symbol_verdicts(
-                    dict,
+                    SymbolStream::new(dict, offsets, payload),
                     &verdicts,
-                    offsets,
-                    payload,
                     active_rows,
                     false,
                     output_bitmap,

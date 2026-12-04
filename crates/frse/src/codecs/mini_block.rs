@@ -984,7 +984,6 @@ impl MiniBlockIds {
             num_rows,
             width,
             max_id,
-            full_power_of_two,
         )?;
 
         let packed_len = raw_packed.len();
@@ -1035,7 +1034,6 @@ impl MiniBlockIds {
             ..
         } = parse_and_precheck_wire(reader, num_rows, max_id)?;
         let width = usize::from(bit_width);
-        let mask = bit_mask(bit_width);
         let sparse_entry_bytes = id_bytes + 8;
 
         let mut total_bytes = 0u32;
@@ -1091,8 +1089,7 @@ impl MiniBlockIds {
                     total_bytes = sum_packed_slice_lengths(
                         group_slice,
                         exc_count,
-                        width,
-                        mask,
+                        bit_width,
                         max_id,
                         Some(base_id as usize),
                         total_bytes,
@@ -1106,8 +1103,7 @@ impl MiniBlockIds {
                     total_bytes = sum_packed_slice_lengths(
                         group_slice,
                         count,
-                        width,
-                        mask,
+                        bit_width,
                         max_id,
                         None,
                         total_bytes,
@@ -1165,17 +1161,17 @@ impl MiniBlockIds {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn sum_packed_slice_lengths(
     group_slice: &[u8],
     count: usize,
-    width: usize,
-    mask: u64,
+    bit_width: u8,
     max_id: usize,
     forbidden_base_id: Option<usize>,
     mut total_bytes: u32,
     anchor_len: &impl Fn(usize) -> Result<u32, CodecError>,
 ) -> Result<u32, CodecError> {
+    let width = usize::from(bit_width);
+    let mask = bit_mask(bit_width);
     if width == 8 {
         for &byte in group_slice {
             let id = usize::from(byte);
@@ -1251,7 +1247,6 @@ fn sum_packed_slice_lengths(
 
 /// Reject non-zero trailing padding bits on partial packed/sparse groups and out-of-bounds 8-bit
 /// IDs before allocating the padded payload buffer.
-#[allow(clippy::too_many_arguments)]
 fn validate_raw_packed_groups(
     raw_packed: &[u8],
     group_const: &[u32],
@@ -1260,10 +1255,9 @@ fn validate_raw_packed_groups(
     num_rows: usize,
     width: usize,
     max_id: usize,
-    full_power_of_two: bool,
 ) -> Result<(), CodecError> {
     if width == 8 {
-        if !full_power_of_two && raw_packed.iter().any(|&byte| usize::from(byte) >= max_id) {
+        if max_id < 256 && raw_packed.iter().any(|&byte| usize::from(byte) >= max_id) {
             return Err(CodecError::CorruptBlock {
                 detail: "mini-block packed ID out of anchor bounds",
             });

@@ -13,7 +13,7 @@ use crate::codecs::radix::{
     Alphabet64, NibbleNeedleSimd, NibbleSimdRegisters, Radix64SimdRegisters, SkeletonSimdRegisters,
     decode_radix64_simd, nibble16_compressed_contains_simd,
 };
-use crate::codecs::symbol::{SymbolWidth, filter_contains_direct_symbol};
+use crate::codecs::symbol::{SymbolStream, SymbolWidth, filter_contains_direct_symbol};
 use crate::config::DECODE_BUFFER_PADDING;
 use crate::util::bitmap::{ActiveRows, init_bitmap, set_bit};
 use crate::util::bytes::{find_substring_pos, slice_contains};
@@ -209,11 +209,9 @@ fn filter_contains_direct(
         } => {
             let nfa = dict.build_nfa_filter(needle);
             filter_contains_direct_symbol(
-                dict,
+                SymbolStream::new(dict, offsets, payload),
                 &nfa,
                 row_out_offsets,
-                offsets,
-                payload,
                 needle,
                 active_rows,
                 output_bitmap,

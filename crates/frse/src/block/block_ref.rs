@@ -26,12 +26,10 @@ use std::sync::OnceLock;
 
 use fearless_simd::{Level, dispatch};
 
-use super::wire::{HeaderFlags, ReadOptions, parse_header_and_verify_checksum};
-use super::{
-    AnchorMode, EXT_ANCHOR_FRONT_CODED, EXT_HAS_CHECKSUM, EXT_HAS_NULLS, EXT_KNOWN_MASK, FrseBlock,
-    ResidualMode, WIRE_CHECKSUM_BYTES, WIRE_HEADER_BYTES, WIRE_MAGIC, WIRE_MIN_CHECKSUMMED_BYTES,
-    WIRE_VERSION,
+use super::wire::{
+    HeaderFlags, ParsedHeader, ReadOptions, parse_header, parse_header_and_verify_checksum,
 };
+use super::{AnchorMode, FrseBlock, ResidualMode, WIRE_HEADER_BYTES};
 use crate::codecs::mini_block::MiniBlockIds;
 use crate::codecs::radix::{
     Alphabet16, Alphabet64, NibbleSimdRegisters, SkeletonSimdRegisters, SkeletonTemplate,
@@ -140,81 +138,37 @@ impl<'a> FrseBlockRef<'a> {
         if !header.has_checksum {
             return Err(CodecError::MissingChecksum);
         }
-        Self::parse_borrowed_from_header(
-            bytes,
-            header.body,
-            header.flags,
-            header.num_rows,
-            header.has_nulls,
-            header.has_checksum,
-            header.anchor_front_coded,
-            options,
-        )
+        Self::parse_borrowed_from_header(bytes, header, options)
     }
 
     /// Trusted zero-copy load (`O(1) + O(|dict|)`, zero payload scan, zero CRC32C scan, zero
     /// symbol-dictionary allocation).
     ///
     /// Intended for storage pages already integrity-verified by the caller's page cache or
-    /// filesystem (e.g. Parquet/Vortex page checksums). Enforces [`DecodeLimits::max_rows`]\
+    /// filesystem (e.g. Parquet/Vortex page checksums). Enforces [`DecodeLimits::max_rows`]
     /// immediately and retains [`DecodeLimits`] for any subsequent materialization, while
     /// skipping full per-row canonical validation until/unless [`Self::as_block`] runs.
     pub fn from_bytes_trusted(
         bytes: &'a [u8],
         options: &ReadOptions<'_>,
     ) -> Result<Self, CodecError> {
-        if bytes.len() < WIRE_HEADER_BYTES || bytes[0..4] != WIRE_MAGIC || bytes[4] != WIRE_VERSION
-        {
-            return Err(CodecError::InvalidHeader);
-        }
-        let flags = HeaderFlags::decode(bytes[5])?;
-        let ext_flags = bytes[6];
-        if (ext_flags & !EXT_KNOWN_MASK) != 0 {
-            return Err(CodecError::InvalidHeader);
-        }
-        let num_rows = u32::from_le_bytes([bytes[7], bytes[8], bytes[9], bytes[10]]) as usize;
-        let has_nulls = (ext_flags & EXT_HAS_NULLS) != 0;
-        let has_checksum = (ext_flags & EXT_HAS_CHECKSUM) != 0;
-        let anchor_front_coded = (ext_flags & EXT_ANCHOR_FRONT_CODED) != 0;
-        if anchor_front_coded && flags.anchor_mode != AnchorMode::WholeDictionary {
-            return Err(CodecError::CorruptBlock {
-                detail: "EXT_ANCHOR_FRONT_CODED flag is only valid for WholeDictionary blocks",
-            });
-        }
-        let body = if has_checksum {
-            if bytes.len() < WIRE_MIN_CHECKSUMMED_BYTES {
-                return Err(CodecError::Truncated {
-                    expected: WIRE_MIN_CHECKSUMMED_BYTES,
-                    actual: bytes.len(),
-                });
-            }
-            &bytes[..bytes.len() - WIRE_CHECKSUM_BYTES]
-        } else {
-            bytes
-        };
-        Self::parse_borrowed_from_header(
-            bytes,
-            body,
+        let header = parse_header(bytes)?;
+        Self::parse_borrowed_from_header(bytes, header, options)
+    }
+
+    fn parse_borrowed_from_header(
+        buf: &'a [u8],
+        header: ParsedHeader<'a>,
+        options: &ReadOptions<'_>,
+    ) -> Result<Self, CodecError> {
+        let ParsedHeader {
             flags,
             num_rows,
             has_nulls,
             has_checksum,
             anchor_front_coded,
-            options,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn parse_borrowed_from_header(
-        buf: &'a [u8],
-        body: &'a [u8],
-        flags: HeaderFlags,
-        num_rows: usize,
-        has_nulls: bool,
-        has_checksum: bool,
-        anchor_front_coded: bool,
-        options: &ReadOptions<'_>,
-    ) -> Result<Self, CodecError> {
+            body,
+        } = header;
         if num_rows > options.limits.max_rows {
             return Err(CodecError::LimitExceeded {
                 detail: "num_rows exceeds DecodeLimits::max_rows",

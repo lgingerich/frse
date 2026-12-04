@@ -14,6 +14,17 @@ use crate::errors::RowError;
 use crate::util::bitmap::{is_valid_bit, validity_word};
 use crate::util::bytes::{fnv1a_64, slice_contains};
 
+/// Target byte pattern for matching the suffix of a framed residual slice.
+enum ResidualSuffixTarget<'a> {
+    /// The entire residual must equal these bytes (when the full needle spans into the prefix).
+    Exact(&'a [u8]),
+    /// The residual must end with `suffix` starting at byte offset `start_offset`.
+    Tail {
+        suffix: &'a [u8],
+        start_offset: usize,
+    },
+}
+
 impl FrseBlock {
     /// Exact uncompressed byte length of `row_id` in strict `O(1)` time (`0` for `NULL` rows).
     ///
@@ -491,9 +502,10 @@ impl FrseBlock {
                         residuals,
                         row_out_offsets,
                         row_id,
-                        residual_len,
-                        suffix_needle,
-                        false,
+                        ResidualSuffixTarget::Tail {
+                            suffix: suffix_needle,
+                            start_offset: residual_len - suffix_needle.len(),
+                        },
                         suffix_needle,
                         scratch_buf,
                     )
@@ -510,9 +522,7 @@ impl FrseBlock {
                         residuals,
                         row_out_offsets,
                         row_id,
-                        residual_len,
-                        remaining_suffix,
-                        true,
+                        ResidualSuffixTarget::Exact(remaining_suffix),
                         suffix_needle,
                         scratch_buf,
                     )
@@ -521,22 +531,21 @@ impl FrseBlock {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn residual_matches_suffix(
         &self,
         residuals: &ResidualData,
         row_out_offsets: &[u32],
         row_id: usize,
-        residual_len: usize,
-        target: &[u8],
-        exact: bool,
+        target: ResidualSuffixTarget<'_>,
         full_suffix: &[u8],
         scratch_buf: &mut Vec<u8>,
     ) -> bool {
-        let start_offset = if exact {
-            0
-        } else {
-            residual_len - target.len()
+        let (target_bytes, exact, start_offset) = match target {
+            ResidualSuffixTarget::Exact(bytes) => (bytes, true, 0),
+            ResidualSuffixTarget::Tail {
+                suffix,
+                start_offset,
+            } => (suffix, false, start_offset),
         };
         match residuals {
             ResidualData::Empty => false,
@@ -544,9 +553,9 @@ impl FrseBlock {
                 let (payload_start, payload_end) =
                     raw_row_span(offsets.as_deref(), row_out_offsets, row_id);
                 if exact {
-                    &payload[payload_start..payload_end] == target
+                    &payload[payload_start..payload_end] == target_bytes
                 } else {
-                    payload[payload_start..payload_end].ends_with(target)
+                    payload[payload_start..payload_end].ends_with(target_bytes)
                 }
             }
             ResidualData::Symbol {
@@ -557,13 +566,14 @@ impl FrseBlock {
                 let (token_start, token_end) =
                     (offsets[row_id] as usize, offsets[row_id + 1] as usize);
                 if exact {
-                    symbol_early_exit_eq(dict, payload, token_start, token_end, target)
+                    symbol_early_exit_eq(dict, payload, token_start, token_end, target_bytes)
                 } else {
-                    symbol_early_exit_ends_with(dict, payload, token_start, token_end, target)
+                    symbol_early_exit_ends_with(dict, payload, token_start, token_end, target_bytes)
                 }
             }
             ResidualData::Radix(radix) => {
-                if let Some(matched) = radix.row_matches_suffix(row_id, start_offset, target, exact)
+                if let Some(matched) =
+                    radix.row_matches_suffix(row_id, start_offset, target_bytes, exact)
                 {
                     matched
                 } else {

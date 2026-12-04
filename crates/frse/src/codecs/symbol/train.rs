@@ -311,7 +311,6 @@ impl SymbolTable {
         let total_raw = target_raw_bytes.max(scanned_raw);
         let distinct_bytes: usize = present.iter().map(|word| word.count_ones() as usize).sum();
         let rounds = usize::from(config.train_rounds);
-        let max_phrase_len = usize::from(MAX_PHRASE_LEN);
         let max_symbols = config.max_symbols;
         let block_cap = (total_raw / 40).clamp(256, MAX_SYMS);
         let allow_u12 = max_symbols > 256 && block_cap > 256 && total_raw >= U12_MIN_RAW_BYTES;
@@ -336,6 +335,14 @@ impl SymbolTable {
             (train_samples.as_slice(), train_scale, false)
         };
         let u8_pool_cap = (distinct_bytes + 512).min(768);
+        let train_ctx = TrainContext {
+            train_samples,
+            present,
+            distinct_bytes,
+            rounds,
+            total_raw,
+            train_scale,
+        };
 
         struct TrainShort2Guard<'a>(&'a mut SymbolTrainScratch);
         impl Drop for TrainShort2Guard<'_> {
@@ -355,16 +362,10 @@ impl SymbolTable {
             // and so `U12` competes apples-to-apples against a real `U8` dictionary on `eval_samples`.
             let Some(u8_est_total) = train_u8_stage(
                 sym_scratch,
-                train_samples,
+                &train_ctx,
                 eval_samples,
-                present,
-                distinct_bytes,
-                rounds,
-                max_phrase_len,
-                u8_pool_cap,
-                total_raw,
-                train_scale,
                 eval_scale,
+                u8_pool_cap,
                 allow_u12,
             ) else {
                 return build_final_table_slice(
@@ -380,17 +381,7 @@ impl SymbolTable {
             // it beats the native `U8` candidate by `> 3%` out-of-sample (amortizing `U12`'s
             // slower 12-bit decode path and larger dictionary).
             let wide_cap = max_symbols.min(block_cap);
-            let wide_single = run_generation_rounds(
-                sym_scratch,
-                train_samples,
-                present,
-                distinct_bytes,
-                rounds,
-                max_phrase_len,
-                wide_cap,
-                total_raw,
-                train_scale,
-            );
+            let wide_single = run_generation_rounds(sym_scratch, &train_ctx, wide_cap);
             let (active_wide_syms, u12_est_total) = measure_wide_candidate(
                 sym_scratch,
                 train_samples,
@@ -425,27 +416,31 @@ impl SymbolTable {
     }
 }
 
-/// Train the clean `U8`-native candidate into `sym_scratch.u8_*`.
-/// Returns `Some(u8_est_total)` when Stage 2 (`U12`) should compete against it, or `None` when
-/// `sym_scratch.u8_*` should be emitted immediately.
-#[allow(clippy::too_many_arguments)]
-fn train_u8_stage(
-    sym_scratch: &mut SymbolTrainScratch,
-    train_samples: &[&[u8]],
-    eval_samples: &[&[u8]],
+/// Immutable sample statistics and schedule shared across Stage 1 (`U8`) and Stage 2 (`U12`)
+/// dictionary training.
+struct TrainContext<'a> {
+    train_samples: &'a [&'a [u8]],
     present: [u64; 4],
     distinct_bytes: usize,
     rounds: usize,
-    max_phrase_len: usize,
-    u8_pool_cap: usize,
     total_raw: usize,
     train_scale: f64,
+}
+
+/// Train the clean `U8`-native candidate into `sym_scratch.u8_*`.
+/// Returns `Some(u8_est_total)` when Stage 2 (`U12`) should compete against it, or `None` when
+/// `sym_scratch.u8_*` should be emitted immediately.
+fn train_u8_stage(
+    sym_scratch: &mut SymbolTrainScratch,
+    ctx: &TrainContext<'_>,
+    eval_samples: &[&[u8]],
     eval_scale: f64,
+    u8_pool_cap: usize,
     allow_u12: bool,
 ) -> Option<usize> {
-    if distinct_bytes == 256 {
+    if ctx.distinct_bytes == 256 {
         // All 256 byte values are present: `U8` has zero slots for multi-byte phrases.
-        let (_, _, _) = init_single_byte_generation(sym_scratch, present);
+        let (_, _, _) = init_single_byte_generation(sym_scratch, ctx.present);
         sym_scratch.u8_bytes.clear();
         sym_scratch.u8_slices.clear();
         sym_scratch.u8_usage.clear();
@@ -456,29 +451,19 @@ fn train_u8_stage(
             .u8_slices
             .extend_from_slice(&sym_scratch.symbol_slices);
         sym_scratch.u8_usage.resize(256, 1);
-        if !allow_u12 || total_raw < U12_MIN_PAYLOAD_BYTES {
+        if !allow_u12 || ctx.total_raw < U12_MIN_PAYLOAD_BYTES {
             return None;
         }
-        return Some(4 + 256 + 256 + total_raw);
+        return Some(4 + 256 + 256 + ctx.total_raw);
     }
 
-    let u8_single = run_generation_rounds(
-        sym_scratch,
-        train_samples,
-        present,
-        distinct_bytes,
-        rounds,
-        max_phrase_len,
-        u8_pool_cap,
-        total_raw,
-        train_scale,
-    );
-    count_train_usage(sym_scratch, train_samples, &u8_single);
+    let u8_single = run_generation_rounds(sym_scratch, ctx, u8_pool_cap);
+    count_train_usage(sym_scratch, ctx.train_samples, &u8_single);
     let u8_selected = select_top_u8_symbols(
         &sym_scratch.symbol_slices,
         &sym_scratch.usage,
-        distinct_bytes,
-        train_scale,
+        ctx.distinct_bytes,
+        ctx.train_scale,
     );
     if !allow_u12 || u8_selected.len() < 256 {
         sym_scratch.u8_bytes.clear();
@@ -503,41 +488,35 @@ fn train_u8_stage(
     Some(total_est)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run_generation_rounds(
     sym_scratch: &mut SymbolTrainScratch,
-    train_samples: &[&[u8]],
-    present: [u64; 4],
-    distinct_bytes: usize,
-    rounds: usize,
-    max_phrase_len: usize,
+    ctx: &TrainContext<'_>,
     max_dict_entries: usize,
-    total_raw: usize,
-    train_scale: f64,
 ) -> [u16; 256] {
+    let max_phrase_len = usize::from(MAX_PHRASE_LEN);
     let (mut single_code, present_bytes, present_count) =
-        init_single_byte_generation(sym_scratch, present);
-    for round in 0..rounds {
+        init_single_byte_generation(sym_scratch, ctx.present);
+    for round in 0..ctx.rounds {
         let round_cap = if round == 0 {
-            max_dict_entries.min(distinct_bytes + 1280)
-        } else if round == 1 && rounds >= 3 {
-            max_dict_entries.min(distinct_bytes + 2560)
+            max_dict_entries.min(ctx.distinct_bytes + 1280)
+        } else if round == 1 && ctx.rounds >= 3 {
+            max_dict_entries.min(ctx.distinct_bytes + 2560)
         } else {
             max_dict_entries
         };
-        let is_final_round = round + 1 == rounds;
+        let is_final_round = round + 1 == ctx.rounds;
 
         let new_merges = run_generation_round(
             sym_scratch,
-            train_samples,
+            ctx.train_samples,
             &mut single_code,
             &present_bytes[..present_count],
             TrainingRoundParams {
                 max_phrase_len,
                 round_cap,
                 is_final_round,
-                total_raw,
-                scale: train_scale,
+                total_raw: ctx.total_raw,
+                scale: ctx.train_scale,
             },
         );
         if new_merges == 0 {
@@ -637,77 +616,79 @@ impl<'a> TrainingSplit<'a> {
     }
 }
 
-/// Record one row's initial bounded (`<= MAX_TRAINING_SAMPLE_CHUNK_BYTES`) tile into `split`,
-/// remembering long rows for optional round-robin tiling.
-#[inline]
-fn take_initial_row_tile<'a>(
-    row: &'a [u8],
-    taken: &mut usize,
+/// Accumulator building the disjoint train/validation tile split while tracking long rows for
+/// round-robin top-up.
+struct SampleCollector<'a> {
+    split: TrainingSplit<'a>,
+    long_rows: Vec<(&'a [u8], usize)>,
+    taken: usize,
     want_val: bool,
-    split: &mut TrainingSplit<'a>,
-    long_rows: &mut Vec<(&'a [u8], usize)>,
-) {
-    let cur_taken = *taken;
-    *taken += 1;
-    let to_val = want_val && (cur_taken % 4 == 3);
-    if row.len() <= MAX_TRAINING_SAMPLE_CHUNK_BYTES {
-        split.push_slice(row, to_val);
-        return;
-    }
-    let num_tiles = row.len() / MAX_TRAINING_SAMPLE_CHUNK_BYTES;
-    let init_tile = if num_tiles <= 1 {
-        0
-    } else {
-        cur_taken.wrapping_mul(7) % num_tiles
-    };
-    long_rows.push((row, init_tile));
-    let start = init_tile * MAX_TRAINING_SAMPLE_CHUNK_BYTES;
-    split.push_slice(&row[start..start + MAX_TRAINING_SAMPLE_CHUNK_BYTES], to_val);
 }
 
-fn top_up_long_row_tiles<'a>(
-    long_rows: &[(&'a [u8], usize)],
-    combined_budget: usize,
-    want_val: bool,
-    taken: &mut usize,
-    split: &mut TrainingSplit<'a>,
-) {
-    let mut offset_step = 1usize;
-    while split.total_bytes() < combined_budget {
-        let mut added_any = false;
-        for &(row, init_tile) in long_rows {
-            let num_tiles = row.len() / MAX_TRAINING_SAMPLE_CHUNK_BYTES;
-            if offset_step >= num_tiles {
-                continue;
+impl<'a> SampleCollector<'a> {
+    #[inline]
+    fn total_bytes(&self) -> usize {
+        self.split.total_bytes()
+    }
+
+    /// Record one row's initial bounded (`<= MAX_TRAINING_SAMPLE_CHUNK_BYTES`) tile into `split`,
+    /// remembering long rows for optional round-robin tiling.
+    #[inline]
+    fn take_initial_row_tile(&mut self, row: &'a [u8]) {
+        let cur_taken = self.taken;
+        self.taken += 1;
+        let to_val = self.want_val && (cur_taken % 4 == 3);
+        if row.len() <= MAX_TRAINING_SAMPLE_CHUNK_BYTES {
+            self.split.push_slice(row, to_val);
+            return;
+        }
+        let num_tiles = row.len() / MAX_TRAINING_SAMPLE_CHUNK_BYTES;
+        let init_tile = if num_tiles <= 1 {
+            0
+        } else {
+            cur_taken.wrapping_mul(7) % num_tiles
+        };
+        self.long_rows.push((row, init_tile));
+        let start = init_tile * MAX_TRAINING_SAMPLE_CHUNK_BYTES;
+        self.split
+            .push_slice(&row[start..start + MAX_TRAINING_SAMPLE_CHUNK_BYTES], to_val);
+    }
+
+    fn top_up_long_row_tiles(&mut self, combined_budget: usize) {
+        let mut offset_step = 1usize;
+        while self.split.total_bytes() < combined_budget {
+            let mut added_any = false;
+            for &(row, init_tile) in &self.long_rows {
+                let num_tiles = row.len() / MAX_TRAINING_SAMPLE_CHUNK_BYTES;
+                if offset_step >= num_tiles {
+                    continue;
+                }
+                let tile_idx = (init_tile + offset_step) % num_tiles;
+                let start = tile_idx * MAX_TRAINING_SAMPLE_CHUNK_BYTES;
+                let to_val = self.want_val && (self.taken % 4 == 3);
+                self.taken += 1;
+                self.split
+                    .push_slice(&row[start..start + MAX_TRAINING_SAMPLE_CHUNK_BYTES], to_val);
+                added_any = true;
+                if self.split.total_bytes() >= combined_budget {
+                    break;
+                }
             }
-            let tile_idx = (init_tile + offset_step) % num_tiles;
-            let start = tile_idx * MAX_TRAINING_SAMPLE_CHUNK_BYTES;
-            let to_val = want_val && (*taken % 4 == 3);
-            *taken += 1;
-            split.push_slice(&row[start..start + MAX_TRAINING_SAMPLE_CHUNK_BYTES], to_val);
-            added_any = true;
-            if split.total_bytes() >= combined_budget {
+            if !added_any {
                 break;
             }
+            offset_step += 1;
         }
-        if !added_any {
-            break;
-        }
-        offset_step += 1;
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn sample_rows_strided<'a, R: RowSource<'a>>(
     rows: &R,
     stride: usize,
     dense_rows: bool,
     combined_budget: usize,
     hard_cap: usize,
-    want_val: bool,
-    taken: &mut usize,
-    split: &mut TrainingSplit<'a>,
-    long_rows: &mut Vec<(&'a [u8], usize)>,
+    collector: &mut SampleCollector<'a>,
 ) {
     // When `coprime_stride` rounds up (e.g. raw stride 2..5 -> 7), a single pass at offset 0
     // under-samples `combined_budget`. Stepping through disjoint phases `p * (stride / 2) % stride`
@@ -722,8 +703,8 @@ fn sample_rows_strided<'a, R: RowSource<'a>>(
             while row_idx < rows.len() {
                 let row = rows.row(row_idx);
                 if !row.is_empty() {
-                    take_initial_row_tile(row, taken, want_val, split, long_rows);
-                    if split.total_bytes() >= pass_cap {
+                    collector.take_initial_row_tile(row);
+                    if collector.total_bytes() >= pass_cap {
                         return;
                     }
                 }
@@ -740,15 +721,15 @@ fn sample_rows_strided<'a, R: RowSource<'a>>(
                     continue;
                 }
                 if valid_seen % stride == phase {
-                    take_initial_row_tile(row, taken, want_val, split, long_rows);
-                    if split.total_bytes() >= pass_cap {
+                    collector.take_initial_row_tile(row);
+                    if collector.total_bytes() >= pass_cap {
                         return;
                     }
                 }
                 valid_seen += 1;
             }
         }
-        if split.total_bytes() >= combined_budget {
+        if collector.total_bytes() >= combined_budget {
             break;
         }
     }
@@ -797,7 +778,7 @@ fn collect_training_and_val_samples<'a, R: RowSource<'a>>(
         coprime_stride((valid_nonempty / target_items).max(1))
     };
 
-    let mut split = TrainingSplit {
+    let split = TrainingSplit {
         train: Vec::with_capacity(target_items.min(MAX_SYMS) + 16),
         train_bytes: 0,
         val: Vec::with_capacity(if want_val {
@@ -809,27 +790,28 @@ fn collect_training_and_val_samples<'a, R: RowSource<'a>>(
     };
 
     let dense_rows = !rows.has_nulls() && valid_nonempty * 2 >= rows.len() + extra.len();
-    let mut taken = 0usize;
-    let mut long_rows: Vec<(&'a [u8], usize)> = Vec::new();
+    let mut collector = SampleCollector {
+        split,
+        long_rows: Vec::new(),
+        taken: 0,
+        want_val,
+    };
     sample_rows_strided(
         rows,
         stride,
         dense_rows,
         combined_budget,
         hard_cap,
-        want_val,
-        &mut taken,
-        &mut split,
-        &mut long_rows,
+        &mut collector,
     );
 
-    if split.total_bytes() < hard_cap && !extra.is_empty() {
+    if collector.total_bytes() < hard_cap && !extra.is_empty() {
         let mut extra_idx = 0usize;
         while extra_idx < extra.len() {
             let slice = extra[extra_idx];
             if !slice.is_empty() {
-                take_initial_row_tile(slice, &mut taken, want_val, &mut split, &mut long_rows);
-                if split.total_bytes() >= hard_cap {
+                collector.take_initial_row_tile(slice);
+                if collector.total_bytes() >= hard_cap {
                     break;
                 }
             }
@@ -837,16 +819,11 @@ fn collect_training_and_val_samples<'a, R: RowSource<'a>>(
         }
     }
 
-    if split.total_bytes() < combined_budget && !long_rows.is_empty() {
-        top_up_long_row_tiles(
-            &long_rows,
-            combined_budget,
-            want_val,
-            &mut taken,
-            &mut split,
-        );
+    if collector.total_bytes() < combined_budget && !collector.long_rows.is_empty() {
+        collector.top_up_long_row_tiles(combined_budget);
     }
 
+    let mut split = collector.split;
     if split.train.is_empty() && !split.val.is_empty() {
         std::mem::swap(&mut split.train, &mut split.val);
         std::mem::swap(&mut split.train_bytes, &mut split.val_bytes);

@@ -80,16 +80,12 @@ impl FrseBlock {
                 rows
             };
             let (row_out_offsets, total_raw_bytes) = collect_row_offsets(&rows);
-            let (validity, null_count) = rows.into_validity();
             return Self::finish_direct(
-                num_rows,
+                rows,
                 total_raw_bytes,
-                validity,
-                null_count,
                 config.checksum,
                 row_out_offsets,
                 ResidualData::Empty,
-                None,
                 None,
             );
         }

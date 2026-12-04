@@ -89,34 +89,25 @@ impl FrseBlock {
         trained_symbol: Option<TrainedSymbol>,
         mut scratch: Option<&mut SymbolScratchSlot>,
     ) -> Self {
-        let num_rows = rows.len();
         if total_raw_bytes == 0 {
-            let (validity, null_count) = rows.into_validity();
             return Self::finish_direct(
-                num_rows,
+                rows,
                 0,
-                validity,
-                null_count,
                 settings.config.checksum,
                 row_out_offsets,
                 ResidualData::Empty,
-                None,
                 None,
             );
         }
 
         let mut deferred_radix64: Option<Radix64Candidate> = None;
         if let Some(radix4_residuals) = try_encode_radix4(&rows, sample, total_raw_bytes) {
-            let (validity, null_count) = rows.into_validity();
             return Self::finish_direct(
-                num_rows,
+                rows,
                 total_raw_bytes,
-                validity,
-                null_count,
                 settings.config.checksum,
                 row_out_offsets,
                 radix4_residuals,
-                None,
                 None,
             );
         }
@@ -125,16 +116,12 @@ impl FrseBlock {
                 if let Some(radix64_residuals) =
                     try_encode_radix64(&rows, total_raw_bytes, candidate)
                 {
-                    let (validity, null_count) = rows.into_validity();
                     return Self::finish_direct(
-                        num_rows,
+                        rows,
                         total_raw_bytes,
-                        validity,
-                        null_count,
                         settings.config.checksum,
                         row_out_offsets,
                         radix64_residuals,
-                        None,
                         None,
                     );
                 }
@@ -156,40 +143,36 @@ impl FrseBlock {
             true,
             scratch,
         );
-        let uses_sym = matches!(residual_data, ResidualData::Symbol { .. });
-        let symbol_table = uses_sym.then(|| choice.table_arc());
-        let seed_fingerprint = if uses_sym {
+        let seed_fingerprint = if matches!(residual_data, ResidualData::Symbol { .. }) {
             choice.seed_fingerprint()
         } else {
             None
         };
-        let (validity, null_count) = rows.into_validity();
 
         Self::finish_direct(
-            num_rows,
+            rows,
             total_raw_bytes,
-            validity,
-            null_count,
             settings.config.checksum,
             row_out_offsets,
             residual_data,
-            symbol_table,
             seed_fingerprint,
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn finish_direct(
-        num_rows: usize,
+    pub(super) fn finish_direct<'a, R: OwnedRowSource<'a>>(
+        rows: R,
         total_raw_bytes: usize,
-        validity: Option<Vec<u8>>,
-        null_count: usize,
         has_checksum: bool,
         row_out_offsets: Vec<u32>,
         residuals: ResidualData,
-        symbol_table: Option<Arc<SymbolTable>>,
         external_seed_fingerprint: Option<u128>,
     ) -> Self {
+        let num_rows = rows.len();
+        let (validity, null_count) = rows.into_validity();
+        let symbol_table = match &residuals {
+            ResidualData::Symbol { dict, .. } => Some(Arc::clone(dict)),
+            _ => None,
+        };
         let mut block = Self {
             num_rows,
             total_raw_bytes,

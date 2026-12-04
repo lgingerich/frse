@@ -1,6 +1,8 @@
 //! Fixed-size 16B-stride `fearless_simd` and branchless random-access decoders for `SymbolWidth::U8`
 //! and continuous bit-packed `SymbolWidth::U12`.
 
+use std::ops::Range;
+
 use fearless_simd::{Simd, prelude::*, u8x16};
 
 use super::{MAX_SYMS, SymbolTable, SymbolWidth};
@@ -72,17 +74,13 @@ fn emit_four_tokens_128_simd<S: Simd, const N: usize>(
 
 /// Emit 4 phrases per quarter across four disjoint 128B windows, interleaving token-by-token
 /// across all four quarters for 4-way address-generation ILP with zero per-token bounds checks.
-#[allow(clippy::too_many_arguments)]
 #[inline(always)]
 fn emit_four_tokens_four_quarter_128_simd<S: Simd, const N: usize>(
     simd: S,
     codes: [[usize; 4]; 4],
     table: &[[u8; 16]; N],
     lens: &[u8; N],
-    window0: &mut [u8; 128],
-    window1: &mut [u8; 128],
-    window2: &mut [u8; 128],
-    window3: &mut [u8; 128],
+    [window0, window1, window2, window3]: [&mut [u8; 128]; 4],
 ) -> [usize; 4] {
     let [codes0, codes1, codes2, codes3] = codes;
     u8x16::from_slice(simd, &table[codes0[0]]).store_slice(&mut window0[0..16]);
@@ -580,19 +578,16 @@ impl SymbolTable {
     }
 
     /// 4-quarter batched zero-bounds-check `fearless_simd` decoder for `Sym8`.
-    #[allow(clippy::too_many_arguments)]
     #[inline(always)]
     pub(crate) fn decode_four_quarter_u8<S: Simd>(
         &self,
         simd: S,
-        compressed0: &[u8],
-        quarter_out0: &mut [u8],
-        compressed1: &[u8],
-        quarter_out1: &mut [u8],
-        compressed2: &[u8],
-        quarter_out2: &mut [u8],
-        compressed3: &[u8],
-        quarter_out3: &mut [u8],
+        [
+            (compressed0, quarter_out0),
+            (compressed1, quarter_out1),
+            (compressed2, quarter_out2),
+            (compressed3, quarter_out3),
+        ]: [(&[u8], &mut [u8]); 4],
     ) {
         if self.symbol_count == 0
             || (compressed0.is_empty()
@@ -650,10 +645,7 @@ impl SymbolTable {
                 ],
                 table,
                 lens,
-                window0,
-                window1,
-                window2,
-                window3,
+                [window0, window1, window2, window3],
             );
             out_pos0 += advance[0];
             out_pos1 += advance[1];
@@ -674,51 +666,19 @@ impl SymbolTable {
     /// Flat 4-quarter continuous `Sym12` decoder using branchless 64-bit word unpacking
     /// (`u64 >> ((token_start & 1) * 4)`, 4 tokens per 6B advance) and batched 128B output windows
     /// for zero per-token bounds checks.
-    #[allow(clippy::too_many_arguments)]
     #[inline(always)]
     pub(crate) fn decode_four_quarter_u12<S: Simd>(
         &self,
         simd: S,
         payload: &[u8],
-        token_start0: usize,
-        token_end0: usize,
-        quarter_out0: &mut [u8],
-        token_start1: usize,
-        token_end1: usize,
-        quarter_out1: &mut [u8],
-        token_start2: usize,
-        token_end2: usize,
-        quarter_out2: &mut [u8],
-        token_start3: usize,
-        token_end3: usize,
-        quarter_out3: &mut [u8],
+        quarters: [(Range<usize>, &mut [u8]); 4],
     ) {
-        if self.symbol_count == 0
-            || (token_start0 >= token_end0
-                && token_start1 >= token_end1
-                && token_start2 >= token_end2
-                && token_start3 >= token_end3)
-        {
+        if self.symbol_count == 0 || quarters.iter().all(|(tokens, _)| tokens.is_empty()) {
             return;
         }
         macro_rules! dispatch_tier {
             ($tier:expr) => {
-                self.decode_four_quarter_u12_tier::<S, $tier>(
-                    simd,
-                    payload,
-                    token_start0,
-                    token_end0,
-                    quarter_out0,
-                    token_start1,
-                    token_end1,
-                    quarter_out1,
-                    token_start2,
-                    token_end2,
-                    quarter_out2,
-                    token_start3,
-                    token_end3,
-                    quarter_out3,
-                )
+                self.decode_four_quarter_u12_tier::<S, $tier>(simd, payload, quarters)
             };
         }
         match self.table_cap() {
@@ -732,25 +692,22 @@ impl SymbolTable {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     #[inline(always)]
     fn decode_four_quarter_u12_tier<S: Simd, const N: usize>(
         &self,
         simd: S,
         payload: &[u8],
-        token_start0: usize,
-        token_end0: usize,
-        quarter_out0: &mut [u8],
-        token_start1: usize,
-        token_end1: usize,
-        quarter_out1: &mut [u8],
-        token_start2: usize,
-        token_end2: usize,
-        quarter_out2: &mut [u8],
-        token_start3: usize,
-        token_end3: usize,
-        quarter_out3: &mut [u8],
+        [
+            (tokens0, quarter_out0),
+            (tokens1, quarter_out1),
+            (tokens2, quarter_out2),
+            (tokens3, quarter_out3),
+        ]: [(Range<usize>, &mut [u8]); 4],
     ) {
+        let (token_start0, token_end0) = (tokens0.start, tokens0.end);
+        let (token_start1, token_end1) = (tokens1.start, tokens1.end);
+        let (token_start2, token_end2) = (tokens2.start, tokens2.end);
+        let (token_start3, token_end3) = (tokens3.start, tokens3.end);
         let (table, lens) = self.tables_const::<N>();
         let (shift0, shift1, shift2, shift3) = (
             (token_start0 & 1) * 4,
@@ -818,10 +775,7 @@ impl SymbolTable {
                 ],
                 table,
                 lens,
-                window0,
-                window1,
-                window2,
-                window3,
+                [window0, window1, window2, window3],
             );
             out_pos0 += advance[0];
             out_pos1 += advance[1];

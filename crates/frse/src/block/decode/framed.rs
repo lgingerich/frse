@@ -15,7 +15,7 @@ use crate::codecs::radix::{
     Alphabet16, Alphabet64, NibbleSimdRegisters, Radix64SimdRegisters, RadixExceptions,
     SkeletonSimdRegisters, SkeletonTemplate, decode_nibble16_simd, decode_radix64_simd,
 };
-use crate::codecs::symbol::{SymbolTable, SymbolWidth};
+use crate::codecs::symbol::{SymbolStream, SymbolTable, SymbolWidth};
 use crate::config::DECODE_BUFFER_PADDING;
 
 const PREFIX_SCRATCH_CAP: usize = 8192;
@@ -634,32 +634,36 @@ fn decode_direct_symbol(
                 SymbolWidth::U8 => {
                     dict.decode_four_quarter_u8(
                         simd,
-                        &payload[0..offsets[split1] as usize],
-                        quarter0,
-                        &payload[offsets[split1] as usize..offsets[split2] as usize],
-                        quarter1,
-                        &payload[offsets[split2] as usize..offsets[split3] as usize],
-                        quarter2,
-                        &payload[offsets[split3] as usize..offsets[num_rows] as usize],
-                        quarter3,
+                        [
+                            (&payload[0..offsets[split1] as usize], quarter0),
+                            (
+                                &payload[offsets[split1] as usize..offsets[split2] as usize],
+                                quarter1,
+                            ),
+                            (
+                                &payload[offsets[split2] as usize..offsets[split3] as usize],
+                                quarter2,
+                            ),
+                            (
+                                &payload[offsets[split3] as usize..offsets[num_rows] as usize],
+                                quarter3,
+                            ),
+                        ],
                     );
                 }
                 SymbolWidth::U12 => {
                     dict.decode_four_quarter_u12(
                         simd,
                         payload,
-                        0,
-                        offsets[split1] as usize,
-                        quarter0,
-                        offsets[split1] as usize,
-                        offsets[split2] as usize,
-                        quarter1,
-                        offsets[split2] as usize,
-                        offsets[split3] as usize,
-                        quarter2,
-                        offsets[split3] as usize,
-                        offsets[num_rows] as usize,
-                        quarter3,
+                        [
+                            (0..offsets[split1] as usize, quarter0),
+                            (offsets[split1] as usize..offsets[split2] as usize, quarter1),
+                            (offsets[split2] as usize..offsets[split3] as usize, quarter2),
+                            (
+                                offsets[split3] as usize..offsets[num_rows] as usize,
+                                quarter3,
+                            ),
+                        ],
                     );
                 }
             }
@@ -708,10 +712,8 @@ fn decode_framed_prefix(
             {
                 decode_prefix_symbol_batched_entry(
                     prefix,
-                    dict,
+                    SymbolStream::new(dict, offsets, payload),
                     row_out_offsets,
-                    offsets,
-                    payload,
                     quarters,
                     prefix_scratch,
                 );
@@ -1136,19 +1138,21 @@ fn stitch_prefix_batch<S: Simd, C: PrefixCursor<S>>(
     out_pos
 }
 
-#[allow(clippy::too_many_arguments)]
 #[inline(always)]
 fn decode_one_prefix_symbol_row<S: Simd>(
     simd: S,
     prefix: &PrefixFrame,
-    dict: &SymbolTable,
+    stream: SymbolStream<'_>,
     row_out_offsets: &[u32],
-    offsets: &[u32],
-    payload: &[u8],
     row_idx: usize,
     buf: &mut [u8],
     out_pos: &mut usize,
 ) {
+    let SymbolStream {
+        dict,
+        offsets,
+        payload,
+    } = stream;
     let total_row_len = row_len(row_out_offsets, row_idx);
     let prefix_len = copy_prefix_simd(simd, prefix, row_idx, &mut buf[*out_pos..]);
     let (token_start, token_end) = (offsets[row_idx] as usize, offsets[row_idx + 1] as usize);
@@ -1166,68 +1170,59 @@ fn decode_one_prefix_symbol_row<S: Simd>(
     *out_pos += total_row_len;
 }
 
+struct StitchQuarter<'a> {
+    range: Range<usize>,
+    scratch: &'a [u8],
+    buf: &'a mut [u8],
+    pos: &'a mut usize,
+}
+
 /// Dispatch Pass 2 stitching for one quarter batch (`row..batch_end`) by `(PrefixIndex, max_len <= 32)`.
 /// Called once per ~100-row batch (~1 ns), avoiding monomorphizing `decode_four_quarter_u12/u8` 4x.
-#[allow(clippy::too_many_arguments)]
 #[inline(always)]
 fn stitch_prefix_batch_dispatch<S: Simd>(
     simd: S,
     prefix: &PrefixFrame,
     row_out_offsets: &[u32],
-    range0: Range<usize>,
-    scratch0: &[u8],
-    buf0: &mut [u8],
-    pos0: &mut usize,
-    range1: Range<usize>,
-    scratch1: &[u8],
-    buf1: &mut [u8],
-    pos1: &mut usize,
-    range2: Range<usize>,
-    scratch2: &[u8],
-    buf2: &mut [u8],
-    pos2: &mut usize,
-    range3: Range<usize>,
-    scratch3: &[u8],
-    buf3: &mut [u8],
-    pos3: &mut usize,
+    [q0, q1, q2, q3]: [StitchQuarter<'_>; 4],
 ) {
     dispatch_prefix_cursor!(simd, prefix, |cursor| {
         let mut active_cursor = cursor;
-        *pos0 = stitch_prefix_batch(
+        *q0.pos = stitch_prefix_batch(
             simd,
             &mut active_cursor,
             row_out_offsets,
-            range0,
-            scratch0,
-            buf0,
-            *pos0,
+            q0.range,
+            q0.scratch,
+            q0.buf,
+            *q0.pos,
         );
-        *pos1 = stitch_prefix_batch(
+        *q1.pos = stitch_prefix_batch(
             simd,
             &mut active_cursor,
             row_out_offsets,
-            range1,
-            scratch1,
-            buf1,
-            *pos1,
+            q1.range,
+            q1.scratch,
+            q1.buf,
+            *q1.pos,
         );
-        *pos2 = stitch_prefix_batch(
+        *q2.pos = stitch_prefix_batch(
             simd,
             &mut active_cursor,
             row_out_offsets,
-            range2,
-            scratch2,
-            buf2,
-            *pos2,
+            q2.range,
+            q2.scratch,
+            q2.buf,
+            *q2.pos,
         );
-        *pos3 = stitch_prefix_batch(
+        *q3.pos = stitch_prefix_batch(
             simd,
             &mut active_cursor,
             row_out_offsets,
-            range3,
-            scratch3,
-            buf3,
-            *pos3,
+            q3.range,
+            q3.scratch,
+            q3.buf,
+            *q3.pos,
         );
     });
 }
@@ -1236,10 +1231,8 @@ fn stitch_prefix_batch_dispatch<S: Simd>(
 #[inline(never)]
 fn decode_prefix_symbol_batched_entry(
     prefix: &PrefixFrame,
-    dict: &SymbolTable,
+    stream: SymbolStream<'_>,
     row_out_offsets: &[u32],
-    offsets: &[u32],
-    payload: &[u8],
     quarters: [Quarter<'_>; 4],
     prefix_scratch: Option<&mut PrefixDecodeScratchSlot>,
 ) {
@@ -1248,10 +1241,8 @@ fn decode_prefix_symbol_batched_entry(
             decode_prefix_symbol_batched(
                 simd,
                 prefix,
-                dict,
+                stream,
                 row_out_offsets,
-                offsets,
-                payload,
                 quarters,
                 scratch,
             );
@@ -1261,19 +1252,22 @@ fn decode_prefix_symbol_batched_entry(
 
 // Flat 4-quarter unrolled SIMD batch kernel: keeping all 4 quarter cursors in one function avoids
 // borrow/register splitting across the hot 2-pass loop.
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[allow(clippy::too_many_lines)]
 #[inline(always)]
 fn decode_prefix_symbol_batched<S: Simd>(
     simd: S,
     prefix: &PrefixFrame,
-    dict: &SymbolTable,
+    stream: SymbolStream<'_>,
     row_out_offsets: &[u32],
-    offsets: &[u32],
-    payload: &[u8],
     [quarter0, quarter1, quarter2, quarter3]: [Quarter<'_>; 4],
     scratch: &mut [[u8; PREFIX_SCRATCH_CAP]; 4],
 ) {
     const SCRATCH_LIMIT: usize = PREFIX_SCRATCH_CAP - 2 * DECODE_BUFFER_PADDING;
+    let SymbolStream {
+        dict,
+        offsets,
+        payload,
+    } = stream;
 
     let safe_end0 = safe_quarter_end(
         row_out_offsets,
@@ -1333,10 +1327,8 @@ fn decode_prefix_symbol_batched<S: Simd>(
                 decode_one_prefix_symbol_row(
                     simd,
                     prefix,
-                    dict,
+                    stream,
                     row_out_offsets,
-                    offsets,
-                    payload,
                     row0,
                     quarter0.output,
                     &mut pos0,
@@ -1347,10 +1339,8 @@ fn decode_prefix_symbol_batched<S: Simd>(
                 decode_one_prefix_symbol_row(
                     simd,
                     prefix,
-                    dict,
+                    stream,
                     row_out_offsets,
-                    offsets,
-                    payload,
                     row1,
                     quarter1.output,
                     &mut pos1,
@@ -1361,10 +1351,8 @@ fn decode_prefix_symbol_batched<S: Simd>(
                 decode_one_prefix_symbol_row(
                     simd,
                     prefix,
-                    dict,
+                    stream,
                     row_out_offsets,
-                    offsets,
-                    payload,
                     row2,
                     quarter2.output,
                     &mut pos2,
@@ -1375,10 +1363,8 @@ fn decode_prefix_symbol_batched<S: Simd>(
                 decode_one_prefix_symbol_row(
                     simd,
                     prefix,
-                    dict,
+                    stream,
                     row_out_offsets,
-                    offsets,
-                    payload,
                     row3,
                     quarter3.output,
                     &mut pos3,
@@ -1397,20 +1383,24 @@ fn decode_prefix_symbol_batched<S: Simd>(
             SymbolWidth::U8 => {
                 dict.decode_four_quarter_u8(
                     simd,
-                    &payload[tok_start0..tok_end0],
-                    scratch0,
-                    &payload[tok_start1..tok_end1],
-                    scratch1,
-                    &payload[tok_start2..tok_end2],
-                    scratch2,
-                    &payload[tok_start3..tok_end3],
-                    scratch3,
+                    [
+                        (&payload[tok_start0..tok_end0], scratch0),
+                        (&payload[tok_start1..tok_end1], scratch1),
+                        (&payload[tok_start2..tok_end2], scratch2),
+                        (&payload[tok_start3..tok_end3], scratch3),
+                    ],
                 );
             }
             SymbolWidth::U12 => {
                 dict.decode_four_quarter_u12(
-                    simd, payload, tok_start0, tok_end0, scratch0, tok_start1, tok_end1, scratch1,
-                    tok_start2, tok_end2, scratch2, tok_start3, tok_end3, scratch3,
+                    simd,
+                    payload,
+                    [
+                        (tok_start0..tok_end0, scratch0),
+                        (tok_start1..tok_end1, scratch1),
+                        (tok_start2..tok_end2, scratch2),
+                        (tok_start3..tok_end3, scratch3),
+                    ],
                 );
             }
         }
@@ -1419,22 +1409,32 @@ fn decode_prefix_symbol_batched<S: Simd>(
             simd,
             prefix,
             row_out_offsets,
-            row0..batch_end0,
-            &*scratch0,
-            quarter0.output,
-            &mut pos0,
-            row1..batch_end1,
-            &*scratch1,
-            quarter1.output,
-            &mut pos1,
-            row2..batch_end2,
-            &*scratch2,
-            quarter2.output,
-            &mut pos2,
-            row3..batch_end3,
-            &*scratch3,
-            quarter3.output,
-            &mut pos3,
+            [
+                StitchQuarter {
+                    range: row0..batch_end0,
+                    scratch: &*scratch0,
+                    buf: quarter0.output,
+                    pos: &mut pos0,
+                },
+                StitchQuarter {
+                    range: row1..batch_end1,
+                    scratch: &*scratch1,
+                    buf: quarter1.output,
+                    pos: &mut pos1,
+                },
+                StitchQuarter {
+                    range: row2..batch_end2,
+                    scratch: &*scratch2,
+                    buf: quarter2.output,
+                    pos: &mut pos2,
+                },
+                StitchQuarter {
+                    range: row3..batch_end3,
+                    scratch: &*scratch3,
+                    buf: quarter3.output,
+                    pos: &mut pos3,
+                },
+            ],
         );
 
         row0 = batch_end0;

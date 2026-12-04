@@ -1,6 +1,8 @@
 //! Stage 1 `WholeDictionary` vectorized bitmap filters (64-row mini-block ID matching and hit
 //! broadcasting).
 
+use std::ops::Range;
+
 use crate::block::AnchorTable;
 use fearless_simd::{Level, dispatch, prelude::*, u8x16};
 
@@ -181,18 +183,16 @@ fn match_sparse_id_range_u8(
 }
 
 #[inline]
-#[allow(clippy::too_many_arguments)]
 fn match_sparse_id_range_general(
     ids: &MiniBlockIds,
     group_idx: usize,
     base_id: u32,
     exc_mask: u64,
-    lo: u32,
-    hi: u32,
+    id_range: Range<u32>,
     active_bits: u64,
     group_ids: &mut [u32; MINI_BLOCK_ROWS],
 ) -> u64 {
-    let mut bits = if base_id >= lo && base_id < hi {
+    let mut bits = if id_range.contains(&base_id) {
         active_bits & !exc_mask
     } else {
         0u64
@@ -205,7 +205,7 @@ fn match_sparse_id_range_general(
         while mask != 0 {
             let lane = mask.trailing_zeros() as usize;
             let anchor_id = group_ids[exc_idx];
-            if anchor_id >= lo && anchor_id < hi {
+            if id_range.contains(&anchor_id) {
                 bits |= 1u64 << lane;
             }
             exc_idx += 1;
@@ -302,8 +302,7 @@ pub(super) fn filter_id_range_whole_dictionary(
                     group_idx,
                     base_id,
                     exc_mask,
-                    lo,
-                    hi,
+                    lo..hi,
                     active_bits,
                     &mut group_ids,
                 );

@@ -8,10 +8,10 @@ use super::whole_dictionary::{broadcast_whole_dictionary_hits, filter_eq_whole_d
 use crate::block::query::{STACK_ROW_CAP, STACK_ROW_MAX};
 use crate::block::{
     BlockData, FrseBlock, PackedResidual, PrefixFrame, PrefixIndex, RadixResidual, ResidualData,
-    SkeletonResidual, raw_row_span, row_len, skeleton_row_span,
+    ResidualMode, SkeletonResidual, raw_row_span, row_len, skeleton_row_span,
 };
 use crate::codecs::radix::PackedAlphabet;
-use crate::codecs::symbol::{Verdict, scan_symbol_verdicts, symbol_early_exit_eq};
+use crate::codecs::symbol::{SymbolStream, Verdict, scan_symbol_verdicts, symbol_early_exit_eq};
 use crate::config::DECODE_BUFFER_PADDING;
 use crate::util::bitmap::{ActiveRows, init_bitmap, set_bit};
 
@@ -74,7 +74,6 @@ impl FrseBlock {
                     prefix_frame,
                     row_anchors,
                     row_out_offsets,
-                    residuals,
                     needle,
                     active_rows,
                     output_bitmap,
@@ -101,19 +100,17 @@ impl FrseBlock {
         });
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn filter_eq_prefix_dictionary(
         &self,
         prefix_frame: &PrefixFrame,
         row_anchors: &[u8],
         row_out_offsets: &[u32],
-        residuals: &ResidualData,
         needle: &[u8],
         active_rows: ActiveRows<'_>,
         output_bitmap: &mut [u64],
     ) {
         let needle_len = needle.len();
-        let no_residuals = matches!(residuals, ResidualData::Empty);
+        let no_residuals = self.residual_mode() == ResidualMode::Empty;
         let mut anchor_verdicts = [Verdict::Reject; 256];
         for (anchor_idx, slot) in anchor_verdicts
             .iter_mut()
@@ -184,10 +181,8 @@ impl FrseBlock {
                     return true;
                 }
                 scan_symbol_verdicts(
-                    dict,
+                    SymbolStream::new(dict, offsets, payload),
                     &verdicts,
-                    offsets,
-                    payload,
                     active_rows,
                     false,
                     output_bitmap,
@@ -322,9 +317,7 @@ impl FrseBlock {
             } = residuals
         {
             Self::filter_in_direct_symbol(
-                dict,
-                offsets,
-                payload,
+                SymbolStream::new(dict, offsets, payload),
                 row_out_offsets,
                 needles,
                 &lookup,
@@ -372,11 +365,8 @@ impl FrseBlock {
         });
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn filter_in_direct_symbol(
-        dict: &crate::codecs::symbol::SymbolTable,
-        offsets: &[u32],
-        payload: &[u8],
+        stream: SymbolStream<'_>,
         row_out_offsets: &[u32],
         needles: &[&[u8]],
         lookup: &NeedleLookup<'_>,
@@ -384,15 +374,14 @@ impl FrseBlock {
         active_rows: ActiveRows<'_>,
         output_bitmap: &mut [u64],
     ) {
+        let SymbolStream { dict, payload, .. } = stream;
         let (min_len, max_len, has_empty) = bounds;
         let verdicts = dict.build_in_verdicts(needles);
         let current_row_len = Cell::new(0usize);
         let mut heap_buf = Vec::new();
         scan_symbol_verdicts(
-            dict,
+            stream,
             &verdicts,
-            offsets,
-            payload,
             active_rows,
             false,
             output_bitmap,

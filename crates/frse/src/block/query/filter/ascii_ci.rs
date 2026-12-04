@@ -3,7 +3,7 @@
 use super::whole_dictionary::broadcast_whole_dictionary_hits;
 use crate::block::{BlockData, FrseBlock, ResidualData, raw_row_span, row_len};
 use crate::codecs::symbol::{
-    filter_contains_direct_symbol_ignore_ascii_case, scan_symbol_verdicts,
+    SymbolStream, filter_contains_direct_symbol_ignore_ascii_case, scan_symbol_verdicts,
     symbol_early_exit_ends_with_ignore_ascii_case, symbol_early_exit_eq_ignore_ascii_case,
     symbol_early_exit_starts_with_ignore_ascii_case,
 };
@@ -63,10 +63,8 @@ impl FrseBlock {
             }
             let verdicts = dict.build_eq_ignore_ascii_case_verdicts(needle);
             scan_symbol_verdicts(
-                dict,
+                SymbolStream::new(dict, offsets, payload),
                 &verdicts,
-                offsets,
-                payload,
                 active_rows,
                 false,
                 output_bitmap,
@@ -159,10 +157,8 @@ impl FrseBlock {
         {
             let verdicts = dict.build_prefix_ignore_ascii_case_verdicts(prefix_needle);
             scan_symbol_verdicts(
-                dict,
+                SymbolStream::new(dict, offsets, payload),
                 &verdicts,
-                offsets,
-                payload,
                 active_rows,
                 false,
                 output_bitmap,
@@ -230,10 +226,8 @@ impl FrseBlock {
         {
             let verdicts = dict.build_suffix_ignore_ascii_case_verdicts(suffix_needle);
             scan_symbol_verdicts(
-                dict,
+                SymbolStream::new(dict, offsets, payload),
                 &verdicts,
-                offsets,
-                payload,
                 active_rows,
                 true,
                 output_bitmap,
@@ -296,11 +290,9 @@ impl FrseBlock {
         {
             let nfa = dict.build_nfa_filter_ignore_ascii_case(needle);
             filter_contains_direct_symbol_ignore_ascii_case(
-                dict,
+                SymbolStream::new(dict, offsets, payload),
                 &nfa,
                 row_out_offsets,
-                offsets,
-                payload,
                 needle,
                 active_rows,
                 output_bitmap,

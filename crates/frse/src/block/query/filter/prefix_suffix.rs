@@ -13,7 +13,8 @@ use crate::codecs::radix::{
     SkeletonTemplate,
 };
 use crate::codecs::symbol::{
-    Verdict, scan_symbol_verdicts, symbol_early_exit_ends_with, symbol_early_exit_starts_with,
+    SymbolStream, Verdict, scan_symbol_verdicts, symbol_early_exit_ends_with,
+    symbol_early_exit_starts_with,
 };
 use crate::util::bitmap::{ActiveRows, init_bitmap, set_bit};
 use crate::util::bytes::{lcp_len, next_prefix_upper_bound};
@@ -182,10 +183,8 @@ impl FrseBlock {
             } => {
                 let verdicts = dict.build_prefix_verdicts(prefix_needle);
                 scan_symbol_verdicts(
-                    dict,
+                    SymbolStream::new(dict, offsets, payload),
                     &verdicts,
-                    offsets,
-                    payload,
                     active_rows,
                     false,
                     output_bitmap,
@@ -557,10 +556,8 @@ fn filter_ends_with_direct(
         } => {
             let verdicts = dict.build_suffix_verdicts(suffix_needle);
             scan_symbol_verdicts(
-                dict,
+                SymbolStream::new(dict, offsets, payload),
                 &verdicts,
-                offsets,
-                payload,
                 active_rows,
                 true,
                 output_bitmap,

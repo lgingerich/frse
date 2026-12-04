@@ -113,6 +113,29 @@ pub(crate) struct SymbolTable {
     pub(crate) max_len: u8,
 }
 
+/// Borrowed compressed symbol token stream paired with its [`SymbolTable`] and per-row token
+/// offsets.
+///
+/// Holds plain `Copy` references (no `Arc`/`Vec` indirection) so hot filter and decode loops keep
+/// pointers in registers without aliasing reloads.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SymbolStream<'a> {
+    pub(crate) dict: &'a SymbolTable,
+    pub(crate) offsets: &'a [u32],
+    pub(crate) payload: &'a [u8],
+}
+
+impl<'a> SymbolStream<'a> {
+    #[inline(always)]
+    pub(crate) const fn new(dict: &'a SymbolTable, offsets: &'a [u32], payload: &'a [u8]) -> Self {
+        Self {
+            dict,
+            offsets,
+            payload,
+        }
+    }
+}
+
 /// Pretrained column-level seed dictionary shared across many blocks or 64 KB storage pages.
 ///
 /// Sharing a single `SeedDictionary` eliminates both per-page dictionary training time and

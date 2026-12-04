@@ -6,7 +6,7 @@ use std::cmp::Ordering;
 use std::ops::ControlFlow;
 
 use super::decode::{read_u12_token, unpack_u12_pair};
-use super::{MAX_SYMS, SymbolTable, SymbolWidth};
+use super::{MAX_SYMS, SymbolStream, SymbolTable, SymbolWidth};
 use crate::config::DECODE_BUFFER_PADDING;
 use crate::util::bitmap::{ActiveRows, BITMAP_WORD_BITS, set_bit};
 use crate::util::bytes::{
@@ -618,19 +618,21 @@ fn symbol_code_at(dict: &SymbolTable, payload: &[u8], token_idx: usize) -> usize
 
 /// Shared first-token (or last-token when `use_last_token == true`) verdict scanner for
 /// `Direct + Sym` filters, supporting active selection-mask pushdown and NULL exclusion.
-#[allow(clippy::too_many_arguments)]
 #[inline(always)]
 pub(crate) fn scan_symbol_verdicts(
-    dict: &SymbolTable,
+    stream: SymbolStream<'_>,
     verdicts: &[Verdict],
-    offsets: &[u32],
-    payload: &[u8],
     active_rows: ActiveRows<'_>,
     use_last_token: bool,
     output_bitmap: &mut [u64],
     mut precheck: impl FnMut(usize) -> Option<bool>,
     mut check_undecided: impl FnMut(usize, usize) -> bool,
 ) {
+    let SymbolStream {
+        dict,
+        offsets,
+        payload,
+    } = stream;
     let num_rows = active_rows.num_rows();
     if !active_rows.is_masked() {
         // Zero-overhead fast path for dense non-nullable full scans.
@@ -774,23 +776,67 @@ pub(crate) fn symbol_streams_eq(
     }
 }
 
-/// Shared 64-row super-block NFA `CONTAINS` driver parameterized by `(scan_super, scan_row,
-/// verify_decoded)`.
-#[allow(clippy::too_many_arguments)]
+trait NfaScanner {
+    fn is_exact(&self) -> bool;
+    fn scan_super(&self, payload: &[u8], token_start: usize, token_end: usize) -> bool;
+    fn scan_row(&self, payload: &[u8], token_start: usize, token_end: usize) -> bool;
+}
+
+struct U8NfaScanner<'a>(&'a NfaFilter);
+
+impl NfaScanner for U8NfaScanner<'_> {
+    #[inline(always)]
+    fn is_exact(&self) -> bool {
+        self.0.is_exact()
+    }
+
+    #[inline(always)]
+    fn scan_super(&self, payload: &[u8], token_start: usize, token_end: usize) -> bool {
+        self.0.scan_u8_super(&payload[token_start..token_end])
+    }
+
+    #[inline(always)]
+    fn scan_row(&self, payload: &[u8], token_start: usize, token_end: usize) -> bool {
+        self.0.scan_u8(&payload[token_start..token_end], 0)
+    }
+}
+
+struct U12NfaScanner<'a>(&'a NfaFilter);
+
+impl NfaScanner for U12NfaScanner<'_> {
+    #[inline(always)]
+    fn is_exact(&self) -> bool {
+        self.0.is_exact()
+    }
+
+    #[inline(always)]
+    fn scan_super(&self, payload: &[u8], token_start: usize, token_end: usize) -> bool {
+        self.0.scan_u12(payload, token_start, token_end, 0)
+    }
+
+    #[inline(always)]
+    fn scan_row(&self, payload: &[u8], token_start: usize, token_end: usize) -> bool {
+        self.0.scan_u12(payload, token_start, token_end, 0)
+    }
+}
+
+/// Shared 64-row super-block NFA `CONTAINS` driver parameterized by `(scanner, verify_decoded)`.
 #[inline(always)]
-fn filter_contains_direct_symbol_with(
-    dict: &SymbolTable,
-    is_exact: bool,
+fn filter_contains_direct_symbol_with<S: NfaScanner>(
+    stream: SymbolStream<'_>,
     row_out_offsets: &[u32],
-    offsets: &[u32],
-    payload: &[u8],
     needle_len: usize,
     active_rows: ActiveRows<'_>,
     output_bitmap: &mut [u64],
-    mut scan_super: impl FnMut(usize, usize) -> bool,
-    mut scan_row: impl FnMut(usize, usize) -> bool,
+    scanner: S,
     mut verify_decoded: impl FnMut(&[u8]) -> bool,
 ) {
+    let SymbolStream {
+        dict,
+        offsets,
+        payload,
+    } = stream;
+    let is_exact = scanner.is_exact();
     let num_rows = active_rows.num_rows();
     let mut row_buf = Vec::new();
     let word_count = num_rows.div_ceil(BITMAP_WORD_BITS);
@@ -803,7 +849,9 @@ fn filter_contains_direct_symbol_with(
         let group_end = (group_start + BITMAP_WORD_BITS).min(num_rows);
         let (group_token_start, group_token_end) =
             (offsets[group_start] as usize, offsets[group_end] as usize);
-        if group_token_start == group_token_end || !scan_super(group_token_start, group_token_end) {
+        if group_token_start == group_token_end
+            || !scanner.scan_super(payload, group_token_start, group_token_end)
+        {
             continue;
         }
         let mut bits = 0u64;
@@ -816,7 +864,7 @@ fn filter_contains_direct_symbol_with(
                 continue;
             }
             let (token_start, token_end) = (offsets[row_id] as usize, offsets[row_id + 1] as usize);
-            if !scan_row(token_start, token_end) {
+            if !scanner.scan_row(payload, token_start, token_end) {
                 continue;
             }
             if is_exact {
@@ -841,88 +889,76 @@ fn filter_contains_direct_symbol_with(
     }
 }
 
-/// Vectorized `Direct + Sym` `CONTAINS(needle)` filter with 64-row super-block NFA fast-skip.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn filter_contains_direct_symbol(
-    dict: &SymbolTable,
+#[inline(always)]
+fn filter_contains_direct_symbol_dispatch(
+    stream: SymbolStream<'_>,
     filter: &NfaFilter,
     row_out_offsets: &[u32],
-    offsets: &[u32],
-    payload: &[u8],
-    needle: &[u8],
+    needle_len: usize,
     active_rows: ActiveRows<'_>,
     output_bitmap: &mut [u64],
+    verify_decoded: impl FnMut(&[u8]) -> bool,
 ) {
-    match dict.width {
+    match stream.dict.width {
         SymbolWidth::U8 => filter_contains_direct_symbol_with(
-            dict,
-            filter.is_exact(),
+            stream,
             row_out_offsets,
-            offsets,
-            payload,
-            needle.len(),
+            needle_len,
             active_rows,
             output_bitmap,
-            |token_start, token_end| filter.scan_u8_super(&payload[token_start..token_end]),
-            |token_start, token_end| filter.scan_u8(&payload[token_start..token_end], 0),
-            |row| slice_contains(row, needle),
+            U8NfaScanner(filter),
+            verify_decoded,
         ),
         SymbolWidth::U12 => filter_contains_direct_symbol_with(
-            dict,
-            filter.is_exact(),
+            stream,
             row_out_offsets,
-            offsets,
-            payload,
-            needle.len(),
+            needle_len,
             active_rows,
             output_bitmap,
-            |token_start, token_end| filter.scan_u12(payload, token_start, token_end, 0),
-            |token_start, token_end| filter.scan_u12(payload, token_start, token_end, 0),
-            |row| slice_contains(row, needle),
+            U12NfaScanner(filter),
+            verify_decoded,
         ),
     }
 }
 
-/// Vectorized `Direct + Sym` ASCII case-insensitive `CONTAINS(needle)` filter.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn filter_contains_direct_symbol_ignore_ascii_case(
-    dict: &SymbolTable,
+/// Vectorized `Direct + Sym` `CONTAINS(needle)` filter with 64-row super-block NFA fast-skip.
+pub(crate) fn filter_contains_direct_symbol(
+    stream: SymbolStream<'_>,
     filter: &NfaFilter,
     row_out_offsets: &[u32],
-    offsets: &[u32],
-    payload: &[u8],
     needle: &[u8],
     active_rows: ActiveRows<'_>,
     output_bitmap: &mut [u64],
 ) {
-    match dict.width {
-        SymbolWidth::U8 => filter_contains_direct_symbol_with(
-            dict,
-            filter.is_exact(),
-            row_out_offsets,
-            offsets,
-            payload,
-            needle.len(),
-            active_rows,
-            output_bitmap,
-            |token_start, token_end| filter.scan_u8_super(&payload[token_start..token_end]),
-            |token_start, token_end| filter.scan_u8(&payload[token_start..token_end], 0),
-            |row| ascii_contains_ignore_case(row, needle),
-        ),
-        SymbolWidth::U12 => filter_contains_direct_symbol_with(
-            dict,
-            filter.is_exact(),
-            row_out_offsets,
-            offsets,
-            payload,
-            needle.len(),
-            active_rows,
-            output_bitmap,
-            |token_start, token_end| filter.scan_u12(payload, token_start, token_end, 0),
-            |token_start, token_end| filter.scan_u12(payload, token_start, token_end, 0),
-            |row| ascii_contains_ignore_case(row, needle),
-        ),
-    }
+    filter_contains_direct_symbol_dispatch(
+        stream,
+        filter,
+        row_out_offsets,
+        needle.len(),
+        active_rows,
+        output_bitmap,
+        |row| slice_contains(row, needle),
+    );
+}
+
+/// Vectorized `Direct + Sym` ASCII case-insensitive `CONTAINS(needle)` filter.
+pub(crate) fn filter_contains_direct_symbol_ignore_ascii_case(
+    stream: SymbolStream<'_>,
+    filter: &NfaFilter,
+    row_out_offsets: &[u32],
+    needle: &[u8],
+    active_rows: ActiveRows<'_>,
+    output_bitmap: &mut [u64],
+) {
+    filter_contains_direct_symbol_dispatch(
+        stream,
+        filter,
+        row_out_offsets,
+        needle.len(),
+        active_rows,
+        output_bitmap,
+        |row| ascii_contains_ignore_case(row, needle),
+    );
 }
 
 /// Iterate over decoded phrase slices in a `Symbol` token range `[token_start..token_end)` (`U8` or
