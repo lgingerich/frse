@@ -694,3 +694,83 @@ fn batch_hashing_matches_row_hashing_and_custom_hasher() {
         }
     }
 }
+
+/// `WholeDictionary` stores anchors in strictly sorted unsigned byte order, enabling exact
+/// `O(log D)` pruning (`might_contain*` rejects missing interior values), `O(1)` ID-based
+/// `compare_rows`, and ID-range filtering (including all-`0xFF` prefixes and NULL placeholders).
+#[test]
+fn whole_dictionary_sorted_anchors_pruning_and_range_queries() {
+    let values: &[&[u8]] = &[
+        b"zeta",
+        b"alpha",
+        b"alpha_two",
+        b"delta",
+        b"\xFF\xFF_high",
+        b"beta",
+    ];
+    let mut rows: Vec<&[u8]> = Vec::with_capacity(192);
+    let mut validity = vec![0xFFu8; 192 / 8];
+    for row_idx in 0..192usize {
+        if row_idx % 31 == 0 {
+            rows.push(b"ignored_null");
+            validity[row_idx >> 3] &= !(1u8 << (row_idx & 7));
+        } else {
+            rows.push(values[row_idx % values.len()]);
+        }
+    }
+    let block = FrseCodec::default()
+        .encode_nullable(&rows, Some(&validity))
+        .unwrap();
+    assert_eq!(block.anchor_mode(), AnchorMode::WholeDictionary);
+
+    // Exported dictionary entries must be strictly ascending.
+    let export = block.as_whole_dictionary().unwrap();
+    for idx in 1..export.dictionary_count() {
+        assert!(
+            export.value(idx - 1).unwrap() < export.value(idx).unwrap(),
+            "dictionary not strictly sorted at {idx}"
+        );
+    }
+
+    // NULL placeholder anchor ("") must not leak into min_value().
+    assert_eq!(block.min_value(), Some(b"alpha".as_slice()));
+    assert_eq!(block.max_value(), Some(b"\xFF\xFF_high".as_slice()));
+
+    // Exact O(log D) dictionary pruning rejects missing values strictly between min and max.
+    assert!(!block.might_contain(b"charlie"));
+    assert!(!block.might_contain_prefix(b"ch"));
+    assert!(!block.might_contain_range(
+        Some((b"beta_after".as_slice(), true)),
+        Some((b"delta".as_slice(), false)),
+    ));
+    assert!(block.might_contain(b"delta"));
+    assert!(block.might_contain_prefix(b"\xFF\xFF"));
+    assert!(block.might_contain_range(
+        Some((b"beta".as_slice(), false)),
+        Some((b"delta".as_slice(), true)),
+    ));
+
+    // Verify filter_starts_with (including all-0xFF upper-bound edge case) and filter_between.
+    let mut bitmap = Vec::new();
+    for prefix in [
+        b"alpha".as_slice(),
+        b"\xFF\xFF".as_slice(),
+        b"missing".as_slice(),
+    ] {
+        block.filter_starts_with(prefix, None, &mut bitmap);
+        for row_idx in 0..rows.len() {
+            let valid = (validity[row_idx >> 3] >> (row_idx & 7)) & 1 != 0;
+            let want = valid && rows[row_idx].starts_with(prefix);
+            let got = (bitmap[row_idx >> 6] >> (row_idx & 63)) & 1 != 0;
+            assert_eq!(got, want, "starts_with({prefix:?}) mismatch at {row_idx}");
+        }
+    }
+    block.filter_between(b"beta", b"zeta", false, true, None, &mut bitmap);
+    for row_idx in 0..rows.len() {
+        let valid = (validity[row_idx >> 3] >> (row_idx & 7)) & 1 != 0;
+        let want =
+            valid && rows[row_idx] > b"beta".as_slice() && rows[row_idx] <= b"zeta".as_slice();
+        let got = (bitmap[row_idx >> 6] >> (row_idx & 63)) & 1 != 0;
+        assert_eq!(got, want, "between mismatch at {row_idx}");
+    }
+}

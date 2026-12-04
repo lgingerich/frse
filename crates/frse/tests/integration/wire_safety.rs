@@ -498,7 +498,11 @@ fn rejects_non_canonical_encodings() {
     assert!(!block.row_eq(0, 1).unwrap());
     assert_eq!(
         FrseBlock::from_bytes(&whole_dict(b"xx"), &ReadOptions::default()).err(),
-        corrupt("WholeDictionary anchor table contains duplicate values")
+        corrupt("WholeDictionary anchor table is not strictly sorted")
+    );
+    assert_eq!(
+        FrseBlock::from_bytes(&whole_dict(b"yx"), &ReadOptions::default()).err(),
+        corrupt("WholeDictionary anchor table is not strictly sorted")
     );
 
     // Direct Nibble16 row of 3 chars over the alphabet "abc" (+ zero padding entries).

@@ -567,13 +567,13 @@ fn wire_early_reject_bad_anchors_and_large_whole_dict_dedup() {
     assert_eq!(valid_ref.total_raw_bytes().unwrap(), anchor_count * 5);
     assert!(!valid_ref.is_materialized());
 
-    // Overwrite the last anchor with the first anchor ("00000") -> duplicate must be rejected.
+    // Overwrite the last anchor with the first anchor ("00000") -> unsorted/duplicate must be rejected.
     let last_offset = anchor_data_start + (anchor_count - 1) * 5;
     wire[last_offset..last_offset + 5].copy_from_slice(b"00000");
     assert_eq!(
         FrseBlock::from_bytes(&wire, &ReadOptions::default()).unwrap_err(),
         CodecError::CorruptBlock {
-            detail: "WholeDictionary anchor table contains duplicate values",
+            detail: "WholeDictionary anchor table is not strictly sorted",
         }
     );
 }

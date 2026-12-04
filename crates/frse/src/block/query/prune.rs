@@ -6,7 +6,7 @@
 //! - Clean `Direct` radix alphabet (`Alphabet16` / `Alphabet64`) and `SkeletonTemplate` character-set /
 //!   format rejection in `O(1)`.
 
-use super::super::{AnchorTable, BlockData, FrseBlock, ResidualData, ZoneMapCache, raw_row_span};
+use super::super::{BlockData, FrseBlock, ResidualData, ZoneMapCache, raw_row_span};
 use crate::codecs::mini_block::{GroupKind, MINI_BLOCK_ROWS, MiniBlockIds};
 use crate::config::{STREAM_BATCH_BYTES, STREAM_BATCH_ROWS};
 use crate::util::bitmap::{is_valid_bit, validity_word};
@@ -93,8 +93,8 @@ impl FrseBlock {
         }
         let validity = self.validity.as_deref();
         match &self.data {
-            BlockData::WholeDictionary { anchors, ids, .. } => {
-                compute_zone_map_whole_dictionary(anchors, ids, self.num_rows, validity)
+            BlockData::WholeDictionary { ids, .. } => {
+                compute_zone_map_whole_dictionary(ids, self.num_rows, validity)
             }
             BlockData::Framed {
                 prefix: None,
@@ -189,8 +189,13 @@ impl FrseBlock {
         if self.valid_count() == 0 {
             return false;
         }
-        // Check O(1) alphabet/skeleton first (avoids computing lazy zone map when rejected!).
-        if let BlockData::Framed {
+        // Check O(log D) sorted dictionary membership or O(1) alphabet/skeleton first (avoids
+        // computing the lazy zone map when rejected!).
+        if let BlockData::WholeDictionary { anchors, .. } = &self.data {
+            if anchors.binary_search(needle).is_err() {
+                return false;
+            }
+        } else if let BlockData::Framed {
             prefix: None,
             residuals,
             ..
@@ -258,6 +263,21 @@ impl FrseBlock {
                 || (lower_bound == upper_bound && !(lower_inclusive && upper_inclusive)))
         {
             return false;
+        }
+        if let BlockData::WholeDictionary { anchors, .. } = &self.data {
+            let lo = match lower {
+                Some((bound, true)) => anchors.partition_point(|entry| entry < bound),
+                Some((bound, false)) => anchors.partition_point(|entry| entry <= bound),
+                None => 0,
+            };
+            let hi = match upper {
+                Some((bound, true)) => anchors.partition_point(|entry| entry <= bound),
+                Some((bound, false)) => anchors.partition_point(|entry| entry < bound),
+                None => anchors.count(),
+            };
+            if lo >= hi {
+                return false;
+            }
         }
         let Some((min_val, max_val)) = self.zone_map_bounds() else {
             return false;
@@ -388,15 +408,18 @@ impl FrseBlock {
     }
 }
 
-/// Track which anchors are referenced by at least one valid row so a NULL-only `""` placeholder
-/// anchor never skews `min_value()`. Stores lightweight anchor indices (zero byte duplication).
+/// Track the minimum and maximum anchor IDs referenced by at least one valid row so a NULL-only
+/// `""` placeholder (or unreferenced wire anchor) never skews `min_value()` / `max_value()`.
+/// Because `WholeDictionary` anchors are strictly sorted, ID order equals lexicographic byte order
+/// (zero allocations, zero byte comparisons).
 fn compute_zone_map_whole_dictionary(
-    anchors: &AnchorTable,
     ids: &MiniBlockIds,
     num_rows: usize,
     validity: Option<&[u8]>,
 ) -> Option<ZoneMapCache> {
-    let mut used_anchors = vec![false; anchors.count()];
+    let mut min_id = u32::MAX;
+    let mut max_id = 0u32;
+    let mut found = false;
     let mut group_ids = [0u32; MINI_BLOCK_ROWS];
     for group_idx in 0..ids.group_count() {
         let count = (num_rows - group_idx * MINI_BLOCK_ROWS).min(MINI_BLOCK_ROWS);
@@ -405,33 +428,26 @@ fn compute_zone_map_whole_dictionary(
             continue;
         }
         match ids.group_kind(group_idx) {
-            GroupKind::Constant(const_id) => used_anchors[const_id as usize] = true,
+            GroupKind::Constant(const_id) => {
+                min_id = min_id.min(const_id);
+                max_id = max_id.max(const_id);
+                found = true;
+            }
             GroupKind::Packed => {
                 ids.unpack_group(group_idx, count, &mut group_ids);
                 let mut active_mask = valid_word;
                 while active_mask != 0 {
                     let lane = active_mask.trailing_zeros() as usize;
-                    used_anchors[group_ids[lane] as usize] = true;
+                    let anchor_id = group_ids[lane];
+                    min_id = min_id.min(anchor_id);
+                    max_id = max_id.max(anchor_id);
+                    found = true;
                     active_mask &= active_mask - 1;
                 }
             }
         }
     }
-    let mut min_entry: Option<(u32, &[u8])> = None;
-    let mut max_entry: Option<(u32, &[u8])> = None;
-    for (anchor_idx, &is_used) in used_anchors.iter().enumerate() {
-        if !is_used {
-            continue;
-        }
-        let anchor_slice = anchors.slice(anchor_idx);
-        if min_entry.is_none_or(|(_, current)| anchor_slice < current) {
-            min_entry = Some((anchor_idx as u32, anchor_slice));
-        }
-        if max_entry.is_none_or(|(_, current)| anchor_slice > current) {
-            max_entry = Some((anchor_idx as u32, anchor_slice));
-        }
-    }
-    Some(ZoneMapCache::WholeDictAnchors(min_entry?.0, max_entry?.0))
+    found.then_some(ZoneMapCache::WholeDictAnchors(min_id, max_id))
 }
 
 /// Find `(min, max)` spans directly in `Direct + Raw` payload (zero byte duplication).

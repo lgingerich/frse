@@ -148,7 +148,7 @@ impl TryFrom<u8> for ResidualMode {
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AnchorMode {
-    /// Whole-value dictionary (compressed anchor table + `O(1)` 64-row RLE/bit-packed IDs).
+    /// Whole-value dictionary (lexicographically sorted, optionally compressed anchor table + `O(1)` 64-row RLE/bit-packed IDs).
     WholeDictionary = 0,
     /// Stride-8 local prefix frame (every 8th row is an anchor; others share prefix + residual).
     Stride8Prefix = 1,
@@ -185,6 +185,7 @@ impl TryFrom<u8> for AnchorMode {
 
 /// Zero-copy dictionary export handle for [`AnchorMode::WholeDictionary`] blocks.
 ///
+/// Dictionary entries are guaranteed to be strictly sorted in unsigned byte lexicographic order.
 /// Allows columnar query engines (Arrow `DictionaryArray<UInt32Type>`, DuckDB, Velox) to
 /// consume the deduplicated dictionary values directly without materializing expanded row strings
 /// and unpack compact `u32` row IDs on demand.
@@ -676,6 +677,39 @@ impl AnchorTable {
             }
             hashes
         })
+    }
+
+    /// Binary-search a strictly sorted [`AnchorTable`] (`WholeDictionary`) for `needle`.
+    #[inline]
+    pub(super) fn binary_search(&self, needle: &[u8]) -> Result<usize, usize> {
+        let mut lo = 0usize;
+        let mut hi = self.count();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            match self.slice(mid).cmp(needle) {
+                Ordering::Less => lo = mid + 1,
+                Ordering::Greater => hi = mid,
+                Ordering::Equal => return Ok(mid),
+            }
+        }
+        Err(lo)
+    }
+
+    /// Return the first index in `0..=self.count()` for which `pred(anchor)` is `false` on a
+    /// strictly sorted [`AnchorTable`] (`WholeDictionary`).
+    #[inline]
+    pub(super) fn partition_point(&self, mut pred: impl FnMut(&[u8]) -> bool) -> usize {
+        let mut lo = 0usize;
+        let mut hi = self.count();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if pred(self.slice(mid)) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
     }
 }
 

@@ -11,7 +11,7 @@ The `frse` library (`crates/frse/`) implements **FRSE** (*Framed Residual String
 Every `FrseBlock` is the composition of two orthogonal, block-uniform layers plus optional canonical extension sections (`ext_flags`):
 
 1. **Stage 1 — 1-Hop Anchor Frame (`AnchorMode`, 2 bits):**
-   - `WholeDictionary = 0`: Whole-value dictionary (optionally `Symbol`-compressed anchor table) + `O(1)` 64-row RLE/bit-packed `MiniBlockIds`. Residual mode is always `Empty`. Supports zero-copy direct dictionary export (`WholeDictionaryExport`), enabling zero-string-copy Arrow `DictionaryArray` and `StringViewArray` construction in `frse-arrow`.
+   - `WholeDictionary = 0`: Whole-value dictionary (strictly lexicographically sorted, optionally `Symbol`-compressed anchor table) + `O(1)` 64-row RLE/bit-packed `MiniBlockIds`. Residual mode is always `Empty`. Sorted anchors enable zero-allocation wire validation, `O(1)` ID-based `compare_rows`, `O(log D)` exact dictionary pruning and ID-range filtering, and zero-copy direct dictionary export (`WholeDictionaryExport`) for Arrow `DictionaryArray` and `StringViewArray` construction in `frse-arrow`.
    - `Stride8Prefix = 1`: Local/sorted prefix frame (`anchor_id = row >> 3`, compact `u16` per-row prefix length).
    - `PrefixDictionary = 2`: Global/unsorted prefix dictionary mined via exact LCP intervals on a contiguous block sample (up to 255 prefix-free prefixes; anchor `0 = ""`, exact full-anchor match in `1B/row` with zero sentinel or `prefix_lens` array).
    - `Direct = 3`: Identity frame (zero prefix framing overhead).

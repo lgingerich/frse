@@ -935,16 +935,8 @@ impl FrseBlock {
         if left_row_id == right_row_id {
             return Ok(Some(Ordering::Equal));
         }
-        if let BlockData::WholeDictionary { anchors, ids, .. } = &self.data {
-            let (anchor_idx_a, anchor_idx_b) = (
-                ids.get(left_row_id) as usize,
-                ids.get(right_row_id) as usize,
-            );
-            return Ok(Some(if anchor_idx_a == anchor_idx_b {
-                Ordering::Equal
-            } else {
-                anchors.slice(anchor_idx_a).cmp(anchors.slice(anchor_idx_b))
-            }));
+        if let BlockData::WholeDictionary { ids, .. } = &self.data {
+            return Ok(Some(ids.get(left_row_id).cmp(&ids.get(right_row_id))));
         }
         Ok(Some(self.with_decoded_valid_row(left_row_id, |row_a| {
             self.with_decoded_valid_row(right_row_id, |row_b| row_a.cmp(row_b))

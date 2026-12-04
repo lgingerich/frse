@@ -45,14 +45,6 @@ pub(crate) const WHOLE_DICT_MAX_DISTINCT_PCT: usize = 65;
 /// distinct entries reach [`WHOLE_DICT_FALLBACK_MIN_ROWS`].
 pub(crate) const WHOLE_DICT_MAX_ANCHOR_BYTES: usize = 16 * 1024 * 1024;
 
-/// Anchor-count threshold above which untrusted `WholeDictionary` wire duplicate detection switches from
-/// a `HashSet<&[u8]>` to a compact 4 B/entry sorted index scan (`<= 4x` wire bytes).
-pub(crate) const WHOLE_DICT_HASH_DEDUP_LIMIT: usize = 65_536;
-
-/// Initial capacity cap for the `WholeDictionary` wire duplicate-check `HashSet` so crafted early
-/// duplicates fail before reserving memory proportional to `anchor_count`.
-pub(crate) const WHOLE_DICT_HASH_INIT_CAP: usize = 1024;
-
 /// Maximum rows decoded per streaming scratch batch in internal scans (`hash_all_with` and
 /// `compute_zone_map_framed`).
 pub(crate) const STREAM_BATCH_ROWS: usize = 2048;

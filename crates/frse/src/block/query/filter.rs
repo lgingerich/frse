@@ -33,7 +33,8 @@ use crate::util::bitmap::{
 };
 use crate::util::bytes::{
     ascii_contains_ignore_case, ascii_ends_with_ignore_case, ascii_eq_ignore_case,
-    ascii_starts_with_ignore_case, find_substring_pos, lcp_len, slice_contains,
+    ascii_starts_with_ignore_case, find_substring_pos, lcp_len, next_prefix_upper_bound,
+    slice_contains,
 };
 
 /// Maximum needle count for linear `IN` membership probing before building a `HashSet`.
@@ -669,14 +670,22 @@ impl FrseBlock {
             return;
         }
         if let BlockData::WholeDictionary { anchors, ids, .. } = &self.data {
-            broadcast_whole_dictionary_hits(
-                anchors,
+            let lo = anchors.partition_point(|anchor_slice| anchor_slice < prefix_needle);
+            let hi = match next_prefix_upper_bound(prefix_needle) {
+                Some(upper) => {
+                    anchors.partition_point(|anchor_slice| anchor_slice < upper.as_slice())
+                }
+                None => anchors.count(),
+            };
+            filter_id_range_whole_dictionary(
                 ids,
                 self.num_rows,
+                anchors.count(),
+                lo as u32,
+                hi as u32,
                 selection_mask,
                 validity,
                 output_bitmap,
-                |anchor_slice| anchor_slice.starts_with(prefix_needle),
             );
             return;
         }
@@ -1101,27 +1110,29 @@ impl FrseBlock {
         }
         let validity = self.validity.as_deref();
         if let BlockData::WholeDictionary { anchors, ids, .. } = &self.data {
-            let lower_op = if inclusive_lower {
-                CompareOp::Ge
-            } else {
-                CompareOp::Gt
-            };
-            let upper_op = if inclusive_upper {
-                CompareOp::Le
-            } else {
-                CompareOp::Lt
-            };
-            broadcast_whole_dictionary_hits(
-                anchors,
+            let lo = anchors.partition_point(|anchor_slice| {
+                if inclusive_lower {
+                    anchor_slice < lower
+                } else {
+                    anchor_slice <= lower
+                }
+            });
+            let hi = anchors.partition_point(|anchor_slice| {
+                if inclusive_upper {
+                    anchor_slice <= upper
+                } else {
+                    anchor_slice < upper
+                }
+            });
+            filter_id_range_whole_dictionary(
                 ids,
                 self.num_rows,
+                anchors.count(),
+                lo as u32,
+                hi as u32,
                 selection_mask,
                 validity,
                 output_bitmap,
-                |anchor_slice| {
-                    lower_op.matches(anchor_slice.cmp(lower))
-                        && upper_op.matches(anchor_slice.cmp(upper))
-                },
             );
             return;
         }
@@ -1173,14 +1184,41 @@ impl FrseBlock {
             }
         }
         if let BlockData::WholeDictionary { anchors, ids, .. } = &self.data {
-            broadcast_whole_dictionary_hits(
-                anchors,
+            let (lo, hi) = match op {
+                CompareOp::Lt => (
+                    0,
+                    anchors.partition_point(|anchor_slice| anchor_slice < bound),
+                ),
+                CompareOp::Le => (
+                    0,
+                    anchors.partition_point(|anchor_slice| anchor_slice <= bound),
+                ),
+                CompareOp::Gt => (
+                    anchors.partition_point(|anchor_slice| anchor_slice <= bound),
+                    anchors.count(),
+                ),
+                CompareOp::Ge => (
+                    anchors.partition_point(|anchor_slice| anchor_slice < bound),
+                    anchors.count(),
+                ),
+                CompareOp::Eq => match anchors.binary_search(bound) {
+                    Ok(idx) => (idx, idx + 1),
+                    Err(_) => (0, 0),
+                },
+                CompareOp::Ne => {
+                    self.filter_ne(bound, selection_mask, output_bitmap);
+                    return;
+                }
+            };
+            filter_id_range_whole_dictionary(
                 ids,
                 self.num_rows,
+                anchors.count(),
+                lo as u32,
+                hi as u32,
                 selection_mask,
                 validity,
                 output_bitmap,
-                |anchor_slice| op.matches(anchor_slice.cmp(bound)),
             );
             return;
         }
@@ -2669,12 +2707,27 @@ fn filter_eq_whole_dictionary(
     validity: Option<&[u8]>,
     output_bitmap: &mut [u64],
 ) {
-    let Some(target_id) = (0..anchors.count())
-        .find(|&anchor_idx| anchors.slice(anchor_idx) == needle)
-        .map(|anchor_idx| anchor_idx as u32)
-    else {
+    let Ok(target_idx) = anchors.binary_search(needle) else {
         return;
     };
+    filter_id_eq_whole_dictionary(
+        ids,
+        num_rows,
+        target_idx as u32,
+        selection_mask,
+        validity,
+        output_bitmap,
+    );
+}
+
+fn filter_id_eq_whole_dictionary(
+    ids: &MiniBlockIds,
+    num_rows: usize,
+    target_id: u32,
+    selection_mask: Option<&[u64]>,
+    validity: Option<&[u8]>,
+    output_bitmap: &mut [u64],
+) {
     let masked = selection_mask.is_some() || validity.is_some();
     if ids.bit_width() == 8 {
         let target_u8 = target_id as u8;
@@ -2740,6 +2793,94 @@ fn filter_eq_whole_dictionary(
                 let mut bits = 0u64;
                 for (lane, &anchor_id) in group_ids.iter().take(count).enumerate() {
                     if anchor_id == target_id {
+                        bits |= 1u64 << lane;
+                    }
+                }
+                *out_word = bits & active_bits;
+            }
+        }
+    }
+}
+
+/// Match every active `WholeDictionary` row whose dictionary ID falls in `[lo, hi)` without
+/// allocating a per-anchor hit table.
+#[allow(clippy::too_many_arguments)]
+fn filter_id_range_whole_dictionary(
+    ids: &MiniBlockIds,
+    num_rows: usize,
+    anchor_count: usize,
+    lo: u32,
+    hi: u32,
+    selection_mask: Option<&[u64]>,
+    validity: Option<&[u8]>,
+    output_bitmap: &mut [u64],
+) {
+    if lo >= hi {
+        return;
+    }
+    if lo == 0 && (hi as usize) == anchor_count {
+        fill_active_bits(output_bitmap, selection_mask, validity, num_rows);
+        return;
+    }
+    if hi - lo == 1 {
+        filter_id_eq_whole_dictionary(ids, num_rows, lo, selection_mask, validity, output_bitmap);
+        return;
+    }
+    let masked = selection_mask.is_some() || validity.is_some();
+    if ids.bit_width() == 8 {
+        let lo_u8 = lo as u8;
+        let hi_incl_u8 = (hi - 1) as u8;
+        for (group_idx, out_word) in output_bitmap.iter_mut().enumerate().take(ids.group_count()) {
+            let count = (num_rows - group_idx * MINI_BLOCK_ROWS).min(MINI_BLOCK_ROWS);
+            let active_bits = if masked {
+                let active = active_word(selection_mask, validity, group_idx, num_rows);
+                if active == 0 {
+                    continue;
+                }
+                active
+            } else {
+                word_tail_mask(count)
+            };
+            match ids.group_kind(group_idx) {
+                GroupKind::Constant(const_id) if const_id >= lo && const_id < hi => {
+                    *out_word = active_bits;
+                }
+                GroupKind::Constant(_) => {}
+                GroupKind::Packed => {
+                    let mut bits = 0u64;
+                    for (lane, &byte) in ids.packed_u8_group(group_idx, count).iter().enumerate() {
+                        if byte >= lo_u8 && byte <= hi_incl_u8 {
+                            bits |= 1u64 << lane;
+                        }
+                    }
+                    *out_word = bits & active_bits;
+                }
+            }
+        }
+        return;
+    }
+    let mut group_ids = [0u32; MINI_BLOCK_ROWS];
+    for (group_idx, out_word) in output_bitmap.iter_mut().enumerate().take(ids.group_count()) {
+        let count = (num_rows - group_idx * MINI_BLOCK_ROWS).min(MINI_BLOCK_ROWS);
+        let active_bits = if masked {
+            let active = active_word(selection_mask, validity, group_idx, num_rows);
+            if active == 0 {
+                continue;
+            }
+            active
+        } else {
+            word_tail_mask(count)
+        };
+        match ids.group_kind(group_idx) {
+            GroupKind::Constant(const_id) if const_id >= lo && const_id < hi => {
+                *out_word = active_bits;
+            }
+            GroupKind::Constant(_) => {}
+            GroupKind::Packed => {
+                ids.unpack_group(group_idx, count, &mut group_ids);
+                let mut bits = 0u64;
+                for (lane, &anchor_id) in group_ids.iter().take(count).enumerate() {
+                    if anchor_id >= lo && anchor_id < hi {
                         bits |= 1u64 << lane;
                     }
                 }
@@ -2904,7 +3045,7 @@ mod tests {
         offsets.push(0);
         let mut max_len = 0usize;
         for anchor_idx in 0..count {
-            let entry = format!("v{anchor_idx}");
+            let entry = format!("v{anchor_idx:05}");
             max_len = max_len.max(entry.len());
             data.extend_from_slice(entry.as_bytes());
             offsets.push(data.len() as u32);
@@ -2952,9 +3093,9 @@ mod tests {
 
             let mut bitmap = Vec::new();
             for probe in [
-                b"v0".to_vec(),
-                format!("v{mid_id}").into_bytes(),
-                format!("v{last_id}").into_bytes(),
+                b"v00000".to_vec(),
+                format!("v{mid_id:05}").into_bytes(),
+                format!("v{last_id:05}").into_bytes(),
                 b"__absent__".to_vec(),
             ] {
                 init_bitmap(&mut bitmap, row_ids.len());

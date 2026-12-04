@@ -5,7 +5,6 @@
 //! [`FrseBlock::to_bytes`] (`Vec<u8>`) and [`FrseBlock::compute_wire_bytes`] ([`CountingSink`]),
 //! guaranteeing `compressed_bytes() == to_bytes().len()` by construction.
 
-use std::collections::HashSet;
 use std::sync::{Arc, OnceLock};
 
 use super::{
@@ -16,9 +15,7 @@ use super::{
 use crate::codecs::mini_block::{GroupKind, MINI_BLOCK_ROWS, MiniBlockIds};
 use crate::codecs::radix::{Alphabet16, Alphabet64, RadixExceptions, SkeletonTemplate};
 use crate::codecs::symbol::{SeedDictionary, SymbolTable};
-use crate::config::{
-    DECODE_BUFFER_PADDING, DecodeLimits, WHOLE_DICT_HASH_DEDUP_LIMIT, WHOLE_DICT_HASH_INIT_CAP,
-};
+use crate::config::{DECODE_BUFFER_PADDING, DecodeLimits};
 use crate::errors::CodecError;
 use crate::util::bitmap::{is_valid_bit, validity_word};
 use crate::util::crc32c::crc32c;
@@ -850,80 +847,30 @@ fn write_anchor_table(anchors: &AnchorTable, out: &mut impl WireSink) {
     out.extend_bytes(wire);
 }
 
-/// Validate `WholeDictionary` anchor uniqueness and compute `max_len` with bounded auxiliary memory.
-///
-/// - Pigeonhole pre-checks reject `> 1` empty anchors, `> 256` 1-byte anchors, or `> 65_536`
-///   2-byte anchors in zero bytes of extra memory.
-/// - Moderate tables (`<= WHOLE_DICT_HASH_DEDUP_LIMIT`) grow a `HashSet` lazily from a small
-///   initial capacity (`<= WHOLE_DICT_HASH_INIT_CAP`), failing fast on early duplicates.
-/// - Large tables probe the first `WHOLE_DICT_HASH_INIT_CAP` anchors for early duplicates, then
-///   sort compact 4-byte `u32` indices (`~7x` smaller than `HashSet<&[u8]>`).
-fn validate_whole_dictionary_unique(
+/// Validate that `WholeDictionary` anchors are strictly sorted in unsigned byte lexicographic
+/// order (proving uniqueness and enabling `O(log D)` queries) and compute `max_len` in zero
+/// auxiliary memory.
+fn validate_whole_dictionary_sorted(
     data: &[u8],
     offsets: &[u32],
     anchor_count: usize,
 ) -> Result<usize, CodecError> {
-    let mut max_len = 0usize;
-    let mut empty_count = 0usize;
-    let mut len1_count = 0usize;
-    let mut len2_count = 0usize;
-    for pair in offsets.windows(2) {
-        let entry_len = (pair[1] - pair[0]) as usize;
-        max_len = max_len.max(entry_len);
-        match entry_len {
-            0 => empty_count += 1,
-            1 => len1_count += 1,
-            2 => len2_count += 1,
-            _ => {}
-        }
+    if anchor_count == 0 {
+        return Ok(0);
     }
-    if empty_count > 1 || len1_count > 256 || len2_count > 65_536 {
-        return Err(CodecError::CorruptBlock {
-            detail: "WholeDictionary anchor table contains duplicate values",
-        });
-    }
-    if anchor_count <= 1 {
-        return Ok(max_len);
-    }
-
     let anchor_slice =
         |idx: usize| -> &[u8] { &data[offsets[idx] as usize..offsets[idx + 1] as usize] };
-
-    if anchor_count <= WHOLE_DICT_HASH_DEDUP_LIMIT {
-        let mut seen = HashSet::with_capacity(anchor_count.min(WHOLE_DICT_HASH_INIT_CAP));
-        for anchor_id in 0..anchor_count {
-            if !seen.insert(anchor_slice(anchor_id)) {
-                return Err(CodecError::CorruptBlock {
-                    detail: "WholeDictionary anchor table contains duplicate values",
-                });
-            }
-        }
-        return Ok(max_len);
-    }
-
-    // Quick bounded HashSet probe to catch early duplicates in O(1) memory/time.
-    let probe_count = anchor_count.min(WHOLE_DICT_HASH_INIT_CAP);
-    let mut probe = HashSet::with_capacity(probe_count);
-    for anchor_id in 0..probe_count {
-        if !probe.insert(anchor_slice(anchor_id)) {
+    let mut prev = anchor_slice(0);
+    let mut max_len = prev.len();
+    for anchor_id in 1..anchor_count {
+        let current = anchor_slice(anchor_id);
+        if prev >= current {
             return Err(CodecError::CorruptBlock {
-                detail: "WholeDictionary anchor table contains duplicate values",
+                detail: "WholeDictionary anchor table is not strictly sorted",
             });
         }
-    }
-    drop(probe);
-
-    // Compact 4B/entry index sort for very large anchor tables.
-    let mut order: Vec<u32> = (0..anchor_count as u32).collect();
-    order.sort_unstable_by(|&left_id, &right_id| {
-        anchor_slice(left_id as usize).cmp(anchor_slice(right_id as usize))
-    });
-    for pair in order.windows(2) {
-        if anchor_slice(pair[0] as usize) == anchor_slice(pair[1] as usize) {
-            return Err(CodecError::CorruptBlock {
-                detail: "WholeDictionary anchor table contains duplicate values",
-            });
-        }
+        max_len = max_len.max(current.len());
+        prev = current;
     }
     Ok(max_len)
 }
@@ -1009,7 +956,7 @@ pub(super) fn read_anchor_table(
     };
 
     let max_len = if anchor_mode == AnchorMode::WholeDictionary {
-        validate_whole_dictionary_unique(&data, &offsets, anchor_count)?
+        validate_whole_dictionary_sorted(&data, &offsets, anchor_count)?
     } else {
         offsets
             .windows(2)

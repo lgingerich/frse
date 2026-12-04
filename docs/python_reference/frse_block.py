@@ -177,6 +177,13 @@ def _encode_whole_dictionary(rows: list[bytes], sampled_rows: int) -> MiniFrseBl
             unique_to_id[row] = anchor_id
             anchors.append(row)
         ids.append(anchor_id)
+    if len(anchors) > 1:
+        order = sorted(range(len(anchors)), key=anchors.__getitem__)
+        remap = [0] * len(anchors)
+        for new_id, old_id in enumerate(order):
+            remap[old_id] = new_id
+        anchors = [anchors[old_id] for old_id in order]
+        ids = [remap[anchor_id] for anchor_id in ids]
     return MiniFrseBlock(
         anchor_mode=AnchorMode.WHOLE_DICTIONARY,
         row_count=len(rows),

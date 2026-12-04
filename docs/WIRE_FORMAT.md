@@ -148,7 +148,7 @@ Additional header invariants:
 - `anchor_lens: compact_u32_slice(n_anchors)`
 - `wire_len: u32 LE`
 - `wire_bytes: [u8; wire_len]` (raw concatenation if `anchor_compressed == 0`, else `Symbol`-encoded stream decoding to `sum(anchor_lens)` bytes).
-- For `WholeDictionary`, all anchor byte slices MUST be distinct (no duplicates).
+- For `WholeDictionary`, anchor byte slices MUST be strictly sorted in unsigned byte lexicographic order (`anchor[0] < anchor[1] < ... < anchor[n - 1]`), which guarantees uniqueness.
 
 ### 2.6 `MiniBlockIds` (64-Row Groups)
 

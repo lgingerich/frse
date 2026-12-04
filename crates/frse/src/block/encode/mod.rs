@@ -198,6 +198,53 @@ struct WholeDictionaryDedup {
     max_anchor_len: usize,
 }
 
+/// Sort deduplicated `WholeDictionary` anchors in strict unsigned byte lexicographic order and
+/// remap `ids` accordingly. Skips sorting/copying when the anchors are already strictly ascending.
+fn sort_whole_dictionary_anchors(dedup: &mut WholeDictionaryDedup) {
+    let distinct = dedup.anchor_offsets.len().saturating_sub(1);
+    if distinct <= 1 {
+        return;
+    }
+    fn slice_at<'a>(data: &'a [u8], offsets: &[u32], id: usize) -> &'a [u8] {
+        &data[offsets[id] as usize..offsets[id + 1] as usize]
+    }
+    let already_sorted = (1..distinct).all(|idx| {
+        slice_at(&dedup.anchor_data, &dedup.anchor_offsets, idx - 1)
+            < slice_at(&dedup.anchor_data, &dedup.anchor_offsets, idx)
+    });
+    if already_sorted {
+        return;
+    }
+
+    let mut order: Vec<u32> = (0..distinct as u32).collect();
+    order.sort_unstable_by(|&left_id, &right_id| {
+        slice_at(&dedup.anchor_data, &dedup.anchor_offsets, left_id as usize).cmp(slice_at(
+            &dedup.anchor_data,
+            &dedup.anchor_offsets,
+            right_id as usize,
+        ))
+    });
+
+    let mut remap = vec![0u32; distinct];
+    let mut sorted_data = Vec::with_capacity(dedup.anchor_data.len());
+    let mut sorted_offsets = Vec::with_capacity(distinct + 1);
+    sorted_offsets.push(0u32);
+    for (new_id, &old_id) in order.iter().enumerate() {
+        remap[old_id as usize] = new_id as u32;
+        sorted_data.extend_from_slice(slice_at(
+            &dedup.anchor_data,
+            &dedup.anchor_offsets,
+            old_id as usize,
+        ));
+        sorted_offsets.push(sorted_data.len() as u32);
+    }
+    for row_anchor_id in &mut dedup.ids {
+        *row_anchor_id = remap[*row_anchor_id as usize];
+    }
+    dedup.anchor_data = sorted_data;
+    dedup.anchor_offsets = sorted_offsets;
+}
+
 impl FrseBlock {
     pub(super) fn encode_source<'a, R: OwnedRowSource<'a>>(
         rows: R,
@@ -414,16 +461,17 @@ impl FrseBlock {
         scratch: Option<&mut SymbolScratchSlot>,
     ) -> Result<Self, R> {
         let num_rows = rows.len();
-        let Some(WholeDictionaryDedup {
+        let Some(mut dedup) = Self::deduplicate_whole_dictionary_rows(&rows) else {
+            return Err(rows);
+        };
+        sort_whole_dictionary_anchors(&mut dedup);
+        let WholeDictionaryDedup {
             mut anchor_data,
             mut anchor_offsets,
             ids,
             total_raw,
             max_anchor_len,
-        }) = Self::deduplicate_whole_dictionary_rows(&rows)
-        else {
-            return Err(rows);
-        };
+        } = dedup;
 
         let distinct = anchor_offsets.len() - 1;
         let Some(mini_ids) = MiniBlockIds::encode(&ids, distinct) else {
