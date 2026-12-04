@@ -53,12 +53,16 @@ pub(super) const WIRE_MIN_CHECKSUMMED_BYTES: usize = WIRE_HEADER_BYTES + WIRE_CH
 pub(super) const EXT_HAS_NULLS: u8 = 0x01;
 /// `ext_flags` bit 1: block carries a trailing 4-byte little-endian CRC32C checksum.
 pub(super) const EXT_HAS_CHECKSUM: u8 = 0x02;
-pub(super) const EXT_KNOWN_MASK: u8 = EXT_HAS_NULLS | EXT_HAS_CHECKSUM;
+/// `ext_flags` bit 2: `WholeDictionary` `AnchorTable` wire payload is front-coded (`lcp_lens` +
+/// adjacent-prefix-stripped suffixes, optionally `SymbolTable`-compressed).
+pub(super) const EXT_ANCHOR_FRONT_CODED: u8 = 0x04;
+pub(super) const EXT_KNOWN_MASK: u8 = EXT_HAS_NULLS | EXT_HAS_CHECKSUM | EXT_ANCHOR_FRONT_CODED;
 
 const _: () = assert!(WIRE_HEADER_BYTES == 11);
 const _: () = assert!(WIRE_CHECKSUM_BYTES == 4);
 const _: () = assert!(WIRE_MIN_CHECKSUMMED_BYTES == WIRE_HEADER_BYTES + WIRE_CHECKSUM_BYTES);
 const _: () = assert!((EXT_HAS_NULLS & EXT_HAS_CHECKSUM) == 0);
+const _: () = assert!(((EXT_HAS_NULLS | EXT_HAS_CHECKSUM) & EXT_ANCHOR_FRONT_CODED) == 0);
 
 /// Reusable encode/decode scratch workspace eliminating thread-local scratch allocations.
 ///
@@ -608,9 +612,14 @@ pub(super) struct AnchorTable {
     pub(super) offsets: Vec<u32>,
     /// Lazily computed FNV-1a hashes per anchor (populated on first `WholeDictionary::hash_row` call).
     pub(super) hashes: OnceLock<Vec<u64>>,
-    /// Compressed wire bytes when `SymbolTable`-compressed; `None` when stored uncompressed on the
-    /// wire (serialized straight from `&data[..raw_len]`, avoiding a duplicate buffer).
+    /// Compressed wire bytes when `SymbolTable`-compressed (`Symbol`-encoded full anchors when
+    /// `!front_coded`, or `Symbol`-encoded suffixes when `front_coded`); `None` when stored
+    /// uncompressed on the wire.
     pub(super) wire_compressed: Option<Vec<u8>>,
+    /// Pre-serialized `CompactU32[D - 1]` LCP length stream when `WholeDictionary` anchors are
+    /// front-coded on the wire (`EXT_ANCHOR_FRONT_CODED`); `None` when not front-coded. In memory
+    /// `data` is always flat and uncompressed.
+    pub(super) front_coded_lcp_wire: Option<Vec<u8>>,
     /// Maximum byte length of any anchor in this table.
     pub(super) max_len: usize,
 }
@@ -626,6 +635,7 @@ impl Clone for AnchorTable {
             offsets: self.offsets.clone(),
             hashes,
             wire_compressed: self.wire_compressed.clone(),
+            front_coded_lcp_wire: self.front_coded_lcp_wire.clone(),
             max_len: self.max_len,
         }
     }
@@ -652,6 +662,11 @@ impl AnchorTable {
     #[inline(always)]
     pub(super) const fn is_wire_compressed(&self) -> bool {
         self.wire_compressed.is_some()
+    }
+
+    #[inline(always)]
+    pub(super) const fn is_front_coded(&self) -> bool {
+        self.front_coded_lcp_wire.is_some()
     }
 
     #[inline(always)]

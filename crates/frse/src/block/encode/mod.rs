@@ -28,7 +28,9 @@ use crate::config::{
 use crate::util::bytes::lcp_len;
 use crate::util::input::RowSource;
 use crate::util::shrink_if_oversized;
-use crate::util::wire::compact_u32_lens_wire_bytes;
+use crate::util::wire::{
+    compact_u32_lens_wire_bytes, compact_u32_lens_wire_bytes_for, write_compact_u32_slice,
+};
 
 /// Selected symbol dictionary & encoder (either a borrowed external [`SeedDictionary`] or a
 /// freshly trained per-block dictionary).
@@ -509,8 +511,12 @@ impl FrseBlock {
             })
             .collect();
 
-        let (mut wire_compressed, final_dict, final_seed_fingerprint) =
-            compress_anchors_standalone(&anchor_data, &anchor_slices, config, seed, scratch);
+        let compressed_anchors =
+            compress_whole_dictionary_anchors(&anchor_data, &anchor_slices, config, seed, scratch);
+        let mut wire_compressed = compressed_anchors.wire_compressed;
+        let final_dict = compressed_anchors.symbol_table;
+        let final_seed_fingerprint = compressed_anchors.seed_fingerprint;
+        let front_coded_lcp_wire = compressed_anchors.front_coded_lcp_wire;
         drop(anchor_slices);
 
         anchor_data.resize(anchor_data.len() + DECODE_BUFFER_PADDING, 0);
@@ -525,6 +531,7 @@ impl FrseBlock {
             offsets: anchor_offsets,
             hashes: OnceLock::new(),
             wire_compressed,
+            front_coded_lcp_wire,
             max_len: max_anchor_len,
         };
 
@@ -621,6 +628,7 @@ impl FrseBlock {
                 offsets: anchor_offsets,
                 hashes: OnceLock::new(),
                 wire_compressed,
+                front_coded_lcp_wire: None,
                 max_len: max_anchor_len,
             },
             index: PrefixIndex::Stride8 { prefix_lens },
@@ -747,6 +755,7 @@ impl FrseBlock {
                 offsets: anchor_offsets,
                 hashes: OnceLock::new(),
                 wire_compressed,
+                front_coded_lcp_wire: None,
                 max_len: max_anchor_len,
             },
             index: PrefixIndex::Dictionary { row_anchors },
@@ -1013,6 +1022,114 @@ fn encode_prefix_frame_payload<'a, R: RowSource<'a>>(
         final_dict,
         final_seed_fingerprint,
     )
+}
+
+/// Compress strictly sorted `WholeDictionary` anchors, applying wire-only front-coding
+/// (`EXT_ANCHOR_FRONT_CODED`) before optional `SymbolTable` compression whenever adjacent shared
+/// prefixes strictly reduce total wire bytes.
+struct WholeDictAnchorCompression {
+    wire_compressed: Option<Vec<u8>>,
+    symbol_table: Option<Arc<SymbolTable>>,
+    seed_fingerprint: Option<u128>,
+    front_coded_lcp_wire: Option<Vec<u8>>,
+}
+
+fn compress_whole_dictionary_anchors(
+    anchor_data: &[u8],
+    anchor_slices: &[&[u8]],
+    config: &CodecConfig,
+    seed: Option<&SeedDictionary>,
+    scratch: Option<&mut SymbolScratchSlot>,
+) -> WholeDictAnchorCompression {
+    let distinct = anchor_slices.len();
+    if distinct < 2 || anchor_data.is_empty() {
+        let (wire_compressed, symbol_table, seed_fingerprint) =
+            compress_anchors_standalone(anchor_data, anchor_slices, config, seed, scratch);
+        return WholeDictAnchorCompression {
+            wire_compressed,
+            symbol_table,
+            seed_fingerprint,
+            front_coded_lcp_wire: None,
+        };
+    }
+
+    let mut lcp_lens = Vec::with_capacity(distinct - 1);
+    let mut total_lcp = 0usize;
+    let mut max_lcp = 0usize;
+    for idx in 1..distinct {
+        let shared = lcp_len(anchor_slices[idx - 1], anchor_slices[idx]);
+        lcp_lens.push(shared as u32);
+        total_lcp += shared;
+        max_lcp = max_lcp.max(shared);
+    }
+    let lcp_wire_bytes = compact_u32_lens_wire_bytes_for(distinct - 1, max_lcp as u32);
+    if total_lcp <= lcp_wire_bytes {
+        let (wire_compressed, symbol_table, seed_fingerprint) =
+            compress_anchors_standalone(anchor_data, anchor_slices, config, seed, scratch);
+        return WholeDictAnchorCompression {
+            wire_compressed,
+            symbol_table,
+            seed_fingerprint,
+            front_coded_lcp_wire: None,
+        };
+    }
+
+    let encode_lcp_wire = |lens: &[u32]| {
+        let mut buf = Vec::with_capacity(lcp_wire_bytes);
+        write_compact_u32_slice(lens, &mut buf);
+        buf
+    };
+
+    let front_coded_raw_wire = lcp_wire_bytes + (anchor_data.len() - total_lcp);
+    // When LCP removes >3x its own metadata overhead (or when `SymbolTable` won't run on tiny
+    // unseeded tables), front-code first and optionally `Symbol`-compress the shorter suffixes.
+    if total_lcp > lcp_wire_bytes * 3 || (anchor_data.len() < 128 && seed.is_none()) {
+        let mut suffix_data = Vec::with_capacity(anchor_data.len() - total_lcp);
+        let mut suffix_slices = Vec::with_capacity(distinct);
+        suffix_data.extend_from_slice(anchor_slices[0]);
+        suffix_slices.push(anchor_slices[0]);
+        for idx in 1..distinct {
+            let shared = lcp_lens[idx - 1] as usize;
+            let suffix = &anchor_slices[idx][shared..];
+            suffix_data.extend_from_slice(suffix);
+            suffix_slices.push(suffix);
+        }
+        let (wire_compressed, symbol_table, seed_fingerprint) =
+            compress_anchors_standalone(&suffix_data, &suffix_slices, config, seed, scratch);
+        return WholeDictAnchorCompression {
+            wire_compressed,
+            symbol_table,
+            seed_fingerprint,
+            front_coded_lcp_wire: Some(encode_lcp_wire(&lcp_lens)),
+        };
+    }
+
+    // Marginal-LCP band (`1x < total_lcp / lcp_wire <= 3x`): try plain `Symbol` first so short
+    // prefixes can fuse into multi-byte symbols; fall back to front-coded raw if plain `Symbol`
+    // does not beat it.
+    let (wire_compressed, symbol_table, seed_fingerprint) =
+        compress_anchors_standalone(anchor_data, anchor_slices, config, seed, scratch);
+    if let (Some(compressed), Some(table)) = (&wire_compressed, &symbol_table) {
+        let dict_overhead = if seed_fingerprint.is_some() {
+            16
+        } else {
+            table.wire_bytes()
+        };
+        if dict_overhead + compressed.len() < front_coded_raw_wire {
+            return WholeDictAnchorCompression {
+                wire_compressed,
+                symbol_table,
+                seed_fingerprint,
+                front_coded_lcp_wire: None,
+            };
+        }
+    }
+    WholeDictAnchorCompression {
+        wire_compressed: None,
+        symbol_table: None,
+        seed_fingerprint: None,
+        front_coded_lcp_wire: Some(encode_lcp_wire(&lcp_lens)),
+    }
 }
 
 /// Compress standalone `anchor_data` (used by `WholeDictionary` and by `PrefixFrame` blocks whose

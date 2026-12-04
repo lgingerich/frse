@@ -28,8 +28,9 @@ use fearless_simd::{Level, dispatch};
 
 use super::wire::{HeaderFlags, ReadOptions, parse_header_and_verify_checksum};
 use super::{
-    AnchorMode, EXT_HAS_CHECKSUM, EXT_HAS_NULLS, EXT_KNOWN_MASK, FrseBlock, ResidualMode,
-    WIRE_CHECKSUM_BYTES, WIRE_HEADER_BYTES, WIRE_MAGIC, WIRE_MIN_CHECKSUMMED_BYTES, WIRE_VERSION,
+    AnchorMode, EXT_ANCHOR_FRONT_CODED, EXT_HAS_CHECKSUM, EXT_HAS_NULLS, EXT_KNOWN_MASK, FrseBlock,
+    ResidualMode, WIRE_CHECKSUM_BYTES, WIRE_HEADER_BYTES, WIRE_MAGIC, WIRE_MIN_CHECKSUMMED_BYTES,
+    WIRE_VERSION,
 };
 use crate::codecs::mini_block::MiniBlockIds;
 use crate::codecs::radix::{
@@ -178,6 +179,7 @@ impl<'a> FrseBlockRef<'a> {
             header.num_rows,
             header.has_nulls,
             header.has_checksum,
+            header.anchor_front_coded,
             options,
         )
     }
@@ -205,6 +207,12 @@ impl<'a> FrseBlockRef<'a> {
         let num_rows = u32::from_le_bytes([bytes[7], bytes[8], bytes[9], bytes[10]]) as usize;
         let has_nulls = (ext_flags & EXT_HAS_NULLS) != 0;
         let has_checksum = (ext_flags & EXT_HAS_CHECKSUM) != 0;
+        let anchor_front_coded = (ext_flags & EXT_ANCHOR_FRONT_CODED) != 0;
+        if anchor_front_coded && flags.anchor_mode != AnchorMode::WholeDictionary {
+            return Err(CodecError::CorruptBlock {
+                detail: "EXT_ANCHOR_FRONT_CODED flag is only valid for WholeDictionary blocks",
+            });
+        }
         let body = if has_checksum {
             if bytes.len() < WIRE_MIN_CHECKSUMMED_BYTES {
                 return Err(CodecError::Truncated {
@@ -223,6 +231,7 @@ impl<'a> FrseBlockRef<'a> {
             num_rows,
             has_nulls,
             has_checksum,
+            anchor_front_coded,
             options,
         )
     }
@@ -235,6 +244,7 @@ impl<'a> FrseBlockRef<'a> {
         num_rows: usize,
         has_nulls: bool,
         has_checksum: bool,
+        anchor_front_coded: bool,
         options: &ReadOptions<'_>,
     ) -> Result<Self, CodecError> {
         if num_rows > options.limits.max_rows {
@@ -290,7 +300,7 @@ impl<'a> FrseBlockRef<'a> {
                 parse_prefix_borrowed_metadata(reader, flags, num_rows)?
             }
             AnchorMode::WholeDictionary => {
-                parse_whole_dictionary_borrowed_metadata(reader, num_rows)?
+                parse_whole_dictionary_borrowed_metadata(reader, num_rows, anchor_front_coded)?
             }
         };
 
@@ -773,9 +783,18 @@ impl<'a> FrseBlockRef<'a> {
 /// `(anchor_count, anchor_lens_width, anchor_lens_raw)`.
 fn borrow_anchor_table_lens<'a>(
     reader: &mut WireReader<'a>,
+    front_coded: bool,
 ) -> Result<(usize, u8, &'a [u8]), CodecError> {
     let anchor_count = reader.read_u32_le()? as usize;
+    if front_coded && anchor_count < 2 {
+        return Err(CodecError::CorruptBlock {
+            detail: "front-coded anchor table requires at least 2 anchors",
+        });
+    }
     let (width, raw_lens) = borrow_compact_u32_slice(reader, anchor_count)?;
+    if front_coded {
+        let _ = borrow_compact_u32_slice(reader, anchor_count - 1)?;
+    }
     let wire_len = reader.read_u32_le()? as usize;
     let _raw_wire = reader.read_bytes(wire_len)?;
     Ok((anchor_count, width, raw_lens))
@@ -801,7 +820,7 @@ fn parse_prefix_borrowed_metadata<'a>(
         }
         ResidualMode::Empty | ResidualMode::Symbol | ResidualMode::Raw => {}
     }
-    let _ = borrow_anchor_table_lens(&mut reader)?;
+    let _ = borrow_anchor_table_lens(&mut reader, false)?;
     let (row_lens_width, row_lens_raw) = borrow_compact_u32_slice(&mut reader, num_rows)?;
     Ok(BorrowedMetadata::PrefixFramed {
         row_lens_width,
@@ -813,8 +832,10 @@ fn parse_prefix_borrowed_metadata<'a>(
 fn parse_whole_dictionary_borrowed_metadata<'a>(
     mut reader: WireReader<'a>,
     num_rows: usize,
+    front_coded: bool,
 ) -> Result<BorrowedMetadata<'a>, CodecError> {
-    let (anchor_count, anchor_lens_width, anchor_lens_raw) = borrow_anchor_table_lens(&mut reader)?;
+    let (anchor_count, anchor_lens_width, anchor_lens_raw) =
+        borrow_anchor_table_lens(&mut reader, front_coded)?;
     if num_rows > 0 && anchor_count == 0 {
         return Err(CodecError::CorruptBlock {
             detail: "WholeDictionary block has rows but zero anchors",

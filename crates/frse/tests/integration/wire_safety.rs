@@ -849,12 +849,13 @@ fn rejects_non_canonical_continuous_u12_stream() {
 fn rejects_reserved_ext_flags_and_non_canonical_mini_block_alphabet_skeleton() {
     use frse::FrseBlockRef;
 
-    // 1. Reserved ext_flags bits (bits 2..=7, e.g. 0x04, 0x08, 0x80) must be rejected.
+    // 1. Reserved ext_flags bits (bits 3..=7, e.g. 0x08..=0x80) must be rejected with
+    //    InvalidHeader, and bit 2 (EXT_ANCHOR_FRONT_CODED) must be rejected on non-WholeDictionary.
     let valid_wire = FrseCodec::default()
         .encode(&[b"apple", b"zebra"])
         .unwrap()
         .to_bytes();
-    for bit in 2u8..8 {
+    for bit in 3u8..8 {
         let mut corrupted = valid_wire.clone();
         corrupted[6] |= 1u8 << bit;
         assert_eq!(
@@ -868,6 +869,16 @@ fn rejects_reserved_ext_flags_and_non_canonical_mini_block_alphabet_skeleton() {
             "FrseBlockRef must reject reserved ext_flags bit {bit}"
         );
     }
+    let mut bad_front_coded = valid_wire.clone();
+    bad_front_coded[6] |= 0x04;
+    assert!(matches!(
+        FrseBlock::from_bytes(&bad_front_coded, &ReadOptions::default()),
+        Err(CodecError::CorruptBlock { .. })
+    ));
+    assert!(matches!(
+        FrseBlockRef::from_bytes_trusted(&bad_front_coded, &ReadOptions::default()),
+        Err(CodecError::CorruptBlock { .. })
+    ));
 
     // 2. Non-zero trailing padding bits in a partial packed MiniBlockIds group.
     let mut mini_block_wire = Vec::new();
@@ -1125,4 +1136,192 @@ fn row_eq_handles_non_canonical_sym_tokenizations() {
     assert!(block.row_eq(1, 0).unwrap());
     assert!(!block.row_eq(0, 2).unwrap());
     assert!(!block.row_eq(1, 2).unwrap());
+}
+
+/// Front-coded `WholeDictionary` (`EXT_ANCHOR_FRONT_CODED = 0x04`):
+/// - Roundtrips byte-exact (both raw-suffix and Symbol-compressed-suffix variants) with
+///   `compressed_bytes() == to_bytes().len()` and full `FrseBlockRef` zero-copy parity
+/// - Rejects `anchor_count < 2`, `lcp > prev_len`/`cur_len`, non-canonical LCP (`prev[lcp] == suf[0]`),
+///   unsorted/duplicate suffixes, and decompression bombs exceeding `DecodeLimits::max_decoded_bytes`.
+#[test]
+fn front_coded_whole_dictionary_roundtrip_and_wire_safety() {
+    use frse::{DecodeLimits, FrseBlockRef};
+
+    // A. Front-coded raw suffixes (< 128B anchor_data, long shared prefix -> front-coded without Symbol).
+    let raw_dict_values: &[&[u8]] = &[
+        b"https://cdn.example.org/assets/v1/alpha",
+        b"https://cdn.example.org/assets/v1/beta",
+        b"https://cdn.example.org/assets/v1/gamma",
+    ];
+    let raw_rows: Vec<&[u8]> = (0..128)
+        .map(|i| raw_dict_values[i % raw_dict_values.len()])
+        .collect();
+    let raw_block = FrseCodec::default().encode(&raw_rows).unwrap();
+    assert_eq!(raw_block.anchor_mode(), AnchorMode::WholeDictionary);
+    let raw_wire = raw_block.to_bytes();
+    assert_eq!(raw_block.compressed_bytes(), raw_wire.len());
+    assert_ne!(
+        raw_wire[6] & 0x04,
+        0,
+        "expected EXT_ANCHOR_FRONT_CODED on shared-prefix raw WholeDictionary"
+    );
+    assert_eq!(
+        raw_wire[5] & 0x04,
+        0,
+        "expected raw suffixes (no SymbolTable) on tiny WholeDictionary"
+    );
+    let raw_re = FrseBlock::from_bytes(&raw_wire, &ReadOptions::default()).unwrap();
+    assert_eq!(raw_re.to_bytes(), raw_wire);
+    let raw_ref = FrseBlockRef::from_bytes_trusted(&raw_wire, &ReadOptions::default()).unwrap();
+    assert_eq!(
+        raw_ref.total_raw_bytes().unwrap(),
+        raw_block.total_raw_bytes()
+    );
+    let mut out = Vec::new();
+    let mut offs = Vec::new();
+    raw_re.decode_all(&mut out, &mut offs);
+    for (idx, want) in raw_rows.iter().enumerate() {
+        assert_eq!(&out[offs[idx] as usize..offs[idx + 1] as usize], *want);
+    }
+
+    // B. Front-coded Symbol-compressed suffixes (large shared-prefix URL dictionary + NULLs).
+    let sym_dict_values: Vec<Vec<u8>> = (0..64)
+        .map(|i| {
+            format!(
+                "https://storage.example.net/tenant-prod-01/warehouse/events/2026/12/part_{i:04}_payload.parquet"
+            )
+            .into_bytes()
+        })
+        .collect();
+    let mut sym_rows: Vec<&[u8]> = Vec::with_capacity(512);
+    let mut validity = vec![0xFFu8; 512 / 8];
+    for i in 0..512usize {
+        if i % 37 == 0 {
+            sym_rows.push(b"ignored");
+            validity[i >> 3] &= !(1u8 << (i & 7));
+        } else {
+            sym_rows.push(&sym_dict_values[i % sym_dict_values.len()]);
+        }
+    }
+    let sym_block = FrseCodec::default()
+        .encode_nullable(&sym_rows, Some(&validity))
+        .unwrap();
+    assert_eq!(sym_block.anchor_mode(), AnchorMode::WholeDictionary);
+    let sym_wire = sym_block.to_bytes();
+    assert_eq!(sym_block.compressed_bytes(), sym_wire.len());
+    assert_ne!(
+        sym_wire[6] & 0x04,
+        0,
+        "expected EXT_ANCHOR_FRONT_CODED on large shared-prefix WholeDictionary"
+    );
+    assert_ne!(
+        sym_wire[5] & 0x04,
+        0,
+        "expected Symbol-compressed front-coded suffixes"
+    );
+    let sym_re = FrseBlock::from_bytes(&sym_wire, &ReadOptions::default()).unwrap();
+    assert_eq!(sym_re.to_bytes(), sym_wire);
+    let sym_ref = FrseBlockRef::from_bytes_trusted(&sym_wire, &ReadOptions::default()).unwrap();
+    assert_eq!(
+        sym_ref.total_raw_bytes().unwrap(),
+        sym_block.total_raw_bytes()
+    );
+    sym_re.decode_all(&mut out, &mut offs);
+    for i in 0..sym_rows.len() {
+        let valid = (validity[i >> 3] >> (i & 7)) & 1 != 0;
+        let got = &out[offs[i] as usize..offs[i + 1] as usize];
+        if valid {
+            assert_eq!(got, sym_rows[i]);
+        } else {
+            assert!(got.is_empty());
+        }
+    }
+
+    // Helper to build a minimal front-coded WholeDictionary wire block (raw suffixes, 2 rows).
+    let build_fc_wire = |anchor_lens: &[u8], lcp_lens: &[u8], suffix_bytes: &[u8]| -> Vec<u8> {
+        let mut w = Vec::new();
+        w.extend_from_slice(b"FRSE");
+        w.push(1);
+        w.push(header_flags(
+            AnchorMode::WholeDictionary,
+            false,
+            false,
+            ResidualMode::Empty,
+            false,
+        ));
+        w.push(0x04); // EXT_ANCHOR_FRONT_CODED
+        w.extend_from_slice(&2u32.to_le_bytes()); // num_rows = 2
+        w.extend_from_slice(&(anchor_lens.len() as u32).to_le_bytes());
+        w.push(1); // anchor_lens width = 1
+        w.extend_from_slice(anchor_lens);
+        if anchor_lens.len() >= 2 {
+            w.push(1); // lcp_lens width = 1
+            w.extend_from_slice(lcp_lens);
+        }
+        w.extend_from_slice(&(suffix_bytes.len() as u32).to_le_bytes());
+        w.extend_from_slice(suffix_bytes);
+        // Minimal valid MiniBlockIds (bit_width = 0 or 1, 1 constant group = anchor 0).
+        let bw = if anchor_lens.len() <= 1 { 0u8 } else { 1u8 };
+        w.push(bw);
+        w.extend_from_slice(&1u32.to_le_bytes()); // 1 group
+        w.push(1); // constant
+        w.push(0); // const_id = 0
+        w.extend_from_slice(&0u32.to_le_bytes()); // packed_len = 0
+        w
+    };
+
+    // 1. anchor_count < 2 rejected by both FrseBlock and FrseBlockRef.
+    let too_few = build_fc_wire(&[3], &[], b"abc");
+    assert_eq!(
+        FrseBlock::from_bytes(&too_few, &ReadOptions::default()).err(),
+        corrupt("front-coded anchor table requires at least 2 anchors")
+    );
+    assert_eq!(
+        FrseBlockRef::from_bytes_trusted(&too_few, &ReadOptions::default()).err(),
+        corrupt("front-coded anchor table requires at least 2 anchors")
+    );
+
+    // 2. lcp > prev_len / cur_len rejected.
+    let bad_lcp = build_fc_wire(&[3, 4], &[4], b"abc");
+    assert_eq!(
+        FrseBlock::from_bytes(&bad_lcp, &ReadOptions::default()).err(),
+        corrupt("front-coded anchor LCP exceeds anchor length")
+    );
+
+    // 3. Non-canonical under-reported LCP (`prev = "abx"`, `cur = "aby"`, forged lcp = 1 -> prev[1] == suf[0] == 'b').
+    let non_canon = build_fc_wire(&[3, 3], &[1], b"abxby");
+    assert_eq!(
+        FrseBlock::from_bytes(&non_canon, &ReadOptions::default()).err(),
+        corrupt("WholeDictionary anchor table is not canonically strictly sorted")
+    );
+
+    // 4. Out-of-order suffix (`prev = "abz"`, `cur = "aby"`, lcp = 2 -> prev[2] > suf[0]).
+    let unsorted = build_fc_wire(&[3, 3], &[2], b"abzy");
+    assert_eq!(
+        FrseBlock::from_bytes(&unsorted, &ReadOptions::default()).err(),
+        corrupt("WholeDictionary anchor table is not canonically strictly sorted")
+    );
+
+    // 5. Duplicate anchor (`suf_len == 0`: `prev = "abc"`, `cur = "abc"`, lcp = 3).
+    let dup = build_fc_wire(&[3, 3], &[3], b"abc");
+    assert_eq!(
+        FrseBlock::from_bytes(&dup, &ReadOptions::default()).err(),
+        corrupt("WholeDictionary anchor table is not canonically strictly sorted")
+    );
+
+    // 6. Front-coding decompression bomb rejected by DecodeLimits::max_decoded_bytes BEFORE allocation.
+    //    200 anchors of length 250 each (= 50,000 raw anchor bytes) encoded with only ~450 wire bytes!
+    let mut bomb_lens = vec![250u8; 200];
+    bomb_lens[0] = 249;
+    let bomb_lcps = vec![249u8; 199];
+    let mut bomb_suf = vec![b'a'; 249];
+    for idx in 1..200u8 {
+        bomb_suf.push(idx);
+    }
+    let bomb_wire = build_fc_wire(&bomb_lens, &bomb_lcps, &bomb_suf);
+    let tight = ReadOptions::new().with_limits(DecodeLimits::new().with_max_decoded_bytes(4_096));
+    assert!(matches!(
+        FrseBlock::from_bytes(&bomb_wire, &tight),
+        Err(CodecError::LimitExceeded { .. })
+    ));
 }

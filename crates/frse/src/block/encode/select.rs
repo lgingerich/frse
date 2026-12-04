@@ -540,45 +540,96 @@ fn estimate_whole_dictionary_wire(
     mini_ids_wire: usize,
     scratch: Option<&mut SymbolScratchSlot>,
 ) -> usize {
-    let mut probe_rows: Vec<&[u8]> = Vec::new();
-    let mut probe_bytes = 0usize;
-    let probe_slice: &[&[u8]] =
-        if ctx.sample.unique_rows.len() <= 128 && ctx.sample.unique_bytes <= 8 * 1024 {
-            probe_bytes = ctx.sample.unique_bytes;
-            &ctx.sample.unique_rows
-        } else {
-            let stride = (ctx.sample.unique_rows.len() / 128).max(1);
-            probe_rows.reserve(128);
-            for &row in ctx.sample.unique_rows.iter().step_by(stride) {
-                probe_rows.push(row);
-                probe_bytes += row.len();
-                if probe_rows.len() >= 128 || probe_bytes >= 8 * 1024 {
-                    break;
-                }
-            }
-            &probe_rows
-        };
-    let unique_scale = if probe_bytes > 0 {
-        (est_unique_bytes as f64) / (probe_bytes as f64)
-    } else {
-        1.0
-    };
     let empty_residual = ResidualEstimate {
         wire_bytes: 0,
         pays_symbol_table: false,
         symbol: None,
     };
+
+    // Sort the unique sample (`<= 512` refs) to conservatively estimate front-coding LCP savings
+    // (sample LCP is a lower bound on full-dictionary LCP since denser dictionaries share longer
+    // adjacent prefixes).
+    let mut sorted_unique = ctx.sample.unique_rows.clone();
+    sorted_unique.sort_unstable();
+    let sample_distinct = sorted_unique.len();
+    let mut sample_total_lcp = 0usize;
+    let mut sample_max_lcp = 0usize;
+    for idx in 1..sample_distinct {
+        let shared = lcp_len(sorted_unique[idx - 1], sorted_unique[idx]);
+        sample_total_lcp += shared;
+        sample_max_lcp = sample_max_lcp.max(shared);
+    }
+    let sample_lcp_wire = if sample_distinct >= 2 {
+        compact_u32_lens_wire_bytes_for(sample_distinct - 1, sample_max_lcp as u32)
+    } else {
+        0
+    };
+    let use_front_coding = sample_distinct >= 2
+        && (sample_total_lcp > sample_lcp_wire * 3
+            || (est_unique_bytes < 128
+                && ctx.seed.is_none()
+                && sample_total_lcp > sample_lcp_wire));
+
+    let (probe_rows, probe_bytes, target_payload_bytes, lcp_meta_wire) = if use_front_coding {
+        let sample_suffix_bytes = ctx.sample.unique_bytes.saturating_sub(sample_total_lcp);
+        let est_suffix_bytes = if ctx.sample.unique_bytes > 0 {
+            (((est_unique_bytes as f64) * (sample_suffix_bytes as f64))
+                / (ctx.sample.unique_bytes as f64))
+                .round() as usize
+        } else {
+            0
+        };
+        let stride = (sample_distinct / 128).max(1);
+        let mut suffixes = Vec::with_capacity(sample_distinct.min(128));
+        let mut p_bytes = 0usize;
+        for idx in (0..sample_distinct).step_by(stride) {
+            let suffix = if idx == 0 {
+                sorted_unique[0]
+            } else {
+                let shared = lcp_len(sorted_unique[idx - 1], sorted_unique[idx]);
+                &sorted_unique[idx][shared..]
+            };
+            suffixes.push(suffix);
+            p_bytes += suffix.len();
+            if suffixes.len() >= 128 || p_bytes >= 8 * 1024 {
+                break;
+            }
+        }
+        let est_lcp_wire =
+            compact_u32_lens_wire_bytes_for(est_distinct.saturating_sub(1), sample_max_lcp as u32);
+        (suffixes, p_bytes, est_suffix_bytes, est_lcp_wire)
+    } else {
+        let stride = (sample_distinct / 128).max(1);
+        let mut rows_out = Vec::with_capacity(sample_distinct.min(128));
+        let mut p_bytes = 0usize;
+        for &row in sorted_unique.iter().step_by(stride) {
+            rows_out.push(row);
+            p_bytes += row.len();
+            if rows_out.len() >= 128 || p_bytes >= 8 * 1024 {
+                break;
+            }
+        }
+        (rows_out, p_bytes, est_unique_bytes, 0)
+    };
+
+    let payload_scale = if probe_bytes > 0 {
+        (target_payload_bytes as f64) / (probe_bytes as f64)
+    } else {
+        1.0
+    };
     let anchor_payload_wire = estimate_anchor_payload_wire(
-        probe_slice,
+        &probe_rows,
         probe_bytes,
-        unique_scale,
+        payload_scale,
         &empty_residual,
         ctx.probe_config,
         ctx.seed,
         scratch,
     );
-    let anchor_table_wire =
-        8 + est_distinct * compact_width(ctx.sample.max_unique_len as u32) + anchor_payload_wire;
+    let anchor_table_wire = 9
+        + est_distinct * compact_width(ctx.sample.max_unique_len as u32)
+        + lcp_meta_wire
+        + anchor_payload_wire;
     anchor_table_wire + mini_ids_wire
 }
 

@@ -8,9 +8,10 @@
 use std::sync::{Arc, OnceLock};
 
 use super::{
-    AnchorMode, AnchorTable, BlockData, EXT_HAS_CHECKSUM, EXT_HAS_NULLS, EXT_KNOWN_MASK, FrseBlock,
-    PrefixFrame, PrefixIndex, ResidualData, ResidualMode, WIRE_CHECKSUM_BYTES, WIRE_HEADER_BYTES,
-    WIRE_MAGIC, WIRE_MIN_CHECKSUMMED_BYTES, WIRE_VERSION, row_len, skeleton_row_span,
+    AnchorMode, AnchorTable, BlockData, EXT_ANCHOR_FRONT_CODED, EXT_HAS_CHECKSUM, EXT_HAS_NULLS,
+    EXT_KNOWN_MASK, FrseBlock, PrefixFrame, PrefixIndex, ResidualData, ResidualMode,
+    WIRE_CHECKSUM_BYTES, WIRE_HEADER_BYTES, WIRE_MAGIC, WIRE_MIN_CHECKSUMMED_BYTES, WIRE_VERSION,
+    row_len, skeleton_row_span,
 };
 use crate::codecs::mini_block::{GroupKind, MINI_BLOCK_ROWS, MiniBlockIds};
 use crate::codecs::radix::{Alphabet16, Alphabet64, RadixExceptions, SkeletonTemplate};
@@ -20,8 +21,8 @@ use crate::errors::CodecError;
 use crate::util::bitmap::{is_valid_bit, validity_word};
 use crate::util::crc32c::crc32c;
 use crate::util::wire::{
-    CountingSink, WireReader, WireSink, read_compact_u16_slice, read_compact_u32_lens,
-    write_compact_u16_slice, write_compact_u32_lens,
+    CountingSink, WireReader, WireSink, borrow_compact_u32_slice, read_compact_u16_slice,
+    read_compact_u32_at, read_compact_u32_lens, write_compact_u16_slice, write_compact_u32_lens,
 };
 
 /// Options controlling [`FrseBlock::from_bytes`] and [`FrseBlockRef`](crate::FrseBlockRef)
@@ -119,7 +120,7 @@ impl<'a> ReadOptions<'a> {
 /// - `0..4`: magic (`b"FRSE"`)
 /// - `4`: wire format version (`WIRE_VERSION = 1`)
 /// - `5`: `flags` byte (below)
-/// - `6`: `ext_flags` byte (`0x01` = `HAS_NULLS`, `0x02` = `HAS_CHECKSUM`; bits `2..=7` reserved)
+/// - `6`: `ext_flags` byte (`0x01` = `HAS_NULLS`, `0x02` = `HAS_CHECKSUM`, `0x04` = `ANCHOR_FRONT_CODED`; bits `3..=7` reserved)
 /// - `7..11`: `num_rows` (`u32` little-endian)
 ///
 /// `flags` bit layout:
@@ -199,6 +200,7 @@ pub(super) struct ParsedHeader<'a> {
     pub(super) num_rows: usize,
     pub(super) has_nulls: bool,
     pub(super) has_checksum: bool,
+    pub(super) anchor_front_coded: bool,
     /// Slice covering the entire block *excluding* any trailing 4-byte CRC32C checksum.
     pub(super) body: &'a [u8],
 }
@@ -219,6 +221,12 @@ pub(super) fn parse_header_and_verify_checksum(buf: &[u8]) -> Result<ParsedHeade
     let num_rows = u32::from_le_bytes([buf[7], buf[8], buf[9], buf[10]]) as usize;
     let has_nulls = (ext_flags & EXT_HAS_NULLS) != 0;
     let has_checksum = (ext_flags & EXT_HAS_CHECKSUM) != 0;
+    let anchor_front_coded = (ext_flags & EXT_ANCHOR_FRONT_CODED) != 0;
+    if anchor_front_coded && flags.anchor_mode != AnchorMode::WholeDictionary {
+        return Err(CodecError::CorruptBlock {
+            detail: "EXT_ANCHOR_FRONT_CODED flag is only valid for WholeDictionary blocks",
+        });
+    }
 
     let body = if has_checksum {
         if buf.len() < WIRE_MIN_CHECKSUMMED_BYTES {
@@ -244,6 +252,7 @@ pub(super) fn parse_header_and_verify_checksum(buf: &[u8]) -> Result<ParsedHeade
         num_rows,
         has_nulls,
         has_checksum,
+        anchor_front_coded,
         body,
     })
 }
@@ -336,6 +345,12 @@ impl FrseBlock {
         }
         if self.has_checksum {
             ext_flags |= EXT_HAS_CHECKSUM;
+        }
+        if matches!(
+            &self.data,
+            BlockData::WholeDictionary { anchors, .. } if anchors.is_front_coded()
+        ) {
+            ext_flags |= EXT_ANCHOR_FRONT_CODED;
         }
 
         out.extend_bytes(&WIRE_MAGIC);
@@ -466,6 +481,8 @@ impl FrseBlock {
                 flags.anchor_mode,
                 num_rows,
                 flags.anchor_wire_compressed,
+                header.anchor_front_coded,
+                limits.max_decoded_bytes,
                 symbol_table.as_deref(),
             )?)
         } else {
@@ -840,9 +857,35 @@ fn read_prefix_frame(
 }
 
 fn write_anchor_table(anchors: &AnchorTable, out: &mut impl WireSink) {
-    let wire = anchors.raw_wire_bytes();
-    out.write_u32_le(anchors.count() as u32);
+    let count = anchors.count();
+    out.write_u32_le(count as u32);
     write_compact_u32_lens(&anchors.offsets, out);
+    if let Some(lcp_wire) = &anchors.front_coded_lcp_wire {
+        out.extend_bytes(lcp_wire);
+        if let Some(compressed) = &anchors.wire_compressed {
+            out.write_u32_le(compressed.len() as u32);
+            out.extend_bytes(compressed);
+        } else {
+            let lcp_width = lcp_wire[0];
+            let lcp_raw = &lcp_wire[1..];
+            let mut total_lcp = 0usize;
+            for idx in 1..count {
+                total_lcp += read_compact_u32_at(lcp_width, lcp_raw, idx - 1) as usize;
+            }
+            let raw_anchor_bytes = anchors.offsets[count] as usize;
+            let suffix_bytes = raw_anchor_bytes - total_lcp;
+            out.write_u32_le(suffix_bytes as u32);
+            if count > 0 {
+                out.extend_bytes(anchors.slice(0));
+                for idx in 1..count {
+                    let shared = read_compact_u32_at(lcp_width, lcp_raw, idx - 1) as usize;
+                    out.extend_bytes(&anchors.slice(idx)[shared..]);
+                }
+            }
+        }
+        return;
+    }
+    let wire = anchors.raw_wire_bytes();
     out.write_u32_le(wire.len() as u32);
     out.extend_bytes(wire);
 }
@@ -875,11 +918,146 @@ fn validate_whole_dictionary_sorted(
     Ok(max_len)
 }
 
+/// Reconstruct a flat [`AnchorTable`] from front-coded `WholeDictionary` wire bytes in a single
+/// linear pass, enforcing `max_decoded_bytes` before allocation and verifying canonical strict
+/// lexicographic ordering + exact LCP lengths in `O(1)` per anchor.
+fn read_front_coded_anchor_table(
+    reader: &mut WireReader<'_>,
+    anchor_count: usize,
+    offsets: Vec<u32>,
+    wire_compressed: bool,
+    max_decoded_bytes: usize,
+    symbol_table: Option<&SymbolTable>,
+) -> Result<AnchorTable, CodecError> {
+    let raw_anchor_bytes = offsets[anchor_count] as usize;
+    if raw_anchor_bytes > max_decoded_bytes {
+        return Err(CodecError::LimitExceeded {
+            detail: "decoded size exceeds DecodeLimits::max_decoded_bytes",
+        });
+    }
+    let (lcp_width, lcp_raw) = borrow_compact_u32_slice(reader, anchor_count - 1)?;
+    let mut or_lcp = 0u32;
+    let mut total_suffix_bytes = offsets[1] as usize;
+    for anchor_id in 1..anchor_count {
+        let prev_len = (offsets[anchor_id] - offsets[anchor_id - 1]) as usize;
+        let cur_len = (offsets[anchor_id + 1] - offsets[anchor_id]) as usize;
+        let shared_u32 = read_compact_u32_at(lcp_width, lcp_raw, anchor_id - 1);
+        or_lcp |= shared_u32;
+        let shared = shared_u32 as usize;
+        if shared > prev_len || shared > cur_len {
+            return Err(CodecError::CorruptBlock {
+                detail: "front-coded anchor LCP exceeds anchor length",
+            });
+        }
+        total_suffix_bytes =
+            total_suffix_bytes
+                .checked_add(cur_len - shared)
+                .ok_or(CodecError::CorruptBlock {
+                    detail: "front-coded anchor suffix length overflow",
+                })?;
+    }
+    if (lcp_width == 2 && or_lcp < 256) || (lcp_width == 4 && or_lcp < 65_536) {
+        return Err(CodecError::CorruptBlock {
+            detail: "non-canonical compact integer width",
+        });
+    }
+
+    let wire_len = reader.read_u32_le()? as usize;
+    let raw_wire = reader.read_bytes(wire_len)?;
+
+    let mut decoded_suffixes = Vec::new();
+    let (suffix_src, wire_compressed_buf) = if wire_compressed {
+        let Some(dict) = symbol_table else {
+            return Err(CodecError::CorruptBlock {
+                detail: "compressed anchor payload missing SymbolTable",
+            });
+        };
+        if (total_suffix_bytes as u64) > dict.max_decoded_bytes(wire_len) {
+            return Err(CodecError::CorruptBlock {
+                detail: "symbol payload decoded length does not match row length",
+            });
+        }
+        let suf_padded = total_suffix_bytes
+            .checked_add(DECODE_BUFFER_PADDING)
+            .ok_or(CodecError::CorruptBlock {
+                detail: "anchor table length overflow",
+            })?;
+        decoded_suffixes.resize(suf_padded, 0);
+        dict.decode_checked(raw_wire, total_suffix_bytes, &mut decoded_suffixes)?;
+        (
+            &decoded_suffixes[..total_suffix_bytes],
+            Some(raw_wire.to_vec()),
+        )
+    } else {
+        if wire_len != total_suffix_bytes {
+            return Err(CodecError::CorruptBlock {
+                detail: "uncompressed anchor payload length mismatch",
+            });
+        }
+        (raw_wire, None)
+    };
+
+    let padded =
+        raw_anchor_bytes
+            .checked_add(DECODE_BUFFER_PADDING)
+            .ok_or(CodecError::CorruptBlock {
+                detail: "anchor table length overflow",
+            })?;
+    let mut data = vec![0u8; padded];
+
+    let len0 = offsets[1] as usize;
+    data[..len0].copy_from_slice(&suffix_src[..len0]);
+    let mut suf_pos = len0;
+    let mut max_len = len0;
+
+    for anchor_id in 1..anchor_count {
+        let prev_start = offsets[anchor_id - 1] as usize;
+        let prev_end = offsets[anchor_id] as usize;
+        let cur_start = prev_end;
+        let cur_end = offsets[anchor_id + 1] as usize;
+        let prev_len = prev_end - prev_start;
+        let cur_len = cur_end - cur_start;
+        let shared = read_compact_u32_at(lcp_width, lcp_raw, anchor_id - 1) as usize;
+        let suf_len = cur_len - shared;
+        let suf = &suffix_src[suf_pos..suf_pos + suf_len];
+        suf_pos += suf_len;
+
+        // Canonical strict order check in O(1):
+        // - If `suf_len == 0`, then `cur <= prev` (duplicate or shorter prefix).
+        // - If `shared < prev_len`, then `prev[shared] < suf[0]` simultaneously proves `prev < cur`
+        //   and proves `shared` is the exact longest common prefix (rejecting forged shorter LCPs).
+        if suf_len == 0 || (shared < prev_len && data[prev_start + shared] >= suf[0]) {
+            return Err(CodecError::CorruptBlock {
+                detail: "WholeDictionary anchor table is not canonically strictly sorted",
+            });
+        }
+
+        data.copy_within(prev_start..prev_start + shared, cur_start);
+        data[cur_start + shared..cur_end].copy_from_slice(suf);
+        max_len = max_len.max(cur_len);
+    }
+
+    let mut front_coded_lcp_wire = Vec::with_capacity(1 + lcp_raw.len());
+    front_coded_lcp_wire.push(lcp_width);
+    front_coded_lcp_wire.extend_from_slice(lcp_raw);
+
+    Ok(AnchorTable {
+        data,
+        offsets,
+        hashes: OnceLock::new(),
+        wire_compressed: wire_compressed_buf,
+        front_coded_lcp_wire: Some(front_coded_lcp_wire),
+        max_len,
+    })
+}
+
 pub(super) fn read_anchor_table(
     reader: &mut WireReader<'_>,
     anchor_mode: AnchorMode,
     num_rows: usize,
     wire_compressed: bool,
+    front_coded: bool,
+    max_decoded_bytes: usize,
     symbol_table: Option<&SymbolTable>,
 ) -> Result<AnchorTable, CodecError> {
     let anchor_count = reader.read_u32_le()? as usize;
@@ -889,6 +1067,11 @@ pub(super) fn read_anchor_table(
             if num_rows > 0 && anchor_count == 0 {
                 return Err(CodecError::CorruptBlock {
                     detail: "WholeDictionary block has rows but zero anchors",
+                });
+            }
+            if front_coded && anchor_count < 2 {
+                return Err(CodecError::CorruptBlock {
+                    detail: "front-coded anchor table requires at least 2 anchors",
                 });
             }
         }
@@ -915,6 +1098,17 @@ pub(super) fn read_anchor_table(
             detail: "PrefixDictionary anchor 0 must be the empty prefix",
         });
     }
+    if front_coded {
+        return read_front_coded_anchor_table(
+            reader,
+            anchor_count,
+            offsets,
+            wire_compressed,
+            max_decoded_bytes,
+            symbol_table,
+        );
+    }
+
     let wire_len = reader.read_u32_le()? as usize;
     let raw_wire = reader.read_bytes(wire_len)?;
     let raw_anchor_bytes = offsets[anchor_count] as usize;
@@ -970,6 +1164,7 @@ pub(super) fn read_anchor_table(
         offsets,
         hashes: OnceLock::new(),
         wire_compressed: wire_compressed_buf,
+        front_coded_lcp_wire: None,
         max_len,
     })
 }

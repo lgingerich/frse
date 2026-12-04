@@ -86,7 +86,8 @@ Additional header invariants:
 |---|---|---|---|
 | `0` | `0x01` | `EXT_HAS_NULLS` | Validity bitmap follows header (`ceil(num_rows / 8)` bytes) |
 | `1` | `0x02` | `EXT_HAS_CHECKSUM` | Trailing 4-byte LE CRC32C checksum at end of block |
-| `2..8` | `0xFC` | *reserved* | MUST be `0`; any non-zero bit rejects with `InvalidHeader` |
+| `2` | `0x04` | `EXT_ANCHOR_FRONT_CODED` | `WholeDictionary` `AnchorTable` wire payload is front-coded (§2.5); MUST be `0` for all other `AnchorMode`s |
+| `3..8` | `0xF8` | *reserved* | MUST be `0`; any non-zero bit rejects with `InvalidHeader` |
 
 > **Design note — Zone Maps & Self-Contained mmap Pages Tradeoff:**
 > `FRSE` v1 intentionally omits serialized `(min, max)` zone-map strings from the wire block header.
@@ -99,7 +100,7 @@ Additional header invariants:
 > The tradeoff is that standalone, self-contained `mmap`'d `FRSE` pages without an external footer
 > cannot perform `O(1)` zero-decode `(min, max)` range pruning (though clean `Direct` radix blocks still
 > perform `O(1)` zero-copy alphabet and skeleton pruning via `FrseBlockRef`). If standalone self-contained
-> `mmap` page pruning is required in the future, reserved `ext_flags` bit `2` (`0x04`) can be allocated
+> `mmap` page pruning is required in the future, a reserved `ext_flags` bit (e.g. bit `3`, `0x08`) can be allocated
 > for an opt-in (possibly prefix-truncated) wire zone-map section without breaking existing v1 blocks.
 
 > **Design note — Single-Block Capacity Limits (`MAX_BLOCK_ROWS` / `MAX_BLOCK_UNCOMPRESSED_BYTES` = `u32::MAX`):**
@@ -145,9 +146,14 @@ Additional header invariants:
 ### 2.5 `AnchorTable`
 
 - `n_anchors: u32 LE`
-- `anchor_lens: compact_u32_slice(n_anchors)`
+- `anchor_lens: compact_u32_slice(n_anchors)` (full uncompressed byte length of every anchor)
+- **Optional `lcp_lens`** *(present iff `EXT_ANCHOR_FRONT_CODED == 1`; valid ONLY for `WholeDictionary` with `n_anchors >= 2`)*:
+  - `lcp_lens: compact_u32_slice(n_anchors - 1)` where `lcp_lens[i - 1]` is the exact longest common prefix length shared by `anchor[i - 1]` and `anchor[i]`.
+  - Canonical invariants: `lcp_lens[i - 1] <= min(anchor_lens[i - 1], anchor_lens[i])`, `suffix_len = anchor_lens[i] - lcp_lens[i - 1] >= 1`, and whenever `lcp_lens[i - 1] < anchor_lens[i - 1]`, `anchor[i - 1][lcp] < suffix[0]` (proving both strict lexicographic sorting and exact LCP in `O(1)` per anchor).
 - `wire_len: u32 LE`
-- `wire_bytes: [u8; wire_len]` (raw concatenation if `anchor_compressed == 0`, else `Symbol`-encoded stream decoding to `sum(anchor_lens)` bytes).
+- `wire_bytes: [u8; wire_len]`:
+  - When `EXT_ANCHOR_FRONT_CODED == 0`: raw concatenation of full anchors if `anchor_compressed == 0`, else `Symbol`-encoded stream decoding to `sum(anchor_lens)` bytes.
+  - When `EXT_ANCHOR_FRONT_CODED == 1`: raw concatenation of `anchor[0] || suffix[1] || ... || suffix[n - 1]` if `anchor_compressed == 0`, else `Symbol`-encoded stream decoding to `anchor_lens[0] + sum_{i=1..n}(anchor_lens[i] - lcp_lens[i - 1])` bytes.
 - For `WholeDictionary`, anchor byte slices MUST be strictly sorted in unsigned byte lexicographic order (`anchor[0] < anchor[1] < ... < anchor[n - 1]`), which guarantees uniqueness.
 
 ### 2.6 `MiniBlockIds` (64-Row Groups)

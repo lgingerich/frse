@@ -3056,6 +3056,7 @@ mod tests {
             offsets,
             hashes: OnceLock::new(),
             wire_compressed: None,
+            front_coded_lcp_wire: None,
             max_len,
         }
     }
