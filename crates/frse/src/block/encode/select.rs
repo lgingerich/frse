@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use super::EncodeSettings;
 use super::residual::{
     SymbolChoice, select_symbol_table_scaled, try_encode_radix4, try_encode_radix64,
 };
@@ -11,7 +12,7 @@ use crate::block::RadixResidual;
 use crate::block::ResidualData;
 use crate::codecs::mini_block::MINI_BLOCK_ROWS;
 use crate::codecs::radix::{RadixExceptions, RadixSample, discover_radix64_sample};
-use crate::codecs::symbol::{SeedDictionary, SymbolEncoder, SymbolScratchSlot, SymbolTable};
+use crate::codecs::symbol::{SymbolEncoder, SymbolScratchSlot, SymbolTable};
 use crate::config::CodecConfig;
 use crate::util::bytes::{lcp_len, mask_popcount};
 use crate::util::input::RowSource;
@@ -337,15 +338,13 @@ struct ResidualEstimate<'s> {
 /// Estimate full-block residual wire bytes from a sample (`<= 512` rows) across `Radix4`,
 /// `Radix64`, `Symbol`, and `Raw`, matching [`FrseBlock::to_bytes`](crate::FrseBlock::to_bytes)
 /// byte-for-byte.
-#[allow(clippy::too_many_arguments)]
 fn estimate_framed_residuals_wire<'s>(
     residual_rows: &[&[u8]],
     extra_anchors: &[&[u8]],
     precomputed_sample: Option<&RadixSample<'_>>,
     num_rows: usize,
     scale: f64,
-    probe_config: &CodecConfig,
-    seed: Option<&'s SeedDictionary>,
+    settings: EncodeSettings<'s>,
     mut scratch: Option<&mut SymbolScratchSlot>,
 ) -> ResidualEstimate<'s> {
     let total_sample_bytes: usize = residual_rows.iter().map(|row| row.len()).sum();
@@ -443,8 +442,7 @@ fn estimate_framed_residuals_wire<'s>(
         &residual_rows,
         extra_anchors,
         target_residual_bytes,
-        probe_config,
-        seed,
+        settings,
         scratch.as_deref_mut(),
     );
     if !choice.encoder().is_empty() {
@@ -481,8 +479,7 @@ fn estimate_anchor_payload_wire(
     raw_sample_bytes: usize,
     anchor_scale: f64,
     residual_est: &ResidualEstimate<'_>,
-    probe_config: &CodecConfig,
-    seed: Option<&SeedDictionary>,
+    settings: EncodeSettings<'_>,
     scratch: Option<&mut SymbolScratchSlot>,
 ) -> usize {
     let raw_full = ((raw_sample_bytes as f64) * anchor_scale).round() as usize;
@@ -503,11 +500,10 @@ fn estimate_anchor_payload_wire(
             existing.wire_overhead()
         };
         (existing, extra)
-    } else if seed.is_none() && raw_full < 128 {
+    } else if settings.seed.is_none() && raw_full < 128 {
         return raw_full;
     } else {
-        owned_choice =
-            select_symbol_table_scaled(&anchor_slices, &[], raw_full, probe_config, seed, scratch);
+        owned_choice = select_symbol_table_scaled(&anchor_slices, &[], raw_full, settings, scratch);
         let extra = owned_choice.wire_overhead();
         (&owned_choice, extra)
     };
@@ -531,8 +527,7 @@ struct MdlProbeContext<'a> {
     eval_scale: f64,
     row_lens_wire: usize,
     full_block_eval: bool,
-    probe_config: &'a CodecConfig,
-    seed: Option<&'a SeedDictionary>,
+    settings: EncodeSettings<'a>,
 }
 
 fn split_holdout_chunks<'a>(rows: &[&'a [u8]]) -> (Vec<&'a [u8]>, Vec<&'a [u8]>) {
@@ -587,7 +582,7 @@ fn estimate_whole_dictionary_wire(
     let use_front_coding = sample_distinct >= 2
         && (sample_total_lcp > sample_lcp_wire * 3
             || (est_unique_bytes < 128
-                && ctx.seed.is_none()
+                && ctx.settings.seed.is_none()
                 && sample_total_lcp > sample_lcp_wire));
 
     let (probe_rows, probe_bytes, target_payload_bytes, lcp_meta_wire) = if use_front_coding {
@@ -642,8 +637,7 @@ fn estimate_whole_dictionary_wire(
         probe_bytes,
         payload_scale,
         &empty_residual,
-        ctx.probe_config,
-        ctx.seed,
+        ctx.settings,
         scratch,
     );
     let sample_anchor_lens: Vec<u32> = sorted_unique
@@ -687,8 +681,7 @@ fn estimate_stride8_wire(
         None,
         ctx.num_rows,
         ctx.eval_scale,
-        ctx.probe_config,
-        ctx.seed,
+        ctx.settings,
         scratch.as_deref_mut(),
     );
     let anchor_payload_wire = estimate_anchor_payload_wire(
@@ -696,8 +689,7 @@ fn estimate_stride8_wire(
         anchor_bytes,
         ctx.eval_scale,
         &residual_est,
-        ctx.probe_config,
-        ctx.seed,
+        ctx.settings,
         scratch,
     );
     let full_anchor_count = ctx.num_rows.div_ceil(8);
@@ -740,8 +732,7 @@ fn estimate_prefix_dictionary_wire(
         None,
         ctx.num_rows,
         ctx.eval_scale,
-        ctx.probe_config,
-        ctx.seed,
+        ctx.settings,
         scratch.as_deref_mut(),
     );
     let anchor_payload_wire = estimate_anchor_payload_wire(
@@ -749,8 +740,7 @@ fn estimate_prefix_dictionary_wire(
         dict_raw_bytes,
         1.0,
         &residual_est,
-        ctx.probe_config,
-        ctx.seed,
+        ctx.settings,
         scratch,
     );
     let anchor_table_wire = 8
@@ -811,14 +801,12 @@ fn estimate_whole_dictionary_prefilter(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn select_anchor_mode<'a>(
     sample: &AnchorSample<'a>,
     num_rows: usize,
     valid_rows: usize,
     has_nulls: bool,
-    config: &CodecConfig,
-    seed: Option<&SeedDictionary>,
+    settings: EncodeSettings<'_>,
     mut scratch: Option<&mut SymbolScratchSlot>,
     allow_whole_dict: bool,
 ) -> AnchorChoice<'a> {
@@ -876,13 +864,17 @@ pub(super) fn select_anchor_mode<'a>(
     let eval_scale = (valid_rows as f64) / (eval_slice.len().max(1) as f64);
     let full_block_eval = !use_holdout && !has_nulls && sample_valid_len == num_rows;
     let probe_config = if full_block_eval {
-        *config
+        *settings.config
     } else {
         CodecConfig {
-            max_symbols: config.max_symbols.min(1024),
-            train_rounds: config.train_rounds.min(3),
-            ..*config
+            max_symbols: settings.config.max_symbols.min(1024),
+            train_rounds: settings.config.train_rounds.min(3),
+            ..*settings.config
         }
+    };
+    let probe_settings = EncodeSettings {
+        config: &probe_config,
+        seed: settings.seed,
     };
     let row_lens_wire = estimate_packed_u32_slice_scaled(&sample.slot_lens, num_rows);
     let ctx = MdlProbeContext {
@@ -892,8 +884,7 @@ pub(super) fn select_anchor_mode<'a>(
         eval_scale,
         row_lens_wire,
         full_block_eval,
-        probe_config: &probe_config,
-        seed,
+        settings: probe_settings,
     };
 
     // --- Candidate 0: Direct ---
@@ -903,8 +894,7 @@ pub(super) fn select_anchor_mode<'a>(
         (!use_holdout).then_some(&sample.radix),
         num_rows,
         eval_scale,
-        &probe_config,
-        seed,
+        probe_settings,
         scratch.as_deref_mut(),
     );
     let direct_wire = row_lens_wire + direct_est.wire_bytes;

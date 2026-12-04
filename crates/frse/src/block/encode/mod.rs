@@ -26,6 +26,14 @@ use crate::codecs::symbol::{SeedDictionary, SymbolScratchSlot};
 use crate::config::CodecConfig;
 use crate::util::input::RowSource;
 
+/// Read-only encode settings threaded through anchor/residual selection and building: the codec
+/// configuration plus an optional cross-page symbol seed.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct EncodeSettings<'a> {
+    pub(super) config: &'a CodecConfig,
+    pub(super) seed: Option<&'a SeedDictionary>,
+}
+
 /// Ownership helper to extract canonical validity bytes out of a validated `RowSource`.
 pub(super) trait OwnedRowSource<'a>: RowSource<'a> + Sized {
     fn into_validity(self) -> (Option<Vec<u8>>, usize);
@@ -54,6 +62,7 @@ impl FrseBlock {
         seed: Option<&SeedDictionary>,
         mut scratch: Option<&mut SymbolScratchSlot>,
     ) -> Self {
+        let settings = EncodeSettings { config, seed };
         let num_rows = rows.len();
         if num_rows == 0 {
             return Self::empty_block(config.checksum);
@@ -63,7 +72,7 @@ impl FrseBlock {
         // for `>= 16` rows, or `Direct + Empty` for tiny blocks.
         if rows.null_count() == num_rows {
             let rows = if num_rows >= 16 {
-                match Self::encode_whole_dictionary(rows, config, seed, scratch) {
+                match Self::encode_whole_dictionary(rows, settings, scratch) {
                     Ok(block) => return block,
                     Err(rows) => rows,
                 }
@@ -92,14 +101,13 @@ impl FrseBlock {
             num_rows,
             valid_rows,
             rows.has_nulls(),
-            config,
-            seed,
+            settings,
             scratch.as_deref_mut(),
             true,
         );
         let (rows, choice) = match choice {
             AnchorChoice::WholeDictionary => {
-                match Self::encode_whole_dictionary(rows, config, seed, scratch.as_deref_mut()) {
+                match Self::encode_whole_dictionary(rows, settings, scratch.as_deref_mut()) {
                     Ok(block) => return block,
                     Err(rows) => {
                         // WholeDictionary aborted mid-encode (cardinality or byte budget exceeded);
@@ -109,8 +117,7 @@ impl FrseBlock {
                             num_rows,
                             valid_rows,
                             rows.has_nulls(),
-                            config,
-                            seed,
+                            settings,
                             scratch.as_deref_mut(),
                             false,
                         );
@@ -127,8 +134,7 @@ impl FrseBlock {
                 rows,
                 row_out_offsets,
                 total_raw_bytes,
-                config,
-                seed,
+                settings,
                 trained_symbol,
                 scratch,
             ),
@@ -140,8 +146,7 @@ impl FrseBlock {
                 &prefixes,
                 row_out_offsets,
                 total_raw_bytes,
-                config,
-                seed,
+                settings,
                 trained_symbol,
                 scratch,
             ),
@@ -150,8 +155,7 @@ impl FrseBlock {
                 &sample.radix,
                 row_out_offsets,
                 total_raw_bytes,
-                config,
-                seed,
+                settings,
                 trained_symbol,
                 scratch,
             ),

@@ -6,6 +6,7 @@
 
 use std::sync::{Arc, OnceLock};
 
+use super::EncodeSettings;
 use super::OwnedRowSource;
 use super::select::TrainedSymbol;
 use crate::block::{BlockData, FrseBlock, RadixResidual, ResidualData};
@@ -15,7 +16,6 @@ use crate::codecs::radix::{
     refine_radix64_alphabet,
 };
 use crate::codecs::symbol::{SeedDictionary, SymbolEncoder, SymbolScratchSlot, SymbolTable};
-use crate::config::CodecConfig;
 use crate::util::input::RowSource;
 use crate::util::shrink_if_oversized;
 use crate::util::wire::packed_u32_lens_wire_bytes;
@@ -78,14 +78,12 @@ impl<'s> SymbolChoice<'s> {
 }
 
 impl FrseBlock {
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn encode_direct<'a, R: OwnedRowSource<'a>>(
         rows: R,
         sample: &RadixSample<'_>,
         row_out_offsets: Vec<u32>,
         total_raw_bytes: usize,
-        config: &CodecConfig,
-        seed: Option<&SeedDictionary>,
+        settings: EncodeSettings<'_>,
         trained_symbol: Option<TrainedSymbol>,
         mut scratch: Option<&mut SymbolScratchSlot>,
     ) -> Self {
@@ -97,7 +95,7 @@ impl FrseBlock {
                 0,
                 validity,
                 null_count,
-                config.checksum,
+                settings.config.checksum,
                 row_out_offsets,
                 ResidualData::Empty,
                 None,
@@ -113,7 +111,7 @@ impl FrseBlock {
                 total_raw_bytes,
                 validity,
                 null_count,
-                config.checksum,
+                settings.config.checksum,
                 row_out_offsets,
                 radix4_residuals,
                 None,
@@ -131,7 +129,7 @@ impl FrseBlock {
                         total_raw_bytes,
                         validity,
                         null_count,
-                        config.checksum,
+                        settings.config.checksum,
                         row_out_offsets,
                         radix64_residuals,
                         None,
@@ -145,7 +143,7 @@ impl FrseBlock {
 
         let choice = match trained_symbol {
             Some((dict, encoder)) => SymbolChoice::Trained(dict, encoder),
-            None => select_symbol_table(&rows, &[], config, seed, scratch.as_deref_mut()),
+            None => select_symbol_table(&rows, &[], settings, scratch.as_deref_mut()),
         };
         let residual_data = encode_symbol_or_radix64_or_raw(
             &rows,
@@ -170,7 +168,7 @@ impl FrseBlock {
             total_raw_bytes,
             validity,
             null_count,
-            config.checksum,
+            settings.config.checksum,
             row_out_offsets,
             residual_data,
             symbol_table,
@@ -214,22 +212,20 @@ impl FrseBlock {
 pub(super) fn select_symbol_table<'a, 's, R: RowSource<'a>>(
     residuals: &R,
     extra: &[&'a [u8]],
-    config: &CodecConfig,
-    seed: Option<&'s SeedDictionary>,
+    settings: EncodeSettings<'s>,
     scratch: Option<&mut SymbolScratchSlot>,
 ) -> SymbolChoice<'s> {
-    select_symbol_table_scaled(residuals, extra, 0, config, seed, scratch)
+    select_symbol_table_scaled(residuals, extra, 0, settings, scratch)
 }
 
 pub(super) fn select_symbol_table_scaled<'a, 's, R: RowSource<'a>>(
     residuals: &R,
     extra: &[&'a [u8]],
     target_raw_bytes: usize,
-    config: &CodecConfig,
-    seed: Option<&'s SeedDictionary>,
+    settings: EncodeSettings<'s>,
     scratch: Option<&mut SymbolScratchSlot>,
 ) -> SymbolChoice<'s> {
-    if let Some(seed_dict) = seed {
+    if let Some(seed_dict) = settings.seed {
         let encoder = seed_dict.encoder();
         let all_covered = encoder.covers_all_source(residuals)
             && extra.iter().all(|row| encoder.covers_all_bytes(row));
@@ -238,9 +234,15 @@ pub(super) fn select_symbol_table_scaled<'a, 's, R: RowSource<'a>>(
         }
     }
     let (dict, encoder) = if extra.is_empty() {
-        SymbolTable::train_scaled(residuals, target_raw_bytes, config, scratch)
+        SymbolTable::train_scaled(residuals, target_raw_bytes, settings.config, scratch)
     } else {
-        SymbolTable::train_scaled_with_extra(residuals, extra, target_raw_bytes, config, scratch)
+        SymbolTable::train_scaled_with_extra(
+            residuals,
+            extra,
+            target_raw_bytes,
+            settings.config,
+            scratch,
+        )
     };
     SymbolChoice::Trained(dict, Box::new(encoder))
 }

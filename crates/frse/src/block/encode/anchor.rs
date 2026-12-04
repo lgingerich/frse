@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
+use super::EncodeSettings;
 use super::OwnedRowSource;
 use super::residual::{
     SymbolChoice, encode_symbol_or_radix64_or_raw, select_symbol_table, try_encode_radix4,
@@ -16,9 +17,9 @@ use super::select::TrainedSymbol;
 use crate::block::{AnchorTable, BlockData, FrseBlock, PrefixFrame, PrefixIndex, ResidualData};
 use crate::codecs::mini_block::{GroupKind, MINI_BLOCK_ROWS, MiniBlockIds};
 use crate::codecs::radix::{Radix64Candidate, RadixSample, discover_radix64_sample};
-use crate::codecs::symbol::{SeedDictionary, SymbolScratchSlot, SymbolTable};
+use crate::codecs::symbol::{SymbolScratchSlot, SymbolTable};
 use crate::config::{
-    CodecConfig, DECODE_BUFFER_PADDING, WHOLE_DICT_FALLBACK_MIN_ROWS, WHOLE_DICT_MAX_ANCHOR_BYTES,
+    DECODE_BUFFER_PADDING, WHOLE_DICT_FALLBACK_MIN_ROWS, WHOLE_DICT_MAX_ANCHOR_BYTES,
     WHOLE_DICT_MAX_DISTINCT_PCT,
 };
 use crate::util::bytes::lcp_len;
@@ -243,8 +244,7 @@ impl FrseBlock {
 
     pub(super) fn encode_whole_dictionary<'a, R: OwnedRowSource<'a>>(
         rows: R,
-        config: &CodecConfig,
-        seed: Option<&SeedDictionary>,
+        settings: EncodeSettings<'_>,
         scratch: Option<&mut SymbolScratchSlot>,
     ) -> Result<Self, R> {
         let num_rows = rows.len();
@@ -310,7 +310,7 @@ impl FrseBlock {
             .collect();
 
         let compressed_anchors =
-            compress_whole_dictionary_anchors(&anchor_data, &anchor_slices, config, seed, scratch);
+            compress_whole_dictionary_anchors(&anchor_data, &anchor_slices, settings, scratch);
         let mut wire_compressed = compressed_anchors.wire_compressed;
         let final_dict = compressed_anchors.symbol_table;
         let final_seed_fingerprint = compressed_anchors.seed_fingerprint;
@@ -339,7 +339,7 @@ impl FrseBlock {
             total_raw_bytes: total_raw as usize,
             validity,
             null_count,
-            has_checksum: config.checksum,
+            has_checksum: settings.config.checksum,
             zone_map: OnceLock::new(),
             symbol_table: final_dict,
             external_seed_fingerprint: final_seed_fingerprint,
@@ -358,8 +358,7 @@ impl FrseBlock {
         rows: R,
         row_out_offsets: Vec<u32>,
         total_raw_bytes: usize,
-        config: &CodecConfig,
-        seed: Option<&SeedDictionary>,
+        settings: EncodeSettings<'_>,
         trained_symbol: Option<TrainedSymbol>,
         scratch: Option<&mut SymbolScratchSlot>,
     ) -> Self {
@@ -408,8 +407,7 @@ impl FrseBlock {
                 &anchor_offsets,
                 &residual_view,
                 total_residual_bytes,
-                config,
-                seed,
+                settings,
                 trained_symbol,
                 scratch,
             );
@@ -436,7 +434,7 @@ impl FrseBlock {
             total_raw_bytes,
             validity,
             null_count,
-            has_checksum: config.checksum,
+            has_checksum: settings.config.checksum,
             zone_map: OnceLock::new(),
             symbol_table: final_dict,
             external_seed_fingerprint: final_seed_fingerprint,
@@ -451,14 +449,12 @@ impl FrseBlock {
         block
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn encode_prefix_dictionary<'a, R: OwnedRowSource<'a>>(
         rows: R,
         sorted_prefixes: &[&[u8]],
         row_out_offsets: Vec<u32>,
         total_raw_bytes: usize,
-        config: &CodecConfig,
-        seed: Option<&SeedDictionary>,
+        settings: EncodeSettings<'_>,
         trained_symbol: Option<TrainedSymbol>,
         scratch: Option<&mut SymbolScratchSlot>,
     ) -> Self {
@@ -535,8 +531,7 @@ impl FrseBlock {
                 &anchor_offsets,
                 &residual_view,
                 total_residual_bytes,
-                config,
-                seed,
+                settings,
                 trained_symbol,
                 scratch,
             );
@@ -563,7 +558,7 @@ impl FrseBlock {
             total_raw_bytes,
             validity,
             null_count,
-            has_checksum: config.checksum,
+            has_checksum: settings.config.checksum,
             zone_map: OnceLock::new(),
             symbol_table: final_dict,
             external_seed_fingerprint: final_seed_fingerprint,
@@ -581,14 +576,12 @@ impl FrseBlock {
 
 /// Shared uniform residual coding + MDL-gated anchor-compression pipeline for both
 /// `Stride8Prefix` and `PrefixDictionary`.
-#[allow(clippy::too_many_arguments)]
 fn encode_prefix_frame_payload<'a, R: RowSource<'a>>(
     anchor_data: &'a [u8],
     anchor_offsets: &[u32],
     residuals: &R,
     total_residual_bytes: usize,
-    config: &CodecConfig,
-    seed: Option<&SeedDictionary>,
+    settings: EncodeSettings<'_>,
     trained_symbol: Option<TrainedSymbol>,
     mut scratch: Option<&mut SymbolScratchSlot>,
 ) -> PrefixFramePayload {
@@ -627,19 +620,13 @@ fn encode_prefix_frame_payload<'a, R: RowSource<'a>>(
 
     if let Some(residual_data) = fast_residual {
         let (wire_compressed, dict, seed_fingerprint) =
-            compress_anchors_standalone(anchor_data, &anchor_slices, config, seed, scratch);
+            compress_anchors_standalone(anchor_data, &anchor_slices, settings, scratch);
         return (residual_data, wire_compressed, dict, seed_fingerprint);
     }
 
     let choice = match trained_symbol {
         Some((dict, encoder)) => SymbolChoice::Trained(dict, encoder),
-        None => select_symbol_table(
-            residuals,
-            &anchor_slices,
-            config,
-            seed,
-            scratch.as_deref_mut(),
-        ),
+        None => select_symbol_table(residuals, &anchor_slices, settings, scratch.as_deref_mut()),
     };
 
     let residual_data = encode_symbol_or_radix64_or_raw(
@@ -702,14 +689,13 @@ struct WholeDictAnchorCompression {
 fn compress_whole_dictionary_anchors(
     anchor_data: &[u8],
     anchor_slices: &[&[u8]],
-    config: &CodecConfig,
-    seed: Option<&SeedDictionary>,
+    settings: EncodeSettings<'_>,
     scratch: Option<&mut SymbolScratchSlot>,
 ) -> WholeDictAnchorCompression {
     let distinct = anchor_slices.len();
     if distinct < 2 || anchor_data.is_empty() {
         let (wire_compressed, symbol_table, seed_fingerprint) =
-            compress_anchors_standalone(anchor_data, anchor_slices, config, seed, scratch);
+            compress_anchors_standalone(anchor_data, anchor_slices, settings, scratch);
         return WholeDictAnchorCompression {
             wire_compressed,
             symbol_table,
@@ -728,7 +714,7 @@ fn compress_whole_dictionary_anchors(
     let lcp_wire_bytes = packed_u32_slice_wire_bytes(&lcp_lens);
     if total_lcp <= lcp_wire_bytes {
         let (wire_compressed, symbol_table, seed_fingerprint) =
-            compress_anchors_standalone(anchor_data, anchor_slices, config, seed, scratch);
+            compress_anchors_standalone(anchor_data, anchor_slices, settings, scratch);
         return WholeDictAnchorCompression {
             wire_compressed,
             symbol_table,
@@ -746,7 +732,7 @@ fn compress_whole_dictionary_anchors(
     let front_coded_raw_wire = lcp_wire_bytes + (anchor_data.len() - total_lcp);
     // When LCP removes >3x its own metadata overhead (or when `SymbolTable` won't run on tiny
     // unseeded tables), front-code first and optionally `Symbol`-compress the shorter suffixes.
-    if total_lcp > lcp_wire_bytes * 3 || (anchor_data.len() < 128 && seed.is_none()) {
+    if total_lcp > lcp_wire_bytes * 3 || (anchor_data.len() < 128 && settings.seed.is_none()) {
         let mut suffix_data = Vec::with_capacity(anchor_data.len() - total_lcp);
         let mut suffix_slices = Vec::with_capacity(distinct);
         suffix_data.extend_from_slice(anchor_slices[0]);
@@ -758,7 +744,7 @@ fn compress_whole_dictionary_anchors(
             suffix_slices.push(suffix);
         }
         let (wire_compressed, symbol_table, seed_fingerprint) =
-            compress_anchors_standalone(&suffix_data, &suffix_slices, config, seed, scratch);
+            compress_anchors_standalone(&suffix_data, &suffix_slices, settings, scratch);
         return WholeDictAnchorCompression {
             wire_compressed,
             symbol_table,
@@ -771,7 +757,7 @@ fn compress_whole_dictionary_anchors(
     // prefixes can fuse into multi-byte symbols; fall back to front-coded raw if plain `Symbol`
     // does not beat it.
     let (wire_compressed, symbol_table, seed_fingerprint) =
-        compress_anchors_standalone(anchor_data, anchor_slices, config, seed, scratch);
+        compress_anchors_standalone(anchor_data, anchor_slices, settings, scratch);
     if let (Some(compressed), Some(table)) = (&wire_compressed, &symbol_table) {
         let dict_overhead = if seed_fingerprint.is_some() {
             16
@@ -801,14 +787,13 @@ fn compress_whole_dictionary_anchors(
 fn compress_anchors_standalone(
     anchor_data: &[u8],
     anchor_slices: &[&[u8]],
-    config: &CodecConfig,
-    seed: Option<&SeedDictionary>,
+    settings: EncodeSettings<'_>,
     scratch: Option<&mut SymbolScratchSlot>,
 ) -> (Option<Vec<u8>>, Option<Arc<SymbolTable>>, Option<u128>) {
     if anchor_data.is_empty() {
         return (None, None, None);
     }
-    if let Some(seed_dict) = seed {
+    if let Some(seed_dict) = settings.seed {
         let encoder = seed_dict.encoder();
         if seed_dict.table.symbol_count > 0 && encoder.covers_all_bytes(anchor_data) {
             let mut compressed = Vec::with_capacity(anchor_data.len());
@@ -828,7 +813,7 @@ fn compress_anchors_standalone(
     if anchor_data.len() < 128 {
         return (None, None, None);
     }
-    let (dict, encoder) = SymbolTable::train_scaled(&anchor_slices, 0, config, scratch);
+    let (dict, encoder) = SymbolTable::train_scaled(&anchor_slices, 0, settings.config, scratch);
     if dict.symbol_count > 0 {
         let mut compressed = Vec::with_capacity(anchor_data.len());
         encoder.encode(anchor_data, &mut compressed);
