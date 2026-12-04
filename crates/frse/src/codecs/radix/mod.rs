@@ -11,8 +11,8 @@ mod encode;
 mod query;
 
 pub(crate) use decode::{
-    NibbleSimdRegisters, Radix64SimdRegisters, SkeletonSimdRegisters, decode_nibble16_simd,
-    decode_radix64_simd,
+    NibbleSimdRegisters, Radix64SimdRegisters, RadixSimdRegisters, SkeletonSimdRegisters,
+    decode_nibble16_simd, decode_radix64_simd,
 };
 pub(crate) use encode::{
     Radix4Candidate, Radix64Candidate, RadixEncoded, RadixSample, discover_radix64_sample,
@@ -176,6 +176,40 @@ impl Alphabet64 {
                 let high = u16::from(compressed.get(byte_idx + 1).copied().unwrap_or(0));
                 usize::from(((low | (high << 8)) >> shift) & 0x3F) < digits
             })
+    }
+}
+
+/// Uniform interface over fixed-width packed alphabets ([`Alphabet16`] at 4 bits/char and
+/// [`Alphabet64`] at 6 bits/char) for shared scalar query and first-byte inspection paths.
+pub(crate) trait PackedAlphabet {
+    /// Decode the single byte at logical character index `char_idx` from a packed row payload.
+    fn byte_at_index(&self, compressed: &[u8], char_idx: usize) -> u8;
+
+    /// Decode the first logical byte directly from the first packed byte (`char_idx == 0`).
+    fn first_decoded_byte(&self, first_packed_byte: u8) -> u8;
+}
+
+impl PackedAlphabet for Alphabet16 {
+    #[inline(always)]
+    fn byte_at_index(&self, compressed: &[u8], char_idx: usize) -> u8 {
+        self.byte_at(compressed, char_idx)
+    }
+
+    #[inline(always)]
+    fn first_decoded_byte(&self, first_packed_byte: u8) -> u8 {
+        self.table[usize::from(first_packed_byte & 0x0F)]
+    }
+}
+
+impl PackedAlphabet for Alphabet64 {
+    #[inline(always)]
+    fn byte_at_index(&self, compressed: &[u8], char_idx: usize) -> u8 {
+        self.byte_at(compressed, char_idx)
+    }
+
+    #[inline(always)]
+    fn first_decoded_byte(&self, first_packed_byte: u8) -> u8 {
+        self.table[usize::from(first_packed_byte & 0x3F)]
     }
 }
 
@@ -397,6 +431,35 @@ impl SkeletonTemplate {
         self.var_positions[..usize::from(self.var_len)]
             .iter()
             .all(|&var_pos| alphabet.inverse[usize::from(row[usize::from(var_pos)])] != 255)
+    }
+
+    /// True iff `prefix` can be a prefix of any row matching this skeleton and `alphabet`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn matches_prefix(&self, prefix: &[u8], alphabet: &Alphabet16) -> bool {
+        if prefix.len() > usize::from(self.total_len) {
+            return false;
+        }
+        for (pos, &byte) in prefix.iter().enumerate() {
+            if ((self.const_mask >> pos) & 1) != 0 {
+                if self.template_bytes[pos] != byte {
+                    return false;
+                }
+            } else if alphabet.inverse[usize::from(byte)] == 255 {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// True iff `needle` can appear as a substring of any row matching this skeleton and `alphabet`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn might_contain_substring(&self, needle: &[u8], alphabet: &Alphabet16) -> bool {
+        needle.len() <= usize::from(self.total_len)
+            && needle.iter().all(|&byte| {
+                alphabet.inverse[usize::from(byte)] != 255 || self.has_const_byte(byte)
+            })
     }
 }
 

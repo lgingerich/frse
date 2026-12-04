@@ -67,6 +67,21 @@ impl<S: Simd> SkeletonSimdRegisters<S> {
     }
 }
 
+/// Unified preloaded `fearless_simd` register bundle for any radix residual variant
+/// (`Nibble16`, `Radix64`, or `SkeletonNibble16`), avoiding multi-`Option` register threading
+/// across framed and columnar decode loops.
+#[derive(Clone, Copy)]
+pub(crate) enum RadixSimdRegisters<S: Simd> {
+    Nibble16(NibbleSimdRegisters<S>),
+    Radix64(Radix64SimdRegisters<S>),
+    Skeleton {
+        nibble: NibbleSimdRegisters<S>,
+        skeleton: SkeletonSimdRegisters<S>,
+        packed_len: usize,
+        total_len: usize,
+    },
+}
+
 impl SkeletonTemplate {
     /// Unified pure `fearless_simd` row decoder taking padded `compressed_padded` (`&payload[start..]`).
     ///

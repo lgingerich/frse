@@ -3,7 +3,7 @@
 
 use std::cmp::Ordering;
 
-use super::super::{BlockData, FrseBlock, ResidualData, raw_row_span, row_len, skeleton_row_span};
+use super::super::{BlockData, FrseBlock, ResidualData, raw_row_span, row_len};
 use crate::codecs::mini_block::{GroupKind, MINI_BLOCK_ROWS};
 use crate::codecs::symbol::{
     symbol_early_exit_compare, symbol_early_exit_ends_with, symbol_early_exit_eq,
@@ -122,50 +122,14 @@ impl FrseBlock {
                         offsets[row_id + 1] as usize,
                         remaining,
                     ),
-                    ResidualData::Nibble16 {
-                        alphabet,
-                        offsets,
-                        payload,
-                        exceptions,
-                    } => {
-                        let (payload_start, payload_end) =
-                            (offsets[row_id] as usize, offsets[row_id + 1] as usize);
-                        if payload_start == payload_end {
-                            exceptions
-                                .as_deref()
-                                .and_then(|exc_store| exc_store.get(row_id))
-                                .is_some_and(|raw| raw == remaining)
+                    ResidualData::Radix(radix) => {
+                        if let Some(matched) = radix.row_eq(row_id, remaining) {
+                            matched
                         } else {
-                            let compressed = &payload[payload_start..payload_end];
-                            remaining.iter().enumerate().all(|(byte_idx, &byte)| {
-                                alphabet.byte_at(compressed, byte_idx) == byte
+                            self.with_decoded_valid_row_buf(row_id, scratch_buf, |decoded| {
+                                decoded == needle
                             })
                         }
-                    }
-                    ResidualData::Radix64 {
-                        alphabet,
-                        offsets,
-                        payload,
-                        exceptions,
-                    } => {
-                        let (payload_start, payload_end) =
-                            (offsets[row_id] as usize, offsets[row_id + 1] as usize);
-                        if payload_start == payload_end {
-                            exceptions
-                                .as_deref()
-                                .and_then(|exc_store| exc_store.get(row_id))
-                                .is_some_and(|raw| raw == remaining)
-                        } else {
-                            let compressed = &payload[payload_start..payload_end];
-                            remaining.iter().enumerate().all(|(byte_idx, &byte)| {
-                                alphabet.byte_at(compressed, byte_idx) == byte
-                            })
-                        }
-                    }
-                    ResidualData::SkeletonNibble16 { .. } => {
-                        self.with_decoded_valid_row_buf(row_id, scratch_buf, |decoded| {
-                            decoded == needle
-                        })
                     }
                 }
             }
@@ -237,44 +201,9 @@ impl FrseBlock {
                                 dict, payload, start_a, end_a, start_b, end_b,
                             );
                         }
-                        ResidualData::SkeletonNibble16 {
-                            skeleton,
-                            offsets,
-                            payload,
-                            exceptions,
-                            ..
-                        } => {
-                            let packed_var_len = usize::from(skeleton.var_len).div_ceil(2);
-                            let (start_a, end_a) =
-                                skeleton_row_span(offsets.as_deref(), packed_var_len, left_row_id);
-                            let (start_b, end_b) =
-                                skeleton_row_span(offsets.as_deref(), packed_var_len, right_row_id);
-                            if exceptions.is_none() || (start_a < end_a && start_b < end_b) {
-                                return payload[start_a..end_a] == payload[start_b..end_b];
-                            }
-                        }
-                        ResidualData::Nibble16 {
-                            offsets,
-                            payload,
-                            exceptions,
-                            ..
-                        }
-                        | ResidualData::Radix64 {
-                            offsets,
-                            payload,
-                            exceptions,
-                            ..
-                        } => {
-                            let (start_a, end_a) = (
-                                offsets[left_row_id] as usize,
-                                offsets[left_row_id + 1] as usize,
-                            );
-                            let (start_b, end_b) = (
-                                offsets[right_row_id] as usize,
-                                offsets[right_row_id + 1] as usize,
-                            );
-                            if exceptions.is_none() || (start_a < end_a && start_b < end_b) {
-                                return payload[start_a..end_a] == payload[start_b..end_b];
+                        ResidualData::Radix(radix) => {
+                            if let Some(matched) = radix.row_pair_eq(left_row_id, right_row_id) {
+                                return matched;
                             }
                         }
                     }
@@ -500,50 +429,14 @@ impl FrseBlock {
                         offsets[row_id + 1] as usize,
                         remaining,
                     ),
-                    ResidualData::Nibble16 {
-                        alphabet,
-                        offsets,
-                        payload,
-                        exceptions,
-                    } => {
-                        let (payload_start, payload_end) =
-                            (offsets[row_id] as usize, offsets[row_id + 1] as usize);
-                        if payload_start == payload_end {
-                            exceptions
-                                .as_deref()
-                                .and_then(|exc_store| exc_store.get(row_id))
-                                .is_some_and(|raw| raw.starts_with(remaining))
+                    ResidualData::Radix(radix) => {
+                        if let Some(matched) = radix.row_starts_with(row_id, remaining) {
+                            matched
                         } else {
-                            let compressed = &payload[payload_start..payload_end];
-                            remaining.iter().enumerate().all(|(byte_idx, &byte)| {
-                                alphabet.byte_at(compressed, byte_idx) == byte
+                            self.with_decoded_valid_row_buf(row_id, scratch_buf, |decoded| {
+                                decoded.starts_with(prefix_needle)
                             })
                         }
-                    }
-                    ResidualData::Radix64 {
-                        alphabet,
-                        offsets,
-                        payload,
-                        exceptions,
-                    } => {
-                        let (payload_start, payload_end) =
-                            (offsets[row_id] as usize, offsets[row_id + 1] as usize);
-                        if payload_start == payload_end {
-                            exceptions
-                                .as_deref()
-                                .and_then(|exc_store| exc_store.get(row_id))
-                                .is_some_and(|raw| raw.starts_with(remaining))
-                        } else {
-                            let compressed = &payload[payload_start..payload_end];
-                            remaining.iter().enumerate().all(|(byte_idx, &byte)| {
-                                alphabet.byte_at(compressed, byte_idx) == byte
-                            })
-                        }
-                    }
-                    ResidualData::SkeletonNibble16 { .. } => {
-                        self.with_decoded_valid_row_buf(row_id, scratch_buf, |decoded| {
-                            decoded.starts_with(prefix_needle)
-                        })
                     }
                 }
             }
@@ -669,62 +562,15 @@ impl FrseBlock {
                     symbol_early_exit_ends_with(dict, payload, token_start, token_end, target)
                 }
             }
-            ResidualData::Nibble16 {
-                alphabet,
-                offsets,
-                payload,
-                exceptions,
-            } => {
-                let (payload_start, payload_end) =
-                    (offsets[row_id] as usize, offsets[row_id + 1] as usize);
-                if payload_start == payload_end {
-                    exceptions
-                        .as_deref()
-                        .and_then(|exc_store| exc_store.get(row_id))
-                        .is_some_and(|raw| {
-                            if exact {
-                                raw == target
-                            } else {
-                                raw.ends_with(target)
-                            }
-                        })
+            ResidualData::Radix(radix) => {
+                if let Some(matched) = radix.row_matches_suffix(row_id, start_offset, target, exact)
+                {
+                    matched
                 } else {
-                    let compressed = &payload[payload_start..payload_end];
-                    target.iter().enumerate().all(|(byte_idx, &byte)| {
-                        alphabet.byte_at(compressed, start_offset + byte_idx) == byte
+                    self.with_decoded_valid_row_buf(row_id, scratch_buf, |decoded| {
+                        decoded.ends_with(full_suffix)
                     })
                 }
-            }
-            ResidualData::Radix64 {
-                alphabet,
-                offsets,
-                payload,
-                exceptions,
-            } => {
-                let (payload_start, payload_end) =
-                    (offsets[row_id] as usize, offsets[row_id + 1] as usize);
-                if payload_start == payload_end {
-                    exceptions
-                        .as_deref()
-                        .and_then(|exc_store| exc_store.get(row_id))
-                        .is_some_and(|raw| {
-                            if exact {
-                                raw == target
-                            } else {
-                                raw.ends_with(target)
-                            }
-                        })
-                } else {
-                    let compressed = &payload[payload_start..payload_end];
-                    target.iter().enumerate().all(|(byte_idx, &byte)| {
-                        alphabet.byte_at(compressed, start_offset + byte_idx) == byte
-                    })
-                }
-            }
-            ResidualData::SkeletonNibble16 { .. } => {
-                self.with_decoded_valid_row_buf(row_id, scratch_buf, |decoded| {
-                    decoded.ends_with(full_suffix)
-                })
             }
         }
     }
@@ -798,78 +644,16 @@ impl FrseBlock {
                         offsets[row_id + 1] as usize,
                         remaining_bound,
                     ),
-                    ResidualData::Nibble16 {
-                        alphabet,
-                        offsets,
-                        payload,
-                        exceptions,
-                    } => {
-                        let (payload_start, payload_end) =
-                            (offsets[row_id] as usize, offsets[row_id + 1] as usize);
-                        if payload_start == payload_end {
-                            if let Some(raw) = exceptions
-                                .as_deref()
-                                .and_then(|exc_store| exc_store.get(row_id))
-                            {
-                                return raw.cmp(remaining_bound);
-                            }
-                            return self.with_decoded_valid_row_buf(
-                                row_id,
-                                scratch_buf,
-                                |decoded| decoded.cmp(bound),
-                            );
-                        }
-                        let compressed = &payload[payload_start..payload_end];
-                        let compare_len = residual_len.min(remaining_bound.len());
-                        for (byte_idx, &bound_byte) in
-                            remaining_bound[..compare_len].iter().enumerate()
+                    ResidualData::Radix(radix) => {
+                        if let Some(order) =
+                            radix.row_compare(row_id, residual_len, remaining_bound)
                         {
-                            let byte_order =
-                                alphabet.byte_at(compressed, byte_idx).cmp(&bound_byte);
-                            if byte_order != Ordering::Equal {
-                                return byte_order;
-                            }
+                            order
+                        } else {
+                            self.with_decoded_valid_row_buf(row_id, scratch_buf, |decoded| {
+                                decoded.cmp(bound)
+                            })
                         }
-                        residual_len.cmp(&remaining_bound.len())
-                    }
-                    ResidualData::Radix64 {
-                        alphabet,
-                        offsets,
-                        payload,
-                        exceptions,
-                    } => {
-                        let (payload_start, payload_end) =
-                            (offsets[row_id] as usize, offsets[row_id + 1] as usize);
-                        if payload_start == payload_end {
-                            if let Some(raw) = exceptions
-                                .as_deref()
-                                .and_then(|exc_store| exc_store.get(row_id))
-                            {
-                                return raw.cmp(remaining_bound);
-                            }
-                            return self.with_decoded_valid_row_buf(
-                                row_id,
-                                scratch_buf,
-                                |decoded| decoded.cmp(bound),
-                            );
-                        }
-                        let compressed = &payload[payload_start..payload_end];
-                        let compare_len = residual_len.min(remaining_bound.len());
-                        for (byte_idx, &bound_byte) in
-                            remaining_bound[..compare_len].iter().enumerate()
-                        {
-                            let byte_order =
-                                alphabet.byte_at(compressed, byte_idx).cmp(&bound_byte);
-                            if byte_order != Ordering::Equal {
-                                return byte_order;
-                            }
-                        }
-                        residual_len.cmp(&remaining_bound.len())
-                    }
-                    ResidualData::SkeletonNibble16 { .. } => {
-                        self.with_decoded_valid_row_buf(row_id, scratch_buf, |decoded| {
-                            decoded.cmp(bound)
-                        })
                     }
                 }
             }

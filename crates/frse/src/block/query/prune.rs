@@ -202,37 +202,8 @@ impl FrseBlock {
         } = &self.data
         {
             match residuals {
-                ResidualData::Empty => {
-                    if !needle.is_empty() {
-                        return false;
-                    }
-                }
-                ResidualData::Nibble16 {
-                    alphabet,
-                    exceptions: None,
-                    ..
-                } => {
-                    if !alphabet.covers(needle) {
-                        return false;
-                    }
-                }
-                ResidualData::Radix64 {
-                    alphabet,
-                    exceptions: None,
-                    ..
-                } => {
-                    if !alphabet.covers(needle) {
-                        return false;
-                    }
-                }
-                ResidualData::SkeletonNibble16 {
-                    alphabet,
-                    skeleton,
-                    exceptions: None,
-                    ..
-                } if !skeleton.matches_row(needle, alphabet) => {
-                    return false;
-                }
+                ResidualData::Empty if !needle.is_empty() => return false,
+                ResidualData::Radix(radix) if !radix.might_contain_needle(needle) => return false,
                 _ => {}
             }
         }
@@ -313,43 +284,7 @@ impl FrseBlock {
         {
             match residuals {
                 ResidualData::Empty => return false,
-                ResidualData::Nibble16 {
-                    alphabet,
-                    exceptions: None,
-                    ..
-                } => {
-                    if !alphabet.covers(prefix) {
-                        return false;
-                    }
-                }
-                ResidualData::Radix64 {
-                    alphabet,
-                    exceptions: None,
-                    ..
-                } => {
-                    if !alphabet.covers(prefix) {
-                        return false;
-                    }
-                }
-                ResidualData::SkeletonNibble16 {
-                    alphabet,
-                    skeleton,
-                    exceptions: None,
-                    ..
-                } => {
-                    if prefix.len() > usize::from(skeleton.total_len) {
-                        return false;
-                    }
-                    for (pos, &byte) in prefix.iter().enumerate() {
-                        if ((skeleton.const_mask >> pos) & 1) != 0 {
-                            if skeleton.template_bytes[pos] != byte {
-                                return false;
-                            }
-                        } else if alphabet.inverse[usize::from(byte)] == 255 {
-                            return false;
-                        }
-                    }
-                }
+                ResidualData::Radix(radix) if !radix.might_start_with(prefix) => return false,
                 _ => {}
             }
         }
@@ -379,28 +314,7 @@ impl FrseBlock {
         {
             match residuals {
                 ResidualData::Empty => return false,
-                ResidualData::Nibble16 {
-                    alphabet,
-                    exceptions: None,
-                    ..
-                } => return alphabet.covers(needle),
-                ResidualData::Radix64 {
-                    alphabet,
-                    exceptions: None,
-                    ..
-                } => return alphabet.covers(needle),
-                ResidualData::SkeletonNibble16 {
-                    alphabet,
-                    skeleton,
-                    exceptions: None,
-                    ..
-                } => {
-                    return needle.len() <= usize::from(skeleton.total_len)
-                        && needle.iter().all(|&byte| {
-                            alphabet.inverse[usize::from(byte)] != 255
-                                || skeleton.has_const_byte(byte)
-                        });
-                }
+                ResidualData::Radix(radix) => return radix.might_contain_substring(needle),
                 _ => {}
             }
         }

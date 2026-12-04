@@ -7,7 +7,7 @@ use fearless_simd::{Level, Simd, dispatch};
 
 use super::super::{
     AnchorTable, BlockData, FrseBlock, PrefixFrame, PrefixIndex, ResidualData, raw_row_span,
-    row_len, skeleton_row_span,
+    row_len,
 };
 use super::copy_padded_slice;
 use super::framed::{
@@ -17,10 +17,7 @@ use super::framed::{
 use crate::codecs::mini_block::{
     GroupKind, MINI_BLOCK_ROW_MASK, MINI_BLOCK_ROW_SHIFT, MINI_BLOCK_ROWS, MiniBlockIds,
 };
-use crate::codecs::radix::{
-    NibbleSimdRegisters, Radix64SimdRegisters, SkeletonSimdRegisters, decode_nibble16_simd,
-    decode_radix64_simd,
-};
+use crate::codecs::radix::RadixSimdRegisters;
 use crate::config::DECODE_BUFFER_PADDING;
 use crate::errors::{CodecError, RowError};
 use crate::util::bitmap::{copy_validity_indices, copy_validity_range};
@@ -144,16 +141,12 @@ fn decode_whole_dictionary_range(
 /// Decode a single framed residual row using preloaded SIMD registers (no per-row dispatch!).
 ///
 /// Caller guarantees `residual_dst.len() >= residual_len + 64`.
-#[allow(clippy::too_many_arguments)]
 #[inline(always)]
 fn decode_framed_residual_hoisted<S: Simd>(
     simd: S,
     residuals: &ResidualData,
     row_out_offsets: &[u32],
-    nibble_regs: Option<NibbleSimdRegisters<S>>,
-    skeleton_regs: Option<SkeletonSimdRegisters<S>>,
-    radix64_regs: Option<Radix64SimdRegisters<S>>,
-    skeleton_packed_len: usize,
+    radix_regs: Option<RadixSimdRegisters<S>>,
     row_idx: usize,
     residual_len: usize,
     residual_dst: &mut [u8],
@@ -184,128 +177,24 @@ fn decode_framed_residual_hoisted<S: Simd>(
                 );
             }
         }
-        ResidualData::Nibble16 {
-            alphabet,
-            offsets,
-            payload,
-            exceptions,
-        } => {
-            let (packed_start, packed_end) =
-                (offsets[row_idx] as usize, offsets[row_idx + 1] as usize);
-            if packed_start < packed_end {
-                let Some(regs) = nibble_regs else {
-                    unreachable!()
-                };
-                decode_nibble16_simd(
-                    simd,
-                    &payload[packed_start..],
-                    residual_len,
-                    regs,
-                    alphabet,
-                    residual_dst,
-                );
-            } else if let Some(raw) = exceptions.as_deref().and_then(|exc| exc.get(row_idx)) {
-                residual_dst[..raw.len()].copy_from_slice(raw);
-            }
-        }
-        ResidualData::SkeletonNibble16 {
-            alphabet,
-            skeleton,
-            offsets,
-            payload,
-            exceptions,
-        } => {
-            let (packed_start, packed_end) =
-                skeleton_row_span(offsets.as_deref(), skeleton_packed_len, row_idx);
-            if packed_start < packed_end {
-                let (Some(nib_regs), Some(skel_regs)) = (nibble_regs, skeleton_regs) else {
-                    unreachable!()
-                };
-                skeleton.decode_row_simd(
-                    simd,
-                    &payload[packed_start..],
-                    nib_regs,
-                    skel_regs,
-                    alphabet,
-                    residual_dst,
-                );
-            } else if let Some(raw) = exceptions.as_deref().and_then(|exc| exc.get(row_idx)) {
-                residual_dst[..raw.len()].copy_from_slice(raw);
-            } else if skeleton_packed_len == 0 && residual_len == usize::from(skeleton.total_len) {
-                let total_len = usize::from(skeleton.total_len);
-                residual_dst[..total_len].copy_from_slice(&skeleton.template_bytes[..total_len]);
-            }
-        }
-        ResidualData::Radix64 {
-            alphabet,
-            offsets,
-            payload,
-            exceptions,
-        } => {
-            let (packed_start, packed_end) =
-                (offsets[row_idx] as usize, offsets[row_idx + 1] as usize);
-            if packed_start < packed_end {
-                let Some(regs) = radix64_regs else {
-                    unreachable!()
-                };
-                decode_radix64_simd(
-                    simd,
-                    &payload[packed_start..],
-                    packed_end - packed_start,
-                    residual_len,
-                    regs,
-                    alphabet,
-                    residual_dst,
-                );
-            } else if let Some(raw) = exceptions.as_deref().and_then(|exc| exc.get(row_idx)) {
-                residual_dst[..raw.len()].copy_from_slice(raw);
+        ResidualData::Radix(radix) => {
+            if let Some(regs) = radix_regs {
+                radix.decode_row_simd(simd, regs, row_idx, residual_len, residual_dst, true);
             }
         }
     }
 }
-
-type PreloadedResidualRegisters<S> = (
-    Option<NibbleSimdRegisters<S>>,
-    Option<SkeletonSimdRegisters<S>>,
-    Option<Radix64SimdRegisters<S>>,
-    usize,
-);
 
 /// Preload residual SIMD registers once for a range or index-take pass.
 #[inline(always)]
 fn preload_residual_registers<S: Simd>(
     simd: S,
     residuals: &ResidualData,
-) -> PreloadedResidualRegisters<S> {
-    let nibble_regs = match residuals {
-        ResidualData::Nibble16 { alphabet, .. }
-        | ResidualData::SkeletonNibble16 { alphabet, .. } => {
-            Some(NibbleSimdRegisters::load(simd, alphabet))
-        }
+) -> Option<RadixSimdRegisters<S>> {
+    match residuals {
+        ResidualData::Radix(radix) => Some(radix.load_simd_regs(simd)),
         _ => None,
-    };
-    let skeleton_regs = match residuals {
-        ResidualData::SkeletonNibble16 { skeleton, .. } => {
-            Some(SkeletonSimdRegisters::load(simd, skeleton))
-        }
-        _ => None,
-    };
-    let radix64_regs = match residuals {
-        ResidualData::Radix64 { alphabet, .. } => Some(Radix64SimdRegisters::load(simd, alphabet)),
-        _ => None,
-    };
-    let skeleton_packed_len = match residuals {
-        ResidualData::SkeletonNibble16 { skeleton, .. } => {
-            usize::from(skeleton.var_len).div_ceil(2)
-        }
-        _ => 0,
-    };
-    (
-        nibble_regs,
-        skeleton_regs,
-        radix64_regs,
-        skeleton_packed_len,
-    )
+    }
 }
 
 /// Decode a contiguous row range of a `Framed` block into `out` (exact length `total`, pre-padded
@@ -350,8 +239,7 @@ fn decode_framed_range_bytes(
     }
 
     dispatch!(Level::new(), simd => {
-        let (nibble_regs, skeleton_regs, radix64_regs, skeleton_packed_len) =
-            preload_residual_registers(simd, residuals);
+        let radix_regs = preload_residual_registers(simd, residuals);
         if let Some(frame) = prefix {
             dispatch_prefix_cursor!(simd, frame, |cursor| {
                 let mut active_cursor = cursor;
@@ -368,10 +256,7 @@ fn decode_framed_range_bytes(
                             simd,
                             residuals,
                             row_out_offsets,
-                            nibble_regs,
-                            skeleton_regs,
-                            radix64_regs,
-                            skeleton_packed_len,
+                            radix_regs,
                             row_idx,
                             residual_len,
                             &mut out[dst_pos + prefix_len..],
@@ -391,10 +276,7 @@ fn decode_framed_range_bytes(
                     simd,
                     residuals,
                     row_out_offsets,
-                    nibble_regs,
-                    skeleton_regs,
-                    radix64_regs,
-                    skeleton_packed_len,
+                    radix_regs,
                     row_idx,
                     total_row_len,
                     &mut out[dst_pos..],
@@ -416,8 +298,7 @@ fn decode_framed_indices_bytes<F: Fn(usize) -> usize>(
     out: &mut [u8],
 ) {
     dispatch!(Level::new(), simd => {
-        let (nibble_regs, skeleton_regs, radix64_regs, skeleton_packed_len) =
-            preload_residual_registers(simd, residuals);
+        let radix_regs = preload_residual_registers(simd, residuals);
         if let Some(frame) = prefix {
             dispatch_prefix_cursor!(simd, frame, |cursor| {
                 let mut active_cursor = cursor;
@@ -435,10 +316,7 @@ fn decode_framed_indices_bytes<F: Fn(usize) -> usize>(
                             simd,
                             residuals,
                             row_out_offsets,
-                            nibble_regs,
-                            skeleton_regs,
-                            radix64_regs,
-                            skeleton_packed_len,
+                            radix_regs,
                             row_idx,
                             residual_len,
                             &mut out[dst_pos + prefix_len..],
@@ -458,10 +336,7 @@ fn decode_framed_indices_bytes<F: Fn(usize) -> usize>(
                     simd,
                     residuals,
                     row_out_offsets,
-                    nibble_regs,
-                    skeleton_regs,
-                    radix64_regs,
-                    skeleton_packed_len,
+                    radix_regs,
                     row_idx,
                     total_row_len,
                     &mut out[dst_pos..],

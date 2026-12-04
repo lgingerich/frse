@@ -9,7 +9,7 @@ use std::sync::{Arc, OnceLock};
 
 use super::{
     AnchorMode, AnchorTable, BlockData, EXT_ANCHOR_FRONT_CODED, EXT_HAS_CHECKSUM, EXT_HAS_NULLS,
-    EXT_KNOWN_MASK, FrseBlock, PrefixFrame, PrefixIndex, ResidualData, ResidualMode,
+    EXT_KNOWN_MASK, FrseBlock, PrefixFrame, PrefixIndex, RadixResidual, ResidualData, ResidualMode,
     WIRE_CHECKSUM_BYTES, WIRE_HEADER_BYTES, WIRE_MAGIC, WIRE_MIN_CHECKSUMMED_BYTES, WIRE_VERSION,
     row_len, skeleton_row_span,
 };
@@ -377,17 +377,20 @@ impl FrseBlock {
         }
 
         // 2. Residual metadata (`Alphabet16` / `SkeletonTemplate` / `Alphabet64`).
-        if let BlockData::Framed { residuals, .. } = &self.data {
-            match residuals {
-                ResidualData::SkeletonNibble16 {
+        if let BlockData::Framed {
+            residuals: ResidualData::Radix(radix),
+            ..
+        } = &self.data
+        {
+            match radix {
+                RadixResidual::SkeletonNibble16 {
                     alphabet, skeleton, ..
                 } => {
                     alphabet.write_wire(out);
                     skeleton.write_wire(out);
                 }
-                ResidualData::Nibble16 { alphabet, .. } => alphabet.write_wire(out),
-                ResidualData::Radix64 { alphabet, .. } => alphabet.write_wire(out),
-                ResidualData::Empty | ResidualData::Symbol { .. } | ResidualData::Raw { .. } => {}
+                RadixResidual::Nibble16 { alphabet, .. } => alphabet.write_wire(out),
+                RadixResidual::Radix64 { alphabet, .. } => alphabet.write_wire(out),
             }
         }
 
@@ -637,39 +640,30 @@ fn write_residuals_wire(
             out.write_u32_le(raw_len as u32);
             out.extend_bytes(&payload[..raw_len]);
         }
-        ResidualData::SkeletonNibble16 {
-            skeleton,
-            offsets,
-            payload,
-            exceptions,
-            ..
-        } => {
-            if let Some(exc) = exceptions {
+        ResidualData::Radix(radix) => {
+            if let Some(exc) = radix.exceptions() {
                 exc.write_wire(out);
             }
-            let raw_len = match offsets {
-                Some(row_offsets) => row_offsets[num_rows] as usize,
-                None => num_rows * usize::from(skeleton.var_len).div_ceil(2),
+            let (raw_len, payload) = match radix {
+                RadixResidual::SkeletonNibble16 {
+                    skeleton,
+                    offsets,
+                    payload,
+                    ..
+                } => {
+                    let raw_len = match offsets {
+                        Some(row_offsets) => row_offsets[num_rows] as usize,
+                        None => num_rows * usize::from(skeleton.var_len).div_ceil(2),
+                    };
+                    (raw_len, payload.as_slice())
+                }
+                RadixResidual::Nibble16 {
+                    offsets, payload, ..
+                }
+                | RadixResidual::Radix64 {
+                    offsets, payload, ..
+                } => (offsets[num_rows] as usize, payload.as_slice()),
             };
-            out.write_u32_le(raw_len as u32);
-            out.extend_bytes(&payload[..raw_len]);
-        }
-        ResidualData::Nibble16 {
-            offsets,
-            payload,
-            exceptions,
-            ..
-        }
-        | ResidualData::Radix64 {
-            offsets,
-            payload,
-            exceptions,
-            ..
-        } => {
-            if let Some(exc) = exceptions {
-                exc.write_wire(out);
-            }
-            let raw_len = offsets[num_rows] as usize;
             out.write_u32_le(raw_len as u32);
             out.extend_bytes(&payload[..raw_len]);
         }
@@ -1569,12 +1563,12 @@ fn build_validated_residuals(
                 },
                 "Nibble16 payload has out-of-alphabet digit or non-zero padding",
             )?;
-            Ok(ResidualData::Nibble16 {
+            Ok(ResidualData::Radix(RadixResidual::Nibble16 {
                 alphabet,
                 offsets,
                 payload: copy_padded_payload(raw_payload, padded_payload_len),
                 exceptions,
-            })
+            }))
         }
         ResidualMode::SkeletonNibble16 => {
             let (Some(alphabet), Some(skeleton)) = (alpha16, skeleton) else {
@@ -1594,13 +1588,13 @@ fn build_validated_residuals(
                 |_, compressed| alphabet.is_canonical(compressed, var_len, digits),
                 "SkeletonNibble16 payload has out-of-alphabet digit or non-zero padding",
             )?;
-            Ok(ResidualData::SkeletonNibble16 {
+            Ok(ResidualData::Radix(RadixResidual::SkeletonNibble16 {
                 alphabet,
                 skeleton,
                 offsets: offsets_opt,
                 payload: copy_padded_payload(raw_payload, padded_payload_len),
                 exceptions,
-            })
+            }))
         }
         ResidualMode::Radix64 => {
             let Some(alphabet) = alpha64 else {
@@ -1623,12 +1617,12 @@ fn build_validated_residuals(
                 },
                 "Radix64 payload has out-of-alphabet digit or non-zero padding",
             )?;
-            Ok(ResidualData::Radix64 {
+            Ok(ResidualData::Radix(RadixResidual::Radix64 {
                 alphabet,
                 offsets,
                 payload: copy_padded_payload(raw_payload, padded_payload_len),
                 exceptions,
-            })
+            }))
         }
         ResidualMode::Raw => Ok(ResidualData::Raw {
             offsets: offsets_opt,

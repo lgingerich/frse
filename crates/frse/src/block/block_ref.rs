@@ -578,20 +578,7 @@ impl<'a> FrseBlockRef<'a> {
                 skeleton,
                 has_exceptions: false,
                 ..
-            } => {
-                if prefix.len() > usize::from(skeleton.total_len) {
-                    return false;
-                }
-                for (pos, &byte) in prefix.iter().enumerate() {
-                    if ((skeleton.const_mask >> pos) & 1) != 0 {
-                        if skeleton.template_bytes[pos] != byte {
-                            return false;
-                        }
-                    } else if alphabet.inverse[usize::from(byte)] == 255 {
-                        return false;
-                    }
-                }
-            }
+            } if !skeleton.matches_prefix(prefix, alphabet) => return false,
             _ => {}
         }
         true
@@ -623,12 +610,7 @@ impl<'a> FrseBlockRef<'a> {
                 skeleton,
                 has_exceptions: false,
                 ..
-            } => {
-                needle.len() <= usize::from(skeleton.total_len)
-                    && needle.iter().all(|&byte| {
-                        alphabet.inverse[usize::from(byte)] != 255 || skeleton.has_const_byte(byte)
-                    })
-            }
+            } => skeleton.might_contain_substring(needle, alphabet),
             _ => true,
         }
     }

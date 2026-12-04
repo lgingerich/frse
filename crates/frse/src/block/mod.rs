@@ -3,7 +3,9 @@
 //! compressed-domain queries.
 //!
 //! Submodules:
-//! - [`encode`]: Contiguous sampling, MDL anchor/residual selection, and per-mode block encoders.
+//! - [`radix_residual`]: Unified bounded-alphabet SIMD radix residual family (`SkeletonNibble16`,
+//!   `Nibble16`, `Radix64`).
+//! - [`encode`]: Two-stage block encoder (`select`, Stage 1 `anchor`, Stage 2 `residual`).
 //! - [`wire`]: Exact `FRSE` serialization (`WireSink`), CRC32C integrity, and hardened untrusted
 //!   deserialization.
 //! - [`block_ref`]: Zero-copy borrowed [`FrseBlockRef`] view with `O(1) + O(|dict|)` trusted /
@@ -17,7 +19,10 @@ mod block_ref;
 mod decode;
 mod encode;
 mod query;
+mod radix_residual;
 mod wire;
+
+use radix_residual::RadixResidual;
 
 use std::cmp::Ordering;
 use std::fmt;
@@ -30,7 +35,7 @@ pub use wire::{ReadOptions, verify_block_checksum};
 use crate::codecs::mini_block::{
     GroupKind, MINI_BLOCK_ROW_MASK, MINI_BLOCK_ROW_SHIFT, MINI_BLOCK_ROWS, MiniBlockIds,
 };
-use crate::codecs::radix::{Alphabet16, Alphabet64, RadixExceptions, SkeletonTemplate};
+use crate::codecs::radix::RadixExceptions;
 use crate::codecs::symbol::{
     SeedDictionary, SymbolScratchSlot, SymbolTable, SymbolWidth, release_symbol_thread_scratch,
 };
@@ -873,37 +878,14 @@ pub(super) fn skeleton_row_span(
     }
 }
 
-/// Typed uniform block-level residual payload (each variant fits in one cache line).
+/// Typed uniform block-level residual payload grouped into 3 families (+ `Empty`):
+/// - [`Self::Radix`]: Bounded-alphabet SIMD bit-packing (`SkeletonNibble16`, `Nibble16`, `Radix64`).
+/// - [`Self::Symbol`]: Zero-escape phrase dictionary codes (`U8` / `U12`).
+/// - [`Self::Raw`]: Uncompressed literal bytes.
 #[derive(Debug, Clone)]
 pub(super) enum ResidualData {
     Empty,
-    SkeletonNibble16 {
-        alphabet: Box<Alphabet16>,
-        skeleton: Box<SkeletonTemplate>,
-        /// `None` when `exceptions.is_none()` and the block has no `NULL`s (constant packed stride
-        /// `ceil(var_len / 2)`).
-        offsets: Option<Vec<u32>>,
-        /// 4-bit packed variable-position stream (padded `+32B` for SIMD loads).
-        payload: Vec<u8>,
-        /// Optional PFOR-style sparse exception patch table (`None` for clean blocks).
-        exceptions: Option<Box<RadixExceptions>>,
-    },
-    Nibble16 {
-        alphabet: Box<Alphabet16>,
-        offsets: Vec<u32>,
-        /// 4-bit packed nibble stream (padded `+32B` for SIMD loads).
-        payload: Vec<u8>,
-        /// Optional PFOR-style sparse exception patch table (`None` for clean blocks).
-        exceptions: Option<Box<RadixExceptions>>,
-    },
-    Radix64 {
-        alphabet: Box<Alphabet64>,
-        offsets: Vec<u32>,
-        /// 6-bit packed radix stream (padded `+32B` for SIMD loads).
-        payload: Vec<u8>,
-        /// Optional PFOR-style sparse exception patch table (`None` for clean blocks).
-        exceptions: Option<Box<RadixExceptions>>,
-    },
+    Radix(RadixResidual),
     Symbol {
         dict: Arc<SymbolTable>,
         offsets: Vec<u32>,
@@ -923,9 +905,7 @@ impl ResidualData {
     pub(super) const fn mode(&self) -> ResidualMode {
         match self {
             Self::Empty => ResidualMode::Empty,
-            Self::SkeletonNibble16 { .. } => ResidualMode::SkeletonNibble16,
-            Self::Nibble16 { .. } => ResidualMode::Nibble16,
-            Self::Radix64 { .. } => ResidualMode::Radix64,
+            Self::Radix(radix) => radix.mode(),
             Self::Symbol { .. } => ResidualMode::Symbol,
             Self::Raw { .. } => ResidualMode::Raw,
         }
@@ -934,9 +914,7 @@ impl ResidualData {
     #[inline(always)]
     pub(super) fn exceptions(&self) -> Option<&RadixExceptions> {
         match self {
-            Self::SkeletonNibble16 { exceptions, .. }
-            | Self::Nibble16 { exceptions, .. }
-            | Self::Radix64 { exceptions, .. } => exceptions.as_deref(),
+            Self::Radix(radix) => radix.exceptions(),
             Self::Empty | Self::Symbol { .. } | Self::Raw { .. } => None,
         }
     }

@@ -17,14 +17,7 @@ use fearless_simd::{Level, dispatch};
 
 pub(super) use framed::{PrefixDecodeScratchSlot, release_decode_thread_scratch};
 
-use super::{
-    BlockData, CodecScratch, FrseBlock, PrefixFrame, ResidualData, raw_row_span, row_len,
-    skeleton_row_span,
-};
-use crate::codecs::radix::{
-    NibbleSimdRegisters, Radix64SimdRegisters, SkeletonSimdRegisters, decode_nibble16_simd,
-    decode_radix64_simd,
-};
+use super::{BlockData, CodecScratch, FrseBlock, PrefixFrame, ResidualData, raw_row_span, row_len};
 use crate::config::DECODE_BUFFER_PADDING;
 use crate::errors::{CodecError, RowError};
 
@@ -468,91 +461,7 @@ fn decode_residual_row<const EXACT: bool>(
                 raw_row_span(offsets.as_deref(), row_out_offsets, row_id);
             residual_dst[..residual_len].copy_from_slice(&payload[packed_start..packed_end]);
         }
-        ResidualData::Nibble16 {
-            alphabet,
-            offsets,
-            payload,
-            exceptions,
-        } => {
-            let (packed_start, packed_end) =
-                (offsets[row_id] as usize, offsets[row_id + 1] as usize);
-            if packed_start == packed_end
-                && let Some(raw) = exceptions.as_deref().and_then(|exc| exc.get(row_id))
-            {
-                residual_dst[..raw.len()].copy_from_slice(raw);
-            } else {
-                dispatch!(Level::new(), simd => {
-                    let nibble_regs = NibbleSimdRegisters::load(simd, alphabet);
-                    decode_nibble16_simd(
-                        simd,
-                        &payload[packed_start..],
-                        residual_len,
-                        nibble_regs,
-                        alphabet,
-                        residual_dst,
-                    );
-                });
-            }
-        }
-        ResidualData::SkeletonNibble16 {
-            alphabet,
-            skeleton,
-            offsets,
-            payload,
-            exceptions,
-        } => {
-            let skeleton_packed_len = usize::from(skeleton.var_len).div_ceil(2);
-            let (packed_start, packed_end) =
-                skeleton_row_span(offsets.as_deref(), skeleton_packed_len, row_id);
-            if packed_start == packed_end
-                && let Some(raw) = exceptions.as_deref().and_then(|exc| exc.get(row_id))
-            {
-                residual_dst[..raw.len()].copy_from_slice(raw);
-            } else if skeleton_packed_len == 0 {
-                let total_len = usize::from(skeleton.total_len);
-                residual_dst[..total_len].copy_from_slice(&skeleton.template_bytes[..total_len]);
-            } else {
-                dispatch!(Level::new(), simd => {
-                    let nibble_regs = NibbleSimdRegisters::load(simd, alphabet);
-                    let skeleton_regs = SkeletonSimdRegisters::load(simd, skeleton);
-                    skeleton.decode_row_simd(
-                        simd,
-                        &payload[packed_start..],
-                        nibble_regs,
-                        skeleton_regs,
-                        alphabet,
-                        residual_dst,
-                    );
-                });
-            }
-        }
-        ResidualData::Radix64 {
-            alphabet,
-            offsets,
-            payload,
-            exceptions,
-        } => {
-            let (packed_start, packed_end) =
-                (offsets[row_id] as usize, offsets[row_id + 1] as usize);
-            if packed_start == packed_end
-                && let Some(raw) = exceptions.as_deref().and_then(|exc| exc.get(row_id))
-            {
-                residual_dst[..raw.len()].copy_from_slice(raw);
-            } else {
-                dispatch!(Level::new(), simd => {
-                    let radix64_regs = Radix64SimdRegisters::load(simd, alphabet);
-                    decode_radix64_simd(
-                        simd,
-                        &payload[packed_start..],
-                        packed_end - packed_start,
-                        residual_len,
-                        radix64_regs,
-                        alphabet,
-                        residual_dst,
-                    );
-                });
-            }
-        }
+        ResidualData::Radix(radix) => radix.decode_single_row(row_id, residual_len, residual_dst),
     }
 }
 
