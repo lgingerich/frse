@@ -28,6 +28,7 @@ mod memory_bounds;
 mod nullability;
 mod property_differential;
 mod query_surface;
+mod repo_rules;
 mod roundtrip;
 mod row_bounds;
 mod wire_golden;

@@ -21,6 +21,16 @@ fn hex_decode(hex: &str) -> Vec<u8> {
         .collect()
 }
 
+/// The hex block of `### Vector {number}` in `docs/WIRE_FORMAT.md`: the spec is the golden source.
+fn spec_vector(number: u8) -> Vec<u8> {
+    let spec_path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/WIRE_FORMAT.md");
+    let spec = std::fs::read_to_string(spec_path).unwrap();
+    let heading = format!("### Vector {number} ");
+    let section = &spec[spec.find(&heading).expect("vector heading")..];
+    let block = &section[section.find("```text").expect("hex block") + "```text".len()..];
+    hex_decode(&block[..block.find("```").expect("closing fence")])
+}
+
 /// Optional CRC32C checksum detects a single bit-flip at EVERY byte offset in the block wire,
 /// and `from_bytes_checksummed` rejects blocks built without a checksum.
 #[test]
@@ -239,14 +249,14 @@ fn frse_block_ref_zero_copy_fast_paths_and_full_parity() {
     }
 }
 
-/// Cross-language pinned golden binary test vectors matching `docs/WIRE_FORMAT.md`.
+/// Cross-language golden binary test vectors, read from `docs/WIRE_FORMAT.md` section 4.
 ///
 /// Any unintentional wire format, CRC32C, or 128-bit SipHash fingerprint drift immediately fails
 /// this test.
 #[test]
 fn golden_binary_wire_vectors_match_spec() {
     // Vector 1: Empty FRSE v1 block (11 bytes).
-    let v1_golden = hex_decode("46525345 01 03 00 00000000");
+    let v1_golden = spec_vector(1);
     let v1_block = FrseCodec::default().encode(&[]).unwrap();
     assert_eq!(
         v1_block.to_bytes(),
@@ -257,13 +267,7 @@ fn golden_binary_wire_vectors_match_spec() {
     assert_eq!(v1_roundtrip.row_count(), 0);
 
     // Vector 2: Direct + Raw, 3 rows ["hi", NULL, "bye"], HAS_NULLS | HAS_CHECKSUM (27 bytes).
-    let v2_golden = hex_decode(
-        "46525345 01 53 03 03000000 \
-         05 \
-         02 32 \
-         05000000 6869627965 \
-         22678ff2",
-    );
+    let v2_golden = spec_vector(2);
     let config_crc = CodecConfig::default().with_checksum(true);
     let v2_block = FrseCodec::with_config(config_crc)
         .encode_nullable(&[b"hi", b"ignored", b"bye"], Some(&[0b101]))
@@ -285,11 +289,7 @@ fn golden_binary_wire_vectors_match_spec() {
     assert_eq!(row, b"bye");
 
     // Vector 3: WholeDictionary, 16 alternating ["alpha", "beta", ...] rows (43 bytes).
-    let v3_golden = hex_decode(
-        "46525345 01 00 00 10000000 \
-         02000000 410401 09000000 616c70686162657461 \
-         01 01000000 00 02000000 aaaa",
-    );
+    let v3_golden = spec_vector(3);
     let whole_dict_rows: Vec<&[u8]> = [b"alpha".as_slice(), b"beta", b"alpha", b"beta"].repeat(4);
     let v3_block = FrseCodec::default().encode(&whole_dict_rows).unwrap();
     assert_eq!(v3_block.anchor_mode(), AnchorMode::WholeDictionary);
@@ -305,16 +305,7 @@ fn golden_binary_wire_vectors_match_spec() {
     assert!(v3_roundtrip.eq(15, b"beta").unwrap());
 
     // Vector 4: Direct + SkeletonNibble16, 10 structured hex rows with '-' skeleton (125 bytes).
-    let v4_golden = hex_decode(
-        "46525345 01 13 00 0a000000 \
-         30313233343536373839616263646566 \
-         13 1042000000000000 2d2d2d \
-         40 13 \
-         50000000 \
-         1032badc1032badc 5476fe105476fe10 98ba325498ba3254 dcfe7698dcfe7698 \
-         0123abcd0123abcd 4567ef014567ef01 89ab234589ab2345 cdef6789cdef6789 \
-         0011223344556677 8899aabbccddeeff",
-    );
+    let v4_golden = spec_vector(4);
     let skeleton_rows: Vec<&[u8]> = vec![
         b"0123-abcd-0123-abcd",
         b"4567-ef01-4567-ef01",
@@ -341,7 +332,7 @@ fn golden_binary_wire_vectors_match_spec() {
     }
 
     // Vector 5: FSD1 SeedDictionary + deterministic 128-bit SipHash-2-4-128 fingerprint (30 bytes).
-    let v5_golden = hex_decode("46534431 0b00 00 01 0101010101010101010101 615f656c6d746268706764");
+    let v5_golden = spec_vector(5);
     let v5_fingerprint_golden: u128 = 0xb34b_3851_dc2e_86bf_cafb_049f_3f24_ef7c;
     let v5_config = crate::test_config(256, 2);
     let v5_seed = SeedDictionary::train(
@@ -366,11 +357,7 @@ fn golden_binary_wire_vectors_match_spec() {
     assert_eq!(v5_roundtrip.fingerprint(), v5_fingerprint_golden);
 
     // Vector 6: WholeDictionary multi-group (64-row Constant group + 6-row partial Packed group, 43 bytes).
-    let v6_golden = hex_decode(
-        "46525345 01 00 00 46000000 \
-         02000000 410401 09000000 616c70686162657461 \
-         01 02000000 01 00 01000000 2a",
-    );
+    let v6_golden = spec_vector(6);
     let mut v6_rows: Vec<&[u8]> = vec![b"alpha"; 64];
     v6_rows.extend_from_slice(&[b"alpha", b"beta", b"alpha", b"beta", b"alpha", b"beta"]);
     let v6_block = FrseCodec::default().encode(&v6_rows).unwrap();
