@@ -19,33 +19,35 @@ use super::{ResidualMode, skeleton_row_span};
 /// Bounded-alphabet SIMD bit-packing residual payload (`SkeletonNibble16`, `Nibble16`, `Radix64`).
 #[derive(Debug, Clone)]
 pub(crate) enum RadixResidual {
-    SkeletonNibble16 {
-        alphabet: Box<Alphabet16>,
-        skeleton: Box<SkeletonTemplate>,
-        /// `None` when `exceptions.is_none()` and the block has no `NULL`s (constant packed stride
-        /// `ceil(var_len / 2)`).
-        offsets: Option<Vec<u32>>,
-        /// 4-bit packed variable-position stream (padded `+32B` for SIMD loads).
-        payload: Vec<u8>,
-        /// Optional PFOR-style sparse exception patch table (`None` for clean blocks).
-        exceptions: Option<Box<RadixExceptions>>,
-    },
-    Nibble16 {
-        alphabet: Box<Alphabet16>,
-        offsets: Vec<u32>,
-        /// 4-bit packed nibble stream (padded `+32B` for SIMD loads).
-        payload: Vec<u8>,
-        /// Optional PFOR-style sparse exception patch table (`None` for clean blocks).
-        exceptions: Option<Box<RadixExceptions>>,
-    },
-    Radix64 {
-        alphabet: Box<Alphabet64>,
-        offsets: Vec<u32>,
-        /// 6-bit packed radix stream (padded `+32B` for SIMD loads).
-        payload: Vec<u8>,
-        /// Optional PFOR-style sparse exception patch table (`None` for clean blocks).
-        exceptions: Option<Box<RadixExceptions>>,
-    },
+    SkeletonNibble16(SkeletonResidual),
+    Nibble16(PackedResidual<Alphabet16>),
+    Radix64(PackedResidual<Alphabet64>),
+}
+
+/// `SkeletonNibble16` residual: fixed-length constant-delimiter template + 4-bit variable positions.
+#[derive(Debug, Clone)]
+pub(crate) struct SkeletonResidual {
+    pub(crate) alphabet: Box<Alphabet16>,
+    pub(crate) skeleton: Box<SkeletonTemplate>,
+    /// `None` when `exceptions.is_none()` and the block has no `NULL`s (constant packed stride
+    /// `ceil(var_len / 2)`).
+    pub(crate) offsets: Option<Vec<u32>>,
+    /// 4-bit packed variable-position stream (padded `+32B` for SIMD loads).
+    pub(crate) payload: Vec<u8>,
+    /// Optional PFOR-style sparse exception patch table (`None` for clean blocks).
+    pub(crate) exceptions: Option<Box<RadixExceptions>>,
+}
+
+/// Variable-length packed-alphabet residual: `Nibble16` (`A = Alphabet16`, 4-bit) or `Radix64`
+/// (`A = Alphabet64`, 6-bit).
+#[derive(Debug, Clone)]
+pub(crate) struct PackedResidual<A> {
+    pub(crate) alphabet: Box<A>,
+    pub(crate) offsets: Vec<u32>,
+    /// Packed stream (padded `+32B` for SIMD loads).
+    pub(crate) payload: Vec<u8>,
+    /// Optional PFOR-style sparse exception patch table (`None` for clean blocks).
+    pub(crate) exceptions: Option<Box<RadixExceptions>>,
 }
 
 impl RadixResidual {
@@ -53,9 +55,9 @@ impl RadixResidual {
     #[inline(always)]
     pub(super) const fn mode(&self) -> ResidualMode {
         match self {
-            Self::SkeletonNibble16 { .. } => ResidualMode::SkeletonNibble16,
-            Self::Nibble16 { .. } => ResidualMode::Nibble16,
-            Self::Radix64 { .. } => ResidualMode::Radix64,
+            Self::SkeletonNibble16(SkeletonResidual { .. }) => ResidualMode::SkeletonNibble16,
+            Self::Nibble16(PackedResidual { .. }) => ResidualMode::Nibble16,
+            Self::Radix64(PackedResidual { .. }) => ResidualMode::Radix64,
         }
     }
 
@@ -63,9 +65,9 @@ impl RadixResidual {
     #[inline(always)]
     pub(super) fn exceptions(&self) -> Option<&RadixExceptions> {
         match self {
-            Self::SkeletonNibble16 { exceptions, .. }
-            | Self::Nibble16 { exceptions, .. }
-            | Self::Radix64 { exceptions, .. } => exceptions.as_deref(),
+            Self::SkeletonNibble16(SkeletonResidual { exceptions, .. })
+            | Self::Nibble16(PackedResidual { exceptions, .. })
+            | Self::Radix64(PackedResidual { exceptions, .. }) => exceptions.as_deref(),
         }
     }
 
@@ -73,22 +75,22 @@ impl RadixResidual {
     #[inline]
     pub(super) fn might_contain_needle(&self, needle: &[u8]) -> bool {
         match self {
-            Self::Nibble16 {
+            Self::Nibble16(PackedResidual {
                 alphabet,
                 exceptions: None,
                 ..
-            } => alphabet.covers(needle),
-            Self::Radix64 {
+            }) => alphabet.covers(needle),
+            Self::Radix64(PackedResidual {
                 alphabet,
                 exceptions: None,
                 ..
-            } => alphabet.covers(needle),
-            Self::SkeletonNibble16 {
+            }) => alphabet.covers(needle),
+            Self::SkeletonNibble16(SkeletonResidual {
                 alphabet,
                 skeleton,
                 exceptions: None,
                 ..
-            } => skeleton.matches_row(needle, alphabet),
+            }) => skeleton.matches_row(needle, alphabet),
             _ => true,
         }
     }
@@ -97,22 +99,22 @@ impl RadixResidual {
     #[inline]
     pub(super) fn might_start_with(&self, prefix: &[u8]) -> bool {
         match self {
-            Self::Nibble16 {
+            Self::Nibble16(PackedResidual {
                 alphabet,
                 exceptions: None,
                 ..
-            } => alphabet.covers(prefix),
-            Self::Radix64 {
+            }) => alphabet.covers(prefix),
+            Self::Radix64(PackedResidual {
                 alphabet,
                 exceptions: None,
                 ..
-            } => alphabet.covers(prefix),
-            Self::SkeletonNibble16 {
+            }) => alphabet.covers(prefix),
+            Self::SkeletonNibble16(SkeletonResidual {
                 alphabet,
                 skeleton,
                 exceptions: None,
                 ..
-            } => skeleton.matches_prefix(prefix, alphabet),
+            }) => skeleton.matches_prefix(prefix, alphabet),
             _ => true,
         }
     }
@@ -121,22 +123,22 @@ impl RadixResidual {
     #[inline]
     pub(super) fn might_contain_substring(&self, needle: &[u8]) -> bool {
         match self {
-            Self::Nibble16 {
+            Self::Nibble16(PackedResidual {
                 alphabet,
                 exceptions: None,
                 ..
-            } => alphabet.covers(needle),
-            Self::Radix64 {
+            }) => alphabet.covers(needle),
+            Self::Radix64(PackedResidual {
                 alphabet,
                 exceptions: None,
                 ..
-            } => alphabet.covers(needle),
-            Self::SkeletonNibble16 {
+            }) => alphabet.covers(needle),
+            Self::SkeletonNibble16(SkeletonResidual {
                 alphabet,
                 skeleton,
                 exceptions: None,
                 ..
-            } => skeleton.might_contain_substring(needle, alphabet),
+            }) => skeleton.might_contain_substring(needle, alphabet),
             _ => true,
         }
     }
@@ -145,15 +147,15 @@ impl RadixResidual {
     #[inline(always)]
     pub(super) fn load_simd_regs<S: Simd>(&self, simd: S) -> RadixSimdRegisters<S> {
         match self {
-            Self::Nibble16 { alphabet, .. } => {
+            Self::Nibble16(PackedResidual { alphabet, .. }) => {
                 RadixSimdRegisters::Nibble16(NibbleSimdRegisters::load(simd, alphabet))
             }
-            Self::Radix64 { alphabet, .. } => {
+            Self::Radix64(PackedResidual { alphabet, .. }) => {
                 RadixSimdRegisters::Radix64(Radix64SimdRegisters::load(simd, alphabet))
             }
-            Self::SkeletonNibble16 {
+            Self::SkeletonNibble16(SkeletonResidual {
                 alphabet, skeleton, ..
-            } => RadixSimdRegisters::Skeleton {
+            }) => RadixSimdRegisters::Skeleton {
                 nibble: NibbleSimdRegisters::load(simd, alphabet),
                 skeleton: SkeletonSimdRegisters::load(simd, skeleton),
                 packed_len: usize::from(skeleton.var_len).div_ceil(2),
@@ -180,12 +182,12 @@ impl RadixResidual {
     ) {
         match (self, regs) {
             (
-                Self::Nibble16 {
+                Self::Nibble16(PackedResidual {
                     alphabet,
                     offsets,
                     payload,
                     exceptions,
-                },
+                }),
                 RadixSimdRegisters::Nibble16(nib_regs),
             ) => {
                 let (packed_start, packed_end) =
@@ -206,12 +208,12 @@ impl RadixResidual {
                 }
             }
             (
-                Self::Radix64 {
+                Self::Radix64(PackedResidual {
                     alphabet,
                     offsets,
                     payload,
                     exceptions,
-                },
+                }),
                 RadixSimdRegisters::Radix64(radix_regs),
             ) => {
                 let (packed_start, packed_end) =
@@ -233,13 +235,13 @@ impl RadixResidual {
                 }
             }
             (
-                Self::SkeletonNibble16 {
+                Self::SkeletonNibble16(SkeletonResidual {
                     alphabet,
                     skeleton,
                     offsets,
                     payload,
                     exceptions,
-                },
+                }),
                 RadixSimdRegisters::Skeleton {
                     nibble: nib_regs,
                     skeleton: skel_regs,
@@ -276,14 +278,15 @@ impl RadixResidual {
     pub(super) fn decode_single_row(&self, row_id: usize, residual_len: usize, dst: &mut [u8]) {
         if let Some(exc_store) = self.exceptions() {
             let is_empty_packed = match self {
-                Self::SkeletonNibble16 {
+                Self::SkeletonNibble16(SkeletonResidual {
                     skeleton, offsets, ..
-                } => {
+                }) => {
                     let packed_len = usize::from(skeleton.var_len).div_ceil(2);
                     let (start, end) = skeleton_row_span(offsets.as_deref(), packed_len, row_id);
                     start == end
                 }
-                Self::Nibble16 { offsets, .. } | Self::Radix64 { offsets, .. } => {
+                Self::Nibble16(PackedResidual { offsets, .. })
+                | Self::Radix64(PackedResidual { offsets, .. }) => {
                     offsets[row_id] == offsets[row_id + 1]
                 }
             };
@@ -303,13 +306,13 @@ impl RadixResidual {
     #[inline]
     pub(super) fn row_pair_eq(&self, left_row_id: usize, right_row_id: usize) -> Option<bool> {
         let (start_a, end_a, start_b, end_b, payload, has_exceptions) = match self {
-            Self::SkeletonNibble16 {
+            Self::SkeletonNibble16(SkeletonResidual {
                 skeleton,
                 offsets,
                 payload,
                 exceptions,
                 ..
-            } => {
+            }) => {
                 let packed_var_len = usize::from(skeleton.var_len).div_ceil(2);
                 let (start_a, end_a) =
                     skeleton_row_span(offsets.as_deref(), packed_var_len, left_row_id);
@@ -324,18 +327,18 @@ impl RadixResidual {
                     exceptions.is_some(),
                 )
             }
-            Self::Nibble16 {
+            Self::Nibble16(PackedResidual {
                 offsets,
                 payload,
                 exceptions,
                 ..
-            }
-            | Self::Radix64 {
+            })
+            | Self::Radix64(PackedResidual {
                 offsets,
                 payload,
                 exceptions,
                 ..
-            } => (
+            }) => (
                 offsets[left_row_id] as usize,
                 offsets[left_row_id + 1] as usize,
                 offsets[right_row_id] as usize,
@@ -356,33 +359,9 @@ impl RadixResidual {
     #[inline]
     pub(super) fn row_eq(&self, row_id: usize, remaining: &[u8]) -> Option<bool> {
         match self {
-            Self::Nibble16 {
-                alphabet,
-                offsets,
-                payload,
-                exceptions,
-            } => Some(packed_row_eq(
-                alphabet.as_ref(),
-                offsets,
-                payload,
-                exceptions.as_deref(),
-                row_id,
-                remaining,
-            )),
-            Self::Radix64 {
-                alphabet,
-                offsets,
-                payload,
-                exceptions,
-            } => Some(packed_row_eq(
-                alphabet.as_ref(),
-                offsets,
-                payload,
-                exceptions.as_deref(),
-                row_id,
-                remaining,
-            )),
-            Self::SkeletonNibble16 { .. } => None,
+            Self::Nibble16(packed) => Some(packed.row_eq(row_id, remaining)),
+            Self::Radix64(packed) => Some(packed.row_eq(row_id, remaining)),
+            Self::SkeletonNibble16(_) => None,
         }
     }
 
@@ -390,33 +369,9 @@ impl RadixResidual {
     #[inline]
     pub(super) fn row_starts_with(&self, row_id: usize, remaining: &[u8]) -> Option<bool> {
         match self {
-            Self::Nibble16 {
-                alphabet,
-                offsets,
-                payload,
-                exceptions,
-            } => Some(packed_row_starts_with(
-                alphabet.as_ref(),
-                offsets,
-                payload,
-                exceptions.as_deref(),
-                row_id,
-                remaining,
-            )),
-            Self::Radix64 {
-                alphabet,
-                offsets,
-                payload,
-                exceptions,
-            } => Some(packed_row_starts_with(
-                alphabet.as_ref(),
-                offsets,
-                payload,
-                exceptions.as_deref(),
-                row_id,
-                remaining,
-            )),
-            Self::SkeletonNibble16 { .. } => None,
+            Self::Nibble16(packed) => Some(packed.row_starts_with(row_id, remaining)),
+            Self::Radix64(packed) => Some(packed.row_starts_with(row_id, remaining)),
+            Self::SkeletonNibble16(_) => None,
         }
     }
 
@@ -430,37 +385,13 @@ impl RadixResidual {
         exact: bool,
     ) -> Option<bool> {
         match self {
-            Self::Nibble16 {
-                alphabet,
-                offsets,
-                payload,
-                exceptions,
-            } => Some(packed_row_matches_suffix(
-                alphabet.as_ref(),
-                offsets,
-                payload,
-                exceptions.as_deref(),
-                row_id,
-                start_offset,
-                target,
-                exact,
-            )),
-            Self::Radix64 {
-                alphabet,
-                offsets,
-                payload,
-                exceptions,
-            } => Some(packed_row_matches_suffix(
-                alphabet.as_ref(),
-                offsets,
-                payload,
-                exceptions.as_deref(),
-                row_id,
-                start_offset,
-                target,
-                exact,
-            )),
-            Self::SkeletonNibble16 { .. } => None,
+            Self::Nibble16(packed) => {
+                Some(packed.row_matches_suffix(row_id, start_offset, target, exact))
+            }
+            Self::Radix64(packed) => {
+                Some(packed.row_matches_suffix(row_id, start_offset, target, exact))
+            }
+            Self::SkeletonNibble16(_) => None,
         }
     }
 
@@ -473,141 +404,116 @@ impl RadixResidual {
         remaining_bound: &[u8],
     ) -> Option<Ordering> {
         match self {
-            Self::Nibble16 {
-                alphabet,
-                offsets,
-                payload,
-                exceptions,
-            } => packed_row_compare(
-                alphabet.as_ref(),
-                offsets,
-                payload,
-                exceptions.as_deref(),
-                row_id,
-                residual_len,
-                remaining_bound,
-            ),
-            Self::Radix64 {
-                alphabet,
-                offsets,
-                payload,
-                exceptions,
-            } => packed_row_compare(
-                alphabet.as_ref(),
-                offsets,
-                payload,
-                exceptions.as_deref(),
-                row_id,
-                residual_len,
-                remaining_bound,
-            ),
-            Self::SkeletonNibble16 { .. } => None,
+            Self::Nibble16(packed) => packed.row_compare(row_id, residual_len, remaining_bound),
+            Self::Radix64(packed) => packed.row_compare(row_id, residual_len, remaining_bound),
+            Self::SkeletonNibble16(_) => None,
         }
     }
 }
 
-#[inline(always)]
-fn packed_row_eq<A: PackedAlphabet>(
-    alphabet: &A,
-    offsets: &[u32],
-    payload: &[u8],
-    exceptions: Option<&RadixExceptions>,
-    row_id: usize,
-    remaining: &[u8],
-) -> bool {
-    let (payload_start, payload_end) = (offsets[row_id] as usize, offsets[row_id + 1] as usize);
-    if payload_start == payload_end {
-        exceptions
-            .and_then(|exc_store| exc_store.get(row_id))
-            .is_some_and(|raw| raw == remaining)
-    } else {
-        let compressed = &payload[payload_start..payload_end];
-        remaining
-            .iter()
-            .enumerate()
-            .all(|(byte_idx, &byte)| alphabet.byte_at_index(compressed, byte_idx) == byte)
+impl<A: PackedAlphabet> PackedResidual<A> {
+    #[inline(always)]
+    pub(crate) fn row_eq(&self, row_id: usize, remaining: &[u8]) -> bool {
+        let (payload_start, payload_end) = (
+            self.offsets[row_id] as usize,
+            self.offsets[row_id + 1] as usize,
+        );
+        if payload_start == payload_end {
+            self.exceptions
+                .as_deref()
+                .and_then(|exc_store| exc_store.get(row_id))
+                .is_some_and(|raw| raw == remaining)
+        } else {
+            let compressed = &self.payload[payload_start..payload_end];
+            remaining
+                .iter()
+                .enumerate()
+                .all(|(byte_idx, &byte)| self.alphabet.byte_at_index(compressed, byte_idx) == byte)
+        }
     }
-}
 
-#[inline(always)]
-fn packed_row_starts_with<A: PackedAlphabet>(
-    alphabet: &A,
-    offsets: &[u32],
-    payload: &[u8],
-    exceptions: Option<&RadixExceptions>,
-    row_id: usize,
-    remaining: &[u8],
-) -> bool {
-    let (payload_start, payload_end) = (offsets[row_id] as usize, offsets[row_id + 1] as usize);
-    if payload_start == payload_end {
-        exceptions
-            .and_then(|exc_store| exc_store.get(row_id))
-            .is_some_and(|raw| raw.starts_with(remaining))
-    } else {
-        let compressed = &payload[payload_start..payload_end];
-        remaining
-            .iter()
-            .enumerate()
-            .all(|(byte_idx, &byte)| alphabet.byte_at_index(compressed, byte_idx) == byte)
+    #[inline(always)]
+    pub(crate) fn row_starts_with(&self, row_id: usize, remaining: &[u8]) -> bool {
+        let (payload_start, payload_end) = (
+            self.offsets[row_id] as usize,
+            self.offsets[row_id + 1] as usize,
+        );
+        if payload_start == payload_end {
+            self.exceptions
+                .as_deref()
+                .and_then(|exc_store| exc_store.get(row_id))
+                .is_some_and(|raw| raw.starts_with(remaining))
+        } else {
+            let compressed = &self.payload[payload_start..payload_end];
+            remaining
+                .iter()
+                .enumerate()
+                .all(|(byte_idx, &byte)| self.alphabet.byte_at_index(compressed, byte_idx) == byte)
+        }
     }
-}
 
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-fn packed_row_matches_suffix<A: PackedAlphabet>(
-    alphabet: &A,
-    offsets: &[u32],
-    payload: &[u8],
-    exceptions: Option<&RadixExceptions>,
-    row_id: usize,
-    start_offset: usize,
-    target: &[u8],
-    exact: bool,
-) -> bool {
-    let (payload_start, payload_end) = (offsets[row_id] as usize, offsets[row_id + 1] as usize);
-    if payload_start == payload_end {
-        exceptions
-            .and_then(|exc_store| exc_store.get(row_id))
-            .is_some_and(|raw| {
-                if exact {
-                    raw == target
-                } else {
-                    raw.ends_with(target)
-                }
+    #[inline(always)]
+    pub(crate) fn row_matches_suffix(
+        &self,
+        row_id: usize,
+        start_offset: usize,
+        target: &[u8],
+        exact: bool,
+    ) -> bool {
+        let (payload_start, payload_end) = (
+            self.offsets[row_id] as usize,
+            self.offsets[row_id + 1] as usize,
+        );
+        if payload_start == payload_end {
+            self.exceptions
+                .as_deref()
+                .and_then(|exc_store| exc_store.get(row_id))
+                .is_some_and(|raw| {
+                    if exact {
+                        raw == target
+                    } else {
+                        raw.ends_with(target)
+                    }
+                })
+        } else {
+            let compressed = &self.payload[payload_start..payload_end];
+            target.iter().enumerate().all(|(byte_idx, &byte)| {
+                self.alphabet
+                    .byte_at_index(compressed, start_offset + byte_idx)
+                    == byte
             })
-    } else {
-        let compressed = &payload[payload_start..payload_end];
-        target.iter().enumerate().all(|(byte_idx, &byte)| {
-            alphabet.byte_at_index(compressed, start_offset + byte_idx) == byte
-        })
-    }
-}
-
-#[inline(always)]
-fn packed_row_compare<A: PackedAlphabet>(
-    alphabet: &A,
-    offsets: &[u32],
-    payload: &[u8],
-    exceptions: Option<&RadixExceptions>,
-    row_id: usize,
-    residual_len: usize,
-    remaining_bound: &[u8],
-) -> Option<Ordering> {
-    let (payload_start, payload_end) = (offsets[row_id] as usize, offsets[row_id + 1] as usize);
-    if payload_start == payload_end {
-        return exceptions
-            .and_then(|exc_store| exc_store.get(row_id))
-            .map(|raw| raw.cmp(remaining_bound));
-    }
-    let compressed = &payload[payload_start..payload_end];
-    let compare_len = residual_len.min(remaining_bound.len());
-    for (byte_idx, &bound_byte) in remaining_bound[..compare_len].iter().enumerate() {
-        let byte_order = alphabet
-            .byte_at_index(compressed, byte_idx)
-            .cmp(&bound_byte);
-        if byte_order != Ordering::Equal {
-            return Some(byte_order);
         }
     }
-    Some(residual_len.cmp(&remaining_bound.len()))
+
+    #[inline(always)]
+    pub(crate) fn row_compare(
+        &self,
+        row_id: usize,
+        residual_len: usize,
+        remaining_bound: &[u8],
+    ) -> Option<Ordering> {
+        let (payload_start, payload_end) = (
+            self.offsets[row_id] as usize,
+            self.offsets[row_id + 1] as usize,
+        );
+        if payload_start == payload_end {
+            return self
+                .exceptions
+                .as_deref()
+                .and_then(|exc_store| exc_store.get(row_id))
+                .map(|raw| raw.cmp(remaining_bound));
+        }
+        let compressed = &self.payload[payload_start..payload_end];
+        let compare_len = residual_len.min(remaining_bound.len());
+        for (byte_idx, &bound_byte) in remaining_bound[..compare_len].iter().enumerate() {
+            let byte_order = self
+                .alphabet
+                .byte_at_index(compressed, byte_idx)
+                .cmp(&bound_byte);
+            if byte_order != Ordering::Equal {
+                return Some(byte_order);
+            }
+        }
+        Some(residual_len.cmp(&remaining_bound.len()))
+    }
 }

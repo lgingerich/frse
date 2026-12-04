@@ -8,8 +8,8 @@ use super::EncodeSettings;
 use super::residual::{
     SymbolChoice, select_symbol_table_scaled, try_encode_radix4, try_encode_radix64,
 };
-use crate::block::RadixResidual;
 use crate::block::ResidualData;
+use crate::block::{PackedResidual, RadixResidual, SkeletonResidual};
 use crate::codecs::mini_block::MINI_BLOCK_ROWS;
 use crate::codecs::radix::{RadixExceptions, RadixSample, discover_radix64_sample};
 use crate::codecs::symbol::{SymbolEncoder, SymbolScratchSlot, SymbolTable};
@@ -374,12 +374,12 @@ fn estimate_framed_residuals_wire<'s>(
     // Sym training completely.
     if let Some(radix4) = try_encode_radix4(&residual_rows, radix_sample, total_sample_bytes) {
         let est_wire = match &radix4 {
-            ResidualData::Radix(RadixResidual::SkeletonNibble16 {
+            ResidualData::Radix(RadixResidual::SkeletonNibble16(SkeletonResidual {
                 skeleton,
                 offsets,
                 exceptions,
                 ..
-            }) => {
+            })) => {
                 let meta_bytes = 16 + 9 + skeleton.const_mask.count_ones() as usize;
                 let payload_bytes = match offsets {
                     Some(row_offsets) => row_offsets[residual_rows.len()] as usize,
@@ -388,11 +388,11 @@ fn estimate_framed_residuals_wire<'s>(
                 let exc_bytes = exceptions.as_deref().map_or(0, RadixExceptions::wire_bytes);
                 meta_bytes + 4 + (((payload_bytes + exc_bytes) as f64) * scale).round() as usize
             }
-            ResidualData::Radix(RadixResidual::Nibble16 {
+            ResidualData::Radix(RadixResidual::Nibble16(PackedResidual {
                 offsets,
                 exceptions,
                 ..
-            }) => {
+            })) => {
                 let payload_bytes = offsets[residual_rows.len()] as usize;
                 let exc_bytes = exceptions.as_deref().map_or(0, RadixExceptions::wire_bytes);
                 16 + 4 + (((payload_bytes + exc_bytes) as f64) * scale).round() as usize
@@ -412,11 +412,11 @@ fn estimate_framed_residuals_wire<'s>(
     // High-entropy Radix64 (Base64/ULID/JWT) short-circuits Sym training just like `encode_direct`.
     if let Some(candidate) = discover_radix64_sample(radix_sample) {
         let high_entropy = candidate.high_entropy;
-        if let Some(ResidualData::Radix(RadixResidual::Radix64 {
+        if let Some(ResidualData::Radix(RadixResidual::Radix64(PackedResidual {
             offsets,
             exceptions,
             ..
-        })) = try_encode_radix64(&residual_rows, total_sample_bytes, candidate)
+        }))) = try_encode_radix64(&residual_rows, total_sample_bytes, candidate)
         {
             let payload_bytes = offsets[residual_rows.len()] as usize;
             let exc_bytes = exceptions.as_deref().map_or(0, RadixExceptions::wire_bytes);

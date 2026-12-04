@@ -22,7 +22,7 @@ mod query;
 mod radix_residual;
 mod wire;
 
-use radix_residual::RadixResidual;
+use radix_residual::{PackedResidual, RadixResidual, SkeletonResidual};
 
 use std::cmp::Ordering;
 use std::fmt;

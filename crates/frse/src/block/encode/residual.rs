@@ -9,7 +9,9 @@ use std::sync::{Arc, OnceLock};
 use super::EncodeSettings;
 use super::OwnedRowSource;
 use super::select::TrainedSymbol;
-use crate::block::{BlockData, FrseBlock, RadixResidual, ResidualData};
+use crate::block::{
+    BlockData, FrseBlock, PackedResidual, RadixResidual, ResidualData, SkeletonResidual,
+};
 use crate::codecs::radix::{
     Alphabet64, Radix4Candidate, Radix64Candidate, RadixEncoded, RadixSample,
     discover_radix64_sample, encode_with_pfor_exceptions, radix64_beats_ceiling,
@@ -275,13 +277,15 @@ pub(super) fn try_encode_radix4<'a, R: RowSource<'a>>(
                 |row, out| skeleton.encode(row, &alphabet, out),
             )?;
             let offsets_opt = (exceptions.is_some() || rows.has_nulls()).then_some(offsets);
-            Some(ResidualData::Radix(RadixResidual::SkeletonNibble16 {
-                alphabet,
-                skeleton,
-                offsets: offsets_opt,
-                payload,
-                exceptions,
-            }))
+            Some(ResidualData::Radix(RadixResidual::SkeletonNibble16(
+                SkeletonResidual {
+                    alphabet,
+                    skeleton,
+                    offsets: offsets_opt,
+                    payload,
+                    exceptions,
+                },
+            )))
         }
         Radix4Candidate::Nibble16 { alphabet } => {
             let mut nonempty_count = 0usize;
@@ -306,12 +310,14 @@ pub(super) fn try_encode_radix4<'a, R: RowSource<'a>>(
                 |row| alphabet.covers(row),
                 |row, out| alphabet.encode(row, out),
             )?;
-            Some(ResidualData::Radix(RadixResidual::Nibble16 {
-                alphabet,
-                offsets,
-                payload,
-                exceptions,
-            }))
+            Some(ResidualData::Radix(RadixResidual::Nibble16(
+                PackedResidual {
+                    alphabet,
+                    offsets,
+                    payload,
+                    exceptions,
+                },
+            )))
         }
     }
 }
@@ -337,12 +343,14 @@ fn encode_radix64_with_alphabet<'a, R: RowSource<'a>>(
         |row| alphabet.covers(row),
         |row, out| alphabet.encode(row, out),
     )?;
-    Some(ResidualData::Radix(RadixResidual::Radix64 {
-        alphabet,
-        offsets,
-        payload,
-        exceptions,
-    }))
+    Some(ResidualData::Radix(RadixResidual::Radix64(
+        PackedResidual {
+            alphabet,
+            offsets,
+            payload,
+            exceptions,
+        },
+    )))
 }
 
 /// Encode `rows` as uniform `Radix64` (with optional PFOR sparse exceptions) when total wire

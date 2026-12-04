@@ -7,13 +7,10 @@ use fearless_simd::{Level, dispatch};
 use super::patch_filter_exceptions;
 use super::whole_dictionary::filter_id_range_whole_dictionary;
 use crate::block::{
-    BlockData, CompareOp, FrseBlock, PrefixFrame, PrefixIndex, RadixResidual, ResidualData,
-    raw_row_span, row_len, skeleton_row_span,
+    BlockData, CompareOp, FrseBlock, PackedResidual, PrefixFrame, PrefixIndex, RadixResidual,
+    ResidualData, SkeletonResidual, raw_row_span, row_len, skeleton_row_span,
 };
-use crate::codecs::radix::{
-    Alphabet16, NibbleSimdRegisters, PackedAlphabet, RadixExceptions, SkeletonSimdRegisters,
-    SkeletonTemplate,
-};
+use crate::codecs::radix::{NibbleSimdRegisters, PackedAlphabet, SkeletonSimdRegisters};
 use crate::codecs::symbol::{Verdict, scan_symbol_verdicts, symbol_early_exit_compare};
 use crate::util::bitmap::{ActiveRows, clear_bit, init_bitmap, set_bit};
 use crate::util::bytes::lcp_len;
@@ -398,7 +395,6 @@ impl FrseBlock {
         output_bitmap: &mut [u64],
     ) {
         let less_matches = op.matches(Ordering::Less);
-        let greater_matches = op.matches(Ordering::Greater);
         match residuals {
             ResidualData::Empty => {
                 if less_matches {
@@ -447,60 +443,32 @@ impl FrseBlock {
                     },
                 );
             }
-            ResidualData::Radix(RadixResidual::Nibble16 {
-                alphabet,
-                offsets,
-                payload,
-                exceptions,
-            }) => {
+            ResidualData::Radix(RadixResidual::Nibble16(residual)) => {
                 self.filter_compare_direct_radix_first_byte(
                     row_out_offsets,
-                    offsets,
-                    payload,
-                    exceptions.as_deref(),
+                    residual,
                     op,
                     bound,
                     active_rows,
                     output_bitmap,
-                    |first_packed_byte| alphabet.first_decoded_byte(first_packed_byte),
                 );
             }
-            ResidualData::Radix(RadixResidual::Radix64 {
-                alphabet,
-                offsets,
-                payload,
-                exceptions,
-            }) => {
+            ResidualData::Radix(RadixResidual::Radix64(residual)) => {
                 self.filter_compare_direct_radix_first_byte(
                     row_out_offsets,
-                    offsets,
-                    payload,
-                    exceptions.as_deref(),
+                    residual,
                     op,
                     bound,
                     active_rows,
                     output_bitmap,
-                    |first_packed_byte| alphabet.first_decoded_byte(first_packed_byte),
                 );
             }
-            ResidualData::Radix(RadixResidual::SkeletonNibble16 {
-                alphabet,
-                skeleton,
-                offsets,
-                payload,
-                exceptions,
-            }) => {
+            ResidualData::Radix(RadixResidual::SkeletonNibble16(residual)) => {
                 filter_compare_direct_skeleton(
-                    alphabet,
-                    skeleton,
-                    offsets.as_deref(),
-                    payload,
-                    exceptions.as_deref(),
+                    residual,
                     row_out_offsets,
                     op,
                     bound,
-                    less_matches,
-                    greater_matches,
                     active_rows,
                     output_bitmap,
                 );
@@ -508,19 +476,26 @@ impl FrseBlock {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn filter_compare_direct_radix_first_byte(
+    fn filter_compare_direct_radix_first_byte<A: PackedAlphabet>(
         &self,
         row_out_offsets: &[u32],
-        offsets: &[u32],
-        payload: &[u8],
-        exceptions: Option<&RadixExceptions>,
+        residual: &PackedResidual<A>,
         op: CompareOp,
         bound: &[u8],
         active_rows: ActiveRows<'_>,
         output_bitmap: &mut [u64],
-        first_byte: impl Fn(u8) -> u8,
     ) {
+        let PackedResidual {
+            alphabet,
+            offsets,
+            payload,
+            exceptions,
+        } = residual;
+        let alphabet = &**alphabet;
+        let payload = payload.as_slice();
+        let offsets = offsets.as_slice();
+        let exceptions = exceptions.as_deref();
+        let first_byte = |first_packed_byte| alphabet.first_decoded_byte(first_packed_byte);
         let first_bound_byte = bound[0];
         let less_matches = op.matches(Ordering::Less);
         let greater_matches = op.matches(Ordering::Greater);
@@ -554,21 +529,28 @@ impl FrseBlock {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn filter_compare_direct_skeleton(
-    alphabet: &Alphabet16,
-    skeleton: &SkeletonTemplate,
-    offsets: Option<&[u32]>,
-    payload: &[u8],
-    exceptions: Option<&RadixExceptions>,
+    residual: &SkeletonResidual,
     row_out_offsets: &[u32],
     op: CompareOp,
     bound: &[u8],
-    less_matches: bool,
-    greater_matches: bool,
     active_rows: ActiveRows<'_>,
     output_bitmap: &mut [u64],
 ) {
+    let SkeletonResidual {
+        alphabet,
+        skeleton,
+        offsets,
+        payload,
+        exceptions,
+    } = residual;
+    let alphabet = &**alphabet;
+    let skeleton = &**skeleton;
+    let payload = payload.as_slice();
+    let offsets = offsets.as_deref();
+    let exceptions = exceptions.as_deref();
+    let less_matches = op.matches(Ordering::Less);
+    let greater_matches = op.matches(Ordering::Greater);
     let first_bound_byte = bound[0];
     let first_is_const = (skeleton.const_mask & 1) != 0;
     let const_first_byte = skeleton.template_bytes[0];

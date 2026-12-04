@@ -7,8 +7,8 @@ use std::ops::Range;
 use fearless_simd::{Level, Simd, dispatch, prelude::*, u8x32};
 
 use super::super::{
-    AnchorTable, PrefixFrame, PrefixIndex, RadixResidual, ResidualData, raw_row_span, row_len,
-    skeleton_row_span,
+    AnchorTable, PackedResidual, PrefixFrame, PrefixIndex, RadixResidual, ResidualData,
+    SkeletonResidual, raw_row_span, row_len, skeleton_row_span,
 };
 use super::split_quarters;
 use crate::codecs::radix::{
@@ -523,12 +523,12 @@ fn decode_framed_direct(
             offsets,
             payload,
         } => decode_direct_symbol(dict, row_out_offsets, offsets, payload, num_rows, out),
-        ResidualData::Radix(RadixResidual::Nibble16 {
+        ResidualData::Radix(RadixResidual::Nibble16(PackedResidual {
             alphabet,
             offsets,
             payload,
             exceptions,
-        }) => {
+        })) => {
             dispatch!(Level::new(), simd => {
                 let nibble_regs = NibbleSimdRegisters::load(simd, alphabet);
                 run_direct_rows_four_quarter(out, row_out_offsets, num_rows, |row_idx, dst| {
@@ -549,13 +549,13 @@ fn decode_framed_direct(
             });
             patch_direct_exceptions(exceptions.as_deref(), row_out_offsets, out);
         }
-        ResidualData::Radix(RadixResidual::SkeletonNibble16 {
+        ResidualData::Radix(RadixResidual::SkeletonNibble16(SkeletonResidual {
             alphabet,
             skeleton,
             offsets,
             payload,
             exceptions,
-        }) => {
+        })) => {
             let skeleton_packed_len = usize::from(skeleton.var_len).div_ceil(2);
             let total_len = usize::from(skeleton.total_len);
             let offsets_ref = offsets.as_deref();
@@ -583,12 +583,12 @@ fn decode_framed_direct(
             });
             patch_direct_exceptions(exceptions.as_deref(), row_out_offsets, out);
         }
-        ResidualData::Radix(RadixResidual::Radix64 {
+        ResidualData::Radix(RadixResidual::Radix64(PackedResidual {
             alphabet,
             offsets,
             payload,
             exceptions,
-        }) => {
+        })) => {
             dispatch!(Level::new(), simd => {
                 let radix64_regs = Radix64SimdRegisters::load(simd, alphabet);
                 run_direct_rows_four_quarter(out, row_out_offsets, num_rows, |row_idx, dst| {
@@ -718,12 +718,12 @@ fn decode_framed_prefix(
                 return;
             }
         }
-        ResidualData::Radix(RadixResidual::Nibble16 {
+        ResidualData::Radix(RadixResidual::Nibble16(PackedResidual {
             alphabet,
             offsets,
             payload,
             exceptions,
-        }) => {
+        })) => {
             if let Some(quarters) = make_prefix_quarters(out, row_out_offsets, num_rows) {
                 decode_prefix_nibble16_entry(
                     prefix,
@@ -737,13 +737,13 @@ fn decode_framed_prefix(
                 return;
             }
         }
-        ResidualData::Radix(RadixResidual::SkeletonNibble16 {
+        ResidualData::Radix(RadixResidual::SkeletonNibble16(SkeletonResidual {
             alphabet,
             skeleton,
             offsets,
             payload,
             exceptions,
-        }) => {
+        })) => {
             if let Some(quarters) = make_prefix_quarters(out, row_out_offsets, num_rows) {
                 decode_prefix_skeleton_entry(
                     prefix,
@@ -758,12 +758,12 @@ fn decode_framed_prefix(
                 return;
             }
         }
-        ResidualData::Radix(RadixResidual::Radix64 {
+        ResidualData::Radix(RadixResidual::Radix64(PackedResidual {
             alphabet,
             offsets,
             payload,
             exceptions,
-        }) => {
+        })) => {
             if let Some(quarters) = make_prefix_quarters(out, row_out_offsets, num_rows) {
                 decode_prefix_radix64_entry(
                     prefix,

@@ -5,8 +5,8 @@ use fearless_simd::{Level, dispatch};
 use super::patch_filter_exceptions;
 use super::whole_dictionary::{broadcast_whole_dictionary_hits, filter_id_range_whole_dictionary};
 use crate::block::{
-    BlockData, FrseBlock, PrefixFrame, PrefixIndex, RadixResidual, ResidualData, raw_row_span,
-    row_len, skeleton_row_span,
+    BlockData, FrseBlock, PackedResidual, PrefixFrame, PrefixIndex, RadixResidual, ResidualData,
+    SkeletonResidual, raw_row_span, row_len, skeleton_row_span,
 };
 use crate::codecs::radix::{
     Alphabet16, Alphabet64, NibbleSimdRegisters, RadixExceptions, SkeletonSimdRegisters,
@@ -201,12 +201,12 @@ impl FrseBlock {
                     },
                 );
             }
-            ResidualData::Radix(RadixResidual::Nibble16 {
+            ResidualData::Radix(RadixResidual::Nibble16(PackedResidual {
                 alphabet,
                 offsets,
                 payload,
                 exceptions,
-            }) => {
+            })) => {
                 if alphabet.covers(prefix_needle) {
                     let first_nibble = alphabet.inverse[usize::from(prefix_needle[0])];
                     let mut packed_prefix = Vec::with_capacity(prefix_len.div_ceil(2));
@@ -235,36 +235,18 @@ impl FrseBlock {
                     raw.starts_with(prefix_needle)
                 });
             }
-            ResidualData::Radix(RadixResidual::Radix64 {
-                alphabet,
-                offsets,
-                payload,
-                exceptions,
-            }) => {
+            ResidualData::Radix(RadixResidual::Radix64(residual)) => {
                 Self::filter_starts_with_direct_radix64(
-                    alphabet,
-                    offsets,
-                    payload,
-                    exceptions.as_deref(),
+                    residual,
                     row_out_offsets,
                     prefix_needle,
                     active_rows,
                     output_bitmap,
                 );
             }
-            ResidualData::Radix(RadixResidual::SkeletonNibble16 {
-                alphabet,
-                skeleton,
-                offsets,
-                payload,
-                exceptions,
-            }) => {
+            ResidualData::Radix(RadixResidual::SkeletonNibble16(residual)) => {
                 filter_starts_with_direct_skeleton(
-                    alphabet,
-                    skeleton,
-                    offsets.as_deref(),
-                    payload,
-                    exceptions.as_deref(),
+                    residual,
                     row_out_offsets,
                     prefix_needle,
                     active_rows,
@@ -274,17 +256,23 @@ impl FrseBlock {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn filter_starts_with_direct_radix64(
-        alphabet: &Alphabet64,
-        offsets: &[u32],
-        payload: &[u8],
-        exceptions: Option<&RadixExceptions>,
+        residual: &PackedResidual<Alphabet64>,
         row_out_offsets: &[u32],
         prefix_needle: &[u8],
         active_rows: ActiveRows<'_>,
         output_bitmap: &mut [u64],
     ) {
+        let PackedResidual {
+            alphabet,
+            offsets,
+            payload,
+            exceptions,
+        } = residual;
+        let alphabet = &**alphabet;
+        let payload = payload.as_slice();
+        let offsets = offsets.as_slice();
+        let exceptions = exceptions.as_deref();
         let prefix_len = prefix_needle.len();
         if alphabet.covers(prefix_needle) {
             let first_digit = alphabet.inverse[usize::from(prefix_needle[0])];
@@ -375,18 +363,25 @@ impl FrseBlock {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn filter_starts_with_direct_skeleton(
-    alphabet: &Alphabet16,
-    skeleton: &SkeletonTemplate,
-    offsets: Option<&[u32]>,
-    payload: &[u8],
-    exceptions: Option<&RadixExceptions>,
+    residual: &SkeletonResidual,
     row_out_offsets: &[u32],
     prefix_needle: &[u8],
     active_rows: ActiveRows<'_>,
     output_bitmap: &mut [u64],
 ) {
+    let SkeletonResidual {
+        alphabet,
+        skeleton,
+        offsets,
+        payload,
+        exceptions,
+    } = residual;
+    let alphabet = &**alphabet;
+    let skeleton = &**skeleton;
+    let payload = payload.as_slice();
+    let offsets = offsets.as_deref();
+    let exceptions = exceptions.as_deref();
     let prefix_len = prefix_needle.len();
     let total_len = usize::from(skeleton.total_len);
     let normal_possible = prefix_len <= total_len
@@ -478,13 +473,13 @@ fn filter_ends_with_direct_skeleton(
     active_rows: ActiveRows<'_>,
     output_bitmap: &mut [u64],
 ) {
-    let ResidualData::Radix(RadixResidual::SkeletonNibble16 {
+    let ResidualData::Radix(RadixResidual::SkeletonNibble16(SkeletonResidual {
         alphabet,
         skeleton,
         offsets,
         payload,
         exceptions,
-    }) = residuals
+    })) = residuals
     else {
         return;
     };
@@ -582,11 +577,11 @@ fn filter_ends_with_direct(
             );
             true
         }
-        ResidualData::Radix(RadixResidual::Nibble16 {
+        ResidualData::Radix(RadixResidual::Nibble16(PackedResidual {
             alphabet,
             exceptions,
             ..
-        }) if !alphabet.covers(suffix_needle) => {
+        })) if !alphabet.covers(suffix_needle) => {
             patch_ends_with_exceptions(
                 exceptions.as_deref(),
                 active_rows,
@@ -595,11 +590,11 @@ fn filter_ends_with_direct(
             );
             true
         }
-        ResidualData::Radix(RadixResidual::Radix64 {
+        ResidualData::Radix(RadixResidual::Radix64(PackedResidual {
             alphabet,
             exceptions,
             ..
-        }) if !alphabet.covers(suffix_needle) => {
+        })) if !alphabet.covers(suffix_needle) => {
             patch_ends_with_exceptions(
                 exceptions.as_deref(),
                 active_rows,
@@ -608,7 +603,7 @@ fn filter_ends_with_direct(
             );
             true
         }
-        ResidualData::Radix(RadixResidual::SkeletonNibble16 { .. }) => {
+        ResidualData::Radix(RadixResidual::SkeletonNibble16(SkeletonResidual { .. })) => {
             filter_ends_with_direct_skeleton(
                 row_out_offsets,
                 residuals,

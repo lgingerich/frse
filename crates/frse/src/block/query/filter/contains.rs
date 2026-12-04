@@ -6,13 +6,12 @@ use super::patch_filter_exceptions;
 use super::whole_dictionary::broadcast_whole_dictionary_hits;
 use crate::block::query::{STACK_ROW_CAP, STACK_ROW_MAX};
 use crate::block::{
-    BlockData, FrseBlock, PrefixFrame, RadixResidual, ResidualData, raw_row_span, row_len,
-    skeleton_row_span,
+    BlockData, FrseBlock, PackedResidual, PrefixFrame, RadixResidual, ResidualData,
+    SkeletonResidual, raw_row_span, row_len, skeleton_row_span,
 };
 use crate::codecs::radix::{
-    Alphabet16, Alphabet64, NibbleNeedleSimd, NibbleSimdRegisters, Radix64SimdRegisters,
-    RadixExceptions, SkeletonSimdRegisters, SkeletonTemplate, decode_radix64_simd,
-    nibble16_compressed_contains_simd,
+    Alphabet64, NibbleNeedleSimd, NibbleSimdRegisters, Radix64SimdRegisters, SkeletonSimdRegisters,
+    decode_radix64_simd, nibble16_compressed_contains_simd,
 };
 use crate::codecs::symbol::{SymbolWidth, filter_contains_direct_symbol};
 use crate::config::DECODE_BUFFER_PADDING;
@@ -220,12 +219,12 @@ fn filter_contains_direct(
                 output_bitmap,
             );
         }
-        ResidualData::Radix(RadixResidual::Nibble16 {
+        ResidualData::Radix(RadixResidual::Nibble16(PackedResidual {
             alphabet,
             offsets,
             payload,
             exceptions,
-        }) => {
+        })) => {
             if alphabet.covers(needle) {
                 dispatch!(Level::new(), simd => {
                     let needle_simd = NibbleNeedleSimd::prepare(simd, needle, alphabet, true);
@@ -253,34 +252,16 @@ fn filter_contains_direct(
                 slice_contains(raw, needle)
             });
         }
-        ResidualData::Radix(RadixResidual::Radix64 {
-            alphabet,
-            offsets,
-            payload,
-            exceptions,
-        }) => filter_contains_direct_radix64(
-            alphabet,
-            offsets,
-            payload,
-            exceptions.as_deref(),
+        ResidualData::Radix(RadixResidual::Radix64(residual)) => filter_contains_direct_radix64(
+            residual,
             row_out_offsets,
             needle,
             active_rows,
             output_bitmap,
         ),
-        ResidualData::Radix(RadixResidual::SkeletonNibble16 {
-            alphabet,
-            skeleton,
-            offsets,
-            payload,
-            exceptions,
-        }) => {
+        ResidualData::Radix(RadixResidual::SkeletonNibble16(residual)) => {
             filter_contains_direct_skeleton(
-                alphabet,
-                skeleton,
-                offsets.as_deref(),
-                payload,
-                exceptions.as_deref(),
+                residual,
                 row_out_offsets,
                 needle,
                 active_rows,
@@ -290,18 +271,25 @@ fn filter_contains_direct(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn filter_contains_direct_skeleton(
-    alphabet: &Alphabet16,
-    skeleton: &SkeletonTemplate,
-    offsets: Option<&[u32]>,
-    payload: &[u8],
-    exceptions: Option<&RadixExceptions>,
+    residual: &SkeletonResidual,
     row_out_offsets: &[u32],
     needle: &[u8],
     active_rows: ActiveRows<'_>,
     output_bitmap: &mut [u64],
 ) {
+    let SkeletonResidual {
+        alphabet,
+        skeleton,
+        offsets,
+        payload,
+        exceptions,
+    } = residual;
+    let alphabet = &**alphabet;
+    let skeleton = &**skeleton;
+    let payload = payload.as_slice();
+    let offsets = offsets.as_deref();
+    let exceptions = exceptions.as_deref();
     let needle_len = needle.len();
     let total_len = usize::from(skeleton.total_len);
     let possible = needle_len <= total_len
@@ -363,17 +351,23 @@ fn filter_contains_direct_skeleton(
     });
 }
 
-#[allow(clippy::too_many_arguments)]
 fn filter_contains_direct_radix64(
-    alphabet: &Alphabet64,
-    offsets: &[u32],
-    payload: &[u8],
-    exceptions: Option<&RadixExceptions>,
+    residual: &PackedResidual<Alphabet64>,
     row_out_offsets: &[u32],
     needle: &[u8],
     active_rows: ActiveRows<'_>,
     output_bitmap: &mut [u64],
 ) {
+    let PackedResidual {
+        alphabet,
+        offsets,
+        payload,
+        exceptions,
+    } = residual;
+    let alphabet = &**alphabet;
+    let payload = payload.as_slice();
+    let offsets = offsets.as_slice();
+    let exceptions = exceptions.as_deref();
     let needle_len = needle.len();
     if alphabet.covers(needle) {
         let mut heap_buf = Vec::new();

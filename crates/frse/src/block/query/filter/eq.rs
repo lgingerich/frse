@@ -7,10 +7,10 @@ use super::patch_filter_exceptions;
 use super::whole_dictionary::{broadcast_whole_dictionary_hits, filter_eq_whole_dictionary};
 use crate::block::query::{STACK_ROW_CAP, STACK_ROW_MAX};
 use crate::block::{
-    BlockData, FrseBlock, PrefixFrame, PrefixIndex, RadixResidual, ResidualData, raw_row_span,
-    row_len, skeleton_row_span,
+    BlockData, FrseBlock, PackedResidual, PrefixFrame, PrefixIndex, RadixResidual, ResidualData,
+    SkeletonResidual, raw_row_span, row_len, skeleton_row_span,
 };
-use crate::codecs::radix::{Alphabet16, RadixExceptions, SkeletonTemplate};
+use crate::codecs::radix::PackedAlphabet;
 use crate::codecs::symbol::{Verdict, scan_symbol_verdicts, symbol_early_exit_eq};
 use crate::config::DECODE_BUFFER_PADDING;
 use crate::util::bitmap::{ActiveRows, init_bitmap, set_bit};
@@ -198,19 +198,9 @@ impl FrseBlock {
                 );
                 true
             }
-            ResidualData::Radix(RadixResidual::SkeletonNibble16 {
-                alphabet,
-                skeleton,
-                offsets,
-                payload,
-                exceptions,
-            }) => {
+            ResidualData::Radix(RadixResidual::SkeletonNibble16(residual)) => {
                 filter_eq_direct_skeleton(
-                    alphabet,
-                    skeleton,
-                    offsets.as_deref(),
-                    payload,
-                    exceptions.as_deref(),
+                    residual,
                     row_out_offsets,
                     needle,
                     active_rows,
@@ -218,24 +208,17 @@ impl FrseBlock {
                 );
                 true
             }
-            ResidualData::Radix(RadixResidual::Nibble16 {
-                alphabet,
-                offsets,
-                payload,
-                exceptions,
-            }) => {
-                let packed = alphabet.covers(needle).then(|| {
+            ResidualData::Radix(RadixResidual::Nibble16(residual)) => {
+                let packed = residual.alphabet.covers(needle).then(|| {
                     let mut packed_buf = Vec::with_capacity(needle_len.div_ceil(2));
                     if needle_len > 0 {
-                        alphabet.encode(needle, &mut packed_buf);
+                        residual.alphabet.encode(needle, &mut packed_buf);
                     }
                     packed_buf
                 });
                 filter_eq_direct_packed(
                     row_out_offsets,
-                    offsets,
-                    payload,
-                    exceptions.as_deref(),
+                    residual,
                     needle,
                     packed.as_deref(),
                     active_rows,
@@ -243,25 +226,18 @@ impl FrseBlock {
                 );
                 true
             }
-            ResidualData::Radix(RadixResidual::Radix64 {
-                alphabet,
-                offsets,
-                payload,
-                exceptions,
-            }) => {
-                let packed = alphabet.covers(needle).then(|| {
+            ResidualData::Radix(RadixResidual::Radix64(residual)) => {
+                let packed = residual.alphabet.covers(needle).then(|| {
                     let mut packed_buf =
                         Vec::with_capacity(((needle_len as u64) * 6).div_ceil(8) as usize);
                     if needle_len > 0 {
-                        alphabet.encode(needle, &mut packed_buf);
+                        residual.alphabet.encode(needle, &mut packed_buf);
                     }
                     packed_buf
                 });
                 filter_eq_direct_packed(
                     row_out_offsets,
-                    offsets,
-                    payload,
-                    exceptions.as_deref(),
+                    residual,
                     needle,
                     packed.as_deref(),
                     active_rows,
@@ -460,17 +436,23 @@ impl FrseBlock {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn filter_eq_direct_packed(
+fn filter_eq_direct_packed<A: PackedAlphabet>(
     row_out_offsets: &[u32],
-    offsets: &[u32],
-    payload: &[u8],
-    exceptions: Option<&RadixExceptions>,
+    residual: &PackedResidual<A>,
     needle: &[u8],
     packed: Option<&[u8]>,
     active_rows: ActiveRows<'_>,
     output_bitmap: &mut [u64],
 ) {
+    let PackedResidual {
+        offsets,
+        payload,
+        exceptions,
+        ..
+    } = residual;
+    let payload = payload.as_slice();
+    let offsets = offsets.as_slice();
+    let exceptions = exceptions.as_deref();
     if let Some(packed_needle) = packed {
         let needle_len = needle.len();
         if needle_len == 0 {
@@ -495,18 +477,25 @@ fn filter_eq_direct_packed(
     patch_filter_exceptions(exceptions, active_rows, output_bitmap, |raw| raw == needle);
 }
 
-#[allow(clippy::too_many_arguments)]
 fn filter_eq_direct_skeleton(
-    alphabet: &Alphabet16,
-    skeleton: &SkeletonTemplate,
-    offsets: Option<&[u32]>,
-    payload: &[u8],
-    exceptions: Option<&RadixExceptions>,
+    residual: &SkeletonResidual,
     row_out_offsets: &[u32],
     needle: &[u8],
     active_rows: ActiveRows<'_>,
     output_bitmap: &mut [u64],
 ) {
+    let SkeletonResidual {
+        alphabet,
+        skeleton,
+        offsets,
+        payload,
+        exceptions,
+    } = residual;
+    let alphabet = &**alphabet;
+    let skeleton = &**skeleton;
+    let payload = payload.as_slice();
+    let offsets = offsets.as_deref();
+    let exceptions = exceptions.as_deref();
     if skeleton.matches_row(needle, alphabet) {
         let packed_var_len = usize::from(skeleton.var_len).div_ceil(2);
         let total_len = usize::from(skeleton.total_len);
