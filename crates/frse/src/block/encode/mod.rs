@@ -29,7 +29,7 @@ use crate::util::bytes::lcp_len;
 use crate::util::input::RowSource;
 use crate::util::shrink_if_oversized;
 use crate::util::wire::{
-    compact_u32_lens_wire_bytes, compact_u32_lens_wire_bytes_for, write_compact_u32_slice,
+    packed_u32_lens_wire_bytes, packed_u32_slice_wire_bytes, write_packed_u32_slice,
 };
 
 /// Selected symbol dictionary & encoder (either a borrowed external [`SeedDictionary`] or a
@@ -285,10 +285,12 @@ impl FrseBlock {
             );
         }
 
+        let valid_rows = num_rows - rows.null_count();
         let sample = collect_anchor_sample(&rows);
         let choice = select_anchor_mode(
             &sample,
             num_rows,
+            valid_rows,
             rows.has_nulls(),
             config,
             seed,
@@ -305,6 +307,7 @@ impl FrseBlock {
                         let fallback = select_anchor_mode(
                             &sample,
                             num_rows,
+                            valid_rows,
                             rows.has_nulls(),
                             config,
                             seed,
@@ -492,6 +495,19 @@ impl FrseBlock {
                     let entry_len =
                         anchor_offsets[const_id as usize + 1] - anchor_offsets[const_id as usize];
                     running_bytes += entry_len * (count as u32);
+                }
+                GroupKind::Sparse { base_id, exc_mask } => {
+                    let exc_count = exc_mask.count_ones() as usize;
+                    let base_len =
+                        anchor_offsets[base_id as usize + 1] - anchor_offsets[base_id as usize];
+                    running_bytes += base_len * ((count - exc_count) as u32);
+                    let mut mask = exc_mask;
+                    while mask != 0 {
+                        let lane = mask.trailing_zeros() as usize;
+                        let anchor_id = ids[base + lane] as usize;
+                        running_bytes += anchor_offsets[anchor_id + 1] - anchor_offsets[anchor_id];
+                        mask &= mask - 1;
+                    }
                 }
                 GroupKind::Packed => {
                     for &anchor_id in &ids[base..base + count] {
@@ -1055,14 +1071,12 @@ fn compress_whole_dictionary_anchors(
 
     let mut lcp_lens = Vec::with_capacity(distinct - 1);
     let mut total_lcp = 0usize;
-    let mut max_lcp = 0usize;
     for idx in 1..distinct {
         let shared = lcp_len(anchor_slices[idx - 1], anchor_slices[idx]);
         lcp_lens.push(shared as u32);
         total_lcp += shared;
-        max_lcp = max_lcp.max(shared);
     }
-    let lcp_wire_bytes = compact_u32_lens_wire_bytes_for(distinct - 1, max_lcp as u32);
+    let lcp_wire_bytes = packed_u32_slice_wire_bytes(&lcp_lens);
     if total_lcp <= lcp_wire_bytes {
         let (wire_compressed, symbol_table, seed_fingerprint) =
             compress_anchors_standalone(anchor_data, anchor_slices, config, seed, scratch);
@@ -1076,7 +1090,7 @@ fn compress_whole_dictionary_anchors(
 
     let encode_lcp_wire = |lens: &[u32]| {
         let mut buf = Vec::with_capacity(lcp_wire_bytes);
-        write_compact_u32_slice(lens, &mut buf);
+        write_packed_u32_slice(lens, &mut buf);
         buf
     };
 
@@ -1370,7 +1384,7 @@ fn encode_symbol_or_radix64_or_raw<'a, R: RowSource<'a>>(
         choice
             .encoder()
             .encode_rows_uniform(residuals, &mut offsets, &mut payload, scratch);
-        let offsets_wire = compact_u32_lens_wire_bytes(&offsets);
+        let offsets_wire = packed_u32_lens_wire_bytes(&offsets);
         let sym_wire = payload.len() + offsets_wire + dict_wire_overhead;
         if sym_wire < total_residual_bytes {
             payload.resize(payload.len() + 32, 0);

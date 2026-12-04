@@ -2757,6 +2757,27 @@ fn filter_id_eq_whole_dictionary(
                         let mask3 = u64::from(u8x16::from_slice(simd, &group_bytes[48..64]).simd_eq(target_vec).to_bitmask() as u16);
                         *out_word = (mask0 | (mask1 << 16) | (mask2 << 32) | (mask3 << 48)) & active_bits;
                     }
+                    GroupKind::Sparse { base_id, exc_mask } => {
+                        if base_id == target_id {
+                            // Canonical invariant guarantees no exception equals `base_id`.
+                            *out_word = active_bits & !exc_mask;
+                        } else if (active_bits & exc_mask) != 0 {
+                            let exc_count = exc_mask.count_ones() as usize;
+                            let exc_bytes = ids.packed_u8_group(group_idx, exc_count);
+                            let mut bits = 0u64;
+                            let mut mask = exc_mask;
+                            let mut exc_idx = 0usize;
+                            while mask != 0 {
+                                let lane = mask.trailing_zeros() as usize;
+                                if exc_bytes[exc_idx] == target_u8 {
+                                    bits |= 1u64 << lane;
+                                }
+                                exc_idx += 1;
+                                mask &= mask - 1;
+                            }
+                            *out_word = bits & active_bits;
+                        }
+                    }
                     GroupKind::Packed => {
                         let mut bits = 0u64;
                         for (lane, &byte) in ids.packed_u8_group(group_idx, count).iter().enumerate() {
@@ -2788,6 +2809,27 @@ fn filter_id_eq_whole_dictionary(
                 *out_word = active_bits;
             }
             GroupKind::Constant(_) => {}
+            GroupKind::Sparse { base_id, exc_mask } => {
+                if base_id == target_id {
+                    // Canonical invariant guarantees no exception equals `base_id`.
+                    *out_word = active_bits & !exc_mask;
+                } else if (active_bits & exc_mask) != 0 {
+                    let exc_count = exc_mask.count_ones() as usize;
+                    ids.unpack_sparse_exceptions(group_idx, exc_count, &mut group_ids);
+                    let mut bits = 0u64;
+                    let mut mask = exc_mask;
+                    let mut exc_idx = 0usize;
+                    while mask != 0 {
+                        let lane = mask.trailing_zeros() as usize;
+                        if group_ids[exc_idx] == target_id {
+                            bits |= 1u64 << lane;
+                        }
+                        exc_idx += 1;
+                        mask &= mask - 1;
+                    }
+                    *out_word = bits & active_bits;
+                }
+            }
             GroupKind::Packed => {
                 ids.unpack_group(group_idx, count, &mut group_ids);
                 let mut bits = 0u64;
@@ -2804,6 +2846,76 @@ fn filter_id_eq_whole_dictionary(
 
 /// Match every active `WholeDictionary` row whose dictionary ID falls in `[lo, hi)` without
 /// allocating a per-anchor hit table.
+#[inline]
+fn match_sparse_id_range_u8(
+    ids: &MiniBlockIds,
+    group_idx: usize,
+    base_id: u32,
+    exc_mask: u64,
+    lo: u32,
+    hi: u32,
+    active_bits: u64,
+) -> u64 {
+    let mut bits = if base_id >= lo && base_id < hi {
+        active_bits & !exc_mask
+    } else {
+        0u64
+    };
+    if (active_bits & exc_mask) != 0 {
+        let lo_u8 = lo as u8;
+        let hi_incl_u8 = (hi - 1) as u8;
+        let exc_count = exc_mask.count_ones() as usize;
+        let exc_bytes = ids.packed_u8_group(group_idx, exc_count);
+        let mut mask = exc_mask;
+        let mut exc_idx = 0usize;
+        while mask != 0 {
+            let lane = mask.trailing_zeros() as usize;
+            let byte = exc_bytes[exc_idx];
+            if byte >= lo_u8 && byte <= hi_incl_u8 {
+                bits |= 1u64 << lane;
+            }
+            exc_idx += 1;
+            mask &= mask - 1;
+        }
+    }
+    bits & active_bits
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn match_sparse_id_range_general(
+    ids: &MiniBlockIds,
+    group_idx: usize,
+    base_id: u32,
+    exc_mask: u64,
+    lo: u32,
+    hi: u32,
+    active_bits: u64,
+    group_ids: &mut [u32; MINI_BLOCK_ROWS],
+) -> u64 {
+    let mut bits = if base_id >= lo && base_id < hi {
+        active_bits & !exc_mask
+    } else {
+        0u64
+    };
+    if (active_bits & exc_mask) != 0 {
+        let exc_count = exc_mask.count_ones() as usize;
+        ids.unpack_sparse_exceptions(group_idx, exc_count, group_ids);
+        let mut mask = exc_mask;
+        let mut exc_idx = 0usize;
+        while mask != 0 {
+            let lane = mask.trailing_zeros() as usize;
+            let anchor_id = group_ids[exc_idx];
+            if anchor_id >= lo && anchor_id < hi {
+                bits |= 1u64 << lane;
+            }
+            exc_idx += 1;
+            mask &= mask - 1;
+        }
+    }
+    bits & active_bits
+}
+
 #[allow(clippy::too_many_arguments)]
 fn filter_id_range_whole_dictionary(
     ids: &MiniBlockIds,
@@ -2846,6 +2958,17 @@ fn filter_id_range_whole_dictionary(
                     *out_word = active_bits;
                 }
                 GroupKind::Constant(_) => {}
+                GroupKind::Sparse { base_id, exc_mask } => {
+                    *out_word = match_sparse_id_range_u8(
+                        ids,
+                        group_idx,
+                        base_id,
+                        exc_mask,
+                        lo,
+                        hi,
+                        active_bits,
+                    );
+                }
                 GroupKind::Packed => {
                     let mut bits = 0u64;
                     for (lane, &byte) in ids.packed_u8_group(group_idx, count).iter().enumerate() {
@@ -2876,6 +2999,18 @@ fn filter_id_range_whole_dictionary(
                 *out_word = active_bits;
             }
             GroupKind::Constant(_) => {}
+            GroupKind::Sparse { base_id, exc_mask } => {
+                *out_word = match_sparse_id_range_general(
+                    ids,
+                    group_idx,
+                    base_id,
+                    exc_mask,
+                    lo,
+                    hi,
+                    active_bits,
+                    &mut group_ids,
+                );
+            }
             GroupKind::Packed => {
                 ids.unpack_group(group_idx, count, &mut group_ids);
                 let mut bits = 0u64;
@@ -2923,6 +3058,28 @@ fn broadcast_whole_dictionary_hits(
                 if anchor_matches[const_id as usize] {
                     *out_word = active_bits;
                 }
+            }
+            GroupKind::Sparse { base_id, exc_mask } => {
+                let mut bits = if anchor_matches[base_id as usize] {
+                    active_bits & !exc_mask
+                } else {
+                    0u64
+                };
+                if (active_bits & exc_mask) != 0 {
+                    let exc_count = exc_mask.count_ones() as usize;
+                    ids.unpack_sparse_exceptions(group_idx, exc_count, &mut group_ids);
+                    let mut mask = exc_mask;
+                    let mut exc_idx = 0usize;
+                    while mask != 0 {
+                        let lane = mask.trailing_zeros() as usize;
+                        if anchor_matches[group_ids[exc_idx] as usize] {
+                            bits |= 1u64 << lane;
+                        }
+                        exc_idx += 1;
+                        mask &= mask - 1;
+                    }
+                }
+                *out_word = bits & active_bits;
             }
             GroupKind::Packed => {
                 ids.unpack_group(group_idx, count, &mut group_ids);

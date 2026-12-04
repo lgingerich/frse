@@ -38,6 +38,66 @@ fn push_header(wire: &mut Vec<u8>, flags: u8, num_rows: u32) {
     wire.extend_from_slice(&num_rows.to_le_bytes());
 }
 
+/// Encode a `u32` slice into canonical `PackedU32` (64-element FOR mini-blocks) for hand-crafted
+/// wire tests.
+fn push_packed_u32(wire: &mut Vec<u8>, values: &[u32]) {
+    let encode_group = |chunk: &[u32], out: &mut Vec<u8>| {
+        let min_val = chunk.iter().copied().min().unwrap();
+        let max_val = chunk.iter().copied().max().unwrap();
+        let max_delta = max_val - min_val;
+        let bw = if max_delta == 0 {
+            0u8
+        } else {
+            (u32::BITS - max_delta.leading_zeros()) as u8
+        };
+        let min_code = if min_val == 0 {
+            0u8
+        } else if min_val < 256 {
+            1
+        } else if min_val < 65_536 {
+            2
+        } else {
+            3
+        };
+        out.push((min_code << 6) | bw);
+        match min_code {
+            0 => {}
+            1 => out.push(min_val as u8),
+            2 => out.extend_from_slice(&(min_val as u16).to_le_bytes()),
+            _ => out.extend_from_slice(&min_val.to_le_bytes()),
+        }
+        if bw > 0 {
+            let mut bit_buf = 0u64;
+            let mut bits = 0u32;
+            for &val in chunk {
+                bit_buf |= u64::from(val - min_val) << bits;
+                bits += u32::from(bw);
+                while bits >= 8 {
+                    out.push(bit_buf as u8);
+                    bit_buf >>= 8;
+                    bits -= 8;
+                }
+            }
+            if bits > 0 {
+                out.push(bit_buf as u8);
+            }
+        }
+    };
+    if values.is_empty() {
+        return;
+    }
+    if values.len() <= 64 {
+        encode_group(values, wire);
+        return;
+    }
+    let mut payload = Vec::new();
+    for chunk in values.chunks(64) {
+        encode_group(chunk, &mut payload);
+    }
+    wire.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    wire.extend_from_slice(&payload);
+}
+
 /// Honest wires for every regime under every config, plus `Radix64`, `PrefixDictionary`, dirty PFOR
 /// radix blocks, and seeded wires.
 fn sample_wires(rows_per_block: usize) -> Vec<(String, Vec<u8>, Option<SeedDictionary>)> {
@@ -306,19 +366,46 @@ fn rejects_missing_and_mismatched_external_seed() {
 
 #[test]
 fn rejects_oom_and_overflow_bombs() {
-    // 1. Direct Raw block claiming 2 billion rows in 12 bytes -> must reject without OOM.
+    // 1. Direct Raw block claiming 2 billion rows in tiny buffers -> must reject without OOM.
     let mut bomb = Vec::new();
     push_header(
         &mut bomb,
         header_flags(AnchorMode::Direct, false, false, ResidualMode::Raw, false),
         2_000_000_000,
     );
-    bomb.push(1); // compact width = 1
+    bomb.push(1);
     assert_eq!(
         FrseBlock::from_bytes(&bomb, &ReadOptions::default()).err(),
         Some(CodecError::Truncated {
-            expected: 2_000_000_012,
+            expected: 15,
             actual: 12
+        })
+    );
+    // Forged `payload_len = 0` for 2B rows (< 31_250_000 groups) rejected before allocation.
+    let mut bomb_zero_payload = Vec::new();
+    push_header(
+        &mut bomb_zero_payload,
+        header_flags(AnchorMode::Direct, false, false, ResidualMode::Raw, false),
+        2_000_000_000,
+    );
+    bomb_zero_payload.extend_from_slice(&0u32.to_le_bytes());
+    assert_eq!(
+        FrseBlock::from_bytes(&bomb_zero_payload, &ReadOptions::default()).err(),
+        corrupt("packed integer payload too short for group count")
+    );
+    // Forged `payload_len = 31_250_000` in 15B buffer rejected as Truncated before allocation.
+    let mut bomb_huge_payload = Vec::new();
+    push_header(
+        &mut bomb_huge_payload,
+        header_flags(AnchorMode::Direct, false, false, ResidualMode::Raw, false),
+        2_000_000_000,
+    );
+    bomb_huge_payload.extend_from_slice(&31_250_000u32.to_le_bytes());
+    assert_eq!(
+        FrseBlock::from_bytes(&bomb_huge_payload, &ReadOptions::default()).err(),
+        Some(CodecError::Truncated {
+            expected: 31_250_015,
+            actual: 15
         })
     );
 
@@ -355,7 +442,6 @@ fn rejects_oom_and_overflow_bombs() {
         100,
     );
     whole_dict_zero_anchors.extend_from_slice(&0u32.to_le_bytes()); // num_anchors = 0
-    whole_dict_zero_anchors.push(1); // compact width
     whole_dict_zero_anchors.extend_from_slice(&0u32.to_le_bytes()); // wire_len = 0
     assert_eq!(
         FrseBlock::from_bytes(&whole_dict_zero_anchors, &ReadOptions::default()).err(),
@@ -383,8 +469,7 @@ fn rejects_oom_and_overflow_bombs() {
     anchor_bomb.push(b'a'); // phrase bytes
     // Anchor table: num_anchors = 1, raw_anchor_len = 1_000_000_000, wire_len = 0
     anchor_bomb.extend_from_slice(&1u32.to_le_bytes());
-    anchor_bomb.push(4); // compact width 4
-    anchor_bomb.extend_from_slice(&1_000_000_000u32.to_le_bytes());
+    push_packed_u32(&mut anchor_bomb, &[1_000_000_000]);
     anchor_bomb.extend_from_slice(&0u32.to_le_bytes()); // wire_len = 0
     // Must be rejected by O(1) expansion check *before* allocating `raw_anchor_len` bytes.
     assert_eq!(
@@ -430,14 +515,14 @@ fn rejects_non_canonical_encodings() {
         wire.extend_from_slice(b"ab");
         wire
     };
-    let canonical_raw = direct_raw(&[1, 2]);
+    let canonical_raw = direct_raw(&[0x40, 2]);
     let Ok(block) = FrseBlock::from_bytes(&canonical_raw, &ReadOptions::default()) else {
         panic!("canonical control wire must parse");
     };
     assert_eq!(block.compressed_bytes(), canonical_raw.len());
     assert_eq!(
-        FrseBlock::from_bytes(&direct_raw(&[2, 2, 0]), &ReadOptions::default()).err(),
-        corrupt("non-canonical compact integer width")
+        FrseBlock::from_bytes(&direct_raw(&[0x80, 2, 0]), &ReadOptions::default()).err(),
+        corrupt("non-canonical packed integer base width")
     );
 
     // Non-canonical SymbolTable header `max_len` (claims 5 when actual max phrase len is 2).
@@ -458,8 +543,8 @@ fn rejects_non_canonical_encodings() {
     bad_max_len.push(5); // non-canonical max_len (actual is 2)
     bad_max_len.push(2); // lens[0] = 2
     bad_max_len.extend_from_slice(b"ab");
-    bad_max_len.extend_from_slice(&[1, 2]); // row_lens
-    bad_max_len.extend_from_slice(&[1, 1]); // token_counts
+    push_packed_u32(&mut bad_max_len, &[2]); // row_lens
+    push_packed_u32(&mut bad_max_len, &[1]); // token_counts
     bad_max_len.extend_from_slice(&1u32.to_le_bytes()); // payload len
     bad_max_len.push(0); // sym 0
     assert_eq!(
@@ -482,7 +567,7 @@ fn rejects_non_canonical_encodings() {
             2,
         );
         wire.extend_from_slice(&2u32.to_le_bytes()); // num_anchors
-        wire.extend_from_slice(&[1, 1, 1]); // compact anchor lengths
+        push_packed_u32(&mut wire, &[1, 1]); // packed anchor lengths
         wire.extend_from_slice(&2u32.to_le_bytes()); // wire_len
         wire.extend_from_slice(anchors);
         wire.push(1); // mini-block bit_width for 2 anchors
@@ -522,7 +607,7 @@ fn rejects_non_canonical_encodings() {
             1,
         );
         wire.extend_from_slice(&alphabet);
-        wire.extend_from_slice(&[1, 3]); // row_lens
+        push_packed_u32(&mut wire, &[3]); // row_lens
         wire.extend_from_slice(&2u32.to_le_bytes());
         wire.extend_from_slice(&packed);
         wire
@@ -565,11 +650,11 @@ fn rejects_non_canonical_encodings() {
             2,
         );
         wire.extend_from_slice(&alphabet);
-        wire.extend_from_slice(&[1, 3, 3]); // row_lens = [3, 3]
+        push_packed_u32(&mut wire, &[3, 3]); // row_lens = [3, 3]
         // RadixExceptions: count=1, row_ids=[1], lens=[exception_bytes.len()], data=exception_bytes
         wire.extend_from_slice(&1u32.to_le_bytes());
-        wire.extend_from_slice(&[1, 1]);
-        wire.extend_from_slice(&[1, exception_bytes.len() as u8]);
+        push_packed_u32(&mut wire, &[1]);
+        push_packed_u32(&mut wire, &[exception_bytes.len() as u32]);
         wire.extend_from_slice(exception_bytes);
         // Nibble payload for row 0 only (2 bytes); row 1 has 0 compressed bytes.
         wire.extend_from_slice(&2u32.to_le_bytes());
@@ -606,7 +691,7 @@ fn rejects_non_canonical_encodings() {
             1,
         );
         wire.extend_from_slice(&alphabet);
-        wire.extend_from_slice(&[1, 2]); // row_lens = [2]
+        push_packed_u32(&mut wire, &[2]); // row_lens = [2]
         wire.extend_from_slice(&2u32.to_le_bytes());
         wire.extend_from_slice(&packed);
         wire
@@ -645,7 +730,7 @@ fn rejects_non_canonical_encodings() {
             1,
         );
         wire.extend_from_slice(&2u32.to_le_bytes()); // num_anchors = 2
-        wire.extend_from_slice(&[1, anchor0_len, 2]); // compact anchor lengths
+        push_packed_u32(&mut wire, &[u32::from(anchor0_len), 2]); // packed anchor lengths
         let anchor_bytes = if anchor0_len == 0 {
             b"hi".as_slice()
         } else {
@@ -653,7 +738,7 @@ fn rejects_non_canonical_encodings() {
         };
         wire.extend_from_slice(&(anchor_bytes.len() as u32).to_le_bytes());
         wire.extend_from_slice(anchor_bytes);
-        wire.extend_from_slice(&[1, 3]); // row_lens = [3]
+        push_packed_u32(&mut wire, &[3]); // row_lens = [3]
         wire.push(row_anchor); // row_anchors = [row_anchor]
         wire.extend_from_slice(&1u32.to_le_bytes()); // residual len = 1
         wire.push(b'!');
@@ -756,12 +841,13 @@ fn rejects_non_canonical_continuous_u12_stream() {
         wire.push(2); // max_len = 2
         wire.extend_from_slice(&[2, 2]); // lens
         wire.extend_from_slice(b"abcd"); // phrase bytes
-        // Compact row_lens (width 1): [len0, len1]
-        wire.push(1);
-        wire.extend_from_slice(&row_lens);
-        // Compact per-row token counts (width 1): [tc0, tc1]
-        wire.push(1);
-        wire.extend_from_slice(&token_counts);
+        // Packed row_lens: [len0, len1]
+        push_packed_u32(&mut wire, &[u32::from(row_lens[0]), u32::from(row_lens[1])]);
+        // Packed per-row token counts: [tc0, tc1]
+        push_packed_u32(
+            &mut wire,
+            &[u32::from(token_counts[0]), u32::from(token_counts[1])],
+        );
         // Continuous U12 payload length + bytes
         wire.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         wire.extend_from_slice(payload);
@@ -894,7 +980,7 @@ fn rejects_reserved_ext_flags_and_non_canonical_mini_block_alphabet_skeleton() {
         2,
     );
     mini_block_wire.extend_from_slice(&2u32.to_le_bytes()); // num_anchors = 2
-    mini_block_wire.extend_from_slice(&[1, 1, 1]); // lens = [1, 1]
+    push_packed_u32(&mut mini_block_wire, &[1, 1]); // lens = [1, 1]
     mini_block_wire.extend_from_slice(&2u32.to_le_bytes());
     mini_block_wire.extend_from_slice(b"xy");
     mini_block_wire.push(1); // bit_width = 1
@@ -925,7 +1011,7 @@ fn rejects_reserved_ext_flags_and_non_canonical_mini_block_alphabet_skeleton() {
     alpha16[1] = b'a'; // duplicate!
     alpha16[2] = b'z'; // illegal trailing garbage!
     bad_alpha16.extend_from_slice(&alpha16);
-    bad_alpha16.extend_from_slice(&[1, 1]);
+    push_packed_u32(&mut bad_alpha16, &[1]);
     bad_alpha16.extend_from_slice(&1u32.to_le_bytes());
     bad_alpha16.push(0x00);
     assert_eq!(
@@ -951,7 +1037,7 @@ fn rejects_reserved_ext_flags_and_non_canonical_mini_block_alphabet_skeleton() {
     alpha64[2] = 0; // duplicate 0
     alpha64[5] = b'Z'; // illegal trailing garbage!
     bad_alpha64.extend_from_slice(&alpha64);
-    bad_alpha64.extend_from_slice(&[1, 1]);
+    push_packed_u32(&mut bad_alpha64, &[1]);
     bad_alpha64.extend_from_slice(&1u32.to_le_bytes());
     bad_alpha64.push(0x00);
     assert_eq!(
@@ -976,7 +1062,7 @@ fn rejects_reserved_ext_flags_and_non_canonical_mini_block_alphabet_skeleton() {
     zero_var_skeleton.push(4); // total_len = 4
     zero_var_skeleton.extend_from_slice(&0b1111u64.to_le_bytes()); // all 4 positions constant -> var_len == 0!
     zero_var_skeleton.extend_from_slice(b"----");
-    zero_var_skeleton.extend_from_slice(&[1, 4]);
+    push_packed_u32(&mut zero_var_skeleton, &[4]);
     zero_var_skeleton.extend_from_slice(&0u32.to_le_bytes());
     assert_eq!(
         FrseBlock::from_bytes(&zero_var_skeleton, &ReadOptions::default()).err(),
@@ -1068,10 +1154,10 @@ fn row_eq_handles_non_canonical_sym_tokenizations() {
             expected.len() as u32,
         );
         push_dict(&mut wire, width_tag);
-        wire.push(1);
-        wire.extend_from_slice(&row_lens);
-        wire.push(1);
-        wire.extend_from_slice(&token_counts);
+        let row_lens_u32: Vec<u32> = row_lens.iter().map(|&v| u32::from(v)).collect();
+        let token_counts_u32: Vec<u32> = token_counts.iter().map(|&v| u32::from(v)).collect();
+        push_packed_u32(&mut wire, &row_lens_u32);
+        push_packed_u32(&mut wire, &token_counts_u32);
         wire.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         wire.extend_from_slice(&payload);
 
@@ -1117,15 +1203,15 @@ fn row_eq_handles_non_canonical_sym_tokenizations() {
     push_dict(&mut prefix_wire, 0);
     // Anchor table: anchor 0 = "", anchor 1 = "pre_"
     prefix_wire.extend_from_slice(&2u32.to_le_bytes());
-    prefix_wire.extend_from_slice(&[1, 0, 4]);
+    push_packed_u32(&mut prefix_wire, &[0, 4]);
     prefix_wire.extend_from_slice(&4u32.to_le_bytes());
     prefix_wire.extend_from_slice(b"pre_");
     // row_lens = [7, 7, 7]
-    prefix_wire.extend_from_slice(&[1, 7, 7, 7]);
+    push_packed_u32(&mut prefix_wire, &[7, 7, 7]);
     // row_anchors = [1, 1, 1]
     prefix_wire.extend_from_slice(&[1, 1, 1]);
     // token_counts = [2, 2, 2], payload = [3, 2, 0, 4, 3, 5]
-    prefix_wire.extend_from_slice(&[1, 2, 2, 2]);
+    push_packed_u32(&mut prefix_wire, &[2, 2, 2]);
     prefix_wire.extend_from_slice(&6u32.to_le_bytes());
     prefix_wire.extend_from_slice(&[3, 2, 0, 4, 3, 5]);
 
@@ -1252,11 +1338,11 @@ fn front_coded_whole_dictionary_roundtrip_and_wire_safety() {
         w.push(0x04); // EXT_ANCHOR_FRONT_CODED
         w.extend_from_slice(&2u32.to_le_bytes()); // num_rows = 2
         w.extend_from_slice(&(anchor_lens.len() as u32).to_le_bytes());
-        w.push(1); // anchor_lens width = 1
-        w.extend_from_slice(anchor_lens);
+        let anchor_lens_u32: Vec<u32> = anchor_lens.iter().map(|&v| u32::from(v)).collect();
+        push_packed_u32(&mut w, &anchor_lens_u32);
         if anchor_lens.len() >= 2 {
-            w.push(1); // lcp_lens width = 1
-            w.extend_from_slice(lcp_lens);
+            let lcp_lens_u32: Vec<u32> = lcp_lens.iter().map(|&v| u32::from(v)).collect();
+            push_packed_u32(&mut w, &lcp_lens_u32);
         }
         w.extend_from_slice(&(suffix_bytes.len() as u32).to_le_bytes());
         w.extend_from_slice(suffix_bytes);
@@ -1322,6 +1408,45 @@ fn front_coded_whole_dictionary_roundtrip_and_wire_safety() {
     let tight = ReadOptions::new().with_limits(DecodeLimits::new().with_max_decoded_bytes(4_096));
     assert!(matches!(
         FrseBlock::from_bytes(&bomb_wire, &tight),
+        Err(CodecError::LimitExceeded { .. })
+    ));
+
+    // 7. Non-front-coded anchor table exceeding DecodeLimits::max_decoded_bytes is also rejected
+    //    before allocating/decoding AnchorTable::data (even when num_rows = 1 references only a
+    //    tiny anchor and another unreferenced anchor inflates raw_anchor_bytes).
+    let mut non_fc_wire = Vec::new();
+    push_header(
+        &mut non_fc_wire,
+        header_flags(
+            AnchorMode::WholeDictionary,
+            false,
+            false,
+            ResidualMode::Empty,
+            false,
+        ),
+        1,
+    );
+    non_fc_wire.extend_from_slice(&2u32.to_le_bytes()); // anchor_count = 2
+    push_packed_u32(&mut non_fc_wire, &[1, 8_192]); // raw_anchor_bytes = 8,193 > 4,096
+    non_fc_wire.extend_from_slice(&8_193u32.to_le_bytes());
+    non_fc_wire.push(b'a');
+    non_fc_wire.extend_from_slice(&vec![b'b'; 8_192]);
+    // MiniBlockIds: 1 row referencing anchor 0 (1 byte total payload).
+    non_fc_wire.push(1); // bit_width = 1
+    non_fc_wire.extend_from_slice(&1u32.to_le_bytes()); // group_count = 1
+    non_fc_wire.push(1); // const bitmap bit 0 set
+    non_fc_wire.push(0); // const id = 0
+    non_fc_wire.extend_from_slice(&0u32.to_le_bytes()); // packed_len = 0
+    // Under default limits it parses cleanly (total_raw_bytes = 1), while tight max_decoded_bytes
+    // rejects raw_anchor_bytes = 8,193 before allocating the anchor buffer.
+    assert_eq!(
+        FrseBlock::from_bytes(&non_fc_wire, &ReadOptions::default())
+            .unwrap()
+            .total_raw_bytes(),
+        1
+    );
+    assert!(matches!(
+        FrseBlock::from_bytes(&non_fc_wire, &tight),
         Err(CodecError::LimitExceeded { .. })
     ));
 }

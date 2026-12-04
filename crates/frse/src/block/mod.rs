@@ -305,6 +305,30 @@ impl<'a> WholeDictionaryExport<'a> {
                 GroupKind::Constant(const_id) => {
                     output[out_pos..out_pos + take].fill(const_id);
                 }
+                GroupKind::Sparse { base_id, exc_mask } => {
+                    if lane == 0
+                        && let Some(chunk) = output[out_pos..].first_chunk_mut::<MINI_BLOCK_ROWS>()
+                        && take == MINI_BLOCK_ROWS
+                    {
+                        self.ids.unpack_sparse_group(
+                            group_idx,
+                            MINI_BLOCK_ROWS,
+                            base_id,
+                            exc_mask,
+                            chunk,
+                        );
+                    } else {
+                        self.ids.unpack_sparse_group(
+                            group_idx,
+                            group_len,
+                            base_id,
+                            exc_mask,
+                            &mut group_buf,
+                        );
+                        output[out_pos..out_pos + take]
+                            .copy_from_slice(&group_buf[lane..lane + take]);
+                    }
+                }
                 GroupKind::Packed => {
                     if lane == 0
                         && let Some(chunk) = output[out_pos..].first_chunk_mut::<MINI_BLOCK_ROWS>()

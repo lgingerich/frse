@@ -1,10 +1,12 @@
 # Benchmarks
 
-`cargo bench --bench frse` compares FRSE against the official C++ string codecs (FSST, OptFSST, OnPair16) and Parquet/block baselines (`RLE_DICT`, `DELTA_BA`, `DELTA_LEN`, `PLAIN+LZ4`, `PLAIN+Zstd3`, and others).
+`cargo bench --bench frse` compares FRSE against the official C++ string codecs (FSST, OptFSST, OnPair16) and Parquet/block baselines (`RLE_DICT`, `DELTA_BA`, `DELTA_LEN`, `DELTA_LEN+Zstd3`, `PLAIN+LZ4`, `PLAIN+Zstd3`, `RLE_DICT+Zstd3`, `DELTA_BA+Zstd3`).
 
-- [`frse/`](frse): the benchmark CLI.
+- [`frse/`](frse): the benchmark CLI (`real.rs` is the canonical runner for all real-world and synthetic suites).
 - [`ffi/`](ffi): dev-only FFI wrappers (`official_baselines`) around the upstream C++ codecs, linked against prebuilt libraries in `.bench_vendor/`. Not needed to build or test the library.
-- [`.datasets/`](../../../.datasets): the 92-column real-world string corpus, its downloader, and a baseline reference CSV.
+- [`.datasets/`](../../../.datasets):
+  - `corpus/`: the canonical Parquet-native analytical corpus (`fetch_corpus.py`) with exact Arrow NULL bitmaps, multiline UTF-8, real Public BI Tableau SQL predicates, and a strict workbook/source-level **Dev vs Held-Out** split (`dev/` vs `heldout/`).
+  - `real92/`: the 92-column OptFSST-paper real-world string corpus (`fetch_real92.py`), selectable via `--split real92` for paper comparability.
 
 `cargo bench` builds with the `release` profile settings (fat LTO, one codegen unit). Use `--profile release-profiling` to keep symbols for a profiler.
 
@@ -12,10 +14,16 @@
 # 8 synthetic regimes vs official C++ (FSST-8/12, OptFSST-8/12, OnPair16) & Parquet baselines
 cargo bench --bench frse -- official_synth
 
-# 92 real-world string columns (.datasets/real92/)
-cargo bench --bench frse -- real92
-cargo bench --bench frse -- real92 --filter url --csv /tmp/urls.csv
-cargo bench --bench frse -- real92 --full
+# Canonical real-world corpus (.datasets/corpus/) — defaults to --split dev (keeps heldout sealed!)
+python3 .datasets/fetch_corpus.py --split all
+cargo bench --bench frse -- real --split dev --block-kb 1024 --queries
+cargo bench --bench frse -- real --split dev --block-kb 64
+cargo bench --bench frse -- real --split dev --max-symbols 256
+cargo bench --bench frse -- real --split heldout --block-kb 1024 --queries
+
+# Legacy 92-column OptFSST-paper corpus (.datasets/real92/)
+cargo bench --bench frse -- real --split real92
+cargo bench --bench frse -- real --split real92 --filter url --csv /tmp/urls.csv
 
 # Compressed-domain queries (eq, starts_with, lt, contains) vs official C++ FSST-8 & OnPair16
 cargo bench --bench frse -- queries

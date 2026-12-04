@@ -5,7 +5,7 @@ use super::{Alphabet16, Alphabet64, RadixExceptions, SkeletonTemplate};
 use crate::util::bytes::{coprime_stride, mask_popcount};
 use crate::util::input::RowSource;
 use crate::util::shrink_if_oversized;
-use crate::util::wire::{compact_u32_lens_wire_bytes_for, compact_width};
+use crate::util::wire::estimate_packed_u32_range;
 
 impl Alphabet16 {
     /// Pack bytes into 4-bit nibbles (2 chars -> 1 byte, 2.0x compression).
@@ -123,8 +123,8 @@ pub(crate) fn radix64_beats_ceiling<'a, R: RowSource<'a>>(
     let exception_wire = if exception_count == 0 {
         0
     } else {
-        4 + (1 + exception_count * compact_width(max_exception_row_id))
-            + compact_u32_lens_wire_bytes_for(exception_count, max_exception_len)
+        4 + estimate_packed_u32_range(exception_count, 0, max_exception_row_id)
+            + estimate_packed_u32_range(exception_count, 0, max_exception_len)
             + exception_data_bytes
     };
     payload_bytes + 64 + exception_wire < ceiling_bytes

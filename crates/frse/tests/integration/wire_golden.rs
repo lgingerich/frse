@@ -245,8 +245,8 @@ fn frse_block_ref_zero_copy_fast_paths_and_full_parity() {
 /// this test.
 #[test]
 fn golden_binary_wire_vectors_match_spec() {
-    // Vector 1: Empty FRSE v1 block (12 bytes).
-    let v1_golden = hex_decode("46525345 01 03 00 00000000 01");
+    // Vector 1: Empty FRSE v1 block (11 bytes).
+    let v1_golden = hex_decode("46525345 01 03 00 00000000");
     let v1_block = FrseCodec::default().encode(&[]).unwrap();
     assert_eq!(
         v1_block.to_bytes(),
@@ -256,13 +256,13 @@ fn golden_binary_wire_vectors_match_spec() {
     let v1_roundtrip = FrseBlock::from_bytes(&v1_golden, &ReadOptions::default()).unwrap();
     assert_eq!(v1_roundtrip.row_count(), 0);
 
-    // Vector 2: Direct + Raw, 3 rows ["hi", NULL, "bye"], HAS_NULLS | HAS_CHECKSUM (29 bytes).
+    // Vector 2: Direct + Raw, 3 rows ["hi", NULL, "bye"], HAS_NULLS | HAS_CHECKSUM (27 bytes).
     let v2_golden = hex_decode(
         "46525345 01 53 03 03000000 \
          05 \
-         01 020003 \
+         02 32 \
          05000000 6869627965 \
-         bfe42895",
+         22678ff2",
     );
     let config_crc = CodecConfig::default().with_checksum(true);
     let v2_block = FrseCodec::with_config(config_crc)
@@ -287,7 +287,7 @@ fn golden_binary_wire_vectors_match_spec() {
     // Vector 3: WholeDictionary, 16 alternating ["alpha", "beta", ...] rows (43 bytes).
     let v3_golden = hex_decode(
         "46525345 01 00 00 10000000 \
-         02000000 01 0504 09000000 616c70686162657461 \
+         02000000 410401 09000000 616c70686162657461 \
          01 01000000 00 02000000 aaaa",
     );
     let whole_dict_rows: Vec<&[u8]> = [b"alpha".as_slice(), b"beta", b"alpha", b"beta"].repeat(4);
@@ -304,12 +304,12 @@ fn golden_binary_wire_vectors_match_spec() {
     assert!(v3_roundtrip.eq(1, b"beta").unwrap());
     assert!(v3_roundtrip.eq(15, b"beta").unwrap());
 
-    // Vector 4: Direct + SkeletonNibble16, 10 structured hex rows with '-' skeleton (134 bytes).
+    // Vector 4: Direct + SkeletonNibble16, 10 structured hex rows with '-' skeleton (125 bytes).
     let v4_golden = hex_decode(
         "46525345 01 13 00 0a000000 \
          30313233343536373839616263646566 \
          13 1042000000000000 2d2d2d \
-         01 13131313131313131313 \
+         40 13 \
          50000000 \
          1032badc1032badc 5476fe105476fe10 98ba325498ba3254 dcfe7698dcfe7698 \
          0123abcd0123abcd 4567ef014567ef01 89ab234589ab2345 cdef6789cdef6789 \
@@ -368,7 +368,7 @@ fn golden_binary_wire_vectors_match_spec() {
     // Vector 6: WholeDictionary multi-group (64-row Constant group + 6-row partial Packed group, 43 bytes).
     let v6_golden = hex_decode(
         "46525345 01 00 00 46000000 \
-         02000000 01 0504 09000000 616c70686162657461 \
+         02000000 410401 09000000 616c70686162657461 \
          01 02000000 01 00 01000000 2a",
     );
     let mut v6_rows: Vec<&[u8]> = vec![b"alpha"; 64];

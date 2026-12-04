@@ -827,8 +827,14 @@ fn continuous_u12_odd_and_even_token_parity_roundtrip_and_queries() {
     //    duplicates landing on varying odd/even U12 residual token parities.
     let mut url_storage: Vec<Vec<u8>> = (0..2400usize)
         .map(|row_idx| {
-            let mut row =
-                format!("https://g{:03}.archive.example.org/docs/v2/", row_idx / 8).into_bytes();
+            let g = row_idx / 8;
+            let mut row = format!(
+                "https://g{g:03}-{:04x}-{:04x}.archive.example.org/docs/v2/tenant-{:04x}/",
+                g.wrapping_mul(2_654_435_761) & 0xFFFF,
+                g.wrapping_mul(2_246_822_519) & 0xFFFF,
+                g.wrapping_mul(3_266_489_917) & 0xFFFF,
+            )
+            .into_bytes();
             row.extend_from_slice(base_rows[row_idx % base_rows.len()]);
             row
         })
@@ -1007,8 +1013,38 @@ fn prefix_nibble16_pfor_exceptions_4quarter_roundtrip() {
 /// larger `max_symbols` permits `SymbolWidth::U12` when beneficial.
 #[test]
 fn codec_config_max_symbols_bounds_sym_width() {
-    let column = generate_column(Regime::NaturalText, 256 * 1024);
-    let rows = column.rows();
+    // Build a deterministic ~256 KiB column drawn from 450 recurring multi-byte words so the
+    // active vocabulary exceeds 256 symbols and `U12` genuinely beats `U8` out-of-sample while
+    // `max_symbols: 256` clamps to `U8`.
+    let vocab: Vec<String> = (0..450usize)
+        .map(|i| {
+            let a = (b'a' + (i % 26) as u8) as char;
+            let b = (b'a' + ((i / 26) % 26) as u8) as char;
+            let c = (b'A' + ((i * 7) % 26) as u8) as char;
+            format!("{a}{b}{c}_{i:03}_tok")
+        })
+        .collect();
+    let mut state = 0x5EED_CAFE_1234_5678u64;
+    let mut next_idx = |bound: usize| -> usize {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        ((state >> 33) as usize) % bound
+    };
+    let storage: Vec<Vec<u8>> = (0..4096)
+        .map(|_| {
+            format!(
+                "{} {} {} {} {}",
+                vocab[next_idx(vocab.len())],
+                vocab[next_idx(vocab.len())],
+                vocab[next_idx(vocab.len())],
+                vocab[next_idx(vocab.len())],
+                vocab[next_idx(vocab.len())],
+            )
+            .into_bytes()
+        })
+        .collect();
+    let rows: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
 
     let block_u8 = FrseCodec::with_config(crate::test_config(256, 2))
         .encode(&rows)
@@ -1023,6 +1059,68 @@ fn codec_config_max_symbols_bounds_sym_width() {
     assert_eq!(block_u12.symbol_width(), SymbolWidth::U12);
     assert!(block_u12.symbol_count() > 256);
     verify_block_roundtrip_and_queries(&block_u12, &rows, None);
+}
+
+/// When `max_symbols > 256` rejects `U12` on a 64 KiB text page, the emitted `U8` dictionary must
+/// be trained cleanly rather than sliced out of a fragmented 1,600+ entry `U12` candidate pool,
+/// matching `max_symbols: 256` within a tight tolerance.
+#[test]
+fn u8_fallback_matches_u8_native_without_u12_pool_fragmentation() {
+    let syllables = [
+        "al", "ber", "con", "del", "ent", "for", "gra", "hin", "ing", "jon", "kel", "lum", "mar",
+        "net", "opt", "pro", "que", "res", "str", "ter", "und", "val", "win", "xer", "yon", "zen",
+        "th", "ch", "sh", "ph", "qu", "st", "tr", "br", "cr", "dr", "fr", "pl",
+    ];
+    let mut state = 0x1234_5678_9ABC_DEF0u64;
+    let mut next_idx = |bound: usize| -> usize {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        ((state >> 33) as usize) % bound
+    };
+    let words: Vec<String> = (0..900usize)
+        .map(|_| {
+            let parts = 2 + next_idx(3);
+            let mut w = String::new();
+            for _ in 0..parts {
+                w.push_str(syllables[next_idx(syllables.len())]);
+            }
+            w
+        })
+        .collect();
+    // ~64 KiB of variable-length prose-like strings so `U8` beats `U12` out-of-sample.
+    let storage: Vec<Vec<u8>> = (0..1100usize)
+        .map(|row_idx| {
+            let count = 5 + (row_idx % 5);
+            let mut line = String::new();
+            for j in 0..count {
+                if j > 0 {
+                    line.push(if j % 3 == 0 { ',' } else { ' ' });
+                }
+                line.push_str(&words[next_idx(words.len())]);
+            }
+            line.into_bytes()
+        })
+        .collect();
+    let rows: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
+
+    let u8_only = FrseCodec::with_config(crate::test_config(256, 4))
+        .encode(&rows)
+        .unwrap();
+    let default_block = FrseCodec::default().encode(&rows).unwrap();
+    assert_eq!(u8_only.residual_mode(), ResidualMode::Symbol);
+    assert_eq!(u8_only.symbol_width(), SymbolWidth::U8);
+    assert_eq!(default_block.residual_mode(), ResidualMode::Symbol);
+    assert_eq!(default_block.symbol_width(), SymbolWidth::U8);
+    // Allow at most 2% sampling difference (val split vs full train), never the ~6-10% penalty of
+    // slicing a fragmented U12 pool.
+    let u8_bytes = u8_only.to_bytes().len();
+    let def_bytes = default_block.to_bytes().len();
+    assert!(
+        def_bytes <= u8_bytes + u8_bytes / 50,
+        "default U8 fallback ({def_bytes} B) regressed >2% vs U8-only ({u8_bytes} B)"
+    );
+    verify_block_roundtrip_and_queries(&default_block, &rows, None);
 }
 
 /// Out-of-range `CodecConfig` values are rejected when set and never clamped; the boundary values

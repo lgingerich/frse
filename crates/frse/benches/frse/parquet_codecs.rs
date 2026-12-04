@@ -694,3 +694,70 @@ impl DeltaByteArrayZstd3Block {
         delta_block.decode_row(row_id, out);
     }
 }
+
+/// Composite `DELTA_LENGTH_BYTE_ARRAY + Zstd(3)` block baseline (Parquet v2 default string page).
+#[derive(Debug, Clone)]
+pub struct DeltaLengthByteArrayZstd3Block {
+    pub num_rows: usize,
+    pub compressed: Vec<u8>,
+    pub raw_len: usize,
+    pub serialized_bytes: usize,
+}
+
+impl DeltaLengthByteArrayZstd3Block {
+    #[must_use]
+    pub fn encode(rows: &[&[u8]]) -> Self {
+        let delta_block = DeltaLengthByteArrayBlock::encode(rows);
+        let mut raw =
+            Vec::with_capacity(4 + delta_block.len_stream.len() + delta_block.raw_bytes.len());
+        raw.extend_from_slice(&(delta_block.len_stream.len() as u32).to_le_bytes());
+        raw.extend_from_slice(&delta_block.len_stream);
+        raw.extend_from_slice(&delta_block.raw_bytes);
+        let compressed = zstd::bulk::compress(&raw, 3).unwrap_or_default();
+        let serialized_bytes = 8 + compressed.len();
+        Self {
+            num_rows: delta_block.num_rows,
+            compressed,
+            raw_len: raw.len(),
+            serialized_bytes,
+        }
+    }
+
+    pub fn decode_all(&self, out: &mut Vec<u8>, row_offsets: &mut Vec<u32>) {
+        let raw = zstd::bulk::decompress(&self.compressed, self.raw_len + 64).unwrap_or_default();
+        let len_stream_bytes = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
+        let len_stream = &raw[4..4 + len_stream_bytes];
+        let payload = &raw[4 + len_stream_bytes..];
+        out.clear();
+        out.extend_from_slice(payload);
+        row_offsets.clear();
+        row_offsets.reserve(self.num_rows + 1);
+        row_offsets.push(0);
+        let mut pos = 0usize;
+        let mut prev_len = 0isize;
+        let mut running_offset = 0u32;
+        for _ in 0..self.num_rows {
+            let delta = read_zigzag(len_stream, &mut pos);
+            prev_len += delta;
+            running_offset += prev_len as u32;
+            row_offsets.push(running_offset);
+        }
+    }
+
+    pub fn decode_row(&self, row_id: usize, out: &mut Vec<u8>) {
+        let raw = zstd::bulk::decompress(&self.compressed, self.raw_len + 64).unwrap_or_default();
+        let len_stream_bytes = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
+        let len_stream = &raw[4..4 + len_stream_bytes];
+        let payload = &raw[4 + len_stream_bytes..];
+        let mut pos = 0usize;
+        let mut prev_len = 0isize;
+        let mut running_offset = 0usize;
+        for _ in 0..row_id {
+            prev_len += read_zigzag(len_stream, &mut pos);
+            running_offset += prev_len as usize;
+        }
+        let len = (prev_len + read_zigzag(len_stream, &mut pos)) as usize;
+        out.clear();
+        out.extend_from_slice(&payload[running_offset..running_offset + len]);
+    }
+}

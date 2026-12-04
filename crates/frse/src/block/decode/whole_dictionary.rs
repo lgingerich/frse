@@ -434,8 +434,40 @@ fn decode_whole_group<S: Simd>(
                 quarter.write_pos += total;
             }
         }
-        GroupKind::Packed => {
-            ids.unpack_group(group_idx, count, group_ids);
+        GroupKind::Sparse { base_id, exc_mask }
+            if anchors.offsets[base_id as usize + 1] == anchors.offsets[base_id as usize] =>
+        {
+            // Fast path for empty/NULL-dominated sparse groups: fill offsets directly and copy
+            // only the `k` non-empty exception anchors.
+            let exc_count = exc_mask.count_ones() as usize;
+            ids.unpack_sparse_exceptions(group_idx, exc_count, group_ids);
+            let mut mask = exc_mask;
+            let mut exc_idx = 0usize;
+            let mut prev_lane = 0usize;
+            while mask != 0 {
+                let lane = mask.trailing_zeros() as usize;
+                let cur_offset = (quarter.base + quarter.write_pos) as u32;
+                offsets_dst[prev_lane..=lane].fill(cur_offset);
+                let idx = group_ids[exc_idx] as usize;
+                quarter.write_pos =
+                    copy_anchor_exact(anchors, idx, quarter.output, quarter.write_pos);
+                prev_lane = lane + 1;
+                exc_idx += 1;
+                mask &= mask - 1;
+            }
+            if prev_lane < count {
+                let cur_offset = (quarter.base + quarter.write_pos) as u32;
+                offsets_dst[prev_lane..count].fill(cur_offset);
+            }
+        }
+        kind @ (GroupKind::Packed | GroupKind::Sparse { .. }) => {
+            match kind {
+                GroupKind::Packed => ids.unpack_group(group_idx, count, group_ids),
+                GroupKind::Sparse { base_id, exc_mask } => {
+                    ids.unpack_sparse_group(group_idx, count, base_id, exc_mask, group_ids);
+                }
+                GroupKind::Constant(_) => unreachable!(),
+            }
             if anchors.max_len <= 16 && quarter.output.len() >= 16 {
                 let safe_limit = quarter.output.len() - 16;
                 for (slot, &anchor_id) in offsets_dst.iter_mut().zip(group_ids.iter()).take(count) {

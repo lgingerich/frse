@@ -999,8 +999,20 @@ fn broadcast_whole_dictionary_hashes(
                     }
                 }
             }
-            GroupKind::Packed => {
-                ids.unpack_group(group_idx, count, &mut group_ids);
+            kind @ (GroupKind::Packed | GroupKind::Sparse { .. }) => {
+                match kind {
+                    GroupKind::Packed => ids.unpack_group(group_idx, count, &mut group_ids),
+                    GroupKind::Sparse { base_id, exc_mask } => {
+                        ids.unpack_sparse_group(
+                            group_idx,
+                            count,
+                            base_id,
+                            exc_mask,
+                            &mut group_ids,
+                        );
+                    }
+                    GroupKind::Constant(_) => unreachable!(),
+                }
                 if all_valid {
                     for &anchor_id in group_ids.iter().take(count) {
                         out.push(anchor_hashes[anchor_id as usize]);

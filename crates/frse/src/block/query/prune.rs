@@ -433,6 +433,30 @@ fn compute_zone_map_whole_dictionary(
                 max_id = max_id.max(const_id);
                 found = true;
             }
+            GroupKind::Sparse { base_id, exc_mask } => {
+                if (valid_word & !exc_mask) != 0 {
+                    min_id = min_id.min(base_id);
+                    max_id = max_id.max(base_id);
+                    found = true;
+                }
+                if (valid_word & exc_mask) != 0 {
+                    let exc_count = exc_mask.count_ones() as usize;
+                    ids.unpack_sparse_exceptions(group_idx, exc_count, &mut group_ids);
+                    let mut mask = exc_mask;
+                    let mut exc_idx = 0usize;
+                    while mask != 0 {
+                        let lane = mask.trailing_zeros() as usize;
+                        if ((valid_word >> lane) & 1) != 0 {
+                            let anchor_id = group_ids[exc_idx];
+                            min_id = min_id.min(anchor_id);
+                            max_id = max_id.max(anchor_id);
+                            found = true;
+                        }
+                        exc_idx += 1;
+                        mask &= mask - 1;
+                    }
+                }
+            }
             GroupKind::Packed => {
                 ids.unpack_group(group_idx, count, &mut group_ids);
                 let mut active_mask = valid_word;

@@ -4,11 +4,12 @@
 //! `benches/ffi`.
 
 use crate::parquet_codecs::{
-    DeltaByteArrayBlock, DeltaByteArrayZstd3Block, DeltaLengthByteArrayBlock, PlainLz4Block,
-    PlainZstd3Block, RleDictBlock, RleDictZstd3Block,
+    DeltaByteArrayBlock, DeltaByteArrayZstd3Block, DeltaLengthByteArrayBlock,
+    DeltaLengthByteArrayZstd3Block, PlainLz4Block, PlainZstd3Block, RleDictBlock,
+    RleDictZstd3Block,
 };
 
-/// All 7 Parquet and general-compressor baseline codecs.
+/// All 8 Parquet and general-compressor baseline codecs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BaselineKind {
     RleDictionary,
@@ -18,11 +19,12 @@ pub enum BaselineKind {
     PlainZstd3,
     RleDictZstd3,
     DeltaByteArrayZstd3,
+    DeltaLengthByteArrayZstd3,
 }
 
 impl BaselineKind {
     /// All Parquet/block baselines in canonical reporting order.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::RleDictionary,
         Self::DeltaByteArray,
         Self::DeltaLengthByteArray,
@@ -30,6 +32,7 @@ impl BaselineKind {
         Self::PlainZstd3,
         Self::RleDictZstd3,
         Self::DeltaByteArrayZstd3,
+        Self::DeltaLengthByteArrayZstd3,
     ];
 
     /// Short display label.
@@ -43,6 +46,7 @@ impl BaselineKind {
             Self::PlainZstd3 => "PLAIN+Zstd3",
             Self::RleDictZstd3 => "RLE_DICT+Zstd3",
             Self::DeltaByteArrayZstd3 => "DELTA_BA+Zstd3",
+            Self::DeltaLengthByteArrayZstd3 => "DELTA_LEN+Zstd3",
         }
     }
 }
@@ -57,6 +61,7 @@ pub enum BaselineBlock {
     PlainZstd3(PlainZstd3Block),
     RleDictZstd3(RleDictZstd3Block),
     DeltaByteArrayZstd3(DeltaByteArrayZstd3Block),
+    DeltaLengthByteArrayZstd3(DeltaLengthByteArrayZstd3Block),
 }
 
 impl BaselineBlock {
@@ -75,6 +80,9 @@ impl BaselineBlock {
             BaselineKind::DeltaByteArrayZstd3 => {
                 Self::DeltaByteArrayZstd3(DeltaByteArrayZstd3Block::encode(rows))
             }
+            BaselineKind::DeltaLengthByteArrayZstd3 => {
+                Self::DeltaLengthByteArrayZstd3(DeltaLengthByteArrayZstd3Block::encode(rows))
+            }
         }
     }
 
@@ -89,6 +97,7 @@ impl BaselineBlock {
             Self::PlainZstd3(block) => block.serialized_bytes,
             Self::RleDictZstd3(block) => block.serialized_bytes,
             Self::DeltaByteArrayZstd3(block) => block.serialized_bytes,
+            Self::DeltaLengthByteArrayZstd3(block) => block.serialized_bytes,
         }
     }
 
@@ -102,6 +111,7 @@ impl BaselineBlock {
             Self::PlainZstd3(block) => block.decode_all(out, row_offsets),
             Self::RleDictZstd3(block) => block.decode_all(out, row_offsets),
             Self::DeltaByteArrayZstd3(block) => block.decode_all(out, row_offsets),
+            Self::DeltaLengthByteArrayZstd3(block) => block.decode_all(out, row_offsets),
         }
     }
 
@@ -115,6 +125,7 @@ impl BaselineBlock {
             Self::PlainZstd3(block) => block.decode_row(row_id, out),
             Self::RleDictZstd3(block) => block.decode_row(row_id, out),
             Self::DeltaByteArrayZstd3(block) => block.decode_row(row_id, out),
+            Self::DeltaLengthByteArrayZstd3(block) => block.decode_row(row_id, out),
         }
     }
 }

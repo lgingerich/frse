@@ -14,7 +14,7 @@ from __future__ import annotations
 from bisect import bisect_right
 from dataclasses import dataclass, field
 
-from common import AnchorMode, ResidualMode, compact_width, lcp_len
+from common import AnchorMode, ResidualMode, lcp_len, packed_u32_wire_bytes
 from mini_block import MiniBlockIds
 from residual import ResidualData, encode_residuals
 from selection import select_anchor_mode
@@ -58,8 +58,7 @@ class AnchorTable:
         return cls(anchors=anchors)
 
     def wire_bytes(self) -> int:
-        max_len = max((len(anchor) for anchor in self.anchors), default=0)
-        lens_wire = len(self.anchors) * compact_width(max_len)
+        lens_wire = packed_u32_wire_bytes([len(anchor) for anchor in self.anchors])
         if self.wire_compressed is not None and self.symbol_table is not None:
             table_wire = self.symbol_table.wire_bytes() if self.owns_symbol_table else 0
             return 8 + lens_wire + table_wire + len(self.wire_compressed)
@@ -78,7 +77,7 @@ class MiniFrseBlock:
     mini_ids: MiniBlockIds | None = None  # WholeDictionary
     prefix_lens: list[int] = field(default_factory=list)  # Stride8Prefix
     row_anchors: list[int] = field(default_factory=list)  # PrefixDictionary (1B/row; 0 => b"")
-    max_row_len: int = 0
+    row_lens: list[int] = field(default_factory=list)
     sampled_rows_for_selection: int = 0  # How many rows sample-based MDL inspected
 
     @property
@@ -120,14 +119,13 @@ class MiniFrseBlock:
             assert self.anchor_table is not None and self.mini_ids is not None
             return header_bytes + self.anchor_table.wire_bytes() + self.mini_ids.wire_bytes()
 
-        row_lens_wire = 1 + self.row_count * compact_width(self.max_row_len)
+        row_lens_wire = packed_u32_wire_bytes(self.row_lens)
         residual_wire = self.residual.wire_bytes()
         if self.anchor_mode == AnchorMode.DIRECT:
             return header_bytes + row_lens_wire + residual_wire
         if self.anchor_mode == AnchorMode.STRIDE8_PREFIX:
             assert self.anchor_table is not None
-            max_prefix_len = max(self.prefix_lens, default=0)
-            prefix_lens_wire = 1 + self.row_count * compact_width(max_prefix_len)
+            prefix_lens_wire = packed_u32_wire_bytes(self.prefix_lens)
             return header_bytes + row_lens_wire + prefix_lens_wire + self.anchor_table.wire_bytes() + residual_wire
         if self.anchor_mode == AnchorMode.PREFIX_DICTIONARY:
             assert self.anchor_table is not None
@@ -191,7 +189,7 @@ def _encode_whole_dictionary(rows: list[bytes], sampled_rows: int) -> MiniFrseBl
         residual=ResidualData(mode=ResidualMode.EMPTY, row_count=len(rows)),
         anchor_table=AnchorTable.build(anchors),
         mini_ids=MiniBlockIds.encode(ids, len(anchors)),
-        max_row_len=max((len(row) for row in rows), default=0),
+        row_lens=[len(row) for row in rows],
         sampled_rows_for_selection=sampled_rows,
     )
 
@@ -226,7 +224,7 @@ def _encode_stride8_prefix(rows: list[bytes], sampled_rows: int) -> MiniFrseBloc
         residual=residual,
         anchor_table=anchor_table,
         prefix_lens=prefix_lens,
-        max_row_len=max((len(row) for row in rows), default=0),
+        row_lens=[len(row) for row in rows],
         sampled_rows_for_selection=sampled_rows,
     )
 
@@ -255,7 +253,7 @@ def _encode_prefix_dictionary(
         residual=residual,
         anchor_table=anchor_table,
         row_anchors=row_anchors,
-        max_row_len=max((len(row) for row in rows), default=0),
+        row_lens=[len(row) for row in rows],
         sampled_rows_for_selection=sampled_rows,
     )
 
@@ -267,7 +265,7 @@ def _encode_direct(rows: list[bytes], sampled_rows: int) -> MiniFrseBlock:
         row_count=len(rows),
         total_raw_bytes=sum(len(row) for row in rows),
         residual=residual,
-        max_row_len=max((len(row) for row in rows), default=0),
+        row_lens=[len(row) for row in rows],
         sampled_rows_for_selection=sampled_rows,
     )
 

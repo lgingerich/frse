@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from common import ResidualMode, ceil_div, compact_width
+from common import ResidualMode, ceil_div, packed_u32_wire_bytes
 from radix import (
     SkeletonTemplate,
     discover_alphabet,
@@ -112,11 +112,13 @@ class ResidualData:
             return 64 + 4 + scaled_payload
         if self.mode == ResidualMode.SYMBOL:
             assert self.symbol_table is not None
-            max_tokens = max(
-                (self.offsets[row_id + 1] - self.offsets[row_id] for row_id in range(self.row_count)),
-                default=0,
-            )
-            token_lens_wire = 1 + full_row_count * compact_width(max_tokens)
+            token_lens = [self.offsets[row_id + 1] - self.offsets[row_id] for row_id in range(self.row_count)]
+            sample_packed = packed_u32_wire_bytes(token_lens)
+            if scale == 1.0:
+                token_lens_wire = sample_packed
+            else:
+                sample_body = sample_packed - (4 if self.row_count > 64 else 0)
+                token_lens_wire = (4 if full_row_count > 64 else 0) + round(sample_body * scale)
             return self.symbol_table.wire_bytes() + token_lens_wire + 4 + round(len(self.payload) * scale)
         return 4 + round(len(self.payload) * scale)  # Raw
 

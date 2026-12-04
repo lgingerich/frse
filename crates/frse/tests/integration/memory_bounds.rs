@@ -531,10 +531,13 @@ fn wire_early_reject_bad_anchors_and_large_whole_dict_dedup() {
     wire.push(0); // anchor_mode = WholeDictionary (0), residual_mode = Empty (0)
     wire.push(0); // ext_flags
     wire.extend_from_slice(&(anchor_count as u32).to_le_bytes());
-    // Anchor table: anchor_count, compact_u32_lens (width = 1 byte, every anchor len = 5), payload.
+    // Anchor table: anchor_count, PackedU32 lens (1_094 constant groups of [0x40, 5]), payload.
     wire.extend_from_slice(&(anchor_count as u32).to_le_bytes());
-    wire.push(1); // compact width = 1
-    wire.resize(wire.len() + anchor_count, 5u8);
+    let anchor_groups = anchor_count.div_ceil(64);
+    wire.extend_from_slice(&((anchor_groups * 2) as u32).to_le_bytes());
+    for _ in 0..anchor_groups {
+        wire.extend_from_slice(&[0x40, 5]);
+    }
     wire.extend_from_slice(&((anchor_count * 5) as u32).to_le_bytes());
     let anchor_data_start = wire.len();
     for anchor_idx in 0..anchor_count {
@@ -592,9 +595,9 @@ fn read_options_and_decode_limits_reject_bombs_and_enforce_boundaries() {
     bomb.push(0); // anchor_mode = WholeDictionary (0), residual_mode = Empty (0)
     bomb.push(0); // ext_flags
     bomb.extend_from_slice(&(num_rows as u32).to_le_bytes());
-    // Anchor table: 1 anchor of length 4096 (compact_u32 width = 2).
+    // Anchor table: 1 anchor of length 4096 (PackedU32 single group: min_code=2, bw=0, min=4096).
     bomb.extend_from_slice(&1u32.to_le_bytes());
-    bomb.push(2);
+    bomb.push(0x80);
     bomb.extend_from_slice(&(anchor_len as u16).to_le_bytes());
     bomb.extend_from_slice(&(anchor_len as u32).to_le_bytes());
     bomb.resize(bomb.len() + anchor_len, b'a');

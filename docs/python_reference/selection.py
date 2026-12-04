@@ -23,7 +23,7 @@ from __future__ import annotations
 from bisect import bisect_right
 from dataclasses import dataclass
 
-from common import AnchorMode, ceil_div, compact_width, lcp_len
+from common import AnchorMode, ceil_div, lcp_len, packed_u32_uniform_wire_bytes, packed_u32_wire_bytes
 from residual import encode_residuals
 from symbol import SymbolTable, train_symbol_table
 
@@ -298,7 +298,10 @@ def select_anchor_mode(rows: list[bytes], allow_whole_dictionary: bool = True) -
     )
 
     # --- Pre-filter 2: Stride8Prefix local LCP vs prefix_lens metadata ---
-    stride8_sample_meta = sample.sampled_rows * compact_width(sample.stride8_max_prefix_len) + sample.stride8_groups * 4
+    stride8_sample_meta = (
+        packed_u32_uniform_wire_bytes(sample.sampled_rows, 0, sample.stride8_max_prefix_len)
+        + sample.stride8_groups * 4
+    )
     stride8_viable = sample.stride8_lcp_saved > stride8_sample_meta
 
     # --- Holdout split: mine prefixes on even chunks, evaluate all candidates on odd chunks ---
@@ -316,7 +319,9 @@ def select_anchor_mode(rows: list[bytes], allow_whole_dictionary: bool = True) -
         return AnchorChoice(mode=AnchorMode.DIRECT, prefixes=[], sampled_rows=sample.sampled_rows)
 
     eval_scale = row_count / max(len(eval_rows), 1)
-    row_lens_wire = 1 + row_count * compact_width(sample.max_row_len)
+    eval_row_lens = [len(row) for row in eval_rows]
+    eval_packed_body = packed_u32_wire_bytes(eval_row_lens) - (4 if len(eval_row_lens) > 64 else 0)
+    row_lens_wire = (4 if row_count > 64 else 0) + round(eval_packed_body * eval_scale)
     probe_rounds = 3 if use_holdout else 4
 
     # --- Candidate 0: Direct (baseline) ---
@@ -341,7 +346,9 @@ def select_anchor_mode(rows: list[bytes], allow_whole_dictionary: bool = True) -
         probe_bytes = sum(len(row) for row in unique_probe)
         unique_scale = (est_unique_bytes / probe_bytes) if probe_bytes > 0 else 1.0
         anchor_pay_wire = _estimate_anchor_payload_wire(unique_probe, unique_scale, None)
-        whole_dict_wire = 8 + est_distinct * compact_width(sample.max_unique_len) + anchor_pay_wire + mini_ids_wire
+        whole_dict_wire = (
+            8 + packed_u32_uniform_wire_bytes(est_distinct, 0, sample.max_unique_len) + anchor_pay_wire + mini_ids_wire
+        )
         if whole_dict_wire < best_wire:
             best_wire = whole_dict_wire
             best_mode = AnchorMode.WHOLE_DICTIONARY
@@ -369,8 +376,10 @@ def select_anchor_mode(rows: list[bytes], allow_whole_dictionary: bool = True) -
         anchor_pay_wire = _estimate_anchor_payload_wire(s8_anchors, eval_scale, s8_res.symbol_table)
         anchor_count_full = ceil_div(row_count, 8)
         max_anchor_len = max((len(anchor) for anchor in s8_anchors), default=0)
-        anchor_table_wire = 8 + anchor_count_full * compact_width(max_anchor_len) + anchor_pay_wire
-        prefix_lens_wire = 1 + row_count * compact_width(sample.stride8_max_prefix_len)
+        anchor_table_wire = (
+            8 + packed_u32_uniform_wire_bytes(anchor_count_full, 0, max_anchor_len) + anchor_pay_wire
+        )
+        prefix_lens_wire = packed_u32_uniform_wire_bytes(row_count, 0, sample.stride8_max_prefix_len)
         stride8_wire = (
             row_lens_wire
             + prefix_lens_wire
@@ -401,8 +410,9 @@ def select_anchor_mode(rows: list[bytes], allow_whole_dictionary: bool = True) -
         )
         # Prefix dictionary table is fixed size (<= 255 prefixes), so its scale is 1.0
         anchor_pay_wire = _estimate_anchor_payload_wire(mined_prefixes, 1.0, pd_res.symbol_table)
-        max_anchor_len = max((len(prefix) for prefix in mined_prefixes), default=0)
-        anchor_table_wire = 8 + (len(mined_prefixes) + 1) * compact_width(max_anchor_len) + anchor_pay_wire
+        anchor_table_wire = (
+            8 + packed_u32_wire_bytes([0, *(len(prefix) for prefix in mined_prefixes)]) + anchor_pay_wire
+        )
         prefix_dict_wire = (
             row_lens_wire + row_count + anchor_table_wire + pd_res.estimated_scaled_wire_bytes(row_count, eval_scale)
         )

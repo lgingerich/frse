@@ -41,57 +41,49 @@ use crate::config::{DECODE_BUFFER_PADDING, DecodeLimits};
 use crate::errors::{CodecError, RowError};
 use crate::util::bitmap::is_valid_bit;
 use crate::util::crc32c::crc32c;
-use crate::util::wire::{WireReader, borrow_compact_u32_slice, read_compact_u32_at};
+use crate::util::wire::{BorrowedPackedU32, WireReader};
 
 /// Borrowed residual and framing metadata parsed in `O(1)` from the `FRSE` wire slice for
 /// zero-copy pruning, `byte_len`, `total_raw_bytes`, and direct random access.
 #[derive(Debug, Clone)]
 enum BorrowedMetadata<'a> {
     DirectEmpty {
-        row_lens_width: u8,
-        row_lens_raw: &'a [u8],
+        row_lens: BorrowedPackedU32<'a>,
     },
     DirectRaw {
-        row_lens_width: u8,
-        row_lens_raw: &'a [u8],
+        row_lens: BorrowedPackedU32<'a>,
     },
     DirectNibble16 {
         alphabet: Box<Alphabet16>,
         has_exceptions: bool,
-        row_lens_width: u8,
-        row_lens_raw: &'a [u8],
+        row_lens: BorrowedPackedU32<'a>,
     },
     DirectRadix64 {
         alphabet: Box<Alphabet64>,
         has_exceptions: bool,
-        row_lens_width: u8,
-        row_lens_raw: &'a [u8],
+        row_lens: BorrowedPackedU32<'a>,
     },
     DirectSkeleton {
         alphabet: Box<Alphabet16>,
         skeleton: Box<SkeletonTemplate>,
         has_exceptions: bool,
-        row_lens_width: u8,
-        row_lens_raw: &'a [u8],
+        row_lens: BorrowedPackedU32<'a>,
         /// Borrowed raw packed skeleton bytes when `!has_exceptions && !has_nulls` (constant
         /// `ceil(var_len / 2)` byte stride per row -> strict `O(1)` zero-copy random access).
         clean_payload: Option<&'a [u8]>,
     },
     DirectSym {
-        row_lens_width: u8,
-        row_lens_raw: &'a [u8],
+        row_lens: BorrowedPackedU32<'a>,
     },
     /// Borrowed `row_lens` for `Stride8Prefix` and `PrefixDictionary` blocks (enables `O(1)` zero-copy
     /// `byte_len` and zero-allocation `total_raw_bytes`).
     PrefixFramed {
-        row_lens_width: u8,
-        row_lens_raw: &'a [u8],
+        row_lens: BorrowedPackedU32<'a>,
     },
     /// Borrowed anchor lengths and mini-block ID stream for `WholeDictionary` blocks (enables
-    /// zero-allocation `total_raw_bytes` without decompressing anchors or materializing).
+    /// non-materializing `total_raw_bytes` without decompressing anchors).
     WholeDictionary {
-        anchor_lens_width: u8,
-        anchor_lens_raw: &'a [u8],
+        anchor_lens: BorrowedPackedU32<'a>,
         anchor_count: usize,
         mini_block_raw: &'a [u8],
     },
@@ -99,39 +91,15 @@ enum BorrowedMetadata<'a> {
 
 impl<'a> BorrowedMetadata<'a> {
     #[inline]
-    const fn borrowed_row_lens(&self) -> Option<(u8, &'a [u8])> {
-        match *self {
-            Self::DirectEmpty {
-                row_lens_width,
-                row_lens_raw,
-            }
-            | Self::DirectRaw {
-                row_lens_width,
-                row_lens_raw,
-            }
-            | Self::DirectSym {
-                row_lens_width,
-                row_lens_raw,
-            }
-            | Self::DirectNibble16 {
-                row_lens_width,
-                row_lens_raw,
-                ..
-            }
-            | Self::DirectRadix64 {
-                row_lens_width,
-                row_lens_raw,
-                ..
-            }
-            | Self::DirectSkeleton {
-                row_lens_width,
-                row_lens_raw,
-                ..
-            }
-            | Self::PrefixFramed {
-                row_lens_width,
-                row_lens_raw,
-            } => Some((row_lens_width, row_lens_raw)),
+    const fn borrowed_row_lens(&self) -> Option<&BorrowedPackedU32<'a>> {
+        match self {
+            Self::DirectEmpty { row_lens }
+            | Self::DirectRaw { row_lens }
+            | Self::DirectSym { row_lens }
+            | Self::DirectNibble16 { row_lens, .. }
+            | Self::DirectRadix64 { row_lens, .. }
+            | Self::DirectSkeleton { row_lens, .. }
+            | Self::PrefixFramed { row_lens } => Some(row_lens),
             Self::WholeDictionary { .. } => None,
         }
     }
@@ -397,22 +365,14 @@ impl<'a> FrseBlockRef<'a> {
     }
 
     fn compute_total_raw_bytes_borrowed(&self) -> Result<usize, CodecError> {
-        if let Some((width, raw_lens)) = self.metadata.borrowed_row_lens() {
-            let mut total = 0u32;
-            for row_idx in 0..self.num_rows {
-                let len = read_compact_u32_at(width, raw_lens, row_idx);
-                total = total.checked_add(len).ok_or(CodecError::CorruptBlock {
-                    detail: "compact length prefix-sum overflow",
-                })?;
-            }
-            return Ok(total as usize);
+        if let Some(row_lens) = self.metadata.borrowed_row_lens() {
+            return Ok(row_lens.sum()? as usize);
         }
         let BorrowedMetadata::WholeDictionary {
-            anchor_lens_width,
-            anchor_lens_raw,
+            anchor_lens,
             anchor_count,
             mini_block_raw,
-        } = self.metadata
+        } = &self.metadata
         else {
             unreachable!()
         };
@@ -420,8 +380,8 @@ impl<'a> FrseBlockRef<'a> {
         let total = MiniBlockIds::sum_wire_lengths(
             &mut reader,
             self.num_rows,
-            anchor_count,
-            |anchor_id| read_compact_u32_at(anchor_lens_width, anchor_lens_raw, anchor_id),
+            *anchor_count,
+            |anchor_id| anchor_lens.get(anchor_id),
         )?;
         reader.finish()?;
         Ok(total)
@@ -683,8 +643,8 @@ impl<'a> FrseBlockRef<'a> {
         if row_id >= self.num_rows {
             return Err(RowError::out_of_bounds(row_id).into());
         }
-        if let Some((width, raw_lens)) = self.metadata.borrowed_row_lens() {
-            return Ok(read_compact_u32_at(width, raw_lens, row_id) as usize);
+        if let Some(row_lens) = self.metadata.borrowed_row_lens() {
+            return Ok(row_lens.get(row_id)? as usize);
         }
         Ok(self.as_block()?.byte_len(row_id)?)
     }
@@ -780,24 +740,24 @@ impl<'a> FrseBlockRef<'a> {
 }
 
 /// Skip the serialized anchor table in `O(1)` (without allocating or decompressing) and return
-/// `(anchor_count, anchor_lens_width, anchor_lens_raw)`.
+/// `(anchor_count, anchor_lens)`.
 fn borrow_anchor_table_lens<'a>(
     reader: &mut WireReader<'a>,
     front_coded: bool,
-) -> Result<(usize, u8, &'a [u8]), CodecError> {
+) -> Result<(usize, BorrowedPackedU32<'a>), CodecError> {
     let anchor_count = reader.read_u32_le()? as usize;
     if front_coded && anchor_count < 2 {
         return Err(CodecError::CorruptBlock {
             detail: "front-coded anchor table requires at least 2 anchors",
         });
     }
-    let (width, raw_lens) = borrow_compact_u32_slice(reader, anchor_count)?;
+    let anchor_lens = BorrowedPackedU32::borrow(reader, anchor_count)?;
     if front_coded {
-        let _ = borrow_compact_u32_slice(reader, anchor_count - 1)?;
+        let _ = BorrowedPackedU32::borrow(reader, anchor_count - 1)?;
     }
     let wire_len = reader.read_u32_le()? as usize;
     let _raw_wire = reader.read_bytes(wire_len)?;
-    Ok((anchor_count, width, raw_lens))
+    Ok((anchor_count, anchor_lens))
 }
 
 /// Skip any residual metadata (`Alphabet16` / `SkeletonTemplate` / `Alphabet64`) before the anchor table
@@ -821,11 +781,8 @@ fn parse_prefix_borrowed_metadata<'a>(
         ResidualMode::Empty | ResidualMode::Symbol | ResidualMode::Raw => {}
     }
     let _ = borrow_anchor_table_lens(&mut reader, false)?;
-    let (row_lens_width, row_lens_raw) = borrow_compact_u32_slice(&mut reader, num_rows)?;
-    Ok(BorrowedMetadata::PrefixFramed {
-        row_lens_width,
-        row_lens_raw,
-    })
+    let row_lens = BorrowedPackedU32::borrow(&mut reader, num_rows)?;
+    Ok(BorrowedMetadata::PrefixFramed { row_lens })
 }
 
 /// Borrow `WholeDictionary` anchor lengths and `MiniBlockIds` wire slice in `O(1)`.
@@ -834,8 +791,7 @@ fn parse_whole_dictionary_borrowed_metadata<'a>(
     num_rows: usize,
     front_coded: bool,
 ) -> Result<BorrowedMetadata<'a>, CodecError> {
-    let (anchor_count, anchor_lens_width, anchor_lens_raw) =
-        borrow_anchor_table_lens(&mut reader, front_coded)?;
+    let (anchor_count, anchor_lens) = borrow_anchor_table_lens(&mut reader, front_coded)?;
     if num_rows > 0 && anchor_count == 0 {
         return Err(CodecError::CorruptBlock {
             detail: "WholeDictionary block has rows but zero anchors",
@@ -844,8 +800,7 @@ fn parse_whole_dictionary_borrowed_metadata<'a>(
     let remaining = reader.remaining();
     let mini_block_raw = reader.read_bytes(remaining)?;
     Ok(BorrowedMetadata::WholeDictionary {
-        anchor_lens_width,
-        anchor_lens_raw,
+        anchor_lens,
         anchor_count,
         mini_block_raw,
     })
@@ -860,51 +815,37 @@ fn parse_direct_borrowed_metadata<'a>(
     has_nulls: bool,
 ) -> Result<BorrowedMetadata<'a>, CodecError> {
     Ok(match flags.residual_mode {
-        ResidualMode::Empty => {
-            let (width, raw_lens) = borrow_compact_u32_slice(&mut reader, num_rows)?;
-            BorrowedMetadata::DirectEmpty {
-                row_lens_width: width,
-                row_lens_raw: raw_lens,
-            }
-        }
-        ResidualMode::Raw => {
-            let (width, raw_lens) = borrow_compact_u32_slice(&mut reader, num_rows)?;
-            BorrowedMetadata::DirectRaw {
-                row_lens_width: width,
-                row_lens_raw: raw_lens,
-            }
-        }
-        ResidualMode::Symbol => {
-            let (width, raw_lens) = borrow_compact_u32_slice(&mut reader, num_rows)?;
-            BorrowedMetadata::DirectSym {
-                row_lens_width: width,
-                row_lens_raw: raw_lens,
-            }
-        }
+        ResidualMode::Empty => BorrowedMetadata::DirectEmpty {
+            row_lens: BorrowedPackedU32::borrow(&mut reader, num_rows)?,
+        },
+        ResidualMode::Raw => BorrowedMetadata::DirectRaw {
+            row_lens: BorrowedPackedU32::borrow(&mut reader, num_rows)?,
+        },
+        ResidualMode::Symbol => BorrowedMetadata::DirectSym {
+            row_lens: BorrowedPackedU32::borrow(&mut reader, num_rows)?,
+        },
         ResidualMode::Nibble16 => {
             let alphabet = Box::new(Alphabet16::read_wire(&mut reader)?);
-            let (width, raw_lens) = borrow_compact_u32_slice(&mut reader, num_rows)?;
+            let row_lens = BorrowedPackedU32::borrow(&mut reader, num_rows)?;
             BorrowedMetadata::DirectNibble16 {
                 alphabet,
                 has_exceptions: flags.has_exceptions,
-                row_lens_width: width,
-                row_lens_raw: raw_lens,
+                row_lens,
             }
         }
         ResidualMode::Radix64 => {
             let alphabet = Box::new(Alphabet64::read_wire(&mut reader)?);
-            let (width, raw_lens) = borrow_compact_u32_slice(&mut reader, num_rows)?;
+            let row_lens = BorrowedPackedU32::borrow(&mut reader, num_rows)?;
             BorrowedMetadata::DirectRadix64 {
                 alphabet,
                 has_exceptions: flags.has_exceptions,
-                row_lens_width: width,
-                row_lens_raw: raw_lens,
+                row_lens,
             }
         }
         ResidualMode::SkeletonNibble16 => {
             let alphabet = Box::new(Alphabet16::read_wire(&mut reader)?);
             let skeleton = Box::new(SkeletonTemplate::read_wire(&mut reader)?);
-            let (width, raw_lens) = borrow_compact_u32_slice(&mut reader, num_rows)?;
+            let row_lens = BorrowedPackedU32::borrow(&mut reader, num_rows)?;
             let clean_payload = if !flags.has_exceptions && !has_nulls {
                 let payload_len = reader.read_u32_le()? as usize;
                 let skeleton_packed_len = usize::from(skeleton.var_len).div_ceil(2);
@@ -929,8 +870,7 @@ fn parse_direct_borrowed_metadata<'a>(
                 alphabet,
                 skeleton,
                 has_exceptions: flags.has_exceptions,
-                row_lens_width: width,
-                row_lens_raw: raw_lens,
+                row_lens,
                 clean_payload,
             }
         }

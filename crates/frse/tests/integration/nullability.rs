@@ -1,3 +1,4 @@
+use crate::roundtrip::verify_block_roundtrip_and_queries;
 use frse::{AnchorMode, CodecConfig, CodecError, FrseBlock, FrseCodec, ReadOptions, ResidualMode};
 use std::cmp::Ordering;
 
@@ -711,4 +712,64 @@ fn rejects_malformed_validity_bitmaps_on_encode_and_wire() {
         FrseBlock::from_bytes(&empty_with_nulls, &ReadOptions::default()),
         Err(CodecError::CorruptBlock { .. })
     ));
+}
+
+/// High-NULL and high-empty analytical columns exercise both `MiniBlockIds::Sparse` (on
+/// `WholeDictionary` blocks) and `PackedU32::Sparse` (on `Direct` blocks), achieving strong
+/// compression while maintaining exact roundtrip, `FrseBlockRef`, zone maps, and SQL filters.
+#[test]
+fn sparse_null_and_sparse_empty_columns_roundtrip_and_queries() {
+    let codec = FrseCodec::default();
+    let num_rows = 2048usize;
+
+    // 1. 93% NULL column with 200 distinct recurring URLs -> `WholeDictionary` + `MiniBlockIds::Sparse`.
+    let mut url_storage: Vec<Vec<u8>> = Vec::with_capacity(num_rows);
+    let mut valid_flags: Vec<bool> = Vec::with_capacity(num_rows);
+    for row_idx in 0..num_rows {
+        if row_idx % 15 == 2 {
+            valid_flags.push(true);
+            url_storage.push(
+                format!("https://example.org/user/{:03}/profile", row_idx % 200).into_bytes(),
+            );
+        } else {
+            valid_flags.push(false);
+            url_storage.push(Vec::new());
+        }
+    }
+    let url_refs: Vec<&[u8]> = url_storage.iter().map(Vec::as_slice).collect();
+    let validity = build_validity(&valid_flags);
+    let block = codec.encode_nullable(&url_refs, Some(&validity)).unwrap();
+    assert_eq!(block.anchor_mode(), AnchorMode::WholeDictionary);
+    let raw_bytes: usize = url_storage.iter().map(Vec::len).sum();
+    assert!(
+        block.compressed_bytes() < raw_bytes,
+        "sparse WholeDictionary should compress cleanly: {} >= {}",
+        block.compressed_bytes(),
+        raw_bytes
+    );
+    let expected_opt: Vec<Option<&[u8]>> = url_refs
+        .iter()
+        .zip(&valid_flags)
+        .map(|(&row, &valid)| valid.then_some(row))
+        .collect();
+    verify_nullable_block_full(&block, &expected_opt, "sparse_whole_dict_urls");
+
+    // 2. 95% empty non-null column with unique long tokens -> `Direct` + `PackedU32::Sparse`.
+    let mut sparse_empty: Vec<Vec<u8>> = Vec::with_capacity(num_rows);
+    for row_idx in 0..num_rows {
+        if row_idx % 20 == 7 {
+            sparse_empty.push(
+                format!(
+                    "utm_campaign=launch_{row_idx:05}_segment_{:04x}",
+                    row_idx * 37
+                )
+                .into_bytes(),
+            );
+        } else {
+            sparse_empty.push(Vec::new());
+        }
+    }
+    let empty_refs: Vec<&[u8]> = sparse_empty.iter().map(Vec::as_slice).collect();
+    let block_direct = codec.encode(&empty_refs).unwrap();
+    verify_block_roundtrip_and_queries(&block_direct, &empty_refs, None);
 }

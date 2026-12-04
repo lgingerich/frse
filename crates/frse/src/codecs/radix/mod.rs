@@ -22,8 +22,8 @@ pub(crate) use query::{NibbleNeedleSimd, nibble16_compressed_contains_simd};
 
 use crate::errors::CodecError;
 use crate::util::wire::{
-    CountingSink, WireReader, WireSink, read_compact_u32_lens, read_compact_u32_slice,
-    write_compact_u32_lens, write_compact_u32_slice,
+    CountingSink, WireReader, WireSink, read_packed_u32_lens, read_packed_u32_slice,
+    write_packed_u32_lens, write_packed_u32_slice,
 };
 
 /// Bounded `N`-byte alphabet (`16` for 4-bit nibbles, `64` for 6-bit radix) with inverse LUT
@@ -237,8 +237,8 @@ impl RadixExceptions {
 
     pub(crate) fn write_wire(&self, out: &mut impl WireSink) {
         out.write_u32_le(self.row_ids.len() as u32);
-        write_compact_u32_slice(&self.row_ids, out);
-        write_compact_u32_lens(&self.offsets, out);
+        write_packed_u32_slice(&self.row_ids, out);
+        write_packed_u32_lens(&self.offsets, out);
         out.extend_bytes(&self.data);
     }
 
@@ -252,7 +252,7 @@ impl RadixExceptions {
                 detail: "radix exception count must be in 1..=num_rows",
             });
         }
-        let row_ids = read_compact_u32_slice(reader, exception_count)?;
+        let row_ids = read_packed_u32_slice(reader, exception_count)?;
         for idx in 0..exception_count {
             if (row_ids[idx] as usize) >= num_rows || (idx > 0 && row_ids[idx] <= row_ids[idx - 1])
             {
@@ -261,7 +261,7 @@ impl RadixExceptions {
                 });
             }
         }
-        let offsets = read_compact_u32_lens(reader, exception_count)?;
+        let offsets = read_packed_u32_lens(reader, exception_count)?;
         let total_bytes = offsets[exception_count] as usize;
         let data = reader.read_bytes(total_bytes)?.to_vec();
         Ok(Self {

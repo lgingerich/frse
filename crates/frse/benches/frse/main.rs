@@ -12,9 +12,8 @@
 mod baselines;
 #[allow(dead_code, reason = "shared with tests/integration")]
 mod corpus;
-#[allow(dead_code, reason = "shared with tests/integration")]
 mod parquet_codecs;
-mod real92;
+mod real;
 
 use std::hint::black_box;
 use std::time::Instant;
@@ -34,12 +33,17 @@ fn main() {
     args.remove(bench_flag);
     let mode = args.first().map_or("official_synth", String::as_str);
     match mode {
-        "official_synth" => real92::run_official_synth(),
-        "real92" => real92::run_real92(&args[1..]),
+        "official_synth" => real::run_official_synth(),
+        "real" => real::run_real(&args[1..]),
+        "real92" => {
+            let mut forwarded = vec!["--split".to_string(), "real92".to_string()];
+            forwarded.extend_from_slice(&args[1..]);
+            real::run_real(&forwarded);
+        }
         "queries" => run_queries(),
         "configs" => run_configs(),
         "all" => {
-            real92::run_official_synth();
+            real::run_official_synth();
             println!();
             run_queries();
             println!();
@@ -59,8 +63,8 @@ fn print_usage() {
         "Usage: cargo bench --bench frse -- <mode> [options]\n\n\
          Modes:\n  \
          official_synth                  8 synthetic regimes vs official C++ & Parquet baselines (default)\n  \
-         real92 [--full] [--csv <path>] [--filter <substr>]\n                                  \
-         92 real-world string columns vs official C++ & Parquet baselines\n  \
+         real [--split dev|heldout|all|real92] [--block-kb N] [--max-symbols N] [--seed] [--queries] [--csv <path>]\n                                  \
+         Canonical real-world corpus (Parquet dev/heldout with NULLs & queries, or legacy real92)\n  \
          queries                         Compressed-domain queries vs official C++ FSST-8 & OnPair16\n  \
          configs                         CodecConfig (max_symbols / train_rounds) & SeedDictionary @ 64 KB pages\n  \
          all                             Run official_synth, queries, and configs"
