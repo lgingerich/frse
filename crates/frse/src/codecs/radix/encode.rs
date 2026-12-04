@@ -137,7 +137,6 @@ pub(crate) fn radix64_beats_ceiling<'a, R: RowSource<'a>>(
 ///
 /// Returns `None` if exceptions exceed budget (`<= 6.25%` valid rows and `<= 10%` raw bytes) or if
 /// total wire bytes (`payload + meta_bytes + exceptions`) fail to strictly beat `ceiling_bytes`.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_with_pfor_exceptions<'a, R: RowSource<'a>>(
     rows: &R,
     total_raw_bytes: usize,

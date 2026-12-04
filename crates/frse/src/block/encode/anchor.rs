@@ -354,7 +354,6 @@ impl FrseBlock {
         Ok(block)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn encode_stride8_prefix<'a, R: OwnedRowSource<'a>>(
         rows: R,
         row_out_offsets: Vec<u32>,

@@ -1084,7 +1084,6 @@ fn run_generation_round(
     new_merges
 }
 
-#[allow(clippy::too_many_arguments)]
 fn measure_wide_candidate(
     scratch: &mut SymbolTrainScratch,
     train_samples: &[&[u8]],

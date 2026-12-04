@@ -87,7 +87,7 @@ fn copy_anchor_exact(
 }
 
 // Flat 4-quarter unrolled SIMD decode kernel specialized by `anchors.max_len` (16/32/64/exact).
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[allow(clippy::too_many_lines)]
 #[inline(always)]
 pub(super) fn decode_whole_dictionary_simd<S: Simd>(
     simd: S,

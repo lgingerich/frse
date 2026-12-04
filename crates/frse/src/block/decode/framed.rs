@@ -483,7 +483,6 @@ macro_rules! dispatch_prefix_cursor {
 pub(super) use dispatch_prefix_cursor;
 
 /// Decode a `BlockData::Framed` block, performing at most one SIMD runtime dispatch per call.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn decode_framed(
     prefix: Option<&PrefixFrame>,
     row_out_offsets: &[u32],
@@ -795,7 +794,6 @@ fn decode_framed_prefix(
     decode_prefix_general_entry(prefix, row_out_offsets, residuals, num_rows, out);
 }
 
-#[allow(clippy::too_many_arguments)]
 #[inline(never)]
 fn decode_prefix_nibble16_entry(
     prefix: &PrefixFrame,
@@ -833,7 +831,6 @@ fn decode_prefix_nibble16_entry(
     });
 }
 
-#[allow(clippy::too_many_arguments)]
 #[inline(never)]
 fn decode_prefix_skeleton_entry(
     prefix: &PrefixFrame,
@@ -878,7 +875,6 @@ fn decode_prefix_skeleton_entry(
     });
 }
 
-#[allow(clippy::too_many_arguments)]
 #[inline(never)]
 fn decode_prefix_radix64_entry(
     prefix: &PrefixFrame,
@@ -1237,7 +1233,6 @@ fn stitch_prefix_batch_dispatch<S: Simd>(
 }
 
 /// L1-batched 2-pass 4-quarter SIMD decoder for `PrefixFrame + Sym` (`U8` and `U12`).
-#[allow(clippy::too_many_arguments)]
 #[inline(never)]
 fn decode_prefix_symbol_batched_entry(
     prefix: &PrefixFrame,
