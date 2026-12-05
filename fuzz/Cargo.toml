@@ -33,3 +33,10 @@ path = "fuzz_targets/frse_block_ref_from_bytes.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "roundtrip"
+path = "fuzz_targets/roundtrip.rs"
+test = false
+doc = false
+bench = false

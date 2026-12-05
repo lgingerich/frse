@@ -26,3 +26,7 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 .mypy_cache/
+
+# cargo-fuzz working data (regenerate seeds with fuzz/seeds/roundtrip.py)
+fuzz/corpus/
+fuzz/artifacts/
