@@ -62,6 +62,13 @@ pub(crate) const VEC_SHRINK_SLACK_BYTES: usize = 256;
 // of `u32` values, so widening them to `usize` to index slices is always lossless, and sums
 // such as `u32::MAX + DECODE_BUFFER_PADDING` cannot overflow `usize`.
 const _: () = assert!(usize::BITS >= 64);
+// Decode buffers are `u32` byte totals plus padding, and `u32` row counts plus one; both always
+// fit in `usize`, so sizing them needs no overflow check.
+const _: () = assert!(
+    (u32::MAX as usize)
+        .checked_add(DECODE_BUFFER_PADDING as usize)
+        .is_some()
+);
 const _: () = assert!(DECODE_BUFFER_PADDING >= 64);
 const _: () = assert!(STREAM_BATCH_ROWS > 0 && STREAM_BATCH_BYTES > 0);
 const _: () = assert!(WHOLE_DICT_MAX_DISTINCT_PCT > 0 && WHOLE_DICT_MAX_DISTINCT_PCT <= 100);

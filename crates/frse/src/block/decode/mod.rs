@@ -191,21 +191,15 @@ impl FrseBlock {
             row_offsets.push(0);
             return;
         }
-        let Some(needed_bytes) =
-            (self.total_raw_bytes as usize).checked_add(DECODE_BUFFER_PADDING as usize)
-        else {
-            panic!("decoded output buffer length overflow");
-        };
-        let Some(needed_offsets) = (self.num_rows as usize).checked_add(1) else {
-            panic!("decoded row_offsets length overflow");
-        };
+        // Cannot overflow: `u32` totals plus padding fit in a 64-bit `usize` (`config.rs`).
+        let needed_bytes = self.total_raw_bytes as usize + DECODE_BUFFER_PADDING as usize;
+        let needed_offsets = self.num_rows as usize + 1;
         if output.len() < needed_bytes {
             output.resize(needed_bytes, 0);
         }
         row_offsets.resize(needed_offsets, 0);
-        if let Err(err) = self.decode_all_into_impl(output, row_offsets, prefix_scratch) {
-            panic!("internal decode_all buffer sizing invariant violated: {err}");
-        }
+        self.decode_all_into_impl(output, row_offsets, prefix_scratch)
+            .expect("decode_all sizes both buffers to what decode_all_into requires");
         output.truncate(self.total_raw_bytes as usize);
     }
 
@@ -413,9 +407,8 @@ impl FrseBlock {
             output.clear();
             return;
         }
-        let Some(needed) = total_len.checked_add(DECODE_BUFFER_PADDING as usize) else {
-            panic!("decoded row buffer length overflow");
-        };
+        // Cannot overflow: a row is at most `u32::MAX` bytes (`config.rs`).
+        let needed = total_len + DECODE_BUFFER_PADDING as usize;
         if output.len() < needed {
             output.resize(needed, 0);
         }

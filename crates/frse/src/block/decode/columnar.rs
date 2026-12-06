@@ -75,9 +75,8 @@ fn decode_whole_dictionary_range(
         row_pos += take;
     }
 
-    let Some(needed) = total.checked_add(DECODE_BUFFER_PADDING as usize) else {
-        panic!("decoded range buffer length overflow");
-    };
+    // Cannot overflow: the range total is at most `u32::MAX` bytes (`config.rs`).
+    let needed = total + DECODE_BUFFER_PADDING as usize;
     if out.len() < needed {
         out.resize(needed, 0);
     }

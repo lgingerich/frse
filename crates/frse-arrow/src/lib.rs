@@ -171,8 +171,8 @@ pub trait FrseBlockArrowExt: sealed::Sealed {
 
     /// Decode the block into an Arrow [`StringViewArray`] (German Strings).
     ///
-    /// For `WholeDictionary` blocks, out-of-line views reference the deduplicated dictionary buffer
-    /// directly without materializing expanded row bytes.
+    /// For `WholeDictionary` blocks, out-of-line views reference one copy of the deduplicated
+    /// dictionary buffer; expanded row bytes are never materialized.
     ///
     /// # Errors
     /// Returns [`CodecError::OffsetOverflow`] if the backing buffer exceeds `i32::MAX`, or
@@ -202,8 +202,8 @@ pub trait FrseBlockArrowExt: sealed::Sealed {
     /// [`CodecError::InvalidInput`] (invalid UTF-8).
     fn range_to_string_array(&self, range: Range<u32>) -> Result<StringArray, CodecError>;
 
-    /// Decode a contiguous row `range` into an Arrow [`StringViewArray`] (zero string-byte
-    /// copying for `WholeDictionary`).
+    /// Decode a contiguous row `range` into an Arrow [`StringViewArray`]. For `WholeDictionary`,
+    /// views point into one copy of the deduplicated dictionary; row bytes are never expanded.
     ///
     /// # Errors
     /// Returns [`CodecError::Row`], [`CodecError::OffsetOverflow`], or
@@ -217,8 +217,9 @@ pub trait FrseBlockArrowExt: sealed::Sealed {
     /// [`CodecError::InvalidInput`] (invalid UTF-8).
     fn take_to_string_array(&self, indices: &[u32]) -> Result<StringArray, CodecError>;
 
-    /// Vectorized late materialization (`take`) of `indices` into an Arrow [`StringViewArray`]
-    /// (zero string-byte copying for `WholeDictionary`).
+    /// Vectorized late materialization (`take`) of `indices` into an Arrow [`StringViewArray`].
+    /// For `WholeDictionary`, views point into one copy of the deduplicated dictionary; row bytes
+    /// are never expanded.
     ///
     /// # Errors
     /// Returns [`CodecError::Row`], [`CodecError::OffsetOverflow`], or

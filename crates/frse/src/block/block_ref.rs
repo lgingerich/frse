@@ -3,8 +3,9 @@
 //! A lazy handle for pages whose integrity is already established, so that pages a query prunes
 //! never pay for a full parse. Two loaders:
 //! - [`FrseBlockRef::from_bytes_checksummed`]: Requires and verifies the wire CRC32C checksum,
-//!   then performs an `O(1) + O(|dict|)` zero-allocation borrowed parse without the `O(N)` per-row
-//!   canonical scan.
+//!   then performs an `O(1) + O(|dict|)` borrowed parse without the `O(N)` per-row canonical scan.
+//!   The parse copies no row or dictionary bytes; clean `Direct` radix blocks box their small
+//!   fixed-size alphabet and skeleton tables (at most two allocations).
 //! - [`FrseBlockRef::from_bytes_trusted`]: Skips both CRC32C and the `O(N)` per-row canonical scan
 //!   for storage pages already verified by the caller's page cache, loading in `O(1) + O(|dict|)`
 //!   with zero dictionary allocation.
