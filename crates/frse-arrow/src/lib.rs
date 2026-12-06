@@ -529,6 +529,7 @@ impl FrseBlockArrowExt for FrseBlock {
                 let dictionary_id = export.id_at(row_idx)? as usize;
                 raw_views.push(dict_views[dictionary_id]);
             }
+            assert_eq!(raw_views.len(), indices.len(), "one view per index");
             let buffers = if dict_bytes.is_empty() {
                 Vec::new()
             } else {
@@ -578,6 +579,11 @@ const MAX_INLINE_VIEW_LEN: usize = 12;
 /// FRSE already produced, so the view length needs no narrowing.
 #[inline]
 fn encode_byte_view(data: &[u8], buf_index: u32, start: u32, end: u32) -> u128 {
+    assert!(start <= end, "decoded offsets are non-decreasing");
+    assert!(
+        end as usize <= data.len(),
+        "decoded offsets end inside the decoded bytes"
+    );
     let bytes = &data[start as usize..end as usize];
     let mut raw = [0u8; 16];
     raw[0..4].copy_from_slice(&(end - start).to_le_bytes());
@@ -595,6 +601,11 @@ fn build_dictionary_views(export: &WholeDictionaryExport<'_>) -> Vec<u128> {
     let data = export.dictionary_data();
     let offsets = export.dictionary_offsets();
     let dictionary_count = export.dictionary_count() as usize;
+    assert_eq!(
+        offsets.len(),
+        dictionary_count + 1,
+        "the dictionary has one offset per entry plus the end"
+    );
     let mut views = Vec::with_capacity(dictionary_count);
     for entry_idx in 0..dictionary_count {
         views.push(encode_byte_view(
@@ -618,6 +629,7 @@ fn build_views_from_u32_offsets(data: &[u8], offsets: &[u32]) -> Vec<u128> {
             offsets[row_idx + 1],
         ));
     }
+    assert_eq!(views.len(), row_count, "one view per decoded row");
     views
 }
 
@@ -643,6 +655,7 @@ fn build_block_views(block: &FrseBlock) -> Result<(Vec<u128>, Vec<Buffer>), Code
             }
             row_pos = chunk_end;
         }
+        assert_eq!(raw_views.len(), num_rows as usize, "one view per block row");
         let buffers = if dict_bytes.is_empty() {
             Vec::new()
         } else {
@@ -660,6 +673,11 @@ fn build_block_views(block: &FrseBlock) -> Result<(Vec<u128>, Vec<Buffer>), Code
         });
     }
     let raw_views = build_views_from_u32_offsets(&data, &offsets);
+    assert_eq!(
+        raw_views.len(),
+        block.row_count() as usize,
+        "one view per block row"
+    );
     let buffers = if data.is_empty() {
         Vec::new()
     } else {
@@ -695,6 +713,11 @@ fn extract_arrow_validity(nulls: Option<&NullBuffer>, len: usize) -> Option<Vec<
 
 fn build_arrow_nulls(validity: Option<&[u8]>, len: usize) -> Option<NullBuffer> {
     let validity_bytes = validity?;
+    assert_eq!(
+        validity_bytes.len(),
+        len.div_ceil(8),
+        "FRSE validity bitmaps hold exactly one bit per row"
+    );
     let boolean_buf = BooleanBuffer::new(Buffer::from_slice_ref(validity_bytes), 0, len);
     Some(NullBuffer::new(boolean_buf))
 }
