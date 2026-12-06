@@ -11,6 +11,7 @@ categories = ["compression", "database", "encoding"]
 [dependencies]
 arrow-array = { version = "58", default-features = false }
 arrow-buffer = { version = "58", default-features = false }
+arrow-schema = { version = "58", default-features = false }
 frse = { path = "../frse" }
 
 [lints]

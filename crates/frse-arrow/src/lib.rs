@@ -1,4 +1,5 @@
-//! Zero-`unsafe` Apache Arrow (`arrow-array` / `arrow-buffer`) integration for [`frse`].
+//! Zero-`unsafe` Apache Arrow (`arrow-array` / `arrow-buffer` / `arrow-schema`) integration for
+//! [`frse`].
 //!
 //! Separated into its own crate so breaking `arrow-rs` major upgrades never force a SemVer break
 //! in the core `frse` codec crate.
@@ -17,12 +18,13 @@
 //! let block = FrseCodec::default().encode_arrow(&input)?;
 //! let roundtrip = block.to_string_array()?;
 //! assert_eq!(roundtrip, input);
-//! # Ok::<(), frse::CodecError>(())
+//! # Ok::<(), frse_arrow::FrseArrowError>(())
 //! ```
 
 #![deny(unsafe_code)]
 #![warn(missing_docs)]
 
+use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -32,9 +34,61 @@ use arrow_array::{
     PrimitiveArray, StringArray, StringViewArray,
 };
 use arrow_buffer::{BooleanBuffer, Buffer, NullBuffer, OffsetBuffer, ScalarBuffer};
+use arrow_schema::ArrowError;
 use frse::{
     CodecError, ColumnOffset, FrseBlock, FrseCodec, RowError, SeedDictionary, WholeDictionaryExport,
 };
+
+/// Error returned when converting an [`FrseBlock`] into an Arrow array.
+///
+/// The wrapped error is returned by [`std::error::Error::source`].
+///
+/// New variants may be added in minor releases, so a `match` on this type needs a wildcard arm.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum FrseArrowError {
+    /// The FRSE codec rejected the call (for example, a row range out of bounds) or the decoded
+    /// size exceeds an Arrow offset width.
+    Codec(CodecError),
+    /// Arrow rejected the decoded buffers (for example, non-UTF-8 bytes in a `Utf8` array).
+    Arrow(ArrowError),
+}
+
+impl fmt::Display for FrseArrowError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Codec(_) => f.write_str("FRSE codec error while converting to Arrow"),
+            Self::Arrow(_) => f.write_str("Arrow rejected the decoded FRSE data"),
+        }
+    }
+}
+
+impl std::error::Error for FrseArrowError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Codec(err) => Some(err),
+            Self::Arrow(err) => Some(err),
+        }
+    }
+}
+
+impl From<CodecError> for FrseArrowError {
+    fn from(err: CodecError) -> Self {
+        Self::Codec(err)
+    }
+}
+
+impl From<RowError> for FrseArrowError {
+    fn from(err: RowError) -> Self {
+        Self::Codec(err.into())
+    }
+}
+
+impl From<ArrowError> for FrseArrowError {
+    fn from(err: ArrowError) -> Self {
+        Self::Arrow(err)
+    }
+}
 
 mod sealed {
     pub trait Sealed {}
@@ -147,27 +201,28 @@ pub trait FrseBlockArrowExt: sealed::Sealed {
     /// Decode the block into an Arrow [`StringArray`] (`Utf8`), validating UTF-8 safely.
     ///
     /// # Errors
-    /// Returns [`CodecError::OffsetOverflow`] if uncompressed size exceeds `i32::MAX`, or
-    /// [`CodecError::InvalidInput`] if decoded bytes are not valid UTF-8.
-    fn to_string_array(&self) -> Result<StringArray, CodecError>;
+    /// Returns [`FrseArrowError::Codec`] wrapping [`CodecError::OffsetOverflow`] if uncompressed
+    /// size exceeds `i32::MAX`, or [`FrseArrowError::Arrow`] if decoded bytes are not valid UTF-8.
+    fn to_string_array(&self) -> Result<StringArray, FrseArrowError>;
 
     /// Decode the block into an Arrow [`LargeStringArray`] (`LargeUtf8`), validating UTF-8.
     ///
     /// # Errors
-    /// Returns [`CodecError::InvalidInput`] if decoded bytes are not valid UTF-8.
-    fn to_large_string_array(&self) -> Result<LargeStringArray, CodecError>;
+    /// Returns [`FrseArrowError::Arrow`] if decoded bytes are not valid UTF-8.
+    fn to_large_string_array(&self) -> Result<LargeStringArray, FrseArrowError>;
 
     /// Decode the block into an Arrow [`BinaryArray`].
     ///
     /// # Errors
-    /// Returns [`CodecError::OffsetOverflow`] if uncompressed size exceeds `i32::MAX`.
-    fn to_binary_array(&self) -> Result<BinaryArray, CodecError>;
+    /// Returns [`FrseArrowError::Codec`] wrapping [`CodecError::OffsetOverflow`] if uncompressed
+    /// size exceeds `i32::MAX`, or [`FrseArrowError::Arrow`] if Arrow rejects the buffers.
+    fn to_binary_array(&self) -> Result<BinaryArray, FrseArrowError>;
 
     /// Decode the block into an Arrow [`LargeBinaryArray`].
     ///
     /// # Errors
-    /// Returns [`CodecError::CorruptBlock`] if Arrow buffer invariants fail.
-    fn to_large_binary_array(&self) -> Result<LargeBinaryArray, CodecError>;
+    /// Returns [`FrseArrowError::Arrow`] if Arrow rejects the buffers.
+    fn to_large_binary_array(&self) -> Result<LargeBinaryArray, FrseArrowError>;
 
     /// Decode the block into an Arrow [`StringViewArray`] (German Strings).
     ///
@@ -175,15 +230,17 @@ pub trait FrseBlockArrowExt: sealed::Sealed {
     /// dictionary buffer; expanded row bytes are never materialized.
     ///
     /// # Errors
-    /// Returns [`CodecError::OffsetOverflow`] if the backing buffer exceeds `i32::MAX`, or
-    /// [`CodecError::InvalidInput`] if decoded bytes are not valid UTF-8.
-    fn to_string_view_array(&self) -> Result<StringViewArray, CodecError>;
+    /// Returns [`FrseArrowError::Codec`] wrapping [`CodecError::OffsetOverflow`] if the backing
+    /// buffer exceeds `i32::MAX`, or [`FrseArrowError::Arrow`] if decoded bytes are not valid
+    /// UTF-8.
+    fn to_string_view_array(&self) -> Result<StringViewArray, FrseArrowError>;
 
     /// Decode the block into an Arrow [`BinaryViewArray`].
     ///
     /// # Errors
-    /// Returns [`CodecError::OffsetOverflow`] if the backing buffer exceeds `i32::MAX`.
-    fn to_binary_view_array(&self) -> Result<BinaryViewArray, CodecError>;
+    /// Returns [`FrseArrowError::Codec`] wrapping [`CodecError::OffsetOverflow`] if the backing
+    /// buffer exceeds `i32::MAX`, or [`FrseArrowError::Arrow`] if Arrow rejects the views.
+    fn to_binary_view_array(&self) -> Result<BinaryViewArray, FrseArrowError>;
 
     /// Export a `WholeDictionary` block directly as an Arrow `DictionaryArray<UInt32Type>` with
     /// `StringArray` values without materializing expanded row strings.
@@ -191,123 +248,129 @@ pub trait FrseBlockArrowExt: sealed::Sealed {
     /// Returns `Ok(None)` if the block does not use [`frse::AnchorMode::WholeDictionary`].
     ///
     /// # Errors
-    /// Returns [`CodecError::OffsetOverflow`] if dictionary bytes exceed `i32::MAX` or
-    /// [`CodecError::InvalidInput`] if dictionary values are not valid UTF-8.
-    fn to_dictionary_array(&self) -> Result<Option<DictionaryArray<UInt32Type>>, CodecError>;
+    /// Returns [`FrseArrowError::Codec`] wrapping [`CodecError::OffsetOverflow`] if dictionary
+    /// bytes exceed `i32::MAX`, or [`FrseArrowError::Arrow`] if dictionary values are not valid
+    /// UTF-8.
+    fn to_dictionary_array(&self) -> Result<Option<DictionaryArray<UInt32Type>>, FrseArrowError>;
 
     /// Decode a contiguous row `range` (e.g. 1024/2048-row batch) into an Arrow [`StringArray`].
     ///
     /// # Errors
-    /// Returns [`CodecError::Row`], [`CodecError::OffsetOverflow`], or
-    /// [`CodecError::InvalidInput`] (invalid UTF-8).
-    fn range_to_string_array(&self, range: Range<u32>) -> Result<StringArray, CodecError>;
+    /// Returns [`FrseArrowError::Codec`] wrapping [`CodecError::Row`] or
+    /// [`CodecError::OffsetOverflow`], or [`FrseArrowError::Arrow`] (invalid UTF-8).
+    fn range_to_string_array(&self, range: Range<u32>) -> Result<StringArray, FrseArrowError>;
 
     /// Decode a contiguous row `range` into an Arrow [`StringViewArray`]. For `WholeDictionary`,
     /// views point into one copy of the deduplicated dictionary; row bytes are never expanded.
     ///
     /// # Errors
-    /// Returns [`CodecError::Row`], [`CodecError::OffsetOverflow`], or
-    /// [`CodecError::InvalidInput`] (invalid UTF-8).
-    fn range_to_string_view_array(&self, range: Range<u32>) -> Result<StringViewArray, CodecError>;
+    /// Returns [`FrseArrowError::Codec`] wrapping [`CodecError::Row`] or
+    /// [`CodecError::OffsetOverflow`], or [`FrseArrowError::Arrow`] (invalid UTF-8).
+    fn range_to_string_view_array(
+        &self,
+        range: Range<u32>,
+    ) -> Result<StringViewArray, FrseArrowError>;
 
     /// Vectorized late materialization (`take`) of `indices` into an Arrow [`StringArray`].
     ///
     /// # Errors
-    /// Returns [`CodecError::Row`], [`CodecError::OffsetOverflow`], or
-    /// [`CodecError::InvalidInput`] (invalid UTF-8).
-    fn take_to_string_array(&self, indices: &[u32]) -> Result<StringArray, CodecError>;
+    /// Returns [`FrseArrowError::Codec`] wrapping [`CodecError::Row`] or
+    /// [`CodecError::OffsetOverflow`], or [`FrseArrowError::Arrow`] (invalid UTF-8).
+    fn take_to_string_array(&self, indices: &[u32]) -> Result<StringArray, FrseArrowError>;
 
     /// Vectorized late materialization (`take`) of `indices` into an Arrow [`StringViewArray`].
     /// For `WholeDictionary`, views point into one copy of the deduplicated dictionary; row bytes
     /// are never expanded.
     ///
     /// # Errors
-    /// Returns [`CodecError::Row`], [`CodecError::OffsetOverflow`], or
-    /// [`CodecError::InvalidInput`] (invalid UTF-8).
-    fn take_to_string_view_array(&self, indices: &[u32]) -> Result<StringViewArray, CodecError>;
+    /// Returns [`FrseArrowError::Codec`] wrapping [`CodecError::Row`] or
+    /// [`CodecError::OffsetOverflow`], or [`FrseArrowError::Arrow`] (invalid UTF-8).
+    fn take_to_string_view_array(&self, indices: &[u32])
+    -> Result<StringViewArray, FrseArrowError>;
 }
 
 impl FrseBlockArrowExt for FrseBlock {
-    fn to_string_array(&self) -> Result<StringArray, CodecError> {
+    fn to_string_array(&self) -> Result<StringArray, FrseArrowError> {
         let mut data = Vec::new();
         let mut offsets = Vec::new();
         self.decode_all(&mut data, &mut offsets);
         let offset_buf = u32_offsets_to_i32(offsets, data.len())?;
         let nulls = build_arrow_nulls(self.validity_bitmap(), self.row_count() as usize);
-        StringArray::try_new(offset_buf, Buffer::from_vec(data), nulls).map_err(|_| {
-            CodecError::InvalidInput {
-                detail: "decoded block contains invalid UTF-8 bytes",
-            }
-        })
+        Ok(StringArray::try_new(
+            offset_buf,
+            Buffer::from_vec(data),
+            nulls,
+        )?)
     }
 
-    fn to_large_string_array(&self) -> Result<LargeStringArray, CodecError> {
+    fn to_large_string_array(&self) -> Result<LargeStringArray, FrseArrowError> {
         let mut data = Vec::new();
         let mut offsets = Vec::new();
         self.decode_all(&mut data, &mut offsets);
         let offset_buf = u32_offsets_to_i64(offsets);
         let nulls = build_arrow_nulls(self.validity_bitmap(), self.row_count() as usize);
-        LargeStringArray::try_new(offset_buf, Buffer::from_vec(data), nulls).map_err(|_| {
-            CodecError::InvalidInput {
-                detail: "decoded block contains invalid UTF-8 bytes",
-            }
-        })
+        Ok(LargeStringArray::try_new(
+            offset_buf,
+            Buffer::from_vec(data),
+            nulls,
+        )?)
     }
 
-    fn to_binary_array(&self) -> Result<BinaryArray, CodecError> {
+    fn to_binary_array(&self) -> Result<BinaryArray, FrseArrowError> {
         let mut data = Vec::new();
         let mut offsets = Vec::new();
         self.decode_all(&mut data, &mut offsets);
         let offset_buf = u32_offsets_to_i32(offsets, data.len())?;
         let nulls = build_arrow_nulls(self.validity_bitmap(), self.row_count() as usize);
-        BinaryArray::try_new(offset_buf, Buffer::from_vec(data), nulls).map_err(|_| {
-            CodecError::CorruptBlock {
-                detail: "Arrow BinaryArray construction failed",
-            }
-        })
+        Ok(BinaryArray::try_new(
+            offset_buf,
+            Buffer::from_vec(data),
+            nulls,
+        )?)
     }
 
-    fn to_large_binary_array(&self) -> Result<LargeBinaryArray, CodecError> {
+    fn to_large_binary_array(&self) -> Result<LargeBinaryArray, FrseArrowError> {
         let mut data = Vec::new();
         let mut offsets = Vec::new();
         self.decode_all(&mut data, &mut offsets);
         let offset_buf = u32_offsets_to_i64(offsets);
         let nulls = build_arrow_nulls(self.validity_bitmap(), self.row_count() as usize);
-        LargeBinaryArray::try_new(offset_buf, Buffer::from_vec(data), nulls).map_err(|_| {
-            CodecError::CorruptBlock {
-                detail: "Arrow LargeBinaryArray construction failed",
-            }
-        })
+        Ok(LargeBinaryArray::try_new(
+            offset_buf,
+            Buffer::from_vec(data),
+            nulls,
+        )?)
     }
 
-    fn to_string_view_array(&self) -> Result<StringViewArray, CodecError> {
+    fn to_string_view_array(&self) -> Result<StringViewArray, FrseArrowError> {
         let (raw_views, buffers) = build_block_views(self)?;
         let nulls = build_arrow_nulls(self.validity_bitmap(), self.row_count() as usize);
-        StringViewArray::try_new(ScalarBuffer::from(raw_views), buffers, nulls).map_err(|_| {
-            CodecError::InvalidInput {
-                detail: "decoded block contains invalid UTF-8 bytes for StringViewArray",
-            }
-        })
+        Ok(StringViewArray::try_new(
+            ScalarBuffer::from(raw_views),
+            buffers,
+            nulls,
+        )?)
     }
 
-    fn to_binary_view_array(&self) -> Result<BinaryViewArray, CodecError> {
+    fn to_binary_view_array(&self) -> Result<BinaryViewArray, FrseArrowError> {
         let (raw_views, buffers) = build_block_views(self)?;
         let nulls = build_arrow_nulls(self.validity_bitmap(), self.row_count() as usize);
-        BinaryViewArray::try_new(ScalarBuffer::from(raw_views), buffers, nulls).map_err(|_| {
-            CodecError::CorruptBlock {
-                detail: "Arrow BinaryViewArray construction failed",
-            }
-        })
+        Ok(BinaryViewArray::try_new(
+            ScalarBuffer::from(raw_views),
+            buffers,
+            nulls,
+        )?)
     }
 
-    fn to_dictionary_array(&self) -> Result<Option<DictionaryArray<UInt32Type>>, CodecError> {
+    fn to_dictionary_array(&self) -> Result<Option<DictionaryArray<UInt32Type>>, FrseArrowError> {
         let Some(export) = self.as_whole_dictionary() else {
             return Ok(None);
         };
         if export.dictionary_data().len() > i32::MAX as usize {
             return Err(CodecError::OffsetOverflow {
                 detail: "WholeDictionary dictionary data exceeds i32::MAX",
-            });
+            }
+            .into());
         }
         let dictionary_offsets: Vec<i32> = export
             .dictionary_offsets()
@@ -318,22 +381,15 @@ impl FrseBlockArrowExt for FrseBlock {
             OffsetBuffer::new(ScalarBuffer::from(dictionary_offsets)),
             Buffer::from_slice_ref(export.dictionary_data()),
             None,
-        )
-        .map_err(|_| CodecError::InvalidInput {
-            detail: "WholeDictionary dictionary contains invalid UTF-8 bytes",
-        })?;
+        )?;
         let mut keys = vec![0u32; export.row_count() as usize];
         export.unpack_ids(&mut keys)?;
         let nulls = build_arrow_nulls(self.validity_bitmap(), self.row_count() as usize);
         let key_array = PrimitiveArray::<UInt32Type>::new(ScalarBuffer::from(keys), nulls);
-        DictionaryArray::try_new(key_array, Arc::new(values))
-            .map(Some)
-            .map_err(|_| CodecError::CorruptBlock {
-                detail: "Arrow DictionaryArray construction failed",
-            })
+        Ok(Some(DictionaryArray::try_new(key_array, Arc::new(values))?))
     }
 
-    fn range_to_string_array(&self, range: Range<u32>) -> Result<StringArray, CodecError> {
+    fn range_to_string_array(&self, range: Range<u32>) -> Result<StringArray, FrseArrowError> {
         let mut data = Vec::new();
         let mut offsets = Vec::new();
         self.decode_range(range.clone(), &mut data, &mut offsets)?;
@@ -345,25 +401,30 @@ impl FrseBlockArrowExt for FrseBlock {
         } else {
             None
         };
-        StringArray::try_new(offset_buf, Buffer::from_vec(data), nulls).map_err(|_| {
-            CodecError::InvalidInput {
-                detail: "decoded range contains invalid UTF-8 bytes",
-            }
-        })
+        Ok(StringArray::try_new(
+            offset_buf,
+            Buffer::from_vec(data),
+            nulls,
+        )?)
     }
 
-    fn range_to_string_view_array(&self, range: Range<u32>) -> Result<StringViewArray, CodecError> {
+    fn range_to_string_view_array(
+        &self,
+        range: Range<u32>,
+    ) -> Result<StringViewArray, FrseArrowError> {
         if range.start > range.end || range.end > self.row_count() {
-            return Err(CodecError::Row(RowError::OutOfBounds {
+            return Err(RowError::OutOfBounds {
                 index: range.end.max(range.start),
-            }));
+            }
+            .into());
         }
         let (raw_views, buffers) = if let Some(export) = self.as_whole_dictionary() {
             let dict_bytes = export.dictionary_data();
             if dict_bytes.len() > i32::MAX as usize {
                 return Err(CodecError::OffsetOverflow {
                     detail: "Arrow ByteView dictionary buffer exceeds i32::MAX",
-                });
+                }
+                .into());
             }
             let dict_views = build_dictionary_views(&export);
             let mut raw_views = Vec::with_capacity(range.len());
@@ -391,7 +452,8 @@ impl FrseBlockArrowExt for FrseBlock {
             if data.len() > i32::MAX as usize {
                 return Err(CodecError::OffsetOverflow {
                     detail: "Arrow ByteView buffer exceeds i32::MAX",
-                });
+                }
+                .into());
             }
             let raw_views = build_views_from_u32_offsets(&data, &offsets);
             let buffers = if data.is_empty() {
@@ -408,14 +470,14 @@ impl FrseBlockArrowExt for FrseBlock {
         } else {
             None
         };
-        StringViewArray::try_new(ScalarBuffer::from(raw_views), buffers, nulls).map_err(|_| {
-            CodecError::InvalidInput {
-                detail: "decoded range contains invalid UTF-8 bytes for StringViewArray",
-            }
-        })
+        Ok(StringViewArray::try_new(
+            ScalarBuffer::from(raw_views),
+            buffers,
+            nulls,
+        )?)
     }
 
-    fn take_to_string_array(&self, indices: &[u32]) -> Result<StringArray, CodecError> {
+    fn take_to_string_array(&self, indices: &[u32]) -> Result<StringArray, FrseArrowError> {
         let mut data = Vec::new();
         let mut offsets = Vec::new();
         self.decode_indices(indices, &mut data, &mut offsets)?;
@@ -427,25 +489,29 @@ impl FrseBlockArrowExt for FrseBlock {
         } else {
             None
         };
-        StringArray::try_new(offset_buf, Buffer::from_vec(data), nulls).map_err(|_| {
-            CodecError::InvalidInput {
-                detail: "decoded indices contain invalid UTF-8 bytes",
-            }
-        })
+        Ok(StringArray::try_new(
+            offset_buf,
+            Buffer::from_vec(data),
+            nulls,
+        )?)
     }
 
-    fn take_to_string_view_array(&self, indices: &[u32]) -> Result<StringViewArray, CodecError> {
+    fn take_to_string_view_array(
+        &self,
+        indices: &[u32],
+    ) -> Result<StringViewArray, FrseArrowError> {
         let (raw_views, buffers) = if let Some(export) = self.as_whole_dictionary() {
             let dict_bytes = export.dictionary_data();
             if dict_bytes.len() > i32::MAX as usize {
                 return Err(CodecError::OffsetOverflow {
                     detail: "Arrow ByteView dictionary buffer exceeds i32::MAX",
-                });
+                }
+                .into());
             }
             let num_rows = self.row_count();
             for &row_idx in indices {
                 if row_idx >= num_rows {
-                    return Err(CodecError::Row(RowError::OutOfBounds { index: row_idx }));
+                    return Err(RowError::OutOfBounds { index: row_idx }.into());
                 }
             }
             let dict_views = build_dictionary_views(&export);
@@ -467,7 +533,8 @@ impl FrseBlockArrowExt for FrseBlock {
             if data.len() > i32::MAX as usize {
                 return Err(CodecError::OffsetOverflow {
                     detail: "Arrow ByteView buffer exceeds i32::MAX",
-                });
+                }
+                .into());
             }
             let raw_views = build_views_from_u32_offsets(&data, &offsets);
             let buffers = if data.is_empty() {
@@ -484,11 +551,11 @@ impl FrseBlockArrowExt for FrseBlock {
         } else {
             None
         };
-        StringViewArray::try_new(ScalarBuffer::from(raw_views), buffers, nulls).map_err(|_| {
-            CodecError::InvalidInput {
-                detail: "decoded indices contain invalid UTF-8 bytes for StringViewArray",
-            }
-        })
+        Ok(StringViewArray::try_new(
+            ScalarBuffer::from(raw_views),
+            buffers,
+            nulls,
+        )?)
     }
 }
 
@@ -641,6 +708,7 @@ fn u32_offsets_to_i64(offsets: Vec<u32>) -> OffsetBuffer<i64> {
 )]
 mod tests {
     use arrow_array::cast::AsArray;
+    use arrow_schema::ArrowError;
     use frse::AnchorMode;
 
     use super::*;
@@ -723,11 +791,11 @@ mod tests {
         let binary_block = codec.encode_arrow(&binary_input).unwrap();
         assert!(matches!(
             binary_block.to_string_array(),
-            Err(CodecError::InvalidInput { .. })
+            Err(FrseArrowError::Arrow(_))
         ));
         assert!(matches!(
             binary_block.to_string_view_array(),
-            Err(CodecError::InvalidInput { .. })
+            Err(FrseArrowError::Arrow(_))
         ));
         assert_eq!(binary_block.to_binary_array().unwrap(), binary_input);
         let binary_views = binary_block.to_binary_view_array().unwrap();
@@ -800,5 +868,69 @@ mod tests {
                 assert_eq!(whole_dict_take.value(pos), expected_str);
             }
         }
+    }
+
+    /// Non-UTF-8 bytes decoded into a `Utf8` array are Arrow's rejection, not an encoder-input
+    /// error: every string conversion hands back Arrow's own error as the source (P1.20).
+    #[test]
+    fn non_utf8_string_decode_reports_the_arrow_error_as_its_source() {
+        let invalid: &[u8] = &[0xFF, 0xFE, 0x00, 0x80];
+        let values: Vec<Option<&[u8]>> = (0..200usize)
+            .map(|row_idx| match row_idx % 3 {
+                0 => Some(invalid),
+                1 => None,
+                _ => Some(b"valid_ascii_and_more_than_12_bytes".as_slice()),
+            })
+            .collect();
+        let codec = FrseCodec::default();
+        let whole_dict_block = codec.encode_arrow(&BinaryArray::from(values)).unwrap();
+        assert_eq!(whole_dict_block.anchor_mode(), AnchorMode::WholeDictionary);
+        let framed_block = codec
+            .encode_arrow(&BinaryArray::from(vec![Some(invalid), None]))
+            .unwrap();
+        assert_ne!(framed_block.anchor_mode(), AnchorMode::WholeDictionary);
+
+        for block in [&whole_dict_block, &framed_block] {
+            let results = [
+                block.to_string_array().map(|_| ()),
+                block.to_large_string_array().map(|_| ()),
+                block.to_string_view_array().map(|_| ()),
+                block.range_to_string_array(0..2).map(|_| ()),
+                block.range_to_string_view_array(0..2).map(|_| ()),
+                block.take_to_string_array(&[0]).map(|_| ()),
+                block.take_to_string_view_array(&[0]).map(|_| ()),
+            ];
+            for result in results {
+                let err = result.expect_err("non-UTF-8 bytes cannot form a Utf8 array");
+                assert!(matches!(
+                    err,
+                    FrseArrowError::Arrow(ArrowError::InvalidArgumentError(_))
+                ));
+                let source = std::error::Error::source(&err).expect("Arrow error is the source");
+                assert!(source.is::<ArrowError>());
+            }
+        }
+        let err = whole_dict_block
+            .to_dictionary_array()
+            .expect_err("non-UTF-8 dictionary values cannot form a Utf8 array");
+        assert!(matches!(err, FrseArrowError::Arrow(_)));
+    }
+
+    /// Codec failures (here an out-of-range row range) stay typed `CodecError`s with the codec
+    /// error as the source.
+    #[test]
+    fn codec_failures_keep_their_codec_error() {
+        let block = FrseCodec::default()
+            .encode_arrow(&StringArray::from(vec!["a", "b"]))
+            .unwrap();
+        let err = block
+            .range_to_string_array(1..5)
+            .expect_err("range past the block");
+        assert!(matches!(
+            err,
+            FrseArrowError::Codec(CodecError::Row(RowError::OutOfBounds { .. }))
+        ));
+        let source = std::error::Error::source(&err).expect("codec error is the source");
+        assert!(source.is::<CodecError>());
     }
 }
