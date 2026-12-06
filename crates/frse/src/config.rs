@@ -57,9 +57,11 @@ pub(crate) const STREAM_BATCH_BYTES: usize = 65_536;
 /// finished [`FrseBlock`](crate::FrseBlock).
 pub(crate) const VEC_SHRINK_SLACK_BYTES: usize = 256;
 
-// Row ids and byte offsets are `u32` and widen to `usize` (`as usize`) only to index slices,
-// which is lossless on every target this crate builds for.
-const _: () = assert!(usize::BITS >= u32::BITS);
+// The crate requires a 64-bit (or wider) `usize`; 32-bit targets such as `wasm32` are not
+// supported. Row ids and byte offsets are `u32`, and wire lengths are at most `u64`-sized sums
+// of `u32` values, so widening them to `usize` to index slices is always lossless, and sums
+// such as `u32::MAX + DECODE_BUFFER_PADDING` cannot overflow `usize`.
+const _: () = assert!(usize::BITS >= 64);
 const _: () = assert!(DECODE_BUFFER_PADDING >= 64);
 const _: () = assert!(STREAM_BATCH_ROWS > 0 && STREAM_BATCH_BYTES > 0);
 const _: () = assert!(WHOLE_DICT_MAX_DISTINCT_PCT > 0 && WHOLE_DICT_MAX_DISTINCT_PCT <= 100);

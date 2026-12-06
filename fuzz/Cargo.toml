@@ -40,3 +40,10 @@ path = "fuzz_targets/roundtrip.rs"
 test = false
 doc = false
 bench = false
+
+# Pinned on so fuzzing always catches integer overflow/underflow and `debug_assert!` violations,
+# whatever flags `cargo fuzz` passes. The workspace `[profile.release]` keeps the defaults so
+# `cargo bench` measures the codegen downstream consumers get.
+[profile.release]
+debug-assertions = true
+overflow-checks = true

@@ -16,6 +16,9 @@
 //! For Apache Arrow integration (`StringArray`, `LargeStringArray`, `StringViewArray`,
 //! `DictionaryArray`, etc.), see the companion `frse-arrow` crate.
 //!
+//! Requires a 64-bit (or wider) target: the crate refuses to compile where `usize` is narrower
+//! than 64 bits (for example `wasm32`).
+//!
 //! Internal architecture is organized in three strict dependency tiers (plus leaf `config` and
 //! `errors` modules):
 //! - `util`: Pure byte/bitmap/CRC32C/input-source primitives and `FRSE` wire I/O
