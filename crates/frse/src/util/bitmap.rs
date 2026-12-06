@@ -37,7 +37,11 @@ pub(crate) fn clear_bit(bitmap: &mut [u64], row_id: usize) {
 /// Bitmask with the low `count` (`0..=64`) bits set to `1`.
 #[inline(always)]
 pub(crate) const fn word_tail_mask(count: usize) -> u64 {
-    if count >= BITMAP_WORD_BITS {
+    assert!(
+        count <= BITMAP_WORD_BITS,
+        "a word tail covers at most one word"
+    );
+    if count == BITMAP_WORD_BITS {
         u64::MAX
     } else if count == 0 {
         0
@@ -62,7 +66,12 @@ pub(crate) fn validity_word(validity: Option<&[u8]>, word_idx: usize, num_rows: 
     if base >= num_rows {
         return 0;
     }
-    let mask = word_tail_mask(num_rows - base);
+    let remaining = num_rows - base;
+    let mask = if remaining >= BITMAP_WORD_BITS {
+        u64::MAX
+    } else {
+        word_tail_mask(remaining)
+    };
     match validity {
         None => mask,
         Some(validity_bytes) => {
@@ -80,7 +89,10 @@ pub(crate) fn validity_word(validity: Option<&[u8]>, word_idx: usize, num_rows: 
                 ])
             } else {
                 let mut tail_bytes = [0u8; 8];
-                let available = validity_bytes.len().saturating_sub(byte_offset).min(8);
+                // `base < num_rows` and every block stores exactly `ceil(num_rows / 8)` validity
+                // bytes (`normalize_validity`, `FrseBlock::from_bytes`), so
+                // `byte_offset < validity_bytes.len()`.
+                let available = (validity_bytes.len() - byte_offset).min(8);
                 tail_bytes[..available]
                     .copy_from_slice(&validity_bytes[byte_offset..byte_offset + available]);
                 u64::from_le_bytes(tail_bytes)
@@ -145,6 +157,13 @@ impl<'a> ActiveRows<'a> {
     /// True iff row `row_id` is both valid (non-null) and enabled in `selection_mask`.
     #[inline(always)]
     pub(crate) fn contains(self, row_id: usize) -> bool {
+        // Debug-only: this runs once per row in the filter loops, and always-on it cost ~10%
+        // `starts_with` throughput on `2_SortedUrls`. The validity and mask indexing below stays
+        // bounds-checked.
+        debug_assert!(
+            row_id < self.num_rows,
+            "filters only visit rows inside the block"
+        );
         if !is_valid_bit(self.validity, row_id) {
             return false;
         }
@@ -292,6 +311,7 @@ pub(crate) fn copy_validity_range(
 /// otherwise. Caller guarantees every index is `< num_rows`.
 pub(crate) fn copy_validity_indices(
     validity: Option<&[u8]>,
+    num_rows: usize,
     indices: &[u32],
     out: &mut Vec<u8>,
 ) -> bool {
@@ -307,6 +327,7 @@ pub(crate) fn copy_validity_indices(
     let mut any_null = false;
     for (out_pos, &row) in indices.iter().enumerate() {
         let row_idx = row as usize;
+        assert!(row_idx < num_rows, "the caller bounds-checked every index");
         if ((validity_bytes[row_idx >> 3] >> (row_idx & 7)) & 1) != 0 {
             out[out_pos >> 3] |= 1u8 << (out_pos & 7);
         } else {

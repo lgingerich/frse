@@ -1321,6 +1321,7 @@ fn build_final_table(
         symbol_count: symbol_count as u16,
         max_len,
     });
+    dict.assert_wire_rules();
     let encoder = SymbolEncoder::from_table(Arc::clone(&dict));
     (dict, encoder)
 }

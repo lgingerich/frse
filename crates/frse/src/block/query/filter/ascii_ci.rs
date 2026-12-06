@@ -32,23 +32,22 @@ impl FrseBlock {
         if !init_bitmap(output_bitmap, self.num_rows as usize) || self.valid_count() == 0 {
             return Ok(());
         }
-        if let BlockData::WholeDictionary { anchors, ids, .. } = &self.data {
-            broadcast_whole_dictionary_hits(
-                anchors,
-                ids,
-                active_rows,
-                output_bitmap,
-                |anchor_slice| ascii_eq_ignore_case(anchor_slice, needle),
-            );
-            return Ok(());
-        }
-        let BlockData::Framed {
-            prefix,
-            row_out_offsets,
-            residuals,
-        } = &self.data
-        else {
-            unreachable!()
+        let (prefix, row_out_offsets, residuals) = match &self.data {
+            BlockData::WholeDictionary { anchors, ids, .. } => {
+                broadcast_whole_dictionary_hits(
+                    anchors,
+                    ids,
+                    active_rows,
+                    output_bitmap,
+                    |anchor_slice| ascii_eq_ignore_case(anchor_slice, needle),
+                );
+                return Ok(());
+            }
+            BlockData::Framed {
+                prefix,
+                row_out_offsets,
+                residuals,
+            } => (prefix, row_out_offsets, residuals),
         };
         let needle_len = needle.len();
         if prefix.is_none()
@@ -139,23 +138,22 @@ impl FrseBlock {
             active_rows.fill(output_bitmap);
             return Ok(());
         }
-        if let BlockData::WholeDictionary { anchors, ids, .. } = &self.data {
-            broadcast_whole_dictionary_hits(
-                anchors,
-                ids,
-                active_rows,
-                output_bitmap,
-                |anchor_slice| ascii_starts_with_ignore_case(anchor_slice, prefix_needle),
-            );
-            return Ok(());
-        }
-        let BlockData::Framed {
-            prefix,
-            row_out_offsets,
-            residuals,
-        } = &self.data
-        else {
-            unreachable!()
+        let (prefix, row_out_offsets, residuals) = match &self.data {
+            BlockData::WholeDictionary { anchors, ids, .. } => {
+                broadcast_whole_dictionary_hits(
+                    anchors,
+                    ids,
+                    active_rows,
+                    output_bitmap,
+                    |anchor_slice| ascii_starts_with_ignore_case(anchor_slice, prefix_needle),
+                );
+                return Ok(());
+            }
+            BlockData::Framed {
+                prefix,
+                row_out_offsets,
+                residuals,
+            } => (prefix, row_out_offsets, residuals),
         };
         let prefix_len = prefix_needle.len();
         if prefix.is_none()
@@ -212,23 +210,22 @@ impl FrseBlock {
             active_rows.fill(output_bitmap);
             return Ok(());
         }
-        if let BlockData::WholeDictionary { anchors, ids, .. } = &self.data {
-            broadcast_whole_dictionary_hits(
-                anchors,
-                ids,
-                active_rows,
-                output_bitmap,
-                |anchor_slice| ascii_ends_with_ignore_case(anchor_slice, suffix_needle),
-            );
-            return Ok(());
-        }
-        let BlockData::Framed {
-            prefix,
-            row_out_offsets,
-            residuals,
-        } = &self.data
-        else {
-            unreachable!()
+        let (prefix, row_out_offsets, residuals) = match &self.data {
+            BlockData::WholeDictionary { anchors, ids, .. } => {
+                broadcast_whole_dictionary_hits(
+                    anchors,
+                    ids,
+                    active_rows,
+                    output_bitmap,
+                    |anchor_slice| ascii_ends_with_ignore_case(anchor_slice, suffix_needle),
+                );
+                return Ok(());
+            }
+            BlockData::Framed {
+                prefix,
+                row_out_offsets,
+                residuals,
+            } => (prefix, row_out_offsets, residuals),
         };
         let suffix_len = suffix_needle.len();
         if prefix.is_none()

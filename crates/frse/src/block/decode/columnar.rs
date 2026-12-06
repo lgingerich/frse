@@ -53,19 +53,7 @@ fn decode_whole_dictionary_range(
                     total += anchors.len_of(const_id as usize) * take;
                 }
                 kind @ (GroupKind::Packed | GroupKind::Sparse { .. }) => {
-                    match kind {
-                        GroupKind::Packed => ids.unpack_group(group_idx, group_len, &mut group_ids),
-                        GroupKind::Sparse { base_id, exc_mask } => {
-                            ids.unpack_sparse_group(
-                                group_idx,
-                                group_len,
-                                base_id,
-                                exc_mask,
-                                &mut group_ids,
-                            );
-                        }
-                        GroupKind::Constant(_) => unreachable!(),
-                    }
+                    ids.unpack_group_ids(group_idx, group_len, kind, &mut group_ids);
                     for &anchor_id in &group_ids[lane..lane + take] {
                         total += anchors.len_of(anchor_id as usize);
                     }
@@ -102,19 +90,7 @@ fn decode_whole_dictionary_range(
                 }
             }
             kind @ (GroupKind::Packed | GroupKind::Sparse { .. }) => {
-                match kind {
-                    GroupKind::Packed => ids.unpack_group(group_idx, group_len, &mut group_ids),
-                    GroupKind::Sparse { base_id, exc_mask } => {
-                        ids.unpack_sparse_group(
-                            group_idx,
-                            group_len,
-                            base_id,
-                            exc_mask,
-                            &mut group_ids,
-                        );
-                    }
-                    GroupKind::Constant(_) => unreachable!(),
-                }
+                ids.unpack_group_ids(group_idx, group_len, kind, &mut group_ids);
                 for &anchor_id in &group_ids[lane..lane + take] {
                     row_offsets.push(write_pos as u32);
                     let anchor_start = anchors.offsets[anchor_id as usize] as usize;
@@ -565,6 +541,7 @@ impl FrseBlock {
         }
         Ok(copy_validity_indices(
             self.validity.as_deref(),
+            self.num_rows as usize,
             indices,
             output,
         ))

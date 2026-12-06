@@ -315,16 +315,19 @@ impl<'a> FrseBlockRef<'a> {
     }
 
     fn compute_total_raw_bytes_borrowed(&self) -> Result<u32, CodecError> {
-        if let Some(row_lens) = self.metadata.borrowed_row_lens() {
-            return row_lens.sum();
-        }
-        let BorrowedMetadata::WholeDictionary {
-            anchor_lens,
-            anchor_count,
-            mini_block_raw,
-        } = &self.metadata
-        else {
-            unreachable!()
+        let (anchor_lens, anchor_count, mini_block_raw) = match &self.metadata {
+            BorrowedMetadata::WholeDictionary {
+                anchor_lens,
+                anchor_count,
+                mini_block_raw,
+            } => (anchor_lens, anchor_count, mini_block_raw),
+            BorrowedMetadata::DirectEmpty { row_lens }
+            | BorrowedMetadata::DirectRaw { row_lens }
+            | BorrowedMetadata::DirectSym { row_lens }
+            | BorrowedMetadata::DirectNibble16 { row_lens, .. }
+            | BorrowedMetadata::DirectRadix64 { row_lens, .. }
+            | BorrowedMetadata::DirectSkeleton { row_lens, .. }
+            | BorrowedMetadata::PrefixFramed { row_lens } => return row_lens.sum(),
         };
         let mut reader = WireReader::new(mini_block_raw);
         let total = MiniBlockIds::sum_wire_lengths(
@@ -494,7 +497,24 @@ impl<'a> FrseBlockRef<'a> {
                 has_exceptions: false,
                 ..
             } => skeleton.matches_row(needle, alphabet),
-            _ => true,
+            // Exception rows may hold any bytes, and the other layouts carry no per-byte
+            // metadata, so these cannot reject.
+            BorrowedMetadata::DirectNibble16 {
+                has_exceptions: true,
+                ..
+            }
+            | BorrowedMetadata::DirectRadix64 {
+                has_exceptions: true,
+                ..
+            }
+            | BorrowedMetadata::DirectSkeleton {
+                has_exceptions: true,
+                ..
+            }
+            | BorrowedMetadata::DirectRaw { .. }
+            | BorrowedMetadata::DirectSym { .. }
+            | BorrowedMetadata::PrefixFramed { .. }
+            | BorrowedMetadata::WholeDictionary { .. } => true,
         }
     }
 
@@ -512,26 +532,42 @@ impl<'a> FrseBlockRef<'a> {
             return self.valid_count() > 0;
         }
         match &self.metadata {
-            BorrowedMetadata::DirectEmpty { .. } => return false,
+            BorrowedMetadata::DirectEmpty { .. } => false,
             BorrowedMetadata::DirectNibble16 {
                 alphabet,
                 has_exceptions: false,
                 ..
-            } if !alphabet.covers(prefix) => return false,
+            } => alphabet.covers(prefix),
             BorrowedMetadata::DirectRadix64 {
                 alphabet,
                 has_exceptions: false,
                 ..
-            } if !alphabet.covers(prefix) => return false,
+            } => alphabet.covers(prefix),
             BorrowedMetadata::DirectSkeleton {
                 alphabet,
                 skeleton,
                 has_exceptions: false,
                 ..
-            } if !skeleton.matches_prefix(prefix, alphabet) => return false,
-            _ => {}
+            } => skeleton.matches_prefix(prefix, alphabet),
+            // Exception rows may hold any bytes, and the other layouts carry no per-byte
+            // metadata, so these cannot reject.
+            BorrowedMetadata::DirectNibble16 {
+                has_exceptions: true,
+                ..
+            }
+            | BorrowedMetadata::DirectRadix64 {
+                has_exceptions: true,
+                ..
+            }
+            | BorrowedMetadata::DirectSkeleton {
+                has_exceptions: true,
+                ..
+            }
+            | BorrowedMetadata::DirectRaw { .. }
+            | BorrowedMetadata::DirectSym { .. }
+            | BorrowedMetadata::PrefixFramed { .. }
+            | BorrowedMetadata::WholeDictionary { .. } => true,
         }
-        true
     }
 
     /// Zero-false-negative block-level substring pruning (`O(1)` zero-copy, never materializes).
@@ -561,7 +597,24 @@ impl<'a> FrseBlockRef<'a> {
                 has_exceptions: false,
                 ..
             } => skeleton.might_contain_substring(needle, alphabet),
-            _ => true,
+            // Exception rows may hold any bytes, and the other layouts carry no per-byte
+            // metadata, so these cannot reject.
+            BorrowedMetadata::DirectNibble16 {
+                has_exceptions: true,
+                ..
+            }
+            | BorrowedMetadata::DirectRadix64 {
+                has_exceptions: true,
+                ..
+            }
+            | BorrowedMetadata::DirectSkeleton {
+                has_exceptions: true,
+                ..
+            }
+            | BorrowedMetadata::DirectRaw { .. }
+            | BorrowedMetadata::DirectSym { .. }
+            | BorrowedMetadata::PrefixFramed { .. }
+            | BorrowedMetadata::WholeDictionary { .. } => true,
         }
     }
 

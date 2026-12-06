@@ -528,6 +528,14 @@ impl MiniBlockIds {
     /// Returns `None` if the bit-packed payload would exceed the `u32::MAX` wire length limit.
     #[must_use]
     pub(crate) fn encode(ids: &[u32], distinct: usize) -> Option<Self> {
+        // Write-side pair of `read_wire`'s `id < max_id` check. One vectorized O(n) pass over
+        // the ids, next to the O(n) dedup that produced them, so it stays on in release.
+        if let Some(id_max) = ids.iter().copied().max() {
+            assert!(
+                (id_max as usize) < distinct,
+                "every row id indexes the deduplicated anchors"
+            );
+        }
         let bit_width = id_bit_width(distinct);
         let width = usize::from(bit_width);
         let id_bytes = width.div_ceil(8).max(1);
@@ -815,6 +823,25 @@ impl MiniBlockIds {
             buf[lane] = exc_buf[exc_idx];
             exc_idx += 1;
             mask &= mask - 1;
+        }
+    }
+
+    /// Materialize all `count` dictionary IDs of group `group_idx` (of kind `kind`, as returned by
+    /// [`Self::group_kind`]) into `buf[..count]`.
+    #[inline(always)]
+    pub(crate) fn unpack_group_ids(
+        &self,
+        group_idx: usize,
+        count: usize,
+        kind: GroupKind,
+        buf: &mut [u32; MINI_BLOCK_ROWS],
+    ) {
+        match kind {
+            GroupKind::Constant(const_id) => buf[..count].fill(const_id),
+            GroupKind::Packed => self.unpack_group(group_idx, count, buf),
+            GroupKind::Sparse { base_id, exc_mask } => {
+                self.unpack_sparse_group(group_idx, count, base_id, exc_mask, buf);
+            }
         }
     }
 
@@ -1542,10 +1569,14 @@ mod tests {
             bad_width("mini-block packed ID out of anchor bounds")
         );
 
+        // The encoder asserts `id < distinct`, so corrupt a valid constant group's ID instead:
+        // `bit_width (1) | group_count (4) | const bitmap (1) | const ID (1) | packed_len (4)`.
         let mut wire = Vec::new();
-        MiniBlockIds::encode(&[5u32; 64], 5)
+        MiniBlockIds::encode(&[4u32; 64], 5)
             .unwrap()
             .write_wire(&mut wire);
+        assert_eq!(wire[6], 4);
+        wire[6] = 5;
         let mut reader = WireReader::new(&wire);
         assert_eq!(
             MiniBlockIds::read_wire(&mut reader, 64, 5).map(|_| ()),

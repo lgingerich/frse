@@ -183,6 +183,21 @@ impl FrseBlock {
     }
 }
 
+/// Assert the framed encoders' shared output invariant: a leading `0` plus one offset per row,
+/// ending at the block's raw byte total (the write-side pair of the reader's checked recompute).
+fn assert_framed_totals(row_out_offsets: &[u32], num_rows: usize, total_raw_bytes: usize) {
+    assert_eq!(
+        row_out_offsets.len(),
+        num_rows + 1,
+        "row_out_offsets holds a leading 0 plus one end offset per row"
+    );
+    assert_eq!(row_out_offsets[0], 0, "the first row starts at byte 0");
+    assert_eq!(
+        row_out_offsets[num_rows] as usize, total_raw_bytes,
+        "row_out_offsets ends at the block's raw byte total"
+    );
+}
+
 fn collect_row_offsets<'a, R: RowSource<'a>>(rows: &R) -> (Vec<u32>, usize) {
     let mut row_out_offsets = Vec::with_capacity(rows.len() + 1);
     row_out_offsets.push(0u32);

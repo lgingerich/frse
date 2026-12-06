@@ -270,6 +270,11 @@ pub(super) fn parse_header_and_verify_checksum(buf: &[u8]) -> Result<ParsedHeade
 
 /// Validate and count nulls in a borrowed canonical validity bitmap slice.
 pub(super) fn validate_borrowed_validity(raw: &[u8], num_rows: usize) -> Result<usize, CodecError> {
+    assert_eq!(
+        raw.len(),
+        num_rows.div_ceil(8),
+        "callers borrow exactly ceil(num_rows / 8) validity bytes"
+    );
     if num_rows == 0 {
         return Err(CodecError::CorruptBlock {
             detail: "EXT_HAS_NULLS flag set on empty block",
@@ -473,6 +478,10 @@ impl FrseBlock {
         } else {
             (None, 0)
         };
+        assert!(
+            null_count <= num_rows,
+            "the validity bitmap holds one bit per row"
+        );
         let validity_ref = validity.as_deref();
 
         // 1. Symbol dictionary or external 128-bit seed verification.
@@ -602,7 +611,12 @@ impl FramedLayout<'_> {
     #[inline(always)]
     fn residual_len(&self, row_idx: usize) -> usize {
         let prefix_len = self.prefix.map_or(0, |frame| frame.prefix_len(row_idx));
-        row_len(self.row_out_offsets, row_idx) - prefix_len
+        let total_len = row_len(self.row_out_offsets, row_idx);
+        assert!(
+            prefix_len <= total_len,
+            "read_prefix_frame rejects a prefix longer than its row"
+        );
+        total_len - prefix_len
     }
 }
 
@@ -932,7 +946,9 @@ fn read_prefix_frame(
             }))
         }
         AnchorMode::Direct => Ok(None),
-        AnchorMode::WholeDictionary => unreachable!(),
+        AnchorMode::WholeDictionary => {
+            unreachable!("from_bytes takes the WholeDictionary path before reading a prefix frame")
+        }
     }
 }
 
@@ -1020,6 +1036,15 @@ fn read_front_coded_anchor_table(
     max_decoded_bytes: usize,
     symbol_table: Option<&SymbolTable>,
 ) -> Result<AnchorTable, CodecError> {
+    assert!(
+        anchor_count >= 2,
+        "read_anchor_table rejects front-coded tables with fewer than 2 anchors"
+    );
+    assert_eq!(
+        offsets.len(),
+        anchor_count + 1,
+        "anchor offsets hold a leading 0 plus one end per anchor"
+    );
     let raw_anchor_bytes = offsets[anchor_count] as usize;
     if raw_anchor_bytes > max_decoded_bytes {
         return Err(CodecError::LimitExceeded {
@@ -1169,7 +1194,7 @@ pub(super) fn read_anchor_table(
                 });
             }
         }
-        AnchorMode::Direct => unreachable!(),
+        AnchorMode::Direct => unreachable!("from_bytes reads no anchor table for Direct blocks"),
     }
 
     let offsets = read_packed_u32_lens(reader, anchor_count)?;
@@ -1465,7 +1490,9 @@ fn read_residual_offsets_and_len(
                 Ok((Some(offsets), expected))
             }
         }
-        ResidualMode::Empty => unreachable!(),
+        ResidualMode::Empty => {
+            unreachable!("read_residuals returns ResidualData::Empty before reading offsets")
+        }
     }
 }
 
@@ -1548,7 +1575,7 @@ fn build_validated_residuals(
                 });
             };
             let Some(offsets) = offsets_opt else {
-                unreachable!()
+                unreachable!("read_residual_offsets_and_len always returns this mode's row offsets")
             };
             dict.validate_rows_stream(raw_payload, &offsets, layout.num_rows, residual_len)?;
             Ok(ResidualData::Symbol {
@@ -1562,7 +1589,7 @@ fn build_validated_residuals(
                 unreachable!("Nibble16 always parses Alphabet16 header")
             };
             let Some(offsets) = offsets_opt else {
-                unreachable!()
+                unreachable!("read_residual_offsets_and_len always returns this mode's row offsets")
             };
             let digits = alphabet.digits();
             validate_radix_rows(
@@ -1616,7 +1643,7 @@ fn build_validated_residuals(
                 unreachable!("Radix64 always parses Alphabet64 header")
             };
             let Some(offsets) = offsets_opt else {
-                unreachable!()
+                unreachable!("read_residual_offsets_and_len always returns this mode's row offsets")
             };
             let digits = alphabet.digits();
             validate_radix_rows(
@@ -1643,6 +1670,8 @@ fn build_validated_residuals(
             offsets: offsets_opt,
             payload: copy_padded_payload(raw_payload),
         }),
-        ResidualMode::Empty => unreachable!(),
+        ResidualMode::Empty => {
+            unreachable!("read_residuals returns ResidualData::Empty before reading offsets")
+        }
     }
 }

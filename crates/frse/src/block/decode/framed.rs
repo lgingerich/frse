@@ -515,7 +515,11 @@ fn decode_framed_direct(
 ) {
     match residuals {
         ResidualData::Empty => {}
-        ResidualData::Raw { payload, .. } => {
+        ResidualData::Raw { offsets, payload } => {
+            assert!(
+                offsets.is_none(),
+                "Direct Raw rows are stored back to back, so row_out_offsets index the payload"
+            );
             out[..total_raw_bytes].copy_from_slice(&payload[..total_raw_bytes]);
         }
         ResidualData::Symbol {
@@ -784,7 +788,9 @@ fn decode_framed_prefix(
                 decode_prefix_raw_entry(
                     prefix,
                     row_out_offsets,
-                    offsets.as_deref().unwrap_or(row_out_offsets),
+                    offsets.as_deref().expect(
+                        "a prefix frame strips row bytes, so Raw residuals carry their own offsets",
+                    ),
                     payload,
                     quarters,
                 );
@@ -1039,6 +1045,14 @@ fn decode_prefix_rows_four_quarter<S: Simd, C: PrefixCursor<S>>(
         row3 += 1;
     }
 
+    // Hand-off: the tail loops restart each quarter from `row_out_offsets`, so the incremental
+    // cursors must agree with it.
+    assert_quarter_handoff(
+        row_out_offsets,
+        [(row0, pos0), (row1, pos1), (row2, pos2), (row3, pos3)],
+        [quarter0.base, quarter1.base, quarter2.base, quarter3.base],
+    );
+
     for (range, base, buf) in [
         (row0..quarter0.range.end, quarter0.base, quarter0.output),
         (row1..quarter1.range.end, quarter1.base, quarter1.output),
@@ -1067,6 +1081,7 @@ fn next_prefix_batch_end(
     max_residual_bytes: usize,
 ) -> usize {
     const MAX_ROWS: usize = 1024;
+    assert!(start < end, "callers only batch while rows remain");
     let limit = end.min(start + MAX_ROWS);
     let mut accumulated = 0usize;
     let mut batch_end = start;
@@ -1097,7 +1112,30 @@ fn next_prefix_batch_end(
             }
         }
     }
+    assert!(batch_end >= start, "a batch never ends before it starts");
+    assert!(
+        batch_end <= limit,
+        "a batch stays inside the safe quarter range"
+    );
     batch_end
+}
+
+/// Assert each quarter's incremental output cursor `pos` matches its row's offset in
+/// `row_out_offsets` (relative to the quarter's `base`) where the 4-way loop hands over to the
+/// tail loop.
+#[inline(always)]
+fn assert_quarter_handoff(
+    row_out_offsets: &[u32],
+    cursors: [(usize, usize); 4],
+    bases: [usize; 4],
+) {
+    for ((row, pos), base) in cursors.into_iter().zip(bases) {
+        assert_eq!(
+            pos,
+            row_out_offsets[row] as usize - base,
+            "a quarter's output cursor tracks row_out_offsets"
+        );
+    }
 }
 
 /// Stitch a batch of rows for one quarter: write hoisted cached prefixes and copy L1-hot decoded
@@ -1322,6 +1360,8 @@ fn decode_prefix_symbol_batched<S: Simd>(
         let batch_end3 =
             next_prefix_batch_end(prefix, row_out_offsets, row3, safe_end3, SCRATCH_LIMIT);
 
+        // Progress: `next_prefix_batch_end` returns `batch_end >= row`, so either some quarter takes
+        // the single-row path below or every quarter advances to a `batch_end > row`.
         if batch_end0 == row0 || batch_end1 == row1 || batch_end2 == row2 || batch_end3 == row3 {
             if batch_end0 == row0 {
                 decode_one_prefix_symbol_row(
@@ -1442,6 +1482,14 @@ fn decode_prefix_symbol_batched<S: Simd>(
         row2 = batch_end2;
         row3 = batch_end3;
     }
+
+    // Hand-off: the tail loops restart each quarter from `row_out_offsets`, so the incremental
+    // cursors must agree with it.
+    assert_quarter_handoff(
+        row_out_offsets,
+        [(row0, pos0), (row1, pos1), (row2, pos2), (row3, pos3)],
+        [quarter0.base, quarter1.base, quarter2.base, quarter3.base],
+    );
 
     for (range, base, buf) in [
         (row0..quarter0.range.end, quarter0.base, quarter0.output),

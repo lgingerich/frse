@@ -140,15 +140,14 @@ impl FrseBlock {
             {
                 batch_end += 1;
             }
-            if let Err(err) = self.decode_range(
+            self.decode_range(
                 batch_start as u32..batch_end as u32,
                 &mut decoded_buf,
                 &mut batch_offsets,
-            ) {
-                panic!(
-                    "internal decode_range invariant violated in compute_zone_map_framed: {err}"
-                );
-            }
+            )
+            .expect(
+                "batch_start < batch_end <= num_rows, so decode_range never reports OutOfBounds",
+            );
             for local_row in 0..(batch_end - batch_start) {
                 if !is_valid_bit(validity, batch_start + local_row) {
                     continue;

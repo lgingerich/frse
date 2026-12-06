@@ -7,8 +7,8 @@ use fearless_simd::{Level, dispatch};
 use super::patch_filter_exceptions;
 use super::whole_dictionary::filter_id_range_whole_dictionary;
 use crate::block::{
-    BlockData, CompareOp, FrseBlock, PackedResidual, PrefixFrame, PrefixIndex, RadixResidual,
-    ResidualData, STRIDE8_ROWS, SkeletonResidual, raw_row_span, row_len, skeleton_row_span,
+    BlockData, FrseBlock, PackedResidual, PrefixFrame, PrefixIndex, RadixResidual, ResidualData,
+    STRIDE8_ROWS, SkeletonResidual, raw_row_span, row_len, skeleton_row_span,
 };
 use crate::codecs::radix::{NibbleSimdRegisters, PackedAlphabet, SkeletonSimdRegisters};
 use crate::codecs::symbol::{
@@ -18,17 +18,33 @@ use crate::errors::RowError;
 use crate::util::bitmap::{ActiveRows, clear_bit, init_bitmap, set_bit};
 use crate::util::bytes::lcp_len;
 
+/// The four ordered comparisons the range engine evaluates (`Eq`/`Ne` take the equality filters).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RangeOp {
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+impl RangeOp {
+    #[inline(always)]
+    const fn matches(self, ord: Ordering) -> bool {
+        match self {
+            Self::Lt => matches!(ord, Ordering::Less),
+            Self::Le => matches!(ord, Ordering::Less | Ordering::Equal),
+            Self::Gt => matches!(ord, Ordering::Greater),
+            Self::Ge => matches!(ord, Ordering::Greater | Ordering::Equal),
+        }
+    }
+}
+
 /// Check whether cached block zone-map bounds `(min_val, max_val)` decisively resolve
 /// `row <op> bound`.
 #[inline]
-fn zone_map_compare_verdict(
-    op: CompareOp,
-    bound: &[u8],
-    min_val: &[u8],
-    max_val: &[u8],
-) -> Verdict {
+fn zone_map_compare_verdict(op: RangeOp, bound: &[u8], min_val: &[u8], max_val: &[u8]) -> Verdict {
     match op {
-        CompareOp::Lt => {
+        RangeOp::Lt => {
             if min_val >= bound {
                 Verdict::Reject
             } else if max_val < bound {
@@ -37,7 +53,7 @@ fn zone_map_compare_verdict(
                 Verdict::Undecided
             }
         }
-        CompareOp::Le => {
+        RangeOp::Le => {
             if min_val > bound {
                 Verdict::Reject
             } else if max_val <= bound {
@@ -46,7 +62,7 @@ fn zone_map_compare_verdict(
                 Verdict::Undecided
             }
         }
-        CompareOp::Gt => {
+        RangeOp::Gt => {
             if max_val <= bound {
                 Verdict::Reject
             } else if min_val > bound {
@@ -55,7 +71,7 @@ fn zone_map_compare_verdict(
                 Verdict::Undecided
             }
         }
-        CompareOp::Ge => {
+        RangeOp::Ge => {
             if max_val < bound {
                 Verdict::Reject
             } else if min_val >= bound {
@@ -64,7 +80,6 @@ fn zone_map_compare_verdict(
                 Verdict::Undecided
             }
         }
-        CompareOp::Eq | CompareOp::Ne => Verdict::Undecided,
     }
 }
 
@@ -81,7 +96,7 @@ impl FrseBlock {
         selection_mask: Option<&[u64]>,
         output_bitmap: &mut Vec<u64>,
     ) -> Result<(), RowError> {
-        self.filter_compare_inner(CompareOp::Lt, bound, selection_mask, output_bitmap)
+        self.filter_compare_inner(RangeOp::Lt, bound, selection_mask, output_bitmap)
     }
 
     /// Vectorized compressed-domain range filter (`row <= bound`) with optional selection-mask
@@ -96,7 +111,7 @@ impl FrseBlock {
         selection_mask: Option<&[u64]>,
         output_bitmap: &mut Vec<u64>,
     ) -> Result<(), RowError> {
-        self.filter_compare_inner(CompareOp::Le, bound, selection_mask, output_bitmap)
+        self.filter_compare_inner(RangeOp::Le, bound, selection_mask, output_bitmap)
     }
 
     /// Vectorized compressed-domain range filter (`row > bound`) with optional selection-mask
@@ -111,7 +126,7 @@ impl FrseBlock {
         selection_mask: Option<&[u64]>,
         output_bitmap: &mut Vec<u64>,
     ) -> Result<(), RowError> {
-        self.filter_compare_inner(CompareOp::Gt, bound, selection_mask, output_bitmap)
+        self.filter_compare_inner(RangeOp::Gt, bound, selection_mask, output_bitmap)
     }
 
     /// Vectorized compressed-domain range filter (`row >= bound`) with optional selection-mask
@@ -126,7 +141,7 @@ impl FrseBlock {
         selection_mask: Option<&[u64]>,
         output_bitmap: &mut Vec<u64>,
     ) -> Result<(), RowError> {
-        self.filter_compare_inner(CompareOp::Ge, bound, selection_mask, output_bitmap)
+        self.filter_compare_inner(RangeOp::Ge, bound, selection_mask, output_bitmap)
     }
 
     /// Vectorized compressed-domain interval filter (`lower <=/< row <=/< upper`) with optional
@@ -209,7 +224,7 @@ impl FrseBlock {
     /// and `filter_ge`.
     fn filter_compare_inner(
         &self,
-        op: CompareOp,
+        op: RangeOp,
         bound: &[u8],
         selection_mask: Option<&[u64]>,
         output_bitmap: &mut Vec<u64>,
@@ -220,12 +235,12 @@ impl FrseBlock {
         }
         if bound.is_empty() {
             match op {
-                CompareOp::Lt => {}
-                CompareOp::Le | CompareOp::Eq => {
+                RangeOp::Lt => {}
+                RangeOp::Le => {
                     self.filter_eq(b"", selection_mask, output_bitmap)?;
                 }
-                CompareOp::Ge => active_rows.fill(output_bitmap),
-                CompareOp::Gt | CompareOp::Ne => {
+                RangeOp::Ge => active_rows.fill(output_bitmap),
+                RangeOp::Gt => {
                     self.filter_ne(b"", selection_mask, output_bitmap)?;
                 }
             }
@@ -241,49 +256,41 @@ impl FrseBlock {
                 Verdict::Undecided => {}
             }
         }
-        if let BlockData::WholeDictionary { anchors, ids, .. } = &self.data {
-            let (lo, hi) = match op {
-                CompareOp::Lt => (
-                    0,
-                    anchors.partition_point(|anchor_slice| anchor_slice < bound),
-                ),
-                CompareOp::Le => (
-                    0,
-                    anchors.partition_point(|anchor_slice| anchor_slice <= bound),
-                ),
-                CompareOp::Gt => (
-                    anchors.partition_point(|anchor_slice| anchor_slice <= bound),
+        let (prefix, row_out_offsets, residuals) = match &self.data {
+            BlockData::WholeDictionary { anchors, ids, .. } => {
+                let (lo, hi) = match op {
+                    RangeOp::Lt => (
+                        0,
+                        anchors.partition_point(|anchor_slice| anchor_slice < bound),
+                    ),
+                    RangeOp::Le => (
+                        0,
+                        anchors.partition_point(|anchor_slice| anchor_slice <= bound),
+                    ),
+                    RangeOp::Gt => (
+                        anchors.partition_point(|anchor_slice| anchor_slice <= bound),
+                        anchors.count(),
+                    ),
+                    RangeOp::Ge => (
+                        anchors.partition_point(|anchor_slice| anchor_slice < bound),
+                        anchors.count(),
+                    ),
+                };
+                filter_id_range_whole_dictionary(
+                    ids,
                     anchors.count(),
-                ),
-                CompareOp::Ge => (
-                    anchors.partition_point(|anchor_slice| anchor_slice < bound),
-                    anchors.count(),
-                ),
-                CompareOp::Eq => match anchors.binary_search(bound) {
-                    Ok(idx) => (idx, idx + 1),
-                    Err(_) => (0, 0),
-                },
-                CompareOp::Ne => {
-                    return self.filter_ne(bound, selection_mask, output_bitmap);
-                }
-            };
-            filter_id_range_whole_dictionary(
-                ids,
-                anchors.count(),
-                lo as u32,
-                hi as u32,
-                active_rows,
-                output_bitmap,
-            );
-            return Ok(());
-        }
-        let BlockData::Framed {
-            prefix,
-            row_out_offsets,
-            residuals,
-        } = &self.data
-        else {
-            unreachable!()
+                    lo as u32,
+                    hi as u32,
+                    active_rows,
+                    output_bitmap,
+                );
+                return Ok(());
+            }
+            BlockData::Framed {
+                prefix,
+                row_out_offsets,
+                residuals,
+            } => (prefix, row_out_offsets, residuals),
         };
         if let Some(prefix_frame) = prefix {
             self.filter_compare_prefix(
@@ -311,7 +318,7 @@ impl FrseBlock {
         &self,
         prefix_frame: &PrefixFrame,
         row_out_offsets: &[u32],
-        op: CompareOp,
+        op: RangeOp,
         bound: &[u8],
         active_rows: ActiveRows<'_>,
         output_bitmap: &mut [u64],
@@ -365,6 +372,10 @@ impl FrseBlock {
             PrefixIndex::Dictionary { row_anchors } => {
                 // 0 = Reject, 1 = Accept, 2 = Undecided, 3 = CheckLenEqBound (for Le/Gt when anchor == bound).
                 let mut anchor_verdicts = [2u8; 256];
+                assert!(
+                    prefix_frame.anchors.count() <= anchor_verdicts.len(),
+                    "a PrefixDictionary row stores its anchor id in one byte"
+                );
                 for (anchor_idx, slot) in anchor_verdicts
                     .iter_mut()
                     .take(prefix_frame.anchors.count())
@@ -379,10 +390,9 @@ impl FrseBlock {
                             u8::from(op.matches(Ordering::Greater))
                         }
                         Ordering::Equal if anchor_slice.len() == bound.len() => match op {
-                            CompareOp::Lt => 0,
-                            CompareOp::Ge => 1,
-                            CompareOp::Le | CompareOp::Gt => 3,
-                            CompareOp::Eq | CompareOp::Ne => 2,
+                            RangeOp::Lt => 0,
+                            RangeOp::Ge => 1,
+                            RangeOp::Le | RangeOp::Gt => 3,
                         },
                         Ordering::Equal => 2,
                     };
@@ -416,7 +426,7 @@ impl FrseBlock {
         &self,
         row_out_offsets: &[u32],
         residuals: &ResidualData,
-        op: CompareOp,
+        op: RangeOp,
         bound: &[u8],
         active_rows: ActiveRows<'_>,
         output_bitmap: &mut [u64],
@@ -444,11 +454,10 @@ impl FrseBlock {
                 payload,
             } => {
                 let verdicts = match op {
-                    CompareOp::Lt => dict.build_lt_verdicts(bound),
-                    CompareOp::Le => dict.build_le_verdicts(bound),
-                    CompareOp::Gt => dict.build_gt_verdicts(bound),
-                    CompareOp::Ge => dict.build_ge_verdicts(bound),
-                    CompareOp::Eq | CompareOp::Ne => unreachable!(),
+                    RangeOp::Lt => dict.build_lt_verdicts(bound),
+                    RangeOp::Le => dict.build_le_verdicts(bound),
+                    RangeOp::Gt => dict.build_gt_verdicts(bound),
+                    RangeOp::Ge => dict.build_ge_verdicts(bound),
                 };
                 scan_symbol_verdicts(
                     SymbolStream::new(dict, offsets, payload),
@@ -505,7 +514,7 @@ impl FrseBlock {
         &self,
         row_out_offsets: &[u32],
         residual: &PackedResidual<A>,
-        op: CompareOp,
+        op: RangeOp,
         bound: &[u8],
         active_rows: ActiveRows<'_>,
         output_bitmap: &mut [u64],
@@ -521,6 +530,10 @@ impl FrseBlock {
         let offsets = offsets.as_slice();
         let exceptions = exceptions.as_deref();
         let first_byte = |first_packed_byte| alphabet.first_decoded_byte(first_packed_byte);
+        assert!(
+            !bound.is_empty(),
+            "filter_compare_inner answers an empty bound before scanning rows"
+        );
         let first_bound_byte = bound[0];
         let less_matches = op.matches(Ordering::Less);
         let greater_matches = op.matches(Ordering::Greater);
@@ -557,7 +570,7 @@ impl FrseBlock {
 fn filter_compare_direct_skeleton(
     residual: &SkeletonResidual,
     row_out_offsets: &[u32],
-    op: CompareOp,
+    op: RangeOp,
     bound: &[u8],
     active_rows: ActiveRows<'_>,
     output_bitmap: &mut [u64],
@@ -576,6 +589,10 @@ fn filter_compare_direct_skeleton(
     let exceptions = exceptions.as_deref();
     let less_matches = op.matches(Ordering::Less);
     let greater_matches = op.matches(Ordering::Greater);
+    assert!(
+        !bound.is_empty(),
+        "filter_compare_inner answers an empty bound before scanning rows"
+    );
     let first_bound_byte = bound[0];
     let first_is_const = (skeleton.const_mask & 1) != 0;
     let const_first_byte = skeleton.template_bytes[0];
@@ -597,6 +614,10 @@ fn filter_compare_direct_skeleton(
         return;
     }
     let mut row_buf = [0u8; 64];
+    assert!(
+        usize::from(skeleton.total_len) <= row_buf.len(),
+        "skeleton rows are at most 64 bytes, so one stack buffer holds a decoded row"
+    );
     let total_len = usize::from(skeleton.total_len);
     let packed_var_len = usize::from(skeleton.var_len).div_ceil(2);
     dispatch!(Level::new(), simd => {

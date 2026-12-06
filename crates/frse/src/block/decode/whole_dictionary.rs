@@ -87,6 +87,7 @@ fn copy_anchor_exact(
 }
 
 // Flat 4-quarter unrolled SIMD decode kernel specialized by `anchors.max_len` (16/32/64/exact).
+// Returns the number of bytes written, which the caller checks against the block's total.
 #[allow(clippy::too_many_lines)]
 #[inline(always)]
 pub(super) fn decode_whole_dictionary_simd<S: Simd>(
@@ -97,7 +98,7 @@ pub(super) fn decode_whole_dictionary_simd<S: Simd>(
     num_rows: usize,
     out: &mut [u8],
     row_offsets: &mut [u32],
-) {
+) -> usize {
     let group_count = ids.group_count();
     let mut group_id_bufs = [[0u32; MINI_BLOCK_ROWS]; 4];
 
@@ -374,7 +375,15 @@ pub(super) fn decode_whole_dictionary_simd<S: Simd>(
                 decode_whole_group(simd, anchors, ids, quarter, group_idx, count, id_buf);
             }
         }
-        return;
+        // Each quarter must end exactly where the next one's split starts.
+        for pair in quarters.windows(2) {
+            assert_eq!(
+                pair[0].base + pair[0].write_pos,
+                pair[1].base,
+                "a quarter's groups decode to group_out_offsets at its split"
+            );
+        }
+        return quarters[3].base + quarters[3].write_pos;
     }
 
     let mut quarter = WholeDictionaryQuarter {
@@ -397,6 +406,7 @@ pub(super) fn decode_whole_dictionary_simd<S: Simd>(
             &mut group_id_bufs[0],
         );
     }
+    quarter.write_pos
 }
 
 #[inline(always)]
@@ -461,13 +471,7 @@ fn decode_whole_group<S: Simd>(
             }
         }
         kind @ (GroupKind::Packed | GroupKind::Sparse { .. }) => {
-            match kind {
-                GroupKind::Packed => ids.unpack_group(group_idx, count, group_ids),
-                GroupKind::Sparse { base_id, exc_mask } => {
-                    ids.unpack_sparse_group(group_idx, count, base_id, exc_mask, group_ids);
-                }
-                GroupKind::Constant(_) => unreachable!(),
-            }
+            ids.unpack_group_ids(group_idx, count, kind, group_ids);
             if anchors.max_len <= 16 && quarter.output.len() >= 16 {
                 let safe_limit = quarter.output.len() - 16;
                 for (slot, &anchor_id) in offsets_dst.iter_mut().zip(group_ids.iter()).take(count) {

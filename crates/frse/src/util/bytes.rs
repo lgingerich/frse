@@ -199,7 +199,15 @@ fn two_way_max_suffix<N: ByteNormalizer>(needle: &[u8], reverse: bool) -> (usize
     let mut candidate = 0usize;
     let mut offset = 1usize;
     let mut period = 1usize;
+    // `max_suffix + candidate + offset` (with `max_suffix` read as -1 initially) grows by at
+    // least 1 per iteration and stays below `2 * needle_len`, which bounds the loop.
+    let mut iterations = 0usize;
     while candidate + offset < needle_len {
+        iterations += 1;
+        assert!(
+            iterations <= 2 * needle_len,
+            "the maximal-suffix scan runs at most 2 * needle_len steps"
+        );
         let candidate_byte = N::normalize(needle[candidate + offset]);
         let suffix_byte = N::normalize(needle[max_suffix.wrapping_add(offset)]);
         let is_smaller = if reverse {
@@ -232,6 +240,14 @@ fn two_way_max_suffix<N: ByteNormalizer>(needle: &[u8], reverse: bool) -> (usize
 /// zero heap allocation for both exact and ASCII case-insensitive matching.
 fn find_substring_two_way<N: ByteNormalizer>(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     let needle_len = needle.len();
+    assert!(
+        needle_len >= 2,
+        "callers answer empty and 1-byte needles directly"
+    );
+    assert!(
+        needle_len <= haystack.len(),
+        "callers reject needles longer than the haystack"
+    );
     let max_pos = haystack.len() - needle_len;
     let (split_forward, period_forward) = two_way_max_suffix::<N>(needle, false);
     let (split_reverse, period_reverse) = two_way_max_suffix::<N>(needle, true);

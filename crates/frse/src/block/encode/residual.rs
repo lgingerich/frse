@@ -8,6 +8,7 @@ use std::sync::{Arc, OnceLock};
 
 use super::EncodeSettings;
 use super::OwnedRowSource;
+use super::assert_framed_totals;
 use super::select::TrainedSymbol;
 use crate::block::{
     BlockData, FrseBlock, PackedResidual, RadixResidual, ResidualData, SkeletonResidual,
@@ -169,7 +170,12 @@ impl FrseBlock {
         external_seed_fingerprint: Option<u128>,
     ) -> Self {
         let num_rows = rows.len();
+        assert_framed_totals(&row_out_offsets, num_rows, total_raw_bytes);
         let (validity, null_count) = rows.into_validity();
+        assert!(
+            null_count <= num_rows,
+            "a block cannot hold more NULLs than rows"
+        );
         let symbol_table = match &residuals {
             ResidualData::Symbol { dict, .. } => Some(Arc::clone(dict)),
             _ => None,

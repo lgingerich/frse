@@ -587,6 +587,10 @@ fn discover_skeleton<'a, R: RowSource<'a>>(
     rows: &R,
     len: usize,
 ) -> Option<(Alphabet16, SkeletonTemplate)> {
+    assert!(
+        len <= 64,
+        "skeleton lengths come from the 0..=64 length histogram"
+    );
     let matching_len: Vec<&[u8]> = sample
         .iter()
         .copied()

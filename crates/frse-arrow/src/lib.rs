@@ -372,6 +372,15 @@ impl FrseBlockArrowExt for FrseBlock {
             }
             .into());
         }
+        // The length check above bounds every offset only if the offsets end at the data length.
+        assert_eq!(
+            export
+                .dictionary_offsets()
+                .last()
+                .map(|&offset| offset as usize),
+            Some(export.dictionary_data().len()),
+            "WholeDictionary offsets end at the dictionary data length"
+        );
         let dictionary_offsets: Vec<i32> = export
             .dictionary_offsets()
             .iter()
@@ -661,6 +670,11 @@ fn build_block_views(block: &FrseBlock) -> Result<(Vec<u128>, Vec<Buffer>), Code
 
 fn extract_arrow_validity(nulls: Option<&NullBuffer>, len: usize) -> Option<Vec<u8>> {
     let null_buf = nulls?;
+    assert_eq!(
+        null_buf.len(),
+        len,
+        "an Arrow array's null buffer has one bit per element"
+    );
     if null_buf.null_count() == 0 {
         return None;
     }
@@ -686,6 +700,13 @@ fn build_arrow_nulls(validity: Option<&[u8]>, len: usize) -> Option<NullBuffer> 
 }
 
 fn u32_offsets_to_i32(offsets: Vec<u32>, data_len: usize) -> Result<OffsetBuffer<i32>, CodecError> {
+    // The `data_len <= i32::MAX` check below bounds every offset only if the offsets end at
+    // `data_len`, which the decoder guarantees.
+    assert_eq!(
+        offsets.last().map(|&offset| offset as usize),
+        Some(data_len),
+        "decoded offsets end at the decoded byte length"
+    );
     if data_len > i32::MAX as usize {
         return Err(CodecError::OffsetOverflow {
             detail: "decoded byte length exceeds Arrow Utf8 i32::MAX",

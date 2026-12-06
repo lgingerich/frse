@@ -150,7 +150,7 @@ impl FrseBlock {
                 group_out_offsets,
             } => {
                 offsets_slice[num_rows] = self.total_raw_bytes;
-                dispatch!(Level::new(), simd => {
+                let written = dispatch!(Level::new(), simd => {
                     whole_dictionary::decode_whole_dictionary_simd(
                         simd,
                         anchors,
@@ -159,8 +159,12 @@ impl FrseBlock {
                         num_rows,
                         out_slice,
                         &mut offsets_slice[..num_rows],
-                    );
+                    )
                 });
+                assert_eq!(
+                    written, self.total_raw_bytes as usize,
+                    "WholeDictionary rows decode to the block's raw byte total"
+                );
             }
             BlockData::Framed {
                 prefix,

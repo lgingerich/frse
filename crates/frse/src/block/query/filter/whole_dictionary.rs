@@ -31,7 +31,8 @@ fn filter_id_eq_whole_dictionary(
     let num_rows = active_rows.num_rows();
     let masked = active_rows.is_masked();
     if ids.bit_width() == 8 {
-        let target_u8 = target_id as u8;
+        let target_u8 = u8::try_from(target_id)
+            .expect("bit_width() == 8 means at most 256 anchors, so every id fits in u8");
         dispatch!(Level::new(), simd => {
             let target_vec = u8x16::splat(simd, target_u8);
             for (group_idx, out_word) in output_bitmap.iter_mut().enumerate().take(ids.group_count()) {
@@ -163,8 +164,10 @@ fn match_sparse_id_range_u8(
         0u64
     };
     if (active_bits & exc_mask) != 0 {
-        let lo_u8 = lo as u8;
-        let hi_incl_u8 = (hi - 1) as u8;
+        let lo_u8 = u8::try_from(lo)
+            .expect("bit_width() == 8 means at most 256 anchors, so every id fits in u8");
+        let hi_incl_u8 = u8::try_from(hi - 1)
+            .expect("bit_width() == 8 means at most 256 anchors, so every id fits in u8");
         let exc_count = exc_mask.count_ones() as usize;
         let exc_bytes = ids.packed_u8_group(group_idx, exc_count);
         let mut mask = exc_mask;
@@ -237,8 +240,10 @@ pub(super) fn filter_id_range_whole_dictionary(
     }
     let masked = active_rows.is_masked();
     if ids.bit_width() == 8 {
-        let lo_u8 = lo as u8;
-        let hi_incl_u8 = (hi - 1) as u8;
+        let lo_u8 = u8::try_from(lo)
+            .expect("bit_width() == 8 means at most 256 anchors, so every id fits in u8");
+        let hi_incl_u8 = u8::try_from(hi - 1)
+            .expect("bit_width() == 8 means at most 256 anchors, so every id fits in u8");
         for (group_idx, out_word) in output_bitmap.iter_mut().enumerate().take(ids.group_count()) {
             let count = (num_rows - group_idx * MINI_BLOCK_ROWS).min(MINI_BLOCK_ROWS);
             let active_bits = if masked {

@@ -41,31 +41,30 @@ impl FrseBlock {
             active_rows.fill(output_bitmap);
             return Ok(());
         }
-        if let BlockData::WholeDictionary { anchors, ids, .. } = &self.data {
-            let lo = anchors.partition_point(|anchor_slice| anchor_slice < prefix_needle);
-            let hi = match next_prefix_upper_bound(prefix_needle) {
-                Some(upper) => {
-                    anchors.partition_point(|anchor_slice| anchor_slice < upper.as_slice())
-                }
-                None => anchors.count(),
-            };
-            filter_id_range_whole_dictionary(
-                ids,
-                anchors.count(),
-                lo as u32,
-                hi as u32,
-                active_rows,
-                output_bitmap,
-            );
-            return Ok(());
-        }
-        let BlockData::Framed {
-            prefix,
-            row_out_offsets,
-            residuals,
-        } = &self.data
-        else {
-            unreachable!()
+        let (prefix, row_out_offsets, residuals) = match &self.data {
+            BlockData::WholeDictionary { anchors, ids, .. } => {
+                let lo = anchors.partition_point(|anchor_slice| anchor_slice < prefix_needle);
+                let hi = match next_prefix_upper_bound(prefix_needle) {
+                    Some(upper) => {
+                        anchors.partition_point(|anchor_slice| anchor_slice < upper.as_slice())
+                    }
+                    None => anchors.count(),
+                };
+                filter_id_range_whole_dictionary(
+                    ids,
+                    anchors.count(),
+                    lo as u32,
+                    hi as u32,
+                    active_rows,
+                    output_bitmap,
+                );
+                return Ok(());
+            }
+            BlockData::Framed {
+                prefix,
+                row_out_offsets,
+                residuals,
+            } => (prefix, row_out_offsets, residuals),
         };
         if let Some(prefix_frame) = prefix {
             self.filter_starts_with_prefix(
@@ -122,6 +121,10 @@ impl FrseBlock {
             }
             PrefixIndex::Dictionary { row_anchors } => {
                 let mut anchor_verdicts = [Verdict::Reject; 256];
+                assert!(
+                    prefix_frame.anchors.count() <= anchor_verdicts.len(),
+                    "a PrefixDictionary row stores its anchor id in one byte"
+                );
                 for (anchor_idx, slot) in anchor_verdicts
                     .iter_mut()
                     .take(prefix_frame.anchors.count())
@@ -331,23 +334,22 @@ impl FrseBlock {
             active_rows.fill(output_bitmap);
             return Ok(());
         }
-        if let BlockData::WholeDictionary { anchors, ids, .. } = &self.data {
-            broadcast_whole_dictionary_hits(
-                anchors,
-                ids,
-                active_rows,
-                output_bitmap,
-                |anchor_slice| anchor_slice.ends_with(suffix_needle),
-            );
-            return Ok(());
-        }
-        let BlockData::Framed {
-            prefix,
-            row_out_offsets,
-            residuals,
-        } = &self.data
-        else {
-            unreachable!()
+        let (prefix, row_out_offsets, residuals) = match &self.data {
+            BlockData::WholeDictionary { anchors, ids, .. } => {
+                broadcast_whole_dictionary_hits(
+                    anchors,
+                    ids,
+                    active_rows,
+                    output_bitmap,
+                    |anchor_slice| anchor_slice.ends_with(suffix_needle),
+                );
+                return Ok(());
+            }
+            BlockData::Framed {
+                prefix,
+                row_out_offsets,
+                residuals,
+            } => (prefix, row_out_offsets, residuals),
         };
         if prefix.is_none()
             && filter_ends_with_direct(
@@ -407,6 +409,10 @@ fn filter_starts_with_direct_skeleton(
         let first_is_var = (skeleton.const_mask & 1) == 0;
         let packed_var_len = usize::from(skeleton.var_len).div_ceil(2);
         let mut row_buf = [0u8; 64];
+        assert!(
+            usize::from(skeleton.total_len) <= row_buf.len(),
+            "skeleton rows are at most 64 bytes, so one stack buffer holds a decoded row"
+        );
         dispatch!(Level::new(), simd => {
             let nibble_regs = NibbleSimdRegisters::load(simd, alphabet);
             let skeleton_regs = SkeletonSimdRegisters::load(simd, skeleton);
@@ -496,6 +502,10 @@ fn filter_ends_with_direct_skeleton(
         let packed_var_len = usize::from(skeleton.var_len).div_ceil(2);
         let offsets_ref = offsets.as_deref();
         let mut row_buf = [0u8; 64];
+        assert!(
+            usize::from(skeleton.total_len) <= row_buf.len(),
+            "skeleton rows are at most 64 bytes, so one stack buffer holds a decoded row"
+        );
         dispatch!(Level::new(), simd => {
             let nibble_regs = NibbleSimdRegisters::load(simd, alphabet);
             let skeleton_regs = SkeletonSimdRegisters::load(simd, skeleton);

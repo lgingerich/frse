@@ -91,7 +91,19 @@ impl RadixResidual {
                 exceptions: None,
                 ..
             }) => skeleton.matches_row(needle, alphabet),
-            _ => true,
+            // Exception rows may hold any bytes, so the alphabet cannot reject.
+            Self::Nibble16(PackedResidual {
+                exceptions: Some(_),
+                ..
+            })
+            | Self::Radix64(PackedResidual {
+                exceptions: Some(_),
+                ..
+            })
+            | Self::SkeletonNibble16(SkeletonResidual {
+                exceptions: Some(_),
+                ..
+            }) => true,
         }
     }
 
@@ -115,7 +127,19 @@ impl RadixResidual {
                 exceptions: None,
                 ..
             }) => skeleton.matches_prefix(prefix, alphabet),
-            _ => true,
+            // Exception rows may hold any bytes, so the alphabet cannot reject.
+            Self::Nibble16(PackedResidual {
+                exceptions: Some(_),
+                ..
+            })
+            | Self::Radix64(PackedResidual {
+                exceptions: Some(_),
+                ..
+            })
+            | Self::SkeletonNibble16(SkeletonResidual {
+                exceptions: Some(_),
+                ..
+            }) => true,
         }
     }
 
@@ -139,7 +163,19 @@ impl RadixResidual {
                 exceptions: None,
                 ..
             }) => skeleton.might_contain_substring(needle, alphabet),
-            _ => true,
+            // Exception rows may hold any bytes, so the alphabet cannot reject.
+            Self::Nibble16(PackedResidual {
+                exceptions: Some(_),
+                ..
+            })
+            | Self::Radix64(PackedResidual {
+                exceptions: Some(_),
+                ..
+            })
+            | Self::SkeletonNibble16(SkeletonResidual {
+                exceptions: Some(_),
+                ..
+            }) => true,
         }
     }
 
@@ -164,8 +200,9 @@ impl RadixResidual {
         }
     }
 
-    /// Decode `row_idx`'s residual (`residual_len` output bytes) into `dst` (which must have at
-    /// least `residual_len + 32` writable bytes for SIMD stores) using preloaded `regs`.
+    /// Decode `row_idx`'s residual (`residual_len` output bytes) into `dst` using preloaded
+    /// `regs`. `dst` must hold at least `residual_len` bytes; `residual_len + 32` keeps the row on
+    /// the SIMD store path.
     ///
     /// When `copy_exception` is `true`, PFOR exception rows (`packed_start == packed_end`) are
     /// copied inline from `exceptions`; when `false`, the caller patches exceptions in a batch
@@ -180,6 +217,10 @@ impl RadixResidual {
         dst: &mut [u8],
         copy_exception: bool,
     ) {
+        assert!(
+            dst.len() >= residual_len,
+            "the caller sized dst for this row's residual"
+        );
         match (self, regs) {
             (
                 Self::Nibble16(PackedResidual {
@@ -442,6 +483,10 @@ impl<A: PackedAlphabet> PackedResidual<A> {
                 .is_some_and(|raw| raw == remaining)
         } else {
             let compressed = &self.payload[payload_start..payload_end];
+            assert!(
+                A::packed_len(remaining.len()) <= compressed.len(),
+                "callers check the row's residual length before comparing its packed bytes"
+            );
             remaining
                 .iter()
                 .enumerate()
@@ -462,6 +507,10 @@ impl<A: PackedAlphabet> PackedResidual<A> {
                 .is_some_and(|raw| raw.starts_with(remaining))
         } else {
             let compressed = &self.payload[payload_start..payload_end];
+            assert!(
+                A::packed_len(remaining.len()) <= compressed.len(),
+                "callers check the row's residual length before comparing its packed bytes"
+            );
             remaining
                 .iter()
                 .enumerate()
@@ -494,6 +543,10 @@ impl<A: PackedAlphabet> PackedResidual<A> {
                 })
         } else {
             let compressed = &self.payload[payload_start..payload_end];
+            assert!(
+                A::packed_len(start_offset + target.len()) <= compressed.len(),
+                "callers check that the suffix ends inside the row's residual"
+            );
             target.iter().enumerate().all(|(byte_idx, &byte)| {
                 self.alphabet
                     .byte_at_index(compressed, start_offset + byte_idx)
@@ -521,6 +574,11 @@ impl<A: PackedAlphabet> PackedResidual<A> {
                 .map(|raw| raw.cmp(remaining_bound));
         }
         let compressed = &self.payload[payload_start..payload_end];
+        assert_eq!(
+            A::packed_len(residual_len),
+            compressed.len(),
+            "a clean radix row packs exactly its residual length"
+        );
         let compare_len = residual_len.min(remaining_bound.len());
         for (byte_idx, &bound_byte) in remaining_bound[..compare_len].iter().enumerate() {
             let byte_order = self

@@ -21,6 +21,7 @@ pub(crate) use encode::{
 pub(crate) use query::{NibbleNeedleSimd, nibble16_compressed_contains_simd};
 
 use crate::errors::CodecError;
+use crate::util::bytes::mask_popcount;
 use crate::util::wire::{
     CountingSink, WireReader, WireSink, read_packed_u32_lens, read_packed_u32_slice,
     write_packed_u32_lens, write_packed_u32_slice,
@@ -51,11 +52,15 @@ impl<const N: usize> Alphabet<N> {
 
     #[must_use]
     pub(crate) fn from_mask(mask: [u64; 4]) -> Self {
+        assert!(
+            mask_popcount(mask) as usize <= N,
+            "radix discovery caps the alphabet mask at N bytes"
+        );
         let mut table = [0u8; N];
         let mut inverse = [255u8; 256];
         let mut digit = 0usize;
         for byte in 0u16..256 {
-            if ((mask[usize::from(byte >> 6)] >> (byte & 63)) & 1) != 0 && digit < N {
+            if ((mask[usize::from(byte >> 6)] >> (byte & 63)) & 1) != 0 {
                 table[digit] = byte as u8;
                 inverse[usize::from(byte)] = digit as u8;
                 digit += 1;
@@ -187,6 +192,9 @@ pub(crate) trait PackedAlphabet {
 
     /// Decode the first logical byte directly from the first packed byte (`char_idx == 0`).
     fn first_decoded_byte(&self, first_packed_byte: u8) -> u8;
+
+    /// Packed bytes holding the first `char_count` characters of a row.
+    fn packed_len(char_count: usize) -> usize;
 }
 
 impl PackedAlphabet for Alphabet16 {
@@ -199,6 +207,11 @@ impl PackedAlphabet for Alphabet16 {
     fn first_decoded_byte(&self, first_packed_byte: u8) -> u8 {
         self.table[usize::from(first_packed_byte & 0x0F)]
     }
+
+    #[inline(always)]
+    fn packed_len(char_count: usize) -> usize {
+        char_count.div_ceil(2)
+    }
 }
 
 impl PackedAlphabet for Alphabet64 {
@@ -210,6 +223,11 @@ impl PackedAlphabet for Alphabet64 {
     #[inline(always)]
     fn first_decoded_byte(&self, first_packed_byte: u8) -> u8 {
         self.table[usize::from(first_packed_byte & 0x3F)]
+    }
+
+    #[inline(always)]
+    fn packed_len(char_count: usize) -> usize {
+        (char_count * 6).div_ceil(8)
     }
 }
 
@@ -334,6 +352,22 @@ impl SkeletonTemplate {
     /// Build precomputed SIMD scatter tables from `(total_len, template_bytes, const_mask)`.
     #[must_use]
     pub(crate) fn from_parts(total_len: u8, template_bytes: [u8; 64], const_mask: u64) -> Self {
+        assert!(total_len >= 1, "a skeleton row is at least one byte");
+        assert!(
+            total_len <= 64,
+            "const_mask has one bit per byte of a <= 64-byte row"
+        );
+        if total_len < 64 {
+            assert_eq!(
+                const_mask >> total_len,
+                0,
+                "const_mask sets no bits past total_len"
+            );
+        }
+        assert!(
+            const_mask.count_ones() < u32::from(total_len),
+            "a skeleton has at least one variable position"
+        );
         let mut var_positions = [0u8; 64];
         let mut var_len = 0usize;
         let mut output_source_indices = [[64u8; 16]; 4];
@@ -392,6 +426,11 @@ impl SkeletonTemplate {
                 detail: "skeleton const_mask sets bits past total_len",
             });
         }
+        if const_mask.count_ones() == u32::from(total_len) {
+            return Err(CodecError::CorruptBlock {
+                detail: "skeleton template has zero variable positions",
+            });
+        }
         let mut template_bytes = [0u8; 64];
         let mut remaining_mask = const_mask;
         while remaining_mask != 0 {
@@ -399,13 +438,7 @@ impl SkeletonTemplate {
             template_bytes[pos] = reader.read_u8()?;
             remaining_mask &= remaining_mask - 1;
         }
-        let skeleton = Self::from_parts(total_len, template_bytes, const_mask);
-        if skeleton.var_len == 0 {
-            return Err(CodecError::CorruptBlock {
-                detail: "skeleton template has zero variable positions",
-            });
-        }
-        Ok(skeleton)
+        Ok(Self::from_parts(total_len, template_bytes, const_mask))
     }
 
     /// True iff `byte` appears as one of this skeleton's constant delimiter bytes.

@@ -46,23 +46,22 @@ impl FrseBlock {
             active_rows.fill(output_bitmap);
             return Ok(());
         }
-        if let BlockData::WholeDictionary { anchors, ids, .. } = &self.data {
-            broadcast_whole_dictionary_hits(
-                anchors,
-                ids,
-                active_rows,
-                output_bitmap,
-                |anchor_slice| slice_contains(anchor_slice, needle),
-            );
-            return Ok(());
-        }
-        let BlockData::Framed {
-            prefix,
-            row_out_offsets,
-            residuals,
-        } = &self.data
-        else {
-            unreachable!()
+        let (prefix, row_out_offsets, residuals) = match &self.data {
+            BlockData::WholeDictionary { anchors, ids, .. } => {
+                broadcast_whole_dictionary_hits(
+                    anchors,
+                    ids,
+                    active_rows,
+                    output_bitmap,
+                    |anchor_slice| slice_contains(anchor_slice, needle),
+                );
+                return Ok(());
+            }
+            BlockData::Framed {
+                prefix,
+                row_out_offsets,
+                residuals,
+            } => (prefix, row_out_offsets, residuals),
         };
         if let Some(prefix_frame) = prefix {
             self.filter_contains_prefix(
@@ -304,6 +303,10 @@ fn filter_contains_direct_skeleton(
         let has_delim = needle.iter().any(|&byte| skeleton.has_const_byte(byte));
         let nibble_covered = alphabet.covers(needle);
         let mut row_buf = [0u8; 64];
+        assert!(
+            usize::from(skeleton.total_len) <= row_buf.len(),
+            "skeleton rows are at most 64 bytes, so one stack buffer holds a decoded row"
+        );
         let var_len = usize::from(skeleton.var_len);
         let packed_var_len = var_len.div_ceil(2);
         dispatch!(Level::new(), simd => {

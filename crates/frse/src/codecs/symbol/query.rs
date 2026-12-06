@@ -79,7 +79,7 @@ impl NfaFilter {
             return self.pattern_len == 0;
         }
         let Some(table) = self.table.first_chunk::<256>() else {
-            return true;
+            unreachable!("a non-empty U8 NFA table has exactly 256 entries");
         };
         let mut state = 0u32;
         let mut hit = 0u32;
@@ -131,7 +131,7 @@ impl NfaFilter {
             return self.pattern_len == 0;
         }
         let Some(table) = self.table.first_chunk::<256>() else {
-            return true;
+            unreachable!("a non-empty U8 NFA table has exactly 256 entries");
         };
         let mut hit = 0u32;
         let (chunks, remainder) = compressed.as_chunks::<4>();
@@ -188,7 +188,8 @@ impl NfaFilter {
             512 => self.scan_u12_tier::<512>(payload, token_start, token_end, state),
             1024 => self.scan_u12_tier::<1024>(payload, token_start, token_end, state),
             2048 => self.scan_u12_tier::<2048>(payload, token_start, token_end, state),
-            _ => self.scan_u12_tier::<MAX_SYMS>(payload, token_start, token_end, state),
+            MAX_SYMS => self.scan_u12_tier::<MAX_SYMS>(payload, token_start, token_end, state),
+            other => unreachable!("U12 NFA table size {other} is not a power-of-two tier"),
         }
     }
 
@@ -201,7 +202,7 @@ impl NfaFilter {
         mut state: u32,
     ) -> bool {
         let Some(table) = self.table.first_chunk::<N>() else {
-            return true;
+            unreachable!("the U12 NFA table size matches its dispatched power-of-two tier");
         };
         let mask64 = (N - 1) as u64;
         let mask32 = (N - 1) as u32;
@@ -693,6 +694,10 @@ pub(crate) fn scan_symbol_verdicts(
             }
             let token_start = offsets[row_id] as usize;
             let token_end = offsets[row_id + 1] as usize;
+            assert!(
+                token_start < token_end,
+                "precheck decides empty rows, so a scanned row has a token to probe"
+            );
             let probe = if use_last_token {
                 token_end - 1
             } else {
@@ -731,6 +736,10 @@ pub(crate) fn scan_symbol_verdicts(
             }
             let token_start = offsets[row_id] as usize;
             let token_end = offsets[row_id + 1] as usize;
+            assert!(
+                token_start < token_end,
+                "precheck decides empty rows, so a scanned row has a token to probe"
+            );
             let probe = if use_last_token {
                 token_end - 1
             } else {

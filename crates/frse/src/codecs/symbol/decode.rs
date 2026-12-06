@@ -5,7 +5,7 @@ use std::ops::Range;
 
 use fearless_simd::{Simd, prelude::*, u8x16};
 
-use super::{MAX_SYMS, SymbolTable, SymbolWidth};
+use super::{MAX_PHRASE_LEN, MAX_SYMS, SymbolTable, SymbolWidth};
 use crate::config::RESIDUAL_PADDING_BYTES;
 use crate::errors::CodecError;
 
@@ -128,7 +128,8 @@ macro_rules! dispatch_u12_tier {
             512 => $self.$method::<512>($($arg),*),
             1024 => $self.$method::<1024>($($arg),*),
             2048 => $self.$method::<2048>($($arg),*),
-            _ => $self.$method::<MAX_SYMS>($($arg),*),
+            MAX_SYMS => $self.$method::<MAX_SYMS>($($arg),*),
+            other => unreachable!("U12 table capacity {other} is not a power-of-two tier"),
         }
     };
 }
@@ -259,7 +260,7 @@ impl SymbolTable {
         if token_start >= token_end || self.symbol_count == 0 {
             return 0;
         }
-        match self.width {
+        let decoded_len = match self.width {
             SymbolWidth::U8 => {
                 let (table, lens) = self.tables_u8();
                 let mut pos = 0usize;
@@ -280,7 +281,12 @@ impl SymbolTable {
                     dst
                 )
             }
-        }
+        };
+        assert!(
+            decoded_len + usize::from(MAX_PHRASE_LEN) <= dst.len(),
+            "callers size dst for the row plus one 16-byte phrase store"
+        );
+        decoded_len
     }
 
     /// Exact-capacity single-row random-access decode of token range `[token_start..token_end)`
@@ -512,13 +518,14 @@ impl SymbolTable {
                 token_end,
                 dst,
             ),
-            _ => self.decode_u12_tokens_simd_tier::<S, MAX_SYMS>(
+            MAX_SYMS => self.decode_u12_tokens_simd_tier::<S, MAX_SYMS>(
                 simd,
                 payload,
                 token_start,
                 token_end,
                 dst,
             ),
+            other => unreachable!("U12 table capacity {other} is not a power-of-two tier"),
         }
     }
 
@@ -693,7 +700,8 @@ impl SymbolTable {
             512 => dispatch_tier!(512),
             1024 => dispatch_tier!(1024),
             2048 => dispatch_tier!(2048),
-            _ => dispatch_tier!(MAX_SYMS),
+            MAX_SYMS => dispatch_tier!(MAX_SYMS),
+            other => unreachable!("U12 table capacity {other} is not a power-of-two tier"),
         }
     }
 

@@ -25,6 +25,9 @@ pub(crate) trait WireSink {
     fn push_byte(&mut self, byte: u8);
     fn extend_bytes(&mut self, slice: &[u8]);
 
+    /// Total bytes written (or counted) so far; writers use it to assert their exact sizes.
+    fn written_bytes(&self) -> u64;
+
     /// Returns `true` if this sink only counts serialized bytes and ignores byte contents.
     #[inline]
     fn is_counting(&self) -> bool {
@@ -76,6 +79,11 @@ impl WireSink for Vec<u8> {
     fn extend_bytes(&mut self, slice: &[u8]) {
         self.extend_from_slice(slice);
     }
+
+    #[inline]
+    fn written_bytes(&self) -> u64 {
+        self.len() as u64
+    }
 }
 
 /// Zero-allocation [`WireSink`] that counts exact serialized wire bytes.
@@ -91,6 +99,11 @@ impl WireSink for CountingSink {
     #[inline]
     fn extend_bytes(&mut self, slice: &[u8]) {
         self.0 += slice.len() as u64;
+    }
+
+    #[inline]
+    fn written_bytes(&self) -> u64 {
+        self.0
     }
 
     #[inline]
@@ -247,11 +260,13 @@ const fn min_val_code(min_val: u32) -> u8 {
 /// Byte length (`0`, `1`, `2`, or `4`) corresponding to `min_code` in `0..=3`.
 #[inline]
 const fn min_code_bytes(min_code: u8) -> usize {
+    assert!(min_code <= 3, "min_code is a 2-bit field");
     match min_code {
         0 => 0,
         1 => 1,
         2 => 2,
-        _ => 4,
+        3 => 4,
+        _ => panic!("min_code <= 3 is asserted above"),
     }
 }
 
@@ -284,6 +299,24 @@ const fn sparse_group_payload_bytes(exc_count: usize, bw: usize) -> usize {
     2 + exc_count + (exc_count * bw).div_ceil(8)
 }
 
+/// Whether a group of `group_len` values with `exc_count` non-minimum values at `bw` bits must use
+/// Sparse FOR: the writer chooses Sparse FOR exactly when this holds, and the reader rejects a
+/// sparse group for which it does not.
+#[inline]
+const fn sparse_is_canonical(group_len: usize, exc_count: usize, bw: u8) -> bool {
+    if bw == 0 {
+        return false;
+    }
+    if exc_count == 0 {
+        return false;
+    }
+    if exc_count >= group_len {
+        return false;
+    }
+    let dense_payload = (group_len * bw as usize).div_ceil(8);
+    sparse_group_payload_bytes(exc_count, bw as usize) < dense_payload
+}
+
 /// Exact canonical wire bytes (dense OR sparse, whichever is strictly smaller) for a group of
 /// `group_len` values with `exc_count` elements `!= min_val`.
 #[inline]
@@ -294,19 +327,12 @@ const fn packed_or_sparse_group_wire_bytes(
     max_val: u32,
     exc_count: usize,
 ) -> usize {
-    let bw = delta_bit_width(max_val - min_val) as usize;
+    let bw = delta_bit_width(max_val - min_val);
     let base_bytes = 1 + min_code_bytes(min_val_code(min_val));
-    if bw == 0 {
-        return base_bytes;
+    if sparse_is_canonical(group_len, exc_count, bw) {
+        return base_bytes + sparse_group_payload_bytes(exc_count, bw as usize);
     }
-    let dense_payload = (group_len * bw).div_ceil(8);
-    if exc_count > 0 && exc_count < group_len {
-        let sparse_payload = sparse_group_payload_bytes(exc_count, bw);
-        if sparse_payload < dense_payload {
-            return base_bytes + sparse_payload;
-        }
-    }
-    base_bytes + dense_payload
+    base_bytes + (group_len * bw as usize).div_ceil(8)
 }
 
 /// Conservative/exact `PackedU32` wire byte estimate for `count` values bounded by `[min_val, max_val]`.
@@ -527,8 +553,20 @@ fn write_packed_deltas(deltas: &[u32], bw: u8, out: &mut impl WireSink) {
 /// automatically selecting Sparse FOR whenever it is strictly smaller than Dense FOR.
 fn write_packed_group(vals: &[u32], min_val: u32, max_val: u32, out: &mut impl WireSink) {
     let count = vals.len();
+    assert!(count >= 1, "a packed group holds at least one value");
+    assert!(
+        count <= PACKED_GROUP_SIZE,
+        "a packed group holds at most PACKED_GROUP_SIZE values"
+    );
+    let (actual_min, actual_max) = vals.iter().fold((u32::MAX, u32::MIN), |(lo, hi), &val| {
+        (lo.min(val), hi.max(val))
+    });
+    assert_eq!(min_val, actual_min, "min_val is the group's true minimum");
+    assert_eq!(max_val, actual_max, "max_val is the group's true maximum");
     let bw = delta_bit_width(max_val - min_val);
+    assert!(bw <= 32, "a u32 delta needs at most 32 bits");
     let min_code = min_val_code(min_val);
+    let start = out.written_bytes();
 
     let mut exc_indices = [0u8; PACKED_GROUP_SIZE];
     let mut exc_deltas = [0u32; PACKED_GROUP_SIZE];
@@ -542,11 +580,7 @@ fn write_packed_group(vals: &[u32], min_val: u32, max_val: u32, out: &mut impl W
             }
         }
     }
-    let dense_payload = (count * usize::from(bw)).div_ceil(8);
-    let use_sparse = bw > 0
-        && exc_count > 0
-        && exc_count < count
-        && sparse_group_payload_bytes(exc_count, usize::from(bw)) < dense_payload;
+    let use_sparse = sparse_is_canonical(count, exc_count, bw);
 
     let hdr = (min_code << 6) | if use_sparse { SPARSE_GROUP_BW_TAG } else { bw };
     out.push_byte(hdr);
@@ -561,15 +595,20 @@ fn write_packed_group(vals: &[u32], min_val: u32, max_val: u32, out: &mut impl W
         out.push_byte(bw);
         out.extend_bytes(&exc_indices[..exc_count]);
         write_packed_deltas(&exc_deltas[..exc_count], bw, out);
-        return;
-    }
-    if bw > 0 {
+    } else if bw > 0 {
         let mut dense_deltas = [0u32; PACKED_GROUP_SIZE];
         for (dst, &val) in dense_deltas[..count].iter_mut().zip(vals.iter()) {
             *dst = val - min_val;
         }
         write_packed_deltas(&dense_deltas[..count], bw, out);
+    } else {
+        // `bw == 0`: every value equals `min_val`, so the header and base are the whole group.
     }
+    assert_eq!(
+        out.written_bytes() - start,
+        packed_or_sparse_group_wire_bytes(count, min_val, max_val, exc_count) as u64,
+        "the written group matches the size the counting sink reports"
+    );
 }
 
 /// Compute `(min_val, max_val, exc_count)` for a `u32` slice (`1..=64` elements).
@@ -606,6 +645,16 @@ fn u16_group_stats(chunk: &[u16]) -> (u32, u32, usize) {
     (u32::from(min_val), u32::from(max_val), exc_count)
 }
 
+/// Assert a multi-group packed array wrote its `payload_len` header plus exactly `payload_len`
+/// group bytes: the write-side pair of the reader's `payload_len` check.
+fn assert_packed_array_len(written: u64, payload_len: usize) {
+    assert_eq!(
+        written,
+        (PACKED_PAYLOAD_LEN_BYTES + payload_len) as u64,
+        "a packed array is its length header plus exactly payload_len group bytes"
+    );
+}
+
 /// Write a slice of `u32` values using the canonical 64-element FOR mini-block format.
 pub(crate) fn write_packed_u32_slice(values: &[u32], out: &mut impl WireSink) {
     let count = values.len();
@@ -633,6 +682,7 @@ pub(crate) fn write_packed_u32_slice(values: &[u32], out: &mut impl WireSink) {
         out.skip_bytes(PACKED_PAYLOAD_LEN_BYTES + payload_len);
         return;
     }
+    let start = out.written_bytes();
     out.write_u32_le(
         u32::try_from(payload_len).expect("block limits keep a packed array payload under 4 GiB"),
     );
@@ -640,6 +690,7 @@ pub(crate) fn write_packed_u32_slice(values: &[u32], out: &mut impl WireSink) {
         let (min_val, max_val, _) = u32_group_stats(chunk);
         write_packed_group(chunk, min_val, max_val, out);
     }
+    assert_packed_array_len(out.written_bytes() - start, payload_len);
 }
 
 /// Write a slice of `u16` values using the canonical 64-element FOR mini-block format.
@@ -673,6 +724,7 @@ pub(crate) fn write_packed_u16_slice(values: &[u16], out: &mut impl WireSink) {
         out.skip_bytes(PACKED_PAYLOAD_LEN_BYTES + payload_len);
         return;
     }
+    let start = out.written_bytes();
     out.write_u32_le(
         u32::try_from(payload_len).expect("block limits keep a packed array payload under 4 GiB"),
     );
@@ -684,6 +736,7 @@ pub(crate) fn write_packed_u16_slice(values: &[u16], out: &mut impl WireSink) {
         }
         write_packed_group(&group[..chunk.len()], min_val, max_val, out);
     }
+    assert_packed_array_len(out.written_bytes() - start, payload_len);
 }
 
 /// Write prefix-sum offsets as 64-element FOR mini-block element lengths (`offsets[i+1] - offsets[i]`).
@@ -724,6 +777,7 @@ pub(crate) fn write_packed_u32_lens(offsets: &[u32], out: &mut impl WireSink) {
         out.skip_bytes(PACKED_PAYLOAD_LEN_BYTES + payload_len);
         return;
     }
+    let start = out.written_bytes();
     out.write_u32_le(
         u32::try_from(payload_len).expect("block limits keep a packed array payload under 4 GiB"),
     );
@@ -738,6 +792,7 @@ pub(crate) fn write_packed_u32_lens(offsets: &[u32], out: &mut impl WireSink) {
         write_packed_group(&group[..group_len], min_val, max_val, out);
         idx = end;
     }
+    assert_packed_array_len(out.written_bytes() - start, payload_len);
 }
 
 /// Parsed single FOR mini-block group header and borrowed delta slice.
@@ -810,13 +865,12 @@ fn parse_group<'a>(
         let min_val = read_canonical_min_val(reader, min_code, max_val_limit)?;
         let exc_count = usize::from(reader.read_u8()?);
         let bw = reader.read_u8()?;
-        if exc_count == 0 || exc_count >= group_len || bw == 0 || bw > max_bw {
+        if bw > max_bw {
             return Err(CodecError::CorruptBlock {
                 detail: "invalid sparse packed integer group header",
             });
         }
-        let dense_payload = (group_len * usize::from(bw)).div_ceil(8);
-        if sparse_group_payload_bytes(exc_count, usize::from(bw)) >= dense_payload {
+        if !sparse_is_canonical(group_len, exc_count, bw) {
             return Err(CodecError::CorruptBlock {
                 detail: "non-canonical sparse packed integer group",
             });

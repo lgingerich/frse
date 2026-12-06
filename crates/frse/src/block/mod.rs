@@ -314,6 +314,10 @@ impl<'a> WholeDictionaryExport<'a> {
             let lane = row_pos & MINI_BLOCK_ROW_MASK;
             let group_len = (num_rows - (group_idx << MINI_BLOCK_ROW_SHIFT)).min(MINI_BLOCK_ROWS);
             let take = (group_len - lane).min(range_end - row_pos);
+            assert!(
+                take > 0,
+                "row_pos < range_end <= num_rows leaves rows in this group, so the loop progresses"
+            );
             match self.ids.group_kind(group_idx) {
                 GroupKind::Constant(const_id) => {
                     output[out_pos..out_pos + take].fill(const_id);

@@ -215,7 +215,10 @@ fn scatter_32var_chunks<S: Simd>(
 }
 
 /// Pure `fearless_simd` `Nibble16` row decode (`vqtbl1q_u8` + `zip`).
-/// Caller may pass padded `compressed` (`&payload[start..]`) and padded `dst` (`>= decoded_len + 32`).
+///
+/// Requires `compressed.len() >= ceil(decoded_len / 2)` and `dst.len() >= decoded_len`. Padded
+/// inputs (`&payload[start..]`, and `dst` with `decoded_len + 32` bytes) keep the whole row on the
+/// SIMD path; shorter ones finish with scalar stores.
 #[inline(always)]
 pub(crate) fn decode_nibble16_simd<S: Simd>(
     simd: S,
@@ -225,6 +228,14 @@ pub(crate) fn decode_nibble16_simd<S: Simd>(
     alphabet: &Alphabet16,
     dst: &mut [u8],
 ) {
+    assert!(
+        compressed.len() >= decoded_len.div_ceil(2),
+        "the packed row holds one nibble per decoded byte"
+    );
+    assert!(
+        dst.len() >= decoded_len,
+        "the caller sized dst for the decoded row"
+    );
     if decoded_len <= 16 && compressed.len() >= 16 && dst.len() >= 16 {
         let packed = u8x16::from_slice(simd, &compressed[0..16]);
         let low_decoded = registers
@@ -326,6 +337,22 @@ pub(crate) fn decode_radix64_simd<S: Simd>(
     alphabet: &Alphabet64,
     dst: &mut [u8],
 ) {
+    assert!(
+        compressed_len <= compressed_padded.len(),
+        "the packed row lies inside the padded payload"
+    );
+    // Debug-only: this runs once per row on the bulk decode path, and always-on it cost ~7%
+    // decode throughput on `6_UuidsHashes`. `from_bytes` derives every row's packed offsets
+    // from its residual length, so the property holds by construction.
+    debug_assert_eq!(
+        compressed_len,
+        (decoded_len * 6).div_ceil(8),
+        "a clean Radix64 row packs six bits per decoded byte"
+    );
+    assert!(
+        dst.len() >= decoded_len,
+        "the caller sized dst for the decoded row"
+    );
     let shuffle = u8x16::from_slice(
         simd,
         &[0, 1, 2, 16, 3, 4, 5, 16, 6, 7, 8, 16, 9, 10, 11, 16],

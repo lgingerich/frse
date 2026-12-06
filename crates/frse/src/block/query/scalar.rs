@@ -347,13 +347,12 @@ impl FrseBlock {
                     {
                         batch_end += 1;
                     }
-                    if let Err(err) = self.decode_range(
+                    self.decode_range(
                         batch_start as u32..batch_end as u32,
                         &mut decoded_buf,
                         &mut batch_offsets,
-                    ) {
-                        panic!("internal decode_range invariant violated in hash_all_with: {err}");
-                    }
+                    )
+                    .expect("batch_start < batch_end <= num_rows, so decode_range never reports OutOfBounds");
                     for local_row in 0..(batch_end - batch_start) {
                         let row_idx = batch_start + local_row;
                         if !is_valid_bit(validity, row_idx) {
@@ -793,19 +792,7 @@ fn broadcast_whole_dictionary_hashes(
                 }
             }
             kind @ (GroupKind::Packed | GroupKind::Sparse { .. }) => {
-                match kind {
-                    GroupKind::Packed => ids.unpack_group(group_idx, count, &mut group_ids),
-                    GroupKind::Sparse { base_id, exc_mask } => {
-                        ids.unpack_sparse_group(
-                            group_idx,
-                            count,
-                            base_id,
-                            exc_mask,
-                            &mut group_ids,
-                        );
-                    }
-                    GroupKind::Constant(_) => unreachable!(),
-                }
+                ids.unpack_group_ids(group_idx, count, kind, &mut group_ids);
                 if all_valid {
                     for &anchor_id in group_ids.iter().take(count) {
                         out.push(anchor_hashes[anchor_id as usize]);

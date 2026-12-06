@@ -61,17 +61,16 @@ impl FrseBlock {
         if !init_bitmap(output_bitmap, self.num_rows as usize) || self.valid_count() == 0 {
             return Ok(());
         }
-        if let BlockData::WholeDictionary { anchors, ids, .. } = &self.data {
-            filter_eq_whole_dictionary(anchors, ids, needle, active_rows, output_bitmap);
-            return Ok(());
-        }
-        let BlockData::Framed {
-            prefix,
-            row_out_offsets,
-            residuals,
-        } = &self.data
-        else {
-            unreachable!()
+        let (prefix, row_out_offsets, residuals) = match &self.data {
+            BlockData::WholeDictionary { anchors, ids, .. } => {
+                filter_eq_whole_dictionary(anchors, ids, needle, active_rows, output_bitmap);
+                return Ok(());
+            }
+            BlockData::Framed {
+                prefix,
+                row_out_offsets,
+                residuals,
+            } => (prefix, row_out_offsets, residuals),
         };
         if let Some(prefix_frame) = prefix {
             if let PrefixIndex::Dictionary { row_anchors } = &prefix_frame.index {
@@ -118,6 +117,10 @@ impl FrseBlock {
         let needle_len = needle.len();
         let no_residuals = self.residual_mode() == ResidualMode::Empty;
         let mut anchor_verdicts = [Verdict::Reject; 256];
+        assert!(
+            prefix_frame.anchors.count() <= anchor_verdicts.len(),
+            "a PrefixDictionary row stores its anchor id in one byte"
+        );
         for (anchor_idx, slot) in anchor_verdicts
             .iter_mut()
             .take(prefix_frame.anchors.count())
@@ -291,23 +294,22 @@ impl FrseBlock {
             return self.filter_eq(needles[0], selection_mask, output_bitmap);
         }
         let lookup = NeedleLookup::new(needles);
-        if let BlockData::WholeDictionary { anchors, ids, .. } = &self.data {
-            broadcast_whole_dictionary_hits(
-                anchors,
-                ids,
-                active_rows,
-                output_bitmap,
-                |anchor_slice| lookup.contains(anchor_slice),
-            );
-            return Ok(());
-        }
-        let BlockData::Framed {
-            prefix,
-            row_out_offsets,
-            residuals,
-        } = &self.data
-        else {
-            unreachable!()
+        let (prefix, row_out_offsets, residuals) = match &self.data {
+            BlockData::WholeDictionary { anchors, ids, .. } => {
+                broadcast_whole_dictionary_hits(
+                    anchors,
+                    ids,
+                    active_rows,
+                    output_bitmap,
+                    |anchor_slice| lookup.contains(anchor_slice),
+                );
+                return Ok(());
+            }
+            BlockData::Framed {
+                prefix,
+                row_out_offsets,
+                residuals,
+            } => (prefix, row_out_offsets, residuals),
         };
 
         let mut min_len = usize::MAX;

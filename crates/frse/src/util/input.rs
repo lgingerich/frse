@@ -146,6 +146,7 @@ impl<'a> RowSource<'a> for SliceRows<'a> {
 
     #[inline(always)]
     fn is_valid(&self, idx: usize) -> bool {
+        assert!(idx < self.len(), "encoders only visit rows of the source");
         is_valid_bit(self.validity.as_deref(), idx)
     }
 
@@ -268,6 +269,7 @@ impl<'a, O: ColumnOffset> RowSource<'a> for FlatRows<'a, O> {
 
     #[inline(always)]
     fn is_valid(&self, idx: usize) -> bool {
+        assert!(idx < self.len(), "encoders only visit rows of the source");
         is_valid_bit(self.validity.as_deref(), idx)
     }
 

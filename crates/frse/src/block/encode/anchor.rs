@@ -9,6 +9,7 @@ use std::sync::{Arc, OnceLock};
 
 use super::EncodeSettings;
 use super::OwnedRowSource;
+use super::assert_framed_totals;
 use super::residual::{
     SymbolChoice, encode_symbol_or_radix64_or_raw, select_symbol_table, try_encode_radix4,
     try_encode_radix64,
@@ -303,6 +304,10 @@ impl FrseBlock {
             }
             group_out_offsets.push(running_bytes);
         }
+        assert_eq!(
+            running_bytes, total_raw,
+            "mini-block groups cover every row, and NULL rows map to the empty anchor"
+        );
         drop(ids);
 
         let anchor_slices: Vec<&[u8]> = (0..distinct)
@@ -337,6 +342,10 @@ impl FrseBlock {
         };
 
         let (validity, null_count) = rows.into_validity();
+        assert!(
+            null_count <= num_rows,
+            "a block cannot hold more NULLs than rows"
+        );
         let mut block = Self {
             num_rows: num_rows as u32,
             total_raw_bytes: total_raw,
@@ -431,7 +440,12 @@ impl FrseBlock {
             },
             index: PrefixIndex::Stride8 { prefix_lens },
         };
+        assert_framed_totals(&row_out_offsets, num_rows, total_raw_bytes);
         let (validity, null_count) = rows.into_validity();
+        assert!(
+            null_count <= num_rows,
+            "a block cannot hold more NULLs than rows"
+        );
         let mut block = Self {
             num_rows: num_rows as u32,
             total_raw_bytes: total_raw_bytes as u32,
@@ -462,14 +476,7 @@ impl FrseBlock {
         scratch: Option<&mut SymbolScratchSlot>,
     ) -> Self {
         let num_rows = rows.len();
-        assert!(
-            sorted_prefixes.len() <= PREFIX_DICTIONARY_PREFIXES_MAX,
-            "mine_frequent_prefixes keeps at most PREFIX_DICTIONARY_PREFIXES_MAX prefixes"
-        );
-        assert!(
-            sorted_prefixes.iter().all(|prefix| !prefix.is_empty()),
-            "mined prefixes are at least MINED_PREFIX_LEN_MIN bytes; anchor 0 is the only empty one"
-        );
+        let buckets = prefix_first_byte_buckets(sorted_prefixes);
         let mut anchor_data = Vec::new();
         let mut anchor_offsets = Vec::with_capacity(sorted_prefixes.len() + 2);
         // Anchor 0 is always the empty prefix "" (eliminates any sentinel value).
@@ -481,22 +488,6 @@ impl FrseBlock {
             anchor_offsets.push(anchor_data.len() as u32);
             max_anchor_len = max_anchor_len.max(prefix.len());
         }
-
-        // O(1) first-byte bucket table indexing `sorted_prefixes`: sorted prefixes sharing a
-        // first byte are contiguous, and `len <= PREFIX_DICTIONARY_PREFIXES_MAX` (asserted above)
-        // keeps every bucket bound in `u8`.
-        let mut buckets = [(0u8, 0u8); 256];
-        let mut covered = 0usize;
-        for bucket in sorted_prefixes.chunk_by(|left, right| left[0] == right[0]) {
-            let end = covered + bucket.len();
-            buckets[usize::from(bucket[0][0])] = (covered as u8, end as u8);
-            covered = end;
-        }
-        assert_eq!(
-            covered,
-            sorted_prefixes.len(),
-            "chunk_by covers every prefix"
-        );
 
         let mut row_anchors = Vec::with_capacity(num_rows);
         let mut total_residual_bytes = 0usize;
@@ -567,7 +558,12 @@ impl FrseBlock {
             },
             index: PrefixIndex::Dictionary { row_anchors },
         };
+        assert_framed_totals(&row_out_offsets, num_rows, total_raw_bytes);
         let (validity, null_count) = rows.into_validity();
+        assert!(
+            null_count <= num_rows,
+            "a block cannot hold more NULLs than rows"
+        );
         let mut block = Self {
             num_rows: num_rows as u32,
             total_raw_bytes: total_raw_bytes as u32,
@@ -587,6 +583,33 @@ impl FrseBlock {
         block.wire_bytes = block.compute_wire_bytes();
         block
     }
+}
+
+/// O(1) first-byte bucket table indexing `sorted_prefixes`: bucket `b` is the index range of the
+/// prefixes starting with byte `b` (sorted prefixes sharing a first byte are contiguous).
+fn prefix_first_byte_buckets(sorted_prefixes: &[&[u8]]) -> [(u8, u8); 256] {
+    // The cap keeps every bucket bound in `u8`.
+    assert!(
+        sorted_prefixes.len() <= PREFIX_DICTIONARY_PREFIXES_MAX,
+        "mine_frequent_prefixes keeps at most PREFIX_DICTIONARY_PREFIXES_MAX prefixes"
+    );
+    assert!(
+        sorted_prefixes.iter().all(|prefix| !prefix.is_empty()),
+        "mined prefixes are at least MINED_PREFIX_LEN_MIN bytes; anchor 0 is the only empty one"
+    );
+    let mut buckets = [(0u8, 0u8); 256];
+    let mut covered = 0usize;
+    for bucket in sorted_prefixes.chunk_by(|left, right| left[0] == right[0]) {
+        let end = covered + bucket.len();
+        buckets[usize::from(bucket[0][0])] = (covered as u8, end as u8);
+        covered = end;
+    }
+    assert_eq!(
+        covered,
+        sorted_prefixes.len(),
+        "chunk_by covers every prefix"
+    );
+    buckets
 }
 
 /// Shared uniform residual coding + MDL-gated anchor-compression pipeline for both

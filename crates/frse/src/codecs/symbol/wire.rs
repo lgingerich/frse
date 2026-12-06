@@ -98,8 +98,36 @@ impl SymbolTable {
         siphash24_128(&buf)
     }
 
+    /// Assert the rules [`Self::read_wire`] enforces, so no writer emits a table its reader
+    /// rejects: at most `MAX_SYMS` phrases (256 for `U8`), none empty or longer than
+    /// `MAX_PHRASE_LEN`, and `max_len` equal to the longest phrase.
+    pub(crate) fn assert_wire_rules(&self) {
+        let symbol_count = usize::from(self.symbol_count);
+        assert!(
+            symbol_count <= MAX_SYMS,
+            "a symbol table holds at most MAX_SYMS phrases"
+        );
+        if self.width == SymbolWidth::U8 {
+            assert!(symbol_count <= 256, "U8 symbol codes are one byte");
+        }
+        let mut actual_max_len = 0u8;
+        for &phrase_len in &self.lens_pad[..symbol_count] {
+            assert!(phrase_len > 0, "no symbol phrase is empty");
+            assert!(
+                phrase_len <= MAX_PHRASE_LEN,
+                "a symbol phrase fits one 16-byte table entry"
+            );
+            actual_max_len = actual_max_len.max(phrase_len);
+        }
+        assert_eq!(
+            self.max_len, actual_max_len,
+            "max_len is the longest phrase's length"
+        );
+    }
+
     /// Serialize dictionary into `out`.
     pub(crate) fn write_wire(&self, out: &mut impl WireSink) {
+        self.assert_wire_rules();
         out.write_u16_le(self.symbol_count);
         if self.symbol_count == 0 {
             return;
@@ -226,7 +254,17 @@ impl SymbolTable {
         residual_len: impl Fn(usize) -> usize,
     ) -> Result<(), CodecError> {
         let symbol_count = usize::from(self.symbol_count);
+        assert_eq!(
+            offsets.len(),
+            num_rows + 1,
+            "token offsets hold a leading 0 plus one end per row"
+        );
         let total_tokens = offsets[num_rows] as usize;
+        assert_eq!(
+            payload.len(),
+            self.payload_byte_len(total_tokens),
+            "the caller verified the payload length against the token count"
+        );
         if total_tokens > 0 && symbol_count == 0 {
             return Err(CodecError::CorruptBlock {
                 detail: "Sym residual present with empty symbol dictionary",
