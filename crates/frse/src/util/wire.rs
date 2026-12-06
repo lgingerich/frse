@@ -28,8 +28,18 @@ pub(crate) trait WireSink {
     }
 
     /// Advance a counting sink by `len` bytes without materializing the payload.
+    ///
+    /// # Panics
+    ///
+    /// Panics on a sink that materializes bytes: callers must check [`Self::is_counting`] first,
+    /// or the written bytes would drift from the counted size.
     #[inline]
-    fn skip_bytes(&mut self, _len: usize) {}
+    fn skip_bytes(&mut self, _len: usize) {
+        assert!(
+            self.is_counting(),
+            "skip_bytes is only valid on a counting sink; callers check is_counting() first"
+        );
+    }
 
     #[inline]
     fn write_u16_le(&mut self, value: u16) {
@@ -614,7 +624,9 @@ pub(crate) fn write_packed_u32_slice(values: &[u32], out: &mut impl WireSink) {
         out.skip_bytes(4 + payload_len);
         return;
     }
-    out.write_u32_le(payload_len as u32);
+    out.write_u32_le(
+        u32::try_from(payload_len).expect("block limits keep a packed array payload under 4 GiB"),
+    );
     for chunk in values.chunks(PACKED_GROUP_SIZE) {
         let (min_val, max_val, _) = u32_group_stats(chunk);
         write_packed_group(chunk, min_val, max_val, out);
@@ -652,7 +664,9 @@ pub(crate) fn write_packed_u16_slice(values: &[u16], out: &mut impl WireSink) {
         out.skip_bytes(4 + payload_len);
         return;
     }
-    out.write_u32_le(payload_len as u32);
+    out.write_u32_le(
+        u32::try_from(payload_len).expect("block limits keep a packed array payload under 4 GiB"),
+    );
     let mut group = [0u32; PACKED_GROUP_SIZE];
     for chunk in values.chunks(PACKED_GROUP_SIZE) {
         let (min_val, max_val, _) = u16_group_stats(chunk);
@@ -701,7 +715,9 @@ pub(crate) fn write_packed_u32_lens(offsets: &[u32], out: &mut impl WireSink) {
         out.skip_bytes(4 + payload_len);
         return;
     }
-    out.write_u32_le(payload_len as u32);
+    out.write_u32_le(
+        u32::try_from(payload_len).expect("block limits keep a packed array payload under 4 GiB"),
+    );
     let mut idx = 0usize;
     while idx < count {
         let end = (idx + PACKED_GROUP_SIZE).min(count);
@@ -831,6 +847,11 @@ fn unpack_deltas_checked(
     deltas: &mut [u32],
 ) -> Result<(bool, u32), CodecError> {
     let total_bits = count * usize::from(bw);
+    assert_eq!(
+        packed.len(),
+        total_bits.div_ceil(8),
+        "parse_group borrows exactly ceil(count * bw / 8) packed bytes"
+    );
     let tail_bits = (total_bits & 7) as u32;
     if tail_bits != 0 && packed[packed.len() - 1] >> tail_bits != 0 {
         return Err(CodecError::CorruptBlock {
@@ -1108,6 +1129,10 @@ impl<'a> BorrowedPackedU32<'a> {
     /// full array.
     #[inline]
     pub(crate) fn get(&self, idx: usize) -> Result<u32, CodecError> {
+        assert!(
+            idx < self.count,
+            "callers bounds-check idx against the array count before get"
+        );
         let (group_start, group_len, lane) = if self.count <= PACKED_GROUP_SIZE {
             (0usize, self.count, idx)
         } else {
@@ -1277,6 +1302,31 @@ pub(crate) fn read_packed_u32_lens(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[should_panic(expected = "skip_bytes is only valid on a counting sink")]
+    fn skip_bytes_on_materializing_sink_panics_instead_of_dropping_bytes() {
+        let mut out = Vec::new();
+        out.skip_bytes(4);
+    }
+
+    #[test]
+    #[should_panic(expected = "callers bounds-check idx")]
+    fn borrowed_packed_get_past_count_panics_instead_of_returning_wrong_value() {
+        let values = [3u32, 9, 3, 3, 3, 3, 3, 3];
+        let mut buf = Vec::new();
+        write_packed_u32_slice(&values, &mut buf);
+        let mut reader = WireReader::new(&buf);
+        let borrowed = BorrowedPackedU32::borrow(&mut reader, values.len()).expect("valid array");
+        let _ = borrowed.get(values.len());
+    }
+
+    #[test]
+    #[should_panic(expected = "parse_group borrows exactly")]
+    fn unpack_deltas_with_short_payload_panics_instead_of_keeping_stale_values() {
+        let mut deltas = [7u32; PACKED_GROUP_SIZE];
+        let _ = unpack_deltas_checked(&[1, 2], 4, 8, &mut deltas);
+    }
 
     #[test]
     fn packed_u32_roundtrip_all_bit_widths_and_group_counts() {

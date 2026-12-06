@@ -316,6 +316,11 @@ impl FrseBlock {
             let checksum = crc32c(&out);
             out.extend_from_slice(&checksum.to_le_bytes());
         }
+        assert_eq!(
+            out.len() as u64,
+            self.wire_bytes,
+            "to_bytes and compressed_bytes run the same write_wire_body"
+        );
         out
     }
 
@@ -378,11 +383,10 @@ impl FrseBlock {
         if let Some(fingerprint) = self.external_seed_fingerprint {
             out.write_u128_le(fingerprint);
         } else if flags.needs_symbol_table() {
-            if let Some(dict) = &self.symbol_table {
-                dict.write_wire(out);
-            } else {
-                SymbolTable::empty().write_wire(out);
-            }
+            self.symbol_table
+                .as_ref()
+                .expect("a block whose modes need a symbol table is always built with one")
+                .write_wire(out);
         }
 
         // 2. Residual metadata (`Alphabet16` / `SkeletonTemplate` / `Alphabet64`).
@@ -937,14 +941,13 @@ fn write_anchor_table(anchors: &AnchorTable, out: &mut impl WireSink) {
             out.write_u32_le(compressed.len() as u32);
             out.extend_bytes(compressed);
         } else {
+            // The LCP stream was produced by the encoder (or validated by the wire reader), so
+            // failing to re-read it is a programmer error, not bad input.
+            const LCP_VALID: &str = "front-coded LCP stream was produced or validated in-crate";
             let lcp_count = count.saturating_sub(1);
             let mut lcp_reader = WireReader::new(lcp_wire);
-            let borrowed = BorrowedPackedU32::borrow(&mut lcp_reader, lcp_count);
-            let total_lcp = borrowed
-                .as_ref()
-                .ok()
-                .and_then(|packed| packed.sum().ok())
-                .unwrap_or(0) as usize;
+            let lcps = BorrowedPackedU32::borrow(&mut lcp_reader, lcp_count).expect(LCP_VALID);
+            let total_lcp = lcps.sum().expect(LCP_VALID) as usize;
             let raw_anchor_bytes = anchors.offsets[count] as usize;
             let suffix_bytes = raw_anchor_bytes - total_lcp;
             out.write_u32_le(suffix_bytes as u32);
@@ -952,15 +955,18 @@ fn write_anchor_table(anchors: &AnchorTable, out: &mut impl WireSink) {
                 out.skip_bytes(suffix_bytes);
             } else if count > 0 {
                 out.extend_bytes(anchors.slice(0));
-                if let Ok(packed) = borrowed {
-                    let mut anchor_idx = 1usize;
-                    let _ = packed.for_each_group(|group| {
-                        for &shared in group {
-                            out.extend_bytes(&anchors.slice(anchor_idx)[shared as usize..]);
-                            anchor_idx += 1;
-                        }
-                    });
-                }
+                let mut anchor_idx = 1usize;
+                lcps.for_each_group(|group| {
+                    for &shared in group {
+                        out.extend_bytes(&anchors.slice(anchor_idx)[shared as usize..]);
+                        anchor_idx += 1;
+                    }
+                })
+                .expect(LCP_VALID);
+                assert_eq!(
+                    anchor_idx, count,
+                    "front-coding writes one suffix per anchor"
+                );
             }
         }
         return;
