@@ -357,10 +357,34 @@ const fn packed_or_sparse_group_wire_bytes(
     base_bytes + (group_len * bw as usize).div_ceil(8)
 }
 
-/// Conservative/exact `PackedU32` wire byte estimate for `count` values bounded by `[min_val, max_val]`.
+/// Largest wire size of one group of `group_len` values that all lie in `[min_val, max_val]`.
 ///
-/// Exact when every 64-element group spans `[min_val, max_val]` (e.g. constant or fixed-width
-/// arrays), and a tight upper bound when individual groups have narrower local ranges.
+/// A group's local minimum `low` sets its base width (`0`, `1`, `2`, or `4` bytes) and its widest
+/// delta (`max_val - low`). Within one base-width tier the smallest `low` has the widest delta, so
+/// the worst case is at `min_val` or at a tier start (`1`, `256`, `65_536`) inside the range. Sparse
+/// FOR is only chosen when strictly smaller than dense, so the dense size bounds both.
+const fn packed_group_wire_bytes_bound(group_len: usize, min_val: u32, max_val: u32) -> usize {
+    const TIER_STARTS: [u32; 3] = [1, 256, 65_536];
+    let mut bound = packed_group_wire_bytes(group_len, min_val, max_val);
+    let mut idx = 0;
+    while idx < TIER_STARTS.len() {
+        let low = TIER_STARTS[idx];
+        if min_val < low && low <= max_val {
+            let bytes = packed_group_wire_bytes(group_len, low, max_val);
+            if bytes > bound {
+                bound = bytes;
+            }
+        }
+        idx += 1;
+    }
+    bound
+}
+
+/// Upper bound on the `PackedU32` wire bytes of any `count` values in `[min_val, max_val]`.
+///
+/// Tight: each 64-element group is charged the largest size a group in that range can take (see
+/// [`packed_group_wire_bytes_bound`]). A group of two or more values holding that worst-case `low`
+/// and `max_val` reaches it unless Sparse FOR is smaller.
 #[inline]
 #[must_use]
 pub(crate) const fn estimate_packed_u32_range(count: usize, min_val: u32, max_val: u32) -> usize {
@@ -368,14 +392,14 @@ pub(crate) const fn estimate_packed_u32_range(count: usize, min_val: u32, max_va
         return 0;
     }
     if count <= PACKED_GROUP_SIZE {
-        return packed_group_wire_bytes(count, min_val, max_val);
+        return packed_group_wire_bytes_bound(count, min_val, max_val);
     }
     let full_groups = count / PACKED_GROUP_SIZE;
     let rem = count % PACKED_GROUP_SIZE;
     let mut total = PACKED_PAYLOAD_LEN_BYTES
-        + full_groups * packed_group_wire_bytes(PACKED_GROUP_SIZE, min_val, max_val);
+        + full_groups * packed_group_wire_bytes_bound(PACKED_GROUP_SIZE, min_val, max_val);
     if rem > 0 {
-        total += packed_group_wire_bytes(rem, min_val, max_val);
+        total += packed_group_wire_bytes_bound(rem, min_val, max_val);
     }
     total
 }
@@ -1520,6 +1544,52 @@ mod tests {
                     values[idx],
                     "get bw={bw} idx={idx}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn packed_u32_range_estimate_is_an_upper_bound_on_written_bytes() {
+        // Values where a group's base width (0/1/2/4 bytes) or delta bit width changes.
+        const EDGES: [u32; 15] = [
+            0,
+            1,
+            2,
+            127,
+            128,
+            255,
+            256,
+            257,
+            65_535,
+            65_536,
+            65_537,
+            1 << 24,
+            1 << 31,
+            u32::MAX - 1,
+            u32::MAX,
+        ];
+        for &min_val in &EDGES {
+            for &max_val in EDGES.iter().filter(|&&val| val >= min_val) {
+                // Every group alternates `low` and `high`, so its local range is `[low, high]`.
+                for &low in EDGES
+                    .iter()
+                    .filter(|&&val| (min_val..=max_val).contains(&val))
+                {
+                    for &high in EDGES.iter().filter(|&&val| (low..=max_val).contains(&val)) {
+                        for count in [1usize, 2, 63, 64, 65, 130] {
+                            let values: Vec<u32> = (0..count)
+                                .map(|idx| if idx % 2 == 0 { low } else { high })
+                                .collect();
+                            let estimate = estimate_packed_u32_range(count, min_val, max_val);
+                            let written = packed_u32_slice_wire_bytes(&values);
+                            assert!(
+                                estimate >= written,
+                                "range [{min_val}, {max_val}] count={count} group [{low}, {high}]: \
+                                 estimate {estimate} < written {written}"
+                            );
+                        }
+                    }
+                }
             }
         }
     }
