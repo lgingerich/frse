@@ -316,7 +316,7 @@ impl FrseBlock {
     /// Guaranteed invariant: `self.to_bytes().len() == self.compressed_bytes()`.
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity((self.wire_bytes as usize).max(64));
+        let mut out = Vec::with_capacity(self.wire_bytes as usize);
         self.write_wire_body(&mut out);
         if self.has_checksum {
             let checksum = crc32c(&out);
@@ -965,6 +965,7 @@ fn write_anchor_table(anchors: &AnchorTable, out: &mut impl WireSink) {
             // The LCP stream was produced by the encoder (or validated by the wire reader), so
             // failing to re-read it is a programmer error, not bad input.
             const LCP_VALID: &str = "front-coded LCP stream was produced or validated in-crate";
+            // `D` anchors have `D - 1` adjacent LCPs; an empty table has none.
             let lcp_count = count.saturating_sub(1);
             let mut lcp_reader = WireReader::new(lcp_wire);
             let lcps = BorrowedPackedU32::borrow(&mut lcp_reader, lcp_count).expect(LCP_VALID);
@@ -1380,6 +1381,8 @@ fn validate_radix_rows(
 /// Copy `raw_payload` into a `+RESIDUAL_PADDING_BYTES` zero-padded buffer for SIMD loads.
 #[inline]
 fn copy_padded_payload(raw_payload: &[u8]) -> Vec<u8> {
+    // Cannot overflow: callers pass a payload whose length was read as a `u32`, and `usize` is
+    // 64-bit (`config.rs`).
     let padded_len = raw_payload.len() + RESIDUAL_PADDING_BYTES;
     let mut payload = Vec::with_capacity(padded_len);
     payload.extend_from_slice(raw_payload);
@@ -1539,12 +1542,6 @@ fn read_residuals(
         });
     }
     let raw_payload = reader.read_bytes(payload_len)?;
-    let _padded_len =
-        payload_len
-            .checked_add(RESIDUAL_PADDING_BYTES)
-            .ok_or(CodecError::CorruptBlock {
-                detail: "residual payload length overflow",
-            })?;
 
     build_validated_residuals(
         flags.residual_mode,

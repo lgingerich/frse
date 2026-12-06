@@ -244,7 +244,8 @@ impl<'a> RadixSample<'a> {
             };
         }
         let sample_target = valid_count.min(512);
-        let step = coprime_stride((rows.len() / sample_target.max(1)).max(1));
+        // `rows.len() >= valid_count >= sample_target >= 1`, so the quotient is at least 1.
+        let step = coprime_stride(rows.len() / sample_target);
         let mut sample_rows = Vec::with_capacity(sample_target + 1);
         let mut byte_mask = [0u64; 4];
         let mut length_histogram = [0u16; 65];
@@ -280,7 +281,7 @@ impl<'a> RadixSample<'a> {
             sample_rows.clear();
             byte_mask = [0u64; 4];
             length_histogram = [0u16; 65];
-            let valid_step = coprime_stride((valid_count / sample_target.max(1)).max(1));
+            let valid_step = coprime_stride(valid_count / sample_target);
             let mut seen_valid = 0usize;
             for row_idx in 0..rows.len() {
                 if !rows.is_valid(row_idx) {

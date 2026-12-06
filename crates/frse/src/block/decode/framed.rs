@@ -48,6 +48,8 @@ thread_local! {
 /// Release the current thread's lazily allocated `PrefixFrame + Sym` decode scratch buffer.
 pub(crate) fn release_decode_thread_scratch() {
     PREFIX_SYM_SCRATCH.with(|cell| {
+        // `try_borrow_mut` rather than a panicking borrow: if this runs while the scratch is
+        // borrowed (e.g. from a drop during unwind), skipping the release avoids a double panic.
         if let Ok(mut guard) = cell.try_borrow_mut() {
             *guard = None;
         }
@@ -64,13 +66,11 @@ fn with_prefix_decode_scratch(
         return;
     }
     PREFIX_SYM_SCRATCH.with(|cell| {
-        if let Ok(mut guard) = cell.try_borrow_mut() {
-            let scratch = guard.get_or_insert_with(|| Box::new(PrefixDecodeScratch::new()));
-            func(&mut scratch.buffers);
-        } else {
-            let mut fallback = Box::new(PrefixDecodeScratch::new());
-            func(&mut fallback.buffers);
-        }
+        let mut guard = cell.try_borrow_mut().expect(
+            "no decode path re-enters the thread-local prefix scratch while it is borrowed",
+        );
+        let scratch = guard.get_or_insert_with(|| Box::new(PrefixDecodeScratch::new()));
+        func(&mut scratch.buffers);
     });
 }
 

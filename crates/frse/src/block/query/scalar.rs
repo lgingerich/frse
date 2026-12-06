@@ -342,7 +342,11 @@ impl FrseBlock {
                     let base_offset = row_out_offsets[batch_start];
                     let mut batch_end = batch_start + 1;
                     while batch_end < row_limit
-                        && (row_out_offsets[batch_end + 1].saturating_sub(base_offset) as usize)
+                        && (row_out_offsets[batch_end + 1]
+                            .checked_sub(base_offset)
+                            .expect(
+                                "row_out_offsets are monotonic by construction and wire validation",
+                            ) as usize)
                             <= STREAM_BATCH_BYTES
                     {
                         batch_end += 1;

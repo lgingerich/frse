@@ -44,8 +44,8 @@ impl FrseBlock {
             let decoded_len = self.decode_valid_row_into_slice(row_id, &mut stack_buf);
             callback(&stack_buf[..decoded_len])
         } else {
-            let mut heap_buf =
-                Vec::with_capacity(row_len.saturating_add(DECODE_BUFFER_PADDING as usize));
+            // Cannot overflow: `row_len` is a `u32` difference (`config.rs` const assert).
+            let mut heap_buf = Vec::with_capacity(row_len + DECODE_BUFFER_PADDING as usize);
             self.decode_valid_row(row_id, &mut heap_buf);
             callback(&heap_buf)
         }
@@ -68,7 +68,8 @@ impl FrseBlock {
             let decoded_len = self.decode_valid_row_into_slice(row_id, &mut stack_buf);
             callback(&stack_buf[..decoded_len])
         } else {
-            let needed_capacity = row_len.saturating_add(DECODE_BUFFER_PADDING as usize);
+            // Cannot overflow: `row_len` is a `u32` difference (`config.rs` const assert).
+            let needed_capacity = row_len + DECODE_BUFFER_PADDING as usize;
             if scratch_buf.len() < needed_capacity {
                 scratch_buf.resize(needed_capacity, 0);
             }

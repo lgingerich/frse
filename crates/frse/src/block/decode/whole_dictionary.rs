@@ -495,6 +495,7 @@ fn decode_whole_group<S: Simd>(
                     };
                 }
             } else {
+                // Below 64 output bytes `use_fast` is false, so the saturated 0 is never consulted.
                 let safe_limit = quarter.output.len().saturating_sub(64);
                 let use_fast = anchors.max_len <= 64 && quarter.output.len() >= 64;
                 for (slot, &anchor_id) in offsets_dst.iter_mut().zip(group_ids.iter()).take(count) {

@@ -236,7 +236,12 @@ impl<'a> WholeDictionaryExport<'a> {
     #[inline]
     #[must_use]
     pub const fn dictionary_count(&self) -> u32 {
-        self.dictionary_offsets.len().saturating_sub(1) as u32
+        let count = self
+            .dictionary_offsets
+            .len()
+            .checked_sub(1)
+            .expect("anchor offsets are a prefix-sum array that starts with offsets[0]");
+        count as u32
     }
 
     /// Borrow dictionary entry `dictionary_id`.
@@ -685,7 +690,10 @@ impl Clone for AnchorTable {
 impl AnchorTable {
     #[inline(always)]
     pub(super) fn count(&self) -> usize {
-        self.offsets.len().saturating_sub(1)
+        self.offsets
+            .len()
+            .checked_sub(1)
+            .expect("anchor offsets are a prefix-sum array that starts with offsets[0]")
     }
 
     #[inline(always)]

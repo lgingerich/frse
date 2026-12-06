@@ -359,7 +359,8 @@ pub(super) fn try_encode_radix64<'a, R: RowSource<'a>>(
             est_payload += ((row_len as u64) * 6).div_ceil(8);
         }
     }
-    if est_payload.saturating_add(64) >= ceiling_bytes as u64 {
+    // Cannot overflow: `est_payload` is at most 6/8 of the `u32`-bounded block bytes.
+    if est_payload + 64 >= ceiling_bytes as u64 {
         return None;
     }
     let alphabet = refine_radix64_alphabet(candidate, rows);

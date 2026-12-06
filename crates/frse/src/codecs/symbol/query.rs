@@ -1,6 +1,9 @@
 //! Compressed-domain query primitives for `SymbolTable` (`U8` and continuous `U12`): first-token
 //! verdicts, early-exit token equality/prefix/suffix/range/case-insensitive comparisons, and the
 //! homomorphic Shift-And NFA ([`NfaFilter`]) for exact `CONTAINS(needle)`.
+//!
+//! The `& (N - 1)` code masks here follow the trust requirement in `decode.rs`: they elide bounds
+//! checks and are only correct on validated streams (every code `< symbol_count`).
 
 use std::cmp::Ordering;
 use std::ops::ControlFlow;
@@ -55,6 +58,8 @@ impl NfaFilter {
         if self.pattern_len <= 1 || prefix.is_empty() {
             return 0;
         }
+        // Only the last `pattern_len - 1` bytes can start a match that ends past `prefix`; a
+        // shorter prefix is scanned whole (saturating to 0 is the intended clamp).
         let start = prefix.len().saturating_sub(self.pattern_len - 1);
         let mut state = 0u32;
         for &byte in &prefix[start..] {
@@ -204,6 +209,7 @@ impl NfaFilter {
         let Some(table) = self.table.first_chunk::<N>() else {
             unreachable!("the U12 NFA table size matches its dispatched power-of-two tier");
         };
+        // Trusted-stream mask: a no-op on validated codes (see the `decode.rs` module docs).
         let mask64 = (N - 1) as u64;
         let mask32 = (N - 1) as u32;
         let mask = N - 1;
@@ -554,6 +560,8 @@ impl SymbolTable {
 
     fn build_nfa_filter_inner(&self, needle: &[u8], ignore_ascii_case: bool) -> NfaFilter {
         let mut table = vec![0u64; self.table_cap()];
+        // The 32-bit NFA tracks at most the needle's last 16 bytes (`is_exact` is false beyond
+        // that, and hits are verified on decoded rows); a shorter needle is used whole.
         let pattern = &needle[needle.len().saturating_sub(16)..];
         let pattern_len = pattern.len();
         let is_exact = needle.len() <= 16;
@@ -932,7 +940,8 @@ fn filter_contains_direct_symbol_with<S: NfaScanner>(
             if is_exact {
                 bits |= 1u64 << bit;
             } else {
-                let required = row_len.saturating_add(DECODE_BUFFER_PADDING as usize);
+                // Cannot overflow: `row_len` is a `u32` difference (`config.rs` const assert).
+                let required = row_len + DECODE_BUFFER_PADDING as usize;
                 if row_buf.len() < required {
                     row_buf.resize(required, 0);
                 }

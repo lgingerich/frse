@@ -10,7 +10,7 @@ use super::residual::{
 };
 use crate::block::{PREFIX_DICTIONARY_PREFIXES_MAX, ResidualData, STRIDE8_ROWS};
 use crate::block::{PackedResidual, RadixResidual, SkeletonResidual};
-use crate::codecs::mini_block::MINI_BLOCK_ROWS;
+use crate::codecs::mini_block::{MINI_BLOCK_ROWS, id_byte_width};
 use crate::codecs::radix::{RadixExceptions, RadixSample, discover_radix64_sample};
 use crate::codecs::symbol::{SymbolEncoder, SymbolScratchSlot, SymbolTable};
 use crate::config::CodecConfig;
@@ -74,6 +74,8 @@ fn collect_aligned_chunks<'a, R: RowSource<'a>>(rows: &R) -> SampledChunks<'a> {
     const MAX_CHUNKS: usize = 16;
     const CHUNK_GROUPS: usize = CHUNK_ROWS / STRIDE8_ROWS;
     const _: () = assert!(CHUNK_ROWS.is_multiple_of(STRIDE8_ROWS));
+    // Chunk ids and per-row chunk incidence counts are `u16` in `collect_anchor_sample`.
+    const _: () = assert!(MAX_CHUNKS <= u16::MAX as usize);
 
     let num_rows = rows.len();
     let sample_cap = num_rows.min(CHUNK_ROWS * MAX_CHUNKS);
@@ -112,6 +114,14 @@ fn collect_aligned_chunks<'a, R: RowSource<'a>>(rows: &R) -> SampledChunks<'a> {
             chunk_bounds.push((dst_start, dst_start + CHUNK_ROWS));
         }
     }
+    assert!(
+        !chunk_bounds.is_empty(),
+        "encode_source returns empty_block before sampling, so there is at least one row"
+    );
+    assert!(
+        chunk_bounds.len() <= MAX_CHUNKS,
+        "both branches emit at most MAX_CHUNKS chunks"
+    );
     (sample_slots, radix_rows, chunk_bounds)
 }
 
@@ -127,6 +137,8 @@ fn accumulate_stride8_chunk_stats(
         let Some((_, anchor)) = group.iter().copied().find(|&(valid, _)| valid) else {
             continue;
         };
+        // Stride8 prefix lengths are stored as `u16` (here and below). Clamping is lossless: a
+        // shorter shared prefix is still a prefix, and the remaining bytes go to the residual.
         *stride8_max_prefix_len =
             (*stride8_max_prefix_len).max(anchor.len().min(usize::from(u16::MAX)));
         let mut seen_anchor = false;
@@ -209,7 +221,7 @@ pub(super) fn collect_anchor_sample<'a, R: RowSource<'a>>(rows: &R) -> AnchorSam
                 Some(entry) => {
                     if entry.0 != chunk_id {
                         entry.0 = chunk_id;
-                        entry.1 = entry.1.saturating_add(1);
+                        entry.1 += 1; // At most `MAX_CHUNKS` (16): cannot overflow `u16`.
                     }
                 }
                 None => {
@@ -266,7 +278,7 @@ pub(super) fn collect_anchor_sample<'a, R: RowSource<'a>>(rows: &R) -> AnchorSam
         sampled_valid,
         slot_lens,
         sampled_bytes,
-        chunk_count: chunk_bounds.len().max(1),
+        chunk_count: chunk_bounds.len(),
         constant_chunks,
         chunk_exc_rates,
         unique_rows,
@@ -325,7 +337,7 @@ fn extrapolate_whole_dictionary_cardinality(
     let est_distinct = ((observed_unique as f64) + est_new)
         .round()
         .clamp(observed_unique as f64, max_distinct as f64) as usize;
-    let avg_singleton_len = (sample.singleton_bytes as f64) / singletons.max(1.0);
+    let avg_singleton_len = (sample.singleton_bytes as f64) / singletons;
     let est_unique_bytes = sample.unique_bytes + (est_new * avg_singleton_len).round() as usize;
     (est_distinct, est_unique_bytes)
 }
@@ -574,6 +586,11 @@ fn estimate_whole_dictionary_wire(
     let mut sorted_unique = ctx.sample.unique_rows.clone();
     sorted_unique.sort_unstable();
     let sample_distinct = sorted_unique.len();
+    assert!(
+        est_distinct >= sample_distinct,
+        "the cardinality estimate is clamped to at least the observed distinct count"
+    );
+    // An empty sample has no adjacent pairs (saturating to 0 is the intended capacity).
     let mut sample_lcps = Vec::with_capacity(sample_distinct.saturating_sub(1));
     let mut sample_total_lcp = 0usize;
     for idx in 1..sample_distinct {
@@ -589,7 +606,11 @@ fn estimate_whole_dictionary_wire(
                 && sample_total_lcp > sample_lcp_wire));
 
     let (probe_rows, probe_bytes, target_payload_bytes, lcp_meta_wire) = if use_front_coding {
-        let sample_suffix_bytes = ctx.sample.unique_bytes.saturating_sub(sample_total_lcp);
+        assert!(
+            sample_total_lcp <= ctx.sample.unique_bytes,
+            "each adjacent LCP is at most its row's length, and unique_bytes sums those lengths"
+        );
+        let sample_suffix_bytes = ctx.sample.unique_bytes - sample_total_lcp;
         let est_suffix_bytes = if ctx.sample.unique_bytes > 0 {
             (((est_unique_bytes as f64) * (sample_suffix_bytes as f64))
                 / (ctx.sample.unique_bytes as f64))
@@ -597,6 +618,7 @@ fn estimate_whole_dictionary_wire(
         } else {
             0
         };
+        // Probe about 128 rows; with fewer distinct rows, take every row (stride 1).
         let stride = (sample_distinct / 128).max(1);
         let mut suffixes = Vec::with_capacity(sample_distinct.min(128));
         let mut p_bytes = 0usize;
@@ -613,10 +635,11 @@ fn estimate_whole_dictionary_wire(
                 break;
             }
         }
-        let est_lcp_wire =
-            estimate_packed_u32_slice_scaled(&sample_lcps, est_distinct.saturating_sub(1));
+        // `use_front_coding` needs `sample_distinct >= 2`, and `est_distinct >= sample_distinct`.
+        let est_lcp_wire = estimate_packed_u32_slice_scaled(&sample_lcps, est_distinct - 1);
         (suffixes, p_bytes, est_suffix_bytes, est_lcp_wire)
     } else {
+        // Probe about 128 rows; with fewer distinct rows, take every row (stride 1).
         let stride = (sample_distinct / 128).max(1);
         let mut rows_out = Vec::with_capacity(sample_distinct.min(128));
         let mut p_bytes = 0usize;
@@ -668,6 +691,8 @@ fn estimate_stride8_wire(
         anchors.push(anchor);
         anchor_lens.push(anchor.len() as u32);
         anchor_bytes += anchor.len();
+        // Stride8 prefix lengths are stored as `u16` (here and below). Clamping is lossless: a
+        // shorter shared prefix is still a prefix, and the remaining bytes go to the residual.
         let anchor_prefix_len = anchor.len().min(usize::from(u16::MAX));
         prefix_lens.push(anchor_prefix_len as u32);
         residuals.push(&anchor[anchor_prefix_len..]);
@@ -774,7 +799,7 @@ fn estimate_whole_dictionary_prefilter(
     } else {
         (est_distinct - 1).ilog2() as usize + 1
     };
-    let id_bytes = bit_width.div_ceil(8).max(1);
+    let id_bytes = id_byte_width(bit_width);
     let dense_group_bytes = (MINI_BLOCK_ROWS * bit_width).div_ceil(8);
     let avg_nonconst_bytes = if sample.chunk_exc_rates.is_empty() || bit_width == 0 {
         dense_group_bytes as f64
@@ -822,7 +847,8 @@ pub(super) fn select_anchor_mode<'a>(
         return AnchorChoice::Direct(None);
     }
 
-    let scale_all = (num_rows as f64) / (sample.sampled_slots.max(1) as f64);
+    // `sampled_slots` is `min(num_rows, 512)`, and `num_rows >= 16` here.
+    let scale_all = (num_rows as f64) / (sample.sampled_slots as f64);
     let est_total_raw = ((sample.sampled_bytes as f64) * scale_all).round() as usize;
     if est_total_raw == 0 {
         return AnchorChoice::Direct(None);
@@ -868,7 +894,11 @@ pub(super) fn select_anchor_mode<'a>(
         return AnchorChoice::Direct(None);
     }
 
-    let eval_scale = (valid_rows as f64) / (eval_slice.len().max(1) as f64);
+    assert!(
+        !eval_slice.is_empty(),
+        "the eval rows are the non-empty sample, or odd chunks of a >= 128-row holdout split"
+    );
+    let eval_scale = (valid_rows as f64) / (eval_slice.len() as f64);
     let full_block_eval = !use_holdout && !has_nulls && sample_valid_len == num_rows;
     let probe_config = if full_block_eval {
         *settings.config
@@ -975,6 +1005,10 @@ fn mine_frequent_prefixes<'a>(sample: &[&'a [u8]], num_rows: usize) -> Option<Ve
     let min_support = (sample_len / 64).max(4);
     let min_len = MINED_PREFIX_LEN_MIN;
 
+    assert!(
+        sample.len() <= usize::from(u16::MAX),
+        "the mined sample is at most 512 rows, so u16 bucket counts cannot overflow"
+    );
     let mut head_buckets = [0u16; 256];
     let mut any_frequent_head = false;
     for &row in sample {
@@ -983,7 +1017,7 @@ fn mine_frequent_prefixes<'a>(sample: &[&'a [u8]], num_rows: usize) -> Option<Ve
             head.copy_from_slice(&row[..MINED_PREFIX_HEAD_BYTES]);
             let key = u32::from_le_bytes(head);
             let slot = (key.wrapping_mul(0x9E37_79B1) >> 24) as usize;
-            let next = head_buckets[slot].saturating_add(1);
+            let next = head_buckets[slot] + 1;
             head_buckets[slot] = next;
             if usize::from(next) >= min_support {
                 any_frequent_head = true;

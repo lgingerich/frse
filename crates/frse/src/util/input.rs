@@ -118,7 +118,8 @@ impl<'a> SliceRows<'a> {
                     detail: "row byte length exceeds MAX_BLOCK_UNCOMPRESSED_BYTES",
                 });
             }
-            total_bytes = total_bytes.saturating_add(row_len);
+            // Cannot overflow: both terms are at most `max_bytes` (a `u32`).
+            total_bytes += row_len;
             if total_bytes > max_bytes {
                 return Err(CodecError::LimitExceeded {
                     detail: "block uncompressed size exceeds MAX_BLOCK_UNCOMPRESSED_BYTES",
@@ -248,7 +249,8 @@ impl<'a, O: ColumnOffset> FlatRows<'a, O> {
                         detail: "row byte length exceeds MAX_BLOCK_UNCOMPRESSED_BYTES",
                     });
                 }
-                total_bytes = total_bytes.saturating_add(row_len);
+                // Cannot overflow: both terms are at most `max_bytes` (a `u32`).
+                total_bytes += row_len;
                 if total_bytes > max_bytes {
                     return Err(CodecError::LimitExceeded {
                         detail: "block uncompressed size exceeds MAX_BLOCK_UNCOMPRESSED_BYTES",

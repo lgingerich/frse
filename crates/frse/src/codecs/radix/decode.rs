@@ -414,6 +414,14 @@ pub(crate) fn decode_radix64_simd<S: Simd>(
         in_pos += 12;
         out_pos += 16;
     }
+    if out_pos < decoded_len {
+        // The scalar tail needs six packed bits per remaining byte; fewer would silently decode
+        // missing input as digit 0. Checked once per row, not per byte.
+        assert!(
+            in_pos * 8 + (decoded_len - out_pos) * 6 <= compressed_len * 8,
+            "the packed row holds six bits for every byte the tail decodes"
+        );
+    }
     let mut bit_buf = 0u32;
     let mut bits_buffered = 0u32;
     while out_pos < decoded_len {
@@ -424,7 +432,7 @@ pub(crate) fn decode_radix64_simd<S: Simd>(
         }
         dst[out_pos] = alphabet.table[(bit_buf & 0x3F) as usize];
         bit_buf >>= 6;
-        bits_buffered = bits_buffered.saturating_sub(6);
+        bits_buffered -= 6;
         out_pos += 1;
     }
 }

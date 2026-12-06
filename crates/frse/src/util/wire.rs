@@ -424,7 +424,11 @@ pub(crate) fn packed_u32_lens_wire_bytes(offsets: &[u32]) -> usize {
 /// prefix-sum `sample_offsets` array (exact when `sample_offsets.len() == full_count + 1`).
 #[must_use]
 pub(crate) fn estimate_packed_u32_lens_scaled(sample_offsets: &[u32], full_count: usize) -> usize {
-    let sample_count = sample_offsets.len().saturating_sub(1);
+    assert!(
+        !sample_offsets.is_empty(),
+        "a prefix-sum offsets array starts with offsets[0]"
+    );
+    let sample_count = sample_offsets.len() - 1;
     if full_count == 0 {
         return 0;
     }
@@ -464,9 +468,7 @@ pub(crate) fn estimate_packed_u32_lens_scaled(sample_offsets: &[u32], full_count
         let proj_exc = if target_len == group_len {
             exc_count
         } else {
-            (exc_count * target_len)
-                .div_ceil(group_len.max(1))
-                .min(target_len)
+            (exc_count * target_len).div_ceil(group_len).min(target_len)
         };
         total_group_bytes +=
             packed_or_sparse_group_wire_bytes(target_len, min_val, max_val, proj_exc);
@@ -475,9 +477,8 @@ pub(crate) fn estimate_packed_u32_lens_scaled(sample_offsets: &[u32], full_count
     }
     let avg_full_group = (total_group_bytes as f64) / (group_count as f64);
     if full_count <= PACKED_GROUP_SIZE {
-        return ((avg_full_group * (full_count as f64)) / (PACKED_GROUP_SIZE as f64))
-            .ceil()
-            .max(1.0) as usize;
+        return ((avg_full_group * (full_count as f64)) / (PACKED_GROUP_SIZE as f64)).ceil()
+            as usize;
     }
     let full_groups = (full_count as f64) / (PACKED_GROUP_SIZE as f64);
     PACKED_PAYLOAD_LEN_BYTES + (avg_full_group * full_groups).round() as usize
@@ -520,7 +521,7 @@ pub(crate) fn estimate_packed_u32_slice_scaled(sample_values: &[u32], full_count
             exc_count
         } else {
             (exc_count * target_len)
-                .div_ceil(chunk.len().max(1))
+                .div_ceil(chunk.len())
                 .min(target_len)
         };
         total_group_bytes +=
@@ -529,9 +530,8 @@ pub(crate) fn estimate_packed_u32_slice_scaled(sample_values: &[u32], full_count
     }
     let avg_full_group = (total_group_bytes as f64) / (group_count as f64);
     if full_count <= PACKED_GROUP_SIZE {
-        return ((avg_full_group * (full_count as f64)) / (PACKED_GROUP_SIZE as f64))
-            .ceil()
-            .max(1.0) as usize;
+        return ((avg_full_group * (full_count as f64)) / (PACKED_GROUP_SIZE as f64)).ceil()
+            as usize;
     }
     let full_groups = (full_count as f64) / (PACKED_GROUP_SIZE as f64);
     PACKED_PAYLOAD_LEN_BYTES + (avg_full_group * full_groups).round() as usize
@@ -787,7 +787,11 @@ pub(crate) fn write_packed_u16_slice(values: &[u16], out: &mut impl WireSink) {
 
 /// Write prefix-sum offsets as 64-element FOR mini-block element lengths (`offsets[i+1] - offsets[i]`).
 pub(crate) fn write_packed_u32_lens(offsets: &[u32], out: &mut impl WireSink) {
-    let count = offsets.len().saturating_sub(1);
+    assert!(
+        !offsets.is_empty(),
+        "a prefix-sum offsets array starts with offsets[0]"
+    );
+    let count = offsets.len() - 1;
     if count == 0 {
         return;
     }

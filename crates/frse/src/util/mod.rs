@@ -19,9 +19,11 @@ use crate::config::VEC_SHRINK_SLACK_BYTES;
 /// Reclaim excess heap capacity from a finished `Vec` when slack exceeds `max(len/8, 256B)`.
 #[inline]
 pub(crate) fn shrink_if_oversized<T>(vec: &mut Vec<T>) {
-    let elem_size = std::mem::size_of::<T>().max(1);
+    const { assert!(size_of::<T>() > 0, "zero-sized vectors never allocate") };
+    let elem_size = size_of::<T>();
     let slack = (vec.len() >> 3).max(VEC_SHRINK_SLACK_BYTES / elem_size);
-    if vec.capacity() > vec.len().saturating_add(slack) {
+    // Cannot overflow: a non-zero-sized `Vec` holds at most `isize::MAX` elements.
+    if vec.capacity() > vec.len() + slack {
         vec.shrink_to_fit();
     }
 }

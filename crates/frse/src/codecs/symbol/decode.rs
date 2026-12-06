@@ -1,5 +1,18 @@
 //! Fixed-size 16B-stride `fearless_simd` and branchless random-access decoders for `SymbolWidth::U8`
 //! and continuous bit-packed `SymbolWidth::U12`.
+//!
+//! # Trust requirement
+//!
+//! The fast decoders take codes straight from the payload: `U12` paths mask each code with
+//! `& (N - 1)` so LLVM can drop table bounds checks, and `U8` codes index the 256-entry table
+//! directly. Either is a no-op on valid streams, where every code is `< symbol_count`, and silent
+//! repair (wrong bytes, no error) on any other. Every stream these decoders see is valid:
+//! encoder output by construction (`SymbolEncoder::checked_code`), row payloads because
+//! `FrseBlock::from_bytes` runs `SymbolTable::validate_rows_stream` before building a block, and
+//! compressed anchor tables because they go through `SymbolTable::decode_checked`.
+//! `FrseBlockRef` (including `from_bytes_trusted`) never decodes symbol payloads itself; it reaches
+//! them only through `as_block`, which runs `from_bytes`. A new path that builds a block from
+//! unvalidated symbol payloads must validate them first.
 
 use std::ops::Range;
 
@@ -29,6 +42,7 @@ fn unpack_u8_quad(chunk: [u8; 4]) -> [usize; 4] {
 /// no-op on valid streams while letting LLVM statically elide table bounds checks.
 #[inline(always)]
 fn unpack_u12_quad<const N: usize>(chunk: [u8; 8], bit_shift: usize) -> [usize; 4] {
+    // Trusted-stream mask: a no-op on validated codes (see the `decode.rs` module docs).
     let mask = (N - 1) as u64;
     let word = u64::from_le_bytes(chunk) >> bit_shift;
     [
@@ -344,6 +358,7 @@ impl SymbolTable {
         dst: &mut [u8],
     ) -> usize {
         let (table, lens) = self.tables_const::<N>();
+        // Trusted-stream mask: a no-op on validated codes (see the `decode.rs` module docs).
         let mask = N - 1;
         let mut token_idx = token_start;
         let bit_shift = (token_idx & 1) * 4;
@@ -390,6 +405,7 @@ impl SymbolTable {
         dst: &mut [u8],
     ) -> usize {
         let (table, lens) = self.tables_const::<N>();
+        // Trusted-stream mask: a no-op on validated codes (see the `decode.rs` module docs).
         let mask32 = (N - 1) as u32;
         let mask = N - 1;
         let mut token_idx = token_start;
@@ -539,6 +555,7 @@ impl SymbolTable {
         dst: &mut [u8],
     ) -> usize {
         let (table, lens) = self.tables_const::<N>();
+        // Trusted-stream mask: a no-op on validated codes (see the `decode.rs` module docs).
         let mask32 = (N - 1) as u32;
         let mask = N - 1;
         let mut token_idx = token_start;
@@ -877,6 +894,7 @@ impl SymbolTable {
         mut pos: usize,
     ) {
         let (table, lens) = self.tables_const::<N>();
+        // Trusted-stream mask: a no-op on validated codes (see the `decode.rs` module docs).
         let mask = N - 1;
         let bit_shift = (token_idx & 1) * 4;
         let mut byte_pos = (token_idx * 3) >> 1;

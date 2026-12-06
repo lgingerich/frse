@@ -440,6 +440,7 @@ impl FrseBlockArrowExt for FrseBlock {
             let mut id_chunk = [0u32; 64];
             let mut row_pos = range.start;
             while row_pos < range.end {
+                // Saturating is exact here: the chunk end is clamped to `range.end` anyway.
                 let chunk_end = row_pos.saturating_add(64).min(range.end);
                 let chunk_len = (chunk_end - row_pos) as usize;
                 export.unpack_ids_range(row_pos..chunk_end, &mut id_chunk[..chunk_len])?;
@@ -619,7 +620,10 @@ fn build_dictionary_views(export: &WholeDictionaryExport<'_>) -> Vec<u128> {
 }
 
 fn build_views_from_u32_offsets(data: &[u8], offsets: &[u32]) -> Vec<u128> {
-    let row_count = offsets.len().saturating_sub(1);
+    let row_count = offsets
+        .len()
+        .checked_sub(1)
+        .expect("decoded row offsets are a prefix-sum array that starts with offsets[0]");
     let mut views = Vec::with_capacity(row_count);
     for row_idx in 0..row_count {
         views.push(encode_byte_view(
@@ -647,6 +651,7 @@ fn build_block_views(block: &FrseBlock) -> Result<(Vec<u128>, Vec<Buffer>), Code
         let mut id_chunk = [0u32; 64];
         let mut row_pos = 0u32;
         while row_pos < num_rows {
+            // Saturating is exact here: the chunk end is clamped to `num_rows` anyway.
             let chunk_end = row_pos.saturating_add(64).min(num_rows);
             let chunk_len = (chunk_end - row_pos) as usize;
             export.unpack_ids_range(row_pos..chunk_end, &mut id_chunk[..chunk_len])?;

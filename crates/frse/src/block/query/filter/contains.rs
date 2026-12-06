@@ -98,6 +98,8 @@ impl FrseBlock {
             ResidualData::Symbol { dict, .. } => Some(dict.build_nfa_filter(needle)),
             _ => None,
         };
+        // Mirrors `build_nfa_filter`: the NFA tracks at most the needle's last 16 bytes, and a
+        // shorter needle is used whole.
         let tail_pattern = &needle[needle_len.saturating_sub(16)..];
         let anchor_count = prefix_frame.anchors.count();
         let mut anchor_states = Vec::with_capacity(anchor_count);
@@ -391,7 +393,8 @@ fn filter_contains_direct_radix64(
                 let dst: &mut [u8] = if row_byte_len <= STACK_ROW_MAX {
                     &mut stack_buf
                 } else {
-                    let needed_capacity = row_byte_len.saturating_add(DECODE_BUFFER_PADDING as usize);
+                    // Cannot overflow: row lengths are `u32` differences (`config.rs` const assert).
+                    let needed_capacity = row_byte_len + DECODE_BUFFER_PADDING as usize;
                     if heap_buf.len() < needed_capacity {
                         heap_buf.resize(needed_capacity, 0);
                     }

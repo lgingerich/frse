@@ -41,8 +41,7 @@ thread_local! {
 pub(crate) type SymbolScratchSlot = Option<Box<SymbolTrainScratch>>;
 
 /// Run `callback` with either an explicit caller-owned [`SymbolScratchSlot`] (touching zero TLS and
-/// allocating lazily on first use) or the lazily allocated thread-local scratch (using
-/// `try_borrow_mut` for re-entrancy safety).
+/// allocating lazily on first use) or the lazily allocated thread-local scratch.
 pub(crate) fn with_symbol_scratch<R>(
     explicit: Option<&mut SymbolScratchSlot>,
     callback: impl FnOnce(&mut SymbolTrainScratch) -> R,
@@ -52,19 +51,19 @@ pub(crate) fn with_symbol_scratch<R>(
         return callback(scratch);
     }
     SYM_SCRATCH.with(|cell| {
-        if let Ok(mut guard) = cell.try_borrow_mut() {
-            let scratch = guard.get_or_insert_with(|| Box::new(SymbolTrainScratch::new()));
-            callback(scratch)
-        } else {
-            let mut fallback = SymbolTrainScratch::new();
-            callback(&mut fallback)
-        }
+        let mut guard = cell.try_borrow_mut().expect(
+            "no training or encoding path re-enters the thread-local symbol scratch while it is borrowed",
+        );
+        let scratch = guard.get_or_insert_with(|| Box::new(SymbolTrainScratch::new()));
+        callback(scratch)
     })
 }
 
 /// Release the current thread's lazily allocated symbol training/encoding scratch buffer.
 pub(crate) fn release_symbol_thread_scratch() {
     SYM_SCRATCH.with(|cell| {
+        // `try_borrow_mut` rather than a panicking borrow: if this runs while the scratch is
+        // borrowed (e.g. from a drop during unwind), skipping the release avoids a double panic.
         if let Ok(mut guard) = cell.try_borrow_mut() {
             *guard = None;
         }
@@ -332,7 +331,7 @@ impl SymbolTable {
             allow_u12,
         );
         let train_samples = &split_sample.train;
-        let train_scale = (total_raw as f64) / (split_sample.train_bytes.max(1) as f64);
+        let train_scale = (total_raw as f64) / (split_sample.train_bytes as f64);
         let (eval_samples, eval_scale, has_holdout) = if split_sample.val_bytes > 0 {
             (
                 split_sample.val.as_slice(),
@@ -701,7 +700,8 @@ fn sample_rows_strided<'a, R: RowSource<'a>>(
     // When `coprime_stride` rounds up (e.g. raw stride 2..5 -> 7), a single pass at offset 0
     // under-samples `combined_budget`. Stepping through disjoint phases `p * (stride / 2) % stride`
     // (guaranteed to visit all residues since `gcd(2k + 1, k) == 1`) fills the budget evenly
-    // without ever revisiting a row.
+    // without ever revisiting a row. With `stride == 1` there is one pass at phase 0, and the
+    // floor of 1 only keeps the step well defined.
     let phase_step = (stride / 2).max(1);
     for pass in 0..stride {
         let phase = (pass * phase_step) % stride;
@@ -778,12 +778,17 @@ fn collect_training_and_val_samples<'a, R: RowSource<'a>>(
     let combined_budget = train_budget + val_budget;
     let hard_cap = combined_budget + 4096;
 
-    let avg_chunk = (scanned_raw / valid_nonempty.max(1)).clamp(1, MAX_TRAINING_SAMPLE_CHUNK_BYTES);
+    assert!(
+        valid_nonempty > 0,
+        "train_impl returns early when no row has bytes"
+    );
+    let avg_chunk = (scanned_raw / valid_nonempty).clamp(1, MAX_TRAINING_SAMPLE_CHUNK_BYTES);
+    // Rows longer than the whole budget still yield one sampled item, not zero.
     let target_items = (combined_budget / avg_chunk).max(1);
     let stride = if valid_nonempty <= target_items {
         1
     } else {
-        coprime_stride((valid_nonempty / target_items).max(1))
+        coprime_stride(valid_nonempty / target_items)
     };
 
     let split = TrainingSplit {
@@ -836,6 +841,10 @@ fn collect_training_and_val_samples<'a, R: RowSource<'a>>(
         std::mem::swap(&mut split.train, &mut split.val);
         std::mem::swap(&mut split.train_bytes, &mut split.val_bytes);
     }
+    assert!(
+        split.train_bytes > 0,
+        "some row has bytes (valid_nonempty > 0), and sampling takes rows until its budget is met"
+    );
 
     split
 }
@@ -1038,9 +1047,9 @@ fn run_generation_round(
                     });
                     continue;
                 }
+                // `live_count >= min_merge_count` (2) here, so `live_count - 1` cannot underflow.
                 if params.is_final_round
-                    && ((live_count.saturating_sub(1) as f64) * params.scale * 1.5
-                        <= (1 + merged_len) as f64)
+                    && (((live_count - 1) as f64) * params.scale * 1.5 <= (1 + merged_len) as f64)
                 {
                     continue;
                 }
@@ -1054,6 +1063,9 @@ fn run_generation_round(
                     next_bytes,
                     next_slices,
                 ) {
+                    // Heuristic remaining-count estimate: one occurrence can sit in two merged
+                    // pairs (as left and as right element), so the subtractions can exceed the
+                    // count; saturating at 0 ("no occurrences left") is the intended floor.
                     symbol_counts[usize::from(first)] =
                         symbol_counts[usize::from(first)].saturating_sub(live_count);
                     symbol_counts[usize::from(second)] =
@@ -1190,7 +1202,11 @@ fn select_top_u8_symbols(
 
     let mut u8_selected = Vec::with_capacity(256);
     u8_selected.extend_from_slice(&singles);
-    let slots = 256usize.saturating_sub(singles.len());
+    assert!(
+        singles.len() <= 256,
+        "a table holds each single-byte symbol at most once"
+    );
+    let slots = 256 - singles.len();
     for &(_, symbol_idx) in multis.iter().take(slots) {
         u8_selected.push(symbol_idx);
     }

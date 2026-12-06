@@ -124,7 +124,11 @@ struct WholeDictionaryDedup {
 /// Sort deduplicated `WholeDictionary` anchors in strict unsigned byte lexicographic order and
 /// remap `ids` accordingly. Skips sorting/copying when the anchors are already strictly ascending.
 fn sort_whole_dictionary_anchors(dedup: &mut WholeDictionaryDedup) {
-    let distinct = dedup.anchor_offsets.len().saturating_sub(1);
+    let distinct = dedup
+        .anchor_offsets
+        .len()
+        .checked_sub(1)
+        .expect("anchor_offsets is a prefix-sum array seeded with offsets[0]");
     if distinct <= 1 {
         return;
     }
@@ -218,9 +222,9 @@ impl FrseBlock {
             } else {
                 let next_distinct = anchor_offsets.len();
                 if next_distinct > max_distinct
+                    // Cannot overflow: both lengths are within the `u32` block byte limit.
                     || (next_distinct >= WHOLE_DICT_FALLBACK_MIN_ROWS
-                        && anchor_data.len().saturating_add(row.len())
-                            > WHOLE_DICT_MAX_ANCHOR_BYTES)
+                        && anchor_data.len() + row.len() > WHOLE_DICT_MAX_ANCHOR_BYTES)
                 {
                     return None;
                 }
@@ -403,6 +407,8 @@ impl FrseBlock {
                     continue;
                 }
                 let row = rows.row(row_idx);
+                // Prefix lengths are stored as `u16`. Clamping is lossless: a shorter shared
+                // prefix is still a prefix, and the remaining bytes go to the residual.
                 let prefix_len = lcp_len(anchor, row).min(usize::from(u16::MAX));
                 prefix_lens.push(prefix_len as u16);
                 total_residual_bytes += row.len() - prefix_len;

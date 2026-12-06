@@ -91,6 +91,15 @@ const fn packed_group_bytes(count: usize, bit_width: usize) -> usize {
     }
 }
 
+/// Wire bytes of one whole id (a Constant group's id or a Sparse group's base id) at `bit_width`.
+/// A width-0 table (one distinct id) still stores each id in one byte, so the floor of 1 is part
+/// of the wire format, not a divide-by-zero guard.
+#[inline]
+pub(crate) const fn id_byte_width(bit_width: usize) -> usize {
+    let bytes = bit_width.div_ceil(8);
+    if bytes == 0 { 1 } else { bytes }
+}
+
 #[inline]
 const fn sparse_group_wire_bytes(exc_count: usize, width: usize, id_bytes: usize) -> usize {
     id_bytes + 8 + packed_group_bytes(exc_count, width)
@@ -251,7 +260,7 @@ fn parse_and_precheck_wire<'a>(
         });
     }
     let width = usize::from(bit_width);
-    let id_bytes = width.div_ceil(8).max(1);
+    let id_bytes = id_byte_width(width);
 
     if !has_sparse {
         parse_classic_wire(reader, num_rows, bit_width, group_count, id_bytes)
@@ -538,7 +547,7 @@ impl MiniBlockIds {
         }
         let bit_width = id_bit_width(distinct);
         let width = usize::from(bit_width);
-        let id_bytes = width.div_ceil(8).max(1);
+        let id_bytes = id_byte_width(width);
         let group_count = ids.len().div_ceil(MINI_BLOCK_ROWS);
 
         let mut plans = Vec::with_capacity(group_count);
@@ -847,7 +856,7 @@ impl MiniBlockIds {
 
     pub(crate) fn write_wire(&self, out: &mut impl WireSink) {
         let group_count = self.group_const.len();
-        let id_bytes = usize::from(self.bit_width).div_ceil(8).max(1);
+        let id_bytes = id_byte_width(usize::from(self.bit_width));
         if self.group_sparse_mask.is_empty() {
             out.push_byte(self.bit_width);
             out.write_u32_le(group_count as u32);
