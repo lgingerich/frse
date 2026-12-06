@@ -360,9 +360,9 @@ const fn packed_or_sparse_group_wire_bytes(
 /// Largest wire size of one group of `group_len` values that all lie in `[min_val, max_val]`.
 ///
 /// A group's local minimum `low` sets its base width (`0`, `1`, `2`, or `4` bytes) and its widest
-/// delta (`max_val - low`). Within one base-width tier the smallest `low` has the widest delta, so
-/// the worst case is at `min_val` or at a tier start (`1`, `256`, `65_536`) inside the range. Sparse
-/// FOR is only chosen when strictly smaller than dense, so the dense size bounds both.
+/// delta (`max_val - low`). Within one base-width tier the smallest `low` has the widest delta,
+/// so the worst case is at `min_val` or at a tier start (`1`, `256`, `65_536`) inside the range.
+/// Sparse FOR is only chosen when strictly smaller than dense, so the dense size bounds both.
 const fn packed_group_wire_bytes_bound(group_len: usize, min_val: u32, max_val: u32) -> usize {
     const TIER_STARTS: [u32; 3] = [1, 256, 65_536];
     let mut bound = packed_group_wire_bytes(group_len, min_val, max_val);

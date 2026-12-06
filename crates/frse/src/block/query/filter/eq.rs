@@ -423,7 +423,7 @@ impl FrseBlock {
                     );
                     lookup.contains(&stack_buf[..decoded_len])
                 } else {
-                    // Cannot overflow: row lengths are `u32` differences (`config.rs` const assert).
+                    // Cannot overflow: a `u32` row length plus padding (`config.rs` const assert).
                     let needed_capacity = row_byte_len + DECODE_BUFFER_PADDING as usize;
                     if heap_buf.len() < needed_capacity {
                         heap_buf.resize(needed_capacity, 0);

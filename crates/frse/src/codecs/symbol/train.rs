@@ -51,9 +51,9 @@ pub(crate) fn with_symbol_scratch<R>(
         return callback(scratch);
     }
     SYM_SCRATCH.with(|cell| {
-        let mut guard = cell.try_borrow_mut().expect(
-            "no training or encoding path re-enters the thread-local symbol scratch while it is borrowed",
-        );
+        let mut guard = cell
+            .try_borrow_mut()
+            .expect("no training or encoding path re-enters the thread-local symbol scratch");
         let scratch = guard.get_or_insert_with(|| Box::new(SymbolTrainScratch::new()));
         callback(scratch)
     })

@@ -234,7 +234,7 @@ impl SymbolTable {
             SymbolWidth::U8 => compressed_len as u64,
             SymbolWidth::U12 => ((compressed_len as u64) * 2) / 3,
         };
-        // Saturating keeps the result an upper bound; only a payload near 2^60 bytes could reach it.
+        // Saturating keeps this an upper bound; only a payload near 2^60 bytes reaches it.
         max_tokens.saturating_mul(self.max_len as u64)
     }
 
