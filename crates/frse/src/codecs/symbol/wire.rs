@@ -10,6 +10,7 @@ use super::{
 use crate::errors::CodecError;
 use crate::util::bytes::siphash24_128;
 use crate::util::wire::{CountingSink, WireReader, WireSink};
+use crate::util::{narrow, u64_to_usize};
 
 const SEED_MAGIC: &[u8; 4] = b"FSD1";
 
@@ -17,7 +18,7 @@ impl SeedDictionary {
     /// Serialize this seed dictionary into a self-describing byte stream.
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.compressed_bytes() as usize);
+        let mut out = Vec::with_capacity(u64_to_usize(self.compressed_bytes()));
         self.write_wire(&mut out);
         out
     }
@@ -56,7 +57,7 @@ impl SeedDictionary {
     pub fn compressed_bytes(&self) -> u64 {
         let mut sink = CountingSink::default();
         self.write_wire(&mut sink);
-        sink.0
+        sink.written_bytes()
     }
 }
 
@@ -87,7 +88,7 @@ impl SymbolTable {
     pub(crate) fn wire_bytes(&self) -> usize {
         let mut sink = CountingSink::default();
         self.write_wire(&mut sink);
-        sink.0 as usize
+        u64_to_usize(sink.written_bytes())
     }
 
     /// Deterministic 128-bit SipHash-2-4 fingerprint over the canonical wire representation.
@@ -237,7 +238,7 @@ impl SymbolTable {
             width,
             lens_pad,
             table16,
-            symbol_count: symbol_count as u16,
+            symbol_count: narrow(symbol_count),
             max_len,
         })
     }

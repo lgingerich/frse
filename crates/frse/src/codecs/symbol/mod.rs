@@ -215,13 +215,14 @@ impl SymbolTable {
         self.table16.len()
     }
 
-    /// Packed payload byte length for `total_tokens` continuous symbols (overflow-safe on 32-bit).
+    /// Packed payload byte length for `total_tokens` continuous symbols.
     #[inline(always)]
     #[must_use]
     pub(crate) const fn payload_byte_len(&self, total_tokens: usize) -> usize {
         match self.width {
             SymbolWidth::U8 => total_tokens,
-            SymbolWidth::U12 => ((total_tokens as u64 * 3).div_ceil(2)) as usize,
+            // `ceil(1.5 * total_tokens)` (12 bits per token), written so it cannot overflow.
+            SymbolWidth::U12 => total_tokens + total_tokens.div_ceil(2),
         }
     }
 

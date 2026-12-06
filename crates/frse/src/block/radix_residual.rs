@@ -15,6 +15,7 @@ use crate::codecs::radix::{
 };
 
 use super::{ResidualMode, skeleton_row_span};
+use crate::util::narrow;
 
 /// Bounded-alphabet SIMD bit-packing residual payload (`SkeletonNibble16`, `Nibble16`, `Radix64`).
 #[derive(Debug, Clone)]
@@ -243,7 +244,9 @@ impl RadixResidual {
                         dst,
                     );
                 } else if copy_exception
-                    && let Some(raw) = exceptions.as_deref().and_then(|exc| exc.get(row_idx))
+                    && let Some(raw) = exceptions
+                        .as_deref()
+                        .and_then(|exc| exc.get(narrow(row_idx)))
                 {
                     dst[..raw.len()].copy_from_slice(raw);
                 } else {
@@ -275,7 +278,9 @@ impl RadixResidual {
                         dst,
                     );
                 } else if copy_exception
-                    && let Some(raw) = exceptions.as_deref().and_then(|exc| exc.get(row_idx))
+                    && let Some(raw) = exceptions
+                        .as_deref()
+                        .and_then(|exc| exc.get(narrow(row_idx)))
                 {
                     dst[..raw.len()].copy_from_slice(raw);
                 } else {
@@ -314,7 +319,9 @@ impl RadixResidual {
                         dst,
                     );
                 } else if copy_exception
-                    && let Some(raw) = exceptions.as_deref().and_then(|exc| exc.get(row_idx))
+                    && let Some(raw) = exceptions
+                        .as_deref()
+                        .and_then(|exc| exc.get(narrow(row_idx)))
                 {
                     dst[..raw.len()].copy_from_slice(raw);
                 } else if packed_len == 0 && residual_len == total_len {
@@ -348,7 +355,7 @@ impl RadixResidual {
                     offsets[row_id] == offsets[row_id + 1]
                 }
             };
-            if is_empty_packed && let Some(raw) = exc_store.get(row_id) {
+            if is_empty_packed && let Some(raw) = exc_store.get(narrow(row_id)) {
                 dst[..raw.len()].copy_from_slice(raw);
                 return;
             }
@@ -479,7 +486,7 @@ impl<A: PackedAlphabet> PackedResidual<A> {
         if payload_start == payload_end {
             self.exceptions
                 .as_deref()
-                .and_then(|exc_store| exc_store.get(row_id))
+                .and_then(|exc_store| exc_store.get(narrow(row_id)))
                 .is_some_and(|raw| raw == remaining)
         } else {
             let compressed = &self.payload[payload_start..payload_end];
@@ -503,7 +510,7 @@ impl<A: PackedAlphabet> PackedResidual<A> {
         if payload_start == payload_end {
             self.exceptions
                 .as_deref()
-                .and_then(|exc_store| exc_store.get(row_id))
+                .and_then(|exc_store| exc_store.get(narrow(row_id)))
                 .is_some_and(|raw| raw.starts_with(remaining))
         } else {
             let compressed = &self.payload[payload_start..payload_end];
@@ -533,7 +540,7 @@ impl<A: PackedAlphabet> PackedResidual<A> {
         if payload_start == payload_end {
             self.exceptions
                 .as_deref()
-                .and_then(|exc_store| exc_store.get(row_id))
+                .and_then(|exc_store| exc_store.get(narrow(row_id)))
                 .is_some_and(|raw| {
                     if exact {
                         raw == target
@@ -570,7 +577,7 @@ impl<A: PackedAlphabet> PackedResidual<A> {
             return self
                 .exceptions
                 .as_deref()
-                .and_then(|exc_store| exc_store.get(row_id))
+                .and_then(|exc_store| exc_store.get(narrow(row_id)))
                 .map(|raw| raw.cmp(remaining_bound));
         }
         let compressed = &self.payload[payload_start..payload_end];

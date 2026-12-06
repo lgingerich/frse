@@ -19,6 +19,7 @@ use crate::codecs::symbol::{
 use crate::errors::RowError;
 use crate::util::bitmap::{ActiveRows, init_bitmap, set_bit};
 use crate::util::bytes::{lcp_len, next_prefix_upper_bound};
+use crate::util::narrow;
 
 impl FrseBlock {
     /// Vectorized compressed-domain prefix filter (`row.starts_with(prefix)`) with optional
@@ -422,7 +423,7 @@ fn filter_starts_with_direct_skeleton(
                 if payload_start == payload_end {
                     if packed_var_len == 0
                         && row_len(row_out_offsets, row_idx) == total_len
-                        && exceptions.and_then(|exc_store| exc_store.get(row_idx)).is_none()
+                        && exceptions.and_then(|exc_store| exc_store.get(narrow(row_idx))).is_none()
                     {
                         set_bit(output_bitmap, row_idx);
                     }
@@ -517,7 +518,7 @@ fn filter_ends_with_direct_skeleton(
                         && row_len(row_out_offsets, row_idx) == total_len
                         && exceptions
                             .as_deref()
-                            .and_then(|exc_store| exc_store.get(row_idx))
+                            .and_then(|exc_store| exc_store.get(narrow(row_idx)))
                             .is_none()
                     {
                         set_bit(output_bitmap, row_idx);

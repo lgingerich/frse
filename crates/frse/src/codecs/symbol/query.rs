@@ -16,6 +16,7 @@ use crate::util::bytes::{
     ascii_contains_ignore_case, ascii_eq_ignore_case, lcp_len, slice_contains,
 };
 use crate::util::narrow;
+use crate::util::u64_to_usize;
 
 /// Three-way first-token verdict for O(1) compressed-domain equality, prefix, and range filtering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,8 +76,9 @@ impl NfaFilter {
     #[inline(always)]
     fn step(transition: u64, state: &mut u32, hit: &mut u32) {
         *hit |= ((transition >> 56) as u32) | (*state & ((transition >> 32) as u32) & 0xFFFF);
-        *state = (((*state << ((transition >> 48) & 15)) & ((transition >> 16) as u32))
-            | (transition as u32))
+        // The result keeps 16 state bits, so only the low 16 bits of each field matter.
+        *state = (((*state << ((transition >> 48) & 15)) & (((transition >> 16) & 0xFFFF) as u32))
+            | ((transition & 0xFFFF) as u32))
             & 0xFFFF;
     }
 
@@ -215,7 +217,7 @@ impl NfaFilter {
         };
         // Trusted-stream mask: a no-op on validated codes (see the `decode.rs` module docs).
         let mask64 = (N - 1) as u64;
-        let mask32 = (N - 1) as u32;
+        let mask32: u32 = narrow(N - 1);
         let mask = N - 1;
         let mut hit = 0u32;
         let bit_shift = (token_idx & 1) * 4;
@@ -226,10 +228,10 @@ impl NfaFilter {
                 .and_then(|slice| slice.first_chunk::<8>())
         {
             let word = u64::from_le_bytes(*chunk) >> bit_shift;
-            let entry0 = table[(word & mask64) as usize];
-            let entry1 = table[((word >> 12) & mask64) as usize];
-            let entry2 = table[((word >> 24) & mask64) as usize];
-            let entry3 = table[((word >> 36) & mask64) as usize];
+            let entry0 = table[u64_to_usize(word & mask64)];
+            let entry1 = table[u64_to_usize((word >> 12) & mask64)];
+            let entry2 = table[u64_to_usize((word >> 24) & mask64)];
+            let entry3 = table[u64_to_usize((word >> 36) & mask64)];
             byte_pos += 6;
             token_idx += 4;
             if (entry0 | entry1 | entry2 | entry3) == 0 {
@@ -647,7 +649,7 @@ impl SymbolTable {
                         }
                     }
                     if cont_mask != 0 {
-                        shift = phrase_len as u8;
+                        shift = narrow(phrase_len);
                     }
                 }
             }

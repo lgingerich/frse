@@ -11,6 +11,7 @@ use super::index::{PhraseIndex, Short2Map, read_le_prefix8};
 use super::train::{SymbolScratchSlot, with_symbol_scratch};
 use super::{SymbolTable, SymbolWidth};
 use crate::util::input::RowSource;
+use crate::util::narrow;
 
 /// Zero-cost abstraction over the 2-byte symbol lookup table (`Short2Map` vs 64K direct LUT).
 trait Short2Lookup {
@@ -73,16 +74,16 @@ impl SymbolEncoder {
         let mut short2_entries: Vec<(u16, u16)> = Vec::with_capacity(symbol_count.min(512));
         let mut long_syms: Vec<(u8, u16)> = Vec::with_capacity(symbol_count);
 
-        for symbol_id in 0..symbol_count {
-            let len = dict.lens_pad[symbol_id];
-            let entry = &dict.table16[symbol_id];
+        for symbol_id in 0..dict.symbol_count {
+            let len = dict.lens_pad[usize::from(symbol_id)];
+            let entry = &dict.table16[usize::from(symbol_id)];
             if len == 1 {
-                single[usize::from(entry[0])] = symbol_id as u16;
+                single[usize::from(entry[0])] = symbol_id;
             } else if len == 2 {
                 let key = u16::from(entry[0]) | (u16::from(entry[1]) << 8);
-                short2_entries.push((key, symbol_id as u16));
+                short2_entries.push((key, symbol_id));
             } else if len >= 3 {
-                long_syms.push((len, symbol_id as u16));
+                long_syms.push((len, symbol_id));
             }
         }
 
@@ -184,12 +185,12 @@ impl SymbolEncoder {
             match self.table.width {
                 SymbolWidth::U8 => {
                     for row_idx in 0..rows.len() {
-                        row_token_offsets.push(payload.len() as u32);
+                        row_token_offsets.push(narrow(payload.len()));
                         if rows.is_valid(row_idx) {
                             self.encode_u8_with(rows.row(row_idx), lut, payload);
                         }
                     }
-                    row_token_offsets.push(payload.len() as u32);
+                    row_token_offsets.push(narrow(payload.len()));
                 }
                 SymbolWidth::U12 => {
                     let mut pending = None;
@@ -235,12 +236,12 @@ impl SymbolEncoder {
         let mut pos = 0usize;
         while pos + 8 <= src_len {
             let (len, code) = self.match_fast8(src, pos, short2);
-            out.push(self.checked_code(code) as u8);
+            out.push(narrow(self.checked_code(code)));
             pos += len;
         }
         while pos < src_len {
             let (len, code) = self.match_tail(src, pos, short2);
-            out.push(self.checked_code(code) as u8);
+            out.push(narrow(self.checked_code(code)));
             pos += len;
         }
     }
@@ -365,14 +366,16 @@ impl SymbolEncoder {
 
 #[inline(always)]
 fn push_u12_pair(code0: u16, code1: u16, out: &mut Vec<u8>) {
-    out.push(code0 as u8);
-    out.push(((code0 >> 8) as u8) | ((code1 as u8) << 4));
-    out.push((code1 >> 4) as u8);
+    // Codes are 12 bits (`checked_code`), packed LSB-first: 8 + 4 bits of `code0`, then
+    // 4 + 8 bits of `code1`.
+    out.push((code0 & 0xFF) as u8);
+    out.push(((code0 >> 8) as u8) | (((code1 & 0x0F) as u8) << 4));
+    out.push(((code1 >> 4) & 0xFF) as u8);
 }
 
 #[inline(always)]
 fn push_u12_single(code: u16, out: &mut Vec<u8>) {
-    out.push(code as u8);
+    out.push((code & 0xFF) as u8);
     out.push((code >> 8) as u8);
 }
 

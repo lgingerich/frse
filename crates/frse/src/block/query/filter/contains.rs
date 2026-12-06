@@ -18,6 +18,7 @@ use crate::config::DECODE_BUFFER_PADDING;
 use crate::errors::RowError;
 use crate::util::bitmap::{ActiveRows, init_bitmap, set_bit};
 use crate::util::bytes::{find_substring_pos, slice_contains};
+use crate::util::narrow;
 
 impl FrseBlock {
     /// Vectorized exact compressed-domain `CONTAINS(needle)` filter with optional selection-mask
@@ -321,7 +322,7 @@ fn filter_contains_direct_skeleton(
                 if payload_start == payload_end {
                     if packed_var_len == 0
                         && row_len(row_out_offsets, row_idx) == total_len
-                        && exceptions.and_then(|exc_store| exc_store.get(row_idx)).is_none()
+                        && exceptions.and_then(|exc_store| exc_store.get(narrow(row_idx))).is_none()
                         && slice_contains(&skeleton.template_bytes[..total_len], needle)
                     {
                         set_bit(output_bitmap, row_idx);

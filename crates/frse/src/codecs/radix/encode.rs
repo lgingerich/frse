@@ -5,6 +5,7 @@ use super::{Alphabet, Alphabet16, Alphabet64, RadixExceptions, SkeletonTemplate}
 use crate::config::RESIDUAL_PADDING_BYTES;
 use crate::util::bytes::{coprime_stride, mask_popcount};
 use crate::util::input::RowSource;
+use crate::util::narrow;
 use crate::util::shrink_if_oversized;
 
 impl<const N: usize> Alphabet<N> {
@@ -121,7 +122,8 @@ pub(crate) fn radix64_beats_ceiling<'a, R: RowSource<'a>>(
         }
         let row = rows.row(row_idx);
         if alphabet.covers(row) {
-            payload_bytes += ((row.len() as u64) * 6).div_ceil(8) as usize;
+            // Cannot overflow: a row is at most `u32::MAX` bytes and `usize` is 64 bits.
+            payload_bytes += (row.len() * 6).div_ceil(8);
         } else {
             if exception_ids.len() >= max_exception_rows
                 || exception_data_bytes + row.len() > max_exception_bytes
@@ -131,9 +133,9 @@ pub(crate) fn radix64_beats_ceiling<'a, R: RowSource<'a>>(
             if exception_offsets.is_empty() {
                 exception_offsets.push(0u32);
             }
-            exception_ids.push(row_idx as u32);
+            exception_ids.push(narrow(row_idx));
             exception_data_bytes += row.len();
-            exception_offsets.push(exception_data_bytes as u32);
+            exception_offsets.push(narrow(exception_data_bytes));
         }
     }
     let exception_wire = if exception_ids.is_empty() {
@@ -171,7 +173,7 @@ pub(crate) fn encode_with_pfor_exceptions<'a, R: RowSource<'a>>(
     let mut exception_data = Vec::new();
 
     for row_idx in 0..rows.len() {
-        offsets.push(payload.len() as u32);
+        offsets.push(narrow(payload.len()));
         if !rows.is_valid(row_idx) {
             continue;
         }
@@ -187,12 +189,12 @@ pub(crate) fn encode_with_pfor_exceptions<'a, R: RowSource<'a>>(
             if exception_offsets.is_empty() {
                 exception_offsets.push(0u32);
             }
-            exception_ids.push(row_idx as u32);
+            exception_ids.push(narrow(row_idx));
             exception_data.extend_from_slice(row);
-            exception_offsets.push(exception_data.len() as u32);
+            exception_offsets.push(narrow(exception_data.len()));
         }
     }
-    offsets.push(payload.len() as u32);
+    offsets.push(narrow(payload.len()));
 
     let exceptions = if exception_ids.is_empty() {
         None
@@ -627,7 +629,7 @@ fn discover_skeleton<'a, R: RowSource<'a>>(
         return None;
     }
 
-    let skeleton = SkeletonTemplate::from_parts(len as u8, template_bytes, const_mask);
+    let skeleton = SkeletonTemplate::from_parts(narrow(len), template_bytes, const_mask);
 
     // Collect variable-position byte frequencies across delimiter-matching sampled rows.
     let mut var_mask = [0u64; 4];
@@ -676,7 +678,7 @@ fn discover_skeleton<'a, R: RowSource<'a>>(
 
 /// Build a 256-bit mask of the `K` most frequent non-zero bytes (deterministic tie-break by byte).
 fn top_k_mask<const K: usize>(counts: &[u32; 256]) -> [u64; 4] {
-    let mut pairs: [(u32, u8); 256] = std::array::from_fn(|byte| (counts[byte], byte as u8));
+    let mut pairs: [(u32, u8); 256] = std::array::from_fn(|byte| (counts[byte], narrow(byte)));
     pairs.sort_unstable_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
     let mut mask = [0u64; 4];
     for &(count, byte) in pairs.iter().take(K) {

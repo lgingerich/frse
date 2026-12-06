@@ -4,7 +4,7 @@
 use crate::errors::CodecError;
 use crate::util::bitmap::BITMAP_WORD_BITS;
 use crate::util::wire::{WireReader, WireSink};
-use crate::util::{narrow, shrink_if_oversized};
+use crate::util::{low_u32, narrow, shrink_if_oversized};
 
 /// Number of rows per [`MiniBlockIds`] group (`2^MINI_BLOCK_ROW_SHIFT == 64`).
 ///
@@ -60,25 +60,25 @@ pub(crate) struct MiniBlockIds {
     /// Packed bytes padded with +8 trailing zero bytes for branchless 1-load `get()`.
     packed_data: Vec<u8>,
     packed_wire_len: u32,
-    id_mask: u64,
+    id_mask: u32,
 }
 
 #[inline]
-const fn bit_mask(bit_width: u8) -> u64 {
+const fn bit_mask(bit_width: u8) -> u32 {
     match bit_width {
         0 => 0,
-        32 => u32::MAX as u64,
-        width => (1u64 << width) - 1,
+        32 => u32::MAX,
+        width => (1u32 << width) - 1,
     }
 }
 
 /// Minimal bit width able to address `distinct` IDs (`0` when there is at most one ID).
 #[inline]
-const fn id_bit_width(distinct: usize) -> u8 {
+fn id_bit_width(distinct: usize) -> u8 {
     if distinct <= 1 {
         0
     } else {
-        (usize::BITS - (distinct - 1).leading_zeros()) as u8
+        narrow(usize::BITS - (distinct - 1).leading_zeros())
     }
 }
 
@@ -120,7 +120,7 @@ fn decode_le_id(raw: &[u8]) -> u32 {
 #[inline]
 fn pack_ids_into(ids: impl Iterator<Item = u32>, width: usize, packed_data: &mut Vec<u8>) {
     if width == 8 {
-        packed_data.extend(ids.map(|id| id as u8));
+        packed_data.extend(ids.map(narrow::<u8, u32>));
         return;
     }
     let mut bit_buf = 0u64;
@@ -706,7 +706,7 @@ impl MiniBlockIds {
             packed[base + 6],
             packed[base + 7],
         ]);
-        ((word >> shift) & self.id_mask) as u32
+        low_u32(word >> shift) & self.id_mask
     }
 
     /// Look up the dictionary ID for `row_id` in strict `O(1)` time.
@@ -776,10 +776,10 @@ impl MiniBlockIds {
                     }
                     tail_word >> shift
                 };
-                buf[lane] = (word & mask) as u32;
-                buf[lane + 1] = ((word >> width) & mask) as u32;
-                buf[lane + 2] = ((word >> (width * 2)) & mask) as u32;
-                buf[lane + 3] = ((word >> (width * 3)) & mask) as u32;
+                buf[lane] = low_u32(word) & mask;
+                buf[lane + 1] = low_u32(word >> width) & mask;
+                buf[lane + 2] = low_u32(word >> (width * 2)) & mask;
+                buf[lane + 3] = low_u32(word >> (width * 3)) & mask;
                 bit_pos += width * 4;
             }
             return;
@@ -793,7 +793,7 @@ impl MiniBlockIds {
                 bits += 8;
                 byte_idx += 1;
             }
-            *slot = (bit_buf & mask) as u32;
+            *slot = low_u32(bit_buf) & mask;
             bit_buf >>= width;
             bits -= width;
         }
@@ -859,7 +859,7 @@ impl MiniBlockIds {
         let id_bytes = id_byte_width(usize::from(self.bit_width));
         if self.group_sparse_mask.is_empty() {
             out.push_byte(self.bit_width);
-            out.write_u32_le(group_count as u32);
+            out.write_u32_le(narrow(group_count));
             let bitmap_bytes = group_count.div_ceil(8);
             for byte_idx in 0..bitmap_bytes {
                 let mut byte = 0u8;
@@ -882,7 +882,7 @@ impl MiniBlockIds {
         }
 
         out.push_byte(self.bit_width | SPARSE_MODE_FLAG);
-        out.write_u32_le(group_count as u32);
+        out.write_u32_le(narrow(group_count));
         let kind_table_bytes = group_count.div_ceil(4);
         for byte_idx in 0..kind_table_bytes {
             let mut byte = 0u8;
@@ -1046,7 +1046,7 @@ impl MiniBlockIds {
             group_sparse_mask,
             group_offsets,
             packed_data,
-            packed_wire_len: packed_len as u32,
+            packed_wire_len: narrow(packed_len),
             id_mask: bit_mask(bit_width),
         };
         if has_sparse || (!full_power_of_two && width != 8) {
@@ -1094,7 +1094,7 @@ impl MiniBlockIds {
                             detail: "mini-block constant ID out of anchor bounds",
                         });
                     }
-                    let group_bytes = anchor_len(id as usize)?.checked_mul(count as u32).ok_or(
+                    let group_bytes = anchor_len(id as usize)?.checked_mul(narrow(count)).ok_or(
                         CodecError::CorruptBlock {
                             detail: "WholeDictionary total uncompressed length overflow",
                         },
@@ -1116,7 +1116,7 @@ impl MiniBlockIds {
                     let exc_count = exc_mask.count_ones() as usize;
                     let base_count = count - exc_count;
                     let base_bytes = anchor_len(base_id as usize)?
-                        .checked_mul(base_count as u32)
+                        .checked_mul(narrow(base_count))
                         .ok_or(CodecError::CorruptBlock {
                             detail: "WholeDictionary total uncompressed length overflow",
                         })?;
@@ -1262,7 +1262,7 @@ fn sum_packed_slice_lengths(
             bits += 8;
             byte_idx += 1;
         }
-        let id = (bit_buf & mask) as usize;
+        let id = (low_u32(bit_buf) & mask) as usize;
         bit_buf >>= width;
         bits -= width;
         if id >= max_id {
@@ -1353,7 +1353,7 @@ mod tests {
                 mini.write_wire(&mut wire);
                 let mut counter = CountingSink::default();
                 mini.write_wire(&mut counter);
-                assert_eq!(wire.len() as u64, counter.0);
+                assert_eq!(wire.len() as u64, counter.written_bytes());
 
                 let mut reader = WireReader::new(&wire);
                 let Ok(decoded) = MiniBlockIds::read_wire(&mut reader, len, distinct) else {
@@ -1419,7 +1419,7 @@ mod tests {
                 assert_ne!(wire[0] & SPARSE_MODE_FLAG, 0);
                 let mut counter = CountingSink::default();
                 mini.write_wire(&mut counter);
-                assert_eq!(wire.len() as u64, counter.0);
+                assert_eq!(wire.len() as u64, counter.written_bytes());
 
                 // Verify strict wire savings over naive dense packing.
                 let width = usize::from(id_bit_width(distinct));

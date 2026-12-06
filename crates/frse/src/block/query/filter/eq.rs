@@ -15,6 +15,7 @@ use crate::codecs::symbol::{SymbolStream, Verdict, scan_symbol_verdicts, symbol_
 use crate::config::DECODE_BUFFER_PADDING;
 use crate::errors::RowError;
 use crate::util::bitmap::{ActiveRows, init_bitmap, set_bit};
+use crate::util::narrow;
 
 /// Maximum needle count for linear `IN` membership probing before building a `HashSet`.
 const LINEAR_IN_MAX: usize = 8;
@@ -515,7 +516,7 @@ fn filter_eq_direct_skeleton(
             } else if packed_var_len == 0
                 && row_len(row_out_offsets, row_idx) == total_len
                 && exceptions
-                    .and_then(|exc_store| exc_store.get(row_idx))
+                    .and_then(|exc_store| exc_store.get(narrow(row_idx)))
                     .is_none()
             {
                 set_bit(output_bitmap, row_idx);

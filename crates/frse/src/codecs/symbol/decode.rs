@@ -21,6 +21,8 @@ use fearless_simd::{Simd, prelude::*, u8x16};
 use super::{MAX_PHRASE_LEN, MAX_SYMS, SymbolTable, SymbolWidth};
 use crate::config::RESIDUAL_PADDING_BYTES;
 use crate::errors::CodecError;
+use crate::util::narrow;
+use crate::util::u64_to_usize;
 
 // The `U12` fast paths read codes in 8-byte words; padding keeps a row's last word in the payload.
 const _: () = assert!(RESIDUAL_PADDING_BYTES >= size_of::<u64>());
@@ -46,10 +48,10 @@ fn unpack_u12_quad<const N: usize>(chunk: [u8; 8], bit_shift: usize) -> [usize; 
     let mask = (N - 1) as u64;
     let word = u64::from_le_bytes(chunk) >> bit_shift;
     [
-        (word & mask) as usize,
-        ((word >> 12) & mask) as usize,
-        ((word >> 24) & mask) as usize,
-        ((word >> 36) & mask) as usize,
+        u64_to_usize(word & mask),
+        u64_to_usize((word >> 12) & mask),
+        u64_to_usize((word >> 24) & mask),
+        u64_to_usize((word >> 36) & mask),
     ]
 }
 
@@ -406,7 +408,7 @@ impl SymbolTable {
     ) -> usize {
         let (table, lens) = self.tables_const::<N>();
         // Trusted-stream mask: a no-op on validated codes (see the `decode.rs` module docs).
-        let mask32 = (N - 1) as u32;
+        let mask32: u32 = narrow(N - 1);
         let mask = N - 1;
         let mut token_idx = token_start;
         let bit_shift = (token_idx & 1) * 4;
@@ -556,7 +558,7 @@ impl SymbolTable {
     ) -> usize {
         let (table, lens) = self.tables_const::<N>();
         // Trusted-stream mask: a no-op on validated codes (see the `decode.rs` module docs).
-        let mask32 = (N - 1) as u32;
+        let mask32: u32 = narrow(N - 1);
         let mask = N - 1;
         let mut token_idx = token_start;
         let bit_shift = (token_idx & 1) * 4;

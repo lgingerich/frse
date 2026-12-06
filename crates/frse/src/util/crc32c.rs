@@ -5,9 +5,9 @@ const REVERSED_POLYNOMIAL: u32 = 0x82F6_3B78;
 
 const fn build_tables() -> [[u32; 256]; 8] {
     let mut tables = [[0u32; 256]; 8];
-    let mut byte_idx = 0usize;
-    while byte_idx < 256 {
-        let mut crc = byte_idx as u32;
+    let mut byte = 0u32;
+    while byte < 256 {
+        let mut crc = byte;
         let mut bit = 0;
         while bit < 8 {
             if (crc & 1) != 0 {
@@ -17,8 +17,8 @@ const fn build_tables() -> [[u32; 256]; 8] {
             }
             bit += 1;
         }
-        tables[0][byte_idx] = crc;
-        byte_idx += 1;
+        tables[0][byte as usize] = crc;
+        byte += 1;
     }
 
     let mut table_idx = 1usize;

@@ -290,18 +290,17 @@ impl PhraseIndex {
         scratch.overflow_pending.clear();
 
         for (id, span) in symbol_slices.iter().enumerate() {
-            let (offset, len) = (span.offset(), span.len());
-            if len == 2 {
-                let key =
-                    usize::from(table_bytes[offset]) | (usize::from(table_bytes[offset + 1]) << 8);
-                if scratch.short2[key] == u16::MAX {
-                    scratch.used2.push(key as u16);
+            // The trainer holds at most `MAX_SYMS` phrases, so ids fit a `u16` code.
+            let code: u16 = narrow(id);
+            if span.len == 2 {
+                let phrase = span.bytes(table_bytes);
+                let key = u16::from(phrase[0]) | (u16::from(phrase[1]) << 8);
+                if scratch.short2[usize::from(key)] == u16::MAX {
+                    scratch.used2.push(key);
                 }
-                scratch.short2[key] = id as u16;
-            } else if len >= 3 {
-                scratch
-                    .long_symbols
-                    .push((len as u8, id as u16, offset as u32));
+                scratch.short2[usize::from(key)] = code;
+            } else if span.len >= 3 {
+                scratch.long_symbols.push((span.len, code, span.offset));
             }
         }
         scratch
@@ -341,7 +340,7 @@ impl PhraseIndex {
         let slots = &mut self.hash3[bucket];
         if slots[0].len == 0 {
             if let Some(used_buckets) = used3 {
-                used_buckets.push(bucket as u16);
+                used_buckets.push(narrow(bucket));
             }
             self.bucket_nonempty[bucket >> 6] |= 1u64 << (bucket & 63);
         }
@@ -351,7 +350,7 @@ impl PhraseIndex {
                 return;
             }
         }
-        overflow_pending.push((bucket as u16, entry));
+        overflow_pending.push((narrow(bucket), entry));
     }
 
     fn finalize_overflow(&mut self, overflow_pending: &mut [(u16, HashSlot)]) {
@@ -372,7 +371,7 @@ impl PhraseIndex {
                 idx += 1;
             }
             let count = self.overflow.len() - start;
-            self.overflow_span[bucket] = (start as u16, count as u16);
+            self.overflow_span[bucket] = (narrow(start), narrow(count));
             self.hash3[bucket][3].has_overflow = 1;
         }
     }

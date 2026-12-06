@@ -334,7 +334,7 @@ impl FrseBlock {
     pub(super) fn compute_wire_bytes(&self) -> u64 {
         let mut sink = CountingSink::default();
         self.write_wire_body(&mut sink);
-        sink.0
+        sink.written_bytes()
             + if self.has_checksum {
                 WIRE_CHECKSUM_BYTES as u64
             } else {

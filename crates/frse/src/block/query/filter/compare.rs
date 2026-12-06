@@ -17,6 +17,7 @@ use crate::codecs::symbol::{
 use crate::errors::RowError;
 use crate::util::bitmap::{ActiveRows, clear_bit, init_bitmap, set_bit};
 use crate::util::bytes::lcp_len;
+use crate::util::narrow;
 
 /// The four ordered comparisons the range engine evaluates (`Eq`/`Ne` take the equality filters).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -629,7 +630,7 @@ fn filter_compare_direct_skeleton(
             if payload_start == payload_end {
                 if packed_var_len == 0
                     && row_len(row_out_offsets, row_idx) == total_len
-                    && exceptions.and_then(|exc_store| exc_store.get(row_idx)).is_none()
+                    && exceptions.and_then(|exc_store| exc_store.get(narrow(row_idx))).is_none()
                     && op.matches(skeleton.template_bytes[..total_len].cmp(bound))
                 {
                     set_bit(output_bitmap, row_idx);

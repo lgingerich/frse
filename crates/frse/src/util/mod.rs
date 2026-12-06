@@ -18,6 +18,15 @@ use std::fmt::Debug;
 
 use crate::config::VEC_SHRINK_SLACK_BYTES;
 
+/// Keep the low 32 bits of `value`.
+///
+/// The one deliberate `u64 -> u32` truncation, for bit-unpacking loops where a field mask
+/// applied afterwards bounds the result; it compiles to a plain register move.
+#[inline(always)]
+pub(crate) const fn low_u32(value: u64) -> u32 {
+    (value & 0xFFFF_FFFF) as u32
+}
+
 /// Widen a `u64` to `usize`.
 ///
 /// Lossless: the crate requires a 64-bit `usize` (const assert in `config.rs`), so the check
@@ -40,6 +49,28 @@ pub(crate) fn narrow<T: TryFrom<S>, S: Copy + Debug>(value: S) -> T {
         Ok(narrowed) => narrowed,
         Err(_) => narrow_failed(value),
     }
+}
+
+/// Convert a size estimate to `usize`, truncating toward zero like `as`.
+///
+/// Estimates are products of counts and positive scale factors, so a negative, NaN, or
+/// out-of-range value is a programmer error and panics instead of saturating. This is the one
+/// float-to-integer conversion in the crate (`std` has no checked one), hence the `allow`.
+#[inline]
+#[track_caller]
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "the asserts above the cast check sign and range"
+)]
+pub(crate) fn f64_to_usize(estimate: f64) -> usize {
+    assert!(
+        estimate >= 0.0,
+        "size estimates are non-negative (and not NaN)"
+    );
+    // `u64::MAX as f64` rounds up to 2^64, the first value that no longer fits.
+    assert!(estimate < u64::MAX as f64, "size estimates fit in 64 bits");
+    estimate as usize
 }
 
 #[cold]

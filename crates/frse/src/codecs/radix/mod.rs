@@ -26,6 +26,7 @@ use crate::util::wire::{
     CountingSink, WireReader, WireSink, read_packed_u32_lens, read_packed_u32_slice,
     write_packed_u32_lens, write_packed_u32_slice,
 };
+use crate::util::{narrow, u64_to_usize};
 
 /// Bounded `N`-byte alphabet (`16` for 4-bit nibbles, `64` for 6-bit radix) with inverse LUT
 /// (`255` = absent).
@@ -44,7 +45,7 @@ impl<const N: usize> Alphabet<N> {
         let mut inverse = [255u8; 256];
         for (digit, &byte) in table.iter().enumerate() {
             if inverse[usize::from(byte)] == 255 {
-                inverse[usize::from(byte)] = digit as u8;
+                inverse[usize::from(byte)] = narrow(digit);
             }
         }
         Self { table, inverse }
@@ -59,10 +60,10 @@ impl<const N: usize> Alphabet<N> {
         let mut table = [0u8; N];
         let mut inverse = [255u8; 256];
         let mut digit = 0usize;
-        for byte in 0u16..256 {
+        for byte in 0u8..=u8::MAX {
             if ((mask[usize::from(byte >> 6)] >> (byte & 63)) & 1) != 0 {
-                table[digit] = byte as u8;
-                inverse[usize::from(byte)] = digit as u8;
+                table[digit] = byte;
+                inverse[usize::from(byte)] = narrow(digit);
                 digit += 1;
             }
         }
@@ -266,8 +267,8 @@ impl RadixExceptions {
     /// the normal answer for clean rows, so `.ok()` on the search result is the intended mapping).
     #[inline]
     #[must_use]
-    pub(crate) fn get(&self, row_id: usize) -> Option<&[u8]> {
-        let idx = self.row_ids.binary_search(&(row_id as u32)).ok()?;
+    pub(crate) fn get(&self, row_id: u32) -> Option<&[u8]> {
+        let idx = self.row_ids.binary_search(&row_id).ok()?;
         let start = self.offsets[idx] as usize;
         let end = self.offsets[idx + 1] as usize;
         Some(&self.data[start..end])
@@ -295,7 +296,7 @@ impl RadixExceptions {
     pub(crate) fn wire_bytes_of(row_ids: &[u32], offsets: &[u32], data_len: usize) -> usize {
         let mut sink = CountingSink::default();
         Self::write_wire_parts(row_ids, offsets, &mut sink);
-        sink.0 as usize + data_len
+        u64_to_usize(sink.written_bytes()) + data_len
     }
 
     pub(crate) fn write_wire(&self, out: &mut impl WireSink) {
@@ -305,7 +306,7 @@ impl RadixExceptions {
 
     /// Everything [`Self::write_wire`] writes except the trailing data bytes.
     fn write_wire_parts(row_ids: &[u32], offsets: &[u32], out: &mut impl WireSink) {
-        out.write_u32_le(row_ids.len() as u32);
+        out.write_u32_le(narrow(row_ids.len()));
         write_packed_u32_slice(row_ids, out);
         write_packed_u32_lens(offsets, out);
     }
@@ -389,9 +390,9 @@ impl SkeletonTemplate {
                 output_source_indices[chunk][lane] = 64;
                 output_const_values[chunk][lane] = template_byte;
             } else {
-                output_source_indices[chunk][lane] = var_len as u8;
+                output_source_indices[chunk][lane] = narrow(var_len);
                 output_const_values[chunk][lane] = 0;
-                var_positions[var_len] = pos as u8;
+                var_positions[var_len] = narrow(pos);
                 var_len += 1;
             }
         }
@@ -400,7 +401,7 @@ impl SkeletonTemplate {
             total_len,
             template_bytes,
             const_mask,
-            var_len: var_len as u8,
+            var_len: narrow(var_len),
             var_positions,
             output_source_indices,
             output_const_values,
