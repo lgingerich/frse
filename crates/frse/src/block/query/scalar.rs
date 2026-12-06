@@ -33,7 +33,7 @@ impl FrseBlock {
         if row_id >= self.num_rows {
             return Err(RowError::out_of_bounds(row_id));
         }
-        Ok(self.row_byte_len(row_id as usize) as u32)
+        Ok(narrow(self.row_byte_len(row_id as usize)))
     }
 
     /// Byte length of `row_id`, which the caller guarantees is `< self.row_count()`.
@@ -350,7 +350,7 @@ impl FrseBlock {
                         batch_end += 1;
                     }
                     self.decode_range(
-                        batch_start as u32..batch_end as u32,
+                        narrow(batch_start)..narrow(batch_end),
                         &mut decoded_buf,
                         &mut batch_offsets,
                     )

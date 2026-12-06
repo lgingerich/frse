@@ -20,6 +20,7 @@ pub(super) use framed::{PrefixDecodeScratchSlot, release_decode_thread_scratch};
 use super::{BlockData, CodecScratch, FrseBlock, PrefixFrame, ResidualData, raw_row_span, row_len};
 use crate::config::DECODE_BUFFER_PADDING;
 use crate::errors::{CodecError, RowError};
+use crate::util::narrow;
 
 #[inline(always)]
 pub(super) fn split_quarters<T>(
@@ -240,7 +241,7 @@ impl FrseBlock {
             return Ok(None);
         }
         self.decode_valid_row_impl::<true>(row_id as usize, output)
-            .map(|len| Some(len as u32))
+            .map(|len| Some(narrow(len)))
     }
 
     /// Inner helper for `decode_row_into_slice`: the caller guarantees `row_id` is in bounds and
@@ -387,7 +388,7 @@ impl FrseBlock {
                 }
             }
         }
-        Ok(Some(total_len as u32))
+        Ok(Some(narrow(total_len)))
     }
 
     /// Strict `O(|row_i|)` random-access decode of a single row into a reusable `Vec<u8>`.

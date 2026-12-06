@@ -44,6 +44,7 @@ use crate::errors::{CodecError, RowError};
 use crate::util::bitmap::is_valid_bit;
 use crate::util::bytes::fnv1a_64;
 use crate::util::input::{ColumnOffset, FlatRows, SliceRows};
+use crate::util::narrow;
 
 pub(super) const WIRE_MAGIC: [u8; 4] = *b"FRSE";
 pub(super) const WIRE_VERSION: u8 = 1;
@@ -235,13 +236,13 @@ impl<'a> WholeDictionaryExport<'a> {
     /// Number of distinct dictionary entries.
     #[inline]
     #[must_use]
-    pub const fn dictionary_count(&self) -> u32 {
+    pub fn dictionary_count(&self) -> u32 {
         let count = self
             .dictionary_offsets
             .len()
             .checked_sub(1)
             .expect("anchor offsets are a prefix-sum array that starts with offsets[0]");
-        count as u32
+        narrow(count)
     }
 
     /// Borrow dictionary entry `dictionary_id`.
@@ -1147,7 +1148,7 @@ impl FrseBlock {
         match &self.data {
             BlockData::WholeDictionary { .. } => 0,
             BlockData::Framed { residuals, .. } => {
-                residuals.exceptions().map_or(0, |e| e.len() as u32)
+                residuals.exceptions().map_or(0, |e| narrow(e.len()))
             }
         }
     }

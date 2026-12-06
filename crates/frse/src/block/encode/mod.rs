@@ -25,6 +25,7 @@ use super::{BlockData, FrseBlock, ResidualData};
 use crate::codecs::symbol::{SeedDictionary, SymbolScratchSlot};
 use crate::config::CodecConfig;
 use crate::util::input::RowSource;
+use crate::util::narrow;
 
 /// Read-only encode settings threaded through anchor/residual selection and building: the codec
 /// configuration plus an optional cross-page symbol seed.
@@ -204,7 +205,7 @@ fn collect_row_offsets<'a, R: RowSource<'a>>(rows: &R) -> (Vec<u32>, usize) {
     let mut running_offset = 0u32;
     for row_idx in 0..rows.len() {
         if rows.is_valid(row_idx) {
-            running_offset += rows.row(row_idx).len() as u32;
+            running_offset += narrow::<u32, _>(rows.row(row_idx).len());
         }
         row_out_offsets.push(running_offset);
     }

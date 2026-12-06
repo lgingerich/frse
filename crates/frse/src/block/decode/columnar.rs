@@ -21,6 +21,7 @@ use crate::codecs::radix::RadixSimdRegisters;
 use crate::config::DECODE_BUFFER_PADDING;
 use crate::errors::{CodecError, RowError};
 use crate::util::bitmap::{copy_validity_indices, copy_validity_range};
+use crate::util::{narrow, u64_to_usize};
 
 /// Decode a `WholeDictionary` row range into `out` and 0-based `row_offsets`.
 fn decode_whole_dictionary_range(
@@ -69,8 +70,9 @@ fn decode_whole_dictionary_range(
         out.resize(needed, 0);
     }
 
-    // Pass 2: materialize bytes + 0-based offsets.
-    let mut write_pos = 0usize;
+    // Pass 2: materialize bytes + 0-based offsets. `write_pos` is `u32` (bounded by `total`)
+    // so the per-row offset push needs no conversion; it widens only to slice `out`.
+    let mut write_pos = 0u32;
     let mut row_pos = range.start;
     while row_pos < range.end {
         let group_idx = row_pos >> MINI_BLOCK_ROW_SHIFT;
@@ -80,11 +82,12 @@ fn decode_whole_dictionary_range(
         match ids.group_kind(group_idx) {
             GroupKind::Constant(const_id) => {
                 let slice = anchors.slice(const_id as usize);
-                let len = slice.len();
+                let len: u32 = narrow(slice.len());
                 for _ in 0..take {
-                    row_offsets.push(write_pos as u32);
+                    row_offsets.push(write_pos);
                     if len > 0 {
-                        out[write_pos..write_pos + len].copy_from_slice(slice);
+                        let pos = write_pos as usize;
+                        out[pos..pos + slice.len()].copy_from_slice(slice);
                         write_pos += len;
                     }
                 }
@@ -92,14 +95,14 @@ fn decode_whole_dictionary_range(
             kind @ (GroupKind::Packed | GroupKind::Sparse { .. }) => {
                 ids.unpack_group_ids(group_idx, group_len, kind, &mut group_ids);
                 for &anchor_id in &group_ids[lane..lane + take] {
-                    row_offsets.push(write_pos as u32);
-                    let anchor_start = anchors.offsets[anchor_id as usize] as usize;
-                    let len = anchors.offsets[anchor_id as usize + 1] as usize - anchor_start;
+                    row_offsets.push(write_pos);
+                    let anchor_start = anchors.offsets[anchor_id as usize];
+                    let len = anchors.offsets[anchor_id as usize + 1] - anchor_start;
                     if len > 0 {
                         copy_padded_slice(
-                            &anchors.data[anchor_start..],
-                            len,
-                            &mut out[write_pos..],
+                            &anchors.data[anchor_start as usize..],
+                            len as usize,
+                            &mut out[write_pos as usize..],
                         );
                         write_pos += len;
                     }
@@ -109,11 +112,11 @@ fn decode_whole_dictionary_range(
         row_pos += take;
     }
     assert_eq!(
-        write_pos, total,
+        write_pos as usize, total,
         "pass 2 writes exactly the bytes pass 1 counted from the same mini-block ids"
     );
-    row_offsets.push(write_pos as u32);
-    out.truncate(write_pos);
+    row_offsets.push(write_pos);
+    out.truncate(write_pos as usize);
 }
 
 /// Decode a single framed residual row using preloaded SIMD registers (no per-row dispatch!).
@@ -465,7 +468,7 @@ impl FrseBlock {
         let mut running_offset = 0u32;
         for &row_u32 in indices {
             // Cannot overflow: pass 1 bounded the sum of these lengths by `u32::MAX`.
-            running_offset += self.row_byte_len(row_u32 as usize) as u32;
+            running_offset += narrow::<u32, _>(self.row_byte_len(row_u32 as usize));
             row_offsets.push(running_offset);
         }
         if indices.is_empty() {
@@ -473,7 +476,7 @@ impl FrseBlock {
             return Ok(());
         }
 
-        let total = total_u64 as usize;
+        let total = u64_to_usize(total_u64);
         if total == 0 {
             output.clear();
             return Ok(());

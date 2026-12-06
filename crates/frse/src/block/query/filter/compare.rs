@@ -201,8 +201,8 @@ impl FrseBlock {
             filter_id_range_whole_dictionary(
                 ids,
                 anchors.count(),
-                lo as u32,
-                hi as u32,
+                lo,
+                hi,
                 active_rows,
                 output_bitmap,
             );
@@ -280,8 +280,8 @@ impl FrseBlock {
                 filter_id_range_whole_dictionary(
                     ids,
                     anchors.count(),
-                    lo as u32,
-                    hi as u32,
+                    lo,
+                    hi,
                     active_rows,
                     output_bitmap,
                 );

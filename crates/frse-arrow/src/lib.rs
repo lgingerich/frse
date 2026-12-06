@@ -384,7 +384,9 @@ impl FrseBlockArrowExt for FrseBlock {
         let dictionary_offsets: Vec<i32> = export
             .dictionary_offsets()
             .iter()
-            .map(|&offset| offset as i32)
+            .map(|&offset| {
+                i32::try_from(offset).expect("offsets end at the data length checked above")
+            })
             .collect();
         let values = StringArray::try_new(
             OffsetBuffer::new(ScalarBuffer::from(dictionary_offsets)),
@@ -740,7 +742,10 @@ fn u32_offsets_to_i32(offsets: Vec<u32>, data_len: usize) -> Result<OffsetBuffer
             detail: "decoded byte length exceeds Arrow Utf8 i32::MAX",
         });
     }
-    let i32_offsets: Vec<i32> = offsets.into_iter().map(|offset| offset as i32).collect();
+    let i32_offsets: Vec<i32> = offsets
+        .into_iter()
+        .map(|offset| i32::try_from(offset).expect("offsets end at data_len, checked above"))
+        .collect();
     Ok(OffsetBuffer::new(ScalarBuffer::from(i32_offsets)))
 }
 

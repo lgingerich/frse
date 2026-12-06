@@ -40,6 +40,7 @@ use crate::config::{DECODE_BUFFER_PADDING, DecodeLimits};
 use crate::errors::{CodecError, RowError};
 use crate::util::bitmap::is_valid_bit;
 use crate::util::crc32c::crc32c;
+use crate::util::u64_to_usize;
 use crate::util::wire::{BorrowedPackedU32, WireReader};
 
 /// Borrowed residual and framing metadata parsed in `O(1)` from the `FRSE` wire slice for
@@ -339,7 +340,7 @@ impl<'a> FrseBlockRef<'a> {
             |anchor_id| anchor_lens.get(anchor_id),
         )?;
         reader.finish()?;
-        Ok(total as u32)
+        Ok(total)
     }
 
     /// Returns `true` if this block carries a wire validity bitmap (`EXT_HAS_NULLS`).
@@ -845,7 +846,7 @@ fn parse_direct_borrowed_metadata<'a>(
                         detail: "clean skeleton payload length mismatch",
                     });
                 }
-                let slice = reader.read_bytes(payload_len as usize)?;
+                let slice = reader.read_bytes(u64_to_usize(payload_len))?;
                 reader.finish()?;
                 Some(slice)
             } else {

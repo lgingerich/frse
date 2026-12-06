@@ -8,6 +8,7 @@ use fearless_simd::{Level, dispatch, prelude::*, u8x16};
 
 use crate::codecs::mini_block::{GroupKind, MINI_BLOCK_ROWS, MiniBlockIds};
 use crate::util::bitmap::{ActiveRows, word_tail_mask};
+use crate::util::narrow;
 
 pub(super) fn filter_eq_whole_dictionary(
     anchors: &AnchorTable,
@@ -19,7 +20,7 @@ pub(super) fn filter_eq_whole_dictionary(
     let Ok(target_idx) = anchors.binary_search(needle) else {
         return;
     };
-    filter_id_eq_whole_dictionary(ids, target_idx as u32, active_rows, output_bitmap);
+    filter_id_eq_whole_dictionary(ids, narrow(target_idx), active_rows, output_bitmap);
 }
 
 fn filter_id_eq_whole_dictionary(
@@ -53,10 +54,10 @@ fn filter_id_eq_whole_dictionary(
                     GroupKind::Constant(_) => {}
                     GroupKind::Packed if count == MINI_BLOCK_ROWS => {
                         let group_bytes = ids.packed_u8_group(group_idx, MINI_BLOCK_ROWS);
-                        let mask0 = u64::from(u8x16::from_slice(simd, &group_bytes[0..16]).simd_eq(target_vec).to_bitmask() as u16);
-                        let mask1 = u64::from(u8x16::from_slice(simd, &group_bytes[16..32]).simd_eq(target_vec).to_bitmask() as u16);
-                        let mask2 = u64::from(u8x16::from_slice(simd, &group_bytes[32..48]).simd_eq(target_vec).to_bitmask() as u16);
-                        let mask3 = u64::from(u8x16::from_slice(simd, &group_bytes[48..64]).simd_eq(target_vec).to_bitmask() as u16);
+                        let mask0 = u8x16::from_slice(simd, &group_bytes[0..16]).simd_eq(target_vec).to_bitmask() & 0xFFFF;
+                        let mask1 = u8x16::from_slice(simd, &group_bytes[16..32]).simd_eq(target_vec).to_bitmask() & 0xFFFF;
+                        let mask2 = u8x16::from_slice(simd, &group_bytes[32..48]).simd_eq(target_vec).to_bitmask() & 0xFFFF;
+                        let mask3 = u8x16::from_slice(simd, &group_bytes[48..64]).simd_eq(target_vec).to_bitmask() & 0xFFFF;
                         *out_word = (mask0 | (mask1 << 16) | (mask2 << 32) | (mask3 << 48)) & active_bits;
                     }
                     GroupKind::Sparse { base_id, exc_mask } => {
@@ -221,11 +222,13 @@ fn match_sparse_id_range_general(
 pub(super) fn filter_id_range_whole_dictionary(
     ids: &MiniBlockIds,
     anchor_count: usize,
-    lo: u32,
-    hi: u32,
+    lo: usize,
+    hi: usize,
     active_rows: ActiveRows<'_>,
     output_bitmap: &mut [u64],
 ) {
+    // Anchor-table partition points: both are at most `anchor_count`, a `u32` id count.
+    let (lo, hi): (u32, u32) = (narrow(lo), narrow(hi));
     let num_rows = active_rows.num_rows();
     if lo >= hi {
         return;

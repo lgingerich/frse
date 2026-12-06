@@ -21,8 +21,8 @@ use crate::codecs::radix::{
 use crate::codecs::symbol::{SeedDictionary, SymbolEncoder, SymbolScratchSlot, SymbolTable};
 use crate::config::RESIDUAL_PADDING_BYTES;
 use crate::util::input::RowSource;
-use crate::util::shrink_if_oversized;
 use crate::util::wire::packed_u32_lens_wire_bytes;
+use crate::util::{narrow, shrink_if_oversized, u64_to_usize};
 
 /// Selected symbol dictionary & encoder (either a borrowed external [`SeedDictionary`] or a
 /// freshly trained per-block dictionary).
@@ -181,8 +181,8 @@ impl FrseBlock {
             _ => None,
         };
         let mut block = Self {
-            num_rows: num_rows as u32,
-            total_raw_bytes: total_raw_bytes as u32,
+            num_rows: narrow(num_rows),
+            total_raw_bytes: narrow(total_raw_bytes),
             validity,
             null_count,
             has_checksum,
@@ -367,7 +367,7 @@ pub(super) fn try_encode_radix64<'a, R: RowSource<'a>>(
     encode_radix64_with_alphabet(
         rows,
         total_raw_bytes,
-        est_payload as usize,
+        u64_to_usize(est_payload),
         ceiling_bytes,
         alphabet,
     )
@@ -417,7 +417,7 @@ pub(super) fn encode_symbol_or_radix64_or_raw<'a, R: RowSource<'a>>(
         let alphabet = refine_radix64_alphabet(candidate, residuals);
         if radix64_beats_ceiling(residuals, total_residual_bytes, ceiling, &alphabet) {
             drop(best_sym);
-            let est_payload = ((total_residual_bytes as u64) * 6).div_ceil(8) as usize;
+            let est_payload = (total_residual_bytes * 6).div_ceil(8);
             return encode_radix64_with_alphabet(
                 residuals,
                 total_residual_bytes,
@@ -446,12 +446,12 @@ pub(super) fn encode_symbol_or_radix64_or_raw<'a, R: RowSource<'a>>(
     } else {
         let mut row_offsets = Vec::with_capacity(residuals.len() + 1);
         for row_idx in 0..residuals.len() {
-            row_offsets.push(payload.len() as u32);
+            row_offsets.push(narrow(payload.len()));
             if residuals.is_valid(row_idx) {
                 payload.extend_from_slice(residuals.row(row_idx));
             }
         }
-        row_offsets.push(payload.len() as u32);
+        row_offsets.push(narrow(payload.len()));
         Some(row_offsets)
     };
     payload.resize(payload.len() + RESIDUAL_PADDING_BYTES, 0);

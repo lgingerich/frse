@@ -54,8 +54,8 @@ impl FrseBlock {
                 filter_id_range_whole_dictionary(
                     ids,
                     anchors.count(),
-                    lo as u32,
-                    hi as u32,
+                    lo,
+                    hi,
                     active_rows,
                     output_bitmap,
                 );
@@ -287,8 +287,7 @@ impl FrseBlock {
             let first_digit = alphabet.inverse[usize::from(prefix_needle[0])];
             let full_bytes = (prefix_len / 4) * 3;
             let tail_start = prefix_len & !3;
-            let mut packed_prefix =
-                Vec::with_capacity(((prefix_len as u64) * 6).div_ceil(8) as usize);
+            let mut packed_prefix = Vec::with_capacity((prefix_len * 6).div_ceil(8));
             alphabet.encode(prefix_needle, &mut packed_prefix);
             active_rows.for_each(|row_idx| {
                 let (payload_start, payload_end) =

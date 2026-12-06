@@ -233,8 +233,7 @@ impl FrseBlock {
             }
             ResidualData::Radix(RadixResidual::Radix64(residual)) => {
                 let packed = residual.alphabet.covers(needle).then(|| {
-                    let mut packed_buf =
-                        Vec::with_capacity(((needle_len as u64) * 6).div_ceil(8) as usize);
+                    let mut packed_buf = Vec::with_capacity((needle_len * 6).div_ceil(8));
                     if needle_len > 0 {
                         residual.alphabet.encode(needle, &mut packed_buf);
                     }

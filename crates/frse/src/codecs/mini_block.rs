@@ -1062,7 +1062,7 @@ impl MiniBlockIds {
         num_rows: usize,
         max_id: usize,
         anchor_len: impl Fn(usize) -> Result<u32, CodecError>,
-    ) -> Result<usize, CodecError> {
+    ) -> Result<u32, CodecError> {
         let ParsedMiniBlockWire {
             bit_width,
             has_sparse,
@@ -1156,7 +1156,7 @@ impl MiniBlockIds {
                 _ => unreachable!("kind tags were validated above"),
             }
         }
-        Ok(total_bytes as usize)
+        Ok(total_bytes)
     }
 
     fn validate_packed_and_sparse_ids(
@@ -1466,7 +1466,7 @@ mod tests {
                     })
                     .unwrap();
                 assert!(sum_reader.finish().is_ok());
-                assert_eq!(actual_sum, expected_sum);
+                assert_eq!(actual_sum as usize, expected_sum);
             }
         }
     }

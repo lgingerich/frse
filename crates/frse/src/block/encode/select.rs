@@ -20,7 +20,7 @@ use crate::util::wire::{
     estimate_packed_u32_lens_scaled, estimate_packed_u32_range, estimate_packed_u32_slice_scaled,
     packed_u32_slice_wire_bytes,
 };
-use crate::util::{narrow, u64_to_usize};
+use crate::util::{f64_to_usize, narrow, u64_to_usize};
 
 /// Owned `(SymbolTable, SymbolEncoder)` trained during full-block MDL probing that can be reused
 /// directly by the final block encoder without re-training.
@@ -171,7 +171,7 @@ pub(super) fn collect_anchor_sample<'a, R: RowSource<'a>>(rows: &R) -> AnchorSam
     let sampled_valid = radix_rows.len();
     let slot_lens: Vec<u32> = sample_slots
         .iter()
-        .map(|&(valid, row)| if valid { row.len() as u32 } else { 0 })
+        .map(|&(valid, row)| if valid { narrow(row.len()) } else { 0 })
         .collect();
     let mut byte_mask = [0u64; 4];
     let mut length_histogram = [0u16; 65];
@@ -194,7 +194,7 @@ pub(super) fn collect_anchor_sample<'a, R: RowSource<'a>>(rows: &R) -> AnchorSam
         let mut all_same = true;
         let mut maj_cand = first_bytes;
         let mut maj_bal = 0i32;
-        let chunk_id = chunk_idx as u16;
+        let chunk_id: u16 = narrow(chunk_idx);
 
         for &(valid, row) in chunk {
             if row != first_bytes {
@@ -336,12 +336,14 @@ fn extrapolate_whole_dictionary_cardinality(
         }
     };
 
-    let est_distinct = ((observed_unique as f64) + est_new)
-        .round()
-        .clamp(observed_unique as f64, max_distinct as f64) as usize;
+    let est_distinct = f64_to_usize(
+        ((observed_unique as f64) + est_new)
+            .round()
+            .clamp(observed_unique as f64, max_distinct as f64),
+    );
     let avg_singleton_len = (sample.singleton_bytes as f64) / singletons;
     let est_unique_bytes =
-        sample.unique_bytes as usize + (est_new * avg_singleton_len).round() as usize;
+        sample.unique_bytes as usize + f64_to_usize((est_new * avg_singleton_len).round());
     (est_distinct, est_unique_bytes)
 }
 
@@ -385,7 +387,7 @@ fn estimate_framed_residuals_wire<'s>(
     };
 
     // 1. Raw baseline (4B len prefix + raw residual payload).
-    let mut best_wire = 4 + ((total_sample_bytes as f64) * scale).round() as usize;
+    let mut best_wire = 4 + scale_bytes(total_sample_bytes, scale);
     let mut best_pays_sym = false;
 
     // 2. Radix4 (`SkeletonNibble16` / `Nibble16` + optional PFOR exceptions).
@@ -405,7 +407,7 @@ fn estimate_framed_residuals_wire<'s>(
                     None => residual_rows.len() * usize::from(skeleton.var_len).div_ceil(2),
                 };
                 let exc_bytes = exceptions.as_deref().map_or(0, RadixExceptions::wire_bytes);
-                meta_bytes + 4 + (((payload_bytes + exc_bytes) as f64) * scale).round() as usize
+                meta_bytes + 4 + scale_bytes(payload_bytes + exc_bytes, scale)
             }
             ResidualData::Radix(RadixResidual::Nibble16(PackedResidual {
                 offsets,
@@ -414,7 +416,7 @@ fn estimate_framed_residuals_wire<'s>(
             })) => {
                 let payload_bytes = offsets[residual_rows.len()] as usize;
                 let exc_bytes = exceptions.as_deref().map_or(0, RadixExceptions::wire_bytes);
-                16 + 4 + (((payload_bytes + exc_bytes) as f64) * scale).round() as usize
+                16 + 4 + scale_bytes(payload_bytes + exc_bytes, scale)
             }
             _ => usize::MAX,
         };
@@ -439,7 +441,7 @@ fn estimate_framed_residuals_wire<'s>(
         {
             let payload_bytes = offsets[residual_rows.len()] as usize;
             let exc_bytes = exceptions.as_deref().map_or(0, RadixExceptions::wire_bytes);
-            let est_wire = 64 + 4 + (((payload_bytes + exc_bytes) as f64) * scale).round() as usize;
+            let est_wire = 64 + 4 + scale_bytes(payload_bytes + exc_bytes, scale);
             if est_wire < best_wire {
                 if high_entropy {
                     return ResidualEstimate {
@@ -456,7 +458,7 @@ fn estimate_framed_residuals_wire<'s>(
 
     // 4. Sym (`U8` / `U12` zero-escape dictionary + compact token offsets + payload), scaled to
     //    the estimated full-block residual volume so U8/U12 dictionary overhead amortizes fairly.
-    let target_residual_bytes = ((total_sample_bytes as f64) * scale).round() as usize;
+    let target_residual_bytes = scale_bytes(total_sample_bytes, scale);
     let choice = select_symbol_table_scaled(
         &residual_rows,
         extra_anchors,
@@ -475,8 +477,7 @@ fn estimate_framed_residuals_wire<'s>(
             .payload_byte_len(offsets[residual_rows.len()] as usize);
         let dict_wire = choice.wire_overhead();
         let offsets_wire = estimate_packed_u32_lens_scaled(&offsets, num_rows);
-        let est_sym =
-            dict_wire + offsets_wire + 4 + ((sample_payload as f64) * scale).round() as usize;
+        let est_sym = dict_wire + offsets_wire + 4 + scale_bytes(sample_payload, scale);
         if est_sym < best_wire {
             best_wire = est_sym;
             best_pays_sym = true;
@@ -501,7 +502,7 @@ fn estimate_anchor_payload_wire(
     settings: EncodeSettings<'_>,
     scratch: Option<&mut SymbolScratchSlot>,
 ) -> usize {
-    let raw_full = ((raw_sample_bytes as f64) * anchor_scale).round() as usize;
+    let raw_full = scale_bytes(raw_sample_bytes, anchor_scale);
     if raw_sample_bytes == 0 {
         return 0;
     }
@@ -530,8 +531,7 @@ fn estimate_anchor_payload_wire(
     if choice.table().symbol_count > 0 && choice.encoder().covers_all_bytes(&flat) {
         let mut compressed = Vec::with_capacity(flat.len());
         choice.encoder().encode(&flat, &mut compressed);
-        let compressed_full =
-            dict_extra + ((compressed.len() as f64) * anchor_scale).round() as usize;
+        let compressed_full = dict_extra + scale_bytes(compressed.len(), anchor_scale);
         compressed_full.min(raw_full)
     } else {
         raw_full
@@ -600,7 +600,7 @@ fn estimate_whole_dictionary_wire(
     let mut sample_total_lcp = 0usize;
     for idx in 1..sample_distinct {
         let shared = lcp_len(sorted_unique[idx - 1], sorted_unique[idx]);
-        sample_lcps.push(shared as u32);
+        sample_lcps.push(narrow(shared));
         sample_total_lcp += shared;
     }
     let sample_lcp_wire = packed_u32_slice_wire_bytes(&sample_lcps);
@@ -617,9 +617,11 @@ fn estimate_whole_dictionary_wire(
         );
         let sample_suffix_bytes = ctx.sample.unique_bytes as usize - sample_total_lcp;
         let est_suffix_bytes = if ctx.sample.unique_bytes > 0 {
-            (((est_unique_bytes as f64) * (sample_suffix_bytes as f64))
-                / (ctx.sample.unique_bytes as f64))
-                .round() as usize
+            f64_to_usize(
+                (((est_unique_bytes as f64) * (sample_suffix_bytes as f64))
+                    / (ctx.sample.unique_bytes as f64))
+                    .round(),
+            )
         } else {
             0
         };
@@ -673,7 +675,7 @@ fn estimate_whole_dictionary_wire(
     );
     let sample_anchor_lens: Vec<u32> = sorted_unique
         .iter()
-        .map(|anchor| anchor.len() as u32)
+        .map(|anchor| narrow(anchor.len()))
         .collect();
     let est_anchor_lens_wire = estimate_packed_u32_slice_scaled(&sample_anchor_lens, est_distinct);
     let anchor_table_wire = 8 + est_anchor_lens_wire + lcp_meta_wire + anchor_payload_wire;
@@ -694,16 +696,16 @@ fn estimate_stride8_wire(
     for group in ctx.eval_slice.chunks(STRIDE8_ROWS) {
         let anchor = group[0];
         anchors.push(anchor);
-        anchor_lens.push(anchor.len() as u32);
+        anchor_lens.push(narrow(anchor.len()));
         anchor_bytes += anchor.len();
         // Stride8 prefix lengths are stored as `u16` (here and below). Clamping is lossless: a
         // shorter shared prefix is still a prefix, and the remaining bytes go to the residual.
         let anchor_prefix_len = anchor.len().min(usize::from(u16::MAX));
-        prefix_lens.push(anchor_prefix_len as u32);
+        prefix_lens.push(narrow(anchor_prefix_len));
         residuals.push(&anchor[anchor_prefix_len..]);
         for &row in &group[1..] {
             let prefix_len = lcp_len(anchor, row).min(usize::from(u16::MAX));
-            prefix_lens.push(prefix_len as u32);
+            prefix_lens.push(narrow(prefix_len));
             residuals.push(&row[prefix_len..]);
         }
     }
@@ -781,7 +783,7 @@ fn estimate_prefix_dictionary_wire(
         scratch,
     );
     let anchor_table_wire = 8
-        + estimate_packed_u32_range(prefixes.len() + 1, 0, max_anchor_len as u32)
+        + estimate_packed_u32_range(prefixes.len() + 1, 0, narrow(max_anchor_len))
         + anchor_payload_wire;
     let wire = u64_to_usize(ctx.row_lens_wire)
         + ctx.num_rows as usize
@@ -818,9 +820,11 @@ fn estimate_whole_dictionary_prefilter(
     } else {
         let mut sum_bytes = 0.0f64;
         for &exc_rate in &sample.chunk_exc_rates {
-            let k = ((MINI_BLOCK_ROWS as f64) * f64::from(exc_rate))
-                .round()
-                .clamp(1.0, (MINI_BLOCK_ROWS - 1) as f64) as usize;
+            let k = f64_to_usize(
+                ((MINI_BLOCK_ROWS as f64) * f64::from(exc_rate))
+                    .round()
+                    .clamp(1.0, (MINI_BLOCK_ROWS - 1) as f64),
+            );
             let sparse_bytes = id_bytes + 8 + (k * bit_width).div_ceil(8);
             sum_bytes += dense_group_bytes.min(sparse_bytes) as f64;
         }
@@ -828,9 +832,12 @@ fn estimate_whole_dictionary_prefilter(
     };
     let header_and_kinds = 9 + group_count.div_ceil(4);
     let mini_ids_wire = header_and_kinds
-        + ((group_count as f64)
-            * (const_fraction * (id_bytes as f64) + (1.0 - const_fraction) * avg_nonconst_bytes))
-            .round() as usize;
+        + f64_to_usize(
+            ((group_count as f64)
+                * (const_fraction * (id_bytes as f64)
+                    + (1.0 - const_fraction) * avg_nonconst_bytes))
+                .round(),
+        );
     let whole_dict_ram = est_unique_bytes + mini_ids_wire;
     (
         est_distinct_raw,
@@ -861,7 +868,7 @@ pub(super) fn select_anchor_mode<'a>(
 
     // `sampled_slots` is `min(num_rows, 512)`, and `num_rows >= 16` here.
     let scale_all = (num_rows as f64) / (sample.sampled_slots as f64);
-    let est_total_raw = ((sample.sampled_bytes as f64) * scale_all).round() as usize;
+    let est_total_raw = scale_bytes(sample.sampled_bytes as usize, scale_all);
     if est_total_raw == 0 {
         return AnchorChoice::Direct(None);
     }
@@ -1108,10 +1115,16 @@ fn mine_frequent_prefixes<'a>(sample: &[&'a [u8]], num_rows: usize) -> Option<Ve
     }
     let dict_bytes: usize = selected.iter().map(|prefix| prefix.len()).sum();
     let est_matched_full =
-        ((matched_bytes as f64) * (num_rows as f64) / (sample_len as f64)) as usize;
+        f64_to_usize((matched_bytes as f64) * (num_rows as f64) / (sample_len as f64));
     if est_matched_full > dict_bytes + selected.len() * 4 + num_rows {
         Some(selected)
     } else {
         None
     }
+}
+
+/// Extrapolate a sampled byte count to the full block: `bytes * scale`, rounded to the nearest
+/// byte.
+fn scale_bytes(bytes: usize, scale: f64) -> usize {
+    f64_to_usize(((bytes as f64) * scale).round())
 }

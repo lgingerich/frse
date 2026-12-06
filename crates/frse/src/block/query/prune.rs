@@ -11,6 +11,7 @@ use crate::codecs::mini_block::{GroupKind, MINI_BLOCK_ROWS, MiniBlockIds};
 use crate::config::{STREAM_BATCH_BYTES, STREAM_BATCH_ROWS};
 use crate::util::bitmap::{is_valid_bit, validity_word};
 use crate::util::bytes::next_prefix_upper_bound;
+use crate::util::narrow;
 
 impl FrseBlock {
     /// Minimum non-null value in this block under unsigned byte lexicographic order (`None` if the
@@ -144,7 +145,7 @@ impl FrseBlock {
                 batch_end += 1;
             }
             self.decode_range(
-                batch_start as u32..batch_end as u32,
+                narrow(batch_start)..narrow(batch_end),
                 &mut decoded_buf,
                 &mut batch_offsets,
             )
@@ -420,7 +421,7 @@ fn compute_zone_map_direct_raw(
     let min = min_entry?.0;
     let max = max_entry?.0;
     Some(ZoneMapCache::RawSpans(
-        (min.0 as u32, min.1 as u32),
-        (max.0 as u32, max.1 as u32),
+        (narrow(min.0), narrow(min.1)),
+        (narrow(max.0), narrow(max.1)),
     ))
 }
