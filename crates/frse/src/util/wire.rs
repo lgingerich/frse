@@ -166,6 +166,10 @@ impl<'a> WireReader<'a> {
         self.ensure_remaining(len)?;
         let start = self.pos;
         self.pos += len;
+        assert!(
+            self.pos <= self.bytes.len(),
+            "ensure_remaining keeps the cursor inside the buffer"
+        );
         Ok(&self.bytes[start..self.pos])
     }
 
@@ -273,11 +277,15 @@ const fn min_code_bytes(min_code: u8) -> usize {
 /// Minimal bit width (`0..=32`) able to represent `max_delta`.
 #[inline]
 const fn delta_bit_width(max_delta: u32) -> u8 {
-    if max_delta == 0 {
-        0
-    } else {
-        (u32::BITS - max_delta.leading_zeros()) as u8
+    let bw = u32::BITS - max_delta.leading_zeros();
+    assert!(bw <= u32::BITS, "a u32 delta needs at most 32 bits");
+    if bw > 0 {
+        assert!(
+            max_delta >> (bw - 1) == 1,
+            "bw is the minimal width: the top bit of max_delta is set"
+        );
     }
+    bw as u8
 }
 
 /// Special `bw` tag (`63`, out of range of dense `0..=32`) indicating a Sparse FOR mini-block.
@@ -287,6 +295,12 @@ const SPARSE_GROUP_BW_TAG: u8 = 63;
 #[inline]
 #[must_use]
 pub(crate) const fn packed_group_wire_bytes(group_len: usize, min_val: u32, max_val: u32) -> usize {
+    assert!(group_len >= 1, "a packed group holds at least one value");
+    assert!(
+        group_len <= PACKED_GROUP_SIZE,
+        "a packed group holds at most PACKED_GROUP_SIZE values"
+    );
+    assert!(min_val <= max_val, "the group range is non-empty");
     let bw = delta_bit_width(max_val - min_val) as usize;
     1 + min_code_bytes(min_val_code(min_val)) + (group_len * bw).div_ceil(8)
 }
@@ -327,6 +341,14 @@ const fn packed_or_sparse_group_wire_bytes(
     max_val: u32,
     exc_count: usize,
 ) -> usize {
+    assert!(min_val <= max_val, "the group range is non-empty");
+    assert!(
+        exc_count <= group_len,
+        "exceptions are a subset of the group's values"
+    );
+    if min_val == max_val {
+        assert!(exc_count == 0, "a constant group has no non-minimum values");
+    }
     let bw = delta_bit_width(max_val - min_val);
     let base_bytes = 1 + min_code_bytes(min_val_code(min_val));
     if sparse_is_canonical(group_len, exc_count, bw) {
@@ -1243,8 +1265,16 @@ fn read_packed_lane(bw: u8, packed: &[u8], lane: usize) -> u32 {
             ])
         }
         _ => {
+            assert!(
+                bw < 32,
+                "dense widths are 0..=32 and 0, 8, 16, 32 are matched above"
+            );
             let bw_usize = usize::from(bw);
             let bit_pos = lane * bw_usize;
+            assert!(
+                bit_pos + bw_usize <= packed.len() * 8,
+                "callers check lane < group_len, so the lane's bits lie inside packed"
+            );
             let byte_pos = bit_pos >> 3;
             let bit_shift = (bit_pos & 7) as u32;
             let mask = (1u64 << u32::from(bw)) - 1;

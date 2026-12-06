@@ -233,7 +233,14 @@ fn two_way_max_suffix<N: ByteNormalizer>(needle: &[u8], reverse: bool) -> (usize
             period = 1;
         }
     }
-    (max_suffix.wrapping_add(1), period)
+    let split = max_suffix.wrapping_add(1);
+    assert!(
+        split < needle_len,
+        "the maximal suffix starts inside the needle"
+    );
+    assert!(period >= 1, "a period is at least one byte");
+    assert!(period <= needle_len, "a period never exceeds the needle");
+    (split, period)
 }
 
 /// Crochemore-Perrin Two-Way substring search: `O(n + m)` worst-case time, `O(1)` space,
@@ -418,6 +425,14 @@ pub(crate) fn next_prefix_upper_bound(prefix: &[u8]) -> Option<Vec<u8>> {
     let pos = prefix.iter().rposition(|&byte| byte != 0xFF)?;
     let mut upper = prefix[..=pos].to_vec();
     upper[pos] += 1;
+    assert!(
+        upper.as_slice() > prefix,
+        "the bound sorts after the prefix itself"
+    );
+    assert!(
+        !upper.starts_with(prefix),
+        "no string starting with the prefix reaches the bound"
+    );
     Some(upper)
 }
 

@@ -125,6 +125,17 @@ impl<'a> SliceRows<'a> {
                 });
             }
         }
+        assert!(
+            total_bytes <= max_bytes,
+            "the loop rejects oversized blocks"
+        );
+        assert!(null_count <= num_rows, "NULL rows are a subset of the rows");
+        if null_count == 0 {
+            assert!(
+                norm_validity.is_none(),
+                "all-valid inputs normalize to no bitmap"
+            );
+        }
         Ok(Self {
             rows,
             validity: norm_validity,
@@ -245,6 +256,21 @@ impl<'a, O: ColumnOffset> FlatRows<'a, O> {
                 }
             }
             prev_offset = current_offset;
+        }
+        assert!(
+            prev_offset <= data.len(),
+            "every offset was checked against data"
+        );
+        assert!(
+            total_bytes <= max_bytes,
+            "the loop rejects oversized blocks"
+        );
+        assert!(null_count <= num_rows, "NULL rows are a subset of the rows");
+        if null_count == 0 {
+            assert!(
+                norm_validity.is_none(),
+                "all-valid inputs normalize to no bitmap"
+            );
         }
         Ok(Self {
             data,

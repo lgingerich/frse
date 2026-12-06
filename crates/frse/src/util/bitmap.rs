@@ -248,6 +248,10 @@ pub(crate) fn normalize_validity(
         bytes[required_bytes - 1] &= (1u8 << tail_bits) - 1;
     }
     let valid_count: usize = bytes.iter().map(|&byte| byte.count_ones() as usize).sum();
+    assert!(
+        valid_count <= num_rows,
+        "bits past num_rows were masked off above"
+    );
     let null_count = num_rows - valid_count;
     if null_count == 0 {
         Ok((None, 0))
@@ -274,6 +278,10 @@ pub(crate) fn copy_validity_range(
     if len == 0 {
         return false;
     }
+    assert!(
+        range.end.div_ceil(8) <= validity_bytes.len(),
+        "the validity bitmap covers every row of the range"
+    );
     let out_bytes = len.div_ceil(8);
     out.resize(out_bytes, 0);
     let bit_shift = range.start & 7;
