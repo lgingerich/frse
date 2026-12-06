@@ -60,29 +60,31 @@ Baseline is commit `b29d4ab`. "Target" is the end state. "After P1" is `main` af
 commits, measured with the commands below; the function-length, parameter, `shadow_reuse`, and library
 long-line rows re-measure at `b29d4ab` as 58 / 43 / 50 / 107 with these exact commands, so compare
 "After P1" against those rather than the original Baseline column for those rows. "—" means not
-re-measured.
+re-measured. "After P2" is commit `82baf60`. Its assert count leaves out `const` asserts; the same
+script counts 23 at the After-P1 commit. The new `MAX_*` constant is `MAX_SYMBOLS_DEFAULT`, named to
+match `MAX_SYMBOLS_RANGE` and left for Phase 5.
 
-| Metric | Baseline | After P1 | Target | How to measure |
-|---|---:|---:|---:|---|
-| Runtime asserts in library code | 6 (5 debug-only) | 22 (6 debug-only) + 11 `.expect` | ≥ 2 × non-trivial fn count, on average | `grep -rcE '\b(debug_)?assert(_eq\|_ne)?!'`, excluding test modules |
-| Library functions | 758 | — | — | |
-| Functions over 70 lines | 68 | 57 | 0 | `CLIPPY_CONF_DIR=.clippy-strict cargo clippy -p frse -p frse-arrow --lib -- -W clippy::too_many_lines` |
-| Functions with ≥ 7 parameters | 26 | 43 | 0 | `CLIPPY_CONF_DIR=.clippy-strict cargo clippy -p frse -p frse-arrow --lib -- -W clippy::too_many_arguments` |
-| Structs with `usize` fields | 25 | — (P4.01) | 0 | P4.01 list |
-| Possibly truncating, wrapping, or sign-losing casts | 269 | 266 | 0 | `cargo clippy -p frse -p frse-arrow --lib -- -W clippy::cast_possible_truncation -W clippy::cast_possible_wrap -W clippy::cast_sign_loss` |
-| Integer divisions without stated intent | 57 | 57 | 0 (audited in P4.03) | `-W clippy::integer_division` |
-| Shadowed bindings (`unrelated` / `reuse`) | 6 / 44 | 6 / 47 | 0 / confusing sites cleaned | `-W clippy::shadow_unrelated` (`-W clippy::shadow_reuse` for audit only) |
-| `if` lines with `&&` or `\|\|` | 185 | 186 | Only commented short-circuit bounds checks or simple 2-term guards | P8 table |
-| `else if` | 75 | 75 | Every chain ends in a considered `else` (or `match`) | P8 table |
-| `if !` | 105 | 105 | Early-return guards and justified checks only | P8 table |
-| `saturating_*` calls | 37 | 37 | Each one commented, or 0 | P3 list |
-| `unwrap_or*` / `.ok()` / `let _ =` | 40 | 33 | Each one commented, or 0 | P3 list |
-| Bare `unreachable!()` (no message) | 22 | 22 | 0 | `grep -rn 'unreachable!()'` |
-| Lines over 100 columns (library) | 112 (99 comments, 13 code) | 107 | 0 | `awk 'length > 100'` |
-| Lines over 100 columns (tests) | 71 | 71 | 0 | Same |
-| Qualifier-first `max_*`/`min_*` identifiers | 50 | 48 | 0 | `grep -oE '\b(max\|min)_[a-z0-9_]+'` |
-| Qualifier-first `MAX_*`/`MIN_*` constants | 15 | 15 | 0 | `grep -oE '\b[A-Z0-9_]*(MAX\|MIN)_[A-Z0-9_]+'` |
-| `#[allow(..)]` in library code | 3 | 3 | 0 | `grep -rn '#\[allow'` |
+| Metric | Baseline | After P1 | After P2 | Target | How to measure |
+|---|---:|---:|---:|---:|---|
+| Runtime asserts in library code | 6 (5 debug-only) | 22 (6 debug-only) + 11 `.expect` | 136 (4 debug-only) + 19 `.expect` | ≥ 2 × non-trivial fn count, on average | `grep -rcE '\b(debug_)?assert(_eq\|_ne)?!'`, excluding test modules |
+| Library functions | 758 | — | — | — | |
+| Functions over 70 lines | 68 | 57 | 61 | 0 | `CLIPPY_CONF_DIR=.clippy-strict cargo clippy -p frse -p frse-arrow --lib -- -W clippy::too_many_lines` |
+| Functions with ≥ 7 parameters | 26 | 43 | 43 | 0 | `CLIPPY_CONF_DIR=.clippy-strict cargo clippy -p frse -p frse-arrow --lib -- -W clippy::too_many_arguments` |
+| Structs with `usize` fields | 25 | — (P4.01) | — | 0 | P4.01 list |
+| Possibly truncating, wrapping, or sign-losing casts | 269 | 266 | 261 | 0 | `cargo clippy -p frse -p frse-arrow --lib -- -W clippy::cast_possible_truncation -W clippy::cast_possible_wrap -W clippy::cast_sign_loss` |
+| Integer divisions without stated intent | 57 | 57 | — | 0 (audited in P4.03) | `-W clippy::integer_division` |
+| Shadowed bindings (`unrelated` / `reuse`) | 6 / 44 | 6 / 47 | — | 0 / confusing sites cleaned | `-W clippy::shadow_unrelated` (`-W clippy::shadow_reuse` for audit only) |
+| `if` lines with `&&` or `\|\|` | 185 | 186 | — | Only commented short-circuit bounds checks or simple 2-term guards | P8 table |
+| `else if` | 75 | 75 | 76 | Every chain ends in a considered `else` (or `match`) | P8 table |
+| `if !` | 105 | 105 | — | Early-return guards and justified checks only | P8 table |
+| `saturating_*` calls | 37 | 37 | 36 | Each one commented, or 0 | P3 list |
+| `unwrap_or*` / `.ok()` / `let _ =` | 40 | 33 | 32 | Each one commented, or 0 | P3 list |
+| Bare `unreachable!()` (no message) | 22 | 22 | 0 | 0 | `grep -rn 'unreachable!()'` |
+| Lines over 100 columns (library) | 112 (99 comments, 13 code) | 107 | 108 | 0 | `awk 'length > 100'` |
+| Lines over 100 columns (tests) | 71 | 71 | 71 | 0 | Same |
+| Qualifier-first `max_*`/`min_*` identifiers | 50 | 48 | — | 0 | `grep -oE '\b(max\|min)_[a-z0-9_]+'` |
+| Qualifier-first `MAX_*`/`MIN_*` constants | 15 | 15 | 16 | 0 | `grep -oE '\b[A-Z0-9_]*(MAX\|MIN)_[A-Z0-9_]+'` |
+| `#[allow(..)]` in library code | 3 | 3 | 3 | 0 | `grep -rn '#\[allow'` |
 
 ---
 
@@ -271,62 +273,62 @@ Tiger target: an average of 2 or more assertions per non-trivial function, cover
 return values, invariants, and both the positive and negative space (do not pad trivial 1-line
 getters). Do the specific items first, then the per-file density pass (P2.09).
 
-- [ ] **P2.01** Make `debug_assert!` always-on, or justify it.
-  - [ ] `codecs/symbol/index.rs:178`: compound and debug-only. Split into
+- [x] **P2.01** Make `debug_assert!` always-on, or justify it. (492170a)
+  - [x] `codecs/symbol/index.rs:178`: compound and debug-only. Split into
     `assert!(bucket_count.is_power_of_two())` and `assert!(bucket_count >= 64)`.
-  - [ ] `codecs/mini_block.rs:975` `debug_assert_eq!(packed_offset, raw_packed.len())`: this is on the
+  - [x] `codecs/mini_block.rs:975` `debug_assert_eq!(packed_offset, raw_packed.len())`: this is on the
     untrusted parse path, so turn it into a typed `CodecError`.
-  - [ ] `util/wire.rs:501`: runs once per 64 values, so make it `assert_eq!`.
-  - [ ] `block/decode/mod.rs:456` `debug_assert_eq!(written, residual_len)`: single-row path, so make
+  - [x] `util/wire.rs:501`: runs once per 64 values, so make it `assert_eq!`.
+  - [x] `block/decode/mod.rs:456` `debug_assert_eq!(written, residual_len)`: single-row path, so make
     it `assert_eq!`.
-  - [ ] `block/wire.rs:525, 551`: O(wire) recomputation, so keep it debug-only with a comment saying why.
-- [ ] **P2.02** Fix the compile-time asserts.
-  - [ ] Split the compound const asserts: `config.rs:64` (`STREAM_BATCH_ROWS > 0 && ..`), `config.rs:65`,
+  - [x] `block/wire.rs:525, 551`: O(wire) recomputation, so keep it debug-only with a comment saying why.
+- [x] **P2.02** Fix the compile-time asserts. (492170a)
+  - [x] Split the compound const asserts: `config.rs:64` (`STREAM_BATCH_ROWS > 0 && ..`), `config.rs:65`,
     `config.rs:69-72`.
-  - [ ] `config.rs:63` asserts `DECODE_BUFFER_PADDING >= 64` against its own literal. Keep the meaningful
+  - [x] `config.rs:63` asserts `DECODE_BUFFER_PADDING >= 64` against its own literal. Keep the meaningful
     use-site asserts (`codecs/symbol/mod.rs:56`, `block/decode/framed.rs:23`,
     `block/decode/whole_dictionary.rs:12`), and delete this one or say what property it guards.
-- [ ] **P2.03** Add missing compile-time asserts and named constants.
-  - [ ] `config.rs:98-105`: assert the default `max_symbols` (4096) and `train_rounds` (4) are inside
+- [x] **P2.03** Add missing compile-time asserts and named constants. (492170a)
+  - [x] `config.rs:98-105`: assert the default `max_symbols` (4096) and `train_rounds` (4) are inside
     `MAX_SYMBOLS_RANGE` / `TRAIN_ROUNDS_RANGE`.
-  - [ ] PrefixDictionary cardinality: name the 255 cap once (e.g. `PREFIX_DICTIONARY_PREFIXES_MAX`).
+  - [x] PrefixDictionary cardinality: name the 255 cap once (e.g. `PREFIX_DICTIONARY_PREFIXES_MAX`).
     It is used as a comment at `block/encode/anchor.rs:474` (relied on by `idx as u8` at 479, 483, 515),
     as a literal at `block/encode/select.rs:1012`, and as `> 256` at `block/wire.rs:1155`. Add a runtime
     `assert!(sorted_prefixes.len() <= ..)` and assert that every prefix is non-empty.
-  - [ ] `block/encode/select.rs:958-996`: `row[0..4]` (964) and `depth - 4` (996) depend on `min_len >= 4`.
+  - [x] `block/encode/select.rs:958-996`: `row[0..4]` (964) and `depth - 4` (996) depend on `min_len >= 4`.
     Make it a const with `const _: () = assert!(..)`.
-  - [ ] Residual padding is the literal `32` (`block/wire.rs:1347`; `block/encode/residual.rs:390, 432, 451`),
+  - [x] Residual padding is the literal `32` (`block/wire.rs:1347`; `block/encode/residual.rs:390, 432, 451`),
     while anchors use `DECODE_BUFFER_PADDING = 64`. Name it (e.g. `RESIDUAL_PADDING_BYTES`) and
     const-assert it against the widest SIMD store used on residuals.
-  - [ ] `STRIDE8_ROWS = 8`: the literal `8` and `>> 3` / `& 7` appear at `block/mod.rs:793, 828`;
+  - [x] `STRIDE8_ROWS = 8`: the literal `8` and `>> 3` / `& 7` appear at `block/mod.rs:793, 828`;
     `block/wire.rs:277, 882`; `block/encode/anchor.rs:366, 375`; `block/encode/select.rs:97, 122`;
     `block/decode/framed.rs:328, 368`; `block/query/filter/compare.rs:308`;
     `block/query/filter/prefix_suffix.rs:100`.
-  - [ ] The 4-byte packed-array payload-length header is a bare `4 +` repeated 6 times in `util/wire.rs`.
+  - [x] The 4-byte packed-array payload-length header is a bare `4 +` repeated 6 times in `util/wire.rs`.
     Name it.
-- [ ] **P2.04** Pair assertions: check on the write side the same rules the reader enforces.
+- [x] **P2.04** Pair assertions: check on the write side the same rules the reader enforces. (637e88c)
   - a. `to_bytes` length: covered by P1.03.
-  - [ ] b. Byte totals in the encoder. `block/encode/anchor.rs:271-302` accumulates `running_bytes` with
+  - [x] b. Byte totals in the encoder. `block/encode/anchor.rs:271-302` accumulates `running_bytes` with
     unchecked `+=`, while the reader (`block/wire.rs:742-861`) recomputes it with `checked_add`. Assert
     `running_bytes == total_raw` after the loop, and assert `row_out_offsets.last() == total_raw_bytes`
     in `finish_direct` and `encode_stride8_prefix`.
-  - [ ] c. Packed groups. `write_packed_group` (`util/wire.rs:509`) asserts none of the canonical-form
+  - [x] c. Packed groups. `write_packed_group` (`util/wire.rs:509`) asserts none of the canonical-form
     rules that `parse_group` (`:775`) and `unpack_group_checked` (`:899`) enforce. Extract one
     `sparse_is_canonical(..)` predicate (today written as a 4-term `&&` at `:527-530` and a 4-term
     `||` at `:788`). The writer asserts it and the reader errors on it. Also assert in the writer:
     `1 <= vals.len() <= 64`, that `min_val`/`max_val` are the actual min and max, and `bw <= 32`.
-  - [ ] d. `write_packed_*` (`util/wire.rs:591-716`): assert the sink grew by exactly
+  - [x] d. `write_packed_*` (`util/wire.rs:591-716`): assert the sink grew by exactly
     `4 + payload_len` bytes.
-  - [ ] e. Symbol table writer. `build_final_table` (`codecs/symbol/train.rs:1285-1311`) and
+  - [x] e. Symbol table writer. `build_final_table` (`codecs/symbol/train.rs:1285-1311`) and
     `SymbolTable::write_wire` (`codecs/symbol/wire.rs:102`) should assert the reader's rules
     (`codecs/symbol/wire.rs:131-177`): U8 has at most 256 symbols, at most 4096 overall, no
     zero-length phrase, and `max_len` equals the real maximum.
-  - [ ] f. `SkeletonTemplate::from_parts` (`codecs/radix/mod.rs:325`) should assert the reader's rules
+  - [x] f. `SkeletonTemplate::from_parts` (`codecs/radix/mod.rs:325`) should assert the reader's rules
     (`:373-396`): `total_len` in `1..=64`, no `const_mask` bits past `total_len`, and `var_len > 0`.
     Discovery passes `len as u8` (`codecs/radix/encode.rs:611`).
-  - [ ] g. `MiniBlockIds::encode` (`codecs/mini_block.rs:530`) should assert `id < distinct` for every
+  - [x] g. `MiniBlockIds::encode` (`codecs/mini_block.rs:530`) should assert `id < distinct` for every
     id, which `read_wire` checks.
-  - [ ] h. Decode-side totals.
+  - [x] h. Decode-side totals.
     - `block/decode/columnar.rs:136`: `write_pos == total` (covered by P1.10).
     - The `whole_dictionary` decode should return its final `write_pos`, and
       `block/decode/mod.rs:149-160` should assert it equals `total_raw_bytes`. Today
@@ -334,84 +336,103 @@ getters). Do the specific items first, then the per-file density pass (P2.09).
     - `block/decode/framed.rs` quarter hand-offs: assert
       `pos_k == row_out_offsets[row_k] - quarter_k.base` where the 4-way loops hand over to the tail
       loops (`:1008` → `:1446` and `:1313` → `:1446`).
-  - [ ] i. Arrow offsets. `u32_offsets_to_i32` (`frse-arrow/lib.rs:620`) is safe only if
+  - [x] i. Arrow offsets. `u32_offsets_to_i32` (`frse-arrow/lib.rs:620`) is safe only if
     `offsets.last() == data_len`, so assert it. Do the same at `:314` against
     `dictionary_data().len()`. `extract_arrow_validity` (`:594`): assert `nulls.len() == len`.
-- [ ] **P2.05** Preconditions and loop progress.
-  - [ ] `block/mod.rs:302-350` `unpack_ids_range`: assert `take > 0` after line 306 (the loop only
+- [x] **P2.05** Preconditions and loop progress. (637e88c)
+  - [x] `block/mod.rs:302-350` `unpack_ids_range`: assert `take > 0` after line 306 (the loop only
     progresses if it is).
-  - [ ] `block/encode/anchor.rs:477-484`: assert `idx` advanced, or rewrite with
+  - [x] `block/encode/anchor.rs:477-484`: assert `idx` advanced, or rewrite with
     `chunk_by(|a, b| a[0] == b[0])`.
-  - [ ] `block/encode/select.rs:989`: the `while let .. stack.last()` pop loop. Add a comment stating its
+  - [x] `block/encode/select.rs:989`: the `while let .. stack.last()` pop loop. Add a comment stating its
     bound (≤ `sample_len` pushes).
-  - [ ] `block/decode/framed.rs:1315` `decode_prefix_symbol_batched`: assert
+  - [x] `block/decode/framed.rs:1315` `decode_prefix_symbol_batched`: assert
     `batch_end >= row` and that total rows strictly increase on each iteration.
-  - [ ] `block/radix_residual.rs:167-182`: assert `dst.len() >= residual_len + 32`.
+  - [x] `block/radix_residual.rs:167-182`: assert `dst.len() >= residual_len + 32`. Done as
+    `>= residual_len`: exact single-row decode passes an exact-size `dst`, so `+ 32` only keeps a row on
+    the SIMD store path. The docs on `decode_row_simd` and `decode_nibble16_simd` now say so.
     `PackedResidual::row_eq` (`:418`) and `row_matches_suffix` (`:458`): assert the caller's
     `remaining` / `start_offset` length checks.
-  - [ ] `block/mod.rs:1055` `valid_count = num_rows - null_count`: assert `null_count <= num_rows`
+  - [x] `block/mod.rs:1055` `valid_count = num_rows - null_count`: assert `null_count <= num_rows`
     wherever a block is constructed (`finish_direct`, `encode_*`, and the wire reader).
-  - [ ] `block/query/filter/compare.rs:507, 562`: `bound[0]`, so assert `!bound.is_empty()`.
-  - [ ] Skeleton row buffers `[0u8; 64]` assume `total_len <= 64`: `block/query/filter/compare.rs:582`,
+  - [x] `block/query/filter/compare.rs:507, 562`: `bound[0]`, so assert `!bound.is_empty()`.
+  - [x] Skeleton row buffers `[0u8; 64]` assume `total_len <= 64`: `block/query/filter/compare.rs:582`,
     `block/query/filter/prefix_suffix.rs:406, 498`, `block/query/filter/contains.rs:304`. Assert it.
-  - [ ] `block/query/filter/whole_dictionary.rs:34, 166-167, 240-241`: `as u8` truncation of
+  - [x] `block/query/filter/whole_dictionary.rs:34, 166-167, 240-241`: `as u8` truncation of
     `target_id` / `lo` / `hi - 1` is safe only if `bit_width() == 8` implies fewer than 256 anchors.
     Assert it, or use `u8::try_from`.
-  - [ ] `[_; 256]` verdict tables use `.take(anchors.count())`, which silently ignores anchors past 256:
+  - [x] `[_; 256]` verdict tables use `.take(anchors.count())`, which silently ignores anchors past 256:
     `block/query/filter/eq.rs:118`, `block/query/filter/compare.rs:350`,
     `block/query/filter/prefix_suffix.rs:122`. Assert `count <= 256`.
-  - [ ] `block/decode/framed.rs:787` `offsets.as_deref().unwrap_or(row_out_offsets)`: assert that a
+  - [x] `block/decode/framed.rs:787` `offsets.as_deref().unwrap_or(row_out_offsets)`: assert that a
     prefix frame implies `Raw.offsets.is_some()`. `block/decode/framed.rs:519` (Direct+Raw ignores
     `offsets`): assert `offsets.is_none()`.
-  - [ ] `codecs/symbol/decode.rs:245`: assert `dst.len() >= decoded_len + 16`.
-  - [ ] `codecs/radix/decode.rs:210`: assert the documented buffer precondition.
-  - [ ] `codecs/symbol/wire.rs:219-220`: assert "payload length already verified".
-  - [ ] `codecs/symbol/query.rs:697, 735`: `token_end - 1` assumes `precheck` excluded empty rows.
+  - [x] `codecs/symbol/decode.rs:245`: assert `dst.len() >= decoded_len + 16`.
+  - [x] `codecs/radix/decode.rs:210`: assert the documented buffer precondition. In
+    `decode_radix64_simd` the packed-length equality is a commented `debug_assert_eq!`: always-on, it
+    cost ~7% decode on `6_UuidsHashes`, and `from_bytes` derives the offsets from residual lengths. The
+    buffer-bound asserts stay always-on.
+  - [x] `codecs/symbol/wire.rs:219-220`: assert "payload length already verified".
+  - [x] `codecs/symbol/query.rs:697, 735`: `token_end - 1` assumes `precheck` excluded empty rows.
     Assert it.
-  - [ ] `codecs/radix/mod.rs:58` `Alphabet::from_mask`: `&& digit < N` silently drops bytes past N.
+  - [x] `codecs/radix/mod.rs:58` `Alphabet::from_mask`: `&& digit < N` silently drops bytes past N.
     Assert `popcount <= N` instead.
-  - [ ] `util/bytes.rs:222` `find_substring_two_way`: assert `2 <= needle.len() <= haystack.len()`
+  - [x] `util/bytes.rs:222` `find_substring_two_way`: assert `2 <= needle.len() <= haystack.len()`
     (`:224` would underflow otherwise).
-  - [ ] `util/bytes.rs:191` `two_way_max_suffix`: the loop condition is not monotonic. Add an iteration
+  - [x] `util/bytes.rs:191` `two_way_max_suffix`: the loop condition is not monotonic. Add an iteration
     counter and assert it stays `<= 2 * needle_len`.
-  - [ ] `util/bitmap.rs:39` `word_tail_mask(count)`: assert `count <= 64` (larger values silently return
+  - [x] `util/bitmap.rs:39` `word_tail_mask(count)`: assert `count <= 64` (larger values silently return
     `u64::MAX`).
-  - [ ] `util/bitmap.rs:51` `is_valid_bit` and `util/bitmap.rs:284` `copy_validity_indices`: assert
-    `index < num_rows`.
-  - [ ] `util/bitmap.rs:83`: `saturating_sub(byte_offset)` zero-fills a short validity buffer. Assert the
+  - [x] `util/bitmap.rs:51` `is_valid_bit` and `util/bitmap.rs:284` `copy_validity_indices`: assert
+    `index < num_rows`. `is_valid_bit` has no `num_rows`, so the check sits with the owners of
+    `num_rows`: `ActiveRows::contains`, the `RowSource::is_valid` impls, and `copy_validity_indices`
+    (new `num_rows` parameter). `ActiveRows::contains` is a commented `debug_assert!`: always-on, it cost
+    ~10% `starts_with` on `2_SortedUrls`.
+  - [x] `util/bitmap.rs:83`: `saturating_sub(byte_offset)` zero-fills a short validity buffer. Assert the
     validity length once in `ActiveRows::new` (`:104`). Validity is internal, unlike the
-    selection mask in P1.05.
-  - [ ] `util/wire.rs:240` `min_code_bytes` `_ => 4`: make it `3 => 4` plus `unreachable!`, and assert
+    selection mask in P1.05. The `saturating_sub` is now plain subtraction. The length assert sits where
+    validity is built (`validate_borrowed_validity`; `normalize_validity` and `from_bytes` build exact
+    lengths), not in `ActiveRows::new`: there it cost ~30% `starts_with` on `7_Utf8Multibyte` through
+    inlining.
+  - [x] `util/wire.rs:240` `min_code_bytes` `_ => 4`: make it `3 => 4` plus `unreachable!`, and assert
     `min_code <= 3`.
-  - [ ] Checks that live far from their use: `block/wire.rs:1018-1019` (`anchor_count - 1`, `offsets[1]`)
+  - [x] Checks that live far from their use: `block/wire.rs:1018-1019` (`anchor_count - 1`, `offsets[1]`)
     relies on the `>= 2` check at `block/wire.rs:1141`, and `block/wire.rs:596`
     `FramedLayout::residual_len` relies on `read_prefix_frame`. Assert at the use site.
-- [ ] **P2.06** Replace wildcard arms that hide future variants.
+- [x] **P2.06** Replace wildcard arms that hide future variants. (637e88c)
   - `_ => true` at `block/radix_residual.rs:94, 118, 142` and `block/block_ref.rs:496, 531, 563`.
     Make the matches exhaustive.
   - U12 tier dispatch `_ => MAX_SYMS` catch-alls: `codecs/symbol/decode.rs:118, 468-518, 680` and
     `codecs/symbol/query.rs:184`. Use an explicit `4096` arm plus `unreachable!` (and see P6.07).
-- [ ] **P2.07** `unreachable!()` without a message: make the impossible case unrepresentable, or add a reason.
-  - [ ] Filter prologue pattern `if let WholeDictionary {..} { return } let Framed{..} = .. else { unreachable!() }`
+- [x] **P2.07** `unreachable!()` without a message: make the impossible case unrepresentable, or add a reason. (637e88c)
+  - [x] Filter prologue pattern `if let WholeDictionary {..} { return } let Framed{..} = .. else { unreachable!() }`
     (10 sites): `block/query/filter/eq.rs:73, 310`; `block/query/filter/compare.rs:270`;
     `block/query/filter/prefix_suffix.rs:67, 348`; `block/query/filter/contains.rs:64`;
     `block/query/filter/ascii_ci.rs:50, 156, 229`; `block/block_ref.rs:326`. Use one exhaustive `match`.
-  - [ ] `GroupKind::Constant(_) => unreachable!()` inside a `kind @ (Packed | Sparse)` arm (4 sites):
+  - [x] `GroupKind::Constant(_) => unreachable!()` inside a `kind @ (Packed | Sparse)` arm (4 sites):
     `block/decode/whole_dictionary.rs:469`, `block/decode/columnar.rs:67, 117`, `block/query/scalar.rs:807`.
     Restructure the `match`, or split `GroupKind` so the packed variants are their own type.
-  - [ ] `block/wire.rs:926, 1161, 1457, 1539, 1553, 1607, 1634`. Several are
+  - [x] `block/wire.rs:926, 1161, 1457, 1539, 1553, 1607, 1634`. Several are
     `let Some(offsets) = offsets_opt else { unreachable!() }`. Have `read_residual_offsets_and_len`
-    return a mode-specific enum, and pass a framed-only anchor enum to `read_anchor_table`.
-  - [ ] `block/query/filter/compare.rs:434` `CompareOp::Eq | Ne => unreachable!()` and the dead Eq/Ne
+    return a mode-specific enum, and pass a framed-only anchor enum to `read_anchor_table`. Done as
+    reasons only. Making these unrepresentable means merging `read_residual_offsets_and_len` into
+    `build_validated_residuals`; P6/P7 restructure `block/wire.rs`, so do it there.
+  - [x] `block/query/filter/compare.rs:434` `CompareOp::Eq | Ne => unreachable!()` and the dead Eq/Ne
     arms in `filter_compare_inner` (`:209-214, 245-252`): give the function a narrower `RangeOp` enum.
-  - [ ] `codecs/symbol/query.rs:81-83, 133-135, 203-205`: `else { return true; }` handles a broken
+  - [x] `codecs/symbol/query.rs:81-83, 133-135, 203-205`: `else { return true; }` handles a broken
     table-size invariant silently. Use `unreachable!` with a message, matching
     `codecs/symbol/mod.rs:251-256`.
-- [ ] **P2.08** Audit every remaining `panic!` for a clear message and `# Panics` doc on reachable
+- [x] **P2.08** Audit every remaining `panic!` for a clear message and `# Panics` doc on reachable
   public functions (`block/query/prune.rs:148`, `block/query/scalar.rs:355`, plus any decode panics
-  not eliminated by the 64-bit const assert in P1.21).
+  not eliminated by the 64-bit const assert in P1.21). (637e88c) Both sites are now `.expect` with a
+  message saying why the range is in bounds. No public function panics on caller input (row ids,
+  ranges, selection masks and output buffers all return `RowError`), so there are no `# Panics`
+  sections. The remaining panics are internal invariants with messages.
 - [ ] **P2.09** Per-file assertion density pass (batch by subsystem: `util`, `codecs`, `block`,
-  `frse-arrow`).
+  `frse-arrow`). `util` (196e80f) and `frse-arrow` (82baf60) are done. `codecs` and `block` are
+  deferred to after P6/P7, as the note above allows: those phases split or reshape most functions in
+  both subsystems (`block/wire.rs`, `block/decode/framed.rs`, `codecs/mini_block.rs`,
+  `codecs/symbol/train.rs`, ...). P2.04–P2.07 already added the specific asserts there.
   - For each file: list each non-trivial function's preconditions, postconditions, and invariants;
     assert the positive space (what must hold) and the negative space (what must not); use the
     single-line implication form `if a { assert!(b) }`; split compound asserts. Target an average
@@ -423,7 +444,7 @@ getters). Do the specific items first, then the per-file density pass (P2.09).
   | Done | File | Functions | Asserts at baseline |
   |---|---|---:|---:|
   | [ ] | `block/mod.rs` | 76 | 0 |
-  | [ ] | `util/wire.rs` | 57 | 1 |
+  | [x] | `util/wire.rs` | 57 | 1 |
   | [ ] | `codecs/symbol/query.rs` | 43 | 0 |
   | [ ] | `block/wire.rs` | 37 | 2 |
   | [ ] | `block/block_ref.rs` | 35 | 0 |
@@ -432,14 +453,14 @@ getters). Do the specific items first, then the per-file density pass (P2.09).
   | [ ] | `block/query/scalar.rs` | 28 | 0 |
   | [ ] | `codecs/radix/mod.rs` | 28 | 0 |
   | [ ] | `codecs/mini_block.rs` | 26 | 1 |
-  | [ ] | `frse-arrow/lib.rs` | 25 | 0 |
-  | [ ] | `util/input.rs` | 22 | 0 |
+  | [x] | `frse-arrow/lib.rs` | 25 | 0 |
+  | [x] | `util/input.rs` | 22 | 0 |
   | [ ] | `block/encode/anchor.rs` | 19 | 0 |
   | [ ] | `codecs/symbol/index.rs` | 19 | 1 |
-  | [ ] | `util/bytes.rs` | 19 | 0 |
+  | [x] | `util/bytes.rs` | 19 | 0 |
   | [ ] | `block/decode/mod.rs` | 17 | 1 |
   | [ ] | `block/radix_residual.rs` | 17 | 0 |
-  | [ ] | `util/bitmap.rs` | 17 | 0 |
+  | [x] | `util/bitmap.rs` | 17 | 0 |
   | [ ] | `codecs/symbol/decode.rs` | 16 | 0 |
   | [ ] | `codecs/symbol/encode.rs` | 16 | 0 |
   | [ ] | `block/encode/residual.rs` | 14 | 0 |
@@ -462,9 +483,9 @@ getters). Do the specific items first, then the per-file density pass (P2.09).
   | [ ] | `errors.rs` | 5 | 0 |
   | [ ] | `block/query/filter/ascii_ci.rs` | 4 | 0 |
   | [ ] | `codecs/radix/query.rs` | 3 | 0 |
-  | [ ] | `util/crc32c.rs` | 3 | 0 |
+  | [x] | `util/crc32c.rs` | 3 | 0 |
   | [ ] | `block/query/mod.rs` | 2 | 0 |
-  | [ ] | `util/mod.rs` | 1 | 0 |
+  | [x] | `util/mod.rs` | 1 | 0 |
 
 ## Phase 3: Silent fallbacks
 
