@@ -1263,6 +1263,7 @@ pub(super) fn read_anchor_table(
     let max_len = if anchor_mode == AnchorMode::WholeDictionary {
         validate_whole_dictionary_sorted(&data, &offsets, anchor_count)?
     } else {
+        // An anchor table with no anchors has a longest anchor of 0 bytes.
         offsets
             .windows(2)
             .map(|pair| (pair[1] - pair[0]) as usize)

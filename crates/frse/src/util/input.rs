@@ -19,6 +19,9 @@ mod private {
 /// - `i64` (Apache Arrow `LargeUtf8` / `LargeBinary`)
 pub trait ColumnOffset: Copy + private::Sealed {
     /// Convert this offset to `usize`, returning `None` if negative or out of `usize` range.
+    ///
+    /// The implementations map `try_from`'s error to `None` with `.ok()`: the only failure is
+    /// "does not fit", which `FlatRows::new` reports as [`CodecError::InvalidInput`].
     fn to_usize_checked(self) -> Option<usize>;
 }
 
@@ -316,9 +319,9 @@ impl<'a, O: ColumnOffset> RowSource<'a> for FlatRows<'a, O> {
         if !self.is_valid(idx) {
             return &[];
         }
-        // Bounds and monotonicity were validated in `FlatRows::new`.
-        let start = self.offsets[idx].to_usize_checked().unwrap_or(0);
-        let end = self.offsets[idx + 1].to_usize_checked().unwrap_or(start);
+        const VALIDATED: &str = "FlatRows::new converted and bounds-checked every offset";
+        let start = self.offsets[idx].to_usize_checked().expect(VALIDATED);
+        let end = self.offsets[idx + 1].to_usize_checked().expect(VALIDATED);
         &self.data[start..end]
     }
 }

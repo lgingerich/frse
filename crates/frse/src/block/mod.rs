@@ -672,10 +672,10 @@ pub(super) struct AnchorTable {
 
 impl Clone for AnchorTable {
     fn clone(&self) -> Self {
-        let hashes = OnceLock::new();
-        if let Some(cached_hashes) = self.hashes.get() {
-            let _ = hashes.set(cached_hashes.clone());
-        }
+        let hashes = self
+            .hashes
+            .get()
+            .map_or_else(OnceLock::new, |cached| OnceLock::from(cached.clone()));
         Self {
             data: self.data.clone(),
             offsets: self.offsets.clone(),
@@ -729,7 +729,11 @@ impl AnchorTable {
     /// Total uncompressed anchor bytes (`offsets[count]`).
     #[inline(always)]
     pub(super) fn raw_data_len(&self) -> usize {
-        self.offsets.last().copied().unwrap_or(0) as usize
+        *self
+            .offsets
+            .last()
+            .expect("anchor offsets are a prefix-sum array that starts with offsets[0]")
+            as usize
     }
 
     #[inline(always)]
@@ -1008,10 +1012,10 @@ pub struct FrseBlock {
 
 impl Clone for FrseBlock {
     fn clone(&self) -> Self {
-        let zone_map = OnceLock::new();
-        if let Some(cached_zone_map) = self.zone_map.get() {
-            let _ = zone_map.set(cached_zone_map.clone());
-        }
+        let zone_map = self
+            .zone_map
+            .get()
+            .map_or_else(OnceLock::new, |cached| OnceLock::from(cached.clone()));
         Self {
             num_rows: self.num_rows,
             total_raw_bytes: self.total_raw_bytes,
@@ -1203,6 +1207,7 @@ impl FrseBlock {
     pub fn max_row_len(&self) -> u32 {
         match &self.data {
             BlockData::WholeDictionary { anchors, .. } => anchors.max_len,
+            // A zero-row block has no rows, so its longest row is 0 bytes.
             BlockData::Framed {
                 row_out_offsets, ..
             } => row_out_offsets

@@ -447,7 +447,7 @@ fn train_u8_stage(
 ) -> Option<usize> {
     if ctx.distinct_bytes == 256 {
         // All 256 byte values are present: `U8` has zero slots for multi-byte phrases.
-        let (_, _, _) = init_single_byte_generation(sym_scratch, ctx.present);
+        seed_single_byte_symbols(sym_scratch, ctx.present);
         sym_scratch.u8_bytes.clear();
         sym_scratch.u8_slices.clear();
         sym_scratch.u8_usage.clear();
@@ -849,25 +849,34 @@ fn collect_training_and_val_samples<'a, R: RowSource<'a>>(
     split
 }
 
+/// Reset `scratch`'s symbol table to one single-byte symbol per byte in `present`, in byte order.
+fn seed_single_byte_symbols(scratch: &mut SymbolTrainScratch, present: [u64; 4]) {
+    scratch.table_bytes.clear();
+    scratch.symbol_slices.clear();
+    for byte in 0u16..256 {
+        if ((present[usize::from(byte >> 6)] >> (byte & 63)) & 1) != 0 {
+            let offset = scratch.table_bytes.len();
+            scratch.table_bytes.push(byte as u8);
+            scratch.symbol_slices.push((offset, 1));
+        }
+    }
+}
+
+/// Seed the single-byte generation and return `(single_code, present_bytes, present_count)`:
+/// each present byte's symbol id (`u16::MAX` if absent) and the present bytes in order.
 fn init_single_byte_generation(
     scratch: &mut SymbolTrainScratch,
     present: [u64; 4],
 ) -> ([u16; 256], [u8; 256], usize) {
-    scratch.table_bytes.clear();
-    scratch.symbol_slices.clear();
+    seed_single_byte_symbols(scratch, present);
     let mut single_code = [u16::MAX; 256];
     let mut present_bytes = [0u8; 256];
     let mut present_count = 0usize;
-    for byte in 0u16..256 {
-        if ((present[usize::from(byte >> 6)] >> (byte & 63)) & 1) != 0 {
-            let id = scratch.symbol_slices.len() as u16;
-            let offset = scratch.table_bytes.len();
-            scratch.table_bytes.push(byte as u8);
-            scratch.symbol_slices.push((offset, 1));
-            single_code[usize::from(byte)] = id;
-            present_bytes[present_count] = byte as u8;
-            present_count += 1;
-        }
+    for &(offset, _) in &scratch.symbol_slices {
+        let byte = scratch.table_bytes[offset];
+        single_code[usize::from(byte)] = present_count as u16;
+        present_bytes[present_count] = byte;
+        present_count += 1;
     }
     (single_code, present_bytes, present_count)
 }
@@ -979,12 +988,16 @@ fn run_generation_round(
         let id = scratch.next_slices.len() as u16;
         single_code[usize::from(byte)] = id;
         let hash = fnv64_parts(&[&[byte]]);
-        let _ = scratch.dedup.insert_if_new(
+        let inserted = scratch.dedup.insert_if_new(
             hash,
             &[&[byte]],
             1,
             &mut scratch.next_bytes,
             &mut scratch.next_slices,
+        );
+        assert!(
+            inserted,
+            "single bytes go first into a cleared set, and present_bytes has no duplicates"
         );
     }
 
@@ -1028,6 +1041,8 @@ fn run_generation_round(
                 }
                 let first_slice = &table_bytes[first_offset..first_offset + first_len];
                 let hash = fnv64_parts(&[first_slice]);
+                // A phrase already kept this round (e.g. produced by an earlier merge) is not
+                // added twice, so a `false` (duplicate) result is intentionally ignored.
                 let _ =
                     dedup.insert_if_new(hash, &[first_slice], first_len, next_bytes, next_slices);
             }
@@ -1283,7 +1298,7 @@ fn build_final_table(
     // Assign the lowest symbol IDs to the most frequent symbols so hot phrases pack tightly
     // into the first cache lines of `table16` / `lens_pad` (deterministic tie-break by index).
     let mut ordered = selected.to_vec();
-    ordered.sort_unstable_by_key(|&idx| (Reverse(usage.get(idx).copied().unwrap_or(0)), idx));
+    ordered.sort_unstable_by_key(|&idx| (Reverse(usage[idx]), idx));
 
     let mut missing_bytes = Vec::new();
     if let Some(present) = universal_present {

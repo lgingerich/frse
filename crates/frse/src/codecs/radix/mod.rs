@@ -150,6 +150,8 @@ impl Alphabet64 {
         let byte_idx = (bit_offset >> 3) as usize;
         let shift = (bit_offset & 7) as u32;
         let low = u16::from(compressed[byte_idx]);
+        // A digit with `shift <= 2` lies wholly in `low`; only then can `byte_idx` be the last
+        // byte, and the 0 fills bits the `& 0x3F` mask discards. Otherwise the next byte exists.
         let high = u16::from(compressed.get(byte_idx + 1).copied().unwrap_or(0));
         let digit = usize::from(((low | (high << 8)) >> shift) & 0x3F);
         self.table[digit]
@@ -178,6 +180,7 @@ impl Alphabet64 {
                 let byte_idx = (bit_offset >> 3) as usize;
                 let shift = (bit_offset & 7) as u32;
                 let low = u16::from(compressed[byte_idx]);
+                // As in `byte_at`: the 0 only fills bits the `& 0x3F` mask discards.
                 let high = u16::from(compressed.get(byte_idx + 1).copied().unwrap_or(0));
                 usize::from(((low | (high << 8)) >> shift) & 0x3F) < digits
             })
@@ -259,6 +262,8 @@ impl RadixExceptions {
         (self.offsets[exception_idx + 1] - self.offsets[exception_idx]) as usize
     }
 
+    /// Raw residual of `row_id` if it is an exception row, or `None` if it is not (a miss is
+    /// the normal answer for clean rows, so `.ok()` on the search result is the intended mapping).
     #[inline]
     #[must_use]
     pub(crate) fn get(&self, row_id: usize) -> Option<&[u8]> {

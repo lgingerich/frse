@@ -748,6 +748,7 @@ fn estimate_prefix_dictionary_wire(
         }
     }
     let dict_raw_bytes: usize = prefixes.iter().map(|prefix| prefix.len()).sum();
+    // The longest of zero prefixes is 0 bytes (the identity for `max`).
     let max_anchor_len = prefixes
         .iter()
         .map(|prefix| prefix.len())

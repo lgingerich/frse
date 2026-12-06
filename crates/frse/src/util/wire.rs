@@ -1121,6 +1121,7 @@ fn borrow_packed_groups_raw<'a>(
         } else {
             u32::MAX
         };
+        // Validate and skip the group (`?` propagates bad input); the caller borrows its bytes.
         let _ = parse_group(reader, count, max_bw, max_val_limit)?;
         return Ok(reader.slice_from(start));
     }
@@ -1226,6 +1227,7 @@ impl<'a> BorrowedPackedU32<'a> {
                     })?;
                 offsets.push(offset);
                 let group_len = remaining.min(PACKED_GROUP_SIZE);
+                // Validate and skip the group; only its start offset is recorded.
                 let _ = parse_group(&mut reader, group_len, 32, u32::MAX)?;
                 remaining -= group_len;
             }

@@ -227,14 +227,16 @@ impl<'a> FrseBlockRef<'a> {
             }
         };
 
-        let null_count = OnceLock::new();
-        if validity.is_none() {
-            let _ = null_count.set(0);
-        }
-        let total_raw_bytes = OnceLock::new();
-        if num_rows == 0 {
-            let _ = total_raw_bytes.set(Ok(0));
-        }
+        let null_count = if validity.is_none() {
+            OnceLock::from(0)
+        } else {
+            OnceLock::new()
+        };
+        let total_raw_bytes = if num_rows == 0 {
+            OnceLock::from(Ok(0))
+        } else {
+            OnceLock::new()
+        };
 
         Ok(Self {
             bytes: buf,
@@ -739,6 +741,7 @@ fn borrow_anchor_table_lens<'a>(
     }
     let anchor_lens = BorrowedPackedU32::borrow(reader, anchor_count as usize)?;
     if front_coded {
+        // Validate and skip the LCP stream; only its position matters here.
         let _ = BorrowedPackedU32::borrow(reader, anchor_count as usize - 1)?;
     }
     let wire_len = reader.read_u32_le()? as usize;
@@ -753,6 +756,8 @@ fn parse_prefix_borrowed_metadata<'a>(
     flags: HeaderFlags,
     num_rows: u32,
 ) -> Result<BorrowedMetadata<'a>, CodecError> {
+    // Validate and skip the residual header and anchor table (`?` propagates bad input); only the
+    // reader position matters, because this view borrows nothing from them.
     match flags.residual_mode {
         ResidualMode::Nibble16 => {
             let _ = Alphabet16::read_wire(&mut reader)?;

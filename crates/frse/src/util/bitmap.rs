@@ -292,6 +292,8 @@ pub(crate) fn copy_validity_range(
         let inverse_shift = 8 - bit_shift;
         for (byte_idx, dst) in out.iter_mut().enumerate() {
             let low_bits = validity_bytes[byte_start + byte_idx] >> bit_shift;
+            // Past the bitmap's last byte the 0 only fills bit positions `>= len`, which the
+            // tail mask below clears.
             let high_bits = validity_bytes
                 .get(byte_start + byte_idx + 1)
                 .copied()
