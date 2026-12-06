@@ -103,17 +103,14 @@ mod sealed {
 /// Sealed trait unifying flat-buffer Arrow string and binary arrays ([`StringArray`],
 /// [`LargeStringArray`], [`BinaryArray`], [`LargeBinaryArray`]) for zero-staging encoding via
 /// [`FrseCodecArrowExt::encode_arrow`].
-pub trait ArrowByteArray: sealed::Sealed {
+pub trait ArrowByteArray: Array + sealed::Sealed {
     /// Offset element type (`i32` for standard arrays, `i64` for large arrays).
     type Offset: ColumnOffset;
-
-    /// Number of rows (including `NULL`s).
-    fn array_len(&self) -> usize;
 
     /// Contiguous flat values buffer.
     fn flat_values(&self) -> &[u8];
 
-    /// Monotonic `array_len() + 1` offsets into [`Self::flat_values`].
+    /// Monotonic offsets into [`Self::flat_values`], one more than [`Array::len`].
     fn flat_offsets(&self) -> &[Self::Offset];
 
     /// Optional Arrow validity bitmap.
@@ -124,11 +121,6 @@ macro_rules! impl_arrow_byte_array {
     ($array_type:ty, $offset_type:ty) => {
         impl ArrowByteArray for $array_type {
             type Offset = $offset_type;
-
-            #[inline]
-            fn array_len(&self) -> usize {
-                self.len()
-            }
 
             #[inline]
             fn flat_values(&self) -> &[u8] {
@@ -184,7 +176,7 @@ impl FrseCodecArrowExt for FrseCodec {
         array: &A,
         seed: Option<&SeedDictionary>,
     ) -> Result<FrseBlock, CodecError> {
-        let validity = extract_arrow_validity(array.null_buffer(), array.array_len());
+        let validity = extract_arrow_validity(array.null_buffer(), array.len());
         self.encode_offsets_with_seed_and_scratch(
             array.flat_values(),
             array.flat_offsets(),
