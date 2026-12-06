@@ -171,7 +171,7 @@ Each item: write the regression test first (where reproducible), then fix.
   - `codecs/symbol/query.rs:770` (`symbol_streams_eq`): `loop` ends only because phrases are non-empty
     (checked on the wire). Fix: `assert!(common_len > 0)` per iteration, or bound the loop by
     `total_tokens * MAX_PHRASE_LEN`. (6dc6655)
-- [ ] **P1.09** Stale thread-local scratch may leak into decode output padding.
+- [x] **P1.09** Stale thread-local scratch may leak into decode output padding.
   - Where: `block/decode/framed.rs:1122-1129` `stitch_prefix_batch` copies 32 or 64 bytes from the reused
     `PREFIX_SYM_SCRATCH`, past `residual_len`. Tail rows go through `copy_prefix_simd` (writes nothing when
     `prefix_len == 0`, `:1549`) and 16 B symbol stores, so bytes from a previously decoded block can
@@ -180,6 +180,7 @@ Each item: write the regression test first (where reproducible), then fix.
     rows, prefix frame + symbol), on the same thread, and checks that B's padding holds no bytes of A.
     Step 2: fix per P11.01.
   - Step 1 done (13c6744): confirmed. `bulk_decode_padding_holds_no_bytes_from_a_previous_block` reproduces the leak (`r=QQQ` from the earlier block lands in the padding) and is `#[ignore]`d until P11.01 lands the fix; un-ignore it there.
+  - Step 2 done (3df2501): fixed by P11.01's padding fill; the test is un-ignored and passes.
 - [x] **P1.10** Decode results are computed and then thrown away.
   - `block/decode/columnar.rs:386-395`: the return value of `decode_whole_dictionary_range` (bytes
     written) is discarded. Assert it equals the pass-1 `total` (also see P2.04 item h).
@@ -227,13 +228,14 @@ Each item: write the regression test first (where reproducible), then fix.
     (it panics in debug and wraps to 1 in release). Callers pass sample sizes, so this is latent.
   - Fix: assert an upper bound on `raw_stride`, and replace the `while` with
     `for _ in 0..3` plus `unreachable!` (at most 3 steps are needed). (6dc6655)
-- [ ] **P1.20** `frse-arrow` misclassifies errors.
+- [x] **P1.20** `frse-arrow` misclassifies errors.
   - Where: about 10 `map_err(|_| ..)` sites (`frse-arrow/lib.rs:236, 249, 285, 321, 347, 410, 429, 486`)
     discard the Arrow error and report "invalid UTF-8" as `CodecError::InvalidInput`, which is documented
     as an encode-input error. `CorruptBlock` is used for "Arrow construction failed" (`:263, 276, 296, 330`).
   - Fix: give `frse-arrow` its own error enum (`leaf -> domain -> boundary`, per AGENTS.md) that wraps
     `CodecError` and `ArrowError` with `From` impls and hand-written `Display`.
   - Blocked: `ArrowError` lives in `arrow-schema`, which `arrow-array` does not re-export, so wrapping it needs a direct `arrow-schema = "58"` dependency (already in the lockfile transitively). Needs sign-off per `AGENTS.md`.
+  - (a5a1c08) Signed off; added `arrow-schema`. `FrseArrowError::{Codec, Arrow}` with `source()` chaining is returned by every `FrseBlockArrowExt` method; `encode_arrow*` keeps `CodecError` (encode fails only in the codec).
 - [x] **P1.21** Documentation contradicts behavior.
   - `block/block_ref.rs` module doc (lines 5-7) and `from_bytes_checksummed` (line 130) promise a
     zero-allocation parse, but `parse_direct_borrowed_metadata` calls `Box::new` (`:761, 770, 779-780`).
@@ -1212,7 +1214,7 @@ and deferred (P10.07).
 
 *Suggested commits: 1 commit (P11.01).*
 
-- [ ] **P11.01** Implement and document the finalized padding contract:
+- [x] **P11.01** Implement and document the finalized padding contract:
   - **Bulk decode** (`decode_all_into_impl`, `block/decode/mod.rs:115`): zero
     `output[total_raw_bytes..total_raw_bytes + DECODE_BUFFER_PADDING]` after decoding (deterministic,
     prevents stale-scratch leaks, one 64-byte fill per block).
@@ -1227,6 +1229,10 @@ and deferred (P10.07).
     `block/decode/framed.rs:333, 415`).
   - Add an invariant test: decode every fixture with dirty (`0xAA`-filled) output buffers and check that
     `decode_all_into` padding is all zeros afterwards.
+  - (3df2501) All parts done. The dirty-buffer check lives in `verify_block_roundtrip_and_queries`
+    (`tests/integration/roundtrip.rs`), so it runs on every block the roundtrip tests build; nullable
+    fixtures are not routed through it, but the fill is unconditional in `decode_all_into_impl`.
+    Bench (official_synth, best of 3): geomean readback 10.51 -> 10.42 GB/s, within noise.
 - Latent stale data in the reused `group_buf` (`util/wire.rs:844, 852, 863`): covered by P1.15.
 
 ## Phase 12: Comments and documentation
