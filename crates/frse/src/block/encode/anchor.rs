@@ -28,8 +28,8 @@ use crate::config::{
 };
 use crate::util::bytes::lcp_len;
 use crate::util::input::RowSource;
-use crate::util::shrink_if_oversized;
 use crate::util::wire::{packed_u32_slice_wire_bytes, write_packed_u32_slice};
+use crate::util::{narrow, shrink_if_oversized};
 
 /// Zero-allocation `RowSource` view of `Stride8Prefix` residuals (`&rows.row(i)[prefix_lens[i]..]`).
 struct Stride8Residuals<'b, R> {
@@ -118,7 +118,7 @@ struct WholeDictionaryDedup {
     anchor_offsets: Vec<u32>,
     ids: Vec<u32>,
     total_raw: u32,
-    max_anchor_len: usize,
+    max_anchor_len: u32,
 }
 
 /// Sort deduplicated `WholeDictionary` anchors in strict unsigned byte lexicographic order and
@@ -188,7 +188,7 @@ impl FrseBlock {
         let mut seen_values: HashMap<&[u8], u32> = HashMap::with_capacity(512);
         let mut ids = Vec::with_capacity(num_rows);
         let mut total_raw = 0u32;
-        let mut max_anchor_len = 0usize;
+        let mut max_anchor_len = 0u32;
         let mut empty_anchor_id: Option<u32> = None;
 
         for row_idx in 0..num_rows {
@@ -216,7 +216,9 @@ impl FrseBlock {
                 continue;
             }
             let row = rows.row(row_idx);
-            total_raw += row.len() as u32;
+            // The source checked every row and their total against the `u32` block byte limit.
+            let row_len: u32 = narrow(row.len());
+            total_raw += row_len;
             let anchor_id = if let Some(&existing_id) = seen_values.get(row) {
                 existing_id
             } else {
@@ -231,7 +233,7 @@ impl FrseBlock {
                 let new_id = (next_distinct - 1) as u32;
                 anchor_data.extend_from_slice(row);
                 anchor_offsets.push(anchor_data.len() as u32);
-                max_anchor_len = max_anchor_len.max(row.len());
+                max_anchor_len = max_anchor_len.max(row_len);
                 seen_values.insert(row, new_id);
                 if row.is_empty() {
                     empty_anchor_id = Some(new_id);
@@ -342,19 +344,19 @@ impl FrseBlock {
             hashes: OnceLock::new(),
             wire_compressed,
             front_coded_lcp_wire,
-            max_len: max_anchor_len as u32,
+            max_len: max_anchor_len,
         };
 
         let (validity, null_count) = rows.into_validity();
         assert!(
-            null_count <= num_rows,
+            null_count as usize <= num_rows,
             "a block cannot hold more NULLs than rows"
         );
         let mut block = Self {
             num_rows: num_rows as u32,
             total_raw_bytes: total_raw,
             validity,
-            null_count: null_count as u32,
+            null_count,
             has_checksum: settings.config.checksum,
             zone_map: OnceLock::new(),
             symbol_table: final_dict,
@@ -449,14 +451,14 @@ impl FrseBlock {
         assert_framed_totals(&row_out_offsets, num_rows, total_raw_bytes);
         let (validity, null_count) = rows.into_validity();
         assert!(
-            null_count <= num_rows,
+            null_count as usize <= num_rows,
             "a block cannot hold more NULLs than rows"
         );
         let mut block = Self {
             num_rows: num_rows as u32,
             total_raw_bytes: total_raw_bytes as u32,
             validity,
-            null_count: null_count as u32,
+            null_count,
             has_checksum: settings.config.checksum,
             zone_map: OnceLock::new(),
             symbol_table: final_dict,
@@ -567,14 +569,14 @@ impl FrseBlock {
         assert_framed_totals(&row_out_offsets, num_rows, total_raw_bytes);
         let (validity, null_count) = rows.into_validity();
         assert!(
-            null_count <= num_rows,
+            null_count as usize <= num_rows,
             "a block cannot hold more NULLs than rows"
         );
         let mut block = Self {
             num_rows: num_rows as u32,
             total_raw_bytes: total_raw_bytes as u32,
             validity,
-            null_count: null_count as u32,
+            null_count,
             has_checksum: settings.config.checksum,
             zone_map: OnceLock::new(),
             symbol_table: final_dict,

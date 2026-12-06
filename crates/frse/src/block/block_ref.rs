@@ -739,10 +739,10 @@ fn borrow_anchor_table_lens<'a>(
             detail: "front-coded anchor table requires at least 2 anchors",
         });
     }
-    let anchor_lens = BorrowedPackedU32::borrow(reader, anchor_count as usize)?;
+    let anchor_lens = BorrowedPackedU32::borrow(reader, anchor_count)?;
     if front_coded {
         // Validate and skip the LCP stream; only its position matters here.
-        let _ = BorrowedPackedU32::borrow(reader, anchor_count as usize - 1)?;
+        let _ = BorrowedPackedU32::borrow(reader, anchor_count - 1)?;
     }
     let wire_len = reader.read_u32_le()? as usize;
     let _raw_wire = reader.read_bytes(wire_len)?;
@@ -772,7 +772,7 @@ fn parse_prefix_borrowed_metadata<'a>(
         ResidualMode::Empty | ResidualMode::Symbol | ResidualMode::Raw => {}
     }
     let _ = borrow_anchor_table_lens(&mut reader, false)?;
-    let row_lens = BorrowedPackedU32::borrow(&mut reader, num_rows as usize)?;
+    let row_lens = BorrowedPackedU32::borrow(&mut reader, num_rows)?;
     Ok(BorrowedMetadata::PrefixFramed { row_lens })
 }
 
@@ -805,20 +805,19 @@ fn parse_direct_borrowed_metadata<'a>(
     num_rows: u32,
     has_nulls: bool,
 ) -> Result<BorrowedMetadata<'a>, CodecError> {
-    let num_rows_usize = num_rows as usize;
     Ok(match flags.residual_mode {
         ResidualMode::Empty => BorrowedMetadata::DirectEmpty {
-            row_lens: BorrowedPackedU32::borrow(&mut reader, num_rows_usize)?,
+            row_lens: BorrowedPackedU32::borrow(&mut reader, num_rows)?,
         },
         ResidualMode::Raw => BorrowedMetadata::DirectRaw {
-            row_lens: BorrowedPackedU32::borrow(&mut reader, num_rows_usize)?,
+            row_lens: BorrowedPackedU32::borrow(&mut reader, num_rows)?,
         },
         ResidualMode::Symbol => BorrowedMetadata::DirectSym {
-            row_lens: BorrowedPackedU32::borrow(&mut reader, num_rows_usize)?,
+            row_lens: BorrowedPackedU32::borrow(&mut reader, num_rows)?,
         },
         ResidualMode::Nibble16 => {
             let alphabet = Box::new(Alphabet16::read_wire(&mut reader)?);
-            let row_lens = BorrowedPackedU32::borrow(&mut reader, num_rows_usize)?;
+            let row_lens = BorrowedPackedU32::borrow(&mut reader, num_rows)?;
             BorrowedMetadata::DirectNibble16 {
                 alphabet,
                 has_exceptions: flags.has_exceptions,
@@ -827,7 +826,7 @@ fn parse_direct_borrowed_metadata<'a>(
         }
         ResidualMode::Radix64 => {
             let alphabet = Box::new(Alphabet64::read_wire(&mut reader)?);
-            let row_lens = BorrowedPackedU32::borrow(&mut reader, num_rows_usize)?;
+            let row_lens = BorrowedPackedU32::borrow(&mut reader, num_rows)?;
             BorrowedMetadata::DirectRadix64 {
                 alphabet,
                 has_exceptions: flags.has_exceptions,
@@ -837,7 +836,7 @@ fn parse_direct_borrowed_metadata<'a>(
         ResidualMode::SkeletonNibble16 => {
             let alphabet = Box::new(Alphabet16::read_wire(&mut reader)?);
             let skeleton = Box::new(SkeletonTemplate::read_wire(&mut reader)?);
-            let row_lens = BorrowedPackedU32::borrow(&mut reader, num_rows_usize)?;
+            let row_lens = BorrowedPackedU32::borrow(&mut reader, num_rows)?;
             let clean_payload = if !flags.has_exceptions && !has_nulls {
                 let payload_len = u64::from(reader.read_u32_le()?);
                 let expected = u64::from(num_rows) * u64::from(skeleton.var_len.div_ceil(2));

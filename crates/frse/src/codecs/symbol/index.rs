@@ -6,6 +6,7 @@
 use std::cmp::Reverse;
 
 use super::{LEN_MASK, MAX_SYMS, SymbolTable};
+use crate::util::narrow;
 
 /// One 16-byte hash slot inside a 64-byte 4-way cache-line bucket (`[HashSlot; 4]`).
 #[derive(Debug, Clone, Copy, Default)]
@@ -43,8 +44,8 @@ impl PhraseTail for [[u8; 16]] {
 }
 
 #[inline(always)]
-pub(super) fn hash3_bucket(prefix3: u32, shift: u32, mask: usize) -> usize {
-    ((prefix3.wrapping_mul(0x9E37_79B1) >> shift) as usize) & mask
+pub(super) fn hash3_bucket(prefix3: u32, shift: u32, mask: u32) -> usize {
+    ((prefix3.wrapping_mul(0x9E37_79B1) >> shift) & mask) as usize
 }
 
 #[inline(always)]
@@ -60,11 +61,47 @@ pub(super) fn read_le_prefix8(slice: &[u8]) -> u64 {
     }
 }
 
+/// One trainer phrase: `len` bytes at `offset` in the trainer's flat phrase bytes.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct PhraseSpan {
+    offset: u32,
+    len: u8,
+}
+
+impl PhraseSpan {
+    /// Panics if `len` exceeds a `u8` or `offset` a `u32`: phrases are at most `MAX_PHRASE_LEN`
+    /// bytes, and the flat phrase bytes hold at most `MAX_SYMS` phrases.
+    #[inline]
+    pub(super) fn new(offset: usize, len: usize) -> Self {
+        Self {
+            offset: narrow(offset),
+            len: narrow(len),
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn offset(self) -> usize {
+        self.offset as usize
+    }
+
+    #[inline(always)]
+    pub(super) fn len(self) -> usize {
+        usize::from(self.len)
+    }
+
+    /// The phrase's bytes inside `table_bytes`.
+    #[inline(always)]
+    pub(super) fn bytes(self, table_bytes: &[u8]) -> &[u8] {
+        &table_bytes[self.offset()..self.offset() + self.len()]
+    }
+}
+
 /// Compact L1d-resident open-addressed 2-byte LUT (`(key16 << 16) | code16`, `u32::MAX` = empty).
 #[derive(Debug, Clone)]
 pub(super) struct Short2Map {
     table: Vec<u32>,
-    mask: usize,
+    /// `capacity - 1`; the capacity is a power of two of at most 8192.
+    mask: u32,
     shift: u32,
 }
 
@@ -88,19 +125,19 @@ impl Short2Map {
             entries.len() < capacity,
             "at most MAX_SYMS 2-byte symbols always leave an empty Short2Map slot"
         );
-        let mask = capacity - 1;
+        let mask: u32 = narrow(capacity - 1);
         let shift = 32 - capacity.trailing_zeros();
         let mut table = vec![u32::MAX; capacity];
         'entries: for &(key16, code) in entries {
             let key = u32::from(key16);
-            let mut slot_idx = ((key.wrapping_mul(0x9E37_79B1) >> shift) as usize) & mask;
+            let mut slot_idx = ((key.wrapping_mul(0x9E37_79B1) >> shift) & mask) as usize;
             for _ in 0..capacity {
                 let current = table[slot_idx];
                 if current == u32::MAX || (current >> 16) == key {
                     table[slot_idx] = (key << 16) | u32::from(code);
                     continue 'entries;
                 }
-                slot_idx = (slot_idx + 1) & mask;
+                slot_idx = (slot_idx + 1) & mask as usize;
             }
             unreachable!("Short2Map always has an empty slot (asserted above)");
         }
@@ -109,7 +146,7 @@ impl Short2Map {
 
     #[inline(always)]
     pub(super) fn get(&self, key16: u32) -> u16 {
-        let mut slot_idx = ((key16.wrapping_mul(0x9E37_79B1) >> self.shift) as usize) & self.mask;
+        let mut slot_idx = ((key16.wrapping_mul(0x9E37_79B1) >> self.shift) & self.mask) as usize;
         for _ in 0..self.table.len() {
             let entry = self.table[slot_idx];
             if entry == u32::MAX {
@@ -118,7 +155,7 @@ impl Short2Map {
             if (entry >> 16) == key16 {
                 return (entry & 0xFFFF) as u16;
             }
-            slot_idx = (slot_idx + 1) & self.mask;
+            slot_idx = (slot_idx + 1) & self.mask as usize;
         }
         unreachable!("Short2Map::build leaves at least one empty slot")
     }
@@ -166,7 +203,8 @@ pub(super) struct PhraseIndex {
     overflow_span: Vec<(u16, u16)>,
     /// Flat overflow slots sorted longest-first within each bucket span.
     overflow: Vec<HashSlot>,
-    hash_mask: usize,
+    /// `bucket_count - 1` (a power of two minus one).
+    hash_mask: u32,
     hash_shift: u32,
 }
 
@@ -196,7 +234,7 @@ impl PhraseIndex {
             hash3: vec![[HashSlot::default(); 4]; bucket_count],
             overflow_span: vec![(0, 0); bucket_count],
             overflow: Vec::with_capacity(512),
-            hash_mask: bucket_count - 1,
+            hash_mask: narrow(bucket_count - 1),
             hash_shift: 32 - bucket_count.trailing_zeros(),
         }
     }
@@ -237,7 +275,7 @@ impl PhraseIndex {
         &mut self,
         scratch: &mut IndexScratch,
         table_bytes: &[u8],
-        symbol_slices: &[(usize, usize)],
+        symbol_slices: &[PhraseSpan],
     ) {
         scratch.clear_short2();
         for &bucket_u16 in &scratch.used3 {
@@ -251,7 +289,8 @@ impl PhraseIndex {
         scratch.long_symbols.clear();
         scratch.overflow_pending.clear();
 
-        for (id, &(offset, len)) in symbol_slices.iter().enumerate() {
+        for (id, span) in symbol_slices.iter().enumerate() {
+            let (offset, len) = (span.offset(), span.len());
             if len == 2 {
                 let key =
                     usize::from(table_bytes[offset]) | (usize::from(table_bytes[offset + 1]) << 8);

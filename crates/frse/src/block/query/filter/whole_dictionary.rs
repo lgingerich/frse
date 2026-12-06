@@ -468,7 +468,12 @@ mod tests {
                     &anchors,
                     &ids,
                     &probe,
-                    ActiveRows::new(None, None, row_ids.len()).expect("no mask to reject"),
+                    ActiveRows::new(
+                        None,
+                        None,
+                        u32::try_from(row_ids.len()).expect("test sizes fit u32"),
+                    )
+                    .expect("no mask to reject"),
                     &mut bitmap,
                 );
                 for (row_idx, &anchor_id) in row_ids.iter().enumerate() {

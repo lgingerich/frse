@@ -15,6 +15,7 @@ use crate::util::bitmap::{ActiveRows, BITMAP_WORD_BITS, set_bit};
 use crate::util::bytes::{
     ascii_contains_ignore_case, ascii_eq_ignore_case, lcp_len, slice_contains,
 };
+use crate::util::narrow;
 
 /// Three-way first-token verdict for O(1) compressed-domain equality, prefix, and range filtering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,7 +38,8 @@ pub(crate) enum Verdict {
 pub(crate) struct NfaFilter {
     table: Vec<u64>,
     char_mask: [u32; 256],
-    pattern_len: usize,
+    /// Bytes of the tracked pattern: the needle's last `<= 16` bytes.
+    pattern_len: u8,
     state_mask: u32,
     is_exact: bool,
 }
@@ -60,7 +62,9 @@ impl NfaFilter {
         }
         // Only the last `pattern_len - 1` bytes can start a match that ends past `prefix`; a
         // shorter prefix is scanned whole (saturating to 0 is the intended clamp).
-        let start = prefix.len().saturating_sub(self.pattern_len - 1);
+        let start = prefix
+            .len()
+            .saturating_sub(usize::from(self.pattern_len) - 1);
         let mut state = 0u32;
         for &byte in &prefix[start..] {
             state = ((state << 1) | 1) & self.char_mask[usize::from(byte)];
@@ -658,7 +662,7 @@ impl SymbolTable {
         NfaFilter {
             table,
             char_mask,
-            pattern_len,
+            pattern_len: narrow(pattern_len),
             state_mask,
             is_exact,
         }

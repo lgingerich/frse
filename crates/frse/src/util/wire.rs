@@ -11,6 +11,7 @@
 use std::sync::OnceLock;
 
 use crate::errors::CodecError;
+use crate::util::u64_to_usize;
 
 /// Number of integers per packed FOR mini-block group (`64`, matching `MINI_BLOCK_ROWS` and
 /// `BITMAP_WORD_BITS`).
@@ -120,7 +121,8 @@ impl WireSink for CountingSink {
 /// Bounds-checked cursor over a serialized byte buffer.
 pub(crate) struct WireReader<'a> {
     bytes: &'a [u8],
-    pos: usize,
+    /// Byte offset of the cursor; a whole block's wire bytes can exceed 4 GiB.
+    pos: u64,
 }
 
 impl<'a> WireReader<'a> {
@@ -130,24 +132,24 @@ impl<'a> WireReader<'a> {
     }
 
     #[inline]
-    pub(crate) const fn position(&self) -> usize {
-        self.pos
+    pub(crate) fn position(&self) -> usize {
+        u64_to_usize(self.pos)
     }
 
     #[inline]
-    pub(crate) const fn slice_from(&self, start: usize) -> &'a [u8] {
-        self.bytes.split_at(self.pos).0.split_at(start).1
+    pub(crate) fn slice_from(&self, start: usize) -> &'a [u8] {
+        &self.bytes[start..self.position()]
     }
 
     #[inline]
-    pub(crate) const fn remaining(&self) -> usize {
-        self.bytes.len() - self.pos
+    pub(crate) fn remaining(&self) -> usize {
+        self.bytes.len() - self.position()
     }
 
     /// Verify that at least `len` bytes remain without advancing the cursor.
     #[inline]
     pub(crate) fn ensure_remaining(&self, len: usize) -> Result<(), CodecError> {
-        let Some(end) = self.pos.checked_add(len) else {
+        let Some(end) = self.position().checked_add(len) else {
             return Err(CodecError::CorruptBlock {
                 detail: "wire offset overflow",
             });
@@ -164,13 +166,14 @@ impl<'a> WireReader<'a> {
     #[inline]
     pub(crate) fn read_bytes(&mut self, len: usize) -> Result<&'a [u8], CodecError> {
         self.ensure_remaining(len)?;
-        let start = self.pos;
-        self.pos += len;
+        let start = self.position();
+        let end = start + len;
         assert!(
-            self.pos <= self.bytes.len(),
+            end <= self.bytes.len(),
             "ensure_remaining keeps the cursor inside the buffer"
         );
-        Ok(&self.bytes[start..self.pos])
+        self.pos = end as u64;
+        Ok(&self.bytes[start..end])
     }
 
     #[inline]
@@ -1140,20 +1143,26 @@ fn borrow_packed_groups_raw<'a>(
 /// random access when `count > 64`).
 #[derive(Debug, Clone)]
 pub(crate) struct BorrowedPackedU32<'a> {
-    count: usize,
+    count: u32,
     raw: &'a [u8],
     group_offsets: OnceLock<Result<Vec<u32>, CodecError>>,
 }
 
 impl<'a> BorrowedPackedU32<'a> {
     /// Borrow a `PackedU32` array of `count` elements from `reader` in strict `O(1)` time.
-    pub(crate) fn borrow(reader: &mut WireReader<'a>, count: usize) -> Result<Self, CodecError> {
-        let raw = borrow_packed_groups_raw(reader, count, 32)?;
+    pub(crate) fn borrow(reader: &mut WireReader<'a>, count: u32) -> Result<Self, CodecError> {
+        let raw = borrow_packed_groups_raw(reader, count as usize, 32)?;
         Ok(Self {
             count,
             raw,
             group_offsets: OnceLock::new(),
         })
+    }
+
+    /// Number of elements, widened once for indexing.
+    #[inline(always)]
+    const fn len(&self) -> usize {
+        self.count as usize
     }
 
     /// Compute the exact `u32` sum of all elements with **zero heap allocation**, checking for
@@ -1164,7 +1173,7 @@ impl<'a> BorrowedPackedU32<'a> {
         }
         let mut reader = WireReader::new(self.raw);
         let mut total = 0u32;
-        let mut remaining = self.count;
+        let mut remaining = self.len();
         let mut group_buf = [0u32; PACKED_GROUP_SIZE];
         while remaining > 0 {
             let group_len = remaining.min(PACKED_GROUP_SIZE);
@@ -1200,7 +1209,7 @@ impl<'a> BorrowedPackedU32<'a> {
             return Ok(());
         }
         let mut reader = WireReader::new(self.raw);
-        let mut remaining = self.count;
+        let mut remaining = self.len();
         let mut group_buf = [0u32; PACKED_GROUP_SIZE];
         while remaining > 0 {
             let group_len = remaining.min(PACKED_GROUP_SIZE);
@@ -1216,10 +1225,10 @@ impl<'a> BorrowedPackedU32<'a> {
     /// `count > 64`.
     fn group_offsets(&self) -> Result<&[u32], CodecError> {
         let cached = self.group_offsets.get_or_init(|| {
-            let group_count = self.count.div_ceil(PACKED_GROUP_SIZE);
+            let group_count = self.len().div_ceil(PACKED_GROUP_SIZE);
             let mut offsets = Vec::with_capacity(group_count);
             let mut reader = WireReader::new(self.raw);
-            let mut remaining = self.count;
+            let mut remaining = self.len();
             while remaining > 0 {
                 let offset =
                     u32::try_from(reader.position()).map_err(|_| CodecError::CorruptBlock {
@@ -1245,16 +1254,16 @@ impl<'a> BorrowedPackedU32<'a> {
     #[inline]
     pub(crate) fn get(&self, idx: usize) -> Result<u32, CodecError> {
         assert!(
-            idx < self.count,
+            idx < self.len(),
             "callers bounds-check idx against the array count before get"
         );
-        let (group_start, group_len, lane) = if self.count <= PACKED_GROUP_SIZE {
-            (0usize, self.count, idx)
+        let (group_start, group_len, lane) = if self.len() <= PACKED_GROUP_SIZE {
+            (0usize, self.len(), idx)
         } else {
             let offsets = self.group_offsets()?;
             let group_idx = idx / PACKED_GROUP_SIZE;
             let lane = idx % PACKED_GROUP_SIZE;
-            let group_len = (self.count - group_idx * PACKED_GROUP_SIZE).min(PACKED_GROUP_SIZE);
+            let group_len = (self.len() - group_idx * PACKED_GROUP_SIZE).min(PACKED_GROUP_SIZE);
             (offsets[group_idx] as usize, group_len, lane)
         };
         let mut reader = WireReader::new(&self.raw[group_start..]);
@@ -1440,7 +1449,11 @@ mod tests {
         let mut buf = Vec::new();
         write_packed_u32_slice(&values, &mut buf);
         let mut reader = WireReader::new(&buf);
-        let borrowed = BorrowedPackedU32::borrow(&mut reader, values.len()).expect("valid array");
+        let borrowed = BorrowedPackedU32::borrow(
+            &mut reader,
+            u32::try_from(values.len()).expect("test sizes fit u32"),
+        )
+        .expect("valid array");
         let _ = borrowed.get(values.len());
     }
 
@@ -1502,7 +1515,10 @@ mod tests {
 
             // Verify BorrowedPackedU32 sum() and O(1) get() match every element.
             let mut b_reader = WireReader::new(&buf);
-            let Ok(borrowed) = BorrowedPackedU32::borrow(&mut b_reader, values.len()) else {
+            let Ok(borrowed) = BorrowedPackedU32::borrow(
+                &mut b_reader,
+                u32::try_from(values.len()).expect("test sizes fit u32"),
+            ) else {
                 panic!("BorrowedPackedU32::borrow should succeed");
             };
             assert!(b_reader.finish().is_ok());
@@ -1543,7 +1559,11 @@ mod tests {
             assert!(reader.finish().is_ok());
 
             let mut b_reader = WireReader::new(&buf);
-            let borrowed = BorrowedPackedU32::borrow(&mut b_reader, values.len()).expect("borrow");
+            let borrowed = BorrowedPackedU32::borrow(
+                &mut b_reader,
+                u32::try_from(values.len()).expect("test sizes fit u32"),
+            )
+            .expect("borrow");
             for idx in [0, 1, 2, 3, 63, 64, 65, 128, 129] {
                 assert_eq!(
                     borrowed.get(idx).expect("get"),
@@ -1756,8 +1776,11 @@ mod tests {
 
         // Zero-copy BorrowedPackedU32::get() parity across every index.
         let mut borrow_reader = WireReader::new(&buf);
-        let borrowed =
-            BorrowedPackedU32::borrow(&mut borrow_reader, values.len()).expect("sparse borrow");
+        let borrowed = BorrowedPackedU32::borrow(
+            &mut borrow_reader,
+            u32::try_from(values.len()).expect("test sizes fit u32"),
+        )
+        .expect("sparse borrow");
         assert!(borrow_reader.finish().is_ok());
         for (idx, &expected) in values.iter().enumerate() {
             assert_eq!(

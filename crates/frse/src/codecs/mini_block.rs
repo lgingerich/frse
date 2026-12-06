@@ -3,8 +3,8 @@
 
 use crate::errors::CodecError;
 use crate::util::bitmap::BITMAP_WORD_BITS;
-use crate::util::shrink_if_oversized;
 use crate::util::wire::{WireReader, WireSink};
+use crate::util::{narrow, shrink_if_oversized};
 
 /// Number of rows per [`MiniBlockIds`] group (`2^MINI_BLOCK_ROW_SHIFT == 64`).
 ///
@@ -218,8 +218,8 @@ enum GroupPlan {
 struct ParsedMiniBlockWire<'a> {
     bit_width: u8,
     has_sparse: bool,
-    group_count: usize,
-    id_bytes: usize,
+    group_count: u32,
+    id_bytes: u8,
     kind_bytes: &'a [u8],
     const_raw: &'a [u8],
     sparse_raw: &'a [u8],
@@ -348,8 +348,8 @@ fn parse_classic_wire<'a>(
     Ok(ParsedMiniBlockWire {
         bit_width,
         has_sparse: false,
-        group_count,
-        id_bytes,
+        group_count: narrow(group_count),
+        id_bytes: narrow(id_bytes),
         kind_bytes: const_bitmap,
         const_raw,
         sparse_raw: &[],
@@ -448,8 +448,8 @@ fn parse_sparse_wire<'a>(
     Ok(ParsedMiniBlockWire {
         bit_width,
         has_sparse: true,
-        group_count,
-        id_bytes,
+        group_count: narrow(group_count),
+        id_bytes: narrow(id_bytes),
         kind_bytes,
         const_raw,
         sparse_raw,
@@ -939,6 +939,8 @@ impl MiniBlockIds {
             raw_packed,
             has_packed_or_sparse,
         } = parse_and_precheck_wire(reader, num_rows, max_id)?;
+        let group_count = group_count as usize;
+        let id_bytes = usize::from(id_bytes);
         let width = usize::from(bit_width);
         let sparse_entry_bytes = id_bytes + 8;
 
@@ -1072,6 +1074,8 @@ impl MiniBlockIds {
             raw_packed,
             ..
         } = parse_and_precheck_wire(reader, num_rows, max_id)?;
+        let group_count = group_count as usize;
+        let id_bytes = usize::from(id_bytes);
         let width = usize::from(bit_width);
         let sparse_entry_bytes = id_bytes + 8;
 

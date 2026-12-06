@@ -21,6 +21,7 @@ use crate::config::{DECODE_BUFFER_PADDING, DecodeLimits, RESIDUAL_PADDING_BYTES}
 use crate::errors::CodecError;
 use crate::util::bitmap::{is_valid_bit, validity_word};
 use crate::util::crc32c::crc32c;
+use crate::util::narrow;
 use crate::util::wire::{
     BorrowedPackedU32, CountingSink, WireReader, WireSink, read_packed_u16_slice,
     read_packed_u32_lens, read_packed_u32_slice_with_raw, write_packed_u16_slice,
@@ -601,13 +602,18 @@ impl RadixWireHeader {
 /// Borrowed framed block row layout passed through residual deserialization and validation.
 #[derive(Clone, Copy)]
 struct FramedLayout<'a> {
-    num_rows: usize,
+    num_rows: u32,
     validity: Option<&'a [u8]>,
     row_out_offsets: &'a [u32],
     prefix: Option<&'a PrefixFrame>,
 }
 
 impl FramedLayout<'_> {
+    #[inline(always)]
+    const fn num_rows(&self) -> usize {
+        self.num_rows as usize
+    }
+
     #[inline(always)]
     fn residual_len(&self, row_idx: usize) -> usize {
         let prefix_len = self.prefix.map_or(0, |frame| frame.prefix_len(row_idx));
@@ -658,7 +664,7 @@ fn read_framed_body(
         &row_out_offsets,
     )?;
     let layout = FramedLayout {
-        num_rows,
+        num_rows: narrow(num_rows),
         validity: validity_ref,
         row_out_offsets: &row_out_offsets,
         prefix: prefix.as_ref(),
@@ -968,7 +974,8 @@ fn write_anchor_table(anchors: &AnchorTable, out: &mut impl WireSink) {
             // `D` anchors have `D - 1` adjacent LCPs; an empty table has none.
             let lcp_count = count.saturating_sub(1);
             let mut lcp_reader = WireReader::new(lcp_wire);
-            let lcps = BorrowedPackedU32::borrow(&mut lcp_reader, lcp_count).expect(LCP_VALID);
+            let lcps =
+                BorrowedPackedU32::borrow(&mut lcp_reader, narrow(lcp_count)).expect(LCP_VALID);
             let total_lcp = lcps.sum().expect(LCP_VALID) as usize;
             let raw_anchor_bytes = anchors.offsets[count] as usize;
             let suffix_bytes = raw_anchor_bytes - total_lcp;
@@ -1407,13 +1414,13 @@ fn read_residual_offsets_and_len(
                     detail: "Sym residual mode present without symbol dictionary",
                 });
             };
-            let offsets = read_packed_u32_lens(reader, layout.num_rows)?;
-            let expected = dict.checked_payload_byte_len(offsets[layout.num_rows] as usize)?;
+            let offsets = read_packed_u32_lens(reader, layout.num_rows())?;
+            let expected = dict.checked_payload_byte_len(offsets[layout.num_rows()] as usize)?;
             Ok((Some(offsets), expected))
         }
         ResidualMode::Nibble16 => {
             let (offsets, expected) = accumulate_radix_offsets(
-                layout.num_rows,
+                layout.num_rows(),
                 layout.validity,
                 exceptions,
                 residual_len,
@@ -1433,14 +1440,14 @@ fn read_residual_offsets_and_len(
             let skeleton_packed_len = usize::from(skeleton.var_len).div_ceil(2);
             let total_len = usize::from(skeleton.total_len);
             if exceptions.is_none() && layout.validity.is_none() {
-                for row_idx in 0..layout.num_rows {
+                for row_idx in 0..layout.num_rows() {
                     if residual_len(row_idx) != total_len {
                         return Err(CodecError::CorruptBlock {
                             detail: "SkeletonNibble16 residual length mismatch",
                         });
                     }
                 }
-                let expected = layout.num_rows.checked_mul(skeleton_packed_len).ok_or(
+                let expected = layout.num_rows().checked_mul(skeleton_packed_len).ok_or(
                     CodecError::CorruptBlock {
                         detail: "residual payload offset overflow",
                     },
@@ -1449,7 +1456,7 @@ fn read_residual_offsets_and_len(
             } else {
                 let packed_len_u32 = skeleton_packed_len as u32;
                 let (offsets, expected) = accumulate_radix_offsets(
-                    layout.num_rows,
+                    layout.num_rows(),
                     layout.validity,
                     exceptions,
                     residual_len,
@@ -1467,7 +1474,7 @@ fn read_residual_offsets_and_len(
         }
         ResidualMode::Radix64 => {
             let (offsets, expected) = accumulate_radix_offsets(
-                layout.num_rows,
+                layout.num_rows(),
                 layout.validity,
                 exceptions,
                 residual_len,
@@ -1482,10 +1489,10 @@ fn read_residual_offsets_and_len(
         }
         ResidualMode::Raw => {
             if layout.prefix.is_none() {
-                Ok((None, layout.row_out_offsets[layout.num_rows] as usize))
+                Ok((None, layout.row_out_offsets[layout.num_rows()] as usize))
             } else {
                 let (offsets, expected) = accumulate_radix_offsets(
-                    layout.num_rows,
+                    layout.num_rows(),
                     layout.validity,
                     None,
                     residual_len,
@@ -1508,7 +1515,7 @@ fn read_residuals(
     radix_header: RadixWireHeader,
 ) -> Result<ResidualData, CodecError> {
     if flags.residual_mode == ResidualMode::Empty {
-        for row_idx in 0..layout.num_rows {
+        for row_idx in 0..layout.num_rows() {
             if layout.residual_len(row_idx) != 0 {
                 return Err(CodecError::CorruptBlock {
                     detail: "Empty residual mode has non-zero residual length",
@@ -1521,7 +1528,7 @@ fn read_residuals(
     let exceptions = if flags.has_exceptions {
         Some(Box::new(RadixExceptions::read_wire(
             reader,
-            layout.num_rows,
+            layout.num_rows(),
         )?))
     } else {
         None
@@ -1575,7 +1582,7 @@ fn build_validated_residuals(
             let Some(offsets) = offsets_opt else {
                 unreachable!("read_residual_offsets_and_len always returns this mode's row offsets")
             };
-            dict.validate_rows_stream(raw_payload, &offsets, layout.num_rows, residual_len)?;
+            dict.validate_rows_stream(raw_payload, &offsets, layout.num_rows(), residual_len)?;
             Ok(ResidualData::Symbol {
                 dict: Arc::clone(dict),
                 offsets,
@@ -1591,7 +1598,7 @@ fn build_validated_residuals(
             };
             let digits = alphabet.digits();
             validate_radix_rows(
-                layout.num_rows,
+                layout.num_rows(),
                 layout.validity,
                 exceptions.as_deref(),
                 raw_payload,
@@ -1618,7 +1625,7 @@ fn build_validated_residuals(
             let var_len = usize::from(skeleton.var_len);
             let skeleton_packed_len = var_len.div_ceil(2);
             validate_radix_rows(
-                layout.num_rows,
+                layout.num_rows(),
                 layout.validity,
                 exceptions.as_deref(),
                 raw_payload,
@@ -1645,7 +1652,7 @@ fn build_validated_residuals(
             };
             let digits = alphabet.digits();
             validate_radix_rows(
-                layout.num_rows,
+                layout.num_rows(),
                 layout.validity,
                 exceptions.as_deref(),
                 raw_payload,

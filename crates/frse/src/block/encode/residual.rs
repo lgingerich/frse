@@ -173,7 +173,7 @@ impl FrseBlock {
         assert_framed_totals(&row_out_offsets, num_rows, total_raw_bytes);
         let (validity, null_count) = rows.into_validity();
         assert!(
-            null_count <= num_rows,
+            null_count as usize <= num_rows,
             "a block cannot hold more NULLs than rows"
         );
         let symbol_table = match &residuals {
@@ -184,7 +184,7 @@ impl FrseBlock {
             num_rows: num_rows as u32,
             total_raw_bytes: total_raw_bytes as u32,
             validity,
-            null_count: null_count as u32,
+            null_count,
             has_checksum,
             zone_map: OnceLock::new(),
             symbol_table,

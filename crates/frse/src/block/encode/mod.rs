@@ -36,12 +36,12 @@ pub(super) struct EncodeSettings<'a> {
 
 /// Ownership helper to extract canonical validity bytes out of a validated `RowSource`.
 pub(super) trait OwnedRowSource<'a>: RowSource<'a> + Sized {
-    fn into_validity(self) -> (Option<Vec<u8>>, usize);
+    fn into_validity(self) -> (Option<Vec<u8>>, u32);
 }
 
 impl<'a> OwnedRowSource<'a> for crate::util::input::SliceRows<'a> {
     #[inline]
-    fn into_validity(self) -> (Option<Vec<u8>>, usize) {
+    fn into_validity(self) -> (Option<Vec<u8>>, u32) {
         self.take_validity()
     }
 }
@@ -50,7 +50,7 @@ impl<'a, O: crate::util::input::ColumnOffset> OwnedRowSource<'a>
     for crate::util::input::FlatRows<'a, O>
 {
     #[inline]
-    fn into_validity(self) -> (Option<Vec<u8>>, usize) {
+    fn into_validity(self) -> (Option<Vec<u8>>, u32) {
         self.take_validity()
     }
 }

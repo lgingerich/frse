@@ -3,6 +3,7 @@
 use std::ops::Range;
 
 use crate::errors::{CodecError, RowError};
+use crate::util::narrow;
 
 /// Number of row bits packed into each `u64` selection/filter bitmap word.
 pub(crate) const BITMAP_WORD_BITS: usize = u64::BITS as usize;
@@ -108,7 +109,7 @@ pub(crate) fn validity_word(validity: Option<&[u8]>, word_idx: usize, num_rows: 
 pub(crate) struct ActiveRows<'a> {
     selection_mask: Option<&'a [u64]>,
     validity: Option<&'a [u8]>,
-    num_rows: usize,
+    num_rows: u32,
 }
 
 impl<'a> ActiveRows<'a> {
@@ -123,9 +124,9 @@ impl<'a> ActiveRows<'a> {
     pub(crate) fn new(
         selection_mask: Option<&'a [u64]>,
         validity: Option<&'a [u8]>,
-        num_rows: usize,
+        num_rows: u32,
     ) -> Result<Self, RowError> {
-        let required_words = num_rows.div_ceil(BITMAP_WORD_BITS);
+        let required_words = (num_rows as usize).div_ceil(BITMAP_WORD_BITS);
         if selection_mask.is_some_and(|mask_words| mask_words.len() < required_words) {
             return Err(RowError::BufferTooSmall {
                 required: required_words as u64,
@@ -141,13 +142,13 @@ impl<'a> ActiveRows<'a> {
     /// Total row count of the block (active or not).
     #[inline(always)]
     pub(crate) const fn num_rows(self) -> usize {
-        self.num_rows
+        self.num_rows as usize
     }
 
     /// The `word_idx`-th 64-bit active mask word (`selection_mask & validity`, masked to `num_rows`).
     #[inline(always)]
     pub(crate) fn word(self, word_idx: usize) -> u64 {
-        let valid_word = validity_word(self.validity, word_idx, self.num_rows);
+        let valid_word = validity_word(self.validity, word_idx, self.num_rows());
         match self.selection_mask {
             None => valid_word,
             Some(mask_words) => valid_word & mask_words[word_idx],
@@ -161,7 +162,7 @@ impl<'a> ActiveRows<'a> {
         // `starts_with` throughput on `2_SortedUrls`. The validity and mask indexing below stays
         // bounds-checked.
         debug_assert!(
-            row_id < self.num_rows,
+            row_id < self.num_rows(),
             "filters only visit rows inside the block"
         );
         if !is_valid_bit(self.validity, row_id) {
@@ -185,12 +186,12 @@ impl<'a> ActiveRows<'a> {
     #[inline(always)]
     pub(crate) fn for_each(self, mut callback: impl FnMut(usize)) {
         if !self.is_masked() {
-            for row_idx in 0..self.num_rows {
+            for row_idx in 0..self.num_rows() {
                 callback(row_idx);
             }
             return;
         }
-        for word_idx in 0..self.num_rows.div_ceil(BITMAP_WORD_BITS) {
+        for word_idx in 0..self.num_rows().div_ceil(BITMAP_WORD_BITS) {
             let mut active = self.word(word_idx);
             let base_row = word_idx * BITMAP_WORD_BITS;
             while active != 0 {
@@ -228,15 +229,15 @@ impl<'a> ActiveRows<'a> {
 /// to `(None, 0)` so non-nullable and zero-null blocks pay zero wire or runtime overhead.
 pub(crate) fn normalize_validity(
     validity: Option<&[u8]>,
-    num_rows: usize,
-) -> Result<(Option<Vec<u8>>, usize), CodecError> {
+    num_rows: u32,
+) -> Result<(Option<Vec<u8>>, u32), CodecError> {
     let Some(raw) = validity else {
         return Ok((None, 0));
     };
     if num_rows == 0 {
         return Ok((None, 0));
     }
-    let required_bytes = num_rows.div_ceil(8);
+    let required_bytes = (num_rows as usize).div_ceil(8);
     if raw.len() < required_bytes {
         return Err(CodecError::InvalidInput {
             detail: "validity bitmap shorter than ceil(num_rows / 8)",
@@ -247,12 +248,12 @@ pub(crate) fn normalize_validity(
     if tail_bits != 0 {
         bytes[required_bytes - 1] &= (1u8 << tail_bits) - 1;
     }
-    let valid_count: usize = bytes.iter().map(|&byte| byte.count_ones() as usize).sum();
+    let valid_count: u64 = bytes.iter().map(|&byte| u64::from(byte.count_ones())).sum();
     assert!(
-        valid_count <= num_rows,
+        valid_count <= u64::from(num_rows),
         "bits past num_rows were masked off above"
     );
-    let null_count = num_rows - valid_count;
+    let null_count = num_rows - narrow::<u32, _>(valid_count);
     if null_count == 0 {
         Ok((None, 0))
     } else {

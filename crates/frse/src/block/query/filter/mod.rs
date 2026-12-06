@@ -57,11 +57,7 @@ impl FrseBlock {
         &'a self,
         selection_mask: Option<&'a [u64]>,
     ) -> Result<ActiveRows<'a>, RowError> {
-        ActiveRows::new(
-            selection_mask,
-            self.validity.as_deref(),
-            self.num_rows as usize,
-        )
+        ActiveRows::new(selection_mask, self.validity.as_deref(), self.num_rows)
     }
 
     /// Vectorized `IS NULL` filter respecting optional selection-mask pushdown `selection_mask`.

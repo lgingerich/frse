@@ -13,16 +13,14 @@ use crate::config::{STREAM_BATCH_BYTES, STREAM_BATCH_ROWS};
 use crate::errors::RowError;
 use crate::util::bitmap::{is_valid_bit, validity_word};
 use crate::util::bytes::{fnv1a_64, slice_contains};
+use crate::util::narrow;
 
 /// Target byte pattern for matching the suffix of a framed residual slice.
 enum ResidualSuffixTarget<'a> {
     /// The entire residual must equal these bytes (when the full needle spans into the prefix).
     Exact(&'a [u8]),
     /// The residual must end with `suffix` starting at byte offset `start_offset`.
-    Tail {
-        suffix: &'a [u8],
-        start_offset: usize,
-    },
+    Tail { suffix: &'a [u8], start_offset: u32 },
 }
 
 impl FrseBlock {
@@ -504,7 +502,7 @@ impl FrseBlock {
                         row_id,
                         ResidualSuffixTarget::Tail {
                             suffix: suffix_needle,
-                            start_offset: residual_len - suffix_needle.len(),
+                            start_offset: narrow(residual_len - suffix_needle.len()),
                         },
                         suffix_needle,
                         scratch_buf,
@@ -545,7 +543,7 @@ impl FrseBlock {
             ResidualSuffixTarget::Tail {
                 suffix,
                 start_offset,
-            } => (suffix, false, start_offset),
+            } => (suffix, false, start_offset as usize),
         };
         match residuals {
             ResidualData::Empty => false,

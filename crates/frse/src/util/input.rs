@@ -92,21 +92,29 @@ impl<'a> RowSource<'a> for &[&'a [u8]] {
     }
 }
 
+/// Check a source's row count against [`MAX_BLOCK_ROWS`] and convert it to `u32` once, here at
+/// the encode boundary.
+fn checked_row_count(num_rows: usize) -> Result<u32, CodecError> {
+    const LIMIT_EXCEEDED: CodecError = CodecError::LimitExceeded {
+        detail: "block row count exceeds MAX_BLOCK_ROWS",
+    };
+    let num_rows = u32::try_from(num_rows).map_err(|_| LIMIT_EXCEEDED)?;
+    if u64::from(num_rows) > u64::from(MAX_BLOCK_ROWS) {
+        return Err(LIMIT_EXCEEDED);
+    }
+    Ok(num_rows)
+}
+
 /// Slice-of-slices row source with validated canonical nullability.
 pub(crate) struct SliceRows<'a> {
     rows: &'a [&'a [u8]],
     validity: Option<Vec<u8>>,
-    null_count: usize,
+    null_count: u32,
 }
 
 impl<'a> SliceRows<'a> {
     pub(crate) fn new(rows: &'a [&'a [u8]], validity: Option<&[u8]>) -> Result<Self, CodecError> {
-        let num_rows = rows.len();
-        if (num_rows as u64) > (MAX_BLOCK_ROWS as u64) {
-            return Err(CodecError::LimitExceeded {
-                detail: "block row count exceeds MAX_BLOCK_ROWS",
-            });
-        }
+        let num_rows = checked_row_count(rows.len())?;
         let (norm_validity, null_count) = normalize_validity(validity, num_rows)?;
         let validity_ref = norm_validity.as_deref();
         let max_bytes = MAX_BLOCK_UNCOMPRESSED_BYTES as u64;
@@ -148,7 +156,7 @@ impl<'a> SliceRows<'a> {
     }
 
     #[inline]
-    pub(crate) fn take_validity(self) -> (Option<Vec<u8>>, usize) {
+    pub(crate) fn take_validity(self) -> (Option<Vec<u8>>, u32) {
         (self.validity, self.null_count)
     }
 }
@@ -172,7 +180,7 @@ impl<'a> RowSource<'a> for SliceRows<'a> {
 
     #[inline(always)]
     fn null_count(&self) -> usize {
-        self.null_count
+        self.null_count as usize
     }
 
     #[inline(always)]
@@ -190,9 +198,9 @@ impl<'a> RowSource<'a> for SliceRows<'a> {
 pub(crate) struct FlatRows<'a, O: ColumnOffset> {
     data: &'a [u8],
     offsets: &'a [O],
-    num_rows: usize,
+    num_rows: u32,
     validity: Option<Vec<u8>>,
-    null_count: usize,
+    null_count: u32,
 }
 
 impl<'a, O: ColumnOffset> FlatRows<'a, O> {
@@ -210,12 +218,7 @@ impl<'a, O: ColumnOffset> FlatRows<'a, O> {
                 null_count: 0,
             });
         }
-        let num_rows = offsets.len() - 1;
-        if (num_rows as u64) > (MAX_BLOCK_ROWS as u64) {
-            return Err(CodecError::LimitExceeded {
-                detail: "block row count exceeds MAX_BLOCK_ROWS",
-            });
-        }
+        let num_rows = checked_row_count(offsets.len() - 1)?;
         let first = offsets[0]
             .to_usize_checked()
             .ok_or(CodecError::InvalidInput {
@@ -287,7 +290,7 @@ impl<'a, O: ColumnOffset> FlatRows<'a, O> {
     }
 
     #[inline]
-    pub(crate) fn take_validity(self) -> (Option<Vec<u8>>, usize) {
+    pub(crate) fn take_validity(self) -> (Option<Vec<u8>>, u32) {
         (self.validity, self.null_count)
     }
 }
@@ -295,7 +298,7 @@ impl<'a, O: ColumnOffset> FlatRows<'a, O> {
 impl<'a, O: ColumnOffset> RowSource<'a> for FlatRows<'a, O> {
     #[inline(always)]
     fn len(&self) -> usize {
-        self.num_rows
+        self.num_rows as usize
     }
 
     #[inline(always)]
@@ -311,7 +314,7 @@ impl<'a, O: ColumnOffset> RowSource<'a> for FlatRows<'a, O> {
 
     #[inline(always)]
     fn null_count(&self) -> usize {
-        self.null_count
+        self.null_count as usize
     }
 
     #[inline(always)]

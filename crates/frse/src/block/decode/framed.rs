@@ -17,6 +17,7 @@ use crate::codecs::radix::{
 };
 use crate::codecs::symbol::{SymbolStream, SymbolTable, SymbolWidth};
 use crate::config::DECODE_BUFFER_PADDING;
+use crate::util::narrow;
 
 const PREFIX_SCRATCH_CAP: usize = 8192;
 
@@ -76,9 +77,22 @@ fn with_prefix_decode_scratch(
 
 /// One disjoint output quarter used by 4-quarter ILP decoders.
 struct Quarter<'a> {
-    range: Range<usize>,
-    base: usize,
+    rows: Range<u32>,
+    /// Block byte offset of `output[0]`.
+    base: u32,
     output: &'a mut [u8],
+}
+
+impl Quarter<'_> {
+    #[inline(always)]
+    fn rows(&self) -> Range<usize> {
+        self.rows.start as usize..self.rows.end as usize
+    }
+
+    #[inline(always)]
+    const fn base(&self) -> usize {
+        self.base as usize
+    }
 }
 
 #[inline(always)]
@@ -91,29 +105,41 @@ fn make_quarters<'a>(
     row_split3: usize,
 ) -> [Quarter<'a>; 4] {
     let (byte_split1, byte_split2, byte_split3) = (
-        row_out_offsets[row_split1] as usize,
-        row_out_offsets[row_split2] as usize,
-        row_out_offsets[row_split3] as usize,
+        row_out_offsets[row_split1],
+        row_out_offsets[row_split2],
+        row_out_offsets[row_split3],
     );
-    let (buf0, buf1, buf2, buf3) = split_quarters(out, byte_split1, byte_split2, byte_split3);
+    let (buf0, buf1, buf2, buf3) = split_quarters(
+        out,
+        byte_split1 as usize,
+        byte_split2 as usize,
+        byte_split3 as usize,
+    );
+    // Row indices index `row_out_offsets` (one entry per row plus one), so they fit a `u32`.
+    let (row_split1, row_split2, row_split3, num_rows): (u32, u32, u32, u32) = (
+        narrow(row_split1),
+        narrow(row_split2),
+        narrow(row_split3),
+        narrow(num_rows),
+    );
     [
         Quarter {
-            range: 0..row_split1,
+            rows: 0..row_split1,
             base: 0,
             output: buf0,
         },
         Quarter {
-            range: row_split1..row_split2,
+            rows: row_split1..row_split2,
             base: byte_split1,
             output: buf1,
         },
         Quarter {
-            range: row_split2..row_split3,
+            rows: row_split2..row_split3,
             base: byte_split2,
             output: buf2,
         },
         Quarter {
-            range: row_split3..num_rows,
+            rows: row_split3..num_rows,
             base: byte_split3,
             output: buf3,
         },
@@ -127,30 +153,30 @@ fn run_four_quarter_rows(
     mut decode_row: impl FnMut(usize, usize, &mut [u8]),
 ) {
     let (mut row0, mut row1, mut row2, mut row3) = (
-        quarter0.range.start,
-        quarter1.range.start,
-        quarter2.range.start,
-        quarter3.range.start,
+        quarter0.rows().start,
+        quarter1.rows().start,
+        quarter2.rows().start,
+        quarter3.rows().start,
     );
-    while row0 < quarter0.range.end
-        && row1 < quarter1.range.end
-        && row2 < quarter2.range.end
-        && row3 < quarter3.range.end
+    while row0 < quarter0.rows().end
+        && row1 < quarter1.rows().end
+        && row2 < quarter2.rows().end
+        && row3 < quarter3.rows().end
     {
-        decode_row(row0, quarter0.base, quarter0.output);
-        decode_row(row1, quarter1.base, quarter1.output);
-        decode_row(row2, quarter2.base, quarter2.output);
-        decode_row(row3, quarter3.base, quarter3.output);
+        decode_row(row0, quarter0.base(), quarter0.output);
+        decode_row(row1, quarter1.base(), quarter1.output);
+        decode_row(row2, quarter2.base(), quarter2.output);
+        decode_row(row3, quarter3.base(), quarter3.output);
         row0 += 1;
         row1 += 1;
         row2 += 1;
         row3 += 1;
     }
     for (range, base, buf) in [
-        (row0..quarter0.range.end, quarter0.base, quarter0.output),
-        (row1..quarter1.range.end, quarter1.base, quarter1.output),
-        (row2..quarter2.range.end, quarter2.base, quarter2.output),
-        (row3..quarter3.range.end, quarter3.base, quarter3.output),
+        (row0..quarter0.rows().end, quarter0.base(), quarter0.output),
+        (row1..quarter1.rows().end, quarter1.base(), quarter1.output),
+        (row2..quarter2.rows().end, quarter2.base(), quarter2.output),
+        (row3..quarter3.rows().end, quarter3.base(), quarter3.output),
     ] {
         for row_idx in range {
             decode_row(row_idx, base, buf);
@@ -306,18 +332,22 @@ pub(super) trait PrefixCursor<S: Simd>: Clone {
 pub(super) struct Stride8Cursor32<'a, S: Simd> {
     anchors: &'a AnchorTable,
     prefix_lens: &'a [u16],
-    current_group: usize,
+    /// Stride-8 group whose anchor is cached in `anchor_vec`.
+    current_group: u32,
     anchor_vec: u8x32<S>,
 }
 
 impl<'a, S: Simd> Stride8Cursor32<'a, S> {
+    /// Caches group 0 up front, so there is no "nothing cached" state. Anchor data always ends
+    /// with `DECODE_BUFFER_PADDING` bytes, so the load is in bounds even for an empty table.
     #[inline(always)]
     pub(super) fn new(simd: S, anchors: &'a AnchorTable, prefix_lens: &'a [u16]) -> Self {
+        let anchor_offset = anchors.offsets[0] as usize;
         Self {
             anchors,
             prefix_lens,
-            current_group: usize::MAX,
-            anchor_vec: u8x32::splat(simd, 0),
+            current_group: 0,
+            anchor_vec: u8x32::from_slice(simd, &anchors.data[anchor_offset..anchor_offset + 32]),
         }
     }
 }
@@ -326,8 +356,8 @@ impl<S: Simd> PrefixCursor<S> for Stride8Cursor32<'_, S> {
     #[inline(always)]
     fn write_prefix_fast(&mut self, simd: S, row: usize, dst: &mut [u8]) -> usize {
         let group_idx = row >> STRIDE8_ROW_SHIFT;
-        if group_idx != self.current_group {
-            self.current_group = group_idx;
+        if group_idx != self.current_group as usize {
+            self.current_group = narrow(group_idx);
             let anchor_offset = self.anchors.offsets[group_idx] as usize;
             self.anchor_vec =
                 u8x32::from_slice(simd, &self.anchors.data[anchor_offset..anchor_offset + 32]);
@@ -342,22 +372,28 @@ impl<S: Simd> PrefixCursor<S> for Stride8Cursor32<'_, S> {
 pub(super) struct Stride8CursorGeneral<'a, S: Simd> {
     anchors: &'a AnchorTable,
     prefix_lens: &'a [u16],
-    current_group: usize,
-    anchor_offset: usize,
+    /// Stride-8 group whose anchor is cached below.
+    current_group: u32,
+    /// `anchors.offsets[current_group]`.
+    anchor_offset: u32,
     anchor_vec0: u8x32<S>,
     anchor_vec1: u8x32<S>,
 }
 
 impl<'a, S: Simd> Stride8CursorGeneral<'a, S> {
+    /// Caches group 0 up front, so there is no "nothing cached" state. Anchor data always ends
+    /// with `DECODE_BUFFER_PADDING` (64) bytes, so the loads are in bounds even for an empty table.
     #[inline(always)]
     pub(super) fn new(simd: S, anchors: &'a AnchorTable, prefix_lens: &'a [u16]) -> Self {
+        let anchor_offset = anchors.offsets[0];
+        let offset = anchor_offset as usize;
         Self {
             anchors,
             prefix_lens,
-            current_group: usize::MAX,
-            anchor_offset: 0,
-            anchor_vec0: u8x32::splat(simd, 0),
-            anchor_vec1: u8x32::splat(simd, 0),
+            current_group: 0,
+            anchor_offset,
+            anchor_vec0: u8x32::from_slice(simd, &anchors.data[offset..offset + 32]),
+            anchor_vec1: u8x32::from_slice(simd, &anchors.data[offset + 32..offset + 64]),
         }
     }
 }
@@ -366,10 +402,10 @@ impl<S: Simd> PrefixCursor<S> for Stride8CursorGeneral<'_, S> {
     #[inline(always)]
     fn write_prefix_fast(&mut self, simd: S, row: usize, dst: &mut [u8]) -> usize {
         let group_idx = row >> STRIDE8_ROW_SHIFT;
-        if group_idx != self.current_group {
-            self.current_group = group_idx;
-            let offset = self.anchors.offsets[group_idx] as usize;
-            self.anchor_offset = offset;
+        if group_idx != self.current_group as usize {
+            self.current_group = narrow(group_idx);
+            self.anchor_offset = self.anchors.offsets[group_idx];
+            let offset = self.anchor_offset as usize;
             self.anchor_vec0 = u8x32::from_slice(simd, &self.anchors.data[offset..offset + 32]);
             self.anchor_vec1 =
                 u8x32::from_slice(simd, &self.anchors.data[offset + 32..offset + 64]);
@@ -382,7 +418,8 @@ impl<S: Simd> PrefixCursor<S> for Stride8CursorGeneral<'_, S> {
             }
         } else {
             dst[..prefix_len].copy_from_slice(
-                &self.anchors.data[self.anchor_offset..self.anchor_offset + prefix_len],
+                &self.anchors.data
+                    [self.anchor_offset as usize..self.anchor_offset as usize + prefix_len],
             );
         }
         prefix_len
@@ -962,33 +999,33 @@ fn decode_prefix_rows_four_quarter<S: Simd, C: PrefixCursor<S>>(
 ) {
     let safe_end0 = safe_quarter_end(
         row_out_offsets,
-        quarter0.range.start,
-        quarter0.range.end,
-        quarter0.base,
+        quarter0.rows().start,
+        quarter0.rows().end,
+        quarter0.base(),
         quarter0.output.len(),
         DECODE_BUFFER_PADDING as usize,
     );
     let safe_end1 = safe_quarter_end(
         row_out_offsets,
-        quarter1.range.start,
-        quarter1.range.end,
-        quarter1.base,
+        quarter1.rows().start,
+        quarter1.rows().end,
+        quarter1.base(),
         quarter1.output.len(),
         DECODE_BUFFER_PADDING as usize,
     );
     let safe_end2 = safe_quarter_end(
         row_out_offsets,
-        quarter2.range.start,
-        quarter2.range.end,
-        quarter2.base,
+        quarter2.rows().start,
+        quarter2.rows().end,
+        quarter2.base(),
         quarter2.output.len(),
         DECODE_BUFFER_PADDING as usize,
     );
     let safe_end3 = safe_quarter_end(
         row_out_offsets,
-        quarter3.range.start,
-        quarter3.range.end,
-        quarter3.base,
+        quarter3.rows().start,
+        quarter3.rows().end,
+        quarter3.base(),
         quarter3.output.len(),
         DECODE_BUFFER_PADDING as usize,
     );
@@ -996,10 +1033,10 @@ fn decode_prefix_rows_four_quarter<S: Simd, C: PrefixCursor<S>>(
     let (mut cur0, mut cur1, mut cur2, mut cur3) =
         (cursor.clone(), cursor.clone(), cursor.clone(), cursor);
     let (mut row0, mut row1, mut row2, mut row3) = (
-        quarter0.range.start,
-        quarter1.range.start,
-        quarter2.range.start,
-        quarter3.range.start,
+        quarter0.rows().start,
+        quarter1.rows().start,
+        quarter2.rows().start,
+        quarter3.rows().start,
     );
     let (mut pos0, mut pos1, mut pos2, mut pos3) = (0usize, 0usize, 0usize, 0usize);
 
@@ -1050,14 +1087,19 @@ fn decode_prefix_rows_four_quarter<S: Simd, C: PrefixCursor<S>>(
     assert_quarter_handoff(
         row_out_offsets,
         [(row0, pos0), (row1, pos1), (row2, pos2), (row3, pos3)],
-        [quarter0.base, quarter1.base, quarter2.base, quarter3.base],
+        [
+            quarter0.base(),
+            quarter1.base(),
+            quarter2.base(),
+            quarter3.base(),
+        ],
     );
 
     for (range, base, buf) in [
-        (row0..quarter0.range.end, quarter0.base, quarter0.output),
-        (row1..quarter1.range.end, quarter1.base, quarter1.output),
-        (row2..quarter2.range.end, quarter2.base, quarter2.output),
-        (row3..quarter3.range.end, quarter3.base, quarter3.output),
+        (row0..quarter0.rows().end, quarter0.base(), quarter0.output),
+        (row1..quarter1.rows().end, quarter1.base(), quarter1.output),
+        (row2..quarter2.rows().end, quarter2.base(), quarter2.output),
+        (row3..quarter3.rows().end, quarter3.base(), quarter3.output),
     ] {
         for row_idx in range {
             let local = row_out_offsets[row_idx] as usize - base;
@@ -1208,11 +1250,10 @@ fn decode_one_prefix_symbol_row<S: Simd>(
     *out_pos += total_row_len;
 }
 
+/// One quarter's Pass 1 symbol-decoded `scratch` and its output `buf` for Pass 2 stitching.
 struct StitchQuarter<'a> {
-    range: Range<usize>,
     scratch: &'a [u8],
     buf: &'a mut [u8],
-    pos: &'a mut usize,
 }
 
 /// Dispatch Pass 2 stitching for one quarter batch (`row..batch_end`) by `(PrefixIndex, max_len <= 32)`.
@@ -1223,44 +1264,46 @@ fn stitch_prefix_batch_dispatch<S: Simd>(
     prefix: &PrefixFrame,
     row_out_offsets: &[u32],
     [q0, q1, q2, q3]: [StitchQuarter<'_>; 4],
+    [rows0, rows1, rows2, rows3]: [Range<usize>; 4],
+    [pos0, pos1, pos2, pos3]: [&mut usize; 4],
 ) {
     dispatch_prefix_cursor!(simd, prefix, |cursor| {
         let mut active_cursor = cursor;
-        *q0.pos = stitch_prefix_batch(
+        *pos0 = stitch_prefix_batch(
             simd,
             &mut active_cursor,
             row_out_offsets,
-            q0.range,
+            rows0,
             q0.scratch,
             q0.buf,
-            *q0.pos,
+            *pos0,
         );
-        *q1.pos = stitch_prefix_batch(
+        *pos1 = stitch_prefix_batch(
             simd,
             &mut active_cursor,
             row_out_offsets,
-            q1.range,
+            rows1,
             q1.scratch,
             q1.buf,
-            *q1.pos,
+            *pos1,
         );
-        *q2.pos = stitch_prefix_batch(
+        *pos2 = stitch_prefix_batch(
             simd,
             &mut active_cursor,
             row_out_offsets,
-            q2.range,
+            rows2,
             q2.scratch,
             q2.buf,
-            *q2.pos,
+            *pos2,
         );
-        *q3.pos = stitch_prefix_batch(
+        *pos3 = stitch_prefix_batch(
             simd,
             &mut active_cursor,
             row_out_offsets,
-            q3.range,
+            rows3,
             q3.scratch,
             q3.buf,
-            *q3.pos,
+            *pos3,
         );
     });
 }
@@ -1309,33 +1352,33 @@ fn decode_prefix_symbol_batched<S: Simd>(
 
     let safe_end0 = safe_quarter_end(
         row_out_offsets,
-        quarter0.range.start,
-        quarter0.range.end,
-        quarter0.base,
+        quarter0.rows().start,
+        quarter0.rows().end,
+        quarter0.base(),
         quarter0.output.len(),
         DECODE_BUFFER_PADDING as usize,
     );
     let safe_end1 = safe_quarter_end(
         row_out_offsets,
-        quarter1.range.start,
-        quarter1.range.end,
-        quarter1.base,
+        quarter1.rows().start,
+        quarter1.rows().end,
+        quarter1.base(),
         quarter1.output.len(),
         DECODE_BUFFER_PADDING as usize,
     );
     let safe_end2 = safe_quarter_end(
         row_out_offsets,
-        quarter2.range.start,
-        quarter2.range.end,
-        quarter2.base,
+        quarter2.rows().start,
+        quarter2.rows().end,
+        quarter2.base(),
         quarter2.output.len(),
         DECODE_BUFFER_PADDING as usize,
     );
     let safe_end3 = safe_quarter_end(
         row_out_offsets,
-        quarter3.range.start,
-        quarter3.range.end,
-        quarter3.base,
+        quarter3.rows().start,
+        quarter3.rows().end,
+        quarter3.base(),
         quarter3.output.len(),
         DECODE_BUFFER_PADDING as usize,
     );
@@ -1343,10 +1386,10 @@ fn decode_prefix_symbol_batched<S: Simd>(
     let [scratch0, scratch1, scratch2, scratch3] = scratch;
 
     let (mut row0, mut row1, mut row2, mut row3) = (
-        quarter0.range.start,
-        quarter1.range.start,
-        quarter2.range.start,
-        quarter3.range.start,
+        quarter0.rows().start,
+        quarter1.rows().start,
+        quarter2.rows().start,
+        quarter3.rows().start,
     );
     let (mut pos0, mut pos1, mut pos2, mut pos3) = (0usize, 0usize, 0usize, 0usize);
 
@@ -1451,30 +1494,29 @@ fn decode_prefix_symbol_batched<S: Simd>(
             row_out_offsets,
             [
                 StitchQuarter {
-                    range: row0..batch_end0,
                     scratch: &*scratch0,
                     buf: quarter0.output,
-                    pos: &mut pos0,
                 },
                 StitchQuarter {
-                    range: row1..batch_end1,
                     scratch: &*scratch1,
                     buf: quarter1.output,
-                    pos: &mut pos1,
                 },
                 StitchQuarter {
-                    range: row2..batch_end2,
                     scratch: &*scratch2,
                     buf: quarter2.output,
-                    pos: &mut pos2,
                 },
                 StitchQuarter {
-                    range: row3..batch_end3,
                     scratch: &*scratch3,
                     buf: quarter3.output,
-                    pos: &mut pos3,
                 },
             ],
+            [
+                row0..batch_end0,
+                row1..batch_end1,
+                row2..batch_end2,
+                row3..batch_end3,
+            ],
+            [&mut pos0, &mut pos1, &mut pos2, &mut pos3],
         );
 
         row0 = batch_end0;
@@ -1488,14 +1530,19 @@ fn decode_prefix_symbol_batched<S: Simd>(
     assert_quarter_handoff(
         row_out_offsets,
         [(row0, pos0), (row1, pos1), (row2, pos2), (row3, pos3)],
-        [quarter0.base, quarter1.base, quarter2.base, quarter3.base],
+        [
+            quarter0.base(),
+            quarter1.base(),
+            quarter2.base(),
+            quarter3.base(),
+        ],
     );
 
     for (range, base, buf) in [
-        (row0..quarter0.range.end, quarter0.base, quarter0.output),
-        (row1..quarter1.range.end, quarter1.base, quarter1.output),
-        (row2..quarter2.range.end, quarter2.base, quarter2.output),
-        (row3..quarter3.range.end, quarter3.base, quarter3.output),
+        (row0..quarter0.rows().end, quarter0.base(), quarter0.output),
+        (row1..quarter1.rows().end, quarter1.base(), quarter1.output),
+        (row2..quarter2.rows().end, quarter2.base(), quarter2.output),
+        (row3..quarter3.rows().end, quarter3.base(), quarter3.output),
     ] {
         for row_idx in range {
             let local = row_out_offsets[row_idx] as usize - base;
