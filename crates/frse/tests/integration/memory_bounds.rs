@@ -37,12 +37,12 @@ fn block_ref_zero_copy_total_raw_bytes_and_no_materialization() {
 
     // Cover all anchor modes and key residual modes (including compressed WholeDictionary anchors).
     let empty_rows: Vec<Vec<u8>> = vec![Vec::new(); 128];
-    let raw_rows: Vec<Vec<u8>> = (0..64)
+    let raw_rows: Vec<Vec<u8>> = (0..64u8)
         .map(|row_idx| {
             vec![
-                (row_idx * 37) as u8,
-                (row_idx * 91 + 7) as u8,
-                (row_idx * 13 + 3) as u8,
+                row_idx.wrapping_mul(37),
+                row_idx.wrapping_mul(91).wrapping_add(7),
+                row_idx.wrapping_mul(13).wrapping_add(3),
             ]
         })
         .collect();
@@ -114,9 +114,10 @@ fn block_ref_zero_copy_total_raw_bytes_and_no_materialization() {
             );
             assert_eq!(block_ref.null_count(), 0);
             if block_ref.anchor_mode() != AnchorMode::WholeDictionary {
-                assert_eq!(block_ref.byte_len(0).unwrap(), slices[0].len());
+                assert_eq!(block_ref.byte_len(0).unwrap() as usize, slices[0].len());
+                let last = u32::try_from(slices.len() - 1).unwrap();
                 assert_eq!(
-                    block_ref.byte_len(slices.len() - 1).unwrap(),
+                    block_ref.byte_len(last).unwrap() as usize,
                     slices[slices.len() - 1].len()
                 );
             }
@@ -227,18 +228,19 @@ fn decode_all_into_caller_sized_buffers_and_error_paths() {
         let required_bytes = block.decoded_buffer_len();
         assert_eq!(
             required_bytes,
-            block.total_raw_bytes() + DECODE_BUFFER_PADDING
+            u64::from(block.total_raw_bytes()) + u64::from(DECODE_BUFFER_PADDING)
         );
         assert_eq!(block_ref.decoded_buffer_len().unwrap(), required_bytes);
+        let required_bytes = usize::try_from(required_bytes).unwrap();
 
         // Poisoned caller buffers ensure decode_all_into never reads stale bytes.
         let mut decoded_data = vec![0xAAu8; required_bytes];
-        let mut decoded_offsets = vec![u32::MAX; block.row_count() + 1];
+        let mut decoded_offsets = vec![u32::MAX; block.row_count() as usize + 1];
         let written = block
             .decode_all_into(&mut decoded_data, &mut decoded_offsets)
             .unwrap();
         assert_eq!(written, block.total_raw_bytes());
-        assert_eq!(&decoded_data[..written], expected_data.as_slice());
+        assert_eq!(&decoded_data[..written as usize], expected_data.as_slice());
         assert_eq!(decoded_offsets, expected_offsets);
 
         // With explicit CodecScratch.
@@ -248,7 +250,10 @@ fn decode_all_into_caller_sized_buffers_and_error_paths() {
             .decode_all_into_with_scratch(&mut decoded_data, &mut decoded_offsets, &mut scratch)
             .unwrap();
         assert_eq!(written_scratch, block.total_raw_bytes());
-        assert_eq!(&decoded_data[..written_scratch], expected_data.as_slice());
+        assert_eq!(
+            &decoded_data[..written_scratch as usize],
+            expected_data.as_slice()
+        );
         assert_eq!(decoded_offsets, expected_offsets);
 
         // BufferTooSmall error checks on both `out` and `row_offsets`.
@@ -258,13 +263,16 @@ fn decode_all_into_caller_sized_buffers_and_error_paths() {
                 &mut decoded_offsets
             ),
             Err(CodecError::Row(RowError::BufferTooSmall {
-                required: u32::try_from(required_bytes).unwrap()
+                required: required_bytes as u64
             }))
         );
         assert_eq!(
-            block.decode_all_into(&mut decoded_data, &mut decoded_offsets[..block.row_count()]),
+            block.decode_all_into(
+                &mut decoded_data,
+                &mut decoded_offsets[..block.row_count() as usize]
+            ),
             Err(CodecError::Row(RowError::BufferTooSmall {
-                required: u32::try_from(block.row_count() + 1).unwrap()
+                required: u64::from(block.row_count()) + 1
             }))
         );
     }
@@ -403,22 +411,23 @@ fn large_row_sym_training_and_radix_zero_alloc_queries() {
         let ends_with_hits = decode_bitmap(&bitmap, radix64_slices.len());
         radix64_block.filter_lt(probe, None, &mut bitmap);
         let less_than_hits = decode_bitmap(&bitmap, radix64_slices.len());
-        for (row_idx, row) in radix64_slices.iter().enumerate() {
+        for (row_idx, row) in (0u32..).zip(&radix64_slices) {
+            let row_pos = row_idx as usize;
             assert_eq!(
                 radix64_block.starts_with(row_idx, probe).unwrap(),
                 row.starts_with(probe)
             );
-            assert_eq!(starts_with_hits[row_idx], row.starts_with(probe));
+            assert_eq!(starts_with_hits[row_pos], row.starts_with(probe));
             assert_eq!(
                 radix64_block.ends_with(row_idx, probe).unwrap(),
                 row.ends_with(probe)
             );
-            assert_eq!(ends_with_hits[row_idx], row.ends_with(probe));
+            assert_eq!(ends_with_hits[row_pos], row.ends_with(probe));
             assert_eq!(
                 radix64_block.compare_bound(row_idx, probe).unwrap(),
                 Some(row.cmp(&probe))
             );
-            assert_eq!(less_than_hits[row_idx], *row < probe);
+            assert_eq!(less_than_hits[row_pos], *row < probe);
             assert_eq!(radix64_block.eq(row_idx, probe).unwrap(), *row == probe);
         }
     }
@@ -457,12 +466,12 @@ fn filter_in_huge_needle_and_zone_map_bounds_all_modes() {
     assert!(bitmap.iter().all(|&word| word == 0));
 
     // Verify zone-map bounds (Zero-copy WholeDictAnchors, RawSpans, and Owned) + filter_between.
-    let raw_rows: Vec<Vec<u8>> = (0..64)
+    let raw_rows: Vec<Vec<u8>> = (0..64u8)
         .map(|row_idx| {
             vec![
-                (row_idx * 41) as u8,
-                (row_idx * 19 + 3) as u8,
-                (row_idx * 7 + 1) as u8,
+                row_idx.wrapping_mul(41),
+                row_idx.wrapping_mul(19).wrapping_add(3),
+                row_idx.wrapping_mul(7).wrapping_add(1),
             ]
         })
         .collect();
@@ -524,21 +533,21 @@ fn wire_early_reject_bad_anchors_and_large_whole_dict_dedup() {
 
     // 3. Large WholeDictionary (> 65_536 anchors) exercises the compact 4 B/entry index-sort dedup path:
     //    verify valid 70_000-anchor wire succeeds and mutating 1 anchor to duplicate is rejected.
-    let anchor_count = 70_000usize;
+    let anchor_count = 70_000u32;
     let mut wire = Vec::new();
     wire.extend_from_slice(b"FRSE");
     wire.push(1);
     wire.push(0); // anchor_mode = WholeDictionary (0), residual_mode = Empty (0)
     wire.push(0); // ext_flags
-    wire.extend_from_slice(&(anchor_count as u32).to_le_bytes());
+    wire.extend_from_slice(&anchor_count.to_le_bytes());
     // Anchor table: anchor_count, PackedU32 lens (1_094 constant groups of [0x40, 5]), payload.
-    wire.extend_from_slice(&(anchor_count as u32).to_le_bytes());
+    wire.extend_from_slice(&anchor_count.to_le_bytes());
     let anchor_groups = anchor_count.div_ceil(64);
-    wire.extend_from_slice(&((anchor_groups * 2) as u32).to_le_bytes());
+    wire.extend_from_slice(&(anchor_groups * 2).to_le_bytes());
     for _ in 0..anchor_groups {
         wire.extend_from_slice(&[0x40, 5]);
     }
-    wire.extend_from_slice(&((anchor_count * 5) as u32).to_le_bytes());
+    wire.extend_from_slice(&(anchor_count * 5).to_le_bytes());
     let anchor_data_start = wire.len();
     for anchor_idx in 0..anchor_count {
         wire.extend_from_slice(&format!("{anchor_idx:05}").into_bytes());
@@ -547,7 +556,7 @@ fn wire_early_reject_bad_anchors_and_large_whole_dict_dedup() {
     let group_count = anchor_count.div_ceil(64);
     let bitmap_bytes = group_count.div_ceil(8);
     wire.push(17u8); // bit_width
-    wire.extend_from_slice(&(group_count as u32).to_le_bytes());
+    wire.extend_from_slice(&group_count.to_le_bytes());
     for byte_idx in 0..bitmap_bytes {
         let remaining_groups = group_count - byte_idx * 8;
         wire.push(if remaining_groups >= 8 {
@@ -557,7 +566,7 @@ fn wire_early_reject_bad_anchors_and_large_whole_dict_dedup() {
         });
     }
     // const_count = group_count constant IDs, each 3 bytes LE (= 0).
-    wire.resize(wire.len() + group_count * 3, 0u8);
+    wire.resize(wire.len() + group_count as usize * 3, 0u8);
     // packed payload length = 0.
     wire.extend_from_slice(&0u32.to_le_bytes());
 
@@ -571,7 +580,7 @@ fn wire_early_reject_bad_anchors_and_large_whole_dict_dedup() {
     assert!(!valid_ref.is_materialized());
 
     // Overwrite the last anchor with the first anchor ("00000") -> unsorted/duplicate must be rejected.
-    let last_offset = anchor_data_start + (anchor_count - 1) * 5;
+    let last_offset = anchor_data_start + (anchor_count as usize - 1) * 5;
     wire[last_offset..last_offset + 5].copy_from_slice(b"00000");
     assert_eq!(
         FrseBlock::from_bytes(&wire, &ReadOptions::default()).unwrap_err(),
@@ -585,27 +594,27 @@ fn wire_early_reject_bad_anchors_and_large_whole_dict_dedup() {
 fn read_options_and_decode_limits_reject_bombs_and_enforce_boundaries() {
     // 1. Construct a canonical ~6.4 KB WholeDictionary wire block whose 131,072 rows each reference
     //    a single 4,096-byte anchor -> 512 MiB decoded size (80,000x expansion).
-    let num_rows = 131_072usize;
-    let anchor_len = 4_096usize;
-    let expected_raw = num_rows * anchor_len; // 512 MiB
+    let num_rows = 131_072u32;
+    let anchor_len = 4_096u16;
+    let expected_raw = num_rows * u32::from(anchor_len); // 512 MiB
     let group_count = num_rows / 64; // 2,048 all-constant groups
     let mut bomb = Vec::new();
     bomb.extend_from_slice(b"FRSE");
     bomb.push(1);
     bomb.push(0); // anchor_mode = WholeDictionary (0), residual_mode = Empty (0)
     bomb.push(0); // ext_flags
-    bomb.extend_from_slice(&(num_rows as u32).to_le_bytes());
+    bomb.extend_from_slice(&num_rows.to_le_bytes());
     // Anchor table: 1 anchor of length 4096 (PackedU32 single group: min_code=2, bw=0, min=4096).
     bomb.extend_from_slice(&1u32.to_le_bytes());
     bomb.push(0x80);
-    bomb.extend_from_slice(&(anchor_len as u16).to_le_bytes());
-    bomb.extend_from_slice(&(anchor_len as u32).to_le_bytes());
-    bomb.resize(bomb.len() + anchor_len, b'a');
+    bomb.extend_from_slice(&anchor_len.to_le_bytes());
+    bomb.extend_from_slice(&u32::from(anchor_len).to_le_bytes());
+    bomb.resize(bomb.len() + usize::from(anchor_len), b'a');
     // MiniBlockIds: bit_width = 0 (1 distinct anchor), 2,048 all-constant groups.
     bomb.push(0u8);
-    bomb.extend_from_slice(&(group_count as u32).to_le_bytes());
-    bomb.resize(bomb.len() + group_count / 8, 0xFF);
-    bomb.resize(bomb.len() + group_count, 0u8); // id_bytes = 1, all anchor 0
+    bomb.extend_from_slice(&group_count.to_le_bytes());
+    bomb.resize(bomb.len() + group_count as usize / 8, 0xFF);
+    bomb.resize(bomb.len() + group_count as usize, 0u8); // id_bytes = 1, all anchor 0
     bomb.extend_from_slice(&0u32.to_le_bytes()); // packed_wire_len = 0
     assert!(
         bomb.len() < 8_192,

@@ -53,7 +53,7 @@ const _: () = assert!(MAX_SYMS == (1usize << 12));
 const _: () = assert!(MAX_SYMS.is_power_of_two());
 const _: () = assert!(MAX_PHRASE_LEN as usize == 16);
 // 4-phrase unrolled SIMD decode writes up to `4 * MAX_PHRASE_LEN` bytes within output tail padding.
-const _: () = assert!(DECODE_BUFFER_PADDING >= 4 * (MAX_PHRASE_LEN as usize));
+const _: () = assert!(DECODE_BUFFER_PADDING as usize >= 4 * (MAX_PHRASE_LEN as usize));
 
 /// Code width of the zero-escape symbol dictionary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,8 +107,8 @@ pub(crate) struct SymbolTable {
     pub(crate) lens_pad: Vec<u8>,
     /// Power-of-two padded 16B-stride phrase entries (`0` when empty).
     pub(crate) table16: Vec<[u8; 16]>,
-    /// Number of active symbols (`<= 256` for `U8`, `<= 4096` for `U12`).
-    pub(crate) symbol_count: usize,
+    /// Number of active symbols (`<= 256` for `U8`, `<= MAX_SYMS` for `U12`).
+    pub(crate) symbol_count: u16,
     /// Maximum phrase length present in this dictionary (`0` if empty, else `1..=16`).
     pub(crate) max_len: u8,
 }
@@ -177,7 +177,7 @@ impl SeedDictionary {
 
     /// Number of symbols in this seed dictionary.
     #[must_use]
-    pub fn symbol_count(&self) -> usize {
+    pub fn symbol_count(&self) -> u16 {
         self.table.symbol_count
     }
 
@@ -221,7 +221,7 @@ impl SymbolTable {
     pub(crate) const fn payload_byte_len(&self, total_tokens: usize) -> usize {
         match self.width {
             SymbolWidth::U8 => total_tokens,
-            SymbolWidth::U12 => ((total_tokens as u64) * 3).div_ceil(2) as usize,
+            SymbolWidth::U12 => ((total_tokens as u64 * 3).div_ceil(2)) as usize,
         }
     }
 
@@ -258,6 +258,7 @@ impl SymbolTable {
     }
 
     /// Borrow the exact byte slice for symbol `symbol_idx` (`symbol_idx < self.symbol_count`).
+    /// `usize`: a per-value helper whose argument only indexes the decode tables.
     #[inline(always)]
     #[must_use]
     pub(crate) fn phrase(&self, symbol_idx: usize) -> &[u8] {

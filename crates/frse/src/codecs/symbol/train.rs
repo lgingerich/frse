@@ -31,7 +31,7 @@ const U12_MIN_PAYLOAD_BYTES: usize = 24 * 1024;
 
 // The trainer's fixed-size tables hold `MAX_SYMS` entries and `CodecConfig::max_symbols` is used
 // exactly as written, so the largest value the config accepts must equal that capacity.
-const _: () = assert!(*CodecConfig::MAX_SYMBOLS_RANGE.end() == MAX_SYMS);
+const _: () = assert!(*CodecConfig::MAX_SYMBOLS_RANGE.end() as usize == MAX_SYMS);
 
 thread_local! {
     static SYM_SCRATCH: RefCell<Option<Box<SymbolTrainScratch>>> = const { RefCell::new(None) };
@@ -311,7 +311,7 @@ impl SymbolTable {
         let total_raw = target_raw_bytes.max(scanned_raw);
         let distinct_bytes: usize = present.iter().map(|word| word.count_ones() as usize).sum();
         let rounds = usize::from(config.train_rounds);
-        let max_symbols = config.max_symbols;
+        let max_symbols = usize::from(config.max_symbols);
         let block_cap = (total_raw / 40).clamp(256, MAX_SYMS);
         let allow_u12 = max_symbols > 256 && block_cap > 256 && total_raw >= U12_MIN_RAW_BYTES;
         let split_sample = collect_training_and_val_samples(
@@ -1306,7 +1306,7 @@ fn build_final_table(
         width,
         lens_pad,
         table16,
-        symbol_count,
+        symbol_count: symbol_count as u16,
         max_len,
     });
     let encoder = SymbolEncoder::from_table(Arc::clone(&dict));

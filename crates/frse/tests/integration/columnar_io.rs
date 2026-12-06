@@ -53,9 +53,11 @@ fn flat_buffer_offsets_encode_i32_u32_i64_and_error_paths() {
         .to_bytes();
 
     // Non-zero leading prefix simulates a sliced Arrow buffer!
-    let (data_i32, offsets_i32) =
-        flatten_with_prefix(&row_refs, b"IGNORED_SLICE_PREFIX", |len| len as i32);
-    let (data_u32, offsets_u32) = flatten_with_prefix(&row_refs, b"PREFIX2", |len| len as u32);
+    let (data_i32, offsets_i32) = flatten_with_prefix(&row_refs, b"IGNORED_SLICE_PREFIX", |len| {
+        i32::try_from(len).unwrap()
+    });
+    let (data_u32, offsets_u32) =
+        flatten_with_prefix(&row_refs, b"PREFIX2", |len| u32::try_from(len).unwrap());
     let (data_i64, offsets_i64) = flatten_with_prefix(&row_refs, b"PREFIX3_LONG", |len| len as i64);
 
     assert_eq!(
@@ -311,7 +313,7 @@ fn build_diverse_blocks() -> Vec<TestBlock> {
         let storage: Vec<Vec<u8>> = (0..100usize)
             .map(|row_idx| {
                 vec![
-                    row_idx as u8,
+                    u8::try_from(row_idx).unwrap(),
                     (next_u64() >> 56) as u8,
                     (next_u64() >> 56) as u8,
                     (next_u64() >> 56) as u8,
@@ -333,13 +335,13 @@ fn build_diverse_blocks() -> Vec<TestBlock> {
 #[test]
 fn columnar_decode_targets_range_indices_and_exact_ra() {
     for (name, block, expected) in build_diverse_blocks() {
-        let num_rows = expected.len();
+        let num_rows = u32::try_from(expected.len()).unwrap();
 
         // 1. decode_all (`u32` offsets).
         let mut decoded_data = Vec::new();
         let mut offsets = Vec::new();
         block.decode_all(&mut decoded_data, &mut offsets);
-        assert_eq!(offsets.len(), num_rows + 1);
+        assert_eq!(offsets.len(), num_rows as usize + 1);
         for (row_idx, expected_opt) in expected.iter().enumerate() {
             let slice = &decoded_data[offsets[row_idx] as usize..offsets[row_idx + 1] as usize];
             match expected_opt {
@@ -359,7 +361,7 @@ fn columnar_decode_targets_range_indices_and_exact_ra() {
             let export = block
                 .as_whole_dictionary()
                 .expect("WholeDictionary must export dictionary");
-            let mut ids = vec![0u32; num_rows];
+            let mut ids = vec![0u32; num_rows as usize];
             export.unpack_ids(&mut ids).unwrap();
             for (row_idx, expected_opt) in expected.iter().enumerate() {
                 if let Some(expected_bytes) = expected_opt {
@@ -402,7 +404,7 @@ fn columnar_decode_targets_range_indices_and_exact_ra() {
             for (local_idx, row_id) in range.clone().enumerate() {
                 let actual = &range_data
                     [range_offsets[local_idx] as usize..range_offsets[local_idx + 1] as usize];
-                match &expected[row_id] {
+                match &expected[row_id as usize] {
                     Some(expected_bytes) => {
                         assert_eq!(
                             actual,
@@ -427,26 +429,23 @@ fn columnar_decode_targets_range_indices_and_exact_ra() {
         assert_eq!(
             block.decode_range(0..(num_rows + 1), &mut Vec::new(), &mut Vec::new()),
             Err(CodecError::Row(RowError::OutOfBounds {
-                index: u32::try_from(num_rows + 1).unwrap()
+                index: num_rows + 1
             }))
         );
 
         // 4. decode_indices (empty, sorted, unsorted, heavily duplicated, OOB).
         let index_sets: Vec<Vec<u32>> = vec![
             vec![],
-            vec![0, 1, 2, (num_rows - 1) as u32],
+            vec![0, 1, 2, num_rows - 1],
             vec![
-                (num_rows - 1) as u32,
+                num_rows - 1,
                 0,
-                (num_rows / 2) as u32,
+                num_rows / 2,
                 0,
-                7.min(num_rows - 1) as u32,
-                (num_rows - 1) as u32,
+                7.min(num_rows - 1),
+                num_rows - 1,
             ],
-            (0..num_rows.min(97))
-                .rev()
-                .map(|row_idx| row_idx as u32)
-                .collect(),
+            (0..num_rows.min(97)).rev().collect(),
         ];
         for indices in &index_sets {
             let mut indexed_data = Vec::new();
@@ -488,19 +487,20 @@ fn columnar_decode_targets_range_indices_and_exact_ra() {
             assert_eq!(has_null, saw_null);
         }
         assert_eq!(
-            block.decode_indices(&[num_rows as u32], &mut Vec::new(), &mut Vec::new()),
-            Err(CodecError::Row(RowError::OutOfBounds {
-                index: num_rows as u32
-            }))
+            block.decode_indices(&[num_rows], &mut Vec::new(), &mut Vec::new()),
+            Err(CodecError::Row(RowError::OutOfBounds { index: num_rows }))
         );
 
         // 5. decode_row_exact without +64B caller padding + error paths.
-        for row_idx in [0usize, 1, num_rows / 2, num_rows - 1] {
-            match &expected[row_idx] {
+        for row_idx in [0u32, 1, num_rows / 2, num_rows - 1] {
+            match &expected[row_idx as usize] {
                 Some(expected_bytes) => {
                     let mut exact_buf = vec![0xAAu8; expected_bytes.len()];
                     assert_eq!(
-                        block.decode_row_exact(row_idx, &mut exact_buf).unwrap(),
+                        block
+                            .decode_row_exact(row_idx, &mut exact_buf)
+                            .unwrap()
+                            .map(|len| len as usize),
                         Some(expected_bytes.len())
                     );
                     assert_eq!(exact_buf.as_slice(), expected_bytes.as_slice());
@@ -509,7 +509,7 @@ fn columnar_decode_targets_range_indices_and_exact_ra() {
                         assert_eq!(
                             block.decode_row_exact(row_idx, &mut too_small),
                             Err(RowError::BufferTooSmall {
-                                required: u32::try_from(expected_bytes.len()).unwrap()
+                                required: expected_bytes.len() as u64
                             })
                         );
                     }
@@ -521,9 +521,7 @@ fn columnar_decode_targets_range_indices_and_exact_ra() {
         }
         assert_eq!(
             block.decode_row_exact(num_rows, &mut []),
-            Err(RowError::OutOfBounds {
-                index: num_rows as u32
-            })
+            Err(RowError::OutOfBounds { index: num_rows })
         );
     }
 }
@@ -576,13 +574,14 @@ fn whole_dict_export_handles_constant_groups_across_bit_widths() {
         let block = codec.encode(&rows).unwrap();
         assert_eq!(block.anchor_mode(), AnchorMode::WholeDictionary, "{label}");
         let export = block.as_whole_dictionary().expect("WholeDictionary export");
-        assert_eq!(export.row_count(), rows.len());
+        let num_rows = u32::try_from(rows.len()).unwrap();
+        assert_eq!(export.row_count(), num_rows);
 
         // Full unpack_ids.
         let mut all_ids = vec![u32::MAX; rows.len()];
         export.unpack_ids(&mut all_ids).unwrap();
-        for (row_idx, &expected) in rows.iter().enumerate() {
-            let dictionary_id = all_ids[row_idx] as usize;
+        for (row_idx, &expected) in (0u32..).zip(&rows) {
+            let dictionary_id = all_ids[row_idx as usize] as usize;
             assert_eq!(
                 export.id_at(row_idx).unwrap() as usize,
                 dictionary_id,
@@ -597,10 +596,10 @@ fn whole_dict_export_handles_constant_groups_across_bit_widths() {
         // Cross-boundary unpack_ids_range (aligned & unaligned).
         for range in [
             0..1,
-            0..64.min(rows.len()),
-            3..71.min(rows.len()),
-            63..rows.len().min(131),
-            rows.len().saturating_sub(70)..rows.len(),
+            0..64.min(num_rows),
+            3..71.min(num_rows),
+            63..num_rows.min(131),
+            num_rows.saturating_sub(70)..num_rows,
         ] {
             let mut sub_ids = vec![u32::MAX; range.len()];
             export
@@ -608,7 +607,7 @@ fn whole_dict_export_handles_constant_groups_across_bit_widths() {
                 .unwrap();
             assert_eq!(
                 &sub_ids[..],
-                &all_ids[range.clone()],
+                &all_ids[range.start as usize..range.end as usize],
                 "{label}: range {range:?}"
             );
         }
@@ -624,9 +623,9 @@ fn decode_row_exact_never_clobbers_trailing_canary_bytes() {
         let wire = block.to_bytes();
         let block_ref =
             frse::FrseBlockRef::from_bytes_trusted(&wire, &frse::ReadOptions::default()).unwrap();
-        let num_rows = expected.len();
-        for row_id in [0usize, 1, num_rows / 2, num_rows - 1] {
-            let Some(expected_bytes) = &expected[row_id] else {
+        let num_rows = u32::try_from(expected.len()).unwrap();
+        for row_id in [0u32, 1, num_rows / 2, num_rows - 1] {
+            let Some(expected_bytes) = &expected[row_id as usize] else {
                 let mut buf = vec![CANARY; 80];
                 assert_eq!(block.decode_row_exact(row_id, &mut buf).unwrap(), None);
                 assert!(
@@ -643,7 +642,10 @@ fn decode_row_exact_never_clobbers_trailing_canary_bytes() {
             for slack in [0usize, 1, 15, 64, 128] {
                 let mut buf = vec![CANARY; expected_bytes.len() + slack];
                 assert_eq!(
-                    block.decode_row_exact(row_id, &mut buf).unwrap(),
+                    block
+                        .decode_row_exact(row_id, &mut buf)
+                        .unwrap()
+                        .map(|len| len as usize),
                     Some(expected_bytes.len()),
                     "{name}: row {row_id} slack {slack}"
                 );
@@ -657,7 +659,10 @@ fn decode_row_exact_never_clobbers_trailing_canary_bytes() {
 
                 buf.fill(CANARY);
                 assert_eq!(
-                    block_ref.decode_row_exact(row_id, &mut buf).unwrap(),
+                    block_ref
+                        .decode_row_exact(row_id, &mut buf)
+                        .unwrap()
+                        .map(|len| len as usize),
                     Some(expected_bytes.len()),
                     "{name}: ref row {row_id} slack {slack}"
                 );
@@ -678,11 +683,11 @@ fn decode_row_exact_never_clobbers_trailing_canary_bytes() {
 /// `NULL` rows do not count toward the valid-byte cap.
 #[test]
 fn rejects_inputs_exceeding_4gib_with_limit_exceeded() {
-    assert_eq!(frse::MAX_BLOCK_ROWS, u32::MAX as usize);
-    assert_eq!(frse::MAX_BLOCK_UNCOMPRESSED_BYTES, u32::MAX as usize);
+    assert_eq!(frse::MAX_BLOCK_ROWS, u32::MAX);
+    assert_eq!(frse::MAX_BLOCK_UNCOMPRESSED_BYTES, u32::MAX);
 
     let chunk_len = 1024 * 1024; // 1 MiB reused across row slices (~1 MiB RAM)
-    let over_limit_rows = (frse::MAX_BLOCK_UNCOMPRESSED_BYTES / chunk_len) + 2;
+    let over_limit_rows = (frse::MAX_BLOCK_UNCOMPRESSED_BYTES as usize / chunk_len) + 2;
     let chunk = vec![b'x'; chunk_len];
     let rows: Vec<&[u8]> = vec![chunk.as_slice(); over_limit_rows];
     let codec = FrseCodec::default();
@@ -703,8 +708,8 @@ fn rejects_inputs_exceeding_4gib_with_limit_exceeded() {
     let block = codec
         .encode_nullable(&rows, Some(&validity))
         .expect("nullable block with 1 MiB valid bytes must succeed");
-    assert_eq!(block.row_count(), over_limit_rows);
-    assert_eq!(block.null_count(), over_limit_rows - 1);
+    assert_eq!(block.row_count() as usize, over_limit_rows);
+    assert_eq!(block.null_count() as usize, over_limit_rows - 1);
     assert_eq!(block.total_raw_bytes(), 1024 * 1024);
     assert!(block.is_valid(0).unwrap());
     assert!(block.is_null(1).unwrap());

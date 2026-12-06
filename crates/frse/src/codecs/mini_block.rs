@@ -59,7 +59,7 @@ pub(crate) struct MiniBlockIds {
     group_offsets: Vec<u32>,
     /// Packed bytes padded with +8 trailing zero bytes for branchless 1-load `get()`.
     packed_data: Vec<u8>,
-    packed_wire_len: usize,
+    packed_wire_len: u32,
     id_mask: u64,
 }
 
@@ -612,12 +612,11 @@ impl MiniBlockIds {
                 }
             }
         }
-        let packed_wire_len = packed_data.len();
-        if u32::try_from(packed_wire_len).is_err() {
+        let Ok(packed_wire_len) = u32::try_from(packed_data.len()) else {
             return None;
-        }
+        };
         if packed_wire_len > 0 {
-            packed_data.resize(packed_wire_len + 8, 0);
+            packed_data.resize(packed_wire_len as usize + 8, 0);
             shrink_if_oversized(&mut packed_data);
         }
         Some(Self {
@@ -841,8 +840,8 @@ impl MiniBlockIds {
                     out.extend_bytes(&const_id.to_le_bytes()[..id_bytes]);
                 }
             }
-            out.write_u32_le(self.packed_wire_len as u32);
-            out.extend_bytes(&self.packed_data[..self.packed_wire_len]);
+            out.write_u32_le(self.packed_wire_len);
+            out.extend_bytes(&self.packed_data[..self.packed_wire_len as usize]);
             return;
         }
 
@@ -878,8 +877,8 @@ impl MiniBlockIds {
                 out.extend_bytes(&exc_mask.to_le_bytes());
             }
         }
-        out.write_u32_le(self.packed_wire_len as u32);
-        out.extend_bytes(&self.packed_data[..self.packed_wire_len]);
+        out.write_u32_le(self.packed_wire_len);
+        out.extend_bytes(&self.packed_data[..self.packed_wire_len as usize]);
     }
 
     /// Deserialize and fully validate a `MiniBlockIds` array from `reader`.
@@ -1005,7 +1004,7 @@ impl MiniBlockIds {
             group_sparse_mask,
             group_offsets,
             packed_data,
-            packed_wire_len: packed_len,
+            packed_wire_len: packed_len as u32,
             id_mask: bit_mask(bit_width),
         };
         if has_sparse || (!full_power_of_two && width != 8) {
@@ -1310,7 +1309,7 @@ mod tests {
                 mini.write_wire(&mut wire);
                 let mut counter = CountingSink::default();
                 mini.write_wire(&mut counter);
-                assert_eq!(wire.len(), counter.0);
+                assert_eq!(wire.len() as u64, counter.0);
 
                 let mut reader = WireReader::new(&wire);
                 let Ok(decoded) = MiniBlockIds::read_wire(&mut reader, len, distinct) else {
@@ -1376,7 +1375,7 @@ mod tests {
                 assert_ne!(wire[0] & SPARSE_MODE_FLAG, 0);
                 let mut counter = CountingSink::default();
                 mini.write_wire(&mut counter);
-                assert_eq!(wire.len(), counter.0);
+                assert_eq!(wire.len() as u64, counter.0);
 
                 // Verify strict wire savings over naive dense packing.
                 let width = usize::from(id_bit_width(distinct));

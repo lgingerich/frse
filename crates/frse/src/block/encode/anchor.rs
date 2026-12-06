@@ -317,7 +317,7 @@ impl FrseBlock {
         let front_coded_lcp_wire = compressed_anchors.front_coded_lcp_wire;
         drop(anchor_slices);
 
-        anchor_data.resize(anchor_data.len() + DECODE_BUFFER_PADDING, 0);
+        anchor_data.resize(anchor_data.len() + DECODE_BUFFER_PADDING as usize, 0);
         shrink_if_oversized(&mut anchor_data);
         shrink_if_oversized(&mut anchor_offsets);
         if let Some(ref mut compressed_buf) = wire_compressed {
@@ -330,15 +330,15 @@ impl FrseBlock {
             hashes: OnceLock::new(),
             wire_compressed,
             front_coded_lcp_wire,
-            max_len: max_anchor_len,
+            max_len: max_anchor_len as u32,
         };
 
         let (validity, null_count) = rows.into_validity();
         let mut block = Self {
-            num_rows,
-            total_raw_bytes: total_raw as usize,
+            num_rows: num_rows as u32,
+            total_raw_bytes: total_raw,
             validity,
-            null_count,
+            null_count: null_count as u32,
             has_checksum: settings.config.checksum,
             zone_map: OnceLock::new(),
             symbol_table: final_dict,
@@ -412,7 +412,7 @@ impl FrseBlock {
                 scratch,
             );
 
-        anchor_data.resize(anchor_data.len() + DECODE_BUFFER_PADDING, 0);
+        anchor_data.resize(anchor_data.len() + DECODE_BUFFER_PADDING as usize, 0);
         shrink_if_oversized(&mut anchor_data);
         if let Some(ref mut compressed_buf) = wire_compressed {
             shrink_if_oversized(compressed_buf);
@@ -424,16 +424,16 @@ impl FrseBlock {
                 hashes: OnceLock::new(),
                 wire_compressed,
                 front_coded_lcp_wire: None,
-                max_len: max_anchor_len,
+                max_len: max_anchor_len as u32,
             },
             index: PrefixIndex::Stride8 { prefix_lens },
         };
         let (validity, null_count) = rows.into_validity();
         let mut block = Self {
-            num_rows,
-            total_raw_bytes,
+            num_rows: num_rows as u32,
+            total_raw_bytes: total_raw_bytes as u32,
             validity,
-            null_count,
+            null_count: null_count as u32,
             has_checksum: settings.config.checksum,
             zone_map: OnceLock::new(),
             symbol_table: final_dict,
@@ -536,7 +536,7 @@ impl FrseBlock {
                 scratch,
             );
 
-        anchor_data.resize(anchor_data.len() + DECODE_BUFFER_PADDING, 0);
+        anchor_data.resize(anchor_data.len() + DECODE_BUFFER_PADDING as usize, 0);
         shrink_if_oversized(&mut anchor_data);
         if let Some(ref mut compressed_buf) = wire_compressed {
             shrink_if_oversized(compressed_buf);
@@ -548,16 +548,16 @@ impl FrseBlock {
                 hashes: OnceLock::new(),
                 wire_compressed,
                 front_coded_lcp_wire: None,
-                max_len: max_anchor_len,
+                max_len: max_anchor_len as u32,
             },
             index: PrefixIndex::Dictionary { row_anchors },
         };
         let (validity, null_count) = rows.into_validity();
         let mut block = Self {
-            num_rows,
-            total_raw_bytes,
+            num_rows: num_rows as u32,
+            total_raw_bytes: total_raw_bytes as u32,
             validity,
-            null_count,
+            null_count: null_count as u32,
             has_checksum: settings.config.checksum,
             zone_map: OnceLock::new(),
             symbol_table: final_dict,

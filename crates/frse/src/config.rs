@@ -9,7 +9,7 @@ use crate::errors::CodecError;
 /// Matches the 4-byte `num_rows: u32` wire header field and keeps in-memory row offsets at
 /// 4 bytes/row (`Vec<u32>`). Multi-gigabyte columns should be partitioned into standard
 /// 64 KiB–16 MiB pages by the host container for multi-core decode and zone-map pruning.
-pub const MAX_BLOCK_ROWS: usize = u32::MAX as usize;
+pub const MAX_BLOCK_ROWS: u32 = u32::MAX;
 
 /// Maximum total valid uncompressed byte length permitted in a single
 /// [`FrseBlock`](crate::FrseBlock) (`u32::MAX`, ~4 GiB).
@@ -19,12 +19,12 @@ pub const MAX_BLOCK_ROWS: usize = u32::MAX as usize;
 /// format (Parquet/Arrow `StringArray`/ORC ≤ 2 GiB; Vortex/Lance/DuckDB/ClickHouse use `u32`
 /// offsets over 64 KiB–16 MiB pages). Larger columns should be split across multiple blocks by
 /// the host container.
-pub const MAX_BLOCK_UNCOMPRESSED_BYTES: usize = u32::MAX as usize;
+pub const MAX_BLOCK_UNCOMPRESSED_BYTES: u32 = u32::MAX;
 
 /// Trailing SIMD tail-padding bytes required past the exact decoded length when writing into
 /// caller-owned slices via [`FrseBlock::decode_all_into`](crate::FrseBlock::decode_all_into) or
 /// [`FrseBlock::decode_row_into_slice`](crate::FrseBlock::decode_row_into_slice).
-pub const DECODE_BUFFER_PADDING: usize = 64;
+pub const DECODE_BUFFER_PADDING: u32 = 64;
 
 /// Maximum byte length of any single slice fed into the `SymbolTable` pair-merge trainer.
 ///
@@ -51,14 +51,15 @@ pub(crate) const STREAM_BATCH_ROWS: usize = 2048;
 
 /// Maximum uncompressed bytes decoded per streaming scratch batch in internal scans
 /// (`hash_all_with` and `compute_zone_map_framed`).
-pub(crate) const STREAM_BATCH_BYTES: u32 = 65_536;
+pub(crate) const STREAM_BATCH_BYTES: usize = 65_536;
 
 /// Minimum byte slack tolerated before shrinking oversized `Vec` capacities retained inside a
 /// finished [`FrseBlock`](crate::FrseBlock).
 pub(crate) const VEC_SHRINK_SLACK_BYTES: usize = 256;
 
-const _: () = assert!(MAX_BLOCK_ROWS <= u32::MAX as usize);
-const _: () = assert!(MAX_BLOCK_UNCOMPRESSED_BYTES <= u32::MAX as usize);
+// Row ids and byte offsets are `u32` and widen to `usize` (`as usize`) only to index slices,
+// which is lossless on every target this crate builds for.
+const _: () = assert!(usize::BITS >= u32::BITS);
 const _: () = assert!(DECODE_BUFFER_PADDING >= 64);
 const _: () = assert!(STREAM_BATCH_ROWS > 0 && STREAM_BATCH_BYTES > 0);
 const _: () = assert!(WHOLE_DICT_MAX_DISTINCT_PCT > 0 && WHOLE_DICT_MAX_DISTINCT_PCT <= 100);
@@ -89,7 +90,7 @@ const _: () = assert!(
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CodecConfig {
-    pub(crate) max_symbols: usize,
+    pub(crate) max_symbols: u16,
     pub(crate) train_rounds: u8,
     pub(crate) checksum: bool,
 }
@@ -106,7 +107,7 @@ impl Default for CodecConfig {
 
 impl CodecConfig {
     /// Accepted values for [`Self::max_symbols`].
-    pub const MAX_SYMBOLS_RANGE: RangeInclusive<usize> = 256..=4096;
+    pub const MAX_SYMBOLS_RANGE: RangeInclusive<u16> = 256..=4096;
 
     /// Accepted values for [`Self::train_rounds`].
     pub const TRAIN_ROUNDS_RANGE: RangeInclusive<u8> = 1..=5;
@@ -116,13 +117,13 @@ impl CodecConfig {
     /// # Errors
     /// Returns [`CodecError::InvalidConfig`] if `max_symbols` is outside
     /// [`Self::MAX_SYMBOLS_RANGE`].
-    pub fn with_max_symbols(mut self, max_symbols: usize) -> Result<Self, CodecError> {
+    pub fn with_max_symbols(mut self, max_symbols: u16) -> Result<Self, CodecError> {
         if !Self::MAX_SYMBOLS_RANGE.contains(&max_symbols) {
             return Err(CodecError::InvalidConfig {
                 field: "max_symbols",
-                min: *Self::MAX_SYMBOLS_RANGE.start(),
-                max: *Self::MAX_SYMBOLS_RANGE.end(),
-                actual: max_symbols,
+                min: u32::from(*Self::MAX_SYMBOLS_RANGE.start()),
+                max: u32::from(*Self::MAX_SYMBOLS_RANGE.end()),
+                actual: u32::from(max_symbols),
             });
         }
         self.max_symbols = max_symbols;
@@ -138,9 +139,9 @@ impl CodecConfig {
         if !Self::TRAIN_ROUNDS_RANGE.contains(&train_rounds) {
             return Err(CodecError::InvalidConfig {
                 field: "train_rounds",
-                min: usize::from(*Self::TRAIN_ROUNDS_RANGE.start()),
-                max: usize::from(*Self::TRAIN_ROUNDS_RANGE.end()),
-                actual: usize::from(train_rounds),
+                min: u32::from(*Self::TRAIN_ROUNDS_RANGE.start()),
+                max: u32::from(*Self::TRAIN_ROUNDS_RANGE.end()),
+                actual: u32::from(train_rounds),
             });
         }
         self.train_rounds = train_rounds;
@@ -161,7 +162,7 @@ impl CodecConfig {
     /// 12-bit candidate evaluation; larger values allow `SymbolWidth::U12` up to this cap when it
     /// beats `U8` on total wire bytes.
     #[must_use]
-    pub const fn max_symbols(&self) -> usize {
+    pub const fn max_symbols(&self) -> u16 {
         self.max_symbols
     }
 
@@ -211,8 +212,8 @@ impl CodecConfig {
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DecodeLimits {
-    pub(crate) max_rows: usize,
-    pub(crate) max_decoded_bytes: usize,
+    pub(crate) max_rows: u32,
+    pub(crate) max_decoded_bytes: u32,
 }
 
 impl Default for DecodeLimits {
@@ -236,7 +237,7 @@ impl DecodeLimits {
     /// Set the maximum row count permitted while deserializing a block.
     #[inline]
     #[must_use]
-    pub const fn with_max_rows(mut self, max_rows: usize) -> Self {
+    pub const fn with_max_rows(mut self, max_rows: u32) -> Self {
         self.max_rows = max_rows;
         self
     }
@@ -244,7 +245,7 @@ impl DecodeLimits {
     /// Set the maximum total uncompressed byte size permitted while deserializing a block.
     #[inline]
     #[must_use]
-    pub const fn with_max_decoded_bytes(mut self, max_decoded_bytes: usize) -> Self {
+    pub const fn with_max_decoded_bytes(mut self, max_decoded_bytes: u32) -> Self {
         self.max_decoded_bytes = max_decoded_bytes;
         self
     }
@@ -252,14 +253,14 @@ impl DecodeLimits {
     /// Maximum permitted row count.
     #[inline]
     #[must_use]
-    pub const fn max_rows(&self) -> usize {
+    pub const fn max_rows(&self) -> u32 {
         self.max_rows
     }
 
     /// Maximum permitted total uncompressed payload bytes.
     #[inline]
     #[must_use]
-    pub const fn max_decoded_bytes(&self) -> usize {
+    pub const fn max_decoded_bytes(&self) -> u32 {
         self.max_decoded_bytes
     }
 }

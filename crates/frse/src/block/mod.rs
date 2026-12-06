@@ -203,7 +203,7 @@ pub struct WholeDictionaryExport<'a> {
     dictionary_data: &'a [u8],
     dictionary_offsets: &'a [u32],
     ids: &'a MiniBlockIds,
-    num_rows: usize,
+    num_rows: u32,
     validity: Option<&'a [u8]>,
 }
 
@@ -225,8 +225,8 @@ impl<'a> WholeDictionaryExport<'a> {
     /// Number of distinct dictionary entries.
     #[inline]
     #[must_use]
-    pub const fn dictionary_count(&self) -> usize {
-        self.dictionary_offsets.len().saturating_sub(1)
+    pub const fn dictionary_count(&self) -> u32 {
+        self.dictionary_offsets.len().saturating_sub(1) as u32
     }
 
     /// Borrow dictionary entry `dictionary_id`.
@@ -234,10 +234,11 @@ impl<'a> WholeDictionaryExport<'a> {
     /// # Errors
     /// Returns [`RowError::OutOfBounds`] if `dictionary_id >= self.dictionary_count()`.
     #[inline]
-    pub fn value(&self, dictionary_id: usize) -> Result<&'a [u8], RowError> {
+    pub fn value(&self, dictionary_id: u32) -> Result<&'a [u8], RowError> {
         if dictionary_id >= self.dictionary_count() {
             return Err(RowError::out_of_bounds(dictionary_id));
         }
+        let dictionary_id = dictionary_id as usize;
         let start = self.dictionary_offsets[dictionary_id] as usize;
         let end = self.dictionary_offsets[dictionary_id + 1] as usize;
         Ok(&self.dictionary_data[start..end])
@@ -246,7 +247,7 @@ impl<'a> WholeDictionaryExport<'a> {
     /// Total number of rows in the block.
     #[inline]
     #[must_use]
-    pub const fn row_count(&self) -> usize {
+    pub const fn row_count(&self) -> u32 {
         self.num_rows
     }
 
@@ -262,11 +263,11 @@ impl<'a> WholeDictionaryExport<'a> {
     /// # Errors
     /// Returns [`RowError::OutOfBounds`] if `row_id >= self.row_count()`.
     #[inline]
-    pub fn id_at(&self, row_id: usize) -> Result<u32, RowError> {
+    pub fn id_at(&self, row_id: u32) -> Result<u32, RowError> {
         if row_id >= self.num_rows {
             return Err(RowError::out_of_bounds(row_id));
         }
-        Ok(self.ids.get(row_id))
+        Ok(self.ids.get(row_id as usize))
     }
 
     /// Unpack all `num_rows` dictionary IDs into `output` (`output.len() >= num_rows`).
@@ -282,30 +283,27 @@ impl<'a> WholeDictionaryExport<'a> {
     /// # Errors
     /// Returns [`RowError::OutOfBounds`] if `range` is reversed or ends past `self.row_count()`,
     /// and [`RowError::BufferTooSmall`] if `output.len() < range.len()`.
-    pub fn unpack_ids_range(
-        &self,
-        range: Range<usize>,
-        output: &mut [u32],
-    ) -> Result<(), RowError> {
+    pub fn unpack_ids_range(&self, range: Range<u32>, output: &mut [u32]) -> Result<(), RowError> {
         if range.start > range.end || range.end > self.num_rows {
             return Err(RowError::out_of_bounds(range.end.max(range.start)));
         }
-        let len = range.end - range.start;
+        let len = (range.end - range.start) as usize;
         if output.len() < len {
-            return Err(RowError::buffer_too_small(len));
+            return Err(RowError::buffer_too_small(len as u64));
         }
         if len == 0 {
             return Ok(());
         }
-        let mut row_pos = range.start;
+        let num_rows = self.num_rows as usize;
+        let range_end = range.end as usize;
+        let mut row_pos = range.start as usize;
         let mut out_pos = 0usize;
         let mut group_buf = [0u32; MINI_BLOCK_ROWS];
-        while row_pos < range.end {
+        while row_pos < range_end {
             let group_idx = row_pos >> MINI_BLOCK_ROW_SHIFT;
             let lane = row_pos & MINI_BLOCK_ROW_MASK;
-            let group_len =
-                (self.num_rows - (group_idx << MINI_BLOCK_ROW_SHIFT)).min(MINI_BLOCK_ROWS);
-            let take = (group_len - lane).min(range.end - row_pos);
+            let group_len = (num_rows - (group_idx << MINI_BLOCK_ROW_SHIFT)).min(MINI_BLOCK_ROWS);
+            let take = (group_len - lane).min(range_end - row_pos);
             match self.ids.group_kind(group_idx) {
                 GroupKind::Constant(const_id) => {
                     output[out_pos..out_pos + take].fill(const_id);
@@ -650,7 +648,7 @@ pub(super) struct AnchorTable {
     /// `data` is always flat and uncompressed.
     pub(super) front_coded_lcp_wire: Option<Vec<u8>>,
     /// Maximum byte length of any anchor in this table.
-    pub(super) max_len: usize,
+    pub(super) max_len: u32,
 }
 
 impl Clone for AnchorTable {
@@ -706,17 +704,23 @@ impl AnchorTable {
         }
     }
 
+    /// Total uncompressed anchor bytes (`offsets[count]`).
+    #[inline(always)]
+    pub(super) fn raw_data_len(&self) -> usize {
+        self.offsets.last().copied().unwrap_or(0) as usize
+    }
+
     #[inline(always)]
     pub(super) fn raw_data_slice(&self) -> &[u8] {
-        &self.data[..self.offsets[self.count()] as usize]
+        &self.data[..self.raw_data_len()]
     }
 
     #[inline]
     pub(super) fn hashes(&self) -> &[u64] {
         self.hashes.get_or_init(|| {
-            let anchor_count = self.count();
-            let mut hashes = Vec::with_capacity(anchor_count);
-            for anchor_id in 0..anchor_count {
+            let count = self.count();
+            let mut hashes = Vec::with_capacity(count);
+            for anchor_id in 0..count {
                 hashes.push(fnv1a_64(self.slice(anchor_id)));
             }
             hashes
@@ -803,18 +807,20 @@ impl PrefixFrame {
 
     #[inline(always)]
     pub(super) fn prefix_slice(&self, row_id: usize) -> &[u8] {
-        match &self.index {
-            PrefixIndex::Stride8 { prefix_lens } => {
-                let prefix_len = usize::from(prefix_lens[row_id]);
-                let anchor_offset = self.anchors.offsets[row_id >> 3] as usize;
-                &self.anchors.data[anchor_offset..anchor_offset + prefix_len]
-            }
-            PrefixIndex::Dictionary { row_anchors } => {
-                self.anchors.slice(usize::from(row_anchors[row_id]))
-            }
-        }
+        self.prefix_and_len(row_id).0
     }
 
+    /// `row_id`'s prefix bytes and their length, from one prefix lookup.
+    #[inline(always)]
+    pub(super) fn prefix_and_len(&self, row_id: usize) -> (&[u8], usize) {
+        let (anchor_offset, prefix_len) = self.anchor_offset_and_len(row_id);
+        (
+            &self.anchors.data[anchor_offset..anchor_offset + prefix_len],
+            prefix_len,
+        )
+    }
+
+    /// Byte offset of `row_id`'s prefix inside `anchors.data`, and the prefix length.
     #[inline(always)]
     pub(super) fn anchor_offset_and_len(&self, row_id: usize) -> (usize, usize) {
         match &self.index {
@@ -927,7 +933,7 @@ impl ResidualData {
 #[derive(Debug, Clone)]
 pub(super) enum ZoneMapCache {
     WholeDictAnchors(u32, u32),
-    RawSpans((usize, usize), (usize, usize)),
+    RawSpans((u32, u32), (u32, u32)),
     Owned(Vec<u8>, Vec<u8>),
 }
 
@@ -958,12 +964,12 @@ pub(super) enum BlockData {
 /// `>= self.row_count()`. No caller-supplied id or buffer makes these methods panic.
 #[derive(Debug)]
 pub struct FrseBlock {
-    pub(super) num_rows: usize,
-    pub(super) total_raw_bytes: usize,
+    pub(super) num_rows: u32,
+    pub(super) total_raw_bytes: u32,
     /// Optional Arrow-compatible LSB-first validity bitmap (`None` iff `null_count == 0`).
     pub(super) validity: Option<Vec<u8>>,
     /// Number of `NULL` rows (`0` iff `validity.is_none()`).
-    pub(super) null_count: usize,
+    pub(super) null_count: u32,
     /// Whether this block emits a trailing CRC32C checksum on the wire (`EXT_HAS_CHECKSUM`).
     pub(super) has_checksum: bool,
     /// Lazily populated exact `(min, max)` over non-null rows (`None` iff
@@ -975,7 +981,7 @@ pub struct FrseBlock {
     pub(super) external_seed_fingerprint: Option<u128>,
     pub(super) data: BlockData,
     /// Exact serialized wire byte count (`== self.to_bytes().len()`).
-    pub(super) wire_bytes: usize,
+    pub(super) wire_bytes: u64,
 }
 
 impl Clone for FrseBlock {
@@ -1003,14 +1009,14 @@ impl FrseBlock {
     /// Exact total compressed bytes on the wire (`== self.to_bytes().len()`).
     #[inline]
     #[must_use]
-    pub const fn compressed_bytes(&self) -> usize {
+    pub const fn compressed_bytes(&self) -> u64 {
         self.wire_bytes
     }
 
     /// Number of rows stored in this block (including any `NULL` rows).
     #[inline]
     #[must_use]
-    pub const fn row_count(&self) -> usize {
+    pub const fn row_count(&self) -> u32 {
         self.num_rows
     }
 
@@ -1024,7 +1030,7 @@ impl FrseBlock {
     /// Total uncompressed string payload size in bytes across all valid (non-null) rows.
     #[inline]
     #[must_use]
-    pub const fn total_raw_bytes(&self) -> usize {
+    pub const fn total_raw_bytes(&self) -> u32 {
         self.total_raw_bytes
     }
 
@@ -1038,14 +1044,14 @@ impl FrseBlock {
     /// Number of `NULL` rows in this block (`0` for non-nullable blocks).
     #[inline]
     #[must_use]
-    pub const fn null_count(&self) -> usize {
+    pub const fn null_count(&self) -> u32 {
         self.null_count
     }
 
     /// Number of non-null rows in this block (`num_rows() - null_count()`).
     #[inline]
     #[must_use]
-    pub const fn valid_count(&self) -> usize {
+    pub const fn valid_count(&self) -> u32 {
         self.num_rows - self.null_count
     }
 
@@ -1054,11 +1060,11 @@ impl FrseBlock {
     /// # Errors
     /// Returns [`RowError::OutOfBounds`] if `row_id >= self.row_count()`.
     #[inline(always)]
-    pub fn is_valid(&self, row_id: usize) -> Result<bool, RowError> {
+    pub fn is_valid(&self, row_id: u32) -> Result<bool, RowError> {
         if row_id >= self.num_rows {
             return Err(RowError::out_of_bounds(row_id));
         }
-        Ok(is_valid_bit(self.validity.as_deref(), row_id))
+        Ok(is_valid_bit(self.validity.as_deref(), row_id as usize))
     }
 
     /// Returns `true` iff `row_id` is `NULL` (`O(1)`).
@@ -1066,7 +1072,7 @@ impl FrseBlock {
     /// # Errors
     /// Returns [`RowError::OutOfBounds`] if `row_id >= self.row_count()`.
     #[inline(always)]
-    pub fn is_null(&self, row_id: usize) -> Result<bool, RowError> {
+    pub fn is_null(&self, row_id: u32) -> Result<bool, RowError> {
         Ok(!self.is_valid(row_id)?)
     }
 
@@ -1111,11 +1117,11 @@ impl FrseBlock {
     /// radix blocks and all non-radix blocks).
     #[inline]
     #[must_use]
-    pub fn radix_exception_count(&self) -> usize {
+    pub fn radix_exception_count(&self) -> u32 {
         match &self.data {
             BlockData::WholeDictionary { .. } => 0,
             BlockData::Framed { residuals, .. } => {
-                residuals.exceptions().map_or(0, RadixExceptions::len)
+                residuals.exceptions().map_or(0, |e| e.len() as u32)
             }
         }
     }
@@ -1132,7 +1138,7 @@ impl FrseBlock {
     /// Number of symbols in this block's phrase dictionary (`0` if unused).
     #[inline]
     #[must_use]
-    pub fn symbol_count(&self) -> usize {
+    pub fn symbol_count(&self) -> u16 {
         self.symbol_table
             .as_deref()
             .map_or(0, |dict| dict.symbol_count)
@@ -1172,7 +1178,7 @@ impl FrseBlock {
     /// Maximum uncompressed row byte length in this block (useful for sizing scratch buffers).
     #[inline]
     #[must_use]
-    pub fn max_row_len(&self) -> usize {
+    pub fn max_row_len(&self) -> u32 {
         match &self.data {
             BlockData::WholeDictionary { anchors, .. } => anchors.max_len,
             BlockData::Framed {
@@ -1181,7 +1187,7 @@ impl FrseBlock {
                 .windows(2)
                 .map(|pair| pair[1] - pair[0])
                 .max()
-                .unwrap_or(0) as usize,
+                .unwrap_or(0),
         }
     }
 }

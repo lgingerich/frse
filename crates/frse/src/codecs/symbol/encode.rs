@@ -68,11 +68,12 @@ impl SymbolEncoder {
                 index: PhraseIndex::empty(),
             };
         }
+        let symbol_count = usize::from(dict.symbol_count);
         let mut single = [u16::MAX; 256];
-        let mut short2_entries: Vec<(u16, u16)> = Vec::with_capacity(dict.symbol_count.min(512));
-        let mut long_syms: Vec<(u8, u16)> = Vec::with_capacity(dict.symbol_count);
+        let mut short2_entries: Vec<(u16, u16)> = Vec::with_capacity(symbol_count.min(512));
+        let mut long_syms: Vec<(u8, u16)> = Vec::with_capacity(symbol_count);
 
-        for symbol_id in 0..dict.symbol_count {
+        for symbol_id in 0..symbol_count {
             let len = dict.lens_pad[symbol_id];
             let entry = &dict.table16[symbol_id];
             if len == 1 {

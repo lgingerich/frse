@@ -656,11 +656,11 @@ fn batch_hashing_matches_row_hashing_and_custom_hasher() {
         let mut hashes = Vec::new();
         block.hash_all(&mut hashes);
         assert_eq!(hashes.len(), expected.len(), "{name}: hash_all len");
-        for (row_idx, maybe_row) in expected.iter().enumerate() {
+        for (row_idx, maybe_row) in (0u32..).zip(expected.iter()) {
             match maybe_row {
                 Some(_) => {
                     assert_eq!(
-                        Some(hashes[row_idx]),
+                        Some(hashes[row_idx as usize]),
                         block.hash_row(row_idx).unwrap(),
                         "{name}: hash_all vs hash_row {row_idx}"
                     );
@@ -671,7 +671,7 @@ fn batch_hashing_matches_row_hashing_and_custom_hasher() {
                         None,
                         "{name}: NULL hash_row"
                     );
-                    assert_eq!(hashes[row_idx], 0, "{name}: NULL hash_all slot");
+                    assert_eq!(hashes[row_idx as usize], 0, "{name}: NULL hash_all slot");
                 }
             }
         }
@@ -725,7 +725,8 @@ fn whole_dictionary_sorted_anchors_pruning_and_range_queries() {
 
     // Exported dictionary entries must be strictly ascending.
     let export = block.as_whole_dictionary().unwrap();
-    for idx in 1..export.dictionary_count() {
+    let dictionary_count = export.dictionary_count();
+    for idx in 1..dictionary_count {
         assert!(
             export.value(idx - 1).unwrap() < export.value(idx).unwrap(),
             "dictionary not strictly sorted at {idx}"

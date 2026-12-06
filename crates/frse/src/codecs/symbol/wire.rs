@@ -17,7 +17,7 @@ impl SeedDictionary {
     /// Serialize this seed dictionary into a self-describing byte stream.
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.compressed_bytes());
+        let mut out = Vec::with_capacity(self.compressed_bytes() as usize);
         self.write_wire(&mut out);
         out
     }
@@ -53,7 +53,7 @@ impl SeedDictionary {
 
     /// Exact serialized byte length of [`Self::to_bytes`].
     #[must_use]
-    pub fn compressed_bytes(&self) -> usize {
+    pub fn compressed_bytes(&self) -> u64 {
         let mut sink = CountingSink::default();
         self.write_wire(&mut sink);
         sink.0
@@ -87,7 +87,7 @@ impl SymbolTable {
     pub(crate) fn wire_bytes(&self) -> usize {
         let mut sink = CountingSink::default();
         self.write_wire(&mut sink);
-        sink.0
+        sink.0 as usize
     }
 
     /// Deterministic 128-bit SipHash-2-4 fingerprint over the canonical wire representation.
@@ -100,18 +100,19 @@ impl SymbolTable {
 
     /// Serialize dictionary into `out`.
     pub(crate) fn write_wire(&self, out: &mut impl WireSink) {
-        out.write_u16_le(self.symbol_count as u16);
+        out.write_u16_le(self.symbol_count);
         if self.symbol_count == 0 {
             return;
         }
+        let symbol_count = usize::from(self.symbol_count);
         let width_tag = match self.width {
             SymbolWidth::U8 => 0u8,
             SymbolWidth::U12 => 1u8,
         };
         out.push_byte(width_tag);
         out.push_byte(self.max_len);
-        out.extend_bytes(&self.lens_pad[..self.symbol_count]);
-        for symbol_idx in 0..self.symbol_count {
+        out.extend_bytes(&self.lens_pad[..symbol_count]);
+        for symbol_idx in 0..symbol_count {
             let phrase_len = usize::from(self.lens_pad[symbol_idx]);
             out.extend_bytes(&self.table16[symbol_idx][..phrase_len]);
         }
@@ -208,7 +209,7 @@ impl SymbolTable {
             width,
             lens_pad,
             table16,
-            symbol_count,
+            symbol_count: symbol_count as u16,
             max_len,
         })
     }
@@ -224,8 +225,9 @@ impl SymbolTable {
         num_rows: usize,
         residual_len: impl Fn(usize) -> usize,
     ) -> Result<(), CodecError> {
+        let symbol_count = usize::from(self.symbol_count);
         let total_tokens = offsets[num_rows] as usize;
-        if total_tokens > 0 && self.symbol_count == 0 {
+        if total_tokens > 0 && symbol_count == 0 {
             return Err(CodecError::CorruptBlock {
                 detail: "Sym residual present with empty symbol dictionary",
             });
@@ -247,7 +249,7 @@ impl SymbolTable {
                     let mut decoded = 0u64;
                     for &code in compressed {
                         let symbol_idx = usize::from(code);
-                        if symbol_idx >= self.symbol_count {
+                        if symbol_idx >= symbol_count {
                             return Err(CodecError::CorruptBlock {
                                 detail: "U8 symbol code out of dictionary bounds",
                             });
@@ -282,7 +284,7 @@ impl SymbolTable {
                     let mut decoded = 0u64;
                     if token_idx < token_end && (token_idx & 1) != 0 {
                         let code = read_u12_token(payload, token_idx);
-                        if code >= self.symbol_count {
+                        if code >= symbol_count {
                             return Err(CodecError::CorruptBlock {
                                 detail: "U12 symbol code out of dictionary bounds",
                             });
@@ -297,7 +299,7 @@ impl SymbolTable {
                             payload[byte_pos + 1],
                             payload[byte_pos + 2],
                         ]);
-                        if code0 >= self.symbol_count || code1 >= self.symbol_count {
+                        if code0 >= symbol_count || code1 >= symbol_count {
                             return Err(CodecError::CorruptBlock {
                                 detail: "U12 symbol code out of dictionary bounds",
                             });
@@ -309,7 +311,7 @@ impl SymbolTable {
                     }
                     if token_idx < token_end {
                         let code = read_u12_token(payload, token_idx);
-                        if code >= self.symbol_count {
+                        if code >= symbol_count {
                             return Err(CodecError::CorruptBlock {
                                 detail: "trailing U12 symbol code out of dictionary bounds",
                             });
@@ -432,7 +434,7 @@ mod tests {
         assert!(seed.encoder().covers_all_bytes(&all_bytes));
 
         let wire = seed.to_bytes();
-        assert_eq!(wire.len(), seed.compressed_bytes());
+        assert_eq!(wire.len() as u64, seed.compressed_bytes());
         let restored = SeedDictionary::from_bytes(&wire).expect("seed roundtrip should succeed");
         assert_eq!(restored.fingerprint(), seed.fingerprint());
         assert_eq!(restored.symbol_count(), seed.symbol_count());

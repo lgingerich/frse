@@ -48,7 +48,7 @@ fn push_packed_u32(wire: &mut Vec<u8>, values: &[u32]) {
         let bw = if max_delta == 0 {
             0u8
         } else {
-            (u32::BITS - max_delta.leading_zeros()) as u8
+            u8::try_from(u32::BITS - max_delta.leading_zeros()).unwrap()
         };
         let min_code = if min_val == 0 {
             0u8
@@ -62,8 +62,8 @@ fn push_packed_u32(wire: &mut Vec<u8>, values: &[u32]) {
         out.push((min_code << 6) | bw);
         match min_code {
             0 => {}
-            1 => out.push(min_val as u8),
-            2 => out.extend_from_slice(&(min_val as u16).to_le_bytes()),
+            1 => out.push(u8::try_from(min_val).unwrap()),
+            2 => out.extend_from_slice(&u16::try_from(min_val).unwrap().to_le_bytes()),
             _ => out.extend_from_slice(&min_val.to_le_bytes()),
         }
         if bw > 0 {
@@ -73,13 +73,13 @@ fn push_packed_u32(wire: &mut Vec<u8>, values: &[u32]) {
                 bit_buf |= u64::from(val - min_val) << bits;
                 bits += u32::from(bw);
                 while bits >= 8 {
-                    out.push(bit_buf as u8);
+                    out.push(bit_buf.to_le_bytes()[0]);
                     bit_buf >>= 8;
                     bits -= 8;
                 }
             }
             if bits > 0 {
-                out.push(bit_buf as u8);
+                out.push(bit_buf.to_le_bytes()[0]);
             }
         }
     };
@@ -94,7 +94,7 @@ fn push_packed_u32(wire: &mut Vec<u8>, values: &[u32]) {
     for chunk in values.chunks(64) {
         encode_group(chunk, &mut payload);
     }
-    wire.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    wire.extend_from_slice(&u32::try_from(payload.len()).unwrap().to_le_bytes());
     wire.extend_from_slice(&payload);
 }
 
@@ -220,7 +220,7 @@ fn exercise_block_panic_free(block: &FrseBlock) {
     let mut decoded_data = Vec::new();
     let mut offsets = Vec::new();
     block.decode_all(&mut decoded_data, &mut offsets);
-    assert_eq!(offsets.len(), block.row_count() + 1);
+    assert_eq!(offsets.len(), block.row_count() as usize + 1);
 
     let mut bitmap = Vec::new();
     block.filter_eq(b"probe", None, &mut bitmap);
@@ -229,7 +229,7 @@ fn exercise_block_panic_free(block: &FrseBlock) {
     block.filter_contains(b"abc", None, &mut bitmap);
 
     let mut row_buf = Vec::new();
-    let step = (block.row_count() / 16).max(1);
+    let step = (block.row_count() as usize / 16).max(1);
     for row_idx in (0..block.row_count()).step_by(step) {
         let _ = block.byte_len(row_idx).unwrap();
         block.decode_row(row_idx, &mut row_buf).unwrap();
@@ -492,7 +492,10 @@ fn rejects_oom_and_overflow_bombs() {
         panic!("WholeDictionary constant-run wire must parse");
     };
     assert_eq!(roundtrip.row_count(), 100_000);
-    assert_eq!(roundtrip.byte_len(99_999).unwrap(), b"constant_value".len());
+    assert_eq!(
+        roundtrip.byte_len(99_999).unwrap() as usize,
+        b"constant_value".len()
+    );
     let mut row_buf = Vec::new();
     roundtrip.decode_row(99_999, &mut row_buf).unwrap();
     assert_eq!(row_buf, b"constant_value");
@@ -519,7 +522,7 @@ fn rejects_non_canonical_encodings() {
     let Ok(block) = FrseBlock::from_bytes(&canonical_raw, &ReadOptions::default()) else {
         panic!("canonical control wire must parse");
     };
-    assert_eq!(block.compressed_bytes(), canonical_raw.len());
+    assert_eq!(block.compressed_bytes(), canonical_raw.len() as u64);
     assert_eq!(
         FrseBlock::from_bytes(&direct_raw(&[0x80, 2, 0]), &ReadOptions::default()).err(),
         corrupt("non-canonical packed integer base width")
@@ -654,7 +657,7 @@ fn rejects_non_canonical_encodings() {
         // RadixExceptions: count=1, row_ids=[1], lens=[exception_bytes.len()], data=exception_bytes
         wire.extend_from_slice(&1u32.to_le_bytes());
         push_packed_u32(&mut wire, &[1]);
-        push_packed_u32(&mut wire, &[exception_bytes.len() as u32]);
+        push_packed_u32(&mut wire, &[u32::try_from(exception_bytes.len()).unwrap()]);
         wire.extend_from_slice(exception_bytes);
         // Nibble payload for row 0 only (2 bytes); row 1 has 0 compressed bytes.
         wire.extend_from_slice(&2u32.to_le_bytes());
@@ -736,7 +739,7 @@ fn rejects_non_canonical_encodings() {
         } else {
             b"xhi".as_slice()
         };
-        wire.extend_from_slice(&(anchor_bytes.len() as u32).to_le_bytes());
+        wire.extend_from_slice(&u32::try_from(anchor_bytes.len()).unwrap().to_le_bytes());
         wire.extend_from_slice(anchor_bytes);
         push_packed_u32(&mut wire, &[3]); // row_lens = [3]
         wire.push(row_anchor); // row_anchors = [row_anchor]
@@ -799,7 +802,7 @@ fn mutated_wire_bytes_never_panic_on_decode_or_query() {
             let pos = if trial < 64 {
                 trial % mutated.len()
             } else {
-                (next_u64() as usize) % mutated.len()
+                usize::try_from(next_u64() % mutated.len() as u64).unwrap()
             };
             let delta = ((next_u64() & 0xFE) as u8) | 1;
             mutated[pos] ^= delta;
@@ -808,7 +811,7 @@ fn mutated_wire_bytes_never_panic_on_decode_or_query() {
                 &mutated,
                 &ReadOptions::new().with_optional_seed(seed.as_ref()),
             ) {
-                assert_eq!(block.compressed_bytes(), block.to_bytes().len());
+                assert_eq!(block.compressed_bytes(), block.to_bytes().len() as u64);
                 exercise_block_panic_free(&block);
             }
         }
@@ -849,7 +852,7 @@ fn rejects_non_canonical_continuous_u12_stream() {
             &[u32::from(token_counts[0]), u32::from(token_counts[1])],
         );
         // Continuous U12 payload length + bytes
-        wire.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        wire.extend_from_slice(&u32::try_from(payload.len()).unwrap().to_le_bytes());
         wire.extend_from_slice(payload);
         wire
     };
@@ -859,7 +862,7 @@ fn rejects_non_canonical_continuous_u12_stream() {
     let Ok(block) = FrseBlock::from_bytes(&ok_wire, &ReadOptions::default()) else {
         panic!("canonical continuous U12 control wire must parse");
     };
-    assert_eq!(block.compressed_bytes(), ok_wire.len());
+    assert_eq!(block.compressed_bytes(), ok_wire.len() as u64);
     let mut row = Vec::new();
     block.decode_row(0, &mut row).unwrap();
     assert_eq!(row, b"ab");
@@ -1107,8 +1110,14 @@ fn row_eq_handles_non_canonical_sym_tokenizations() {
         &[0, 1, 0],
         &[3, 2, 0],
     ];
-    let row_lens: Vec<u8> = expected.iter().map(|row| row.len() as u8).collect();
-    let token_counts: Vec<u8> = row_tokens.iter().map(|tokens| tokens.len() as u8).collect();
+    let row_lens: Vec<u8> = expected
+        .iter()
+        .map(|row| u8::try_from(row.len()).unwrap())
+        .collect();
+    let token_counts: Vec<u8> = row_tokens
+        .iter()
+        .map(|tokens| u8::try_from(tokens.len()).unwrap())
+        .collect();
 
     let pack_u12 = |tokens: &[u16]| -> Vec<u8> {
         let mut out = Vec::new();
@@ -1116,14 +1125,14 @@ fn row_eq_handles_non_canonical_sym_tokenizations() {
         while idx + 2 <= tokens.len() {
             let code0 = tokens[idx];
             let code1 = tokens[idx + 1];
-            out.push(code0 as u8);
-            out.push(((code0 >> 8) as u8) | ((code1 as u8) << 4));
-            out.push((code1 >> 4) as u8);
+            out.push(code0.to_le_bytes()[0]);
+            out.push(((code0 >> 8) as u8) | (code1.to_le_bytes()[0] << 4));
+            out.push(u8::try_from(code1 >> 4).unwrap());
             idx += 2;
         }
         if idx < tokens.len() {
             let code0 = tokens[idx];
-            out.push(code0 as u8);
+            out.push(code0.to_le_bytes()[0]);
             out.push((code0 >> 8) as u8);
         }
         out
@@ -1136,7 +1145,7 @@ fn row_eq_handles_non_canonical_sym_tokenizations() {
             0u8,
             flat_tokens
                 .iter()
-                .map(|&token| token as u8)
+                .map(|&token| u8::try_from(token).unwrap())
                 .collect::<Vec<u8>>(),
         ),
         ("Direct+U12", 1u8, pack_u12(&flat_tokens)),
@@ -1151,21 +1160,21 @@ fn row_eq_handles_non_canonical_sym_tokenizations() {
                 ResidualMode::Symbol,
                 false,
             ),
-            expected.len() as u32,
+            u32::try_from(expected.len()).unwrap(),
         );
         push_dict(&mut wire, width_tag);
         let row_lens_u32: Vec<u32> = row_lens.iter().map(|&v| u32::from(v)).collect();
         let token_counts_u32: Vec<u32> = token_counts.iter().map(|&v| u32::from(v)).collect();
         push_packed_u32(&mut wire, &row_lens_u32);
         push_packed_u32(&mut wire, &token_counts_u32);
-        wire.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        wire.extend_from_slice(&u32::try_from(payload.len()).unwrap().to_le_bytes());
         wire.extend_from_slice(&payload);
 
         let Ok(block) = FrseBlock::from_bytes(&wire, &ReadOptions::default()) else {
             panic!("{label}: valid non-greedy Sym wire must deserialize");
         };
         let mut row_buf = Vec::new();
-        for (row_idx, &expected_row) in expected.iter().enumerate() {
+        for (row_idx, &expected_row) in (0u32..).zip(expected.iter()) {
             block.decode_row(row_idx, &mut row_buf).unwrap();
             assert_eq!(
                 row_buf.as_slice(),
@@ -1173,11 +1182,11 @@ fn row_eq_handles_non_canonical_sym_tokenizations() {
                 "{label}: decode_row({row_idx})"
             );
         }
-        for row_a in 0..expected.len() {
-            for row_b in 0..expected.len() {
+        for (row_a, expected_a) in (0u32..).zip(expected.iter()) {
+            for (row_b, expected_b) in (0u32..).zip(expected.iter()) {
                 assert_eq!(
                     block.row_eq(row_a, row_b).unwrap(),
-                    expected[row_a] == expected[row_b],
+                    expected_a == expected_b,
                     "{label}: row_eq({row_a}, {row_b})"
                 );
             }
@@ -1245,7 +1254,7 @@ fn front_coded_whole_dictionary_roundtrip_and_wire_safety() {
     let raw_block = FrseCodec::default().encode(&raw_rows).unwrap();
     assert_eq!(raw_block.anchor_mode(), AnchorMode::WholeDictionary);
     let raw_wire = raw_block.to_bytes();
-    assert_eq!(raw_block.compressed_bytes(), raw_wire.len());
+    assert_eq!(raw_block.compressed_bytes(), raw_wire.len() as u64);
     assert_ne!(
         raw_wire[6] & 0x04,
         0,
@@ -1294,7 +1303,7 @@ fn front_coded_whole_dictionary_roundtrip_and_wire_safety() {
         .unwrap();
     assert_eq!(sym_block.anchor_mode(), AnchorMode::WholeDictionary);
     let sym_wire = sym_block.to_bytes();
-    assert_eq!(sym_block.compressed_bytes(), sym_wire.len());
+    assert_eq!(sym_block.compressed_bytes(), sym_wire.len() as u64);
     assert_ne!(
         sym_wire[6] & 0x04,
         0,
@@ -1337,14 +1346,14 @@ fn front_coded_whole_dictionary_roundtrip_and_wire_safety() {
         ));
         w.push(0x04); // EXT_ANCHOR_FRONT_CODED
         w.extend_from_slice(&2u32.to_le_bytes()); // num_rows = 2
-        w.extend_from_slice(&(anchor_lens.len() as u32).to_le_bytes());
+        w.extend_from_slice(&u32::try_from(anchor_lens.len()).unwrap().to_le_bytes());
         let anchor_lens_u32: Vec<u32> = anchor_lens.iter().map(|&v| u32::from(v)).collect();
         push_packed_u32(&mut w, &anchor_lens_u32);
         if anchor_lens.len() >= 2 {
             let lcp_lens_u32: Vec<u32> = lcp_lens.iter().map(|&v| u32::from(v)).collect();
             push_packed_u32(&mut w, &lcp_lens_u32);
         }
-        w.extend_from_slice(&(suffix_bytes.len() as u32).to_le_bytes());
+        w.extend_from_slice(&u32::try_from(suffix_bytes.len()).unwrap().to_le_bytes());
         w.extend_from_slice(suffix_bytes);
         // Minimal valid MiniBlockIds (bit_width = 0 or 1, 1 constant group = anchor 0).
         let bw = if anchor_lens.len() <= 1 { 0u8 } else { 1u8 };

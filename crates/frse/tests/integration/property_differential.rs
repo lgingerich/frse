@@ -115,7 +115,7 @@ proptest! {
 
         // 1. Wire roundtrip + exact accounting + framing + FrseBlockRef parity.
         let wire = block.to_bytes();
-        prop_assert_eq!(block.compressed_bytes(), wire.len());
+        prop_assert_eq!(block.compressed_bytes(), wire.len() as u64);
         let roundtrip = FrseBlock::from_bytes(&wire, &ReadOptions::default()).unwrap();
         prop_assert_eq!(roundtrip.to_bytes(), wire.as_slice());
 
@@ -124,9 +124,9 @@ proptest! {
         } else {
             FrseBlockRef::from_bytes_trusted(&wire, &ReadOptions::default()).unwrap()
         };
-        prop_assert_eq!(block_ref.row_count(), column.len());
+        prop_assert_eq!(block_ref.row_count() as usize, column.len());
         prop_assert_eq!(
-            block_ref.null_count(),
+            block_ref.null_count() as usize,
             column.iter().filter(|opt| opt.is_none()).count()
         );
 
@@ -137,9 +137,10 @@ proptest! {
         prop_assert_eq!(offsets.len(), column.len() + 1);
 
         let mut row_buf = Vec::new();
-        for (row_idx, expected_opt) in column.iter().enumerate() {
+        for (row_idx, expected_opt) in (0u32..).zip(&column) {
             prop_assert_eq!(roundtrip.is_valid(row_idx).unwrap(), expected_opt.is_some());
-            let actual = &decoded_data[offsets[row_idx] as usize..offsets[row_idx + 1] as usize];
+            let row = row_idx as usize;
+            let actual = &decoded_data[offsets[row] as usize..offsets[row + 1] as usize];
             let valid = roundtrip.decode_row(row_idx, &mut row_buf).unwrap();
             let mut exact_buf = vec![0u8; expected_opt.as_ref().map_or(0, Vec::len)];
             let exact_result = roundtrip.decode_row_exact(row_idx, &mut exact_buf).unwrap();
@@ -152,9 +153,15 @@ proptest! {
                     prop_assert_eq!(actual, expected_bytes.as_slice());
                     prop_assert!(valid);
                     prop_assert_eq!(row_buf.as_slice(), expected_bytes.as_slice());
-                    prop_assert_eq!(exact_result, Some(expected_bytes.len()));
+                    prop_assert_eq!(
+                        exact_result.map(|len| len as usize),
+                        Some(expected_bytes.len())
+                    );
                     prop_assert_eq!(exact_buf.as_slice(), expected_bytes.as_slice());
-                    prop_assert_eq!(ref_result, Some(expected_bytes.len()));
+                    prop_assert_eq!(
+                        ref_result.map(|len| len as usize),
+                        Some(expected_bytes.len())
+                    );
                     prop_assert_eq!(ref_exact_buf.as_slice(), expected_bytes.as_slice());
                 }
                 None => {
@@ -167,22 +174,20 @@ proptest! {
         }
 
         if !column.is_empty() {
-            let mid = column.len() / 2;
+            let num_rows = u32::try_from(column.len()).unwrap();
+            let mid = num_rows / 2;
             let mut range_data = Vec::new();
             let mut range_offsets = Vec::new();
             roundtrip
-                .decode_range(mid..column.len(), &mut range_data, &mut range_offsets)
+                .decode_range(mid..num_rows, &mut range_data, &mut range_offsets)
                 .unwrap();
-            for (local_idx, row_idx) in (mid..column.len()).enumerate() {
+            for (local_idx, row_idx) in (mid..num_rows).enumerate() {
                 let actual =
                     &range_data[range_offsets[local_idx] as usize..range_offsets[local_idx + 1] as usize];
-                prop_assert_eq!(actual, column[row_idx].as_deref().unwrap_or(&[]));
+                prop_assert_eq!(actual, column[row_idx as usize].as_deref().unwrap_or(&[]));
             }
 
-            let indices: Vec<u32> = [column.len() - 1, 0, mid, 0]
-                .into_iter()
-                .map(|idx| idx as u32)
-                .collect();
+            let indices: Vec<u32> = vec![num_rows - 1, 0, mid, 0];
             let mut indexed_data = Vec::new();
             let mut indexed_offsets = Vec::new();
             roundtrip

@@ -43,15 +43,20 @@ fn assert_bitmap(
 }
 
 fn verify_nullable_block_full(block: &FrseBlock, expected: &[Option<&[u8]>], label: &str) {
-    let num_rows = expected.len();
-    let expected_nulls = expected.iter().filter(|opt| opt.is_none()).count();
+    let num_rows = u32::try_from(expected.len()).unwrap();
+    let expected_nulls =
+        u32::try_from(expected.iter().filter(|opt| opt.is_none()).count()).unwrap();
     assert_eq!(block.row_count(), num_rows, "{label}: num_rows");
     assert_eq!(block.null_count(), expected_nulls, "{label}: null_count");
     assert_eq!(block.has_nulls(), expected_nulls > 0, "{label}: has_nulls");
 
     // Wire roundtrip & exact accounting.
     let wire = block.to_bytes();
-    assert_eq!(block.compressed_bytes(), wire.len(), "{label}: wire len");
+    assert_eq!(
+        block.compressed_bytes(),
+        wire.len() as u64,
+        "{label}: wire len"
+    );
     let roundtrip = FrseBlock::from_bytes(&wire, &ReadOptions::default())
         .expect("nullable wire roundtrip must succeed");
     assert_eq!(
@@ -70,8 +75,8 @@ fn verify_nullable_block_full(block: &FrseBlock, expected: &[Option<&[u8]>], lab
         let mut decoded_data = Vec::new();
         let mut offsets = Vec::new();
         current_block.decode_all(&mut decoded_data, &mut offsets);
-        assert_eq!(offsets.len(), num_rows + 1);
-        for (row_idx, &expected_opt) in expected.iter().enumerate() {
+        assert_eq!(offsets.len(), num_rows as usize + 1);
+        for (row_idx, &expected_opt) in (0u32..).zip(expected) {
             assert_eq!(
                 current_block.is_valid(row_idx).unwrap(),
                 expected_opt.is_some(),
@@ -82,7 +87,8 @@ fn verify_nullable_block_full(block: &FrseBlock, expected: &[Option<&[u8]>], lab
                 expected_opt.is_none(),
                 "{label}/{tag}: is_null({row_idx})"
             );
-            let slice = &decoded_data[offsets[row_idx] as usize..offsets[row_idx + 1] as usize];
+            let row = row_idx as usize;
+            let slice = &decoded_data[offsets[row] as usize..offsets[row + 1] as usize];
             match expected_opt {
                 Some(expected_bytes) => {
                     assert_eq!(
@@ -90,7 +96,7 @@ fn verify_nullable_block_full(block: &FrseBlock, expected: &[Option<&[u8]>], lab
                         "{label}/{tag}: decode_all row {row_idx}"
                     );
                     assert_eq!(
-                        current_block.byte_len(row_idx).unwrap(),
+                        current_block.byte_len(row_idx).unwrap() as usize,
                         expected_bytes.len(),
                         "{label}/{tag}: byte_len({row_idx})"
                     );
@@ -111,8 +117,8 @@ fn verify_nullable_block_full(block: &FrseBlock, expected: &[Option<&[u8]>], lab
 
         // O(1) decode_row / decode_row_into_slice / decode_row_exact.
         let mut row_buf = Vec::new();
-        let mut padded_buf = vec![0u8; current_block.max_row_len() + 64];
-        for (row_idx, &expected_opt) in expected.iter().enumerate() {
+        let mut padded_buf = vec![0u8; current_block.max_row_len() as usize + 64];
+        for (row_idx, &expected_opt) in (0u32..).zip(expected) {
             let valid = current_block.decode_row(row_idx, &mut row_buf).unwrap();
             let slice_result = current_block
                 .decode_row_into_slice(row_idx, &mut padded_buf)
@@ -128,9 +134,15 @@ fn verify_nullable_block_full(block: &FrseBlock, expected: &[Option<&[u8]>], lab
                         "{label}/{tag}: decode_row({row_idx}) should be valid"
                     );
                     assert_eq!(row_buf.as_slice(), expected_bytes);
-                    assert_eq!(slice_result, Some(expected_bytes.len()));
+                    assert_eq!(
+                        slice_result.map(|len| len as usize),
+                        Some(expected_bytes.len())
+                    );
                     assert_eq!(&padded_buf[..expected_bytes.len()], expected_bytes);
-                    assert_eq!(exact_result, Some(expected_bytes.len()));
+                    assert_eq!(
+                        exact_result.map(|len| len as usize),
+                        Some(expected_bytes.len())
+                    );
                     assert_eq!(exact_buf.as_slice(), expected_bytes);
                     assert!(current_block.hash_row(row_idx).unwrap().is_some());
                 }
@@ -148,8 +160,14 @@ fn verify_nullable_block_full(block: &FrseBlock, expected: &[Option<&[u8]>], lab
         }
 
         // SQL 3-valued scalar predicates.
-        let first_valid = expected.iter().position(Option::is_some);
-        let first_null = expected.iter().position(Option::is_none);
+        let first_valid = expected
+            .iter()
+            .position(Option::is_some)
+            .map(|idx| u32::try_from(idx).unwrap());
+        let first_null = expected
+            .iter()
+            .position(Option::is_none)
+            .map(|idx| u32::try_from(idx).unwrap());
         if let Some(null_idx) = first_null {
             assert!(
                 !current_block.eq(null_idx, b"").unwrap(),
@@ -210,7 +228,7 @@ fn verify_nullable_block_full(block: &FrseBlock, expected: &[Option<&[u8]>], lab
             }
         }
         if let Some(valid_idx) = first_valid {
-            let value = expected[valid_idx].unwrap();
+            let value = expected[valid_idx as usize].unwrap();
             assert!(current_block.eq(valid_idx, value).unwrap());
             assert!(!current_block.ne(valid_idx, value).unwrap());
             assert_eq!(
@@ -244,7 +262,7 @@ fn verify_nullable_block_full(block: &FrseBlock, expected: &[Option<&[u8]>], lab
 
         let mut probes: Vec<&[u8]> = vec![b"", b"a", b"zzzz_absent"];
         if let Some(valid_idx) = first_valid
-            && let Some(value) = expected[valid_idx]
+            && let Some(value) = expected[valid_idx as usize]
         {
             probes.push(value);
             if value.len() >= 3 {
@@ -428,7 +446,7 @@ fn nullable_all_anchor_and_residual_modes_and_null_vs_empty() {
                     Vec::new()
                 } else {
                     vec![
-                        row_idx as u8,
+                        u8::try_from(row_idx).unwrap(),
                         (step_rng(&mut rng_state) >> 56) as u8,
                         (step_rng(&mut rng_state) >> 56) as u8,
                         (step_rng(&mut rng_state) >> 56) as u8,
@@ -742,7 +760,7 @@ fn sparse_null_and_sparse_empty_columns_roundtrip_and_queries() {
     assert_eq!(block.anchor_mode(), AnchorMode::WholeDictionary);
     let raw_bytes: usize = url_storage.iter().map(Vec::len).sum();
     assert!(
-        block.compressed_bytes() < raw_bytes,
+        block.compressed_bytes() < raw_bytes as u64,
         "sparse WholeDictionary should compress cleanly: {} >= {}",
         block.compressed_bytes(),
         raw_bytes

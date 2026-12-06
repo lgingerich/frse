@@ -58,7 +58,7 @@ struct Case {
     config: CodecConfig,
     offset_width: OffsetWidth,
     use_seed: bool,
-    range: (usize, usize),
+    range: (u32, u32),
     indices: Vec<u32>,
 }
 
@@ -92,7 +92,7 @@ impl Case {
         if sorted {
             rows.sort_unstable();
         }
-        let row_count = rows.len();
+        let row_count = u32::try_from(rows.len()).expect("rows are capped at MAX_ROWS");
         let valid = (0..row_count).map(|_| !rng.one_in(null_one_in)).collect();
         let start = u.int_in_range(0..=row_count)?;
         let end = u.int_in_range(start..=row_count)?;
@@ -100,7 +100,7 @@ impl Case {
             Vec::new()
         } else {
             (0..u.int_in_range(0..=64)?)
-                .map(|_| rng.below(row_count) as u32)
+                .map(|_| u32::try_from(rng.below(row_count as usize)).expect("below row_count"))
                 .collect()
         };
         Ok(Self {
@@ -253,7 +253,7 @@ fn check_block(
     case: &Case,
 ) {
     let wire = block.to_bytes();
-    assert_eq!(block.compressed_bytes(), wire.len());
+    assert_eq!(block.compressed_bytes(), wire.len() as u64);
     let decoded = FrseBlock::from_bytes(&wire, options).expect("encoder output must parse");
     assert_eq!(decoded.to_bytes(), wire, "wire form is not canonical");
     assert_eq!(decoded.anchor_mode(), block.anchor_mode());
@@ -263,10 +263,10 @@ fn check_block(
     check_decodes(&decoded, expected, case);
 
     if let Some(export) = decoded.as_whole_dictionary() {
-        for (row_id, row) in expected.iter().enumerate() {
+        for (row_id, row) in (0u32..).zip(expected) {
             if let Some(row) = row {
                 let id = export.id_at(row_id).expect("row id in range");
-                assert_eq!(export.value(id as usize).expect("id in dictionary"), *row);
+                assert_eq!(export.value(id).expect("id in dictionary"), *row);
             }
         }
     }
@@ -277,18 +277,18 @@ fn check_block(
         FrseBlockRef::from_bytes_trusted(&wire, options)
     }
     .expect("encoder output must open");
-    assert_eq!(block_ref.row_count(), expected.len());
+    assert_eq!(block_ref.row_count() as usize, expected.len());
     assert_eq!(block_ref.null_count(), decoded.null_count());
     let mut exact = vec![0u8; longest_row(expected)];
-    for (row_id, row) in expected.iter().enumerate() {
+    for (row_id, row) in (0u32..).zip(expected) {
         assert_eq!(block_ref.is_valid(row_id).unwrap(), row.is_some());
         assert_eq!(
-            block_ref.byte_len(row_id).unwrap(),
+            block_ref.byte_len(row_id).unwrap() as usize,
             row.map_or(0, <[u8]>::len)
         );
         let written = block_ref.decode_row_exact(row_id, &mut exact).unwrap();
         assert_eq!(
-            written.map(|len| &exact[..len]),
+            written.map(|len| &exact[..len as usize]),
             *row,
             "FrseBlockRef row {row_id}"
         );
@@ -298,12 +298,12 @@ fn check_block(
 
 /// Every decode path on `block` must return `expected`, with `NULL` rows as zero bytes.
 fn check_decodes(block: &FrseBlock, expected: &[Option<&[u8]>], case: &Case) {
-    assert_eq!(block.row_count(), expected.len());
+    assert_eq!(block.row_count() as usize, expected.len());
     assert_eq!(
-        block.null_count(),
+        block.null_count() as usize,
         expected.iter().filter(|row| row.is_none()).count()
     );
-    let bytes_of = |row_id: usize| expected[row_id].unwrap_or_default();
+    let bytes_of = |row_id: u32| expected[row_id as usize].unwrap_or_default();
 
     let mut output = Vec::new();
     let mut offsets = Vec::new();
@@ -311,7 +311,7 @@ fn check_decodes(block: &FrseBlock, expected: &[Option<&[u8]>], case: &Case) {
     assert_rows(
         &output,
         &offsets,
-        (0..expected.len()).map(bytes_of),
+        (0..block.row_count()).map(bytes_of),
         "decode_all",
     );
 
@@ -329,15 +329,15 @@ fn check_decodes(block: &FrseBlock, expected: &[Option<&[u8]>], case: &Case) {
     block
         .decode_indices(&case.indices, &mut output, &mut offsets)
         .unwrap();
-    let selected = case.indices.iter().map(|&row_id| bytes_of(row_id as usize));
+    let selected = case.indices.iter().map(|&row_id| bytes_of(row_id));
     assert_rows(&output, &offsets, selected, "decode_indices");
 
     let mut row_buf = Vec::new();
-    let mut padded = vec![0u8; longest_row(expected) + DECODE_BUFFER_PADDING];
-    for (row_id, row) in expected.iter().enumerate() {
+    let mut padded = vec![0u8; longest_row(expected) + DECODE_BUFFER_PADDING as usize];
+    for (row_id, row) in (0u32..).zip(expected) {
         let len = row.map_or(0, <[u8]>::len);
         assert_eq!(block.is_valid(row_id).unwrap(), row.is_some());
-        assert_eq!(block.byte_len(row_id).unwrap(), len);
+        assert_eq!(block.byte_len(row_id).unwrap() as usize, len);
 
         assert_eq!(
             block.decode_row(row_id, &mut row_buf).unwrap(),
@@ -349,14 +349,14 @@ fn check_decodes(block: &FrseBlock, expected: &[Option<&[u8]>], case: &Case) {
         let mut exact = vec![0u8; len];
         let written = block.decode_row_exact(row_id, &mut exact).unwrap();
         assert_eq!(
-            written.map(|len| &exact[..len]),
+            written.map(|len| &exact[..len as usize]),
             *row,
             "decode_row_exact {row_id}"
         );
 
         let written = block.decode_row_into_slice(row_id, &mut padded).unwrap();
         assert_eq!(
-            written.map(|len| &padded[..len]),
+            written.map(|len| &padded[..len as usize]),
             *row,
             "decode_row_into_slice {row_id}"
         );

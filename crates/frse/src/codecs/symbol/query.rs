@@ -278,7 +278,11 @@ impl SymbolTable {
     #[must_use]
     pub(crate) fn build_eq_verdicts(&self, target: &[u8]) -> Vec<Verdict> {
         let mut verdicts = vec![Verdict::Reject; self.table_cap()];
-        for (symbol_idx, slot) in verdicts.iter_mut().enumerate().take(self.symbol_count) {
+        for (symbol_idx, slot) in verdicts
+            .iter_mut()
+            .enumerate()
+            .take(usize::from(self.symbol_count))
+        {
             let phrase = self.phrase(symbol_idx);
             *slot = if phrase.len() > target.len() || phrase != &target[..phrase.len()] {
                 Verdict::Reject
@@ -295,7 +299,11 @@ impl SymbolTable {
     #[must_use]
     pub(crate) fn build_eq_ignore_ascii_case_verdicts(&self, target: &[u8]) -> Vec<Verdict> {
         let mut verdicts = vec![Verdict::Reject; self.table_cap()];
-        for (symbol_idx, slot) in verdicts.iter_mut().enumerate().take(self.symbol_count) {
+        for (symbol_idx, slot) in verdicts
+            .iter_mut()
+            .enumerate()
+            .take(usize::from(self.symbol_count))
+        {
             let phrase = self.phrase(symbol_idx);
             *slot = if phrase.len() > target.len()
                 || !ascii_eq_ignore_case(phrase, &target[..phrase.len()])
@@ -314,7 +322,11 @@ impl SymbolTable {
     #[must_use]
     pub(crate) fn build_prefix_verdicts(&self, prefix: &[u8]) -> Vec<Verdict> {
         let mut verdicts = vec![Verdict::Reject; self.table_cap()];
-        for (symbol_idx, slot) in verdicts.iter_mut().enumerate().take(self.symbol_count) {
+        for (symbol_idx, slot) in verdicts
+            .iter_mut()
+            .enumerate()
+            .take(usize::from(self.symbol_count))
+        {
             let phrase = self.phrase(symbol_idx);
             let check_len = phrase.len().min(prefix.len());
             *slot = if phrase[..check_len] != prefix[..check_len] {
@@ -332,7 +344,11 @@ impl SymbolTable {
     #[must_use]
     pub(crate) fn build_prefix_ignore_ascii_case_verdicts(&self, prefix: &[u8]) -> Vec<Verdict> {
         let mut verdicts = vec![Verdict::Reject; self.table_cap()];
-        for (symbol_idx, slot) in verdicts.iter_mut().enumerate().take(self.symbol_count) {
+        for (symbol_idx, slot) in verdicts
+            .iter_mut()
+            .enumerate()
+            .take(usize::from(self.symbol_count))
+        {
             let phrase = self.phrase(symbol_idx);
             let check_len = phrase.len().min(prefix.len());
             *slot = if !ascii_eq_ignore_case(&phrase[..check_len], &prefix[..check_len]) {
@@ -350,7 +366,11 @@ impl SymbolTable {
     #[must_use]
     pub(crate) fn build_suffix_verdicts(&self, suffix: &[u8]) -> Vec<Verdict> {
         let mut verdicts = vec![Verdict::Reject; self.table_cap()];
-        for (symbol_idx, slot) in verdicts.iter_mut().enumerate().take(self.symbol_count) {
+        for (symbol_idx, slot) in verdicts
+            .iter_mut()
+            .enumerate()
+            .take(usize::from(self.symbol_count))
+        {
             let phrase = self.phrase(symbol_idx);
             let check_len = phrase.len().min(suffix.len());
             *slot = if phrase[phrase.len() - check_len..] != suffix[suffix.len() - check_len..] {
@@ -368,7 +388,11 @@ impl SymbolTable {
     #[must_use]
     pub(crate) fn build_suffix_ignore_ascii_case_verdicts(&self, suffix: &[u8]) -> Vec<Verdict> {
         let mut verdicts = vec![Verdict::Reject; self.table_cap()];
-        for (symbol_idx, slot) in verdicts.iter_mut().enumerate().take(self.symbol_count) {
+        for (symbol_idx, slot) in verdicts
+            .iter_mut()
+            .enumerate()
+            .take(usize::from(self.symbol_count))
+        {
             let phrase = self.phrase(symbol_idx);
             let check_len = phrase.len().min(suffix.len());
             *slot = if !ascii_eq_ignore_case(
@@ -389,7 +413,11 @@ impl SymbolTable {
     #[must_use]
     pub(crate) fn build_lt_verdicts(&self, bound: &[u8]) -> Vec<Verdict> {
         let mut verdicts = vec![Verdict::Reject; self.table_cap()];
-        for (symbol_idx, slot) in verdicts.iter_mut().enumerate().take(self.symbol_count) {
+        for (symbol_idx, slot) in verdicts
+            .iter_mut()
+            .enumerate()
+            .take(usize::from(self.symbol_count))
+        {
             let phrase = self.phrase(symbol_idx);
             let check_len = phrase.len().min(bound.len());
             *slot = match phrase[..check_len].cmp(&bound[..check_len]) {
@@ -411,7 +439,11 @@ impl SymbolTable {
     #[must_use]
     pub(crate) fn build_le_verdicts(&self, bound: &[u8]) -> Vec<Verdict> {
         let mut verdicts = vec![Verdict::Reject; self.table_cap()];
-        for (symbol_idx, slot) in verdicts.iter_mut().enumerate().take(self.symbol_count) {
+        for (symbol_idx, slot) in verdicts
+            .iter_mut()
+            .enumerate()
+            .take(usize::from(self.symbol_count))
+        {
             let phrase = self.phrase(symbol_idx);
             let check_len = phrase.len().min(bound.len());
             *slot = match phrase[..check_len].cmp(&bound[..check_len]) {
@@ -435,7 +467,11 @@ impl SymbolTable {
     #[must_use]
     pub(crate) fn build_gt_verdicts(&self, bound: &[u8]) -> Vec<Verdict> {
         let mut verdicts = vec![Verdict::Reject; self.table_cap()];
-        for (symbol_idx, slot) in verdicts.iter_mut().enumerate().take(self.symbol_count) {
+        for (symbol_idx, slot) in verdicts
+            .iter_mut()
+            .enumerate()
+            .take(usize::from(self.symbol_count))
+        {
             let phrase = self.phrase(symbol_idx);
             let check_len = phrase.len().min(bound.len());
             *slot = match phrase[..check_len].cmp(&bound[..check_len]) {
@@ -457,7 +493,11 @@ impl SymbolTable {
     #[must_use]
     pub(crate) fn build_ge_verdicts(&self, bound: &[u8]) -> Vec<Verdict> {
         let mut verdicts = vec![Verdict::Reject; self.table_cap()];
-        for (symbol_idx, slot) in verdicts.iter_mut().enumerate().take(self.symbol_count) {
+        for (symbol_idx, slot) in verdicts
+            .iter_mut()
+            .enumerate()
+            .take(usize::from(self.symbol_count))
+        {
             let phrase = self.phrase(symbol_idx);
             let check_len = phrase.len().min(bound.len());
             *slot = match phrase[..check_len].cmp(&bound[..check_len]) {
@@ -482,7 +522,11 @@ impl SymbolTable {
     #[must_use]
     pub(crate) fn build_in_verdicts(&self, targets: &[&[u8]]) -> Vec<Verdict> {
         let mut verdicts = vec![Verdict::Reject; self.table_cap()];
-        for (symbol_idx, slot) in verdicts.iter_mut().enumerate().take(self.symbol_count) {
+        for (symbol_idx, slot) in verdicts
+            .iter_mut()
+            .enumerate()
+            .take(usize::from(self.symbol_count))
+        {
             let phrase = self.phrase(symbol_idx);
             for &target in targets {
                 if phrase.len() <= target.len() && phrase == &target[..phrase.len()] {
@@ -546,7 +590,11 @@ impl SymbolTable {
             }
         };
 
-        for (symbol_idx, slot) in table.iter_mut().enumerate().take(self.symbol_count) {
+        for (symbol_idx, slot) in table
+            .iter_mut()
+            .enumerate()
+            .take(usize::from(self.symbol_count))
+        {
             let phrase = self.phrase(symbol_idx);
             let phrase_len = phrase.len();
             let hit_inside = u64::from(
@@ -870,7 +918,7 @@ fn filter_contains_direct_symbol_with<S: NfaScanner>(
             if is_exact {
                 bits |= 1u64 << bit;
             } else {
-                let required = row_len.saturating_add(DECODE_BUFFER_PADDING);
+                let required = row_len.saturating_add(DECODE_BUFFER_PADDING as usize);
                 if row_buf.len() < required {
                     row_buf.resize(required, 0);
                 }

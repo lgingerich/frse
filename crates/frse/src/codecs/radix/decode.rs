@@ -42,7 +42,8 @@ impl<S: Simd> Radix64SimdRegisters<S> {
 #[derive(Clone, Copy)]
 pub(crate) struct SkeletonSimdRegisters<S: Simd> {
     pub(crate) use_fast_path: bool,
-    pub(crate) chunk_count: usize,
+    /// 16-byte output chunks per row (`total_len.div_ceil(16) <= 4`).
+    pub(crate) chunk_count: u8,
     pub(crate) source_indices: [u8x16<S>; 3],
     pub(crate) const_values: [u8x16<S>; 3],
 }
@@ -52,7 +53,7 @@ impl<S: Simd> SkeletonSimdRegisters<S> {
     pub(crate) fn load(simd: S, skeleton: &SkeletonTemplate) -> Self {
         Self {
             use_fast_path: skeleton.var_len <= 32 && skeleton.total_len <= 48,
-            chunk_count: usize::from(skeleton.total_len).div_ceil(16),
+            chunk_count: skeleton.total_len.div_ceil(16),
             source_indices: [
                 u8x16::from_slice(simd, &skeleton.output_source_indices[0]),
                 u8x16::from_slice(simd, &skeleton.output_source_indices[1]),
@@ -77,8 +78,10 @@ pub(crate) enum RadixSimdRegisters<S: Simd> {
     Skeleton {
         nibble: NibbleSimdRegisters<S>,
         skeleton: SkeletonSimdRegisters<S>,
-        packed_len: usize,
-        total_len: usize,
+        /// Packed bytes per row (`var_len.div_ceil(2) <= 32`).
+        packed_len: u8,
+        /// Decoded bytes per row (`<= 64`).
+        total_len: u8,
     },
 }
 
@@ -123,7 +126,7 @@ impl SkeletonTemplate {
         let high_decoded = nibble_regs.lut.swizzle_dyn(packed >> 4);
         let var_chunk0 = low_decoded.zip_low(high_decoded);
         let var_chunk1 = low_decoded.zip_high(high_decoded);
-        let required_len = skeleton_regs.chunk_count * 16;
+        let required_len = usize::from(skeleton_regs.chunk_count) * 16;
         if dst.len() >= required_len {
             scatter_32var_chunks(var_chunk0, var_chunk1, skeleton_regs, dst);
         } else {

@@ -52,10 +52,14 @@ impl FrseBlock {
         selection_mask: Option<&[u64]>,
         output_bitmap: &mut Vec<u64>,
     ) {
-        if !init_bitmap(output_bitmap, self.num_rows) || self.valid_count() == 0 {
+        if !init_bitmap(output_bitmap, self.num_rows as usize) || self.valid_count() == 0 {
             return;
         }
-        let active_rows = ActiveRows::new(selection_mask, self.validity.as_deref(), self.num_rows);
+        let active_rows = ActiveRows::new(
+            selection_mask,
+            self.validity.as_deref(),
+            self.num_rows as usize,
+        );
         if let BlockData::WholeDictionary { anchors, ids, .. } = &self.data {
             filter_eq_whole_dictionary(anchors, ids, needle, active_rows, output_bitmap);
             return;
@@ -174,7 +178,7 @@ impl FrseBlock {
                     return true;
                 }
                 let verdicts = dict.build_eq_verdicts(needle);
-                if verdicts[..dict.symbol_count]
+                if verdicts[..usize::from(dict.symbol_count)]
                     .iter()
                     .all(|&verdict| verdict == Verdict::Reject)
                 {
@@ -254,8 +258,12 @@ impl FrseBlock {
     ) {
         self.filter_eq(needle, selection_mask, output_bitmap);
         if self.num_rows > 0 {
-            ActiveRows::new(selection_mask, self.validity.as_deref(), self.num_rows)
-                .invert_within(output_bitmap);
+            ActiveRows::new(
+                selection_mask,
+                self.validity.as_deref(),
+                self.num_rows as usize,
+            )
+            .invert_within(output_bitmap);
         }
     }
 
@@ -267,7 +275,7 @@ impl FrseBlock {
         selection_mask: Option<&[u64]>,
         output_bitmap: &mut Vec<u64>,
     ) {
-        if !init_bitmap(output_bitmap, self.num_rows)
+        if !init_bitmap(output_bitmap, self.num_rows as usize)
             || needles.is_empty()
             || self.valid_count() == 0
         {
@@ -277,7 +285,11 @@ impl FrseBlock {
             self.filter_eq(needles[0], selection_mask, output_bitmap);
             return;
         }
-        let active_rows = ActiveRows::new(selection_mask, self.validity.as_deref(), self.num_rows);
+        let active_rows = ActiveRows::new(
+            selection_mask,
+            self.validity.as_deref(),
+            self.num_rows as usize,
+        );
         let lookup = NeedleLookup::new(needles);
         if let BlockData::WholeDictionary { anchors, ids, .. } = &self.data {
             broadcast_whole_dictionary_hits(
@@ -408,7 +420,8 @@ impl FrseBlock {
                     );
                     lookup.contains(&stack_buf[..decoded_len])
                 } else {
-                    let needed_capacity = row_byte_len.saturating_add(DECODE_BUFFER_PADDING);
+                    let needed_capacity =
+                        row_byte_len.saturating_add(DECODE_BUFFER_PADDING as usize);
                     if heap_buf.len() < needed_capacity {
                         heap_buf.resize(needed_capacity, 0);
                     }

@@ -73,8 +73,8 @@ impl FrseBlock {
                 } = &self.data
                 {
                     (
-                        &payload[*min_start..*min_end],
-                        &payload[*max_start..*max_end],
+                        &payload[*min_start as usize..*min_end as usize],
+                        &payload[*max_start as usize..*max_end as usize],
                     )
                 } else {
                     (&[], &[])
@@ -94,7 +94,7 @@ impl FrseBlock {
         let validity = self.validity.as_deref();
         match &self.data {
             BlockData::WholeDictionary { ids, .. } => {
-                compute_zone_map_whole_dictionary(ids, self.num_rows, validity)
+                compute_zone_map_whole_dictionary(ids, self.num_rows as usize, validity)
             }
             BlockData::Framed {
                 prefix: None,
@@ -104,7 +104,7 @@ impl FrseBlock {
                 offsets.as_deref(),
                 row_out_offsets,
                 payload,
-                self.num_rows,
+                self.num_rows as usize,
                 validity,
             ),
             BlockData::Framed {
@@ -128,19 +128,23 @@ impl FrseBlock {
         let mut min_buf = Vec::new();
         let mut max_buf = Vec::new();
         let mut has_bounds = false;
+        let num_rows = self.num_rows as usize;
         let mut batch_start = 0usize;
-        while batch_start < self.num_rows {
-            let row_limit = (batch_start + STREAM_BATCH_ROWS).min(self.num_rows);
+        while batch_start < num_rows {
+            let row_limit = (batch_start + STREAM_BATCH_ROWS).min(num_rows);
             let base_offset = row_out_offsets[batch_start];
             let mut batch_end = batch_start + 1;
             while batch_end < row_limit
-                && row_out_offsets[batch_end + 1].saturating_sub(base_offset) <= STREAM_BATCH_BYTES
+                && (row_out_offsets[batch_end + 1].saturating_sub(base_offset) as usize)
+                    <= STREAM_BATCH_BYTES
             {
                 batch_end += 1;
             }
-            if let Err(err) =
-                self.decode_range(batch_start..batch_end, &mut decoded_buf, &mut batch_offsets)
-            {
+            if let Err(err) = self.decode_range(
+                batch_start as u32..batch_end as u32,
+                &mut decoded_buf,
+                &mut batch_offsets,
+            ) {
                 panic!(
                     "internal decode_range invariant violated in compute_zone_map_framed: {err}"
                 );
@@ -411,5 +415,10 @@ fn compute_zone_map_direct_raw(
             max_entry = Some((span, row_slice));
         }
     }
-    Some(ZoneMapCache::RawSpans(min_entry?.0, max_entry?.0))
+    let min = min_entry?.0;
+    let max = max_entry?.0;
+    Some(ZoneMapCache::RawSpans(
+        (min.0 as u32, min.1 as u32),
+        (max.0 as u32, max.1 as u32),
+    ))
 }

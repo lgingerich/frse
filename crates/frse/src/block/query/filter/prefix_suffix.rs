@@ -28,10 +28,14 @@ impl FrseBlock {
         selection_mask: Option<&[u64]>,
         output_bitmap: &mut Vec<u64>,
     ) {
-        if !init_bitmap(output_bitmap, self.num_rows) || self.valid_count() == 0 {
+        if !init_bitmap(output_bitmap, self.num_rows as usize) || self.valid_count() == 0 {
             return;
         }
-        let active_rows = ActiveRows::new(selection_mask, self.validity.as_deref(), self.num_rows);
+        let active_rows = ActiveRows::new(
+            selection_mask,
+            self.validity.as_deref(),
+            self.num_rows as usize,
+        );
         if prefix_needle.is_empty() {
             active_rows.fill(output_bitmap);
             return;
@@ -94,7 +98,7 @@ impl FrseBlock {
             PrefixIndex::Stride8 { prefix_lens } => {
                 for group_idx in 0..prefix_frame.anchors.count() {
                     let base_row = group_idx * 8;
-                    let end_row = (base_row + 8).min(self.num_rows);
+                    let end_row = (base_row + 8).min(self.num_rows as usize);
                     let anchor_lcp = lcp_len(prefix_frame.anchors.slice(group_idx), prefix_needle);
                     for (row_offset, &prefix_len_u8) in
                         prefix_lens[base_row..end_row].iter().enumerate()
@@ -313,10 +317,14 @@ impl FrseBlock {
         selection_mask: Option<&[u64]>,
         output_bitmap: &mut Vec<u64>,
     ) {
-        if !init_bitmap(output_bitmap, self.num_rows) || self.valid_count() == 0 {
+        if !init_bitmap(output_bitmap, self.num_rows as usize) || self.valid_count() == 0 {
             return;
         }
-        let active_rows = ActiveRows::new(selection_mask, self.validity.as_deref(), self.num_rows);
+        let active_rows = ActiveRows::new(
+            selection_mask,
+            self.validity.as_deref(),
+            self.num_rows as usize,
+        );
         if suffix_needle.is_empty() {
             active_rows.fill(output_bitmap);
             return;

@@ -31,11 +31,11 @@ impl FrseBlock {
     /// # Errors
     /// Returns [`RowError::OutOfBounds`] if `row_id >= self.row_count()`.
     #[inline(always)]
-    pub fn byte_len(&self, row_id: usize) -> Result<usize, RowError> {
+    pub fn byte_len(&self, row_id: u32) -> Result<u32, RowError> {
         if row_id >= self.num_rows {
             return Err(RowError::out_of_bounds(row_id));
         }
-        Ok(self.row_byte_len(row_id))
+        Ok(self.row_byte_len(row_id as usize) as u32)
     }
 
     /// Byte length of `row_id`, which the caller guarantees is `< self.row_count()`.
@@ -57,8 +57,8 @@ impl FrseBlock {
     /// # Errors
     /// Returns [`RowError::OutOfBounds`] if `row_id >= self.row_count()`.
     #[inline]
-    pub fn eq(&self, row_id: usize, needle: &[u8]) -> Result<bool, RowError> {
-        Ok(self.is_valid(row_id)? && self.eq_valid(row_id, needle))
+    pub fn eq(&self, row_id: u32, needle: &[u8]) -> Result<bool, RowError> {
+        Ok(self.is_valid(row_id)? && self.eq_valid(row_id as usize, needle))
     }
 
     /// Exact inequality check `row != needle` with SQL `NULL` semantics (`false` if `row_id` is
@@ -67,8 +67,8 @@ impl FrseBlock {
     /// # Errors
     /// Returns [`RowError::OutOfBounds`] if `row_id >= self.row_count()`.
     #[inline]
-    pub fn ne(&self, row_id: usize, needle: &[u8]) -> Result<bool, RowError> {
-        Ok(self.is_valid(row_id)? && !self.eq_valid(row_id, needle))
+    pub fn ne(&self, row_id: u32, needle: &[u8]) -> Result<bool, RowError> {
+        Ok(self.is_valid(row_id)? && !self.eq_valid(row_id as usize, needle))
     }
 
     /// Inner equality check assuming `row_id` is known non-null.
@@ -154,11 +154,12 @@ impl FrseBlock {
     /// # Errors
     /// Returns [`RowError::OutOfBounds`] if `left_row_id` or `right_row_id` is `>= self.row_count()`.
     #[inline]
-    pub fn row_eq(&self, left_row_id: usize, right_row_id: usize) -> Result<bool, RowError> {
+    pub fn row_eq(&self, left_row_id: u32, right_row_id: u32) -> Result<bool, RowError> {
         // `&`, not `&&`: both ids are bounds-checked even when the first row is `NULL`.
         let both_valid = self.is_valid(left_row_id)? & self.is_valid(right_row_id)?;
         Ok(both_valid
-            && (left_row_id == right_row_id || self.row_eq_valid(left_row_id, right_row_id)))
+            && (left_row_id == right_row_id
+                || self.row_eq_valid(left_row_id as usize, right_row_id as usize)))
     }
 
     /// Inner row-to-row equality assuming `left_row_id` and `right_row_id` are distinct, in bounds, and non-null.
@@ -232,10 +233,11 @@ impl FrseBlock {
     /// # Errors
     /// Returns [`RowError::OutOfBounds`] if `row_id >= self.row_count()`.
     #[inline]
-    pub fn hash_row(&self, row_id: usize) -> Result<Option<u64>, RowError> {
+    pub fn hash_row(&self, row_id: u32) -> Result<Option<u64>, RowError> {
         if !self.is_valid(row_id)? {
             return Ok(None);
         }
+        let row_id = row_id as usize;
         if let BlockData::WholeDictionary { anchors, ids, .. } = &self.data {
             return Ok(Some(anchors.hashes()[ids.get(row_id) as usize]));
         }
@@ -253,7 +255,7 @@ impl FrseBlock {
             broadcast_whole_dictionary_hashes(
                 hashes,
                 ids,
-                self.num_rows,
+                self.num_rows as usize,
                 self.validity.as_deref(),
                 output,
             );
@@ -276,10 +278,11 @@ impl FrseBlock {
         F: FnMut(&[u8]) -> u64,
     {
         output.clear();
-        if self.num_rows == 0 {
+        let num_rows = self.num_rows as usize;
+        if num_rows == 0 {
             return;
         }
-        output.reserve(self.num_rows);
+        output.reserve(num_rows);
         let validity = self.validity.as_deref();
 
         match &self.data {
@@ -288,13 +291,7 @@ impl FrseBlock {
                 for anchor_idx in 0..anchors.count() {
                     anchor_hashes.push(hasher(anchors.slice(anchor_idx)));
                 }
-                broadcast_whole_dictionary_hashes(
-                    &anchor_hashes,
-                    ids,
-                    self.num_rows,
-                    validity,
-                    output,
-                );
+                broadcast_whole_dictionary_hashes(&anchor_hashes, ids, num_rows, validity, output);
             }
             BlockData::Framed {
                 prefix: None,
@@ -302,7 +299,7 @@ impl FrseBlock {
                 residuals: ResidualData::Raw { offsets, payload },
             } => {
                 let offsets_ref = offsets.as_deref();
-                for row_idx in 0..self.num_rows {
+                for row_idx in 0..num_rows {
                     if !is_valid_bit(validity, row_idx) {
                         output.push(0);
                     } else {
@@ -323,7 +320,7 @@ impl FrseBlock {
                     0
                 };
                 if let Some(validity_bytes) = validity {
-                    for row_idx in 0..self.num_rows {
+                    for row_idx in 0..num_rows {
                         output.push(if is_valid_bit(Some(validity_bytes), row_idx) {
                             empty_hash
                         } else {
@@ -331,7 +328,7 @@ impl FrseBlock {
                         });
                     }
                 } else {
-                    output.resize(self.num_rows, empty_hash);
+                    output.resize(num_rows, empty_hash);
                 }
             }
             BlockData::Framed {
@@ -340,18 +337,18 @@ impl FrseBlock {
                 let mut decoded_buf = Vec::new();
                 let mut batch_offsets = Vec::new();
                 let mut batch_start = 0usize;
-                while batch_start < self.num_rows {
-                    let row_limit = (batch_start + STREAM_BATCH_ROWS).min(self.num_rows);
+                while batch_start < num_rows {
+                    let row_limit = (batch_start + STREAM_BATCH_ROWS).min(num_rows);
                     let base_offset = row_out_offsets[batch_start];
                     let mut batch_end = batch_start + 1;
                     while batch_end < row_limit
-                        && row_out_offsets[batch_end + 1].saturating_sub(base_offset)
+                        && (row_out_offsets[batch_end + 1].saturating_sub(base_offset) as usize)
                             <= STREAM_BATCH_BYTES
                     {
                         batch_end += 1;
                     }
                     if let Err(err) = self.decode_range(
-                        batch_start..batch_end,
+                        batch_start as u32..batch_end as u32,
                         &mut decoded_buf,
                         &mut batch_offsets,
                     ) {
@@ -379,8 +376,8 @@ impl FrseBlock {
     /// # Errors
     /// Returns [`RowError::OutOfBounds`] if `row_id >= self.row_count()`.
     #[inline]
-    pub fn starts_with(&self, row_id: usize, prefix_needle: &[u8]) -> Result<bool, RowError> {
-        Ok(self.is_valid(row_id)? && self.starts_with_valid(row_id, prefix_needle))
+    pub fn starts_with(&self, row_id: u32, prefix_needle: &[u8]) -> Result<bool, RowError> {
+        Ok(self.is_valid(row_id)? && self.starts_with_valid(row_id as usize, prefix_needle))
     }
 
     #[inline]
@@ -460,8 +457,8 @@ impl FrseBlock {
     /// # Errors
     /// Returns [`RowError::OutOfBounds`] if `row_id >= self.row_count()`.
     #[inline]
-    pub fn ends_with(&self, row_id: usize, suffix_needle: &[u8]) -> Result<bool, RowError> {
-        Ok(self.is_valid(row_id)? && self.ends_with_valid(row_id, suffix_needle))
+    pub fn ends_with(&self, row_id: u32, suffix_needle: &[u8]) -> Result<bool, RowError> {
+        Ok(self.is_valid(row_id)? && self.ends_with_valid(row_id as usize, suffix_needle))
     }
 
     #[inline]
@@ -591,10 +588,10 @@ impl FrseBlock {
     /// # Errors
     /// Returns [`RowError::OutOfBounds`] if `row_id >= self.row_count()`.
     #[inline]
-    pub fn compare_bound(&self, row_id: usize, bound: &[u8]) -> Result<Option<Ordering>, RowError> {
+    pub fn compare_bound(&self, row_id: u32, bound: &[u8]) -> Result<Option<Ordering>, RowError> {
         Ok(self
             .is_valid(row_id)?
-            .then(|| self.compare_bound_valid(row_id, bound)))
+            .then(|| self.compare_bound_valid(row_id as usize, bound)))
     }
 
     #[inline]
@@ -675,7 +672,7 @@ impl FrseBlock {
     /// # Errors
     /// Returns [`RowError::OutOfBounds`] if `row_id >= self.row_count()`.
     #[inline]
-    pub fn lt(&self, row_id: usize, bound: &[u8]) -> Result<bool, RowError> {
+    pub fn lt(&self, row_id: u32, bound: &[u8]) -> Result<bool, RowError> {
         Ok(self.compare_bound(row_id, bound)? == Some(Ordering::Less))
     }
 
@@ -684,7 +681,7 @@ impl FrseBlock {
     /// # Errors
     /// Returns [`RowError::OutOfBounds`] if `row_id >= self.row_count()`.
     #[inline]
-    pub fn le(&self, row_id: usize, bound: &[u8]) -> Result<bool, RowError> {
+    pub fn le(&self, row_id: u32, bound: &[u8]) -> Result<bool, RowError> {
         Ok(matches!(
             self.compare_bound(row_id, bound)?,
             Some(Ordering::Less | Ordering::Equal)
@@ -696,7 +693,7 @@ impl FrseBlock {
     /// # Errors
     /// Returns [`RowError::OutOfBounds`] if `row_id >= self.row_count()`.
     #[inline]
-    pub fn gt(&self, row_id: usize, bound: &[u8]) -> Result<bool, RowError> {
+    pub fn gt(&self, row_id: u32, bound: &[u8]) -> Result<bool, RowError> {
         Ok(self.compare_bound(row_id, bound)? == Some(Ordering::Greater))
     }
 
@@ -705,7 +702,7 @@ impl FrseBlock {
     /// # Errors
     /// Returns [`RowError::OutOfBounds`] if `row_id >= self.row_count()`.
     #[inline]
-    pub fn ge(&self, row_id: usize, bound: &[u8]) -> Result<bool, RowError> {
+    pub fn ge(&self, row_id: u32, bound: &[u8]) -> Result<bool, RowError> {
         Ok(matches!(
             self.compare_bound(row_id, bound)?,
             Some(Ordering::Greater | Ordering::Equal)
@@ -719,8 +716,8 @@ impl FrseBlock {
     #[inline]
     pub fn compare_rows(
         &self,
-        left_row_id: usize,
-        right_row_id: usize,
+        left_row_id: u32,
+        right_row_id: u32,
     ) -> Result<Option<Ordering>, RowError> {
         // `&`, not `&&`: both ids are bounds-checked even when the first row is `NULL`.
         if !(self.is_valid(left_row_id)? & self.is_valid(right_row_id)?) {
@@ -729,6 +726,7 @@ impl FrseBlock {
         if left_row_id == right_row_id {
             return Ok(Some(Ordering::Equal));
         }
+        let (left_row_id, right_row_id) = (left_row_id as usize, right_row_id as usize);
         if let BlockData::WholeDictionary { ids, .. } = &self.data {
             return Ok(Some(ids.get(left_row_id).cmp(&ids.get(right_row_id))));
         }
@@ -742,13 +740,14 @@ impl FrseBlock {
     /// # Errors
     /// Returns [`RowError::OutOfBounds`] if `row_id >= self.row_count()`.
     #[inline]
-    pub fn contains(&self, row_id: usize, needle: &[u8]) -> Result<bool, RowError> {
+    pub fn contains(&self, row_id: u32, needle: &[u8]) -> Result<bool, RowError> {
         if !self.is_valid(row_id)? {
             return Ok(false);
         }
         if needle.is_empty() {
             return Ok(true);
         }
+        let row_id = row_id as usize;
         if self.row_byte_len(row_id) < needle.len() {
             return Ok(false);
         }

@@ -21,11 +21,11 @@ use super::FrseBlock;
 use crate::config::DECODE_BUFFER_PADDING;
 
 /// Stack buffer size for zero-allocation scalar row fallback (`256B` row + `64B` SIMD tail pad).
-pub(super) const STACK_ROW_CAP: usize = 256 + DECODE_BUFFER_PADDING;
-pub(super) const STACK_ROW_MAX: usize = STACK_ROW_CAP - DECODE_BUFFER_PADDING;
+pub(super) const STACK_ROW_CAP: usize = 256 + DECODE_BUFFER_PADDING as usize;
+pub(super) const STACK_ROW_MAX: usize = STACK_ROW_CAP - DECODE_BUFFER_PADDING as usize;
 
 const _: () = assert!(STACK_ROW_MAX > 0);
-const _: () = assert!(STACK_ROW_CAP == STACK_ROW_MAX + DECODE_BUFFER_PADDING);
+const _: () = assert!(STACK_ROW_CAP == STACK_ROW_MAX + DECODE_BUFFER_PADDING as usize);
 
 impl FrseBlock {
     /// Decode a known-valid `row_id` into a stack buffer for rows `<= 256B` (zero heap
@@ -44,7 +44,8 @@ impl FrseBlock {
             let decoded_len = self.decode_valid_row_into_slice(row_id, &mut stack_buf);
             callback(&stack_buf[..decoded_len])
         } else {
-            let mut heap_buf = Vec::with_capacity(row_len.saturating_add(DECODE_BUFFER_PADDING));
+            let mut heap_buf =
+                Vec::with_capacity(row_len.saturating_add(DECODE_BUFFER_PADDING as usize));
             self.decode_valid_row(row_id, &mut heap_buf);
             callback(&heap_buf)
         }
@@ -67,7 +68,7 @@ impl FrseBlock {
             let decoded_len = self.decode_valid_row_into_slice(row_id, &mut stack_buf);
             callback(&stack_buf[..decoded_len])
         } else {
-            let needed_capacity = row_len.saturating_add(DECODE_BUFFER_PADDING);
+            let needed_capacity = row_len.saturating_add(DECODE_BUFFER_PADDING as usize);
             if scratch_buf.len() < needed_capacity {
                 scratch_buf.resize(needed_capacity, 0);
             }

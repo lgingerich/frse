@@ -52,28 +52,29 @@ impl FrseBlock {
 
     /// Vectorized `IS NULL` filter respecting optional selection-mask pushdown `selection_mask`.
     pub fn filter_is_null(&self, selection_mask: Option<&[u64]>, output_bitmap: &mut Vec<u64>) {
-        if !init_bitmap(output_bitmap, self.num_rows) || self.null_count == 0 {
+        let num_rows = self.num_rows as usize;
+        if !init_bitmap(output_bitmap, num_rows) || self.null_count == 0 {
             return;
         }
         let validity = self.validity.as_deref();
-        let word_count = self.num_rows.div_ceil(BITMAP_WORD_BITS);
+        let word_count = num_rows.div_ceil(BITMAP_WORD_BITS);
         for (word_idx, out_word) in output_bitmap.iter_mut().enumerate().take(word_count) {
-            let count = (self.num_rows - word_idx * BITMAP_WORD_BITS).min(BITMAP_WORD_BITS);
+            let count = (num_rows - word_idx * BITMAP_WORD_BITS).min(BITMAP_WORD_BITS);
             let mask = selection_mask.map_or(u64::MAX, |mask_words| {
                 mask_words.get(word_idx).copied().unwrap_or(0)
             });
-            let valid_word = validity_word(validity, word_idx, self.num_rows);
+            let valid_word = validity_word(validity, word_idx, num_rows);
             *out_word = mask & !valid_word & word_tail_mask(count);
         }
     }
 
     /// Vectorized `IS NOT NULL` filter respecting optional selection-mask pushdown `selection_mask`.
     pub fn filter_is_not_null(&self, selection_mask: Option<&[u64]>, output_bitmap: &mut Vec<u64>) {
-        if !init_bitmap(output_bitmap, self.num_rows) {
+        let num_rows = self.num_rows as usize;
+        if !init_bitmap(output_bitmap, num_rows) {
             return;
         }
-        ActiveRows::new(selection_mask, self.validity.as_deref(), self.num_rows)
-            .fill(output_bitmap);
+        ActiveRows::new(selection_mask, self.validity.as_deref(), num_rows).fill(output_bitmap);
     }
 
     // ============================================================================================
@@ -116,10 +117,11 @@ impl FrseBlock {
     ) where
         F: FnMut(&[u8]) -> bool,
     {
-        if !init_bitmap(output_bitmap, self.num_rows) || self.valid_count() == 0 {
+        let num_rows = self.num_rows as usize;
+        if !init_bitmap(output_bitmap, num_rows) || self.valid_count() == 0 {
             return;
         }
-        let active_rows = ActiveRows::new(selection_mask, self.validity.as_deref(), self.num_rows);
+        let active_rows = ActiveRows::new(selection_mask, self.validity.as_deref(), num_rows);
         match &self.data {
             BlockData::WholeDictionary { anchors, ids, .. } => {
                 broadcast_whole_dictionary_hits(

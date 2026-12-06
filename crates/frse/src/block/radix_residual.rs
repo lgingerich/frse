@@ -158,8 +158,8 @@ impl RadixResidual {
             }) => RadixSimdRegisters::Skeleton {
                 nibble: NibbleSimdRegisters::load(simd, alphabet),
                 skeleton: SkeletonSimdRegisters::load(simd, skeleton),
-                packed_len: usize::from(skeleton.var_len).div_ceil(2),
-                total_len: usize::from(skeleton.total_len),
+                packed_len: skeleton.var_len.div_ceil(2),
+                total_len: skeleton.total_len,
             },
         }
     }
@@ -249,6 +249,8 @@ impl RadixResidual {
                     total_len,
                 },
             ) => {
+                let packed_len = usize::from(packed_len);
+                let total_len = usize::from(total_len);
                 let (packed_start, packed_end) =
                     skeleton_row_span(offsets.as_deref(), packed_len, row_idx);
                 if packed_start < packed_end {

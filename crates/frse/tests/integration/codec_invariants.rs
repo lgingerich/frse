@@ -21,7 +21,7 @@ fn short_high_entropy_rows_prefer_raw_over_inflated_sym() {
     let storage: Vec<Vec<u8>> = (0..256usize)
         .map(|row_idx| {
             let mut row = Vec::with_capacity(5);
-            row.push(row_idx as u8);
+            row.push(u8::try_from(row_idx).unwrap());
             for _ in 0..4 {
                 row.push((next_u64() >> 56) as u8);
             }
@@ -35,7 +35,7 @@ fn short_high_entropy_rows_prefer_raw_over_inflated_sym() {
     assert_eq!(block.residual_mode(), ResidualMode::Raw);
     // 11B header + (1 + 256)B row_lens + 4B payload len + raw_bytes.
     assert!(
-        block.compressed_bytes() <= raw_bytes + 300,
+        block.compressed_bytes() <= raw_bytes as u64 + 300,
         "short incompressible rows bloated to {}B (raw={raw_bytes}B)",
         block.compressed_bytes()
     );
@@ -298,7 +298,9 @@ fn periodic_needles_after_partial_mismatch_match_in_contains_queries() {
         for row_idx in 0..rows.len() {
             let expected = expected_hits.contains(&row_idx);
             assert_eq!(
-                block.contains(row_idx, needle).unwrap(),
+                block
+                    .contains(u32::try_from(row_idx).unwrap(), needle)
+                    .unwrap(),
                 expected,
                 "contains({row_idx}, {needle:?})"
             );
@@ -649,18 +651,16 @@ fn filter_eq_prefix_dict_and_direct_sym_early_verdicts() {
     sym_storage.push(format!("{} {}", sym_vocab[0], sym_vocab[1]).into_bytes()); // shares 1st token, longer!
     sym_storage.push(format!("{} {}", sym_vocab[0], sym_vocab[2]).into_bytes()); // same-length sibling / Undecided
     for _ in 4..3500usize {
-        let word0 = &sym_vocab[(next_u64() as usize) % sym_vocab.len()];
-        let word1 = &sym_vocab[(next_u64() as usize) % sym_vocab.len()];
-        let word2 = &sym_vocab[(next_u64() as usize) % sym_vocab.len()];
-        let word3 = &sym_vocab[(next_u64() as usize) % sym_vocab.len()];
-        let word4 = &sym_vocab[(next_u64() as usize) % sym_vocab.len()];
+        let word0 = &sym_vocab[usize::try_from(next_u64() % sym_vocab.len() as u64).unwrap()];
+        let word1 = &sym_vocab[usize::try_from(next_u64() % sym_vocab.len() as u64).unwrap()];
+        let word2 = &sym_vocab[usize::try_from(next_u64() % sym_vocab.len() as u64).unwrap()];
+        let word3 = &sym_vocab[usize::try_from(next_u64() % sym_vocab.len() as u64).unwrap()];
+        let word4 = &sym_vocab[usize::try_from(next_u64() % sym_vocab.len() as u64).unwrap()];
         sym_storage.push(format!("{word0} {word1} {word2} {word3} {word4}").into_bytes());
     }
     let sym_refs: Vec<&[u8]> = sym_storage.iter().map(Vec::as_slice).collect();
 
-    for (max_symbols, expected_width) in
-        [(256usize, SymbolWidth::U8), (2048usize, SymbolWidth::U12)]
-    {
+    for (max_symbols, expected_width) in [(256u16, SymbolWidth::U8), (2048u16, SymbolWidth::U12)] {
         let config = crate::test_config(max_symbols, 4);
         let block = FrseCodec::with_config(config).encode(&sym_refs).unwrap();
         assert_eq!(block.anchor_mode(), AnchorMode::Direct);
@@ -771,7 +771,7 @@ fn prefix_cursor_tiers_32_64_and_long_roundtrip() {
         // 1. Stride8Prefix (sorted rows sharing a prefix of `prefix_len` bytes).
         let mut stride8_storage: Vec<Vec<u8>> = (0..128usize)
             .map(|row_idx| {
-                let mut row = vec![b'a' + ((row_idx / 16) as u8); prefix_len];
+                let mut row = vec![b'a' + u8::try_from(row_idx / 16).unwrap(); prefix_len];
                 row.extend_from_slice(
                     format!("/item/{row_idx:04}/suffix_{}", row_idx * 31).as_bytes(),
                 );

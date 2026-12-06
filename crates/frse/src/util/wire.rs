@@ -66,7 +66,7 @@ impl WireSink for Vec<u8> {
 
 /// Zero-allocation [`WireSink`] that counts exact serialized wire bytes.
 #[derive(Default)]
-pub(crate) struct CountingSink(pub(crate) usize);
+pub(crate) struct CountingSink(pub(crate) u64);
 
 impl WireSink for CountingSink {
     #[inline]
@@ -76,7 +76,7 @@ impl WireSink for CountingSink {
 
     #[inline]
     fn extend_bytes(&mut self, slice: &[u8]) {
-        self.0 += slice.len();
+        self.0 += slice.len() as u64;
     }
 
     #[inline]
@@ -86,7 +86,7 @@ impl WireSink for CountingSink {
 
     #[inline]
     fn skip_bytes(&mut self, len: usize) {
-        self.0 += len;
+        self.0 += len as u64;
     }
 }
 
@@ -127,8 +127,8 @@ impl<'a> WireReader<'a> {
         };
         if end > self.bytes.len() {
             return Err(CodecError::Truncated {
-                expected: end,
-                actual: self.bytes.len(),
+                expected: end as u64,
+                actual: self.bytes.len() as u64,
             });
         }
         Ok(())
@@ -181,7 +181,9 @@ impl<'a> WireReader<'a> {
     pub(crate) fn finish(self) -> Result<(), CodecError> {
         let remaining = self.remaining();
         if remaining != 0 {
-            return Err(CodecError::TrailingBytes { remaining });
+            return Err(CodecError::TrailingBytes {
+                remaining: remaining as u64,
+            });
         }
         Ok(())
     }
@@ -320,7 +322,7 @@ pub(crate) const fn estimate_packed_u32_range(count: usize, min_val: u32, max_va
 pub(crate) fn packed_u32_slice_wire_bytes(values: &[u32]) -> usize {
     let mut sink = CountingSink::default();
     write_packed_u32_slice(values, &mut sink);
-    sink.0
+    sink.0 as usize
 }
 
 /// Exact `PackedU32` wire byte count written by [`write_packed_u32_lens`] for `offsets`.
@@ -328,7 +330,7 @@ pub(crate) fn packed_u32_slice_wire_bytes(values: &[u32]) -> usize {
 pub(crate) fn packed_u32_lens_wire_bytes(offsets: &[u32]) -> usize {
     let mut sink = CountingSink::default();
     write_packed_u32_lens(offsets, &mut sink);
-    sink.0
+    sink.0 as usize
 }
 
 /// Estimate full-block `PackedU32` wire bytes for `full_count` lengths extrapolated from a sample
@@ -1312,7 +1314,7 @@ mod tests {
             write_packed_u32_slice(&values, &mut buf);
             let mut counter = CountingSink::default();
             write_packed_u32_slice(&values, &mut counter);
-            assert_eq!(buf.len(), counter.0);
+            assert_eq!(buf.len() as u64, counter.0);
             assert_eq!(buf.len(), packed_u32_slice_wire_bytes(&values));
 
             let mut reader = WireReader::new(&buf);
@@ -1386,7 +1388,7 @@ mod tests {
         write_packed_u16_slice(&values, &mut buf);
         let mut counter = CountingSink::default();
         write_packed_u16_slice(&values, &mut counter);
-        assert_eq!(buf.len(), counter.0);
+        assert_eq!(buf.len() as u64, counter.0);
         let mut reader = WireReader::new(&buf);
         let decoded = read_packed_u16_slice(&mut reader, values.len()).expect("u16 roundtrip");
         assert_eq!(decoded, values);
@@ -1523,7 +1525,7 @@ mod tests {
         write_packed_u32_slice(&values, &mut buf);
         let mut counter = CountingSink::default();
         write_packed_u32_slice(&values, &mut counter);
-        assert_eq!(buf.len(), counter.0);
+        assert_eq!(buf.len() as u64, counter.0);
         // Group 0 header (after 4B payload_len) must carry SPARSE_GROUP_BW_TAG (63).
         assert_eq!(buf[4] & 0x3F, SPARSE_GROUP_BW_TAG);
 

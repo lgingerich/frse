@@ -399,7 +399,7 @@ mod tests {
     use super::*;
 
     fn build_anchor_table(count: usize) -> AnchorTable {
-        let mut data = Vec::with_capacity(count * 8 + DECODE_BUFFER_PADDING);
+        let mut data = Vec::with_capacity(count * 8 + DECODE_BUFFER_PADDING as usize);
         let mut offsets = Vec::with_capacity(count + 1);
         offsets.push(0);
         let mut max_len = 0usize;
@@ -409,14 +409,14 @@ mod tests {
             data.extend_from_slice(entry.as_bytes());
             offsets.push(data.len() as u32);
         }
-        data.resize(data.len() + DECODE_BUFFER_PADDING, 0);
+        data.resize(data.len() + DECODE_BUFFER_PADDING as usize, 0);
         AnchorTable {
             data,
             offsets,
             hashes: OnceLock::new(),
             wire_compressed: None,
             front_coded_lcp_wire: None,
-            max_len,
+            max_len: max_len as u32,
         }
     }
 

@@ -21,7 +21,7 @@ pub(crate) fn verify_block_roundtrip_and_queries(
     let wire = block.to_bytes();
     assert_eq!(
         block.compressed_bytes(),
-        wire.len(),
+        wire.len() as u64,
         "compressed_bytes must equal to_bytes().len()"
     );
     let Ok(decoded_block) =
@@ -29,7 +29,7 @@ pub(crate) fn verify_block_roundtrip_and_queries(
     else {
         panic!("wire deserialization must succeed");
     };
-    assert_eq!(decoded_block.row_count(), rows.len());
+    assert_eq!(decoded_block.row_count() as usize, rows.len());
     assert_eq!(decoded_block.is_empty(), rows.is_empty());
     assert_eq!(decoded_block.total_raw_bytes(), block.total_raw_bytes());
     assert_eq!(decoded_block.anchor_mode(), block.anchor_mode());
@@ -64,18 +64,19 @@ pub(crate) fn verify_block_roundtrip_and_queries(
 
 fn verify_reads_and_queries(block: &FrseBlock, rows: &[&[u8]]) {
     // 3. O(1) decode_row & byte_len on sampled/all rows.
+    let row_count = u32::try_from(rows.len()).unwrap();
     let step = (rows.len() / 200).max(1);
     let mut row_buf = Vec::new();
-    for row_idx in (0..rows.len()).step_by(step) {
+    for row_idx in (0..row_count).step_by(step) {
         assert_eq!(
-            block.byte_len(row_idx).unwrap(),
-            rows[row_idx].len(),
+            block.byte_len(row_idx).unwrap() as usize,
+            rows[row_idx as usize].len(),
             "byte_len mismatch at row {row_idx}"
         );
         block.decode_row(row_idx, &mut row_buf).unwrap();
         assert_eq!(
             row_buf.as_slice(),
-            rows[row_idx],
+            rows[row_idx as usize],
             "decode_row mismatch at row {row_idx}"
         );
     }
@@ -167,23 +168,24 @@ fn verify_reads_and_queries(block: &FrseBlock, rows: &[&[u8]]) {
     // 5. Pairwise row_eq, hash_row, compare_rows, gt, contains.
     for row_a in (0..rows.len()).step_by((rows.len() / 40).max(1)) {
         let row_b = (row_a * 7 + 3) % rows.len();
+        let (id_a, id_b) = (u32::try_from(row_a).unwrap(), u32::try_from(row_b).unwrap());
         assert_eq!(
-            block.row_eq(row_a, row_b).unwrap(),
+            block.row_eq(id_a, id_b).unwrap(),
             rows[row_a] == rows[row_b],
             "row_eq({row_a}, {row_b})"
         );
         assert_eq!(
-            block.compare_rows(row_a, row_b).unwrap(),
+            block.compare_rows(id_a, id_b).unwrap(),
             Some(rows[row_a].cmp(rows[row_b])),
             "compare_rows({row_a}, {row_b})"
         );
         assert_eq!(
-            block.gt(row_a, rows[row_b]).unwrap(),
+            block.gt(id_a, rows[row_b]).unwrap(),
             rows[row_a] > rows[row_b],
             "gt({row_a}, rows[{row_b}])"
         );
         assert_eq!(
-            block.contains(row_a, rows[row_b]).unwrap(),
+            block.contains(id_a, rows[row_b]).unwrap(),
             rows[row_b].is_empty()
                 || rows[row_a]
                     .windows(rows[row_b].len())
@@ -192,8 +194,8 @@ fn verify_reads_and_queries(block: &FrseBlock, rows: &[&[u8]]) {
         );
         if rows[row_a] == rows[row_b] {
             assert_eq!(
-                block.hash_row(row_a).unwrap(),
-                block.hash_row(row_b).unwrap(),
+                block.hash_row(id_a).unwrap(),
+                block.hash_row(id_b).unwrap(),
                 "hash_row consistency"
             );
         }
@@ -281,7 +283,7 @@ fn seed_dictionary_train_wire_and_roundtrip() {
         for config in test_configs() {
             let seed = SeedDictionary::train(sample, &config);
             let seed_wire = seed.to_bytes();
-            assert_eq!(seed.compressed_bytes(), seed_wire.len());
+            assert_eq!(seed.compressed_bytes() as usize, seed_wire.len());
             let Ok(seed_roundtrip) = SeedDictionary::from_bytes(&seed_wire) else {
                 panic!("seed dictionary wire roundtrip must succeed");
             };
@@ -444,33 +446,32 @@ fn dirty_radix_pfor_exceptions_roundtrip_and_queries() {
             // Pairwise row_eq / compare_rows / hash_row across all exception pairs and exception-vs-normal.
             let mut row_buf = Vec::new();
             for &row_a in exception_indices {
-                block.decode_row(row_a, &mut row_buf).unwrap();
+                let id_a = u32::try_from(row_a).unwrap();
+                block.decode_row(id_a, &mut row_buf).unwrap();
                 assert_eq!(row_buf.as_slice(), rows[row_a]);
                 for &row_b in exception_indices {
+                    let id_b = u32::try_from(row_b).unwrap();
                     assert_eq!(
-                        block.row_eq(row_a, row_b).unwrap(),
+                        block.row_eq(id_a, id_b).unwrap(),
                         rows[row_a] == rows[row_b],
                         "ex row_eq({row_a},{row_b})"
                     );
                     assert_eq!(
-                        block.compare_rows(row_a, row_b).unwrap(),
+                        block.compare_rows(id_a, id_b).unwrap(),
                         Some(rows[row_a].cmp(rows[row_b]))
                     );
                     if rows[row_a] == rows[row_b] {
-                        assert_eq!(
-                            block.hash_row(row_a).unwrap(),
-                            block.hash_row(row_b).unwrap()
-                        );
+                        assert_eq!(block.hash_row(id_a).unwrap(), block.hash_row(id_b).unwrap());
                     }
                 }
                 let normal_row = if row_a == 0 { 1 } else { 0 };
                 assert_eq!(
-                    block.row_eq(row_a, normal_row).unwrap(),
-                    rows[row_a] == rows[normal_row]
+                    block.row_eq(id_a, normal_row).unwrap(),
+                    rows[row_a] == rows[normal_row as usize]
                 );
                 assert_eq!(
-                    block.compare_rows(row_a, normal_row).unwrap(),
-                    Some(rows[row_a].cmp(rows[normal_row]))
+                    block.compare_rows(id_a, normal_row).unwrap(),
+                    Some(rows[row_a].cmp(rows[normal_row as usize]))
                 );
             }
         };
@@ -518,7 +519,7 @@ fn dirty_radix_pfor_exceptions_roundtrip_and_queries() {
         ResidualMode::SkeletonNibble16
     );
     assert_eq!(
-        skeleton_block.radix_exception_count(),
+        skeleton_block.radix_exception_count() as usize,
         uuid_exceptions.len()
     );
     assert_exception_queries(&skeleton_block, &uuid_refs, &uuid_exceptions);
@@ -550,7 +551,10 @@ fn dirty_radix_pfor_exceptions_roundtrip_and_queries() {
     let nibble_block = FrseCodec::default().encode(&hex_refs).unwrap();
     assert_eq!(nibble_block.anchor_mode(), AnchorMode::Direct);
     assert_eq!(nibble_block.residual_mode(), ResidualMode::Nibble16);
-    assert_eq!(nibble_block.radix_exception_count(), hex_exceptions.len());
+    assert_eq!(
+        nibble_block.radix_exception_count() as usize,
+        hex_exceptions.len()
+    );
     assert_exception_queries(&nibble_block, &hex_refs, &hex_exceptions);
 
     // 3. Dirty Base64url tokens (Radix64 + PFOR exceptions with out-of-alphabet punctuation/UTF-8).
@@ -579,7 +583,7 @@ fn dirty_radix_pfor_exceptions_roundtrip_and_queries() {
     assert_eq!(radix64_block.anchor_mode(), AnchorMode::Direct);
     assert_eq!(radix64_block.residual_mode(), ResidualMode::Radix64);
     assert_eq!(
-        radix64_block.radix_exception_count(),
+        radix64_block.radix_exception_count() as usize,
         radix64_exceptions.len()
     );
     assert_exception_queries(&radix64_block, &radix64_refs, &radix64_exceptions);
@@ -713,8 +717,9 @@ fn decode_strategies_agree_across_row_count_thresholds() {
             let mut offsets = Vec::new();
             block.decode_all(&mut decoded_data, &mut offsets);
             let mut row_buf = Vec::new();
-            for (row_idx, &want) in slice.iter().enumerate() {
-                let got = &decoded_data[offsets[row_idx] as usize..offsets[row_idx + 1] as usize];
+            for (row_idx, &want) in (0u32..).zip(slice) {
+                let row = row_idx as usize;
+                let got = &decoded_data[offsets[row] as usize..offsets[row + 1] as usize];
                 assert_eq!(got, want, "{regime:?} row_count={row_count} row {row_idx}");
                 block.decode_row(row_idx, &mut row_buf).unwrap();
                 assert_eq!(
@@ -769,10 +774,10 @@ fn continuous_u12_odd_and_even_token_parity_roundtrip_and_queries() {
     let mut dup_b = Vec::new();
     for row_idx in 0..1600 {
         if row_idx % 64 == 0 || row_idx % 64 == 1 || row_idx % 64 == 63 {
-            dup_a.push(direct_storage.len());
+            dup_a.push(u32::try_from(direct_storage.len()).unwrap());
             direct_storage.push(probe_a.clone());
         } else if row_idx % 29 == 3 || row_idx % 29 == 4 {
-            dup_b.push(direct_storage.len());
+            dup_b.push(u32::try_from(direct_storage.len()).unwrap());
             direct_storage.push(probe_b.clone());
         } else if row_idx % 47 == 0 {
             direct_storage.push(Vec::new());
@@ -1018,9 +1023,9 @@ fn codec_config_max_symbols_bounds_sym_width() {
     // `max_symbols: 256` clamps to `U8`.
     let vocab: Vec<String> = (0..450usize)
         .map(|i| {
-            let a = (b'a' + (i % 26) as u8) as char;
-            let b = (b'a' + ((i / 26) % 26) as u8) as char;
-            let c = (b'A' + ((i * 7) % 26) as u8) as char;
+            let a = char::from(b'a' + u8::try_from(i % 26).unwrap());
+            let b = char::from(b'a' + u8::try_from((i / 26) % 26).unwrap());
+            let c = char::from(b'A' + u8::try_from((i * 7) % 26).unwrap());
             format!("{a}{b}{c}_{i:03}_tok")
         })
         .collect();
@@ -1128,14 +1133,14 @@ fn u8_fallback_matches_u8_native_without_u12_pool_fragmentation() {
 #[test]
 fn codec_config_rejects_out_of_range_values_at_construction() {
     let base = CodecConfig::default();
-    for invalid_max in [0usize, 255, 4097, usize::MAX] {
+    for invalid_max in [0u16, 255, 4097, u16::MAX] {
         assert_eq!(
             base.with_max_symbols(invalid_max),
             Err(CodecError::InvalidConfig {
                 field: "max_symbols",
                 min: 256,
                 max: 4096,
-                actual: invalid_max,
+                actual: u32::from(invalid_max),
             })
         );
     }
@@ -1146,11 +1151,11 @@ fn codec_config_rejects_out_of_range_values_at_construction() {
                 field: "train_rounds",
                 min: 1,
                 max: 5,
-                actual: usize::from(invalid_rounds),
+                actual: u32::from(invalid_rounds),
             })
         );
     }
-    for valid_max in [256usize, 4096] {
+    for valid_max in [256u16, 4096] {
         assert_eq!(
             base.with_max_symbols(valid_max).unwrap().max_symbols(),
             valid_max

@@ -46,11 +46,11 @@ impl FrseBlock {
     /// fixed-capacity arena across pages.
     #[inline]
     #[must_use]
-    pub const fn decoded_buffer_len(&self) -> usize {
+    pub const fn decoded_buffer_len(&self) -> u64 {
         if self.num_rows == 0 {
             0
         } else {
-            self.total_raw_bytes.saturating_add(DECODE_BUFFER_PADDING)
+            self.total_raw_bytes as u64 + DECODE_BUFFER_PADDING as u64
         }
     }
 
@@ -58,8 +58,9 @@ impl FrseBlock {
     /// allocating output memory.
     ///
     /// Requires `output.len() >= self.decoded_buffer_len()` and
-    /// `row_offsets.len() >= self.row_count() + 1`. Returns `Ok(self.total_raw_bytes())`; the
-    /// exact decoded bytes live in `&output[..n]` (bytes past `n` are SIMD tail scratch space).
+    /// `row_offsets.len() >= self.row_count() + 1`. Returns `Ok(n)` with the number of bytes
+    /// written (`self.total_raw_bytes()`); the exact decoded bytes live in `&output[..n]` (bytes
+    /// past `n` are SIMD tail scratch space).
     ///
     /// For nullable blocks, `NULL` rows emit zero bytes (`row_offsets[r + 1] == row_offsets[r]`).
     /// Inspect [`Self::validity_bitmap`] or [`Self::is_valid`] to distinguish `NULL` from `""`.
@@ -72,7 +73,7 @@ impl FrseBlock {
         &self,
         output: &mut [u8],
         row_offsets: &mut [u32],
-    ) -> Result<usize, CodecError> {
+    ) -> Result<u32, CodecError> {
         self.decode_all_into_impl(output, row_offsets, None)
     }
 
@@ -88,7 +89,7 @@ impl FrseBlock {
         output: &mut [u8],
         row_offsets: &mut [u32],
         scratch: &mut CodecScratch,
-    ) -> Result<usize, CodecError> {
+    ) -> Result<u32, CodecError> {
         self.decode_all_into_impl(output, row_offsets, Some(&mut scratch.prefix_decode))
     }
 
@@ -116,28 +117,25 @@ impl FrseBlock {
         output: &mut [u8],
         row_offsets: &mut [u32],
         prefix_scratch: Option<&mut PrefixDecodeScratchSlot>,
-    ) -> Result<usize, CodecError> {
-        let need_offsets = self
-            .num_rows
-            .checked_add(1)
-            .ok_or(CodecError::LimitExceeded {
-                detail: "decoded row_offsets length overflow",
-            })?;
+    ) -> Result<u32, CodecError> {
+        let num_rows = self.num_rows as usize;
+        let need_offsets = num_rows.checked_add(1).ok_or(CodecError::LimitExceeded {
+            detail: "decoded row_offsets length overflow",
+        })?;
         if row_offsets.len() < need_offsets {
-            return Err(RowError::buffer_too_small(need_offsets).into());
+            return Err(RowError::buffer_too_small(need_offsets as u64).into());
         }
         if self.num_rows == 0 {
             row_offsets[0] = 0;
             return Ok(0);
         }
-        let need_bytes = self
-            .total_raw_bytes
-            .checked_add(DECODE_BUFFER_PADDING)
+        let need_bytes = (self.total_raw_bytes as usize)
+            .checked_add(DECODE_BUFFER_PADDING as usize)
             .ok_or(CodecError::LimitExceeded {
                 detail: "decoded output buffer length overflow",
             })?;
         if output.len() < need_bytes {
-            return Err(RowError::buffer_too_small(need_bytes).into());
+            return Err(RowError::buffer_too_small(need_bytes as u64).into());
         }
 
         let out_slice = &mut output[..need_bytes];
@@ -148,16 +146,16 @@ impl FrseBlock {
                 ids,
                 group_out_offsets,
             } => {
-                offsets_slice[self.num_rows] = self.total_raw_bytes as u32;
+                offsets_slice[num_rows] = self.total_raw_bytes;
                 dispatch!(Level::new(), simd => {
                     whole_dictionary::decode_whole_dictionary_simd(
                         simd,
                         anchors,
                         ids,
                         group_out_offsets,
-                        self.num_rows,
+                        num_rows,
                         out_slice,
-                        &mut offsets_slice[..self.num_rows],
+                        &mut offsets_slice[..num_rows],
                     );
                 });
             }
@@ -171,8 +169,8 @@ impl FrseBlock {
                     prefix.as_ref(),
                     row_out_offsets,
                     residuals,
-                    self.num_rows,
-                    self.total_raw_bytes,
+                    num_rows,
+                    self.total_raw_bytes as usize,
                     out_slice,
                     prefix_scratch,
                 );
@@ -193,10 +191,12 @@ impl FrseBlock {
             row_offsets.push(0);
             return;
         }
-        let Some(needed_bytes) = self.total_raw_bytes.checked_add(DECODE_BUFFER_PADDING) else {
+        let Some(needed_bytes) =
+            (self.total_raw_bytes as usize).checked_add(DECODE_BUFFER_PADDING as usize)
+        else {
             panic!("decoded output buffer length overflow");
         };
-        let Some(needed_offsets) = self.num_rows.checked_add(1) else {
+        let Some(needed_offsets) = (self.num_rows as usize).checked_add(1) else {
             panic!("decoded row_offsets length overflow");
         };
         if output.len() < needed_bytes {
@@ -206,7 +206,7 @@ impl FrseBlock {
         if let Err(err) = self.decode_all_into_impl(output, row_offsets, prefix_scratch) {
             panic!("internal decode_all buffer sizing invariant violated: {err}");
         }
-        output.truncate(self.total_raw_bytes);
+        output.truncate(self.total_raw_bytes as usize);
     }
 
     // ============================================================================================
@@ -226,13 +226,14 @@ impl FrseBlock {
     #[inline(always)]
     pub fn decode_row_into_slice(
         &self,
-        row_id: usize,
+        row_id: u32,
         output: &mut [u8],
-    ) -> Result<Option<usize>, RowError> {
+    ) -> Result<Option<u32>, RowError> {
         if !self.is_valid(row_id)? {
             return Ok(None);
         }
-        self.decode_valid_row_impl::<true>(row_id, output).map(Some)
+        self.decode_valid_row_impl::<true>(row_id as usize, output)
+            .map(|len| Some(len as u32))
     }
 
     /// Inner helper for `decode_row_into_slice`: the caller guarantees `row_id` is in bounds and
@@ -259,8 +260,8 @@ impl FrseBlock {
     ) -> Result<usize, RowError> {
         let dst_len = output.len();
         let check_fits = |len: usize| {
-            let required = len.saturating_add(DECODE_BUFFER_PADDING);
-            if dst_len >= required {
+            let required = len as u64 + u64::from(DECODE_BUFFER_PADDING);
+            if dst_len as u64 >= required {
                 Ok(())
             } else {
                 Err(RowError::buffer_too_small(required))
@@ -337,15 +338,16 @@ impl FrseBlock {
     #[inline]
     pub fn decode_row_exact(
         &self,
-        row_id: usize,
+        row_id: u32,
         output: &mut [u8],
-    ) -> Result<Option<usize>, RowError> {
+    ) -> Result<Option<u32>, RowError> {
         if !self.is_valid(row_id)? {
             return Ok(None);
         }
+        let row_id = row_id as usize;
         let total_len = self.row_byte_len(row_id);
         if output.len() < total_len {
-            return Err(RowError::buffer_too_small(total_len));
+            return Err(RowError::buffer_too_small(total_len as u64));
         }
         if total_len == 0 {
             return Ok(Some(0));
@@ -362,9 +364,9 @@ impl FrseBlock {
                 residuals,
             } => {
                 let prefix_len = prefix.as_ref().map_or(0, |frame| {
-                    let prefix_bytes = frame.prefix_slice(row_id);
-                    output[..prefix_bytes.len()].copy_from_slice(prefix_bytes);
-                    prefix_bytes.len()
+                    let (prefix_bytes, prefix_len) = frame.prefix_and_len(row_id);
+                    output[..prefix_len].copy_from_slice(prefix_bytes);
+                    prefix_len
                 });
                 let residual_len = total_len - prefix_len;
                 if residual_len > 0 {
@@ -378,7 +380,7 @@ impl FrseBlock {
                 }
             }
         }
-        Ok(Some(total_len))
+        Ok(Some(total_len as u32))
     }
 
     /// Strict `O(|row_i|)` random-access decode of a single row into a reusable `Vec<u8>`.
@@ -389,12 +391,12 @@ impl FrseBlock {
     /// # Errors
     /// Returns [`RowError::OutOfBounds`] if `row_id >= self.row_count()`.
     #[inline]
-    pub fn decode_row(&self, row_id: usize, output: &mut Vec<u8>) -> Result<bool, RowError> {
+    pub fn decode_row(&self, row_id: u32, output: &mut Vec<u8>) -> Result<bool, RowError> {
         if !self.is_valid(row_id)? {
             output.clear();
             return Ok(false);
         }
-        self.decode_valid_row(row_id, output);
+        self.decode_valid_row(row_id as usize, output);
         Ok(true)
     }
 
@@ -411,7 +413,7 @@ impl FrseBlock {
             output.clear();
             return;
         }
-        let Some(needed) = total_len.checked_add(DECODE_BUFFER_PADDING) else {
+        let Some(needed) = total_len.checked_add(DECODE_BUFFER_PADDING as usize) else {
             panic!("decoded row buffer length overflow");
         };
         if output.len() < needed {

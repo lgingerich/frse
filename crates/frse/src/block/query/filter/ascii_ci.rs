@@ -23,10 +23,14 @@ impl FrseBlock {
         selection_mask: Option<&[u64]>,
         output_bitmap: &mut Vec<u64>,
     ) {
-        if !init_bitmap(output_bitmap, self.num_rows) || self.valid_count() == 0 {
+        if !init_bitmap(output_bitmap, self.num_rows as usize) || self.valid_count() == 0 {
             return;
         }
-        let active_rows = ActiveRows::new(selection_mask, self.validity.as_deref(), self.num_rows);
+        let active_rows = ActiveRows::new(
+            selection_mask,
+            self.validity.as_deref(),
+            self.num_rows as usize,
+        );
         if let BlockData::WholeDictionary { anchors, ids, .. } = &self.data {
             broadcast_whole_dictionary_hits(
                 anchors,
@@ -121,10 +125,14 @@ impl FrseBlock {
         selection_mask: Option<&[u64]>,
         output_bitmap: &mut Vec<u64>,
     ) {
-        if !init_bitmap(output_bitmap, self.num_rows) || self.valid_count() == 0 {
+        if !init_bitmap(output_bitmap, self.num_rows as usize) || self.valid_count() == 0 {
             return;
         }
-        let active_rows = ActiveRows::new(selection_mask, self.validity.as_deref(), self.num_rows);
+        let active_rows = ActiveRows::new(
+            selection_mask,
+            self.validity.as_deref(),
+            self.num_rows as usize,
+        );
         if prefix_needle.is_empty() {
             active_rows.fill(output_bitmap);
             return;
@@ -190,10 +198,14 @@ impl FrseBlock {
         selection_mask: Option<&[u64]>,
         output_bitmap: &mut Vec<u64>,
     ) {
-        if !init_bitmap(output_bitmap, self.num_rows) || self.valid_count() == 0 {
+        if !init_bitmap(output_bitmap, self.num_rows as usize) || self.valid_count() == 0 {
             return;
         }
-        let active_rows = ActiveRows::new(selection_mask, self.validity.as_deref(), self.num_rows);
+        let active_rows = ActiveRows::new(
+            selection_mask,
+            self.validity.as_deref(),
+            self.num_rows as usize,
+        );
         if suffix_needle.is_empty() {
             active_rows.fill(output_bitmap);
             return;
@@ -259,10 +271,14 @@ impl FrseBlock {
         selection_mask: Option<&[u64]>,
         output_bitmap: &mut Vec<u64>,
     ) {
-        if !init_bitmap(output_bitmap, self.num_rows) || self.valid_count() == 0 {
+        if !init_bitmap(output_bitmap, self.num_rows as usize) || self.valid_count() == 0 {
             return;
         }
-        let active_rows = ActiveRows::new(selection_mask, self.validity.as_deref(), self.num_rows);
+        let active_rows = ActiveRows::new(
+            selection_mask,
+            self.validity.as_deref(),
+            self.num_rows as usize,
+        );
         if needle.is_empty() {
             active_rows.fill(output_bitmap);
             return;

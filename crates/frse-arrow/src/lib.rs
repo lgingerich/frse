@@ -200,7 +200,7 @@ pub trait FrseBlockArrowExt: sealed::Sealed {
     /// # Errors
     /// Returns [`CodecError::Row`], [`CodecError::OffsetOverflow`], or
     /// [`CodecError::InvalidInput`] (invalid UTF-8).
-    fn range_to_string_array(&self, range: Range<usize>) -> Result<StringArray, CodecError>;
+    fn range_to_string_array(&self, range: Range<u32>) -> Result<StringArray, CodecError>;
 
     /// Decode a contiguous row `range` into an Arrow [`StringViewArray`] (zero string-byte
     /// copying for `WholeDictionary`).
@@ -208,10 +208,7 @@ pub trait FrseBlockArrowExt: sealed::Sealed {
     /// # Errors
     /// Returns [`CodecError::Row`], [`CodecError::OffsetOverflow`], or
     /// [`CodecError::InvalidInput`] (invalid UTF-8).
-    fn range_to_string_view_array(
-        &self,
-        range: Range<usize>,
-    ) -> Result<StringViewArray, CodecError>;
+    fn range_to_string_view_array(&self, range: Range<u32>) -> Result<StringViewArray, CodecError>;
 
     /// Vectorized late materialization (`take`) of `indices` into an Arrow [`StringArray`].
     ///
@@ -235,7 +232,7 @@ impl FrseBlockArrowExt for FrseBlock {
         let mut offsets = Vec::new();
         self.decode_all(&mut data, &mut offsets);
         let offset_buf = u32_offsets_to_i32(offsets, data.len())?;
-        let nulls = build_arrow_nulls(self.validity_bitmap(), self.row_count());
+        let nulls = build_arrow_nulls(self.validity_bitmap(), self.row_count() as usize);
         StringArray::try_new(offset_buf, Buffer::from_vec(data), nulls).map_err(|_| {
             CodecError::InvalidInput {
                 detail: "decoded block contains invalid UTF-8 bytes",
@@ -248,7 +245,7 @@ impl FrseBlockArrowExt for FrseBlock {
         let mut offsets = Vec::new();
         self.decode_all(&mut data, &mut offsets);
         let offset_buf = u32_offsets_to_i64(offsets);
-        let nulls = build_arrow_nulls(self.validity_bitmap(), self.row_count());
+        let nulls = build_arrow_nulls(self.validity_bitmap(), self.row_count() as usize);
         LargeStringArray::try_new(offset_buf, Buffer::from_vec(data), nulls).map_err(|_| {
             CodecError::InvalidInput {
                 detail: "decoded block contains invalid UTF-8 bytes",
@@ -261,7 +258,7 @@ impl FrseBlockArrowExt for FrseBlock {
         let mut offsets = Vec::new();
         self.decode_all(&mut data, &mut offsets);
         let offset_buf = u32_offsets_to_i32(offsets, data.len())?;
-        let nulls = build_arrow_nulls(self.validity_bitmap(), self.row_count());
+        let nulls = build_arrow_nulls(self.validity_bitmap(), self.row_count() as usize);
         BinaryArray::try_new(offset_buf, Buffer::from_vec(data), nulls).map_err(|_| {
             CodecError::CorruptBlock {
                 detail: "Arrow BinaryArray construction failed",
@@ -274,7 +271,7 @@ impl FrseBlockArrowExt for FrseBlock {
         let mut offsets = Vec::new();
         self.decode_all(&mut data, &mut offsets);
         let offset_buf = u32_offsets_to_i64(offsets);
-        let nulls = build_arrow_nulls(self.validity_bitmap(), self.row_count());
+        let nulls = build_arrow_nulls(self.validity_bitmap(), self.row_count() as usize);
         LargeBinaryArray::try_new(offset_buf, Buffer::from_vec(data), nulls).map_err(|_| {
             CodecError::CorruptBlock {
                 detail: "Arrow LargeBinaryArray construction failed",
@@ -284,7 +281,7 @@ impl FrseBlockArrowExt for FrseBlock {
 
     fn to_string_view_array(&self) -> Result<StringViewArray, CodecError> {
         let (raw_views, buffers) = build_block_views(self)?;
-        let nulls = build_arrow_nulls(self.validity_bitmap(), self.row_count());
+        let nulls = build_arrow_nulls(self.validity_bitmap(), self.row_count() as usize);
         StringViewArray::try_new(ScalarBuffer::from(raw_views), buffers, nulls).map_err(|_| {
             CodecError::InvalidInput {
                 detail: "decoded block contains invalid UTF-8 bytes for StringViewArray",
@@ -294,7 +291,7 @@ impl FrseBlockArrowExt for FrseBlock {
 
     fn to_binary_view_array(&self) -> Result<BinaryViewArray, CodecError> {
         let (raw_views, buffers) = build_block_views(self)?;
-        let nulls = build_arrow_nulls(self.validity_bitmap(), self.row_count());
+        let nulls = build_arrow_nulls(self.validity_bitmap(), self.row_count() as usize);
         BinaryViewArray::try_new(ScalarBuffer::from(raw_views), buffers, nulls).map_err(|_| {
             CodecError::CorruptBlock {
                 detail: "Arrow BinaryViewArray construction failed",
@@ -324,9 +321,9 @@ impl FrseBlockArrowExt for FrseBlock {
         .map_err(|_| CodecError::InvalidInput {
             detail: "WholeDictionary dictionary contains invalid UTF-8 bytes",
         })?;
-        let mut keys = vec![0u32; export.row_count()];
+        let mut keys = vec![0u32; export.row_count() as usize];
         export.unpack_ids(&mut keys)?;
-        let nulls = build_arrow_nulls(self.validity_bitmap(), self.row_count());
+        let nulls = build_arrow_nulls(self.validity_bitmap(), self.row_count() as usize);
         let key_array = PrimitiveArray::<UInt32Type>::new(ScalarBuffer::from(keys), nulls);
         DictionaryArray::try_new(key_array, Arc::new(values))
             .map(Some)
@@ -335,7 +332,7 @@ impl FrseBlockArrowExt for FrseBlock {
             })
     }
 
-    fn range_to_string_array(&self, range: Range<usize>) -> Result<StringArray, CodecError> {
+    fn range_to_string_array(&self, range: Range<u32>) -> Result<StringArray, CodecError> {
         let mut data = Vec::new();
         let mut offsets = Vec::new();
         self.decode_range(range.clone(), &mut data, &mut offsets)?;
@@ -354,13 +351,10 @@ impl FrseBlockArrowExt for FrseBlock {
         })
     }
 
-    fn range_to_string_view_array(
-        &self,
-        range: Range<usize>,
-    ) -> Result<StringViewArray, CodecError> {
+    fn range_to_string_view_array(&self, range: Range<u32>) -> Result<StringViewArray, CodecError> {
         if range.start > range.end || range.end > self.row_count() {
             return Err(CodecError::Row(RowError::OutOfBounds {
-                index: u32::try_from(range.end.max(range.start)).unwrap_or(u32::MAX),
+                index: range.end.max(range.start),
             }));
         }
         let (raw_views, buffers) = if let Some(export) = self.as_whole_dictionary() {
@@ -375,8 +369,8 @@ impl FrseBlockArrowExt for FrseBlock {
             let mut id_chunk = [0u32; 64];
             let mut row_pos = range.start;
             while row_pos < range.end {
-                let chunk_end = (row_pos + 64).min(range.end);
-                let chunk_len = chunk_end - row_pos;
+                let chunk_end = row_pos.saturating_add(64).min(range.end);
+                let chunk_len = (chunk_end - row_pos) as usize;
                 export.unpack_ids_range(row_pos..chunk_end, &mut id_chunk[..chunk_len])?;
                 for &dictionary_id in &id_chunk[..chunk_len] {
                     raw_views.push(dict_views[dictionary_id as usize]);
@@ -449,14 +443,14 @@ impl FrseBlockArrowExt for FrseBlock {
             }
             let num_rows = self.row_count();
             for &row_idx in indices {
-                if (row_idx as usize) >= num_rows {
+                if row_idx >= num_rows {
                     return Err(CodecError::Row(RowError::OutOfBounds { index: row_idx }));
                 }
             }
             let dict_views = build_dictionary_views(&export);
             let mut raw_views = Vec::with_capacity(indices.len());
             for &row_idx in indices {
-                let dictionary_id = export.id_at(row_idx as usize)? as usize;
+                let dictionary_id = export.id_at(row_idx)? as usize;
                 raw_views.push(dict_views[dictionary_id]);
             }
             let buffers = if dict_bytes.is_empty() {
@@ -503,16 +497,19 @@ impl FrseBlockArrowExt for FrseBlock {
 
 const MAX_INLINE_VIEW_LEN: usize = 12;
 
+/// View of `data[start..end]` in Arrow buffer `buf_index`; `start`/`end` are the `u32` offsets
+/// FRSE already produced, so the view length needs no narrowing.
 #[inline]
-fn encode_byte_view(bytes: &[u8], buf_index: u32, offset: u32) -> u128 {
+fn encode_byte_view(data: &[u8], buf_index: u32, start: u32, end: u32) -> u128 {
+    let bytes = &data[start as usize..end as usize];
     let mut raw = [0u8; 16];
-    raw[0..4].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+    raw[0..4].copy_from_slice(&(end - start).to_le_bytes());
     if bytes.len() <= MAX_INLINE_VIEW_LEN {
         raw[4..4 + bytes.len()].copy_from_slice(bytes);
     } else {
         raw[4..8].copy_from_slice(&bytes[0..4]);
         raw[8..12].copy_from_slice(&buf_index.to_le_bytes());
-        raw[12..16].copy_from_slice(&offset.to_le_bytes());
+        raw[12..16].copy_from_slice(&start.to_le_bytes());
     }
     u128::from_le_bytes(raw)
 }
@@ -520,11 +517,15 @@ fn encode_byte_view(bytes: &[u8], buf_index: u32, offset: u32) -> u128 {
 fn build_dictionary_views(export: &WholeDictionaryExport<'_>) -> Vec<u128> {
     let data = export.dictionary_data();
     let offsets = export.dictionary_offsets();
-    let mut views = Vec::with_capacity(export.dictionary_count());
-    for entry_idx in 0..export.dictionary_count() {
-        let start = offsets[entry_idx] as usize;
-        let end = offsets[entry_idx + 1] as usize;
-        views.push(encode_byte_view(&data[start..end], 0, start as u32));
+    let dictionary_count = export.dictionary_count() as usize;
+    let mut views = Vec::with_capacity(dictionary_count);
+    for entry_idx in 0..dictionary_count {
+        views.push(encode_byte_view(
+            data,
+            0,
+            offsets[entry_idx],
+            offsets[entry_idx + 1],
+        ));
     }
     views
 }
@@ -533,9 +534,12 @@ fn build_views_from_u32_offsets(data: &[u8], offsets: &[u32]) -> Vec<u128> {
     let row_count = offsets.len().saturating_sub(1);
     let mut views = Vec::with_capacity(row_count);
     for row_idx in 0..row_count {
-        let start = offsets[row_idx] as usize;
-        let end = offsets[row_idx + 1] as usize;
-        views.push(encode_byte_view(&data[start..end], 0, start as u32));
+        views.push(encode_byte_view(
+            data,
+            0,
+            offsets[row_idx],
+            offsets[row_idx + 1],
+        ));
     }
     views
 }
@@ -550,12 +554,12 @@ fn build_block_views(block: &FrseBlock) -> Result<(Vec<u128>, Vec<Buffer>), Code
         }
         let dict_views = build_dictionary_views(&export);
         let num_rows = export.row_count();
-        let mut raw_views = Vec::with_capacity(num_rows);
+        let mut raw_views = Vec::with_capacity(num_rows as usize);
         let mut id_chunk = [0u32; 64];
-        let mut row_pos = 0usize;
+        let mut row_pos = 0u32;
         while row_pos < num_rows {
-            let chunk_end = (row_pos + 64).min(num_rows);
-            let chunk_len = chunk_end - row_pos;
+            let chunk_end = row_pos.saturating_add(64).min(num_rows);
+            let chunk_len = (chunk_end - row_pos) as usize;
             export.unpack_ids_range(row_pos..chunk_end, &mut id_chunk[..chunk_len])?;
             for &dictionary_id in &id_chunk[..chunk_len] {
                 raw_views.push(dict_views[dictionary_id as usize]);

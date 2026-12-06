@@ -82,7 +82,7 @@ enum BorrowedMetadata<'a> {
     /// non-materializing `total_raw_bytes` without decompressing anchors).
     WholeDictionary {
         anchor_lens: BorrowedPackedU32<'a>,
-        anchor_count: usize,
+        anchor_count: u32,
         mini_block_raw: &'a [u8],
     },
 }
@@ -108,10 +108,10 @@ impl<'a> BorrowedMetadata<'a> {
 pub struct FrseBlockRef<'a> {
     bytes: &'a [u8],
     flags: HeaderFlags,
-    num_rows: usize,
+    num_rows: u32,
     validity: Option<&'a [u8]>,
-    null_count: OnceLock<usize>,
-    total_raw_bytes: OnceLock<Result<usize, CodecError>>,
+    null_count: OnceLock<u32>,
+    total_raw_bytes: OnceLock<Result<u32, CodecError>>,
     has_checksum: bool,
     external_seed_fingerprint: Option<u128>,
     seed: Option<SeedDictionary>,
@@ -184,7 +184,7 @@ impl<'a> FrseBlockRef<'a> {
                     detail: "EXT_HAS_NULLS flag set on empty block",
                 });
             }
-            let validity_len = num_rows.div_ceil(8);
+            let validity_len = (num_rows as usize).div_ceil(8);
             Some(reader.read_bytes(validity_len)?)
         } else {
             None
@@ -265,14 +265,14 @@ impl<'a> FrseBlockRef<'a> {
     /// Exact serialized wire byte count (`== self.wire_bytes().len()`).
     #[inline]
     #[must_use]
-    pub const fn compressed_bytes(&self) -> usize {
-        self.bytes.len()
+    pub const fn compressed_bytes(&self) -> u64 {
+        self.bytes.len() as u64
     }
 
     /// Number of rows in this block (including any `NULL` rows).
     #[inline]
     #[must_use]
-    pub const fn row_count(&self) -> usize {
+    pub const fn row_count(&self) -> u32 {
         self.num_rows
     }
 
@@ -294,7 +294,7 @@ impl<'a> FrseBlockRef<'a> {
     /// # Errors
     /// Returns [`CodecError`] if the borrowed wire stream is truncated, corrupt, or overflows the
     /// 32-bit uncompressed block length ceiling.
-    pub fn total_raw_bytes(&self) -> Result<usize, CodecError> {
+    pub fn total_raw_bytes(&self) -> Result<u32, CodecError> {
         self.total_raw_bytes
             .get_or_init(|| self.compute_total_raw_bytes_borrowed())
             .clone()
@@ -306,21 +306,16 @@ impl<'a> FrseBlockRef<'a> {
     ///
     /// # Errors
     /// Propagates any wire validation error from [`Self::total_raw_bytes`].
-    pub fn decoded_buffer_len(&self) -> Result<usize, CodecError> {
+    pub fn decoded_buffer_len(&self) -> Result<u64, CodecError> {
         if self.num_rows == 0 {
             return Ok(0);
         }
-        let raw_bytes = self.total_raw_bytes()?;
-        raw_bytes
-            .checked_add(DECODE_BUFFER_PADDING)
-            .ok_or(CodecError::LimitExceeded {
-                detail: "decoded output buffer length overflow",
-            })
+        Ok(u64::from(self.total_raw_bytes()?) + u64::from(DECODE_BUFFER_PADDING))
     }
 
-    fn compute_total_raw_bytes_borrowed(&self) -> Result<usize, CodecError> {
+    fn compute_total_raw_bytes_borrowed(&self) -> Result<u32, CodecError> {
         if let Some(row_lens) = self.metadata.borrowed_row_lens() {
-            return Ok(row_lens.sum()? as usize);
+            return row_lens.sum();
         }
         let BorrowedMetadata::WholeDictionary {
             anchor_lens,
@@ -333,12 +328,12 @@ impl<'a> FrseBlockRef<'a> {
         let mut reader = WireReader::new(mini_block_raw);
         let total = MiniBlockIds::sum_wire_lengths(
             &mut reader,
-            self.num_rows,
-            *anchor_count,
+            self.num_rows as usize,
+            *anchor_count as usize,
             |anchor_id| anchor_lens.get(anchor_id),
         )?;
         reader.finish()?;
-        Ok(total)
+        Ok(total as u32)
     }
 
     /// Returns `true` if this block carries a wire validity bitmap (`EXT_HAS_NULLS`).
@@ -352,16 +347,16 @@ impl<'a> FrseBlockRef<'a> {
     /// borrowed validity bitmap).
     #[inline]
     #[must_use]
-    pub fn null_count(&self) -> usize {
+    pub fn null_count(&self) -> u32 {
         *self.null_count.get_or_init(|| {
             let Some(validity_bytes) = self.validity else {
                 return 0;
             };
-            let mut valid = 0usize;
-            for (byte_idx, &byte) in validity_bytes.iter().enumerate() {
+            let mut valid = 0u32;
+            for (byte_idx, &byte) in (0u32..).zip(validity_bytes.iter()) {
                 let bits = (self.num_rows - byte_idx * 8).min(8);
                 let mask = if bits == 8 { 0xFF } else { (1u8 << bits) - 1 };
-                valid += (byte & mask).count_ones() as usize;
+                valid += (byte & mask).count_ones();
             }
             self.num_rows - valid
         })
@@ -370,7 +365,7 @@ impl<'a> FrseBlockRef<'a> {
     /// Number of non-null rows in this block (`num_rows() - null_count()`).
     #[inline]
     #[must_use]
-    pub fn valid_count(&self) -> usize {
+    pub fn valid_count(&self) -> u32 {
         self.num_rows - self.null_count()
     }
 
@@ -379,11 +374,11 @@ impl<'a> FrseBlockRef<'a> {
     /// # Errors
     /// Returns [`RowError::OutOfBounds`] if `row_id >= self.row_count()`.
     #[inline(always)]
-    pub fn is_valid(&self, row_id: usize) -> Result<bool, RowError> {
+    pub fn is_valid(&self, row_id: u32) -> Result<bool, RowError> {
         if row_id >= self.num_rows {
             return Err(RowError::out_of_bounds(row_id));
         }
-        Ok(is_valid_bit(self.validity, row_id))
+        Ok(is_valid_bit(self.validity, row_id as usize))
     }
 
     /// Strict `O(1)` null check directly over the borrowed validity bitmap.
@@ -391,7 +386,7 @@ impl<'a> FrseBlockRef<'a> {
     /// # Errors
     /// Returns [`RowError::OutOfBounds`] if `row_id >= self.row_count()`.
     #[inline(always)]
-    pub fn is_null(&self, row_id: usize) -> Result<bool, RowError> {
+    pub fn is_null(&self, row_id: u32) -> Result<bool, RowError> {
         Ok(!self.is_valid(row_id)?)
     }
 
@@ -575,12 +570,12 @@ impl<'a> FrseBlockRef<'a> {
 
     /// Exact uncompressed byte length of `row_id` (`O(1)` zero-copy directly from the borrowed wire
     /// slice on all `Direct`, `Stride8Prefix`, and `PrefixDictionary` blocks).
-    pub fn byte_len(&self, row_id: usize) -> Result<usize, CodecError> {
+    pub fn byte_len(&self, row_id: u32) -> Result<u32, CodecError> {
         if row_id >= self.num_rows {
             return Err(RowError::out_of_bounds(row_id).into());
         }
         if let Some(row_lens) = self.metadata.borrowed_row_lens() {
-            return Ok(row_lens.get(row_id)? as usize);
+            return row_lens.get(row_id as usize);
         }
         Ok(self.as_block()?.byte_len(row_id)?)
     }
@@ -593,13 +588,13 @@ impl<'a> FrseBlockRef<'a> {
     /// variable-offset modes.
     pub fn decode_row_exact(
         &self,
-        row_id: usize,
+        row_id: u32,
         output: &mut [u8],
-    ) -> Result<Option<usize>, CodecError> {
+    ) -> Result<Option<u32>, CodecError> {
         if row_id >= self.num_rows {
             return Err(RowError::out_of_bounds(row_id).into());
         }
-        if !is_valid_bit(self.validity, row_id) {
+        if !is_valid_bit(self.validity, row_id as usize) {
             return Ok(None);
         }
         match &self.metadata {
@@ -610,21 +605,22 @@ impl<'a> FrseBlockRef<'a> {
                 clean_payload: Some(raw_payload),
                 ..
             } => {
-                let total_len = usize::from(skeleton.total_len);
+                let row_len = u32::from(skeleton.total_len);
+                let total_len = row_len as usize;
                 if output.len() < total_len {
-                    return Err(RowError::buffer_too_small(total_len).into());
+                    return Err(RowError::buffer_too_small(u64::from(row_len)).into());
                 }
                 let skeleton_packed_len = usize::from(skeleton.var_len).div_ceil(2);
                 if skeleton_packed_len == 0 {
                     output[..total_len].copy_from_slice(&skeleton.template_bytes[..total_len]);
-                    return Ok(Some(total_len));
+                    return Ok(Some(row_len));
                 }
-                let packed_start = row_id * skeleton_packed_len;
+                let packed_start = row_id as usize * skeleton_packed_len;
                 let packed_end = packed_start + skeleton_packed_len;
                 if packed_end > raw_payload.len() {
                     return Err(CodecError::Truncated {
-                        expected: packed_end,
-                        actual: raw_payload.len(),
+                        expected: packed_end as u64,
+                        actual: raw_payload.len() as u64,
                     });
                 }
                 let mut padded = [0u8; 64];
@@ -642,7 +638,7 @@ impl<'a> FrseBlockRef<'a> {
                         &mut output[..total_len],
                     );
                 });
-                return Ok(Some(total_len));
+                return Ok(Some(row_len));
             }
             _ => {}
         }
@@ -680,16 +676,16 @@ impl<'a> FrseBlockRef<'a> {
 fn borrow_anchor_table_lens<'a>(
     reader: &mut WireReader<'a>,
     front_coded: bool,
-) -> Result<(usize, BorrowedPackedU32<'a>), CodecError> {
-    let anchor_count = reader.read_u32_le()? as usize;
+) -> Result<(u32, BorrowedPackedU32<'a>), CodecError> {
+    let anchor_count = reader.read_u32_le()?;
     if front_coded && anchor_count < 2 {
         return Err(CodecError::CorruptBlock {
             detail: "front-coded anchor table requires at least 2 anchors",
         });
     }
-    let anchor_lens = BorrowedPackedU32::borrow(reader, anchor_count)?;
+    let anchor_lens = BorrowedPackedU32::borrow(reader, anchor_count as usize)?;
     if front_coded {
-        let _ = BorrowedPackedU32::borrow(reader, anchor_count - 1)?;
+        let _ = BorrowedPackedU32::borrow(reader, anchor_count as usize - 1)?;
     }
     let wire_len = reader.read_u32_le()? as usize;
     let _raw_wire = reader.read_bytes(wire_len)?;
@@ -701,7 +697,7 @@ fn borrow_anchor_table_lens<'a>(
 fn parse_prefix_borrowed_metadata<'a>(
     mut reader: WireReader<'a>,
     flags: HeaderFlags,
-    num_rows: usize,
+    num_rows: u32,
 ) -> Result<BorrowedMetadata<'a>, CodecError> {
     match flags.residual_mode {
         ResidualMode::Nibble16 => {
@@ -717,14 +713,14 @@ fn parse_prefix_borrowed_metadata<'a>(
         ResidualMode::Empty | ResidualMode::Symbol | ResidualMode::Raw => {}
     }
     let _ = borrow_anchor_table_lens(&mut reader, false)?;
-    let row_lens = BorrowedPackedU32::borrow(&mut reader, num_rows)?;
+    let row_lens = BorrowedPackedU32::borrow(&mut reader, num_rows as usize)?;
     Ok(BorrowedMetadata::PrefixFramed { row_lens })
 }
 
 /// Borrow `WholeDictionary` anchor lengths and `MiniBlockIds` wire slice in `O(1)`.
 fn parse_whole_dictionary_borrowed_metadata<'a>(
     mut reader: WireReader<'a>,
-    num_rows: usize,
+    num_rows: u32,
     front_coded: bool,
 ) -> Result<BorrowedMetadata<'a>, CodecError> {
     let (anchor_count, anchor_lens) = borrow_anchor_table_lens(&mut reader, front_coded)?;
@@ -747,22 +743,23 @@ fn parse_whole_dictionary_borrowed_metadata<'a>(
 fn parse_direct_borrowed_metadata<'a>(
     mut reader: WireReader<'a>,
     flags: HeaderFlags,
-    num_rows: usize,
+    num_rows: u32,
     has_nulls: bool,
 ) -> Result<BorrowedMetadata<'a>, CodecError> {
+    let num_rows_usize = num_rows as usize;
     Ok(match flags.residual_mode {
         ResidualMode::Empty => BorrowedMetadata::DirectEmpty {
-            row_lens: BorrowedPackedU32::borrow(&mut reader, num_rows)?,
+            row_lens: BorrowedPackedU32::borrow(&mut reader, num_rows_usize)?,
         },
         ResidualMode::Raw => BorrowedMetadata::DirectRaw {
-            row_lens: BorrowedPackedU32::borrow(&mut reader, num_rows)?,
+            row_lens: BorrowedPackedU32::borrow(&mut reader, num_rows_usize)?,
         },
         ResidualMode::Symbol => BorrowedMetadata::DirectSym {
-            row_lens: BorrowedPackedU32::borrow(&mut reader, num_rows)?,
+            row_lens: BorrowedPackedU32::borrow(&mut reader, num_rows_usize)?,
         },
         ResidualMode::Nibble16 => {
             let alphabet = Box::new(Alphabet16::read_wire(&mut reader)?);
-            let row_lens = BorrowedPackedU32::borrow(&mut reader, num_rows)?;
+            let row_lens = BorrowedPackedU32::borrow(&mut reader, num_rows_usize)?;
             BorrowedMetadata::DirectNibble16 {
                 alphabet,
                 has_exceptions: flags.has_exceptions,
@@ -771,7 +768,7 @@ fn parse_direct_borrowed_metadata<'a>(
         }
         ResidualMode::Radix64 => {
             let alphabet = Box::new(Alphabet64::read_wire(&mut reader)?);
-            let row_lens = BorrowedPackedU32::borrow(&mut reader, num_rows)?;
+            let row_lens = BorrowedPackedU32::borrow(&mut reader, num_rows_usize)?;
             BorrowedMetadata::DirectRadix64 {
                 alphabet,
                 has_exceptions: flags.has_exceptions,
@@ -781,22 +778,16 @@ fn parse_direct_borrowed_metadata<'a>(
         ResidualMode::SkeletonNibble16 => {
             let alphabet = Box::new(Alphabet16::read_wire(&mut reader)?);
             let skeleton = Box::new(SkeletonTemplate::read_wire(&mut reader)?);
-            let row_lens = BorrowedPackedU32::borrow(&mut reader, num_rows)?;
+            let row_lens = BorrowedPackedU32::borrow(&mut reader, num_rows_usize)?;
             let clean_payload = if !flags.has_exceptions && !has_nulls {
-                let payload_len = reader.read_u32_le()? as usize;
-                let skeleton_packed_len = usize::from(skeleton.var_len).div_ceil(2);
-                let expected =
-                    num_rows
-                        .checked_mul(skeleton_packed_len)
-                        .ok_or(CodecError::CorruptBlock {
-                            detail: "skeleton payload length overflow",
-                        })?;
+                let payload_len = u64::from(reader.read_u32_le()?);
+                let expected = u64::from(num_rows) * u64::from(skeleton.var_len.div_ceil(2));
                 if payload_len != expected {
                     return Err(CodecError::CorruptBlock {
                         detail: "clean skeleton payload length mismatch",
                     });
                 }
-                let slice = reader.read_bytes(payload_len)?;
+                let slice = reader.read_bytes(payload_len as usize)?;
                 reader.finish()?;
                 Some(slice)
             } else {

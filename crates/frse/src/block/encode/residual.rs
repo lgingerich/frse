@@ -174,10 +174,10 @@ impl FrseBlock {
             _ => None,
         };
         let mut block = Self {
-            num_rows,
-            total_raw_bytes,
+            num_rows: num_rows as u32,
+            total_raw_bytes: total_raw_bytes as u32,
             validity,
-            null_count,
+            null_count: null_count as u32,
             has_checksum,
             zone_map: OnceLock::new(),
             symbol_table,

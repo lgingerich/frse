@@ -34,7 +34,7 @@
 //! let rows: Vec<&[u8]> = vec![b"https://example.com/a", b"https://example.com/b"];
 //! let block = FrseCodec::default().encode(&rows)?;
 //! let wire = block.to_bytes();
-//! assert_eq!(wire.len(), block.compressed_bytes());
+//! assert_eq!(wire.len() as u64, block.compressed_bytes());
 //!
 //! let decoded = FrseBlock::from_bytes(&wire, &ReadOptions::default())?;
 //! assert!(decoded.starts_with(0, b"https://example.com/")?);

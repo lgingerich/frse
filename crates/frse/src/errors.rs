@@ -13,9 +13,9 @@ pub enum CodecError {
     /// Input buffer is truncated or shorter than required by the wire stream.
     Truncated {
         /// Minimum total buffer length required to read the next field.
-        expected: usize,
+        expected: u64,
         /// Actual length of the provided buffer.
-        actual: usize,
+        actual: u64,
     },
     /// Magic bytes, reserved flag bits, or format version mismatch.
     InvalidHeader,
@@ -54,7 +54,7 @@ pub enum CodecError {
     /// Unconsumed trailing bytes remained after deserializing the block.
     TrailingBytes {
         /// Number of unconsumed bytes at the end of the buffer.
-        remaining: usize,
+        remaining: u64,
     },
     /// Caller-supplied encode input violated a structural precondition (e.g. non-monotonic
     /// offsets, out-of-bounds offset, or short validity bitmap).
@@ -67,11 +67,11 @@ pub enum CodecError {
         /// Name of the rejected configuration field.
         field: &'static str,
         /// Smallest accepted value.
-        min: usize,
+        min: u32,
         /// Largest accepted value.
-        max: usize,
+        max: u32,
         /// Value that was supplied.
-        actual: usize,
+        actual: u32,
     },
     /// Input exceeded a wire-format capacity limit ([`MAX_BLOCK_ROWS`](crate::MAX_BLOCK_ROWS) or
     /// [`MAX_BLOCK_UNCOMPRESSED_BYTES`](crate::MAX_BLOCK_UNCOMPRESSED_BYTES)).
@@ -150,8 +150,8 @@ impl From<RowError> for CodecError {
 /// Per-row calls return it directly. Batch calls, which can fail in other ways too, return it
 /// wrapped in [`CodecError::Row`].
 ///
-/// Each variant carries a single `u32` so that every `Result` a per-row call returns fits in
-/// registers.
+/// Each variant carries a single integer of at most 8 bytes, so `RowError` is two words and a
+/// per-row `Result<(), RowError>` fits in registers.
 ///
 /// New variants may be added in minor releases, so a `match` on this type needs a wildcard arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -159,19 +159,22 @@ impl From<RowError> for CodecError {
 pub enum RowError {
     /// A row id, dictionary id, or row range was past the end of the block.
     OutOfBounds {
-        /// The rejected id, or the far end of a rejected range (saturates at `u32::MAX`).
+        /// The rejected id, or the far end of a rejected range.
         index: u32,
     },
     /// The caller's output buffer was too small for the requested rows.
     BufferTooSmall {
         /// Smallest buffer length that would have been accepted, counted in the buffer's own
-        /// elements: bytes for a decode, ids for an unpack (saturates at `u32::MAX`).
-        required: u32,
+        /// elements: bytes for a decode, ids for an unpack. A `u64`, because a row count plus one
+        /// or a byte length plus [`DECODE_BUFFER_PADDING`](crate::DECODE_BUFFER_PADDING) can
+        /// exceed `u32::MAX`.
+        required: u64,
     },
 }
 
 // Per-row results must fit in registers; a larger payload would push them into memory.
-const _: () = assert!(size_of::<Result<Option<usize>, RowError>>() <= 2 * size_of::<usize>());
+const _: () = assert!(size_of::<Result<Option<u32>, RowError>>() <= 2 * size_of::<u64>());
+const _: () = assert!(size_of::<Result<bool, RowError>>() <= 2 * size_of::<u64>());
 
 impl fmt::Display for RowError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -187,16 +190,12 @@ impl fmt::Display for RowError {
 }
 
 impl RowError {
-    pub(crate) fn out_of_bounds(index: usize) -> Self {
-        Self::OutOfBounds {
-            index: u32::try_from(index).unwrap_or(u32::MAX),
-        }
+    pub(crate) const fn out_of_bounds(index: u32) -> Self {
+        Self::OutOfBounds { index }
     }
 
-    pub(crate) fn buffer_too_small(required: usize) -> Self {
-        Self::BufferTooSmall {
-            required: u32::try_from(required).unwrap_or(u32::MAX),
-        }
+    pub(crate) const fn buffer_too_small(required: u64) -> Self {
+        Self::BufferTooSmall { required }
     }
 }
 

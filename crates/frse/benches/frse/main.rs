@@ -260,7 +260,7 @@ fn run_queries() {
 }
 
 /// Build a sweep [`CodecConfig`] from values known to be in range.
-fn sweep_config(max_symbols: usize, train_rounds: u8) -> CodecConfig {
+fn sweep_config(max_symbols: u16, train_rounds: u8) -> CodecConfig {
     CodecConfig::default()
         .with_max_symbols(max_symbols)
         .and_then(|config| config.with_train_rounds(train_rounds))
@@ -306,7 +306,7 @@ fn run_configs() {
                 })
                 .collect();
             let encode_mb_per_sec = (raw_bytes as f64 / 1e6) / encode_start.elapsed().as_secs_f64();
-            let compressed_bytes: usize =
+            let compressed_bytes: u64 =
                 encoded_blocks.iter().map(FrseBlock::compressed_bytes).sum();
             let compression_factor = raw_bytes as f64 / compressed_bytes as f64;
             let mut iters = 0usize;
@@ -345,10 +345,10 @@ fn run_configs() {
             })
             .collect();
         let encode_mb_per_sec = (raw_bytes as f64 / 1e6) / encode_start.elapsed().as_secs_f64();
-        let compressed_bytes: usize = encoded_blocks
+        let compressed_bytes: u64 = encoded_blocks
             .iter()
             .map(FrseBlock::compressed_bytes)
-            .sum::<usize>()
+            .sum::<u64>()
             + seed.compressed_bytes();
         let compression_factor = raw_bytes as f64 / compressed_bytes as f64;
         let mut iters = 0usize;

@@ -53,7 +53,7 @@ fn crc32c_checksum_detects_corruption_at_every_byte_offset() {
     let block = codec_crc.encode(&rows).unwrap();
     assert!(block.has_checksum());
     let wire = block.to_bytes();
-    assert_eq!(block.compressed_bytes(), wire.len());
+    assert_eq!(block.compressed_bytes(), wire.len() as u64);
     assert_eq!(verify_block_checksum(&wire), Ok(true));
 
     // Flip 1 bit at EVERY offset in the wire. Bytes 0..7 are header (may trigger InvalidHeader
@@ -239,13 +239,13 @@ fn frse_block_ref_zero_copy_fast_paths_and_full_parity() {
         seeded_ref.as_block().unwrap().min_value(),
         seeded_block.min_value()
     );
-    let mut dst = vec![0u8; seeded_block.max_row_len()];
-    for row_idx in [0, 17, 255] {
+    let mut dst = vec![0u8; seeded_block.max_row_len() as usize];
+    for row_idx in [0u32, 17, 255] {
         let decoded_len = seeded_ref
             .decode_row_exact(row_idx, &mut dst)
             .unwrap()
             .unwrap();
-        assert_eq!(&dst[..decoded_len], text_refs[row_idx]);
+        assert_eq!(&dst[..decoded_len as usize], text_refs[row_idx as usize]);
     }
 }
 
@@ -327,7 +327,7 @@ fn golden_binary_wire_vectors_match_spec() {
     );
     let v4_roundtrip = FrseBlock::from_bytes(&v4_golden, &ReadOptions::default()).unwrap();
     for (row_idx, &want) in skeleton_rows.iter().enumerate() {
-        assert!(v4_roundtrip.decode_row(row_idx, &mut row).unwrap());
+        assert!(v4_roundtrip.decode_row(row_idx as u32, &mut row).unwrap());
         assert_eq!(row.as_slice(), want);
     }
 

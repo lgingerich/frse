@@ -339,7 +339,10 @@ fn bench_frse(
     }
     let enc_sec = t0.elapsed().as_secs_f64();
 
-    let comp_bytes: usize = encoded.iter().map(FrseBlock::compressed_bytes).sum();
+    let comp_bytes: usize = encoded
+        .iter()
+        .map(|block| block.compressed_bytes() as usize)
+        .sum();
     let mode_summary = encoded.first().map_or_else(
         || "Empty".to_string(),
         |blk| {
@@ -381,12 +384,12 @@ fn bench_frse(
     let rb_sec = t1.elapsed().as_secs_f64() / rb_iters as f64;
 
     let ra_ns = if let Some(enc0) = encoded.first() {
-        let ra_ids = gen_ra_ids(enc0.row_count(), 4_000);
+        let ra_ids = gen_ra_ids(enc0.row_count() as usize, 4_000);
         let ra_iters = 4usize;
         let t2 = Instant::now();
         for _ in 0..ra_iters {
             for &id in &ra_ids {
-                let _ = enc0.decode_row(id as usize, row_buf);
+                let _ = enc0.decode_row(id, row_buf);
                 *checksum = checksum.wrapping_add(black_box(row_buf.len() as u64));
             }
         }
@@ -1129,7 +1132,7 @@ pub fn run_real(args: &[String]) {
     } else {
         cap_mb * 1024 * 1024
     };
-    let max_symbols: usize = args
+    let max_symbols: u16 = args
         .windows(2)
         .find(|p| p[0] == "--max-symbols")
         .and_then(|p| p[1].parse().ok())

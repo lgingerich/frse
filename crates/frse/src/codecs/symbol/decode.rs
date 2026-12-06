@@ -147,7 +147,8 @@ impl SymbolTable {
                 })
             };
         }
-        if self.symbol_count == 0 {
+        let symbol_count = usize::from(self.symbol_count);
+        if symbol_count == 0 {
             return Err(CodecError::CorruptBlock {
                 detail: "Sym residual present with empty symbol dictionary",
             });
@@ -162,7 +163,7 @@ impl SymbolTable {
             SymbolWidth::U8 => {
                 for &code in compressed {
                     let symbol_idx = usize::from(code);
-                    if symbol_idx >= self.symbol_count {
+                    if symbol_idx >= symbol_count {
                         return Err(CodecError::CorruptBlock {
                             detail: "U8 symbol code out of dictionary bounds",
                         });
@@ -186,7 +187,7 @@ impl SymbolTable {
                 let (triples, remainder) = compressed.as_chunks::<3>();
                 for triple in triples {
                     let (code0, code1) = unpack_u12_pair(*triple);
-                    if code0 >= self.symbol_count || code1 >= self.symbol_count {
+                    if code0 >= symbol_count || code1 >= symbol_count {
                         return Err(CodecError::CorruptBlock {
                             detail: "U12 symbol code out of dictionary bounds",
                         });
@@ -216,7 +217,7 @@ impl SymbolTable {
                     }
                     let code0 =
                         usize::from(remainder[0]) | ((usize::from(remainder[1]) & 0x0F) << 8);
-                    if code0 >= self.symbol_count {
+                    if code0 >= symbol_count {
                         return Err(CodecError::CorruptBlock {
                             detail: "trailing U12 symbol code out of dictionary bounds",
                         });

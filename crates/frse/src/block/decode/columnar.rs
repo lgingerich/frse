@@ -75,7 +75,7 @@ fn decode_whole_dictionary_range(
         row_pos += take;
     }
 
-    let Some(needed) = total.checked_add(DECODE_BUFFER_PADDING) else {
+    let Some(needed) = total.checked_add(DECODE_BUFFER_PADDING as usize) else {
         panic!("decoded range buffer length overflow");
     };
     if out.len() < needed {
@@ -359,7 +359,7 @@ impl FrseBlock {
     /// `range.end > self.row_count()`.
     pub fn decode_range(
         &self,
-        range: Range<usize>,
+        range: Range<u32>,
         output: &mut Vec<u8>,
         row_offsets: &mut Vec<u32>,
     ) -> Result<(), CodecError> {
@@ -376,6 +376,7 @@ impl FrseBlock {
             self.decode_all(output, row_offsets);
             return Ok(());
         }
+        let range = range.start as usize..range.end as usize;
 
         match &self.data {
             BlockData::WholeDictionary {
@@ -387,7 +388,7 @@ impl FrseBlock {
                     anchors,
                     ids,
                     group_out_offsets,
-                    self.num_rows,
+                    self.num_rows as usize,
                     range,
                     output,
                     row_offsets,
@@ -405,7 +406,7 @@ impl FrseBlock {
                 for &offset in &row_out_offsets[range.start..=range.end] {
                     row_offsets.push(offset - base);
                 }
-                let Some(needed) = total.checked_add(DECODE_BUFFER_PADDING) else {
+                let Some(needed) = total.checked_add(DECODE_BUFFER_PADDING as usize) else {
                     return Err(CodecError::OffsetOverflow {
                         detail: "decoded byte length exceeds u32::MAX",
                     });
@@ -435,13 +436,17 @@ impl FrseBlock {
     /// Returns [`CodecError::Row`] wrapping [`RowError::OutOfBounds`] if `range` is output of bounds.
     pub fn copy_validity_range(
         &self,
-        range: Range<usize>,
+        range: Range<u32>,
         output: &mut Vec<u8>,
     ) -> Result<bool, CodecError> {
         if range.start > range.end || range.end > self.num_rows {
             return Err(RowError::out_of_bounds(range.end.max(range.start)).into());
         }
-        Ok(copy_validity_range(self.validity.as_deref(), range, output))
+        Ok(copy_validity_range(
+            self.validity.as_deref(),
+            range.start as usize..range.end as usize,
+            output,
+        ))
     }
 
     // ============================================================================================
@@ -471,11 +476,10 @@ impl FrseBlock {
 
         let mut total_u64 = 0u64;
         for &row_u32 in indices {
-            let row_idx = row_u32 as usize;
-            if row_idx >= self.num_rows {
-                return Err(RowError::out_of_bounds(row_idx).into());
+            if row_u32 >= self.num_rows {
+                return Err(RowError::out_of_bounds(row_u32).into());
             }
-            let len = self.row_byte_len(row_idx) as u64;
+            let len = self.row_byte_len(row_u32 as usize) as u64;
             total_u64 = total_u64
                 .checked_add(len)
                 .ok_or(CodecError::OffsetOverflow {
@@ -494,7 +498,7 @@ impl FrseBlock {
             output.clear();
             return Ok(());
         }
-        let Some(needed) = total.checked_add(DECODE_BUFFER_PADDING) else {
+        let Some(needed) = total.checked_add(DECODE_BUFFER_PADDING as usize) else {
             return Err(CodecError::OffsetOverflow {
                 detail: "decoded byte length exceeds u32::MAX",
             });
@@ -551,9 +555,8 @@ impl FrseBlock {
         output: &mut Vec<u8>,
     ) -> Result<bool, CodecError> {
         for &row_u32 in indices {
-            let row_idx = row_u32 as usize;
-            if row_idx >= self.num_rows {
-                return Err(RowError::out_of_bounds(row_idx).into());
+            if row_u32 >= self.num_rows {
+                return Err(RowError::out_of_bounds(row_u32).into());
             }
         }
         Ok(copy_validity_indices(

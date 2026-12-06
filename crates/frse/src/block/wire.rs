@@ -87,7 +87,7 @@ impl<'a> ReadOptions<'a> {
     /// Convenience setter for [`DecodeLimits::with_max_rows`].
     #[inline]
     #[must_use]
-    pub const fn with_max_rows(mut self, max_rows: usize) -> Self {
+    pub const fn with_max_rows(mut self, max_rows: u32) -> Self {
         self.limits = self.limits.with_max_rows(max_rows);
         self
     }
@@ -95,7 +95,7 @@ impl<'a> ReadOptions<'a> {
     /// Convenience setter for [`DecodeLimits::with_max_decoded_bytes`].
     #[inline]
     #[must_use]
-    pub const fn with_max_decoded_bytes(mut self, max_decoded_bytes: usize) -> Self {
+    pub const fn with_max_decoded_bytes(mut self, max_decoded_bytes: u32) -> Self {
         self.limits = self.limits.with_max_decoded_bytes(max_decoded_bytes);
         self
     }
@@ -198,7 +198,7 @@ impl HeaderFlags {
 #[derive(Debug, Clone, Copy)]
 pub(super) struct ParsedHeader<'a> {
     pub(super) flags: HeaderFlags,
-    pub(super) num_rows: usize,
+    pub(super) num_rows: u32,
     pub(super) has_nulls: bool,
     pub(super) has_checksum: bool,
     pub(super) anchor_front_coded: bool,
@@ -220,7 +220,7 @@ pub(super) fn parse_header(buf: &[u8]) -> Result<ParsedHeader<'_>, CodecError> {
     if (ext_flags & !EXT_KNOWN_MASK) != 0 {
         return Err(CodecError::InvalidHeader);
     }
-    let num_rows = u32::from_le_bytes([buf[7], buf[8], buf[9], buf[10]]) as usize;
+    let num_rows = u32::from_le_bytes([buf[7], buf[8], buf[9], buf[10]]);
     let has_nulls = (ext_flags & EXT_HAS_NULLS) != 0;
     let has_checksum = (ext_flags & EXT_HAS_CHECKSUM) != 0;
     let anchor_front_coded = (ext_flags & EXT_ANCHOR_FRONT_CODED) != 0;
@@ -233,8 +233,8 @@ pub(super) fn parse_header(buf: &[u8]) -> Result<ParsedHeader<'_>, CodecError> {
     let body = if has_checksum {
         if buf.len() < WIRE_MIN_CHECKSUMMED_BYTES {
             return Err(CodecError::Truncated {
-                expected: WIRE_MIN_CHECKSUMMED_BYTES,
-                actual: buf.len(),
+                expected: WIRE_MIN_CHECKSUMMED_BYTES as u64,
+                actual: buf.len() as u64,
             });
         }
         &buf[..buf.len() - WIRE_CHECKSUM_BYTES]
@@ -310,7 +310,7 @@ impl FrseBlock {
     /// Guaranteed invariant: `self.to_bytes().len() == self.compressed_bytes()`.
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.wire_bytes.max(64));
+        let mut out = Vec::with_capacity((self.wire_bytes as usize).max(64));
         self.write_wire_body(&mut out);
         if self.has_checksum {
             let checksum = crc32c(&out);
@@ -319,12 +319,12 @@ impl FrseBlock {
         out
     }
 
-    pub(super) fn compute_wire_bytes(&self) -> usize {
+    pub(super) fn compute_wire_bytes(&self) -> u64 {
         let mut sink = CountingSink::default();
         self.write_wire_body(&mut sink);
         sink.0
             + if self.has_checksum {
-                WIRE_CHECKSUM_BYTES
+                WIRE_CHECKSUM_BYTES as u64
             } else {
                 0
             }
@@ -367,7 +367,7 @@ impl FrseBlock {
         out.push_byte(WIRE_VERSION);
         out.push_byte(flags.encode());
         out.push_byte(ext_flags);
-        out.write_u32_le(self.num_rows as u32);
+        out.write_u32_le(self.num_rows);
 
         // 0. Optional validity bitmap (`ceil(num_rows / 8)` bytes, Arrow LSB-first).
         if let Some(validity_bytes) = &self.validity {
@@ -430,7 +430,7 @@ impl FrseBlock {
                         }
                     }
                 }
-                write_residuals_wire(residuals, row_out_offsets, self.num_rows, out);
+                write_residuals_wire(residuals, row_out_offsets, self.num_rows as usize, out);
             }
         }
     }
@@ -448,13 +448,14 @@ impl FrseBlock {
     pub fn from_bytes(bytes: &[u8], options: &ReadOptions<'_>) -> Result<Self, CodecError> {
         let header = parse_header_and_verify_checksum(bytes)?;
         let flags = header.flags;
-        let num_rows = header.num_rows;
         let limits = options.limits;
-        if num_rows > limits.max_rows {
+        if header.num_rows > limits.max_rows {
             return Err(CodecError::LimitExceeded {
                 detail: "num_rows exceeds DecodeLimits::max_rows",
             });
         }
+        let num_rows = header.num_rows as usize;
+        let max_decoded_bytes = limits.max_decoded_bytes as usize;
 
         let mut reader = WireReader::new(header.body);
         let _header_bytes = reader.read_bytes(WIRE_HEADER_BYTES)?;
@@ -484,7 +485,7 @@ impl FrseBlock {
                 num_rows,
                 flags.anchor_wire_compressed,
                 header.anchor_front_coded,
-                limits.max_decoded_bytes,
+                max_decoded_bytes,
                 symbol_table.as_deref(),
             )?)
         } else {
@@ -503,13 +504,13 @@ impl FrseBlock {
                 &anchors,
                 num_rows,
                 validity_ref,
-                limits.max_decoded_bytes,
+                max_decoded_bytes,
             )?;
             let block = Self {
-                num_rows,
-                total_raw_bytes,
+                num_rows: header.num_rows,
+                total_raw_bytes: total_raw_bytes as u32,
                 validity,
-                null_count,
+                null_count: null_count as u32,
                 has_checksum: header.has_checksum,
                 zone_map: OnceLock::new(),
                 symbol_table,
@@ -519,9 +520,9 @@ impl FrseBlock {
                     ids,
                     group_out_offsets,
                 },
-                wire_bytes: bytes.len(),
+                wire_bytes: bytes.len() as u64,
             };
-            debug_assert_eq!(block.compute_wire_bytes(), bytes.len());
+            debug_assert_eq!(block.compute_wire_bytes(), bytes.len() as u64);
             return Ok(block);
         }
 
@@ -533,21 +534,21 @@ impl FrseBlock {
             validity_ref,
             symbol_table.as_ref(),
             radix_header,
-            limits.max_decoded_bytes,
+            max_decoded_bytes,
         )?;
         let block = Self {
-            num_rows,
-            total_raw_bytes,
+            num_rows: header.num_rows,
+            total_raw_bytes: total_raw_bytes as u32,
             validity,
-            null_count,
+            null_count: null_count as u32,
             has_checksum: header.has_checksum,
             zone_map: OnceLock::new(),
             symbol_table,
             external_seed_fingerprint,
             data,
-            wire_bytes: bytes.len(),
+            wire_bytes: bytes.len() as u64,
         };
-        debug_assert_eq!(block.compute_wire_bytes(), bytes.len());
+        debug_assert_eq!(block.compute_wire_bytes(), bytes.len() as u64);
         Ok(block)
     }
 }
@@ -606,7 +607,7 @@ fn read_framed_body(
     max_decoded_bytes: usize,
 ) -> Result<(BlockData, usize), CodecError> {
     let flags = header.flags;
-    let num_rows = header.num_rows;
+    let num_rows = header.num_rows as usize;
     let row_out_offsets = read_packed_u32_lens(&mut reader, num_rows)?;
     let total_raw_bytes = row_out_offsets[num_rows] as usize;
     if total_raw_bytes > max_decoded_bytes {
@@ -1049,7 +1050,7 @@ fn read_front_coded_anchor_table(
             });
         }
         let suf_padded = total_suffix_bytes
-            .checked_add(DECODE_BUFFER_PADDING)
+            .checked_add(DECODE_BUFFER_PADDING as usize)
             .ok_or(CodecError::CorruptBlock {
                 detail: "anchor table length overflow",
             })?;
@@ -1068,12 +1069,11 @@ fn read_front_coded_anchor_table(
         (raw_wire, None)
     };
 
-    let padded =
-        raw_anchor_bytes
-            .checked_add(DECODE_BUFFER_PADDING)
-            .ok_or(CodecError::CorruptBlock {
-                detail: "anchor table length overflow",
-            })?;
+    let padded = raw_anchor_bytes
+        .checked_add(DECODE_BUFFER_PADDING as usize)
+        .ok_or(CodecError::CorruptBlock {
+            detail: "anchor table length overflow",
+        })?;
     let mut data = vec![0u8; padded];
 
     let len0 = offsets[1] as usize;
@@ -1116,7 +1116,7 @@ fn read_front_coded_anchor_table(
         hashes: OnceLock::new(),
         wire_compressed: wire_compressed_buf,
         front_coded_lcp_wire: Some(front_coded_lcp_wire),
-        max_len,
+        max_len: max_len as u32,
     })
 }
 
@@ -1198,11 +1198,11 @@ pub(super) fn read_anchor_table(
                 detail: "symbol payload decoded length does not match row length",
             });
         }
-        let padded = raw_anchor_bytes.checked_add(DECODE_BUFFER_PADDING).ok_or(
-            CodecError::CorruptBlock {
+        let padded = raw_anchor_bytes
+            .checked_add(DECODE_BUFFER_PADDING as usize)
+            .ok_or(CodecError::CorruptBlock {
                 detail: "anchor table length overflow",
-            },
-        )?;
+            })?;
         let mut buf = vec![0u8; padded];
         dict.decode_checked(raw_wire, raw_anchor_bytes, &mut buf)?;
         (buf, Some(raw_wire.to_vec()))
@@ -1212,11 +1212,11 @@ pub(super) fn read_anchor_table(
                 detail: "uncompressed anchor payload length mismatch",
             });
         }
-        let padded = raw_anchor_bytes.checked_add(DECODE_BUFFER_PADDING).ok_or(
-            CodecError::CorruptBlock {
+        let padded = raw_anchor_bytes
+            .checked_add(DECODE_BUFFER_PADDING as usize)
+            .ok_or(CodecError::CorruptBlock {
                 detail: "anchor table length overflow",
-            },
-        )?;
+            })?;
         let mut buf = Vec::with_capacity(padded);
         buf.extend_from_slice(raw_wire);
         buf.resize(padded, 0);
@@ -1239,7 +1239,7 @@ pub(super) fn read_anchor_table(
         hashes: OnceLock::new(),
         wire_compressed: wire_compressed_buf,
         front_coded_lcp_wire: None,
-        max_len,
+        max_len: max_len as u32,
     })
 }
 

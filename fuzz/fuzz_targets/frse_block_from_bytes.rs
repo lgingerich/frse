@@ -22,7 +22,7 @@ fuzz_target!(|data: &[u8]| {
             let mut decoded_offsets = Vec::new();
             block.decode_all(&mut decoded_data, &mut decoded_offsets);
             if let Some(export) = block.as_whole_dictionary() {
-                let mut ids = vec![0u32; num_rows];
+                let mut ids = vec![0u32; num_rows as usize];
                 export
                     .unpack_ids(&mut ids)
                     .expect("ids holds num_rows entries");
@@ -32,12 +32,10 @@ fuzz_target!(|data: &[u8]| {
             let sample_indices: Vec<u32> = [0, num_rows / 2, num_rows.saturating_sub(1)]
                 .into_iter()
                 .filter(|&row_idx| row_idx < num_rows)
-                .map(|row_idx| row_idx as u32)
                 .collect();
             let _ = block.decode_indices(&sample_indices, &mut decoded_data, &mut decoded_offsets);
             let mut scratch = vec![0u8; 256];
-            for &row_idx_u32 in &sample_indices {
-                let row_idx = row_idx_u32 as usize;
+            for &row_idx in &sample_indices {
                 let _ = block.decode_row_exact(row_idx, &mut scratch);
                 let _ = block.hash_row(row_idx);
                 let _ = block.byte_len(row_idx);
@@ -45,12 +43,7 @@ fuzz_target!(|data: &[u8]| {
                 let _ = block.compare_rows(0, row_idx);
             }
             // Ids at and past the end, and a too-small buffer, must be rejected without panicking.
-            for row_idx in [
-                num_rows,
-                num_rows + 1,
-                num_rows.div_ceil(64) * 64,
-                usize::MAX,
-            ] {
+            for row_idx in [num_rows, num_rows + 1, num_rows.div_ceil(64) * 64, u32::MAX] {
                 assert!(block.byte_len(row_idx).is_err());
                 assert!(block.is_valid(row_idx).is_err());
                 assert!(block.eq(row_idx, b"a").is_err());

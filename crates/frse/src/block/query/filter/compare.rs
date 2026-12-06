@@ -123,7 +123,7 @@ impl FrseBlock {
         selection_mask: Option<&[u64]>,
         output_bitmap: &mut Vec<u64>,
     ) {
-        if !init_bitmap(output_bitmap, self.num_rows) || self.valid_count() == 0 {
+        if !init_bitmap(output_bitmap, self.num_rows as usize) || self.valid_count() == 0 {
             return;
         }
         match lower.cmp(upper) {
@@ -145,7 +145,11 @@ impl FrseBlock {
                 return;
             }
         }
-        let active_rows = ActiveRows::new(selection_mask, self.validity.as_deref(), self.num_rows);
+        let active_rows = ActiveRows::new(
+            selection_mask,
+            self.validity.as_deref(),
+            self.num_rows as usize,
+        );
         if let BlockData::WholeDictionary { anchors, ids, .. } = &self.data {
             let lo = anchors.partition_point(|anchor_slice| {
                 if inclusive_lower {
@@ -193,10 +197,14 @@ impl FrseBlock {
         selection_mask: Option<&[u64]>,
         output_bitmap: &mut Vec<u64>,
     ) {
-        if !init_bitmap(output_bitmap, self.num_rows) || self.valid_count() == 0 {
+        if !init_bitmap(output_bitmap, self.num_rows as usize) || self.valid_count() == 0 {
             return;
         }
-        let active_rows = ActiveRows::new(selection_mask, self.validity.as_deref(), self.num_rows);
+        let active_rows = ActiveRows::new(
+            selection_mask,
+            self.validity.as_deref(),
+            self.num_rows as usize,
+        );
         if bound.is_empty() {
             match op {
                 CompareOp::Lt => {}
@@ -298,7 +306,7 @@ impl FrseBlock {
                     let anchor_slice = prefix_frame.anchors.slice(group_idx);
                     let anchor_lcp = lcp_len(anchor_slice, bound);
                     let base_row = group_idx * 8;
-                    let end_row = (base_row + 8).min(self.num_rows);
+                    let end_row = (base_row + 8).min(self.num_rows as usize);
                     for (row_offset, &prefix_len_u8) in
                         prefix_lens[base_row..end_row].iter().enumerate()
                     {
