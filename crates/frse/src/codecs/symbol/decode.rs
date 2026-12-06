@@ -18,7 +18,7 @@ use std::ops::Range;
 
 use fearless_simd::{Simd, prelude::*, u8x16};
 
-use super::{MAX_PHRASE_LEN, MAX_SYMS, SymbolTable, SymbolWidth};
+use super::{MAX_PHRASE_LEN, MAX_SYMS, SymbolTable, SymbolWidth, u12_byte_offset};
 use crate::config::RESIDUAL_PADDING_BYTES;
 use crate::errors::CodecError;
 use crate::util::narrow;
@@ -364,7 +364,7 @@ impl SymbolTable {
         let mask = N - 1;
         let mut token_idx = token_start;
         let bit_shift = (token_idx & 1) * 4;
-        let mut byte_pos = (token_idx * 3) >> 1;
+        let mut byte_pos = u12_byte_offset(token_idx);
         let mut pos = 0usize;
         while token_idx + 4 <= token_end
             && let Some(chunk) = payload
@@ -412,7 +412,7 @@ impl SymbolTable {
         let mask = N - 1;
         let mut token_idx = token_start;
         let bit_shift = (token_idx & 1) * 4;
-        let mut byte_pos = (token_idx * 3) >> 1;
+        let mut byte_pos = u12_byte_offset(token_idx);
         let mut pos = 0usize;
         while token_idx + 4 <= token_end
             && let Some(chunk) = payload
@@ -562,7 +562,7 @@ impl SymbolTable {
         let mask = N - 1;
         let mut token_idx = token_start;
         let bit_shift = (token_idx & 1) * 4;
-        let mut byte_pos = (token_idx * 3) >> 1;
+        let mut byte_pos = u12_byte_offset(token_idx);
         let mut pos = 0usize;
         while token_idx + 4 <= token_end
             && let Some(chunk) = payload
@@ -753,7 +753,7 @@ impl SymbolTable {
             if quad_count == 0 {
                 return &[];
             }
-            let byte_start = (token_start * 3) >> 1;
+            let byte_start = u12_byte_offset(token_start);
             let byte_end = (byte_start + quad_count * 6 + 2).min(payload.len());
             &payload[byte_start..byte_end]
         };
@@ -819,6 +819,9 @@ impl SymbolTable {
             byte3 += 6;
         }
 
+        // Exact division: every lane advanced from 0 in whole 6-byte quads (4 tokens). Not
+        // asserted: an assert here, or a shared quad counter, shifts code layout and cost ~18%
+        // on the unrelated 7_Utf8Multibyte `starts_with` benchmark.
         self.finish_u12_quarter_tier::<S, N>(
             simd,
             payload,
@@ -899,7 +902,7 @@ impl SymbolTable {
         // Trusted-stream mask: a no-op on validated codes (see the `decode.rs` module docs).
         let mask = N - 1;
         let bit_shift = (token_idx & 1) * 4;
-        let mut byte_pos = (token_idx * 3) >> 1;
+        let mut byte_pos = u12_byte_offset(token_idx);
         while token_idx + 4 <= token_end
             && let Some(chunk) = payload
                 .get(byte_pos..)
@@ -957,7 +960,7 @@ impl SymbolTable {
 /// Branchless single 12-bit token read at arbitrary (even or odd) token index `token_idx`.
 #[inline(always)]
 pub(super) fn read_u12_token(payload: &[u8], token_idx: usize) -> usize {
-    let byte_pos = (token_idx * 3) >> 1;
+    let byte_pos = u12_byte_offset(token_idx);
     let word = u16::from_le_bytes([payload[byte_pos], payload[byte_pos + 1]]);
     usize::from((word >> ((token_idx & 1) * 4)) & 0x0FFF)
 }

@@ -2,7 +2,7 @@
 //! or bit-packed).
 
 use crate::errors::CodecError;
-use crate::util::bitmap::BITMAP_WORD_BITS;
+use crate::util::bitmap::{BITMAP_WORD_BITS, BYTE_BIT_MASK, BYTE_SHIFT};
 use crate::util::wire::{WireReader, WireSink};
 use crate::util::{low_u32, narrow, shrink_if_oversized};
 
@@ -231,7 +231,7 @@ struct ParsedMiniBlockWire<'a> {
 fn read_group_kind_tag(kind_bytes: &[u8], group_idx: usize, has_sparse: bool) -> u8 {
     if has_sparse {
         (kind_bytes[group_idx >> 2] >> ((group_idx & 3) * 2)) & 0x03
-    } else if ((kind_bytes[group_idx >> 3] >> (group_idx & 7)) & 1) != 0 {
+    } else if ((kind_bytes[group_idx >> BYTE_SHIFT] >> (group_idx & BYTE_BIT_MASK)) & 1) != 0 {
         GROUP_KIND_CONST
     } else {
         GROUP_KIND_PACKED
@@ -278,7 +278,7 @@ fn parse_classic_wire<'a>(
 ) -> Result<ParsedMiniBlockWire<'a>, CodecError> {
     let width = usize::from(bit_width);
     let const_bitmap = reader.read_bytes(group_count.div_ceil(8))?;
-    let tail_bits = group_count & 7;
+    let tail_bits = group_count & BYTE_BIT_MASK;
     if tail_bits != 0
         && const_bitmap
             .last()
@@ -303,7 +303,8 @@ fn parse_classic_wire<'a>(
         0usize
     } else {
         let last_group = group_count - 1;
-        let last_is_const = ((const_bitmap[last_group >> 3] >> (last_group & 7)) & 1) != 0;
+        let last_is_const =
+            ((const_bitmap[last_group >> BYTE_SHIFT] >> (last_group & BYTE_BIT_MASK)) & 1) != 0;
         let full_packed = if last_is_const {
             packed_group_count
         } else {
@@ -693,8 +694,8 @@ impl MiniBlockIds {
             );
         }
         let bit_offset = packed_lane * width;
-        let base = self.group_offsets[group_idx] as usize + (bit_offset >> 3);
-        let shift = bit_offset & 7;
+        let base = self.group_offsets[group_idx] as usize + (bit_offset >> BYTE_SHIFT);
+        let shift = bit_offset & BYTE_BIT_MASK;
         let packed = &self.packed_data;
         let word = u64::from_le_bytes([
             packed[base],
@@ -756,8 +757,8 @@ impl MiniBlockIds {
             let data = &self.packed_data[base..];
             let mut bit_pos = 0usize;
             for lane in (0..MINI_BLOCK_ROWS).step_by(4) {
-                let byte_offset = bit_pos >> 3;
-                let shift = bit_pos & 7;
+                let byte_offset = bit_pos >> BYTE_SHIFT;
+                let shift = bit_pos & BYTE_BIT_MASK;
                 let word = if byte_offset + 8 <= data.len() {
                     u64::from_le_bytes([
                         data[byte_offset],
@@ -1242,7 +1243,7 @@ fn sum_packed_slice_lengths(
         return Ok(total_bytes);
     }
 
-    let trailing_bits = (count * width) & 7;
+    let trailing_bits = (count * width) & BYTE_BIT_MASK;
     if trailing_bits != 0
         && group_slice
             .last()
@@ -1316,7 +1317,7 @@ fn validate_raw_packed_groups(
             continue;
         };
         let total_bits = count * width;
-        let trailing_bits = total_bits & 7;
+        let trailing_bits = total_bits & BYTE_BIT_MASK;
         if trailing_bits != 0 {
             let group_offset = group_offsets[group_idx] as usize;
             let bytes = total_bits.div_ceil(8);

@@ -9,7 +9,7 @@ use std::cmp::Ordering;
 use std::ops::ControlFlow;
 
 use super::decode::{read_u12_token, unpack_u12_pair};
-use super::{MAX_SYMS, SymbolStream, SymbolTable, SymbolWidth};
+use super::{MAX_SYMS, SymbolStream, SymbolTable, SymbolWidth, u12_byte_offset};
 use crate::config::DECODE_BUFFER_PADDING;
 use crate::util::bitmap::{ActiveRows, BITMAP_WORD_BITS, set_bit};
 use crate::util::bytes::{
@@ -221,7 +221,7 @@ impl NfaFilter {
         let mask = N - 1;
         let mut hit = 0u32;
         let bit_shift = (token_idx & 1) * 4;
-        let mut byte_pos = (token_idx * 3) >> 1;
+        let mut byte_pos = u12_byte_offset(token_idx);
         while token_idx + 4 <= token_end
             && let Some(chunk) = payload
                 .get(byte_pos..)
@@ -1060,7 +1060,7 @@ fn try_for_each_symbol_phrase<T>(
                 visitor(dict.phrase(read_u12_token(payload, token_idx)))?;
                 token_idx += 1;
             }
-            let mut byte_pos = (token_idx * 3) >> 1;
+            let mut byte_pos = u12_byte_offset(token_idx);
             while token_idx + 2 <= token_end {
                 let (code0, code1) = unpack_u12_pair([
                     payload[byte_pos],

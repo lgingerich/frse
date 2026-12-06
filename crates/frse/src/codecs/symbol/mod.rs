@@ -143,6 +143,14 @@ impl<'a> SymbolStream<'a> {
 /// records its 128-bit [`fingerprint`](Self::fingerprint) so mismatched seeds fail fast with
 /// [`CodecError::SeedMismatch`](crate::CodecError::SeedMismatch).
 ///
+/// Byte offset of `U12` token `token_index` in a packed payload (12 bits per token).
+///
+/// Floor division on purpose: an odd token starts at the high nibble of the byte this returns.
+#[inline(always)]
+pub(super) const fn u12_byte_offset(token_index: usize) -> usize {
+    token_index * 3 / 2
+}
+
 /// Dictionaries trained with [`SymbolWidth::U12`] include fallback entries for all 256 single-byte
 /// values (`0..=255`) so unseen bytes on future pages never trigger per-page fallback training.
 /// On [`from_bytes`](Self::from_bytes), the encoder lookup table is constructed lazily on first
@@ -233,6 +241,7 @@ impl SymbolTable {
     pub(crate) const fn max_decoded_bytes(&self, compressed_len: usize) -> u64 {
         let max_tokens = match self.width {
             SymbolWidth::U8 => compressed_len as u64,
+            // Floor: a trailing partial 12-bit slot is padding, not a token.
             SymbolWidth::U12 => ((compressed_len as u64) * 2) / 3,
         };
         // Saturating keeps this an upper bound; only a payload near 2^60 bytes reaches it.

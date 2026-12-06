@@ -12,7 +12,14 @@ const BITMAP_WORD_SHIFT: usize = 6;
 /// Bitmask for a row's bit position inside its `u64` bitmap word (`BITMAP_WORD_BITS - 1`).
 const BITMAP_WORD_MASK: usize = BITMAP_WORD_BITS - 1;
 
+/// Base-2 logarithm of `u8::BITS` (`bit_idx >> BYTE_SHIFT` gives the byte holding the bit).
+pub(crate) const BYTE_SHIFT: usize = 3;
+/// Bitmask for a bit's position inside its byte (`u8::BITS - 1`).
+pub(crate) const BYTE_BIT_MASK: usize = 7;
+
 const _: () = assert!(BITMAP_WORD_BITS == (1usize << BITMAP_WORD_SHIFT));
+const _: () =
+    assert!(u8::BITS as usize == 1 << BYTE_SHIFT && BYTE_BIT_MASK == (1 << BYTE_SHIFT) - 1);
 const _: () = assert!(BITMAP_WORD_MASK == BITMAP_WORD_BITS - 1);
 
 /// Clear and zero-initialize `bitmap` to hold `num_rows` bits; returns `true` iff `num_rows > 0`.
@@ -56,7 +63,9 @@ pub(crate) const fn word_tail_mask(count: usize) -> u64 {
 pub(crate) fn is_valid_bit(validity: Option<&[u8]>, row_id: usize) -> bool {
     match validity {
         None => true,
-        Some(validity_bytes) => ((validity_bytes[row_id >> 3] >> (row_id & 7)) & 1) != 0,
+        Some(validity_bytes) => {
+            ((validity_bytes[row_id >> BYTE_SHIFT] >> (row_id & BYTE_BIT_MASK)) & 1) != 0
+        }
     }
 }
 
@@ -244,7 +253,7 @@ pub(crate) fn normalize_validity(
         });
     }
     let mut bytes = raw[..required_bytes].to_vec();
-    let tail_bits = num_rows & 7;
+    let tail_bits = (num_rows as usize) & BYTE_BIT_MASK;
     if tail_bits != 0 {
         bytes[required_bytes - 1] &= (1u8 << tail_bits) - 1;
     }
@@ -285,8 +294,8 @@ pub(crate) fn copy_validity_range(
     );
     let out_bytes = len.div_ceil(8);
     out.resize(out_bytes, 0);
-    let bit_shift = range.start & 7;
-    let byte_start = range.start >> 3;
+    let bit_shift = range.start & BYTE_BIT_MASK;
+    let byte_start = range.start >> BYTE_SHIFT;
     if bit_shift == 0 {
         out.copy_from_slice(&validity_bytes[byte_start..byte_start + out_bytes]);
     } else {
@@ -303,7 +312,7 @@ pub(crate) fn copy_validity_range(
             *dst = low_bits | high_bits;
         }
     }
-    let tail_bits = len & 7;
+    let tail_bits = len & BYTE_BIT_MASK;
     if tail_bits != 0 {
         out[out_bytes - 1] &= (1u8 << tail_bits) - 1;
     }
@@ -339,8 +348,8 @@ pub(crate) fn copy_validity_indices(
     for (out_pos, &row) in indices.iter().enumerate() {
         let row_idx = row as usize;
         assert!(row_idx < num_rows, "the caller bounds-checked every index");
-        if ((validity_bytes[row_idx >> 3] >> (row_idx & 7)) & 1) != 0 {
-            out[out_pos >> 3] |= 1u8 << (out_pos & 7);
+        if ((validity_bytes[row_idx >> BYTE_SHIFT] >> (row_idx & BYTE_BIT_MASK)) & 1) != 0 {
+            out[out_pos >> BYTE_SHIFT] |= 1u8 << (out_pos & BYTE_BIT_MASK);
         } else {
             any_null = true;
         }

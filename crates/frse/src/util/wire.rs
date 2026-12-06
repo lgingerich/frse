@@ -11,6 +11,7 @@
 use std::sync::OnceLock;
 
 use crate::errors::CodecError;
+use crate::util::bitmap::{BYTE_BIT_MASK, BYTE_SHIFT};
 use crate::util::{f64_to_usize, narrow, u64_to_usize};
 
 /// Number of integers per packed FOR mini-block group (`64`, matching `MINI_BLOCK_ROWS` and
@@ -976,7 +977,7 @@ fn unpack_deltas_checked(
         total_bits.div_ceil(8),
         "parse_group borrows exactly ceil(count * bw / 8) packed bytes"
     );
-    let tail_bits: u32 = narrow(total_bits & 7);
+    let tail_bits: u32 = narrow(total_bits & BYTE_BIT_MASK);
     if tail_bits != 0 && packed[packed.len() - 1] >> tail_bits != 0 {
         return Err(CodecError::CorruptBlock {
             detail: "packed integer group has non-zero padding bits",
@@ -1322,8 +1323,8 @@ fn read_packed_lane(bw: u8, packed: &[u8], lane: usize) -> u32 {
                 bit_pos + bw_usize <= packed.len() * 8,
                 "callers check lane < group_len, so the lane's bits lie inside packed"
             );
-            let byte_pos = bit_pos >> 3;
-            let bit_shift: u32 = narrow(bit_pos & 7);
+            let byte_pos = bit_pos >> BYTE_SHIFT;
+            let bit_shift: u32 = narrow(bit_pos & BYTE_BIT_MASK);
             let mask = (1u64 << u32::from(bw)) - 1;
             let avail = (packed.len() - byte_pos).min(5);
             let mut word = 0u64;

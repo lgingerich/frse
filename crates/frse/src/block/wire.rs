@@ -19,7 +19,7 @@ use crate::codecs::radix::{Alphabet16, Alphabet64, RadixExceptions, SkeletonTemp
 use crate::codecs::symbol::{SeedDictionary, SymbolTable};
 use crate::config::{DECODE_BUFFER_PADDING, DecodeLimits, RESIDUAL_PADDING_BYTES};
 use crate::errors::CodecError;
-use crate::util::bitmap::{is_valid_bit, validity_word};
+use crate::util::bitmap::{BYTE_BIT_MASK, is_valid_bit, validity_word};
 use crate::util::crc32c::crc32c;
 use crate::util::wire::{
     BorrowedPackedU32, CountingSink, WireReader, WireSink, read_packed_u16_slice,
@@ -281,7 +281,7 @@ pub(super) fn validate_borrowed_validity(raw: &[u8], num_rows: usize) -> Result<
             detail: "EXT_HAS_NULLS flag set on empty block",
         });
     }
-    let tail_bits = num_rows & 7;
+    let tail_bits = num_rows & BYTE_BIT_MASK;
     if tail_bits != 0 {
         let last_byte = raw[raw.len() - 1];
         if (last_byte >> tail_bits) != 0 {

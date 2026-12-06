@@ -220,6 +220,7 @@ impl FrseBlock {
                     let first_nibble = alphabet.inverse[usize::from(prefix_needle[0])];
                     let mut packed_prefix = Vec::with_capacity(prefix_len.div_ceil(2));
                     alphabet.encode(prefix_needle, &mut packed_prefix);
+                    // Floor: an odd prefix ends in a half byte, compared separately.
                     let full_bytes = prefix_len / 2;
                     active_rows.for_each(|row_idx| {
                         let (payload_start, payload_end) =
@@ -285,6 +286,7 @@ impl FrseBlock {
         let prefix_len = prefix_needle.len();
         if alphabet.covers(prefix_needle) {
             let first_digit = alphabet.inverse[usize::from(prefix_needle[0])];
+            // Floor: whole 4-digit groups pack into 3 bytes; the tail is compared separately.
             let full_bytes = (prefix_len / 4) * 3;
             let tail_start = prefix_len & !3;
             let mut packed_prefix = Vec::with_capacity((prefix_len * 6).div_ceil(8));

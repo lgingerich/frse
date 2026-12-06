@@ -32,7 +32,8 @@ pub(crate) fn lcp_len(left: &[u8], right: &[u8]) -> usize {
         ]);
         let diff = left_word ^ right_word;
         if diff != 0 {
-            return offset + (diff.trailing_zeros() >> 3) as usize;
+            // Floor: the first differing bit's byte is the first differing byte.
+            return offset + (diff.trailing_zeros() / u8::BITS) as usize;
         }
         offset += 8;
     }

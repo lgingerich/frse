@@ -302,9 +302,8 @@ fn make_token_balanced_prefix_quarters<'a>(
     if total_tokens >= 64 {
         let split1 = offsets.partition_point(|&offset| (offset as usize) < total_tokens / 4) & !7;
         let split2 = offsets.partition_point(|&offset| (offset as usize) < total_tokens / 2) & !7;
-        let split3 = offsets.partition_point(|&offset| {
-            (offset as usize) < (((total_tokens as u64) * 3) / 4) as usize
-        }) & !7;
+        let split3 =
+            offsets.partition_point(|&offset| (offset as usize) < total_tokens * 3 / 4) & !7;
         if split1 > 0 && split2 > split1 && split3 > split2 && split3 < num_rows {
             return Some(make_quarters(
                 out,

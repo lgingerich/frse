@@ -21,6 +21,7 @@ pub(crate) use encode::{
 pub(crate) use query::{NibbleNeedleSimd, nibble16_compressed_contains_simd};
 
 use crate::errors::CodecError;
+use crate::util::bitmap::{BYTE_BIT_MASK, BYTE_SHIFT};
 use crate::util::bytes::mask_popcount;
 use crate::util::wire::{
     CountingSink, WireReader, WireSink, read_packed_u32_lens, read_packed_u32_slice,
@@ -128,6 +129,7 @@ impl Alphabet16 {
         decoded_len: usize,
         digits: usize,
     ) -> bool {
+        // Odd length: byte `decoded_len / 2` (floor) holds the last nibble and must pad with 0.
         if decoded_len % 2 == 1
             && compressed
                 .get(decoded_len / 2)
@@ -147,9 +149,9 @@ impl Alphabet64 {
     #[inline(always)]
     #[must_use]
     pub(crate) fn byte_at(&self, compressed: &[u8], char_idx: usize) -> u8 {
-        let bit_offset = (char_idx as u64) * 6;
-        let byte_idx = (bit_offset >> 3) as usize;
-        let shift = (bit_offset & 7) as u32;
+        let bit_offset = char_idx * 6;
+        let byte_idx = bit_offset >> BYTE_SHIFT;
+        let shift = bit_offset & BYTE_BIT_MASK;
         let low = u16::from(compressed[byte_idx]);
         // A digit with `shift <= 2` lies wholly in `low`; only then can `byte_idx` be the last
         // byte, and the 0 fills bits the `& 0x3F` mask discards. Otherwise the next byte exists.
@@ -167,7 +169,7 @@ impl Alphabet64 {
         decoded_len: usize,
         digits: usize,
     ) -> bool {
-        let tail_bits = (((decoded_len as u64) * 6) & 7) as u32;
+        let tail_bits = (decoded_len * 6) & BYTE_BIT_MASK;
         if tail_bits != 0
             && compressed
                 .last()
@@ -177,9 +179,9 @@ impl Alphabet64 {
         }
         digits >= 64
             || (0..decoded_len).all(|char_idx| {
-                let bit_offset = (char_idx as u64) * 6;
-                let byte_idx = (bit_offset >> 3) as usize;
-                let shift = (bit_offset & 7) as u32;
+                let bit_offset = char_idx * 6;
+                let byte_idx = bit_offset >> BYTE_SHIFT;
+                let shift = bit_offset & BYTE_BIT_MASK;
                 let low = u16::from(compressed[byte_idx]);
                 // As in `byte_at`: the 0 only fills bits the `& 0x3F` mask discards.
                 let high = u16::from(compressed.get(byte_idx + 1).copied().unwrap_or(0));

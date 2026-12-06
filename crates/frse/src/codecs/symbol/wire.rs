@@ -6,6 +6,7 @@ use std::sync::{Arc, OnceLock};
 use super::decode::{read_u12_token, unpack_u12_pair};
 use super::{
     MAX_PHRASE_LEN, MAX_SYMS, SeedDictionary, SymbolTable, SymbolWidth, symbol_table_capacity,
+    u12_byte_offset,
 };
 use crate::errors::CodecError;
 use crate::util::bytes::siphash24_128;
@@ -331,7 +332,7 @@ impl SymbolTable {
                         decoded += u64::from(self.lens_pad[code]);
                         token_idx += 1;
                     }
-                    let mut byte_pos = (((token_idx as u64) * 3) >> 1) as usize;
+                    let mut byte_pos = u12_byte_offset(token_idx);
                     while token_idx + 2 <= token_end {
                         let (code0, code1) = unpack_u12_pair([
                             payload[byte_pos],

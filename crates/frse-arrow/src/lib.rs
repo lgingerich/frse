@@ -712,7 +712,7 @@ fn extract_arrow_validity(nulls: Option<&NullBuffer>, len: usize) -> Option<Vec<
     let mut packed = vec![0u8; byte_len];
     for row_idx in 0..len {
         if null_buf.is_valid(row_idx) {
-            packed[row_idx >> 3] |= 1u8 << (row_idx & 7);
+            packed[row_idx / 8] |= 1u8 << (row_idx % 8);
         }
     }
     Some(packed)
