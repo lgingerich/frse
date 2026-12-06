@@ -56,29 +56,33 @@ re-asking.
 
 ## Progress metrics
 
-Baseline is commit `b29d4ab`. "Target" is the end state.
+Baseline is commit `b29d4ab`. "Target" is the end state. "After P1" is `main` after the Phase 1
+commits, measured with the commands below; the function-length, parameter, `shadow_reuse`, and library
+long-line rows re-measure at `b29d4ab` as 58 / 43 / 50 / 107 with these exact commands, so compare
+"After P1" against those rather than the original Baseline column for those rows. "—" means not
+re-measured.
 
-| Metric | Baseline | Target | How to measure |
-|---|---:|---:|---|
-| Runtime asserts in library code | 6 (5 debug-only) | ≥ 2 × non-trivial fn count, on average | `grep -rcE '\b(debug_)?assert(_eq\|_ne)?!'`, excluding test modules |
-| Library functions | 758 | — | |
-| Functions over 70 lines | 68 | 0 | `CLIPPY_CONF_DIR=.clippy-strict cargo clippy -p frse -p frse-arrow --lib -- -W clippy::too_many_lines` |
-| Functions with ≥ 7 parameters | 26 | 0 | `CLIPPY_CONF_DIR=.clippy-strict cargo clippy -p frse -p frse-arrow --lib -- -W clippy::too_many_arguments` |
-| Structs with `usize` fields | 25 | 0 | P4.01 list |
-| Possibly truncating, wrapping, or sign-losing casts | 269 | 0 | `cargo clippy -p frse -p frse-arrow --lib -- -W clippy::cast_possible_truncation -W clippy::cast_possible_wrap -W clippy::cast_sign_loss` |
-| Integer divisions without stated intent | 57 | 0 (audited in P4.03) | `-W clippy::integer_division` |
-| Shadowed bindings (`unrelated` / `reuse`) | 6 / 44 | 0 / confusing sites cleaned | `-W clippy::shadow_unrelated` (`-W clippy::shadow_reuse` for audit only) |
-| `if` lines with `&&` or `\|\|` | 185 | Only commented short-circuit bounds checks or simple 2-term guards | P8 table |
-| `else if` | 75 | Every chain ends in a considered `else` (or `match`) | P8 table |
-| `if !` | 105 | Early-return guards and justified checks only | P8 table |
-| `saturating_*` calls | 37 | Each one commented, or 0 | P3 list |
-| `unwrap_or*` / `.ok()` / `let _ =` | 40 | Each one commented, or 0 | P3 list |
-| Bare `unreachable!()` (no message) | 22 | 0 | `grep -rn 'unreachable!()'` |
-| Lines over 100 columns (library) | 112 (99 comments, 13 code) | 0 | `awk 'length > 100'` |
-| Lines over 100 columns (tests) | 71 | 0 | Same |
-| Qualifier-first `max_*`/`min_*` identifiers | 50 | 0 | `grep -oE '\b(max\|min)_[a-z0-9_]+'` |
-| Qualifier-first `MAX_*`/`MIN_*` constants | 15 | 0 | `grep -oE '\b[A-Z0-9_]*(MAX\|MIN)_[A-Z0-9_]+'` |
-| `#[allow(..)]` in library code | 3 | 0 | `grep -rn '#\[allow'` |
+| Metric | Baseline | After P1 | Target | How to measure |
+|---|---:|---:|---:|---|
+| Runtime asserts in library code | 6 (5 debug-only) | 22 (6 debug-only) + 11 `.expect` | ≥ 2 × non-trivial fn count, on average | `grep -rcE '\b(debug_)?assert(_eq\|_ne)?!'`, excluding test modules |
+| Library functions | 758 | — | — | |
+| Functions over 70 lines | 68 | 57 | 0 | `CLIPPY_CONF_DIR=.clippy-strict cargo clippy -p frse -p frse-arrow --lib -- -W clippy::too_many_lines` |
+| Functions with ≥ 7 parameters | 26 | 43 | 0 | `CLIPPY_CONF_DIR=.clippy-strict cargo clippy -p frse -p frse-arrow --lib -- -W clippy::too_many_arguments` |
+| Structs with `usize` fields | 25 | — (P4.01) | 0 | P4.01 list |
+| Possibly truncating, wrapping, or sign-losing casts | 269 | 266 | 0 | `cargo clippy -p frse -p frse-arrow --lib -- -W clippy::cast_possible_truncation -W clippy::cast_possible_wrap -W clippy::cast_sign_loss` |
+| Integer divisions without stated intent | 57 | 57 | 0 (audited in P4.03) | `-W clippy::integer_division` |
+| Shadowed bindings (`unrelated` / `reuse`) | 6 / 44 | 6 / 47 | 0 / confusing sites cleaned | `-W clippy::shadow_unrelated` (`-W clippy::shadow_reuse` for audit only) |
+| `if` lines with `&&` or `\|\|` | 185 | 186 | Only commented short-circuit bounds checks or simple 2-term guards | P8 table |
+| `else if` | 75 | 75 | Every chain ends in a considered `else` (or `match`) | P8 table |
+| `if !` | 105 | 105 | Early-return guards and justified checks only | P8 table |
+| `saturating_*` calls | 37 | 37 | Each one commented, or 0 | P3 list |
+| `unwrap_or*` / `.ok()` / `let _ =` | 40 | 33 | Each one commented, or 0 | P3 list |
+| Bare `unreachable!()` (no message) | 22 | 22 | 0 | `grep -rn 'unreachable!()'` |
+| Lines over 100 columns (library) | 112 (99 comments, 13 code) | 107 | 0 | `awk 'length > 100'` |
+| Lines over 100 columns (tests) | 71 | 71 | 0 | Same |
+| Qualifier-first `max_*`/`min_*` identifiers | 50 | 48 | 0 | `grep -oE '\b(max\|min)_[a-z0-9_]+'` |
+| Qualifier-first `MAX_*`/`MIN_*` constants | 15 | 15 | 0 | `grep -oE '\b[A-Z0-9_]*(MAX\|MIN)_[A-Z0-9_]+'` |
+| `#[allow(..)]` in library code | 3 | 3 | 0 | `grep -rn '#\[allow'` |
 
 ---
 
@@ -86,8 +90,8 @@ Baseline is commit `b29d4ab`. "Target" is the end state.
 
 *Suggested commits: 1 commit (P0.01–P0.04).*
 
-- [ ] **P0.01** Commit this finalized tracker.
-- [ ] **P0.02** Write the agreed policy into the repo's rules and config.
+- [x] **P0.01** Commit this finalized tracker. (7b7428c)
+- [x] **P0.02** Write the agreed policy into the repo's rules and config. (7b7428c)
   - Update `AGENTS.md` ("Rust & API Rules") and Core Invariant 1 in `docs/ARCHITECTURE.md`, which
     currently says "Zero `.unwrap()` / `.expect()` in non-test library code". Rewrite it as:
     internal-invariant `assert!`/`.expect("why")` is allowed and must carry a message; untrusted
@@ -97,15 +101,15 @@ Baseline is commit `b29d4ab`. "Target" is the end state.
   - Add `const _: () = assert!(usize::BITS >= 64);` in `crates/frse/src/config.rs` (replacing the
     `>= 32` check) and document the 64-bit `usize` requirement.
   - Add the cast rule and the `usize`-in-struct-fields rule from [Agreed policy](#agreed-policy).
-- [ ] **P0.03** Pin `debug-assertions = true` and `overflow-checks = true` in `fuzz/Cargo.toml`
+- [x] **P0.03** Pin `debug-assertions = true` and `overflow-checks = true` in `fuzz/Cargo.toml`
   (`[profile.release]`) so fuzzing always catches integer overflow/underflow regardless of
   `cargo-fuzz` flags. Leave workspace `[profile.release]` at default (`overflow-checks = false`)
   because Cargo ignores dependency profiles for downstream consumers, and `cargo bench` should
-  measure the same codegen consumers actually get.
-- [ ] **P0.04** Add `.clippy-strict/clippy.toml` (`too-many-lines-threshold = 70` and
+  measure the same codegen consumers actually get. (7b7428c)
+- [x] **P0.04** Add `.clippy-strict/clippy.toml` (`too-many-lines-threshold = 70` and
   `too-many-arguments-threshold = 6`) so progress metrics can be measured with
   `CLIPPY_CONF_DIR=.clippy-strict` before turning the lints on in CI. Delete it in P14.02 once the
-  real thresholds match.
+  real thresholds match. (7b7428c)
 
 ## Phase 1: Latent bugs and wrong behavior
 
@@ -115,48 +119,48 @@ P1.17; (4) `frse-arrow` errors & doc contradictions: P1.20–P1.21.*
 
 Each item: write the regression test first (where reproducible), then fix.
 
-- [ ] **P1.01** `write_anchor_table` (front-coded raw branch) swallows errors three ways.
+- [x] **P1.01** `write_anchor_table` (front-coded raw branch) swallows errors three ways.
   - Where: `block/wire.rs:940-958`: `.ok().and_then(..ok()).unwrap_or(0)` (943-947), `if let Ok(packed)`
     with no `else` (955), and `let _ = packed.for_each_group(..)` (957).
   - Problem: on failure, the counting sink still counts `suffix_bytes` (952) while the real sink writes
     nothing, so `compressed_bytes() != to_bytes().len()` and the output is corrupt.
   - Fix: these are encoder-produced bytes, so failure is a programmer error. Replace all three
     with `expect("encoder-produced LCP stream is valid")`, or better, keep the decoded LCPs in the
-    in-memory `AnchorTable` so no re-parse is needed.
-- [ ] **P1.02** `write_wire_body` writes `SymbolTable::empty()` when a table is required but missing.
+    in-memory `AnchorTable` so no re-parse is needed. (e94e2d1)
+- [x] **P1.02** `write_wire_body` writes `SymbolTable::empty()` when a table is required but missing.
   - Where: `block/wire.rs:383-385`. The reader rejects an empty table (`block/wire.rs:731`), so this
     "repair" produces unreadable bytes.
   - Fix: `expect("needs_symbol_table implies symbol_table.is_some()")`, or make the type carry the
-    table so the `None` case cannot be built.
-- [ ] **P1.03** `to_bytes` never checks its documented postcondition.
+    table so the `None` case cannot be built. (e94e2d1)
+- [x] **P1.03** `to_bytes` never checks its documented postcondition.
   - Where: `block/wire.rs:310-320` documents `to_bytes().len() == compressed_bytes()`.
   - Fix: always-on `assert_eq!(out.len() as u64, self.wire_bytes)` before returning (O(1)). This is the
-    write-side pair of the read-side `debug_assert_eq!` at `block/wire.rs:525/551`.
-- [ ] **P1.04** Zone-map pruning returns empty bounds on a cache/layout mismatch.
+    write-side pair of the read-side `debug_assert_eq!` at `block/wire.rs:525/551`. (e94e2d1)
+- [x] **P1.04** Zone-map pruning returns empty bounds on a cache/layout mismatch.
   - Where: `block/query/prune.rs:56-85` `resolve_zone_map_cache` returns `(&[], &[])` in both `else` arms
     (66, 80). Every non-empty `might_contain*` would then return `false`, wrongly pruning blocks
     that do hold the value. That breaks the ARCHITECTURE.md promise that pruning never misses a match.
   - Fix: `unreachable!("ZoneMapCache variant is built from, and must match, BlockData")`, or make the
-    cache variant carry what it needs so the mismatch can't be represented.
-- [ ] **P1.05** A `selection_mask` shorter than `ceil(num_rows / 64)` silently deselects rows.
+    cache variant carry what it needs so the mismatch can't be represented. (13c6744)
+- [x] **P1.05** A `selection_mask` shorter than `ceil(num_rows / 64)` silently deselects rows.
   - Where: `block/query/filter/mod.rs:63-64` (`.get(i).copied().unwrap_or(0)`), `util/bitmap.rs:128`,
     `util/bitmap.rs:141-144` (`ActiveRows::word` / `contains`). No public filter doc mentions it.
   - Fix: validate the length once at the public boundary (`ActiveRows::new`) and return a typed error
     (`RowError::BufferTooSmall`). The `filter_*` methods become fallible, which is an accepted
-    breaking change. Then index directly in `word`/`contains`.
-- [ ] **P1.06** The symbol encoder uses `u16::MAX` for two meanings and never checks the codes it emits.
+    breaking change. Then index directly in `word`/`contains`. (13c6744)
+- [x] **P1.06** The symbol encoder uses `u16::MAX` for two meanings and never checks the codes it emits.
   - Where: `codecs/symbol/encode.rs:227, 232, 282-290`. `self.single[byte] == u16::MAX` means "byte not
     covered", and in U12 mode `pending_code == u16::MAX` means "no pending code". So an uncovered
     byte silently drops a token while `token_count` still increments; in U8 mode it emits `0xFF`.
     Coverage is checked only far away (`block/encode/residual.rs:215`, `block/encode/anchor.rs:650`,
     `block/encode/select.rs:511`). The readers reject `code >= symbol_count` (`codecs/symbol/wire.rs:252,287`).
   - Fix: make `pending_code` an `Option<u16>`, and `assert!(code < symbol_count)` in
-    `push_u12_pair` and `encode_u8_with` (the write-side pair of the reader check).
-- [ ] **P1.07** The radix encoders use `inverse[byte]` without a check.
+    `push_u12_pair` and `encode_u8_with` (the write-side pair of the reader check). (6dc6655)
+- [x] **P1.07** The radix encoders use `inverse[byte]` without a check.
   - Where: `codecs/radix/encode.rs:16-22, 33-36, 67-75`. `255` means "absent" and corrupts the
     neighbouring nibble or 6-bit slot. The reader checks canonical digits (`codecs/radix/mod.rs:119-179`).
-  - Fix: `assert_ne!(digit, 255, "row was admitted to the alphabet")`.
-- [ ] **P1.08** Probe loops have no fixed bound.
+  - Fix: `assert_ne!(digit, 255, "row was admitted to the alphabet")`. (6dc6655)
+- [x] **P1.08** Probe loops have no fixed bound.
   - `codecs/symbol/index.rs:91` (`Short2Map::build`) and `:106` (`get`): `loop` linear probing ends only
     if an empty slot exists. Capacity is `.clamp(64, 8192)` (`:84`), and only `MAX_SYMS = 4096` keeps
     it from filling. Fix: `assert!(entries.len() < capacity)` in `build`, and probe with
@@ -166,7 +170,7 @@ Each item: write the regression test first (where reproducible), then fix.
     a load-factor assert, and a separate occupancy marker (or force hash 0 to 1).
   - `codecs/symbol/query.rs:770` (`symbol_streams_eq`): `loop` ends only because phrases are non-empty
     (checked on the wire). Fix: `assert!(common_len > 0)` per iteration, or bound the loop by
-    `total_tokens * MAX_PHRASE_LEN`.
+    `total_tokens * MAX_PHRASE_LEN`. (6dc6655)
 - [ ] **P1.09** Stale thread-local scratch may leak into decode output padding.
   - Where: `block/decode/framed.rs:1122-1129` `stitch_prefix_batch` copies 32 or 64 bytes from the reused
     `PREFIX_SYM_SCRATCH`, past `residual_len`. Tail rows go through `copy_prefix_simd` (writes nothing when
@@ -175,60 +179,62 @@ Each item: write the regression test first (where reproducible), then fix.
   - Not yet confirmed by a test. Step 1: a test that decodes block A, then block B (short trailing
     rows, prefix frame + symbol), on the same thread, and checks that B's padding holds no bytes of A.
     Step 2: fix per P11.01.
-- [ ] **P1.10** Decode results are computed and then thrown away.
+  - Step 1 done (13c6744): confirmed. `bulk_decode_padding_holds_no_bytes_from_a_previous_block` reproduces the leak (`r=QQQ` from the earlier block lands in the padding) and is `#[ignore]`d until P11.01 lands the fix; un-ignore it there.
+- [x] **P1.10** Decode results are computed and then thrown away.
   - `block/decode/columnar.rs:386-395`: the return value of `decode_whole_dictionary_range` (bytes
     written) is discarded. Assert it equals the pass-1 `total` (also see P2.04 item h).
   - `block/decode/columnar.rs:136`: pass 1 computes `total` and pass 2 produces `write_pos`, but they
-    are never compared.
-- [ ] **P1.11** Some branches silently decode nothing.
+    are never compared. (13c6744)
+- [x] **P1.11** Some branches silently decode nothing.
   - `block/radix_residual.rs:256-271`: an `else if` chain with an implicit final `else` that writes
     nothing to `dst`. Add an explicit `else` that asserts the reason (`residual_len == 0`, or the
     exception patch comes later).
   - `block/decode/framed.rs:1533` and `block/decode/columnar.rs:181`: `if let Some(regs) = radix_regs`
     leaves row bytes undecoded when `None`. Pass the registers non-optionally from the Radix arm.
   - `block/query/filter/prefix_suffix.rs:483-492`: `let .. else { return; }` silently no-ops after the
-    caller already matched `SkeletonNibble16`. Pass the destructured `SkeletonResidual` in.
-- [ ] **P1.12** The encoder hides a broken invariant behind a silent fallback.
+    caller already matched `SkeletonNibble16`. Pass the destructured `SkeletonResidual` in. (13c6744) The Radix-arm registers use `.expect` on the preloaded `Option` rather than a new non-optional type.
+- [x] **P1.12** The encoder hides a broken invariant behind a silent fallback.
   - Where: `block/encode/residual.rs:422-424`, which says "Unreachable since `radix64_beats_ceiling`
     matches `encode_with_pfor_exceptions`, but fall through cleanly to `Raw`".
-  - Fix: `unreachable!` with that message, or have both use one shared function so they can't disagree.
-- [ ] **P1.13** `util/wire.rs` packed-array writers truncate `payload_len` with `as u32`.
+  - Fix: `unreachable!` with that message, or have both use one shared function so they can't disagree. (6dc6655) Reachable, not unreachable: the `[0, max]` range estimate undercounted exception groups with a non-zero base, so the encoder rejected the block and the fallback emitted `Raw`. The pre-check now sizes exceptions with the writer's code; regression test `radix64_ceiling_check_agrees_with_encoder_at_every_ceiling`.
+- [x] **P1.13** `util/wire.rs` packed-array writers truncate `payload_len` with `as u32`.
   - Where: `util/wire.rs:617, 655, 704`. With 2³² values the payload can exceed 4 GiB.
-  - Fix: `u32::try_from(payload_len)` plus an assert (block limits make it unreachable); see also P2.04 item d.
-- [ ] **P1.14** `BorrowedPackedU32::get` doesn't check `idx < count`.
+  - Fix: `u32::try_from(payload_len)` plus an assert (block limits make it unreachable); see also P2.04 item d. (e94e2d1)
+- [x] **P1.14** `BorrowedPackedU32::get` doesn't check `idx < count`.
   - Where: `util/wire.rs:1110`. On a sparse group with `count <= 64`, `lane as u8` (`:1124`) truncates and
     returns a wrong value. With `count > 64`, `self.count - group_idx * 64` underflows. Today's callers
     (`block/block_ref.rs:576`) do check first.
-  - Fix: `assert!(idx < self.count)` at the top.
-- [ ] **P1.15** `unpack_deltas_checked` can leave stale values in the reused group buffer.
+  - Fix: `assert!(idx < self.count)` at the top. (e94e2d1)
+- [x] **P1.15** `unpack_deltas_checked` can leave stale values in the reused group buffer.
   - Where: `util/wire.rs:827`. The `8`/`16`/`32` arms (`:844, 852, 863`) use `zip`, which stops quietly if
     `packed` is short, leaving the previous group's values in `group_buf`.
-  - Fix: `assert_eq!(packed.len(), (count * bw).div_ceil(8))`.
-- [ ] **P1.16** `WireSink::skip_bytes` is a silent no-op for `Vec<u8>`.
+  - Fix: `assert_eq!(packed.len(), (count * bw).div_ceil(8))`. (e94e2d1)
+- [x] **P1.16** `WireSink::skip_bytes` is a silent no-op for `Vec<u8>`.
   - Where: `util/wire.rs:32`. A caller that forgets to check `is_counting()` produces bytes that drift
     from the counted size.
   - Fix: move `skip_bytes` to `CountingSink` only, or assert `self.is_counting()` in the default.
-    See also P6.08.
-- [ ] **P1.17** `decode_indices` leaves partial output on error.
+    See also P6.08. (e94e2d1)
+- [x] **P1.17** `decode_indices` leaves partial output on error.
   - Where: `block/decode/columnar.rs:469-481` mutates `row_offsets` while validating, so an out-of-bounds
     index returns an error after writing some output.
-  - Fix: validate all indices first, then decode.
-- [ ] **P1.18** Symbol-table eviction has no postcondition.
+  - Fix: validate all indices first, then decode. (13c6744)
+- [x] **P1.18** Symbol-table eviction has no postcondition.
   - Where: `codecs/symbol/train.rs:1275` `while to_drop > 0 && pos > 0`. If it exits with `to_drop > 0`,
     `symbol_count > table_cap`: indexing panics at `:1293`, or `symbol_count as u16` (`:1309`) is wrong.
-  - Fix: `assert_eq!(to_drop, 0)` after the loop.
-- [ ] **P1.19** `coprime_stride` overflows on huge inputs.
+  - Fix: `assert_eq!(to_drop, 0)` after the loop. (6dc6655)
+- [x] **P1.19** `coprime_stride` overflows on huge inputs.
   - Where: `util/bytes.rs:46-55`. `usize::MAX` is divisible by 3 and 5, so `stride += 2` overflows
     (it panics in debug and wraps to 1 in release). Callers pass sample sizes, so this is latent.
   - Fix: assert an upper bound on `raw_stride`, and replace the `while` with
-    `for _ in 0..3` plus `unreachable!` (at most 3 steps are needed).
+    `for _ in 0..3` plus `unreachable!` (at most 3 steps are needed). (6dc6655)
 - [ ] **P1.20** `frse-arrow` misclassifies errors.
   - Where: about 10 `map_err(|_| ..)` sites (`frse-arrow/lib.rs:236, 249, 285, 321, 347, 410, 429, 486`)
     discard the Arrow error and report "invalid UTF-8" as `CodecError::InvalidInput`, which is documented
     as an encode-input error. `CorruptBlock` is used for "Arrow construction failed" (`:263, 276, 296, 330`).
   - Fix: give `frse-arrow` its own error enum (`leaf -> domain -> boundary`, per AGENTS.md) that wraps
     `CodecError` and `ArrowError` with `From` impls and hand-written `Display`.
-- [ ] **P1.21** Documentation contradicts behavior.
+  - Blocked: `ArrowError` lives in `arrow-schema`, which `arrow-array` does not re-export, so wrapping it needs a direct `arrow-schema = "58"` dependency (already in the lockfile transitively). Needs sign-off per `AGENTS.md`.
+- [x] **P1.21** Documentation contradicts behavior.
   - `block/block_ref.rs` module doc (lines 5-7) and `from_bytes_checksummed` (line 130) promise a
     zero-allocation parse, but `parse_direct_borrowed_metadata` calls `Box::new` (`:761, 770, 779-780`).
     Either store the alphabets inline (`Alphabet16` is small; check `SkeletonTemplate`'s size) or fix
@@ -240,11 +246,17 @@ Each item: write the regression test first (where reproducible), then fix.
     (`block/decode/mod.rs:197, 200, 207, 417`; `block/decode/columnar.rs:79`) and have no `# Panics`
     section. With 64-bit `usize` enforced in P0.02, `u32::MAX + DECODE_BUFFER_PADDING` provably fits
     in `usize` (const-assert it to eliminate the impossible overflow panics), and add `# Panics` to
-    any public function that can still panic.
-- [ ] **P1.22** The radix sample size can silently disagree with the sample count.
+    any public function that can still panic. (26b5e3c) Fixed the docs (no inline alphabets); decode overflow panics replaced by a const assert.
+- [x] **P1.22** The radix sample size can silently disagree with the sample count.
   - Where: `block/encode/select.rs:813`. `sample_valid_len = sample.radix.rows.len()` sits next to
     `sample.sampled_valid`, and the two diverge after the radix backfill. Find out which one the
-    estimators should use, add a regression test if this changes mode selection, then keep one.
+    estimators should use, add a regression test if this changes mode selection, then keep one. (6dc6655) Investigated, not a bug: `sampled_valid` pairs with `unique_rows` (chunk rows, WholeDictionary fast path) and `radix.rows.len()` is the post-backfill set the estimators mine and evaluate. Both are right for their row sets; documented both instead of merging.
+
+- [ ] **P1.23** `estimate_packed_u32_range` (`util/wire.rs`) is documented as a "conservative/exact"
+  upper bound, but a 64-value group whose local minimum is non-zero and whose local range needs the
+  full bit width costs up to 4 base bytes more than the `[min_val, max_val]` estimate (found in P1.12).
+  Remaining callers are mode-selection estimators (`block/encode/select.rs`). Fix the doc to say
+  "estimate", or make it a true upper bound if a caller relies on it being one.
 
 ## Phase 2: Assertions
 

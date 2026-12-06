@@ -858,8 +858,21 @@ fn bulk_decode_padding_holds_no_bytes_from_a_previous_block() {
                 let suffix = match row {
                     idx if idx % 19 == 0 => String::new(),
                     idx if idx % 4 != 3 => format!("id={idx:04}"),
-                    idx if idx % 8 == 3 => format!("partition=2026-12-02/bucket={:03}/item={idx:06}.json", idx % 31),
-                    idx => format!("user={marker}{marker}{marker}_{idx:04}/session=sess_{:08x}/action=click/referrer=https://search.example.com/q?term=compression&page={}", idx.wrapping_mul(2_654_435_761), idx % 17),
+                    idx if idx % 8 == 3 => {
+                        format!(
+                            "partition=2026-12-02/bucket={:03}/item={idx:06}.json",
+                            idx % 31
+                        )
+                    }
+                    idx => {
+                        let session = idx.wrapping_mul(2_654_435_761);
+                        let page = idx % 17;
+                        let marked = format!("user={marker}{marker}{marker}_{idx:04}");
+                        format!(
+                            "{marked}/session=sess_{session:08x}/action=click/referrer=\
+                             https://search.example.com/q?term=compression&page={page}"
+                        )
+                    }
                 };
                 format!("https://g{:03}.s.io/v1/u/{suffix}", row / 8).into_bytes()
             })
