@@ -51,8 +51,8 @@ let url = codec.encode(&[
 // WHERE country IN ('US', 'CA') AND url LIKE 'https://shop.example.com/checkout/%'
 // Filters run on the compressed data and return one bit per row; the first narrows the second.
 let (mut in_country, mut hits) = (Vec::new(), Vec::new());
-country.filter_in(&[b"US", b"CA"], None, &mut in_country);
-url.filter_starts_with(b"https://shop.example.com/checkout/", Some(&in_country), &mut hits);
+country.filter_in(&[b"US", b"CA"], None, &mut in_country)?;
+url.filter_starts_with(b"https://shop.example.com/checkout/", Some(&in_country), &mut hits)?;
 assert_eq!(hits[0], 0b1001); // rows 0 and 3
 
 // Read a matching row directly: O(1), no scan.

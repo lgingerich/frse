@@ -15,6 +15,7 @@ use crate::codecs::radix::{
 };
 use crate::codecs::symbol::{SymbolStream, SymbolWidth, filter_contains_direct_symbol};
 use crate::config::DECODE_BUFFER_PADDING;
+use crate::errors::RowError;
 use crate::util::bitmap::{ActiveRows, init_bitmap, set_bit};
 use crate::util::bytes::{find_substring_pos, slice_contains};
 
@@ -27,23 +28,23 @@ impl FrseBlock {
     /// - `Nibble16` / `SkeletonNibble16` / `Radix64`: alphabet rejection + SIMD compressed scan
     ///   plus `O(|exceptions|)` PFOR patch scan.
     /// - 100% exact (zero false positives, zero false negatives, arbitrary needle).
+    ///
+    /// # Errors
+    ///
+    /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(num_rows / 64)` words.
     pub fn filter_contains(
         &self,
         needle: &[u8],
         selection_mask: Option<&[u64]>,
         output_bitmap: &mut Vec<u64>,
-    ) {
+    ) -> Result<(), RowError> {
+        let active_rows = self.active_rows(selection_mask)?;
         if !init_bitmap(output_bitmap, self.num_rows as usize) || self.valid_count() == 0 {
-            return;
+            return Ok(());
         }
-        let active_rows = ActiveRows::new(
-            selection_mask,
-            self.validity.as_deref(),
-            self.num_rows as usize,
-        );
         if needle.is_empty() {
             active_rows.fill(output_bitmap);
-            return;
+            return Ok(());
         }
         if let BlockData::WholeDictionary { anchors, ids, .. } = &self.data {
             broadcast_whole_dictionary_hits(
@@ -53,7 +54,7 @@ impl FrseBlock {
                 output_bitmap,
                 |anchor_slice| slice_contains(anchor_slice, needle),
             );
-            return;
+            return Ok(());
         }
         let BlockData::Framed {
             prefix,
@@ -81,6 +82,7 @@ impl FrseBlock {
                 output_bitmap,
             );
         }
+        Ok(())
     }
 
     fn filter_contains_prefix(

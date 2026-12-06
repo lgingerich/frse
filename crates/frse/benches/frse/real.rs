@@ -783,21 +783,25 @@ fn run_query_and_take_suite(
                     match pred.op.as_str() {
                         "eq" => {
                             let needle = unescape_tsv(&pred.arg);
-                            enc.filter_eq(needle.as_bytes(), None, &mut bitmap);
+                            enc.filter_eq(needle.as_bytes(), None, &mut bitmap)
+                                .expect("selection mask covers every row");
                         }
                         "starts_with" => {
                             let needle = unescape_tsv(&pred.arg);
-                            enc.filter_starts_with(needle.as_bytes(), None, &mut bitmap);
+                            enc.filter_starts_with(needle.as_bytes(), None, &mut bitmap)
+                                .expect("selection mask covers every row");
                         }
                         "contains" => {
                             let needle = unescape_tsv(&pred.arg);
-                            enc.filter_contains(needle.as_bytes(), None, &mut bitmap);
+                            enc.filter_contains(needle.as_bytes(), None, &mut bitmap)
+                                .expect("selection mask covers every row");
                         }
                         "in" => {
                             let owned: Vec<String> =
                                 pred.arg.split('|').map(unescape_tsv).collect();
                             let refs: Vec<&[u8]> = owned.iter().map(String::as_bytes).collect();
-                            enc.filter_in(&refs, None, &mut bitmap);
+                            enc.filter_in(&refs, None, &mut bitmap)
+                                .expect("selection mask covers every row");
                         }
                         _ => continue,
                     }

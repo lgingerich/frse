@@ -205,6 +205,11 @@ impl RadixResidual {
                     && let Some(raw) = exceptions.as_deref().and_then(|exc| exc.get(row_idx))
                 {
                     dst[..raw.len()].copy_from_slice(raw);
+                } else {
+                    assert!(
+                        residual_len == 0 || !copy_exception,
+                        "an empty packed row is an empty row, or an exception the caller patches"
+                    );
                 }
             }
             (
@@ -232,6 +237,11 @@ impl RadixResidual {
                     && let Some(raw) = exceptions.as_deref().and_then(|exc| exc.get(row_idx))
                 {
                     dst[..raw.len()].copy_from_slice(raw);
+                } else {
+                    assert!(
+                        residual_len == 0 || !copy_exception,
+                        "an empty packed row is an empty row, or an exception the caller patches"
+                    );
                 }
             }
             (
@@ -268,6 +278,11 @@ impl RadixResidual {
                     dst[..raw.len()].copy_from_slice(raw);
                 } else if packed_len == 0 && residual_len == total_len {
                     dst[..total_len].copy_from_slice(&skeleton.template_bytes[..total_len]);
+                } else {
+                    assert!(
+                        residual_len == 0 || !copy_exception,
+                        "an empty packed row is an empty row, or an exception the caller patches"
+                    );
                 }
             }
             _ => unreachable!("RadixSimdRegisters always matches its RadixResidual variant"),

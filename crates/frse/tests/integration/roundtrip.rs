@@ -120,7 +120,9 @@ fn verify_reads_and_queries(block: &FrseBlock, rows: &[&[u8]]) {
 
     let mut bitmap = Vec::new();
     for needle in &needles {
-        block.filter_eq(needle, None, &mut bitmap);
+        block
+            .filter_eq(needle, None, &mut bitmap)
+            .expect("selection mask covers every row");
         for (row_idx, &row) in rows.iter().enumerate() {
             let got = ((bitmap[row_idx >> 6] >> (row_idx & 63)) & 1) != 0;
             let want = row == needle.as_slice();
@@ -132,21 +134,27 @@ fn verify_reads_and_queries(block: &FrseBlock, rows: &[&[u8]]) {
             );
         }
 
-        block.filter_starts_with(needle, None, &mut bitmap);
+        block
+            .filter_starts_with(needle, None, &mut bitmap)
+            .expect("selection mask covers every row");
         for (row_idx, &row) in rows.iter().enumerate() {
             let got = ((bitmap[row_idx >> 6] >> (row_idx & 63)) & 1) != 0;
             let want = row.starts_with(needle);
             assert_eq!(got, want, "filter_starts_with mismatch at row {row_idx}");
         }
 
-        block.filter_lt(needle, None, &mut bitmap);
+        block
+            .filter_lt(needle, None, &mut bitmap)
+            .expect("selection mask covers every row");
         for (row_idx, &row) in rows.iter().enumerate() {
             let got = ((bitmap[row_idx >> 6] >> (row_idx & 63)) & 1) != 0;
             let want = row < needle.as_slice();
             assert_eq!(got, want, "filter_lt mismatch at row {row_idx}");
         }
 
-        block.filter_contains(needle, None, &mut bitmap);
+        block
+            .filter_contains(needle, None, &mut bitmap)
+            .expect("selection mask covers every row");
         for (row_idx, &row) in rows.iter().enumerate() {
             let got = ((bitmap[row_idx >> 6] >> (row_idx & 63)) & 1) != 0;
             let want = if needle.is_empty() {
@@ -414,28 +422,36 @@ fn dirty_radix_pfor_exceptions_roundtrip_and_queries() {
             ];
             let mut bitmap = Vec::new();
             for &needle in extra_needles {
-                block.filter_eq(needle, None, &mut bitmap);
+                block
+                    .filter_eq(needle, None, &mut bitmap)
+                    .expect("selection mask covers every row");
                 for (row_idx, &row) in rows.iter().enumerate() {
                     assert_eq!(
                         ((bitmap[row_idx >> 6] >> (row_idx & 63)) & 1) != 0,
                         row == needle
                     );
                 }
-                block.filter_starts_with(needle, None, &mut bitmap);
+                block
+                    .filter_starts_with(needle, None, &mut bitmap)
+                    .expect("selection mask covers every row");
                 for (row_idx, &row) in rows.iter().enumerate() {
                     assert_eq!(
                         ((bitmap[row_idx >> 6] >> (row_idx & 63)) & 1) != 0,
                         row.starts_with(needle)
                     );
                 }
-                block.filter_lt(needle, None, &mut bitmap);
+                block
+                    .filter_lt(needle, None, &mut bitmap)
+                    .expect("selection mask covers every row");
                 for (row_idx, &row) in rows.iter().enumerate() {
                     assert_eq!(
                         ((bitmap[row_idx >> 6] >> (row_idx & 63)) & 1) != 0,
                         row < needle
                     );
                 }
-                block.filter_contains(needle, None, &mut bitmap);
+                block
+                    .filter_contains(needle, None, &mut bitmap)
+                    .expect("selection mask covers every row");
                 for (row_idx, &row) in rows.iter().enumerate() {
                     let want = needle.is_empty()
                         || row.windows(needle.len()).any(|window| window == needle);
@@ -676,7 +692,9 @@ fn filter_contains_two_byte_needles_on_nibble_packed_rows() {
         for first_byte in b"0123456789abcdef" {
             for second_byte in b"0123456789abcdef" {
                 let needle = [*first_byte, *second_byte];
-                block.filter_contains(&needle, None, &mut bitmap);
+                block
+                    .filter_contains(&needle, None, &mut bitmap)
+                    .expect("selection mask covers every row");
                 for (row_idx, row) in rows.iter().enumerate() {
                     let got = ((bitmap[row_idx >> 6] >> (row_idx & 63)) & 1) != 0;
                     let want = row.windows(2).any(|window| window == needle);

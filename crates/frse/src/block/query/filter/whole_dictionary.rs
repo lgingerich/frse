@@ -463,7 +463,7 @@ mod tests {
                     &anchors,
                     &ids,
                     &probe,
-                    ActiveRows::new(None, None, row_ids.len()),
+                    ActiveRows::new(None, None, row_ids.len()).expect("no mask to reject"),
                     &mut bitmap,
                 );
                 for (row_idx, &anchor_id) in row_ids.iter().enumerate() {

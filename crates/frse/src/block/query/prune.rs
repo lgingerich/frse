@@ -63,7 +63,7 @@ impl FrseBlock {
                         anchors.slice(*max_anchor_idx as usize),
                     )
                 } else {
-                    (&[], &[])
+                    unreachable!("ZoneMapCache variant is built from, and must match, BlockData")
                 }
             }
             ZoneMapCache::RawSpans((min_start, min_end), (max_start, max_end)) => {
@@ -77,7 +77,7 @@ impl FrseBlock {
                         &payload[*max_start as usize..*max_end as usize],
                     )
                 } else {
-                    (&[], &[])
+                    unreachable!("ZoneMapCache variant is built from, and must match, BlockData")
                 }
             }
             ZoneMapCache::Owned(min_bytes, max_bytes) => {

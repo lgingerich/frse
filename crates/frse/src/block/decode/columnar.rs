@@ -31,7 +31,7 @@ fn decode_whole_dictionary_range(
     range: Range<usize>,
     out: &mut Vec<u8>,
     row_offsets: &mut Vec<u32>,
-) -> usize {
+) {
     let row_count = range.len();
     row_offsets.clear();
     row_offsets.reserve(row_count + 1);
@@ -133,9 +133,12 @@ fn decode_whole_dictionary_range(
         }
         row_pos += take;
     }
+    assert_eq!(
+        write_pos, total,
+        "pass 2 writes exactly the bytes pass 1 counted from the same mini-block ids"
+    );
     row_offsets.push(write_pos as u32);
     out.truncate(write_pos);
-    write_pos
 }
 
 /// Decode a single framed residual row using preloaded SIMD registers (no per-row dispatch!).
@@ -178,9 +181,9 @@ fn decode_framed_residual_hoisted<S: Simd>(
             }
         }
         ResidualData::Radix(radix) => {
-            if let Some(regs) = radix_regs {
-                radix.decode_row_simd(simd, regs, row_idx, residual_len, residual_dst, true);
-            }
+            let regs =
+                radix_regs.expect("preload_residual_registers loads every Radix block's registers");
+            radix.decode_row_simd(simd, regs, row_idx, residual_len, residual_dst, true);
         }
     }
 }
@@ -466,31 +469,33 @@ impl FrseBlock {
         output: &mut Vec<u8>,
         row_offsets: &mut Vec<u32>,
     ) -> Result<(), CodecError> {
-        row_offsets.clear();
-        row_offsets.reserve(indices.len() + 1);
-        row_offsets.push(0);
-        if indices.is_empty() {
-            output.clear();
-            return Ok(());
-        }
-
+        // Pass 1 validates every index and the total length without touching the caller's
+        // buffers, so an error leaves them unchanged.
         let mut total_u64 = 0u64;
         for &row_u32 in indices {
             if row_u32 >= self.num_rows {
                 return Err(RowError::out_of_bounds(row_u32).into());
             }
-            let len = self.row_byte_len(row_u32 as usize) as u64;
-            total_u64 = total_u64
-                .checked_add(len)
-                .ok_or(CodecError::OffsetOverflow {
-                    detail: "decoded byte length exceeds u32::MAX",
-                })?;
-            if total_u64 > u32::MAX as u64 {
+            total_u64 += self.row_byte_len(row_u32 as usize) as u64;
+            if total_u64 > u64::from(u32::MAX) {
                 return Err(CodecError::OffsetOverflow {
                     detail: "decoded byte length exceeds u32::MAX",
                 });
             }
-            row_offsets.push(total_u64 as u32);
+        }
+
+        row_offsets.clear();
+        row_offsets.reserve(indices.len() + 1);
+        row_offsets.push(0);
+        let mut running_offset = 0u32;
+        for &row_u32 in indices {
+            // Cannot overflow: pass 1 bounded the sum of these lengths by `u32::MAX`.
+            running_offset += self.row_byte_len(row_u32 as usize) as u32;
+            row_offsets.push(running_offset);
+        }
+        if indices.is_empty() {
+            output.clear();
+            return Ok(());
         }
 
         let total = total_u64 as usize;

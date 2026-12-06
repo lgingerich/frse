@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use crate::errors::CodecError;
+use crate::errors::{CodecError, RowError};
 
 /// Number of row bits packed into each `u64` selection/filter bitmap word.
 pub(crate) const BITMAP_WORD_BITS: usize = u64::BITS as usize;
@@ -100,17 +100,30 @@ pub(crate) struct ActiveRows<'a> {
 }
 
 impl<'a> ActiveRows<'a> {
+    /// Validate a caller-supplied `selection_mask` against `num_rows` once, at the public filter
+    /// boundary, so [`Self::word`] and [`Self::contains`] can index it directly.
+    ///
+    /// # Errors
+    ///
+    /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(num_rows / 64)`
+    /// words. Longer masks are accepted; words past `num_rows` are ignored.
     #[inline(always)]
-    pub(crate) const fn new(
+    pub(crate) fn new(
         selection_mask: Option<&'a [u64]>,
         validity: Option<&'a [u8]>,
         num_rows: usize,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, RowError> {
+        let required_words = num_rows.div_ceil(BITMAP_WORD_BITS);
+        if selection_mask.is_some_and(|mask_words| mask_words.len() < required_words) {
+            return Err(RowError::BufferTooSmall {
+                required: required_words as u64,
+            });
+        }
+        Ok(Self {
             selection_mask,
             validity,
             num_rows,
-        }
+        })
     }
 
     /// Total row count of the block (active or not).
@@ -125,7 +138,7 @@ impl<'a> ActiveRows<'a> {
         let valid_word = validity_word(self.validity, word_idx, self.num_rows);
         match self.selection_mask {
             None => valid_word,
-            Some(mask_words) => valid_word & mask_words.get(word_idx).copied().unwrap_or(0),
+            Some(mask_words) => valid_word & mask_words[word_idx],
         }
     }
 
@@ -138,11 +151,7 @@ impl<'a> ActiveRows<'a> {
         match self.selection_mask {
             None => true,
             Some(mask_words) => {
-                let mask_word = mask_words
-                    .get(row_id >> BITMAP_WORD_SHIFT)
-                    .copied()
-                    .unwrap_or(0);
-                ((mask_word >> (row_id & BITMAP_WORD_MASK)) & 1) != 0
+                ((mask_words[row_id >> BITMAP_WORD_SHIFT] >> (row_id & BITMAP_WORD_MASK)) & 1) != 0
             }
         }
     }

@@ -16,29 +16,30 @@ use crate::codecs::symbol::{
     SymbolStream, Verdict, scan_symbol_verdicts, symbol_early_exit_ends_with,
     symbol_early_exit_starts_with,
 };
+use crate::errors::RowError;
 use crate::util::bitmap::{ActiveRows, init_bitmap, set_bit};
 use crate::util::bytes::{lcp_len, next_prefix_upper_bound};
 
 impl FrseBlock {
     /// Vectorized compressed-domain prefix filter (`row.starts_with(prefix)`) with optional
     /// selection-mask pushdown `selection_mask` and SQL `NULL` exclusion.
+    ///
+    /// # Errors
+    ///
+    /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(num_rows / 64)` words.
     pub fn filter_starts_with(
         &self,
         prefix_needle: &[u8],
         selection_mask: Option<&[u64]>,
         output_bitmap: &mut Vec<u64>,
-    ) {
+    ) -> Result<(), RowError> {
+        let active_rows = self.active_rows(selection_mask)?;
         if !init_bitmap(output_bitmap, self.num_rows as usize) || self.valid_count() == 0 {
-            return;
+            return Ok(());
         }
-        let active_rows = ActiveRows::new(
-            selection_mask,
-            self.validity.as_deref(),
-            self.num_rows as usize,
-        );
         if prefix_needle.is_empty() {
             active_rows.fill(output_bitmap);
-            return;
+            return Ok(());
         }
         if let BlockData::WholeDictionary { anchors, ids, .. } = &self.data {
             let lo = anchors.partition_point(|anchor_slice| anchor_slice < prefix_needle);
@@ -56,7 +57,7 @@ impl FrseBlock {
                 active_rows,
                 output_bitmap,
             );
-            return;
+            return Ok(());
         }
         let BlockData::Framed {
             prefix,
@@ -83,6 +84,7 @@ impl FrseBlock {
                 output_bitmap,
             );
         }
+        Ok(())
     }
 
     fn filter_starts_with_prefix(
@@ -311,23 +313,23 @@ impl FrseBlock {
     /// Vectorized compressed-domain suffix filter (`row.ends_with(suffix)`) with last-token
     /// verdict pruning on `Direct + Sym`, alphabet rejection on radix blocks, optional
     /// selection-mask pushdown `selection_mask`, and SQL `NULL` exclusion.
+    ///
+    /// # Errors
+    ///
+    /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(num_rows / 64)` words.
     pub fn filter_ends_with(
         &self,
         suffix_needle: &[u8],
         selection_mask: Option<&[u64]>,
         output_bitmap: &mut Vec<u64>,
-    ) {
+    ) -> Result<(), RowError> {
+        let active_rows = self.active_rows(selection_mask)?;
         if !init_bitmap(output_bitmap, self.num_rows as usize) || self.valid_count() == 0 {
-            return;
+            return Ok(());
         }
-        let active_rows = ActiveRows::new(
-            selection_mask,
-            self.validity.as_deref(),
-            self.num_rows as usize,
-        );
         if suffix_needle.is_empty() {
             active_rows.fill(output_bitmap);
-            return;
+            return Ok(());
         }
         if let BlockData::WholeDictionary { anchors, ids, .. } = &self.data {
             broadcast_whole_dictionary_hits(
@@ -337,7 +339,7 @@ impl FrseBlock {
                 output_bitmap,
                 |anchor_slice| anchor_slice.ends_with(suffix_needle),
             );
-            return;
+            return Ok(());
         }
         let BlockData::Framed {
             prefix,
@@ -356,7 +358,7 @@ impl FrseBlock {
                 output_bitmap,
             )
         {
-            return;
+            return Ok(());
         }
         let suffix_len = suffix_needle.len();
         let mut row_buf = Vec::new();
@@ -367,6 +369,7 @@ impl FrseBlock {
                 set_bit(output_bitmap, row_idx);
             }
         });
+        Ok(())
     }
 }
 
@@ -474,22 +477,19 @@ fn patch_ends_with_exceptions(
 }
 
 fn filter_ends_with_direct_skeleton(
+    residual: &SkeletonResidual,
     row_out_offsets: &[u32],
-    residuals: &ResidualData,
     suffix_needle: &[u8],
     active_rows: ActiveRows<'_>,
     output_bitmap: &mut [u64],
 ) {
-    let ResidualData::Radix(RadixResidual::SkeletonNibble16(SkeletonResidual {
+    let SkeletonResidual {
         alphabet,
         skeleton,
         offsets,
         payload,
         exceptions,
-    })) = residuals
-    else {
-        return;
-    };
+    } = residual;
     let suffix_len = suffix_needle.len();
     if skeleton_suffix_possible(skeleton, alphabet, suffix_needle) {
         let total_len = usize::from(skeleton.total_len);
@@ -608,10 +608,10 @@ fn filter_ends_with_direct(
             );
             true
         }
-        ResidualData::Radix(RadixResidual::SkeletonNibble16(SkeletonResidual { .. })) => {
+        ResidualData::Radix(RadixResidual::SkeletonNibble16(residual)) => {
             filter_ends_with_direct_skeleton(
+                residual,
                 row_out_offsets,
-                residuals,
                 suffix_needle,
                 active_rows,
                 output_bitmap,

@@ -162,10 +162,12 @@ pub enum RowError {
         /// The rejected id, or the far end of a rejected range.
         index: u32,
     },
-    /// The caller's output buffer was too small for the requested rows.
+    /// A caller-supplied buffer was too small for the block's rows: a decode or unpack output,
+    /// or a filter's `selection_mask`.
     BufferTooSmall {
         /// Smallest buffer length that would have been accepted, counted in the buffer's own
-        /// elements: bytes for a decode, ids for an unpack. A `u64`, because a row count plus one
+        /// elements: bytes for a decode, ids for an unpack, `u64` words for a selection mask.
+        /// A `u64`, because a row count plus one
         /// or a byte length plus [`DECODE_BUFFER_PADDING`](crate::DECODE_BUFFER_PADDING) can
         /// exceed `u32::MAX`.
         required: u64,

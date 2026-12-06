@@ -13,6 +13,7 @@ use crate::block::{
 use crate::codecs::radix::PackedAlphabet;
 use crate::codecs::symbol::{SymbolStream, Verdict, scan_symbol_verdicts, symbol_early_exit_eq};
 use crate::config::DECODE_BUFFER_PADDING;
+use crate::errors::RowError;
 use crate::util::bitmap::{ActiveRows, init_bitmap, set_bit};
 
 /// Maximum needle count for linear `IN` membership probing before building a `HashSet`.
@@ -46,23 +47,23 @@ impl<'a> NeedleLookup<'a> {
 impl FrseBlock {
     /// Vectorized compressed-domain equality filter (`row == needle`) with optional selection-mask
     /// pushdown `selection_mask` and SQL `NULL` exclusion.
+    ///
+    /// # Errors
+    ///
+    /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(num_rows / 64)` words.
     pub fn filter_eq(
         &self,
         needle: &[u8],
         selection_mask: Option<&[u64]>,
         output_bitmap: &mut Vec<u64>,
-    ) {
+    ) -> Result<(), RowError> {
+        let active_rows = self.active_rows(selection_mask)?;
         if !init_bitmap(output_bitmap, self.num_rows as usize) || self.valid_count() == 0 {
-            return;
+            return Ok(());
         }
-        let active_rows = ActiveRows::new(
-            selection_mask,
-            self.validity.as_deref(),
-            self.num_rows as usize,
-        );
         if let BlockData::WholeDictionary { anchors, ids, .. } = &self.data {
             filter_eq_whole_dictionary(anchors, ids, needle, active_rows, output_bitmap);
-            return;
+            return Ok(());
         }
         let BlockData::Framed {
             prefix,
@@ -82,7 +83,7 @@ impl FrseBlock {
                     active_rows,
                     output_bitmap,
                 );
-                return;
+                return Ok(());
             }
         } else if self.filter_eq_direct(
             row_out_offsets,
@@ -91,7 +92,7 @@ impl FrseBlock {
             active_rows,
             output_bitmap,
         ) {
-            return;
+            return Ok(());
         }
         let needle_len = needle.len();
         let mut row_buf = Vec::new();
@@ -102,6 +103,7 @@ impl FrseBlock {
                 set_bit(output_bitmap, row_idx);
             }
         });
+        Ok(())
     }
 
     fn filter_eq_prefix_dictionary(
@@ -250,46 +252,44 @@ impl FrseBlock {
 
     /// Vectorized compressed-domain inequality filter (`row != needle`) with SQL three-valued
     /// `NULL` semantics (`NULL != needle` evaluates to `false`).
+    ///
+    /// # Errors
+    ///
+    /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(num_rows / 64)` words.
     pub fn filter_ne(
         &self,
         needle: &[u8],
         selection_mask: Option<&[u64]>,
         output_bitmap: &mut Vec<u64>,
-    ) {
-        self.filter_eq(needle, selection_mask, output_bitmap);
-        if self.num_rows > 0 {
-            ActiveRows::new(
-                selection_mask,
-                self.validity.as_deref(),
-                self.num_rows as usize,
-            )
-            .invert_within(output_bitmap);
-        }
+    ) -> Result<(), RowError> {
+        let active_rows = self.active_rows(selection_mask)?;
+        self.filter_eq(needle, selection_mask, output_bitmap)?;
+        active_rows.invert_within(output_bitmap);
+        Ok(())
     }
 
     /// Vectorized compressed-domain set-membership filter (`row IN needles`) with optional
     /// selection-mask pushdown `selection_mask` and SQL `NULL` exclusion.
+    ///
+    /// # Errors
+    ///
+    /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(num_rows / 64)` words.
     pub fn filter_in(
         &self,
         needles: &[&[u8]],
         selection_mask: Option<&[u64]>,
         output_bitmap: &mut Vec<u64>,
-    ) {
+    ) -> Result<(), RowError> {
+        let active_rows = self.active_rows(selection_mask)?;
         if !init_bitmap(output_bitmap, self.num_rows as usize)
             || needles.is_empty()
             || self.valid_count() == 0
         {
-            return;
+            return Ok(());
         }
         if needles.len() == 1 {
-            self.filter_eq(needles[0], selection_mask, output_bitmap);
-            return;
+            return self.filter_eq(needles[0], selection_mask, output_bitmap);
         }
-        let active_rows = ActiveRows::new(
-            selection_mask,
-            self.validity.as_deref(),
-            self.num_rows as usize,
-        );
         let lookup = NeedleLookup::new(needles);
         if let BlockData::WholeDictionary { anchors, ids, .. } = &self.data {
             broadcast_whole_dictionary_hits(
@@ -299,7 +299,7 @@ impl FrseBlock {
                 output_bitmap,
                 |anchor_slice| lookup.contains(anchor_slice),
             );
-            return;
+            return Ok(());
         }
         let BlockData::Framed {
             prefix,
@@ -337,7 +337,7 @@ impl FrseBlock {
                 active_rows,
                 output_bitmap,
             );
-            return;
+            return Ok(());
         }
 
         if prefix.is_none()
@@ -354,7 +354,7 @@ impl FrseBlock {
                     }
                 }
             });
-            return;
+            return Ok(());
         }
 
         let mut row_buf = Vec::new();
@@ -375,6 +375,7 @@ impl FrseBlock {
                 set_bit(output_bitmap, row_idx);
             }
         });
+        Ok(())
     }
 
     fn filter_in_direct_symbol(

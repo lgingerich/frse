@@ -405,11 +405,17 @@ fn large_row_sym_training_and_radix_zero_alloc_queries() {
     ];
     let mut bitmap = Vec::new();
     for probe in probes {
-        radix64_block.filter_starts_with(probe, None, &mut bitmap);
+        radix64_block
+            .filter_starts_with(probe, None, &mut bitmap)
+            .expect("selection mask covers every row");
         let starts_with_hits = decode_bitmap(&bitmap, radix64_slices.len());
-        radix64_block.filter_ends_with(probe, None, &mut bitmap);
+        radix64_block
+            .filter_ends_with(probe, None, &mut bitmap)
+            .expect("selection mask covers every row");
         let ends_with_hits = decode_bitmap(&bitmap, radix64_slices.len());
-        radix64_block.filter_lt(probe, None, &mut bitmap);
+        radix64_block
+            .filter_lt(probe, None, &mut bitmap)
+            .expect("selection mask covers every row");
         let less_than_hits = decode_bitmap(&bitmap, radix64_slices.len());
         for (row_idx, row) in (0u32..).zip(&radix64_slices) {
             let row_pos = row_idx as usize;
@@ -446,7 +452,9 @@ fn filter_in_huge_needle_and_zone_map_bounds_all_modes() {
     let huge_needle = vec![b'X'; 4 * 1024 * 1024];
     let small_needles: Vec<&[u8]> = vec![slices[10], huge_needle.as_slice(), slices[250]];
     let mut bitmap = Vec::new();
-    block.filter_in(&small_needles, None, &mut bitmap);
+    block
+        .filter_in(&small_needles, None, &mut bitmap)
+        .expect("selection mask covers every row");
     let hits = decode_bitmap(&bitmap, slices.len());
     for (row_idx, &matched) in hits.iter().enumerate() {
         assert_eq!(matched, row_idx == 10 || row_idx == 250);
@@ -455,14 +463,18 @@ fn filter_in_huge_needle_and_zone_map_bounds_all_modes() {
     // >8 needles exercises the HashSet path alongside the huge needle.
     let mut many_needles: Vec<&[u8]> = (0..12).map(|idx| slices[idx * 20]).collect();
     many_needles.push(huge_needle.as_slice());
-    block.filter_in(&many_needles, None, &mut bitmap);
+    block
+        .filter_in(&many_needles, None, &mut bitmap)
+        .expect("selection mask covers every row");
     let many_hits = decode_bitmap(&bitmap, slices.len());
     for (row_idx, &matched) in many_hits.iter().enumerate() {
         assert_eq!(matched, row_idx < 240 && row_idx % 20 == 0);
     }
 
     // ASCII case-insensitive equality with a huge needle must also match zero rows cleanly.
-    block.filter_eq_ignore_ascii_case(&huge_needle, None, &mut bitmap);
+    block
+        .filter_eq_ignore_ascii_case(&huge_needle, None, &mut bitmap)
+        .expect("selection mask covers every row");
     assert!(bitmap.iter().all(|&word| word == 0));
 
     // Verify zone-map bounds (Zero-copy WholeDictAnchors, RawSpans, and Owned) + filter_between.
@@ -486,13 +498,17 @@ fn filter_in_huge_needle_and_zone_map_bounds_all_modes() {
         assert_eq!(encoded_block.min_value(), Some(expected_min));
         assert_eq!(encoded_block.max_value(), Some(expected_max));
         // Cached zone-map path inside filter_between and filter_lt.
-        encoded_block.filter_between(expected_min, expected_max, true, true, None, &mut bitmap);
+        encoded_block
+            .filter_between(expected_min, expected_max, true, true, None, &mut bitmap)
+            .expect("selection mask covers every row");
         assert!(
             decode_bitmap(&bitmap, row_slices.len())
                 .into_iter()
                 .all(|matched| matched)
         );
-        encoded_block.filter_lt(expected_min, None, &mut bitmap);
+        encoded_block
+            .filter_lt(expected_min, None, &mut bitmap)
+            .expect("selection mask covers every row");
         assert!(bitmap.iter().all(|&word| word == 0));
     }
 }

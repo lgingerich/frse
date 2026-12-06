@@ -164,8 +164,12 @@ fn frse_block_ref_zero_copy_fast_paths_and_full_parity() {
         assert_eq!(materialized.max_value(), uuid_block.max_value());
         let mut ref_bitmap = Vec::new();
         let mut owned_bitmap = Vec::new();
-        materialized.filter_eq(uuid_refs[5], None, &mut ref_bitmap);
-        uuid_block.filter_eq(uuid_refs[5], None, &mut owned_bitmap);
+        materialized
+            .filter_eq(uuid_refs[5], None, &mut ref_bitmap)
+            .expect("selection mask covers every row");
+        uuid_block
+            .filter_eq(uuid_refs[5], None, &mut owned_bitmap)
+            .expect("selection mask covers every row");
         assert_eq!(ref_bitmap, owned_bitmap);
         assert!(block_ref.is_materialized());
     }

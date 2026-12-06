@@ -244,7 +244,9 @@ fn verify_nullable_block_full(block: &FrseBlock, expected: &[Option<&[u8]>], lab
 
         // SQL 3-valued filter predicates (NULL always produces 0 except filter_is_null).
         let mut bitmap = Vec::new();
-        current_block.filter_is_null(None, &mut bitmap);
+        current_block
+            .filter_is_null(None, &mut bitmap)
+            .expect("selection mask covers every row");
         assert_bitmap(
             expected,
             &bitmap,
@@ -252,7 +254,9 @@ fn verify_nullable_block_full(block: &FrseBlock, expected: &[Option<&[u8]>], lab
             &format!("{label}/{tag}/is_null"),
         );
 
-        current_block.filter_is_not_null(None, &mut bitmap);
+        current_block
+            .filter_is_not_null(None, &mut bitmap)
+            .expect("selection mask covers every row");
         assert_bitmap(
             expected,
             &bitmap,
@@ -271,7 +275,9 @@ fn verify_nullable_block_full(block: &FrseBlock, expected: &[Option<&[u8]>], lab
             }
         }
         for probe in probes {
-            current_block.filter_eq(probe, None, &mut bitmap);
+            current_block
+                .filter_eq(probe, None, &mut bitmap)
+                .expect("selection mask covers every row");
             assert_bitmap(
                 expected,
                 &bitmap,
@@ -279,7 +285,9 @@ fn verify_nullable_block_full(block: &FrseBlock, expected: &[Option<&[u8]>], lab
                 &format!("{label}/{tag}/eq"),
             );
 
-            current_block.filter_ne(probe, None, &mut bitmap);
+            current_block
+                .filter_ne(probe, None, &mut bitmap)
+                .expect("selection mask covers every row");
             assert_bitmap(
                 expected,
                 &bitmap,
@@ -287,7 +295,9 @@ fn verify_nullable_block_full(block: &FrseBlock, expected: &[Option<&[u8]>], lab
                 &format!("{label}/{tag}/ne"),
             );
 
-            current_block.filter_lt(probe, None, &mut bitmap);
+            current_block
+                .filter_lt(probe, None, &mut bitmap)
+                .expect("selection mask covers every row");
             assert_bitmap(
                 expected,
                 &bitmap,
@@ -295,7 +305,9 @@ fn verify_nullable_block_full(block: &FrseBlock, expected: &[Option<&[u8]>], lab
                 &format!("{label}/{tag}/lt"),
             );
 
-            current_block.filter_le(probe, None, &mut bitmap);
+            current_block
+                .filter_le(probe, None, &mut bitmap)
+                .expect("selection mask covers every row");
             assert_bitmap(
                 expected,
                 &bitmap,
@@ -303,7 +315,9 @@ fn verify_nullable_block_full(block: &FrseBlock, expected: &[Option<&[u8]>], lab
                 &format!("{label}/{tag}/le"),
             );
 
-            current_block.filter_gt(probe, None, &mut bitmap);
+            current_block
+                .filter_gt(probe, None, &mut bitmap)
+                .expect("selection mask covers every row");
             assert_bitmap(
                 expected,
                 &bitmap,
@@ -311,7 +325,9 @@ fn verify_nullable_block_full(block: &FrseBlock, expected: &[Option<&[u8]>], lab
                 &format!("{label}/{tag}/gt"),
             );
 
-            current_block.filter_ge(probe, None, &mut bitmap);
+            current_block
+                .filter_ge(probe, None, &mut bitmap)
+                .expect("selection mask covers every row");
             assert_bitmap(
                 expected,
                 &bitmap,
@@ -319,7 +335,9 @@ fn verify_nullable_block_full(block: &FrseBlock, expected: &[Option<&[u8]>], lab
                 &format!("{label}/{tag}/ge"),
             );
 
-            current_block.filter_starts_with(probe, None, &mut bitmap);
+            current_block
+                .filter_starts_with(probe, None, &mut bitmap)
+                .expect("selection mask covers every row");
             assert_bitmap(
                 expected,
                 &bitmap,
@@ -327,7 +345,9 @@ fn verify_nullable_block_full(block: &FrseBlock, expected: &[Option<&[u8]>], lab
                 &format!("{label}/{tag}/starts_with"),
             );
 
-            current_block.filter_ends_with(probe, None, &mut bitmap);
+            current_block
+                .filter_ends_with(probe, None, &mut bitmap)
+                .expect("selection mask covers every row");
             assert_bitmap(
                 expected,
                 &bitmap,
@@ -335,7 +355,9 @@ fn verify_nullable_block_full(block: &FrseBlock, expected: &[Option<&[u8]>], lab
                 &format!("{label}/{tag}/ends_with"),
             );
 
-            current_block.filter_contains(probe, None, &mut bitmap);
+            current_block
+                .filter_contains(probe, None, &mut bitmap)
+                .expect("selection mask covers every row");
             assert_bitmap(
                 expected,
                 &bitmap,

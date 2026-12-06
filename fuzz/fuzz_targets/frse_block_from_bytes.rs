@@ -57,23 +57,23 @@ fuzz_target!(|data: &[u8]| {
                 let _ = block.decode_row_into_slice(0, &mut []);
             }
             let mut bitmap = Vec::new();
-            block.filter_eq(b"a", None, &mut bitmap);
-            block.filter_ne(b"a", None, &mut bitmap);
-            block.filter_lt(b"m", None, &mut bitmap);
-            block.filter_le(b"m", None, &mut bitmap);
-            block.filter_gt(b"m", None, &mut bitmap);
-            block.filter_ge(b"m", None, &mut bitmap);
-            block.filter_between(b"a", b"z", true, true, None, &mut bitmap);
-            block.filter_in(&[b"a", b"b"], None, &mut bitmap);
-            block.filter_starts_with(b"a", None, &mut bitmap);
-            block.filter_contains(b"a", None, &mut bitmap);
-            block.filter_ends_with(b"a", None, &mut bitmap);
-            block.filter_eq_ignore_ascii_case(b"a", None, &mut bitmap);
-            block.filter_starts_with_ignore_ascii_case(b"a", None, &mut bitmap);
-            block.filter_ends_with_ignore_ascii_case(b"a", None, &mut bitmap);
-            block.filter_contains_ignore_ascii_case(b"a", None, &mut bitmap);
-            block.filter_is_null(None, &mut bitmap);
-            block.filter_is_not_null(None, &mut bitmap);
+            block.filter_eq(b"a", None, &mut bitmap).expect("no selection mask to reject");
+            block.filter_ne(b"a", None, &mut bitmap).expect("no selection mask to reject");
+            block.filter_lt(b"m", None, &mut bitmap).expect("no selection mask to reject");
+            block.filter_le(b"m", None, &mut bitmap).expect("no selection mask to reject");
+            block.filter_gt(b"m", None, &mut bitmap).expect("no selection mask to reject");
+            block.filter_ge(b"m", None, &mut bitmap).expect("no selection mask to reject");
+            block.filter_between(b"a", b"z", true, true, None, &mut bitmap).expect("no selection mask to reject");
+            block.filter_in(&[b"a", b"b"], None, &mut bitmap).expect("no selection mask to reject");
+            block.filter_starts_with(b"a", None, &mut bitmap).expect("no selection mask to reject");
+            block.filter_contains(b"a", None, &mut bitmap).expect("no selection mask to reject");
+            block.filter_ends_with(b"a", None, &mut bitmap).expect("no selection mask to reject");
+            block.filter_eq_ignore_ascii_case(b"a", None, &mut bitmap).expect("no selection mask to reject");
+            block.filter_starts_with_ignore_ascii_case(b"a", None, &mut bitmap).expect("no selection mask to reject");
+            block.filter_ends_with_ignore_ascii_case(b"a", None, &mut bitmap).expect("no selection mask to reject");
+            block.filter_contains_ignore_ascii_case(b"a", None, &mut bitmap).expect("no selection mask to reject");
+            block.filter_is_null(None, &mut bitmap).expect("no selection mask to reject");
+            block.filter_is_not_null(None, &mut bitmap).expect("no selection mask to reject");
         }
     }
 

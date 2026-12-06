@@ -7,7 +7,8 @@ use crate::codecs::symbol::{
     symbol_early_exit_ends_with_ignore_ascii_case, symbol_early_exit_eq_ignore_ascii_case,
     symbol_early_exit_starts_with_ignore_ascii_case,
 };
-use crate::util::bitmap::{ActiveRows, init_bitmap, set_bit};
+use crate::errors::RowError;
+use crate::util::bitmap::{init_bitmap, set_bit};
 use crate::util::bytes::{
     ascii_contains_ignore_case, ascii_ends_with_ignore_case, ascii_eq_ignore_case,
     ascii_starts_with_ignore_case,
@@ -17,20 +18,20 @@ impl FrseBlock {
     /// Vectorized ASCII case-insensitive equality filter (`ILIKE` exact match) with compressed
     /// `WholeDictionary` and `Direct + Sym` acceleration, selection-mask pushdown, and SQL `NULL`
     /// exclusion.
+    ///
+    /// # Errors
+    ///
+    /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(num_rows / 64)` words.
     pub fn filter_eq_ignore_ascii_case(
         &self,
         needle: &[u8],
         selection_mask: Option<&[u64]>,
         output_bitmap: &mut Vec<u64>,
-    ) {
+    ) -> Result<(), RowError> {
+        let active_rows = self.active_rows(selection_mask)?;
         if !init_bitmap(output_bitmap, self.num_rows as usize) || self.valid_count() == 0 {
-            return;
+            return Ok(());
         }
-        let active_rows = ActiveRows::new(
-            selection_mask,
-            self.validity.as_deref(),
-            self.num_rows as usize,
-        );
         if let BlockData::WholeDictionary { anchors, ids, .. } = &self.data {
             broadcast_whole_dictionary_hits(
                 anchors,
@@ -39,7 +40,7 @@ impl FrseBlock {
                 output_bitmap,
                 |anchor_slice| ascii_eq_ignore_case(anchor_slice, needle),
             );
-            return;
+            return Ok(());
         }
         let BlockData::Framed {
             prefix,
@@ -63,7 +64,7 @@ impl FrseBlock {
                         set_bit(output_bitmap, row_idx);
                     }
                 });
-                return;
+                return Ok(());
             }
             let verdicts = dict.build_eq_ignore_ascii_case_verdicts(needle);
             scan_symbol_verdicts(
@@ -83,7 +84,7 @@ impl FrseBlock {
                     )
                 },
             );
-            return;
+            return Ok(());
         }
         if prefix.is_none()
             && let ResidualData::Raw { offsets, payload } = residuals
@@ -98,7 +99,7 @@ impl FrseBlock {
                     }
                 }
             });
-            return;
+            return Ok(());
         }
         let mut row_buf = Vec::new();
         active_rows.for_each(|row_idx| {
@@ -115,27 +116,28 @@ impl FrseBlock {
                 set_bit(output_bitmap, row_idx);
             }
         });
+        Ok(())
     }
 
     /// Vectorized ASCII case-insensitive prefix filter (`ILIKE 'prefix%'`) with compressed
     /// `WholeDictionary`, `PrefixDictionary`, and `Direct + Sym` acceleration.
+    ///
+    /// # Errors
+    ///
+    /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(num_rows / 64)` words.
     pub fn filter_starts_with_ignore_ascii_case(
         &self,
         prefix_needle: &[u8],
         selection_mask: Option<&[u64]>,
         output_bitmap: &mut Vec<u64>,
-    ) {
+    ) -> Result<(), RowError> {
+        let active_rows = self.active_rows(selection_mask)?;
         if !init_bitmap(output_bitmap, self.num_rows as usize) || self.valid_count() == 0 {
-            return;
+            return Ok(());
         }
-        let active_rows = ActiveRows::new(
-            selection_mask,
-            self.validity.as_deref(),
-            self.num_rows as usize,
-        );
         if prefix_needle.is_empty() {
             active_rows.fill(output_bitmap);
-            return;
+            return Ok(());
         }
         if let BlockData::WholeDictionary { anchors, ids, .. } = &self.data {
             broadcast_whole_dictionary_hits(
@@ -145,7 +147,7 @@ impl FrseBlock {
                 output_bitmap,
                 |anchor_slice| ascii_starts_with_ignore_case(anchor_slice, prefix_needle),
             );
-            return;
+            return Ok(());
         }
         let BlockData::Framed {
             prefix,
@@ -181,34 +183,34 @@ impl FrseBlock {
                     )
                 },
             );
-            return;
+            return Ok(());
         }
         self.filter_predicate(
             |row| ascii_starts_with_ignore_case(row, prefix_needle),
             selection_mask,
             output_bitmap,
-        );
+        )
     }
 
     /// Vectorized ASCII case-insensitive suffix filter (`ILIKE '%suffix'`) with compressed
     /// `WholeDictionary` and `Direct + Sym` backward-token acceleration.
+    ///
+    /// # Errors
+    ///
+    /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(num_rows / 64)` words.
     pub fn filter_ends_with_ignore_ascii_case(
         &self,
         suffix_needle: &[u8],
         selection_mask: Option<&[u64]>,
         output_bitmap: &mut Vec<u64>,
-    ) {
+    ) -> Result<(), RowError> {
+        let active_rows = self.active_rows(selection_mask)?;
         if !init_bitmap(output_bitmap, self.num_rows as usize) || self.valid_count() == 0 {
-            return;
+            return Ok(());
         }
-        let active_rows = ActiveRows::new(
-            selection_mask,
-            self.validity.as_deref(),
-            self.num_rows as usize,
-        );
         if suffix_needle.is_empty() {
             active_rows.fill(output_bitmap);
-            return;
+            return Ok(());
         }
         if let BlockData::WholeDictionary { anchors, ids, .. } = &self.data {
             broadcast_whole_dictionary_hits(
@@ -218,7 +220,7 @@ impl FrseBlock {
                 output_bitmap,
                 |anchor_slice| ascii_ends_with_ignore_case(anchor_slice, suffix_needle),
             );
-            return;
+            return Ok(());
         }
         let BlockData::Framed {
             prefix,
@@ -254,34 +256,34 @@ impl FrseBlock {
                     )
                 },
             );
-            return;
+            return Ok(());
         }
         self.filter_predicate(
             |row| ascii_ends_with_ignore_case(row, suffix_needle),
             selection_mask,
             output_bitmap,
-        );
+        )
     }
 
     /// Vectorized ASCII case-insensitive substring filter (`ILIKE '%needle%'`) with compressed
     /// `WholeDictionary` and `Direct + Sym` Shift-And NFA acceleration.
+    ///
+    /// # Errors
+    ///
+    /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(num_rows / 64)` words.
     pub fn filter_contains_ignore_ascii_case(
         &self,
         needle: &[u8],
         selection_mask: Option<&[u64]>,
         output_bitmap: &mut Vec<u64>,
-    ) {
+    ) -> Result<(), RowError> {
+        let active_rows = self.active_rows(selection_mask)?;
         if !init_bitmap(output_bitmap, self.num_rows as usize) || self.valid_count() == 0 {
-            return;
+            return Ok(());
         }
-        let active_rows = ActiveRows::new(
-            selection_mask,
-            self.validity.as_deref(),
-            self.num_rows as usize,
-        );
         if needle.is_empty() {
             active_rows.fill(output_bitmap);
-            return;
+            return Ok(());
         }
         if let BlockData::WholeDictionary { anchors, ids, .. } = &self.data {
             broadcast_whole_dictionary_hits(
@@ -291,7 +293,7 @@ impl FrseBlock {
                 output_bitmap,
                 |anchor_slice| ascii_contains_ignore_case(anchor_slice, needle),
             );
-            return;
+            return Ok(());
         }
         if let BlockData::Framed {
             prefix: None,
@@ -313,12 +315,12 @@ impl FrseBlock {
                 active_rows,
                 output_bitmap,
             );
-            return;
+            return Ok(());
         }
         self.filter_predicate(
             |row| ascii_contains_ignore_case(row, needle),
             selection_mask,
             output_bitmap,
-        );
+        )
     }
 }

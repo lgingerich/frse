@@ -716,3 +716,19 @@ fn rejects_inputs_exceeding_4gib_with_limit_exceeded() {
     assert_eq!(block.byte_len(0).unwrap(), 1024 * 1024);
     assert_eq!(block.byte_len(1).unwrap(), 0);
 }
+
+/// `decode_indices` used to rewrite `row_offsets` while validating, so an out-of-bounds index
+/// late in the selection returned an error after clobbering the caller's buffers.
+#[test]
+fn decode_indices_leaves_buffers_untouched_when_an_index_is_out_of_bounds() {
+    let rows: Vec<&[u8]> = vec![b"alpha", b"beta", b"gamma", b"delta"];
+    let block = FrseCodec::default().encode(&rows).expect("encodable rows");
+    let mut output = b"caller bytes".to_vec();
+    let mut row_offsets = vec![7u32, 8, 9];
+    assert_eq!(
+        block.decode_indices(&[0, 2, 4, 1], &mut output, &mut row_offsets),
+        Err(CodecError::Row(RowError::OutOfBounds { index: 4 }))
+    );
+    assert_eq!(output, b"caller bytes");
+    assert_eq!(row_offsets, [7, 8, 9]);
+}

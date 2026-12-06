@@ -14,6 +14,7 @@ use crate::codecs::radix::{NibbleSimdRegisters, PackedAlphabet, SkeletonSimdRegi
 use crate::codecs::symbol::{
     SymbolStream, Verdict, scan_symbol_verdicts, symbol_early_exit_compare,
 };
+use crate::errors::RowError;
 use crate::util::bitmap::{ActiveRows, clear_bit, init_bitmap, set_bit};
 use crate::util::bytes::lcp_len;
 
@@ -70,50 +71,70 @@ fn zone_map_compare_verdict(
 impl FrseBlock {
     /// Vectorized compressed-domain range filter (`row < bound`) with optional selection-mask
     /// pushdown `selection_mask` and SQL `NULL` exclusion.
+    ///
+    /// # Errors
+    ///
+    /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(num_rows / 64)` words.
     pub fn filter_lt(
         &self,
         bound: &[u8],
         selection_mask: Option<&[u64]>,
         output_bitmap: &mut Vec<u64>,
-    ) {
-        self.filter_compare_inner(CompareOp::Lt, bound, selection_mask, output_bitmap);
+    ) -> Result<(), RowError> {
+        self.filter_compare_inner(CompareOp::Lt, bound, selection_mask, output_bitmap)
     }
 
     /// Vectorized compressed-domain range filter (`row <= bound`) with optional selection-mask
     /// pushdown `selection_mask` and SQL `NULL` exclusion.
+    ///
+    /// # Errors
+    ///
+    /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(num_rows / 64)` words.
     pub fn filter_le(
         &self,
         bound: &[u8],
         selection_mask: Option<&[u64]>,
         output_bitmap: &mut Vec<u64>,
-    ) {
-        self.filter_compare_inner(CompareOp::Le, bound, selection_mask, output_bitmap);
+    ) -> Result<(), RowError> {
+        self.filter_compare_inner(CompareOp::Le, bound, selection_mask, output_bitmap)
     }
 
     /// Vectorized compressed-domain range filter (`row > bound`) with optional selection-mask
     /// pushdown `selection_mask` and SQL `NULL` exclusion.
+    ///
+    /// # Errors
+    ///
+    /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(num_rows / 64)` words.
     pub fn filter_gt(
         &self,
         bound: &[u8],
         selection_mask: Option<&[u64]>,
         output_bitmap: &mut Vec<u64>,
-    ) {
-        self.filter_compare_inner(CompareOp::Gt, bound, selection_mask, output_bitmap);
+    ) -> Result<(), RowError> {
+        self.filter_compare_inner(CompareOp::Gt, bound, selection_mask, output_bitmap)
     }
 
     /// Vectorized compressed-domain range filter (`row >= bound`) with optional selection-mask
     /// pushdown `selection_mask` and SQL `NULL` exclusion.
+    ///
+    /// # Errors
+    ///
+    /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(num_rows / 64)` words.
     pub fn filter_ge(
         &self,
         bound: &[u8],
         selection_mask: Option<&[u64]>,
         output_bitmap: &mut Vec<u64>,
-    ) {
-        self.filter_compare_inner(CompareOp::Ge, bound, selection_mask, output_bitmap);
+    ) -> Result<(), RowError> {
+        self.filter_compare_inner(CompareOp::Ge, bound, selection_mask, output_bitmap)
     }
 
     /// Vectorized compressed-domain interval filter (`lower <=/< row <=/< upper`) with optional
     /// selection-mask pushdown `selection_mask` and SQL `NULL` exclusion.
+    ///
+    /// # Errors
+    ///
+    /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(num_rows / 64)` words.
     pub fn filter_between(
         &self,
         lower: &[u8],
@@ -122,34 +143,30 @@ impl FrseBlock {
         inclusive_upper: bool,
         selection_mask: Option<&[u64]>,
         output_bitmap: &mut Vec<u64>,
-    ) {
+    ) -> Result<(), RowError> {
+        let active_rows = self.active_rows(selection_mask)?;
         if !init_bitmap(output_bitmap, self.num_rows as usize) || self.valid_count() == 0 {
-            return;
+            return Ok(());
         }
         match lower.cmp(upper) {
-            Ordering::Greater => return,
+            Ordering::Greater => return Ok(()),
             Ordering::Equal => {
                 if inclusive_lower && inclusive_upper {
-                    self.filter_eq(lower, selection_mask, output_bitmap);
+                    self.filter_eq(lower, selection_mask, output_bitmap)?;
                 }
-                return;
+                return Ok(());
             }
             Ordering::Less => {}
         }
         // O(1) zone-map reject if bounds are already cached or wire-loaded.
         if let Some((min_val, max_val)) = self.cached_zone_map_bounds() {
             if max_val < lower || (!inclusive_lower && max_val == lower) {
-                return;
+                return Ok(());
             }
             if min_val > upper || (!inclusive_upper && min_val == upper) {
-                return;
+                return Ok(());
             }
         }
-        let active_rows = ActiveRows::new(
-            selection_mask,
-            self.validity.as_deref(),
-            self.num_rows as usize,
-        );
         if let BlockData::WholeDictionary { anchors, ids, .. } = &self.data {
             let lo = anchors.partition_point(|anchor_slice| {
                 if inclusive_lower {
@@ -173,18 +190,18 @@ impl FrseBlock {
                 active_rows,
                 output_bitmap,
             );
-            return;
+            return Ok(());
         }
         let mut lower_mask = Vec::new();
         if inclusive_lower {
-            self.filter_ge(lower, selection_mask, &mut lower_mask);
+            self.filter_ge(lower, selection_mask, &mut lower_mask)?;
         } else {
-            self.filter_gt(lower, selection_mask, &mut lower_mask);
+            self.filter_gt(lower, selection_mask, &mut lower_mask)?;
         }
         if inclusive_upper {
-            self.filter_le(upper, Some(&lower_mask), output_bitmap);
+            self.filter_le(upper, Some(&lower_mask), output_bitmap)
         } else {
-            self.filter_lt(upper, Some(&lower_mask), output_bitmap);
+            self.filter_lt(upper, Some(&lower_mask), output_bitmap)
         }
     }
 
@@ -196,30 +213,30 @@ impl FrseBlock {
         bound: &[u8],
         selection_mask: Option<&[u64]>,
         output_bitmap: &mut Vec<u64>,
-    ) {
+    ) -> Result<(), RowError> {
+        let active_rows = self.active_rows(selection_mask)?;
         if !init_bitmap(output_bitmap, self.num_rows as usize) || self.valid_count() == 0 {
-            return;
+            return Ok(());
         }
-        let active_rows = ActiveRows::new(
-            selection_mask,
-            self.validity.as_deref(),
-            self.num_rows as usize,
-        );
         if bound.is_empty() {
             match op {
                 CompareOp::Lt => {}
-                CompareOp::Le | CompareOp::Eq => self.filter_eq(b"", selection_mask, output_bitmap),
+                CompareOp::Le | CompareOp::Eq => {
+                    self.filter_eq(b"", selection_mask, output_bitmap)?;
+                }
                 CompareOp::Ge => active_rows.fill(output_bitmap),
-                CompareOp::Gt | CompareOp::Ne => self.filter_ne(b"", selection_mask, output_bitmap),
+                CompareOp::Gt | CompareOp::Ne => {
+                    self.filter_ne(b"", selection_mask, output_bitmap)?;
+                }
             }
-            return;
+            return Ok(());
         }
         if let Some((min_val, max_val)) = self.cached_zone_map_bounds() {
             match zone_map_compare_verdict(op, bound, min_val, max_val) {
-                Verdict::Reject => return,
+                Verdict::Reject => return Ok(()),
                 Verdict::Accept => {
                     active_rows.fill(output_bitmap);
-                    return;
+                    return Ok(());
                 }
                 Verdict::Undecided => {}
             }
@@ -247,8 +264,7 @@ impl FrseBlock {
                     Err(_) => (0, 0),
                 },
                 CompareOp::Ne => {
-                    self.filter_ne(bound, selection_mask, output_bitmap);
-                    return;
+                    return self.filter_ne(bound, selection_mask, output_bitmap);
                 }
             };
             filter_id_range_whole_dictionary(
@@ -259,7 +275,7 @@ impl FrseBlock {
                 active_rows,
                 output_bitmap,
             );
-            return;
+            return Ok(());
         }
         let BlockData::Framed {
             prefix,
@@ -288,6 +304,7 @@ impl FrseBlock {
                 output_bitmap,
             );
         }
+        Ok(())
     }
 
     fn filter_compare_prefix(

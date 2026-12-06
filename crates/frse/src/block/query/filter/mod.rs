@@ -23,6 +23,7 @@ use crate::block::{
     BlockData, Collation, CompareOp, FrseBlock, ResidualData, raw_row_span, row_len,
 };
 use crate::codecs::radix::RadixExceptions;
+use crate::errors::RowError;
 use crate::util::bitmap::{
     ActiveRows, BITMAP_WORD_BITS, init_bitmap, set_bit, validity_word, word_tail_mask,
 };
@@ -50,31 +51,61 @@ impl FrseBlock {
     // NULL PREDICATES (`IS NULL` / `IS NOT NULL`)
     // ============================================================================================
 
+    /// Validate `selection_mask` once at a public filter boundary and pair it with this block's
+    /// validity bitmap.
+    fn active_rows<'a>(
+        &'a self,
+        selection_mask: Option<&'a [u64]>,
+    ) -> Result<ActiveRows<'a>, RowError> {
+        ActiveRows::new(
+            selection_mask,
+            self.validity.as_deref(),
+            self.num_rows as usize,
+        )
+    }
+
     /// Vectorized `IS NULL` filter respecting optional selection-mask pushdown `selection_mask`.
-    pub fn filter_is_null(&self, selection_mask: Option<&[u64]>, output_bitmap: &mut Vec<u64>) {
+    ///
+    /// # Errors
+    ///
+    /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(num_rows / 64)` words.
+    pub fn filter_is_null(
+        &self,
+        selection_mask: Option<&[u64]>,
+        output_bitmap: &mut Vec<u64>,
+    ) -> Result<(), RowError> {
+        // Validates the mask; `IS NULL` selects the rows that `ActiveRows` would exclude.
+        self.active_rows(selection_mask)?;
         let num_rows = self.num_rows as usize;
         if !init_bitmap(output_bitmap, num_rows) || self.null_count == 0 {
-            return;
+            return Ok(());
         }
         let validity = self.validity.as_deref();
         let word_count = num_rows.div_ceil(BITMAP_WORD_BITS);
         for (word_idx, out_word) in output_bitmap.iter_mut().enumerate().take(word_count) {
             let count = (num_rows - word_idx * BITMAP_WORD_BITS).min(BITMAP_WORD_BITS);
-            let mask = selection_mask.map_or(u64::MAX, |mask_words| {
-                mask_words.get(word_idx).copied().unwrap_or(0)
-            });
+            let mask = selection_mask.map_or(u64::MAX, |mask_words| mask_words[word_idx]);
             let valid_word = validity_word(validity, word_idx, num_rows);
             *out_word = mask & !valid_word & word_tail_mask(count);
         }
+        Ok(())
     }
 
     /// Vectorized `IS NOT NULL` filter respecting optional selection-mask pushdown `selection_mask`.
-    pub fn filter_is_not_null(&self, selection_mask: Option<&[u64]>, output_bitmap: &mut Vec<u64>) {
-        let num_rows = self.num_rows as usize;
-        if !init_bitmap(output_bitmap, num_rows) {
-            return;
+    ///
+    /// # Errors
+    ///
+    /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(num_rows / 64)` words.
+    pub fn filter_is_not_null(
+        &self,
+        selection_mask: Option<&[u64]>,
+        output_bitmap: &mut Vec<u64>,
+    ) -> Result<(), RowError> {
+        let active_rows = self.active_rows(selection_mask)?;
+        if init_bitmap(output_bitmap, self.num_rows as usize) {
+            active_rows.fill(output_bitmap);
         }
-        ActiveRows::new(selection_mask, self.validity.as_deref(), num_rows).fill(output_bitmap);
+        Ok(())
     }
 
     // ============================================================================================
@@ -88,6 +119,10 @@ impl FrseBlock {
     ///
     /// On `WholeDictionary`, evaluates the collation **once per distinct dictionary entry** and
     /// broadcasts across all rows. Respects `selection_mask` and SQL three-valued `NULL` semantics.
+    ///
+    /// # Errors
+    ///
+    /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(num_rows / 64)` words.
     pub fn filter_with_collation<C: Collation>(
         &self,
         operator: CompareOp,
@@ -95,7 +130,7 @@ impl FrseBlock {
         collation: &C,
         selection_mask: Option<&[u64]>,
         output_bitmap: &mut Vec<u64>,
-    ) {
+    ) -> Result<(), RowError> {
         self.filter_predicate(
             |row| match operator {
                 CompareOp::Eq => collation.eq(row, bound),
@@ -104,24 +139,28 @@ impl FrseBlock {
             },
             selection_mask,
             output_bitmap,
-        );
+        )
     }
 
     /// Evaluate an arbitrary predicate `predicate(&[u8]) -> bool` over all active non-null rows
     /// with `WholeDictionary` dictionary-level evaluation and `Direct + Raw` zero-copy slicing.
+    ///
+    /// # Errors
+    ///
+    /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(num_rows / 64)` words.
     pub fn filter_predicate<F>(
         &self,
         mut predicate: F,
         selection_mask: Option<&[u64]>,
         output_bitmap: &mut Vec<u64>,
-    ) where
+    ) -> Result<(), RowError>
+    where
         F: FnMut(&[u8]) -> bool,
     {
-        let num_rows = self.num_rows as usize;
-        if !init_bitmap(output_bitmap, num_rows) || self.valid_count() == 0 {
-            return;
+        let active_rows = self.active_rows(selection_mask)?;
+        if !init_bitmap(output_bitmap, self.num_rows as usize) || self.valid_count() == 0 {
+            return Ok(());
         }
-        let active_rows = ActiveRows::new(selection_mask, self.validity.as_deref(), num_rows);
         match &self.data {
             BlockData::WholeDictionary { anchors, ids, .. } => {
                 broadcast_whole_dictionary_hits(
@@ -166,5 +205,6 @@ impl FrseBlock {
                 });
             }
         }
+        Ok(())
     }
 }

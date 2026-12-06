@@ -223,10 +223,18 @@ fn exercise_block_panic_free(block: &FrseBlock) {
     assert_eq!(offsets.len(), block.row_count() as usize + 1);
 
     let mut bitmap = Vec::new();
-    block.filter_eq(b"probe", None, &mut bitmap);
-    block.filter_starts_with(b"pr", None, &mut bitmap);
-    block.filter_lt(b"m", None, &mut bitmap);
-    block.filter_contains(b"abc", None, &mut bitmap);
+    block
+        .filter_eq(b"probe", None, &mut bitmap)
+        .expect("selection mask covers every row");
+    block
+        .filter_starts_with(b"pr", None, &mut bitmap)
+        .expect("selection mask covers every row");
+    block
+        .filter_lt(b"m", None, &mut bitmap)
+        .expect("selection mask covers every row");
+    block
+        .filter_contains(b"abc", None, &mut bitmap)
+        .expect("selection mask covers every row");
 
     let mut row_buf = Vec::new();
     let step = (block.row_count() as usize / 16).max(1);
@@ -622,7 +630,9 @@ fn rejects_non_canonical_encodings() {
     block.decode_row(0, &mut row).unwrap();
     assert_eq!(row, b"abc");
     let mut bitmap = Vec::new();
-    block.filter_eq(b"abc", None, &mut bitmap);
+    block
+        .filter_eq(b"abc", None, &mut bitmap)
+        .expect("selection mask covers every row");
     assert_eq!(bitmap, [1]);
     let bad_nibble = corrupt("Nibble16 payload has out-of-alphabet digit or non-zero padding");
     // Non-zero padding nibble after the odd final character.
@@ -871,7 +881,9 @@ fn rejects_non_canonical_continuous_u12_stream() {
     assert!(block.eq(1, b"cdab").unwrap());
     assert!(!block.row_eq(0, 1).unwrap());
     let mut bitmap = Vec::new();
-    block.filter_contains(b"da", None, &mut bitmap);
+    block
+        .filter_contains(b"da", None, &mut bitmap)
+        .expect("selection mask covers every row");
     assert_eq!(bitmap, [0b10]);
 
     // 1. Non-zero trailing padding nibble after odd total_tokens (= 3).

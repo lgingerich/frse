@@ -233,16 +233,24 @@ fn run_queries() {
             (raw_bytes as f64 * iters as f64) / start.elapsed().as_secs_f64() / 1e9
         };
         let frse_eq_gbps = bench_query(&|block, output_bitmap| {
-            block.filter_eq(&eq_needle, None, output_bitmap);
+            block
+                .filter_eq(&eq_needle, None, output_bitmap)
+                .expect("selection mask covers every row");
         });
         let frse_starts_with_gbps = bench_query(&|block, output_bitmap| {
-            block.filter_starts_with(&prefix_needle, None, output_bitmap);
+            block
+                .filter_starts_with(&prefix_needle, None, output_bitmap)
+                .expect("selection mask covers every row");
         });
         let frse_lt_gbps = bench_query(&|block, output_bitmap| {
-            block.filter_lt(&lt_bound, None, output_bitmap);
+            block
+                .filter_lt(&lt_bound, None, output_bitmap)
+                .expect("selection mask covers every row");
         });
         let frse_contains_gbps = bench_query(&|block, output_bitmap| {
-            block.filter_contains(&contains_needle, None, output_bitmap);
+            block
+                .filter_contains(&contains_needle, None, output_bitmap)
+                .expect("selection mask covers every row");
         });
 
         println!(

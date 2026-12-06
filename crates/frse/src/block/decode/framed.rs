@@ -1530,9 +1530,8 @@ fn decode_prefix_general<S: Simd>(
                 );
             }
             ResidualData::Radix(radix) => {
-                if let Some(regs) = radix_regs {
-                    radix.decode_row_simd(simd, regs, row_idx, residual_len, residual_dst, false);
-                }
+                let regs = radix_regs.expect("registers are preloaded above for every Radix block");
+                radix.decode_row_simd(simd, regs, row_idx, residual_len, residual_dst, false);
             }
         }
     }

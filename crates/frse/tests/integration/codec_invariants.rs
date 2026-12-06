@@ -1,8 +1,8 @@
 use crate::corpus::{Regime, generate_column};
 use crate::roundtrip::verify_block_roundtrip_and_queries;
 use frse::{
-    AnchorMode, CodecConfig, CodecScratch, FrseCodec, ResidualMode, SeedDictionary, SymbolWidth,
-    release_thread_scratch,
+    AnchorMode, CodecConfig, CodecScratch, FrseBlock, FrseCodec, ResidualMode, SeedDictionary,
+    SymbolWidth, release_thread_scratch,
 };
 
 /// 1.C: Wire accounting for `Symbol` vs `Raw` must include compact token-offset arrays and the exact
@@ -294,7 +294,9 @@ fn periodic_needles_after_partial_mismatch_match_in_contains_queries() {
         (b"/api/v1/api/v1".as_slice(), vec![4usize]),
     ] {
         let mut bitmap = Vec::new();
-        block.filter_contains(needle, None, &mut bitmap);
+        block
+            .filter_contains(needle, None, &mut bitmap)
+            .expect("selection mask covers every row");
         for row_idx in 0..rows.len() {
             let expected = expected_hits.contains(&row_idx);
             assert_eq!(
@@ -411,7 +413,9 @@ fn skeleton_nibble16_simd_boundaries_with_and_without_pfor_exceptions() {
                     b"EXCEPTION_ROW_OUTSIDE_ALPHA".as_slice(),
                     b"zzzz-nonexistent".as_slice(),
                 ] {
-                    block.filter_eq(probe, None, &mut bitmap);
+                    block
+                        .filter_eq(probe, None, &mut bitmap)
+                        .expect("selection mask covers every row");
                     assert_bitmap_matches(
                         &row_refs,
                         &bitmap,
@@ -425,7 +429,9 @@ fn skeleton_nibble16_simd_boundaries_with_and_without_pfor_exceptions() {
                     &sample_row[..total_len.min(20)],
                     b"EXC".as_slice(),
                 ] {
-                    block.filter_starts_with(prefix, None, &mut bitmap);
+                    block
+                        .filter_starts_with(prefix, None, &mut bitmap)
+                        .expect("selection mask covers every row");
                     assert_bitmap_matches(
                         &row_refs,
                         &bitmap,
@@ -439,7 +445,9 @@ fn skeleton_nibble16_simd_boundaries_with_and_without_pfor_exceptions() {
                     sample_row,
                     b"~".as_slice(),
                 ] {
-                    block.filter_lt(bound, None, &mut bitmap);
+                    block
+                        .filter_lt(bound, None, &mut bitmap)
+                        .expect("selection mask covers every row");
                     assert_bitmap_matches(
                         &row_refs,
                         &bitmap,
@@ -454,7 +462,9 @@ fn skeleton_nibble16_simd_boundaries_with_and_without_pfor_exceptions() {
                     b"EXCEPTION".as_slice(),
                     b"000000".as_slice(),
                 ] {
-                    block.filter_contains(needle, None, &mut bitmap);
+                    block
+                        .filter_contains(needle, None, &mut bitmap)
+                        .expect("selection mask covers every row");
                     assert_bitmap_matches(
                         &row_refs,
                         &bitmap,
@@ -518,7 +528,9 @@ fn nibble16_compressed_contains_across_odd_and_even_long_lengths() {
         b"OUTLIER",
         b"ffffffeeee",
     ] {
-        block.filter_contains(needle, None, &mut bitmap);
+        block
+            .filter_contains(needle, None, &mut bitmap)
+            .expect("selection mask covers every row");
         assert_bitmap_matches(
             &row_refs,
             &bitmap,
@@ -569,7 +581,9 @@ fn whole_dict_filter_eq_encoded_blocks_across_bit_widths() {
             vocab[distinct - 1].as_slice(),
             b"__missing_whole_dict_probe__".as_slice(),
         ] {
-            block.filter_eq(probe, None, &mut bitmap);
+            block
+                .filter_eq(probe, None, &mut bitmap)
+                .expect("selection mask covers every row");
             assert_bitmap_matches(
                 &row_refs,
                 &bitmap,
@@ -624,7 +638,9 @@ fn filter_eq_prefix_dict_and_direct_sym_early_verdicts() {
         format!("{}exact_mismt", prefixes[0]).as_bytes(), // same len, Undecided mismatch
         b"https://unknown.example.com/v9/",
     ] {
-        prefix_dict_block.filter_eq(probe, None, &mut bitmap);
+        prefix_dict_block
+            .filter_eq(probe, None, &mut bitmap)
+            .expect("selection mask covers every row");
         assert_bitmap_matches(
             &prefix_dict_refs,
             &bitmap,
@@ -676,7 +692,9 @@ fn filter_eq_prefix_dict_and_direct_sym_early_verdicts() {
             sym_refs[10],
             b"\xff\xfe_never_in_dict", // all-Reject early return
         ] {
-            block.filter_eq(probe, None, &mut bitmap);
+            block
+                .filter_eq(probe, None, &mut bitmap)
+                .expect("selection mask covers every row");
             assert_bitmap_matches(
                 &sym_refs,
                 &bitmap,
@@ -751,7 +769,9 @@ fn filter_lt_stride8_prefix_early_verdicts_and_edge_cases() {
         b"\xff",
     ];
     for &bound in bounds {
-        block.filter_lt(bound, None, &mut bitmap);
+        block
+            .filter_lt(bound, None, &mut bitmap)
+            .expect("selection mask covers every row");
         assert_bitmap_matches(
             &row_refs,
             &bitmap,
@@ -823,5 +843,53 @@ fn prefix_cursor_tiers_32_64_and_long_roundtrip() {
             "{tier_name}: expected PrefixDictionary"
         );
         verify_block_roundtrip_and_queries(&prefix_dict_block, &prefix_dict_refs, None);
+    }
+}
+
+/// Decoding a `Stride8Prefix + Symbol` block reuses thread-local residual scratch, and its 32-byte
+/// stores copy scratch past a row's end. Bulk decode must not leave bytes from an earlier block in
+/// the caller's padding (P1.09; reproduces today, fixed by zeroing the padding in P11.01).
+#[test]
+#[ignore = "P1.09 reproduces; P11.01 zeroes bulk-decode padding"]
+fn bulk_decode_padding_holds_no_bytes_from_a_previous_block() {
+    let block_rows = |num_rows: usize, marker: char| -> Vec<Vec<u8>> {
+        (0..num_rows)
+            .map(|row| {
+                let suffix = match row {
+                    idx if idx % 19 == 0 => String::new(),
+                    idx if idx % 4 != 3 => format!("id={idx:04}"),
+                    idx if idx % 8 == 3 => format!("partition=2026-12-02/bucket={:03}/item={idx:06}.json", idx % 31),
+                    idx => format!("user={marker}{marker}{marker}_{idx:04}/session=sess_{:08x}/action=click/referrer=https://search.example.com/q?term=compression&page={}", idx.wrapping_mul(2_654_435_761), idx % 17),
+                };
+                format!("https://g{:03}.s.io/v1/u/{suffix}", row / 8).into_bytes()
+            })
+            .collect()
+    };
+    let encode = |owned: &[Vec<u8>]| {
+        let rows: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
+        let block = FrseCodec::default().encode(&rows).expect("encodable rows");
+        assert_eq!(block.anchor_mode(), AnchorMode::Stride8Prefix);
+        assert_eq!(block.residual_mode(), ResidualMode::Symbol);
+        block
+    };
+    let decode = |block: &FrseBlock| {
+        let mut output = vec![0u8; block.decoded_buffer_len() as usize];
+        let mut row_offsets = vec![0u32; block.row_count() as usize + 1];
+        let written = block
+            .decode_all_into(&mut output, &mut row_offsets)
+            .expect("decodes");
+        (output, written as usize)
+    };
+    let first = encode(&block_rows(2048, 'Q'));
+    for num_rows in [2047, 2041, 1999, 1500, 1024, 777, 515, 300] {
+        let second = encode(&block_rows(num_rows, 'a'));
+        let _ = decode(&first);
+        let (output, written) = decode(&second);
+        assert!(!output[..written].contains(&b'Q'));
+        assert!(
+            !output[written..].contains(&b'Q'),
+            "{num_rows} rows: padding holds bytes from the previously decoded block: {:?}",
+            String::from_utf8_lossy(&output[written..])
+        );
     }
 }
