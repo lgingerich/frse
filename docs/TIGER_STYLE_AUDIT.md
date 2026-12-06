@@ -64,29 +64,31 @@ re-measured. "After P2" is commit `82baf60`. Its assert count leaves out `const`
 script counts 23 at the After-P1 commit. The new `MAX_*` constant is `MAX_SYMBOLS_DEFAULT`, named to
 match `MAX_SYMBOLS_RANGE` and left for Phase 5. "After P3" is commit `af5be1b` (P1.23 and Phase 3),
 measured the same way; its fallback rows count code sites only (two doc comments that mention `.ok()`
-are left out), and every remaining site carries a comment or propagates with `?`.
+are left out), and every remaining site carries a comment or propagates with `?`. "After P4" is
+commit `956f6ce` (Phase 4), measured the same way; the struct count uses a script that scans
+`struct`/`enum` bodies outside test modules, and the new `#[allow]` is `f64_to_usize`'s cast.
 
-| Metric | Baseline | After P1 | After P2 | After P3 | Target | How to measure |
-|---|---:|---:|---:|---:|---:|---|
-| Runtime asserts in library code | 6 (5 debug-only) | 22 (6 debug-only) + 11 `.expect` | 136 (4 debug-only) + 19 `.expect` | 149 (4 debug-only) + 30 `.expect` | ≥ 2 × non-trivial fn count, on average | `grep -rcE '\b(debug_)?assert(_eq\|_ne)?!'`, excluding test modules |
-| Library functions | 758 | — | — | — | — | |
-| Functions over 70 lines | 68 | 57 | 61 | 61 | 0 | `CLIPPY_CONF_DIR=.clippy-strict cargo clippy -p frse -p frse-arrow --lib -- -W clippy::too_many_lines` |
-| Functions with ≥ 7 parameters | 26 | 43 | 43 | 43 | 0 | `CLIPPY_CONF_DIR=.clippy-strict cargo clippy -p frse -p frse-arrow --lib -- -W clippy::too_many_arguments` |
-| Structs with `usize` fields | 25 | — (P4.01) | — | — | 0 | P4.01 list |
-| Possibly truncating, wrapping, or sign-losing casts | 269 | 266 | 261 | 260 | 0 | `cargo clippy -p frse -p frse-arrow --lib -- -W clippy::cast_possible_truncation -W clippy::cast_possible_wrap -W clippy::cast_sign_loss` |
-| Integer divisions without stated intent | 57 | 57 | — | — | 0 (audited in P4.03) | `-W clippy::integer_division` |
-| Shadowed bindings (`unrelated` / `reuse`) | 6 / 44 | 6 / 47 | — | — | 0 / confusing sites cleaned | `-W clippy::shadow_unrelated` (`-W clippy::shadow_reuse` for audit only) |
-| `if` lines with `&&` or `\|\|` | 185 | 186 | — | — | Only commented short-circuit bounds checks or simple 2-term guards | P8 table |
-| `else if` | 75 | 75 | 76 | 76 | Every chain ends in a considered `else` (or `match`) | P8 table |
-| `if !` | 105 | 105 | — | — | Early-return guards and justified checks only | P8 table |
-| `saturating_*` calls | 37 | 37 | 36 | 11 (all commented) | Each one commented, or 0 | P3 list |
-| `unwrap_or*` / `.ok()` / `let _ =` | 40 | 33 | 32 | 23 (all commented or `?`) | Each one commented, or 0 | P3 list |
-| Bare `unreachable!()` (no message) | 22 | 22 | 0 | 0 | 0 | `grep -rn 'unreachable!()'` |
-| Lines over 100 columns (library) | 112 (99 comments, 13 code) | 107 | 108 | 106 | 0 | `awk 'length > 100'` |
-| Lines over 100 columns (tests) | 71 | 71 | 71 | 71 | 0 | Same |
-| Qualifier-first `max_*`/`min_*` identifiers | 50 | 48 | — | — | 0 | `grep -oE '\b(max\|min)_[a-z0-9_]+'` |
-| Qualifier-first `MAX_*`/`MIN_*` constants | 15 | 15 | 16 | 16 | 0 | `grep -oE '\b[A-Z0-9_]*(MAX\|MIN)_[A-Z0-9_]+'` |
-| `#[allow(..)]` in library code | 3 | 3 | 3 | 3 | 0 | `grep -rn '#\[allow'` |
+| Metric | Baseline | After P1 | After P2 | After P3 | After P4 | Target | How to measure |
+|---|---:|---:|---:|---:|---:|---:|---|
+| Runtime asserts in library code | 6 (5 debug-only) | 22 (6 debug-only) + 11 `.expect` | 136 (4 debug-only) + 19 `.expect` | 149 (4 debug-only) + 30 `.expect` | — | ≥ 2 × non-trivial fn count, on average | `grep -rcE '\b(debug_)?assert(_eq\|_ne)?!'`, excluding test modules |
+| Library functions | 758 | — | — | — | — | — | |
+| Functions over 70 lines | 68 | 57 | 61 | 61 | — | 0 | `CLIPPY_CONF_DIR=.clippy-strict cargo clippy -p frse -p frse-arrow --lib -- -W clippy::too_many_lines` |
+| Functions with ≥ 7 parameters | 26 | 43 | 43 | 43 | — | 0 | `CLIPPY_CONF_DIR=.clippy-strict cargo clippy -p frse -p frse-arrow --lib -- -W clippy::too_many_arguments` |
+| Structs with `usize` fields | 25 | — (P4.01) | — | — | 0 | 0 | P4.01 list |
+| Possibly truncating, wrapping, or sign-losing casts | 269 | 266 | 261 | 260 | 0 | 0 | `cargo clippy -p frse -p frse-arrow --lib -- -W clippy::cast_possible_truncation -W clippy::cast_possible_wrap -W clippy::cast_sign_loss` |
+| Integer divisions without stated intent | 57 | 57 | — | — | 62 (audited) | 0 (audited in P4.03) | `-W clippy::integer_division` |
+| Shadowed bindings (`unrelated` / `reuse`) | 6 / 44 | 6 / 47 | — | — | — | 0 / confusing sites cleaned | `-W clippy::shadow_unrelated` (`-W clippy::shadow_reuse` for audit only) |
+| `if` lines with `&&` or `\|\|` | 185 | 186 | — | — | — | Only commented short-circuit bounds checks or simple 2-term guards | P8 table |
+| `else if` | 75 | 75 | 76 | 76 | — | Every chain ends in a considered `else` (or `match`) | P8 table |
+| `if !` | 105 | 105 | — | — | — | Early-return guards and justified checks only | P8 table |
+| `saturating_*` calls | 37 | 37 | 36 | 11 (all commented) | — | Each one commented, or 0 | P3 list |
+| `unwrap_or*` / `.ok()` / `let _ =` | 40 | 33 | 32 | 23 (all commented or `?`) | — | Each one commented, or 0 | P3 list |
+| Bare `unreachable!()` (no message) | 22 | 22 | 0 | 0 | — | 0 | `grep -rn 'unreachable!()'` |
+| Lines over 100 columns (library) | 112 (99 comments, 13 code) | 107 | 108 | 106 | — | 0 | `awk 'length > 100'` |
+| Lines over 100 columns (tests) | 71 | 71 | 71 | 71 | — | 0 | Same |
+| Qualifier-first `max_*`/`min_*` identifiers | 50 | 48 | — | — | — | 0 | `grep -oE '\b(max\|min)_[a-z0-9_]+'` |
+| Qualifier-first `MAX_*`/`MIN_*` constants | 15 | 15 | 16 | 16 | — | 0 | `grep -oE '\b[A-Z0-9_]*(MAX\|MIN)_[A-Z0-9_]+'` |
+| `#[allow(..)]` in library code | 3 | 3 | 3 | 3 | 4 | 0 | `grep -rn '#\[allow'` |
 
 ---
 
@@ -589,40 +591,47 @@ Tick each file when every site in it is resolved.
 (casts, batched `util`+`codecs` and `block`+`frse-arrow`); (4) P4.03 (division intent);
 (5) P4.04–P4.06 (sentinels, tuples, index vs count).*
 
-- [ ] **P4.01** Remove `usize` from struct fields (agreed policy). Retype to the fixed width the
+- [ ] **P4.01** Remove `usize` from struct fields (agreed policy). (9acad28) Every struct below is done;
+  only the public `array_len` item stays open (design decision). Retype to the fixed width the
   domain bounds: rows are `u32` (`MAX_BLOCK_ROWS`), bytes are `u32` within a block, and `u64` when they
   can exceed 4 GiB.
-  - [ ] `block/decode/framed.rs:78` `Quarter`: `range`, `base`
-  - [ ] `block/decode/framed.rs:306` `Stride8Cursor32`: `current_group` (also P4.04: `usize::MAX` sentinel)
-  - [ ] `block/decode/framed.rs:342` `Stride8CursorGeneral`: `current_group`, `anchor_offset`
-  - [ ] `block/decode/framed.rs:1173` `StitchQuarter`: `range`, `pos`
-  - [ ] `block/decode/whole_dictionary.rs:15` `WholeDictionaryQuarter`: `groups`, `base`, `write_pos`, `row_index`
-  - [ ] `block/encode/anchor.rs:112` `WholeDictionaryDedup`: `max_anchor_len`
-  - [ ] `block/encode/select.rs:41` `AnchorSample`: 12 fields (`sampled_slots`, `sampled_valid`,
+  - [x] `block/decode/framed.rs:78` `Quarter`: `range`, `base`
+  - [x] `block/decode/framed.rs:306` `Stride8Cursor32`: `current_group` (also P4.04: `usize::MAX` sentinel)
+  - [x] `block/decode/framed.rs:342` `Stride8CursorGeneral`: `current_group`, `anchor_offset`
+  - [x] `block/decode/framed.rs:1173` `StitchQuarter`: `range`, `pos`
+  - [x] `block/decode/whole_dictionary.rs:15` `WholeDictionaryQuarter`: `groups`, `base`, `write_pos`, `row_index`
+  - [x] `block/encode/anchor.rs:112` `WholeDictionaryDedup`: `max_anchor_len`
+  - [x] `block/encode/select.rs:41` `AnchorSample`: 12 fields (`sampled_slots`, `sampled_valid`,
     `sampled_bytes`, `chunk_count`, `constant_chunks`, `unique_bytes`, `singleton_count`,
     `doubleton_count`, `singleton_bytes`, `stride8_groups`, `stride8_non_anchor_lcp`, `stride8_max_prefix_len`)
-  - [ ] `block/encode/select.rs:331` `ResidualEstimate`: `wire_bytes`
-  - [ ] `block/encode/select.rs:523` `MdlProbeContext`: `num_rows`, `row_lens_wire`
-  - [ ] `block/wire.rs:585` `FramedLayout`: `num_rows`
-  - [ ] `block/query/scalar.rs:18` `ResidualSuffixTarget::Tail`: `start_offset` (enum field)
-  - [ ] `codecs/mini_block.rs:209` `ParsedMiniBlockWire`: `group_count`, `id_bytes`
-  - [ ] `codecs/symbol/index.rs:65` `Short2Map`: `mask`
-  - [ ] `codecs/symbol/index.rs:152` `PhraseIndex`: `hash_mask`
-  - [ ] `codecs/symbol/query.rs:34` `NfaFilter`: `pattern_len`
-  - [ ] `codecs/symbol/train.rs:75` `FlatPhraseSet`: `mask`, `touched`
-  - [ ] `codecs/symbol/train.rs:176` `SymbolTrainScratch`: `pair_touched`, `symbol_slices`
+  - [x] `block/encode/select.rs:331` `ResidualEstimate`: `wire_bytes`
+  - [x] `block/encode/select.rs:523` `MdlProbeContext`: `num_rows`, `row_lens_wire`
+  - [x] `block/wire.rs:585` `FramedLayout`: `num_rows`
+  - [x] `block/query/scalar.rs:18` `ResidualSuffixTarget::Tail`: `start_offset` (enum field)
+  - [x] `codecs/mini_block.rs:209` `ParsedMiniBlockWire`: `group_count`, `id_bytes`
+  - [x] `codecs/symbol/index.rs:65` `Short2Map`: `mask`
+  - [x] `codecs/symbol/index.rs:152` `PhraseIndex`: `hash_mask`
+  - [x] `codecs/symbol/query.rs:34` `NfaFilter`: `pattern_len`
+  - [x] `codecs/symbol/train.rs:75` `FlatPhraseSet`: `mask`, `touched`
+  - [x] `codecs/symbol/train.rs:176` `SymbolTrainScratch`: `pair_touched`, `symbol_slices`
     (`Vec<(usize, usize)>`, also P4.05), `next_slices`, `u8_slices`
-  - [ ] `codecs/symbol/train.rs:255` `TrainingRoundParams`: `max_phrase_len`, `round_cap`, `total_raw`
-  - [ ] `codecs/symbol/train.rs:421` `TrainContext`: `distinct_bytes`, `rounds`, `total_raw`
-  - [ ] `codecs/symbol/train.rs:595` `TrainingSplit`: `train_bytes`, `val_bytes`
-  - [ ] `codecs/symbol/train.rs:621` `SampleCollector`: `long_rows`, `taken`
-  - [ ] `util/bitmap.rs:96` `ActiveRows`: `num_rows`
-  - [ ] `util/input.rs:93` `SliceRows`: `null_count`
-  - [ ] `util/input.rs:174` `FlatRows`: `num_rows`, `null_count`
-  - [ ] `util/wire.rs:94` `WireReader`: `pos`
-  - [ ] `util/wire.rs:1007` `BorrowedPackedU32`: `count`
+  - [x] `codecs/symbol/train.rs:255` `TrainingRoundParams`: `max_phrase_len`, `round_cap`, `total_raw`
+  - [x] `codecs/symbol/train.rs:421` `TrainContext`: `distinct_bytes`, `rounds`, `total_raw`
+  - [x] `codecs/symbol/train.rs:595` `TrainingSplit`: `train_bytes`, `val_bytes`
+  - [x] `codecs/symbol/train.rs:621` `SampleCollector`: `long_rows`, `taken`
+  - [x] `util/bitmap.rs:96` `ActiveRows`: `num_rows`
+  - [x] `util/input.rs:93` `SliceRows`: `null_count`
+  - [x] `util/input.rs:174` `FlatRows`: `num_rows`, `null_count`
+  - [x] `util/wire.rs:94` `WireReader`: `pos`
+  - [x] `util/wire.rs:1007` `BorrowedPackedU32`: `count`
   - [ ] Public API: `ArrowByteArray::array_len() -> usize` (`frse-arrow/lib.rs:57`): return `u32` or `u64`.
-- [ ] **P4.02** Casts: zero possibly-truncating, wrapping, or sign-losing `as` casts.
+    Skipped as a design decision (a trait method, not a struct field, so the struct count is already
+    0). Options: (a) `u64`, lossless for any Arrow array; (b) `u32`, which must become fallible
+    because Arrow arrays can exceed `MAX_BLOCK_ROWS`; (c) delete it from the sealed trait, since its
+    one caller can use the null buffer or offsets length. Recommended: (c), else (a).
+- [x] **P4.02** Casts: zero possibly-truncating, wrapping, or sign-losing `as` casts. (781abf2, adc29ac)
+  0 hits remain. Helpers in `util/mod.rs`: `narrow` (asserting `try_from`), `u64_to_usize`,
+  `f64_to_usize` (the one new `#[allow]`), and `low_u32` for masked bit-unpacking.
   - Baseline clippy hits per file (the `cast_possible_truncation` + `cast_possible_wrap` +
     `cast_sign_loss` command in Progress metrics). Many disappear after P4.01. Fix the rest per the
     cast rule. Because 64-bit `usize` is enforced by const assert (P0.02), route the 18
@@ -630,41 +639,42 @@ Tick each file when every site in it is resolved.
 
   | Done | File | Cast hits |
   |---|---|---:|
-  | [ ] | `block/encode/select.rs` | 39 |
-  | [ ] | `util/wire.rs` | 29 |
-  | [ ] | `block/encode/anchor.rs` | 28 |
-  | [ ] | `block/decode/whole_dictionary.rs` | 23 |
-  | [ ] | `block/wire.rs` | 19 |
-  | [ ] | `codecs/symbol/train.rs` | 18 |
-  | [ ] | `codecs/mini_block.rs` | 14 |
-  | [ ] | `codecs/symbol/encode.rs` | 11 |
-  | [ ] | `block/query/filter/whole_dictionary.rs` | 10 |
-  | [ ] | `codecs/symbol/index.rs` | 9 |
-  | [ ] | `codecs/radix/mod.rs` | 9 |
-  | [ ] | `codecs/radix/encode.rs` | 9 |
-  | [ ] | `block/encode/residual.rs` | 7 |
-  | [ ] | `block/query/prune.rs` | 6 |
-  | [ ] | `codecs/symbol/query.rs` | 5 |
-  | [ ] | `block/decode/columnar.rs` | 5 |
-  | [ ] | `block/query/filter/compare.rs` | 4 |
-  | [ ] | `codecs/symbol/wire.rs` | 3 |
-  | [ ] | `codecs/symbol/decode.rs` | 3 |
-  | [ ] | `block/query/scalar.rs` | 3 |
-  | [ ] | `block/query/filter/prefix_suffix.rs` | 3 |
-  | [ ] | `block/mod.rs` | 2 |
-  | [ ] | `block/decode/mod.rs` | 2 |
-  | [ ] | `block/block_ref.rs` | 2 |
-  | [ ] | `frse-arrow/lib.rs` | 2 |
-  | [ ] | `util/crc32c.rs` | 1 |
-  | [ ] | `codecs/symbol/mod.rs` | 1 |
-  | [ ] | `block/query/filter/eq.rs` | 1 |
-  | [ ] | `block/encode/mod.rs` | 1 |
+  | [x] | `block/encode/select.rs` | 39 |
+  | [x] | `util/wire.rs` | 29 |
+  | [x] | `block/encode/anchor.rs` | 28 |
+  | [x] | `block/decode/whole_dictionary.rs` | 23 |
+  | [x] | `block/wire.rs` | 19 |
+  | [x] | `codecs/symbol/train.rs` | 18 |
+  | [x] | `codecs/mini_block.rs` | 14 |
+  | [x] | `codecs/symbol/encode.rs` | 11 |
+  | [x] | `block/query/filter/whole_dictionary.rs` | 10 |
+  | [x] | `codecs/symbol/index.rs` | 9 |
+  | [x] | `codecs/radix/mod.rs` | 9 |
+  | [x] | `codecs/radix/encode.rs` | 9 |
+  | [x] | `block/encode/residual.rs` | 7 |
+  | [x] | `block/query/prune.rs` | 6 |
+  | [x] | `codecs/symbol/query.rs` | 5 |
+  | [x] | `block/decode/columnar.rs` | 5 |
+  | [x] | `block/query/filter/compare.rs` | 4 |
+  | [x] | `codecs/symbol/wire.rs` | 3 |
+  | [x] | `codecs/symbol/decode.rs` | 3 |
+  | [x] | `block/query/scalar.rs` | 3 |
+  | [x] | `block/query/filter/prefix_suffix.rs` | 3 |
+  | [x] | `block/mod.rs` | 2 |
+  | [x] | `block/decode/mod.rs` | 2 |
+  | [x] | `block/block_ref.rs` | 2 |
+  | [x] | `frse-arrow/lib.rs` | 2 |
+  | [x] | `util/crc32c.rs` | 1 |
+  | [x] | `codecs/symbol/mod.rs` | 1 |
+  | [x] | `block/query/filter/eq.rs` | 1 |
+  | [x] | `block/encode/mod.rs` | 1 |
 
   Notable sites to fix on purpose, not mechanically:
   - `block/encode/anchor.rs:211` and `block/encode/mod.rs:192` `total_raw += row.len() as u32`, and
     `block/encode/residual.rs:177-180` `num_rows as u32` / `null_count as u32`: safe only because
     `SliceRows`/`FlatRows` enforce the `MAX_BLOCK_*` limits upstream. Convert once at that boundary and
-    carry `u32` from there.
+    carry `u32` from there. Done: the sources carry `u32` row and NULL counts (`checked_row_count`), and
+    the per-row length sites use `narrow`, which asserts the same limit.
   - `codecs/radix/mod.rs:247` `row_id as u32` in `RadixExceptions::get` could match the wrong row.
     Take `u32` in the signature.
   - `codecs/symbol/mod.rs:224`: update the stale "overflow-safe on 32-bit" doc comment now that
@@ -677,45 +687,62 @@ Tick each file when every site in it is resolved.
     (partition points `as u32`), `block/query/prune.rs:421-422`.
   - `util/wire.rs:325, 333` (`u64 as usize`), `util/wire.rs:461, 468` (`delta as u8/u16`, relies on `bw`).
   - `frse-arrow/lib.rs:314, 626` (`as i32`; P2.04 item i).
-- [ ] **P4.03** Division intent (57 `clippy::integer_division` hits, plus shifts used as division).
+- [x] **P4.03** Division intent (57 `clippy::integer_division` hits, plus shifts used as division). (24f68ca)
   - Rule: `div_ceil` for ceiling; `/` means floor, so add a comment where floor is surprising; for
     exact division, `assert!(x.is_multiple_of(d))` first. Shifts are allowed only for bit
     manipulation with a named `*_SHIFT` constant (e.g. `BITMAP_WORD_SHIFT`).
-  - [ ] `(token_idx * 3) >> 1` (U12 packing, 1.5 bytes per token): `codecs/symbol/decode.rs:340, 387,
+  - [x] `(token_idx * 3) >> 1` (U12 packing, 1.5 bytes per token): `codecs/symbol/decode.rs:340, 387,
     535, 870, 928`; `codecs/symbol/query.rs:211, 1034`; `codecs/symbol/wire.rs:295`. Use one named helper
-    such as `u12_byte_offset(token_index)`.
+    such as `u12_byte_offset(token_index)`. Done (`codecs/symbol/mod.rs`).
   - [ ] Stride-8 `>> 3` / `& 7`: P2.03 (`STRIDE8_ROWS`).
-  - [ ] Byte/bit `>> 3` / `& 7`: `util/bitmap.rs:54, 252, 301-302`; `util/mod.rs:23`; `util/bytes.rs:33`;
+  - [x] Byte/bit `>> 3` / `& 7`: `util/bitmap.rs:54, 252, 301-302`; `util/mod.rs:23`; `util/bytes.rs:33`;
     `util/wire.rs:1160`; `codecs/mini_block.rs:679`; `codecs/radix/mod.rs:145`; `frse-arrow/lib.rs:608`.
-  - [ ] The rest of the 57 `integer_division` hits: run the lint and resolve file by file.
-  - [ ] `util/wire.rs:391` uses `ceil()` while `:396` uses `round()` on the same kind of estimate, with no
-    reason given. Make them consistent, or comment why.
-- [ ] **P4.04** Sentinels become `Option` or enums.
-  - [ ] `block/decode/framed.rs:319, 357` `current_group: usize::MAX`
-  - [ ] `block/query/filter/contains.rs:112` `usize::MAX` meaning "not found"
-  - [ ] `block/query/prune.rs:338-340` `min_id = u32::MAX` plus a `found` flag
+    Done: `BYTE_SHIFT` / `BYTE_BIT_MASK` in `util/bitmap.rs`; the non-bit shifts became `/`.
+  - [x] The rest of the 57 `integer_division` hits: run the lint and resolve file by file. 62 now
+    (shifts became `/`). Floors that could surprise carry a comment; the rest are index/chunk
+    math or heuristic budget fractions. The U12 quarter decoder's exact `/ 6` is commented, not
+    asserted, because the assert cost ~18% on an unrelated benchmark through code layout (P4.08).
+  - [x] `util/wire.rs:391` uses `ceil()` while `:396` uses `round()` on the same kind of estimate, with no
+    reason given. Make them consistent, or comment why. Commented (781abf2): one partial group is
+    written in whole bytes, so it rounds up; many groups average out, so they round to nearest.
+- [x] **P4.04** Sentinels become `Option` or enums. (956f6ce)
+  - [x] `block/decode/framed.rs:319, 357` `current_group: usize::MAX` (9acad28: group 0 loads eagerly in
+    `new()`, so there is no sentinel and no per-row `Option` compare)
+  - [x] `block/query/filter/contains.rs:112` `usize::MAX` meaning "not found": kept as the named
+    `NO_MATCH_END`, because it orders above every prefix length and keeps `Option` out of the row loop
+  - [x] `block/query/prune.rs:338-340` `min_id = u32::MAX` plus a `found` flag (now `Option<(u32, u32)>`)
   - `codecs/symbol/encode.rs` `pending_code == u16::MAX` (covered by P1.06)
   - `codecs/symbol/train.rs:109` hash `0` meaning "empty" (covered by P1.08)
-  - [ ] `codecs/symbol/index.rs:21` `has_overflow: u8` used as a bool (keep the `u8` if the cache-line
-    layout needs it, but name and comment it)
-  - [ ] Magic `!= 255` sentinel: `block/query/filter/prefix_suffix.rs:399, 460`; `block/query/filter/contains.rs:299`
-- [ ] **P4.05** Unnamed tuples become named structs.
-  - [ ] `block/mod.rs:935-936` `ZoneMapCache::{WholeDictAnchors(u32, u32), RawSpans((u32, u32), (u32, u32))}`
+  - [x] `codecs/symbol/index.rs:21` `has_overflow: u8` used as a bool (keep the `u8` if the cache-line
+    layout needs it, but name and comment it). Now `bool`, also one byte, so the slot stays 16 bytes.
+  - [x] Magic `!= 255` sentinel: `block/query/filter/prefix_suffix.rs:399, 460`; `block/query/filter/contains.rs:299`
+    (now `radix::NO_DIGIT`)
+- [x] **P4.05** Unnamed tuples become named structs. (9acad28, 781abf2, 956f6ce)
+  - [x] `block/mod.rs:935-936` `ZoneMapCache::{WholeDictAnchors(u32, u32), RawSpans((u32, u32), (u32, u32))}`
     (same-typed and easy to swap)
-  - [ ] `block/encode/select.rs:763` `estimate_whole_dictionary_prefilter` returns a 5-tuple of `usize`;
+  - [x] `block/encode/select.rs:763` `estimate_whole_dictionary_prefilter` returns a 5-tuple of `usize`;
     the caller discards one element at `:825`
-  - [ ] `block/encode/anchor.rs:105` `PrefixFramePayload` 4-tuple; `compress_anchors_standalone` 3-tuple
-  - [ ] `block/encode/select.rs:68` `SampledChunks`
-  - [ ] `block/radix_residual.rs:310` the 6-tuple in `row_pair_eq`
-  - [ ] `util/wire.rs` `CountingSink(pub(crate) u64)` gets a named field (e.g. `bytes_count`)
-  - [ ] `codecs/symbol/train.rs:184` `symbol_slices: Vec<(usize, usize)>` (P4.01)
-  - [ ] `block/query/filter/eq.rs:385` `(usize, usize, bool)` parameter tuple
-- [ ] **P4.06** Index vs count.
-  - [ ] `max_id` (`codecs/mini_block.rs:237, 457, 893, 1021`) is an exclusive count. The caller passes
+  - [x] `block/encode/anchor.rs:105` `PrefixFramePayload` 4-tuple; `compress_anchors_standalone` 3-tuple
+  - [x] `block/encode/select.rs:68` `SampledChunks`
+  - [x] `block/radix_residual.rs:310` the 6-tuple in `row_pair_eq`
+  - [x] `util/wire.rs` `CountingSink(pub(crate) u64)` gets a named field (e.g. `bytes_count`)
+  - [x] `codecs/symbol/train.rs:184` `symbol_slices: Vec<(usize, usize)>` (P4.01)
+  - [x] `block/query/filter/eq.rs:385` `(usize, usize, bool)` parameter tuple
+  - [ ] **P4.07** `codecs/symbol/index.rs` `PhraseIndex::overflow_span: Vec<(u16, u16)>` is a
+    same-typed `(start, count)` tuple on the phrase-index lookup path. Name it (found in P4.05; left
+    for a benchmarked change because the lookup path is hot).
+- [ ] **P4.06** Index vs count. The rename is done (956f6ce); the name audit stays with P5.03.
+  - [x] `max_id` (`codecs/mini_block.rs:237, 457, 893, 1021`) is an exclusive count. The caller passes
     `anchor_count` (`block/wire.rs:750`), and `encode` calls it `distinct`: three names for one
-    quantity. Rename to `id_count` everywhere.
+    quantity. Rename to `id_count` everywhere. Done in `mini_block.rs`; callers keep `anchor_count`,
+    which names the same quantity from the block side.
   - [ ] Audit `*_idx`, `*_id`, `*_count`, `*_len`, `*_size` names as part of P5.03, so index (0-based),
     count (1-based), and size (count × unit) are never mixed.
+- [ ] **P4.08** (Finding, perf) `7_Utf8Multibyte` `starts_with` swings 20-30% with unrelated code changes
+  (an assert in the U12 quarter decoder; `narrow` calls in `filter_starts_with`), which points to code
+  layout or alignment, not work done. Also: one shared quad counter in that decoder, instead of four
+  lane byte counters, measured +13% `rb` on `4_JsonLogs` and +5% on `5_NaturalText` but hit this
+  benchmark. Find what makes the `starts_with` loop layout-sensitive, then take the counter.
 
 ## Phase 5: Naming
 
