@@ -8,7 +8,7 @@ use super::patch_filter_exceptions;
 use super::whole_dictionary::filter_id_range_whole_dictionary;
 use crate::block::{
     BlockData, CompareOp, FrseBlock, PackedResidual, PrefixFrame, PrefixIndex, RadixResidual,
-    ResidualData, SkeletonResidual, raw_row_span, row_len, skeleton_row_span,
+    ResidualData, STRIDE8_ROWS, SkeletonResidual, raw_row_span, row_len, skeleton_row_span,
 };
 use crate::codecs::radix::{NibbleSimdRegisters, PackedAlphabet, SkeletonSimdRegisters};
 use crate::codecs::symbol::{
@@ -322,8 +322,8 @@ impl FrseBlock {
                 for group_idx in 0..prefix_frame.anchors.count() {
                     let anchor_slice = prefix_frame.anchors.slice(group_idx);
                     let anchor_lcp = lcp_len(anchor_slice, bound);
-                    let base_row = group_idx * 8;
-                    let end_row = (base_row + 8).min(self.num_rows as usize);
+                    let base_row = group_idx * STRIDE8_ROWS;
+                    let end_row = (base_row + STRIDE8_ROWS).min(self.num_rows as usize);
                     for (row_offset, &prefix_len_u8) in
                         prefix_lens[base_row..end_row].iter().enumerate()
                     {

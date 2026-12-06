@@ -29,6 +29,12 @@ pub const MAX_BLOCK_UNCOMPRESSED_BYTES: u32 = u32::MAX;
 /// (`decode_row_into_slice`) leaves them as undefined SIMD scratch space.
 pub const DECODE_BUFFER_PADDING: u32 = 64;
 
+/// Zero bytes appended to every in-memory residual payload (`Symbol`, `Raw`, and radix packed
+/// bytes) so row decoders can take fixed-width loads past a row's last payload byte. Checked
+/// against the widest such load at its use sites (`codecs/radix/decode.rs`,
+/// `codecs/symbol/decode.rs`).
+pub(crate) const RESIDUAL_PADDING_BYTES: usize = 32;
+
 /// Maximum byte length of any single slice fed into the `SymbolTable` pair-merge trainer.
 ///
 /// Long rows are chunked into `<= MAX_TRAINING_SAMPLE_CHUNK_BYTES` pieces (analogous to FSST's
@@ -72,16 +78,30 @@ const _: () = assert!(
         .checked_add(DECODE_BUFFER_PADDING as usize)
         .is_some()
 );
-const _: () = assert!(DECODE_BUFFER_PADDING >= 64);
-const _: () = assert!(STREAM_BATCH_ROWS > 0 && STREAM_BATCH_BYTES > 0);
-const _: () = assert!(WHOLE_DICT_MAX_DISTINCT_PCT > 0 && WHOLE_DICT_MAX_DISTINCT_PCT <= 100);
+// `DECODE_BUFFER_PADDING` is checked where its size matters: against the widest SIMD store at
+// each use site (`codecs/symbol/mod.rs`, `block/decode/framed.rs`,
+// `block/decode/whole_dictionary.rs`).
+const _: () = assert!(STREAM_BATCH_ROWS > 0);
+const _: () = assert!(STREAM_BATCH_BYTES > 0);
+const _: () = assert!(WHOLE_DICT_MAX_DISTINCT_PCT > 0);
+const _: () = assert!(WHOLE_DICT_MAX_DISTINCT_PCT <= 100);
 const _: () = assert!(*CodecConfig::MAX_SYMBOLS_RANGE.start() >= 256);
 const _: () =
     assert!(*CodecConfig::MAX_SYMBOLS_RANGE.start() <= *CodecConfig::MAX_SYMBOLS_RANGE.end());
-const _: () = assert!(
-    *CodecConfig::TRAIN_ROUNDS_RANGE.start() >= 1
-        && *CodecConfig::TRAIN_ROUNDS_RANGE.start() <= *CodecConfig::TRAIN_ROUNDS_RANGE.end()
-);
+const _: () = assert!(*CodecConfig::TRAIN_ROUNDS_RANGE.start() >= 1);
+const _: () =
+    assert!(*CodecConfig::TRAIN_ROUNDS_RANGE.start() <= *CodecConfig::TRAIN_ROUNDS_RANGE.end());
+// The defaults must be values the setters would accept.
+const _: () = assert!(*CodecConfig::MAX_SYMBOLS_RANGE.start() <= MAX_SYMBOLS_DEFAULT);
+const _: () = assert!(MAX_SYMBOLS_DEFAULT <= *CodecConfig::MAX_SYMBOLS_RANGE.end());
+const _: () = assert!(*CodecConfig::TRAIN_ROUNDS_RANGE.start() <= TRAIN_ROUNDS_DEFAULT);
+const _: () = assert!(TRAIN_ROUNDS_DEFAULT <= *CodecConfig::TRAIN_ROUNDS_RANGE.end());
+
+/// Default [`CodecConfig::max_symbols`].
+const MAX_SYMBOLS_DEFAULT: u16 = 4096;
+
+/// Default [`CodecConfig::train_rounds`].
+const TRAIN_ROUNDS_DEFAULT: u8 = 4;
 
 /// Configuration parameters for [`FrseCodec`](crate::FrseCodec).
 ///
@@ -110,8 +130,8 @@ pub struct CodecConfig {
 impl Default for CodecConfig {
     fn default() -> Self {
         Self {
-            max_symbols: 4096,
-            train_rounds: 4,
+            max_symbols: MAX_SYMBOLS_DEFAULT,
+            train_rounds: TRAIN_ROUNDS_DEFAULT,
             checksum: false,
         }
     }

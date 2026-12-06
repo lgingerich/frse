@@ -9,14 +9,15 @@ use std::sync::{Arc, OnceLock};
 
 use super::{
     AnchorMode, AnchorTable, BlockData, EXT_ANCHOR_FRONT_CODED, EXT_HAS_CHECKSUM, EXT_HAS_NULLS,
-    EXT_KNOWN_MASK, FrseBlock, PackedResidual, PrefixFrame, PrefixIndex, RadixResidual,
-    ResidualData, ResidualMode, SkeletonResidual, WIRE_CHECKSUM_BYTES, WIRE_HEADER_BYTES,
-    WIRE_MAGIC, WIRE_MIN_CHECKSUMMED_BYTES, WIRE_VERSION, row_len, skeleton_row_span,
+    EXT_KNOWN_MASK, FrseBlock, PREFIX_DICTIONARY_PREFIXES_MAX, PackedResidual, PrefixFrame,
+    PrefixIndex, RadixResidual, ResidualData, ResidualMode, STRIDE8_ROW_SHIFT, STRIDE8_ROWS,
+    SkeletonResidual, WIRE_CHECKSUM_BYTES, WIRE_HEADER_BYTES, WIRE_MAGIC,
+    WIRE_MIN_CHECKSUMMED_BYTES, WIRE_VERSION, row_len, skeleton_row_span,
 };
 use crate::codecs::mini_block::{GroupKind, MINI_BLOCK_ROWS, MiniBlockIds};
 use crate::codecs::radix::{Alphabet16, Alphabet64, RadixExceptions, SkeletonTemplate};
 use crate::codecs::symbol::{SeedDictionary, SymbolTable};
-use crate::config::{DECODE_BUFFER_PADDING, DecodeLimits};
+use crate::config::{DECODE_BUFFER_PADDING, DecodeLimits, RESIDUAL_PADDING_BYTES};
 use crate::errors::CodecError;
 use crate::util::bitmap::{is_valid_bit, validity_word};
 use crate::util::crc32c::crc32c;
@@ -526,6 +527,8 @@ impl FrseBlock {
                 },
                 wire_bytes: bytes.len() as u64,
             };
+            // Debug-only: `compute_wire_bytes` re-walks the whole block (O(wire bytes)), which
+            // would double the cost of every parse. `to_bytes` asserts the write-side pair.
             debug_assert_eq!(block.compute_wire_bytes(), bytes.len() as u64);
             return Ok(block);
         }
@@ -552,6 +555,8 @@ impl FrseBlock {
             data,
             wire_bytes: bytes.len() as u64,
         };
+        // Debug-only: `compute_wire_bytes` re-walks the whole block (O(wire bytes)), which would
+        // double the cost of every parse. `to_bytes` asserts the write-side pair.
         debug_assert_eq!(block.compute_wire_bytes(), bytes.len() as u64);
         Ok(block)
     }
@@ -883,7 +888,7 @@ fn read_prefix_frame(
             let prefix_lens = read_packed_u16_slice(reader, num_rows)?;
             for (row_idx, &raw_prefix_len) in prefix_lens.iter().enumerate() {
                 let prefix_len = usize::from(raw_prefix_len);
-                let anchor_len = anchors.len_of(row_idx >> 3);
+                let anchor_len = anchors.len_of(row_idx >> STRIDE8_ROW_SHIFT);
                 if prefix_len > row_len(row_out_offsets, row_idx) || prefix_len > anchor_len {
                     return Err(CodecError::CorruptBlock {
                         detail: "Stride8Prefix row prefix length exceeds row or anchor length",
@@ -1151,14 +1156,14 @@ pub(super) fn read_anchor_table(
             }
         }
         AnchorMode::Stride8Prefix => {
-            if anchor_count != num_rows.div_ceil(8) {
+            if anchor_count != num_rows.div_ceil(STRIDE8_ROWS) {
                 return Err(CodecError::CorruptBlock {
                     detail: "Stride8Prefix anchor count does not match ceil(num_rows / 8)",
                 });
             }
         }
         AnchorMode::PrefixDictionary => {
-            if anchor_count == 0 || anchor_count > 256 {
+            if anchor_count == 0 || anchor_count > PREFIX_DICTIONARY_PREFIXES_MAX + 1 {
                 return Err(CodecError::CorruptBlock {
                     detail: "PrefixDictionary anchor count must be in 1..=256",
                 });
@@ -1347,10 +1352,10 @@ fn validate_radix_rows(
     Ok(())
 }
 
-/// Copy `raw_payload` into a `+32B` zero-padded buffer for SIMD loads.
+/// Copy `raw_payload` into a `+RESIDUAL_PADDING_BYTES` zero-padded buffer for SIMD loads.
 #[inline]
 fn copy_padded_payload(raw_payload: &[u8]) -> Vec<u8> {
-    let padded_len = raw_payload.len() + 32;
+    let padded_len = raw_payload.len() + RESIDUAL_PADDING_BYTES;
     let mut payload = Vec::with_capacity(padded_len);
     payload.extend_from_slice(raw_payload);
     payload.resize(padded_len, 0);
@@ -1507,11 +1512,12 @@ fn read_residuals(
         });
     }
     let raw_payload = reader.read_bytes(payload_len)?;
-    let _padded_len = payload_len
-        .checked_add(32)
-        .ok_or(CodecError::CorruptBlock {
-            detail: "residual payload length overflow",
-        })?;
+    let _padded_len =
+        payload_len
+            .checked_add(RESIDUAL_PADDING_BYTES)
+            .ok_or(CodecError::CorruptBlock {
+                detail: "residual payload length overflow",
+            })?;
 
     build_validated_residuals(
         flags.residual_mode,

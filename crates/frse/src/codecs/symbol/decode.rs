@@ -6,7 +6,11 @@ use std::ops::Range;
 use fearless_simd::{Simd, prelude::*, u8x16};
 
 use super::{MAX_SYMS, SymbolTable, SymbolWidth};
+use crate::config::RESIDUAL_PADDING_BYTES;
 use crate::errors::CodecError;
+
+// The `U12` fast paths read codes in 8-byte words; padding keeps a row's last word in the payload.
+const _: () = assert!(RESIDUAL_PADDING_BYTES >= size_of::<u64>());
 
 /// Unpack 4 consecutive `U8` codes into `usize` table indices (`0..256`).
 #[inline(always)]

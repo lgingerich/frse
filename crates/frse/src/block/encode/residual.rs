@@ -18,6 +18,7 @@ use crate::codecs::radix::{
     refine_radix64_alphabet,
 };
 use crate::codecs::symbol::{SeedDictionary, SymbolEncoder, SymbolScratchSlot, SymbolTable};
+use crate::config::RESIDUAL_PADDING_BYTES;
 use crate::util::input::RowSource;
 use crate::util::shrink_if_oversized;
 use crate::util::wire::packed_u32_lens_wire_bytes;
@@ -387,7 +388,7 @@ pub(super) fn encode_symbol_or_radix64_or_raw<'a, R: RowSource<'a>>(
         let offsets_wire = packed_u32_lens_wire_bytes(&offsets);
         let sym_wire = payload.len() + offsets_wire + dict_wire_overhead;
         if sym_wire < total_residual_bytes {
-            payload.resize(payload.len() + 32, 0);
+            payload.resize(payload.len() + RESIDUAL_PADDING_BYTES, 0);
             shrink_if_oversized(&mut payload);
             best_sym = Some((
                 sym_wire,
@@ -427,7 +428,7 @@ pub(super) fn encode_symbol_or_radix64_or_raw<'a, R: RowSource<'a>>(
         return sym_residuals;
     }
 
-    let mut payload = Vec::with_capacity(total_residual_bytes + 32);
+    let mut payload = Vec::with_capacity(total_residual_bytes + RESIDUAL_PADDING_BYTES);
     let offsets = if is_direct {
         for row_idx in 0..residuals.len() {
             if residuals.is_valid(row_idx) {
@@ -446,6 +447,6 @@ pub(super) fn encode_symbol_or_radix64_or_raw<'a, R: RowSource<'a>>(
         row_offsets.push(payload.len() as u32);
         Some(row_offsets)
     };
-    payload.resize(payload.len() + 32, 0);
+    payload.resize(payload.len() + RESIDUAL_PADDING_BYTES, 0);
     ResidualData::Raw { offsets, payload }
 }

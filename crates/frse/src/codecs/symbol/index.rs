@@ -183,7 +183,14 @@ impl PhraseIndex {
     }
 
     pub(super) fn with_buckets(bucket_count: usize) -> Self {
-        debug_assert!(bucket_count.is_power_of_two() && bucket_count >= 64);
+        assert!(
+            bucket_count.is_power_of_two(),
+            "hash_mask = bucket_count - 1 needs a power of two"
+        );
+        assert!(
+            bucket_count >= 64,
+            "bucket_nonempty holds one u64 word per 64 buckets"
+        );
         Self {
             bucket_nonempty: vec![0u64; bucket_count >> 6],
             hash3: vec![[HashSlot::default(); 4]; bucket_count],

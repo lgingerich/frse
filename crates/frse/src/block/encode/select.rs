@@ -8,7 +8,7 @@ use super::EncodeSettings;
 use super::residual::{
     SymbolChoice, select_symbol_table_scaled, try_encode_radix4, try_encode_radix64,
 };
-use crate::block::ResidualData;
+use crate::block::{PREFIX_DICTIONARY_PREFIXES_MAX, ResidualData, STRIDE8_ROWS};
 use crate::block::{PackedResidual, RadixResidual, SkeletonResidual};
 use crate::codecs::mini_block::MINI_BLOCK_ROWS;
 use crate::codecs::radix::{RadixExceptions, RadixSample, discover_radix64_sample};
@@ -68,10 +68,12 @@ pub(super) struct AnchorSample<'a> {
 
 type SampledChunks<'a> = (Vec<(bool, &'a [u8])>, Vec<&'a [u8]>, Vec<(usize, usize)>);
 
-/// Collect up to `MAX_CHUNKS` contiguous `CHUNK_ROWS`-row chunks aligned to 8-row groups.
+/// Collect up to `MAX_CHUNKS` contiguous `CHUNK_ROWS`-row chunks aligned to `Stride8Prefix` groups.
 fn collect_aligned_chunks<'a, R: RowSource<'a>>(rows: &R) -> SampledChunks<'a> {
     const CHUNK_ROWS: usize = 32;
     const MAX_CHUNKS: usize = 16;
+    const CHUNK_GROUPS: usize = CHUNK_ROWS / STRIDE8_ROWS;
+    const _: () = assert!(CHUNK_ROWS.is_multiple_of(STRIDE8_ROWS));
 
     let num_rows = rows.len();
     let sample_cap = num_rows.min(CHUNK_ROWS * MAX_CHUNKS);
@@ -95,9 +97,9 @@ fn collect_aligned_chunks<'a, R: RowSource<'a>>(rows: &R) -> SampledChunks<'a> {
             chunk_start = chunk_end;
         }
     } else {
-        let max_start_group8 = (num_rows / 8) - 4; // 4 eight-row groups = 32 rows per chunk.
+        let max_start_group8 = (num_rows / STRIDE8_ROWS) - CHUNK_GROUPS;
         for chunk_idx in 0..MAX_CHUNKS {
-            let start = ((chunk_idx * max_start_group8) / (MAX_CHUNKS - 1)) * 8;
+            let start = ((chunk_idx * max_start_group8) / (MAX_CHUNKS - 1)) * STRIDE8_ROWS;
             let dst_start = sample_slots.len();
             for row_idx in start..start + CHUNK_ROWS {
                 let valid = rows.is_valid(row_idx);
@@ -120,7 +122,7 @@ fn accumulate_stride8_chunk_stats(
     stride8_non_anchor_lcp: &mut usize,
     stride8_max_prefix_len: &mut usize,
 ) {
-    for group in chunk.chunks(8) {
+    for group in chunk.chunks(STRIDE8_ROWS) {
         *stride8_groups += 1;
         let Some((_, anchor)) = group.iter().copied().find(|&(valid, _)| valid) else {
             continue;
@@ -655,13 +657,13 @@ fn estimate_stride8_wire(
     mut scratch: Option<&mut SymbolScratchSlot>,
 ) -> (usize, Option<TrainedSymbol>) {
     let eval_len = ctx.eval_slice.len();
-    let mut anchors: Vec<&[u8]> = Vec::with_capacity(eval_len.div_ceil(8));
-    let mut anchor_lens: Vec<u32> = Vec::with_capacity(eval_len.div_ceil(8));
+    let mut anchors: Vec<&[u8]> = Vec::with_capacity(eval_len.div_ceil(STRIDE8_ROWS));
+    let mut anchor_lens: Vec<u32> = Vec::with_capacity(eval_len.div_ceil(STRIDE8_ROWS));
     let mut prefix_lens: Vec<u32> = Vec::with_capacity(eval_len);
     let mut residuals: Vec<&[u8]> = Vec::with_capacity(eval_len);
     let mut anchor_bytes = 0usize;
 
-    for group in ctx.eval_slice.chunks(8) {
+    for group in ctx.eval_slice.chunks(STRIDE8_ROWS) {
         let anchor = group[0];
         anchors.push(anchor);
         anchor_lens.push(anchor.len() as u32);
@@ -693,7 +695,7 @@ fn estimate_stride8_wire(
         ctx.settings,
         scratch,
     );
-    let full_anchor_count = ctx.num_rows.div_ceil(8);
+    let full_anchor_count = ctx.num_rows.div_ceil(STRIDE8_ROWS);
     let anchor_table_wire =
         8 + estimate_packed_u32_slice_scaled(&anchor_lens, full_anchor_count) + anchor_payload_wire;
     let prefix_lens_wire = estimate_packed_u32_slice_scaled(&prefix_lens, ctx.num_rows);
@@ -951,22 +953,35 @@ pub(super) fn select_anchor_mode<'a>(
     best_choice
 }
 
-/// Mine up to 255 prefix-free frequent prefixes (`len >= 12`) from the sample using exact
-/// LCP-interval mining on the sorted sample. Includes an exact 4-byte prefix bucket pre-filter
-/// (zero false negatives) so non-prefixed prose/JSON/random columns skip sorting in ~1 us.
+/// Shortest prefix [`mine_frequent_prefixes`] keeps.
+const MINED_PREFIX_LEN_MIN: usize = 12;
+/// Row-head bytes hashed by the mining pre-filter, read from every row at least
+/// `MINED_PREFIX_LEN_MIN` long.
+const MINED_PREFIX_HEAD_BYTES: usize = 4;
+// The pre-filter reads `row[..MINED_PREFIX_HEAD_BYTES]`, and the candidate score computes
+// `depth - 4`, from rows and depths at least `MINED_PREFIX_LEN_MIN` long.
+const _: () = assert!(MINED_PREFIX_LEN_MIN >= MINED_PREFIX_HEAD_BYTES);
+const _: () = assert!(MINED_PREFIX_LEN_MIN >= 4);
+
+/// Mine up to [`PREFIX_DICTIONARY_PREFIXES_MAX`] prefix-free frequent prefixes
+/// (`len >= MINED_PREFIX_LEN_MIN`) from the sample using exact LCP-interval mining on the sorted
+/// sample. Includes an exact 4-byte prefix bucket pre-filter (zero false negatives) so
+/// non-prefixed prose/JSON/random columns skip sorting in ~1 us.
 fn mine_frequent_prefixes<'a>(sample: &[&'a [u8]], num_rows: usize) -> Option<Vec<&'a [u8]>> {
     let sample_len = sample.len();
     if sample_len < 16 {
         return None;
     }
     let min_support = (sample_len / 64).max(4);
-    let min_len = 12usize;
+    let min_len = MINED_PREFIX_LEN_MIN;
 
     let mut head_buckets = [0u16; 256];
     let mut any_frequent_head = false;
     for &row in sample {
         if row.len() >= min_len {
-            let key = u32::from_le_bytes([row[0], row[1], row[2], row[3]]);
+            let mut head = [0u8; MINED_PREFIX_HEAD_BYTES];
+            head.copy_from_slice(&row[..MINED_PREFIX_HEAD_BYTES]);
+            let key = u32::from_le_bytes(head);
             let slot = (key.wrapping_mul(0x9E37_79B1) >> 24) as usize;
             let next = head_buckets[slot].saturating_add(1);
             head_buckets[slot] = next;
@@ -991,6 +1006,8 @@ fn mine_frequent_prefixes<'a>(sample: &[&'a [u8]], num_rows: usize) -> Option<Ve
             0
         };
         let mut start = idx;
+        // Bounded: each iteration pops one entry, and at most one entry is pushed per `idx`, so
+        // this loop runs at most `sample_len` times across the whole scan.
         while let Some(&(interval_start, depth)) = stack.last() {
             if depth <= next_lcp {
                 break;
@@ -998,6 +1015,7 @@ fn mine_frequent_prefixes<'a>(sample: &[&'a [u8]], num_rows: usize) -> Option<Ve
             stack.pop();
             let count = idx - interval_start + 1;
             if depth >= min_len && count >= min_support {
+                // `depth >= MINED_PREFIX_LEN_MIN >= 4`, so the score cannot underflow.
                 candidates.push((&sorted[interval_start][..depth], count * (depth - 4)));
             }
             start = interval_start;
@@ -1014,7 +1032,7 @@ fn mine_frequent_prefixes<'a>(sample: &[&'a [u8]], num_rows: usize) -> Option<Ve
         .sort_unstable_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(right.0)));
     let mut selected: Vec<&'a [u8]> = Vec::new();
     for (prefix, _) in candidates {
-        if selected.len() >= 255 {
+        if selected.len() >= PREFIX_DICTIONARY_PREFIXES_MAX {
             break;
         }
         if selected
@@ -1028,6 +1046,10 @@ fn mine_frequent_prefixes<'a>(sample: &[&'a [u8]], num_rows: usize) -> Option<Ve
     if selected.is_empty() {
         return None;
     }
+    assert!(
+        selected.len() <= PREFIX_DICTIONARY_PREFIXES_MAX,
+        "the selection loop stops at the PrefixDictionary cap"
+    );
     selected.sort_unstable();
 
     let mut matched_bytes = 0usize;

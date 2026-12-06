@@ -3,6 +3,14 @@
 use fearless_simd::{Simd, prelude::*, u8x16, u8x32, u32x4};
 
 use super::{Alphabet16, Alphabet64, SkeletonTemplate};
+use crate::config::RESIDUAL_PADDING_BYTES;
+
+/// Packed bytes the 32-digit `Radix64` SIMD step reads from `in_pos`: two 16-byte loads at
+/// `in_pos` and `in_pos + 12`.
+const RADIX64_LOAD_WINDOW_BYTES: usize = 12 + 16;
+// Padding lets every row's last full SIMD step stay in the payload.
+const _: () = assert!(RESIDUAL_PADDING_BYTES >= RADIX64_LOAD_WINDOW_BYTES);
+const _: () = assert!(RESIDUAL_PADDING_BYTES >= 16);
 
 /// Preloaded `fearless_simd` LUT registers for hot `Nibble16` / `SkeletonNibble16` loops.
 #[derive(Clone, Copy)]
@@ -330,15 +338,18 @@ pub(crate) fn decode_radix64_simd<S: Simd>(
     let mut in_pos = 0usize;
     let mut out_pos = 0usize;
     while out_pos < decoded_len
-        && in_pos + 28 <= compressed_padded.len()
+        && in_pos + RADIX64_LOAD_WINDOW_BYTES <= compressed_padded.len()
         && out_pos + 32 <= dst.len()
     {
         let word0 = u8x16::from_slice(simd, &compressed_padded[in_pos..in_pos + 16])
             .swizzle_dyn_precise(shuffle)
             .bitcast::<u32x4<S>>();
-        let word1 = u8x16::from_slice(simd, &compressed_padded[in_pos + 12..in_pos + 28])
-            .swizzle_dyn_precise(shuffle)
-            .bitcast::<u32x4<S>>();
+        let word1 = u8x16::from_slice(
+            simd,
+            &compressed_padded[in_pos + 12..in_pos + RADIX64_LOAD_WINDOW_BYTES],
+        )
+        .swizzle_dyn_precise(shuffle)
+        .bitcast::<u32x4<S>>();
         let indices0 = ((word0 & mask_digit0)
             | ((word0 << 2) & mask_digit1)
             | ((word0 << 4) & mask_digit2)

@@ -8,7 +8,7 @@ use fearless_simd::{Level, Simd, dispatch, prelude::*, u8x32};
 
 use super::super::{
     AnchorTable, PackedResidual, PrefixFrame, PrefixIndex, RadixResidual, ResidualData,
-    SkeletonResidual, raw_row_span, row_len, skeleton_row_span,
+    STRIDE8_ROW_SHIFT, SkeletonResidual, raw_row_span, row_len, skeleton_row_span,
 };
 use super::split_quarters;
 use crate::codecs::radix::{
@@ -325,7 +325,7 @@ impl<'a, S: Simd> Stride8Cursor32<'a, S> {
 impl<S: Simd> PrefixCursor<S> for Stride8Cursor32<'_, S> {
     #[inline(always)]
     fn write_prefix_fast(&mut self, simd: S, row: usize, dst: &mut [u8]) -> usize {
-        let group_idx = row >> 3;
+        let group_idx = row >> STRIDE8_ROW_SHIFT;
         if group_idx != self.current_group {
             self.current_group = group_idx;
             let anchor_offset = self.anchors.offsets[group_idx] as usize;
@@ -365,7 +365,7 @@ impl<'a, S: Simd> Stride8CursorGeneral<'a, S> {
 impl<S: Simd> PrefixCursor<S> for Stride8CursorGeneral<'_, S> {
     #[inline(always)]
     fn write_prefix_fast(&mut self, simd: S, row: usize, dst: &mut [u8]) -> usize {
-        let group_idx = row >> 3;
+        let group_idx = row >> STRIDE8_ROW_SHIFT;
         if group_idx != self.current_group {
             self.current_group = group_idx;
             let offset = self.anchors.offsets[group_idx] as usize;

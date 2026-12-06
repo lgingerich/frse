@@ -455,7 +455,10 @@ fn decode_residual_row<const EXACT: bool>(
                     token_end,
                     residual_dst,
                 );
-                debug_assert_eq!(written, residual_len);
+                assert_eq!(
+                    written, residual_len,
+                    "a row's symbol tokens decode to its residual length"
+                );
             } else {
                 dict.decode_random_access_tokens(payload, token_start, token_end, residual_dst);
             }

@@ -2,6 +2,7 @@
 //! sparse exception collection.
 
 use super::{Alphabet, Alphabet16, Alphabet64, RadixExceptions, SkeletonTemplate};
+use crate::config::RESIDUAL_PADDING_BYTES;
 use crate::util::bytes::{coprime_stride, mask_popcount};
 use crate::util::input::RowSource;
 use crate::util::shrink_if_oversized;
@@ -164,7 +165,7 @@ pub(crate) fn encode_with_pfor_exceptions<'a, R: RowSource<'a>>(
     let max_exception_bytes = total_raw_bytes / 10;
 
     let mut offsets = Vec::with_capacity(rows.len() + 1);
-    let mut payload = Vec::with_capacity(estimated_payload + 32);
+    let mut payload = Vec::with_capacity(estimated_payload + RESIDUAL_PADDING_BYTES);
     let mut exception_ids = Vec::new();
     let mut exception_offsets = Vec::new();
     let mut exception_data = Vec::new();
@@ -209,7 +210,7 @@ pub(crate) fn encode_with_pfor_exceptions<'a, R: RowSource<'a>>(
     if payload.len() + meta_bytes + exception_wire >= ceiling_bytes {
         return None;
     }
-    payload.resize(payload.len() + 32, 0);
+    payload.resize(payload.len() + RESIDUAL_PADDING_BYTES, 0);
     shrink_if_oversized(&mut payload);
     Some(RadixEncoded {
         offsets,

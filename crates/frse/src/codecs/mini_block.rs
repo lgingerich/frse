@@ -972,7 +972,11 @@ impl MiniBlockIds {
                 _ => unreachable!("kind tags were validated above"),
             }
         }
-        debug_assert_eq!(packed_offset, raw_packed.len());
+        if packed_offset != raw_packed.len() {
+            return Err(CodecError::CorruptBlock {
+                detail: "mini-block packed groups do not cover the packed payload",
+            });
+        }
 
         let full_power_of_two = width > 0 && (1u64 << width) == (max_id as u64);
         validate_raw_packed_groups(

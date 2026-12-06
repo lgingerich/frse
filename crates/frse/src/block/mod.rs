@@ -69,6 +69,16 @@ const _: () = assert!(WIRE_MIN_CHECKSUMMED_BYTES == WIRE_HEADER_BYTES + WIRE_CHE
 const _: () = assert!((EXT_HAS_NULLS & EXT_HAS_CHECKSUM) == 0);
 const _: () = assert!(((EXT_HAS_NULLS | EXT_HAS_CHECKSUM) & EXT_ANCHOR_FRONT_CODED) == 0);
 
+/// Rows per `Stride8Prefix` anchor group: row `r` uses anchor `r >> STRIDE8_ROW_SHIFT`.
+const STRIDE8_ROWS: usize = 8;
+const STRIDE8_ROW_SHIFT: u32 = 3;
+const _: () = assert!(STRIDE8_ROWS == 1 << STRIDE8_ROW_SHIFT);
+
+/// Most mined prefixes a `PrefixDictionary` anchor table holds. Rows store their anchor id in one
+/// byte and anchor `0` is the empty prefix, so at most `u8::MAX` mined prefixes fit.
+const PREFIX_DICTIONARY_PREFIXES_MAX: usize = 255;
+const _: () = assert!(PREFIX_DICTIONARY_PREFIXES_MAX <= u8::MAX as usize);
+
 /// Reusable encode/decode scratch workspace eliminating thread-local scratch allocations.
 ///
 /// Pass a `&mut CodecScratch` to [`FrseCodec::encode_with_scratch`],
@@ -790,7 +800,7 @@ impl PrefixFrame {
     #[inline(always)]
     pub(super) fn anchor_id(&self, row_id: usize) -> usize {
         match &self.index {
-            PrefixIndex::Stride8 { .. } => row_id >> 3,
+            PrefixIndex::Stride8 { .. } => row_id >> STRIDE8_ROW_SHIFT,
             PrefixIndex::Dictionary { row_anchors } => usize::from(row_anchors[row_id]),
         }
     }
@@ -825,7 +835,7 @@ impl PrefixFrame {
     pub(super) fn anchor_offset_and_len(&self, row_id: usize) -> (usize, usize) {
         match &self.index {
             PrefixIndex::Stride8 { prefix_lens } => (
-                self.anchors.offsets[row_id >> 3] as usize,
+                self.anchors.offsets[row_id >> STRIDE8_ROW_SHIFT] as usize,
                 usize::from(prefix_lens[row_id]),
             ),
             PrefixIndex::Dictionary { row_anchors } => {

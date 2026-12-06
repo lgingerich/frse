@@ -14,7 +14,10 @@ use super::residual::{
     try_encode_radix64,
 };
 use super::select::TrainedSymbol;
-use crate::block::{AnchorTable, BlockData, FrseBlock, PrefixFrame, PrefixIndex, ResidualData};
+use crate::block::{
+    AnchorTable, BlockData, FrseBlock, PREFIX_DICTIONARY_PREFIXES_MAX, PrefixFrame, PrefixIndex,
+    ResidualData, STRIDE8_ROWS,
+};
 use crate::codecs::mini_block::{GroupKind, MINI_BLOCK_ROWS, MiniBlockIds};
 use crate::codecs::radix::{Radix64Candidate, RadixSample, discover_radix64_sample};
 use crate::codecs::symbol::{SymbolScratchSlot, SymbolTable};
@@ -363,7 +366,7 @@ impl FrseBlock {
         scratch: Option<&mut SymbolScratchSlot>,
     ) -> Self {
         let num_rows = rows.len();
-        let anchor_count = num_rows.div_ceil(8);
+        let anchor_count = num_rows.div_ceil(STRIDE8_ROWS);
         let mut anchor_data = Vec::new();
         let mut anchor_offsets = Vec::with_capacity(anchor_count + 1);
         anchor_offsets.push(0u32);
@@ -372,8 +375,8 @@ impl FrseBlock {
         let mut total_residual_bytes = 0usize;
 
         for group_idx in 0..anchor_count {
-            let base = group_idx * 8;
-            let end = (base + 8).min(num_rows);
+            let base = group_idx * STRIDE8_ROWS;
+            let end = (base + STRIDE8_ROWS).min(num_rows);
             let mut anchor: &[u8] = &[];
             for row_idx in base..end {
                 if rows.is_valid(row_idx) {
@@ -459,6 +462,14 @@ impl FrseBlock {
         scratch: Option<&mut SymbolScratchSlot>,
     ) -> Self {
         let num_rows = rows.len();
+        assert!(
+            sorted_prefixes.len() <= PREFIX_DICTIONARY_PREFIXES_MAX,
+            "mine_frequent_prefixes keeps at most PREFIX_DICTIONARY_PREFIXES_MAX prefixes"
+        );
+        assert!(
+            sorted_prefixes.iter().all(|prefix| !prefix.is_empty()),
+            "mined prefixes are at least MINED_PREFIX_LEN_MIN bytes; anchor 0 is the only empty one"
+        );
         let mut anchor_data = Vec::new();
         let mut anchor_offsets = Vec::with_capacity(sorted_prefixes.len() + 2);
         // Anchor 0 is always the empty prefix "" (eliminates any sentinel value).
@@ -471,17 +482,21 @@ impl FrseBlock {
             max_anchor_len = max_anchor_len.max(prefix.len());
         }
 
-        // O(1) first-byte bucket table indexing `sorted_prefixes` (`len <= 255`, all non-empty).
+        // O(1) first-byte bucket table indexing `sorted_prefixes`: sorted prefixes sharing a
+        // first byte are contiguous, and `len <= PREFIX_DICTIONARY_PREFIXES_MAX` (asserted above)
+        // keeps every bucket bound in `u8`.
         let mut buckets = [(0u8, 0u8); 256];
-        let mut idx = 0usize;
-        while idx < sorted_prefixes.len() {
-            let first_byte = sorted_prefixes[idx][0];
-            let start = idx as u8;
-            while idx < sorted_prefixes.len() && sorted_prefixes[idx][0] == first_byte {
-                idx += 1;
-            }
-            buckets[usize::from(first_byte)] = (start, idx as u8);
+        let mut covered = 0usize;
+        for bucket in sorted_prefixes.chunk_by(|left, right| left[0] == right[0]) {
+            let end = covered + bucket.len();
+            buckets[usize::from(bucket[0][0])] = (covered as u8, end as u8);
+            covered = end;
         }
+        assert_eq!(
+            covered,
+            sorted_prefixes.len(),
+            "chunk_by covers every prefix"
+        );
 
         let mut row_anchors = Vec::with_capacity(num_rows);
         let mut total_residual_bytes = 0usize;

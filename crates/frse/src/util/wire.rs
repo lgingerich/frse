@@ -16,6 +16,10 @@ use crate::errors::CodecError;
 /// `BITMAP_WORD_BITS`).
 pub(crate) const PACKED_GROUP_SIZE: usize = 64;
 
+/// Byte length of the `payload_len: u32 LE` header that precedes the groups of a packed array
+/// holding more than [`PACKED_GROUP_SIZE`] values.
+const PACKED_PAYLOAD_LEN_BYTES: usize = size_of::<u32>();
+
 /// Byte sink shared by `to_bytes()` (`Vec<u8>`) and exact byte counting ([`CountingSink`]).
 pub(crate) trait WireSink {
     fn push_byte(&mut self, byte: u8);
@@ -320,7 +324,8 @@ pub(crate) const fn estimate_packed_u32_range(count: usize, min_val: u32, max_va
     }
     let full_groups = count / PACKED_GROUP_SIZE;
     let rem = count % PACKED_GROUP_SIZE;
-    let mut total = 4 + full_groups * packed_group_wire_bytes(PACKED_GROUP_SIZE, min_val, max_val);
+    let mut total = PACKED_PAYLOAD_LEN_BYTES
+        + full_groups * packed_group_wire_bytes(PACKED_GROUP_SIZE, min_val, max_val);
     if rem > 0 {
         total += packed_group_wire_bytes(rem, min_val, max_val);
     }
@@ -403,7 +408,7 @@ pub(crate) fn estimate_packed_u32_lens_scaled(sample_offsets: &[u32], full_count
             .max(1.0) as usize;
     }
     let full_groups = (full_count as f64) / (PACKED_GROUP_SIZE as f64);
-    4 + (avg_full_group * full_groups).round() as usize
+    PACKED_PAYLOAD_LEN_BYTES + (avg_full_group * full_groups).round() as usize
 }
 
 /// Estimate full-block `PackedU32` wire bytes for `full_count` values extrapolated from a sample
@@ -457,7 +462,7 @@ pub(crate) fn estimate_packed_u32_slice_scaled(sample_values: &[u32], full_count
             .max(1.0) as usize;
     }
     let full_groups = (full_count as f64) / (PACKED_GROUP_SIZE as f64);
-    4 + (avg_full_group * full_groups).round() as usize
+    PACKED_PAYLOAD_LEN_BYTES + (avg_full_group * full_groups).round() as usize
 }
 
 /// Bit-pack `deltas` (`0..=64` values, each fitting in `bw` bits) LSB-first into `out`.
@@ -508,7 +513,11 @@ fn write_packed_deltas(deltas: &[u32], bw: u8, out: &mut impl WireSink) {
                 buf[out_len] = bit_buf as u8;
                 out_len += 1;
             }
-            debug_assert_eq!(out_len, (count * usize::from(bw)).div_ceil(8));
+            assert_eq!(
+                out_len,
+                (count * usize::from(bw)).div_ceil(8),
+                "the bit packer emits exactly ceil(count * bw / 8) bytes"
+            );
             out.extend_bytes(&buf[..out_len]);
         }
     }
@@ -621,7 +630,7 @@ pub(crate) fn write_packed_u32_slice(values: &[u32], out: &mut impl WireSink) {
         payload_len += packed_or_sparse_group_wire_bytes(chunk.len(), min_val, max_val, exc_count);
     }
     if out.is_counting() {
-        out.skip_bytes(4 + payload_len);
+        out.skip_bytes(PACKED_PAYLOAD_LEN_BYTES + payload_len);
         return;
     }
     out.write_u32_le(
@@ -661,7 +670,7 @@ pub(crate) fn write_packed_u16_slice(values: &[u16], out: &mut impl WireSink) {
         payload_len += packed_or_sparse_group_wire_bytes(chunk.len(), min_val, max_val, exc_count);
     }
     if out.is_counting() {
-        out.skip_bytes(4 + payload_len);
+        out.skip_bytes(PACKED_PAYLOAD_LEN_BYTES + payload_len);
         return;
     }
     out.write_u32_le(
@@ -712,7 +721,7 @@ pub(crate) fn write_packed_u32_lens(offsets: &[u32], out: &mut impl WireSink) {
         idx = end;
     }
     if out.is_counting() {
-        out.skip_bytes(4 + payload_len);
+        out.skip_bytes(PACKED_PAYLOAD_LEN_BYTES + payload_len);
         return;
     }
     out.write_u32_le(

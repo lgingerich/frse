@@ -6,7 +6,7 @@ use super::patch_filter_exceptions;
 use super::whole_dictionary::{broadcast_whole_dictionary_hits, filter_id_range_whole_dictionary};
 use crate::block::{
     BlockData, FrseBlock, PackedResidual, PrefixFrame, PrefixIndex, RadixResidual, ResidualData,
-    SkeletonResidual, raw_row_span, row_len, skeleton_row_span,
+    STRIDE8_ROWS, SkeletonResidual, raw_row_span, row_len, skeleton_row_span,
 };
 use crate::codecs::radix::{
     Alphabet16, Alphabet64, NibbleSimdRegisters, RadixExceptions, SkeletonSimdRegisters,
@@ -99,8 +99,8 @@ impl FrseBlock {
         match &prefix_frame.index {
             PrefixIndex::Stride8 { prefix_lens } => {
                 for group_idx in 0..prefix_frame.anchors.count() {
-                    let base_row = group_idx * 8;
-                    let end_row = (base_row + 8).min(self.num_rows as usize);
+                    let base_row = group_idx * STRIDE8_ROWS;
+                    let end_row = (base_row + STRIDE8_ROWS).min(self.num_rows as usize);
                     let anchor_lcp = lcp_len(prefix_frame.anchors.slice(group_idx), prefix_needle);
                     for (row_offset, &prefix_len_u8) in
                         prefix_lens[base_row..end_row].iter().enumerate()
