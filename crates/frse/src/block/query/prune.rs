@@ -57,33 +57,31 @@ impl FrseBlock {
     #[inline]
     fn resolve_zone_map_cache<'a>(&'a self, cache: &'a ZoneMapCache) -> (&'a [u8], &'a [u8]) {
         match cache {
-            ZoneMapCache::WholeDictAnchors(min_anchor_idx, max_anchor_idx) => {
+            ZoneMapCache::WholeDictAnchors { min_id, max_id } => {
                 if let BlockData::WholeDictionary { anchors, .. } = &self.data {
                     (
-                        anchors.slice(*min_anchor_idx as usize),
-                        anchors.slice(*max_anchor_idx as usize),
+                        anchors.slice(*min_id as usize),
+                        anchors.slice(*max_id as usize),
                     )
                 } else {
                     unreachable!("ZoneMapCache variant is built from, and must match, BlockData")
                 }
             }
-            ZoneMapCache::RawSpans((min_start, min_end), (max_start, max_end)) => {
+            ZoneMapCache::RawSpans { min, max } => {
                 if let BlockData::Framed {
                     residuals: ResidualData::Raw { payload, .. },
                     ..
                 } = &self.data
                 {
                     (
-                        &payload[*min_start as usize..*min_end as usize],
-                        &payload[*max_start as usize..*max_end as usize],
+                        &payload[min.start as usize..min.end as usize],
+                        &payload[max.start as usize..max.end as usize],
                     )
                 } else {
                     unreachable!("ZoneMapCache variant is built from, and must match, BlockData")
                 }
             }
-            ZoneMapCache::Owned(min_bytes, max_bytes) => {
-                (min_bytes.as_slice(), max_bytes.as_slice())
-            }
+            ZoneMapCache::Owned { min, max } => (min.as_slice(), max.as_slice()),
         }
     }
 
@@ -112,7 +110,10 @@ impl FrseBlock {
                 prefix: None,
                 residuals: ResidualData::Empty,
                 ..
-            } => Some(ZoneMapCache::Owned(Vec::new(), Vec::new())),
+            } => Some(ZoneMapCache::Owned {
+                min: Vec::new(),
+                max: Vec::new(),
+            }),
             BlockData::Framed {
                 row_out_offsets, ..
             } => self.compute_zone_map_framed(row_out_offsets, validity),
@@ -180,7 +181,10 @@ impl FrseBlock {
         }
         min_buf.shrink_to_fit();
         max_buf.shrink_to_fit();
-        Some(ZoneMapCache::Owned(min_buf, max_buf))
+        Some(ZoneMapCache::Owned {
+            min: min_buf,
+            max: max_buf,
+        })
     }
 
     /// Block-level point pruning predicate with **zero false negatives**: returns `false` only when
@@ -338,9 +342,12 @@ fn compute_zone_map_whole_dictionary(
     num_rows: usize,
     validity: Option<&[u8]>,
 ) -> Option<ZoneMapCache> {
-    let mut min_id = u32::MAX;
-    let mut max_id = 0u32;
-    let mut found = false;
+    let mut id_bounds: Option<(u32, u32)> = None;
+    let mut include = |id: u32| {
+        id_bounds = Some(id_bounds.map_or((id, id), |(min_id, max_id)| {
+            (min_id.min(id), max_id.max(id))
+        }));
+    };
     let mut group_ids = [0u32; MINI_BLOCK_ROWS];
     for group_idx in 0..ids.group_count() {
         let count = (num_rows - group_idx * MINI_BLOCK_ROWS).min(MINI_BLOCK_ROWS);
@@ -350,15 +357,11 @@ fn compute_zone_map_whole_dictionary(
         }
         match ids.group_kind(group_idx) {
             GroupKind::Constant(const_id) => {
-                min_id = min_id.min(const_id);
-                max_id = max_id.max(const_id);
-                found = true;
+                include(const_id);
             }
             GroupKind::Sparse { base_id, exc_mask } => {
                 if (valid_word & !exc_mask) != 0 {
-                    min_id = min_id.min(base_id);
-                    max_id = max_id.max(base_id);
-                    found = true;
+                    include(base_id);
                 }
                 if (valid_word & exc_mask) != 0 {
                     let exc_count = exc_mask.count_ones() as usize;
@@ -368,10 +371,7 @@ fn compute_zone_map_whole_dictionary(
                     while mask != 0 {
                         let lane = mask.trailing_zeros() as usize;
                         if ((valid_word >> lane) & 1) != 0 {
-                            let anchor_id = group_ids[exc_idx];
-                            min_id = min_id.min(anchor_id);
-                            max_id = max_id.max(anchor_id);
-                            found = true;
+                            include(group_ids[exc_idx]);
                         }
                         exc_idx += 1;
                         mask &= mask - 1;
@@ -383,16 +383,13 @@ fn compute_zone_map_whole_dictionary(
                 let mut active_mask = valid_word;
                 while active_mask != 0 {
                     let lane = active_mask.trailing_zeros() as usize;
-                    let anchor_id = group_ids[lane];
-                    min_id = min_id.min(anchor_id);
-                    max_id = max_id.max(anchor_id);
-                    found = true;
+                    include(group_ids[lane]);
                     active_mask &= active_mask - 1;
                 }
             }
         }
     }
-    found.then_some(ZoneMapCache::WholeDictAnchors(min_id, max_id))
+    id_bounds.map(|(min_id, max_id)| ZoneMapCache::WholeDictAnchors { min_id, max_id })
 }
 
 /// Find `(min, max)` spans directly in `Direct + Raw` payload (zero byte duplication).
@@ -420,8 +417,8 @@ fn compute_zone_map_direct_raw(
     }
     let min = min_entry?.0;
     let max = max_entry?.0;
-    Some(ZoneMapCache::RawSpans(
-        (narrow(min.0), narrow(min.1)),
-        (narrow(max.0), narrow(max.1)),
-    ))
+    Some(ZoneMapCache::RawSpans {
+        min: narrow(min.0)..narrow(min.1),
+        max: narrow(max.0)..narrow(max.1),
+    })
 }

@@ -45,6 +45,15 @@ impl<'a> NeedleLookup<'a> {
     }
 }
 
+/// Length range of an `IN` needle set, for rejecting rows by length before decoding.
+#[derive(Clone, Copy)]
+struct NeedleLenBounds {
+    min_len: usize,
+    max_len: usize,
+    /// Whether the set contains the empty needle.
+    has_empty: bool,
+}
+
 impl FrseBlock {
     /// Vectorized compressed-domain equality filter (`row == needle`) with optional selection-mask
     /// pushdown `selection_mask` and SQL `NULL` exclusion.
@@ -335,7 +344,11 @@ impl FrseBlock {
                 row_out_offsets,
                 needles,
                 &lookup,
-                (min_len, max_len, has_empty),
+                NeedleLenBounds {
+                    min_len,
+                    max_len,
+                    has_empty,
+                },
                 active_rows,
                 output_bitmap,
             );
@@ -385,12 +398,16 @@ impl FrseBlock {
         row_out_offsets: &[u32],
         needles: &[&[u8]],
         lookup: &NeedleLookup<'_>,
-        bounds: (usize, usize, bool),
+        bounds: NeedleLenBounds,
         active_rows: ActiveRows<'_>,
         output_bitmap: &mut [u64],
     ) {
         let SymbolStream { dict, payload, .. } = stream;
-        let (min_len, max_len, has_empty) = bounds;
+        let NeedleLenBounds {
+            min_len,
+            max_len,
+            has_empty,
+        } = bounds;
         let verdicts = dict.build_in_verdicts(needles);
         let current_row_len = Cell::new(0usize);
         let mut heap_buf = Vec::new();

@@ -18,8 +18,9 @@ pub(super) struct HashSlot {
     pub(super) code: u16,
     /// Exact phrase length (`0` = empty slot; `3..=16` = occupied).
     pub(super) len: u8,
-    /// On `slots[3]`: `1` iff this bucket has lossless overflow entries in `overflow_span[bucket]`.
-    pub(super) has_overflow: u8,
+    /// On `slots[3]`: whether this bucket has lossless overflow entries in `overflow_span[bucket]`
+    /// (a `bool` is one byte, so the slot stays 16 bytes).
+    pub(super) has_overflow: bool,
 }
 
 /// Zero-cost abstraction for comparing phrase tail bytes (`8..len`) against either a flat
@@ -199,7 +200,7 @@ pub(super) struct PhraseIndex {
     bucket_nonempty: Vec<u64>,
     /// 4-way cache-line direct hash table keyed by first 3 bytes (sorted longest-first).
     hash3: Vec<[HashSlot; 4]>,
-    /// Lossless overflow spans `(start, count)` per bucket (touched only if `slots[3].has_overflow != 0`).
+    /// Lossless overflow spans `(start, count)` per bucket (touched only if `slots[3].has_overflow`).
     overflow_span: Vec<(u16, u16)>,
     /// Flat overflow slots sorted longest-first within each bucket span.
     overflow: Vec<HashSlot>,
@@ -260,7 +261,7 @@ impl PhraseIndex {
                     offset: 0,
                     code,
                     len: len_u8,
-                    has_overflow: 0,
+                    has_overflow: false,
                 },
                 &mut overflow_pending,
                 None,
@@ -316,7 +317,7 @@ impl PhraseIndex {
                     offset: offset_u32,
                     code,
                     len: len_u8,
-                    has_overflow: 0,
+                    has_overflow: false,
                 },
                 &mut scratch.overflow_pending,
                 Some(&mut scratch.used3),
@@ -372,7 +373,7 @@ impl PhraseIndex {
             }
             let count = self.overflow.len() - start;
             self.overflow_span[bucket] = (narrow(start), narrow(count));
-            self.hash3[bucket][3].has_overflow = 1;
+            self.hash3[bucket][3].has_overflow = true;
         }
     }
 
@@ -456,7 +457,7 @@ impl PhraseIndex {
                 return Some((phrase_len, slot.code));
             }
         }
-        if slots[3].has_overflow != 0 {
+        if slots[3].has_overflow {
             return self.match_overflow_fast8(bucket, word, src, pos, remaining, tails);
         }
         None
@@ -480,7 +481,7 @@ impl PhraseIndex {
                 return Some((phrase_len, slot.code));
             }
         }
-        if slots[3].has_overflow != 0 {
+        if slots[3].has_overflow {
             return self.match_overflow_tail(bucket, word, remaining);
         }
         None

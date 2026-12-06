@@ -106,12 +106,20 @@ where
     }
 }
 
-type PrefixFramePayload = (
-    ResidualData,
-    Option<Vec<u8>>,
-    Option<Arc<SymbolTable>>,
-    Option<u128>,
-);
+/// Encoded residual stream plus the anchor-payload compression chosen alongside it.
+struct PrefixFramePayload {
+    residuals: ResidualData,
+    anchors: AnchorCompression,
+}
+
+/// `Symbol`-compressed anchor payload, or all `None` when the raw anchors are smaller.
+#[derive(Default)]
+struct AnchorCompression {
+    wire_compressed: Option<Vec<u8>>,
+    symbol_table: Option<Arc<SymbolTable>>,
+    /// Set when `symbol_table` is the caller's seed dictionary.
+    seed_fingerprint: Option<u128>,
+}
 
 struct WholeDictionaryDedup {
     anchor_data: Vec<u8>,
@@ -421,16 +429,23 @@ impl FrseBlock {
             rows: &rows,
             prefix_lens: &prefix_lens,
         };
-        let (residual_data, mut wire_compressed, final_dict, final_seed_fingerprint) =
-            encode_prefix_frame_payload(
-                &anchor_data,
-                &anchor_offsets,
-                &residual_view,
-                total_residual_bytes,
-                settings,
-                trained_symbol,
-                scratch,
-            );
+        let PrefixFramePayload {
+            residuals: residual_data,
+            anchors:
+                AnchorCompression {
+                    mut wire_compressed,
+                    symbol_table: final_dict,
+                    seed_fingerprint: final_seed_fingerprint,
+                },
+        } = encode_prefix_frame_payload(
+            &anchor_data,
+            &anchor_offsets,
+            &residual_view,
+            total_residual_bytes,
+            settings,
+            trained_symbol,
+            scratch,
+        );
 
         anchor_data.resize(anchor_data.len() + DECODE_BUFFER_PADDING as usize, 0);
         shrink_if_oversized(&mut anchor_data);
@@ -539,16 +554,23 @@ impl FrseBlock {
             row_anchors: &row_anchors,
             anchor_offsets: &anchor_offsets,
         };
-        let (residual_data, mut wire_compressed, final_dict, final_seed_fingerprint) =
-            encode_prefix_frame_payload(
-                &anchor_data,
-                &anchor_offsets,
-                &residual_view,
-                total_residual_bytes,
-                settings,
-                trained_symbol,
-                scratch,
-            );
+        let PrefixFramePayload {
+            residuals: residual_data,
+            anchors:
+                AnchorCompression {
+                    mut wire_compressed,
+                    symbol_table: final_dict,
+                    seed_fingerprint: final_seed_fingerprint,
+                },
+        } = encode_prefix_frame_payload(
+            &anchor_data,
+            &anchor_offsets,
+            &residual_view,
+            total_residual_bytes,
+            settings,
+            trained_symbol,
+            scratch,
+        );
 
         anchor_data.resize(anchor_data.len() + DECODE_BUFFER_PADDING as usize, 0);
         shrink_if_oversized(&mut anchor_data);
@@ -665,9 +687,10 @@ fn encode_prefix_frame_payload<'a, R: RowSource<'a>>(
     }
 
     if let Some(residual_data) = fast_residual {
-        let (wire_compressed, dict, seed_fingerprint) =
-            compress_anchors_standalone(anchor_data, &anchor_slices, settings, scratch);
-        return (residual_data, wire_compressed, dict, seed_fingerprint);
+        return PrefixFramePayload {
+            residuals: residual_data,
+            anchors: compress_anchors_standalone(anchor_data, &anchor_slices, settings, scratch),
+        };
     }
 
     let choice = match trained_symbol {
@@ -714,12 +737,14 @@ fn encode_prefix_frame_payload<'a, R: RowSource<'a>>(
     } else {
         None
     };
-    (
-        residual_data,
-        wire_compressed,
-        final_dict,
-        final_seed_fingerprint,
-    )
+    PrefixFramePayload {
+        residuals: residual_data,
+        anchors: AnchorCompression {
+            wire_compressed,
+            symbol_table: final_dict,
+            seed_fingerprint: final_seed_fingerprint,
+        },
+    }
 }
 
 /// Compress strictly sorted `WholeDictionary` anchors, applying wire-only front-coding
@@ -740,8 +765,11 @@ fn compress_whole_dictionary_anchors(
 ) -> WholeDictAnchorCompression {
     let distinct = anchor_slices.len();
     if distinct < 2 || anchor_data.is_empty() {
-        let (wire_compressed, symbol_table, seed_fingerprint) =
-            compress_anchors_standalone(anchor_data, anchor_slices, settings, scratch);
+        let AnchorCompression {
+            wire_compressed,
+            symbol_table,
+            seed_fingerprint,
+        } = compress_anchors_standalone(anchor_data, anchor_slices, settings, scratch);
         return WholeDictAnchorCompression {
             wire_compressed,
             symbol_table,
@@ -759,8 +787,11 @@ fn compress_whole_dictionary_anchors(
     }
     let lcp_wire_bytes = packed_u32_slice_wire_bytes(&lcp_lens);
     if total_lcp <= lcp_wire_bytes {
-        let (wire_compressed, symbol_table, seed_fingerprint) =
-            compress_anchors_standalone(anchor_data, anchor_slices, settings, scratch);
+        let AnchorCompression {
+            wire_compressed,
+            symbol_table,
+            seed_fingerprint,
+        } = compress_anchors_standalone(anchor_data, anchor_slices, settings, scratch);
         return WholeDictAnchorCompression {
             wire_compressed,
             symbol_table,
@@ -789,8 +820,11 @@ fn compress_whole_dictionary_anchors(
             suffix_data.extend_from_slice(suffix);
             suffix_slices.push(suffix);
         }
-        let (wire_compressed, symbol_table, seed_fingerprint) =
-            compress_anchors_standalone(&suffix_data, &suffix_slices, settings, scratch);
+        let AnchorCompression {
+            wire_compressed,
+            symbol_table,
+            seed_fingerprint,
+        } = compress_anchors_standalone(&suffix_data, &suffix_slices, settings, scratch);
         return WholeDictAnchorCompression {
             wire_compressed,
             symbol_table,
@@ -802,8 +836,11 @@ fn compress_whole_dictionary_anchors(
     // Marginal-LCP band (`1x < total_lcp / lcp_wire <= 3x`): try plain `Symbol` first so short
     // prefixes can fuse into multi-byte symbols; fall back to front-coded raw if plain `Symbol`
     // does not beat it.
-    let (wire_compressed, symbol_table, seed_fingerprint) =
-        compress_anchors_standalone(anchor_data, anchor_slices, settings, scratch);
+    let AnchorCompression {
+        wire_compressed,
+        symbol_table,
+        seed_fingerprint,
+    } = compress_anchors_standalone(anchor_data, anchor_slices, settings, scratch);
     if let (Some(compressed), Some(table)) = (&wire_compressed, &symbol_table) {
         let dict_overhead = if seed_fingerprint.is_some() {
             16
@@ -835,9 +872,9 @@ fn compress_anchors_standalone(
     anchor_slices: &[&[u8]],
     settings: EncodeSettings<'_>,
     scratch: Option<&mut SymbolScratchSlot>,
-) -> (Option<Vec<u8>>, Option<Arc<SymbolTable>>, Option<u128>) {
+) -> AnchorCompression {
     if anchor_data.is_empty() {
-        return (None, None, None);
+        return AnchorCompression::default();
     }
     if let Some(seed_dict) = settings.seed {
         let encoder = seed_dict.encoder();
@@ -846,18 +883,18 @@ fn compress_anchors_standalone(
             encoder.encode(anchor_data, &mut compressed);
             return if 16 + compressed.len() < anchor_data.len() {
                 shrink_if_oversized(&mut compressed);
-                (
-                    Some(compressed),
-                    Some(Arc::clone(&seed_dict.table)),
-                    Some(seed_dict.fingerprint()),
-                )
+                AnchorCompression {
+                    wire_compressed: Some(compressed),
+                    symbol_table: Some(Arc::clone(&seed_dict.table)),
+                    seed_fingerprint: Some(seed_dict.fingerprint()),
+                }
             } else {
-                (None, None, None)
+                AnchorCompression::default()
             };
         }
     }
     if anchor_data.len() < 128 {
-        return (None, None, None);
+        return AnchorCompression::default();
     }
     let (dict, encoder) = SymbolTable::train_scaled(&anchor_slices, 0, settings.config, scratch);
     if dict.symbol_count > 0 {
@@ -865,8 +902,12 @@ fn compress_anchors_standalone(
         encoder.encode(anchor_data, &mut compressed);
         if dict.wire_bytes() + compressed.len() < anchor_data.len() {
             shrink_if_oversized(&mut compressed);
-            return (Some(compressed), Some(dict), None);
+            return AnchorCompression {
+                wire_compressed: Some(compressed),
+                symbol_table: Some(dict),
+                seed_fingerprint: None,
+            };
         }
     }
-    (None, None, None)
+    AnchorCompression::default()
 }

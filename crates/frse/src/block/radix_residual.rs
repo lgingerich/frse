@@ -5,6 +5,7 @@
 //! (for `Nibble16` / `Radix64`) identical packed-alphabet scalar query logic via [`PackedAlphabet`].
 
 use std::cmp::Ordering;
+use std::ops::Range;
 
 use fearless_simd::{Level, Simd, dispatch};
 
@@ -49,6 +50,14 @@ pub(crate) struct PackedResidual<A> {
     pub(crate) payload: Vec<u8>,
     /// Optional PFOR-style sparse exception patch table (`None` for clean blocks).
     pub(crate) exceptions: Option<Box<RadixExceptions>>,
+}
+
+/// Packed payload byte spans of two rows being compared.
+struct PackedRowPair<'a> {
+    left: Range<usize>,
+    right: Range<usize>,
+    payload: &'a [u8],
+    has_exceptions: bool,
 }
 
 impl RadixResidual {
@@ -370,7 +379,18 @@ impl RadixResidual {
     /// Returns `None` when either row may be a PFOR exception and must fall back to decoded compare.
     #[inline]
     pub(super) fn row_pair_eq(&self, left_row_id: usize, right_row_id: usize) -> Option<bool> {
-        let (start_a, end_a, start_b, end_b, payload, has_exceptions) = match self {
+        let PackedRowPair {
+            left: Range {
+                start: start_a,
+                end: end_a,
+            },
+            right: Range {
+                start: start_b,
+                end: end_b,
+            },
+            payload,
+            has_exceptions,
+        } = match self {
             Self::SkeletonNibble16(SkeletonResidual {
                 skeleton,
                 offsets,
@@ -383,14 +403,12 @@ impl RadixResidual {
                     skeleton_row_span(offsets.as_deref(), packed_var_len, left_row_id);
                 let (start_b, end_b) =
                     skeleton_row_span(offsets.as_deref(), packed_var_len, right_row_id);
-                (
-                    start_a,
-                    end_a,
-                    start_b,
-                    end_b,
-                    payload.as_slice(),
-                    exceptions.is_some(),
-                )
+                PackedRowPair {
+                    left: start_a..end_a,
+                    right: start_b..end_b,
+                    payload: payload.as_slice(),
+                    has_exceptions: exceptions.is_some(),
+                }
             }
             Self::Nibble16(PackedResidual {
                 offsets,
@@ -403,14 +421,12 @@ impl RadixResidual {
                 payload,
                 exceptions,
                 ..
-            }) => (
-                offsets[left_row_id] as usize,
-                offsets[left_row_id + 1] as usize,
-                offsets[right_row_id] as usize,
-                offsets[right_row_id + 1] as usize,
-                payload.as_slice(),
-                exceptions.is_some(),
-            ),
+            }) => PackedRowPair {
+                left: offsets[left_row_id] as usize..offsets[left_row_id + 1] as usize,
+                right: offsets[right_row_id] as usize..offsets[right_row_id + 1] as usize,
+                payload: payload.as_slice(),
+                has_exceptions: exceptions.is_some(),
+            },
         };
         if !has_exceptions || (start_a < end_a && start_b < end_b) {
             Some(payload[start_a..end_a] == payload[start_b..end_b])

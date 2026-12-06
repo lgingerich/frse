@@ -9,7 +9,7 @@ use crate::block::{
     STRIDE8_ROWS, SkeletonResidual, raw_row_span, row_len, skeleton_row_span,
 };
 use crate::codecs::radix::{
-    Alphabet16, Alphabet64, NibbleSimdRegisters, RadixExceptions, SkeletonSimdRegisters,
+    Alphabet16, Alphabet64, NO_DIGIT, NibbleSimdRegisters, RadixExceptions, SkeletonSimdRegisters,
     SkeletonTemplate,
 };
 use crate::codecs::symbol::{
@@ -403,7 +403,7 @@ fn filter_starts_with_direct_skeleton(
             if ((skeleton.const_mask >> pos) & 1) != 0 {
                 skeleton.template_bytes[pos] == prefix_needle[pos]
             } else {
-                alphabet.inverse[usize::from(prefix_needle[pos])] != 255
+                alphabet.inverse[usize::from(prefix_needle[pos])] != NO_DIGIT
             }
         });
     if normal_possible {
@@ -468,7 +468,7 @@ fn skeleton_suffix_possible(
         if ((skeleton.const_mask >> pos) & 1) != 0 {
             skeleton.template_bytes[pos] == suffix_needle[offset]
         } else {
-            alphabet.inverse[usize::from(suffix_needle[offset])] != 255
+            alphabet.inverse[usize::from(suffix_needle[offset])] != NO_DIGIT
         }
     })
 }

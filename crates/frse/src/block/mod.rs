@@ -959,9 +959,12 @@ impl ResidualData {
 /// buffers (zero extra byte allocations); for other modes stores exact shrunk owned bytes.
 #[derive(Debug, Clone)]
 pub(super) enum ZoneMapCache {
-    WholeDictAnchors(u32, u32),
-    RawSpans((u32, u32), (u32, u32)),
-    Owned(Vec<u8>, Vec<u8>),
+    /// Anchor ids of the smallest and largest valid values.
+    WholeDictAnchors { min_id: u32, max_id: u32 },
+    /// Raw-payload byte spans of the smallest and largest valid values.
+    RawSpans { min: Range<u32>, max: Range<u32> },
+    /// Copies of the smallest and largest valid values.
+    Owned { min: Vec<u8>, max: Vec<u8> },
 }
 
 /// Typed internal block storage eliminating mode-specific Option/empty-Vec clutter.

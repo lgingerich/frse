@@ -10,8 +10,8 @@ use crate::block::{
     SkeletonResidual, raw_row_span, row_len, skeleton_row_span,
 };
 use crate::codecs::radix::{
-    Alphabet64, NibbleNeedleSimd, NibbleSimdRegisters, Radix64SimdRegisters, SkeletonSimdRegisters,
-    decode_radix64_simd, nibble16_compressed_contains_simd,
+    Alphabet64, NO_DIGIT, NibbleNeedleSimd, NibbleSimdRegisters, Radix64SimdRegisters,
+    SkeletonSimdRegisters, decode_radix64_simd, nibble16_compressed_contains_simd,
 };
 use crate::codecs::symbol::{SymbolStream, SymbolWidth, filter_contains_direct_symbol};
 use crate::config::DECODE_BUFFER_PADDING;
@@ -19,6 +19,10 @@ use crate::errors::RowError;
 use crate::util::bitmap::{ActiveRows, init_bitmap, set_bit};
 use crate::util::bytes::{find_substring_pos, slice_contains};
 use crate::util::narrow;
+
+/// Match end for an anchor that does not contain the pattern. It exceeds every prefix length, so
+/// the per-row `end <= prefix_len` test fails without unwrapping an `Option` in the row loop.
+const NO_MATCH_END: usize = usize::MAX;
 
 impl FrseBlock {
     /// Vectorized exact compressed-domain `CONTAINS(needle)` filter with optional selection-mask
@@ -112,14 +116,14 @@ impl FrseBlock {
                 nfa.as_ref()
                     .map_or(0, |nfa_filter| nfa_filter.eval_tail_state(anchor_slice)),
             );
-            let match_end =
-                find_substring_pos(anchor_slice, needle).map_or(usize::MAX, |pos| pos + needle_len);
+            let match_end = find_substring_pos(anchor_slice, needle)
+                .map_or(NO_MATCH_END, |pos| pos + needle_len);
             anchor_match_ends.push(match_end);
             let pattern_end = if tail_pattern.len() == needle_len {
                 match_end
             } else {
                 find_substring_pos(anchor_slice, tail_pattern)
-                    .map_or(usize::MAX, |pos| pos + tail_pattern.len())
+                    .map_or(NO_MATCH_END, |pos| pos + tail_pattern.len())
             };
             anchor_pattern_ends.push(pattern_end);
         }
@@ -300,7 +304,7 @@ fn filter_contains_direct_skeleton(
     let total_len = usize::from(skeleton.total_len);
     let possible = needle_len <= total_len
         && needle.iter().all(|&byte| {
-            alphabet.inverse[usize::from(byte)] != 255 || skeleton.has_const_byte(byte)
+            alphabet.inverse[usize::from(byte)] != NO_DIGIT || skeleton.has_const_byte(byte)
         });
     if possible {
         let has_delim = needle.iter().any(|&byte| skeleton.has_const_byte(byte));

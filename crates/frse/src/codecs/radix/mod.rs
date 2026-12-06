@@ -29,6 +29,9 @@ use crate::util::wire::{
 };
 use crate::util::{narrow, u64_to_usize};
 
+/// `inverse` entry for a byte outside the alphabet (every real digit is below 64).
+pub(crate) const NO_DIGIT: u8 = u8::MAX;
+
 /// Bounded `N`-byte alphabet (`16` for 4-bit nibbles, `64` for 6-bit radix) with inverse LUT
 /// (`255` = absent).
 #[derive(Debug, Clone)]
@@ -43,9 +46,9 @@ pub(crate) type Alphabet64 = Alphabet<64>;
 impl<const N: usize> Alphabet<N> {
     #[must_use]
     pub(crate) fn from_table(table: [u8; N]) -> Self {
-        let mut inverse = [255u8; 256];
+        let mut inverse = [NO_DIGIT; 256];
         for (digit, &byte) in table.iter().enumerate() {
-            if inverse[usize::from(byte)] == 255 {
+            if inverse[usize::from(byte)] == NO_DIGIT {
                 inverse[usize::from(byte)] = narrow(digit);
             }
         }
@@ -59,7 +62,7 @@ impl<const N: usize> Alphabet<N> {
             "radix discovery caps the alphabet mask at N bytes"
         );
         let mut table = [0u8; N];
-        let mut inverse = [255u8; 256];
+        let mut inverse = [NO_DIGIT; 256];
         let mut digit = 0usize;
         for byte in 0u8..=u8::MAX {
             if ((mask[usize::from(byte >> 6)] >> (byte & 63)) & 1) != 0 {
@@ -77,7 +80,7 @@ impl<const N: usize> Alphabet<N> {
     pub(crate) fn covers(&self, slice: &[u8]) -> bool {
         slice
             .iter()
-            .all(|&byte| self.inverse[usize::from(byte)] != 255)
+            .all(|&byte| self.inverse[usize::from(byte)] != NO_DIGIT)
     }
 
     /// Leading run of pairwise-distinct entries in `table` (number of canonical digits).

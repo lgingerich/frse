@@ -72,13 +72,13 @@ const fn bit_mask(bit_width: u8) -> u32 {
     }
 }
 
-/// Minimal bit width able to address `distinct` IDs (`0` when there is at most one ID).
+/// Minimal bit width able to address `id_count` IDs (`0` when there is at most one ID).
 #[inline]
-fn id_bit_width(distinct: usize) -> u8 {
-    if distinct <= 1 {
+fn id_bit_width(id_count: usize) -> u8 {
+    if id_count <= 1 {
         0
     } else {
-        narrow(usize::BITS - (distinct - 1).leading_zeros())
+        narrow(usize::BITS - (id_count - 1).leading_zeros())
     }
 }
 
@@ -243,12 +243,12 @@ fn read_group_kind_tag(kind_bytes: &[u8], group_idx: usize, has_sparse: bool) ->
 fn parse_and_precheck_wire<'a>(
     reader: &mut WireReader<'a>,
     num_rows: usize,
-    max_id: usize,
+    id_count: usize,
 ) -> Result<ParsedMiniBlockWire<'a>, CodecError> {
     let raw_width = reader.read_u8()?;
     let has_sparse = (raw_width & SPARSE_MODE_FLAG) != 0;
     let bit_width = raw_width & !SPARSE_MODE_FLAG;
-    if bit_width != id_bit_width(max_id) {
+    if bit_width != id_bit_width(id_count) {
         return Err(CodecError::CorruptBlock {
             detail: "mini-block bit_width does not match the anchor count",
         });
@@ -265,7 +265,7 @@ fn parse_and_precheck_wire<'a>(
     if !has_sparse {
         parse_classic_wire(reader, num_rows, bit_width, group_count, id_bytes)
     } else {
-        parse_sparse_wire(reader, num_rows, max_id, bit_width, group_count, id_bytes)
+        parse_sparse_wire(reader, num_rows, id_count, bit_width, group_count, id_bytes)
     }
 }
 
@@ -362,7 +362,7 @@ fn parse_classic_wire<'a>(
 fn parse_sparse_wire<'a>(
     reader: &mut WireReader<'a>,
     num_rows: usize,
-    max_id: usize,
+    id_count: usize,
     bit_width: u8,
     group_count: usize,
     id_bytes: usize,
@@ -433,7 +433,7 @@ fn parse_sparse_wire<'a>(
         sparse_raw,
         group_count,
         num_rows,
-        max_id,
+        id_count,
         width,
         id_bytes,
     )?;
@@ -464,7 +464,7 @@ fn precheck_sparse_meta(
     sparse_raw: &[u8],
     group_count: usize,
     num_rows: usize,
-    max_id: usize,
+    id_count: usize,
     width: usize,
     id_bytes: usize,
 ) -> Result<usize, CodecError> {
@@ -487,7 +487,7 @@ fn precheck_sparse_meta(
                 let entry = &sparse_raw[sparse_pos..sparse_pos + sparse_entry_bytes];
                 sparse_pos += sparse_entry_bytes;
                 let base_id = decode_le_id(&entry[..id_bytes]);
-                if base_id == PACKED_GROUP || (base_id as usize) >= max_id {
+                if base_id == PACKED_GROUP || (base_id as usize) >= id_count {
                     return Err(CodecError::CorruptBlock {
                         detail: "mini-block sparse base ID out of anchor bounds",
                     });
@@ -537,16 +537,16 @@ impl MiniBlockIds {
     ///
     /// Returns `None` if the bit-packed payload would exceed the `u32::MAX` wire length limit.
     #[must_use]
-    pub(crate) fn encode(ids: &[u32], distinct: usize) -> Option<Self> {
-        // Write-side pair of `read_wire`'s `id < max_id` check. One vectorized O(n) pass over
+    pub(crate) fn encode(ids: &[u32], id_count: usize) -> Option<Self> {
+        // Write-side pair of `read_wire`'s `id < id_count` check. One vectorized O(n) pass over
         // the ids, next to the O(n) dedup that produced them, so it stays on in release.
         if let Some(id_max) = ids.iter().copied().max() {
             assert!(
-                (id_max as usize) < distinct,
+                (id_max as usize) < id_count,
                 "every row id indexes the deduplicated anchors"
             );
         }
-        let bit_width = id_bit_width(distinct);
+        let bit_width = id_bit_width(id_count);
         let width = usize::from(bit_width);
         let id_bytes = id_byte_width(width);
         let group_count = ids.len().div_ceil(MINI_BLOCK_ROWS);
@@ -921,13 +921,13 @@ impl MiniBlockIds {
     /// Deserialize and fully validate a `MiniBlockIds` array from `reader`.
     ///
     /// Every constant, sparse base, sparse exception, and bit-packed dictionary ID is verified to
-    /// be strictly less than `max_id` (and sparse exceptions strictly distinct from `base_id`).
+    /// be strictly less than `id_count` (and sparse exceptions strictly distinct from `base_id`).
     /// Wire length is verified before allocating per-group metadata so malformed inputs cannot
     /// trigger oversized reservations.
     pub(crate) fn read_wire(
         reader: &mut WireReader<'_>,
         num_rows: usize,
-        max_id: usize,
+        id_count: usize,
     ) -> Result<Self, CodecError> {
         let ParsedMiniBlockWire {
             bit_width,
@@ -939,7 +939,7 @@ impl MiniBlockIds {
             sparse_raw,
             raw_packed,
             has_packed_or_sparse,
-        } = parse_and_precheck_wire(reader, num_rows, max_id)?;
+        } = parse_and_precheck_wire(reader, num_rows, id_count)?;
         let group_count = group_count as usize;
         let id_bytes = usize::from(id_bytes);
         let width = usize::from(bit_width);
@@ -966,7 +966,7 @@ impl MiniBlockIds {
                 GROUP_KIND_CONST => {
                     let id = decode_le_id(&const_raw[const_pos..const_pos + id_bytes]);
                     const_pos += id_bytes;
-                    if id == PACKED_GROUP || (id as usize) >= max_id {
+                    if id == PACKED_GROUP || (id as usize) >= id_count {
                         return Err(CodecError::CorruptBlock {
                             detail: "mini-block constant ID out of anchor bounds",
                         });
@@ -1017,7 +1017,7 @@ impl MiniBlockIds {
             });
         }
 
-        let full_power_of_two = width > 0 && (1u64 << width) == (max_id as u64);
+        let full_power_of_two = width > 0 && (1u64 << width) == (id_count as u64);
         validate_raw_packed_groups(
             raw_packed,
             &group_const,
@@ -1025,7 +1025,7 @@ impl MiniBlockIds {
             &group_offsets,
             num_rows,
             width,
-            max_id,
+            id_count,
         )?;
 
         let packed_len = raw_packed.len();
@@ -1051,7 +1051,7 @@ impl MiniBlockIds {
             id_mask: bit_mask(bit_width),
         };
         if has_sparse || (!full_power_of_two && width != 8) {
-            mini.validate_packed_and_sparse_ids(num_rows, max_id, full_power_of_two)?;
+            mini.validate_packed_and_sparse_ids(num_rows, id_count, full_power_of_two)?;
         }
         Ok(mini)
     }
@@ -1061,7 +1061,7 @@ impl MiniBlockIds {
     pub(crate) fn sum_wire_lengths(
         reader: &mut WireReader<'_>,
         num_rows: usize,
-        max_id: usize,
+        id_count: usize,
         anchor_len: impl Fn(usize) -> Result<u32, CodecError>,
     ) -> Result<u32, CodecError> {
         let ParsedMiniBlockWire {
@@ -1074,7 +1074,7 @@ impl MiniBlockIds {
             sparse_raw,
             raw_packed,
             ..
-        } = parse_and_precheck_wire(reader, num_rows, max_id)?;
+        } = parse_and_precheck_wire(reader, num_rows, id_count)?;
         let group_count = group_count as usize;
         let id_bytes = usize::from(id_bytes);
         let width = usize::from(bit_width);
@@ -1090,7 +1090,7 @@ impl MiniBlockIds {
                 GROUP_KIND_CONST => {
                     let id = decode_le_id(&const_raw[const_pos..const_pos + id_bytes]);
                     const_pos += id_bytes;
-                    if id == PACKED_GROUP || (id as usize) >= max_id {
+                    if id == PACKED_GROUP || (id as usize) >= id_count {
                         return Err(CodecError::CorruptBlock {
                             detail: "mini-block constant ID out of anchor bounds",
                         });
@@ -1134,7 +1134,7 @@ impl MiniBlockIds {
                         group_slice,
                         exc_count,
                         bit_width,
-                        max_id,
+                        id_count,
                         Some(base_id as usize),
                         total_bytes,
                         &anchor_len,
@@ -1148,7 +1148,7 @@ impl MiniBlockIds {
                         group_slice,
                         count,
                         bit_width,
-                        max_id,
+                        id_count,
                         None,
                         total_bytes,
                         &anchor_len,
@@ -1163,7 +1163,7 @@ impl MiniBlockIds {
     fn validate_packed_and_sparse_ids(
         &self,
         num_rows: usize,
-        max_id: usize,
+        id_count: usize,
         full_power_of_two: bool,
     ) -> Result<(), CodecError> {
         let mut group_buf = [0u32; MINI_BLOCK_ROWS];
@@ -1175,7 +1175,7 @@ impl MiniBlockIds {
                     let count = (num_rows - group_idx * MINI_BLOCK_ROWS).min(MINI_BLOCK_ROWS);
                     self.unpack_group(group_idx, count, &mut group_buf);
                     for &id in group_buf.iter().take(count) {
-                        if (id as usize) >= max_id {
+                        if (id as usize) >= id_count {
                             return Err(CodecError::CorruptBlock {
                                 detail: "mini-block packed ID out of anchor bounds",
                             });
@@ -1187,7 +1187,7 @@ impl MiniBlockIds {
                     let exc_count = exc_mask.count_ones() as usize;
                     self.unpack_sparse_exceptions(group_idx, exc_count, &mut group_buf);
                     for &id in group_buf.iter().take(exc_count) {
-                        if (id as usize) >= max_id {
+                        if (id as usize) >= id_count {
                             return Err(CodecError::CorruptBlock {
                                 detail: "mini-block sparse exception ID out of anchor bounds",
                             });
@@ -1209,7 +1209,7 @@ fn sum_packed_slice_lengths(
     group_slice: &[u8],
     count: usize,
     bit_width: u8,
-    max_id: usize,
+    id_count: usize,
     forbidden_base_id: Option<usize>,
     mut total_bytes: u32,
     anchor_len: &impl Fn(usize) -> Result<u32, CodecError>,
@@ -1219,7 +1219,7 @@ fn sum_packed_slice_lengths(
     if width == 8 {
         for &byte in group_slice {
             let id = usize::from(byte);
-            if id >= max_id {
+            if id >= id_count {
                 return Err(CodecError::CorruptBlock {
                     detail: if forbidden_base_id.is_some() {
                         "mini-block sparse exception ID out of anchor bounds"
@@ -1266,7 +1266,7 @@ fn sum_packed_slice_lengths(
         let id = (low_u32(bit_buf) & mask) as usize;
         bit_buf >>= width;
         bits -= width;
-        if id >= max_id {
+        if id >= id_count {
             return Err(CodecError::CorruptBlock {
                 detail: if forbidden_base_id.is_some() {
                     "mini-block sparse exception ID out of anchor bounds"
@@ -1298,10 +1298,10 @@ fn validate_raw_packed_groups(
     group_offsets: &[u32],
     num_rows: usize,
     width: usize,
-    max_id: usize,
+    id_count: usize,
 ) -> Result<(), CodecError> {
     if width == 8 {
-        if max_id < 256 && raw_packed.iter().any(|&byte| usize::from(byte) >= max_id) {
+        if id_count < 256 && raw_packed.iter().any(|&byte| usize::from(byte) >= id_count) {
             return Err(CodecError::CorruptBlock {
                 detail: "mini-block packed ID out of anchor bounds",
             });
