@@ -105,8 +105,15 @@ impl FlatPhraseSet {
         table_bytes: &mut Vec<u8>,
         symbol_slices: &mut Vec<(usize, usize)>,
     ) -> bool {
+        // Hash `0` marks an empty slot, so a phrase that hashes to `0` is stored as `1`;
+        // colliding phrases are still told apart by the byte comparison below.
+        let hash = if hash == 0 { 1 } else { hash };
+        assert!(
+            self.touched.len() * 2 < self.hashes.len(),
+            "round_cap <= MAX_SYMS keeps the phrase set under half full"
+        );
         let mut slot_idx = (hash as usize) & self.mask;
-        loop {
+        for _ in 0..self.hashes.len() {
             let existing_hash = self.hashes[slot_idx];
             if existing_hash == 0 {
                 let id = symbol_slices.len() as u16;
@@ -140,6 +147,7 @@ impl FlatPhraseSet {
             }
             slot_idx = (slot_idx + 1) & self.mask;
         }
+        unreachable!("the phrase set is under half full (asserted above), so a slot is empty")
     }
 }
 
@@ -1279,6 +1287,10 @@ fn build_final_table(
                     to_drop -= 1;
                 }
             }
+            assert_eq!(
+                to_drop, 0,
+                "single bytes number at most 256, so enough multi-byte phrases exist to evict"
+            );
         }
     }
 

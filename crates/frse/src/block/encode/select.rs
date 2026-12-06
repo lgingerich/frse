@@ -42,7 +42,8 @@ pub(super) struct AnchorSample<'a> {
     pub(super) radix: RadixSample<'a>,
     /// Number of sampled rows (including NULL slots) so chunk scaling matches `num_rows`.
     sampled_slots: usize,
-    /// Number of valid (non-null) rows inside `sample_slots` (before any `radix` backfill).
+    /// Number of valid (non-null) rows inside `sample_slots` (before any `radix` backfill); the
+    /// row count `unique_rows` is drawn from. Not `radix.rows.len()`, which the backfill changes.
     sampled_valid: usize,
     /// Per-slot byte lengths (0 for NULL slots) for accurate `row_out_offsets` MDL estimation.
     slot_lens: Vec<u32>,
@@ -810,6 +811,10 @@ pub(super) fn select_anchor_mode<'a>(
     mut scratch: Option<&mut SymbolScratchSlot>,
     allow_whole_dict: bool,
 ) -> AnchorChoice<'a> {
+    // The rows the MDL estimators mine and evaluate: the chunk sample's valid rows, or the
+    // whole-block backfill on >90%-NULL blocks. `sample.sampled_valid` instead counts the chunk
+    // rows that `unique_rows` is drawn from, and only pairs with it. The two differ after the
+    // backfill and are not interchangeable.
     let sample_valid_len = sample.radix.rows.len();
     if num_rows < 16 || sample_valid_len == 0 || valid_rows == 0 {
         return AnchorChoice::Direct(None);

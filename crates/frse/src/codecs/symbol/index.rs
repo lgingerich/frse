@@ -82,20 +82,27 @@ impl Short2Map {
             return Self::empty();
         }
         let capacity = (entries.len() * 4).next_power_of_two().clamp(64, 8192);
+        // At most `MAX_SYMS` entries against a capacity of at least `min(4 * entries, 8192)`
+        // leaves an empty slot, which bounds every probe sequence in `build` and `get`.
+        assert!(
+            entries.len() < capacity,
+            "at most MAX_SYMS 2-byte symbols always leave an empty Short2Map slot"
+        );
         let mask = capacity - 1;
         let shift = 32 - capacity.trailing_zeros();
         let mut table = vec![u32::MAX; capacity];
-        for &(key16, code) in entries {
+        'entries: for &(key16, code) in entries {
             let key = u32::from(key16);
             let mut slot_idx = ((key.wrapping_mul(0x9E37_79B1) >> shift) as usize) & mask;
-            loop {
+            for _ in 0..capacity {
                 let current = table[slot_idx];
                 if current == u32::MAX || (current >> 16) == key {
                     table[slot_idx] = (key << 16) | u32::from(code);
-                    break;
+                    continue 'entries;
                 }
                 slot_idx = (slot_idx + 1) & mask;
             }
+            unreachable!("Short2Map always has an empty slot (asserted above)");
         }
         Self { table, mask, shift }
     }
@@ -103,7 +110,7 @@ impl Short2Map {
     #[inline(always)]
     pub(super) fn get(&self, key16: u32) -> u16 {
         let mut slot_idx = ((key16.wrapping_mul(0x9E37_79B1) >> self.shift) as usize) & self.mask;
-        loop {
+        for _ in 0..self.table.len() {
             let entry = self.table[slot_idx];
             if entry == u32::MAX {
                 return u16::MAX;
@@ -113,6 +120,7 @@ impl Short2Map {
             }
             slot_idx = (slot_idx + 1) & self.mask;
         }
+        unreachable!("Short2Map::build leaves at least one empty slot")
     }
 }
 

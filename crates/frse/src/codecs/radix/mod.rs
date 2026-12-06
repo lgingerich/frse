@@ -264,16 +264,27 @@ impl RadixExceptions {
 
     #[must_use]
     pub(crate) fn wire_bytes(&self) -> usize {
+        Self::wire_bytes_of(&self.row_ids, &self.offsets, self.data.len())
+    }
+
+    /// Exact [`Self::write_wire`] size of an exception table with these row ids, data offsets,
+    /// and `data_len` data bytes, without building the table.
+    pub(crate) fn wire_bytes_of(row_ids: &[u32], offsets: &[u32], data_len: usize) -> usize {
         let mut sink = CountingSink::default();
-        self.write_wire(&mut sink);
-        sink.0 as usize
+        Self::write_wire_parts(row_ids, offsets, &mut sink);
+        sink.0 as usize + data_len
     }
 
     pub(crate) fn write_wire(&self, out: &mut impl WireSink) {
-        out.write_u32_le(self.row_ids.len() as u32);
-        write_packed_u32_slice(&self.row_ids, out);
-        write_packed_u32_lens(&self.offsets, out);
+        Self::write_wire_parts(&self.row_ids, &self.offsets, out);
         out.extend_bytes(&self.data);
+    }
+
+    /// Everything [`Self::write_wire`] writes except the trailing data bytes.
+    fn write_wire_parts(row_ids: &[u32], offsets: &[u32], out: &mut impl WireSink) {
+        out.write_u32_le(row_ids.len() as u32);
+        write_packed_u32_slice(row_ids, out);
+        write_packed_u32_lens(offsets, out);
     }
 
     pub(crate) fn read_wire(
@@ -470,6 +481,58 @@ mod tests {
     use super::*;
     use crate::config::DECODE_BUFFER_PADDING;
     use crate::util::bytes::slice_contains;
+    use crate::util::input::SliceRows;
+
+    #[test]
+    #[should_panic(expected = "admitted to the alphabet")]
+    fn radix_encoding_an_out_of_alphabet_byte_panics_instead_of_corrupting_a_neighbour() {
+        let alphabet = Alphabet16::from_table(*b"0123456789abcdef");
+        let mut out = Vec::new();
+        alphabet.encode(b"0z", &mut out);
+    }
+
+    /// The exception length array `[1, 255]` packs with a 1-byte base, which a `[0, max]`
+    /// range estimate misses; the pre-check must still agree with the encoder at every ceiling.
+    #[test]
+    fn radix64_ceiling_check_agrees_with_encoder_at_every_ceiling() {
+        let body = vec![b'a'; 100];
+        let short_exception = b"!".to_vec();
+        let long_exception = vec![b'!'; 255];
+        let mut owned = vec![short_exception, long_exception];
+        owned.extend(std::iter::repeat_n(body, 40));
+        let rows: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
+        let source = SliceRows::new(&rows, None).expect("valid rows");
+        let total_raw_bytes: usize = rows.iter().map(|row| row.len()).sum();
+        let mut mask = [0u64; 4];
+        for byte in b'a'..=b'z' {
+            mask[usize::from(byte >> 6)] |= 1 << (byte & 63);
+        }
+        let alphabet = Alphabet64::from_mask(mask);
+        let encoded = |ceiling: usize| {
+            encode_with_pfor_exceptions(
+                &source,
+                total_raw_bytes,
+                0,
+                64,
+                ceiling,
+                |row| alphabet.covers(row),
+                |row, out| alphabet.encode(row, out),
+            )
+        };
+        let RadixEncoded {
+            payload,
+            exceptions,
+            ..
+        } = encoded(usize::MAX).expect("within the exception budget");
+        let exact = payload.len() - 32 + 64 + exceptions.map_or(0, |exc| exc.wire_bytes());
+        for ceiling in exact - 3..=exact + 3 {
+            assert_eq!(
+                radix64_beats_ceiling(&source, total_raw_bytes, ceiling, &alphabet),
+                encoded(ceiling).is_some(),
+                "ceiling {ceiling}, exact wire {exact}"
+            );
+        }
+    }
 
     #[test]
     fn nibble16_roundtrip_all_lengths() {

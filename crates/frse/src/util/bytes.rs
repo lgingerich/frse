@@ -1,6 +1,8 @@
 //! Shared byte-slice utilities (`lcp_len`, `coprime_stride`, FNV-1a and SipHash-2-4-128 hashing,
 //! byte-mask popcount, linear-time Two-Way substring search, and ASCII case-insensitive helpers).
 
+use crate::config::MAX_BLOCK_ROWS;
+
 /// Fast 8-byte word-wise longest common prefix length.
 #[inline]
 #[must_use]
@@ -47,11 +49,20 @@ pub(crate) fn coprime_stride(raw_stride: usize) -> usize {
     if raw_stride <= 1 {
         return 1;
     }
+    assert!(
+        raw_stride <= MAX_BLOCK_ROWS as usize,
+        "sampling strides are row counts, bounded by MAX_BLOCK_ROWS"
+    );
     let mut stride = raw_stride | 1;
-    while stride.is_multiple_of(3) || stride.is_multiple_of(5) {
+    // Odd numbers coprime to 15 are at most 6 apart (e.g. 1 and 7), so checking three
+    // consecutive odd candidates always finds one.
+    for _ in 0..3 {
+        if !stride.is_multiple_of(3) && !stride.is_multiple_of(5) {
+            return stride;
+        }
         stride += 2;
     }
-    stride
+    unreachable!("one of three consecutive odd numbers is coprime to 3 and 5")
 }
 
 /// 64-bit FNV-1a hash of a byte slice.
@@ -397,6 +408,25 @@ pub(crate) fn next_prefix_upper_bound(prefix: &[u8]) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coprime_stride_is_coprime_to_30_and_at_most_5_above_input() {
+        let edges = [MAX_BLOCK_ROWS as usize - 1, MAX_BLOCK_ROWS as usize];
+        for raw in (0..10_000).chain(edges) {
+            let stride = coprime_stride(raw);
+            assert!(stride >= raw.max(1), "raw {raw} -> {stride}");
+            assert!(stride <= raw.max(1) + 5, "raw {raw} -> {stride}");
+            for prime in [2, 3, 5] {
+                assert_ne!(stride % prime, 0, "raw {raw} -> {stride}");
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "bounded by MAX_BLOCK_ROWS")]
+    fn coprime_stride_rejects_strides_beyond_block_rows_instead_of_overflowing() {
+        let _ = coprime_stride(usize::MAX);
+    }
 
     #[test]
     fn siphash24_128_reference_vectors() {

@@ -131,11 +131,11 @@ impl SymbolEncoder {
         match self.table.width {
             SymbolWidth::U8 => self.encode_u8_with(src, &self.short2, out),
             SymbolWidth::U12 => {
-                let mut pending = u16::MAX;
+                let mut pending = None;
                 let mut total_tokens = 0u32;
                 self.encode_u12_stream(src, &self.short2, out, &mut pending, &mut total_tokens);
-                if pending != u16::MAX {
-                    push_u12_single(pending, out);
+                if let Some(code) = pending {
+                    push_u12_single(code, out);
                 }
             }
         }
@@ -192,7 +192,7 @@ impl SymbolEncoder {
                     row_token_offsets.push(payload.len() as u32);
                 }
                 SymbolWidth::U12 => {
-                    let mut pending = u16::MAX;
+                    let mut pending = None;
                     let mut total_tokens = 0u32;
                     for row_idx in 0..rows.len() {
                         row_token_offsets.push(total_tokens);
@@ -207,12 +207,23 @@ impl SymbolEncoder {
                         }
                     }
                     row_token_offsets.push(total_tokens);
-                    if pending != u16::MAX {
-                        push_u12_single(pending, payload);
+                    if let Some(code) = pending {
+                        push_u12_single(code, payload);
                     }
                 }
             }
         });
+    }
+
+    /// Write-side pair of the reader's `code < symbol_count` check: `u16::MAX` from `single`
+    /// means the byte has no code, and emitting it would corrupt the stream.
+    #[inline(always)]
+    fn checked_code(&self, code: u16) -> u16 {
+        assert!(
+            code < self.table.symbol_count,
+            "symbol encoder callers check covers_all_bytes before encoding"
+        );
+        code
     }
 
     #[inline(always)]
@@ -224,12 +235,12 @@ impl SymbolEncoder {
         let mut pos = 0usize;
         while pos + 8 <= src_len {
             let (len, code) = self.match_fast8(src, pos, short2);
-            out.push(code as u8);
+            out.push(self.checked_code(code) as u8);
             pos += len;
         }
         while pos < src_len {
             let (len, code) = self.match_tail(src, pos, short2);
-            out.push(code as u8);
+            out.push(self.checked_code(code) as u8);
             pos += len;
         }
     }
@@ -240,7 +251,7 @@ impl SymbolEncoder {
         src: &[u8],
         short2: &L,
         out: &mut Vec<u8>,
-        pending: &mut u16,
+        pending: &mut Option<u16>,
         total_tokens: &mut u32,
     ) {
         if src.is_empty() {
@@ -251,28 +262,28 @@ impl SymbolEncoder {
         let mut pending_code = *pending;
         let mut token_count = *total_tokens;
 
-        if pending_code != u16::MAX {
+        if let Some(first) = pending_code.take() {
             let (len, code) = if pos + 8 <= src_len {
                 self.match_fast8(src, pos, short2)
             } else {
                 self.match_tail(src, pos, short2)
             };
             pos += len;
-            push_u12_pair(pending_code, code, out);
-            pending_code = u16::MAX;
+            push_u12_pair(first, self.checked_code(code), out);
             token_count += 1;
         }
 
         while pos + 8 <= src_len {
             let (len0, code0) = self.match_fast8(src, pos, short2);
+            let code0 = self.checked_code(code0);
             pos += len0;
             if pos + 8 <= src_len {
                 let (len1, code1) = self.match_fast8(src, pos, short2);
                 pos += len1;
-                push_u12_pair(code0, code1, out);
+                push_u12_pair(code0, self.checked_code(code1), out);
                 token_count += 2;
             } else {
-                pending_code = code0;
+                pending_code = Some(code0);
                 token_count += 1;
                 break;
             }
@@ -280,13 +291,13 @@ impl SymbolEncoder {
 
         while pos < src_len {
             let (len, code) = self.match_tail(src, pos, short2);
+            let code = self.checked_code(code);
             pos += len;
             token_count += 1;
-            if pending_code == u16::MAX {
-                pending_code = code;
+            if let Some(first) = pending_code.take() {
+                push_u12_pair(first, code, out);
             } else {
-                push_u12_pair(pending_code, code, out);
-                pending_code = u16::MAX;
+                pending_code = Some(code);
             }
         }
 
@@ -363,4 +374,23 @@ fn push_u12_pair(code0: u16, code1: u16, out: &mut Vec<u8>) {
 fn push_u12_single(code: u16, out: &mut Vec<u8>) {
     out.push(code as u8);
     out.push((code >> 8) as u8);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::CodecConfig;
+    use crate::util::input::SliceRows;
+
+    #[test]
+    #[should_panic(expected = "callers check covers_all_bytes")]
+    fn encoding_an_uncovered_byte_panics_instead_of_dropping_a_token() {
+        let rows: Vec<&[u8]> = vec![b"abababababababab"; 64];
+        let source = SliceRows::new(&rows, None).expect("valid rows");
+        let (_, encoder) = SymbolTable::train_scaled(&source, 0, &CodecConfig::default(), None);
+        assert!(!encoder.is_empty());
+        assert!(!encoder.covers_all_bytes(b"z"));
+        let mut out = Vec::new();
+        encoder.encode(b"abz", &mut out);
+    }
 }

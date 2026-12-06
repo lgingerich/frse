@@ -410,18 +410,16 @@ pub(super) fn encode_symbol_or_radix64_or_raw<'a, R: RowSource<'a>>(
         if radix64_beats_ceiling(residuals, total_residual_bytes, ceiling, &alphabet) {
             drop(best_sym);
             let est_payload = ((total_residual_bytes as u64) * 6).div_ceil(8) as usize;
-            if let Some(radix64_residuals) = encode_radix64_with_alphabet(
+            return encode_radix64_with_alphabet(
                 residuals,
                 total_residual_bytes,
                 est_payload,
                 ceiling,
                 alphabet,
-            ) {
-                return radix64_residuals;
-            }
-            // Unreachable since `radix64_beats_ceiling` matches `encode_with_pfor_exceptions`,
-            // but fall through cleanly to `Raw` if ever hit.
-            best_sym = None;
+            )
+            .expect(
+                "radix64_beats_ceiling computes the exact size encode_with_pfor_exceptions checks",
+            );
         }
     }
 

@@ -1,11 +1,23 @@
 //! Radix sample telemetry, alphabet/skeleton discovery, bit-packing encoders, and shared PFOR
 //! sparse exception collection.
 
-use super::{Alphabet16, Alphabet64, RadixExceptions, SkeletonTemplate};
+use super::{Alphabet, Alphabet16, Alphabet64, RadixExceptions, SkeletonTemplate};
 use crate::util::bytes::{coprime_stride, mask_popcount};
 use crate::util::input::RowSource;
 use crate::util::shrink_if_oversized;
-use crate::util::wire::estimate_packed_u32_range;
+
+impl<const N: usize> Alphabet<N> {
+    /// Digit of `byte`; the write-side pair of the reader's canonical-digit check.
+    #[inline(always)]
+    fn digit(&self, byte: u8) -> u8 {
+        let digit = self.inverse[usize::from(byte)];
+        assert_ne!(
+            digit, 255,
+            "radix encoders only see rows that were admitted to the alphabet"
+        );
+        digit
+    }
+}
 
 impl Alphabet16 {
     /// Pack bytes into 4-bit nibbles (2 chars -> 1 byte, 2.0x compression).
@@ -13,13 +25,13 @@ impl Alphabet16 {
     pub(crate) fn encode(&self, src: &[u8], out: &mut Vec<u8>) {
         let mut byte_idx = 0usize;
         while byte_idx + 1 < src.len() {
-            let low_nibble = self.inverse[usize::from(src[byte_idx])];
-            let high_nibble = self.inverse[usize::from(src[byte_idx + 1])];
+            let low_nibble = self.digit(src[byte_idx]);
+            let high_nibble = self.digit(src[byte_idx + 1]);
             out.push(low_nibble | (high_nibble << 4));
             byte_idx += 2;
         }
         if byte_idx < src.len() {
-            out.push(self.inverse[usize::from(src[byte_idx])]);
+            out.push(self.digit(src[byte_idx]));
         }
     }
 }
@@ -30,10 +42,10 @@ impl Alphabet64 {
     pub(crate) fn encode(&self, src: &[u8], out: &mut Vec<u8>) {
         let (chunks, remainder) = src.as_chunks::<4>();
         for chunk in chunks {
-            let packed = u32::from(self.inverse[usize::from(chunk[0])])
-                | (u32::from(self.inverse[usize::from(chunk[1])]) << 6)
-                | (u32::from(self.inverse[usize::from(chunk[2])]) << 12)
-                | (u32::from(self.inverse[usize::from(chunk[3])]) << 18);
+            let packed = u32::from(self.digit(chunk[0]))
+                | (u32::from(self.digit(chunk[1])) << 6)
+                | (u32::from(self.digit(chunk[2])) << 12)
+                | (u32::from(self.digit(chunk[3])) << 18);
             out.push((packed & 0xFF) as u8);
             out.push(((packed >> 8) & 0xFF) as u8);
             out.push(((packed >> 16) & 0xFF) as u8);
@@ -42,7 +54,7 @@ impl Alphabet64 {
             let mut bit_buf = 0u32;
             let mut bits = 0u32;
             for &byte in remainder {
-                bit_buf |= u32::from(self.inverse[usize::from(byte)]) << bits;
+                bit_buf |= u32::from(self.digit(byte)) << bits;
                 bits += 6;
                 while bits >= 8 {
                     out.push((bit_buf & 0xFF) as u8);
@@ -64,15 +76,13 @@ impl SkeletonTemplate {
         let var_len = usize::from(self.var_len);
         let mut var_idx = 0usize;
         while var_idx + 1 < var_len {
-            let low_nibble =
-                alphabet.inverse[usize::from(row[usize::from(self.var_positions[var_idx])])];
-            let high_nibble =
-                alphabet.inverse[usize::from(row[usize::from(self.var_positions[var_idx + 1])])];
+            let low_nibble = alphabet.digit(row[usize::from(self.var_positions[var_idx])]);
+            let high_nibble = alphabet.digit(row[usize::from(self.var_positions[var_idx + 1])]);
             out.push(low_nibble | (high_nibble << 4));
             var_idx += 2;
         }
         if var_idx < var_len {
-            out.push(alphabet.inverse[usize::from(row[usize::from(self.var_positions[var_idx])])]);
+            out.push(alphabet.digit(row[usize::from(self.var_positions[var_idx])]));
         }
     }
 }
@@ -84,8 +94,12 @@ pub(crate) struct RadixEncoded {
     pub(crate) exceptions: Option<Box<RadixExceptions>>,
 }
 
-/// Zero-allocation exact wire-byte check determining whether `Radix64` with `alphabet` fits within
-/// the PFOR exception budget and strictly beats `ceiling_bytes`.
+/// Exact wire-byte check determining whether `Radix64` with `alphabet` fits within the PFOR
+/// exception budget and strictly beats `ceiling_bytes`, without allocating the payload.
+///
+/// Returns `true` exactly when [`encode_with_pfor_exceptions`] with the same inputs (and the
+/// 64-byte alphabet as `meta_bytes`) returns `Some`. Only the exception row ids and offsets are
+/// collected (at most `valid_count / 16` entries) so their packed sizes are exact.
 pub(crate) fn radix64_beats_ceiling<'a, R: RowSource<'a>>(
     rows: &R,
     total_raw_bytes: usize,
@@ -96,10 +110,9 @@ pub(crate) fn radix64_beats_ceiling<'a, R: RowSource<'a>>(
     let max_exception_rows = valid_count / 16;
     let max_exception_bytes = total_raw_bytes / 10;
     let mut payload_bytes = 0usize;
-    let mut exception_count = 0usize;
+    let mut exception_ids = Vec::new();
+    let mut exception_offsets = Vec::new();
     let mut exception_data_bytes = 0usize;
-    let mut max_exception_row_id = 0u32;
-    let mut max_exception_len = 0u32;
 
     for row_idx in 0..rows.len() {
         if !rows.is_valid(row_idx) {
@@ -109,23 +122,23 @@ pub(crate) fn radix64_beats_ceiling<'a, R: RowSource<'a>>(
         if alphabet.covers(row) {
             payload_bytes += ((row.len() as u64) * 6).div_ceil(8) as usize;
         } else {
-            if exception_count >= max_exception_rows
+            if exception_ids.len() >= max_exception_rows
                 || exception_data_bytes + row.len() > max_exception_bytes
             {
                 return false;
             }
-            exception_count += 1;
+            if exception_offsets.is_empty() {
+                exception_offsets.push(0u32);
+            }
+            exception_ids.push(row_idx as u32);
             exception_data_bytes += row.len();
-            max_exception_row_id = row_idx as u32;
-            max_exception_len = max_exception_len.max(row.len() as u32);
+            exception_offsets.push(exception_data_bytes as u32);
         }
     }
-    let exception_wire = if exception_count == 0 {
+    let exception_wire = if exception_ids.is_empty() {
         0
     } else {
-        4 + estimate_packed_u32_range(exception_count, 0, max_exception_row_id)
-            + estimate_packed_u32_range(exception_count, 0, max_exception_len)
-            + exception_data_bytes
+        RadixExceptions::wire_bytes_of(&exception_ids, &exception_offsets, exception_data_bytes)
     };
     payload_bytes + 64 + exception_wire < ceiling_bytes
 }

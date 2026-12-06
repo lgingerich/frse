@@ -816,6 +816,11 @@ pub(crate) fn symbol_streams_eq(
         }
 
         let common_len = left_phrase.len().min(right_phrase.len());
+        // Each iteration must consume phrase bytes, or the loop would never end.
+        assert!(
+            common_len > 0,
+            "SymbolTable construction and wire validation reject zero-length phrases"
+        );
         if left_phrase[..common_len] != right_phrase[..common_len] {
             return false;
         }
