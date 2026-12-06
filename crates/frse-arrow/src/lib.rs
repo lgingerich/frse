@@ -416,8 +416,9 @@ impl FrseBlockArrowExt for FrseBlock {
         range: Range<u32>,
     ) -> Result<StringViewArray, FrseArrowError> {
         if range.start > range.end || range.end > self.row_count() {
-            return Err(RowError::OutOfBounds {
-                index: range.end.max(range.start),
+            return Err(RowError::RangeOutOfBounds {
+                start: range.start,
+                end: range.end,
             }
             .into());
         }
@@ -515,7 +516,7 @@ impl FrseBlockArrowExt for FrseBlock {
             let num_rows = self.row_count();
             for &row_idx in indices {
                 if row_idx >= num_rows {
-                    return Err(RowError::OutOfBounds { index: row_idx }.into());
+                    return Err(RowError::IdOutOfBounds { id: row_idx }.into());
                 }
             }
             let dict_views = build_dictionary_views(&export);
@@ -974,7 +975,7 @@ mod tests {
             .expect_err("range past the block");
         assert!(matches!(
             err,
-            FrseArrowError::Codec(CodecError::Row(RowError::OutOfBounds { .. }))
+            FrseArrowError::Codec(CodecError::Row(RowError::RangeOutOfBounds { .. }))
         ));
         let source = std::error::Error::source(&err).expect("codec error is the source");
         assert!(source.is::<CodecError>());

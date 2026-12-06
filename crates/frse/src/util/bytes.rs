@@ -1,7 +1,7 @@
 //! Shared byte-slice utilities (`lcp_len`, `coprime_stride`, FNV-1a and SipHash-2-4-128 hashing,
 //! byte-mask popcount, linear-time Two-Way substring search, and ASCII case-insensitive helpers).
 
-use crate::config::MAX_BLOCK_ROWS;
+use crate::config::BLOCK_ROWS_MAX;
 
 /// Fast 8-byte word-wise longest common prefix length.
 #[inline]
@@ -51,8 +51,8 @@ pub(crate) fn coprime_stride(raw_stride: usize) -> usize {
         return 1;
     }
     assert!(
-        raw_stride <= MAX_BLOCK_ROWS as usize,
-        "sampling strides are row counts, bounded by MAX_BLOCK_ROWS"
+        raw_stride <= BLOCK_ROWS_MAX as usize,
+        "sampling strides are row counts, bounded by BLOCK_ROWS_MAX"
     );
     let mut stride = raw_stride | 1;
     // Odd numbers coprime to 15 are at most 6 apart (e.g. 1 and 7), so checking three
@@ -443,7 +443,7 @@ mod tests {
 
     #[test]
     fn coprime_stride_is_coprime_to_30_and_at_most_5_above_input() {
-        let edges = [MAX_BLOCK_ROWS as usize - 1, MAX_BLOCK_ROWS as usize];
+        let edges = [BLOCK_ROWS_MAX as usize - 1, BLOCK_ROWS_MAX as usize];
         for raw in (0..10_000).chain(edges) {
             let stride = coprime_stride(raw);
             assert!(stride >= raw.max(1), "raw {raw} -> {stride}");
@@ -455,7 +455,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "bounded by MAX_BLOCK_ROWS")]
+    #[should_panic(expected = "bounded by BLOCK_ROWS_MAX")]
     fn coprime_stride_rejects_strides_beyond_block_rows_instead_of_overflowing() {
         let _ = coprime_stride(usize::MAX);
     }

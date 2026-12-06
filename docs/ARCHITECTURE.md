@@ -117,7 +117,7 @@ Inside `src/`, all internal modules are crate-private (`lib.rs` re-exports the c
   - `block/query/`:
     - `block/query/mod.rs`: Shared stack-buffered row fallback (`with_decoded_row`).
     - `block/query/scalar.rs`: SQL 3-valued scalar predicates (`byte_len`, `eq`, `ne`, `row_eq`, `hash_row`, `hash_all`, `hash_all_with`, `starts_with`, `ends_with`, `compare_bound`, `lt`, `le`, `gt`, `ge`, `compare_rows`, `contains`).
-    - `block/query/prune.rs`: Block-level pruning (`min_value`, `max_value`, `might_contain`, `might_contain_range`, `might_contain_prefix`, `might_contain_substring`) combining lazily cached in-memory zone maps with `O(1)` `RadixResidual` alphabet/template rejection.
+    - `block/query/prune.rs`: Block-level pruning (`value_min`, `value_max`, `might_contain`, `might_contain_range`, `might_contain_prefix`, `might_contain_substring`) combining lazily cached in-memory zone maps with `O(1)` `RadixResidual` alphabet/template rejection.
     - `block/query/filter/`: Vectorized 64-bit bitmap filters with `selection_mask: Option<&[u64]>` pushdown:
       - `filter/mod.rs`: Shared active-row & PFOR exception helpers, `filter_is_null`, `filter_is_not_null`, `filter_with_collation`, `filter_predicate`.
       - `filter/whole_dictionary.rs`: Stage 1 `WholeDictionary` ID-equality, sorted ID-range, and hit-broadcast bitmap filters.
@@ -130,7 +130,7 @@ Inside `src/`, all internal modules are crate-private (`lib.rs` re-exports the c
 ## Design Tradeoffs
 
 - **Metadata-only zone maps vs. wire-embedded zone maps (self-contained `mmap` pages tradeoff):**
-  `FrseBlock::min_value()` and `FrseBlock::max_value()` compute and cache exact `(min, max)` bounds lazily in memory (`OnceLock`), and are **not** serialized inside the `FRSE` wire block header. In columnar storage engines (Parquet, Vortex, Iceberg, Lance), page-level min/max statistics live in an external footer/page-index so queries prune pages *before* reading or fetching them; storing raw `(min, max)` strings inside every block would duplicate that metadata, bloat blocks with long strings, and require an `O(N)` decode check during untrusted `from_bytes` to prevent forged bounds from causing pruning false negatives.
+  `FrseBlock::value_min()` and `FrseBlock::value_max()` compute and cache exact `(min, max)` bounds lazily in memory (`OnceLock`), and are **not** serialized inside the `FRSE` wire block header. In columnar storage engines (Parquet, Vortex, Iceberg, Lance), page-level min/max statistics live in an external footer/page-index so queries prune pages *before* reading or fetching them; storing raw `(min, max)` strings inside every block would duplicate that metadata, bloat blocks with long strings, and require an `O(N)` decode check during untrusted `from_bytes` to prevent forged bounds from causing pruning false negatives.
   The tradeoff is that standalone, self-contained `mmap`'d `FRSE` pages with no external footer cannot perform `O(1)` zero-decode `(min, max)` range pruning (clean `Direct` radix blocks still get `O(1)` zero-copy alphabet/skeleton pruning on `FrseBlockRef`). If standalone self-contained `mmap` page pruning becomes a primary use case, a reserved `ext_flags` bit (`3..=7`) can cleanly host an opt-in wire zone-map section (optionally with prefix-truncated bounds) without breaking existing `FRSE` v1 decoders.
 
 ## Core Invariants

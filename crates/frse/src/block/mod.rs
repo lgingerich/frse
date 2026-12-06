@@ -248,11 +248,11 @@ impl<'a> WholeDictionaryExport<'a> {
     /// Borrow dictionary entry `dictionary_id`.
     ///
     /// # Errors
-    /// Returns [`RowError::OutOfBounds`] if `dictionary_id >= self.dictionary_count()`.
+    /// Returns [`RowError::IdOutOfBounds`] if `dictionary_id >= self.dictionary_count()`.
     #[inline]
     pub fn value(&self, dictionary_id: u32) -> Result<&'a [u8], RowError> {
         if dictionary_id >= self.dictionary_count() {
-            return Err(RowError::out_of_bounds(dictionary_id));
+            return Err(RowError::id_out_of_bounds(dictionary_id));
         }
         let dictionary_id = dictionary_id as usize;
         let start = self.dictionary_offsets[dictionary_id] as usize;
@@ -277,11 +277,11 @@ impl<'a> WholeDictionaryExport<'a> {
     /// `O(1)` dictionary ID lookup for `row_id`.
     ///
     /// # Errors
-    /// Returns [`RowError::OutOfBounds`] if `row_id >= self.row_count()`.
+    /// Returns [`RowError::IdOutOfBounds`] if `row_id >= self.row_count()`.
     #[inline]
     pub fn id_at(&self, row_id: u32) -> Result<u32, RowError> {
         if row_id >= self.num_rows {
-            return Err(RowError::out_of_bounds(row_id));
+            return Err(RowError::id_out_of_bounds(row_id));
         }
         Ok(self.ids.get(row_id as usize))
     }
@@ -297,11 +297,11 @@ impl<'a> WholeDictionaryExport<'a> {
     /// Unpack dictionary IDs for `range` into `output` (`output.len() >= range.len()`).
     ///
     /// # Errors
-    /// Returns [`RowError::OutOfBounds`] if `range` is reversed or ends past `self.row_count()`,
-    /// and [`RowError::BufferTooSmall`] if `output.len() < range.len()`.
+    /// Returns [`RowError::RangeOutOfBounds`] if `range` is reversed or ends past
+    /// `self.row_count()`, and [`RowError::BufferTooSmall`] if `output.len() < range.len()`.
     pub fn unpack_ids_range(&self, range: Range<u32>, output: &mut [u32]) -> Result<(), RowError> {
         if range.start > range.end || range.end > self.num_rows {
-            return Err(RowError::out_of_bounds(range.end.max(range.start)));
+            return Err(RowError::range_out_of_bounds(&range));
         }
         let len = (range.end - range.start) as usize;
         if output.len() < len {
@@ -481,8 +481,8 @@ impl FrseCodec {
     ///
     /// # Errors
     /// Returns [`CodecError::LimitExceeded`] if `rows.len()` exceeds
-    /// [`MAX_BLOCK_ROWS`](crate::MAX_BLOCK_ROWS) or valid uncompressed bytes exceed
-    /// [`MAX_BLOCK_UNCOMPRESSED_BYTES`](crate::MAX_BLOCK_UNCOMPRESSED_BYTES).
+    /// [`BLOCK_ROWS_MAX`](crate::BLOCK_ROWS_MAX) or valid uncompressed bytes exceed
+    /// [`BLOCK_UNCOMPRESSED_BYTES_MAX`](crate::BLOCK_UNCOMPRESSED_BYTES_MAX).
     pub fn encode(&self, rows: &[&[u8]]) -> Result<FrseBlock, CodecError> {
         let rows_source = SliceRows::new(rows, None)?;
         Ok(FrseBlock::encode_source(
@@ -498,8 +498,8 @@ impl FrseCodec {
     ///
     /// # Errors
     /// Returns [`CodecError::LimitExceeded`] if block dimensions exceed
-    /// [`MAX_BLOCK_ROWS`](crate::MAX_BLOCK_ROWS) or
-    /// [`MAX_BLOCK_UNCOMPRESSED_BYTES`](crate::MAX_BLOCK_UNCOMPRESSED_BYTES).
+    /// [`BLOCK_ROWS_MAX`](crate::BLOCK_ROWS_MAX) or
+    /// [`BLOCK_UNCOMPRESSED_BYTES_MAX`](crate::BLOCK_UNCOMPRESSED_BYTES_MAX).
     pub fn encode_with_scratch(
         &self,
         rows: &[&[u8]],
@@ -518,8 +518,8 @@ impl FrseCodec {
     ///
     /// # Errors
     /// Returns [`CodecError::LimitExceeded`] if block dimensions exceed
-    /// [`MAX_BLOCK_ROWS`](crate::MAX_BLOCK_ROWS) or
-    /// [`MAX_BLOCK_UNCOMPRESSED_BYTES`](crate::MAX_BLOCK_UNCOMPRESSED_BYTES).
+    /// [`BLOCK_ROWS_MAX`](crate::BLOCK_ROWS_MAX) or
+    /// [`BLOCK_UNCOMPRESSED_BYTES_MAX`](crate::BLOCK_UNCOMPRESSED_BYTES_MAX).
     pub fn encode_with_seed(
         &self,
         rows: &[&[u8]],
@@ -539,8 +539,8 @@ impl FrseCodec {
     ///
     /// # Errors
     /// Returns [`CodecError::LimitExceeded`] if block dimensions exceed
-    /// [`MAX_BLOCK_ROWS`](crate::MAX_BLOCK_ROWS) or
-    /// [`MAX_BLOCK_UNCOMPRESSED_BYTES`](crate::MAX_BLOCK_UNCOMPRESSED_BYTES).
+    /// [`BLOCK_ROWS_MAX`](crate::BLOCK_ROWS_MAX) or
+    /// [`BLOCK_UNCOMPRESSED_BYTES_MAX`](crate::BLOCK_UNCOMPRESSED_BYTES_MAX).
     pub fn encode_with_seed_and_scratch(
         &self,
         rows: &[&[u8]],
@@ -565,8 +565,8 @@ impl FrseCodec {
     /// # Errors
     /// Returns [`CodecError::InvalidInput`] if `validity` is shorter than `ceil(rows.len() / 8)`
     /// bytes, or [`CodecError::LimitExceeded`] if block dimensions exceed
-    /// [`MAX_BLOCK_ROWS`](crate::MAX_BLOCK_ROWS) or
-    /// [`MAX_BLOCK_UNCOMPRESSED_BYTES`](crate::MAX_BLOCK_UNCOMPRESSED_BYTES).
+    /// [`BLOCK_ROWS_MAX`](crate::BLOCK_ROWS_MAX) or
+    /// [`BLOCK_UNCOMPRESSED_BYTES_MAX`](crate::BLOCK_UNCOMPRESSED_BYTES_MAX).
     pub fn encode_nullable(
         &self,
         rows: &[&[u8]],
@@ -610,8 +610,8 @@ impl FrseCodec {
     /// # Errors
     /// Returns [`CodecError::InvalidInput`] if offsets are negative, non-monotonic, or out of
     /// bounds of `data`, or if `validity` is too short; returns [`CodecError::LimitExceeded`] if
-    /// row count exceeds [`MAX_BLOCK_ROWS`](crate::MAX_BLOCK_ROWS) or valid byte volume exceeds
-    /// [`MAX_BLOCK_UNCOMPRESSED_BYTES`](crate::MAX_BLOCK_UNCOMPRESSED_BYTES).
+    /// row count exceeds [`BLOCK_ROWS_MAX`](crate::BLOCK_ROWS_MAX) or valid byte volume exceeds
+    /// [`BLOCK_UNCOMPRESSED_BYTES_MAX`](crate::BLOCK_UNCOMPRESSED_BYTES_MAX).
     pub fn encode_offsets<O: ColumnOffset>(
         &self,
         data: &[u8],
@@ -990,8 +990,9 @@ pub(super) enum BlockData {
 ///
 /// # Errors
 ///
-/// Every method taking a `row_id` (or `left_row_id` / `right_row_id`) returns [`RowError::OutOfBounds`] if it is
-/// `>= self.row_count()`. No caller-supplied id or buffer makes these methods panic.
+/// Every method taking a `row_id` (or `left_row_id` / `right_row_id`) returns
+/// [`RowError::IdOutOfBounds`] if it is `>= self.row_count()`. No caller-supplied id or buffer
+/// makes these methods panic.
 #[derive(Debug)]
 pub struct FrseBlock {
     pub(super) num_rows: u32,
@@ -1088,11 +1089,11 @@ impl FrseBlock {
     /// Returns `true` iff `row_id` is non-null (`O(1)`).
     ///
     /// # Errors
-    /// Returns [`RowError::OutOfBounds`] if `row_id >= self.row_count()`.
+    /// Returns [`RowError::IdOutOfBounds`] if `row_id >= self.row_count()`.
     #[inline(always)]
     pub fn is_valid(&self, row_id: u32) -> Result<bool, RowError> {
         if row_id >= self.num_rows {
-            return Err(RowError::out_of_bounds(row_id));
+            return Err(RowError::id_out_of_bounds(row_id));
         }
         Ok(is_valid_bit(self.validity.as_deref(), row_id as usize))
     }
@@ -1100,7 +1101,7 @@ impl FrseBlock {
     /// Returns `true` iff `row_id` is `NULL` (`O(1)`).
     ///
     /// # Errors
-    /// Returns [`RowError::OutOfBounds`] if `row_id >= self.row_count()`.
+    /// Returns [`RowError::IdOutOfBounds`] if `row_id >= self.row_count()`.
     #[inline(always)]
     pub fn is_null(&self, row_id: u32) -> Result<bool, RowError> {
         Ok(!self.is_valid(row_id)?)
@@ -1208,7 +1209,7 @@ impl FrseBlock {
     /// Maximum uncompressed row byte length in this block (useful for sizing scratch buffers).
     #[inline]
     #[must_use]
-    pub fn max_row_len(&self) -> u32 {
+    pub fn row_len_max(&self) -> u32 {
         match &self.data {
             BlockData::WholeDictionary { anchors, .. } => anchors.max_len,
             // A zero-row block has no rows, so its longest row is 0 bytes.

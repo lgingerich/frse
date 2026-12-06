@@ -127,7 +127,7 @@ impl<'a> FrseBlockRef<'a> {
     ///
     /// Requires the block to carry a trailing CRC32C checksum (`EXT_HAS_CHECKSUM`), returning
     /// [`CodecError::MissingChecksum`] if absent or [`CodecError::ChecksumMismatch`] on corruption.
-    /// Enforces [`DecodeLimits::max_rows`] immediately and retains [`DecodeLimits`] for any
+    /// Enforces [`DecodeLimits::rows_max`] immediately and retains [`DecodeLimits`] for any
     /// subsequent materialization via [`Self::as_block`] or [`Self::to_owned_block`]. Skips the
     /// `O(N)` per-row canonical validation scan and avoids allocating the symbol dictionary so
     /// metadata, [`Self::total_raw_bytes`], alphabet pruning, and `O(1)` borrowed random access
@@ -147,7 +147,7 @@ impl<'a> FrseBlockRef<'a> {
     /// symbol-dictionary allocation).
     ///
     /// Intended for storage pages already integrity-verified by the caller's page cache or
-    /// filesystem (e.g. Parquet/Vortex page checksums). Enforces [`DecodeLimits::max_rows`]
+    /// filesystem (e.g. Parquet/Vortex page checksums). Enforces [`DecodeLimits::rows_max`]
     /// immediately and retains [`DecodeLimits`] for any subsequent materialization, while
     /// skipping full per-row canonical validation until/unless [`Self::as_block`] runs.
     pub fn from_bytes_trusted(
@@ -171,9 +171,9 @@ impl<'a> FrseBlockRef<'a> {
             anchor_front_coded,
             body,
         } = header;
-        if num_rows > options.limits.max_rows {
+        if num_rows > options.limits.rows_max {
             return Err(CodecError::LimitExceeded {
-                detail: "num_rows exceeds DecodeLimits::max_rows",
+                detail: "num_rows exceeds DecodeLimits::rows_max",
             });
         }
         let external_seed = options.external_seed;
@@ -379,11 +379,11 @@ impl<'a> FrseBlockRef<'a> {
     /// Strict `O(1)` validity check directly over the borrowed validity bitmap.
     ///
     /// # Errors
-    /// Returns [`RowError::OutOfBounds`] if `row_id >= self.row_count()`.
+    /// Returns [`RowError::IdOutOfBounds`] if `row_id >= self.row_count()`.
     #[inline(always)]
     pub fn is_valid(&self, row_id: u32) -> Result<bool, RowError> {
         if row_id >= self.num_rows {
-            return Err(RowError::out_of_bounds(row_id));
+            return Err(RowError::id_out_of_bounds(row_id));
         }
         Ok(is_valid_bit(self.validity, row_id as usize))
     }
@@ -391,7 +391,7 @@ impl<'a> FrseBlockRef<'a> {
     /// Strict `O(1)` null check directly over the borrowed validity bitmap.
     ///
     /// # Errors
-    /// Returns [`RowError::OutOfBounds`] if `row_id >= self.row_count()`.
+    /// Returns [`RowError::IdOutOfBounds`] if `row_id >= self.row_count()`.
     #[inline(always)]
     pub fn is_null(&self, row_id: u32) -> Result<bool, RowError> {
         Ok(!self.is_valid(row_id)?)
@@ -629,7 +629,7 @@ impl<'a> FrseBlockRef<'a> {
     /// slice on all `Direct`, `Stride8Prefix`, and `PrefixDictionary` blocks).
     pub fn byte_len(&self, row_id: u32) -> Result<u32, CodecError> {
         if row_id >= self.num_rows {
-            return Err(RowError::out_of_bounds(row_id).into());
+            return Err(RowError::id_out_of_bounds(row_id).into());
         }
         if let Some(row_lens) = self.metadata.borrowed_row_lens() {
             return row_lens.get(row_id as usize);
@@ -649,7 +649,7 @@ impl<'a> FrseBlockRef<'a> {
         output: &mut [u8],
     ) -> Result<Option<u32>, CodecError> {
         if row_id >= self.num_rows {
-            return Err(RowError::out_of_bounds(row_id).into());
+            return Err(RowError::id_out_of_bounds(row_id).into());
         }
         if !is_valid_bit(self.validity, row_id as usize) {
             return Ok(None);

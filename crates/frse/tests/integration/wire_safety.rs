@@ -1249,7 +1249,7 @@ fn row_eq_handles_non_canonical_sym_tokenizations() {
 /// - Roundtrips byte-exact (both raw-suffix and Symbol-compressed-suffix variants) with
 ///   `compressed_bytes() == to_bytes().len()` and full `FrseBlockRef` zero-copy parity
 /// - Rejects `anchor_count < 2`, `lcp > prev_len`/`cur_len`, non-canonical LCP (`prev[lcp] == suf[0]`),
-///   unsorted/duplicate suffixes, and decompression bombs exceeding `DecodeLimits::max_decoded_bytes`.
+///   unsorted/duplicate suffixes, and decompression bombs exceeding `DecodeLimits::decoded_bytes_max`.
 #[test]
 fn front_coded_whole_dictionary_roundtrip_and_wire_safety() {
     use frse::{DecodeLimits, FrseBlockRef};
@@ -1416,7 +1416,7 @@ fn front_coded_whole_dictionary_roundtrip_and_wire_safety() {
         corrupt("WholeDictionary anchor table is not canonically strictly sorted")
     );
 
-    // 6. Front-coding decompression bomb rejected by DecodeLimits::max_decoded_bytes BEFORE allocation.
+    // 6. Front-coding decompression bomb rejected by DecodeLimits::decoded_bytes_max BEFORE allocation.
     //    200 anchors of length 250 each (= 50,000 raw anchor bytes) encoded with only ~450 wire bytes!
     let mut bomb_lens = vec![250u8; 200];
     bomb_lens[0] = 249;
@@ -1426,13 +1426,13 @@ fn front_coded_whole_dictionary_roundtrip_and_wire_safety() {
         bomb_suf.push(idx);
     }
     let bomb_wire = build_fc_wire(&bomb_lens, &bomb_lcps, &bomb_suf);
-    let tight = ReadOptions::new().with_limits(DecodeLimits::new().with_max_decoded_bytes(4_096));
+    let tight = ReadOptions::new().with_limits(DecodeLimits::new().with_decoded_bytes_max(4_096));
     assert!(matches!(
         FrseBlock::from_bytes(&bomb_wire, &tight),
         Err(CodecError::LimitExceeded { .. })
     ));
 
-    // 7. Non-front-coded anchor table exceeding DecodeLimits::max_decoded_bytes is also rejected
+    // 7. Non-front-coded anchor table exceeding DecodeLimits::decoded_bytes_max is also rejected
     //    before allocating/decoding AnchorTable::data (even when num_rows = 1 references only a
     //    tiny anchor and another unreferenced anchor inflates raw_anchor_bytes).
     let mut non_fc_wire = Vec::new();
@@ -1458,7 +1458,7 @@ fn front_coded_whole_dictionary_roundtrip_and_wire_safety() {
     non_fc_wire.push(1); // const bitmap bit 0 set
     non_fc_wire.push(0); // const id = 0
     non_fc_wire.extend_from_slice(&0u32.to_le_bytes()); // packed_len = 0
-    // Under default limits it parses cleanly (total_raw_bytes = 1), while tight max_decoded_bytes
+    // Under default limits it parses cleanly (total_raw_bytes = 1), while tight decoded_bytes_max
     // rejects raw_anchor_bytes = 8,193 before allocating the anchor buffer.
     assert_eq!(
         FrseBlock::from_bytes(&non_fc_wire, &ReadOptions::default())

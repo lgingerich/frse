@@ -34,9 +34,9 @@ mod wire_golden;
 mod wire_safety;
 
 /// Build a [`frse::CodecConfig`] from values the test knows are in range.
-fn test_config(max_symbols: u16, train_rounds: u8) -> frse::CodecConfig {
+fn test_config(symbols_max: u16, train_rounds: u8) -> frse::CodecConfig {
     frse::CodecConfig::default()
-        .with_max_symbols(max_symbols)
+        .with_symbols_max(symbols_max)
         .and_then(|config| config.with_train_rounds(train_rounds))
         .unwrap()
 }

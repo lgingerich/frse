@@ -27,11 +27,11 @@ impl FrseBlock {
     /// Exact uncompressed byte length of `row_id` in strict `O(1)` time (`0` for `NULL` rows).
     ///
     /// # Errors
-    /// Returns [`RowError::OutOfBounds`] if `row_id >= self.row_count()`.
+    /// Returns [`RowError::IdOutOfBounds`] if `row_id >= self.row_count()`.
     #[inline(always)]
     pub fn byte_len(&self, row_id: u32) -> Result<u32, RowError> {
         if row_id >= self.num_rows {
-            return Err(RowError::out_of_bounds(row_id));
+            return Err(RowError::id_out_of_bounds(row_id));
         }
         Ok(narrow(self.row_byte_len(row_id as usize)))
     }
@@ -53,7 +53,7 @@ impl FrseBlock {
     /// `NULL`), `O(1)` length reject, 1-hop anchor prefix short-circuit, and token early exit.
     ///
     /// # Errors
-    /// Returns [`RowError::OutOfBounds`] if `row_id >= self.row_count()`.
+    /// Returns [`RowError::IdOutOfBounds`] if `row_id >= self.row_count()`.
     #[inline]
     pub fn eq(&self, row_id: u32, needle: &[u8]) -> Result<bool, RowError> {
         Ok(self.is_valid(row_id)? && self.eq_valid(row_id as usize, needle))
@@ -63,7 +63,7 @@ impl FrseBlock {
     /// `NULL`).
     ///
     /// # Errors
-    /// Returns [`RowError::OutOfBounds`] if `row_id >= self.row_count()`.
+    /// Returns [`RowError::IdOutOfBounds`] if `row_id >= self.row_count()`.
     #[inline]
     pub fn ne(&self, row_id: u32, needle: &[u8]) -> Result<bool, RowError> {
         Ok(self.is_valid(row_id)? && !self.eq_valid(row_id as usize, needle))
@@ -150,7 +150,8 @@ impl FrseBlock {
     /// `left_row_id == right_row_id`).
     ///
     /// # Errors
-    /// Returns [`RowError::OutOfBounds`] if `left_row_id` or `right_row_id` is `>= self.row_count()`.
+    /// Returns [`RowError::IdOutOfBounds`] if `left_row_id` or `right_row_id` is
+    /// `>= self.row_count()`.
     #[inline]
     pub fn row_eq(&self, left_row_id: u32, right_row_id: u32) -> Result<bool, RowError> {
         // `&`, not `&&`: both ids are bounds-checked even when the first row is `NULL`.
@@ -229,7 +230,7 @@ impl FrseBlock {
     /// `None` if `row_id` is `NULL`.
     ///
     /// # Errors
-    /// Returns [`RowError::OutOfBounds`] if `row_id >= self.row_count()`.
+    /// Returns [`RowError::IdOutOfBounds`] if `row_id >= self.row_count()`.
     #[inline]
     pub fn hash_row(&self, row_id: u32) -> Result<Option<u64>, RowError> {
         if !self.is_valid(row_id)? {
@@ -354,7 +355,7 @@ impl FrseBlock {
                         &mut decoded_buf,
                         &mut batch_offsets,
                     )
-                    .expect("batch_start < batch_end <= num_rows, so decode_range never reports OutOfBounds");
+                    .expect("batch_start < batch_end <= num_rows, so decode_range cannot reject the range");
                     for local_row in 0..(batch_end - batch_start) {
                         let row_idx = batch_start + local_row;
                         if !is_valid_bit(validity, row_idx) {
@@ -375,7 +376,7 @@ impl FrseBlock {
     /// is `NULL`), anchor short-circuit, and early exit.
     ///
     /// # Errors
-    /// Returns [`RowError::OutOfBounds`] if `row_id >= self.row_count()`.
+    /// Returns [`RowError::IdOutOfBounds`] if `row_id >= self.row_count()`.
     #[inline]
     pub fn starts_with(&self, row_id: u32, prefix_needle: &[u8]) -> Result<bool, RowError> {
         Ok(self.is_valid(row_id)? && self.starts_with_valid(row_id as usize, prefix_needle))
@@ -456,7 +457,7 @@ impl FrseBlock {
     /// is `NULL`) and `O(|suffix|)` backward token early exit on `Symbol` blocks.
     ///
     /// # Errors
-    /// Returns [`RowError::OutOfBounds`] if `row_id >= self.row_count()`.
+    /// Returns [`RowError::IdOutOfBounds`] if `row_id >= self.row_count()`.
     #[inline]
     pub fn ends_with(&self, row_id: u32, suffix_needle: &[u8]) -> Result<bool, RowError> {
         Ok(self.is_valid(row_id)? && self.ends_with_valid(row_id as usize, suffix_needle))
@@ -587,7 +588,7 @@ impl FrseBlock {
     /// anchor short-circuit and token early exit.
     ///
     /// # Errors
-    /// Returns [`RowError::OutOfBounds`] if `row_id >= self.row_count()`.
+    /// Returns [`RowError::IdOutOfBounds`] if `row_id >= self.row_count()`.
     #[inline]
     pub fn compare_bound(&self, row_id: u32, bound: &[u8]) -> Result<Option<Ordering>, RowError> {
         Ok(self
@@ -671,7 +672,7 @@ impl FrseBlock {
     /// Exact lexicographic less-than check `row < bound` (`false` if `NULL`).
     ///
     /// # Errors
-    /// Returns [`RowError::OutOfBounds`] if `row_id >= self.row_count()`.
+    /// Returns [`RowError::IdOutOfBounds`] if `row_id >= self.row_count()`.
     #[inline]
     pub fn lt(&self, row_id: u32, bound: &[u8]) -> Result<bool, RowError> {
         Ok(self.compare_bound(row_id, bound)? == Some(Ordering::Less))
@@ -680,7 +681,7 @@ impl FrseBlock {
     /// Exact lexicographic less-than-or-equal check `row <= bound` (`false` if `NULL`).
     ///
     /// # Errors
-    /// Returns [`RowError::OutOfBounds`] if `row_id >= self.row_count()`.
+    /// Returns [`RowError::IdOutOfBounds`] if `row_id >= self.row_count()`.
     #[inline]
     pub fn le(&self, row_id: u32, bound: &[u8]) -> Result<bool, RowError> {
         Ok(matches!(
@@ -692,7 +693,7 @@ impl FrseBlock {
     /// Exact lexicographic greater-than check `row > bound` (`false` if `NULL`).
     ///
     /// # Errors
-    /// Returns [`RowError::OutOfBounds`] if `row_id >= self.row_count()`.
+    /// Returns [`RowError::IdOutOfBounds`] if `row_id >= self.row_count()`.
     #[inline]
     pub fn gt(&self, row_id: u32, bound: &[u8]) -> Result<bool, RowError> {
         Ok(self.compare_bound(row_id, bound)? == Some(Ordering::Greater))
@@ -701,7 +702,7 @@ impl FrseBlock {
     /// Exact lexicographic greater-than-or-equal check `row >= bound` (`false` if `NULL`).
     ///
     /// # Errors
-    /// Returns [`RowError::OutOfBounds`] if `row_id >= self.row_count()`.
+    /// Returns [`RowError::IdOutOfBounds`] if `row_id >= self.row_count()`.
     #[inline]
     pub fn ge(&self, row_id: u32, bound: &[u8]) -> Result<bool, RowError> {
         Ok(matches!(
@@ -713,7 +714,8 @@ impl FrseBlock {
     /// Exact lexicographic comparison between two rows in this block (`None` if either is `NULL`).
     ///
     /// # Errors
-    /// Returns [`RowError::OutOfBounds`] if `left_row_id` or `right_row_id` is `>= self.row_count()`.
+    /// Returns [`RowError::IdOutOfBounds`] if `left_row_id` or `right_row_id` is
+    /// `>= self.row_count()`.
     #[inline]
     pub fn compare_rows(
         &self,
@@ -739,7 +741,7 @@ impl FrseBlock {
     /// Exact single-row substring check `row.contains(needle)` (`false` if `row_id` is `NULL`).
     ///
     /// # Errors
-    /// Returns [`RowError::OutOfBounds`] if `row_id >= self.row_count()`.
+    /// Returns [`RowError::IdOutOfBounds`] if `row_id >= self.row_count()`.
     #[inline]
     pub fn contains(&self, row_id: u32, needle: &[u8]) -> Result<bool, RowError> {
         if !self.is_valid(row_id)? {

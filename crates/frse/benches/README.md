@@ -28,7 +28,7 @@ cargo bench --bench frse -- real --split real92 --filter url --csv /tmp/urls.csv
 # Compressed-domain queries (eq, starts_with, lt, contains) vs official C++ FSST-8 & OnPair16
 cargo bench --bench frse -- queries
 
-# CodecConfig (max_symbols / train_rounds) sweep & cross-page SeedDictionary (@ 64 KB pages)
+# CodecConfig (symbols_max / train_rounds) sweep & cross-page SeedDictionary (@ 64 KB pages)
 cargo bench --bench frse -- configs
 
 # Run official_synth, queries, and configs in sequence

@@ -160,8 +160,8 @@ fn frse_block_ref_zero_copy_fast_paths_and_full_parity() {
 
         // Zone-map stats & filters live on the block materialized once via `as_block`.
         let materialized = block_ref.as_block().unwrap();
-        assert_eq!(materialized.min_value(), uuid_block.min_value());
-        assert_eq!(materialized.max_value(), uuid_block.max_value());
+        assert_eq!(materialized.value_min(), uuid_block.value_min());
+        assert_eq!(materialized.value_max(), uuid_block.value_max());
         let mut ref_bitmap = Vec::new();
         let mut owned_bitmap = Vec::new();
         materialized
@@ -240,10 +240,10 @@ fn frse_block_ref_zero_copy_fast_paths_and_full_parity() {
             .unwrap();
     assert!(!seeded_ref.is_materialized());
     assert_eq!(
-        seeded_ref.as_block().unwrap().min_value(),
-        seeded_block.min_value()
+        seeded_ref.as_block().unwrap().value_min(),
+        seeded_block.value_min()
     );
-    let mut dst = vec![0u8; seeded_block.max_row_len() as usize];
+    let mut dst = vec![0u8; seeded_block.row_len_max() as usize];
     for row_idx in [0u32, 17, 255] {
         let decoded_len = seeded_ref
             .decode_row_exact(row_idx, &mut dst)
@@ -283,8 +283,8 @@ fn golden_binary_wire_vectors_match_spec() {
     );
     let v2_roundtrip = FrseBlock::from_bytes(&v2_golden, &ReadOptions::default()).unwrap();
     assert_eq!(v2_roundtrip.null_count(), 1);
-    assert_eq!(v2_roundtrip.min_value(), Some(b"bye".as_slice()));
-    assert_eq!(v2_roundtrip.max_value(), Some(b"hi".as_slice()));
+    assert_eq!(v2_roundtrip.value_min(), Some(b"bye".as_slice()));
+    assert_eq!(v2_roundtrip.value_max(), Some(b"hi".as_slice()));
     let mut row = Vec::new();
     assert!(v2_roundtrip.decode_row(0, &mut row).unwrap());
     assert_eq!(row, b"hi");

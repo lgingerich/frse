@@ -1136,7 +1136,7 @@ pub fn run_real(args: &[String]) {
     } else {
         cap_mb * 1024 * 1024
     };
-    let max_symbols: u16 = args
+    let symbols_max: u16 = args
         .windows(2)
         .find(|p| p[0] == "--max-symbols")
         .and_then(|p| p[1].parse().ok())
@@ -1158,10 +1158,10 @@ pub fn run_real(args: &[String]) {
         .map(|p| p[1].clone());
 
     let Ok(config) = CodecConfig::default()
-        .with_max_symbols(max_symbols)
+        .with_symbols_max(symbols_max)
         .and_then(|cfg| cfg.with_train_rounds(train_rounds))
     else {
-        eprintln!("Invalid CodecConfig: max_symbols={max_symbols}, train_rounds={train_rounds}");
+        eprintln!("Invalid CodecConfig: symbols_max={symbols_max}, train_rounds={train_rounds}");
         return;
     };
 
@@ -1218,7 +1218,7 @@ pub fn run_real(args: &[String]) {
         } else {
             cap_mb.to_string()
         },
-        max_symbols,
+        symbols_max,
         train_rounds,
         use_seed,
     );

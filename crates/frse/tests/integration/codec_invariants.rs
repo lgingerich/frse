@@ -676,8 +676,8 @@ fn filter_eq_prefix_dict_and_direct_sym_early_verdicts() {
     }
     let sym_refs: Vec<&[u8]> = sym_storage.iter().map(Vec::as_slice).collect();
 
-    for (max_symbols, expected_width) in [(256u16, SymbolWidth::U8), (2048u16, SymbolWidth::U12)] {
-        let config = crate::test_config(max_symbols, 4);
+    for (symbols_max, expected_width) in [(256u16, SymbolWidth::U8), (2048u16, SymbolWidth::U12)] {
+        let config = crate::test_config(symbols_max, 4);
         let block = FrseCodec::with_config(config).encode(&sym_refs).unwrap();
         assert_eq!(block.anchor_mode(), AnchorMode::Direct);
         assert_eq!(block.residual_mode(), ResidualMode::Symbol);

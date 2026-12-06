@@ -68,10 +68,10 @@ impl Case {
         let u = &mut Unstructured::new(header);
         // First, so a seed generator can choose it by setting bit 0 of byte 0.
         let literal: bool = u.arbitrary()?;
-        let max_symbols = u.int_in_range(CodecConfig::MAX_SYMBOLS_RANGE)?;
+        let symbols_max = u.int_in_range(CodecConfig::SYMBOLS_MAX_RANGE)?;
         let train_rounds = u.int_in_range(CodecConfig::TRAIN_ROUNDS_RANGE)?;
         let config = CodecConfig::default()
-            .with_max_symbols(max_symbols)
+            .with_symbols_max(symbols_max)
             .and_then(|config| config.with_train_rounds(train_rounds))
             .expect("values come from the documented ranges")
             .with_checksum(u.arbitrary()?);

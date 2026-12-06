@@ -38,7 +38,7 @@ class AnchorSample:
     chunks: list[list[bytes]]
     sampled_rows: int
     sampled_bytes: int
-    max_row_len: int
+    row_len_max: int
     constant_chunks: int
     unique_rows: list[bytes]
     unique_bytes: int
@@ -79,7 +79,7 @@ def collect_anchor_sample(rows: list[bytes]) -> AnchorSample:
 
     sampled_rows = 0
     sampled_bytes = 0
-    max_row_len = 0
+    row_len_max = 0
     constant_chunks = 0
 
     # Map distinct row -> [last_chunk_idx, chunk_incidence_count]
@@ -100,7 +100,7 @@ def collect_anchor_sample(rows: list[bytes]) -> AnchorSample:
         for row in chunk:
             sampled_rows += 1
             sampled_bytes += len(row)
-            max_row_len = max(max_row_len, len(row))
+            row_len_max = max(row_len_max, len(row))
             entry = incidence.get(row)
             if entry is None:
                 incidence[row] = [chunk_idx, 1]
@@ -130,7 +130,7 @@ def collect_anchor_sample(rows: list[bytes]) -> AnchorSample:
         chunks=chunks,
         sampled_rows=sampled_rows,
         sampled_bytes=sampled_bytes,
-        max_row_len=max_row_len,
+        row_len_max=row_len_max,
         constant_chunks=constant_chunks,
         unique_rows=unique_rows,
         unique_bytes=unique_bytes,

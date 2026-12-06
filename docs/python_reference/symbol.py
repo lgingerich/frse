@@ -107,7 +107,7 @@ def train_symbol_table(
     rows: list[bytes],
     extra: list[bytes] | None = None,
     target_raw_bytes: int = 0,
-    max_symbols: int = 4096,
+    symbols_max: int = 4096,
     train_rounds: int = 4,
     max_phrase_len: int = 16,
 ) -> SymbolTable | None:
@@ -144,8 +144,8 @@ def train_symbol_table(
     # Generation 0: mandatory single-byte fallback symbols (guarantees zero escapes!)
     phrases: list[bytes] = [bytes([byte]) for byte in present_bytes]
     # Scale dictionary size with block size so small blocks don't overpay dictionary overhead
-    block_cap = max(256, min(max_symbols, total_raw // 40))
-    allow_u12 = max_symbols > 256
+    block_cap = max(256, min(symbols_max, total_raw // 40))
+    allow_u12 = symbols_max > 256
 
     for round_idx in range(train_rounds):
         # Step 1: Tokenize samples under current generation and count solo + adjacent-pair usage

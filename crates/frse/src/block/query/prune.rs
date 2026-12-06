@@ -1,7 +1,7 @@
 //! Block-level pruning metadata and zero-false-negative pruning predicates:
 //! - Exact `(min, max)` zone maps over non-null rows, computed lazily once and cached in memory
 //!   via `OnceLock` (hosts with external footers such as Parquet/Vortex/Iceberg can read
-//!   [`FrseBlock::min_value`] / [`FrseBlock::max_value`] at encode time and persist them in their
+//!   [`FrseBlock::value_min`] / [`FrseBlock::value_max`] at encode time and persist them in their
 //!   own page index).
 //! - Clean `Direct` radix alphabet (`Alphabet16` / `Alphabet64`) and `SkeletonTemplate` character-set /
 //!   format rejection in `O(1)`.
@@ -22,7 +22,7 @@ impl FrseBlock {
     /// statistics without duplicating raw strings inside the `FRSE` block header.
     #[inline]
     #[must_use]
-    pub fn min_value(&self) -> Option<&[u8]> {
+    pub fn value_min(&self) -> Option<&[u8]> {
         self.zone_map_bounds().map(|(min_val, _)| min_val)
     }
 
@@ -32,7 +32,7 @@ impl FrseBlock {
     /// Lazily computed once and cached in memory.
     #[inline]
     #[must_use]
-    pub fn max_value(&self) -> Option<&[u8]> {
+    pub fn value_max(&self) -> Option<&[u8]> {
         self.zone_map_bounds().map(|(_, max_val)| max_val)
     }
 
@@ -150,9 +150,7 @@ impl FrseBlock {
                 &mut decoded_buf,
                 &mut batch_offsets,
             )
-            .expect(
-                "batch_start < batch_end <= num_rows, so decode_range never reports OutOfBounds",
-            );
+            .expect("batch_start < batch_end <= num_rows, so decode_range cannot reject the range");
             for local_row in 0..(batch_end - batch_start) {
                 if !is_valid_bit(validity, batch_start + local_row) {
                     continue;
@@ -334,7 +332,7 @@ impl FrseBlock {
 }
 
 /// Track the minimum and maximum anchor IDs referenced by at least one valid row so a NULL-only
-/// `""` placeholder (or unreferenced wire anchor) never skews `min_value()` / `max_value()`.
+/// `""` placeholder (or unreferenced wire anchor) never skews `value_min()` / `value_max()`.
 /// Because `WholeDictionary` anchors are strictly sorted, ID order equals lexicographic byte order
 /// (zero allocations, zero byte comparisons).
 fn compute_zone_map_whole_dictionary(

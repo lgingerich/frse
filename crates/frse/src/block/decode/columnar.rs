@@ -336,8 +336,8 @@ impl FrseBlock {
     /// and 0-based `row_offsets` without decompressing the rest of the block.
     ///
     /// # Errors
-    /// Returns [`CodecError::Row`] wrapping [`RowError::OutOfBounds`] if `range.start > range.end` or
-    /// `range.end > self.row_count()`.
+    /// Returns [`CodecError::Row`] wrapping [`RowError::RangeOutOfBounds`] if
+    /// `range.start > range.end` or `range.end > self.row_count()`.
     pub fn decode_range(
         &self,
         range: Range<u32>,
@@ -345,7 +345,7 @@ impl FrseBlock {
         row_offsets: &mut Vec<u32>,
     ) -> Result<(), CodecError> {
         if range.start > range.end || range.end > self.num_rows {
-            return Err(RowError::out_of_bounds(range.end.max(range.start)).into());
+            return Err(RowError::range_out_of_bounds(&range).into());
         }
         if range.is_empty() {
             output.clear();
@@ -414,14 +414,15 @@ impl FrseBlock {
     /// bytes to `output`), or `Ok(false)` if all rows in `range` are non-null (clearing `output`).
     ///
     /// # Errors
-    /// Returns [`CodecError::Row`] wrapping [`RowError::OutOfBounds`] if `range` is output of bounds.
+    /// Returns [`CodecError::Row`] wrapping [`RowError::RangeOutOfBounds`] if `range` is reversed
+    /// or ends past `self.row_count()`.
     pub fn copy_validity_range(
         &self,
         range: Range<u32>,
         output: &mut Vec<u8>,
     ) -> Result<bool, CodecError> {
         if range.start > range.end || range.end > self.num_rows {
-            return Err(RowError::out_of_bounds(range.end.max(range.start)).into());
+            return Err(RowError::range_out_of_bounds(&range).into());
         }
         Ok(copy_validity_range(
             self.validity.as_deref(),
@@ -439,8 +440,9 @@ impl FrseBlock {
     /// hoisting SIMD dispatch, LUT registers, and prefix cursors **once** across the entire batch.
     ///
     /// # Errors
-    /// Returns [`CodecError::Row`] wrapping [`RowError::OutOfBounds`] if any index `>= self.row_count()`, or
-    /// [`CodecError::OffsetOverflow`] if the materialized output exceeds `u32::MAX` bytes.
+    /// Returns [`CodecError::Row`] wrapping [`RowError::IdOutOfBounds`] if any index
+    /// `>= self.row_count()`, or [`CodecError::OffsetOverflow`] if the materialized output exceeds
+    /// `u32::MAX` bytes.
     pub fn decode_indices(
         &self,
         indices: &[u32],
@@ -452,7 +454,7 @@ impl FrseBlock {
         let mut total_u64 = 0u64;
         for &row_u32 in indices {
             if row_u32 >= self.num_rows {
-                return Err(RowError::out_of_bounds(row_u32).into());
+                return Err(RowError::id_out_of_bounds(row_u32).into());
             }
             total_u64 += self.row_byte_len(row_u32 as usize) as u64;
             if total_u64 > u64::from(u32::MAX) {
@@ -531,7 +533,8 @@ impl FrseBlock {
     /// valid (clearing `output`).
     ///
     /// # Errors
-    /// Returns [`CodecError::Row`] wrapping [`RowError::OutOfBounds`] if any index `>= self.row_count()`.
+    /// Returns [`CodecError::Row`] wrapping [`RowError::IdOutOfBounds`] if any index
+    /// `>= self.row_count()`.
     pub fn copy_validity_indices(
         &self,
         indices: &[u32],
@@ -539,7 +542,7 @@ impl FrseBlock {
     ) -> Result<bool, CodecError> {
         for &row_u32 in indices {
             if row_u32 >= self.num_rows {
-                return Err(RowError::out_of_bounds(row_u32).into());
+                return Err(RowError::id_out_of_bounds(row_u32).into());
             }
         }
         Ok(copy_validity_indices(

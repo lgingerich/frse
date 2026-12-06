@@ -40,7 +40,7 @@ use crate::util::{narrow, u64_to_usize};
 /// let wire = FrseCodec::default().encode(&rows)?.to_bytes();
 ///
 /// let opts = ReadOptions::default()
-///     .with_limits(DecodeLimits::default().with_max_decoded_bytes(64 << 20));
+///     .with_limits(DecodeLimits::default().with_decoded_bytes_max(64 << 20));
 /// let block = FrseBlock::from_bytes(&wire, &opts)?;
 /// assert_eq!(block.row_count(), 2);
 /// # Ok::<(), frse::CodecError>(())
@@ -86,19 +86,19 @@ impl<'a> ReadOptions<'a> {
         self
     }
 
-    /// Convenience setter for [`DecodeLimits::with_max_rows`].
+    /// Convenience setter for [`DecodeLimits::with_rows_max`].
     #[inline]
     #[must_use]
-    pub const fn with_max_rows(mut self, max_rows: u32) -> Self {
-        self.limits = self.limits.with_max_rows(max_rows);
+    pub const fn with_rows_max(mut self, rows_max: u32) -> Self {
+        self.limits = self.limits.with_rows_max(rows_max);
         self
     }
 
-    /// Convenience setter for [`DecodeLimits::with_max_decoded_bytes`].
+    /// Convenience setter for [`DecodeLimits::with_decoded_bytes_max`].
     #[inline]
     #[must_use]
-    pub const fn with_max_decoded_bytes(mut self, max_decoded_bytes: u32) -> Self {
-        self.limits = self.limits.with_max_decoded_bytes(max_decoded_bytes);
+    pub const fn with_decoded_bytes_max(mut self, decoded_bytes_max: u32) -> Self {
+        self.limits = self.limits.with_decoded_bytes_max(decoded_bytes_max);
         self
     }
 
@@ -460,13 +460,13 @@ impl FrseBlock {
         let header = parse_header_and_verify_checksum(bytes)?;
         let flags = header.flags;
         let limits = options.limits;
-        if header.num_rows > limits.max_rows {
+        if header.num_rows > limits.rows_max {
             return Err(CodecError::LimitExceeded {
-                detail: "num_rows exceeds DecodeLimits::max_rows",
+                detail: "num_rows exceeds DecodeLimits::rows_max",
             });
         }
         let num_rows = header.num_rows as usize;
-        let max_decoded_bytes = limits.max_decoded_bytes as usize;
+        let decoded_bytes_max = limits.decoded_bytes_max as usize;
 
         let mut reader = WireReader::new(header.body);
         let _header_bytes = reader.read_bytes(WIRE_HEADER_BYTES)?;
@@ -500,7 +500,7 @@ impl FrseBlock {
                 num_rows,
                 flags.anchor_wire_compressed,
                 header.anchor_front_coded,
-                max_decoded_bytes,
+                decoded_bytes_max,
                 symbol_table.as_deref(),
             )?)
         } else {
@@ -519,7 +519,7 @@ impl FrseBlock {
                 &anchors,
                 num_rows,
                 validity_ref,
-                max_decoded_bytes,
+                decoded_bytes_max,
             )?;
             let block = Self {
                 num_rows: header.num_rows,
@@ -551,7 +551,7 @@ impl FrseBlock {
             validity_ref,
             symbol_table.as_ref(),
             radix_header,
-            max_decoded_bytes,
+            decoded_bytes_max,
         )?;
         let block = Self {
             num_rows: header.num_rows,
@@ -633,15 +633,15 @@ fn read_framed_body(
     validity_ref: Option<&[u8]>,
     symbol_table: Option<&Arc<SymbolTable>>,
     radix_header: RadixWireHeader,
-    max_decoded_bytes: usize,
+    decoded_bytes_max: usize,
 ) -> Result<(BlockData, u32), CodecError> {
     let flags = header.flags;
     let num_rows = header.num_rows as usize;
     let row_out_offsets = read_packed_u32_lens(&mut reader, num_rows)?;
     let total_raw_bytes = row_out_offsets[num_rows];
-    if total_raw_bytes as usize > max_decoded_bytes {
+    if total_raw_bytes as usize > decoded_bytes_max {
         return Err(CodecError::LimitExceeded {
-            detail: "decoded size exceeds DecodeLimits::max_decoded_bytes",
+            detail: "decoded size exceeds DecodeLimits::decoded_bytes_max",
         });
     }
     if let Some(validity_bytes) = validity_ref {
@@ -773,7 +773,7 @@ fn read_whole_dictionary_body(
     anchors: &AnchorTable,
     num_rows: usize,
     validity_ref: Option<&[u8]>,
-    max_decoded_bytes: usize,
+    decoded_bytes_max: usize,
 ) -> Result<(MiniBlockIds, Vec<u32>, u32), CodecError> {
     let anchor_count = anchors.count();
     let ids = MiniBlockIds::read_wire(&mut reader, num_rows, anchor_count)?;
@@ -880,9 +880,9 @@ fn read_whole_dictionary_body(
                 }
             }
         }
-        if (running_total as usize) > max_decoded_bytes {
+        if (running_total as usize) > decoded_bytes_max {
             return Err(CodecError::LimitExceeded {
-                detail: "decoded size exceeds DecodeLimits::max_decoded_bytes",
+                detail: "decoded size exceeds DecodeLimits::decoded_bytes_max",
             });
         }
         group_out_offsets.push(running_total);
@@ -1034,14 +1034,14 @@ fn validate_whole_dictionary_sorted(
 }
 
 /// Reconstruct a flat [`AnchorTable`] from front-coded `WholeDictionary` wire bytes in a single
-/// linear pass, enforcing `max_decoded_bytes` before allocation and verifying canonical strict
+/// linear pass, enforcing `decoded_bytes_max` before allocation and verifying canonical strict
 /// lexicographic ordering + exact LCP lengths in `O(1)` per anchor.
 fn read_front_coded_anchor_table(
     reader: &mut WireReader<'_>,
     anchor_count: usize,
     offsets: Vec<u32>,
     wire_compressed: bool,
-    max_decoded_bytes: usize,
+    decoded_bytes_max: usize,
     symbol_table: Option<&SymbolTable>,
 ) -> Result<AnchorTable, CodecError> {
     assert!(
@@ -1054,9 +1054,9 @@ fn read_front_coded_anchor_table(
         "anchor offsets hold a leading 0 plus one end per anchor"
     );
     let raw_anchor_bytes = offsets[anchor_count] as usize;
-    if raw_anchor_bytes > max_decoded_bytes {
+    if raw_anchor_bytes > decoded_bytes_max {
         return Err(CodecError::LimitExceeded {
-            detail: "decoded size exceeds DecodeLimits::max_decoded_bytes",
+            detail: "decoded size exceeds DecodeLimits::decoded_bytes_max",
         });
     }
     let (lcp_lens, lcp_raw_wire) = read_packed_u32_slice_with_raw(reader, anchor_count - 1)?;
@@ -1088,7 +1088,7 @@ fn read_front_coded_anchor_table(
                 detail: "compressed anchor payload missing SymbolTable",
             });
         };
-        if (total_suffix_bytes as u64) > dict.max_decoded_bytes(wire_len) {
+        if (total_suffix_bytes as u64) > dict.decoded_bytes_max(wire_len) {
             return Err(CodecError::CorruptBlock {
                 detail: "symbol payload decoded length does not match row length",
             });
@@ -1170,7 +1170,7 @@ pub(super) fn read_anchor_table(
     num_rows: usize,
     wire_compressed: bool,
     front_coded: bool,
-    max_decoded_bytes: usize,
+    decoded_bytes_max: usize,
     symbol_table: Option<&SymbolTable>,
 ) -> Result<AnchorTable, CodecError> {
     let anchor_count = reader.read_u32_le()? as usize;
@@ -1217,7 +1217,7 @@ pub(super) fn read_anchor_table(
             anchor_count,
             offsets,
             wire_compressed,
-            max_decoded_bytes,
+            decoded_bytes_max,
             symbol_table,
         );
     }
@@ -1225,9 +1225,9 @@ pub(super) fn read_anchor_table(
     let wire_len = reader.read_u32_le()? as usize;
     let raw_wire = reader.read_bytes(wire_len)?;
     let raw_anchor_bytes = offsets[anchor_count] as usize;
-    if raw_anchor_bytes > max_decoded_bytes {
+    if raw_anchor_bytes > decoded_bytes_max {
         return Err(CodecError::LimitExceeded {
-            detail: "decoded size exceeds DecodeLimits::max_decoded_bytes",
+            detail: "decoded size exceeds DecodeLimits::decoded_bytes_max",
         });
     }
 
@@ -1237,7 +1237,7 @@ pub(super) fn read_anchor_table(
                 detail: "compressed anchor payload missing SymbolTable",
             });
         };
-        if (raw_anchor_bytes as u64) > dict.max_decoded_bytes(wire_len) {
+        if (raw_anchor_bytes as u64) > dict.decoded_bytes_max(wire_len) {
             return Err(CodecError::CorruptBlock {
                 detail: "symbol payload decoded length does not match row length",
             });

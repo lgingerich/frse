@@ -9,7 +9,7 @@
 //!   SQL three-valued `NULL` semantics across equality, inequality, range, `BETWEEN`, `IN`,
 //!   prefix, suffix, substring, ASCII case-insensitive, `IS NULL` / `IS NOT NULL`, and pluggable
 //!   [`Collation`](super::Collation) hooks.
-//! - [`prune`]: Block-level zone-map (`min_value`, `max_value`) and radix alphabet/skeleton
+//! - [`prune`]: Block-level zone-map (`value_min`, `value_max`) and radix alphabet/skeleton
 //!   pruning (`might_contain`, `might_contain_range`, `might_contain_prefix`,
 //!   `might_contain_substring`).
 

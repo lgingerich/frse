@@ -66,7 +66,7 @@ fn print_usage() {
          real [--split dev|heldout|all|real92] [--block-kb N] [--max-symbols N] [--seed] [--queries] [--csv <path>]\n                                  \
          Canonical real-world corpus (Parquet dev/heldout with NULLs & queries, or legacy real92)\n  \
          queries                         Compressed-domain queries vs official C++ FSST-8 & OnPair16\n  \
-         configs                         CodecConfig (max_symbols / train_rounds) & SeedDictionary @ 64 KB pages\n  \
+         configs                         CodecConfig (symbols_max / train_rounds) & SeedDictionary @ 64 KB pages\n  \
          all                             Run official_synth, queries, and configs"
     );
 }
@@ -268,15 +268,15 @@ fn run_queries() {
 }
 
 /// Build a sweep [`CodecConfig`] from values known to be in range.
-fn sweep_config(max_symbols: u16, train_rounds: u8) -> CodecConfig {
+fn sweep_config(symbols_max: u16, train_rounds: u8) -> CodecConfig {
     CodecConfig::default()
-        .with_max_symbols(max_symbols)
+        .with_symbols_max(symbols_max)
         .and_then(|config| config.with_train_rounds(train_rounds))
         .unwrap_or_else(|err| panic!("bench config out of range: {err}"))
 }
 
 fn run_configs() {
-    println!("=== CodecConfig (max_symbols / train_rounds) & SeedDictionary (@ 64 KB pages) ===");
+    println!("=== CodecConfig (symbols_max / train_rounds) & SeedDictionary (@ 64 KB pages) ===");
     println!("| Regime | Config | Train us | CF@64K (w/ seed amort.) | Enc MB/s | Dec+RB GB/s |");
     println!("|---|---|---:|---:|---:|---:|");
 

@@ -1047,13 +1047,13 @@ fn prefix_nibble16_pfor_exceptions_4quarter_roundtrip() {
     }
 }
 
-/// Numerical `CodecConfig { max_symbols: 256, .. }` naturally stays in `SymbolWidth::U8` while
-/// larger `max_symbols` permits `SymbolWidth::U12` when beneficial.
+/// Numerical `CodecConfig { symbols_max: 256, .. }` naturally stays in `SymbolWidth::U8` while
+/// larger `symbols_max` permits `SymbolWidth::U12` when beneficial.
 #[test]
 fn codec_config_max_symbols_bounds_sym_width() {
     // Build a deterministic ~256 KiB column drawn from 450 recurring multi-byte words so the
     // active vocabulary exceeds 256 symbols and `U12` genuinely beats `U8` out-of-sample while
-    // `max_symbols: 256` clamps to `U8`.
+    // `symbols_max: 256` clamps to `U8`.
     let vocab: Vec<String> = (0..450usize)
         .map(|i| {
             let a = char::from(b'a' + u8::try_from(i % 26).unwrap());
@@ -1099,9 +1099,9 @@ fn codec_config_max_symbols_bounds_sym_width() {
     verify_block_roundtrip_and_queries(&block_u12, &rows, None);
 }
 
-/// When `max_symbols > 256` rejects `U12` on a 64 KiB text page, the emitted `U8` dictionary must
+/// When `symbols_max > 256` rejects `U12` on a 64 KiB text page, the emitted `U8` dictionary must
 /// be trained cleanly rather than sliced out of a fragmented 1,600+ entry `U12` candidate pool,
-/// matching `max_symbols: 256` within a tight tolerance.
+/// matching `symbols_max: 256` within a tight tolerance.
 #[test]
 fn u8_fallback_matches_u8_native_without_u12_pool_fragmentation() {
     let syllables = [
@@ -1168,9 +1168,9 @@ fn codec_config_rejects_out_of_range_values_at_construction() {
     let base = CodecConfig::default();
     for invalid_max in [0u16, 255, 4097, u16::MAX] {
         assert_eq!(
-            base.with_max_symbols(invalid_max),
+            base.with_symbols_max(invalid_max),
             Err(CodecError::InvalidConfig {
-                field: "max_symbols",
+                field: "symbols_max",
                 min: 256,
                 max: 4096,
                 actual: u32::from(invalid_max),
@@ -1190,7 +1190,7 @@ fn codec_config_rejects_out_of_range_values_at_construction() {
     }
     for valid_max in [256u16, 4096] {
         assert_eq!(
-            base.with_max_symbols(valid_max).unwrap().max_symbols(),
+            base.with_symbols_max(valid_max).unwrap().symbols_max(),
             valid_max
         );
     }
@@ -1201,7 +1201,7 @@ fn codec_config_rejects_out_of_range_values_at_construction() {
         );
     }
     assert_eq!(
-        base.with_max_symbols(100).unwrap_err().to_string(),
-        "invalid config: max_symbols must be in 256..=4096, got 100"
+        base.with_symbols_max(100).unwrap_err().to_string(),
+        "invalid config: symbols_max must be in 256..=4096, got 100"
     );
 }

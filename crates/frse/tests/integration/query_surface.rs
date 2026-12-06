@@ -593,7 +593,7 @@ fn all_sql_filter_operators_and_in_mask_pushdown() {
     assert_eq!(bitmap, [0b111_000]);
 }
 
-/// Block-level pruning (`min_value`, `max_value`, `might_contain*`): ZERO false negatives across
+/// Block-level pruning (`value_min`, `value_max`, `might_contain*`): ZERO false negatives across
 /// all blocks (including dirty PFOR radix and nullable blocks) plus verified positive pruning via
 /// zone maps and `Alphabet16`/`Alphabet64` character sets.
 #[test]
@@ -602,8 +602,8 @@ fn block_pruning_zone_maps_and_alphabet_rejection() {
         let valid_rows: Vec<&[u8]> = expected.iter().filter_map(Option::as_deref).collect();
         let true_min = valid_rows.iter().copied().min();
         let true_max = valid_rows.iter().copied().max();
-        assert_eq!(block.min_value(), true_min, "{name}: min_value");
-        assert_eq!(block.max_value(), true_max, "{name}: max_value");
+        assert_eq!(block.value_min(), true_min, "{name}: value_min");
+        assert_eq!(block.value_max(), true_max, "{name}: value_max");
 
         // Zero false negatives for every present row, prefix, substring, and enclosing range!
         for &row in &valid_rows {
@@ -773,9 +773,9 @@ fn whole_dictionary_sorted_anchors_pruning_and_range_queries() {
         );
     }
 
-    // NULL placeholder anchor ("") must not leak into min_value().
-    assert_eq!(block.min_value(), Some(b"alpha".as_slice()));
-    assert_eq!(block.max_value(), Some(b"\xFF\xFF_high".as_slice()));
+    // NULL placeholder anchor ("") must not leak into value_min().
+    assert_eq!(block.value_min(), Some(b"alpha".as_slice()));
+    assert_eq!(block.value_max(), Some(b"\xFF\xFF_high".as_slice()));
 
     // Exact O(log D) dictionary pruning rejects missing values strictly between min and max.
     assert!(!block.might_contain(b"charlie"));

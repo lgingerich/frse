@@ -238,7 +238,7 @@ impl SymbolTable {
     /// bytes can expand to under this dictionary.
     #[inline(always)]
     #[must_use]
-    pub(crate) const fn max_decoded_bytes(&self, compressed_len: usize) -> u64 {
+    pub(crate) const fn decoded_bytes_max(&self, compressed_len: usize) -> u64 {
         let max_tokens = match self.width {
             SymbolWidth::U8 => compressed_len as u64,
             // Floor: a trailing partial 12-bit slot is padding, not a token.

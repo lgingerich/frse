@@ -428,8 +428,9 @@ fn columnar_decode_targets_range_indices_and_exact_ra() {
         // Out-of-bounds range must error cleanly.
         assert_eq!(
             block.decode_range(0..(num_rows + 1), &mut Vec::new(), &mut Vec::new()),
-            Err(CodecError::Row(RowError::OutOfBounds {
-                index: num_rows + 1
+            Err(CodecError::Row(RowError::RangeOutOfBounds {
+                start: 0,
+                end: num_rows + 1
             }))
         );
 
@@ -488,7 +489,7 @@ fn columnar_decode_targets_range_indices_and_exact_ra() {
         }
         assert_eq!(
             block.decode_indices(&[num_rows], &mut Vec::new(), &mut Vec::new()),
-            Err(CodecError::Row(RowError::OutOfBounds { index: num_rows }))
+            Err(CodecError::Row(RowError::IdOutOfBounds { id: num_rows }))
         );
 
         // 5. decode_row_exact without +64B caller padding + error paths.
@@ -521,7 +522,7 @@ fn columnar_decode_targets_range_indices_and_exact_ra() {
         }
         assert_eq!(
             block.decode_row_exact(num_rows, &mut []),
-            Err(RowError::OutOfBounds { index: num_rows })
+            Err(RowError::IdOutOfBounds { id: num_rows })
         );
     }
 }
@@ -678,16 +679,16 @@ fn decode_row_exact_never_clobbers_trailing_canary_bytes() {
     }
 }
 
-/// Blocks whose total valid uncompressed byte length exceeds `MAX_BLOCK_UNCOMPRESSED_BYTES`
+/// Blocks whose total valid uncompressed byte length exceeds `BLOCK_UNCOMPRESSED_BYTES_MAX`
 /// (4 GiB) are cleanly rejected with [`CodecError::LimitExceeded`] without allocating 4 GiB, while
 /// `NULL` rows do not count toward the valid-byte cap.
 #[test]
 fn rejects_inputs_exceeding_4gib_with_limit_exceeded() {
-    assert_eq!(frse::MAX_BLOCK_ROWS, u32::MAX);
-    assert_eq!(frse::MAX_BLOCK_UNCOMPRESSED_BYTES, u32::MAX);
+    assert_eq!(frse::BLOCK_ROWS_MAX, u32::MAX);
+    assert_eq!(frse::BLOCK_UNCOMPRESSED_BYTES_MAX, u32::MAX);
 
     let chunk_len = 1024 * 1024; // 1 MiB reused across row slices (~1 MiB RAM)
-    let over_limit_rows = (frse::MAX_BLOCK_UNCOMPRESSED_BYTES as usize / chunk_len) + 2;
+    let over_limit_rows = (frse::BLOCK_UNCOMPRESSED_BYTES_MAX as usize / chunk_len) + 2;
     let chunk = vec![b'x'; chunk_len];
     let rows: Vec<&[u8]> = vec![chunk.as_slice(); over_limit_rows];
     let codec = FrseCodec::default();
@@ -727,7 +728,7 @@ fn decode_indices_leaves_buffers_untouched_when_an_index_is_out_of_bounds() {
     let mut row_offsets = vec![7u32, 8, 9];
     assert_eq!(
         block.decode_indices(&[0, 2, 4, 1], &mut output, &mut row_offsets),
-        Err(CodecError::Row(RowError::OutOfBounds { index: 4 }))
+        Err(CodecError::Row(RowError::IdOutOfBounds { id: 4 }))
     );
     assert_eq!(output, b"caller bytes");
     assert_eq!(row_offsets, [7, 8, 9]);

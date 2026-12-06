@@ -8,7 +8,7 @@
 //! Public API: [`FrseCodec`], [`FrseBlock`], [`FrseBlockRef`], [`SeedDictionary`],
 //! [`CodecConfig`], [`ReadOptions`], [`DecodeLimits`], [`CodecScratch`],
 //! [`release_thread_scratch`], [`CodecError`], [`RowError`],
-//! [`MAX_BLOCK_ROWS`], [`MAX_BLOCK_UNCOMPRESSED_BYTES`], [`DECODE_BUFFER_PADDING`],
+//! [`BLOCK_ROWS_MAX`], [`BLOCK_UNCOMPRESSED_BYTES_MAX`], [`DECODE_BUFFER_PADDING`],
 //! [`AnchorMode`], [`ResidualMode`], [`SymbolWidth`], [`ColumnOffset`], [`WholeDictionaryExport`],
 //! [`CompareOp`], [`Collation`], [`BinaryCollation`], [`AsciiCaseInsensitiveCollation`], and
 //! [`verify_block_checksum`].
@@ -61,7 +61,7 @@ pub use block::{
 };
 pub use codecs::symbol::{SeedDictionary, SymbolWidth};
 pub use config::{
-    CodecConfig, DECODE_BUFFER_PADDING, DecodeLimits, MAX_BLOCK_ROWS, MAX_BLOCK_UNCOMPRESSED_BYTES,
+    BLOCK_ROWS_MAX, BLOCK_UNCOMPRESSED_BYTES_MAX, CodecConfig, DECODE_BUFFER_PADDING, DecodeLimits,
 };
 pub use errors::{CodecError, RowError};
 pub use util::input::ColumnOffset;

@@ -126,7 +126,7 @@ Additional header invariants:
 > `mmap` page pruning is required in the future, a reserved `ext_flags` bit (e.g. bit `3`, `0x08`) can be allocated
 > for an opt-in (possibly prefix-truncated) wire zone-map section without breaking existing v1 blocks.
 
-> **Design note — Single-Block Capacity Limits (`MAX_BLOCK_ROWS` / `MAX_BLOCK_UNCOMPRESSED_BYTES` = `u32::MAX`):**
+> **Design note — Single-Block Capacity Limits (`BLOCK_ROWS_MAX` / `BLOCK_UNCOMPRESSED_BYTES_MAX` = `u32::MAX`):**
 > Each `FRSE` v1 block caps `num_rows` and total valid uncompressed bytes at `u32::MAX` (~4 GiB),
 > keeping in-memory row/residual offsets at 4 B/row (`Vec<u32>`) instead of doubling metadata to
 > `u64` while remaining a strict superset of mainstream columnar page formats (Parquet/Arrow
@@ -288,7 +288,7 @@ All vectors below are verified byte-for-byte by `tests/integration/wire_golden.r
 
 ### Vector 5 — `FSD1` Seed Dictionary & 128-Bit Fingerprint (`30` bytes)
 
-- Input: `SeedDictionary::train(&["alpha_beta_gamma", "alpha_beta_delta", "alpha_beta_gamma"], &CodecConfig::default().with_max_symbols(256)?.with_train_rounds(2)?)`.
+- Input: `SeedDictionary::train(&["alpha_beta_gamma", "alpha_beta_delta", "alpha_beta_gamma"], &CodecConfig::default().with_symbols_max(256)?.with_train_rounds(2)?)`.
 - Hex:
   ```text
   46534431 0b00 00 01 0101010101010101010101 615f656c6d746268706764

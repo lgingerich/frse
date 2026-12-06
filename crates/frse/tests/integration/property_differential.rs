@@ -203,8 +203,8 @@ proptest! {
         // 3. Zone-map / pruning zero-false-negative invariant.
         let true_min = column.iter().filter_map(Option::as_deref).min();
         let true_max = column.iter().filter_map(Option::as_deref).max();
-        prop_assert_eq!(roundtrip.min_value(), true_min);
-        prop_assert_eq!(roundtrip.max_value(), true_max);
+        prop_assert_eq!(roundtrip.value_min(), true_min);
+        prop_assert_eq!(roundtrip.value_max(), true_max);
         for row in column.iter().filter_map(Option::as_deref) {
             prop_assert!(roundtrip.might_contain(row));
             prop_assert!(block_ref.might_contain(row));

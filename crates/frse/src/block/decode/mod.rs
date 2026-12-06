@@ -228,7 +228,7 @@ impl FrseBlock {
     ///
     /// # Errors
     ///
-    /// Returns [`RowError::OutOfBounds`] if `row_id >= self.row_count()`, and
+    /// Returns [`RowError::IdOutOfBounds`] if `row_id >= self.row_count()`, and
     /// [`RowError::BufferTooSmall`] if `row_id` is valid and
     /// `output.len() < self.byte_len(row_id) + DECODE_BUFFER_PADDING`.
     #[inline(always)]
@@ -341,7 +341,7 @@ impl FrseBlock {
     /// exact decoded byte length written into `output[..len]`.
     ///
     /// # Errors
-    /// Returns [`RowError::OutOfBounds`] if `row_id >= self.row_count()`, and
+    /// Returns [`RowError::IdOutOfBounds`] if `row_id >= self.row_count()`, and
     /// [`RowError::BufferTooSmall`] if `output.len() < self.byte_len(row_id)`.
     #[inline]
     pub fn decode_row_exact(
@@ -397,7 +397,7 @@ impl FrseBlock {
     /// `row_id` is `NULL` (clearing `output`).
     ///
     /// # Errors
-    /// Returns [`RowError::OutOfBounds`] if `row_id >= self.row_count()`.
+    /// Returns [`RowError::IdOutOfBounds`] if `row_id >= self.row_count()`.
     #[inline]
     pub fn decode_row(&self, row_id: u32, output: &mut Vec<u8>) -> Result<bool, RowError> {
         if !self.is_valid(row_id)? {

@@ -102,7 +102,7 @@ Comprehensive review of `src/` (~12.2k LOC across 35 files) organized into three
 ### 3.D. Expanded Compressed-Domain Query & Pruning Surface
 - [x] Add active selection-mask pushdown (`in_mask: Option<&[u64]>`) to all `filter_*` methods for conjunctive predicate evaluation with word-skipping hot paths.
 - [x] Add missing SQL operators: `filter_le`, `filter_gt`, `filter_ge`, `filter_between`, `filter_ne`, `filter_in(&[&[u8]])`, `filter_ends_with`, `filter_is_null`, `filter_is_not_null`, ASCII case-insensitive filters (`filter_*_ignore_ascii_case`), and pluggable collation/predicate hooks (`Collation`, `BinaryCollation`, `AsciiCaseInsensitiveCollation`, `filter_with_collation`, `filter_predicate`).
-- [x] Add block-level pruning metadata/APIs: `min_value()`, `max_value()`, `might_contain()`, `might_contain_range()`, `might_contain_prefix()`, `might_contain_substring()` (lazily cached in-memory zone maps for host-container footers + `O(1)` `Alpha16`/`Alpha64`/`SkeletonTemplate` character-set rejection; see `ARCHITECTURE.md` and `WIRE_FORMAT.md` for the wire zone-map vs. external-footer tradeoff).
+- [x] Add block-level pruning metadata/APIs: `value_min()`, `value_max()`, `might_contain()`, `might_contain_range()`, `might_contain_prefix()`, `might_contain_substring()` (lazily cached in-memory zone maps for host-container footers + `O(1)` `Alpha16`/`Alpha64`/`SkeletonTemplate` character-set rejection; see `ARCHITECTURE.md` and `WIRE_FORMAT.md` for the wire zone-map vs. external-footer tradeoff).
 - [x] Add pluggable / vectorized batch hashing (`hash_all`, `hash_all_with` with caller-chosen hasher) alongside `hash_row`.
 
 ### 3.E. Operational, API & Ecosystem Packaging

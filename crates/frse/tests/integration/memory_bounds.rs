@@ -495,8 +495,8 @@ fn filter_in_huge_needle_and_zone_map_bounds_all_modes() {
         let encoded_block = codec.encode(&row_slices).unwrap();
         let expected_min = *row_slices.iter().min().unwrap();
         let expected_max = *row_slices.iter().max().unwrap();
-        assert_eq!(encoded_block.min_value(), Some(expected_min));
-        assert_eq!(encoded_block.max_value(), Some(expected_max));
+        assert_eq!(encoded_block.value_min(), Some(expected_min));
+        assert_eq!(encoded_block.value_max(), Some(expected_max));
         // Cached zone-map path inside filter_between and filter_lt.
         encoded_block
             .filter_between(expected_min, expected_max, true, true, None, &mut bitmap)
@@ -639,14 +639,14 @@ fn read_options_and_decode_limits_reject_bombs_and_enforce_boundaries() {
     );
 
     // Tight byte budget rejects during parsing on FrseBlock::from_bytes.
-    let tight_bytes = ReadOptions::new().with_max_decoded_bytes(1 << 20);
+    let tight_bytes = ReadOptions::new().with_decoded_bytes_max(1 << 20);
     assert!(matches!(
         FrseBlock::from_bytes(&bomb, &tight_bytes),
         Err(CodecError::LimitExceeded { .. })
     ));
 
     // Tight row budget rejects immediately from the 11-byte header on ALL constructors.
-    let tight_rows = ReadOptions::new().with_max_rows(65_536);
+    let tight_rows = ReadOptions::new().with_rows_max(65_536);
     assert!(matches!(
         FrseBlock::from_bytes(&bomb, &tight_rows),
         Err(CodecError::LimitExceeded { .. })
@@ -674,8 +674,8 @@ fn read_options_and_decode_limits_reject_bombs_and_enforce_boundaries() {
     // Exact boundary succeeds on the same bomb when caller explicitly opts into >= 512 MiB.
     let exact_ok = ReadOptions::new().with_limits(
         DecodeLimits::new()
-            .with_max_rows(num_rows)
-            .with_max_decoded_bytes(expected_raw),
+            .with_rows_max(num_rows)
+            .with_decoded_bytes_max(expected_raw),
     );
     let parsed_bomb = FrseBlock::from_bytes(&bomb, &exact_ok).unwrap();
     assert_eq!(parsed_bomb.total_raw_bytes(), expected_raw);
@@ -703,35 +703,35 @@ fn read_options_and_decode_limits_reject_bombs_and_enforce_boundaries() {
         FrseBlock::from_bytes(
             &wire,
             &ReadOptions::new()
-                .with_max_rows(framed_num_rows)
-                .with_max_decoded_bytes(total_raw),
+                .with_rows_max(framed_num_rows)
+                .with_decoded_bytes_max(total_raw),
         )
         .is_ok()
     );
     assert!(matches!(
         FrseBlock::from_bytes(
             &wire,
-            &ReadOptions::new().with_max_rows(framed_num_rows - 1)
+            &ReadOptions::new().with_rows_max(framed_num_rows - 1)
         ),
         Err(CodecError::LimitExceeded { .. })
     ));
     assert!(matches!(
         FrseBlock::from_bytes(
             &wire,
-            &ReadOptions::new().with_max_decoded_bytes(total_raw - 1)
+            &ReadOptions::new().with_decoded_bytes_max(total_raw - 1)
         ),
         Err(CodecError::LimitExceeded { .. })
     ));
     assert!(matches!(
         FrseBlockRef::from_bytes_checksummed(
             &wire,
-            &ReadOptions::new().with_max_rows(framed_num_rows - 1)
+            &ReadOptions::new().with_rows_max(framed_num_rows - 1)
         ),
         Err(CodecError::LimitExceeded { .. })
     ));
     let checksummed_ref = FrseBlockRef::from_bytes_checksummed(
         &wire,
-        &ReadOptions::new().with_max_decoded_bytes(total_raw - 1),
+        &ReadOptions::new().with_decoded_bytes_max(total_raw - 1),
     )
     .unwrap();
     assert_eq!(checksummed_ref.total_raw_bytes().unwrap(), total_raw);
@@ -756,7 +756,7 @@ fn read_options_and_decode_limits_reject_bombs_and_enforce_boundaries() {
             &seeded_wire,
             &ReadOptions::new()
                 .with_seed(&seed)
-                .with_max_decoded_bytes(seeded_total - 1),
+                .with_decoded_bytes_max(seeded_total - 1),
         ),
         Err(CodecError::LimitExceeded { .. })
     ));
@@ -764,7 +764,7 @@ fn read_options_and_decode_limits_reject_bombs_and_enforce_boundaries() {
         &seeded_wire,
         &ReadOptions::new()
             .with_seed(&seed)
-            .with_max_decoded_bytes(seeded_total),
+            .with_decoded_bytes_max(seeded_total),
     )
     .unwrap();
     assert_eq!(valid_seeded.total_raw_bytes(), seeded_total);

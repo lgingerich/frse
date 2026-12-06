@@ -949,7 +949,7 @@ pub(super) fn select_anchor_mode<'a>(
         *settings.config
     } else {
         CodecConfig {
-            max_symbols: settings.config.max_symbols.min(1024),
+            symbols_max: settings.config.symbols_max.min(1024),
             train_rounds: settings.config.train_rounds.min(3),
             ..*settings.config
         }

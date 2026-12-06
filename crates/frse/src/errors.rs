@@ -1,6 +1,7 @@
 //! Crate-wide encoding, wire deserialization, and runtime validation error type.
 
 use std::fmt;
+use std::ops::Range;
 
 /// Errors returned by [`FrseCodec`](crate::FrseCodec) encoding, wire deserialization of a
 /// [`FrseBlock`](crate::FrseBlock) / [`FrseBlockRef`](crate::FrseBlockRef) /
@@ -73,8 +74,8 @@ pub enum CodecError {
         /// Value that was supplied.
         actual: u32,
     },
-    /// Input exceeded a wire-format capacity limit ([`MAX_BLOCK_ROWS`](crate::MAX_BLOCK_ROWS) or
-    /// [`MAX_BLOCK_UNCOMPRESSED_BYTES`](crate::MAX_BLOCK_UNCOMPRESSED_BYTES)).
+    /// Input exceeded a wire-format capacity limit ([`BLOCK_ROWS_MAX`](crate::BLOCK_ROWS_MAX) or
+    /// [`BLOCK_UNCOMPRESSED_BYTES_MAX`](crate::BLOCK_UNCOMPRESSED_BYTES_MAX)).
     LimitExceeded {
         /// Human-readable description of the exceeded limit.
         detail: &'static str,
@@ -150,17 +151,24 @@ impl From<RowError> for CodecError {
 /// Per-row calls return it directly. Batch calls, which can fail in other ways too, return it
 /// wrapped in [`CodecError::Row`].
 ///
-/// Each variant carries a single integer of at most 8 bytes, so `RowError` is two words and a
+/// Each variant carries at most 8 bytes of payload, so `RowError` is two words and a
 /// per-row `Result<(), RowError>` fits in registers.
 ///
 /// New variants may be added in minor releases, so a `match` on this type needs a wildcard arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum RowError {
-    /// A row id, dictionary id, or row range was past the end of the block.
-    OutOfBounds {
-        /// The rejected id, or the far end of a rejected range.
-        index: u32,
+    /// A row id or dictionary id was past the end of the block or dictionary.
+    IdOutOfBounds {
+        /// The rejected id.
+        id: u32,
+    },
+    /// A row range was reversed (`start > end`) or ended past the end of the block.
+    RangeOutOfBounds {
+        /// The rejected range's start.
+        start: u32,
+        /// The rejected range's end (exclusive).
+        end: u32,
     },
     /// A caller-supplied buffer was too small for the block's rows: a decode or unpack output,
     /// or a filter's `selection_mask`.
@@ -181,8 +189,9 @@ const _: () = assert!(size_of::<Result<bool, RowError>>() <= 2 * size_of::<u64>(
 impl fmt::Display for RowError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::OutOfBounds { index } => {
-                write!(f, "row or dictionary index {index} out of bounds")
+            Self::IdOutOfBounds { id } => write!(f, "row or dictionary id {id} out of bounds"),
+            Self::RangeOutOfBounds { start, end } => {
+                write!(f, "row range {start}..{end} out of bounds")
             }
             Self::BufferTooSmall { required } => {
                 write!(f, "output buffer too small: need at least {required}")
@@ -192,8 +201,15 @@ impl fmt::Display for RowError {
 }
 
 impl RowError {
-    pub(crate) const fn out_of_bounds(index: u32) -> Self {
-        Self::OutOfBounds { index }
+    pub(crate) const fn id_out_of_bounds(id: u32) -> Self {
+        Self::IdOutOfBounds { id }
+    }
+
+    pub(crate) const fn range_out_of_bounds(range: &Range<u32>) -> Self {
+        Self::RangeOutOfBounds {
+            start: range.start,
+            end: range.end,
+        }
     }
 
     pub(crate) const fn buffer_too_small(required: u64) -> Self {

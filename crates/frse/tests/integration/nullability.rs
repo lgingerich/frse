@@ -117,7 +117,7 @@ fn verify_nullable_block_full(block: &FrseBlock, expected: &[Option<&[u8]>], lab
 
         // O(1) decode_row / decode_row_into_slice / decode_row_exact.
         let mut row_buf = Vec::new();
-        let mut padded_buf = vec![0u8; current_block.max_row_len() as usize + 64];
+        let mut padded_buf = vec![0u8; current_block.row_len_max() as usize + 64];
         for (row_idx, &expected_opt) in (0u32..).zip(expected) {
             let valid = current_block.decode_row(row_idx, &mut row_buf).unwrap();
             let slice_result = current_block
@@ -399,8 +399,8 @@ fn nullable_all_anchor_and_residual_modes_and_null_vs_empty() {
         let block = codec.encode_nullable(&raw_rows, Some(&validity)).unwrap();
         assert_eq!(block.residual_mode(), ResidualMode::Empty);
         assert_eq!(block.null_count(), 130);
-        assert_eq!(block.min_value(), None);
-        assert_eq!(block.max_value(), None);
+        assert_eq!(block.value_min(), None);
+        assert_eq!(block.value_max(), None);
         let expected = vec![None; 130];
         verify_nullable_block_full(&block, &expected, "all_null");
     }
@@ -416,8 +416,8 @@ fn nullable_all_anchor_and_residual_modes_and_null_vs_empty() {
             .map(|&is_valid| is_valid.then_some(b"".as_slice()))
             .collect();
         verify_nullable_block_full(&block, &expected, "null_vs_empty_only");
-        assert_eq!(block.min_value(), Some(b"".as_slice()));
-        assert_eq!(block.max_value(), Some(b"".as_slice()));
+        assert_eq!(block.value_min(), Some(b"".as_slice()));
+        assert_eq!(block.value_max(), Some(b"".as_slice()));
     }
 
     // 3. WholeDictionary with NULLs AND valid "" (plus a variant where "" is NOT a valid row).
@@ -452,12 +452,12 @@ fn nullable_all_anchor_and_residual_modes_and_null_vs_empty() {
             &format!("whole_dict/empty={include_empty_row}"),
         );
         if include_empty_row {
-            assert_eq!(block.min_value(), Some(b"".as_slice()));
+            assert_eq!(block.value_min(), Some(b"".as_slice()));
         } else {
-            // Even if WholeDictionary uses "" internally for NULL slots, min_value must be "alpha_cat"!
-            assert_eq!(block.min_value(), Some(b"alpha_cat".as_slice()));
+            // Even if WholeDictionary uses "" internally for NULL slots, value_min must be "alpha_cat"!
+            assert_eq!(block.value_min(), Some(b"alpha_cat".as_slice()));
         }
-        assert_eq!(block.max_value(), Some(b"gamma_cat".as_slice()));
+        assert_eq!(block.value_max(), Some(b"gamma_cat".as_slice()));
     }
 
     // 4. Direct + Raw (short high-entropy binary rows) with dense NULLs + "".

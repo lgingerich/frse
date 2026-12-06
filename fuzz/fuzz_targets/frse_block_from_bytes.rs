@@ -9,8 +9,8 @@ fuzz_target!(|data: &[u8]| {
         let num_rows = block.row_count();
         let _ = block.compressed_bytes();
         let _ = block.null_count();
-        let _ = block.min_value();
-        let _ = block.max_value();
+        let _ = block.value_min();
+        let _ = block.value_max();
         let _ = block.might_contain(b"test");
         let _ = block.might_contain_range(Some((b"a", true)), Some((b"z", false)));
         let _ = block.might_contain_prefix(b"a");

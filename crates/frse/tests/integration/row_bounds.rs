@@ -57,8 +57,15 @@ fn out_of_range_ids() -> [u32; 5] {
 }
 
 /// The error a per-row call must return for out-of-range `index`.
-fn out_of_bounds_error<T>(index: u32) -> Result<T, RowError> {
-    Err(RowError::OutOfBounds { index })
+fn out_of_bounds_error<T>(id: u32) -> Result<T, RowError> {
+    Err(RowError::IdOutOfBounds { id })
+}
+
+fn range_out_of_bounds_error<T>(range: std::ops::Range<u32>) -> Result<T, RowError> {
+    Err(RowError::RangeOutOfBounds {
+        start: range.start,
+        end: range.end,
+    })
 }
 
 /// The error a call must return when its buffer needs `required` elements.
@@ -294,7 +301,7 @@ fn whole_dict_export_rejects_bad_ids_ranges_and_buffers() {
     assert_eq!(export.unpack_ids_range(90..NUM_ROWS, &mut ids), Ok(()));
     assert_eq!(
         export.unpack_ids_range(90..NUM_ROWS + 1, &mut ids),
-        out_of_bounds_error(NUM_ROWS + 1)
+        range_out_of_bounds_error(90..NUM_ROWS + 1)
     );
     #[expect(
         clippy::reversed_empty_ranges,
@@ -302,8 +309,8 @@ fn whole_dict_export_rejects_bad_ids_ranges_and_buffers() {
     )]
     let reversed = 10..5;
     assert_eq!(
-        export.unpack_ids_range(reversed, &mut ids),
-        out_of_bounds_error(10)
+        export.unpack_ids_range(reversed.clone(), &mut ids),
+        range_out_of_bounds_error(reversed)
     );
     assert_eq!(
         export.unpack_ids_range(0..10, &mut ids[..9]),
@@ -317,12 +324,12 @@ fn row_error_keeps_its_number_through_codec_error() {
     let via_question_mark = || -> Result<bool, CodecError> { Ok(block.eq(NUM_ROWS, b"hello")?) };
     assert_eq!(
         via_question_mark(),
-        Err(CodecError::Row(RowError::OutOfBounds { index: 100 }))
+        Err(CodecError::Row(RowError::IdOutOfBounds { id: 100 }))
     );
     // The number survives the conversion and reaches the message.
     assert_eq!(
         via_question_mark().unwrap_err().to_string(),
-        "row or dictionary index 100 out of bounds"
+        "row or dictionary id 100 out of bounds"
     );
     assert_eq!(
         CodecError::from(RowError::BufferTooSmall { required: 69 }).to_string(),
@@ -347,7 +354,7 @@ fn batch_calls_report_the_same_row_error_wrapped() {
 
         assert_eq!(
             block.decode_range(0..past_end, &mut decoded_data, &mut offsets),
-            wrapped(out_of_bounds_error(past_end)),
+            wrapped(range_out_of_bounds_error(0..past_end)),
             "{label}"
         );
         assert_eq!(
@@ -357,7 +364,7 @@ fn batch_calls_report_the_same_row_error_wrapped() {
         );
         assert_eq!(
             block.copy_validity_range(0..past_end, &mut validity),
-            wrapped(out_of_bounds_error(past_end)),
+            wrapped(range_out_of_bounds_error(0..past_end)),
             "{label}"
         );
         assert_eq!(
