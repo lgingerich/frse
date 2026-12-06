@@ -24,6 +24,9 @@ pub const MAX_BLOCK_UNCOMPRESSED_BYTES: u32 = u32::MAX;
 /// Trailing SIMD tail-padding bytes required past the exact decoded length when writing into
 /// caller-owned slices via [`FrseBlock::decode_all_into`](crate::FrseBlock::decode_all_into) or
 /// [`FrseBlock::decode_row_into_slice`](crate::FrseBlock::decode_row_into_slice).
+///
+/// Bulk decode (`decode_all_into`) zeroes these bytes after decoding. Single-row decode
+/// (`decode_row_into_slice`) leaves them as undefined SIMD scratch space.
 pub const DECODE_BUFFER_PADDING: u32 = 64;
 
 /// Maximum byte length of any single slice fed into the `SymbolTable` pair-merge trainer.

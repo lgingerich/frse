@@ -58,6 +58,21 @@ pub(crate) fn verify_block_roundtrip_and_queries(
     );
     assert_eq!(offsets, wire_offsets, "wire-deserialized offsets mismatch");
 
+    // Padding contract: bulk decode into a dirty caller buffer writes the exact bytes and zeroes
+    // the `DECODE_BUFFER_PADDING` tail.
+    let mut dirty = vec![0xAA_u8; block.decoded_buffer_len() as usize];
+    let mut dirty_offsets = vec![u32::MAX; rows.len() + 1];
+    let written = block
+        .decode_all_into(&mut dirty, &mut dirty_offsets)
+        .unwrap() as usize;
+    assert_eq!(&dirty[..written], decoded_data.as_slice());
+    assert_eq!(dirty_offsets, offsets);
+    assert!(
+        dirty[written..].iter().all(|&byte| byte == 0),
+        "decode_all_into must zero its padding: {:?}",
+        &dirty[written..]
+    );
+
     verify_reads_and_queries(block, rows);
     verify_reads_and_queries(&decoded_block, rows);
 }

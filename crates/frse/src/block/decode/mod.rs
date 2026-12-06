@@ -59,8 +59,9 @@ impl FrseBlock {
     ///
     /// Requires `output.len() >= self.decoded_buffer_len()` and
     /// `row_offsets.len() >= self.row_count() + 1`. Returns `Ok(n)` with the number of bytes
-    /// written (`self.total_raw_bytes()`); the exact decoded bytes live in `&output[..n]` (bytes
-    /// past `n` are SIMD tail scratch space).
+    /// written (`self.total_raw_bytes()`); the exact decoded bytes live in `&output[..n]`, and
+    /// `output[n..n + DECODE_BUFFER_PADDING]` is zeroed (SIMD tail stores land there, so it never
+    /// holds stale bytes from scratch or earlier blocks). Bytes past that are untouched.
     ///
     /// For nullable blocks, `NULL` rows emit zero bytes (`row_offsets[r + 1] == row_offsets[r]`).
     /// Inspect [`Self::validity_bitmap`] or [`Self::is_valid`] to distinguish `NULL` from `""`.
@@ -79,6 +80,8 @@ impl FrseBlock {
 
     /// Decode the entire block sequentially into caller-sized buffers using a caller-owned
     /// reusable [`CodecScratch`] (touching zero thread-local storage).
+    ///
+    /// Same output contract as [`Self::decode_all_into`], including the zeroed padding.
     ///
     /// # Errors
     /// Returns [`CodecError::Row`] wrapping [`RowError::BufferTooSmall`] if `output` or `row_offsets`
@@ -176,6 +179,9 @@ impl FrseBlock {
                 );
             }
         }
+        // Padding contract: SIMD tail stores may leave neighbour-row, anchor-table, or stale
+        // scratch bytes past the decoded length; one fixed-size fill makes the tail deterministic.
+        out_slice[self.total_raw_bytes as usize..].fill(0);
         Ok(self.total_raw_bytes)
     }
 
@@ -209,8 +215,11 @@ impl FrseBlock {
 
     /// Strict `O(|row_i|)` zero-allocation random-access decode directly into pre-allocated `dst`.
     ///
-    /// Returns `None` if `row_id` is `NULL`, or `Some(len)` with the exact decoded byte length
-    /// (bytes of `output` past `len` are scratch space for fixed-width SIMD stores).
+    /// Returns `None` if `row_id` is `NULL`, or `Some(len)` with the exact decoded byte length.
+    /// `output[len..len + DECODE_BUFFER_PADDING]` is undefined SIMD scratch space: fixed-width
+    /// stores may leave arbitrary bytes there (unlike [`Self::decode_all_into`], it is not
+    /// zeroed, to keep short-row random access free of a per-row fill). Bytes past that are
+    /// untouched.
     ///
     /// # Errors
     ///

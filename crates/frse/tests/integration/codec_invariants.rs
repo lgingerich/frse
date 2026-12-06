@@ -848,9 +848,8 @@ fn prefix_cursor_tiers_32_64_and_long_roundtrip() {
 
 /// Decoding a `Stride8Prefix + Symbol` block reuses thread-local residual scratch, and its 32-byte
 /// stores copy scratch past a row's end. Bulk decode must not leave bytes from an earlier block in
-/// the caller's padding (P1.09; reproduces today, fixed by zeroing the padding in P11.01).
+/// the caller's padding (P1.09).
 #[test]
-#[ignore = "P1.09 reproduces; P11.01 zeroes bulk-decode padding"]
 fn bulk_decode_padding_holds_no_bytes_from_a_previous_block() {
     let block_rows = |num_rows: usize, marker: char| -> Vec<Vec<u8>> {
         (0..num_rows)
