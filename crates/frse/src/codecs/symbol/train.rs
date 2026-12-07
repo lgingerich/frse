@@ -747,9 +747,6 @@ impl<'a> SampleCollector<'a> {
         self.split.total_bytes()
     }
 
-    /// Record one row's initial bounded (`<= TRAINING_SAMPLE_CHUNK_BYTES_MAX`) tile into `split`,
-    /// remembering long rows for optional round-robin tiling.
-    #[inline]
     /// Samples every `stride`-th non-empty `extra` row's first tile until `hard_capacity` bytes.
     fn take_extra_row_tiles(&mut self, extra: &[&'a [u8]], stride: usize, hard_capacity: usize) {
         for &slice in extra.iter().step_by(stride) {
@@ -762,6 +759,9 @@ impl<'a> SampleCollector<'a> {
         }
     }
 
+    /// Record one row's initial bounded (`<= TRAINING_SAMPLE_CHUNK_BYTES_MAX`) tile into `split`,
+    /// remembering long rows for optional round-robin tiling.
+    #[inline]
     fn take_initial_row_tile(&mut self, row: &'a [u8]) {
         let current_taken = self.taken as usize;
         self.taken += 1;
