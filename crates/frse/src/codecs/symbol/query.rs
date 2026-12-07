@@ -698,7 +698,7 @@ pub(crate) fn scan_symbol_verdicts(
         token_offsets,
         payload,
     } = stream;
-    let num_rows = active_rows.num_rows();
+    let num_rows = active_rows.row_count();
     if !active_rows.is_masked() {
         // Zero-overhead fast path for dense non-nullable full scans.
         for row_id in 0..num_rows {
@@ -916,7 +916,7 @@ fn filter_contains_direct_symbol_with<S: NfaScanner>(
         payload,
     } = stream;
     let is_exact = scanner.is_exact();
-    let num_rows = active_rows.num_rows();
+    let num_rows = active_rows.row_count();
     let mut row_buf = Vec::new();
     let word_count = num_rows.div_ceil(BITMAP_WORD_BITS);
     for (group_idx, out_word) in output_bitmap.iter_mut().enumerate().take(word_count) {

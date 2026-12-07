@@ -29,7 +29,7 @@ fn filter_id_eq_whole_dictionary(
     active_rows: ActiveRows<'_>,
     output_bitmap: &mut [u64],
 ) {
-    let num_rows = active_rows.num_rows();
+    let num_rows = active_rows.row_count();
     let masked = active_rows.is_masked();
     if ids.bit_width() == 8 {
         let target_u8 = u8::try_from(target_id)
@@ -229,7 +229,7 @@ pub(super) fn filter_id_range_whole_dictionary(
 ) {
     // Anchor-table partition points: both are at most `anchor_count`, a `u32` id count.
     let (lo, hi): (u32, u32) = (narrow(lo), narrow(hi));
-    let num_rows = active_rows.num_rows();
+    let num_rows = active_rows.row_count();
     if lo >= hi {
         return;
     }
@@ -338,7 +338,7 @@ pub(super) fn broadcast_whole_dictionary_hits(
     output_bitmap: &mut [u64],
     mut predicate: impl FnMut(&[u8]) -> bool,
 ) {
-    let num_rows = active_rows.num_rows();
+    let num_rows = active_rows.row_count();
     let mut anchor_matches = vec![false; anchors.count()];
     for (anchor_idx, slot) in anchor_matches.iter_mut().enumerate() {
         *slot = predicate(anchors.slice(anchor_idx));

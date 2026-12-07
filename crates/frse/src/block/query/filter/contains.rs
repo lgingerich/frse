@@ -17,7 +17,7 @@ use crate::codecs::symbol::{SymbolStream, SymbolWidth, filter_contains_direct_sy
 use crate::config::DECODE_BUFFER_PADDING;
 use crate::errors::RowError;
 use crate::util::bitmap::{ActiveRows, init_bitmap, set_bit};
-use crate::util::bytes::{find_substring_pos, slice_contains};
+use crate::util::bytes::{find_substring_position, slice_contains};
 use crate::util::narrow;
 
 /// Match end for an anchor that does not contain the pattern. It exceeds every prefix length, so
@@ -118,13 +118,13 @@ impl FrseBlock {
                 nfa.as_ref()
                     .map_or(0, |nfa_filter| nfa_filter.eval_tail_state(anchor_slice)),
             );
-            let match_end = find_substring_pos(anchor_slice, needle)
+            let match_end = find_substring_position(anchor_slice, needle)
                 .map_or(NO_MATCH_END, |pos| pos + needle_len);
             anchor_match_ends.push(match_end);
             let pattern_end = if tail_pattern.len() == needle_len {
                 match_end
             } else {
-                find_substring_pos(anchor_slice, tail_pattern)
+                find_substring_position(anchor_slice, tail_pattern)
                     .map_or(NO_MATCH_END, |pos| pos + tail_pattern.len())
             };
             anchor_pattern_ends.push(pattern_end);

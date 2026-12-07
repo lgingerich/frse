@@ -7,9 +7,9 @@ use crate::config::BLOCK_ROWS_MAX;
 #[inline]
 #[must_use]
 pub(crate) fn lcp_len(left: &[u8], right: &[u8]) -> usize {
-    let min_len = left.len().min(right.len());
+    let len_min = left.len().min(right.len());
     let mut offset = 0usize;
-    while offset + 8 <= min_len {
+    while offset + 8 <= len_min {
         let left_word = u64::from_le_bytes([
             left[offset],
             left[offset + 1],
@@ -37,7 +37,7 @@ pub(crate) fn lcp_len(left: &[u8], right: &[u8]) -> usize {
         }
         offset += 8;
     }
-    while offset < min_len && left[offset] == right[offset] {
+    while offset < len_min && left[offset] == right[offset] {
         offset += 1;
     }
     offset
@@ -130,8 +130,8 @@ pub(crate) fn siphash24_128_keyed(bytes: &[u8], key0: u64, key1: u64) -> u128 {
     }
 
     let mut last_word = ((bytes.len() as u64) & 0xff) << 56;
-    for (byte_idx, &byte) in tail.iter().enumerate() {
-        last_word |= u64::from(byte) << (byte_idx * 8);
+    for (byte_index, &byte) in tail.iter().enumerate() {
+        last_word |= u64::from(byte) << (byte_index * 8);
     }
     state3 ^= last_word;
     sipround(&mut state0, &mut state1, &mut state2, &mut state3);
@@ -143,16 +143,16 @@ pub(crate) fn siphash24_128_keyed(bytes: &[u8], key0: u64, key1: u64) -> u128 {
     sipround(&mut state0, &mut state1, &mut state2, &mut state3);
     sipround(&mut state0, &mut state1, &mut state2, &mut state3);
     sipround(&mut state0, &mut state1, &mut state2, &mut state3);
-    let hash_lo = state0 ^ state1 ^ state2 ^ state3;
+    let hash_low = state0 ^ state1 ^ state2 ^ state3;
 
     state1 ^= 0xdd;
     sipround(&mut state0, &mut state1, &mut state2, &mut state3);
     sipround(&mut state0, &mut state1, &mut state2, &mut state3);
     sipround(&mut state0, &mut state1, &mut state2, &mut state3);
     sipround(&mut state0, &mut state1, &mut state2, &mut state3);
-    let hash_hi = state0 ^ state1 ^ state2 ^ state3;
+    let hash_high = state0 ^ state1 ^ state2 ^ state3;
 
-    u128::from(hash_lo) | (u128::from(hash_hi) << 64)
+    u128::from(hash_low) | (u128::from(hash_high) << 64)
 }
 
 /// Deterministic 128-bit SipHash-2-4-128 fingerprint with fixed FRSE domain keys.
@@ -194,13 +194,13 @@ impl ByteNormalizer for AsciiLowerByte {
 
 /// Maximal suffix helper for Crochemore-Perrin Two-Way substring search.
 #[inline]
-fn two_way_max_suffix<N: ByteNormalizer>(needle: &[u8], reverse: bool) -> (usize, usize) {
+fn two_way_suffix_max<N: ByteNormalizer>(needle: &[u8], reverse: bool) -> (usize, usize) {
     let needle_len = needle.len();
-    let mut max_suffix = usize::MAX; // represents -1
+    let mut suffix_max = usize::MAX; // represents -1
     let mut candidate = 0usize;
     let mut offset = 1usize;
     let mut period = 1usize;
-    // `max_suffix + candidate + offset` (with `max_suffix` read as -1 initially) grows by at
+    // `suffix_max + candidate + offset` (with `suffix_max` read as -1 initially) grows by at
     // least 1 per iteration and stays below `2 * needle_len`, which bounds the loop.
     let mut iterations = 0usize;
     while candidate + offset < needle_len {
@@ -210,7 +210,7 @@ fn two_way_max_suffix<N: ByteNormalizer>(needle: &[u8], reverse: bool) -> (usize
             "the maximal-suffix scan runs at most 2 * needle_len steps"
         );
         let candidate_byte = N::normalize(needle[candidate + offset]);
-        let suffix_byte = N::normalize(needle[max_suffix.wrapping_add(offset)]);
+        let suffix_byte = N::normalize(needle[suffix_max.wrapping_add(offset)]);
         let is_smaller = if reverse {
             candidate_byte > suffix_byte
         } else {
@@ -219,7 +219,7 @@ fn two_way_max_suffix<N: ByteNormalizer>(needle: &[u8], reverse: bool) -> (usize
         if is_smaller {
             candidate += offset;
             offset = 1;
-            period = candidate.wrapping_sub(max_suffix);
+            period = candidate.wrapping_sub(suffix_max);
         } else if candidate_byte == suffix_byte {
             if offset != period {
                 offset += 1;
@@ -228,13 +228,13 @@ fn two_way_max_suffix<N: ByteNormalizer>(needle: &[u8], reverse: bool) -> (usize
                 offset = 1;
             }
         } else {
-            max_suffix = candidate;
-            candidate = max_suffix + 1;
+            suffix_max = candidate;
+            candidate = suffix_max + 1;
             offset = 1;
             period = 1;
         }
     }
-    let split = max_suffix.wrapping_add(1);
+    let split = suffix_max.wrapping_add(1);
     assert!(
         split < needle_len,
         "the maximal suffix starts inside the needle"
@@ -256,9 +256,9 @@ fn find_substring_two_way<N: ByteNormalizer>(haystack: &[u8], needle: &[u8]) -> 
         needle_len <= haystack.len(),
         "callers reject needles longer than the haystack"
     );
-    let max_pos = haystack.len() - needle_len;
-    let (split_forward, period_forward) = two_way_max_suffix::<N>(needle, false);
-    let (split_reverse, period_reverse) = two_way_max_suffix::<N>(needle, true);
+    let position_max = haystack.len() - needle_len;
+    let (split_forward, period_forward) = two_way_suffix_max::<N>(needle, false);
+    let (split_reverse, period_reverse) = two_way_suffix_max::<N>(needle, true);
     let (split, period) = if split_forward > split_reverse {
         (split_forward, period_forward)
     } else {
@@ -266,59 +266,61 @@ fn find_substring_two_way<N: ByteNormalizer>(haystack: &[u8], needle: &[u8]) -> 
     };
 
     let prefix_periodic =
-        (0..split).all(|idx| N::normalize(needle[idx]) == N::normalize(needle[period + idx]));
+        (0..split).all(|index| N::normalize(needle[index]) == N::normalize(needle[period + index]));
     if prefix_periodic {
-        let mut pos = 0usize;
+        let mut position = 0usize;
         let mut memory = 0usize;
-        while pos <= max_pos {
-            let mut right_idx = split.max(memory);
-            while right_idx < needle_len
-                && N::normalize(needle[right_idx]) == N::normalize(haystack[pos + right_idx])
+        while position <= position_max {
+            let mut right_index = split.max(memory);
+            while right_index < needle_len
+                && N::normalize(needle[right_index])
+                    == N::normalize(haystack[position + right_index])
             {
-                right_idx += 1;
+                right_index += 1;
             }
-            if right_idx < needle_len {
-                pos += right_idx - split + 1;
+            if right_index < needle_len {
+                position += right_index - split + 1;
                 memory = 0;
             } else {
-                let mut left_idx = split;
-                while left_idx > memory
-                    && N::normalize(needle[left_idx - 1])
-                        == N::normalize(haystack[pos + left_idx - 1])
+                let mut left_index = split;
+                while left_index > memory
+                    && N::normalize(needle[left_index - 1])
+                        == N::normalize(haystack[position + left_index - 1])
                 {
-                    left_idx -= 1;
+                    left_index -= 1;
                 }
-                if left_idx <= memory {
-                    return Some(pos);
+                if left_index <= memory {
+                    return Some(position);
                 }
-                pos += period;
+                position += period;
                 memory = needle_len - period;
             }
         }
     } else {
         let shift = split.max(needle_len - split) + 1;
-        let mut pos = 0usize;
-        while pos <= max_pos {
-            let mut right_idx = split;
-            while right_idx < needle_len
-                && N::normalize(needle[right_idx]) == N::normalize(haystack[pos + right_idx])
+        let mut position = 0usize;
+        while position <= position_max {
+            let mut right_index = split;
+            while right_index < needle_len
+                && N::normalize(needle[right_index])
+                    == N::normalize(haystack[position + right_index])
             {
-                right_idx += 1;
+                right_index += 1;
             }
-            if right_idx < needle_len {
-                pos += right_idx - split + 1;
+            if right_index < needle_len {
+                position += right_index - split + 1;
             } else {
-                let mut left_idx = split;
-                while left_idx > 0
-                    && N::normalize(needle[left_idx - 1])
-                        == N::normalize(haystack[pos + left_idx - 1])
+                let mut left_index = split;
+                while left_index > 0
+                    && N::normalize(needle[left_index - 1])
+                        == N::normalize(haystack[position + left_index - 1])
                 {
-                    left_idx -= 1;
+                    left_index -= 1;
                 }
-                if left_idx == 0 {
-                    return Some(pos);
+                if left_index == 0 {
+                    return Some(position);
                 }
-                pos += shift;
+                position += shift;
             }
         }
     }
@@ -328,7 +330,7 @@ fn find_substring_two_way<N: ByteNormalizer>(haystack: &[u8], needle: &[u8]) -> 
 /// First byte offset of `needle` inside `haystack`, or `None`.
 #[inline]
 #[must_use]
-pub(crate) fn find_substring_pos(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+pub(crate) fn find_substring_position(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     let needle_len = needle.len();
     if needle_len == 0 {
         return Some(0);
@@ -342,13 +344,13 @@ pub(crate) fn find_substring_pos(haystack: &[u8], needle: &[u8]) -> Option<usize
     }
     if needle_len <= 4 {
         let last_byte = needle[needle_len - 1];
-        let max_pos = haystack.len() - needle_len;
-        for pos in 0..=max_pos {
-            if haystack[pos] == first_byte
-                && haystack[pos + needle_len - 1] == last_byte
-                && haystack[pos..pos + needle_len] == *needle
+        let position_max = haystack.len() - needle_len;
+        for position in 0..=position_max {
+            if haystack[position] == first_byte
+                && haystack[position + needle_len - 1] == last_byte
+                && haystack[position..position + needle_len] == *needle
             {
-                return Some(pos);
+                return Some(position);
             }
         }
         return None;
@@ -360,7 +362,7 @@ pub(crate) fn find_substring_pos(haystack: &[u8], needle: &[u8]) -> Option<usize
 #[inline]
 #[must_use]
 pub(crate) fn slice_contains(haystack: &[u8], needle: &[u8]) -> bool {
-    find_substring_pos(haystack, needle).is_some()
+    find_substring_position(haystack, needle).is_some()
 }
 
 /// ASCII case-insensitive equality (`left.eq_ignore_ascii_case(right)`).
@@ -405,11 +407,11 @@ pub(crate) fn ascii_contains_ignore_case(haystack: &[u8], needle: &[u8]) -> bool
     }
     if needle_len <= 8 {
         let last_lower = needle[needle_len - 1].to_ascii_lowercase();
-        let max_pos = haystack.len() - needle_len;
-        for pos in 0..=max_pos {
-            if haystack[pos].to_ascii_lowercase() == first_lower
-                && haystack[pos + needle_len - 1].to_ascii_lowercase() == last_lower
-                && haystack[pos..pos + needle_len].eq_ignore_ascii_case(needle)
+        let position_max = haystack.len() - needle_len;
+        for position in 0..=position_max {
+            if haystack[position].to_ascii_lowercase() == first_lower
+                && haystack[position + needle_len - 1].to_ascii_lowercase() == last_lower
+                && haystack[position..position + needle_len].eq_ignore_ascii_case(needle)
             {
                 return true;
             }
@@ -423,9 +425,9 @@ pub(crate) fn ascii_contains_ignore_case(haystack: &[u8], needle: &[u8]) -> bool
 /// with `prefix`, or `None` if `prefix` consists solely of `0xFF` bytes (or is empty).
 #[must_use]
 pub(crate) fn next_prefix_upper_bound(prefix: &[u8]) -> Option<Vec<u8>> {
-    let pos = prefix.iter().rposition(|&byte| byte != 0xFF)?;
-    let mut upper = prefix[..=pos].to_vec();
-    upper[pos] += 1;
+    let position = prefix.iter().rposition(|&byte| byte != 0xFF)?;
+    let mut upper = prefix[..=position].to_vec();
+    upper[position] += 1;
     assert!(
         upper.as_slice() > prefix,
         "the bound sorts after the prefix itself"
@@ -483,9 +485,9 @@ mod tests {
                 0xed, 0x51,
             ],
         ];
-        let input_buf: Vec<u8> = (0u8..64).collect();
+        let input_buffer: Vec<u8> = (0u8..64).collect();
         for (len, expected_bytes) in expected.iter().enumerate() {
-            let actual = siphash24_128_keyed(&input_buf[..len], key0, key1).to_le_bytes();
+            let actual = siphash24_128_keyed(&input_buffer[..len], key0, key1).to_le_bytes();
             assert_eq!(
                 &actual, expected_bytes,
                 "siphash24-128 mismatch at len={len}"
@@ -519,26 +521,26 @@ mod tests {
             b"babbabbababa",
             b"0100101001010010010100101",
         ];
-        assert_eq!(find_substring_pos(b"cbababa", b"ababa"), Some(2));
-        assert_eq!(find_substring_pos(b"bbababa", b"ababa"), Some(2));
+        assert_eq!(find_substring_position(b"cbababa", b"ababa"), Some(2));
+        assert_eq!(find_substring_position(b"bbababa", b"ababa"), Some(2));
         assert_eq!(
-            find_substring_pos(b"x/api/v1/api/v1/api/v1", b"/api/v1/api/v1"),
+            find_substring_position(b"x/api/v1/api/v1/api/v1", b"/api/v1/api/v1"),
             Some(1)
         );
         for bits in 0u8..128 {
-            let mut needle_buf = [0u8; 7];
-            for (bit_idx, slot) in needle_buf.iter_mut().enumerate() {
-                *slot = if (bits >> bit_idx) & 1 == 1 {
+            let mut needle_buffer = [0u8; 7];
+            for (bit_index, slot) in needle_buffer.iter_mut().enumerate() {
+                *slot = if (bits >> bit_index) & 1 == 1 {
                     b'b'
                 } else {
                     b'a'
                 };
             }
             for len in [5usize, 6, 7] {
-                let needle = &needle_buf[..len];
+                let needle = &needle_buffer[..len];
                 for &haystack in haystacks {
                     assert_eq!(
-                        find_substring_pos(haystack, needle),
+                        find_substring_position(haystack, needle),
                         naive_find(haystack, needle),
                         "haystack={haystack:?}, needle={needle:?}"
                     );
@@ -552,9 +554,9 @@ mod tests {
         let mut haystack = vec![b'a'; 20_000];
         let mut needle = vec![b'a'; 10_000];
         needle.push(b'b');
-        assert_eq!(find_substring_pos(&haystack, &needle), None);
+        assert_eq!(find_substring_position(&haystack, &needle), None);
         haystack[15_000] = b'b';
-        assert_eq!(find_substring_pos(&haystack, &needle), Some(5_000));
+        assert_eq!(find_substring_position(&haystack, &needle), Some(5_000));
     }
 
     #[test]
@@ -572,8 +574,8 @@ mod tests {
         assert!(ascii_contains_ignore_case(&haystack, b"ABABABABABAC"));
         // Adversarial periodic linear-time ASCII-CI check.
         let mut big_haystack = vec![b'a'; 20_000];
-        for (idx, byte) in big_haystack.iter_mut().enumerate() {
-            if idx & 1 == 1 {
+        for (index, byte) in big_haystack.iter_mut().enumerate() {
+            if index & 1 == 1 {
                 *byte = b'A';
             }
         }

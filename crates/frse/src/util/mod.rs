@@ -84,9 +84,9 @@ fn narrow_failed<S: Debug>(value: S) -> ! {
 #[inline]
 pub(crate) fn shrink_if_oversized<T>(vec: &mut Vec<T>) {
     const { assert!(size_of::<T>() > 0, "zero-sized vectors never allocate") };
-    let elem_size = size_of::<T>();
+    let element_size = size_of::<T>();
     // Allow 1/8 slack (floor), but never less than `VEC_SHRINK_SLACK_BYTES`.
-    let slack = (vec.len() / 8).max(VEC_SHRINK_SLACK_BYTES / elem_size);
+    let slack = (vec.len() / 8).max(VEC_SHRINK_SLACK_BYTES / element_size);
     // Cannot overflow: a non-zero-sized `Vec` holds at most `isize::MAX` elements.
     if vec.capacity() > vec.len() + slack {
         vec.shrink_to_fit();

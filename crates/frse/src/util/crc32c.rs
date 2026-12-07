@@ -21,15 +21,16 @@ const fn build_tables() -> [[u32; 256]; 8] {
         byte += 1;
     }
 
-    let mut table_idx = 1usize;
-    while table_idx < 8 {
-        let mut byte_idx = 0usize;
-        while byte_idx < 256 {
-            let prev = tables[table_idx - 1][byte_idx];
-            tables[table_idx][byte_idx] = (prev >> 8) ^ tables[0][(prev & 0xFF) as usize];
-            byte_idx += 1;
+    let mut table_index = 1usize;
+    while table_index < 8 {
+        let mut byte_index = 0usize;
+        while byte_index < 256 {
+            let previous = tables[table_index - 1][byte_index];
+            tables[table_index][byte_index] =
+                (previous >> 8) ^ tables[0][(previous & 0xFF) as usize];
+            byte_index += 1;
         }
-        table_idx += 1;
+        table_index += 1;
     }
     tables
 }

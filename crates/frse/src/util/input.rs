@@ -52,8 +52,8 @@ pub(crate) trait RowSource<'a> {
     /// Total number of rows (including `NULL` rows).
     fn len(&self) -> usize;
 
-    /// True iff row `idx` is non-null.
-    fn is_valid(&self, idx: usize) -> bool;
+    /// True iff row `index` is non-null.
+    fn is_valid(&self, index: usize) -> bool;
 
     /// True iff this source contains at least one `NULL` row.
     fn has_nulls(&self) -> bool;
@@ -61,8 +61,8 @@ pub(crate) trait RowSource<'a> {
     /// Number of `NULL` rows (`0` iff `!self.has_nulls()`).
     fn null_count(&self) -> usize;
 
-    /// Borrow the byte slice of row `idx` (always `&[]` for `NULL` rows).
-    fn row(&self, idx: usize) -> &'a [u8];
+    /// Borrow the byte slice of row `index` (always `&[]` for `NULL` rows).
+    fn row(&self, index: usize) -> &'a [u8];
 }
 
 impl<'a> RowSource<'a> for &[&'a [u8]] {
@@ -72,7 +72,7 @@ impl<'a> RowSource<'a> for &[&'a [u8]] {
     }
 
     #[inline(always)]
-    fn is_valid(&self, _idx: usize) -> bool {
+    fn is_valid(&self, _index: usize) -> bool {
         true
     }
 
@@ -87,22 +87,22 @@ impl<'a> RowSource<'a> for &[&'a [u8]] {
     }
 
     #[inline(always)]
-    fn row(&self, idx: usize) -> &'a [u8] {
-        self[idx]
+    fn row(&self, index: usize) -> &'a [u8] {
+        self[index]
     }
 }
 
 /// Check a source's row count against [`BLOCK_ROWS_MAX`] and convert it to `u32` once, here at
 /// the encode boundary.
-fn checked_row_count(num_rows: usize) -> Result<u32, CodecError> {
+fn checked_row_count(row_count: usize) -> Result<u32, CodecError> {
     const LIMIT_EXCEEDED: CodecError = CodecError::LimitExceeded {
         detail: "block row count exceeds BLOCK_ROWS_MAX",
     };
-    let num_rows = u32::try_from(num_rows).map_err(|_| LIMIT_EXCEEDED)?;
-    if u64::from(num_rows) > u64::from(BLOCK_ROWS_MAX) {
+    let row_count = u32::try_from(row_count).map_err(|_| LIMIT_EXCEEDED)?;
+    if u64::from(row_count) > u64::from(BLOCK_ROWS_MAX) {
         return Err(LIMIT_EXCEEDED);
     }
-    Ok(num_rows)
+    Ok(row_count)
 }
 
 /// Slice-of-slices row source with validated canonical nullability.
@@ -114,34 +114,37 @@ pub(crate) struct SliceRows<'a> {
 
 impl<'a> SliceRows<'a> {
     pub(crate) fn new(rows: &'a [&'a [u8]], validity: Option<&[u8]>) -> Result<Self, CodecError> {
-        let num_rows = checked_row_count(rows.len())?;
-        let (norm_validity, null_count) = normalize_validity(validity, num_rows)?;
+        let row_count = checked_row_count(rows.len())?;
+        let (norm_validity, null_count) = normalize_validity(validity, row_count)?;
         let validity_ref = norm_validity.as_deref();
-        let max_bytes = BLOCK_UNCOMPRESSED_BYTES_MAX as u64;
+        let bytes_max = BLOCK_UNCOMPRESSED_BYTES_MAX as u64;
         let mut total_bytes = 0u64;
-        for (row_idx, &row) in rows.iter().enumerate() {
-            if !is_valid_bit(validity_ref, row_idx) {
+        for (row_index, &row) in rows.iter().enumerate() {
+            if !is_valid_bit(validity_ref, row_index) {
                 continue;
             }
             let row_len = row.len() as u64;
-            if row_len > max_bytes {
+            if row_len > bytes_max {
                 return Err(CodecError::LimitExceeded {
                     detail: "row byte length exceeds BLOCK_UNCOMPRESSED_BYTES_MAX",
                 });
             }
-            // Cannot overflow: both terms are at most `max_bytes` (a `u32`).
+            // Cannot overflow: both terms are at most `bytes_max` (a `u32`).
             total_bytes += row_len;
-            if total_bytes > max_bytes {
+            if total_bytes > bytes_max {
                 return Err(CodecError::LimitExceeded {
                     detail: "block uncompressed size exceeds BLOCK_UNCOMPRESSED_BYTES_MAX",
                 });
             }
         }
         assert!(
-            total_bytes <= max_bytes,
+            total_bytes <= bytes_max,
             "the loop rejects oversized blocks"
         );
-        assert!(null_count <= num_rows, "NULL rows are a subset of the rows");
+        assert!(
+            null_count <= row_count,
+            "NULL rows are a subset of the rows"
+        );
         if null_count == 0 {
             assert!(
                 norm_validity.is_none(),
@@ -168,9 +171,9 @@ impl<'a> RowSource<'a> for SliceRows<'a> {
     }
 
     #[inline(always)]
-    fn is_valid(&self, idx: usize) -> bool {
-        assert!(idx < self.len(), "encoders only visit rows of the source");
-        is_valid_bit(self.validity.as_deref(), idx)
+    fn is_valid(&self, index: usize) -> bool {
+        assert!(index < self.len(), "encoders only visit rows of the source");
+        is_valid_bit(self.validity.as_deref(), index)
     }
 
     #[inline(always)]
@@ -184,9 +187,9 @@ impl<'a> RowSource<'a> for SliceRows<'a> {
     }
 
     #[inline(always)]
-    fn row(&self, idx: usize) -> &'a [u8] {
-        if self.is_valid(idx) {
-            self.rows[idx]
+    fn row(&self, index: usize) -> &'a [u8] {
+        if self.is_valid(index) {
+            self.rows[index]
         } else {
             &[]
         }
@@ -198,7 +201,7 @@ impl<'a> RowSource<'a> for SliceRows<'a> {
 pub(crate) struct FlatRows<'a, O: ColumnOffset> {
     data: &'a [u8],
     offsets: &'a [O],
-    num_rows: u32,
+    row_count: u32,
     validity: Option<Vec<u8>>,
     null_count: u32,
 }
@@ -213,12 +216,12 @@ impl<'a, O: ColumnOffset> FlatRows<'a, O> {
             return Ok(Self {
                 data,
                 offsets,
-                num_rows: 0,
+                row_count: 0,
                 validity: None,
                 null_count: 0,
             });
         }
-        let num_rows = checked_row_count(offsets.len() - 1)?;
+        let row_count = checked_row_count(offsets.len() - 1)?;
         let first = offsets[0]
             .to_usize_checked()
             .ok_or(CodecError::InvalidInput {
@@ -229,16 +232,16 @@ impl<'a, O: ColumnOffset> FlatRows<'a, O> {
                 detail: "offset exceeds data buffer length",
             });
         }
-        let (norm_validity, null_count) = normalize_validity(validity, num_rows)?;
+        let (norm_validity, null_count) = normalize_validity(validity, row_count)?;
         let validity_ref = norm_validity.as_deref();
-        let mut prev_offset = first;
-        let max_bytes = BLOCK_UNCOMPRESSED_BYTES_MAX as u64;
+        let mut previous_offset = first;
+        let bytes_max = BLOCK_UNCOMPRESSED_BYTES_MAX as u64;
         let mut total_bytes = 0u64;
-        for (row_idx, &offset) in offsets[1..].iter().enumerate() {
+        for (row_index, &offset) in offsets[1..].iter().enumerate() {
             let current_offset = offset.to_usize_checked().ok_or(CodecError::InvalidInput {
                 detail: "negative or out-of-range offset",
             })?;
-            if current_offset < prev_offset {
+            if current_offset < previous_offset {
                 return Err(CodecError::InvalidInput {
                     detail: "offsets must be monotonically non-decreasing",
                 });
@@ -248,32 +251,35 @@ impl<'a, O: ColumnOffset> FlatRows<'a, O> {
                     detail: "offset exceeds data buffer length",
                 });
             }
-            if is_valid_bit(validity_ref, row_idx) {
-                let row_len = (current_offset - prev_offset) as u64;
-                if row_len > max_bytes {
+            if is_valid_bit(validity_ref, row_index) {
+                let row_len = (current_offset - previous_offset) as u64;
+                if row_len > bytes_max {
                     return Err(CodecError::LimitExceeded {
                         detail: "row byte length exceeds BLOCK_UNCOMPRESSED_BYTES_MAX",
                     });
                 }
-                // Cannot overflow: both terms are at most `max_bytes` (a `u32`).
+                // Cannot overflow: both terms are at most `bytes_max` (a `u32`).
                 total_bytes += row_len;
-                if total_bytes > max_bytes {
+                if total_bytes > bytes_max {
                     return Err(CodecError::LimitExceeded {
                         detail: "block uncompressed size exceeds BLOCK_UNCOMPRESSED_BYTES_MAX",
                     });
                 }
             }
-            prev_offset = current_offset;
+            previous_offset = current_offset;
         }
         assert!(
-            prev_offset <= data.len(),
+            previous_offset <= data.len(),
             "every offset was checked against data"
         );
         assert!(
-            total_bytes <= max_bytes,
+            total_bytes <= bytes_max,
             "the loop rejects oversized blocks"
         );
-        assert!(null_count <= num_rows, "NULL rows are a subset of the rows");
+        assert!(
+            null_count <= row_count,
+            "NULL rows are a subset of the rows"
+        );
         if null_count == 0 {
             assert!(
                 norm_validity.is_none(),
@@ -283,7 +289,7 @@ impl<'a, O: ColumnOffset> FlatRows<'a, O> {
         Ok(Self {
             data,
             offsets,
-            num_rows,
+            row_count,
             validity: norm_validity,
             null_count,
         })
@@ -298,13 +304,13 @@ impl<'a, O: ColumnOffset> FlatRows<'a, O> {
 impl<'a, O: ColumnOffset> RowSource<'a> for FlatRows<'a, O> {
     #[inline(always)]
     fn len(&self) -> usize {
-        self.num_rows as usize
+        self.row_count as usize
     }
 
     #[inline(always)]
-    fn is_valid(&self, idx: usize) -> bool {
-        assert!(idx < self.len(), "encoders only visit rows of the source");
-        is_valid_bit(self.validity.as_deref(), idx)
+    fn is_valid(&self, index: usize) -> bool {
+        assert!(index < self.len(), "encoders only visit rows of the source");
+        is_valid_bit(self.validity.as_deref(), index)
     }
 
     #[inline(always)]
@@ -318,13 +324,13 @@ impl<'a, O: ColumnOffset> RowSource<'a> for FlatRows<'a, O> {
     }
 
     #[inline(always)]
-    fn row(&self, idx: usize) -> &'a [u8] {
-        if !self.is_valid(idx) {
+    fn row(&self, index: usize) -> &'a [u8] {
+        if !self.is_valid(index) {
             return &[];
         }
         const VALIDATED: &str = "FlatRows::new converted and bounds-checked every offset";
-        let start = self.offsets[idx].to_usize_checked().expect(VALIDATED);
-        let end = self.offsets[idx + 1].to_usize_checked().expect(VALIDATED);
+        let start = self.offsets[index].to_usize_checked().expect(VALIDATED);
+        let end = self.offsets[index + 1].to_usize_checked().expect(VALIDATED);
         &self.data[start..end]
     }
 }
