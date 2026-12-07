@@ -243,11 +243,14 @@ impl FrseBlock {
                 existing_id
             } else {
                 let next_distinct = anchor_offsets.len();
-                if next_distinct > distinct_max
-                    // Cannot overflow: both lengths are within the `u32` block byte limit.
-                    || (next_distinct >= WHOLE_DICTIONARY_FALLBACK_ROWS_MIN
-                        && anchor_data.len() + row.len() > WHOLE_DICTIONARY_ANCHOR_BYTES_MAX)
-                {
+                if next_distinct > distinct_max {
+                    return None;
+                }
+                // Past the fallback threshold, also give up once the anchor bytes outgrow the cap.
+                // Cannot overflow: both lengths are within the `u32` block byte limit.
+                let anchor_bytes_over_cap =
+                    anchor_data.len() + row.len() > WHOLE_DICTIONARY_ANCHOR_BYTES_MAX;
+                if next_distinct >= WHOLE_DICTIONARY_FALLBACK_ROWS_MIN && anchor_bytes_over_cap {
                     return None;
                 }
                 let new_id: u32 = narrow(next_distinct - 1);
@@ -847,10 +850,8 @@ fn encode_prefix_frame_payload_anchors(
     } else {
         choice.wire_overhead()
     };
-    let wire_compressed = if choice.symbol_table().symbol_count() > 0
-        && !anchor_data.is_empty()
-        && choice.encoder().covers_all_bytes(anchor_data)
-    {
+    let anything_to_code = choice.symbol_table().symbol_count() > 0 && !anchor_data.is_empty();
+    let wire_compressed = if anything_to_code && choice.encoder().covers_all_bytes(anchor_data) {
         let mut compressed = Vec::with_capacity(anchor_data.len());
         choice.encoder().encode(anchor_data, &mut compressed);
         if anchor_symbol_table_cost + compressed.len() < anchor_data.len() {

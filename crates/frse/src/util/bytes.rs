@@ -216,6 +216,9 @@ fn two_way_suffix_max<N: ByteNormalizer>(needle: &[u8], reverse: bool) -> (usize
         } else {
             candidate_byte < suffix_byte
         };
+        // The three cases of the maximal-suffix scan (Crochemore-Perrin): the candidate falls
+        // behind the current suffix (extend the period past it), ties it (advance within the
+        // period), or beats it (the candidate becomes the new maximal suffix).
         if is_smaller {
             candidate += offset;
             offset = 1;
@@ -371,6 +374,8 @@ pub(crate) fn find_substring_position(haystack: &[u8], needle: &[u8]) -> Option<
         let last_byte = needle[needle_len - 1];
         let position_max = haystack.len() - needle_len;
         for position in 0..=position_max {
+            // Deliberate short-circuit prefilter: the first and last bytes reject most positions
+            // before the full compare.
             if haystack[position] == first_byte
                 && haystack[position + needle_len - 1] == last_byte
                 && haystack[position..position + needle_len] == *needle
@@ -434,6 +439,8 @@ pub(crate) fn ascii_contains_ignore_case(haystack: &[u8], needle: &[u8]) -> bool
         let last_lower = needle[needle_len - 1].to_ascii_lowercase();
         let position_max = haystack.len() - needle_len;
         for position in 0..=position_max {
+            // Deliberate short-circuit prefilter: the first and last bytes reject most positions
+            // before the full compare.
             if haystack[position].to_ascii_lowercase() == first_lower
                 && haystack[position + needle_len - 1].to_ascii_lowercase() == last_lower
                 && haystack[position..position + needle_len].eq_ignore_ascii_case(needle)

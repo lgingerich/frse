@@ -11,7 +11,7 @@ use crate::codecs::symbol::{
     symbol_early_exit_starts_with, symbol_streams_eq,
 };
 use crate::errors::RowError;
-use crate::util::bitmap::{is_valid_bit, validity_word};
+use crate::util::bitmap::{is_valid_bit, validity_word, word_tail_mask};
 use crate::util::bytes::{fnv1a_64, slice_contains};
 use crate::util::narrow;
 
@@ -786,8 +786,7 @@ fn broadcast_whole_dictionary_hashes(
     for group_index in 0..ids.group_count() {
         let count = group_row_count(row_count, group_index);
         let valid_word = validity_word(validity, group_index, row_count);
-        let all_valid = count == MINI_BLOCK_ROWS && valid_word == u64::MAX
-            || (count < MINI_BLOCK_ROWS && valid_word == (1u64 << count) - 1);
+        let all_valid = valid_word == word_tail_mask(count);
         match ids.group_kind(group_index) {
             GroupKind::Constant(constant_id) => {
                 let constant_hash = anchor_hashes[constant_id as usize];

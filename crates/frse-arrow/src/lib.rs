@@ -404,6 +404,7 @@ impl FrseBlockArrowExt for FrseBlock {
         &self,
         range: Range<u32>,
     ) -> Result<StringViewArray, FrseArrowError> {
+        // `whole_dictionary_range_views` indexes the range directly, so check it first.
         if range.start > range.end || range.end > self.row_count() {
             return Err(RowError::RangeOutOfBounds {
                 start: range.start,

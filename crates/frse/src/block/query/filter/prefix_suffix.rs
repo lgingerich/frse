@@ -103,6 +103,7 @@ impl FrseBlock {
                     let end_row = (base_row + STRIDE8_ROWS).min(self.row_count as usize);
                     let anchor_lcp =
                         lcp_len(prefix_frame.anchors.slice(group_index), prefix_needle);
+                    let anchor_starts_with_needle = anchor_lcp == prefix_needle.len();
                     for (row_offset, &row_prefix_len) in
                         prefix_lens[base_row..end_row].iter().enumerate()
                     {
@@ -111,15 +112,20 @@ impl FrseBlock {
                             continue;
                         }
                         let prefix_len = usize::from(row_prefix_len);
-                        if anchor_lcp >= prefix_needle.len() && prefix_len >= prefix_needle.len() {
-                            set_bit(output_bitmap, row_index);
-                        } else if anchor_lcp < prefix_len && anchor_lcp < prefix_needle.len() {
-                            continue;
-                        } else if self.starts_with_valid_buffer(
-                            row_index,
-                            prefix_needle,
-                            &mut row_buffer,
-                        ) {
+                        // The anchor alone decides a row whose shared prefix covers the whole
+                        // needle (when the anchor starts with it) or the byte where anchor and
+                        // needle first differ.
+                        let anchor_decides = if anchor_starts_with_needle {
+                            prefix_len >= prefix_needle.len()
+                        } else {
+                            prefix_len > anchor_lcp
+                        };
+                        let matched = if anchor_decides {
+                            anchor_starts_with_needle
+                        } else {
+                            self.starts_with_valid_buffer(row_index, prefix_needle, &mut row_buffer)
+                        };
+                        if matched {
                             set_bit(output_bitmap, row_index);
                         }
                     }

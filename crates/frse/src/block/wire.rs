@@ -20,7 +20,7 @@ use crate::codecs::radix::{Alphabet16, Alphabet64, RadixExceptions, SkeletonTemp
 use crate::codecs::symbol::{SeedDictionary, SymbolTable};
 use crate::config::{DECODE_BUFFER_PADDING, DecodeLimits, RESIDUAL_PADDING_BYTES};
 use crate::errors::CodecError;
-use crate::util::bitmap::{BYTE_BIT_MASK, is_valid_bit, validity_word};
+use crate::util::bitmap::{BYTE_BIT_MASK, is_valid_bit, validity_word, word_tail_mask};
 use crate::util::crc32c::crc32c;
 use crate::util::wire::{
     BorrowedPackedU32, CountingSink, WireReader, WireSink, read_packed_u16_slice,
@@ -188,13 +188,20 @@ impl HeaderFlags {
         let uses_external_seed = ((byte >> 3) & 1) != 0;
         let residual_mode = ResidualMode::from_tag((byte >> 4) & 0x07)?;
         let has_exceptions = (byte & 0x80) != 0;
+        let flags = Self {
+            anchor_mode,
+            anchor_wire_compressed,
+            uses_external_seed,
+            residual_mode,
+            has_exceptions,
+        };
 
-        if has_exceptions
-            && !matches!(
-                residual_mode,
-                ResidualMode::SkeletonNibble16 | ResidualMode::Nibble16 | ResidualMode::Radix64
-            )
-        {
+        // Only radix residuals carry PFOR exceptions.
+        let radix_residual = matches!(
+            residual_mode,
+            ResidualMode::SkeletonNibble16 | ResidualMode::Nibble16 | ResidualMode::Radix64
+        );
+        if has_exceptions && !radix_residual {
             return Err(CodecError::InvalidHeader);
         }
         if anchor_mode == AnchorMode::Direct && anchor_wire_compressed {
@@ -207,18 +214,12 @@ impl HeaderFlags {
                 detail: "WholeDictionary block must have Empty residual mode",
             });
         }
-        if uses_external_seed && !anchor_wire_compressed && residual_mode != ResidualMode::Symbol {
+        if uses_external_seed && !flags.needs_symbol_table() {
             return Err(CodecError::CorruptBlock {
                 detail: "external seed flag set on block that does not use SymbolTable",
             });
         }
-        Ok(Self {
-            anchor_mode,
-            anchor_wire_compressed,
-            uses_external_seed,
-            residual_mode,
-            has_exceptions,
-        })
+        Ok(flags)
     }
 
     #[inline]
@@ -242,7 +243,10 @@ pub(super) struct ParsedHeader<'a> {
 /// Parse the 11-byte `FRSE` header and strip any trailing 4-byte checksum slice without verifying
 /// CRC32C.
 pub(super) fn parse_header(buffer: &[u8]) -> Result<ParsedHeader<'_>, CodecError> {
-    if buffer.len() < WIRE_HEADER_BYTES || buffer[0..4] != WIRE_MAGIC {
+    if buffer.len() < WIRE_HEADER_BYTES {
+        return Err(CodecError::InvalidHeader);
+    }
+    if buffer[0..4] != WIRE_MAGIC {
         return Err(CodecError::InvalidHeader);
     }
     if buffer[4] != WIRE_VERSION {
@@ -417,6 +421,8 @@ impl FrseBlock {
                 .as_ref()
                 .expect("a block whose modes need a symbol table is always built with one")
                 .write_wire(out);
+        } else {
+            // Neither stage uses a symbol table: the section is absent.
         }
 
         // 2. Residual metadata (`Alphabet16` / `SkeletonTemplate` / `Alphabet64`).
@@ -553,15 +559,15 @@ impl FrseBlock {
         let radix_header = RadixWireHeader::read_wire(&mut reader, flags.residual_mode)?;
 
         // 3. Anchor table (`WholeDictionary` / `Stride8Prefix` / `PrefixDictionary`).
-        let anchors = if flags.anchor_mode != AnchorMode::Direct {
+        let anchors = if flags.anchor_mode == AnchorMode::Direct {
+            None
+        } else {
             Some(read_anchor_table(
                 &mut reader,
                 &header,
                 decoded_bytes_max,
                 symbol_table.as_deref(),
             )?)
-        } else {
-            None
         };
 
         let (data, total_raw_bytes) = if flags.anchor_mode == AnchorMode::WholeDictionary {
@@ -991,11 +997,7 @@ impl WholeDictionaryLenWalker<'_> {
             count <= MINI_BLOCK_ROWS,
             "a mini-block group holds at most MINI_BLOCK_ROWS rows"
         );
-        let all_valid_mask = if count == MINI_BLOCK_ROWS {
-            u64::MAX
-        } else {
-            (1u64 << count) - 1
-        };
+        let all_valid_mask = word_tail_mask(count);
         match self.ids.group_kind(group_index) {
             GroupKind::Constant(constant_id) => {
                 let anchor_len = self.anchor_len(constant_id);
@@ -1065,9 +1067,14 @@ fn read_prefix_frame(
             for (row_index, &raw_prefix_len) in prefix_lens.iter().enumerate() {
                 let prefix_len = usize::from(raw_prefix_len);
                 let anchor_len = anchors.len_of(row_index >> STRIDE8_ROW_SHIFT);
-                if prefix_len > row_len(row_out_offsets, row_index) || prefix_len > anchor_len {
+                if prefix_len > row_len(row_out_offsets, row_index) {
                     return Err(CodecError::CorruptBlock {
-                        detail: "Stride8Prefix row prefix length exceeds row or anchor length",
+                        detail: "Stride8Prefix row prefix length exceeds row length",
+                    });
+                }
+                if prefix_len > anchor_len {
+                    return Err(CodecError::CorruptBlock {
+                        detail: "Stride8Prefix row prefix length exceeds anchor length",
                     });
                 }
             }
@@ -1273,7 +1280,7 @@ fn read_front_coded_anchor_table_suffix_bytes(
         let previous_len = (offsets[anchor_id] - offsets[anchor_id - 1]) as usize;
         let current_len = (offsets[anchor_id + 1] - offsets[anchor_id]) as usize;
         let shared = lcp_lens[anchor_id - 1] as usize;
-        if shared > previous_len || shared > current_len {
+        if shared > previous_len.min(current_len) {
             return Err(CodecError::CorruptBlock {
                 detail: "front-coded anchor LCP exceeds anchor length",
             });
@@ -1312,13 +1319,18 @@ fn read_front_coded_anchor_table_rebuild(
         let suffix = &suffixes[suffix_position..suffix_position + suffix_len];
         suffix_position += suffix_len;
 
-        // Canonical strict order check in O(1):
-        // - If `suffix_len == 0`, then `current <= previous` (duplicate or shorter prefix).
-        // - If `shared < previous_len`, then `previous[shared] < suffix[0]` simultaneously proves
-        //   `previous < current` and proves `shared` is the exact longest common prefix (rejecting
-        //   forged shorter LCPs).
-        if suffix_len == 0 || (shared < previous_len && data[previous_start + shared] >= suffix[0])
-        {
+        // Canonical strict order check in O(1). An empty suffix makes `current <= previous` (a
+        // duplicate or a shorter prefix).
+        if suffix_len == 0 {
+            return Err(CodecError::CorruptBlock {
+                detail: "WholeDictionary anchor table is not canonically strictly sorted",
+            });
+        }
+        // When `previous` continues past `shared` (the short-circuit guards the index),
+        // `previous[shared] < suffix[0]` proves both `previous < current` and that `shared` is the
+        // exact LCP (rejecting forged shorter LCPs). Otherwise `previous` is a proper prefix of
+        // `current`, which is already ascending with an exact LCP.
+        if shared < previous_len && data[previous_start + shared] >= suffix[0] {
             return Err(CodecError::CorruptBlock {
                 detail: "WholeDictionary anchor table is not canonically strictly sorted",
             });
@@ -1513,7 +1525,7 @@ fn read_anchor_table_check_count(
             }
         }
         AnchorMode::PrefixDictionary => {
-            if anchor_count == 0 || anchor_count > PREFIX_DICTIONARY_PREFIXES_MAX + 1 {
+            if !(1..=PREFIX_DICTIONARY_PREFIXES_MAX + 1).contains(&anchor_count) {
                 return Err(CodecError::CorruptBlock {
                     detail: "PrefixDictionary anchor count must be in 1..=256",
                 });
@@ -1737,7 +1749,9 @@ fn read_residual_offsets_and_len_skeleton(
     let residual_len = |row_index: usize| layout.residual_len(row_index);
     let skeleton_packed_len = usize::from(skeleton.variable_len()).div_ceil(2);
     let total_len = usize::from(skeleton.total_len());
-    if exceptions.is_none() && layout.validity.is_none() {
+    // With no exceptions and no NULLs, every row packs to the same length.
+    let every_row_packed = exceptions.is_none() && layout.validity.is_none();
+    if every_row_packed {
         for row_index in 0..layout.row_count() {
             if residual_len(row_index) != total_len {
                 return Err(CodecError::CorruptBlock {

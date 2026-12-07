@@ -266,6 +266,9 @@ pub(crate) fn decode_nibble16_simd<S: Simd>(
         target.len() >= decoded_len,
         "the caller sized target for the decoded row"
     );
+    // The SIMD paths load 16 packed bytes and store 16 or 32 output bytes, past the row's end on
+    // a short row, so each also checks that both buffers have that much room (padding).
+    // Single-row callers may pass unpadded buffers, which take the scalar tail.
     if decoded_len <= 16 && compressed.len() >= 16 && target.len() >= 16 {
         let (first, _) = registers.unpack(u8x16::from_slice(simd, &compressed[0..16]));
         first.store_slice(&mut target[0..16]);
@@ -279,6 +282,9 @@ pub(crate) fn decode_nibble16_simd<S: Simd>(
     }
     let mut input_offset = 0usize;
     let mut out_offset = 0usize;
+    // Full 32-byte steps stay inside the row, so the asserts above already imply the two capacity
+    // terms. They stay because they let the slices below skip bounds checks: looping on
+    // `decoded_len` alone cost `lt` 8-14% on `3_UnsortedUrls` and `5_NaturalText` via layout.
     while out_offset + 32 <= decoded_len
         && input_offset + 16 <= compressed.len()
         && out_offset + 32 <= target.len()
@@ -360,6 +366,9 @@ pub(crate) fn decode_radix64_simd<S: Simd>(
 
     let mut input_offset = 0usize;
     let mut out_offset = 0usize;
+    // Both SIMD loops over-read the packed row and over-write the target past the row's end, so
+    // each step also needs that much room in both buffers. Single-row callers may pass an unpadded
+    // target, so there is no capacity to assert up front; the scalar tail finishes the row.
     while out_offset < decoded_len
         && input_offset + RADIX64_LOAD_WINDOW_BYTES <= compressed_padded.len()
         && out_offset + 32 <= target.len()

@@ -886,7 +886,11 @@ fn parse_direct_borrowed_metadata<'a>(
             let alphabet = Box::new(Alphabet16::read_wire(&mut reader)?);
             let skeleton = Box::new(SkeletonTemplate::read_wire(&mut reader)?);
             let row_lens = BorrowedPackedU32::borrow(&mut reader, row_count)?;
-            let clean_payload = if !flags.has_exceptions && !has_nulls {
+            // Only a block with no exceptions and no NULLs packs every row to one stride, which
+            // the borrowed view reads in place.
+            let clean_payload = if flags.has_exceptions || has_nulls {
+                None
+            } else {
                 let payload_len = u64::from(reader.read_u32_le()?);
                 let expected =
                     u64::from(row_count) * u64::from(skeleton.variable_len().div_ceil(2));
@@ -903,8 +907,6 @@ fn parse_direct_borrowed_metadata<'a>(
                      row has a non-empty packed stride"
                 );
                 Some(slice)
-            } else {
-                None
             };
             BorrowedMetadata::DirectSkeleton {
                 alphabet,

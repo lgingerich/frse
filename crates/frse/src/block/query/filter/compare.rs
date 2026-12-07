@@ -73,6 +73,32 @@ impl<'a> RangeQuery<'a> {
     }
 }
 
+/// How a `Stride8Prefix` group's anchor compares with a range query's bound, given their LCP.
+#[derive(Debug, Clone, Copy)]
+enum AnchorBoundOrder {
+    /// The bound is a prefix of the anchor (`lcp == bound.len()`).
+    BoundIsPrefix,
+    /// The anchor and bound first differ at `lcp`, where both have a byte. Every row whose shared
+    /// prefix reaches past `lcp` orders the same way, so it gets this precomputed `op` verdict.
+    DiffersAt(bool),
+    /// The anchor is a proper prefix of the bound.
+    AnchorIsPrefix,
+}
+
+impl AnchorBoundOrder {
+    /// Classify `anchor` against `query.bound`, where `lcp = lcp_len(anchor, query.bound)`.
+    fn new(anchor: &[u8], query: RangeQuery<'_>, lcp: usize) -> Self {
+        let RangeQuery { op, bound } = query;
+        if lcp == bound.len() {
+            Self::BoundIsPrefix
+        } else if lcp < anchor.len() {
+            Self::DiffersAt(op.matches(anchor[lcp].cmp(&bound[lcp])))
+        } else {
+            Self::AnchorIsPrefix
+        }
+    }
+}
+
 /// Check whether cached block zone-map bounds `(value_min, value_max)` decisively resolve
 /// `row <op> bound`.
 #[inline]
@@ -362,12 +388,14 @@ impl FrseBlock {
         output_bitmap: &mut [u64],
     ) {
         let RangeQuery { op, bound } = query;
+        let less_matches = op.matches(Ordering::Less);
         let mut row_buffer = Vec::new();
         match &prefix_frame.index {
             PrefixIndex::Stride8 { prefix_lens } => {
                 for group_index in 0..prefix_frame.anchors.count() {
                     let anchor_slice = prefix_frame.anchors.slice(group_index);
                     let anchor_lcp = lcp_len(anchor_slice, bound);
+                    let anchor_order = AnchorBoundOrder::new(anchor_slice, query, anchor_lcp);
                     let base_row = group_index * STRIDE8_ROWS;
                     let end_row = (base_row + STRIDE8_ROWS).min(self.row_count as usize);
                     for (row_offset, &row_prefix_len) in
@@ -378,22 +406,23 @@ impl FrseBlock {
                             continue;
                         }
                         let prefix_len = usize::from(row_prefix_len);
-                        // Anchor and bound differ at `anchor_lcp`, inside this row's shared prefix.
-                        let differs_in_prefix = anchor_lcp < anchor_slice.len()
-                            && anchor_lcp < bound.len()
-                            && prefix_len > anchor_lcp;
-                        let matched = if differs_in_prefix {
-                            op.matches(anchor_slice[anchor_lcp].cmp(&bound[anchor_lcp]))
-                        } else if anchor_lcp == bound.len() && prefix_len >= bound.len() {
-                            op.matches(row_len(row_out_offsets, row_index).cmp(&bound.len()))
-                        } else if row_len(row_out_offsets, row_index) == prefix_len {
-                            op.matches(Ordering::Less)
-                        } else {
-                            op.matches(self.compare_bound_valid_buffer(
+                        let matched = match anchor_order {
+                            // The row's shared prefix reaches the first anchor/bound difference.
+                            AnchorBoundOrder::DiffersAt(matched) if prefix_len > anchor_lcp => {
+                                matched
+                            }
+                            // The row starts with the bound: only its length can differ.
+                            AnchorBoundOrder::BoundIsPrefix if prefix_len >= bound.len() => {
+                                op.matches(row_len(row_out_offsets, row_index).cmp(&bound.len()))
+                            }
+                            // Otherwise the shared prefix is a proper prefix of the bound, so a
+                            // row with nothing past it sorts first.
+                            _ if row_len(row_out_offsets, row_index) == prefix_len => less_matches,
+                            _ => op.matches(self.compare_bound_valid_buffer(
                                 row_index,
                                 bound,
                                 &mut row_buffer,
-                            ))
+                            )),
                         };
                         if matched {
                             set_bit(output_bitmap, row_index);

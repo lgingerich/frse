@@ -106,6 +106,19 @@ fn copy_anchor_exact(
 /// Exact anchor copy, selected by `WIDTH = COPY_EXACT` in [`copy_anchor`].
 const COPY_EXACT: usize = 0;
 
+/// Narrowest SIMD copy width (16, 32, or 64) that holds every anchor of at most `len_max` bytes.
+/// Longer anchors also map to 64: [`copy_anchor_simd64`] copies them exactly.
+#[inline(always)]
+fn anchor_copy_width(len_max: u32) -> usize {
+    if len_max <= 16 {
+        16
+    } else if len_max <= 32 {
+        32
+    } else {
+        64
+    }
+}
+
 /// Copy anchor `anchor_id` to `target[write_offset..]` and return the new write offset, with a
 /// `WIDTH`-byte SIMD copy (16, 32, or 64) or an exact copy (`COPY_EXACT`). `WIDTH` is a
 /// compile-time constant, so each caller's row loop compiles to one copy kernel.
@@ -354,14 +367,13 @@ fn decode_packed_groups4<S: Simd>(
     };
     let quarters = [quarter0, quarter1, quarter2, quarter3];
     let group_ids = [&*ids0, &*ids1, &*ids2, &*ids3];
-    if anchors.len_max <= 16 && fits(16) {
-        decode_packed_lanes4::<S, 16>(simd, anchors, quarters, group_ids);
-    } else if anchors.len_max <= 32 && fits(32) {
-        decode_packed_lanes4::<S, 32>(simd, anchors, quarters, group_ids);
-    } else if fits(64) {
-        decode_packed_lanes4::<S, 64>(simd, anchors, quarters, group_ids);
-    } else {
-        decode_packed_lanes4::<S, COPY_EXACT>(simd, anchors, quarters, group_ids);
+    // A wider copy only fits where a narrower one does, so an output too short for the width
+    // class copies exactly.
+    match anchor_copy_width(anchors.len_max) {
+        16 if fits(16) => decode_packed_lanes4::<S, 16>(simd, anchors, quarters, group_ids),
+        32 if fits(32) => decode_packed_lanes4::<S, 32>(simd, anchors, quarters, group_ids),
+        64 if fits(64) => decode_packed_lanes4::<S, 64>(simd, anchors, quarters, group_ids),
+        _ => decode_packed_lanes4::<S, COPY_EXACT>(simd, anchors, quarters, group_ids),
     }
 }
 
@@ -548,13 +560,19 @@ fn decode_whole_group_rows<S: Simd>(
     group_ids: &[u32],
 ) {
     let output_len = quarter.output.len();
-    if anchors.len_max <= 16 && output_len >= 16 {
-        decode_whole_group_copy_rows::<S, 16>(simd, anchors, quarter, group_ids, true);
-    } else if anchors.len_max <= 32 && output_len >= 32 {
-        decode_whole_group_copy_rows::<S, 32>(simd, anchors, quarter, group_ids, true);
-    } else {
-        let use_fast = anchors.len_max <= 64 && output_len >= 64;
-        decode_whole_group_copy_rows::<S, 64>(simd, anchors, quarter, group_ids, use_fast);
+    match anchor_copy_width(anchors.len_max) {
+        16 if output_len >= 16 => {
+            decode_whole_group_copy_rows::<S, 16>(simd, anchors, quarter, group_ids, true);
+        }
+        32 if output_len >= 32 => {
+            decode_whole_group_copy_rows::<S, 32>(simd, anchors, quarter, group_ids, true);
+        }
+        // The 64-byte kernel, with exact copies for an output too short for the width class or
+        // anchors longer than 64 bytes.
+        _ => {
+            let use_fast = anchors.len_max <= 64 && output_len >= 64;
+            decode_whole_group_copy_rows::<S, 64>(simd, anchors, quarter, group_ids, use_fast);
+        }
     }
 }
 

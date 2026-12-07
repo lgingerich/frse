@@ -417,14 +417,16 @@ impl RadixExceptions {
             });
         }
         let row_ids = read_packed_u32_slice(reader, exception_count)?;
-        for index in 0..exception_count {
-            if (row_ids[index] as usize) >= row_count
-                || (index > 0 && row_ids[index] <= row_ids[index - 1])
-            {
-                return Err(CodecError::CorruptBlock {
-                    detail: "radix exception row_ids must be strictly ascending and in bounds",
-                });
-            }
+        if row_ids.windows(2).any(|pair| pair[1] <= pair[0]) {
+            return Err(CodecError::CorruptBlock {
+                detail: "radix exception row_ids must be strictly ascending",
+            });
+        }
+        // Strictly ascending, so the last id bounds every other.
+        if row_ids[exception_count - 1] as usize >= row_count {
+            return Err(CodecError::CorruptBlock {
+                detail: "radix exception row_id out of bounds",
+            });
         }
         let offsets = read_packed_u32_lens(reader, exception_count)?;
         let total_bytes = offsets[exception_count] as usize;

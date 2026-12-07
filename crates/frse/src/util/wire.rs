@@ -425,6 +425,7 @@ const fn packed_group_wire_bytes_bound(group_len: usize, values: RangeInclusive<
     let mut index = 0;
     while index < TIER_STARTS.len() {
         let low = TIER_STARTS[index];
+        // The tier starts strictly inside the range (`value_min < low <= value_max`).
         if value_min < low && low <= value_max {
             let bytes = packed_group_wire_len(group_len, low..=value_max);
             if bytes > bound {
@@ -975,6 +976,7 @@ fn unpack_deltas_checked(
         "parse_group borrows exactly ceil(count * bit_width / 8) packed bytes"
     );
     let tail_bits: u32 = narrow(total_bits & BYTE_BIT_MASK);
+    // `tail_bits != 0` means `total_bits > 0`, so the short-circuit guards the last-byte index.
     if tail_bits != 0 && packed[packed.len() - 1] >> tail_bits != 0 {
         return Err(CodecError::CorruptBlock {
             detail: "packed integer group has non-zero padding bits",
@@ -1061,9 +1063,15 @@ fn unpack_group_checked(
         let mut exception_deltas = [0u32; PACKED_GROUP_SIZE];
         let (has_zero, delta_max) =
             unpack_deltas_checked(packed, exception_count, bit_width, &mut exception_deltas)?;
-        if has_zero || (delta_max >> (u32::from(bit_width) - 1)) == 0 {
+        // Canonical exceptions differ from the base value, and their widest delta uses the top bit.
+        if has_zero {
             return Err(CodecError::CorruptBlock {
-                detail: "non-canonical sparse packed integer group delta or width",
+                detail: "non-canonical sparse packed integer group: zero exception delta",
+            });
+        }
+        if (delta_max >> (u32::from(bit_width) - 1)) == 0 {
+            return Err(CodecError::CorruptBlock {
+                detail: "non-canonical sparse packed integer group: width not minimal",
             });
         }
         let Some(group_max) = value_min.checked_add(delta_max) else {
@@ -1080,9 +1088,14 @@ fn unpack_group_checked(
         let mut previous_index: Option<usize> = None;
         for (position, &raw_index) in indices.iter().enumerate() {
             let lane = usize::from(raw_index);
-            if lane >= group_len || previous_index.is_some_and(|previous| lane <= previous) {
+            if lane >= group_len {
                 return Err(CodecError::CorruptBlock {
-                    detail: "sparse packed integer indices not strictly ascending in bounds",
+                    detail: "sparse packed integer index out of bounds",
+                });
+            }
+            if previous_index.is_some_and(|previous| lane <= previous) {
+                return Err(CodecError::CorruptBlock {
+                    detail: "sparse packed integer indices not strictly ascending",
                 });
             }
             previous_index = Some(lane);
@@ -1092,9 +1105,16 @@ fn unpack_group_checked(
     }
 
     let (has_zero, delta_max) = unpack_deltas_checked(packed, group_len, bit_width, out)?;
-    if !has_zero || (delta_max >> (u32::from(bit_width) - 1)) == 0 {
+    // A canonical group's base is its minimum (some delta is zero), and its widest delta uses the
+    // top bit.
+    if !has_zero {
         return Err(CodecError::CorruptBlock {
-            detail: "non-canonical packed integer group width or base",
+            detail: "non-canonical packed integer group: base is not the minimum",
+        });
+    }
+    if (delta_max >> (u32::from(bit_width) - 1)) == 0 {
+        return Err(CodecError::CorruptBlock {
+            detail: "non-canonical packed integer group: width not minimal",
         });
     }
     let Some(group_max) = value_min.checked_add(delta_max) else {
@@ -1676,7 +1696,7 @@ mod tests {
         assert!(matches!(
             read_packed_u32_slice(&mut reader, 2),
             Err(CodecError::CorruptBlock {
-                detail: "non-canonical packed integer group width or base"
+                detail: "non-canonical packed integer group: width not minimal"
             })
         ));
 
@@ -1685,7 +1705,7 @@ mod tests {
         assert!(matches!(
             read_packed_u32_slice(&mut reader, 2),
             Err(CodecError::CorruptBlock {
-                detail: "non-canonical packed integer group width or base"
+                detail: "non-canonical packed integer group: base is not the minimum"
             })
         ));
 

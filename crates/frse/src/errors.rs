@@ -212,6 +212,15 @@ impl RowError {
         }
     }
 
+    /// `Ok` iff `range` is a forward (`start <= end`) sub-range of `0..row_count`.
+    pub(crate) const fn check_range(range: &Range<u32>, row_count: u32) -> Result<(), Self> {
+        if range.start <= range.end && range.end <= row_count {
+            Ok(())
+        } else {
+            Err(Self::range_out_of_bounds(range))
+        }
+    }
+
     pub(crate) const fn buffer_too_small(required: u64) -> Self {
         Self::BufferTooSmall { required }
     }

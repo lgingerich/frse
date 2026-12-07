@@ -2,6 +2,7 @@
 
 use std::cell::Cell;
 use std::collections::HashSet;
+use std::ops::RangeInclusive;
 
 use super::patch_filter_exceptions;
 use super::whole_dictionary::{broadcast_whole_dictionary_hits, filter_eq_whole_dictionary};
@@ -84,10 +85,10 @@ impl NeedleLenBounds {
         bounds
     }
 
-    /// `(len_min, len_max)` widened once for per-row length checks; `len_min > len_max` for an
-    /// empty set, so every row falls outside.
-    fn len_range(self) -> (usize, usize) {
-        (u64_to_usize(self.len_min), u64_to_usize(self.len_max))
+    /// `len_min..=len_max` widened once for per-row length checks; empty (`len_min > len_max`)
+    /// for an empty set, so every row falls outside.
+    fn len_range(self) -> RangeInclusive<usize> {
+        u64_to_usize(self.len_min)..=u64_to_usize(self.len_max)
     }
 }
 
@@ -418,11 +419,11 @@ impl FrseBlock {
         output_bitmap: &mut [u64],
     ) {
         let NeedleLenBounds { has_empty, .. } = needle_set.len_bounds;
-        let (len_min, len_max) = needle_set.len_bounds.len_range();
+        let len_range = needle_set.len_bounds.len_range();
         let mut row_buffer = Vec::new();
         active_rows.for_each(|row_index| {
             let row_byte_len = row_len(row_out_offsets, row_index);
-            if row_byte_len < len_min || row_byte_len > len_max {
+            if !len_range.contains(&row_byte_len) {
                 return;
             }
             if row_byte_len == 0 {
@@ -452,7 +453,7 @@ impl FrseBlock {
             ..
         } = stream;
         let NeedleLenBounds { has_empty, .. } = needle_set.len_bounds;
-        let (len_min, len_max) = needle_set.len_bounds.len_range();
+        let len_range = needle_set.len_bounds.len_range();
         let lookup = &needle_set.lookup;
         let verdicts = symbol_table.build_in_verdicts(needle_set.needles);
         let current_row_len = Cell::new(0usize);
@@ -466,11 +467,11 @@ impl FrseBlock {
                 let row_byte_len = row_len(row_out_offsets, row_index);
                 if row_byte_len == 0 {
                     Some(has_empty)
-                } else if row_byte_len < len_min || row_byte_len > len_max {
-                    Some(false)
-                } else {
+                } else if len_range.contains(&row_byte_len) {
                     current_row_len.set(row_byte_len);
                     None
+                } else {
+                    Some(false)
                 }
             },
             |tokens| {
@@ -555,10 +556,10 @@ fn filter_in_direct_raw(
     active_rows: ActiveRows<'_>,
     output_bitmap: &mut [u64],
 ) {
-    let (len_min, len_max) = needle_set.len_bounds.len_range();
+    let len_range = needle_set.len_bounds.len_range();
     active_rows.for_each(|row_index| {
         let row_byte_len = row_len(rows.row_out_offsets, row_index);
-        if row_byte_len >= len_min && row_byte_len <= len_max {
+        if len_range.contains(&row_byte_len) {
             let (payload_start, payload_end) =
                 raw_row_span(rows.offsets, rows.row_out_offsets, row_index);
             if needle_set

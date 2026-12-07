@@ -93,13 +93,14 @@ impl SymbolEncoder {
         for symbol_id in 0..symbol_table.symbol_count {
             let len = symbol_table.lens_pad[usize::from(symbol_id)];
             let entry = &symbol_table.table16[usize::from(symbol_id)];
-            if len == 1 {
-                single[usize::from(entry[0])] = symbol_id;
-            } else if len == 2 {
-                let key = u16::from(entry[0]) | (u16::from(entry[1]) << 8);
-                short2_entries.push((key, symbol_id));
-            } else if len >= 3 {
-                long_symbols.push((len, symbol_id));
+            match len {
+                1 => single[usize::from(entry[0])] = symbol_id,
+                2 => {
+                    let key = u16::from(entry[0]) | (u16::from(entry[1]) << 8);
+                    short2_entries.push((key, symbol_id));
+                }
+                3.. => long_symbols.push((len, symbol_id)),
+                0 => unreachable!("SymbolTable phrases are at least one byte long"),
             }
         }
 
@@ -396,6 +397,8 @@ impl SymbolEncoder {
             if pair_code != u16::MAX {
                 return (2, pair_code);
             }
+        } else {
+            // One byte left: only a single-byte code fits.
         }
         (1, self.single[usize::from(source[position])])
     }

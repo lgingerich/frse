@@ -420,10 +420,13 @@ impl RadixResidual {
                 has_exceptions: exceptions.is_some(),
             },
         };
-        if !has_exceptions || (left_start < left_end && right_start < right_end) {
-            Some(payload[left_start..left_end] == payload[right_start..right_end])
-        } else {
+        // With exceptions, an empty packed span may be an exception row whose bytes live in the
+        // exception table, so only two packed rows compare in place.
+        let both_packed = left_start < left_end && right_start < right_end;
+        if has_exceptions && !both_packed {
             None
+        } else {
+            Some(payload[left_start..left_end] == payload[right_start..right_end])
         }
     }
 

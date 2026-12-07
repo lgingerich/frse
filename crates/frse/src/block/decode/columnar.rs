@@ -299,9 +299,7 @@ impl FrseBlock {
         output: &mut Vec<u8>,
         row_offsets: &mut Vec<u32>,
     ) -> Result<(), CodecError> {
-        if range.start > range.end || range.end > self.row_count {
-            return Err(RowError::range_out_of_bounds(&range).into());
-        }
+        RowError::check_range(&range, self.row_count)?;
         if range.is_empty() {
             output.clear();
             row_offsets.clear();
@@ -378,9 +376,7 @@ impl FrseBlock {
         range: Range<u32>,
         output: &mut Vec<u8>,
     ) -> Result<bool, CodecError> {
-        if range.start > range.end || range.end > self.row_count {
-            return Err(RowError::range_out_of_bounds(&range).into());
-        }
+        RowError::check_range(&range, self.row_count)?;
         Ok(copy_validity_range(
             self.validity.as_deref(),
             range.start as usize..range.end as usize,

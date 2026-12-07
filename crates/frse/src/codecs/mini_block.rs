@@ -197,26 +197,19 @@ fn find_sparse_candidate(
 
     let mut candidates = [0u32; 3];
     let mut counts = [0u8; 3];
+    // Misra-Gries heavy hitters with three counters: count a tracked id, else track it in a free
+    // slot, else decrement every counter.
     for &id in slice {
-        if counts[0] > 0 && candidates[0] == id {
-            counts[0] += 1;
-        } else if counts[1] > 0 && candidates[1] == id {
-            counts[1] += 1;
-        } else if counts[2] > 0 && candidates[2] == id {
-            counts[2] += 1;
-        } else if counts[0] == 0 {
-            candidates[0] = id;
-            counts[0] = 1;
-        } else if counts[1] == 0 {
-            candidates[1] = id;
-            counts[1] = 1;
-        } else if counts[2] == 0 {
-            candidates[2] = id;
-            counts[2] = 1;
+        let tracked = (0..3).find(|&slot| counts[slot] > 0 && candidates[slot] == id);
+        if let Some(slot) = tracked {
+            counts[slot] += 1;
+        } else if let Some(slot) = counts.iter().position(|&count| count == 0) {
+            candidates[slot] = id;
+            counts[slot] = 1;
         } else {
-            counts[0] -= 1;
-            counts[1] -= 1;
-            counts[2] -= 1;
+            for count in &mut counts {
+                *count -= 1;
+            }
         }
     }
 

@@ -348,9 +348,7 @@ impl<'a> WholeDictionaryExport<'a> {
     /// Returns [`RowError::RangeOutOfBounds`] if `range` is reversed or ends past
     /// `self.row_count()`, and [`RowError::BufferTooSmall`] if `output.len() < range.len()`.
     pub fn unpack_ids_range(&self, range: Range<u32>, output: &mut [u32]) -> Result<(), RowError> {
-        if range.start > range.end || range.end > self.row_count {
-            return Err(RowError::range_out_of_bounds(&range));
-        }
+        RowError::check_range(&range, self.row_count)?;
         let len = (range.end - range.start) as usize;
         if output.len() < len {
             return Err(RowError::buffer_too_small(len as u64));

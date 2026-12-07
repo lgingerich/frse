@@ -183,21 +183,25 @@ impl FrseBlock {
         }
         // Check O(log D) sorted dictionary membership or O(1) alphabet/skeleton first (avoids
         // computing the lazy zone map when rejected!).
-        if let BlockData::WholeDictionary { anchors, .. } = &self.data {
-            if anchors.binary_search(needle).is_err() {
-                return false;
+        match &self.data {
+            BlockData::WholeDictionary { anchors, .. } => {
+                if anchors.binary_search(needle).is_err() {
+                    return false;
+                }
             }
-        } else if let BlockData::Framed {
-            prefix: None,
-            residuals,
-            ..
-        } = &self.data
-        {
-            match residuals {
+            BlockData::Framed {
+                prefix: None,
+                residuals,
+                ..
+            } => match residuals {
                 ResidualData::Empty if !needle.is_empty() => return false,
                 ResidualData::Radix(radix) if !radix.might_contain_needle(needle) => return false,
                 _ => {}
-            }
+            },
+            // A prefix frame has no O(1) membership check; the zone map decides.
+            BlockData::Framed {
+                prefix: Some(_), ..
+            } => {}
         }
         let Some((value_min, value_max)) = self.zone_map_bounds() else {
             return false;

@@ -851,58 +851,64 @@ pub(crate) fn symbol_streams_eq(
     let mut left_phrase: &[u8] = &[];
     let mut right_phrase: &[u8] = &[];
     loop {
-        if left_phrase.is_empty() && right_phrase.is_empty() {
-            match symbol_table.width {
-                SymbolWidth::U8 => {
-                    let skip = lcp_len(
-                        &payload[left_position..left_end],
-                        &payload[right_position..right_end],
-                    );
-                    left_position += skip;
-                    right_position += skip;
-                }
-                SymbolWidth::U12 => {
-                    while left_position < left_end && right_position < right_end {
-                        let left_code = read_u12_token(payload, left_position);
-                        let right_code = read_u12_token(payload, right_position);
-                        if left_code != right_code {
-                            left_phrase = symbol_table.phrase(left_code);
-                            right_phrase = symbol_table.phrase(right_code);
+        match (left_phrase.is_empty(), right_phrase.is_empty()) {
+            (true, true) => {
+                match symbol_table.width {
+                    SymbolWidth::U8 => {
+                        let skip = lcp_len(
+                            &payload[left_position..left_end],
+                            &payload[right_position..right_end],
+                        );
+                        left_position += skip;
+                        right_position += skip;
+                    }
+                    SymbolWidth::U12 => {
+                        while left_position < left_end && right_position < right_end {
+                            let left_code = read_u12_token(payload, left_position);
+                            let right_code = read_u12_token(payload, right_position);
+                            if left_code != right_code {
+                                left_phrase = symbol_table.phrase(left_code);
+                                right_phrase = symbol_table.phrase(right_code);
+                                left_position += 1;
+                                right_position += 1;
+                                break;
+                            }
                             left_position += 1;
                             right_position += 1;
-                            break;
                         }
-                        left_position += 1;
-                        right_position += 1;
                     }
                 }
+                if left_phrase.is_empty() && right_phrase.is_empty() {
+                    if left_position == left_end || right_position == right_end {
+                        return left_position == left_end && right_position == right_end;
+                    }
+                    left_phrase =
+                        symbol_table.phrase(symbol_code_at(symbol_table, payload, left_position));
+                    right_phrase =
+                        symbol_table.phrase(symbol_code_at(symbol_table, payload, right_position));
+                    left_position += 1;
+                    right_position += 1;
+                }
             }
-            if left_phrase.is_empty() && right_phrase.is_empty() {
-                if left_position == left_end || right_position == right_end {
-                    return left_position == left_end && right_position == right_end;
+            (true, false) => {
+                if left_position == left_end {
+                    return false;
                 }
                 left_phrase =
                     symbol_table.phrase(symbol_code_at(symbol_table, payload, left_position));
+                left_position += 1;
+            }
+            (false, true) => {
+                if right_position == right_end {
+                    return false;
+                }
                 right_phrase =
                     symbol_table.phrase(symbol_code_at(symbol_table, payload, right_position));
-                left_position += 1;
                 right_position += 1;
             }
-        } else if left_phrase.is_empty() {
-            if left_position == left_end {
-                return false;
-            }
-            left_phrase = symbol_table.phrase(symbol_code_at(symbol_table, payload, left_position));
-            left_position += 1;
-        } else if right_phrase.is_empty() {
-            if right_position == right_end {
-                return false;
-            }
-            right_phrase =
-                symbol_table.phrase(symbol_code_at(symbol_table, payload, right_position));
-            right_position += 1;
+            // Both phrases have bytes left: compare them below.
+            (false, false) => {}
         }
-
         let common_len = left_phrase.len().min(right_phrase.len());
         // Each iteration must consume phrase bytes, or the loop would never end.
         assert!(

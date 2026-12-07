@@ -367,8 +367,10 @@ pub(super) fn collect_anchor_sample<'a, R: RowSource<'a>>(rows: &R) -> AnchorSam
 
     // On very sparse-valid blocks (>90% NULLs), backfill `radix` from `RadixSample::from_source`
     // so structured radix columns (e.g. sparse UUIDs) are still discovered cleanly.
+    // `valid_count == 0` makes the bound 0, so an all-NULL block never backfills.
     let valid_count = rows.len() - rows.null_count();
-    let radix = if rows.has_nulls() && valid_count > 0 && radix_rows.len() < valid_count.min(64) {
+    let sample_short_of_valid_rows = radix_rows.len() < valid_count.min(64);
+    let radix = if rows.has_nulls() && sample_short_of_valid_rows {
         RadixSample::from_source(rows)
     } else {
         RadixSample {
@@ -797,11 +799,17 @@ fn estimate_whole_dictionary_wire(
         .collect();
     let sample_total_lcp: usize = sample_lcps.iter().map(|&lcp| lcp as usize).sum();
     let sample_lcp_wire = packed_u32_slice_wire_len(&sample_lcps);
-    let use_front_coding = sample_distinct >= 2
-        && (sample_total_lcp > sample_lcp_wire * 3
-            || (unique_bytes_estimate < ANCHOR_TRAINING_BYTES_MIN
-                && context.settings.seed.is_none()
-                && sample_total_lcp > sample_lcp_wire));
+    // A small table with no seed stays raw (`estimate_anchor_payload_wire` trains no symbol
+    // table), so front coding pays once the shared prefixes outweigh their LCP table. Otherwise
+    // the symbol table already shrinks those prefixes, and front coding must win 3:1.
+    let anchors_stay_raw =
+        unique_bytes_estimate < ANCHOR_TRAINING_BYTES_MIN && context.settings.seed.is_none();
+    let lcp_saving_min = if anchors_stay_raw {
+        sample_lcp_wire
+    } else {
+        sample_lcp_wire * 3
+    };
+    let use_front_coding = sample_distinct >= 2 && sample_total_lcp > lcp_saving_min;
 
     let (probe_rows, probe_bytes) = estimate_whole_dictionary_wire_probe(
         &sorted_unique,
@@ -1085,14 +1093,17 @@ pub(super) fn select_anchor_mode<'a>(
     whole_dictionary: WholeDictionaryCandidate,
 ) -> AnchorChoice<'a> {
     let row_count = sample.row_count();
-    let valid_count = sample.valid_count();
     let allow_whole_dictionary = whole_dictionary == WholeDictionaryCandidate::Included;
     // The rows the MDL estimators mine and evaluate: the chunk sample's valid rows, or the
     // whole-block backfill on >90%-NULL blocks. `sample.sampled_valid_count` instead counts the
     // chunk rows that `unique_rows` is drawn from, and only pairs with it. The two differ after the
     // backfill and are not interchangeable.
     let sample_valid_len = sample.radix.rows.len();
-    if row_count < 16 || sample_valid_len == 0 || valid_count == 0 {
+    if row_count < 16 {
+        return AnchorChoice::Direct(None);
+    }
+    // The radix sample holds valid rows only, so this also returns for an all-NULL block.
+    if sample_valid_len == 0 {
         return AnchorChoice::Direct(None);
     }
 
@@ -1106,17 +1117,18 @@ pub(super) fn select_anchor_mode<'a>(
     // --- Exact zero-false-negative pre-filters ---
     let prefilter = estimate_whole_dictionary_prefilter(sample);
 
-    // Fast-path WholeDictionary only when non-null values genuinely repeat
-    // (`< sampled_valid_count`).
-    if allow_whole_dictionary
-        && sample.unique_rows.len() < sample.sampled_valid_count as usize
-        && u64_to_usize(prefilter.whole_dictionary_ram) * 4 <= total_raw_estimate
-    {
-        return AnchorChoice::WholeDictionary;
-    }
-
-    let whole_dictionary_viable = allow_whole_dictionary
-        && select_anchor_mode_whole_dictionary_viable(sample, &prefilter, total_raw_estimate);
+    let whole_dictionary_viable = if allow_whole_dictionary {
+        // Fast-path WholeDictionary only when non-null values genuinely repeat
+        // (`< sampled_valid_count`) and the dictionary is at most a quarter of the raw bytes.
+        let values_repeat = sample.unique_rows.len() < sample.sampled_valid_count as usize;
+        let dictionary_ram = u64_to_usize(prefilter.whole_dictionary_ram);
+        if values_repeat && dictionary_ram * 4 <= total_raw_estimate {
+            return AnchorChoice::WholeDictionary;
+        }
+        select_anchor_mode_whole_dictionary_viable(sample, &prefilter, total_raw_estimate)
+    } else {
+        false
+    };
     let use_holdout = sample.chunk_count >= 4 && sample_valid_len >= 128;
     let (mine_rows, eval_rows) = if use_holdout {
         split_holdout_chunks(&sample.radix.rows)
@@ -1134,10 +1146,10 @@ pub(super) fn select_anchor_mode<'a>(
         stride8: select_anchor_mode_stride8_viable(sample),
         prefix_dictionary: mine_frequent_prefixes(mine_slice, row_count),
     };
-    if candidates.whole_dictionary.is_none()
-        && !candidates.stride8
-        && candidates.prefix_dictionary.is_none()
-    {
+    let any_candidate = candidates.whole_dictionary.is_some()
+        || candidates.stride8
+        || candidates.prefix_dictionary.is_some();
+    if !any_candidate {
         return AnchorChoice::Direct(None);
     }
     select_anchor_mode_evaluate(
@@ -1160,10 +1172,18 @@ fn select_anchor_mode_whole_dictionary_viable(
 ) -> bool {
     let row_count = sample.row_count();
     let distinct_estimate = u64_to_usize(prefilter.distinct_estimate);
-    sample.unique_rows.len() < sample.sampled_slots as usize
-        && distinct_estimate < row_count
-        && (u64_to_usize(prefilter.whole_dictionary_ram) * 100 <= total_raw_estimate * 65
-            || distinct_estimate * 2 <= row_count)
+    // Deduplication needs repeats, both in the sample and in the extrapolated block.
+    if sample.unique_rows.len() >= sample.sampled_slots as usize {
+        return false;
+    }
+    if distinct_estimate >= row_count {
+        return false;
+    }
+    // Then the dictionary must shrink the raw bytes to <= 65%, or each distinct value must
+    // cover two rows on average.
+    let dictionary_compact =
+        u64_to_usize(prefilter.whole_dictionary_ram) * 100 <= total_raw_estimate * 65;
+    dictionary_compact || distinct_estimate * 2 <= row_count
 }
 
 /// `Stride8Prefix` is viable when the sample's shared 8-row prefixes outweigh their prefix-length
@@ -1255,6 +1275,7 @@ fn select_anchor_mode_tournament<'a>(
 
     let mut best_choice = AnchorChoice::Direct(direct_trained);
     let mut best_wire = direct_wire;
+    // A prefix frame must save at least 5% over `Direct` as well as beat the best so far.
     let prefix_ceiling = (direct_wire * 95) / 100;
 
     // --- Candidate 1: WholeDictionary ---

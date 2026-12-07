@@ -1463,7 +1463,12 @@ fn decode_prefix_symbol_batched<S: Simd>(
 
         // Progress: `next_prefix_batch_end` returns `batch_end >= row`, so either some quarter takes
         // the single-row path below or every quarter advances to a `batch_end > row`.
-        if batch_end0 == row0 || batch_end1 == row1 || batch_end2 == row2 || batch_end3 == row3 {
+        // Batch only when every quarter has a batch. The common all-batch case pays one combined
+        // test; the per-quarter tests below run only when some quarter needs a single row
+        // (setting a flag in each instead cost `2_SortedUrls` decode ~6%).
+        let any_single_row =
+            batch_end0 == row0 || batch_end1 == row1 || batch_end2 == row2 || batch_end3 == row3;
+        if any_single_row {
             if batch_end0 == row0 {
                 offset0 += decode_one(row0, &mut quarter0.output[offset0..]);
                 row0 += 1;
