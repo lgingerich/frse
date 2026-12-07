@@ -103,9 +103,31 @@ fn copy_anchor_exact(
     write_offset + len
 }
 
+/// Exact anchor copy, selected by `WIDTH = COPY_EXACT` in [`copy_anchor`].
+const COPY_EXACT: usize = 0;
+
+/// Copy anchor `anchor_id` to `target[write_offset..]` and return the new write offset, with a
+/// `WIDTH`-byte SIMD copy (16, 32, or 64) or an exact copy (`COPY_EXACT`). `WIDTH` is a
+/// compile-time constant, so each caller's row loop compiles to one copy kernel.
+#[inline(always)]
+fn copy_anchor<S: Simd, const WIDTH: usize>(
+    simd: S,
+    anchors: &AnchorTable,
+    anchor_id: usize,
+    target: &mut [u8],
+    write_offset: u32,
+) -> u32 {
+    match WIDTH {
+        16 => copy_anchor_simd16(simd, anchors, anchor_id, target, write_offset),
+        32 => copy_anchor_simd32(simd, anchors, anchor_id, target, write_offset),
+        64 => copy_anchor_simd64(simd, anchors, anchor_id, target, write_offset),
+        COPY_EXACT => copy_anchor_exact(anchors, anchor_id, target, write_offset),
+        _ => unreachable!("copy_anchor widths are 16, 32, 64, or COPY_EXACT"),
+    }
+}
+
 // Flat 4-quarter unrolled SIMD decode kernel specialized by `anchors.len_max` (16/32/64/exact).
 // Returns the number of bytes written, which the caller checks against the block's total.
-#[allow(clippy::too_many_lines)]
 #[inline(always)]
 pub(super) fn decode_whole_dictionary_simd<S: Simd>(
     simd: S,
@@ -113,317 +135,13 @@ pub(super) fn decode_whole_dictionary_simd<S: Simd>(
     out: &mut [u8],
     row_offsets: &mut [u32],
 ) -> usize {
-    let WholeDictionaryRows {
-        anchors,
-        ids,
-        group_out_offsets,
-        ..
-    } = rows;
     let row_count = rows.row_count as usize;
-    let group_count = ids.group_count();
-    let mut group_id_buffers = [[0u32; MINI_BLOCK_ROWS]; 4];
-
+    let group_count = rows.ids.group_count();
     if group_count >= 8 {
-        let (group1, group2, group3) = (group_count / 4, group_count / 2, (group_count * 3) / 4);
-        let (out_split1, out_split2, out_split3) = (
-            group_out_offsets[group1],
-            group_out_offsets[group2],
-            group_out_offsets[group3],
-        );
-        let (buffer0, buffer1, buffer2, buffer3) = split_quarters(
-            out,
-            [
-                out_split1 as usize,
-                out_split2 as usize,
-                out_split3 as usize,
-            ],
-        );
-        let (rows0, rows1, rows2, rows3) = split_quarters(
-            row_offsets,
-            [
-                group1 * MINI_BLOCK_ROWS,
-                group2 * MINI_BLOCK_ROWS,
-                group3 * MINI_BLOCK_ROWS,
-            ],
-        );
-        // Group indices index `group_out_offsets` (one entry per group plus one), so they fit
-        // a `u32`.
-        let (group1_u32, group2_u32, group3_u32, group_count_u32): (u32, u32, u32, u32) = (
-            narrow(group1),
-            narrow(group2),
-            narrow(group3),
-            narrow(group_count),
-        );
-        let mut quarters = [
-            WholeDictionaryQuarter {
-                groups: 0..group1_u32,
-                base: 0,
-                output: buffer0,
-                row_offsets_output: rows0,
-                write_offset: 0,
-                row_index: 0,
-            },
-            WholeDictionaryQuarter {
-                groups: group1_u32..group2_u32,
-                base: out_split1,
-                output: buffer1,
-                row_offsets_output: rows1,
-                write_offset: 0,
-                row_index: 0,
-            },
-            WholeDictionaryQuarter {
-                groups: group2_u32..group3_u32,
-                base: out_split2,
-                output: buffer2,
-                row_offsets_output: rows2,
-                write_offset: 0,
-                row_index: 0,
-            },
-            WholeDictionaryQuarter {
-                groups: group3_u32..group_count_u32,
-                base: out_split3,
-                output: buffer3,
-                row_offsets_output: rows3,
-                write_offset: 0,
-                row_index: 0,
-            },
-        ];
-        let [quarter0, quarter1, quarter2, quarter3] = &mut quarters;
-        let [ids0, ids1, ids2, ids3] = &mut group_id_buffers;
-
-        while quarter0.groups.start < quarter0.groups.end
-            && quarter1.groups.start < quarter1.groups.end
-            && quarter2.groups.start < quarter2.groups.end
-            && quarter3.groups.start + 1 < quarter3.groups.end
-        {
-            let (current_group0, current_group1, current_group2, current_group3) = (
-                quarter0.groups.start as usize,
-                quarter1.groups.start as usize,
-                quarter2.groups.start as usize,
-                quarter3.groups.start as usize,
-            );
-            if matches!(
-                (
-                    ids.group_kind(current_group0),
-                    ids.group_kind(current_group1),
-                    ids.group_kind(current_group2),
-                    ids.group_kind(current_group3),
-                ),
-                (
-                    GroupKind::Packed,
-                    GroupKind::Packed,
-                    GroupKind::Packed,
-                    GroupKind::Packed
-                )
-            ) {
-                ids.unpack_group(current_group0, MINI_BLOCK_ROWS, ids0);
-                ids.unpack_group(current_group1, MINI_BLOCK_ROWS, ids1);
-                ids.unpack_group(current_group2, MINI_BLOCK_ROWS, ids2);
-                ids.unpack_group(current_group3, MINI_BLOCK_ROWS, ids3);
-
-                let end0 = (group_out_offsets[current_group0 + 1] - quarter0.base) as usize;
-                let end1 = (group_out_offsets[current_group1 + 1] - quarter1.base) as usize;
-                let end2 = (group_out_offsets[current_group2 + 1] - quarter2.base) as usize;
-                let end3 = (group_out_offsets[current_group3 + 1] - quarter3.base) as usize;
-
-                let (Some(row_target0), Some(row_target1), Some(row_target2), Some(row_target3)) = (
-                    quarter0.row_offsets_output[quarter0.row_index as usize..]
-                        .first_chunk_mut::<MINI_BLOCK_ROWS>(),
-                    quarter1.row_offsets_output[quarter1.row_index as usize..]
-                        .first_chunk_mut::<MINI_BLOCK_ROWS>(),
-                    quarter2.row_offsets_output[quarter2.row_index as usize..]
-                        .first_chunk_mut::<MINI_BLOCK_ROWS>(),
-                    quarter3.row_offsets_output[quarter3.row_index as usize..]
-                        .first_chunk_mut::<MINI_BLOCK_ROWS>(),
-                ) else {
-                    unreachable!("packed whole-dictionary group always has MINI_BLOCK_ROWS rows");
-                };
-
-                // Hoist the per-group padding check and specialize by `anchors.len_max` so the
-                // 64-row inner loop executes with zero length or fallback branches.
-                if anchors.len_max <= 16
-                    && end0 + 16 <= quarter0.output.len()
-                    && end1 + 16 <= quarter1.output.len()
-                    && end2 + 16 <= quarter2.output.len()
-                    && end3 + 16 <= quarter3.output.len()
-                {
-                    for lane in 0..MINI_BLOCK_ROWS {
-                        row_target0[lane] = quarter0.write_offset;
-                        row_target1[lane] = quarter1.base + quarter1.write_offset;
-                        row_target2[lane] = quarter2.base + quarter2.write_offset;
-                        row_target3[lane] = quarter3.base + quarter3.write_offset;
-                        quarter0.write_offset = copy_anchor_simd16(
-                            simd,
-                            anchors,
-                            ids0[lane] as usize,
-                            quarter0.output,
-                            quarter0.write_offset,
-                        );
-                        quarter1.write_offset = copy_anchor_simd16(
-                            simd,
-                            anchors,
-                            ids1[lane] as usize,
-                            quarter1.output,
-                            quarter1.write_offset,
-                        );
-                        quarter2.write_offset = copy_anchor_simd16(
-                            simd,
-                            anchors,
-                            ids2[lane] as usize,
-                            quarter2.output,
-                            quarter2.write_offset,
-                        );
-                        quarter3.write_offset = copy_anchor_simd16(
-                            simd,
-                            anchors,
-                            ids3[lane] as usize,
-                            quarter3.output,
-                            quarter3.write_offset,
-                        );
-                    }
-                } else if anchors.len_max <= 32
-                    && end0 + 32 <= quarter0.output.len()
-                    && end1 + 32 <= quarter1.output.len()
-                    && end2 + 32 <= quarter2.output.len()
-                    && end3 + 32 <= quarter3.output.len()
-                {
-                    for lane in 0..MINI_BLOCK_ROWS {
-                        row_target0[lane] = quarter0.write_offset;
-                        row_target1[lane] = quarter1.base + quarter1.write_offset;
-                        row_target2[lane] = quarter2.base + quarter2.write_offset;
-                        row_target3[lane] = quarter3.base + quarter3.write_offset;
-                        quarter0.write_offset = copy_anchor_simd32(
-                            simd,
-                            anchors,
-                            ids0[lane] as usize,
-                            quarter0.output,
-                            quarter0.write_offset,
-                        );
-                        quarter1.write_offset = copy_anchor_simd32(
-                            simd,
-                            anchors,
-                            ids1[lane] as usize,
-                            quarter1.output,
-                            quarter1.write_offset,
-                        );
-                        quarter2.write_offset = copy_anchor_simd32(
-                            simd,
-                            anchors,
-                            ids2[lane] as usize,
-                            quarter2.output,
-                            quarter2.write_offset,
-                        );
-                        quarter3.write_offset = copy_anchor_simd32(
-                            simd,
-                            anchors,
-                            ids3[lane] as usize,
-                            quarter3.output,
-                            quarter3.write_offset,
-                        );
-                    }
-                } else if end0 + 64 <= quarter0.output.len()
-                    && end1 + 64 <= quarter1.output.len()
-                    && end2 + 64 <= quarter2.output.len()
-                    && end3 + 64 <= quarter3.output.len()
-                {
-                    for lane in 0..MINI_BLOCK_ROWS {
-                        row_target0[lane] = quarter0.write_offset;
-                        row_target1[lane] = quarter1.base + quarter1.write_offset;
-                        row_target2[lane] = quarter2.base + quarter2.write_offset;
-                        row_target3[lane] = quarter3.base + quarter3.write_offset;
-                        quarter0.write_offset = copy_anchor_simd64(
-                            simd,
-                            anchors,
-                            ids0[lane] as usize,
-                            quarter0.output,
-                            quarter0.write_offset,
-                        );
-                        quarter1.write_offset = copy_anchor_simd64(
-                            simd,
-                            anchors,
-                            ids1[lane] as usize,
-                            quarter1.output,
-                            quarter1.write_offset,
-                        );
-                        quarter2.write_offset = copy_anchor_simd64(
-                            simd,
-                            anchors,
-                            ids2[lane] as usize,
-                            quarter2.output,
-                            quarter2.write_offset,
-                        );
-                        quarter3.write_offset = copy_anchor_simd64(
-                            simd,
-                            anchors,
-                            ids3[lane] as usize,
-                            quarter3.output,
-                            quarter3.write_offset,
-                        );
-                    }
-                } else {
-                    for lane in 0..MINI_BLOCK_ROWS {
-                        row_target0[lane] = quarter0.write_offset;
-                        row_target1[lane] = quarter1.base + quarter1.write_offset;
-                        row_target2[lane] = quarter2.base + quarter2.write_offset;
-                        row_target3[lane] = quarter3.base + quarter3.write_offset;
-                        quarter0.write_offset = copy_anchor_exact(
-                            anchors,
-                            ids0[lane] as usize,
-                            quarter0.output,
-                            quarter0.write_offset,
-                        );
-                        quarter1.write_offset = copy_anchor_exact(
-                            anchors,
-                            ids1[lane] as usize,
-                            quarter1.output,
-                            quarter1.write_offset,
-                        );
-                        quarter2.write_offset = copy_anchor_exact(
-                            anchors,
-                            ids2[lane] as usize,
-                            quarter2.output,
-                            quarter2.write_offset,
-                        );
-                        quarter3.write_offset = copy_anchor_exact(
-                            anchors,
-                            ids3[lane] as usize,
-                            quarter3.output,
-                            quarter3.write_offset,
-                        );
-                    }
-                }
-                quarter0.row_index += GROUP_ROWS;
-                quarter1.row_index += GROUP_ROWS;
-                quarter2.row_index += GROUP_ROWS;
-                quarter3.row_index += GROUP_ROWS;
-            } else {
-                decode_whole_group(simd, rows, quarter0, current_group0, MINI_BLOCK_ROWS, ids0);
-                decode_whole_group(simd, rows, quarter1, current_group1, MINI_BLOCK_ROWS, ids1);
-                decode_whole_group(simd, rows, quarter2, current_group2, MINI_BLOCK_ROWS, ids2);
-                decode_whole_group(simd, rows, quarter3, current_group3, MINI_BLOCK_ROWS, ids3);
-            }
-            quarter0.groups.start += 1;
-            quarter1.groups.start += 1;
-            quarter2.groups.start += 1;
-            quarter3.groups.start += 1;
-        }
-        for (quarter, id_buffer) in quarters.iter_mut().zip(&mut group_id_buffers) {
-            for group_index in quarter.groups.start as usize..quarter.groups.end as usize {
-                let count = group_row_count(row_count, group_index);
-                decode_whole_group(simd, rows, quarter, group_index, count, id_buffer);
-            }
-        }
-        // Each quarter must end exactly where the next one's split starts.
-        for pair in quarters.windows(2) {
-            assert_eq!(
-                pair[0].base + pair[0].write_offset,
-                pair[1].base,
-                "a quarter's groups decode to group_out_offsets at its split"
-            );
-        }
-        return (quarters[3].base + quarters[3].write_offset) as usize;
+        return decode_whole_dictionary_simd_quarters(simd, rows, out, row_offsets);
     }
 
+    let mut group_ids = [0u32; MINI_BLOCK_ROWS];
     let mut quarter = WholeDictionaryQuarter {
         groups: 0..narrow(group_count),
         base: 0,
@@ -434,18 +152,273 @@ pub(super) fn decode_whole_dictionary_simd<S: Simd>(
     };
     for group_index in 0..group_count {
         let count = group_row_count(row_count, group_index);
-        decode_whole_group(
-            simd,
-            rows,
-            &mut quarter,
-            group_index,
-            count,
-            &mut group_id_buffers[0],
-        );
+        decode_whole_group(simd, rows, &mut quarter, group_index, count, &mut group_ids);
     }
     quarter.write_offset as usize
 }
 
+/// Decode `group_count >= 8` groups as four disjoint quarters advanced in lockstep (4-way ILP),
+/// then finish each quarter's remaining groups one at a time.
+#[inline(always)]
+fn decode_whole_dictionary_simd_quarters<S: Simd>(
+    simd: S,
+    rows: WholeDictionaryRows<'_>,
+    out: &mut [u8],
+    row_offsets: &mut [u32],
+) -> usize {
+    let WholeDictionaryRows { ids, .. } = rows;
+    let row_count = rows.row_count as usize;
+    let mut group_id_buffers = [[0u32; MINI_BLOCK_ROWS]; 4];
+    let mut quarters = decode_whole_dictionary_simd_split(rows, out, row_offsets);
+    let [quarter0, quarter1, quarter2, quarter3] = &mut quarters;
+    let [ids0, ids1, ids2, ids3] = &mut group_id_buffers;
+
+    while quarter0.groups.start < quarter0.groups.end
+        && quarter1.groups.start < quarter1.groups.end
+        && quarter2.groups.start < quarter2.groups.end
+        && quarter3.groups.start + 1 < quarter3.groups.end
+    {
+        let (current_group0, current_group1, current_group2, current_group3) = (
+            quarter0.groups.start as usize,
+            quarter1.groups.start as usize,
+            quarter2.groups.start as usize,
+            quarter3.groups.start as usize,
+        );
+        if matches!(
+            (
+                ids.group_kind(current_group0),
+                ids.group_kind(current_group1),
+                ids.group_kind(current_group2),
+                ids.group_kind(current_group3),
+            ),
+            (
+                GroupKind::Packed,
+                GroupKind::Packed,
+                GroupKind::Packed,
+                GroupKind::Packed
+            )
+        ) {
+            decode_packed_groups4(
+                simd,
+                rows,
+                [
+                    &mut *quarter0,
+                    &mut *quarter1,
+                    &mut *quarter2,
+                    &mut *quarter3,
+                ],
+                [&mut *ids0, &mut *ids1, &mut *ids2, &mut *ids3],
+            );
+        } else {
+            decode_whole_group(simd, rows, quarter0, current_group0, MINI_BLOCK_ROWS, ids0);
+            decode_whole_group(simd, rows, quarter1, current_group1, MINI_BLOCK_ROWS, ids1);
+            decode_whole_group(simd, rows, quarter2, current_group2, MINI_BLOCK_ROWS, ids2);
+            decode_whole_group(simd, rows, quarter3, current_group3, MINI_BLOCK_ROWS, ids3);
+        }
+        quarter0.groups.start += 1;
+        quarter1.groups.start += 1;
+        quarter2.groups.start += 1;
+        quarter3.groups.start += 1;
+    }
+    for (quarter, id_buffer) in quarters.iter_mut().zip(&mut group_id_buffers) {
+        for group_index in quarter.groups.start as usize..quarter.groups.end as usize {
+            let count = group_row_count(row_count, group_index);
+            decode_whole_group(simd, rows, quarter, group_index, count, id_buffer);
+        }
+    }
+    // Each quarter must end exactly where the next one's split starts.
+    for pair in quarters.windows(2) {
+        assert_eq!(
+            pair[0].base + pair[0].write_offset,
+            pair[1].base,
+            "a quarter's groups decode to group_out_offsets at its split"
+        );
+    }
+    (quarters[3].base + quarters[3].write_offset) as usize
+}
+
+/// Split the groups, `out`, and `row_offsets` into four quarters at group boundaries
+/// `group_count / 4`, `/ 2`, and `* 3 / 4`.
+#[inline(always)]
+fn decode_whole_dictionary_simd_split<'a>(
+    rows: WholeDictionaryRows<'_>,
+    out: &'a mut [u8],
+    row_offsets: &'a mut [u32],
+) -> [WholeDictionaryQuarter<'a>; 4] {
+    let group_out_offsets = rows.group_out_offsets;
+    let group_count = rows.ids.group_count();
+    let (group1, group2, group3) = (group_count / 4, group_count / 2, (group_count * 3) / 4);
+    let (out_split1, out_split2, out_split3) = (
+        group_out_offsets[group1],
+        group_out_offsets[group2],
+        group_out_offsets[group3],
+    );
+    let (buffer0, buffer1, buffer2, buffer3) = split_quarters(
+        out,
+        [
+            out_split1 as usize,
+            out_split2 as usize,
+            out_split3 as usize,
+        ],
+    );
+    let (rows0, rows1, rows2, rows3) = split_quarters(
+        row_offsets,
+        [
+            group1 * MINI_BLOCK_ROWS,
+            group2 * MINI_BLOCK_ROWS,
+            group3 * MINI_BLOCK_ROWS,
+        ],
+    );
+    // Group indices index `group_out_offsets` (one entry per group plus one), so they fit a
+    // `u32`.
+    let (group1_u32, group2_u32, group3_u32, group_count_u32): (u32, u32, u32, u32) = (
+        narrow(group1),
+        narrow(group2),
+        narrow(group3),
+        narrow(group_count),
+    );
+    let quarter = |groups, base, output, row_offsets_output| WholeDictionaryQuarter {
+        groups,
+        base,
+        output,
+        row_offsets_output,
+        write_offset: 0,
+        row_index: 0,
+    };
+    [
+        quarter(0..group1_u32, 0, buffer0, rows0),
+        quarter(group1_u32..group2_u32, out_split1, buffer1, rows1),
+        quarter(group2_u32..group3_u32, out_split2, buffer2, rows2),
+        quarter(group3_u32..group_count_u32, out_split3, buffer3, rows3),
+    ]
+}
+
+/// Decode the current `Packed` group of all four quarters at once, specialized by
+/// `anchors.len_max` (16/32/64/exact). The padding check is hoisted per group, so the 64-row
+/// inner loop runs with no length or fallback branches.
+#[inline(always)]
+fn decode_packed_groups4<S: Simd>(
+    simd: S,
+    rows: WholeDictionaryRows<'_>,
+    quarters: [&mut WholeDictionaryQuarter<'_>; 4],
+    group_ids: [&mut [u32; MINI_BLOCK_ROWS]; 4],
+) {
+    let WholeDictionaryRows {
+        anchors,
+        ids,
+        group_out_offsets,
+        ..
+    } = rows;
+    let [quarter0, quarter1, quarter2, quarter3] = quarters;
+    let [ids0, ids1, ids2, ids3] = group_ids;
+    let (group0, group1, group2, group3) = (
+        quarter0.groups.start as usize,
+        quarter1.groups.start as usize,
+        quarter2.groups.start as usize,
+        quarter3.groups.start as usize,
+    );
+    ids.unpack_group(group0, MINI_BLOCK_ROWS, ids0);
+    ids.unpack_group(group1, MINI_BLOCK_ROWS, ids1);
+    ids.unpack_group(group2, MINI_BLOCK_ROWS, ids2);
+    ids.unpack_group(group3, MINI_BLOCK_ROWS, ids3);
+
+    let end0 = (group_out_offsets[group0 + 1] - quarter0.base) as usize;
+    let end1 = (group_out_offsets[group1 + 1] - quarter1.base) as usize;
+    let end2 = (group_out_offsets[group2 + 1] - quarter2.base) as usize;
+    let end3 = (group_out_offsets[group3 + 1] - quarter3.base) as usize;
+    let output_lens = [
+        quarter0.output.len(),
+        quarter1.output.len(),
+        quarter2.output.len(),
+        quarter3.output.len(),
+    ];
+    let fits = |pad: usize| {
+        end0 + pad <= output_lens[0]
+            && end1 + pad <= output_lens[1]
+            && end2 + pad <= output_lens[2]
+            && end3 + pad <= output_lens[3]
+    };
+    let quarters = [quarter0, quarter1, quarter2, quarter3];
+    let group_ids = [&*ids0, &*ids1, &*ids2, &*ids3];
+    if anchors.len_max <= 16 && fits(16) {
+        decode_packed_lanes4::<S, 16>(simd, anchors, quarters, group_ids);
+    } else if anchors.len_max <= 32 && fits(32) {
+        decode_packed_lanes4::<S, 32>(simd, anchors, quarters, group_ids);
+    } else if fits(64) {
+        decode_packed_lanes4::<S, 64>(simd, anchors, quarters, group_ids);
+    } else {
+        decode_packed_lanes4::<S, COPY_EXACT>(simd, anchors, quarters, group_ids);
+    }
+}
+
+/// Write the 64 row offsets and anchor bytes of one full group in each of the four quarters,
+/// copying each anchor with [`copy_anchor::<S, WIDTH>`](copy_anchor).
+#[inline(always)]
+fn decode_packed_lanes4<S: Simd, const WIDTH: usize>(
+    simd: S,
+    anchors: &AnchorTable,
+    quarters: [&mut WholeDictionaryQuarter<'_>; 4],
+    group_ids: [&[u32; MINI_BLOCK_ROWS]; 4],
+) {
+    let [quarter0, quarter1, quarter2, quarter3] = quarters;
+    let [ids0, ids1, ids2, ids3] = group_ids;
+    let row_target0 = packed_row_target(quarter0.row_offsets_output, quarter0.row_index);
+    let row_target1 = packed_row_target(quarter1.row_offsets_output, quarter1.row_index);
+    let row_target2 = packed_row_target(quarter2.row_offsets_output, quarter2.row_index);
+    let row_target3 = packed_row_target(quarter3.row_offsets_output, quarter3.row_index);
+    for lane in 0..MINI_BLOCK_ROWS {
+        // Quarter 0 starts the block, so its `base` is 0.
+        row_target0[lane] = quarter0.write_offset;
+        row_target1[lane] = quarter1.base + quarter1.write_offset;
+        row_target2[lane] = quarter2.base + quarter2.write_offset;
+        row_target3[lane] = quarter3.base + quarter3.write_offset;
+        quarter0.write_offset = copy_anchor::<S, WIDTH>(
+            simd,
+            anchors,
+            ids0[lane] as usize,
+            quarter0.output,
+            quarter0.write_offset,
+        );
+        quarter1.write_offset = copy_anchor::<S, WIDTH>(
+            simd,
+            anchors,
+            ids1[lane] as usize,
+            quarter1.output,
+            quarter1.write_offset,
+        );
+        quarter2.write_offset = copy_anchor::<S, WIDTH>(
+            simd,
+            anchors,
+            ids2[lane] as usize,
+            quarter2.output,
+            quarter2.write_offset,
+        );
+        quarter3.write_offset = copy_anchor::<S, WIDTH>(
+            simd,
+            anchors,
+            ids3[lane] as usize,
+            quarter3.output,
+            quarter3.write_offset,
+        );
+    }
+    quarter0.row_index += GROUP_ROWS;
+    quarter1.row_index += GROUP_ROWS;
+    quarter2.row_index += GROUP_ROWS;
+    quarter3.row_index += GROUP_ROWS;
+}
+
+/// The 64 row-offset slots of a full group starting at `row_index`.
+#[inline(always)]
+fn packed_row_target(
+    row_offsets_output: &mut [u32],
+    row_index: u32,
+) -> &mut [u32; MINI_BLOCK_ROWS] {
+    row_offsets_output[row_index as usize..]
+        .first_chunk_mut::<MINI_BLOCK_ROWS>()
+        .expect("a packed whole-dictionary group always has MINI_BLOCK_ROWS rows")
+}
+
+/// Decode the `count` rows of group `group_index` into `quarter`.
 #[inline(always)]
 fn decode_whole_group<S: Simd>(
     simd: S,
@@ -456,125 +429,147 @@ fn decode_whole_group<S: Simd>(
     group_ids: &mut [u32; MINI_BLOCK_ROWS],
 ) {
     let WholeDictionaryRows { anchors, ids, .. } = rows;
-    let row_index = quarter.row_index as usize;
-    let offsets_target = &mut quarter.row_offsets_output[row_index..row_index + count];
     match ids.group_kind(group_index) {
         GroupKind::Constant(constant_id) => {
-            let anchor_id = constant_id as usize;
-            let len_u32 = anchors.offsets[anchor_id + 1] - anchors.offsets[anchor_id];
-            let slice = anchors.slice(anchor_id);
-            let len = slice.len();
-            let mut abs_offset = quarter.base + quarter.write_offset;
-            for slot in offsets_target.iter_mut() {
-                *slot = abs_offset;
-                abs_offset += len_u32;
-            }
-            if len > 0 && count > 0 {
-                let write_offset = quarter.write_offset as usize;
-                quarter.output[write_offset..write_offset + len].copy_from_slice(slice);
-                let total = len * count;
-                let mut filled = len;
-                while filled < total {
-                    let step = filled.min(total - filled);
-                    quarter
-                        .output
-                        .copy_within(write_offset..write_offset + step, write_offset + filled);
-                    filled += step;
-                }
-                quarter.write_offset += narrow::<u32, _>(total);
-            }
+            decode_whole_group_constant(anchors, quarter, constant_id as usize, count);
         }
         GroupKind::Sparse {
             base_id,
             exception_mask,
         } if anchors.offsets[base_id as usize + 1] == anchors.offsets[base_id as usize] => {
-            // Fast path for empty/NULL-dominated sparse groups: fill offsets directly and copy
-            // only the `k` non-empty exception anchors.
             let exception_count = exception_mask.count_ones() as usize;
             ids.unpack_sparse_exceptions(group_index, exception_count, group_ids);
-            let mut mask = exception_mask;
-            let mut exception_index = 0usize;
-            let mut previous_lane = 0usize;
-            while mask != 0 {
-                let lane = mask.trailing_zeros() as usize;
-                let current_offset = quarter.base + quarter.write_offset;
-                offsets_target[previous_lane..=lane].fill(current_offset);
-                let index = group_ids[exception_index] as usize;
-                quarter.write_offset =
-                    copy_anchor_exact(anchors, index, quarter.output, quarter.write_offset);
-                previous_lane = lane + 1;
-                exception_index += 1;
-                mask &= mask - 1;
-            }
-            if previous_lane < count {
-                let current_offset = quarter.base + quarter.write_offset;
-                offsets_target[previous_lane..count].fill(current_offset);
-            }
+            decode_whole_group_sparse_empty(anchors, quarter, exception_mask, count, group_ids);
         }
         kind @ (GroupKind::Packed | GroupKind::Sparse { .. }) => {
             ids.unpack_group_ids(group_index, count, kind, group_ids);
-            if anchors.len_max <= 16 && quarter.output.len() >= 16 {
-                let safe_limit = quarter.output.len() - 16;
-                for (slot, &anchor_id) in
-                    offsets_target.iter_mut().zip(group_ids.iter()).take(count)
-                {
-                    *slot = quarter.base + quarter.write_offset;
-                    let index = anchor_id as usize;
-                    quarter.write_offset = if quarter.write_offset as usize <= safe_limit {
-                        copy_anchor_simd16(
-                            simd,
-                            anchors,
-                            index,
-                            quarter.output,
-                            quarter.write_offset,
-                        )
-                    } else {
-                        copy_anchor_exact(anchors, index, quarter.output, quarter.write_offset)
-                    };
-                }
-            } else if anchors.len_max <= 32 && quarter.output.len() >= 32 {
-                let safe_limit = quarter.output.len() - 32;
-                for (slot, &anchor_id) in
-                    offsets_target.iter_mut().zip(group_ids.iter()).take(count)
-                {
-                    *slot = quarter.base + quarter.write_offset;
-                    let index = anchor_id as usize;
-                    quarter.write_offset = if quarter.write_offset as usize <= safe_limit {
-                        copy_anchor_simd32(
-                            simd,
-                            anchors,
-                            index,
-                            quarter.output,
-                            quarter.write_offset,
-                        )
-                    } else {
-                        copy_anchor_exact(anchors, index, quarter.output, quarter.write_offset)
-                    };
-                }
-            } else {
-                // Below 64 output bytes `use_fast` is false, so the saturated 0 is never consulted.
-                let safe_limit = quarter.output.len().saturating_sub(64);
-                let use_fast = anchors.len_max <= 64 && quarter.output.len() >= 64;
-                for (slot, &anchor_id) in
-                    offsets_target.iter_mut().zip(group_ids.iter()).take(count)
-                {
-                    *slot = quarter.base + quarter.write_offset;
-                    let index = anchor_id as usize;
-                    quarter.write_offset =
-                        if use_fast && quarter.write_offset as usize <= safe_limit {
-                            copy_anchor_simd64(
-                                simd,
-                                anchors,
-                                index,
-                                quarter.output,
-                                quarter.write_offset,
-                            )
-                        } else {
-                            copy_anchor_exact(anchors, index, quarter.output, quarter.write_offset)
-                        };
-                }
-            }
+            decode_whole_group_rows(simd, anchors, quarter, &group_ids[..count]);
         }
     }
     quarter.row_index += narrow::<u32, _>(count);
+}
+
+/// The `count` rows of `quarter`'s current group as offsets into `row_offsets_output`.
+#[inline(always)]
+fn group_offsets_target<'q>(
+    quarter: &'q mut WholeDictionaryQuarter<'_>,
+    count: usize,
+) -> &'q mut [u32] {
+    let row_index = quarter.row_index as usize;
+    &mut quarter.row_offsets_output[row_index..row_index + count]
+}
+
+/// A constant group: every row is anchor `anchor_id`, copied by doubling `copy_within`.
+#[inline(always)]
+fn decode_whole_group_constant(
+    anchors: &AnchorTable,
+    quarter: &mut WholeDictionaryQuarter<'_>,
+    anchor_id: usize,
+    count: usize,
+) {
+    let len_u32 = anchors.offsets[anchor_id + 1] - anchors.offsets[anchor_id];
+    let slice = anchors.slice(anchor_id);
+    let len = slice.len();
+    let mut abs_offset = quarter.base + quarter.write_offset;
+    for slot in group_offsets_target(quarter, count) {
+        *slot = abs_offset;
+        abs_offset += len_u32;
+    }
+    if len > 0 && count > 0 {
+        let write_offset = quarter.write_offset as usize;
+        quarter.output[write_offset..write_offset + len].copy_from_slice(slice);
+        let total = len * count;
+        let mut filled = len;
+        while filled < total {
+            let step = filled.min(total - filled);
+            quarter
+                .output
+                .copy_within(write_offset..write_offset + step, write_offset + filled);
+            filled += step;
+        }
+        quarter.write_offset += narrow::<u32, _>(total);
+    }
+}
+
+/// Fast path for empty/NULL-dominated sparse groups (empty base anchor): fill offsets directly and
+/// copy only the non-empty exception anchors (`group_ids[..exception_mask.count_ones()]`).
+#[inline(always)]
+fn decode_whole_group_sparse_empty(
+    anchors: &AnchorTable,
+    quarter: &mut WholeDictionaryQuarter<'_>,
+    exception_mask: u64,
+    count: usize,
+    group_ids: &[u32; MINI_BLOCK_ROWS],
+) {
+    let row_index = quarter.row_index as usize;
+    let mut mask = exception_mask;
+    let mut exception_index = 0usize;
+    let mut previous_lane = 0usize;
+    while mask != 0 {
+        let lane = mask.trailing_zeros() as usize;
+        let current_offset = quarter.base + quarter.write_offset;
+        quarter.row_offsets_output[row_index + previous_lane..=row_index + lane]
+            .fill(current_offset);
+        let index = group_ids[exception_index] as usize;
+        quarter.write_offset =
+            copy_anchor_exact(anchors, index, quarter.output, quarter.write_offset);
+        previous_lane = lane + 1;
+        exception_index += 1;
+        mask &= mask - 1;
+    }
+    if previous_lane < count {
+        let current_offset = quarter.base + quarter.write_offset;
+        quarter.row_offsets_output[row_index + previous_lane..row_index + count]
+            .fill(current_offset);
+    }
+}
+
+/// A packed or general sparse group: copy each row's anchor, with the widest SIMD copy
+/// `anchors.len_max` allows while the output has room for it.
+#[inline(always)]
+fn decode_whole_group_rows<S: Simd>(
+    simd: S,
+    anchors: &AnchorTable,
+    quarter: &mut WholeDictionaryQuarter<'_>,
+    group_ids: &[u32],
+) {
+    let output_len = quarter.output.len();
+    if anchors.len_max <= 16 && output_len >= 16 {
+        decode_whole_group_copy_rows::<S, 16>(simd, anchors, quarter, group_ids, true);
+    } else if anchors.len_max <= 32 && output_len >= 32 {
+        decode_whole_group_copy_rows::<S, 32>(simd, anchors, quarter, group_ids, true);
+    } else {
+        let use_fast = anchors.len_max <= 64 && output_len >= 64;
+        decode_whole_group_copy_rows::<S, 64>(simd, anchors, quarter, group_ids, use_fast);
+    }
+}
+
+/// Copy each row's anchor with the `WIDTH`-byte SIMD copy while `use_fast` and the copy's
+/// over-read stays inside the output (`write_offset <= output.len() - WIDTH`), and exactly after
+/// that.
+#[inline(always)]
+fn decode_whole_group_copy_rows<S: Simd, const WIDTH: usize>(
+    simd: S,
+    anchors: &AnchorTable,
+    quarter: &mut WholeDictionaryQuarter<'_>,
+    group_ids: &[u32],
+    use_fast: bool,
+) {
+    // With `use_fast` the output holds at least `WIDTH` bytes; otherwise the limit is unused.
+    let safe_limit = if use_fast {
+        quarter.output.len() - WIDTH
+    } else {
+        0
+    };
+    let row_index = quarter.row_index as usize;
+    let offsets_target = &mut quarter.row_offsets_output[row_index..row_index + group_ids.len()];
+    for (slot, &anchor_id) in offsets_target.iter_mut().zip(group_ids) {
+        *slot = quarter.base + quarter.write_offset;
+        let index = anchor_id as usize;
+        quarter.write_offset = if use_fast && quarter.write_offset as usize <= safe_limit {
+            copy_anchor::<S, WIDTH>(simd, anchors, index, quarter.output, quarter.write_offset)
+        } else {
+            copy_anchor_exact(anchors, index, quarter.output, quarter.write_offset)
+        };
+    }
 }

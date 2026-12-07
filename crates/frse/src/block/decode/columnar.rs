@@ -26,43 +26,15 @@ fn decode_whole_dictionary_range(
     out: &mut Vec<u8>,
     row_offsets: &mut Vec<u32>,
 ) {
-    let WholeDictionaryRows {
-        anchors,
-        ids,
-        group_out_offsets,
-        ..
-    } = rows;
+    let WholeDictionaryRows { anchors, ids, .. } = rows;
     let row_count = rows.row_count as usize;
     let range_row_count = range.len();
     row_offsets.clear();
     row_offsets.reserve(range_row_count + 1);
 
     // Pass 1: exact total bytes for `range` (uses O(1) `group_out_offsets` for full groups).
-    let mut total = 0usize;
     let mut group_ids = [0u32; MINI_BLOCK_ROWS];
-    let mut row_offset = range.start;
-    while row_offset < range.end {
-        let group_index = row_offset >> MINI_BLOCK_ROW_SHIFT;
-        let lane = row_offset & MINI_BLOCK_ROW_MASK;
-        let group_len = (row_count - (group_index << MINI_BLOCK_ROW_SHIFT)).min(MINI_BLOCK_ROWS);
-        let take = (group_len - lane).min(range.end - row_offset);
-        if lane == 0 && take == group_len {
-            total += (group_out_offsets[group_index + 1] - group_out_offsets[group_index]) as usize;
-        } else {
-            match ids.group_kind(group_index) {
-                GroupKind::Constant(constant_id) => {
-                    total += anchors.len_of(constant_id as usize) * take;
-                }
-                kind @ (GroupKind::Packed | GroupKind::Sparse { .. }) => {
-                    ids.unpack_group_ids(group_index, group_len, kind, &mut group_ids);
-                    for &anchor_id in &group_ids[lane..lane + take] {
-                        total += anchors.len_of(anchor_id as usize);
-                    }
-                }
-            }
-        }
-        row_offset += take;
-    }
+    let total = decode_whole_dictionary_range_total(rows, range.clone(), &mut group_ids);
 
     // Cannot overflow: the range total is at most `u32::MAX` bytes (`config.rs`).
     let needed = total + DECODE_BUFFER_PADDING as usize;
@@ -117,6 +89,47 @@ fn decode_whole_dictionary_range(
     );
     row_offsets.push(write_offset);
     out.truncate(write_offset as usize);
+}
+
+/// Decoded byte length of the `WholeDictionary` rows in `range`: full groups read
+/// `group_out_offsets`, partial groups sum their rows' anchor lengths.
+fn decode_whole_dictionary_range_total(
+    rows: WholeDictionaryRows<'_>,
+    range: Range<usize>,
+    group_ids: &mut [u32; MINI_BLOCK_ROWS],
+) -> usize {
+    let WholeDictionaryRows {
+        anchors,
+        ids,
+        group_out_offsets,
+        ..
+    } = rows;
+    let row_count = rows.row_count as usize;
+    let mut total = 0usize;
+    let mut row_offset = range.start;
+    while row_offset < range.end {
+        let group_index = row_offset >> MINI_BLOCK_ROW_SHIFT;
+        let lane = row_offset & MINI_BLOCK_ROW_MASK;
+        let group_len = (row_count - (group_index << MINI_BLOCK_ROW_SHIFT)).min(MINI_BLOCK_ROWS);
+        let take = (group_len - lane).min(range.end - row_offset);
+        if lane == 0 && take == group_len {
+            total += (group_out_offsets[group_index + 1] - group_out_offsets[group_index]) as usize;
+        } else {
+            match ids.group_kind(group_index) {
+                GroupKind::Constant(constant_id) => {
+                    total += anchors.len_of(constant_id as usize) * take;
+                }
+                kind @ (GroupKind::Packed | GroupKind::Sparse { .. }) => {
+                    ids.unpack_group_ids(group_index, group_len, kind, group_ids);
+                    for &anchor_id in &group_ids[lane..lane + take] {
+                        total += anchors.len_of(anchor_id as usize);
+                    }
+                }
+            }
+        }
+        row_offset += take;
+    }
+    total
 }
 
 /// Decode `rows` (`(row_index, output byte offset)` pairs) of a `Framed` block into `out` with one
