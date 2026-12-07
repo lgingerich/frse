@@ -1839,10 +1839,18 @@ and P10.08-P10.12 are done). None of them breaks the enabled lints.
 
 These were outside the Dec 6 audit. Audit them before calling this done.
 
-- [ ] **NA.01** `crates/frse/tests/integration/*` (about 9k lines): Tiger wants each test to state its goal
+- [x] **NA.01** `crates/frse/tests/integration/*` (about 9k lines): Tiger wants each test to state its goal
   and method in a top comment, and to cover valid data, invalid data, and the transition between
-  them. Also check line widths (P12.04).
-- [ ] **NA.02** `crates/frse/benches/` (bench harness and corpus code).
+  them. Also check line widths (P12.04). (a03d0d9) Audited all 75 integration tests: added
+  goal-and-method top doc comments to all 22 remaining tests (`baselines_roundtrip.rs`,
+  `line_width.rs`, `memory_bounds.rs`, `roundtrip.rs`, `row_bounds.rs`, `wire_safety.rs`),
+  verified zero `#[allow]` attributes (all remaining `#[expect]`s carry reasons), and kept
+  100-column line widths enforced by `line_width.rs`.
+- [x] **NA.02** `crates/frse/benches/` (bench harness and corpus code). (a03d0d9) Audited
+  `benches/frse/` and `benches/ffi/src/`: all `#[expect]` attributes carry reasons and pass
+  `cargo clippy --all-targets -- -D warnings`; wrapped all >100-column lines in `corpus.rs`,
+  `main.rs`, `parquet_codecs.rs`, and `real.rs`; extended `tests/integration/line_width.rs` to
+  enforce 100 columns across `benches/frse`, `benches/ffi/src`, and `fuzz/fuzz_targets`.
 - [x] **NA.03** `fuzz/fuzz_targets/*` (4 targets): check that every wire-reading entry point has a
   target, and that the round-trip target exercises the pair assertions added in P2.04. (8f144f0)
   Audited all 4 targets against every public wire-reading entry point (`FrseBlock::from_bytes`,
@@ -1855,5 +1863,8 @@ These were outside the Dec 6 audit. Audit them before calling this done.
   `block_ref.verify_checksum`/`to_owned_block`, and dirty-buffer `decode_all_into` zeroed-padding
   check (P11.01) to `roundtrip`. Verified `fmt`, 100-col width, and `clippy -- -D warnings` on
   `fuzz/`.
-- [ ] **NA.04** `crates/frse-arrow` tests (`lib.rs:635+`, including the `#[allow(..)]` at `:636`).
-  Its lint attribute now carries a reason and is an `#[expect]` (P14.01).
+- [x] **NA.04** `crates/frse-arrow` tests (`lib.rs:635+`, including the `#[allow(..)]` at `:636`).
+  (a03d0d9) Split the 173-line roundtrip test into focused ≤70-line tests with top doc comments,
+  removed the module-level `#[expect(clippy::too_many_lines, clippy::cognitive_complexity)]`
+  completely, and added boundary tests for empty arrays, all-NULL arrays, the 12B/13B inline view
+  cutoff, `encode_arrow_with_options`, and OOB take errors.
