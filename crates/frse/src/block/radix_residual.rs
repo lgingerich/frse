@@ -60,6 +60,15 @@ struct PackedRowPair<'a> {
     has_exceptions: bool,
 }
 
+/// Where a suffix needle must sit in a row's residual (`row_matches_suffix`).
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum SuffixPlacement {
+    /// The whole residual equals the target.
+    Whole,
+    /// The residual ends with the target, which starts at residual byte `start_offset`.
+    Tail { start_offset: u32 },
+}
+
 /// Who restores PFOR exception rows (`packed_start == packed_end`) during a radix row decode.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ExceptionRows {
@@ -475,17 +484,12 @@ impl RadixResidual {
     pub(super) fn row_matches_suffix(
         &self,
         row_id: usize,
-        start_offset: usize,
         target: &[u8],
-        exact: bool,
+        placement: SuffixPlacement,
     ) -> Option<bool> {
         match self {
-            Self::Nibble16(packed) => {
-                Some(packed.row_matches_suffix(row_id, start_offset, target, exact))
-            }
-            Self::Radix64(packed) => {
-                Some(packed.row_matches_suffix(row_id, start_offset, target, exact))
-            }
+            Self::Nibble16(packed) => Some(packed.row_matches_suffix(row_id, target, placement)),
+            Self::Radix64(packed) => Some(packed.row_matches_suffix(row_id, target, placement)),
             Self::SkeletonNibble16(_) => None,
         }
     }
@@ -557,9 +561,8 @@ impl<A: PackedAlphabet> PackedResidual<A> {
     pub(crate) fn row_matches_suffix(
         &self,
         row_id: usize,
-        start_offset: usize,
         target: &[u8],
-        exact: bool,
+        placement: SuffixPlacement,
     ) -> bool {
         let (payload_start, payload_end) = (
             self.offsets[row_id] as usize,
@@ -569,14 +572,15 @@ impl<A: PackedAlphabet> PackedResidual<A> {
             self.exceptions
                 .as_deref()
                 .and_then(|exception_store| exception_store.get(narrow(row_id)))
-                .is_some_and(|raw| {
-                    if exact {
-                        raw == target
-                    } else {
-                        raw.ends_with(target)
-                    }
+                .is_some_and(|raw| match placement {
+                    SuffixPlacement::Whole => raw == target,
+                    SuffixPlacement::Tail { .. } => raw.ends_with(target),
                 })
         } else {
+            let start_offset = match placement {
+                SuffixPlacement::Whole => 0,
+                SuffixPlacement::Tail { start_offset } => start_offset as usize,
+            };
             let compressed = &self.payload[payload_start..payload_end];
             assert!(
                 A::packed_len(start_offset + target.len()) <= compressed.len(),

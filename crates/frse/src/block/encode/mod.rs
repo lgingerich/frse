@@ -17,12 +17,12 @@ mod anchor;
 mod residual;
 mod select;
 
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use select::{AnchorChoice, WholeDictionaryCandidate, collect_anchor_sample, select_anchor_mode};
 
 use super::{BlockData, FrseBlock, ResidualData};
-use crate::codecs::symbol::{SeedDictionary, SymbolScratchSlot};
+use crate::codecs::symbol::{SeedDictionary, SymbolScratchSlot, SymbolTable};
 use crate::config::CodecConfig;
 use crate::util::input::RowSource;
 use crate::util::narrow;
@@ -85,12 +85,10 @@ impl FrseBlock {
         } = options;
         let settings = EncodeSettings { config, seed };
         let row_count = rows.len();
-        if row_count == 0 {
-            return Self::empty_block(config.checksum);
-        }
 
-        // All-NULL block: store compactly as `WholeDictionary` (1 constant `""` anchor -> 4B per 64 rows)
-        // for `>= 16` rows, or `Direct + Empty` for tiny blocks.
+        // Empty or all-NULL block. All-NULL blocks store compactly as `WholeDictionary`
+        // (1 constant `""` anchor -> 4B per 64 rows) for `>= 16` rows; empty and tiny blocks are
+        // `Direct + Empty`.
         if rows.null_count() == row_count {
             let rows = if row_count >= 16 {
                 match Self::encode_whole_dictionary(rows, settings, scratch) {
@@ -155,26 +153,51 @@ impl FrseBlock {
         }
     }
 
-    fn empty_block(has_checksum: bool) -> Self {
+    /// The one constructor for encoded blocks: takes the validity bitmap from `rows` and computes
+    /// `wire_len` from the finished block, so no caller sees a placeholder size.
+    fn assemble<'a, R: OwnedRowSource<'a>>(
+        rows: R,
+        has_checksum: bool,
+        contents: BlockContents,
+    ) -> Self {
+        let BlockContents {
+            total_raw_bytes,
+            symbol_table,
+            external_seed_fingerprint,
+            data,
+        } = contents;
+        let row_count = rows.len();
+        let (validity, null_count) = rows.into_validity();
+        assert!(
+            null_count as usize <= row_count,
+            "a block cannot hold more NULLs than rows"
+        );
         let mut block = Self {
-            row_count: 0,
-            total_raw_bytes: 0,
-            validity: None,
-            null_count: 0,
+            row_count: narrow(row_count),
+            total_raw_bytes,
+            validity,
+            null_count,
             has_checksum,
             zone_map: OnceLock::new(),
-            symbol_table: None,
-            external_seed_fingerprint: None,
-            data: BlockData::Framed {
-                prefix: None,
-                row_out_offsets: vec![0],
-                residuals: ResidualData::Empty,
-            },
+            symbol_table,
+            external_seed_fingerprint,
+            data,
             wire_len: 0,
         };
+        // `compute_wire_len` counts the block's own writer, so it runs on the finished block.
         block.wire_len = block.compute_wire_len();
         block
     }
+}
+
+/// The parts of a block an encoder chooses; [`FrseBlock::assemble`] adds the row count, validity,
+/// checksum flag, and wire size.
+struct BlockContents {
+    total_raw_bytes: u32,
+    symbol_table: Option<Arc<SymbolTable>>,
+    /// Set when `symbol_table` is the caller's seed dictionary.
+    external_seed_fingerprint: Option<u128>,
+    data: BlockData,
 }
 
 /// Assert the framed encoders' shared output invariant: a leading `0` plus one offset per row,

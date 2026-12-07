@@ -32,6 +32,22 @@ impl Short2Lookup for [u16] {
     }
 }
 
+/// RAII guard that resets the `entries` keys of the shared 2-byte `lut` back to `u16::MAX` when
+/// encoding ends, even on unwind, so the next user of the shared scratch sees an empty table.
+struct Short2Guard<'a> {
+    lut: &'a mut [u16],
+    entries: &'a [(u16, u16)],
+}
+
+impl Drop for Short2Guard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        for &(key, _) in self.entries {
+            self.lut[usize::from(key)] = u16::MAX;
+        }
+    }
+}
+
 /// O(1) lossless 4-way cache-line `Hash3` (+ overflow) + `Short2` zero-escape encoder.
 #[derive(Debug, Clone)]
 pub(crate) struct SymbolEncoder {
@@ -159,19 +175,6 @@ impl SymbolEncoder {
         payload: &mut Vec<u8>,
         scratch: Option<&mut SymbolScratchSlot>,
     ) {
-        struct Short2Guard<'a> {
-            lut: &'a mut [u16],
-            entries: &'a [(u16, u16)],
-        }
-        impl Drop for Short2Guard<'_> {
-            #[inline]
-            fn drop(&mut self) {
-                for &(key, _) in self.entries {
-                    self.lut[usize::from(key)] = u16::MAX;
-                }
-            }
-        }
-
         with_symbol_scratch(scratch, |symbol_scratch| {
             let lut: &mut [u16] = &mut symbol_scratch.index_scratch.short2;
             for &(key, code) in &self.short2_entries {

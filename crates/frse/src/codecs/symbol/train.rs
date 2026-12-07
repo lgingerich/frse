@@ -388,14 +388,6 @@ impl SymbolTable {
             has_holdout,
         };
 
-        struct TrainShort2Guard<'a>(&'a mut SymbolTrainScratch);
-        impl Drop for TrainShort2Guard<'_> {
-            #[inline]
-            fn drop(&mut self) {
-                self.0.index_scratch.clear_short2();
-            }
-        }
-
         with_symbol_scratch(scratch, |symbol_scratch| {
             // RAII guard ensures `index_scratch.short2` is restored to all `u16::MAX` even on unwind.
             let guard = TrainShort2Guard(symbol_scratch);
@@ -449,6 +441,17 @@ impl SymbolTable {
                 )
             }
         })
+    }
+}
+
+/// RAII guard that restores `index_scratch.short2` to all `u16::MAX` when training ends, even on
+/// unwind, so the next user of the shared scratch sees an empty table.
+struct TrainShort2Guard<'a>(&'a mut SymbolTrainScratch);
+
+impl Drop for TrainShort2Guard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.index_scratch.clear_short2();
     }
 }
 

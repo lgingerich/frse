@@ -4,10 +4,10 @@
 //! - Learned zero-escape phrase symbol tables (`Symbol`, `U8` / `U12`).
 //! - Uncompressed literal fallback (`Raw`).
 
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use super::select::TrainedSymbol;
-use super::{EncodeSettings, OwnedRowSource, SEED_FINGERPRINT_BYTES};
+use super::{BlockContents, EncodeSettings, OwnedRowSource, SEED_FINGERPRINT_BYTES};
 use super::{assert_framed_totals, collect_row_offsets};
 use crate::block::{
     BlockData, FrseBlock, PackedResidual, RadixResidual, ResidualData, SkeletonResidual,
@@ -166,35 +166,25 @@ impl FrseBlock {
         residuals: ResidualData,
         external_seed_fingerprint: Option<u128>,
     ) -> Self {
-        let row_count = rows.len();
-        assert_framed_totals(&row_out_offsets, row_count, total_raw_bytes);
-        let (validity, null_count) = rows.into_validity();
-        assert!(
-            null_count as usize <= row_count,
-            "a block cannot hold more NULLs than rows"
-        );
+        assert_framed_totals(&row_out_offsets, rows.len(), total_raw_bytes);
         let symbol_table = match &residuals {
             ResidualData::Symbol { symbol_table, .. } => Some(Arc::clone(symbol_table)),
             _ => None,
         };
-        let mut block = Self {
-            row_count: narrow(row_count),
-            total_raw_bytes: narrow(total_raw_bytes),
-            validity,
-            null_count,
+        Self::assemble(
+            rows,
             has_checksum,
-            zone_map: OnceLock::new(),
-            symbol_table,
-            external_seed_fingerprint,
-            data: BlockData::Framed {
-                prefix: None,
-                row_out_offsets,
-                residuals,
+            BlockContents {
+                total_raw_bytes: narrow(total_raw_bytes),
+                symbol_table,
+                external_seed_fingerprint,
+                data: BlockData::Framed {
+                    prefix: None,
+                    row_out_offsets,
+                    residuals,
+                },
             },
-            wire_len: 0,
-        };
-        block.wire_len = block.compute_wire_len();
-        block
+        )
     }
 }
 

@@ -161,7 +161,7 @@ fn collect_aligned_chunks<'a, R: RowSource<'a>>(rows: &R) -> SampledChunks<'a> {
     }
     assert!(
         !chunk_bounds.is_empty(),
-        "encode_source returns empty_block before sampling, so there is at least one row"
+        "encode_source encodes empty blocks before sampling, so there is at least one row"
     );
     assert!(
         chunk_bounds.len() <= CHUNKS_MAX,

@@ -12,7 +12,10 @@ use super::residual::{
     try_encode_radix4, try_encode_radix64,
 };
 use super::select::TrainedSymbol;
-use super::{ANCHOR_TRAINING_BYTES_MIN, EncodeSettings, OwnedRowSource, SEED_FINGERPRINT_BYTES};
+use super::{
+    ANCHOR_TRAINING_BYTES_MIN, BlockContents, EncodeSettings, OwnedRowSource,
+    SEED_FINGERPRINT_BYTES,
+};
 use super::{assert_framed_totals, collect_row_offsets};
 use crate::block::{
     AnchorTable, BlockData, FrseBlock, PREFIX_DICTIONARY_PREFIXES_MAX, PrefixFrame, PrefixIndex,
@@ -357,29 +360,20 @@ impl FrseBlock {
             len_max: anchor_len_max,
         };
 
-        let (validity, null_count) = rows.into_validity();
-        assert!(
-            null_count as usize <= row_count,
-            "a block cannot hold more NULLs than rows"
-        );
-        let mut block = Self {
-            row_count: narrow(row_count),
-            total_raw_bytes: total_raw,
-            validity,
-            null_count,
-            has_checksum: settings.config.checksum,
-            zone_map: OnceLock::new(),
-            symbol_table: final_symbol_table,
-            external_seed_fingerprint: final_seed_fingerprint,
-            data: BlockData::WholeDictionary {
-                anchors,
-                ids: mini_ids,
-                group_out_offsets,
+        Ok(Self::assemble(
+            rows,
+            settings.config.checksum,
+            BlockContents {
+                total_raw_bytes: total_raw,
+                symbol_table: final_symbol_table,
+                external_seed_fingerprint: final_seed_fingerprint,
+                data: BlockData::WholeDictionary {
+                    anchors,
+                    ids: mini_ids,
+                    group_out_offsets,
+                },
             },
-            wire_len: 0,
-        };
-        block.wire_len = block.compute_wire_len();
-        Ok(block)
+        ))
     }
 
     pub(super) fn encode_stride8_prefix<'a, R: OwnedRowSource<'a>>(
@@ -467,29 +461,20 @@ impl FrseBlock {
             index: PrefixIndex::Stride8 { prefix_lens },
         };
         assert_framed_totals(&row_out_offsets, row_count, total_raw_bytes);
-        let (validity, null_count) = rows.into_validity();
-        assert!(
-            null_count as usize <= row_count,
-            "a block cannot hold more NULLs than rows"
-        );
-        let mut block = Self {
-            row_count: narrow(row_count),
-            total_raw_bytes: narrow(total_raw_bytes),
-            validity,
-            null_count,
-            has_checksum: settings.config.checksum,
-            zone_map: OnceLock::new(),
-            symbol_table: final_symbol_table,
-            external_seed_fingerprint: final_seed_fingerprint,
-            data: BlockData::Framed {
-                prefix: Some(prefix),
-                row_out_offsets,
-                residuals: residual_data,
+        Self::assemble(
+            rows,
+            settings.config.checksum,
+            BlockContents {
+                total_raw_bytes: narrow(total_raw_bytes),
+                symbol_table: final_symbol_table,
+                external_seed_fingerprint: final_seed_fingerprint,
+                data: BlockData::Framed {
+                    prefix: Some(prefix),
+                    row_out_offsets,
+                    residuals: residual_data,
+                },
             },
-            wire_len: 0,
-        };
-        block.wire_len = block.compute_wire_len();
-        block
+        )
     }
 
     pub(super) fn encode_prefix_dictionary<'a, R: OwnedRowSource<'a>>(
@@ -593,29 +578,20 @@ impl FrseBlock {
             index: PrefixIndex::Dictionary { row_anchors },
         };
         assert_framed_totals(&row_out_offsets, row_count, total_raw_bytes);
-        let (validity, null_count) = rows.into_validity();
-        assert!(
-            null_count as usize <= row_count,
-            "a block cannot hold more NULLs than rows"
-        );
-        let mut block = Self {
-            row_count: narrow(row_count),
-            total_raw_bytes: narrow(total_raw_bytes),
-            validity,
-            null_count,
-            has_checksum: settings.config.checksum,
-            zone_map: OnceLock::new(),
-            symbol_table: final_symbol_table,
-            external_seed_fingerprint: final_seed_fingerprint,
-            data: BlockData::Framed {
-                prefix: Some(prefix),
-                row_out_offsets,
-                residuals: residual_data,
+        Self::assemble(
+            rows,
+            settings.config.checksum,
+            BlockContents {
+                total_raw_bytes: narrow(total_raw_bytes),
+                symbol_table: final_symbol_table,
+                external_seed_fingerprint: final_seed_fingerprint,
+                data: BlockData::Framed {
+                    prefix: Some(prefix),
+                    row_out_offsets,
+                    residuals: residual_data,
+                },
             },
-            wire_len: 0,
-        };
-        block.wire_len = block.compute_wire_len();
-        block
+        )
     }
 }
 

@@ -1001,9 +1001,9 @@ fn write_anchor_table(anchors: &AnchorTable, out: &mut impl WireSink) {
             let raw_anchor_bytes = anchors.offsets[count] as usize;
             let suffix_bytes = raw_anchor_bytes - total_lcp;
             out.write_u32_le(narrow(suffix_bytes));
-            if out.is_counting() {
-                out.skip_bytes(suffix_bytes);
-            } else if count > 0 {
+            // One path for counting and writing: a `CountingSink` sums the same suffix slices.
+            let suffixes_start = out.written_bytes();
+            if count > 0 {
                 out.extend_bytes(anchors.slice(0));
                 let mut anchor_index = 1usize;
                 lcps.for_each_group(|group| {
@@ -1018,6 +1018,11 @@ fn write_anchor_table(anchors: &AnchorTable, out: &mut impl WireSink) {
                     "front-coding writes one suffix per anchor"
                 );
             }
+            assert_eq!(
+                out.written_bytes() - suffixes_start,
+                suffix_bytes as u64,
+                "the suffixes sum to the anchor bytes minus their shared LCP bytes"
+            );
         }
         return;
     }

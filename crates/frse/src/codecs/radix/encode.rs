@@ -254,6 +254,24 @@ pub(crate) fn encode_with_pfor_exceptions<'a, R: RowSource<'a>>(
     })
 }
 
+/// Add `row` to a [`RadixSample`] under construction: keep it, count its length (rows over 64
+/// bytes have no histogram bucket), and mark its bytes in the 256-bit presence mask.
+#[inline]
+fn push_sample<'a>(
+    row: &'a [u8],
+    sample_rows: &mut Vec<&'a [u8]>,
+    length_histogram: &mut [u16; 65],
+    byte_mask: &mut [u64; 4],
+) {
+    sample_rows.push(row);
+    if row.len() <= 64 {
+        length_histogram[row.len()] += 1;
+    }
+    for &byte in row {
+        byte_mask[usize::from(byte >> 6)] |= 1u64 << (byte & 63);
+    }
+}
+
 /// Fused sample telemetry reused across anchor selection and radix discovery (zero redundant
 /// sampling passes). Samples exclusively non-null rows so high-NULL columns still discover
 /// algebraic radix formats cleanly.
@@ -284,21 +302,6 @@ impl<'a> RadixSample<'a> {
         let mut sample_rows = Vec::with_capacity(sample_target + 1);
         let mut byte_mask = [0u64; 4];
         let mut length_histogram = [0u16; 65];
-        #[inline]
-        fn push_sample<'a>(
-            row: &'a [u8],
-            sample_rows: &mut Vec<&'a [u8]>,
-            length_histogram: &mut [u16; 65],
-            byte_mask: &mut [u64; 4],
-        ) {
-            sample_rows.push(row);
-            if row.len() <= 64 {
-                length_histogram[row.len()] += 1;
-            }
-            for &byte in row {
-                byte_mask[usize::from(byte >> 6)] |= 1u64 << (byte & 63);
-            }
-        }
         for row_index in (0..rows.len()).step_by(step) {
             if rows.is_valid(row_index) {
                 push_sample(

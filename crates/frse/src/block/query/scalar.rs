@@ -3,6 +3,7 @@
 
 use std::cmp::Ordering;
 
+use super::super::radix_residual::SuffixPlacement;
 use super::super::{BlockData, FrseBlock, ResidualData, raw_row_span, row_len};
 use crate::codecs::mini_block::{GroupKind, MINI_BLOCK_ROWS, group_row_count};
 use crate::codecs::symbol::{
@@ -529,13 +530,16 @@ impl FrseBlock {
         scratch_buffer: &mut Vec<u8>,
     ) -> bool {
         let full_suffix = target.full_suffix();
-        let (target_bytes, exact, start_offset) = match target {
-            ResidualSuffixTarget::Exact { residual_bytes, .. } => (residual_bytes, true, 0),
+        let (target_bytes, placement) = match target {
+            ResidualSuffixTarget::Exact { residual_bytes, .. } => {
+                (residual_bytes, SuffixPlacement::Whole)
+            }
             ResidualSuffixTarget::Tail {
                 suffix,
                 start_offset,
-            } => (suffix, false, start_offset as usize),
+            } => (suffix, SuffixPlacement::Tail { start_offset }),
         };
+        let exact = matches!(placement, SuffixPlacement::Whole);
         match residuals {
             ResidualData::Empty => false,
             ResidualData::Raw { offsets, payload } => {
@@ -573,9 +577,7 @@ impl FrseBlock {
                 }
             }
             ResidualData::Radix(radix) => {
-                if let Some(matched) =
-                    radix.row_matches_suffix(row_id, start_offset, target_bytes, exact)
-                {
+                if let Some(matched) = radix.row_matches_suffix(row_id, target_bytes, placement) {
                     matched
                 } else {
                     self.with_decoded_valid_row_buffer(row_id, scratch_buffer, |decoded| {
