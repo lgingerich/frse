@@ -58,11 +58,10 @@ impl SymbolTable {
                 detail: "Symbol residual present with empty symbol dictionary",
             });
         }
-        if target.len() < expected_len {
-            return Err(CodecError::CorruptBlock {
-                detail: "symbol payload decoded length does not match row length",
-            });
-        }
+        assert!(
+            target.len() >= expected_len,
+            "the caller sizes target to at least expected_len before decoding"
+        );
         let target = &mut target[..expected_len];
         let mut position = 0usize;
         match self.width {
