@@ -62,17 +62,18 @@ fn main() {
 }
 
 fn print_usage() {
-    eprintln!(
-        "Usage: cargo bench --bench frse -- <mode> [options]\n\n\
-         Modes:\n  \
-         official_synth                  8 synthetic regimes vs official C++ & Parquet baselines (default)\n  \
-         real [--split dev|heldout|all|real92] [--block-kb N] [--max-symbols N] [--seed] [--queries] [--csv <path>]\n                                  \
-         Canonical real-world corpus (Parquet dev/heldout with NULLs & queries, or legacy real92)\n  \
-         queries                         Compressed-domain queries vs official C++ FSST-8 & OnPair16\n  \
-         configs                         CodecConfig (symbols_max / train_rounds) & SeedDictionary @ 64 KB pages\n  \
-         apis [--block-kb N]             Scalar row APIs, remaining filters, filter_in by needle count\n  \
-         all                             Run official_synth, queries, configs, and apis"
-    );
+    eprintln!(concat!(
+        "Usage: cargo bench --bench frse -- <mode> [options]\n\n",
+        "Modes:\n",
+        "  official_synth          8 synthetic regimes vs official C++ & Parquet (default)\n",
+        "  real [--split dev|heldout|all|real92] [--block-kb N] [--max-symbols N]\n",
+        "       [--seed] [--queries] [--csv <path>]\n",
+        "                          Canonical real-world corpus (Parquet dev/heldout or real92)\n",
+        "  queries                 Compressed-domain queries vs official C++ FSST-8 & OnPair16\n",
+        "  configs                 CodecConfig & SeedDictionary @ 64 KB pages\n",
+        "  apis [--block-kb N]     Scalar row APIs, filters, filter_in by needle count\n",
+        "  all                     Run official_synth, queries, configs, and apis"
+    ));
 }
 
 /// Fast `fearless_simd` byte checksum (4-way unrolled lane accumulation) used to prevent
@@ -151,9 +152,10 @@ fn run_queries() {
     println!(
         "=== Compressed-Domain Query Execution (Effective GB/s vs Official C++ Baselines) ==="
     );
-    println!(
-        "| Regime | Off-FSST8 (Dec+Scan) | Off-OnPair16 (Contains) | FRSE `eq` | FRSE `starts_with` | FRSE `lt` | FRSE `contains` |"
-    );
+    println!(concat!(
+        "| Regime | Off-FSST8 (Dec+Scan) | Off-OnPair16 (Contains) ",
+        "| FRSE `eq` | FRSE `starts_with` | FRSE `lt` | FRSE `contains` |"
+    ));
     println!("|---|---:|---:|---:|---:|---:|---:|");
 
     let default_codec = FrseCodec::default();

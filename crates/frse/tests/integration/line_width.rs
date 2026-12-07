@@ -22,13 +22,18 @@ fn rust_files(dir: &Path, files: &mut Vec<PathBuf>) {
     }
 }
 
+/// Scan every `.rs` source file under the tracked crate roots and reject any line exceeding
+/// `COLUMNS_MAX` (100) characters.
 #[test]
 fn source_lines_fit_100_columns() {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let roots = [
         manifest_dir.join("src"),
         manifest_dir.join("tests"),
+        manifest_dir.join("benches/frse"),
+        manifest_dir.join("benches/ffi/src"),
         manifest_dir.join("../frse-arrow/src"),
+        manifest_dir.join("../../fuzz/fuzz_targets"),
     ];
     let mut files = Vec::new();
     for root in &roots {

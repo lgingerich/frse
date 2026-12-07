@@ -225,6 +225,8 @@ fn verify_reads_and_queries(block: &FrseBlock, rows: &[&[u8]]) {
     }
 }
 
+/// Empty blocks, empty rows, all 256 single-byte values, 64 KiB blobs, and multibyte UTF-8
+/// roundtrip and answer queries identically across all test configs.
 #[test]
 fn edge_cases_and_adversarial_inputs() {
     let codec = FrseCodec::default();
@@ -280,6 +282,8 @@ fn edge_cases_and_adversarial_inputs() {
     }
 }
 
+/// All 8 synthetic regimes roundtrip and pass full decode/query verification under every test
+/// configuration.
 #[test]
 fn all_8_regimes_all_configs_and_queries() {
     for regime in Regime::ALL {
@@ -295,6 +299,8 @@ fn all_8_regimes_all_configs_and_queries() {
     }
 }
 
+/// `SeedDictionary` trains, serializes with honest `compressed_bytes`, roundtrips on the wire,
+/// and encodes/decodes pages across all 8 regimes and test configs.
 #[test]
 fn seed_dictionary_train_wire_and_roundtrip() {
     for regime in Regime::ALL {

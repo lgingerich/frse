@@ -841,7 +841,10 @@ fn run_query_and_take_suite(
         }
     }
     println!(
-        "  Public BI real predicates evaluated: {} | geomean FRSE pushdown = {:.2} GB/s vs full-decode = {:.2} GB/s ({:.2}x speedup)",
+        concat!(
+            "  Public BI real predicates evaluated: {} | geomean FRSE pushdown = {:.2} GB/s ",
+            "vs full-decode = {:.2} GB/s ({:.2}x speedup)"
+        ),
         evaluated,
         geomean(total_frse_gbps.iter().copied()),
         geomean(total_scan_gbps.iter().copied()),
@@ -849,7 +852,8 @@ fn run_query_and_take_suite(
             / geomean(total_scan_gbps.iter().copied()).max(1e-9),
     );
 
-    // Late-materialization `take(indices)` sweep across 0.1%, 1%, 10% selectivity on first 12 columns
+    // Late-materialization `take(indices)` sweep across 0.1%, 1%, 10% selectivity on first 12
+    // columns.
     let mut parquets = Vec::new();
     if split_arg == "all" {
         collect_parquets(&root.join("dev"), &mut parquets);
@@ -863,7 +867,10 @@ fn run_query_and_take_suite(
         .take(12)
         .collect();
     println!(
-        "\n  Late-materialization take(indices) across {} representative columns (median us/block):",
+        concat!(
+            "\n  Late-materialization take(indices) across {} representative columns ",
+            "(median us/block):"
+        ),
         sample_pqs.len()
     );
     for &(sel_label, sel_pct) in &[("0.1%", 0.001f64), ("1.0%", 0.01f64), ("10.0%", 0.10f64)] {
@@ -933,7 +940,10 @@ fn run_query_and_take_suite(
             onpair_us.push(t2.elapsed().as_secs_f64() * 1e6 / 5.0);
         }
         println!(
-            "    selectivity {:5} | FRSE = {:7.1} us | OnPair16 = {:7.1} us | DELTA_LEN+Zstd3 = {:7.1} us | FRSE vs Zstd3 = {:.1}x faster",
+            concat!(
+                "    selectivity {:5} | FRSE = {:7.1} us | OnPair16 = {:7.1} us ",
+                "| DELTA_LEN+Zstd3 = {:7.1} us | FRSE vs Zstd3 = {:.1}x faster"
+            ),
             sel_label,
             geomean(frse_us.iter().copied()),
             geomean(onpair_us.iter().copied()),
@@ -945,9 +955,10 @@ fn run_query_and_take_suite(
 
 /// Head-to-head benchmark on the 8 synthetic regimes against official C++ & Parquet baselines.
 pub fn run_official_synth() {
-    println!(
-        "=== OFFICIAL C++ & PARQUET BASELINES vs FrseCodec::default() (8 Synthetic Regimes, 4 MiB/regime, 1 MiB blocks) ==="
-    );
+    println!(concat!(
+        "=== OFFICIAL C++ & PARQUET BASELINES vs FrseCodec::default() ",
+        "(8 Synthetic Regimes, 4 MiB/regime, 1 MiB blocks) ==="
+    ));
     let column_bytes = 4 * 1024 * 1024;
     let block_bytes = 1024 * 1024;
     let config = CodecConfig::default();
@@ -1076,7 +1087,10 @@ pub fn run_official_synth() {
         );
 
         println!(
-            "  {:<24} | FRSE {:5.2}x ({:5.1}MB/s {:4.2}GB/s {:4.1}ns) | DL+Z3 {:5.2}x | P+Z3 {:5.2}x | F8 {:5.2}x | OF12 {:5.2}x | OP16 {:5.2}x | {}",
+            concat!(
+                "  {:<24} | FRSE {:5.2}x ({:5.1}MB/s {:4.2}GB/s {:4.1}ns) ",
+                "| DL+Z3 {:5.2}x | P+Z3 {:5.2}x | F8 {:5.2}x | OF12 {:5.2}x | OP16 {:5.2}x | {}"
+            ),
             regime.name(),
             frse.cf,
             frse.enc_mbps,
@@ -1113,7 +1127,11 @@ pub fn run_official_synth() {
     }
 
     println!(
-        "\nSYNTHETIC GEOMEAN ({} regimes): FRSE={:.3}x | DL+Z3={:.3}x | P+Z3={:.3}x | F8={:.3}x | OF12={:.3}x | OP16={:.3}x | FRSE enc={:.1} MB/s rb={:.2} GB/s ra={:.1} ns",
+        concat!(
+            "\nSYNTHETIC GEOMEAN ({} regimes): FRSE={:.3}x | DL+Z3={:.3}x | P+Z3={:.3}x ",
+            "| F8={:.3}x | OF12={:.3}x | OP16={:.3}x ",
+            "| FRSE enc={:.1} MB/s rb={:.2} GB/s ra={:.1} ns"
+        ),
         results.len(),
         geomean(results.iter().map(|r| r.frse.cf)),
         geomean(results.iter().map(|r| r.delta_len_zstd3.cf)),
@@ -1223,7 +1241,10 @@ pub fn run_real(args: &[String]) {
 
     let block_bytes = block_kb * 1024;
     println!(
-        "=== FRSE REAL CORPUS ({} cols, split={}, block={} KiB, cap={} MiB, max_syms={}, rounds={}, seed={}) ===",
+        concat!(
+            "=== FRSE REAL CORPUS ({} cols, split={}, block={} KiB, cap={} MiB, ",
+            "max_syms={}, rounds={}, seed={}) ==="
+        ),
         files.len(),
         split_arg,
         block_kb,
@@ -1386,7 +1407,10 @@ pub fn run_real(args: &[String]) {
         );
 
         println!(
-            "[{:3}/{:3}] {:<48} null={:4.1}% | FRSE {:5.2}x ({:5.1}MB/s {:4.2}GB/s {:4.1}ns) | DL+Z3 {:5.2}x | P+Z3 {:5.2}x | F8 {:5.2}x | OP16 {:5.2}x | {}",
+            concat!(
+                "[{:3}/{:3}] {:<48} null={:4.1}% | FRSE {:5.2}x ({:5.1}MB/s {:4.2}GB/s {:4.1}ns) ",
+                "| DL+Z3 {:5.2}x | P+Z3 {:5.2}x | F8 {:5.2}x | OP16 {:5.2}x | {}"
+            ),
             idx + 1,
             files.len(),
             rel.chars().take(48).collect::<String>(),
@@ -1458,7 +1482,11 @@ pub fn run_real(args: &[String]) {
     for (suite, rows) in &by_suite {
         let raw_mb: f64 = rows.iter().map(|r| r.raw_bytes as f64).sum::<f64>() / 1e6;
         println!(
-            "{:<16} {:>4} {:>7.1} | {:>5.2}x {:>5.2}x {:>5.2}x {:>5.2}x {:>5.2}x {:>5.2}x {:>5.2}x | {:>7.1} {:>7.2} {:>6.1}",
+            concat!(
+                "{:<16} {:>4} {:>7.1} ",
+                "| {:>5.2}x {:>5.2}x {:>5.2}x {:>5.2}x {:>5.2}x {:>5.2}x {:>5.2}x ",
+                "| {:>7.1} {:>7.2} {:>6.1}"
+            ),
             suite,
             rows.len(),
             raw_mb,
@@ -1492,7 +1520,11 @@ pub fn run_real(args: &[String]) {
         .count();
 
     println!(
-        "\nOVERALL ({} cols, {:.2} MB raw): geomean CF: FRSE={:.3}x | DL+Z3={:.3}x | P+Z3={:.3}x | RD+Z3={:.3}x | DBA+Z3={:.3}x | LZ4={:.3}x | F8={:.3}x | OF8={:.3}x | F12={:.3}x | OF12={:.3}x | OP16={:.3}x",
+        concat!(
+            "\nOVERALL ({} cols, {:.2} MB raw): geomean CF: FRSE={:.3}x | DL+Z3={:.3}x ",
+            "| P+Z3={:.3}x | RD+Z3={:.3}x | DBA+Z3={:.3}x | LZ4={:.3}x | F8={:.3}x ",
+            "| OF8={:.3}x | F12={:.3}x | OF12={:.3}x | OP16={:.3}x"
+        ),
         results.len(),
         tot_raw as f64 / 1e6,
         geomean(results.iter().map(|r| r.frse.cf)),
@@ -1508,7 +1540,11 @@ pub fn run_real(args: &[String]) {
         geomean(results.iter().map(|r| r.onpair16.cf)),
     );
     println!(
-        "TOTAL BYTES: FRSE={:.2} MB ({:.2}x) | DL+Z3={:.2} MB ({:.2}x) | P+Z3={:.2} MB ({:.2}x) | RD+Z3={:.2} MB ({:.2}x) | F8={:.2} MB | OP16={:.2} MB | FRSE wins: {}/{} vs DL+Z3, {}/{} vs P+Z3",
+        concat!(
+            "TOTAL BYTES: FRSE={:.2} MB ({:.2}x) | DL+Z3={:.2} MB ({:.2}x) ",
+            "| P+Z3={:.2} MB ({:.2}x) | RD+Z3={:.2} MB ({:.2}x) | F8={:.2} MB ",
+            "| OP16={:.2} MB | FRSE wins: {}/{} vs DL+Z3, {}/{} vs P+Z3"
+        ),
         tot_frse as f64 / 1e6,
         tot_raw as f64 / tot_frse.max(1) as f64,
         tot_dlz3 as f64 / 1e6,
@@ -1525,7 +1561,11 @@ pub fn run_real(args: &[String]) {
         results.len(),
     );
     println!(
-        "SPEED (geomean): FRSE enc={:.1} MB/s rb={:.2} GB/s ra={:.1} ns | DL+Z3 enc={:.1} MB/s rb={:.2} GB/s ra={:.0} ns | F8 rb={:.2} GB/s ra={:.1} ns | OP16 rb={:.2} GB/s ra={:.1} ns",
+        concat!(
+            "SPEED (geomean): FRSE enc={:.1} MB/s rb={:.2} GB/s ra={:.1} ns ",
+            "| DL+Z3 enc={:.1} MB/s rb={:.2} GB/s ra={:.0} ns ",
+            "| F8 rb={:.2} GB/s ra={:.1} ns | OP16 rb={:.2} GB/s ra={:.1} ns"
+        ),
         geomean(results.iter().map(|r| r.frse.enc_mbps)),
         geomean(results.iter().map(|r| r.frse.rb_gbps)),
         geomean(results.iter().map(|r| r.frse.ra_ns)),
@@ -1539,12 +1579,18 @@ pub fn run_real(args: &[String]) {
     );
 
     if let Some(ref csv_file) = csv_path {
-        let mut csv_out = String::from(
-            "split,suite,name,rows,null_pct,raw_bytes,mode,frse_cf,frse_bytes,frse_enc,frse_rb,frse_ra,dlz3_cf,dlz3_bytes,dlz3_enc,dlz3_rb,dlz3_ra,pz3_cf,rdz3_cf,dbaz3_cf,lz4_cf,f8_cf,of8_cf,f12_cf,of12_cf,op16_cf,op16_rb,op16_ra\n",
-        );
+        let mut csv_out = String::from(concat!(
+            "split,suite,name,rows,null_pct,raw_bytes,mode,frse_cf,frse_bytes,frse_enc,",
+            "frse_rb,frse_ra,dlz3_cf,dlz3_bytes,dlz3_enc,dlz3_rb,dlz3_ra,pz3_cf,rdz3_cf,",
+            "dbaz3_cf,lz4_cf,f8_cf,of8_cf,f12_cf,of12_cf,op16_cf,op16_rb,op16_ra\n",
+        ));
         for row in &results {
             csv_out.push_str(&format!(
-                "{},{},{},{},{:.2},{},\"{}\",{:.4},{},{:.2},{:.3},{:.2},{:.4},{},{:.2},{:.3},{:.1},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.3},{:.2}\n",
+                concat!(
+                    "{},{},{},{},{:.2},{},\"{}\",{:.4},{},{:.2},{:.3},{:.2},{:.4},{},",
+                    "{:.2},{:.3},{:.1},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},",
+                    "{:.4},{:.3},{:.2}\n"
+                ),
                 row.split,
                 row.suite,
                 row.name,

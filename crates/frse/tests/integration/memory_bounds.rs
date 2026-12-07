@@ -34,6 +34,8 @@ fn encode_options(codec: &FrseCodec, rows: &[Option<&[u8]>]) -> FrseBlock {
         .unwrap()
 }
 
+/// `FrseBlockRef::total_raw_bytes` and `decoded_buffer_len` agree with the owned block across all
+/// anchor and residual modes without triggering lazy materialization.
 #[test]
 fn block_ref_zero_copy_total_raw_bytes_and_no_materialization() {
     let codec = FrseCodec::with_config(CodecConfig::default().with_checksum(true));
@@ -159,6 +161,8 @@ fn block_ref_zero_copy_total_raw_bytes_and_no_materialization() {
     assert!(!block_ref.is_materialized());
 }
 
+/// `decode_all_into` succeeds with caller-sized buffers (including empty blocks) and rejects
+/// buffers shorter than `decoded_buffer_len` or `row_count + 1` with `RowError::BufferTooSmall`.
 #[test]
 fn decode_all_into_caller_sized_buffers_and_error_paths() {
     let codec = FrseCodec::default();
@@ -283,6 +287,8 @@ fn decode_all_into_caller_sized_buffers_and_error_paths() {
     }
 }
 
+/// Crafted columns whose sampled windows look constant fall back cleanly from `WholeDictionary`,
+/// while genuinely low-cardinality columns stay `WholeDictionary`.
 #[test]
 fn whole_dict_sample_trap_falls_back_while_low_cardinality_stays_whole_dict() {
     let codec = FrseCodec::default();
@@ -337,6 +343,8 @@ fn whole_dict_sample_trap_falls_back_while_low_cardinality_stays_whole_dict() {
     assert_eq!(low_block.anchor_mode(), AnchorMode::WholeDictionary);
 }
 
+/// Multi-hundred-KiB rows exercise chunked symbol-training sampling without OOM, and radix
+/// compressed-domain queries stay zero-allocation on large rows.
 #[test]
 fn large_row_sym_training_and_radix_zero_alloc_queries() {
     let codec = FrseCodec::default();
@@ -445,6 +453,8 @@ fn large_row_sym_training_and_radix_zero_alloc_queries() {
     }
 }
 
+/// `filter_in` with a multi-MiB needle alongside normal needles avoids eager oversized scratch
+/// allocation and agrees with zone-map bounds across all layouts.
 #[test]
 fn filter_in_huge_needle_and_zone_map_bounds_all_modes() {
     let codec = FrseCodec::default();
@@ -524,6 +534,8 @@ fn filter_in_huge_needle_and_zone_map_bounds_all_modes() {
     }
 }
 
+/// Forged wire blocks with impossible anchor counts fail before allocating offsets or payload,
+/// and large `WholeDictionary` dedup respects the anchor-bytes cap.
 #[test]
 fn wire_early_reject_bad_anchors_and_large_whole_dict_dedup() {
     // 1. Forge a Stride8Prefix block claiming anchor_count = u32::MAX (mismatch vs
@@ -620,6 +632,8 @@ fn wire_early_reject_bad_anchors_and_large_whole_dict_dedup() {
     );
 }
 
+/// `ReadOptions` and `DecodeLimits` reject high-expansion `WholeDictionary` bombs and enforce
+/// exact `rows_max` and `decoded_bytes_max` acceptance/rejection boundaries.
 #[test]
 fn read_options_and_decode_limits_reject_bombs_and_enforce_boundaries() {
     // 1. Construct a canonical ~6.4 KB WholeDictionary wire block whose 131,072 rows each reference

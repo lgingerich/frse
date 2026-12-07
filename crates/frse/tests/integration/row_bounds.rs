@@ -75,6 +75,9 @@ fn buffer_too_small_error<T>(required: usize) -> Result<T, RowError> {
     })
 }
 
+/// Out-of-range row ids (at `row_count`, past padding, and `u32::MAX`) return
+/// `RowError::IdOutOfBounds` on every per-row `FrseBlock` and `FrseBlockRef` method across all
+/// layouts.
 #[test]
 fn out_of_range_row_ids_are_rejected_on_every_layout() {
     let mut seen_whole_dict = false;
@@ -239,6 +242,8 @@ fn out_of_range_row_ids_are_rejected_on_every_layout() {
     );
 }
 
+/// `decode_row_into_slice` and `decode_row_exact` reject buffers one byte short of the required
+/// length with `RowError::BufferTooSmall` instead of panicking or overrunning.
 #[test]
 fn short_output_buffers_are_rejected_not_overrun() {
     for (label, block) in layouts() {
@@ -276,6 +281,8 @@ fn short_output_buffers_are_rejected_not_overrun() {
     }
 }
 
+/// `WholeDictionaryExport` accepts the last valid id/range and rejects out-of-bounds dictionary
+/// ids, inverted/past-end ranges, and undersized output slices with typed `RowError`s.
 #[test]
 fn whole_dict_export_rejects_bad_ids_ranges_and_buffers() {
     let (_, block) = layouts().swap_remove(1);
@@ -318,6 +325,8 @@ fn whole_dict_export_rejects_bad_ids_ranges_and_buffers() {
     );
 }
 
+/// `RowError` converts into `CodecError::Row` via `?` while preserving the offending index in both
+/// the error variant and its `Display` message.
 #[test]
 fn row_error_keeps_its_number_through_codec_error() {
     let (_, block) = layouts().swap_remove(0);

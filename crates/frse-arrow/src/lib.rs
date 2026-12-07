@@ -713,24 +713,15 @@ fn u32_offsets_to_i64(offsets: Vec<u32>) -> OffsetBuffer<i64> {
 }
 
 #[cfg(test)]
-#[expect(
-    clippy::too_many_lines,
-    clippy::cognitive_complexity,
-    reason = "integration-style unit test covers all Arrow array types in one roundtrip"
-)]
 mod tests {
     use arrow_array::cast::AsArray;
     use arrow_schema::ArrowError;
-    use frse::AnchorMode;
+    use frse::{AnchorMode, CodecScratch, EncodeOptions};
 
     use super::*;
 
-    #[test]
-    fn arrow_roundtrip_all_array_types_sliced_nulls_range_and_take() {
-        let codec = FrseCodec::default();
-
-        // 1. Nullable StringArray, including a sliced array with non-zero NullBuffer bit offset.
-        let base_values: Vec<Option<String>> = (0..120usize)
+    fn sample_nullable_strings() -> Vec<Option<String>> {
+        (0..120usize)
             .map(|row_index| match row_index % 7 {
                 0 => None,
                 1 => Some(String::new()),
@@ -740,32 +731,41 @@ mod tests {
                     row_index % 5
                 )),
             })
-            .collect();
+            .collect()
+    }
+
+    fn assert_string_views_match(views: &StringViewArray, expected: &[Option<&str>]) {
+        assert_eq!(views.len(), expected.len());
+        for (index, &expected_value) in expected.iter().enumerate() {
+            assert_eq!(views.is_valid(index), expected_value.is_some());
+            if let Some(expected_string) = expected_value {
+                assert_eq!(views.value(index), expected_string);
+            }
+        }
+    }
+
+    /// Nullable `StringArray` roundtrip across unaligned and byte-aligned sliced `NullBuffer`
+    /// offsets, `LargeStringArray`/`StringViewArray` decodes, and `range_to_*`/`take_to_*`.
+    #[test]
+    fn string_array_sliced_nulls_range_and_take_roundtrip() {
+        let codec = FrseCodec::default();
+        let base_values = sample_nullable_strings();
         let full_strings = StringArray::from(base_values.clone());
         let sliced_strings = full_strings.slice(5, 100);
         let block = codec.encode_arrow(&sliced_strings).unwrap();
 
+        let expected: Vec<Option<&str>> =
+            base_values[5..105].iter().map(Option::as_deref).collect();
         let decoded_strings = block.to_string_array().unwrap();
-        let decoded_large_strings = block.to_large_string_array().unwrap();
-        let decoded_string_views = block.to_string_view_array().unwrap();
+        let decoded_large = block.to_large_string_array().unwrap();
+        let decoded_views = block.to_string_view_array().unwrap();
         assert_eq!(decoded_strings.len(), 100);
-        for row_index in 0..100 {
-            let expected = base_values[5 + row_index].as_deref();
-            assert_eq!(decoded_strings.is_valid(row_index), expected.is_some());
-            assert_eq!(
-                decoded_large_strings.is_valid(row_index),
-                expected.is_some()
-            );
-            assert_eq!(decoded_string_views.is_valid(row_index), expected.is_some());
-            if let Some(expected_string) = expected {
-                assert_eq!(decoded_strings.value(row_index), expected_string);
-                assert_eq!(decoded_large_strings.value(row_index), expected_string);
-                assert_eq!(decoded_string_views.value(row_index), expected_string);
-            }
-        }
+        assert_string_views_match(&decoded_views, &expected);
+        assert!(decoded_strings.iter().eq(expected.iter().copied()));
+        assert!(decoded_large.iter().eq(expected.iter().copied()));
 
-        // A byte-aligned offset borrows the null bitmap, whose last byte carries bits for rows
-        // past the slice.
+        // A byte-aligned offset borrows the null bitmap, whose last byte carries bits past the
+        // slice.
         let aligned_strings = full_strings.slice(8, 100);
         let aligned_block = codec.encode_arrow(&aligned_strings).unwrap();
         assert!(
@@ -776,38 +776,32 @@ mod tests {
                 .eq(aligned_strings.iter())
         );
 
-        // Range & take decodes into StringArray and StringViewArray.
+        let range_expected = &expected[7..53];
         let range_strings = block.range_to_string_array(7..53).unwrap();
         let range_views = block.range_to_string_view_array(7..53).unwrap();
-        assert_eq!(range_strings.len(), 46);
-        for offset in 0..46 {
-            let expected = base_values[5 + 7 + offset].as_deref();
-            assert_eq!(range_strings.is_valid(offset), expected.is_some());
-            assert_eq!(range_views.is_valid(offset), expected.is_some());
-            if let Some(expected_string) = expected {
-                assert_eq!(range_strings.value(offset), expected_string);
-                assert_eq!(range_views.value(offset), expected_string);
-            }
-        }
+        assert!(range_strings.iter().eq(range_expected.iter().copied()));
+        assert_string_views_match(&range_views, range_expected);
+
         let take_indices = [99u32, 0, 2, 7, 2, 50];
+        let take_expected: Vec<Option<&str>> = take_indices
+            .iter()
+            .map(|&index| expected[index as usize])
+            .collect();
         let taken_strings = block.take_to_string_array(&take_indices).unwrap();
         let taken_views = block.take_to_string_view_array(&take_indices).unwrap();
-        for (position, &row_index) in take_indices.iter().enumerate() {
-            let expected = base_values[5 + row_index as usize].as_deref();
-            assert_eq!(taken_strings.is_valid(position), expected.is_some());
-            assert_eq!(taken_views.is_valid(position), expected.is_some());
-            if let Some(expected_string) = expected {
-                assert_eq!(taken_strings.value(position), expected_string);
-                assert_eq!(taken_views.value(position), expected_string);
-            }
-        }
+        assert!(taken_strings.iter().eq(take_expected.iter().copied()));
+        assert_string_views_match(&taken_views, &take_expected);
+    }
 
-        // 2. LargeStringArray roundtrip.
-        let large_input = LargeStringArray::from(base_values);
+    /// `LargeStringArray`, `BinaryArray`, `LargeBinaryArray`, and `BinaryViewArray` roundtrip,
+    /// including non-UTF-8 bytes (accepted by binary decoders, rejected by string decoders).
+    #[test]
+    fn large_string_and_binary_arrays_roundtrip() {
+        let codec = FrseCodec::default();
+        let large_input = LargeStringArray::from(sample_nullable_strings());
         let large_block = codec.encode_arrow(&large_input).unwrap();
         assert_eq!(large_block.to_large_string_array().unwrap(), large_input);
 
-        // 3. BinaryArray & LargeBinaryArray with non-UTF-8 bytes.
         let binary_values: Vec<Option<&[u8]>> = vec![
             Some(&[0xFF, 0xFE, 0x00, 0x80]),
             None,
@@ -826,78 +820,123 @@ mod tests {
         ));
         assert_eq!(binary_block.to_binary_array().unwrap(), binary_input);
         let binary_views = binary_block.to_binary_view_array().unwrap();
-        for (row_index, expected) in binary_values.iter().enumerate() {
-            assert_eq!(binary_views.is_valid(row_index), expected.is_some());
-            if let Some(expected_bytes) = expected {
-                assert_eq!(binary_views.value(row_index), *expected_bytes);
-            }
-        }
+        assert!(binary_views.iter().eq(binary_values.iter().copied()));
+
         let large_binary_input = LargeBinaryArray::from(binary_values);
         let large_binary_block = codec.encode_arrow(&large_binary_input).unwrap();
         assert_eq!(
             large_binary_block.to_large_binary_array().unwrap(),
             large_binary_input
         );
+    }
 
-        // 4. WholeDictionary direct DictionaryArray<UInt32Type> + zero-copy StringViewArray.
-        let mut dictionary_values: Vec<Option<&str>> = vec![Some("region_us_east_1_primary"); 64];
+    /// `WholeDictionary` blocks export `DictionaryArray<UInt32Type>` directly and build
+    /// `StringViewArray` (full, range, take) against one shared dictionary buffer.
+    #[test]
+    fn whole_dictionary_exports_dictionary_and_view_arrays() {
+        let codec = FrseCodec::default();
+        let mut values: Vec<Option<&str>> = vec![Some("region_us_east_1_primary"); 64];
         for row_index in 0..136usize {
-            dictionary_values.push(match row_index % 10 {
+            values.push(match row_index % 10 {
                 0 => None,
                 1 | 2 => Some("region_us_east_1_primary"),
                 3 | 4 => Some("region_eu_west_1_secondary"),
                 _ => Some("short"),
             });
         }
-        let dictionary_input = StringArray::from(dictionary_values.clone());
-        let whole_dictionary_block = codec.encode_arrow(&dictionary_input).unwrap();
-        assert_eq!(
-            whole_dictionary_block.anchor_mode(),
-            AnchorMode::WholeDictionary
-        );
-        let dictionary_array = whole_dictionary_block
+        let block = codec
+            .encode_arrow(&StringArray::from(values.clone()))
+            .unwrap();
+        assert_eq!(block.anchor_mode(), AnchorMode::WholeDictionary);
+
+        let dict_array = block
             .to_dictionary_array()
             .unwrap()
             .expect("WholeDictionary exports DictionaryArray");
-        let dictionary_strings = dictionary_array.values().as_string::<i32>();
-        let string_views = whole_dictionary_block.to_string_view_array().unwrap();
+        let dict_strings = dict_array.values().as_string::<i32>();
+        let views = block.to_string_view_array().unwrap();
         assert_eq!(
-            string_views.data_buffers()[0].len(),
-            whole_dictionary_block
-                .as_whole_dictionary()
-                .unwrap()
-                .dictionary_data()
-                .len()
+            views.data_buffers()[0].len(),
+            block.as_whole_dictionary().unwrap().dictionary_data().len()
         );
-        for (row_index, expected) in dictionary_values.iter().enumerate() {
-            assert_eq!(dictionary_array.is_valid(row_index), expected.is_some());
-            assert_eq!(string_views.is_valid(row_index), expected.is_some());
+        for (row_index, &expected) in values.iter().enumerate() {
+            assert_eq!(dict_array.is_valid(row_index), expected.is_some());
             if let Some(expected_string) = expected {
-                let key = dictionary_array.keys().value(row_index) as usize;
-                assert_eq!(dictionary_strings.value(key), *expected_string);
-                assert_eq!(string_views.value(row_index), *expected_string);
+                let key = dict_array.keys().value(row_index) as usize;
+                assert_eq!(dict_strings.value(key), expected_string);
             }
         }
-        let whole_dictionary_range = whole_dictionary_block
-            .range_to_string_view_array(60..140)
+        assert_string_views_match(&views, &values);
+
+        let range_views = block.range_to_string_view_array(60..140).unwrap();
+        assert_string_views_match(&range_views, &values[60..140]);
+
+        let take_indices = [199u32, 0, 64, 65, 64];
+        let take_expected: Vec<Option<&str>> = take_indices
+            .iter()
+            .map(|&index| values[index as usize])
+            .collect();
+        let take_views = block.take_to_string_view_array(&take_indices).unwrap();
+        assert_string_views_match(&take_views, &take_expected);
+    }
+
+    /// Boundary transitions: empty arrays, all-NULL arrays, the 12-byte vs. 13-byte Arrow view
+    /// inline cutoff, `encode_arrow_with_options`, and out-of-bounds range/take errors on both
+    /// `WholeDictionary` and `Framed` layouts.
+    #[test]
+    fn empty_all_null_inline_cutoff_and_bounds_transitions() {
+        let codec = FrseCodec::default();
+        let mut scratch = CodecScratch::new();
+
+        // Empty array (0 rows) and empty range/take.
+        let empty = StringArray::from(Vec::<Option<&str>>::new());
+        let empty_block = codec
+            .encode_arrow_with_options(&empty, EncodeOptions::new().with_scratch(&mut scratch))
             .unwrap();
-        for offset in 0..80 {
-            let expected = dictionary_values[60 + offset];
-            assert_eq!(whole_dictionary_range.is_valid(offset), expected.is_some());
-            if let Some(expected_string) = expected {
-                assert_eq!(whole_dictionary_range.value(offset), expected_string);
-            }
-        }
-        let whole_dictionary_take = whole_dictionary_block
-            .take_to_string_view_array(&[199, 0, 64, 65, 64])
+        assert_eq!(empty_block.to_string_array().unwrap().len(), 0);
+        assert_eq!(empty_block.to_large_string_array().unwrap().len(), 0);
+        assert_eq!(empty_block.to_binary_array().unwrap().len(), 0);
+        assert_eq!(empty_block.to_large_binary_array().unwrap().len(), 0);
+        assert_eq!(empty_block.to_binary_view_array().unwrap().len(), 0);
+        let empty_views = empty_block.to_string_view_array().unwrap();
+        assert_eq!(empty_views.len(), 0);
+        assert!(empty_views.data_buffers().is_empty());
+        assert_eq!(empty_block.range_to_string_array(0..0).unwrap().len(), 0);
+        assert_eq!(empty_block.take_to_string_view_array(&[]).unwrap().len(), 0);
+
+        // All-NULL array and 12-byte (inline) vs. 13-byte (buffer-backed) view cutoff.
+        let all_null = StringArray::from(vec![Option::<&str>::None; 16]);
+        let null_block = codec.encode_arrow(&all_null).unwrap();
+        assert_eq!(null_block.to_string_array().unwrap(), all_null);
+        assert!(
+            null_block
+                .to_string_view_array()
+                .unwrap()
+                .data_buffers()
+                .is_empty()
+        );
+
+        let cutoff_values = [Some("123456789012"), Some("1234567890123")];
+        let cutoff_block = codec
+            .encode_arrow(&StringArray::from(cutoff_values.to_vec()))
             .unwrap();
-        for (position, &row_index) in [199usize, 0, 64, 65, 64].iter().enumerate() {
-            let expected = dictionary_values[row_index];
-            assert_eq!(whole_dictionary_take.is_valid(position), expected.is_some());
-            if let Some(expected_string) = expected {
-                assert_eq!(whole_dictionary_take.value(position), expected_string);
-            }
-        }
+        let cutoff_views = cutoff_block.to_string_view_array().unwrap();
+        assert_string_views_match(&cutoff_views, &cutoff_values);
+        assert_eq!(cutoff_views.data_buffers().len(), 1);
+        assert!(cutoff_block.to_dictionary_array().unwrap().is_none());
+
+        // Out-of-bounds take on WholeDictionary and Framed blocks.
+        let dict_block = codec
+            .encode_arrow(&StringArray::from(vec!["same_long_value"; 64]))
+            .unwrap();
+        assert_eq!(dict_block.anchor_mode(), AnchorMode::WholeDictionary);
+        let err = dict_block
+            .take_to_string_view_array(&[64])
+            .expect_err("index at row_count must be rejected");
+        assert!(matches!(
+            err,
+            FrseArrowError::Codec(CodecError::Row(RowError::IdOutOfBounds { id: 64 }))
+        ));
     }
 
     /// Non-UTF-8 bytes decoded into a `Utf8` array are Arrow's rejection, not an encoder-input

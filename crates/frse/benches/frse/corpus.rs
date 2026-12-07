@@ -320,7 +320,10 @@ fn gen_json_logs(target_bytes: usize, data: &mut Vec<u8>, offsets: &mut Vec<usiz
         let minute = (seq / 60) % 60;
         let hour = (seq / 3600) % 24;
         let line = format!(
-            "{{\"ts\":\"2026-04-12T{hour:02}:{minute:02}:{second:02}.{:03}Z\",\"lvl\":\"{level}\",\"svc\":\"{service}\",\"path\":\"{path}\",\"status\":{status},\"ms\":{latency_ms},\"req\":\"{req_id:016x}\",\"msg\":\"{message}\"}}",
+            "{{\"ts\":\"2026-04-12T{hour:02}:{minute:02}:{second:02}.{:03}Z\",\
+             \"lvl\":\"{level}\",\"svc\":\"{service}\",\"path\":\"{path}\",\
+             \"status\":{status},\"ms\":{latency_ms},\"req\":\"{req_id:016x}\",\
+             \"msg\":\"{message}\"}}",
             seq % 1000
         );
         push_row(line.as_bytes(), data, offsets);

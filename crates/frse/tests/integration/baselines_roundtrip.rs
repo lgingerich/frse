@@ -1,6 +1,8 @@
 use crate::baselines::{BaselineBlock, BaselineKind};
 use crate::corpus::{Regime, generate_column};
 
+/// Every Parquet baseline codec roundtrips all 8 synthetic regimes across bulk decode and random
+/// access, ensuring benchmark comparisons validate byte-exact baselines.
 #[test]
 fn all_parquet_baselines_roundtrip_all_8_regimes() {
     let mut decoded_data = Vec::new();

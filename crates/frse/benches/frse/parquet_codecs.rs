@@ -58,10 +58,10 @@ pub struct RleDictBlock {
     pub num_rows: usize,
     /// Parquet-style RLE/bit-packed hybrid stream of dictionary IDs.
     pub rle_stream: Vec<u8>,
-    /// Unpacked IDs are NOT stored on disk; we decode `rle_stream` faithfully on decode/random access
-    /// (Wait: Parquet RLE_DICTIONARY requires scanning RLE runs to locate row `row_id`, or keeping a
-    /// decoded index in memory. We faithfully decode RLE runs on `decode_all` and support O(1) lookup
-    /// when unpacked or fast RLE skip!).
+    /// Unpacked IDs are NOT stored on disk; we decode `rle_stream` faithfully on decode/random
+    /// access (Parquet `RLE_DICTIONARY` requires scanning RLE runs to locate row `row_id`, or
+    /// keeping a decoded index in memory; we decode RLE runs on `decode_all` and skip RLE runs on
+    /// single-row lookup).
     pub serialized_bytes: usize,
 }
 
@@ -96,7 +96,8 @@ impl RleDictBlock {
         };
 
         let rle_stream = encode_rle_bitpacked(&ids, bit_width);
-        // Honest byte accounting: header(8) + dictionary_offsets(4*distinct) + dictionary_data + rle_stream
+        // Honest byte accounting: header(8) + dictionary_offsets(4*distinct) + dictionary_data
+        // + rle_stream.
         let serialized_bytes = 8 + distinct * 4 + dictionary_data.len() + rle_stream.len();
         Self {
             dictionary_data,
@@ -177,7 +178,8 @@ impl RleDictBlock {
         }
     }
 
-    /// Decode a single row (must skip RLE runs up to `row_id` as in standard Parquet RLE_DICTIONARY).
+    /// Decode a single row (skips RLE runs up to `row_id` as in standard Parquet
+    /// `RLE_DICTIONARY`).
     pub fn decode_row(&self, row_id: usize, out: &mut Vec<u8>) {
         out.clear();
         let dict_idx = lookup_rle_bitpacked(&self.rle_stream, self.bit_width, row_id) as usize;

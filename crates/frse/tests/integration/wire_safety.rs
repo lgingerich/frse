@@ -251,6 +251,8 @@ fn exercise_block_panic_free(block: &FrseBlock) {
     }
 }
 
+/// Truncated headers, bad magic/version, reserved flag bits, and trailing wire bytes are rejected
+/// with typed `CodecError`s.
 #[test]
 fn rejects_bad_headers_reserved_flags_and_trailing_bytes() {
     assert_eq!(
@@ -326,6 +328,8 @@ fn rejects_bad_headers_reserved_flags_and_trailing_bytes() {
     );
 }
 
+/// Blocks referencing an external `SeedDictionary` fail with typed errors when the seed is
+/// missing or its 128-bit fingerprint mismatches.
 #[test]
 fn rejects_missing_and_mismatched_external_seed() {
     let column = generate_column(Regime::JsonLogs, 128 * 1024);
@@ -374,6 +378,8 @@ fn rejects_missing_and_mismatched_external_seed() {
     assert!(FrseBlock::from_bytes(&wire, &ReadOptions::new().with_seed(&seed)).is_ok());
 }
 
+/// Forged wire blocks claiming huge row counts, lengths, or offsets are rejected without
+/// panicking or allocating unbounded memory.
 #[test]
 fn rejects_oom_and_overflow_bombs() {
     // 1. Direct Raw block claiming 2 billion rows in tiny buffers -> must reject without OOM.
@@ -778,6 +784,8 @@ fn rejects_non_canonical_encodings() {
     );
 }
 
+/// Truncating valid wire blocks of every layout at every byte offset returns an error and never
+/// panics.
 #[test]
 fn truncation_at_every_offset_never_panics() {
     let wires = sample_wires(128);
@@ -801,6 +809,8 @@ fn truncation_at_every_offset_never_panics() {
     }
 }
 
+/// Single-byte and random mutations across valid wire blocks never panic during parse, decode, or
+/// query evaluation.
 #[test]
 fn mutated_wire_bytes_never_panic_on_decode_or_query() {
     let mut rng_state = 0x1234_5678_9ABC_DEF0u64;
@@ -834,6 +844,8 @@ fn mutated_wire_bytes_never_panic_on_decode_or_query() {
     }
 }
 
+/// Non-canonical continuous `U12` token streams (trailing nonzero padding nibble, short/long
+/// payload, or mismatched decoded length) are rejected on parse.
 #[test]
 fn rejects_non_canonical_continuous_u12_stream() {
     // Build a minimal canonical Direct/Sym/U12 block with 2 symbols ("ab", "cd"), 2 rows:
