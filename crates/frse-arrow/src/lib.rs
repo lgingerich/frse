@@ -150,8 +150,9 @@ pub trait FrseCodecArrowExt: sealed::Sealed {
         self.encode_arrow_with_options(array, EncodeOptions::new())
     }
 
-    /// [`Self::encode_arrow`] with an optional external [`SeedDictionary`](frse::SeedDictionary) and
-    /// [`CodecScratch`](frse::CodecScratch) ([`EncodeOptions`]).
+    /// [`Self::encode_arrow`] with an optional external
+    /// [`SeedDictionary`](frse::SeedDictionary) and [`CodecScratch`](frse::CodecScratch)
+    /// ([`EncodeOptions`]).
     ///
     /// # Errors
     /// Returns [`CodecError`] if the array exceeds block limits (`> 4 GiB`) or has invalid

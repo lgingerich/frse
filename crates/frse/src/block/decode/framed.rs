@@ -690,7 +690,8 @@ fn decode_framed_direct(
                     } else if skeleton_packed_len == 0
                         && row_len(row_out_offsets, row_index) == total_len
                     {
-                        target[..total_len].copy_from_slice(&skeleton.template_bytes()[..total_len]);
+                        let template = &skeleton.template_bytes()[..total_len];
+                        target[..total_len].copy_from_slice(template);
                     }
                 });
             });

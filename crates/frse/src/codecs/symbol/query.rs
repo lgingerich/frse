@@ -196,7 +196,10 @@ impl NfaFilter {
             return self.pattern_len == 0;
         }
         // One NFA entry per table slot, so the length is the symbol table's capacity tier.
-        dispatch_u12_tier!(self.nfa_masks.len(), N => self.scan_u12_tier::<N>(payload, tokens, state))
+        dispatch_u12_tier!(
+            self.nfa_masks.len(),
+            N => self.scan_u12_tier::<N>(payload, tokens, state)
+        )
     }
 
     #[inline(always)]
