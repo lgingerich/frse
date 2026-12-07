@@ -74,28 +74,32 @@ matches qualifier-last names with a suffix, so its 16 hits are all `SYMBOLS_MAX_
 "After P6" is `main` after the Phase 6 commits (through the tracker commit), measured the same
 way. The two `usize`-field structs are new findings (P4.10) that P4.01 missed, not regressions;
 the `#[allow]` count is unchanged.
+"After P7" is `main` after the Phase 7 commits, the deferred P2.09 `codecs`/`block` passes, and
+P4.10/P6.12/P6.13 (through the tracker commit), measured the same way. The assert script (test
+modules cut at `#[cfg(test)]\nmod`) counts 259 (4 debug-only) + 33 `.expect` at the pre-P7 commit
+`56c6568`. The two remaining `#[allow]`s are `f64_to_usize`'s cast and the frse-arrow one.
 
-| Metric | Baseline | After P1 | After P2 | After P3 | After P4 | After P5 | After P6 | Target | How to measure |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
-| Runtime asserts in library code | 6 (5 debug-only) | 22 (6 debug-only) + 11 `.expect` | 136 (4 debug-only) + 19 `.expect` | 149 (4 debug-only) + 30 `.expect` | — | — | — | ≥ 2 × non-trivial fn count, on average | `grep -rcE '\b(debug_)?assert(_eq\|_ne)?!'`, excluding test modules |
-| Library functions | 758 | — | — | — | — | — | — | — | |
-| Functions over 70 lines | 68 | 57 | 61 | 61 | — | — | 56 | 0 | `CLIPPY_CONF_DIR=.clippy-strict cargo clippy -p frse -p frse-arrow --lib -- -W clippy::too_many_lines` |
-| Functions with ≥ 7 parameters | 26 | 43 | 43 | 43 | — | — | 0 | 0 | `CLIPPY_CONF_DIR=.clippy-strict cargo clippy -p frse -p frse-arrow --lib -- -W clippy::too_many_arguments` |
-| Structs with `usize` fields | 25 | — (P4.01) | — | — | 0 | — | 2 (P4.10) | 0 | P4.01 list |
-| Possibly truncating, wrapping, or sign-losing casts | 269 | 266 | 261 | 260 | 0 | — | 0 | 0 | `cargo clippy -p frse -p frse-arrow --lib -- -W clippy::cast_possible_truncation -W clippy::cast_possible_wrap -W clippy::cast_sign_loss` |
-| Integer divisions without stated intent | 57 | 57 | — | — | 62 (audited) | — | — | 0 (audited in P4.03) | `-W clippy::integer_division` |
-| Shadowed bindings (`unrelated` / `reuse`) | 6 / 44 | 6 / 47 | — | — | — | — | — | 0 / confusing sites cleaned | `-W clippy::shadow_unrelated` (`-W clippy::shadow_reuse` for audit only) |
-| `if` lines with `&&` or `\|\|` | 185 | 186 | — | — | — | — | — | Only commented short-circuit bounds checks or simple 2-term guards | P8 table |
-| `else if` | 75 | 75 | 76 | 76 | — | — | — | Every chain ends in a considered `else` (or `match`) | P8 table |
-| `if !` | 105 | 105 | — | — | — | — | — | Early-return guards and justified checks only | P8 table |
-| `saturating_*` calls | 37 | 37 | 36 | 11 (all commented) | — | — | — | Each one commented, or 0 | P3 list |
-| `unwrap_or*` / `.ok()` / `let _ =` | 40 | 33 | 32 | 23 (all commented or `?`) | — | — | — | Each one commented, or 0 | P3 list |
-| Bare `unreachable!()` (no message) | 22 | 22 | 0 | 0 | — | — | 0 | 0 | `grep -rn 'unreachable!()'` |
-| Lines over 100 columns (library) | 112 (99 comments, 13 code) | 107 | 108 | 106 | — | 84 | 82 | 0 | `awk 'length > 100'` |
-| Lines over 100 columns (tests) | 71 | 71 | 71 | 71 | — | 70 | 70 | 0 | Same |
-| Qualifier-first `max_*`/`min_*` identifiers | 50 | 48 | — | — | — | 4 (all wire-spec `max_len` in `detail:` strings) | — | 0 | `grep -oE '\b(max\|min)_[a-z0-9_]+'` |
-| Qualifier-first `MAX_*`/`MIN_*` constants | 15 | 15 | 16 | 16 | — | 0 (the regex reports 16, all `SYMBOLS_MAX_RANGE` / `SYMBOLS_MAX_DEFAULT`) | — | 0 | `grep -oE '\b[A-Z0-9_]*(MAX\|MIN)_[A-Z0-9_]+'` |
-| `#[allow(..)]` in library code | 3 | 3 | 3 | 3 | 4 | 5 (unchanged; the command counts 5 at `0e97642`) | 5 | 0 | `grep -rn '#\[allow'` |
+| Metric | Baseline | After P1 | After P2 | After P3 | After P4 | After P5 | After P6 | After P7 | Target | How to measure |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| Runtime asserts in library code | 6 (5 debug-only) | 22 (6 debug-only) + 11 `.expect` | 136 (4 debug-only) + 19 `.expect` | 149 (4 debug-only) + 30 `.expect` | — | — | — | 463 (3 debug-only) + 35 `.expect` | ≥ 2 × non-trivial fn count, on average | `grep -rcE '\b(debug_)?assert(_eq\|_ne)?!'`, excluding test modules |
+| Library functions | 758 | — | — | — | — | — | — | — | — | |
+| Functions over 70 lines | 68 | 57 | 61 | 61 | — | — | 56 | 0 | 0 | `CLIPPY_CONF_DIR=.clippy-strict cargo clippy -p frse -p frse-arrow --lib -- -W clippy::too_many_lines` |
+| Functions with ≥ 7 parameters | 26 | 43 | 43 | 43 | — | — | 0 | 0 | 0 | `CLIPPY_CONF_DIR=.clippy-strict cargo clippy -p frse -p frse-arrow --lib -- -W clippy::too_many_arguments` |
+| Structs with `usize` fields | 25 | — (P4.01) | — | — | 0 | — | 2 (P4.10) | 0 | 0 | P4.01 list |
+| Possibly truncating, wrapping, or sign-losing casts | 269 | 266 | 261 | 260 | 0 | — | 0 | — | 0 | `cargo clippy -p frse -p frse-arrow --lib -- -W clippy::cast_possible_truncation -W clippy::cast_possible_wrap -W clippy::cast_sign_loss` |
+| Integer divisions without stated intent | 57 | 57 | — | — | 62 (audited) | — | — | — | 0 (audited in P4.03) | `-W clippy::integer_division` |
+| Shadowed bindings (`unrelated` / `reuse`) | 6 / 44 | 6 / 47 | — | — | — | — | — | — | 0 / confusing sites cleaned | `-W clippy::shadow_unrelated` (`-W clippy::shadow_reuse` for audit only) |
+| `if` lines with `&&` or `\|\|` | 185 | 186 | — | — | — | — | — | — | Only commented short-circuit bounds checks or simple 2-term guards | P8 table |
+| `else if` | 75 | 75 | 76 | 76 | — | — | — | — | Every chain ends in a considered `else` (or `match`) | P8 table |
+| `if !` | 105 | 105 | — | — | — | — | — | — | Early-return guards and justified checks only | P8 table |
+| `saturating_*` calls | 37 | 37 | 36 | 11 (all commented) | — | — | — | — | Each one commented, or 0 | P3 list |
+| `unwrap_or*` / `.ok()` / `let _ =` | 40 | 33 | 32 | 23 (all commented or `?`) | — | — | — | — | Each one commented, or 0 | P3 list |
+| Bare `unreachable!()` (no message) | 22 | 22 | 0 | 0 | — | — | 0 | — | 0 | `grep -rn 'unreachable!()'` |
+| Lines over 100 columns (library) | 112 (99 comments, 13 code) | 107 | 108 | 106 | — | 84 | 82 | — | 0 | `awk 'length > 100'` |
+| Lines over 100 columns (tests) | 71 | 71 | 71 | 71 | — | 70 | 70 | — | 0 | Same |
+| Qualifier-first `max_*`/`min_*` identifiers | 50 | 48 | — | — | — | 4 (all wire-spec `max_len` in `detail:` strings) | — | — | 0 | `grep -oE '\b(max\|min)_[a-z0-9_]+'` |
+| Qualifier-first `MAX_*`/`MIN_*` constants | 15 | 15 | 16 | 16 | — | 0 (the regex reports 16, all `SYMBOLS_MAX_RANGE` / `SYMBOLS_MAX_DEFAULT`) | — | — | 0 | `grep -oE '\b[A-Z0-9_]*(MAX\|MIN)_[A-Z0-9_]+'` |
+| `#[allow(..)]` in library code | 3 | 3 | 3 | 3 | 4 | 5 (unchanged; the command counts 5 at `0e97642`) | 5 | 2 | 0 | `grep -rn '#\[allow'` |
 
 ---
 
@@ -443,8 +447,13 @@ getters). Do the specific items first, then the per-file density pass (P2.09).
   message saying why the range is in bounds. No public function panics on caller input (row ids,
   ranges, selection masks and output buffers all return `RowError`), so there are no `# Panics`
   sections. The remaining panics are internal invariants with messages.
-- [ ] **P2.09** Per-file assertion density pass (batch by subsystem: `util`, `codecs`, `block`,
-  `frse-arrow`). `util` (196e80f) and `frse-arrow` (82baf60) are done. **Deferred (user
+- [x] **P2.09** Per-file assertion density pass (batch by subsystem: `util`, `codecs`, `block`,
+  `frse-arrow`). `util` (196e80f) and `frse-arrow` (82baf60) are done. `codecs` (5357006, 61 → 152
+  asserts) and `block` (9b63649, 77 → 178) are done after Phase 7. WONTFIX rows: asserts in
+  `codecs/symbol/query.rs` (even once-per-query NFA setup asserts cost 10-19% on `ct`) and in
+  `block/query/filter/{compare,prefix_suffix,whole_dictionary}.rs` (entry asserts cost 9-14% on
+  6_UuidsHashes `lt`) were measured as code-layout regressions and dropped; `ascii_ci.rs` is thin
+  dispatch. `config.rs` (1.5 asserts per function) and `errors.rs` sit outside the four subsystems. **Deferred (user
   decision): the `codecs` and `block` rows wait until Phase 7 is finished**, because P6/P7 split or
   reshape most functions in both subsystems (`block/wire.rs`, `block/decode/framed.rs`,
   `codecs/mini_block.rs`, `codecs/symbol/train.rs`, ...). P2.09 stays unticked until those rows
@@ -459,48 +468,48 @@ getters). Do the specific items first, then the per-file density pass (P2.09).
 
   | Done | File | Functions | Asserts at baseline |
   |---|---|---:|---:|
-  | [ ] | `block/mod.rs` | 76 | 0 |
+  | [x] | `block/mod.rs` | 76 | 0 |
   | [x] | `util/wire.rs` | 57 | 1 |
-  | [ ] | `codecs/symbol/query.rs` | 43 | 0 |
-  | [ ] | `block/wire.rs` | 37 | 2 |
-  | [ ] | `block/block_ref.rs` | 35 | 0 |
-  | [ ] | `codecs/symbol/train.rs` | 29 | 0 |
-  | [ ] | `block/decode/framed.rs` | 28 | 0 |
-  | [ ] | `block/query/scalar.rs` | 28 | 0 |
-  | [ ] | `codecs/radix/mod.rs` | 28 | 0 |
-  | [ ] | `codecs/mini_block.rs` | 26 | 1 |
+  | WONTFIX | `codecs/symbol/query.rs` | 43 | 0 |
+  | [x] | `block/wire.rs` | 37 | 2 |
+  | [x] | `block/block_ref.rs` | 35 | 0 |
+  | [x] | `codecs/symbol/train.rs` | 29 | 0 |
+  | [x] | `block/decode/framed.rs` | 28 | 0 |
+  | [x] | `block/query/scalar.rs` | 28 | 0 |
+  | [x] | `codecs/radix/mod.rs` | 28 | 0 |
+  | [x] | `codecs/mini_block.rs` | 26 | 1 |
   | [x] | `frse-arrow/lib.rs` | 25 | 0 |
   | [x] | `util/input.rs` | 22 | 0 |
-  | [ ] | `block/encode/anchor.rs` | 19 | 0 |
-  | [ ] | `codecs/symbol/index.rs` | 19 | 1 |
+  | [x] | `block/encode/anchor.rs` | 19 | 0 |
+  | [x] | `codecs/symbol/index.rs` | 19 | 1 |
   | [x] | `util/bytes.rs` | 19 | 0 |
-  | [ ] | `block/decode/mod.rs` | 17 | 1 |
-  | [ ] | `block/radix_residual.rs` | 17 | 0 |
+  | [x] | `block/decode/mod.rs` | 17 | 1 |
+  | [x] | `block/radix_residual.rs` | 17 | 0 |
   | [x] | `util/bitmap.rs` | 17 | 0 |
-  | [ ] | `codecs/symbol/decode.rs` | 16 | 0 |
-  | [ ] | `codecs/symbol/encode.rs` | 16 | 0 |
-  | [ ] | `block/encode/residual.rs` | 14 | 0 |
-  | [ ] | `codecs/symbol/mod.rs` | 14 | 0 |
-  | [ ] | `block/encode/select.rs` | 13 | 0 |
-  | [ ] | `block/query/prune.rs` | 13 | 0 |
-  | [ ] | `codecs/radix/encode.rs` | 13 | 0 |
+  | [x] | `codecs/symbol/decode.rs` | 16 | 0 |
+  | [x] | `codecs/symbol/encode.rs` | 16 | 0 |
+  | [x] | `block/encode/residual.rs` | 14 | 0 |
+  | [x] | `codecs/symbol/mod.rs` | 14 | 0 |
+  | [x] | `block/encode/select.rs` | 13 | 0 |
+  | [x] | `block/query/prune.rs` | 13 | 0 |
+  | [x] | `codecs/radix/encode.rs` | 13 | 0 |
   | [ ] | `config.rs` | 13 | 0 |
-  | [ ] | `codecs/symbol/wire.rs` | 12 | 0 |
-  | [ ] | `block/query/filter/compare.rs` | 11 | 0 |
-  | [ ] | `block/query/filter/eq.rs` | 10 | 0 |
-  | [ ] | `block/query/filter/prefix_suffix.rs` | 10 | 0 |
-  | [ ] | `block/decode/columnar.rs` | 9 | 0 |
-  | [ ] | `codecs/radix/decode.rs` | 9 | 0 |
-  | [ ] | `block/decode/whole_dictionary.rs` | 5 | 0 |
-  | [ ] | `block/encode/mod.rs` | 5 | 0 |
-  | [ ] | `block/query/filter/contains.rs` | 5 | 0 |
-  | [ ] | `block/query/filter/mod.rs` | 5 | 0 |
-  | [ ] | `block/query/filter/whole_dictionary.rs` | 5 | 0 |
+  | [x] | `codecs/symbol/wire.rs` | 12 | 0 |
+  | WONTFIX | `block/query/filter/compare.rs` | 11 | 0 |
+  | [x] | `block/query/filter/eq.rs` | 10 | 0 |
+  | WONTFIX | `block/query/filter/prefix_suffix.rs` | 10 | 0 |
+  | [x] | `block/decode/columnar.rs` | 9 | 0 |
+  | [x] | `codecs/radix/decode.rs` | 9 | 0 |
+  | [x] | `block/decode/whole_dictionary.rs` | 5 | 0 |
+  | [x] | `block/encode/mod.rs` | 5 | 0 |
+  | [x] | `block/query/filter/contains.rs` | 5 | 0 |
+  | [x] | `block/query/filter/mod.rs` | 5 | 0 |
+  | WONTFIX | `block/query/filter/whole_dictionary.rs` | 5 | 0 |
   | [ ] | `errors.rs` | 5 | 0 |
-  | [ ] | `block/query/filter/ascii_ci.rs` | 4 | 0 |
-  | [ ] | `codecs/radix/query.rs` | 3 | 0 |
+  | WONTFIX | `block/query/filter/ascii_ci.rs` | 4 | 0 |
+  | [x] | `codecs/radix/query.rs` | 3 | 0 |
   | [x] | `util/crc32c.rs` | 3 | 0 |
-  | [ ] | `block/query/mod.rs` | 2 | 0 |
+  | [x] | `block/query/mod.rs` | 2 | 0 |
   | [x] | `util/mod.rs` | 1 | 0 |
 
 ## Phase 3: Silent fallbacks
@@ -763,8 +772,10 @@ Tick each file when every site in it is resolved.
   GB/s with unrelated edits all through Phase 6 (`#[inline(never)]` did not pin it).
 - [x] **P4.09** (Finding, API) `ArrowByteArray::null_buffer` duplicates `Array::nulls` now that
   `Array` is a supertrait (P4.01). Drop it from the sealed trait and call `Array::nulls`. (9b88787)
-- [ ] **P4.10** (Finding) Structs with `usize` fields that P4.01 missed: `WholeDictionaryPrefilter`
+- [x] **P4.10** (Finding) Structs with `usize` fields that P4.01 missed: `WholeDictionaryPrefilter`
   (`block/encode/select.rs`, four fields) and `NeedleLenBounds` (`block/query/filter/eq.rs`).
+  (58bbe1f) Both are `u64`; consumers widen once (`NeedleLenBounds::len_range`). A per-row `u64`
+  compare in the `IN` filters cost Symbol `eq` 5-17% through code layout, so the loops keep `usize`.
 
 ## Phase 5: Naming
 
@@ -889,9 +900,12 @@ Every later phase uses the new names; IDs above keep the old names, so look them
     (`"Direct/Sym"`, ...) still say `Sym`.
   - [x] `start_a`/`end_a`/`start_b`/`end_b` and `len_a`/`row_a` against parameters
     `left_row_id`/`right_row_id` (`block/query/scalar.rs:174, 223`): use `left_*`/`right_*` throughout.
-- [ ] **P5.05** Helper naming: prefix private single-caller helpers with the calling function's
+- [x] **P5.05** Helper naming: prefix private single-caller helpers with the calling function's
   name (`read_sector` → `read_sector_callback`), leaving shared utilities unprefixed. Apply while
   splitting functions in P7. Deferred to P7: the helpers this targets are created by the P7 splits.
+  (0a8350c, cb42c4f, 90cf375, 0d82b8f) Every P7 helper with one caller carries its caller's name
+  (`decode_row_simd_unpacked`, `run_generation_round_keep_pair`, ...); helpers shared by two
+  callers (`four_quarter_chunks`, `read_constant_id`, `GroupTablesBuilder`) are unprefixed.
 - [ ] **P5.06** (Finding, from P5.04) Generic `offsets` parameters and locals (453 word hits in
   library code) are still unprefixed. Bare `offsets` now means byte offsets by convention; prefix
   the rest by what they index (`byte_offsets`, `bit_offset`) when touching those functions.
@@ -1093,11 +1107,17 @@ order, explicit options); (2) P6.06–P6.07 (control flow hoisting & deduplicati
 - [x] **P6.11** Items defined inside function bodies move to module level:
   `codecs/symbol/train.rs:347` `TrainShort2Guard`, `codecs/symbol/encode.rs:160` `Short2Guard`,
   `codecs/radix/encode.rs:238` `push_sample`. (db253e3)
-- [ ] **P6.12** (Finding) `radix64_beats_ceiling(rows, total_raw_bytes, ceiling_bytes, alphabet)`
+- [x] **P6.12** (Finding) `radix64_beats_ceiling(rows, total_raw_bytes, ceiling_bytes, alphabet)`
   (`codecs/radix/encode.rs`) keeps an adjacent same-typed `usize` pair; take the `&PforSizes` the
-  encoder already uses.
-- [ ] **P6.13** (Finding) frse-arrow `range_to_*` / `take_to_*` repeat the validity block four times
-  (copy the validity range, check `has_nulls`, call `build_arrow_nulls`). One helper.
+  encoder already uses. (58bbe1f) `encode_radix64_with_alphabet` takes the same `&PforSizes`.
+- [x] **P6.13** (Finding) frse-arrow `range_to_*` / `take_to_*` repeat the validity block four times
+  (copy the validity range, check `has_nulls`, call `build_arrow_nulls`). One helper. (58bbe1f)
+  `exported_nulls`.
+- [ ] **P6.14** (Finding, from P2.09) `SkeletonTemplate::from_parts` requires at least one variable
+  position, so three zero checks are always false: `skeleton_packed_len == 0` in
+  `block_ref::decode_row_exact`, `variable_len() == 0` in
+  `wire::read_residual_offsets_and_len_skeleton`, and `packed_len == 0` in
+  `radix_residual::decode_row_simd`. Delete them (or assert), benching the decode paths.
 
 ## Phase 7: Functions at most 70 lines
 
@@ -1112,86 +1132,89 @@ P9 scope issues, and P5 names. Tick it when it is ≤ 70 lines.
 **Reminder:** once P7.01–P7.04 are done, run the deferred P2.09 assertion density pass on the
 `codecs` and `block` rows (one commit per subsystem), then tick P2.09.
 
-- [ ] **P7.01** Split functions over 70 lines in `block/encode/*` and `block/wire.rs`.
-- [ ] **P7.02** Split functions over 70 lines in `block/decode/*` (also remove `#[allow(clippy::too_many_lines)]`
+- [x] **P7.01** Split functions over 70 lines in `block/encode/*` and `block/wire.rs`. (0a8350c)
+- [x] **P7.02** (cb42c4f) Split functions over 70 lines in `block/decode/*` (also remove `#[allow(clippy::too_many_lines)]`
   at `block/decode/whole_dictionary.rs:90` and `block/decode/framed.rs:1255`).
-- [ ] **P7.03** Split functions over 70 lines in `block/query/*`, `block/radix_residual.rs`, and
-  `block/block_ref.rs`.
-- [ ] **P7.04** Split functions over 70 lines in `codecs/*` and `util/*` (also remove
-  `#[allow(clippy::type_complexity)]` at `codecs/symbol/wire.rs:123` by naming the type).
+- [x] **P7.03** Split functions over 70 lines in `block/query/*`, `block/radix_residual.rs`, and
+  `block/block_ref.rs`; also `block/mod.rs` `unpack_ids_range`. (90cf375) The Stride8 loops stay
+  inline in `filter_{starts_with,compare}_prefix`: moving them into a method cost 2_SortedUrls
+  `lt`/`sw` ~4% even with `#[inline(always)]`.
+- [x] **P7.04** Split functions over 70 lines in `codecs/*` and `util/*` (also remove
+  `#[allow(clippy::type_complexity)]` at `codecs/symbol/wire.rs:123` by naming the type). (0d82b8f)
+  `WireSlices` names the type. No function in frse or frse-arrow is over 70 lines.
 
 Full baseline checklist (68 functions):
 
 | Done | Lines | Function | Location |
 |---|---:|---|---|
-| [ ] | 309 | `decode_whole_dictionary_simd` | `block/decode/whole_dictionary.rs:92` |
-| [ ] | 144 | `select_anchor_mode` | `block/encode/select.rs:804` |
-| [ ] | 132 | `estimate_framed_residuals_wire` | `block/encode/select.rs:341` |
-| [ ] | 127 | `collect_anchor_sample` | `block/encode/select.rs:152` |
-| [ ] | 125 | `MiniBlockIds::read_wire` | `codecs/mini_block.rs:890` |
-| [ ] | 123 | `encode_prefix_dictionary` | `block/encode/anchor.rs:452` |
-| [ ] | 122 | `read_anchor_table` | `block/wire.rs:1123` |
-| [ ] | 122 | `filter_id_eq_whole_dictionary` | `block/query/filter/whole_dictionary.rs:25` |
-| [ ] | 121 | `read_whole_dictionary_body` | `block/wire.rs:742` |
-| [ ] | 118 | `read_front_coded_anchor_table` | `block/wire.rs:1004` |
-| [ ] | 118 | `train_impl` | `codecs/symbol/train.rs:299` |
-| [ ] | 116 | `build_validated_residuals` | `block/wire.rs:1521` |
-| [ ] | 114 | `decode_whole_dictionary_range` | `block/decode/columnar.rs:26` |
-| [ ] | 111 | `encode_whole_dictionary` | `block/encode/anchor.rs:245` |
-| [ ] | 110 | `validate_rows_stream` | `codecs/symbol/wire.rs:221` |
-| [ ] | 108 | `decode_checked` | `codecs/symbol/decode.rs:135` |
-| [ ] | 107 | `filter_in` | `block/query/filter/eq.rs:272` |
-| [ ] | 106 | `from_bytes` | `block/wire.rs:448` |
-| [ ] | 106 | `read_residual_offsets_and_len` | `block/wire.rs:1354` |
-| [ ] | 106 | `decode_framed_direct` | `block/decode/framed.rs:509` |
-| [ ] | 106 | `decode_framed_prefix` | `block/decode/framed.rs:692` |
-| [ ] | 105 | `filter_id_range_whole_dictionary` | `block/query/filter/whole_dictionary.rs:218` |
-| [ ] | 104 | `write_wire_body` | `block/wire.rs:333` |
-| [ ] | 104 | `encode_source` | `block/encode/mod.rs:59` |
-| [ ] | 104 | `filter_compare_prefix` | `block/query/filter/compare.rs:293` |
-| [ ] | 103 | `build_nfa_filter_inner` | `codecs/symbol/query.rs:554` |
-| [ ] | 102 | `MiniBlockIds::encode` | `codecs/mini_block.rs:530` |
-| [ ] | 102 | `decode_row_simd` | `block/radix_residual.rs:174` |
-| [ ] | 99 | `parse_sparse_wire` | `codecs/mini_block.rs:352` |
-| [ ] | 99 | `sum_wire_lengths` | `codecs/mini_block.rs:1018` |
-| [ ] | 99 | `encode_prefix_frame_payload` | `block/encode/anchor.rs:579` |
-| [ ] | 99 | `filter_eq_ignore_ascii_case` | `block/query/filter/ascii_ci.rs:20` |
-| [ ] | 99 | `filter_starts_with_direct` | `block/query/filter/prefix_suffix.rs:162` |
-| [ ] | 99 | `filter_compare_inner` | `block/query/filter/compare.rs:193` |
-| [ ] | 99 | `filter_contains_prefix` | `block/query/filter/contains.rs:86` |
-| [ ] | 97 | `decode_nibble16_simd` | `codecs/radix/decode.rs:212` |
-| [ ] | 96 | `estimate_whole_dictionary_wire` | `block/encode/select.rs:555` |
-| [ ] | 96 | `hash_all_with` | `block/query/scalar.rs:276` |
-| [ ] | 94 | `parse_borrowed_from_header` | `block/block_ref.rs:159` |
-| [ ] | 94 | `collect_training_and_val_samples` | `codecs/symbol/train.rs:740` |
-| [ ] | 94 | `encode_stride8_prefix` | `block/encode/anchor.rs:357` |
-| [ ] | 94 | `compress_whole_dictionary_anchors` | `block/encode/anchor.rs:689` |
-| [ ] | 93 | `filter_eq_direct` | `block/query/filter/eq.rs:157` |
-| [ ] | 92 | `mine_frequent_prefixes` | `block/encode/select.rs:952` |
-| [ ] | 90 | `filter_compare_direct_skeleton` | `block/query/filter/compare.rs:540` |
-| [ ] | 88 | `parse_classic_wire` | `codecs/mini_block.rs:263` |
-| [ ] | 88 | `filter_compare_direct` | `block/query/filter/compare.rs:398` |
-| [ ] | 88 | `filter_contains_direct` | `block/query/filter/contains.rs:187` |
-| [ ] | 87 | `decode_framed_range_bytes` | `block/decode/columnar.rs:202` |
-| [ ] | 86 | `discover_skeleton` | `codecs/radix/encode.rs:571` |
-| [ ] | 85 | `encode_symbol_or_radix64_or_raw` | `block/encode/residual.rs:369` |
-| [ ] | 85 | `filter_ends_with_direct` | `block/query/filter/prefix_suffix.rs:539` |
-| [ ] | 84 | `RadixSample::discover` | `codecs/radix/encode.rs:332` |
-| [ ] | 83 | `sum_packed_slice_lengths` | `codecs/mini_block.rs:1163` |
-| [ ] | 82 | `scan_symbol_verdicts` | `codecs/symbol/query.rs:670` |
-| [ ] | 81 | `decode_radix64_simd` | `codecs/radix/decode.rs:312` |
-| [ ] | 81 | `decode_indices` | `block/decode/columnar.rs:463` |
-| [ ] | 79 | `filter_contains_direct_skeleton` | `block/query/filter/contains.rs:276` |
-| [ ] | 78 | `encode_direct` | `block/encode/residual.rs:83` |
-| [ ] | 76 | `deduplicate_whole_dictionary_rows` | `block/encode/anchor.rs:168` |
-| [ ] | 75 | `RadixSample::from_source` | `codecs/radix/encode.rs:222` |
-| [ ] | 74 | `scan_u12_tier` | `codecs/symbol/query.rs:196` |
-| [ ] | 74 | `decode_direct_symbol` | `block/decode/framed.rs:616` |
-| [ ] | 73 | `FlatRows::new` | `util/input.rs:183` |
-| [ ] | 73 | `filter_starts_with_prefix` | `block/query/filter/prefix_suffix.rs:88` |
-| [ ] | 73 | `filter_between` | `block/query/filter/compare.rs:117` |
-| [ ] | 72 | `decode_valid_row_impl` | `block/decode/mod.rs:256` |
-| [ ] | 71 | `precheck_sparse_meta` | `codecs/mini_block.rs:452` |
+| [x] | 309 | `decode_whole_dictionary_simd` | `block/decode/whole_dictionary.rs:92` |
+| [x] | 144 | `select_anchor_mode` | `block/encode/select.rs:804` |
+| [x] | 132 | `estimate_framed_residuals_wire` | `block/encode/select.rs:341` |
+| [x] | 127 | `collect_anchor_sample` | `block/encode/select.rs:152` |
+| [x] | 125 | `MiniBlockIds::read_wire` | `codecs/mini_block.rs:890` |
+| [x] | 123 | `encode_prefix_dictionary` | `block/encode/anchor.rs:452` |
+| [x] | 122 | `read_anchor_table` | `block/wire.rs:1123` |
+| [x] | 122 | `filter_id_eq_whole_dictionary` | `block/query/filter/whole_dictionary.rs:25` |
+| [x] | 121 | `read_whole_dictionary_body` | `block/wire.rs:742` |
+| [x] | 118 | `read_front_coded_anchor_table` | `block/wire.rs:1004` |
+| [x] | 118 | `train_impl` | `codecs/symbol/train.rs:299` |
+| [x] | 116 | `build_validated_residuals` | `block/wire.rs:1521` |
+| [x] | 114 | `decode_whole_dictionary_range` | `block/decode/columnar.rs:26` |
+| [x] | 111 | `encode_whole_dictionary` | `block/encode/anchor.rs:245` |
+| [x] | 110 | `validate_rows_stream` | `codecs/symbol/wire.rs:221` |
+| [x] | 108 | `decode_checked` | `codecs/symbol/decode.rs:135` |
+| [x] | 107 | `filter_in` | `block/query/filter/eq.rs:272` |
+| [x] | 106 | `from_bytes` | `block/wire.rs:448` |
+| [x] | 106 | `read_residual_offsets_and_len` | `block/wire.rs:1354` |
+| [x] | 106 | `decode_framed_direct` | `block/decode/framed.rs:509` |
+| [x] | 106 | `decode_framed_prefix` | `block/decode/framed.rs:692` |
+| [x] | 105 | `filter_id_range_whole_dictionary` | `block/query/filter/whole_dictionary.rs:218` |
+| [x] | 104 | `write_wire_body` | `block/wire.rs:333` |
+| [x] | 104 | `encode_source` | `block/encode/mod.rs:59` |
+| [x] | 104 | `filter_compare_prefix` | `block/query/filter/compare.rs:293` |
+| [x] | 103 | `build_nfa_filter_inner` | `codecs/symbol/query.rs:554` |
+| [x] | 102 | `MiniBlockIds::encode` | `codecs/mini_block.rs:530` |
+| [x] | 102 | `decode_row_simd` | `block/radix_residual.rs:174` |
+| [x] | 99 | `parse_sparse_wire` | `codecs/mini_block.rs:352` |
+| [x] | 99 | `sum_wire_lengths` | `codecs/mini_block.rs:1018` |
+| [x] | 99 | `encode_prefix_frame_payload` | `block/encode/anchor.rs:579` |
+| [x] | 99 | `filter_eq_ignore_ascii_case` | `block/query/filter/ascii_ci.rs:20` |
+| [x] | 99 | `filter_starts_with_direct` | `block/query/filter/prefix_suffix.rs:162` |
+| [x] | 99 | `filter_compare_inner` | `block/query/filter/compare.rs:193` |
+| [x] | 99 | `filter_contains_prefix` | `block/query/filter/contains.rs:86` |
+| [x] | 97 | `decode_nibble16_simd` | `codecs/radix/decode.rs:212` |
+| [x] | 96 | `estimate_whole_dictionary_wire` | `block/encode/select.rs:555` |
+| [x] | 96 | `hash_all_with` | `block/query/scalar.rs:276` |
+| [x] | 94 | `parse_borrowed_from_header` | `block/block_ref.rs:159` |
+| [x] | 94 | `collect_training_and_val_samples` | `codecs/symbol/train.rs:740` |
+| [x] | 94 | `encode_stride8_prefix` | `block/encode/anchor.rs:357` |
+| [x] | 94 | `compress_whole_dictionary_anchors` | `block/encode/anchor.rs:689` |
+| [x] | 93 | `filter_eq_direct` | `block/query/filter/eq.rs:157` |
+| [x] | 92 | `mine_frequent_prefixes` | `block/encode/select.rs:952` |
+| [x] | 90 | `filter_compare_direct_skeleton` | `block/query/filter/compare.rs:540` |
+| [x] | 88 | `parse_classic_wire` | `codecs/mini_block.rs:263` |
+| [x] | 88 | `filter_compare_direct` | `block/query/filter/compare.rs:398` |
+| [x] | 88 | `filter_contains_direct` | `block/query/filter/contains.rs:187` |
+| [x] | 87 | `decode_framed_range_bytes` | `block/decode/columnar.rs:202` |
+| [x] | 86 | `discover_skeleton` | `codecs/radix/encode.rs:571` |
+| [x] | 85 | `encode_symbol_or_radix64_or_raw` | `block/encode/residual.rs:369` |
+| [x] | 85 | `filter_ends_with_direct` | `block/query/filter/prefix_suffix.rs:539` |
+| [x] | 84 | `RadixSample::discover` | `codecs/radix/encode.rs:332` |
+| [x] | 83 | `sum_packed_slice_lengths` | `codecs/mini_block.rs:1163` |
+| [x] | 82 | `scan_symbol_verdicts` | `codecs/symbol/query.rs:670` |
+| [x] | 81 | `decode_radix64_simd` | `codecs/radix/decode.rs:312` |
+| [x] | 81 | `decode_indices` | `block/decode/columnar.rs:463` |
+| [x] | 79 | `filter_contains_direct_skeleton` | `block/query/filter/contains.rs:276` |
+| [x] | 78 | `encode_direct` | `block/encode/residual.rs:83` |
+| [x] | 76 | `deduplicate_whole_dictionary_rows` | `block/encode/anchor.rs:168` |
+| [x] | 75 | `RadixSample::from_source` | `codecs/radix/encode.rs:222` |
+| [x] | 74 | `scan_u12_tier` | `codecs/symbol/query.rs:196` |
+| [x] | 74 | `decode_direct_symbol` | `block/decode/framed.rs:616` |
+| [x] | 73 | `FlatRows::new` | `util/input.rs:183` |
+| [x] | 73 | `filter_starts_with_prefix` | `block/query/filter/prefix_suffix.rs:88` |
+| [x] | 73 | `filter_between` | `block/query/filter/compare.rs:117` |
+| [x] | 72 | `decode_valid_row_impl` | `block/decode/mod.rs:256` |
+| [x] | 71 | `precheck_sparse_meta` | `codecs/mini_block.rs:452` |
 
 Functions with about 20 or more mutable locals in scope (`collect_anchor_sample`,
 `select_anchor_mode`) should come out of the split with that state grouped into structs.
