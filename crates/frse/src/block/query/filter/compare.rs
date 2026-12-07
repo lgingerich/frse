@@ -659,6 +659,10 @@ fn filter_compare_direct_skeleton_scan(
             let (payload_start, payload_end) =
                 skeleton_row_span(offsets, packed_variable_len, row_index);
             if payload_start == payload_end {
+                // `packed_variable_len == 0` is never true (`SkeletonTemplate::from_parts` keeps a
+                // variable position), so this sets no bit: an unpacked row is NULL or an exception
+                // patched afterwards. Deleting the branch, as the other skeleton filters did, cost
+                // `3_UnsortedUrls` `lt` 8-9% through code layout (P6.15), so it stays.
                 if packed_variable_len == 0
                     && row_len(row_out_offsets, row_index) == total_len
                     && exceptions

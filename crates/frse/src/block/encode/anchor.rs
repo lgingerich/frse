@@ -918,9 +918,8 @@ fn compress_whole_dictionary_anchors(
 
     // When LCP removes >3x its own metadata overhead (or when `SymbolTable` won't run on tiny
     // unseeded tables), front-code first and optionally `Symbol`-compress the shorter suffixes.
-    if total_lcp > lcp_wire_bytes * 3
-        || (anchor_data.len() < ANCHOR_TRAINING_BYTES_MIN && settings.seed.is_none())
-    {
+    let anchors_stay_raw = anchor_data.len() < ANCHOR_TRAINING_BYTES_MIN && settings.seed.is_none();
+    if anchors_stay_raw || total_lcp > lcp_wire_bytes * 3 {
         let mut suffix_data = Vec::with_capacity(anchor_data.len() - total_lcp);
         let suffix_slices: Vec<&[u8]> = anchor_slices
             .iter()

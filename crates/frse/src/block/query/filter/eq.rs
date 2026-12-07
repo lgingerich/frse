@@ -264,13 +264,7 @@ impl FrseBlock {
                 true
             }
             ResidualData::Radix(RadixResidual::SkeletonNibble16(residual)) => {
-                filter_eq_direct_skeleton(
-                    residual,
-                    row_out_offsets,
-                    needle,
-                    active_rows,
-                    output_bitmap,
-                );
+                filter_eq_direct_skeleton(residual, needle, active_rows, output_bitmap);
                 true
             }
             ResidualData::Radix(RadixResidual::Nibble16(residual)) => {
@@ -528,6 +522,8 @@ fn filter_eq_direct_packed<A: PackedAlphabet>(
             active_rows.for_each(|row_index| {
                 let (payload_start, payload_end) =
                     (offsets[row_index] as usize, offsets[row_index + 1] as usize);
+                // Deliberate short-circuit: the length rejects most rows, and an empty span (a
+                // NULL or exception row) is skipped before the byte compare.
                 if row_len(row_out_offsets, row_index) == needle_len
                     && payload_start < payload_end
                     && &payload[payload_start..payload_end] == packed_needle
@@ -615,7 +611,6 @@ fn filter_eq_direct_symbol(
 
 fn filter_eq_direct_skeleton(
     residual: &SkeletonResidual,
-    row_out_offsets: &[u32],
     needle: &[u8],
     active_rows: ActiveRows<'_>,
     output_bitmap: &mut [u64],
@@ -634,7 +629,6 @@ fn filter_eq_direct_skeleton(
     let exceptions = exceptions.as_deref();
     if skeleton.matches_row(needle, alphabet) {
         let packed_variable_len = usize::from(skeleton.variable_len()).div_ceil(2);
-        let total_len = usize::from(skeleton.total_len());
         let mut packed = Vec::with_capacity(packed_variable_len);
         skeleton.encode(needle, alphabet, &mut packed);
         assert_eq!(
@@ -645,16 +639,9 @@ fn filter_eq_direct_skeleton(
         active_rows.for_each(|row_index| {
             let (payload_start, payload_end) =
                 skeleton_row_span(offsets, packed_variable_len, row_index);
-            if payload_start < payload_end {
-                if &payload[payload_start..payload_end] == packed.as_slice() {
-                    set_bit(output_bitmap, row_index);
-                }
-            } else if packed_variable_len == 0
-                && row_len(row_out_offsets, row_index) == total_len
-                && exceptions
-                    .and_then(|exception_store| exception_store.get(narrow(row_index)))
-                    .is_none()
-            {
+            // An empty span is a NULL or exception row (patched below): a skeleton has a variable
+            // position (`SkeletonTemplate::from_parts`), so every other row packs.
+            if payload_start < payload_end && payload[payload_start..payload_end] == *packed {
                 set_bit(output_bitmap, row_index);
             }
         });

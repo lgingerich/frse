@@ -248,10 +248,13 @@ impl<'a> FrseBlockRef<'a> {
         external_seed: Option<&SeedDictionary>,
     ) -> Result<Option<u128>, CodecError> {
         if !flags.uses_external_seed {
-            if flags.needs_symbol_table() && SymbolTable::skip_wire(reader)? == 0 {
-                return Err(CodecError::CorruptBlock {
-                    detail: "SymbolTable required by header flags is empty",
-                });
+            if flags.needs_symbol_table() {
+                let symbol_count = SymbolTable::skip_wire(reader)?;
+                if symbol_count == 0 {
+                    return Err(CodecError::CorruptBlock {
+                        detail: "SymbolTable required by header flags is empty",
+                    });
+                }
             }
             return Ok(None);
         }

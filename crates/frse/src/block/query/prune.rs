@@ -138,11 +138,7 @@ impl FrseBlock {
             if !is_valid_bit(validity, row_index) {
                 return;
             }
-            if !has_bounds {
-                value_min_buffer.extend_from_slice(row_slice);
-                value_max_buffer.extend_from_slice(row_slice);
-                has_bounds = true;
-            } else {
+            if has_bounds {
                 if row_slice < value_min_buffer.as_slice() {
                     value_min_buffer.clear();
                     value_min_buffer.extend_from_slice(row_slice);
@@ -151,6 +147,10 @@ impl FrseBlock {
                     value_max_buffer.clear();
                     value_max_buffer.extend_from_slice(row_slice);
                 }
+            } else {
+                value_min_buffer.extend_from_slice(row_slice);
+                value_max_buffer.extend_from_slice(row_slice);
+                has_bounds = true;
             }
         });
         if !has_bounds {

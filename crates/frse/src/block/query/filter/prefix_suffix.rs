@@ -22,7 +22,6 @@ use crate::codecs::symbol::{
 use crate::errors::RowError;
 use crate::util::bitmap::{ActiveRows, BITMAP_WORD_BITS, set_bit};
 use crate::util::bytes::{lcp_len, next_prefix_upper_bound};
-use crate::util::narrow;
 
 impl FrseBlock {
     /// Vectorized compressed-domain prefix filter (`row.starts_with(prefix)`) with optional
@@ -233,7 +232,6 @@ impl FrseBlock {
             ResidualData::Radix(RadixResidual::SkeletonNibble16(residual)) => {
                 filter_starts_with_direct_skeleton(
                     residual,
-                    row_out_offsets,
                     prefix_needle,
                     active_rows,
                     output_bitmap,
@@ -357,7 +355,6 @@ impl FrseBlock {
 
 fn filter_starts_with_direct_skeleton(
     residual: &SkeletonResidual,
-    row_out_offsets: &[u32],
     prefix_needle: &[u8],
     active_rows: ActiveRows<'_>,
     output_bitmap: &mut [u64],
@@ -399,15 +396,9 @@ fn filter_starts_with_direct_skeleton(
             active_rows.for_each(|row_index| {
                 let (payload_start, payload_end) =
                     skeleton_row_span(offsets, packed_variable_len, row_index);
+                // No packed bytes: a NULL row, or an exception patched afterwards. Every other
+                // skeleton row packs (`SkeletonTemplate::from_parts` keeps a variable position).
                 if payload_start == payload_end {
-                    if packed_variable_len == 0
-                        && row_len(row_out_offsets, row_index) == total_len
-                        && exceptions
-                            .and_then(|exception_store| exception_store.get(narrow(row_index)))
-                            .is_none()
-                    {
-                        set_bit(output_bitmap, row_index);
-                    }
                     return;
                 }
                 if first_is_variable && (payload[payload_start] & 0x0F) != first_nibble {
@@ -465,7 +456,6 @@ fn patch_ends_with_exceptions(
 
 fn filter_ends_with_direct_skeleton(
     residual: &SkeletonResidual,
-    row_out_offsets: &[u32],
     suffix_needle: &[u8],
     active_rows: ActiveRows<'_>,
     output_bitmap: &mut [u64],
@@ -493,16 +483,9 @@ fn filter_ends_with_direct_skeleton(
             active_rows.for_each(|row_index| {
                 let (payload_start, payload_end) =
                     skeleton_row_span(offsets_ref, packed_variable_len, row_index);
+                // No packed bytes: a NULL row, or an exception patched afterwards. Every other
+                // skeleton row packs (`SkeletonTemplate::from_parts` keeps a variable position).
                 if payload_start == payload_end {
-                    if packed_variable_len == 0
-                        && row_len(row_out_offsets, row_index) == total_len
-                        && exceptions
-                            .as_deref()
-                            .and_then(|exception_store| exception_store.get(narrow(row_index)))
-                            .is_none()
-                    {
-                        set_bit(output_bitmap, row_index);
-                    }
                     return;
                 }
                 skeleton.decode_row_simd(
@@ -590,13 +573,7 @@ fn filter_ends_with_direct(
             true
         }
         ResidualData::Radix(RadixResidual::SkeletonNibble16(residual)) => {
-            filter_ends_with_direct_skeleton(
-                residual,
-                row_out_offsets,
-                suffix_needle,
-                active_rows,
-                output_bitmap,
-            );
+            filter_ends_with_direct_skeleton(residual, suffix_needle, active_rows, output_bitmap);
             true
         }
         _ => false,
@@ -669,6 +646,8 @@ fn filter_starts_with_direct_nibble16(
                 return;
             }
             let compressed = &payload[payload_start..payload_end];
+            // Deliberate short-circuit: the first nibble rejects most rows before the whole-byte
+            // compare, and an odd needle then checks its last nibble.
             if (compressed[0] & 0x0F) == first_nibble
                 && compressed[..full_bytes] == packed_prefix[..full_bytes]
                 && (needle_len & 1 == 0

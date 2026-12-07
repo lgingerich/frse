@@ -99,6 +99,8 @@ fn filter_id_eq_whole_dictionary_u8(
                             mask &= mask - 1;
                         }
                         *out_word = bits & active_bits;
+                    } else {
+                        // Every active row holds `base_id`, so the word stays clear.
                     }
                 }
                 GroupKind::Packed => {
@@ -157,6 +159,8 @@ fn filter_id_eq_whole_dictionary_wide(
                         mask &= mask - 1;
                     }
                     *out_word = bits & active_bits;
+                } else {
+                    // Every active row holds `base_id`, so the word stays clear.
                 }
             }
             GroupKind::Packed => {

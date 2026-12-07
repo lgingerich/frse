@@ -19,7 +19,6 @@ use crate::config::DECODE_BUFFER_PADDING;
 use crate::errors::RowError;
 use crate::util::bitmap::{ActiveRows, set_bit};
 use crate::util::bytes::{find_substring_position, slice_contains};
-use crate::util::narrow;
 
 /// Match end for an anchor that does not contain the pattern. It exceeds every prefix length, so
 /// the per-row `end <= prefix_len` test fails without unwrapping an `Option` in the row loop.
@@ -234,20 +233,13 @@ fn filter_contains_direct(
             output_bitmap,
         ),
         ResidualData::Radix(RadixResidual::SkeletonNibble16(residual)) => {
-            filter_contains_direct_skeleton(
-                residual,
-                row_out_offsets,
-                needle,
-                active_rows,
-                output_bitmap,
-            );
+            filter_contains_direct_skeleton(residual, needle, active_rows, output_bitmap);
         }
     }
 }
 
 fn filter_contains_direct_skeleton(
     residual: &SkeletonResidual,
-    row_out_offsets: &[u32],
     needle: &[u8],
     active_rows: ActiveRows<'_>,
     output_bitmap: &mut [u64],
@@ -263,13 +255,7 @@ fn filter_contains_direct_skeleton(
             alphabet.inverse()[usize::from(byte)] != NO_DIGIT || skeleton.has_constant_byte(byte)
         });
     if possible {
-        filter_contains_direct_skeleton_scan(
-            residual,
-            row_out_offsets,
-            needle,
-            active_rows,
-            output_bitmap,
-        );
+        filter_contains_direct_skeleton_scan(residual, needle, active_rows, output_bitmap);
     }
     patch_filter_exceptions(exceptions.as_deref(), active_rows, output_bitmap, |raw| {
         slice_contains(raw, needle)
@@ -280,7 +266,6 @@ fn filter_contains_direct_skeleton(
 /// can spell: a nibble-only needle first rejects rows by a compressed scan, the rest decode.
 fn filter_contains_direct_skeleton_scan(
     residual: &SkeletonResidual,
-    row_out_offsets: &[u32],
     needle: &[u8],
     active_rows: ActiveRows<'_>,
     output_bitmap: &mut [u64],
@@ -290,16 +275,17 @@ fn filter_contains_direct_skeleton_scan(
         skeleton,
         offsets,
         payload,
-        exceptions,
+        ..
     } = residual;
     let alphabet = &**alphabet;
     let skeleton = &**skeleton;
     let payload = payload.as_slice();
     let offsets = offsets.as_deref();
-    let exceptions = exceptions.as_deref();
     let total_len = usize::from(skeleton.total_len());
     let has_delim = needle.iter().any(|&byte| skeleton.has_constant_byte(byte));
     let nibble_covered = alphabet.covers(needle);
+    // A needle of alphabet digits only can be ruled out on the packed nibbles before decoding.
+    let compressed_prefilter = !has_delim && nibble_covered;
     let mut row_buffer = [0u8; 64];
     assert!(
         usize::from(skeleton.total_len()) <= row_buffer.len(),
@@ -314,20 +300,12 @@ fn filter_contains_direct_skeleton_scan(
         active_rows.for_each(|row_index| {
             let (payload_start, payload_end) =
                 skeleton_row_span(offsets, packed_variable_len, row_index);
+            // No packed bytes: a NULL row, or an exception patched afterwards. Every other
+            // skeleton row packs (`SkeletonTemplate::from_parts` keeps a variable position).
             if payload_start == payload_end {
-                if packed_variable_len == 0
-                    && row_len(row_out_offsets, row_index) == total_len
-                    && exceptions
-                        .and_then(|exception_store| exception_store.get(narrow(row_index)))
-                        .is_none()
-                    && slice_contains(&skeleton.template_bytes()[..total_len], needle)
-                {
-                    set_bit(output_bitmap, row_index);
-                }
                 return;
             }
-            if !has_delim
-                && nibble_covered
+            if compressed_prefilter
                 && !nibble16_compressed_contains_simd(
                     simd,
                     &payload[payload_start..payload_end],

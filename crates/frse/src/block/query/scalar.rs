@@ -195,7 +195,7 @@ impl FrseBlock {
                 let right_prefix = prefix.as_ref().map_or(&[][..], |prefix_frame| {
                     prefix_frame.prefix_slice(right_row_id)
                 });
-                if left_prefix.len() == right_prefix.len() && left_prefix == right_prefix {
+                if left_prefix == right_prefix {
                     assert!(
                         left_prefix.len() <= left_len,
                         "a row's shared prefix is part of the row"
@@ -322,12 +322,12 @@ impl FrseBlock {
             } => {
                 let offsets_ref = offsets.as_deref();
                 for row_index in 0..row_count {
-                    if !is_valid_bit(validity, row_index) {
-                        output.push(0);
-                    } else {
+                    if is_valid_bit(validity, row_index) {
                         let (payload_start, payload_end) =
                             raw_row_span(offsets_ref, row_out_offsets, row_index);
                         output.push(hasher(&payload[payload_start..payload_end]));
+                    } else {
+                        output.push(0);
                     }
                 }
             }
@@ -357,10 +357,10 @@ impl FrseBlock {
                 row_out_offsets, ..
             } => {
                 self.for_each_row_batched(row_out_offsets, |row_index, row| {
-                    if !is_valid_bit(validity, row_index) {
-                        output.push(0);
-                    } else {
+                    if is_valid_bit(validity, row_index) {
                         output.push(hasher(row));
+                    } else {
+                        output.push(0);
                     }
                 });
             }

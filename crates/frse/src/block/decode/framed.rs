@@ -269,6 +269,15 @@ fn patch_prefix_exceptions(
     }
 }
 
+/// Whether `splits` cut `0..row_count` into four non-empty quarters
+/// (`0 < split1 < split2 < split3 < row_count`).
+#[inline(always)]
+fn splits_make_four_quarters([split1, split2, split3]: [usize; 3], row_count: usize) -> bool {
+    [0, split1, split2, split3, row_count]
+        .windows(2)
+        .all(|pair| pair[0] < pair[1])
+}
+
 /// Split `out` into four 8-row-aligned quarters for prefix-framed 4-quarter ILP decoders.
 #[inline(always)]
 fn make_prefix_quarters<'a>(
@@ -279,7 +288,7 @@ fn make_prefix_quarters<'a>(
     let split1 = (row_count / 4) & !7;
     let split2 = (row_count / 2) & !7;
     let split3 = ((row_count * 3) / 4) & !7;
-    if split1 > 0 && split2 > split1 && split3 > split2 && split3 < row_count {
+    if splits_make_four_quarters([split1, split2, split3], row_count) {
         Some(make_quarters(
             out,
             row_out_offsets,
@@ -306,7 +315,7 @@ fn make_token_balanced_prefix_quarters<'a>(
         let split2 = offsets.partition_point(|&offset| (offset as usize) < total_tokens / 2) & !7;
         let split3 =
             offsets.partition_point(|&offset| (offset as usize) < total_tokens * 3 / 4) & !7;
-        if split1 > 0 && split2 > split1 && split3 > split2 && split3 < row_count {
+        if splits_make_four_quarters([split1, split2, split3], row_count) {
             return Some(make_quarters(
                 out,
                 row_out_offsets,
