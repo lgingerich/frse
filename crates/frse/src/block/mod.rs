@@ -30,6 +30,7 @@ use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
 pub use block_ref::FrseBlockRef;
+pub use query::InSet;
 pub use wire::{ReadOptions, verify_block_checksum};
 
 use crate::codecs::mini_block::{
@@ -37,8 +38,8 @@ use crate::codecs::mini_block::{
 };
 use crate::codecs::radix::RadixExceptions;
 use crate::codecs::symbol::{
-    NEEDLE_HEAD_SCRATCH, SeedDictionary, SymbolScratchSlot, SymbolTable, SymbolWidth,
-    VERDICT_SCRATCH, release_symbol_thread_scratch,
+    SeedDictionary, SymbolScratchSlot, SymbolTable, SymbolWidth, VERDICT_SCRATCH,
+    release_symbol_thread_scratch,
 };
 use crate::config::CodecConfig;
 use crate::errors::{CodecError, RowError};
@@ -543,7 +544,6 @@ pub fn release_thread_scratch() {
     decode::release_decode_thread_scratch();
     release_query_thread_scratch();
     release_scratch(&VERDICT_SCRATCH);
-    release_scratch(&NEEDLE_HEAD_SCRATCH);
 }
 
 /// Uniform block-level residual representation tag (ordered by information-theoretic code rate).

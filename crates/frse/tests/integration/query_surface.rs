@@ -5,7 +5,7 @@ use std::ops::{Bound, RangeBounds};
 
 use frse::{
     AnchorMode, AsciiCaseInsensitiveCollation, BinaryCollation, Collation, CompareOp, FrseBlock,
-    FrseCodec, ResidualMode, RowError,
+    FrseCodec, InSet, ResidualMode, RowError,
 };
 
 fn build_validity(mask: &[bool]) -> Vec<u8> {
@@ -648,6 +648,81 @@ fn filter_in_agrees_across_needle_counts() {
                 |row| needles.contains(&row),
                 &format!("{name}/in/{count}"),
             );
+        }
+    }
+}
+
+/// One [`InSet`] reused across every block layout matches `filter_in` on empty, singleton,
+/// duplicate, empty-byte, linear, sorted, and hash-tier needle lists, with and without a
+/// selection mask, and rejects a short selection mask with `RowError::BufferTooSmall`.
+#[test]
+fn filter_in_set_reused_across_layouts_matches_filter_in() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<InSet<'_>>();
+
+    let blocks = build_query_blocks();
+    let sample_rows: Vec<&[u8]> = blocks
+        .iter()
+        .flat_map(|(_, _, expected)| expected.iter().filter_map(Option::as_deref))
+        .take(80)
+        .collect();
+    let extra_absent: Vec<Vec<u8>> = (0..140)
+        .map(|index| format!("absent-needle-{index:04}").into_bytes())
+        .collect();
+
+    let empty_list: [&[u8]; 0] = [];
+    let singleton_list: [&[u8]; 1] = [sample_rows[0]];
+    let mut mixed_dup_list: Vec<&[u8]> = vec![b"", sample_rows[0], sample_rows[0], b""];
+    mixed_dup_list.extend(sample_rows.iter().take(4).copied());
+    let mut sorted_tier_list: Vec<&[u8]> = sample_rows.iter().take(20).copied().collect();
+    sorted_tier_list.extend(extra_absent.iter().take(20).map(Vec::as_slice));
+    let mut hash_tier_list: Vec<&[u8]> = sample_rows.clone();
+    hash_tier_list.extend(extra_absent.iter().map(Vec::as_slice));
+
+    let needle_lists: [(&str, &[&[u8]]); 5] = [
+        ("empty", &empty_list),
+        ("singleton", &singleton_list),
+        ("dup_and_empty_needle", &mixed_dup_list),
+        ("sorted_40", &sorted_tier_list),
+        ("hash_220", &hash_tier_list),
+    ];
+
+    let mut prepared_bitmap = Vec::new();
+    let mut direct_bitmap = Vec::new();
+    for (list_name, needles) in needle_lists {
+        let in_set = InSet::new(needles);
+        assert_eq!(in_set.needles(), needles);
+        // Reuse the same `InSet` across every block (including Symbol blocks, exercising the
+        // lazy `OnceLock<NeedleHeads>` cache).
+        for (block_name, block, expected) in &blocks {
+            let word_count = (block.row_count() as usize).div_ceil(64);
+            let alternating_mask: Vec<u64> = vec![0x5555_5555_5555_5555u64; word_count];
+            for selection_mask in [None, Some(alternating_mask.as_slice())] {
+                block
+                    .filter_in_set(&in_set, selection_mask, &mut prepared_bitmap)
+                    .expect("selection mask covers every row");
+                block
+                    .filter_in(needles, selection_mask, &mut direct_bitmap)
+                    .expect("selection mask covers every row");
+                assert_eq!(
+                    prepared_bitmap, direct_bitmap,
+                    "{block_name}/{list_name}: filter_in_set disagrees with filter_in"
+                );
+                assert_bitmap_masked(
+                    expected,
+                    selection_mask,
+                    &prepared_bitmap,
+                    |row| needles.contains(&row),
+                    &format!("{block_name}/in_set/{list_name}"),
+                );
+            }
+            if word_count > 0 {
+                let short_mask = vec![u64::MAX; word_count - 1];
+                let err = block
+                    .filter_in_set(&in_set, Some(&short_mask), &mut prepared_bitmap)
+                    .expect_err("short selection mask must be rejected");
+                assert!(matches!(err, RowError::BufferTooSmall { .. }));
+            }
         }
     }
 }

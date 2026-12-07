@@ -4,6 +4,7 @@ use std::cell::Cell;
 use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::ops::RangeInclusive;
+use std::sync::OnceLock;
 
 use super::patch_filter_exceptions;
 use super::whole_dictionary::{broadcast_whole_dictionary_hits, filter_eq_whole_dictionary};
@@ -15,8 +16,8 @@ use crate::block::{
 use crate::codecs::mini_block::MiniBlockIds;
 use crate::codecs::radix::PackedAlphabet;
 use crate::codecs::symbol::{
-    NEEDLE_HEAD_SCRATCH, SymbolStream, TokenVerdicts, VERDICT_SCRATCH, Verdict,
-    scan_symbol_verdicts, symbol_early_exit_eq,
+    NeedleHeads, SymbolStream, TokenVerdicts, VERDICT_SCRATCH, Verdict, scan_symbol_verdicts,
+    symbol_early_exit_eq,
 };
 use crate::config::DECODE_BUFFER_PADDING;
 use crate::errors::RowError;
@@ -39,15 +40,13 @@ const SORTED_IN_NEEDLES_MAX: usize = 64;
 /// rows often share a prefix (URLs, paths, keys) and their tails tell them apart; it measured
 /// up to 36% faster than the first 8 bytes on such regimes, and either one beats comparing
 /// slices (up to 50% on equal-length hex ids).
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 struct SortedNeedle<'a> {
     key: u128,
     bytes: &'a [u8],
 }
 
 impl<'a> SortedNeedle<'a> {
-    const EMPTY: Self = Self { key: 0, bytes: &[] };
-
     fn new(bytes: &'a [u8]) -> Self {
         let mut tail = [0u8; 8];
         let tail_len = bytes.len().min(tail.len());
@@ -67,28 +66,24 @@ impl<'a> SortedNeedle<'a> {
     }
 }
 
-/// Stack storage for the sorted tier, filled only when a list needs it.
-type SortedStorage<'a> = Option<[SortedNeedle<'a>; SORTED_IN_NEEDLES_MAX]>;
-
 /// Membership lookup for an `IN` list, by size: a linear probe for tiny lists, binary search
-/// over the needles sorted on the stack for mid-size lists, and a `HashSet` above that.
+/// over the sorted needles for mid-size lists, and a `HashSet` above that.
+#[derive(Debug, Clone)]
 enum NeedleLookup<'a> {
     Linear(&'a [&'a [u8]]),
-    Sorted(&'a [SortedNeedle<'a>]),
+    Sorted(Box<[SortedNeedle<'a>]>),
     Hash(HashSet<&'a [u8]>),
 }
 
 impl<'a> NeedleLookup<'a> {
-    #[inline]
-    fn new(needles: &'a [&'a [u8]], storage: &'a mut SortedStorage<'a>) -> Self {
+    fn new(needles: &'a [&'a [u8]]) -> Self {
         if needles.len() <= LINEAR_IN_NEEDLES_MAX {
             Self::Linear(needles)
         } else if needles.len() <= SORTED_IN_NEEDLES_MAX {
-            let sorted =
-                &mut storage.insert([SortedNeedle::EMPTY; SORTED_IN_NEEDLES_MAX])[..needles.len()];
-            for (slot, &needle) in sorted.iter_mut().zip(needles) {
-                *slot = SortedNeedle::new(needle);
-            }
+            let mut sorted: Box<[SortedNeedle<'a>]> = needles
+                .iter()
+                .map(|&needle| SortedNeedle::new(needle))
+                .collect();
             sorted.sort_unstable_by(SortedNeedle::order);
             Self::Sorted(sorted)
         } else {
@@ -112,7 +107,7 @@ impl<'a> NeedleLookup<'a> {
 }
 
 /// Length range of an `IN` needle set, for rejecting rows by length before decoding.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 struct NeedleLenBounds {
     len_min: u64,
     len_max: u64,
@@ -154,21 +149,68 @@ impl NeedleLenBounds {
     }
 }
 
-/// An `IN` list prepared once for probing rows: the needles, a membership lookup, and their
-/// length range.
-struct NeedleSet<'a> {
+/// A prepared `IN` list for [`FrseBlock::filter_in_set`], built once per query and reused for
+/// every block it filters.
+///
+/// [`FrseBlock::filter_in`] prepares its needles on every call: on small blocks with long lists
+/// that preparation (a sorted copy or a hash set of the needles, and the needle heads that
+/// symbol-compressed blocks reject rows with) can cost more than the filter itself. Build an
+/// `InSet` once and pass it to [`FrseBlock::filter_in_set`] for each block instead; the result is
+/// identical. The set borrows the needles, and it is `Send + Sync`, so one set can serve blocks
+/// filtered on several threads.
+///
+/// # Example
+///
+/// ```
+/// use frse::{FrseCodec, InSet};
+///
+/// let codec = FrseCodec::default();
+/// let blocks = [
+///     codec.encode(&[b"apple".as_slice(), b"kiwi", b"pear"])?,
+///     codec.encode(&[b"plum".as_slice(), b"kiwi", b"fig"])?,
+/// ];
+/// let needles: [&[u8]; 2] = [b"kiwi", b"fig"];
+/// let in_set = InSet::new(&needles);
+///
+/// let mut bitmap = Vec::new();
+/// blocks[0].filter_in_set(&in_set, None, &mut bitmap)?;
+/// assert_eq!(bitmap, [0b010]);
+/// blocks[1].filter_in_set(&in_set, None, &mut bitmap)?;
+/// assert_eq!(bitmap, [0b110]);
+/// # Ok::<(), frse::CodecError>(())
+/// ```
+#[derive(Debug, Clone)]
+pub struct InSet<'a> {
     needles: &'a [&'a [u8]],
     lookup: NeedleLookup<'a>,
     len_bounds: NeedleLenBounds,
+    /// The needle heads `Symbol` blocks reject rows with, built on the first such block (a cache:
+    /// it changes speed, not results).
+    symbol_heads: OnceLock<NeedleHeads>,
 }
 
-impl<'a> NeedleSet<'a> {
-    fn new(needles: &'a [&'a [u8]], storage: &'a mut SortedStorage<'a>) -> Self {
+impl<'a> InSet<'a> {
+    /// Prepare `needles` for [`FrseBlock::filter_in_set`]. Duplicate needles are allowed and
+    /// change nothing.
+    #[must_use]
+    pub fn new(needles: &'a [&'a [u8]]) -> Self {
         Self {
             needles,
-            lookup: NeedleLookup::new(needles, storage),
+            lookup: NeedleLookup::new(needles),
             len_bounds: NeedleLenBounds::new(needles),
+            symbol_heads: OnceLock::new(),
         }
+    }
+
+    /// The needles this set was built from, in the order given.
+    #[must_use]
+    pub fn needles(&self) -> &'a [&'a [u8]] {
+        self.needles
+    }
+
+    fn symbol_heads(&self) -> &NeedleHeads {
+        self.symbol_heads
+            .get_or_init(|| NeedleHeads::new(self.needles))
     }
 }
 
@@ -388,6 +430,9 @@ impl FrseBlock {
     /// Vectorized compressed-domain set-membership filter (`row IN needles`) with optional
     /// selection-mask pushdown `selection_mask` and SQL `NULL` exclusion.
     ///
+    /// Prepares `needles` on every call; to filter many blocks with one list, build an [`InSet`]
+    /// once and call [`Self::filter_in_set`] instead (same result).
+    ///
     /// # Errors
     ///
     /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(row_count / 64)`
@@ -398,18 +443,33 @@ impl FrseBlock {
         selection_mask: Option<&[u64]>,
         output_bitmap: &mut Vec<u64>,
     ) -> Result<(), RowError> {
+        self.filter_in_set(&InSet::new(needles), selection_mask, output_bitmap)
+    }
+
+    /// [`Self::filter_in`] with needles prepared once by [`InSet::new`], for filtering many
+    /// blocks with the same list.
+    ///
+    /// # Errors
+    ///
+    /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(row_count / 64)`
+    /// words.
+    pub fn filter_in_set(
+        &self,
+        in_set: &InSet<'_>,
+        selection_mask: Option<&[u64]>,
+        output_bitmap: &mut Vec<u64>,
+    ) -> Result<(), RowError> {
         let Some(active_rows) = self.begin_filter(selection_mask, output_bitmap)? else {
             return Ok(());
         };
+        let needles = in_set.needles;
         if needles.is_empty() {
             return Ok(());
         }
         if needles.len() == 1 {
             return self.filter_eq(needles[0], selection_mask, output_bitmap);
         }
-        let mut sorted_storage = None;
-        let needle_set = NeedleSet::new(needles, &mut sorted_storage);
-        let lookup = &needle_set.lookup;
+        let lookup = &in_set.lookup;
         let (prefix, row_out_offsets, residuals) = match &self.data {
             BlockData::WholeDictionary { anchors, ids, .. } => {
                 filter_in_whole_dictionary(anchors, ids, lookup, active_rows, output_bitmap);
@@ -432,7 +492,7 @@ impl FrseBlock {
             Self::filter_in_direct_symbol(
                 SymbolStream::new(symbol_table, token_offsets, payload),
                 row_out_offsets,
-                &needle_set,
+                in_set,
                 active_rows,
                 output_bitmap,
             );
@@ -448,13 +508,13 @@ impl FrseBlock {
                     row_out_offsets,
                     payload,
                 },
-                &needle_set,
+                in_set,
                 active_rows,
                 output_bitmap,
             );
             return Ok(());
         }
-        self.filter_in_decoded(row_out_offsets, &needle_set, active_rows, output_bitmap);
+        self.filter_in_decoded(row_out_offsets, in_set, active_rows, output_bitmap);
         Ok(())
     }
 
@@ -462,12 +522,12 @@ impl FrseBlock {
     fn filter_in_decoded(
         &self,
         row_out_offsets: &[u32],
-        needle_set: &NeedleSet<'_>,
+        in_set: &InSet<'_>,
         active_rows: ActiveRows<'_>,
         output_bitmap: &mut [u64],
     ) {
-        let NeedleLenBounds { has_empty, .. } = needle_set.len_bounds;
-        let len_range = needle_set.len_bounds.len_range();
+        let NeedleLenBounds { has_empty, .. } = in_set.len_bounds;
+        let len_range = in_set.len_bounds.len_range();
         active_rows.for_each(|row_index| {
             let row_byte_len = row_len(row_out_offsets, row_index);
             if !len_range.contains(&row_byte_len) {
@@ -479,8 +539,7 @@ impl FrseBlock {
                 }
                 return;
             }
-            if self.with_decoded_valid_row(row_index, |decoded| needle_set.lookup.contains(decoded))
-            {
+            if self.with_decoded_valid_row(row_index, |decoded| in_set.lookup.contains(decoded)) {
                 set_bit(output_bitmap, row_index);
             }
         });
@@ -489,7 +548,7 @@ impl FrseBlock {
     fn filter_in_direct_symbol(
         stream: SymbolStream<'_>,
         row_out_offsets: &[u32],
-        needle_set: &NeedleSet<'_>,
+        in_set: &InSet<'_>,
         active_rows: ActiveRows<'_>,
         output_bitmap: &mut [u64],
     ) {
@@ -498,13 +557,12 @@ impl FrseBlock {
             payload,
             ..
         } = stream;
-        let NeedleLenBounds { has_empty, .. } = needle_set.len_bounds;
-        let len_range = needle_set.len_bounds.len_range();
-        let lookup = &needle_set.lookup;
+        let NeedleLenBounds { has_empty, .. } = in_set.len_bounds;
+        let len_range = in_set.len_bounds.len_range();
+        let lookup = &in_set.lookup;
+        let heads = in_set.symbol_heads();
         with_scratch(&VERDICT_SCRATCH, |verdict_buffer| {
-            let verdicts = with_scratch(&NEEDLE_HEAD_SCRATCH, |heads| {
-                symbol_table.build_in_verdicts(needle_set.needles, verdict_buffer, heads)
-            });
+            let verdicts = symbol_table.build_in_verdicts(heads, verdict_buffer);
             let current_row_len = Cell::new(0usize);
             scan_symbol_verdicts(
                 stream,
@@ -639,17 +697,17 @@ struct RawRows<'a> {
 /// `IN` over `Direct` `Raw` rows: rows in the needle length range look their bytes up in place.
 fn filter_in_direct_raw(
     rows: RawRows<'_>,
-    needle_set: &NeedleSet<'_>,
+    in_set: &InSet<'_>,
     active_rows: ActiveRows<'_>,
     output_bitmap: &mut [u64],
 ) {
-    let len_range = needle_set.len_bounds.len_range();
+    let len_range = in_set.len_bounds.len_range();
     active_rows.for_each(|row_index| {
         let row_byte_len = row_len(rows.row_out_offsets, row_index);
         if len_range.contains(&row_byte_len) {
             let (payload_start, payload_end) =
                 raw_row_span(rows.offsets, rows.row_out_offsets, row_index);
-            if needle_set
+            if in_set
                 .lookup
                 .contains(&rows.payload[payload_start..payload_end])
             {
@@ -773,8 +831,7 @@ mod tests {
             let needle_refs: Vec<&[u8]> = needles.iter().map(Vec::as_slice).collect();
             for count in 0..=needle_refs.len() {
                 let subset = &needle_refs[..count];
-                let mut storage = None;
-                let lookup = NeedleLookup::new(subset, &mut storage);
+                let lookup = NeedleLookup::new(subset);
                 for probe in probes.iter().map(Vec::as_slice).chain(needle_refs.iter().copied()) {
                     prop_assert_eq!(lookup.contains(probe), subset.contains(&probe));
                 }

@@ -17,6 +17,8 @@ mod filter;
 mod prune;
 mod scalar;
 
+pub use filter::InSet;
+
 use super::FrseBlock;
 use crate::config::{DECODE_BUFFER_PADDING, STREAM_BATCH_BYTES, STREAM_BATCH_ROWS};
 use crate::util::narrow;

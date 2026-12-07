@@ -3,7 +3,9 @@
 //! Covers the scalar per-row calls (`eq`, `lt`, `contains`, `row_eq`, `compare_rows`,
 //! `hash_row`), `might_contain_prefix`, the block filters `filter_ends_with`, `filter_between`,
 //! `filter_contains_ignore_ascii_case`, and `hash_all`, and `filter_in` at several needle counts
-//! (the linear scan stops at 8 needles and SipHash takes over above it). `filter_eq` and
+//! (a linear scan up to 8 needles, binary search up to 64, SipHash above), both as `filter_in`,
+//! which prepares the needles on every block, and as `filter_in_set` with one `InSet` prepared
+//! outside the timed loop. `filter_eq` and
 //! `filter_starts_with` are repeated here so that `--block-kb 4` shows per-call costs, such as a
 //! needle buffer allocated per call, that 1 MiB blocks hide.
 //!
@@ -16,7 +18,7 @@ use std::hint::black_box;
 use std::ops::Bound;
 use std::time::Instant;
 
-use frse::{FrseBlock, FrseCodec};
+use frse::{FrseBlock, FrseCodec, InSet};
 
 use crate::corpus::{Regime, generate_column};
 use crate::pick_query_probes;
@@ -85,6 +87,7 @@ struct RegimeRates {
     scalar: [f64; 7],
     filters: [f64; 6],
     filter_in: [f64; IN_NEEDLE_COUNTS.len()],
+    filter_in_set: [f64; IN_NEEDLE_COUNTS.len()],
 }
 
 /// Entrypoint for `cargo bench --bench frse -- apis [--block-kb N]`.
@@ -121,7 +124,8 @@ pub fn run_apis(args: &[String]) {
         results.push(RegimeRates {
             scalar: scalar_rates(&frse_blocks, &probes),
             filters: filter_rates(&frse_blocks, &probes, raw_gb),
-            filter_in: filter_in_rates(&frse_blocks, &probes, raw_gb),
+            filter_in: filter_in_rates(&frse_blocks, &probes, raw_gb, InPath::Unprepared),
+            filter_in_set: filter_in_rates(&frse_blocks, &probes, raw_gb, InPath::Prepared),
         });
     }
     print_tables(&results);
@@ -146,12 +150,22 @@ fn print_tables(results: &[RegimeRates]) {
     for (regime, rates) in Regime::ALL.iter().zip(results) {
         print_row(regime.name(), &rates.filters);
     }
-    println!("\n`filter_in` by needle count (effective GB/s)");
     let counts: Vec<String> = IN_NEEDLE_COUNTS.iter().map(usize::to_string).collect();
-    println!("| Regime | {} |", counts.join(" | "));
-    println!("|---|{}", "---:|".repeat(IN_NEEDLE_COUNTS.len()));
-    for (regime, rates) in Regime::ALL.iter().zip(results) {
-        print_row(regime.name(), &rates.filter_in);
+    for (title, rates_of) in [
+        (
+            "`filter_in`",
+            (|rates| &rates.filter_in) as fn(&RegimeRates) -> &[f64],
+        ),
+        ("`filter_in_set` (one `InSet` per query)", |rates| {
+            &rates.filter_in_set
+        }),
+    ] {
+        println!("\n{title} by needle count (effective GB/s)");
+        println!("| Regime | {} |", counts.join(" | "));
+        println!("|---|{}", "---:|".repeat(IN_NEEDLE_COUNTS.len()));
+        for (regime, rates) in Regime::ALL.iter().zip(results) {
+            print_row(regime.name(), rates_of(rates));
+        }
     }
 }
 
@@ -284,19 +298,34 @@ fn filter_rates(blocks: &[FrseBlock], probes: &Probes, raw_gb: f64) -> [f64; 6] 
     ]
 }
 
+/// How a `filter_in` cell passes its needles.
+#[derive(Clone, Copy)]
+enum InPath {
+    /// `filter_in`, which prepares the needles on every block.
+    Unprepared,
+    /// `filter_in_set` with one [`InSet`] built before timing.
+    Prepared,
+}
+
 fn filter_in_rates(
     blocks: &[FrseBlock],
     probes: &Probes,
     raw_gb: f64,
+    path: InPath,
 ) -> [f64; IN_NEEDLE_COUNTS.len()] {
+    const MASK: &str = "no selection mask is passed";
     let mut rates = [0.0; IN_NEEDLE_COUNTS.len()];
     for (rate, needles) in rates.iter_mut().zip(&probes.in_lists) {
         let needle_refs: Vec<&[u8]> = needles.iter().map(Vec::as_slice).collect();
-        *rate = filter_rate(blocks, raw_gb, |block, output| {
-            block
-                .filter_in(&needle_refs, None, output)
-                .expect("no selection mask is passed");
-        });
+        let in_set = InSet::new(&needle_refs);
+        *rate = match path {
+            InPath::Unprepared => filter_rate(blocks, raw_gb, |block, output| {
+                block.filter_in(&needle_refs, None, output).expect(MASK);
+            }),
+            InPath::Prepared => filter_rate(blocks, raw_gb, |block, output| {
+                block.filter_in_set(&in_set, None, output).expect(MASK);
+            }),
+        };
     }
     rates
 }

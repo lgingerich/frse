@@ -32,7 +32,8 @@ cargo bench --bench frse -- queries
 cargo bench --bench frse -- configs
 
 # Public query APIs that `queries` skips: scalar row calls, ends_with / between / ILIKE filters,
-# hash_all, might_contain_prefix, and filter_in at 4..200 needles (best of 5 rounds per cell).
+# hash_all, might_contain_prefix, and filter_in / filter_in_set (one InSet per query) at 4..200
+# needles (best of 5 rounds per cell).
 # Small blocks expose per-call costs that 1 MiB blocks hide.
 cargo bench --bench frse -- apis
 cargo bench --bench frse -- apis --block-kb 4

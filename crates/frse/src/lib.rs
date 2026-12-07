@@ -10,8 +10,8 @@
 //! [`release_thread_scratch`], [`CodecError`], [`RowError`],
 //! [`BLOCK_ROWS_MAX`], [`BLOCK_UNCOMPRESSED_BYTES_MAX`], [`DECODE_BUFFER_PADDING`],
 //! [`AnchorMode`], [`ResidualMode`], [`SymbolWidth`], [`ColumnOffset`], [`WholeDictionaryExport`],
-//! [`CompareOp`], [`Collation`], [`BinaryCollation`], [`AsciiCaseInsensitiveCollation`], and
-//! [`verify_block_checksum`].
+//! [`CompareOp`], [`InSet`], [`Collation`], [`BinaryCollation`],
+//! [`AsciiCaseInsensitiveCollation`], and [`verify_block_checksum`].
 //!
 //! For Apache Arrow integration (`StringArray`, `LargeStringArray`, `StringViewArray`,
 //! `DictionaryArray`, etc.), see the companion `frse-arrow` crate.
@@ -56,7 +56,7 @@ mod util;
 
 pub use block::{
     AnchorMode, AsciiCaseInsensitiveCollation, BinaryCollation, CodecScratch, Collation, CompareOp,
-    EncodeOptions, FrseBlock, FrseBlockRef, FrseCodec, ReadOptions, ResidualMode,
+    EncodeOptions, FrseBlock, FrseBlockRef, FrseCodec, InSet, ReadOptions, ResidualMode,
     WholeDictionaryExport, release_thread_scratch, verify_block_checksum,
 };
 pub use codecs::symbol::{SeedDictionary, SymbolWidth};

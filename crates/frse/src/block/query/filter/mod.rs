@@ -18,6 +18,8 @@ mod eq;
 mod prefix_suffix;
 mod whole_dictionary;
 
+pub use eq::InSet;
+
 use whole_dictionary::broadcast_whole_dictionary_hits;
 
 use crate::block::{

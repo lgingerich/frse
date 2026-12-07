@@ -24,8 +24,6 @@ thread_local! {
     /// One [`Verdict`] per symbol table slot, reused across filter calls on a thread (see
     /// [`crate::util::scratch`]).
     pub(crate) static VERDICT_SCRATCH: Cell<Vec<Verdict>> = const { Cell::new(Vec::new()) };
-    /// The sorted target heads of a `filter_in` call ([`SymbolTable::build_in_verdicts`]).
-    pub(crate) static NEEDLE_HEAD_SCRATCH: Cell<Vec<NeedleHead>> = const { Cell::new(Vec::new()) };
 }
 
 /// Three-way first-token verdict for O(1) compressed-domain equality, prefix, and range filtering.
@@ -43,9 +41,30 @@ const PHRASE_BYTES: usize = 16;
 /// An `IN` target's first [`PHRASE_BYTES`] bytes ([`head_be`]) and its length, capped at
 /// [`PHRASE_BYTES`] (enough to tell whether a phrase fits). Ordered by `head`, then `len`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct NeedleHead {
+struct NeedleHead {
     head: u128,
     len: u8,
+}
+
+/// The [`NeedleHead`]s of an `IN` list, sorted and deduplicated, as
+/// [`SymbolTable::build_in_verdicts`] takes them. Built once per list and reused across blocks.
+#[derive(Debug, Clone)]
+pub(crate) struct NeedleHeads(Box<[NeedleHead]>);
+
+impl NeedleHeads {
+    pub(crate) fn new(targets: &[&[u8]]) -> Self {
+        let mut heads: Vec<NeedleHead> = targets
+            .iter()
+            .map(|&target| NeedleHead {
+                head: head_be(target),
+                len: narrow(target.len().min(PHRASE_BYTES)),
+            })
+            .collect();
+        heads.sort_unstable();
+        // Duplicates would lengthen the verdict scan without changing its answer.
+        heads.dedup();
+        Self(heads.into_boxed_slice())
+    }
 }
 
 /// The first 16 bytes of `bytes`, zero-padded, as a big-endian `u128`: numeric order is the
@@ -668,25 +687,17 @@ impl SymbolTable {
     /// Build per-symbol first-token [`Verdict`] table for O(1) `filter_in(targets)` rejection.
     ///
     /// Returns `Reject` if `phrase` is not a prefix of any target in `targets`, otherwise
-    /// `Undecided` (safe fast rejection for multi-target `IN` lists). `heads` is scratch for the
-    /// targets' first 16 bytes, sorted so each symbol binary-searches them instead of comparing
-    /// every target (`O((S + T) log T)` instead of `O(S * T)`).
+    /// `Undecided` (safe fast rejection for multi-target `IN` lists). `heads` holds the targets'
+    /// first 16 bytes, sorted so each symbol binary-searches them instead of comparing every
+    /// target (`O(S log T)` per block instead of `O(S * T)`).
     #[must_use]
     pub(crate) fn build_in_verdicts<'v>(
         &self,
-        targets: &[&[u8]],
+        heads: &NeedleHeads,
         buffer: &'v mut Vec<Verdict>,
-        heads: &mut Vec<NeedleHead>,
     ) -> &'v [Verdict] {
         let verdicts = self.reset_verdicts(buffer);
-        heads.clear();
-        heads.extend(targets.iter().map(|&target| NeedleHead {
-            head: head_be(target),
-            len: narrow(target.len().min(PHRASE_BYTES)),
-        }));
-        heads.sort_unstable();
-        // Duplicates would lengthen the scan below without changing its answer.
-        heads.dedup();
+        let heads = &*heads.0;
         for (symbol_index, slot) in verdicts
             .iter_mut()
             .enumerate()
@@ -1623,7 +1634,8 @@ mod tests {
         ) {
             let table = table_of(&phrases);
             let in_refs: Vec<&[u8]> = in_targets.iter().map(Vec::as_slice).collect();
-            let (mut buffer, mut heads) = (Vec::new(), Vec::new());
+            let mut buffer = Vec::new();
+            let heads = NeedleHeads::new(&in_refs);
             for (index, phrase) in phrases.iter().map(Vec::as_slice).enumerate() {
                 let eq = reference(target.starts_with(phrase), phrase.len() == target.len());
                 prop_assert_eq!(table.build_eq_verdicts(&target, &mut buffer)[index], eq);
@@ -1643,7 +1655,7 @@ mod tests {
                     false,
                 );
                 prop_assert_eq!(
-                    table.build_in_verdicts(&in_refs, &mut buffer, &mut heads)[index],
+                    table.build_in_verdicts(&heads, &mut buffer)[index],
                     in_list
                 );
             }
