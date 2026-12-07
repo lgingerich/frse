@@ -2,13 +2,33 @@
 
 use std::ops::Bound;
 
-use frse::{FrseBlock, ReadOptions, SeedDictionary};
+use frse::{
+    CodecError, DecodeLimits, FrseBlock, InSet, ReadOptions, SeedDictionary, verify_block_checksum,
+};
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
-    // 1. Raw FRSE block deserialization (untrusted canonical validation).
+    // 1. Raw FRSE block deserialization (untrusted canonical validation) & checksum scan.
+    let checksum_result = verify_block_checksum(data);
     if let Ok(block) = FrseBlock::from_bytes(data, &ReadOptions::default()) {
+        assert_eq!(
+            checksum_result.expect("accepted block must pass verify_block_checksum"),
+            block.has_checksum()
+        );
         let num_rows = block.row_count();
+        if num_rows > 0 {
+            let tight_rows = DecodeLimits::new().with_rows_max(num_rows - 1);
+            let err = FrseBlock::from_bytes(data, &ReadOptions::new().with_limits(tight_rows))
+                .expect_err("rows_max below row_count must reject");
+            assert!(matches!(err, CodecError::LimitExceeded { .. }));
+        }
+        let total_raw_bytes = block.total_raw_bytes();
+        if total_raw_bytes > 0 {
+            let tight_bytes = DecodeLimits::new().with_decoded_bytes_max(total_raw_bytes - 1);
+            let err = FrseBlock::from_bytes(data, &ReadOptions::new().with_limits(tight_bytes))
+                .expect_err("decoded_bytes_max below total_raw_bytes must reject");
+            assert!(matches!(err, CodecError::LimitExceeded { .. }));
+        }
         let _ = block.compressed_bytes();
         let _ = block.null_count();
         let _ = block.value_min();
@@ -21,7 +41,8 @@ fuzz_target!(|data: &[u8]| {
         let _ = block.might_contain_prefix(b"a");
         let _ = block.might_contain_substring(b"a");
 
-        // Exercise bounded decode, late materialization, export & query operations on accepted blocks.
+        // Exercise bounded decode, late materialization, export & query operations on accepted
+        // blocks.
         if num_rows <= 4096 {
             let mut decoded_data = Vec::new();
             let mut decoded_offsets = Vec::new();
@@ -90,6 +111,10 @@ fuzz_target!(|data: &[u8]| {
                 .expect("no selection mask to reject");
             block
                 .filter_in(&[b"a", b"b"], None, &mut bitmap)
+                .expect("no selection mask to reject");
+            let in_set = InSet::new(&[b"a", b"b"]);
+            block
+                .filter_in_set(&in_set, None, &mut bitmap)
                 .expect("no selection mask to reject");
             block
                 .filter_starts_with(b"a", None, &mut bitmap)

@@ -11,7 +11,7 @@
 
 use frse::{
     CodecConfig, CodecScratch, DECODE_BUFFER_PADDING, EncodeOptions, FrseBlock, FrseBlockRef,
-    FrseCodec, ReadOptions, SeedDictionary,
+    FrseCodec, ReadOptions, SeedDictionary, verify_block_checksum,
 };
 use libfuzzer_sys::arbitrary::{Result, Unstructured};
 use libfuzzer_sys::fuzz_target;
@@ -208,7 +208,8 @@ impl Case {
             *end += row.len();
             Some(*end)
         }));
-        // A fresh scratch here and none in `encode_nullable` checks that scratch reuse is invisible.
+        // A fresh scratch here and none in `encode_nullable` checks that scratch reuse is
+        // invisible.
         let mut scratch = CodecScratch::new();
         let mut options = EncodeOptions::new().with_scratch(&mut scratch);
         if let Some(seed) = seed {
@@ -241,6 +242,10 @@ fn check_block(
 ) {
     let wire = block.to_bytes();
     assert_eq!(block.compressed_bytes(), wire.len() as u64);
+    assert_eq!(
+        verify_block_checksum(&wire).expect("encoder output must pass checksum check"),
+        case.config.checksum()
+    );
     let decoded = FrseBlock::from_bytes(&wire, options).expect("encoder output must parse");
     assert_eq!(decoded.to_bytes(), wire, "wire form is not canonical");
     assert_eq!(decoded.anchor_mode(), block.anchor_mode());
@@ -280,7 +285,13 @@ fn check_block(
             "FrseBlockRef row {row_id}"
         );
     }
+    if case.config.checksum() {
+        block_ref
+            .verify_checksum()
+            .expect("checksummed block_ref must verify");
+    }
     assert_eq!(block_ref.as_block().unwrap().to_bytes(), wire);
+    assert_eq!(block_ref.to_owned_block().unwrap().to_bytes(), wire);
 }
 
 /// Every decode path on `block` must return `expected`, with `NULL` rows as zero bytes.
@@ -300,6 +311,28 @@ fn check_decodes(block: &FrseBlock, expected: &[Option<&[u8]>], case: &Case) {
         &offsets,
         (0..block.row_count()).map(bytes_of),
         "decode_all",
+    );
+
+    // Dirty-buffer `decode_all_into` check: bulk decode must zero trailing SIMD padding (P11.01).
+    let total_raw = block.total_raw_bytes() as usize;
+    let padded_len = total_raw + DECODE_BUFFER_PADDING as usize;
+    let mut dirty_out = vec![0xAAu8; padded_len];
+    let mut dirty_offsets = vec![u32::MAX; block.row_count() as usize + 1];
+    let written = block
+        .decode_all_into(&mut dirty_out, &mut dirty_offsets)
+        .expect("buffers are sized to decoded_buffer_len and row_count + 1");
+    assert_eq!(written as usize, total_raw);
+    assert!(
+        dirty_out[total_raw..padded_len]
+            .iter()
+            .all(|&byte| byte == 0),
+        "decode_all_into left non-zero padding bytes"
+    );
+    assert_rows(
+        &dirty_out,
+        &dirty_offsets,
+        (0..block.row_count()).map(bytes_of),
+        "decode_all_into",
     );
 
     let (start, end) = case.range;
