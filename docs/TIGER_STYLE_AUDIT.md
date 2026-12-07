@@ -108,28 +108,36 @@ commit `129c098` except: `if` lines with `&&`/`||` -1 (`packed_u8_group_eq_mask`
 `BIGRAM_FILTER_BITS / 64` array length). The assert script counts 364 at `129c098` as well, so the
 After-P10 value of 359 came from a slightly different script. The `#[allow]` and `max_*`/`MAX_*`
 rows were not re-measured: the deduplicating greps used here do not match the earlier method.
+"Final" is commit `b0f1ef9` (P2.10 and P14.01), measured with the same scripts as After P12/13.
+The clippy rows now come from plain `cargo clippy` (P14.01 turned the lints and thresholds on in
+`Cargo.toml`/`clippy.toml`, and P14.02 deleted `.clippy-strict/`); `integer_division` and
+`shadow_reuse` are still passed with `-W` for the audit only. The assert row is +1 from P2.10. The
+`usize`-field struct is `Radix64Estimate` (P4.11, added by P7.01). The deduplicated naming greps
+list 3 names each: `max_len` (quoted wire-spec field) and the `min_slice`/`max_slice` locals in
+`block/query/prune.rs` (P5.07); `SYMBOLS_MAX_RANGE`/`SYMBOLS_MAX_DEFAULT` (qualifier-last, matched
+by the regex) and `MAX_INLINE_VIEW_LEN` (quotes `arrow_data`'s constant in a doc comment).
 
-| Metric | Baseline | After P1 | After P2 | After P3 | After P4 | After P5 | After P6 | After P7 | After P8 | After P9 | After P10 | After P12/13 | Target | How to measure |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
-| Runtime asserts in library code | 6 (5 debug-only) | 22 (6 debug-only) + 11 `.expect` | 136 (4 debug-only) + 19 `.expect` | 149 (4 debug-only) + 30 `.expect` | — | — | — | 463 (3 debug-only) + 35 `.expect` | — | — | 359 (3 debug-only) + 33 `.expect` | 364 (3 debug-only) + 33 `.expect` | ≥ 2 × non-trivial fn count, on average | `grep -rcE '\b(debug_)?assert(_eq\|_ne)?!'`, excluding test modules |
-| Library functions | 758 | — | — | — | — | — | — | — | — | — | — | — | — | |
-| Functions over 70 lines | 68 | 57 | 61 | 61 | — | — | 56 | 0 | — | 6 (P7.05) | 0 | 0 | 0 | `CLIPPY_CONF_DIR=.clippy-strict cargo clippy -p frse -p frse-arrow --lib -- -W clippy::too_many_lines` |
-| Functions with ≥ 7 parameters | 26 | 43 | 43 | 43 | — | — | 0 | 0 | — | 0 | 0 | 0 | 0 | `CLIPPY_CONF_DIR=.clippy-strict cargo clippy -p frse -p frse-arrow --lib -- -W clippy::too_many_arguments` |
-| Structs with `usize` fields | 25 | — (P4.01) | — | — | 0 | — | 2 (P4.10) | 0 | — | — | — | — | 0 | P4.01 list |
-| Possibly truncating, wrapping, or sign-losing casts | 269 | 266 | 261 | 260 | 0 | — | 0 | — | — | 0 | 0 | 0 | 0 | `cargo clippy -p frse -p frse-arrow --lib -- -W clippy::cast_possible_truncation -W clippy::cast_possible_wrap -W clippy::cast_sign_loss` |
-| Integer divisions without stated intent | 57 | 57 | — | — | 62 (audited) | — | — | — | — | — | 56 | 57 | 0 (audited in P4.03) | `-W clippy::integer_division` |
-| Shadowed bindings (`unrelated` / `reuse`) | 6 / 44 | 6 / 47 | — | — | — | — | — | — | — | 0 / 44 | 0 / 44 | 0 / 44 | 0 / confusing sites cleaned | `-W clippy::shadow_unrelated` (`-W clippy::shadow_reuse` for audit only) |
-| `if` lines with `&&` or `\|\|` | 185 | 186 | — | — | — | — | — | — | 124 | 124 | 124 | 123 | Only commented short-circuit bounds checks or simple 2-term guards | P8 table |
-| `else if` | 75 | 75 | 76 | 76 | — | — | — | — | 46 | 46 | 47 | 47 | Every chain ends in a considered `else` (or `match`) | P8 table |
-| `if !` | 105 | 105 | — | — | — | — | — | — | 100 | 102 | 102 | 102 | Early-return guards and justified checks only | P8 table |
-| `saturating_*` calls | 37 | 37 | 36 | 11 (all commented) | — | — | — | — | — | — | 7 | 7 | Each one commented, or 0 | P3 list |
-| `unwrap_or*` / `.ok()` / `let _ =` | 40 | 33 | 32 | 23 (all commented or `?`) | — | — | — | — | — | — | 24 | 24 | Each one commented, or 0 | P3 list |
-| Bare `unreachable!()` (no message) | 22 | 22 | 0 | 0 | — | — | 0 | — | — | 0 | 0 | 0 | 0 | `grep -rn 'unreachable!()'` |
-| Lines over 100 columns (library) | 112 (99 comments, 13 code) | 107 | 108 | 106 | — | 84 | 82 | — | — | — | 76 | 0 | 0 | `awk 'length > 100'` |
-| Lines over 100 columns (tests) | 71 | 71 | 71 | 71 | — | 70 | 70 | — | — | — | 70 | 0 | 0 | Same |
-| Qualifier-first `max_*`/`min_*` identifiers | 50 | 48 | — | — | — | 4 (all wire-spec `max_len` in `detail:` strings) | — | — | — | — | — | — | 0 | `grep -oE '\b(max\|min)_[a-z0-9_]+'` |
-| Qualifier-first `MAX_*`/`MIN_*` constants | 15 | 15 | 16 | 16 | — | 0 (the regex reports 16, all `SYMBOLS_MAX_RANGE` / `SYMBOLS_MAX_DEFAULT`) | — | — | — | — | — | — | 0 | `grep -oE '\b[A-Z0-9_]*(MAX\|MIN)_[A-Z0-9_]+'` |
-| `#[allow(..)]` in library code | 3 | 3 | 3 | 3 | 4 | 5 (unchanged; the command counts 5 at `0e97642`) | 5 | 2 | — | — | 2 | — | 0 | `grep -rn '#\[allow'` |
+| Metric | Baseline | After P1 | After P2 | After P3 | After P4 | After P5 | After P6 | After P7 | After P8 | After P9 | After P10 | After P12/13 | Final | Target | How to measure |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| Runtime asserts in library code | 6 (5 debug-only) | 22 (6 debug-only) + 11 `.expect` | 136 (4 debug-only) + 19 `.expect` | 149 (4 debug-only) + 30 `.expect` | — | — | — | 463 (3 debug-only) + 35 `.expect` | — | — | 359 (3 debug-only) + 33 `.expect` | 364 (3 debug-only) + 33 `.expect` | 365 (3 debug-only) + 33 `.expect` | ≥ 2 × non-trivial fn count, on average | `grep -rcE '\b(debug_)?assert(_eq\|_ne)?!'`, excluding test modules |
+| Library functions | 758 | — | — | — | — | — | — | — | — | — | — | — | — | — | |
+| Functions over 70 lines | 68 | 57 | 61 | 61 | — | — | 56 | 0 | — | 6 (P7.05) | 0 | 0 | 0 | 0 | `cargo clippy -p frse -p frse-arrow --lib` (on since P14.01) |
+| Functions with ≥ 7 parameters | 26 | 43 | 43 | 43 | — | — | 0 | 0 | — | 0 | 0 | 0 | 0 | 0 | `cargo clippy -p frse -p frse-arrow --lib` (on since P14.01) |
+| Structs with `usize` fields | 25 | — (P4.01) | — | — | 0 | — | 2 (P4.10) | 0 | — | — | — | — | 1 (P4.11) | 0 | P4.01 list |
+| Possibly truncating, wrapping, or sign-losing casts | 269 | 266 | 261 | 260 | 0 | — | 0 | — | — | 0 | 0 | 0 | 0 | 0 | `cargo clippy -p frse -p frse-arrow --lib` (on since P14.01) |
+| Integer divisions without stated intent | 57 | 57 | — | — | 62 (audited) | — | — | — | — | — | 56 | 57 | 57 | 0 (audited in P4.03) | `-W clippy::integer_division` |
+| Shadowed bindings (`unrelated` / `reuse`) | 6 / 44 | 6 / 47 | — | — | — | — | — | — | — | 0 / 44 | 0 / 44 | 0 / 44 | 0 / 44 | 0 / confusing sites cleaned | `clippy::shadow_unrelated` on since P14.01 (`-W clippy::shadow_reuse` for audit only) |
+| `if` lines with `&&` or `\|\|` | 185 | 186 | — | — | — | — | — | — | 124 | 124 | 124 | 123 | 123 | Only commented short-circuit bounds checks or simple 2-term guards | P8 table |
+| `else if` | 75 | 75 | 76 | 76 | — | — | — | — | 46 | 46 | 47 | 47 | 47 | Every chain ends in a considered `else` (or `match`) | P8 table |
+| `if !` | 105 | 105 | — | — | — | — | — | — | 100 | 102 | 102 | 102 | 102 | Early-return guards and justified checks only | P8 table |
+| `saturating_*` calls | 37 | 37 | 36 | 11 (all commented) | — | — | — | — | — | — | 7 | 7 | 7 | Each one commented, or 0 | P3 list |
+| `unwrap_or*` / `.ok()` / `let _ =` | 40 | 33 | 32 | 23 (all commented or `?`) | — | — | — | — | — | — | 24 | 24 | 24 | Each one commented, or 0 | P3 list |
+| Bare `unreachable!()` (no message) | 22 | 22 | 0 | 0 | — | — | 0 | — | — | 0 | 0 | 0 | 0 | 0 | `grep -rn 'unreachable!()'` |
+| Lines over 100 columns (library) | 112 (99 comments, 13 code) | 107 | 108 | 106 | — | 84 | 82 | — | — | — | 76 | 0 | 0 | 0 | `awk 'length > 100'` |
+| Lines over 100 columns (tests) | 71 | 71 | 71 | 71 | — | 70 | 70 | — | — | — | 70 | 0 | 0 | 0 | Same |
+| Qualifier-first `max_*`/`min_*` identifiers | 50 | 48 | — | — | — | 4 (all wire-spec `max_len` in `detail:` strings) | — | — | — | — | — | — | 2 (P5.07) + 1 wire-spec `max_len` | 0 | `grep -oE '\b(max\|min)_[a-z0-9_]+'` |
+| Qualifier-first `MAX_*`/`MIN_*` constants | 15 | 15 | 16 | 16 | — | 0 (the regex reports 16, all `SYMBOLS_MAX_RANGE` / `SYMBOLS_MAX_DEFAULT`) | — | — | — | — | — | — | 0 (the regex reports 3: two qualifier-last names and a quoted Arrow constant) | 0 | `grep -oE '\b[A-Z0-9_]*(MAX\|MIN)_[A-Z0-9_]+'` |
+| `#[allow(..)]` in library code | 3 | 3 | 3 | 3 | 4 | 5 (unchanged; the command counts 5 at `0e97642`) | 5 | 2 | — | — | 2 | — | 0 (`f64_to_usize` uses `#[expect]`) | 0 | `grep -rn '#\[allow'` |
 
 ---
 
@@ -156,7 +164,7 @@ rows were not re-measured: the deduplicating greps used here do not match the ea
 - [x] **P0.04** Add `.clippy-strict/clippy.toml` (`too-many-lines-threshold = 70` and
   `too-many-arguments-threshold = 6`) so progress metrics can be measured with
   `CLIPPY_CONF_DIR=.clippy-strict` before turning the lints on in CI. Delete it in P14.02 once the
-  real thresholds match. (7b7428c)
+  real thresholds match. (7b7428c) Deleted in P14.02.
 
 ## Phase 1: Latent bugs and wrong behavior
 
@@ -541,11 +549,13 @@ getters). Do the specific items first, then the per-file density pass (P2.09).
   | [x] | `util/crc32c.rs` | 3 | 0 |
   | [x] | `block/query/mod.rs` | 2 | 0 |
   | [x] | `util/mod.rs` | 1 | 0 |
-- [ ] **P2.10** *(Found in P12)* `SymbolTable::decode_checked` (`codecs/symbol/decode.rs`) returns
+- [x] **P2.10** *(Found in P12)* `SymbolTable::decode_checked` (`codecs/symbol/decode.rs`) returns
   `CorruptBlock` "symbol payload decoded length does not match row length" when
   `target.len() < expected_len`. Its only caller (`block/wire.rs`, compressed anchor tables) sizes
   `target` to `expected_len + DECODE_BUFFER_PADDING`, so the branch is an internal invariant
   reported as a wire error, and its text names the wrong cause. Make it an `assert!` with a reason.
+  (f062cc8) No other caller exists, so no typed error is needed. No bench: the check runs once per
+  compressed anchor table at block load, not per row.
 
 ## Phase 3: Silent fallbacks
 
@@ -813,6 +823,12 @@ Tick each file when every site in it is resolved.
   (`block/encode/select.rs`, four fields) and `NeedleLenBounds` (`block/query/filter/eq.rs`).
   (58bbe1f) Both are `u64`; consumers widen once (`NeedleLenBounds::len_range`). A per-row `u64`
   compare in the `IN` filters cost Symbol `eq` 5-17% through code layout, so the loops keep `usize`.
+- [ ] **P4.11** (Finding, from P14.03) `Radix64Estimate::wire_len: usize`
+  (`block/encode/select.rs`) is a `usize` struct field added by the P7.01 split. Retype it to
+  `u64` like `ResidualEstimate::wire_bytes` (encode-time only, no bench needed). Also decide
+  whether the `Range<usize>` slice-range fields (`PackedRowPair::{left, right}` in
+  `block/radix_residual.rs`, `SampledChunks::chunk_bounds` in `block/encode/select.rs`) fall under
+  the rule; the metric script counts them too.
 
 ## Phase 5: Naming
 
@@ -946,6 +962,9 @@ Every later phase uses the new names; IDs above keep the old names, so look them
 - [ ] **P5.06** (Finding, from P5.04) Generic `offsets` parameters and locals (453 word hits in
   library code) are still unprefixed. Bare `offsets` now means byte offsets by convention; prefix
   the rest by what they index (`byte_offsets`, `bit_offset`) when touching those functions.
+- [ ] **P5.07** (Finding, from P14.03) `compute_zone_map_direct_raw` (`block/query/prune.rs`) binds
+  qualifier-first locals `min_slice` / `max_slice` (the bytes of the least and greatest row).
+  Rename them qualifier-last (for example `row_min` / `row_max`).
 
 ## Phase 6: Function shape and parameters
 
@@ -1202,7 +1221,7 @@ P9 scope issues, and P5 names. Tick it when it is ≤ 70 lines.
 Full baseline checklist (68 functions):
 
 | Done | Lines | Function | Location |
-|---|---:|---|---|
+|---|---:|---:|---|---|
 | [x] | 309 | `decode_whole_dictionary_simd` | `block/decode/whole_dictionary.rs:92` |
 | [x] | 144 | `select_anchor_mode` | `block/encode/select.rs:804` |
 | [x] | 132 | `estimate_framed_residuals_wire` | `block/encode/select.rs:341` |
@@ -1669,17 +1688,48 @@ the final cleanup & verification commit).*
 Turn each lint on in `[workspace.lints.clippy]` / `clippy.toml` once its phase has no hits left, so the
 codebase can't regress.
 
-- [ ] **P14.01** Enable finalized Clippy lints and thresholds:
-  - [ ] `too-many-lines-threshold = 70` (after P7)
-  - [ ] `too-many-arguments-threshold = 6` (after P6.01)
-  - [ ] `clippy::cast_possible_truncation`, `cast_possible_wrap`, `cast_sign_loss` (after P4.02)
-  - [ ] `clippy::shadow_unrelated` (after P9.01; `shadow_reuse` stays off)
-  - [ ] `clippy::fn_params_excessive_bools`, `clippy::struct_excessive_bools` (after P6.03)
-  - [ ] `clippy::missing_panics_doc` (after P12.05)
-  - [ ] `clippy::allow_attributes_without_reason` (after P7 removes library `#[allow]`s and NA.04 audits `frse-arrow` tests)
+- [x] **P14.01** Enable finalized Clippy lints and thresholds: (b0f1ef9)
+  - [x] `too-many-lines-threshold = 70` (after P7)
+  - [x] `too-many-arguments-threshold = 6` (after P6.01)
+  - [x] `clippy::cast_possible_truncation`, `cast_possible_wrap`, `cast_sign_loss` (after P4.02)
+  - [x] `clippy::shadow_unrelated` (after P9.01; `shadow_reuse` stays off)
+  - [x] `clippy::fn_params_excessive_bools`, `clippy::struct_excessive_bools` (after P6.03)
+  - [x] `clippy::missing_panics_doc` (after P12.05)
+  - [x] `clippy::allow_attributes_without_reason` (after P7 removes library `#[allow]`s and NA.04 audits `frse-arrow` tests)
   - *(Finalized off: `clippy::integer_division` stays off workspace-wide after P4.03 audit; `clippy::shadow_reuse` stays off.)*
-- [ ] **P14.02** Remove `.clippy-strict/` (P0.04).
-- [ ] **P14.03** Re-run a full audit, update [Progress metrics](#progress-metrics), and record what remains.
+  - Library code had no hits. The `--all-targets` hits were fixed in place: unit-test casts use
+    `util::narrow`, integration tests and bench setup use `try_from`, and three unit tests over
+    70 lines were split. Scoped `#[expect]`s, each with a reason: the three cast lints on
+    `benches/frse/parquet_codecs.rs` (the timed reference codecs truncate on purpose for
+    varint/zigzag), `f64 -> usize` in `corpus.rs` `zipf_idx` and in one `real.rs` statement, and
+    `too_many_arguments` on three `real.rs` bench drivers. Every other `#[allow]` became
+    `#[expect]`, so no `#[allow]` is left in `crates/`. The dev-only `official_baselines` crate
+    keeps its own `[lints]` (it needs `unsafe` for FFI) and dropped `expect_used = "warn"` to
+    match the workspace. CI runs the same `cargo clippy --workspace --all-targets --all-features
+    -- -D warnings`, so it enforces this lint set unchanged.
+- [x] **P14.02** Remove `.clippy-strict/` (P0.04). Its thresholds now live in `clippy.toml`, and the
+  Progress metrics commands use plain `cargo clippy`.
+- [x] **P14.03** Re-run a full audit, update [Progress metrics](#progress-metrics), and record what
+  remains. Measured at `b0f1ef9` (the "Final" column); new findings P4.11 and P5.07.
+
+### What remains
+
+Open items after Phase 14. None of them breaks the enabled lints.
+
+- **P2.09** `config.rs` and `errors.rs` sit outside the four subsystems and did not get the pass.
+- **P4.07** Name `PhraseIndex::overflow_span`'s `(start, count)` tuple (hot path; needs a bench).
+- **P4.08** Find why `7_Utf8Multibyte` `starts_with` is layout-sensitive; then take the counter.
+- **P4.11** Retype `Radix64Estimate::wire_len` to `u64`, and decide on `Range<usize>` struct fields.
+- **P5.06** Prefix the remaining generic `offsets` names when touching those functions.
+- **P5.07** Rename the qualifier-first `min_slice` / `max_slice` locals in `prune.rs`.
+- **P10.07** Encode-time allocation that could use scratch (deferred, optional).
+- **P10.08** Per-call packed-needle `Vec`s in the radix filters.
+- **P10.09** A mid-size `filter_in` tier between the linear scan and SipHash.
+- **P10.10** Bench coverage for the scalar row APIs, the remaining filters, and `frse-arrow`.
+- **Not yet audited:** integration tests (NA.01), benches (NA.02, where the cast `#[expect]`s
+  above live), fuzz targets (NA.03), and `frse-arrow` tests (NA.04). Clippy now checks the first
+  two and the last for the enabled lints (`fuzz/` is its own workspace and only gets
+  `cargo check`), but none of the four has had the Tiger Style review.
 
 ## Accepted deviations (no work)
 
@@ -1718,3 +1768,4 @@ These were outside the Dec 6 audit. Audit them before calling this done.
 - [ ] **NA.03** `fuzz/fuzz_targets/*` (4 targets): check that every wire-reading entry point has a
   target, and that the round-trip target exercises the pair assertions added in P2.04.
 - [ ] **NA.04** `crates/frse-arrow` tests (`lib.rs:635+`, including the `#[allow(..)]` at `:636`).
+  Its lint attribute now carries a reason and is an `#[expect]` (P14.01).
