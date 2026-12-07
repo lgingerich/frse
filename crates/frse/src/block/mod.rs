@@ -1144,7 +1144,7 @@ impl FrseBlock {
     pub fn symbol_width(&self) -> SymbolWidth {
         self.symbol_table
             .as_deref()
-            .map_or(SymbolWidth::U8, |symbol_table| symbol_table.width)
+            .map_or(SymbolWidth::U8, |symbol_table| symbol_table.width())
     }
 
     /// Number of symbols in this block's phrase dictionary (`0` if unused).
@@ -1153,7 +1153,7 @@ impl FrseBlock {
     pub fn symbol_count(&self) -> u16 {
         self.symbol_table
             .as_deref()
-            .map_or(0, |symbol_table| symbol_table.symbol_count)
+            .map_or(0, |symbol_table| symbol_table.symbol_count())
     }
 
     /// Returns `true` if this block omits its dictionary on the wire because it references a

@@ -143,16 +143,19 @@ pub(crate) const fn symbol_table_capacity(width: SymbolWidth, symbol_count: usiz
 /// `U8`, `{16, 64, 256, 512, 1024, 2048, 4096}` for `U12`) enabling zero-bounds-check safe-Rust
 /// indexing.
 #[derive(Debug, Clone)]
+///
+/// Fields are private: every table is built by [`SymbolTable::new`], which asserts the shape
+/// invariants the decode tables rely on.
 pub(crate) struct SymbolTable {
-    pub(crate) width: SymbolWidth,
+    width: SymbolWidth,
     /// Power-of-two padded phrase lengths (`0` when empty) for zero-bounds-check lookup.
-    pub(crate) lens_pad: Vec<u8>,
+    lens_pad: Vec<u8>,
     /// Power-of-two padded 16B-stride phrase entries (`0` when empty).
-    pub(crate) table16: Vec<[u8; 16]>,
+    table16: Vec<[u8; 16]>,
     /// Number of active symbols (`<= 256` for `U8`, `<= SYMBOLS_MAX` for `U12`).
-    pub(crate) symbol_count: u16,
+    symbol_count: u16,
     /// Maximum phrase length present in this dictionary (`0` if empty, else `1..=16`).
-    pub(crate) len_max: u8,
+    len_max: u8,
 }
 
 /// Borrowed compressed symbol token stream paired with its [`SymbolTable`] and per-row token
@@ -249,16 +252,76 @@ impl SeedDictionary {
 }
 
 impl SymbolTable {
+    /// The one constructor. Asserts the O(1) shape invariants: at most `SYMBOLS_MAX` symbols
+    /// (256 for `U8`), both tables padded to the width's capacity tier, and `len_max` in
+    /// `1..=16` exactly when the table is non-empty.
+    ///
+    /// The per-phrase rules (no empty phrase, `len_max` equals the real maximum) cost a scan of
+    /// the table: the wire reader already rejects violations with typed errors, and the trainer
+    /// asserts them via `assert_wire_rules`, so they are not repeated here.
+    #[must_use]
+    pub(crate) fn new(
+        width: SymbolWidth,
+        lens_pad: Vec<u8>,
+        table16: Vec<[u8; 16]>,
+        symbol_count: u16,
+        len_max: u8,
+    ) -> Self {
+        let count = usize::from(symbol_count);
+        assert!(
+            count <= SYMBOLS_MAX,
+            "a symbol table holds at most SYMBOLS_MAX phrases"
+        );
+        if width == SymbolWidth::U8 {
+            assert!(count <= 256, "U8 symbol codes are one byte");
+        }
+        let capacity = symbol_table_capacity(width, count);
+        assert_eq!(
+            lens_pad.len(),
+            capacity,
+            "lens_pad is padded to the width's capacity tier"
+        );
+        assert_eq!(
+            table16.len(),
+            capacity,
+            "table16 is padded to the width's capacity tier"
+        );
+        assert!(
+            len_max <= PHRASE_LEN_MAX,
+            "a symbol phrase fits one 16-byte table entry"
+        );
+        assert_eq!(
+            count == 0,
+            len_max == 0,
+            "len_max is 0 exactly when the table is empty"
+        );
+        Self {
+            width,
+            lens_pad,
+            table16,
+            symbol_count,
+            len_max,
+        }
+    }
+
     /// Empty stub dictionary (zero heap allocation).
     #[must_use]
     pub(crate) fn empty() -> Self {
-        Self {
-            width: SymbolWidth::U8,
-            lens_pad: Vec::new(),
-            table16: Vec::new(),
-            symbol_count: 0,
-            len_max: 0,
-        }
+        Self::new(SymbolWidth::U8, Vec::new(), Vec::new(), 0, 0)
+    }
+
+    /// Symbol code width.
+    #[inline(always)]
+    #[must_use]
+    pub(crate) const fn width(&self) -> SymbolWidth {
+        self.width
+    }
+
+    /// Number of active symbols.
+    #[inline(always)]
+    #[must_use]
+    pub(crate) const fn symbol_count(&self) -> u16 {
+        self.symbol_count
     }
 
     /// Allocated padded table capacity (`0` if empty, `256` for `U8`, or a power-of-two tier

@@ -362,7 +362,7 @@ impl FrseBlock {
 
         Ok(Self::assemble(
             rows,
-            settings.config.checksum,
+            settings.config.checksum(),
             BlockContents {
                 total_raw_bytes: total_raw,
                 symbol_table: final_symbol_table,
@@ -463,7 +463,7 @@ impl FrseBlock {
         assert_framed_totals(&row_out_offsets, row_count, total_raw_bytes);
         Self::assemble(
             rows,
-            settings.config.checksum,
+            settings.config.checksum(),
             BlockContents {
                 total_raw_bytes: narrow(total_raw_bytes),
                 symbol_table: final_symbol_table,
@@ -580,7 +580,7 @@ impl FrseBlock {
         assert_framed_totals(&row_out_offsets, row_count, total_raw_bytes);
         Self::assemble(
             rows,
-            settings.config.checksum,
+            settings.config.checksum(),
             BlockContents {
                 total_raw_bytes: narrow(total_raw_bytes),
                 symbol_table: final_symbol_table,
@@ -704,7 +704,7 @@ fn encode_prefix_frame_payload<'a, R: RowSource<'a>>(
     } else {
         choice.wire_overhead()
     };
-    let wire_compressed = if choice.symbol_table().symbol_count > 0
+    let wire_compressed = if choice.symbol_table().symbol_count() > 0
         && !anchor_data.is_empty()
         && choice.encoder().covers_all_bytes(anchor_data)
     {
@@ -870,7 +870,8 @@ fn compress_anchors_standalone(
     }
     if let Some(seed_dictionary) = settings.seed {
         let encoder = seed_dictionary.encoder();
-        if seed_dictionary.symbol_table.symbol_count > 0 && encoder.covers_all_bytes(anchor_data) {
+        if seed_dictionary.symbol_table.symbol_count() > 0 && encoder.covers_all_bytes(anchor_data)
+        {
             let mut compressed = Vec::with_capacity(anchor_data.len());
             encoder.encode(anchor_data, &mut compressed);
             return if SEED_FINGERPRINT_BYTES + compressed.len() < anchor_data.len() {
@@ -890,7 +891,7 @@ fn compress_anchors_standalone(
     }
     let (symbol_table, encoder) =
         SymbolTable::train_scaled(&anchor_slices, 0, settings.config, scratch);
-    if symbol_table.symbol_count > 0 {
+    if symbol_table.symbol_count() > 0 {
         let mut compressed = Vec::with_capacity(anchor_data.len());
         encoder.encode(anchor_data, &mut compressed);
         if symbol_table.wire_len() + compressed.len() < anchor_data.len() {

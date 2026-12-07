@@ -235,13 +235,13 @@ impl SymbolTable {
             offset += phrase_len;
         }
 
-        Ok(Self {
+        Ok(Self::new(
             width,
             lens_pad,
             table16,
-            symbol_count: narrow(symbol_count),
+            narrow(symbol_count),
             len_max,
-        })
+        ))
     }
 
     /// Validate a continuous per-row symbol stream (`offsets` holds token offsets) against every

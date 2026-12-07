@@ -222,8 +222,8 @@ impl RadixResidual {
             }) => RadixSimdRegisters::Skeleton {
                 nibble: NibbleSimdRegisters::load(simd, alphabet),
                 skeleton: SkeletonSimdRegisters::load(simd, skeleton),
-                packed_len: skeleton.variable_len.div_ceil(2),
-                total_len: skeleton.total_len,
+                packed_len: skeleton.variable_len().div_ceil(2),
+                total_len: skeleton.total_len(),
             },
         }
     }
@@ -349,7 +349,7 @@ impl RadixResidual {
                 {
                     target[..raw.len()].copy_from_slice(raw);
                 } else if packed_len == 0 && residual_len == total_len {
-                    target[..total_len].copy_from_slice(&skeleton.template_bytes[..total_len]);
+                    target[..total_len].copy_from_slice(&skeleton.template_bytes()[..total_len]);
                 } else {
                     assert!(
                         residual_len == 0 || !copy_exception,
@@ -370,7 +370,7 @@ impl RadixResidual {
                 Self::SkeletonNibble16(SkeletonResidual {
                     skeleton, offsets, ..
                 }) => {
-                    let packed_len = usize::from(skeleton.variable_len).div_ceil(2);
+                    let packed_len = usize::from(skeleton.variable_len()).div_ceil(2);
                     let (start, end) = skeleton_row_span(offsets.as_deref(), packed_len, row_id);
                     start == end
                 }
@@ -421,7 +421,7 @@ impl RadixResidual {
                 exceptions,
                 ..
             }) => {
-                let packed_variable_len = usize::from(skeleton.variable_len).div_ceil(2);
+                let packed_variable_len = usize::from(skeleton.variable_len()).div_ceil(2);
                 let (left_start, left_end) =
                     skeleton_row_span(offsets.as_deref(), packed_variable_len, left_row_id);
                 let (right_start, right_end) =

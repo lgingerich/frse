@@ -663,14 +663,14 @@ impl<'a> FrseBlockRef<'a> {
                 clean_payload: Some(raw_payload),
                 ..
             } => {
-                let row_len = u32::from(skeleton.total_len);
+                let row_len = u32::from(skeleton.total_len());
                 let total_len = row_len as usize;
                 if output.len() < total_len {
                     return Err(RowError::buffer_too_small(u64::from(row_len)).into());
                 }
-                let skeleton_packed_len = usize::from(skeleton.variable_len).div_ceil(2);
+                let skeleton_packed_len = usize::from(skeleton.variable_len()).div_ceil(2);
                 if skeleton_packed_len == 0 {
-                    output[..total_len].copy_from_slice(&skeleton.template_bytes[..total_len]);
+                    output[..total_len].copy_from_slice(&skeleton.template_bytes()[..total_len]);
                     return Ok(Some(row_len));
                 }
                 let packed_start = row_id as usize * skeleton_packed_len;
@@ -840,7 +840,8 @@ fn parse_direct_borrowed_metadata<'a>(
             let row_lens = BorrowedPackedU32::borrow(&mut reader, row_count)?;
             let clean_payload = if !flags.has_exceptions && !has_nulls {
                 let payload_len = u64::from(reader.read_u32_le()?);
-                let expected = u64::from(row_count) * u64::from(skeleton.variable_len.div_ceil(2));
+                let expected =
+                    u64::from(row_count) * u64::from(skeleton.variable_len().div_ceil(2));
                 if payload_len != expected {
                     return Err(CodecError::CorruptBlock {
                         detail: "clean skeleton payload length mismatch",

@@ -353,7 +353,7 @@ impl SymbolTable {
         let present = scan.present;
         let total_raw = target_raw_bytes.max(u64_to_usize(scan.scanned_raw));
         let distinct_bytes: usize = present.iter().map(|word| word.count_ones() as usize).sum();
-        let symbols_max = usize::from(config.symbols_max);
+        let symbols_max = usize::from(config.symbols_max());
         let block_capacity = (total_raw / 40).clamp(256, SYMBOLS_MAX);
         let allow_u12 = symbols_max > 256 && block_capacity > 256 && total_raw >= U12_RAW_BYTES_MIN;
         let split_sample = collect_training_and_validation_samples(
@@ -361,7 +361,7 @@ impl SymbolTable {
             extra,
             &scan,
             total_raw,
-            config.train_rounds,
+            config.train_rounds(),
             allow_u12,
         );
         let train_samples = &split_sample.train;
@@ -380,7 +380,7 @@ impl SymbolTable {
             train_samples,
             present,
             distinct_bytes: narrow(distinct_bytes),
-            rounds: config.train_rounds,
+            rounds: config.train_rounds(),
             total_raw: total_raw as u64,
             train_scale,
             eval_samples,
@@ -1438,13 +1438,13 @@ fn build_final_table(
         len_max = len_max.max(1);
     }
 
-    let symbol_table = Arc::new(SymbolTable {
+    let symbol_table = Arc::new(SymbolTable::new(
         width,
         lens_pad,
         table16,
-        symbol_count: narrow(symbol_count),
+        narrow(symbol_count),
         len_max,
-    });
+    ));
     symbol_table.assert_wire_rules();
     let encoder = SymbolEncoder::from_symbol_table(Arc::clone(&symbol_table));
     (symbol_table, encoder)

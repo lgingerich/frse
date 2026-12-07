@@ -122,9 +122,9 @@ const TRAIN_ROUNDS_DEFAULT: u8 = 4;
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CodecConfig {
-    pub(crate) symbols_max: u16,
-    pub(crate) train_rounds: u8,
-    pub(crate) checksum: bool,
+    symbols_max: u16,
+    train_rounds: u8,
+    checksum: bool,
 }
 
 impl Default for CodecConfig {

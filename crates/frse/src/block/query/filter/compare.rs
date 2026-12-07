@@ -626,8 +626,8 @@ fn filter_compare_direct_skeleton(
         "filter_compare_inner answers an empty bound before scanning rows"
     );
     let first_bound_byte = bound[0];
-    let first_is_constant = (skeleton.constant_mask & 1) != 0;
-    let constant_first_byte = skeleton.template_bytes[0];
+    let first_is_constant = (skeleton.constant_mask() & 1) != 0;
+    let constant_first_byte = skeleton.template_bytes()[0];
     if first_is_constant && constant_first_byte != first_bound_byte {
         if op.matches(constant_first_byte.cmp(&first_bound_byte)) {
             active_rows.fill(output_bitmap);
@@ -647,11 +647,11 @@ fn filter_compare_direct_skeleton(
     }
     let mut row_buffer = [0u8; 64];
     assert!(
-        usize::from(skeleton.total_len) <= row_buffer.len(),
+        usize::from(skeleton.total_len()) <= row_buffer.len(),
         "skeleton rows are at most 64 bytes, so one stack buffer holds a decoded row"
     );
-    let total_len = usize::from(skeleton.total_len);
-    let packed_variable_len = usize::from(skeleton.variable_len).div_ceil(2);
+    let total_len = usize::from(skeleton.total_len());
+    let packed_variable_len = usize::from(skeleton.variable_len()).div_ceil(2);
     dispatch!(Level::new(), simd => {
         let nibble_registers = NibbleSimdRegisters::load(simd, alphabet);
         let skeleton_registers = SkeletonSimdRegisters::load(simd, skeleton);
@@ -664,7 +664,7 @@ fn filter_compare_direct_skeleton(
                     && exceptions
                         .and_then(|exception_store| exception_store.get(narrow(row_index)))
                         .is_none()
-                    && op.matches(skeleton.template_bytes[..total_len].cmp(bound))
+                    && op.matches(skeleton.template_bytes()[..total_len].cmp(bound))
                 {
                     set_bit(output_bitmap, row_index);
                 }
@@ -673,7 +673,7 @@ fn filter_compare_direct_skeleton(
             let first_row_byte = if first_is_constant {
                 constant_first_byte
             } else {
-                alphabet.digit_bytes[usize::from(payload[payload_start] & 0x0F)]
+                alphabet.digit_bytes()[usize::from(payload[payload_start] & 0x0F)]
             };
             let matched = match first_row_byte.cmp(&first_bound_byte) {
                 Ordering::Less => less_matches,

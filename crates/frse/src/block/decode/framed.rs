@@ -670,8 +670,8 @@ fn decode_framed_direct(
             payload,
             exceptions,
         })) => {
-            let skeleton_packed_len = usize::from(skeleton.variable_len).div_ceil(2);
-            let total_len = usize::from(skeleton.total_len);
+            let skeleton_packed_len = usize::from(skeleton.variable_len()).div_ceil(2);
+            let total_len = usize::from(skeleton.total_len());
             let offsets_ref = offsets.as_deref();
             dispatch!(Level::new(), simd => {
                 let nibble_registers = NibbleSimdRegisters::load(simd, alphabet);
@@ -690,7 +690,7 @@ fn decode_framed_direct(
                     } else if skeleton_packed_len == 0
                         && row_len(row_out_offsets, row_index) == total_len
                     {
-                        target[..total_len].copy_from_slice(&skeleton.template_bytes[..total_len]);
+                        target[..total_len].copy_from_slice(&skeleton.template_bytes()[..total_len]);
                     }
                 });
             });
@@ -744,7 +744,7 @@ fn decode_direct_symbol(
                     row_out_offsets[split3] as usize,
                 ],
             );
-            match symbol_table.width {
+            match symbol_table.width() {
                 SymbolWidth::U8 => {
                     symbol_table.decode_four_quarter_u8(
                         simd,
@@ -953,8 +953,8 @@ fn decode_prefix_skeleton_entry(
     } = skeleton_residual;
     let (alphabet, skeleton, offsets): (&Alphabet16, &SkeletonTemplate, Option<&[u32]>) =
         (alphabet, skeleton, offsets.as_deref());
-    let skeleton_packed_len = usize::from(skeleton.variable_len).div_ceil(2);
-    let total_len = usize::from(skeleton.total_len);
+    let skeleton_packed_len = usize::from(skeleton.variable_len()).div_ceil(2);
+    let total_len = usize::from(skeleton.total_len());
     dispatch!(Level::new(), simd => {
         let nibble_registers = NibbleSimdRegisters::load(simd, alphabet);
         let skeleton_registers = SkeletonSimdRegisters::load(simd, skeleton);
@@ -978,7 +978,7 @@ fn decode_prefix_skeleton_entry(
                         );
                     } else if skeleton_packed_len == 0 && residual_len == total_len {
                         residual_target[..total_len]
-                            .copy_from_slice(&skeleton.template_bytes[..total_len]);
+                            .copy_from_slice(&skeleton.template_bytes()[..total_len]);
                     }
                 },
             );
@@ -1475,7 +1475,7 @@ fn decode_prefix_symbol_batched<S: Simd>(
             token_offsets[batch_end3] as usize,
         );
 
-        match symbol_table.width {
+        match symbol_table.width() {
             SymbolWidth::U8 => {
                 symbol_table.decode_four_quarter_u8(
                     simd,
@@ -1670,7 +1670,7 @@ pub(super) fn decode_symbol_tokens<S: Simd>(
         end: token_end,
     } = tokens;
     if target.len() >= residual_len + 16 {
-        match symbol_table.width {
+        match symbol_table.width() {
             SymbolWidth::U8 => {
                 symbol_table.decode_u8_single(simd, &payload[token_start..token_end], target);
             }
@@ -1679,7 +1679,7 @@ pub(super) fn decode_symbol_tokens<S: Simd>(
             }
         }
     } else {
-        match symbol_table.width {
+        match symbol_table.width() {
             SymbolWidth::U8 => {
                 symbol_table.finish_u8_safe(&payload[token_start..token_end], target, 0)
             }

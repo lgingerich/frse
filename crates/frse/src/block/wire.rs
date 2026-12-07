@@ -727,7 +727,7 @@ fn write_residuals_wire(
                 }) => {
                     let raw_len = match offsets {
                         Some(row_offsets) => row_offsets[row_count] as usize,
-                        None => row_count * usize::from(skeleton.variable_len).div_ceil(2),
+                        None => row_count * usize::from(skeleton.variable_len()).div_ceil(2),
                     };
                     (raw_len, payload.as_slice())
                 }
@@ -775,7 +775,7 @@ fn read_symbol_table_or_seed(
         ))
     } else if flags.needs_symbol_table() {
         let symbol_table = SymbolTable::read_wire(reader)?;
-        if symbol_table.symbol_count == 0 {
+        if symbol_table.symbol_count() == 0 {
             return Err(CodecError::CorruptBlock {
                 detail: "SymbolTable required by header flags is empty",
             });
@@ -1339,8 +1339,8 @@ fn next_exception_index(
     row_index: usize,
 ) -> Option<usize> {
     let exception_table = exceptions?;
-    if *exception_cursor < exception_table.row_ids.len()
-        && exception_table.row_ids[*exception_cursor] as usize == row_index
+    if *exception_cursor < exception_table.row_ids().len()
+        && exception_table.row_ids()[*exception_cursor] as usize == row_index
     {
         let current = *exception_cursor;
         *exception_cursor += 1;
@@ -1474,13 +1474,13 @@ fn read_residual_offsets_and_len(
             let RadixWireHeader::SkeletonNibble16 { skeleton, .. } = &codecs.radix_header else {
                 unreachable!("SkeletonNibble16 always parses SkeletonTemplate header")
             };
-            if skeleton.variable_len == 0 {
+            if skeleton.variable_len() == 0 {
                 return Err(CodecError::CorruptBlock {
                     detail: "skeleton template has zero variable positions",
                 });
             }
-            let skeleton_packed_len = usize::from(skeleton.variable_len).div_ceil(2);
-            let total_len = usize::from(skeleton.total_len);
+            let skeleton_packed_len = usize::from(skeleton.variable_len()).div_ceil(2);
+            let total_len = usize::from(skeleton.total_len());
             if exceptions.is_none() && layout.validity.is_none() {
                 for row_index in 0..layout.row_count() {
                     if residual_len(row_index) != total_len {
@@ -1668,7 +1668,7 @@ fn build_validated_residuals(
                 unreachable!("SkeletonNibble16 always parses SkeletonTemplate header")
             };
             let digits = alphabet.digits();
-            let variable_len = usize::from(skeleton.variable_len);
+            let variable_len = usize::from(skeleton.variable_len());
             let skeleton_packed_len = variable_len.div_ceil(2);
             validate_radix_rows(
                 layout,

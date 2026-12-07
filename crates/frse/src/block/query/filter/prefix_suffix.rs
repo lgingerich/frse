@@ -238,7 +238,7 @@ impl FrseBlock {
                 exceptions,
             })) => {
                 if alphabet.covers(prefix_needle) {
-                    let first_nibble = alphabet.inverse[usize::from(prefix_needle[0])];
+                    let first_nibble = alphabet.inverse()[usize::from(prefix_needle[0])];
                     let mut packed_prefix = Vec::with_capacity(needle_len.div_ceil(2));
                     alphabet.encode(prefix_needle, &mut packed_prefix);
                     // Floor: an odd prefix ends in a half byte, compared separately.
@@ -306,7 +306,7 @@ impl FrseBlock {
         let exceptions = exceptions.as_deref();
         let needle_len = prefix_needle.len();
         if alphabet.covers(prefix_needle) {
-            let first_digit = alphabet.inverse[usize::from(prefix_needle[0])];
+            let first_digit = alphabet.inverse()[usize::from(prefix_needle[0])];
             // Floor: whole 4-digit groups pack into 3 bytes; the tail is compared separately.
             let full_bytes = (needle_len / 4) * 3;
             let tail_start = needle_len & !3;
@@ -420,22 +420,22 @@ fn filter_starts_with_direct_skeleton(
     let offsets = offsets.as_deref();
     let exceptions = exceptions.as_deref();
     let needle_len = prefix_needle.len();
-    let total_len = usize::from(skeleton.total_len);
+    let total_len = usize::from(skeleton.total_len());
     let normal_possible = needle_len <= total_len
         && (0..needle_len).all(|position| {
-            if ((skeleton.constant_mask >> position) & 1) != 0 {
-                skeleton.template_bytes[position] == prefix_needle[position]
+            if ((skeleton.constant_mask() >> position) & 1) != 0 {
+                skeleton.template_bytes()[position] == prefix_needle[position]
             } else {
-                alphabet.inverse[usize::from(prefix_needle[position])] != NO_DIGIT
+                alphabet.inverse()[usize::from(prefix_needle[position])] != NO_DIGIT
             }
         });
     if normal_possible {
-        let first_nibble = alphabet.inverse[usize::from(prefix_needle[0])];
-        let first_is_variable = (skeleton.constant_mask & 1) == 0;
-        let packed_variable_len = usize::from(skeleton.variable_len).div_ceil(2);
+        let first_nibble = alphabet.inverse()[usize::from(prefix_needle[0])];
+        let first_is_variable = (skeleton.constant_mask() & 1) == 0;
+        let packed_variable_len = usize::from(skeleton.variable_len()).div_ceil(2);
         let mut row_buffer = [0u8; 64];
         assert!(
-            usize::from(skeleton.total_len) <= row_buffer.len(),
+            usize::from(skeleton.total_len()) <= row_buffer.len(),
             "skeleton rows are at most 64 bytes, so one stack buffer holds a decoded row"
         );
         dispatch!(Level::new(), simd => {
@@ -481,7 +481,7 @@ fn skeleton_suffix_possible(
     alphabet: &Alphabet16,
     suffix_needle: &[u8],
 ) -> bool {
-    let total_len = usize::from(skeleton.total_len);
+    let total_len = usize::from(skeleton.total_len());
     let suffix_len = suffix_needle.len();
     if suffix_len > total_len {
         return false;
@@ -489,10 +489,10 @@ fn skeleton_suffix_possible(
     let suffix_start = total_len - suffix_len;
     (0..suffix_len).all(|offset| {
         let position = suffix_start + offset;
-        if ((skeleton.constant_mask >> position) & 1) != 0 {
-            skeleton.template_bytes[position] == suffix_needle[offset]
+        if ((skeleton.constant_mask() >> position) & 1) != 0 {
+            skeleton.template_bytes()[position] == suffix_needle[offset]
         } else {
-            alphabet.inverse[usize::from(suffix_needle[offset])] != NO_DIGIT
+            alphabet.inverse()[usize::from(suffix_needle[offset])] != NO_DIGIT
         }
     })
 }
@@ -524,12 +524,12 @@ fn filter_ends_with_direct_skeleton(
     } = residual;
     let suffix_len = suffix_needle.len();
     if skeleton_suffix_possible(skeleton, alphabet, suffix_needle) {
-        let total_len = usize::from(skeleton.total_len);
-        let packed_variable_len = usize::from(skeleton.variable_len).div_ceil(2);
+        let total_len = usize::from(skeleton.total_len());
+        let packed_variable_len = usize::from(skeleton.variable_len()).div_ceil(2);
         let offsets_ref = offsets.as_deref();
         let mut row_buffer = [0u8; 64];
         assert!(
-            usize::from(skeleton.total_len) <= row_buffer.len(),
+            usize::from(skeleton.total_len()) <= row_buffer.len(),
             "skeleton rows are at most 64 bytes, so one stack buffer holds a decoded row"
         );
         dispatch!(Level::new(), simd => {

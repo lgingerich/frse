@@ -16,7 +16,6 @@ use crate::codecs::radix::{
     Alphabet16, Alphabet64, RadixExceptions, RadixSample, discover_radix64_sample,
 };
 use crate::codecs::symbol::{SymbolEncoder, SymbolScratchSlot, SymbolTable};
-use crate::config::CodecConfig;
 use crate::util::bytes::{lcp_len, mask_popcount};
 use crate::util::input::RowSource;
 use crate::util::wire::{
@@ -456,7 +455,7 @@ fn estimate_framed_residuals_wire<'s>(
                 let meta_bytes = Alphabet16::WIRE_LEN + skeleton.wire_len();
                 let payload_bytes = match offsets {
                     Some(row_offsets) => row_offsets[residual_rows.len()] as usize,
-                    None => residual_rows.len() * usize::from(skeleton.variable_len).div_ceil(2),
+                    None => residual_rows.len() * usize::from(skeleton.variable_len()).div_ceil(2),
                 };
                 radix_wire_estimate(meta_bytes, payload_bytes, exceptions.as_deref(), scale)
             }
@@ -596,7 +595,7 @@ fn estimate_anchor_payload_wire(
         (&owned_choice, extra)
     };
 
-    if choice.symbol_table().symbol_count > 0 && choice.encoder().covers_all_bytes(&flat) {
+    if choice.symbol_table().symbol_count() > 0 && choice.encoder().covers_all_bytes(&flat) {
         let mut compressed = Vec::with_capacity(flat.len());
         choice.encoder().encode(&flat, &mut compressed);
         let compressed_full = symbol_table_extra + scale_bytes(compressed.len(), anchor_scale);
@@ -1013,11 +1012,12 @@ pub(super) fn select_anchor_mode<'a>(
     let probe_config = if full_block_eval {
         *settings.config
     } else {
-        CodecConfig {
-            symbols_max: settings.config.symbols_max.min(1024),
-            train_rounds: settings.config.train_rounds.min(3),
-            ..*settings.config
-        }
+        // Lowering an in-range value toward a bound inside the range keeps it in range.
+        settings
+            .config
+            .with_symbols_max(settings.config.symbols_max().min(1024))
+            .and_then(|config| config.with_train_rounds(settings.config.train_rounds().min(3)))
+            .expect("min(1024) and min(3) stay inside SYMBOLS_MAX_RANGE and TRAIN_ROUNDS_RANGE")
     };
     let probe_settings = EncodeSettings {
         config: &probe_config,

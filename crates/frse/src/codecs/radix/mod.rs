@@ -36,9 +36,12 @@ pub(crate) const NO_DIGIT: u8 = u8::MAX;
 /// Bounded `N`-byte alphabet (`16` for 4-bit nibbles, `64` for 6-bit radix) with inverse LUT
 /// (`255` = absent).
 #[derive(Debug, Clone)]
+///
+/// Fields are private: [`Alphabet::from_parts`] is the one constructor and asserts that `inverse`
+/// agrees with `digit_bytes`.
 pub(crate) struct Alphabet<const N: usize> {
-    pub(crate) digit_bytes: [u8; N],
-    pub(crate) inverse: [u8; 256],
+    digit_bytes: [u8; N],
+    inverse: [u8; 256],
 }
 
 pub(crate) type Alphabet16 = Alphabet<16>;
@@ -48,6 +51,26 @@ impl<const N: usize> Alphabet<N> {
     /// Bytes [`Self::write_wire`] writes: the `N` digit bytes.
     pub(crate) const WIRE_LEN: usize = N;
 
+    /// The one constructor. Asserts (O(256), once per alphabet) that every mapped byte's
+    /// `inverse` entry names a digit that decodes back to that byte.
+    fn from_parts(digit_bytes: [u8; N], inverse: [u8; 256]) -> Self {
+        for (byte, &digit) in inverse.iter().enumerate() {
+            if digit != NO_DIGIT {
+                assert_eq!(
+                    digit_bytes
+                        .get(usize::from(digit))
+                        .map(|&digit_byte| usize::from(digit_byte)),
+                    Some(byte),
+                    "inverse maps each alphabet byte to a digit that decodes back to it"
+                );
+            }
+        }
+        Self {
+            digit_bytes,
+            inverse,
+        }
+    }
+
     #[must_use]
     pub(crate) fn from_digit_bytes(digit_bytes: [u8; N]) -> Self {
         let mut inverse = [NO_DIGIT; 256];
@@ -56,10 +79,21 @@ impl<const N: usize> Alphabet<N> {
                 inverse[usize::from(byte)] = narrow(digit);
             }
         }
-        Self {
-            digit_bytes,
-            inverse,
-        }
+        Self::from_parts(digit_bytes, inverse)
+    }
+
+    /// Digit index -> byte.
+    #[inline(always)]
+    #[must_use]
+    pub(crate) const fn digit_bytes(&self) -> &[u8; N] {
+        &self.digit_bytes
+    }
+
+    /// Byte -> digit index ([`NO_DIGIT`] when the byte is not in the alphabet).
+    #[inline(always)]
+    #[must_use]
+    pub(crate) const fn inverse(&self) -> &[u8; 256] {
+        &self.inverse
     }
 
     #[must_use]
@@ -78,10 +112,7 @@ impl<const N: usize> Alphabet<N> {
                 digit += 1;
             }
         }
-        Self {
-            digit_bytes,
-            inverse,
-        }
+        Self::from_parts(digit_bytes, inverse)
     }
 
     /// True iff every byte in `slice` belongs to this alphabet.
@@ -260,14 +291,51 @@ impl PackedAlphabet for Alphabet64 {
 #[derive(Debug, Clone)]
 pub(crate) struct RadixExceptions {
     /// Strictly ascending row IDs (`1 <= row_ids.len() <= row_count`).
-    pub(crate) row_ids: Vec<u32>,
+    row_ids: Vec<u32>,
     /// Prefix-sum byte offsets into `data` (`row_ids.len() + 1`).
-    pub(crate) offsets: Vec<u32>,
+    offsets: Vec<u32>,
     /// Concatenated raw residual bytes for each exception row.
-    pub(crate) data: Vec<u8>,
+    data: Vec<u8>,
 }
 
 impl RadixExceptions {
+    /// The one constructor. Asserts the O(1) shape invariants: at least one exception, one
+    /// offset per row plus a leading `0`, and the last offset at `data.len()`.
+    ///
+    /// Ascending `row_ids` and monotonic `offsets` take a scan: the encoder produces both by
+    /// construction (rows in order, offsets as running lengths) and the wire reader rejects
+    /// violations with typed errors, so they are not repeated here.
+    #[must_use]
+    pub(crate) fn new(row_ids: Vec<u32>, offsets: Vec<u32>, data: Vec<u8>) -> Self {
+        assert!(
+            !row_ids.is_empty(),
+            "an exception table exists only when some row is an exception"
+        );
+        assert_eq!(
+            offsets.len(),
+            row_ids.len() + 1,
+            "one data offset per exception row plus the end"
+        );
+        assert_eq!(offsets[0], 0, "exception data offsets start at 0");
+        assert_eq!(
+            offsets[row_ids.len()] as usize,
+            data.len(),
+            "the last exception data offset is the data length"
+        );
+        Self {
+            row_ids,
+            offsets,
+            data,
+        }
+    }
+
+    /// Strictly ascending exception row ids.
+    #[inline]
+    #[must_use]
+    pub(crate) fn row_ids(&self) -> &[u32] {
+        &self.row_ids
+    }
+
     #[inline]
     #[must_use]
     pub(crate) fn len(&self) -> usize {
@@ -351,25 +419,24 @@ impl RadixExceptions {
         let offsets = read_packed_u32_lens(reader, exception_count)?;
         let total_bytes = offsets[exception_count] as usize;
         let data = reader.read_bytes(total_bytes)?.to_vec();
-        Ok(Self {
-            row_ids,
-            offsets,
-            data,
-        })
+        Ok(Self::new(row_ids, offsets, data))
     }
 }
 
 /// Fixed-length skeleton template: constant delimiter bytes at fixed positions plus variable
 /// payload positions packed via [`Alphabet16`] (4 bits/char).
 #[derive(Debug, Clone)]
+///
+/// Fields are private: [`SkeletonTemplate::from_parts`] is the one constructor, asserts the
+/// reader's rules, and derives the scatter tables.
 pub(crate) struct SkeletonTemplate {
-    pub(crate) total_len: u8,
-    pub(crate) template_bytes: [u8; 64],
-    pub(crate) constant_mask: u64,
-    pub(crate) variable_len: u8,
-    pub(crate) variable_positions: [u8; 64],
-    pub(crate) output_source_indices: [[u8; 16]; 4],
-    pub(crate) output_constant_values: [[u8; 16]; 4],
+    total_len: u8,
+    template_bytes: [u8; 64],
+    constant_mask: u64,
+    variable_len: u8,
+    variable_positions: [u8; 64],
+    output_source_indices: [[u8; 16]; 4],
+    output_constant_values: [[u8; 16]; 4],
 }
 
 impl SkeletonTemplate {
@@ -424,6 +491,34 @@ impl SkeletonTemplate {
             output_source_indices,
             output_constant_values,
         }
+    }
+
+    /// Row length in bytes (`1..=64`).
+    #[inline(always)]
+    #[must_use]
+    pub(crate) const fn total_len(&self) -> u8 {
+        self.total_len
+    }
+
+    /// Template row: constant bytes at `constant_mask` positions, zero elsewhere.
+    #[inline(always)]
+    #[must_use]
+    pub(crate) const fn template_bytes(&self) -> &[u8; 64] {
+        &self.template_bytes
+    }
+
+    /// One bit per row byte that is a constant delimiter.
+    #[inline(always)]
+    #[must_use]
+    pub(crate) const fn constant_mask(&self) -> u64 {
+        self.constant_mask
+    }
+
+    /// Number of variable (packed) positions per row.
+    #[inline(always)]
+    #[must_use]
+    pub(crate) const fn variable_len(&self) -> u8 {
+        self.variable_len
     }
 
     /// Exact [`Self::write_wire`] size.
@@ -871,11 +966,8 @@ mod tests {
 
     #[test]
     fn radix_exceptions_wire_roundtrip_and_rejects_unsorted() {
-        let exceptions = RadixExceptions {
-            row_ids: vec![2, 17, 40],
-            offsets: vec![0, 3, 3, 7],
-            data: b"N/Anull".to_vec(),
-        };
+        let exceptions =
+            RadixExceptions::new(vec![2, 17, 40], vec![0, 3, 3, 7], b"N/Anull".to_vec());
         let mut wire = Vec::new();
         exceptions.write_wire(&mut wire);
         assert_eq!(wire.len(), exceptions.wire_len());
@@ -888,11 +980,9 @@ mod tests {
         assert_eq!(roundtrip.get(3), None);
 
         // Unsorted row_ids must be rejected.
-        let unsorted = RadixExceptions {
-            row_ids: vec![10, 5],
-            offsets: vec![0, 1, 2],
-            data: b"ab".to_vec(),
-        };
+        // `new` leaves ordering to the encoder and reader, so this builds a table only the
+        // reader rejects.
+        let unsorted = RadixExceptions::new(vec![10, 5], vec![0, 1, 2], b"ab".to_vec());
         let mut bad_wire = Vec::new();
         unsorted.write_wire(&mut bad_wire);
         let mut bad_reader = WireReader::new(&bad_wire);

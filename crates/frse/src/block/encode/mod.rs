@@ -90,7 +90,7 @@ impl FrseBlock {
             return Self::finish_direct(
                 rows,
                 total_raw_bytes,
-                config.checksum,
+                config.checksum(),
                 row_out_offsets,
                 ResidualData::Empty,
                 None,

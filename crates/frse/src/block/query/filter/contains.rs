@@ -181,7 +181,7 @@ impl FrseBlock {
                 };
                 let (token_start, token_end) =
                     (offsets[row_index] as usize, offsets[row_index + 1] as usize);
-                let matched = match symbol_table.width {
+                let matched = match symbol_table.width() {
                     SymbolWidth::U8 => {
                         nfa_filter.scan_u8(&payload[token_start..token_end], initial_state)
                     }
@@ -315,20 +315,20 @@ fn filter_contains_direct_skeleton(
     let offsets = offsets.as_deref();
     let exceptions = exceptions.as_deref();
     let needle_len = needle.len();
-    let total_len = usize::from(skeleton.total_len);
+    let total_len = usize::from(skeleton.total_len());
     let possible = needle_len <= total_len
         && needle.iter().all(|&byte| {
-            alphabet.inverse[usize::from(byte)] != NO_DIGIT || skeleton.has_constant_byte(byte)
+            alphabet.inverse()[usize::from(byte)] != NO_DIGIT || skeleton.has_constant_byte(byte)
         });
     if possible {
         let has_delim = needle.iter().any(|&byte| skeleton.has_constant_byte(byte));
         let nibble_covered = alphabet.covers(needle);
         let mut row_buffer = [0u8; 64];
         assert!(
-            usize::from(skeleton.total_len) <= row_buffer.len(),
+            usize::from(skeleton.total_len()) <= row_buffer.len(),
             "skeleton rows are at most 64 bytes, so one stack buffer holds a decoded row"
         );
-        let variable_len = usize::from(skeleton.variable_len);
+        let variable_len = usize::from(skeleton.variable_len());
         let packed_variable_len = variable_len.div_ceil(2);
         dispatch!(Level::new(), simd => {
             let nibble_registers = NibbleSimdRegisters::load(simd, alphabet);
@@ -343,7 +343,7 @@ fn filter_contains_direct_skeleton(
                         && exceptions
                             .and_then(|exception_store| exception_store.get(narrow(row_index)))
                             .is_none()
-                        && slice_contains(&skeleton.template_bytes[..total_len], needle)
+                        && slice_contains(&skeleton.template_bytes()[..total_len], needle)
                     {
                         set_bit(output_bitmap, row_index);
                     }

@@ -234,11 +234,11 @@ pub(crate) fn encode_with_pfor_exceptions<'a, R: RowSource<'a>>(
         shrink_if_oversized(&mut exception_ids);
         shrink_if_oversized(&mut exception_offsets);
         shrink_if_oversized(&mut exception_data);
-        Some(Box::new(RadixExceptions {
-            row_ids: exception_ids,
-            offsets: exception_offsets,
-            data: exception_data,
-        }))
+        Some(Box::new(RadixExceptions::new(
+            exception_ids,
+            exception_offsets,
+            exception_data,
+        )))
     };
     let exception_wire = exceptions.as_deref().map_or(0, RadixExceptions::wire_len);
     let wire_bytes: u64 = narrow(payload.len() + exception_wire);

@@ -93,7 +93,7 @@ impl FrseBlock {
             return Self::finish_direct(
                 rows,
                 0,
-                settings.config.checksum,
+                settings.config.checksum(),
                 row_out_offsets,
                 ResidualData::Empty,
                 None,
@@ -105,7 +105,7 @@ impl FrseBlock {
             return Self::finish_direct(
                 rows,
                 total_raw_bytes,
-                settings.config.checksum,
+                settings.config.checksum(),
                 row_out_offsets,
                 radix4_residuals,
                 None,
@@ -119,7 +119,7 @@ impl FrseBlock {
                     return Self::finish_direct(
                         rows,
                         total_raw_bytes,
-                        settings.config.checksum,
+                        settings.config.checksum(),
                         row_out_offsets,
                         radix64_residuals,
                         None,
@@ -151,7 +151,7 @@ impl FrseBlock {
         Self::finish_direct(
             rows,
             total_raw_bytes,
-            settings.config.checksum,
+            settings.config.checksum(),
             row_out_offsets,
             residual_data,
             seed_fingerprint,
@@ -238,7 +238,7 @@ pub(super) fn try_encode_radix4<'a, R: RowSource<'a>>(
     match candidate {
         Radix4Candidate::SkeletonNibble16 { alphabet, skeleton } => {
             let valid_count = rows.len() - rows.null_count();
-            let per_row = usize::from(skeleton.variable_len).div_ceil(2);
+            let per_row = usize::from(skeleton.variable_len()).div_ceil(2);
             let sizes = PforSizes {
                 total_raw_bytes: narrow(total_raw_bytes),
                 payload_estimate: narrow(valid_count * per_row),

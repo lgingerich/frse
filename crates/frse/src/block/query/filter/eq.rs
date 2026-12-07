@@ -246,7 +246,7 @@ impl FrseBlock {
                     return true;
                 }
                 let verdicts = symbol_table.build_eq_verdicts(needle);
-                if verdicts[..usize::from(symbol_table.symbol_count)]
+                if verdicts[..usize::from(symbol_table.symbol_count())]
                     .iter()
                     .all(|&verdict| verdict == Verdict::Reject)
                 {
@@ -559,8 +559,8 @@ fn filter_eq_direct_skeleton(
     let offsets = offsets.as_deref();
     let exceptions = exceptions.as_deref();
     if skeleton.matches_row(needle, alphabet) {
-        let packed_variable_len = usize::from(skeleton.variable_len).div_ceil(2);
-        let total_len = usize::from(skeleton.total_len);
+        let packed_variable_len = usize::from(skeleton.variable_len()).div_ceil(2);
+        let total_len = usize::from(skeleton.total_len());
         let mut packed = Vec::with_capacity(packed_variable_len);
         skeleton.encode(needle, alphabet, &mut packed);
         active_rows.for_each(|row_index| {
