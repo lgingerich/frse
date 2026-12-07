@@ -1035,6 +1035,34 @@ fn unpack_deltas_checked(
     Ok((has_zero, delta_max))
 }
 
+/// Check a packed group's widest delta `delta_max`: it must use the top bit of `bit_width`
+/// (minimal width; `width_detail` names the group kind in the error), and `value_min + delta_max`
+/// must fit `width`.
+fn check_group_delta_max(
+    value_min: u32,
+    bit_width: u8,
+    delta_max: u32,
+    width: PackedWidth,
+    width_detail: &'static str,
+) -> Result<(), CodecError> {
+    if (delta_max >> (u32::from(bit_width) - 1)) == 0 {
+        return Err(CodecError::CorruptBlock {
+            detail: width_detail,
+        });
+    }
+    let Some(group_max) = value_min.checked_add(delta_max) else {
+        return Err(CodecError::CorruptBlock {
+            detail: "packed integer value overflow",
+        });
+    };
+    if group_max > width.value_max() {
+        return Err(CodecError::CorruptBlock {
+            detail: "packed integer value exceeds type range",
+        });
+    }
+    Ok(())
+}
+
 /// Unpack and canonically validate one FOR mini-block group (`1 <= group_len <= 64`) into
 /// `out[..group_len]`.
 fn unpack_group_checked(
@@ -1043,7 +1071,6 @@ fn unpack_group_checked(
     width: PackedWidth,
     out: &mut [u32; PACKED_GROUP_SIZE],
 ) -> Result<(), CodecError> {
-    let value_max_limit = width.value_max();
     let ParsedGroup {
         value_min,
         bit_width,
@@ -1065,21 +1092,13 @@ fn unpack_group_checked(
                 detail: "non-canonical sparse packed integer group: zero exception delta",
             });
         }
-        if (delta_max >> (u32::from(bit_width) - 1)) == 0 {
-            return Err(CodecError::CorruptBlock {
-                detail: "non-canonical sparse packed integer group: width not minimal",
-            });
-        }
-        let Some(group_max) = value_min.checked_add(delta_max) else {
-            return Err(CodecError::CorruptBlock {
-                detail: "packed integer value overflow",
-            });
-        };
-        if group_max > value_max_limit {
-            return Err(CodecError::CorruptBlock {
-                detail: "packed integer value exceeds type range",
-            });
-        }
+        check_group_delta_max(
+            value_min,
+            bit_width,
+            delta_max,
+            width,
+            "non-canonical sparse packed integer group: width not minimal",
+        )?;
         out[..group_len].fill(value_min);
         let mut previous_index: Option<usize> = None;
         for (position, &raw_index) in indices.iter().enumerate() {
@@ -1108,21 +1127,13 @@ fn unpack_group_checked(
             detail: "non-canonical packed integer group: base is not the minimum",
         });
     }
-    if (delta_max >> (u32::from(bit_width) - 1)) == 0 {
-        return Err(CodecError::CorruptBlock {
-            detail: "non-canonical packed integer group: width not minimal",
-        });
-    }
-    let Some(group_max) = value_min.checked_add(delta_max) else {
-        return Err(CodecError::CorruptBlock {
-            detail: "packed integer value overflow",
-        });
-    };
-    if group_max > value_max_limit {
-        return Err(CodecError::CorruptBlock {
-            detail: "packed integer value exceeds type range",
-        });
-    }
+    check_group_delta_max(
+        value_min,
+        bit_width,
+        delta_max,
+        width,
+        "non-canonical packed integer group: width not minimal",
+    )?;
     if value_min != 0 {
         for slot in &mut out[..group_len] {
             *slot += value_min;

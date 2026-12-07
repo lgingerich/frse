@@ -1057,26 +1057,8 @@ fn read_prefix_frame(
                     detail: "missing Stride8Prefix anchor table",
                 });
             };
-            assert_eq!(
-                anchors.count(),
-                row_count.div_ceil(STRIDE8_ROWS),
-                "read_anchor_table_check_count pins one Stride8Prefix anchor per 8 rows"
-            );
-            let prefix_lens = read_packed_u16_slice(reader, row_count)?;
-            for (row_index, &raw_prefix_len) in prefix_lens.iter().enumerate() {
-                let prefix_len = usize::from(raw_prefix_len);
-                let anchor_len = anchors.len_of(row_index >> STRIDE8_ROW_SHIFT);
-                if prefix_len > row_len(row_out_offsets, row_index) {
-                    return Err(CodecError::CorruptBlock {
-                        detail: "Stride8Prefix row prefix length exceeds row length",
-                    });
-                }
-                if prefix_len > anchor_len {
-                    return Err(CodecError::CorruptBlock {
-                        detail: "Stride8Prefix row prefix length exceeds anchor length",
-                    });
-                }
-            }
+            let prefix_lens =
+                read_stride8_prefix_lens(reader, &anchors, row_count, row_out_offsets)?;
             Ok(Some(PrefixFrame {
                 anchors,
                 index: PrefixIndex::Stride8 { prefix_lens },
@@ -1088,31 +1070,13 @@ fn read_prefix_frame(
                     detail: "missing PrefixDictionary anchor table",
                 });
             };
-            assert!(anchors.count() >= 1, "check_count keeps anchor 0 for NULLs");
-            assert!(
-                anchors.count() <= PREFIX_DICTIONARY_PREFIXES_MAX + 1,
-                "read_anchor_table_check_count keeps every anchor id addressable by one byte"
-            );
-            let row_anchors = reader.read_bytes(row_count)?.to_vec();
-            let anchor_count = anchors.count();
-            for (row_index, &raw_anchor_id) in row_anchors.iter().enumerate() {
-                let anchor_id = usize::from(raw_anchor_id);
-                if anchor_id >= anchor_count {
-                    return Err(CodecError::CorruptBlock {
-                        detail: "PrefixDictionary row anchor ID out of bounds",
-                    });
-                }
-                if !is_valid_bit(validity_ref, row_index) && anchor_id != 0 {
-                    return Err(CodecError::CorruptBlock {
-                        detail: "PrefixDictionary NULL row must reference anchor 0",
-                    });
-                }
-                if anchors.len_of(anchor_id) > row_len(row_out_offsets, row_index) {
-                    return Err(CodecError::CorruptBlock {
-                        detail: "PrefixDictionary row prefix length exceeds row length",
-                    });
-                }
-            }
+            let row_anchors = read_prefix_dictionary_row_anchors(
+                reader,
+                &anchors,
+                row_count,
+                validity_ref,
+                row_out_offsets,
+            )?;
             Ok(Some(PrefixFrame {
                 anchors,
                 index: PrefixIndex::Dictionary { row_anchors },
@@ -1123,6 +1087,74 @@ fn read_prefix_frame(
             unreachable!("from_bytes takes the WholeDictionary path before reading a prefix frame")
         }
     }
+}
+
+/// Read and validate a `Stride8Prefix` block's per-row prefix lengths: each fits both its row and
+/// its group's anchor.
+fn read_stride8_prefix_lens(
+    reader: &mut WireReader<'_>,
+    anchors: &AnchorTable,
+    row_count: usize,
+    row_out_offsets: &[u32],
+) -> Result<Vec<u16>, CodecError> {
+    assert_eq!(
+        anchors.count(),
+        row_count.div_ceil(STRIDE8_ROWS),
+        "read_anchor_table_check_count pins one Stride8Prefix anchor per 8 rows"
+    );
+    let prefix_lens = read_packed_u16_slice(reader, row_count)?;
+    for (row_index, &raw_prefix_len) in prefix_lens.iter().enumerate() {
+        let prefix_len = usize::from(raw_prefix_len);
+        let anchor_len = anchors.len_of(row_index >> STRIDE8_ROW_SHIFT);
+        if prefix_len > row_len(row_out_offsets, row_index) {
+            return Err(CodecError::CorruptBlock {
+                detail: "Stride8Prefix row prefix length exceeds row length",
+            });
+        }
+        if prefix_len > anchor_len {
+            return Err(CodecError::CorruptBlock {
+                detail: "Stride8Prefix row prefix length exceeds anchor length",
+            });
+        }
+    }
+    Ok(prefix_lens)
+}
+
+/// Read and validate a `PrefixDictionary` block's per-row anchor ids: each is in bounds, `0` for a
+/// `NULL` row, and names an anchor no longer than its row.
+fn read_prefix_dictionary_row_anchors(
+    reader: &mut WireReader<'_>,
+    anchors: &AnchorTable,
+    row_count: usize,
+    validity_ref: Option<&[u8]>,
+    row_out_offsets: &[u32],
+) -> Result<Vec<u8>, CodecError> {
+    assert!(anchors.count() >= 1, "check_count keeps anchor 0 for NULLs");
+    assert!(
+        anchors.count() <= PREFIX_DICTIONARY_PREFIXES_MAX + 1,
+        "read_anchor_table_check_count keeps every anchor id addressable by one byte"
+    );
+    let row_anchors = reader.read_bytes(row_count)?.to_vec();
+    let anchor_count = anchors.count();
+    for (row_index, &raw_anchor_id) in row_anchors.iter().enumerate() {
+        let anchor_id = usize::from(raw_anchor_id);
+        if anchor_id >= anchor_count {
+            return Err(CodecError::CorruptBlock {
+                detail: "PrefixDictionary row anchor ID out of bounds",
+            });
+        }
+        if !is_valid_bit(validity_ref, row_index) && anchor_id != 0 {
+            return Err(CodecError::CorruptBlock {
+                detail: "PrefixDictionary NULL row must reference anchor 0",
+            });
+        }
+        if anchors.len_of(anchor_id) > row_len(row_out_offsets, row_index) {
+            return Err(CodecError::CorruptBlock {
+                detail: "PrefixDictionary row prefix length exceeds row length",
+            });
+        }
+    }
+    Ok(row_anchors)
 }
 
 fn write_anchor_table(anchors: &AnchorTable, out: &mut impl WireSink) {

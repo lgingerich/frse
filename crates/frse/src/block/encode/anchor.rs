@@ -192,16 +192,22 @@ fn sort_whole_dictionary_anchors(dedup: &mut WholeDictionaryDedup) {
     dedup.anchor_offsets = sorted_offsets;
 }
 
+/// Most distinct values a `WholeDictionary` block of `row_count` rows may hold before encode
+/// falls back to another mode: no cap below `WHOLE_DICTIONARY_FALLBACK_ROWS_MIN` rows.
+fn whole_dictionary_distinct_max(row_count: usize) -> usize {
+    if row_count >= WHOLE_DICTIONARY_FALLBACK_ROWS_MIN {
+        (row_count * WHOLE_DICTIONARY_DISTINCT_PERCENT_MAX) / 100
+    } else {
+        usize::MAX
+    }
+}
+
 impl FrseBlock {
     fn deduplicate_whole_dictionary_rows<'a, R: RowSource<'a>>(
         rows: &R,
     ) -> Option<WholeDictionaryDedup> {
         let row_count = rows.len();
-        let distinct_max = if row_count >= WHOLE_DICTIONARY_FALLBACK_ROWS_MIN {
-            (row_count * WHOLE_DICTIONARY_DISTINCT_PERCENT_MAX) / 100
-        } else {
-            usize::MAX
-        };
+        let distinct_max = whole_dictionary_distinct_max(row_count);
         let mut anchor_data = Vec::new();
         let mut anchor_offsets = Vec::with_capacity(512);
         anchor_offsets.push(0u32);

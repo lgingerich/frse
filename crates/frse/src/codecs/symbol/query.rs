@@ -828,6 +828,18 @@ fn scan_symbol_verdicts_row(
     }
 }
 
+/// The phrase of the token at `*token_index`, advancing `*token_index` past it.
+#[inline(always)]
+fn next_phrase<'a>(
+    symbol_table: &'a SymbolTable,
+    payload: &[u8],
+    token_index: &mut usize,
+) -> &'a [u8] {
+    let phrase = symbol_table.phrase(symbol_code_at(symbol_table, payload, *token_index));
+    *token_index += 1;
+    phrase
+}
+
 /// Exact decoded-byte equality between two compressed `Symbol` token ranges `left` and `right`.
 ///
 /// Fast-skips identical aligned tokens without dictionary lookups (preserving word-wise speed on
@@ -880,29 +892,21 @@ pub(crate) fn symbol_streams_eq(
                     if left_position == left_end || right_position == right_end {
                         return left_position == left_end && right_position == right_end;
                     }
-                    left_phrase =
-                        symbol_table.phrase(symbol_code_at(symbol_table, payload, left_position));
-                    right_phrase =
-                        symbol_table.phrase(symbol_code_at(symbol_table, payload, right_position));
-                    left_position += 1;
-                    right_position += 1;
+                    left_phrase = next_phrase(symbol_table, payload, &mut left_position);
+                    right_phrase = next_phrase(symbol_table, payload, &mut right_position);
                 }
             }
             (true, false) => {
                 if left_position == left_end {
                     return false;
                 }
-                left_phrase =
-                    symbol_table.phrase(symbol_code_at(symbol_table, payload, left_position));
-                left_position += 1;
+                left_phrase = next_phrase(symbol_table, payload, &mut left_position);
             }
             (false, true) => {
                 if right_position == right_end {
                     return false;
                 }
-                right_phrase =
-                    symbol_table.phrase(symbol_code_at(symbol_table, payload, right_position));
-                right_position += 1;
+                right_phrase = next_phrase(symbol_table, payload, &mut right_position);
             }
             // Both phrases have bytes left: compare them below.
             (false, false) => {}

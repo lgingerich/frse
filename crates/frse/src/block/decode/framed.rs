@@ -1472,10 +1472,7 @@ fn decode_prefix_symbol_batched<S: Simd>(
                 (row3..batch_end3, &mut *quarter3.output, &mut offset3),
             ],
         );
-        row0 = batch_end0;
-        row1 = batch_end1;
-        row2 = batch_end2;
-        row3 = batch_end3;
+        (row0, row1, row2, row3) = (batch_end0, batch_end1, batch_end2, batch_end3);
     }
 
     decode_prefix_symbol_batched_tail(
