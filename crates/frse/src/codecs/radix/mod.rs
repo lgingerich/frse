@@ -146,6 +146,7 @@ impl<const N: usize> Alphabet<N> {
             seen[usize::from(digit_bytes[digits])] = true;
             digits += 1;
         }
+        assert!(digits >= 1, "the first digit byte is never a duplicate");
         if digit_bytes[digits..].iter().any(|&byte| byte != 0) {
             return Err(CodecError::CorruptBlock {
                 detail: "alphabet has non-zero entries after first duplicate",
@@ -391,6 +392,15 @@ impl RadixExceptions {
 
     /// Everything [`Self::write_wire`] writes except the trailing data bytes.
     fn write_wire_parts(row_ids: &[u32], offsets: &[u32], out: &mut impl WireSink) {
+        assert!(
+            !row_ids.is_empty(),
+            "an exception table is written only when some row is an exception"
+        );
+        assert_eq!(
+            offsets.len(),
+            row_ids.len() + 1,
+            "one data offset per exception row plus the end"
+        );
         out.write_u32_le(narrow(row_ids.len()));
         write_packed_u32_slice(row_ids, out);
         write_packed_u32_lens(offsets, out);
@@ -481,6 +491,11 @@ impl SkeletonTemplate {
                 variable_len += 1;
             }
         }
+        assert_eq!(
+            variable_len,
+            usize::from(total_len) - constant_mask.count_ones() as usize,
+            "every non-constant position below total_len is a variable position"
+        );
 
         Self {
             total_len,

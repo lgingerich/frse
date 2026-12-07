@@ -114,10 +114,14 @@ pub enum SymbolWidth {
 #[inline]
 #[must_use]
 pub(crate) const fn symbol_table_capacity(width: SymbolWidth, symbol_count: usize) -> usize {
+    assert!(
+        symbol_count <= SYMBOLS_MAX,
+        "the wire reader rejects and the trainer evicts larger dictionaries before sizing"
+    );
     if symbol_count == 0 {
         return 0;
     }
-    match width {
+    let capacity = match width {
         SymbolWidth::U8 => 256,
         SymbolWidth::U12 => {
             if symbol_count <= 16 {
@@ -136,7 +140,12 @@ pub(crate) const fn symbol_table_capacity(width: SymbolWidth, symbol_count: usiz
                 SYMBOLS_MAX
             }
         }
-    }
+    };
+    assert!(
+        capacity >= symbol_count,
+        "the tier covers every symbol code (U8 tables hold at most 256)"
+    );
+    capacity
 }
 
 /// Zero-escape phrase dictionary with power-of-two padded 16B-stride L1d decode tables (`256` for
@@ -216,6 +225,13 @@ impl SeedDictionary {
     #[must_use]
     pub fn train(sample_rows: &[&[u8]], config: &CodecConfig) -> Self {
         let (symbol_table, encoder) = SymbolTable::train_seed(sample_rows, config);
+        if symbol_table.width == SymbolWidth::U12 {
+            let every_byte: Vec<u8> = (0..=u8::MAX).collect();
+            assert!(
+                encoder.covers_all_bytes(&every_byte),
+                "U12 seeds carry all 256 single-byte fallbacks so unseen bytes never escape"
+            );
+        }
         let fingerprint = symbol_table.fingerprint();
         Self {
             symbol_table,

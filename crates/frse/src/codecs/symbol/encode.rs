@@ -155,7 +155,15 @@ impl SymbolEncoder {
                 if let Some(code) = pending {
                     push_u12_single(code, out);
                 }
+                assert_eq!(
+                    out.len(),
+                    self.symbol_table.payload_byte_len(total_tokens as usize),
+                    "U12 tokens pack 12 bits each, so the payload is ceil(1.5 * tokens) bytes"
+                );
             }
+        }
+        if source.is_empty() {
+            assert!(out.is_empty(), "an empty source encodes to no tokens");
         }
     }
 
@@ -175,6 +183,15 @@ impl SymbolEncoder {
         payload: &mut Vec<u8>,
         scratch: Option<&mut SymbolScratchSlot>,
     ) {
+        // Offsets are computed from `payload.len()` (`U8`) or a token count starting at 0 (`U12`).
+        assert!(
+            row_token_offsets.is_empty(),
+            "callers pass a fresh offsets buffer so offsets start at token 0"
+        );
+        assert!(
+            payload.is_empty(),
+            "callers pass a fresh payload buffer so offsets count only this block's tokens"
+        );
         with_symbol_scratch(scratch, |symbol_scratch| {
             let lut: &mut [u16] = &mut symbol_scratch.index_scratch.short2;
             for &(key, code) in &self.short2_entries {
@@ -218,6 +235,17 @@ impl SymbolEncoder {
                 }
             }
         });
+        assert_eq!(
+            row_token_offsets.len(),
+            rows.len() + 1,
+            "one token offset per row plus the end offset"
+        );
+        let total_tokens = row_token_offsets[rows.len()] as usize;
+        assert_eq!(
+            payload.len(),
+            self.symbol_table.payload_byte_len(total_tokens),
+            "the payload holds exactly the packed tokens the end offset counts"
+        );
     }
 
     /// Write-side pair of the reader's `code < symbol_count` check: `u16::MAX` from `single`

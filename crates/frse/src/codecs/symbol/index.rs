@@ -245,6 +245,14 @@ impl PhraseIndex {
         symbol_table: &SymbolTable,
         long_symbols: &mut [(u8, u16)],
     ) -> Self {
+        assert!(
+            symbol_table.symbol_count > 0,
+            "SymbolEncoder::from_symbol_table returns early for an empty table"
+        );
+        assert!(
+            long_symbols.len() <= usize::from(symbol_table.symbol_count),
+            "long symbols are a subset of the table's symbols"
+        );
         let bucket_count: usize = if symbol_table.symbol_count <= 256 {
             512
         } else if symbol_table.symbol_count <= 1024 {
@@ -281,6 +289,10 @@ impl PhraseIndex {
         table_bytes: &[u8],
         symbol_slices: &[PhraseSpan],
     ) {
+        assert!(
+            symbol_slices.len() <= SYMBOLS_MAX,
+            "the trainer holds at most SYMBOLS_MAX phrases, so ids fit a 12-bit code"
+        );
         scratch.clear_short2();
         for &bucket_u16 in &scratch.used3 {
             let bucket = usize::from(bucket_u16);
@@ -327,6 +339,14 @@ impl PhraseIndex {
             );
         }
         self.finalize_overflow(&mut scratch.overflow_pending);
+        assert!(
+            scratch.used2.len() <= symbol_slices.len(),
+            "each 2-byte phrase marks at most one short2 key"
+        );
+        assert!(
+            scratch.used3.len() <= scratch.long_symbols.len(),
+            "each long phrase occupies at most one new hash3 bucket"
+        );
     }
 
     #[inline]
@@ -358,6 +378,10 @@ impl PhraseIndex {
     }
 
     fn finalize_overflow(&mut self, overflow_pending: &mut [(u16, HashSlot)]) {
+        assert!(
+            self.overflow.is_empty(),
+            "overflow spans index from 0, so callers start from a cleared overflow list"
+        );
         if overflow_pending.is_empty() {
             return;
         }
@@ -378,6 +402,11 @@ impl PhraseIndex {
             self.overflow_span[bucket] = (narrow(start), narrow(count));
             self.hash3[bucket][3].has_overflow = true;
         }
+        assert_eq!(
+            self.overflow.len(),
+            overflow_pending.len(),
+            "every pending overflow slot lands in exactly one bucket span"
+        );
     }
 
     #[inline(never)]

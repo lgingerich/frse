@@ -175,7 +175,19 @@ pub(crate) fn radix64_beats_ceiling<'a, R: RowSource<'a>>(
             exception_offsets.push(narrow(exception_data_bytes));
         }
     }
+    assert!(
+        narrow::<u64, _>(exception_ids.len()) <= budget.rows_max,
+        "budget.admits caps the exception rows"
+    );
+    assert!(
+        narrow::<u64, _>(exception_data_bytes) <= budget.bytes_max,
+        "budget.admits caps the exception bytes"
+    );
     let exception_wire = if exception_ids.is_empty() {
+        assert!(
+            exception_offsets.is_empty(),
+            "the leading offset is pushed with the first exception"
+        );
         0
     } else {
         RadixExceptions::wire_len_of(&exception_ids, &exception_offsets, exception_data_bytes)
@@ -226,6 +238,19 @@ pub(crate) fn encode_with_pfor_exceptions<'a, R: RowSource<'a>>(
         }
     }
     offsets.push(narrow(payload.len()));
+    assert_eq!(
+        offsets.len(),
+        rows.len() + 1,
+        "one payload offset per row plus the end"
+    );
+    assert!(
+        narrow::<u64, _>(exception_ids.len()) <= budget.rows_max,
+        "budget.admits caps the exception rows"
+    );
+    assert!(
+        narrow::<u64, _>(exception_data.len()) <= budget.bytes_max,
+        "budget.admits caps the exception bytes"
+    );
 
     let exceptions = if exception_ids.is_empty() {
         None
@@ -338,7 +363,19 @@ impl<'a> RadixSample<'a> {
                 seen_valid += 1;
             }
         }
+        assert!(
+            !sample_rows.is_empty(),
+            "the linear fallback samples the first valid row, and valid_count > 0"
+        );
         let distinct_bytes = mask_popcount(byte_mask);
+        let histogram_rows: usize = length_histogram
+            .iter()
+            .map(|&count| usize::from(count))
+            .sum();
+        assert!(
+            histogram_rows <= sample_rows.len(),
+            "each sampled row is counted in at most one length bucket"
+        );
         Self {
             rows: sample_rows,
             byte_mask,
@@ -502,6 +539,10 @@ pub(crate) fn discover_radix64_sample(sample: &RadixSample<'_>) -> Option<Radix6
         }
         (alphabet, false, 64)
     };
+    assert!(
+        alphabet_size <= 64,
+        "a Radix64 alphabet holds at most 64 digit bytes"
+    );
 
     // 4096-bit hashed bigram bloom filter for entropy check (Base64/Base62/ULID vs ASCII prose).
     let mut seen_bigrams = [0u64; 64];
@@ -558,6 +599,13 @@ pub(crate) fn refine_radix64_alphabet<'a, R: RowSource<'a>>(
                 break;
             }
         }
+    }
+    for (full_word, sample_word) in full_mask.iter().zip(candidate.sample_mask) {
+        assert_eq!(
+            full_word & sample_word,
+            sample_word,
+            "refinement only adds bytes to the sampled alphabet"
+        );
     }
     Box::new(Alphabet64::from_mask(full_mask))
 }
@@ -617,6 +665,10 @@ fn absorb_skeleton_variable_bytes<'a, R: RowSource<'a>>(
             }
         }
     }
+    assert!(
+        mask_popcount(*variable_mask) <= 16,
+        "only masks that fit a 4-bit alphabet are absorbed"
+    );
     true
 }
 
@@ -645,6 +697,18 @@ fn discover_skeleton_constants(matching_len: &[&[u8]], len: usize) -> (u64, [u8;
             constant_count += 1;
         }
     }
+    assert_eq!(
+        constant_mask.count_ones() as usize,
+        constant_count,
+        "one mask bit per constant position"
+    );
+    if len < 64 {
+        assert_eq!(
+            constant_mask >> len,
+            0,
+            "constant positions lie inside the row"
+        );
+    }
     (constant_mask, template_bytes, constant_count)
 }
 
@@ -656,6 +720,10 @@ fn discover_skeleton<'a, R: RowSource<'a>>(
     assert!(
         len <= 64,
         "skeleton lengths come from the 0..=64 length histogram"
+    );
+    assert!(
+        len >= 12,
+        "discover only proposes buckets 12..=64, so len - 4 below cannot wrap"
     );
     let matching_len: Vec<&[u8]> = sample
         .iter()
@@ -735,5 +803,9 @@ fn top_k_mask<const K: usize>(counts: &[u32; 256]) -> [u64; 4] {
         }
         mask[usize::from(byte >> 6)] |= 1u64 << (byte & 63);
     }
+    assert!(
+        mask_popcount(mask) as usize <= K,
+        "at most K distinct bytes are taken"
+    );
     mask
 }

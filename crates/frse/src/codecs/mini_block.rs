@@ -94,14 +94,28 @@ const fn bit_mask(bit_width: u8) -> u32 {
 #[inline]
 fn id_bit_width(id_count: usize) -> u8 {
     if id_count <= 1 {
-        0
-    } else {
-        narrow(usize::BITS - (id_count - 1).leading_zeros())
+        return 0;
     }
+    let bit_width = usize::BITS - (id_count - 1).leading_zeros();
+    assert!(
+        bit_width <= 32,
+        "ids are u32, so the largest id (id_count - 1) needs at most 32 bits"
+    );
+    assert_eq!(
+        (id_count - 1) >> (bit_width - 1),
+        1,
+        "bit_width is minimal: the top bit of the largest id is set"
+    );
+    narrow(bit_width)
 }
 
 #[inline]
 const fn packed_group_bytes(group_row_count: usize, bit_width: usize) -> usize {
+    assert!(
+        group_row_count <= MINI_BLOCK_ROWS,
+        "a packed group or exception list holds at most one group of rows"
+    );
+    assert!(bit_width <= 32, "mini-block ids are at most 32 bits wide");
     if bit_width == 8 {
         group_row_count
     } else {
@@ -137,6 +151,11 @@ fn decode_le_id(raw: &[u8]) -> u32 {
 
 #[inline]
 fn pack_ids_into(ids: impl Iterator<Item = u32>, width: usize, packed_data: &mut Vec<u8>) {
+    assert!(
+        width >= 1,
+        "width-0 tables hold only Constant groups, which pack no ids"
+    );
+    assert!(width <= 32, "mini-block ids are at most 32 bits wide");
     if width == 8 {
         packed_data.extend(ids.map(narrow::<u8, u32>));
         return;
@@ -167,6 +186,10 @@ fn find_sparse_candidate(
     id_bytes: usize,
 ) -> Option<(u32, u64, usize)> {
     let group_row_count = slice.len();
+    assert!(
+        group_row_count <= MINI_BLOCK_ROWS,
+        "the exception mask has one bit per row of a single group"
+    );
     let dense_bytes = packed_group_bytes(group_row_count, width);
     if group_row_count <= 1 || sparse_group_wire_len(1, width, id_bytes) >= dense_bytes {
         return None;
@@ -226,6 +249,12 @@ fn find_sparse_candidate(
             exception_mask |= 1u64 << lane;
         }
     }
+    // Write-side pair of `precheck_sparse_meta`, which rejects masks that miscount the exceptions.
+    assert_eq!(
+        exception_mask.count_ones() as usize,
+        exception_count,
+        "every row not holding best_id is an exception lane"
+    );
     Some((best_id, exception_mask, dense_bytes - sparse_bytes))
 }
 
@@ -380,6 +409,10 @@ fn parse_classic_wire<'a>(
         .iter()
         .map(|byte| byte.count_ones() as usize)
         .sum();
+    assert!(
+        constant_group_count <= group_count,
+        "padding bits past group_count were rejected above"
+    );
     let packed_group_count = group_count - constant_group_count;
     if width == 0 && packed_group_count > 0 {
         return Err(CodecError::CorruptBlock {
@@ -549,6 +582,11 @@ fn precheck_sparse_meta(
             _ => unreachable!("kind tags were validated above"),
         }
     }
+    assert_eq!(
+        sparse_entries.len(),
+        0,
+        "parse_sparse_wire sized the sparse metadata to one entry per Sparse group"
+    );
     if total_sparse_savings <= extra_kind_table_bytes(group_count) {
         return Err(CodecError::CorruptBlock {
             detail: "non-canonical mini-block sparse layout does not save wire bytes",
@@ -569,6 +607,10 @@ fn parse_classic_wire_packed_len(
     if packed_group_count == 0 {
         return Ok(0);
     }
+    assert!(
+        packed_group_count <= group_count,
+        "packed groups are a subset of the groups"
+    );
     let last_group = group_count - 1;
     let last_is_constant =
         ((constant_bitmap[last_group >> BYTE_SHIFT] >> (last_group & BYTE_BIT_MASK)) & 1) != 0;
@@ -606,6 +648,11 @@ fn parse_sparse_wire_kind_counts(
         };
         *count += 1;
     }
+    assert_eq!(
+        counts.iter().sum::<usize>(),
+        group_count,
+        "every group has exactly one kind"
+    );
     Ok(counts)
 }
 
@@ -707,6 +754,18 @@ impl MiniBlockIds {
         let Ok(packed_wire_len) = u32::try_from(packed_data.len()) else {
             return None;
         };
+        assert_eq!(
+            tables.constant.len(),
+            group_count,
+            "one table entry per 64-row group"
+        );
+        // Every Packed or Sparse group packs at least one id of width >= 1, so packed bytes exist
+        // exactly when the offset table does (the reader requires packed groups to cover them).
+        assert_eq!(
+            has_offsets,
+            packed_wire_len > 0,
+            "packed bytes exist exactly when some group is Packed or Sparse"
+        );
         if packed_wire_len > 0 {
             packed_data.resize(packed_wire_len as usize + 8, 0);
             shrink_if_oversized(&mut packed_data);
@@ -1007,7 +1066,15 @@ impl MiniBlockIds {
             out.extend_bytes(&self.packed_data[..self.packed_wire_len as usize]);
             return;
         }
-
+        assert_eq!(
+            self.group_sparse_mask.len(),
+            group_count,
+            "a present sparse mask table has one entry per group"
+        );
+        assert!(
+            self.group_sparse_mask.iter().any(|&mask| mask != 0),
+            "sparse mode holds at least one Sparse group, as the reader requires"
+        );
         out.push_byte(self.bit_width | SPARSE_MODE_FLAG);
         out.write_u32_le(narrow(group_count));
         let kind_table_bytes = group_count.div_ceil(4);
@@ -1083,6 +1150,11 @@ impl MiniBlockIds {
             packed_wire_len: narrow(packed_len),
             id_mask: bit_mask(shape.bit_width),
         };
+        assert_eq!(
+            mini.group_constant.len(),
+            shape.group_count(),
+            "one table entry per 64-row group"
+        );
         mini.validate_packed_and_sparse_ids(shape)?;
         Ok(mini)
     }
@@ -1125,6 +1197,16 @@ impl MiniBlockIds {
                 _ => unreachable!("kind tags were validated above"),
             }
         }
+        assert_eq!(
+            constant_offset,
+            parsed.constant_raw.len(),
+            "the prechecked constant section holds one id per Constant group"
+        );
+        assert_eq!(
+            sparse_entries.len(),
+            0,
+            "the prechecked sparse metadata holds one entry per Sparse group"
+        );
         if packed_offset != parsed.raw_packed.len() {
             return Err(CodecError::CorruptBlock {
                 detail: "mini-block packed groups do not cover the packed payload",
@@ -1203,6 +1285,16 @@ impl MiniBlockIds {
                 _ => unreachable!("kind tags were validated above"),
             }
         }
+        assert_eq!(
+            constant_position,
+            constant_raw.len(),
+            "the prechecked constant section holds one id per Constant group"
+        );
+        assert_eq!(
+            packed_offset,
+            raw_packed.len(),
+            "the prechecked packed length is the sum of the packed and sparse group sizes"
+        );
         Ok(total_bytes)
     }
 
@@ -1213,6 +1305,11 @@ impl MiniBlockIds {
         // Every `bit_width`-bit value is a valid id when `id_count` is exactly `2^bit_width`, and
         // `validate_raw_packed_groups` already range-checked 8-bit ids on the raw bytes, so only
         // other widths need packed groups unpacked.
+        assert_eq!(
+            self.group_constant.len(),
+            shape.group_count(),
+            "the tables were built from this shape"
+        );
         let ids_fill_width = shape.width() > 0 && (1u64 << shape.width()) == id_count as u64;
         let check_packed = !ids_fill_width && self.bit_width != 8;
         if !check_packed && self.group_sparse_mask.is_empty() {
@@ -1373,6 +1470,10 @@ impl GroupTablesBuilder {
     }
 
     fn push_constant(&mut self, id: u32) {
+        assert_ne!(
+            id, PACKED_GROUP,
+            "the packed sentinel would read back as a Packed group"
+        );
         self.constant.push(id);
         if self.has_sparse {
             self.sparse_mask.push(0);
@@ -1384,8 +1485,17 @@ impl GroupTablesBuilder {
 
     fn push_sparse(&mut self, base_id: u32, exception_mask: u64, offset: u32) {
         assert!(
-            self.has_sparse && self.has_offsets,
-            "a Sparse group needs the sparse mask and offset tables"
+            self.has_sparse,
+            "a Sparse group needs the sparse mask table"
+        );
+        assert!(self.has_offsets, "a Sparse group needs the offset table");
+        assert_ne!(
+            exception_mask, 0,
+            "a zero exception mask would read back as a Constant group"
+        );
+        assert_ne!(
+            base_id, PACKED_GROUP,
+            "the packed sentinel would read back as a Packed group"
         );
         self.constant.push(base_id);
         self.sparse_mask.push(exception_mask);
@@ -1419,6 +1529,11 @@ fn validate_raw_packed_groups(
 ) -> Result<(), CodecError> {
     let width = shape.width();
     let id_count = shape.id_count();
+    assert_eq!(
+        groups.constant.len(),
+        shape.group_count(),
+        "the tables were built from this shape"
+    );
     if width == 8 {
         if id_count < 256 && raw_packed.iter().any(|&byte| usize::from(byte) >= id_count) {
             return Err(CodecError::CorruptBlock {

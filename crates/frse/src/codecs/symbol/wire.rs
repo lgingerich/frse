@@ -20,8 +20,14 @@ impl SeedDictionary {
     /// Serialize this seed dictionary into a self-describing byte stream.
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(u64_to_usize(self.compressed_bytes()));
+        let wire_len = u64_to_usize(self.compressed_bytes());
+        let mut out = Vec::with_capacity(wire_len);
         self.write_wire(&mut out);
+        assert_eq!(
+            out.len(),
+            wire_len,
+            "compressed_bytes counts exactly what write_wire writes"
+        );
         out
     }
 
@@ -80,6 +86,11 @@ impl SymbolTable {
                     .ok_or(CodecError::CorruptBlock {
                         detail: "U12 symbol payload byte length overflow",
                     })?;
+                assert_eq!(
+                    bytes,
+                    self.payload_byte_len(total_tokens),
+                    "the checked and unchecked U12 payload formulas agree when no overflow occurs"
+                );
                 Ok(bytes)
             }
         }
@@ -96,8 +107,14 @@ impl SymbolTable {
     /// Deterministic 128-bit SipHash-2-4 fingerprint over the canonical wire representation.
     #[must_use]
     pub(crate) fn fingerprint(&self) -> u128 {
-        let mut buffer = Vec::with_capacity(self.wire_len());
+        let wire_len = self.wire_len();
+        let mut buffer = Vec::with_capacity(wire_len);
         self.write_wire(&mut buffer);
+        assert_eq!(
+            buffer.len(),
+            wire_len,
+            "wire_len counts exactly what write_wire writes"
+        );
         siphash24_128(&buffer)
     }
 
@@ -244,6 +261,11 @@ impl SymbolTable {
                 .copy_from_slice(&raw_bytes[offset..offset + phrase_len]);
             offset += phrase_len;
         }
+        assert_eq!(
+            offset,
+            raw_bytes.len(),
+            "parse_wire_slices read exactly the sum of the phrase lengths"
+        );
 
         Ok(Self::new(
             width,

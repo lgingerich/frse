@@ -18,6 +18,14 @@ pub(crate) struct NibbleNeedleSimd<S: Simd> {
 impl<S: Simd> NibbleNeedleSimd<S> {
     #[inline(always)]
     pub(crate) fn prepare(simd: S, needle: &[u8], alphabet: &Alphabet16, possible: bool) -> Self {
+        if possible {
+            // Once per query, outside the row loop. An uncovered byte would pack the `NO_DIGIT`
+            // sentinel into the patterns and the pre-filter would drop real matches.
+            assert!(
+                alphabet.covers(needle),
+                "callers pass possible only when the alphabet covers the needle"
+            );
+        }
         let pack_pair = |first: u8, second: u8| {
             alphabet.inverse[usize::from(first)] | (alphabet.inverse[usize::from(second)] << 4)
         };

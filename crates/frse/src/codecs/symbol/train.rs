@@ -207,6 +207,12 @@ pub(crate) struct SymbolTrainScratch {
 impl SymbolTrainScratch {
     /// The final table of the trained `U8` stage (`u8_bytes`, `u8_slices`, `u8_usage`).
     fn u8_table(&self) -> (Arc<SymbolTable>, SymbolEncoder) {
+        assert!(self.u8_slices.len() <= 256, "U8 symbol codes are one byte");
+        assert_eq!(
+            self.u8_usage.len(),
+            self.u8_slices.len(),
+            "the U8 stage stores one usage count per phrase"
+        );
         build_final_table_slice(
             &self.u8_bytes,
             &self.u8_slices,
@@ -239,6 +245,10 @@ impl SymbolTrainScratch {
     }
 
     fn reset_counts(&mut self, symbol_count: usize) {
+        assert!(
+            symbol_count <= SYMBOLS_MAX,
+            "a generation holds at most SYMBOLS_MAX phrases"
+        );
         self.symbol_counts.clear();
         self.symbol_counts.resize(symbol_count, 0);
         for &slot in &self.pair_touched {
@@ -391,7 +401,7 @@ impl SymbolTable {
             has_holdout,
         };
 
-        with_symbol_scratch(scratch, |symbol_scratch| {
+        let (symbol_table, encoder) = with_symbol_scratch(scratch, |symbol_scratch| {
             // RAII guard ensures `index_scratch.short2` is restored to all `u16::MAX` even on unwind.
             let guard = TrainShort2Guard(symbol_scratch);
             let symbol_scratch = &mut *guard.0;
@@ -431,7 +441,12 @@ impl SymbolTable {
             } else {
                 symbol_scratch.u8_table()
             }
-        })
+        });
+        assert!(
+            usize::from(symbol_table.symbol_count()) >= distinct_bytes,
+            "every present byte keeps its single-byte fallback, so encoding needs no escapes"
+        );
+        (symbol_table, encoder)
     }
 }
 
@@ -475,6 +490,11 @@ fn train_u8_stage(
     if context.distinct_bytes == 256 {
         // All 256 byte values are present: `U8` has zero slots for multi-byte phrases.
         seed_single_byte_symbols(symbol_scratch, context.present);
+        assert_eq!(
+            symbol_scratch.symbol_slices.len(),
+            256,
+            "all 256 bytes present seed exactly 256 single-byte phrases"
+        );
         symbol_scratch.u8_bytes.clear();
         symbol_scratch.u8_slices.clear();
         symbol_scratch.u8_usage.clear();
@@ -534,6 +554,14 @@ fn run_generation_rounds(
     let (mut single_code, present_bytes, present_count) =
         init_single_byte_generation(symbol_scratch, context.present);
     let distinct_bytes = usize::from(context.distinct_bytes);
+    assert!(
+        symbol_table_entries_max <= SYMBOLS_MAX,
+        "round_capacity <= SYMBOLS_MAX keeps the dedup set under half full"
+    );
+    assert!(
+        symbol_table_entries_max >= distinct_bytes,
+        "the mandatory single-byte phrases fit the table"
+    );
     for round in 0..context.rounds {
         let round_capacity = if round == 0 {
             symbol_table_entries_max.min(distinct_bytes + 1280)
@@ -560,6 +588,10 @@ fn run_generation_rounds(
             break;
         }
     }
+    assert!(
+        symbol_scratch.symbol_slices.len() <= symbol_table_entries_max,
+        "each round fills at most its capacity"
+    );
     single_code
 }
 
@@ -632,6 +664,15 @@ fn scan_present_bytes<'a, R: RowSource<'a>>(rows: &R, extra: &[&'a [u8]]) -> Byt
             accumulate_present(slice, &mut total_raw, &mut present);
         }
     }
+    assert!(
+        valid_nonempty <= total_raw,
+        "each counted row or slice holds at least one byte"
+    );
+    assert_eq!(
+        total_raw == 0,
+        present == [0u64; 4],
+        "a byte is marked present exactly when it is scanned"
+    );
     ByteScan {
         scanned_raw: narrow(total_raw),
         valid_nonempty: narrow(valid_nonempty),
@@ -660,6 +701,10 @@ impl<'a> TrainingSplit<'a> {
                 true,
             )
         } else {
+            assert!(
+                self.train_bytes > 0,
+                "sampling always takes training bytes, so the scale is finite"
+            );
             (
                 self.train.as_slice(),
                 (total_raw as f64) / f64::from(self.train_bytes),
@@ -786,6 +831,11 @@ fn sample_rows_strided<'a, R: RowSource<'a>>(
     hard_capacity: usize,
     collector: &mut SampleCollector<'a>,
 ) {
+    assert!(stride >= 1, "coprime_stride returns at least 1");
+    assert!(
+        combined_budget <= hard_capacity,
+        "the first pass may overshoot the budget up to hard_capacity"
+    );
     // When `coprime_stride` rounds up (e.g. raw stride 2..5 -> 7), a single pass at offset 0
     // under-samples `combined_budget`. Stepping through disjoint phases `p * (stride / 2) % stride`
     // (guaranteed to visit all residues since `gcd(2k + 1, k) == 1`) fills the budget evenly
@@ -953,6 +1003,12 @@ fn seed_single_byte_symbols(scratch: &mut SymbolTrainScratch, present: [u64; 4])
             scratch.symbol_slices.push(PhraseSpan::new(offset, 1));
         }
     }
+    let present_count: u32 = present.iter().map(|word| word.count_ones()).sum();
+    assert_eq!(
+        scratch.symbol_slices.len(),
+        present_count as usize,
+        "one single-byte phrase per present byte"
+    );
 }
 
 /// Seed the single-byte generation and return `(single_code, present_bytes, present_count)`:
@@ -981,6 +1037,11 @@ fn accumulate_sample_pair_counts(
     samples: &[&[u8]],
     single_code: &[u16; 256],
 ) {
+    assert_eq!(
+        scratch.symbol_counts.len(),
+        scratch.symbol_slices.len(),
+        "reset_counts sizes symbol_counts to the generation"
+    );
     let phrase_len_max = usize::from(PHRASE_LEN_MAX);
     for &row in samples {
         scratch.tokenize(row, TokenizeTable::Generation, single_code);
@@ -1022,6 +1083,14 @@ fn push_round_candidates(
     keep_count_min: u32,
     merge_count_min: u32,
 ) {
+    assert!(
+        keep_count_min >= 1,
+        "a phrase the samples never used earns no slot"
+    );
+    assert!(
+        merge_count_min >= 2,
+        "run_generation_round_keep_pair computes live_count - 1"
+    );
     scratch.heap.clear();
     for (id, &count) in scratch.symbol_counts.iter().enumerate() {
         let phrase_len = scratch.symbol_slices[id].len();
@@ -1056,6 +1125,15 @@ fn run_generation_round(
     present_bytes: &[u8],
     params: TrainingRoundParams,
 ) -> usize {
+    let round_capacity = params.round_capacity as usize;
+    assert!(
+        round_capacity <= SYMBOLS_MAX,
+        "round_capacity <= SYMBOLS_MAX keeps the dedup set under half full"
+    );
+    assert!(
+        present_bytes.len() <= round_capacity,
+        "the mandatory single-byte phrases fit the round"
+    );
     scratch.index.rebuild_sparse(
         &mut scratch.index_scratch,
         &scratch.table_bytes,
@@ -1077,7 +1155,7 @@ fn run_generation_round(
     run_generation_round_seed_singles(scratch, single_code, present_bytes);
 
     let mut new_merges = 0usize;
-    while scratch.next_slices.len() < params.round_capacity as usize {
+    while scratch.next_slices.len() < round_capacity {
         let Some(top) = scratch.heap.pop() else {
             break;
         };
@@ -1101,6 +1179,14 @@ fn run_generation_round(
 
     std::mem::swap(&mut scratch.table_bytes, &mut scratch.next_bytes);
     std::mem::swap(&mut scratch.symbol_slices, &mut scratch.next_slices);
+    assert!(
+        scratch.symbol_slices.len() <= round_capacity,
+        "the loop stops adding phrases at round_capacity"
+    );
+    assert!(
+        new_merges <= scratch.symbol_slices.len() - present_bytes.len(),
+        "each merge adds one phrase beyond the single-byte seeds"
+    );
     new_merges
 }
 
@@ -1130,6 +1216,11 @@ fn run_generation_round_seed_singles(
             "single bytes go first into a cleared set, and present_bytes has no duplicates"
         );
     }
+    assert_eq!(
+        scratch.next_slices.len(),
+        present_bytes.len(),
+        "the next generation starts with exactly the single-byte phrases"
+    );
 }
 
 /// A popped pair-merge heap candidate: the two symbols, their pair-count slot, and the gain it
@@ -1371,6 +1462,11 @@ fn select_top_u8_symbols(
     distinct_bytes: usize,
     train_scale: f64,
 ) -> Vec<usize> {
+    assert_eq!(
+        usage.len(),
+        symbol_slices.len(),
+        "count_train_usage stores one usage count per phrase"
+    );
     let subsampled = train_scale > 1.05;
     let mut singles = Vec::with_capacity(distinct_bytes);
     let mut multis: Vec<(u64, usize)> = Vec::with_capacity(symbol_slices.len());
@@ -1395,6 +1491,11 @@ fn select_top_u8_symbols(
         }
     }
     multis.sort_unstable_by_key(|entry| Reverse(entry.0));
+    assert_eq!(
+        singles.len(),
+        distinct_bytes,
+        "every generation seeds one single-byte phrase per present byte"
+    );
 
     let mut u8_selected = Vec::with_capacity(256);
     u8_selected.extend_from_slice(&singles);
@@ -1406,6 +1507,7 @@ fn select_top_u8_symbols(
     for &(_, symbol_index) in multis.iter().take(slots) {
         u8_selected.push(symbol_index);
     }
+    assert!(u8_selected.len() <= 256, "U8 symbol codes are one byte");
     u8_selected
 }
 
@@ -1421,6 +1523,7 @@ fn stash_and_evaluate_u8_candidate(
         eval_scale,
         ..
     } = *context;
+    assert!(u8_selected.len() <= 256, "U8 symbol codes are one byte");
     scratch.next_bytes.clear();
     scratch.next_slices.clear();
     scratch.u8_usage.clear();
@@ -1452,6 +1555,11 @@ fn stash_and_evaluate_u8_candidate(
     let u8_payload_estimate = f64_to_usize((u8_tokens as f64) * eval_scale);
     std::mem::swap(&mut scratch.u8_bytes, &mut scratch.next_bytes);
     std::mem::swap(&mut scratch.u8_slices, &mut scratch.next_slices);
+    assert_eq!(
+        scratch.u8_slices.len(),
+        u8_selected.len(),
+        "the stashed U8 table holds exactly the selected phrases"
+    );
     (
         u8_payload_estimate,
         u8_symbol_table_wire + u8_payload_estimate,
@@ -1484,6 +1592,15 @@ fn build_final_table(
     width: SymbolWidth,
     universal_present: Option<[u64; 4]>,
 ) -> (Arc<SymbolTable>, SymbolEncoder) {
+    assert_eq!(
+        usage.len(),
+        symbol_slices.len(),
+        "usage holds one count per phrase, so ordering by it ranks the right phrases"
+    );
+    assert!(
+        selected.len() <= symbol_slices.len(),
+        "the selection is a subset of the phrases"
+    );
     // Assign the lowest symbol IDs to the most frequent symbols so hot phrases pack tightly
     // into the first cache lines of `table16` / `lens_pad` (deterministic tie-break by index).
     let mut ordered = selected.to_vec();

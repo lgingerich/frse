@@ -236,6 +236,10 @@ impl SymbolTable {
             }
             SymbolWidth::U12 => self.decode_checked_u12(compressed, target, &mut position)?,
         }
+        assert!(
+            position <= expected_len,
+            "decode_checked_phrase rejects any phrase that runs past the row"
+        );
         if position != expected_len {
             return Err(CodecError::CorruptBlock {
                 detail: "symbol payload decoded length does not match row length",
@@ -269,6 +273,11 @@ impl SymbolTable {
             self.decode_checked_phrase(code0, target, position)?;
             self.decode_checked_phrase(code1, target, position)?;
         }
+        assert_ne!(
+            remainder.len(),
+            1,
+            "a one-byte remainder (len % 3 == 1) was rejected above"
+        );
         if remainder.len() == 2 {
             if remainder[1] >> 4 != 0 {
                 return Err(CodecError::CorruptBlock {
