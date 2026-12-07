@@ -192,6 +192,20 @@ impl<'a> ActiveRows<'a> {
         self.selection_mask.is_some() || self.validity.is_some()
     }
 
+    /// Count active rows across the block (`O(row_count / 64)`).
+    #[inline]
+    pub(crate) fn count_ones(self) -> usize {
+        if !self.is_masked() {
+            return self.row_count();
+        }
+        let word_count = self.row_count().div_ceil(BITMAP_WORD_BITS);
+        let mut total = 0usize;
+        for word_index in 0..word_count {
+            total += self.word(word_index).count_ones() as usize;
+        }
+        total
+    }
+
     /// Iterate every active row index with 64-row word skipping.
     #[inline(always)]
     pub(crate) fn for_each(self, mut callback: impl FnMut(usize)) {
@@ -359,6 +373,78 @@ pub(crate) fn copy_validity_indices(
             any_null = true;
         }
     }
+    if !any_null {
+        out.clear();
+    }
+    any_null
+}
+
+/// Extract an Arrow LSB-first validity bitmap for rows selected by a 64-bit `selection_mask` into
+/// `out`.
+///
+/// Returns `true` iff at least one selected row is `NULL`; returns `false` and clears `out`
+/// otherwise. Caller guarantees `selection_mask.len() >= ceil(row_count / 64)`.
+pub(crate) fn copy_validity_mask(
+    validity: Option<&[u8]>,
+    row_count: usize,
+    selection_mask: &[u64],
+    out: &mut Vec<u8>,
+) -> bool {
+    out.clear();
+    let Some(validity_bytes) = validity else {
+        return false;
+    };
+    if row_count == 0 {
+        return false;
+    }
+    let word_count = row_count.div_ceil(BITMAP_WORD_BITS);
+    assert!(
+        selection_mask.len() >= word_count,
+        "the caller validated selection_mask covers row_count"
+    );
+    let mut selected_rows = 0usize;
+    for (word_index, &raw_word) in selection_mask.iter().take(word_count).enumerate() {
+        let count = (row_count - word_index * BITMAP_WORD_BITS).min(BITMAP_WORD_BITS);
+        selected_rows += (raw_word & word_tail_mask(count)).count_ones() as usize;
+    }
+    if selected_rows == 0 {
+        return false;
+    }
+    let out_bytes = selected_rows.div_ceil(8);
+    out.resize(out_bytes, 0);
+    let mut out_offset = 0usize;
+    let mut any_null = false;
+    for (word_index, &raw_word) in selection_mask.iter().take(word_count).enumerate() {
+        let count = (row_count - word_index * BITMAP_WORD_BITS).min(BITMAP_WORD_BITS);
+        let mut active = raw_word & word_tail_mask(count);
+        if active == 0 {
+            continue;
+        }
+        let valid_word = validity_word(Some(validity_bytes), word_index, row_count);
+        if active == u64::MAX && (out_offset & BYTE_BIT_MASK) == 0 {
+            let byte_pos = out_offset >> BYTE_SHIFT;
+            out[byte_pos..byte_pos + 8].copy_from_slice(&valid_word.to_le_bytes());
+            if valid_word != u64::MAX {
+                any_null = true;
+            }
+            out_offset += BITMAP_WORD_BITS;
+            continue;
+        }
+        while active != 0 {
+            let bit = active.trailing_zeros();
+            active &= active - 1;
+            if ((valid_word >> bit) & 1) != 0 {
+                out[out_offset >> BYTE_SHIFT] |= 1u8 << (out_offset & BYTE_BIT_MASK);
+            } else {
+                any_null = true;
+            }
+            out_offset += 1;
+        }
+    }
+    assert_eq!(
+        out_offset, selected_rows,
+        "validity extraction visits each selected bit once"
+    );
     if !any_null {
         out.clear();
     }

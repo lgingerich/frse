@@ -16,9 +16,9 @@ use crate::errors::{CodecError, RowError};
 /// Decoding view returned by [`FrseBlock::decode`] (core & lower-level API).
 ///
 /// Supports full-block ([`Self::all`], [`Self::all_into`]), contiguous range ([`Self::range`]),
-/// late-materialization gather ([`Self::indices`]), and strict `O(1)` single-row decoding
-/// ([`Self::row`], [`Self::row_into`]) without caller-managed SIMD padding. Attach a caller-owned
-/// [`CodecScratch`] with [`Self::with_scratch`] to avoid thread-local scratch.
+/// late-materialization gather ([`Self::indices`], [`Self::mask`]), and strict `O(1)` single-row
+/// decoding ([`Self::row`], [`Self::row_into`]) without caller-managed SIMD padding. Attach a
+/// caller-owned [`CodecScratch`] with [`Self::with_scratch`] to avoid thread-local scratch.
 #[derive(Debug)]
 pub struct BlockDecoder<'a> {
     block: &'a FrseBlock,
@@ -102,6 +102,26 @@ impl<'a> BlockDecoder<'a> {
         self.block.decode_indices_impl(row_ids, output, row_offsets)
     }
 
+    /// Gather-decode all rows selected by a 64-bit LSB-first `selection_mask` (such as one
+    /// produced by [`BlockFilter`]) into reusable flat `output` and `row_offsets`.
+    ///
+    /// Bits past `block.row_count()` and trailing words past `ceil(row_count / 64)` are ignored.
+    /// When every row in the block is selected, dispatches directly to full-block SIMD decoding.
+    ///
+    /// # Errors
+    /// Returns [`CodecError::Row`] wrapping [`RowError::BufferTooSmall`] if `selection_mask` has
+    /// fewer than `ceil(row_count / 64)` words.
+    pub fn mask(
+        &mut self,
+        selection_mask: &[u64],
+        output: &mut Vec<u8>,
+        row_offsets: &mut Vec<u32>,
+    ) -> Result<(), CodecError> {
+        let scratch = self.scratch.as_mut().map(|slot| &mut slot.prefix_decode);
+        self.block
+            .decode_mask_impl(selection_mask, output, row_offsets, scratch)
+    }
+
     /// Copy the LSB-first validity bitmap for contiguous `range` into `output`.
     ///
     /// # Errors
@@ -128,6 +148,24 @@ impl<'a> BlockDecoder<'a> {
         output: &mut Vec<u8>,
     ) -> Result<bool, CodecError> {
         self.block.copy_validity_indices_impl(row_ids, output)
+    }
+
+    /// Gather the LSB-first validity bitmap for rows selected by a 64-bit `selection_mask` into
+    /// `output`.
+    ///
+    /// Returns `Ok(true)` if any selected row is `NULL` (writing `ceil(selected_rows / 8)`
+    /// canonical bytes to `output`), or `Ok(false)` and clears `output` if all selected rows are
+    /// valid.
+    ///
+    /// # Errors
+    /// Returns [`CodecError::Row`] wrapping [`RowError::BufferTooSmall`] if `selection_mask` has
+    /// fewer than `ceil(row_count / 64)` words.
+    pub fn validity_mask(
+        &self,
+        selection_mask: &[u64],
+        output: &mut Vec<u8>,
+    ) -> Result<bool, CodecError> {
+        self.block.copy_validity_mask_impl(selection_mask, output)
     }
 
     /// Strict `O(|row_i|)` random-access decode of a single row into a reusable `Vec<u8>`.

@@ -823,3 +823,188 @@ fn decode_indices_leaves_buffers_untouched_when_an_index_is_out_of_bounds() {
     assert_eq!(output, b"caller bytes");
     assert_eq!(row_offsets, [7, 8, 9]);
 }
+
+/// Bitmap-native `decode().mask` / `validity_mask`, 4-quarter ILP `decode().indices` (including
+/// identity `0..row_count`), and dense/sparse `filter().predicate` agree with the ground-truth
+/// rows across every block layout, selectivity tier, and nullability regime.
+#[test]
+fn decode_mask_four_quarter_indices_and_dense_predicate_across_layouts() {
+    let blocks = build_diverse_blocks();
+    for (name, block, expected) in &blocks {
+        let row_count = block.row_count() as usize;
+        assert_eq!(row_count, expected.len());
+        let word_count = row_count.div_ceil(64);
+
+        // Build masks spanning 0%, sparse (<32 rows), dense (>=32 rows, 4-quarter ILP), and 100%
+        // (with trailing bits past `row_count` and an extra trailing word that must be ignored).
+        let empty_mask = vec![0u64; word_count];
+        let mut sparse_mask = vec![0u64; word_count];
+        for row_idx in (0..row_count).step_by(29) {
+            sparse_mask[row_idx >> 6] |= 1u64 << (row_idx & 63);
+        }
+        let mut dense_mask = vec![0u64; word_count];
+        for row_idx in 0..row_count {
+            if row_idx % 5 != 0 {
+                dense_mask[row_idx >> 6] |= 1u64 << (row_idx & 63);
+            }
+        }
+        let mut full_mask = vec![u64::MAX; word_count + 1];
+        if !full_mask.is_empty() {
+            // Extra trailing word filled with 1s must be ignored.
+            full_mask[word_count] = u64::MAX;
+        }
+
+        let mut mask_data = Vec::new();
+        let mut mask_offsets = Vec::new();
+        let mut mask_validity = Vec::new();
+        let mut idx_data = Vec::new();
+        let mut idx_offsets = Vec::new();
+        let mut idx_validity = Vec::new();
+
+        for (label, mask) in [
+            ("empty", &empty_mask),
+            ("sparse", &sparse_mask),
+            ("dense", &dense_mask),
+            ("full", &full_mask),
+        ] {
+            let selected_ids: Vec<u32> = (0..row_count)
+                .filter(|&row_idx| ((mask[row_idx >> 6] >> (row_idx & 63)) & 1) != 0)
+                .map(|row_idx| u32::try_from(row_idx).unwrap())
+                .collect();
+
+            block
+                .decode()
+                .mask(mask, &mut mask_data, &mut mask_offsets)
+                .unwrap_or_else(|err| panic!("{name}/{label}: decode.mask failed: {err}"));
+            block
+                .decode()
+                .indices(&selected_ids, &mut idx_data, &mut idx_offsets)
+                .unwrap_or_else(|err| panic!("{name}/{label}: decode.indices failed: {err}"));
+
+            assert_eq!(mask_data, idx_data, "{name}/{label}: data mismatch");
+            assert_eq!(
+                mask_offsets, idx_offsets,
+                "{name}/{label}: offsets mismatch"
+            );
+
+            let mask_has_nulls = block
+                .decode()
+                .validity_mask(mask, &mut mask_validity)
+                .unwrap();
+            let idx_has_nulls = block
+                .decode()
+                .validity_indices(&selected_ids, &mut idx_validity)
+                .unwrap();
+            assert_eq!(
+                mask_has_nulls, idx_has_nulls,
+                "{name}/{label}: validity flag mismatch"
+            );
+            assert_eq!(
+                mask_validity, idx_validity,
+                "{name}/{label}: validity bytes mismatch"
+            );
+
+            // Also verify against ground truth directly.
+            assert_eq!(mask_offsets.len(), selected_ids.len() + 1);
+            for (out_idx, &row_u32) in selected_ids.iter().enumerate() {
+                let start = mask_offsets[out_idx] as usize;
+                let end = mask_offsets[out_idx + 1] as usize;
+                let got_valid =
+                    !mask_has_nulls || ((mask_validity[out_idx >> 3] >> (out_idx & 7)) & 1) != 0;
+                match &expected[row_u32 as usize] {
+                    None => {
+                        assert!(!got_valid, "{name}/{label}: expected NULL at {out_idx}");
+                        assert_eq!(start, end, "{name}/{label}: NULL row must emit 0 bytes");
+                    }
+                    Some(bytes) => {
+                        assert!(got_valid, "{name}/{label}: expected valid at {out_idx}");
+                        assert_eq!(
+                            &mask_data[start..end],
+                            bytes.as_slice(),
+                            "{name}/{label}: row {row_u32} mismatch"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Unsorted + duplicate gather of >= 32 rows exercises 4-quarter ILP with non-monotonic
+        // input order and boundary tail save/restore.
+        if row_count > 0 {
+            let mixed_ids: Vec<u32> = (0..row_count.max(64))
+                .map(|step| u32::try_from((step * 37 + 11) % row_count).unwrap())
+                .collect();
+            block
+                .decode()
+                .indices(&mixed_ids, &mut idx_data, &mut idx_offsets)
+                .unwrap();
+            assert_eq!(idx_offsets.len(), mixed_ids.len() + 1);
+            for (out_idx, &row_u32) in mixed_ids.iter().enumerate() {
+                let start = idx_offsets[out_idx] as usize;
+                let end = idx_offsets[out_idx + 1] as usize;
+                let want = expected[row_u32 as usize].as_deref().unwrap_or(b"");
+                assert_eq!(
+                    &idx_data[start..end],
+                    want,
+                    "{name}/mixed_4q: mismatch at out_idx {out_idx} (row {row_u32})"
+                );
+            }
+        }
+
+        // Short selection mask returns BufferTooSmall without touching caller buffers.
+        if word_count > 0 {
+            let short_mask = vec![0u64; word_count - 1];
+            let mut untouched_data = b"keep".to_vec();
+            let mut untouched_offsets = vec![42u32];
+            assert_eq!(
+                block
+                    .decode()
+                    .mask(&short_mask, &mut untouched_data, &mut untouched_offsets),
+                Err(CodecError::Row(RowError::BufferTooSmall {
+                    required: word_count as u64
+                }))
+            );
+            assert_eq!(untouched_data, b"keep");
+            assert_eq!(untouched_offsets, [42]);
+
+            let mut untouched_validity = vec![0xAAu8];
+            assert_eq!(
+                block
+                    .decode()
+                    .validity_mask(&short_mask, &mut untouched_validity),
+                Err(CodecError::Row(RowError::BufferTooSmall {
+                    required: word_count as u64
+                }))
+            );
+            assert_eq!(untouched_validity, [0xAA]);
+        }
+
+        // Dense (unmasked, >=25% masked) and sparse (<25% masked) `filter().predicate` paths.
+        let pred = |row: &[u8]| row.len().is_multiple_of(2);
+        let mut got_bitmap = Vec::new();
+        for (label, mask_opt) in [
+            ("unmasked", None),
+            ("dense", Some(dense_mask.as_slice())),
+            ("sparse", Some(sparse_mask.as_slice())),
+            ("empty", Some(empty_mask.as_slice())),
+        ] {
+            block
+                .filter()
+                .with_optional_selection_mask(mask_opt)
+                .predicate(pred, &mut got_bitmap)
+                .unwrap();
+            let mut expected_bitmap = vec![0u64; word_count];
+            for (row_idx, row_opt) in expected.iter().enumerate() {
+                let selected =
+                    mask_opt.is_none_or(|m| ((m[row_idx >> 6] >> (row_idx & 63)) & 1) != 0);
+                if selected && row_opt.as_deref().is_some_and(pred) {
+                    expected_bitmap[row_idx >> 6] |= 1u64 << (row_idx & 63);
+                }
+            }
+            assert_eq!(
+                got_bitmap, expected_bitmap,
+                "{name}/predicate/{label}: bitmap mismatch"
+            );
+        }
+    }
+}

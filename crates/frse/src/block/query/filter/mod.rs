@@ -210,19 +210,56 @@ impl FrseBlock {
             BlockData::Framed {
                 row_out_offsets, ..
             } => {
-                active_rows.for_each(|row_index| {
-                    let row_byte_len = row_len(row_out_offsets, row_index);
-                    if row_byte_len == 0 {
-                        if predicate(b"") {
-                            set_bit(output_bitmap, row_index);
-                        }
-                        return;
-                    }
-                    if self.with_decoded_valid_row(row_index, |decoded| predicate(decoded)) {
+                self.filter_predicate_framed(
+                    row_out_offsets,
+                    active_rows,
+                    output_bitmap,
+                    predicate,
+                );
+            }
+        }
+    }
+
+    /// Evaluate a generic predicate over a `Framed` block: uses L1-batched SIMD range decoding
+    /// when at least 25% of rows are active, and O(1) per-row decoding for sparse selections.
+    fn filter_predicate_framed(
+        &self,
+        row_out_offsets: &[u32],
+        active_rows: ActiveRows<'_>,
+        output_bitmap: &mut [u64],
+        mut predicate: impl FnMut(&[u8]) -> bool,
+    ) {
+        if !active_rows.is_masked() {
+            self.for_each_row_batched(row_out_offsets, |row_index, decoded| {
+                if predicate(decoded) {
+                    set_bit(output_bitmap, row_index);
+                }
+            });
+            return;
+        }
+        let active_count = active_rows.count_ones();
+        if active_count == 0 {
+            return;
+        }
+        if active_count * 4 >= self.row_count as usize {
+            self.for_each_row_batched(row_out_offsets, |row_index, decoded| {
+                if active_rows.contains(row_index) && predicate(decoded) {
+                    set_bit(output_bitmap, row_index);
+                }
+            });
+        } else {
+            active_rows.for_each(|row_index| {
+                let row_byte_len = row_len(row_out_offsets, row_index);
+                if row_byte_len == 0 {
+                    if predicate(b"") {
                         set_bit(output_bitmap, row_index);
                     }
-                });
-            }
+                    return;
+                }
+                if self.with_decoded_valid_row(row_index, |decoded| predicate(decoded)) {
+                    set_bit(output_bitmap, row_index);
+                }
+            });
         }
     }
 }
