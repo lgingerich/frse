@@ -571,14 +571,13 @@ impl SymbolTable {
         let stream1 = u12_quad_stream(payload, token_start1, token_end1);
         let stream2 = u12_quad_stream(payload, token_start2, token_end2);
         let stream3 = u12_quad_stream(payload, token_start3, token_end3);
-        let (mut byte0, mut byte1, mut byte2, mut byte3) = (0usize, 0usize, 0usize, 0usize);
+        let mut quad_count = 0usize;
         let (mut out_offset0, mut out_offset1, mut out_offset2, mut out_offset3) =
             (0usize, 0usize, 0usize, 0usize);
 
-        while let Some([chunk0, chunk1, chunk2, chunk3]) = four_quarter_chunks::<8>(
-            [stream0, stream1, stream2, stream3],
-            [byte0, byte1, byte2, byte3],
-        ) {
+        while let Some([chunk0, chunk1, chunk2, chunk3]) =
+            four_quarter_chunks::<8>([stream0, stream1, stream2, stream3], [quad_count * 6; 4])
+        {
             let Some([window0, window1, window2, window3]) = four_quarter_windows(
                 [
                     &mut *quarter_out0,
@@ -607,25 +606,20 @@ impl SymbolTable {
             out_offset1 += advance[1];
             out_offset2 += advance[2];
             out_offset3 += advance[3];
-            byte0 += 6;
-            byte1 += 6;
-            byte2 += 6;
-            byte3 += 6;
+            quad_count += 1;
         }
 
-        // Exact division: every lane advanced from 0 in whole 6-byte quads (4 tokens). Not
-        // asserted: an assert here, or a shared quad counter, shifts code layout and cost ~18%
-        // on the unrelated 7_Utf8Multibyte `starts_with` benchmark.
-        for (tokens, quarter_out, byte, out_offset) in [
-            (token_start0..token_end0, quarter_out0, byte0, out_offset0),
-            (token_start1..token_end1, quarter_out1, byte1, out_offset1),
-            (token_start2..token_end2, quarter_out2, byte2, out_offset2),
-            (token_start3..token_end3, quarter_out3, byte3, out_offset3),
+        let decoded_tokens = quad_count * 4;
+        for (tokens, quarter_out, out_offset) in [
+            (token_start0..token_end0, quarter_out0, out_offset0),
+            (token_start1..token_end1, quarter_out1, out_offset1),
+            (token_start2..token_end2, quarter_out2, out_offset2),
+            (token_start3..token_end3, quarter_out3, out_offset3),
         ] {
             self.finish_u12_quarter_tier::<S, N>(
                 simd,
                 payload,
-                tokens.start + (byte / 6) * 4..tokens.end,
+                tokens.start + decoded_tokens..tokens.end,
                 quarter_out,
                 out_offset,
             );
