@@ -31,7 +31,7 @@ use crate::config::{
 use crate::util::bytes::lcp_len;
 use crate::util::input::RowSource;
 use crate::util::wire::{packed_u32_slice_wire_len, write_packed_u32_slice};
-use crate::util::{narrow, shrink_if_oversized};
+use crate::util::{narrow, shrink_if_oversized, u64_to_usize};
 
 /// Zero-allocation `RowSource` view of `Stride8Prefix` residuals (`&rows.row(i)[prefix_lens[i]..]`).
 struct Stride8Residuals<'b, R> {
@@ -273,8 +273,8 @@ impl FrseBlock {
         };
         sort_whole_dictionary_anchors(&mut dedup);
         let WholeDictionaryDedup {
-            mut anchor_data,
-            mut anchor_offsets,
+            anchor_data,
+            anchor_offsets,
             ids,
             total_raw,
             anchor_len_max,
@@ -284,47 +284,11 @@ impl FrseBlock {
         let Some(mini_ids) = MiniBlockIds::encode(&ids, distinct) else {
             return Err(rows);
         };
-
-        let group_count = mini_ids.group_count();
-        let mut group_out_offsets = Vec::with_capacity(group_count + 1);
-        group_out_offsets.push(0u32);
-        let mut running_bytes = 0u32;
-        for group_index in 0..group_count {
-            let base_row = group_index * MINI_BLOCK_ROWS;
-            let group_row_count = (row_count - base_row).min(MINI_BLOCK_ROWS);
-            match mini_ids.group_kind(group_index) {
-                GroupKind::Constant(constant_id) => {
-                    let entry_len = anchor_offsets[constant_id as usize + 1]
-                        - anchor_offsets[constant_id as usize];
-                    running_bytes += entry_len * narrow::<u32, _>(group_row_count);
-                }
-                GroupKind::Sparse {
-                    base_id,
-                    exception_mask,
-                } => {
-                    let exception_count = exception_mask.count_ones() as usize;
-                    let base_len =
-                        anchor_offsets[base_id as usize + 1] - anchor_offsets[base_id as usize];
-                    running_bytes += base_len * narrow::<u32, _>(group_row_count - exception_count);
-                    let mut mask = exception_mask;
-                    while mask != 0 {
-                        let lane = mask.trailing_zeros() as usize;
-                        let anchor_id = ids[base_row + lane] as usize;
-                        running_bytes += anchor_offsets[anchor_id + 1] - anchor_offsets[anchor_id];
-                        mask &= mask - 1;
-                    }
-                }
-                GroupKind::Packed => {
-                    for &anchor_id in &ids[base_row..base_row + group_row_count] {
-                        running_bytes += anchor_offsets[anchor_id as usize + 1]
-                            - anchor_offsets[anchor_id as usize];
-                    }
-                }
-            }
-            group_out_offsets.push(running_bytes);
-        }
+        let group_out_offsets =
+            encode_whole_dictionary_group_offsets(&mini_ids, &ids, &anchor_offsets, row_count);
         assert_eq!(
-            running_bytes, total_raw,
+            group_out_offsets.last().copied(),
+            Some(total_raw),
             "mini-block groups cover every row, and NULL rows map to the empty anchor"
         );
         drop(ids);
@@ -335,38 +299,28 @@ impl FrseBlock {
                     [anchor_offsets[anchor_id] as usize..anchor_offsets[anchor_id + 1] as usize]
             })
             .collect();
-
-        let compressed_anchors =
-            compress_whole_dictionary_anchors(&anchor_data, &anchor_slices, settings, scratch);
-        let mut wire_compressed = compressed_anchors.wire_compressed;
-        let final_symbol_table = compressed_anchors.symbol_table;
-        let final_seed_fingerprint = compressed_anchors.seed_fingerprint;
-        let front_coded_lcp_wire = compressed_anchors.front_coded_lcp_wire;
+        let WholeDictionaryAnchorCompression {
+            compression,
+            front_coded_lcp_wire,
+        } = compress_whole_dictionary_anchors(&anchor_data, &anchor_slices, settings, scratch);
         drop(anchor_slices);
 
-        anchor_data.resize(anchor_data.len() + DECODE_BUFFER_PADDING as usize, 0);
-        shrink_if_oversized(&mut anchor_data);
-        shrink_if_oversized(&mut anchor_offsets);
-        if let Some(ref mut compressed_buffer) = wire_compressed {
-            shrink_if_oversized(compressed_buffer);
-        }
-
-        let anchors = AnchorTable {
-            data: anchor_data,
-            offsets: anchor_offsets,
-            hashes: OnceLock::new(),
-            wire_compressed,
+        let anchors = padded_anchor_table(
+            AnchorBytesOwned {
+                data: anchor_data,
+                offsets: anchor_offsets,
+                len_max: anchor_len_max,
+            },
+            compression.wire_compressed,
             front_coded_lcp_wire,
-            len_max: anchor_len_max,
-        };
-
+        );
         Ok(Self::assemble(
             rows,
             settings.config.checksum(),
             BlockContents {
                 total_raw_bytes: total_raw,
-                symbol_table: final_symbol_table,
-                external_seed_fingerprint: final_seed_fingerprint,
+                symbol_table: compression.symbol_table,
+                external_seed_fingerprint: compression.seed_fingerprint,
                 data: BlockData::WholeDictionary {
                     anchors,
                     ids: mini_ids,
@@ -384,80 +338,29 @@ impl FrseBlock {
     ) -> Self {
         let row_count = rows.len();
         let (row_out_offsets, total_raw_bytes) = collect_row_offsets(&rows);
-        let anchor_count = row_count.div_ceil(STRIDE8_ROWS);
-        let mut anchor_data = Vec::new();
-        let mut anchor_offsets = Vec::with_capacity(anchor_count + 1);
-        anchor_offsets.push(0u32);
-        let mut prefix_lens = Vec::with_capacity(row_count);
-        let mut anchor_len_max = 0usize;
-        let mut total_residual_bytes = 0usize;
-
-        for group_index in 0..anchor_count {
-            let base_row = group_index * STRIDE8_ROWS;
-            let end = (base_row + STRIDE8_ROWS).min(row_count);
-            let mut anchor: &[u8] = &[];
-            for row_index in base_row..end {
-                if rows.is_valid(row_index) {
-                    anchor = rows.row(row_index);
-                    break;
-                }
-            }
-            anchor_data.extend_from_slice(anchor);
-            anchor_offsets.push(narrow(anchor_data.len()));
-            anchor_len_max = anchor_len_max.max(anchor.len());
-
-            for row_index in base_row..end {
-                if !rows.is_valid(row_index) {
-                    prefix_lens.push(0u16);
-                    continue;
-                }
-                let row = rows.row(row_index);
-                // Prefix lengths are stored as `u16`. Clamping is lossless: a shorter shared
-                // prefix is still a prefix, and the remaining bytes go to the residual.
-                let prefix_len = lcp_len(anchor, row).min(usize::from(u16::MAX));
-                prefix_lens.push(narrow(prefix_len));
-                total_residual_bytes += row.len() - prefix_len;
-            }
-        }
+        let Stride8Anchors {
+            anchors,
+            prefix_lens,
+            total_residual_bytes,
+        } = encode_stride8_prefix_anchors(&rows);
 
         let residual_view = Stride8Residuals {
             rows: &rows,
             prefix_lens: &prefix_lens,
         };
-        let PrefixFramePayload {
-            residuals: residual_data,
-            anchors:
-                AnchorCompression {
-                    mut wire_compressed,
-                    symbol_table: final_symbol_table,
-                    seed_fingerprint: final_seed_fingerprint,
-                },
-        } = encode_prefix_frame_payload(
+        let payload = encode_prefix_frame_payload(
             AnchorBytes {
-                data: &anchor_data,
-                offsets: &anchor_offsets,
+                data: &anchors.data,
+                offsets: &anchors.offsets,
             },
             &residual_view,
-            total_residual_bytes,
+            u64_to_usize(total_residual_bytes),
             settings,
             trained_symbol,
             scratch,
         );
-
-        anchor_data.resize(anchor_data.len() + DECODE_BUFFER_PADDING as usize, 0);
-        shrink_if_oversized(&mut anchor_data);
-        if let Some(ref mut compressed_buffer) = wire_compressed {
-            shrink_if_oversized(compressed_buffer);
-        }
         let prefix = PrefixFrame {
-            anchors: AnchorTable {
-                data: anchor_data,
-                offsets: anchor_offsets,
-                hashes: OnceLock::new(),
-                wire_compressed,
-                front_coded_lcp_wire: None,
-                len_max: narrow(anchor_len_max),
-            },
+            anchors: padded_anchor_table(anchors, payload.anchors.wire_compressed, None),
             index: PrefixIndex::Stride8 { prefix_lens },
         };
         assert_framed_totals(&row_out_offsets, row_count, total_raw_bytes);
@@ -466,12 +369,12 @@ impl FrseBlock {
             settings.config.checksum(),
             BlockContents {
                 total_raw_bytes: narrow(total_raw_bytes),
-                symbol_table: final_symbol_table,
-                external_seed_fingerprint: final_seed_fingerprint,
+                symbol_table: payload.anchors.symbol_table,
+                external_seed_fingerprint: payload.anchors.seed_fingerprint,
                 data: BlockData::Framed {
                     prefix: Some(prefix),
                     row_out_offsets,
-                    residuals: residual_data,
+                    residuals: payload.residuals,
                 },
             },
         )
@@ -486,7 +389,6 @@ impl FrseBlock {
     ) -> Self {
         let row_count = rows.len();
         let (row_out_offsets, total_raw_bytes) = collect_row_offsets(&rows);
-        let buckets = prefix_first_byte_buckets(sorted_prefixes);
         let mut anchor_data = Vec::new();
         let mut anchor_offsets = Vec::with_capacity(sorted_prefixes.len() + 2);
         // Anchor 0 is always the empty prefix "" (eliminates any sentinel value).
@@ -498,58 +400,15 @@ impl FrseBlock {
             anchor_offsets.push(narrow(anchor_data.len()));
             anchor_len_max = anchor_len_max.max(prefix.len());
         }
-
-        let mut row_anchors = Vec::with_capacity(row_count);
-        let mut total_residual_bytes = 0usize;
-        for row_index in 0..row_count {
-            if !rows.is_valid(row_index) {
-                row_anchors.push(0u8);
-                continue;
-            }
-            let row = rows.row(row_index);
-            let mut matched: Option<(usize, &[u8])> = None;
-            if let Some(&first_byte) = row.first() {
-                let (bucket_start, bucket_end) = buckets[usize::from(first_byte)];
-                let (bucket_start, bucket_end) =
-                    (usize::from(bucket_start), usize::from(bucket_end));
-                if bucket_start < bucket_end {
-                    if bucket_end - bucket_start == 1 {
-                        let prefix = sorted_prefixes[bucket_start];
-                        if row.starts_with(prefix) {
-                            matched = Some((bucket_start, prefix));
-                        }
-                    } else {
-                        let bucket = &sorted_prefixes[bucket_start..bucket_end];
-                        let position = bucket.partition_point(|&prefix| prefix <= row);
-                        if position > 0 && row.starts_with(bucket[position - 1]) {
-                            matched = Some((bucket_start + position - 1, bucket[position - 1]));
-                        }
-                    }
-                }
-            }
-            if let Some((prefix_index, prefix)) = matched {
-                row_anchors.push(narrow(prefix_index + 1));
-                total_residual_bytes += row.len() - prefix.len();
-            } else {
-                row_anchors.push(0u8);
-                total_residual_bytes += row.len();
-            }
-        }
+        let (row_anchors, total_residual_bytes) =
+            encode_prefix_dictionary_row_anchors(&rows, sorted_prefixes);
 
         let residual_view = PrefixDictionaryResiduals {
             rows: &rows,
             row_anchors: &row_anchors,
             anchor_offsets: &anchor_offsets,
         };
-        let PrefixFramePayload {
-            residuals: residual_data,
-            anchors:
-                AnchorCompression {
-                    mut wire_compressed,
-                    symbol_table: final_symbol_table,
-                    seed_fingerprint: final_seed_fingerprint,
-                },
-        } = encode_prefix_frame_payload(
+        let payload = encode_prefix_frame_payload(
             AnchorBytes {
                 data: &anchor_data,
                 offsets: &anchor_offsets,
@@ -560,21 +419,13 @@ impl FrseBlock {
             trained_symbol,
             scratch,
         );
-
-        anchor_data.resize(anchor_data.len() + DECODE_BUFFER_PADDING as usize, 0);
-        shrink_if_oversized(&mut anchor_data);
-        if let Some(ref mut compressed_buffer) = wire_compressed {
-            shrink_if_oversized(compressed_buffer);
-        }
+        let anchors = AnchorBytesOwned {
+            data: anchor_data,
+            offsets: anchor_offsets,
+            len_max: narrow(anchor_len_max),
+        };
         let prefix = PrefixFrame {
-            anchors: AnchorTable {
-                data: anchor_data,
-                offsets: anchor_offsets,
-                hashes: OnceLock::new(),
-                wire_compressed,
-                front_coded_lcp_wire: None,
-                len_max: narrow(anchor_len_max),
-            },
+            anchors: padded_anchor_table(anchors, payload.anchors.wire_compressed, None),
             index: PrefixIndex::Dictionary { row_anchors },
         };
         assert_framed_totals(&row_out_offsets, row_count, total_raw_bytes);
@@ -583,16 +434,206 @@ impl FrseBlock {
             settings.config.checksum(),
             BlockContents {
                 total_raw_bytes: narrow(total_raw_bytes),
-                symbol_table: final_symbol_table,
-                external_seed_fingerprint: final_seed_fingerprint,
+                symbol_table: payload.anchors.symbol_table,
+                external_seed_fingerprint: payload.anchors.seed_fingerprint,
                 data: BlockData::Framed {
                     prefix: Some(prefix),
                     row_out_offsets,
-                    residuals: residual_data,
+                    residuals: payload.residuals,
                 },
             },
         )
     }
+}
+
+/// Decoded output byte offset of each 64-row mini-block group (`group_count + 1` prefix sums):
+/// the summed anchor lengths of the group's rows.
+fn encode_whole_dictionary_group_offsets(
+    mini_ids: &MiniBlockIds,
+    ids: &[u32],
+    anchor_offsets: &[u32],
+    row_count: usize,
+) -> Vec<u32> {
+    let anchor_len = |anchor_id: usize| anchor_offsets[anchor_id + 1] - anchor_offsets[anchor_id];
+    let group_count = mini_ids.group_count();
+    let mut group_out_offsets = Vec::with_capacity(group_count + 1);
+    group_out_offsets.push(0u32);
+    let mut running_bytes = 0u32;
+    for group_index in 0..group_count {
+        let base_row = group_index * MINI_BLOCK_ROWS;
+        let group_row_count = (row_count - base_row).min(MINI_BLOCK_ROWS);
+        match mini_ids.group_kind(group_index) {
+            GroupKind::Constant(constant_id) => {
+                running_bytes +=
+                    anchor_len(constant_id as usize) * narrow::<u32, _>(group_row_count);
+            }
+            GroupKind::Sparse {
+                base_id,
+                exception_mask,
+            } => {
+                let exception_count = exception_mask.count_ones() as usize;
+                running_bytes += anchor_len(base_id as usize)
+                    * narrow::<u32, _>(group_row_count - exception_count);
+                let mut mask = exception_mask;
+                while mask != 0 {
+                    let lane = mask.trailing_zeros() as usize;
+                    running_bytes += anchor_len(ids[base_row + lane] as usize);
+                    mask &= mask - 1;
+                }
+            }
+            GroupKind::Packed => {
+                for &anchor_id in &ids[base_row..base_row + group_row_count] {
+                    running_bytes += anchor_len(anchor_id as usize);
+                }
+            }
+        }
+        group_out_offsets.push(running_bytes);
+    }
+    group_out_offsets
+}
+
+/// Owned concatenated anchor bytes, their prefix-sum offsets, and the longest anchor's length.
+struct AnchorBytesOwned {
+    data: Vec<u8>,
+    offsets: Vec<u32>,
+    len_max: u32,
+}
+
+/// Pad the anchor bytes with [`DECODE_BUFFER_PADDING`] for SIMD loads, release oversized
+/// capacity, and build the in-memory [`AnchorTable`].
+fn padded_anchor_table(
+    anchors: AnchorBytesOwned,
+    mut wire_compressed: Option<Vec<u8>>,
+    front_coded_lcp_wire: Option<Vec<u8>>,
+) -> AnchorTable {
+    let AnchorBytesOwned {
+        mut data,
+        mut offsets,
+        len_max,
+    } = anchors;
+    data.resize(data.len() + DECODE_BUFFER_PADDING as usize, 0);
+    shrink_if_oversized(&mut data);
+    shrink_if_oversized(&mut offsets);
+    if let Some(ref mut compressed_buffer) = wire_compressed {
+        shrink_if_oversized(compressed_buffer);
+    }
+    AnchorTable {
+        data,
+        offsets,
+        hashes: OnceLock::new(),
+        wire_compressed,
+        front_coded_lcp_wire,
+        len_max,
+    }
+}
+
+/// [`encode_stride8_prefix_anchors`] result.
+struct Stride8Anchors {
+    /// One anchor per 8-row group: the group's first valid row (empty when all are NULL).
+    anchors: AnchorBytesOwned,
+    /// Per-row shared prefix length with the row's group anchor (0 for NULL rows).
+    prefix_lens: Vec<u16>,
+    /// Bytes left for the residuals after removing every row's shared prefix.
+    total_residual_bytes: u64,
+}
+
+/// Pick each 8-row group's anchor and every row's shared prefix length with it.
+fn encode_stride8_prefix_anchors<'a, R: RowSource<'a>>(rows: &R) -> Stride8Anchors {
+    let row_count = rows.len();
+    let anchor_count = row_count.div_ceil(STRIDE8_ROWS);
+    let mut anchor_data = Vec::new();
+    let mut anchor_offsets = Vec::with_capacity(anchor_count + 1);
+    anchor_offsets.push(0u32);
+    let mut prefix_lens = Vec::with_capacity(row_count);
+    let mut anchor_len_max = 0usize;
+    let mut total_residual_bytes = 0usize;
+
+    for group_index in 0..anchor_count {
+        let base_row = group_index * STRIDE8_ROWS;
+        let end = (base_row + STRIDE8_ROWS).min(row_count);
+        let anchor: &[u8] = (base_row..end)
+            .find(|&row_index| rows.is_valid(row_index))
+            .map_or(&[], |row_index| rows.row(row_index));
+        anchor_data.extend_from_slice(anchor);
+        anchor_offsets.push(narrow(anchor_data.len()));
+        anchor_len_max = anchor_len_max.max(anchor.len());
+
+        for row_index in base_row..end {
+            if !rows.is_valid(row_index) {
+                prefix_lens.push(0u16);
+                continue;
+            }
+            let row = rows.row(row_index);
+            // Prefix lengths are stored as `u16`. Clamping is lossless: a shorter shared
+            // prefix is still a prefix, and the remaining bytes go to the residual.
+            let prefix_len = lcp_len(anchor, row).min(usize::from(u16::MAX));
+            prefix_lens.push(narrow(prefix_len));
+            total_residual_bytes += row.len() - prefix_len;
+        }
+    }
+    assert_eq!(prefix_lens.len(), row_count, "one prefix length per row");
+    Stride8Anchors {
+        anchors: AnchorBytesOwned {
+            data: anchor_data,
+            offsets: anchor_offsets,
+            len_max: narrow(anchor_len_max),
+        },
+        prefix_lens,
+        total_residual_bytes: total_residual_bytes as u64,
+    }
+}
+
+/// Each row's `PrefixDictionary` anchor id (`0` = no prefix or NULL, `i + 1` =
+/// `sorted_prefixes[i]`) and the residual bytes left after removing the matched prefixes.
+fn encode_prefix_dictionary_row_anchors<'a, R: RowSource<'a>>(
+    rows: &R,
+    sorted_prefixes: &[&[u8]],
+) -> (Vec<u8>, usize) {
+    let buckets = prefix_first_byte_buckets(sorted_prefixes);
+    let row_count = rows.len();
+    let mut row_anchors = Vec::with_capacity(row_count);
+    let mut total_residual_bytes = 0usize;
+    for row_index in 0..row_count {
+        if !rows.is_valid(row_index) {
+            row_anchors.push(0u8);
+            continue;
+        }
+        let row = rows.row(row_index);
+        match encode_prefix_dictionary_match(row, sorted_prefixes, &buckets) {
+            Some(prefix_index) => {
+                row_anchors.push(narrow(prefix_index + 1));
+                total_residual_bytes += row.len() - sorted_prefixes[prefix_index].len();
+            }
+            None => {
+                row_anchors.push(0u8);
+                total_residual_bytes += row.len();
+            }
+        }
+    }
+    (row_anchors, total_residual_bytes)
+}
+
+/// Index of the longest prefix in `sorted_prefixes` that `row` starts with, looked up in the
+/// row's first-byte bucket. The prefixes are prefix-free, so at most one matches.
+fn encode_prefix_dictionary_match(
+    row: &[u8],
+    sorted_prefixes: &[&[u8]],
+    buckets: &[(u8, u8); 256],
+) -> Option<usize> {
+    let &first_byte = row.first()?;
+    let (bucket_start, bucket_end) = buckets[usize::from(first_byte)];
+    let (bucket_start, bucket_end) = (usize::from(bucket_start), usize::from(bucket_end));
+    if bucket_start >= bucket_end {
+        return None;
+    }
+    if bucket_end - bucket_start == 1 {
+        return row
+            .starts_with(sorted_prefixes[bucket_start])
+            .then_some(bucket_start);
+    }
+    let bucket = &sorted_prefixes[bucket_start..bucket_end];
+    let position = bucket.partition_point(|&prefix| prefix <= row);
+    (position > 0 && row.starts_with(bucket[position - 1])).then(|| bucket_start + position - 1)
 }
 
 /// O(1) first-byte bucket table indexing `sorted_prefixes`: bucket `b` is the index range of the
@@ -651,44 +692,26 @@ fn encode_prefix_frame_payload<'a, R: RowSource<'a>>(
         })
         .collect();
 
-    let residual_sample = if total_residual_bytes > 0 {
-        Some(RadixSample::from_source(residuals))
-    } else {
-        None
-    };
-
-    let mut fast_residual: Option<ResidualData> = None;
-    let mut deferred_radix64: Option<Radix64Candidate> = None;
-    if total_residual_bytes == 0 {
-        fast_residual = Some(ResidualData::Empty);
-    } else if let Some(ref sample) = residual_sample {
-        if let Some(radix4_residuals) = try_encode_radix4(residuals, sample, total_residual_bytes) {
-            fast_residual = Some(radix4_residuals);
-        } else if let Some(candidate) = discover_radix64_sample(sample) {
-            if candidate.high_entropy {
-                if let Some(radix64_residuals) =
-                    try_encode_radix64(residuals, total_residual_bytes, candidate)
-                {
-                    fast_residual = Some(radix64_residuals);
-                }
-            } else {
-                deferred_radix64 = Some(candidate);
+    let deferred_radix64 =
+        match encode_prefix_frame_payload_fast_residual(residuals, total_residual_bytes) {
+            FastResidual::Encoded(residual_data) => {
+                return PrefixFramePayload {
+                    residuals: residual_data,
+                    anchors: compress_anchors_standalone(
+                        anchor_data,
+                        &anchor_slices,
+                        settings,
+                        scratch,
+                    ),
+                };
             }
-        }
-    }
-
-    if let Some(residual_data) = fast_residual {
-        return PrefixFramePayload {
-            residuals: residual_data,
-            anchors: compress_anchors_standalone(anchor_data, &anchor_slices, settings, scratch),
+            FastResidual::Deferred(candidate) => candidate,
         };
-    }
 
     let choice = match trained_symbol {
         Some((symbol_table, encoder)) => SymbolChoice::Trained(symbol_table, encoder),
         None => select_symbol_table(residuals, &anchor_slices, settings, scratch.as_deref_mut()),
     };
-
     let residual_data = encode_symbol_or_radix64_or_raw(
         residuals,
         total_residual_bytes,
@@ -697,8 +720,53 @@ fn encode_prefix_frame_payload<'a, R: RowSource<'a>>(
         ResidualFraming::Prefixed,
         scratch,
     );
-
     let residuals_use_symbol = matches!(residual_data, ResidualData::Symbol { .. });
+    PrefixFramePayload {
+        residuals: residual_data,
+        anchors: encode_prefix_frame_payload_anchors(anchor_data, &choice, residuals_use_symbol),
+    }
+}
+
+/// [`encode_prefix_frame_payload_fast_residual`] result.
+enum FastResidual {
+    /// Residuals encoded without symbol training (`Empty`, `Radix4`, or high-entropy `Radix64`).
+    Encoded(ResidualData),
+    /// Residuals still to encode, with a `Radix64` candidate to weigh against `Symbol`.
+    Deferred(Option<Radix64Candidate>),
+}
+
+/// Encode the residuals right away when they are empty, fit `Radix4`, or are high-entropy
+/// `Radix64` tokens; otherwise defer to `Symbol` training.
+fn encode_prefix_frame_payload_fast_residual<'a, R: RowSource<'a>>(
+    residuals: &R,
+    total_residual_bytes: usize,
+) -> FastResidual {
+    if total_residual_bytes == 0 {
+        return FastResidual::Encoded(ResidualData::Empty);
+    }
+    let sample = RadixSample::from_source(residuals);
+    if let Some(radix4_residuals) = try_encode_radix4(residuals, &sample, total_residual_bytes) {
+        return FastResidual::Encoded(radix4_residuals);
+    }
+    let Some(candidate) = discover_radix64_sample(&sample) else {
+        return FastResidual::Deferred(None);
+    };
+    if !candidate.high_entropy {
+        return FastResidual::Deferred(Some(candidate));
+    }
+    match try_encode_radix64(residuals, total_residual_bytes, candidate) {
+        Some(radix64_residuals) => FastResidual::Encoded(radix64_residuals),
+        None => FastResidual::Deferred(None),
+    }
+}
+
+/// Compress the anchors with the residuals' symbol table `choice` when that beats the raw
+/// anchors, counting the table's wire cost unless the residuals already pay it.
+fn encode_prefix_frame_payload_anchors(
+    anchor_data: &[u8],
+    choice: &SymbolChoice<'_>,
+    residuals_use_symbol: bool,
+) -> AnchorCompression {
     let anchor_symbol_table_cost = if residuals_use_symbol {
         0
     } else {
@@ -721,106 +789,85 @@ fn encode_prefix_frame_payload<'a, R: RowSource<'a>>(
     };
 
     let uses_symbol = wire_compressed.is_some() || residuals_use_symbol;
-    let final_symbol_table = uses_symbol.then(|| choice.symbol_table_arc());
-    let final_seed_fingerprint = if uses_symbol {
-        choice.seed_fingerprint()
-    } else {
-        None
-    };
-    PrefixFramePayload {
-        residuals: residual_data,
-        anchors: AnchorCompression {
-            wire_compressed,
-            symbol_table: final_symbol_table,
-            seed_fingerprint: final_seed_fingerprint,
+    AnchorCompression {
+        wire_compressed,
+        symbol_table: uses_symbol.then(|| choice.symbol_table_arc()),
+        seed_fingerprint: if uses_symbol {
+            choice.seed_fingerprint()
+        } else {
+            None
         },
     }
+}
+
+/// Compressed `WholeDictionary` anchors: the `Symbol` compression of the (possibly front-coded)
+/// anchor bytes, plus the packed LCP lengths when front-coding (`EXT_ANCHOR_FRONT_CODED`) is on.
+struct WholeDictionaryAnchorCompression {
+    compression: AnchorCompression,
+    front_coded_lcp_wire: Option<Vec<u8>>,
 }
 
 /// Compress strictly sorted `WholeDictionary` anchors, applying wire-only front-coding
 /// (`EXT_ANCHOR_FRONT_CODED`) before optional `SymbolTable` compression whenever adjacent shared
 /// prefixes strictly reduce total wire bytes.
-struct WholeDictionaryAnchorCompression {
-    wire_compressed: Option<Vec<u8>>,
-    symbol_table: Option<Arc<SymbolTable>>,
-    seed_fingerprint: Option<u128>,
-    front_coded_lcp_wire: Option<Vec<u8>>,
-}
-
 fn compress_whole_dictionary_anchors(
     anchor_data: &[u8],
     anchor_slices: &[&[u8]],
     settings: EncodeSettings<'_>,
     scratch: Option<&mut SymbolScratchSlot>,
 ) -> WholeDictionaryAnchorCompression {
+    let standalone = |scratch| WholeDictionaryAnchorCompression {
+        compression: compress_anchors_standalone(anchor_data, anchor_slices, settings, scratch),
+        front_coded_lcp_wire: None,
+    };
     let distinct = anchor_slices.len();
     if distinct < 2 || anchor_data.is_empty() {
-        let AnchorCompression {
-            wire_compressed,
-            symbol_table,
-            seed_fingerprint,
-        } = compress_anchors_standalone(anchor_data, anchor_slices, settings, scratch);
-        return WholeDictionaryAnchorCompression {
-            wire_compressed,
-            symbol_table,
-            seed_fingerprint,
-            front_coded_lcp_wire: None,
-        };
+        return standalone(scratch);
     }
 
-    let mut lcp_lens = Vec::with_capacity(distinct - 1);
-    let mut total_lcp = 0usize;
-    for index in 1..distinct {
-        let shared = lcp_len(anchor_slices[index - 1], anchor_slices[index]);
-        lcp_lens.push(narrow(shared));
-        total_lcp += shared;
-    }
+    let lcp_lens: Vec<u32> = anchor_slices
+        .windows(2)
+        .map(|pair| narrow(lcp_len(pair[0], pair[1])))
+        .collect();
+    let total_lcp: usize = lcp_lens.iter().map(|&lcp| lcp as usize).sum();
     let lcp_wire_bytes = packed_u32_slice_wire_len(&lcp_lens);
     if total_lcp <= lcp_wire_bytes {
-        let AnchorCompression {
-            wire_compressed,
-            symbol_table,
-            seed_fingerprint,
-        } = compress_anchors_standalone(anchor_data, anchor_slices, settings, scratch);
-        return WholeDictionaryAnchorCompression {
-            wire_compressed,
-            symbol_table,
-            seed_fingerprint,
-            front_coded_lcp_wire: None,
-        };
+        return standalone(scratch);
     }
-
     let encode_lcp_wire = |lens: &[u32]| {
         let mut buffer = Vec::with_capacity(lcp_wire_bytes);
         write_packed_u32_slice(lens, &mut buffer);
         buffer
     };
 
-    let front_coded_raw_wire = lcp_wire_bytes + (anchor_data.len() - total_lcp);
     // When LCP removes >3x its own metadata overhead (or when `SymbolTable` won't run on tiny
     // unseeded tables), front-code first and optionally `Symbol`-compress the shorter suffixes.
     if total_lcp > lcp_wire_bytes * 3
         || (anchor_data.len() < ANCHOR_TRAINING_BYTES_MIN && settings.seed.is_none())
     {
         let mut suffix_data = Vec::with_capacity(anchor_data.len() - total_lcp);
-        let mut suffix_slices = Vec::with_capacity(distinct);
-        suffix_data.extend_from_slice(anchor_slices[0]);
-        suffix_slices.push(anchor_slices[0]);
-        for index in 1..distinct {
-            let shared = lcp_lens[index - 1] as usize;
-            let suffix = &anchor_slices[index][shared..];
+        let suffix_slices: Vec<&[u8]> = anchor_slices
+            .iter()
+            .enumerate()
+            .map(|(index, &anchor)| {
+                let shared = if index == 0 {
+                    0
+                } else {
+                    lcp_lens[index - 1] as usize
+                };
+                &anchor[shared..]
+            })
+            .collect();
+        for &suffix in &suffix_slices {
             suffix_data.extend_from_slice(suffix);
-            suffix_slices.push(suffix);
         }
-        let AnchorCompression {
-            wire_compressed,
-            symbol_table,
-            seed_fingerprint,
-        } = compress_anchors_standalone(&suffix_data, &suffix_slices, settings, scratch);
         return WholeDictionaryAnchorCompression {
-            wire_compressed,
-            symbol_table,
-            seed_fingerprint,
+            compression: compress_anchors_standalone(
+                &suffix_data,
+                &suffix_slices,
+                settings,
+                scratch,
+            ),
             front_coded_lcp_wire: Some(encode_lcp_wire(&lcp_lens)),
         };
     }
@@ -828,30 +875,23 @@ fn compress_whole_dictionary_anchors(
     // Marginal-LCP band (`1x < total_lcp / lcp_wire <= 3x`): try plain `Symbol` first so short
     // prefixes can fuse into multi-byte symbols; fall back to front-coded raw if plain `Symbol`
     // does not beat it.
-    let AnchorCompression {
-        wire_compressed,
-        symbol_table,
-        seed_fingerprint,
-    } = compress_anchors_standalone(anchor_data, anchor_slices, settings, scratch);
-    if let (Some(compressed), Some(table)) = (&wire_compressed, &symbol_table) {
-        let symbol_table_overhead = if seed_fingerprint.is_some() {
+    let front_coded_raw_wire = lcp_wire_bytes + (anchor_data.len() - total_lcp);
+    let plain = standalone(scratch);
+    if let (Some(compressed), Some(table)) = (
+        &plain.compression.wire_compressed,
+        &plain.compression.symbol_table,
+    ) {
+        let symbol_table_overhead = if plain.compression.seed_fingerprint.is_some() {
             SEED_FINGERPRINT_BYTES
         } else {
             table.wire_len()
         };
         if symbol_table_overhead + compressed.len() < front_coded_raw_wire {
-            return WholeDictionaryAnchorCompression {
-                wire_compressed,
-                symbol_table,
-                seed_fingerprint,
-                front_coded_lcp_wire: None,
-            };
+            return plain;
         }
     }
     WholeDictionaryAnchorCompression {
-        wire_compressed: None,
-        symbol_table: None,
-        seed_fingerprint: None,
+        compression: AnchorCompression::default(),
         front_coded_lcp_wire: Some(encode_lcp_wire(&lcp_lens)),
     }
 }
