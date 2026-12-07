@@ -38,8 +38,8 @@ pub(crate) const RESIDUAL_PADDING_BYTES: usize = 32;
 /// Maximum byte length of any single slice fed into the `SymbolTable` pair-merge trainer.
 ///
 /// Long rows are chunked into `<= TRAINING_SAMPLE_CHUNK_BYTES_MAX` pieces (analogous to FSST's
-/// 512-byte sample chunking) so per-thread training scratch (`token_buf`) remains strictly bounded
-/// (`<= 1 KiB`) even when a column contains multi-megabyte blobs.
+/// 512-byte sample chunking) so per-thread training scratch (`token_buffer`) remains strictly
+/// bounded (`<= 1 KiB`) even when a column contains multi-megabyte blobs.
 pub(crate) const TRAINING_SAMPLE_CHUNK_BYTES_MAX: usize = 512;
 
 /// Minimum block row count before mid-encode `WholeDictionary` cardinality / byte-budget fallback

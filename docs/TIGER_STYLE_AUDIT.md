@@ -67,28 +67,32 @@ measured the same way; its fallback rows count code sites only (two doc comments
 are left out), and every remaining site carries a comment or propagates with `?`. "After P4" is
 commit `956f6ce` (Phase 4), measured the same way; the struct count uses a script that scans
 `struct`/`enum` bodies outside test modules, and the new `#[allow]` is `f64_to_usize`'s cast.
+"After P5" is `main` after the Phase 5 commits (through the tracker commit), measured the same
+way; the same long-line command gives 111 at the pre-P5 commit `0e97642`. The `MAX_*` regex also
+matches qualifier-last names with a suffix, so its 16 hits are all `SYMBOLS_MAX_RANGE` and
+`SYMBOLS_MAX_DEFAULT`; the remaining `max_*` hits quote the `WIRE_FORMAT.md` field `max_len`.
 
-| Metric | Baseline | After P1 | After P2 | After P3 | After P4 | Target | How to measure |
-|---|---:|---:|---:|---:|---:|---:|---|
-| Runtime asserts in library code | 6 (5 debug-only) | 22 (6 debug-only) + 11 `.expect` | 136 (4 debug-only) + 19 `.expect` | 149 (4 debug-only) + 30 `.expect` | — | ≥ 2 × non-trivial fn count, on average | `grep -rcE '\b(debug_)?assert(_eq\|_ne)?!'`, excluding test modules |
-| Library functions | 758 | — | — | — | — | — | |
-| Functions over 70 lines | 68 | 57 | 61 | 61 | — | 0 | `CLIPPY_CONF_DIR=.clippy-strict cargo clippy -p frse -p frse-arrow --lib -- -W clippy::too_many_lines` |
-| Functions with ≥ 7 parameters | 26 | 43 | 43 | 43 | — | 0 | `CLIPPY_CONF_DIR=.clippy-strict cargo clippy -p frse -p frse-arrow --lib -- -W clippy::too_many_arguments` |
-| Structs with `usize` fields | 25 | — (P4.01) | — | — | 0 | 0 | P4.01 list |
-| Possibly truncating, wrapping, or sign-losing casts | 269 | 266 | 261 | 260 | 0 | 0 | `cargo clippy -p frse -p frse-arrow --lib -- -W clippy::cast_possible_truncation -W clippy::cast_possible_wrap -W clippy::cast_sign_loss` |
-| Integer divisions without stated intent | 57 | 57 | — | — | 62 (audited) | 0 (audited in P4.03) | `-W clippy::integer_division` |
-| Shadowed bindings (`unrelated` / `reuse`) | 6 / 44 | 6 / 47 | — | — | — | 0 / confusing sites cleaned | `-W clippy::shadow_unrelated` (`-W clippy::shadow_reuse` for audit only) |
-| `if` lines with `&&` or `\|\|` | 185 | 186 | — | — | — | Only commented short-circuit bounds checks or simple 2-term guards | P8 table |
-| `else if` | 75 | 75 | 76 | 76 | — | Every chain ends in a considered `else` (or `match`) | P8 table |
-| `if !` | 105 | 105 | — | — | — | Early-return guards and justified checks only | P8 table |
-| `saturating_*` calls | 37 | 37 | 36 | 11 (all commented) | — | Each one commented, or 0 | P3 list |
-| `unwrap_or*` / `.ok()` / `let _ =` | 40 | 33 | 32 | 23 (all commented or `?`) | — | Each one commented, or 0 | P3 list |
-| Bare `unreachable!()` (no message) | 22 | 22 | 0 | 0 | — | 0 | `grep -rn 'unreachable!()'` |
-| Lines over 100 columns (library) | 112 (99 comments, 13 code) | 107 | 108 | 106 | — | 0 | `awk 'length > 100'` |
-| Lines over 100 columns (tests) | 71 | 71 | 71 | 71 | — | 0 | Same |
-| Qualifier-first `max_*`/`min_*` identifiers | 50 | 48 | — | — | — | 0 | `grep -oE '\b(max\|min)_[a-z0-9_]+'` |
-| Qualifier-first `MAX_*`/`MIN_*` constants | 15 | 15 | 16 | 16 | — | 0 | `grep -oE '\b[A-Z0-9_]*(MAX\|MIN)_[A-Z0-9_]+'` |
-| `#[allow(..)]` in library code | 3 | 3 | 3 | 3 | 4 | 0 | `grep -rn '#\[allow'` |
+| Metric | Baseline | After P1 | After P2 | After P3 | After P4 | After P5 | Target | How to measure |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| Runtime asserts in library code | 6 (5 debug-only) | 22 (6 debug-only) + 11 `.expect` | 136 (4 debug-only) + 19 `.expect` | 149 (4 debug-only) + 30 `.expect` | — | — | ≥ 2 × non-trivial fn count, on average | `grep -rcE '\b(debug_)?assert(_eq\|_ne)?!'`, excluding test modules |
+| Library functions | 758 | — | — | — | — | — | — | |
+| Functions over 70 lines | 68 | 57 | 61 | 61 | — | — | 0 | `CLIPPY_CONF_DIR=.clippy-strict cargo clippy -p frse -p frse-arrow --lib -- -W clippy::too_many_lines` |
+| Functions with ≥ 7 parameters | 26 | 43 | 43 | 43 | — | — | 0 | `CLIPPY_CONF_DIR=.clippy-strict cargo clippy -p frse -p frse-arrow --lib -- -W clippy::too_many_arguments` |
+| Structs with `usize` fields | 25 | — (P4.01) | — | — | 0 | — | 0 | P4.01 list |
+| Possibly truncating, wrapping, or sign-losing casts | 269 | 266 | 261 | 260 | 0 | — | 0 | `cargo clippy -p frse -p frse-arrow --lib -- -W clippy::cast_possible_truncation -W clippy::cast_possible_wrap -W clippy::cast_sign_loss` |
+| Integer divisions without stated intent | 57 | 57 | — | — | 62 (audited) | — | 0 (audited in P4.03) | `-W clippy::integer_division` |
+| Shadowed bindings (`unrelated` / `reuse`) | 6 / 44 | 6 / 47 | — | — | — | — | 0 / confusing sites cleaned | `-W clippy::shadow_unrelated` (`-W clippy::shadow_reuse` for audit only) |
+| `if` lines with `&&` or `\|\|` | 185 | 186 | — | — | — | — | Only commented short-circuit bounds checks or simple 2-term guards | P8 table |
+| `else if` | 75 | 75 | 76 | 76 | — | — | Every chain ends in a considered `else` (or `match`) | P8 table |
+| `if !` | 105 | 105 | — | — | — | — | Early-return guards and justified checks only | P8 table |
+| `saturating_*` calls | 37 | 37 | 36 | 11 (all commented) | — | — | Each one commented, or 0 | P3 list |
+| `unwrap_or*` / `.ok()` / `let _ =` | 40 | 33 | 32 | 23 (all commented or `?`) | — | — | Each one commented, or 0 | P3 list |
+| Bare `unreachable!()` (no message) | 22 | 22 | 0 | 0 | — | — | 0 | `grep -rn 'unreachable!()'` |
+| Lines over 100 columns (library) | 112 (99 comments, 13 code) | 107 | 108 | 106 | — | 84 | 0 | `awk 'length > 100'` |
+| Lines over 100 columns (tests) | 71 | 71 | 71 | 71 | — | 70 | 0 | Same |
+| Qualifier-first `max_*`/`min_*` identifiers | 50 | 48 | — | — | — | 4 (all wire-spec `max_len` in `detail:` strings) | 0 | `grep -oE '\b(max\|min)_[a-z0-9_]+'` |
+| Qualifier-first `MAX_*`/`MIN_*` constants | 15 | 15 | 16 | 16 | — | 0 (the regex reports 16, all `SYMBOLS_MAX_RANGE` / `SYMBOLS_MAX_DEFAULT`) | 0 | `grep -oE '\b[A-Z0-9_]*(MAX\|MIN)_[A-Z0-9_]+'` |
+| `#[allow(..)]` in library code | 3 | 3 | 3 | 3 | 4 | 5 (unchanged; the command counts 5 at `0e97642`) | 0 | `grep -rn '#\[allow'` |
 
 ---
 
@@ -591,8 +595,8 @@ Tick each file when every site in it is resolved.
 (casts, batched `util`+`codecs` and `block`+`frse-arrow`); (4) P4.03 (division intent);
 (5) P4.04–P4.06 (sentinels, tuples, index vs count).*
 
-- [ ] **P4.01** Remove `usize` from struct fields (agreed policy). (9acad28) Every struct below is done;
-  only the public `array_len` item stays open (design decision). Retype to the fixed width the
+- [x] **P4.01** Remove `usize` from struct fields (agreed policy). (9acad28, 155cfd5) Every struct
+  below is done, and `array_len` is deleted. Retype to the fixed width the
   domain bounds: rows are `u32` (`MAX_BLOCK_ROWS`), bytes are `u32` within a block, and `u64` when they
   can exceed 4 GiB.
   - [x] `block/decode/framed.rs:78` `Quarter`: `range`, `base`
@@ -624,7 +628,9 @@ Tick each file when every site in it is resolved.
   - [x] `util/input.rs:174` `FlatRows`: `num_rows`, `null_count`
   - [x] `util/wire.rs:94` `WireReader`: `pos`
   - [x] `util/wire.rs:1007` `BorrowedPackedU32`: `count`
-  - [ ] Public API: `ArrowByteArray::array_len() -> usize` (`frse-arrow/lib.rs:57`): return `u32` or `u64`.
+  - [x] Public API: `ArrowByteArray::array_len() -> usize` (`frse-arrow/lib.rs:57`): return `u32` or `u64`.
+    Done with (c) (155cfd5): the sealed trait now has `Array` as a supertrait, so callers use
+    `Array::len`.
     Skipped as a design decision (a trait method, not a struct field, so the struct count is already
     0). Options: (a) `u64`, lossless for any Arrow array; (b) `u32`, which must become fallible
     because Arrow arrays can exceed `MAX_BLOCK_ROWS`; (c) delete it from the sealed trait, since its
@@ -731,18 +737,24 @@ Tick each file when every site in it is resolved.
   - [ ] **P4.07** `codecs/symbol/index.rs` `PhraseIndex::overflow_span: Vec<(u16, u16)>` is a
     same-typed `(start, count)` tuple on the phrase-index lookup path. Name it (found in P4.05; left
     for a benchmarked change because the lookup path is hot).
-- [ ] **P4.06** Index vs count. The rename is done (956f6ce); the name audit stays with P5.03.
+- [x] **P4.06** Index vs count. The rename is done (956f6ce); the name audit is done in P5.03.
   - [x] `max_id` (`codecs/mini_block.rs:237, 457, 893, 1021`) is an exclusive count. The caller passes
     `anchor_count` (`block/wire.rs:750`), and `encode` calls it `distinct`: three names for one
     quantity. Rename to `id_count` everywhere. Done in `mini_block.rs`; callers keep `anchor_count`,
     which names the same quantity from the block side.
-  - [ ] Audit `*_idx`, `*_id`, `*_count`, `*_len`, `*_size` names as part of P5.03, so index (0-based),
-    count (1-based), and size (count × unit) are never mixed.
+  - [x] Audit `*_idx`, `*_id`, `*_count`, `*_len`, `*_size` names as part of P5.03, so index (0-based),
+    count (1-based), and size (count × unit) are never mixed. Done (4ed3041, c01d18c, cdd0b72,
+    ff591fe): `*_idx` is now `*_index` (0 left), `num_*` is now `*_count`, and byte totals are
+    `*_len`.
 - [ ] **P4.08** (Finding, perf) `7_Utf8Multibyte` `starts_with` swings 20-30% with unrelated code changes
   (an assert in the U12 quarter decoder; `narrow` calls in `filter_starts_with`), which points to code
   layout or alignment, not work done. Also: one shared quad counter in that decoder, instead of four
   lane byte counters, measured +13% `rb` on `4_JsonLogs` and +5% on `5_NaturalText` but hit this
   benchmark. Find what makes the `starts_with` loop layout-sensitive, then take the counter.
+  Phase 5 renames and hoisted `let`s in `block/query/filter/whole_dictionary.rs` changed no logic,
+  but no benchmark was run after them.
+- [ ] **P4.09** (Finding, API) `ArrowByteArray::null_buffer` duplicates `Array::nulls` now that
+  `Array` is a supertrait (P4.01). Drop it from the sealed trait and call `Array::nulls`.
 
 ## Phase 5: Naming
 
@@ -753,7 +765,7 @@ Tick each file when every site in it is resolved.
 Do this as a clean sweep after Phases 1–4, so it doesn't fight the logic changes.
 Every later phase uses the new names; IDs above keep the old names, so look them up in this table.
 
-- [ ] **P5.01** Public API renames (qualifier last). Breaking changes are agreed. Update the docs,
+- [x] **P5.01** Public API renames (qualifier last). (5096baf) Breaking changes are agreed. Update the docs,
   README, `docs/ARCHITECTURE.md`, `docs/WIRE_FORMAT.md`, tests, benches, fuzz, and the Python
   reference in the same commit.
 
@@ -767,10 +779,13 @@ Every later phase uses the new names; IDs above keep the old names, so look them
   | `DecodeLimits::max_decoded_bytes` / `with_max_decoded_bytes` | `decoded_bytes_max` / `with_decoded_bytes_max` |
   | `FrseBlock::min_value` / `max_value` | `value_min` / `value_max` |
   | `FrseBlock::max_row_len` | `row_len_max` |
-  | `RowError::OutOfBounds { index }` | Split or rename: today it means either a row id or the far end of a range (`errors.rs:163`) |
-  | `ArrowByteArray::array_len` | Retype per P4.01 |
+  | `RowError::OutOfBounds { index }` | Split: `RowError::IdOutOfBounds { id }` (row or dictionary id) and `RowError::RangeOutOfBounds { start, end }` |
+  | `ArrowByteArray::array_len` | Deleted per P4.01 (155cfd5) |
 
-- [ ] **P5.02** Internal constants (qualifier last).
+  `ReadOptions` setters follow `DecodeLimits` (`rows_max`, `decoded_bytes_max`).
+
+- [x] **P5.02** Internal constants (qualifier last). (8922e14) `SYMBOLS_MAX` is now derived from
+  `CodecConfig::SYMBOLS_MAX_RANGE`, so the separate assert that kept them equal is gone.
 
   | Old | New |
   |---|---|
@@ -787,8 +802,13 @@ Every later phase uses the new names; IDs above keep the old names, so look them
   | `WIRE_MIN_CHECKSUMMED_BYTES` | `WIRE_CHECKSUMMED_BYTES_MIN` |
   | `LINEAR_IN_MAX`, `STACK_ROW_MAX` | Already qualifier-last; check that the nouns read well |
 
-- [ ] **P5.03** Internal identifier glossary. Batch by subsystem (4 commits: `util`, `codecs`,
-  `block`, `frse-arrow`).
+- [x] **P5.03** Internal identifier glossary. Batch by subsystem (4 commits: `util`, `codecs`,
+  `block`, `frse-arrow`). (4ed3041, c01d18c, cdd0b72, ff591fe) Error `detail:` strings and comments
+  that name a `WIRE_FORMAT.md` field keep the spec name (`num_rows`, `max_len`, `exc_mask`),
+  because they quote the wire format, and tests assert on them. `Quarter::base` stays (the
+  quarter's output byte base); a longer name pushed `decode_prefix_rows_four_quarter` past the
+  120-line lint, and P9.03 replaces the numbered quarter names anyway. Locals in the Python
+  reference (`row_idx`, ...) are untouched; only the names that mirror the public API changed.
 
   | Old | New | Notes |
   |---|---|---|
@@ -820,41 +840,51 @@ Every later phase uses the new names; IDs above keep the old names, so look them
   | `len` | **keep** | Rust std vocabulary; kept by policy |
 
   Per-file checklist:
-  - [ ] `block/mod.rs`  - [ ] `block/wire.rs`  - [ ] `block/block_ref.rs`  - [ ] `block/radix_residual.rs`
-  - [ ] `block/encode/mod.rs`  - [ ] `block/encode/select.rs`  - [ ] `block/encode/anchor.rs`  - [ ] `block/encode/residual.rs`
-  - [ ] `block/decode/mod.rs`  - [ ] `block/decode/framed.rs`  - [ ] `block/decode/whole_dictionary.rs`  - [ ] `block/decode/columnar.rs`
-  - [ ] `block/query/mod.rs`  - [ ] `block/query/scalar.rs`  - [ ] `block/query/prune.rs`
-  - [ ] `block/query/filter/mod.rs`  - [ ] `filter/whole_dictionary.rs`  - [ ] `filter/eq.rs`  - [ ] `filter/compare.rs`
-  - [ ] `filter/prefix_suffix.rs`  - [ ] `filter/contains.rs`  - [ ] `filter/ascii_ci.rs`
-  - [ ] `codecs/mini_block.rs`  - [ ] `codecs/radix/mod.rs`  - [ ] `codecs/radix/encode.rs`  - [ ] `codecs/radix/decode.rs`  - [ ] `codecs/radix/query.rs`
-  - [ ] `codecs/symbol/mod.rs`  - [ ] `codecs/symbol/index.rs`  - [ ] `codecs/symbol/train.rs`  - [ ] `codecs/symbol/encode.rs`
-  - [ ] `codecs/symbol/decode.rs`  - [ ] `codecs/symbol/wire.rs`  - [ ] `codecs/symbol/query.rs`
-  - [ ] `util/bitmap.rs`  - [ ] `util/bytes.rs`  - [ ] `util/crc32c.rs`  - [ ] `util/input.rs`  - [ ] `util/wire.rs`  - [ ] `util/mod.rs`
-  - [ ] `config.rs`  - [ ] `errors.rs`  - [ ] `frse-arrow/lib.rs`
-- [ ] **P5.04** Overloaded terms: give each meaning its own word.
-  - [ ] "dict" has three meanings: `SymbolTable` (`dict`, `final_dict`, `SymbolStream.dict`,
+  - [x] `block/mod.rs`  - [x] `block/wire.rs`  - [x] `block/block_ref.rs`  - [x] `block/radix_residual.rs`
+  - [x] `block/encode/mod.rs`  - [x] `block/encode/select.rs`  - [x] `block/encode/anchor.rs`  - [x] `block/encode/residual.rs`
+  - [x] `block/decode/mod.rs`  - [x] `block/decode/framed.rs`  - [x] `block/decode/whole_dictionary.rs`  - [x] `block/decode/columnar.rs`
+  - [x] `block/query/mod.rs`  - [x] `block/query/scalar.rs`  - [x] `block/query/prune.rs`
+  - [x] `block/query/filter/mod.rs`  - [x] `filter/whole_dictionary.rs`  - [x] `filter/eq.rs`  - [x] `filter/compare.rs`
+  - [x] `filter/prefix_suffix.rs`  - [x] `filter/contains.rs`  - [x] `filter/ascii_ci.rs`
+  - [x] `codecs/mini_block.rs`  - [x] `codecs/radix/mod.rs`  - [x] `codecs/radix/encode.rs`  - [x] `codecs/radix/decode.rs`  - [x] `codecs/radix/query.rs`
+  - [x] `codecs/symbol/mod.rs`  - [x] `codecs/symbol/index.rs`  - [x] `codecs/symbol/train.rs`  - [x] `codecs/symbol/encode.rs`
+  - [x] `codecs/symbol/decode.rs`  - [x] `codecs/symbol/wire.rs`  - [x] `codecs/symbol/query.rs`
+  - [x] `util/bitmap.rs`  - [x] `util/bytes.rs`  - [x] `util/crc32c.rs`  - [x] `util/input.rs`  - [x] `util/wire.rs`  - [x] `util/mod.rs`
+  - [x] `config.rs`  - [x] `errors.rs`  - [x] `frse-arrow/lib.rs`
+- [x] **P5.04** Overloaded terms: give each meaning its own word. (8922e14, 4ed3041, c01d18c,
+  cdd0b72)
+  - [x] "dict" has three meanings: `SymbolTable` (`dict`, `final_dict`, `SymbolStream.dict`,
     `sym_dict`), WholeDictionary (`whole_dict_*`), and PrefixDictionary prefixes (`dict_raw_bytes`,
     `block/encode/select.rs:722`). Use `symbol_table`, `whole_dictionary`, `prefix_dictionary`.
     ARCHITECTURE.md already warns about this confusion.
-  - [ ] "table": `SymbolTable` vs alphabet, NFA, and Short2 tables (`SeedDictionary.table`). Rename
-    the non-symbol ones (`alphabet_lut`, `nfa_masks`, ...).
-  - [ ] "wire_bytes": `FrseBlock.wire_bytes` (u64 total) vs `SymbolTable::wire_bytes()` vs
-    `AnchorTable::raw_wire_bytes()`.
-  - [ ] "offsets": token offsets (symbol) vs byte offsets (radix, mini-block) vs row output offsets vs
-    bit offsets. Prefix each one with what it indexes.
-  - [ ] "prefix_len": the anchor prefix length (`block/query/filter/prefix_suffix.rs:110`) vs the needle
+  - [x] "table": `SymbolTable` vs alphabet, NFA, and Short2 tables (`SeedDictionary.table`). Rename
+    the non-symbol ones (`alphabet_lut`, `nfa_masks`, ...). Now `SeedDictionary.symbol_table`,
+    `Alphabet.digit_bytes`, `nfa_masks`, and `Short2Map.slots`.
+  - [x] "wire_bytes": `FrseBlock.wire_bytes` (u64 total) vs `SymbolTable::wire_bytes()` vs
+    `AnchorTable::raw_wire_bytes()`. Byte counts are now `wire_len`; `wire_bytes` names byte slices.
+  - [x] "offsets": token offsets (symbol) vs byte offsets (radix, mini-block) vs row output offsets vs
+    bit offsets. Prefix each one with what it indexes. Done for the ambiguous ones: symbol
+    `token_offsets` and output `row_out_offsets`; bare `offsets` now means byte offsets. The
+    rest moves to P5.06.
+  - [x] "prefix_len": the anchor prefix length (`block/query/filter/prefix_suffix.rs:110`) vs the needle
     length (`:141, 170`).
-  - [ ] "count": rows in a group vs number of anchors. "base" vs `base_id` vs `base_row`.
-  - [ ] `row_idx` vs `row_id` (`block/radix_residual.rs` uses both in sibling methods): pick one.
-  - [ ] `valid_rows` / `valid_count` / `sampled_valid`: pick one.
-  - [ ] Stale "Sym" naming: `BorrowedMetadata::DirectSym`, the error text "Sym residual mode"
+  - [x] "count": rows in a group vs number of anchors. "base" vs `base_id` vs `base_row`. Mini-block
+    uses `group_row_count`, `group_start`, and `base_group`; row bases are `base_row`.
+  - [x] `row_idx` vs `row_id` (`block/radix_residual.rs` uses both in sibling methods): pick one.
+  - [x] `valid_rows` / `valid_count` / `sampled_valid`: pick one. Now
+    `valid_count` / `sampled_valid_count`.
+  - [x] Stale "Sym" naming: `BorrowedMetadata::DirectSym`, the error text "Sym residual mode"
     (`block/wire.rs:1366, 1534`), and `Sym8`/`Sym12` in docs (`codecs/symbol/decode.rs:433, 454, 581, 667`).
-    The code says `Symbol` and `U8`/`U12`.
-  - [ ] `start_a`/`end_a`/`start_b`/`end_b` and `len_a`/`row_a` against parameters
+    The code says `Symbol` and `U8`/`U12`. Library and docs are done; test case labels
+    (`"Direct/Sym"`, ...) still say `Sym`.
+  - [x] `start_a`/`end_a`/`start_b`/`end_b` and `len_a`/`row_a` against parameters
     `left_row_id`/`right_row_id` (`block/query/scalar.rs:174, 223`): use `left_*`/`right_*` throughout.
 - [ ] **P5.05** Helper naming: prefix private single-caller helpers with the calling function's
   name (`read_sector` → `read_sector_callback`), leaving shared utilities unprefixed. Apply while
-  splitting functions in P7.
+  splitting functions in P7. Deferred to P7: the helpers this targets are created by the P7 splits.
+- [ ] **P5.06** (Finding, from P5.04) Generic `offsets` parameters and locals (453 word hits in
+  library code) are still unprefixed. Bare `offsets` now means byte offsets by convention; prefix
+  the rest by what they index (`byte_offsets`, `bit_offset`) when touching those functions.
 
 ## Phase 6: Function shape and parameters
 

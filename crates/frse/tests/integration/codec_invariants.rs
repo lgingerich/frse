@@ -594,9 +594,9 @@ fn whole_dict_filter_eq_encoded_blocks_across_bit_widths() {
     }
 }
 
-/// 2.D: New `filter_eq` fast anchor/first-token verdict paths on `PrefixDictionary` and `Direct + Symbol`
-/// (`U8` and `U12`), including empty rows, exact anchor/single-token matches with longer prefix
-/// siblings, multi-token ties, and all-Reject early exits.
+/// 2.D: New `filter_eq` fast anchor/first-token verdict paths on `PrefixDictionary` and
+/// `Direct + Symbol` (`U8` and `U12`), including empty rows, exact anchor/single-token matches with
+/// longer prefix siblings, multi-token ties, and all-Reject early exits.
 #[test]
 fn filter_eq_prefix_dict_and_direct_sym_early_verdicts() {
     // 1. PrefixDictionary with empty row, exact-anchor rows (res == ""), and anchor+residual rows.

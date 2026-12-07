@@ -33,7 +33,7 @@ impl FrseBlock {
     #[inline]
     #[must_use]
     pub fn value_max(&self) -> Option<&[u8]> {
-        self.zone_map_bounds().map(|(_, max_val)| max_val)
+        self.zone_map_bounds().map(|(_, value_max)| value_max)
     }
 
     /// Borrow already-cached `(min, max)` bounds if populated, without triggering computation.

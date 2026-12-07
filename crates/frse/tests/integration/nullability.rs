@@ -454,7 +454,8 @@ fn nullable_all_anchor_and_residual_modes_and_null_vs_empty() {
         if include_empty_row {
             assert_eq!(block.value_min(), Some(b"".as_slice()));
         } else {
-            // Even if WholeDictionary uses "" internally for NULL slots, value_min must be "alpha_cat"!
+            // Even if WholeDictionary uses "" internally for NULL slots, value_min must be
+            // "alpha_cat"!
             assert_eq!(block.value_min(), Some(b"alpha_cat".as_slice()));
         }
         assert_eq!(block.value_max(), Some(b"gamma_cat".as_slice()));
