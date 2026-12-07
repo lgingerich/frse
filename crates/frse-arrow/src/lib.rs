@@ -636,7 +636,9 @@ fn view_buffers(buffer: Buffer) -> Vec<Buffer> {
     }
 }
 
-fn extract_arrow_validity(nulls: Option<&NullBuffer>, len: usize) -> Option<Vec<u8>> {
+/// The validity bits of an Arrow array with at least one NULL, as a bitmap starting at bit 0:
+/// zero-copy when the array's bit offset is byte-aligned, one word-wise copy otherwise.
+fn extract_arrow_validity(nulls: Option<&NullBuffer>, len: usize) -> Option<Buffer> {
     let null_buffer = nulls?;
     assert_eq!(
         null_buffer.len(),
@@ -646,44 +648,39 @@ fn extract_arrow_validity(nulls: Option<&NullBuffer>, len: usize) -> Option<Vec<
     if null_buffer.null_count() == 0 {
         return None;
     }
-    let inner = null_buffer.inner();
-    let byte_len = len.div_ceil(8);
-    if inner.offset() == 0 {
-        return Some(inner.values()[..byte_len].to_vec());
-    }
-    let mut packed = vec![0u8; byte_len];
-    for row_index in 0..len {
-        if null_buffer.is_valid(row_index) {
-            packed[row_index / 8] |= 1u8 << (row_index % 8);
-        }
-    }
-    Some(packed)
+    let validity = null_buffer.inner().sliced();
+    assert_eq!(
+        validity.len(),
+        len.div_ceil(8),
+        "a sliced Arrow bitmap holds exactly ceil(len / 8) bytes"
+    );
+    Some(validity)
 }
 
 /// Arrow nulls for `len` exported rows: `copy_validity` writes their validity bits into a
-/// scratch bitmap and reports whether any of them is NULL.
+/// bitmap, moved into the Arrow buffer, and reports whether any of them is NULL.
 fn exported_nulls(
     len: usize,
     copy_validity: impl FnOnce(&mut Vec<u8>) -> Result<bool, CodecError>,
 ) -> Result<Option<NullBuffer>, CodecError> {
     let mut validity_bytes = Vec::new();
     let has_nulls = copy_validity(&mut validity_bytes)?;
-    Ok(if has_nulls {
-        build_arrow_nulls(Some(&validity_bytes), len)
-    } else {
-        None
-    })
+    Ok(has_nulls.then(|| arrow_nulls(Buffer::from_vec(validity_bytes), len)))
 }
 
+/// Arrow nulls copied from a block's borrowed validity bitmap (`None` if it has no NULLs).
 fn build_arrow_nulls(validity: Option<&[u8]>, len: usize) -> Option<NullBuffer> {
-    let validity_bytes = validity?;
+    validity.map(|validity_bytes| arrow_nulls(Buffer::from_slice_ref(validity_bytes), len))
+}
+
+/// Arrow nulls over an FRSE validity bitmap already in an Arrow buffer.
+fn arrow_nulls(validity: Buffer, len: usize) -> NullBuffer {
     assert_eq!(
-        validity_bytes.len(),
+        validity.len(),
         len.div_ceil(8),
         "FRSE validity bitmaps hold exactly one bit per row"
     );
-    let boolean_buffer = BooleanBuffer::new(Buffer::from_slice_ref(validity_bytes), 0, len);
-    Some(NullBuffer::new(boolean_buffer))
+    NullBuffer::new(BooleanBuffer::new(validity, 0, len))
 }
 
 fn u32_offsets_to_i32(offsets: Vec<u32>, data_len: usize) -> Result<OffsetBuffer<i32>, CodecError> {
@@ -762,6 +759,18 @@ mod tests {
                 assert_eq!(decoded_string_views.value(row_index), expected_string);
             }
         }
+
+        // A byte-aligned offset borrows the null bitmap, whose last byte carries bits for rows
+        // past the slice.
+        let aligned_strings = full_strings.slice(8, 100);
+        let aligned_block = codec.encode_arrow(&aligned_strings).unwrap();
+        assert!(
+            aligned_block
+                .to_string_array()
+                .unwrap()
+                .iter()
+                .eq(aligned_strings.iter())
+        );
 
         // Range & take decodes into StringArray and StringViewArray.
         let range_strings = block.range_to_string_array(7..53).unwrap();
