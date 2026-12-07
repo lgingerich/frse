@@ -34,170 +34,6 @@ const _: () = assert!(RESIDUAL_PADDING_BYTES >= size_of::<u64>());
 const PHRASE_LEN_BOUND_MASK: u8 = 31;
 const _: () = assert!(PHRASE_LEN_MAX <= PHRASE_LEN_BOUND_MASK);
 
-/// Unpack 4 consecutive `U8` codes into `usize` table indices (`0..256`).
-#[inline(always)]
-fn unpack_u8_quad(chunk: [u8; 4]) -> [usize; 4] {
-    [
-        usize::from(chunk[0]),
-        usize::from(chunk[1]),
-        usize::from(chunk[2]),
-        usize::from(chunk[3]),
-    ]
-}
-
-/// Unpack 4 consecutive 12-bit `U12` codes masked to power-of-two table capacity `N`
-/// (`N` in `{16, 64, 256, 512, 1024, 2048, 4096}`), shifted by `bit_shift` (`0` for even start
-/// token, `4` for odd start token). Every valid code is `< symbol_count <= N`, so `& (N - 1)` is a
-/// no-op on valid streams while letting LLVM statically elide table bounds checks.
-#[inline(always)]
-fn unpack_u12_quad<const N: usize>(chunk: [u8; 8], bit_shift: usize) -> [usize; 4] {
-    // Trusted-stream mask: a no-op on validated codes (see the `decode.rs` module docs).
-    let mask = (N - 1) as u64;
-    let word = u64::from_le_bytes(chunk) >> bit_shift;
-    [
-        u64_to_usize(word & mask),
-        u64_to_usize((word >> 12) & mask),
-        u64_to_usize((word >> 24) & mask),
-        u64_to_usize((word >> 36) & mask),
-    ]
-}
-
-/// Emit 4 phrases into a proven 128B output window using scalar 16B copies (zero bounds checks).
-#[inline(always)]
-fn emit_four_tokens_128_scalar<const N: usize>(
-    codes: [usize; 4],
-    table: &[[u8; 16]; N],
-    lens: &[u8; N],
-    window: &mut [u8; 128],
-) -> usize {
-    window[0..16].copy_from_slice(&table[codes[0]]);
-    let mut out_offset = usize::from(lens[codes[0]] & PHRASE_LEN_BOUND_MASK);
-    window[out_offset..out_offset + 16].copy_from_slice(&table[codes[1]]);
-    out_offset += usize::from(lens[codes[1]] & PHRASE_LEN_BOUND_MASK);
-    window[out_offset..out_offset + 16].copy_from_slice(&table[codes[2]]);
-    out_offset += usize::from(lens[codes[2]] & PHRASE_LEN_BOUND_MASK);
-    window[out_offset..out_offset + 16].copy_from_slice(&table[codes[3]]);
-    out_offset + usize::from(lens[codes[3]] & PHRASE_LEN_BOUND_MASK)
-}
-
-/// Emit 4 phrases into a proven 128B output window using `u8x16` SIMD stores (zero bounds checks).
-#[inline(always)]
-fn emit_four_tokens_128_simd<S: Simd, const N: usize>(
-    simd: S,
-    codes: [usize; 4],
-    table: &[[u8; 16]; N],
-    lens: &[u8; N],
-    window: &mut [u8; 128],
-) -> usize {
-    u8x16::from_slice(simd, &table[codes[0]]).store_slice(&mut window[0..16]);
-    let mut out_offset = usize::from(lens[codes[0]] & PHRASE_LEN_BOUND_MASK);
-    u8x16::from_slice(simd, &table[codes[1]]).store_slice(&mut window[out_offset..out_offset + 16]);
-    out_offset += usize::from(lens[codes[1]] & PHRASE_LEN_BOUND_MASK);
-    u8x16::from_slice(simd, &table[codes[2]]).store_slice(&mut window[out_offset..out_offset + 16]);
-    out_offset += usize::from(lens[codes[2]] & PHRASE_LEN_BOUND_MASK);
-    u8x16::from_slice(simd, &table[codes[3]]).store_slice(&mut window[out_offset..out_offset + 16]);
-    out_offset + usize::from(lens[codes[3]] & PHRASE_LEN_BOUND_MASK)
-}
-
-/// The payload bytes holding the whole 4-token quads of `token_start..token_end` (plus the two
-/// bytes a final 8-byte quad load reads), clamped to the padded payload.
-#[inline(always)]
-fn u12_quad_stream(payload: &[u8], token_start: usize, token_end: usize) -> &[u8] {
-    let quad_count = (token_end - token_start) / 4;
-    if quad_count == 0 {
-        return &[];
-    }
-    let byte_start = u12_byte_offset(token_start);
-    let byte_end = (byte_start + quad_count * 6 + 2).min(payload.len());
-    &payload[byte_start..byte_end]
-}
-
-/// Each quarter's next `W`-byte input chunk at its offset, or `None` once any quarter has fewer
-/// than `W` bytes left (all four lookups run, as in a tuple of `get`s).
-#[inline(always)]
-fn four_quarter_chunks<const W: usize>(
-    streams: [&[u8]; 4],
-    offsets: [usize; 4],
-) -> Option<[&[u8; W]; 4]> {
-    let chunk = |quarter: usize| {
-        streams[quarter]
-            .get(offsets[quarter]..)
-            .and_then(|slice| slice.first_chunk::<W>())
-    };
-    match (chunk(0), chunk(1), chunk(2), chunk(3)) {
-        (Some(chunk0), Some(chunk1), Some(chunk2), Some(chunk3)) => {
-            Some([chunk0, chunk1, chunk2, chunk3])
-        }
-        _ => None,
-    }
-}
-
-/// Each quarter's 128-byte output window at its offset, or `None` once any quarter has fewer
-/// than 128 bytes left.
-#[inline(always)]
-fn four_quarter_windows(
-    [out0, out1, out2, out3]: [&mut [u8]; 4],
-    [offset0, offset1, offset2, offset3]: [usize; 4],
-) -> Option<[&mut [u8; 128]; 4]> {
-    match (
-        out0.get_mut(offset0..)
-            .and_then(|slice| slice.first_chunk_mut::<128>()),
-        out1.get_mut(offset1..)
-            .and_then(|slice| slice.first_chunk_mut::<128>()),
-        out2.get_mut(offset2..)
-            .and_then(|slice| slice.first_chunk_mut::<128>()),
-        out3.get_mut(offset3..)
-            .and_then(|slice| slice.first_chunk_mut::<128>()),
-    ) {
-        (Some(window0), Some(window1), Some(window2), Some(window3)) => {
-            Some([window0, window1, window2, window3])
-        }
-        _ => None,
-    }
-}
-
-/// Emit 4 phrases per quarter across four disjoint 128B windows, interleaving token-by-token
-/// across all four quarters for 4-way address-generation ILP with zero per-token bounds checks.
-#[inline(always)]
-fn emit_four_tokens_four_quarter_128_simd<S: Simd, const N: usize>(
-    simd: S,
-    codes: [[usize; 4]; 4],
-    table: &[[u8; 16]; N],
-    lens: &[u8; N],
-    [window0, window1, window2, window3]: [&mut [u8; 128]; 4],
-) -> [usize; 4] {
-    let [codes0, codes1, codes2, codes3] = codes;
-    u8x16::from_slice(simd, &table[codes0[0]]).store_slice(&mut window0[0..16]);
-    u8x16::from_slice(simd, &table[codes1[0]]).store_slice(&mut window1[0..16]);
-    u8x16::from_slice(simd, &table[codes2[0]]).store_slice(&mut window2[0..16]);
-    u8x16::from_slice(simd, &table[codes3[0]]).store_slice(&mut window3[0..16]);
-    let mut position0 = usize::from(lens[codes0[0]] & PHRASE_LEN_BOUND_MASK);
-    let mut position1 = usize::from(lens[codes1[0]] & PHRASE_LEN_BOUND_MASK);
-    let mut position2 = usize::from(lens[codes2[0]] & PHRASE_LEN_BOUND_MASK);
-    let mut position3 = usize::from(lens[codes3[0]] & PHRASE_LEN_BOUND_MASK);
-
-    macro_rules! emit_step {
-        ($index:literal) => {
-            u8x16::from_slice(simd, &table[codes0[$index]])
-                .store_slice(&mut window0[position0..position0 + 16]);
-            u8x16::from_slice(simd, &table[codes1[$index]])
-                .store_slice(&mut window1[position1..position1 + 16]);
-            u8x16::from_slice(simd, &table[codes2[$index]])
-                .store_slice(&mut window2[position2..position2 + 16]);
-            u8x16::from_slice(simd, &table[codes3[$index]])
-                .store_slice(&mut window3[position3..position3 + 16]);
-            position0 += usize::from(lens[codes0[$index]] & PHRASE_LEN_BOUND_MASK);
-            position1 += usize::from(lens[codes1[$index]] & PHRASE_LEN_BOUND_MASK);
-            position2 += usize::from(lens[codes2[$index]] & PHRASE_LEN_BOUND_MASK);
-            position3 += usize::from(lens[codes3[$index]] & PHRASE_LEN_BOUND_MASK);
-        };
-    }
-    emit_step!(1);
-    emit_step!(2);
-    emit_step!(3);
-    [position0, position1, position2, position3]
-}
-
 impl SymbolTable {
     /// Validate and decode a contiguous slice `compressed` into `target[..expected_len]` in a
     /// single pass (used during deserialization of compressed anchor tables).
@@ -897,6 +733,170 @@ impl SymbolTable {
             position += phrase.len();
         }
     }
+}
+
+/// Unpack 4 consecutive `U8` codes into `usize` table indices (`0..256`).
+#[inline(always)]
+fn unpack_u8_quad(chunk: [u8; 4]) -> [usize; 4] {
+    [
+        usize::from(chunk[0]),
+        usize::from(chunk[1]),
+        usize::from(chunk[2]),
+        usize::from(chunk[3]),
+    ]
+}
+
+/// Unpack 4 consecutive 12-bit `U12` codes masked to power-of-two table capacity `N`
+/// (`N` in `{16, 64, 256, 512, 1024, 2048, 4096}`), shifted by `bit_shift` (`0` for even start
+/// token, `4` for odd start token). Every valid code is `< symbol_count <= N`, so `& (N - 1)` is a
+/// no-op on valid streams while letting LLVM statically elide table bounds checks.
+#[inline(always)]
+fn unpack_u12_quad<const N: usize>(chunk: [u8; 8], bit_shift: usize) -> [usize; 4] {
+    // Trusted-stream mask: a no-op on validated codes (see the `decode.rs` module docs).
+    let mask = (N - 1) as u64;
+    let word = u64::from_le_bytes(chunk) >> bit_shift;
+    [
+        u64_to_usize(word & mask),
+        u64_to_usize((word >> 12) & mask),
+        u64_to_usize((word >> 24) & mask),
+        u64_to_usize((word >> 36) & mask),
+    ]
+}
+
+/// Emit 4 phrases into a proven 128B output window using scalar 16B copies (zero bounds checks).
+#[inline(always)]
+fn emit_four_tokens_128_scalar<const N: usize>(
+    codes: [usize; 4],
+    table: &[[u8; 16]; N],
+    lens: &[u8; N],
+    window: &mut [u8; 128],
+) -> usize {
+    window[0..16].copy_from_slice(&table[codes[0]]);
+    let mut out_offset = usize::from(lens[codes[0]] & PHRASE_LEN_BOUND_MASK);
+    window[out_offset..out_offset + 16].copy_from_slice(&table[codes[1]]);
+    out_offset += usize::from(lens[codes[1]] & PHRASE_LEN_BOUND_MASK);
+    window[out_offset..out_offset + 16].copy_from_slice(&table[codes[2]]);
+    out_offset += usize::from(lens[codes[2]] & PHRASE_LEN_BOUND_MASK);
+    window[out_offset..out_offset + 16].copy_from_slice(&table[codes[3]]);
+    out_offset + usize::from(lens[codes[3]] & PHRASE_LEN_BOUND_MASK)
+}
+
+/// Emit 4 phrases into a proven 128B output window using `u8x16` SIMD stores (zero bounds checks).
+#[inline(always)]
+fn emit_four_tokens_128_simd<S: Simd, const N: usize>(
+    simd: S,
+    codes: [usize; 4],
+    table: &[[u8; 16]; N],
+    lens: &[u8; N],
+    window: &mut [u8; 128],
+) -> usize {
+    u8x16::from_slice(simd, &table[codes[0]]).store_slice(&mut window[0..16]);
+    let mut out_offset = usize::from(lens[codes[0]] & PHRASE_LEN_BOUND_MASK);
+    u8x16::from_slice(simd, &table[codes[1]]).store_slice(&mut window[out_offset..out_offset + 16]);
+    out_offset += usize::from(lens[codes[1]] & PHRASE_LEN_BOUND_MASK);
+    u8x16::from_slice(simd, &table[codes[2]]).store_slice(&mut window[out_offset..out_offset + 16]);
+    out_offset += usize::from(lens[codes[2]] & PHRASE_LEN_BOUND_MASK);
+    u8x16::from_slice(simd, &table[codes[3]]).store_slice(&mut window[out_offset..out_offset + 16]);
+    out_offset + usize::from(lens[codes[3]] & PHRASE_LEN_BOUND_MASK)
+}
+
+/// The payload bytes holding the whole 4-token quads of `token_start..token_end` (plus the two
+/// bytes a final 8-byte quad load reads), clamped to the padded payload.
+#[inline(always)]
+fn u12_quad_stream(payload: &[u8], token_start: usize, token_end: usize) -> &[u8] {
+    let quad_count = (token_end - token_start) / 4;
+    if quad_count == 0 {
+        return &[];
+    }
+    let byte_start = u12_byte_offset(token_start);
+    let byte_end = (byte_start + quad_count * 6 + 2).min(payload.len());
+    &payload[byte_start..byte_end]
+}
+
+/// Each quarter's next `W`-byte input chunk at its offset, or `None` once any quarter has fewer
+/// than `W` bytes left (all four lookups run, as in a tuple of `get`s).
+#[inline(always)]
+fn four_quarter_chunks<const W: usize>(
+    streams: [&[u8]; 4],
+    offsets: [usize; 4],
+) -> Option<[&[u8; W]; 4]> {
+    let chunk = |quarter: usize| {
+        streams[quarter]
+            .get(offsets[quarter]..)
+            .and_then(|slice| slice.first_chunk::<W>())
+    };
+    match (chunk(0), chunk(1), chunk(2), chunk(3)) {
+        (Some(chunk0), Some(chunk1), Some(chunk2), Some(chunk3)) => {
+            Some([chunk0, chunk1, chunk2, chunk3])
+        }
+        _ => None,
+    }
+}
+
+/// Each quarter's 128-byte output window at its offset, or `None` once any quarter has fewer
+/// than 128 bytes left.
+#[inline(always)]
+fn four_quarter_windows(
+    [out0, out1, out2, out3]: [&mut [u8]; 4],
+    [offset0, offset1, offset2, offset3]: [usize; 4],
+) -> Option<[&mut [u8; 128]; 4]> {
+    match (
+        out0.get_mut(offset0..)
+            .and_then(|slice| slice.first_chunk_mut::<128>()),
+        out1.get_mut(offset1..)
+            .and_then(|slice| slice.first_chunk_mut::<128>()),
+        out2.get_mut(offset2..)
+            .and_then(|slice| slice.first_chunk_mut::<128>()),
+        out3.get_mut(offset3..)
+            .and_then(|slice| slice.first_chunk_mut::<128>()),
+    ) {
+        (Some(window0), Some(window1), Some(window2), Some(window3)) => {
+            Some([window0, window1, window2, window3])
+        }
+        _ => None,
+    }
+}
+
+/// Emit 4 phrases per quarter across four disjoint 128B windows, interleaving token-by-token
+/// across all four quarters for 4-way address-generation ILP with zero per-token bounds checks.
+#[inline(always)]
+fn emit_four_tokens_four_quarter_128_simd<S: Simd, const N: usize>(
+    simd: S,
+    codes: [[usize; 4]; 4],
+    table: &[[u8; 16]; N],
+    lens: &[u8; N],
+    [window0, window1, window2, window3]: [&mut [u8; 128]; 4],
+) -> [usize; 4] {
+    let [codes0, codes1, codes2, codes3] = codes;
+    u8x16::from_slice(simd, &table[codes0[0]]).store_slice(&mut window0[0..16]);
+    u8x16::from_slice(simd, &table[codes1[0]]).store_slice(&mut window1[0..16]);
+    u8x16::from_slice(simd, &table[codes2[0]]).store_slice(&mut window2[0..16]);
+    u8x16::from_slice(simd, &table[codes3[0]]).store_slice(&mut window3[0..16]);
+    let mut position0 = usize::from(lens[codes0[0]] & PHRASE_LEN_BOUND_MASK);
+    let mut position1 = usize::from(lens[codes1[0]] & PHRASE_LEN_BOUND_MASK);
+    let mut position2 = usize::from(lens[codes2[0]] & PHRASE_LEN_BOUND_MASK);
+    let mut position3 = usize::from(lens[codes3[0]] & PHRASE_LEN_BOUND_MASK);
+
+    macro_rules! emit_step {
+        ($index:literal) => {
+            u8x16::from_slice(simd, &table[codes0[$index]])
+                .store_slice(&mut window0[position0..position0 + 16]);
+            u8x16::from_slice(simd, &table[codes1[$index]])
+                .store_slice(&mut window1[position1..position1 + 16]);
+            u8x16::from_slice(simd, &table[codes2[$index]])
+                .store_slice(&mut window2[position2..position2 + 16]);
+            u8x16::from_slice(simd, &table[codes3[$index]])
+                .store_slice(&mut window3[position3..position3 + 16]);
+            position0 += usize::from(lens[codes0[$index]] & PHRASE_LEN_BOUND_MASK);
+            position1 += usize::from(lens[codes1[$index]] & PHRASE_LEN_BOUND_MASK);
+            position2 += usize::from(lens[codes2[$index]] & PHRASE_LEN_BOUND_MASK);
+            position3 += usize::from(lens[codes3[$index]] & PHRASE_LEN_BOUND_MASK);
+        };
+    }
+    emit_step!(1);
+    emit_step!(2);
+    emit_step!(3);
+    [position0, position1, position2, position3]
 }
 
 /// Branchless single 12-bit token read at arbitrary (even or odd) token index `token_index`.

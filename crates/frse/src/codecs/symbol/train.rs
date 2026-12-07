@@ -67,6 +67,202 @@ const U12_RAW_BYTES_MIN: usize = 32 * 1024;
 /// code-width tax, which must still clear the `3%` decode margin plus extra dictionary bytes.
 const U12_PAYLOAD_BYTES_MIN: usize = 24 * 1024;
 
+impl SymbolTable {
+    /// Train a column-level seed dictionary (`U12` dictionaries automatically include all 256
+    /// single-byte fallback symbols so unseen bytes on future pages never break coverage).
+    #[must_use]
+    pub(crate) fn train_seed<'a, R: RowSource<'a>>(
+        rows: R,
+        config: &CodecConfig,
+    ) -> (Arc<Self>, SymbolEncoder) {
+        Self::train_impl(&rows, &[], 0, config, U12ByteCoverage::All, None)
+    }
+
+    /// Train a zero-escape dictionary on `rows`, scaling symbol capacity and `U8` vs `U12` wire
+    /// amortization to `target_raw_bytes` when `rows` is a subsample of a larger block.
+    #[must_use]
+    pub(crate) fn train_scaled<'a, R: RowSource<'a>>(
+        rows: &R,
+        target_raw_bytes: usize,
+        config: &CodecConfig,
+        scratch: Option<&mut SymbolScratchSlot>,
+    ) -> (Arc<Self>, SymbolEncoder) {
+        Self::train_impl(
+            rows,
+            &[],
+            target_raw_bytes,
+            config,
+            U12ByteCoverage::Present,
+            scratch,
+        )
+    }
+
+    /// Train a zero-escape dictionary covering both `rows` and `extra` slices (e.g. anchor table
+    /// bytes) without allocating a combined `Vec<&[u8]>`.
+    #[must_use]
+    pub(crate) fn train_scaled_with_extra<'a, R: RowSource<'a>>(
+        rows: &R,
+        extra: &[&'a [u8]],
+        target_raw_bytes: usize,
+        config: &CodecConfig,
+        scratch: Option<&mut SymbolScratchSlot>,
+    ) -> (Arc<Self>, SymbolEncoder) {
+        Self::train_impl(
+            rows,
+            extra,
+            target_raw_bytes,
+            config,
+            U12ByteCoverage::Present,
+            scratch,
+        )
+    }
+
+    fn train_impl<'a, R: RowSource<'a>>(
+        rows: &R,
+        extra: &[&'a [u8]],
+        target_raw_bytes: usize,
+        config: &CodecConfig,
+        coverage: U12ByteCoverage,
+        scratch: Option<&mut SymbolScratchSlot>,
+    ) -> (Arc<Self>, SymbolEncoder) {
+        let scan = scan_present_bytes(rows, extra);
+        if scan.scanned_raw == 0 {
+            return (Arc::new(Self::empty()), SymbolEncoder::empty());
+        }
+        let present = scan.present;
+        let total_raw = target_raw_bytes.max(u64_to_usize(scan.scanned_raw));
+        let distinct_bytes: usize = present.iter().map(|word| word.count_ones() as usize).sum();
+        let symbols_max = usize::from(config.symbols_max());
+        let block_capacity = (total_raw / 40).clamp(256, SYMBOLS_MAX);
+        let allow_u12 = symbols_max > 256 && block_capacity > 256 && total_raw >= U12_RAW_BYTES_MIN;
+        let split_sample = collect_training_and_validation_samples(
+            rows,
+            extra,
+            &scan,
+            total_raw,
+            config.train_rounds(),
+            allow_u12,
+        );
+        let train_samples = &split_sample.train;
+        let train_scale = (total_raw as f64) / (split_sample.train_bytes as f64);
+        let (eval_samples, eval_scale, has_holdout) = split_sample.eval_samples(total_raw);
+        let u8_pool_capacity = (distinct_bytes + 512).min(768);
+        let train_context = TrainContext {
+            train_samples,
+            present,
+            distinct_bytes: narrow(distinct_bytes),
+            rounds: config.train_rounds(),
+            total_raw: total_raw as u64,
+            train_scale,
+            eval_samples,
+            eval_scale,
+            has_holdout,
+        };
+
+        let (symbol_table, encoder) = with_symbol_scratch(scratch, |unguarded| {
+            // RAII guard ensures `index_scratch.short2` is restored to all `u16::MAX` even on
+            // unwind.
+            let guard = TrainShort2Guard(unguarded);
+            let symbol_scratch = &mut *guard.0;
+
+            // Stage 1: Always train a clean `U8`-native table (compact `<= 768` merge pool) so `U8`
+            // is never a degraded top-256 slice of a fragmented 1,600–4,096-entry `U12` pool, and
+            // so `U12` competes apples-to-apples against a real `U8` dictionary on `eval_samples`.
+            let Some(u8_total_estimate) =
+                train_u8_stage(symbol_scratch, &train_context, u8_pool_capacity, allow_u12)
+            else {
+                return symbol_scratch.u8_table();
+            };
+
+            // Stage 2: Train a dedicated `U12` table cleanly from single bytes and accept it iff
+            // it beats the native `U8` candidate by `> 3%` out-of-sample (amortizing `U12`'s
+            // slower 12-bit decode path and larger dictionary).
+            let wide_capacity = symbols_max.min(block_capacity);
+            let wide_single = run_generation_rounds(symbol_scratch, &train_context, wide_capacity);
+            let (active_wide_symbols, u12_total_estimate) =
+                measure_wide_candidate(symbol_scratch, &train_context, &wide_single);
+
+            if active_wide_symbols.len() > 256
+                && (u8_total_estimate as f64) > (u12_total_estimate as f64) * 1.03
+            {
+                let missing_singles = match coverage {
+                    U12ByteCoverage::All => Some(present),
+                    U12ByteCoverage::Present => None,
+                };
+                build_final_table(
+                    &symbol_scratch.table_bytes,
+                    &symbol_scratch.symbol_slices,
+                    &symbol_scratch.usage,
+                    active_wide_symbols,
+                    SymbolWidth::U12,
+                    missing_singles,
+                )
+            } else {
+                symbol_scratch.u8_table()
+            }
+        });
+        assert!(
+            usize::from(symbol_table.symbol_count()) >= distinct_bytes,
+            "every present byte keeps its single-byte fallback, so encoding needs no escapes"
+        );
+        (symbol_table, encoder)
+    }
+}
+
+/// Immutable sample statistics and schedule shared across Stage 1 (`U8`) and Stage 2 (`U12`)
+/// dictionary training.
+struct TrainContext<'a> {
+    train_samples: &'a [&'a [u8]],
+    present: [u64; 4],
+    /// Distinct byte values in the sample (`<= 256`).
+    distinct_bytes: u16,
+    rounds: u8,
+    total_raw: u64,
+    train_scale: f64,
+    /// Rows that score candidate tables: the disjoint validation split when sampling held one
+    /// out (`has_holdout`), else `train_samples` again.
+    eval_samples: &'a [&'a [u8]],
+    eval_scale: f64,
+    has_holdout: bool,
+}
+
+/// Which phrase table [`SymbolTrainScratch::tokenize`] matches rows against.
+#[derive(Debug, Clone, Copy)]
+enum TokenizeTable {
+    /// `table_bytes` / `symbol_slices`: the generation being trained.
+    Generation,
+    /// `next_bytes` / `next_slices`: a pruned candidate table being scored.
+    Candidate,
+}
+
+/// Which single-byte phrases a trained `U12` table must hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum U12ByteCoverage {
+    /// Only the bytes present in the training rows (a per-block table).
+    Present,
+    /// All 256 byte values, so a seed dictionary covers bytes unseen in its sample.
+    All,
+}
+
+struct TrainingRoundParams {
+    /// Phrases the next generation may hold (at most `SYMBOLS_MAX`).
+    round_capacity: u32,
+    is_final_round: bool,
+    total_raw: u64,
+    scale: f64,
+}
+
+/// RAII guard that restores `index_scratch.short2` to all `u16::MAX` when training ends, even on
+/// unwind, so the next user of the shared scratch sees an empty table.
+struct TrainShort2Guard<'a>(&'a mut SymbolTrainScratch);
+
+impl Drop for TrainShort2Guard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.index_scratch.clear_short2();
+    }
+}
+
 thread_local! {
     static SYM_SCRATCH: RefCell<Option<Box<SymbolTrainScratch>>> = const { RefCell::new(None) };
 }
@@ -324,202 +520,6 @@ impl SymbolTrainScratch {
             position += len;
         }
     }
-}
-
-/// Which phrase table [`SymbolTrainScratch::tokenize`] matches rows against.
-#[derive(Debug, Clone, Copy)]
-enum TokenizeTable {
-    /// `table_bytes` / `symbol_slices`: the generation being trained.
-    Generation,
-    /// `next_bytes` / `next_slices`: a pruned candidate table being scored.
-    Candidate,
-}
-
-/// Which single-byte phrases a trained `U12` table must hold.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum U12ByteCoverage {
-    /// Only the bytes present in the training rows (a per-block table).
-    Present,
-    /// All 256 byte values, so a seed dictionary covers bytes unseen in its sample.
-    All,
-}
-
-struct TrainingRoundParams {
-    /// Phrases the next generation may hold (at most `SYMBOLS_MAX`).
-    round_capacity: u32,
-    is_final_round: bool,
-    total_raw: u64,
-    scale: f64,
-}
-
-impl SymbolTable {
-    /// Train a column-level seed dictionary (`U12` dictionaries automatically include all 256
-    /// single-byte fallback symbols so unseen bytes on future pages never break coverage).
-    #[must_use]
-    pub(crate) fn train_seed<'a, R: RowSource<'a>>(
-        rows: R,
-        config: &CodecConfig,
-    ) -> (Arc<Self>, SymbolEncoder) {
-        Self::train_impl(&rows, &[], 0, config, U12ByteCoverage::All, None)
-    }
-
-    /// Train a zero-escape dictionary on `rows`, scaling symbol capacity and `U8` vs `U12` wire
-    /// amortization to `target_raw_bytes` when `rows` is a subsample of a larger block.
-    #[must_use]
-    pub(crate) fn train_scaled<'a, R: RowSource<'a>>(
-        rows: &R,
-        target_raw_bytes: usize,
-        config: &CodecConfig,
-        scratch: Option<&mut SymbolScratchSlot>,
-    ) -> (Arc<Self>, SymbolEncoder) {
-        Self::train_impl(
-            rows,
-            &[],
-            target_raw_bytes,
-            config,
-            U12ByteCoverage::Present,
-            scratch,
-        )
-    }
-
-    /// Train a zero-escape dictionary covering both `rows` and `extra` slices (e.g. anchor table
-    /// bytes) without allocating a combined `Vec<&[u8]>`.
-    #[must_use]
-    pub(crate) fn train_scaled_with_extra<'a, R: RowSource<'a>>(
-        rows: &R,
-        extra: &[&'a [u8]],
-        target_raw_bytes: usize,
-        config: &CodecConfig,
-        scratch: Option<&mut SymbolScratchSlot>,
-    ) -> (Arc<Self>, SymbolEncoder) {
-        Self::train_impl(
-            rows,
-            extra,
-            target_raw_bytes,
-            config,
-            U12ByteCoverage::Present,
-            scratch,
-        )
-    }
-
-    fn train_impl<'a, R: RowSource<'a>>(
-        rows: &R,
-        extra: &[&'a [u8]],
-        target_raw_bytes: usize,
-        config: &CodecConfig,
-        coverage: U12ByteCoverage,
-        scratch: Option<&mut SymbolScratchSlot>,
-    ) -> (Arc<Self>, SymbolEncoder) {
-        let scan = scan_present_bytes(rows, extra);
-        if scan.scanned_raw == 0 {
-            return (Arc::new(Self::empty()), SymbolEncoder::empty());
-        }
-        let present = scan.present;
-        let total_raw = target_raw_bytes.max(u64_to_usize(scan.scanned_raw));
-        let distinct_bytes: usize = present.iter().map(|word| word.count_ones() as usize).sum();
-        let symbols_max = usize::from(config.symbols_max());
-        let block_capacity = (total_raw / 40).clamp(256, SYMBOLS_MAX);
-        let allow_u12 = symbols_max > 256 && block_capacity > 256 && total_raw >= U12_RAW_BYTES_MIN;
-        let split_sample = collect_training_and_validation_samples(
-            rows,
-            extra,
-            &scan,
-            total_raw,
-            config.train_rounds(),
-            allow_u12,
-        );
-        let train_samples = &split_sample.train;
-        let train_scale = (total_raw as f64) / (split_sample.train_bytes as f64);
-        let (eval_samples, eval_scale, has_holdout) = split_sample.eval_samples(total_raw);
-        let u8_pool_capacity = (distinct_bytes + 512).min(768);
-        let train_context = TrainContext {
-            train_samples,
-            present,
-            distinct_bytes: narrow(distinct_bytes),
-            rounds: config.train_rounds(),
-            total_raw: total_raw as u64,
-            train_scale,
-            eval_samples,
-            eval_scale,
-            has_holdout,
-        };
-
-        let (symbol_table, encoder) = with_symbol_scratch(scratch, |unguarded| {
-            // RAII guard ensures `index_scratch.short2` is restored to all `u16::MAX` even on
-            // unwind.
-            let guard = TrainShort2Guard(unguarded);
-            let symbol_scratch = &mut *guard.0;
-
-            // Stage 1: Always train a clean `U8`-native table (compact `<= 768` merge pool) so `U8`
-            // is never a degraded top-256 slice of a fragmented 1,600–4,096-entry `U12` pool, and
-            // so `U12` competes apples-to-apples against a real `U8` dictionary on `eval_samples`.
-            let Some(u8_total_estimate) =
-                train_u8_stage(symbol_scratch, &train_context, u8_pool_capacity, allow_u12)
-            else {
-                return symbol_scratch.u8_table();
-            };
-
-            // Stage 2: Train a dedicated `U12` table cleanly from single bytes and accept it iff
-            // it beats the native `U8` candidate by `> 3%` out-of-sample (amortizing `U12`'s
-            // slower 12-bit decode path and larger dictionary).
-            let wide_capacity = symbols_max.min(block_capacity);
-            let wide_single = run_generation_rounds(symbol_scratch, &train_context, wide_capacity);
-            let (active_wide_symbols, u12_total_estimate) =
-                measure_wide_candidate(symbol_scratch, &train_context, &wide_single);
-
-            if active_wide_symbols.len() > 256
-                && (u8_total_estimate as f64) > (u12_total_estimate as f64) * 1.03
-            {
-                let missing_singles = match coverage {
-                    U12ByteCoverage::All => Some(present),
-                    U12ByteCoverage::Present => None,
-                };
-                build_final_table(
-                    &symbol_scratch.table_bytes,
-                    &symbol_scratch.symbol_slices,
-                    &symbol_scratch.usage,
-                    active_wide_symbols,
-                    SymbolWidth::U12,
-                    missing_singles,
-                )
-            } else {
-                symbol_scratch.u8_table()
-            }
-        });
-        assert!(
-            usize::from(symbol_table.symbol_count()) >= distinct_bytes,
-            "every present byte keeps its single-byte fallback, so encoding needs no escapes"
-        );
-        (symbol_table, encoder)
-    }
-}
-
-/// RAII guard that restores `index_scratch.short2` to all `u16::MAX` when training ends, even on
-/// unwind, so the next user of the shared scratch sees an empty table.
-struct TrainShort2Guard<'a>(&'a mut SymbolTrainScratch);
-
-impl Drop for TrainShort2Guard<'_> {
-    #[inline]
-    fn drop(&mut self) {
-        self.0.index_scratch.clear_short2();
-    }
-}
-
-/// Immutable sample statistics and schedule shared across Stage 1 (`U8`) and Stage 2 (`U12`)
-/// dictionary training.
-struct TrainContext<'a> {
-    train_samples: &'a [&'a [u8]],
-    present: [u64; 4],
-    /// Distinct byte values in the sample (`<= 256`).
-    distinct_bytes: u16,
-    rounds: u8,
-    total_raw: u64,
-    train_scale: f64,
-    /// Rows that score candidate tables: the disjoint validation split when sampling held one
-    /// out (`has_holdout`), else `train_samples` again.
-    eval_samples: &'a [&'a [u8]],
-    eval_scale: f64,
-    has_holdout: bool,
 }
 
 /// Train the clean `U8`-native candidate into `symbol_scratch.u8_*`.

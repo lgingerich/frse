@@ -19,6 +19,235 @@ use crate::errors::{CodecError, RowError};
 use crate::util::bitmap::{copy_validity_indices, copy_validity_range};
 use crate::util::{narrow, u64_to_usize};
 
+impl FrseBlock {
+    // ============================================================================================
+    // VECTORIZED RANGE / BATCH DECODE (`decode_range*`)
+    // ============================================================================================
+
+    /// Decode a contiguous row slice `range` (e.g. a 1024- or 2048-row engine batch) into `output`
+    /// and 0-based `row_offsets` without decompressing the rest of the block.
+    ///
+    /// # Errors
+    /// Returns [`CodecError::Row`] wrapping [`RowError::RangeOutOfBounds`] if
+    /// `range.start > range.end` or `range.end > self.row_count()`.
+    ///
+    /// # Panics
+    /// Panics only if an internal invariant is broken, which is a bug in this crate; never on
+    /// caller input (a bad range returns an error).
+    pub fn decode_range(
+        &self,
+        range: Range<u32>,
+        output: &mut Vec<u8>,
+        row_offsets: &mut Vec<u32>,
+    ) -> Result<(), CodecError> {
+        RowError::check_range(&range, self.row_count)?;
+        if range.is_empty() {
+            output.clear();
+            row_offsets.clear();
+            row_offsets.push(0);
+            return Ok(());
+        }
+        if range.start == 0 && range.end == self.row_count {
+            self.decode_all(output, row_offsets);
+            return Ok(());
+        }
+        let row_range = range.start as usize..range.end as usize;
+
+        match &self.data {
+            BlockData::WholeDictionary {
+                anchors,
+                ids,
+                group_out_offsets,
+            } => {
+                let rows = WholeDictionaryRows {
+                    anchors,
+                    ids,
+                    group_out_offsets,
+                    row_count: self.row_count,
+                };
+                decode_whole_dictionary_range(rows, row_range, output, row_offsets);
+            }
+            BlockData::Framed {
+                prefix,
+                row_out_offsets,
+                residuals,
+            } => {
+                let base = row_out_offsets[row_range.start];
+                assert!(
+                    base <= row_out_offsets[row_range.end],
+                    "row_out_offsets ascend: encode and parse build them as prefix sums"
+                );
+                let total = (row_out_offsets[row_range.end] - base) as usize;
+                row_offsets.clear();
+                row_offsets.reserve(row_range.len() + 1);
+                for &offset in &row_out_offsets[row_range.start..=row_range.end] {
+                    row_offsets.push(offset - base);
+                }
+                let Some(needed) = total.checked_add(DECODE_BUFFER_PADDING as usize) else {
+                    return Err(CodecError::OffsetOverflow {
+                        detail: "decoded byte length exceeds u32::MAX",
+                    });
+                };
+                if output.len() < needed {
+                    output.resize(needed, 0);
+                }
+                decode_framed_range_bytes(
+                    prefix.as_ref(),
+                    row_out_offsets,
+                    residuals,
+                    row_range,
+                    output,
+                );
+                output.truncate(total);
+            }
+        }
+        Ok(())
+    }
+
+    /// Extract the LSB-first validity bitmap for `range` into `output`.
+    ///
+    /// Returns `Ok(true)` if the slice contains at least one `NULL` (writing `ceil(range.len()/8)`
+    /// bytes to `output`), or `Ok(false)` if all rows in `range` are non-null (clearing `output`).
+    ///
+    /// # Errors
+    /// Returns [`CodecError::Row`] wrapping [`RowError::RangeOutOfBounds`] if `range` is reversed
+    /// or ends past `self.row_count()`.
+    pub fn copy_validity_range(
+        &self,
+        range: Range<u32>,
+        output: &mut Vec<u8>,
+    ) -> Result<bool, CodecError> {
+        RowError::check_range(&range, self.row_count)?;
+        Ok(copy_validity_range(
+            self.validity.as_deref(),
+            range.start as usize..range.end as usize,
+            output,
+        ))
+    }
+
+    // ============================================================================================
+    // VECTORIZED LATE MATERIALIZATION (`decode_indices*` / `take`)
+    // ============================================================================================
+
+    /// Vectorized late materialization (`take`): decode an arbitrary selection vector `indices`
+    /// (sorted, unsorted, or containing duplicates) into `output` and 0-based `row_offsets`,
+    /// hoisting SIMD dispatch, LUT registers, and prefix cursors **once** across the entire batch.
+    ///
+    /// # Errors
+    /// Returns [`CodecError::Row`] wrapping [`RowError::IdOutOfBounds`] if any index
+    /// `>= self.row_count()`, or [`CodecError::OffsetOverflow`] if the materialized output exceeds
+    /// `u32::MAX` bytes.
+    pub fn decode_indices(
+        &self,
+        indices: &[u32],
+        output: &mut Vec<u8>,
+        row_offsets: &mut Vec<u32>,
+    ) -> Result<(), CodecError> {
+        // Pass 1 validates every index and the total length without touching the caller's
+        // buffers, so an error leaves them unchanged.
+        let mut total_u64 = 0u64;
+        for &row_u32 in indices {
+            if row_u32 >= self.row_count {
+                return Err(RowError::id_out_of_bounds(row_u32).into());
+            }
+            total_u64 += self.row_byte_len(row_u32 as usize) as u64;
+            if total_u64 > u64::from(u32::MAX) {
+                return Err(CodecError::OffsetOverflow {
+                    detail: "decoded byte length exceeds u32::MAX",
+                });
+            }
+        }
+
+        row_offsets.clear();
+        row_offsets.reserve(indices.len() + 1);
+        row_offsets.push(0);
+        let mut running_offset = 0u32;
+        for &row_u32 in indices {
+            // Cannot overflow: pass 1 bounded the sum of these lengths by `u32::MAX`.
+            running_offset += narrow::<u32, _>(self.row_byte_len(row_u32 as usize));
+            row_offsets.push(running_offset);
+        }
+        if indices.is_empty() {
+            output.clear();
+            return Ok(());
+        }
+
+        let total = u64_to_usize(total_u64);
+        if total == 0 {
+            output.clear();
+            return Ok(());
+        }
+        let Some(needed) = total.checked_add(DECODE_BUFFER_PADDING as usize) else {
+            return Err(CodecError::OffsetOverflow {
+                detail: "decoded byte length exceeds u32::MAX",
+            });
+        };
+        if output.len() < needed {
+            output.resize(needed, 0);
+        }
+
+        match &self.data {
+            BlockData::WholeDictionary { anchors, ids, .. } => {
+                for (out_index, &row_u32) in indices.iter().enumerate() {
+                    let anchor_id = ids.get(row_u32 as usize) as usize;
+                    let anchor_start = anchors.offsets[anchor_id] as usize;
+                    let len = anchors.offsets[anchor_id + 1] as usize - anchor_start;
+                    if len > 0 {
+                        let target_offset = row_offsets[out_index] as usize;
+                        copy_padded_slice(
+                            &anchors.data[anchor_start..],
+                            len,
+                            &mut output[target_offset..],
+                        );
+                    }
+                }
+            }
+            BlockData::Framed {
+                prefix,
+                row_out_offsets,
+                residuals,
+            } => {
+                decode_framed_indices_bytes(
+                    prefix.as_ref(),
+                    row_out_offsets,
+                    residuals,
+                    indices,
+                    row_offsets,
+                    output,
+                );
+            }
+        }
+        output.truncate(total);
+        Ok(())
+    }
+
+    /// Extract the LSB-first validity bitmap for a selection vector `indices` into `output`.
+    ///
+    /// Returns `Ok(true)` if any selected row is `NULL`, or `Ok(false)` if all selected rows are
+    /// valid (clearing `output`).
+    ///
+    /// # Errors
+    /// Returns [`CodecError::Row`] wrapping [`RowError::IdOutOfBounds`] if any index
+    /// `>= self.row_count()`.
+    pub fn copy_validity_indices(
+        &self,
+        indices: &[u32],
+        output: &mut Vec<u8>,
+    ) -> Result<bool, CodecError> {
+        for &row_u32 in indices {
+            if row_u32 >= self.row_count {
+                return Err(RowError::id_out_of_bounds(row_u32).into());
+            }
+        }
+        Ok(copy_validity_indices(
+            self.validity.as_deref(),
+            self.row_count as usize,
+            indices,
+            output,
+        ))
+    }
+}
+
 /// Decode a `WholeDictionary` row range into `out` and 0-based `row_offsets`.
 fn decode_whole_dictionary_range(
     rows: WholeDictionaryRows<'_>,
@@ -280,233 +509,4 @@ fn decode_framed_indices_bytes(
             decode_framed_rows(simd, prefix, row_out_offsets, rows, out, decode_residual);
         });
     });
-}
-
-impl FrseBlock {
-    // ============================================================================================
-    // VECTORIZED RANGE / BATCH DECODE (`decode_range*`)
-    // ============================================================================================
-
-    /// Decode a contiguous row slice `range` (e.g. a 1024- or 2048-row engine batch) into `output`
-    /// and 0-based `row_offsets` without decompressing the rest of the block.
-    ///
-    /// # Errors
-    /// Returns [`CodecError::Row`] wrapping [`RowError::RangeOutOfBounds`] if
-    /// `range.start > range.end` or `range.end > self.row_count()`.
-    ///
-    /// # Panics
-    /// Panics only if an internal invariant is broken, which is a bug in this crate; never on
-    /// caller input (a bad range returns an error).
-    pub fn decode_range(
-        &self,
-        range: Range<u32>,
-        output: &mut Vec<u8>,
-        row_offsets: &mut Vec<u32>,
-    ) -> Result<(), CodecError> {
-        RowError::check_range(&range, self.row_count)?;
-        if range.is_empty() {
-            output.clear();
-            row_offsets.clear();
-            row_offsets.push(0);
-            return Ok(());
-        }
-        if range.start == 0 && range.end == self.row_count {
-            self.decode_all(output, row_offsets);
-            return Ok(());
-        }
-        let row_range = range.start as usize..range.end as usize;
-
-        match &self.data {
-            BlockData::WholeDictionary {
-                anchors,
-                ids,
-                group_out_offsets,
-            } => {
-                let rows = WholeDictionaryRows {
-                    anchors,
-                    ids,
-                    group_out_offsets,
-                    row_count: self.row_count,
-                };
-                decode_whole_dictionary_range(rows, row_range, output, row_offsets);
-            }
-            BlockData::Framed {
-                prefix,
-                row_out_offsets,
-                residuals,
-            } => {
-                let base = row_out_offsets[row_range.start];
-                assert!(
-                    base <= row_out_offsets[row_range.end],
-                    "row_out_offsets ascend: encode and parse build them as prefix sums"
-                );
-                let total = (row_out_offsets[row_range.end] - base) as usize;
-                row_offsets.clear();
-                row_offsets.reserve(row_range.len() + 1);
-                for &offset in &row_out_offsets[row_range.start..=row_range.end] {
-                    row_offsets.push(offset - base);
-                }
-                let Some(needed) = total.checked_add(DECODE_BUFFER_PADDING as usize) else {
-                    return Err(CodecError::OffsetOverflow {
-                        detail: "decoded byte length exceeds u32::MAX",
-                    });
-                };
-                if output.len() < needed {
-                    output.resize(needed, 0);
-                }
-                decode_framed_range_bytes(
-                    prefix.as_ref(),
-                    row_out_offsets,
-                    residuals,
-                    row_range,
-                    output,
-                );
-                output.truncate(total);
-            }
-        }
-        Ok(())
-    }
-
-    /// Extract the LSB-first validity bitmap for `range` into `output`.
-    ///
-    /// Returns `Ok(true)` if the slice contains at least one `NULL` (writing `ceil(range.len()/8)`
-    /// bytes to `output`), or `Ok(false)` if all rows in `range` are non-null (clearing `output`).
-    ///
-    /// # Errors
-    /// Returns [`CodecError::Row`] wrapping [`RowError::RangeOutOfBounds`] if `range` is reversed
-    /// or ends past `self.row_count()`.
-    pub fn copy_validity_range(
-        &self,
-        range: Range<u32>,
-        output: &mut Vec<u8>,
-    ) -> Result<bool, CodecError> {
-        RowError::check_range(&range, self.row_count)?;
-        Ok(copy_validity_range(
-            self.validity.as_deref(),
-            range.start as usize..range.end as usize,
-            output,
-        ))
-    }
-
-    // ============================================================================================
-    // VECTORIZED LATE MATERIALIZATION (`decode_indices*` / `take`)
-    // ============================================================================================
-
-    /// Vectorized late materialization (`take`): decode an arbitrary selection vector `indices`
-    /// (sorted, unsorted, or containing duplicates) into `output` and 0-based `row_offsets`,
-    /// hoisting SIMD dispatch, LUT registers, and prefix cursors **once** across the entire batch.
-    ///
-    /// # Errors
-    /// Returns [`CodecError::Row`] wrapping [`RowError::IdOutOfBounds`] if any index
-    /// `>= self.row_count()`, or [`CodecError::OffsetOverflow`] if the materialized output exceeds
-    /// `u32::MAX` bytes.
-    pub fn decode_indices(
-        &self,
-        indices: &[u32],
-        output: &mut Vec<u8>,
-        row_offsets: &mut Vec<u32>,
-    ) -> Result<(), CodecError> {
-        // Pass 1 validates every index and the total length without touching the caller's
-        // buffers, so an error leaves them unchanged.
-        let mut total_u64 = 0u64;
-        for &row_u32 in indices {
-            if row_u32 >= self.row_count {
-                return Err(RowError::id_out_of_bounds(row_u32).into());
-            }
-            total_u64 += self.row_byte_len(row_u32 as usize) as u64;
-            if total_u64 > u64::from(u32::MAX) {
-                return Err(CodecError::OffsetOverflow {
-                    detail: "decoded byte length exceeds u32::MAX",
-                });
-            }
-        }
-
-        row_offsets.clear();
-        row_offsets.reserve(indices.len() + 1);
-        row_offsets.push(0);
-        let mut running_offset = 0u32;
-        for &row_u32 in indices {
-            // Cannot overflow: pass 1 bounded the sum of these lengths by `u32::MAX`.
-            running_offset += narrow::<u32, _>(self.row_byte_len(row_u32 as usize));
-            row_offsets.push(running_offset);
-        }
-        if indices.is_empty() {
-            output.clear();
-            return Ok(());
-        }
-
-        let total = u64_to_usize(total_u64);
-        if total == 0 {
-            output.clear();
-            return Ok(());
-        }
-        let Some(needed) = total.checked_add(DECODE_BUFFER_PADDING as usize) else {
-            return Err(CodecError::OffsetOverflow {
-                detail: "decoded byte length exceeds u32::MAX",
-            });
-        };
-        if output.len() < needed {
-            output.resize(needed, 0);
-        }
-
-        match &self.data {
-            BlockData::WholeDictionary { anchors, ids, .. } => {
-                for (out_index, &row_u32) in indices.iter().enumerate() {
-                    let anchor_id = ids.get(row_u32 as usize) as usize;
-                    let anchor_start = anchors.offsets[anchor_id] as usize;
-                    let len = anchors.offsets[anchor_id + 1] as usize - anchor_start;
-                    if len > 0 {
-                        let target_offset = row_offsets[out_index] as usize;
-                        copy_padded_slice(
-                            &anchors.data[anchor_start..],
-                            len,
-                            &mut output[target_offset..],
-                        );
-                    }
-                }
-            }
-            BlockData::Framed {
-                prefix,
-                row_out_offsets,
-                residuals,
-            } => {
-                decode_framed_indices_bytes(
-                    prefix.as_ref(),
-                    row_out_offsets,
-                    residuals,
-                    indices,
-                    row_offsets,
-                    output,
-                );
-            }
-        }
-        output.truncate(total);
-        Ok(())
-    }
-
-    /// Extract the LSB-first validity bitmap for a selection vector `indices` into `output`.
-    ///
-    /// Returns `Ok(true)` if any selected row is `NULL`, or `Ok(false)` if all selected rows are
-    /// valid (clearing `output`).
-    ///
-    /// # Errors
-    /// Returns [`CodecError::Row`] wrapping [`RowError::IdOutOfBounds`] if any index
-    /// `>= self.row_count()`.
-    pub fn copy_validity_indices(
-        &self,
-        indices: &[u32],
-        output: &mut Vec<u8>,
-    ) -> Result<bool, CodecError> {
-        for &row_u32 in indices {
-            if row_u32 >= self.row_count {
-                return Err(RowError::id_out_of_bounds(row_u32).into());
-            }
-        }
-        Ok(copy_validity_indices(
-            self.validity.as_deref(),
-            self.row_count as usize,
-            indices,
-            output,
-        ))
-    }
 }

@@ -43,6 +43,362 @@ const BALANCED_QUARTER_TOKENS_MIN: usize = 64;
 const _: () = assert!(DECODE_BUFFER_PADDING >= 64);
 const _: () = assert!(PREFIX_SCRATCH_CAPACITY > 2 * DECODE_BUFFER_PADDING as usize);
 
+/// Decode a `BlockData::Framed` block, performing at most one SIMD runtime dispatch per call.
+pub(super) fn decode_framed(
+    prefix: Option<&PrefixFrame>,
+    row_out_offsets: &[u32],
+    residuals: &ResidualData,
+    row_count: usize,
+    out: &mut [u8],
+    prefix_scratch: Option<&mut PrefixDecodeScratchSlot>,
+) {
+    assert_eq!(
+        row_out_offsets.len(),
+        row_count + 1,
+        "row_out_offsets hold a leading 0 plus one end offset per row"
+    );
+    assert!(
+        out.len() >= row_out_offsets[row_count] as usize + DECODE_BUFFER_PADDING as usize,
+        "decode_all_into sizes out to the raw total plus padding for SIMD tail stores"
+    );
+    match prefix {
+        None => decode_framed_direct(row_out_offsets, residuals, row_count, out),
+        Some(frame) => decode_framed_prefix(
+            frame,
+            row_out_offsets,
+            residuals,
+            row_count,
+            out,
+            prefix_scratch,
+        ),
+    }
+}
+
+/// Decode a `Direct` framed block (no prefix frame) across all residual codecs.
+fn decode_framed_direct(
+    row_out_offsets: &[u32],
+    residuals: &ResidualData,
+    row_count: usize,
+    out: &mut [u8],
+) {
+    match residuals {
+        ResidualData::Empty => {}
+        ResidualData::Raw { offsets, payload } => {
+            assert!(
+                offsets.is_none(),
+                "Direct Raw rows are stored back to back, so row_out_offsets index the payload"
+            );
+            let total_raw_bytes = row_out_offsets[row_count] as usize;
+            out[..total_raw_bytes].copy_from_slice(&payload[..total_raw_bytes]);
+        }
+        ResidualData::Symbol {
+            symbol_table,
+            token_offsets,
+            payload,
+        } => decode_direct_symbol(
+            symbol_table,
+            row_out_offsets,
+            token_offsets,
+            payload,
+            row_count,
+            out,
+        ),
+        ResidualData::Radix(RadixResidual::Nibble16(residual)) => {
+            decode_framed_direct_nibble16(residual, row_out_offsets, row_count, out);
+            patch_direct_exceptions(residual.exceptions.as_deref(), row_out_offsets, out);
+        }
+        ResidualData::Radix(RadixResidual::SkeletonNibble16(residual)) => {
+            decode_framed_direct_skeleton(residual, row_out_offsets, row_count, out);
+            patch_direct_exceptions(residual.exceptions.as_deref(), row_out_offsets, out);
+        }
+        ResidualData::Radix(RadixResidual::Radix64(residual)) => {
+            decode_framed_direct_radix64(residual, row_out_offsets, row_count, out);
+            patch_direct_exceptions(residual.exceptions.as_deref(), row_out_offsets, out);
+        }
+    }
+}
+
+/// Decode every `Direct` `Nibble16` row (exception rows are patched afterwards).
+fn decode_framed_direct_nibble16(
+    residual: &PackedResidual<Alphabet16>,
+    row_out_offsets: &[u32],
+    row_count: usize,
+    out: &mut [u8],
+) {
+    let PackedResidual {
+        alphabet,
+        offsets,
+        payload,
+        ..
+    } = residual;
+    dispatch!(Level::new(), simd => {
+        let nibble_registers = NibbleSimdRegisters::load(simd, alphabet);
+        run_direct_rows_four_quarter(out, row_out_offsets, row_count, |row_index, target| {
+            let (packed_start, packed_end) =
+                (offsets[row_index] as usize, offsets[row_index + 1] as usize);
+            if packed_start < packed_end {
+                let len = row_len(row_out_offsets, row_index);
+                decode_nibble16_simd(
+                    simd,
+                    &payload[packed_start..],
+                    len,
+                    nibble_registers,
+                    target,
+                );
+            }
+        });
+    });
+}
+
+/// Decode every `Direct` `SkeletonNibble16` row (exception rows are patched afterwards).
+fn decode_framed_direct_skeleton(
+    residual: &SkeletonResidual,
+    row_out_offsets: &[u32],
+    row_count: usize,
+    out: &mut [u8],
+) {
+    let SkeletonResidual {
+        alphabet,
+        skeleton,
+        offsets,
+        payload,
+        ..
+    } = residual;
+    let skeleton_packed_len = usize::from(skeleton.variable_len()).div_ceil(2);
+    let offsets_ref = offsets.as_deref();
+    dispatch!(Level::new(), simd => {
+        let nibble_registers = NibbleSimdRegisters::load(simd, alphabet);
+        let skeleton_registers = SkeletonSimdRegisters::load(simd, skeleton);
+        run_direct_rows_four_quarter(out, row_out_offsets, row_count, |row_index, target| {
+            let (packed_start, packed_end) =
+                skeleton_row_span(offsets_ref, skeleton_packed_len, row_index);
+            if packed_start < packed_end {
+                skeleton.decode_row_simd(
+                    simd,
+                    &payload[packed_start..],
+                    nibble_registers,
+                    skeleton_registers,
+                    target,
+                );
+            }
+        });
+    });
+}
+
+/// Decode every `Direct` `Radix64` row (exception rows are patched afterwards).
+fn decode_framed_direct_radix64(
+    residual: &PackedResidual<Alphabet64>,
+    row_out_offsets: &[u32],
+    row_count: usize,
+    out: &mut [u8],
+) {
+    let PackedResidual {
+        alphabet,
+        offsets,
+        payload,
+        ..
+    } = residual;
+    dispatch!(Level::new(), simd => {
+        let radix64_registers = Radix64SimdRegisters::load(simd, alphabet);
+        run_direct_rows_four_quarter(out, row_out_offsets, row_count, |row_index, target| {
+            let (packed_start, packed_end) =
+                (offsets[row_index] as usize, offsets[row_index + 1] as usize);
+            if packed_start < packed_end {
+                let len = row_len(row_out_offsets, row_index);
+                decode_radix64_simd(
+                    payload,
+                    packed_start..packed_end,
+                    len,
+                    radix64_registers,
+                    alphabet,
+                    target,
+                );
+            }
+        });
+    });
+}
+
+fn decode_direct_symbol(
+    symbol_table: &SymbolTable,
+    row_out_offsets: &[u32],
+    offsets: &[u32],
+    payload: &[u8],
+    row_count: usize,
+    out: &mut [u8],
+) {
+    dispatch!(Level::new(), simd => {
+        if row_count >= SYMBOL_QUARTER_ROWS_MIN {
+            let (split1, split2, split3) = (row_count / 4, row_count / 2, (row_count * 3) / 4);
+            let (quarter0, quarter1, quarter2, quarter3) = split_quarters(
+                out,
+                [
+                    row_out_offsets[split1] as usize,
+                    row_out_offsets[split2] as usize,
+                    row_out_offsets[split3] as usize,
+                ],
+            );
+            match symbol_table.width() {
+                SymbolWidth::U8 => {
+                    symbol_table.decode_four_quarter_u8(
+                        simd,
+                        [
+                            (&payload[0..offsets[split1] as usize], quarter0),
+                            (
+                                &payload[offsets[split1] as usize..offsets[split2] as usize],
+                                quarter1,
+                            ),
+                            (
+                                &payload[offsets[split2] as usize..offsets[split3] as usize],
+                                quarter2,
+                            ),
+                            (
+                                &payload[offsets[split3] as usize..offsets[row_count] as usize],
+                                quarter3,
+                            ),
+                        ],
+                    );
+                }
+                SymbolWidth::U12 => {
+                    symbol_table.decode_four_quarter_u12(
+                        simd,
+                        payload,
+                        [
+                            (0..offsets[split1] as usize, quarter0),
+                            (offsets[split1] as usize..offsets[split2] as usize, quarter1),
+                            (offsets[split2] as usize..offsets[split3] as usize, quarter2),
+                            (
+                                offsets[split3] as usize..offsets[row_count] as usize,
+                                quarter3,
+                            ),
+                        ],
+                    );
+                }
+            }
+            return;
+        }
+        for row_index in 0..row_count {
+            let out_start = row_out_offsets[row_index] as usize;
+            let tokens = offsets[row_index] as usize..offsets[row_index + 1] as usize;
+            if !tokens.is_empty() {
+                decode_symbol_tokens(
+                    simd,
+                    symbol_table,
+                    payload,
+                    tokens,
+                    &mut out[out_start..],
+                    row_len(row_out_offsets, row_index),
+                );
+            }
+        }
+    });
+}
+
+/// Decode a `PrefixFrame` (`Stride8Prefix` / `PrefixDictionary`) block across all residual codecs.
+fn decode_framed_prefix(
+    prefix: &PrefixFrame,
+    row_out_offsets: &[u32],
+    residuals: &ResidualData,
+    row_count: usize,
+    out: &mut [u8],
+    prefix_scratch: Option<&mut PrefixDecodeScratchSlot>,
+) {
+    if row_count < QUARTER_ROWS_MIN {
+        decode_prefix_general_entry(prefix, row_out_offsets, residuals, row_count, out);
+        return;
+    }
+    let decoded_in_quarters = match residuals {
+        ResidualData::Symbol {
+            symbol_table,
+            token_offsets,
+            payload,
+        } => match make_token_balanced_prefix_quarters(
+            out,
+            row_out_offsets,
+            token_offsets,
+            row_count,
+        ) {
+            Some(quarters) => {
+                decode_prefix_symbol_batched_entry(
+                    prefix,
+                    SymbolStream::new(symbol_table, token_offsets, payload),
+                    row_out_offsets,
+                    quarters,
+                    prefix_scratch,
+                );
+                true
+            }
+            None => false,
+        },
+        ResidualData::Empty => false,
+        ResidualData::Radix(_) | ResidualData::Raw { .. } => {
+            match make_prefix_quarters(out, row_out_offsets, row_count) {
+                Some(quarters) => {
+                    decode_framed_prefix_quarters(prefix, row_out_offsets, residuals, quarters);
+                    patch_prefix_exceptions(residuals.exceptions(), prefix, row_out_offsets, out);
+                    true
+                }
+                None => false,
+            }
+        }
+    };
+    if !decoded_in_quarters {
+        decode_prefix_general_entry(prefix, row_out_offsets, residuals, row_count, out);
+    }
+}
+
+/// Decode a non-`Symbol`, non-`Empty` prefix-framed block as four row quarters (radix
+/// exception rows are patched afterwards).
+fn decode_framed_prefix_quarters(
+    prefix: &PrefixFrame,
+    row_out_offsets: &[u32],
+    residuals: &ResidualData,
+    quarters: [Quarter<'_>; 4],
+) {
+    match residuals {
+        ResidualData::Radix(RadixResidual::Nibble16(PackedResidual {
+            alphabet,
+            offsets,
+            payload,
+            ..
+        })) => decode_prefix_nibble16_entry(
+            prefix,
+            alphabet,
+            row_out_offsets,
+            offsets,
+            payload,
+            quarters,
+        ),
+        ResidualData::Radix(RadixResidual::SkeletonNibble16(skeleton_residual)) => {
+            decode_prefix_skeleton_entry(prefix, skeleton_residual, row_out_offsets, quarters);
+        }
+        ResidualData::Radix(RadixResidual::Radix64(PackedResidual {
+            alphabet,
+            offsets,
+            payload,
+            ..
+        })) => decode_prefix_radix64_entry(
+            prefix,
+            alphabet,
+            row_out_offsets,
+            offsets,
+            payload,
+            quarters,
+        ),
+        ResidualData::Raw { offsets, payload } => decode_prefix_raw_entry(
+            prefix,
+            row_out_offsets,
+            offsets.as_deref().expect(
+                "a prefix frame strips row bytes, so Raw residuals carry their own offsets",
+            ),
+            payload,
+            quarters,
+        ),
+        ResidualData::Symbol { .. } | ResidualData::Empty => {
+            unreachable!("decode_framed_prefix decodes Symbol and Empty residuals itself")
+        }
+    }
+}
+
 /// Reusable L1-resident 4x8 KB suffix scratch buffer for 2-pass `PrefixFrame + Symbol` decoding.
 pub(crate) struct PrefixDecodeScratch {
     buffers: Box<[[u8; PREFIX_SCRATCH_CAPACITY]; 4]>,
@@ -104,6 +460,12 @@ struct Quarter<'a> {
     /// Block byte offset of `output[0]`.
     base: u32,
     output: &'a mut [u8],
+}
+
+/// One quarter's Pass 1 symbol-decoded `scratch` and its output `buffer` for Pass 2 stitching.
+struct StitchQuarter<'a> {
+    scratch: &'a [u8],
+    buffer: &'a mut [u8],
 }
 
 impl Quarter<'_> {
@@ -622,362 +984,6 @@ macro_rules! dispatch_residual_decoder {
 }
 pub(super) use dispatch_residual_decoder;
 
-/// Decode a `BlockData::Framed` block, performing at most one SIMD runtime dispatch per call.
-pub(super) fn decode_framed(
-    prefix: Option<&PrefixFrame>,
-    row_out_offsets: &[u32],
-    residuals: &ResidualData,
-    row_count: usize,
-    out: &mut [u8],
-    prefix_scratch: Option<&mut PrefixDecodeScratchSlot>,
-) {
-    assert_eq!(
-        row_out_offsets.len(),
-        row_count + 1,
-        "row_out_offsets hold a leading 0 plus one end offset per row"
-    );
-    assert!(
-        out.len() >= row_out_offsets[row_count] as usize + DECODE_BUFFER_PADDING as usize,
-        "decode_all_into sizes out to the raw total plus padding for SIMD tail stores"
-    );
-    match prefix {
-        None => decode_framed_direct(row_out_offsets, residuals, row_count, out),
-        Some(frame) => decode_framed_prefix(
-            frame,
-            row_out_offsets,
-            residuals,
-            row_count,
-            out,
-            prefix_scratch,
-        ),
-    }
-}
-
-/// Decode a `Direct` framed block (no prefix frame) across all residual codecs.
-fn decode_framed_direct(
-    row_out_offsets: &[u32],
-    residuals: &ResidualData,
-    row_count: usize,
-    out: &mut [u8],
-) {
-    match residuals {
-        ResidualData::Empty => {}
-        ResidualData::Raw { offsets, payload } => {
-            assert!(
-                offsets.is_none(),
-                "Direct Raw rows are stored back to back, so row_out_offsets index the payload"
-            );
-            let total_raw_bytes = row_out_offsets[row_count] as usize;
-            out[..total_raw_bytes].copy_from_slice(&payload[..total_raw_bytes]);
-        }
-        ResidualData::Symbol {
-            symbol_table,
-            token_offsets,
-            payload,
-        } => decode_direct_symbol(
-            symbol_table,
-            row_out_offsets,
-            token_offsets,
-            payload,
-            row_count,
-            out,
-        ),
-        ResidualData::Radix(RadixResidual::Nibble16(residual)) => {
-            decode_framed_direct_nibble16(residual, row_out_offsets, row_count, out);
-            patch_direct_exceptions(residual.exceptions.as_deref(), row_out_offsets, out);
-        }
-        ResidualData::Radix(RadixResidual::SkeletonNibble16(residual)) => {
-            decode_framed_direct_skeleton(residual, row_out_offsets, row_count, out);
-            patch_direct_exceptions(residual.exceptions.as_deref(), row_out_offsets, out);
-        }
-        ResidualData::Radix(RadixResidual::Radix64(residual)) => {
-            decode_framed_direct_radix64(residual, row_out_offsets, row_count, out);
-            patch_direct_exceptions(residual.exceptions.as_deref(), row_out_offsets, out);
-        }
-    }
-}
-
-/// Decode every `Direct` `Nibble16` row (exception rows are patched afterwards).
-fn decode_framed_direct_nibble16(
-    residual: &PackedResidual<Alphabet16>,
-    row_out_offsets: &[u32],
-    row_count: usize,
-    out: &mut [u8],
-) {
-    let PackedResidual {
-        alphabet,
-        offsets,
-        payload,
-        ..
-    } = residual;
-    dispatch!(Level::new(), simd => {
-        let nibble_registers = NibbleSimdRegisters::load(simd, alphabet);
-        run_direct_rows_four_quarter(out, row_out_offsets, row_count, |row_index, target| {
-            let (packed_start, packed_end) =
-                (offsets[row_index] as usize, offsets[row_index + 1] as usize);
-            if packed_start < packed_end {
-                let len = row_len(row_out_offsets, row_index);
-                decode_nibble16_simd(
-                    simd,
-                    &payload[packed_start..],
-                    len,
-                    nibble_registers,
-                    target,
-                );
-            }
-        });
-    });
-}
-
-/// Decode every `Direct` `SkeletonNibble16` row (exception rows are patched afterwards).
-fn decode_framed_direct_skeleton(
-    residual: &SkeletonResidual,
-    row_out_offsets: &[u32],
-    row_count: usize,
-    out: &mut [u8],
-) {
-    let SkeletonResidual {
-        alphabet,
-        skeleton,
-        offsets,
-        payload,
-        ..
-    } = residual;
-    let skeleton_packed_len = usize::from(skeleton.variable_len()).div_ceil(2);
-    let offsets_ref = offsets.as_deref();
-    dispatch!(Level::new(), simd => {
-        let nibble_registers = NibbleSimdRegisters::load(simd, alphabet);
-        let skeleton_registers = SkeletonSimdRegisters::load(simd, skeleton);
-        run_direct_rows_four_quarter(out, row_out_offsets, row_count, |row_index, target| {
-            let (packed_start, packed_end) =
-                skeleton_row_span(offsets_ref, skeleton_packed_len, row_index);
-            if packed_start < packed_end {
-                skeleton.decode_row_simd(
-                    simd,
-                    &payload[packed_start..],
-                    nibble_registers,
-                    skeleton_registers,
-                    target,
-                );
-            }
-        });
-    });
-}
-
-/// Decode every `Direct` `Radix64` row (exception rows are patched afterwards).
-fn decode_framed_direct_radix64(
-    residual: &PackedResidual<Alphabet64>,
-    row_out_offsets: &[u32],
-    row_count: usize,
-    out: &mut [u8],
-) {
-    let PackedResidual {
-        alphabet,
-        offsets,
-        payload,
-        ..
-    } = residual;
-    dispatch!(Level::new(), simd => {
-        let radix64_registers = Radix64SimdRegisters::load(simd, alphabet);
-        run_direct_rows_four_quarter(out, row_out_offsets, row_count, |row_index, target| {
-            let (packed_start, packed_end) =
-                (offsets[row_index] as usize, offsets[row_index + 1] as usize);
-            if packed_start < packed_end {
-                let len = row_len(row_out_offsets, row_index);
-                decode_radix64_simd(
-                    payload,
-                    packed_start..packed_end,
-                    len,
-                    radix64_registers,
-                    alphabet,
-                    target,
-                );
-            }
-        });
-    });
-}
-
-fn decode_direct_symbol(
-    symbol_table: &SymbolTable,
-    row_out_offsets: &[u32],
-    offsets: &[u32],
-    payload: &[u8],
-    row_count: usize,
-    out: &mut [u8],
-) {
-    dispatch!(Level::new(), simd => {
-        if row_count >= SYMBOL_QUARTER_ROWS_MIN {
-            let (split1, split2, split3) = (row_count / 4, row_count / 2, (row_count * 3) / 4);
-            let (quarter0, quarter1, quarter2, quarter3) = split_quarters(
-                out,
-                [
-                    row_out_offsets[split1] as usize,
-                    row_out_offsets[split2] as usize,
-                    row_out_offsets[split3] as usize,
-                ],
-            );
-            match symbol_table.width() {
-                SymbolWidth::U8 => {
-                    symbol_table.decode_four_quarter_u8(
-                        simd,
-                        [
-                            (&payload[0..offsets[split1] as usize], quarter0),
-                            (
-                                &payload[offsets[split1] as usize..offsets[split2] as usize],
-                                quarter1,
-                            ),
-                            (
-                                &payload[offsets[split2] as usize..offsets[split3] as usize],
-                                quarter2,
-                            ),
-                            (
-                                &payload[offsets[split3] as usize..offsets[row_count] as usize],
-                                quarter3,
-                            ),
-                        ],
-                    );
-                }
-                SymbolWidth::U12 => {
-                    symbol_table.decode_four_quarter_u12(
-                        simd,
-                        payload,
-                        [
-                            (0..offsets[split1] as usize, quarter0),
-                            (offsets[split1] as usize..offsets[split2] as usize, quarter1),
-                            (offsets[split2] as usize..offsets[split3] as usize, quarter2),
-                            (
-                                offsets[split3] as usize..offsets[row_count] as usize,
-                                quarter3,
-                            ),
-                        ],
-                    );
-                }
-            }
-            return;
-        }
-        for row_index in 0..row_count {
-            let out_start = row_out_offsets[row_index] as usize;
-            let tokens = offsets[row_index] as usize..offsets[row_index + 1] as usize;
-            if !tokens.is_empty() {
-                decode_symbol_tokens(
-                    simd,
-                    symbol_table,
-                    payload,
-                    tokens,
-                    &mut out[out_start..],
-                    row_len(row_out_offsets, row_index),
-                );
-            }
-        }
-    });
-}
-
-/// Decode a `PrefixFrame` (`Stride8Prefix` / `PrefixDictionary`) block across all residual codecs.
-fn decode_framed_prefix(
-    prefix: &PrefixFrame,
-    row_out_offsets: &[u32],
-    residuals: &ResidualData,
-    row_count: usize,
-    out: &mut [u8],
-    prefix_scratch: Option<&mut PrefixDecodeScratchSlot>,
-) {
-    if row_count < QUARTER_ROWS_MIN {
-        decode_prefix_general_entry(prefix, row_out_offsets, residuals, row_count, out);
-        return;
-    }
-    let decoded_in_quarters = match residuals {
-        ResidualData::Symbol {
-            symbol_table,
-            token_offsets,
-            payload,
-        } => match make_token_balanced_prefix_quarters(
-            out,
-            row_out_offsets,
-            token_offsets,
-            row_count,
-        ) {
-            Some(quarters) => {
-                decode_prefix_symbol_batched_entry(
-                    prefix,
-                    SymbolStream::new(symbol_table, token_offsets, payload),
-                    row_out_offsets,
-                    quarters,
-                    prefix_scratch,
-                );
-                true
-            }
-            None => false,
-        },
-        ResidualData::Empty => false,
-        ResidualData::Radix(_) | ResidualData::Raw { .. } => {
-            match make_prefix_quarters(out, row_out_offsets, row_count) {
-                Some(quarters) => {
-                    decode_framed_prefix_quarters(prefix, row_out_offsets, residuals, quarters);
-                    patch_prefix_exceptions(residuals.exceptions(), prefix, row_out_offsets, out);
-                    true
-                }
-                None => false,
-            }
-        }
-    };
-    if !decoded_in_quarters {
-        decode_prefix_general_entry(prefix, row_out_offsets, residuals, row_count, out);
-    }
-}
-
-/// Decode a non-`Symbol`, non-`Empty` prefix-framed block as four row quarters (radix
-/// exception rows are patched afterwards).
-fn decode_framed_prefix_quarters(
-    prefix: &PrefixFrame,
-    row_out_offsets: &[u32],
-    residuals: &ResidualData,
-    quarters: [Quarter<'_>; 4],
-) {
-    match residuals {
-        ResidualData::Radix(RadixResidual::Nibble16(PackedResidual {
-            alphabet,
-            offsets,
-            payload,
-            ..
-        })) => decode_prefix_nibble16_entry(
-            prefix,
-            alphabet,
-            row_out_offsets,
-            offsets,
-            payload,
-            quarters,
-        ),
-        ResidualData::Radix(RadixResidual::SkeletonNibble16(skeleton_residual)) => {
-            decode_prefix_skeleton_entry(prefix, skeleton_residual, row_out_offsets, quarters);
-        }
-        ResidualData::Radix(RadixResidual::Radix64(PackedResidual {
-            alphabet,
-            offsets,
-            payload,
-            ..
-        })) => decode_prefix_radix64_entry(
-            prefix,
-            alphabet,
-            row_out_offsets,
-            offsets,
-            payload,
-            quarters,
-        ),
-        ResidualData::Raw { offsets, payload } => decode_prefix_raw_entry(
-            prefix,
-            row_out_offsets,
-            offsets.as_deref().expect(
-                "a prefix frame strips row bytes, so Raw residuals carry their own offsets",
-            ),
-            payload,
-            quarters,
-        ),
-        ResidualData::Symbol { .. } | ResidualData::Empty => {
-            unreachable!("decode_framed_prefix decodes Symbol and Empty residuals itself")
-        }
-    }
-}
-
 #[inline(never)]
 fn decode_prefix_nibble16_entry(
     prefix: &PrefixFrame,
@@ -1337,12 +1343,6 @@ fn decode_one_prefix_symbol_row<S: Simd>(
         );
     }
     total_row_len
-}
-
-/// One quarter's Pass 1 symbol-decoded `scratch` and its output `buffer` for Pass 2 stitching.
-struct StitchQuarter<'a> {
-    scratch: &'a [u8],
-    buffer: &'a mut [u8],
 }
 
 /// Dispatch Pass 2 stitching for one quarter batch (`row..batch_end`) by

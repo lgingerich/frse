@@ -29,80 +29,6 @@ pub const BLOCK_UNCOMPRESSED_BYTES_MAX: u32 = u32::MAX;
 /// (`decode_row_into_slice`) leaves them as undefined SIMD scratch space.
 pub const DECODE_BUFFER_PADDING: u32 = 64;
 
-/// Zero bytes appended to every in-memory residual payload (`Symbol`, `Raw`, and radix packed
-/// bytes) so row decoders can take fixed-width loads past a row's last payload byte. Checked
-/// against the widest such load at its use sites (`codecs/radix/decode.rs`,
-/// `codecs/symbol/decode.rs`).
-pub(crate) const RESIDUAL_PADDING_BYTES: usize = 32;
-
-/// Maximum byte length of any single slice fed into the `SymbolTable` pair-merge trainer.
-///
-/// Long rows are chunked into `<= TRAINING_SAMPLE_CHUNK_BYTES_MAX` pieces (analogous to FSST's
-/// 512-byte sample chunking) so per-thread training scratch (`token_buffer`) remains strictly
-/// bounded (`<= 1 KiB`) even when a column contains multi-megabyte blobs.
-pub(crate) const TRAINING_SAMPLE_CHUNK_BYTES_MAX: usize = 512;
-
-/// Minimum block row count before mid-encode `WholeDictionary` cardinality / byte-budget fallback
-/// activates.
-pub(crate) const WHOLE_DICTIONARY_FALLBACK_ROWS_MIN: usize = 256;
-
-/// Maximum distinct-value percentage of `num_rows` tolerated during `WholeDictionary` encoding
-/// before aborting and falling back to framed encoding (`65%`).
-pub(crate) const WHOLE_DICTIONARY_DISTINCT_PERCENT_MAX: usize = 65;
-
-/// Parquet-style dictionary byte ceiling (`16 MiB`) enforced during `WholeDictionary` encoding once
-/// distinct entries reach [`WHOLE_DICTIONARY_FALLBACK_ROWS_MIN`].
-pub(crate) const WHOLE_DICTIONARY_ANCHOR_BYTES_MAX: usize = 16 * 1024 * 1024;
-
-/// Maximum rows decoded per streaming scratch batch in internal scans (`hash_all_with` and
-/// `compute_zone_map_framed`).
-pub(crate) const STREAM_BATCH_ROWS: usize = 2048;
-
-/// Maximum uncompressed bytes decoded per streaming scratch batch in internal scans
-/// (`hash_all_with` and `compute_zone_map_framed`).
-pub(crate) const STREAM_BATCH_BYTES: usize = 65_536;
-
-/// Minimum byte slack tolerated before shrinking oversized `Vec` capacities retained inside a
-/// finished [`FrseBlock`](crate::FrseBlock).
-pub(crate) const VEC_SHRINK_SLACK_BYTES: usize = 256;
-
-// The crate requires a 64-bit (or wider) `usize`; 32-bit targets such as `wasm32` are not
-// supported. Row ids and byte offsets are `u32`, and wire lengths are at most `u64`-sized sums
-// of `u32` values, so widening them to `usize` to index slices is always lossless, and sums
-// such as `u32::MAX + DECODE_BUFFER_PADDING` cannot overflow `usize`.
-const _: () = assert!(usize::BITS >= 64);
-// Decode buffers are `u32` byte totals plus padding, and `u32` row counts plus one; both always
-// fit in `usize`, so sizing them needs no overflow check.
-const _: () = assert!(
-    (u32::MAX as usize)
-        .checked_add(DECODE_BUFFER_PADDING as usize)
-        .is_some()
-);
-// `DECODE_BUFFER_PADDING` is checked where its size matters: against the widest SIMD store at
-// each use site (`codecs/symbol/mod.rs`, `block/decode/framed.rs`,
-// `block/decode/whole_dictionary.rs`).
-const _: () = assert!(STREAM_BATCH_ROWS > 0);
-const _: () = assert!(STREAM_BATCH_BYTES > 0);
-const _: () = assert!(WHOLE_DICTIONARY_DISTINCT_PERCENT_MAX > 0);
-const _: () = assert!(WHOLE_DICTIONARY_DISTINCT_PERCENT_MAX <= 100);
-const _: () = assert!(*CodecConfig::SYMBOLS_MAX_RANGE.start() >= 256);
-const _: () =
-    assert!(*CodecConfig::SYMBOLS_MAX_RANGE.start() <= *CodecConfig::SYMBOLS_MAX_RANGE.end());
-const _: () = assert!(*CodecConfig::TRAIN_ROUNDS_RANGE.start() >= 1);
-const _: () =
-    assert!(*CodecConfig::TRAIN_ROUNDS_RANGE.start() <= *CodecConfig::TRAIN_ROUNDS_RANGE.end());
-// The defaults must be values the setters would accept.
-const _: () = assert!(*CodecConfig::SYMBOLS_MAX_RANGE.start() <= SYMBOLS_MAX_DEFAULT);
-const _: () = assert!(SYMBOLS_MAX_DEFAULT <= *CodecConfig::SYMBOLS_MAX_RANGE.end());
-const _: () = assert!(*CodecConfig::TRAIN_ROUNDS_RANGE.start() <= TRAIN_ROUNDS_DEFAULT);
-const _: () = assert!(TRAIN_ROUNDS_DEFAULT <= *CodecConfig::TRAIN_ROUNDS_RANGE.end());
-
-/// Default [`CodecConfig::symbols_max`].
-const SYMBOLS_MAX_DEFAULT: u16 = 4096;
-
-/// Default [`CodecConfig::train_rounds`].
-const TRAIN_ROUNDS_DEFAULT: u8 = 4;
-
 /// Configuration parameters for [`FrseCodec`](crate::FrseCodec).
 ///
 /// Every value is validated when it is set, so a `CodecConfig` that exists is always in range and
@@ -296,3 +222,77 @@ impl DecodeLimits {
         self.decoded_bytes_max
     }
 }
+
+/// Default [`CodecConfig::symbols_max`].
+const SYMBOLS_MAX_DEFAULT: u16 = 4096;
+
+/// Default [`CodecConfig::train_rounds`].
+const TRAIN_ROUNDS_DEFAULT: u8 = 4;
+
+/// Zero bytes appended to every in-memory residual payload (`Symbol`, `Raw`, and radix packed
+/// bytes) so row decoders can take fixed-width loads past a row's last payload byte. Checked
+/// against the widest such load at its use sites (`codecs/radix/decode.rs`,
+/// `codecs/symbol/decode.rs`).
+pub(crate) const RESIDUAL_PADDING_BYTES: usize = 32;
+
+/// Maximum byte length of any single slice fed into the `SymbolTable` pair-merge trainer.
+///
+/// Long rows are chunked into `<= TRAINING_SAMPLE_CHUNK_BYTES_MAX` pieces (analogous to FSST's
+/// 512-byte sample chunking) so per-thread training scratch (`token_buffer`) remains strictly
+/// bounded (`<= 1 KiB`) even when a column contains multi-megabyte blobs.
+pub(crate) const TRAINING_SAMPLE_CHUNK_BYTES_MAX: usize = 512;
+
+/// Minimum block row count before mid-encode `WholeDictionary` cardinality / byte-budget fallback
+/// activates.
+pub(crate) const WHOLE_DICTIONARY_FALLBACK_ROWS_MIN: usize = 256;
+
+/// Maximum distinct-value percentage of `num_rows` tolerated during `WholeDictionary` encoding
+/// before aborting and falling back to framed encoding (`65%`).
+pub(crate) const WHOLE_DICTIONARY_DISTINCT_PERCENT_MAX: usize = 65;
+
+/// Parquet-style dictionary byte ceiling (`16 MiB`) enforced during `WholeDictionary` encoding once
+/// distinct entries reach [`WHOLE_DICTIONARY_FALLBACK_ROWS_MIN`].
+pub(crate) const WHOLE_DICTIONARY_ANCHOR_BYTES_MAX: usize = 16 * 1024 * 1024;
+
+/// Maximum rows decoded per streaming scratch batch in internal scans (`hash_all_with` and
+/// `compute_zone_map_framed`).
+pub(crate) const STREAM_BATCH_ROWS: usize = 2048;
+
+/// Maximum uncompressed bytes decoded per streaming scratch batch in internal scans
+/// (`hash_all_with` and `compute_zone_map_framed`).
+pub(crate) const STREAM_BATCH_BYTES: usize = 65_536;
+
+/// Minimum byte slack tolerated before shrinking oversized `Vec` capacities retained inside a
+/// finished [`FrseBlock`](crate::FrseBlock).
+pub(crate) const VEC_SHRINK_SLACK_BYTES: usize = 256;
+
+// The crate requires a 64-bit (or wider) `usize`; 32-bit targets such as `wasm32` are not
+// supported. Row ids and byte offsets are `u32`, and wire lengths are at most `u64`-sized sums
+// of `u32` values, so widening them to `usize` to index slices is always lossless, and sums
+// such as `u32::MAX + DECODE_BUFFER_PADDING` cannot overflow `usize`.
+const _: () = assert!(usize::BITS >= 64);
+// Decode buffers are `u32` byte totals plus padding, and `u32` row counts plus one; both always
+// fit in `usize`, so sizing them needs no overflow check.
+const _: () = assert!(
+    (u32::MAX as usize)
+        .checked_add(DECODE_BUFFER_PADDING as usize)
+        .is_some()
+);
+// `DECODE_BUFFER_PADDING` is checked where its size matters: against the widest SIMD store at
+// each use site (`codecs/symbol/mod.rs`, `block/decode/framed.rs`,
+// `block/decode/whole_dictionary.rs`).
+const _: () = assert!(STREAM_BATCH_ROWS > 0);
+const _: () = assert!(STREAM_BATCH_BYTES > 0);
+const _: () = assert!(WHOLE_DICTIONARY_DISTINCT_PERCENT_MAX > 0);
+const _: () = assert!(WHOLE_DICTIONARY_DISTINCT_PERCENT_MAX <= 100);
+const _: () = assert!(*CodecConfig::SYMBOLS_MAX_RANGE.start() >= 256);
+const _: () =
+    assert!(*CodecConfig::SYMBOLS_MAX_RANGE.start() <= *CodecConfig::SYMBOLS_MAX_RANGE.end());
+const _: () = assert!(*CodecConfig::TRAIN_ROUNDS_RANGE.start() >= 1);
+const _: () =
+    assert!(*CodecConfig::TRAIN_ROUNDS_RANGE.start() <= *CodecConfig::TRAIN_ROUNDS_RANGE.end());
+// The defaults must be values the setters would accept.
+const _: () = assert!(*CodecConfig::SYMBOLS_MAX_RANGE.start() <= SYMBOLS_MAX_DEFAULT);
+const _: () = assert!(SYMBOLS_MAX_DEFAULT <= *CodecConfig::SYMBOLS_MAX_RANGE.end());
+const _: () = assert!(*CodecConfig::TRAIN_ROUNDS_RANGE.start() <= TRAIN_ROUNDS_DEFAULT);
+const _: () = assert!(TRAIN_ROUNDS_DEFAULT <= *CodecConfig::TRAIN_ROUNDS_RANGE.end());

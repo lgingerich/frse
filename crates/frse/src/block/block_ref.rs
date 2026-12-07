@@ -42,68 +42,6 @@ use crate::util::bitmap::is_valid_bit;
 use crate::util::u64_to_usize;
 use crate::util::wire::{BorrowedPackedU32, WireReader};
 
-/// Borrowed residual and framing metadata parsed in `O(1)` from the `FRSE` wire slice for
-/// zero-copy pruning, `byte_len`, `total_raw_bytes`, and direct random access.
-#[derive(Debug, Clone)]
-enum BorrowedMetadata<'a> {
-    DirectEmpty {
-        row_lens: BorrowedPackedU32<'a>,
-    },
-    DirectRaw {
-        row_lens: BorrowedPackedU32<'a>,
-    },
-    DirectNibble16 {
-        alphabet: Box<Alphabet16>,
-        has_exceptions: bool,
-        row_lens: BorrowedPackedU32<'a>,
-    },
-    DirectRadix64 {
-        alphabet: Box<Alphabet64>,
-        has_exceptions: bool,
-        row_lens: BorrowedPackedU32<'a>,
-    },
-    DirectSkeleton {
-        alphabet: Box<Alphabet16>,
-        skeleton: Box<SkeletonTemplate>,
-        has_exceptions: bool,
-        row_lens: BorrowedPackedU32<'a>,
-        /// Borrowed raw packed skeleton bytes when `!has_exceptions && !has_nulls` (constant
-        /// `ceil(variable_len / 2)` byte stride per row -> strict `O(1)` zero-copy random access).
-        clean_payload: Option<&'a [u8]>,
-    },
-    DirectSymbol {
-        row_lens: BorrowedPackedU32<'a>,
-    },
-    /// Borrowed `row_lens` for `Stride8Prefix` and `PrefixDictionary` blocks (enables `O(1)`
-    /// zero-copy `byte_len` and zero-allocation `total_raw_bytes`).
-    PrefixFramed {
-        row_lens: BorrowedPackedU32<'a>,
-    },
-    /// Borrowed anchor lengths and mini-block ID stream for `WholeDictionary` blocks (enables
-    /// non-materializing `total_raw_bytes` without decompressing anchors).
-    WholeDictionary {
-        anchor_lens: BorrowedPackedU32<'a>,
-        anchor_count: u32,
-        mini_block_raw: &'a [u8],
-    },
-}
-
-impl<'a> BorrowedMetadata<'a> {
-    #[inline]
-    const fn borrowed_row_lens(&self) -> Option<&BorrowedPackedU32<'a>> {
-        match self {
-            Self::DirectEmpty { row_lens }
-            | Self::DirectRaw { row_lens }
-            | Self::DirectSymbol { row_lens }
-            | Self::DirectNibble16 { row_lens, .. }
-            | Self::DirectRadix64 { row_lens, .. }
-            | Self::DirectSkeleton { row_lens, .. }
-            | Self::PrefixFramed { row_lens } => Some(row_lens),
-            Self::WholeDictionary { .. } => None,
-        }
-    }
-}
-
 /// Zero-copy borrowed view over a serialized `FRSE` block buffer (`&'a [u8]`).
 #[derive(Debug)]
 pub struct FrseBlockRef<'a> {
@@ -749,6 +687,68 @@ impl<'a> FrseBlockRef<'a> {
             .with_optional_seed(self.seed.as_ref())
             .with_limits(self.limits);
         FrseBlock::from_bytes(self.bytes, &options)
+    }
+}
+
+/// Borrowed residual and framing metadata parsed in `O(1)` from the `FRSE` wire slice for
+/// zero-copy pruning, `byte_len`, `total_raw_bytes`, and direct random access.
+#[derive(Debug, Clone)]
+enum BorrowedMetadata<'a> {
+    DirectEmpty {
+        row_lens: BorrowedPackedU32<'a>,
+    },
+    DirectRaw {
+        row_lens: BorrowedPackedU32<'a>,
+    },
+    DirectNibble16 {
+        alphabet: Box<Alphabet16>,
+        has_exceptions: bool,
+        row_lens: BorrowedPackedU32<'a>,
+    },
+    DirectRadix64 {
+        alphabet: Box<Alphabet64>,
+        has_exceptions: bool,
+        row_lens: BorrowedPackedU32<'a>,
+    },
+    DirectSkeleton {
+        alphabet: Box<Alphabet16>,
+        skeleton: Box<SkeletonTemplate>,
+        has_exceptions: bool,
+        row_lens: BorrowedPackedU32<'a>,
+        /// Borrowed raw packed skeleton bytes when `!has_exceptions && !has_nulls` (constant
+        /// `ceil(variable_len / 2)` byte stride per row -> strict `O(1)` zero-copy random access).
+        clean_payload: Option<&'a [u8]>,
+    },
+    DirectSymbol {
+        row_lens: BorrowedPackedU32<'a>,
+    },
+    /// Borrowed `row_lens` for `Stride8Prefix` and `PrefixDictionary` blocks (enables `O(1)`
+    /// zero-copy `byte_len` and zero-allocation `total_raw_bytes`).
+    PrefixFramed {
+        row_lens: BorrowedPackedU32<'a>,
+    },
+    /// Borrowed anchor lengths and mini-block ID stream for `WholeDictionary` blocks (enables
+    /// non-materializing `total_raw_bytes` without decompressing anchors).
+    WholeDictionary {
+        anchor_lens: BorrowedPackedU32<'a>,
+        anchor_count: u32,
+        mini_block_raw: &'a [u8],
+    },
+}
+
+impl<'a> BorrowedMetadata<'a> {
+    #[inline]
+    const fn borrowed_row_lens(&self) -> Option<&BorrowedPackedU32<'a>> {
+        match self {
+            Self::DirectEmpty { row_lens }
+            | Self::DirectRaw { row_lens }
+            | Self::DirectSymbol { row_lens }
+            | Self::DirectNibble16 { row_lens, .. }
+            | Self::DirectRadix64 { row_lens, .. }
+            | Self::DirectSkeleton { row_lens, .. }
+            | Self::PrefixFramed { row_lens } => Some(row_lens),
+            Self::WholeDictionary { .. } => None,
+        }
     }
 }
 

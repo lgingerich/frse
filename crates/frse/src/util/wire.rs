@@ -23,6 +23,10 @@ pub(crate) const PACKED_GROUP_SIZE: usize = 64;
 /// holding more than [`PACKED_GROUP_SIZE`] values.
 const PACKED_PAYLOAD_LEN_BYTES: usize = size_of::<u32>();
 
+/// Special `bit_width` tag (`63`, out of range of dense `0..=32`) indicating a Sparse FOR
+/// mini-block.
+const SPARSE_GROUP_BIT_WIDTH_TAG: u8 = 63;
+
 /// Byte sink shared by `to_bytes()` (`Vec<u8>`) and exact byte counting ([`CountingSink`]).
 pub(crate) trait WireSink {
     fn push_byte(&mut self, byte: u8);
@@ -295,10 +299,6 @@ const fn delta_bit_width(delta_max: u32) -> u32 {
     }
     bit_width
 }
-
-/// Special `bit_width` tag (`63`, out of range of dense `0..=32`) indicating a Sparse FOR
-/// mini-block.
-const SPARSE_GROUP_BIT_WIDTH_TAG: u8 = 63;
 
 /// Exact wire bytes of a single dense FOR mini-block group of `group_len` values that span
 /// exactly `values` (the group's minimum and maximum).

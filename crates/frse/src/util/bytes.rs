@@ -253,6 +253,126 @@ pub(crate) fn mask_popcount(mask: [u64; 4]) -> u32 {
     mask.iter().map(|word| word.count_ones()).sum()
 }
 
+/// First byte offset of `needle` inside `haystack`, or `None`.
+#[inline]
+#[must_use]
+pub(crate) fn find_substring_position(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    let needle_len = needle.len();
+    if needle_len == 0 {
+        return Some(0);
+    }
+    if needle_len > haystack.len() {
+        return None;
+    }
+    let first_byte = needle[0];
+    if needle_len == 1 {
+        return haystack.iter().position(|&byte| byte == first_byte);
+    }
+    if needle_len <= SUBSTRING_PREFILTER_LEN_MAX {
+        let last_byte = needle[needle_len - 1];
+        let position_max = haystack.len() - needle_len;
+        for position in 0..=position_max {
+            // Deliberate short-circuit prefilter: the first and last bytes reject most positions
+            // before the full compare.
+            if haystack[position] == first_byte
+                && haystack[position + needle_len - 1] == last_byte
+                && haystack[position..position + needle_len] == *needle
+            {
+                return Some(position);
+            }
+        }
+        return None;
+    }
+    find_substring_two_way::<ExactByte>(haystack, needle)
+}
+
+/// Returns `true` iff `needle` occurs anywhere inside `haystack`.
+#[inline]
+#[must_use]
+pub(crate) fn slice_contains(haystack: &[u8], needle: &[u8]) -> bool {
+    find_substring_position(haystack, needle).is_some()
+}
+
+/// ASCII case-insensitive equality (`left.eq_ignore_ascii_case(right)`).
+#[inline]
+#[must_use]
+pub(crate) fn ascii_eq_ignore_case(left: &[u8], right: &[u8]) -> bool {
+    left.eq_ignore_ascii_case(right)
+}
+
+/// ASCII case-insensitive prefix check.
+#[inline]
+#[must_use]
+pub(crate) fn ascii_starts_with_ignore_case(haystack: &[u8], prefix: &[u8]) -> bool {
+    haystack.len() >= prefix.len() && haystack[..prefix.len()].eq_ignore_ascii_case(prefix)
+}
+
+/// ASCII case-insensitive suffix check.
+#[inline]
+#[must_use]
+pub(crate) fn ascii_ends_with_ignore_case(haystack: &[u8], suffix: &[u8]) -> bool {
+    haystack.len() >= suffix.len()
+        && haystack[haystack.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+}
+
+/// ASCII case-insensitive substring check (`O(n + m)` worst-case time, `O(1)` space, zero heap
+/// allocations for all needle lengths).
+#[inline]
+#[must_use]
+pub(crate) fn ascii_contains_ignore_case(haystack: &[u8], needle: &[u8]) -> bool {
+    let needle_len = needle.len();
+    if needle_len == 0 {
+        return true;
+    }
+    if needle_len > haystack.len() {
+        return false;
+    }
+    let first_lower = needle[0].to_ascii_lowercase();
+    if needle_len == 1 {
+        return haystack
+            .iter()
+            .any(|&byte| byte.to_ascii_lowercase() == first_lower);
+    }
+    if needle_len <= ASCII_CI_SUBSTRING_PREFILTER_LEN_MAX {
+        let last_lower = needle[needle_len - 1].to_ascii_lowercase();
+        let position_max = haystack.len() - needle_len;
+        for position in 0..=position_max {
+            // Deliberate short-circuit prefilter: the first and last bytes reject most positions
+            // before the full compare.
+            if haystack[position].to_ascii_lowercase() == first_lower
+                && haystack[position + needle_len - 1].to_ascii_lowercase() == last_lower
+                && haystack[position..position + needle_len].eq_ignore_ascii_case(needle)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+    find_substring_two_way::<AsciiLowerByte>(haystack, needle).is_some()
+}
+
+/// Compute the lexicographically smallest byte string strictly greater than every string starting
+/// with `prefix`, written into the reused `buffer`, or `None` if `prefix` consists solely of `0xFF`
+/// bytes (or is empty).
+pub(crate) fn next_prefix_upper_bound<'b>(
+    prefix: &[u8],
+    buffer: &'b mut Vec<u8>,
+) -> Option<&'b [u8]> {
+    let position = prefix.iter().rposition(|&byte| byte != 0xFF)?;
+    buffer.clear();
+    buffer.extend_from_slice(&prefix[..=position]);
+    buffer[position] += 1;
+    assert!(
+        buffer.as_slice() > prefix,
+        "the bound sorts after the prefix itself"
+    );
+    assert!(
+        !buffer.starts_with(prefix),
+        "no string starting with the prefix reaches the bound"
+    );
+    Some(buffer)
+}
+
 /// Zero-sized byte normalizer for allocation-free exact and ASCII case-insensitive Two-Way search.
 trait ByteNormalizer {
     fn normalize(byte: u8) -> u8;
@@ -437,126 +557,6 @@ fn find_substring_two_way_aperiodic<N: ByteNormalizer>(
         }
     }
     None
-}
-
-/// First byte offset of `needle` inside `haystack`, or `None`.
-#[inline]
-#[must_use]
-pub(crate) fn find_substring_position(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    let needle_len = needle.len();
-    if needle_len == 0 {
-        return Some(0);
-    }
-    if needle_len > haystack.len() {
-        return None;
-    }
-    let first_byte = needle[0];
-    if needle_len == 1 {
-        return haystack.iter().position(|&byte| byte == first_byte);
-    }
-    if needle_len <= SUBSTRING_PREFILTER_LEN_MAX {
-        let last_byte = needle[needle_len - 1];
-        let position_max = haystack.len() - needle_len;
-        for position in 0..=position_max {
-            // Deliberate short-circuit prefilter: the first and last bytes reject most positions
-            // before the full compare.
-            if haystack[position] == first_byte
-                && haystack[position + needle_len - 1] == last_byte
-                && haystack[position..position + needle_len] == *needle
-            {
-                return Some(position);
-            }
-        }
-        return None;
-    }
-    find_substring_two_way::<ExactByte>(haystack, needle)
-}
-
-/// Returns `true` iff `needle` occurs anywhere inside `haystack`.
-#[inline]
-#[must_use]
-pub(crate) fn slice_contains(haystack: &[u8], needle: &[u8]) -> bool {
-    find_substring_position(haystack, needle).is_some()
-}
-
-/// ASCII case-insensitive equality (`left.eq_ignore_ascii_case(right)`).
-#[inline]
-#[must_use]
-pub(crate) fn ascii_eq_ignore_case(left: &[u8], right: &[u8]) -> bool {
-    left.eq_ignore_ascii_case(right)
-}
-
-/// ASCII case-insensitive prefix check.
-#[inline]
-#[must_use]
-pub(crate) fn ascii_starts_with_ignore_case(haystack: &[u8], prefix: &[u8]) -> bool {
-    haystack.len() >= prefix.len() && haystack[..prefix.len()].eq_ignore_ascii_case(prefix)
-}
-
-/// ASCII case-insensitive suffix check.
-#[inline]
-#[must_use]
-pub(crate) fn ascii_ends_with_ignore_case(haystack: &[u8], suffix: &[u8]) -> bool {
-    haystack.len() >= suffix.len()
-        && haystack[haystack.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
-}
-
-/// ASCII case-insensitive substring check (`O(n + m)` worst-case time, `O(1)` space, zero heap
-/// allocations for all needle lengths).
-#[inline]
-#[must_use]
-pub(crate) fn ascii_contains_ignore_case(haystack: &[u8], needle: &[u8]) -> bool {
-    let needle_len = needle.len();
-    if needle_len == 0 {
-        return true;
-    }
-    if needle_len > haystack.len() {
-        return false;
-    }
-    let first_lower = needle[0].to_ascii_lowercase();
-    if needle_len == 1 {
-        return haystack
-            .iter()
-            .any(|&byte| byte.to_ascii_lowercase() == first_lower);
-    }
-    if needle_len <= ASCII_CI_SUBSTRING_PREFILTER_LEN_MAX {
-        let last_lower = needle[needle_len - 1].to_ascii_lowercase();
-        let position_max = haystack.len() - needle_len;
-        for position in 0..=position_max {
-            // Deliberate short-circuit prefilter: the first and last bytes reject most positions
-            // before the full compare.
-            if haystack[position].to_ascii_lowercase() == first_lower
-                && haystack[position + needle_len - 1].to_ascii_lowercase() == last_lower
-                && haystack[position..position + needle_len].eq_ignore_ascii_case(needle)
-            {
-                return true;
-            }
-        }
-        return false;
-    }
-    find_substring_two_way::<AsciiLowerByte>(haystack, needle).is_some()
-}
-
-/// Compute the lexicographically smallest byte string strictly greater than every string starting
-/// with `prefix`, written into the reused `buffer`, or `None` if `prefix` consists solely of `0xFF`
-/// bytes (or is empty).
-pub(crate) fn next_prefix_upper_bound<'b>(
-    prefix: &[u8],
-    buffer: &'b mut Vec<u8>,
-) -> Option<&'b [u8]> {
-    let position = prefix.iter().rposition(|&byte| byte != 0xFF)?;
-    buffer.clear();
-    buffer.extend_from_slice(&prefix[..=position]);
-    buffer[position] += 1;
-    assert!(
-        buffer.as_slice() > prefix,
-        "the bound sorts after the prefix itself"
-    );
-    assert!(
-        !buffer.starts_with(prefix),
-        "no string starting with the prefix reaches the bound"
-    );
-    Some(buffer)
 }
 
 #[cfg(test)]

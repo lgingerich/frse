@@ -9,194 +9,6 @@ use super::{LEN_MASK, SYMBOLS_MAX, SymbolTable};
 use crate::util::bytes::FIBONACCI_HASH_MULTIPLIER;
 use crate::util::narrow;
 
-/// One 16-byte hash slot inside a 64-byte 4-way cache-line bucket (`[HashSlot; 4]`).
-#[derive(Debug, Clone, Copy, Default)]
-pub(super) struct HashSlot {
-    /// Leading `min(len, 8)` bytes of the symbol (little-endian, high bytes zero).
-    pub(super) word: u64,
-    /// Offset in `table_bytes` (only read by trainer when `len > 8`; unused by
-    /// `SymbolTable::table16`).
-    pub(super) offset: u32,
-    pub(super) code: u16,
-    /// Exact phrase length (`0` = empty slot; `3..=16` = occupied).
-    pub(super) len: u8,
-    /// On `slots[3]`: whether this bucket has lossless overflow entries in `overflow_span[bucket]`
-    /// (a `bool` is one byte, so the slot stays 16 bytes).
-    pub(super) has_overflow: bool,
-}
-
-/// Zero-cost abstraction for comparing phrase tail bytes (`8..len`) against either a flat
-/// training buffer (`[u8]`) or a finalized dictionary's padded table (`[[u8; 16]]`).
-pub(super) trait PhraseTail {
-    fn tail_eq(&self, slot: &HashSlot, source_tail: &[u8]) -> bool;
-}
-
-impl PhraseTail for [u8] {
-    #[inline(always)]
-    fn tail_eq(&self, slot: &HashSlot, source_tail: &[u8]) -> bool {
-        let offset = slot.offset as usize;
-        self[offset + 8..offset + usize::from(slot.len)] == *source_tail
-    }
-}
-
-impl PhraseTail for [[u8; 16]] {
-    #[inline(always)]
-    fn tail_eq(&self, slot: &HashSlot, source_tail: &[u8]) -> bool {
-        self[usize::from(slot.code)][8..usize::from(slot.len)] == *source_tail
-    }
-}
-
-#[inline(always)]
-pub(super) fn hash3_bucket(prefix3: u32, shift: u32, mask: u32) -> usize {
-    ((prefix3.wrapping_mul(FIBONACCI_HASH_MULTIPLIER) >> shift) & mask) as usize
-}
-
-#[inline(always)]
-pub(super) fn read_le_prefix8(slice: &[u8]) -> u64 {
-    if slice.len() >= 8 {
-        u64::from_le_bytes([
-            slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
-        ])
-    } else {
-        let mut buffer = [0u8; 8];
-        buffer[..slice.len()].copy_from_slice(slice);
-        u64::from_le_bytes(buffer)
-    }
-}
-
-/// One trainer phrase: `len` bytes at `offset` in the trainer's flat phrase bytes.
-#[derive(Debug, Clone, Copy)]
-pub(super) struct PhraseSpan {
-    offset: u32,
-    len: u8,
-}
-
-impl PhraseSpan {
-    /// Panics if `len` exceeds a `u8` or `offset` a `u32`: phrases are at most `PHRASE_LEN_MAX`
-    /// bytes, and the flat phrase bytes hold at most `SYMBOLS_MAX` phrases.
-    #[inline]
-    pub(super) fn new(offset: usize, len: usize) -> Self {
-        Self {
-            offset: narrow(offset),
-            len: narrow(len),
-        }
-    }
-
-    #[inline(always)]
-    pub(super) fn offset(self) -> usize {
-        self.offset as usize
-    }
-
-    #[inline(always)]
-    pub(super) fn len(self) -> usize {
-        usize::from(self.len)
-    }
-
-    /// The phrase's bytes inside `table_bytes`.
-    #[inline(always)]
-    pub(super) fn bytes(self, table_bytes: &[u8]) -> &[u8] {
-        &table_bytes[self.offset()..self.offset() + self.len()]
-    }
-}
-
-/// Compact L1d-resident open-addressed 2-byte LUT (`(key16 << 16) | code16`, `u32::MAX` = empty).
-#[derive(Debug, Clone)]
-pub(super) struct Short2Map {
-    slots: Vec<u32>,
-    /// `capacity - 1`; the capacity is a power of two of at most 8192.
-    mask: u32,
-    shift: u32,
-}
-
-impl Short2Map {
-    pub(super) fn empty() -> Self {
-        Self {
-            slots: vec![u32::MAX],
-            mask: 0,
-            shift: 0,
-        }
-    }
-
-    pub(super) fn build(entries: &[(u16, u16)]) -> Self {
-        if entries.is_empty() {
-            return Self::empty();
-        }
-        let capacity = (entries.len() * 4).next_power_of_two().clamp(64, 8192);
-        // At most `SYMBOLS_MAX` entries against a capacity of at least `min(4 * entries, 8192)`
-        // leaves an empty slot, which bounds every probe sequence in `build` and `get`.
-        assert!(
-            entries.len() < capacity,
-            "at most SYMBOLS_MAX 2-byte symbols always leave an empty Short2Map slot"
-        );
-        let mask: u32 = narrow(capacity - 1);
-        let shift = 32 - capacity.trailing_zeros();
-        let mut slots = vec![u32::MAX; capacity];
-        'entries: for &(key16, code) in entries {
-            let key = u32::from(key16);
-            let mut slot_index =
-                ((key.wrapping_mul(FIBONACCI_HASH_MULTIPLIER) >> shift) & mask) as usize;
-            for _ in 0..capacity {
-                let current = slots[slot_index];
-                if current == u32::MAX || (current >> 16) == key {
-                    slots[slot_index] = (key << 16) | u32::from(code);
-                    continue 'entries;
-                }
-                slot_index = (slot_index + 1) & mask as usize;
-            }
-            unreachable!("Short2Map always has an empty slot (asserted above)");
-        }
-        Self { slots, mask, shift }
-    }
-
-    #[inline(always)]
-    pub(super) fn get(&self, key16: u32) -> u16 {
-        let mut slot_index =
-            ((key16.wrapping_mul(FIBONACCI_HASH_MULTIPLIER) >> self.shift) & self.mask) as usize;
-        for _ in 0..self.slots.len() {
-            let entry = self.slots[slot_index];
-            if entry == u32::MAX {
-                return u16::MAX;
-            }
-            if (entry >> 16) == key16 {
-                return (entry & 0xFFFF) as u16;
-            }
-            slot_index = (slot_index + 1) & self.mask as usize;
-        }
-        unreachable!("Short2Map::build leaves at least one empty slot")
-    }
-}
-
-/// Reusable scratch buffers for sparse-clearing [`PhraseIndex`] across training rounds
-/// and sharing the 64K direct 2-byte LUT with batch row encoding.
-pub(super) struct IndexScratch {
-    pub(super) short2: Vec<u16>,
-    used2: Vec<u16>,
-    used3: Vec<u16>,
-    long_symbols: Vec<(u8, u16, u32)>,
-    overflow_pending: Vec<(u16, HashSlot)>,
-}
-
-impl IndexScratch {
-    pub(super) fn new() -> Self {
-        Self {
-            short2: vec![u16::MAX; 65_536],
-            used2: Vec::with_capacity(1024),
-            used3: Vec::with_capacity(2048),
-            long_symbols: Vec::with_capacity(SYMBOLS_MAX),
-            overflow_pending: Vec::with_capacity(512),
-        }
-    }
-
-    /// Sparse-reset `short2` back to all `u16::MAX` so batch encoding can safely reuse it.
-    #[inline]
-    pub(super) fn clear_short2(&mut self) {
-        for &key in &self.used2 {
-            self.short2[usize::from(key)] = u16::MAX;
-        }
-        self.used2.clear();
-    }
-}
-
 /// Lossless 4-way cache-line hash-of-3-bytes (+ overflow) index for phrases of length `3..=16`.
 #[derive(Debug, Clone)]
 pub(super) struct PhraseIndex {
@@ -594,5 +406,193 @@ impl PhraseIndex {
             // One byte left: only a single-byte code fits.
         }
         (1, single[usize::from(source[position])])
+    }
+}
+
+/// One 16-byte hash slot inside a 64-byte 4-way cache-line bucket (`[HashSlot; 4]`).
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct HashSlot {
+    /// Leading `min(len, 8)` bytes of the symbol (little-endian, high bytes zero).
+    pub(super) word: u64,
+    /// Offset in `table_bytes` (only read by trainer when `len > 8`; unused by
+    /// `SymbolTable::table16`).
+    pub(super) offset: u32,
+    pub(super) code: u16,
+    /// Exact phrase length (`0` = empty slot; `3..=16` = occupied).
+    pub(super) len: u8,
+    /// On `slots[3]`: whether this bucket has lossless overflow entries in `overflow_span[bucket]`
+    /// (a `bool` is one byte, so the slot stays 16 bytes).
+    pub(super) has_overflow: bool,
+}
+
+/// Zero-cost abstraction for comparing phrase tail bytes (`8..len`) against either a flat
+/// training buffer (`[u8]`) or a finalized dictionary's padded table (`[[u8; 16]]`).
+pub(super) trait PhraseTail {
+    fn tail_eq(&self, slot: &HashSlot, source_tail: &[u8]) -> bool;
+}
+
+impl PhraseTail for [u8] {
+    #[inline(always)]
+    fn tail_eq(&self, slot: &HashSlot, source_tail: &[u8]) -> bool {
+        let offset = slot.offset as usize;
+        self[offset + 8..offset + usize::from(slot.len)] == *source_tail
+    }
+}
+
+impl PhraseTail for [[u8; 16]] {
+    #[inline(always)]
+    fn tail_eq(&self, slot: &HashSlot, source_tail: &[u8]) -> bool {
+        self[usize::from(slot.code)][8..usize::from(slot.len)] == *source_tail
+    }
+}
+
+#[inline(always)]
+pub(super) fn hash3_bucket(prefix3: u32, shift: u32, mask: u32) -> usize {
+    ((prefix3.wrapping_mul(FIBONACCI_HASH_MULTIPLIER) >> shift) & mask) as usize
+}
+
+#[inline(always)]
+pub(super) fn read_le_prefix8(slice: &[u8]) -> u64 {
+    if slice.len() >= 8 {
+        u64::from_le_bytes([
+            slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+        ])
+    } else {
+        let mut buffer = [0u8; 8];
+        buffer[..slice.len()].copy_from_slice(slice);
+        u64::from_le_bytes(buffer)
+    }
+}
+
+/// One trainer phrase: `len` bytes at `offset` in the trainer's flat phrase bytes.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct PhraseSpan {
+    offset: u32,
+    len: u8,
+}
+
+impl PhraseSpan {
+    /// Panics if `len` exceeds a `u8` or `offset` a `u32`: phrases are at most `PHRASE_LEN_MAX`
+    /// bytes, and the flat phrase bytes hold at most `SYMBOLS_MAX` phrases.
+    #[inline]
+    pub(super) fn new(offset: usize, len: usize) -> Self {
+        Self {
+            offset: narrow(offset),
+            len: narrow(len),
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn offset(self) -> usize {
+        self.offset as usize
+    }
+
+    #[inline(always)]
+    pub(super) fn len(self) -> usize {
+        usize::from(self.len)
+    }
+
+    /// The phrase's bytes inside `table_bytes`.
+    #[inline(always)]
+    pub(super) fn bytes(self, table_bytes: &[u8]) -> &[u8] {
+        &table_bytes[self.offset()..self.offset() + self.len()]
+    }
+}
+
+/// Compact L1d-resident open-addressed 2-byte LUT (`(key16 << 16) | code16`, `u32::MAX` = empty).
+#[derive(Debug, Clone)]
+pub(super) struct Short2Map {
+    slots: Vec<u32>,
+    /// `capacity - 1`; the capacity is a power of two of at most 8192.
+    mask: u32,
+    shift: u32,
+}
+
+impl Short2Map {
+    pub(super) fn empty() -> Self {
+        Self {
+            slots: vec![u32::MAX],
+            mask: 0,
+            shift: 0,
+        }
+    }
+
+    pub(super) fn build(entries: &[(u16, u16)]) -> Self {
+        if entries.is_empty() {
+            return Self::empty();
+        }
+        let capacity = (entries.len() * 4).next_power_of_two().clamp(64, 8192);
+        // At most `SYMBOLS_MAX` entries against a capacity of at least `min(4 * entries, 8192)`
+        // leaves an empty slot, which bounds every probe sequence in `build` and `get`.
+        assert!(
+            entries.len() < capacity,
+            "at most SYMBOLS_MAX 2-byte symbols always leave an empty Short2Map slot"
+        );
+        let mask: u32 = narrow(capacity - 1);
+        let shift = 32 - capacity.trailing_zeros();
+        let mut slots = vec![u32::MAX; capacity];
+        'entries: for &(key16, code) in entries {
+            let key = u32::from(key16);
+            let mut slot_index =
+                ((key.wrapping_mul(FIBONACCI_HASH_MULTIPLIER) >> shift) & mask) as usize;
+            for _ in 0..capacity {
+                let current = slots[slot_index];
+                if current == u32::MAX || (current >> 16) == key {
+                    slots[slot_index] = (key << 16) | u32::from(code);
+                    continue 'entries;
+                }
+                slot_index = (slot_index + 1) & mask as usize;
+            }
+            unreachable!("Short2Map always has an empty slot (asserted above)");
+        }
+        Self { slots, mask, shift }
+    }
+
+    #[inline(always)]
+    pub(super) fn get(&self, key16: u32) -> u16 {
+        let mut slot_index =
+            ((key16.wrapping_mul(FIBONACCI_HASH_MULTIPLIER) >> self.shift) & self.mask) as usize;
+        for _ in 0..self.slots.len() {
+            let entry = self.slots[slot_index];
+            if entry == u32::MAX {
+                return u16::MAX;
+            }
+            if (entry >> 16) == key16 {
+                return (entry & 0xFFFF) as u16;
+            }
+            slot_index = (slot_index + 1) & self.mask as usize;
+        }
+        unreachable!("Short2Map::build leaves at least one empty slot")
+    }
+}
+
+/// Reusable scratch buffers for sparse-clearing [`PhraseIndex`] across training rounds
+/// and sharing the 64K direct 2-byte LUT with batch row encoding.
+pub(super) struct IndexScratch {
+    pub(super) short2: Vec<u16>,
+    used2: Vec<u16>,
+    used3: Vec<u16>,
+    long_symbols: Vec<(u8, u16, u32)>,
+    overflow_pending: Vec<(u16, HashSlot)>,
+}
+
+impl IndexScratch {
+    pub(super) fn new() -> Self {
+        Self {
+            short2: vec![u16::MAX; 65_536],
+            used2: Vec::with_capacity(1024),
+            used3: Vec::with_capacity(2048),
+            long_symbols: Vec::with_capacity(SYMBOLS_MAX),
+            overflow_pending: Vec::with_capacity(512),
+        }
+    }
+
+    /// Sparse-reset `short2` back to all `u16::MAX` so batch encoding can safely reuse it.
+    #[inline]
+    pub(super) fn clear_short2(&mut self) {
+        for &key in &self.used2 {
+            self.short2[usize::from(key)] = u16::MAX;
+        }
+        self.used2.clear();
     }
 }
