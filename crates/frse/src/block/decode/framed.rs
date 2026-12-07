@@ -1110,78 +1110,37 @@ fn decode_prefix_rows_four_quarter<S: Simd, C: PrefixCursor<S>>(
     simd: S,
     prefix: &PrefixFrame,
     row_out_offsets: &[u32],
-    [quarter0, quarter1, quarter2, quarter3]: [Quarter<'_>; 4],
+    quarters: [Quarter<'_>; 4],
     cursor: C,
     mut decode_residual: impl FnMut(usize, usize, &mut [u8]),
 ) {
-    let safe_end0 = quarter0.safe_end(row_out_offsets);
-    let safe_end1 = quarter1.safe_end(row_out_offsets);
-    let safe_end2 = quarter2.safe_end(row_out_offsets);
-    let safe_end3 = quarter3.safe_end(row_out_offsets);
+    // One lane per quarter: its next row, that row's byte offset in the quarter's output, and the
+    // row where the 4-way loop stops so every SIMD store keeps its padding slack.
+    let safe_ends = quarters
+        .each_ref()
+        .map(|quarter| quarter.safe_end(row_out_offsets));
+    let mut rows = quarters.each_ref().map(|quarter| quarter.rows().start);
+    let mut offsets = [0usize; 4];
+    let mut cursors = [cursor.clone(), cursor.clone(), cursor.clone(), cursor];
 
-    let (mut cursor0, mut cursor1, mut cursor2, mut cursor3) =
-        (cursor.clone(), cursor.clone(), cursor.clone(), cursor);
-    let (mut row0, mut row1, mut row2, mut row3) = (
-        quarter0.rows().start,
-        quarter1.rows().start,
-        quarter2.rows().start,
-        quarter3.rows().start,
-    );
-    let (mut offset0, mut offset1, mut offset2, mut offset3) = (0usize, 0usize, 0usize, 0usize);
-
-    while row0 < safe_end0 && row1 < safe_end1 && row2 < safe_end2 && row3 < safe_end3 {
-        let total0 = row_len(row_out_offsets, row0);
-        let prefix_len0 = cursor0.write_prefix_fast(simd, row0, &mut quarter0.output[offset0..]);
-        decode_residual(
-            row0,
-            total0 - prefix_len0,
-            &mut quarter0.output[offset0 + prefix_len0..],
-        );
-        offset0 += total0;
-        row0 += 1;
-
-        let total1 = row_len(row_out_offsets, row1);
-        let prefix_len1 = cursor1.write_prefix_fast(simd, row1, &mut quarter1.output[offset1..]);
-        decode_residual(
-            row1,
-            total1 - prefix_len1,
-            &mut quarter1.output[offset1 + prefix_len1..],
-        );
-        offset1 += total1;
-        row1 += 1;
-
-        let total2 = row_len(row_out_offsets, row2);
-        let prefix_len2 = cursor2.write_prefix_fast(simd, row2, &mut quarter2.output[offset2..]);
-        decode_residual(
-            row2,
-            total2 - prefix_len2,
-            &mut quarter2.output[offset2 + prefix_len2..],
-        );
-        offset2 += total2;
-        row2 += 1;
-
-        let total3 = row_len(row_out_offsets, row3);
-        let prefix_len3 = cursor3.write_prefix_fast(simd, row3, &mut quarter3.output[offset3..]);
-        decode_residual(
-            row3,
-            total3 - prefix_len3,
-            &mut quarter3.output[offset3 + prefix_len3..],
-        );
-        offset3 += total3;
-        row3 += 1;
+    while (0..4).all(|lane| rows[lane] < safe_ends[lane]) {
+        for lane in 0..4 {
+            let (row, offset) = (rows[lane], offsets[lane]);
+            let output = &mut *quarters[lane].output;
+            let total = row_len(row_out_offsets, row);
+            let prefix_len = cursors[lane].write_prefix_fast(simd, row, &mut output[offset..]);
+            decode_residual(row, total - prefix_len, &mut output[offset + prefix_len..]);
+            offsets[lane] += total;
+            rows[lane] += 1;
+        }
     }
 
     decode_prefix_rows_four_quarter_tail(
         simd,
         prefix,
         row_out_offsets,
-        [quarter0, quarter1, quarter2, quarter3],
-        [
-            (row0, offset0),
-            (row1, offset1),
-            (row2, offset2),
-            (row3, offset3),
-        ],
+        quarters,
+        std::array::from_fn(|lane| (rows[lane], offsets[lane])),
         decode_residual,
     );
 }
@@ -1439,7 +1398,9 @@ fn decode_prefix_symbol_batched_entry(
 
 // Flat 4-quarter unrolled SIMD batch kernel: keeping all 4 quarter cursors in one function avoids
 // borrow/register splitting across the hot 2-pass loop. Only per-batch work (the two passes)
-// and the post-loop tail move to helpers.
+// and the post-loop tail move to helpers. The cursors stay 12 named locals: per-lane arrays (as
+// in `decode_prefix_rows_four_quarter`) cost `1_LowCardEnums` `starts_with` 16-18% and `lt`
+// 4-8% across regimes through code layout in three A/B runs.
 #[inline(always)]
 fn decode_prefix_symbol_batched<S: Simd>(
     simd: S,
