@@ -1,6 +1,7 @@
 type TestBlock = (&'static str, FrseBlock, Vec<Option<Vec<u8>>>);
 
 use std::cmp::Ordering;
+use std::ops::{Bound, RangeBounds};
 
 use frse::{
     AnchorMode, AsciiCaseInsensitiveCollation, BinaryCollation, Collation, CompareOp, FrseBlock,
@@ -349,27 +350,39 @@ fn all_sql_filter_operators_and_in_mask_pushdown() {
                 );
             }
 
-            // between (normal, equal bounds, inverted bounds low > high)
+            // between (normal, equal bounds, inverted bounds low > high), with every
+            // included/excluded/unbounded combination of the two sides
             let (low_bound, high_bound) = if sample <= sample2 {
                 (sample, sample2)
             } else {
                 (sample2, sample)
             };
-            for (lower, upper) in [
+            for (lower_value, upper_value) in [
                 (low_bound, high_bound),
                 (low_bound, low_bound),
                 (b"zzz".as_slice(), b"aaa".as_slice()),
             ] {
-                block
-                    .filter_between(lower, upper, true, true, selection_mask, &mut bitmap)
-                    .expect("selection mask covers every row");
-                assert_bitmap_masked(
-                    &expected,
-                    selection_mask,
-                    &bitmap,
-                    |row| row >= lower && row <= upper,
-                    &format!("{name}/{mask_label}/between"),
-                );
+                let sides = |value| {
+                    [
+                        Bound::Included(value),
+                        Bound::Excluded(value),
+                        Bound::Unbounded,
+                    ]
+                };
+                for lower in sides(lower_value) {
+                    for upper in sides(upper_value) {
+                        block
+                            .filter_between(lower, upper, selection_mask, &mut bitmap)
+                            .expect("selection mask covers every row");
+                        assert_bitmap_masked(
+                            &expected,
+                            selection_mask,
+                            &bitmap,
+                            |row| (lower, upper).contains(&row),
+                            &format!("{name}/{mask_label}/between {lower:?}..{upper:?}"),
+                        );
+                    }
+                }
             }
 
             // filter_in (empty set, duplicates, mixed present + absent)
@@ -519,11 +532,9 @@ fn all_sql_filter_operators_and_in_mask_pushdown() {
                 &format!("{name}/{mask_label}/coll_bin_le"),
             );
             block
-                .filter_predicate(
-                    |row| row.len() > 12 && row.contains(&b'.'),
-                    selection_mask,
-                    &mut bitmap,
-                )
+                .filter_predicate(selection_mask, &mut bitmap, |row| {
+                    row.len() > 12 && row.contains(&b'.')
+                })
                 .expect("selection mask covers every row");
             assert_bitmap_masked(
                 &expected,
@@ -612,7 +623,7 @@ fn block_pruning_zone_maps_and_alphabet_rejection() {
                 "{name}: false negative on might_contain"
             );
             assert!(
-                block.might_contain_range(Some((row, true)), Some((row, true))),
+                block.might_contain_range(Bound::Included(row), Bound::Included(row)),
                 "{name}: false negative on point range"
             );
             if !row.is_empty() {
@@ -639,15 +650,15 @@ fn block_pruning_zone_maps_and_alphabet_rejection() {
         );
         assert!(
             !block.might_contain_range(
-                Some((b"\xff\xfe".as_slice(), true)),
-                Some((b"\xff\xff".as_slice(), true))
+                Bound::Included(b"\xff\xfe".as_slice()),
+                Bound::Included(b"\xff\xff".as_slice())
             ),
             "{name}: out-of-range high should prune"
         );
         assert!(
             !block.might_contain_range(
-                Some((b"zzz".as_slice(), true)),
-                Some((b"aaa".as_slice(), true))
+                Bound::Included(b"zzz".as_slice()),
+                Bound::Included(b"aaa".as_slice())
             ),
             "{name}: inverted range should prune"
         );
@@ -717,7 +728,7 @@ fn batch_hashing_matches_row_hashing_and_custom_hasher() {
         }
 
         let mut custom_hashes = Vec::new();
-        block.hash_all_with(fnv1a_64, &mut custom_hashes);
+        block.hash_all_with(&mut custom_hashes, fnv1a_64);
         assert_eq!(custom_hashes.len(), expected.len());
         for (row_idx, maybe_row) in expected.iter().enumerate() {
             match maybe_row {
@@ -781,14 +792,14 @@ fn whole_dictionary_sorted_anchors_pruning_and_range_queries() {
     assert!(!block.might_contain(b"charlie"));
     assert!(!block.might_contain_prefix(b"ch"));
     assert!(!block.might_contain_range(
-        Some((b"beta_after".as_slice(), true)),
-        Some((b"delta".as_slice(), false)),
+        Bound::Included(b"beta_after".as_slice()),
+        Bound::Excluded(b"delta".as_slice()),
     ));
     assert!(block.might_contain(b"delta"));
     assert!(block.might_contain_prefix(b"\xFF\xFF"));
     assert!(block.might_contain_range(
-        Some((b"beta".as_slice(), false)),
-        Some((b"delta".as_slice(), true)),
+        Bound::Excluded(b"beta".as_slice()),
+        Bound::Included(b"delta".as_slice()),
     ));
 
     // Verify filter_starts_with (including all-0xFF upper-bound edge case) and filter_between.
@@ -809,7 +820,12 @@ fn whole_dictionary_sorted_anchors_pruning_and_range_queries() {
         }
     }
     block
-        .filter_between(b"beta", b"zeta", false, true, None, &mut bitmap)
+        .filter_between(
+            Bound::Excluded(b"beta".as_slice()),
+            Bound::Included(b"zeta".as_slice()),
+            None,
+            &mut bitmap,
+        )
         .expect("selection mask covers every row");
     for row_idx in 0..rows.len() {
         let valid = (validity[row_idx >> 3] >> (row_idx & 7)) & 1 != 0;
@@ -840,7 +856,12 @@ fn every_filter_rejects_a_selection_mask_shorter_than_the_block() {
         ("gt", |b, m, o| b.filter_gt(b"row-000", m, o)),
         ("ge", |b, m, o| b.filter_ge(b"row-000", m, o)),
         ("between", |b, m, o| {
-            b.filter_between(b"row-000", b"row-200", true, true, m, o)
+            b.filter_between(
+                Bound::Included(b"row-000".as_slice()),
+                Bound::Included(b"row-200".as_slice()),
+                m,
+                o,
+            )
         }),
         ("starts_with", |b, m, o| {
             b.filter_starts_with(b"row-1", m, o)
@@ -862,7 +883,7 @@ fn every_filter_rejects_a_selection_mask_shorter_than_the_block() {
         ("is_null", FrseBlock::filter_is_null),
         ("is_not_null", FrseBlock::filter_is_not_null),
         ("predicate", |b, m, o| {
-            b.filter_predicate(|row| row.ends_with(b"9"), m, o)
+            b.filter_predicate(m, o, |row| row.ends_with(b"9"))
         }),
         ("collation", |b, m, o| {
             b.filter_with_collation(CompareOp::Ge, b"row-000", &BinaryCollation, m, o)

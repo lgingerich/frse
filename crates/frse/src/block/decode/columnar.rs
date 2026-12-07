@@ -6,16 +6,15 @@ use std::ops::Range;
 use fearless_simd::{Level, Simd, dispatch};
 
 use super::super::{
-    AnchorTable, BlockData, FrseBlock, PrefixFrame, PrefixIndex, ResidualData, raw_row_span,
-    row_len,
+    BlockData, FrseBlock, PrefixFrame, PrefixIndex, ResidualData, raw_row_span, row_len,
 };
-use super::copy_padded_slice;
 use super::framed::{
     PrefixCursor, PrefixDictionaryCursor32, PrefixDictionaryCursorGeneral, Stride8Cursor32,
     Stride8CursorGeneral, decode_symbol_tokens, dispatch_prefix_cursor,
 };
+use super::{WholeDictionaryRows, copy_padded_slice};
 use crate::codecs::mini_block::{
-    GroupKind, MINI_BLOCK_ROW_MASK, MINI_BLOCK_ROW_SHIFT, MINI_BLOCK_ROWS, MiniBlockIds,
+    GroupKind, MINI_BLOCK_ROW_MASK, MINI_BLOCK_ROW_SHIFT, MINI_BLOCK_ROWS,
 };
 use crate::codecs::radix::RadixSimdRegisters;
 use crate::config::DECODE_BUFFER_PADDING;
@@ -25,14 +24,18 @@ use crate::util::{narrow, u64_to_usize};
 
 /// Decode a `WholeDictionary` row range into `out` and 0-based `row_offsets`.
 fn decode_whole_dictionary_range(
-    anchors: &AnchorTable,
-    ids: &MiniBlockIds,
-    group_out_offsets: &[u32],
-    row_count: usize,
+    rows: WholeDictionaryRows<'_>,
     range: Range<usize>,
     out: &mut Vec<u8>,
     row_offsets: &mut Vec<u32>,
 ) {
+    let WholeDictionaryRows {
+        anchors,
+        ids,
+        group_out_offsets,
+        ..
+    } = rows;
+    let row_count = rows.row_count as usize;
     let range_row_count = range.len();
     row_offsets.clear();
     row_offsets.reserve(range_row_count + 1);
@@ -144,17 +147,13 @@ fn decode_framed_residual_hoisted<S: Simd>(
             token_offsets,
             payload,
         } => {
-            let (token_start, token_end) = (
-                token_offsets[row_index] as usize,
-                token_offsets[row_index + 1] as usize,
-            );
-            if token_start != token_end {
+            let tokens = token_offsets[row_index] as usize..token_offsets[row_index + 1] as usize;
+            if !tokens.is_empty() {
                 decode_symbol_tokens(
                     simd,
                     symbol_table,
                     payload,
-                    token_start,
-                    token_end,
+                    tokens,
                     residual_target,
                     residual_len,
                 );
@@ -164,12 +163,11 @@ fn decode_framed_residual_hoisted<S: Simd>(
             let registers = radix_registers
                 .expect("preload_residual_registers loads every Radix block's registers");
             radix.decode_row_simd(
-                simd,
                 registers,
                 row_index,
                 residual_len,
                 residual_target,
-                true,
+                super::super::radix_residual::ExceptionRows::CopyInline,
             );
         }
     }
@@ -220,7 +218,7 @@ fn decode_framed_range_bytes(
                 if token_start != token_end {
                     dispatch!(Level::new(), simd => {
                         decode_symbol_tokens(
-                            simd, symbol_table, payload, token_start, token_end, out, total,
+                            simd, symbol_table, payload, token_start..token_end, out, total,
                         );
                     });
                 }
@@ -281,13 +279,13 @@ fn decode_framed_range_bytes(
 }
 
 /// Hoisted-SIMD late materialization (`take`) for a `Framed` block into `out` (pre-sized to
-/// `total + 64`) using precomputed output byte offsets.
-fn decode_framed_indices_bytes<F: Fn(usize) -> usize>(
+/// `total + 64`): row `indices[i]` lands at output byte offset `out_offsets[i]`.
+fn decode_framed_indices_bytes(
     prefix: Option<&PrefixFrame>,
     row_out_offsets: &[u32],
     residuals: &ResidualData,
     indices: &[u32],
-    out_offset_at: F,
+    out_offsets: &[u32],
     out: &mut [u8],
 ) {
     dispatch!(Level::new(), simd => {
@@ -301,7 +299,7 @@ fn decode_framed_indices_bytes<F: Fn(usize) -> usize>(
                     if total_row_len == 0 {
                         continue;
                     }
-                    let target_offset = out_offset_at(out_index);
+                    let target_offset = out_offsets[out_index] as usize;
                     let prefix_len =
                         active_cursor.write_prefix_fast(simd, row_index, &mut out[target_offset..]);
                     let residual_len = total_row_len - prefix_len;
@@ -325,7 +323,7 @@ fn decode_framed_indices_bytes<F: Fn(usize) -> usize>(
                 if total_row_len == 0 {
                     continue;
                 }
-                let target_offset = out_offset_at(out_index);
+                let target_offset = out_offsets[out_index] as usize;
                 decode_framed_residual_hoisted(
                     simd,
                     residuals,
@@ -378,15 +376,13 @@ impl FrseBlock {
                 ids,
                 group_out_offsets,
             } => {
-                decode_whole_dictionary_range(
+                let rows = WholeDictionaryRows {
                     anchors,
                     ids,
                     group_out_offsets,
-                    self.row_count as usize,
-                    range,
-                    output,
-                    row_offsets,
-                );
+                    row_count: self.row_count,
+                };
+                decode_whole_dictionary_range(rows, range, output, row_offsets);
             }
             BlockData::Framed {
                 prefix,
@@ -531,7 +527,7 @@ impl FrseBlock {
                     row_out_offsets,
                     residuals,
                     indices,
-                    |out_index| row_offsets[out_index] as usize,
+                    row_offsets,
                     output,
                 );
             }

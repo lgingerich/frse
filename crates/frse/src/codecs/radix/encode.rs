@@ -5,8 +5,8 @@ use super::{Alphabet, Alphabet16, Alphabet64, RadixExceptions, SkeletonTemplate}
 use crate::config::RESIDUAL_PADDING_BYTES;
 use crate::util::bytes::{coprime_stride, mask_popcount};
 use crate::util::input::RowSource;
-use crate::util::narrow;
 use crate::util::shrink_if_oversized;
+use crate::util::{narrow, u64_to_usize};
 
 impl<const N: usize> Alphabet<N> {
     /// Digit of `byte`; the write-side pair of the reader's canonical-digit check.
@@ -98,21 +98,59 @@ pub(crate) struct RadixEncoded {
     pub(crate) exceptions: Option<Box<RadixExceptions>>,
 }
 
+/// Byte sizes that bound one [`encode_with_pfor_exceptions`] call.
+pub(crate) struct PforSizes {
+    /// Raw bytes of the valid rows; exceptions may hold at most a tenth of them.
+    pub(crate) total_raw_bytes: u64,
+    /// Expected payload bytes; only presizes the payload buffer.
+    pub(crate) payload_estimate: u64,
+    /// Wire bytes of the codec metadata (alphabet, skeleton) charged against the ceiling.
+    pub(crate) meta_bytes: u64,
+    /// Total wire bytes (`payload + meta_bytes + exceptions`) must be strictly below this.
+    pub(crate) ceiling_bytes: u64,
+}
+
+/// PFOR exception budget: exceptions may cover at most 1/16 (6.25%) of the valid rows and
+/// 1/10 of the raw bytes. Both divisions floor on purpose: a budget never rounds up.
+struct ExceptionBudget {
+    rows_max: u64,
+    bytes_max: u64,
+}
+
+impl ExceptionBudget {
+    const VALID_ROWS_DIVISOR: u64 = 16;
+    const RAW_BYTES_DIVISOR: u64 = 10;
+
+    fn new<'a, R: RowSource<'a>>(rows: &R, total_raw_bytes: u64) -> Self {
+        let valid_count: u64 = narrow(rows.len() - rows.null_count());
+        Self {
+            rows_max: valid_count / Self::VALID_ROWS_DIVISOR,
+            bytes_max: total_raw_bytes / Self::RAW_BYTES_DIVISOR,
+        }
+    }
+
+    /// True iff one more exception row of `row_len` bytes fits after `exception_count` rows
+    /// holding `exception_bytes` bytes.
+    fn admits(&self, exception_count: usize, exception_bytes: usize, row_len: usize) -> bool {
+        narrow::<u64, _>(exception_count) < self.rows_max
+            && narrow::<u64, _>(exception_bytes + row_len) <= self.bytes_max
+    }
+}
+
 /// Exact wire-byte check determining whether `Radix64` with `alphabet` fits within the PFOR
 /// exception budget and strictly beats `ceiling_bytes`, without allocating the payload.
 ///
 /// Returns `true` exactly when [`encode_with_pfor_exceptions`] with the same inputs (and the
-/// 64-byte alphabet as `meta_bytes`) returns `Some`. Only the exception row ids and offsets are
-/// collected (at most `valid_count / 16` entries) so their packed sizes are exact.
+/// alphabet's [`Alphabet64::WIRE_LEN`] as `meta_bytes`) returns `Some`. Only the exception row
+/// ids and offsets are collected (at most `valid_count / 16` entries) so their packed sizes are
+/// exact.
 pub(crate) fn radix64_beats_ceiling<'a, R: RowSource<'a>>(
     rows: &R,
     total_raw_bytes: usize,
     ceiling_bytes: usize,
     alphabet: &Alphabet64,
 ) -> bool {
-    let valid_count = rows.len() - rows.null_count();
-    let exception_rows_max = valid_count / 16;
-    let exception_bytes_max = total_raw_bytes / 10;
+    let budget = ExceptionBudget::new(rows, narrow(total_raw_bytes));
     let mut payload_bytes = 0usize;
     let mut exception_ids = Vec::new();
     let mut exception_offsets = Vec::new();
@@ -127,9 +165,7 @@ pub(crate) fn radix64_beats_ceiling<'a, R: RowSource<'a>>(
             // Cannot overflow: a row is at most `u32::MAX` bytes and `usize` is 64 bits.
             payload_bytes += (row.len() * 6).div_ceil(8);
         } else {
-            if exception_ids.len() >= exception_rows_max
-                || exception_data_bytes + row.len() > exception_bytes_max
-            {
+            if !budget.admits(exception_ids.len(), exception_data_bytes, row.len()) {
                 return false;
             }
             if exception_offsets.is_empty() {
@@ -145,7 +181,7 @@ pub(crate) fn radix64_beats_ceiling<'a, R: RowSource<'a>>(
     } else {
         RadixExceptions::wire_len_of(&exception_ids, &exception_offsets, exception_data_bytes)
     };
-    payload_bytes + 64 + exception_wire < ceiling_bytes
+    payload_bytes + Alphabet64::WIRE_LEN + exception_wire < ceiling_bytes
 }
 
 /// Encode `rows` into a uniform radix payload with optional PFOR sparse exceptions.
@@ -157,19 +193,15 @@ pub(crate) fn radix64_beats_ceiling<'a, R: RowSource<'a>>(
 /// total wire bytes (`payload + meta_bytes + exceptions`) fail to strictly beat `ceiling_bytes`.
 pub(crate) fn encode_with_pfor_exceptions<'a, R: RowSource<'a>>(
     rows: &R,
-    total_raw_bytes: usize,
-    estimated_payload: usize,
-    meta_bytes: usize,
-    ceiling_bytes: usize,
+    sizes: &PforSizes,
     matches: impl Fn(&[u8]) -> bool,
     encode_row: impl Fn(&[u8], &mut Vec<u8>),
 ) -> Option<RadixEncoded> {
-    let valid_count = rows.len() - rows.null_count();
-    let exception_rows_max = valid_count / 16;
-    let exception_bytes_max = total_raw_bytes / 10;
+    let budget = ExceptionBudget::new(rows, sizes.total_raw_bytes);
 
     let mut offsets = Vec::with_capacity(rows.len() + 1);
-    let mut payload = Vec::with_capacity(estimated_payload + RESIDUAL_PADDING_BYTES);
+    let mut payload =
+        Vec::with_capacity(u64_to_usize(sizes.payload_estimate) + RESIDUAL_PADDING_BYTES);
     let mut exception_ids = Vec::new();
     let mut exception_offsets = Vec::new();
     let mut exception_data = Vec::new();
@@ -183,9 +215,7 @@ pub(crate) fn encode_with_pfor_exceptions<'a, R: RowSource<'a>>(
         if matches(row) {
             encode_row(row, &mut payload);
         } else {
-            if exception_ids.len() >= exception_rows_max
-                || exception_data.len() + row.len() > exception_bytes_max
-            {
+            if !budget.admits(exception_ids.len(), exception_data.len(), row.len()) {
                 return None;
             }
             if exception_offsets.is_empty() {
@@ -211,7 +241,8 @@ pub(crate) fn encode_with_pfor_exceptions<'a, R: RowSource<'a>>(
         }))
     };
     let exception_wire = exceptions.as_deref().map_or(0, RadixExceptions::wire_len);
-    if payload.len() + meta_bytes + exception_wire >= ceiling_bytes {
+    let wire_bytes: u64 = narrow(payload.len() + exception_wire);
+    if wire_bytes + sizes.meta_bytes >= sizes.ceiling_bytes {
         return None;
     }
     payload.resize(payload.len() + RESIDUAL_PADDING_BYTES, 0);

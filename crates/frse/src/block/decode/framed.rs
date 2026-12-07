@@ -20,6 +20,9 @@ use crate::config::DECODE_BUFFER_PADDING;
 use crate::util::narrow;
 
 const PREFIX_SCRATCH_CAPACITY: usize = 8192;
+/// Residual bytes one Pass 1 batch may decode into a quarter's scratch buffer, leaving room for
+/// SIMD tail stores.
+const SCRATCH_LIMIT: usize = PREFIX_SCRATCH_CAPACITY - 2 * DECODE_BUFFER_PADDING as usize;
 
 const _: () = assert!(DECODE_BUFFER_PADDING >= 64);
 const _: () = assert!(PREFIX_SCRATCH_CAPACITY > 2 * DECODE_BUFFER_PADDING as usize);
@@ -93,17 +96,36 @@ impl Quarter<'_> {
     const fn base(&self) -> usize {
         self.base as usize
     }
+
+    /// Largest row index `safe_end` in `rows.start..=rows.end` such that decoding every row in
+    /// `rows.start..safe_end` leaves at least `DECODE_BUFFER_PADDING` bytes of scratch slack past
+    /// `row_out_offsets[safe_end] - base` in `output`.
+    #[inline(always)]
+    fn safe_end(&self, row_out_offsets: &[u32]) -> usize {
+        let Range { start, end } = self.rows();
+        let pad = DECODE_BUFFER_PADDING as usize;
+        if self.output.len() < pad {
+            return start;
+        }
+        let limit = self.output.len() - pad;
+        let base = self.base();
+        let mut safe_end = end;
+        while safe_end > start && row_out_offsets[safe_end] as usize - base > limit {
+            safe_end -= 1;
+        }
+        safe_end
+    }
 }
 
+/// Split `out` into four quarters at the ascending row indices `row_splits`.
 #[inline(always)]
 fn make_quarters<'a>(
     out: &'a mut [u8],
     row_out_offsets: &[u32],
     row_count: usize,
-    row_split1: usize,
-    row_split2: usize,
-    row_split3: usize,
+    row_splits: [usize; 3],
 ) -> [Quarter<'a>; 4] {
+    let [row_split1, row_split2, row_split3] = row_splits;
     let (byte_split1, byte_split2, byte_split3) = (
         row_out_offsets[row_split1],
         row_out_offsets[row_split2],
@@ -111,9 +133,11 @@ fn make_quarters<'a>(
     );
     let (buffer0, buffer1, buffer2, buffer3) = split_quarters(
         out,
-        byte_split1 as usize,
-        byte_split2 as usize,
-        byte_split3 as usize,
+        [
+            byte_split1 as usize,
+            byte_split2 as usize,
+            byte_split3 as usize,
+        ],
     );
     // Row indices index `row_out_offsets` (one entry per row plus one), so they fit a `u32`.
     let (row_split1, row_split2, row_split3, row_count): (u32, u32, u32, u32) = (
@@ -197,9 +221,7 @@ fn run_direct_rows_four_quarter(
             out,
             row_out_offsets,
             row_count,
-            row_count / 4,
-            row_count / 2,
-            (row_count * 3) / 4,
+            [row_count / 4, row_count / 2, (row_count * 3) / 4],
         );
         run_four_quarter_rows(quarters, |row_index, base, quarter_target| {
             let local = row_out_offsets[row_index] as usize - base;
@@ -243,29 +265,6 @@ fn patch_prefix_exceptions(
     }
 }
 
-/// Largest row index `safe_end` in `start..=end` such that decoding every row in `start..safe_end`
-/// leaves at least `pad` bytes of scratch slack past `row_out_offsets[safe_end] - base` in
-/// `buffer`.
-#[inline(always)]
-fn safe_quarter_end(
-    row_out_offsets: &[u32],
-    start: usize,
-    end: usize,
-    base: usize,
-    buffer_len: usize,
-    pad: usize,
-) -> usize {
-    if buffer_len < pad {
-        return start;
-    }
-    let limit = buffer_len - pad;
-    let mut safe_end = end;
-    while safe_end > start && row_out_offsets[safe_end] as usize - base > limit {
-        safe_end -= 1;
-    }
-    safe_end
-}
-
 /// Split `out` into four 8-row-aligned quarters for prefix-framed 4-quarter ILP decoders.
 #[inline(always)]
 fn make_prefix_quarters<'a>(
@@ -281,9 +280,7 @@ fn make_prefix_quarters<'a>(
             out,
             row_out_offsets,
             row_count,
-            split1,
-            split2,
-            split3,
+            [split1, split2, split3],
         ))
     } else {
         None
@@ -310,9 +307,7 @@ fn make_token_balanced_prefix_quarters<'a>(
                 out,
                 row_out_offsets,
                 row_count,
-                split1,
-                split2,
-                split3,
+                [split1, split2, split3],
             ));
         }
     }
@@ -321,7 +316,7 @@ fn make_token_balanced_prefix_quarters<'a>(
 
 /// Zero-cost prefix writer specialized once outside hot loops by `(PrefixIndex, len_max <= 32)`.
 ///
-/// Caller guarantees `target.len() >= row_len + 64` (provided by [`safe_quarter_end`]) and
+/// Caller guarantees `target.len() >= row_len + 64` (provided by [`Quarter::safe_end`]) and
 /// `anchors.data` has `+64B` tail padding.
 pub(super) trait PrefixCursor<S: Simd>: Clone {
     fn write_prefix_fast(&mut self, simd: S, row: usize, target: &mut [u8]) -> usize;
@@ -527,12 +522,11 @@ pub(super) fn decode_framed(
     row_out_offsets: &[u32],
     residuals: &ResidualData,
     row_count: usize,
-    total_raw_bytes: usize,
     out: &mut [u8],
     prefix_scratch: Option<&mut PrefixDecodeScratchSlot>,
 ) {
     match prefix {
-        None => decode_framed_direct(row_out_offsets, residuals, row_count, total_raw_bytes, out),
+        None => decode_framed_direct(row_out_offsets, residuals, row_count, out),
         Some(frame) => decode_framed_prefix(
             frame,
             row_out_offsets,
@@ -549,7 +543,6 @@ fn decode_framed_direct(
     row_out_offsets: &[u32],
     residuals: &ResidualData,
     row_count: usize,
-    total_raw_bytes: usize,
     out: &mut [u8],
 ) {
     match residuals {
@@ -559,6 +552,7 @@ fn decode_framed_direct(
                 offsets.is_none(),
                 "Direct Raw rows are stored back to back, so row_out_offsets index the payload"
             );
+            let total_raw_bytes = row_out_offsets[row_count] as usize;
             out[..total_raw_bytes].copy_from_slice(&payload[..total_raw_bytes]);
         }
         ResidualData::Symbol {
@@ -591,7 +585,6 @@ fn decode_framed_direct(
                             &payload[packed_start..],
                             len,
                             nibble_registers,
-                            alphabet,
                             target,
                         );
                     }
@@ -621,7 +614,6 @@ fn decode_framed_direct(
                             &payload[packed_start..],
                             nibble_registers,
                             skeleton_registers,
-                            alphabet,
                             target,
                         );
                     } else if skeleton_packed_len == 0
@@ -647,9 +639,8 @@ fn decode_framed_direct(
                     if packed_start < packed_end {
                         let len = row_len(row_out_offsets, row_index);
                         decode_radix64_simd(
-                            simd,
-                            &payload[packed_start..],
-                            packed_end - packed_start,
+                            payload,
+                            packed_start..packed_end,
                             len,
                             radix64_registers,
                             alphabet,
@@ -676,9 +667,11 @@ fn decode_direct_symbol(
             let (split1, split2, split3) = (row_count / 4, row_count / 2, (row_count * 3) / 4);
             let (quarter0, quarter1, quarter2, quarter3) = split_quarters(
                 out,
-                row_out_offsets[split1] as usize,
-                row_out_offsets[split2] as usize,
-                row_out_offsets[split3] as usize,
+                [
+                    row_out_offsets[split1] as usize,
+                    row_out_offsets[split2] as usize,
+                    row_out_offsets[split3] as usize,
+                ],
             );
             match symbol_table.width {
                 SymbolWidth::U8 => {
@@ -721,15 +714,13 @@ fn decode_direct_symbol(
         }
         for row_index in 0..row_count {
             let out_start = row_out_offsets[row_index] as usize;
-            let token_start = offsets[row_index] as usize;
-            let token_end = offsets[row_index + 1] as usize;
-            if token_start != token_end {
+            let tokens = offsets[row_index] as usize..offsets[row_index + 1] as usize;
+            if !tokens.is_empty() {
                 decode_symbol_tokens(
                     simd,
                     symbol_table,
                     payload,
-                    token_start,
-                    token_end,
+                    tokens,
                     &mut out[out_start..],
                     row_len(row_out_offsets, row_index),
                 );
@@ -789,24 +780,15 @@ fn decode_framed_prefix(
                 return;
             }
         }
-        ResidualData::Radix(RadixResidual::SkeletonNibble16(SkeletonResidual {
-            alphabet,
-            skeleton,
-            offsets,
-            payload,
-            exceptions,
-        })) => {
+        ResidualData::Radix(RadixResidual::SkeletonNibble16(skeleton_residual)) => {
             if let Some(quarters) = make_prefix_quarters(out, row_out_offsets, row_count) {
-                decode_prefix_skeleton_entry(
+                decode_prefix_skeleton_entry(prefix, skeleton_residual, row_out_offsets, quarters);
+                patch_prefix_exceptions(
+                    skeleton_residual.exceptions.as_deref(),
                     prefix,
-                    alphabet,
-                    skeleton,
                     row_out_offsets,
-                    offsets.as_deref(),
-                    payload,
-                    quarters,
+                    out,
                 );
-                patch_prefix_exceptions(exceptions.as_deref(), prefix, row_out_offsets, out);
                 return;
             }
         }
@@ -875,7 +857,6 @@ fn decode_prefix_nibble16_entry(
                             &payload[packed_start..],
                             residual_len,
                             nibble_registers,
-                            alphabet,
                             residual_target,
                         );
                     }
@@ -888,13 +869,19 @@ fn decode_prefix_nibble16_entry(
 #[inline(never)]
 fn decode_prefix_skeleton_entry(
     prefix: &PrefixFrame,
-    alphabet: &Alphabet16,
-    skeleton: &SkeletonTemplate,
+    skeleton_residual: &SkeletonResidual,
     row_out_offsets: &[u32],
-    offsets: Option<&[u32]>,
-    payload: &[u8],
     quarters: [Quarter<'_>; 4],
 ) {
+    let SkeletonResidual {
+        alphabet,
+        skeleton,
+        offsets,
+        payload,
+        ..
+    } = skeleton_residual;
+    let (alphabet, skeleton, offsets): (&Alphabet16, &SkeletonTemplate, Option<&[u32]>) =
+        (alphabet, skeleton, offsets.as_deref());
     let skeleton_packed_len = usize::from(skeleton.variable_len).div_ceil(2);
     let total_len = usize::from(skeleton.total_len);
     dispatch!(Level::new(), simd => {
@@ -916,7 +903,6 @@ fn decode_prefix_skeleton_entry(
                             &payload[packed_start..],
                             nibble_registers,
                             skeleton_registers,
-                            alphabet,
                             residual_target,
                         );
                     } else if skeleton_packed_len == 0 && residual_len == total_len {
@@ -952,9 +938,8 @@ fn decode_prefix_radix64_entry(
                         (offsets[row_index] as usize, offsets[row_index + 1] as usize);
                     if packed_start < packed_end {
                         decode_radix64_simd(
-                            simd,
-                            &payload[packed_start..],
-                            packed_end - packed_start,
+                            payload,
+                            packed_start..packed_end,
                             residual_len,
                             radix64_registers,
                             alphabet,
@@ -1006,38 +991,10 @@ fn decode_prefix_rows_four_quarter<S: Simd, C: PrefixCursor<S>>(
     cursor: C,
     mut decode_residual: impl FnMut(usize, usize, &mut [u8]),
 ) {
-    let safe_end0 = safe_quarter_end(
-        row_out_offsets,
-        quarter0.rows().start,
-        quarter0.rows().end,
-        quarter0.base(),
-        quarter0.output.len(),
-        DECODE_BUFFER_PADDING as usize,
-    );
-    let safe_end1 = safe_quarter_end(
-        row_out_offsets,
-        quarter1.rows().start,
-        quarter1.rows().end,
-        quarter1.base(),
-        quarter1.output.len(),
-        DECODE_BUFFER_PADDING as usize,
-    );
-    let safe_end2 = safe_quarter_end(
-        row_out_offsets,
-        quarter2.rows().start,
-        quarter2.rows().end,
-        quarter2.base(),
-        quarter2.output.len(),
-        DECODE_BUFFER_PADDING as usize,
-    );
-    let safe_end3 = safe_quarter_end(
-        row_out_offsets,
-        quarter3.rows().start,
-        quarter3.rows().end,
-        quarter3.base(),
-        quarter3.output.len(),
-        DECODE_BUFFER_PADDING as usize,
-    );
+    let safe_end0 = quarter0.safe_end(row_out_offsets);
+    let safe_end1 = quarter1.safe_end(row_out_offsets);
+    let safe_end2 = quarter2.safe_end(row_out_offsets);
+    let safe_end3 = quarter3.safe_end(row_out_offsets);
 
     let (mut cursor0, mut cursor1, mut cursor2, mut cursor3) =
         (cursor.clone(), cursor.clone(), cursor.clone(), cursor);
@@ -1126,18 +1083,17 @@ fn decode_prefix_rows_four_quarter<S: Simd, C: PrefixCursor<S>>(
     }
 }
 
-/// Find the largest batch end `batch_end` in `start..=end` whose total residual byte length fits
-/// within `residual_bytes_max` (capped at `BATCH_ROWS_MAX` rows so empty-suffix batches stay
-/// bounded).
+/// Find the largest batch end `batch_end` in `rows.start..=rows.end` whose total residual byte
+/// length fits within [`SCRATCH_LIMIT`] (capped at `BATCH_ROWS_MAX` rows so empty-suffix batches
+/// stay bounded).
 #[inline(always)]
 fn next_prefix_batch_end(
     prefix: &PrefixFrame,
     row_out_offsets: &[u32],
-    start: usize,
-    end: usize,
-    residual_bytes_max: usize,
+    rows: Range<usize>,
 ) -> usize {
     const BATCH_ROWS_MAX: usize = 1024;
+    let Range { start, end } = rows;
     assert!(start < end, "callers only batch while rows remain");
     let limit = end.min(start + BATCH_ROWS_MAX);
     let mut accumulated = 0usize;
@@ -1147,7 +1103,7 @@ fn next_prefix_batch_end(
             while batch_end < limit {
                 let residual_len =
                     row_len(row_out_offsets, batch_end) - usize::from(prefix_lens[batch_end]);
-                if accumulated + residual_len > residual_bytes_max {
+                if accumulated + residual_len > SCRATCH_LIMIT {
                     break;
                 }
                 accumulated += residual_len;
@@ -1161,7 +1117,7 @@ fn next_prefix_batch_end(
                 let prefix_len =
                     (anchor_offsets[anchor_id + 1] - anchor_offsets[anchor_id]) as usize;
                 let residual_len = row_len(row_out_offsets, batch_end) - prefix_len;
-                if accumulated + residual_len > residual_bytes_max {
+                if accumulated + residual_len > SCRATCH_LIMIT {
                     break;
                 }
                 accumulated += residual_len;
@@ -1196,17 +1152,17 @@ fn assert_quarter_handoff(
 }
 
 /// Stitch a batch of rows for one quarter: write hoisted cached prefixes and copy L1-hot decoded
-/// suffixes from `scratch` into `buffer` starting at `out_offset`.
+/// suffixes from `quarter.scratch` into `quarter.buffer` starting at `out_offset`.
 #[inline(always)]
 fn stitch_prefix_batch<S: Simd, C: PrefixCursor<S>>(
     simd: S,
     cursor: &mut C,
     row_out_offsets: &[u32],
     range: Range<usize>,
-    scratch: &[u8],
-    buffer: &mut [u8],
+    quarter: StitchQuarter<'_>,
     mut out_offset: usize,
 ) -> usize {
+    let StitchQuarter { scratch, buffer } = quarter;
     let mut scratch_offset = 0usize;
     for row_index in range {
         let total_row_len = row_len(row_out_offsets, row_index);
@@ -1233,6 +1189,7 @@ fn stitch_prefix_batch<S: Simd, C: PrefixCursor<S>>(
     out_offset
 }
 
+/// Decode one `Prefix + Symbol` row into the start of `target` and return its byte length.
 #[inline(always)]
 fn decode_one_prefix_symbol_row<S: Simd>(
     simd: S,
@@ -1240,32 +1197,27 @@ fn decode_one_prefix_symbol_row<S: Simd>(
     stream: SymbolStream<'_>,
     row_out_offsets: &[u32],
     row_index: usize,
-    buffer: &mut [u8],
-    out_offset: &mut usize,
-) {
+    target: &mut [u8],
+) -> usize {
     let SymbolStream {
         symbol_table,
         token_offsets,
         payload,
     } = stream;
     let total_row_len = row_len(row_out_offsets, row_index);
-    let prefix_len = copy_prefix_simd(simd, prefix, row_index, &mut buffer[*out_offset..]);
-    let (token_start, token_end) = (
-        token_offsets[row_index] as usize,
-        token_offsets[row_index + 1] as usize,
-    );
-    if token_start != token_end {
+    let prefix_len = copy_prefix_simd(simd, prefix, row_index, target);
+    let tokens = token_offsets[row_index] as usize..token_offsets[row_index + 1] as usize;
+    if !tokens.is_empty() {
         decode_symbol_tokens(
             simd,
             symbol_table,
             payload,
-            token_start,
-            token_end,
-            &mut buffer[*out_offset + prefix_len..],
+            tokens,
+            &mut target[prefix_len..],
             total_row_len - prefix_len,
         );
     }
-    *out_offset += total_row_len;
+    total_row_len
 }
 
 /// One quarter's Pass 1 symbol-decoded `scratch` and its output `buffer` for Pass 2 stitching.
@@ -1293,8 +1245,7 @@ fn stitch_prefix_batch_dispatch<S: Simd>(
             &mut active_cursor,
             row_out_offsets,
             rows0,
-            q0.scratch,
-            q0.buffer,
+            q0,
             *offset0,
         );
         *offset1 = stitch_prefix_batch(
@@ -1302,8 +1253,7 @@ fn stitch_prefix_batch_dispatch<S: Simd>(
             &mut active_cursor,
             row_out_offsets,
             rows1,
-            q1.scratch,
-            q1.buffer,
+            q1,
             *offset1,
         );
         *offset2 = stitch_prefix_batch(
@@ -1311,8 +1261,7 @@ fn stitch_prefix_batch_dispatch<S: Simd>(
             &mut active_cursor,
             row_out_offsets,
             rows2,
-            q2.scratch,
-            q2.buffer,
+            q2,
             *offset2,
         );
         *offset3 = stitch_prefix_batch(
@@ -1320,8 +1269,7 @@ fn stitch_prefix_batch_dispatch<S: Simd>(
             &mut active_cursor,
             row_out_offsets,
             rows3,
-            q3.scratch,
-            q3.buffer,
+            q3,
             *offset3,
         );
     });
@@ -1362,45 +1310,16 @@ fn decode_prefix_symbol_batched<S: Simd>(
     [quarter0, quarter1, quarter2, quarter3]: [Quarter<'_>; 4],
     scratch: &mut [[u8; PREFIX_SCRATCH_CAPACITY]; 4],
 ) {
-    const SCRATCH_LIMIT: usize = PREFIX_SCRATCH_CAPACITY - 2 * DECODE_BUFFER_PADDING as usize;
     let SymbolStream {
         symbol_table,
         token_offsets,
         payload,
     } = stream;
 
-    let safe_end0 = safe_quarter_end(
-        row_out_offsets,
-        quarter0.rows().start,
-        quarter0.rows().end,
-        quarter0.base(),
-        quarter0.output.len(),
-        DECODE_BUFFER_PADDING as usize,
-    );
-    let safe_end1 = safe_quarter_end(
-        row_out_offsets,
-        quarter1.rows().start,
-        quarter1.rows().end,
-        quarter1.base(),
-        quarter1.output.len(),
-        DECODE_BUFFER_PADDING as usize,
-    );
-    let safe_end2 = safe_quarter_end(
-        row_out_offsets,
-        quarter2.rows().start,
-        quarter2.rows().end,
-        quarter2.base(),
-        quarter2.output.len(),
-        DECODE_BUFFER_PADDING as usize,
-    );
-    let safe_end3 = safe_quarter_end(
-        row_out_offsets,
-        quarter3.rows().start,
-        quarter3.rows().end,
-        quarter3.base(),
-        quarter3.output.len(),
-        DECODE_BUFFER_PADDING as usize,
-    );
+    let safe_end0 = quarter0.safe_end(row_out_offsets);
+    let safe_end1 = quarter1.safe_end(row_out_offsets);
+    let safe_end2 = quarter2.safe_end(row_out_offsets);
+    let safe_end3 = quarter3.safe_end(row_out_offsets);
 
     let [scratch0, scratch1, scratch2, scratch3] = scratch;
 
@@ -1413,63 +1332,55 @@ fn decode_prefix_symbol_batched<S: Simd>(
     let (mut offset0, mut offset1, mut offset2, mut offset3) = (0usize, 0usize, 0usize, 0usize);
 
     while row0 < safe_end0 && row1 < safe_end1 && row2 < safe_end2 && row3 < safe_end3 {
-        let batch_end0 =
-            next_prefix_batch_end(prefix, row_out_offsets, row0, safe_end0, SCRATCH_LIMIT);
-        let batch_end1 =
-            next_prefix_batch_end(prefix, row_out_offsets, row1, safe_end1, SCRATCH_LIMIT);
-        let batch_end2 =
-            next_prefix_batch_end(prefix, row_out_offsets, row2, safe_end2, SCRATCH_LIMIT);
-        let batch_end3 =
-            next_prefix_batch_end(prefix, row_out_offsets, row3, safe_end3, SCRATCH_LIMIT);
+        let batch_end0 = next_prefix_batch_end(prefix, row_out_offsets, row0..safe_end0);
+        let batch_end1 = next_prefix_batch_end(prefix, row_out_offsets, row1..safe_end1);
+        let batch_end2 = next_prefix_batch_end(prefix, row_out_offsets, row2..safe_end2);
+        let batch_end3 = next_prefix_batch_end(prefix, row_out_offsets, row3..safe_end3);
 
         // Progress: `next_prefix_batch_end` returns `batch_end >= row`, so either some quarter takes
         // the single-row path below or every quarter advances to a `batch_end > row`.
         if batch_end0 == row0 || batch_end1 == row1 || batch_end2 == row2 || batch_end3 == row3 {
             if batch_end0 == row0 {
-                decode_one_prefix_symbol_row(
+                offset0 += decode_one_prefix_symbol_row(
                     simd,
                     prefix,
                     stream,
                     row_out_offsets,
                     row0,
-                    quarter0.output,
-                    &mut offset0,
+                    &mut quarter0.output[offset0..],
                 );
                 row0 += 1;
             }
             if batch_end1 == row1 {
-                decode_one_prefix_symbol_row(
+                offset1 += decode_one_prefix_symbol_row(
                     simd,
                     prefix,
                     stream,
                     row_out_offsets,
                     row1,
-                    quarter1.output,
-                    &mut offset1,
+                    &mut quarter1.output[offset1..],
                 );
                 row1 += 1;
             }
             if batch_end2 == row2 {
-                decode_one_prefix_symbol_row(
+                offset2 += decode_one_prefix_symbol_row(
                     simd,
                     prefix,
                     stream,
                     row_out_offsets,
                     row2,
-                    quarter2.output,
-                    &mut offset2,
+                    &mut quarter2.output[offset2..],
                 );
                 row2 += 1;
             }
             if batch_end3 == row3 {
-                decode_one_prefix_symbol_row(
+                offset3 += decode_one_prefix_symbol_row(
                     simd,
                     prefix,
                     stream,
                     row_out_offsets,
                     row3,
-                    quarter3.output,
-                    &mut offset3,
+                    &mut quarter3.output[offset3..],
                 );
                 row3 += 1;
             }
@@ -1583,18 +1494,14 @@ fn decode_prefix_symbol_batched<S: Simd>(
         for row_index in range {
             let local = row_out_offsets[row_index] as usize - base;
             let prefix_len = copy_prefix_simd(simd, prefix, row_index, &mut buffer[local..]);
-            let (token_start, token_end) = (
-                token_offsets[row_index] as usize,
-                token_offsets[row_index + 1] as usize,
-            );
-            if token_start != token_end {
+            let tokens = token_offsets[row_index] as usize..token_offsets[row_index + 1] as usize;
+            if !tokens.is_empty() {
                 let residual_len = row_len(row_out_offsets, row_index) - prefix_len;
                 decode_symbol_tokens(
                     simd,
                     symbol_table,
                     payload,
-                    token_start,
-                    token_end,
+                    tokens,
                     &mut buffer[local + prefix_len..],
                     residual_len,
                 );
@@ -1650,16 +1557,13 @@ fn decode_prefix_general<S: Simd>(
                 token_offsets,
                 payload,
             } => {
-                let (token_start, token_end) = (
-                    token_offsets[row_index] as usize,
-                    token_offsets[row_index + 1] as usize,
-                );
+                let tokens =
+                    token_offsets[row_index] as usize..token_offsets[row_index + 1] as usize;
                 decode_symbol_tokens(
                     simd,
                     symbol_table,
                     payload,
-                    token_start,
-                    token_end,
+                    tokens,
                     residual_target,
                     residual_len,
                 );
@@ -1668,12 +1572,11 @@ fn decode_prefix_general<S: Simd>(
                 let registers =
                     radix_registers.expect("registers are preloaded above for every Radix block");
                 radix.decode_row_simd(
-                    simd,
                     registers,
                     row_index,
                     residual_len,
                     residual_target,
-                    false,
+                    super::super::radix_residual::ExceptionRows::CallerPatches,
                 );
             }
         }
@@ -1711,23 +1614,28 @@ pub(super) fn copy_prefix_simd<S: Simd>(
     prefix_len
 }
 
+/// Decode the symbol tokens `tokens` (indices into `payload`'s token stream) into `target`,
+/// which receives `residual_len` bytes.
 #[inline(always)]
 pub(super) fn decode_symbol_tokens<S: Simd>(
     simd: S,
     symbol_table: &SymbolTable,
     payload: &[u8],
-    token_start: usize,
-    token_end: usize,
+    tokens: Range<usize>,
     target: &mut [u8],
     residual_len: usize,
 ) {
+    let Range {
+        start: token_start,
+        end: token_end,
+    } = tokens;
     if target.len() >= residual_len + 16 {
         match symbol_table.width {
             SymbolWidth::U8 => {
                 symbol_table.decode_u8_single(simd, &payload[token_start..token_end], target);
             }
             SymbolWidth::U12 => {
-                symbol_table.decode_u12_tokens_simd(simd, payload, token_start, token_end, target);
+                symbol_table.decode_u12_tokens_simd(simd, payload, token_start..token_end, target);
             }
         }
     } else {
@@ -1736,7 +1644,7 @@ pub(super) fn decode_symbol_tokens<S: Simd>(
                 symbol_table.finish_u8_safe(&payload[token_start..token_end], target, 0)
             }
             SymbolWidth::U12 => {
-                symbol_table.finish_u12_safe(payload, token_start, token_end, target, 0)
+                symbol_table.finish_u12_safe(payload, token_start..token_end, target, 0)
             }
         }
     }

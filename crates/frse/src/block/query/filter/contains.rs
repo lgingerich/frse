@@ -24,6 +24,13 @@ use crate::util::narrow;
 /// the per-row `end <= prefix_len` test fails without unwrapping an `Option` in the row loop.
 const NO_MATCH_END: usize = usize::MAX;
 
+/// A framed block's row ends and residual stage, borrowed together for the prefix-frame scan.
+#[derive(Clone, Copy)]
+struct FramedRows<'a> {
+    row_out_offsets: &'a [u32],
+    residuals: &'a ResidualData,
+}
+
 impl FrseBlock {
     /// Vectorized exact compressed-domain `CONTAINS(needle)` filter with optional selection-mask
     /// pushdown `selection_mask` and SQL `NULL` exclusion:
@@ -72,8 +79,10 @@ impl FrseBlock {
         if let Some(prefix_frame) = prefix {
             self.filter_contains_prefix(
                 prefix_frame,
-                row_out_offsets,
-                residuals,
+                FramedRows {
+                    row_out_offsets,
+                    residuals,
+                },
                 needle,
                 active_rows,
                 output_bitmap,
@@ -93,12 +102,15 @@ impl FrseBlock {
     fn filter_contains_prefix(
         &self,
         prefix_frame: &PrefixFrame,
-        row_out_offsets: &[u32],
-        residuals: &ResidualData,
+        framed_rows: FramedRows<'_>,
         needle: &[u8],
         active_rows: ActiveRows<'_>,
         output_bitmap: &mut [u64],
     ) {
+        let FramedRows {
+            row_out_offsets,
+            residuals,
+        } = framed_rows;
         let needle_len = needle.len();
         let nfa = match residuals {
             ResidualData::Symbol { symbol_table, .. } => {
@@ -175,7 +187,7 @@ impl FrseBlock {
                         nfa_filter.scan_u8(&payload[token_start..token_end], initial_state)
                     }
                     SymbolWidth::U12 => {
-                        nfa_filter.scan_u12(payload, token_start, token_end, initial_state)
+                        nfa_filter.scan_u12(payload, token_start..token_end, initial_state)
                     }
                 };
                 if !matched {
@@ -356,7 +368,6 @@ fn filter_contains_direct_skeleton(
                     &payload[payload_start..],
                     nibble_registers,
                     skeleton_registers,
-                    alphabet,
                     &mut row_buffer,
                 );
                 if slice_contains(&row_buffer[..total_len], needle) {
@@ -411,9 +422,8 @@ fn filter_contains_direct_radix64(
                     &mut heap_buffer
                 };
                 decode_radix64_simd(
-                    simd,
-                    &payload[payload_start..],
-                    payload_end - payload_start,
+                    payload,
+                    payload_start..payload_end,
                     row_byte_len,
                     radix_registers,
                     alphabet,

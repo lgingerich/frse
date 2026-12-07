@@ -17,22 +17,38 @@ use fearless_simd::{Level, dispatch};
 
 pub(super) use framed::{PrefixDecodeScratchSlot, release_decode_thread_scratch};
 
-use super::{BlockData, CodecScratch, FrseBlock, PrefixFrame, ResidualData, raw_row_span, row_len};
+use super::{
+    AnchorTable, BlockData, CodecScratch, FrseBlock, PrefixFrame, ResidualData, raw_row_span,
+    row_len,
+};
+use crate::codecs::mini_block::MiniBlockIds;
 use crate::config::DECODE_BUFFER_PADDING;
 use crate::errors::{CodecError, RowError};
 use crate::util::narrow;
 
+/// Split `slice` at the ascending indices `[split1, split2, split3]` into four quarters.
 #[inline(always)]
 pub(super) fn split_quarters<T>(
     slice: &mut [T],
-    split1: usize,
-    split2: usize,
-    split3: usize,
+    [split1, split2, split3]: [usize; 3],
 ) -> (&mut [T], &mut [T], &mut [T], &mut [T]) {
+    assert!(split1 <= split2, "quarter split points ascend");
+    assert!(split2 <= split3, "quarter split points ascend");
     let (left, right) = slice.split_at_mut(split2);
     let (quarter0, quarter1) = left.split_at_mut(split1);
     let (quarter2, quarter3) = right.split_at_mut(split3 - split2);
     (quarter0, quarter1, quarter2, quarter3)
+}
+
+/// The borrowed parts of a `BlockData::WholeDictionary` block plus its row count, passed as one
+/// value to the `WholeDictionary` decoders.
+#[derive(Clone, Copy)]
+struct WholeDictionaryRows<'a> {
+    anchors: &'a AnchorTable,
+    ids: &'a MiniBlockIds,
+    /// Byte offset at the start of each 64-row group (`group_count + 1` entries).
+    group_out_offsets: &'a [u32],
+    row_count: u32,
 }
 
 impl FrseBlock {
@@ -151,13 +167,16 @@ impl FrseBlock {
                 group_out_offsets,
             } => {
                 offsets_slice[row_count] = self.total_raw_bytes;
+                let rows = WholeDictionaryRows {
+                    anchors,
+                    ids,
+                    group_out_offsets,
+                    row_count: self.row_count,
+                };
                 let written = dispatch!(Level::new(), simd => {
                     whole_dictionary::decode_whole_dictionary_simd(
                         simd,
-                        anchors,
-                        ids,
-                        group_out_offsets,
-                        row_count,
+                        rows,
                         out_slice,
                         &mut offsets_slice[..row_count],
                     )
@@ -178,7 +197,6 @@ impl FrseBlock {
                     row_out_offsets,
                     residuals,
                     row_count,
-                    self.total_raw_bytes as usize,
                     out_slice,
                     prefix_scratch,
                 );
@@ -305,8 +323,7 @@ impl FrseBlock {
                 let token_end = offsets[row_id + 1] as usize;
                 Ok(symbol_table.decode_random_access_tokens(
                     payload,
-                    token_start,
-                    token_end,
+                    token_start..token_end,
                     output,
                 ))
             }
@@ -462,8 +479,7 @@ fn decode_residual_row<const EXACT: bool>(
             if EXACT {
                 let written = symbol_table.decode_random_access_tokens_exact(
                     payload,
-                    token_start,
-                    token_end,
+                    token_start..token_end,
                     residual_target,
                 );
                 assert_eq!(
@@ -473,8 +489,7 @@ fn decode_residual_row<const EXACT: bool>(
             } else {
                 symbol_table.decode_random_access_tokens(
                     payload,
-                    token_start,
-                    token_end,
+                    token_start..token_end,
                     residual_target,
                 );
             }

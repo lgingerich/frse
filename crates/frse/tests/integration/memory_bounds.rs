@@ -2,6 +2,8 @@
 //! caller-sized decode buffers, `WholeDictionary` fallback, chunked `SymbolTable` training, zero-copy
 //! zone maps, and compressed-domain query paths.
 
+use std::ops::Bound;
+
 use frse::{
     AnchorMode, CodecConfig, CodecError, CodecScratch, DECODE_BUFFER_PADDING, DecodeLimits,
     FrseBlock, FrseBlockRef, FrseCodec, ReadOptions, ResidualMode, RowError, SeedDictionary,
@@ -499,7 +501,12 @@ fn filter_in_huge_needle_and_zone_map_bounds_all_modes() {
         assert_eq!(encoded_block.value_max(), Some(expected_max));
         // Cached zone-map path inside filter_between and filter_lt.
         encoded_block
-            .filter_between(expected_min, expected_max, true, true, None, &mut bitmap)
+            .filter_between(
+                Bound::Included(expected_min),
+                Bound::Included(expected_max),
+                None,
+                &mut bitmap,
+            )
             .expect("selection mask covers every row");
         assert!(
             decode_bitmap(&bitmap, row_slices.len())

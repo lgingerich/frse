@@ -1,9 +1,12 @@
 //! Prefix and suffix bitmap filters (`starts_with`, `ends_with`).
 
+use std::ops::Bound;
+
 use fearless_simd::{Level, dispatch};
 
 use super::patch_filter_exceptions;
 use super::whole_dictionary::{broadcast_whole_dictionary_hits, filter_id_range_whole_dictionary};
+use crate::block::query::prune::anchor_id_range;
 use crate::block::{
     BlockData, FrseBlock, PackedResidual, PrefixFrame, PrefixIndex, RadixResidual, ResidualData,
     STRIDE8_ROWS, SkeletonResidual, raw_row_span, row_len, skeleton_row_span,
@@ -13,7 +16,7 @@ use crate::codecs::radix::{
     SkeletonTemplate,
 };
 use crate::codecs::symbol::{
-    SymbolStream, Verdict, scan_symbol_verdicts, symbol_early_exit_ends_with,
+    SymbolStream, TokenVerdicts, Verdict, scan_symbol_verdicts, symbol_early_exit_ends_with,
     symbol_early_exit_starts_with,
 };
 use crate::errors::RowError;
@@ -45,18 +48,15 @@ impl FrseBlock {
         }
         let (prefix, row_out_offsets, residuals) = match &self.data {
             BlockData::WholeDictionary { anchors, ids, .. } => {
-                let low = anchors.partition_point(|anchor_slice| anchor_slice < prefix_needle);
-                let high = match next_prefix_upper_bound(prefix_needle) {
-                    Some(upper) => {
-                        anchors.partition_point(|anchor_slice| anchor_slice < upper.as_slice())
-                    }
-                    None => anchors.count(),
-                };
+                let upper = next_prefix_upper_bound(prefix_needle);
                 filter_id_range_whole_dictionary(
                     ids,
                     anchors.count(),
-                    low,
-                    high,
+                    anchor_id_range(
+                        anchors,
+                        Bound::Included(prefix_needle),
+                        upper.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
+                    ),
                     active_rows,
                     output_bitmap,
                 );
@@ -204,19 +204,12 @@ impl FrseBlock {
                 let verdicts = symbol_table.build_prefix_verdicts(prefix_needle);
                 scan_symbol_verdicts(
                     SymbolStream::new(symbol_table, token_offsets, payload),
-                    &verdicts,
+                    TokenVerdicts::first(&verdicts),
                     active_rows,
-                    false,
                     output_bitmap,
                     |row_index| (row_len(row_out_offsets, row_index) < needle_len).then_some(false),
-                    |token_start, token_end| {
-                        symbol_early_exit_starts_with(
-                            symbol_table,
-                            payload,
-                            token_start,
-                            token_end,
-                            prefix_needle,
-                        )
+                    |tokens| {
+                        symbol_early_exit_starts_with(symbol_table, payload, tokens, prefix_needle)
                     },
                 );
             }
@@ -452,7 +445,6 @@ fn filter_starts_with_direct_skeleton(
                     &payload[payload_start..],
                     nibble_registers,
                     skeleton_registers,
-                    alphabet,
                     &mut row_buffer,
                 );
                 if row_buffer[..needle_len] == *prefix_needle {
@@ -545,7 +537,6 @@ fn filter_ends_with_direct_skeleton(
                     &payload[payload_start..],
                     nibble_registers,
                     skeleton_registers,
-                    alphabet,
                     &mut row_buffer,
                 );
                 if row_buffer[total_len - suffix_len..total_len] == *suffix_needle {
@@ -591,20 +582,11 @@ fn filter_ends_with_direct(
             let verdicts = symbol_table.build_suffix_verdicts(suffix_needle);
             scan_symbol_verdicts(
                 SymbolStream::new(symbol_table, token_offsets, payload),
-                &verdicts,
+                TokenVerdicts::last(&verdicts),
                 active_rows,
-                true,
                 output_bitmap,
                 |row_index| (row_len(row_out_offsets, row_index) < suffix_len).then_some(false),
-                |token_start, token_end| {
-                    symbol_early_exit_ends_with(
-                        symbol_table,
-                        payload,
-                        token_start,
-                        token_end,
-                        suffix_needle,
-                    )
-                },
+                |tokens| symbol_early_exit_ends_with(symbol_table, payload, tokens, suffix_needle),
             );
             true
         }

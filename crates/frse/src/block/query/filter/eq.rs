@@ -7,11 +7,13 @@ use super::patch_filter_exceptions;
 use super::whole_dictionary::{broadcast_whole_dictionary_hits, filter_eq_whole_dictionary};
 use crate::block::query::{STACK_ROW_CAPACITY, STACK_ROW_LEN_MAX};
 use crate::block::{
-    BlockData, FrseBlock, PackedResidual, PrefixFrame, PrefixIndex, RadixResidual, ResidualData,
+    AnchorTable, BlockData, FrseBlock, PackedResidual, PrefixIndex, RadixResidual, ResidualData,
     ResidualMode, SkeletonResidual, raw_row_span, row_len, skeleton_row_span,
 };
 use crate::codecs::radix::PackedAlphabet;
-use crate::codecs::symbol::{SymbolStream, Verdict, scan_symbol_verdicts, symbol_early_exit_eq};
+use crate::codecs::symbol::{
+    SymbolStream, TokenVerdicts, Verdict, scan_symbol_verdicts, symbol_early_exit_eq,
+};
 use crate::config::DECODE_BUFFER_PADDING;
 use crate::errors::RowError;
 use crate::util::bitmap::{ActiveRows, init_bitmap, set_bit};
@@ -55,6 +57,49 @@ struct NeedleLenBounds {
     has_empty: bool,
 }
 
+impl NeedleLenBounds {
+    fn new(needles: &[&[u8]]) -> Self {
+        let mut bounds = Self {
+            len_min: usize::MAX,
+            len_max: 0,
+            has_empty: false,
+        };
+        for &needle in needles {
+            if needle.is_empty() {
+                bounds.has_empty = true;
+            }
+            bounds.len_min = bounds.len_min.min(needle.len());
+            bounds.len_max = bounds.len_max.max(needle.len());
+        }
+        bounds
+    }
+}
+
+/// An `IN` list prepared once for probing rows: the needles, a membership lookup, and their
+/// length range.
+struct NeedleSet<'a> {
+    needles: &'a [&'a [u8]],
+    lookup: NeedleLookup<'a>,
+    len_bounds: NeedleLenBounds,
+}
+
+impl<'a> NeedleSet<'a> {
+    fn new(needles: &'a [&'a [u8]]) -> Self {
+        Self {
+            needles,
+            lookup: NeedleLookup::new(needles),
+            len_bounds: NeedleLenBounds::new(needles),
+        }
+    }
+}
+
+/// A prefix frame known to use the `PrefixDictionary` index: its anchors and each row's anchor id.
+#[derive(Clone, Copy)]
+struct PrefixDictionaryView<'a> {
+    anchors: &'a AnchorTable,
+    row_anchors: &'a [u8],
+}
+
 impl FrseBlock {
     /// Vectorized compressed-domain equality filter (`row == needle`) with optional selection-mask
     /// pushdown `selection_mask` and SQL `NULL` exclusion.
@@ -87,8 +132,10 @@ impl FrseBlock {
         if let Some(prefix_frame) = prefix {
             if let PrefixIndex::Dictionary { row_anchors } = &prefix_frame.index {
                 self.filter_eq_prefix_dictionary(
-                    prefix_frame,
-                    row_anchors,
+                    PrefixDictionaryView {
+                        anchors: &prefix_frame.anchors,
+                        row_anchors,
+                    },
                     row_out_offsets,
                     needle,
                     active_rows,
@@ -119,26 +166,25 @@ impl FrseBlock {
 
     fn filter_eq_prefix_dictionary(
         &self,
-        prefix_frame: &PrefixFrame,
-        row_anchors: &[u8],
+        dictionary: PrefixDictionaryView<'_>,
         row_out_offsets: &[u32],
         needle: &[u8],
         active_rows: ActiveRows<'_>,
         output_bitmap: &mut [u64],
     ) {
+        let PrefixDictionaryView {
+            anchors,
+            row_anchors,
+        } = dictionary;
         let needle_len = needle.len();
         let no_residuals = self.residual_mode() == ResidualMode::Empty;
         let mut anchor_verdicts = [Verdict::Reject; 256];
         assert!(
-            prefix_frame.anchors.count() <= anchor_verdicts.len(),
+            anchors.count() <= anchor_verdicts.len(),
             "a PrefixDictionary row stores its anchor id in one byte"
         );
-        for (anchor_index, slot) in anchor_verdicts
-            .iter_mut()
-            .take(prefix_frame.anchors.count())
-            .enumerate()
-        {
-            let anchor_slice = prefix_frame.anchors.slice(anchor_index);
+        for (anchor_index, slot) in anchor_verdicts.iter_mut().take(anchors.count()).enumerate() {
+            let anchor_slice = anchors.slice(anchor_index);
             *slot = if !needle.starts_with(anchor_slice) {
                 Verdict::Reject
             } else if anchor_slice.len() == needle_len {
@@ -203,16 +249,13 @@ impl FrseBlock {
                 }
                 scan_symbol_verdicts(
                     SymbolStream::new(symbol_table, token_offsets, payload),
-                    &verdicts,
+                    TokenVerdicts::first(&verdicts),
                     active_rows,
-                    false,
                     output_bitmap,
                     |row_index| {
                         (row_len(row_out_offsets, row_index) != needle_len).then_some(false)
                     },
-                    |token_start, token_end| {
-                        symbol_early_exit_eq(symbol_table, payload, token_start, token_end, needle)
-                    },
+                    |tokens| symbol_early_exit_eq(symbol_table, payload, tokens, needle),
                 );
                 true
             }
@@ -308,7 +351,8 @@ impl FrseBlock {
         if needles.len() == 1 {
             return self.filter_eq(needles[0], selection_mask, output_bitmap);
         }
-        let lookup = NeedleLookup::new(needles);
+        let needle_set = NeedleSet::new(needles);
+        let lookup = &needle_set.lookup;
         let (prefix, row_out_offsets, residuals) = match &self.data {
             BlockData::WholeDictionary { anchors, ids, .. } => {
                 broadcast_whole_dictionary_hits(
@@ -327,16 +371,11 @@ impl FrseBlock {
             } => (prefix, row_out_offsets, residuals),
         };
 
-        let mut len_min = usize::MAX;
-        let mut len_max = 0usize;
-        let mut has_empty = false;
-        for &needle in needles {
-            if needle.is_empty() {
-                has_empty = true;
-            }
-            len_min = len_min.min(needle.len());
-            len_max = len_max.max(needle.len());
-        }
+        let NeedleLenBounds {
+            len_min,
+            len_max,
+            has_empty,
+        } = needle_set.len_bounds;
 
         if prefix.is_none()
             && let ResidualData::Symbol {
@@ -348,13 +387,7 @@ impl FrseBlock {
             Self::filter_in_direct_symbol(
                 SymbolStream::new(symbol_table, token_offsets, payload),
                 row_out_offsets,
-                needles,
-                &lookup,
-                NeedleLenBounds {
-                    len_min,
-                    len_max,
-                    has_empty,
-                },
+                &needle_set,
                 active_rows,
                 output_bitmap,
             );
@@ -402,9 +435,7 @@ impl FrseBlock {
     fn filter_in_direct_symbol(
         stream: SymbolStream<'_>,
         row_out_offsets: &[u32],
-        needles: &[&[u8]],
-        lookup: &NeedleLookup<'_>,
-        bounds: NeedleLenBounds,
+        needle_set: &NeedleSet<'_>,
         active_rows: ActiveRows<'_>,
         output_bitmap: &mut [u64],
     ) {
@@ -417,15 +448,15 @@ impl FrseBlock {
             len_min,
             len_max,
             has_empty,
-        } = bounds;
-        let verdicts = symbol_table.build_in_verdicts(needles);
+        } = needle_set.len_bounds;
+        let lookup = &needle_set.lookup;
+        let verdicts = symbol_table.build_in_verdicts(needle_set.needles);
         let current_row_len = Cell::new(0usize);
         let mut heap_buffer = Vec::new();
         scan_symbol_verdicts(
             stream,
-            &verdicts,
+            TokenVerdicts::first(&verdicts),
             active_rows,
-            false,
             output_bitmap,
             |row_index| {
                 let row_byte_len = row_len(row_out_offsets, row_index);
@@ -438,14 +469,13 @@ impl FrseBlock {
                     None
                 }
             },
-            |token_start, token_end| {
+            |tokens| {
                 let row_byte_len = current_row_len.get();
                 if row_byte_len <= STACK_ROW_LEN_MAX {
                     let mut stack_buffer = [0u8; STACK_ROW_CAPACITY];
                     let decoded_len = symbol_table.decode_random_access_tokens(
                         payload,
-                        token_start,
-                        token_end,
+                        tokens,
                         &mut stack_buffer,
                     );
                     lookup.contains(&stack_buffer[..decoded_len])
@@ -455,12 +485,8 @@ impl FrseBlock {
                     if heap_buffer.len() < needed_capacity {
                         heap_buffer.resize(needed_capacity, 0);
                     }
-                    let decoded_len = symbol_table.decode_random_access_tokens(
-                        payload,
-                        token_start,
-                        token_end,
-                        &mut heap_buffer,
-                    );
+                    let decoded_len =
+                        symbol_table.decode_random_access_tokens(payload, tokens, &mut heap_buffer);
                     lookup.contains(&heap_buffer[..decoded_len])
                 }
             },

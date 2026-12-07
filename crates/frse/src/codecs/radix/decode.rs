@@ -1,8 +1,10 @@
 //! Preloaded-register `fearless_simd` decoders for `Nibble16`, `SkeletonNibble16`, and `Radix64`.
 
+use std::ops::Range;
+
 use fearless_simd::{Simd, prelude::*, u8x16, u8x32, u32x4};
 
-use super::{Alphabet16, Alphabet64, SkeletonTemplate};
+use super::{Alphabet16, Alphabet64, PackedAlphabet, SkeletonTemplate};
 use crate::config::RESIDUAL_PADDING_BYTES;
 
 /// Packed bytes the 32-digit `Radix64` SIMD step reads from `input_offset`: two 16-byte loads at
@@ -26,6 +28,14 @@ impl<S: Simd> NibbleSimdRegisters<S> {
             lut: u8x16::from_slice(simd, &alphabet.digit_bytes),
             low_nibble_mask: u8x16::splat(simd, 0x0F),
         }
+    }
+
+    /// The alphabet's 16 digit bytes (`lut` is loaded from them), for scalar tails.
+    #[inline(always)]
+    fn digit_bytes(self) -> [u8; 16] {
+        let mut digit_bytes = [0u8; 16];
+        self.lut.store_slice(&mut digit_bytes);
+        digit_bytes
     }
 }
 
@@ -108,7 +118,6 @@ impl SkeletonTemplate {
         compressed_padded: &[u8],
         nibble_registers: NibbleSimdRegisters<S>,
         skeleton_registers: SkeletonSimdRegisters<S>,
-        alphabet: &Alphabet16,
         target: &mut [u8],
     ) {
         if skeleton_registers.use_fast_path && compressed_padded.len() >= 16 {
@@ -120,7 +129,7 @@ impl SkeletonTemplate {
                 target,
             );
         } else {
-            self.decode_simd(simd, compressed_padded, nibble_registers, alphabet, target);
+            self.decode_simd(simd, compressed_padded, nibble_registers, target);
         }
     }
 
@@ -165,7 +174,6 @@ impl SkeletonTemplate {
         simd: S,
         compressed_padded: &[u8],
         nibble_registers: NibbleSimdRegisters<S>,
-        alphabet: &Alphabet16,
         target: &mut [u8],
     ) {
         let variable_len = usize::from(self.variable_len);
@@ -179,7 +187,6 @@ impl SkeletonTemplate {
             compressed_padded,
             variable_len,
             nibble_registers,
-            alphabet,
             &mut variable_buffer,
         );
         let variable_low = u8x32::from_slice(simd, &variable_buffer[0..32]);
@@ -244,7 +251,6 @@ pub(crate) fn decode_nibble16_simd<S: Simd>(
     compressed: &[u8],
     decoded_len: usize,
     registers: NibbleSimdRegisters<S>,
-    alphabet: &Alphabet16,
     target: &mut [u8],
 ) {
     assert!(
@@ -333,14 +339,17 @@ pub(crate) fn decode_nibble16_simd<S: Simd>(
             .store_slice(&mut target[out_offset + 16..out_offset + 32]);
         return;
     }
-    while out_offset < decoded_len {
-        let byte = compressed[input_offset];
-        input_offset += 1;
-        target[out_offset] = alphabet.digit_bytes[usize::from(byte & 0x0F)];
-        out_offset += 1;
-        if out_offset < decoded_len {
-            target[out_offset] = alphabet.digit_bytes[usize::from(byte >> 4)];
+    if out_offset < decoded_len {
+        let digit_bytes = registers.digit_bytes();
+        while out_offset < decoded_len {
+            let byte = compressed[input_offset];
+            input_offset += 1;
+            target[out_offset] = digit_bytes[usize::from(byte & 0x0F)];
             out_offset += 1;
+            if out_offset < decoded_len {
+                target[out_offset] = digit_bytes[usize::from(byte >> 4)];
+                out_offset += 1;
+            }
         }
     }
 }
@@ -348,24 +357,27 @@ pub(crate) fn decode_nibble16_simd<S: Simd>(
 /// Pure `fearless_simd` `Radix64` row decode (`u32x4` bit-scatter + `concat_swizzle_dyn`).
 #[inline(always)]
 pub(crate) fn decode_radix64_simd<S: Simd>(
-    simd: S,
-    compressed_padded: &[u8],
-    compressed_len: usize,
+    payload: &[u8],
+    packed: Range<usize>,
     decoded_len: usize,
     registers: Radix64SimdRegisters<S>,
     alphabet: &Alphabet64,
     target: &mut [u8],
 ) {
+    let simd = registers.low_half.simd;
+    let compressed_len = packed.len();
+    let compressed_padded = &payload[packed.start..];
     assert!(
         compressed_len <= compressed_padded.len(),
         "the packed row lies inside the padded payload"
     );
-    // Debug-only: this runs once per row on the bulk decode path, and always-on it cost ~7%
+    // Debug-only: this runs once per row on the bulk decode path; always-on, the check (or
+    // deriving the packed length from `decoded_len` instead of taking `packed`) cost 3-7%
     // decode throughput on `6_UuidsHashes`. `from_bytes` derives every row's packed offsets
     // from its residual length, so the property holds by construction.
     debug_assert_eq!(
         compressed_len,
-        (decoded_len * 6).div_ceil(8),
+        Alphabet64::packed_len(decoded_len),
         "a clean Radix64 row packs six bits per decoded byte"
     );
     assert!(

@@ -42,6 +42,10 @@ pub(super) enum AnchorChoice<'a> {
 /// anchor-frame MDL selection and `Direct` radix discovery in a single pass.
 pub(super) struct AnchorSample<'a> {
     pub(super) radix: RadixSample<'a>,
+    /// Rows in the sampled block, including NULL rows.
+    block_row_count: u32,
+    /// Valid (non-null) rows in the sampled block.
+    block_valid_count: u32,
     /// Number of sampled rows (including NULL slots) so chunk scaling matches `row_count`.
     sampled_slots: u32,
     /// Number of valid (non-null) rows inside `sample_slots` (before any `radix` backfill); the
@@ -66,6 +70,22 @@ pub(super) struct AnchorSample<'a> {
     stride8_groups: u32,
     stride8_non_anchor_lcp: u32,
     stride8_prefix_len_max: u16,
+}
+
+impl AnchorSample<'_> {
+    /// Rows in the sampled block, including NULL rows.
+    fn row_count(&self) -> usize {
+        self.block_row_count as usize
+    }
+
+    /// Valid (non-null) rows in the sampled block.
+    fn valid_count(&self) -> usize {
+        self.block_valid_count as usize
+    }
+
+    fn has_nulls(&self) -> bool {
+        self.block_valid_count < self.block_row_count
+    }
 }
 
 /// Rows sampled by [`collect_aligned_chunks`].
@@ -292,6 +312,8 @@ pub(super) fn collect_anchor_sample<'a, R: RowSource<'a>>(rows: &R) -> AnchorSam
 
     AnchorSample {
         radix,
+        block_row_count: narrow(rows.len()),
+        block_valid_count: narrow(valid_count),
         sampled_slots: narrow(sample_slots.len()),
         sampled_valid_count: narrow(sampled_valid_count),
         slot_lens,
@@ -318,11 +340,9 @@ pub(super) fn collect_anchor_sample<'a, R: RowSource<'a>>(rows: &R) -> AnchorSam
 /// (`sampled_slots == row_count`), immune to local sorted-run clustering (tracks cross-chunk
 /// incidence rather than raw row multiplicity), and naturally scales linearly when zero
 /// cross-chunk repeats exist (`doubleton_count == 0`).
-fn extrapolate_whole_dictionary_cardinality(
-    sample: &AnchorSample<'_>,
-    row_count: usize,
-    valid_count: usize,
-) -> (usize, usize) {
+fn extrapolate_whole_dictionary_cardinality(sample: &AnchorSample<'_>) -> (usize, usize) {
+    let row_count = sample.row_count();
+    let valid_count = sample.valid_count();
     let sampled_slots = sample.sampled_slots as usize;
     let observed_unique = sample.unique_rows.len();
     if sampled_slots >= row_count || sample.singleton_count == 0 {
@@ -375,16 +395,16 @@ struct ResidualEstimate<'s> {
 
 /// Estimate full-block residual wire bytes from a sample (`<= 512` rows) across `Radix4`,
 /// `Radix64`, `Symbol`, and `Raw`, matching [`FrseBlock::to_bytes`](crate::FrseBlock::to_bytes)
-/// byte-for-byte.
+/// byte-for-byte. Scales by `context.eval_scale` to `context.row_count` rows.
 fn estimate_framed_residuals_wire<'s>(
     residual_rows: &[&[u8]],
     extra_anchors: &[&[u8]],
     precomputed_sample: Option<&RadixSample<'_>>,
-    row_count: usize,
-    scale: f64,
-    settings: EncodeSettings<'s>,
+    context: &MdlProbeContext<'s>,
     mut scratch: Option<&mut SymbolScratchSlot>,
 ) -> ResidualEstimate<'s> {
+    let row_count = context.row_count as usize;
+    let scale = context.eval_scale;
     let total_sample_bytes: usize = residual_rows.iter().map(|row| row.len()).sum();
     if total_sample_bytes == 0 {
         return ResidualEstimate {
@@ -481,7 +501,7 @@ fn estimate_framed_residuals_wire<'s>(
         &residual_rows,
         extra_anchors,
         target_residual_bytes,
-        settings,
+        context.settings,
         scratch.as_deref_mut(),
     );
     if !choice.encoder().is_empty() {
@@ -593,11 +613,15 @@ fn split_holdout_chunks<'a>(rows: &[&'a [u8]]) -> (Vec<&'a [u8]>, Vec<&'a [u8]>)
 
 fn estimate_whole_dictionary_wire(
     context: &MdlProbeContext<'_>,
-    distinct_estimate: usize,
-    unique_bytes_estimate: usize,
-    mini_ids_wire: usize,
+    prefilter: &WholeDictionaryPrefilter,
     scratch: Option<&mut SymbolScratchSlot>,
 ) -> usize {
+    let WholeDictionaryPrefilter {
+        distinct_estimate,
+        unique_bytes_estimate,
+        mini_ids_wire,
+        ..
+    } = *prefilter;
     let empty_residual = ResidualEstimate {
         wire_len: 0,
         pays_symbol_table: false,
@@ -737,15 +761,8 @@ fn estimate_stride8_wire(
         }
     }
 
-    let residual_estimate = estimate_framed_residuals_wire(
-        &residuals,
-        &anchors,
-        None,
-        context.row_count as usize,
-        context.eval_scale,
-        context.settings,
-        scratch.as_deref_mut(),
-    );
+    let residual_estimate =
+        estimate_framed_residuals_wire(&residuals, &anchors, None, context, scratch.as_deref_mut());
     let anchor_payload_wire = estimate_anchor_payload_wire(
         &anchors,
         anchor_bytes,
@@ -795,15 +812,8 @@ fn estimate_prefix_dictionary_wire(
         .max()
         .unwrap_or(0);
 
-    let residual_estimate = estimate_framed_residuals_wire(
-        &residuals,
-        prefixes,
-        None,
-        context.row_count as usize,
-        context.eval_scale,
-        context.settings,
-        scratch.as_deref_mut(),
-    );
+    let residual_estimate =
+        estimate_framed_residuals_wire(&residuals, prefixes, None, context, scratch.as_deref_mut());
     let anchor_payload_wire = estimate_anchor_payload_wire(
         prefixes,
         prefix_dictionary_raw_bytes,
@@ -813,7 +823,7 @@ fn estimate_prefix_dictionary_wire(
         scratch,
     );
     let anchor_table_wire = 8
-        + estimate_packed_u32_range(prefixes.len() + 1, 0, narrow(anchor_len_max))
+        + estimate_packed_u32_range(prefixes.len() + 1, 0..=narrow(anchor_len_max))
         + anchor_payload_wire;
     let wire = u64_to_usize(context.row_lens_wire)
         + context.row_count as usize
@@ -830,6 +840,7 @@ fn estimate_prefix_dictionary_wire(
 }
 
 /// Extrapolated `WholeDictionary` size estimates for the encode-time pre-filters.
+#[derive(Clone, Copy)]
 struct WholeDictionaryPrefilter {
     /// Distinct values, counting the empty anchor NULL rows map to.
     distinct_estimate: usize,
@@ -839,15 +850,11 @@ struct WholeDictionaryPrefilter {
     whole_dictionary_ram: usize,
 }
 
-fn estimate_whole_dictionary_prefilter(
-    sample: &AnchorSample<'_>,
-    row_count: usize,
-    valid_count: usize,
-    has_nulls: bool,
-) -> WholeDictionaryPrefilter {
+fn estimate_whole_dictionary_prefilter(sample: &AnchorSample<'_>) -> WholeDictionaryPrefilter {
+    let row_count = sample.row_count();
     let (distinct_raw_estimate, unique_bytes_estimate) =
-        extrapolate_whole_dictionary_cardinality(sample, row_count, valid_count);
-    let distinct_estimate = distinct_raw_estimate + usize::from(has_nulls);
+        extrapolate_whole_dictionary_cardinality(sample);
+    let distinct_estimate = distinct_raw_estimate + usize::from(sample.has_nulls());
     let group_count = row_count.div_ceil(MINI_BLOCK_ROWS);
     let constant_fraction = (sample.constant_chunks as f64) / (sample.chunk_count as f64);
     let bit_width = if distinct_estimate <= 1 {
@@ -888,15 +895,24 @@ fn estimate_whole_dictionary_prefilter(
     }
 }
 
+/// Whether [`select_anchor_mode`] may pick `WholeDictionary`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum WholeDictionaryCandidate {
+    Included,
+    /// `WholeDictionary` already aborted mid-encode (cardinality or byte budget exceeded).
+    Excluded,
+}
+
 pub(super) fn select_anchor_mode<'a>(
     sample: &AnchorSample<'a>,
-    row_count: usize,
-    valid_count: usize,
-    has_nulls: bool,
     settings: EncodeSettings<'_>,
     mut scratch: Option<&mut SymbolScratchSlot>,
-    allow_whole_dictionary: bool,
+    whole_dictionary: WholeDictionaryCandidate,
 ) -> AnchorChoice<'a> {
+    let row_count = sample.row_count();
+    let valid_count = sample.valid_count();
+    let has_nulls = sample.has_nulls();
+    let allow_whole_dictionary = whole_dictionary == WholeDictionaryCandidate::Included;
     // The rows the MDL estimators mine and evaluate: the chunk sample's valid rows, or the
     // whole-block backfill on >90%-NULL blocks. `sample.sampled_valid_count` instead counts the
     // chunk rows that `unique_rows` is drawn from, and only pairs with it. The two differ after the
@@ -914,7 +930,7 @@ pub(super) fn select_anchor_mode<'a>(
     }
 
     // --- Exact zero-false-negative pre-filters ---
-    let prefilter = estimate_whole_dictionary_prefilter(sample, row_count, valid_count, has_nulls);
+    let prefilter = estimate_whole_dictionary_prefilter(sample);
 
     // Fast-path WholeDictionary only when non-null values genuinely repeat
     // (`< sampled_valid_count`).
@@ -934,7 +950,7 @@ pub(super) fn select_anchor_mode<'a>(
             || prefilter.distinct_estimate * 2 <= row_count);
     let stride8_prefix_len_max = u32::from(sample.stride8_prefix_len_max);
     let stride8_sample_meta =
-        estimate_packed_u32_range(sample.sampled_slots as usize, 0, stride8_prefix_len_max)
+        estimate_packed_u32_range(sample.sampled_slots as usize, 0..=stride8_prefix_len_max)
             + sample.stride8_groups as usize * 4;
     let stride8_viable = sample.stride8_non_anchor_lcp as usize > stride8_sample_meta;
 
@@ -990,9 +1006,7 @@ pub(super) fn select_anchor_mode<'a>(
         eval_slice,
         &[],
         (!use_holdout).then_some(&sample.radix),
-        row_count,
-        eval_scale,
-        probe_settings,
+        &context,
         scratch.as_deref_mut(),
     );
     let direct_wire = row_lens_wire + u64_to_usize(direct_estimate.wire_len);
@@ -1008,13 +1022,8 @@ pub(super) fn select_anchor_mode<'a>(
 
     // --- Candidate 1: WholeDictionary ---
     if whole_dictionary_viable {
-        let whole_dictionary_wire = estimate_whole_dictionary_wire(
-            &context,
-            prefilter.distinct_estimate,
-            prefilter.unique_bytes_estimate,
-            prefilter.mini_ids_wire,
-            scratch.as_deref_mut(),
-        );
+        let whole_dictionary_wire =
+            estimate_whole_dictionary_wire(&context, &prefilter, scratch.as_deref_mut());
         if whole_dictionary_wire < best_wire {
             best_wire = whole_dictionary_wire;
             best_choice = AnchorChoice::WholeDictionary;

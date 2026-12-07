@@ -9,12 +9,12 @@ use std::sync::{Arc, OnceLock};
 
 use super::EncodeSettings;
 use super::OwnedRowSource;
-use super::assert_framed_totals;
 use super::residual::{
-    SymbolChoice, encode_symbol_or_radix64_or_raw, select_symbol_table, try_encode_radix4,
-    try_encode_radix64,
+    ResidualFraming, SymbolChoice, encode_symbol_or_radix64_or_raw, select_symbol_table,
+    try_encode_radix4, try_encode_radix64,
 };
 use super::select::TrainedSymbol;
+use super::{assert_framed_totals, collect_row_offsets};
 use crate::block::{
     AnchorTable, BlockData, FrseBlock, PREFIX_DICTIONARY_PREFIXES_MAX, PrefixFrame, PrefixIndex,
     ResidualData, STRIDE8_ROWS,
@@ -385,13 +385,12 @@ impl FrseBlock {
 
     pub(super) fn encode_stride8_prefix<'a, R: OwnedRowSource<'a>>(
         rows: R,
-        row_out_offsets: Vec<u32>,
-        total_raw_bytes: usize,
         settings: EncodeSettings<'_>,
         trained_symbol: Option<TrainedSymbol>,
         scratch: Option<&mut SymbolScratchSlot>,
     ) -> Self {
         let row_count = rows.len();
+        let (row_out_offsets, total_raw_bytes) = collect_row_offsets(&rows);
         let anchor_count = row_count.div_ceil(STRIDE8_ROWS);
         let mut anchor_data = Vec::new();
         let mut anchor_offsets = Vec::with_capacity(anchor_count + 1);
@@ -441,8 +440,10 @@ impl FrseBlock {
                     seed_fingerprint: final_seed_fingerprint,
                 },
         } = encode_prefix_frame_payload(
-            &anchor_data,
-            &anchor_offsets,
+            AnchorBytes {
+                data: &anchor_data,
+                offsets: &anchor_offsets,
+            },
             &residual_view,
             total_residual_bytes,
             settings,
@@ -495,13 +496,12 @@ impl FrseBlock {
     pub(super) fn encode_prefix_dictionary<'a, R: OwnedRowSource<'a>>(
         rows: R,
         sorted_prefixes: &[&[u8]],
-        row_out_offsets: Vec<u32>,
-        total_raw_bytes: usize,
         settings: EncodeSettings<'_>,
         trained_symbol: Option<TrainedSymbol>,
         scratch: Option<&mut SymbolScratchSlot>,
     ) -> Self {
         let row_count = rows.len();
+        let (row_out_offsets, total_raw_bytes) = collect_row_offsets(&rows);
         let buckets = prefix_first_byte_buckets(sorted_prefixes);
         let mut anchor_data = Vec::new();
         let mut anchor_offsets = Vec::with_capacity(sorted_prefixes.len() + 2);
@@ -566,8 +566,10 @@ impl FrseBlock {
                     seed_fingerprint: final_seed_fingerprint,
                 },
         } = encode_prefix_frame_payload(
-            &anchor_data,
-            &anchor_offsets,
+            AnchorBytes {
+                data: &anchor_data,
+                offsets: &anchor_offsets,
+            },
             &residual_view,
             total_residual_bytes,
             settings,
@@ -645,17 +647,28 @@ fn prefix_first_byte_buckets(sorted_prefixes: &[&[u8]]) -> [(u8, u8); 256] {
     buckets
 }
 
+/// Concatenated anchor bytes and their prefix-sum offsets (`offsets[0] == 0`; anchor `i` is
+/// `data[offsets[i]..offsets[i + 1]]`).
+#[derive(Clone, Copy)]
+struct AnchorBytes<'a> {
+    data: &'a [u8],
+    offsets: &'a [u32],
+}
+
 /// Shared uniform residual coding + MDL-gated anchor-compression pipeline for both
 /// `Stride8Prefix` and `PrefixDictionary`.
 fn encode_prefix_frame_payload<'a, R: RowSource<'a>>(
-    anchor_data: &'a [u8],
-    anchor_offsets: &[u32],
+    anchors: AnchorBytes<'a>,
     residuals: &R,
     total_residual_bytes: usize,
     settings: EncodeSettings<'_>,
     trained_symbol: Option<TrainedSymbol>,
     mut scratch: Option<&mut SymbolScratchSlot>,
 ) -> PrefixFramePayload {
+    let AnchorBytes {
+        data: anchor_data,
+        offsets: anchor_offsets,
+    } = anchors;
     let anchor_count = anchor_offsets.len() - 1;
     let anchor_slices: Vec<&[u8]> = (0..anchor_count)
         .map(|anchor_id| {
@@ -704,10 +717,9 @@ fn encode_prefix_frame_payload<'a, R: RowSource<'a>>(
     let residual_data = encode_symbol_or_radix64_or_raw(
         residuals,
         total_residual_bytes,
-        Some(&choice),
+        &choice,
         deferred_radix64,
-        choice.wire_overhead(),
-        false,
+        ResidualFraming::Prefixed,
         scratch,
     );
 

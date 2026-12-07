@@ -20,8 +20,9 @@ use std::sync::{Arc, OnceLock};
 
 pub(crate) use encode::SymbolEncoder;
 pub(crate) use query::{
-    Verdict, filter_contains_direct_symbol, filter_contains_direct_symbol_ignore_ascii_case,
-    scan_symbol_verdicts, symbol_early_exit_compare, symbol_early_exit_ends_with,
+    TokenVerdicts, Verdict, filter_contains_direct_symbol,
+    filter_contains_direct_symbol_ignore_ascii_case, scan_symbol_verdicts,
+    symbol_early_exit_compare, symbol_early_exit_ends_with,
     symbol_early_exit_ends_with_ignore_ascii_case, symbol_early_exit_eq,
     symbol_early_exit_eq_ignore_ascii_case, symbol_early_exit_starts_with,
     symbol_early_exit_starts_with_ignore_ascii_case, symbol_streams_eq,

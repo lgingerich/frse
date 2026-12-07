@@ -152,92 +152,98 @@ fn filter_id_eq_whole_dictionary(
     }
 }
 
-/// Match every active `WholeDictionary` row whose dictionary ID falls in `[low, high)` without
-/// allocating a per-anchor hit table.
+/// Lanes of a sparse group that hold its base id, if `base_id` falls in `id_range` (every lane
+/// outside `exception_mask`).
 #[inline]
-fn match_sparse_id_range_u8(
-    ids: &MiniBlockIds,
-    group_index: usize,
-    base_id: u32,
-    exception_mask: u64,
-    low: u32,
-    high: u32,
-    active_bits: u64,
-) -> u64 {
-    let mut bits = if base_id >= low && base_id < high {
-        active_bits & !exception_mask
+fn sparse_base_lanes_in_range(base_id: u32, exception_mask: u64, id_range: &Range<u32>) -> u64 {
+    if id_range.contains(&base_id) {
+        !exception_mask
     } else {
-        0u64
-    };
-    if (active_bits & exception_mask) != 0 {
-        let low_u8 = u8::try_from(low)
-            .expect("bit_width() == 8 means at most 256 anchors, so every id fits in u8");
-        let high_inclusive_u8 = u8::try_from(high - 1)
-            .expect("bit_width() == 8 means at most 256 anchors, so every id fits in u8");
-        let exception_count = exception_mask.count_ones() as usize;
-        let exception_bytes = ids.packed_u8_group(group_index, exception_count);
-        let mut mask = exception_mask;
-        let mut exception_index = 0usize;
-        while mask != 0 {
-            let lane = mask.trailing_zeros() as usize;
-            let byte = exception_bytes[exception_index];
-            if byte >= low_u8 && byte <= high_inclusive_u8 {
-                bits |= 1u64 << lane;
-            }
-            exception_index += 1;
-            mask &= mask - 1;
-        }
+        0
     }
-    bits & active_bits
 }
 
+/// Lanes of sparse group `group_index` whose 8-bit exception id falls in `id_range` (read in
+/// place from the packed bytes, without allocating a per-anchor hit table); 0 without decoding
+/// when no exception lane is in `active_bits`.
 #[inline]
-fn match_sparse_id_range_general(
+fn sparse_exception_lanes_in_range_u8(
     ids: &MiniBlockIds,
     group_index: usize,
-    base_id: u32,
     exception_mask: u64,
-    id_range: Range<u32>,
     active_bits: u64,
+    id_range: &Range<u32>,
+) -> u64 {
+    if (active_bits & exception_mask) == 0 {
+        return 0;
+    }
+    let low_u8 = u8::try_from(id_range.start)
+        .expect("bit_width() == 8 means at most 256 anchors, so every id fits in u8");
+    let high_inclusive_u8 = u8::try_from(id_range.end - 1)
+        .expect("bit_width() == 8 means at most 256 anchors, so every id fits in u8");
+    let exception_count = exception_mask.count_ones() as usize;
+    let exception_bytes = ids.packed_u8_group(group_index, exception_count);
+    let mut lanes = 0u64;
+    let mut mask = exception_mask;
+    let mut exception_index = 0usize;
+    while mask != 0 {
+        let lane = mask.trailing_zeros() as usize;
+        let byte = exception_bytes[exception_index];
+        if byte >= low_u8 && byte <= high_inclusive_u8 {
+            lanes |= 1u64 << lane;
+        }
+        exception_index += 1;
+        mask &= mask - 1;
+    }
+    lanes
+}
+
+/// Lanes of sparse group `group_index` whose exception id falls in `id_range`, unpacking the
+/// exceptions into `group_ids`; 0 without decoding when no exception lane is in `active_bits`.
+#[inline]
+fn sparse_exception_lanes_in_range(
+    ids: &MiniBlockIds,
+    group_index: usize,
+    exception_mask: u64,
+    active_bits: u64,
+    id_range: &Range<u32>,
     group_ids: &mut [u32; MINI_BLOCK_ROWS],
 ) -> u64 {
-    let mut bits = if id_range.contains(&base_id) {
-        active_bits & !exception_mask
-    } else {
-        0u64
-    };
-    if (active_bits & exception_mask) != 0 {
-        let exception_count = exception_mask.count_ones() as usize;
-        ids.unpack_sparse_exceptions(group_index, exception_count, group_ids);
-        let mut mask = exception_mask;
-        let mut exception_index = 0usize;
-        while mask != 0 {
-            let lane = mask.trailing_zeros() as usize;
-            let anchor_id = group_ids[exception_index];
-            if id_range.contains(&anchor_id) {
-                bits |= 1u64 << lane;
-            }
-            exception_index += 1;
-            mask &= mask - 1;
-        }
+    if (active_bits & exception_mask) == 0 {
+        return 0;
     }
-    bits & active_bits
+    let exception_count = exception_mask.count_ones() as usize;
+    ids.unpack_sparse_exceptions(group_index, exception_count, group_ids);
+    let mut lanes = 0u64;
+    let mut mask = exception_mask;
+    let mut exception_index = 0usize;
+    while mask != 0 {
+        let lane = mask.trailing_zeros() as usize;
+        let anchor_id = group_ids[exception_index];
+        if id_range.contains(&anchor_id) {
+            lanes |= 1u64 << lane;
+        }
+        exception_index += 1;
+        mask &= mask - 1;
+    }
+    lanes
 }
 
+/// Match every active `WholeDictionary` row whose dictionary ID falls in `anchor_ids`.
 pub(super) fn filter_id_range_whole_dictionary(
     ids: &MiniBlockIds,
     anchor_count: usize,
-    low: usize,
-    high: usize,
+    anchor_ids: Range<usize>,
     active_rows: ActiveRows<'_>,
     output_bitmap: &mut [u64],
 ) {
-    // Anchor-table partition points: both are at most `anchor_count`, a `u32` id count.
-    let (low, high): (u32, u32) = (narrow(low), narrow(high));
-    let row_count = active_rows.row_count();
-    if low >= high {
+    if anchor_ids.is_empty() {
         return;
     }
+    // Anchor-table partition points: both are at most `anchor_count`, a `u32` id count.
+    let (low, high): (u32, u32) = (narrow(anchor_ids.start), narrow(anchor_ids.end));
+    let id_range = low..high;
+    let row_count = active_rows.row_count();
     if low == 0 && (high as usize) == anchor_count {
         active_rows.fill(output_bitmap);
         return;
@@ -273,15 +279,16 @@ pub(super) fn filter_id_range_whole_dictionary(
                     base_id,
                     exception_mask,
                 } => {
-                    *out_word = match_sparse_id_range_u8(
+                    let exception_lanes = sparse_exception_lanes_in_range_u8(
                         ids,
                         group_index,
-                        base_id,
                         exception_mask,
-                        low,
-                        high,
                         active_bits,
+                        &id_range,
                     );
+                    *out_word = (sparse_base_lanes_in_range(base_id, exception_mask, &id_range)
+                        | exception_lanes)
+                        & active_bits;
                 }
                 GroupKind::Packed => {
                     let mut bits = 0u64;
@@ -318,15 +325,17 @@ pub(super) fn filter_id_range_whole_dictionary(
                 base_id,
                 exception_mask,
             } => {
-                *out_word = match_sparse_id_range_general(
+                let exception_lanes = sparse_exception_lanes_in_range(
                     ids,
                     group_index,
-                    base_id,
                     exception_mask,
-                    low..high,
                     active_bits,
+                    &id_range,
                     &mut group_ids,
                 );
+                *out_word = (sparse_base_lanes_in_range(base_id, exception_mask, &id_range)
+                    | exception_lanes)
+                    & active_bits;
             }
             GroupKind::Packed => {
                 ids.unpack_group(group_index, count, &mut group_ids);

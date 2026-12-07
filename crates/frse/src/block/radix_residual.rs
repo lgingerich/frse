@@ -60,6 +60,15 @@ struct PackedRowPair<'a> {
     has_exceptions: bool,
 }
 
+/// Who restores PFOR exception rows (`packed_start == packed_end`) during a radix row decode.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ExceptionRows {
+    /// The row decode copies each exception's raw bytes inline.
+    CopyInline,
+    /// The caller patches exception rows in a batch pass after the scan loop.
+    CallerPatches,
+}
+
 impl RadixResidual {
     /// Wire-format residual mode tag for this radix variant.
     #[inline(always)]
@@ -214,19 +223,19 @@ impl RadixResidual {
     /// `registers`. `target` must hold at least `residual_len` bytes; `residual_len + 32` keeps the
     /// row on the SIMD store path.
     ///
-    /// When `copy_exception` is `true`, PFOR exception rows (`packed_start == packed_end`) are
-    /// copied inline from `exceptions`; when `false`, the caller patches exceptions in a batch
-    /// pass after the scan loop.
+    /// `exception_rows` says whether PFOR exception rows are copied inline from `exceptions` or
+    /// patched by the caller. The SIMD token is the one `registers` were loaded with (every
+    /// `fearless_simd` vector carries its token).
     #[inline(always)]
     pub(super) fn decode_row_simd<S: Simd>(
         &self,
-        simd: S,
         registers: RadixSimdRegisters<S>,
         row_id: usize,
         residual_len: usize,
         target: &mut [u8],
-        copy_exception: bool,
+        exception_rows: ExceptionRows,
     ) {
+        let copy_exception = exception_rows == ExceptionRows::CopyInline;
         assert!(
             target.len() >= residual_len,
             "the caller sized target for this row's residual"
@@ -234,10 +243,10 @@ impl RadixResidual {
         match (self, registers) {
             (
                 Self::Nibble16(PackedResidual {
-                    alphabet,
                     offsets,
                     payload,
                     exceptions,
+                    ..
                 }),
                 RadixSimdRegisters::Nibble16(nibble_registers),
             ) => {
@@ -245,11 +254,10 @@ impl RadixResidual {
                     (offsets[row_id] as usize, offsets[row_id + 1] as usize);
                 if packed_start < packed_end {
                     decode_nibble16_simd(
-                        simd,
+                        nibble_registers.lut.simd,
                         &payload[packed_start..],
                         residual_len,
                         nibble_registers,
-                        alphabet,
                         target,
                     );
                 } else if copy_exception
@@ -278,9 +286,8 @@ impl RadixResidual {
                     (offsets[row_id] as usize, offsets[row_id + 1] as usize);
                 if packed_start < packed_end {
                     decode_radix64_simd(
-                        simd,
-                        &payload[packed_start..],
-                        packed_end - packed_start,
+                        payload,
+                        packed_start..packed_end,
                         residual_len,
                         radix_registers,
                         alphabet,
@@ -301,11 +308,11 @@ impl RadixResidual {
             }
             (
                 Self::SkeletonNibble16(SkeletonResidual {
-                    alphabet,
                     skeleton,
                     offsets,
                     payload,
                     exceptions,
+                    ..
                 }),
                 RadixSimdRegisters::Skeleton {
                     nibble: nibble_registers,
@@ -320,11 +327,10 @@ impl RadixResidual {
                     skeleton_row_span(offsets.as_deref(), packed_len, row_id);
                 if packed_start < packed_end {
                     skeleton.decode_row_simd(
-                        simd,
+                        nibble_registers.lut.simd,
                         &payload[packed_start..],
                         nibble_registers,
                         skeleton_registers,
-                        alphabet,
                         target,
                     );
                 } else if copy_exception
@@ -371,7 +377,13 @@ impl RadixResidual {
         }
         dispatch!(Level::new(), simd => {
             let registers = self.load_simd_registers(simd);
-            self.decode_row_simd(simd, registers, row_id, residual_len, target, false);
+            self.decode_row_simd(
+                registers,
+                row_id,
+                residual_len,
+                target,
+                ExceptionRows::CallerPatches,
+            );
         });
     }
 

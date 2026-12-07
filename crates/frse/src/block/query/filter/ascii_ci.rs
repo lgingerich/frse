@@ -3,9 +3,9 @@
 use super::whole_dictionary::broadcast_whole_dictionary_hits;
 use crate::block::{BlockData, FrseBlock, ResidualData, raw_row_span, row_len};
 use crate::codecs::symbol::{
-    SymbolStream, filter_contains_direct_symbol_ignore_ascii_case, scan_symbol_verdicts,
-    symbol_early_exit_ends_with_ignore_ascii_case, symbol_early_exit_eq_ignore_ascii_case,
-    symbol_early_exit_starts_with_ignore_ascii_case,
+    SymbolStream, TokenVerdicts, filter_contains_direct_symbol_ignore_ascii_case,
+    scan_symbol_verdicts, symbol_early_exit_ends_with_ignore_ascii_case,
+    symbol_early_exit_eq_ignore_ascii_case, symbol_early_exit_starts_with_ignore_ascii_case,
 };
 use crate::errors::RowError;
 use crate::util::bitmap::{init_bitmap, set_bit};
@@ -69,19 +69,12 @@ impl FrseBlock {
             let verdicts = symbol_table.build_eq_ignore_ascii_case_verdicts(needle);
             scan_symbol_verdicts(
                 SymbolStream::new(symbol_table, token_offsets, payload),
-                &verdicts,
+                TokenVerdicts::first(&verdicts),
                 active_rows,
-                false,
                 output_bitmap,
                 |row_index| (row_len(row_out_offsets, row_index) != needle_len).then_some(false),
-                |token_start, token_end| {
-                    symbol_early_exit_eq_ignore_ascii_case(
-                        symbol_table,
-                        payload,
-                        token_start,
-                        token_end,
-                        needle,
-                    )
+                |tokens| {
+                    symbol_early_exit_eq_ignore_ascii_case(symbol_table, payload, tokens, needle)
                 },
             );
             return Ok(());
@@ -168,28 +161,24 @@ impl FrseBlock {
             let verdicts = symbol_table.build_prefix_ignore_ascii_case_verdicts(prefix_needle);
             scan_symbol_verdicts(
                 SymbolStream::new(symbol_table, token_offsets, payload),
-                &verdicts,
+                TokenVerdicts::first(&verdicts),
                 active_rows,
-                false,
                 output_bitmap,
                 |row_index| (row_len(row_out_offsets, row_index) < prefix_len).then_some(false),
-                |token_start, token_end| {
+                |tokens| {
                     symbol_early_exit_starts_with_ignore_ascii_case(
                         symbol_table,
                         payload,
-                        token_start,
-                        token_end,
+                        tokens,
                         prefix_needle,
                     )
                 },
             );
             return Ok(());
         }
-        self.filter_predicate(
-            |row| ascii_starts_with_ignore_case(row, prefix_needle),
-            selection_mask,
-            output_bitmap,
-        )
+        self.filter_predicate(selection_mask, output_bitmap, |row| {
+            ascii_starts_with_ignore_case(row, prefix_needle)
+        })
     }
 
     /// Vectorized ASCII case-insensitive suffix filter (`ILIKE '%suffix'`) with compressed
@@ -241,28 +230,24 @@ impl FrseBlock {
             let verdicts = symbol_table.build_suffix_ignore_ascii_case_verdicts(suffix_needle);
             scan_symbol_verdicts(
                 SymbolStream::new(symbol_table, token_offsets, payload),
-                &verdicts,
+                TokenVerdicts::last(&verdicts),
                 active_rows,
-                true,
                 output_bitmap,
                 |row_index| (row_len(row_out_offsets, row_index) < suffix_len).then_some(false),
-                |token_start, token_end| {
+                |tokens| {
                     symbol_early_exit_ends_with_ignore_ascii_case(
                         symbol_table,
                         payload,
-                        token_start,
-                        token_end,
+                        tokens,
                         suffix_needle,
                     )
                 },
             );
             return Ok(());
         }
-        self.filter_predicate(
-            |row| ascii_ends_with_ignore_case(row, suffix_needle),
-            selection_mask,
-            output_bitmap,
-        )
+        self.filter_predicate(selection_mask, output_bitmap, |row| {
+            ascii_ends_with_ignore_case(row, suffix_needle)
+        })
     }
 
     /// Vectorized ASCII case-insensitive substring filter (`ILIKE '%needle%'`) with compressed
@@ -318,10 +303,8 @@ impl FrseBlock {
             );
             return Ok(());
         }
-        self.filter_predicate(
-            |row| ascii_contains_ignore_case(row, needle),
-            selection_mask,
-            output_bitmap,
-        )
+        self.filter_predicate(selection_mask, output_bitmap, |row| {
+            ascii_contains_ignore_case(row, needle)
+        })
     }
 }

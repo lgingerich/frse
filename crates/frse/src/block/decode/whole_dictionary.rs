@@ -5,8 +5,8 @@ use std::ops::Range;
 use fearless_simd::{Simd, prelude::*, u8x16, u8x32};
 
 use super::super::AnchorTable;
-use super::split_quarters;
-use crate::codecs::mini_block::{GroupKind, MINI_BLOCK_ROWS, MiniBlockIds};
+use super::{WholeDictionaryRows, split_quarters};
+use crate::codecs::mini_block::{GroupKind, MINI_BLOCK_ROWS};
 use crate::config::DECODE_BUFFER_PADDING;
 use crate::util::narrow;
 
@@ -109,13 +109,17 @@ fn copy_anchor_exact(
 #[inline(always)]
 pub(super) fn decode_whole_dictionary_simd<S: Simd>(
     simd: S,
-    anchors: &AnchorTable,
-    ids: &MiniBlockIds,
-    group_out_offsets: &[u32],
-    row_count: usize,
+    rows: WholeDictionaryRows<'_>,
     out: &mut [u8],
     row_offsets: &mut [u32],
 ) -> usize {
+    let WholeDictionaryRows {
+        anchors,
+        ids,
+        group_out_offsets,
+        ..
+    } = rows;
+    let row_count = rows.row_count as usize;
     let group_count = ids.group_count();
     let mut group_id_buffers = [[0u32; MINI_BLOCK_ROWS]; 4];
 
@@ -128,15 +132,19 @@ pub(super) fn decode_whole_dictionary_simd<S: Simd>(
         );
         let (buffer0, buffer1, buffer2, buffer3) = split_quarters(
             out,
-            out_split1 as usize,
-            out_split2 as usize,
-            out_split3 as usize,
+            [
+                out_split1 as usize,
+                out_split2 as usize,
+                out_split3 as usize,
+            ],
         );
         let (rows0, rows1, rows2, rows3) = split_quarters(
             row_offsets,
-            group1 * MINI_BLOCK_ROWS,
-            group2 * MINI_BLOCK_ROWS,
-            group3 * MINI_BLOCK_ROWS,
+            [
+                group1 * MINI_BLOCK_ROWS,
+                group2 * MINI_BLOCK_ROWS,
+                group3 * MINI_BLOCK_ROWS,
+            ],
         );
         // Group indices index `group_out_offsets` (one entry per group plus one), so they fit
         // a `u32`.
@@ -389,42 +397,10 @@ pub(super) fn decode_whole_dictionary_simd<S: Simd>(
                 quarter2.row_index += GROUP_ROWS;
                 quarter3.row_index += GROUP_ROWS;
             } else {
-                decode_whole_group(
-                    simd,
-                    anchors,
-                    ids,
-                    quarter0,
-                    current_group0,
-                    MINI_BLOCK_ROWS,
-                    ids0,
-                );
-                decode_whole_group(
-                    simd,
-                    anchors,
-                    ids,
-                    quarter1,
-                    current_group1,
-                    MINI_BLOCK_ROWS,
-                    ids1,
-                );
-                decode_whole_group(
-                    simd,
-                    anchors,
-                    ids,
-                    quarter2,
-                    current_group2,
-                    MINI_BLOCK_ROWS,
-                    ids2,
-                );
-                decode_whole_group(
-                    simd,
-                    anchors,
-                    ids,
-                    quarter3,
-                    current_group3,
-                    MINI_BLOCK_ROWS,
-                    ids3,
-                );
+                decode_whole_group(simd, rows, quarter0, current_group0, MINI_BLOCK_ROWS, ids0);
+                decode_whole_group(simd, rows, quarter1, current_group1, MINI_BLOCK_ROWS, ids1);
+                decode_whole_group(simd, rows, quarter2, current_group2, MINI_BLOCK_ROWS, ids2);
+                decode_whole_group(simd, rows, quarter3, current_group3, MINI_BLOCK_ROWS, ids3);
             }
             quarter0.groups.start += 1;
             quarter1.groups.start += 1;
@@ -434,7 +410,7 @@ pub(super) fn decode_whole_dictionary_simd<S: Simd>(
         for (quarter, id_buffer) in quarters.iter_mut().zip(&mut group_id_buffers) {
             for group_index in quarter.groups.start as usize..quarter.groups.end as usize {
                 let count = (row_count - group_index * MINI_BLOCK_ROWS).min(MINI_BLOCK_ROWS);
-                decode_whole_group(simd, anchors, ids, quarter, group_index, count, id_buffer);
+                decode_whole_group(simd, rows, quarter, group_index, count, id_buffer);
             }
         }
         // Each quarter must end exactly where the next one's split starts.
@@ -460,8 +436,7 @@ pub(super) fn decode_whole_dictionary_simd<S: Simd>(
         let count = (row_count - group_index * MINI_BLOCK_ROWS).min(MINI_BLOCK_ROWS);
         decode_whole_group(
             simd,
-            anchors,
-            ids,
+            rows,
             &mut quarter,
             group_index,
             count,
@@ -474,13 +449,13 @@ pub(super) fn decode_whole_dictionary_simd<S: Simd>(
 #[inline(always)]
 fn decode_whole_group<S: Simd>(
     simd: S,
-    anchors: &AnchorTable,
-    ids: &MiniBlockIds,
+    rows: WholeDictionaryRows<'_>,
     quarter: &mut WholeDictionaryQuarter<'_>,
     group_index: usize,
     count: usize,
     group_ids: &mut [u32; MINI_BLOCK_ROWS],
 ) {
+    let WholeDictionaryRows { anchors, ids, .. } = rows;
     let row_index = quarter.row_index as usize;
     let offsets_target = &mut quarter.row_offsets_output[row_index..row_index + count];
     match ids.group_kind(group_index) {

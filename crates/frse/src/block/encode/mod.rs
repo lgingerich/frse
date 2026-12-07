@@ -19,7 +19,7 @@ mod select;
 
 use std::sync::OnceLock;
 
-use select::{AnchorChoice, collect_anchor_sample, select_anchor_mode};
+use select::{AnchorChoice, WholeDictionaryCandidate, collect_anchor_sample, select_anchor_mode};
 
 use super::{BlockData, FrseBlock, ResidualData};
 use crate::codecs::symbol::{SeedDictionary, SymbolScratchSlot};
@@ -33,6 +33,16 @@ use crate::util::narrow;
 pub(super) struct EncodeSettings<'a> {
     pub(super) config: &'a CodecConfig,
     pub(super) seed: Option<&'a SeedDictionary>,
+}
+
+/// Inputs for one [`FrseBlock::encode_source`] call, built with named fields so every call site
+/// states which optional inputs it passes.
+pub(super) struct EncodeOptions<'a> {
+    pub(super) config: &'a CodecConfig,
+    /// Cross-page symbol dictionary, reused when it covers the rows.
+    pub(super) seed: Option<&'a SeedDictionary>,
+    /// Caller-owned symbol training scratch; `None` trains with the thread-local slot.
+    pub(super) scratch: Option<&'a mut SymbolScratchSlot>,
 }
 
 /// Ownership helper to extract canonical validity bytes out of a validated `RowSource`.
@@ -59,10 +69,13 @@ impl<'a, O: crate::util::input::ColumnOffset> OwnedRowSource<'a>
 impl FrseBlock {
     pub(super) fn encode_source<'a, R: OwnedRowSource<'a>>(
         rows: R,
-        config: &CodecConfig,
-        seed: Option<&SeedDictionary>,
-        mut scratch: Option<&mut SymbolScratchSlot>,
+        options: EncodeOptions<'_>,
     ) -> Self {
+        let EncodeOptions {
+            config,
+            seed,
+            mut scratch,
+        } = options;
         let settings = EncodeSettings { config, seed };
         let row_count = rows.len();
         if row_count == 0 {
@@ -91,16 +104,12 @@ impl FrseBlock {
             );
         }
 
-        let valid_count = row_count - rows.null_count();
         let sample = collect_anchor_sample(&rows);
         let choice = select_anchor_mode(
             &sample,
-            row_count,
-            valid_count,
-            rows.has_nulls(),
             settings,
             scratch.as_deref_mut(),
-            true,
+            WholeDictionaryCandidate::Included,
         );
         let (rows, choice) = match choice {
             AnchorChoice::WholeDictionary => {
@@ -111,12 +120,9 @@ impl FrseBlock {
                         // re-select among framed modes (`Stride8Prefix` / `PrefixDictionary` / `Direct`).
                         let fallback = select_anchor_mode(
                             &sample,
-                            row_count,
-                            valid_count,
-                            rows.has_nulls(),
                             settings,
                             scratch.as_deref_mut(),
-                            false,
+                            WholeDictionaryCandidate::Excluded,
                         );
                         (rows, fallback)
                     }
@@ -125,37 +131,17 @@ impl FrseBlock {
             other => (rows, other),
         };
 
-        let (row_out_offsets, total_raw_bytes) = collect_row_offsets(&rows);
         match choice {
-            AnchorChoice::Stride8Prefix(trained_symbol) => Self::encode_stride8_prefix(
-                rows,
-                row_out_offsets,
-                total_raw_bytes,
-                settings,
-                trained_symbol,
-                scratch,
-            ),
+            AnchorChoice::Stride8Prefix(trained_symbol) => {
+                Self::encode_stride8_prefix(rows, settings, trained_symbol, scratch)
+            }
             AnchorChoice::PrefixDictionary {
                 prefixes,
                 trained_symbol,
-            } => Self::encode_prefix_dictionary(
-                rows,
-                &prefixes,
-                row_out_offsets,
-                total_raw_bytes,
-                settings,
-                trained_symbol,
-                scratch,
-            ),
-            AnchorChoice::Direct(trained_symbol) => Self::encode_direct(
-                rows,
-                &sample.radix,
-                row_out_offsets,
-                total_raw_bytes,
-                settings,
-                trained_symbol,
-                scratch,
-            ),
+            } => Self::encode_prefix_dictionary(rows, &prefixes, settings, trained_symbol, scratch),
+            AnchorChoice::Direct(trained_symbol) => {
+                Self::encode_direct(rows, &sample.radix, settings, trained_symbol, scratch)
+            }
             AnchorChoice::WholeDictionary => {
                 unreachable!("WholeDictionary disabled on fallback selection")
             }

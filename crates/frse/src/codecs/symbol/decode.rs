@@ -262,25 +262,24 @@ impl SymbolTable {
         Ok(())
     }
 
-    /// Branchless single-row random-access decode of token range `[token_start..token_end)`
-    /// directly into pre-allocated `target` (caller ensures `target.len() >= decoded_len + 16` and
-    /// `payload` has `+32B` tail padding). Zero table bounds checks and zero parity branches.
+    /// Branchless single-row random-access decode of token range `tokens` directly into
+    /// pre-allocated `target` (caller ensures `target.len() >= decoded_len + 16` and `payload` has
+    /// `+32B` tail padding). Zero table bounds checks and zero parity branches.
     #[inline(always)]
     pub(crate) fn decode_random_access_tokens(
         &self,
         payload: &[u8],
-        token_start: usize,
-        token_end: usize,
+        tokens: Range<usize>,
         target: &mut [u8],
     ) -> usize {
-        if token_start >= token_end || self.symbol_count == 0 {
+        if tokens.is_empty() || self.symbol_count == 0 {
             return 0;
         }
         let decoded_len = match self.width {
             SymbolWidth::U8 => {
                 let (table, lens) = self.tables_u8();
                 let mut position = 0usize;
-                for &code in &payload[token_start..token_end] {
+                for &code in &payload[tokens] {
                     let symbol_index = usize::from(code);
                     target[position..position + 16].copy_from_slice(&table[symbol_index]);
                     position += usize::from(lens[symbol_index]);
@@ -288,14 +287,7 @@ impl SymbolTable {
                 position
             }
             SymbolWidth::U12 => {
-                dispatch_u12_tier!(
-                    self,
-                    decode_random_access_u12_tier,
-                    payload,
-                    token_start,
-                    token_end,
-                    target
-                )
+                dispatch_u12_tier!(self, decode_random_access_u12_tier, payload, tokens, target)
             }
         };
         assert!(
@@ -305,8 +297,8 @@ impl SymbolTable {
         decoded_len
     }
 
-    /// Exact-capacity single-row random-access decode of token range `[token_start..token_end)`
-    /// into `target` without requiring tail padding on either `target` or `payload`.
+    /// Exact-capacity single-row random-access decode of token range `tokens` into `target`
+    /// without requiring tail padding on either `target` or `payload`.
     ///
     /// Uses fast 16B-stride writes while `position + 16 <= target.len()` and switches to exact
     /// phrase copies only for the final `<= 15` bytes.
@@ -314,18 +306,20 @@ impl SymbolTable {
     pub(crate) fn decode_random_access_tokens_exact(
         &self,
         payload: &[u8],
-        token_start: usize,
-        token_end: usize,
+        tokens: Range<usize>,
         target: &mut [u8],
     ) -> usize {
-        if token_start >= token_end || self.symbol_count == 0 {
+        if tokens.is_empty() || self.symbol_count == 0 {
             return 0;
         }
         match self.width {
             SymbolWidth::U8 => {
                 let (table, lens) = self.tables_u8();
                 let mut position = 0usize;
-                let mut token_index = token_start;
+                let Range {
+                    start: mut token_index,
+                    end: token_end,
+                } = tokens;
                 while token_index < token_end && position + 16 <= target.len() {
                     let symbol_index = usize::from(payload[token_index]);
                     target[position..position + 16].copy_from_slice(&table[symbol_index]);
@@ -344,8 +338,7 @@ impl SymbolTable {
                 self,
                 decode_random_access_u12_exact_tier,
                 payload,
-                token_start,
-                token_end,
+                tokens,
                 target
             ),
         }
@@ -355,14 +348,15 @@ impl SymbolTable {
     fn decode_random_access_u12_exact_tier<const N: usize>(
         &self,
         payload: &[u8],
-        token_start: usize,
-        token_end: usize,
+        Range {
+            start: mut token_index,
+            end: token_end,
+        }: Range<usize>,
         target: &mut [u8],
     ) -> usize {
         let (table, lens) = self.tables_array::<N>();
         // Trusted-stream mask: a no-op on validated codes (see the `decode.rs` module docs).
         let mask = N - 1;
-        let mut token_index = token_start;
         let bit_shift = (token_index & 1) * 4;
         let mut byte_offset = u12_byte_offset(token_index);
         let mut position = 0usize;
@@ -402,15 +396,16 @@ impl SymbolTable {
     fn decode_random_access_u12_tier<const N: usize>(
         &self,
         payload: &[u8],
-        token_start: usize,
-        token_end: usize,
+        Range {
+            start: mut token_index,
+            end: token_end,
+        }: Range<usize>,
         target: &mut [u8],
     ) -> usize {
         let (table, lens) = self.tables_array::<N>();
         // Trusted-stream mask: a no-op on validated codes (see the `decode.rs` module docs).
         let mask32: u32 = narrow(N - 1);
         let mask = N - 1;
-        let mut token_index = token_start;
         let bit_shift = (token_index & 1) * 4;
         let mut byte_offset = u12_byte_offset(token_index);
         let mut position = 0usize;
@@ -481,70 +476,29 @@ impl SymbolTable {
         position
     }
 
-    /// Single-stream `U12` SIMD decode of token range `[token_start..token_end)` into `target`
-    /// (caller ensures `target` has >= 16B tail padding and `payload` has +32B tail padding).
+    /// Single-stream `U12` SIMD decode of token range `tokens` into `target` (caller ensures
+    /// `target` has >= 16B tail padding and `payload` has +32B tail padding).
     #[inline(always)]
     pub(crate) fn decode_u12_tokens_simd<S: Simd>(
         &self,
         simd: S,
         payload: &[u8],
-        token_start: usize,
-        token_end: usize,
+        tokens: Range<usize>,
         target: &mut [u8],
     ) -> usize {
-        if token_start >= token_end || self.symbol_count == 0 {
+        if tokens.is_empty() || self.symbol_count == 0 {
             return 0;
         }
         match self.table_capacity() {
-            16 => self.decode_u12_tokens_simd_tier::<S, 16>(
-                simd,
-                payload,
-                token_start,
-                token_end,
-                target,
-            ),
-            64 => self.decode_u12_tokens_simd_tier::<S, 64>(
-                simd,
-                payload,
-                token_start,
-                token_end,
-                target,
-            ),
-            256 => self.decode_u12_tokens_simd_tier::<S, 256>(
-                simd,
-                payload,
-                token_start,
-                token_end,
-                target,
-            ),
-            512 => self.decode_u12_tokens_simd_tier::<S, 512>(
-                simd,
-                payload,
-                token_start,
-                token_end,
-                target,
-            ),
-            1024 => self.decode_u12_tokens_simd_tier::<S, 1024>(
-                simd,
-                payload,
-                token_start,
-                token_end,
-                target,
-            ),
-            2048 => self.decode_u12_tokens_simd_tier::<S, 2048>(
-                simd,
-                payload,
-                token_start,
-                token_end,
-                target,
-            ),
-            SYMBOLS_MAX => self.decode_u12_tokens_simd_tier::<S, SYMBOLS_MAX>(
-                simd,
-                payload,
-                token_start,
-                token_end,
-                target,
-            ),
+            16 => self.decode_u12_tokens_simd_tier::<S, 16>(simd, payload, tokens, target),
+            64 => self.decode_u12_tokens_simd_tier::<S, 64>(simd, payload, tokens, target),
+            256 => self.decode_u12_tokens_simd_tier::<S, 256>(simd, payload, tokens, target),
+            512 => self.decode_u12_tokens_simd_tier::<S, 512>(simd, payload, tokens, target),
+            1024 => self.decode_u12_tokens_simd_tier::<S, 1024>(simd, payload, tokens, target),
+            2048 => self.decode_u12_tokens_simd_tier::<S, 2048>(simd, payload, tokens, target),
+            SYMBOLS_MAX => {
+                self.decode_u12_tokens_simd_tier::<S, SYMBOLS_MAX>(simd, payload, tokens, target)
+            }
             other => unreachable!("U12 table capacity {other} is not a power-of-two tier"),
         }
     }
@@ -554,15 +508,16 @@ impl SymbolTable {
         &self,
         simd: S,
         payload: &[u8],
-        token_start: usize,
-        token_end: usize,
+        Range {
+            start: mut token_index,
+            end: token_end,
+        }: Range<usize>,
         target: &mut [u8],
     ) -> usize {
         let (table, lens) = self.tables_array::<N>();
         // Trusted-stream mask: a no-op on validated codes (see the `decode.rs` module docs).
         let mask32: u32 = narrow(N - 1);
         let mask = N - 1;
-        let mut token_index = token_start;
         let bit_shift = (token_index & 1) * 4;
         let mut byte_offset = u12_byte_offset(token_index);
         let mut position = 0usize;
@@ -851,32 +806,28 @@ impl SymbolTable {
         self.finish_u12_quarter_tier::<S, N>(
             simd,
             payload,
-            token_start0 + (byte0 / 6) * 4,
-            token_end0,
+            token_start0 + (byte0 / 6) * 4..token_end0,
             quarter_out0,
             out_offset0,
         );
         self.finish_u12_quarter_tier::<S, N>(
             simd,
             payload,
-            token_start1 + (byte1 / 6) * 4,
-            token_end1,
+            token_start1 + (byte1 / 6) * 4..token_end1,
             quarter_out1,
             out_offset1,
         );
         self.finish_u12_quarter_tier::<S, N>(
             simd,
             payload,
-            token_start2 + (byte2 / 6) * 4,
-            token_end2,
+            token_start2 + (byte2 / 6) * 4..token_end2,
             quarter_out2,
             out_offset2,
         );
         self.finish_u12_quarter_tier::<S, N>(
             simd,
             payload,
-            token_start3 + (byte3 / 6) * 4,
-            token_end3,
+            token_start3 + (byte3 / 6) * 4..token_end3,
             quarter_out3,
             out_offset3,
         );
@@ -920,8 +871,10 @@ impl SymbolTable {
         &self,
         simd: S,
         payload: &[u8],
-        mut token_index: usize,
-        token_end: usize,
+        Range {
+            start: mut token_index,
+            end: token_end,
+        }: Range<usize>,
         target: &mut [u8],
         mut position: usize,
     ) {
@@ -954,7 +907,7 @@ impl SymbolTable {
             position += usize::from(lens[code]);
             token_index += 1;
         }
-        self.finish_u12_safe(payload, token_index, token_end, target, position);
+        self.finish_u12_safe(payload, token_index..token_end, target, position);
     }
 
     #[inline(always)]
@@ -970,16 +923,14 @@ impl SymbolTable {
     pub(crate) fn finish_u12_safe(
         &self,
         payload: &[u8],
-        mut token_index: usize,
-        token_end: usize,
+        tokens: Range<usize>,
         target: &mut [u8],
         mut position: usize,
     ) {
-        while token_index < token_end {
+        for token_index in tokens {
             let phrase = self.phrase(read_u12_token(payload, token_index));
             target[position..position + phrase.len()].copy_from_slice(phrase);
             position += phrase.len();
-            token_index += 1;
         }
     }
 }

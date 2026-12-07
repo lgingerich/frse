@@ -17,10 +17,25 @@ use crate::util::narrow;
 
 /// Target byte pattern for matching the suffix of a framed residual slice.
 enum ResidualSuffixTarget<'a> {
-    /// The entire residual must equal these bytes (when the full needle spans into the prefix).
-    Exact(&'a [u8]),
-    /// The residual must end with `suffix` starting at byte offset `start_offset`.
+    /// The entire residual must equal `residual_bytes`, the tail of `full_suffix` (when the full
+    /// needle spans into the prefix).
+    Exact {
+        residual_bytes: &'a [u8],
+        full_suffix: &'a [u8],
+    },
+    /// The residual must end with `suffix` (the full needle) starting at byte offset
+    /// `start_offset`.
     Tail { suffix: &'a [u8], start_offset: u32 },
+}
+
+impl ResidualSuffixTarget<'_> {
+    /// The whole suffix needle, for the decode-and-compare fallback.
+    const fn full_suffix(&self) -> &[u8] {
+        match self {
+            Self::Exact { full_suffix, .. } => full_suffix,
+            Self::Tail { suffix, .. } => suffix,
+        }
+    }
 }
 
 impl FrseBlock {
@@ -127,8 +142,7 @@ impl FrseBlock {
                     } => symbol_early_exit_eq(
                         symbol_table,
                         payload,
-                        token_offsets[row_id] as usize,
-                        token_offsets[row_id + 1] as usize,
+                        token_offsets[row_id] as usize..token_offsets[row_id + 1] as usize,
                         remaining,
                     ),
                     ResidualData::Radix(radix) => {
@@ -212,10 +226,8 @@ impl FrseBlock {
                             return symbol_streams_eq(
                                 symbol_table,
                                 payload,
-                                left_start,
-                                left_end,
-                                right_start,
-                                right_end,
+                                left_start..left_end,
+                                right_start..right_end,
                             );
                         }
                         ResidualData::Radix(radix) => {
@@ -267,7 +279,7 @@ impl FrseBlock {
             );
             return;
         }
-        self.hash_all_with(fnv1a_64, output);
+        self.hash_all_with(output, fnv1a_64);
     }
 
     /// Vectorized batch hashing across all rows using a caller-supplied hash function `hasher`
@@ -279,7 +291,7 @@ impl FrseBlock {
     /// - For other framed modes, decodes in L1/L2-friendly row- and byte-bounded streaming batches
     ///   and hashes directly.
     /// - For `NULL` rows, writes `0u64` without invoking `hasher`.
-    pub fn hash_all_with<F>(&self, mut hasher: F, output: &mut Vec<u64>)
+    pub fn hash_all_with<F>(&self, output: &mut Vec<u64>, mut hasher: F)
     where
         F: FnMut(&[u8]) -> u64,
     {
@@ -445,8 +457,7 @@ impl FrseBlock {
                     } => symbol_early_exit_starts_with(
                         symbol_table,
                         payload,
-                        token_offsets[row_id] as usize,
-                        token_offsets[row_id + 1] as usize,
+                        token_offsets[row_id] as usize..token_offsets[row_id + 1] as usize,
                         remaining,
                     ),
                     ResidualData::Radix(radix) => {
@@ -515,7 +526,6 @@ impl FrseBlock {
                             suffix: suffix_needle,
                             start_offset: narrow(residual_len - suffix_needle.len()),
                         },
-                        suffix_needle,
                         scratch_buffer,
                     )
                 } else {
@@ -531,8 +541,10 @@ impl FrseBlock {
                         residuals,
                         row_out_offsets,
                         row_id,
-                        ResidualSuffixTarget::Exact(remaining_suffix),
-                        suffix_needle,
+                        ResidualSuffixTarget::Exact {
+                            residual_bytes: remaining_suffix,
+                            full_suffix: suffix_needle,
+                        },
                         scratch_buffer,
                     )
                 }
@@ -546,11 +558,11 @@ impl FrseBlock {
         row_out_offsets: &[u32],
         row_id: usize,
         target: ResidualSuffixTarget<'_>,
-        full_suffix: &[u8],
         scratch_buffer: &mut Vec<u8>,
     ) -> bool {
+        let full_suffix = target.full_suffix();
         let (target_bytes, exact, start_offset) = match target {
-            ResidualSuffixTarget::Exact(bytes) => (bytes, true, 0),
+            ResidualSuffixTarget::Exact { residual_bytes, .. } => (residual_bytes, true, 0),
             ResidualSuffixTarget::Tail {
                 suffix,
                 start_offset,
@@ -580,16 +592,14 @@ impl FrseBlock {
                     symbol_early_exit_eq(
                         symbol_table,
                         payload,
-                        token_start,
-                        token_end,
+                        token_start..token_end,
                         target_bytes,
                     )
                 } else {
                     symbol_early_exit_ends_with(
                         symbol_table,
                         payload,
-                        token_start,
-                        token_end,
+                        token_start..token_end,
                         target_bytes,
                     )
                 }
@@ -673,8 +683,7 @@ impl FrseBlock {
                     } => symbol_early_exit_compare(
                         symbol_table,
                         payload,
-                        token_offsets[row_id] as usize,
-                        token_offsets[row_id + 1] as usize,
+                        token_offsets[row_id] as usize..token_offsets[row_id + 1] as usize,
                         remaining_bound,
                     ),
                     ResidualData::Radix(radix) => {

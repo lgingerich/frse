@@ -15,8 +15,9 @@ pub(crate) use decode::{
     decode_nibble16_simd, decode_radix64_simd,
 };
 pub(crate) use encode::{
-    Radix4Candidate, Radix64Candidate, RadixEncoded, RadixSample, discover_radix64_sample,
-    encode_with_pfor_exceptions, radix64_beats_ceiling, refine_radix64_alphabet,
+    PforSizes, Radix4Candidate, Radix64Candidate, RadixEncoded, RadixSample,
+    discover_radix64_sample, encode_with_pfor_exceptions, radix64_beats_ceiling,
+    refine_radix64_alphabet,
 };
 pub(crate) use query::{NibbleNeedleSimd, nibble16_compressed_contains_simd};
 
@@ -44,6 +45,9 @@ pub(crate) type Alphabet16 = Alphabet<16>;
 pub(crate) type Alphabet64 = Alphabet<64>;
 
 impl<const N: usize> Alphabet<N> {
+    /// Bytes [`Self::write_wire`] writes: the `N` digit bytes.
+    pub(crate) const WIRE_LEN: usize = N;
+
     #[must_use]
     pub(crate) fn from_digit_bytes(digit_bytes: [u8; N]) -> Self {
         let mut inverse = [NO_DIGIT; 256];
@@ -422,6 +426,14 @@ impl SkeletonTemplate {
         }
     }
 
+    /// Exact [`Self::write_wire`] size.
+    #[must_use]
+    pub(crate) fn wire_len(&self) -> usize {
+        let mut sink = CountingSink::default();
+        self.write_wire(&mut sink);
+        u64_to_usize(sink.written_bytes())
+    }
+
     pub(crate) fn write_wire(&self, out: &mut impl WireSink) {
         out.push_byte(self.total_len);
         out.write_u64_le(self.constant_mask);
@@ -566,10 +578,12 @@ mod tests {
         let encoded = |ceiling: usize| {
             encode_with_pfor_exceptions(
                 &source,
-                total_raw_bytes,
-                0,
-                64,
-                ceiling,
+                &PforSizes {
+                    total_raw_bytes: narrow(total_raw_bytes),
+                    payload_estimate: 0,
+                    meta_bytes: narrow(Alphabet64::WIRE_LEN),
+                    ceiling_bytes: narrow(ceiling),
+                },
                 |row| alphabet.covers(row),
                 |row, out| alphabet.encode(row, out),
             )
@@ -619,7 +633,7 @@ mod tests {
             let mut target = vec![0u8; len + DECODE_BUFFER_PADDING as usize];
             dispatch!(Level::new(), simd => {
                 let registers = NibbleSimdRegisters::load(simd, &alphabet);
-                decode_nibble16_simd(simd, &packed, len, registers, &alphabet, &mut target);
+                decode_nibble16_simd(simd, &packed, len, registers, &mut target);
             });
             assert_eq!(&target[..len], source, "nibble16 mismatch at len={len}");
         }
@@ -700,7 +714,6 @@ mod tests {
                     &packed,
                     nibble_registers,
                     skeleton_registers,
-                    &alphabet,
                     &mut padded_target,
                 );
                 skeleton.decode_row_simd(
@@ -708,7 +721,6 @@ mod tests {
                     &packed,
                     nibble_registers,
                     skeleton_registers,
-                    &alphabet,
                     &mut exact_target,
                 );
             });
@@ -833,9 +845,8 @@ mod tests {
             dispatch!(Level::new(), simd => {
                 let registers = Radix64SimdRegisters::load(simd, &candidate.alphabet);
                 decode_radix64_simd(
-                    simd,
                     &packed,
-                    compressed_len,
+                    0..compressed_len,
                     len,
                     registers,
                     &candidate.alphabet,

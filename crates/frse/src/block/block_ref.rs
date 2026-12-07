@@ -692,7 +692,6 @@ impl<'a> FrseBlockRef<'a> {
                         &padded,
                         nibble_registers,
                         skeleton_registers,
-                        alphabet,
                         &mut output[..total_len],
                     );
                 });

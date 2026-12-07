@@ -22,6 +22,7 @@ mod query;
 mod radix_residual;
 mod wire;
 
+use encode::EncodeOptions;
 use radix_residual::{PackedResidual, RadixResidual, SkeletonResidual};
 
 use std::cmp::Ordering;
@@ -496,9 +497,11 @@ impl FrseCodec {
         let rows_source = SliceRows::new(rows, None)?;
         Ok(FrseBlock::encode_source(
             rows_source,
-            &self.config,
-            None,
-            None,
+            EncodeOptions {
+                config: &self.config,
+                seed: None,
+                scratch: None,
+            },
         ))
     }
 
@@ -517,9 +520,11 @@ impl FrseCodec {
         let rows_source = SliceRows::new(rows, None)?;
         Ok(FrseBlock::encode_source(
             rows_source,
-            &self.config,
-            None,
-            Some(&mut scratch.symbol),
+            EncodeOptions {
+                config: &self.config,
+                seed: None,
+                scratch: Some(&mut scratch.symbol),
+            },
         ))
     }
 
@@ -537,9 +542,11 @@ impl FrseCodec {
         let rows_source = SliceRows::new(rows, None)?;
         Ok(FrseBlock::encode_source(
             rows_source,
-            &self.config,
-            Some(seed),
-            None,
+            EncodeOptions {
+                config: &self.config,
+                seed: Some(seed),
+                scratch: None,
+            },
         ))
     }
 
@@ -559,9 +566,11 @@ impl FrseCodec {
         let rows_source = SliceRows::new(rows, None)?;
         Ok(FrseBlock::encode_source(
             rows_source,
-            &self.config,
-            Some(seed),
-            Some(&mut scratch.symbol),
+            EncodeOptions {
+                config: &self.config,
+                seed: Some(seed),
+                scratch: Some(&mut scratch.symbol),
+            },
         ))
     }
 
@@ -584,9 +593,11 @@ impl FrseCodec {
         let rows_source = SliceRows::new(rows, validity)?;
         Ok(FrseBlock::encode_source(
             rows_source,
-            &self.config,
-            None,
-            None,
+            EncodeOptions {
+                config: &self.config,
+                seed: None,
+                scratch: None,
+            },
         ))
     }
 
@@ -604,9 +615,11 @@ impl FrseCodec {
         let rows_source = SliceRows::new(rows, validity)?;
         Ok(FrseBlock::encode_source(
             rows_source,
-            &self.config,
-            seed,
-            scratch.map(|slot| &mut slot.symbol),
+            EncodeOptions {
+                config: &self.config,
+                seed,
+                scratch: scratch.map(|slot| &mut slot.symbol),
+            },
         ))
     }
 
@@ -630,9 +643,11 @@ impl FrseCodec {
         let rows_source = FlatRows::new(data, offsets, validity)?;
         Ok(FrseBlock::encode_source(
             rows_source,
-            &self.config,
-            None,
-            None,
+            EncodeOptions {
+                config: &self.config,
+                seed: None,
+                scratch: None,
+            },
         ))
     }
 
@@ -652,9 +667,11 @@ impl FrseCodec {
         let rows_source = FlatRows::new(data, offsets, validity)?;
         Ok(FrseBlock::encode_source(
             rows_source,
-            &self.config,
-            seed,
-            scratch.map(|slot| &mut slot.symbol),
+            EncodeOptions {
+                config: &self.config,
+                seed,
+                scratch: scratch.map(|slot| &mut slot.symbol),
+            },
         ))
     }
 }

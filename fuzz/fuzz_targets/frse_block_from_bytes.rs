@@ -1,5 +1,7 @@
 #![no_main]
 
+use std::ops::Bound;
+
 use frse::{FrseBlock, ReadOptions, SeedDictionary};
 use libfuzzer_sys::fuzz_target;
 
@@ -12,7 +14,7 @@ fuzz_target!(|data: &[u8]| {
         let _ = block.value_min();
         let _ = block.value_max();
         let _ = block.might_contain(b"test");
-        let _ = block.might_contain_range(Some((b"a", true)), Some((b"z", false)));
+        let _ = block.might_contain_range(Bound::Included(b"a".as_slice()), Bound::Excluded(b"z".as_slice()));
         let _ = block.might_contain_prefix(b"a");
         let _ = block.might_contain_substring(b"a");
 
@@ -63,7 +65,7 @@ fuzz_target!(|data: &[u8]| {
             block.filter_le(b"m", None, &mut bitmap).expect("no selection mask to reject");
             block.filter_gt(b"m", None, &mut bitmap).expect("no selection mask to reject");
             block.filter_ge(b"m", None, &mut bitmap).expect("no selection mask to reject");
-            block.filter_between(b"a", b"z", true, true, None, &mut bitmap).expect("no selection mask to reject");
+            block.filter_between(Bound::Included(b"a".as_slice()), Bound::Included(b"z".as_slice()), None, &mut bitmap).expect("no selection mask to reject");
             block.filter_in(&[b"a", b"b"], None, &mut bitmap).expect("no selection mask to reject");
             block.filter_starts_with(b"a", None, &mut bitmap).expect("no selection mask to reject");
             block.filter_contains(b"a", None, &mut bitmap).expect("no selection mask to reject");

@@ -6,7 +6,9 @@
 //! - Clean `Direct` radix alphabet (`Alphabet16` / `Alphabet64`) and `SkeletonTemplate` character-set /
 //!   format rejection in `O(1)`.
 
-use super::super::{BlockData, FrseBlock, ResidualData, ZoneMapCache, raw_row_span};
+use std::ops::{Bound, Range};
+
+use super::super::{AnchorTable, BlockData, FrseBlock, ResidualData, ZoneMapCache, raw_row_span};
 use crate::codecs::mini_block::{GroupKind, MINI_BLOCK_ROWS, MiniBlockIds};
 use crate::config::{STREAM_BATCH_BYTES, STREAM_BATCH_ROWS};
 use crate::util::bitmap::{is_valid_bit, validity_word};
@@ -226,55 +228,24 @@ impl FrseBlock {
 
     /// Block-level range pruning predicate with **zero false negatives**: returns `false` only
     /// when no non-null row in this block can fall inside the interval bounded by `lower` and
-    /// `upper`.
-    ///
-    /// Each bound is `Some((value, inclusive))` (`true` for `>=`/`<=`, `false` for `>`/`<`), or
-    /// `None` for an unbounded side.
+    /// `upper` (each side `Included`, `Excluded`, or `Unbounded`).
     #[must_use]
-    pub fn might_contain_range(
-        &self,
-        lower: Option<(&[u8], bool)>,
-        upper: Option<(&[u8], bool)>,
-    ) -> bool {
+    pub fn might_contain_range(&self, lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> bool {
         if self.valid_count() == 0 {
             return false;
         }
-        if let (Some((lower_bound, lower_inclusive)), Some((upper_bound, upper_inclusive))) =
-            (lower, upper)
-            && (lower_bound > upper_bound
-                || (lower_bound == upper_bound && !(lower_inclusive && upper_inclusive)))
-        {
+        if interval_is_empty(lower, upper) {
             return false;
         }
-        if let BlockData::WholeDictionary { anchors, .. } = &self.data {
-            let low = match lower {
-                Some((bound, true)) => anchors.partition_point(|entry| entry < bound),
-                Some((bound, false)) => anchors.partition_point(|entry| entry <= bound),
-                None => 0,
-            };
-            let high = match upper {
-                Some((bound, true)) => anchors.partition_point(|entry| entry <= bound),
-                Some((bound, false)) => anchors.partition_point(|entry| entry < bound),
-                None => anchors.count(),
-            };
-            if low >= high {
-                return false;
-            }
+        if let BlockData::WholeDictionary { anchors, .. } = &self.data
+            && anchor_id_range(anchors, lower, upper).is_empty()
+        {
+            return false;
         }
         let Some((value_min, value_max)) = self.zone_map_bounds() else {
             return false;
         };
-        if let Some((lower_bound, lower_inclusive)) = lower
-            && (value_max < lower_bound || (!lower_inclusive && value_max == lower_bound))
-        {
-            return false;
-        }
-        if let Some((upper_bound, upper_inclusive)) = upper
-            && (value_min > upper_bound || (!upper_inclusive && value_min == upper_bound))
-        {
-            return false;
-        }
-        true
+        !zone_map_excludes(value_min, value_max, lower, upper)
     }
 
     /// Block-level prefix pruning predicate with **zero false negatives**: returns `false` only
@@ -301,8 +272,8 @@ impl FrseBlock {
         }
         let upper = next_prefix_upper_bound(prefix);
         self.might_contain_range(
-            Some((prefix, true)),
-            upper.as_deref().map(|upper_bytes| (upper_bytes, false)),
+            Bound::Included(prefix),
+            upper.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
         )
     }
 
@@ -331,6 +302,60 @@ impl FrseBlock {
         }
         true
     }
+}
+
+/// Whether no value can lie between `lower` and `upper`: `lower > upper`, or `lower == upper`
+/// with either side exclusive.
+pub(super) fn interval_is_empty(lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> bool {
+    match (lower, upper) {
+        (Bound::Included(low), Bound::Included(high)) => low > high,
+        (
+            Bound::Included(low) | Bound::Excluded(low),
+            Bound::Included(high) | Bound::Excluded(high),
+        ) => low >= high,
+        (Bound::Unbounded, _) | (_, Bound::Unbounded) => false,
+    }
+}
+
+/// Whether a block whose non-null values span `value_min..=value_max` (its zone map) has none
+/// between `lower` and `upper`.
+pub(super) fn zone_map_excludes(
+    value_min: &[u8],
+    value_max: &[u8],
+    lower: Bound<&[u8]>,
+    upper: Bound<&[u8]>,
+) -> bool {
+    let all_below = match lower {
+        Bound::Included(bound) => value_max < bound,
+        Bound::Excluded(bound) => value_max <= bound,
+        Bound::Unbounded => false,
+    };
+    let all_above = match upper {
+        Bound::Included(bound) => value_min > bound,
+        Bound::Excluded(bound) => value_min >= bound,
+        Bound::Unbounded => false,
+    };
+    all_below || all_above
+}
+
+/// Ids of the (strictly sorted) `WholeDictionary` anchors between `lower` and `upper`; empty
+/// (possibly with `start > end`) when none are.
+pub(super) fn anchor_id_range(
+    anchors: &AnchorTable,
+    lower: Bound<&[u8]>,
+    upper: Bound<&[u8]>,
+) -> Range<usize> {
+    let start = match lower {
+        Bound::Included(bound) => anchors.partition_point(|anchor| anchor < bound),
+        Bound::Excluded(bound) => anchors.partition_point(|anchor| anchor <= bound),
+        Bound::Unbounded => 0,
+    };
+    let end = match upper {
+        Bound::Included(bound) => anchors.partition_point(|anchor| anchor <= bound),
+        Bound::Excluded(bound) => anchors.partition_point(|anchor| anchor < bound),
+        Bound::Unbounded => anchors.count(),
+    };
+    start..end
 }
 
 /// Track the minimum and maximum anchor IDs referenced by at least one valid row so a NULL-only

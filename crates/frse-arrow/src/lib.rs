@@ -112,9 +112,6 @@ pub trait ArrowByteArray: Array + sealed::Sealed {
 
     /// Monotonic offsets into [`Self::flat_values`], one more than [`Array::len`].
     fn flat_offsets(&self) -> &[Self::Offset];
-
-    /// Optional Arrow validity bitmap.
-    fn null_buffer(&self) -> Option<&NullBuffer>;
 }
 
 macro_rules! impl_arrow_byte_array {
@@ -130,11 +127,6 @@ macro_rules! impl_arrow_byte_array {
             #[inline]
             fn flat_offsets(&self) -> &[Self::Offset] {
                 self.value_offsets()
-            }
-
-            #[inline]
-            fn null_buffer(&self) -> Option<&NullBuffer> {
-                self.nulls()
             }
         }
     };
@@ -176,7 +168,7 @@ impl FrseCodecArrowExt for FrseCodec {
         array: &A,
         seed: Option<&SeedDictionary>,
     ) -> Result<FrseBlock, CodecError> {
-        let validity = extract_arrow_validity(array.null_buffer(), array.len());
+        let validity = extract_arrow_validity(array.nulls(), array.len());
         self.encode_offsets_with_seed_and_scratch(
             array.flat_values(),
             array.flat_offsets(),
@@ -571,24 +563,27 @@ impl FrseBlockArrowExt for FrseBlock {
 
 const VIEW_INLINE_LEN_MAX: usize = 12;
 
-/// View of `data[start..end]` in Arrow buffer `buffer_index`; `start`/`end` are the `u32` offsets
-/// FRSE already produced, so the view length needs no narrowing.
+/// View of `data[range]` in Arrow buffer 0 (every view array here has at most one data buffer);
+/// `range` holds the `u32` offsets FRSE already produced, so the view length needs no narrowing.
 #[inline]
-fn encode_byte_view(data: &[u8], buffer_index: u32, start: u32, end: u32) -> u128 {
-    assert!(start <= end, "decoded offsets are non-decreasing");
+fn encode_byte_view(data: &[u8], range: Range<u32>) -> u128 {
     assert!(
-        end as usize <= data.len(),
+        range.start <= range.end,
+        "decoded offsets are non-decreasing"
+    );
+    assert!(
+        range.end as usize <= data.len(),
         "decoded offsets end inside the decoded bytes"
     );
-    let bytes = &data[start as usize..end as usize];
+    let bytes = &data[range.start as usize..range.end as usize];
     let mut raw = [0u8; 16];
-    raw[0..4].copy_from_slice(&(end - start).to_le_bytes());
+    raw[0..4].copy_from_slice(&(range.end - range.start).to_le_bytes());
     if bytes.len() <= VIEW_INLINE_LEN_MAX {
         raw[4..4 + bytes.len()].copy_from_slice(bytes);
     } else {
+        // Bytes 8..12 hold the buffer index, which is always 0 and already zeroed.
         raw[4..8].copy_from_slice(&bytes[0..4]);
-        raw[8..12].copy_from_slice(&buffer_index.to_le_bytes());
-        raw[12..16].copy_from_slice(&start.to_le_bytes());
+        raw[12..16].copy_from_slice(&range.start.to_le_bytes());
     }
     u128::from_le_bytes(raw)
 }
@@ -606,9 +601,7 @@ fn build_dictionary_views(export: &WholeDictionaryExport<'_>) -> Vec<u128> {
     for entry_index in 0..dictionary_count {
         views.push(encode_byte_view(
             data,
-            0,
-            offsets[entry_index],
-            offsets[entry_index + 1],
+            offsets[entry_index]..offsets[entry_index + 1],
         ));
     }
     views
@@ -623,9 +616,7 @@ fn build_views_from_u32_offsets(data: &[u8], offsets: &[u32]) -> Vec<u128> {
     for row_index in 0..row_count {
         views.push(encode_byte_view(
             data,
-            0,
-            offsets[row_index],
-            offsets[row_index + 1],
+            offsets[row_index]..offsets[row_index + 1],
         ));
     }
     assert_eq!(views.len(), row_count, "one view per decoded row");

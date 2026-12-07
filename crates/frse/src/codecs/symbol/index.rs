@@ -387,9 +387,9 @@ impl PhraseIndex {
         word: u64,
         source: &[u8],
         position: usize,
-        remaining: usize,
         tails: &T,
     ) -> Option<(usize, u16)> {
+        let remaining = source.len() - position;
         let (overflow_start, overflow_count) = self.overflow_span[bucket];
         let range =
             usize::from(overflow_start)..usize::from(overflow_start) + usize::from(overflow_count);
@@ -461,7 +461,7 @@ impl PhraseIndex {
             }
         }
         if slots[3].has_overflow {
-            return self.match_overflow_fast8(bucket, word, source, position, remaining, tails);
+            return self.match_overflow_fast8(bucket, word, source, position, tails);
         }
         None
     }

@@ -130,15 +130,11 @@ impl FrseBlock {
         selection_mask: Option<&[u64]>,
         output_bitmap: &mut Vec<u64>,
     ) -> Result<(), RowError> {
-        self.filter_predicate(
-            |row| match operator {
-                CompareOp::Eq => collation.eq(row, bound),
-                CompareOp::Ne => !collation.eq(row, bound),
-                _ => operator.matches(collation.compare(row, bound)),
-            },
-            selection_mask,
-            output_bitmap,
-        )
+        self.filter_predicate(selection_mask, output_bitmap, |row| match operator {
+            CompareOp::Eq => collation.eq(row, bound),
+            CompareOp::Ne => !collation.eq(row, bound),
+            _ => operator.matches(collation.compare(row, bound)),
+        })
     }
 
     /// Evaluate an arbitrary predicate `predicate(&[u8]) -> bool` over all active non-null rows
@@ -150,9 +146,9 @@ impl FrseBlock {
     /// words.
     pub fn filter_predicate<F>(
         &self,
-        mut predicate: F,
         selection_mask: Option<&[u64]>,
         output_bitmap: &mut Vec<u64>,
+        mut predicate: F,
     ) -> Result<(), RowError>
     where
         F: FnMut(&[u8]) -> bool,
