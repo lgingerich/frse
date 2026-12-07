@@ -5,7 +5,6 @@
 //! `Nibble16` / `Radix64`) identical packed-alphabet scalar query logic via [`PackedAlphabet`].
 
 use std::cmp::Ordering;
-use std::ops::Range;
 
 use fearless_simd::{Level, Simd, dispatch};
 
@@ -53,11 +52,10 @@ pub(crate) struct PackedResidual<A> {
     pub(crate) exceptions: Option<Box<RadixExceptions>>,
 }
 
-/// Packed payload byte spans of two rows being compared.
+/// Packed payload bytes of two rows being compared.
 struct PackedRowPair<'a> {
-    left: Range<usize>,
-    right: Range<usize>,
-    payload: &'a [u8],
+    left: &'a [u8],
+    right: &'a [u8],
     has_exceptions: bool,
 }
 
@@ -373,17 +371,8 @@ impl RadixResidual {
     #[inline]
     pub(super) fn row_pair_eq(&self, left_row_id: usize, right_row_id: usize) -> Option<bool> {
         let PackedRowPair {
-            left:
-                Range {
-                    start: left_start,
-                    end: left_end,
-                },
-            right:
-                Range {
-                    start: right_start,
-                    end: right_end,
-                },
-            payload,
+            left,
+            right,
             has_exceptions,
         } = match self {
             Self::SkeletonNibble16(SkeletonResidual {
@@ -399,9 +388,8 @@ impl RadixResidual {
                 let (right_start, right_end) =
                     skeleton_row_span(offsets.as_deref(), packed_variable_len, right_row_id);
                 PackedRowPair {
-                    left: left_start..left_end,
-                    right: right_start..right_end,
-                    payload: payload.as_slice(),
+                    left: &payload[left_start..left_end],
+                    right: &payload[right_start..right_end],
                     has_exceptions: exceptions.is_some(),
                 }
             }
@@ -417,19 +405,18 @@ impl RadixResidual {
                 exceptions,
                 ..
             }) => PackedRowPair {
-                left: offsets[left_row_id] as usize..offsets[left_row_id + 1] as usize,
-                right: offsets[right_row_id] as usize..offsets[right_row_id + 1] as usize,
-                payload: payload.as_slice(),
+                left: &payload[offsets[left_row_id] as usize..offsets[left_row_id + 1] as usize],
+                right: &payload[offsets[right_row_id] as usize..offsets[right_row_id + 1] as usize],
                 has_exceptions: exceptions.is_some(),
             },
         };
         // With exceptions, an empty packed span may be an exception row whose bytes live in the
         // exception table, so only two packed rows compare in place.
-        let both_packed = left_start < left_end && right_start < right_end;
+        let both_packed = !left.is_empty() && !right.is_empty();
         if has_exceptions && !both_packed {
             None
         } else {
-            Some(payload[left_start..left_end] == payload[right_start..right_end])
+            Some(left == right)
         }
     }
 

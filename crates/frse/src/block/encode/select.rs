@@ -2,7 +2,6 @@
 //! and holdout sample-based MDL anchor selection.
 
 use std::collections::HashMap;
-use std::ops::Range;
 use std::sync::Arc;
 
 use super::residual::{
@@ -122,7 +121,6 @@ pub(super) fn collect_anchor_sample<'a, R: RowSource<'a>>(rows: &R) -> AnchorSam
     let SampledChunks {
         slots: sample_slots,
         radix_rows,
-        chunk_bounds,
     } = collect_aligned_chunks(rows);
 
     let sampled_valid_count = radix_rows.len();
@@ -130,9 +128,10 @@ pub(super) fn collect_anchor_sample<'a, R: RowSource<'a>>(rows: &R) -> AnchorSam
         .iter()
         .map(|&(valid, row)| if valid { narrow(row.len()) } else { 0 })
         .collect();
-    let mut tally = AnchorSampleTally::new(radix_rows.len(), chunk_bounds.len());
-    for (chunk_index, chunk_range) in chunk_bounds.iter().enumerate() {
-        tally.add_chunk(&sample_slots[chunk_range.clone()], narrow(chunk_index));
+    let chunk_count = sample_slots.len().div_ceil(CHUNK_ROWS);
+    let mut tally = AnchorSampleTally::new(radix_rows.len(), chunk_count);
+    for (chunk_index, chunk) in sample_slots.chunks(CHUNK_ROWS).enumerate() {
+        tally.add_chunk(chunk, narrow(chunk_index));
     }
     let incidence = tally.incidence();
     assert!(
@@ -164,7 +163,7 @@ pub(super) fn collect_anchor_sample<'a, R: RowSource<'a>>(rows: &R) -> AnchorSam
         sampled_valid_count: narrow(sampled_valid_count),
         slot_lens,
         sampled_bytes: tally.sampled_bytes,
-        chunk_count: narrow(chunk_bounds.len()),
+        chunk_count: narrow(chunk_count),
         constant_chunks: tally.constant_chunks,
         chunk_exception_rates: tally.chunk_exception_rates,
         unique_rows: tally.unique_rows,
@@ -409,12 +408,11 @@ fn select_anchor_mode_tournament<'a>(
 
 /// Rows sampled by [`collect_aligned_chunks`].
 struct SampledChunks<'a> {
-    /// Every sampled row as `(is_valid, bytes)`; NULL rows carry empty bytes.
+    /// Every sampled row as `(is_valid, bytes)`; NULL rows carry empty bytes. The sampled chunks
+    /// are `slots.chunks(CHUNK_ROWS)`: every chunk but the last holds exactly `CHUNK_ROWS` rows.
     slots: Vec<(bool, &'a [u8])>,
     /// The valid rows of `slots`, in order.
     radix_rows: Vec<&'a [u8]>,
-    /// Each chunk's index range into `slots`.
-    chunk_bounds: Vec<Range<usize>>,
 }
 
 /// Rows per contiguous sample chunk: four aligned 8-row `Stride8Prefix` groups, so a chunk shows
@@ -451,7 +449,6 @@ fn collect_aligned_chunks<'a, R: RowSource<'a>>(rows: &R) -> SampledChunks<'a> {
     let sample_capacity = row_count.min(CHUNK_ROWS * CHUNKS_MAX);
     let mut sample_slots: Vec<(bool, &'a [u8])> = Vec::with_capacity(sample_capacity);
     let mut radix_rows: Vec<&'a [u8]> = Vec::with_capacity(sample_capacity);
-    let mut chunk_bounds: Vec<Range<usize>> = Vec::with_capacity(CHUNKS_MAX);
 
     if row_count <= CHUNK_ROWS * CHUNKS_MAX {
         for row_index in 0..row_count {
@@ -462,17 +459,10 @@ fn collect_aligned_chunks<'a, R: RowSource<'a>>(rows: &R) -> SampledChunks<'a> {
                 radix_rows.push(row);
             }
         }
-        let mut chunk_start = 0usize;
-        while chunk_start < row_count {
-            let chunk_end = (chunk_start + CHUNK_ROWS).min(row_count);
-            chunk_bounds.push(chunk_start..chunk_end);
-            chunk_start = chunk_end;
-        }
     } else {
         let start_group8_max = (row_count / STRIDE8_ROWS) - CHUNK_GROUPS;
         for chunk_index in 0..CHUNKS_MAX {
             let start = ((chunk_index * start_group8_max) / (CHUNKS_MAX - 1)) * STRIDE8_ROWS;
-            let target_start = sample_slots.len();
             for row_index in start..start + CHUNK_ROWS {
                 let valid = rows.is_valid(row_index);
                 let row = if valid { rows.row(row_index) } else { &[] };
@@ -481,21 +471,24 @@ fn collect_aligned_chunks<'a, R: RowSource<'a>>(rows: &R) -> SampledChunks<'a> {
                     radix_rows.push(row);
                 }
             }
-            chunk_bounds.push(target_start..target_start + CHUNK_ROWS);
         }
+        assert_eq!(
+            sample_slots.len(),
+            CHUNK_ROWS * CHUNKS_MAX,
+            "every spread-out chunk is a full CHUNK_ROWS rows"
+        );
     }
     assert!(
-        !chunk_bounds.is_empty(),
+        !sample_slots.is_empty(),
         "encode_source encodes empty blocks before sampling, so there is at least one row"
     );
     assert!(
-        chunk_bounds.len() <= CHUNKS_MAX,
-        "both branches emit at most CHUNKS_MAX chunks"
+        sample_slots.len() <= CHUNK_ROWS * CHUNKS_MAX,
+        "both branches sample at most CHUNKS_MAX chunks of CHUNK_ROWS rows"
     );
     SampledChunks {
         slots: sample_slots,
         radix_rows,
-        chunk_bounds,
     }
 }
 
@@ -789,12 +782,12 @@ fn estimate_framed_residuals_wire<'s>(
         wire_len,
         high_entropy,
     }) = radix64
-        && wire_len < best_wire
+        && u64_to_usize(wire_len) < best_wire
     {
         if high_entropy {
-            return ResidualEstimate::without_symbol(wire_len as u64);
+            return ResidualEstimate::without_symbol(wire_len);
         }
-        best_wire = wire_len;
+        best_wire = u64_to_usize(wire_len);
     }
 
     // 4. Symbol (`U8` / `U12` zero-escape dictionary + compact token offsets + payload), scaled to
@@ -876,8 +869,8 @@ fn estimate_framed_residuals_wire_radix4(
 
 /// [`estimate_framed_residuals_wire_radix64`] result.
 struct Radix64Estimate {
-    /// Estimated full-block residual wire bytes.
-    wire_len: usize,
+    /// Estimated full-block residual wire bytes (block wire sizes can exceed 4 GiB).
+    wire_len: u64,
     /// The sample looks like high-entropy tokens, where `Radix64` skips `Symbol` training.
     high_entropy: bool,
 }
@@ -903,7 +896,8 @@ fn estimate_framed_residuals_wire_radix64(
     let meta_bytes = Alphabet64::WIRE_LEN;
     let payload_bytes = offsets[residual_rows.len()] as usize;
     Some(Radix64Estimate {
-        wire_len: radix_wire_estimate(meta_bytes, payload_bytes, exceptions.as_deref(), scale),
+        wire_len: radix_wire_estimate(meta_bytes, payload_bytes, exceptions.as_deref(), scale)
+            as u64,
         high_entropy,
     })
 }
