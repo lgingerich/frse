@@ -22,12 +22,11 @@ const _: () =
     assert!(u8::BITS as usize == 1 << BYTE_SHIFT && BYTE_BIT_MASK == (1 << BYTE_SHIFT) - 1);
 const _: () = assert!(BITMAP_WORD_MASK == BITMAP_WORD_BITS - 1);
 
-/// Clear and zero-initialize `bitmap` to hold `row_count` bits; returns `true` iff `row_count > 0`.
+/// Clear and zero-initialize `bitmap` to hold `row_count` bits.
 #[inline(always)]
-pub(crate) fn init_bitmap(bitmap: &mut Vec<u64>, row_count: usize) -> bool {
+pub(crate) fn init_bitmap(bitmap: &mut Vec<u64>, row_count: usize) {
     bitmap.clear();
     bitmap.resize(row_count.div_ceil(BITMAP_WORD_BITS), 0);
-    row_count > 0
 }
 
 /// Set the bit corresponding to `row_id`.
