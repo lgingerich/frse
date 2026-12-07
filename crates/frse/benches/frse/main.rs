@@ -20,7 +20,7 @@ use std::time::Instant;
 
 use crate::corpus::{Regime, generate_column};
 use fearless_simd::{Level, Simd, SimdBase, dispatch, u8x16};
-use frse::{CodecConfig, FrseBlock, FrseCodec, SeedDictionary};
+use frse::{CodecConfig, EncodeOptions, FrseBlock, FrseCodec, SeedDictionary};
 use official_baselines::{OfficialFsst8, OfficialOnPair, flatten_rows};
 
 fn main() {
@@ -348,7 +348,7 @@ fn run_configs() {
             .iter()
             .map(|block| {
                 codec
-                    .encode_with_seed(block, &seed)
+                    .encode_with_options(block, EncodeOptions::new().with_seed(&seed))
                     .unwrap_or_else(|err| panic!("bench encode failed: {err}"))
             })
             .collect();

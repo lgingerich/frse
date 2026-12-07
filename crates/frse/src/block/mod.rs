@@ -22,7 +22,6 @@ mod query;
 mod radix_residual;
 mod wire;
 
-use encode::EncodeOptions;
 use radix_residual::{PackedResidual, RadixResidual, SkeletonResidual};
 
 use std::cmp::Ordering;
@@ -84,14 +83,61 @@ const _: () = assert!(PREFIX_DICTIONARY_PREFIXES_MAX <= u8::MAX as usize);
 
 /// Reusable encode/decode scratch workspace eliminating thread-local scratch allocations.
 ///
-/// Pass a `&mut CodecScratch` to [`FrseCodec::encode_with_scratch`],
-/// [`FrseCodec::encode_with_seed_and_scratch`], or [`FrseBlock::decode_all_with_scratch`]
+/// Pass a `&mut CodecScratch` through [`EncodeOptions::with_scratch`] or to
+/// [`FrseBlock::decode_all_with_scratch`]
 /// to keep thread-local storage at zero bytes and account scratch memory inside caller-managed
 /// memory pools (e.g. async runtimes or multi-tenant query engines).
 #[derive(Default)]
 pub struct CodecScratch {
     pub(super) symbol: SymbolScratchSlot,
     pub(super) prefix_decode: decode::PrefixDecodeScratchSlot,
+}
+
+/// Optional inputs for [`FrseCodec::encode_with_options`],
+/// [`FrseCodec::encode_nullable_with_options`], and [`FrseCodec::encode_offsets_with_options`].
+///
+/// ```
+/// use frse::{CodecScratch, EncodeOptions, FrseCodec};
+///
+/// let codec = FrseCodec::default();
+/// let mut scratch = CodecScratch::new();
+/// let rows: [&[u8]; 2] = [b"alpha", b"beta"];
+/// let block = codec.encode_with_options(&rows, EncodeOptions::new().with_scratch(&mut scratch))?;
+/// assert_eq!(block.row_count(), 2);
+/// # Ok::<(), frse::CodecError>(())
+/// ```
+#[derive(Debug, Default)]
+pub struct EncodeOptions<'a> {
+    seed: Option<&'a SeedDictionary>,
+    scratch: Option<&'a mut CodecScratch>,
+}
+
+impl<'a> EncodeOptions<'a> {
+    /// No seed, thread-local scratch.
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            seed: None,
+            scratch: None,
+        }
+    }
+
+    /// Reuse a pretrained column-level [`SeedDictionary`] when it covers the rows.
+    #[inline]
+    #[must_use]
+    pub const fn with_seed(mut self, seed: &'a SeedDictionary) -> Self {
+        self.seed = Some(seed);
+        self
+    }
+
+    /// Train symbols in a caller-owned [`CodecScratch`] instead of thread-local storage.
+    #[inline]
+    #[must_use]
+    pub const fn with_scratch(mut self, scratch: &'a mut CodecScratch) -> Self {
+        self.scratch = Some(scratch);
+        self
+    }
 }
 
 impl CodecScratch {
@@ -494,84 +540,22 @@ impl FrseCodec {
     /// [`BLOCK_ROWS_MAX`](crate::BLOCK_ROWS_MAX) or valid uncompressed bytes exceed
     /// [`BLOCK_UNCOMPRESSED_BYTES_MAX`](crate::BLOCK_UNCOMPRESSED_BYTES_MAX).
     pub fn encode(&self, rows: &[&[u8]]) -> Result<FrseBlock, CodecError> {
-        let rows_source = SliceRows::new(rows, None)?;
-        Ok(FrseBlock::encode_source(
-            rows_source,
-            EncodeOptions {
-                config: &self.config,
-                seed: None,
-                scratch: None,
-            },
-        ))
+        self.encode_with_options(rows, EncodeOptions::new())
     }
 
-    /// Encode a non-nullable block of string rows using a caller-owned reusable [`CodecScratch`]
-    /// (touching zero thread-local storage).
+    /// Encode a non-nullable block of string rows with an optional [`SeedDictionary`] and
+    /// [`CodecScratch`] ([`EncodeOptions`]).
     ///
     /// # Errors
     /// Returns [`CodecError::LimitExceeded`] if block dimensions exceed
     /// [`BLOCK_ROWS_MAX`](crate::BLOCK_ROWS_MAX) or
     /// [`BLOCK_UNCOMPRESSED_BYTES_MAX`](crate::BLOCK_UNCOMPRESSED_BYTES_MAX).
-    pub fn encode_with_scratch(
+    pub fn encode_with_options(
         &self,
         rows: &[&[u8]],
-        scratch: &mut CodecScratch,
+        options: EncodeOptions<'_>,
     ) -> Result<FrseBlock, CodecError> {
-        let rows_source = SliceRows::new(rows, None)?;
-        Ok(FrseBlock::encode_source(
-            rows_source,
-            EncodeOptions {
-                config: &self.config,
-                seed: None,
-                scratch: Some(&mut scratch.symbol),
-            },
-        ))
-    }
-
-    /// Encode a non-nullable block using a pretrained column-level [`SeedDictionary`].
-    ///
-    /// # Errors
-    /// Returns [`CodecError::LimitExceeded`] if block dimensions exceed
-    /// [`BLOCK_ROWS_MAX`](crate::BLOCK_ROWS_MAX) or
-    /// [`BLOCK_UNCOMPRESSED_BYTES_MAX`](crate::BLOCK_UNCOMPRESSED_BYTES_MAX).
-    pub fn encode_with_seed(
-        &self,
-        rows: &[&[u8]],
-        seed: &SeedDictionary,
-    ) -> Result<FrseBlock, CodecError> {
-        let rows_source = SliceRows::new(rows, None)?;
-        Ok(FrseBlock::encode_source(
-            rows_source,
-            EncodeOptions {
-                config: &self.config,
-                seed: Some(seed),
-                scratch: None,
-            },
-        ))
-    }
-
-    /// Encode a non-nullable block using a pretrained [`SeedDictionary`] and a caller-owned
-    /// reusable [`CodecScratch`] (touching zero thread-local storage).
-    ///
-    /// # Errors
-    /// Returns [`CodecError::LimitExceeded`] if block dimensions exceed
-    /// [`BLOCK_ROWS_MAX`](crate::BLOCK_ROWS_MAX) or
-    /// [`BLOCK_UNCOMPRESSED_BYTES_MAX`](crate::BLOCK_UNCOMPRESSED_BYTES_MAX).
-    pub fn encode_with_seed_and_scratch(
-        &self,
-        rows: &[&[u8]],
-        seed: &SeedDictionary,
-        scratch: &mut CodecScratch,
-    ) -> Result<FrseBlock, CodecError> {
-        let rows_source = SliceRows::new(rows, None)?;
-        Ok(FrseBlock::encode_source(
-            rows_source,
-            EncodeOptions {
-                config: &self.config,
-                seed: Some(seed),
-                scratch: Some(&mut scratch.symbol),
-            },
-        ))
+        self.encode_nullable_with_options(rows, None, options)
     }
 
     /// Encode a nullable block of string rows with an optional Arrow-compatible LSB-first
@@ -590,37 +574,22 @@ impl FrseCodec {
         rows: &[&[u8]],
         validity: Option<&[u8]>,
     ) -> Result<FrseBlock, CodecError> {
-        let rows_source = SliceRows::new(rows, validity)?;
-        Ok(FrseBlock::encode_source(
-            rows_source,
-            EncodeOptions {
-                config: &self.config,
-                seed: None,
-                scratch: None,
-            },
-        ))
+        self.encode_nullable_with_options(rows, validity, EncodeOptions::new())
     }
 
-    /// Encode a nullable block with optional [`SeedDictionary`] and optional [`CodecScratch`].
+    /// [`Self::encode_nullable`] with an optional [`SeedDictionary`] and [`CodecScratch`]
+    /// ([`EncodeOptions`]).
     ///
     /// # Errors
     /// Returns [`CodecError`] on invalid validity bitmap or exceeded block limits.
-    pub fn encode_nullable_with_seed_and_scratch(
+    pub fn encode_nullable_with_options(
         &self,
         rows: &[&[u8]],
         validity: Option<&[u8]>,
-        seed: Option<&SeedDictionary>,
-        scratch: Option<&mut CodecScratch>,
+        options: EncodeOptions<'_>,
     ) -> Result<FrseBlock, CodecError> {
         let rows_source = SliceRows::new(rows, validity)?;
-        Ok(FrseBlock::encode_source(
-            rows_source,
-            EncodeOptions {
-                config: &self.config,
-                seed,
-                scratch: scratch.map(|slot| &mut slot.symbol),
-            },
-        ))
+        Ok(FrseBlock::encode_source(rows_source, &self.config, options))
     }
 
     /// Zero-copy encode directly from an Arrow/DuckDB-style flat byte buffer and monotonic
@@ -640,39 +609,23 @@ impl FrseCodec {
         offsets: &[O],
         validity: Option<&[u8]>,
     ) -> Result<FrseBlock, CodecError> {
-        let rows_source = FlatRows::new(data, offsets, validity)?;
-        Ok(FrseBlock::encode_source(
-            rows_source,
-            EncodeOptions {
-                config: &self.config,
-                seed: None,
-                scratch: None,
-            },
-        ))
+        self.encode_offsets_with_options(data, offsets, validity, EncodeOptions::new())
     }
 
-    /// Zero-copy flat-buffer offset-array encode with optional [`SeedDictionary`] and optional
-    /// reusable [`CodecScratch`].
+    /// [`Self::encode_offsets`] with an optional [`SeedDictionary`] and [`CodecScratch`]
+    /// ([`EncodeOptions`]).
     ///
     /// # Errors
     /// Returns [`CodecError`] on invalid offsets/validity or exceeded block limits.
-    pub fn encode_offsets_with_seed_and_scratch<O: ColumnOffset>(
+    pub fn encode_offsets_with_options<O: ColumnOffset>(
         &self,
         data: &[u8],
         offsets: &[O],
         validity: Option<&[u8]>,
-        seed: Option<&SeedDictionary>,
-        scratch: Option<&mut CodecScratch>,
+        options: EncodeOptions<'_>,
     ) -> Result<FrseBlock, CodecError> {
         let rows_source = FlatRows::new(data, offsets, validity)?;
-        Ok(FrseBlock::encode_source(
-            rows_source,
-            EncodeOptions {
-                config: &self.config,
-                seed,
-                scratch: scratch.map(|slot| &mut slot.symbol),
-            },
-        ))
+        Ok(FrseBlock::encode_source(rows_source, &self.config, options))
     }
 }
 

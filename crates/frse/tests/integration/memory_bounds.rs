@@ -6,7 +6,8 @@ use std::ops::Bound;
 
 use frse::{
     AnchorMode, CodecConfig, CodecError, CodecScratch, DECODE_BUFFER_PADDING, DecodeLimits,
-    FrseBlock, FrseBlockRef, FrseCodec, ReadOptions, ResidualMode, RowError, SeedDictionary,
+    EncodeOptions, FrseBlock, FrseBlockRef, FrseCodec, ReadOptions, ResidualMode, RowError,
+    SeedDictionary,
 };
 
 fn decode_bitmap(bitmap: &[u64], num_rows: usize) -> Vec<bool> {
@@ -749,7 +750,9 @@ fn read_options_and_decode_limits_reject_bombs_and_enforce_boundaries() {
 
     // 3. Combined external SeedDictionary + DecodeLimits via ReadOptions.
     let seed = SeedDictionary::train(&framed_slices, &CodecConfig::default());
-    let seeded_block = codec.encode_with_seed(&framed_slices, &seed).unwrap();
+    let seeded_block = codec
+        .encode_with_options(&framed_slices, EncodeOptions::new().with_seed(&seed))
+        .unwrap();
     let seeded_wire = seeded_block.to_bytes();
     let seeded_total = seeded_block.total_raw_bytes();
 

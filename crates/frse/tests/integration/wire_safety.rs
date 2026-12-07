@@ -1,7 +1,7 @@
 use crate::corpus::{Regime, generate_column};
 use frse::{
-    AnchorMode, CodecConfig, CodecError, FrseBlock, FrseCodec, ReadOptions, ResidualMode,
-    SeedDictionary,
+    AnchorMode, CodecConfig, CodecError, EncodeOptions, FrseBlock, FrseCodec, ReadOptions,
+    ResidualMode, SeedDictionary,
 };
 
 fn configs() -> [CodecConfig; 3] {
@@ -116,7 +116,7 @@ fn sample_wires(rows_per_block: usize) -> Vec<(String, Vec<u8>, Option<SeedDicti
         let config = CodecConfig::default();
         let seed = SeedDictionary::train(&rows, &config);
         let block = FrseCodec::with_config(config)
-            .encode_with_seed(slice, &seed)
+            .encode_with_options(slice, EncodeOptions::new().with_seed(&seed))
             .unwrap();
         if block.uses_external_seed() {
             wires.push((format!("{regime:?}/seeded"), block.to_bytes(), Some(seed)));
@@ -334,7 +334,9 @@ fn rejects_missing_and_mismatched_external_seed() {
     let config = CodecConfig::default();
     let seed = SeedDictionary::train(sample, &config);
     let codec = FrseCodec::with_config(config);
-    let block = codec.encode_with_seed(sample, &seed).unwrap();
+    let block = codec
+        .encode_with_options(sample, EncodeOptions::new().with_seed(&seed))
+        .unwrap();
     assert!(block.uses_external_seed());
 
     let wire = block.to_bytes();

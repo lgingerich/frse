@@ -167,7 +167,7 @@ FRSE's general-purpose compressor ([`src/codecs/symbol/`](../crates/frse/src/cod
    - **`SymWidth::U8`** (`<= 256` symbols, `1 byte/token`): `table16` is `256 × 16B = 4 KB` (fits comfortably inside L1 data cache!).
    - **`SymWidth::U12`** (`<= 4096` symbols, `1.5 bytes/token`): `table16` is `4096 × 16B = 64 KB` (L2-resident), packing 2 tokens into 3 bytes **continuously across row boundaries** with zero per-row alignment padding (`offsets` stores *token* indices, not byte offsets).
    - `U8` is preferred unless `U12` beats `U8`'s estimated total wire bytes (dictionary + payload) by **more than 3%** (and `config.allow_u12` is true).
-5. **Optional Cross-Page `SeedDictionary`:** For many small pages (e.g., 64 KB Parquet pages), a single column-level `SeedDictionary` can be pretrained once and passed to `encode_with_seed`. If it covers every byte in the block, the block writes only an **8-byte FNV-1a fingerprint** instead of an inline dictionary.
+5. **Optional Cross-Page `SeedDictionary`:** For many small pages (e.g., 64 KB Parquet pages), a single column-level `SeedDictionary` can be pretrained once and passed via `EncodeOptions::with_seed`. If it covers every byte in the block, the block writes only an **8-byte FNV-1a fingerprint** instead of an inline dictionary.
 
 #### `5: Raw` — Uncompressed Fallback
 Stores literal residual bytes verbatim with zero compression overhead whenever no other mode strictly reduces wire size.

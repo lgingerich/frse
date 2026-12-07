@@ -1,6 +1,6 @@
 use frse::{
-    AnchorMode, CodecConfig, CodecError, FrseBlock, FrseBlockRef, FrseCodec, ReadOptions,
-    ResidualMode, SeedDictionary, verify_block_checksum,
+    AnchorMode, CodecConfig, CodecError, EncodeOptions, FrseBlock, FrseBlockRef, FrseCodec,
+    ReadOptions, ResidualMode, SeedDictionary, verify_block_checksum,
 };
 
 fn hex_decode(hex: &str) -> Vec<u8> {
@@ -208,7 +208,7 @@ fn frse_block_ref_zero_copy_fast_paths_and_full_parity() {
     assert_ne!(fingerprint >> 64, 0); // genuine 128-bit fingerprint
 
     let seeded_block = FrseCodec::with_config(config)
-        .encode_with_seed(&text_refs, &seed)
+        .encode_with_options(&text_refs, EncodeOptions::new().with_seed(&seed))
         .unwrap();
     assert!(seeded_block.uses_external_seed());
     let seeded_wire = seeded_block.to_bytes();

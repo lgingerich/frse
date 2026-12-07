@@ -1,7 +1,7 @@
 use crate::corpus::{Regime, generate_column};
 use frse::{
-    AnchorMode, CodecConfig, CodecError, FrseBlock, FrseCodec, ReadOptions, ResidualMode,
-    SeedDictionary, SymbolWidth,
+    AnchorMode, CodecConfig, CodecError, EncodeOptions, FrseBlock, FrseCodec, ReadOptions,
+    ResidualMode, SeedDictionary, SymbolWidth,
 };
 
 fn test_configs() -> [CodecConfig; 3] {
@@ -315,7 +315,9 @@ fn seed_dictionary_train_wire_and_roundtrip() {
             assert_eq!(seed_roundtrip.symbol_width(), seed.symbol_width());
 
             let codec = FrseCodec::with_config(config);
-            let block = codec.encode_with_seed(page, &seed).unwrap();
+            let block = codec
+                .encode_with_options(page, EncodeOptions::new().with_seed(&seed))
+                .unwrap();
             verify_block_roundtrip_and_queries(&block, page, Some(&seed_roundtrip));
         }
     }
@@ -647,7 +649,9 @@ fn prefix_mode_with_unused_external_seed_roundtrip() {
         })
         .collect();
     let pdict_refs: Vec<&[u8]> = pdict_rows.iter().map(Vec::as_slice).collect();
-    let pdict_block = codec.encode_with_seed(&pdict_refs, &seed).unwrap();
+    let pdict_block = codec
+        .encode_with_options(&pdict_refs, EncodeOptions::new().with_seed(&seed))
+        .unwrap();
     assert_eq!(pdict_block.anchor_mode(), AnchorMode::PrefixDictionary);
     verify_block_roundtrip_and_queries(&pdict_block, &pdict_refs, Some(&seed));
 
@@ -665,7 +669,9 @@ fn prefix_mode_with_unused_external_seed_roundtrip() {
         })
         .collect();
     let stride8_refs: Vec<&[u8]> = stride8_rows.iter().map(Vec::as_slice).collect();
-    let stride8_block = codec.encode_with_seed(&stride8_refs, &seed).unwrap();
+    let stride8_block = codec
+        .encode_with_options(&stride8_refs, EncodeOptions::new().with_seed(&seed))
+        .unwrap();
     assert_eq!(stride8_block.anchor_mode(), AnchorMode::Stride8Prefix);
     verify_block_roundtrip_and_queries(&stride8_block, &stride8_refs, Some(&seed));
 }

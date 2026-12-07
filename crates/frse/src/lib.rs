@@ -56,8 +56,8 @@ mod util;
 
 pub use block::{
     AnchorMode, AsciiCaseInsensitiveCollation, BinaryCollation, CodecScratch, Collation, CompareOp,
-    FrseBlock, FrseBlockRef, FrseCodec, ReadOptions, ResidualMode, WholeDictionaryExport,
-    release_thread_scratch, verify_block_checksum,
+    EncodeOptions, FrseBlock, FrseBlockRef, FrseCodec, ReadOptions, ResidualMode,
+    WholeDictionaryExport, release_thread_scratch, verify_block_checksum,
 };
 pub use codecs::symbol::{SeedDictionary, SymbolWidth};
 pub use config::{

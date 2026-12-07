@@ -21,8 +21,8 @@ use std::sync::{Arc, OnceLock};
 
 use select::{AnchorChoice, WholeDictionaryCandidate, collect_anchor_sample, select_anchor_mode};
 
-use super::{BlockData, FrseBlock, ResidualData};
-use crate::codecs::symbol::{SeedDictionary, SymbolScratchSlot, SymbolTable};
+use super::{BlockData, EncodeOptions, FrseBlock, ResidualData};
+use crate::codecs::symbol::{SeedDictionary, SymbolTable};
 use crate::config::CodecConfig;
 use crate::util::input::RowSource;
 use crate::util::narrow;
@@ -40,16 +40,6 @@ const ANCHOR_TRAINING_BYTES_MIN: usize = 128;
 pub(super) struct EncodeSettings<'a> {
     pub(super) config: &'a CodecConfig,
     pub(super) seed: Option<&'a SeedDictionary>,
-}
-
-/// Inputs for one [`FrseBlock::encode_source`] call, built with named fields so every call site
-/// states which optional inputs it passes.
-pub(super) struct EncodeOptions<'a> {
-    pub(super) config: &'a CodecConfig,
-    /// Cross-page symbol dictionary, reused when it covers the rows.
-    pub(super) seed: Option<&'a SeedDictionary>,
-    /// Caller-owned symbol training scratch; `None` trains with the thread-local slot.
-    pub(super) scratch: Option<&'a mut SymbolScratchSlot>,
 }
 
 /// Ownership helper to extract canonical validity bytes out of a validated `RowSource`.
@@ -76,13 +66,11 @@ impl<'a, O: crate::util::input::ColumnOffset> OwnedRowSource<'a>
 impl FrseBlock {
     pub(super) fn encode_source<'a, R: OwnedRowSource<'a>>(
         rows: R,
+        config: &CodecConfig,
         options: EncodeOptions<'_>,
     ) -> Self {
-        let EncodeOptions {
-            config,
-            seed,
-            mut scratch,
-        } = options;
+        let EncodeOptions { seed, scratch } = options;
+        let mut scratch = scratch.map(|codec_scratch| &mut codec_scratch.symbol);
         let settings = EncodeSettings { config, seed };
         let row_count = rows.len();
 

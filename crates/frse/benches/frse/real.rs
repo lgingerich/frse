@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use arrow_array::{Array, LargeStringArray, StringArray, StringViewArray};
-use frse::{CodecConfig, FrseBlock, FrseCodec, SeedDictionary};
+use frse::{CodecConfig, EncodeOptions, FrseBlock, FrseCodec, SeedDictionary};
 use official_baselines::{OfficialFsst8, OfficialFsst12, OfficialOnPair, flatten_rows};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
@@ -325,11 +325,10 @@ fn bench_frse(
         let enc = if let Some(ref sd) = seed
             && block_idx > 0
         {
-            codec.encode_nullable_with_seed_and_scratch(
+            codec.encode_nullable_with_options(
                 &blk.rows,
                 blk.validity.as_deref(),
-                Some(sd),
-                None,
+                EncodeOptions::new().with_seed(sd),
             )
         } else {
             codec.encode_nullable(&blk.rows, blk.validity.as_deref())

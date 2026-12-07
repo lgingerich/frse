@@ -1,8 +1,8 @@
 use crate::corpus::{Regime, generate_column};
 use crate::roundtrip::verify_block_roundtrip_and_queries;
 use frse::{
-    AnchorMode, CodecConfig, CodecScratch, FrseBlock, FrseCodec, ResidualMode, SeedDictionary,
-    SymbolWidth, release_thread_scratch,
+    AnchorMode, CodecConfig, CodecScratch, EncodeOptions, FrseBlock, FrseCodec, ResidualMode,
+    SeedDictionary, SymbolWidth, release_thread_scratch,
 };
 
 /// 1.C: Wire accounting for `Symbol` vs `Raw` must include compact token-offset arrays and the exact
@@ -137,8 +137,12 @@ fn u12_seed_dictionary_covers_unseen_binary_bytes_on_future_pages() {
     let page_refs: Vec<&[u8]> = page_storage.iter().map(Vec::as_slice).collect();
 
     let codec = FrseCodec::with_config(config);
-    let block1 = codec.encode_with_seed(&page_refs, &seed).unwrap();
-    let block2 = codec.encode_with_seed(&page_refs, &roundtrip_seed).unwrap();
+    let block1 = codec
+        .encode_with_options(&page_refs, EncodeOptions::new().with_seed(&seed))
+        .unwrap();
+    let block2 = codec
+        .encode_with_options(&page_refs, EncodeOptions::new().with_seed(&roundtrip_seed))
+        .unwrap();
     assert!(block1.uses_external_seed());
     assert!(block2.uses_external_seed());
     assert_eq!(block1.to_bytes(), block2.to_bytes());
@@ -167,7 +171,9 @@ fn whole_dict_uses_external_seed_dictionary_when_profitable() {
     let config = CodecConfig::default();
     let seed = SeedDictionary::train(&row_refs, &config);
     let codec = FrseCodec::with_config(config);
-    let block = codec.encode_with_seed(&row_refs, &seed).unwrap();
+    let block = codec
+        .encode_with_options(&row_refs, EncodeOptions::new().with_seed(&seed))
+        .unwrap();
 
     assert_eq!(block.anchor_mode(), AnchorMode::WholeDictionary);
     assert!(block.uses_external_seed());
@@ -184,7 +190,7 @@ fn whole_dict_uses_external_seed_dictionary_when_profitable() {
     );
 }
 
-/// 1.F: Explicit `CodecScratch` (`encode_with_scratch`, `encode_with_seed_and_scratch`,
+/// 1.F: Explicit `CodecScratch` (`EncodeOptions::with_scratch`, with and without a seed,
 /// `decode_all_with_scratch`) and `release_thread_scratch()` produce bit-exact results across
 /// every anchor mode.
 #[test]
@@ -199,11 +205,13 @@ fn explicit_codec_scratch_and_tls_release_are_bit_exact() {
         let sample = &rows[..rows.len().min(400)];
 
         let block_tls = codec.encode(sample).unwrap();
-        let block_explicit = codec.encode_with_scratch(sample, &mut scratch).unwrap();
+        let block_explicit = codec
+            .encode_with_options(sample, EncodeOptions::new().with_scratch(&mut scratch))
+            .unwrap();
         assert_eq!(
             block_tls.to_bytes(),
             block_explicit.to_bytes(),
-            "{regime:?}: encode_with_scratch must be bit-exact with encode"
+            "{regime:?}: encode_with_options(scratch) must be bit-exact with encode"
         );
 
         let mut decoded_tls = Vec::new();
@@ -221,14 +229,21 @@ fn explicit_codec_scratch_and_tls_release_are_bit_exact() {
         assert_eq!(offsets_tls, offsets_scratch);
 
         let seed = SeedDictionary::train(sample, &config);
-        let block_seed_tls = codec.encode_with_seed(sample, &seed).unwrap();
+        let block_seed_tls = codec
+            .encode_with_options(sample, EncodeOptions::new().with_seed(&seed))
+            .unwrap();
         let block_seed_scratch = codec
-            .encode_with_seed_and_scratch(sample, &seed, &mut scratch)
+            .encode_with_options(
+                sample,
+                EncodeOptions::new()
+                    .with_seed(&seed)
+                    .with_scratch(&mut scratch),
+            )
             .unwrap();
         assert_eq!(
             block_seed_tls.to_bytes(),
             block_seed_scratch.to_bytes(),
-            "{regime:?}: encode_with_seed_and_scratch must be bit-exact"
+            "{regime:?}: encode_with_options(seed, scratch) must be bit-exact"
         );
     }
 
@@ -250,7 +265,9 @@ fn codec_scratch_allocates_lazily_only_on_first_use() {
     assert!(format!("{scratch:?}").contains("prefix_decode_allocated: false"));
 
     let codec = FrseCodec::default();
-    let empty_block = codec.encode_with_scratch(&[], &mut scratch).unwrap();
+    let empty_block = codec
+        .encode_with_options(&[], EncodeOptions::new().with_scratch(&mut scratch))
+        .unwrap();
     let mut decoded_data = Vec::new();
     let mut offsets = Vec::new();
     empty_block.decode_all_with_scratch(&mut decoded_data, &mut offsets, &mut scratch);
@@ -260,7 +277,10 @@ fn codec_scratch_allocates_lazily_only_on_first_use() {
     // Fast-path WholeDictionary (constant run) touches neither SymbolTrainScratch nor PrefixDecodeScratch.
     let constant_rows = vec![b"steady_state_value".as_slice(); 512];
     let whole_dict_block = codec
-        .encode_with_scratch(&constant_rows, &mut scratch)
+        .encode_with_options(
+            &constant_rows,
+            EncodeOptions::new().with_scratch(&mut scratch),
+        )
         .unwrap();
     assert_eq!(whole_dict_block.anchor_mode(), AnchorMode::WholeDictionary);
     whole_dict_block.decode_all_with_scratch(&mut decoded_data, &mut offsets, &mut scratch);
@@ -270,7 +290,9 @@ fn codec_scratch_allocates_lazily_only_on_first_use() {
     // SortedUrls uses Stride8Prefix + Symbol -> lazily allocates both buffers on demand.
     let urls = generate_column(Regime::SortedUrls, 64 * 1024);
     let url_rows = urls.rows();
-    let url_block = codec.encode_with_scratch(&url_rows, &mut scratch).unwrap();
+    let url_block = codec
+        .encode_with_options(&url_rows, EncodeOptions::new().with_scratch(&mut scratch))
+        .unwrap();
     assert!(format!("{scratch:?}").contains("symbol_allocated: true"));
     url_block.decode_all_with_scratch(&mut decoded_data, &mut offsets, &mut scratch);
     assert!(format!("{scratch:?}").contains("prefix_decode_allocated: true"));

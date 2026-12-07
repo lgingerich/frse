@@ -36,7 +36,7 @@ use arrow_array::{
 use arrow_buffer::{BooleanBuffer, Buffer, NullBuffer, OffsetBuffer, ScalarBuffer};
 use arrow_schema::ArrowError;
 use frse::{
-    CodecError, ColumnOffset, FrseBlock, FrseCodec, RowError, SeedDictionary, WholeDictionaryExport,
+    CodecError, ColumnOffset, EncodeOptions, FrseBlock, FrseCodec, RowError, WholeDictionaryExport,
 };
 
 /// Error returned when converting an [`FrseBlock`] into an Arrow array.
@@ -147,34 +147,34 @@ pub trait FrseCodecArrowExt: sealed::Sealed {
     /// Returns [`CodecError`] if the array exceeds block limits (`> 4 GiB`) or has invalid
     /// offsets.
     fn encode_arrow<A: ArrowByteArray>(&self, array: &A) -> Result<FrseBlock, CodecError> {
-        self.encode_arrow_with_seed(array, None)
+        self.encode_arrow_with_options(array, EncodeOptions::new())
     }
 
-    /// Encode an Arrow byte/string array using an optional external [`SeedDictionary`].
+    /// [`Self::encode_arrow`] with an optional external [`SeedDictionary`](frse::SeedDictionary) and
+    /// [`CodecScratch`](frse::CodecScratch) ([`EncodeOptions`]).
     ///
     /// # Errors
     /// Returns [`CodecError`] if the array exceeds block limits (`> 4 GiB`) or has invalid
     /// offsets.
-    fn encode_arrow_with_seed<A: ArrowByteArray>(
+    fn encode_arrow_with_options<A: ArrowByteArray>(
         &self,
         array: &A,
-        seed: Option<&SeedDictionary>,
+        options: EncodeOptions<'_>,
     ) -> Result<FrseBlock, CodecError>;
 }
 
 impl FrseCodecArrowExt for FrseCodec {
-    fn encode_arrow_with_seed<A: ArrowByteArray>(
+    fn encode_arrow_with_options<A: ArrowByteArray>(
         &self,
         array: &A,
-        seed: Option<&SeedDictionary>,
+        options: EncodeOptions<'_>,
     ) -> Result<FrseBlock, CodecError> {
         let validity = extract_arrow_validity(array.nulls(), array.len());
-        self.encode_offsets_with_seed_and_scratch(
+        self.encode_offsets_with_options(
             array.flat_values(),
             array.flat_offsets(),
             validity.as_deref(),
-            seed,
-            None,
+            options,
         )
     }
 }

@@ -10,8 +10,8 @@
 //! inputs.
 
 use frse::{
-    CodecConfig, CodecScratch, DECODE_BUFFER_PADDING, FrseBlock, FrseBlockRef, FrseCodec,
-    ReadOptions, SeedDictionary,
+    CodecConfig, CodecScratch, DECODE_BUFFER_PADDING, EncodeOptions, FrseBlock, FrseBlockRef,
+    FrseCodec, ReadOptions, SeedDictionary,
 };
 use libfuzzer_sys::arbitrary::{Result, Unstructured};
 use libfuzzer_sys::fuzz_target;
@@ -178,11 +178,12 @@ impl Case {
             let seeded = self.encode_offsets(&codec, validity.as_deref(), Some(&trained));
             let mut scratch = CodecScratch::new();
             let seeded_slices = codec
-                .encode_nullable_with_seed_and_scratch(
+                .encode_nullable_with_options(
                     &row_slices,
                     validity.as_deref(),
-                    Some(&trained),
-                    Some(&mut scratch),
+                    EncodeOptions::new()
+                        .with_seed(&trained)
+                        .with_scratch(&mut scratch),
                 )
                 .expect("column is within block limits");
             assert_eq!(seeded.to_bytes(), seeded_slices.to_bytes());
@@ -209,36 +210,22 @@ impl Case {
         }));
         // A fresh scratch here and none in `encode_nullable` checks that scratch reuse is invisible.
         let mut scratch = CodecScratch::new();
+        let mut options = EncodeOptions::new().with_scratch(&mut scratch);
+        if let Some(seed) = seed {
+            options = options.with_seed(seed);
+        }
         let result = match self.offset_width {
             OffsetWidth::I32 => {
                 let offsets: Vec<i32> = ends.iter().map(|&end| end as i32).collect();
-                codec.encode_offsets_with_seed_and_scratch(
-                    &data,
-                    &offsets,
-                    validity,
-                    seed,
-                    Some(&mut scratch),
-                )
+                codec.encode_offsets_with_options(&data, &offsets, validity, options)
             }
             OffsetWidth::U32 => {
                 let offsets: Vec<u32> = ends.iter().map(|&end| end as u32).collect();
-                codec.encode_offsets_with_seed_and_scratch(
-                    &data,
-                    &offsets,
-                    validity,
-                    seed,
-                    Some(&mut scratch),
-                )
+                codec.encode_offsets_with_options(&data, &offsets, validity, options)
             }
             OffsetWidth::I64 => {
                 let offsets: Vec<i64> = ends.iter().map(|&end| end as i64).collect();
-                codec.encode_offsets_with_seed_and_scratch(
-                    &data,
-                    &offsets,
-                    validity,
-                    seed,
-                    Some(&mut scratch),
-                )
+                codec.encode_offsets_with_options(&data, &offsets, validity, options)
             }
         };
         result.expect("column is within block limits")
