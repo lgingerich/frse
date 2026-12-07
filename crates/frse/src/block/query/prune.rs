@@ -13,6 +13,7 @@ use crate::codecs::mini_block::{GroupKind, MINI_BLOCK_ROWS, MiniBlockIds, group_
 use crate::util::bitmap::{is_valid_bit, validity_word};
 use crate::util::bytes::next_prefix_upper_bound;
 use crate::util::narrow;
+use crate::util::scratch::{BOUND_SCRATCH, with_scratch};
 
 impl FrseBlock {
     /// Minimum non-null value in this block under unsigned byte lexicographic order (`None` if the
@@ -253,11 +254,13 @@ impl FrseBlock {
                 _ => {}
             }
         }
-        let upper = next_prefix_upper_bound(prefix);
-        self.might_contain_range(
-            Bound::Included(prefix),
-            upper.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
-        )
+        with_scratch(&BOUND_SCRATCH, |bound_buffer| {
+            let upper = next_prefix_upper_bound(prefix, bound_buffer);
+            self.might_contain_range(
+                Bound::Included(prefix),
+                upper.map_or(Bound::Unbounded, Bound::Excluded),
+            )
+        })
     }
 
     /// Block-level substring pruning predicate with **zero false negatives**: returns `false` only

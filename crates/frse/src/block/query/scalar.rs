@@ -4,8 +4,8 @@
 use std::cmp::Ordering;
 
 use super::super::radix_residual::SuffixPlacement;
-use super::super::{BlockData, FrseBlock, ResidualData, raw_row_span, row_len};
-use crate::codecs::mini_block::{GroupKind, MINI_BLOCK_ROWS, group_row_count};
+use super::super::{AnchorTable, BlockData, FrseBlock, ResidualData, raw_row_span, row_len};
+use crate::codecs::mini_block::{GroupKind, MINI_BLOCK_ROWS, MiniBlockIds, group_row_count};
 use crate::codecs::symbol::{
     symbol_early_exit_compare, symbol_early_exit_ends_with, symbol_early_exit_eq,
     symbol_early_exit_starts_with, symbol_streams_eq,
@@ -14,6 +14,7 @@ use crate::errors::RowError;
 use crate::util::bitmap::{is_valid_bit, validity_word, word_tail_mask};
 use crate::util::bytes::{fnv1a_64, slice_contains};
 use crate::util::narrow;
+use crate::util::scratch::{ANCHOR_HASH_SCRATCH, with_scratch};
 
 /// Target byte pattern for matching the suffix of a framed residual slice.
 enum ResidualSuffixTarget<'a> {
@@ -87,19 +88,6 @@ impl FrseBlock {
     /// Inner equality check assuming `row_id` is known non-null.
     #[inline]
     pub(super) fn eq_valid(&self, row_id: usize, needle: &[u8]) -> bool {
-        let mut scratch = Vec::new();
-        self.eq_valid_buffer(row_id, needle, &mut scratch)
-    }
-
-    /// Inner equality check reusing a caller-owned scratch buffer if a long exception row must be
-    /// decoded.
-    #[inline]
-    pub(super) fn eq_valid_buffer(
-        &self,
-        row_id: usize,
-        needle: &[u8],
-        scratch_buffer: &mut Vec<u8>,
-    ) -> bool {
         if self.row_byte_len(row_id) != needle.len() {
             return false;
         }
@@ -149,9 +137,7 @@ impl FrseBlock {
                         if let Some(matched) = radix.row_eq(row_id, remaining) {
                             matched
                         } else {
-                            self.with_decoded_valid_row_buffer(row_id, scratch_buffer, |decoded| {
-                                decoded == needle
-                            })
+                            self.with_decoded_valid_row(row_id, |decoded| decoded == needle)
                         }
                     }
                 }
@@ -241,9 +227,7 @@ impl FrseBlock {
                         }
                     }
                 }
-                self.with_decoded_valid_row(left_row_id, |left_row| {
-                    self.with_decoded_valid_row(right_row_id, |right_row| left_row == right_row)
-                })
+                self.with_decoded_valid_row_pair(left_row_id, right_row_id, <[u8]>::eq)
             }
         }
     }
@@ -309,11 +293,7 @@ impl FrseBlock {
 
         match &self.data {
             BlockData::WholeDictionary { anchors, ids, .. } => {
-                let mut anchor_hashes = Vec::with_capacity(anchors.count());
-                for anchor_index in 0..anchors.count() {
-                    anchor_hashes.push(hasher(anchors.slice(anchor_index)));
-                }
-                broadcast_whole_dictionary_hashes(&anchor_hashes, ids, row_count, validity, output);
+                hash_whole_dictionary_with(anchors, ids, row_count, validity, output, hasher);
             }
             BlockData::Framed {
                 prefix: None,
@@ -341,17 +321,13 @@ impl FrseBlock {
                 } else {
                     0
                 };
-                if let Some(validity_bytes) = validity {
-                    for row_index in 0..row_count {
-                        output.push(if is_valid_bit(Some(validity_bytes), row_index) {
-                            empty_hash
-                        } else {
-                            0
-                        });
+                output.extend((0..row_count).map(|row_index| {
+                    if is_valid_bit(validity, row_index) {
+                        empty_hash
+                    } else {
+                        0
                     }
-                } else {
-                    output.resize(row_count, empty_hash);
-                }
+                }));
             }
             BlockData::Framed {
                 row_out_offsets, ..
@@ -380,17 +356,6 @@ impl FrseBlock {
 
     #[inline]
     pub(super) fn starts_with_valid(&self, row_id: usize, prefix_needle: &[u8]) -> bool {
-        let mut scratch = Vec::new();
-        self.starts_with_valid_buffer(row_id, prefix_needle, &mut scratch)
-    }
-
-    #[inline]
-    pub(super) fn starts_with_valid_buffer(
-        &self,
-        row_id: usize,
-        prefix_needle: &[u8],
-        scratch_buffer: &mut Vec<u8>,
-    ) -> bool {
         if prefix_needle.is_empty() {
             return true;
         }
@@ -438,7 +403,7 @@ impl FrseBlock {
                         if let Some(matched) = radix.row_starts_with(row_id, remaining) {
                             matched
                         } else {
-                            self.with_decoded_valid_row_buffer(row_id, scratch_buffer, |decoded| {
+                            self.with_decoded_valid_row(row_id, |decoded| {
                                 decoded.starts_with(prefix_needle)
                             })
                         }
@@ -460,17 +425,6 @@ impl FrseBlock {
 
     #[inline]
     pub(super) fn ends_with_valid(&self, row_id: usize, suffix_needle: &[u8]) -> bool {
-        let mut scratch = Vec::new();
-        self.ends_with_valid_buffer(row_id, suffix_needle, &mut scratch)
-    }
-
-    #[inline]
-    pub(super) fn ends_with_valid_buffer(
-        &self,
-        row_id: usize,
-        suffix_needle: &[u8],
-        scratch_buffer: &mut Vec<u8>,
-    ) -> bool {
         if suffix_needle.is_empty() {
             return true;
         }
@@ -500,7 +454,6 @@ impl FrseBlock {
                             suffix: suffix_needle,
                             start_offset: narrow(residual_len - suffix_needle.len()),
                         },
-                        scratch_buffer,
                     )
                 } else {
                     let needed_prefix_len = suffix_needle.len() - residual_len;
@@ -519,7 +472,6 @@ impl FrseBlock {
                             residual_bytes: remaining_suffix,
                             full_suffix: suffix_needle,
                         },
-                        scratch_buffer,
                     )
                 }
             }
@@ -532,7 +484,6 @@ impl FrseBlock {
         row_out_offsets: &[u32],
         row_id: usize,
         target: ResidualSuffixTarget<'_>,
-        scratch_buffer: &mut Vec<u8>,
     ) -> bool {
         let full_suffix = target.full_suffix();
         let (target_bytes, placement) = match target {
@@ -585,9 +536,7 @@ impl FrseBlock {
                 if let Some(matched) = radix.row_matches_suffix(row_id, target_bytes, placement) {
                     matched
                 } else {
-                    self.with_decoded_valid_row_buffer(row_id, scratch_buffer, |decoded| {
-                        decoded.ends_with(full_suffix)
-                    })
+                    self.with_decoded_valid_row(row_id, |decoded| decoded.ends_with(full_suffix))
                 }
             }
         }
@@ -607,17 +556,6 @@ impl FrseBlock {
 
     #[inline]
     pub(super) fn compare_bound_valid(&self, row_id: usize, bound: &[u8]) -> Ordering {
-        let mut scratch = Vec::new();
-        self.compare_bound_valid_buffer(row_id, bound, &mut scratch)
-    }
-
-    #[inline]
-    pub(super) fn compare_bound_valid_buffer(
-        &self,
-        row_id: usize,
-        bound: &[u8],
-        scratch_buffer: &mut Vec<u8>,
-    ) -> Ordering {
         match &self.data {
             BlockData::WholeDictionary { anchors, ids, .. } => {
                 anchors.slice(ids.get(row_id) as usize).cmp(bound)
@@ -667,9 +605,7 @@ impl FrseBlock {
                         {
                             order
                         } else {
-                            self.with_decoded_valid_row_buffer(row_id, scratch_buffer, |decoded| {
-                                decoded.cmp(bound)
-                            })
+                            self.with_decoded_valid_row(row_id, |decoded| decoded.cmp(bound))
                         }
                     }
                 }
@@ -741,11 +677,10 @@ impl FrseBlock {
         if let BlockData::WholeDictionary { ids, .. } = &self.data {
             return Ok(Some(ids.get(left_row_index).cmp(&ids.get(right_row_index))));
         }
-        Ok(Some(self.with_decoded_valid_row(
+        Ok(Some(self.with_decoded_valid_row_pair(
             left_row_index,
-            |left_row| {
-                self.with_decoded_valid_row(right_row_index, |right_row| left_row.cmp(right_row))
-            },
+            right_row_index,
+            <[u8]>::cmp,
         )))
     }
 
@@ -775,10 +710,28 @@ impl FrseBlock {
     }
 }
 
+/// Hash each `WholeDictionary` anchor once with `hasher` and broadcast the hashes to all
+/// `row_count` rows (`0` for `NULL` rows).
+fn hash_whole_dictionary_with(
+    anchors: &AnchorTable,
+    ids: &MiniBlockIds,
+    row_count: usize,
+    validity: Option<&[u8]>,
+    output: &mut Vec<u64>,
+    mut hasher: impl FnMut(&[u8]) -> u64,
+) {
+    with_scratch(&ANCHOR_HASH_SCRATCH, |anchor_hashes| {
+        anchor_hashes.clear();
+        anchor_hashes
+            .extend((0..anchors.count()).map(|anchor_index| hasher(anchors.slice(anchor_index))));
+        broadcast_whole_dictionary_hashes(anchor_hashes, ids, row_count, validity, output);
+    });
+}
+
 /// Broadcast per-anchor 64-bit hashes across all 64-row mini-blocks (`0` for `NULL` rows).
 fn broadcast_whole_dictionary_hashes(
     anchor_hashes: &[u64],
-    ids: &crate::codecs::mini_block::MiniBlockIds,
+    ids: &MiniBlockIds,
     row_count: usize,
     validity: Option<&[u8]>,
     out: &mut Vec<u64>,

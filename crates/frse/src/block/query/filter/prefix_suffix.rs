@@ -16,12 +16,13 @@ use crate::codecs::radix::{
     SkeletonTemplate,
 };
 use crate::codecs::symbol::{
-    SymbolStream, TokenVerdicts, scan_symbol_verdicts, symbol_early_exit_ends_with,
-    symbol_early_exit_starts_with,
+    SymbolStream, TokenVerdicts, VERDICT_SCRATCH, scan_symbol_verdicts,
+    symbol_early_exit_ends_with, symbol_early_exit_starts_with,
 };
 use crate::errors::RowError;
 use crate::util::bitmap::{ActiveRows, BITMAP_WORD_BITS, set_bit};
 use crate::util::bytes::{lcp_len, next_prefix_upper_bound};
+use crate::util::scratch::{BOUND_SCRATCH, with_scratch};
 
 impl FrseBlock {
     /// Vectorized compressed-domain prefix filter (`row.starts_with(prefix)`) with optional
@@ -46,15 +47,18 @@ impl FrseBlock {
         }
         let (prefix, row_out_offsets, residuals) = match &self.data {
             BlockData::WholeDictionary { anchors, ids, .. } => {
-                let upper = next_prefix_upper_bound(prefix_needle);
-                filter_id_range_whole_dictionary(
-                    ids,
-                    anchors.count(),
+                let id_range = with_scratch(&BOUND_SCRATCH, |bound_buffer| {
+                    let upper = next_prefix_upper_bound(prefix_needle, bound_buffer);
                     anchor_id_range(
                         anchors,
                         Bound::Included(prefix_needle),
-                        upper.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
-                    ),
+                        upper.map_or(Bound::Unbounded, Bound::Excluded),
+                    )
+                });
+                filter_id_range_whole_dictionary(
+                    ids,
+                    anchors.count(),
+                    id_range,
                     active_rows,
                     output_bitmap,
                 );
@@ -94,7 +98,6 @@ impl FrseBlock {
         active_rows: ActiveRows<'_>,
         output_bitmap: &mut [u64],
     ) {
-        let mut row_buffer = Vec::new();
         match &prefix_frame.index {
             PrefixIndex::Stride8 { prefix_lens } => {
                 for group_index in 0..prefix_frame.anchors.count() {
@@ -122,7 +125,7 @@ impl FrseBlock {
                         let matched = if anchor_decides {
                             anchor_starts_with_needle
                         } else {
-                            self.starts_with_valid_buffer(row_index, prefix_needle, &mut row_buffer)
+                            self.starts_with_valid(row_index, prefix_needle)
                         };
                         if matched {
                             set_bit(output_bitmap, row_index);
@@ -158,11 +161,7 @@ impl FrseBlock {
                         pending &= pending - 1;
                         let row_index = base_row + bit as usize;
                         if row_len(row_out_offsets, row_index) >= needle_len
-                            && self.starts_with_valid_buffer(
-                                row_index,
-                                prefix_needle,
-                                &mut row_buffer,
-                            )
+                            && self.starts_with_valid(row_index, prefix_needle)
                         {
                             bits |= 1u64 << bit;
                         }
@@ -199,17 +198,27 @@ impl FrseBlock {
                 token_offsets,
                 payload,
             } => {
-                let verdicts = symbol_table.build_prefix_verdicts(prefix_needle);
-                scan_symbol_verdicts(
-                    SymbolStream::new(symbol_table, token_offsets, payload),
-                    TokenVerdicts::first(&verdicts),
-                    active_rows,
-                    output_bitmap,
-                    |row_index| (row_len(row_out_offsets, row_index) < needle_len).then_some(false),
-                    |tokens| {
-                        symbol_early_exit_starts_with(symbol_table, payload, tokens, prefix_needle)
-                    },
-                );
+                with_scratch(&VERDICT_SCRATCH, |verdict_buffer| {
+                    let verdicts =
+                        symbol_table.build_prefix_verdicts(prefix_needle, verdict_buffer);
+                    scan_symbol_verdicts(
+                        SymbolStream::new(symbol_table, token_offsets, payload),
+                        TokenVerdicts::first(verdicts),
+                        active_rows,
+                        output_bitmap,
+                        |row_index| {
+                            (row_len(row_out_offsets, row_index) < needle_len).then_some(false)
+                        },
+                        |tokens| {
+                            symbol_early_exit_starts_with(
+                                symbol_table,
+                                payload,
+                                tokens,
+                                prefix_needle,
+                            )
+                        },
+                    );
+                });
             }
             ResidualData::Radix(RadixResidual::Nibble16(residual)) => {
                 filter_starts_with_direct_nibble16(
@@ -341,10 +350,9 @@ impl FrseBlock {
             }
         }
         let suffix_len = suffix_needle.len();
-        let mut row_buffer = Vec::new();
         active_rows.for_each(|row_index| {
             if row_len(row_out_offsets, row_index) >= suffix_len
-                && self.ends_with_valid_buffer(row_index, suffix_needle, &mut row_buffer)
+                && self.ends_with_valid(row_index, suffix_needle)
             {
                 set_bit(output_bitmap, row_index);
             }
@@ -535,15 +543,19 @@ fn filter_ends_with_direct(
             token_offsets,
             payload,
         } => {
-            let verdicts = symbol_table.build_suffix_verdicts(suffix_needle);
-            scan_symbol_verdicts(
-                SymbolStream::new(symbol_table, token_offsets, payload),
-                TokenVerdicts::last(&verdicts),
-                active_rows,
-                output_bitmap,
-                |row_index| (row_len(row_out_offsets, row_index) < suffix_len).then_some(false),
-                |tokens| symbol_early_exit_ends_with(symbol_table, payload, tokens, suffix_needle),
-            );
+            with_scratch(&VERDICT_SCRATCH, |verdict_buffer| {
+                let verdicts = symbol_table.build_suffix_verdicts(suffix_needle, verdict_buffer);
+                scan_symbol_verdicts(
+                    SymbolStream::new(symbol_table, token_offsets, payload),
+                    TokenVerdicts::last(verdicts),
+                    active_rows,
+                    output_bitmap,
+                    |row_index| (row_len(row_out_offsets, row_index) < suffix_len).then_some(false),
+                    |tokens| {
+                        symbol_early_exit_ends_with(symbol_table, payload, tokens, suffix_needle)
+                    },
+                );
+            });
             true
         }
         ResidualData::Radix(RadixResidual::Nibble16(PackedResidual {

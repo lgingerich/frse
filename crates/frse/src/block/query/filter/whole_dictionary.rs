@@ -9,6 +9,7 @@ use fearless_simd::{Level, dispatch, prelude::*, u8x16};
 use crate::codecs::mini_block::{GroupKind, MINI_BLOCK_ROWS, MiniBlockIds, group_row_count};
 use crate::util::bitmap::{ActiveRows, word_tail_mask};
 use crate::util::narrow;
+use crate::util::scratch::{ANCHOR_FLAG_SCRATCH, with_scratch};
 
 /// Active-row lanes of 64-row group `group_index`, which holds `count` rows: every row when no
 /// selection mask or validity bitmap applies, else the mask word, with `None` for a group that has
@@ -393,11 +394,23 @@ pub(super) fn broadcast_whole_dictionary_hits(
     output_bitmap: &mut [u64],
     mut predicate: impl FnMut(&[u8]) -> bool,
 ) {
+    with_scratch(&ANCHOR_FLAG_SCRATCH, |anchor_matches| {
+        anchor_matches.clear();
+        anchor_matches.extend(
+            (0..anchors.count()).map(|anchor_index| predicate(anchors.slice(anchor_index))),
+        );
+        broadcast_anchor_matches(anchor_matches, ids, active_rows, output_bitmap);
+    });
+}
+
+/// Broadcast per-anchor `anchor_matches` to all 64-row groups, masking with `active_rows`.
+fn broadcast_anchor_matches(
+    anchor_matches: &[bool],
+    ids: &MiniBlockIds,
+    active_rows: ActiveRows<'_>,
+    output_bitmap: &mut [u64],
+) {
     let row_count = active_rows.row_count();
-    let mut anchor_matches = vec![false; anchors.count()];
-    for (anchor_index, slot) in anchor_matches.iter_mut().enumerate() {
-        *slot = predicate(anchors.slice(anchor_index));
-    }
     let mut group_ids = [0u32; MINI_BLOCK_ROWS];
     for (group_index, out_word) in output_bitmap.iter_mut().enumerate().take(ids.group_count()) {
         let count = group_row_count(row_count, group_index);

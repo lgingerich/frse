@@ -454,21 +454,25 @@ pub(crate) fn ascii_contains_ignore_case(haystack: &[u8], needle: &[u8]) -> bool
 }
 
 /// Compute the lexicographically smallest byte string strictly greater than every string starting
-/// with `prefix`, or `None` if `prefix` consists solely of `0xFF` bytes (or is empty).
-#[must_use]
-pub(crate) fn next_prefix_upper_bound(prefix: &[u8]) -> Option<Vec<u8>> {
+/// with `prefix`, written into the reused `buffer`, or `None` if `prefix` consists solely of `0xFF`
+/// bytes (or is empty).
+pub(crate) fn next_prefix_upper_bound<'b>(
+    prefix: &[u8],
+    buffer: &'b mut Vec<u8>,
+) -> Option<&'b [u8]> {
     let position = prefix.iter().rposition(|&byte| byte != 0xFF)?;
-    let mut upper = prefix[..=position].to_vec();
-    upper[position] += 1;
+    buffer.clear();
+    buffer.extend_from_slice(&prefix[..=position]);
+    buffer[position] += 1;
     assert!(
-        upper.as_slice() > prefix,
+        buffer.as_slice() > prefix,
         "the bound sorts after the prefix itself"
     );
     assert!(
-        !upper.starts_with(prefix),
+        !buffer.starts_with(prefix),
         "no string starting with the prefix reaches the bound"
     );
-    Some(upper)
+    Some(buffer)
 }
 
 #[cfg(test)]
@@ -617,9 +621,16 @@ mod tests {
         big_haystack[15_000] = b'Z';
         assert!(ascii_contains_ignore_case(&big_haystack, &big_needle));
 
-        assert_eq!(next_prefix_upper_bound(b"abc"), Some(b"abd".to_vec()));
-        assert_eq!(next_prefix_upper_bound(&[b'a', 0xFF]), Some(vec![b'b']));
-        assert_eq!(next_prefix_upper_bound(&[0xFF, 0xFF]), None);
-        assert_eq!(next_prefix_upper_bound(b""), None);
+        let mut buffer = b"stale".to_vec();
+        assert_eq!(
+            next_prefix_upper_bound(b"abc", &mut buffer),
+            Some(&b"abd"[..])
+        );
+        assert_eq!(
+            next_prefix_upper_bound(&[b'a', 0xFF], &mut buffer),
+            Some(&b"b"[..])
+        );
+        assert_eq!(next_prefix_upper_bound(&[0xFF, 0xFF], &mut buffer), None);
+        assert_eq!(next_prefix_upper_bound(b"", &mut buffer), None);
     }
 }

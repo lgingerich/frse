@@ -5,6 +5,7 @@
 //! The `& (N - 1)` code masks here follow the trust requirement in `decode.rs`: they elide bounds
 //! checks and are only correct on validated streams (every code `< symbol_count`).
 
+use std::cell::Cell;
 use std::cmp::Ordering;
 use std::ops::{ControlFlow, Range};
 
@@ -16,7 +17,14 @@ use crate::util::bytes::{
     ascii_contains_ignore_case, ascii_eq_ignore_case, lcp_len, slice_contains,
 };
 use crate::util::narrow;
+use crate::util::scratch::{ROW_SCRATCH, with_scratch};
 use crate::util::u64_to_usize;
+
+thread_local! {
+    /// One [`Verdict`] per symbol table slot, reused across filter calls on a thread (see
+    /// [`crate::util::scratch`]).
+    pub(crate) static VERDICT_SCRATCH: Cell<Vec<Verdict>> = const { Cell::new(Vec::new()) };
+}
 
 /// Three-way first-token verdict for O(1) compressed-domain equality, prefix, and range filtering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,8 +44,8 @@ pub(crate) enum Verdict {
 /// - For `needle.len() > 16`: exact filter on the last 16 bytes of `needle`.
 /// - 4-way/8-way chunk fast-skip: `(entry0 | ... | entry7) == 0` skips 8 whole phrases in one check.
 #[derive(Debug, Clone)]
-pub(crate) struct NfaFilter {
-    nfa_masks: Vec<u64>,
+pub(crate) struct NfaFilter<'a> {
+    nfa_masks: &'a [u64],
     char_mask: [u32; 256],
     /// Bytes of the tracked pattern: the needle's last `<= 16` bytes.
     pattern_len: u8,
@@ -47,7 +55,7 @@ pub(crate) struct NfaFilter {
     needle_len: u64,
 }
 
-impl NfaFilter {
+impl NfaFilter<'_> {
     /// True iff `needle.len() <= 16` (meaning an NFA hit guarantees an exact match without decoding).
     #[inline(always)]
     #[must_use]
@@ -281,14 +289,25 @@ impl NfaFilter {
 }
 
 impl SymbolTable {
+    /// Reset `buffer` to one `Verdict::Reject` per table slot and return it for a builder to fill.
+    fn reset_verdicts<'v>(&self, buffer: &'v mut Vec<Verdict>) -> &'v mut [Verdict] {
+        buffer.clear();
+        buffer.resize(self.table_capacity(), Verdict::Reject);
+        buffer
+    }
+
     /// Build per-symbol first-token [`Verdict`] table for O(1) `filter_eq(target)`.
     ///
     /// Caller must reject rows with `row_len != target.len()` before consulting `Verdict::Accept`
     /// (since every phrase is non-empty, a row of length `target.len()` whose first token equals
     /// `target` in full cannot have any remaining tokens).
     #[must_use]
-    pub(crate) fn build_eq_verdicts(&self, target: &[u8]) -> Vec<Verdict> {
-        let mut verdicts = vec![Verdict::Reject; self.table_capacity()];
+    pub(crate) fn build_eq_verdicts<'v>(
+        &self,
+        target: &[u8],
+        buffer: &'v mut Vec<Verdict>,
+    ) -> &'v [Verdict] {
+        let verdicts = self.reset_verdicts(buffer);
         for (symbol_index, slot) in verdicts
             .iter_mut()
             .enumerate()
@@ -308,8 +327,12 @@ impl SymbolTable {
 
     /// Build per-symbol first-token [`Verdict`] table for O(1) ASCII case-insensitive equality.
     #[must_use]
-    pub(crate) fn build_eq_ignore_ascii_case_verdicts(&self, target: &[u8]) -> Vec<Verdict> {
-        let mut verdicts = vec![Verdict::Reject; self.table_capacity()];
+    pub(crate) fn build_eq_ignore_ascii_case_verdicts<'v>(
+        &self,
+        target: &[u8],
+        buffer: &'v mut Vec<Verdict>,
+    ) -> &'v [Verdict] {
+        let verdicts = self.reset_verdicts(buffer);
         for (symbol_index, slot) in verdicts
             .iter_mut()
             .enumerate()
@@ -331,8 +354,12 @@ impl SymbolTable {
 
     /// Build per-symbol first-token [`Verdict`] table for O(1) `filter_starts_with(prefix)`.
     #[must_use]
-    pub(crate) fn build_prefix_verdicts(&self, prefix: &[u8]) -> Vec<Verdict> {
-        let mut verdicts = vec![Verdict::Reject; self.table_capacity()];
+    pub(crate) fn build_prefix_verdicts<'v>(
+        &self,
+        prefix: &[u8],
+        buffer: &'v mut Vec<Verdict>,
+    ) -> &'v [Verdict] {
+        let verdicts = self.reset_verdicts(buffer);
         for (symbol_index, slot) in verdicts
             .iter_mut()
             .enumerate()
@@ -353,8 +380,12 @@ impl SymbolTable {
 
     /// Build per-symbol first-token [`Verdict`] table for O(1) ASCII case-insensitive prefix.
     #[must_use]
-    pub(crate) fn build_prefix_ignore_ascii_case_verdicts(&self, prefix: &[u8]) -> Vec<Verdict> {
-        let mut verdicts = vec![Verdict::Reject; self.table_capacity()];
+    pub(crate) fn build_prefix_ignore_ascii_case_verdicts<'v>(
+        &self,
+        prefix: &[u8],
+        buffer: &'v mut Vec<Verdict>,
+    ) -> &'v [Verdict] {
+        let verdicts = self.reset_verdicts(buffer);
         for (symbol_index, slot) in verdicts
             .iter_mut()
             .enumerate()
@@ -375,8 +406,12 @@ impl SymbolTable {
 
     /// Build per-symbol last-token [`Verdict`] table for O(1) `filter_ends_with(suffix)`.
     #[must_use]
-    pub(crate) fn build_suffix_verdicts(&self, suffix: &[u8]) -> Vec<Verdict> {
-        let mut verdicts = vec![Verdict::Reject; self.table_capacity()];
+    pub(crate) fn build_suffix_verdicts<'v>(
+        &self,
+        suffix: &[u8],
+        buffer: &'v mut Vec<Verdict>,
+    ) -> &'v [Verdict] {
+        let verdicts = self.reset_verdicts(buffer);
         for (symbol_index, slot) in verdicts
             .iter_mut()
             .enumerate()
@@ -397,8 +432,12 @@ impl SymbolTable {
 
     /// Build per-symbol last-token [`Verdict`] table for O(1) ASCII case-insensitive suffix.
     #[must_use]
-    pub(crate) fn build_suffix_ignore_ascii_case_verdicts(&self, suffix: &[u8]) -> Vec<Verdict> {
-        let mut verdicts = vec![Verdict::Reject; self.table_capacity()];
+    pub(crate) fn build_suffix_ignore_ascii_case_verdicts<'v>(
+        &self,
+        suffix: &[u8],
+        buffer: &'v mut Vec<Verdict>,
+    ) -> &'v [Verdict] {
+        let verdicts = self.reset_verdicts(buffer);
         for (symbol_index, slot) in verdicts
             .iter_mut()
             .enumerate()
@@ -422,8 +461,12 @@ impl SymbolTable {
 
     /// Build per-symbol first-token [`Verdict`] table for O(1) `filter_lt(bound)`.
     #[must_use]
-    pub(crate) fn build_lt_verdicts(&self, bound: &[u8]) -> Vec<Verdict> {
-        let mut verdicts = vec![Verdict::Reject; self.table_capacity()];
+    pub(crate) fn build_lt_verdicts<'v>(
+        &self,
+        bound: &[u8],
+        buffer: &'v mut Vec<Verdict>,
+    ) -> &'v [Verdict] {
+        let verdicts = self.reset_verdicts(buffer);
         for (symbol_index, slot) in verdicts
             .iter_mut()
             .enumerate()
@@ -448,8 +491,12 @@ impl SymbolTable {
 
     /// Build per-symbol first-token [`Verdict`] table for O(1) `filter_le(bound)`.
     #[must_use]
-    pub(crate) fn build_le_verdicts(&self, bound: &[u8]) -> Vec<Verdict> {
-        let mut verdicts = vec![Verdict::Reject; self.table_capacity()];
+    pub(crate) fn build_le_verdicts<'v>(
+        &self,
+        bound: &[u8],
+        buffer: &'v mut Vec<Verdict>,
+    ) -> &'v [Verdict] {
+        let verdicts = self.reset_verdicts(buffer);
         for (symbol_index, slot) in verdicts
             .iter_mut()
             .enumerate()
@@ -476,8 +523,12 @@ impl SymbolTable {
 
     /// Build per-symbol first-token [`Verdict`] table for O(1) `filter_gt(bound)`.
     #[must_use]
-    pub(crate) fn build_gt_verdicts(&self, bound: &[u8]) -> Vec<Verdict> {
-        let mut verdicts = vec![Verdict::Reject; self.table_capacity()];
+    pub(crate) fn build_gt_verdicts<'v>(
+        &self,
+        bound: &[u8],
+        buffer: &'v mut Vec<Verdict>,
+    ) -> &'v [Verdict] {
+        let verdicts = self.reset_verdicts(buffer);
         for (symbol_index, slot) in verdicts
             .iter_mut()
             .enumerate()
@@ -502,8 +553,12 @@ impl SymbolTable {
 
     /// Build per-symbol first-token [`Verdict`] table for O(1) `filter_ge(bound)`.
     #[must_use]
-    pub(crate) fn build_ge_verdicts(&self, bound: &[u8]) -> Vec<Verdict> {
-        let mut verdicts = vec![Verdict::Reject; self.table_capacity()];
+    pub(crate) fn build_ge_verdicts<'v>(
+        &self,
+        bound: &[u8],
+        buffer: &'v mut Vec<Verdict>,
+    ) -> &'v [Verdict] {
+        let verdicts = self.reset_verdicts(buffer);
         for (symbol_index, slot) in verdicts
             .iter_mut()
             .enumerate()
@@ -531,8 +586,12 @@ impl SymbolTable {
     /// Returns `Reject` if `phrase` is not a prefix of any target in `targets`, otherwise
     /// `Undecided` (safe fast rejection for multi-target `IN` lists).
     #[must_use]
-    pub(crate) fn build_in_verdicts(&self, targets: &[&[u8]]) -> Vec<Verdict> {
-        let mut verdicts = vec![Verdict::Reject; self.table_capacity()];
+    pub(crate) fn build_in_verdicts<'v>(
+        &self,
+        targets: &[&[u8]],
+        buffer: &'v mut Vec<Verdict>,
+    ) -> &'v [Verdict] {
+        let verdicts = self.reset_verdicts(buffer);
         for (symbol_index, slot) in verdicts
             .iter_mut()
             .enumerate()
@@ -551,21 +610,35 @@ impl SymbolTable {
 
     /// Build a homomorphic compressed-symbol Shift-And NFA for compressed-domain `CONTAINS(needle)`.
     #[must_use]
-    pub(crate) fn build_nfa_filter(&self, needle: &[u8]) -> NfaFilter {
-        self.build_nfa_filter_inner(needle, CaseMatch::Exact)
+    pub(crate) fn build_nfa_filter<'a>(
+        &self,
+        needle: &[u8],
+        masks: &'a mut Vec<u64>,
+    ) -> NfaFilter<'a> {
+        self.build_nfa_filter_inner(needle, CaseMatch::Exact, masks)
     }
 
     /// Build a homomorphic compressed-symbol Shift-And NFA for ASCII case-insensitive
     /// `CONTAINS(needle)`.
     #[must_use]
-    pub(crate) fn build_nfa_filter_ignore_ascii_case(&self, needle: &[u8]) -> NfaFilter {
-        self.build_nfa_filter_inner(needle, CaseMatch::AsciiInsensitive)
+    pub(crate) fn build_nfa_filter_ignore_ascii_case<'a>(
+        &self,
+        needle: &[u8],
+        masks: &'a mut Vec<u64>,
+    ) -> NfaFilter<'a> {
+        self.build_nfa_filter_inner(needle, CaseMatch::AsciiInsensitive, masks)
     }
 
-    fn build_nfa_filter_inner(&self, needle: &[u8], case: CaseMatch) -> NfaFilter {
+    fn build_nfa_filter_inner<'a>(
+        &self,
+        needle: &[u8],
+        case: CaseMatch,
+        nfa_masks: &'a mut Vec<u64>,
+    ) -> NfaFilter<'a> {
         let ignore_ascii_case = case == CaseMatch::AsciiInsensitive;
         let needle_len = u64::try_from(needle.len()).expect("a slice length fits u64 on 64-bit");
-        let mut nfa_masks = vec![0u64; self.table_capacity()];
+        nfa_masks.clear();
+        nfa_masks.resize(self.table_capacity(), 0);
         // The 32-bit NFA tracks at most the needle's last 16 bytes (`is_exact` is false beyond
         // that, and hits are verified on decoded rows); a shorter needle is used whole.
         let pattern = &needle[needle.len().saturating_sub(16)..];
@@ -932,7 +1005,7 @@ trait NfaScanner {
     fn scan_row(&self, payload: &[u8], tokens: Range<usize>) -> bool;
 }
 
-struct U8NfaScanner<'a>(&'a NfaFilter);
+struct U8NfaScanner<'a>(&'a NfaFilter<'a>);
 
 impl NfaScanner for U8NfaScanner<'_> {
     #[inline(always)]
@@ -956,7 +1029,7 @@ impl NfaScanner for U8NfaScanner<'_> {
     }
 }
 
-struct U12NfaScanner<'a>(&'a NfaFilter);
+struct U12NfaScanner<'a>(&'a NfaFilter<'a>);
 
 impl NfaScanner for U12NfaScanner<'_> {
     #[inline(always)]
@@ -998,7 +1071,6 @@ fn filter_contains_direct_symbol_with<S: NfaScanner>(
     let is_exact = scanner.is_exact();
     let needle_len = scanner.needle_len();
     let row_count = active_rows.row_count();
-    let mut row_buffer = Vec::new();
     let word_count = row_count.div_ceil(BITMAP_WORD_BITS);
     for (group_index, out_word) in output_bitmap.iter_mut().enumerate().take(word_count) {
         let mut active = active_rows.word(group_index);
@@ -1032,22 +1104,23 @@ fn filter_contains_direct_symbol_with<S: NfaScanner>(
             if !scanner.scan_row(payload, token_start..token_end) {
                 continue;
             }
-            if is_exact {
+            // A non-exact NFA hit is confirmed on the decoded row.
+            let matched = is_exact
+                || with_scratch(&ROW_SCRATCH, |row_buffer| {
+                    // Cannot overflow: `row_len` is a `u32` difference (`config.rs` const assert).
+                    let required = row_len + DECODE_BUFFER_PADDING as usize;
+                    if row_buffer.len() < required {
+                        row_buffer.resize(required, 0);
+                    }
+                    let decoded_len = symbol_table.decode_random_access_tokens_exact(
+                        payload,
+                        token_start..token_end,
+                        &mut row_buffer[..row_len],
+                    );
+                    verify_decoded(&row_buffer[..decoded_len])
+                });
+            if matched {
                 bits |= 1u64 << bit;
-            } else {
-                // Cannot overflow: `row_len` is a `u32` difference (`config.rs` const assert).
-                let required = row_len + DECODE_BUFFER_PADDING as usize;
-                if row_buffer.len() < required {
-                    row_buffer.resize(required, 0);
-                }
-                let decoded_len = symbol_table.decode_random_access_tokens_exact(
-                    payload,
-                    token_start..token_end,
-                    &mut row_buffer[..row_len],
-                );
-                if verify_decoded(&row_buffer[..decoded_len]) {
-                    bits |= 1u64 << bit;
-                }
             }
         }
         *out_word = bits;
@@ -1057,7 +1130,7 @@ fn filter_contains_direct_symbol_with<S: NfaScanner>(
 #[inline(always)]
 fn filter_contains_direct_symbol_dispatch(
     stream: SymbolStream<'_>,
-    filter: &NfaFilter,
+    filter: &NfaFilter<'_>,
     row_out_offsets: &[u32],
     active_rows: ActiveRows<'_>,
     output_bitmap: &mut [u64],
@@ -1086,7 +1159,7 @@ fn filter_contains_direct_symbol_dispatch(
 /// Vectorized `Direct + Symbol` `CONTAINS(needle)` filter with 64-row super-block NFA fast-skip.
 pub(crate) fn filter_contains_direct_symbol(
     stream: SymbolStream<'_>,
-    filter: &NfaFilter,
+    filter: &NfaFilter<'_>,
     row_out_offsets: &[u32],
     needle: &[u8],
     active_rows: ActiveRows<'_>,
@@ -1110,7 +1183,7 @@ pub(crate) fn filter_contains_direct_symbol(
 /// Vectorized `Direct + Symbol` ASCII case-insensitive `CONTAINS(needle)` filter.
 pub(crate) fn filter_contains_direct_symbol_ignore_ascii_case(
     stream: SymbolStream<'_>,
-    filter: &NfaFilter,
+    filter: &NfaFilter<'_>,
     row_out_offsets: &[u32],
     needle: &[u8],
     active_rows: ActiveRows<'_>,

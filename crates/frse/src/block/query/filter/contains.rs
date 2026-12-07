@@ -19,6 +19,9 @@ use crate::config::DECODE_BUFFER_PADDING;
 use crate::errors::RowError;
 use crate::util::bitmap::{ActiveRows, set_bit};
 use crate::util::bytes::{find_substring_position, slice_contains};
+use crate::util::scratch::{
+    ANCHOR_END_SCRATCH, ANCHOR_STATE_SCRATCH, NFA_MASK_SCRATCH, ROW_SCRATCH, with_scratch,
+};
 
 /// Match end for an anchor that does not contain the pattern. It exceeds every prefix length, so
 /// the per-row `end <= prefix_len` test fails without unwrapping an `Option` in the row loop.
@@ -106,74 +109,105 @@ impl FrseBlock {
         active_rows: ActiveRows<'_>,
         output_bitmap: &mut [u64],
     ) {
-        let FramedRows {
-            row_out_offsets,
-            residuals,
-        } = framed_rows;
         let needle_len = needle.len();
-        let nfa = match residuals {
-            ResidualData::Symbol { symbol_table, .. } => {
-                Some(symbol_table.build_nfa_filter(needle))
-            }
-            _ => None,
-        };
-        let (anchor_states, anchor_match_ends, anchor_pattern_ends) =
-            filter_contains_prefix_anchor_ends(prefix_frame, needle, nfa.as_ref());
-
-        let mut row_buffer = Vec::new();
-        active_rows.for_each(|row_index| {
-            let row_byte_len = row_len(row_out_offsets, row_index);
-            if row_byte_len < needle_len {
-                return;
-            }
-            let anchor_id = prefix_frame.anchor_id(row_index);
-            let prefix_len = prefix_frame.prefix_len(row_index);
-            if anchor_match_ends[anchor_id] <= prefix_len {
-                set_bit(output_bitmap, row_index);
-                return;
-            }
-            let prefix_has_pattern = anchor_pattern_ends[anchor_id] <= prefix_len;
-            if let (
+        with_scratch(&NFA_MASK_SCRATCH, |nfa_masks| {
+            let symbol_nfa = match framed_rows.residuals {
                 ResidualData::Symbol {
                     symbol_table,
-                    token_offsets: offsets,
+                    token_offsets,
                     payload,
-                },
-                Some(nfa_filter),
-            ) = (residuals, &nfa)
-                && !prefix_has_pattern
-            {
-                let initial_state = filter_contains_prefix_initial_state(
-                    prefix_frame,
-                    nfa_filter,
-                    anchor_states[anchor_id],
-                    anchor_id,
-                    prefix_len,
-                );
-                let (token_start, token_end) =
-                    (offsets[row_index] as usize, offsets[row_index + 1] as usize);
-                let matched = match symbol_table.width() {
-                    SymbolWidth::U8 => {
-                        nfa_filter.scan_u8(&payload[token_start..token_end], initial_state)
-                    }
-                    SymbolWidth::U12 => {
-                        nfa_filter.scan_u12(payload, token_start..token_end, initial_state)
-                    }
-                };
-                if !matched {
-                    return;
-                }
-                if nfa_filter.is_exact() {
-                    set_bit(output_bitmap, row_index);
-                    return;
-                }
-            }
-            if self.with_decoded_valid_row_buffer(row_index, &mut row_buffer, |decoded| {
-                slice_contains(decoded, needle)
-            }) {
-                set_bit(output_bitmap, row_index);
-            }
+                } => Some((
+                    SymbolStream::new(symbol_table, token_offsets, payload),
+                    symbol_table.build_nfa_filter(needle, nfa_masks),
+                )),
+                _ => None,
+            };
+            with_scratch(&ANCHOR_STATE_SCRATCH, |anchor_states| {
+                with_scratch(&ANCHOR_END_SCRATCH, |anchor_ends| {
+                    filter_contains_prefix_anchor_ends(
+                        prefix_frame,
+                        needle,
+                        symbol_nfa.as_ref().map(|(_, nfa_filter)| nfa_filter),
+                        anchor_states,
+                        anchor_ends,
+                    );
+                    let (anchor_match_ends, anchor_pattern_ends) =
+                        anchor_ends.split_at(prefix_frame.anchors.count());
+                    active_rows.for_each(|row_index| {
+                        if row_len(framed_rows.row_out_offsets, row_index) < needle_len {
+                            return;
+                        }
+                        let anchor_id = prefix_frame.anchor_id(row_index);
+                        let prefix_len = prefix_frame.prefix_len(row_index);
+                        if anchor_match_ends[anchor_id] <= prefix_len {
+                            set_bit(output_bitmap, row_index);
+                            return;
+                        }
+                        let prefix_has_pattern = anchor_pattern_ends[anchor_id] <= prefix_len;
+                        if let Some((stream, nfa_filter)) = &symbol_nfa
+                            && !prefix_has_pattern
+                        {
+                            let initial_state = filter_contains_prefix_initial_state(
+                                prefix_frame,
+                                nfa_filter,
+                                anchor_states[anchor_id],
+                                anchor_id,
+                                prefix_len,
+                            );
+                            let verdict = symbol_row_nfa_verdict(
+                                *stream,
+                                nfa_filter,
+                                row_index,
+                                initial_state,
+                            );
+                            if let Some(matched) = verdict {
+                                if matched {
+                                    set_bit(output_bitmap, row_index);
+                                }
+                                return;
+                            }
+                        }
+                        if self.with_decoded_valid_row(row_index, |decoded| {
+                            slice_contains(decoded, needle)
+                        }) {
+                            set_bit(output_bitmap, row_index);
+                        }
+                    });
+                });
+            });
         });
+    }
+}
+
+/// NFA verdict on `Symbol` row `row_index` scanned from `initial_state`: `Some(false)` if the NFA
+/// rejects it, `Some(true)` if it accepts and the NFA is exact, `None` if a hit needs the decoded
+/// row to confirm.
+#[inline]
+fn symbol_row_nfa_verdict(
+    stream: SymbolStream<'_>,
+    nfa_filter: &NfaFilter<'_>,
+    row_index: usize,
+    initial_state: u32,
+) -> Option<bool> {
+    let SymbolStream {
+        symbol_table,
+        token_offsets,
+        payload,
+    } = stream;
+    let (token_start, token_end) = (
+        token_offsets[row_index] as usize,
+        token_offsets[row_index + 1] as usize,
+    );
+    let matched = match symbol_table.width() {
+        SymbolWidth::U8 => nfa_filter.scan_u8(&payload[token_start..token_end], initial_state),
+        SymbolWidth::U12 => nfa_filter.scan_u12(payload, token_start..token_end, initial_state),
+    };
+    if !matched {
+        Some(false)
+    } else if nfa_filter.is_exact() {
+        Some(true)
+    } else {
+        None
     }
 }
 
@@ -208,15 +242,16 @@ fn filter_contains_direct(
             token_offsets,
             payload,
         } => {
-            let nfa = symbol_table.build_nfa_filter(needle);
-            filter_contains_direct_symbol(
-                SymbolStream::new(symbol_table, token_offsets, payload),
-                &nfa,
-                row_out_offsets,
-                needle,
-                active_rows,
-                output_bitmap,
-            );
+            with_scratch(&NFA_MASK_SCRATCH, |nfa_masks| {
+                filter_contains_direct_symbol(
+                    SymbolStream::new(symbol_table, token_offsets, payload),
+                    &symbol_table.build_nfa_filter(needle, nfa_masks),
+                    row_out_offsets,
+                    needle,
+                    active_rows,
+                    output_bitmap,
+                );
+            });
         }
         ResidualData::Radix(RadixResidual::Nibble16(residual)) => filter_contains_direct_nibble16(
             residual,
@@ -350,38 +385,39 @@ fn filter_contains_direct_radix64(
     let exceptions = exceptions.as_deref();
     let needle_len = needle.len();
     if alphabet.covers(needle) {
-        let mut heap_buffer = Vec::new();
-        let mut stack_buffer = [0u8; STACK_ROW_CAPACITY];
-        dispatch!(Level::new(), simd => {
-            let radix_registers = Radix64SimdRegisters::load(simd, alphabet);
-            active_rows.for_each(|row_index| {
-                let row_byte_len = row_len(row_out_offsets, row_index);
-                let (payload_start, payload_end) =
-                    (offsets[row_index] as usize, offsets[row_index + 1] as usize);
-                if row_byte_len < needle_len || payload_start == payload_end {
-                    return;
-                }
-                let target: &mut [u8] = if row_byte_len <= STACK_ROW_LEN_MAX {
-                    &mut stack_buffer
-                } else {
-                    // Cannot overflow: a `u32` row length plus padding (`config.rs` const assert).
-                    let needed_capacity = row_byte_len + DECODE_BUFFER_PADDING as usize;
-                    if heap_buffer.len() < needed_capacity {
-                        heap_buffer.resize(needed_capacity, 0);
+        with_scratch(&ROW_SCRATCH, |heap_buffer| {
+            let mut stack_buffer = [0u8; STACK_ROW_CAPACITY];
+            dispatch!(Level::new(), simd => {
+                let radix_registers = Radix64SimdRegisters::load(simd, alphabet);
+                active_rows.for_each(|row_index| {
+                    let row_byte_len = row_len(row_out_offsets, row_index);
+                    let (payload_start, payload_end) =
+                        (offsets[row_index] as usize, offsets[row_index + 1] as usize);
+                    if row_byte_len < needle_len || payload_start == payload_end {
+                        return;
                     }
-                    &mut heap_buffer
-                };
-                decode_radix64_simd(
-                    payload,
-                    payload_start..payload_end,
-                    row_byte_len,
-                    radix_registers,
-                    alphabet,
-                    target,
-                );
-                if slice_contains(&target[..row_byte_len], needle) {
-                    set_bit(output_bitmap, row_index);
-                }
+                    let target: &mut [u8] = if row_byte_len <= STACK_ROW_LEN_MAX {
+                        &mut stack_buffer
+                    } else {
+                        // Cannot overflow: a `u32` row length plus padding (`config.rs` const assert).
+                        let needed_capacity = row_byte_len + DECODE_BUFFER_PADDING as usize;
+                        if heap_buffer.len() < needed_capacity {
+                            heap_buffer.resize(needed_capacity, 0);
+                        }
+                        heap_buffer
+                    };
+                    decode_radix64_simd(
+                        payload,
+                        payload_start..payload_end,
+                        row_byte_len,
+                        radix_registers,
+                        alphabet,
+                        target,
+                    );
+                    if slice_contains(&target[..row_byte_len], needle) {
+                        set_bit(output_bitmap, row_index);
+                    }
+                });
             });
         });
     }
@@ -390,14 +426,17 @@ fn filter_contains_direct_radix64(
     });
 }
 
-/// Per-anchor scan state for [`FrseBlock::filter_contains_prefix`]: each anchor's NFA tail state,
-/// the end of its first needle match, and the end of its first NFA-tail-pattern match
-/// (`NO_MATCH_END` when absent).
+/// Per-anchor scan state for [`FrseBlock::filter_contains_prefix`], written into reused buffers:
+/// `anchor_states` gets each anchor's NFA tail state, and `anchor_ends` gets the end of each
+/// anchor's first needle match followed by the end of its first NFA-tail-pattern match
+/// (`NO_MATCH_END` when absent), `anchor_count` of each.
 fn filter_contains_prefix_anchor_ends(
     prefix_frame: &PrefixFrame,
     needle: &[u8],
-    nfa: Option<&NfaFilter>,
-) -> (Vec<u32>, Vec<usize>, Vec<usize>) {
+    nfa: Option<&NfaFilter<'_>>,
+    anchor_states: &mut Vec<u32>,
+    anchor_ends: &mut Vec<usize>,
+) {
     let needle_len = needle.len();
     assert!(
         needle_len > 0,
@@ -407,9 +446,10 @@ fn filter_contains_prefix_anchor_ends(
     // shorter needle is used whole.
     let tail_pattern = &needle[needle_len.saturating_sub(16)..];
     let anchor_count = prefix_frame.anchors.count();
-    let mut anchor_states = Vec::with_capacity(anchor_count);
-    let mut anchor_match_ends = Vec::with_capacity(anchor_count);
-    let mut anchor_pattern_ends = Vec::with_capacity(anchor_count);
+    anchor_states.clear();
+    anchor_ends.clear();
+    anchor_ends.resize(2 * anchor_count, NO_MATCH_END);
+    let (anchor_match_ends, anchor_pattern_ends) = anchor_ends.split_at_mut(anchor_count);
     for anchor_index in 0..anchor_count {
         let anchor_slice = prefix_frame.anchors.slice(anchor_index);
         anchor_states.push(
@@ -418,16 +458,14 @@ fn filter_contains_prefix_anchor_ends(
         );
         let match_end = find_substring_position(anchor_slice, needle)
             .map_or(NO_MATCH_END, |position| position + needle_len);
-        anchor_match_ends.push(match_end);
-        let pattern_end = if tail_pattern.len() == needle_len {
+        anchor_match_ends[anchor_index] = match_end;
+        anchor_pattern_ends[anchor_index] = if tail_pattern.len() == needle_len {
             match_end
         } else {
             find_substring_position(anchor_slice, tail_pattern)
                 .map_or(NO_MATCH_END, |position| position + tail_pattern.len())
         };
-        anchor_pattern_ends.push(pattern_end);
     }
-    (anchor_states, anchor_match_ends, anchor_pattern_ends)
 }
 
 /// NFA state after a row's `prefix_len`-byte shared prefix: the cached whole-anchor state when the
@@ -435,7 +473,7 @@ fn filter_contains_prefix_anchor_ends(
 #[inline]
 fn filter_contains_prefix_initial_state(
     prefix_frame: &PrefixFrame,
-    nfa_filter: &NfaFilter,
+    nfa_filter: &NfaFilter<'_>,
     anchor_state: u32,
     anchor_id: usize,
     prefix_len: usize,

@@ -20,6 +20,10 @@ mod scalar;
 use super::FrseBlock;
 use crate::config::{DECODE_BUFFER_PADDING, STREAM_BATCH_BYTES, STREAM_BATCH_ROWS};
 use crate::util::narrow;
+use crate::util::scratch::{
+    BATCH_BYTES_SCRATCH, BATCH_OFFSETS_SCRATCH, PAIR_ROW_SCRATCH, ROW_SCRATCH, ScratchSlot,
+    with_scratch,
+};
 
 /// Stack buffer size for zero-allocation scalar row fallback (`256B` row + `64B` SIMD tail pad).
 pub(super) const STACK_ROW_CAPACITY: usize = 256 + DECODE_BUFFER_PADDING as usize;
@@ -44,51 +48,70 @@ impl FrseBlock {
             row_count + 1,
             "row_out_offsets holds the base plus one end per row"
         );
-        let mut decoded_buffer = Vec::new();
-        let mut batch_offsets = Vec::new();
-        let mut batch_start = 0usize;
-        while batch_start < row_count {
-            let row_limit = (batch_start + STREAM_BATCH_ROWS).min(row_count);
-            let base_offset = row_out_offsets[batch_start];
-            let mut batch_end = batch_start + 1;
-            while batch_end < row_limit
-                && (row_out_offsets[batch_end + 1]
-                    .checked_sub(base_offset)
-                    .expect("row_out_offsets are monotonic by construction and wire validation")
-                    as usize)
-                    <= STREAM_BATCH_BYTES
-            {
-                batch_end += 1;
-            }
-            self.decode_range(
-                narrow(batch_start)..narrow(batch_end),
-                &mut decoded_buffer,
-                &mut batch_offsets,
-            )
-            .expect(
-                "batch_start < batch_end <= row_count, so decode_range cannot reject the range",
-            );
-            assert_eq!(
-                batch_offsets.len(),
-                batch_end - batch_start + 1,
-                "decode_range writes the base plus one end per decoded row"
-            );
-            for local_row in 0..(batch_end - batch_start) {
-                let row_start = batch_offsets[local_row] as usize;
-                let row_end = batch_offsets[local_row + 1] as usize;
-                visit(batch_start + local_row, &decoded_buffer[row_start..row_end]);
-            }
-            batch_start = batch_end;
-        }
+        with_scratch(&BATCH_BYTES_SCRATCH, |decoded_buffer| {
+            with_scratch(&BATCH_OFFSETS_SCRATCH, |batch_offsets| {
+                let mut batch_start = 0usize;
+                while batch_start < row_count {
+                    let batch_end = stream_batch_end(row_out_offsets, batch_start, row_count);
+                    self.decode_range(
+                        narrow(batch_start)..narrow(batch_end),
+                        decoded_buffer,
+                        batch_offsets,
+                    )
+                    .expect(
+                        "batch_start < batch_end <= row_count, so decode_range cannot reject the range",
+                    );
+                    assert_eq!(
+                        batch_offsets.len(),
+                        batch_end - batch_start + 1,
+                        "decode_range writes the base plus one end per decoded row"
+                    );
+                    for local_row in 0..(batch_end - batch_start) {
+                        let row_start = batch_offsets[local_row] as usize;
+                        let row_end = batch_offsets[local_row + 1] as usize;
+                        visit(batch_start + local_row, &decoded_buffer[row_start..row_end]);
+                    }
+                    batch_start = batch_end;
+                }
+            });
+        });
     }
 
-    /// Decode a known-valid `row_id` into a stack buffer for rows `<= 256B` (zero heap
-    /// allocation), falling back to a `Vec` only for long rows.
+    /// Decode a known-valid `row_id` into a stack buffer for rows `<= 256B`, or into the reused
+    /// thread-local `ROW_SCRATCH` for longer rows (zero heap allocation once it has grown).
     ///
     /// Caller must ensure `row_id < self.row_count()` and `self.is_valid(row_id)`.
     #[inline]
     pub(super) fn with_decoded_valid_row<R>(
         &self,
+        row_id: usize,
+        callback: impl FnOnce(&[u8]) -> R,
+    ) -> R {
+        self.with_decoded_valid_row_in(&ROW_SCRATCH, row_id, callback)
+    }
+
+    /// [`Self::with_decoded_valid_row`] for two rows at once; the second long row decodes into
+    /// its own slot, since the first may hold `ROW_SCRATCH`.
+    ///
+    /// Caller must ensure both rows are in bounds and valid.
+    #[inline]
+    pub(super) fn with_decoded_valid_row_pair<R>(
+        &self,
+        left_row_id: usize,
+        right_row_id: usize,
+        callback: impl FnOnce(&[u8], &[u8]) -> R,
+    ) -> R {
+        self.with_decoded_valid_row(left_row_id, |left_row| {
+            self.with_decoded_valid_row_in(&PAIR_ROW_SCRATCH, right_row_id, |right_row| {
+                callback(left_row, right_row)
+            })
+        })
+    }
+
+    #[inline]
+    fn with_decoded_valid_row_in<R>(
+        &self,
+        long_row_slot: &'static ScratchSlot<u8>,
         row_id: usize,
         callback: impl FnOnce(&[u8]) -> R,
     ) -> R {
@@ -100,44 +123,52 @@ impl FrseBlock {
                 decoded_len, row_len,
                 "a row decodes to exactly its recorded byte length"
             );
-            callback(&stack_buffer[..decoded_len])
-        } else {
-            // Cannot overflow: `row_len` is a `u32` difference (`config.rs` const assert).
-            let mut heap_buffer = Vec::with_capacity(row_len + DECODE_BUFFER_PADDING as usize);
-            self.decode_valid_row(row_id, &mut heap_buffer);
-            assert_eq!(
-                heap_buffer.len(),
-                row_len,
-                "a row decodes to exactly its recorded byte length"
-            );
-            callback(&heap_buffer)
+            return callback(&stack_buffer[..decoded_len]);
         }
+        self.with_decoded_long_row(long_row_slot, row_id, row_len, callback)
     }
 
-    /// Decode a known-valid `row_id` using a stack buffer for rows `<= 256B` and reusing a
-    /// caller-owned scratch `Vec` for longer rows (avoiding per-row heap allocations in loops).
-    ///
-    /// Caller must ensure `row_id < self.row_count()` and `self.is_valid(row_id)`.
-    #[inline]
-    pub(super) fn with_decoded_valid_row_buffer<R>(
+    /// The long-row path of [`Self::with_decoded_valid_row_in`], kept out of line: inlining the
+    /// thread-local slot access into per-row filter loops cost prefix-frame `eq` and `lt` 4-7%.
+    #[cold]
+    #[inline(never)]
+    fn with_decoded_long_row<R>(
         &self,
+        long_row_slot: &'static ScratchSlot<u8>,
         row_id: usize,
-        scratch_buffer: &mut Vec<u8>,
+        row_len: usize,
         callback: impl FnOnce(&[u8]) -> R,
     ) -> R {
-        let row_len = self.row_byte_len(row_id);
-        if row_len <= STACK_ROW_LEN_MAX {
-            let mut stack_buffer = [0u8; STACK_ROW_CAPACITY];
-            let decoded_len = self.decode_valid_row_into_slice(row_id, &mut stack_buffer);
-            callback(&stack_buffer[..decoded_len])
-        } else {
+        with_scratch(long_row_slot, |heap_buffer| {
             // Cannot overflow: `row_len` is a `u32` difference (`config.rs` const assert).
             let needed_capacity = row_len + DECODE_BUFFER_PADDING as usize;
-            if scratch_buffer.len() < needed_capacity {
-                scratch_buffer.resize(needed_capacity, 0);
+            if heap_buffer.len() < needed_capacity {
+                heap_buffer.resize(needed_capacity, 0);
             }
-            let decoded_len = self.decode_valid_row_into_slice(row_id, scratch_buffer);
-            callback(&scratch_buffer[..decoded_len])
-        }
+            let decoded_len = self.decode_valid_row_into_slice(row_id, heap_buffer);
+            assert_eq!(
+                decoded_len, row_len,
+                "a row decodes to exactly its recorded byte length"
+            );
+            callback(&heap_buffer[..decoded_len])
+        })
     }
+}
+
+/// End of the streaming batch that starts at `batch_start`: at most `STREAM_BATCH_ROWS` rows and
+/// about `STREAM_BATCH_BYTES` bytes, and always at least one row.
+fn stream_batch_end(row_out_offsets: &[u32], batch_start: usize, row_count: usize) -> usize {
+    let row_limit = (batch_start + STREAM_BATCH_ROWS).min(row_count);
+    let base_offset = row_out_offsets[batch_start];
+    let mut batch_end = batch_start + 1;
+    while batch_end < row_limit
+        && (row_out_offsets[batch_end + 1]
+            .checked_sub(base_offset)
+            .expect("row_out_offsets are monotonic by construction and wire validation")
+            as usize)
+            <= STREAM_BATCH_BYTES
+    {
+        batch_end += 1;
+    }
+    batch_end
 }

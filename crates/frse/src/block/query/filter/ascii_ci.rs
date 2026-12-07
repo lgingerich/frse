@@ -3,7 +3,7 @@
 use super::whole_dictionary::broadcast_whole_dictionary_hits;
 use crate::block::{BlockData, FrseBlock, ResidualData, raw_row_span, row_len};
 use crate::codecs::symbol::{
-    SymbolStream, TokenVerdicts, filter_contains_direct_symbol_ignore_ascii_case,
+    SymbolStream, TokenVerdicts, VERDICT_SCRATCH, filter_contains_direct_symbol_ignore_ascii_case,
     scan_symbol_verdicts, symbol_early_exit_ends_with_ignore_ascii_case,
     symbol_early_exit_eq_ignore_ascii_case, symbol_early_exit_starts_with_ignore_ascii_case,
 };
@@ -13,6 +13,7 @@ use crate::util::bytes::{
     ascii_contains_ignore_case, ascii_ends_with_ignore_case, ascii_eq_ignore_case,
     ascii_starts_with_ignore_case,
 };
+use crate::util::scratch::{NFA_MASK_SCRATCH, with_scratch};
 
 impl FrseBlock {
     /// Vectorized ASCII case-insensitive equality filter (`ILIKE` exact match) with compressed
@@ -81,7 +82,6 @@ impl FrseBlock {
             });
             return Ok(());
         }
-        let mut row_buffer = Vec::new();
         active_rows.for_each(|row_index| {
             if row_len(row_out_offsets, row_index) != needle_len {
                 return;
@@ -90,9 +90,9 @@ impl FrseBlock {
                 set_bit(output_bitmap, row_index);
                 return;
             }
-            if self.with_decoded_valid_row_buffer(row_index, &mut row_buffer, |decoded| {
-                ascii_eq_ignore_case(decoded, needle)
-            }) {
+            if self
+                .with_decoded_valid_row(row_index, |decoded| ascii_eq_ignore_case(decoded, needle))
+            {
                 set_bit(output_bitmap, row_index);
             }
         });
@@ -144,22 +144,25 @@ impl FrseBlock {
                 payload,
             } = residuals
         {
-            let verdicts = symbol_table.build_prefix_ignore_ascii_case_verdicts(prefix_needle);
-            scan_symbol_verdicts(
-                SymbolStream::new(symbol_table, token_offsets, payload),
-                TokenVerdicts::first(&verdicts),
-                active_rows,
-                output_bitmap,
-                |row_index| (row_len(row_out_offsets, row_index) < prefix_len).then_some(false),
-                |tokens| {
-                    symbol_early_exit_starts_with_ignore_ascii_case(
-                        symbol_table,
-                        payload,
-                        tokens,
-                        prefix_needle,
-                    )
-                },
-            );
+            with_scratch(&VERDICT_SCRATCH, |verdict_buffer| {
+                let verdicts = symbol_table
+                    .build_prefix_ignore_ascii_case_verdicts(prefix_needle, verdict_buffer);
+                scan_symbol_verdicts(
+                    SymbolStream::new(symbol_table, token_offsets, payload),
+                    TokenVerdicts::first(verdicts),
+                    active_rows,
+                    output_bitmap,
+                    |row_index| (row_len(row_out_offsets, row_index) < prefix_len).then_some(false),
+                    |tokens| {
+                        symbol_early_exit_starts_with_ignore_ascii_case(
+                            symbol_table,
+                            payload,
+                            tokens,
+                            prefix_needle,
+                        )
+                    },
+                );
+            });
             return Ok(());
         }
         self.filter_predicate_rows(active_rows, output_bitmap, |row| {
@@ -213,22 +216,25 @@ impl FrseBlock {
                 payload,
             } = residuals
         {
-            let verdicts = symbol_table.build_suffix_ignore_ascii_case_verdicts(suffix_needle);
-            scan_symbol_verdicts(
-                SymbolStream::new(symbol_table, token_offsets, payload),
-                TokenVerdicts::last(&verdicts),
-                active_rows,
-                output_bitmap,
-                |row_index| (row_len(row_out_offsets, row_index) < suffix_len).then_some(false),
-                |tokens| {
-                    symbol_early_exit_ends_with_ignore_ascii_case(
-                        symbol_table,
-                        payload,
-                        tokens,
-                        suffix_needle,
-                    )
-                },
-            );
+            with_scratch(&VERDICT_SCRATCH, |verdict_buffer| {
+                let verdicts = symbol_table
+                    .build_suffix_ignore_ascii_case_verdicts(suffix_needle, verdict_buffer);
+                scan_symbol_verdicts(
+                    SymbolStream::new(symbol_table, token_offsets, payload),
+                    TokenVerdicts::last(verdicts),
+                    active_rows,
+                    output_bitmap,
+                    |row_index| (row_len(row_out_offsets, row_index) < suffix_len).then_some(false),
+                    |tokens| {
+                        symbol_early_exit_ends_with_ignore_ascii_case(
+                            symbol_table,
+                            payload,
+                            tokens,
+                            suffix_needle,
+                        )
+                    },
+                );
+            });
             return Ok(());
         }
         self.filter_predicate_rows(active_rows, output_bitmap, |row| {
@@ -278,15 +284,16 @@ impl FrseBlock {
                 },
         } = &self.data
         {
-            let nfa = symbol_table.build_nfa_filter_ignore_ascii_case(needle);
-            filter_contains_direct_symbol_ignore_ascii_case(
-                SymbolStream::new(symbol_table, offsets, payload),
-                &nfa,
-                row_out_offsets,
-                needle,
-                active_rows,
-                output_bitmap,
-            );
+            with_scratch(&NFA_MASK_SCRATCH, |nfa_masks| {
+                filter_contains_direct_symbol_ignore_ascii_case(
+                    SymbolStream::new(symbol_table, offsets, payload),
+                    &symbol_table.build_nfa_filter_ignore_ascii_case(needle, nfa_masks),
+                    row_out_offsets,
+                    needle,
+                    active_rows,
+                    output_bitmap,
+                );
+            });
             return Ok(());
         }
         self.filter_predicate_rows(active_rows, output_bitmap, |row| {
@@ -319,13 +326,15 @@ fn filter_eq_ignore_ascii_case_symbol(
         });
         return;
     }
-    let verdicts = symbol_table.build_eq_ignore_ascii_case_verdicts(needle);
-    scan_symbol_verdicts(
-        stream,
-        TokenVerdicts::first(&verdicts),
-        active_rows,
-        output_bitmap,
-        |row_index| (row_len(row_out_offsets, row_index) != needle_len).then_some(false),
-        |tokens| symbol_early_exit_eq_ignore_ascii_case(symbol_table, payload, tokens, needle),
-    );
+    with_scratch(&VERDICT_SCRATCH, |verdict_buffer| {
+        let verdicts = symbol_table.build_eq_ignore_ascii_case_verdicts(needle, verdict_buffer);
+        scan_symbol_verdicts(
+            stream,
+            TokenVerdicts::first(verdicts),
+            active_rows,
+            output_bitmap,
+            |row_index| (row_len(row_out_offsets, row_index) != needle_len).then_some(false),
+            |tokens| symbol_early_exit_eq_ignore_ascii_case(symbol_table, payload, tokens, needle),
+        );
+    });
 }

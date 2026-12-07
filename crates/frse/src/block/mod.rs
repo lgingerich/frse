@@ -37,7 +37,8 @@ use crate::codecs::mini_block::{
 };
 use crate::codecs::radix::RadixExceptions;
 use crate::codecs::symbol::{
-    SeedDictionary, SymbolScratchSlot, SymbolTable, SymbolWidth, release_symbol_thread_scratch,
+    SeedDictionary, SymbolScratchSlot, SymbolTable, SymbolWidth, VERDICT_SCRATCH,
+    release_symbol_thread_scratch,
 };
 use crate::config::CodecConfig;
 use crate::errors::{CodecError, RowError};
@@ -45,6 +46,7 @@ use crate::util::bitmap::is_valid_bit;
 use crate::util::bytes::fnv1a_64;
 use crate::util::input::{ColumnOffset, FlatRows, SliceRows};
 use crate::util::narrow;
+use crate::util::scratch::{release_query_thread_scratch, release_scratch};
 
 pub(super) const WIRE_MAGIC: [u8; 4] = *b"FRSE";
 pub(super) const WIRE_VERSION: u8 = 1;
@@ -158,13 +160,18 @@ impl fmt::Debug for CodecScratch {
     }
 }
 
-/// Release any lazily allocated per-thread encode/decode scratch buffers on the calling thread.
+/// Release any lazily allocated per-thread encode, decode, and query scratch buffers on the
+/// calling thread.
 ///
 /// Useful for short-lived worker threads or memory-constrained pools that use the convenience
 /// methods ([`FrseCodec::encode`], [`FrseBlock::decode_all`]) without an explicit [`CodecScratch`].
+/// Query scratch (filters, hashing, and long-row fallbacks) is always thread-local and keeps the
+/// capacity of the largest query on the thread until released.
 pub fn release_thread_scratch() {
     release_symbol_thread_scratch();
     decode::release_decode_thread_scratch();
+    release_query_thread_scratch();
+    release_scratch(&VERDICT_SCRATCH);
 }
 
 /// Uniform block-level residual representation tag (ordered by information-theoretic code rate).

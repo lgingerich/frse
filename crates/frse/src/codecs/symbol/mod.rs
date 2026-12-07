@@ -59,7 +59,7 @@ use std::sync::{Arc, OnceLock};
 
 pub(crate) use encode::SymbolEncoder;
 pub(crate) use query::{
-    TokenVerdicts, Verdict, filter_contains_direct_symbol,
+    TokenVerdicts, VERDICT_SCRATCH, Verdict, filter_contains_direct_symbol,
     filter_contains_direct_symbol_ignore_ascii_case, scan_symbol_verdicts,
     symbol_early_exit_compare, symbol_early_exit_ends_with,
     symbol_early_exit_ends_with_ignore_ascii_case, symbol_early_exit_eq,

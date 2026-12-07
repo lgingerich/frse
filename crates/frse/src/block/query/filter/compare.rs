@@ -16,12 +16,14 @@ use crate::codecs::radix::{
     NibbleSimdRegisters, PackedAlphabet, RadixExceptions, SkeletonSimdRegisters,
 };
 use crate::codecs::symbol::{
-    SymbolStream, TokenVerdicts, Verdict, scan_symbol_verdicts, symbol_early_exit_compare,
+    SymbolStream, TokenVerdicts, VERDICT_SCRATCH, Verdict, scan_symbol_verdicts,
+    symbol_early_exit_compare,
 };
 use crate::errors::RowError;
 use crate::util::bitmap::{ActiveRows, clear_bit, set_bit};
 use crate::util::bytes::lcp_len;
 use crate::util::narrow;
+use crate::util::scratch::with_scratch;
 
 /// The four ordered comparisons the range engine evaluates (`Eq`/`Ne` take the equality filters).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -294,6 +296,8 @@ impl FrseBlock {
                 self.filter_compare_inner(query, selection_mask, output_bitmap)
             }
             (Some(lower_query), Some(upper_query)) => {
+                // One allocation per call, kept on purpose: a reused thread-local mask measured
+                // 4-8% slower on prefix-frame blocks than this fresh `Vec` (P10.02).
                 let mut lower_mask = Vec::new();
                 self.filter_compare_inner(lower_query, selection_mask, &mut lower_mask)?;
                 self.filter_compare_inner(upper_query, Some(&lower_mask), output_bitmap)
@@ -389,7 +393,6 @@ impl FrseBlock {
     ) {
         let RangeQuery { op, bound } = query;
         let less_matches = op.matches(Ordering::Less);
-        let mut row_buffer = Vec::new();
         match &prefix_frame.index {
             PrefixIndex::Stride8 { prefix_lens } => {
                 for group_index in 0..prefix_frame.anchors.count() {
@@ -418,11 +421,7 @@ impl FrseBlock {
                             // Otherwise the shared prefix is a proper prefix of the bound, so a
                             // row with nothing past it sorts first.
                             _ if row_len(row_out_offsets, row_index) == prefix_len => less_matches,
-                            _ => op.matches(self.compare_bound_valid_buffer(
-                                row_index,
-                                bound,
-                                &mut row_buffer,
-                            )),
+                            _ => op.matches(self.compare_bound_valid(row_index, bound)),
                         };
                         if matched {
                             set_bit(output_bitmap, row_index);
@@ -442,11 +441,7 @@ impl FrseBlock {
                             }
                         }
                         _ => {
-                            if op.matches(self.compare_bound_valid_buffer(
-                                row_index,
-                                bound,
-                                &mut row_buffer,
-                            )) {
+                            if op.matches(self.compare_bound_valid(row_index, bound)) {
                                 set_bit(output_bitmap, row_index);
                             }
                         }
@@ -550,7 +545,6 @@ impl FrseBlock {
         let first_bound_byte = bound[0];
         let less_matches = op.matches(Ordering::Less);
         let greater_matches = op.matches(Ordering::Greater);
-        let mut row_buffer = Vec::new();
         active_rows.for_each(|row_index| {
             if row_len(row_out_offsets, row_index) == 0 {
                 if less_matches {
@@ -566,9 +560,7 @@ impl FrseBlock {
             let matched = match first_byte(payload[payload_start]).cmp(&first_bound_byte) {
                 Ordering::Less => less_matches,
                 Ordering::Greater => greater_matches,
-                Ordering::Equal => {
-                    op.matches(self.compare_bound_valid_buffer(row_index, bound, &mut row_buffer))
-                }
+                Ordering::Equal => op.matches(self.compare_bound_valid(row_index, bound)),
             };
             if matched {
                 set_bit(output_bitmap, row_index);
@@ -749,27 +741,29 @@ fn filter_compare_direct_symbol(
         payload,
         ..
     } = stream;
-    let verdicts = match op {
-        RangeOp::Lt => symbol_table.build_lt_verdicts(bound),
-        RangeOp::Le => symbol_table.build_le_verdicts(bound),
-        RangeOp::Gt => symbol_table.build_gt_verdicts(bound),
-        RangeOp::Ge => symbol_table.build_ge_verdicts(bound),
-    };
-    scan_symbol_verdicts(
-        stream,
-        TokenVerdicts::first(&verdicts),
-        active_rows,
-        output_bitmap,
-        |row_index| (row_len(row_out_offsets, row_index) == 0).then_some(less_matches),
-        |tokens| {
-            op.matches(symbol_early_exit_compare(
-                symbol_table,
-                payload,
-                tokens,
-                bound,
-            ))
-        },
-    );
+    with_scratch(&VERDICT_SCRATCH, |verdict_buffer| {
+        let verdicts = match op {
+            RangeOp::Lt => symbol_table.build_lt_verdicts(bound, verdict_buffer),
+            RangeOp::Le => symbol_table.build_le_verdicts(bound, verdict_buffer),
+            RangeOp::Gt => symbol_table.build_gt_verdicts(bound, verdict_buffer),
+            RangeOp::Ge => symbol_table.build_ge_verdicts(bound, verdict_buffer),
+        };
+        scan_symbol_verdicts(
+            stream,
+            TokenVerdicts::first(verdicts),
+            active_rows,
+            output_bitmap,
+            |row_index| (row_len(row_out_offsets, row_index) == 0).then_some(less_matches),
+            |tokens| {
+                op.matches(symbol_early_exit_compare(
+                    symbol_table,
+                    payload,
+                    tokens,
+                    bound,
+                ))
+            },
+        );
+    });
 }
 
 /// Skeleton range filter when every row's first byte is the same constant and differs from the

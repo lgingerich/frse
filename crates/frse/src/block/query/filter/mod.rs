@@ -227,7 +227,6 @@ impl FrseBlock {
             BlockData::Framed {
                 row_out_offsets, ..
             } => {
-                let mut row_buffer = Vec::new();
                 active_rows.for_each(|row_index| {
                     let row_byte_len = row_len(row_out_offsets, row_index);
                     if row_byte_len == 0 {
@@ -236,9 +235,7 @@ impl FrseBlock {
                         }
                         return;
                     }
-                    if self.with_decoded_valid_row_buffer(row_index, &mut row_buffer, |decoded| {
-                        predicate(decoded)
-                    }) {
+                    if self.with_decoded_valid_row(row_index, |decoded| predicate(decoded)) {
                         set_bit(output_bitmap, row_index);
                     }
                 });

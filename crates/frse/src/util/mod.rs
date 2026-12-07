@@ -6,12 +6,14 @@
 //! - [`bitmap`]: 64-bit output selection bitmap and Arrow-compatible validity bitmap helpers.
 //! - [`crc32c`]: Pure safe-Rust slicing-by-8 CRC32C (Castagnoli) checksum.
 //! - [`input`]: Zero-copy columnar row input sources (`SliceRows`, `FlatRows<O>`).
+//! - [`scratch`]: Thread-local reusable query scratch buffers (`with_scratch`).
 //! - [`wire`]: Checked `WireReader`, `WireSink`/`CountingSink`, and compact `u16`/`u32` array I/O.
 
 pub(crate) mod bitmap;
 pub(crate) mod bytes;
 pub(crate) mod crc32c;
 pub(crate) mod input;
+pub(crate) mod scratch;
 pub(crate) mod wire;
 
 use std::fmt::Debug;

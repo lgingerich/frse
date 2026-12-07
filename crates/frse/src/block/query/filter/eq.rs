@@ -13,11 +13,13 @@ use crate::block::{
 };
 use crate::codecs::radix::PackedAlphabet;
 use crate::codecs::symbol::{
-    SymbolStream, TokenVerdicts, Verdict, scan_symbol_verdicts, symbol_early_exit_eq,
+    SymbolStream, TokenVerdicts, VERDICT_SCRATCH, Verdict, scan_symbol_verdicts,
+    symbol_early_exit_eq,
 };
 use crate::config::DECODE_BUFFER_PADDING;
 use crate::errors::RowError;
 use crate::util::bitmap::{ActiveRows, set_bit};
+use crate::util::scratch::{ROW_SCRATCH, with_scratch};
 use crate::util::{narrow, u64_to_usize};
 
 /// Maximum needle count for linear `IN` membership probing before building a `HashSet`.
@@ -174,10 +176,9 @@ impl FrseBlock {
                 }
             }
         }
-        let mut row_buffer = Vec::new();
         active_rows.for_each(|row_index| {
             if row_len(row_out_offsets, row_index) == needle.len()
-                && self.eq_valid_buffer(row_index, needle, &mut row_buffer)
+                && self.eq_valid(row_index, needle)
             {
                 set_bit(output_bitmap, row_index);
             }
@@ -215,7 +216,6 @@ impl FrseBlock {
                 Verdict::Undecided
             };
         }
-        let mut row_buffer = Vec::new();
         active_rows.for_each(|row_index| {
             match anchor_verdicts[usize::from(row_anchors[row_index])] {
                 Verdict::Reject => {}
@@ -226,7 +226,7 @@ impl FrseBlock {
                 }
                 Verdict::Undecided => {
                     if row_len(row_out_offsets, row_index) == needle.len()
-                        && self.eq_valid_buffer(row_index, needle, &mut row_buffer)
+                        && self.eq_valid(row_index, needle)
                     {
                         set_bit(output_bitmap, row_index);
                     }
@@ -411,7 +411,6 @@ impl FrseBlock {
     ) {
         let NeedleLenBounds { has_empty, .. } = needle_set.len_bounds;
         let len_range = needle_set.len_bounds.len_range();
-        let mut row_buffer = Vec::new();
         active_rows.for_each(|row_index| {
             let row_byte_len = row_len(row_out_offsets, row_index);
             if !len_range.contains(&row_byte_len) {
@@ -423,9 +422,8 @@ impl FrseBlock {
                 }
                 return;
             }
-            if self.with_decoded_valid_row_buffer(row_index, &mut row_buffer, |decoded| {
-                needle_set.lookup.contains(decoded)
-            }) {
+            if self.with_decoded_valid_row(row_index, |decoded| needle_set.lookup.contains(decoded))
+            {
                 set_bit(output_bitmap, row_index);
             }
         });
@@ -446,47 +444,54 @@ impl FrseBlock {
         let NeedleLenBounds { has_empty, .. } = needle_set.len_bounds;
         let len_range = needle_set.len_bounds.len_range();
         let lookup = &needle_set.lookup;
-        let verdicts = symbol_table.build_in_verdicts(needle_set.needles);
-        let current_row_len = Cell::new(0usize);
-        let mut heap_buffer = Vec::new();
-        scan_symbol_verdicts(
-            stream,
-            TokenVerdicts::first(&verdicts),
-            active_rows,
-            output_bitmap,
-            |row_index| {
-                let row_byte_len = row_len(row_out_offsets, row_index);
-                if row_byte_len == 0 {
-                    Some(has_empty)
-                } else if len_range.contains(&row_byte_len) {
-                    current_row_len.set(row_byte_len);
-                    None
-                } else {
-                    Some(false)
-                }
-            },
-            |tokens| {
-                let row_byte_len = current_row_len.get();
-                if row_byte_len <= STACK_ROW_LEN_MAX {
-                    let mut stack_buffer = [0u8; STACK_ROW_CAPACITY];
-                    let decoded_len = symbol_table.decode_random_access_tokens(
-                        payload,
-                        tokens,
-                        &mut stack_buffer,
-                    );
-                    lookup.contains(&stack_buffer[..decoded_len])
-                } else {
-                    // Cannot overflow: a `u32` row length plus padding (`config.rs` const assert).
-                    let needed_capacity = row_byte_len + DECODE_BUFFER_PADDING as usize;
-                    if heap_buffer.len() < needed_capacity {
-                        heap_buffer.resize(needed_capacity, 0);
+        with_scratch(&VERDICT_SCRATCH, |verdict_buffer| {
+            let verdicts = symbol_table.build_in_verdicts(needle_set.needles, verdict_buffer);
+            let current_row_len = Cell::new(0usize);
+            scan_symbol_verdicts(
+                stream,
+                TokenVerdicts::first(verdicts),
+                active_rows,
+                output_bitmap,
+                |row_index| {
+                    let row_byte_len = row_len(row_out_offsets, row_index);
+                    if row_byte_len == 0 {
+                        Some(has_empty)
+                    } else if len_range.contains(&row_byte_len) {
+                        current_row_len.set(row_byte_len);
+                        None
+                    } else {
+                        Some(false)
                     }
-                    let decoded_len =
-                        symbol_table.decode_random_access_tokens(payload, tokens, &mut heap_buffer);
-                    lookup.contains(&heap_buffer[..decoded_len])
-                }
-            },
-        );
+                },
+                |tokens| {
+                    let row_byte_len = current_row_len.get();
+                    if row_byte_len <= STACK_ROW_LEN_MAX {
+                        let mut stack_buffer = [0u8; STACK_ROW_CAPACITY];
+                        let decoded_len = symbol_table.decode_random_access_tokens(
+                            payload,
+                            tokens,
+                            &mut stack_buffer,
+                        );
+                        lookup.contains(&stack_buffer[..decoded_len])
+                    } else {
+                        with_scratch(&ROW_SCRATCH, |heap_buffer| {
+                            // Cannot overflow: a `u32` row length plus padding (`config.rs` const
+                            // assert).
+                            let needed_capacity = row_byte_len + DECODE_BUFFER_PADDING as usize;
+                            if heap_buffer.len() < needed_capacity {
+                                heap_buffer.resize(needed_capacity, 0);
+                            }
+                            let decoded_len = symbol_table.decode_random_access_tokens(
+                                payload,
+                                tokens,
+                                heap_buffer,
+                            );
+                            lookup.contains(&heap_buffer[..decoded_len])
+                        })
+                    }
+                },
+            );
+        });
     }
 }
 
@@ -587,21 +592,23 @@ fn filter_eq_direct_symbol(
         });
         return;
     }
-    let verdicts = symbol_table.build_eq_verdicts(needle);
-    if verdicts[..usize::from(symbol_table.symbol_count())]
-        .iter()
-        .all(|&verdict| verdict == Verdict::Reject)
-    {
-        return;
-    }
-    scan_symbol_verdicts(
-        stream,
-        TokenVerdicts::first(&verdicts),
-        active_rows,
-        output_bitmap,
-        |row_index| (row_len(row_out_offsets, row_index) != needle.len()).then_some(false),
-        |tokens| symbol_early_exit_eq(symbol_table, payload, tokens, needle),
-    );
+    with_scratch(&VERDICT_SCRATCH, |verdict_buffer| {
+        let verdicts = symbol_table.build_eq_verdicts(needle, verdict_buffer);
+        if verdicts[..usize::from(symbol_table.symbol_count())]
+            .iter()
+            .all(|&verdict| verdict == Verdict::Reject)
+        {
+            return;
+        }
+        scan_symbol_verdicts(
+            stream,
+            TokenVerdicts::first(verdicts),
+            active_rows,
+            output_bitmap,
+            |row_index| (row_len(row_out_offsets, row_index) != needle.len()).then_some(false),
+            |tokens| symbol_early_exit_eq(symbol_table, payload, tokens, needle),
+        );
+    });
 }
 
 fn filter_eq_direct_skeleton(
