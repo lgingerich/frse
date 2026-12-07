@@ -100,9 +100,13 @@ impl FrseBlock {
             BlockData::Framed {
                 prefix: None,
                 row_out_offsets,
-                residuals: ResidualData::Raw { offsets, payload },
+                residuals:
+                    ResidualData::Raw {
+                        byte_offsets,
+                        payload,
+                    },
             } => compute_zone_map_direct_raw(
-                offsets.as_deref(),
+                byte_offsets.as_deref(),
                 row_out_offsets,
                 payload,
                 self.row_count as usize,
@@ -418,7 +422,7 @@ fn compute_zone_map_whole_dictionary(
 
 /// Find `(min, max)` spans directly in `Direct + Raw` payload (zero byte duplication).
 fn compute_zone_map_direct_raw(
-    offsets: Option<&[u32]>,
+    byte_offsets: Option<&[u32]>,
     row_out_offsets: &[u32],
     payload: &[u8],
     row_count: usize,
@@ -430,7 +434,7 @@ fn compute_zone_map_direct_raw(
         if !is_valid_bit(validity, row_index) {
             continue;
         }
-        let span = raw_row_span(offsets, row_out_offsets, row_index);
+        let span = raw_row_span(byte_offsets, row_out_offsets, row_index);
         let row_slice = &payload[span.0..span.1];
         if entry_min.is_none_or(|(_, current)| row_slice < current) {
             entry_min = Some((span, row_slice));

@@ -41,8 +41,8 @@ fn copy_anchor_simd16<S: Simd>(
     target: &mut [u8],
     write_offset: u32,
 ) -> u32 {
-    let anchor_start = anchors.offsets[anchor_id];
-    let len = anchors.offsets[anchor_id + 1] - anchor_start;
+    let anchor_start = anchors.byte_offsets[anchor_id];
+    let len = anchors.byte_offsets[anchor_id + 1] - anchor_start;
     let (start, position) = (anchor_start as usize, write_offset as usize);
     u8x16::from_slice(simd, &anchors.data[start..start + 16])
         .store_slice(&mut target[position..position + 16]);
@@ -57,8 +57,8 @@ fn copy_anchor_simd32<S: Simd>(
     target: &mut [u8],
     write_offset: u32,
 ) -> u32 {
-    let anchor_start = anchors.offsets[anchor_id];
-    let len = anchors.offsets[anchor_id + 1] - anchor_start;
+    let anchor_start = anchors.byte_offsets[anchor_id];
+    let len = anchors.byte_offsets[anchor_id + 1] - anchor_start;
     let (start, position) = (anchor_start as usize, write_offset as usize);
     u8x32::from_slice(simd, &anchors.data[start..start + 32])
         .store_slice(&mut target[position..position + 32]);
@@ -73,8 +73,8 @@ fn copy_anchor_simd64<S: Simd>(
     target: &mut [u8],
     write_offset: u32,
 ) -> u32 {
-    let anchor_start = anchors.offsets[anchor_id];
-    let len = anchors.offsets[anchor_id + 1] - anchor_start;
+    let anchor_start = anchors.byte_offsets[anchor_id];
+    let len = anchors.byte_offsets[anchor_id + 1] - anchor_start;
     let (start, position, len_bytes) = (anchor_start as usize, write_offset as usize, len as usize);
     if len_bytes <= 64 {
         u8x32::from_slice(simd, &anchors.data[start..start + 32])
@@ -97,7 +97,7 @@ fn copy_anchor_exact(
     target: &mut [u8],
     write_offset: u32,
 ) -> u32 {
-    let len = anchors.offsets[anchor_id + 1] - anchors.offsets[anchor_id];
+    let len = anchors.byte_offsets[anchor_id + 1] - anchors.byte_offsets[anchor_id];
     let slice = anchors.slice(anchor_id);
     let position = write_offset as usize;
     target[position..position + slice.len()].copy_from_slice(slice);
@@ -465,7 +465,9 @@ fn decode_whole_group<S: Simd>(
         GroupKind::Sparse {
             base_id,
             exception_mask,
-        } if anchors.offsets[base_id as usize + 1] == anchors.offsets[base_id as usize] => {
+        } if anchors.byte_offsets[base_id as usize + 1]
+            == anchors.byte_offsets[base_id as usize] =>
+        {
             let exception_count = exception_mask.count_ones() as usize;
             ids.unpack_sparse_exceptions(group_index, exception_count, group_ids);
             decode_whole_group_sparse_empty(anchors, quarter, exception_mask, count, group_ids);
@@ -496,7 +498,7 @@ fn decode_whole_group_constant(
     anchor_id: usize,
     count: usize,
 ) {
-    let len_u32 = anchors.offsets[anchor_id + 1] - anchors.offsets[anchor_id];
+    let len_u32 = anchors.byte_offsets[anchor_id + 1] - anchors.byte_offsets[anchor_id];
     let slice = anchors.slice(anchor_id);
     let len = slice.len();
     let mut abs_offset = quarter.base + quarter.write_offset;

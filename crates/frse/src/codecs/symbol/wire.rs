@@ -281,17 +281,17 @@ impl SymbolTable {
     pub(crate) fn validate_rows_stream(
         &self,
         payload: &[u8],
-        offsets: &[u32],
+        token_offsets: &[u32],
         row_count: usize,
         residual_len: impl Fn(usize) -> usize,
     ) -> Result<(), CodecError> {
         let symbol_count = usize::from(self.symbol_count);
         assert_eq!(
-            offsets.len(),
+            token_offsets.len(),
             row_count + 1,
             "token offsets hold a leading 0 plus one end per row"
         );
-        let total_tokens = offsets[row_count] as usize;
+        let total_tokens = token_offsets[row_count] as usize;
         assert_eq!(
             payload.len(),
             self.payload_byte_len(total_tokens),
@@ -312,7 +312,7 @@ impl SymbolTable {
         }
         for row_id in 0..row_count {
             let expected = residual_len(row_id);
-            let tokens = offsets[row_id] as usize..offsets[row_id + 1] as usize;
+            let tokens = token_offsets[row_id] as usize..token_offsets[row_id + 1] as usize;
             if expected == 0 {
                 if !tokens.is_empty() {
                     return Err(CodecError::CorruptBlock {

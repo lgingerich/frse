@@ -180,10 +180,10 @@ impl FrseCodec {
     pub fn encode_offsets<O: ColumnOffset>(
         &self,
         data: &[u8],
-        offsets: &[O],
+        byte_offsets: &[O],
         validity: Option<&[u8]>,
     ) -> Result<FrseBlock, CodecError> {
-        self.encode_offsets_with_options(data, offsets, validity, EncodeOptions::new())
+        self.encode_offsets_with_options(data, byte_offsets, validity, EncodeOptions::new())
     }
 
     /// [`Self::encode_offsets`] with an optional [`SeedDictionary`] and [`CodecScratch`]
@@ -194,11 +194,11 @@ impl FrseCodec {
     pub fn encode_offsets_with_options<O: ColumnOffset>(
         &self,
         data: &[u8],
-        offsets: &[O],
+        byte_offsets: &[O],
         validity: Option<&[u8]>,
         options: EncodeOptions<'_>,
     ) -> Result<FrseBlock, CodecError> {
-        let rows_source = FlatRows::new(data, offsets, validity)?;
+        let rows_source = FlatRows::new(data, byte_offsets, validity)?;
         Ok(FrseBlock::encode_source(rows_source, &self.config, options))
     }
 }
@@ -430,7 +430,7 @@ impl FrseBlock {
         }
         Some(WholeDictionaryExport {
             dictionary_data: anchors.raw_data_slice(),
-            dictionary_offsets: &anchors.offsets,
+            dictionary_offsets: &anchors.byte_offsets,
             ids,
             row_count: self.row_count,
             validity: self.validity.as_deref(),
@@ -930,7 +930,7 @@ pub(super) struct AnchorTable {
     /// Materialized anchor bytes (padded `+64B`).
     pub(super) data: Vec<u8>,
     /// Prefix-sum byte offsets (`anchor_count + 1`).
-    pub(super) offsets: Vec<u32>,
+    pub(super) byte_offsets: Vec<u32>,
     /// Lazily computed FNV-1a hashes per anchor (populated on first `WholeDictionary::hash_row`
     /// call).
     pub(super) hashes: OnceLock<Vec<u64>>,
@@ -954,7 +954,7 @@ impl Clone for AnchorTable {
             .map_or_else(OnceLock::new, |cached| OnceLock::from(cached.clone()));
         Self {
             data: self.data.clone(),
-            offsets: self.offsets.clone(),
+            byte_offsets: self.byte_offsets.clone(),
             hashes,
             wire_compressed: self.wire_compressed.clone(),
             front_coded_lcp_wire: self.front_coded_lcp_wire.clone(),
@@ -966,7 +966,7 @@ impl Clone for AnchorTable {
 impl AnchorTable {
     #[inline(always)]
     pub(super) fn count(&self) -> usize {
-        self.offsets
+        self.byte_offsets
             .len()
             .checked_sub(1)
             .expect("anchor offsets are a prefix-sum array that starts with offsets[0]")
@@ -974,13 +974,13 @@ impl AnchorTable {
 
     #[inline(always)]
     pub(super) fn len_of(&self, anchor_id: usize) -> usize {
-        (self.offsets[anchor_id + 1] - self.offsets[anchor_id]) as usize
+        (self.byte_offsets[anchor_id + 1] - self.byte_offsets[anchor_id]) as usize
     }
 
     #[inline(always)]
     pub(super) fn slice(&self, anchor_id: usize) -> &[u8] {
-        let start = self.offsets[anchor_id] as usize;
-        let end = self.offsets[anchor_id + 1] as usize;
+        let start = self.byte_offsets[anchor_id] as usize;
+        let end = self.byte_offsets[anchor_id + 1] as usize;
         &self.data[start..end]
     }
 
@@ -998,7 +998,7 @@ impl AnchorTable {
     pub(super) fn raw_wire_bytes(&self) -> &[u8] {
         match &self.wire_compressed {
             Some(buffer) => buffer,
-            None => &self.data[..self.offsets[self.count()] as usize],
+            None => &self.data[..self.byte_offsets[self.count()] as usize],
         }
     }
 
@@ -1006,7 +1006,7 @@ impl AnchorTable {
     #[inline(always)]
     pub(super) fn raw_data_len(&self) -> usize {
         *self
-            .offsets
+            .byte_offsets
             .last()
             .expect("anchor offsets are a prefix-sum array that starts with offsets[0]")
             as usize
@@ -1127,15 +1127,15 @@ impl PrefixFrame {
     pub(super) fn anchor_offset_and_len(&self, row_id: usize) -> (usize, usize) {
         match &self.index {
             PrefixIndex::Stride8 { prefix_lens } => (
-                self.anchors.offsets[row_id >> STRIDE8_ROW_SHIFT] as usize,
+                self.anchors.byte_offsets[row_id >> STRIDE8_ROW_SHIFT] as usize,
                 usize::from(prefix_lens[row_id]),
             ),
             PrefixIndex::Dictionary { row_anchors } => {
                 let anchor_id = usize::from(row_anchors[row_id]);
-                let anchor_offset = self.anchors.offsets[anchor_id] as usize;
+                let anchor_offset = self.anchors.byte_offsets[anchor_id] as usize;
                 (
                     anchor_offset,
-                    self.anchors.offsets[anchor_id + 1] as usize - anchor_offset,
+                    self.anchors.byte_offsets[anchor_id + 1] as usize - anchor_offset,
                 )
             }
         }
@@ -1153,11 +1153,11 @@ pub(super) fn row_len(row_out_offsets: &[u32], row_id: usize) -> usize {
 /// For `Direct + Raw`, `offsets` is `None` and `row_out_offsets` is reused directly.
 #[inline(always)]
 pub(super) fn raw_row_span(
-    offsets: Option<&[u32]>,
+    byte_offsets: Option<&[u32]>,
     row_out_offsets: &[u32],
     row_id: usize,
 ) -> (usize, usize) {
-    let active_offsets = offsets.unwrap_or(row_out_offsets);
+    let active_offsets = byte_offsets.unwrap_or(row_out_offsets);
     (
         active_offsets[row_id] as usize,
         active_offsets[row_id + 1] as usize,
@@ -1171,11 +1171,11 @@ pub(super) fn raw_row_span(
 /// `skeleton_packed_len = ceil(skeleton.variable_len / 2)`.
 #[inline(always)]
 pub(super) fn skeleton_row_span(
-    offsets: Option<&[u32]>,
+    byte_offsets: Option<&[u32]>,
     skeleton_packed_len: usize,
     row_id: usize,
 ) -> (usize, usize) {
-    match offsets {
+    match byte_offsets {
         Some(row_offsets) => (
             row_offsets[row_id] as usize,
             row_offsets[row_id + 1] as usize,
@@ -1204,7 +1204,7 @@ pub(super) enum ResidualData {
     },
     Raw {
         /// `None` when `Direct` (reuses `BlockData::Framed::row_out_offsets`).
-        offsets: Option<Vec<u32>>,
+        byte_offsets: Option<Vec<u32>>,
         /// Raw literal bytes (padded `+32B`).
         payload: Vec<u8>,
     },

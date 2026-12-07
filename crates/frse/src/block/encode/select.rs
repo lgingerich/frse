@@ -831,12 +831,12 @@ fn estimate_framed_residuals_wire_radix4(
     match &radix4 {
         ResidualData::Radix(RadixResidual::SkeletonNibble16(SkeletonResidual {
             skeleton,
-            offsets,
+            byte_offsets,
             exceptions,
             ..
         })) => {
             let meta_bytes = Alphabet16::WIRE_LEN + skeleton.wire_len();
-            let payload_bytes = match offsets {
+            let payload_bytes = match byte_offsets {
                 Some(row_offsets) => row_offsets[residual_rows.len()] as usize,
                 None => residual_rows.len() * usize::from(skeleton.variable_len()).div_ceil(2),
             };
@@ -848,12 +848,12 @@ fn estimate_framed_residuals_wire_radix4(
             ))
         }
         ResidualData::Radix(RadixResidual::Nibble16(PackedResidual {
-            offsets,
+            byte_offsets,
             exceptions,
             ..
         })) => {
             let meta_bytes = Alphabet16::WIRE_LEN;
-            let payload_bytes = offsets[residual_rows.len()] as usize;
+            let payload_bytes = byte_offsets[residual_rows.len()] as usize;
             Some(radix_wire_estimate(
                 meta_bytes,
                 payload_bytes,
@@ -886,7 +886,7 @@ fn estimate_framed_residuals_wire_radix64(
     let candidate = discover_radix64_sample(radix_sample)?;
     let high_entropy = candidate.high_entropy;
     let Some(ResidualData::Radix(RadixResidual::Radix64(PackedResidual {
-        offsets,
+        byte_offsets,
         exceptions,
         ..
     }))) = try_encode_radix64(&residual_rows, total_sample_bytes, candidate)
@@ -894,7 +894,7 @@ fn estimate_framed_residuals_wire_radix64(
         return None;
     };
     let meta_bytes = Alphabet64::WIRE_LEN;
-    let payload_bytes = offsets[residual_rows.len()] as usize;
+    let payload_bytes = byte_offsets[residual_rows.len()] as usize;
     Some(Radix64Estimate {
         wire_len: radix_wire_estimate(meta_bytes, payload_bytes, exceptions.as_deref(), scale)
             as u64,
@@ -914,16 +914,16 @@ fn estimate_framed_residuals_wire_symbol(
     if choice.encoder().is_empty() {
         return None;
     }
-    let mut offsets = Vec::with_capacity(residual_rows.len() + 1);
+    let mut token_offsets = Vec::with_capacity(residual_rows.len() + 1);
     let mut payload = Vec::with_capacity(total_sample_bytes / 2 + 64);
     choice
         .encoder()
-        .encode_rows_uniform(&residual_rows, &mut offsets, &mut payload, scratch);
+        .encode_rows_uniform(&residual_rows, &mut token_offsets, &mut payload, scratch);
     let sample_payload = choice
         .symbol_table()
-        .payload_byte_len(offsets[residual_rows.len()] as usize);
+        .payload_byte_len(token_offsets[residual_rows.len()] as usize);
     let symbol_table_wire = choice.wire_overhead();
-    let offsets_wire = estimate_packed_u32_lens_scaled(&offsets, context.row_count as usize);
+    let offsets_wire = estimate_packed_u32_lens_scaled(&token_offsets, context.row_count as usize);
     Some(
         symbol_table_wire
             + offsets_wire

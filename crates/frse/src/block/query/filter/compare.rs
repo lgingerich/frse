@@ -468,8 +468,11 @@ impl FrseBlock {
                     active_rows.fill(output_bitmap);
                 }
             }
-            ResidualData::Raw { offsets, payload } => {
-                let offsets_ref = offsets.as_deref();
+            ResidualData::Raw {
+                byte_offsets,
+                payload,
+            } => {
+                let offsets_ref = byte_offsets.as_deref();
                 active_rows.for_each(|row_index| {
                     let (payload_start, payload_end) =
                         raw_row_span(offsets_ref, row_out_offsets, row_index);
@@ -530,13 +533,13 @@ impl FrseBlock {
         let RangeQuery { op, bound } = query;
         let PackedResidual {
             alphabet,
-            offsets,
+            byte_offsets,
             payload,
             exceptions,
         } = residual;
         let alphabet = &**alphabet;
         let payload = payload.as_slice();
-        let offsets = offsets.as_slice();
+        let byte_offsets = byte_offsets.as_slice();
         let exceptions = exceptions.as_deref();
         let first_byte = |first_packed_byte| alphabet.first_decoded_byte(first_packed_byte);
         assert!(
@@ -553,8 +556,10 @@ impl FrseBlock {
                 }
                 return;
             }
-            let (payload_start, payload_end) =
-                (offsets[row_index] as usize, offsets[row_index + 1] as usize);
+            let (payload_start, payload_end) = (
+                byte_offsets[row_index] as usize,
+                byte_offsets[row_index + 1] as usize,
+            );
             if payload_start == payload_end {
                 return;
             }
@@ -623,14 +628,14 @@ fn filter_compare_direct_skeleton_scan(
     let SkeletonResidual {
         alphabet,
         skeleton,
-        offsets,
+        byte_offsets,
         payload,
         exceptions,
     } = residual;
     let alphabet = &**alphabet;
     let skeleton = &**skeleton;
     let payload = payload.as_slice();
-    let offsets = offsets.as_deref();
+    let byte_offsets = byte_offsets.as_deref();
     let exceptions = exceptions.as_deref();
     let less_matches = op.matches(Ordering::Less);
     let greater_matches = op.matches(Ordering::Greater);
@@ -649,7 +654,7 @@ fn filter_compare_direct_skeleton_scan(
         let skeleton_registers = SkeletonSimdRegisters::load(simd, skeleton);
         active_rows.for_each(|row_index| {
             let (payload_start, payload_end) =
-                skeleton_row_span(offsets, packed_variable_len, row_index);
+                skeleton_row_span(byte_offsets, packed_variable_len, row_index);
             if payload_start == payload_end {
                 // `packed_variable_len == 0` is never true (`SkeletonTemplate::from_parts` keeps a
                 // variable position), so this sets no bit: an unpacked row is NULL or an exception

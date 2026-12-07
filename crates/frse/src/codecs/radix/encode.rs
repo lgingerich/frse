@@ -150,7 +150,7 @@ impl SkeletonTemplate {
 
 /// Encoded radix row payload (`+32B` padded) plus optional PFOR sparse exception table.
 pub(crate) struct RadixEncoded {
-    pub(crate) offsets: Vec<u32>,
+    pub(crate) byte_offsets: Vec<u32>,
     pub(crate) payload: Vec<u8>,
     pub(crate) exceptions: Option<Box<RadixExceptions>>,
 }
@@ -267,7 +267,7 @@ pub(crate) fn encode_with_pfor_exceptions<'a, R: RowSource<'a>>(
 ) -> Option<RadixEncoded> {
     let budget = ExceptionBudget::new(rows, sizes.total_raw_bytes);
 
-    let mut offsets = Vec::with_capacity(rows.len() + 1);
+    let mut byte_offsets = Vec::with_capacity(rows.len() + 1);
     let mut payload =
         Vec::with_capacity(u64_to_usize(sizes.payload_estimate) + RESIDUAL_PADDING_BYTES);
     let mut exception_ids = Vec::new();
@@ -275,7 +275,7 @@ pub(crate) fn encode_with_pfor_exceptions<'a, R: RowSource<'a>>(
     let mut exception_data = Vec::new();
 
     for row_index in 0..rows.len() {
-        offsets.push(narrow(payload.len()));
+        byte_offsets.push(narrow(payload.len()));
         if !rows.is_valid(row_index) {
             continue;
         }
@@ -294,9 +294,9 @@ pub(crate) fn encode_with_pfor_exceptions<'a, R: RowSource<'a>>(
             exception_offsets.push(narrow(exception_data.len()));
         }
     }
-    offsets.push(narrow(payload.len()));
+    byte_offsets.push(narrow(payload.len()));
     assert_eq!(
-        offsets.len(),
+        byte_offsets.len(),
         rows.len() + 1,
         "one payload offset per row plus the end"
     );
@@ -329,7 +329,7 @@ pub(crate) fn encode_with_pfor_exceptions<'a, R: RowSource<'a>>(
     payload.resize(payload.len() + RESIDUAL_PADDING_BYTES, 0);
     shrink_if_oversized(&mut payload);
     Some(RadixEncoded {
-        offsets,
+        byte_offsets,
         payload,
         exceptions,
     })

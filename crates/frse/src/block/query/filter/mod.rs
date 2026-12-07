@@ -221,9 +221,13 @@ impl FrseBlock {
             BlockData::Framed {
                 prefix: None,
                 row_out_offsets,
-                residuals: ResidualData::Raw { offsets, payload },
+                residuals:
+                    ResidualData::Raw {
+                        byte_offsets,
+                        payload,
+                    },
             } => {
-                let offsets_ref = offsets.as_deref();
+                let offsets_ref = byte_offsets.as_deref();
                 active_rows.for_each(|row_index| {
                     let (payload_start, payload_end) =
                         raw_row_span(offsets_ref, row_out_offsets, row_index);

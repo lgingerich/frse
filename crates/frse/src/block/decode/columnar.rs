@@ -190,8 +190,8 @@ impl FrseBlock {
             BlockData::WholeDictionary { anchors, ids, .. } => {
                 for (out_index, &row_u32) in indices.iter().enumerate() {
                     let anchor_id = ids.get(row_u32 as usize) as usize;
-                    let anchor_start = anchors.offsets[anchor_id] as usize;
-                    let len = anchors.offsets[anchor_id + 1] as usize - anchor_start;
+                    let anchor_start = anchors.byte_offsets[anchor_id] as usize;
+                    let len = anchors.byte_offsets[anchor_id + 1] as usize - anchor_start;
                     if len > 0 {
                         let target_offset = row_offsets[out_index] as usize;
                         copy_padded_slice(
@@ -301,8 +301,8 @@ fn decode_whole_dictionary_range(
                 ids.unpack_group_ids(group_index, group_len, kind, &mut group_ids);
                 for &anchor_id in &group_ids[lane..lane + take] {
                     row_offsets.push(write_offset);
-                    let anchor_start = anchors.offsets[anchor_id as usize];
-                    let len = anchors.offsets[anchor_id as usize + 1] - anchor_start;
+                    let anchor_start = anchors.byte_offsets[anchor_id as usize];
+                    let len = anchors.byte_offsets[anchor_id as usize + 1] - anchor_start;
                     if len > 0 {
                         copy_padded_slice(
                             &anchors.data[anchor_start as usize..],

@@ -264,7 +264,7 @@ pub(super) fn try_encode_radix4<'a, R: RowSource<'a>>(
                 ceiling_bytes: narrow(total_raw_bytes),
             };
             let RadixEncoded {
-                offsets,
+                byte_offsets,
                 payload,
                 exceptions,
             } = encode_with_pfor_exceptions(
@@ -273,12 +273,13 @@ pub(super) fn try_encode_radix4<'a, R: RowSource<'a>>(
                 |row| skeleton.matches_row(row, &alphabet),
                 |row, out| skeleton.encode(row, &alphabet, out),
             )?;
-            let optional_offsets = (exceptions.is_some() || rows.has_nulls()).then_some(offsets);
+            let optional_offsets =
+                (exceptions.is_some() || rows.has_nulls()).then_some(byte_offsets);
             Some(ResidualData::Radix(RadixResidual::SkeletonNibble16(
                 SkeletonResidual {
                     alphabet,
                     skeleton,
-                    offsets: optional_offsets,
+                    byte_offsets: optional_offsets,
                     payload,
                     exceptions,
                 },
@@ -295,7 +296,7 @@ pub(super) fn try_encode_radix4<'a, R: RowSource<'a>>(
                 return None;
             }
             let RadixEncoded {
-                offsets,
+                byte_offsets,
                 payload,
                 exceptions,
             } = encode_with_pfor_exceptions(
@@ -312,7 +313,7 @@ pub(super) fn try_encode_radix4<'a, R: RowSource<'a>>(
             Some(ResidualData::Radix(RadixResidual::Nibble16(
                 PackedResidual {
                     alphabet,
-                    offsets,
+                    byte_offsets,
                     payload,
                     exceptions,
                 },
@@ -328,7 +329,7 @@ fn encode_radix64_with_alphabet<'a, R: RowSource<'a>>(
     alphabet: Box<Alphabet64>,
 ) -> Option<ResidualData> {
     let RadixEncoded {
-        offsets,
+        byte_offsets,
         payload,
         exceptions,
     } = encode_with_pfor_exceptions(
@@ -340,7 +341,7 @@ fn encode_radix64_with_alphabet<'a, R: RowSource<'a>>(
     Some(ResidualData::Radix(RadixResidual::Radix64(
         PackedResidual {
             alphabet,
-            offsets,
+            byte_offsets,
             payload,
             exceptions,
         },
@@ -406,12 +407,12 @@ pub(super) fn encode_symbol_or_radix64_or_raw<'a, R: RowSource<'a>>(
 ) -> ResidualData {
     let mut best_symbol: Option<(usize, ResidualData)> = None;
     if !choice.encoder().is_empty() {
-        let mut offsets = Vec::with_capacity(residuals.len() + 1);
+        let mut token_offsets = Vec::with_capacity(residuals.len() + 1);
         let mut payload = Vec::with_capacity(total_residual_bytes / 2 + 64);
         choice
             .encoder()
-            .encode_rows_uniform(residuals, &mut offsets, &mut payload, scratch);
-        let offsets_wire = packed_u32_lens_wire_len(&offsets);
+            .encode_rows_uniform(residuals, &mut token_offsets, &mut payload, scratch);
+        let offsets_wire = packed_u32_lens_wire_len(&token_offsets);
         let symbol_wire = payload.len() + offsets_wire + choice.wire_overhead();
         if symbol_wire < total_residual_bytes {
             payload.resize(payload.len() + RESIDUAL_PADDING_BYTES, 0);
@@ -420,7 +421,7 @@ pub(super) fn encode_symbol_or_radix64_or_raw<'a, R: RowSource<'a>>(
                 symbol_wire,
                 ResidualData::Symbol {
                     symbol_table: choice.symbol_table_arc(),
-                    token_offsets: offsets,
+                    token_offsets,
                     payload,
                 },
             ));
@@ -452,9 +453,16 @@ pub(super) fn encode_symbol_or_radix64_or_raw<'a, R: RowSource<'a>>(
     if let Some((_, symbol_residuals)) = best_symbol {
         return symbol_residuals;
     }
+    encode_raw_residuals(residuals, total_residual_bytes, framing)
+}
 
+fn encode_raw_residuals<'a, R: RowSource<'a>>(
+    residuals: &R,
+    total_residual_bytes: usize,
+    framing: ResidualFraming,
+) -> ResidualData {
     let mut payload = Vec::with_capacity(total_residual_bytes + RESIDUAL_PADDING_BYTES);
-    let offsets = match framing {
+    let byte_offsets = match framing {
         ResidualFraming::Direct => {
             for row_index in 0..residuals.len() {
                 if residuals.is_valid(row_index) {
@@ -477,5 +485,8 @@ pub(super) fn encode_symbol_or_radix64_or_raw<'a, R: RowSource<'a>>(
     };
     assert_eq!(payload.len(), total_residual_bytes, "Raw keeps every byte");
     payload.resize(payload.len() + RESIDUAL_PADDING_BYTES, 0);
-    ResidualData::Raw { offsets, payload }
+    ResidualData::Raw {
+        byte_offsets,
+        payload,
+    }
 }

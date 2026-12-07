@@ -217,7 +217,7 @@ impl<'a> RowSource<'a> for SliceRows<'a> {
 /// Arrow-compatible validity bitmap.
 pub(crate) struct FlatRows<'a, O: ColumnOffset> {
     data: &'a [u8],
-    offsets: &'a [O],
+    byte_offsets: &'a [O],
     row_count: u32,
     validity: Option<Vec<u8>>,
     null_count: u32,
@@ -226,20 +226,20 @@ pub(crate) struct FlatRows<'a, O: ColumnOffset> {
 impl<'a, O: ColumnOffset> FlatRows<'a, O> {
     pub(crate) fn new(
         data: &'a [u8],
-        offsets: &'a [O],
+        byte_offsets: &'a [O],
         validity: Option<&[u8]>,
     ) -> Result<Self, CodecError> {
-        if offsets.is_empty() {
+        if byte_offsets.is_empty() {
             return Ok(Self {
                 data,
-                offsets,
+                byte_offsets,
                 row_count: 0,
                 validity: None,
                 null_count: 0,
             });
         }
-        let row_count = checked_row_count(offsets.len() - 1)?;
-        let first = offsets[0]
+        let row_count = checked_row_count(byte_offsets.len() - 1)?;
+        let first = byte_offsets[0]
             .to_usize_checked()
             .ok_or(CodecError::InvalidInput {
                 detail: "negative or out-of-range offset",
@@ -253,7 +253,7 @@ impl<'a, O: ColumnOffset> FlatRows<'a, O> {
         let validity_ref = norm_validity.as_deref();
         let mut previous_offset = first;
         let mut total_bytes = 0u64;
-        for (row_index, &offset) in offsets[1..].iter().enumerate() {
+        for (row_index, &offset) in byte_offsets[1..].iter().enumerate() {
             let current_offset = offset.to_usize_checked().ok_or(CodecError::InvalidInput {
                 detail: "negative or out-of-range offset",
             })?;
@@ -279,7 +279,7 @@ impl<'a, O: ColumnOffset> FlatRows<'a, O> {
         assert_source_checked(total_bytes, row_count, null_count, validity_ref);
         Ok(Self {
             data,
-            offsets,
+            byte_offsets,
             row_count,
             validity: norm_validity,
             null_count,
@@ -320,8 +320,12 @@ impl<'a, O: ColumnOffset> RowSource<'a> for FlatRows<'a, O> {
             return &[];
         }
         const VALIDATED: &str = "FlatRows::new converted and bounds-checked every offset";
-        let start = self.offsets[index].to_usize_checked().expect(VALIDATED);
-        let end = self.offsets[index + 1].to_usize_checked().expect(VALIDATED);
+        let start = self.byte_offsets[index]
+            .to_usize_checked()
+            .expect(VALIDATED);
+        let end = self.byte_offsets[index + 1]
+            .to_usize_checked()
+            .expect(VALIDATED);
         &self.data[start..end]
     }
 }

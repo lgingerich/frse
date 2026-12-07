@@ -508,23 +508,23 @@ impl PackedValues for [u16] {
 
 /// Element lengths (`offsets[i + 1] - offsets[i]`) of a prefix-sum offsets array.
 struct PackedLens<'a> {
-    offsets: &'a [u32],
+    prefix_offsets: &'a [u32],
 }
 
 impl<'a> PackedLens<'a> {
-    fn new(offsets: &'a [u32]) -> Self {
+    fn new(prefix_offsets: &'a [u32]) -> Self {
         assert!(
-            !offsets.is_empty(),
+            !prefix_offsets.is_empty(),
             "a prefix-sum offsets array starts with offsets[0]"
         );
-        Self { offsets }
+        Self { prefix_offsets }
     }
 }
 
 impl PackedValues for PackedLens<'_> {
     #[inline]
     fn count(&self) -> usize {
-        self.offsets.len() - 1
+        self.prefix_offsets.len() - 1
     }
 
     #[inline]
@@ -536,7 +536,7 @@ impl PackedValues for PackedLens<'_> {
         let group = &mut scratch[..range.len()];
         for (target, pair) in group
             .iter_mut()
-            .zip(self.offsets[range.start..=range.end].windows(2))
+            .zip(self.prefix_offsets[range.start..=range.end].windows(2))
         {
             *target = pair[1] - pair[0];
         }
@@ -559,8 +559,8 @@ pub(crate) fn packed_u32_slice_wire_len(values: &[u32]) -> usize {
 
 /// Exact `PackedU32` wire byte count written by [`write_packed_u32_lens`] for `offsets`.
 #[must_use]
-pub(crate) fn packed_u32_lens_wire_len(offsets: &[u32]) -> usize {
-    packed_wire_len(&PackedLens::new(offsets))
+pub(crate) fn packed_u32_lens_wire_len(prefix_offsets: &[u32]) -> usize {
+    packed_wire_len(&PackedLens::new(prefix_offsets))
 }
 
 /// Exact wire byte count [`write_packed`] writes for `values`.
@@ -775,8 +775,8 @@ pub(crate) fn write_packed_u16_slice(values: &[u16], out: &mut impl WireSink) {
 
 /// Write prefix-sum offsets as 64-element FOR mini-block element lengths
 /// (`offsets[i+1] - offsets[i]`).
-pub(crate) fn write_packed_u32_lens(offsets: &[u32], out: &mut impl WireSink) {
-    write_packed(&PackedLens::new(offsets), out);
+pub(crate) fn write_packed_u32_lens(prefix_offsets: &[u32], out: &mut impl WireSink) {
+    write_packed(&PackedLens::new(prefix_offsets), out);
 }
 
 /// Write `values` as one canonical packed array: nothing for zero values, one bare group for up to
@@ -1257,7 +1257,7 @@ impl<'a> BorrowedPackedU32<'a> {
     fn group_offsets(&self) -> Result<&[u32], CodecError> {
         let cached = self.group_offsets.get_or_init(|| {
             let group_count = self.len().div_ceil(PACKED_GROUP_SIZE);
-            let mut offsets = Vec::with_capacity(group_count);
+            let mut group_byte_offsets = Vec::with_capacity(group_count);
             let mut reader = WireReader::new(self.raw);
             let mut remaining = self.len();
             while remaining > 0 {
@@ -1265,17 +1265,17 @@ impl<'a> BorrowedPackedU32<'a> {
                     u32::try_from(reader.position()).map_err(|_| CodecError::CorruptBlock {
                         detail: "packed integer group offset overflow",
                     })?;
-                offsets.push(offset);
+                group_byte_offsets.push(offset);
                 let group_len = remaining.min(PACKED_GROUP_SIZE);
                 // Validate and skip the group; only its start offset is recorded.
                 let _ = parse_group(&mut reader, group_len, PackedWidth::U32)?;
                 remaining -= group_len;
             }
             reader.finish()?;
-            Ok(offsets)
+            Ok(group_byte_offsets)
         });
         match cached {
-            Ok(offsets) => Ok(offsets.as_slice()),
+            Ok(group_byte_offsets) => Ok(group_byte_offsets.as_slice()),
             Err(err) => Err(err.clone()),
         }
     }
@@ -1291,11 +1291,11 @@ impl<'a> BorrowedPackedU32<'a> {
         let (group_start, group_len, lane) = if self.len() <= PACKED_GROUP_SIZE {
             (0usize, self.len(), index)
         } else {
-            let offsets = self.group_offsets()?;
+            let group_byte_offsets = self.group_offsets()?;
             let group_index = index / PACKED_GROUP_SIZE;
             let lane = index % PACKED_GROUP_SIZE;
             let group_len = (self.len() - group_index * PACKED_GROUP_SIZE).min(PACKED_GROUP_SIZE);
-            (offsets[group_index] as usize, group_len, lane)
+            (group_byte_offsets[group_index] as usize, group_len, lane)
         };
         let mut reader = WireReader::new(&self.raw[group_start..]);
         let group = parse_group(&mut reader, group_len, PackedWidth::U32)?;
@@ -1426,8 +1426,8 @@ pub(crate) fn read_packed_u32_lens(
     let offset_count = count.checked_add(1).ok_or(CodecError::CorruptBlock {
         detail: "prefix-sum offset count overflow",
     })?;
-    let mut offsets = Vec::with_capacity(offset_count);
-    offsets.push(0u32);
+    let mut prefix_offsets = Vec::with_capacity(offset_count);
+    prefix_offsets.push(0u32);
     let mut running_offset = 0u32;
     let mut inner = WireReader::new(raw);
     let mut remaining = count;
@@ -1444,7 +1444,7 @@ pub(crate) fn read_packed_u32_lens(
                         .ok_or(CodecError::CorruptBlock {
                             detail: "prefix-sum offset overflow",
                         })?;
-                offsets.push(running_offset);
+                prefix_offsets.push(running_offset);
             }
         } else {
             unpack_group_checked(group, group_len, PackedWidth::U32, &mut group_buffer)?;
@@ -1455,13 +1455,13 @@ pub(crate) fn read_packed_u32_lens(
                         .ok_or(CodecError::CorruptBlock {
                             detail: "prefix-sum offset overflow",
                         })?;
-                offsets.push(running_offset);
+                prefix_offsets.push(running_offset);
             }
         }
         remaining -= group_len;
     }
     inner.finish()?;
-    Ok(offsets)
+    Ok(prefix_offsets)
 }
 
 #[cfg(test)]

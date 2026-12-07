@@ -83,9 +83,12 @@ fn decode_framed_direct(
 ) {
     match residuals {
         ResidualData::Empty => {}
-        ResidualData::Raw { offsets, payload } => {
+        ResidualData::Raw {
+            byte_offsets,
+            payload,
+        } => {
             assert!(
-                offsets.is_none(),
+                byte_offsets.is_none(),
                 "Direct Raw rows are stored back to back, so row_out_offsets index the payload"
             );
             let total_raw_bytes = row_out_offsets[row_count] as usize;
@@ -127,7 +130,7 @@ fn decode_framed_direct_nibble16(
 ) {
     let PackedResidual {
         alphabet,
-        offsets,
+        byte_offsets,
         payload,
         ..
     } = residual;
@@ -135,7 +138,7 @@ fn decode_framed_direct_nibble16(
         let nibble_registers = NibbleSimdRegisters::load(simd, alphabet);
         run_direct_rows_four_quarter(out, row_out_offsets, row_count, |row_index, target| {
             let (packed_start, packed_end) =
-                (offsets[row_index] as usize, offsets[row_index + 1] as usize);
+                (byte_offsets[row_index] as usize, byte_offsets[row_index + 1] as usize);
             if packed_start < packed_end {
                 let len = row_len(row_out_offsets, row_index);
                 decode_nibble16_simd(
@@ -160,12 +163,12 @@ fn decode_framed_direct_skeleton(
     let SkeletonResidual {
         alphabet,
         skeleton,
-        offsets,
+        byte_offsets,
         payload,
         ..
     } = residual;
     let skeleton_packed_len = usize::from(skeleton.variable_len()).div_ceil(2);
-    let offsets_ref = offsets.as_deref();
+    let offsets_ref = byte_offsets.as_deref();
     dispatch!(Level::new(), simd => {
         let nibble_registers = NibbleSimdRegisters::load(simd, alphabet);
         let skeleton_registers = SkeletonSimdRegisters::load(simd, skeleton);
@@ -194,7 +197,7 @@ fn decode_framed_direct_radix64(
 ) {
     let PackedResidual {
         alphabet,
-        offsets,
+        byte_offsets,
         payload,
         ..
     } = residual;
@@ -202,7 +205,7 @@ fn decode_framed_direct_radix64(
         let radix64_registers = Radix64SimdRegisters::load(simd, alphabet);
         run_direct_rows_four_quarter(out, row_out_offsets, row_count, |row_index, target| {
             let (packed_start, packed_end) =
-                (offsets[row_index] as usize, offsets[row_index + 1] as usize);
+                (byte_offsets[row_index] as usize, byte_offsets[row_index + 1] as usize);
             if packed_start < packed_end {
                 let len = row_len(row_out_offsets, row_index);
                 decode_radix64_simd(
@@ -221,7 +224,7 @@ fn decode_framed_direct_radix64(
 fn decode_direct_symbol(
     symbol_table: &SymbolTable,
     row_out_offsets: &[u32],
-    offsets: &[u32],
+    token_offsets: &[u32],
     payload: &[u8],
     row_count: usize,
     out: &mut [u8],
@@ -237,24 +240,21 @@ fn decode_direct_symbol(
                     row_out_offsets[split3] as usize,
                 ],
             );
+            let (token1, token2, token3, token_end) = (
+                token_offsets[split1] as usize,
+                token_offsets[split2] as usize,
+                token_offsets[split3] as usize,
+                token_offsets[row_count] as usize,
+            );
             match symbol_table.width() {
                 SymbolWidth::U8 => {
                     symbol_table.decode_four_quarter_u8(
                         simd,
                         [
-                            (&payload[0..offsets[split1] as usize], quarter0),
-                            (
-                                &payload[offsets[split1] as usize..offsets[split2] as usize],
-                                quarter1,
-                            ),
-                            (
-                                &payload[offsets[split2] as usize..offsets[split3] as usize],
-                                quarter2,
-                            ),
-                            (
-                                &payload[offsets[split3] as usize..offsets[row_count] as usize],
-                                quarter3,
-                            ),
+                            (&payload[0..token1], quarter0),
+                            (&payload[token1..token2], quarter1),
+                            (&payload[token2..token3], quarter2),
+                            (&payload[token3..token_end], quarter3),
                         ],
                     );
                 }
@@ -263,13 +263,10 @@ fn decode_direct_symbol(
                         simd,
                         payload,
                         [
-                            (0..offsets[split1] as usize, quarter0),
-                            (offsets[split1] as usize..offsets[split2] as usize, quarter1),
-                            (offsets[split2] as usize..offsets[split3] as usize, quarter2),
-                            (
-                                offsets[split3] as usize..offsets[row_count] as usize,
-                                quarter3,
-                            ),
+                            (0..token1, quarter0),
+                            (token1..token2, quarter1),
+                            (token2..token3, quarter2),
+                            (token3..token_end, quarter3),
                         ],
                     );
                 }
@@ -278,7 +275,7 @@ fn decode_direct_symbol(
         }
         for row_index in 0..row_count {
             let out_start = row_out_offsets[row_index] as usize;
-            let tokens = offsets[row_index] as usize..offsets[row_index + 1] as usize;
+            let tokens = token_offsets[row_index] as usize..token_offsets[row_index + 1] as usize;
             if !tokens.is_empty() {
                 decode_symbol_tokens(
                     simd,
@@ -357,14 +354,14 @@ fn decode_framed_prefix_quarters(
     match residuals {
         ResidualData::Radix(RadixResidual::Nibble16(PackedResidual {
             alphabet,
-            offsets,
+            byte_offsets,
             payload,
             ..
         })) => decode_prefix_nibble16_entry(
             prefix,
             alphabet,
             row_out_offsets,
-            offsets,
+            byte_offsets,
             payload,
             quarters,
         ),
@@ -373,21 +370,24 @@ fn decode_framed_prefix_quarters(
         }
         ResidualData::Radix(RadixResidual::Radix64(PackedResidual {
             alphabet,
-            offsets,
+            byte_offsets,
             payload,
             ..
         })) => decode_prefix_radix64_entry(
             prefix,
             alphabet,
             row_out_offsets,
-            offsets,
+            byte_offsets,
             payload,
             quarters,
         ),
-        ResidualData::Raw { offsets, payload } => decode_prefix_raw_entry(
+        ResidualData::Raw {
+            byte_offsets,
+            payload,
+        } => decode_prefix_raw_entry(
             prefix,
             row_out_offsets,
-            offsets.as_deref().expect(
+            byte_offsets.as_deref().expect(
                 "a prefix frame strips row bytes, so Raw residuals carry their own offsets",
             ),
             payload,
@@ -690,15 +690,17 @@ fn make_prefix_quarters<'a>(
 fn make_token_balanced_prefix_quarters<'a>(
     out: &'a mut [u8],
     row_out_offsets: &[u32],
-    offsets: &[u32],
+    token_offsets: &[u32],
     row_count: usize,
 ) -> Option<[Quarter<'a>; 4]> {
-    let total_tokens = offsets[row_count] as usize;
+    let total_tokens = token_offsets[row_count] as usize;
     if total_tokens >= BALANCED_QUARTER_TOKENS_MIN {
-        let split1 = offsets.partition_point(|&offset| (offset as usize) < total_tokens / 4) & !7;
-        let split2 = offsets.partition_point(|&offset| (offset as usize) < total_tokens / 2) & !7;
+        let split1 =
+            token_offsets.partition_point(|&offset| (offset as usize) < total_tokens / 4) & !7;
+        let split2 =
+            token_offsets.partition_point(|&offset| (offset as usize) < total_tokens / 2) & !7;
         let split3 =
-            offsets.partition_point(|&offset| (offset as usize) < total_tokens * 3 / 4) & !7;
+            token_offsets.partition_point(|&offset| (offset as usize) < total_tokens * 3 / 4) & !7;
         if splits_make_four_quarters([split1, split2, split3], row_count) {
             return Some(make_quarters(
                 out,
@@ -734,7 +736,7 @@ impl<'a, S: Simd> Stride8Cursor32<'a, S> {
     /// with `DECODE_BUFFER_PADDING` bytes, so the load is in bounds even for an empty table.
     #[inline(always)]
     pub(super) fn new(simd: S, anchors: &'a AnchorTable, prefix_lens: &'a [u16]) -> Self {
-        let anchor_offset = anchors.offsets[0] as usize;
+        let anchor_offset = anchors.byte_offsets[0] as usize;
         Self {
             anchors,
             prefix_lens,
@@ -750,7 +752,7 @@ impl<S: Simd> PrefixCursor<S> for Stride8Cursor32<'_, S> {
         let group_index = row >> STRIDE8_ROW_SHIFT;
         if group_index != self.current_group as usize {
             self.current_group = narrow(group_index);
-            let anchor_offset = self.anchors.offsets[group_index] as usize;
+            let anchor_offset = self.anchors.byte_offsets[group_index] as usize;
             self.anchor_vec =
                 u8x32::from_slice(simd, &self.anchors.data[anchor_offset..anchor_offset + 32]);
         }
@@ -778,7 +780,7 @@ impl<'a, S: Simd> Stride8CursorGeneral<'a, S> {
     /// with `DECODE_BUFFER_PADDING` (64) bytes, so the loads are in bounds even for an empty table.
     #[inline(always)]
     pub(super) fn new(simd: S, anchors: &'a AnchorTable, prefix_lens: &'a [u16]) -> Self {
-        let anchor_offset = anchors.offsets[0];
+        let anchor_offset = anchors.byte_offsets[0];
         let offset = anchor_offset as usize;
         Self {
             anchors,
@@ -797,7 +799,7 @@ impl<S: Simd> PrefixCursor<S> for Stride8CursorGeneral<'_, S> {
         let group_index = row >> STRIDE8_ROW_SHIFT;
         if group_index != self.current_group as usize {
             self.current_group = narrow(group_index);
-            self.anchor_offset = self.anchors.offsets[group_index];
+            self.anchor_offset = self.anchors.byte_offsets[group_index];
             let offset = self.anchor_offset as usize;
             self.anchor_vec0 = u8x32::from_slice(simd, &self.anchors.data[offset..offset + 32]);
             self.anchor_vec1 =
@@ -840,8 +842,8 @@ impl<S: Simd> PrefixCursor<S> for PrefixDictionaryCursor32<'_> {
     #[inline(always)]
     fn write_prefix_fast(&mut self, simd: S, row: usize, target: &mut [u8]) -> usize {
         let anchor_id = usize::from(self.row_anchors[row]);
-        let offset = self.anchors.offsets[anchor_id] as usize;
-        let prefix_len = self.anchors.offsets[anchor_id + 1] as usize - offset;
+        let offset = self.anchors.byte_offsets[anchor_id] as usize;
+        let prefix_len = self.anchors.byte_offsets[anchor_id + 1] as usize - offset;
         u8x32::from_slice(simd, &self.anchors.data[offset..offset + 32])
             .store_slice(&mut target[..32]);
         prefix_len
@@ -870,8 +872,8 @@ impl<S: Simd> PrefixCursor<S> for PrefixDictionaryCursorGeneral<'_> {
     #[inline(always)]
     fn write_prefix_fast(&mut self, simd: S, row: usize, target: &mut [u8]) -> usize {
         let anchor_id = usize::from(self.row_anchors[row]);
-        let offset = self.anchors.offsets[anchor_id] as usize;
-        let prefix_len = self.anchors.offsets[anchor_id + 1] as usize - offset;
+        let offset = self.anchors.byte_offsets[anchor_id] as usize;
+        let prefix_len = self.anchors.byte_offsets[anchor_id + 1] as usize - offset;
         if prefix_len <= 64 {
             u8x32::from_slice(simd, &self.anchors.data[offset..offset + 32])
                 .store_slice(&mut target[..32]);
@@ -931,12 +933,15 @@ macro_rules! dispatch_residual_decoder {
                 let $decode_residual = |_: usize, _: usize, _: &mut [u8]| {};
                 $body
             }
-            $crate::block::ResidualData::Raw { offsets, payload } => {
-                let (offsets, row_out_offsets) = (offsets.as_deref(), $row_out_offsets);
+            $crate::block::ResidualData::Raw {
+                byte_offsets,
+                payload,
+            } => {
+                let (byte_offsets, row_out_offsets) = (byte_offsets.as_deref(), $row_out_offsets);
                 let $decode_residual =
                     move |row_index: usize, residual_len: usize, target: &mut [u8]| {
                         let (packed_start, packed_end) =
-                            $crate::block::raw_row_span(offsets, row_out_offsets, row_index);
+                            $crate::block::raw_row_span(byte_offsets, row_out_offsets, row_index);
                         target[..residual_len].copy_from_slice(&payload[packed_start..packed_end]);
                     };
                 $body
@@ -989,7 +994,7 @@ fn decode_prefix_nibble16_entry(
     prefix: &PrefixFrame,
     alphabet: &Alphabet16,
     row_out_offsets: &[u32],
-    offsets: &[u32],
+    byte_offsets: &[u32],
     payload: &[u8],
     quarters: [Quarter<'_>; 4],
 ) {
@@ -1004,7 +1009,7 @@ fn decode_prefix_nibble16_entry(
                 cursor,
                 |row_index, residual_len, residual_target| {
                     let (packed_start, packed_end) =
-                        (offsets[row_index] as usize, offsets[row_index + 1] as usize);
+                        (byte_offsets[row_index] as usize, byte_offsets[row_index + 1] as usize);
                     if packed_start < packed_end {
                         decode_nibble16_simd(
                             simd,
@@ -1030,12 +1035,12 @@ fn decode_prefix_skeleton_entry(
     let SkeletonResidual {
         alphabet,
         skeleton,
-        offsets,
+        byte_offsets,
         payload,
         ..
     } = skeleton_residual;
-    let (alphabet, skeleton, offsets): (&Alphabet16, &SkeletonTemplate, Option<&[u32]>) =
-        (alphabet, skeleton, offsets.as_deref());
+    let (alphabet, skeleton, byte_offsets): (&Alphabet16, &SkeletonTemplate, Option<&[u32]>) =
+        (alphabet, skeleton, byte_offsets.as_deref());
     let skeleton_packed_len = usize::from(skeleton.variable_len()).div_ceil(2);
     dispatch!(Level::new(), simd => {
         let nibble_registers = NibbleSimdRegisters::load(simd, alphabet);
@@ -1049,7 +1054,7 @@ fn decode_prefix_skeleton_entry(
                 cursor,
                 |row_index, _residual_len, residual_target| {
                     let (packed_start, packed_end) =
-                        skeleton_row_span(offsets, skeleton_packed_len, row_index);
+                        skeleton_row_span(byte_offsets, skeleton_packed_len, row_index);
                     if packed_start < packed_end {
                         skeleton.decode_row_simd(
                             simd,
@@ -1070,7 +1075,7 @@ fn decode_prefix_radix64_entry(
     prefix: &PrefixFrame,
     alphabet: &Alphabet64,
     row_out_offsets: &[u32],
-    offsets: &[u32],
+    byte_offsets: &[u32],
     payload: &[u8],
     quarters: [Quarter<'_>; 4],
 ) {
@@ -1085,7 +1090,7 @@ fn decode_prefix_radix64_entry(
                 cursor,
                 |row_index, residual_len, residual_target| {
                     let (packed_start, packed_end) =
-                        (offsets[row_index] as usize, offsets[row_index + 1] as usize);
+                        (byte_offsets[row_index] as usize, byte_offsets[row_index + 1] as usize);
                     if packed_start < packed_end {
                         decode_radix64_simd(
                             payload,
@@ -1106,7 +1111,7 @@ fn decode_prefix_radix64_entry(
 fn decode_prefix_raw_entry(
     prefix: &PrefixFrame,
     row_out_offsets: &[u32],
-    offsets: &[u32],
+    byte_offsets: &[u32],
     payload: &[u8],
     quarters: [Quarter<'_>; 4],
 ) {
@@ -1120,7 +1125,7 @@ fn decode_prefix_raw_entry(
                 cursor,
                 |row_index, residual_len, residual_target| {
                     if residual_len > 0 {
-                        let packed_start = offsets[row_index] as usize;
+                        let packed_start = byte_offsets[row_index] as usize;
                         residual_target[..residual_len]
                             .copy_from_slice(&payload[packed_start..packed_start + residual_len]);
                     }
@@ -1147,17 +1152,17 @@ fn decode_prefix_rows_four_quarter<S: Simd, C: PrefixCursor<S>>(
         .each_ref()
         .map(|quarter| quarter.safe_end(row_out_offsets));
     let mut rows = quarters.each_ref().map(|quarter| quarter.rows().start);
-    let mut offsets = [0usize; 4];
+    let mut byte_offsets = [0usize; 4];
     let mut cursors = [cursor.clone(), cursor.clone(), cursor.clone(), cursor];
 
     while (0..4).all(|lane| rows[lane] < safe_ends[lane]) {
         for lane in 0..4 {
-            let (row, offset) = (rows[lane], offsets[lane]);
+            let (row, offset) = (rows[lane], byte_offsets[lane]);
             let output = &mut *quarters[lane].output;
             let total = row_len(row_out_offsets, row);
             let prefix_len = cursors[lane].write_prefix_fast(simd, row, &mut output[offset..]);
             decode_residual(row, total - prefix_len, &mut output[offset + prefix_len..]);
-            offsets[lane] += total;
+            byte_offsets[lane] += total;
             rows[lane] += 1;
         }
     }
@@ -1167,7 +1172,7 @@ fn decode_prefix_rows_four_quarter<S: Simd, C: PrefixCursor<S>>(
         prefix,
         row_out_offsets,
         quarters,
-        std::array::from_fn(|lane| (rows[lane], offsets[lane])),
+        std::array::from_fn(|lane| (rows[lane], byte_offsets[lane])),
         decode_residual,
     );
 }
@@ -1232,7 +1237,7 @@ fn next_prefix_batch_end(
             }
         }
         PrefixIndex::Dictionary { row_anchors } => {
-            let anchor_offsets = &prefix.anchors.offsets;
+            let anchor_offsets = &prefix.anchors.byte_offsets;
             while batch_end < limit {
                 let anchor_id = usize::from(row_anchors[batch_end]);
                 let prefix_len =

@@ -118,9 +118,12 @@ impl FrseBlock {
                 }
                 match residuals {
                     ResidualData::Empty => true,
-                    ResidualData::Raw { offsets, payload } => {
+                    ResidualData::Raw {
+                        byte_offsets,
+                        payload,
+                    } => {
                         let (payload_start, payload_end) =
-                            raw_row_span(offsets.as_deref(), row_out_offsets, row_id);
+                            raw_row_span(byte_offsets.as_deref(), row_out_offsets, row_id);
                         &payload[payload_start..payload_end] == remaining
                     }
                     ResidualData::Symbol {
@@ -194,42 +197,13 @@ impl FrseBlock {
                     if residual_len == 0 {
                         return true;
                     }
-                    match residuals {
-                        ResidualData::Empty => return true,
-                        ResidualData::Raw { offsets, payload } => {
-                            let (left_start, left_end) =
-                                raw_row_span(offsets.as_deref(), row_out_offsets, left_row_id);
-                            let (right_start, right_end) =
-                                raw_row_span(offsets.as_deref(), row_out_offsets, right_row_id);
-                            return payload[left_start..left_end]
-                                == payload[right_start..right_end];
-                        }
-                        ResidualData::Symbol {
-                            symbol_table,
-                            token_offsets,
-                            payload,
-                        } => {
-                            let (left_start, left_end) = (
-                                token_offsets[left_row_id] as usize,
-                                token_offsets[left_row_id + 1] as usize,
-                            );
-                            let (right_start, right_end) = (
-                                token_offsets[right_row_id] as usize,
-                                token_offsets[right_row_id + 1] as usize,
-                            );
-                            return symbol_streams_eq(
-                                symbol_table,
-                                payload,
-                                left_start..left_end,
-                                right_start..right_end,
-                            );
-                        }
-                        ResidualData::Radix(radix) => {
-                            // `None` (a row is a PFOR exception) falls through to the decode.
-                            if let Some(matched) = radix.row_pair_eq(left_row_id, right_row_id) {
-                                return matched;
-                            }
-                        }
+                    if let Some(matched) = row_eq_encoded_residuals(
+                        residuals,
+                        row_out_offsets,
+                        left_row_id,
+                        right_row_id,
+                    ) {
+                        return matched;
                     }
                 }
                 self.with_decoded_valid_row_pair(left_row_id, right_row_id, <[u8]>::eq)
@@ -307,9 +281,13 @@ impl FrseBlock {
             BlockData::Framed {
                 prefix: None,
                 row_out_offsets,
-                residuals: ResidualData::Raw { offsets, payload },
+                residuals:
+                    ResidualData::Raw {
+                        byte_offsets,
+                        payload,
+                    },
             } => {
-                let offsets_ref = offsets.as_deref();
+                let offsets_ref = byte_offsets.as_deref();
                 for row_index in 0..row_count {
                     if is_valid_bit(validity, row_index) {
                         let (payload_start, payload_end) =
@@ -393,9 +371,12 @@ impl FrseBlock {
                 let remaining = &prefix_needle[prefix_slice.len()..];
                 match residuals {
                     ResidualData::Empty => false,
-                    ResidualData::Raw { offsets, payload } => {
+                    ResidualData::Raw {
+                        byte_offsets,
+                        payload,
+                    } => {
                         let (payload_start, payload_end) =
-                            raw_row_span(offsets.as_deref(), row_out_offsets, row_id);
+                            raw_row_span(byte_offsets.as_deref(), row_out_offsets, row_id);
                         payload[payload_start..payload_end].starts_with(remaining)
                     }
                     ResidualData::Symbol {
@@ -507,9 +488,12 @@ impl FrseBlock {
         let exact = matches!(placement, SuffixPlacement::Whole);
         match residuals {
             ResidualData::Empty => false,
-            ResidualData::Raw { offsets, payload } => {
+            ResidualData::Raw {
+                byte_offsets,
+                payload,
+            } => {
                 let (payload_start, payload_end) =
-                    raw_row_span(offsets.as_deref(), row_out_offsets, row_id);
+                    raw_row_span(byte_offsets.as_deref(), row_out_offsets, row_id);
                 if exact {
                     &payload[payload_start..payload_end] == target_bytes
                 } else {
@@ -593,9 +577,12 @@ impl FrseBlock {
                 let remaining_bound = &bound[prefix_slice.len()..];
                 match residuals {
                     ResidualData::Empty => Ordering::Less,
-                    ResidualData::Raw { offsets, payload } => {
+                    ResidualData::Raw {
+                        byte_offsets,
+                        payload,
+                    } => {
                         let (payload_start, payload_end) =
-                            raw_row_span(offsets.as_deref(), row_out_offsets, row_id);
+                            raw_row_span(byte_offsets.as_deref(), row_out_offsets, row_id);
                         payload[payload_start..payload_end].cmp(remaining_bound)
                     }
                     ResidualData::Symbol {
@@ -790,4 +777,44 @@ fn broadcast_whole_dictionary_hashes(
         row_count,
         "the 64-row groups cover every row exactly once"
     );
+}
+
+/// Compare two valid rows' residuals in encoded form when their prefixes are equal; returns `None`
+/// when a PFOR radix exception requires falling back to decoding.
+fn row_eq_encoded_residuals(
+    residuals: &ResidualData,
+    row_out_offsets: &[u32],
+    left_row_id: usize,
+    right_row_id: usize,
+) -> Option<bool> {
+    match residuals {
+        ResidualData::Empty => Some(true),
+        ResidualData::Raw {
+            byte_offsets,
+            payload,
+        } => {
+            let (left_start, left_end) =
+                raw_row_span(byte_offsets.as_deref(), row_out_offsets, left_row_id);
+            let (right_start, right_end) =
+                raw_row_span(byte_offsets.as_deref(), row_out_offsets, right_row_id);
+            Some(payload[left_start..left_end] == payload[right_start..right_end])
+        }
+        ResidualData::Symbol {
+            symbol_table,
+            token_offsets,
+            payload,
+        } => {
+            let left_tokens =
+                token_offsets[left_row_id] as usize..token_offsets[left_row_id + 1] as usize;
+            let right_tokens =
+                token_offsets[right_row_id] as usize..token_offsets[right_row_id + 1] as usize;
+            Some(symbol_streams_eq(
+                symbol_table,
+                payload,
+                left_tokens,
+                right_tokens,
+            ))
+        }
+        ResidualData::Radix(radix) => radix.row_pair_eq(left_row_id, right_row_id),
+    }
 }

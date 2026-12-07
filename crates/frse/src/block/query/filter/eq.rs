@@ -500,11 +500,14 @@ impl FrseBlock {
         }
 
         if prefix.is_none()
-            && let ResidualData::Raw { offsets, payload } = residuals
+            && let ResidualData::Raw {
+                byte_offsets,
+                payload,
+            } = residuals
         {
             filter_in_direct_raw(
                 RawRows {
-                    offsets: offsets.as_deref(),
+                    byte_offsets: byte_offsets.as_deref(),
                     row_out_offsets,
                     payload,
                 },
@@ -627,13 +630,13 @@ fn filter_eq_direct_packed<A: PackedAlphabet>(
     output_bitmap: &mut [u64],
 ) {
     let PackedResidual {
-        offsets,
+        byte_offsets,
         payload,
         exceptions,
         ..
     } = residual;
     let payload = payload.as_slice();
-    let offsets = offsets.as_slice();
+    let byte_offsets = byte_offsets.as_slice();
     let exceptions = exceptions.as_deref();
     with_scratch(&PACKED_NEEDLE_SCRATCH, |packed_needle| {
         packed_needle.clear();
@@ -648,8 +651,10 @@ fn filter_eq_direct_packed<A: PackedAlphabet>(
             });
         } else {
             active_rows.for_each(|row_index| {
-                let (payload_start, payload_end) =
-                    (offsets[row_index] as usize, offsets[row_index + 1] as usize);
+                let (payload_start, payload_end) = (
+                    byte_offsets[row_index] as usize,
+                    byte_offsets[row_index + 1] as usize,
+                );
                 // Deliberate short-circuit: the length rejects most rows, and an empty span (a
                 // NULL or exception row) is skipped before the byte compare.
                 if row_len(row_out_offsets, row_index) == needle.len()
@@ -689,7 +694,7 @@ fn filter_in_whole_dictionary(
 /// `row_out_offsets` when rows are stored back to back.
 #[derive(Clone, Copy)]
 struct RawRows<'a> {
-    offsets: Option<&'a [u32]>,
+    byte_offsets: Option<&'a [u32]>,
     row_out_offsets: &'a [u32],
     payload: &'a [u8],
 }
@@ -706,7 +711,7 @@ fn filter_in_direct_raw(
         let row_byte_len = row_len(rows.row_out_offsets, row_index);
         if len_range.contains(&row_byte_len) {
             let (payload_start, payload_end) =
-                raw_row_span(rows.offsets, rows.row_out_offsets, row_index);
+                raw_row_span(rows.byte_offsets, rows.row_out_offsets, row_index);
             if in_set
                 .lookup
                 .contains(&rows.payload[payload_start..payload_end])
@@ -771,14 +776,14 @@ fn filter_eq_direct_skeleton(
     let SkeletonResidual {
         alphabet,
         skeleton,
-        offsets,
+        byte_offsets,
         payload,
         exceptions,
     } = residual;
     let alphabet = &**alphabet;
     let skeleton = &**skeleton;
     let payload = payload.as_slice();
-    let offsets = offsets.as_deref();
+    let byte_offsets = byte_offsets.as_deref();
     let exceptions = exceptions.as_deref();
     if skeleton.matches_row(needle, alphabet) {
         let packed_variable_len = usize::from(skeleton.variable_len()).div_ceil(2);
@@ -792,7 +797,7 @@ fn filter_eq_direct_skeleton(
             );
             active_rows.for_each(|row_index| {
                 let (payload_start, payload_end) =
-                    skeleton_row_span(offsets, packed_variable_len, row_index);
+                    skeleton_row_span(byte_offsets, packed_variable_len, row_index);
                 // An empty span is a NULL or exception row (patched below): a skeleton has a
                 // variable position (`SkeletonTemplate::from_parts`), so every other row packs.
                 if payload_start < payload_end && payload[payload_start..payload_end] == **packed {

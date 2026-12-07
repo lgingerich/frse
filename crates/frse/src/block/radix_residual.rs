@@ -33,7 +33,7 @@ pub(crate) struct SkeletonResidual {
     pub(crate) skeleton: Box<SkeletonTemplate>,
     /// `None` when `exceptions.is_none()` and the block has no `NULL`s (constant packed stride
     /// `ceil(variable_len / 2)`).
-    pub(crate) offsets: Option<Vec<u32>>,
+    pub(crate) byte_offsets: Option<Vec<u32>>,
     /// 4-bit packed variable-position stream (padded `+32B` for SIMD loads).
     pub(crate) payload: Vec<u8>,
     /// Optional PFOR-style sparse exception patch table (`None` for clean blocks).
@@ -45,7 +45,7 @@ pub(crate) struct SkeletonResidual {
 #[derive(Debug, Clone)]
 pub(crate) struct PackedResidual<A> {
     pub(crate) alphabet: Box<A>,
-    pub(crate) offsets: Vec<u32>,
+    pub(crate) byte_offsets: Vec<u32>,
     /// Packed stream (padded `+32B` for SIMD loads).
     pub(crate) payload: Vec<u8>,
     /// Optional PFOR-style sparse exception patch table (`None` for clean blocks).
@@ -285,8 +285,11 @@ impl RadixResidual {
                 },
             ) => {
                 let skeleton = &residual.skeleton;
-                let (packed_start, packed_end) =
-                    skeleton_row_span(residual.offsets.as_deref(), usize::from(packed_len), row_id);
+                let (packed_start, packed_end) = skeleton_row_span(
+                    residual.byte_offsets.as_deref(),
+                    usize::from(packed_len),
+                    row_id,
+                );
                 if packed_start < packed_end {
                     skeleton.decode_row_simd(
                         nibble_registers.lut.simd,
@@ -337,15 +340,18 @@ impl RadixResidual {
         if let Some(exception_store) = self.exceptions() {
             let is_empty_packed = match self {
                 Self::SkeletonNibble16(SkeletonResidual {
-                    skeleton, offsets, ..
+                    skeleton,
+                    byte_offsets,
+                    ..
                 }) => {
                     let packed_len = usize::from(skeleton.variable_len()).div_ceil(2);
-                    let (start, end) = skeleton_row_span(offsets.as_deref(), packed_len, row_id);
+                    let (start, end) =
+                        skeleton_row_span(byte_offsets.as_deref(), packed_len, row_id);
                     start == end
                 }
-                Self::Nibble16(PackedResidual { offsets, .. })
-                | Self::Radix64(PackedResidual { offsets, .. }) => {
-                    offsets[row_id] == offsets[row_id + 1]
+                Self::Nibble16(PackedResidual { byte_offsets, .. })
+                | Self::Radix64(PackedResidual { byte_offsets, .. }) => {
+                    byte_offsets[row_id] == byte_offsets[row_id + 1]
                 }
             };
             if is_empty_packed && let Some(raw) = exception_store.get(narrow(row_id)) {
@@ -377,16 +383,16 @@ impl RadixResidual {
         } = match self {
             Self::SkeletonNibble16(SkeletonResidual {
                 skeleton,
-                offsets,
+                byte_offsets,
                 payload,
                 exceptions,
                 ..
             }) => {
                 let packed_variable_len = usize::from(skeleton.variable_len()).div_ceil(2);
                 let (left_start, left_end) =
-                    skeleton_row_span(offsets.as_deref(), packed_variable_len, left_row_id);
+                    skeleton_row_span(byte_offsets.as_deref(), packed_variable_len, left_row_id);
                 let (right_start, right_end) =
-                    skeleton_row_span(offsets.as_deref(), packed_variable_len, right_row_id);
+                    skeleton_row_span(byte_offsets.as_deref(), packed_variable_len, right_row_id);
                 PackedRowPair {
                     left: &payload[left_start..left_end],
                     right: &payload[right_start..right_end],
@@ -394,19 +400,21 @@ impl RadixResidual {
                 }
             }
             Self::Nibble16(PackedResidual {
-                offsets,
+                byte_offsets,
                 payload,
                 exceptions,
                 ..
             })
             | Self::Radix64(PackedResidual {
-                offsets,
+                byte_offsets,
                 payload,
                 exceptions,
                 ..
             }) => PackedRowPair {
-                left: &payload[offsets[left_row_id] as usize..offsets[left_row_id + 1] as usize],
-                right: &payload[offsets[right_row_id] as usize..offsets[right_row_id + 1] as usize],
+                left: &payload
+                    [byte_offsets[left_row_id] as usize..byte_offsets[left_row_id + 1] as usize],
+                right: &payload
+                    [byte_offsets[right_row_id] as usize..byte_offsets[right_row_id + 1] as usize],
                 has_exceptions: exceptions.is_some(),
             },
         };
@@ -477,8 +485,8 @@ impl<A: PackedAlphabet> PackedResidual<A> {
     #[inline(always)]
     pub(crate) fn row_span(&self, row_id: usize) -> (usize, usize) {
         (
-            self.offsets[row_id] as usize,
-            self.offsets[row_id + 1] as usize,
+            self.byte_offsets[row_id] as usize,
+            self.byte_offsets[row_id + 1] as usize,
         )
     }
 

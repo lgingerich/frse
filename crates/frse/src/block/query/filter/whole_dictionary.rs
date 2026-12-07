@@ -492,19 +492,19 @@ mod tests {
 
     fn build_anchor_table(count: usize) -> AnchorTable {
         let mut data = Vec::with_capacity(count * 8 + DECODE_BUFFER_PADDING as usize);
-        let mut offsets = Vec::with_capacity(count + 1);
-        offsets.push(0);
+        let mut byte_offsets = Vec::with_capacity(count + 1);
+        byte_offsets.push(0);
         let mut len_max = 0usize;
         for anchor_index in 0..count {
             let entry = format!("v{anchor_index:05}");
             len_max = len_max.max(entry.len());
             data.extend_from_slice(entry.as_bytes());
-            offsets.push(narrow(data.len()));
+            byte_offsets.push(narrow(data.len()));
         }
         data.resize(data.len() + DECODE_BUFFER_PADDING as usize, 0);
         AnchorTable {
             data,
-            offsets,
+            byte_offsets,
             hashes: OnceLock::new(),
             wire_compressed: None,
             front_coded_lcp_wire: None,

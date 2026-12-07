@@ -303,7 +303,7 @@ pub(crate) struct RadixExceptions {
     /// Strictly ascending row IDs (`1 <= row_ids.len() <= row_count`).
     row_ids: Vec<u32>,
     /// Prefix-sum byte offsets into `data` (`row_ids.len() + 1`).
-    offsets: Vec<u32>,
+    byte_offsets: Vec<u32>,
     /// Concatenated raw residual bytes for each exception row.
     data: Vec<u8>,
 }
@@ -316,25 +316,25 @@ impl RadixExceptions {
     /// construction (rows in order, offsets as running lengths) and the wire reader rejects
     /// violations with typed errors, so they are not repeated here.
     #[must_use]
-    pub(crate) fn new(row_ids: Vec<u32>, offsets: Vec<u32>, data: Vec<u8>) -> Self {
+    pub(crate) fn new(row_ids: Vec<u32>, byte_offsets: Vec<u32>, data: Vec<u8>) -> Self {
         assert!(
             !row_ids.is_empty(),
             "an exception table exists only when some row is an exception"
         );
         assert_eq!(
-            offsets.len(),
+            byte_offsets.len(),
             row_ids.len() + 1,
             "one data offset per exception row plus the end"
         );
-        assert_eq!(offsets[0], 0, "exception data offsets start at 0");
+        assert_eq!(byte_offsets[0], 0, "exception data offsets start at 0");
         assert_eq!(
-            offsets[row_ids.len()] as usize,
+            byte_offsets[row_ids.len()] as usize,
             data.len(),
             "the last exception data offset is the data length"
         );
         Self {
             row_ids,
-            offsets,
+            byte_offsets,
             data,
         }
     }
@@ -355,7 +355,7 @@ impl RadixExceptions {
     #[inline]
     #[must_use]
     pub(crate) fn len_of(&self, exception_index: usize) -> usize {
-        (self.offsets[exception_index + 1] - self.offsets[exception_index]) as usize
+        (self.byte_offsets[exception_index + 1] - self.byte_offsets[exception_index]) as usize
     }
 
     /// Raw residual of `row_id` if it is an exception row, or `None` if it is not (a miss is
@@ -364,8 +364,8 @@ impl RadixExceptions {
     #[must_use]
     pub(crate) fn get(&self, row_id: u32) -> Option<&[u8]> {
         let index = self.row_ids.binary_search(&row_id).ok()?;
-        let start = self.offsets[index] as usize;
-        let end = self.offsets[index + 1] as usize;
+        let start = self.byte_offsets[index] as usize;
+        let end = self.byte_offsets[index + 1] as usize;
         Some(&self.data[start..end])
     }
 
@@ -375,44 +375,44 @@ impl RadixExceptions {
             .iter()
             .enumerate()
             .map(|(exception_index, &row_id)| {
-                let start = self.offsets[exception_index] as usize;
-                let end = self.offsets[exception_index + 1] as usize;
+                let start = self.byte_offsets[exception_index] as usize;
+                let end = self.byte_offsets[exception_index + 1] as usize;
                 (row_id as usize, &self.data[start..end])
             })
     }
 
     #[must_use]
     pub(crate) fn wire_len(&self) -> usize {
-        Self::wire_len_of(&self.row_ids, &self.offsets, self.data.len())
+        Self::wire_len_of(&self.row_ids, &self.byte_offsets, self.data.len())
     }
 
     /// Exact [`Self::write_wire`] size of an exception table with these row ids, data offsets,
     /// and `data_len` data bytes, without building the table.
-    pub(crate) fn wire_len_of(row_ids: &[u32], offsets: &[u32], data_len: usize) -> usize {
+    pub(crate) fn wire_len_of(row_ids: &[u32], byte_offsets: &[u32], data_len: usize) -> usize {
         let mut sink = CountingSink::default();
-        Self::write_wire_parts(row_ids, offsets, &mut sink);
+        Self::write_wire_parts(row_ids, byte_offsets, &mut sink);
         u64_to_usize(sink.written_bytes()) + data_len
     }
 
     pub(crate) fn write_wire(&self, out: &mut impl WireSink) {
-        Self::write_wire_parts(&self.row_ids, &self.offsets, out);
+        Self::write_wire_parts(&self.row_ids, &self.byte_offsets, out);
         out.extend_bytes(&self.data);
     }
 
     /// Everything [`Self::write_wire`] writes except the trailing data bytes.
-    fn write_wire_parts(row_ids: &[u32], offsets: &[u32], out: &mut impl WireSink) {
+    fn write_wire_parts(row_ids: &[u32], byte_offsets: &[u32], out: &mut impl WireSink) {
         assert!(
             !row_ids.is_empty(),
             "an exception table is written only when some row is an exception"
         );
         assert_eq!(
-            offsets.len(),
+            byte_offsets.len(),
             row_ids.len() + 1,
             "one data offset per exception row plus the end"
         );
         out.write_u32_le(narrow(row_ids.len()));
         write_packed_u32_slice(row_ids, out);
-        write_packed_u32_lens(offsets, out);
+        write_packed_u32_lens(byte_offsets, out);
     }
 
     pub(crate) fn read_wire(
@@ -437,10 +437,10 @@ impl RadixExceptions {
                 detail: "radix exception row_id out of bounds",
             });
         }
-        let offsets = read_packed_u32_lens(reader, exception_count)?;
-        let total_bytes = offsets[exception_count] as usize;
+        let byte_offsets = read_packed_u32_lens(reader, exception_count)?;
+        let total_bytes = byte_offsets[exception_count] as usize;
         let data = reader.read_bytes(total_bytes)?.to_vec();
-        Ok(Self::new(row_ids, offsets, data))
+        Ok(Self::new(row_ids, byte_offsets, data))
     }
 }
 

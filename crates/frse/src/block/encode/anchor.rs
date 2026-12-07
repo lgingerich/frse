@@ -145,8 +145,8 @@ fn sort_whole_dictionary_anchors(dedup: &mut WholeDictionaryDedup) {
     if distinct <= 1 {
         return;
     }
-    fn slice_at<'a>(data: &'a [u8], offsets: &[u32], id: usize) -> &'a [u8] {
-        &data[offsets[id] as usize..offsets[id + 1] as usize]
+    fn slice_at<'a>(data: &'a [u8], byte_offsets: &[u32], id: usize) -> &'a [u8] {
+        &data[byte_offsets[id] as usize..byte_offsets[id + 1] as usize]
     }
     let already_sorted = (1..distinct).all(|index| {
         slice_at(&dedup.anchor_data, &dedup.anchor_offsets, index - 1)
@@ -342,7 +342,7 @@ impl FrseBlock {
         let anchors = padded_anchor_table(
             AnchorBytesOwned {
                 data: anchor_data,
-                offsets: anchor_offsets,
+                byte_offsets: anchor_offsets,
                 len_max: anchor_len_max,
             },
             compression.wire_compressed,
@@ -389,7 +389,7 @@ impl FrseBlock {
         let payload = encode_prefix_frame_payload(
             AnchorBytes {
                 data: &anchors.data,
-                offsets: &anchors.offsets,
+                byte_offsets: &anchors.byte_offsets,
             },
             &residual_view,
             u64_to_usize(total_residual_bytes),
@@ -458,7 +458,7 @@ impl FrseBlock {
         let payload = encode_prefix_frame_payload(
             AnchorBytes {
                 data: &anchor_data,
-                offsets: &anchor_offsets,
+                byte_offsets: &anchor_offsets,
             },
             &residual_view,
             total_residual_bytes,
@@ -468,7 +468,7 @@ impl FrseBlock {
         );
         let anchors = AnchorBytesOwned {
             data: anchor_data,
-            offsets: anchor_offsets,
+            byte_offsets: anchor_offsets,
             len_max: narrow(anchor_len_max),
         };
         let prefix = PrefixFrame {
@@ -556,7 +556,7 @@ fn encode_whole_dictionary_group_offsets(
 /// Owned concatenated anchor bytes, their prefix-sum offsets, and the longest anchor's length.
 struct AnchorBytesOwned {
     data: Vec<u8>,
-    offsets: Vec<u32>,
+    byte_offsets: Vec<u32>,
     len_max: u32,
 }
 
@@ -569,11 +569,11 @@ fn padded_anchor_table(
 ) -> AnchorTable {
     let AnchorBytesOwned {
         mut data,
-        mut offsets,
+        mut byte_offsets,
         len_max,
     } = anchors;
     assert_eq!(
-        offsets.last().map(|&end| end as usize),
+        byte_offsets.last().map(|&end| end as usize),
         Some(data.len()),
         "anchor offsets end at the anchor byte total"
     );
@@ -583,13 +583,13 @@ fn padded_anchor_table(
     );
     data.resize(data.len() + DECODE_BUFFER_PADDING as usize, 0);
     shrink_if_oversized(&mut data);
-    shrink_if_oversized(&mut offsets);
+    shrink_if_oversized(&mut byte_offsets);
     if let Some(ref mut compressed_buffer) = wire_compressed {
         shrink_if_oversized(compressed_buffer);
     }
     AnchorTable {
         data,
-        offsets,
+        byte_offsets,
         hashes: OnceLock::new(),
         wire_compressed,
         front_coded_lcp_wire,
@@ -650,7 +650,7 @@ fn encode_stride8_prefix_anchors<'a, R: RowSource<'a>>(rows: &R) -> Stride8Ancho
     Stride8Anchors {
         anchors: AnchorBytesOwned {
             data: anchor_data,
-            offsets: anchor_offsets,
+            byte_offsets: anchor_offsets,
             len_max: narrow(anchor_len_max),
         },
         prefix_lens,
@@ -744,7 +744,7 @@ fn prefix_first_byte_buckets(sorted_prefixes: &[&[u8]]) -> [(u8, u8); 256] {
 #[derive(Clone, Copy)]
 struct AnchorBytes<'a> {
     data: &'a [u8],
-    offsets: &'a [u32],
+    byte_offsets: &'a [u32],
 }
 
 /// Shared uniform residual coding + MDL-gated anchor-compression pipeline for both
@@ -759,7 +759,7 @@ fn encode_prefix_frame_payload<'a, R: RowSource<'a>>(
 ) -> PrefixFramePayload {
     let AnchorBytes {
         data: anchor_data,
-        offsets: anchor_offsets,
+        byte_offsets: anchor_offsets,
     } = anchors;
     let anchor_count = anchor_offsets.len() - 1;
     assert_eq!(

@@ -68,9 +68,12 @@ impl FrseBlock {
             return Ok(());
         }
         if prefix.is_none()
-            && let ResidualData::Raw { offsets, payload } = residuals
+            && let ResidualData::Raw {
+                byte_offsets,
+                payload,
+            } = residuals
         {
-            let offsets_ref = offsets.as_deref();
+            let offsets_ref = byte_offsets.as_deref();
             active_rows.for_each(|row_index| {
                 if row_len(row_out_offsets, row_index) == needle_len {
                     let (payload_start, payload_end) =
@@ -279,14 +282,14 @@ impl FrseBlock {
             residuals:
                 ResidualData::Symbol {
                     symbol_table,
-                    token_offsets: offsets,
+                    token_offsets,
                     payload,
                 },
         } = &self.data
         {
             with_scratch(&NFA_MASK_SCRATCH, |nfa_masks| {
                 filter_contains_direct_symbol_ignore_ascii_case(
-                    SymbolStream::new(symbol_table, offsets, payload),
+                    SymbolStream::new(symbol_table, token_offsets, payload),
                     &symbol_table.build_nfa_filter_ignore_ascii_case(needle, nfa_masks),
                     row_out_offsets,
                     needle,

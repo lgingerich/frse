@@ -811,11 +811,11 @@ fn u12_quad_stream(payload: &[u8], token_start: usize, token_end: usize) -> &[u8
 #[inline(always)]
 fn four_quarter_chunks<const W: usize>(
     streams: [&[u8]; 4],
-    offsets: [usize; 4],
+    byte_offsets: [usize; 4],
 ) -> Option<[&[u8; W]; 4]> {
     let chunk = |quarter: usize| {
         streams[quarter]
-            .get(offsets[quarter]..)
+            .get(byte_offsets[quarter]..)
             .and_then(|slice| slice.first_chunk::<W>())
     };
     match (chunk(0), chunk(1), chunk(2), chunk(3)) {

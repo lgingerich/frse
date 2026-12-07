@@ -225,8 +225,11 @@ fn filter_contains_direct(
     );
     match residuals {
         ResidualData::Empty => {}
-        ResidualData::Raw { offsets, payload } => {
-            let offsets_ref = offsets.as_deref();
+        ResidualData::Raw {
+            byte_offsets,
+            payload,
+        } => {
+            let offsets_ref = byte_offsets.as_deref();
             active_rows.for_each(|row_index| {
                 if row_len(row_out_offsets, row_index) >= needle_len {
                     let (payload_start, payload_end) =
@@ -308,14 +311,14 @@ fn filter_contains_direct_skeleton_scan(
     let SkeletonResidual {
         alphabet,
         skeleton,
-        offsets,
+        byte_offsets,
         payload,
         ..
     } = residual;
     let alphabet = &**alphabet;
     let skeleton = &**skeleton;
     let payload = payload.as_slice();
-    let offsets = offsets.as_deref();
+    let byte_offsets = byte_offsets.as_deref();
     let total_len = usize::from(skeleton.total_len());
     let has_delim = needle.iter().any(|&byte| skeleton.has_constant_byte(byte));
     let nibble_covered = alphabet.covers(needle);
@@ -334,7 +337,7 @@ fn filter_contains_direct_skeleton_scan(
         let needle_simd = NibbleNeedleSimd::prepare(simd, needle, alphabet, nibble_covered);
         active_rows.for_each(|row_index| {
             let (payload_start, payload_end) =
-                skeleton_row_span(offsets, packed_variable_len, row_index);
+                skeleton_row_span(byte_offsets, packed_variable_len, row_index);
             // No packed bytes: a NULL row, or an exception patched afterwards. Every other
             // skeleton row packs (`SkeletonTemplate::from_parts` keeps a variable position).
             if payload_start == payload_end {
@@ -375,13 +378,13 @@ fn filter_contains_direct_radix64(
 ) {
     let PackedResidual {
         alphabet,
-        offsets,
+        byte_offsets,
         payload,
         exceptions,
     } = residual;
     let alphabet = &**alphabet;
     let payload = payload.as_slice();
-    let offsets = offsets.as_slice();
+    let byte_offsets = byte_offsets.as_slice();
     let exceptions = exceptions.as_deref();
     let needle_len = needle.len();
     if alphabet.covers(needle) {
@@ -392,7 +395,7 @@ fn filter_contains_direct_radix64(
                 active_rows.for_each(|row_index| {
                     let row_byte_len = row_len(row_out_offsets, row_index);
                     let (payload_start, payload_end) =
-                        (offsets[row_index] as usize, offsets[row_index + 1] as usize);
+                        (byte_offsets[row_index] as usize, byte_offsets[row_index + 1] as usize);
                     if row_byte_len < needle_len || payload_start == payload_end {
                         return;
                     }
@@ -482,8 +485,9 @@ fn filter_contains_prefix_initial_state(
     if prefix_len == 0 {
         0
     } else {
-        let anchor_offset = prefix_frame.anchors.offsets[anchor_id] as usize;
-        let anchor_full_len = prefix_frame.anchors.offsets[anchor_id + 1] as usize - anchor_offset;
+        let anchor_offset = prefix_frame.anchors.byte_offsets[anchor_id] as usize;
+        let anchor_full_len =
+            prefix_frame.anchors.byte_offsets[anchor_id + 1] as usize - anchor_offset;
         if prefix_len == anchor_full_len {
             anchor_state
         } else {
@@ -504,7 +508,7 @@ fn filter_contains_direct_nibble16(
 ) {
     let PackedResidual {
         alphabet,
-        offsets,
+        byte_offsets,
         payload,
         exceptions,
     } = residual;
@@ -515,7 +519,7 @@ fn filter_contains_direct_nibble16(
             active_rows.for_each(|row_index| {
                 let row_byte_len = row_len(row_out_offsets, row_index);
                 let (payload_start, payload_end) =
-                    (offsets[row_index] as usize, offsets[row_index + 1] as usize);
+                    (byte_offsets[row_index] as usize, byte_offsets[row_index + 1] as usize);
                 if row_byte_len < needle_len || payload_start == payload_end {
                     return;
                 }

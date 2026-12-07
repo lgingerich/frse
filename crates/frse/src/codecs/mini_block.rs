@@ -159,7 +159,7 @@ impl MiniBlockIds {
             bit_width,
             group_constant: tables.constant,
             group_sparse_mask: tables.sparse_mask,
-            group_offsets: tables.offsets,
+            group_offsets: tables.group_offsets,
             packed_data,
             packed_wire_len,
             id_mask: bit_mask(bit_width),
@@ -532,7 +532,7 @@ impl MiniBlockIds {
             bit_width: shape.bit_width,
             group_constant: tables.constant,
             group_sparse_mask: tables.sparse_mask,
-            group_offsets: tables.offsets,
+            group_offsets: tables.group_offsets,
             packed_data,
             packed_wire_len: narrow(packed_len),
             id_mask: bit_mask(shape.bit_width),
@@ -1445,7 +1445,7 @@ struct GroupTables<'a> {
     constant: &'a [u32],
     /// Empty when no group is Sparse.
     sparse_mask: &'a [u64],
-    offsets: &'a [u32],
+    group_offsets: &'a [u32],
 }
 
 /// Owned per-group tables of a [`MiniBlockIds`] under construction, shared by `encode` and
@@ -1454,7 +1454,7 @@ struct GroupTables<'a> {
 struct GroupTablesBuilder {
     constant: Vec<u32>,
     sparse_mask: Vec<u64>,
-    offsets: Vec<u32>,
+    group_offsets: Vec<u32>,
     has_sparse: bool,
     has_offsets: bool,
 }
@@ -1465,7 +1465,7 @@ impl GroupTablesBuilder {
         Self {
             constant: Vec::with_capacity(group_count),
             sparse_mask: Vec::with_capacity(capacity(has_sparse)),
-            offsets: Vec::with_capacity(capacity(has_offsets)),
+            group_offsets: Vec::with_capacity(capacity(has_offsets)),
             has_sparse,
             has_offsets,
         }
@@ -1481,7 +1481,7 @@ impl GroupTablesBuilder {
             self.sparse_mask.push(0);
         }
         if self.has_offsets {
-            self.offsets.push(0);
+            self.group_offsets.push(0);
         }
     }
 
@@ -1501,7 +1501,7 @@ impl GroupTablesBuilder {
         );
         self.constant.push(base_id);
         self.sparse_mask.push(exception_mask);
-        self.offsets.push(offset);
+        self.group_offsets.push(offset);
     }
 
     fn push_packed(&mut self, offset: u32) {
@@ -1510,14 +1510,14 @@ impl GroupTablesBuilder {
         if self.has_sparse {
             self.sparse_mask.push(0);
         }
-        self.offsets.push(offset);
+        self.group_offsets.push(offset);
     }
 
     fn tables(&self) -> GroupTables<'_> {
         GroupTables {
             constant: &self.constant,
             sparse_mask: &self.sparse_mask,
-            offsets: &self.offsets,
+            group_offsets: &self.group_offsets,
         }
     }
 }
@@ -1556,7 +1556,7 @@ fn validate_raw_packed_groups(
         let total_bits = group_row_count * width;
         let trailing_bits = total_bits & BYTE_BIT_MASK;
         if trailing_bits != 0 {
-            let group_offset = groups.offsets[group_index] as usize;
+            let group_offset = groups.group_offsets[group_index] as usize;
             let bytes = total_bits.div_ceil(8);
             if (raw_packed[group_offset + bytes - 1] >> trailing_bits) != 0 {
                 return Err(CodecError::CorruptBlock {

@@ -301,8 +301,8 @@ impl FrseBlock {
         match &self.data {
             BlockData::WholeDictionary { anchors, ids, .. } => {
                 let anchor_id = ids.get(row_id) as usize;
-                let anchor_start = anchors.offsets[anchor_id] as usize;
-                let len = anchors.offsets[anchor_id + 1] as usize - anchor_start;
+                let anchor_start = anchors.byte_offsets[anchor_id] as usize;
+                let len = anchors.byte_offsets[anchor_id + 1] as usize - anchor_start;
                 if CHECK_BUFFER {
                     check_fits(len)?;
                 }
@@ -315,7 +315,7 @@ impl FrseBlock {
                 residuals:
                     ResidualData::Symbol {
                         symbol_table,
-                        token_offsets: offsets,
+                        token_offsets,
                         payload,
                     },
             } => {
@@ -323,8 +323,8 @@ impl FrseBlock {
                     check_fits(row_len(row_out_offsets, row_id))?;
                 }
                 // Ultra-fast 1-hop Direct+Symbol path: zero `row_out_offsets` load when unchecked.
-                let token_start = offsets[row_id] as usize;
-                let token_end = offsets[row_id + 1] as usize;
+                let token_start = token_offsets[row_id] as usize;
+                let token_end = token_offsets[row_id + 1] as usize;
                 Ok(symbol_table.decode_random_access_tokens(
                     payload,
                     token_start..token_end,
@@ -506,9 +506,12 @@ fn decode_residual_row<const EXACT: bool>(
                 );
             }
         }
-        ResidualData::Raw { offsets, payload } => {
+        ResidualData::Raw {
+            byte_offsets,
+            payload,
+        } => {
             let (packed_start, packed_end) =
-                raw_row_span(offsets.as_deref(), row_out_offsets, row_id);
+                raw_row_span(byte_offsets.as_deref(), row_out_offsets, row_id);
             residual_target[..residual_len].copy_from_slice(&payload[packed_start..packed_end]);
         }
         ResidualData::Radix(radix) => {

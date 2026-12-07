@@ -183,8 +183,11 @@ impl FrseBlock {
         let needle_len = prefix_needle.len();
         match residuals {
             ResidualData::Empty => {}
-            ResidualData::Raw { offsets, payload } => {
-                let offsets_ref = offsets.as_deref();
+            ResidualData::Raw {
+                byte_offsets,
+                payload,
+            } => {
+                let offsets_ref = byte_offsets.as_deref();
                 active_rows.for_each(|row_index| {
                     let (payload_start, payload_end) =
                         raw_row_span(offsets_ref, row_out_offsets, row_index);
@@ -262,13 +265,13 @@ impl FrseBlock {
     ) {
         let PackedResidual {
             alphabet,
-            offsets,
+            byte_offsets,
             payload,
             exceptions,
         } = residual;
         let alphabet = &**alphabet;
         let payload = payload.as_slice();
-        let offsets = offsets.as_slice();
+        let byte_offsets = byte_offsets.as_slice();
         let exceptions = exceptions.as_deref();
         let needle_len = prefix_needle.len();
         if alphabet.covers(prefix_needle) {
@@ -280,8 +283,10 @@ impl FrseBlock {
                 packed_prefix.clear();
                 alphabet.encode(prefix_needle, packed_prefix);
                 active_rows.for_each(|row_index| {
-                    let (payload_start, payload_end) =
-                        (offsets[row_index] as usize, offsets[row_index + 1] as usize);
+                    let (payload_start, payload_end) = (
+                        byte_offsets[row_index] as usize,
+                        byte_offsets[row_index + 1] as usize,
+                    );
                     if row_len(row_out_offsets, row_index) < needle_len
                         || payload_start == payload_end
                     {
@@ -377,14 +382,14 @@ fn filter_starts_with_direct_skeleton(
     let SkeletonResidual {
         alphabet,
         skeleton,
-        offsets,
+        byte_offsets,
         payload,
         exceptions,
     } = residual;
     let alphabet = &**alphabet;
     let skeleton = &**skeleton;
     let payload = payload.as_slice();
-    let offsets = offsets.as_deref();
+    let byte_offsets = byte_offsets.as_deref();
     let exceptions = exceptions.as_deref();
     let needle_len = prefix_needle.len();
     let total_len = usize::from(skeleton.total_len());
@@ -410,7 +415,7 @@ fn filter_starts_with_direct_skeleton(
             let skeleton_registers = SkeletonSimdRegisters::load(simd, skeleton);
             active_rows.for_each(|row_index| {
                 let (payload_start, payload_end) =
-                    skeleton_row_span(offsets, packed_variable_len, row_index);
+                    skeleton_row_span(byte_offsets, packed_variable_len, row_index);
                 // No packed bytes: a NULL row, or an exception patched afterwards. Every other
                 // skeleton row packs (`SkeletonTemplate::from_parts` keeps a variable position).
                 if payload_start == payload_end {
@@ -480,7 +485,7 @@ fn filter_ends_with_direct_skeleton(
     let SkeletonResidual {
         alphabet,
         skeleton,
-        offsets,
+        byte_offsets,
         payload,
         exceptions,
     } = residual;
@@ -488,7 +493,7 @@ fn filter_ends_with_direct_skeleton(
     if skeleton_suffix_possible(skeleton, alphabet, suffix_needle) {
         let total_len = usize::from(skeleton.total_len());
         let packed_variable_len = usize::from(skeleton.variable_len()).div_ceil(2);
-        let offsets_ref = offsets.as_deref();
+        let offsets_ref = byte_offsets.as_deref();
         let mut row_buffer = [0u8; 64];
         assert!(
             usize::from(skeleton.total_len()) <= row_buffer.len(),
@@ -536,8 +541,11 @@ fn filter_ends_with_direct(
     let suffix_len = suffix_needle.len();
     match residuals {
         ResidualData::Empty => true,
-        ResidualData::Raw { offsets, payload } => {
-            let offsets_ref = offsets.as_deref();
+        ResidualData::Raw {
+            byte_offsets,
+            payload,
+        } => {
+            let offsets_ref = byte_offsets.as_deref();
             active_rows.for_each(|row_index| {
                 let (payload_start, payload_end) =
                     raw_row_span(offsets_ref, row_out_offsets, row_index);
@@ -651,7 +659,7 @@ fn filter_starts_with_direct_nibble16(
 ) {
     let PackedResidual {
         alphabet,
-        offsets,
+        byte_offsets,
         payload,
         exceptions,
     } = residual;
@@ -664,8 +672,10 @@ fn filter_starts_with_direct_nibble16(
             packed_prefix.clear();
             alphabet.encode(prefix_needle, packed_prefix);
             active_rows.for_each(|row_index| {
-                let (payload_start, payload_end) =
-                    (offsets[row_index] as usize, offsets[row_index + 1] as usize);
+                let (payload_start, payload_end) = (
+                    byte_offsets[row_index] as usize,
+                    byte_offsets[row_index + 1] as usize,
+                );
                 if row_len(row_out_offsets, row_index) < needle_len || payload_start == payload_end
                 {
                     return;
