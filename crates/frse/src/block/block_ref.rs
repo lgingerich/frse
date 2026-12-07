@@ -696,10 +696,6 @@ impl<'a> FrseBlockRef<'a> {
                     return Err(RowError::buffer_too_small(u64::from(row_len)).into());
                 }
                 let skeleton_packed_len = usize::from(skeleton.variable_len()).div_ceil(2);
-                if skeleton_packed_len == 0 {
-                    output[..total_len].copy_from_slice(&skeleton.template_bytes()[..total_len]);
-                    return Ok(Some(row_len));
-                }
                 let packed_start = row_id as usize * skeleton_packed_len;
                 let packed_end = packed_start + skeleton_packed_len;
                 if packed_end > raw_payload.len() {

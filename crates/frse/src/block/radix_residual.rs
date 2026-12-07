@@ -223,7 +223,6 @@ impl RadixResidual {
                 nibble: NibbleSimdRegisters::load(simd, alphabet),
                 skeleton: SkeletonSimdRegisters::load(simd, skeleton),
                 packed_len: skeleton.variable_len().div_ceil(2),
-                total_len: skeleton.total_len(),
             },
         }
     }
@@ -248,8 +247,8 @@ impl RadixResidual {
             target.len() >= residual_len,
             "the caller sized target for this row's residual"
         );
-        // Each arm decodes a packed row and returns, or yields the template an unpacked row uses.
-        let template = match (self, registers) {
+        // Each arm decodes a packed row and returns; an unpacked row falls through.
+        match (self, registers) {
             (Self::Nibble16(residual), RadixSimdRegisters::Nibble16(nibble_registers)) => {
                 let (packed_start, packed_end) = residual.row_span(row_id);
                 if packed_start < packed_end {
@@ -262,7 +261,6 @@ impl RadixResidual {
                     );
                     return;
                 }
-                None
             }
             (Self::Radix64(residual), RadixSimdRegisters::Radix64(radix_registers)) => {
                 let (packed_start, packed_end) = residual.row_span(row_id);
@@ -277,7 +275,6 @@ impl RadixResidual {
                     );
                     return;
                 }
-                None
             }
             (
                 Self::SkeletonNibble16(residual),
@@ -285,13 +282,11 @@ impl RadixResidual {
                     nibble: nibble_registers,
                     skeleton: skeleton_registers,
                     packed_len,
-                    total_len,
                 },
             ) => {
                 let skeleton = &residual.skeleton;
-                let (packed_len, total_len) = (usize::from(packed_len), usize::from(total_len));
                 let (packed_start, packed_end) =
-                    skeleton_row_span(residual.offsets.as_deref(), packed_len, row_id);
+                    skeleton_row_span(residual.offsets.as_deref(), usize::from(packed_len), row_id);
                 if packed_start < packed_end {
                     skeleton.decode_row_simd(
                         nibble_registers.lut.simd,
@@ -302,18 +297,16 @@ impl RadixResidual {
                     );
                     return;
                 }
-                // An all-constant skeleton row of the full length is the template itself.
-                (packed_len == 0 && residual_len == total_len)
-                    .then(|| &skeleton.template_bytes()[..total_len])
+                // A skeleton has at least one variable position (`SkeletonTemplate::from_parts`),
+                // so every unpacked skeleton row is an exception or NULL.
             }
             _ => unreachable!("RadixSimdRegisters always matches its RadixResidual variant"),
-        };
-        self.decode_row_simd_unpacked(row_id, residual_len, target, exception_rows, template);
+        }
+        self.decode_row_simd_unpacked(row_id, residual_len, target, exception_rows);
     }
 
-    /// Fills `target` for a row with no packed bytes: an inline-copied PFOR exception, else the
-    /// all-constant skeleton `template`, else nothing (an empty row, or an exception the caller
-    /// patches).
+    /// Fills `target` for a row with no packed bytes: an inline-copied PFOR exception, else
+    /// nothing (an empty row, or an exception the caller patches).
     #[inline(always)]
     fn decode_row_simd_unpacked(
         &self,
@@ -321,7 +314,6 @@ impl RadixResidual {
         residual_len: usize,
         target: &mut [u8],
         exception_rows: ExceptionRows,
-        template: Option<&[u8]>,
     ) {
         let copy_exception = exception_rows == ExceptionRows::CopyInline;
         if copy_exception
@@ -330,8 +322,6 @@ impl RadixResidual {
                 .and_then(|exception| exception.get(narrow(row_id)))
         {
             target[..raw.len()].copy_from_slice(raw);
-        } else if let Some(template) = template {
-            target[..template.len()].copy_from_slice(template);
         } else {
             assert!(
                 residual_len == 0 || !copy_exception,

@@ -110,8 +110,6 @@ pub(crate) enum RadixSimdRegisters<S: Simd> {
         skeleton: SkeletonSimdRegisters<S>,
         /// Packed bytes per row (`variable_len.div_ceil(2) <= 32`).
         packed_len: u8,
-        /// Decoded bytes per row (`<= 64`).
-        total_len: u8,
     },
 }
 

@@ -713,7 +713,6 @@ fn decode_framed_direct_skeleton(
         ..
     } = residual;
     let skeleton_packed_len = usize::from(skeleton.variable_len()).div_ceil(2);
-    let total_len = usize::from(skeleton.total_len());
     let offsets_ref = offsets.as_deref();
     dispatch!(Level::new(), simd => {
         let nibble_registers = NibbleSimdRegisters::load(simd, alphabet);
@@ -729,11 +728,6 @@ fn decode_framed_direct_skeleton(
                     skeleton_registers,
                     target,
                 );
-            } else if skeleton_packed_len == 0
-                && row_len(row_out_offsets, row_index) == total_len
-            {
-                let template = &skeleton.template_bytes()[..total_len];
-                target[..total_len].copy_from_slice(template);
             }
         });
     });
@@ -1006,7 +1000,6 @@ fn decode_prefix_skeleton_entry(
     let (alphabet, skeleton, offsets): (&Alphabet16, &SkeletonTemplate, Option<&[u32]>) =
         (alphabet, skeleton, offsets.as_deref());
     let skeleton_packed_len = usize::from(skeleton.variable_len()).div_ceil(2);
-    let total_len = usize::from(skeleton.total_len());
     dispatch!(Level::new(), simd => {
         let nibble_registers = NibbleSimdRegisters::load(simd, alphabet);
         let skeleton_registers = SkeletonSimdRegisters::load(simd, skeleton);
@@ -1017,7 +1010,7 @@ fn decode_prefix_skeleton_entry(
                 row_out_offsets,
                 quarters,
                 cursor,
-                |row_index, residual_len, residual_target| {
+                |row_index, _residual_len, residual_target| {
                     let (packed_start, packed_end) =
                         skeleton_row_span(offsets, skeleton_packed_len, row_index);
                     if packed_start < packed_end {
@@ -1028,9 +1021,6 @@ fn decode_prefix_skeleton_entry(
                             skeleton_registers,
                             residual_target,
                         );
-                    } else if skeleton_packed_len == 0 && residual_len == total_len {
-                        residual_target[..total_len]
-                            .copy_from_slice(&skeleton.template_bytes()[..total_len]);
                     }
                 },
             );

@@ -1735,11 +1735,6 @@ fn read_residual_offsets_and_len_skeleton(
     skeleton: &SkeletonTemplate,
 ) -> Result<(Option<Vec<u32>>, usize), CodecError> {
     let residual_len = |row_index: usize| layout.residual_len(row_index);
-    if skeleton.variable_len() == 0 {
-        return Err(CodecError::CorruptBlock {
-            detail: "skeleton template has zero variable positions",
-        });
-    }
     let skeleton_packed_len = usize::from(skeleton.variable_len()).div_ceil(2);
     let total_len = usize::from(skeleton.total_len());
     if exceptions.is_none() && layout.validity.is_none() {
