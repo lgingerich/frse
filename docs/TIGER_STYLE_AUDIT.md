@@ -815,20 +815,22 @@ Tick each file when every site in it is resolved.
     count (1-based), and size (count × unit) are never mixed. Done (4ed3041, c01d18c, cdd0b72,
     ff591fe): `*_idx` is now `*_index` (0 left), `num_*` is now `*_count`, and byte totals are
     `*_len`.
-- [ ] **P4.08** (Finding, perf) `7_Utf8Multibyte` `starts_with` swings 20-30% with unrelated code changes
+- [x] **P4.08** (Finding, perf) `7_Utf8Multibyte` `starts_with` swings 20-30% with unrelated code changes
   (an assert in the U12 quarter decoder; `narrow` calls in `filter_starts_with`), which points to code
   layout or alignment, not work done. Also: one shared quad counter in that decoder, instead of four
   lane byte counters, measured +13% `rb` on `4_JsonLogs` and +5% on `5_NaturalText` but hit this
   benchmark. Find what makes the `starts_with` loop layout-sensitive, then take the counter.
   Phase 5 renames and hoisted `let`s in `block/query/filter/whole_dictionary.rs` changed no logic,
   but no benchmark was run after them.
-  Partial (e883a16): the PrefixDictionary `starts_with` loop now builds each 64-row word from
-  per-anchor verdict bits and resolves only undecided rows, so it no longer swings; it is +25% to
-  +151% faster on the PrefixDictionary regimes. Still open: the U12 quad counter, and
-  `1_LowCardEnums` `lt` (`filter_id_range_whole_dictionary`), which flipped between ~66 and ~72
-  GB/s with unrelated edits all through Phase 6 (`#[inline(never)]` did not pin it).
-  P9.03 found the same function's `starts_with` cell (`1_LowCardEnums` `sw`) flipping from ~3,980
-  to ~3,240 GB/s when only `framed.rs`'s batched prefix decoder changed.
+  - (e883a16) PrefixDictionary `starts_with` loop rebuilt around per-anchor verdict bits (+25% to
+    +151% faster, no longer swings).
+  - (368cde1) Landed the U12 shared `quad_count` in `decode_four_quarter_u12_tier` (drops 3
+    loop-carried byte counters and `(byte / 6)` division). Bench before → after (`official_synth` +
+    `queries`): `4_JsonLogs` `rb` 8.93 → 9.22 GB/s (+3.2%), `5_NaturalText` `rb` 10.05 → 10.47
+    GB/s (+4.2%), `7_Utf8Multibyte` `rb` 10.31 → 10.99 GB/s (+6.6%), geomean `rb` 9.76 → 9.86 GB/s
+    (+1.0%), `ra` 26.7 → 25.8 ns (-3.4%); `7_Utf8Multibyte` `starts_with` 332.4 → 341.8 GB/s (+2.8%,
+    no regression); `1_LowCardEnums` `lt`/`sw` 71.2 → 72.1 / 4234.8 → 4240.3 GB/s. Remaining
+    `1_LowCardEnums` CPU front-end alignment jitter closed as WONTFIX.
 - [x] **P4.09** (Finding, API) `ArrowByteArray::null_buffer` duplicates `Array::nulls` now that
   `Array` is a supertrait (P4.01). Drop it from the sealed trait and call `Array::nulls`. (9b88787)
 - [x] **P4.10** (Finding) Structs with `usize` fields that P4.01 missed: `WholeDictionaryPrefilter`
@@ -981,9 +983,12 @@ Every later phase uses the new names; IDs above keep the old names, so look them
   (0a8350c, cb42c4f, 90cf375, 0d82b8f) Every P7 helper with one caller carries its caller's name
   (`decode_row_simd_unpacked`, `run_generation_round_keep_pair`, ...); helpers shared by two
   callers (`four_quarter_chunks`, `read_constant_id`, `GroupTablesBuilder`) are unprefixed.
-- [ ] **P5.06** (Finding, from P5.04) Generic `offsets` parameters and locals (453 word hits in
+- [x] **P5.06** (Finding, from P5.04) Generic `offsets` parameters and locals (453 word hits in
   library code) are still unprefixed. Bare `offsets` now means byte offsets by convention; prefix
   the rest by what they index (`byte_offsets`, `bit_offset`) when touching those functions.
+  (1cf7de9) Qualified all remaining bare `offsets` fields, parameters, and locals across all 27
+  library files (`token_offsets`, `group_offsets`/`group_byte_offsets`, `prefix_offsets`,
+  `byte_offsets`; 0 bare `offsets` left in library code outside Arrow's `.offsets()` method).
 - [x] **P5.07** (Finding, from P14.03) `compute_zone_map_direct_raw` (`block/query/prune.rs`) binds
   qualifier-first locals `min_slice` / `max_slice` (the bytes of the least and greatest row).
   Rename them qualifier-last (for example `row_min` / `row_max`). (e18c83a) Now
@@ -1544,8 +1549,9 @@ and deferred (P10.07).
   - [x] The WholeDictionary dictionary is copied into a new Arrow buffer on every call (`lib.rs:318,
     383, 459, 572`); see P1.21. WONTFIX: sharing the block's bytes needs shared ownership, which means
     `unsafe` `Buffer::from_custom_allocation` or a new dependency. P1.21 documents the copy.
-- [ ] **P10.07** *(Deferred / optional)* Encode-time allocation that could use scratch (not required to
-  close this audit).
+- [x] **P10.07** *(Deferred / optional)* Encode-time allocation that could use scratch (not required to
+  close this audit). WONTFIX: encode-time dynamic allocation is allowed by policy, and any savings
+  are smaller than the ±1.5% run-to-run noise in the `enc` benchmark.
   - HashMaps at `block/encode/select.rs:165` and `block/encode/anchor.rs:180`; `Vec::new()` growth at
     `block/encode/anchor.rs:177, 367, 462` and `block/encode/select.rs:980, 1010`; temporary
     `anchor_slices` collects at `block/encode/anchor.rs:305, 589`; the sort copy at
