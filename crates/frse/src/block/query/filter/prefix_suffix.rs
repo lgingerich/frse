@@ -16,11 +16,11 @@ use crate::codecs::radix::{
     SkeletonTemplate,
 };
 use crate::codecs::symbol::{
-    SymbolStream, TokenVerdicts, Verdict, scan_symbol_verdicts, symbol_early_exit_ends_with,
+    SymbolStream, TokenVerdicts, scan_symbol_verdicts, symbol_early_exit_ends_with,
     symbol_early_exit_starts_with,
 };
 use crate::errors::RowError;
-use crate::util::bitmap::{ActiveRows, set_bit};
+use crate::util::bitmap::{ActiveRows, BITMAP_WORD_BITS, set_bit};
 use crate::util::bytes::{lcp_len, next_prefix_upper_bound};
 use crate::util::narrow;
 
@@ -126,7 +126,11 @@ impl FrseBlock {
                 }
             }
             PrefixIndex::Dictionary { row_anchors } => {
-                let mut anchor_verdicts = [Verdict::Reject; 256];
+                // Per-anchor verdict bits: `ACCEPT` (every row of the anchor matches) or
+                // `UNDECIDED` (the needle extends past the anchor, so the row decides).
+                const ACCEPT: u8 = 1;
+                const UNDECIDED: u8 = 2;
+                let mut anchor_verdicts = [0u8; 256];
                 assert!(
                     prefix_frame.anchors.count() <= anchor_verdicts.len(),
                     "a PrefixDictionary row stores its anchor id in one byte"
@@ -139,37 +143,52 @@ impl FrseBlock {
                     let anchor_slice = prefix_frame.anchors.slice(anchor_index);
                     *slot = if anchor_slice.len() >= prefix_needle.len() {
                         if anchor_slice.starts_with(prefix_needle) {
-                            Verdict::Accept
+                            ACCEPT
                         } else {
-                            Verdict::Reject
+                            0
                         }
                     } else if prefix_needle.starts_with(anchor_slice) {
-                        Verdict::Undecided
+                        UNDECIDED
                     } else {
-                        Verdict::Reject
+                        0
                     };
                 }
                 let needle_len = prefix_needle.len();
-                // Bind the slice once: `set_bit` stores may alias the `Vec` header, which would
-                // otherwise force a header reload per row.
-                let row_anchors = row_anchors.as_slice();
-                active_rows.for_each(|row_index| {
-                    match anchor_verdicts[usize::from(row_anchors[row_index])] {
-                        Verdict::Reject => {}
-                        Verdict::Accept => set_bit(output_bitmap, row_index),
-                        Verdict::Undecided => {
-                            if row_len(row_out_offsets, row_index) >= needle_len
-                                && self.starts_with_valid_buffer(
-                                    row_index,
-                                    prefix_needle,
-                                    &mut row_buffer,
-                                )
-                            {
-                                set_bit(output_bitmap, row_index);
-                            }
+                let row_count = active_rows.row_count();
+                // Build each output word branch-free from the verdict bits, then resolve only
+                // the undecided rows: the per-row loop has no data-dependent branch, so its
+                // speed does not hinge on branch prediction or code layout (P4.08).
+                for (word_index, row_anchor_word) in row_anchors[..row_count]
+                    .chunks(BITMAP_WORD_BITS)
+                    .enumerate()
+                {
+                    let mut accept = 0u64;
+                    let mut undecided = 0u64;
+                    for (bit, &anchor) in row_anchor_word.iter().enumerate() {
+                        let verdict = anchor_verdicts[usize::from(anchor)];
+                        accept |= u64::from(verdict & ACCEPT) << bit;
+                        undecided |= u64::from(verdict / UNDECIDED) << bit;
+                    }
+                    let active = active_rows.word(word_index);
+                    let mut bits = accept & active;
+                    let mut pending = undecided & active;
+                    let base_row = word_index * BITMAP_WORD_BITS;
+                    while pending != 0 {
+                        let bit = pending.trailing_zeros();
+                        pending &= pending - 1;
+                        let row_index = base_row + bit as usize;
+                        if row_len(row_out_offsets, row_index) >= needle_len
+                            && self.starts_with_valid_buffer(
+                                row_index,
+                                prefix_needle,
+                                &mut row_buffer,
+                            )
+                        {
+                            bits |= 1u64 << bit;
                         }
                     }
-                });
+                    output_bitmap[word_index] = bits;
+                }
             }
         }
     }
