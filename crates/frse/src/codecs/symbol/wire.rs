@@ -40,7 +40,7 @@ impl SeedDictionary {
     /// Returns [`CodecError`] on invalid magic, truncated data, corrupt symbol tables, or
     /// unexpected trailing bytes.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, CodecError> {
-        if bytes.len() < 4 || &bytes[..4] != SEED_MAGIC {
+        if !bytes.starts_with(SEED_MAGIC) {
             return Err(CodecError::InvalidHeader);
         }
         let mut reader = WireReader::new(bytes);
@@ -182,7 +182,7 @@ impl SymbolTable {
         }
         let width_tag = reader.read_u8()?;
         let len_max = reader.read_u8()?;
-        if len_max == 0 || len_max > PHRASE_LEN_MAX {
+        if !(1..=PHRASE_LEN_MAX).contains(&len_max) {
             return Err(CodecError::CorruptBlock {
                 detail: "symbol dictionary max_len out of 1..=16 range",
             });
@@ -209,7 +209,7 @@ impl SymbolTable {
         let mut total_bytes = 0usize;
         let mut actual_len_max = 0u8;
         for &phrase_len in raw_lens {
-            if phrase_len == 0 || phrase_len > len_max {
+            if !(1..=len_max).contains(&phrase_len) {
                 return Err(CodecError::CorruptBlock {
                     detail: "symbol phrase length is zero or exceeds max_len",
                 });
@@ -304,10 +304,10 @@ impl SymbolTable {
                 detail: "Symbol residual present with empty symbol dictionary",
             });
         }
-        if self.width == SymbolWidth::U12
-            && (total_tokens & 1) == 1
-            && (payload[payload.len() - 1] >> 4) != 0
-        {
+        // An odd U12 token count leaves the last byte's high nibble as padding (the payload is
+        // non-empty then, so the last-byte index holds).
+        let u12_padding_nibble = self.width == SymbolWidth::U12 && (total_tokens & 1) == 1;
+        if u12_padding_nibble && (payload[payload.len() - 1] >> 4) != 0 {
             return Err(CodecError::CorruptBlock {
                 detail: "non-zero padding nibble after trailing U12 symbol code",
             });

@@ -308,15 +308,18 @@ impl PhraseIndex {
         for (id, span) in symbol_slices.iter().enumerate() {
             // The trainer holds at most `SYMBOLS_MAX` phrases, so ids fit a `u16` code.
             let code: u16 = narrow(id);
-            if span.len == 2 {
-                let phrase = span.bytes(table_bytes);
-                let key = u16::from(phrase[0]) | (u16::from(phrase[1]) << 8);
-                if scratch.short2[usize::from(key)] == u16::MAX {
-                    scratch.used2.push(key);
+            match span.len {
+                // Single-byte phrases resolve through the direct byte table instead.
+                0 | 1 => {}
+                2 => {
+                    let phrase = span.bytes(table_bytes);
+                    let key = u16::from(phrase[0]) | (u16::from(phrase[1]) << 8);
+                    if scratch.short2[usize::from(key)] == u16::MAX {
+                        scratch.used2.push(key);
+                    }
+                    scratch.short2[usize::from(key)] = code;
                 }
-                scratch.short2[usize::from(key)] = code;
-            } else if span.len >= 3 {
-                scratch.long_symbols.push((span.len, code, span.offset));
+                3.. => scratch.long_symbols.push((span.len, code, span.offset)),
             }
         }
         scratch
@@ -424,14 +427,16 @@ impl PhraseIndex {
             usize::from(overflow_start)..usize::from(overflow_start) + usize::from(overflow_count);
         for slot in &self.overflow[range] {
             let phrase_len = usize::from(slot.len);
-            if phrase_len <= 8 {
-                if ((word ^ slot.word) & LEN_MASK[phrase_len]) == 0 {
-                    return Some((phrase_len, slot.code));
-                }
-            } else if phrase_len <= remaining
-                && word == slot.word
-                && tails.tail_eq(slot, &source[position + 8..position + phrase_len])
-            {
+            let matched = if phrase_len <= 8 {
+                ((word ^ slot.word) & LEN_MASK[phrase_len]) == 0
+            } else {
+                // Deliberate short-circuit: the length check guards the tail slice, and the
+                // first-word compare rejects most slots before the tail compare.
+                phrase_len <= remaining
+                    && word == slot.word
+                    && tails.tail_eq(slot, &source[position + 8..position + phrase_len])
+            };
+            if matched {
                 return Some((phrase_len, slot.code));
             }
         }
@@ -478,14 +483,16 @@ impl PhraseIndex {
             if phrase_len == 0 {
                 break;
             }
-            if phrase_len <= 8 {
-                if ((word ^ slot.word) & LEN_MASK[phrase_len]) == 0 {
-                    return Some((phrase_len, slot.code));
-                }
-            } else if phrase_len <= remaining
-                && word == slot.word
-                && tails.tail_eq(slot, &source[position + 8..position + phrase_len])
-            {
+            let matched = if phrase_len <= 8 {
+                ((word ^ slot.word) & LEN_MASK[phrase_len]) == 0
+            } else {
+                // Deliberate short-circuit: the length check guards the tail slice, and the
+                // first-word compare rejects most slots before the tail compare.
+                phrase_len <= remaining
+                    && word == slot.word
+                    && tails.tail_eq(slot, &source[position + 8..position + phrase_len])
+            };
+            if matched {
                 return Some((phrase_len, slot.code));
             }
         }
@@ -574,6 +581,8 @@ impl PhraseIndex {
             if pair_code != u16::MAX {
                 return (2, pair_code);
             }
+        } else {
+            // One byte left: only a single-byte code fits.
         }
         (1, single[usize::from(source[position])])
     }

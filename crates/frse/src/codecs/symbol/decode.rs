@@ -622,12 +622,11 @@ impl SymbolTable {
             (compressed3, quarter_out3),
         ]: [(&[u8], &mut [u8]); 4],
     ) {
-        if self.symbol_count == 0
-            || (compressed0.is_empty()
-                && compressed1.is_empty()
-                && compressed2.is_empty()
-                && compressed3.is_empty())
-        {
+        let all_quarters_empty = compressed0.is_empty()
+            && compressed1.is_empty()
+            && compressed2.is_empty()
+            && compressed3.is_empty();
+        if self.symbol_count == 0 || all_quarters_empty {
             return;
         }
         let (table, lens) = self.tables_u8();

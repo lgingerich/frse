@@ -338,8 +338,9 @@ impl<'a> RadixSample<'a> {
         }
         // On very sparse-valid blocks (>90% NULLs), the strided pass may hit mostly NULLs; fall
         // back to scanning linearly for up to `sample_target` valid rows so discovery stays accurate.
-        if sample_rows.is_empty() || (rows.has_nulls() && sample_rows.len() < sample_target.min(64))
-        {
+        let sample_short_of_valid_rows =
+            rows.has_nulls() && sample_rows.len() < sample_target.min(64);
+        if sample_rows.is_empty() || sample_short_of_valid_rows {
             sample_rows.clear();
             byte_mask = [0u64; 4];
             length_histogram = [0u16; 65];

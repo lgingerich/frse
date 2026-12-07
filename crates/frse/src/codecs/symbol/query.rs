@@ -297,7 +297,7 @@ impl SymbolTable {
             .take(usize::from(self.symbol_count))
         {
             let phrase = self.phrase(symbol_index);
-            *slot = if phrase.len() > target.len() || phrase != &target[..phrase.len()] {
+            *slot = if !target.starts_with(phrase) {
                 Verdict::Reject
             } else if phrase.len() == target.len() {
                 Verdict::Accept
@@ -542,7 +542,7 @@ impl SymbolTable {
         {
             let phrase = self.phrase(symbol_index);
             for &target in targets {
-                if phrase.len() <= target.len() && phrase == &target[..phrase.len()] {
+                if target.starts_with(phrase) {
                     *slot = Verdict::Undecided;
                     break;
                 }

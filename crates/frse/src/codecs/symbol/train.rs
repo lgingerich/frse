@@ -951,7 +951,9 @@ fn collect_training_and_validation_samples<'a, R: RowSource<'a>>(
         validation_bytes: 0,
     };
 
-    let domain = if !rows.has_nulls() && valid_nonempty * 2 >= rows.len() + extra.len() {
+    // Stride over every row only when no row is NULL and at least half are non-empty.
+    let mostly_sampleable = !rows.has_nulls() && valid_nonempty * 2 >= rows.len() + extra.len();
+    let domain = if mostly_sampleable {
         StrideDomain::AllRows
     } else {
         StrideDomain::ValidNonEmptyRows
@@ -1377,10 +1379,11 @@ fn measure_wide_candidate_active(
             } else {
                 hits as f64
             };
-            let hits_min = if !has_holdout || train_scale < 6.0 {
-                2
-            } else {
+            // A holdout sample scaled up 6x or more trusts a single hit.
+            let hits_min = if has_holdout && train_scale >= 6.0 {
                 1
+            } else {
+                2
             };
             let gain_per_hit = if train_scale < 6.0 {
                 1.5
@@ -1414,39 +1417,41 @@ fn measure_wide_candidate(
         .map(|&symbol_index| 1 + scratch.symbol_slices[symbol_index].len())
         .sum::<usize>();
 
-    let eval_tokens_wide =
-        if !has_holdout && active_wide_symbols.len() == scratch.symbol_slices.len() {
-            train_tokens_wide
-        } else {
-            // Measure the exact pruned `active_wide_symbols` table on `eval_samples` (disjoint
-            // holdout when subsampling) so `U12` vs `U8` gating is strictly out-of-sample.
-            scratch.next_bytes.clear();
-            scratch.next_slices.clear();
-            let mut wide_single = [u16::MAX; 256];
-            for (new_id, &old_index) in active_wide_symbols.iter().enumerate() {
-                let span = scratch.symbol_slices[old_index];
-                let phrase = span.bytes(&scratch.table_bytes);
-                let next_offset = scratch.next_bytes.len();
-                scratch.next_bytes.extend_from_slice(phrase);
-                scratch
-                    .next_slices
-                    .push(PhraseSpan::new(next_offset, span.len()));
-                if span.len() == 1 {
-                    wide_single[usize::from(phrase[0])] = narrow(new_id);
-                }
+    // Without a holdout, an unpruned table scores the same rows it trained on.
+    let reuse_train_tokens =
+        !has_holdout && active_wide_symbols.len() == scratch.symbol_slices.len();
+    let eval_tokens_wide = if reuse_train_tokens {
+        train_tokens_wide
+    } else {
+        // Measure the exact pruned `active_wide_symbols` table on `eval_samples` (disjoint
+        // holdout when subsampling) so `U12` vs `U8` gating is strictly out-of-sample.
+        scratch.next_bytes.clear();
+        scratch.next_slices.clear();
+        let mut wide_single = [u16::MAX; 256];
+        for (new_id, &old_index) in active_wide_symbols.iter().enumerate() {
+            let span = scratch.symbol_slices[old_index];
+            let phrase = span.bytes(&scratch.table_bytes);
+            let next_offset = scratch.next_bytes.len();
+            scratch.next_bytes.extend_from_slice(phrase);
+            scratch
+                .next_slices
+                .push(PhraseSpan::new(next_offset, span.len()));
+            if span.len() == 1 {
+                wide_single[usize::from(phrase[0])] = narrow(new_id);
             }
-            scratch.index.rebuild_sparse(
-                &mut scratch.index_scratch,
-                &scratch.next_bytes,
-                &scratch.next_slices,
-            );
-            let mut tokens = 0usize;
-            for &row in eval_samples {
-                scratch.tokenize(row, TokenizeTable::Candidate, &wide_single);
-                tokens += scratch.token_buffer.len();
-            }
-            tokens
-        };
+        }
+        scratch.index.rebuild_sparse(
+            &mut scratch.index_scratch,
+            &scratch.next_bytes,
+            &scratch.next_slices,
+        );
+        let mut tokens = 0usize;
+        for &row in eval_samples {
+            scratch.tokenize(row, TokenizeTable::Candidate, &wide_single);
+            tokens += scratch.token_buffer.len();
+        }
+        tokens
+    };
 
     let u12_eval_bytes = (eval_tokens_wide * 3).div_ceil(2);
     let u12_total_estimate =

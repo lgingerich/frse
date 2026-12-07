@@ -1,6 +1,8 @@
 //! 64-row O(1) mini-block array storing dictionary IDs (constant-run RLE, sparse base+exceptions,
 //! or bit-packed).
 
+use std::cmp::Ordering;
+
 use crate::errors::CodecError;
 use crate::util::bitmap::{BITMAP_WORD_BITS, BYTE_BIT_MASK, BYTE_SHIFT};
 use crate::util::wire::{WireReader, WireSink};
@@ -221,9 +223,13 @@ fn find_sparse_candidate(
         }
         let candidate = candidates[slot];
         let frequency = slice.iter().filter(|&&id| id == candidate).count();
-        if frequency > best_frequency
-            || (frequency == best_frequency && frequency > 0 && candidate < best_id)
-        {
+        // The most frequent id wins; a tie goes to the smaller id.
+        let better = match frequency.cmp(&best_frequency) {
+            Ordering::Greater => true,
+            Ordering::Equal => frequency > 0 && candidate < best_id,
+            Ordering::Less => false,
+        };
+        if better {
             best_frequency = frequency;
             best_id = candidate;
         }
@@ -374,10 +380,10 @@ fn parse_and_precheck_wire<'a>(
         });
     }
 
-    if !has_sparse {
-        parse_classic_wire(reader, shape)
-    } else {
+    if has_sparse {
         parse_sparse_wire(reader, shape)
+    } else {
+        parse_classic_wire(reader, shape)
     }
 }
 
@@ -915,6 +921,8 @@ impl MiniBlockIds {
             return;
         }
         let mask = self.id_mask;
+        // The word path reads four ids (<= 48 bits) per 8-byte load: it needs `width <= 12`, a
+        // full group, and room for at least one 8-byte load.
         if width <= 12
             && group_row_count == MINI_BLOCK_ROWS
             && group_start + 8 <= self.packed_data.len()
@@ -1539,6 +1547,7 @@ fn validate_raw_packed_groups(
         let group_row_count = if constant_id == PACKED_GROUP {
             shape.group_row_count(group_index)
         } else if !groups.sparse_mask.is_empty() && groups.sparse_mask[group_index] != 0 {
+            // A classic (non-sparse) wire has an empty mask; the short-circuit guards the index.
             groups.sparse_mask[group_index].count_ones() as usize
         } else {
             continue;

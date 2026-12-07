@@ -411,7 +411,7 @@ impl RadixExceptions {
         row_count: usize,
     ) -> Result<Self, CodecError> {
         let exception_count = reader.read_u32_le()? as usize;
-        if exception_count == 0 || exception_count > row_count {
+        if !(1..=row_count).contains(&exception_count) {
             return Err(CodecError::CorruptBlock {
                 detail: "radix exception count must be in 1..=num_rows",
             });
@@ -559,7 +559,7 @@ impl SkeletonTemplate {
 
     pub(crate) fn read_wire(reader: &mut WireReader<'_>) -> Result<Self, CodecError> {
         let total_len = reader.read_u8()?;
-        if total_len == 0 || total_len > 64 {
+        if !(1..=64).contains(&total_len) {
             return Err(CodecError::CorruptBlock {
                 detail: "skeleton template total_len out of 1..=64 range",
             });
@@ -631,11 +631,13 @@ impl SkeletonTemplate {
             return false;
         }
         for (position, &byte) in prefix.iter().enumerate() {
-            if ((self.constant_mask >> position) & 1) != 0 {
-                if self.template_bytes[position] != byte {
-                    return false;
-                }
-            } else if alphabet.inverse[usize::from(byte)] == 255 {
+            // A constant position must hold its template byte; a variable one, an alphabet byte.
+            let byte_allowed = if ((self.constant_mask >> position) & 1) != 0 {
+                self.template_bytes[position] == byte
+            } else {
+                alphabet.inverse[usize::from(byte)] != 255
+            };
+            if !byte_allowed {
                 return false;
             }
         }
