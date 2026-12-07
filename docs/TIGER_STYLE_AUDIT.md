@@ -91,28 +91,37 @@ way. The shadowing row counts warnings by lint name (`shadow_unrelated` / `shado
 `shadow_unrelated` went 38 -> 0 (P9.05). The function-length count was not re-measured after P7;
 the six functions over 70 lines came back after P7 and were already there at `0d27bb8` (P7.05).
 `if !` is up 2 from `needle_len > 0` becoming `!needle.is_empty()`.
+"After P10" is `main` after the Phase 10 commits and P7.05 (through the tracker commit). The assert
+row comes from a script that stops each file at its first `#[cfg(test)]` and skips comment lines and
+`const _` asserts. It is not comparable with the After-P7 count; the same script gives 358 + 32
+`.expect` at the pre-P10 commit `995cd8a`. With the `metrics.sh`-style greps, the other rows read
+the same at `995cd8a` except: `else if` +1 (the extracted `symbol_row_nfa_verdict` ends in `else`),
+library long lines +1 (a re-indented `.expect` message), and no added `#[allow]`. The
+`max_*`/`MAX_*` rows were not re-measured, since the deduplicating greps used here do not match
+the earlier method. The `saturating_*` and integer-division rows are plain counts with the listed
+commands.
 
-| Metric | Baseline | After P1 | After P2 | After P3 | After P4 | After P5 | After P6 | After P7 | After P8 | After P9 | Target | How to measure |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
-| Runtime asserts in library code | 6 (5 debug-only) | 22 (6 debug-only) + 11 `.expect` | 136 (4 debug-only) + 19 `.expect` | 149 (4 debug-only) + 30 `.expect` | — | — | — | 463 (3 debug-only) + 35 `.expect` | — | — | ≥ 2 × non-trivial fn count, on average | `grep -rcE '\b(debug_)?assert(_eq\|_ne)?!'`, excluding test modules |
-| Library functions | 758 | — | — | — | — | — | — | — | — | — | — | |
-| Functions over 70 lines | 68 | 57 | 61 | 61 | — | — | 56 | 0 | — | 6 (P7.05) | 0 | `CLIPPY_CONF_DIR=.clippy-strict cargo clippy -p frse -p frse-arrow --lib -- -W clippy::too_many_lines` |
-| Functions with ≥ 7 parameters | 26 | 43 | 43 | 43 | — | — | 0 | 0 | — | 0 | 0 | `CLIPPY_CONF_DIR=.clippy-strict cargo clippy -p frse -p frse-arrow --lib -- -W clippy::too_many_arguments` |
-| Structs with `usize` fields | 25 | — (P4.01) | — | — | 0 | — | 2 (P4.10) | 0 | — | — | 0 | P4.01 list |
-| Possibly truncating, wrapping, or sign-losing casts | 269 | 266 | 261 | 260 | 0 | — | 0 | — | — | 0 | 0 | `cargo clippy -p frse -p frse-arrow --lib -- -W clippy::cast_possible_truncation -W clippy::cast_possible_wrap -W clippy::cast_sign_loss` |
-| Integer divisions without stated intent | 57 | 57 | — | — | 62 (audited) | — | — | — | — | — | 0 (audited in P4.03) | `-W clippy::integer_division` |
-| Shadowed bindings (`unrelated` / `reuse`) | 6 / 44 | 6 / 47 | — | — | — | — | — | — | — | 0 / 44 | 0 / confusing sites cleaned | `-W clippy::shadow_unrelated` (`-W clippy::shadow_reuse` for audit only) |
-| `if` lines with `&&` or `\|\|` | 185 | 186 | — | — | — | — | — | — | 124 | 124 | Only commented short-circuit bounds checks or simple 2-term guards | P8 table |
-| `else if` | 75 | 75 | 76 | 76 | — | — | — | — | 46 | 46 | Every chain ends in a considered `else` (or `match`) | P8 table |
-| `if !` | 105 | 105 | — | — | — | — | — | — | 100 | 102 | Early-return guards and justified checks only | P8 table |
-| `saturating_*` calls | 37 | 37 | 36 | 11 (all commented) | — | — | — | — | — | — | Each one commented, or 0 | P3 list |
-| `unwrap_or*` / `.ok()` / `let _ =` | 40 | 33 | 32 | 23 (all commented or `?`) | — | — | — | — | — | — | Each one commented, or 0 | P3 list |
-| Bare `unreachable!()` (no message) | 22 | 22 | 0 | 0 | — | — | 0 | — | — | 0 | 0 | `grep -rn 'unreachable!()'` |
-| Lines over 100 columns (library) | 112 (99 comments, 13 code) | 107 | 108 | 106 | — | 84 | 82 | — | — | — | 0 | `awk 'length > 100'` |
-| Lines over 100 columns (tests) | 71 | 71 | 71 | 71 | — | 70 | 70 | — | — | — | 0 | Same |
-| Qualifier-first `max_*`/`min_*` identifiers | 50 | 48 | — | — | — | 4 (all wire-spec `max_len` in `detail:` strings) | — | — | — | — | 0 | `grep -oE '\b(max\|min)_[a-z0-9_]+'` |
-| Qualifier-first `MAX_*`/`MIN_*` constants | 15 | 15 | 16 | 16 | — | 0 (the regex reports 16, all `SYMBOLS_MAX_RANGE` / `SYMBOLS_MAX_DEFAULT`) | — | — | — | — | 0 | `grep -oE '\b[A-Z0-9_]*(MAX\|MIN)_[A-Z0-9_]+'` |
-| `#[allow(..)]` in library code | 3 | 3 | 3 | 3 | 4 | 5 (unchanged; the command counts 5 at `0e97642`) | 5 | 2 | — | — | 0 | `grep -rn '#\[allow'` |
+| Metric | Baseline | After P1 | After P2 | After P3 | After P4 | After P5 | After P6 | After P7 | After P8 | After P9 | After P10 | Target | How to measure |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| Runtime asserts in library code | 6 (5 debug-only) | 22 (6 debug-only) + 11 `.expect` | 136 (4 debug-only) + 19 `.expect` | 149 (4 debug-only) + 30 `.expect` | — | — | — | 463 (3 debug-only) + 35 `.expect` | — | — | 359 (3 debug-only) + 33 `.expect` | ≥ 2 × non-trivial fn count, on average | `grep -rcE '\b(debug_)?assert(_eq\|_ne)?!'`, excluding test modules |
+| Library functions | 758 | — | — | — | — | — | — | — | — | — | — | — | |
+| Functions over 70 lines | 68 | 57 | 61 | 61 | — | — | 56 | 0 | — | 6 (P7.05) | 0 | 0 | `CLIPPY_CONF_DIR=.clippy-strict cargo clippy -p frse -p frse-arrow --lib -- -W clippy::too_many_lines` |
+| Functions with ≥ 7 parameters | 26 | 43 | 43 | 43 | — | — | 0 | 0 | — | 0 | 0 | 0 | `CLIPPY_CONF_DIR=.clippy-strict cargo clippy -p frse -p frse-arrow --lib -- -W clippy::too_many_arguments` |
+| Structs with `usize` fields | 25 | — (P4.01) | — | — | 0 | — | 2 (P4.10) | 0 | — | — | — | 0 | P4.01 list |
+| Possibly truncating, wrapping, or sign-losing casts | 269 | 266 | 261 | 260 | 0 | — | 0 | — | — | 0 | 0 | 0 | `cargo clippy -p frse -p frse-arrow --lib -- -W clippy::cast_possible_truncation -W clippy::cast_possible_wrap -W clippy::cast_sign_loss` |
+| Integer divisions without stated intent | 57 | 57 | — | — | 62 (audited) | — | — | — | — | — | 56 | 0 (audited in P4.03) | `-W clippy::integer_division` |
+| Shadowed bindings (`unrelated` / `reuse`) | 6 / 44 | 6 / 47 | — | — | — | — | — | — | — | 0 / 44 | 0 / 44 | 0 / confusing sites cleaned | `-W clippy::shadow_unrelated` (`-W clippy::shadow_reuse` for audit only) |
+| `if` lines with `&&` or `\|\|` | 185 | 186 | — | — | — | — | — | — | 124 | 124 | 124 | Only commented short-circuit bounds checks or simple 2-term guards | P8 table |
+| `else if` | 75 | 75 | 76 | 76 | — | — | — | — | 46 | 46 | 47 | Every chain ends in a considered `else` (or `match`) | P8 table |
+| `if !` | 105 | 105 | — | — | — | — | — | — | 100 | 102 | 102 | Early-return guards and justified checks only | P8 table |
+| `saturating_*` calls | 37 | 37 | 36 | 11 (all commented) | — | — | — | — | — | — | 7 | Each one commented, or 0 | P3 list |
+| `unwrap_or*` / `.ok()` / `let _ =` | 40 | 33 | 32 | 23 (all commented or `?`) | — | — | — | — | — | — | 24 | Each one commented, or 0 | P3 list |
+| Bare `unreachable!()` (no message) | 22 | 22 | 0 | 0 | — | — | 0 | — | — | 0 | 0 | 0 | `grep -rn 'unreachable!()'` |
+| Lines over 100 columns (library) | 112 (99 comments, 13 code) | 107 | 108 | 106 | — | 84 | 82 | — | — | — | 76 | 0 | `awk 'length > 100'` |
+| Lines over 100 columns (tests) | 71 | 71 | 71 | 71 | — | 70 | 70 | — | — | — | 70 | 0 | Same |
+| Qualifier-first `max_*`/`min_*` identifiers | 50 | 48 | — | — | — | 4 (all wire-spec `max_len` in `detail:` strings) | — | — | — | — | — | 0 | `grep -oE '\b(max\|min)_[a-z0-9_]+'` |
+| Qualifier-first `MAX_*`/`MIN_*` constants | 15 | 15 | 16 | 16 | — | 0 (the regex reports 16, all `SYMBOLS_MAX_RANGE` / `SYMBOLS_MAX_DEFAULT`) | — | — | — | — | — | 0 | `grep -oE '\b[A-Z0-9_]*(MAX\|MIN)_[A-Z0-9_]+'` |
+| `#[allow(..)]` in library code | 3 | 3 | 3 | 3 | 4 | 5 (unchanged; the command counts 5 at `0e97642`) | 5 | 2 | — | — | 2 | 0 | `grep -rn '#\[allow'` |
 
 ---
 
@@ -1164,13 +1173,18 @@ P9 scope issues, and P5 names. Tick it when it is ≤ 70 lines.
 - [x] **P7.04** Split functions over 70 lines in `codecs/*` and `util/*` (also remove
   `#[allow(clippy::type_complexity)]` at `codecs/symbol/wire.rs:123` by naming the type). (0d82b8f)
   `WireSlices` names the type. No function in frse or frse-arrow is over 70 lines.
-- [ ] **P7.05** (Finding) Commits after P7 (Phase 8, P6.14-P6.15) pushed six functions back over
+- [x] **P7.05** (Finding) Commits after P7 (Phase 8, P6.14-P6.15) pushed six functions back over
   70 lines (`.clippy-strict` command; CI's `clippy.toml` allows 120 until P14.01):
   `unpack_group_checked` 82 (`util/wire.rs`), `read_prefix_frame` 73 (`block/wire.rs`),
   `deduplicate_whole_dictionary_rows` 72 (`block/encode/anchor.rs`), `filter_starts_with_prefix`
   71 (`block/query/filter/prefix_suffix.rs`), `decode_prefix_symbol_batched` 71
   (`block/decode/framed.rs`; layout-sensitive, see P9.03), and `symbol_streams_eq` 71
-  (`codecs/symbol/query.rs`). Split them before P14.01 lowers the threshold.
+  (`codecs/symbol/query.rs`). Split them before P14.01 lowers the threshold. (6a4eef1, 9b8b268)
+  Five split in 6a4eef1 (`check_group_delta_max`, `read_stride8_prefix_lens`,
+  `read_prefix_dictionary_row_anchors`, `whole_dictionary_distinct_max`, `next_phrase`, and a
+  tuple cursor update in `decode_prefix_symbol_batched`). Extracting the PrefixDictionary arm of
+  `filter_starts_with_prefix` cost 3_UnsortedUrls `sw` 5%, so it stayed inline and dropped under
+  70 when 9b8b268 removed its row buffer.
 
 Full baseline checklist (68 functions):
 
@@ -1426,43 +1440,54 @@ construction, algorithmic, cached clones); (3) P10.06 (`frse-arrow` copies).*
 Bench each change (`AGENTS.md`). Encode-time sample buffers are acceptable under the agreed policy
 and deferred (P10.07).
 
-- [ ] **P10.01** Per-row allocation.
-  - [ ] `block/query/mod.rs:47` `with_decoded_valid_row` allocates a `Vec` per call for rows over 256 B
+- [x] **P10.01** Per-row allocation. (9b8b268) Thread-local reusable slots (`util/scratch.rs`,
+  take/use/put-back, so a nested use from a user predicate gets its own buffer) instead of
+  threading `CodecScratch` through the query API; `release_thread_scratch` frees them.
+  - [x] `block/query/mod.rs:47` `with_decoded_valid_row` allocates a `Vec` per call for rows over 256 B
     (used by `row_eq`, `compare_rows`, `hash_row`, `contains`). Thread `CodecScratch` through.
-  - [ ] `block/query/scalar.rs:77, 385, 466, 599` wrappers create a fresh `Vec::new()` scratch per call.
-  - [ ] `codecs/symbol/query.rs:889, 922-924`: `row_buf = Vec::new()` grows with `resize` inside the
+  - [x] `block/query/scalar.rs:77, 385, 466, 599` wrappers create a fresh `Vec::new()` scratch per call.
+  - [x] `codecs/symbol/query.rs:889, 922-924`: `row_buf = Vec::new()` grows with `resize` inside the
     per-row filter loop. Pre-size it, or take it from scratch.
-- [ ] **P10.02** Per-predicate-call allocation.
-  - [ ] `codecs/symbol/query.rs:280-524` (9 `build_*_verdicts`) and `:555` (NFA table): `vec![..; table_cap()]`,
+  - The long-row path is a `#[cold]` out-of-line function: inlining the thread-local access into
+    the per-row filter loops cost prefix-frame `eq`/`lt` 4-7%.
+- [x] **P10.02** Per-predicate-call allocation. (9b8b268)
+  - [x] `codecs/symbol/query.rs:280-524` (9 `build_*_verdicts`) and `:555` (NFA table): `vec![..; table_cap()]`,
     up to 4096 entries. Use a scratch-owned buffer.
-  - [ ] `block/query/filter/whole_dictionary.rs:334` `vec![false; anchors.count()]` on every
+  - [x] `block/query/filter/whole_dictionary.rs:334` `vec![false; anchors.count()]` on every
     WholeDictionary predicate, IN, ends_with, and contains call.
-  - [ ] `block/query/filter/contains.rs:102-104`: three Vecs per call, bounded by 256 for
-    PrefixDictionary. Use stack arrays.
-  - [ ] `block/query/filter/compare.rs:178` `filter_between` allocates `lower_mask`.
-  - [ ] `block/query/scalar.rs:290, 337-338` `hash_all_with` buffers.
-  - [ ] `block/query/filter/eq.rs:33`: a `HashSet` per `filter_in`.
-  - [ ] `util/bytes.rs:390` `next_prefix_upper_bound` returns a `Vec`. Write into a caller buffer.
-- [ ] **P10.03** Scratch construction.
-  - [ ] `block/decode/framed.rs:62, 68, 71` `Box::new(PrefixDecodeScratch::new())` builds a 32 KiB array on
+  - [x] `block/query/filter/contains.rs:102-104`: three Vecs per call, bounded by 256 for
+    PrefixDictionary. Use stack arrays. Thread-local slots instead: Stride8 frames are not bounded
+    by 256.
+  - [x] `block/query/filter/compare.rs:178` `filter_between` allocates `lower_mask`. WONTFIX: a
+    thread-local mask measured 4-8% slower than the per-call `Vec` on prefix-frame blocks
+    (micro-bench); the site carries a comment.
+  - [x] `block/query/scalar.rs:290, 337-338` `hash_all_with` buffers.
+  - [x] `block/query/filter/eq.rs:33`: a `HashSet` per `filter_in`. WONTFIX: one allocation per
+    call, and a sorted binary-search lookup that could live in scratch is -24% to -37% at 200
+    needles on most regimes (+12% to +78% at 16 needles; see P10.09).
+  - [x] `util/bytes.rs:390` `next_prefix_upper_bound` returns a `Vec`. Write into a caller buffer.
+- [x] **P10.03** Scratch construction. (0df1b87)
+  - [x] `block/decode/framed.rs:62, 68, 71` `Box::new(PrefixDecodeScratch::new())` builds a 32 KiB array on
     the stack and then moves it to the heap. Allocate it directly on the heap.
   - `codecs/symbol/train.rs:59` reentrant fallback allocation: covered by P3.06.
-- [ ] **P10.04** Algorithmic.
-  - [ ] `codecs/symbol/train.rs:1278` `ordered.remove(pos)` inside a loop is O(n²). Also `:1240` collects
+- [x] **P10.04** Algorithmic. (0df1b87)
+  - [x] `codecs/symbol/train.rs:1278` `ordered.remove(pos)` inside a loop is O(n²). Also `:1240` collects
     `(0..n)` only to pass indices, and `:1261` copies with `to_vec`.
-  - [ ] `codecs/symbol/wire.rs:96` `fingerprint` builds the whole wire image in a Vec before hashing.
-    Hash through a streaming `WireSink`.
-- [ ] **P10.05** Cached values cloned on every access.
-  - [ ] `block/block_ref.rs:300` `total_raw_bytes()` clones the cached `Result` on every call.
-  - [ ] `util/wire.rs:1010, 1083` `OnceLock<Result<Vec<u32>, CodecError>>` clones the error on every access.
-- [ ] **P10.06** `frse-arrow` copies.
-  - [ ] `extract_arrow_validity` allocates (`lib.rs:602, 605`), then `normalize_validity` copies again
+  - [x] `codecs/symbol/wire.rs:96` `fingerprint` builds the whole wire image in a Vec before hashing.
+    Hash through a streaming `WireSink`. `SipHasher24` replaces `siphash24_128(_keyed)`.
+- [x] **P10.05** Cached values cloned on every access. WONTFIX: `CodecError` holds only `Copy`
+  data (`&'static str`, integers, `RowError`), so both clones copy a few words and never allocate.
+  - [x] `block/block_ref.rs:300` `total_raw_bytes()` clones the cached `Result` on every call.
+  - [x] `util/wire.rs:1010, 1083` `OnceLock<Result<Vec<u32>, CodecError>>` clones the error on every access.
+- [x] **P10.06** `frse-arrow` copies. (c18994b)
+  - [x] `extract_arrow_validity` allocates (`lib.rs:602, 605`), then `normalize_validity` copies again
     (`util/bitmap.rs:217`). The offset ≠ 0 path builds it bit by bit (`:606-610`); use
     `BooleanBuffer::sliced()`.
-  - [ ] `build_arrow_nulls` (`lib.rs:616`) copies `validity_bytes` with `Buffer::from_slice_ref` even
+  - [x] `build_arrow_nulls` (`lib.rs:616`) copies `validity_bytes` with `Buffer::from_slice_ref` even
     though the callers own the `Vec`. Move it with `Buffer::from_vec`.
-  - [ ] The WholeDictionary dictionary is copied into a new Arrow buffer on every call (`lib.rs:318,
-    383, 459, 572`); see P1.21.
+  - [x] The WholeDictionary dictionary is copied into a new Arrow buffer on every call (`lib.rs:318,
+    383, 459, 572`); see P1.21. WONTFIX: sharing the block's bytes needs shared ownership, which means
+    `unsafe` `Buffer::from_custom_allocation` or a new dependency. P1.21 documents the copy.
 - [ ] **P10.07** *(Deferred / optional)* Encode-time allocation that could use scratch (not required to
   close this audit).
   - HashMaps at `block/encode/select.rs:165` and `block/encode/anchor.rs:180`; `Vec::new()` growth at
@@ -1475,6 +1500,23 @@ and deferred (P10.07).
     the thread-local scratch at `codecs/symbol/train.rs:36` and in `block/decode/framed.rs`; the
     `SeedDictionary` `OnceLock` encoder at `codecs/symbol/mod.rs:153`; the `vec![..; 1]` empty tables at
     `codecs/symbol/index.rs:74, 168-170`.
+  - Left deferred: all of this is encode-time. The official bench's `enc` column moves ±1.5% from
+    run to run, so savings this small are not measurable with it.
+- [ ] **P10.08** (Finding) Radix filters still build the packed needle in a per-call `Vec`:
+  `block/query/filter/eq.rs:269, 287` (`packed_buffer`), `:634` (`packed`), and
+  `block/query/filter/prefix_suffix.rs:275, 650` (`packed_prefix`). Each is one small allocation
+  per call, bounded by the needle length. Use a stack array or `BOUND_SCRATCH`-style slot, and
+  bench it.
+- [ ] **P10.09** (Finding) `filter_in` above `LINEAR_IN_NEEDLES_MAX` (8) hashes every candidate
+  row with SipHash. A sorted binary-search lookup measured +12% to +78% at 16 needles on five of
+  eight regimes (-6% to -14% on UnsortedUrls and UuidsHashes) but -24% to -37% at 200 on five of eight regimes. Consider a mid-size tier (binary
+  search or a higher linear cutoff) up to a measured crossover.
+- [ ] **P10.10** (Finding) The official bench does not cover the scalar row APIs (`row_eq`,
+  `compare_rows`, `hash_row`, `contains`, `eq`, `lt`), `filter_between`, `filter_in`,
+  `filter_ends_with`, `filter_contains_ignore_ascii_case`, `hash_all`, `might_contain_prefix`, or
+  any `frse-arrow` path. Phase 10 measured them with an ad hoc micro-bench, where cells on
+  unchanged source moved ±9% between builds. Add a bench group for them, with enough repeats to
+  separate layout noise.
 
 ## Phase 11: Buffer bleeds and the padding contract
 
