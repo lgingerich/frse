@@ -24,6 +24,8 @@ thread_local! {
     /// One [`Verdict`] per symbol table slot, reused across filter calls on a thread (see
     /// [`crate::util::scratch`]).
     pub(crate) static VERDICT_SCRATCH: Cell<Vec<Verdict>> = const { Cell::new(Vec::new()) };
+    /// The sorted target heads of a `filter_in` call ([`SymbolTable::build_in_verdicts`]).
+    pub(crate) static NEEDLE_HEAD_SCRATCH: Cell<Vec<NeedleHead>> = const { Cell::new(Vec::new()) };
 }
 
 /// Three-way first-token verdict for O(1) compressed-domain equality, prefix, and range filtering.
@@ -33,6 +35,64 @@ pub(crate) enum Verdict {
     Reject = 0,
     Accept = 1,
     Undecided = 2,
+}
+
+/// Bytes in one symbol table entry, the longest a phrase can be.
+const PHRASE_BYTES: usize = 16;
+
+/// An `IN` target's first [`PHRASE_BYTES`] bytes ([`head_be`]) and its length, capped at
+/// [`PHRASE_BYTES`] (enough to tell whether a phrase fits). Ordered by `head`, then `len`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct NeedleHead {
+    head: u128,
+    len: u8,
+}
+
+/// The first 16 bytes of `bytes`, zero-padded, as a big-endian `u128`: numeric order is the
+/// lexicographic order of the padded bytes, and byte `i` sits in bits `120 - 8i..128 - 8i`.
+#[inline(always)]
+fn head_be(bytes: &[u8]) -> u128 {
+    let mut head = [0u8; PHRASE_BYTES];
+    let len = bytes.len().min(PHRASE_BYTES);
+    head[..len].copy_from_slice(&bytes[..len]);
+    u128::from_be_bytes(head)
+}
+
+/// The last 16 bytes of `bytes` as a big-endian `u128`, right-aligned (the last byte lowest).
+#[inline(always)]
+fn tail_be(bytes: &[u8]) -> u128 {
+    let mut tail = [0u8; PHRASE_BYTES];
+    let len = bytes.len().min(PHRASE_BYTES);
+    tail[PHRASE_BYTES - len..].copy_from_slice(&bytes[bytes.len() - len..]);
+    u128::from_be_bytes(tail)
+}
+
+/// Mask of the top `byte_count` bytes of a `u128` (`0..=16`).
+#[inline(always)]
+fn high_bytes_mask(byte_count: usize) -> u128 {
+    assert!(
+        byte_count <= PHRASE_BYTES,
+        "a phrase compare spans at most 16 bytes"
+    );
+    if byte_count == 0 {
+        0
+    } else {
+        u128::MAX << (8 * (PHRASE_BYTES - byte_count))
+    }
+}
+
+/// Mask of the low `byte_count` bytes of a `u128` (`0..=16`).
+#[inline(always)]
+fn low_bytes_mask(byte_count: usize) -> u128 {
+    assert!(
+        byte_count <= PHRASE_BYTES,
+        "a phrase compare spans at most 16 bytes"
+    );
+    if byte_count == 0 {
+        0
+    } else {
+        u128::MAX >> (8 * (PHRASE_BYTES - byte_count))
+    }
 }
 
 /// Pattern bytes the Shift-And [`NfaFilter`] tracks: a symbol's `emit`, `cont`, and `finish`
@@ -303,6 +363,16 @@ impl SymbolTable {
         buffer
     }
 
+    /// Phrase `symbol_index` as a big-endian `u128`: its bytes from the top, then the table
+    /// entry's padding (callers mask to the phrase length), and its length (`1..=16`).
+    #[inline(always)]
+    fn phrase_be(&self, symbol_index: usize) -> (u128, usize) {
+        (
+            u128::from_be_bytes(self.table16[symbol_index]),
+            usize::from(self.lens_pad[symbol_index]),
+        )
+    }
+
     /// Build per-symbol first-token [`Verdict`] table for O(1) `filter_eq(target)`.
     ///
     /// Caller must reject rows with `row_len != target.len()` before consulting `Verdict::Accept`
@@ -315,15 +385,18 @@ impl SymbolTable {
         buffer: &'v mut Vec<Verdict>,
     ) -> &'v [Verdict] {
         let verdicts = self.reset_verdicts(buffer);
+        let target_head = head_be(target);
         for (symbol_index, slot) in verdicts
             .iter_mut()
             .enumerate()
             .take(usize::from(self.symbol_count))
         {
-            let phrase = self.phrase(symbol_index);
-            *slot = if !target.starts_with(phrase) {
+            let (phrase, phrase_len) = self.phrase_be(symbol_index);
+            let is_prefix = phrase_len <= target.len()
+                && (phrase ^ target_head) & high_bytes_mask(phrase_len) == 0;
+            *slot = if !is_prefix {
                 Verdict::Reject
-            } else if phrase.len() == target.len() {
+            } else if phrase_len == target.len() {
                 Verdict::Accept
             } else {
                 Verdict::Undecided
@@ -367,16 +440,17 @@ impl SymbolTable {
         buffer: &'v mut Vec<Verdict>,
     ) -> &'v [Verdict] {
         let verdicts = self.reset_verdicts(buffer);
+        let prefix_head = head_be(prefix);
         for (symbol_index, slot) in verdicts
             .iter_mut()
             .enumerate()
             .take(usize::from(self.symbol_count))
         {
-            let phrase = self.phrase(symbol_index);
-            let check_len = phrase.len().min(prefix.len());
-            *slot = if phrase[..check_len] != prefix[..check_len] {
+            let (phrase, phrase_len) = self.phrase_be(symbol_index);
+            let check_len = phrase_len.min(prefix.len());
+            *slot = if (phrase ^ prefix_head) & high_bytes_mask(check_len) != 0 {
                 Verdict::Reject
-            } else if phrase.len() >= prefix.len() {
+            } else if phrase_len >= prefix.len() {
                 Verdict::Accept
             } else {
                 Verdict::Undecided
@@ -419,16 +493,19 @@ impl SymbolTable {
         buffer: &'v mut Vec<Verdict>,
     ) -> &'v [Verdict] {
         let verdicts = self.reset_verdicts(buffer);
+        let suffix_tail = tail_be(suffix);
         for (symbol_index, slot) in verdicts
             .iter_mut()
             .enumerate()
             .take(usize::from(self.symbol_count))
         {
-            let phrase = self.phrase(symbol_index);
-            let check_len = phrase.len().min(suffix.len());
-            *slot = if phrase[phrase.len() - check_len..] != suffix[suffix.len() - check_len..] {
+            let (phrase, phrase_len) = self.phrase_be(symbol_index);
+            // Right-align the phrase: a phrase is never empty, so the shift is below 128.
+            let phrase_tail = phrase >> (8 * (PHRASE_BYTES - phrase_len));
+            let check_len = phrase_len.min(suffix.len());
+            *slot = if (phrase_tail ^ suffix_tail) & low_bytes_mask(check_len) != 0 {
                 Verdict::Reject
-            } else if phrase.len() >= suffix.len() {
+            } else if phrase_len >= suffix.len() {
                 Verdict::Accept
             } else {
                 Verdict::Undecided
@@ -591,25 +668,44 @@ impl SymbolTable {
     /// Build per-symbol first-token [`Verdict`] table for O(1) `filter_in(targets)` rejection.
     ///
     /// Returns `Reject` if `phrase` is not a prefix of any target in `targets`, otherwise
-    /// `Undecided` (safe fast rejection for multi-target `IN` lists).
+    /// `Undecided` (safe fast rejection for multi-target `IN` lists). `heads` is scratch for the
+    /// targets' first 16 bytes, sorted so each symbol binary-searches them instead of comparing
+    /// every target (`O((S + T) log T)` instead of `O(S * T)`).
     #[must_use]
     pub(crate) fn build_in_verdicts<'v>(
         &self,
         targets: &[&[u8]],
         buffer: &'v mut Vec<Verdict>,
+        heads: &mut Vec<NeedleHead>,
     ) -> &'v [Verdict] {
         let verdicts = self.reset_verdicts(buffer);
+        heads.clear();
+        heads.extend(targets.iter().map(|&target| NeedleHead {
+            head: head_be(target),
+            len: narrow(target.len().min(PHRASE_BYTES)),
+        }));
+        heads.sort_unstable();
+        // Duplicates would lengthen the scan below without changing its answer.
+        heads.dedup();
         for (symbol_index, slot) in verdicts
             .iter_mut()
             .enumerate()
             .take(usize::from(self.symbol_count))
         {
-            let phrase = self.phrase(symbol_index);
-            for &target in targets {
-                if target.starts_with(phrase) {
-                    *slot = Verdict::Undecided;
-                    break;
-                }
+            let (phrase, phrase_len) = self.phrase_be(symbol_index);
+            let mask = high_bytes_mask(phrase_len);
+            let phrase = phrase & mask;
+            // Heads starting with the phrase's bytes form one sorted run that begins at the
+            // first head `>= phrase`. A target shorter than the phrase can sit in that run only
+            // through its zero padding, and each such length appears once after `dedup`, so the
+            // scan passes at most 15 of them before it finds a long enough target or leaves.
+            let run_start = heads.partition_point(|needle| needle.head < phrase);
+            let is_prefix = heads[run_start..]
+                .iter()
+                .take_while(|needle| needle.head & mask == phrase)
+                .any(|needle| usize::from(needle.len) >= phrase_len);
+            if is_prefix {
+                *slot = Verdict::Undecided;
             }
         }
         verdicts
@@ -1472,5 +1568,85 @@ pub(crate) fn symbol_early_exit_compare(
     }) {
         ControlFlow::Break(ordering) => ordering,
         ControlFlow::Continue(()) => bound_position.cmp(&bound.len()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super::*;
+    use crate::codecs::symbol::symbol_table_capacity;
+
+    /// A `U8` table holding `phrases` (each `1..=16` bytes), padded like a trained one.
+    fn table_of(phrases: &[Vec<u8>]) -> SymbolTable {
+        let capacity = symbol_table_capacity(SymbolWidth::U8, phrases.len());
+        let mut lens_pad = vec![0u8; capacity];
+        let mut table16 = vec![[0u8; 16]; capacity];
+        for (index, phrase) in phrases.iter().enumerate() {
+            lens_pad[index] = narrow(phrase.len());
+            table16[index][..phrase.len()].copy_from_slice(phrase);
+        }
+        let len_max = phrases.iter().map(Vec::len).max().unwrap_or(0);
+        SymbolTable::new(
+            SymbolWidth::U8,
+            lens_pad,
+            table16,
+            narrow(phrases.len()),
+            narrow(len_max),
+        )
+    }
+
+    /// Bytes from a three-letter alphabet that includes `0`, so zero padding and real zero
+    /// bytes collide often.
+    fn bytes(len: Range<usize>) -> impl Strategy<Value = Vec<u8>> {
+        prop::collection::vec(prop::sample::select(vec![0u8, b'a', b'b']), len)
+    }
+
+    /// The verdict a builder must give a phrase, from slice operations.
+    fn reference(matches: bool, decided: bool) -> Verdict {
+        match (matches, decided) {
+            (false, _) => Verdict::Reject,
+            (true, true) => Verdict::Accept,
+            (true, false) => Verdict::Undecided,
+        }
+    }
+
+    proptest! {
+        /// The masked `u128` compares in the `eq`, prefix, suffix, and `IN` builders give the
+        /// same verdict per phrase as comparing slices.
+        #[test]
+        fn verdict_builders_match_slice_compares(
+            phrases in prop::collection::vec(bytes(1..17), 1..40),
+            target in bytes(0..20),
+            in_targets in prop::collection::vec(bytes(0..20), 0..12),
+        ) {
+            let table = table_of(&phrases);
+            let in_refs: Vec<&[u8]> = in_targets.iter().map(Vec::as_slice).collect();
+            let (mut buffer, mut heads) = (Vec::new(), Vec::new());
+            for (index, phrase) in phrases.iter().map(Vec::as_slice).enumerate() {
+                let eq = reference(target.starts_with(phrase), phrase.len() == target.len());
+                prop_assert_eq!(table.build_eq_verdicts(&target, &mut buffer)[index], eq);
+                let common = phrase.len().min(target.len());
+                let prefix = reference(
+                    phrase[..common] == target[..common],
+                    phrase.len() >= target.len(),
+                );
+                prop_assert_eq!(table.build_prefix_verdicts(&target, &mut buffer)[index], prefix);
+                let suffix = reference(
+                    phrase[phrase.len() - common..] == target[target.len() - common..],
+                    phrase.len() >= target.len(),
+                );
+                prop_assert_eq!(table.build_suffix_verdicts(&target, &mut buffer)[index], suffix);
+                let in_list = reference(
+                    in_refs.iter().any(|in_target| in_target.starts_with(phrase)),
+                    false,
+                );
+                prop_assert_eq!(
+                    table.build_in_verdicts(&in_refs, &mut buffer, &mut heads)[index],
+                    in_list
+                );
+            }
+        }
     }
 }

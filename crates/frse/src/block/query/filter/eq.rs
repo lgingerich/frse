@@ -15,8 +15,8 @@ use crate::block::{
 use crate::codecs::mini_block::MiniBlockIds;
 use crate::codecs::radix::PackedAlphabet;
 use crate::codecs::symbol::{
-    SymbolStream, TokenVerdicts, VERDICT_SCRATCH, Verdict, scan_symbol_verdicts,
-    symbol_early_exit_eq,
+    NEEDLE_HEAD_SCRATCH, SymbolStream, TokenVerdicts, VERDICT_SCRATCH, Verdict,
+    scan_symbol_verdicts, symbol_early_exit_eq,
 };
 use crate::config::DECODE_BUFFER_PADDING;
 use crate::errors::RowError;
@@ -502,7 +502,9 @@ impl FrseBlock {
         let len_range = needle_set.len_bounds.len_range();
         let lookup = &needle_set.lookup;
         with_scratch(&VERDICT_SCRATCH, |verdict_buffer| {
-            let verdicts = symbol_table.build_in_verdicts(needle_set.needles, verdict_buffer);
+            let verdicts = with_scratch(&NEEDLE_HEAD_SCRATCH, |heads| {
+                symbol_table.build_in_verdicts(needle_set.needles, verdict_buffer, heads)
+            });
             let current_row_len = Cell::new(0usize);
             scan_symbol_verdicts(
                 stream,
