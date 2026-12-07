@@ -1558,15 +1558,23 @@ and deferred (P10.07).
     `codecs/symbol/index.rs:74, 168-170`.
   - Left deferred: all of this is encode-time. The official bench's `enc` column moves ±1.5% from
     run to run, so savings this small are not measurable with it.
-- [ ] **P10.08** (Finding) Radix filters still build the packed needle in a per-call `Vec`:
+- [x] **P10.08** (Finding) Radix filters still build the packed needle in a per-call `Vec`:
   `block/query/filter/eq.rs:269, 287` (`packed_buffer`), `:634` (`packed`), and
   `block/query/filter/prefix_suffix.rs:275, 650` (`packed_prefix`). Each is one small allocation
   per call, bounded by the needle length. Use a stack array or `BOUND_SCRATCH`-style slot, and
   bench it.
-- [ ] **P10.09** (Finding) `filter_in` above `LINEAR_IN_NEEDLES_MAX` (8) hashes every candidate
+  (70e65ce) The five packed paths pack into the thread-local `PACKED_NEEDLE_SCRATCH` (a stack
+  array would need a fallback for long needles) and are `#[inline(never)]`, since inlining the
+  thread-local access cost `filter_eq`'s `PrefixDictionary` loop 4-7%. `apis --block-kb 4`:
+  6_UuidsHashes `filter_eq` +10%, `filter_starts_with` +7.7%; flat at 1 MiB.
+- [x] **P10.09** (Finding) `filter_in` above `LINEAR_IN_NEEDLES_MAX` (8) hashes every candidate
   row with SipHash. A sorted binary-search lookup measured +12% to +78% at 16 needles on five of
   eight regimes (-6% to -14% on UnsortedUrls and UuidsHashes) but -24% to -37% at 200 on five of eight regimes. Consider a mid-size tier (binary
   search or a higher linear cutoff) up to a measured crossover.
+  (bcfca28) `SORTED_IN_NEEDLES_MAX` = 64: lists of 9-64 needles binary-search a stack array of
+  `(length, last 8 bytes)` keys; 8 or fewer stay linear, more than 64 keep the `HashSet`.
+  `filter_in` at 1 MiB: +13% to +128% at 16 needles, +8% to +117% at 32, -2% to +99% at 64;
+  4 KiB: +16% to +88% at 16. Tested by a tier proptest and a 2-200 needle integration test.
 - [x] **P10.10** (Finding) The official bench does not cover the scalar row APIs (`row_eq`,
   `compare_rows`, `hash_row`, `contains`, `eq`, `lt`), `filter_between`, `filter_in`,
   `filter_ends_with`, `filter_contains_ignore_ascii_case`, `hash_all`, `might_contain_prefix`, or
@@ -1588,15 +1596,35 @@ and deferred (P10.07).
   needles drops 4.6 -> 2.3 (SortedUrls), 7.0 -> 2.7 (NaturalText), and 6.9 -> 2.3
   (Utf8Multibyte) GB/s, and 200 needles run 0.74-40.5 GB/s. The `frse-arrow` part is split out
   as P10.11.
-- [ ] **P10.11** (Finding, from P10.10) No bench covers `frse-arrow`. The `frse` bench target
+- [x] **P10.11** (Finding, from P10.10) No bench covers `frse-arrow`. The `frse` bench target
   cannot call it without adding `frse-arrow` as a dev-dependency of `frse`, and `frse-arrow` has
   no bench target. Either one needs sign-off (a new dependency edge or a new bench target).
-- [ ] **P10.12** (Finding, from P10.10) Per-call setup dominates small blocks. With
+  (f46e7f7) New bench target, no new dependency: `cargo bench -p frse-arrow --bench arrow
+  [-- --block-kb N]` (`crates/frse-arrow/benches/arrow.rs`, reusing `corpus.rs`) times
+  `encode_arrow`, `decode_all`, and every `FrseBlockArrowExt` decode on the 8 regimes. First
+  numbers (1 MiB): `decode_all` 8.2-18.7, `to_string_array` 5.8-10.2 GB/s, except
+  7_Utf8Multibyte at 1.46 against 12.3 for `to_binary_array` (UTF-8 validation of multibyte
+  rows); at 4 KiB `encode_arrow` runs 0.005-0.12 GB/s (per-block training).
+- [x] **P10.12** (Finding, from P10.10) Per-call setup dominates small blocks. With
   `apis --block-kb 4`, `filter_eq` on 5_NaturalText falls from 183 GB/s (1 MiB blocks) to 6.3
   (about 0.65 µs per call), `filter_ends_with` on 8_HeteroMix from 65 to 3.7, and `filter_in`
   at 200 needles to 0.02-0.9 GB/s (the per-call needle `HashSet` that P10.02 kept was measured
   at 1 MiB only). Profile which setup costs (Symbol verdict tables, the needle set, P10.08's
   packed needles) matter at page sizes such as 4-64 KiB before changing any of them.
+  (ed2dfb7) Profiled at 4 KiB: Symbol-block filters spent nearly all their time building the
+  first-token verdict tables (one memcmp per symbol, and symbols x needles for `IN`). The
+  eq/prefix/suffix builders now compare phrases as masked big-endian `u128`s, and
+  `build_in_verdicts` binary-searches sorted needle heads. `apis --block-kb 4`: `filter_eq`
+  +42% to +133% and `filter_starts_with` +20% to +136% on JsonLogs, NaturalText,
+  Utf8Multibyte, and HeteroMix; `filter_in` +25% to +950% there; 1 MiB HeteroMix +19% to +207%.
+  The same masking in the `lt`/`le`/`gt`/`ge` builders was dropped: HeteroMix `filter_between`
+  +29%, but NaturalText -11% to -15% at 4 KiB. The decoded-path `filter_in` cost left is P10.13.
+- [ ] **P10.13** (Finding, from P10.12) On decoded blocks (Urls, Uuids), `filter_in` at 200
+  needles spends most of each 4 KiB call (about 10 µs) building the needle `HashSet`, once per
+  block. Fixing it needs a public API change: a prepared `IN` set (or prepared predicate) built
+  once per query and passed to every block's filter, which would also carry the sorted tier and
+  the Symbol needle heads. Recommended if small-page `IN` lists matter; measure with
+  `apis --block-kb 4`.
 
 ## Phase 11: Buffer bleeds and the padding contract
 
@@ -1762,18 +1790,14 @@ codebase can't regress.
 
 ### What remains
 
-Open items after Phase 14 and the cleanup commits (P2.09's last rows, P4.07, P4.11, P5.07, and
-P10.10 are done). None of them breaks the enabled lints.
+Open items after Phase 14 and the cleanup commits (P2.09's last rows, P4.07, P4.11, P5.07,
+and P10.08-P10.12 are done). None of them breaks the enabled lints.
 
 - **P4.08** Find why `7_Utf8Multibyte` `starts_with` is layout-sensitive; then take the counter.
 - **P5.06** Prefix the remaining generic `offsets` names when touching those functions.
 - **P10.07** Encode-time allocation that could use scratch (deferred, optional).
-- **P10.08** Per-call packed-needle `Vec`s in the radix filters (measure with
-  `apis --block-kb 4`).
-- **P10.09** A mid-size `filter_in` tier between the linear scan and SipHash (the `apis`
-  `filter_in` table measures 4-200 needles).
-- **P10.11** Bench coverage for `frse-arrow` (needs a dev-dependency or a new bench target).
-- **P10.12** Per-call setup costs that dominate small blocks (`apis --block-kb 4`).
+- **P10.13** A prepared `IN` set / predicate so `filter_in` stops rebuilding its needle set on
+  every block (public API change; needs sign-off).
 - **Not yet audited:** integration tests (NA.01), benches (NA.02, where the cast `#[expect]`s
   above live), fuzz targets (NA.03), and `frse-arrow` tests (NA.04). Clippy now checks the first
   two and the last for the enabled lints (`fuzz/` is its own workspace and only gets
