@@ -29,23 +29,27 @@ const _: () = assert!(PREFIX_SCRATCH_CAPACITY > 2 * DECODE_BUFFER_PADDING as usi
 
 /// Reusable L1-resident 4x8 KB suffix scratch buffer for 2-pass `PrefixFrame + Symbol` decoding.
 pub(crate) struct PrefixDecodeScratch {
-    buffers: [[u8; PREFIX_SCRATCH_CAPACITY]; 4],
+    buffers: Box<[[u8; PREFIX_SCRATCH_CAPACITY]; 4]>,
 }
 
 /// Lazy allocation slot holding a [`PrefixDecodeScratch`] workspace.
-pub(crate) type PrefixDecodeScratchSlot = Option<Box<PrefixDecodeScratch>>;
+pub(crate) type PrefixDecodeScratchSlot = Option<PrefixDecodeScratch>;
 
 impl PrefixDecodeScratch {
+    /// Allocate the zeroed 32 KiB workspace directly on the heap, never as a stack temporary.
     pub(crate) fn new() -> Self {
         Self {
-            buffers: [[0u8; PREFIX_SCRATCH_CAPACITY]; 4],
+            buffers: vec![[0u8; PREFIX_SCRATCH_CAPACITY]; 4]
+                .into_boxed_slice()
+                .try_into()
+                .expect("a 4-element Vec converts to a 4-element boxed array"),
         }
     }
 }
 
 thread_local! {
     /// Lazily allocated, releasable per-thread L1-resident 4x8 KB suffix scratch buffer.
-    static PREFIX_SYM_SCRATCH: RefCell<Option<Box<PrefixDecodeScratch>>> =
+    static PREFIX_SYM_SCRATCH: RefCell<Option<PrefixDecodeScratch>> =
         const { RefCell::new(None) };
 }
 
@@ -65,7 +69,7 @@ fn with_prefix_decode_scratch(
     func: impl FnOnce(&mut [[u8; PREFIX_SCRATCH_CAPACITY]; 4]),
 ) {
     if let Some(slot) = explicit {
-        let scratch = slot.get_or_insert_with(|| Box::new(PrefixDecodeScratch::new()));
+        let scratch = slot.get_or_insert_with(PrefixDecodeScratch::new);
         func(&mut scratch.buffers);
         return;
     }
@@ -73,7 +77,7 @@ fn with_prefix_decode_scratch(
         let mut guard = cell.try_borrow_mut().expect(
             "no decode path re-enters the thread-local prefix scratch while it is borrowed",
         );
-        let scratch = guard.get_or_insert_with(|| Box::new(PrefixDecodeScratch::new()));
+        let scratch = guard.get_or_insert_with(PrefixDecodeScratch::new);
         func(&mut scratch.buffers);
     });
 }

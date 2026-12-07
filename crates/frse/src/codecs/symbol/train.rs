@@ -213,10 +213,11 @@ impl SymbolTrainScratch {
             self.u8_slices.len(),
             "the U8 stage stores one usage count per phrase"
         );
-        build_final_table_slice(
+        build_final_table(
             &self.u8_bytes,
             &self.u8_slices,
             &self.u8_usage,
+            (0..self.u8_slices.len()).collect(),
             SymbolWidth::U8,
             None,
         )
@@ -433,7 +434,7 @@ impl SymbolTable {
                     &symbol_scratch.table_bytes,
                     &symbol_scratch.symbol_slices,
                     &symbol_scratch.usage,
-                    &active_wide_symbols,
+                    active_wide_symbols,
                     SymbolWidth::U12,
                     missing_singles,
                 )
@@ -1568,29 +1569,13 @@ fn stash_and_evaluate_u8_candidate(
     )
 }
 
-fn build_final_table_slice(
-    table_bytes: &[u8],
-    symbol_slices: &[PhraseSpan],
-    usage: &[u64],
-    width: SymbolWidth,
-    universal_present: Option<[u64; 4]>,
-) -> (Arc<SymbolTable>, SymbolEncoder) {
-    let all_indices: Vec<usize> = (0..symbol_slices.len()).collect();
-    build_final_table(
-        table_bytes,
-        symbol_slices,
-        usage,
-        &all_indices,
-        width,
-        universal_present,
-    )
-}
-
+/// Build the final table from the selected phrase indices in `ordered`, which this reorders by
+/// usage into symbol IDs.
 fn build_final_table(
     table_bytes: &[u8],
     symbol_slices: &[PhraseSpan],
     usage: &[u64],
-    selected: &[usize],
+    mut ordered: Vec<usize>,
     width: SymbolWidth,
     universal_present: Option<[u64; 4]>,
 ) -> (Arc<SymbolTable>, SymbolEncoder) {
@@ -1600,12 +1585,11 @@ fn build_final_table(
         "usage holds one count per phrase, so ordering by it ranks the right phrases"
     );
     assert!(
-        selected.len() <= symbol_slices.len(),
+        ordered.len() <= symbol_slices.len(),
         "the selection is a subset of the phrases"
     );
     // Assign the lowest symbol IDs to the most frequent symbols so hot phrases pack tightly
     // into the first cache lines of `table16` / `lens_pad` (deterministic tie-break by index).
-    let mut ordered = selected.to_vec();
     ordered.sort_unstable_by_key(|&index| (Reverse(usage[index]), index));
 
     let mut missing_bytes = Vec::new();
@@ -1617,19 +1601,8 @@ fn build_final_table(
         }
         // Evict lowest-usage multi-byte phrases if needed to fit all 256 single bytes in 4096.
         if ordered.len() + missing_bytes.len() > SYMBOLS_MAX {
-            let mut to_drop = ordered.len() + missing_bytes.len() - SYMBOLS_MAX;
-            let mut position = ordered.len();
-            while to_drop > 0 && position > 0 {
-                position -= 1;
-                if symbol_slices[ordered[position]].len() > 1 {
-                    ordered.remove(position);
-                    to_drop -= 1;
-                }
-            }
-            assert_eq!(
-                to_drop, 0,
-                "single bytes number at most 256, so enough multi-byte phrases exist to evict"
-            );
+            let drop_count = ordered.len() + missing_bytes.len() - SYMBOLS_MAX;
+            evict_last_multi_byte_phrases(&mut ordered, symbol_slices, drop_count);
         }
     }
 
@@ -1663,4 +1636,52 @@ fn build_final_table(
     symbol_table.assert_wire_rules();
     let encoder = SymbolEncoder::from_symbol_table(Arc::clone(&symbol_table));
     (symbol_table, encoder)
+}
+
+/// Drop the last `drop_count` multi-byte phrases of `ordered` (the lowest-usage ones, as it is
+/// sorted by descending usage), keeping every single-byte phrase and the order of the rest.
+fn evict_last_multi_byte_phrases(
+    ordered: &mut Vec<usize>,
+    symbol_slices: &[PhraseSpan],
+    drop_count: usize,
+) {
+    let mut to_drop = drop_count;
+    let mut cutoff = ordered.len();
+    while to_drop > 0 && cutoff > 0 {
+        cutoff -= 1;
+        if symbol_slices[ordered[cutoff]].len() > 1 {
+            to_drop -= 1;
+        }
+    }
+    assert_eq!(
+        to_drop, 0,
+        "single bytes number at most 256, so enough multi-byte phrases exist to evict"
+    );
+    // Every multi-byte phrase at or after `cutoff` is one of the `drop_count` evicted.
+    let mut position = 0usize;
+    ordered.retain(|&phrase_index| {
+        let keep = position < cutoff || symbol_slices[phrase_index].len() <= 1;
+        position += 1;
+        keep
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn eviction_drops_the_last_multi_byte_phrases_and_keeps_order() {
+        // Phrase lengths by index: 0..=3 are multi-byte, 4 and 5 single bytes.
+        let symbol_slices: Vec<PhraseSpan> = [2, 3, 2, 4, 1, 1]
+            .iter()
+            .map(|&len| PhraseSpan::new(0, len))
+            .collect();
+        // Descending usage order with single bytes interleaved among the tail phrases.
+        let mut ordered = vec![1, 4, 0, 2, 5, 3];
+        evict_last_multi_byte_phrases(&mut ordered, &symbol_slices, 2);
+        assert_eq!(ordered, vec![1, 4, 0, 5]);
+        evict_last_multi_byte_phrases(&mut ordered, &symbol_slices, 0);
+        assert_eq!(ordered, vec![1, 4, 0, 5]);
+    }
 }

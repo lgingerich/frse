@@ -10,7 +10,7 @@ use super::{
     u12_byte_offset,
 };
 use crate::errors::CodecError;
-use crate::util::bytes::siphash24_128;
+use crate::util::bytes::SipHasher24;
 use crate::util::wire::{CountingSink, WireReader, WireSink};
 use crate::util::{narrow, u64_to_usize};
 
@@ -107,15 +107,9 @@ impl SymbolTable {
     /// Deterministic 128-bit SipHash-2-4 fingerprint over the canonical wire representation.
     #[must_use]
     pub(crate) fn fingerprint(&self) -> u128 {
-        let wire_len = self.wire_len();
-        let mut buffer = Vec::with_capacity(wire_len);
-        self.write_wire(&mut buffer);
-        assert_eq!(
-            buffer.len(),
-            wire_len,
-            "wire_len counts exactly what write_wire writes"
-        );
-        siphash24_128(&buffer)
+        let mut hasher = SipHasher24::with_frse_keys();
+        self.write_wire(&mut hasher);
+        hasher.finish()
     }
 
     /// Assert the rules [`Self::read_wire`] enforces, so no writer emits a table its reader
