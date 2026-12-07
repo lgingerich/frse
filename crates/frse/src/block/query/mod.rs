@@ -39,6 +39,11 @@ impl FrseBlock {
         mut visit: impl FnMut(usize, &[u8]),
     ) {
         let row_count = self.row_count as usize;
+        assert_eq!(
+            row_out_offsets.len(),
+            row_count + 1,
+            "row_out_offsets holds the base plus one end per row"
+        );
         let mut decoded_buffer = Vec::new();
         let mut batch_offsets = Vec::new();
         let mut batch_start = 0usize;
@@ -63,6 +68,11 @@ impl FrseBlock {
             .expect(
                 "batch_start < batch_end <= row_count, so decode_range cannot reject the range",
             );
+            assert_eq!(
+                batch_offsets.len(),
+                batch_end - batch_start + 1,
+                "decode_range writes the base plus one end per decoded row"
+            );
             for local_row in 0..(batch_end - batch_start) {
                 let row_start = batch_offsets[local_row] as usize;
                 let row_end = batch_offsets[local_row + 1] as usize;
@@ -86,11 +96,20 @@ impl FrseBlock {
         if row_len <= STACK_ROW_LEN_MAX {
             let mut stack_buffer = [0u8; STACK_ROW_CAPACITY];
             let decoded_len = self.decode_valid_row_into_slice(row_id, &mut stack_buffer);
+            assert_eq!(
+                decoded_len, row_len,
+                "a row decodes to exactly its recorded byte length"
+            );
             callback(&stack_buffer[..decoded_len])
         } else {
             // Cannot overflow: `row_len` is a `u32` difference (`config.rs` const assert).
             let mut heap_buffer = Vec::with_capacity(row_len + DECODE_BUFFER_PADDING as usize);
             self.decode_valid_row(row_id, &mut heap_buffer);
+            assert_eq!(
+                heap_buffer.len(),
+                row_len,
+                "a row decodes to exactly its recorded byte length"
+            );
             callback(&heap_buffer)
         }
     }

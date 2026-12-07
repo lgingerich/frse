@@ -186,6 +186,10 @@ fn filter_contains_direct(
     output_bitmap: &mut [u64],
 ) {
     let needle_len = needle.len();
+    assert!(
+        needle_len > 0,
+        "filter_contains answers an empty needle before dispatch"
+    );
     match residuals {
         ResidualData::Empty => {}
         ResidualData::Raw { offsets, payload } => {
@@ -417,6 +421,10 @@ fn filter_contains_prefix_anchor_ends(
     nfa: Option<&NfaFilter>,
 ) -> (Vec<u32>, Vec<usize>, Vec<usize>) {
     let needle_len = needle.len();
+    assert!(
+        needle_len > 0,
+        "filter_contains answers an empty needle before scanning anchors"
+    );
     // Mirrors `build_nfa_filter`: the NFA tracks at most the needle's last 16 bytes, and a
     // shorter needle is used whole.
     let tail_pattern = &needle[needle_len.saturating_sub(16)..];

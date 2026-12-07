@@ -28,6 +28,10 @@ fn decode_whole_dictionary_range(
 ) {
     let WholeDictionaryRows { anchors, ids, .. } = rows;
     let row_count = rows.row_count as usize;
+    assert!(
+        range.end <= row_count,
+        "decode_range rejects ranges past row_count before decoding"
+    );
     let range_row_count = range.len();
     row_offsets.clear();
     row_offsets.reserve(range_row_count + 1);
@@ -88,6 +92,11 @@ fn decode_whole_dictionary_range(
         "pass 2 writes exactly the bytes pass 1 counted from the same mini-block ids"
     );
     row_offsets.push(write_offset);
+    assert_eq!(
+        row_offsets.len(),
+        range_row_count + 1,
+        "one 0-based offset per range row plus the end"
+    );
     out.truncate(write_offset as usize);
 }
 
@@ -190,6 +199,10 @@ fn decode_framed_range_bytes(
     if total == 0 {
         return;
     }
+    assert!(
+        out.len() >= total + DECODE_BUFFER_PADDING as usize,
+        "decode_range sizes out to the range total plus padding for SIMD tail stores"
+    );
 
     // Fast contiguous range paths for Direct+Raw and Direct+Symbol.
     if prefix.is_none() {
@@ -244,6 +257,15 @@ fn decode_framed_indices_bytes(
     out_offsets: &[u32],
     out: &mut [u8],
 ) {
+    assert_eq!(
+        out_offsets.len(),
+        indices.len() + 1,
+        "decode_indices writes one output offset per index plus the end"
+    );
+    assert!(
+        out.len() >= out_offsets[indices.len()] as usize + DECODE_BUFFER_PADDING as usize,
+        "decode_indices sizes out to the selection total plus padding for SIMD tail stores"
+    );
     dispatch!(Level::new(), simd => {
         dispatch_residual_decoder!(
             simd,
@@ -312,6 +334,10 @@ impl FrseBlock {
                 residuals,
             } => {
                 let base = row_out_offsets[range.start];
+                assert!(
+                    base <= row_out_offsets[range.end],
+                    "row_out_offsets ascend: encode and parse build them as prefix sums"
+                );
                 let total = (row_out_offsets[range.end] - base) as usize;
                 row_offsets.clear();
                 row_offsets.reserve(range.len() + 1);

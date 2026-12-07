@@ -178,6 +178,16 @@ fn sort_whole_dictionary_anchors(dedup: &mut WholeDictionaryDedup) {
     for row_anchor_id in &mut dedup.ids {
         *row_anchor_id = remap[*row_anchor_id as usize];
     }
+    assert_eq!(
+        sorted_data.len(),
+        dedup.anchor_data.len(),
+        "sorting permutes the anchors without adding or dropping bytes"
+    );
+    assert_eq!(
+        sorted_offsets.len(),
+        distinct + 1,
+        "sorting keeps one offset per anchor plus the end"
+    );
     dedup.anchor_data = sorted_data;
     dedup.anchor_offsets = sorted_offsets;
 }
@@ -281,6 +291,18 @@ impl FrseBlock {
         } = dedup;
 
         let distinct = anchor_offsets.len() - 1;
+        assert_eq!(
+            ids.len(),
+            row_count,
+            "every row, NULL or not, gets one anchor id"
+        );
+        assert!(
+            distinct <= row_count,
+            "each row adds at most one distinct anchor"
+        );
+        if row_count > 0 {
+            assert!(distinct >= 1, "every row maps to an anchor, so one exists");
+        }
         let Some(mini_ids) = MiniBlockIds::encode(&ids, distinct) else {
             return Err(rows);
         };
@@ -343,6 +365,10 @@ impl FrseBlock {
             prefix_lens,
             total_residual_bytes,
         } = encode_stride8_prefix_anchors(&rows);
+        assert!(
+            total_residual_bytes <= total_raw_bytes as u64,
+            "a residual is a suffix of its row, so residuals never outgrow the rows"
+        );
 
         let residual_view = Stride8Residuals {
             rows: &rows,
@@ -402,6 +428,15 @@ impl FrseBlock {
         }
         let (row_anchors, total_residual_bytes) =
             encode_prefix_dictionary_row_anchors(&rows, sorted_prefixes);
+        assert!(
+            total_residual_bytes <= total_raw_bytes,
+            "a residual is a suffix of its row, so residuals never outgrow the rows"
+        );
+        assert_eq!(
+            anchor_offsets.len(),
+            sorted_prefixes.len() + 2,
+            "anchor 0 is the empty prefix, followed by one anchor per mined prefix"
+        );
 
         let residual_view = PrefixDictionaryResiduals {
             rows: &rows,
@@ -456,6 +491,11 @@ fn encode_whole_dictionary_group_offsets(
 ) -> Vec<u32> {
     let anchor_len = |anchor_id: usize| anchor_offsets[anchor_id + 1] - anchor_offsets[anchor_id];
     let group_count = mini_ids.group_count();
+    assert_eq!(
+        group_count,
+        row_count.div_ceil(MINI_BLOCK_ROWS),
+        "mini-block ids hold one group per 64 rows"
+    );
     let mut group_out_offsets = Vec::with_capacity(group_count + 1);
     group_out_offsets.push(0u32);
     let mut running_bytes = 0u32;
@@ -472,6 +512,10 @@ fn encode_whole_dictionary_group_offsets(
                 exception_mask,
             } => {
                 let exception_count = exception_mask.count_ones() as usize;
+                assert!(
+                    exception_count < group_row_count,
+                    "a sparse group's exceptions are a strict subset of its rows"
+                );
                 running_bytes += anchor_len(base_id as usize)
                     * narrow::<u32, _>(group_row_count - exception_count);
                 let mut mask = exception_mask;
@@ -489,6 +533,11 @@ fn encode_whole_dictionary_group_offsets(
         }
         group_out_offsets.push(running_bytes);
     }
+    assert_eq!(
+        group_out_offsets.len(),
+        group_count + 1,
+        "one output offset per group plus the end"
+    );
     group_out_offsets
 }
 
@@ -511,6 +560,15 @@ fn padded_anchor_table(
         mut offsets,
         len_max,
     } = anchors;
+    assert_eq!(
+        offsets.last().map(|&end| end as usize),
+        Some(data.len()),
+        "anchor offsets end at the anchor byte total"
+    );
+    assert!(
+        len_max as usize <= data.len(),
+        "the longest anchor is part of the anchor bytes"
+    );
     data.resize(data.len() + DECODE_BUFFER_PADDING as usize, 0);
     shrink_if_oversized(&mut data);
     shrink_if_oversized(&mut offsets);
@@ -572,6 +630,11 @@ fn encode_stride8_prefix_anchors<'a, R: RowSource<'a>>(rows: &R) -> Stride8Ancho
         }
     }
     assert_eq!(prefix_lens.len(), row_count, "one prefix length per row");
+    assert_eq!(
+        anchor_offsets.len(),
+        anchor_count + 1,
+        "one anchor per 8-row group plus the end offset"
+    );
     Stride8Anchors {
         anchors: AnchorBytesOwned {
             data: anchor_data,
@@ -610,6 +673,7 @@ fn encode_prefix_dictionary_row_anchors<'a, R: RowSource<'a>>(
             }
         }
     }
+    assert_eq!(row_anchors.len(), row_count, "one anchor id per row");
     (row_anchors, total_residual_bytes)
 }
 
@@ -686,6 +750,11 @@ fn encode_prefix_frame_payload<'a, R: RowSource<'a>>(
         offsets: anchor_offsets,
     } = anchors;
     let anchor_count = anchor_offsets.len() - 1;
+    assert_eq!(
+        anchor_offsets[anchor_count] as usize,
+        anchor_data.len(),
+        "anchor offsets end at the anchor byte total"
+    );
     let anchor_slices: Vec<&[u8]> = (0..anchor_count)
         .map(|anchor_id| {
             &anchor_data[anchor_offsets[anchor_id] as usize..anchor_offsets[anchor_id + 1] as usize]
@@ -767,6 +836,12 @@ fn encode_prefix_frame_payload_anchors(
     choice: &SymbolChoice<'_>,
     residuals_use_symbol: bool,
 ) -> AnchorCompression {
+    if residuals_use_symbol {
+        assert!(
+            choice.symbol_table().symbol_count() > 0,
+            "the MDL selector codes Symbol residuals only with a non-empty table"
+        );
+    }
     let anchor_symbol_table_cost = if residuals_use_symbol {
         0
     } else {

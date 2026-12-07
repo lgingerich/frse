@@ -167,6 +167,24 @@ impl FrseBlock {
         external_seed_fingerprint: Option<u128>,
     ) -> Self {
         assert_framed_totals(&row_out_offsets, rows.len(), total_raw_bytes);
+        if total_raw_bytes == 0 {
+            assert!(
+                matches!(residuals, ResidualData::Empty),
+                "a block with no bytes has no residual stream to code"
+            );
+        }
+        if matches!(residuals, ResidualData::Empty) {
+            assert_eq!(
+                total_raw_bytes, 0,
+                "Empty residuals decode to no bytes, so the block must hold none"
+            );
+        }
+        if external_seed_fingerprint.is_some() {
+            assert!(
+                matches!(residuals, ResidualData::Symbol { .. }),
+                "a Direct block references the seed only when its Symbol residuals use it"
+            );
+        }
         let symbol_table = match &residuals {
             ResidualData::Symbol { symbol_table, .. } => Some(Arc::clone(symbol_table)),
             _ => None,
@@ -345,6 +363,14 @@ pub(super) fn try_encode_radix64<'a, R: RowSource<'a>>(
             payload_estimate += ((row_len as u64) * 6).div_ceil(8);
         }
     }
+    assert!(
+        payload_estimate <= total_raw_bytes as u64,
+        "6-bit packing never takes more than one byte per raw byte"
+    );
+    assert!(
+        total_raw_bytes <= ceiling_bytes,
+        "callers pass the Raw size, which counts every residual byte, as the ceiling"
+    );
     // Cannot overflow: `payload_estimate` is at most 6/8 of the `u32`-bounded block bytes.
     if payload_estimate + 64 >= ceiling_bytes as u64 {
         return None;
@@ -404,6 +430,7 @@ pub(super) fn encode_symbol_or_radix64_or_raw<'a, R: RowSource<'a>>(
     let ceiling = best_symbol
         .as_ref()
         .map_or(total_residual_bytes, |(symbol_wire, _)| *symbol_wire);
+    assert!(ceiling <= total_residual_bytes, "a kept Symbol beats Raw");
     if let Some(candidate) = radix64_candidate {
         // Check exact Radix64 wire cost with zero allocations so we can drop `best_symbol` BEFORE
         // allocating the winning Radix64 buffers (avoiding holding both payloads simultaneously).
@@ -448,6 +475,7 @@ pub(super) fn encode_symbol_or_radix64_or_raw<'a, R: RowSource<'a>>(
             Some(row_offsets)
         }
     };
+    assert_eq!(payload.len(), total_residual_bytes, "Raw keeps every byte");
     payload.resize(payload.len() + RESIDUAL_PADDING_BYTES, 0);
     ResidualData::Raw { offsets, payload }
 }

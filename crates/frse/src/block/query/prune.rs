@@ -92,7 +92,7 @@ impl FrseBlock {
             return None;
         }
         let validity = self.validity.as_deref();
-        match &self.data {
+        let zone_map = match &self.data {
             BlockData::WholeDictionary { ids, .. } => {
                 compute_zone_map_whole_dictionary(ids, self.row_count as usize, validity)
             }
@@ -118,7 +118,12 @@ impl FrseBlock {
             BlockData::Framed {
                 row_out_offsets, ..
             } => self.compute_zone_map_framed(row_out_offsets, validity),
-        }
+        };
+        assert!(
+            zone_map.is_some(),
+            "a block with a valid row has bounds: its validity bitmap marks valid_count rows"
+        );
+        zone_map
     }
 
     fn compute_zone_map_framed(
@@ -151,6 +156,10 @@ impl FrseBlock {
         if !has_bounds {
             return None;
         }
+        assert!(
+            value_min_buffer <= value_max_buffer,
+            "min and max are the least and greatest of the same rows"
+        );
         value_min_buffer.shrink_to_fit();
         value_max_buffer.shrink_to_fit();
         Some(ZoneMapCache::Owned {
@@ -325,6 +334,10 @@ pub(super) fn anchor_id_range(
         Bound::Excluded(bound) => anchors.partition_point(|anchor| anchor < bound),
         Bound::Unbounded => anchors.count(),
     };
+    assert!(
+        end <= anchors.count(),
+        "a partition point never passes the anchor count, so ids up to end exist"
+    );
     start..end
 }
 
@@ -387,6 +400,12 @@ fn compute_zone_map_whole_dictionary(
             }
         }
     }
+    if let Some((id_min, id_max)) = id_bounds {
+        assert!(
+            id_min <= id_max,
+            "both bounds fold the same ids with min and max"
+        );
+    }
     id_bounds.map(|(id_min, id_max)| ZoneMapCache::WholeDictionaryAnchors { id_min, id_max })
 }
 
@@ -413,8 +432,12 @@ fn compute_zone_map_direct_raw(
             entry_max = Some((span, row_slice));
         }
     }
-    let min = entry_min?.0;
-    let max = entry_max?.0;
+    let (min, min_slice) = entry_min?;
+    let (max, max_slice) = entry_max?;
+    assert!(
+        min_slice <= max_slice,
+        "min and max are the least and greatest of the same rows"
+    );
     Some(ZoneMapCache::RawSpans {
         min: narrow(min.0)..narrow(min.1),
         max: narrow(max.0)..narrow(max.1),

@@ -145,6 +145,36 @@ pub(super) struct HeaderFlags {
 impl HeaderFlags {
     #[inline]
     pub(super) fn encode(self) -> u8 {
+        // Writer-side pairs of the rejects in `decode`: a block never emits flags its reader
+        // refuses.
+        if self.has_exceptions {
+            assert!(
+                matches!(
+                    self.residual_mode,
+                    ResidualMode::SkeletonNibble16 | ResidualMode::Nibble16 | ResidualMode::Radix64
+                ),
+                "only radix residuals carry a PFOR exception table"
+            );
+        }
+        if self.anchor_mode == AnchorMode::Direct {
+            assert!(
+                !self.anchor_wire_compressed,
+                "a Direct block has no anchor table to compress"
+            );
+        }
+        if self.anchor_mode == AnchorMode::WholeDictionary {
+            assert_eq!(
+                self.residual_mode,
+                ResidualMode::Empty,
+                "a WholeDictionary row is its anchor, so it has no residual"
+            );
+        }
+        if self.uses_external_seed {
+            assert!(
+                self.needs_symbol_table(),
+                "an external seed only stands in for a SymbolTable the block uses"
+            );
+        }
         (self.anchor_mode as u8)
             | (u8::from(self.anchor_wire_compressed) << 2)
             | (u8::from(self.uses_external_seed) << 3)
@@ -244,6 +274,10 @@ pub(super) fn parse_header(buffer: &[u8]) -> Result<ParsedHeader<'_>, CodecError
     } else {
         buffer
     };
+    assert!(
+        body.len() >= WIRE_HEADER_BYTES,
+        "the length checks above keep the whole header inside the body"
+    );
 
     Ok(ParsedHeader {
         flags,
@@ -262,6 +296,11 @@ pub(super) fn parse_header_and_verify_checksum(
     let header = parse_header(buffer)?;
     if header.has_checksum {
         let split = header.body.len();
+        assert_eq!(
+            split + WIRE_CHECKSUM_BYTES,
+            buffer.len(),
+            "parse_header strips exactly the trailing CRC32C from the body"
+        );
         let expected = u32::from_le_bytes([
             buffer[split],
             buffer[split + 1],
@@ -362,6 +401,11 @@ impl FrseBlock {
 
         // 0. Optional validity bitmap (`ceil(row_count / 8)` bytes, Arrow LSB-first).
         if let Some(validity_bytes) = &self.validity {
+            assert_eq!(
+                validity_bytes.len(),
+                (self.row_count as usize).div_ceil(8),
+                "the reader borrows exactly ceil(row_count / 8) validity bytes"
+            );
             out.extend_bytes(validity_bytes);
         }
 
@@ -556,10 +600,37 @@ impl FrseBlock {
             data,
             wire_len: bytes.len() as u64,
         };
+        block.assert_matches_header(bytes[5], bytes[6]);
         // Debug-only: `compute_wire_len` re-walks the whole block (O(wire bytes)), which would
         // double the cost of every parse. `to_bytes` asserts the write-side pair.
         debug_assert_eq!(block.compute_wire_len(), bytes.len() as u64);
         Ok(block)
+    }
+
+    /// Post-parse invariants of [`Self::from_bytes`]: the block re-derives the header flag bytes
+    /// (`flags_byte`, `ext_flags_byte`) it was read from, so [`Self::to_bytes`] reproduces them.
+    fn assert_matches_header(&self, flags_byte: u8, ext_flags_byte: u8) {
+        let flags = self.write_wire_body_flags();
+        assert_eq!(
+            flags.encode(),
+            flags_byte,
+            "the parsed block's modes and payloads match its header flags"
+        );
+        assert_eq!(
+            self.write_wire_body_ext_flags(),
+            ext_flags_byte,
+            "parse_header rejects unknown ext bits, and the parsed block keeps the known ones"
+        );
+        assert_eq!(
+            self.symbol_table.is_some(),
+            flags.needs_symbol_table(),
+            "a symbol table is read (own or seeded) iff the header modes need one"
+        );
+        assert_eq!(
+            self.validity.is_some(),
+            self.null_count > 0,
+            "validate_borrowed_validity rejects a bitmap with no NULL rows"
+        );
     }
 }
 
@@ -654,6 +725,11 @@ fn read_framed_body(
     let flags = header.flags;
     let row_count = header.row_count as usize;
     let row_out_offsets = read_packed_u32_lens(&mut reader, row_count)?;
+    assert_eq!(
+        row_out_offsets.len(),
+        row_count + 1,
+        "read_packed_u32_lens returns a leading 0 plus one end offset per row"
+    );
     let total_raw_bytes = row_out_offsets[row_count];
     if total_raw_bytes as usize > decoded_bytes_max {
         return Err(CodecError::LimitExceeded {
@@ -679,6 +755,11 @@ fn read_framed_body(
         validity_ref,
         &row_out_offsets,
     )?;
+    assert_eq!(
+        prefix.is_some(),
+        flags.anchor_mode != AnchorMode::Direct,
+        "every framed mode except Direct carries a prefix frame"
+    );
     let layout = FramedLayout {
         row_count: narrow(row_count),
         validity: validity_ref,
@@ -703,6 +784,11 @@ fn write_residuals_wire(
     row_count: usize,
     out: &mut impl WireSink,
 ) {
+    assert_eq!(
+        row_out_offsets.len(),
+        row_count + 1,
+        "a framed block keeps a leading 0 plus one end offset per row"
+    );
     match residuals {
         ResidualData::Empty => {}
         ResidualData::Symbol {
@@ -710,6 +796,11 @@ fn write_residuals_wire(
             token_offsets,
             payload,
         } => {
+            assert_eq!(
+                token_offsets.len(),
+                row_count + 1,
+                "the symbol residual keeps a leading 0 plus one end token offset per row"
+            );
             write_packed_u32_lens(token_offsets, out);
             let raw_len = symbol_table.payload_byte_len(token_offsets[row_count] as usize);
             out.write_u32_le(narrow(raw_len));
@@ -832,6 +923,15 @@ fn read_whole_dictionary_body(
         group_out_offsets.push(walker.running_total);
     }
     let total_raw_bytes = walker.running_total;
+    assert_eq!(
+        group_out_offsets.len(),
+        group_count + 1,
+        "a leading 0 plus one end offset per mini-block group"
+    );
+    assert!(
+        total_raw_bytes as usize <= decoded_bytes_max,
+        "the group loop rejects a decoded size over decoded_bytes_max"
+    );
     let data = BlockData::WholeDictionary {
         anchors,
         ids,
@@ -883,6 +983,14 @@ impl WholeDictionaryLenWalker<'_> {
         valid_mask: u64,
         group_buffer: &mut [u32; MINI_BLOCK_ROWS],
     ) -> Result<(), CodecError> {
+        assert!(
+            count >= 1,
+            "group_row_count gives every group at least one row"
+        );
+        assert!(
+            count <= MINI_BLOCK_ROWS,
+            "a mini-block group holds at most MINI_BLOCK_ROWS rows"
+        );
         let all_valid_mask = if count == MINI_BLOCK_ROWS {
             u64::MAX
         } else {
@@ -948,6 +1056,11 @@ fn read_prefix_frame(
                     detail: "missing Stride8Prefix anchor table",
                 });
             };
+            assert_eq!(
+                anchors.count(),
+                row_count.div_ceil(STRIDE8_ROWS),
+                "read_anchor_table_check_count pins one Stride8Prefix anchor per 8 rows"
+            );
             let prefix_lens = read_packed_u16_slice(reader, row_count)?;
             for (row_index, &raw_prefix_len) in prefix_lens.iter().enumerate() {
                 let prefix_len = usize::from(raw_prefix_len);
@@ -969,6 +1082,11 @@ fn read_prefix_frame(
                     detail: "missing PrefixDictionary anchor table",
                 });
             };
+            assert!(anchors.count() >= 1, "check_count keeps anchor 0 for NULLs");
+            assert!(
+                anchors.count() <= PREFIX_DICTIONARY_PREFIXES_MAX + 1,
+                "read_anchor_table_check_count keeps every anchor id addressable by one byte"
+            );
             let row_anchors = reader.read_bytes(row_count)?.to_vec();
             let anchor_count = anchors.count();
             for (row_index, &raw_anchor_id) in row_anchors.iter().enumerate() {
@@ -1014,8 +1132,12 @@ fn write_anchor_table(anchors: &AnchorTable, out: &mut impl WireSink) {
             // The LCP stream was produced by the encoder (or validated by the wire reader), so
             // failing to re-read it is a programmer error, not bad input.
             const LCP_VALID: &str = "front-coded LCP stream was produced or validated in-crate";
-            // `D` anchors have `D - 1` adjacent LCPs; an empty table has none.
-            let lcp_count = count.saturating_sub(1);
+            assert!(
+                count >= 2,
+                "readers reject front-coded tables of fewer than 2 anchors"
+            );
+            // `D` anchors have `D - 1` adjacent LCPs.
+            let lcp_count = count - 1;
             let mut lcp_reader = WireReader::new(lcp_wire);
             let lcps =
                 BorrowedPackedU32::borrow(&mut lcp_reader, narrow(lcp_count)).expect(LCP_VALID);
@@ -1348,6 +1470,12 @@ pub(super) fn read_anchor_table(
             .unwrap_or(0)
     };
 
+    assert_eq!(
+        data.len(),
+        raw_anchor_bytes + DECODE_BUFFER_PADDING as usize,
+        "anchor bytes are padded by DECODE_BUFFER_PADDING for SIMD loads"
+    );
+    assert!(len_max <= raw_anchor_bytes, "it is one anchor's length");
     Ok(AnchorTable {
         data,
         offsets,
@@ -1465,6 +1593,19 @@ fn accumulate_radix_offsets(
                 })?;
         offsets.push(running_offset);
     }
+    assert_eq!(
+        offsets.len(),
+        row_count + 1,
+        "a leading 0 plus one end offset per row"
+    );
+    if let Some(exception_table) = exceptions {
+        assert_eq!(
+            exception_cursor,
+            exception_table.len(),
+            "RadixExceptions::read_wire keeps row ids strictly ascending and in bounds, so the \
+             row walk visits every exception"
+        );
+    }
     Ok((offsets, running_offset as usize))
 }
 
@@ -1490,6 +1631,14 @@ fn validate_radix_rows(
         if !is_valid_row(row_index, &raw_payload[packed_start..packed_end]) {
             return Err(CodecError::CorruptBlock { detail });
         }
+    }
+    if let Some(exception_table) = exceptions {
+        assert_eq!(
+            exception_cursor,
+            exception_table.len(),
+            "RadixExceptions::read_wire keeps row ids strictly ascending and in bounds, so the \
+             row walk visits every exception"
+        );
     }
     Ok(())
 }

@@ -126,6 +126,10 @@ fn make_quarters<'a>(
     row_splits: [usize; 3],
 ) -> [Quarter<'a>; 4] {
     let [row_split1, row_split2, row_split3] = row_splits;
+    assert!(
+        row_split3 <= row_count,
+        "the last quarter's rows run from row_split3 to row_count"
+    );
     let (byte_split1, byte_split2, byte_split3) = (
         row_out_offsets[row_split1],
         row_out_offsets[row_split2],
@@ -596,6 +600,15 @@ pub(super) fn decode_framed(
     out: &mut [u8],
     prefix_scratch: Option<&mut PrefixDecodeScratchSlot>,
 ) {
+    assert_eq!(
+        row_out_offsets.len(),
+        row_count + 1,
+        "row_out_offsets hold a leading 0 plus one end offset per row"
+    );
+    assert!(
+        out.len() >= row_out_offsets[row_count] as usize + DECODE_BUFFER_PADDING as usize,
+        "decode_all_into sizes out to the raw total plus padding for SIMD tail stores"
+    );
     match prefix {
         None => decode_framed_direct(row_out_offsets, residuals, row_count, out),
         Some(frame) => decode_framed_prefix(
@@ -1308,6 +1321,10 @@ fn stitch_prefix_batch<S: Simd, C: PrefixCursor<S>>(
         }
         out_offset += total_row_len;
     }
+    assert!(
+        scratch_offset <= SCRATCH_LIMIT,
+        "next_prefix_batch_end caps a batch's residual bytes at SCRATCH_LIMIT"
+    );
     out_offset
 }
 

@@ -160,6 +160,9 @@ impl FrseBlock {
             null_count as usize <= row_count,
             "a block cannot hold more NULLs than rows"
         );
+        if null_count as usize == row_count {
+            assert_eq!(total_raw_bytes, 0, "NULL rows hold no bytes");
+        }
         let mut block = Self {
             row_count: narrow(row_count),
             total_raw_bytes,

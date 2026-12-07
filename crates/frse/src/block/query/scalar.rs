@@ -196,6 +196,10 @@ impl FrseBlock {
                     prefix_frame.prefix_slice(right_row_id)
                 });
                 if left_prefix.len() == right_prefix.len() && left_prefix == right_prefix {
+                    assert!(
+                        left_prefix.len() <= left_len,
+                        "a row's shared prefix is part of the row"
+                    );
                     let residual_len = left_len - left_prefix.len();
                     if residual_len == 0 {
                         return true;
@@ -361,6 +365,7 @@ impl FrseBlock {
                 });
             }
         }
+        assert_eq!(output.len(), row_count, "every row gets exactly one hash");
     }
 
     /// Exact prefix check `row.starts_with(prefix)` with SQL `NULL` semantics (`false` if `row_id`
@@ -816,4 +821,9 @@ fn broadcast_whole_dictionary_hashes(
             }
         }
     }
+    assert_eq!(
+        out.len(),
+        row_count,
+        "the 64-row groups cover every row exactly once"
+    );
 }

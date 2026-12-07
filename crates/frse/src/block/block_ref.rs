@@ -30,7 +30,10 @@ use fearless_simd::{Level, dispatch};
 use super::wire::{
     HeaderFlags, ParsedHeader, ReadOptions, parse_header, parse_header_and_verify_checksum,
 };
-use super::{AnchorMode, FrseBlock, ResidualMode, WIRE_HEADER_BYTES};
+use super::{
+    AnchorMode, FrseBlock, ResidualMode, WIRE_CHECKSUM_BYTES, WIRE_CHECKSUMMED_BYTES_MIN,
+    WIRE_HEADER_BYTES,
+};
 use crate::codecs::mini_block::MiniBlockIds;
 use crate::codecs::radix::{
     Alphabet16, Alphabet64, NibbleSimdRegisters, SkeletonSimdRegisters, SkeletonTemplate,
@@ -326,6 +329,10 @@ impl<'a> FrseBlockRef<'a> {
     }
 
     fn compute_total_raw_bytes_borrowed(&self) -> Result<u32, CodecError> {
+        assert!(
+            self.row_count > 0,
+            "the loader pre-seeds total_raw_bytes with 0 for empty blocks"
+        );
         let (anchor_lens, anchor_count, mini_block_raw) = match &self.metadata {
             BorrowedMetadata::WholeDictionary {
                 anchor_lens,
@@ -367,12 +374,21 @@ impl<'a> FrseBlockRef<'a> {
             let Some(validity_bytes) = self.validity else {
                 return 0;
             };
+            assert_eq!(
+                validity_bytes.len(),
+                (self.row_count as usize).div_ceil(8),
+                "the loader borrows exactly ceil(row_count / 8) bitmap bytes"
+            );
             let mut valid = 0u32;
             for (byte_index, &byte) in (0u32..).zip(validity_bytes.iter()) {
                 let bits = (self.row_count - byte_index * 8).min(8);
                 let mask = if bits == 8 { 0xFF } else { (1u8 << bits) - 1 };
                 valid += (byte & mask).count_ones();
             }
+            assert!(
+                valid <= self.row_count,
+                "bits past row_count are masked off above"
+            );
             self.row_count - valid
         })
     }
@@ -463,7 +479,11 @@ impl<'a> FrseBlockRef<'a> {
         if !self.has_checksum {
             return Err(CodecError::MissingChecksum);
         }
-        let split = self.bytes.len() - 4;
+        assert!(
+            self.bytes.len() >= WIRE_CHECKSUMMED_BYTES_MIN,
+            "parse_header rejects checksummed buffers shorter than the header plus the CRC"
+        );
+        let split = self.bytes.len() - WIRE_CHECKSUM_BYTES;
         let expected = u32::from_le_bytes([
             self.bytes[split],
             self.bytes[split + 1],
@@ -716,7 +736,15 @@ impl<'a> FrseBlockRef<'a> {
             let options = ReadOptions::new()
                 .with_optional_seed(self.seed.as_ref())
                 .with_limits(self.limits);
-            FrseBlock::from_bytes(self.bytes, &options)
+            let parsed = FrseBlock::from_bytes(self.bytes, &options);
+            if let Ok(block) = &parsed {
+                assert_eq!(
+                    block.row_count(),
+                    self.row_count,
+                    "the full parse reads the same header as the borrowed view"
+                );
+            }
+            parsed
         }) {
             Ok(block) => Ok(block),
             Err(err) => Err(err.clone()),
@@ -754,6 +782,12 @@ fn borrow_anchor_table_lens<'a>(
     }
     let wire_len = reader.read_u32_le()? as usize;
     let _raw_wire = reader.read_bytes(wire_len)?;
+    if front_coded {
+        assert!(
+            anchor_count >= 2,
+            "front-coded tables with fewer than 2 anchors are rejected above"
+        );
+    }
     Ok((anchor_count, anchor_lens))
 }
 
@@ -798,6 +832,17 @@ fn parse_whole_dictionary_borrowed_metadata<'a>(
     }
     let remaining = reader.remaining();
     let mini_block_raw = reader.read_bytes(remaining)?;
+    assert_eq!(
+        reader.remaining(),
+        0,
+        "the mini-block id stream takes every remaining body byte"
+    );
+    if row_count > 0 {
+        assert!(
+            anchor_count > 0,
+            "a WholeDictionary block with rows and no anchors is rejected above"
+        );
+    }
     Ok(BorrowedMetadata::WholeDictionary {
         anchor_lens,
         anchor_count,
@@ -856,6 +901,11 @@ fn parse_direct_borrowed_metadata<'a>(
                 }
                 let slice = reader.read_bytes(u64_to_usize(payload_len))?;
                 reader.finish()?;
+                assert!(
+                    skeleton.variable_len() >= 1,
+                    "SkeletonTemplate::from_parts requires a variable position, so every clean \
+                     row has a non-empty packed stride"
+                );
                 Some(slice)
             } else {
                 None

@@ -192,6 +192,10 @@ impl FrseBlock {
                 residuals,
             } => {
                 offsets_slice.copy_from_slice(row_out_offsets);
+                assert_eq!(
+                    row_out_offsets[row_count], self.total_raw_bytes,
+                    "encode and parse both take the raw byte total from the last row offset"
+                );
                 framed::decode_framed(
                     prefix.as_ref(),
                     row_out_offsets,
@@ -399,6 +403,10 @@ impl FrseBlock {
                     output[..prefix_len].copy_from_slice(prefix_bytes);
                     prefix_len
                 });
+                assert!(
+                    prefix_len <= total_len,
+                    "encode strips prefixes from their rows and parse rejects longer ones"
+                );
                 let residual_len = total_len - prefix_len;
                 if residual_len > 0 {
                     decode_residual_row::<true>(

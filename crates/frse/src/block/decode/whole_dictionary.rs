@@ -137,6 +137,16 @@ pub(super) fn decode_whole_dictionary_simd<S: Simd>(
 ) -> usize {
     let row_count = rows.row_count as usize;
     let group_count = rows.ids.group_count();
+    assert_eq!(
+        group_count,
+        row_count.div_ceil(MINI_BLOCK_ROWS),
+        "mini-block ids hold one group per 64 rows"
+    );
+    assert_eq!(
+        rows.group_out_offsets.len(),
+        group_count + 1,
+        "group_out_offsets hold one output offset per group plus the end"
+    );
     if group_count >= 8 {
         return decode_whole_dictionary_simd_quarters(simd, rows, out, row_offsets);
     }
@@ -154,6 +164,10 @@ pub(super) fn decode_whole_dictionary_simd<S: Simd>(
         let count = group_row_count(row_count, group_index);
         decode_whole_group(simd, rows, &mut quarter, group_index, count, &mut group_ids);
     }
+    assert_eq!(
+        quarter.row_index as usize, row_count,
+        "the groups cover every row of the block"
+    );
     quarter.write_offset as usize
 }
 

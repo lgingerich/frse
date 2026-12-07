@@ -384,6 +384,10 @@ impl<'a> WholeDictionaryExport<'a> {
             row_offset += take;
             out_offset += take;
         }
+        assert_eq!(
+            out_offset, len,
+            "the group walk writes exactly one id per requested row"
+        );
         Ok(())
     }
 
@@ -398,6 +402,14 @@ impl<'a> WholeDictionaryExport<'a> {
         out: &mut [u32],
         group_buffer: &mut [u32; MINI_BLOCK_ROWS],
     ) {
+        assert!(
+            group_len <= MINI_BLOCK_ROWS,
+            "a mini-block group holds at most MINI_BLOCK_ROWS rows"
+        );
+        assert!(
+            lane + out.len() <= group_len,
+            "unpack_ids_range takes rows from inside this group only"
+        );
         match self.ids.group_kind(group_index) {
             GroupKind::Constant(constant_id) => {
                 out.fill(constant_id);
@@ -1191,6 +1203,12 @@ impl FrseBlock {
         let BlockData::WholeDictionary { anchors, ids, .. } = &self.data else {
             return None;
         };
+        if self.row_count > 0 {
+            assert!(
+                anchors.count() > 0,
+                "every row maps to an anchor id, so a block with rows has at least one anchor"
+            );
+        }
         Some(WholeDictionaryExport {
             dictionary_data: anchors.raw_data_slice(),
             dictionary_offsets: &anchors.offsets,

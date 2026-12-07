@@ -72,6 +72,15 @@ impl NeedleLenBounds {
             bounds.len_min = bounds.len_min.min(needle_len);
             bounds.len_max = bounds.len_max.max(needle_len);
         }
+        if bounds.has_empty {
+            assert_eq!(bounds.len_min, 0, "the empty needle is the shortest one");
+        }
+        if !needles.is_empty() {
+            assert!(
+                bounds.len_min <= bounds.len_max,
+                "a non-empty set's shortest needle is no longer than its longest"
+            );
+        }
         bounds
     }
 
@@ -627,6 +636,11 @@ fn filter_eq_direct_skeleton(
         let total_len = usize::from(skeleton.total_len());
         let mut packed = Vec::with_capacity(packed_variable_len);
         skeleton.encode(needle, alphabet, &mut packed);
+        assert_eq!(
+            packed.len(),
+            packed_variable_len,
+            "the skeleton packs a row's variable bytes the same way, so equal rows match bytes"
+        );
         active_rows.for_each(|row_index| {
             let (payload_start, payload_end) =
                 skeleton_row_span(offsets, packed_variable_len, row_index);

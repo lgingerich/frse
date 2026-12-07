@@ -98,7 +98,16 @@ impl FrseBlock {
             return Ok(());
         }
         let validity = self.validity.as_deref();
+        assert!(
+            validity.is_some(),
+            "a block with NULL rows carries a validity bitmap"
+        );
         let word_count = row_count.div_ceil(BITMAP_WORD_BITS);
+        assert_eq!(
+            output_bitmap.len(),
+            word_count,
+            "init_bitmap sizes one word per 64 rows"
+        );
         for (word_index, out_word) in output_bitmap.iter_mut().enumerate().take(word_count) {
             let count = (row_count - word_index * BITMAP_WORD_BITS).min(BITMAP_WORD_BITS);
             let mask = selection_mask.map_or(u64::MAX, |mask_words| mask_words[word_index]);
@@ -186,6 +195,11 @@ impl FrseBlock {
         output_bitmap: &mut [u64],
         mut predicate: impl FnMut(&[u8]) -> bool,
     ) {
+        assert_eq!(
+            output_bitmap.len(),
+            (self.row_count as usize).div_ceil(BITMAP_WORD_BITS),
+            "begin_filter sizes one output word per 64 rows"
+        );
         match &self.data {
             BlockData::WholeDictionary { anchors, ids, .. } => {
                 broadcast_whole_dictionary_hits(
