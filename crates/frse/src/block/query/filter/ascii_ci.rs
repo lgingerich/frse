@@ -8,7 +8,7 @@ use crate::codecs::symbol::{
     symbol_early_exit_eq_ignore_ascii_case, symbol_early_exit_starts_with_ignore_ascii_case,
 };
 use crate::errors::RowError;
-use crate::util::bitmap::set_bit;
+use crate::util::bitmap::{ActiveRows, set_bit};
 use crate::util::bytes::{
     ascii_contains_ignore_case, ascii_ends_with_ignore_case, ascii_eq_ignore_case,
     ascii_starts_with_ignore_case,
@@ -57,24 +57,12 @@ impl FrseBlock {
                 payload,
             } = residuals
         {
-            if needle_len == 0 {
-                active_rows.for_each(|row_index| {
-                    if row_len(row_out_offsets, row_index) == 0 {
-                        set_bit(output_bitmap, row_index);
-                    }
-                });
-                return Ok(());
-            }
-            let verdicts = symbol_table.build_eq_ignore_ascii_case_verdicts(needle);
-            scan_symbol_verdicts(
+            filter_eq_ignore_ascii_case_symbol(
                 SymbolStream::new(symbol_table, token_offsets, payload),
-                TokenVerdicts::first(&verdicts),
+                row_out_offsets,
+                needle,
                 active_rows,
                 output_bitmap,
-                |row_index| (row_len(row_out_offsets, row_index) != needle_len).then_some(false),
-                |tokens| {
-                    symbol_early_exit_eq_ignore_ascii_case(symbol_table, payload, tokens, needle)
-                },
             );
             return Ok(());
         }
@@ -306,4 +294,38 @@ impl FrseBlock {
         });
         Ok(())
     }
+}
+
+/// `Direct` `Symbol` case-insensitive equality: per-symbol first-token verdicts, then an
+/// early-exit token compare for undecided rows of the needle's length.
+fn filter_eq_ignore_ascii_case_symbol(
+    stream: SymbolStream<'_>,
+    row_out_offsets: &[u32],
+    needle: &[u8],
+    active_rows: ActiveRows<'_>,
+    output_bitmap: &mut [u64],
+) {
+    let SymbolStream {
+        symbol_table,
+        payload,
+        ..
+    } = stream;
+    let needle_len = needle.len();
+    if needle_len == 0 {
+        active_rows.for_each(|row_index| {
+            if row_len(row_out_offsets, row_index) == 0 {
+                set_bit(output_bitmap, row_index);
+            }
+        });
+        return;
+    }
+    let verdicts = symbol_table.build_eq_ignore_ascii_case_verdicts(needle);
+    scan_symbol_verdicts(
+        stream,
+        TokenVerdicts::first(&verdicts),
+        active_rows,
+        output_bitmap,
+        |row_index| (row_len(row_out_offsets, row_index) != needle_len).then_some(false),
+        |tokens| symbol_early_exit_eq_ignore_ascii_case(symbol_table, payload, tokens, needle),
+    );
 }

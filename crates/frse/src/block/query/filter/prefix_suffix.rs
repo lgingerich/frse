@@ -126,33 +126,8 @@ impl FrseBlock {
                 }
             }
             PrefixIndex::Dictionary { row_anchors } => {
-                // Per-anchor verdict bits: `ACCEPT` (every row of the anchor matches) or
-                // `UNDECIDED` (the needle extends past the anchor, so the row decides).
-                const ACCEPT: u8 = 1;
-                const UNDECIDED: u8 = 2;
-                let mut anchor_verdicts = [0u8; 256];
-                assert!(
-                    prefix_frame.anchors.count() <= anchor_verdicts.len(),
-                    "a PrefixDictionary row stores its anchor id in one byte"
-                );
-                for (anchor_index, slot) in anchor_verdicts
-                    .iter_mut()
-                    .take(prefix_frame.anchors.count())
-                    .enumerate()
-                {
-                    let anchor_slice = prefix_frame.anchors.slice(anchor_index);
-                    *slot = if anchor_slice.len() >= prefix_needle.len() {
-                        if anchor_slice.starts_with(prefix_needle) {
-                            ACCEPT
-                        } else {
-                            0
-                        }
-                    } else if prefix_needle.starts_with(anchor_slice) {
-                        UNDECIDED
-                    } else {
-                        0
-                    };
-                }
+                let anchor_verdicts =
+                    filter_starts_with_prefix_verdicts(prefix_frame, prefix_needle);
                 let needle_len = prefix_needle.len();
                 let row_count = active_rows.row_count();
                 // Build each output word branch-free from the verdict bits, then resolve only
@@ -166,8 +141,8 @@ impl FrseBlock {
                     let mut undecided = 0u64;
                     for (bit, &anchor) in row_anchor_word.iter().enumerate() {
                         let verdict = anchor_verdicts[usize::from(anchor)];
-                        accept |= u64::from(verdict & ACCEPT) << bit;
-                        undecided |= u64::from(verdict / UNDECIDED) << bit;
+                        accept |= u64::from(verdict & STARTS_WITH_ACCEPT) << bit;
+                        undecided |= u64::from(verdict / STARTS_WITH_UNDECIDED) << bit;
                     }
                     let active = active_rows.word(word_index);
                     let mut bits = accept & active;
@@ -231,40 +206,14 @@ impl FrseBlock {
                     },
                 );
             }
-            ResidualData::Radix(RadixResidual::Nibble16(PackedResidual {
-                alphabet,
-                offsets,
-                payload,
-                exceptions,
-            })) => {
-                if alphabet.covers(prefix_needle) {
-                    let first_nibble = alphabet.inverse()[usize::from(prefix_needle[0])];
-                    let mut packed_prefix = Vec::with_capacity(needle_len.div_ceil(2));
-                    alphabet.encode(prefix_needle, &mut packed_prefix);
-                    // Floor: an odd prefix ends in a half byte, compared separately.
-                    let full_bytes = needle_len / 2;
-                    active_rows.for_each(|row_index| {
-                        let (payload_start, payload_end) =
-                            (offsets[row_index] as usize, offsets[row_index + 1] as usize);
-                        if row_len(row_out_offsets, row_index) < needle_len
-                            || payload_start == payload_end
-                        {
-                            return;
-                        }
-                        let compressed = &payload[payload_start..payload_end];
-                        if (compressed[0] & 0x0F) == first_nibble
-                            && compressed[..full_bytes] == packed_prefix[..full_bytes]
-                            && (needle_len & 1 == 0
-                                || (compressed[full_bytes] & 0x0F)
-                                    == (packed_prefix[full_bytes] & 0x0F))
-                        {
-                            set_bit(output_bitmap, row_index);
-                        }
-                    });
-                }
-                patch_filter_exceptions(exceptions.as_deref(), active_rows, output_bitmap, |raw| {
-                    raw.starts_with(prefix_needle)
-                });
+            ResidualData::Radix(RadixResidual::Nibble16(residual)) => {
+                filter_starts_with_direct_nibble16(
+                    residual,
+                    row_out_offsets,
+                    prefix_needle,
+                    active_rows,
+                    output_bitmap,
+                );
             }
             ResidualData::Radix(RadixResidual::Radix64(residual)) => {
                 Self::filter_starts_with_direct_radix64(
@@ -646,4 +595,84 @@ fn filter_ends_with_direct(
         }
         _ => false,
     }
+}
+
+/// [`filter_starts_with_prefix_verdicts`] bit: every row of the anchor matches.
+const STARTS_WITH_ACCEPT: u8 = 1;
+/// [`filter_starts_with_prefix_verdicts`] bit: the needle extends past the anchor, so the row decides.
+const STARTS_WITH_UNDECIDED: u8 = 2;
+
+/// Per-anchor `starts_with` verdict bits of a `PrefixDictionary` frame: `STARTS_WITH_ACCEPT`,
+/// `STARTS_WITH_UNDECIDED`, or 0 (no row of the anchor matches).
+fn filter_starts_with_prefix_verdicts(
+    prefix_frame: &PrefixFrame,
+    prefix_needle: &[u8],
+) -> [u8; 256] {
+    let mut anchor_verdicts = [0u8; 256];
+    assert!(
+        prefix_frame.anchors.count() <= anchor_verdicts.len(),
+        "a PrefixDictionary row stores its anchor id in one byte"
+    );
+    for (anchor_index, slot) in anchor_verdicts
+        .iter_mut()
+        .take(prefix_frame.anchors.count())
+        .enumerate()
+    {
+        let anchor_slice = prefix_frame.anchors.slice(anchor_index);
+        *slot = if anchor_slice.len() >= prefix_needle.len() {
+            if anchor_slice.starts_with(prefix_needle) {
+                STARTS_WITH_ACCEPT
+            } else {
+                0
+            }
+        } else if prefix_needle.starts_with(anchor_slice) {
+            STARTS_WITH_UNDECIDED
+        } else {
+            0
+        };
+    }
+    anchor_verdicts
+}
+
+/// `Direct` `Nibble16` `starts_with`: compare the packed needle against each row's packed bytes
+/// (the first nibble, the full bytes, then an odd needle's trailing half byte).
+fn filter_starts_with_direct_nibble16(
+    residual: &PackedResidual<Alphabet16>,
+    row_out_offsets: &[u32],
+    prefix_needle: &[u8],
+    active_rows: ActiveRows<'_>,
+    output_bitmap: &mut [u64],
+) {
+    let PackedResidual {
+        alphabet,
+        offsets,
+        payload,
+        exceptions,
+    } = residual;
+    let needle_len = prefix_needle.len();
+    if alphabet.covers(prefix_needle) {
+        let first_nibble = alphabet.inverse()[usize::from(prefix_needle[0])];
+        let mut packed_prefix = Vec::with_capacity(needle_len.div_ceil(2));
+        alphabet.encode(prefix_needle, &mut packed_prefix);
+        // Floor: an odd prefix ends in a half byte, compared separately.
+        let full_bytes = needle_len / 2;
+        active_rows.for_each(|row_index| {
+            let (payload_start, payload_end) =
+                (offsets[row_index] as usize, offsets[row_index + 1] as usize);
+            if row_len(row_out_offsets, row_index) < needle_len || payload_start == payload_end {
+                return;
+            }
+            let compressed = &payload[payload_start..payload_end];
+            if (compressed[0] & 0x0F) == first_nibble
+                && compressed[..full_bytes] == packed_prefix[..full_bytes]
+                && (needle_len & 1 == 0
+                    || (compressed[full_bytes] & 0x0F) == (packed_prefix[full_bytes] & 0x0F))
+            {
+                set_bit(output_bitmap, row_index);
+            }
+        });
+    }
+    patch_filter_exceptions(exceptions.as_deref(), active_rows, output_bitmap, |raw| {
+        raw.starts_with(prefix_needle)
+    });
 }

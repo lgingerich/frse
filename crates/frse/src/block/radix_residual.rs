@@ -244,85 +244,43 @@ impl RadixResidual {
         target: &mut [u8],
         exception_rows: ExceptionRows,
     ) {
-        let copy_exception = exception_rows == ExceptionRows::CopyInline;
         assert!(
             target.len() >= residual_len,
             "the caller sized target for this row's residual"
         );
-        match (self, registers) {
-            (
-                Self::Nibble16(PackedResidual {
-                    offsets,
-                    payload,
-                    exceptions,
-                    ..
-                }),
-                RadixSimdRegisters::Nibble16(nibble_registers),
-            ) => {
-                let (packed_start, packed_end) =
-                    (offsets[row_id] as usize, offsets[row_id + 1] as usize);
+        // Each arm decodes a packed row and returns, or yields the template an unpacked row uses.
+        let template = match (self, registers) {
+            (Self::Nibble16(residual), RadixSimdRegisters::Nibble16(nibble_registers)) => {
+                let (packed_start, packed_end) = residual.row_span(row_id);
                 if packed_start < packed_end {
                     decode_nibble16_simd(
                         nibble_registers.lut.simd,
-                        &payload[packed_start..],
+                        &residual.payload[packed_start..],
                         residual_len,
                         nibble_registers,
                         target,
                     );
-                } else if copy_exception
-                    && let Some(raw) = exceptions
-                        .as_deref()
-                        .and_then(|exception| exception.get(narrow(row_id)))
-                {
-                    target[..raw.len()].copy_from_slice(raw);
-                } else {
-                    assert!(
-                        residual_len == 0 || !copy_exception,
-                        "an empty packed row is an empty row, or an exception the caller patches"
-                    );
+                    return;
                 }
+                None
             }
-            (
-                Self::Radix64(PackedResidual {
-                    alphabet,
-                    offsets,
-                    payload,
-                    exceptions,
-                }),
-                RadixSimdRegisters::Radix64(radix_registers),
-            ) => {
-                let (packed_start, packed_end) =
-                    (offsets[row_id] as usize, offsets[row_id + 1] as usize);
+            (Self::Radix64(residual), RadixSimdRegisters::Radix64(radix_registers)) => {
+                let (packed_start, packed_end) = residual.row_span(row_id);
                 if packed_start < packed_end {
                     decode_radix64_simd(
-                        payload,
+                        &residual.payload,
                         packed_start..packed_end,
                         residual_len,
                         radix_registers,
-                        alphabet,
+                        &residual.alphabet,
                         target,
                     );
-                } else if copy_exception
-                    && let Some(raw) = exceptions
-                        .as_deref()
-                        .and_then(|exception| exception.get(narrow(row_id)))
-                {
-                    target[..raw.len()].copy_from_slice(raw);
-                } else {
-                    assert!(
-                        residual_len == 0 || !copy_exception,
-                        "an empty packed row is an empty row, or an exception the caller patches"
-                    );
+                    return;
                 }
+                None
             }
             (
-                Self::SkeletonNibble16(SkeletonResidual {
-                    skeleton,
-                    offsets,
-                    payload,
-                    exceptions,
-                    ..
-                }),
+                Self::SkeletonNibble16(residual),
                 RadixSimdRegisters::Skeleton {
                     nibble: nibble_registers,
                     skeleton: skeleton_registers,
@@ -330,34 +288,55 @@ impl RadixResidual {
                     total_len,
                 },
             ) => {
-                let packed_len = usize::from(packed_len);
-                let total_len = usize::from(total_len);
+                let skeleton = &residual.skeleton;
+                let (packed_len, total_len) = (usize::from(packed_len), usize::from(total_len));
                 let (packed_start, packed_end) =
-                    skeleton_row_span(offsets.as_deref(), packed_len, row_id);
+                    skeleton_row_span(residual.offsets.as_deref(), packed_len, row_id);
                 if packed_start < packed_end {
                     skeleton.decode_row_simd(
                         nibble_registers.lut.simd,
-                        &payload[packed_start..],
+                        &residual.payload[packed_start..],
                         nibble_registers,
                         skeleton_registers,
                         target,
                     );
-                } else if copy_exception
-                    && let Some(raw) = exceptions
-                        .as_deref()
-                        .and_then(|exception| exception.get(narrow(row_id)))
-                {
-                    target[..raw.len()].copy_from_slice(raw);
-                } else if packed_len == 0 && residual_len == total_len {
-                    target[..total_len].copy_from_slice(&skeleton.template_bytes()[..total_len]);
-                } else {
-                    assert!(
-                        residual_len == 0 || !copy_exception,
-                        "an empty packed row is an empty row, or an exception the caller patches"
-                    );
+                    return;
                 }
+                // An all-constant skeleton row of the full length is the template itself.
+                (packed_len == 0 && residual_len == total_len)
+                    .then(|| &skeleton.template_bytes()[..total_len])
             }
             _ => unreachable!("RadixSimdRegisters always matches its RadixResidual variant"),
+        };
+        self.decode_row_simd_unpacked(row_id, residual_len, target, exception_rows, template);
+    }
+
+    /// Fills `target` for a row with no packed bytes: an inline-copied PFOR exception, else the
+    /// all-constant skeleton `template`, else nothing (an empty row, or an exception the caller
+    /// patches).
+    #[inline(always)]
+    fn decode_row_simd_unpacked(
+        &self,
+        row_id: usize,
+        residual_len: usize,
+        target: &mut [u8],
+        exception_rows: ExceptionRows,
+        template: Option<&[u8]>,
+    ) {
+        let copy_exception = exception_rows == ExceptionRows::CopyInline;
+        if copy_exception
+            && let Some(raw) = self
+                .exceptions()
+                .and_then(|exception| exception.get(narrow(row_id)))
+        {
+            target[..raw.len()].copy_from_slice(raw);
+        } else if let Some(template) = template {
+            target[..template.len()].copy_from_slice(template);
+        } else {
+            assert!(
+                residual_len == 0 || !copy_exception,
+                "an empty packed row is an empty row, or an exception the caller patches"
+            );
         }
     }
 
@@ -511,12 +490,18 @@ impl RadixResidual {
 }
 
 impl<A: PackedAlphabet> PackedResidual<A> {
+    /// `row_id`'s packed byte span in `payload`; empty for an empty row or a PFOR exception.
     #[inline(always)]
-    pub(crate) fn row_eq(&self, row_id: usize, remaining: &[u8]) -> bool {
-        let (payload_start, payload_end) = (
+    pub(crate) fn row_span(&self, row_id: usize) -> (usize, usize) {
+        (
             self.offsets[row_id] as usize,
             self.offsets[row_id + 1] as usize,
-        );
+        )
+    }
+
+    #[inline(always)]
+    pub(crate) fn row_eq(&self, row_id: usize, remaining: &[u8]) -> bool {
+        let (payload_start, payload_end) = self.row_span(row_id);
         if payload_start == payload_end {
             self.exceptions
                 .as_deref()
@@ -536,10 +521,7 @@ impl<A: PackedAlphabet> PackedResidual<A> {
 
     #[inline(always)]
     pub(crate) fn row_starts_with(&self, row_id: usize, remaining: &[u8]) -> bool {
-        let (payload_start, payload_end) = (
-            self.offsets[row_id] as usize,
-            self.offsets[row_id + 1] as usize,
-        );
+        let (payload_start, payload_end) = self.row_span(row_id);
         if payload_start == payload_end {
             self.exceptions
                 .as_deref()
@@ -564,10 +546,7 @@ impl<A: PackedAlphabet> PackedResidual<A> {
         target: &[u8],
         placement: SuffixPlacement,
     ) -> bool {
-        let (payload_start, payload_end) = (
-            self.offsets[row_id] as usize,
-            self.offsets[row_id + 1] as usize,
-        );
+        let (payload_start, payload_end) = self.row_span(row_id);
         if payload_start == payload_end {
             self.exceptions
                 .as_deref()
@@ -601,10 +580,7 @@ impl<A: PackedAlphabet> PackedResidual<A> {
         residual_len: usize,
         remaining_bound: &[u8],
     ) -> Option<Ordering> {
-        let (payload_start, payload_end) = (
-            self.offsets[row_id] as usize,
-            self.offsets[row_id + 1] as usize,
-        );
+        let (payload_start, payload_end) = self.row_span(row_id);
         if payload_start == payload_end {
             return self
                 .exceptions

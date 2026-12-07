@@ -374,57 +374,70 @@ impl<'a> WholeDictionaryExport<'a> {
                 "row_offset < range_end <= row_count leaves rows in this group, so the loop \
                  progresses"
             );
-            match self.ids.group_kind(group_index) {
-                GroupKind::Constant(constant_id) => {
-                    output[out_offset..out_offset + take].fill(constant_id);
-                }
-                GroupKind::Sparse {
-                    base_id,
-                    exception_mask,
-                } => {
-                    if lane == 0
-                        && let Some(chunk) =
-                            output[out_offset..].first_chunk_mut::<MINI_BLOCK_ROWS>()
-                        && take == MINI_BLOCK_ROWS
-                    {
-                        self.ids.unpack_sparse_group(
-                            group_index,
-                            MINI_BLOCK_ROWS,
-                            base_id,
-                            exception_mask,
-                            chunk,
-                        );
-                    } else {
-                        self.ids.unpack_sparse_group(
-                            group_index,
-                            group_len,
-                            base_id,
-                            exception_mask,
-                            &mut group_buffer,
-                        );
-                        output[out_offset..out_offset + take]
-                            .copy_from_slice(&group_buffer[lane..lane + take]);
-                    }
-                }
-                GroupKind::Packed => {
-                    if lane == 0
-                        && let Some(chunk) =
-                            output[out_offset..].first_chunk_mut::<MINI_BLOCK_ROWS>()
-                        && take == MINI_BLOCK_ROWS
-                    {
-                        self.ids.unpack_group(group_index, MINI_BLOCK_ROWS, chunk);
-                    } else {
-                        self.ids
-                            .unpack_group(group_index, group_len, &mut group_buffer);
-                        output[out_offset..out_offset + take]
-                            .copy_from_slice(&group_buffer[lane..lane + take]);
-                    }
-                }
-            }
+            self.unpack_ids_range_group(
+                group_index,
+                group_len,
+                lane,
+                &mut output[out_offset..out_offset + take],
+                &mut group_buffer,
+            );
             row_offset += take;
             out_offset += take;
         }
         Ok(())
+    }
+
+    /// Unpacks the `out.len()` ids of group `group_index` (`group_len` rows) starting at `lane`.
+    /// A whole group unpacks straight into `out`; a partial one goes through `group_buffer`.
+    #[inline]
+    fn unpack_ids_range_group(
+        &self,
+        group_index: usize,
+        group_len: usize,
+        lane: usize,
+        out: &mut [u32],
+        group_buffer: &mut [u32; MINI_BLOCK_ROWS],
+    ) {
+        match self.ids.group_kind(group_index) {
+            GroupKind::Constant(constant_id) => {
+                out.fill(constant_id);
+            }
+            GroupKind::Sparse {
+                base_id,
+                exception_mask,
+            } => {
+                if lane == 0
+                    && let Some(chunk) = out.first_chunk_mut::<MINI_BLOCK_ROWS>()
+                {
+                    self.ids.unpack_sparse_group(
+                        group_index,
+                        MINI_BLOCK_ROWS,
+                        base_id,
+                        exception_mask,
+                        chunk,
+                    );
+                } else {
+                    self.ids.unpack_sparse_group(
+                        group_index,
+                        group_len,
+                        base_id,
+                        exception_mask,
+                        group_buffer,
+                    );
+                    out.copy_from_slice(&group_buffer[lane..lane + out.len()]);
+                }
+            }
+            GroupKind::Packed => {
+                if lane == 0
+                    && let Some(chunk) = out.first_chunk_mut::<MINI_BLOCK_ROWS>()
+                {
+                    self.ids.unpack_group(group_index, MINI_BLOCK_ROWS, chunk);
+                } else {
+                    self.ids.unpack_group(group_index, group_len, group_buffer);
+                    out.copy_from_slice(&group_buffer[lane..lane + out.len()]);
+                }
+            }
+        }
     }
 }
 

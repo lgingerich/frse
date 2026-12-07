@@ -237,30 +237,12 @@ impl FrseBlock {
                 token_offsets,
                 payload,
             } => {
-                if needle_len == 0 {
-                    active_rows.for_each(|row_index| {
-                        if row_len(row_out_offsets, row_index) == 0 {
-                            set_bit(output_bitmap, row_index);
-                        }
-                    });
-                    return true;
-                }
-                let verdicts = symbol_table.build_eq_verdicts(needle);
-                if verdicts[..usize::from(symbol_table.symbol_count())]
-                    .iter()
-                    .all(|&verdict| verdict == Verdict::Reject)
-                {
-                    return true;
-                }
-                scan_symbol_verdicts(
+                filter_eq_direct_symbol(
                     SymbolStream::new(symbol_table, token_offsets, payload),
-                    TokenVerdicts::first(&verdicts),
+                    row_out_offsets,
+                    needle,
                     active_rows,
                     output_bitmap,
-                    |row_index| {
-                        (row_len(row_out_offsets, row_index) != needle_len).then_some(false)
-                    },
-                    |tokens| symbol_early_exit_eq(symbol_table, payload, tokens, needle),
                 );
                 true
             }
@@ -375,12 +357,6 @@ impl FrseBlock {
             } => (prefix, row_out_offsets, residuals),
         };
 
-        let NeedleLenBounds {
-            len_min,
-            len_max,
-            has_empty,
-        } = needle_set.len_bounds;
-
         if prefix.is_none()
             && let ResidualData::Symbol {
                 symbol_table,
@@ -401,20 +377,35 @@ impl FrseBlock {
         if prefix.is_none()
             && let ResidualData::Raw { offsets, payload } = residuals
         {
-            let offsets_ref = offsets.as_deref();
-            active_rows.for_each(|row_index| {
-                let row_byte_len = row_len(row_out_offsets, row_index);
-                if row_byte_len >= len_min && row_byte_len <= len_max {
-                    let (payload_start, payload_end) =
-                        raw_row_span(offsets_ref, row_out_offsets, row_index);
-                    if lookup.contains(&payload[payload_start..payload_end]) {
-                        set_bit(output_bitmap, row_index);
-                    }
-                }
-            });
+            filter_in_direct_raw(
+                RawRows {
+                    offsets: offsets.as_deref(),
+                    row_out_offsets,
+                    payload,
+                },
+                &needle_set,
+                active_rows,
+                output_bitmap,
+            );
             return Ok(());
         }
+        self.filter_in_decoded(row_out_offsets, &needle_set, active_rows, output_bitmap);
+        Ok(())
+    }
 
+    /// `IN` over rows decoded one at a time (rows outside the needle length range skip decoding).
+    fn filter_in_decoded(
+        &self,
+        row_out_offsets: &[u32],
+        needle_set: &NeedleSet<'_>,
+        active_rows: ActiveRows<'_>,
+        output_bitmap: &mut [u64],
+    ) {
+        let NeedleLenBounds {
+            len_min,
+            len_max,
+            has_empty,
+        } = needle_set.len_bounds;
         let mut row_buffer = Vec::new();
         active_rows.for_each(|row_index| {
             let row_byte_len = row_len(row_out_offsets, row_index);
@@ -428,12 +419,11 @@ impl FrseBlock {
                 return;
             }
             if self.with_decoded_valid_row_buffer(row_index, &mut row_buffer, |decoded| {
-                lookup.contains(decoded)
+                needle_set.lookup.contains(decoded)
             }) {
                 set_bit(output_bitmap, row_index);
             }
         });
-        Ok(())
     }
 
     fn filter_in_direct_symbol(
@@ -537,6 +527,81 @@ fn filter_eq_direct_packed<A: PackedAlphabet>(
         }
     }
     patch_filter_exceptions(exceptions, active_rows, output_bitmap, |raw| raw == needle);
+}
+
+/// The raw rows of a `Direct` `Raw` block: each row's payload span comes from `offsets`, or from
+/// `row_out_offsets` when rows are stored back to back.
+#[derive(Clone, Copy)]
+struct RawRows<'a> {
+    offsets: Option<&'a [u32]>,
+    row_out_offsets: &'a [u32],
+    payload: &'a [u8],
+}
+
+/// `IN` over `Direct` `Raw` rows: rows in the needle length range look their bytes up in place.
+fn filter_in_direct_raw(
+    rows: RawRows<'_>,
+    needle_set: &NeedleSet<'_>,
+    active_rows: ActiveRows<'_>,
+    output_bitmap: &mut [u64],
+) {
+    let NeedleLenBounds {
+        len_min, len_max, ..
+    } = needle_set.len_bounds;
+    active_rows.for_each(|row_index| {
+        let row_byte_len = row_len(rows.row_out_offsets, row_index);
+        if row_byte_len >= len_min && row_byte_len <= len_max {
+            let (payload_start, payload_end) =
+                raw_row_span(rows.offsets, rows.row_out_offsets, row_index);
+            if needle_set
+                .lookup
+                .contains(&rows.payload[payload_start..payload_end])
+            {
+                set_bit(output_bitmap, row_index);
+            }
+        }
+    });
+}
+
+/// `Direct` `Symbol` equality: per-token first-symbol verdicts with an early-exit compare for
+/// undecided rows.
+#[inline]
+fn filter_eq_direct_symbol(
+    stream: SymbolStream<'_>,
+    row_out_offsets: &[u32],
+    needle: &[u8],
+    active_rows: ActiveRows<'_>,
+    output_bitmap: &mut [u64],
+) {
+    let needle_len = needle.len();
+    let SymbolStream {
+        symbol_table,
+        payload,
+        ..
+    } = stream;
+    if needle_len == 0 {
+        active_rows.for_each(|row_index| {
+            if row_len(row_out_offsets, row_index) == 0 {
+                set_bit(output_bitmap, row_index);
+            }
+        });
+        return;
+    }
+    let verdicts = symbol_table.build_eq_verdicts(needle);
+    if verdicts[..usize::from(symbol_table.symbol_count())]
+        .iter()
+        .all(|&verdict| verdict == Verdict::Reject)
+    {
+        return;
+    }
+    scan_symbol_verdicts(
+        stream,
+        TokenVerdicts::first(&verdicts),
+        active_rows,
+        output_bitmap,
+        |row_index| (row_len(row_out_offsets, row_index) != needle_len).then_some(false),
+        |tokens| symbol_early_exit_eq(symbol_table, payload, tokens, needle),
+    );
 }
 
 fn filter_eq_direct_skeleton(

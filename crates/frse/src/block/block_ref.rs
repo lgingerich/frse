@@ -194,27 +194,8 @@ impl<'a> FrseBlockRef<'a> {
         };
 
         // 1. Seed fingerprint check or zero-allocation `SymbolTable::skip_wire`.
-        let external_seed_fingerprint = if flags.uses_external_seed {
-            let expected_fingerprint = reader.read_u128_le()?;
-            let seed = external_seed.ok_or(CodecError::MissingExternalSeed)?;
-            if seed.fingerprint() != expected_fingerprint {
-                return Err(CodecError::SeedMismatch {
-                    expected: expected_fingerprint,
-                    actual: seed.fingerprint(),
-                });
-            }
-            Some(expected_fingerprint)
-        } else {
-            if flags.needs_symbol_table() {
-                let symbol_count = SymbolTable::skip_wire(&mut reader)?;
-                if symbol_count == 0 {
-                    return Err(CodecError::CorruptBlock {
-                        detail: "SymbolTable required by header flags is empty",
-                    });
-                }
-            }
-            None
-        };
+        let external_seed_fingerprint =
+            Self::parse_borrowed_from_header_seed(&mut reader, flags, external_seed)?;
 
         // 2. Borrowed metadata (`O(1)` zero-copy across all anchor modes).
         let metadata = match flags.anchor_mode {
@@ -254,6 +235,32 @@ impl<'a> FrseBlockRef<'a> {
             metadata,
             owned: OnceLock::new(),
         })
+    }
+
+    /// Reads the external-seed fingerprint (checking it against `external_seed`), or skips the
+    /// in-band `SymbolTable` when the header flags need one.
+    fn parse_borrowed_from_header_seed(
+        reader: &mut WireReader<'a>,
+        flags: HeaderFlags,
+        external_seed: Option<&SeedDictionary>,
+    ) -> Result<Option<u128>, CodecError> {
+        if !flags.uses_external_seed {
+            if flags.needs_symbol_table() && SymbolTable::skip_wire(reader)? == 0 {
+                return Err(CodecError::CorruptBlock {
+                    detail: "SymbolTable required by header flags is empty",
+                });
+            }
+            return Ok(None);
+        }
+        let expected_fingerprint = reader.read_u128_le()?;
+        let seed = external_seed.ok_or(CodecError::MissingExternalSeed)?;
+        if seed.fingerprint() != expected_fingerprint {
+            return Err(CodecError::SeedMismatch {
+                expected: expected_fingerprint,
+                actual: seed.fingerprint(),
+            });
+        }
+        Ok(Some(expected_fingerprint))
     }
 
     // ============================================================================================

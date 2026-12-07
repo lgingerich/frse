@@ -12,7 +12,9 @@ use crate::block::{
     BlockData, FrseBlock, PackedResidual, PrefixFrame, PrefixIndex, RadixResidual, ResidualData,
     STRIDE8_ROWS, SkeletonResidual, raw_row_span, row_len, skeleton_row_span,
 };
-use crate::codecs::radix::{NibbleSimdRegisters, PackedAlphabet, SkeletonSimdRegisters};
+use crate::codecs::radix::{
+    NibbleSimdRegisters, PackedAlphabet, RadixExceptions, SkeletonSimdRegisters,
+};
 use crate::codecs::symbol::{
     SymbolStream, TokenVerdicts, Verdict, scan_symbol_verdicts, symbol_early_exit_compare,
 };
@@ -376,19 +378,12 @@ impl FrseBlock {
                             continue;
                         }
                         let prefix_len = usize::from(row_prefix_len);
-                        let matched = if anchor_lcp < anchor_slice.len() && anchor_lcp < bound.len()
-                        {
-                            if prefix_len > anchor_lcp {
-                                op.matches(anchor_slice[anchor_lcp].cmp(&bound[anchor_lcp]))
-                            } else if row_len(row_out_offsets, row_index) == prefix_len {
-                                op.matches(Ordering::Less)
-                            } else {
-                                op.matches(self.compare_bound_valid_buffer(
-                                    row_index,
-                                    bound,
-                                    &mut row_buffer,
-                                ))
-                            }
+                        // Anchor and bound differ at `anchor_lcp`, inside this row's shared prefix.
+                        let differs_in_prefix = anchor_lcp < anchor_slice.len()
+                            && anchor_lcp < bound.len()
+                            && prefix_len > anchor_lcp;
+                        let matched = if differs_in_prefix {
+                            op.matches(anchor_slice[anchor_lcp].cmp(&bound[anchor_lcp]))
                         } else if anchor_lcp == bound.len() && prefix_len >= bound.len() {
                             op.matches(row_len(row_out_offsets, row_index).cmp(&bound.len()))
                         } else if row_len(row_out_offsets, row_index) == prefix_len {
@@ -407,33 +402,7 @@ impl FrseBlock {
                 }
             }
             PrefixIndex::Dictionary { row_anchors } => {
-                // 0 = Reject, 1 = Accept, 2 = Undecided, 3 = CheckLenEqBound (for Le/Gt when anchor == bound).
-                let mut anchor_verdicts = [2u8; 256];
-                assert!(
-                    prefix_frame.anchors.count() <= anchor_verdicts.len(),
-                    "a PrefixDictionary row stores its anchor id in one byte"
-                );
-                for (anchor_index, slot) in anchor_verdicts
-                    .iter_mut()
-                    .take(prefix_frame.anchors.count())
-                    .enumerate()
-                {
-                    let anchor_slice = prefix_frame.anchors.slice(anchor_index);
-                    let common_len = anchor_slice.len().min(bound.len());
-                    *slot = match anchor_slice[..common_len].cmp(&bound[..common_len]) {
-                        Ordering::Less => u8::from(op.matches(Ordering::Less)),
-                        Ordering::Greater => u8::from(op.matches(Ordering::Greater)),
-                        Ordering::Equal if anchor_slice.len() > bound.len() => {
-                            u8::from(op.matches(Ordering::Greater))
-                        }
-                        Ordering::Equal if anchor_slice.len() == bound.len() => match op {
-                            RangeOp::Lt => 0,
-                            RangeOp::Ge => 1,
-                            RangeOp::Le | RangeOp::Gt => 3,
-                        },
-                        Ordering::Equal => 2,
-                    };
-                }
+                let anchor_verdicts = filter_compare_prefix_verdicts(prefix_frame, query);
                 let bound_len = bound.len();
                 active_rows.for_each(|row_index| {
                     match anchor_verdicts[usize::from(row_anchors[row_index])] {
@@ -489,29 +458,13 @@ impl FrseBlock {
                 symbol_table,
                 token_offsets,
                 payload,
-            } => {
-                let verdicts = match op {
-                    RangeOp::Lt => symbol_table.build_lt_verdicts(bound),
-                    RangeOp::Le => symbol_table.build_le_verdicts(bound),
-                    RangeOp::Gt => symbol_table.build_gt_verdicts(bound),
-                    RangeOp::Ge => symbol_table.build_ge_verdicts(bound),
-                };
-                scan_symbol_verdicts(
-                    SymbolStream::new(symbol_table, token_offsets, payload),
-                    TokenVerdicts::first(&verdicts),
-                    active_rows,
-                    output_bitmap,
-                    |row_index| (row_len(row_out_offsets, row_index) == 0).then_some(less_matches),
-                    |tokens| {
-                        op.matches(symbol_early_exit_compare(
-                            symbol_table,
-                            payload,
-                            tokens,
-                            bound,
-                        ))
-                    },
-                );
-            }
+            } => filter_compare_direct_symbol(
+                SymbolStream::new(symbol_table, token_offsets, payload),
+                row_out_offsets,
+                query,
+                active_rows,
+                output_bitmap,
+            ),
             ResidualData::Radix(RadixResidual::Nibble16(residual)) => {
                 self.filter_compare_direct_radix_first_byte(
                     row_out_offsets,
@@ -607,6 +560,45 @@ fn filter_compare_direct_skeleton(
     output_bitmap: &mut [u64],
 ) {
     let RangeQuery { op, bound } = query;
+    let exceptions = residual.exceptions.as_deref();
+    assert!(
+        !bound.is_empty(),
+        "filter_compare_inner answers an empty bound before scanning rows"
+    );
+    let first_is_constant = (residual.skeleton.constant_mask() & 1) != 0;
+    let constant_first_byte = residual.skeleton.template_bytes()[0];
+    if first_is_constant && constant_first_byte != bound[0] {
+        filter_compare_direct_skeleton_constant_first(
+            constant_first_byte,
+            query,
+            exceptions,
+            active_rows,
+            output_bitmap,
+        );
+        return;
+    }
+    filter_compare_direct_skeleton_scan(
+        residual,
+        row_out_offsets,
+        query,
+        active_rows,
+        output_bitmap,
+    );
+    patch_filter_exceptions(exceptions, active_rows, output_bitmap, |raw| {
+        op.matches(raw.cmp(bound))
+    });
+}
+
+/// Skeleton range filter row scan: a row's first byte decides it unless it equals the bound's
+/// first byte, in which case the row is decoded and compared whole.
+fn filter_compare_direct_skeleton_scan(
+    residual: &SkeletonResidual,
+    row_out_offsets: &[u32],
+    query: RangeQuery<'_>,
+    active_rows: ActiveRows<'_>,
+    output_bitmap: &mut [u64],
+) {
+    let RangeQuery { op, bound } = query;
     let SkeletonResidual {
         alphabet,
         skeleton,
@@ -621,30 +613,9 @@ fn filter_compare_direct_skeleton(
     let exceptions = exceptions.as_deref();
     let less_matches = op.matches(Ordering::Less);
     let greater_matches = op.matches(Ordering::Greater);
-    assert!(
-        !bound.is_empty(),
-        "filter_compare_inner answers an empty bound before scanning rows"
-    );
     let first_bound_byte = bound[0];
     let first_is_constant = (skeleton.constant_mask() & 1) != 0;
     let constant_first_byte = skeleton.template_bytes()[0];
-    if first_is_constant && constant_first_byte != first_bound_byte {
-        if op.matches(constant_first_byte.cmp(&first_bound_byte)) {
-            active_rows.fill(output_bitmap);
-            if let Some(exception_store) = exceptions {
-                for (row_index, raw) in exception_store.iter() {
-                    if active_rows.contains(row_index) && !op.matches(raw.cmp(bound)) {
-                        clear_bit(output_bitmap, row_index);
-                    }
-                }
-            }
-        } else {
-            patch_filter_exceptions(exceptions, active_rows, output_bitmap, |raw| {
-                op.matches(raw.cmp(bound))
-            });
-        }
-        return;
-    }
     let mut row_buffer = [0u8; 64];
     assert!(
         usize::from(skeleton.total_len()) <= row_buffer.len(),
@@ -694,7 +665,104 @@ fn filter_compare_direct_skeleton(
             }
         });
     });
-    patch_filter_exceptions(exceptions, active_rows, output_bitmap, |raw| {
-        op.matches(raw.cmp(bound))
-    });
+}
+
+/// Per-anchor range verdicts of a `PrefixDictionary` frame: 0 = reject, 1 = accept,
+/// 2 = undecided (decode the row), 3 = the anchor equals the bound, so the row length decides
+/// (`Le`/`Gt`).
+#[inline]
+fn filter_compare_prefix_verdicts(prefix_frame: &PrefixFrame, query: RangeQuery<'_>) -> [u8; 256] {
+    let RangeQuery { op, bound } = query;
+    let mut anchor_verdicts = [2u8; 256];
+    assert!(
+        prefix_frame.anchors.count() <= anchor_verdicts.len(),
+        "a PrefixDictionary row stores its anchor id in one byte"
+    );
+    for (anchor_index, slot) in anchor_verdicts
+        .iter_mut()
+        .take(prefix_frame.anchors.count())
+        .enumerate()
+    {
+        let anchor_slice = prefix_frame.anchors.slice(anchor_index);
+        let common_len = anchor_slice.len().min(bound.len());
+        *slot = match anchor_slice[..common_len].cmp(&bound[..common_len]) {
+            Ordering::Less => u8::from(op.matches(Ordering::Less)),
+            Ordering::Greater => u8::from(op.matches(Ordering::Greater)),
+            Ordering::Equal if anchor_slice.len() > bound.len() => {
+                u8::from(op.matches(Ordering::Greater))
+            }
+            Ordering::Equal if anchor_slice.len() == bound.len() => match op {
+                RangeOp::Lt => 0,
+                RangeOp::Ge => 1,
+                RangeOp::Le | RangeOp::Gt => 3,
+            },
+            Ordering::Equal => 2,
+        };
+    }
+    anchor_verdicts
+}
+
+/// `Direct` `Symbol` range filter: per-symbol verdicts decide most rows from their first token.
+fn filter_compare_direct_symbol(
+    stream: SymbolStream<'_>,
+    row_out_offsets: &[u32],
+    query: RangeQuery<'_>,
+    active_rows: ActiveRows<'_>,
+    output_bitmap: &mut [u64],
+) {
+    let RangeQuery { op, bound } = query;
+    let less_matches = op.matches(Ordering::Less);
+    let SymbolStream {
+        symbol_table,
+        payload,
+        ..
+    } = stream;
+    let verdicts = match op {
+        RangeOp::Lt => symbol_table.build_lt_verdicts(bound),
+        RangeOp::Le => symbol_table.build_le_verdicts(bound),
+        RangeOp::Gt => symbol_table.build_gt_verdicts(bound),
+        RangeOp::Ge => symbol_table.build_ge_verdicts(bound),
+    };
+    scan_symbol_verdicts(
+        stream,
+        TokenVerdicts::first(&verdicts),
+        active_rows,
+        output_bitmap,
+        |row_index| (row_len(row_out_offsets, row_index) == 0).then_some(less_matches),
+        |tokens| {
+            op.matches(symbol_early_exit_compare(
+                symbol_table,
+                payload,
+                tokens,
+                bound,
+            ))
+        },
+    );
+}
+
+/// Skeleton range filter when every row's first byte is the same constant and differs from the
+/// bound's first byte: that byte decides every row, and only exception rows can differ.
+fn filter_compare_direct_skeleton_constant_first(
+    constant_first_byte: u8,
+    query: RangeQuery<'_>,
+    exceptions: Option<&RadixExceptions>,
+    active_rows: ActiveRows<'_>,
+    output_bitmap: &mut [u64],
+) {
+    let RangeQuery { op, bound } = query;
+    let first_bound_byte = bound[0];
+    if op.matches(constant_first_byte.cmp(&first_bound_byte)) {
+        active_rows.fill(output_bitmap);
+        if let Some(exception_store) = exceptions {
+            for (row_index, raw) in exception_store.iter() {
+                if active_rows.contains(row_index) && !op.matches(raw.cmp(bound)) {
+                    clear_bit(output_bitmap, row_index);
+                }
+            }
+        }
+    } else {
+        patch_filter_exceptions(exceptions, active_rows, output_bitmap, |raw| {
+            op.matches(raw.cmp(bound))
+        });
+    }
 }
