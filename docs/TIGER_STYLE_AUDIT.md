@@ -100,28 +100,36 @@ library long lines +1 (a re-indented `.expect` message), and no added `#[allow]`
 `max_*`/`MAX_*` rows were not re-measured, since the deduplicating greps used here do not match
 the earlier method. The `saturating_*` and integer-division rows are plain counts with the listed
 commands.
+"After P12/13" is `main` after the Phase 12 and 13 commits (through the tracker commit), measured
+with the same scripts as After P10. Every library and test line now fits 100 columns, and the
+`line_width` integration test keeps it that way. The same scripts give the same counts at the pre-P12
+commit `129c098` except: `if` lines with `&&`/`||` -1 (`packed_u8_group_eq_mask` was extracted to keep
+`filter_id_eq_whole_dictionary_u8` under 70 lines), and integer divisions +1 (the new
+`BIGRAM_FILTER_BITS / 64` array length). The assert script counts 364 at `129c098` as well, so the
+After-P10 value of 359 came from a slightly different script. The `#[allow]` and `max_*`/`MAX_*`
+rows were not re-measured: the deduplicating greps used here do not match the earlier method.
 
-| Metric | Baseline | After P1 | After P2 | After P3 | After P4 | After P5 | After P6 | After P7 | After P8 | After P9 | After P10 | Target | How to measure |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
-| Runtime asserts in library code | 6 (5 debug-only) | 22 (6 debug-only) + 11 `.expect` | 136 (4 debug-only) + 19 `.expect` | 149 (4 debug-only) + 30 `.expect` | — | — | — | 463 (3 debug-only) + 35 `.expect` | — | — | 359 (3 debug-only) + 33 `.expect` | ≥ 2 × non-trivial fn count, on average | `grep -rcE '\b(debug_)?assert(_eq\|_ne)?!'`, excluding test modules |
-| Library functions | 758 | — | — | — | — | — | — | — | — | — | — | — | |
-| Functions over 70 lines | 68 | 57 | 61 | 61 | — | — | 56 | 0 | — | 6 (P7.05) | 0 | 0 | `CLIPPY_CONF_DIR=.clippy-strict cargo clippy -p frse -p frse-arrow --lib -- -W clippy::too_many_lines` |
-| Functions with ≥ 7 parameters | 26 | 43 | 43 | 43 | — | — | 0 | 0 | — | 0 | 0 | 0 | `CLIPPY_CONF_DIR=.clippy-strict cargo clippy -p frse -p frse-arrow --lib -- -W clippy::too_many_arguments` |
-| Structs with `usize` fields | 25 | — (P4.01) | — | — | 0 | — | 2 (P4.10) | 0 | — | — | — | 0 | P4.01 list |
-| Possibly truncating, wrapping, or sign-losing casts | 269 | 266 | 261 | 260 | 0 | — | 0 | — | — | 0 | 0 | 0 | `cargo clippy -p frse -p frse-arrow --lib -- -W clippy::cast_possible_truncation -W clippy::cast_possible_wrap -W clippy::cast_sign_loss` |
-| Integer divisions without stated intent | 57 | 57 | — | — | 62 (audited) | — | — | — | — | — | 56 | 0 (audited in P4.03) | `-W clippy::integer_division` |
-| Shadowed bindings (`unrelated` / `reuse`) | 6 / 44 | 6 / 47 | — | — | — | — | — | — | — | 0 / 44 | 0 / 44 | 0 / confusing sites cleaned | `-W clippy::shadow_unrelated` (`-W clippy::shadow_reuse` for audit only) |
-| `if` lines with `&&` or `\|\|` | 185 | 186 | — | — | — | — | — | — | 124 | 124 | 124 | Only commented short-circuit bounds checks or simple 2-term guards | P8 table |
-| `else if` | 75 | 75 | 76 | 76 | — | — | — | — | 46 | 46 | 47 | Every chain ends in a considered `else` (or `match`) | P8 table |
-| `if !` | 105 | 105 | — | — | — | — | — | — | 100 | 102 | 102 | Early-return guards and justified checks only | P8 table |
-| `saturating_*` calls | 37 | 37 | 36 | 11 (all commented) | — | — | — | — | — | — | 7 | Each one commented, or 0 | P3 list |
-| `unwrap_or*` / `.ok()` / `let _ =` | 40 | 33 | 32 | 23 (all commented or `?`) | — | — | — | — | — | — | 24 | Each one commented, or 0 | P3 list |
-| Bare `unreachable!()` (no message) | 22 | 22 | 0 | 0 | — | — | 0 | — | — | 0 | 0 | 0 | `grep -rn 'unreachable!()'` |
-| Lines over 100 columns (library) | 112 (99 comments, 13 code) | 107 | 108 | 106 | — | 84 | 82 | — | — | — | 76 | 0 | `awk 'length > 100'` |
-| Lines over 100 columns (tests) | 71 | 71 | 71 | 71 | — | 70 | 70 | — | — | — | 70 | 0 | Same |
-| Qualifier-first `max_*`/`min_*` identifiers | 50 | 48 | — | — | — | 4 (all wire-spec `max_len` in `detail:` strings) | — | — | — | — | — | 0 | `grep -oE '\b(max\|min)_[a-z0-9_]+'` |
-| Qualifier-first `MAX_*`/`MIN_*` constants | 15 | 15 | 16 | 16 | — | 0 (the regex reports 16, all `SYMBOLS_MAX_RANGE` / `SYMBOLS_MAX_DEFAULT`) | — | — | — | — | — | 0 | `grep -oE '\b[A-Z0-9_]*(MAX\|MIN)_[A-Z0-9_]+'` |
-| `#[allow(..)]` in library code | 3 | 3 | 3 | 3 | 4 | 5 (unchanged; the command counts 5 at `0e97642`) | 5 | 2 | — | — | 2 | 0 | `grep -rn '#\[allow'` |
+| Metric | Baseline | After P1 | After P2 | After P3 | After P4 | After P5 | After P6 | After P7 | After P8 | After P9 | After P10 | After P12/13 | Target | How to measure |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| Runtime asserts in library code | 6 (5 debug-only) | 22 (6 debug-only) + 11 `.expect` | 136 (4 debug-only) + 19 `.expect` | 149 (4 debug-only) + 30 `.expect` | — | — | — | 463 (3 debug-only) + 35 `.expect` | — | — | 359 (3 debug-only) + 33 `.expect` | 364 (3 debug-only) + 33 `.expect` | ≥ 2 × non-trivial fn count, on average | `grep -rcE '\b(debug_)?assert(_eq\|_ne)?!'`, excluding test modules |
+| Library functions | 758 | — | — | — | — | — | — | — | — | — | — | — | — | |
+| Functions over 70 lines | 68 | 57 | 61 | 61 | — | — | 56 | 0 | — | 6 (P7.05) | 0 | 0 | 0 | `CLIPPY_CONF_DIR=.clippy-strict cargo clippy -p frse -p frse-arrow --lib -- -W clippy::too_many_lines` |
+| Functions with ≥ 7 parameters | 26 | 43 | 43 | 43 | — | — | 0 | 0 | — | 0 | 0 | 0 | 0 | `CLIPPY_CONF_DIR=.clippy-strict cargo clippy -p frse -p frse-arrow --lib -- -W clippy::too_many_arguments` |
+| Structs with `usize` fields | 25 | — (P4.01) | — | — | 0 | — | 2 (P4.10) | 0 | — | — | — | — | 0 | P4.01 list |
+| Possibly truncating, wrapping, or sign-losing casts | 269 | 266 | 261 | 260 | 0 | — | 0 | — | — | 0 | 0 | 0 | 0 | `cargo clippy -p frse -p frse-arrow --lib -- -W clippy::cast_possible_truncation -W clippy::cast_possible_wrap -W clippy::cast_sign_loss` |
+| Integer divisions without stated intent | 57 | 57 | — | — | 62 (audited) | — | — | — | — | — | 56 | 57 | 0 (audited in P4.03) | `-W clippy::integer_division` |
+| Shadowed bindings (`unrelated` / `reuse`) | 6 / 44 | 6 / 47 | — | — | — | — | — | — | — | 0 / 44 | 0 / 44 | 0 / 44 | 0 / confusing sites cleaned | `-W clippy::shadow_unrelated` (`-W clippy::shadow_reuse` for audit only) |
+| `if` lines with `&&` or `\|\|` | 185 | 186 | — | — | — | — | — | — | 124 | 124 | 124 | 123 | Only commented short-circuit bounds checks or simple 2-term guards | P8 table |
+| `else if` | 75 | 75 | 76 | 76 | — | — | — | — | 46 | 46 | 47 | 47 | Every chain ends in a considered `else` (or `match`) | P8 table |
+| `if !` | 105 | 105 | — | — | — | — | — | — | 100 | 102 | 102 | 102 | Early-return guards and justified checks only | P8 table |
+| `saturating_*` calls | 37 | 37 | 36 | 11 (all commented) | — | — | — | — | — | — | 7 | 7 | Each one commented, or 0 | P3 list |
+| `unwrap_or*` / `.ok()` / `let _ =` | 40 | 33 | 32 | 23 (all commented or `?`) | — | — | — | — | — | — | 24 | 24 | Each one commented, or 0 | P3 list |
+| Bare `unreachable!()` (no message) | 22 | 22 | 0 | 0 | — | — | 0 | — | — | 0 | 0 | 0 | 0 | `grep -rn 'unreachable!()'` |
+| Lines over 100 columns (library) | 112 (99 comments, 13 code) | 107 | 108 | 106 | — | 84 | 82 | — | — | — | 76 | 0 | 0 | `awk 'length > 100'` |
+| Lines over 100 columns (tests) | 71 | 71 | 71 | 71 | — | 70 | 70 | — | — | — | 70 | 0 | 0 | Same |
+| Qualifier-first `max_*`/`min_*` identifiers | 50 | 48 | — | — | — | 4 (all wire-spec `max_len` in `detail:` strings) | — | — | — | — | — | — | 0 | `grep -oE '\b(max\|min)_[a-z0-9_]+'` |
+| Qualifier-first `MAX_*`/`MIN_*` constants | 15 | 15 | 16 | 16 | — | 0 (the regex reports 16, all `SYMBOLS_MAX_RANGE` / `SYMBOLS_MAX_DEFAULT`) | — | — | — | — | — | — | 0 | `grep -oE '\b[A-Z0-9_]*(MAX\|MIN)_[A-Z0-9_]+'` |
+| `#[allow(..)]` in library code | 3 | 3 | 3 | 3 | 4 | 5 (unchanged; the command counts 5 at `0e97642`) | 5 | 2 | — | — | 2 | — | 0 | `grep -rn '#\[allow'` |
 
 ---
 
@@ -533,6 +541,11 @@ getters). Do the specific items first, then the per-file density pass (P2.09).
   | [x] | `util/crc32c.rs` | 3 | 0 |
   | [x] | `block/query/mod.rs` | 2 | 0 |
   | [x] | `util/mod.rs` | 1 | 0 |
+- [ ] **P2.10** *(Found in P12)* `SymbolTable::decode_checked` (`codecs/symbol/decode.rs`) returns
+  `CorruptBlock` "symbol payload decoded length does not match row length" when
+  `target.len() < expected_len`. Its only caller (`block/wire.rs`, compressed anchor tables) sizes
+  `target` to `expected_len + DECODE_BUFFER_PADDING`, so the branch is an internal invariant
+  reported as a wire error, and its text names the wrong cause. Make it an `assert!` with a reason.
 
 ## Phase 3: Silent fallbacks
 
@@ -1548,44 +1561,55 @@ and deferred (P10.07).
 *Suggested commits: 2 commits — (1) P12.01–P12.03, P12.05 (magic numbers, stale docs, comment style,
 `# Panics` docs); (2) P12.04 (100-column line wrapping + integration test).*
 
-- [ ] **P12.01** Magic numbers: name each one and comment why it has that value.
-  - [ ] `0x9E37_79B1` (Fibonacci hashing): `block/encode/select.rs:965`, `codecs/symbol/index.rs:47, 90`.
+- [x] **P12.01** Magic numbers: name each one and comment why it has that value. (6d059ee)
+  - [x] `0x9E37_79B1` (Fibonacci hashing): `block/encode/select.rs:965`, `codecs/symbol/index.rs:47, 90`.
     Use one named const.
-  - [ ] `block/encode/select.rs`: `.min(256)` (`:984`); holdout sizes 32 / 96 / 6 KiB / 8 / 16 (`:533-545`);
+  - [x] `block/encode/select.rs`: `.min(256)` (`:984`); holdout sizes 32 / 96 / 6 KiB / 8 / 16 (`:533-545`);
     the 95% ceiling (`:909`); front-coding thresholds `* 3` / `< 128` (`:583-584`; also
     `block/encode/anchor.rs:735`).
-  - [ ] `codecs/radix/encode.rs`: 92% (`:352`), 48 (`:355`), 95% (`:407`), 98% (`:584`), `< 3` and
+  - [x] `codecs/radix/encode.rs`: 92% (`:352`), 48 (`:355`), 95% (`:407`), 98% (`:584`), `< 3` and
     `len - 4` (`:607`), 24 / 256 / 3000 / 55 (`:472-474`), PFOR budgets `/16` and `/10` (`:96-97, 150-151`; P6.02).
-  - [ ] `codecs/symbol/train.rs`: `4 + 256 + 256 + total_raw` (`:457`), 1.2 (`:1007-1008`), 1.5 (`:1034`),
+  - [x] `codecs/symbol/train.rs`: `4 + 256 + 256 + total_raw` (`:457`), 1.2 (`:1007-1008`), 1.5 (`:1034`),
     6.0 (`:1094, 1099`), scratch capacities 48_000 / 8192 / 16_384 / 2048 (`:199-215`).
-  - [ ] `codecs/symbol/decode.rs:47` `lens & 31`.
-  - [ ] `block/decode/framed.rs`: thresholds of 32 vs 16 rows (`:169` vs `:625`), `total_tokens >= 64` (`:276`),
+  - [x] `codecs/symbol/decode.rs:47` `lens & 31`.
+  - [x] `block/decode/framed.rs`: thresholds of 32 vs 16 rows (`:169` vs `:625`), `total_tokens >= 64` (`:276`),
     and why the scratch limit leaves `2 × PADDING` of slack (`:1265`).
-  - [ ] `block/query/filter/contains.rs:100` (16); `block/query/filter/whole_dictionary.rs:158` (why the last
+  - [x] `block/query/filter/contains.rs:100` (16); `block/query/filter/whole_dictionary.rs:158` (why the last
     group is excluded: `quarter3.groups.start + 1 < end`); `block/query/scalar.rs:185-225` (why it falls back
     to a full decode when prefixes differ).
-  - [ ] `0x0F` / `0x3F` masks (`block/query/filter/prefix_suffix.rs:399, 460`; `block/query/filter/contains.rs:299`).
-  - [ ] `block/query/filter/compare.rs:349` uses raw verdict codes 0/1/2/3 plus a comment, though a
+    - The `quarter3.groups.start + 1 < end` check lives in `block/decode/whole_dictionary.rs`; the
+      comment went there.
+  - [x] `0x0F` / `0x3F` masks (`block/query/filter/prefix_suffix.rs:399, 460`; `block/query/filter/contains.rs:299`).
+  - [x] `block/query/filter/compare.rs:349` uses raw verdict codes 0/1/2/3 plus a comment, though a
     `Verdict` enum already exists. Extend the enum.
-  - [ ] `util/bytes.rs:308, 371` (the `<= 4` and `<= 8` cutoffs); `util/bytes.rs:187` (`// represents -1`
+    - Done differently (6d059ee): the codes are named `ANCHOR_VERDICT_*` `u8` constants. An enum
+      version cost `5_NaturalText` `lt` 7% (25.6 vs 27.5 GB/s, best of 7); with the named codes it
+      matches baseline.
+  - [x] `util/bytes.rs:308, 371` (the `<= 4` and `<= 8` cutoffs); `util/bytes.rs:187` (`// represents -1`
     should be a full sentence explaining the wrapping trick).
-  - [ ] `util/crc32c.rs:4, 37` (`REVERSED_POLYNOMIAL` and `TABLES` have no docs).
-  - [ ] `frse-arrow/lib.rs:498` `MAX_INLINE_VIEW_LEN = 12`: cite the Arrow view spec.
-- [ ] **P12.02** Stale or wrong comments and error messages.
-  - [ ] `docs/ARCHITECTURE.md:83` lists `validate_borrowed_validity` under `util/bitmap.rs`, but it lives
+  - [x] `util/crc32c.rs:4, 37` (`REVERSED_POLYNOMIAL` and `TABLES` have no docs).
+  - [x] `frse-arrow/lib.rs:498` `MAX_INLINE_VIEW_LEN = 12`: cite the Arrow view spec.
+- [x] **P12.02** Stale or wrong comments and error messages. (6d059ee)
+  - [x] `docs/ARCHITECTURE.md:83` lists `validate_borrowed_validity` under `util/bitmap.rs`, but it lives
     in `block/wire.rs:271`. `copy_validity_range` exists in both `util/bitmap.rs` and
     `block/decode/columnar.rs`: deduplicate the function, then the doc.
-  - [ ] `block/query/filter/compare.rs:139` says zone maps are "cached or wire-loaded", but they are never
+    - Not a duplicate: the `FrseBlock` method in `columnar.rs` wraps the `util/bitmap.rs` function.
+      Only the doc was wrong; `ARCHITECTURE.md` now lists each helper where it lives. The same pass
+      fixed the lib re-export list, `config.rs` contents, `util/wire.rs` names, `query/mod.rs` helper
+      names, and the `PrefixDictionary` row layout.
+  - [x] `block/query/filter/compare.rs:139` says zone maps are "cached or wire-loaded", but they are never
     on the wire.
-  - [ ] `sym_dict` in comments (`block/mod.rs:980`, `block/encode/select.rs:334`).
-  - [ ] Anchor-table errors say "symbol payload decoded length does not match row length" for a `>` bound
+  - [x] `sym_dict` in comments (`block/mod.rs:980`, `block/encode/select.rs:334`).
+  - [x] Anchor-table errors say "symbol payload decoded length does not match row length" for a `>` bound
     (`block/wire.rs:1048, 1197`).
-  - [ ] `Sym8`/`Sym12` in docs (P5.04).
-- [ ] **P12.03** Comment style: full sentences, a capital letter, and a trailing period.
-  - [ ] Missing periods: `CompareOp` variant docs (`block/mod.rs:359-369`) and several field docs (sweep each file).
-  - [ ] Exclamation marks and informal fragments: `block/decode/columnar.rs:141` "(no per-row dispatch!)",
+  - [x] `Sym8`/`Sym12` in docs (P5.04).
+- [x] **P12.03** Comment style: full sentences, a capital letter, and a trailing period. (6d059ee)
+  - [x] Missing periods: `CompareOp` variant docs (`block/mod.rs:359-369`) and several field docs (sweep each file).
+  - [x] Exclamation marks and informal fragments: `block/decode/columnar.rs:141` "(no per-row dispatch!)",
     `block/query/prune.rs:196-197`, `block/decode/framed.rs:1181` "(~1 ns)".
-- [ ] **P12.04** Lines over 100 columns. rustfmt doesn't wrap comments on stable, so wrap them by hand.
+- [x] **P12.04** Lines over 100 columns. rustfmt doesn't wrap comments on stable, so wrap them by hand.
+  (2e409ab) Every library and test line fits; `tests/integration/line_width.rs` checks `src`, `tests`
+  and `frse-arrow/src` (benches stay out of scope, per NA.02).
   - Library code lines (13): `errors.rs:107`; `block/decode/columnar.rs:232, 252, 312`;
     `block/query/filter/whole_dictionary.rs:37, 55, 56, 57, 58, 59, 84`; `block/query/filter/contains.rs:389`;
     `codecs/radix/mod.rs:675` (test module). Break up the expressions; rustfmt gives up on them.
@@ -1602,10 +1626,11 @@ and deferred (P10.07).
     `wire_golden.rs` 5, `columnar_io.rs` 5, `query_surface.rs` 4, `nullability.rs` 4,
     `property_differential.rs` 3, `row_bounds.rs` 1, `main.rs` 1 (all under `crates/frse/tests/integration/`).
     Long string fixtures can use `concat!` or `\` continuation.
-  - [ ] Add a CI check as a submodule under `crates/frse/tests/integration/` (wired from
+  - [x] Add a CI check as a submodule under `crates/frse/tests/integration/` (wired from
     `tests/integration/main.rs` per `AGENTS.md`), since rustfmt cannot wrap comments on stable.
-- [ ] **P12.05** Public functions that can panic after Phase 2 get a `# Panics` section. Enable
-  `clippy::missing_panics_doc` in P14.01.
+- [x] **P12.05** Public functions that can panic after Phase 2 get a `# Panics` section. Enable
+  `clippy::missing_panics_doc` in P14.01. (6d059ee) All 12 functions the lint flagged are
+  documented; the lint has no hits left.
 
 ## Phase 13: File and type layout
 
@@ -1614,23 +1639,27 @@ and deferred (P10.07).
 Order: the main public types and entry points come first; within a type, fields, then nested
 types, then methods; helpers sit below their callers.
 
-- [ ] **P13.01** Reorder definitions to match top-down layout:
-  - [ ] `block/mod.rs`: `FrseBlock` (`:966`) comes after about 600 lines of helper types.
-  - [ ] `block/encode/select.rs`: the entry point `select_anchor_mode` (`:804`) is near the bottom.
-  - [ ] `block/block_ref.rs`: `FrseBlockRef` comes after the private `BorrowedMetadata`.
-  - [ ] `block/decode/framed.rs`: `decode_framed` (`:486`) comes after about 480 lines of helpers;
+- [x] **P13.01** Reorder definitions to match top-down layout: (0a95e7e) Pure moves; bench geomean
+  -0.15% (`7_Utf8Multibyte` `sw` is bimodal in both builds; best of 12 is 374.3 base vs 393.4).
+  - [x] `block/mod.rs`: `FrseBlock` (`:966`) comes after about 600 lines of helper types.
+  - [x] `block/encode/select.rs`: the entry point `select_anchor_mode` (`:804`) is near the bottom.
+  - [x] `block/block_ref.rs`: `FrseBlockRef` comes after the private `BorrowedMetadata`.
+  - [x] `block/decode/framed.rs`: `decode_framed` (`:486`) comes after about 480 lines of helpers;
     `StitchQuarter` (`:1173`) is far from `Quarter` (`:78`).
-  - [ ] `block/decode/columnar.rs`: the public `impl FrseBlock` is at `:349`.
-  - [ ] `codecs/mini_block.rs`: the `MiniBlockIds` struct is at `:50` but its `impl` starts at `:524`.
-  - [ ] `codecs/symbol/train.rs`: the entry points (`:263`) come after helpers; `TrainContext` (`:421`) is
+  - [x] `block/decode/columnar.rs`: the public `impl FrseBlock` is at `:349`.
+  - [x] `codecs/mini_block.rs`: the `MiniBlockIds` struct is at `:50` but its `impl` starts at `:524`.
+  - [x] `codecs/symbol/train.rs`: the entry points (`:263`) come after helpers; `TrainContext` (`:421`) is
     defined after its use (`:338`).
-  - [ ] `codecs/symbol/decode.rs`: private helpers (`:13-130`) come before the public `impl`.
-  - [ ] `codecs/symbol/index.rs`: the main type `PhraseIndex` (`:152`) is last.
-  - [ ] `util/wire.rs`: `SPARSE_GROUP_BW_TAG` (`:255`) is defined mid-file, not with `PACKED_GROUP_SIZE`.
-  - [ ] `util/bytes.rs`: the public entry `find_substring_pos` (`:296`) comes after private helpers.
-  - [ ] `config.rs`: private tuning constants come before the public `CodecConfig`.
-- [ ] **P13.02** *(Deferred / optional)* `SkeletonTemplate` (about 400 bytes) is returned by value and
+  - [x] `codecs/symbol/decode.rs`: private helpers (`:13-130`) come before the public `impl`.
+  - [x] `codecs/symbol/index.rs`: the main type `PhraseIndex` (`:152`) is last.
+  - [x] `util/wire.rs`: `SPARSE_GROUP_BW_TAG` (`:255`) is defined mid-file, not with `PACKED_GROUP_SIZE`.
+  - [x] `util/bytes.rs`: the public entry `find_substring_pos` (`:296`) comes after private helpers.
+  - [x] `config.rs`: private tuning constants come before the public `CodecConfig`.
+- WONTFIX **P13.02** *(Deferred / optional)* `SkeletonTemplate` (about 400 bytes) is returned by value and
   then boxed (`codecs/radix/encode.rs:360-364`); the 16-field `AnchorSample` is returned by value.
+  Both are built once per block on the encode path (`discover_skeleton` and `collect_anchor_sample`),
+  so the copy is a few hundred bytes next to a full-block sample scan. Boxing earlier would not remove
+  it either: `Box::new` still builds the value on the stack and moves it. Nothing to measure.
 
 ## Phase 14: Turn on the lints and verify
 
