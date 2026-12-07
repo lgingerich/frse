@@ -286,10 +286,10 @@ impl FrseBlockArrowExt for FrseBlock {
         let mut data = Vec::new();
         let mut offsets = Vec::new();
         self.decode_all(&mut data, &mut offsets);
-        let offset_buf = u32_offsets_to_i32(offsets, data.len())?;
+        let offset_buffer = u32_offsets_to_i32(offsets, data.len())?;
         let nulls = build_arrow_nulls(self.validity_bitmap(), self.row_count() as usize);
         Ok(StringArray::try_new(
-            offset_buf,
+            offset_buffer,
             Buffer::from_vec(data),
             nulls,
         )?)
@@ -299,10 +299,10 @@ impl FrseBlockArrowExt for FrseBlock {
         let mut data = Vec::new();
         let mut offsets = Vec::new();
         self.decode_all(&mut data, &mut offsets);
-        let offset_buf = u32_offsets_to_i64(offsets);
+        let offset_buffer = u32_offsets_to_i64(offsets);
         let nulls = build_arrow_nulls(self.validity_bitmap(), self.row_count() as usize);
         Ok(LargeStringArray::try_new(
-            offset_buf,
+            offset_buffer,
             Buffer::from_vec(data),
             nulls,
         )?)
@@ -312,10 +312,10 @@ impl FrseBlockArrowExt for FrseBlock {
         let mut data = Vec::new();
         let mut offsets = Vec::new();
         self.decode_all(&mut data, &mut offsets);
-        let offset_buf = u32_offsets_to_i32(offsets, data.len())?;
+        let offset_buffer = u32_offsets_to_i32(offsets, data.len())?;
         let nulls = build_arrow_nulls(self.validity_bitmap(), self.row_count() as usize);
         Ok(BinaryArray::try_new(
-            offset_buf,
+            offset_buffer,
             Buffer::from_vec(data),
             nulls,
         )?)
@@ -325,10 +325,10 @@ impl FrseBlockArrowExt for FrseBlock {
         let mut data = Vec::new();
         let mut offsets = Vec::new();
         self.decode_all(&mut data, &mut offsets);
-        let offset_buf = u32_offsets_to_i64(offsets);
+        let offset_buffer = u32_offsets_to_i64(offsets);
         let nulls = build_arrow_nulls(self.validity_bitmap(), self.row_count() as usize);
         Ok(LargeBinaryArray::try_new(
-            offset_buf,
+            offset_buffer,
             Buffer::from_vec(data),
             nulls,
         )?)
@@ -396,7 +396,7 @@ impl FrseBlockArrowExt for FrseBlock {
         let mut data = Vec::new();
         let mut offsets = Vec::new();
         self.decode_range(range.clone(), &mut data, &mut offsets)?;
-        let offset_buf = u32_offsets_to_i32(offsets, data.len())?;
+        let offset_buffer = u32_offsets_to_i32(offsets, data.len())?;
         let mut validity_bytes = Vec::new();
         let has_nulls = self.copy_validity_range(range.clone(), &mut validity_bytes)?;
         let nulls = if has_nulls {
@@ -405,7 +405,7 @@ impl FrseBlockArrowExt for FrseBlock {
             None
         };
         Ok(StringArray::try_new(
-            offset_buf,
+            offset_buffer,
             Buffer::from_vec(data),
             nulls,
         )?)
@@ -423,31 +423,31 @@ impl FrseBlockArrowExt for FrseBlock {
             .into());
         }
         let (raw_views, buffers) = if let Some(export) = self.as_whole_dictionary() {
-            let dict_bytes = export.dictionary_data();
-            if dict_bytes.len() > i32::MAX as usize {
+            let dictionary_bytes = export.dictionary_data();
+            if dictionary_bytes.len() > i32::MAX as usize {
                 return Err(CodecError::OffsetOverflow {
                     detail: "Arrow ByteView dictionary buffer exceeds i32::MAX",
                 }
                 .into());
             }
-            let dict_views = build_dictionary_views(&export);
+            let dictionary_views = build_dictionary_views(&export);
             let mut raw_views = Vec::with_capacity(range.len());
             let mut id_chunk = [0u32; 64];
-            let mut row_pos = range.start;
-            while row_pos < range.end {
+            let mut row_offset = range.start;
+            while row_offset < range.end {
                 // Saturating is exact here: the chunk end is clamped to `range.end` anyway.
-                let chunk_end = row_pos.saturating_add(64).min(range.end);
-                let chunk_len = (chunk_end - row_pos) as usize;
-                export.unpack_ids_range(row_pos..chunk_end, &mut id_chunk[..chunk_len])?;
+                let chunk_end = row_offset.saturating_add(64).min(range.end);
+                let chunk_len = (chunk_end - row_offset) as usize;
+                export.unpack_ids_range(row_offset..chunk_end, &mut id_chunk[..chunk_len])?;
                 for &dictionary_id in &id_chunk[..chunk_len] {
-                    raw_views.push(dict_views[dictionary_id as usize]);
+                    raw_views.push(dictionary_views[dictionary_id as usize]);
                 }
-                row_pos = chunk_end;
+                row_offset = chunk_end;
             }
-            let buffers = if dict_bytes.is_empty() {
+            let buffers = if dictionary_bytes.is_empty() {
                 Vec::new()
             } else {
-                vec![Buffer::from_slice_ref(dict_bytes)]
+                vec![Buffer::from_slice_ref(dictionary_bytes)]
             };
             (raw_views, buffers)
         } else {
@@ -486,7 +486,7 @@ impl FrseBlockArrowExt for FrseBlock {
         let mut data = Vec::new();
         let mut offsets = Vec::new();
         self.decode_indices(indices, &mut data, &mut offsets)?;
-        let offset_buf = u32_offsets_to_i32(offsets, data.len())?;
+        let offset_buffer = u32_offsets_to_i32(offsets, data.len())?;
         let mut validity_bytes = Vec::new();
         let has_nulls = self.copy_validity_indices(indices, &mut validity_bytes)?;
         let nulls = if has_nulls {
@@ -495,7 +495,7 @@ impl FrseBlockArrowExt for FrseBlock {
             None
         };
         Ok(StringArray::try_new(
-            offset_buf,
+            offset_buffer,
             Buffer::from_vec(data),
             nulls,
         )?)
@@ -506,30 +506,30 @@ impl FrseBlockArrowExt for FrseBlock {
         indices: &[u32],
     ) -> Result<StringViewArray, FrseArrowError> {
         let (raw_views, buffers) = if let Some(export) = self.as_whole_dictionary() {
-            let dict_bytes = export.dictionary_data();
-            if dict_bytes.len() > i32::MAX as usize {
+            let dictionary_bytes = export.dictionary_data();
+            if dictionary_bytes.len() > i32::MAX as usize {
                 return Err(CodecError::OffsetOverflow {
                     detail: "Arrow ByteView dictionary buffer exceeds i32::MAX",
                 }
                 .into());
             }
-            let num_rows = self.row_count();
-            for &row_idx in indices {
-                if row_idx >= num_rows {
-                    return Err(RowError::IdOutOfBounds { id: row_idx }.into());
+            let row_count = self.row_count();
+            for &row_index in indices {
+                if row_index >= row_count {
+                    return Err(RowError::IdOutOfBounds { id: row_index }.into());
                 }
             }
-            let dict_views = build_dictionary_views(&export);
+            let dictionary_views = build_dictionary_views(&export);
             let mut raw_views = Vec::with_capacity(indices.len());
-            for &row_idx in indices {
-                let dictionary_id = export.id_at(row_idx)? as usize;
-                raw_views.push(dict_views[dictionary_id]);
+            for &row_index in indices {
+                let dictionary_id = export.id_at(row_index)? as usize;
+                raw_views.push(dictionary_views[dictionary_id]);
             }
             assert_eq!(raw_views.len(), indices.len(), "one view per index");
-            let buffers = if dict_bytes.is_empty() {
+            let buffers = if dictionary_bytes.is_empty() {
                 Vec::new()
             } else {
-                vec![Buffer::from_slice_ref(dict_bytes)]
+                vec![Buffer::from_slice_ref(dictionary_bytes)]
             };
             (raw_views, buffers)
         } else {
@@ -571,10 +571,10 @@ impl FrseBlockArrowExt for FrseBlock {
 
 const VIEW_INLINE_LEN_MAX: usize = 12;
 
-/// View of `data[start..end]` in Arrow buffer `buf_index`; `start`/`end` are the `u32` offsets
+/// View of `data[start..end]` in Arrow buffer `buffer_index`; `start`/`end` are the `u32` offsets
 /// FRSE already produced, so the view length needs no narrowing.
 #[inline]
-fn encode_byte_view(data: &[u8], buf_index: u32, start: u32, end: u32) -> u128 {
+fn encode_byte_view(data: &[u8], buffer_index: u32, start: u32, end: u32) -> u128 {
     assert!(start <= end, "decoded offsets are non-decreasing");
     assert!(
         end as usize <= data.len(),
@@ -587,7 +587,7 @@ fn encode_byte_view(data: &[u8], buf_index: u32, start: u32, end: u32) -> u128 {
         raw[4..4 + bytes.len()].copy_from_slice(bytes);
     } else {
         raw[4..8].copy_from_slice(&bytes[0..4]);
-        raw[8..12].copy_from_slice(&buf_index.to_le_bytes());
+        raw[8..12].copy_from_slice(&buffer_index.to_le_bytes());
         raw[12..16].copy_from_slice(&start.to_le_bytes());
     }
     u128::from_le_bytes(raw)
@@ -603,12 +603,12 @@ fn build_dictionary_views(export: &WholeDictionaryExport<'_>) -> Vec<u128> {
         "the dictionary has one offset per entry plus the end"
     );
     let mut views = Vec::with_capacity(dictionary_count);
-    for entry_idx in 0..dictionary_count {
+    for entry_index in 0..dictionary_count {
         views.push(encode_byte_view(
             data,
             0,
-            offsets[entry_idx],
-            offsets[entry_idx + 1],
+            offsets[entry_index],
+            offsets[entry_index + 1],
         ));
     }
     views
@@ -620,12 +620,12 @@ fn build_views_from_u32_offsets(data: &[u8], offsets: &[u32]) -> Vec<u128> {
         .checked_sub(1)
         .expect("decoded row offsets are a prefix-sum array that starts with offsets[0]");
     let mut views = Vec::with_capacity(row_count);
-    for row_idx in 0..row_count {
+    for row_index in 0..row_count {
         views.push(encode_byte_view(
             data,
             0,
-            offsets[row_idx],
-            offsets[row_idx + 1],
+            offsets[row_index],
+            offsets[row_index + 1],
         ));
     }
     assert_eq!(views.len(), row_count, "one view per decoded row");
@@ -634,32 +634,36 @@ fn build_views_from_u32_offsets(data: &[u8], offsets: &[u32]) -> Vec<u128> {
 
 fn build_block_views(block: &FrseBlock) -> Result<(Vec<u128>, Vec<Buffer>), CodecError> {
     if let Some(export) = block.as_whole_dictionary() {
-        let dict_bytes = export.dictionary_data();
-        if dict_bytes.len() > i32::MAX as usize {
+        let dictionary_bytes = export.dictionary_data();
+        if dictionary_bytes.len() > i32::MAX as usize {
             return Err(CodecError::OffsetOverflow {
                 detail: "Arrow ByteView dictionary buffer exceeds i32::MAX",
             });
         }
-        let dict_views = build_dictionary_views(&export);
-        let num_rows = export.row_count();
-        let mut raw_views = Vec::with_capacity(num_rows as usize);
+        let dictionary_views = build_dictionary_views(&export);
+        let row_count = export.row_count();
+        let mut raw_views = Vec::with_capacity(row_count as usize);
         let mut id_chunk = [0u32; 64];
-        let mut row_pos = 0u32;
-        while row_pos < num_rows {
-            // Saturating is exact here: the chunk end is clamped to `num_rows` anyway.
-            let chunk_end = row_pos.saturating_add(64).min(num_rows);
-            let chunk_len = (chunk_end - row_pos) as usize;
-            export.unpack_ids_range(row_pos..chunk_end, &mut id_chunk[..chunk_len])?;
+        let mut row_offset = 0u32;
+        while row_offset < row_count {
+            // Saturating is exact here: the chunk end is clamped to `row_count` anyway.
+            let chunk_end = row_offset.saturating_add(64).min(row_count);
+            let chunk_len = (chunk_end - row_offset) as usize;
+            export.unpack_ids_range(row_offset..chunk_end, &mut id_chunk[..chunk_len])?;
             for &dictionary_id in &id_chunk[..chunk_len] {
-                raw_views.push(dict_views[dictionary_id as usize]);
+                raw_views.push(dictionary_views[dictionary_id as usize]);
             }
-            row_pos = chunk_end;
+            row_offset = chunk_end;
         }
-        assert_eq!(raw_views.len(), num_rows as usize, "one view per block row");
-        let buffers = if dict_bytes.is_empty() {
+        assert_eq!(
+            raw_views.len(),
+            row_count as usize,
+            "one view per block row"
+        );
+        let buffers = if dictionary_bytes.is_empty() {
             Vec::new()
         } else {
-            vec![Buffer::from_slice_ref(dict_bytes)]
+            vec![Buffer::from_slice_ref(dictionary_bytes)]
         };
         return Ok((raw_views, buffers));
     }
@@ -687,25 +691,25 @@ fn build_block_views(block: &FrseBlock) -> Result<(Vec<u128>, Vec<Buffer>), Code
 }
 
 fn extract_arrow_validity(nulls: Option<&NullBuffer>, len: usize) -> Option<Vec<u8>> {
-    let null_buf = nulls?;
+    let null_buffer = nulls?;
     assert_eq!(
-        null_buf.len(),
+        null_buffer.len(),
         len,
         "an Arrow array's null buffer has one bit per element"
     );
-    if null_buf.null_count() == 0 {
+    if null_buffer.null_count() == 0 {
         return None;
     }
-    let inner = null_buf.inner();
+    let inner = null_buffer.inner();
     if inner.offset() == 0 {
         let byte_len = len.div_ceil(8);
         return Some(inner.values()[..byte_len].to_vec());
     }
     let byte_len = len.div_ceil(8);
     let mut packed = vec![0u8; byte_len];
-    for row_idx in 0..len {
-        if null_buf.is_valid(row_idx) {
-            packed[row_idx / 8] |= 1u8 << (row_idx % 8);
+    for row_index in 0..len {
+        if null_buffer.is_valid(row_index) {
+            packed[row_index / 8] |= 1u8 << (row_index % 8);
         }
     }
     Some(packed)
@@ -718,8 +722,8 @@ fn build_arrow_nulls(validity: Option<&[u8]>, len: usize) -> Option<NullBuffer> 
         len.div_ceil(8),
         "FRSE validity bitmaps hold exactly one bit per row"
     );
-    let boolean_buf = BooleanBuffer::new(Buffer::from_slice_ref(validity_bytes), 0, len);
-    Some(NullBuffer::new(boolean_buf))
+    let boolean_buffer = BooleanBuffer::new(Buffer::from_slice_ref(validity_bytes), 0, len);
+    Some(NullBuffer::new(boolean_buffer))
 }
 
 fn u32_offsets_to_i32(offsets: Vec<u32>, data_len: usize) -> Result<OffsetBuffer<i32>, CodecError> {
@@ -766,13 +770,13 @@ mod tests {
 
         // 1. Nullable StringArray, including a sliced array with non-zero NullBuffer bit offset.
         let base_values: Vec<Option<String>> = (0..120usize)
-            .map(|row_idx| match row_idx % 7 {
+            .map(|row_index| match row_index % 7 {
                 0 => None,
                 1 => Some(String::new()),
                 2 => Some("short".to_string()),
                 _ => Some(format!(
-                    "https://arrow.example.org/v1/partition={:02}/item_{row_idx:04}",
-                    row_idx % 5
+                    "https://arrow.example.org/v1/partition={:02}/item_{row_index:04}",
+                    row_index % 5
                 )),
             })
             .collect();
@@ -784,15 +788,18 @@ mod tests {
         let decoded_large_strings = block.to_large_string_array().unwrap();
         let decoded_string_views = block.to_string_view_array().unwrap();
         assert_eq!(decoded_strings.len(), 100);
-        for row_idx in 0..100 {
-            let expected = base_values[5 + row_idx].as_deref();
-            assert_eq!(decoded_strings.is_valid(row_idx), expected.is_some());
-            assert_eq!(decoded_large_strings.is_valid(row_idx), expected.is_some());
-            assert_eq!(decoded_string_views.is_valid(row_idx), expected.is_some());
-            if let Some(expected_str) = expected {
-                assert_eq!(decoded_strings.value(row_idx), expected_str);
-                assert_eq!(decoded_large_strings.value(row_idx), expected_str);
-                assert_eq!(decoded_string_views.value(row_idx), expected_str);
+        for row_index in 0..100 {
+            let expected = base_values[5 + row_index].as_deref();
+            assert_eq!(decoded_strings.is_valid(row_index), expected.is_some());
+            assert_eq!(
+                decoded_large_strings.is_valid(row_index),
+                expected.is_some()
+            );
+            assert_eq!(decoded_string_views.is_valid(row_index), expected.is_some());
+            if let Some(expected_string) = expected {
+                assert_eq!(decoded_strings.value(row_index), expected_string);
+                assert_eq!(decoded_large_strings.value(row_index), expected_string);
+                assert_eq!(decoded_string_views.value(row_index), expected_string);
             }
         }
 
@@ -804,21 +811,21 @@ mod tests {
             let expected = base_values[5 + 7 + offset].as_deref();
             assert_eq!(range_strings.is_valid(offset), expected.is_some());
             assert_eq!(range_views.is_valid(offset), expected.is_some());
-            if let Some(expected_str) = expected {
-                assert_eq!(range_strings.value(offset), expected_str);
-                assert_eq!(range_views.value(offset), expected_str);
+            if let Some(expected_string) = expected {
+                assert_eq!(range_strings.value(offset), expected_string);
+                assert_eq!(range_views.value(offset), expected_string);
             }
         }
         let take_indices = [99u32, 0, 2, 7, 2, 50];
         let taken_strings = block.take_to_string_array(&take_indices).unwrap();
         let taken_views = block.take_to_string_view_array(&take_indices).unwrap();
-        for (pos, &row_idx) in take_indices.iter().enumerate() {
-            let expected = base_values[5 + row_idx as usize].as_deref();
-            assert_eq!(taken_strings.is_valid(pos), expected.is_some());
-            assert_eq!(taken_views.is_valid(pos), expected.is_some());
-            if let Some(expected_str) = expected {
-                assert_eq!(taken_strings.value(pos), expected_str);
-                assert_eq!(taken_views.value(pos), expected_str);
+        for (position, &row_index) in take_indices.iter().enumerate() {
+            let expected = base_values[5 + row_index as usize].as_deref();
+            assert_eq!(taken_strings.is_valid(position), expected.is_some());
+            assert_eq!(taken_views.is_valid(position), expected.is_some());
+            if let Some(expected_string) = expected {
+                assert_eq!(taken_strings.value(position), expected_string);
+                assert_eq!(taken_views.value(position), expected_string);
             }
         }
 
@@ -846,10 +853,10 @@ mod tests {
         ));
         assert_eq!(binary_block.to_binary_array().unwrap(), binary_input);
         let binary_views = binary_block.to_binary_view_array().unwrap();
-        for (row_idx, expected) in binary_values.iter().enumerate() {
-            assert_eq!(binary_views.is_valid(row_idx), expected.is_some());
+        for (row_index, expected) in binary_values.iter().enumerate() {
+            assert_eq!(binary_views.is_valid(row_index), expected.is_some());
             if let Some(expected_bytes) = expected {
-                assert_eq!(binary_views.value(row_idx), *expected_bytes);
+                assert_eq!(binary_views.value(row_index), *expected_bytes);
             }
         }
         let large_binary_input = LargeBinaryArray::from(binary_values);
@@ -860,59 +867,62 @@ mod tests {
         );
 
         // 4. WholeDictionary direct DictionaryArray<UInt32Type> + zero-copy StringViewArray.
-        let mut dict_values: Vec<Option<&str>> = vec![Some("region_us_east_1_primary"); 64];
-        for row_idx in 0..136usize {
-            dict_values.push(match row_idx % 10 {
+        let mut dictionary_values: Vec<Option<&str>> = vec![Some("region_us_east_1_primary"); 64];
+        for row_index in 0..136usize {
+            dictionary_values.push(match row_index % 10 {
                 0 => None,
                 1 | 2 => Some("region_us_east_1_primary"),
                 3 | 4 => Some("region_eu_west_1_secondary"),
                 _ => Some("short"),
             });
         }
-        let dict_input = StringArray::from(dict_values.clone());
-        let whole_dict_block = codec.encode_arrow(&dict_input).unwrap();
-        assert_eq!(whole_dict_block.anchor_mode(), AnchorMode::WholeDictionary);
-        let dict_array = whole_dict_block
+        let dictionary_input = StringArray::from(dictionary_values.clone());
+        let whole_dictionary_block = codec.encode_arrow(&dictionary_input).unwrap();
+        assert_eq!(
+            whole_dictionary_block.anchor_mode(),
+            AnchorMode::WholeDictionary
+        );
+        let dictionary_array = whole_dictionary_block
             .to_dictionary_array()
             .unwrap()
             .expect("WholeDictionary exports DictionaryArray");
-        let dict_strings = dict_array.values().as_string::<i32>();
-        let string_views = whole_dict_block.to_string_view_array().unwrap();
+        let dictionary_strings = dictionary_array.values().as_string::<i32>();
+        let string_views = whole_dictionary_block.to_string_view_array().unwrap();
         assert_eq!(
             string_views.data_buffers()[0].len(),
-            whole_dict_block
+            whole_dictionary_block
                 .as_whole_dictionary()
                 .unwrap()
                 .dictionary_data()
                 .len()
         );
-        for (row_idx, expected) in dict_values.iter().enumerate() {
-            assert_eq!(dict_array.is_valid(row_idx), expected.is_some());
-            assert_eq!(string_views.is_valid(row_idx), expected.is_some());
-            if let Some(expected_str) = expected {
-                let key = dict_array.keys().value(row_idx) as usize;
-                assert_eq!(dict_strings.value(key), *expected_str);
-                assert_eq!(string_views.value(row_idx), *expected_str);
+        for (row_index, expected) in dictionary_values.iter().enumerate() {
+            assert_eq!(dictionary_array.is_valid(row_index), expected.is_some());
+            assert_eq!(string_views.is_valid(row_index), expected.is_some());
+            if let Some(expected_string) = expected {
+                let key = dictionary_array.keys().value(row_index) as usize;
+                assert_eq!(dictionary_strings.value(key), *expected_string);
+                assert_eq!(string_views.value(row_index), *expected_string);
             }
         }
-        let whole_dict_range = whole_dict_block
+        let whole_dictionary_range = whole_dictionary_block
             .range_to_string_view_array(60..140)
             .unwrap();
         for offset in 0..80 {
-            let expected = dict_values[60 + offset];
-            assert_eq!(whole_dict_range.is_valid(offset), expected.is_some());
-            if let Some(expected_str) = expected {
-                assert_eq!(whole_dict_range.value(offset), expected_str);
+            let expected = dictionary_values[60 + offset];
+            assert_eq!(whole_dictionary_range.is_valid(offset), expected.is_some());
+            if let Some(expected_string) = expected {
+                assert_eq!(whole_dictionary_range.value(offset), expected_string);
             }
         }
-        let whole_dict_take = whole_dict_block
+        let whole_dictionary_take = whole_dictionary_block
             .take_to_string_view_array(&[199, 0, 64, 65, 64])
             .unwrap();
-        for (pos, &row_idx) in [199usize, 0, 64, 65, 64].iter().enumerate() {
-            let expected = dict_values[row_idx];
-            assert_eq!(whole_dict_take.is_valid(pos), expected.is_some());
-            if let Some(expected_str) = expected {
-                assert_eq!(whole_dict_take.value(pos), expected_str);
+        for (position, &row_index) in [199usize, 0, 64, 65, 64].iter().enumerate() {
+            let expected = dictionary_values[row_index];
+            assert_eq!(whole_dictionary_take.is_valid(position), expected.is_some());
+            if let Some(expected_string) = expected {
+                assert_eq!(whole_dictionary_take.value(position), expected_string);
             }
         }
     }
@@ -923,21 +933,24 @@ mod tests {
     fn non_utf8_string_decode_reports_the_arrow_error_as_its_source() {
         let invalid: &[u8] = &[0xFF, 0xFE, 0x00, 0x80];
         let values: Vec<Option<&[u8]>> = (0..200usize)
-            .map(|row_idx| match row_idx % 3 {
+            .map(|row_index| match row_index % 3 {
                 0 => Some(invalid),
                 1 => None,
                 _ => Some(b"valid_ascii_and_more_than_12_bytes".as_slice()),
             })
             .collect();
         let codec = FrseCodec::default();
-        let whole_dict_block = codec.encode_arrow(&BinaryArray::from(values)).unwrap();
-        assert_eq!(whole_dict_block.anchor_mode(), AnchorMode::WholeDictionary);
+        let whole_dictionary_block = codec.encode_arrow(&BinaryArray::from(values)).unwrap();
+        assert_eq!(
+            whole_dictionary_block.anchor_mode(),
+            AnchorMode::WholeDictionary
+        );
         let framed_block = codec
             .encode_arrow(&BinaryArray::from(vec![Some(invalid), None]))
             .unwrap();
         assert_ne!(framed_block.anchor_mode(), AnchorMode::WholeDictionary);
 
-        for block in [&whole_dict_block, &framed_block] {
+        for block in [&whole_dictionary_block, &framed_block] {
             let results = [
                 block.to_string_array().map(|_| ()),
                 block.to_large_string_array().map(|_| ()),
@@ -957,7 +970,7 @@ mod tests {
                 assert!(source.is::<ArrowError>());
             }
         }
-        let err = whole_dict_block
+        let err = whole_dictionary_block
             .to_dictionary_array()
             .expect_err("non-UTF-8 dictionary values cannot form a Utf8 array");
         assert!(matches!(err, FrseArrowError::Arrow(_)));
