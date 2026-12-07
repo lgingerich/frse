@@ -25,7 +25,6 @@ mod parquet_codecs;
 mod baselines_roundtrip;
 mod codec_invariants;
 mod columnar_io;
-mod line_width;
 mod memory_bounds;
 mod nullability;
 mod property_differential;

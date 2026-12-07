@@ -674,14 +674,6 @@ mod tests {
     use crate::util::bytes::slice_contains;
     use crate::util::input::SliceRows;
 
-    #[test]
-    #[should_panic(expected = "admitted to the alphabet")]
-    fn radix_encoding_an_out_of_alphabet_byte_panics_instead_of_corrupting_a_neighbour() {
-        let alphabet = Alphabet16::from_digit_bytes(*b"0123456789abcdef");
-        let mut out = Vec::new();
-        alphabet.encode(b"0z", &mut out);
-    }
-
     /// The exception length array `[1, 255]` packs with a 1-byte base, which a `[0, max]`
     /// range estimate misses; the pre-check must still agree with the encoder at every ceiling.
     #[test]

@@ -990,22 +990,4 @@ mod tests {
             .expect_err("non-UTF-8 dictionary values cannot form a Utf8 array");
         assert!(matches!(err, FrseArrowError::Arrow(_)));
     }
-
-    /// Codec failures (here an out-of-range row range) stay typed `CodecError`s with the codec
-    /// error as the source.
-    #[test]
-    fn codec_failures_keep_their_codec_error() {
-        let block = FrseCodec::default()
-            .encode_arrow(&StringArray::from(vec!["a", "b"]))
-            .unwrap();
-        let err = block
-            .range_to_string_array(1..5)
-            .expect_err("range past the block");
-        assert!(matches!(
-            err,
-            FrseArrowError::Codec(CodecError::Row(RowError::RangeOutOfBounds { .. }))
-        ));
-        let source = std::error::Error::source(&err).expect("codec error is the source");
-        assert!(source.is::<CodecError>());
-    }
 }

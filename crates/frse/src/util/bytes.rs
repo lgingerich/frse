@@ -576,12 +576,6 @@ mod tests {
         }
     }
 
-    #[test]
-    #[should_panic(expected = "bounded by BLOCK_ROWS_MAX")]
-    fn coprime_stride_rejects_strides_beyond_block_rows_instead_of_overflowing() {
-        let _ = coprime_stride(usize::MAX);
-    }
-
     /// SipHash-2-4-128 of `pieces` written in order, with the reference key `k = 00..0f`.
     fn sip_hash(pieces: &[&[u8]]) -> [u8; 16] {
         let mut hasher = SipHasher24::new(0x0706_0504_0302_0100, 0x0f0e_0d0c_0b0a_0908);

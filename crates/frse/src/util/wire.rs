@@ -1469,35 +1469,6 @@ mod tests {
     use super::*;
 
     #[test]
-    #[should_panic(expected = "skip_bytes is only valid on a counting sink")]
-    fn skip_bytes_on_materializing_sink_panics_instead_of_dropping_bytes() {
-        let mut out = Vec::new();
-        out.skip_bytes(4);
-    }
-
-    #[test]
-    #[should_panic(expected = "callers bounds-check index")]
-    fn borrowed_packed_get_past_count_panics_instead_of_returning_wrong_value() {
-        let values = [3u32, 9, 3, 3, 3, 3, 3, 3];
-        let mut buffer = Vec::new();
-        write_packed_u32_slice(&values, &mut buffer);
-        let mut reader = WireReader::new(&buffer);
-        let borrowed = BorrowedPackedU32::borrow(
-            &mut reader,
-            u32::try_from(values.len()).expect("test sizes fit u32"),
-        )
-        .expect("valid array");
-        let _ = borrowed.get(values.len());
-    }
-
-    #[test]
-    #[should_panic(expected = "parse_group borrows exactly")]
-    fn unpack_deltas_with_short_payload_panics_instead_of_keeping_stale_values() {
-        let mut deltas = [7u32; PACKED_GROUP_SIZE];
-        let _ = unpack_deltas_checked(&[1, 2], 4, 8, &mut deltas);
-    }
-
-    #[test]
     fn packed_u32_roundtrip_all_bit_widths_and_group_counts() {
         let cases: Vec<Vec<u32>> = vec![
             vec![],

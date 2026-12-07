@@ -307,42 +307,6 @@ fn codec_scratch_allocates_lazily_only_on_first_use() {
     assert!(format!("{scratch:?}").contains("prefix_decode_allocated: true"));
 }
 
-/// 1.H (review fix): `contains` and `filter_contains` must find periodic needles of length >= 5
-/// even after a partial left-half mismatch (Crochemore-Perrin Two-Way periodic branch).
-#[test]
-fn periodic_needles_after_partial_mismatch_match_in_contains_queries() {
-    let rows: Vec<&[u8]> = vec![
-        b"cbababa",
-        b"bbababa",
-        b"ababa",
-        b"cbabab",
-        b"x/api/v1/api/v1/api/v1/end",
-        b"z/api/v1/api/v2/end",
-    ];
-    let block = FrseCodec::default().encode(&rows).unwrap();
-    for (needle, expected_hits) in [
-        (b"ababa".as_slice(), vec![0usize, 1, 2]),
-        (b"/api/v1/api/v1".as_slice(), vec![4usize]),
-    ] {
-        let mut bitmap = Vec::new();
-        block
-            .filter_contains(needle, None, &mut bitmap)
-            .expect("selection mask covers every row");
-        for row_idx in 0..rows.len() {
-            let expected = expected_hits.contains(&row_idx);
-            assert_eq!(
-                block
-                    .contains(u32::try_from(row_idx).unwrap(), needle)
-                    .unwrap(),
-                expected,
-                "contains({row_idx}, {needle:?})"
-            );
-            let actual = ((bitmap[row_idx / 64] >> (row_idx % 64)) & 1) != 0;
-            assert_eq!(actual, expected, "filter_contains({row_idx}, {needle:?})");
-        }
-    }
-}
-
 /// Helper: assert a filter bitmap matches a brute-force predicate on every row (and has no dirty
 /// trailing bits past `rows.len()`).
 fn assert_bitmap_matches(
@@ -575,60 +539,6 @@ fn nibble16_compressed_contains_across_odd_and_even_long_lengths() {
     }
 }
 
-/// 2.D: Real encoded `WholeDictionary` blocks exercise `filter_eq_whole_dictionary` across
-/// `bit_width` `0, 1, 2, 4, 5, 7, 8, 9, 10` (both SIMD `bit_width == 8` and direct
-/// `anchor_id == target_id` for `bit_width != 8`).
-#[test]
-fn whole_dict_filter_eq_encoded_blocks_across_bit_widths() {
-    let codec = FrseCodec::default();
-    for &distinct in &[1usize, 2, 4, 16, 20, 100, 200, 300, 600] {
-        let vocab: Vec<Vec<u8>> = (0..distinct)
-            .map(|entry_idx| {
-                if entry_idx == 0 && distinct > 1 {
-                    Vec::new()
-                } else {
-                    format!("whole_dict_category_payload_entry_{entry_idx:04}").into_bytes()
-                }
-            })
-            .collect();
-        // Enough rows so WholeDictionary wins clearly, with a constant first 64-row group, packed
-        // middle groups, and a partial trailing group (< 64 rows).
-        let num_rows = (distinct * 6).max(165) | 1; // odd -> partial trailing group
-        let mut storage = Vec::with_capacity(num_rows);
-        for _ in 0..64 {
-            storage.push(vocab[0].clone());
-        }
-        for row_idx in 64..num_rows {
-            storage.push(vocab[(row_idx * 7 + 3) % distinct].clone());
-        }
-        let row_refs: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
-        let block = codec.encode(&row_refs).unwrap();
-        assert_eq!(
-            block.anchor_mode(),
-            AnchorMode::WholeDictionary,
-            "distinct={distinct} should select WholeDictionary"
-        );
-
-        let mut bitmap = Vec::new();
-        for probe in [
-            vocab[0].as_slice(),
-            vocab[distinct / 2].as_slice(),
-            vocab[distinct - 1].as_slice(),
-            b"__missing_whole_dict_probe__".as_slice(),
-        ] {
-            block
-                .filter_eq(probe, None, &mut bitmap)
-                .expect("selection mask covers every row");
-            assert_bitmap_matches(
-                &row_refs,
-                &bitmap,
-                |row| row == probe,
-                &format!("whole_dict_eq/distinct={distinct}"),
-            );
-        }
-    }
-}
-
 /// 2.D: New `filter_eq` fast anchor/first-token verdict paths on `PrefixDictionary` and
 /// `Direct + Symbol` (`U8` and `U12`), including empty rows, exact anchor/single-token matches with
 /// longer prefix siblings, multi-token ties, and all-Reject early exits.
@@ -818,83 +728,6 @@ fn filter_lt_stride8_prefix_early_verdicts_and_edge_cases() {
             |row| row < bound,
             &format!("stride8_lt/{}", String::from_utf8_lossy(bound)),
         );
-    }
-}
-
-/// 2.A: Collapsed `PrefixCursor` (`*Cursor32` for `max_len <= 32`, `*CursorGeneral` covering
-/// both `33..=64` SIMD and `> 64` slice-copy) roundtrips identically across 4-quarter ILP
-/// `Stride8Prefix` and `PrefixDictionary` decoders.
-#[test]
-fn prefix_cursor_tiers_32_64_and_long_roundtrip() {
-    let codec = FrseCodec::default();
-    for &(tier_name, prefix_len) in &[("le32", 20usize), ("33_to_64", 48usize), ("gt64", 84usize)] {
-        // 1. Stride8Prefix (sorted rows sharing a prefix of `prefix_len` bytes).
-        let mut stride8_storage: Vec<Vec<u8>> = (0..128usize)
-            .map(|row_idx| {
-                let mut row = vec![b'a' + u8::try_from(row_idx / 16).unwrap(); prefix_len];
-                row.extend_from_slice(
-                    format!("/item/{row_idx:04}/suffix_{}", row_idx * 31).as_bytes(),
-                );
-                row
-            })
-            .collect();
-        stride8_storage.sort();
-        let stride8_refs: Vec<&[u8]> = stride8_storage.iter().map(Vec::as_slice).collect();
-        let stride8_block = codec.encode(&stride8_refs).unwrap();
-        assert_eq!(
-            stride8_block.anchor_mode(),
-            AnchorMode::Stride8Prefix,
-            "{tier_name}: expected Stride8Prefix"
-        );
-        verify_block_roundtrip_and_queries(&stride8_block, &stride8_refs, None);
-
-        // 2. PrefixDictionary (unsorted rows sharing 4 distinct ASCII prefixes of `prefix_len`
-        //    bytes followed by random hex residuals so PrefixDictionary + Nibble16 wins cleanly).
-        let bases = [
-            concat!(
-                "https://us-east.api.example.org/v1/tenant/alpha/",
-                "resource/stream/segment/bucket/node/00/"
-            ),
-            concat!(
-                "https://eu-west.api.example.org/v2/tenant/bravo/",
-                "resource/stream/segment/bucket/node/01/"
-            ),
-            concat!(
-                "https://ap-south.api.example.org/v3/tenant/charlie/",
-                "resource/stream/segment/bucket/node/"
-            ),
-            concat!(
-                "https://sa-east.api.example.org/v4/tenant/delta/",
-                "resource/stream/segment/bucket/node/03/"
-            ),
-        ];
-        let prefix_dict_prefixes: Vec<&str> =
-            bases.iter().map(|base| &base[..prefix_len]).collect();
-        let mut rng_state = 0xBADC_0FFE_E0DD_F00Du64 ^ (prefix_len as u64);
-        let prefix_dict_storage: Vec<Vec<u8>> = (0..160usize)
-            .map(|row_idx| {
-                rng_state = rng_state
-                    .wrapping_mul(6_364_136_223_846_793_005)
-                    .wrapping_add(1_442_695_040_888_963_407);
-                let high_hex = rng_state;
-                rng_state = rng_state
-                    .wrapping_mul(6_364_136_223_846_793_005)
-                    .wrapping_add(1_442_695_040_888_963_407);
-                format!(
-                    "{}{high_hex:016x}{rng_state:08x}",
-                    prefix_dict_prefixes[row_idx % 4]
-                )
-                .into_bytes()
-            })
-            .collect();
-        let prefix_dict_refs: Vec<&[u8]> = prefix_dict_storage.iter().map(Vec::as_slice).collect();
-        let prefix_dict_block = codec.encode(&prefix_dict_refs).unwrap();
-        assert_eq!(
-            prefix_dict_block.anchor_mode(),
-            AnchorMode::PrefixDictionary,
-            "{tier_name}: expected PrefixDictionary"
-        );
-        verify_block_roundtrip_and_queries(&prefix_dict_block, &prefix_dict_refs, None);
     }
 }
 

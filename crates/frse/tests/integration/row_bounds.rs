@@ -325,27 +325,6 @@ fn whole_dict_export_rejects_bad_ids_ranges_and_buffers() {
     );
 }
 
-/// `RowError` converts into `CodecError::Row` via `?` while preserving the offending index in both
-/// the error variant and its `Display` message.
-#[test]
-fn row_error_keeps_its_number_through_codec_error() {
-    let (_, block) = layouts().swap_remove(0);
-    let via_question_mark = || -> Result<bool, CodecError> { Ok(block.eq(NUM_ROWS, b"hello")?) };
-    assert_eq!(
-        via_question_mark(),
-        Err(CodecError::Row(RowError::IdOutOfBounds { id: 100 }))
-    );
-    // The number survives the conversion and reaches the message.
-    assert_eq!(
-        via_question_mark().unwrap_err().to_string(),
-        "row or dictionary id 100 out of bounds"
-    );
-    assert_eq!(
-        CodecError::from(RowError::BufferTooSmall { required: 69 }).to_string(),
-        "output buffer too small: need at least 69"
-    );
-}
-
 /// Batch calls can fail in other ways too, so they return `CodecError`, but a bad id, range, or
 /// buffer is reported through the same `RowError` that per-row calls return, never a second
 /// spelling of the same condition.

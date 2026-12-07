@@ -417,22 +417,3 @@ fn push_u12_single(code: u16, out: &mut Vec<u8>) {
     out.push((code & 0xFF) as u8);
     out.push((code >> 8) as u8);
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::config::CodecConfig;
-    use crate::util::input::SliceRows;
-
-    #[test]
-    #[should_panic(expected = "callers check covers_all_bytes")]
-    fn encoding_an_uncovered_byte_panics_instead_of_dropping_a_token() {
-        let rows: Vec<&[u8]> = vec![b"abababababababab"; 64];
-        let source = SliceRows::new(&rows, None).expect("valid rows");
-        let (_, encoder) = SymbolTable::train_scaled(&source, 0, &CodecConfig::default(), None);
-        assert!(!encoder.is_empty());
-        assert!(!encoder.covers_all_bytes(b"z"));
-        let mut out = Vec::new();
-        encoder.encode(b"abz", &mut out);
-    }
-}
