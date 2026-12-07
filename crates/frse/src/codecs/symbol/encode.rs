@@ -194,13 +194,13 @@ impl SymbolEncoder {
             "callers pass a fresh payload buffer so offsets count only this block's tokens"
         );
         with_symbol_scratch(scratch, |symbol_scratch| {
-            let lut: &mut [u16] = &mut symbol_scratch.index_scratch.short2;
+            let short2: &mut [u16] = &mut symbol_scratch.index_scratch.short2;
             for &(key, code) in &self.short2_entries {
-                lut[usize::from(key)] = code;
+                short2[usize::from(key)] = code;
             }
             // RAII guard ensures `short2` is restored to all `u16::MAX` even if encoding unwinds.
             let guard = Short2Guard {
-                lut,
+                lut: short2,
                 entries: &self.short2_entries,
             };
             let lut: &[u16] = guard.lut;
@@ -270,14 +270,13 @@ impl SymbolEncoder {
         if source.is_empty() {
             return;
         }
-        let source_len = source.len();
         let mut position = 0usize;
-        while position + 8 <= source_len {
+        while position + 8 <= source.len() {
             let (len, code) = self.match_fast8(source, position, short2);
             out.push(narrow(self.checked_code(code)));
             position += len;
         }
-        while position < source_len {
+        while position < source.len() {
             let (len, code) = self.match_tail(source, position, short2);
             out.push(narrow(self.checked_code(code)));
             position += len;
@@ -296,13 +295,12 @@ impl SymbolEncoder {
         if source.is_empty() {
             return;
         }
-        let source_len = source.len();
         let mut position = 0usize;
         let mut pending_code = *pending;
         let mut token_count = *total_tokens;
 
         if let Some(first) = pending_code.take() {
-            let (len, code) = if position + 8 <= source_len {
+            let (len, code) = if position + 8 <= source.len() {
                 self.match_fast8(source, position, short2)
             } else {
                 self.match_tail(source, position, short2)
@@ -312,11 +310,11 @@ impl SymbolEncoder {
             token_count += 1;
         }
 
-        while position + 8 <= source_len {
+        while position + 8 <= source.len() {
             let (len0, code0) = self.match_fast8(source, position, short2);
             let code0 = self.checked_code(code0);
             position += len0;
-            if position + 8 <= source_len {
+            if position + 8 <= source.len() {
                 let (len1, code1) = self.match_fast8(source, position, short2);
                 position += len1;
                 push_u12_pair(code0, self.checked_code(code1), out);
@@ -328,7 +326,7 @@ impl SymbolEncoder {
             }
         }
 
-        while position < source_len {
+        while position < source.len() {
             let (len, code) = self.match_tail(source, position, short2);
             let code = self.checked_code(code);
             position += len;

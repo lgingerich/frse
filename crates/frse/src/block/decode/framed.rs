@@ -144,30 +144,31 @@ fn make_quarters<'a>(
         ],
     );
     // Row indices index `row_out_offsets` (one entry per row plus one), so they fit a `u32`.
-    let (row_split1, row_split2, row_split3, row_count): (u32, u32, u32, u32) = (
+    let row_bounds: [u32; 5] = [
+        0,
         narrow(row_split1),
         narrow(row_split2),
         narrow(row_split3),
         narrow(row_count),
-    );
+    ];
     [
         Quarter {
-            rows: 0..row_split1,
+            rows: row_bounds[0]..row_bounds[1],
             base: 0,
             output: buffer0,
         },
         Quarter {
-            rows: row_split1..row_split2,
+            rows: row_bounds[1]..row_bounds[2],
             base: byte_split1,
             output: buffer1,
         },
         Quarter {
-            rows: row_split2..row_split3,
+            rows: row_bounds[2]..row_bounds[3],
             base: byte_split2,
             output: buffer2,
         },
         Quarter {
-            rows: row_split3..row_count,
+            rows: row_bounds[3]..row_bounds[4],
             base: byte_split3,
             output: buffer3,
         },

@@ -258,11 +258,11 @@ impl FrseBlock {
         if !self.is_valid(row_id)? {
             return Ok(None);
         }
-        let row_id = row_id as usize;
+        let row_index = row_id as usize;
         if let BlockData::WholeDictionary { anchors, ids, .. } = &self.data {
-            return Ok(Some(anchors.hashes()[ids.get(row_id) as usize]));
+            return Ok(Some(anchors.hashes()[ids.get(row_index) as usize]));
         }
-        Ok(Some(self.with_decoded_valid_row(row_id, fnv1a_64)))
+        Ok(Some(self.with_decoded_valid_row(row_index, fnv1a_64)))
     }
 
     /// Vectorized batch 64-bit FNV-1a hashing across all rows into `output`
@@ -737,13 +737,16 @@ impl FrseBlock {
         if left_row_id == right_row_id {
             return Ok(Some(Ordering::Equal));
         }
-        let (left_row_id, right_row_id) = (left_row_id as usize, right_row_id as usize);
+        let (left_row_index, right_row_index) = (left_row_id as usize, right_row_id as usize);
         if let BlockData::WholeDictionary { ids, .. } = &self.data {
-            return Ok(Some(ids.get(left_row_id).cmp(&ids.get(right_row_id))));
+            return Ok(Some(ids.get(left_row_index).cmp(&ids.get(right_row_index))));
         }
-        Ok(Some(self.with_decoded_valid_row(left_row_id, |left_row| {
-            self.with_decoded_valid_row(right_row_id, |right_row| left_row.cmp(right_row))
-        })))
+        Ok(Some(self.with_decoded_valid_row(
+            left_row_index,
+            |left_row| {
+                self.with_decoded_valid_row(right_row_index, |right_row| left_row.cmp(right_row))
+            },
+        )))
     }
 
     /// Exact single-row substring check `row.contains(needle)` (`false` if `row_id` is `NULL`).
@@ -758,17 +761,17 @@ impl FrseBlock {
         if needle.is_empty() {
             return Ok(true);
         }
-        let row_id = row_id as usize;
-        if self.row_byte_len(row_id) < needle.len() {
+        let row_index = row_id as usize;
+        if self.row_byte_len(row_index) < needle.len() {
             return Ok(false);
         }
         if let BlockData::WholeDictionary { anchors, ids, .. } = &self.data {
             return Ok(slice_contains(
-                anchors.slice(ids.get(row_id) as usize),
+                anchors.slice(ids.get(row_index) as usize),
                 needle,
             ));
         }
-        Ok(self.with_decoded_valid_row(row_id, |decoded| slice_contains(decoded, needle)))
+        Ok(self.with_decoded_valid_row(row_index, |decoded| slice_contains(decoded, needle)))
     }
 }
 

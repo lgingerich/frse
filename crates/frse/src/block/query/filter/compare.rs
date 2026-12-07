@@ -432,13 +432,12 @@ impl FrseBlock {
             }
             PrefixIndex::Dictionary { row_anchors } => {
                 let anchor_verdicts = filter_compare_prefix_verdicts(prefix_frame, query);
-                let bound_len = bound.len();
                 active_rows.for_each(|row_index| {
                     match anchor_verdicts[usize::from(row_anchors[row_index])] {
                         0 => {}
                         1 => set_bit(output_bitmap, row_index),
                         3 => {
-                            if op.matches(row_len(row_out_offsets, row_index).cmp(&bound_len)) {
+                            if op.matches(row_len(row_out_offsets, row_index).cmp(&bound.len())) {
                                 set_bit(output_bitmap, row_index);
                             }
                         }

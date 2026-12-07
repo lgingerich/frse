@@ -69,9 +69,13 @@ impl FrseBlock {
         config: &CodecConfig,
         options: EncodeOptions<'_>,
     ) -> Self {
-        let EncodeOptions { seed, scratch } = options;
-        let mut scratch = scratch.map(|codec_scratch| &mut codec_scratch.symbol);
-        let settings = EncodeSettings { config, seed };
+        let mut scratch = options
+            .scratch
+            .map(|codec_scratch| &mut codec_scratch.symbol);
+        let settings = EncodeSettings {
+            config,
+            seed: options.seed,
+        };
         let row_count = rows.len();
 
         // Empty or all-NULL block. All-NULL blocks store compactly as `WholeDictionary`
@@ -98,13 +102,12 @@ impl FrseBlock {
         }
 
         let sample = collect_anchor_sample(&rows);
-        let choice = select_anchor_mode(
+        let (rows, choice) = match select_anchor_mode(
             &sample,
             settings,
             scratch.as_deref_mut(),
             WholeDictionaryCandidate::Included,
-        );
-        let (rows, choice) = match choice {
+        ) {
             AnchorChoice::WholeDictionary => {
                 match Self::encode_whole_dictionary(rows, settings, scratch.as_deref_mut()) {
                     Ok(block) => return block,

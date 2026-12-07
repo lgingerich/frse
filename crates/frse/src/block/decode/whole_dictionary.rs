@@ -40,9 +40,9 @@ fn copy_anchor_simd16<S: Simd>(
     target: &mut [u8],
     write_offset: u32,
 ) -> u32 {
-    let start = anchors.offsets[anchor_id];
-    let len = anchors.offsets[anchor_id + 1] - start;
-    let (start, position) = (start as usize, write_offset as usize);
+    let anchor_start = anchors.offsets[anchor_id];
+    let len = anchors.offsets[anchor_id + 1] - anchor_start;
+    let (start, position) = (anchor_start as usize, write_offset as usize);
     u8x16::from_slice(simd, &anchors.data[start..start + 16])
         .store_slice(&mut target[position..position + 16]);
     write_offset + len
@@ -56,9 +56,9 @@ fn copy_anchor_simd32<S: Simd>(
     target: &mut [u8],
     write_offset: u32,
 ) -> u32 {
-    let start = anchors.offsets[anchor_id];
-    let len = anchors.offsets[anchor_id + 1] - start;
-    let (start, position) = (start as usize, write_offset as usize);
+    let anchor_start = anchors.offsets[anchor_id];
+    let len = anchors.offsets[anchor_id + 1] - anchor_start;
+    let (start, position) = (anchor_start as usize, write_offset as usize);
     u8x32::from_slice(simd, &anchors.data[start..start + 32])
         .store_slice(&mut target[position..position + 32]);
     write_offset + len
@@ -72,9 +72,9 @@ fn copy_anchor_simd64<S: Simd>(
     target: &mut [u8],
     write_offset: u32,
 ) -> u32 {
-    let start = anchors.offsets[anchor_id];
-    let len = anchors.offsets[anchor_id + 1] - start;
-    let (start, position, len_bytes) = (start as usize, write_offset as usize, len as usize);
+    let anchor_start = anchors.offsets[anchor_id];
+    let len = anchors.offsets[anchor_id + 1] - anchor_start;
+    let (start, position, len_bytes) = (anchor_start as usize, write_offset as usize, len as usize);
     if len_bytes <= 64 {
         u8x32::from_slice(simd, &anchors.data[start..start + 32])
             .store_slice(&mut target[position..position + 32]);
@@ -336,7 +336,7 @@ fn decode_packed_groups4<S: Simd>(
         group_out_offsets,
         ..
     } = rows;
-    let [quarter0, quarter1, quarter2, quarter3] = quarters;
+    let [quarter0, quarter1, quarter2, quarter3] = &quarters;
     let [ids0, ids1, ids2, ids3] = group_ids;
     let (group0, group1, group2, group3) = (
         quarter0.groups.start as usize,
@@ -365,15 +365,14 @@ fn decode_packed_groups4<S: Simd>(
             && end2 + pad <= output_lens[2]
             && end3 + pad <= output_lens[3]
     };
-    let quarters = [quarter0, quarter1, quarter2, quarter3];
-    let group_ids = [&*ids0, &*ids1, &*ids2, &*ids3];
+    let unpacked_ids = [&*ids0, &*ids1, &*ids2, &*ids3];
     // A wider copy only fits where a narrower one does, so an output too short for the width
     // class copies exactly.
     match anchor_copy_width(anchors.len_max) {
-        16 if fits(16) => decode_packed_lanes4::<S, 16>(simd, anchors, quarters, group_ids),
-        32 if fits(32) => decode_packed_lanes4::<S, 32>(simd, anchors, quarters, group_ids),
-        64 if fits(64) => decode_packed_lanes4::<S, 64>(simd, anchors, quarters, group_ids),
-        _ => decode_packed_lanes4::<S, COPY_EXACT>(simd, anchors, quarters, group_ids),
+        16 if fits(16) => decode_packed_lanes4::<S, 16>(simd, anchors, quarters, unpacked_ids),
+        32 if fits(32) => decode_packed_lanes4::<S, 32>(simd, anchors, quarters, unpacked_ids),
+        64 if fits(64) => decode_packed_lanes4::<S, 64>(simd, anchors, quarters, unpacked_ids),
+        _ => decode_packed_lanes4::<S, COPY_EXACT>(simd, anchors, quarters, unpacked_ids),
     }
 }
 

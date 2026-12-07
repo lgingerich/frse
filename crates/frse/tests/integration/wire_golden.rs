@@ -243,13 +243,16 @@ fn frse_block_ref_zero_copy_fast_paths_and_full_parity() {
         seeded_ref.as_block().unwrap().value_min(),
         seeded_block.value_min()
     );
-    let mut dst = vec![0u8; seeded_block.row_len_max() as usize];
+    let mut seeded_dst = vec![0u8; seeded_block.row_len_max() as usize];
     for row_idx in [0u32, 17, 255] {
         let decoded_len = seeded_ref
-            .decode_row_exact(row_idx, &mut dst)
+            .decode_row_exact(row_idx, &mut seeded_dst)
             .unwrap()
             .unwrap();
-        assert_eq!(&dst[..decoded_len as usize], text_refs[row_idx as usize]);
+        assert_eq!(
+            &seeded_dst[..decoded_len as usize],
+            text_refs[row_idx as usize]
+        );
     }
 }
 

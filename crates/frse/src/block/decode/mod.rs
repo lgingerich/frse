@@ -145,7 +145,7 @@ impl FrseBlock {
         if row_offsets.len() < need_offsets {
             return Err(RowError::buffer_too_small(need_offsets as u64).into());
         }
-        if self.row_count == 0 {
+        if row_count == 0 {
             row_offsets[0] = 0;
             return Ok(0);
         }
@@ -379,8 +379,8 @@ impl FrseBlock {
         if !self.is_valid(row_id)? {
             return Ok(None);
         }
-        let row_id = row_id as usize;
-        let total_len = self.row_byte_len(row_id);
+        let row_index = row_id as usize;
+        let total_len = self.row_byte_len(row_index);
         if output.len() < total_len {
             return Err(RowError::buffer_too_small(total_len as u64));
         }
@@ -390,7 +390,7 @@ impl FrseBlock {
 
         match &self.data {
             BlockData::WholeDictionary { anchors, ids, .. } => {
-                let anchor_bytes = anchors.slice(ids.get(row_id) as usize);
+                let anchor_bytes = anchors.slice(ids.get(row_index) as usize);
                 output[..total_len].copy_from_slice(anchor_bytes);
             }
             BlockData::Framed {
@@ -399,7 +399,7 @@ impl FrseBlock {
                 residuals,
             } => {
                 let prefix_len = prefix.as_ref().map_or(0, |frame| {
-                    let (prefix_bytes, prefix_len) = frame.prefix_and_len(row_id);
+                    let (prefix_bytes, prefix_len) = frame.prefix_and_len(row_index);
                     output[..prefix_len].copy_from_slice(prefix_bytes);
                     prefix_len
                 });
@@ -412,7 +412,7 @@ impl FrseBlock {
                     decode_residual_row::<true>(
                         residuals,
                         row_out_offsets,
-                        row_id,
+                        row_index,
                         residual_len,
                         &mut output[prefix_len..total_len],
                     );

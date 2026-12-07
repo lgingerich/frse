@@ -310,7 +310,7 @@ impl FrseBlock {
             self.decode_all(output, row_offsets);
             return Ok(());
         }
-        let range = range.start as usize..range.end as usize;
+        let row_range = range.start as usize..range.end as usize;
 
         match &self.data {
             BlockData::WholeDictionary {
@@ -324,22 +324,22 @@ impl FrseBlock {
                     group_out_offsets,
                     row_count: self.row_count,
                 };
-                decode_whole_dictionary_range(rows, range, output, row_offsets);
+                decode_whole_dictionary_range(rows, row_range, output, row_offsets);
             }
             BlockData::Framed {
                 prefix,
                 row_out_offsets,
                 residuals,
             } => {
-                let base = row_out_offsets[range.start];
+                let base = row_out_offsets[row_range.start];
                 assert!(
-                    base <= row_out_offsets[range.end],
+                    base <= row_out_offsets[row_range.end],
                     "row_out_offsets ascend: encode and parse build them as prefix sums"
                 );
-                let total = (row_out_offsets[range.end] - base) as usize;
+                let total = (row_out_offsets[row_range.end] - base) as usize;
                 row_offsets.clear();
-                row_offsets.reserve(range.len() + 1);
-                for &offset in &row_out_offsets[range.start..=range.end] {
+                row_offsets.reserve(row_range.len() + 1);
+                for &offset in &row_out_offsets[row_range.start..=row_range.end] {
                     row_offsets.push(offset - base);
                 }
                 let Some(needed) = total.checked_add(DECODE_BUFFER_PADDING as usize) else {
@@ -354,7 +354,7 @@ impl FrseBlock {
                     prefix.as_ref(),
                     row_out_offsets,
                     residuals,
-                    range,
+                    row_range,
                     output,
                 );
                 output.truncate(total);

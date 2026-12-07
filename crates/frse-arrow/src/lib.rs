@@ -390,8 +390,8 @@ impl FrseBlockArrowExt for FrseBlock {
         let mut offsets = Vec::new();
         self.decode_range(range.clone(), &mut data, &mut offsets)?;
         let offset_buffer = u32_offsets_to_i32(offsets, data.len())?;
-        let nulls = exported_nulls(range.len(), |validity_bytes| {
-            self.copy_validity_range(range.clone(), validity_bytes)
+        let nulls = exported_nulls(range.len(), move |validity_bytes| {
+            self.copy_validity_range(range, validity_bytes)
         })?;
         Ok(StringArray::try_new(
             offset_buffer,
@@ -420,8 +420,8 @@ impl FrseBlockArrowExt for FrseBlock {
             self.decode_range(range.clone(), &mut data, &mut offsets)?;
             flat_views(data, &offsets)?
         };
-        let nulls = exported_nulls(range.len(), |validity_bytes| {
-            self.copy_validity_range(range.clone(), validity_bytes)
+        let nulls = exported_nulls(range.len(), move |validity_bytes| {
+            self.copy_validity_range(range, validity_bytes)
         })?;
         Ok(StringViewArray::try_new(
             ScalarBuffer::from(raw_views),
@@ -647,11 +647,10 @@ fn extract_arrow_validity(nulls: Option<&NullBuffer>, len: usize) -> Option<Vec<
         return None;
     }
     let inner = null_buffer.inner();
+    let byte_len = len.div_ceil(8);
     if inner.offset() == 0 {
-        let byte_len = len.div_ceil(8);
         return Some(inner.values()[..byte_len].to_vec());
     }
-    let byte_len = len.div_ceil(8);
     let mut packed = vec![0u8; byte_len];
     for row_index in 0..len {
         if null_buffer.is_valid(row_index) {

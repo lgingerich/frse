@@ -302,9 +302,9 @@ impl<'a> WholeDictionaryExport<'a> {
         if dictionary_id >= self.dictionary_count() {
             return Err(RowError::id_out_of_bounds(dictionary_id));
         }
-        let dictionary_id = dictionary_id as usize;
-        let start = self.dictionary_offsets[dictionary_id] as usize;
-        let end = self.dictionary_offsets[dictionary_id + 1] as usize;
+        let dictionary_index = dictionary_id as usize;
+        let start = self.dictionary_offsets[dictionary_index] as usize;
+        let end = self.dictionary_offsets[dictionary_index + 1] as usize;
         Ok(&self.dictionary_data[start..end])
     }
 

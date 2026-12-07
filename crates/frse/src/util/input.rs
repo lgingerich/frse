@@ -110,20 +110,19 @@ fn checked_row_count(row_count: usize) -> Result<u32, CodecError> {
 #[inline]
 fn add_row_len(total_bytes: u64, row_len: usize) -> Result<u64, CodecError> {
     let bytes_max = u64::from(BLOCK_UNCOMPRESSED_BYTES_MAX);
-    let row_len = row_len as u64;
-    if row_len > bytes_max {
+    if row_len as u64 > bytes_max {
         return Err(CodecError::LimitExceeded {
             detail: "row byte length exceeds BLOCK_UNCOMPRESSED_BYTES_MAX",
         });
     }
     // Cannot overflow: both terms are at most `bytes_max` (a `u32`).
-    let total_bytes = total_bytes + row_len;
-    if total_bytes > bytes_max {
+    let new_total = total_bytes + row_len as u64;
+    if new_total > bytes_max {
         return Err(CodecError::LimitExceeded {
             detail: "block uncompressed size exceeds BLOCK_UNCOMPRESSED_BYTES_MAX",
         });
     }
-    Ok(total_bytes)
+    Ok(new_total)
 }
 
 /// Post-conditions every row source constructor establishes: the block fits the byte limit, the

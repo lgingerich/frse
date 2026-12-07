@@ -216,8 +216,6 @@ impl NfaFilter {
             unreachable!("the U12 NFA table size matches its dispatched power-of-two tier");
         };
         // Trusted-stream mask: a no-op on validated codes (see the `decode.rs` module docs).
-        let mask64 = (N - 1) as u64;
-        let mask32: u32 = narrow(N - 1);
         let mask = N - 1;
         let mut hit = 0u32;
         let bit_shift = (token_index & 1) * 4;
@@ -228,10 +226,10 @@ impl NfaFilter {
                 .and_then(|slice| slice.first_chunk::<8>())
         {
             let word = u64::from_le_bytes(*chunk) >> bit_shift;
-            let entry0 = nfa_masks[u64_to_usize(word & mask64)];
-            let entry1 = nfa_masks[u64_to_usize((word >> 12) & mask64)];
-            let entry2 = nfa_masks[u64_to_usize((word >> 24) & mask64)];
-            let entry3 = nfa_masks[u64_to_usize((word >> 36) & mask64)];
+            let entry0 = nfa_masks[u64_to_usize(word) & mask];
+            let entry1 = nfa_masks[u64_to_usize(word >> 12) & mask];
+            let entry2 = nfa_masks[u64_to_usize(word >> 24) & mask];
+            let entry3 = nfa_masks[u64_to_usize(word >> 36) & mask];
             byte_offset += 6;
             token_index += 4;
             if (entry0 | entry1 | entry2 | entry3) == 0 {
@@ -252,8 +250,8 @@ impl NfaFilter {
                 .and_then(|slice| slice.first_chunk::<4>())
         {
             let word = u32::from_le_bytes(*chunk) >> bit_shift;
-            let entry0 = nfa_masks[(word & mask32) as usize];
-            let entry1 = nfa_masks[((word >> 12) & mask32) as usize];
+            let entry0 = nfa_masks[word as usize & mask];
+            let entry1 = nfa_masks[(word >> 12) as usize & mask];
             byte_offset += 3;
             token_index += 2;
             if (entry0 | entry1) == 0 {

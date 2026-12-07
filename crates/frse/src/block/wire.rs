@@ -728,7 +728,6 @@ fn read_framed_body(
     codecs: ResidualCodecs<'_>,
     decoded_bytes_max: usize,
 ) -> Result<(BlockData, u32), CodecError> {
-    let flags = header.flags;
     let row_count = header.row_count as usize;
     let row_out_offsets = read_packed_u32_lens(&mut reader, row_count)?;
     assert_eq!(
@@ -755,7 +754,7 @@ fn read_framed_body(
     }
     let prefix = read_prefix_frame(
         &mut reader,
-        flags.anchor_mode,
+        header.flags.anchor_mode,
         anchors,
         row_count,
         validity_ref,
@@ -763,7 +762,7 @@ fn read_framed_body(
     )?;
     assert_eq!(
         prefix.is_some(),
-        flags.anchor_mode != AnchorMode::Direct,
+        header.flags.anchor_mode != AnchorMode::Direct,
         "every framed mode except Direct carries a prefix frame"
     );
     let layout = FramedLayout {
@@ -772,7 +771,7 @@ fn read_framed_body(
         row_out_offsets: &row_out_offsets,
         prefix: prefix.as_ref(),
     };
-    let residuals = read_residuals(&mut reader, flags, layout, codecs)?;
+    let residuals = read_residuals(&mut reader, header.flags, layout, codecs)?;
     reader.finish()?;
     Ok((
         BlockData::Framed {

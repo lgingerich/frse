@@ -385,12 +385,8 @@ impl GroupStats {
     #[inline]
     #[must_use]
     const fn wire_len(self, group_len: usize) -> usize {
-        let Self {
-            value_min,
-            value_max,
-            exception_count,
-        } = self;
-        let exception_count = exception_count as usize;
+        let (value_min, value_max) = (self.value_min, self.value_max);
+        let exception_count = self.exception_count as usize;
         assert!(value_min <= value_max, "the group range is non-empty");
         assert!(
             exception_count <= group_len,
@@ -1665,54 +1661,48 @@ mod tests {
     #[test]
     fn packed_u32_rejects_bad_bit_width_non_canonical_padding_and_overflow() {
         // 1. bit_width = 33 (> 32) rejected.
-        let mut reader = WireReader::new(&[33]);
         assert!(matches!(
-            read_packed_u32_slice(&mut reader, 1),
+            read_packed_u32_slice(&mut WireReader::new(&[33]), 1),
             Err(CodecError::CorruptBlock {
                 detail: "packed integer bit_width out of range"
             })
         ));
 
         // 2. Non-canonical value_min_code = 1 with min = 0.
-        let mut reader = WireReader::new(&[0x40, 0]);
         assert!(matches!(
-            read_packed_u32_slice(&mut reader, 1),
+            read_packed_u32_slice(&mut WireReader::new(&[0x40, 0]), 1),
             Err(CodecError::CorruptBlock {
                 detail: "non-canonical packed integer base width"
             })
         ));
 
         // 3. Non-canonical value_min_code = 2 with min = 5 (< 256).
-        let mut reader = WireReader::new(&[0x80, 5, 0]);
         assert!(matches!(
-            read_packed_u32_slice(&mut reader, 2),
+            read_packed_u32_slice(&mut WireReader::new(&[0x80, 5, 0]), 2),
             Err(CodecError::CorruptBlock {
                 detail: "non-canonical packed integer base width"
             })
         ));
 
         // 4. Non-canonical bit_width = 2 when delta_max = 1 (needs bit_width = 1).
-        let mut reader = WireReader::new(&[0x02, 0b0000_0100]);
         assert!(matches!(
-            read_packed_u32_slice(&mut reader, 2),
+            read_packed_u32_slice(&mut WireReader::new(&[0x02, 0b0000_0100]), 2),
             Err(CodecError::CorruptBlock {
                 detail: "non-canonical packed integer group: width not minimal"
             })
         ));
 
         // 5. Non-canonical base: min = 0, deltas = [1, 2] (no delta == 0!).
-        let mut reader = WireReader::new(&[0x02, 0b0000_1001]);
         assert!(matches!(
-            read_packed_u32_slice(&mut reader, 2),
+            read_packed_u32_slice(&mut WireReader::new(&[0x02, 0b0000_1001]), 2),
             Err(CodecError::CorruptBlock {
                 detail: "non-canonical packed integer group: base is not the minimum"
             })
         ));
 
         // 6. Non-zero trailing padding bits for count = 2, bit_width = 1 (2 bits used, bit 2 set!).
-        let mut reader = WireReader::new(&[0x01, 0b0000_0110]);
         assert!(matches!(
-            read_packed_u32_slice(&mut reader, 2),
+            read_packed_u32_slice(&mut WireReader::new(&[0x01, 0b0000_0110]), 2),
             Err(CodecError::CorruptBlock {
                 detail: "packed integer group has non-zero padding bits"
             })
@@ -1733,9 +1723,8 @@ mod tests {
         ));
 
         // 8. OOM bomb: count = 2_000_000_000 with payload_len = 0 rejected before allocation.
-        let mut reader = WireReader::new(&[0, 0, 0, 0]);
         assert!(matches!(
-            read_packed_u32_lens(&mut reader, 2_000_000_000),
+            read_packed_u32_lens(&mut WireReader::new(&[0, 0, 0, 0]), 2_000_000_000),
             Err(CodecError::CorruptBlock {
                 detail: "packed integer payload too short for group count"
             })
@@ -1743,24 +1732,21 @@ mod tests {
 
         // 9. OOM bomb: count = 2_000_000_000 with payload_len = 31_250_000 in 4B buffer -> Truncated.
         let big_len = 31_250_000u32.to_le_bytes();
-        let mut reader = WireReader::new(&big_len);
         assert!(matches!(
-            read_packed_u32_lens(&mut reader, 2_000_000_000),
+            read_packed_u32_lens(&mut WireReader::new(&big_len), 2_000_000_000),
             Err(CodecError::Truncated { .. })
         ));
 
         // 10. PackedU16 rejects value_min_code = 3 (u32 base) and min + delta > u16::MAX.
-        let mut reader = WireReader::new(&[0xC0, 0, 0, 1, 0]);
         assert!(matches!(
-            read_packed_u16_slice(&mut reader, 1),
+            read_packed_u16_slice(&mut WireReader::new(&[0xC0, 0, 0, 1, 0]), 1),
             Err(CodecError::CorruptBlock {
                 detail: "packed u16 base width out of range"
             })
         ));
         // min = 65535 (value_min_code=2), bit_width = 1, deltas = [0, 1] -> 65536 > u16::MAX.
-        let mut reader = WireReader::new(&[0x81, 0xFF, 0xFF, 0b10]);
         assert!(matches!(
-            read_packed_u16_slice(&mut reader, 2),
+            read_packed_u16_slice(&mut WireReader::new(&[0x81, 0xFF, 0xFF, 0b10]), 2),
             Err(CodecError::CorruptBlock {
                 detail: "packed integer value exceeds type range"
             })
@@ -1837,32 +1823,40 @@ mod tests {
     fn packed_u32_sparse_rejects_non_canonical_encodings() {
         // Non-canonical sparse wire rejection cases (single 64-element group).
         // 1. k == 0 rejected.
-        let mut r = WireReader::new(&[SPARSE_GROUP_BIT_WIDTH_TAG, 0, 8]);
         assert!(matches!(
-            read_packed_u32_slice(&mut r, 64),
+            read_packed_u32_slice(
+                &mut WireReader::new(&[SPARSE_GROUP_BIT_WIDTH_TAG, 0, 8]),
+                64
+            ),
             Err(CodecError::CorruptBlock { .. })
         ));
         // 2. Non-ascending lane indices ([5, 5]) rejected.
-        let mut r = WireReader::new(&[SPARSE_GROUP_BIT_WIDTH_TAG, 2, 8, 5, 5, 200, 100]);
         assert!(matches!(
-            read_packed_u32_slice(&mut r, 64),
+            read_packed_u32_slice(
+                &mut WireReader::new(&[SPARSE_GROUP_BIT_WIDTH_TAG, 2, 8, 5, 5, 200, 100]),
+                64
+            ),
             Err(CodecError::CorruptBlock { .. })
         ));
         // 3. Out-of-bounds lane index (64 >= 64) rejected.
-        let mut r = WireReader::new(&[SPARSE_GROUP_BIT_WIDTH_TAG, 1, 8, 64, 200]);
         assert!(matches!(
-            read_packed_u32_slice(&mut r, 64),
+            read_packed_u32_slice(
+                &mut WireReader::new(&[SPARSE_GROUP_BIT_WIDTH_TAG, 1, 8, 64, 200]),
+                64
+            ),
             Err(CodecError::CorruptBlock { .. })
         ));
         // 4. Zero delta inside sparse payload rejected.
-        let mut r = WireReader::new(&[SPARSE_GROUP_BIT_WIDTH_TAG, 2, 8, 1, 2, 0, 200]);
         assert!(matches!(
-            read_packed_u32_slice(&mut r, 64),
+            read_packed_u32_slice(
+                &mut WireReader::new(&[SPARSE_GROUP_BIT_WIDTH_TAG, 2, 8, 1, 2, 0, 200]),
+                64
+            ),
             Err(CodecError::CorruptBlock { .. })
         ));
         // 5. Sparse payload not strictly smaller than dense (bit_width=1, k=8: 2+8+1=11 >= 8)
         //    rejected.
-        let mut r = WireReader::new(&[
+        let mut reader = WireReader::new(&[
             SPARSE_GROUP_BIT_WIDTH_TAG,
             8,
             1,
@@ -1877,7 +1871,7 @@ mod tests {
             0xFF,
         ]);
         assert!(matches!(
-            read_packed_u32_slice(&mut r, 64),
+            read_packed_u32_slice(&mut reader, 64),
             Err(CodecError::CorruptBlock { .. })
         ));
     }

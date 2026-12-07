@@ -688,8 +688,8 @@ fn encode_prefix_dictionary_match(
     buckets: &[(u8, u8); 256],
 ) -> Option<usize> {
     let &first_byte = row.first()?;
-    let (bucket_start, bucket_end) = buckets[usize::from(first_byte)];
-    let (bucket_start, bucket_end) = (usize::from(bucket_start), usize::from(bucket_end));
+    let (start, end) = buckets[usize::from(first_byte)];
+    let (bucket_start, bucket_end) = (usize::from(start), usize::from(end));
     if bucket_start >= bucket_end {
         return None;
     }
@@ -892,8 +892,8 @@ fn compress_whole_dictionary_anchors(
     settings: EncodeSettings<'_>,
     scratch: Option<&mut SymbolScratchSlot>,
 ) -> WholeDictionaryAnchorCompression {
-    let standalone = |scratch| WholeDictionaryAnchorCompression {
-        compression: compress_anchors_standalone(anchor_data, anchor_slices, settings, scratch),
+    let standalone = |slot| WholeDictionaryAnchorCompression {
+        compression: compress_anchors_standalone(anchor_data, anchor_slices, settings, slot),
         front_coded_lcp_wire: None,
     };
     let distinct = anchor_slices.len();

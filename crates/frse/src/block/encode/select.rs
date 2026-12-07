@@ -413,9 +413,8 @@ pub(super) fn collect_anchor_sample<'a, R: RowSource<'a>>(rows: &R) -> AnchorSam
 fn extrapolate_whole_dictionary_cardinality(sample: &AnchorSample<'_>) -> (usize, usize) {
     let row_count = sample.row_count();
     let valid_count = sample.valid_count();
-    let sampled_slots = sample.sampled_slots as usize;
     let observed_unique = sample.unique_rows.len();
-    if sampled_slots >= row_count || sample.singleton_count == 0 {
+    if sample.sampled_slots as usize >= row_count || sample.singleton_count == 0 {
         return (observed_unique, sample.unique_bytes as usize);
     }
 
@@ -703,15 +702,10 @@ fn estimate_anchor_payload_wire(
     settings: EncodeSettings<'_>,
     scratch: Option<&mut SymbolScratchSlot>,
 ) -> usize {
-    let raw_full = scale_bytes(raw_sample_bytes, anchor_scale);
     if raw_sample_bytes == 0 {
         return 0;
     }
-
-    let mut flat = Vec::with_capacity(raw_sample_bytes);
-    for &anchor in anchor_slices {
-        flat.extend_from_slice(anchor);
-    }
+    let raw_full = scale_bytes(raw_sample_bytes, anchor_scale);
 
     let owned_choice;
     let (choice, symbol_table_extra) = if let Some(ref existing) = residual_estimate.symbol {
@@ -729,6 +723,10 @@ fn estimate_anchor_payload_wire(
         (&owned_choice, extra)
     };
 
+    let mut flat = Vec::with_capacity(raw_sample_bytes);
+    for &anchor in anchor_slices {
+        flat.extend_from_slice(anchor);
+    }
     if choice.symbol_table().symbol_count() > 0 && choice.encoder().covers_all_bytes(&flat) {
         let mut compressed = Vec::with_capacity(flat.len());
         choice.encoder().encode(&flat, &mut compressed);

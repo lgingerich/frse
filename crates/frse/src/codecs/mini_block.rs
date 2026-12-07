@@ -1746,18 +1746,18 @@ mod tests {
         assert_eq!(valid_wire[0], 10 | SPARSE_MODE_FLAG);
 
         // 1. Reserved tag 3 in kind table.
-        let mut bad = valid_wire.clone();
-        bad[5] = 0x03;
+        let mut bad_tag = valid_wire.clone();
+        bad_tag[5] = 0x03;
         assert_eq!(
-            MiniBlockIds::read_wire(&mut WireReader::new(&bad), 64, 1000).map(|_| ()),
+            MiniBlockIds::read_wire(&mut WireReader::new(&bad_tag), 64, 1000).map(|_| ()),
             err("mini-block kind table contains reserved tag 3")
         );
 
         // 2. Non-zero trailing padding bits in kind table.
-        let mut bad = valid_wire.clone();
-        bad[5] |= 0x04;
+        let mut bad_padding = valid_wire.clone();
+        bad_padding[5] |= 0x04;
         assert_eq!(
-            MiniBlockIds::read_wire(&mut WireReader::new(&bad), 64, 1000).map(|_| ()),
+            MiniBlockIds::read_wire(&mut WireReader::new(&bad_padding), 64, 1000).map(|_| ()),
             err("mini-block kind table has non-zero padding bits")
         );
 
@@ -1782,17 +1782,19 @@ mod tests {
         );
 
         // 4. Sparse exception equal to base_id (0).
-        let mut bad = valid_wire.clone();
-        let packed_start = bad.len() - 3; // 2 * 10 bits = 20 bits -> 3 bytes
-        bad[packed_start] = 0;
-        bad[packed_start + 1] &= !0x03; // first 10-bit exception -> 0 == base_id
+        let mut bad_exception = valid_wire.clone();
+        let packed_start = bad_exception.len() - 3; // 2 * 10 bits = 20 bits -> 3 bytes
+        bad_exception[packed_start] = 0;
+        bad_exception[packed_start + 1] &= !0x03; // first 10-bit exception -> 0 == base_id
         assert_eq!(
-            MiniBlockIds::read_wire(&mut WireReader::new(&bad), 64, 1000).map(|_| ()),
+            MiniBlockIds::read_wire(&mut WireReader::new(&bad_exception), 64, 1000).map(|_| ()),
             err("non-canonical mini-block sparse exception equals base_id")
         );
         assert_eq!(
-            MiniBlockIds::sum_wire_lengths(&mut WireReader::new(&bad), 64, 1000, |_| Ok(1))
-                .map(|_| ()),
+            MiniBlockIds::sum_wire_lengths(&mut WireReader::new(&bad_exception), 64, 1000, |_| Ok(
+                1
+            ))
+            .map(|_| ()),
             err("non-canonical mini-block sparse exception equals base_id")
         );
 
@@ -1815,9 +1817,13 @@ mod tests {
     fn rejects_non_canonical_bit_width_and_oob_ids() {
         let bad_width = |detail| Err(CodecError::CorruptBlock { detail });
 
-        let mut reader = WireReader::new(&[33, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0]);
         assert_eq!(
-            MiniBlockIds::read_wire(&mut reader, 1, 10).map(|_| ()),
+            MiniBlockIds::read_wire(
+                &mut WireReader::new(&[33, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0]),
+                1,
+                10
+            )
+            .map(|_| ()),
             bad_width("mini-block bit_width does not match the anchor count")
         );
 
@@ -1827,32 +1833,29 @@ mod tests {
             .unwrap()
             .write_wire(&mut wire);
         assert_eq!(wire[0], 8);
-        let mut reader = WireReader::new(&wire);
         assert_eq!(
-            MiniBlockIds::read_wire(&mut reader, 64, 300).map(|_| ()),
+            MiniBlockIds::read_wire(&mut WireReader::new(&wire), 64, 300).map(|_| ()),
             bad_width("mini-block bit_width does not match the anchor count")
         );
 
         // Corrupt a packed 8-bit ID to exceed id_max (200).
         let mut bad_u8_wire = wire.clone();
         *bad_u8_wire.last_mut().unwrap() = 200;
-        let mut reader = WireReader::new(&bad_u8_wire);
         assert_eq!(
-            MiniBlockIds::read_wire(&mut reader, 64, 200).map(|_| ()),
+            MiniBlockIds::read_wire(&mut WireReader::new(&bad_u8_wire), 64, 200).map(|_| ()),
             bad_width("mini-block packed ID out of anchor bounds")
         );
 
         // The encoder asserts `id < distinct`, so corrupt a valid constant group's ID instead:
         // `bit_width (1) | group_count (4) | const bitmap (1) | const ID (1) | packed_len (4)`.
-        let mut wire = Vec::new();
+        let mut constant_wire = Vec::new();
         MiniBlockIds::encode(&[4u32; 64], 5)
             .unwrap()
-            .write_wire(&mut wire);
-        assert_eq!(wire[6], 4);
-        wire[6] = 5;
-        let mut reader = WireReader::new(&wire);
+            .write_wire(&mut constant_wire);
+        assert_eq!(constant_wire[6], 4);
+        constant_wire[6] = 5;
         assert_eq!(
-            MiniBlockIds::read_wire(&mut reader, 64, 5).map(|_| ()),
+            MiniBlockIds::read_wire(&mut WireReader::new(&constant_wire), 64, 5).map(|_| ()),
             bad_width("mini-block constant ID out of anchor bounds")
         );
     }

@@ -21,7 +21,6 @@ use fearless_simd::{Simd, prelude::*, u8x16};
 use super::{PHRASE_LEN_MAX, SymbolTable, SymbolWidth, u12_byte_offset};
 use crate::config::RESIDUAL_PADDING_BYTES;
 use crate::errors::CodecError;
-use crate::util::narrow;
 use crate::util::u64_to_usize;
 
 // The `U12` fast paths read codes in 8-byte words; padding keeps a row's last word in the payload.
@@ -455,7 +454,6 @@ impl SymbolTable {
     ) -> usize {
         let (table, lens) = self.tables_array::<N>();
         // Trusted-stream mask: a no-op on validated codes (see the `decode.rs` module docs).
-        let mask32: u32 = narrow(N - 1);
         let mask = N - 1;
         let bit_shift = (token_index & 1) * 4;
         let mut byte_offset = u12_byte_offset(token_index);
@@ -486,8 +484,8 @@ impl SymbolTable {
                 .and_then(|slice| slice.first_chunk_mut::<48>())
         {
             let word = u32::from_le_bytes(*chunk) >> bit_shift;
-            let code0 = (word & mask32) as usize;
-            let code1 = ((word >> 12) & mask32) as usize;
+            let code0 = word as usize & mask;
+            let code1 = (word >> 12) as usize & mask;
             window[0..16].copy_from_slice(&table[code0]);
             let phrase0_len = usize::from(lens[code0] & 31);
             window[phrase0_len..phrase0_len + 16].copy_from_slice(&table[code1]);
@@ -558,7 +556,6 @@ impl SymbolTable {
     ) -> usize {
         let (table, lens) = self.tables_array::<N>();
         // Trusted-stream mask: a no-op on validated codes (see the `decode.rs` module docs).
-        let mask32: u32 = narrow(N - 1);
         let mask = N - 1;
         let bit_shift = (token_index & 1) * 4;
         let mut byte_offset = u12_byte_offset(token_index);
@@ -590,8 +587,8 @@ impl SymbolTable {
                 .and_then(|slice| slice.first_chunk::<4>())
         {
             let word = u32::from_le_bytes(*chunk) >> bit_shift;
-            let code0 = (word & mask32) as usize;
-            let code1 = ((word >> 12) & mask32) as usize;
+            let code0 = word as usize & mask;
+            let code1 = (word >> 12) as usize & mask;
             u8x16::from_slice(simd, &table[code0])
                 .store_slice(&mut target[position..position + 16]);
             position += usize::from(lens[code0]);

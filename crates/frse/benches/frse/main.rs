@@ -188,37 +188,41 @@ fn run_queries() {
             .collect();
 
         // Official C++ FSST-8 decode + substring scan
-        let mut iters = 0usize;
-        let start = Instant::now();
-        while iters < 3 || start.elapsed().as_secs_f64() < 0.04 {
-            for block in &fsst_blocks {
-                block.decode_all(&mut out, &mut offsets);
-                let mut hits = 0u64;
-                for pair in offsets.windows(2) {
-                    let row = &out[pair[0] as usize..pair[1] as usize];
-                    if row
-                        .windows(contains_needle.len())
-                        .any(|window| window == contains_needle.as_slice())
-                    {
-                        hits += 1;
+        let fsst_gbps = {
+            let mut iters = 0usize;
+            let start = Instant::now();
+            while iters < 3 || start.elapsed().as_secs_f64() < 0.04 {
+                for block in &fsst_blocks {
+                    block.decode_all(&mut out, &mut offsets);
+                    let mut hits = 0u64;
+                    for pair in offsets.windows(2) {
+                        let row = &out[pair[0] as usize..pair[1] as usize];
+                        if row
+                            .windows(contains_needle.len())
+                            .any(|window| window == contains_needle.as_slice())
+                        {
+                            hits += 1;
+                        }
                     }
+                    checksum ^= hits;
                 }
-                checksum ^= hits;
+                iters += 1;
             }
-            iters += 1;
-        }
-        let fsst_gbps = (raw_bytes as f64 * iters as f64) / start.elapsed().as_secs_f64() / 1e9;
+            (raw_bytes as f64 * iters as f64) / start.elapsed().as_secs_f64() / 1e9
+        };
 
         // Official C++ OnPair16 native contains
-        let mut iters = 0usize;
-        let start = Instant::now();
-        while iters < 3 || start.elapsed().as_secs_f64() < 0.04 {
-            for block in &onpair_blocks {
-                checksum ^= block.contains_count(&contains_needle) as u64;
+        let onpair_gbps = {
+            let mut iters = 0usize;
+            let start = Instant::now();
+            while iters < 3 || start.elapsed().as_secs_f64() < 0.04 {
+                for block in &onpair_blocks {
+                    checksum ^= block.contains_count(&contains_needle) as u64;
+                }
+                iters += 1;
             }
-            iters += 1;
-        }
-        let onpair_gbps = (raw_bytes as f64 * iters as f64) / start.elapsed().as_secs_f64() / 1e9;
+            (raw_bytes as f64 * iters as f64) / start.elapsed().as_secs_f64() / 1e9
+        };
 
         let mut bench_query = |query_fn: &dyn Fn(&FrseBlock, &mut Vec<u64>)| -> f64 {
             let mut iters = 0usize;

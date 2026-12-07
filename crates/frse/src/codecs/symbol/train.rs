@@ -266,16 +266,15 @@ impl SymbolTrainScratch {
         };
         let short2 = &self.index_scratch.short2;
         self.token_buffer.clear();
-        let source_len = source.len();
         let mut position = 0usize;
-        while position + 8 <= source_len {
+        while position + 8 <= source.len() {
             let (len, code) =
                 self.index
                     .match_fast8_lut(source, position, table_bytes, single, short2);
             self.token_buffer.push(code);
             position += len;
         }
-        while position < source_len {
+        while position < source.len() {
             let (len, code) = self.index.match_tail_lut(source, position, single, short2);
             self.token_buffer.push(code);
             position += len;
@@ -401,9 +400,9 @@ impl SymbolTable {
             has_holdout,
         };
 
-        let (symbol_table, encoder) = with_symbol_scratch(scratch, |symbol_scratch| {
+        let (symbol_table, encoder) = with_symbol_scratch(scratch, |unguarded| {
             // RAII guard ensures `index_scratch.short2` is restored to all `u16::MAX` even on unwind.
-            let guard = TrainShort2Guard(symbol_scratch);
+            let guard = TrainShort2Guard(unguarded);
             let symbol_scratch = &mut *guard.0;
 
             // Stage 1: Always train a clean `U8`-native table (compact `<= 768` merge pool) so
@@ -940,17 +939,6 @@ fn collect_training_and_validation_samples<'a, R: RowSource<'a>>(
         coprime_stride(valid_nonempty / target_items)
     };
 
-    let split = TrainingSplit {
-        train: Vec::with_capacity(target_items.min(SYMBOLS_MAX) + 16),
-        train_bytes: 0,
-        validation: Vec::with_capacity(if want_value {
-            (target_items / 2).min(SYMBOLS_MAX) + 16
-        } else {
-            0
-        }),
-        validation_bytes: 0,
-    };
-
     // Stride over every row only when no row is NULL and at least half are non-empty.
     let mostly_sampleable = !rows.has_nulls() && valid_nonempty * 2 >= rows.len() + extra.len();
     let domain = if mostly_sampleable {
@@ -959,7 +947,16 @@ fn collect_training_and_validation_samples<'a, R: RowSource<'a>>(
         StrideDomain::ValidNonEmptyRows
     };
     let mut collector = SampleCollector {
-        split,
+        split: TrainingSplit {
+            train: Vec::with_capacity(target_items.min(SYMBOLS_MAX) + 16),
+            train_bytes: 0,
+            validation: Vec::with_capacity(if want_value {
+                (target_items / 2).min(SYMBOLS_MAX) + 16
+            } else {
+                0
+            }),
+            validation_bytes: 0,
+        },
         long_rows: Vec::new(),
         taken: 0,
         want_value,

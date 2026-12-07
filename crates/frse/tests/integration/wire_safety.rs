@@ -590,10 +590,12 @@ fn rejects_non_canonical_encodings() {
         wire.push(0b10); // ids [0, 1]
         wire
     };
-    let Ok(block) = FrseBlock::from_bytes(&whole_dict(b"xy"), &ReadOptions::default()) else {
+    let Ok(whole_dictionary_block) =
+        FrseBlock::from_bytes(&whole_dict(b"xy"), &ReadOptions::default())
+    else {
         panic!("canonical WholeDictionary control wire must parse");
     };
-    assert!(!block.row_eq(0, 1).unwrap());
+    assert!(!whole_dictionary_block.row_eq(0, 1).unwrap());
     assert_eq!(
         FrseBlock::from_bytes(&whole_dict(b"xx"), &ReadOptions::default()).err(),
         corrupt("WholeDictionary anchor table is not strictly sorted")
@@ -625,14 +627,15 @@ fn rejects_non_canonical_encodings() {
         wire.extend_from_slice(&packed);
         wire
     };
-    let Ok(block) = FrseBlock::from_bytes(&nibble([0x10, 0x02]), &ReadOptions::default()) else {
+    let Ok(nibble_block) = FrseBlock::from_bytes(&nibble([0x10, 0x02]), &ReadOptions::default())
+    else {
         panic!("canonical Nibble16 control wire must parse");
     };
     let mut row = Vec::new();
-    block.decode_row(0, &mut row).unwrap();
+    nibble_block.decode_row(0, &mut row).unwrap();
     assert_eq!(row, b"abc");
     let mut bitmap = Vec::new();
-    block
+    nibble_block
         .filter_eq(b"abc", None, &mut bitmap)
         .expect("selection mask covers every row");
     assert_eq!(bitmap, [1]);

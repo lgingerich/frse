@@ -174,10 +174,9 @@ impl FrseBlock {
                 }
             }
         }
-        let needle_len = needle.len();
         let mut row_buffer = Vec::new();
         active_rows.for_each(|row_index| {
-            if row_len(row_out_offsets, row_index) == needle_len
+            if row_len(row_out_offsets, row_index) == needle.len()
                 && self.eq_valid_buffer(row_index, needle, &mut row_buffer)
             {
                 set_bit(output_bitmap, row_index);
@@ -198,7 +197,6 @@ impl FrseBlock {
             anchors,
             row_anchors,
         } = dictionary;
-        let needle_len = needle.len();
         let no_residuals = self.residual_mode() == ResidualMode::Empty;
         let mut anchor_verdicts = [Verdict::Reject; 256];
         assert!(
@@ -209,7 +207,7 @@ impl FrseBlock {
             let anchor_slice = anchors.slice(anchor_index);
             *slot = if !needle.starts_with(anchor_slice) {
                 Verdict::Reject
-            } else if anchor_slice.len() == needle_len {
+            } else if anchor_slice.len() == needle.len() {
                 Verdict::Accept
             } else if no_residuals {
                 Verdict::Reject
@@ -222,12 +220,12 @@ impl FrseBlock {
             match anchor_verdicts[usize::from(row_anchors[row_index])] {
                 Verdict::Reject => {}
                 Verdict::Accept => {
-                    if row_len(row_out_offsets, row_index) == needle_len {
+                    if row_len(row_out_offsets, row_index) == needle.len() {
                         set_bit(output_bitmap, row_index);
                     }
                 }
                 Verdict::Undecided => {
-                    if row_len(row_out_offsets, row_index) == needle_len
+                    if row_len(row_out_offsets, row_index) == needle.len()
                         && self.eq_valid_buffer(row_index, needle, &mut row_buffer)
                     {
                         set_bit(output_bitmap, row_index);
@@ -247,7 +245,6 @@ impl FrseBlock {
         active_rows: ActiveRows<'_>,
         output_bitmap: &mut [u64],
     ) -> bool {
-        let needle_len = needle.len();
         match residuals {
             ResidualData::Symbol {
                 symbol_table,
@@ -269,8 +266,8 @@ impl FrseBlock {
             }
             ResidualData::Radix(RadixResidual::Nibble16(residual)) => {
                 let packed = residual.alphabet.covers(needle).then(|| {
-                    let mut packed_buffer = Vec::with_capacity(needle_len.div_ceil(2));
-                    if needle_len > 0 {
+                    let mut packed_buffer = Vec::with_capacity(needle.len().div_ceil(2));
+                    if !needle.is_empty() {
                         residual.alphabet.encode(needle, &mut packed_buffer);
                     }
                     packed_buffer
@@ -287,8 +284,8 @@ impl FrseBlock {
             }
             ResidualData::Radix(RadixResidual::Radix64(residual)) => {
                 let packed = residual.alphabet.covers(needle).then(|| {
-                    let mut packed_buffer = Vec::with_capacity((needle_len * 6).div_ceil(8));
-                    if needle_len > 0 {
+                    let mut packed_buffer = Vec::with_capacity((needle.len() * 6).div_ceil(8));
+                    if !needle.is_empty() {
                         residual.alphabet.encode(needle, &mut packed_buffer);
                     }
                     packed_buffer
@@ -511,8 +508,7 @@ fn filter_eq_direct_packed<A: PackedAlphabet>(
     let offsets = offsets.as_slice();
     let exceptions = exceptions.as_deref();
     if let Some(packed_needle) = packed {
-        let needle_len = needle.len();
-        if needle_len == 0 {
+        if needle.is_empty() {
             active_rows.for_each(|row_index| {
                 if row_len(row_out_offsets, row_index) == 0 {
                     set_bit(output_bitmap, row_index);
@@ -524,7 +520,7 @@ fn filter_eq_direct_packed<A: PackedAlphabet>(
                     (offsets[row_index] as usize, offsets[row_index + 1] as usize);
                 // Deliberate short-circuit: the length rejects most rows, and an empty span (a
                 // NULL or exception row) is skipped before the byte compare.
-                if row_len(row_out_offsets, row_index) == needle_len
+                if row_len(row_out_offsets, row_index) == needle.len()
                     && payload_start < payload_end
                     && &payload[payload_start..payload_end] == packed_needle
                 {
@@ -578,13 +574,12 @@ fn filter_eq_direct_symbol(
     active_rows: ActiveRows<'_>,
     output_bitmap: &mut [u64],
 ) {
-    let needle_len = needle.len();
     let SymbolStream {
         symbol_table,
         payload,
         ..
     } = stream;
-    if needle_len == 0 {
+    if needle.is_empty() {
         active_rows.for_each(|row_index| {
             if row_len(row_out_offsets, row_index) == 0 {
                 set_bit(output_bitmap, row_index);
@@ -604,7 +599,7 @@ fn filter_eq_direct_symbol(
         TokenVerdicts::first(&verdicts),
         active_rows,
         output_bitmap,
-        |row_index| (row_len(row_out_offsets, row_index) != needle_len).then_some(false),
+        |row_index| (row_len(row_out_offsets, row_index) != needle.len()).then_some(false),
         |tokens| symbol_early_exit_eq(symbol_table, payload, tokens, needle),
     );
 }

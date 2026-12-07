@@ -30,10 +30,7 @@ use fearless_simd::{Level, dispatch};
 use super::wire::{
     HeaderFlags, ParsedHeader, ReadOptions, parse_header, parse_header_and_verify_checksum,
 };
-use super::{
-    AnchorMode, FrseBlock, ResidualMode, WIRE_CHECKSUM_BYTES, WIRE_CHECKSUMMED_BYTES_MIN,
-    WIRE_HEADER_BYTES,
-};
+use super::{AnchorMode, FrseBlock, ResidualMode, WIRE_HEADER_BYTES};
 use crate::codecs::mini_block::MiniBlockIds;
 use crate::codecs::radix::{
     Alphabet16, Alphabet64, NibbleSimdRegisters, SkeletonSimdRegisters, SkeletonTemplate,
@@ -42,7 +39,6 @@ use crate::codecs::symbol::{SeedDictionary, SymbolTable};
 use crate::config::{DECODE_BUFFER_PADDING, DecodeLimits};
 use crate::errors::{CodecError, RowError};
 use crate::util::bitmap::is_valid_bit;
-use crate::util::crc32c::crc32c;
 use crate::util::u64_to_usize;
 use crate::util::wire::{BorrowedPackedU32, WireReader};
 
@@ -482,21 +478,7 @@ impl<'a> FrseBlockRef<'a> {
         if !self.has_checksum {
             return Err(CodecError::MissingChecksum);
         }
-        assert!(
-            self.bytes.len() >= WIRE_CHECKSUMMED_BYTES_MIN,
-            "parse_header rejects checksummed buffers shorter than the header plus the CRC"
-        );
-        let split = self.bytes.len() - WIRE_CHECKSUM_BYTES;
-        let expected = u32::from_le_bytes([
-            self.bytes[split],
-            self.bytes[split + 1],
-            self.bytes[split + 2],
-            self.bytes[split + 3],
-        ]);
-        let actual = crc32c(&self.bytes[..split]);
-        if actual != expected {
-            return Err(CodecError::ChecksumMismatch { expected, actual });
-        }
+        parse_header_and_verify_checksum(self.bytes)?;
         Ok(())
     }
 

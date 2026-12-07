@@ -426,53 +426,46 @@ mod tests {
         // symbol_count = 4097 (> 4096)
         let mut buffer = (4097u16).to_le_bytes().to_vec();
         buffer.extend_from_slice(&[0, 1]);
-        let mut reader = WireReader::new(&buffer);
         assert!(matches!(
-            SymbolTable::read_wire(&mut reader),
+            SymbolTable::read_wire(&mut WireReader::new(&buffer)),
             Err(CodecError::CorruptBlock { .. })
         ));
 
         // len_max = 0 with symbol_count = 1
-        let mut reader = WireReader::new(&[1, 0, 0, 0, 1, b'a']);
         assert!(matches!(
-            SymbolTable::read_wire(&mut reader),
+            SymbolTable::read_wire(&mut WireReader::new(&[1, 0, 0, 0, 1, b'a'])),
             Err(CodecError::CorruptBlock { .. })
         ));
 
         // len_max = 17 (> 16)
-        let mut reader = WireReader::new(&[1, 0, 0, 17, 1, b'a']);
         assert!(matches!(
-            SymbolTable::read_wire(&mut reader),
+            SymbolTable::read_wire(&mut WireReader::new(&[1, 0, 0, 17, 1, b'a'])),
             Err(CodecError::CorruptBlock { .. })
         ));
 
         // non-canonical len_max (claims 8, longest phrase is 1)
-        let mut reader = WireReader::new(&[1, 0, 0, 8, 1, b'a']);
         assert!(matches!(
-            SymbolTable::read_wire(&mut reader),
+            SymbolTable::read_wire(&mut WireReader::new(&[1, 0, 0, 8, 1, b'a'])),
             Err(CodecError::CorruptBlock {
                 detail: "symbol dictionary max_len does not match phrases"
             })
         ));
 
         // symbol length = 0
-        let mut reader = WireReader::new(&[1, 0, 0, 8, 0]);
         assert!(matches!(
-            SymbolTable::read_wire(&mut reader),
+            SymbolTable::read_wire(&mut WireReader::new(&[1, 0, 0, 8, 0])),
             Err(CodecError::CorruptBlock { .. })
         ));
 
         // invalid width_tag = 2
-        let mut reader = WireReader::new(&[1, 0, 2, 8, 1, b'a']);
         assert!(matches!(
-            SymbolTable::read_wire(&mut reader),
+            SymbolTable::read_wire(&mut WireReader::new(&[1, 0, 2, 8, 1, b'a'])),
             Err(CodecError::InvalidTag { tag: 2, .. })
         ));
 
         // 1-symbol U12 dictionary allocates only the smallest power-of-two tier (16 entries).
-        let mut reader = WireReader::new(&[1, 0, 1, 1, 1, b'a']);
-        let symbol_table =
-            SymbolTable::read_wire(&mut reader).expect("1-symbol U12 symbol table should parse");
+        let symbol_table = SymbolTable::read_wire(&mut WireReader::new(&[1, 0, 1, 1, 1, b'a']))
+            .expect("1-symbol U12 symbol table should parse");
         assert_eq!(symbol_table.width, SymbolWidth::U12);
         assert_eq!(symbol_table.table_capacity(), 16);
         let mut skip_reader = WireReader::new(&[1, 0, 1, 1, 1, b'a']);
