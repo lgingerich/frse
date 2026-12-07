@@ -8,6 +8,7 @@
     reason = "benchmark harness drivers intentionally group table reporting and mode dispatch"
 )]
 
+mod apis;
 #[expect(dead_code, reason = "shared with tests/integration")]
 mod baselines;
 mod corpus;
@@ -41,12 +42,15 @@ fn main() {
         }
         "queries" => run_queries(),
         "configs" => run_configs(),
+        "apis" => apis::run_apis(&args[1..]),
         "all" => {
             real::run_official_synth();
             println!();
             run_queries();
             println!();
             run_configs();
+            println!();
+            apis::run_apis(&[]);
         }
         "-h" | "--help" | "help" => print_usage(),
         other => {
@@ -66,7 +70,8 @@ fn print_usage() {
          Canonical real-world corpus (Parquet dev/heldout with NULLs & queries, or legacy real92)\n  \
          queries                         Compressed-domain queries vs official C++ FSST-8 & OnPair16\n  \
          configs                         CodecConfig (symbols_max / train_rounds) & SeedDictionary @ 64 KB pages\n  \
-         all                             Run official_synth, queries, and configs"
+         apis [--block-kb N]             Scalar row APIs, remaining filters, filter_in by needle count\n  \
+         all                             Run official_synth, queries, configs, and apis"
     );
 }
 

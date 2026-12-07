@@ -31,6 +31,12 @@ cargo bench --bench frse -- queries
 # CodecConfig (symbols_max / train_rounds) sweep & cross-page SeedDictionary (@ 64 KB pages)
 cargo bench --bench frse -- configs
 
-# Run official_synth, queries, and configs in sequence
+# Public query APIs that `queries` skips: scalar row calls, ends_with / between / ILIKE filters,
+# hash_all, might_contain_prefix, and filter_in at 4..200 needles (best of 5 rounds per cell).
+# Small blocks expose per-call costs that 1 MiB blocks hide.
+cargo bench --bench frse -- apis
+cargo bench --bench frse -- apis --block-kb 4
+
+# Run official_synth, queries, configs, and apis in sequence
 cargo bench --bench frse -- all
 ```
