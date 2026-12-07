@@ -1,6 +1,6 @@
 # Architecture
 
-Project-specific architecture and invariants for `FrseCodec`. Universal Rust workflow lives in [AGENTS.md](../AGENTS.md). The normative binary specification and golden test vectors live in [WIRE_FORMAT.md](WIRE_FORMAT.md). For a compact (~400 LOC) executable walkthrough of the wire format and both stages, see [python_reference/](python_reference).
+Project-specific architecture and invariants for `FrseCodec`. Universal Rust workflow lives in [AGENTS.md](../AGENTS.md). The normative binary specification and golden test vectors live in [WIRE_FORMAT.md](WIRE_FORMAT.md). For visual pipeline walkthroughs and SIMD decode internals, see [FUNDAMENTALS.md](FUNDAMENTALS.md); for a readable pure-Python implementation of the core two-stage algorithms, see [python_reference/](python_reference).
 
 ## Purpose
 
@@ -104,7 +104,7 @@ Inside `src/`, all internal modules are crate-private (`lib.rs` re-exports the c
   - `block/mod.rs`: `AnchorMode`, `ResidualMode`, `WholeDictionaryExport`, `CompareOp`, `Collation` + built-in collations (`BinaryCollation`, `AsciiCaseInsensitiveCollation`), fallible `FrseCodec::encode*` / `encode_nullable*` / `encode_offsets*`, `FrseBlock`, `AnchorTable`, unified `PrefixFrame`, 3-family `ResidualData` (`Radix` / `Symbol` / `Raw` / `Empty`), and `BlockData::{WholeDictionary, Framed}`.
   - `block/radix_residual.rs`: Unified `RadixResidual` enum (`SkeletonNibble16`, `Nibble16`, `Radix64`) centralizing alphabet/template pruning, preloaded SIMD row decoding, and `PackedAlphabet`-generic scalar queries.
   - `block/encode/` (explicitly mirrors Stage 1 → Stage 2):
-    - `block/encode/mod.rs`: Thin top-level `FrseBlock::encode_source` orchestrator (`select` → Stage 1 `anchor` / Stage 2 `residual`), `OwnedRowSource`, and `empty_block`.
+    - `block/encode/mod.rs`: Thin top-level `FrseBlock::encode_source` orchestrator (`select` → Stage 1 `anchor` / Stage 2 `residual`) and `OwnedRowSource`.
     - `block/encode/select.rs`: Contiguous 32-row chunk sampling, Chao2 cardinality estimation, holdout split-sample MDL mode selection, and exact 4-byte-prefiltered LCP-interval prefix mining.
     - `block/encode/anchor.rs`: **Stage 1** cross-row encoders (`WholeDictionary` dedup/sort/front-coding, `Stride8Prefix`, `PrefixDictionary`, and `encode_prefix_frame_payload`).
     - `block/encode/residual.rs`: **Stage 2** within-row encoders (`Direct`, `try_encode_radix4`, `try_encode_radix64`, `select_symbol_table*`, and `encode_symbol_or_radix64_or_raw`).
@@ -122,7 +122,7 @@ Inside `src/`, all internal modules are crate-private (`lib.rs` re-exports the c
     - `block/query/filter/`: Vectorized 64-bit bitmap filters with `selection_mask: Option<&[u64]>` pushdown:
       - `filter/mod.rs`: Shared active-row & PFOR exception helpers, `filter_is_null`, `filter_is_not_null`, `filter_with_collation`, `filter_predicate`.
       - `filter/whole_dictionary.rs`: Stage 1 `WholeDictionary` ID-equality, sorted ID-range, and hit-broadcast bitmap filters.
-      - `filter/eq.rs`: `filter_eq`, `filter_ne`, `filter_in`.
+      - `filter/eq.rs`: `filter_eq`, `filter_ne`, `filter_in`, `filter_in_set`.
       - `filter/compare.rs`: `filter_lt`, `filter_le`, `filter_gt`, `filter_ge`, `filter_between`.
       - `filter/prefix_suffix.rs`: `filter_starts_with`, `filter_ends_with`.
       - `filter/contains.rs`: `filter_contains`.

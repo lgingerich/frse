@@ -63,7 +63,7 @@ assert_eq!(row, b"https://shop.example.com/checkout/pay");
 
 ### Apache Arrow
 
-The companion [`frse-arrow`](crates/frse-arrow) crate encodes and decodes `StringArray`, `LargeStringArray`, `BinaryArray`, `LargeBinaryArray`, `StringViewArray`, and `DictionaryArray` directly:
+The companion [`frse-arrow`](crates/frse-arrow) crate encodes and decodes `StringArray`, `LargeStringArray`, `BinaryArray`, `LargeBinaryArray`, `StringViewArray`, `BinaryViewArray`, and `DictionaryArray` directly:
 
 ```rust
 use arrow_array::StringArray;
@@ -123,7 +123,7 @@ Every block takes one of two physical layouts—**`WholeDictionary`** (whole-str
 > - **`PrefixDictionary`** (Stage 1) stores *shared leading prefixes* across unsorted rows (`https://.../`).
 > - **`Symbol`** (Stage 2) is a *substring phrase table* (like FSST / OnPair) that compresses individual rows byte-by-byte.
 
-The encoder selects both stages automatically via holdout MDL wire-byte scoring on a contiguous sample of the block. For a compact, readable implementation of the exact wire format and both stages, see the ~400-line [Python reference](docs/python_reference) alongside [ARCHITECTURE.md](docs/ARCHITECTURE.md).
+The encoder selects both stages automatically via holdout MDL wire-byte scoring on a contiguous sample of the block. For a readable pure-Python implementation of both stages and the core algorithms, see the [Python reference](docs/python_reference) alongside [ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Development
 
@@ -137,9 +137,10 @@ cargo bench --bench frse -- real --split dev # benchmark on the canonical real-w
 ## Documentation
 
 - [ARCHITECTURE.md](docs/ARCHITECTURE.md) — Two-stage design, module boundaries, and core invariants.
+- [FUNDAMENTALS.md](docs/FUNDAMENTALS.md) — First-principles walkthrough, visual examples, and SIMD/ILP decode internals.
 - [WIRE_FORMAT.md](docs/WIRE_FORMAT.md) — Normative binary format specification and golden test vectors.
-- [python_reference/](docs/python_reference) — Minimal, readable Python implementation of the FRSE wire format and 2-stage decoder.
-- [RESEARCH_LOG.md](docs/RESEARCH_LOG.md) — Experimental logs and benchmark history.
+- [python_reference/](docs/python_reference) — Readable pure-Python implementation of the FRSE two-stage algorithms.
+- [RESEARCH_LOG.md](docs/RESEARCH_LOG.md) — Historical prototyping logs and early benchmark history.
 
 ## License
 

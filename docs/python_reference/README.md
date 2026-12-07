@@ -13,7 +13,7 @@ uv run main.py   # encodes 10 kinds of string columns and verifies every row dec
 |---|---|---|
 | Block: frame + residual, `O(1)` row decode | [`frse_block.py`](frse_block.py) | [`src/block/mod.rs`](../../crates/frse/src/block/mod.rs), [`src/block/decode/`](../../crates/frse/src/block/decode/mod.rs) |
 | Choosing the frame and residual from a sample | [`selection.py`](selection.py) | [`src/block/encode/select.rs`](../../crates/frse/src/block/encode/select.rs) |
-| Encoding residuals | [`residual.py`](residual.py) | [`src/block/encode/mod.rs`](../../crates/frse/src/block/encode/mod.rs) |
+| Encoding residuals | [`residual.py`](residual.py) | [`src/block/encode/residual.rs`](../../crates/frse/src/block/encode/residual.rs) |
 | Phrase compression (`Symbol`) | [`symbol.py`](symbol.py) | [`src/codecs/symbol/`](../../crates/frse/src/codecs/symbol/mod.rs) |
 | Templates and bit-packing (`SkeletonNibble16`, `Nibble16`, `Radix64`) | [`radix.py`](radix.py) | [`src/codecs/radix/`](../../crates/frse/src/codecs/radix/mod.rs) |
 | Dictionary ids per row | [`mini_block.py`](mini_block.py) | [`src/codecs/mini_block.rs`](../../crates/frse/src/codecs/mini_block.rs) |
