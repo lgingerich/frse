@@ -499,7 +499,7 @@ mod tests {
             let entry = format!("v{anchor_index:05}");
             len_max = len_max.max(entry.len());
             data.extend_from_slice(entry.as_bytes());
-            offsets.push(data.len() as u32);
+            offsets.push(narrow(data.len()));
         }
         data.resize(data.len() + DECODE_BUFFER_PADDING as usize, 0);
         AnchorTable {
@@ -508,7 +508,7 @@ mod tests {
             hashes: OnceLock::new(),
             wire_compressed: None,
             front_coded_lcp_wire: None,
-            len_max: len_max as u32,
+            len_max: narrow(len_max),
         }
     }
 
@@ -521,8 +521,8 @@ mod tests {
                 (1usize << (bit_width - 1)) + 1
             };
             let anchors = build_anchor_table(distinct);
-            let last_id = (distinct - 1) as u32;
-            let mid_id = (distinct / 2) as u32;
+            let last_id: u32 = narrow(distinct - 1);
+            let mid_id: u32 = narrow(distinct / 2);
 
             // 165 rows: group 0 constant (64 rows), group 1 packed (64 rows), group 2 partial (37
             // rows).
@@ -533,7 +533,7 @@ mod tests {
                     0 => 0,
                     1 => last_id,
                     2 => mid_id,
-                    _ => (row_offset as u32) % (distinct as u32),
+                    _ => narrow::<u32, _>(row_offset % distinct),
                 };
                 row_ids.push(anchor_id);
             }

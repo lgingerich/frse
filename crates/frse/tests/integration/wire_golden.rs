@@ -9,15 +9,15 @@ fn hex_decode(hex: &str) -> Vec<u8> {
         .filter(|byte| !byte.is_ascii_whitespace() && *byte != b'_')
         .collect();
     assert_eq!(clean.len() % 2, 0, "odd hex length");
+    let nibble = |byte: u8| {
+        let digit = char::from(byte).to_digit(16).expect("valid hex");
+        u8::try_from(digit).expect("a hex digit is below 16")
+    };
     clean
         .as_chunks::<2>()
         .0
         .iter()
-        .map(|pair| {
-            let high_nibble = (pair[0] as char).to_digit(16).expect("valid hex") as u8;
-            let low_nibble = (pair[1] as char).to_digit(16).expect("valid hex") as u8;
-            (high_nibble << 4) | low_nibble
-        })
+        .map(|pair| (nibble(pair[0]) << 4) | nibble(pair[1]))
         .collect()
 }
 
@@ -338,7 +338,8 @@ fn golden_binary_wire_vectors_match_spec() {
     );
     let v4_roundtrip = FrseBlock::from_bytes(&v4_golden, &ReadOptions::default()).unwrap();
     for (row_idx, &want) in skeleton_rows.iter().enumerate() {
-        assert!(v4_roundtrip.decode_row(row_idx as u32, &mut row).unwrap());
+        let row_id = u32::try_from(row_idx).unwrap();
+        assert!(v4_roundtrip.decode_row(row_id, &mut row).unwrap());
         assert_eq!(row.as_slice(), want);
     }
 

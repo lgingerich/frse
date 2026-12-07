@@ -140,7 +140,7 @@ fn load_parquet_column(path: &Path, cap_bytes: usize) -> Result<ColumnData, Stri
         } else {
             null_count += 1;
         }
-        offsets.push(flat.len() as u32);
+        offsets.push(u32::try_from(flat.len()).expect("bench columns stay under 4 GiB"));
         num_rows += 1;
         true
     };
@@ -225,7 +225,7 @@ fn load_text_column(path: &Path, cap_bytes: usize) -> Result<ColumnData, String>
     }
     for row in rows {
         flat.extend_from_slice(row);
-        offsets.push(flat.len() as u32);
+        offsets.push(u32::try_from(flat.len()).expect("bench columns stay under 4 GiB"));
     }
     Ok(ColumnData {
         flat,
@@ -296,12 +296,16 @@ fn gen_ra_ids(num_rows: usize, count: usize) -> Vec<u32> {
         state ^= state << 13;
         state ^= state >> 7;
         state ^= state << 17;
-        ids.push((state as usize % bound) as u32);
+        let id = usize::try_from(state).expect("usize is 64 bits") % bound;
+        ids.push(u32::try_from(id).expect("row ids fit u32"));
     }
     ids
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "bench driver threads reusable scratch buffers and the checksum through each call"
+)]
 fn bench_frse(
     blocks: &[NullableBlock<'_>],
     raw_bytes: usize,
@@ -340,7 +344,7 @@ fn bench_frse(
 
     let comp_bytes: usize = encoded
         .iter()
-        .map(|block| block.compressed_bytes() as usize)
+        .map(|block| usize::try_from(block.compressed_bytes()).expect("usize is 64 bits"))
         .sum();
     let mode_summary = encoded.first().map_or_else(
         || "Empty".to_string(),
@@ -407,7 +411,10 @@ fn bench_frse(
     Ok((metric, encoded, mode_summary))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "bench driver threads reusable scratch buffers and the checksum through each call"
+)]
 fn bench_parquet_baseline(
     kind: BaselineKind,
     blocks: &[NullableBlock<'_>],
@@ -477,7 +484,10 @@ fn bench_parquet_baseline(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "bench driver threads reusable scratch buffers and the checksum through each call"
+)]
 fn bench_official_fsst8(
     blocks: &[NullableBlock<'_>],
     raw_bytes: usize,
@@ -880,6 +890,11 @@ fn run_query_and_take_suite(
             let (flat_buf, flat_offs, max_len) = flatten_rows(&blk0.valid_rows);
             let onpair_blk = OfficialOnPair::encode_flat(&flat_buf, &flat_offs, max_len, 16);
 
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "a non-negative fraction of the row count; std has no checked f64 to usize"
+            )]
             let k = ((blk0.valid_rows.len() as f64 * sel_pct).round() as usize).max(1);
             let mut indices = gen_ra_ids(blk0.valid_rows.len(), k);
             indices.sort_unstable();
@@ -949,7 +964,7 @@ pub fn run_official_synth() {
         col_offsets.push(0u32);
         for row in generated.rows() {
             flat.extend_from_slice(row);
-            col_offsets.push(flat.len() as u32);
+            col_offsets.push(u32::try_from(flat.len()).expect("bench columns stay under 4 GiB"));
         }
         let col = ColumnData {
             flat,

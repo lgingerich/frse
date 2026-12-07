@@ -582,12 +582,19 @@ mod tests {
         let _ = coprime_stride(usize::MAX);
     }
 
+    /// SipHash-2-4-128 of `pieces` written in order, with the reference key `k = 00..0f`.
+    fn sip_hash(pieces: &[&[u8]]) -> [u8; 16] {
+        let mut hasher = SipHasher24::new(0x0706_0504_0302_0100, 0x0f0e_0d0c_0b0a_0908);
+        for piece in pieces {
+            hasher.write(piece);
+        }
+        hasher.finish().to_le_bytes()
+    }
+
     #[test]
     fn siphash24_128_reference_vectors() {
         // Official SipHash-2-4-128 test vectors (Aumasson & Bernstein, k = 00..0f, msg =
         // 00..len-1).
-        let key0 = 0x0706_0504_0302_0100u64;
-        let key1 = 0x0f0e_0d0c_0b0a_0908u64;
         let expected: [[u8; 16]; 4] = [
             [
                 0xa3, 0x81, 0x7f, 0x04, 0xba, 0x25, 0xa8, 0xe6, 0x6d, 0xf6, 0x72, 0x14, 0xc7, 0x55,
@@ -607,13 +614,6 @@ mod tests {
             ],
         ];
         let input_buffer: Vec<u8> = (0u8..64).collect();
-        let sip_hash = |pieces: &[&[u8]]| {
-            let mut hasher = SipHasher24::new(key0, key1);
-            for piece in pieces {
-                hasher.write(piece);
-            }
-            hasher.finish().to_le_bytes()
-        };
         for (len, expected_bytes) in expected.iter().enumerate() {
             let input = &input_buffer[..len];
             assert_eq!(
@@ -622,7 +622,12 @@ mod tests {
                 "siphash24-128 mismatch at len={len}"
             );
         }
+    }
+
+    #[test]
+    fn siphash24_128_full_word_and_multi_word_lengths() {
         // Full-word, word-plus-tail, and multi-word lengths, from the same reference algorithm.
+        let input_buffer: Vec<u8> = (0u8..64).collect();
         let longer: [(usize, [u8; 16]); 3] = [
             (
                 8,
@@ -653,7 +658,11 @@ mod tests {
                 "siphash24-128 mismatch at len={len}"
             );
         }
-        // Streaming in pieces split anywhere matches hashing in one piece.
+    }
+
+    #[test]
+    fn siphash24_128_streaming_split_anywhere_matches_one_piece() {
+        let input_buffer: Vec<u8> = (0u8..64).collect();
         for len in 0..=input_buffer.len() {
             let input = &input_buffer[..len];
             let whole = sip_hash(&[input]);

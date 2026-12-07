@@ -77,6 +77,7 @@ pub(crate) fn crc32c_append(crc: u32, bytes: &[u8]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::util::narrow;
 
     #[test]
     fn crc32c_rfc3720_test_vectors() {
@@ -91,10 +92,10 @@ mod tests {
         let ones = [0xFFu8; 32];
         assert_eq!(crc32c(&ones), 0x62A8_AB43);
 
-        let ascending: [u8; 32] = std::array::from_fn(|index| index as u8);
+        let ascending: [u8; 32] = std::array::from_fn(narrow);
         assert_eq!(crc32c(&ascending), 0x46DD_794E);
 
-        let descending: [u8; 32] = std::array::from_fn(|index| (31 - index) as u8);
+        let descending: [u8; 32] = std::array::from_fn(|index| narrow(31 - index));
         assert_eq!(crc32c(&descending), 0x113F_DB5C);
 
         // Incremental append matches single-shot across all split points.

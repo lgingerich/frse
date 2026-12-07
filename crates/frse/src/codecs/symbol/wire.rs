@@ -476,10 +476,10 @@ mod tests {
     #[test]
     fn seed_dictionary_wire_roundtrip_lazy_encoder_and_u12_universal_bytes() {
         // Build a rich ASCII corpus with 500+ distinct repeated 8-byte words so U12 wins cleanly.
-        let words: Vec<String> = (0..600)
+        let words: Vec<String> = (0u32..600)
             .map(|word_index| {
                 let mut word = String::with_capacity(8);
-                let mut state = (word_index as u32).wrapping_mul(2_654_435_761) ^ 0x5A3C_1E7D;
+                let mut state = word_index.wrapping_mul(2_654_435_761) ^ 0x5A3C_1E7D;
                 for _ in 0..8 {
                     let ascii_byte = b'a' + (state % 26) as u8;
                     word.push(ascii_byte as char);

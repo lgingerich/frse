@@ -1580,9 +1580,9 @@ mod tests {
                 let mut ids = Vec::with_capacity(len);
                 for row_index in 0..len {
                     let id = if (row_index / 64) % 2 == 0 {
-                        (row_index % distinct) as u32
+                        narrow::<u32, _>(row_index % distinct)
                     } else {
-                        (distinct - 1) as u32
+                        narrow::<u32, _>(distinct - 1)
                     };
                     ids.push(id);
                 }
@@ -1620,29 +1620,61 @@ mod tests {
                 0 => {
                     for (index, lane) in [2usize, 17, 61].into_iter().enumerate() {
                         if lane < group_row_count {
-                            ids[start + lane] = ((index + 1) % distinct).max(1) as u32;
+                            ids[start + lane] = narrow::<u32, _>(((index + 1) % distinct).max(1));
                         }
                     }
                 }
                 1 => {
-                    let last_id = (distinct - 1) as u32;
+                    let last_id = narrow::<u32, _>(distinct - 1);
                     ids[start..end].fill(last_id);
                     if group_row_count > 5 {
                         ids[start + 5] = 0;
                     }
                     if group_row_count > 40 {
-                        ids[start + 40] = (distinct / 2) as u32;
+                        ids[start + 40] = narrow::<u32, _>(distinct / 2);
                     }
                 }
                 _ if group_index == 2 => {
                     for (lane, slot) in ids[start..end].iter_mut().enumerate() {
-                        *slot = ((lane * 7 + 3) % distinct) as u32;
+                        *slot = narrow::<u32, _>((lane * 7 + 3) % distinct);
                     }
                 }
-                _ => ids[start..end].fill((distinct / 3) as u32),
+                _ => ids[start..end].fill(narrow::<u32, _>(distinct / 3)),
             }
         }
         ids
+    }
+
+    /// Unpack every group of `decoded` by its kind and check it against `ids`.
+    fn assert_groups_unpack_to(decoded: &MiniBlockIds, ids: &[u32]) {
+        let mut buffer = [0u32; MINI_BLOCK_ROWS];
+        for group_index in 0..decoded.group_count() {
+            let start = group_index * MINI_BLOCK_ROWS;
+            let group_row_count = (ids.len() - start).min(MINI_BLOCK_ROWS);
+            let expected = &ids[start..start + group_row_count];
+            match decoded.group_kind(group_index) {
+                GroupKind::Constant(c) => {
+                    assert!(expected.iter().all(|&id| id == c));
+                }
+                GroupKind::Packed => {
+                    decoded.unpack_group(group_index, group_row_count, &mut buffer);
+                    assert_eq!(&buffer[..group_row_count], expected);
+                }
+                GroupKind::Sparse {
+                    base_id,
+                    exception_mask,
+                } => {
+                    decoded.unpack_sparse_group(
+                        group_index,
+                        group_row_count,
+                        base_id,
+                        exception_mask,
+                        &mut buffer,
+                    );
+                    assert_eq!(&buffer[..group_row_count], expected);
+                }
+            }
+        }
     }
 
     #[test]
@@ -1682,48 +1714,12 @@ mod tests {
                 for (row_index, &expected) in ids.iter().enumerate() {
                     assert_eq!(decoded.get(row_index), expected);
                 }
-                let mut buffer = [0u32; MINI_BLOCK_ROWS];
-                for group_index in 0..decoded.group_count() {
-                    let start = group_index * MINI_BLOCK_ROWS;
-                    let group_row_count = (len - start).min(MINI_BLOCK_ROWS);
-                    match decoded.group_kind(group_index) {
-                        GroupKind::Constant(c) => {
-                            assert!(
-                                ids[start..start + group_row_count]
-                                    .iter()
-                                    .all(|&id| id == c)
-                            );
-                        }
-                        GroupKind::Packed => {
-                            decoded.unpack_group(group_index, group_row_count, &mut buffer);
-                            assert_eq!(
-                                &buffer[..group_row_count],
-                                &ids[start..start + group_row_count]
-                            );
-                        }
-                        GroupKind::Sparse {
-                            base_id,
-                            exception_mask,
-                        } => {
-                            decoded.unpack_sparse_group(
-                                group_index,
-                                group_row_count,
-                                base_id,
-                                exception_mask,
-                                &mut buffer,
-                            );
-                            assert_eq!(
-                                &buffer[..group_row_count],
-                                &ids[start..start + group_row_count]
-                            );
-                        }
-                    }
-                }
+                assert_groups_unpack_to(&decoded, &ids);
                 let expected_sum: usize = ids.iter().map(|&id| (id as usize % 19) + 1).sum();
                 let mut sum_reader = WireReader::new(&wire);
                 let actual_sum =
                     MiniBlockIds::sum_wire_lengths(&mut sum_reader, len, distinct, |id| {
-                        Ok(((id % 19) + 1) as u32)
+                        Ok(narrow((id % 19) + 1))
                     })
                     .unwrap();
                 assert!(sum_reader.finish().is_ok());
@@ -1868,7 +1864,7 @@ mod tests {
         let row_count = group_count * 64;
         let mut wire = Vec::with_capacity(5 + group_count / 8);
         wire.push(0u8); // bit_width = 0 (id_max = 1)
-        wire.extend_from_slice(&(group_count as u32).to_le_bytes());
+        wire.extend_from_slice(&narrow::<u32, _>(group_count).to_le_bytes());
         wire.resize(5 + group_count / 8, 0xFF); // all constant groups, zero bytes left
         let mut reader = WireReader::new(&wire);
         assert!(matches!(

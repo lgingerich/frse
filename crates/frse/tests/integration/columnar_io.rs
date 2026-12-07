@@ -58,7 +58,9 @@ fn flat_buffer_offsets_encode_i32_u32_i64_and_error_paths() {
     });
     let (data_u32, offsets_u32) =
         flatten_with_prefix(&row_refs, b"PREFIX2", |len| u32::try_from(len).unwrap());
-    let (data_i64, offsets_i64) = flatten_with_prefix(&row_refs, b"PREFIX3_LONG", |len| len as i64);
+    let (data_i64, offsets_i64) = flatten_with_prefix(&row_refs, b"PREFIX3_LONG", |len| {
+        i64::try_from(len).unwrap()
+    });
 
     assert_eq!(
         codec

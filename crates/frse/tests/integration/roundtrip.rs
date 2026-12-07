@@ -60,7 +60,7 @@ pub(crate) fn verify_block_roundtrip_and_queries(
 
     // Padding contract: bulk decode into a dirty caller buffer writes the exact bytes and zeroes
     // the `DECODE_BUFFER_PADDING` tail.
-    let mut dirty = vec![0xAA_u8; block.decoded_buffer_len() as usize];
+    let mut dirty = vec![0xAA_u8; usize::try_from(block.decoded_buffer_len()).unwrap()];
     let mut dirty_offsets = vec![u32::MAX; rows.len() + 1];
     let written = block
         .decode_all_into(&mut dirty, &mut dirty_offsets)
@@ -306,7 +306,10 @@ fn seed_dictionary_train_wire_and_roundtrip() {
         for config in test_configs() {
             let seed = SeedDictionary::train(sample, &config);
             let seed_wire = seed.to_bytes();
-            assert_eq!(seed.compressed_bytes() as usize, seed_wire.len());
+            assert_eq!(
+                usize::try_from(seed.compressed_bytes()).unwrap(),
+                seed_wire.len()
+            );
             let Ok(seed_roundtrip) = SeedDictionary::from_bytes(&seed_wire) else {
                 panic!("seed dictionary wire roundtrip must succeed");
             };

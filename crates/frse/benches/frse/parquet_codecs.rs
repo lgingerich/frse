@@ -1,6 +1,15 @@
 //! Parquet/Arrow columnar string baselines (`RLE_DICTIONARY`, `DELTA_BYTE_ARRAY`,
 //! `DELTA_LENGTH_BYTE_ARRAY`) and composite general-compressor baselines (`+ LZ4`, `+ Zstd(3)`).
 
+#![expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    reason = "reference codecs truncate and reinterpret on purpose (varint and zigzag bytes, \
+              bit-unpacked ids, u32 length prefixes); checked conversions would add branches to \
+              the baseline loops being timed"
+)]
+
 use std::collections::HashMap;
 
 #[inline]

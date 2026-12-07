@@ -1,9 +1,9 @@
-#![allow(
+#![expect(
     clippy::too_many_lines,
     clippy::cognitive_complexity,
     reason = "integration tests intentionally group multi-mode assertions in single test functions"
 )]
-#![allow(
+#![expect(
     clippy::unwrap_used,
     clippy::expect_used,
     reason = "test helpers panic on bad fixtures; clippy's allow-*-in-tests stopped covering \
@@ -12,13 +12,13 @@
 
 // Bench-support modules shared with `benches/frse`: the synthetic corpus feeds the codec tests,
 // and the Parquet/block baselines are roundtrip-tested here. The tests use only part of them.
-#[allow(dead_code, reason = "shared with benches/frse")]
+#[expect(dead_code, reason = "shared with benches/frse")]
 #[path = "../../benches/frse/baselines.rs"]
 mod baselines;
-#[allow(dead_code, reason = "shared with benches/frse")]
+#[expect(dead_code, reason = "shared with benches/frse")]
 #[path = "../../benches/frse/corpus.rs"]
 mod corpus;
-#[allow(dead_code, reason = "shared with benches/frse")]
+#[expect(dead_code, reason = "shared with benches/frse")]
 #[path = "../../benches/frse/parquet_codecs.rs"]
 mod parquet_codecs;
 

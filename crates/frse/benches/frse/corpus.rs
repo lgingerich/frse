@@ -123,11 +123,17 @@ impl Rng {
 
     #[inline]
     fn gen_range(&mut self, upper: usize) -> usize {
-        (self.next_u64() as usize) % upper
+        usize::try_from(self.next_u64()).expect("usize is 64 bits") % upper
     }
 
     /// Zipf-like skewed index in `0..count`.
     #[inline]
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "the estimate is clamped to at least 0.0 and then to count - 1; std has no \
+                  checked f64 to usize"
+    )]
     fn zipf_idx(&mut self, count: usize) -> usize {
         let uniform = (self.next_u64() as f64) / (u64::MAX as f64);
         let idx = ((count as f64).powf(uniform * uniform * uniform) - 1.0).max(0.0) as usize;

@@ -937,7 +937,7 @@ fn bulk_decode_padding_holds_no_bytes_from_a_previous_block() {
         block
     };
     let decode = |block: &FrseBlock| {
-        let mut output = vec![0u8; block.decoded_buffer_len() as usize];
+        let mut output = vec![0u8; usize::try_from(block.decoded_buffer_len()).unwrap()];
         let mut row_offsets = vec![0u32; block.row_count() as usize + 1];
         let written = block
             .decode_all_into(&mut output, &mut row_offsets)

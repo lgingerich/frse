@@ -162,7 +162,6 @@ impl OfficialFsst8 {
         Self::encode_inner(rows, true)
     }
 
-    #[allow(clippy::expect_used)]
     pub fn encode_flat(flat: &[u8], offsets: &[u32], max_row_len: usize, use_opt: bool) -> Self {
         let num_rows = offsets.len().saturating_sub(1);
         let raw_ptr = unsafe {
@@ -256,7 +255,6 @@ impl OfficialFsst12 {
         Self::encode_inner(rows, true)
     }
 
-    #[allow(clippy::expect_used)]
     pub fn encode_flat(flat: &[u8], offsets: &[u32], max_row_len: usize, use_opt: bool) -> Self {
         let num_rows = offsets.len().saturating_sub(1);
         let raw_ptr = unsafe {
@@ -347,7 +345,6 @@ impl OfficialOnPair {
         Self::encode_flat(&flat, &offsets, max_row_len, bits)
     }
 
-    #[allow(clippy::expect_used)]
     pub fn encode_flat(flat: &[u8], offsets: &[u32], max_row_len: usize, bits: u8) -> Self {
         let num_rows = offsets.len().saturating_sub(1);
         let raw_ptr = unsafe { off_onpair_encode(flat.as_ptr(), offsets.as_ptr(), num_rows, bits) };

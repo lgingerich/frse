@@ -60,7 +60,7 @@ pub(crate) fn narrow<T: TryFrom<S>, S: Copy + Debug>(value: S) -> T {
 /// float-to-integer conversion in the crate (`std` has no checked one), hence the `allow`.
 #[inline]
 #[track_caller]
-#[allow(
+#[expect(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
     reason = "the asserts above the cast check sign and range"

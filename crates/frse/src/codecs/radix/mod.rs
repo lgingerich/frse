@@ -764,6 +764,36 @@ mod tests {
         }
     }
 
+    /// Template bytes and constant mask for a `total_len`-byte skeleton row with `variable_len`
+    /// variable bytes: constant delimiters are spread across the row (including chunk boundaries
+    /// 15/16/32/48), and any still missing fill the last free positions.
+    fn spread_constant_template(total_len: usize, variable_len: usize) -> ([u8; 64], u64) {
+        let constant_count = total_len - variable_len;
+        let mut template_bytes = [0u8; 64];
+        let mut constant_mask = 0u64;
+        let mut placed = 0usize;
+        for (position, slot) in template_bytes.iter_mut().enumerate().take(total_len) {
+            if placed < constant_count
+                && (position % (total_len / constant_count.max(1)).max(1) == 0)
+            {
+                constant_mask |= 1u64 << position;
+                *slot = b'-';
+                placed += 1;
+            }
+        }
+        for position in (0..total_len).rev() {
+            if placed == constant_count {
+                break;
+            }
+            if ((constant_mask >> position) & 1) == 0 {
+                constant_mask |= 1u64 << position;
+                template_bytes[position] = b':';
+                placed += 1;
+            }
+        }
+        (template_bytes, constant_mask)
+    }
+
     #[test]
     fn skeleton_decode_row_simd_all_length_boundaries() {
         let alphabet = Alphabet16::from_digit_bytes(*b"0123456789abcdef");
@@ -783,32 +813,9 @@ mod tests {
             (64, 63),
         ];
         for &(total_len, variable_len) in shapes {
-            let constant_count = total_len - variable_len;
-            let mut template_bytes = [0u8; 64];
-            let mut constant_mask = 0u64;
-            // Spread constant delimiters across the row (including chunk boundaries 15/16/32/48).
-            let mut placed = 0usize;
-            for (position, slot) in template_bytes.iter_mut().enumerate().take(total_len) {
-                if placed < constant_count
-                    && (position % (total_len / constant_count.max(1)).max(1) == 0)
-                {
-                    constant_mask |= 1u64 << position;
-                    *slot = b'-';
-                    placed += 1;
-                }
-            }
-            for position in (0..total_len).rev() {
-                if placed == constant_count {
-                    break;
-                }
-                if ((constant_mask >> position) & 1) == 0 {
-                    constant_mask |= 1u64 << position;
-                    template_bytes[position] = b':';
-                    placed += 1;
-                }
-            }
+            let (template_bytes, constant_mask) = spread_constant_template(total_len, variable_len);
             let skeleton =
-                SkeletonTemplate::from_parts(total_len as u8, template_bytes, constant_mask);
+                SkeletonTemplate::from_parts(narrow(total_len), template_bytes, constant_mask);
             assert_eq!(usize::from(skeleton.variable_len), variable_len);
 
             let mut row = Vec::with_capacity(total_len);
