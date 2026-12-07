@@ -21,7 +21,7 @@ use crate::codecs::symbol::{
 use crate::config::DECODE_BUFFER_PADDING;
 use crate::errors::RowError;
 use crate::util::bitmap::{ActiveRows, set_bit};
-use crate::util::scratch::{ROW_SCRATCH, with_scratch};
+use crate::util::scratch::{PACKED_NEEDLE_SCRATCH, ROW_SCRATCH, with_scratch};
 use crate::util::{narrow, u64_to_usize};
 
 /// Maximum needle count for linear `IN` membership probing before sorting the needles.
@@ -325,36 +325,38 @@ impl FrseBlock {
                 true
             }
             ResidualData::Radix(RadixResidual::Nibble16(residual)) => {
-                let packed = residual.alphabet.covers(needle).then(|| {
-                    let mut packed_buffer = Vec::with_capacity(needle.len().div_ceil(2));
-                    if !needle.is_empty() {
-                        residual.alphabet.encode(needle, &mut packed_buffer);
+                let alphabet = &*residual.alphabet;
+                let pack_needle = |packed: &mut Vec<u8>| {
+                    let covered = alphabet.covers(needle);
+                    if covered {
+                        alphabet.encode(needle, packed);
                     }
-                    packed_buffer
-                });
+                    covered
+                };
                 filter_eq_direct_packed(
                     row_out_offsets,
                     residual,
                     needle,
-                    packed.as_deref(),
+                    pack_needle,
                     active_rows,
                     output_bitmap,
                 );
                 true
             }
             ResidualData::Radix(RadixResidual::Radix64(residual)) => {
-                let packed = residual.alphabet.covers(needle).then(|| {
-                    let mut packed_buffer = Vec::with_capacity((needle.len() * 6).div_ceil(8));
-                    if !needle.is_empty() {
-                        residual.alphabet.encode(needle, &mut packed_buffer);
+                let alphabet = &*residual.alphabet;
+                let pack_needle = |packed: &mut Vec<u8>| {
+                    let covered = alphabet.covers(needle);
+                    if covered {
+                        alphabet.encode(needle, packed);
                     }
-                    packed_buffer
-                });
+                    covered
+                };
                 filter_eq_direct_packed(
                     row_out_offsets,
                     residual,
                     needle,
-                    packed.as_deref(),
+                    pack_needle,
                     active_rows,
                     output_bitmap,
                 );
@@ -550,11 +552,17 @@ impl FrseBlock {
     }
 }
 
+/// `Direct` `Nibble16` / `Radix64` equality: `pack_needle` packs the needle into the block's
+/// alphabet (returning `false` if a byte is outside it), and rows compare packed bytes.
+///
+/// Out of line so the thread-local scratch access stays out of `filter_eq`: inlined, it cost the
+/// `PrefixDictionary` equality loop there 4% (7_Utf8Multibyte, 1 MiB blocks).
+#[inline(never)]
 fn filter_eq_direct_packed<A: PackedAlphabet>(
     row_out_offsets: &[u32],
     residual: &PackedResidual<A>,
     needle: &[u8],
-    packed: Option<&[u8]>,
+    pack_needle: impl FnOnce(&mut Vec<u8>) -> bool,
     active_rows: ActiveRows<'_>,
     output_bitmap: &mut [u64],
 ) {
@@ -567,7 +575,11 @@ fn filter_eq_direct_packed<A: PackedAlphabet>(
     let payload = payload.as_slice();
     let offsets = offsets.as_slice();
     let exceptions = exceptions.as_deref();
-    if let Some(packed_needle) = packed {
+    with_scratch(&PACKED_NEEDLE_SCRATCH, |packed_needle| {
+        packed_needle.clear();
+        if !pack_needle(packed_needle) {
+            return;
+        }
         if needle.is_empty() {
             active_rows.for_each(|row_index| {
                 if row_len(row_out_offsets, row_index) == 0 {
@@ -582,13 +594,13 @@ fn filter_eq_direct_packed<A: PackedAlphabet>(
                 // NULL or exception row) is skipped before the byte compare.
                 if row_len(row_out_offsets, row_index) == needle.len()
                     && payload_start < payload_end
-                    && &payload[payload_start..payload_end] == packed_needle
+                    && payload[payload_start..payload_end] == **packed_needle
                 {
                     set_bit(output_bitmap, row_index);
                 }
             });
         }
-    }
+    });
     patch_filter_exceptions(exceptions, active_rows, output_bitmap, |raw| raw == needle);
 }
 
@@ -687,6 +699,9 @@ fn filter_eq_direct_symbol(
     });
 }
 
+/// `Direct` `SkeletonNibble16` equality on packed variable bytes; out of line for the same reason
+/// as [`filter_eq_direct_packed`].
+#[inline(never)]
 fn filter_eq_direct_skeleton(
     residual: &SkeletonResidual,
     needle: &[u8],
@@ -707,21 +722,23 @@ fn filter_eq_direct_skeleton(
     let exceptions = exceptions.as_deref();
     if skeleton.matches_row(needle, alphabet) {
         let packed_variable_len = usize::from(skeleton.variable_len()).div_ceil(2);
-        let mut packed = Vec::with_capacity(packed_variable_len);
-        skeleton.encode(needle, alphabet, &mut packed);
-        assert_eq!(
-            packed.len(),
-            packed_variable_len,
-            "the skeleton packs a row's variable bytes the same way, so equal rows match bytes"
-        );
-        active_rows.for_each(|row_index| {
-            let (payload_start, payload_end) =
-                skeleton_row_span(offsets, packed_variable_len, row_index);
-            // An empty span is a NULL or exception row (patched below): a skeleton has a variable
-            // position (`SkeletonTemplate::from_parts`), so every other row packs.
-            if payload_start < payload_end && payload[payload_start..payload_end] == *packed {
-                set_bit(output_bitmap, row_index);
-            }
+        with_scratch(&PACKED_NEEDLE_SCRATCH, |packed| {
+            packed.clear();
+            skeleton.encode(needle, alphabet, packed);
+            assert_eq!(
+                packed.len(),
+                packed_variable_len,
+                "the skeleton packs a row's variable bytes the same way, so equal rows match bytes"
+            );
+            active_rows.for_each(|row_index| {
+                let (payload_start, payload_end) =
+                    skeleton_row_span(offsets, packed_variable_len, row_index);
+                // An empty span is a NULL or exception row (patched below): a skeleton has a
+                // variable position (`SkeletonTemplate::from_parts`), so every other row packs.
+                if payload_start < payload_end && payload[payload_start..payload_end] == **packed {
+                    set_bit(output_bitmap, row_index);
+                }
+            });
         });
     }
     patch_filter_exceptions(exceptions, active_rows, output_bitmap, |raw| raw == needle);

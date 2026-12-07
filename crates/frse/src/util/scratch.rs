@@ -24,6 +24,8 @@ thread_local! {
     pub(crate) static BATCH_OFFSETS_SCRATCH: Cell<Vec<u32>> = const { Cell::new(Vec::new()) };
     /// The exclusive upper bound of a prefix range (`next_prefix_upper_bound`).
     pub(crate) static BOUND_SCRATCH: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
+    /// A radix filter's needle packed into the block's alphabet or skeleton.
+    pub(crate) static PACKED_NEEDLE_SCRATCH: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
     /// One hash per `WholeDictionary` anchor (`hash_all_with`).
     pub(crate) static ANCHOR_HASH_SCRATCH: Cell<Vec<u64>> = const { Cell::new(Vec::new()) };
     /// One predicate result per `WholeDictionary` anchor.
@@ -63,6 +65,7 @@ pub(crate) fn release_query_thread_scratch() {
     release_scratch(&BATCH_BYTES_SCRATCH);
     release_scratch(&BATCH_OFFSETS_SCRATCH);
     release_scratch(&BOUND_SCRATCH);
+    release_scratch(&PACKED_NEEDLE_SCRATCH);
     release_scratch(&ANCHOR_HASH_SCRATCH);
     release_scratch(&ANCHOR_FLAG_SCRATCH);
     release_scratch(&ANCHOR_STATE_SCRATCH);

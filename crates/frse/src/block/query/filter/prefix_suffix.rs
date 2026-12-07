@@ -22,7 +22,7 @@ use crate::codecs::symbol::{
 use crate::errors::RowError;
 use crate::util::bitmap::{ActiveRows, BITMAP_WORD_BITS, set_bit};
 use crate::util::bytes::{lcp_len, next_prefix_upper_bound};
-use crate::util::scratch::{BOUND_SCRATCH, with_scratch};
+use crate::util::scratch::{BOUND_SCRATCH, PACKED_NEEDLE_SCRATCH, with_scratch};
 
 impl FrseBlock {
     /// Vectorized compressed-domain prefix filter (`row.starts_with(prefix)`) with optional
@@ -249,6 +249,10 @@ impl FrseBlock {
         }
     }
 
+    /// `Direct` `Radix64` `starts_with`: compare the packed needle's whole 3-byte groups, then
+    /// its tail digits. Out of line (as is the `Nibble16` version) so the thread-local scratch
+    /// access stays out of `filter_starts_with`.
+    #[inline(never)]
     fn filter_starts_with_direct_radix64(
         residual: &PackedResidual<Alphabet64>,
         row_out_offsets: &[u32],
@@ -272,26 +276,29 @@ impl FrseBlock {
             // Floor: whole 4-digit groups pack into 3 bytes; the tail is compared separately.
             let full_bytes = (needle_len / 4) * 3;
             let tail_start = needle_len & !3;
-            let mut packed_prefix = Vec::with_capacity((needle_len * 6).div_ceil(8));
-            alphabet.encode(prefix_needle, &mut packed_prefix);
-            active_rows.for_each(|row_index| {
-                let (payload_start, payload_end) =
-                    (offsets[row_index] as usize, offsets[row_index + 1] as usize);
-                if row_len(row_out_offsets, row_index) < needle_len || payload_start == payload_end
-                {
-                    return;
-                }
-                let compressed = &payload[payload_start..payload_end];
-                if (compressed[0] & RADIX64_DIGIT_MASK) != first_digit
-                    || compressed[..full_bytes] != packed_prefix[..full_bytes]
-                {
-                    return;
-                }
-                if (tail_start..needle_len).all(|byte_index| {
-                    alphabet.byte_at(compressed, byte_index) == prefix_needle[byte_index]
-                }) {
-                    set_bit(output_bitmap, row_index);
-                }
+            with_scratch(&PACKED_NEEDLE_SCRATCH, |packed_prefix| {
+                packed_prefix.clear();
+                alphabet.encode(prefix_needle, packed_prefix);
+                active_rows.for_each(|row_index| {
+                    let (payload_start, payload_end) =
+                        (offsets[row_index] as usize, offsets[row_index + 1] as usize);
+                    if row_len(row_out_offsets, row_index) < needle_len
+                        || payload_start == payload_end
+                    {
+                        return;
+                    }
+                    let compressed = &payload[payload_start..payload_end];
+                    if (compressed[0] & RADIX64_DIGIT_MASK) != first_digit
+                        || compressed[..full_bytes] != packed_prefix[..full_bytes]
+                    {
+                        return;
+                    }
+                    if (tail_start..needle_len).all(|byte_index| {
+                        alphabet.byte_at(compressed, byte_index) == prefix_needle[byte_index]
+                    }) {
+                        set_bit(output_bitmap, row_index);
+                    }
+                });
             });
         }
         patch_filter_exceptions(exceptions, active_rows, output_bitmap, |raw| {
@@ -634,6 +641,7 @@ fn filter_starts_with_prefix_verdicts(
 
 /// `Direct` `Nibble16` `starts_with`: compare the packed needle against each row's packed bytes
 /// (the first nibble, the full bytes, then an odd needle's trailing half byte).
+#[inline(never)]
 fn filter_starts_with_direct_nibble16(
     residual: &PackedResidual<Alphabet16>,
     row_out_offsets: &[u32],
@@ -650,27 +658,30 @@ fn filter_starts_with_direct_nibble16(
     let needle_len = prefix_needle.len();
     if alphabet.covers(prefix_needle) {
         let first_nibble = alphabet.inverse()[usize::from(prefix_needle[0])];
-        let mut packed_prefix = Vec::with_capacity(needle_len.div_ceil(2));
-        alphabet.encode(prefix_needle, &mut packed_prefix);
         // Floor: an odd prefix ends in a half byte, compared separately.
         let full_bytes = needle_len / 2;
-        active_rows.for_each(|row_index| {
-            let (payload_start, payload_end) =
-                (offsets[row_index] as usize, offsets[row_index + 1] as usize);
-            if row_len(row_out_offsets, row_index) < needle_len || payload_start == payload_end {
-                return;
-            }
-            let compressed = &payload[payload_start..payload_end];
-            // Deliberate short-circuit: the first nibble rejects most rows before the whole-byte
-            // compare, and an odd needle then checks its last nibble.
-            if (compressed[0] & NIBBLE_DIGIT_MASK) == first_nibble
-                && compressed[..full_bytes] == packed_prefix[..full_bytes]
-                && (needle_len & 1 == 0
-                    || (compressed[full_bytes] & NIBBLE_DIGIT_MASK)
-                        == (packed_prefix[full_bytes] & NIBBLE_DIGIT_MASK))
-            {
-                set_bit(output_bitmap, row_index);
-            }
+        with_scratch(&PACKED_NEEDLE_SCRATCH, |packed_prefix| {
+            packed_prefix.clear();
+            alphabet.encode(prefix_needle, packed_prefix);
+            active_rows.for_each(|row_index| {
+                let (payload_start, payload_end) =
+                    (offsets[row_index] as usize, offsets[row_index + 1] as usize);
+                if row_len(row_out_offsets, row_index) < needle_len || payload_start == payload_end
+                {
+                    return;
+                }
+                let compressed = &payload[payload_start..payload_end];
+                // Deliberate short-circuit: the first nibble rejects most rows before the
+                // whole-byte compare, and an odd needle then checks its last nibble.
+                if (compressed[0] & NIBBLE_DIGIT_MASK) == first_nibble
+                    && compressed[..full_bytes] == packed_prefix[..full_bytes]
+                    && (needle_len & 1 == 0
+                        || (compressed[full_bytes] & NIBBLE_DIGIT_MASK)
+                            == (packed_prefix[full_bytes] & NIBBLE_DIGIT_MASK))
+                {
+                    set_bit(output_bitmap, row_index);
+                }
+            });
         });
     }
     patch_filter_exceptions(exceptions.as_deref(), active_rows, output_bitmap, |raw| {
