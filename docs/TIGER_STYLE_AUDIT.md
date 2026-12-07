@@ -78,28 +78,35 @@ the `#[allow]` count is unchanged.
 P4.10/P6.12/P6.13 (through the tracker commit), measured the same way. The assert script (test
 modules cut at `#[cfg(test)]\nmod`) counts 259 (4 debug-only) + 33 `.expect` at the pre-P7 commit
 `56c6568`. The two remaining `#[allow]`s are `f64_to_usize`'s cast and the frse-arrow one.
+"After P8" is `main` after the Phase 8 commits and P6.14/P6.15 (through the tracker commit),
+measured the same way (the control-flow rows count lines in library code above `#[cfg(test)]`).
+The same commands give 156 / 68 / 100 at the pre-P8 commit `1abd58e`. `if !` is flat: guards
+removed or flipped to positive `if`/`else` were offset by new early-return guards on named
+predicates (`if !any_candidate`, `if !byte_allowed`, `if !(range).contains(..)`). The remaining
+compound `if` lines are 2-term guards, commented short-circuit bounds checks or prefilters, and
+commented hot-path guards kept as they are (radix nibble SIMD tails, mini-block word path).
 
-| Metric | Baseline | After P1 | After P2 | After P3 | After P4 | After P5 | After P6 | After P7 | Target | How to measure |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
-| Runtime asserts in library code | 6 (5 debug-only) | 22 (6 debug-only) + 11 `.expect` | 136 (4 debug-only) + 19 `.expect` | 149 (4 debug-only) + 30 `.expect` | — | — | — | 463 (3 debug-only) + 35 `.expect` | ≥ 2 × non-trivial fn count, on average | `grep -rcE '\b(debug_)?assert(_eq\|_ne)?!'`, excluding test modules |
-| Library functions | 758 | — | — | — | — | — | — | — | — | |
-| Functions over 70 lines | 68 | 57 | 61 | 61 | — | — | 56 | 0 | 0 | `CLIPPY_CONF_DIR=.clippy-strict cargo clippy -p frse -p frse-arrow --lib -- -W clippy::too_many_lines` |
-| Functions with ≥ 7 parameters | 26 | 43 | 43 | 43 | — | — | 0 | 0 | 0 | `CLIPPY_CONF_DIR=.clippy-strict cargo clippy -p frse -p frse-arrow --lib -- -W clippy::too_many_arguments` |
-| Structs with `usize` fields | 25 | — (P4.01) | — | — | 0 | — | 2 (P4.10) | 0 | 0 | P4.01 list |
-| Possibly truncating, wrapping, or sign-losing casts | 269 | 266 | 261 | 260 | 0 | — | 0 | — | 0 | `cargo clippy -p frse -p frse-arrow --lib -- -W clippy::cast_possible_truncation -W clippy::cast_possible_wrap -W clippy::cast_sign_loss` |
-| Integer divisions without stated intent | 57 | 57 | — | — | 62 (audited) | — | — | — | 0 (audited in P4.03) | `-W clippy::integer_division` |
-| Shadowed bindings (`unrelated` / `reuse`) | 6 / 44 | 6 / 47 | — | — | — | — | — | — | 0 / confusing sites cleaned | `-W clippy::shadow_unrelated` (`-W clippy::shadow_reuse` for audit only) |
-| `if` lines with `&&` or `\|\|` | 185 | 186 | — | — | — | — | — | — | Only commented short-circuit bounds checks or simple 2-term guards | P8 table |
-| `else if` | 75 | 75 | 76 | 76 | — | — | — | — | Every chain ends in a considered `else` (or `match`) | P8 table |
-| `if !` | 105 | 105 | — | — | — | — | — | — | Early-return guards and justified checks only | P8 table |
-| `saturating_*` calls | 37 | 37 | 36 | 11 (all commented) | — | — | — | — | Each one commented, or 0 | P3 list |
-| `unwrap_or*` / `.ok()` / `let _ =` | 40 | 33 | 32 | 23 (all commented or `?`) | — | — | — | — | Each one commented, or 0 | P3 list |
-| Bare `unreachable!()` (no message) | 22 | 22 | 0 | 0 | — | — | 0 | — | 0 | `grep -rn 'unreachable!()'` |
-| Lines over 100 columns (library) | 112 (99 comments, 13 code) | 107 | 108 | 106 | — | 84 | 82 | — | 0 | `awk 'length > 100'` |
-| Lines over 100 columns (tests) | 71 | 71 | 71 | 71 | — | 70 | 70 | — | 0 | Same |
-| Qualifier-first `max_*`/`min_*` identifiers | 50 | 48 | — | — | — | 4 (all wire-spec `max_len` in `detail:` strings) | — | — | 0 | `grep -oE '\b(max\|min)_[a-z0-9_]+'` |
-| Qualifier-first `MAX_*`/`MIN_*` constants | 15 | 15 | 16 | 16 | — | 0 (the regex reports 16, all `SYMBOLS_MAX_RANGE` / `SYMBOLS_MAX_DEFAULT`) | — | — | 0 | `grep -oE '\b[A-Z0-9_]*(MAX\|MIN)_[A-Z0-9_]+'` |
-| `#[allow(..)]` in library code | 3 | 3 | 3 | 3 | 4 | 5 (unchanged; the command counts 5 at `0e97642`) | 5 | 2 | 0 | `grep -rn '#\[allow'` |
+| Metric | Baseline | After P1 | After P2 | After P3 | After P4 | After P5 | After P6 | After P7 | After P8 | Target | How to measure |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| Runtime asserts in library code | 6 (5 debug-only) | 22 (6 debug-only) + 11 `.expect` | 136 (4 debug-only) + 19 `.expect` | 149 (4 debug-only) + 30 `.expect` | — | — | — | 463 (3 debug-only) + 35 `.expect` | — | ≥ 2 × non-trivial fn count, on average | `grep -rcE '\b(debug_)?assert(_eq\|_ne)?!'`, excluding test modules |
+| Library functions | 758 | — | — | — | — | — | — | — | — | — | |
+| Functions over 70 lines | 68 | 57 | 61 | 61 | — | — | 56 | 0 | — | 0 | `CLIPPY_CONF_DIR=.clippy-strict cargo clippy -p frse -p frse-arrow --lib -- -W clippy::too_many_lines` |
+| Functions with ≥ 7 parameters | 26 | 43 | 43 | 43 | — | — | 0 | 0 | — | 0 | `CLIPPY_CONF_DIR=.clippy-strict cargo clippy -p frse -p frse-arrow --lib -- -W clippy::too_many_arguments` |
+| Structs with `usize` fields | 25 | — (P4.01) | — | — | 0 | — | 2 (P4.10) | 0 | — | 0 | P4.01 list |
+| Possibly truncating, wrapping, or sign-losing casts | 269 | 266 | 261 | 260 | 0 | — | 0 | — | — | 0 | `cargo clippy -p frse -p frse-arrow --lib -- -W clippy::cast_possible_truncation -W clippy::cast_possible_wrap -W clippy::cast_sign_loss` |
+| Integer divisions without stated intent | 57 | 57 | — | — | 62 (audited) | — | — | — | — | 0 (audited in P4.03) | `-W clippy::integer_division` |
+| Shadowed bindings (`unrelated` / `reuse`) | 6 / 44 | 6 / 47 | — | — | — | — | — | — | — | 0 / confusing sites cleaned | `-W clippy::shadow_unrelated` (`-W clippy::shadow_reuse` for audit only) |
+| `if` lines with `&&` or `\|\|` | 185 | 186 | — | — | — | — | — | — | 124 | Only commented short-circuit bounds checks or simple 2-term guards | P8 table |
+| `else if` | 75 | 75 | 76 | 76 | — | — | — | — | 46 | Every chain ends in a considered `else` (or `match`) | P8 table |
+| `if !` | 105 | 105 | — | — | — | — | — | — | 100 | Early-return guards and justified checks only | P8 table |
+| `saturating_*` calls | 37 | 37 | 36 | 11 (all commented) | — | — | — | — | — | Each one commented, or 0 | P3 list |
+| `unwrap_or*` / `.ok()` / `let _ =` | 40 | 33 | 32 | 23 (all commented or `?`) | — | — | — | — | — | Each one commented, or 0 | P3 list |
+| Bare `unreachable!()` (no message) | 22 | 22 | 0 | 0 | — | — | 0 | — | — | 0 | `grep -rn 'unreachable!()'` |
+| Lines over 100 columns (library) | 112 (99 comments, 13 code) | 107 | 108 | 106 | — | 84 | 82 | — | — | 0 | `awk 'length > 100'` |
+| Lines over 100 columns (tests) | 71 | 71 | 71 | 71 | — | 70 | 70 | — | — | 0 | Same |
+| Qualifier-first `max_*`/`min_*` identifiers | 50 | 48 | — | — | — | 4 (all wire-spec `max_len` in `detail:` strings) | — | — | — | 0 | `grep -oE '\b(max\|min)_[a-z0-9_]+'` |
+| Qualifier-first `MAX_*`/`MIN_*` constants | 15 | 15 | 16 | 16 | — | 0 (the regex reports 16, all `SYMBOLS_MAX_RANGE` / `SYMBOLS_MAX_DEFAULT`) | — | — | — | 0 | `grep -oE '\b[A-Z0-9_]*(MAX\|MIN)_[A-Z0-9_]+'` |
+| `#[allow(..)]` in library code | 3 | 3 | 3 | 3 | 4 | 5 (unchanged; the command counts 5 at `0e97642`) | 5 | 2 | — | 0 | `grep -rn '#\[allow'` |
 
 ---
 
@@ -1113,11 +1120,18 @@ order, explicit options); (2) P6.06–P6.07 (control flow hoisting & deduplicati
 - [x] **P6.13** (Finding) frse-arrow `range_to_*` / `take_to_*` repeat the validity block four times
   (copy the validity range, check `has_nulls`, call `build_arrow_nulls`). One helper. (58bbe1f)
   `exported_nulls`.
-- [ ] **P6.14** (Finding, from P2.09) `SkeletonTemplate::from_parts` requires at least one variable
+- [x] **P6.14** (Finding, from P2.09) `SkeletonTemplate::from_parts` requires at least one variable
   position, so three zero checks are always false: `skeleton_packed_len == 0` in
   `block_ref::decode_row_exact`, `variable_len() == 0` in
   `wire::read_residual_offsets_and_len_skeleton`, and `packed_len == 0` in
-  `radix_residual::decode_row_simd`. Delete them (or assert), benching the decode paths.
+  `radix_residual::decode_row_simd`. Delete them (or assert), benching the decode paths. (8252a81)
+  Deleted, plus the same dead branch in both `block/decode/framed.rs` skeleton decoders; the
+  `radix_residual` template path and `RadixSimdRegisters::Skeleton::total_len` went with it.
+- [x] **P6.15** (Finding, from P6.14) The skeleton filters (`eq`, `starts_with`, `ends_with`,
+  `contains`, `compare` in `block/query/filter/`) carried the same always-false
+  `packed_variable_len == 0` all-constant-row branch. (51361c0) Deleted in four filters, whose scans
+  drop the then-unused `row_out_offsets` parameter. The `compare` copy stays with a comment:
+  deleting it cost `3_UnsortedUrls` `lt` 8-9% through code layout in three A/B runs.
 
 ## Phase 7: Functions at most 70 lines
 
@@ -1235,81 +1249,92 @@ Rules:
 - Keep early-return `if !cond { return ...; }` guard clauses; prefer the positive form
   (`if index < count { .. } else { .. }`) whenever an `if` has both arms.
 
-- [ ] **P8.01** Notable sites (do these first).
-  - [ ] `block/encode/select.rs:582-586` `a && (b || (c && d && e))` (the worst one); also `:236, 829-831,
+- [x] **P8.01** Notable sites (do these first). (5822787) All sites done. Kept as they were, with a
+  comment: the `codecs/radix/decode.rs` loop guards. The nibble loop's capacity terms are implied
+  by its asserts, but looping on `decoded_len` alone cost `lt` 8-14% (`3_UnsortedUrls`,
+  `5_NaturalText`) through layout; the `Radix64` loops and the SIMD tails have no capacity to
+  assert up front, because single-row callers may pass unpadded targets. `framed.rs`'s 4-term
+  single-row test became a named predicate; setting a flag per quarter instead cost `2_SortedUrls`
+  `rb` ~6%. The Stride8 `compare` enum reads `2_SortedUrls` `lt` 1.5-2.8% slower across runs
+  (within noise of the 2% bar, kept). Split validation checks keep their `CodecError` variants and
+  get their own `detail`s.
+  - [x] `block/encode/select.rs:582-586` `a && (b || (c && d && e))` (the worst one); also `:236, 829-831,
     838-841, 929, 938`.
-  - [ ] `block/decode/whole_dictionary.rs:205-288`: a 4-way `else if` with 5-term `&&` conditions
+  - [x] `block/decode/whole_dictionary.rs:205-288`: a 4-way `else if` with 5-term `&&` conditions
     mixing the `max_len` class with padding checks. Compute the width class once, then nest the padding check.
-  - [ ] `block/query/filter/compare.rs:318-341`: a 3-level `if/else if` with `&&` inside another
+  - [x] `block/query/filter/compare.rs:318-341`: a 3-level `if/else if` with `&&` inside another
     `if/else if`. Use nested ifs plus a small enum, as the Dictionary arm does.
-  - [ ] `block/query/filter/prefix_suffix.rs:111-117`: a 3-way `else if` with compound conditions and a
+  - [x] `block/query/filter/prefix_suffix.rs:111-117`: a 3-way `else if` with compound conditions and a
     `continue` in the middle arm.
-  - [ ] `block/query/filter/eq.rs:349` vs `:363`: the same range written positively in one place and
+  - [x] `block/query/filter/eq.rs:349` vs `:363`: the same range written positively in one place and
     negatively in the other. Use the positive form.
-  - [ ] `block/query/scalar.rs:778`: `&&` and `||` mixed without parentheses.
-  - [ ] `block/query/prune.rs:198-213`: an `if let .. else if let` chain. Use a `match`.
-  - [ ] `block/decode/framed.rs:1325`: a 4-term `||` whose terms are re-tested one by one in the body.
-  - [ ] `codecs/radix/mod.rs:291`: `a >= n || (idx > 0 && b <= prev)`.
-  - [ ] `codecs/radix/decode.rs:220, 231, 247-250, 265-269, 280-284`: loop guards that mix the real bound
+  - [x] `block/query/scalar.rs:778`: `&&` and `||` mixed without parentheses.
+  - [x] `block/query/prune.rs:198-213`: an `if let .. else if let` chain. Use a `match`.
+  - [x] `block/decode/framed.rs:1325`: a 4-term `||` whose terms are re-tested one by one in the body.
+  - [x] `codecs/radix/mod.rs:291`: `a >= n || (idx > 0 && b <= prev)`.
+  - [x] `codecs/radix/decode.rs:220, 231, 247-250, 265-269, 280-284`: loop guards that mix the real bound
     with buffer-capacity checks. Assert the capacity once, then loop on the real bound.
-  - [ ] `block/radix_residual.rs:352` `!x || (a && b)`.
-  - [ ] Validation conditions in `block/wire.rs`: `:177` (`a && !b && c`), `:212` (`len < N || magic != M`),
+  - [x] `block/radix_residual.rs:352` `!x || (a && b)`.
+  - [x] Validation conditions in `block/wire.rs`: `:177` (`a && !b && c`), `:212` (`len < N || magic != M`),
     `:620-621, 773, 795, 820, 840, 883, 1024, 1100, 1255-1256, 1395`. Splitting them also lets each
     failure get its own error detail.
-  - [ ] `util/wire.rs:788` (a 4-term `||` with one error for four different faults), `:289, 835, 919, 938, 950`.
-  - [ ] `block/encode/anchor.rs:216-219, 648-650`.
-  - [ ] Negative-space conditions: `block/wire.rs:481` (`if anchor_mode != Direct {Some} else {None}`),
+  - [x] `util/wire.rs:788` (a 4-term `||` with one error for four different faults), `:289, 835, 919, 938, 950`.
+  - [x] `block/encode/anchor.rs:216-219, 648-650`.
+  - [x] Negative-space conditions: `block/wire.rs:481` (`if anchor_mode != Direct {Some} else {None}`),
     `block/block_ref.rs:782` (`!has_exceptions && !has_nulls`), `block/mod.rs:287`
     (`start > end || end > num_rows`).
-  - [ ] `else if` chains with no final `else`: `codecs/symbol/encode.rs:79-86` (silently ignores
+  - [x] `else if` chains with no final `else`: `codecs/symbol/encode.rs:79-86` (silently ignores
     `len == 0`), `codecs/symbol/query.rs:804-816`, `codecs/mini_block.rs:151-170` (7-arm Misra-Gries),
     `codecs/symbol/mod.rs:81-95` (capacity ladder), `block/radix_residual.rs:204, 231, 265`,
     `block/wire.rs:380-386, 951-964`, `block/encode/anchor.rs:603-619`, `block/encode/select.rs:496-509`,
     `util/bitmap.rs:40-46`, `util/wire.rs:222-230`, `util/bytes.rs:199-215` (algorithmic; comment it).
-  - [ ] `util/bytes.rs:312-314, 375-377`: deliberate short-circuit prefilters. Keep them and add a comment.
-  - [ ] `frse-arrow/lib.rs:355`.
-- [ ] **P8.02** Per-file sweep (baseline counts of lines with a compound `if`, `else if`, and `if !`).
+  - [x] `util/bytes.rs:312-314, 375-377`: deliberate short-circuit prefilters. Keep them and add a comment.
+  - [x] `frse-arrow/lib.rs:355`.
+- [x] **P8.02** Per-file sweep (baseline counts of lines with a compound `if`, `else if`, and `if !`).
+  (16f8056 `util` + `codecs`, 51361c0 `block` + `frse-arrow`) Every file checked; files with no
+  change needed are ticked too. Splitting `decode_four_quarter_u8`'s empty-input guard into two
+  early returns cost Symbol `eq` 7-19% through layout, so it is one guard on a named predicate.
 
   | Done | File | compound `if` | `else if` | `if !` |
   |---|---|---:|---:|---:|
-  | [ ] | `codecs/mini_block.rs` | 19 | 10 | 4 |
-  | [ ] | `block/wire.rs` | 18 | 3 | 6 |
-  | [ ] | `block/encode/select.rs` | 15 | 3 | 6 |
-  | [ ] | `codecs/symbol/query.rs` | 13 | 8 | 6 |
-  | [ ] | `codecs/symbol/train.rs` | 12 | 1 | 11 |
-  | [ ] | `block/query/filter/compare.rs` | 9 | 7 | 3 |
-  | [ ] | `codecs/radix/encode.rs` | 8 | 0 | 10 |
-  | [ ] | `block/query/filter/whole_dictionary.rs` | 7 | 2 | 0 |
-  | [ ] | `codecs/symbol/wire.rs` | 7 | 0 | 1 |
-  | [ ] | `block/query/filter/prefix_suffix.rs` | 6 | 3 | 5 |
-  | [ ] | `codecs/symbol/decode.rs` | 6 | 0 | 0 |
-  | [ ] | `util/wire.rs` | 6 | 2 | 1 |
-  | [ ] | `block/decode/framed.rs` | 5 | 3 | 0 |
-  | [ ] | `codecs/radix/mod.rs` | 5 | 1 | 0 |
-  | [ ] | `codecs/radix/query.rs` | 5 | 0 | 2 |
-  | [ ] | `block/encode/anchor.rs` | 4 | 2 | 5 |
-  | [ ] | `block/decode/whole_dictionary.rs` | 4 | 3 | 0 |
-  | [ ] | `block/query/filter/eq.rs` | 4 | 5 | 3 |
-  | [ ] | `block/query/filter/ascii_ci.rs` | 4 | 0 | 4 |
-  | [ ] | `block/decode/columnar.rs` | 4 | 0 | 0 |
-  | [ ] | `block/radix_residual.rs` | 3 | 4 | 1 |
-  | [ ] | `codecs/symbol/index.rs` | 3 | 5 | 0 |
-  | [ ] | `block/block_ref.rs` | 3 | 0 | 7 |
-  | [ ] | `block/query/filter/contains.rs` | 3 | 0 | 3 |
-  | [ ] | `block/query/filter/mod.rs` | 3 | 0 | 3 |
-  | [ ] | `codecs/radix/decode.rs` | 3 | 0 | 0 |
-  | [ ] | `block/encode/residual.rs` | 2 | 0 | 0 |
-  | [ ] | `codecs/symbol/encode.rs` | 1 | 3 | 0 |
-  | [ ] | `block/query/scalar.rs` | 1 | 0 | 7 |
-  | [ ] | `block/mod.rs` | 1 | 0 | 0 |
-  | [ ] | `frse-arrow/lib.rs` | 1 | 0 | 0 |
-  | [ ] | `codecs/symbol/mod.rs` | 0 | 5 | 0 |
-  | [ ] | `block/decode/mod.rs` | 0 | 2 | 3 |
-  | [ ] | `block/query/prune.rs` | 0 | 1 | 7 |
-  | [ ] | `util/bitmap.rs` | 0 | 1 | 3 |
-  | [ ] | `util/bytes.rs` | 0 | 1 | 0 |
-  | [ ] | `config.rs` | 0 | 0 | 2 |
-  | [ ] | `util/input.rs` | 0 | 0 | 2 |
+  | [x] | `codecs/mini_block.rs` | 19 | 10 | 4 |
+  | [x] | `block/wire.rs` | 18 | 3 | 6 |
+  | [x] | `block/encode/select.rs` | 15 | 3 | 6 |
+  | [x] | `codecs/symbol/query.rs` | 13 | 8 | 6 |
+  | [x] | `codecs/symbol/train.rs` | 12 | 1 | 11 |
+  | [x] | `block/query/filter/compare.rs` | 9 | 7 | 3 |
+  | [x] | `codecs/radix/encode.rs` | 8 | 0 | 10 |
+  | [x] | `block/query/filter/whole_dictionary.rs` | 7 | 2 | 0 |
+  | [x] | `codecs/symbol/wire.rs` | 7 | 0 | 1 |
+  | [x] | `block/query/filter/prefix_suffix.rs` | 6 | 3 | 5 |
+  | [x] | `codecs/symbol/decode.rs` | 6 | 0 | 0 |
+  | [x] | `util/wire.rs` | 6 | 2 | 1 |
+  | [x] | `block/decode/framed.rs` | 5 | 3 | 0 |
+  | [x] | `codecs/radix/mod.rs` | 5 | 1 | 0 |
+  | [x] | `codecs/radix/query.rs` | 5 | 0 | 2 |
+  | [x] | `block/encode/anchor.rs` | 4 | 2 | 5 |
+  | [x] | `block/decode/whole_dictionary.rs` | 4 | 3 | 0 |
+  | [x] | `block/query/filter/eq.rs` | 4 | 5 | 3 |
+  | [x] | `block/query/filter/ascii_ci.rs` | 4 | 0 | 4 |
+  | [x] | `block/decode/columnar.rs` | 4 | 0 | 0 |
+  | [x] | `block/radix_residual.rs` | 3 | 4 | 1 |
+  | [x] | `codecs/symbol/index.rs` | 3 | 5 | 0 |
+  | [x] | `block/block_ref.rs` | 3 | 0 | 7 |
+  | [x] | `block/query/filter/contains.rs` | 3 | 0 | 3 |
+  | [x] | `block/query/filter/mod.rs` | 3 | 0 | 3 |
+  | [x] | `codecs/radix/decode.rs` | 3 | 0 | 0 |
+  | [x] | `block/encode/residual.rs` | 2 | 0 | 0 |
+  | [x] | `codecs/symbol/encode.rs` | 1 | 3 | 0 |
+  | [x] | `block/query/scalar.rs` | 1 | 0 | 7 |
+  | [x] | `block/mod.rs` | 1 | 0 | 0 |
+  | [x] | `frse-arrow/lib.rs` | 1 | 0 | 0 |
+  | [x] | `codecs/symbol/mod.rs` | 0 | 5 | 0 |
+  | [x] | `block/decode/mod.rs` | 0 | 2 | 3 |
+  | [x] | `block/query/prune.rs` | 0 | 1 | 7 |
+  | [x] | `util/bitmap.rs` | 0 | 1 | 3 |
+  | [x] | `util/bytes.rs` | 0 | 1 | 0 |
+  | [x] | `config.rs` | 0 | 0 | 2 |
+  | [x] | `util/input.rs` | 0 | 0 | 2 |
 
 ## Phase 9: Scope, shadowing, and aliases
 
