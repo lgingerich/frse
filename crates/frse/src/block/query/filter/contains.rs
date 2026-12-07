@@ -16,7 +16,7 @@ use crate::codecs::radix::{
 use crate::codecs::symbol::{SymbolStream, SymbolWidth, filter_contains_direct_symbol};
 use crate::config::DECODE_BUFFER_PADDING;
 use crate::errors::RowError;
-use crate::util::bitmap::{ActiveRows, init_bitmap, set_bit};
+use crate::util::bitmap::{ActiveRows, set_bit};
 use crate::util::bytes::{find_substring_position, slice_contains};
 use crate::util::narrow;
 
@@ -51,10 +51,9 @@ impl FrseBlock {
         selection_mask: Option<&[u64]>,
         output_bitmap: &mut Vec<u64>,
     ) -> Result<(), RowError> {
-        let active_rows = self.active_rows(selection_mask)?;
-        if !init_bitmap(output_bitmap, self.row_count as usize) || self.valid_count() == 0 {
+        let Some(active_rows) = self.begin_filter(selection_mask, output_bitmap)? else {
             return Ok(());
-        }
+        };
         if needle.is_empty() {
             active_rows.fill(output_bitmap);
             return Ok(());

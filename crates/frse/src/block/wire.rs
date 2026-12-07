@@ -14,7 +14,7 @@ use super::{
     SkeletonResidual, WIRE_CHECKSUM_BYTES, WIRE_CHECKSUMMED_BYTES_MIN, WIRE_HEADER_BYTES,
     WIRE_MAGIC, WIRE_VERSION, row_len, skeleton_row_span,
 };
-use crate::codecs::mini_block::{GroupKind, MINI_BLOCK_ROWS, MiniBlockIds};
+use crate::codecs::mini_block::{GroupKind, MINI_BLOCK_ROWS, MiniBlockIds, group_row_count};
 use crate::codecs::radix::{Alphabet16, Alphabet64, RadixExceptions, SkeletonTemplate};
 use crate::codecs::symbol::{SeedDictionary, SymbolTable};
 use crate::config::{DECODE_BUFFER_PADDING, DecodeLimits, RESIDUAL_PADDING_BYTES};
@@ -806,7 +806,7 @@ fn read_whole_dictionary_body(
     let mut running_total = 0u32;
     let mut group_buffer = [0u32; MINI_BLOCK_ROWS];
     for group_index in 0..group_count {
-        let count = (row_count - group_index * MINI_BLOCK_ROWS).min(MINI_BLOCK_ROWS);
+        let count = group_row_count(row_count, group_index);
         let valid_mask = validity_word(validity_ref, group_index, row_count);
         let all_valid_mask = if count == MINI_BLOCK_ROWS {
             u64::MAX

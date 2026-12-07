@@ -9,8 +9,7 @@
 use std::ops::{Bound, Range};
 
 use super::super::{AnchorTable, BlockData, FrseBlock, ResidualData, ZoneMapCache, raw_row_span};
-use crate::codecs::mini_block::{GroupKind, MINI_BLOCK_ROWS, MiniBlockIds};
-use crate::config::{STREAM_BATCH_BYTES, STREAM_BATCH_ROWS};
+use crate::codecs::mini_block::{GroupKind, MINI_BLOCK_ROWS, MiniBlockIds, group_row_count};
 use crate::util::bitmap::{is_valid_bit, validity_word};
 use crate::util::bytes::next_prefix_upper_bound;
 use crate::util::narrow;
@@ -127,57 +126,28 @@ impl FrseBlock {
         row_out_offsets: &[u32],
         validity: Option<&[u8]>,
     ) -> Option<ZoneMapCache> {
-        let mut decoded_buffer = Vec::new();
-        let mut batch_offsets = Vec::new();
         let mut value_min_buffer = Vec::new();
         let mut value_max_buffer = Vec::new();
         let mut has_bounds = false;
-        let row_count = self.row_count as usize;
-        let mut batch_start = 0usize;
-        while batch_start < row_count {
-            let row_limit = (batch_start + STREAM_BATCH_ROWS).min(row_count);
-            let base_offset = row_out_offsets[batch_start];
-            let mut batch_end = batch_start + 1;
-            while batch_end < row_limit
-                && (row_out_offsets[batch_end + 1]
-                    .checked_sub(base_offset)
-                    .expect("row_out_offsets are monotonic by construction and wire validation")
-                    as usize)
-                    <= STREAM_BATCH_BYTES
-            {
-                batch_end += 1;
+        self.for_each_row_batched(row_out_offsets, |row_index, row_slice| {
+            if !is_valid_bit(validity, row_index) {
+                return;
             }
-            self.decode_range(
-                narrow(batch_start)..narrow(batch_end),
-                &mut decoded_buffer,
-                &mut batch_offsets,
-            )
-            .expect(
-                "batch_start < batch_end <= row_count, so decode_range cannot reject the range",
-            );
-            for local_row in 0..(batch_end - batch_start) {
-                if !is_valid_bit(validity, batch_start + local_row) {
-                    continue;
-                }
-                let row_slice = &decoded_buffer
-                    [batch_offsets[local_row] as usize..batch_offsets[local_row + 1] as usize];
-                if !has_bounds {
+            if !has_bounds {
+                value_min_buffer.extend_from_slice(row_slice);
+                value_max_buffer.extend_from_slice(row_slice);
+                has_bounds = true;
+            } else {
+                if row_slice < value_min_buffer.as_slice() {
+                    value_min_buffer.clear();
                     value_min_buffer.extend_from_slice(row_slice);
+                }
+                if row_slice > value_max_buffer.as_slice() {
+                    value_max_buffer.clear();
                     value_max_buffer.extend_from_slice(row_slice);
-                    has_bounds = true;
-                } else {
-                    if row_slice < value_min_buffer.as_slice() {
-                        value_min_buffer.clear();
-                        value_min_buffer.extend_from_slice(row_slice);
-                    }
-                    if row_slice > value_max_buffer.as_slice() {
-                        value_max_buffer.clear();
-                        value_max_buffer.extend_from_slice(row_slice);
-                    }
                 }
             }
-            batch_start = batch_end;
-        }
+        });
         if !has_bounds {
             return None;
         }
@@ -375,7 +345,7 @@ fn compute_zone_map_whole_dictionary(
     };
     let mut group_ids = [0u32; MINI_BLOCK_ROWS];
     for group_index in 0..ids.group_count() {
-        let count = (row_count - group_index * MINI_BLOCK_ROWS).min(MINI_BLOCK_ROWS);
+        let count = group_row_count(row_count, group_index);
         let valid_word = validity_word(validity, group_index, row_count);
         if valid_word == 0 {
             continue;

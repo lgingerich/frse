@@ -4,12 +4,11 @@
 use std::cmp::Ordering;
 
 use super::super::{BlockData, FrseBlock, ResidualData, raw_row_span, row_len};
-use crate::codecs::mini_block::{GroupKind, MINI_BLOCK_ROWS};
+use crate::codecs::mini_block::{GroupKind, MINI_BLOCK_ROWS, group_row_count};
 use crate::codecs::symbol::{
     symbol_early_exit_compare, symbol_early_exit_ends_with, symbol_early_exit_eq,
     symbol_early_exit_starts_with, symbol_streams_eq,
 };
-use crate::config::{STREAM_BATCH_BYTES, STREAM_BATCH_ROWS};
 use crate::errors::RowError;
 use crate::util::bitmap::{is_valid_bit, validity_word};
 use crate::util::bytes::{fnv1a_64, slice_contains};
@@ -352,44 +351,13 @@ impl FrseBlock {
             BlockData::Framed {
                 row_out_offsets, ..
             } => {
-                let mut decoded_buffer = Vec::new();
-                let mut batch_offsets = Vec::new();
-                let mut batch_start = 0usize;
-                while batch_start < row_count {
-                    let row_limit = (batch_start + STREAM_BATCH_ROWS).min(row_count);
-                    let base_offset = row_out_offsets[batch_start];
-                    let mut batch_end = batch_start + 1;
-                    while batch_end < row_limit
-                        && (row_out_offsets[batch_end + 1]
-                            .checked_sub(base_offset)
-                            .expect(
-                                "row_out_offsets are monotonic by construction and wire validation",
-                            ) as usize)
-                            <= STREAM_BATCH_BYTES
-                    {
-                        batch_end += 1;
+                self.for_each_row_batched(row_out_offsets, |row_index, row| {
+                    if !is_valid_bit(validity, row_index) {
+                        output.push(0);
+                    } else {
+                        output.push(hasher(row));
                     }
-                    self.decode_range(
-                        narrow(batch_start)..narrow(batch_end),
-                        &mut decoded_buffer,
-                        &mut batch_offsets,
-                    )
-                    .expect(
-                        "batch_start < batch_end <= row_count, so decode_range cannot reject the \
-                         range",
-                    );
-                    for local_row in 0..(batch_end - batch_start) {
-                        let row_index = batch_start + local_row;
-                        if !is_valid_bit(validity, row_index) {
-                            output.push(0);
-                        } else {
-                            let row_start = batch_offsets[local_row] as usize;
-                            let row_end = batch_offsets[local_row + 1] as usize;
-                            output.push(hasher(&decoded_buffer[row_start..row_end]));
-                        }
-                    }
-                    batch_start = batch_end;
-                }
+                });
             }
         }
     }
@@ -809,7 +777,7 @@ fn broadcast_whole_dictionary_hashes(
     out.reserve(row_count);
     let mut group_ids = [0u32; MINI_BLOCK_ROWS];
     for group_index in 0..ids.group_count() {
-        let count = (row_count - group_index * MINI_BLOCK_ROWS).min(MINI_BLOCK_ROWS);
+        let count = group_row_count(row_count, group_index);
         let valid_word = validity_word(validity, group_index, row_count);
         let all_valid = count == MINI_BLOCK_ROWS && valid_word == u64::MAX
             || (count < MINI_BLOCK_ROWS && valid_word == (1u64 << count) - 1);

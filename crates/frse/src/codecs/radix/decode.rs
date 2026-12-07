@@ -30,6 +30,18 @@ impl<S: Simd> NibbleSimdRegisters<S> {
         }
     }
 
+    /// Decode 16 packed bytes (32 nibbles, low nibble first) into decoded bytes `0..16` and
+    /// `16..32`. A caller that stores only the first half lets the second fold away.
+    #[inline(always)]
+    fn unpack(self, packed: u8x16<S>) -> (u8x16<S>, u8x16<S>) {
+        let low_decoded = self.lut.swizzle_dyn(packed & self.low_nibble_mask);
+        let high_decoded = self.lut.swizzle_dyn(packed >> 4);
+        (
+            low_decoded.zip_low(high_decoded),
+            low_decoded.zip_high(high_decoded),
+        )
+    }
+
     /// The alphabet's 16 digit bytes (`lut` is loaded from them), for scalar tails.
     #[inline(always)]
     fn digit_bytes(self) -> [u8; 16] {
@@ -144,13 +156,8 @@ impl SkeletonTemplate {
         skeleton_registers: SkeletonSimdRegisters<S>,
         target: &mut [u8],
     ) {
-        let packed = u8x16::from_slice(simd, &compressed[0..16]);
-        let low_decoded = nibble_registers
-            .lut
-            .swizzle_dyn(packed & nibble_registers.low_nibble_mask);
-        let high_decoded = nibble_registers.lut.swizzle_dyn(packed >> 4);
-        let variable_chunk0 = low_decoded.zip_low(high_decoded);
-        let variable_chunk1 = low_decoded.zip_high(high_decoded);
+        let (variable_chunk0, variable_chunk1) =
+            nibble_registers.unpack(u8x16::from_slice(simd, &compressed[0..16]));
         let required_len = usize::from(skeleton_registers.chunk_count) * 16;
         if target.len() >= required_len {
             scatter_32var_chunks(variable_chunk0, variable_chunk1, skeleton_registers, target);
@@ -262,28 +269,14 @@ pub(crate) fn decode_nibble16_simd<S: Simd>(
         "the caller sized target for the decoded row"
     );
     if decoded_len <= 16 && compressed.len() >= 16 && target.len() >= 16 {
-        let packed = u8x16::from_slice(simd, &compressed[0..16]);
-        let low_decoded = registers
-            .lut
-            .swizzle_dyn(packed & registers.low_nibble_mask);
-        let high_decoded = registers.lut.swizzle_dyn(packed >> 4);
-        low_decoded
-            .zip_low(high_decoded)
-            .store_slice(&mut target[0..16]);
+        let (first, _) = registers.unpack(u8x16::from_slice(simd, &compressed[0..16]));
+        first.store_slice(&mut target[0..16]);
         return;
     }
     if decoded_len <= 32 && compressed.len() >= 16 && target.len() >= 32 {
-        let packed = u8x16::from_slice(simd, &compressed[0..16]);
-        let low_decoded = registers
-            .lut
-            .swizzle_dyn(packed & registers.low_nibble_mask);
-        let high_decoded = registers.lut.swizzle_dyn(packed >> 4);
-        low_decoded
-            .zip_low(high_decoded)
-            .store_slice(&mut target[0..16]);
-        low_decoded
-            .zip_high(high_decoded)
-            .store_slice(&mut target[16..32]);
+        let (first, second) = registers.unpack(u8x16::from_slice(simd, &compressed[0..16]));
+        first.store_slice(&mut target[0..16]);
+        second.store_slice(&mut target[16..32]);
         return;
     }
     let mut input_offset = 0usize;
@@ -293,16 +286,9 @@ pub(crate) fn decode_nibble16_simd<S: Simd>(
         && out_offset + 32 <= target.len()
     {
         let packed = u8x16::from_slice(simd, &compressed[input_offset..input_offset + 16]);
-        let low_decoded = registers
-            .lut
-            .swizzle_dyn(packed & registers.low_nibble_mask);
-        let high_decoded = registers.lut.swizzle_dyn(packed >> 4);
-        low_decoded
-            .zip_low(high_decoded)
-            .store_slice(&mut target[out_offset..out_offset + 16]);
-        low_decoded
-            .zip_high(high_decoded)
-            .store_slice(&mut target[out_offset + 16..out_offset + 32]);
+        let (first, second) = registers.unpack(packed);
+        first.store_slice(&mut target[out_offset..out_offset + 16]);
+        second.store_slice(&mut target[out_offset + 16..out_offset + 32]);
         input_offset += 16;
         out_offset += 32;
     }
@@ -312,13 +298,8 @@ pub(crate) fn decode_nibble16_simd<S: Simd>(
         && out_offset + 16 <= target.len()
     {
         let packed = u8x16::from_slice(simd, &compressed[input_offset..input_offset + 16]);
-        let low_decoded = registers
-            .lut
-            .swizzle_dyn(packed & registers.low_nibble_mask);
-        let high_decoded = registers.lut.swizzle_dyn(packed >> 4);
-        low_decoded
-            .zip_low(high_decoded)
-            .store_slice(&mut target[out_offset..out_offset + 16]);
+        let (first, _) = registers.unpack(packed);
+        first.store_slice(&mut target[out_offset..out_offset + 16]);
         return;
     }
     if out_offset < decoded_len
@@ -327,16 +308,9 @@ pub(crate) fn decode_nibble16_simd<S: Simd>(
         && out_offset + 32 <= target.len()
     {
         let packed = u8x16::from_slice(simd, &compressed[input_offset..input_offset + 16]);
-        let low_decoded = registers
-            .lut
-            .swizzle_dyn(packed & registers.low_nibble_mask);
-        let high_decoded = registers.lut.swizzle_dyn(packed >> 4);
-        low_decoded
-            .zip_low(high_decoded)
-            .store_slice(&mut target[out_offset..out_offset + 16]);
-        low_decoded
-            .zip_high(high_decoded)
-            .store_slice(&mut target[out_offset + 16..out_offset + 32]);
+        let (first, second) = registers.unpack(packed);
+        first.store_slice(&mut target[out_offset..out_offset + 16]);
+        second.store_slice(&mut target[out_offset + 16..out_offset + 32]);
         return;
     }
     if out_offset < decoded_len {

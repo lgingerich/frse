@@ -6,9 +6,8 @@
 
 use std::sync::{Arc, OnceLock};
 
-use super::EncodeSettings;
-use super::OwnedRowSource;
 use super::select::TrainedSymbol;
+use super::{EncodeSettings, OwnedRowSource, SEED_FINGERPRINT_BYTES};
 use super::{assert_framed_totals, collect_row_offsets};
 use crate::block::{
     BlockData, FrseBlock, PackedResidual, RadixResidual, ResidualData, SkeletonResidual,
@@ -67,7 +66,7 @@ impl<'s> SymbolChoice<'s> {
     #[inline]
     pub(super) fn wire_overhead(&self) -> usize {
         match self {
-            Self::Seed(_) => 16,
+            Self::Seed(_) => SEED_FINGERPRINT_BYTES,
             Self::Trained(symbol_table, _) => symbol_table.wire_len(),
         }
     }

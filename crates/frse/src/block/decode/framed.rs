@@ -8,7 +8,7 @@ use fearless_simd::{Level, Simd, dispatch, prelude::*, u8x32};
 
 use super::super::{
     AnchorTable, PackedResidual, PrefixFrame, PrefixIndex, RadixResidual, ResidualData,
-    STRIDE8_ROW_SHIFT, SkeletonResidual, raw_row_span, row_len, skeleton_row_span,
+    STRIDE8_ROW_SHIFT, SkeletonResidual, row_len, skeleton_row_span,
 };
 use super::split_quarters;
 use crate::codecs::radix::{
@@ -515,6 +515,77 @@ macro_rules! dispatch_prefix_cursor {
     };
 }
 pub(super) use dispatch_prefix_cursor;
+
+/// Match a [`ResidualData`] once outside hot loops and bind `$decode_residual` to that kind's
+/// `Fn(row_index, residual_len, target)` row decoder (radix registers preloaded), so the row loop
+/// in `$body` never matches on the residual kind per row. `$copy_exception` is forwarded to
+/// `RadixResidual::decode_row_simd`. Callers pass `target.len() >= residual_len`; `+64B` of slack
+/// keeps every kind on its SIMD store path.
+macro_rules! dispatch_residual_decoder {
+    (
+        $simd:expr,
+        $residuals:expr,
+        $row_out_offsets:expr,
+        $copy_exception:expr,
+        |$decode_residual:ident| $body:expr
+    ) => {
+        match $residuals {
+            $crate::block::ResidualData::Empty => {
+                let $decode_residual = |_: usize, _: usize, _: &mut [u8]| {};
+                $body
+            }
+            $crate::block::ResidualData::Raw { offsets, payload } => {
+                let (offsets, row_out_offsets) = (offsets.as_deref(), $row_out_offsets);
+                let $decode_residual =
+                    move |row_index: usize, residual_len: usize, target: &mut [u8]| {
+                        let (packed_start, packed_end) =
+                            $crate::block::raw_row_span(offsets, row_out_offsets, row_index);
+                        target[..residual_len].copy_from_slice(&payload[packed_start..packed_end]);
+                    };
+                $body
+            }
+            $crate::block::ResidualData::Symbol {
+                symbol_table,
+                token_offsets,
+                payload,
+            } => {
+                let simd = $simd;
+                let $decode_residual =
+                    move |row_index: usize, residual_len: usize, target: &mut [u8]| {
+                        let tokens = token_offsets[row_index] as usize
+                            ..token_offsets[row_index + 1] as usize;
+                        if !tokens.is_empty() {
+                            $crate::block::decode::framed::decode_symbol_tokens(
+                                simd,
+                                symbol_table,
+                                payload,
+                                tokens,
+                                target,
+                                residual_len,
+                            );
+                        }
+                    };
+                $body
+            }
+            $crate::block::ResidualData::Radix(radix) => {
+                let simd = $simd;
+                let registers = radix.load_simd_registers(simd);
+                let $decode_residual =
+                    move |row_index: usize, residual_len: usize, target: &mut [u8]| {
+                        radix.decode_row_simd(
+                            registers,
+                            row_index,
+                            residual_len,
+                            target,
+                            $copy_exception,
+                        );
+                    };
+                $body
+            }
+        }
+    };
+}
+pub(super) use dispatch_residual_decoder;
 
 /// Decode a `BlockData::Framed` block, performing at most one SIMD runtime dispatch per call.
 pub(super) fn decode_framed(
@@ -1533,54 +1604,23 @@ fn decode_prefix_general<S: Simd>(
     row_count: usize,
     out: &mut [u8],
 ) {
-    let radix_registers = match residuals {
-        ResidualData::Radix(radix) => Some(radix.load_simd_registers(simd)),
-        _ => None,
-    };
-    for row_index in 0..row_count {
-        let start = row_out_offsets[row_index] as usize;
-        let prefix_len = copy_prefix_simd(simd, prefix, row_index, &mut out[start..]);
-        let residual_len = row_len(row_out_offsets, row_index) - prefix_len;
-        if residual_len == 0 {
-            continue;
-        }
-        let residual_target = &mut out[start + prefix_len..];
-        match residuals {
-            ResidualData::Empty => {}
-            ResidualData::Raw { offsets, payload } => {
-                let (packed_start, packed_end) =
-                    raw_row_span(offsets.as_deref(), row_out_offsets, row_index);
-                residual_target[..residual_len].copy_from_slice(&payload[packed_start..packed_end]);
-            }
-            ResidualData::Symbol {
-                symbol_table,
-                token_offsets,
-                payload,
-            } => {
-                let tokens =
-                    token_offsets[row_index] as usize..token_offsets[row_index + 1] as usize;
-                decode_symbol_tokens(
-                    simd,
-                    symbol_table,
-                    payload,
-                    tokens,
-                    residual_target,
-                    residual_len,
-                );
-            }
-            ResidualData::Radix(radix) => {
-                let registers =
-                    radix_registers.expect("registers are preloaded above for every Radix block");
-                radix.decode_row_simd(
-                    registers,
-                    row_index,
-                    residual_len,
-                    residual_target,
-                    super::super::radix_residual::ExceptionRows::CallerPatches,
-                );
+    // The caller patches PFOR exceptions in one pass after this loop.
+    dispatch_residual_decoder!(
+        simd,
+        residuals,
+        row_out_offsets,
+        crate::block::radix_residual::ExceptionRows::CallerPatches,
+        |decode_residual| {
+            for row_index in 0..row_count {
+                let start = row_out_offsets[row_index] as usize;
+                let prefix_len = copy_prefix_simd(simd, prefix, row_index, &mut out[start..]);
+                let residual_len = row_len(row_out_offsets, row_index) - prefix_len;
+                if residual_len > 0 {
+                    decode_residual(row_index, residual_len, &mut out[start + prefix_len..]);
+                }
             }
         }
-    }
+    );
 }
 
 #[inline(always)]

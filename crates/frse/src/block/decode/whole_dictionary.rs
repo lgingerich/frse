@@ -6,7 +6,7 @@ use fearless_simd::{Simd, prelude::*, u8x16, u8x32};
 
 use super::super::AnchorTable;
 use super::{WholeDictionaryRows, split_quarters};
-use crate::codecs::mini_block::{GroupKind, MINI_BLOCK_ROWS};
+use crate::codecs::mini_block::{GroupKind, MINI_BLOCK_ROWS, group_row_count};
 use crate::config::DECODE_BUFFER_PADDING;
 use crate::util::narrow;
 
@@ -409,7 +409,7 @@ pub(super) fn decode_whole_dictionary_simd<S: Simd>(
         }
         for (quarter, id_buffer) in quarters.iter_mut().zip(&mut group_id_buffers) {
             for group_index in quarter.groups.start as usize..quarter.groups.end as usize {
-                let count = (row_count - group_index * MINI_BLOCK_ROWS).min(MINI_BLOCK_ROWS);
+                let count = group_row_count(row_count, group_index);
                 decode_whole_group(simd, rows, quarter, group_index, count, id_buffer);
             }
         }
@@ -433,7 +433,7 @@ pub(super) fn decode_whole_dictionary_simd<S: Simd>(
         row_index: 0,
     };
     for group_index in 0..group_count {
-        let count = (row_count - group_index * MINI_BLOCK_ROWS).min(MINI_BLOCK_ROWS);
+        let count = group_row_count(row_count, group_index);
         decode_whole_group(
             simd,
             rows,

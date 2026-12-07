@@ -27,6 +27,13 @@ use crate::config::CodecConfig;
 use crate::util::input::RowSource;
 use crate::util::narrow;
 
+/// Wire bytes of the `u128` seed fingerprint a block writes in place of an inline `SymbolTable`.
+const SEED_FINGERPRINT_BYTES: usize = size_of::<u128>();
+
+/// Fewest anchor bytes worth training a per-block `SymbolTable` for (without a seed): below this,
+/// the trained table's wire overhead outweighs what it can save.
+const ANCHOR_TRAINING_BYTES_MIN: usize = 128;
+
 /// Read-only encode settings threaded through anchor/residual selection and building: the codec
 /// configuration plus an optional cross-page symbol seed.
 #[derive(Debug, Clone, Copy)]

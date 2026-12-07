@@ -18,7 +18,7 @@ use std::ops::Range;
 
 use fearless_simd::{Simd, prelude::*, u8x16};
 
-use super::{PHRASE_LEN_MAX, SYMBOLS_MAX, SymbolTable, SymbolWidth, u12_byte_offset};
+use super::{PHRASE_LEN_MAX, SymbolTable, SymbolWidth, u12_byte_offset};
 use crate::config::RESIDUAL_PADDING_BYTES;
 use crate::errors::CodecError;
 use crate::util::narrow;
@@ -132,22 +132,6 @@ fn emit_four_tokens_four_quarter_128_simd<S: Simd, const N: usize>(
     emit_step!(2);
     emit_step!(3);
     [position0, position1, position2, position3]
-}
-
-/// Dispatch a const-generic `U12` helper once per call based on `self.table_capacity()`.
-macro_rules! dispatch_u12_tier {
-    ($self:expr, $method:ident $(, $arg:expr)*) => {
-        match $self.table_capacity() {
-            16 => $self.$method::<16>($($arg),*),
-            64 => $self.$method::<64>($($arg),*),
-            256 => $self.$method::<256>($($arg),*),
-            512 => $self.$method::<512>($($arg),*),
-            1024 => $self.$method::<1024>($($arg),*),
-            2048 => $self.$method::<2048>($($arg),*),
-            SYMBOLS_MAX => $self.$method::<SYMBOLS_MAX>($($arg),*),
-            other => unreachable!("U12 table capacity {other} is not a power-of-two tier"),
-        }
-    };
 }
 
 impl SymbolTable {
@@ -287,7 +271,9 @@ impl SymbolTable {
                 position
             }
             SymbolWidth::U12 => {
-                dispatch_u12_tier!(self, decode_random_access_u12_tier, payload, tokens, target)
+                dispatch_u12_tier!(self.table_capacity(), N => {
+                    self.decode_random_access_u12_tier::<N>(payload, tokens, target)
+                })
             }
         };
         assert!(
@@ -334,13 +320,9 @@ impl SymbolTable {
                 }
                 position
             }
-            SymbolWidth::U12 => dispatch_u12_tier!(
-                self,
-                decode_random_access_u12_exact_tier,
-                payload,
-                tokens,
-                target
-            ),
+            SymbolWidth::U12 => dispatch_u12_tier!(self.table_capacity(), N => {
+                self.decode_random_access_u12_exact_tier::<N>(payload, tokens, target)
+            }),
         }
     }
 
@@ -489,18 +471,9 @@ impl SymbolTable {
         if tokens.is_empty() || self.symbol_count == 0 {
             return 0;
         }
-        match self.table_capacity() {
-            16 => self.decode_u12_tokens_simd_tier::<S, 16>(simd, payload, tokens, target),
-            64 => self.decode_u12_tokens_simd_tier::<S, 64>(simd, payload, tokens, target),
-            256 => self.decode_u12_tokens_simd_tier::<S, 256>(simd, payload, tokens, target),
-            512 => self.decode_u12_tokens_simd_tier::<S, 512>(simd, payload, tokens, target),
-            1024 => self.decode_u12_tokens_simd_tier::<S, 1024>(simd, payload, tokens, target),
-            2048 => self.decode_u12_tokens_simd_tier::<S, 2048>(simd, payload, tokens, target),
-            SYMBOLS_MAX => {
-                self.decode_u12_tokens_simd_tier::<S, SYMBOLS_MAX>(simd, payload, tokens, target)
-            }
-            other => unreachable!("U12 table capacity {other} is not a power-of-two tier"),
-        }
+        dispatch_u12_tier!(self.table_capacity(), N => {
+            self.decode_u12_tokens_simd_tier::<S, N>(simd, payload, tokens, target)
+        })
     }
 
     #[inline(always)]
@@ -688,21 +661,9 @@ impl SymbolTable {
         if self.symbol_count == 0 || quarters.iter().all(|(tokens, _)| tokens.is_empty()) {
             return;
         }
-        macro_rules! dispatch_tier {
-            ($tier:expr) => {
-                self.decode_four_quarter_u12_tier::<S, $tier>(simd, payload, quarters)
-            };
-        }
-        match self.table_capacity() {
-            16 => dispatch_tier!(16),
-            64 => dispatch_tier!(64),
-            256 => dispatch_tier!(256),
-            512 => dispatch_tier!(512),
-            1024 => dispatch_tier!(1024),
-            2048 => dispatch_tier!(2048),
-            SYMBOLS_MAX => dispatch_tier!(SYMBOLS_MAX),
-            other => unreachable!("U12 table capacity {other} is not a power-of-two tier"),
-        }
+        dispatch_u12_tier!(self.table_capacity(), N => {
+            self.decode_four_quarter_u12_tier::<S, N>(simd, payload, quarters)
+        });
     }
 
     #[inline(always)]

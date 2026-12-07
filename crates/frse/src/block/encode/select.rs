@@ -5,14 +5,16 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
-use super::EncodeSettings;
 use super::residual::{
     SymbolChoice, select_symbol_table_scaled, try_encode_radix4, try_encode_radix64,
 };
+use super::{ANCHOR_TRAINING_BYTES_MIN, EncodeSettings};
 use crate::block::{PREFIX_DICTIONARY_PREFIXES_MAX, ResidualData, STRIDE8_ROWS};
 use crate::block::{PackedResidual, RadixResidual, SkeletonResidual};
 use crate::codecs::mini_block::{MINI_BLOCK_ROWS, id_byte_width};
-use crate::codecs::radix::{RadixExceptions, RadixSample, discover_radix64_sample};
+use crate::codecs::radix::{
+    Alphabet16, Alphabet64, RadixExceptions, RadixSample, discover_radix64_sample,
+};
 use crate::codecs::symbol::{SymbolEncoder, SymbolScratchSlot, SymbolTable};
 use crate::config::CodecConfig;
 use crate::util::bytes::{lcp_len, mask_popcount};
@@ -22,6 +24,19 @@ use crate::util::wire::{
     packed_u32_slice_wire_len,
 };
 use crate::util::{f64_to_usize, narrow, u64_to_usize};
+
+// Fixed-size wire fields the MDL estimators count, named after the writer calls they mirror
+// (`block/wire.rs`, `MiniBlockIds::write_wire`). Variable-size radix metadata (alphabets and
+// skeletons) comes from the writers' own `WIRE_LEN` and `wire_len()`.
+/// `u32` byte length the writer puts before each residual payload.
+const PAYLOAD_LEN_BYTES: usize = size_of::<u32>();
+/// `write_anchor_table` header: `u32` anchor count plus `u32` payload byte length.
+const ANCHOR_TABLE_HEADER_BYTES: usize = 2 * size_of::<u32>();
+/// Sparse `MiniBlockIds` fixed fields: `u8` bit width, `u32` group count, and the trailing `u32`
+/// packed byte length (the 2-bit group-kind table is counted separately).
+const SPARSE_MINI_IDS_HEADER_BYTES: usize = size_of::<u8>() + 2 * size_of::<u32>();
+/// `u64` exception mask a sparse mini-block group writes after its base id.
+const SPARSE_EXCEPTION_MASK_BYTES: usize = size_of::<u64>();
 
 /// Owned `(SymbolTable, SymbolEncoder)` trained during full-block MDL probing that can be reused
 /// directly by the final block encoder without re-training.
@@ -423,8 +438,8 @@ fn estimate_framed_residuals_wire<'s>(
         }
     };
 
-    // 1. Raw baseline (4B len prefix + raw residual payload).
-    let mut best_wire = 4 + scale_bytes(total_sample_bytes, scale);
+    // 1. Raw baseline (length prefix + raw residual payload).
+    let mut best_wire = PAYLOAD_LEN_BYTES + scale_bytes(total_sample_bytes, scale);
     let mut best_pays_symbol = false;
 
     // 2. Radix4 (`SkeletonNibble16` / `Nibble16` + optional PFOR exceptions).
@@ -438,22 +453,21 @@ fn estimate_framed_residuals_wire<'s>(
                 exceptions,
                 ..
             })) => {
-                let meta_bytes = 16 + 9 + skeleton.constant_mask.count_ones() as usize;
+                let meta_bytes = Alphabet16::WIRE_LEN + skeleton.wire_len();
                 let payload_bytes = match offsets {
                     Some(row_offsets) => row_offsets[residual_rows.len()] as usize,
                     None => residual_rows.len() * usize::from(skeleton.variable_len).div_ceil(2),
                 };
-                let exception_bytes = exceptions.as_deref().map_or(0, RadixExceptions::wire_len);
-                meta_bytes + 4 + scale_bytes(payload_bytes + exception_bytes, scale)
+                radix_wire_estimate(meta_bytes, payload_bytes, exceptions.as_deref(), scale)
             }
             ResidualData::Radix(RadixResidual::Nibble16(PackedResidual {
                 offsets,
                 exceptions,
                 ..
             })) => {
+                let meta_bytes = Alphabet16::WIRE_LEN;
                 let payload_bytes = offsets[residual_rows.len()] as usize;
-                let exception_bytes = exceptions.as_deref().map_or(0, RadixExceptions::wire_len);
-                16 + 4 + scale_bytes(payload_bytes + exception_bytes, scale)
+                radix_wire_estimate(meta_bytes, payload_bytes, exceptions.as_deref(), scale)
             }
             _ => usize::MAX,
         };
@@ -477,9 +491,10 @@ fn estimate_framed_residuals_wire<'s>(
             ..
         }))) = try_encode_radix64(&residual_rows, total_sample_bytes, candidate)
         {
+            let meta_bytes = Alphabet64::WIRE_LEN;
             let payload_bytes = offsets[residual_rows.len()] as usize;
-            let exception_bytes = exceptions.as_deref().map_or(0, RadixExceptions::wire_len);
-            let wire_estimate = 64 + 4 + scale_bytes(payload_bytes + exception_bytes, scale);
+            let wire_estimate =
+                radix_wire_estimate(meta_bytes, payload_bytes, exceptions.as_deref(), scale);
             if wire_estimate < best_wire {
                 if high_entropy {
                     return ResidualEstimate {
@@ -515,8 +530,10 @@ fn estimate_framed_residuals_wire<'s>(
             .payload_byte_len(offsets[residual_rows.len()] as usize);
         let symbol_table_wire = choice.wire_overhead();
         let offsets_wire = estimate_packed_u32_lens_scaled(&offsets, row_count);
-        let symbol_estimate =
-            symbol_table_wire + offsets_wire + 4 + scale_bytes(sample_payload, scale);
+        let symbol_estimate = symbol_table_wire
+            + offsets_wire
+            + PAYLOAD_LEN_BYTES
+            + scale_bytes(sample_payload, scale);
         if symbol_estimate < best_wire {
             best_wire = symbol_estimate;
             best_pays_symbol = true;
@@ -528,6 +545,18 @@ fn estimate_framed_residuals_wire<'s>(
         pays_symbol_table: best_pays_symbol,
         symbol: Some(choice),
     }
+}
+
+/// Full-block wire estimate of a sampled radix residual: its metadata (counted from the
+/// writer), the payload length prefix, and the payload plus PFOR exceptions scaled by `scale`.
+fn radix_wire_estimate(
+    meta_bytes: usize,
+    payload_bytes: usize,
+    exceptions: Option<&RadixExceptions>,
+    scale: f64,
+) -> usize {
+    let exception_bytes = exceptions.map_or(0, RadixExceptions::wire_len);
+    meta_bytes + PAYLOAD_LEN_BYTES + scale_bytes(payload_bytes + exception_bytes, scale)
 }
 
 /// Estimate compressed wire bytes of an anchor payload (scaled by `anchor_scale`, `1.0` for
@@ -559,7 +588,7 @@ fn estimate_anchor_payload_wire(
             existing.wire_overhead()
         };
         (existing, extra)
-    } else if settings.seed.is_none() && raw_full < 128 {
+    } else if settings.seed.is_none() && raw_full < ANCHOR_TRAINING_BYTES_MIN {
         return raw_full;
     } else {
         owned_choice = select_symbol_table_scaled(&anchor_slices, &[], raw_full, settings, scratch);
@@ -649,7 +678,7 @@ fn estimate_whole_dictionary_wire(
     let sample_lcp_wire = packed_u32_slice_wire_len(&sample_lcps);
     let use_front_coding = sample_distinct >= 2
         && (sample_total_lcp > sample_lcp_wire * 3
-            || (unique_bytes_estimate < 128
+            || (unique_bytes_estimate < ANCHOR_TRAINING_BYTES_MIN
                 && context.settings.seed.is_none()
                 && sample_total_lcp > sample_lcp_wire));
 
@@ -729,7 +758,8 @@ fn estimate_whole_dictionary_wire(
         .collect();
     let anchor_lens_wire_estimate =
         estimate_packed_u32_slice_scaled(&sample_anchor_lens, distinct_estimate);
-    let anchor_table_wire = 8 + anchor_lens_wire_estimate + lcp_meta_wire + anchor_payload_wire;
+    let anchor_table_wire =
+        ANCHOR_TABLE_HEADER_BYTES + anchor_lens_wire_estimate + lcp_meta_wire + anchor_payload_wire;
     anchor_table_wire + mini_ids_wire
 }
 
@@ -772,8 +802,9 @@ fn estimate_stride8_wire(
         scratch,
     );
     let full_anchor_count = (context.row_count as usize).div_ceil(STRIDE8_ROWS);
-    let anchor_table_wire =
-        8 + estimate_packed_u32_slice_scaled(&anchor_lens, full_anchor_count) + anchor_payload_wire;
+    let anchor_table_wire = ANCHOR_TABLE_HEADER_BYTES
+        + estimate_packed_u32_slice_scaled(&anchor_lens, full_anchor_count)
+        + anchor_payload_wire;
     let prefix_lens_wire =
         estimate_packed_u32_slice_scaled(&prefix_lens, context.row_count as usize);
     let wire = u64_to_usize(context.row_lens_wire)
@@ -822,7 +853,7 @@ fn estimate_prefix_dictionary_wire(
         context.settings,
         scratch,
     );
-    let anchor_table_wire = 8
+    let anchor_table_wire = ANCHOR_TABLE_HEADER_BYTES
         + estimate_packed_u32_range(prefixes.len() + 1, 0..=narrow(anchor_len_max))
         + anchor_payload_wire;
     let wire = u64_to_usize(context.row_lens_wire)
@@ -874,12 +905,14 @@ fn estimate_whole_dictionary_prefilter(sample: &AnchorSample<'_>) -> WholeDictio
                     .round()
                     .clamp(1.0, (MINI_BLOCK_ROWS - 1) as f64),
             );
-            let sparse_bytes = id_bytes + 8 + (exception_count * bit_width).div_ceil(8);
+            let sparse_bytes =
+                id_bytes + SPARSE_EXCEPTION_MASK_BYTES + (exception_count * bit_width).div_ceil(8);
             sum_bytes += dense_group_bytes.min(sparse_bytes) as f64;
         }
         sum_bytes / (sample.chunk_exception_rates.len() as f64)
     };
-    let header_and_kinds = 9 + group_count.div_ceil(4);
+    // The group-kind table packs four 2-bit kinds per byte.
+    let header_and_kinds = SPARSE_MINI_IDS_HEADER_BYTES + group_count.div_ceil(4);
     let mini_ids_wire = header_and_kinds
         + f64_to_usize(
             ((group_count as f64)

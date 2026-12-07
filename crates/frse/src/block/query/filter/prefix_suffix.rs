@@ -20,7 +20,7 @@ use crate::codecs::symbol::{
     symbol_early_exit_starts_with,
 };
 use crate::errors::RowError;
-use crate::util::bitmap::{ActiveRows, init_bitmap, set_bit};
+use crate::util::bitmap::{ActiveRows, set_bit};
 use crate::util::bytes::{lcp_len, next_prefix_upper_bound};
 use crate::util::narrow;
 
@@ -38,10 +38,9 @@ impl FrseBlock {
         selection_mask: Option<&[u64]>,
         output_bitmap: &mut Vec<u64>,
     ) -> Result<(), RowError> {
-        let active_rows = self.active_rows(selection_mask)?;
-        if !init_bitmap(output_bitmap, self.row_count as usize) || self.valid_count() == 0 {
+        let Some(active_rows) = self.begin_filter(selection_mask, output_bitmap)? else {
             return Ok(());
-        }
+        };
         if prefix_needle.is_empty() {
             active_rows.fill(output_bitmap);
             return Ok(());
@@ -333,10 +332,9 @@ impl FrseBlock {
         selection_mask: Option<&[u64]>,
         output_bitmap: &mut Vec<u64>,
     ) -> Result<(), RowError> {
-        let active_rows = self.active_rows(selection_mask)?;
-        if !init_bitmap(output_bitmap, self.row_count as usize) || self.valid_count() == 0 {
+        let Some(active_rows) = self.begin_filter(selection_mask, output_bitmap)? else {
             return Ok(());
-        }
+        };
         if suffix_needle.is_empty() {
             active_rows.fill(output_bitmap);
             return Ok(());
@@ -358,16 +356,17 @@ impl FrseBlock {
                 residuals,
             } => (prefix, row_out_offsets, residuals),
         };
-        if prefix.is_none()
-            && filter_ends_with_direct(
+        if prefix.is_none() {
+            let handled = filter_ends_with_direct(
                 row_out_offsets,
                 residuals,
                 suffix_needle,
                 active_rows,
                 output_bitmap,
-            )
-        {
-            return Ok(());
+            );
+            if handled {
+                return Ok(());
+            }
         }
         let suffix_len = suffix_needle.len();
         let mut row_buffer = Vec::new();

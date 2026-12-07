@@ -8,7 +8,7 @@
 //! All serialization flows through [`WireSink`], implemented by both `Vec<u8>` and
 //! [`CountingSink`], so exact wire-size accounting can never drift from `to_bytes()`.
 
-use std::ops::RangeInclusive;
+use std::ops::{Range, RangeInclusive};
 use std::sync::OnceLock;
 
 use crate::errors::CodecError;
@@ -355,6 +355,31 @@ struct GroupStats {
 }
 
 impl GroupStats {
+    /// Statistics of one group of `1..=PACKED_GROUP_SIZE` values.
+    #[inline]
+    fn of(values: &[u32]) -> Self {
+        assert!(
+            (1..=PACKED_GROUP_SIZE).contains(&values.len()),
+            "a packed group holds 1..=PACKED_GROUP_SIZE values"
+        );
+        let mut value_min = values[0];
+        let mut value_max = values[0];
+        for &value in &values[1..] {
+            value_min = value_min.min(value);
+            value_max = value_max.max(value);
+        }
+        let exception_count = if value_min == value_max {
+            0
+        } else {
+            values.iter().filter(|&&value| value != value_min).count()
+        };
+        Self {
+            value_min,
+            value_max,
+            exception_count: narrow(exception_count),
+        }
+    }
+
     /// Exact canonical wire bytes (dense OR sparse, whichever is strictly smaller) of a group of
     /// `group_len` values with these statistics.
     #[inline]
@@ -437,19 +462,114 @@ pub(crate) const fn estimate_packed_u32_range(count: usize, values: RangeInclusi
     total
 }
 
+/// Values a packed array stores, handed to the writers and estimators one group at a time as
+/// `u32`s, so the `u32`, `u16`, and length-of-offsets forms share one code path.
+trait PackedValues {
+    /// Number of values.
+    fn count(&self) -> usize;
+
+    /// Values `range` (at most one group), borrowed when already `u32`s, else written into
+    /// `scratch`.
+    fn group<'s>(
+        &'s self,
+        range: Range<usize>,
+        scratch: &'s mut [u32; PACKED_GROUP_SIZE],
+    ) -> &'s [u32];
+}
+
+impl PackedValues for [u32] {
+    #[inline]
+    fn count(&self) -> usize {
+        self.len()
+    }
+
+    #[inline]
+    fn group<'s>(&'s self, range: Range<usize>, _: &'s mut [u32; PACKED_GROUP_SIZE]) -> &'s [u32] {
+        &self[range]
+    }
+}
+
+impl PackedValues for [u16] {
+    #[inline]
+    fn count(&self) -> usize {
+        self.len()
+    }
+
+    #[inline]
+    fn group<'s>(
+        &'s self,
+        range: Range<usize>,
+        scratch: &'s mut [u32; PACKED_GROUP_SIZE],
+    ) -> &'s [u32] {
+        let group = &mut scratch[..range.len()];
+        for (target, &value) in group.iter_mut().zip(&self[range]) {
+            *target = u32::from(value);
+        }
+        group
+    }
+}
+
+/// Element lengths (`offsets[i + 1] - offsets[i]`) of a prefix-sum offsets array.
+struct PackedLens<'a> {
+    offsets: &'a [u32],
+}
+
+impl<'a> PackedLens<'a> {
+    fn new(offsets: &'a [u32]) -> Self {
+        assert!(
+            !offsets.is_empty(),
+            "a prefix-sum offsets array starts with offsets[0]"
+        );
+        Self { offsets }
+    }
+}
+
+impl PackedValues for PackedLens<'_> {
+    #[inline]
+    fn count(&self) -> usize {
+        self.offsets.len() - 1
+    }
+
+    #[inline]
+    fn group<'s>(
+        &'s self,
+        range: Range<usize>,
+        scratch: &'s mut [u32; PACKED_GROUP_SIZE],
+    ) -> &'s [u32] {
+        let group = &mut scratch[..range.len()];
+        for (target, pair) in group
+            .iter_mut()
+            .zip(self.offsets[range.start..=range.end].windows(2))
+        {
+            *target = pair[1] - pair[0];
+        }
+        group
+    }
+}
+
+/// Value ranges of the consecutive groups of a `count`-value packed array.
+fn group_ranges(count: usize) -> impl Iterator<Item = Range<usize>> {
+    (0..count)
+        .step_by(PACKED_GROUP_SIZE)
+        .map(move |start| start..count.min(start + PACKED_GROUP_SIZE))
+}
+
 /// Exact `PackedU32` wire byte count written by [`write_packed_u32_slice`] for `values`.
 #[must_use]
 pub(crate) fn packed_u32_slice_wire_len(values: &[u32]) -> usize {
-    let mut sink = CountingSink::default();
-    write_packed_u32_slice(values, &mut sink);
-    u64_to_usize(sink.written_bytes())
+    packed_wire_len(values)
 }
 
 /// Exact `PackedU32` wire byte count written by [`write_packed_u32_lens`] for `offsets`.
 #[must_use]
 pub(crate) fn packed_u32_lens_wire_len(offsets: &[u32]) -> usize {
+    packed_wire_len(&PackedLens::new(offsets))
+}
+
+/// Exact wire byte count [`write_packed`] writes for `values`.
+fn packed_wire_len(values: &(impl PackedValues + ?Sized)) -> usize {
     let mut sink = CountingSink::default();
-    write_packed_u32_lens(offsets, &mut sink);
+    write_packed(values, &mut sink);
     u64_to_usize(sink.written_bytes())
 }
 
@@ -457,119 +577,53 @@ pub(crate) fn packed_u32_lens_wire_len(offsets: &[u32]) -> usize {
 /// prefix-sum `sample_offsets` array (exact when `sample_offsets.len() == full_count + 1`).
 #[must_use]
 pub(crate) fn estimate_packed_u32_lens_scaled(sample_offsets: &[u32], full_count: usize) -> usize {
-    assert!(
-        !sample_offsets.is_empty(),
-        "a prefix-sum offsets array starts with offsets[0]"
-    );
-    let sample_count = sample_offsets.len() - 1;
-    if full_count == 0 {
-        return 0;
-    }
-    if sample_count == full_count {
-        return packed_u32_lens_wire_len(sample_offsets);
-    }
-    if sample_count == 0 {
-        return estimate_packed_u32_range(full_count, 0..=0);
-    }
-    let mut total_group_bytes = 0usize;
-    let mut group_count = 0usize;
-    let mut index = 0usize;
-    while index < sample_count {
-        let end = (index + PACKED_GROUP_SIZE).min(sample_count);
-        let group_len = end - index;
-        let first = sample_offsets[index + 1] - sample_offsets[index];
-        let mut value_min = first;
-        let mut value_max = first;
-        for position in (index + 1)..end {
-            let value = sample_offsets[position + 1] - sample_offsets[position];
-            value_min = value_min.min(value);
-            value_max = value_max.max(value);
-        }
-        let mut exception_count = 0usize;
-        if value_min != value_max {
-            for position in index..end {
-                if sample_offsets[position + 1] - sample_offsets[position] != value_min {
-                    exception_count += 1;
-                }
-            }
-        }
-        let target_len = if full_count > PACKED_GROUP_SIZE {
-            PACKED_GROUP_SIZE
-        } else {
-            group_len
-        };
-        let projected_exception_count = if target_len == group_len {
-            exception_count
-        } else {
-            (exception_count * target_len)
-                .div_ceil(group_len)
-                .min(target_len)
-        };
-        total_group_bytes += GroupStats {
-            value_min,
-            value_max,
-            exception_count: narrow(projected_exception_count),
-        }
-        .wire_len(target_len);
-        group_count += 1;
-        index = end;
-    }
-    let full_group_average = (total_group_bytes as f64) / (group_count as f64);
-    // One partial group is written in whole bytes, so its scaled size rounds up; many groups
-    // average out, so their total rounds to nearest.
-    if full_count <= PACKED_GROUP_SIZE {
-        return f64_to_usize(
-            ((full_group_average * (full_count as f64)) / (PACKED_GROUP_SIZE as f64)).ceil(),
-        );
-    }
-    let full_groups = (full_count as f64) / (PACKED_GROUP_SIZE as f64);
-    PACKED_PAYLOAD_LEN_BYTES + f64_to_usize((full_group_average * full_groups).round())
+    estimate_packed_scaled(&PackedLens::new(sample_offsets), full_count)
 }
 
 /// Estimate full-block `PackedU32` wire bytes for `full_count` values extrapolated from a sample
 /// slice (exact when `sample_values.len() == full_count`).
 #[must_use]
 pub(crate) fn estimate_packed_u32_slice_scaled(sample_values: &[u32], full_count: usize) -> usize {
-    let sample_count = sample_values.len();
+    estimate_packed_scaled(sample_values, full_count)
+}
+
+/// Estimate the packed wire bytes of `full_count` values from a `sample` of them (exact when the
+/// sample is the whole array): each sample group is resized to a full-block group, keeping its
+/// value range and exception fraction, and the average group size is scaled to `full_count`.
+fn estimate_packed_scaled(sample: &(impl PackedValues + ?Sized), full_count: usize) -> usize {
+    let sample_count = sample.count();
     if full_count == 0 {
         return 0;
     }
     if sample_count == full_count {
-        return packed_u32_slice_wire_len(sample_values);
+        return packed_wire_len(sample);
     }
     if sample_count == 0 {
         return estimate_packed_u32_range(full_count, 0..=0);
     }
+    let mut scratch = [0u32; PACKED_GROUP_SIZE];
     let mut total_group_bytes = 0usize;
     let mut group_count = 0usize;
-    for chunk in sample_values.chunks(PACKED_GROUP_SIZE) {
-        let mut value_min = chunk[0];
-        let mut value_max = chunk[0];
-        for &value in &chunk[1..] {
-            value_min = value_min.min(value);
-            value_max = value_max.max(value);
-        }
-        let exception_count = if value_min == value_max {
-            0
-        } else {
-            chunk.iter().filter(|&&value| value != value_min).count()
-        };
+    for range in group_ranges(sample_count) {
+        let group = sample.group(range, &mut scratch);
+        let stats = GroupStats::of(group);
         let target_len = if full_count > PACKED_GROUP_SIZE {
             PACKED_GROUP_SIZE
         } else {
-            chunk.len()
+            group.len()
         };
-        let projected_exception_count = if target_len == chunk.len() {
-            exception_count
+        let projected_exception_count = if target_len == group.len() {
+            stats.exception_count
         } else {
-            (exception_count * target_len)
-                .div_ceil(chunk.len())
-                .min(target_len)
+            narrow(
+                (stats.exception_count as usize * target_len)
+                    .div_ceil(group.len())
+                    .min(target_len),
+            )
         };
         total_group_bytes += GroupStats {
-            value_min,
-            value_max,
-            exception_count: narrow(projected_exception_count),
+            exception_count: projected_exception_count,
+            ..stats
         }
         .wire_len(target_len);
         group_count += 1;
@@ -644,33 +698,16 @@ fn write_packed_deltas(deltas: &[u32], bit_width: u8, out: &mut impl WireSink) {
     }
 }
 
-/// Write a single canonical FOR mini-block group (`1 <= count <= 64`) from `values[..count]`,
+/// Write a single canonical FOR mini-block group (`1 <= count <= 64`) from `values`,
 /// automatically selecting Sparse FOR whenever it is strictly smaller than Dense FOR.
-fn write_packed_group(values: &[u32], stats: GroupStats, out: &mut impl WireSink) {
+fn write_packed_group(values: &[u32], out: &mut impl WireSink) {
     let count = values.len();
-    assert!(count >= 1, "a packed group holds at least one value");
-    assert!(
-        count <= PACKED_GROUP_SIZE,
-        "a packed group holds at most PACKED_GROUP_SIZE values"
-    );
+    let stats = GroupStats::of(values);
     let GroupStats {
         value_min,
         value_max,
         ..
     } = stats;
-    let (actual_min, actual_max) = values
-        .iter()
-        .fold((u32::MAX, u32::MIN), |(low, high), &value| {
-            (low.min(value), high.max(value))
-        });
-    assert_eq!(
-        value_min, actual_min,
-        "value_min is the group's true minimum"
-    );
-    assert_eq!(
-        value_max, actual_max,
-        "value_max is the group's true maximum"
-    );
     let bit_width: u8 = narrow(delta_bit_width(value_max - value_min));
     assert!(bit_width <= 32, "a u32 delta needs at most 32 bits");
     let value_min_code = value_min_code_of(value_min);
@@ -688,6 +725,10 @@ fn write_packed_group(values: &[u32], stats: GroupStats, out: &mut impl WireSink
             }
         }
     }
+    assert_eq!(
+        exception_count, stats.exception_count as usize,
+        "every value other than the minimum is an exception"
+    );
     let use_sparse = sparse_is_canonical(count, exception_count, u32::from(bit_width));
 
     let header = (value_min_code << 6)
@@ -720,203 +761,68 @@ fn write_packed_group(values: &[u32], stats: GroupStats, out: &mut impl WireSink
     }
     assert_eq!(
         out.written_bytes() - start,
-        GroupStats {
-            exception_count: narrow(exception_count),
-            ..stats
-        }
-        .wire_len(count) as u64,
+        stats.wire_len(count) as u64,
         "the written group matches the size the counting sink reports"
-    );
-}
-
-/// Compute the [`GroupStats`] of a `u32` slice (`1..=64` elements).
-#[inline]
-fn u32_group_stats(chunk: &[u32]) -> GroupStats {
-    let mut value_min = chunk[0];
-    let mut value_max = chunk[0];
-    for &value in &chunk[1..] {
-        value_min = value_min.min(value);
-        value_max = value_max.max(value);
-    }
-    let exception_count = if value_min == value_max {
-        0
-    } else {
-        chunk.iter().filter(|&&value| value != value_min).count()
-    };
-    GroupStats {
-        value_min,
-        value_max,
-        exception_count: narrow(exception_count),
-    }
-}
-
-/// Compute the [`GroupStats`] of a `u16` slice (`1..=64` elements).
-#[inline]
-fn u16_group_stats(chunk: &[u16]) -> GroupStats {
-    let mut value_min = chunk[0];
-    let mut value_max = chunk[0];
-    for &value in &chunk[1..] {
-        value_min = value_min.min(value);
-        value_max = value_max.max(value);
-    }
-    let exception_count = if value_min == value_max {
-        0
-    } else {
-        chunk.iter().filter(|&&value| value != value_min).count()
-    };
-    GroupStats {
-        value_min: u32::from(value_min),
-        value_max: u32::from(value_max),
-        exception_count: narrow(exception_count),
-    }
-}
-
-/// Assert a multi-group packed array wrote its `payload_len` header plus exactly `payload_len`
-/// group bytes: the write-side pair of the reader's `payload_len` check.
-fn assert_packed_array_len(written: u64, payload_len: usize) {
-    assert_eq!(
-        written,
-        (PACKED_PAYLOAD_LEN_BYTES + payload_len) as u64,
-        "a packed array is its length header plus exactly payload_len group bytes"
     );
 }
 
 /// Write a slice of `u32` values using the canonical 64-element FOR mini-block format.
 pub(crate) fn write_packed_u32_slice(values: &[u32], out: &mut impl WireSink) {
-    let count = values.len();
-    if count == 0 {
-        return;
-    }
-    if count <= PACKED_GROUP_SIZE {
-        let stats = u32_group_stats(values);
-        if out.is_counting() {
-            out.skip_bytes(stats.wire_len(count));
-        } else {
-            write_packed_group(values, stats, out);
-        }
-        return;
-    }
-
-    let mut payload_len = 0usize;
-    for chunk in values.chunks(PACKED_GROUP_SIZE) {
-        let stats = u32_group_stats(chunk);
-        payload_len += stats.wire_len(chunk.len());
-    }
-    if out.is_counting() {
-        out.skip_bytes(PACKED_PAYLOAD_LEN_BYTES + payload_len);
-        return;
-    }
-    let start = out.written_bytes();
-    out.write_u32_le(
-        u32::try_from(payload_len).expect("block limits keep a packed array payload under 4 GiB"),
-    );
-    for chunk in values.chunks(PACKED_GROUP_SIZE) {
-        let stats = u32_group_stats(chunk);
-        write_packed_group(chunk, stats, out);
-    }
-    assert_packed_array_len(out.written_bytes() - start, payload_len);
+    write_packed(values, out);
 }
 
 /// Write a slice of `u16` values using the canonical 64-element FOR mini-block format.
 pub(crate) fn write_packed_u16_slice(values: &[u16], out: &mut impl WireSink) {
-    let count = values.len();
-    if count == 0 {
-        return;
-    }
-    if count <= PACKED_GROUP_SIZE {
-        let stats = u16_group_stats(values);
-        if out.is_counting() {
-            out.skip_bytes(stats.wire_len(count));
-        } else {
-            let mut group = [0u32; PACKED_GROUP_SIZE];
-            for (target, &raw) in group[..count].iter_mut().zip(values.iter()) {
-                *target = u32::from(raw);
-            }
-            write_packed_group(&group[..count], stats, out);
-        }
-        return;
-    }
-
-    let mut payload_len = 0usize;
-    for chunk in values.chunks(PACKED_GROUP_SIZE) {
-        let stats = u16_group_stats(chunk);
-        payload_len += stats.wire_len(chunk.len());
-    }
-    if out.is_counting() {
-        out.skip_bytes(PACKED_PAYLOAD_LEN_BYTES + payload_len);
-        return;
-    }
-    let start = out.written_bytes();
-    out.write_u32_le(
-        u32::try_from(payload_len).expect("block limits keep a packed array payload under 4 GiB"),
-    );
-    let mut group = [0u32; PACKED_GROUP_SIZE];
-    for chunk in values.chunks(PACKED_GROUP_SIZE) {
-        let stats = u16_group_stats(chunk);
-        for (target, &raw) in group[..chunk.len()].iter_mut().zip(chunk.iter()) {
-            *target = u32::from(raw);
-        }
-        write_packed_group(&group[..chunk.len()], stats, out);
-    }
-    assert_packed_array_len(out.written_bytes() - start, payload_len);
+    write_packed(values, out);
 }
 
 /// Write prefix-sum offsets as 64-element FOR mini-block element lengths (`offsets[i+1] - offsets[i]`).
 pub(crate) fn write_packed_u32_lens(offsets: &[u32], out: &mut impl WireSink) {
-    assert!(
-        !offsets.is_empty(),
-        "a prefix-sum offsets array starts with offsets[0]"
-    );
-    let count = offsets.len() - 1;
+    write_packed(&PackedLens::new(offsets), out);
+}
+
+/// Write `values` as one canonical packed array: nothing for zero values, one bare group for up to
+/// [`PACKED_GROUP_SIZE`] values, else the `payload_len` header and the groups.
+///
+/// Group statistics are computed twice, once to size `payload_len` and once while writing each
+/// group: the header precedes the groups and [`WireSink`] cannot patch bytes it already wrote. A
+/// counting sink stops after the first pass.
+fn write_packed(values: &(impl PackedValues + ?Sized), out: &mut impl WireSink) {
+    let count = values.count();
     if count == 0 {
         return;
     }
-    let mut group = [0u32; PACKED_GROUP_SIZE];
-    if count <= PACKED_GROUP_SIZE {
-        for index in 0..count {
-            group[index] = offsets[index + 1] - offsets[index];
-        }
-        let stats = u32_group_stats(&group[..count]);
-        if out.is_counting() {
-            out.skip_bytes(stats.wire_len(count));
-        } else {
-            write_packed_group(&group[..count], stats, out);
-        }
-        return;
-    }
-
+    let header_len = if count > PACKED_GROUP_SIZE {
+        PACKED_PAYLOAD_LEN_BYTES
+    } else {
+        0
+    };
+    let mut scratch = [0u32; PACKED_GROUP_SIZE];
     let mut payload_len = 0usize;
-    let mut index = 0usize;
-    while index < count {
-        let end = (index + PACKED_GROUP_SIZE).min(count);
-        let group_len = end - index;
-        for lane in 0..group_len {
-            group[lane] = offsets[index + lane + 1] - offsets[index + lane];
-        }
-        let stats = u32_group_stats(&group[..group_len]);
-        payload_len += stats.wire_len(group_len);
-        index = end;
+    for range in group_ranges(count) {
+        let group = values.group(range, &mut scratch);
+        payload_len += GroupStats::of(group).wire_len(group.len());
     }
     if out.is_counting() {
-        out.skip_bytes(PACKED_PAYLOAD_LEN_BYTES + payload_len);
+        out.skip_bytes(header_len + payload_len);
         return;
     }
     let start = out.written_bytes();
-    out.write_u32_le(
-        u32::try_from(payload_len).expect("block limits keep a packed array payload under 4 GiB"),
-    );
-    let mut index = 0usize;
-    while index < count {
-        let end = (index + PACKED_GROUP_SIZE).min(count);
-        let group_len = end - index;
-        for lane in 0..group_len {
-            group[lane] = offsets[index + lane + 1] - offsets[index + lane];
-        }
-        let stats = u32_group_stats(&group[..group_len]);
-        write_packed_group(&group[..group_len], stats, out);
-        index = end;
+    if header_len > 0 {
+        out.write_u32_le(
+            u32::try_from(payload_len)
+                .expect("block limits keep a packed array payload under 4 GiB"),
+        );
     }
-    assert_packed_array_len(out.written_bytes() - start, payload_len);
+    for range in group_ranges(count) {
+        write_packed_group(values.group(range, &mut scratch), out);
+    }
+    // Write-side pair of the reader's `payload_len` check.
+    assert_eq!(
+        out.written_bytes() - start,
+        (header_len + payload_len) as u64,
+        "a packed array is its length header plus exactly payload_len group bytes"
+    );
 }
 
 /// Parsed single FOR mini-block group header and borrowed delta slice.

@@ -6,9 +6,21 @@ use std::ops::Range;
 use crate::block::AnchorTable;
 use fearless_simd::{Level, dispatch, prelude::*, u8x16};
 
-use crate::codecs::mini_block::{GroupKind, MINI_BLOCK_ROWS, MiniBlockIds};
+use crate::codecs::mini_block::{GroupKind, MINI_BLOCK_ROWS, MiniBlockIds, group_row_count};
 use crate::util::bitmap::{ActiveRows, word_tail_mask};
 use crate::util::narrow;
+
+/// Active-row lanes of 64-row group `group_index`, which holds `count` rows: every row when no
+/// selection mask or validity bitmap applies, else the mask word, with `None` for a group that has
+/// no active row (so the caller skips it).
+#[inline(always)]
+fn group_active_bits(active_rows: ActiveRows<'_>, group_index: usize, count: usize) -> Option<u64> {
+    if !active_rows.is_masked() {
+        return Some(word_tail_mask(count));
+    }
+    let active = active_rows.word(group_index);
+    (active != 0).then_some(active)
+}
 
 pub(super) fn filter_eq_whole_dictionary(
     anchors: &AnchorTable,
@@ -30,7 +42,6 @@ fn filter_id_eq_whole_dictionary(
     output_bitmap: &mut [u64],
 ) {
     let row_count = active_rows.row_count();
-    let masked = active_rows.is_masked();
     if ids.bit_width() == 8 {
         let target_u8 = u8::try_from(target_id)
             .expect("bit_width() == 8 means at most 256 anchors, so every id fits in u8");
@@ -38,15 +49,9 @@ fn filter_id_eq_whole_dictionary(
             let target_vec = u8x16::splat(simd, target_u8);
             let group_count = ids.group_count();
             for (group_index, out_word) in output_bitmap.iter_mut().enumerate().take(group_count) {
-                let count = (row_count - group_index * MINI_BLOCK_ROWS).min(MINI_BLOCK_ROWS);
-                let active_bits = if masked {
-                    let active = active_rows.word(group_index);
-                    if active == 0 {
-                        continue;
-                    }
-                    active
-                } else {
-                    word_tail_mask(count)
+                let count = group_row_count(row_count, group_index);
+                let Some(active_bits) = group_active_bits(active_rows, group_index, count) else {
+                    continue;
                 };
                 match ids.group_kind(group_index) {
                     GroupKind::Constant(constant_id) if constant_id == target_id => {
@@ -99,15 +104,9 @@ fn filter_id_eq_whole_dictionary(
     }
     let mut group_ids = [0u32; MINI_BLOCK_ROWS];
     for (group_index, out_word) in output_bitmap.iter_mut().enumerate().take(ids.group_count()) {
-        let count = (row_count - group_index * MINI_BLOCK_ROWS).min(MINI_BLOCK_ROWS);
-        let active_bits = if masked {
-            let active = active_rows.word(group_index);
-            if active == 0 {
-                continue;
-            }
-            active
-        } else {
-            word_tail_mask(count)
+        let count = group_row_count(row_count, group_index);
+        let Some(active_bits) = group_active_bits(active_rows, group_index, count) else {
+            continue;
         };
         match ids.group_kind(group_index) {
             GroupKind::Constant(constant_id) if constant_id == target_id => {
@@ -252,7 +251,6 @@ pub(super) fn filter_id_range_whole_dictionary(
         filter_id_eq_whole_dictionary(ids, low, active_rows, output_bitmap);
         return;
     }
-    let masked = active_rows.is_masked();
     if ids.bit_width() == 8 {
         let low_u8 = u8::try_from(low)
             .expect("bit_width() == 8 means at most 256 anchors, so every id fits in u8");
@@ -260,15 +258,9 @@ pub(super) fn filter_id_range_whole_dictionary(
             .expect("bit_width() == 8 means at most 256 anchors, so every id fits in u8");
         for (group_index, out_word) in output_bitmap.iter_mut().enumerate().take(ids.group_count())
         {
-            let count = (row_count - group_index * MINI_BLOCK_ROWS).min(MINI_BLOCK_ROWS);
-            let active_bits = if masked {
-                let active = active_rows.word(group_index);
-                if active == 0 {
-                    continue;
-                }
-                active
-            } else {
-                word_tail_mask(count)
+            let count = group_row_count(row_count, group_index);
+            let Some(active_bits) = group_active_bits(active_rows, group_index, count) else {
+                continue;
             };
             match ids.group_kind(group_index) {
                 GroupKind::Constant(constant_id) if constant_id >= low && constant_id < high => {
@@ -306,15 +298,9 @@ pub(super) fn filter_id_range_whole_dictionary(
     }
     let mut group_ids = [0u32; MINI_BLOCK_ROWS];
     for (group_index, out_word) in output_bitmap.iter_mut().enumerate().take(ids.group_count()) {
-        let count = (row_count - group_index * MINI_BLOCK_ROWS).min(MINI_BLOCK_ROWS);
-        let active_bits = if masked {
-            let active = active_rows.word(group_index);
-            if active == 0 {
-                continue;
-            }
-            active
-        } else {
-            word_tail_mask(count)
+        let count = group_row_count(row_count, group_index);
+        let Some(active_bits) = group_active_bits(active_rows, group_index, count) else {
+            continue;
         };
         match ids.group_kind(group_index) {
             GroupKind::Constant(constant_id) if constant_id >= low && constant_id < high => {
@@ -365,18 +351,11 @@ pub(super) fn broadcast_whole_dictionary_hits(
     for (anchor_index, slot) in anchor_matches.iter_mut().enumerate() {
         *slot = predicate(anchors.slice(anchor_index));
     }
-    let masked = active_rows.is_masked();
     let mut group_ids = [0u32; MINI_BLOCK_ROWS];
     for (group_index, out_word) in output_bitmap.iter_mut().enumerate().take(ids.group_count()) {
-        let count = (row_count - group_index * MINI_BLOCK_ROWS).min(MINI_BLOCK_ROWS);
-        let active_bits = if masked {
-            let active = active_rows.word(group_index);
-            if active == 0 {
-                continue;
-            }
-            active
-        } else {
-            word_tail_mask(count)
+        let count = group_row_count(row_count, group_index);
+        let Some(active_bits) = group_active_bits(active_rows, group_index, count) else {
+            continue;
         };
         match ids.group_kind(group_index) {
             GroupKind::Constant(constant_id) => {

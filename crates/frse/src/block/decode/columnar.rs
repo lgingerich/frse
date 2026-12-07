@@ -5,18 +5,15 @@ use std::ops::Range;
 
 use fearless_simd::{Level, Simd, dispatch};
 
-use super::super::{
-    BlockData, FrseBlock, PrefixFrame, PrefixIndex, ResidualData, raw_row_span, row_len,
-};
+use super::super::{BlockData, FrseBlock, PrefixFrame, PrefixIndex, ResidualData, row_len};
 use super::framed::{
     PrefixCursor, PrefixDictionaryCursor32, PrefixDictionaryCursorGeneral, Stride8Cursor32,
-    Stride8CursorGeneral, decode_symbol_tokens, dispatch_prefix_cursor,
+    Stride8CursorGeneral, decode_symbol_tokens, dispatch_prefix_cursor, dispatch_residual_decoder,
 };
 use super::{WholeDictionaryRows, copy_padded_slice};
 use crate::codecs::mini_block::{
     GroupKind, MINI_BLOCK_ROW_MASK, MINI_BLOCK_ROW_SHIFT, MINI_BLOCK_ROWS,
 };
-use crate::codecs::radix::RadixSimdRegisters;
 use crate::config::DECODE_BUFFER_PADDING;
 use crate::errors::{CodecError, RowError};
 use crate::util::bitmap::{copy_validity_indices, copy_validity_range};
@@ -122,66 +119,47 @@ fn decode_whole_dictionary_range(
     out.truncate(write_offset as usize);
 }
 
-/// Decode a single framed residual row using preloaded SIMD registers (no per-row dispatch!).
+/// Decode `rows` (`(row_index, output byte offset)` pairs) of a `Framed` block into `out` with one
+/// hoisted [`PrefixCursor`] and the per-kind `decode_residual` from
+/// [`dispatch_residual_decoder`], so the row loop never dispatches per row.
 ///
-/// Caller guarantees `residual_target.len() >= residual_len + 64`.
+/// Caller guarantees every row's output slice keeps `+64B` of slack in `out`.
 #[inline(always)]
-fn decode_framed_residual_hoisted<S: Simd>(
+fn decode_framed_rows<S: Simd>(
     simd: S,
-    residuals: &ResidualData,
+    prefix: Option<&PrefixFrame>,
     row_out_offsets: &[u32],
-    radix_registers: Option<RadixSimdRegisters<S>>,
-    row_index: usize,
-    residual_len: usize,
-    residual_target: &mut [u8],
+    rows: impl Iterator<Item = (usize, usize)>,
+    out: &mut [u8],
+    mut decode_residual: impl FnMut(usize, usize, &mut [u8]),
 ) {
-    match residuals {
-        ResidualData::Empty => {}
-        ResidualData::Raw { offsets, payload } => {
-            let (packed_start, packed_end) =
-                raw_row_span(offsets.as_deref(), row_out_offsets, row_index);
-            residual_target[..residual_len].copy_from_slice(&payload[packed_start..packed_end]);
-        }
-        ResidualData::Symbol {
-            symbol_table,
-            token_offsets,
-            payload,
-        } => {
-            let tokens = token_offsets[row_index] as usize..token_offsets[row_index + 1] as usize;
-            if !tokens.is_empty() {
-                decode_symbol_tokens(
-                    simd,
-                    symbol_table,
-                    payload,
-                    tokens,
-                    residual_target,
-                    residual_len,
-                );
+    if let Some(frame) = prefix {
+        dispatch_prefix_cursor!(simd, frame, |cursor| {
+            let mut active_cursor = cursor;
+            for (row_index, target_offset) in rows {
+                let total_row_len = row_len(row_out_offsets, row_index);
+                if total_row_len == 0 {
+                    continue;
+                }
+                let prefix_len =
+                    active_cursor.write_prefix_fast(simd, row_index, &mut out[target_offset..]);
+                let residual_len = total_row_len - prefix_len;
+                if residual_len > 0 {
+                    decode_residual(
+                        row_index,
+                        residual_len,
+                        &mut out[target_offset + prefix_len..],
+                    );
+                }
+            }
+        });
+    } else {
+        for (row_index, target_offset) in rows {
+            let total_row_len = row_len(row_out_offsets, row_index);
+            if total_row_len > 0 {
+                decode_residual(row_index, total_row_len, &mut out[target_offset..]);
             }
         }
-        ResidualData::Radix(radix) => {
-            let registers = radix_registers
-                .expect("preload_residual_registers loads every Radix block's registers");
-            radix.decode_row_simd(
-                registers,
-                row_index,
-                residual_len,
-                residual_target,
-                super::super::radix_residual::ExceptionRows::CopyInline,
-            );
-        }
-    }
-}
-
-/// Preload residual SIMD registers once for a range or index-take pass.
-#[inline(always)]
-fn preload_residual_registers<S: Simd>(
-    simd: S,
-    residuals: &ResidualData,
-) -> Option<RadixSimdRegisters<S>> {
-    match residuals {
-        ResidualData::Radix(radix) => Some(radix.load_simd_registers(simd)),
-        _ => None,
     }
 }
 
@@ -224,57 +202,22 @@ fn decode_framed_range_bytes(
                 }
                 return;
             }
-            _ => {}
+            ResidualData::Radix(_) => {}
         }
     }
 
     dispatch!(Level::new(), simd => {
-        let radix_registers = preload_residual_registers(simd, residuals);
-        if let Some(frame) = prefix {
-            dispatch_prefix_cursor!(simd, frame, |cursor| {
-                let mut active_cursor = cursor;
-                let mut target_offset = 0usize;
-                for row_index in range.clone() {
-                    let total_row_len = row_len(row_out_offsets, row_index);
-                    if total_row_len == 0 {
-                        continue;
-                    }
-                    let prefix_len =
-                        active_cursor.write_prefix_fast(simd, row_index, &mut out[target_offset..]);
-                    let residual_len = total_row_len - prefix_len;
-                    if residual_len > 0 {
-                        decode_framed_residual_hoisted(
-                            simd,
-                            residuals,
-                            row_out_offsets,
-                            radix_registers,
-                            row_index,
-                            residual_len,
-                            &mut out[target_offset + prefix_len..],
-                        );
-                    }
-                    target_offset += total_row_len;
-                }
-            });
-        } else {
-            let mut target_offset = 0usize;
-            for row_index in range {
-                let total_row_len = row_len(row_out_offsets, row_index);
-                if total_row_len == 0 {
-                    continue;
-                }
-                decode_framed_residual_hoisted(
-                    simd,
-                    residuals,
-                    row_out_offsets,
-                    radix_registers,
-                    row_index,
-                    total_row_len,
-                    &mut out[target_offset..],
-                );
-                target_offset += total_row_len;
-            }
-        }
+        dispatch_residual_decoder!(
+            simd,
+            residuals,
+            row_out_offsets,
+            crate::block::radix_residual::ExceptionRows::CopyInline,
+            |decode_residual| {
+            let rows = range
+                .clone()
+                .map(|row_index| (row_index, row_out_offsets[row_index] as usize - base));
+            decode_framed_rows(simd, prefix, row_out_offsets, rows, out, decode_residual);
+        });
     });
 }
 
@@ -289,52 +232,18 @@ fn decode_framed_indices_bytes(
     out: &mut [u8],
 ) {
     dispatch!(Level::new(), simd => {
-        let radix_registers = preload_residual_registers(simd, residuals);
-        if let Some(frame) = prefix {
-            dispatch_prefix_cursor!(simd, frame, |cursor| {
-                let mut active_cursor = cursor;
-                for (out_index, &row_u32) in indices.iter().enumerate() {
-                    let row_index = row_u32 as usize;
-                    let total_row_len = row_len(row_out_offsets, row_index);
-                    if total_row_len == 0 {
-                        continue;
-                    }
-                    let target_offset = out_offsets[out_index] as usize;
-                    let prefix_len =
-                        active_cursor.write_prefix_fast(simd, row_index, &mut out[target_offset..]);
-                    let residual_len = total_row_len - prefix_len;
-                    if residual_len > 0 {
-                        decode_framed_residual_hoisted(
-                            simd,
-                            residuals,
-                            row_out_offsets,
-                            radix_registers,
-                            row_index,
-                            residual_len,
-                            &mut out[target_offset + prefix_len..],
-                        );
-                    }
-                }
-            });
-        } else {
-            for (out_index, &row_u32) in indices.iter().enumerate() {
-                let row_index = row_u32 as usize;
-                let total_row_len = row_len(row_out_offsets, row_index);
-                if total_row_len == 0 {
-                    continue;
-                }
-                let target_offset = out_offsets[out_index] as usize;
-                decode_framed_residual_hoisted(
-                    simd,
-                    residuals,
-                    row_out_offsets,
-                    radix_registers,
-                    row_index,
-                    total_row_len,
-                    &mut out[target_offset..],
-                );
-            }
-        }
+        dispatch_residual_decoder!(
+            simd,
+            residuals,
+            row_out_offsets,
+            crate::block::radix_residual::ExceptionRows::CopyInline,
+            |decode_residual| {
+            let rows = indices
+                .iter()
+                .zip(out_offsets)
+                .map(|(&row_index, &out_offset)| (row_index as usize, out_offset as usize));
+            decode_framed_rows(simd, prefix, row_out_offsets, rows, out, decode_residual);
+        });
     });
 }
 

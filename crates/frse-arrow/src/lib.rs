@@ -415,50 +415,12 @@ impl FrseBlockArrowExt for FrseBlock {
             .into());
         }
         let (raw_views, buffers) = if let Some(export) = self.as_whole_dictionary() {
-            let dictionary_bytes = export.dictionary_data();
-            if dictionary_bytes.len() > i32::MAX as usize {
-                return Err(CodecError::OffsetOverflow {
-                    detail: "Arrow ByteView dictionary buffer exceeds i32::MAX",
-                }
-                .into());
-            }
-            let dictionary_views = build_dictionary_views(&export);
-            let mut raw_views = Vec::with_capacity(range.len());
-            let mut id_chunk = [0u32; 64];
-            let mut row_offset = range.start;
-            while row_offset < range.end {
-                // Saturating is exact here: the chunk end is clamped to `range.end` anyway.
-                let chunk_end = row_offset.saturating_add(64).min(range.end);
-                let chunk_len = (chunk_end - row_offset) as usize;
-                export.unpack_ids_range(row_offset..chunk_end, &mut id_chunk[..chunk_len])?;
-                for &dictionary_id in &id_chunk[..chunk_len] {
-                    raw_views.push(dictionary_views[dictionary_id as usize]);
-                }
-                row_offset = chunk_end;
-            }
-            let buffers = if dictionary_bytes.is_empty() {
-                Vec::new()
-            } else {
-                vec![Buffer::from_slice_ref(dictionary_bytes)]
-            };
-            (raw_views, buffers)
+            whole_dictionary_range_views(&export, range.clone())?
         } else {
             let mut data = Vec::new();
             let mut offsets = Vec::new();
             self.decode_range(range.clone(), &mut data, &mut offsets)?;
-            if data.len() > i32::MAX as usize {
-                return Err(CodecError::OffsetOverflow {
-                    detail: "Arrow ByteView buffer exceeds i32::MAX",
-                }
-                .into());
-            }
-            let raw_views = build_views_from_u32_offsets(&data, &offsets);
-            let buffers = if data.is_empty() {
-                Vec::new()
-            } else {
-                vec![Buffer::from_vec(data)]
-            };
-            (raw_views, buffers)
+            flat_views(data, &offsets)?
         };
         let mut validity_bytes = Vec::new();
         let has_nulls = self.copy_validity_range(range.clone(), &mut validity_bytes)?;
@@ -498,49 +460,12 @@ impl FrseBlockArrowExt for FrseBlock {
         indices: &[u32],
     ) -> Result<StringViewArray, FrseArrowError> {
         let (raw_views, buffers) = if let Some(export) = self.as_whole_dictionary() {
-            let dictionary_bytes = export.dictionary_data();
-            if dictionary_bytes.len() > i32::MAX as usize {
-                return Err(CodecError::OffsetOverflow {
-                    detail: "Arrow ByteView dictionary buffer exceeds i32::MAX",
-                }
-                .into());
-            }
-            let row_count = self.row_count();
-            for &row_index in indices {
-                if row_index >= row_count {
-                    return Err(RowError::IdOutOfBounds { id: row_index }.into());
-                }
-            }
-            let dictionary_views = build_dictionary_views(&export);
-            let mut raw_views = Vec::with_capacity(indices.len());
-            for &row_index in indices {
-                let dictionary_id = export.id_at(row_index)? as usize;
-                raw_views.push(dictionary_views[dictionary_id]);
-            }
-            assert_eq!(raw_views.len(), indices.len(), "one view per index");
-            let buffers = if dictionary_bytes.is_empty() {
-                Vec::new()
-            } else {
-                vec![Buffer::from_slice_ref(dictionary_bytes)]
-            };
-            (raw_views, buffers)
+            whole_dictionary_take_views(&export, indices)?
         } else {
             let mut data = Vec::new();
             let mut offsets = Vec::new();
             self.decode_indices(indices, &mut data, &mut offsets)?;
-            if data.len() > i32::MAX as usize {
-                return Err(CodecError::OffsetOverflow {
-                    detail: "Arrow ByteView buffer exceeds i32::MAX",
-                }
-                .into());
-            }
-            let raw_views = build_views_from_u32_offsets(&data, &offsets);
-            let buffers = if data.is_empty() {
-                Vec::new()
-            } else {
-                vec![Buffer::from_vec(data)]
-            };
-            (raw_views, buffers)
+            flat_views(data, &offsets)?
         };
         let mut validity_bytes = Vec::new();
         let has_nulls = self.copy_validity_indices(indices, &mut validity_bytes)?;
@@ -625,60 +550,104 @@ fn build_views_from_u32_offsets(data: &[u8], offsets: &[u32]) -> Vec<u128> {
 
 fn build_block_views(block: &FrseBlock) -> Result<(Vec<u128>, Vec<Buffer>), CodecError> {
     if let Some(export) = block.as_whole_dictionary() {
-        let dictionary_bytes = export.dictionary_data();
-        if dictionary_bytes.len() > i32::MAX as usize {
-            return Err(CodecError::OffsetOverflow {
-                detail: "Arrow ByteView dictionary buffer exceeds i32::MAX",
-            });
-        }
-        let dictionary_views = build_dictionary_views(&export);
-        let row_count = export.row_count();
-        let mut raw_views = Vec::with_capacity(row_count as usize);
-        let mut id_chunk = [0u32; 64];
-        let mut row_offset = 0u32;
-        while row_offset < row_count {
-            // Saturating is exact here: the chunk end is clamped to `row_count` anyway.
-            let chunk_end = row_offset.saturating_add(64).min(row_count);
-            let chunk_len = (chunk_end - row_offset) as usize;
-            export.unpack_ids_range(row_offset..chunk_end, &mut id_chunk[..chunk_len])?;
-            for &dictionary_id in &id_chunk[..chunk_len] {
-                raw_views.push(dictionary_views[dictionary_id as usize]);
-            }
-            row_offset = chunk_end;
-        }
-        assert_eq!(
-            raw_views.len(),
-            row_count as usize,
-            "one view per block row"
-        );
-        let buffers = if dictionary_bytes.is_empty() {
-            Vec::new()
-        } else {
-            vec![Buffer::from_slice_ref(dictionary_bytes)]
-        };
-        return Ok((raw_views, buffers));
+        return whole_dictionary_range_views(&export, 0..export.row_count());
     }
-
     let mut data = Vec::new();
     let mut offsets = Vec::new();
     block.decode_all(&mut data, &mut offsets);
-    if data.len() > i32::MAX as usize {
-        return Err(CodecError::OffsetOverflow {
-            detail: "Arrow ByteView buffer exceeds i32::MAX",
-        });
-    }
-    let raw_views = build_views_from_u32_offsets(&data, &offsets);
+    let (raw_views, buffers) = flat_views(data, &offsets)?;
     assert_eq!(
         raw_views.len(),
         block.row_count() as usize,
         "one view per block row"
     );
-    let buffers = if data.is_empty() {
+    Ok((raw_views, buffers))
+}
+
+/// Views for every `WholeDictionary` entry, plus the buffers they point into (the one dictionary
+/// buffer).
+fn dictionary_view_parts(
+    export: &WholeDictionaryExport<'_>,
+) -> Result<(Vec<u128>, Vec<Buffer>), CodecError> {
+    let dictionary_bytes = export.dictionary_data();
+    if dictionary_bytes.len() > i32::MAX as usize {
+        return Err(CodecError::OffsetOverflow {
+            detail: "Arrow ByteView dictionary buffer exceeds i32::MAX",
+        });
+    }
+    Ok((
+        build_dictionary_views(export),
+        view_buffers(Buffer::from_slice_ref(dictionary_bytes)),
+    ))
+}
+
+/// Views for the `WholeDictionary` rows in `range`, pointing into one copy of the dictionary.
+fn whole_dictionary_range_views(
+    export: &WholeDictionaryExport<'_>,
+    range: Range<u32>,
+) -> Result<(Vec<u128>, Vec<Buffer>), CodecError> {
+    let (dictionary_views, buffers) = dictionary_view_parts(export)?;
+    let mut raw_views = Vec::with_capacity(range.len());
+    let mut id_chunk = [0u32; 64];
+    let mut row_offset = range.start;
+    while row_offset < range.end {
+        // Saturating is exact here: the chunk end is clamped to `range.end` anyway.
+        let chunk_end = row_offset.saturating_add(64).min(range.end);
+        let chunk_len = (chunk_end - row_offset) as usize;
+        export.unpack_ids_range(row_offset..chunk_end, &mut id_chunk[..chunk_len])?;
+        for &dictionary_id in &id_chunk[..chunk_len] {
+            raw_views.push(dictionary_views[dictionary_id as usize]);
+        }
+        row_offset = chunk_end;
+    }
+    assert_eq!(
+        raw_views.len(),
+        range.len(),
+        "one view per row in the range"
+    );
+    Ok((raw_views, buffers))
+}
+
+/// Views for the `WholeDictionary` rows at `indices`, pointing into one copy of the dictionary.
+fn whole_dictionary_take_views(
+    export: &WholeDictionaryExport<'_>,
+    indices: &[u32],
+) -> Result<(Vec<u128>, Vec<Buffer>), CodecError> {
+    let (dictionary_views, buffers) = dictionary_view_parts(export)?;
+    let row_count = export.row_count();
+    for &row_index in indices {
+        if row_index >= row_count {
+            return Err(RowError::IdOutOfBounds { id: row_index }.into());
+        }
+    }
+    let mut raw_views = Vec::with_capacity(indices.len());
+    for &row_index in indices {
+        let dictionary_id = export.id_at(row_index)? as usize;
+        raw_views.push(dictionary_views[dictionary_id]);
+    }
+    assert_eq!(raw_views.len(), indices.len(), "one view per index");
+    Ok((raw_views, buffers))
+}
+
+/// Views for decoded rows (`data` split at `offsets`), plus the buffers they point into (`data`).
+fn flat_views(data: Vec<u8>, offsets: &[u32]) -> Result<(Vec<u128>, Vec<Buffer>), CodecError> {
+    if data.len() > i32::MAX as usize {
+        return Err(CodecError::OffsetOverflow {
+            detail: "Arrow ByteView buffer exceeds i32::MAX",
+        });
+    }
+    let raw_views = build_views_from_u32_offsets(&data, offsets);
+    Ok((raw_views, view_buffers(Buffer::from_vec(data))))
+}
+
+/// The data buffers of a view array whose views all point into buffer 0: none when `buffer` is
+/// empty (every view is then inline), otherwise just `buffer`.
+fn view_buffers(buffer: Buffer) -> Vec<Buffer> {
+    if buffer.is_empty() {
         Vec::new()
     } else {
-        vec![Buffer::from_vec(data)]
-    };
-    Ok((raw_views, buffers))
+        vec![buffer]
+    }
 }
 
 fn extract_arrow_validity(nulls: Option<&NullBuffer>, len: usize) -> Option<Vec<u8>> {

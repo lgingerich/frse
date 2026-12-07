@@ -9,7 +9,7 @@ use std::cmp::Ordering;
 use std::ops::{ControlFlow, Range};
 
 use super::decode::{read_u12_token, unpack_u12_pair};
-use super::{SYMBOLS_MAX, SymbolStream, SymbolTable, SymbolWidth, u12_byte_offset};
+use super::{SymbolStream, SymbolTable, SymbolWidth, u12_byte_offset};
 use crate::config::DECODE_BUFFER_PADDING;
 use crate::util::bitmap::{ActiveRows, BITMAP_WORD_BITS, set_bit};
 use crate::util::bytes::{
@@ -195,16 +195,8 @@ impl NfaFilter {
         if tokens.is_empty() || self.nfa_masks.is_empty() {
             return self.pattern_len == 0;
         }
-        match self.nfa_masks.len() {
-            16 => self.scan_u12_tier::<16>(payload, tokens, state),
-            64 => self.scan_u12_tier::<64>(payload, tokens, state),
-            256 => self.scan_u12_tier::<256>(payload, tokens, state),
-            512 => self.scan_u12_tier::<512>(payload, tokens, state),
-            1024 => self.scan_u12_tier::<1024>(payload, tokens, state),
-            2048 => self.scan_u12_tier::<2048>(payload, tokens, state),
-            SYMBOLS_MAX => self.scan_u12_tier::<SYMBOLS_MAX>(payload, tokens, state),
-            other => unreachable!("U12 NFA table size {other} is not a power-of-two tier"),
-        }
+        // One NFA entry per table slot, so the length is the symbol table's capacity tier.
+        dispatch_u12_tier!(self.nfa_masks.len(), N => self.scan_u12_tier::<N>(payload, tokens, state))
     }
 
     #[inline(always)]

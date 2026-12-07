@@ -8,7 +8,7 @@ use crate::codecs::symbol::{
     symbol_early_exit_eq_ignore_ascii_case, symbol_early_exit_starts_with_ignore_ascii_case,
 };
 use crate::errors::RowError;
-use crate::util::bitmap::{init_bitmap, set_bit};
+use crate::util::bitmap::set_bit;
 use crate::util::bytes::{
     ascii_contains_ignore_case, ascii_ends_with_ignore_case, ascii_eq_ignore_case,
     ascii_starts_with_ignore_case,
@@ -29,10 +29,9 @@ impl FrseBlock {
         selection_mask: Option<&[u64]>,
         output_bitmap: &mut Vec<u64>,
     ) -> Result<(), RowError> {
-        let active_rows = self.active_rows(selection_mask)?;
-        if !init_bitmap(output_bitmap, self.row_count as usize) || self.valid_count() == 0 {
+        let Some(active_rows) = self.begin_filter(selection_mask, output_bitmap)? else {
             return Ok(());
-        }
+        };
         let (prefix, row_out_offsets, residuals) = match &self.data {
             BlockData::WholeDictionary { anchors, ids, .. } => {
                 broadcast_whole_dictionary_hits(
@@ -125,10 +124,9 @@ impl FrseBlock {
         selection_mask: Option<&[u64]>,
         output_bitmap: &mut Vec<u64>,
     ) -> Result<(), RowError> {
-        let active_rows = self.active_rows(selection_mask)?;
-        if !init_bitmap(output_bitmap, self.row_count as usize) || self.valid_count() == 0 {
+        let Some(active_rows) = self.begin_filter(selection_mask, output_bitmap)? else {
             return Ok(());
-        }
+        };
         if prefix_needle.is_empty() {
             active_rows.fill(output_bitmap);
             return Ok(());
@@ -176,9 +174,10 @@ impl FrseBlock {
             );
             return Ok(());
         }
-        self.filter_predicate(selection_mask, output_bitmap, |row| {
+        self.filter_predicate_rows(active_rows, output_bitmap, |row| {
             ascii_starts_with_ignore_case(row, prefix_needle)
-        })
+        });
+        Ok(())
     }
 
     /// Vectorized ASCII case-insensitive suffix filter (`ILIKE '%suffix'`) with compressed
@@ -194,10 +193,9 @@ impl FrseBlock {
         selection_mask: Option<&[u64]>,
         output_bitmap: &mut Vec<u64>,
     ) -> Result<(), RowError> {
-        let active_rows = self.active_rows(selection_mask)?;
-        if !init_bitmap(output_bitmap, self.row_count as usize) || self.valid_count() == 0 {
+        let Some(active_rows) = self.begin_filter(selection_mask, output_bitmap)? else {
             return Ok(());
-        }
+        };
         if suffix_needle.is_empty() {
             active_rows.fill(output_bitmap);
             return Ok(());
@@ -245,9 +243,10 @@ impl FrseBlock {
             );
             return Ok(());
         }
-        self.filter_predicate(selection_mask, output_bitmap, |row| {
+        self.filter_predicate_rows(active_rows, output_bitmap, |row| {
             ascii_ends_with_ignore_case(row, suffix_needle)
-        })
+        });
+        Ok(())
     }
 
     /// Vectorized ASCII case-insensitive substring filter (`ILIKE '%needle%'`) with compressed
@@ -263,10 +262,9 @@ impl FrseBlock {
         selection_mask: Option<&[u64]>,
         output_bitmap: &mut Vec<u64>,
     ) -> Result<(), RowError> {
-        let active_rows = self.active_rows(selection_mask)?;
-        if !init_bitmap(output_bitmap, self.row_count as usize) || self.valid_count() == 0 {
+        let Some(active_rows) = self.begin_filter(selection_mask, output_bitmap)? else {
             return Ok(());
-        }
+        };
         if needle.is_empty() {
             active_rows.fill(output_bitmap);
             return Ok(());
@@ -303,8 +301,9 @@ impl FrseBlock {
             );
             return Ok(());
         }
-        self.filter_predicate(selection_mask, output_bitmap, |row| {
+        self.filter_predicate_rows(active_rows, output_bitmap, |row| {
             ascii_contains_ignore_case(row, needle)
-        })
+        });
+        Ok(())
     }
 }

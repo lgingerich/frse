@@ -21,6 +21,24 @@ const _: () = assert!(MINI_BLOCK_ROW_MASK == MINI_BLOCK_ROWS - 1);
 const _: () = assert!(MINI_BLOCK_ROWS == BITMAP_WORD_BITS);
 const _: () = assert!(MINI_BLOCK_ROWS.is_multiple_of(4));
 
+/// Rows in group `group_index` of a `row_count`-row block: [`MINI_BLOCK_ROWS`], or fewer for the
+/// last group.
+#[inline]
+#[must_use]
+pub(crate) const fn group_row_count(row_count: usize, group_index: usize) -> usize {
+    let group_start = group_index * MINI_BLOCK_ROWS;
+    assert!(
+        group_start < row_count,
+        "every group holds at least one row"
+    );
+    let rows_left = row_count - group_start;
+    if rows_left < MINI_BLOCK_ROWS {
+        rows_left
+    } else {
+        MINI_BLOCK_ROWS
+    }
+}
+
 /// Internal sentinel indicating a 64-row group is bit-packed in `packed_data`.
 const PACKED_GROUP: u32 = u32::MAX;
 
@@ -275,7 +293,30 @@ impl MiniBlockShape {
 
     #[inline]
     fn group_row_count(self, group_index: usize) -> usize {
-        (self.row_count() - group_index * MINI_BLOCK_ROWS).min(MINI_BLOCK_ROWS)
+        group_row_count(self.row_count(), group_index)
+    }
+}
+
+/// One Sparse group's wire metadata entry: its base id, then its 8-byte LE exception lane mask.
+struct SparseEntry {
+    base_id: u32,
+    exception_mask: u64,
+}
+
+impl SparseEntry {
+    /// Decode the next `id_bytes + 8`-byte entry from `entries`, which the wire parser sized to
+    /// hold one entry per Sparse group.
+    #[inline]
+    fn next(entries: &mut std::slice::ChunksExact<'_, u8>, id_bytes: usize) -> Self {
+        let entry = entries
+            .next()
+            .expect("the sparse metadata holds one entry per Sparse group");
+        let mut mask_le = [0u8; 8];
+        mask_le.copy_from_slice(&entry[id_bytes..]);
+        Self {
+            base_id: decode_le_id(&entry[..id_bytes]),
+            exception_mask: u64::from_le_bytes(mask_le),
+        }
     }
 }
 
@@ -502,8 +543,7 @@ fn precheck_sparse_meta(
     let id_bytes = shape.id_bytes();
     let id_count = shape.id_count();
     let group_count = shape.group_count();
-    let sparse_entry_bytes = id_bytes + 8;
-    let mut sparse_offset = 0usize;
+    let mut sparse_entries = sparse_raw.chunks_exact(id_bytes + 8);
     let mut expected_packed = 0usize;
     let mut total_sparse_savings = 0usize;
     for group_index in 0..group_count {
@@ -518,17 +558,15 @@ fn precheck_sparse_meta(
             }
             GROUP_KIND_CONSTANT => {}
             GROUP_KIND_SPARSE => {
-                let entry = &sparse_raw[sparse_offset..sparse_offset + sparse_entry_bytes];
-                sparse_offset += sparse_entry_bytes;
-                let base_id = decode_le_id(&entry[..id_bytes]);
+                let SparseEntry {
+                    base_id,
+                    exception_mask,
+                } = SparseEntry::next(&mut sparse_entries, id_bytes);
                 if base_id == PACKED_GROUP || (base_id as usize) >= id_count {
                     return Err(CodecError::CorruptBlock {
                         detail: "mini-block sparse base ID out of anchor bounds",
                     });
                 }
-                let mut mask_le = [0u8; 8];
-                mask_le.copy_from_slice(&entry[id_bytes..id_bytes + 8]);
-                let exception_mask = u64::from_le_bytes(mask_le);
                 if group_row_count < MINI_BLOCK_ROWS && (exception_mask >> group_row_count) != 0 {
                     return Err(CodecError::CorruptBlock {
                         detail: "mini-block sparse exc_mask has out-of-range lane bits",
@@ -590,7 +628,7 @@ impl MiniBlockIds {
         let mut total_sparse_savings = 0usize;
         for group_index in 0..group_count {
             let start = group_index * MINI_BLOCK_ROWS;
-            let end = (start + MINI_BLOCK_ROWS).min(ids.len());
+            let end = start + group_row_count(ids.len(), group_index);
             let slice = &ids[start..end];
             let first = slice[0];
             if width == 0 || slice.iter().all(|&id| id == first) {
@@ -623,7 +661,7 @@ impl MiniBlockIds {
 
         for (group_index, plan) in plans.into_iter().enumerate() {
             let start = group_index * MINI_BLOCK_ROWS;
-            let end = (start + MINI_BLOCK_ROWS).min(ids.len());
+            let end = start + group_row_count(ids.len(), group_index);
             match plan {
                 GroupPlan::Const(first) => {
                     group_constant.push(first);
@@ -1001,7 +1039,7 @@ impl MiniBlockIds {
         let group_count = shape.group_count();
         let id_bytes = shape.id_bytes();
         let width = shape.width();
-        let sparse_entry_bytes = id_bytes + 8;
+        let mut sparse_entries = sparse_raw.chunks_exact(id_bytes + 8);
 
         let mut group_constant = Vec::with_capacity(group_count);
         let mut group_sparse_mask = if has_sparse {
@@ -1015,7 +1053,6 @@ impl MiniBlockIds {
             Vec::new()
         };
         let mut constant_offset = 0usize;
-        let mut sparse_offset = 0usize;
         let mut packed_offset = 0usize;
 
         for group_index in 0..group_count {
@@ -1037,12 +1074,10 @@ impl MiniBlockIds {
                     }
                 }
                 GROUP_KIND_SPARSE => {
-                    let entry = &sparse_raw[sparse_offset..sparse_offset + sparse_entry_bytes];
-                    sparse_offset += sparse_entry_bytes;
-                    let base_id = decode_le_id(&entry[..id_bytes]);
-                    let mut mask_le = [0u8; 8];
-                    mask_le.copy_from_slice(&entry[id_bytes..id_bytes + 8]);
-                    let exception_mask = u64::from_le_bytes(mask_le);
+                    let SparseEntry {
+                        base_id,
+                        exception_mask,
+                    } = SparseEntry::next(&mut sparse_entries, id_bytes);
                     let exception_count = exception_mask.count_ones() as usize;
                     let offset_u32 =
                         u32::try_from(packed_offset).map_err(|_| CodecError::CorruptBlock {
@@ -1074,7 +1109,6 @@ impl MiniBlockIds {
             });
         }
 
-        let full_power_of_two = width > 0 && (1u64 << width) == (id_count as u64);
         let group_tables = GroupTables {
             constant: &group_constant,
             sparse_mask: &group_sparse_mask,
@@ -1104,9 +1138,7 @@ impl MiniBlockIds {
             packed_wire_len: narrow(packed_len),
             id_mask: bit_mask(shape.bit_width),
         };
-        if has_sparse || (!full_power_of_two && width != 8) {
-            mini.validate_packed_and_sparse_ids(shape, full_power_of_two)?;
-        }
+        mini.validate_packed_and_sparse_ids(shape)?;
         Ok(mini)
     }
 
@@ -1132,11 +1164,10 @@ impl MiniBlockIds {
         } = parse_and_precheck_wire(reader, shape)?;
         let id_bytes = shape.id_bytes();
         let width = shape.width();
-        let sparse_entry_bytes = id_bytes + 8;
+        let mut sparse_entries = sparse_raw.chunks_exact(id_bytes + 8);
 
         let mut total_bytes = 0u32;
         let mut constant_position = 0usize;
-        let mut sparse_offset = 0usize;
         let mut packed_offset = 0usize;
         for group_index in 0..shape.group_count() {
             let group_row_count = shape.group_row_count(group_index);
@@ -1157,12 +1188,10 @@ impl MiniBlockIds {
                     total_bytes = total_bytes.checked_add(group_bytes).ok_or(OVERFLOW)?;
                 }
                 GROUP_KIND_SPARSE => {
-                    let entry = &sparse_raw[sparse_offset..sparse_offset + sparse_entry_bytes];
-                    sparse_offset += sparse_entry_bytes;
-                    let base_id = decode_le_id(&entry[..id_bytes]);
-                    let mut mask_le = [0u8; 8];
-                    mask_le.copy_from_slice(&entry[id_bytes..id_bytes + 8]);
-                    let exception_mask = u64::from_le_bytes(mask_le);
+                    let SparseEntry {
+                        base_id,
+                        exception_mask,
+                    } = SparseEntry::next(&mut sparse_entries, id_bytes);
                     let exception_count = exception_mask.count_ones() as usize;
                     let base_count = group_row_count - exception_count;
                     let base_bytes = anchor_len(base_id as usize)?
@@ -1202,13 +1231,16 @@ impl MiniBlockIds {
 
     /// Check every decoded packed and sparse-exception id against `shape.id_count`, and every
     /// sparse exception against its group's base id.
-    fn validate_packed_and_sparse_ids(
-        &self,
-        shape: MiniBlockShape,
-        full_power_of_two: bool,
-    ) -> Result<(), CodecError> {
+    fn validate_packed_and_sparse_ids(&self, shape: MiniBlockShape) -> Result<(), CodecError> {
         let id_count = shape.id_count();
-        let check_packed = !full_power_of_two && self.bit_width != 8;
+        // Every `bit_width`-bit value is a valid id when `id_count` is exactly `2^bit_width`, and
+        // `validate_raw_packed_groups` already range-checked 8-bit ids on the raw bytes, so only
+        // other widths need packed groups unpacked.
+        let ids_fill_width = shape.width() > 0 && (1u64 << shape.width()) == id_count as u64;
+        let check_packed = !ids_fill_width && self.bit_width != 8;
+        if !check_packed && self.group_sparse_mask.is_empty() {
+            return Ok(());
+        }
         let mut group_buffer = [0u32; MINI_BLOCK_ROWS];
         for group_index in 0..self.group_constant.len() {
             match self.group_kind(group_index) {

@@ -16,7 +16,7 @@ use crate::codecs::symbol::{
 };
 use crate::config::DECODE_BUFFER_PADDING;
 use crate::errors::RowError;
-use crate::util::bitmap::{ActiveRows, init_bitmap, set_bit};
+use crate::util::bitmap::{ActiveRows, set_bit};
 use crate::util::narrow;
 
 /// Maximum needle count for linear `IN` membership probing before building a `HashSet`.
@@ -114,10 +114,9 @@ impl FrseBlock {
         selection_mask: Option<&[u64]>,
         output_bitmap: &mut Vec<u64>,
     ) -> Result<(), RowError> {
-        let active_rows = self.active_rows(selection_mask)?;
-        if !init_bitmap(output_bitmap, self.row_count as usize) || self.valid_count() == 0 {
+        let Some(active_rows) = self.begin_filter(selection_mask, output_bitmap)? else {
             return Ok(());
-        }
+        };
         let (prefix, row_out_offsets, residuals) = match &self.data {
             BlockData::WholeDictionary { anchors, ids, .. } => {
                 filter_eq_whole_dictionary(anchors, ids, needle, active_rows, output_bitmap);
@@ -129,28 +128,34 @@ impl FrseBlock {
                 residuals,
             } => (prefix, row_out_offsets, residuals),
         };
-        if let Some(prefix_frame) = prefix {
-            if let PrefixIndex::Dictionary { row_anchors } = &prefix_frame.index {
-                self.filter_eq_prefix_dictionary(
-                    PrefixDictionaryView {
-                        anchors: &prefix_frame.anchors,
-                        row_anchors,
-                    },
+        match prefix {
+            Some(prefix_frame) => {
+                if let PrefixIndex::Dictionary { row_anchors } = &prefix_frame.index {
+                    self.filter_eq_prefix_dictionary(
+                        PrefixDictionaryView {
+                            anchors: &prefix_frame.anchors,
+                            row_anchors,
+                        },
+                        row_out_offsets,
+                        needle,
+                        active_rows,
+                        output_bitmap,
+                    );
+                    return Ok(());
+                }
+            }
+            None => {
+                let handled = self.filter_eq_direct(
                     row_out_offsets,
+                    residuals,
                     needle,
                     active_rows,
                     output_bitmap,
                 );
-                return Ok(());
+                if handled {
+                    return Ok(());
+                }
             }
-        } else if self.filter_eq_direct(
-            row_out_offsets,
-            residuals,
-            needle,
-            active_rows,
-            output_bitmap,
-        ) {
-            return Ok(());
         }
         let needle_len = needle.len();
         let mut row_buffer = Vec::new();
@@ -341,11 +346,10 @@ impl FrseBlock {
         selection_mask: Option<&[u64]>,
         output_bitmap: &mut Vec<u64>,
     ) -> Result<(), RowError> {
-        let active_rows = self.active_rows(selection_mask)?;
-        if !init_bitmap(output_bitmap, self.row_count as usize)
-            || needles.is_empty()
-            || self.valid_count() == 0
-        {
+        let Some(active_rows) = self.begin_filter(selection_mask, output_bitmap)? else {
+            return Ok(());
+        };
+        if needles.is_empty() {
             return Ok(());
         }
         if needles.len() == 1 {

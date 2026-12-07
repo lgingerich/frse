@@ -105,6 +105,51 @@ fn checked_row_count(row_count: usize) -> Result<u32, CodecError> {
     Ok(row_count)
 }
 
+/// Add one valid row's `row_len` to the block's running `total_bytes`, rejecting a row or a block
+/// over [`BLOCK_UNCOMPRESSED_BYTES_MAX`].
+#[inline]
+fn add_row_len(total_bytes: u64, row_len: usize) -> Result<u64, CodecError> {
+    let bytes_max = u64::from(BLOCK_UNCOMPRESSED_BYTES_MAX);
+    let row_len = row_len as u64;
+    if row_len > bytes_max {
+        return Err(CodecError::LimitExceeded {
+            detail: "row byte length exceeds BLOCK_UNCOMPRESSED_BYTES_MAX",
+        });
+    }
+    // Cannot overflow: both terms are at most `bytes_max` (a `u32`).
+    let total_bytes = total_bytes + row_len;
+    if total_bytes > bytes_max {
+        return Err(CodecError::LimitExceeded {
+            detail: "block uncompressed size exceeds BLOCK_UNCOMPRESSED_BYTES_MAX",
+        });
+    }
+    Ok(total_bytes)
+}
+
+/// Post-conditions every row source constructor establishes: the block fits the byte limit, the
+/// NULL rows are a subset of the rows, and an all-valid input carries no bitmap.
+fn assert_source_checked(
+    total_bytes: u64,
+    row_count: u32,
+    null_count: u32,
+    validity: Option<&[u8]>,
+) {
+    assert!(
+        total_bytes <= u64::from(BLOCK_UNCOMPRESSED_BYTES_MAX),
+        "the loop rejects oversized blocks"
+    );
+    assert!(
+        null_count <= row_count,
+        "NULL rows are a subset of the rows"
+    );
+    if null_count == 0 {
+        assert!(
+            validity.is_none(),
+            "all-valid inputs normalize to no bitmap"
+        );
+    }
+}
+
 /// Slice-of-slices row source with validated canonical nullability.
 pub(crate) struct SliceRows<'a> {
     rows: &'a [&'a [u8]],
@@ -117,40 +162,13 @@ impl<'a> SliceRows<'a> {
         let row_count = checked_row_count(rows.len())?;
         let (norm_validity, null_count) = normalize_validity(validity, row_count)?;
         let validity_ref = norm_validity.as_deref();
-        let bytes_max = BLOCK_UNCOMPRESSED_BYTES_MAX as u64;
         let mut total_bytes = 0u64;
         for (row_index, &row) in rows.iter().enumerate() {
-            if !is_valid_bit(validity_ref, row_index) {
-                continue;
-            }
-            let row_len = row.len() as u64;
-            if row_len > bytes_max {
-                return Err(CodecError::LimitExceeded {
-                    detail: "row byte length exceeds BLOCK_UNCOMPRESSED_BYTES_MAX",
-                });
-            }
-            // Cannot overflow: both terms are at most `bytes_max` (a `u32`).
-            total_bytes += row_len;
-            if total_bytes > bytes_max {
-                return Err(CodecError::LimitExceeded {
-                    detail: "block uncompressed size exceeds BLOCK_UNCOMPRESSED_BYTES_MAX",
-                });
+            if is_valid_bit(validity_ref, row_index) {
+                total_bytes = add_row_len(total_bytes, row.len())?;
             }
         }
-        assert!(
-            total_bytes <= bytes_max,
-            "the loop rejects oversized blocks"
-        );
-        assert!(
-            null_count <= row_count,
-            "NULL rows are a subset of the rows"
-        );
-        if null_count == 0 {
-            assert!(
-                norm_validity.is_none(),
-                "all-valid inputs normalize to no bitmap"
-            );
-        }
+        assert_source_checked(total_bytes, row_count, null_count, validity_ref);
         Ok(Self {
             rows,
             validity: norm_validity,
@@ -235,7 +253,6 @@ impl<'a, O: ColumnOffset> FlatRows<'a, O> {
         let (norm_validity, null_count) = normalize_validity(validity, row_count)?;
         let validity_ref = norm_validity.as_deref();
         let mut previous_offset = first;
-        let bytes_max = BLOCK_UNCOMPRESSED_BYTES_MAX as u64;
         let mut total_bytes = 0u64;
         for (row_index, &offset) in offsets[1..].iter().enumerate() {
             let current_offset = offset.to_usize_checked().ok_or(CodecError::InvalidInput {
@@ -252,19 +269,7 @@ impl<'a, O: ColumnOffset> FlatRows<'a, O> {
                 });
             }
             if is_valid_bit(validity_ref, row_index) {
-                let row_len = (current_offset - previous_offset) as u64;
-                if row_len > bytes_max {
-                    return Err(CodecError::LimitExceeded {
-                        detail: "row byte length exceeds BLOCK_UNCOMPRESSED_BYTES_MAX",
-                    });
-                }
-                // Cannot overflow: both terms are at most `bytes_max` (a `u32`).
-                total_bytes += row_len;
-                if total_bytes > bytes_max {
-                    return Err(CodecError::LimitExceeded {
-                        detail: "block uncompressed size exceeds BLOCK_UNCOMPRESSED_BYTES_MAX",
-                    });
-                }
+                total_bytes = add_row_len(total_bytes, current_offset - previous_offset)?;
             }
             previous_offset = current_offset;
         }
@@ -272,20 +277,7 @@ impl<'a, O: ColumnOffset> FlatRows<'a, O> {
             previous_offset <= data.len(),
             "every offset was checked against data"
         );
-        assert!(
-            total_bytes <= bytes_max,
-            "the loop rejects oversized blocks"
-        );
-        assert!(
-            null_count <= row_count,
-            "NULL rows are a subset of the rows"
-        );
-        if null_count == 0 {
-            assert!(
-                norm_validity.is_none(),
-                "all-valid inputs normalize to no bitmap"
-            );
-        }
+        assert_source_checked(total_bytes, row_count, null_count, validity_ref);
         Ok(Self {
             data,
             offsets,

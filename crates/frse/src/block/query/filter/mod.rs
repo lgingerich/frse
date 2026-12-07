@@ -60,6 +60,24 @@ impl FrseBlock {
         ActiveRows::new(selection_mask, self.validity.as_deref(), self.row_count)
     }
 
+    /// Shared prologue of the bitmap filters: validate `selection_mask` against this block, then
+    /// size and zero `output_bitmap`. Returns `None` when no row can match (an empty or all-`NULL`
+    /// block), so the zeroed bitmap is already the answer.
+    #[inline]
+    fn begin_filter<'a>(
+        &'a self,
+        selection_mask: Option<&'a [u64]>,
+        output_bitmap: &mut Vec<u64>,
+    ) -> Result<Option<ActiveRows<'a>>, RowError> {
+        let active_rows = self.active_rows(selection_mask)?;
+        init_bitmap(output_bitmap, self.row_count as usize);
+        // `valid_count()` is also 0 for an empty block.
+        if self.valid_count() == 0 {
+            return Ok(None);
+        }
+        Ok(Some(active_rows))
+    }
+
     /// Vectorized `IS NULL` filter respecting optional selection-mask pushdown `selection_mask`.
     ///
     /// # Errors
@@ -74,7 +92,9 @@ impl FrseBlock {
         // Validates the mask; `IS NULL` selects the rows that `ActiveRows` would exclude.
         self.active_rows(selection_mask)?;
         let row_count = self.row_count as usize;
-        if !init_bitmap(output_bitmap, row_count) || self.null_count == 0 {
+        init_bitmap(output_bitmap, row_count);
+        // `null_count` is also 0 for an empty block.
+        if self.null_count == 0 {
             return Ok(());
         }
         let validity = self.validity.as_deref();
@@ -99,8 +119,7 @@ impl FrseBlock {
         selection_mask: Option<&[u64]>,
         output_bitmap: &mut Vec<u64>,
     ) -> Result<(), RowError> {
-        let active_rows = self.active_rows(selection_mask)?;
-        if init_bitmap(output_bitmap, self.row_count as usize) {
+        if let Some(active_rows) = self.begin_filter(selection_mask, output_bitmap)? {
             active_rows.fill(output_bitmap);
         }
         Ok(())
@@ -148,15 +167,25 @@ impl FrseBlock {
         &self,
         selection_mask: Option<&[u64]>,
         output_bitmap: &mut Vec<u64>,
-        mut predicate: F,
+        predicate: F,
     ) -> Result<(), RowError>
     where
         F: FnMut(&[u8]) -> bool,
     {
-        let active_rows = self.active_rows(selection_mask)?;
-        if !init_bitmap(output_bitmap, self.row_count as usize) || self.valid_count() == 0 {
-            return Ok(());
+        if let Some(active_rows) = self.begin_filter(selection_mask, output_bitmap)? {
+            self.filter_predicate_rows(active_rows, output_bitmap, predicate);
         }
+        Ok(())
+    }
+
+    /// [`Self::filter_predicate`] after the filter prologue, for filters that ran
+    /// [`Self::begin_filter`] themselves before falling back to a generic predicate.
+    fn filter_predicate_rows(
+        &self,
+        active_rows: ActiveRows<'_>,
+        output_bitmap: &mut [u64],
+        mut predicate: impl FnMut(&[u8]) -> bool,
+    ) {
         match &self.data {
             BlockData::WholeDictionary { anchors, ids, .. } => {
                 broadcast_whole_dictionary_hits(
@@ -201,6 +230,5 @@ impl FrseBlock {
                 });
             }
         }
-        Ok(())
     }
 }

@@ -7,13 +7,12 @@
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
-use super::EncodeSettings;
-use super::OwnedRowSource;
 use super::residual::{
     ResidualFraming, SymbolChoice, encode_symbol_or_radix64_or_raw, select_symbol_table,
     try_encode_radix4, try_encode_radix64,
 };
 use super::select::TrainedSymbol;
+use super::{ANCHOR_TRAINING_BYTES_MIN, EncodeSettings, OwnedRowSource, SEED_FINGERPRINT_BYTES};
 use super::{assert_framed_totals, collect_row_offsets};
 use crate::block::{
     AnchorTable, BlockData, FrseBlock, PREFIX_DICTIONARY_PREFIXES_MAX, PrefixFrame, PrefixIndex,
@@ -824,7 +823,9 @@ fn compress_whole_dictionary_anchors(
     let front_coded_raw_wire = lcp_wire_bytes + (anchor_data.len() - total_lcp);
     // When LCP removes >3x its own metadata overhead (or when `SymbolTable` won't run on tiny
     // unseeded tables), front-code first and optionally `Symbol`-compress the shorter suffixes.
-    if total_lcp > lcp_wire_bytes * 3 || (anchor_data.len() < 128 && settings.seed.is_none()) {
+    if total_lcp > lcp_wire_bytes * 3
+        || (anchor_data.len() < ANCHOR_TRAINING_BYTES_MIN && settings.seed.is_none())
+    {
         let mut suffix_data = Vec::with_capacity(anchor_data.len() - total_lcp);
         let mut suffix_slices = Vec::with_capacity(distinct);
         suffix_data.extend_from_slice(anchor_slices[0]);
@@ -858,7 +859,7 @@ fn compress_whole_dictionary_anchors(
     } = compress_anchors_standalone(anchor_data, anchor_slices, settings, scratch);
     if let (Some(compressed), Some(table)) = (&wire_compressed, &symbol_table) {
         let symbol_table_overhead = if seed_fingerprint.is_some() {
-            16
+            SEED_FINGERPRINT_BYTES
         } else {
             table.wire_len()
         };
@@ -896,7 +897,7 @@ fn compress_anchors_standalone(
         if seed_dictionary.symbol_table.symbol_count > 0 && encoder.covers_all_bytes(anchor_data) {
             let mut compressed = Vec::with_capacity(anchor_data.len());
             encoder.encode(anchor_data, &mut compressed);
-            return if 16 + compressed.len() < anchor_data.len() {
+            return if SEED_FINGERPRINT_BYTES + compressed.len() < anchor_data.len() {
                 shrink_if_oversized(&mut compressed);
                 AnchorCompression {
                     wire_compressed: Some(compressed),
@@ -908,7 +909,7 @@ fn compress_anchors_standalone(
             };
         }
     }
-    if anchor_data.len() < 128 {
+    if anchor_data.len() < ANCHOR_TRAINING_BYTES_MIN {
         return AnchorCompression::default();
     }
     let (symbol_table, encoder) =

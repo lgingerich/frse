@@ -9,6 +9,45 @@
 //! - [`wire`]: `SymbolTable` / `SeedDictionary` serialization, deserialization, and stream validation.
 //! - [`query`]: First-token verdicts, early-exit token predicates, and Shift-And NFA `CONTAINS`.
 
+/// Run `$call` with the const `$tier` bound to the `U12` power-of-two table tier equal to
+/// `$capacity` (`{16, 64, 256, 512, 1024, 2048, 4096}`), so each tier gets its own monomorphized
+/// copy with constant masks and table lengths.
+macro_rules! dispatch_u12_tier {
+    ($capacity:expr, $tier:ident => $call:expr) => {
+        match $capacity {
+            16 => {
+                const $tier: usize = 16;
+                $call
+            }
+            64 => {
+                const $tier: usize = 64;
+                $call
+            }
+            256 => {
+                const $tier: usize = 256;
+                $call
+            }
+            512 => {
+                const $tier: usize = 512;
+                $call
+            }
+            1024 => {
+                const $tier: usize = 1024;
+                $call
+            }
+            2048 => {
+                const $tier: usize = 2048;
+                $call
+            }
+            $crate::codecs::symbol::SYMBOLS_MAX => {
+                const $tier: usize = $crate::codecs::symbol::SYMBOLS_MAX;
+                $call
+            }
+            other => unreachable!("U12 table capacity {other} is not a power-of-two tier"),
+        }
+    };
+}
+
 mod decode;
 mod encode;
 mod index;

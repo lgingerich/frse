@@ -18,7 +18,8 @@ mod prune;
 mod scalar;
 
 use super::FrseBlock;
-use crate::config::DECODE_BUFFER_PADDING;
+use crate::config::{DECODE_BUFFER_PADDING, STREAM_BATCH_BYTES, STREAM_BATCH_ROWS};
+use crate::util::narrow;
 
 /// Stack buffer size for zero-allocation scalar row fallback (`256B` row + `64B` SIMD tail pad).
 pub(super) const STACK_ROW_CAPACITY: usize = 256 + DECODE_BUFFER_PADDING as usize;
@@ -28,6 +29,49 @@ const _: () = assert!(STACK_ROW_LEN_MAX > 0);
 const _: () = assert!(STACK_ROW_CAPACITY == STACK_ROW_LEN_MAX + DECODE_BUFFER_PADDING as usize);
 
 impl FrseBlock {
+    /// Decode every row of this framed block (whose row ends are `row_out_offsets`) in streaming
+    /// batches of at most `STREAM_BATCH_ROWS` rows and about `STREAM_BATCH_BYTES` bytes (a batch
+    /// always holds at least one row), calling `visit(row_index, row)` for each row in order.
+    /// `NULL` rows decode empty; callers check validity.
+    pub(super) fn for_each_row_batched(
+        &self,
+        row_out_offsets: &[u32],
+        mut visit: impl FnMut(usize, &[u8]),
+    ) {
+        let row_count = self.row_count as usize;
+        let mut decoded_buffer = Vec::new();
+        let mut batch_offsets = Vec::new();
+        let mut batch_start = 0usize;
+        while batch_start < row_count {
+            let row_limit = (batch_start + STREAM_BATCH_ROWS).min(row_count);
+            let base_offset = row_out_offsets[batch_start];
+            let mut batch_end = batch_start + 1;
+            while batch_end < row_limit
+                && (row_out_offsets[batch_end + 1]
+                    .checked_sub(base_offset)
+                    .expect("row_out_offsets are monotonic by construction and wire validation")
+                    as usize)
+                    <= STREAM_BATCH_BYTES
+            {
+                batch_end += 1;
+            }
+            self.decode_range(
+                narrow(batch_start)..narrow(batch_end),
+                &mut decoded_buffer,
+                &mut batch_offsets,
+            )
+            .expect(
+                "batch_start < batch_end <= row_count, so decode_range cannot reject the range",
+            );
+            for local_row in 0..(batch_end - batch_start) {
+                let row_start = batch_offsets[local_row] as usize;
+                let row_end = batch_offsets[local_row + 1] as usize;
+                visit(batch_start + local_row, &decoded_buffer[row_start..row_end]);
+            }
+            batch_start = batch_end;
+        }
+    }
+
     /// Decode a known-valid `row_id` into a stack buffer for rows `<= 256B` (zero heap
     /// allocation), falling back to a `Vec` only for long rows.
     ///
