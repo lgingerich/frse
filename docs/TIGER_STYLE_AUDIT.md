@@ -116,28 +116,33 @@ The clippy rows now come from plain `cargo clippy` (P14.01 turned the lints and 
 list 3 names each: `max_len` (quoted wire-spec field) and the `min_slice`/`max_slice` locals in
 `block/query/prune.rs` (P5.07); `SYMBOLS_MAX_RANGE`/`SYMBOLS_MAX_DEFAULT` (qualifier-last, matched
 by the regex) and `MAX_INLINE_VIEW_LEN` (quotes `arrow_data`'s constant in a doc comment).
+"Cleanup" is `main` after the post-audit cleanup commits (P4.07, P4.11, P5.07, the P2.09
+`config.rs`/`errors.rs` rows, and P10.10, through the tracker commit), measured with the same
+scripts as Final. The assert row is +1 from P4.11 (`collect_aligned_chunks` asserts a full spread
+sample). The struct script now finds no `usize` field, including `Range<usize>`. The naming
+greps list only `max_len` (quoted wire-spec field) and the same 3 constant names as Final.
 
-| Metric | Baseline | After P1 | After P2 | After P3 | After P4 | After P5 | After P6 | After P7 | After P8 | After P9 | After P10 | After P12/13 | Final | Target | How to measure |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
-| Runtime asserts in library code | 6 (5 debug-only) | 22 (6 debug-only) + 11 `.expect` | 136 (4 debug-only) + 19 `.expect` | 149 (4 debug-only) + 30 `.expect` | — | — | — | 463 (3 debug-only) + 35 `.expect` | — | — | 359 (3 debug-only) + 33 `.expect` | 364 (3 debug-only) + 33 `.expect` | 365 (3 debug-only) + 33 `.expect` | ≥ 2 × non-trivial fn count, on average | `grep -rcE '\b(debug_)?assert(_eq\|_ne)?!'`, excluding test modules |
-| Library functions | 758 | — | — | — | — | — | — | — | — | — | — | — | — | — | |
-| Functions over 70 lines | 68 | 57 | 61 | 61 | — | — | 56 | 0 | — | 6 (P7.05) | 0 | 0 | 0 | 0 | `cargo clippy -p frse -p frse-arrow --lib` (on since P14.01) |
-| Functions with ≥ 7 parameters | 26 | 43 | 43 | 43 | — | — | 0 | 0 | — | 0 | 0 | 0 | 0 | 0 | `cargo clippy -p frse -p frse-arrow --lib` (on since P14.01) |
-| Structs with `usize` fields | 25 | — (P4.01) | — | — | 0 | — | 2 (P4.10) | 0 | — | — | — | — | 1 (P4.11) | 0 | P4.01 list |
-| Possibly truncating, wrapping, or sign-losing casts | 269 | 266 | 261 | 260 | 0 | — | 0 | — | — | 0 | 0 | 0 | 0 | 0 | `cargo clippy -p frse -p frse-arrow --lib` (on since P14.01) |
-| Integer divisions without stated intent | 57 | 57 | — | — | 62 (audited) | — | — | — | — | — | 56 | 57 | 57 | 0 (audited in P4.03) | `-W clippy::integer_division` |
-| Shadowed bindings (`unrelated` / `reuse`) | 6 / 44 | 6 / 47 | — | — | — | — | — | — | — | 0 / 44 | 0 / 44 | 0 / 44 | 0 / 44 | 0 / confusing sites cleaned | `clippy::shadow_unrelated` on since P14.01 (`-W clippy::shadow_reuse` for audit only) |
-| `if` lines with `&&` or `\|\|` | 185 | 186 | — | — | — | — | — | — | 124 | 124 | 124 | 123 | 123 | Only commented short-circuit bounds checks or simple 2-term guards | P8 table |
-| `else if` | 75 | 75 | 76 | 76 | — | — | — | — | 46 | 46 | 47 | 47 | 47 | Every chain ends in a considered `else` (or `match`) | P8 table |
-| `if !` | 105 | 105 | — | — | — | — | — | — | 100 | 102 | 102 | 102 | 102 | Early-return guards and justified checks only | P8 table |
-| `saturating_*` calls | 37 | 37 | 36 | 11 (all commented) | — | — | — | — | — | — | 7 | 7 | 7 | Each one commented, or 0 | P3 list |
-| `unwrap_or*` / `.ok()` / `let _ =` | 40 | 33 | 32 | 23 (all commented or `?`) | — | — | — | — | — | — | 24 | 24 | 24 | Each one commented, or 0 | P3 list |
-| Bare `unreachable!()` (no message) | 22 | 22 | 0 | 0 | — | — | 0 | — | — | 0 | 0 | 0 | 0 | 0 | `grep -rn 'unreachable!()'` |
-| Lines over 100 columns (library) | 112 (99 comments, 13 code) | 107 | 108 | 106 | — | 84 | 82 | — | — | — | 76 | 0 | 0 | 0 | `awk 'length > 100'` |
-| Lines over 100 columns (tests) | 71 | 71 | 71 | 71 | — | 70 | 70 | — | — | — | 70 | 0 | 0 | 0 | Same |
-| Qualifier-first `max_*`/`min_*` identifiers | 50 | 48 | — | — | — | 4 (all wire-spec `max_len` in `detail:` strings) | — | — | — | — | — | — | 2 (P5.07) + 1 wire-spec `max_len` | 0 | `grep -oE '\b(max\|min)_[a-z0-9_]+'` |
-| Qualifier-first `MAX_*`/`MIN_*` constants | 15 | 15 | 16 | 16 | — | 0 (the regex reports 16, all `SYMBOLS_MAX_RANGE` / `SYMBOLS_MAX_DEFAULT`) | — | — | — | — | — | — | 0 (the regex reports 3: two qualifier-last names and a quoted Arrow constant) | 0 | `grep -oE '\b[A-Z0-9_]*(MAX\|MIN)_[A-Z0-9_]+'` |
-| `#[allow(..)]` in library code | 3 | 3 | 3 | 3 | 4 | 5 (unchanged; the command counts 5 at `0e97642`) | 5 | 2 | — | — | 2 | — | 0 (`f64_to_usize` uses `#[expect]`) | 0 | `grep -rn '#\[allow'` |
+| Metric | Baseline | After P1 | After P2 | After P3 | After P4 | After P5 | After P6 | After P7 | After P8 | After P9 | After P10 | After P12/13 | Final | Cleanup | Target | How to measure |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| Runtime asserts in library code | 6 (5 debug-only) | 22 (6 debug-only) + 11 `.expect` | 136 (4 debug-only) + 19 `.expect` | 149 (4 debug-only) + 30 `.expect` | — | — | — | 463 (3 debug-only) + 35 `.expect` | — | — | 359 (3 debug-only) + 33 `.expect` | 364 (3 debug-only) + 33 `.expect` | 365 (3 debug-only) + 33 `.expect` | 366 (3 debug-only) + 33 `.expect` | ≥ 2 × non-trivial fn count, on average | `grep -rcE '\b(debug_)?assert(_eq\|_ne)?!'`, excluding test modules |
+| Library functions | 758 | — | — | — | — | — | — | — | — | — | — | — | — | — | — | |
+| Functions over 70 lines | 68 | 57 | 61 | 61 | — | — | 56 | 0 | — | 6 (P7.05) | 0 | 0 | 0 | 0 | 0 | `cargo clippy -p frse -p frse-arrow --lib` (on since P14.01) |
+| Functions with ≥ 7 parameters | 26 | 43 | 43 | 43 | — | — | 0 | 0 | — | 0 | 0 | 0 | 0 | 0 | 0 | `cargo clippy -p frse -p frse-arrow --lib` (on since P14.01) |
+| Structs with `usize` fields | 25 | — (P4.01) | — | — | 0 | — | 2 (P4.10) | 0 | — | — | — | — | 1 (P4.11) | 0 | 0 | P4.01 list |
+| Possibly truncating, wrapping, or sign-losing casts | 269 | 266 | 261 | 260 | 0 | — | 0 | — | — | 0 | 0 | 0 | 0 | 0 | 0 | `cargo clippy -p frse -p frse-arrow --lib` (on since P14.01) |
+| Integer divisions without stated intent | 57 | 57 | — | — | 62 (audited) | — | — | — | — | — | 56 | 57 | 57 | 57 | 0 (audited in P4.03) | `-W clippy::integer_division` |
+| Shadowed bindings (`unrelated` / `reuse`) | 6 / 44 | 6 / 47 | — | — | — | — | — | — | — | 0 / 44 | 0 / 44 | 0 / 44 | 0 / 44 | 0 / 44 | 0 / confusing sites cleaned | `clippy::shadow_unrelated` on since P14.01 (`-W clippy::shadow_reuse` for audit only) |
+| `if` lines with `&&` or `\|\|` | 185 | 186 | — | — | — | — | — | — | 124 | 124 | 124 | 123 | 123 | 123 | Only commented short-circuit bounds checks or simple 2-term guards | P8 table |
+| `else if` | 75 | 75 | 76 | 76 | — | — | — | — | 46 | 46 | 47 | 47 | 47 | 47 | Every chain ends in a considered `else` (or `match`) | P8 table |
+| `if !` | 105 | 105 | — | — | — | — | — | — | 100 | 102 | 102 | 102 | 102 | 102 | Early-return guards and justified checks only | P8 table |
+| `saturating_*` calls | 37 | 37 | 36 | 11 (all commented) | — | — | — | — | — | — | 7 | 7 | 7 | 7 | Each one commented, or 0 | P3 list |
+| `unwrap_or*` / `.ok()` / `let _ =` | 40 | 33 | 32 | 23 (all commented or `?`) | — | — | — | — | — | — | 24 | 24 | 24 | 24 | Each one commented, or 0 | P3 list |
+| Bare `unreachable!()` (no message) | 22 | 22 | 0 | 0 | — | — | 0 | — | — | 0 | 0 | 0 | 0 | 0 | 0 | `grep -rn 'unreachable!()'` |
+| Lines over 100 columns (library) | 112 (99 comments, 13 code) | 107 | 108 | 106 | — | 84 | 82 | — | — | — | 76 | 0 | 0 | 0 | 0 | `awk 'length > 100'` |
+| Lines over 100 columns (tests) | 71 | 71 | 71 | 71 | — | 70 | 70 | — | — | — | 70 | 0 | 0 | 0 | 0 | Same |
+| Qualifier-first `max_*`/`min_*` identifiers | 50 | 48 | — | — | — | 4 (all wire-spec `max_len` in `detail:` strings) | — | — | — | — | — | — | 2 (P5.07) + 1 wire-spec `max_len` | 0 + 1 wire-spec `max_len` | 0 | `grep -oE '\b(max\|min)_[a-z0-9_]+'` |
+| Qualifier-first `MAX_*`/`MIN_*` constants | 15 | 15 | 16 | 16 | — | 0 (the regex reports 16, all `SYMBOLS_MAX_RANGE` / `SYMBOLS_MAX_DEFAULT`) | — | — | — | — | — | — | 0 (the regex reports 3: two qualifier-last names and a quoted Arrow constant) | 0 (the regex reports the same 3) | 0 | `grep -oE '\b[A-Z0-9_]*(MAX\|MIN)_[A-Z0-9_]+'` |
+| `#[allow(..)]` in library code | 3 | 3 | 3 | 3 | 4 | 5 (unchanged; the command counts 5 at `0e97642`) | 5 | 2 | — | — | 2 | — | 0 (`f64_to_usize` uses `#[expect]`) | 0 | 0 | `grep -rn '#\[allow'` |
 
 ---
 
@@ -491,7 +496,11 @@ getters). Do the specific items first, then the per-file density pass (P2.09).
   `codecs/symbol/query.rs` (even once-per-query NFA setup asserts cost 10-19% on `ct`) and in
   `block/query/filter/{compare,prefix_suffix,whole_dictionary}.rs` (entry asserts cost 9-14% on
   6_UuidsHashes `lt`) were measured as code-layout regressions and dropped; `ascii_ci.rs` is thin
-  dispatch. `config.rs` (1.5 asserts per function) and `errors.rs` sit outside the four subsystems. **Deferred (user
+  dispatch. `config.rs` and `errors.rs` sit outside the four subsystems and were checked last
+  (e18c83a): neither has a runtime invariant to assert. `config.rs` holds its invariants in 14
+  compile-time `const _` asserts, and its setters reject caller input with `InvalidConfig`;
+  `errors.rs` is `Display`/`From` impls and constructors, and `check_range` returns a typed error
+  for caller ranges. **Deferred (user
   decision): the `codecs` and `block` rows wait until Phase 7 is finished**, because P6/P7 split or
   reshape most functions in both subsystems (`block/wire.rs`, `block/decode/framed.rs`,
   `codecs/mini_block.rs`, `codecs/symbol/train.rs`, ...). P2.09 stays unticked until those rows
@@ -531,7 +540,7 @@ getters). Do the specific items first, then the per-file density pass (P2.09).
   | [x] | `block/encode/select.rs` | 13 | 0 |
   | [x] | `block/query/prune.rs` | 13 | 0 |
   | [x] | `codecs/radix/encode.rs` | 13 | 0 |
-  | [ ] | `config.rs` | 13 | 0 |
+  | [x] | `config.rs` | 13 | 0 |
   | [x] | `codecs/symbol/wire.rs` | 12 | 0 |
   | WONTFIX | `block/query/filter/compare.rs` | 11 | 0 |
   | [x] | `block/query/filter/eq.rs` | 10 | 0 |
@@ -543,7 +552,7 @@ getters). Do the specific items first, then the per-file density pass (P2.09).
   | [x] | `block/query/filter/contains.rs` | 5 | 0 |
   | [x] | `block/query/filter/mod.rs` | 5 | 0 |
   | WONTFIX | `block/query/filter/whole_dictionary.rs` | 5 | 0 |
-  | [ ] | `errors.rs` | 5 | 0 |
+  | [x] | `errors.rs` | 5 | 0 |
   | WONTFIX | `block/query/filter/ascii_ci.rs` | 4 | 0 |
   | [x] | `codecs/radix/query.rs` | 3 | 0 |
   | [x] | `util/crc32c.rs` | 3 | 0 |
@@ -791,9 +800,12 @@ Tick each file when every site in it is resolved.
   - [x] `util/wire.rs` `CountingSink(pub(crate) u64)` gets a named field (e.g. `bytes_count`)
   - [x] `codecs/symbol/train.rs:184` `symbol_slices: Vec<(usize, usize)>` (P4.01)
   - [x] `block/query/filter/eq.rs:385` `(usize, usize, bool)` parameter tuple
-  - [ ] **P4.07** `codecs/symbol/index.rs` `PhraseIndex::overflow_span: Vec<(u16, u16)>` is a
+  - [x] **P4.07** `codecs/symbol/index.rs` `PhraseIndex::overflow_span: Vec<(u16, u16)>` is a
     same-typed `(start, count)` tuple on the phrase-index lookup path. Name it (found in P4.05; left
-    for a benchmarked change because the lookup path is hot).
+    for a benchmarked change because the lookup path is hot). (17ff2c1) Now
+    `Vec<OverflowSpan { start, count }>` (still 4 bytes per bucket), and `OverflowSpan::range`
+    replaces the two copies of the range arithmetic. Interleaved best of 5 against P4.11 alone:
+    `official_synth` + `queries` geomean +0.14%, `enc` within ±1.5%.
 - [x] **P4.06** Index vs count. The rename is done (956f6ce); the name audit is done in P5.03.
   - [x] `max_id` (`codecs/mini_block.rs:237, 457, 893, 1021`) is an exclusive count. The caller passes
     `anchor_count` (`block/wire.rs:750`), and `encode` calls it `distinct`: three names for one
@@ -823,12 +835,22 @@ Tick each file when every site in it is resolved.
   (`block/encode/select.rs`, four fields) and `NeedleLenBounds` (`block/query/filter/eq.rs`).
   (58bbe1f) Both are `u64`; consumers widen once (`NeedleLenBounds::len_range`). A per-row `u64`
   compare in the `IN` filters cost Symbol `eq` 5-17% through code layout, so the loops keep `usize`.
-- [ ] **P4.11** (Finding, from P14.03) `Radix64Estimate::wire_len: usize`
+- [x] **P4.11** (Finding, from P14.03) `Radix64Estimate::wire_len: usize`
   (`block/encode/select.rs`) is a `usize` struct field added by the P7.01 split. Retype it to
   `u64` like `ResidualEstimate::wire_bytes` (encode-time only, no bench needed). Also decide
   whether the `Range<usize>` slice-range fields (`PackedRowPair::{left, right}` in
   `block/radix_residual.rs`, `SampledChunks::chunk_bounds` in `block/encode/select.rs`) fall under
   the rule; the metric script counts them too.
+  (17ff2c1) They do fall under it ("never `usize` in a struct field"), so all four fields went,
+  and no library struct carries a `usize` now. `wire_len` is `u64`, widened once by the caller.
+  `chunk_bounds` is deleted: both sampling branches lay chunks out as `slots.chunks(CHUNK_ROWS)`,
+  so the caller iterates that, and the spread-out branch asserts it sampled exactly
+  `CHUNK_ROWS * CHUNKS_MAX` slots. `PackedRowPair::{left, right}` hold the two rows' packed bytes
+  (`&[u8]`) instead of spans into the payload. Nothing was kept. Bench (interleaved, best of 5):
+  `official_synth` + `queries` geomean -0.42%, `apis` `row_eq` -1.4% to +0.2% (the code it runs).
+  `enc` measured -3.1% on UnsortedUrls and -3.4% on Utf8Multibyte (best of 7). That is layout, not
+  work: a build with only the `radix_residual.rs` change, which runs no encode code, moved `enc`
+  as much (-5% Utf8Multibyte, -7% JsonLogs), and the `select.rs` code runs once per block.
 
 ## Phase 5: Naming
 
@@ -962,9 +984,11 @@ Every later phase uses the new names; IDs above keep the old names, so look them
 - [ ] **P5.06** (Finding, from P5.04) Generic `offsets` parameters and locals (453 word hits in
   library code) are still unprefixed. Bare `offsets` now means byte offsets by convention; prefix
   the rest by what they index (`byte_offsets`, `bit_offset`) when touching those functions.
-- [ ] **P5.07** (Finding, from P14.03) `compute_zone_map_direct_raw` (`block/query/prune.rs`) binds
+- [x] **P5.07** (Finding, from P14.03) `compute_zone_map_direct_raw` (`block/query/prune.rs`) binds
   qualifier-first locals `min_slice` / `max_slice` (the bytes of the least and greatest row).
-  Rename them qualifier-last (for example `row_min` / `row_max`).
+  Rename them qualifier-last (for example `row_min` / `row_max`). (e18c83a) Now
+  `(span_min, row_min)` / `(span_max, row_max)`. The library grep finds no other qualifier-first
+  `min_*`/`max_*` name, only the quoted wire-spec field `max_len`.
 
 ## Phase 6: Function shape and parameters
 
@@ -1543,12 +1567,36 @@ and deferred (P10.07).
   row with SipHash. A sorted binary-search lookup measured +12% to +78% at 16 needles on five of
   eight regimes (-6% to -14% on UnsortedUrls and UuidsHashes) but -24% to -37% at 200 on five of eight regimes. Consider a mid-size tier (binary
   search or a higher linear cutoff) up to a measured crossover.
-- [ ] **P10.10** (Finding) The official bench does not cover the scalar row APIs (`row_eq`,
+- [x] **P10.10** (Finding) The official bench does not cover the scalar row APIs (`row_eq`,
   `compare_rows`, `hash_row`, `contains`, `eq`, `lt`), `filter_between`, `filter_in`,
   `filter_ends_with`, `filter_contains_ignore_ascii_case`, `hash_all`, `might_contain_prefix`, or
   any `frse-arrow` path. Phase 10 measured them with an ad hoc micro-bench, where cells on
   unchanged source moved ±9% between builds. Add a bench group for them, with enough repeats to
   separate layout noise.
+  (ee20836) `cargo bench --bench frse -- apis [--block-kb N]` (`benches/frse/apis.rs`, also run by
+  `all`): the 8 synthetic regimes at 4 MiB, 1 MiB blocks by default, each cell the best of 5
+  timed rounds. Tables: scalar calls in M calls/s over every row (`eq`, `lt`, `contains`,
+  `row_eq` and `compare_rows` against the mirrored row, `hash_row`, `might_contain_prefix`); block
+  filters in effective GB/s (`filter_eq`, `filter_starts_with`, `filter_ends_with`,
+  `filter_between`, `filter_contains_ignore_ascii_case`, `hash_all`); and `filter_in` at 4, 8, 16,
+  32, 64, and 200 needles (P10.09). `--block-kb 4` exposes per-call costs such as P10.08's. Best
+  rounds still differ between builds through code layout, so compare builds with interleaved runs.
+  First numbers (e18c83a, best of 3 runs, 1 MiB): scalar `eq` 201-690, `lt` 95-353, `contains`
+  5.5-19, `row_eq` 201-637, `compare_rows` 20-207, `hash_row` 4.8-345, `might_contain_prefix`
+  9.9-54 M calls/s; `filter_eq` 33-380, `starts_with` 17-4013, `ends_with` 6.2-65, `between`
+  4.9-375, `contains_ignore_ascii_case` 0.77-31, `hash_all` 0.90-39 GB/s; `filter_in` from 8 to 16
+  needles drops 4.6 -> 2.3 (SortedUrls), 7.0 -> 2.7 (NaturalText), and 6.9 -> 2.3
+  (Utf8Multibyte) GB/s, and 200 needles run 0.74-40.5 GB/s. The `frse-arrow` part is split out
+  as P10.11.
+- [ ] **P10.11** (Finding, from P10.10) No bench covers `frse-arrow`. The `frse` bench target
+  cannot call it without adding `frse-arrow` as a dev-dependency of `frse`, and `frse-arrow` has
+  no bench target. Either one needs sign-off (a new dependency edge or a new bench target).
+- [ ] **P10.12** (Finding, from P10.10) Per-call setup dominates small blocks. With
+  `apis --block-kb 4`, `filter_eq` on 5_NaturalText falls from 183 GB/s (1 MiB blocks) to 6.3
+  (about 0.65 µs per call), `filter_ends_with` on 8_HeteroMix from 65 to 3.7, and `filter_in`
+  at 200 needles to 0.02-0.9 GB/s (the per-call needle `HashSet` that P10.02 kept was measured
+  at 1 MiB only). Profile which setup costs (Symbol verdict tables, the needle set, P10.08's
+  packed needles) matter at page sizes such as 4-64 KiB before changing any of them.
 
 ## Phase 11: Buffer bleeds and the padding contract
 
@@ -1714,18 +1762,18 @@ codebase can't regress.
 
 ### What remains
 
-Open items after Phase 14. None of them breaks the enabled lints.
+Open items after Phase 14 and the cleanup commits (P2.09's last rows, P4.07, P4.11, P5.07, and
+P10.10 are done). None of them breaks the enabled lints.
 
-- **P2.09** `config.rs` and `errors.rs` sit outside the four subsystems and did not get the pass.
-- **P4.07** Name `PhraseIndex::overflow_span`'s `(start, count)` tuple (hot path; needs a bench).
 - **P4.08** Find why `7_Utf8Multibyte` `starts_with` is layout-sensitive; then take the counter.
-- **P4.11** Retype `Radix64Estimate::wire_len` to `u64`, and decide on `Range<usize>` struct fields.
 - **P5.06** Prefix the remaining generic `offsets` names when touching those functions.
-- **P5.07** Rename the qualifier-first `min_slice` / `max_slice` locals in `prune.rs`.
 - **P10.07** Encode-time allocation that could use scratch (deferred, optional).
-- **P10.08** Per-call packed-needle `Vec`s in the radix filters.
-- **P10.09** A mid-size `filter_in` tier between the linear scan and SipHash.
-- **P10.10** Bench coverage for the scalar row APIs, the remaining filters, and `frse-arrow`.
+- **P10.08** Per-call packed-needle `Vec`s in the radix filters (measure with
+  `apis --block-kb 4`).
+- **P10.09** A mid-size `filter_in` tier between the linear scan and SipHash (the `apis`
+  `filter_in` table measures 4-200 needles).
+- **P10.11** Bench coverage for `frse-arrow` (needs a dev-dependency or a new bench target).
+- **P10.12** Per-call setup costs that dominate small blocks (`apis --block-kb 4`).
 - **Not yet audited:** integration tests (NA.01), benches (NA.02, where the cast `#[expect]`s
   above live), fuzz targets (NA.03), and `frse-arrow` tests (NA.04). Clippy now checks the first
   two and the last for the enabled lints (`fuzz/` is its own workspace and only gets
