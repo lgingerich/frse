@@ -1619,12 +1619,18 @@ and deferred (P10.07).
   Utf8Multibyte, and HeteroMix; `filter_in` +25% to +950% there; 1 MiB HeteroMix +19% to +207%.
   The same masking in the `lt`/`le`/`gt`/`ge` builders was dropped: HeteroMix `filter_between`
   +29%, but NaturalText -11% to -15% at 4 KiB. The decoded-path `filter_in` cost left is P10.13.
-- [ ] **P10.13** (Finding, from P10.12) On decoded blocks (Urls, Uuids), `filter_in` at 200
+- [x] **P10.13** (Finding, from P10.12) On decoded blocks (Urls, Uuids), `filter_in` at 200
   needles spends most of each 4 KiB call (about 10 µs) building the needle `HashSet`, once per
   block. Fixing it needs a public API change: a prepared `IN` set (or prepared predicate) built
   once per query and passed to every block's filter, which would also carry the sorted tier and
   the Symbol needle heads. Recommended if small-page `IN` lists matter; measure with
-  `apis --block-kb 4`.
+  `apis --block-kb 4`. (53ed1c7) Added `InSet<'a>` (`Send + Sync`, carrying `NeedleLookup`,
+  `NeedleLenBounds`, and lazy `OnceLock<NeedleHeads>`) and `FrseBlock::filter_in_set` (`filter_in`
+  delegates to it), with integration tests across all layouts/tiers and `apis` bench coverage.
+  `apis --block-kb 4` (`filter_in_set` vs `filter_in`): at 200 needles, 2.1×–15.5× faster across
+  all 8 regimes (`1_LowCardEnums` 0.95 → 14.7, `2_SortedUrls` 0.41 → 1.72, `3_UnsortedUrls` 0.41 →
+  1.59, `4_JsonLogs` 0.31 → 1.75, `5_NaturalText` 0.26 → 0.98, `6_UuidsHashes` 0.53 → 1.13,
+  `7_Utf8Multibyte` 0.37 → 1.61, `8_HeteroMix` 0.20 → 0.73 GB/s); at 64 needles, +30% to +233%.
 
 ## Phase 11: Buffer bleeds and the padding contract
 
@@ -1837,7 +1843,17 @@ These were outside the Dec 6 audit. Audit them before calling this done.
   and method in a top comment, and to cover valid data, invalid data, and the transition between
   them. Also check line widths (P12.04).
 - [ ] **NA.02** `crates/frse/benches/` (bench harness and corpus code).
-- [ ] **NA.03** `fuzz/fuzz_targets/*` (4 targets): check that every wire-reading entry point has a
-  target, and that the round-trip target exercises the pair assertions added in P2.04.
+- [x] **NA.03** `fuzz/fuzz_targets/*` (4 targets): check that every wire-reading entry point has a
+  target, and that the round-trip target exercises the pair assertions added in P2.04. (8f144f0)
+  Audited all 4 targets against every public wire-reading entry point (`FrseBlock::from_bytes`,
+  `FrseBlockRef::from_bytes_checksummed`/`from_bytes_trusted`, `SeedDictionary::from_bytes`,
+  `verify_block_checksum`) and P2.04/P11.01 invariants: added `verify_block_checksum`,
+  `DecodeLimits` rejection, and `filter_in_set` to `frse_block_from_bytes`; added
+  `verify_checksum`, `decoded_buffer_len`, `valid_count`, `is_null`, `is_materialized`, OOB row-id
+  checks, `to_owned_block`, and external-seed lazy open to `frse_block_ref_from_bytes`; added
+  `compressed_bytes()` check to `seed_dictionary_from_bytes`; added `verify_block_checksum`,
+  `block_ref.verify_checksum`/`to_owned_block`, and dirty-buffer `decode_all_into` zeroed-padding
+  check (P11.01) to `roundtrip`. Verified `fmt`, 100-col width, and `clippy -- -D warnings` on
+  `fuzz/`.
 - [ ] **NA.04** `crates/frse-arrow` tests (`lib.rs:635+`, including the `#[allow(..)]` at `:636`).
   Its lint attribute now carries a reason and is an `#[expect]` (P14.01).
