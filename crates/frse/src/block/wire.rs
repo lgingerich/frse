@@ -2,7 +2,7 @@
 //! untrusted deserialization.
 //!
 //! Single-source-of-truth serialization: [`FrseBlock::write_wire_body`] drives both
-//! [`FrseBlock::to_bytes`] (`Vec<u8>`) and [`FrseBlock::compute_wire_bytes`] ([`CountingSink`]),
+//! [`FrseBlock::to_bytes`] (`Vec<u8>`) and [`FrseBlock::compute_wire_len`] ([`CountingSink`]),
 //! guaranteeing `compressed_bytes() == to_bytes().len()` by construction.
 
 use std::sync::{Arc, OnceLock};
@@ -11,8 +11,8 @@ use super::{
     AnchorMode, AnchorTable, BlockData, EXT_ANCHOR_FRONT_CODED, EXT_HAS_CHECKSUM, EXT_HAS_NULLS,
     EXT_KNOWN_MASK, FrseBlock, PREFIX_DICTIONARY_PREFIXES_MAX, PackedResidual, PrefixFrame,
     PrefixIndex, RadixResidual, ResidualData, ResidualMode, STRIDE8_ROW_SHIFT, STRIDE8_ROWS,
-    SkeletonResidual, WIRE_CHECKSUM_BYTES, WIRE_HEADER_BYTES, WIRE_MAGIC,
-    WIRE_MIN_CHECKSUMMED_BYTES, WIRE_VERSION, row_len, skeleton_row_span,
+    SkeletonResidual, WIRE_CHECKSUM_BYTES, WIRE_CHECKSUMMED_BYTES_MIN, WIRE_HEADER_BYTES,
+    WIRE_MAGIC, WIRE_VERSION, row_len, skeleton_row_span,
 };
 use crate::codecs::mini_block::{GroupKind, MINI_BLOCK_ROWS, MiniBlockIds};
 use crate::codecs::radix::{Alphabet16, Alphabet64, RadixExceptions, SkeletonTemplate};
@@ -233,9 +233,9 @@ pub(super) fn parse_header(buf: &[u8]) -> Result<ParsedHeader<'_>, CodecError> {
     }
 
     let body = if has_checksum {
-        if buf.len() < WIRE_MIN_CHECKSUMMED_BYTES {
+        if buf.len() < WIRE_CHECKSUMMED_BYTES_MIN {
             return Err(CodecError::Truncated {
-                expected: WIRE_MIN_CHECKSUMMED_BYTES as u64,
+                expected: WIRE_CHECKSUMMED_BYTES_MIN as u64,
                 actual: buf.len() as u64,
             });
         }
@@ -317,7 +317,7 @@ impl FrseBlock {
     /// Guaranteed invariant: `self.to_bytes().len() == self.compressed_bytes()`.
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(u64_to_usize(self.wire_bytes));
+        let mut out = Vec::with_capacity(u64_to_usize(self.wire_len));
         self.write_wire_body(&mut out);
         if self.has_checksum {
             let checksum = crc32c(&out);
@@ -325,13 +325,13 @@ impl FrseBlock {
         }
         assert_eq!(
             out.len() as u64,
-            self.wire_bytes,
+            self.wire_len,
             "to_bytes and compressed_bytes run the same write_wire_body"
         );
         out
     }
 
-    pub(super) fn compute_wire_bytes(&self) -> u64 {
+    pub(super) fn compute_wire_len(&self) -> u64 {
         let mut sink = CountingSink::default();
         self.write_wire_body(&mut sink);
         sink.written_bytes()
@@ -507,7 +507,7 @@ impl FrseBlock {
             None
         };
 
-        // 4a. WholeDictionary path: O(wire_bytes) memory via `group_out_offsets` (no per-row arrays).
+        // 4a. WholeDictionary path: O(wire_len) memory via `group_out_offsets` (no per-row arrays).
         if flags.anchor_mode == AnchorMode::WholeDictionary {
             let Some(anchors) = anchors else {
                 return Err(CodecError::CorruptBlock {
@@ -535,11 +535,11 @@ impl FrseBlock {
                     ids,
                     group_out_offsets,
                 },
-                wire_bytes: bytes.len() as u64,
+                wire_len: bytes.len() as u64,
             };
-            // Debug-only: `compute_wire_bytes` re-walks the whole block (O(wire bytes)), which
+            // Debug-only: `compute_wire_len` re-walks the whole block (O(wire bytes)), which
             // would double the cost of every parse. `to_bytes` asserts the write-side pair.
-            debug_assert_eq!(block.compute_wire_bytes(), bytes.len() as u64);
+            debug_assert_eq!(block.compute_wire_len(), bytes.len() as u64);
             return Ok(block);
         }
 
@@ -563,11 +563,11 @@ impl FrseBlock {
             symbol_table,
             external_seed_fingerprint,
             data,
-            wire_bytes: bytes.len() as u64,
+            wire_len: bytes.len() as u64,
         };
-        // Debug-only: `compute_wire_bytes` re-walks the whole block (O(wire bytes)), which would
+        // Debug-only: `compute_wire_len` re-walks the whole block (O(wire bytes)), which would
         // double the cost of every parse. `to_bytes` asserts the write-side pair.
-        debug_assert_eq!(block.compute_wire_bytes(), bytes.len() as u64);
+        debug_assert_eq!(block.compute_wire_len(), bytes.len() as u64);
         Ok(block)
     }
 }
@@ -690,12 +690,12 @@ fn write_residuals_wire(
     match residuals {
         ResidualData::Empty => {}
         ResidualData::Symbol {
-            dict,
-            offsets,
+            symbol_table,
+            token_offsets,
             payload,
         } => {
-            write_packed_u32_lens(offsets, out);
-            let raw_len = dict.payload_byte_len(offsets[num_rows] as usize);
+            write_packed_u32_lens(token_offsets, out);
+            let raw_len = symbol_table.payload_byte_len(token_offsets[num_rows] as usize);
             out.write_u32_le(narrow(raw_len));
             out.extend_bytes(&payload[..raw_len]);
         }
@@ -754,15 +754,18 @@ fn read_symbol_table_or_seed(
                 actual: seed.fingerprint(),
             });
         }
-        Ok((Some(Arc::clone(&seed.table)), Some(expected_fingerprint)))
+        Ok((
+            Some(Arc::clone(&seed.symbol_table)),
+            Some(expected_fingerprint),
+        ))
     } else if flags.needs_symbol_table() {
-        let dict = SymbolTable::read_wire(reader)?;
-        if dict.symbol_count == 0 {
+        let symbol_table = SymbolTable::read_wire(reader)?;
+        if symbol_table.symbol_count == 0 {
             return Err(CodecError::CorruptBlock {
                 detail: "SymbolTable required by header flags is empty",
             });
         }
-        Ok((Some(Arc::new(dict)), None))
+        Ok((Some(Arc::new(symbol_table)), None))
     } else {
         Ok((None, None))
     }
@@ -1083,12 +1086,12 @@ fn read_front_coded_anchor_table(
 
     let mut decoded_suffixes = Vec::new();
     let (suffix_src, wire_compressed_buf) = if wire_compressed {
-        let Some(dict) = symbol_table else {
+        let Some(symbol_table) = symbol_table else {
             return Err(CodecError::CorruptBlock {
                 detail: "compressed anchor payload missing SymbolTable",
             });
         };
-        if (total_suffix_bytes as u64) > dict.decoded_bytes_max(wire_len) {
+        if (total_suffix_bytes as u64) > symbol_table.decoded_bytes_max(wire_len) {
             return Err(CodecError::CorruptBlock {
                 detail: "symbol payload decoded length does not match row length",
             });
@@ -1099,7 +1102,7 @@ fn read_front_coded_anchor_table(
                 detail: "anchor table length overflow",
             })?;
         decoded_suffixes.resize(suf_padded, 0);
-        dict.decode_checked(raw_wire, total_suffix_bytes, &mut decoded_suffixes)?;
+        symbol_table.decode_checked(raw_wire, total_suffix_bytes, &mut decoded_suffixes)?;
         (
             &decoded_suffixes[..total_suffix_bytes],
             Some(raw_wire.to_vec()),
@@ -1232,12 +1235,12 @@ pub(super) fn read_anchor_table(
     }
 
     let (data, wire_compressed_buf) = if wire_compressed {
-        let Some(dict) = symbol_table else {
+        let Some(symbol_table) = symbol_table else {
             return Err(CodecError::CorruptBlock {
                 detail: "compressed anchor payload missing SymbolTable",
             });
         };
-        if (raw_anchor_bytes as u64) > dict.decoded_bytes_max(wire_len) {
+        if (raw_anchor_bytes as u64) > symbol_table.decoded_bytes_max(wire_len) {
             return Err(CodecError::CorruptBlock {
                 detail: "symbol payload decoded length does not match row length",
             });
@@ -1248,7 +1251,7 @@ pub(super) fn read_anchor_table(
                 detail: "anchor table length overflow",
             })?;
         let mut buf = vec![0u8; padded];
-        dict.decode_checked(raw_wire, raw_anchor_bytes, &mut buf)?;
+        symbol_table.decode_checked(raw_wire, raw_anchor_bytes, &mut buf)?;
         (buf, Some(raw_wire.to_vec()))
     } else {
         if wire_len != raw_anchor_bytes {
@@ -1409,13 +1412,14 @@ fn read_residual_offsets_and_len(
     let residual_len = |row_idx: usize| layout.residual_len(row_idx);
     match mode {
         ResidualMode::Symbol => {
-            let Some(dict) = symbol_table else {
+            let Some(symbol_table) = symbol_table else {
                 return Err(CodecError::CorruptBlock {
-                    detail: "Sym residual mode present without symbol dictionary",
+                    detail: "Symbol residual mode present without symbol dictionary",
                 });
             };
             let offsets = read_packed_u32_lens(reader, layout.num_rows())?;
-            let expected = dict.checked_payload_byte_len(offsets[layout.num_rows()] as usize)?;
+            let expected =
+                symbol_table.checked_payload_byte_len(offsets[layout.num_rows()] as usize)?;
             Ok((Some(offsets), expected))
         }
         ResidualMode::Nibble16 => {
@@ -1574,18 +1578,23 @@ fn build_validated_residuals(
     let residual_len = |row_idx: usize| layout.residual_len(row_idx);
     match mode {
         ResidualMode::Symbol => {
-            let Some(dict) = symbol_table else {
+            let Some(symbol_table) = symbol_table else {
                 return Err(CodecError::CorruptBlock {
-                    detail: "Sym residual mode present without symbol dictionary",
+                    detail: "Symbol residual mode present without symbol dictionary",
                 });
             };
             let Some(offsets) = offsets_opt else {
                 unreachable!("read_residual_offsets_and_len always returns this mode's row offsets")
             };
-            dict.validate_rows_stream(raw_payload, &offsets, layout.num_rows(), residual_len)?;
+            symbol_table.validate_rows_stream(
+                raw_payload,
+                &offsets,
+                layout.num_rows(),
+                residual_len,
+            )?;
             Ok(ResidualData::Symbol {
-                dict: Arc::clone(dict),
-                offsets,
+                symbol_table: Arc::clone(symbol_table),
+                token_offsets: offsets,
                 payload: copy_padded_payload(raw_payload),
             })
         }

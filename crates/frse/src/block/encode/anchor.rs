@@ -23,12 +23,12 @@ use crate::codecs::mini_block::{GroupKind, MINI_BLOCK_ROWS, MiniBlockIds};
 use crate::codecs::radix::{Radix64Candidate, RadixSample, discover_radix64_sample};
 use crate::codecs::symbol::{SymbolScratchSlot, SymbolTable};
 use crate::config::{
-    DECODE_BUFFER_PADDING, WHOLE_DICT_FALLBACK_MIN_ROWS, WHOLE_DICT_MAX_ANCHOR_BYTES,
-    WHOLE_DICT_MAX_DISTINCT_PCT,
+    DECODE_BUFFER_PADDING, WHOLE_DICTIONARY_ANCHOR_BYTES_MAX,
+    WHOLE_DICTIONARY_DISTINCT_PERCENT_MAX, WHOLE_DICTIONARY_FALLBACK_ROWS_MIN,
 };
 use crate::util::bytes::lcp_len;
 use crate::util::input::RowSource;
-use crate::util::wire::{packed_u32_slice_wire_bytes, write_packed_u32_slice};
+use crate::util::wire::{packed_u32_slice_wire_len, write_packed_u32_slice};
 use crate::util::{narrow, shrink_if_oversized};
 
 /// Zero-allocation `RowSource` view of `Stride8Prefix` residuals (`&rows.row(i)[prefix_lens[i]..]`).
@@ -185,8 +185,8 @@ impl FrseBlock {
         rows: &R,
     ) -> Option<WholeDictionaryDedup> {
         let num_rows = rows.len();
-        let max_distinct = if num_rows >= WHOLE_DICT_FALLBACK_MIN_ROWS {
-            (num_rows * WHOLE_DICT_MAX_DISTINCT_PCT) / 100
+        let max_distinct = if num_rows >= WHOLE_DICTIONARY_FALLBACK_ROWS_MIN {
+            (num_rows * WHOLE_DICTIONARY_DISTINCT_PERCENT_MAX) / 100
         } else {
             usize::MAX
         };
@@ -233,8 +233,8 @@ impl FrseBlock {
                 let next_distinct = anchor_offsets.len();
                 if next_distinct > max_distinct
                     // Cannot overflow: both lengths are within the `u32` block byte limit.
-                    || (next_distinct >= WHOLE_DICT_FALLBACK_MIN_ROWS
-                        && anchor_data.len() + row.len() > WHOLE_DICT_MAX_ANCHOR_BYTES)
+                    || (next_distinct >= WHOLE_DICTIONARY_FALLBACK_ROWS_MIN
+                        && anchor_data.len() + row.len() > WHOLE_DICTIONARY_ANCHOR_BYTES_MAX)
                 {
                     return None;
                 }
@@ -288,29 +288,29 @@ impl FrseBlock {
         group_out_offsets.push(0u32);
         let mut running_bytes = 0u32;
         for group_idx in 0..group_count {
-            let base = group_idx * MINI_BLOCK_ROWS;
-            let count = (num_rows - base).min(MINI_BLOCK_ROWS);
+            let base_row = group_idx * MINI_BLOCK_ROWS;
+            let group_row_count = (num_rows - base_row).min(MINI_BLOCK_ROWS);
             match mini_ids.group_kind(group_idx) {
                 GroupKind::Constant(const_id) => {
                     let entry_len =
                         anchor_offsets[const_id as usize + 1] - anchor_offsets[const_id as usize];
-                    running_bytes += entry_len * narrow::<u32, _>(count);
+                    running_bytes += entry_len * narrow::<u32, _>(group_row_count);
                 }
                 GroupKind::Sparse { base_id, exc_mask } => {
                     let exc_count = exc_mask.count_ones() as usize;
                     let base_len =
                         anchor_offsets[base_id as usize + 1] - anchor_offsets[base_id as usize];
-                    running_bytes += base_len * narrow::<u32, _>(count - exc_count);
+                    running_bytes += base_len * narrow::<u32, _>(group_row_count - exc_count);
                     let mut mask = exc_mask;
                     while mask != 0 {
                         let lane = mask.trailing_zeros() as usize;
-                        let anchor_id = ids[base + lane] as usize;
+                        let anchor_id = ids[base_row + lane] as usize;
                         running_bytes += anchor_offsets[anchor_id + 1] - anchor_offsets[anchor_id];
                         mask &= mask - 1;
                     }
                 }
                 GroupKind::Packed => {
-                    for &anchor_id in &ids[base..base + count] {
+                    for &anchor_id in &ids[base_row..base_row + group_row_count] {
                         running_bytes += anchor_offsets[anchor_id as usize + 1]
                             - anchor_offsets[anchor_id as usize];
                     }
@@ -334,7 +334,7 @@ impl FrseBlock {
         let compressed_anchors =
             compress_whole_dictionary_anchors(&anchor_data, &anchor_slices, settings, scratch);
         let mut wire_compressed = compressed_anchors.wire_compressed;
-        let final_dict = compressed_anchors.symbol_table;
+        let final_symbol_table = compressed_anchors.symbol_table;
         let final_seed_fingerprint = compressed_anchors.seed_fingerprint;
         let front_coded_lcp_wire = compressed_anchors.front_coded_lcp_wire;
         drop(anchor_slices);
@@ -367,16 +367,16 @@ impl FrseBlock {
             null_count,
             has_checksum: settings.config.checksum,
             zone_map: OnceLock::new(),
-            symbol_table: final_dict,
+            symbol_table: final_symbol_table,
             external_seed_fingerprint: final_seed_fingerprint,
             data: BlockData::WholeDictionary {
                 anchors,
                 ids: mini_ids,
                 group_out_offsets,
             },
-            wire_bytes: 0,
+            wire_len: 0,
         };
-        block.wire_bytes = block.compute_wire_bytes();
+        block.wire_len = block.compute_wire_len();
         Ok(block)
     }
 
@@ -398,10 +398,10 @@ impl FrseBlock {
         let mut total_residual_bytes = 0usize;
 
         for group_idx in 0..anchor_count {
-            let base = group_idx * STRIDE8_ROWS;
-            let end = (base + STRIDE8_ROWS).min(num_rows);
+            let base_row = group_idx * STRIDE8_ROWS;
+            let end = (base_row + STRIDE8_ROWS).min(num_rows);
             let mut anchor: &[u8] = &[];
-            for row_idx in base..end {
+            for row_idx in base_row..end {
                 if rows.is_valid(row_idx) {
                     anchor = rows.row(row_idx);
                     break;
@@ -411,7 +411,7 @@ impl FrseBlock {
             anchor_offsets.push(narrow(anchor_data.len()));
             max_anchor_len = max_anchor_len.max(anchor.len());
 
-            for row_idx in base..end {
+            for row_idx in base_row..end {
                 if !rows.is_valid(row_idx) {
                     prefix_lens.push(0u16);
                     continue;
@@ -434,7 +434,7 @@ impl FrseBlock {
             anchors:
                 AnchorCompression {
                     mut wire_compressed,
-                    symbol_table: final_dict,
+                    symbol_table: final_symbol_table,
                     seed_fingerprint: final_seed_fingerprint,
                 },
         } = encode_prefix_frame_payload(
@@ -476,16 +476,16 @@ impl FrseBlock {
             null_count,
             has_checksum: settings.config.checksum,
             zone_map: OnceLock::new(),
-            symbol_table: final_dict,
+            symbol_table: final_symbol_table,
             external_seed_fingerprint: final_seed_fingerprint,
             data: BlockData::Framed {
                 prefix: Some(prefix),
                 row_out_offsets,
                 residuals: residual_data,
             },
-            wire_bytes: 0,
+            wire_len: 0,
         };
-        block.wire_bytes = block.compute_wire_bytes();
+        block.wire_len = block.compute_wire_len();
         block
     }
 
@@ -559,7 +559,7 @@ impl FrseBlock {
             anchors:
                 AnchorCompression {
                     mut wire_compressed,
-                    symbol_table: final_dict,
+                    symbol_table: final_symbol_table,
                     seed_fingerprint: final_seed_fingerprint,
                 },
         } = encode_prefix_frame_payload(
@@ -601,16 +601,16 @@ impl FrseBlock {
             null_count,
             has_checksum: settings.config.checksum,
             zone_map: OnceLock::new(),
-            symbol_table: final_dict,
+            symbol_table: final_symbol_table,
             external_seed_fingerprint: final_seed_fingerprint,
             data: BlockData::Framed {
                 prefix: Some(prefix),
                 row_out_offsets,
                 residuals: residual_data,
             },
-            wire_bytes: 0,
+            wire_len: 0,
         };
-        block.wire_bytes = block.compute_wire_bytes();
+        block.wire_len = block.compute_wire_len();
         block
     }
 }
@@ -694,7 +694,7 @@ fn encode_prefix_frame_payload<'a, R: RowSource<'a>>(
     }
 
     let choice = match trained_symbol {
-        Some((dict, encoder)) => SymbolChoice::Trained(dict, encoder),
+        Some((symbol_table, encoder)) => SymbolChoice::Trained(symbol_table, encoder),
         None => select_symbol_table(residuals, &anchor_slices, settings, scratch.as_deref_mut()),
     };
 
@@ -709,18 +709,18 @@ fn encode_prefix_frame_payload<'a, R: RowSource<'a>>(
     );
 
     let residuals_use_sym = matches!(residual_data, ResidualData::Symbol { .. });
-    let anchor_dict_cost = if residuals_use_sym {
+    let anchor_symbol_table_cost = if residuals_use_sym {
         0
     } else {
         choice.wire_overhead()
     };
-    let wire_compressed = if choice.table().symbol_count > 0
+    let wire_compressed = if choice.symbol_table().symbol_count > 0
         && !anchor_data.is_empty()
         && choice.encoder().covers_all_bytes(anchor_data)
     {
         let mut compressed = Vec::with_capacity(anchor_data.len());
         choice.encoder().encode(anchor_data, &mut compressed);
-        if anchor_dict_cost + compressed.len() < anchor_data.len() {
+        if anchor_symbol_table_cost + compressed.len() < anchor_data.len() {
             shrink_if_oversized(&mut compressed);
             Some(compressed)
         } else {
@@ -731,7 +731,7 @@ fn encode_prefix_frame_payload<'a, R: RowSource<'a>>(
     };
 
     let uses_sym = wire_compressed.is_some() || residuals_use_sym;
-    let final_dict = uses_sym.then(|| choice.table_arc());
+    let final_symbol_table = uses_sym.then(|| choice.symbol_table_arc());
     let final_seed_fingerprint = if uses_sym {
         choice.seed_fingerprint()
     } else {
@@ -741,7 +741,7 @@ fn encode_prefix_frame_payload<'a, R: RowSource<'a>>(
         residuals: residual_data,
         anchors: AnchorCompression {
             wire_compressed,
-            symbol_table: final_dict,
+            symbol_table: final_symbol_table,
             seed_fingerprint: final_seed_fingerprint,
         },
     }
@@ -750,7 +750,7 @@ fn encode_prefix_frame_payload<'a, R: RowSource<'a>>(
 /// Compress strictly sorted `WholeDictionary` anchors, applying wire-only front-coding
 /// (`EXT_ANCHOR_FRONT_CODED`) before optional `SymbolTable` compression whenever adjacent shared
 /// prefixes strictly reduce total wire bytes.
-struct WholeDictAnchorCompression {
+struct WholeDictionaryAnchorCompression {
     wire_compressed: Option<Vec<u8>>,
     symbol_table: Option<Arc<SymbolTable>>,
     seed_fingerprint: Option<u128>,
@@ -762,7 +762,7 @@ fn compress_whole_dictionary_anchors(
     anchor_slices: &[&[u8]],
     settings: EncodeSettings<'_>,
     scratch: Option<&mut SymbolScratchSlot>,
-) -> WholeDictAnchorCompression {
+) -> WholeDictionaryAnchorCompression {
     let distinct = anchor_slices.len();
     if distinct < 2 || anchor_data.is_empty() {
         let AnchorCompression {
@@ -770,7 +770,7 @@ fn compress_whole_dictionary_anchors(
             symbol_table,
             seed_fingerprint,
         } = compress_anchors_standalone(anchor_data, anchor_slices, settings, scratch);
-        return WholeDictAnchorCompression {
+        return WholeDictionaryAnchorCompression {
             wire_compressed,
             symbol_table,
             seed_fingerprint,
@@ -785,14 +785,14 @@ fn compress_whole_dictionary_anchors(
         lcp_lens.push(narrow(shared));
         total_lcp += shared;
     }
-    let lcp_wire_bytes = packed_u32_slice_wire_bytes(&lcp_lens);
+    let lcp_wire_bytes = packed_u32_slice_wire_len(&lcp_lens);
     if total_lcp <= lcp_wire_bytes {
         let AnchorCompression {
             wire_compressed,
             symbol_table,
             seed_fingerprint,
         } = compress_anchors_standalone(anchor_data, anchor_slices, settings, scratch);
-        return WholeDictAnchorCompression {
+        return WholeDictionaryAnchorCompression {
             wire_compressed,
             symbol_table,
             seed_fingerprint,
@@ -825,7 +825,7 @@ fn compress_whole_dictionary_anchors(
             symbol_table,
             seed_fingerprint,
         } = compress_anchors_standalone(&suffix_data, &suffix_slices, settings, scratch);
-        return WholeDictAnchorCompression {
+        return WholeDictionaryAnchorCompression {
             wire_compressed,
             symbol_table,
             seed_fingerprint,
@@ -842,13 +842,13 @@ fn compress_whole_dictionary_anchors(
         seed_fingerprint,
     } = compress_anchors_standalone(anchor_data, anchor_slices, settings, scratch);
     if let (Some(compressed), Some(table)) = (&wire_compressed, &symbol_table) {
-        let dict_overhead = if seed_fingerprint.is_some() {
+        let symbol_table_overhead = if seed_fingerprint.is_some() {
             16
         } else {
-            table.wire_bytes()
+            table.wire_len()
         };
-        if dict_overhead + compressed.len() < front_coded_raw_wire {
-            return WholeDictAnchorCompression {
+        if symbol_table_overhead + compressed.len() < front_coded_raw_wire {
+            return WholeDictionaryAnchorCompression {
                 wire_compressed,
                 symbol_table,
                 seed_fingerprint,
@@ -856,7 +856,7 @@ fn compress_whole_dictionary_anchors(
             };
         }
     }
-    WholeDictAnchorCompression {
+    WholeDictionaryAnchorCompression {
         wire_compressed: None,
         symbol_table: None,
         seed_fingerprint: None,
@@ -876,17 +876,17 @@ fn compress_anchors_standalone(
     if anchor_data.is_empty() {
         return AnchorCompression::default();
     }
-    if let Some(seed_dict) = settings.seed {
-        let encoder = seed_dict.encoder();
-        if seed_dict.table.symbol_count > 0 && encoder.covers_all_bytes(anchor_data) {
+    if let Some(seed_dictionary) = settings.seed {
+        let encoder = seed_dictionary.encoder();
+        if seed_dictionary.symbol_table.symbol_count > 0 && encoder.covers_all_bytes(anchor_data) {
             let mut compressed = Vec::with_capacity(anchor_data.len());
             encoder.encode(anchor_data, &mut compressed);
             return if 16 + compressed.len() < anchor_data.len() {
                 shrink_if_oversized(&mut compressed);
                 AnchorCompression {
                     wire_compressed: Some(compressed),
-                    symbol_table: Some(Arc::clone(&seed_dict.table)),
-                    seed_fingerprint: Some(seed_dict.fingerprint()),
+                    symbol_table: Some(Arc::clone(&seed_dictionary.symbol_table)),
+                    seed_fingerprint: Some(seed_dictionary.fingerprint()),
                 }
             } else {
                 AnchorCompression::default()
@@ -896,15 +896,16 @@ fn compress_anchors_standalone(
     if anchor_data.len() < 128 {
         return AnchorCompression::default();
     }
-    let (dict, encoder) = SymbolTable::train_scaled(&anchor_slices, 0, settings.config, scratch);
-    if dict.symbol_count > 0 {
+    let (symbol_table, encoder) =
+        SymbolTable::train_scaled(&anchor_slices, 0, settings.config, scratch);
+    if symbol_table.symbol_count > 0 {
         let mut compressed = Vec::with_capacity(anchor_data.len());
         encoder.encode(anchor_data, &mut compressed);
-        if dict.wire_bytes() + compressed.len() < anchor_data.len() {
+        if symbol_table.wire_len() + compressed.len() < anchor_data.len() {
             shrink_if_oversized(&mut compressed);
             return AnchorCompression {
                 wire_compressed: Some(compressed),
-                symbol_table: Some(dict),
+                symbol_table: Some(symbol_table),
                 seed_fingerprint: None,
             };
         }

@@ -141,7 +141,7 @@ pub(crate) fn radix64_beats_ceiling<'a, R: RowSource<'a>>(
     let exception_wire = if exception_ids.is_empty() {
         0
     } else {
-        RadixExceptions::wire_bytes_of(&exception_ids, &exception_offsets, exception_data_bytes)
+        RadixExceptions::wire_len_of(&exception_ids, &exception_offsets, exception_data_bytes)
     };
     payload_bytes + 64 + exception_wire < ceiling_bytes
 }
@@ -208,7 +208,7 @@ pub(crate) fn encode_with_pfor_exceptions<'a, R: RowSource<'a>>(
             data: exception_data,
         }))
     };
-    let exception_wire = exceptions.as_deref().map_or(0, RadixExceptions::wire_bytes);
+    let exception_wire = exceptions.as_deref().map_or(0, RadixExceptions::wire_len);
     if payload.len() + meta_bytes + exception_wire >= ceiling_bytes {
         return None;
     }

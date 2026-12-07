@@ -460,7 +460,7 @@ Output buffer `out`:
           (4x memory-level parallelism, zero data hazards between quarters)
 ```
 
-This 4-quarter pattern runs across **all** major decode paths: `WholeDict`, `Direct + Sym (U8/U12)`, `Direct + Nibble16 / SkeletonNibble16 / Radix64`, and `PrefixFrame + Sym (U8/U12)`.
+This 4-quarter pattern runs across **all** major decode paths: `WholeDict`, `Direct + Symbol (U8/U12)`, `Direct + Nibble16 / SkeletonNibble16 / Radix64`, and `PrefixFrame + Symbol (U8/U12)`.
 
 #### 2. Overlapping Fixed-Width SIMD Over-Stores ("Store 16, Advance by `len`")
 When decoding a `Sym` token of length 1..16 (or copying a `WholeDict` anchor or prefix), branching on length or calling variable-size `memcpy` is slow. Instead, `out` is allocated with `+64B` tail padding and every token executes a **single unconditional 16-byte SIMD store**:
@@ -519,7 +519,7 @@ Instead of unpacking nibbles or 6-bit fields character-by-character, all three r
 Random access takes a specialized low-latency path rather than reusing the bulk 4-quarter machinery:
 
 1. **`WholeDict`:** 1 branchless `MiniBlockIds::get(row_id)` lookup (`g = row_id >> 6`; either constant or single `u64` unaligned shift-and-mask) + 1 padded copy from `anchors.data`.
-2. **`Direct + Sym` ultra-fast path:** Skips even loading `row_lens`; reads `[offsets[row_id]..offsets[row_id + 1]]` and runs `dict.decode_ra_tokens` directly into `dst`.
+2. **`Direct + Symbol` ultra-fast path:** Skips even loading `row_lens`; reads `[offsets[row_id]..offsets[row_id + 1]]` and runs `dict.decode_ra_tokens` directly into `dst`.
 3. **`PrefixFrame + Residual`:** Copies the prefix in 1 hop (`anchor_id = row_id >> 3` or `row_anchors[row_id]`), then decodes only `payload[offsets[row_id]..offsets[row_id + 1]]` into `&mut dst[plen..]`.
 4. **Zero-overhead radix exceptions on clean rows:** Random access only performs the `O(log k)` binary search in `RadixExceptions` when `ps == pe` — non-exception rows never touch the exception table.
 

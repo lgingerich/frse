@@ -242,7 +242,7 @@ fn explicit_codec_scratch_and_tls_release_are_bit_exact() {
 }
 
 /// 1.F (review fix): `CodecScratch` allocates its internal buffers lazily only when a `Symbol`
-/// encode or 2-pass `PrefixFrame + Sym` decode actually runs.
+/// encode or 2-pass `PrefixFrame + Symbol` decode actually runs.
 #[test]
 fn codec_scratch_allocates_lazily_only_on_first_use() {
     let mut scratch = CodecScratch::new();
@@ -267,7 +267,7 @@ fn codec_scratch_allocates_lazily_only_on_first_use() {
     assert!(format!("{scratch:?}").contains("symbol_allocated: false"));
     assert!(format!("{scratch:?}").contains("prefix_decode_allocated: false"));
 
-    // SortedUrls uses Stride8Prefix + Sym -> lazily allocates both buffers on demand.
+    // SortedUrls uses Stride8Prefix + Symbol -> lazily allocates both buffers on demand.
     let urls = generate_column(Regime::SortedUrls, 64 * 1024);
     let url_rows = urls.rows();
     let url_block = codec.encode_with_scratch(&url_rows, &mut scratch).unwrap();
@@ -594,7 +594,7 @@ fn whole_dict_filter_eq_encoded_blocks_across_bit_widths() {
     }
 }
 
-/// 2.D: New `filter_eq` fast anchor/first-token verdict paths on `PrefixDictionary` and `Direct + Sym`
+/// 2.D: New `filter_eq` fast anchor/first-token verdict paths on `PrefixDictionary` and `Direct + Symbol`
 /// (`U8` and `U12`), including empty rows, exact anchor/single-token matches with longer prefix
 /// siblings, multi-token ties, and all-Reject early exits.
 #[test]
@@ -649,7 +649,7 @@ fn filter_eq_prefix_dict_and_direct_sym_early_verdicts() {
         );
     }
 
-    // 2. Direct + Sym (`U8` and `U12`): rich 500-word vocabulary over 3500 rows so U12 beats U8.
+    // 2. Direct + Symbol (`U8` and `U12`): rich 500-word vocabulary over 3500 rows so U12 beats U8.
     const ASCII: &[u8] =
         b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!@#$%^&*()-_=+[]{}|;:',.<>?/~`";
     let sym_vocab: Vec<String> = (0..500usize)

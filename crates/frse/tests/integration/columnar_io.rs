@@ -253,7 +253,7 @@ fn build_diverse_blocks() -> Vec<TestBlock> {
         blocks.push(("Direct/Radix64", block, expected));
     }
 
-    // 5. PrefixDictionary + Sym (nullable).
+    // 5. PrefixDictionary + Symbol (nullable).
     {
         let prefixes = [
             "arn:aws:s3:::prod-analytics-warehouse-us-east-1/events/",
@@ -282,7 +282,7 @@ fn build_diverse_blocks() -> Vec<TestBlock> {
         blocks.push(("PrefixDictionary/Sym", block, expected));
     }
 
-    // 6. Stride8Prefix + Sym (nullable, > 1200 rows for 1024-row batch range testing).
+    // 6. Stride8Prefix + Symbol (nullable, > 1200 rows for 1024-row batch range testing).
     {
         let storage: Vec<Vec<u8>> = (0..1300usize)
             .map(|row_idx| {

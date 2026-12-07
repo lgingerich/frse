@@ -493,7 +493,7 @@ fn nullable_all_anchor_and_residual_modes_and_null_vs_empty() {
         verify_nullable_block_full(&block, &expected, "direct_raw_nullable");
     }
 
-    // 5. Direct + Sym (U8 and U12) with sparse & dense NULLs.
+    // 5. Direct + Symbol (U8 and U12) with sparse & dense NULLs.
     {
         let words = [
             "distributed",
@@ -535,7 +535,7 @@ fn nullable_all_anchor_and_residual_modes_and_null_vs_empty() {
         verify_nullable_block_full(&block, &expected, "direct_sym_nullable");
     }
 
-    // 6. PrefixDictionary + Sym with NULLs + "".
+    // 6. PrefixDictionary + Symbol with NULLs + "".
     {
         let prefixes = [
             "arn:aws:s3:::prod-analytics-warehouse-us-east-1/events/",
@@ -569,7 +569,7 @@ fn nullable_all_anchor_and_residual_modes_and_null_vs_empty() {
         verify_nullable_block_full(&block, &expected, "prefix_dict_nullable");
     }
 
-    // 7. Stride8Prefix + Sym with NULLs (including NULL at group anchor row row_idx % 8 == 0!).
+    // 7. Stride8Prefix + Symbol with NULLs (including NULL at group anchor row row_idx % 8 == 0!).
     {
         let storage: Vec<Vec<u8>> = (0..640usize)
             .map(|row_idx| {

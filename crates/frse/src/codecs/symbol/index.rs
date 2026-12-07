@@ -5,7 +5,7 @@
 
 use std::cmp::Reverse;
 
-use super::{LEN_MASK, MAX_SYMS, SymbolTable};
+use super::{LEN_MASK, SYMBOLS_MAX, SymbolTable};
 use crate::util::narrow;
 
 /// One 16-byte hash slot inside a 64-byte 4-way cache-line bucket (`[HashSlot; 4]`).
@@ -70,8 +70,8 @@ pub(super) struct PhraseSpan {
 }
 
 impl PhraseSpan {
-    /// Panics if `len` exceeds a `u8` or `offset` a `u32`: phrases are at most `MAX_PHRASE_LEN`
-    /// bytes, and the flat phrase bytes hold at most `MAX_SYMS` phrases.
+    /// Panics if `len` exceeds a `u8` or `offset` a `u32`: phrases are at most `PHRASE_LEN_MAX`
+    /// bytes, and the flat phrase bytes hold at most `SYMBOLS_MAX` phrases.
     #[inline]
     pub(super) fn new(offset: usize, len: usize) -> Self {
         Self {
@@ -100,7 +100,7 @@ impl PhraseSpan {
 /// Compact L1d-resident open-addressed 2-byte LUT (`(key16 << 16) | code16`, `u32::MAX` = empty).
 #[derive(Debug, Clone)]
 pub(super) struct Short2Map {
-    table: Vec<u32>,
+    slots: Vec<u32>,
     /// `capacity - 1`; the capacity is a power of two of at most 8192.
     mask: u32,
     shift: u32,
@@ -109,7 +109,7 @@ pub(super) struct Short2Map {
 impl Short2Map {
     pub(super) fn empty() -> Self {
         Self {
-            table: vec![u32::MAX],
+            slots: vec![u32::MAX],
             mask: 0,
             shift: 0,
         }
@@ -120,36 +120,36 @@ impl Short2Map {
             return Self::empty();
         }
         let capacity = (entries.len() * 4).next_power_of_two().clamp(64, 8192);
-        // At most `MAX_SYMS` entries against a capacity of at least `min(4 * entries, 8192)`
+        // At most `SYMBOLS_MAX` entries against a capacity of at least `min(4 * entries, 8192)`
         // leaves an empty slot, which bounds every probe sequence in `build` and `get`.
         assert!(
             entries.len() < capacity,
-            "at most MAX_SYMS 2-byte symbols always leave an empty Short2Map slot"
+            "at most SYMBOLS_MAX 2-byte symbols always leave an empty Short2Map slot"
         );
         let mask: u32 = narrow(capacity - 1);
         let shift = 32 - capacity.trailing_zeros();
-        let mut table = vec![u32::MAX; capacity];
+        let mut slots = vec![u32::MAX; capacity];
         'entries: for &(key16, code) in entries {
             let key = u32::from(key16);
             let mut slot_idx = ((key.wrapping_mul(0x9E37_79B1) >> shift) & mask) as usize;
             for _ in 0..capacity {
-                let current = table[slot_idx];
+                let current = slots[slot_idx];
                 if current == u32::MAX || (current >> 16) == key {
-                    table[slot_idx] = (key << 16) | u32::from(code);
+                    slots[slot_idx] = (key << 16) | u32::from(code);
                     continue 'entries;
                 }
                 slot_idx = (slot_idx + 1) & mask as usize;
             }
             unreachable!("Short2Map always has an empty slot (asserted above)");
         }
-        Self { table, mask, shift }
+        Self { slots, mask, shift }
     }
 
     #[inline(always)]
     pub(super) fn get(&self, key16: u32) -> u16 {
         let mut slot_idx = ((key16.wrapping_mul(0x9E37_79B1) >> self.shift) & self.mask) as usize;
-        for _ in 0..self.table.len() {
-            let entry = self.table[slot_idx];
+        for _ in 0..self.slots.len() {
+            let entry = self.slots[slot_idx];
             if entry == u32::MAX {
                 return u16::MAX;
             }
@@ -178,7 +178,7 @@ impl IndexScratch {
             short2: vec![u16::MAX; 65_536],
             used2: Vec::with_capacity(1024),
             used3: Vec::with_capacity(2048),
-            long_symbols: Vec::with_capacity(MAX_SYMS),
+            long_symbols: Vec::with_capacity(SYMBOLS_MAX),
             overflow_pending: Vec::with_capacity(512),
         }
     }
@@ -241,19 +241,22 @@ impl PhraseIndex {
     }
 
     /// Build a fresh `PhraseIndex` directly from a finalized [`SymbolTable`]'s `table16` entries.
-    pub(super) fn build_from_table(dict: &SymbolTable, long_symbols: &mut [(u8, u16)]) -> Self {
-        let bucket_count: usize = if dict.symbol_count <= 256 {
+    pub(super) fn build_from_symbol_table(
+        symbol_table: &SymbolTable,
+        long_symbols: &mut [(u8, u16)],
+    ) -> Self {
+        let bucket_count: usize = if symbol_table.symbol_count <= 256 {
             512
-        } else if dict.symbol_count <= 1024 {
+        } else if symbol_table.symbol_count <= 1024 {
             2048
         } else {
-            MAX_SYMS
+            SYMBOLS_MAX
         };
         let mut index = Self::with_buckets(bucket_count);
         let mut overflow_pending = Vec::new();
         long_symbols.sort_unstable_by_key(|entry| Reverse(entry.0));
         for &(len_u8, code) in long_symbols.iter() {
-            let phrase = dict.phrase(usize::from(code));
+            let phrase = symbol_table.phrase(usize::from(code));
             let word = read_le_prefix8(phrase);
             index.insert_slot(
                 HashSlot {
@@ -291,7 +294,7 @@ impl PhraseIndex {
         scratch.overflow_pending.clear();
 
         for (id, span) in symbol_slices.iter().enumerate() {
-            // The trainer holds at most `MAX_SYMS` phrases, so ids fit a `u16` code.
+            // The trainer holds at most `SYMBOLS_MAX` phrases, so ids fit a `u16` code.
             let code: u16 = narrow(id);
             if span.len == 2 {
                 let phrase = span.bytes(table_bytes);

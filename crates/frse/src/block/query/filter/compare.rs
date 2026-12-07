@@ -332,14 +332,14 @@ impl FrseBlock {
                     let anchor_lcp = lcp_len(anchor_slice, bound);
                     let base_row = group_idx * STRIDE8_ROWS;
                     let end_row = (base_row + STRIDE8_ROWS).min(self.num_rows as usize);
-                    for (row_offset, &prefix_len_u8) in
+                    for (row_offset, &row_prefix_len) in
                         prefix_lens[base_row..end_row].iter().enumerate()
                     {
                         let row_idx = base_row + row_offset;
                         if !active_rows.contains(row_idx) {
                             continue;
                         }
-                        let prefix_len = usize::from(prefix_len_u8);
+                        let prefix_len = usize::from(row_prefix_len);
                         let matched = if anchor_lcp < anchor_slice.len() && anchor_lcp < bound.len()
                         {
                             if prefix_len > anchor_lcp {
@@ -450,18 +450,18 @@ impl FrseBlock {
                 });
             }
             ResidualData::Symbol {
-                dict,
-                offsets,
+                symbol_table,
+                token_offsets,
                 payload,
             } => {
                 let verdicts = match op {
-                    RangeOp::Lt => dict.build_lt_verdicts(bound),
-                    RangeOp::Le => dict.build_le_verdicts(bound),
-                    RangeOp::Gt => dict.build_gt_verdicts(bound),
-                    RangeOp::Ge => dict.build_ge_verdicts(bound),
+                    RangeOp::Lt => symbol_table.build_lt_verdicts(bound),
+                    RangeOp::Le => symbol_table.build_le_verdicts(bound),
+                    RangeOp::Gt => symbol_table.build_gt_verdicts(bound),
+                    RangeOp::Ge => symbol_table.build_ge_verdicts(bound),
                 };
                 scan_symbol_verdicts(
-                    SymbolStream::new(dict, offsets, payload),
+                    SymbolStream::new(symbol_table, token_offsets, payload),
                     &verdicts,
                     active_rows,
                     false,
@@ -469,7 +469,7 @@ impl FrseBlock {
                     |row_idx| (row_len(row_out_offsets, row_idx) == 0).then_some(less_matches),
                     |token_start, token_end| {
                         op.matches(symbol_early_exit_compare(
-                            dict,
+                            symbol_table,
                             payload,
                             token_start,
                             token_end,
@@ -640,7 +640,7 @@ fn filter_compare_direct_skeleton(
             let first_row_byte = if first_is_const {
                 const_first_byte
             } else {
-                alphabet.table[usize::from(payload[payload_start] & 0x0F)]
+                alphabet.digit_bytes[usize::from(payload[payload_start] & 0x0F)]
             };
             let matched = match first_row_byte.cmp(&first_bound_byte) {
                 Ordering::Less => less_matches,

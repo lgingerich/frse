@@ -417,7 +417,7 @@ fn rejects_oom_and_overflow_bombs() {
         })
     );
 
-    // 2. Direct Sym block claiming 10_000 symbols (> MAX_SYMS = 4096).
+    // 2. Direct Sym block claiming 10_000 symbols (> SYMBOLS_MAX = 4096).
     let mut sym_bomb = Vec::new();
     push_header(
         &mut sym_bomb,
@@ -1091,7 +1091,7 @@ fn rejects_reserved_ext_flags_and_non_canonical_mini_block_alphabet_skeleton() {
 
 /// `row_eq` must compare decoded row content even when an adversarial/non-greedy `Symbol` wire
 /// spells the same bytes with different valid symbol sequences (both `U8` and `U12`, including
-/// mixed token-offset parity and `PrefixDictionary + Sym`).
+/// mixed token-offset parity and `PrefixDictionary + Symbol`).
 #[test]
 fn row_eq_handles_non_canonical_sym_tokenizations() {
     // 6-symbol dictionary with overlapping phrases:
@@ -1205,7 +1205,7 @@ fn row_eq_handles_non_canonical_sym_tokenizations() {
         }
     }
 
-    // PrefixDictionary + Sym (U8) with shared prefix "pre_" and differently tokenized residuals:
+    // PrefixDictionary + Symbol (U8) with shared prefix "pre_" and differently tokenized residuals:
     //   0: "pre_abc" -> anchor 1 ("pre_") + [3 ("ab"), 2 ("c")]
     //   1: "pre_abc" -> anchor 1 ("pre_") + [0 ("a"), 4 ("bc")]
     //   2: "pre_abd" -> anchor 1 ("pre_") + [3 ("ab"), 5 ("d")]

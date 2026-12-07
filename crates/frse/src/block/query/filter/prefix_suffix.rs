@@ -102,14 +102,14 @@ impl FrseBlock {
                     let base_row = group_idx * STRIDE8_ROWS;
                     let end_row = (base_row + STRIDE8_ROWS).min(self.num_rows as usize);
                     let anchor_lcp = lcp_len(prefix_frame.anchors.slice(group_idx), prefix_needle);
-                    for (row_offset, &prefix_len_u8) in
+                    for (row_offset, &row_prefix_len) in
                         prefix_lens[base_row..end_row].iter().enumerate()
                     {
                         let row_idx = base_row + row_offset;
                         if !active_rows.contains(row_idx) {
                             continue;
                         }
-                        let prefix_len = usize::from(prefix_len_u8);
+                        let prefix_len = usize::from(row_prefix_len);
                         if anchor_lcp >= prefix_needle.len() && prefix_len >= prefix_needle.len() {
                             set_bit(output_bitmap, row_idx);
                         } else if anchor_lcp < prefix_len && anchor_lcp < prefix_needle.len() {
@@ -144,7 +144,7 @@ impl FrseBlock {
                         Verdict::Reject
                     };
                 }
-                let prefix_len = prefix_needle.len();
+                let needle_len = prefix_needle.len();
                 // Bind the slice once: `set_bit` stores may alias the `Vec` header, which would
                 // otherwise force a header reload per row.
                 let row_anchors = row_anchors.as_slice();
@@ -153,7 +153,7 @@ impl FrseBlock {
                         Verdict::Reject => {}
                         Verdict::Accept => set_bit(output_bitmap, row_idx),
                         Verdict::Undecided => {
-                            if row_len(row_out_offsets, row_idx) >= prefix_len
+                            if row_len(row_out_offsets, row_idx) >= needle_len
                                 && self.starts_with_valid_buf(row_idx, prefix_needle, &mut row_buf)
                             {
                                 set_bit(output_bitmap, row_idx);
@@ -173,7 +173,7 @@ impl FrseBlock {
         active_rows: ActiveRows<'_>,
         output_bitmap: &mut [u64],
     ) {
-        let prefix_len = prefix_needle.len();
+        let needle_len = prefix_needle.len();
         match residuals {
             ResidualData::Empty => {}
             ResidualData::Raw { offsets, payload } => {
@@ -187,21 +187,21 @@ impl FrseBlock {
                 });
             }
             ResidualData::Symbol {
-                dict,
-                offsets,
+                symbol_table,
+                token_offsets,
                 payload,
             } => {
-                let verdicts = dict.build_prefix_verdicts(prefix_needle);
+                let verdicts = symbol_table.build_prefix_verdicts(prefix_needle);
                 scan_symbol_verdicts(
-                    SymbolStream::new(dict, offsets, payload),
+                    SymbolStream::new(symbol_table, token_offsets, payload),
                     &verdicts,
                     active_rows,
                     false,
                     output_bitmap,
-                    |row_idx| (row_len(row_out_offsets, row_idx) < prefix_len).then_some(false),
+                    |row_idx| (row_len(row_out_offsets, row_idx) < needle_len).then_some(false),
                     |token_start, token_end| {
                         symbol_early_exit_starts_with(
-                            dict,
+                            symbol_table,
                             payload,
                             token_start,
                             token_end,
@@ -218,14 +218,14 @@ impl FrseBlock {
             })) => {
                 if alphabet.covers(prefix_needle) {
                     let first_nibble = alphabet.inverse[usize::from(prefix_needle[0])];
-                    let mut packed_prefix = Vec::with_capacity(prefix_len.div_ceil(2));
+                    let mut packed_prefix = Vec::with_capacity(needle_len.div_ceil(2));
                     alphabet.encode(prefix_needle, &mut packed_prefix);
                     // Floor: an odd prefix ends in a half byte, compared separately.
-                    let full_bytes = prefix_len / 2;
+                    let full_bytes = needle_len / 2;
                     active_rows.for_each(|row_idx| {
                         let (payload_start, payload_end) =
                             (offsets[row_idx] as usize, offsets[row_idx + 1] as usize);
-                        if row_len(row_out_offsets, row_idx) < prefix_len
+                        if row_len(row_out_offsets, row_idx) < needle_len
                             || payload_start == payload_end
                         {
                             return;
@@ -233,7 +233,7 @@ impl FrseBlock {
                         let compressed = &payload[payload_start..payload_end];
                         if (compressed[0] & 0x0F) == first_nibble
                             && compressed[..full_bytes] == packed_prefix[..full_bytes]
-                            && (prefix_len & 1 == 0
+                            && (needle_len & 1 == 0
                                 || (compressed[full_bytes] & 0x0F)
                                     == (packed_prefix[full_bytes] & 0x0F))
                         {
@@ -283,18 +283,18 @@ impl FrseBlock {
         let payload = payload.as_slice();
         let offsets = offsets.as_slice();
         let exceptions = exceptions.as_deref();
-        let prefix_len = prefix_needle.len();
+        let needle_len = prefix_needle.len();
         if alphabet.covers(prefix_needle) {
             let first_digit = alphabet.inverse[usize::from(prefix_needle[0])];
             // Floor: whole 4-digit groups pack into 3 bytes; the tail is compared separately.
-            let full_bytes = (prefix_len / 4) * 3;
-            let tail_start = prefix_len & !3;
-            let mut packed_prefix = Vec::with_capacity((prefix_len * 6).div_ceil(8));
+            let full_bytes = (needle_len / 4) * 3;
+            let tail_start = needle_len & !3;
+            let mut packed_prefix = Vec::with_capacity((needle_len * 6).div_ceil(8));
             alphabet.encode(prefix_needle, &mut packed_prefix);
             active_rows.for_each(|row_idx| {
                 let (payload_start, payload_end) =
                     (offsets[row_idx] as usize, offsets[row_idx + 1] as usize);
-                if row_len(row_out_offsets, row_idx) < prefix_len || payload_start == payload_end {
+                if row_len(row_out_offsets, row_idx) < needle_len || payload_start == payload_end {
                     return;
                 }
                 let compressed = &payload[payload_start..payload_end];
@@ -303,7 +303,7 @@ impl FrseBlock {
                 {
                     return;
                 }
-                if (tail_start..prefix_len).all(|byte_idx| {
+                if (tail_start..needle_len).all(|byte_idx| {
                     alphabet.byte_at(compressed, byte_idx) == prefix_needle[byte_idx]
                 }) {
                     set_bit(output_bitmap, row_idx);
@@ -316,7 +316,7 @@ impl FrseBlock {
     }
 
     /// Vectorized compressed-domain suffix filter (`row.ends_with(suffix)`) with last-token
-    /// verdict pruning on `Direct + Sym`, alphabet rejection on radix blocks, optional
+    /// verdict pruning on `Direct + Symbol`, alphabet rejection on radix blocks, optional
     /// selection-mask pushdown `selection_mask`, and SQL `NULL` exclusion.
     ///
     /// # Errors
@@ -396,10 +396,10 @@ fn filter_starts_with_direct_skeleton(
     let payload = payload.as_slice();
     let offsets = offsets.as_deref();
     let exceptions = exceptions.as_deref();
-    let prefix_len = prefix_needle.len();
+    let needle_len = prefix_needle.len();
     let total_len = usize::from(skeleton.total_len);
-    let normal_possible = prefix_len <= total_len
-        && (0..prefix_len).all(|pos| {
+    let normal_possible = needle_len <= total_len
+        && (0..needle_len).all(|pos| {
             if ((skeleton.const_mask >> pos) & 1) != 0 {
                 skeleton.template_bytes[pos] == prefix_needle[pos]
             } else {
@@ -441,7 +441,7 @@ fn filter_starts_with_direct_skeleton(
                     alphabet,
                     &mut row_buf,
                 );
-                if row_buf[..prefix_len] == *prefix_needle {
+                if row_buf[..needle_len] == *prefix_needle {
                     set_bit(output_bitmap, row_idx);
                 }
             });
@@ -570,13 +570,13 @@ fn filter_ends_with_direct(
             true
         }
         ResidualData::Symbol {
-            dict,
-            offsets,
+            symbol_table,
+            token_offsets,
             payload,
         } => {
-            let verdicts = dict.build_suffix_verdicts(suffix_needle);
+            let verdicts = symbol_table.build_suffix_verdicts(suffix_needle);
             scan_symbol_verdicts(
-                SymbolStream::new(dict, offsets, payload),
+                SymbolStream::new(symbol_table, token_offsets, payload),
                 &verdicts,
                 active_rows,
                 true,
@@ -584,7 +584,7 @@ fn filter_ends_with_direct(
                 |row_idx| (row_len(row_out_offsets, row_idx) < suffix_len).then_some(false),
                 |token_start, token_end| {
                     symbol_early_exit_ends_with(
-                        dict,
+                        symbol_table,
                         payload,
                         token_start,
                         token_end,

@@ -569,7 +569,7 @@ impl FrseBlockArrowExt for FrseBlock {
 // INTERNAL HELPERS
 // ================================================================================================
 
-const MAX_INLINE_VIEW_LEN: usize = 12;
+const VIEW_INLINE_LEN_MAX: usize = 12;
 
 /// View of `data[start..end]` in Arrow buffer `buf_index`; `start`/`end` are the `u32` offsets
 /// FRSE already produced, so the view length needs no narrowing.
@@ -583,7 +583,7 @@ fn encode_byte_view(data: &[u8], buf_index: u32, start: u32, end: u32) -> u128 {
     let bytes = &data[start as usize..end as usize];
     let mut raw = [0u8; 16];
     raw[0..4].copy_from_slice(&(end - start).to_le_bytes());
-    if bytes.len() <= MAX_INLINE_VIEW_LEN {
+    if bytes.len() <= VIEW_INLINE_LEN_MAX {
         raw[4..4 + bytes.len()].copy_from_slice(bytes);
     } else {
         raw[4..8].copy_from_slice(&bytes[0..4]);

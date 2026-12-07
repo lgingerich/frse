@@ -91,12 +91,12 @@ impl FrseBlock {
             );
         }
 
-        let valid_rows = num_rows - rows.null_count();
+        let valid_count = num_rows - rows.null_count();
         let sample = collect_anchor_sample(&rows);
         let choice = select_anchor_mode(
             &sample,
             num_rows,
-            valid_rows,
+            valid_count,
             rows.has_nulls(),
             settings,
             scratch.as_deref_mut(),
@@ -112,7 +112,7 @@ impl FrseBlock {
                         let fallback = select_anchor_mode(
                             &sample,
                             num_rows,
-                            valid_rows,
+                            valid_count,
                             rows.has_nulls(),
                             settings,
                             scratch.as_deref_mut(),
@@ -177,9 +177,9 @@ impl FrseBlock {
                 row_out_offsets: vec![0],
                 residuals: ResidualData::Empty,
             },
-            wire_bytes: 0,
+            wire_len: 0,
         };
-        block.wire_bytes = block.compute_wire_bytes();
+        block.wire_len = block.compute_wire_len();
         block
     }
 }

@@ -5,7 +5,7 @@ use std::sync::{Arc, OnceLock};
 
 use super::decode::{read_u12_token, unpack_u12_pair};
 use super::{
-    MAX_PHRASE_LEN, MAX_SYMS, SeedDictionary, SymbolTable, SymbolWidth, symbol_table_capacity,
+    PHRASE_LEN_MAX, SYMBOLS_MAX, SeedDictionary, SymbolTable, SymbolWidth, symbol_table_capacity,
     u12_byte_offset,
 };
 use crate::errors::CodecError;
@@ -38,11 +38,11 @@ impl SeedDictionary {
         }
         let mut reader = WireReader::new(bytes);
         let _magic = reader.read_array::<4>()?;
-        let dict = SymbolTable::read_wire(&mut reader)?;
+        let symbol_table = SymbolTable::read_wire(&mut reader)?;
         reader.finish()?;
-        let fingerprint = dict.fingerprint();
+        let fingerprint = symbol_table.fingerprint();
         Ok(Self {
-            table: Arc::new(dict),
+            symbol_table: Arc::new(symbol_table),
             encoder: Arc::new(OnceLock::new()),
             fingerprint,
         })
@@ -50,7 +50,7 @@ impl SeedDictionary {
 
     fn write_wire(&self, out: &mut impl WireSink) {
         out.extend_bytes(SEED_MAGIC);
-        self.table.write_wire(out);
+        self.symbol_table.write_wire(out);
     }
 
     /// Exact serialized byte length of [`Self::to_bytes`].
@@ -86,7 +86,7 @@ impl SymbolTable {
 
     /// Exact serialized byte length of this dictionary on the wire.
     #[must_use]
-    pub(crate) fn wire_bytes(&self) -> usize {
+    pub(crate) fn wire_len(&self) -> usize {
         let mut sink = CountingSink::default();
         self.write_wire(&mut sink);
         u64_to_usize(sink.written_bytes())
@@ -95,19 +95,19 @@ impl SymbolTable {
     /// Deterministic 128-bit SipHash-2-4 fingerprint over the canonical wire representation.
     #[must_use]
     pub(crate) fn fingerprint(&self) -> u128 {
-        let mut buf = Vec::with_capacity(self.wire_bytes());
+        let mut buf = Vec::with_capacity(self.wire_len());
         self.write_wire(&mut buf);
         siphash24_128(&buf)
     }
 
     /// Assert the rules [`Self::read_wire`] enforces, so no writer emits a table its reader
-    /// rejects: at most `MAX_SYMS` phrases (256 for `U8`), none empty or longer than
-    /// `MAX_PHRASE_LEN`, and `max_len` equal to the longest phrase.
+    /// rejects: at most `SYMBOLS_MAX` phrases (256 for `U8`), none empty or longer than
+    /// `PHRASE_LEN_MAX`, and `max_len` equal to the longest phrase.
     pub(crate) fn assert_wire_rules(&self) {
         let symbol_count = usize::from(self.symbol_count);
         assert!(
-            symbol_count <= MAX_SYMS,
-            "a symbol table holds at most MAX_SYMS phrases"
+            symbol_count <= SYMBOLS_MAX,
+            "a symbol table holds at most SYMBOLS_MAX phrases"
         );
         if self.width == SymbolWidth::U8 {
             assert!(symbol_count <= 256, "U8 symbol codes are one byte");
@@ -116,7 +116,7 @@ impl SymbolTable {
         for &phrase_len in &self.lens_pad[..symbol_count] {
             assert!(phrase_len > 0, "no symbol phrase is empty");
             assert!(
-                phrase_len <= MAX_PHRASE_LEN,
+                phrase_len <= PHRASE_LEN_MAX,
                 "a symbol phrase fits one 16-byte table entry"
             );
             actual_max_len = actual_max_len.max(phrase_len);
@@ -158,14 +158,14 @@ impl SymbolTable {
         if symbol_count == 0 {
             return Ok(None);
         }
-        if symbol_count > MAX_SYMS {
+        if symbol_count > SYMBOLS_MAX {
             return Err(CodecError::CorruptBlock {
                 detail: "symbol dictionary exceeds 4096 entries",
             });
         }
         let width_tag = reader.read_u8()?;
         let max_len = reader.read_u8()?;
-        if max_len == 0 || max_len > MAX_PHRASE_LEN {
+        if max_len == 0 || max_len > PHRASE_LEN_MAX {
             return Err(CodecError::CorruptBlock {
                 detail: "symbol dictionary max_len out of 1..=16 range",
             });
@@ -269,7 +269,7 @@ impl SymbolTable {
         );
         if total_tokens > 0 && symbol_count == 0 {
             return Err(CodecError::CorruptBlock {
-                detail: "Sym residual present with empty symbol dictionary",
+                detail: "Symbol residual present with empty symbol dictionary",
             });
         }
         match self.width {
@@ -425,9 +425,10 @@ mod tests {
 
         // 1-symbol U12 dictionary allocates only the smallest power-of-two tier (16 entries).
         let mut reader = WireReader::new(&[1, 0, 1, 1, 1, b'a']);
-        let dict = SymbolTable::read_wire(&mut reader).expect("1-symbol U12 dict should parse");
-        assert_eq!(dict.width, SymbolWidth::U12);
-        assert_eq!(dict.table_cap(), 16);
+        let symbol_table =
+            SymbolTable::read_wire(&mut reader).expect("1-symbol U12 symbol table should parse");
+        assert_eq!(symbol_table.width, SymbolWidth::U12);
+        assert_eq!(symbol_table.table_cap(), 16);
         let mut skip_reader = WireReader::new(&[1, 0, 1, 1, 1, b'a']);
         assert_eq!(
             SymbolTable::skip_wire(&mut skip_reader).expect("skip_wire"),

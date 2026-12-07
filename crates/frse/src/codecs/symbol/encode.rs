@@ -35,7 +35,7 @@ impl Short2Lookup for [u16] {
 /// O(1) lossless 4-way cache-line `Hash3` (+ overflow) + `Short2` zero-escape encoder.
 #[derive(Debug, Clone)]
 pub(crate) struct SymbolEncoder {
-    table: Arc<SymbolTable>,
+    symbol_table: Arc<SymbolTable>,
     /// Single-byte direct map (`byte -> code`). Valid for every byte present in the block.
     single: [u16; 256],
     /// Compact L1d-resident 2-byte LUT (`key16 -> code`, `u16::MAX` if absent).
@@ -49,7 +49,7 @@ impl SymbolEncoder {
     #[must_use]
     pub(crate) fn empty() -> Self {
         Self {
-            table: Arc::new(SymbolTable::empty()),
+            symbol_table: Arc::new(SymbolTable::empty()),
             single: [u16::MAX; 256],
             short2: Short2Map::empty(),
             short2_entries: Vec::new(),
@@ -59,24 +59,24 @@ impl SymbolEncoder {
 
     /// Build a [`SymbolEncoder`] sharing an [`Arc<SymbolTable>`] (zero phrase-buffer duplication).
     #[must_use]
-    pub(crate) fn from_table(dict: Arc<SymbolTable>) -> Self {
-        if dict.symbol_count == 0 {
+    pub(crate) fn from_symbol_table(symbol_table: Arc<SymbolTable>) -> Self {
+        if symbol_table.symbol_count == 0 {
             return Self {
-                table: dict,
+                symbol_table,
                 single: [u16::MAX; 256],
                 short2: Short2Map::empty(),
                 short2_entries: Vec::new(),
                 index: PhraseIndex::empty(),
             };
         }
-        let symbol_count = usize::from(dict.symbol_count);
+        let symbol_count = usize::from(symbol_table.symbol_count);
         let mut single = [u16::MAX; 256];
         let mut short2_entries: Vec<(u16, u16)> = Vec::with_capacity(symbol_count.min(512));
         let mut long_syms: Vec<(u8, u16)> = Vec::with_capacity(symbol_count);
 
-        for symbol_id in 0..dict.symbol_count {
-            let len = dict.lens_pad[usize::from(symbol_id)];
-            let entry = &dict.table16[usize::from(symbol_id)];
+        for symbol_id in 0..symbol_table.symbol_count {
+            let len = symbol_table.lens_pad[usize::from(symbol_id)];
+            let entry = &symbol_table.table16[usize::from(symbol_id)];
             if len == 1 {
                 single[usize::from(entry[0])] = symbol_id;
             } else if len == 2 {
@@ -88,9 +88,9 @@ impl SymbolEncoder {
         }
 
         let short2 = Short2Map::build(&short2_entries);
-        let index = PhraseIndex::build_from_table(&dict, &mut long_syms);
+        let index = PhraseIndex::build_from_symbol_table(&symbol_table, &mut long_syms);
         Self {
-            table: dict,
+            symbol_table,
             single,
             short2,
             short2_entries,
@@ -102,7 +102,7 @@ impl SymbolEncoder {
     #[inline]
     #[must_use]
     pub(crate) fn is_empty(&self) -> bool {
-        self.table.symbol_count == 0
+        self.symbol_table.symbol_count == 0
     }
 
     /// True iff every byte in `src` has a single-byte fallback code in this encoder.
@@ -129,7 +129,7 @@ impl SymbolEncoder {
     #[inline]
     pub(crate) fn encode(&self, src: &[u8], out: &mut Vec<u8>) {
         out.clear();
-        match self.table.width {
+        match self.symbol_table.width {
             SymbolWidth::U8 => self.encode_u8_with(src, &self.short2, out),
             SymbolWidth::U12 => {
                 let mut pending = None;
@@ -182,7 +182,7 @@ impl SymbolEncoder {
                 entries: &self.short2_entries,
             };
             let lut: &[u16] = guard.lut;
-            match self.table.width {
+            match self.symbol_table.width {
                 SymbolWidth::U8 => {
                     for row_idx in 0..rows.len() {
                         row_token_offsets.push(narrow(payload.len()));
@@ -221,7 +221,7 @@ impl SymbolEncoder {
     #[inline(always)]
     fn checked_code(&self, code: u16) -> u16 {
         assert!(
-            code < self.table.symbol_count,
+            code < self.symbol_table.symbol_count,
             "symbol encoder callers check covers_all_bytes before encoding"
         );
         code
@@ -325,7 +325,7 @@ impl SymbolEncoder {
         ]);
         if let Some(hit) = self
             .index
-            .match_fast8(word, src, pos, &self.table.table16[..])
+            .match_fast8(word, src, pos, &self.symbol_table.table16[..])
         {
             return hit;
         }

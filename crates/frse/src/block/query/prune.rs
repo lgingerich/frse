@@ -57,7 +57,7 @@ impl FrseBlock {
     #[inline]
     fn resolve_zone_map_cache<'a>(&'a self, cache: &'a ZoneMapCache) -> (&'a [u8], &'a [u8]) {
         match cache {
-            ZoneMapCache::WholeDictAnchors { min_id, max_id } => {
+            ZoneMapCache::WholeDictionaryAnchors { min_id, max_id } => {
                 if let BlockData::WholeDictionary { anchors, .. } = &self.data {
                     (
                         anchors.slice(*min_id as usize),
@@ -387,7 +387,7 @@ fn compute_zone_map_whole_dictionary(
             }
         }
     }
-    id_bounds.map(|(min_id, max_id)| ZoneMapCache::WholeDictAnchors { min_id, max_id })
+    id_bounds.map(|(min_id, max_id)| ZoneMapCache::WholeDictionaryAnchors { min_id, max_id })
 }
 
 /// Find `(min, max)` spans directly in `Direct + Raw` payload (zero byte duplication).

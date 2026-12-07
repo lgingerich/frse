@@ -5,7 +5,7 @@
 //! - [`whole_dictionary`]: 4-quarter SIMD `WholeDictionary` decoder (writes output bytes and row offsets in
 //!   one pass).
 //! - [`framed`]: 4-quarter ILP decoders for `Direct`, `Stride8Prefix`, and `PrefixDictionary` blocks
-//!   across all residual codecs, including L1-batched two-pass `Prefix + Sym`.
+//!   across all residual codecs, including L1-batched two-pass `Prefix + Symbol`.
 //! - [`columnar`]: Vectorized range/batch decode (`decode_range`) and hoisted-SIMD late
 //!   materialization (`decode_indices`).
 
@@ -291,18 +291,23 @@ impl FrseBlock {
                 row_out_offsets,
                 residuals:
                     ResidualData::Symbol {
-                        dict,
-                        offsets,
+                        symbol_table,
+                        token_offsets: offsets,
                         payload,
                     },
             } => {
                 if CHECK_BUFFER {
                     check_fits(row_len(row_out_offsets, row_id))?;
                 }
-                // Ultra-fast 1-hop Direct+Sym path: zero `row_out_offsets` load when unchecked.
+                // Ultra-fast 1-hop Direct+Symbol path: zero `row_out_offsets` load when unchecked.
                 let token_start = offsets[row_id] as usize;
                 let token_end = offsets[row_id + 1] as usize;
-                Ok(dict.decode_random_access_tokens(payload, token_start, token_end, output))
+                Ok(symbol_table.decode_random_access_tokens(
+                    payload,
+                    token_start,
+                    token_end,
+                    output,
+                ))
             }
             BlockData::Framed {
                 prefix,
@@ -447,14 +452,14 @@ fn decode_residual_row<const EXACT: bool>(
     match residuals {
         ResidualData::Empty => {}
         ResidualData::Symbol {
-            dict,
-            offsets,
+            symbol_table,
+            token_offsets,
             payload,
         } => {
-            let token_start = offsets[row_id] as usize;
-            let token_end = offsets[row_id + 1] as usize;
+            let token_start = token_offsets[row_id] as usize;
+            let token_end = token_offsets[row_id + 1] as usize;
             if EXACT {
-                let written = dict.decode_random_access_tokens_exact(
+                let written = symbol_table.decode_random_access_tokens_exact(
                     payload,
                     token_start,
                     token_end,
@@ -465,7 +470,12 @@ fn decode_residual_row<const EXACT: bool>(
                     "a row's symbol tokens decode to its residual length"
                 );
             } else {
-                dict.decode_random_access_tokens(payload, token_start, token_end, residual_dst);
+                symbol_table.decode_random_access_tokens(
+                    payload,
+                    token_start,
+                    token_end,
+                    residual_dst,
+                );
             }
         }
         ResidualData::Raw { offsets, payload } => {

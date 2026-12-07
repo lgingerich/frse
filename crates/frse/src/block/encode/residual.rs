@@ -21,7 +21,7 @@ use crate::codecs::radix::{
 use crate::codecs::symbol::{SeedDictionary, SymbolEncoder, SymbolScratchSlot, SymbolTable};
 use crate::config::RESIDUAL_PADDING_BYTES;
 use crate::util::input::RowSource;
-use crate::util::wire::packed_u32_lens_wire_bytes;
+use crate::util::wire::packed_u32_lens_wire_len;
 use crate::util::{narrow, shrink_if_oversized, u64_to_usize};
 
 /// Selected symbol dictionary & encoder (either a borrowed external [`SeedDictionary`] or a
@@ -33,18 +33,18 @@ pub(super) enum SymbolChoice<'s> {
 
 impl<'s> SymbolChoice<'s> {
     #[inline]
-    pub(super) fn table(&self) -> &SymbolTable {
+    pub(super) fn symbol_table(&self) -> &SymbolTable {
         match self {
-            Self::Seed(seed) => &seed.table,
-            Self::Trained(dict, _) => dict,
+            Self::Seed(seed) => &seed.symbol_table,
+            Self::Trained(symbol_table, _) => symbol_table,
         }
     }
 
     #[inline]
-    pub(super) fn table_arc(&self) -> Arc<SymbolTable> {
+    pub(super) fn symbol_table_arc(&self) -> Arc<SymbolTable> {
         match self {
-            Self::Seed(seed) => Arc::clone(&seed.table),
-            Self::Trained(dict, _) => Arc::clone(dict),
+            Self::Seed(seed) => Arc::clone(&seed.symbol_table),
+            Self::Trained(symbol_table, _) => Arc::clone(symbol_table),
         }
     }
 
@@ -68,7 +68,7 @@ impl<'s> SymbolChoice<'s> {
     pub(super) fn wire_overhead(&self) -> usize {
         match self {
             Self::Seed(_) => 16,
-            Self::Trained(dict, _) => dict.wire_bytes(),
+            Self::Trained(symbol_table, _) => symbol_table.wire_len(),
         }
     }
 
@@ -76,7 +76,7 @@ impl<'s> SymbolChoice<'s> {
     pub(super) fn into_trained(self) -> Option<TrainedSymbol> {
         match self {
             Self::Seed(_) => None,
-            Self::Trained(dict, encoder) => Some((dict, encoder)),
+            Self::Trained(symbol_table, encoder) => Some((symbol_table, encoder)),
         }
     }
 }
@@ -133,7 +133,7 @@ impl FrseBlock {
         }
 
         let choice = match trained_symbol {
-            Some((dict, encoder)) => SymbolChoice::Trained(dict, encoder),
+            Some((symbol_table, encoder)) => SymbolChoice::Trained(symbol_table, encoder),
             None => select_symbol_table(&rows, &[], settings, scratch.as_deref_mut()),
         };
         let residual_data = encode_symbol_or_radix64_or_raw(
@@ -177,7 +177,7 @@ impl FrseBlock {
             "a block cannot hold more NULLs than rows"
         );
         let symbol_table = match &residuals {
-            ResidualData::Symbol { dict, .. } => Some(Arc::clone(dict)),
+            ResidualData::Symbol { symbol_table, .. } => Some(Arc::clone(symbol_table)),
             _ => None,
         };
         let mut block = Self {
@@ -194,9 +194,9 @@ impl FrseBlock {
                 row_out_offsets,
                 residuals,
             },
-            wire_bytes: 0,
+            wire_len: 0,
         };
-        block.wire_bytes = block.compute_wire_bytes();
+        block.wire_len = block.compute_wire_len();
         block
     }
 }
@@ -217,15 +217,15 @@ pub(super) fn select_symbol_table_scaled<'a, 's, R: RowSource<'a>>(
     settings: EncodeSettings<'s>,
     scratch: Option<&mut SymbolScratchSlot>,
 ) -> SymbolChoice<'s> {
-    if let Some(seed_dict) = settings.seed {
-        let encoder = seed_dict.encoder();
+    if let Some(seed_dictionary) = settings.seed {
+        let encoder = seed_dictionary.encoder();
         let all_covered = encoder.covers_all_source(residuals)
             && extra.iter().all(|row| encoder.covers_all_bytes(row));
         if all_covered {
-            return SymbolChoice::Seed(seed_dict);
+            return SymbolChoice::Seed(seed_dictionary);
         }
     }
-    let (dict, encoder) = if extra.is_empty() {
+    let (symbol_table, encoder) = if extra.is_empty() {
         SymbolTable::train_scaled(residuals, target_raw_bytes, settings.config, scratch)
     } else {
         SymbolTable::train_scaled_with_extra(
@@ -236,7 +236,7 @@ pub(super) fn select_symbol_table_scaled<'a, 's, R: RowSource<'a>>(
             scratch,
         )
     };
-    SymbolChoice::Trained(dict, Box::new(encoder))
+    SymbolChoice::Trained(symbol_table, Box::new(encoder))
 }
 
 /// Try uniform `SkeletonNibble16` or `Nibble16` encoding with optional PFOR sparse exceptions.
@@ -379,7 +379,7 @@ pub(super) fn encode_symbol_or_radix64_or_raw<'a, R: RowSource<'a>>(
     total_residual_bytes: usize,
     sym: Option<&SymbolChoice<'_>>,
     radix64_candidate: Option<Radix64Candidate>,
-    dict_wire_overhead: usize,
+    symbol_table_wire_overhead: usize,
     is_direct: bool,
     scratch: Option<&mut SymbolScratchSlot>,
 ) -> ResidualData {
@@ -392,16 +392,16 @@ pub(super) fn encode_symbol_or_radix64_or_raw<'a, R: RowSource<'a>>(
         choice
             .encoder()
             .encode_rows_uniform(residuals, &mut offsets, &mut payload, scratch);
-        let offsets_wire = packed_u32_lens_wire_bytes(&offsets);
-        let sym_wire = payload.len() + offsets_wire + dict_wire_overhead;
+        let offsets_wire = packed_u32_lens_wire_len(&offsets);
+        let sym_wire = payload.len() + offsets_wire + symbol_table_wire_overhead;
         if sym_wire < total_residual_bytes {
             payload.resize(payload.len() + RESIDUAL_PADDING_BYTES, 0);
             shrink_if_oversized(&mut payload);
             best_sym = Some((
                 sym_wire,
                 ResidualData::Symbol {
-                    dict: choice.table_arc(),
-                    offsets,
+                    symbol_table: choice.symbol_table_arc(),
+                    token_offsets: offsets,
                     payload,
                 },
             ));

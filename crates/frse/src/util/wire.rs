@@ -235,7 +235,7 @@ impl<'a> WireReader<'a> {
 // - `1 <= count <= 64`: 1 mini-block group directly on the wire.
 // - `count > 64`: `payload_len: u32 LE`, followed by `ceil(count / 64)` consecutive groups
 //   occupying exactly `payload_len` bytes. Because every group is at least 1 byte,
-//   `payload_len >= ceil(count / 64)` guarantees `count <= 64 * wire_bytes` before allocation.
+//   `payload_len >= ceil(count / 64)` guarantees `count <= 64 * payload_len` before allocation.
 //
 // Each group of `group_len` (`1..=64`) values:
 // - `hdr: u8`: `(min_code << 6) | bw`, where:
@@ -295,12 +295,12 @@ const fn delta_bit_width(max_delta: u32) -> u32 {
 }
 
 /// Special `bw` tag (`63`, out of range of dense `0..=32`) indicating a Sparse FOR mini-block.
-const SPARSE_GROUP_BW_TAG: u8 = 63;
+const SPARSE_GROUP_BIT_WIDTH_TAG: u8 = 63;
 
 /// Exact wire bytes of a single dense FOR mini-block group of `group_len` values in `[min_val, max_val]`.
 #[inline]
 #[must_use]
-pub(crate) const fn packed_group_wire_bytes(group_len: usize, min_val: u32, max_val: u32) -> usize {
+pub(crate) const fn packed_group_wire_len(group_len: usize, min_val: u32, max_val: u32) -> usize {
     assert!(group_len >= 1, "a packed group holds at least one value");
     assert!(
         group_len <= PACKED_GROUP_SIZE,
@@ -341,7 +341,7 @@ const fn sparse_is_canonical(group_len: usize, exc_count: usize, bw: u32) -> boo
 /// `group_len` values with `exc_count` elements `!= min_val`.
 #[inline]
 #[must_use]
-const fn packed_or_sparse_group_wire_bytes(
+const fn packed_or_sparse_group_wire_len(
     group_len: usize,
     min_val: u32,
     max_val: u32,
@@ -371,12 +371,12 @@ const fn packed_or_sparse_group_wire_bytes(
 /// Sparse FOR is only chosen when strictly smaller than dense, so the dense size bounds both.
 const fn packed_group_wire_bytes_bound(group_len: usize, min_val: u32, max_val: u32) -> usize {
     const TIER_STARTS: [u32; 3] = [1, 256, 65_536];
-    let mut bound = packed_group_wire_bytes(group_len, min_val, max_val);
+    let mut bound = packed_group_wire_len(group_len, min_val, max_val);
     let mut idx = 0;
     while idx < TIER_STARTS.len() {
         let low = TIER_STARTS[idx];
         if min_val < low && low <= max_val {
-            let bytes = packed_group_wire_bytes(group_len, low, max_val);
+            let bytes = packed_group_wire_len(group_len, low, max_val);
             if bytes > bound {
                 bound = bytes;
             }
@@ -412,7 +412,7 @@ pub(crate) const fn estimate_packed_u32_range(count: usize, min_val: u32, max_va
 
 /// Exact `PackedU32` wire byte count written by [`write_packed_u32_slice`] for `values`.
 #[must_use]
-pub(crate) fn packed_u32_slice_wire_bytes(values: &[u32]) -> usize {
+pub(crate) fn packed_u32_slice_wire_len(values: &[u32]) -> usize {
     let mut sink = CountingSink::default();
     write_packed_u32_slice(values, &mut sink);
     u64_to_usize(sink.written_bytes())
@@ -420,7 +420,7 @@ pub(crate) fn packed_u32_slice_wire_bytes(values: &[u32]) -> usize {
 
 /// Exact `PackedU32` wire byte count written by [`write_packed_u32_lens`] for `offsets`.
 #[must_use]
-pub(crate) fn packed_u32_lens_wire_bytes(offsets: &[u32]) -> usize {
+pub(crate) fn packed_u32_lens_wire_len(offsets: &[u32]) -> usize {
     let mut sink = CountingSink::default();
     write_packed_u32_lens(offsets, &mut sink);
     u64_to_usize(sink.written_bytes())
@@ -439,7 +439,7 @@ pub(crate) fn estimate_packed_u32_lens_scaled(sample_offsets: &[u32], full_count
         return 0;
     }
     if sample_count == full_count {
-        return packed_u32_lens_wire_bytes(sample_offsets);
+        return packed_u32_lens_wire_len(sample_offsets);
     }
     if sample_count == 0 {
         return estimate_packed_u32_range(full_count, 0, 0);
@@ -477,7 +477,7 @@ pub(crate) fn estimate_packed_u32_lens_scaled(sample_offsets: &[u32], full_count
             (exc_count * target_len).div_ceil(group_len).min(target_len)
         };
         total_group_bytes +=
-            packed_or_sparse_group_wire_bytes(target_len, min_val, max_val, proj_exc);
+            packed_or_sparse_group_wire_len(target_len, min_val, max_val, proj_exc);
         group_count += 1;
         idx = end;
     }
@@ -502,7 +502,7 @@ pub(crate) fn estimate_packed_u32_slice_scaled(sample_values: &[u32], full_count
         return 0;
     }
     if sample_count == full_count {
-        return packed_u32_slice_wire_bytes(sample_values);
+        return packed_u32_slice_wire_len(sample_values);
     }
     if sample_count == 0 {
         return estimate_packed_u32_range(full_count, 0, 0);
@@ -534,7 +534,7 @@ pub(crate) fn estimate_packed_u32_slice_scaled(sample_values: &[u32], full_count
                 .min(target_len)
         };
         total_group_bytes +=
-            packed_or_sparse_group_wire_bytes(target_len, min_val, max_val, proj_exc);
+            packed_or_sparse_group_wire_len(target_len, min_val, max_val, proj_exc);
         group_count += 1;
     }
     let avg_full_group = (total_group_bytes as f64) / (group_count as f64);
@@ -640,7 +640,12 @@ fn write_packed_group(vals: &[u32], min_val: u32, max_val: u32, out: &mut impl W
     }
     let use_sparse = sparse_is_canonical(count, exc_count, u32::from(bw));
 
-    let hdr = (min_code << 6) | if use_sparse { SPARSE_GROUP_BW_TAG } else { bw };
+    let hdr = (min_code << 6)
+        | if use_sparse {
+            SPARSE_GROUP_BIT_WIDTH_TAG
+        } else {
+            bw
+        };
     out.push_byte(hdr);
     match min_code {
         0 => {}
@@ -664,7 +669,7 @@ fn write_packed_group(vals: &[u32], min_val: u32, max_val: u32, out: &mut impl W
     }
     assert_eq!(
         out.written_bytes() - start,
-        packed_or_sparse_group_wire_bytes(count, min_val, max_val, exc_count) as u64,
+        packed_or_sparse_group_wire_len(count, min_val, max_val, exc_count) as u64,
         "the written group matches the size the counting sink reports"
     );
 }
@@ -722,7 +727,7 @@ pub(crate) fn write_packed_u32_slice(values: &[u32], out: &mut impl WireSink) {
     if count <= PACKED_GROUP_SIZE {
         let (min_val, max_val, exc_count) = u32_group_stats(values);
         if out.is_counting() {
-            out.skip_bytes(packed_or_sparse_group_wire_bytes(
+            out.skip_bytes(packed_or_sparse_group_wire_len(
                 count, min_val, max_val, exc_count,
             ));
         } else {
@@ -734,7 +739,7 @@ pub(crate) fn write_packed_u32_slice(values: &[u32], out: &mut impl WireSink) {
     let mut payload_len = 0usize;
     for chunk in values.chunks(PACKED_GROUP_SIZE) {
         let (min_val, max_val, exc_count) = u32_group_stats(chunk);
-        payload_len += packed_or_sparse_group_wire_bytes(chunk.len(), min_val, max_val, exc_count);
+        payload_len += packed_or_sparse_group_wire_len(chunk.len(), min_val, max_val, exc_count);
     }
     if out.is_counting() {
         out.skip_bytes(PACKED_PAYLOAD_LEN_BYTES + payload_len);
@@ -760,7 +765,7 @@ pub(crate) fn write_packed_u16_slice(values: &[u16], out: &mut impl WireSink) {
     if count <= PACKED_GROUP_SIZE {
         let (min_val, max_val, exc_count) = u16_group_stats(values);
         if out.is_counting() {
-            out.skip_bytes(packed_or_sparse_group_wire_bytes(
+            out.skip_bytes(packed_or_sparse_group_wire_len(
                 count, min_val, max_val, exc_count,
             ));
         } else {
@@ -776,7 +781,7 @@ pub(crate) fn write_packed_u16_slice(values: &[u16], out: &mut impl WireSink) {
     let mut payload_len = 0usize;
     for chunk in values.chunks(PACKED_GROUP_SIZE) {
         let (min_val, max_val, exc_count) = u16_group_stats(chunk);
-        payload_len += packed_or_sparse_group_wire_bytes(chunk.len(), min_val, max_val, exc_count);
+        payload_len += packed_or_sparse_group_wire_len(chunk.len(), min_val, max_val, exc_count);
     }
     if out.is_counting() {
         out.skip_bytes(PACKED_PAYLOAD_LEN_BYTES + payload_len);
@@ -814,7 +819,7 @@ pub(crate) fn write_packed_u32_lens(offsets: &[u32], out: &mut impl WireSink) {
         }
         let (min_val, max_val, exc_count) = u32_group_stats(&group[..count]);
         if out.is_counting() {
-            out.skip_bytes(packed_or_sparse_group_wire_bytes(
+            out.skip_bytes(packed_or_sparse_group_wire_len(
                 count, min_val, max_val, exc_count,
             ));
         } else {
@@ -832,7 +837,7 @@ pub(crate) fn write_packed_u32_lens(offsets: &[u32], out: &mut impl WireSink) {
             group[lane] = offsets[idx + lane + 1] - offsets[idx + lane];
         }
         let (min_val, max_val, exc_count) = u32_group_stats(&group[..group_len]);
-        payload_len += packed_or_sparse_group_wire_bytes(group_len, min_val, max_val, exc_count);
+        payload_len += packed_or_sparse_group_wire_len(group_len, min_val, max_val, exc_count);
         idx = end;
     }
     if out.is_counting() {
@@ -923,7 +928,7 @@ fn parse_group<'a>(
     let hdr = reader.read_u8()?;
     let bw_field = hdr & 0x3F;
     let min_code = hdr >> 6;
-    if bw_field == SPARSE_GROUP_BW_TAG {
+    if bw_field == SPARSE_GROUP_BIT_WIDTH_TAG {
         let min_val = read_canonical_min_val(reader, min_code, max_val_limit)?;
         let exc_count = usize::from(reader.read_u8()?);
         let bw = reader.read_u8()?;
@@ -1510,7 +1515,7 @@ mod tests {
             let mut counter = CountingSink::default();
             write_packed_u32_slice(&values, &mut counter);
             assert_eq!(buf.len() as u64, counter.written_bytes());
-            assert_eq!(buf.len(), packed_u32_slice_wire_bytes(&values));
+            assert_eq!(buf.len(), packed_u32_slice_wire_len(&values));
 
             let mut reader = WireReader::new(&buf);
             let Ok(decoded) = read_packed_u32_slice(&mut reader, values.len()) else {
@@ -1561,7 +1566,7 @@ mod tests {
                 .collect();
             let mut buf = Vec::new();
             write_packed_u32_slice(&values, &mut buf);
-            assert_eq!(buf.len(), packed_u32_slice_wire_bytes(&values));
+            assert_eq!(buf.len(), packed_u32_slice_wire_len(&values));
             let mut reader = WireReader::new(&buf);
             let decoded = read_packed_u32_slice(&mut reader, values.len()).expect("roundtrip");
             assert_eq!(decoded, values, "failed at bw={bw}");
@@ -1616,7 +1621,7 @@ mod tests {
                                 .map(|idx| if idx % 2 == 0 { low } else { high })
                                 .collect();
                             let estimate = estimate_packed_u32_range(count, min_val, max_val);
-                            let written = packed_u32_slice_wire_bytes(&values);
+                            let written = packed_u32_slice_wire_len(&values);
                             assert!(
                                 estimate >= written,
                                 "range [{min_val}, {max_val}] count={count} group [{low}, {high}]: \
@@ -1774,8 +1779,8 @@ mod tests {
         let mut counter = CountingSink::default();
         write_packed_u32_slice(&values, &mut counter);
         assert_eq!(buf.len() as u64, counter.written_bytes());
-        // Group 0 header (after 4B payload_len) must carry SPARSE_GROUP_BW_TAG (63).
-        assert_eq!(buf[4] & 0x3F, SPARSE_GROUP_BW_TAG);
+        // Group 0 header (after 4B payload_len) must carry SPARSE_GROUP_BIT_WIDTH_TAG (63).
+        assert_eq!(buf[4] & 0x3F, SPARSE_GROUP_BIT_WIDTH_TAG);
 
         // Slice roundtrip.
         let mut reader = WireReader::new(&buf);
@@ -1818,31 +1823,44 @@ mod tests {
     fn packed_u32_sparse_rejects_non_canonical_encodings() {
         // Non-canonical sparse wire rejection cases (single 64-element group).
         // 1. k == 0 rejected.
-        let mut r = WireReader::new(&[SPARSE_GROUP_BW_TAG, 0, 8]);
+        let mut r = WireReader::new(&[SPARSE_GROUP_BIT_WIDTH_TAG, 0, 8]);
         assert!(matches!(
             read_packed_u32_slice(&mut r, 64),
             Err(CodecError::CorruptBlock { .. })
         ));
         // 2. Non-ascending lane indices ([5, 5]) rejected.
-        let mut r = WireReader::new(&[SPARSE_GROUP_BW_TAG, 2, 8, 5, 5, 200, 100]);
+        let mut r = WireReader::new(&[SPARSE_GROUP_BIT_WIDTH_TAG, 2, 8, 5, 5, 200, 100]);
         assert!(matches!(
             read_packed_u32_slice(&mut r, 64),
             Err(CodecError::CorruptBlock { .. })
         ));
         // 3. Out-of-bounds lane index (64 >= 64) rejected.
-        let mut r = WireReader::new(&[SPARSE_GROUP_BW_TAG, 1, 8, 64, 200]);
+        let mut r = WireReader::new(&[SPARSE_GROUP_BIT_WIDTH_TAG, 1, 8, 64, 200]);
         assert!(matches!(
             read_packed_u32_slice(&mut r, 64),
             Err(CodecError::CorruptBlock { .. })
         ));
         // 4. Zero delta inside sparse payload rejected.
-        let mut r = WireReader::new(&[SPARSE_GROUP_BW_TAG, 2, 8, 1, 2, 0, 200]);
+        let mut r = WireReader::new(&[SPARSE_GROUP_BIT_WIDTH_TAG, 2, 8, 1, 2, 0, 200]);
         assert!(matches!(
             read_packed_u32_slice(&mut r, 64),
             Err(CodecError::CorruptBlock { .. })
         ));
         // 5. Sparse payload not strictly smaller than dense (bw=1, k=8: 2+8+1=11 >= 8) rejected.
-        let mut r = WireReader::new(&[SPARSE_GROUP_BW_TAG, 8, 1, 0, 1, 2, 3, 4, 5, 6, 7, 0xFF]);
+        let mut r = WireReader::new(&[
+            SPARSE_GROUP_BIT_WIDTH_TAG,
+            8,
+            1,
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            0xFF,
+        ]);
         assert!(matches!(
             read_packed_u32_slice(&mut r, 64),
             Err(CodecError::CorruptBlock { .. })

@@ -8,8 +8,8 @@
 //! - [`encode`]: Two-stage block encoder (`select`, Stage 1 `anchor`, Stage 2 `residual`).
 //! - [`wire`]: Exact `FRSE` serialization (`WireSink`), CRC32C integrity, and hardened untrusted
 //!   deserialization.
-//! - [`block_ref`]: Zero-copy borrowed [`FrseBlockRef`] view with `O(1) + O(|dict|)` trusted /
-//!   checksummed loading.
+//! - [`block_ref`]: Zero-copy borrowed [`FrseBlockRef`] view with `O(1) + O(|dictionary|)`
+//!   trusted / checksummed loading.
 //! - [`decode`]: 4-quarter ILP `fearless_simd` batch decoders, columnar flat-buffer targets,
 //!   range/take late materialization, and strict `O(1)` random access.
 //! - [`query`]: Scalar predicates, vectorized bitmap filters with selection-mask pushdown,
@@ -53,7 +53,7 @@ pub(super) const WIRE_HEADER_BYTES: usize = WIRE_MAGIC.len() + 1 + 1 + 1 + size_
 /// Length of the optional trailing little-endian Castagnoli CRC32C checksum (`u32`).
 pub(super) const WIRE_CHECKSUM_BYTES: usize = size_of::<u32>();
 /// Minimum byte length of a valid checksummed wire block (`WIRE_HEADER_BYTES + WIRE_CHECKSUM_BYTES`).
-pub(super) const WIRE_MIN_CHECKSUMMED_BYTES: usize = WIRE_HEADER_BYTES + WIRE_CHECKSUM_BYTES;
+pub(super) const WIRE_CHECKSUMMED_BYTES_MIN: usize = WIRE_HEADER_BYTES + WIRE_CHECKSUM_BYTES;
 
 /// `ext_flags` bit 0: block carries an Arrow-compatible LSB-first validity bitmap (`null_count > 0`).
 pub(super) const EXT_HAS_NULLS: u8 = 0x01;
@@ -66,7 +66,7 @@ pub(super) const EXT_KNOWN_MASK: u8 = EXT_HAS_NULLS | EXT_HAS_CHECKSUM | EXT_ANC
 
 const _: () = assert!(WIRE_HEADER_BYTES == 11);
 const _: () = assert!(WIRE_CHECKSUM_BYTES == 4);
-const _: () = assert!(WIRE_MIN_CHECKSUMMED_BYTES == WIRE_HEADER_BYTES + WIRE_CHECKSUM_BYTES);
+const _: () = assert!(WIRE_CHECKSUMMED_BYTES_MIN == WIRE_HEADER_BYTES + WIRE_CHECKSUM_BYTES);
 const _: () = assert!((EXT_HAS_NULLS & EXT_HAS_CHECKSUM) == 0);
 const _: () = assert!(((EXT_HAS_NULLS | EXT_HAS_CHECKSUM) & EXT_ANCHOR_FRONT_CODED) == 0);
 
@@ -920,8 +920,8 @@ pub(super) enum ResidualData {
     Empty,
     Radix(RadixResidual),
     Symbol {
-        dict: Arc<SymbolTable>,
-        offsets: Vec<u32>,
+        symbol_table: Arc<SymbolTable>,
+        token_offsets: Vec<u32>,
         /// Compressed symbol stream (padded `+32B` for SIMD loads).
         payload: Vec<u8>,
     },
@@ -960,7 +960,7 @@ impl ResidualData {
 #[derive(Debug, Clone)]
 pub(super) enum ZoneMapCache {
     /// Anchor ids of the smallest and largest valid values.
-    WholeDictAnchors { min_id: u32, max_id: u32 },
+    WholeDictionaryAnchors { min_id: u32, max_id: u32 },
     /// Raw-payload byte spans of the smallest and largest valid values.
     RawSpans { min: Range<u32>, max: Range<u32> },
     /// Copies of the smallest and largest valid values.
@@ -974,7 +974,7 @@ pub(super) enum BlockData {
         anchors: AnchorTable,
         ids: MiniBlockIds,
         /// Byte offset at the start of each 64-row mini-block (`group_count + 1`), enabling
-        /// `O(wire_bytes)` deserialization memory and 4-quarter ILP decode.
+        /// `O(wire_len)` deserialization memory and 4-quarter ILP decode.
         group_out_offsets: Vec<u32>,
     },
     Framed {
@@ -1008,11 +1008,11 @@ pub struct FrseBlock {
     pub(super) zone_map: OnceLock<Option<ZoneMapCache>>,
     /// Block-level symbol dictionary shared by compressed anchors and/or `ResidualData::Symbol`.
     pub(super) symbol_table: Option<Arc<SymbolTable>>,
-    /// If `Some(fp)`, `sym_dict` is supplied externally via a [`SeedDictionary`] matching `fp`.
+    /// If `Some(fp)`, `symbol_table` is supplied externally via a [`SeedDictionary`] matching `fp`.
     pub(super) external_seed_fingerprint: Option<u128>,
     pub(super) data: BlockData,
     /// Exact serialized wire byte count (`== self.to_bytes().len()`).
-    pub(super) wire_bytes: u64,
+    pub(super) wire_len: u64,
 }
 
 impl Clone for FrseBlock {
@@ -1031,7 +1031,7 @@ impl Clone for FrseBlock {
             symbol_table: self.symbol_table.clone(),
             external_seed_fingerprint: self.external_seed_fingerprint,
             data: self.data.clone(),
-            wire_bytes: self.wire_bytes,
+            wire_len: self.wire_len,
         }
     }
 }
@@ -1041,7 +1041,7 @@ impl FrseBlock {
     #[inline]
     #[must_use]
     pub const fn compressed_bytes(&self) -> u64 {
-        self.wire_bytes
+        self.wire_len
     }
 
     /// Number of rows stored in this block (including any `NULL` rows).
@@ -1163,7 +1163,7 @@ impl FrseBlock {
     pub fn symbol_width(&self) -> SymbolWidth {
         self.symbol_table
             .as_deref()
-            .map_or(SymbolWidth::U8, |dict| dict.width)
+            .map_or(SymbolWidth::U8, |symbol_table| symbol_table.width)
     }
 
     /// Number of symbols in this block's phrase dictionary (`0` if unused).
@@ -1172,7 +1172,7 @@ impl FrseBlock {
     pub fn symbol_count(&self) -> u16 {
         self.symbol_table
             .as_deref()
-            .map_or(0, |dict| dict.symbol_count)
+            .map_or(0, |symbol_table| symbol_table.symbol_count)
     }
 
     /// Returns `true` if this block omits its dictionary on the wire because it references a

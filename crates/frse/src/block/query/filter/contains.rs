@@ -4,7 +4,7 @@ use fearless_simd::{Level, dispatch};
 
 use super::patch_filter_exceptions;
 use super::whole_dictionary::broadcast_whole_dictionary_hits;
-use crate::block::query::{STACK_ROW_CAP, STACK_ROW_MAX};
+use crate::block::query::{STACK_ROW_CAPACITY, STACK_ROW_LEN_MAX};
 use crate::block::{
     BlockData, FrseBlock, PackedResidual, PrefixFrame, RadixResidual, ResidualData,
     SkeletonResidual, raw_row_span, row_len, skeleton_row_span,
@@ -100,7 +100,9 @@ impl FrseBlock {
     ) {
         let needle_len = needle.len();
         let nfa = match residuals {
-            ResidualData::Symbol { dict, .. } => Some(dict.build_nfa_filter(needle)),
+            ResidualData::Symbol { symbol_table, .. } => {
+                Some(symbol_table.build_nfa_filter(needle))
+            }
             _ => None,
         };
         // Mirrors `build_nfa_filter`: the NFA tracks at most the needle's last 16 bytes, and a
@@ -143,8 +145,8 @@ impl FrseBlock {
             let prefix_has_pattern = anchor_pattern_ends[anchor_id] <= prefix_len;
             if let (
                 ResidualData::Symbol {
-                    dict,
-                    offsets,
+                    symbol_table,
+                    token_offsets: offsets,
                     payload,
                 },
                 Some(nfa_filter),
@@ -167,7 +169,7 @@ impl FrseBlock {
                 };
                 let (token_start, token_end) =
                     (offsets[row_idx] as usize, offsets[row_idx + 1] as usize);
-                let matched = match dict.width {
+                let matched = match symbol_table.width {
                     SymbolWidth::U8 => {
                         nfa_filter.scan_u8(&payload[token_start..token_end], initial_state)
                     }
@@ -215,13 +217,13 @@ fn filter_contains_direct(
             });
         }
         ResidualData::Symbol {
-            dict,
-            offsets,
+            symbol_table,
+            token_offsets,
             payload,
         } => {
-            let nfa = dict.build_nfa_filter(needle);
+            let nfa = symbol_table.build_nfa_filter(needle);
             filter_contains_direct_symbol(
-                SymbolStream::new(dict, offsets, payload),
+                SymbolStream::new(symbol_table, token_offsets, payload),
                 &nfa,
                 row_out_offsets,
                 needle,
@@ -385,7 +387,7 @@ fn filter_contains_direct_radix64(
     let needle_len = needle.len();
     if alphabet.covers(needle) {
         let mut heap_buf = Vec::new();
-        let mut stack_buf = [0u8; STACK_ROW_CAP];
+        let mut stack_buf = [0u8; STACK_ROW_CAPACITY];
         dispatch!(Level::new(), simd => {
             let radix_regs = Radix64SimdRegisters::load(simd, alphabet);
             active_rows.for_each(|row_idx| {
@@ -395,7 +397,7 @@ fn filter_contains_direct_radix64(
                 if row_byte_len < needle_len || payload_start == payload_end {
                     return;
                 }
-                let dst: &mut [u8] = if row_byte_len <= STACK_ROW_MAX {
+                let dst: &mut [u8] = if row_byte_len <= STACK_ROW_LEN_MAX {
                     &mut stack_buf
                 } else {
                     // Cannot overflow: a `u32` row length plus padding (`config.rs` const assert).

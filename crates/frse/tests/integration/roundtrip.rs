@@ -377,7 +377,7 @@ fn prefix_dict_and_radix64_workloads_roundtrip_and_queries() {
     assert_eq!(pdict_block.anchor_mode(), AnchorMode::PrefixDictionary);
     verify_block_roundtrip_and_queries(&pdict_block, &pdict_radix64_refs, None);
 
-    // 3. Unsorted long prefixes + natural-text suffixes -> PrefixDictionary + Sym.
+    // 3. Unsorted long prefixes + natural-text suffixes -> PrefixDictionary + Symbol.
     let pdict_sym_storage: Vec<Vec<u8>> = (0..600)
         .map(|row_idx| {
             let prefix = prefixes[(row_idx * 5 + 3) % prefixes.len()];
@@ -635,7 +635,7 @@ fn prefix_mode_with_unused_external_seed_roundtrip() {
     let seed = SeedDictionary::train(&train_refs, &config);
     let codec = FrseCodec::with_config(config);
 
-    // Constant-prefix hex residuals -> PrefixDictionary + Nibble16 (zero Sym residuals).
+    // Constant-prefix hex residuals -> PrefixDictionary + Nibble16 (zero Symbol residuals).
     let pdict_rows: Vec<Vec<u8>> = (0..256u32)
         .map(|row_idx| {
             format!(
@@ -899,11 +899,11 @@ fn continuous_u12_odd_and_even_token_parity_roundtrip_and_queries() {
     assert!(stride8_block.row_eq(75, 77).unwrap());
 }
 
-/// Exercises the L1-batched 2-pass `PrefixFrame + Sym` 4-quarter SIMD decoder across:
+/// Exercises the L1-batched 2-pass `PrefixFrame + Symbol` 4-quarter SIMD decoder across:
 /// - all three prefix length tiers (`<= 32`, `33..=64`, `> 64` bytes),
 /// - both `Stride8Prefix` and `PrefixDictionary`,
 /// - empty, short (`<= 32`), medium (`33..=64`), long (`> 64`), and oversized (`> 8 KB`, exceeding
-///   `PREFIX_SCRATCH_CAP`) suffixes placed in multiple quarters to hit the single-row fallback.
+///   `PREFIX_SCRATCH_CAPACITY`) suffixes placed in multiple quarters to hit the single-row fallback.
 #[test]
 fn prefix_sym_batched_oversized_and_varied_prefix_tiers_roundtrip() {
     let huge_suffix_a =

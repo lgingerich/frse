@@ -3,12 +3,12 @@
 //! A lazy handle for pages whose integrity is already established, so that pages a query prunes
 //! never pay for a full parse. Two loaders:
 //! - [`FrseBlockRef::from_bytes_checksummed`]: Requires and verifies the wire CRC32C checksum,
-//!   then performs an `O(1) + O(|dict|)` borrowed parse without the `O(N)` per-row canonical scan.
-//!   The parse copies no row or dictionary bytes; clean `Direct` radix blocks box their small
-//!   fixed-size alphabet and skeleton tables (at most two allocations).
+//!   then performs an `O(1) + O(|dictionary|)` borrowed parse without the `O(N)` per-row
+//!   canonical scan. The parse copies no row or dictionary bytes; clean `Direct` radix blocks box
+//!   their small fixed-size alphabet and skeleton tables (at most two allocations).
 //! - [`FrseBlockRef::from_bytes_trusted`]: Skips both CRC32C and the `O(N)` per-row canonical scan
-//!   for storage pages already verified by the caller's page cache, loading in `O(1) + O(|dict|)`
-//!   with zero dictionary allocation.
+//!   for storage pages already verified by the caller's page cache, loading in
+//!   `O(1) + O(|dictionary|)` with zero dictionary allocation.
 //!
 //! There is deliberately no untrusted loader. Bytes with no checksum and no trusted source must be
 //! validated row by row before use, and that full scan is [`FrseBlock::from_bytes`], which already
@@ -72,7 +72,7 @@ enum BorrowedMetadata<'a> {
         /// `ceil(var_len / 2)` byte stride per row -> strict `O(1)` zero-copy random access).
         clean_payload: Option<&'a [u8]>,
     },
-    DirectSym {
+    DirectSymbol {
         row_lens: BorrowedPackedU32<'a>,
     },
     /// Borrowed `row_lens` for `Stride8Prefix` and `PrefixDictionary` blocks (enables `O(1)` zero-copy
@@ -95,7 +95,7 @@ impl<'a> BorrowedMetadata<'a> {
         match self {
             Self::DirectEmpty { row_lens }
             | Self::DirectRaw { row_lens }
-            | Self::DirectSym { row_lens }
+            | Self::DirectSymbol { row_lens }
             | Self::DirectNibble16 { row_lens, .. }
             | Self::DirectRadix64 { row_lens, .. }
             | Self::DirectSkeleton { row_lens, .. }
@@ -123,7 +123,8 @@ pub struct FrseBlockRef<'a> {
 }
 
 impl<'a> FrseBlockRef<'a> {
-    /// Checksum-verified zero-copy load (`O(wire_bytes)` CRC32C + `O(1) + O(|dict|)` header parse).
+    /// Checksum-verified zero-copy load (`O(wire_bytes)` CRC32C + `O(1) + O(|dictionary|)` header
+    /// parse).
     ///
     /// Requires the block to carry a trailing CRC32C checksum (`EXT_HAS_CHECKSUM`), returning
     /// [`CodecError::MissingChecksum`] if absent or [`CodecError::ChecksumMismatch`] on corruption.
@@ -143,7 +144,7 @@ impl<'a> FrseBlockRef<'a> {
         Self::parse_borrowed_from_header(bytes, header, options)
     }
 
-    /// Trusted zero-copy load (`O(1) + O(|dict|)`, zero payload scan, zero CRC32C scan, zero
+    /// Trusted zero-copy load (`O(1) + O(|dictionary|)`, zero payload scan, zero CRC32C scan, zero
     /// symbol-dictionary allocation).
     ///
     /// Intended for storage pages already integrity-verified by the caller's page cache or
@@ -326,7 +327,7 @@ impl<'a> FrseBlockRef<'a> {
             } => (anchor_lens, anchor_count, mini_block_raw),
             BorrowedMetadata::DirectEmpty { row_lens }
             | BorrowedMetadata::DirectRaw { row_lens }
-            | BorrowedMetadata::DirectSym { row_lens }
+            | BorrowedMetadata::DirectSymbol { row_lens }
             | BorrowedMetadata::DirectNibble16 { row_lens, .. }
             | BorrowedMetadata::DirectRadix64 { row_lens, .. }
             | BorrowedMetadata::DirectSkeleton { row_lens, .. }
@@ -515,7 +516,7 @@ impl<'a> FrseBlockRef<'a> {
                 ..
             }
             | BorrowedMetadata::DirectRaw { .. }
-            | BorrowedMetadata::DirectSym { .. }
+            | BorrowedMetadata::DirectSymbol { .. }
             | BorrowedMetadata::PrefixFramed { .. }
             | BorrowedMetadata::WholeDictionary { .. } => true,
         }
@@ -567,7 +568,7 @@ impl<'a> FrseBlockRef<'a> {
                 ..
             }
             | BorrowedMetadata::DirectRaw { .. }
-            | BorrowedMetadata::DirectSym { .. }
+            | BorrowedMetadata::DirectSymbol { .. }
             | BorrowedMetadata::PrefixFramed { .. }
             | BorrowedMetadata::WholeDictionary { .. } => true,
         }
@@ -615,7 +616,7 @@ impl<'a> FrseBlockRef<'a> {
                 ..
             }
             | BorrowedMetadata::DirectRaw { .. }
-            | BorrowedMetadata::DirectSym { .. }
+            | BorrowedMetadata::DirectSymbol { .. }
             | BorrowedMetadata::PrefixFramed { .. }
             | BorrowedMetadata::WholeDictionary { .. } => true,
         }
@@ -813,7 +814,7 @@ fn parse_direct_borrowed_metadata<'a>(
         ResidualMode::Raw => BorrowedMetadata::DirectRaw {
             row_lens: BorrowedPackedU32::borrow(&mut reader, num_rows)?,
         },
-        ResidualMode::Symbol => BorrowedMetadata::DirectSym {
+        ResidualMode::Symbol => BorrowedMetadata::DirectSymbol {
             row_lens: BorrowedPackedU32::borrow(&mut reader, num_rows)?,
         },
         ResidualMode::Nibble16 => {

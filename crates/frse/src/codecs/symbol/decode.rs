@@ -18,7 +18,7 @@ use std::ops::Range;
 
 use fearless_simd::{Simd, prelude::*, u8x16};
 
-use super::{MAX_PHRASE_LEN, MAX_SYMS, SymbolTable, SymbolWidth, u12_byte_offset};
+use super::{PHRASE_LEN_MAX, SYMBOLS_MAX, SymbolTable, SymbolWidth, u12_byte_offset};
 use crate::config::RESIDUAL_PADDING_BYTES;
 use crate::errors::CodecError;
 use crate::util::narrow;
@@ -144,7 +144,7 @@ macro_rules! dispatch_u12_tier {
             512 => $self.$method::<512>($($arg),*),
             1024 => $self.$method::<1024>($($arg),*),
             2048 => $self.$method::<2048>($($arg),*),
-            MAX_SYMS => $self.$method::<MAX_SYMS>($($arg),*),
+            SYMBOLS_MAX => $self.$method::<SYMBOLS_MAX>($($arg),*),
             other => unreachable!("U12 table capacity {other} is not a power-of-two tier"),
         }
     };
@@ -171,7 +171,7 @@ impl SymbolTable {
         let symbol_count = usize::from(self.symbol_count);
         if symbol_count == 0 {
             return Err(CodecError::CorruptBlock {
-                detail: "Sym residual present with empty symbol dictionary",
+                detail: "Symbol residual present with empty symbol dictionary",
             });
         }
         if dst.len() < expected_len {
@@ -299,7 +299,7 @@ impl SymbolTable {
             }
         };
         assert!(
-            decoded_len + usize::from(MAX_PHRASE_LEN) <= dst.len(),
+            decoded_len + usize::from(PHRASE_LEN_MAX) <= dst.len(),
             "callers size dst for the row plus one 16-byte phrase store"
         );
         decoded_len
@@ -458,7 +458,7 @@ impl SymbolTable {
         pos
     }
 
-    /// Single-stream `Sym8` SIMD decode into `dst` (caller ensures `dst` has >= 16B tail padding).
+    /// Single-stream `U8` SIMD decode into `dst` (caller ensures `dst` has >= 16B tail padding).
     #[inline(always)]
     pub(crate) fn decode_u8_single<S: Simd>(
         &self,
@@ -479,7 +479,7 @@ impl SymbolTable {
         pos
     }
 
-    /// Single-stream `Sym12` SIMD decode of token range `[token_start..token_end)` into `dst`
+    /// Single-stream `U12` SIMD decode of token range `[token_start..token_end)` into `dst`
     /// (caller ensures `dst` has >= 16B tail padding and `payload` has +32B tail padding).
     #[inline(always)]
     pub(crate) fn decode_u12_tokens_simd<S: Simd>(
@@ -536,7 +536,7 @@ impl SymbolTable {
                 token_end,
                 dst,
             ),
-            MAX_SYMS => self.decode_u12_tokens_simd_tier::<S, MAX_SYMS>(
+            SYMBOLS_MAX => self.decode_u12_tokens_simd_tier::<S, SYMBOLS_MAX>(
                 simd,
                 payload,
                 token_start,
@@ -608,7 +608,7 @@ impl SymbolTable {
         pos
     }
 
-    /// 4-quarter batched zero-bounds-check `fearless_simd` decoder for `Sym8`.
+    /// 4-quarter batched zero-bounds-check `fearless_simd` decoder for `U8`.
     #[inline(always)]
     pub(crate) fn decode_four_quarter_u8<S: Simd>(
         &self,
@@ -694,7 +694,7 @@ impl SymbolTable {
         self.finish_u8_quarter(simd, &compressed3[in_pos3..], quarter_out3, out_pos3);
     }
 
-    /// Flat 4-quarter continuous `Sym12` decoder using branchless 64-bit word unpacking
+    /// Flat 4-quarter continuous `U12` decoder using branchless 64-bit word unpacking
     /// (`u64 >> ((token_start & 1) * 4)`, 4 tokens per 6B advance) and batched 128B output windows
     /// for zero per-token bounds checks.
     #[inline(always)]
@@ -719,7 +719,7 @@ impl SymbolTable {
             512 => dispatch_tier!(512),
             1024 => dispatch_tier!(1024),
             2048 => dispatch_tier!(2048),
-            MAX_SYMS => dispatch_tier!(MAX_SYMS),
+            SYMBOLS_MAX => dispatch_tier!(SYMBOLS_MAX),
             other => unreachable!("U12 table capacity {other} is not a power-of-two tier"),
         }
     }

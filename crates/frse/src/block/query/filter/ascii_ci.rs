@@ -16,8 +16,8 @@ use crate::util::bytes::{
 
 impl FrseBlock {
     /// Vectorized ASCII case-insensitive equality filter (`ILIKE` exact match) with compressed
-    /// `WholeDictionary` and `Direct + Sym` acceleration, selection-mask pushdown, and SQL `NULL`
-    /// exclusion.
+    /// `WholeDictionary` and `Direct + Symbol` acceleration, selection-mask pushdown, and SQL
+    /// `NULL` exclusion.
     ///
     /// # Errors
     ///
@@ -52,8 +52,8 @@ impl FrseBlock {
         let needle_len = needle.len();
         if prefix.is_none()
             && let ResidualData::Symbol {
-                dict,
-                offsets,
+                symbol_table,
+                token_offsets,
                 payload,
             } = residuals
         {
@@ -65,9 +65,9 @@ impl FrseBlock {
                 });
                 return Ok(());
             }
-            let verdicts = dict.build_eq_ignore_ascii_case_verdicts(needle);
+            let verdicts = symbol_table.build_eq_ignore_ascii_case_verdicts(needle);
             scan_symbol_verdicts(
-                SymbolStream::new(dict, offsets, payload),
+                SymbolStream::new(symbol_table, token_offsets, payload),
                 &verdicts,
                 active_rows,
                 false,
@@ -75,7 +75,7 @@ impl FrseBlock {
                 |row_idx| (row_len(row_out_offsets, row_idx) != needle_len).then_some(false),
                 |token_start, token_end| {
                     symbol_early_exit_eq_ignore_ascii_case(
-                        dict,
+                        symbol_table,
                         payload,
                         token_start,
                         token_end,
@@ -119,7 +119,7 @@ impl FrseBlock {
     }
 
     /// Vectorized ASCII case-insensitive prefix filter (`ILIKE 'prefix%'`) with compressed
-    /// `WholeDictionary`, `PrefixDictionary`, and `Direct + Sym` acceleration.
+    /// `WholeDictionary`, `PrefixDictionary`, and `Direct + Symbol` acceleration.
     ///
     /// # Errors
     ///
@@ -158,14 +158,14 @@ impl FrseBlock {
         let prefix_len = prefix_needle.len();
         if prefix.is_none()
             && let ResidualData::Symbol {
-                dict,
-                offsets,
+                symbol_table,
+                token_offsets,
                 payload,
             } = residuals
         {
-            let verdicts = dict.build_prefix_ignore_ascii_case_verdicts(prefix_needle);
+            let verdicts = symbol_table.build_prefix_ignore_ascii_case_verdicts(prefix_needle);
             scan_symbol_verdicts(
-                SymbolStream::new(dict, offsets, payload),
+                SymbolStream::new(symbol_table, token_offsets, payload),
                 &verdicts,
                 active_rows,
                 false,
@@ -173,7 +173,7 @@ impl FrseBlock {
                 |row_idx| (row_len(row_out_offsets, row_idx) < prefix_len).then_some(false),
                 |token_start, token_end| {
                     symbol_early_exit_starts_with_ignore_ascii_case(
-                        dict,
+                        symbol_table,
                         payload,
                         token_start,
                         token_end,
@@ -191,7 +191,7 @@ impl FrseBlock {
     }
 
     /// Vectorized ASCII case-insensitive suffix filter (`ILIKE '%suffix'`) with compressed
-    /// `WholeDictionary` and `Direct + Sym` backward-token acceleration.
+    /// `WholeDictionary` and `Direct + Symbol` backward-token acceleration.
     ///
     /// # Errors
     ///
@@ -230,14 +230,14 @@ impl FrseBlock {
         let suffix_len = suffix_needle.len();
         if prefix.is_none()
             && let ResidualData::Symbol {
-                dict,
-                offsets,
+                symbol_table,
+                token_offsets,
                 payload,
             } = residuals
         {
-            let verdicts = dict.build_suffix_ignore_ascii_case_verdicts(suffix_needle);
+            let verdicts = symbol_table.build_suffix_ignore_ascii_case_verdicts(suffix_needle);
             scan_symbol_verdicts(
-                SymbolStream::new(dict, offsets, payload),
+                SymbolStream::new(symbol_table, token_offsets, payload),
                 &verdicts,
                 active_rows,
                 true,
@@ -245,7 +245,7 @@ impl FrseBlock {
                 |row_idx| (row_len(row_out_offsets, row_idx) < suffix_len).then_some(false),
                 |token_start, token_end| {
                     symbol_early_exit_ends_with_ignore_ascii_case(
-                        dict,
+                        symbol_table,
                         payload,
                         token_start,
                         token_end,
@@ -263,7 +263,7 @@ impl FrseBlock {
     }
 
     /// Vectorized ASCII case-insensitive substring filter (`ILIKE '%needle%'`) with compressed
-    /// `WholeDictionary` and `Direct + Sym` Shift-And NFA acceleration.
+    /// `WholeDictionary` and `Direct + Symbol` Shift-And NFA acceleration.
     ///
     /// # Errors
     ///
@@ -297,15 +297,15 @@ impl FrseBlock {
             row_out_offsets,
             residuals:
                 ResidualData::Symbol {
-                    dict,
-                    offsets,
+                    symbol_table,
+                    token_offsets: offsets,
                     payload,
                 },
         } = &self.data
         {
-            let nfa = dict.build_nfa_filter_ignore_ascii_case(needle);
+            let nfa = symbol_table.build_nfa_filter_ignore_ascii_case(needle);
             filter_contains_direct_symbol_ignore_ascii_case(
-                SymbolStream::new(dict, offsets, payload),
+                SymbolStream::new(symbol_table, offsets, payload),
                 &nfa,
                 row_out_offsets,
                 needle,

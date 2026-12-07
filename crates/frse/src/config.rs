@@ -37,22 +37,22 @@ pub(crate) const RESIDUAL_PADDING_BYTES: usize = 32;
 
 /// Maximum byte length of any single slice fed into the `SymbolTable` pair-merge trainer.
 ///
-/// Long rows are chunked into `<= MAX_TRAINING_SAMPLE_CHUNK_BYTES` pieces (analogous to FSST's
+/// Long rows are chunked into `<= TRAINING_SAMPLE_CHUNK_BYTES_MAX` pieces (analogous to FSST's
 /// 512-byte sample chunking) so per-thread training scratch (`token_buf`) remains strictly bounded
 /// (`<= 1 KiB`) even when a column contains multi-megabyte blobs.
-pub(crate) const MAX_TRAINING_SAMPLE_CHUNK_BYTES: usize = 512;
+pub(crate) const TRAINING_SAMPLE_CHUNK_BYTES_MAX: usize = 512;
 
 /// Minimum block row count before mid-encode `WholeDictionary` cardinality / byte-budget fallback
 /// activates.
-pub(crate) const WHOLE_DICT_FALLBACK_MIN_ROWS: usize = 256;
+pub(crate) const WHOLE_DICTIONARY_FALLBACK_ROWS_MIN: usize = 256;
 
 /// Maximum distinct-value percentage of `num_rows` tolerated during `WholeDictionary` encoding before
 /// aborting and falling back to framed encoding (`65%`).
-pub(crate) const WHOLE_DICT_MAX_DISTINCT_PCT: usize = 65;
+pub(crate) const WHOLE_DICTIONARY_DISTINCT_PERCENT_MAX: usize = 65;
 
 /// Parquet-style dictionary byte ceiling (`16 MiB`) enforced during `WholeDictionary` encoding once
-/// distinct entries reach [`WHOLE_DICT_FALLBACK_MIN_ROWS`].
-pub(crate) const WHOLE_DICT_MAX_ANCHOR_BYTES: usize = 16 * 1024 * 1024;
+/// distinct entries reach [`WHOLE_DICTIONARY_FALLBACK_ROWS_MIN`].
+pub(crate) const WHOLE_DICTIONARY_ANCHOR_BYTES_MAX: usize = 16 * 1024 * 1024;
 
 /// Maximum rows decoded per streaming scratch batch in internal scans (`hash_all_with` and
 /// `compute_zone_map_framed`).
@@ -83,8 +83,8 @@ const _: () = assert!(
 // `block/decode/whole_dictionary.rs`).
 const _: () = assert!(STREAM_BATCH_ROWS > 0);
 const _: () = assert!(STREAM_BATCH_BYTES > 0);
-const _: () = assert!(WHOLE_DICT_MAX_DISTINCT_PCT > 0);
-const _: () = assert!(WHOLE_DICT_MAX_DISTINCT_PCT <= 100);
+const _: () = assert!(WHOLE_DICTIONARY_DISTINCT_PERCENT_MAX > 0);
+const _: () = assert!(WHOLE_DICTIONARY_DISTINCT_PERCENT_MAX <= 100);
 const _: () = assert!(*CodecConfig::SYMBOLS_MAX_RANGE.start() >= 256);
 const _: () =
     assert!(*CodecConfig::SYMBOLS_MAX_RANGE.start() <= *CodecConfig::SYMBOLS_MAX_RANGE.end());

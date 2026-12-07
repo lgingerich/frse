@@ -23,7 +23,7 @@ const _: () = assert!(GROUP_ROWS as usize == MINI_BLOCK_ROWS);
 struct WholeDictionaryQuarter<'a> {
     groups: Range<u32>,
     /// Block byte offset of `output[0]`.
-    base: u32,
+    output_start: u32,
     output: &'a mut [u8],
     row_offsets_output: &'a mut [u32],
     /// Bytes written to `output` so far.
@@ -146,7 +146,7 @@ pub(super) fn decode_whole_dictionary_simd<S: Simd>(
         let mut quarters = [
             WholeDictionaryQuarter {
                 groups: 0..group1_u32,
-                base: 0,
+                output_start: 0,
                 output: buf0,
                 row_offsets_output: rows0,
                 write_pos: 0,
@@ -154,7 +154,7 @@ pub(super) fn decode_whole_dictionary_simd<S: Simd>(
             },
             WholeDictionaryQuarter {
                 groups: group1_u32..group2_u32,
-                base: out_split1,
+                output_start: out_split1,
                 output: buf1,
                 row_offsets_output: rows1,
                 write_pos: 0,
@@ -162,7 +162,7 @@ pub(super) fn decode_whole_dictionary_simd<S: Simd>(
             },
             WholeDictionaryQuarter {
                 groups: group2_u32..group3_u32,
-                base: out_split2,
+                output_start: out_split2,
                 output: buf2,
                 row_offsets_output: rows2,
                 write_pos: 0,
@@ -170,7 +170,7 @@ pub(super) fn decode_whole_dictionary_simd<S: Simd>(
             },
             WholeDictionaryQuarter {
                 groups: group3_u32..group_count_u32,
-                base: out_split3,
+                output_start: out_split3,
                 output: buf3,
                 row_offsets_output: rows3,
                 write_pos: 0,
@@ -210,10 +210,10 @@ pub(super) fn decode_whole_dictionary_simd<S: Simd>(
                 ids.unpack_group(grp2, MINI_BLOCK_ROWS, ids2);
                 ids.unpack_group(grp3, MINI_BLOCK_ROWS, ids3);
 
-                let end0 = (group_out_offsets[grp0 + 1] - quarter0.base) as usize;
-                let end1 = (group_out_offsets[grp1 + 1] - quarter1.base) as usize;
-                let end2 = (group_out_offsets[grp2 + 1] - quarter2.base) as usize;
-                let end3 = (group_out_offsets[grp3 + 1] - quarter3.base) as usize;
+                let end0 = (group_out_offsets[grp0 + 1] - quarter0.output_start) as usize;
+                let end1 = (group_out_offsets[grp1 + 1] - quarter1.output_start) as usize;
+                let end2 = (group_out_offsets[grp2 + 1] - quarter2.output_start) as usize;
+                let end3 = (group_out_offsets[grp3 + 1] - quarter3.output_start) as usize;
 
                 let (Some(row_dst0), Some(row_dst1), Some(row_dst2), Some(row_dst3)) = (
                     quarter0.row_offsets_output[quarter0.row_index as usize..]
@@ -225,7 +225,7 @@ pub(super) fn decode_whole_dictionary_simd<S: Simd>(
                     quarter3.row_offsets_output[quarter3.row_index as usize..]
                         .first_chunk_mut::<MINI_BLOCK_ROWS>(),
                 ) else {
-                    unreachable!("packed whole-dict group always has MINI_BLOCK_ROWS rows");
+                    unreachable!("packed whole-dictionary group always has MINI_BLOCK_ROWS rows");
                 };
 
                 // Hoist the per-group padding check and specialize by `anchors.max_len` so the
@@ -238,9 +238,9 @@ pub(super) fn decode_whole_dictionary_simd<S: Simd>(
                 {
                     for lane in 0..MINI_BLOCK_ROWS {
                         row_dst0[lane] = quarter0.write_pos;
-                        row_dst1[lane] = quarter1.base + quarter1.write_pos;
-                        row_dst2[lane] = quarter2.base + quarter2.write_pos;
-                        row_dst3[lane] = quarter3.base + quarter3.write_pos;
+                        row_dst1[lane] = quarter1.output_start + quarter1.write_pos;
+                        row_dst2[lane] = quarter2.output_start + quarter2.write_pos;
+                        row_dst3[lane] = quarter3.output_start + quarter3.write_pos;
                         quarter0.write_pos = copy_anchor_simd16(
                             simd,
                             anchors,
@@ -278,9 +278,9 @@ pub(super) fn decode_whole_dictionary_simd<S: Simd>(
                 {
                     for lane in 0..MINI_BLOCK_ROWS {
                         row_dst0[lane] = quarter0.write_pos;
-                        row_dst1[lane] = quarter1.base + quarter1.write_pos;
-                        row_dst2[lane] = quarter2.base + quarter2.write_pos;
-                        row_dst3[lane] = quarter3.base + quarter3.write_pos;
+                        row_dst1[lane] = quarter1.output_start + quarter1.write_pos;
+                        row_dst2[lane] = quarter2.output_start + quarter2.write_pos;
+                        row_dst3[lane] = quarter3.output_start + quarter3.write_pos;
                         quarter0.write_pos = copy_anchor_simd32(
                             simd,
                             anchors,
@@ -317,9 +317,9 @@ pub(super) fn decode_whole_dictionary_simd<S: Simd>(
                 {
                     for lane in 0..MINI_BLOCK_ROWS {
                         row_dst0[lane] = quarter0.write_pos;
-                        row_dst1[lane] = quarter1.base + quarter1.write_pos;
-                        row_dst2[lane] = quarter2.base + quarter2.write_pos;
-                        row_dst3[lane] = quarter3.base + quarter3.write_pos;
+                        row_dst1[lane] = quarter1.output_start + quarter1.write_pos;
+                        row_dst2[lane] = quarter2.output_start + quarter2.write_pos;
+                        row_dst3[lane] = quarter3.output_start + quarter3.write_pos;
                         quarter0.write_pos = copy_anchor_simd64(
                             simd,
                             anchors,
@@ -352,9 +352,9 @@ pub(super) fn decode_whole_dictionary_simd<S: Simd>(
                 } else {
                     for lane in 0..MINI_BLOCK_ROWS {
                         row_dst0[lane] = quarter0.write_pos;
-                        row_dst1[lane] = quarter1.base + quarter1.write_pos;
-                        row_dst2[lane] = quarter2.base + quarter2.write_pos;
-                        row_dst3[lane] = quarter3.base + quarter3.write_pos;
+                        row_dst1[lane] = quarter1.output_start + quarter1.write_pos;
+                        row_dst2[lane] = quarter2.output_start + quarter2.write_pos;
+                        row_dst3[lane] = quarter3.output_start + quarter3.write_pos;
                         quarter0.write_pos = copy_anchor_exact(
                             anchors,
                             ids0[lane] as usize,
@@ -405,17 +405,17 @@ pub(super) fn decode_whole_dictionary_simd<S: Simd>(
         // Each quarter must end exactly where the next one's split starts.
         for pair in quarters.windows(2) {
             assert_eq!(
-                pair[0].base + pair[0].write_pos,
-                pair[1].base,
+                pair[0].output_start + pair[0].write_pos,
+                pair[1].output_start,
                 "a quarter's groups decode to group_out_offsets at its split"
             );
         }
-        return (quarters[3].base + quarters[3].write_pos) as usize;
+        return (quarters[3].output_start + quarters[3].write_pos) as usize;
     }
 
     let mut quarter = WholeDictionaryQuarter {
         groups: 0..narrow(group_count),
-        base: 0,
+        output_start: 0,
         output: out,
         row_offsets_output: row_offsets,
         write_pos: 0,
@@ -454,7 +454,7 @@ fn decode_whole_group<S: Simd>(
             let len_u32 = anchors.offsets[anchor_id + 1] - anchors.offsets[anchor_id];
             let slice = anchors.slice(anchor_id);
             let len = slice.len();
-            let mut abs_offset = quarter.base + quarter.write_pos;
+            let mut abs_offset = quarter.output_start + quarter.write_pos;
             for slot in offsets_dst.iter_mut() {
                 *slot = abs_offset;
                 abs_offset += len_u32;
@@ -486,7 +486,7 @@ fn decode_whole_group<S: Simd>(
             let mut prev_lane = 0usize;
             while mask != 0 {
                 let lane = mask.trailing_zeros() as usize;
-                let cur_offset = quarter.base + quarter.write_pos;
+                let cur_offset = quarter.output_start + quarter.write_pos;
                 offsets_dst[prev_lane..=lane].fill(cur_offset);
                 let idx = group_ids[exc_idx] as usize;
                 quarter.write_pos =
@@ -496,7 +496,7 @@ fn decode_whole_group<S: Simd>(
                 mask &= mask - 1;
             }
             if prev_lane < count {
-                let cur_offset = quarter.base + quarter.write_pos;
+                let cur_offset = quarter.output_start + quarter.write_pos;
                 offsets_dst[prev_lane..count].fill(cur_offset);
             }
         }
@@ -505,7 +505,7 @@ fn decode_whole_group<S: Simd>(
             if anchors.max_len <= 16 && quarter.output.len() >= 16 {
                 let safe_limit = quarter.output.len() - 16;
                 for (slot, &anchor_id) in offsets_dst.iter_mut().zip(group_ids.iter()).take(count) {
-                    *slot = quarter.base + quarter.write_pos;
+                    *slot = quarter.output_start + quarter.write_pos;
                     let idx = anchor_id as usize;
                     quarter.write_pos = if quarter.write_pos as usize <= safe_limit {
                         copy_anchor_simd16(simd, anchors, idx, quarter.output, quarter.write_pos)
@@ -516,7 +516,7 @@ fn decode_whole_group<S: Simd>(
             } else if anchors.max_len <= 32 && quarter.output.len() >= 32 {
                 let safe_limit = quarter.output.len() - 32;
                 for (slot, &anchor_id) in offsets_dst.iter_mut().zip(group_ids.iter()).take(count) {
-                    *slot = quarter.base + quarter.write_pos;
+                    *slot = quarter.output_start + quarter.write_pos;
                     let idx = anchor_id as usize;
                     quarter.write_pos = if quarter.write_pos as usize <= safe_limit {
                         copy_anchor_simd32(simd, anchors, idx, quarter.output, quarter.write_pos)
@@ -529,7 +529,7 @@ fn decode_whole_group<S: Simd>(
                 let safe_limit = quarter.output.len().saturating_sub(64);
                 let use_fast = anchors.max_len <= 64 && quarter.output.len() >= 64;
                 for (slot, &anchor_id) in offsets_dst.iter_mut().zip(group_ids.iter()).take(count) {
-                    *slot = quarter.base + quarter.write_pos;
+                    *slot = quarter.output_start + quarter.write_pos;
                     let idx = anchor_id as usize;
                     quarter.write_pos = if use_fast && quarter.write_pos as usize <= safe_limit {
                         copy_anchor_simd64(simd, anchors, idx, quarter.output, quarter.write_pos)

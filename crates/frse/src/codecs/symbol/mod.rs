@@ -43,17 +43,19 @@ pub(super) const LEN_MASK: [u64; 9] = [
     0xFFFF_FFFF_FFFF_FFFF,
 ];
 
-/// Maximum number of symbols supported in a single dictionary (`2^12`).
-pub(super) const MAX_SYMS: usize = 4096;
+/// Maximum number of symbols supported in a single dictionary (`2^12`): the end of
+/// [`CodecConfig::SYMBOLS_MAX_RANGE`], so the largest `symbols_max` the config accepts always
+/// fits the trainer's fixed-size tables.
+pub(super) const SYMBOLS_MAX: usize = *CodecConfig::SYMBOLS_MAX_RANGE.end() as usize;
 
 /// Maximum byte length of a single phrase (`16` bytes -> single 128-bit `u8x16` load/store).
-pub(super) const MAX_PHRASE_LEN: u8 = 16;
+pub(super) const PHRASE_LEN_MAX: u8 = 16;
 
-const _: () = assert!(MAX_SYMS == (1usize << 12));
-const _: () = assert!(MAX_SYMS.is_power_of_two());
-const _: () = assert!(MAX_PHRASE_LEN as usize == 16);
-// 4-phrase unrolled SIMD decode writes up to `4 * MAX_PHRASE_LEN` bytes within output tail padding.
-const _: () = assert!(DECODE_BUFFER_PADDING as usize >= 4 * (MAX_PHRASE_LEN as usize));
+const _: () = assert!(SYMBOLS_MAX == (1usize << 12));
+const _: () = assert!(SYMBOLS_MAX.is_power_of_two());
+const _: () = assert!(PHRASE_LEN_MAX as usize == 16);
+// 4-phrase unrolled SIMD decode writes up to `4 * PHRASE_LEN_MAX` bytes within output tail padding.
+const _: () = assert!(DECODE_BUFFER_PADDING as usize >= 4 * (PHRASE_LEN_MAX as usize));
 
 /// Code width of the zero-escape symbol dictionary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,7 +93,7 @@ pub(crate) const fn symbol_table_capacity(width: SymbolWidth, symbol_count: usiz
             } else if symbol_count <= 2048 {
                 2048
             } else {
-                MAX_SYMS
+                SYMBOLS_MAX
             }
         }
     }
@@ -107,7 +109,7 @@ pub(crate) struct SymbolTable {
     pub(crate) lens_pad: Vec<u8>,
     /// Power-of-two padded 16B-stride phrase entries (`0` when empty).
     pub(crate) table16: Vec<[u8; 16]>,
-    /// Number of active symbols (`<= 256` for `U8`, `<= MAX_SYMS` for `U12`).
+    /// Number of active symbols (`<= 256` for `U8`, `<= SYMBOLS_MAX` for `U12`).
     pub(crate) symbol_count: u16,
     /// Maximum phrase length present in this dictionary (`0` if empty, else `1..=16`).
     pub(crate) max_len: u8,
@@ -120,17 +122,21 @@ pub(crate) struct SymbolTable {
 /// pointers in registers without aliasing reloads.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct SymbolStream<'a> {
-    pub(crate) dict: &'a SymbolTable,
-    pub(crate) offsets: &'a [u32],
+    pub(crate) symbol_table: &'a SymbolTable,
+    pub(crate) token_offsets: &'a [u32],
     pub(crate) payload: &'a [u8],
 }
 
 impl<'a> SymbolStream<'a> {
     #[inline(always)]
-    pub(crate) const fn new(dict: &'a SymbolTable, offsets: &'a [u32], payload: &'a [u8]) -> Self {
+    pub(crate) const fn new(
+        symbol_table: &'a SymbolTable,
+        token_offsets: &'a [u32],
+        payload: &'a [u8],
+    ) -> Self {
         Self {
-            dict,
-            offsets,
+            symbol_table,
+            token_offsets,
             payload,
         }
     }
@@ -157,7 +163,7 @@ pub(super) const fn u12_byte_offset(token_index: usize) -> usize {
 /// encode so read-only query/decode paths pay zero encoder memory or CPU.
 #[derive(Debug, Clone)]
 pub struct SeedDictionary {
-    pub(crate) table: Arc<SymbolTable>,
+    pub(crate) symbol_table: Arc<SymbolTable>,
     pub(super) encoder: Arc<OnceLock<SymbolEncoder>>,
     pub(super) fingerprint: u128,
 }
@@ -166,10 +172,10 @@ impl SeedDictionary {
     /// Train a reusable column-level seed dictionary from representative sample rows.
     #[must_use]
     pub fn train(sample_rows: &[&[u8]], config: &CodecConfig) -> Self {
-        let (dict, encoder) = SymbolTable::train_seed(sample_rows, config);
-        let fingerprint = dict.fingerprint();
+        let (symbol_table, encoder) = SymbolTable::train_seed(sample_rows, config);
+        let fingerprint = symbol_table.fingerprint();
         Self {
-            table: dict,
+            symbol_table,
             encoder: Arc::new(OnceLock::from(encoder)),
             fingerprint,
         }
@@ -180,19 +186,19 @@ impl SeedDictionary {
     #[must_use]
     pub(crate) fn encoder(&self) -> &SymbolEncoder {
         self.encoder
-            .get_or_init(|| SymbolEncoder::from_table(Arc::clone(&self.table)))
+            .get_or_init(|| SymbolEncoder::from_symbol_table(Arc::clone(&self.symbol_table)))
     }
 
     /// Number of symbols in this seed dictionary.
     #[must_use]
     pub fn symbol_count(&self) -> u16 {
-        self.table.symbol_count
+        self.symbol_table.symbol_count
     }
 
     /// Symbol code width selected for this seed dictionary.
     #[must_use]
     pub fn symbol_width(&self) -> SymbolWidth {
-        self.table.width
+        self.symbol_table.width
     }
 
     /// Deterministic 128-bit SipHash-2-4 fingerprint of the canonical dictionary wire bytes.
@@ -248,7 +254,8 @@ impl SymbolTable {
         max_tokens.saturating_mul(self.max_len as u64)
     }
 
-    /// Fixed 256-entry padded decode tables for zero-bounds-check `U8` lookup (non-empty `U8` dict).
+    /// Fixed 256-entry padded decode tables for zero-bounds-check `U8` lookup (non-empty `U8`
+    /// symbol table).
     #[inline(always)]
     #[must_use]
     pub(crate) fn tables_u8(&self) -> (&[[u8; 16]; 256], &[u8; 256]) {

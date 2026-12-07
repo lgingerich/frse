@@ -30,7 +30,7 @@ fn arbitrary_column() -> impl Strategy<Value = Vec<Option<Vec<u8>>>> {
             ),
             0..90
         ),
-        // 2. Structured prefix + suffix (triggers PrefixDictionary / Stride8Prefix + Sym / Nibble16 + PFOR).
+        // 2. Structured prefix + suffix (triggers PrefixDictionary / Stride8Prefix + Symbol / Nibble16 + PFOR).
         prop::collection::vec(
             (
                 0u8..4,

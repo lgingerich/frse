@@ -72,11 +72,11 @@ pub(crate) fn is_valid_bit(validity: Option<&[u8]>, row_id: usize) -> bool {
 /// Return the `word_idx`-th 64-bit validity word (`1` = valid, `0` = NULL or past `num_rows`).
 #[inline(always)]
 pub(crate) fn validity_word(validity: Option<&[u8]>, word_idx: usize, num_rows: usize) -> u64 {
-    let base = word_idx * BITMAP_WORD_BITS;
-    if base >= num_rows {
+    let base_row = word_idx * BITMAP_WORD_BITS;
+    if base_row >= num_rows {
         return 0;
     }
-    let remaining = num_rows - base;
+    let remaining = num_rows - base_row;
     let mask = if remaining >= BITMAP_WORD_BITS {
         u64::MAX
     } else {

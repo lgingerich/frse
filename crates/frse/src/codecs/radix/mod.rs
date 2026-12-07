@@ -36,7 +36,7 @@ pub(crate) const NO_DIGIT: u8 = u8::MAX;
 /// (`255` = absent).
 #[derive(Debug, Clone)]
 pub(crate) struct Alphabet<const N: usize> {
-    pub(crate) table: [u8; N],
+    pub(crate) digit_bytes: [u8; N],
     pub(crate) inverse: [u8; 256],
 }
 
@@ -45,14 +45,17 @@ pub(crate) type Alphabet64 = Alphabet<64>;
 
 impl<const N: usize> Alphabet<N> {
     #[must_use]
-    pub(crate) fn from_table(table: [u8; N]) -> Self {
+    pub(crate) fn from_digit_bytes(digit_bytes: [u8; N]) -> Self {
         let mut inverse = [NO_DIGIT; 256];
-        for (digit, &byte) in table.iter().enumerate() {
+        for (digit, &byte) in digit_bytes.iter().enumerate() {
             if inverse[usize::from(byte)] == NO_DIGIT {
                 inverse[usize::from(byte)] = narrow(digit);
             }
         }
-        Self { table, inverse }
+        Self {
+            digit_bytes,
+            inverse,
+        }
     }
 
     #[must_use]
@@ -61,17 +64,20 @@ impl<const N: usize> Alphabet<N> {
             mask_popcount(mask) as usize <= N,
             "radix discovery caps the alphabet mask at N bytes"
         );
-        let mut table = [0u8; N];
+        let mut digit_bytes = [0u8; N];
         let mut inverse = [NO_DIGIT; 256];
         let mut digit = 0usize;
         for byte in 0u8..=u8::MAX {
             if ((mask[usize::from(byte >> 6)] >> (byte & 63)) & 1) != 0 {
-                table[digit] = byte;
+                digit_bytes[digit] = byte;
                 inverse[usize::from(byte)] = narrow(digit);
                 digit += 1;
             }
         }
-        Self { table, inverse }
+        Self {
+            digit_bytes,
+            inverse,
+        }
     }
 
     /// True iff every byte in `slice` belongs to this alphabet.
@@ -83,34 +89,34 @@ impl<const N: usize> Alphabet<N> {
             .all(|&byte| self.inverse[usize::from(byte)] != NO_DIGIT)
     }
 
-    /// Leading run of pairwise-distinct entries in `table` (number of canonical digits).
+    /// Leading run of pairwise-distinct entries in `digit_bytes` (number of canonical digits).
     #[must_use]
     pub(crate) fn digits(&self) -> usize {
         let mut seen = [false; 256];
-        self.table
+        self.digit_bytes
             .iter()
             .take_while(|&&byte| !std::mem::replace(&mut seen[usize::from(byte)], true))
             .count()
     }
 
     pub(crate) fn write_wire(&self, out: &mut impl WireSink) {
-        out.extend_bytes(&self.table);
+        out.extend_bytes(&self.digit_bytes);
     }
 
     pub(crate) fn read_wire(reader: &mut WireReader<'_>) -> Result<Self, CodecError> {
-        let table = reader.read_array::<N>()?;
+        let digit_bytes = reader.read_array::<N>()?;
         let mut seen = [false; 256];
         let mut digits = 0usize;
-        while digits < N && !seen[usize::from(table[digits])] {
-            seen[usize::from(table[digits])] = true;
+        while digits < N && !seen[usize::from(digit_bytes[digits])] {
+            seen[usize::from(digit_bytes[digits])] = true;
             digits += 1;
         }
-        if table[digits..].iter().any(|&byte| byte != 0) {
+        if digit_bytes[digits..].iter().any(|&byte| byte != 0) {
             return Err(CodecError::CorruptBlock {
                 detail: "alphabet has non-zero entries after first duplicate",
             });
         }
-        Ok(Self::from_table(table))
+        Ok(Self::from_digit_bytes(digit_bytes))
     }
 }
 
@@ -120,7 +126,7 @@ impl Alphabet16 {
     #[must_use]
     pub(crate) fn byte_at(&self, compressed: &[u8], char_idx: usize) -> u8 {
         let nibble = (compressed[char_idx >> 1] >> ((char_idx & 1) * 4)) & 0x0F;
-        self.table[usize::from(nibble)]
+        self.digit_bytes[usize::from(nibble)]
     }
 
     /// True iff `compressed` (`decoded_len.div_ceil(2)` bytes) holds `decoded_len` canonical 4-bit
@@ -160,7 +166,7 @@ impl Alphabet64 {
         // byte, and the 0 fills bits the `& 0x3F` mask discards. Otherwise the next byte exists.
         let high = u16::from(compressed.get(byte_idx + 1).copied().unwrap_or(0));
         let digit = usize::from(((low | (high << 8)) >> shift) & 0x3F);
-        self.table[digit]
+        self.digit_bytes[digit]
     }
 
     /// True iff `compressed` (`(decoded_len * 6).div_ceil(8)` bytes) holds `decoded_len` canonical
@@ -214,7 +220,7 @@ impl PackedAlphabet for Alphabet16 {
 
     #[inline(always)]
     fn first_decoded_byte(&self, first_packed_byte: u8) -> u8 {
-        self.table[usize::from(first_packed_byte & 0x0F)]
+        self.digit_bytes[usize::from(first_packed_byte & 0x0F)]
     }
 
     #[inline(always)]
@@ -231,7 +237,7 @@ impl PackedAlphabet for Alphabet64 {
 
     #[inline(always)]
     fn first_decoded_byte(&self, first_packed_byte: u8) -> u8 {
-        self.table[usize::from(first_packed_byte & 0x3F)]
+        self.digit_bytes[usize::from(first_packed_byte & 0x3F)]
     }
 
     #[inline(always)]
@@ -292,13 +298,13 @@ impl RadixExceptions {
     }
 
     #[must_use]
-    pub(crate) fn wire_bytes(&self) -> usize {
-        Self::wire_bytes_of(&self.row_ids, &self.offsets, self.data.len())
+    pub(crate) fn wire_len(&self) -> usize {
+        Self::wire_len_of(&self.row_ids, &self.offsets, self.data.len())
     }
 
     /// Exact [`Self::write_wire`] size of an exception table with these row ids, data offsets,
     /// and `data_len` data bytes, without building the table.
-    pub(crate) fn wire_bytes_of(row_ids: &[u32], offsets: &[u32], data_len: usize) -> usize {
+    pub(crate) fn wire_len_of(row_ids: &[u32], offsets: &[u32], data_len: usize) -> usize {
         let mut sink = CountingSink::default();
         Self::write_wire_parts(row_ids, offsets, &mut sink);
         u64_to_usize(sink.written_bytes()) + data_len
@@ -530,7 +536,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "admitted to the alphabet")]
     fn radix_encoding_an_out_of_alphabet_byte_panics_instead_of_corrupting_a_neighbour() {
-        let alphabet = Alphabet16::from_table(*b"0123456789abcdef");
+        let alphabet = Alphabet16::from_digit_bytes(*b"0123456789abcdef");
         let mut out = Vec::new();
         alphabet.encode(b"0z", &mut out);
     }
@@ -568,7 +574,7 @@ mod tests {
             exceptions,
             ..
         } = encoded(usize::MAX).expect("within the exception budget");
-        let exact = payload.len() - 32 + 64 + exceptions.map_or(0, |exc| exc.wire_bytes());
+        let exact = payload.len() - 32 + 64 + exceptions.map_or(0, |exc| exc.wire_len());
         for ceiling in exact - 3..=exact + 3 {
             assert_eq!(
                 radix64_beats_ceiling(&source, total_raw_bytes, ceiling, &alphabet),
@@ -615,7 +621,7 @@ mod tests {
 
     #[test]
     fn skeleton_decode_row_simd_all_length_boundaries() {
-        let alphabet = Alphabet16::from_table(*b"0123456789abcdef");
+        let alphabet = Alphabet16::from_digit_bytes(*b"0123456789abcdef");
         // Cover var_len <= 30 (previously hit scalar fallback), exact fast-path ceiling
         // (var_len == 32, total_len == 48), and general 64B scatter (> 32 var / > 48 total).
         let shapes: &[(usize, usize)] = &[
@@ -663,7 +669,7 @@ mod tests {
                 if ((const_mask >> pos) & 1) != 0 {
                     row.push(template_byte);
                 } else {
-                    row.push(alphabet.table[(var_idx * 7 + 3) % 16]);
+                    row.push(alphabet.digit_bytes[(var_idx * 7 + 3) % 16]);
                     var_idx += 1;
                 }
             }
@@ -712,7 +718,7 @@ mod tests {
 
     #[test]
     fn nibble16_compressed_contains_simd_all_lengths_and_boundaries() {
-        let alphabet = Alphabet16::from_table(*b"0123456789abcdef");
+        let alphabet = Alphabet16::from_digit_bytes(*b"0123456789abcdef");
         // Deterministic non-repeating hex stream of length 140 (covers compressed.len() up to 70).
         let mut stream = Vec::with_capacity(140);
         let mut state = 0x9E37_79B9_7F4A_7C15u64;
@@ -720,7 +726,7 @@ mod tests {
             state = state
                 .wrapping_mul(6_364_136_223_846_793_005)
                 .wrapping_add(1_442_695_040_888_963_407);
-            stream.push(alphabet.table[((state >> 60) as usize) & 0x0F]);
+            stream.push(alphabet.digit_bytes[((state >> 60) as usize) & 0x0F]);
         }
 
         // Cover compressed.len() across <16, 16, 17, 23, 24, 31, 32, 33, 47, 48, 49, 64, 65.
@@ -735,7 +741,7 @@ mod tests {
 
             // Collect needles covering start, 16B compressed-chunk crossings (decoded ~30..34,
             // ~62..66, ~94..98), very tail bytes, and odd-length trailing-nibble traps (appending
-            // table[0] == b'0' after the last real byte).
+            // digit_bytes[0] == b'0' after the last real byte).
             let mut needles: Vec<Vec<u8>> = vec![
                 b"0".to_vec(),
                 b"f".to_vec(),
@@ -743,8 +749,8 @@ mod tests {
                 b"ff".to_vec(),
                 b"dead".to_vec(),
                 b"0123456".to_vec(),
-                [row[row_len - 1], alphabet.table[0]].to_vec(),
-                [row[row_len - 2], row[row_len - 1], alphabet.table[0]].to_vec(),
+                [row[row_len - 1], alphabet.digit_bytes[0]].to_vec(),
+                [row[row_len - 2], row[row_len - 1], alphabet.digit_bytes[0]].to_vec(),
             ];
             for needle_len in [1usize, 2, 3, 4, 5, 7, 16] {
                 if needle_len <= row_len {
@@ -852,7 +858,7 @@ mod tests {
         };
         let mut wire = Vec::new();
         exceptions.write_wire(&mut wire);
-        assert_eq!(wire.len(), exceptions.wire_bytes());
+        assert_eq!(wire.len(), exceptions.wire_len());
         let mut reader = WireReader::new(&wire);
         let roundtrip = RadixExceptions::read_wire(&mut reader, 64).expect("valid exceptions");
         reader.finish().expect("no trailing bytes");

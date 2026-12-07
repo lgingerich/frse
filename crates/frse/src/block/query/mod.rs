@@ -21,11 +21,11 @@ use super::FrseBlock;
 use crate::config::DECODE_BUFFER_PADDING;
 
 /// Stack buffer size for zero-allocation scalar row fallback (`256B` row + `64B` SIMD tail pad).
-pub(super) const STACK_ROW_CAP: usize = 256 + DECODE_BUFFER_PADDING as usize;
-pub(super) const STACK_ROW_MAX: usize = STACK_ROW_CAP - DECODE_BUFFER_PADDING as usize;
+pub(super) const STACK_ROW_CAPACITY: usize = 256 + DECODE_BUFFER_PADDING as usize;
+pub(super) const STACK_ROW_LEN_MAX: usize = STACK_ROW_CAPACITY - DECODE_BUFFER_PADDING as usize;
 
-const _: () = assert!(STACK_ROW_MAX > 0);
-const _: () = assert!(STACK_ROW_CAP == STACK_ROW_MAX + DECODE_BUFFER_PADDING as usize);
+const _: () = assert!(STACK_ROW_LEN_MAX > 0);
+const _: () = assert!(STACK_ROW_CAPACITY == STACK_ROW_LEN_MAX + DECODE_BUFFER_PADDING as usize);
 
 impl FrseBlock {
     /// Decode a known-valid `row_id` into a stack buffer for rows `<= 256B` (zero heap
@@ -39,8 +39,8 @@ impl FrseBlock {
         callback: impl FnOnce(&[u8]) -> R,
     ) -> R {
         let row_len = self.row_byte_len(row_id);
-        if row_len <= STACK_ROW_MAX {
-            let mut stack_buf = [0u8; STACK_ROW_CAP];
+        if row_len <= STACK_ROW_LEN_MAX {
+            let mut stack_buf = [0u8; STACK_ROW_CAPACITY];
             let decoded_len = self.decode_valid_row_into_slice(row_id, &mut stack_buf);
             callback(&stack_buf[..decoded_len])
         } else {
@@ -63,8 +63,8 @@ impl FrseBlock {
         callback: impl FnOnce(&[u8]) -> R,
     ) -> R {
         let row_len = self.row_byte_len(row_id);
-        if row_len <= STACK_ROW_MAX {
-            let mut stack_buf = [0u8; STACK_ROW_CAP];
+        if row_len <= STACK_ROW_LEN_MAX {
+            let mut stack_buf = [0u8; STACK_ROW_CAPACITY];
             let decoded_len = self.decode_valid_row_into_slice(row_id, &mut stack_buf);
             callback(&stack_buf[..decoded_len])
         } else {

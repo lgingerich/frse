@@ -140,16 +140,18 @@ fn decode_framed_residual_hoisted<S: Simd>(
             residual_dst[..residual_len].copy_from_slice(&payload[packed_start..packed_end]);
         }
         ResidualData::Symbol {
-            dict,
-            offsets,
+            symbol_table,
+            token_offsets,
             payload,
         } => {
-            let (token_start, token_end) =
-                (offsets[row_idx] as usize, offsets[row_idx + 1] as usize);
+            let (token_start, token_end) = (
+                token_offsets[row_idx] as usize,
+                token_offsets[row_idx + 1] as usize,
+            );
             if token_start != token_end {
                 decode_symbol_tokens(
                     simd,
-                    dict,
+                    symbol_table,
                     payload,
                     token_start,
                     token_end,
@@ -187,30 +189,32 @@ fn decode_framed_range_bytes(
     range: Range<usize>,
     out: &mut [u8],
 ) {
-    let base = row_out_offsets[range.start] as usize;
-    let total = row_out_offsets[range.end] as usize - base;
+    let output_start = row_out_offsets[range.start] as usize;
+    let total = row_out_offsets[range.end] as usize - output_start;
     if total == 0 {
         return;
     }
 
-    // Fast contiguous range paths for Direct+Raw and Direct+Sym.
+    // Fast contiguous range paths for Direct+Raw and Direct+Symbol.
     if prefix.is_none() {
         match residuals {
             ResidualData::Empty => return,
             ResidualData::Raw { payload, .. } => {
-                out[..total].copy_from_slice(&payload[base..base + total]);
+                out[..total].copy_from_slice(&payload[output_start..output_start + total]);
                 return;
             }
             ResidualData::Symbol {
-                dict,
-                offsets,
+                symbol_table,
+                token_offsets,
                 payload,
             } => {
-                let token_start = offsets[range.start] as usize;
-                let token_end = offsets[range.end] as usize;
+                let token_start = token_offsets[range.start] as usize;
+                let token_end = token_offsets[range.end] as usize;
                 if token_start != token_end {
                     dispatch!(Level::new(), simd => {
-                        decode_symbol_tokens(simd, dict, payload, token_start, token_end, out, total);
+                        decode_symbol_tokens(
+                            simd, symbol_table, payload, token_start, token_end, out, total,
+                        );
                     });
                 }
                 return;
@@ -380,12 +384,12 @@ impl FrseBlock {
                 row_out_offsets,
                 residuals,
             } => {
-                let base = row_out_offsets[range.start];
-                let total = (row_out_offsets[range.end] - base) as usize;
+                let output_start = row_out_offsets[range.start];
+                let total = (row_out_offsets[range.end] - output_start) as usize;
                 row_offsets.clear();
                 row_offsets.reserve(range.len() + 1);
                 for &offset in &row_out_offsets[range.start..=range.end] {
-                    row_offsets.push(offset - base);
+                    row_offsets.push(offset - output_start);
                 }
                 let Some(needed) = total.checked_add(DECODE_BUFFER_PADDING as usize) else {
                     return Err(CodecError::OffsetOverflow {

@@ -121,14 +121,14 @@ impl FrseBlock {
                         &payload[payload_start..payload_end] == remaining
                     }
                     ResidualData::Symbol {
-                        dict,
-                        offsets,
+                        symbol_table,
+                        token_offsets,
                         payload,
                     } => symbol_early_exit_eq(
-                        dict,
+                        symbol_table,
                         payload,
-                        offsets[row_id] as usize,
-                        offsets[row_id + 1] as usize,
+                        token_offsets[row_id] as usize,
+                        token_offsets[row_id + 1] as usize,
                         remaining,
                     ),
                     ResidualData::Radix(radix) => {
@@ -170,46 +170,52 @@ impl FrseBlock {
                 row_out_offsets,
                 residuals,
             } => {
-                let len_a = row_len(row_out_offsets, left_row_id);
-                let len_b = row_len(row_out_offsets, right_row_id);
-                if len_a != len_b {
+                let left_len = row_len(row_out_offsets, left_row_id);
+                let right_len = row_len(row_out_offsets, right_row_id);
+                if left_len != right_len {
                     return false;
                 }
-                let prefix_a = prefix.as_ref().map_or(&[][..], |prefix_frame| {
+                let left_prefix = prefix.as_ref().map_or(&[][..], |prefix_frame| {
                     prefix_frame.prefix_slice(left_row_id)
                 });
-                let prefix_b = prefix.as_ref().map_or(&[][..], |prefix_frame| {
+                let right_prefix = prefix.as_ref().map_or(&[][..], |prefix_frame| {
                     prefix_frame.prefix_slice(right_row_id)
                 });
-                if prefix_a.len() == prefix_b.len() && prefix_a == prefix_b {
-                    let residual_len = len_a - prefix_a.len();
+                if left_prefix.len() == right_prefix.len() && left_prefix == right_prefix {
+                    let residual_len = left_len - left_prefix.len();
                     if residual_len == 0 {
                         return true;
                     }
                     match residuals {
                         ResidualData::Empty => return true,
                         ResidualData::Raw { offsets, payload } => {
-                            let (start_a, end_a) =
+                            let (left_start, left_end) =
                                 raw_row_span(offsets.as_deref(), row_out_offsets, left_row_id);
-                            let (start_b, end_b) =
+                            let (right_start, right_end) =
                                 raw_row_span(offsets.as_deref(), row_out_offsets, right_row_id);
-                            return payload[start_a..end_a] == payload[start_b..end_b];
+                            return payload[left_start..left_end]
+                                == payload[right_start..right_end];
                         }
                         ResidualData::Symbol {
-                            dict,
-                            offsets,
+                            symbol_table,
+                            token_offsets,
                             payload,
                         } => {
-                            let (start_a, end_a) = (
-                                offsets[left_row_id] as usize,
-                                offsets[left_row_id + 1] as usize,
+                            let (left_start, left_end) = (
+                                token_offsets[left_row_id] as usize,
+                                token_offsets[left_row_id + 1] as usize,
                             );
-                            let (start_b, end_b) = (
-                                offsets[right_row_id] as usize,
-                                offsets[right_row_id + 1] as usize,
+                            let (right_start, right_end) = (
+                                token_offsets[right_row_id] as usize,
+                                token_offsets[right_row_id + 1] as usize,
                             );
                             return symbol_streams_eq(
-                                dict, payload, start_a, end_a, start_b, end_b,
+                                symbol_table,
+                                payload,
+                                left_start,
+                                left_end,
+                                right_start,
+                                right_end,
                             );
                         }
                         ResidualData::Radix(radix) => {
@@ -219,8 +225,8 @@ impl FrseBlock {
                         }
                     }
                 }
-                self.with_decoded_valid_row(left_row_id, |row_a| {
-                    self.with_decoded_valid_row(right_row_id, |row_b| row_a == row_b)
+                self.with_decoded_valid_row(left_row_id, |left_row| {
+                    self.with_decoded_valid_row(right_row_id, |right_row| left_row == right_row)
                 })
             }
         }
@@ -429,14 +435,14 @@ impl FrseBlock {
                         payload[payload_start..payload_end].starts_with(remaining)
                     }
                     ResidualData::Symbol {
-                        dict,
-                        offsets,
+                        symbol_table,
+                        token_offsets,
                         payload,
                     } => symbol_early_exit_starts_with(
-                        dict,
+                        symbol_table,
                         payload,
-                        offsets[row_id] as usize,
-                        offsets[row_id + 1] as usize,
+                        token_offsets[row_id] as usize,
+                        token_offsets[row_id + 1] as usize,
                         remaining,
                     ),
                     ResidualData::Radix(radix) => {
@@ -558,16 +564,30 @@ impl FrseBlock {
                 }
             }
             ResidualData::Symbol {
-                dict,
-                offsets,
+                symbol_table,
+                token_offsets,
                 payload,
             } => {
-                let (token_start, token_end) =
-                    (offsets[row_id] as usize, offsets[row_id + 1] as usize);
+                let (token_start, token_end) = (
+                    token_offsets[row_id] as usize,
+                    token_offsets[row_id + 1] as usize,
+                );
                 if exact {
-                    symbol_early_exit_eq(dict, payload, token_start, token_end, target_bytes)
+                    symbol_early_exit_eq(
+                        symbol_table,
+                        payload,
+                        token_start,
+                        token_end,
+                        target_bytes,
+                    )
                 } else {
-                    symbol_early_exit_ends_with(dict, payload, token_start, token_end, target_bytes)
+                    symbol_early_exit_ends_with(
+                        symbol_table,
+                        payload,
+                        token_start,
+                        token_end,
+                        target_bytes,
+                    )
                 }
             }
             ResidualData::Radix(radix) => {
@@ -643,14 +663,14 @@ impl FrseBlock {
                         payload[payload_start..payload_end].cmp(remaining_bound)
                     }
                     ResidualData::Symbol {
-                        dict,
-                        offsets,
+                        symbol_table,
+                        token_offsets,
                         payload,
                     } => symbol_early_exit_compare(
-                        dict,
+                        symbol_table,
                         payload,
-                        offsets[row_id] as usize,
-                        offsets[row_id + 1] as usize,
+                        token_offsets[row_id] as usize,
+                        token_offsets[row_id + 1] as usize,
                         remaining_bound,
                     ),
                     ResidualData::Radix(radix) => {
@@ -733,8 +753,8 @@ impl FrseBlock {
         if let BlockData::WholeDictionary { ids, .. } = &self.data {
             return Ok(Some(ids.get(left_row_id).cmp(&ids.get(right_row_id))));
         }
-        Ok(Some(self.with_decoded_valid_row(left_row_id, |row_a| {
-            self.with_decoded_valid_row(right_row_id, |row_b| row_a.cmp(row_b))
+        Ok(Some(self.with_decoded_valid_row(left_row_id, |left_row| {
+            self.with_decoded_valid_row(right_row_id, |right_row| left_row.cmp(right_row))
         })))
     }
 

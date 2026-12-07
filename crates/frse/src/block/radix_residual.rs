@@ -210,7 +210,7 @@ impl RadixResidual {
         }
     }
 
-    /// Decode `row_idx`'s residual (`residual_len` output bytes) into `dst` using preloaded
+    /// Decode `row_id`'s residual (`residual_len` output bytes) into `dst` using preloaded
     /// `regs`. `dst` must hold at least `residual_len` bytes; `residual_len + 32` keeps the row on
     /// the SIMD store path.
     ///
@@ -222,7 +222,7 @@ impl RadixResidual {
         &self,
         simd: S,
         regs: RadixSimdRegisters<S>,
-        row_idx: usize,
+        row_id: usize,
         residual_len: usize,
         dst: &mut [u8],
         copy_exception: bool,
@@ -242,7 +242,7 @@ impl RadixResidual {
                 RadixSimdRegisters::Nibble16(nib_regs),
             ) => {
                 let (packed_start, packed_end) =
-                    (offsets[row_idx] as usize, offsets[row_idx + 1] as usize);
+                    (offsets[row_id] as usize, offsets[row_id + 1] as usize);
                 if packed_start < packed_end {
                     decode_nibble16_simd(
                         simd,
@@ -255,7 +255,7 @@ impl RadixResidual {
                 } else if copy_exception
                     && let Some(raw) = exceptions
                         .as_deref()
-                        .and_then(|exc| exc.get(narrow(row_idx)))
+                        .and_then(|exc| exc.get(narrow(row_id)))
                 {
                     dst[..raw.len()].copy_from_slice(raw);
                 } else {
@@ -275,7 +275,7 @@ impl RadixResidual {
                 RadixSimdRegisters::Radix64(radix_regs),
             ) => {
                 let (packed_start, packed_end) =
-                    (offsets[row_idx] as usize, offsets[row_idx + 1] as usize);
+                    (offsets[row_id] as usize, offsets[row_id + 1] as usize);
                 if packed_start < packed_end {
                     decode_radix64_simd(
                         simd,
@@ -289,7 +289,7 @@ impl RadixResidual {
                 } else if copy_exception
                     && let Some(raw) = exceptions
                         .as_deref()
-                        .and_then(|exc| exc.get(narrow(row_idx)))
+                        .and_then(|exc| exc.get(narrow(row_id)))
                 {
                     dst[..raw.len()].copy_from_slice(raw);
                 } else {
@@ -317,7 +317,7 @@ impl RadixResidual {
                 let packed_len = usize::from(packed_len);
                 let total_len = usize::from(total_len);
                 let (packed_start, packed_end) =
-                    skeleton_row_span(offsets.as_deref(), packed_len, row_idx);
+                    skeleton_row_span(offsets.as_deref(), packed_len, row_id);
                 if packed_start < packed_end {
                     skeleton.decode_row_simd(
                         simd,
@@ -330,7 +330,7 @@ impl RadixResidual {
                 } else if copy_exception
                     && let Some(raw) = exceptions
                         .as_deref()
-                        .and_then(|exc| exc.get(narrow(row_idx)))
+                        .and_then(|exc| exc.get(narrow(row_id)))
                 {
                     dst[..raw.len()].copy_from_slice(raw);
                 } else if packed_len == 0 && residual_len == total_len {
@@ -380,14 +380,16 @@ impl RadixResidual {
     #[inline]
     pub(super) fn row_pair_eq(&self, left_row_id: usize, right_row_id: usize) -> Option<bool> {
         let PackedRowPair {
-            left: Range {
-                start: start_a,
-                end: end_a,
-            },
-            right: Range {
-                start: start_b,
-                end: end_b,
-            },
+            left:
+                Range {
+                    start: left_start,
+                    end: left_end,
+                },
+            right:
+                Range {
+                    start: right_start,
+                    end: right_end,
+                },
             payload,
             has_exceptions,
         } = match self {
@@ -399,13 +401,13 @@ impl RadixResidual {
                 ..
             }) => {
                 let packed_var_len = usize::from(skeleton.var_len).div_ceil(2);
-                let (start_a, end_a) =
+                let (left_start, left_end) =
                     skeleton_row_span(offsets.as_deref(), packed_var_len, left_row_id);
-                let (start_b, end_b) =
+                let (right_start, right_end) =
                     skeleton_row_span(offsets.as_deref(), packed_var_len, right_row_id);
                 PackedRowPair {
-                    left: start_a..end_a,
-                    right: start_b..end_b,
+                    left: left_start..left_end,
+                    right: right_start..right_end,
                     payload: payload.as_slice(),
                     has_exceptions: exceptions.is_some(),
                 }
@@ -428,8 +430,8 @@ impl RadixResidual {
                 has_exceptions: exceptions.is_some(),
             },
         };
-        if !has_exceptions || (start_a < end_a && start_b < end_b) {
-            Some(payload[start_a..end_a] == payload[start_b..end_b])
+        if !has_exceptions || (left_start < left_end && right_start < right_end) {
+            Some(payload[left_start..left_end] == payload[right_start..right_end])
         } else {
             None
         }

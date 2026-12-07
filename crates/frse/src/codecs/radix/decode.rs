@@ -23,7 +23,7 @@ impl<S: Simd> NibbleSimdRegisters<S> {
     #[inline(always)]
     pub(crate) fn load(simd: S, alphabet: &Alphabet16) -> Self {
         Self {
-            lut: u8x16::from_slice(simd, &alphabet.table),
+            lut: u8x16::from_slice(simd, &alphabet.digit_bytes),
             low_nibble_mask: u8x16::splat(simd, 0x0F),
         }
     }
@@ -40,8 +40,8 @@ impl<S: Simd> Radix64SimdRegisters<S> {
     #[inline(always)]
     pub(crate) fn load(simd: S, alphabet: &Alphabet64) -> Self {
         Self {
-            low_half: u8x32::from_slice(simd, &alphabet.table[0..32]),
-            high_half: u8x32::from_slice(simd, &alphabet.table[32..64]),
+            low_half: u8x32::from_slice(simd, &alphabet.digit_bytes[0..32]),
+            high_half: u8x32::from_slice(simd, &alphabet.digit_bytes[32..64]),
         }
     }
 }
@@ -317,10 +317,10 @@ pub(crate) fn decode_nibble16_simd<S: Simd>(
     while out_pos < decoded_len {
         let byte = compressed[in_pos];
         in_pos += 1;
-        dst[out_pos] = alphabet.table[usize::from(byte & 0x0F)];
+        dst[out_pos] = alphabet.digit_bytes[usize::from(byte & 0x0F)];
         out_pos += 1;
         if out_pos < decoded_len {
-            dst[out_pos] = alphabet.table[usize::from(byte >> 4)];
+            dst[out_pos] = alphabet.digit_bytes[usize::from(byte >> 4)];
             out_pos += 1;
         }
     }
@@ -430,7 +430,7 @@ pub(crate) fn decode_radix64_simd<S: Simd>(
             bits_buffered += 8;
             in_pos += 1;
         }
-        dst[out_pos] = alphabet.table[(bit_buf & 0x3F) as usize];
+        dst[out_pos] = alphabet.digit_bytes[(bit_buf & 0x3F) as usize];
         bit_buf >>= 6;
         bits_buffered -= 6;
         out_pos += 1;

@@ -5,7 +5,7 @@ use std::collections::HashSet;
 
 use super::patch_filter_exceptions;
 use super::whole_dictionary::{broadcast_whole_dictionary_hits, filter_eq_whole_dictionary};
-use crate::block::query::{STACK_ROW_CAP, STACK_ROW_MAX};
+use crate::block::query::{STACK_ROW_CAPACITY, STACK_ROW_LEN_MAX};
 use crate::block::{
     BlockData, FrseBlock, PackedResidual, PrefixFrame, PrefixIndex, RadixResidual, ResidualData,
     ResidualMode, SkeletonResidual, raw_row_span, row_len, skeleton_row_span,
@@ -18,9 +18,10 @@ use crate::util::bitmap::{ActiveRows, init_bitmap, set_bit};
 use crate::util::narrow;
 
 /// Maximum needle count for linear `IN` membership probing before building a `HashSet`.
-const LINEAR_IN_MAX: usize = 8;
+const LINEAR_IN_NEEDLES_MAX: usize = 8;
 
-/// Zero-allocation linear probe for tiny `IN` lists, switching to `HashSet` above `LINEAR_IN_MAX`.
+/// Zero-allocation linear probe for tiny `IN` lists, switching to `HashSet` above
+/// `LINEAR_IN_NEEDLES_MAX`.
 enum NeedleLookup<'a> {
     Linear(&'a [&'a [u8]]),
     Hash(HashSet<&'a [u8]>),
@@ -29,7 +30,7 @@ enum NeedleLookup<'a> {
 impl<'a> NeedleLookup<'a> {
     #[inline]
     fn new(needles: &'a [&'a [u8]]) -> Self {
-        if needles.len() <= LINEAR_IN_MAX {
+        if needles.len() <= LINEAR_IN_NEEDLES_MAX {
             Self::Linear(needles)
         } else {
             Self::Hash(needles.iter().copied().collect())
@@ -180,8 +181,8 @@ impl FrseBlock {
         let needle_len = needle.len();
         match residuals {
             ResidualData::Symbol {
-                dict,
-                offsets,
+                symbol_table,
+                token_offsets,
                 payload,
             } => {
                 if needle_len == 0 {
@@ -192,22 +193,22 @@ impl FrseBlock {
                     });
                     return true;
                 }
-                let verdicts = dict.build_eq_verdicts(needle);
-                if verdicts[..usize::from(dict.symbol_count)]
+                let verdicts = symbol_table.build_eq_verdicts(needle);
+                if verdicts[..usize::from(symbol_table.symbol_count)]
                     .iter()
                     .all(|&verdict| verdict == Verdict::Reject)
                 {
                     return true;
                 }
                 scan_symbol_verdicts(
-                    SymbolStream::new(dict, offsets, payload),
+                    SymbolStream::new(symbol_table, token_offsets, payload),
                     &verdicts,
                     active_rows,
                     false,
                     output_bitmap,
                     |row_idx| (row_len(row_out_offsets, row_idx) != needle_len).then_some(false),
                     |token_start, token_end| {
-                        symbol_early_exit_eq(dict, payload, token_start, token_end, needle)
+                        symbol_early_exit_eq(symbol_table, payload, token_start, token_end, needle)
                     },
                 );
                 true
@@ -334,13 +335,13 @@ impl FrseBlock {
 
         if prefix.is_none()
             && let ResidualData::Symbol {
-                dict,
-                offsets,
+                symbol_table,
+                token_offsets,
                 payload,
             } = residuals
         {
             Self::filter_in_direct_symbol(
-                SymbolStream::new(dict, offsets, payload),
+                SymbolStream::new(symbol_table, token_offsets, payload),
                 row_out_offsets,
                 needles,
                 &lookup,
@@ -402,13 +403,17 @@ impl FrseBlock {
         active_rows: ActiveRows<'_>,
         output_bitmap: &mut [u64],
     ) {
-        let SymbolStream { dict, payload, .. } = stream;
+        let SymbolStream {
+            symbol_table,
+            payload,
+            ..
+        } = stream;
         let NeedleLenBounds {
             min_len,
             max_len,
             has_empty,
         } = bounds;
-        let verdicts = dict.build_in_verdicts(needles);
+        let verdicts = symbol_table.build_in_verdicts(needles);
         let current_row_len = Cell::new(0usize);
         let mut heap_buf = Vec::new();
         scan_symbol_verdicts(
@@ -430,9 +435,9 @@ impl FrseBlock {
             },
             |token_start, token_end| {
                 let row_byte_len = current_row_len.get();
-                if row_byte_len <= STACK_ROW_MAX {
-                    let mut stack_buf = [0u8; STACK_ROW_CAP];
-                    let decoded_len = dict.decode_random_access_tokens(
+                if row_byte_len <= STACK_ROW_LEN_MAX {
+                    let mut stack_buf = [0u8; STACK_ROW_CAPACITY];
+                    let decoded_len = symbol_table.decode_random_access_tokens(
                         payload,
                         token_start,
                         token_end,
@@ -445,7 +450,7 @@ impl FrseBlock {
                     if heap_buf.len() < needed_capacity {
                         heap_buf.resize(needed_capacity, 0);
                     }
-                    let decoded_len = dict.decode_random_access_tokens(
+                    let decoded_len = symbol_table.decode_random_access_tokens(
                         payload,
                         token_start,
                         token_end,

@@ -335,7 +335,7 @@ fn whole_dict_sample_trap_falls_back_while_low_cardinality_stays_whole_dict() {
 fn large_row_sym_training_and_radix_zero_alloc_queries() {
     let codec = FrseCodec::default();
 
-    // 1. Multi-hundred-KiB rows exercise chunked MAX_TRAINING_SAMPLE_CHUNK_BYTES sampling.
+    // 1. Multi-hundred-KiB rows exercise chunked TRAINING_SAMPLE_CHUNK_BYTES_MAX sampling.
     let mut big_rows = Vec::new();
     for row_idx in 0..8usize {
         let mut row_bytes = Vec::with_capacity(300_000);

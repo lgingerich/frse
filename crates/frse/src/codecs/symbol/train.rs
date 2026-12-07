@@ -12,8 +12,8 @@ use std::sync::Arc;
 
 use super::encode::SymbolEncoder;
 use super::index::{IndexScratch, PhraseIndex, PhraseSpan};
-use super::{MAX_PHRASE_LEN, MAX_SYMS, SymbolTable, SymbolWidth, symbol_table_capacity};
-use crate::config::{CodecConfig, MAX_TRAINING_SAMPLE_CHUNK_BYTES};
+use super::{PHRASE_LEN_MAX, SYMBOLS_MAX, SymbolTable, SymbolWidth, symbol_table_capacity};
+use crate::config::{CodecConfig, TRAINING_SAMPLE_CHUNK_BYTES_MAX};
 use crate::util::bytes::{coprime_stride, fnv64_parts};
 use crate::util::input::RowSource;
 use crate::util::{f64_to_usize, narrow, u64_to_usize};
@@ -23,16 +23,12 @@ const PAIR_TABLE_MASK: usize = PAIR_TABLE_SIZE - 1;
 
 /// Minimum target raw bytes before `SymbolWidth::U12` is eligible (`> 256`-entry dictionary plus
 /// 50% wider codes cannot amortize on smaller anchor tables or blocks).
-const U12_MIN_RAW_BYTES: usize = 32 * 1024;
+const U12_RAW_BYTES_MIN: usize = 32 * 1024;
 
 /// Minimum estimated `U8` payload bytes before spending a second training pass on `U12`: even a
 /// large `1.7x` phrase-length jump over `U8` saves only `~12%` of payload after the `1.5x`
 /// code-width tax, which must still clear the `3%` decode margin plus extra dictionary bytes.
-const U12_MIN_PAYLOAD_BYTES: usize = 24 * 1024;
-
-// The trainer's fixed-size tables hold `MAX_SYMS` entries and `CodecConfig::symbols_max` is used
-// exactly as written, so the largest value the config accepts must equal that capacity.
-const _: () = assert!(*CodecConfig::SYMBOLS_MAX_RANGE.end() as usize == MAX_SYMS);
+const U12_PAYLOAD_BYTES_MIN: usize = 24 * 1024;
 
 thread_local! {
     static SYM_SCRATCH: RefCell<Option<Box<SymbolTrainScratch>>> = const { RefCell::new(None) };
@@ -91,7 +87,7 @@ impl FlatPhraseSet {
             hashes: vec![0u64; capacity_pow2],
             ids: vec![0u16; capacity_pow2],
             mask: narrow(capacity_pow2 - 1),
-            touched: Vec::with_capacity(MAX_SYMS),
+            touched: Vec::with_capacity(SYMBOLS_MAX),
         }
     }
 
@@ -116,7 +112,7 @@ impl FlatPhraseSet {
         let hash = if hash == 0 { 1 } else { hash };
         assert!(
             self.touched.len() * 2 < self.hashes.len(),
-            "round_cap <= MAX_SYMS keeps the phrase set under half full"
+            "round_cap <= SYMBOLS_MAX keeps the phrase set under half full"
         );
         let mut slot_idx = u64_to_usize(hash & u64::from(self.mask));
         for _ in 0..self.hashes.len() {
@@ -215,18 +211,18 @@ impl SymbolTrainScratch {
             index_scratch: IndexScratch::new(),
             pair_keys: vec![u32::MAX; PAIR_TABLE_SIZE],
             pair_counts: vec![0u32; PAIR_TABLE_SIZE],
-            pair_touched: Vec::with_capacity(MAX_SYMS),
+            pair_touched: Vec::with_capacity(SYMBOLS_MAX),
             dedup: FlatPhraseSet::new(16_384),
             table_bytes: Vec::with_capacity(48_000),
-            symbol_slices: Vec::with_capacity(MAX_SYMS),
+            symbol_slices: Vec::with_capacity(SYMBOLS_MAX),
             next_bytes: Vec::with_capacity(48_000),
-            next_slices: Vec::with_capacity(MAX_SYMS),
+            next_slices: Vec::with_capacity(SYMBOLS_MAX),
             u8_bytes: Vec::with_capacity(4096),
             u8_slices: Vec::with_capacity(256),
             u8_usage: Vec::with_capacity(256),
-            token_buffer: Vec::with_capacity(MAX_TRAINING_SAMPLE_CHUNK_BYTES),
-            symbol_counts: Vec::with_capacity(MAX_SYMS),
-            usage: Vec::with_capacity(MAX_SYMS),
+            token_buffer: Vec::with_capacity(TRAINING_SAMPLE_CHUNK_BYTES_MAX),
+            symbol_counts: Vec::with_capacity(SYMBOLS_MAX),
+            usage: Vec::with_capacity(SYMBOLS_MAX),
             heap: BinaryHeap::with_capacity(8192),
         }
     }
@@ -268,7 +264,7 @@ impl SymbolTrainScratch {
 }
 
 struct TrainingRoundParams {
-    /// Phrases the next generation may hold (at most `MAX_SYMS`).
+    /// Phrases the next generation may hold (at most `SYMBOLS_MAX`).
     round_cap: u32,
     is_final_round: bool,
     total_raw: u64,
@@ -327,8 +323,8 @@ impl SymbolTable {
         let distinct_bytes: usize = present.iter().map(|word| word.count_ones() as usize).sum();
         let rounds = usize::from(config.train_rounds);
         let symbols_max = usize::from(config.symbols_max);
-        let block_cap = (total_raw / 40).clamp(256, MAX_SYMS);
-        let allow_u12 = symbols_max > 256 && block_cap > 256 && total_raw >= U12_MIN_RAW_BYTES;
+        let block_cap = (total_raw / 40).clamp(256, SYMBOLS_MAX);
+        let allow_u12 = symbols_max > 256 && block_cap > 256 && total_raw >= U12_RAW_BYTES_MIN;
         let split_sample = collect_training_and_val_samples(
             rows,
             extra,
@@ -467,7 +463,7 @@ fn train_u8_stage(
             .u8_slices
             .extend_from_slice(&sym_scratch.symbol_slices);
         sym_scratch.u8_usage.resize(256, 1);
-        if !allow_u12 || ctx.total_raw < U12_MIN_PAYLOAD_BYTES as u64 {
+        if !allow_u12 || ctx.total_raw < U12_PAYLOAD_BYTES_MIN as u64 {
             return None;
         }
         return Some(4 + 256 + 256 + u64_to_usize(ctx.total_raw));
@@ -500,7 +496,7 @@ fn train_u8_stage(
     }
     let (payload_est, total_est) =
         stash_and_evaluate_u8_candidate(sym_scratch, &u8_selected, eval_samples, eval_scale);
-    if payload_est < U12_MIN_PAYLOAD_BYTES {
+    if payload_est < U12_PAYLOAD_BYTES_MIN {
         return None;
     }
     Some(total_est)
@@ -509,18 +505,18 @@ fn train_u8_stage(
 fn run_generation_rounds(
     sym_scratch: &mut SymbolTrainScratch,
     ctx: &TrainContext<'_>,
-    max_dict_entries: usize,
+    symbol_table_entries_max: usize,
 ) -> [u16; 256] {
     let (mut single_code, present_bytes, present_count) =
         init_single_byte_generation(sym_scratch, ctx.present);
     let distinct_bytes = usize::from(ctx.distinct_bytes);
     for round in 0..ctx.rounds {
         let round_cap = if round == 0 {
-            max_dict_entries.min(distinct_bytes + 1280)
+            symbol_table_entries_max.min(distinct_bytes + 1280)
         } else if round == 1 && ctx.rounds >= 3 {
-            max_dict_entries.min(distinct_bytes + 2560)
+            symbol_table_entries_max.min(distinct_bytes + 2560)
         } else {
-            max_dict_entries
+            symbol_table_entries_max
         };
         let is_final_round = round + 1 == ctx.rounds;
 
@@ -653,27 +649,27 @@ impl<'a> SampleCollector<'a> {
         self.split.total_bytes()
     }
 
-    /// Record one row's initial bounded (`<= MAX_TRAINING_SAMPLE_CHUNK_BYTES`) tile into `split`,
+    /// Record one row's initial bounded (`<= TRAINING_SAMPLE_CHUNK_BYTES_MAX`) tile into `split`,
     /// remembering long rows for optional round-robin tiling.
     #[inline]
     fn take_initial_row_tile(&mut self, row: &'a [u8]) {
         let cur_taken = self.taken as usize;
         self.taken += 1;
         let to_val = self.want_val && (cur_taken % 4 == 3);
-        if row.len() <= MAX_TRAINING_SAMPLE_CHUNK_BYTES {
+        if row.len() <= TRAINING_SAMPLE_CHUNK_BYTES_MAX {
             self.split.push_slice(row, to_val);
             return;
         }
-        let num_tiles = row.len() / MAX_TRAINING_SAMPLE_CHUNK_BYTES;
+        let num_tiles = row.len() / TRAINING_SAMPLE_CHUNK_BYTES_MAX;
         let init_tile = if num_tiles <= 1 {
             0
         } else {
             cur_taken.wrapping_mul(7) % num_tiles
         };
         self.long_rows.push((row, narrow(init_tile)));
-        let start = init_tile * MAX_TRAINING_SAMPLE_CHUNK_BYTES;
+        let start = init_tile * TRAINING_SAMPLE_CHUNK_BYTES_MAX;
         self.split
-            .push_slice(&row[start..start + MAX_TRAINING_SAMPLE_CHUNK_BYTES], to_val);
+            .push_slice(&row[start..start + TRAINING_SAMPLE_CHUNK_BYTES_MAX], to_val);
     }
 
     fn top_up_long_row_tiles(&mut self, combined_budget: usize) {
@@ -681,16 +677,16 @@ impl<'a> SampleCollector<'a> {
         while self.split.total_bytes() < combined_budget {
             let mut added_any = false;
             for &(row, init_tile) in &self.long_rows {
-                let num_tiles = row.len() / MAX_TRAINING_SAMPLE_CHUNK_BYTES;
+                let num_tiles = row.len() / TRAINING_SAMPLE_CHUNK_BYTES_MAX;
                 if offset_step >= num_tiles {
                     continue;
                 }
                 let tile_idx = (init_tile as usize + offset_step) % num_tiles;
-                let start = tile_idx * MAX_TRAINING_SAMPLE_CHUNK_BYTES;
+                let start = tile_idx * TRAINING_SAMPLE_CHUNK_BYTES_MAX;
                 let to_val = self.want_val && (self.taken % 4 == 3);
                 self.taken += 1;
                 self.split
-                    .push_slice(&row[start..start + MAX_TRAINING_SAMPLE_CHUNK_BYTES], to_val);
+                    .push_slice(&row[start..start + TRAINING_SAMPLE_CHUNK_BYTES_MAX], to_val);
                 added_any = true;
                 if self.split.total_bytes() >= combined_budget {
                     break;
@@ -797,7 +793,7 @@ fn collect_training_and_val_samples<'a, R: RowSource<'a>>(
         valid_nonempty > 0,
         "train_impl returns early when no row has bytes"
     );
-    let avg_chunk = (scanned_raw / valid_nonempty).clamp(1, MAX_TRAINING_SAMPLE_CHUNK_BYTES);
+    let avg_chunk = (scanned_raw / valid_nonempty).clamp(1, TRAINING_SAMPLE_CHUNK_BYTES_MAX);
     // Rows longer than the whole budget still yield one sampled item, not zero.
     let target_items = (combined_budget / avg_chunk).max(1);
     let stride = if valid_nonempty <= target_items {
@@ -807,10 +803,10 @@ fn collect_training_and_val_samples<'a, R: RowSource<'a>>(
     };
 
     let split = TrainingSplit {
-        train: Vec::with_capacity(target_items.min(MAX_SYMS) + 16),
+        train: Vec::with_capacity(target_items.min(SYMBOLS_MAX) + 16),
         train_bytes: 0,
         val: Vec::with_capacity(if want_val {
-            (target_items / 2).min(MAX_SYMS) + 16
+            (target_items / 2).min(SYMBOLS_MAX) + 16
         } else {
             0
         }),
@@ -903,7 +899,7 @@ fn accumulate_sample_pair_counts(
     samples: &[&[u8]],
     single_code: &[u16; 256],
 ) {
-    let max_phrase_len = usize::from(MAX_PHRASE_LEN);
+    let max_phrase_len = usize::from(PHRASE_LEN_MAX);
     for &row in samples {
         scratch.tokenize(row, false, single_code);
         let token_len = scratch.token_buffer.len();
@@ -1156,7 +1152,7 @@ fn measure_wide_candidate(
         })
         .collect();
 
-    let wide_dict_bytes: usize = 4 + active_wide_syms
+    let wide_symbol_table_bytes: usize = 4 + active_wide_syms
         .iter()
         .map(|&symbol_idx| 1 + scratch.symbol_slices[symbol_idx].len())
         .sum::<usize>();
@@ -1196,7 +1192,8 @@ fn measure_wide_candidate(
     };
 
     let u12_eval_bytes = (eval_tokens_wide * 3).div_ceil(2);
-    let u12_est_total = wide_dict_bytes + f64_to_usize((u12_eval_bytes as f64) * eval_scale);
+    let u12_est_total =
+        wide_symbol_table_bytes + f64_to_usize((u12_eval_bytes as f64) * eval_scale);
     (active_wide_syms, u12_est_total)
 }
 
@@ -1281,11 +1278,11 @@ fn stash_and_evaluate_u8_candidate(
         scratch.tokenize(row, true, &u8_single);
         u8_tokens += scratch.token_buffer.len();
     }
-    let u8_dict_wire = 4 + scratch.next_slices.len() + scratch.next_bytes.len();
+    let u8_symbol_table_wire = 4 + scratch.next_slices.len() + scratch.next_bytes.len();
     let u8_est_payload = f64_to_usize((u8_tokens as f64) * eval_scale);
     std::mem::swap(&mut scratch.u8_bytes, &mut scratch.next_bytes);
     std::mem::swap(&mut scratch.u8_slices, &mut scratch.next_slices);
-    (u8_est_payload, u8_dict_wire + u8_est_payload)
+    (u8_est_payload, u8_symbol_table_wire + u8_est_payload)
 }
 
 fn build_final_table_slice(
@@ -1327,8 +1324,8 @@ fn build_final_table(
             }
         }
         // Evict lowest-usage multi-byte phrases if needed to fit all 256 single bytes in 4096.
-        if ordered.len() + missing_bytes.len() > MAX_SYMS {
-            let mut to_drop = ordered.len() + missing_bytes.len() - MAX_SYMS;
+        if ordered.len() + missing_bytes.len() > SYMBOLS_MAX {
+            let mut to_drop = ordered.len() + missing_bytes.len() - SYMBOLS_MAX;
             let mut pos = ordered.len();
             while to_drop > 0 && pos > 0 {
                 pos -= 1;
@@ -1364,14 +1361,14 @@ fn build_final_table(
         max_len = max_len.max(1);
     }
 
-    let dict = Arc::new(SymbolTable {
+    let symbol_table = Arc::new(SymbolTable {
         width,
         lens_pad,
         table16,
         symbol_count: narrow(symbol_count),
         max_len,
     });
-    dict.assert_wire_rules();
-    let encoder = SymbolEncoder::from_table(Arc::clone(&dict));
-    (dict, encoder)
+    symbol_table.assert_wire_rules();
+    let encoder = SymbolEncoder::from_symbol_table(Arc::clone(&symbol_table));
+    (symbol_table, encoder)
 }

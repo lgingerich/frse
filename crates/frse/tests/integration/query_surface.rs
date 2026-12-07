@@ -170,7 +170,7 @@ fn build_query_blocks() -> Vec<TestBlock> {
         blocks.push(("Direct/Radix64/clean", block, expected));
     }
 
-    // 5. PrefixDictionary + Sym (nullable, suffixes spanning anchor+residual boundary).
+    // 5. PrefixDictionary + Symbol (nullable, suffixes spanning anchor+residual boundary).
     {
         let prefixes = [
             "https://Alpha.Example.COM/v1/assets/",
@@ -198,7 +198,7 @@ fn build_query_blocks() -> Vec<TestBlock> {
         blocks.push(("PrefixDictionary/Sym", block, expected));
     }
 
-    // 6. Stride8Prefix + Sym (nullable).
+    // 6. Stride8Prefix + Symbol (nullable).
     {
         let storage: Vec<Vec<u8>> = (0..320usize)
             .map(|row_idx| {
@@ -224,7 +224,7 @@ fn build_query_blocks() -> Vec<TestBlock> {
         blocks.push(("Stride8Prefix/Sym", block, expected));
     }
 
-    // 7. Direct + Sym (mixed case + UTF-8).
+    // 7. Direct + Symbol (mixed case + UTF-8).
     {
         let words = ["Error", "ERROR", "warn", "Info", "café", "CAFÉ", "debug"];
         let storage: Vec<Vec<u8>> = (0..160usize)
