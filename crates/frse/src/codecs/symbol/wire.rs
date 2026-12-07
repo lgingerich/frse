@@ -95,14 +95,14 @@ impl SymbolTable {
     /// Deterministic 128-bit SipHash-2-4 fingerprint over the canonical wire representation.
     #[must_use]
     pub(crate) fn fingerprint(&self) -> u128 {
-        let mut buf = Vec::with_capacity(self.wire_len());
-        self.write_wire(&mut buf);
-        siphash24_128(&buf)
+        let mut buffer = Vec::with_capacity(self.wire_len());
+        self.write_wire(&mut buffer);
+        siphash24_128(&buffer)
     }
 
     /// Assert the rules [`Self::read_wire`] enforces, so no writer emits a table its reader
     /// rejects: at most `SYMBOLS_MAX` phrases (256 for `U8`), none empty or longer than
-    /// `PHRASE_LEN_MAX`, and `max_len` equal to the longest phrase.
+    /// `PHRASE_LEN_MAX`, and `len_max` equal to the longest phrase.
     pub(crate) fn assert_wire_rules(&self) {
         let symbol_count = usize::from(self.symbol_count);
         assert!(
@@ -112,18 +112,18 @@ impl SymbolTable {
         if self.width == SymbolWidth::U8 {
             assert!(symbol_count <= 256, "U8 symbol codes are one byte");
         }
-        let mut actual_max_len = 0u8;
+        let mut actual_len_max = 0u8;
         for &phrase_len in &self.lens_pad[..symbol_count] {
             assert!(phrase_len > 0, "no symbol phrase is empty");
             assert!(
                 phrase_len <= PHRASE_LEN_MAX,
                 "a symbol phrase fits one 16-byte table entry"
             );
-            actual_max_len = actual_max_len.max(phrase_len);
+            actual_len_max = actual_len_max.max(phrase_len);
         }
         assert_eq!(
-            self.max_len, actual_max_len,
-            "max_len is the longest phrase's length"
+            self.len_max, actual_len_max,
+            "len_max is the longest phrase's length"
         );
     }
 
@@ -140,11 +140,11 @@ impl SymbolTable {
             SymbolWidth::U12 => 1u8,
         };
         out.push_byte(width_tag);
-        out.push_byte(self.max_len);
+        out.push_byte(self.len_max);
         out.extend_bytes(&self.lens_pad[..symbol_count]);
-        for symbol_idx in 0..symbol_count {
-            let phrase_len = usize::from(self.lens_pad[symbol_idx]);
-            out.extend_bytes(&self.table16[symbol_idx][..phrase_len]);
+        for symbol_index in 0..symbol_count {
+            let phrase_len = usize::from(self.lens_pad[symbol_index]);
+            out.extend_bytes(&self.table16[symbol_index][..phrase_len]);
         }
     }
 
@@ -164,8 +164,8 @@ impl SymbolTable {
             });
         }
         let width_tag = reader.read_u8()?;
-        let max_len = reader.read_u8()?;
-        if max_len == 0 || max_len > PHRASE_LEN_MAX {
+        let len_max = reader.read_u8()?;
+        if len_max == 0 || len_max > PHRASE_LEN_MAX {
             return Err(CodecError::CorruptBlock {
                 detail: "symbol dictionary max_len out of 1..=16 range",
             });
@@ -190,24 +190,24 @@ impl SymbolTable {
 
         let raw_lens = reader.read_bytes(symbol_count)?;
         let mut total_bytes = 0usize;
-        let mut actual_max_len = 0u8;
+        let mut actual_len_max = 0u8;
         for &phrase_len in raw_lens {
-            if phrase_len == 0 || phrase_len > max_len {
+            if phrase_len == 0 || phrase_len > len_max {
                 return Err(CodecError::CorruptBlock {
                     detail: "symbol phrase length is zero or exceeds max_len",
                 });
             }
-            actual_max_len = actual_max_len.max(phrase_len);
+            actual_len_max = actual_len_max.max(phrase_len);
             total_bytes += usize::from(phrase_len);
         }
-        if actual_max_len != max_len {
+        if actual_len_max != len_max {
             return Err(CodecError::CorruptBlock {
                 detail: "symbol dictionary max_len does not match phrases",
             });
         }
 
         let raw_bytes = reader.read_bytes(total_bytes)?;
-        Ok(Some((width, symbol_count, max_len, raw_lens, raw_bytes)))
+        Ok(Some((width, symbol_count, len_max, raw_lens, raw_bytes)))
     }
 
     /// Strictly validate and advance past a serialized dictionary in `reader` without allocating
@@ -218,19 +218,19 @@ impl SymbolTable {
 
     /// Deserialize and strictly validate a dictionary from `reader`.
     pub(crate) fn read_wire(reader: &mut WireReader<'_>) -> Result<Self, CodecError> {
-        let Some((width, symbol_count, max_len, raw_lens, raw_bytes)) =
+        let Some((width, symbol_count, len_max, raw_lens, raw_bytes)) =
             Self::parse_wire_slices(reader)?
         else {
             return Ok(Self::empty());
         };
-        let table_cap = symbol_table_capacity(width, symbol_count);
-        let mut lens_pad = vec![0u8; table_cap];
+        let table_capacity = symbol_table_capacity(width, symbol_count);
+        let mut lens_pad = vec![0u8; table_capacity];
         lens_pad[..symbol_count].copy_from_slice(raw_lens);
-        let mut table16 = vec![[0u8; 16]; table_cap];
+        let mut table16 = vec![[0u8; 16]; table_capacity];
         let mut offset = 0usize;
-        for symbol_idx in 0..symbol_count {
-            let phrase_len = usize::from(lens_pad[symbol_idx]);
-            table16[symbol_idx][..phrase_len]
+        for symbol_index in 0..symbol_count {
+            let phrase_len = usize::from(lens_pad[symbol_index]);
+            table16[symbol_index][..phrase_len]
                 .copy_from_slice(&raw_bytes[offset..offset + phrase_len]);
             offset += phrase_len;
         }
@@ -240,7 +240,7 @@ impl SymbolTable {
             lens_pad,
             table16,
             symbol_count: narrow(symbol_count),
-            max_len,
+            len_max,
         })
     }
 
@@ -252,16 +252,16 @@ impl SymbolTable {
         &self,
         payload: &[u8],
         offsets: &[u32],
-        num_rows: usize,
+        row_count: usize,
         residual_len: impl Fn(usize) -> usize,
     ) -> Result<(), CodecError> {
         let symbol_count = usize::from(self.symbol_count);
         assert_eq!(
             offsets.len(),
-            num_rows + 1,
+            row_count + 1,
             "token offsets hold a leading 0 plus one end per row"
         );
-        let total_tokens = offsets[num_rows] as usize;
+        let total_tokens = offsets[row_count] as usize;
         assert_eq!(
             payload.len(),
             self.payload_byte_len(total_tokens),
@@ -274,7 +274,7 @@ impl SymbolTable {
         }
         match self.width {
             SymbolWidth::U8 => {
-                for row_id in 0..num_rows {
+                for row_id in 0..row_count {
                     let expected = residual_len(row_id);
                     let compressed =
                         &payload[offsets[row_id] as usize..offsets[row_id + 1] as usize];
@@ -288,13 +288,13 @@ impl SymbolTable {
                     }
                     let mut decoded = 0u64;
                     for &code in compressed {
-                        let symbol_idx = usize::from(code);
-                        if symbol_idx >= symbol_count {
+                        let symbol_index = usize::from(code);
+                        if symbol_index >= symbol_count {
                             return Err(CodecError::CorruptBlock {
                                 detail: "U8 symbol code out of dictionary bounds",
                             });
                         }
-                        decoded += u64::from(self.lens_pad[symbol_idx]);
+                        decoded += u64::from(self.lens_pad[symbol_index]);
                     }
                     if decoded != expected as u64 {
                         return Err(CodecError::CorruptBlock {
@@ -309,12 +309,12 @@ impl SymbolTable {
                         detail: "non-zero padding nibble after trailing U12 symbol code",
                     });
                 }
-                for row_id in 0..num_rows {
+                for row_id in 0..row_count {
                     let expected = residual_len(row_id);
-                    let mut token_idx = offsets[row_id] as usize;
+                    let mut token_index = offsets[row_id] as usize;
                     let token_end = offsets[row_id + 1] as usize;
                     if expected == 0 {
-                        if token_idx != token_end {
+                        if token_index != token_end {
                             return Err(CodecError::CorruptBlock {
                                 detail: "non-empty symbol payload for empty residual",
                             });
@@ -322,22 +322,22 @@ impl SymbolTable {
                         continue;
                     }
                     let mut decoded = 0u64;
-                    if token_idx < token_end && (token_idx & 1) != 0 {
-                        let code = read_u12_token(payload, token_idx);
+                    if token_index < token_end && (token_index & 1) != 0 {
+                        let code = read_u12_token(payload, token_index);
                         if code >= symbol_count {
                             return Err(CodecError::CorruptBlock {
                                 detail: "U12 symbol code out of dictionary bounds",
                             });
                         }
                         decoded += u64::from(self.lens_pad[code]);
-                        token_idx += 1;
+                        token_index += 1;
                     }
-                    let mut byte_pos = u12_byte_offset(token_idx);
-                    while token_idx + 2 <= token_end {
+                    let mut byte_offset = u12_byte_offset(token_index);
+                    while token_index + 2 <= token_end {
                         let (code0, code1) = unpack_u12_pair([
-                            payload[byte_pos],
-                            payload[byte_pos + 1],
-                            payload[byte_pos + 2],
+                            payload[byte_offset],
+                            payload[byte_offset + 1],
+                            payload[byte_offset + 2],
                         ]);
                         if code0 >= symbol_count || code1 >= symbol_count {
                             return Err(CodecError::CorruptBlock {
@@ -346,11 +346,11 @@ impl SymbolTable {
                         }
                         decoded +=
                             u64::from(self.lens_pad[code0]) + u64::from(self.lens_pad[code1]);
-                        byte_pos += 3;
-                        token_idx += 2;
+                        byte_offset += 3;
+                        token_index += 2;
                     }
-                    if token_idx < token_end {
-                        let code = read_u12_token(payload, token_idx);
+                    if token_index < token_end {
+                        let code = read_u12_token(payload, token_index);
                         if code >= symbol_count {
                             return Err(CodecError::CorruptBlock {
                                 detail: "trailing U12 symbol code out of dictionary bounds",
@@ -378,29 +378,29 @@ mod tests {
     #[test]
     fn read_wire_rejects_malformed_dictionaries() {
         // symbol_count = 4097 (> 4096)
-        let mut buf = (4097u16).to_le_bytes().to_vec();
-        buf.extend_from_slice(&[0, 1]);
-        let mut reader = WireReader::new(&buf);
+        let mut buffer = (4097u16).to_le_bytes().to_vec();
+        buffer.extend_from_slice(&[0, 1]);
+        let mut reader = WireReader::new(&buffer);
         assert!(matches!(
             SymbolTable::read_wire(&mut reader),
             Err(CodecError::CorruptBlock { .. })
         ));
 
-        // max_len = 0 with symbol_count = 1
+        // len_max = 0 with symbol_count = 1
         let mut reader = WireReader::new(&[1, 0, 0, 0, 1, b'a']);
         assert!(matches!(
             SymbolTable::read_wire(&mut reader),
             Err(CodecError::CorruptBlock { .. })
         ));
 
-        // max_len = 17 (> 16)
+        // len_max = 17 (> 16)
         let mut reader = WireReader::new(&[1, 0, 0, 17, 1, b'a']);
         assert!(matches!(
             SymbolTable::read_wire(&mut reader),
             Err(CodecError::CorruptBlock { .. })
         ));
 
-        // non-canonical max_len (claims 8, longest phrase is 1)
+        // non-canonical len_max (claims 8, longest phrase is 1)
         let mut reader = WireReader::new(&[1, 0, 0, 8, 1, b'a']);
         assert!(matches!(
             SymbolTable::read_wire(&mut reader),
@@ -428,7 +428,7 @@ mod tests {
         let symbol_table =
             SymbolTable::read_wire(&mut reader).expect("1-symbol U12 symbol table should parse");
         assert_eq!(symbol_table.width, SymbolWidth::U12);
-        assert_eq!(symbol_table.table_cap(), 16);
+        assert_eq!(symbol_table.table_capacity(), 16);
         let mut skip_reader = WireReader::new(&[1, 0, 1, 1, 1, b'a']);
         assert_eq!(
             SymbolTable::skip_wire(&mut skip_reader).expect("skip_wire"),
@@ -440,9 +440,9 @@ mod tests {
     fn seed_dictionary_wire_roundtrip_lazy_encoder_and_u12_universal_bytes() {
         // Build a rich ASCII corpus with 500+ distinct repeated 8-byte words so U12 wins cleanly.
         let words: Vec<String> = (0..600)
-            .map(|word_idx| {
+            .map(|word_index| {
                 let mut word = String::with_capacity(8);
-                let mut state = (word_idx as u32).wrapping_mul(2_654_435_761) ^ 0x5A3C_1E7D;
+                let mut state = (word_index as u32).wrapping_mul(2_654_435_761) ^ 0x5A3C_1E7D;
                 for _ in 0..8 {
                     let ascii_byte = b'a' + (state % 26) as u8;
                     word.push(ascii_byte as char);
@@ -452,17 +452,17 @@ mod tests {
             })
             .collect();
         let rows: Vec<String> = (0..2048)
-            .map(|row_idx| {
+            .map(|row_index| {
                 format!(
                     "{}/{}/{}/{}/{}/{}/{}/{}",
-                    words[(row_idx * 7) % words.len()],
-                    words[(row_idx * 13 + 3) % words.len()],
-                    words[(row_idx * 19 + 11) % words.len()],
-                    words[(row_idx * 29 + 17) % words.len()],
-                    words[(row_idx * 37 + 23) % words.len()],
-                    words[(row_idx * 43 + 31) % words.len()],
-                    words[(row_idx * 53 + 41) % words.len()],
-                    words[(row_idx * 61 + 47) % words.len()],
+                    words[(row_index * 7) % words.len()],
+                    words[(row_index * 13 + 3) % words.len()],
+                    words[(row_index * 19 + 11) % words.len()],
+                    words[(row_index * 29 + 17) % words.len()],
+                    words[(row_index * 37 + 23) % words.len()],
+                    words[(row_index * 43 + 31) % words.len()],
+                    words[(row_index * 53 + 41) % words.len()],
+                    words[(row_index * 61 + 47) % words.len()],
                 )
             })
             .collect();

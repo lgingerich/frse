@@ -210,7 +210,7 @@ impl NfaFilter {
     fn scan_u12_tier<const N: usize>(
         &self,
         payload: &[u8],
-        mut token_idx: usize,
+        mut token_index: usize,
         token_end: usize,
         mut state: u32,
     ) -> bool {
@@ -222,11 +222,11 @@ impl NfaFilter {
         let mask32: u32 = narrow(N - 1);
         let mask = N - 1;
         let mut hit = 0u32;
-        let bit_shift = (token_idx & 1) * 4;
-        let mut byte_pos = u12_byte_offset(token_idx);
-        while token_idx + 4 <= token_end
+        let bit_shift = (token_index & 1) * 4;
+        let mut byte_offset = u12_byte_offset(token_index);
+        while token_index + 4 <= token_end
             && let Some(chunk) = payload
-                .get(byte_pos..)
+                .get(byte_offset..)
                 .and_then(|slice| slice.first_chunk::<8>())
         {
             let word = u64::from_le_bytes(*chunk) >> bit_shift;
@@ -234,8 +234,8 @@ impl NfaFilter {
             let entry1 = nfa_masks[u64_to_usize((word >> 12) & mask64)];
             let entry2 = nfa_masks[u64_to_usize((word >> 24) & mask64)];
             let entry3 = nfa_masks[u64_to_usize((word >> 36) & mask64)];
-            byte_pos += 6;
-            token_idx += 4;
+            byte_offset += 6;
+            token_index += 4;
             if (entry0 | entry1 | entry2 | entry3) == 0 {
                 state = 0;
                 continue;
@@ -248,16 +248,16 @@ impl NfaFilter {
                 return true;
             }
         }
-        while token_idx + 2 <= token_end
+        while token_index + 2 <= token_end
             && let Some(chunk) = payload
-                .get(byte_pos..)
+                .get(byte_offset..)
                 .and_then(|slice| slice.first_chunk::<4>())
         {
             let word = u32::from_le_bytes(*chunk) >> bit_shift;
             let entry0 = nfa_masks[(word & mask32) as usize];
             let entry1 = nfa_masks[((word >> 12) & mask32) as usize];
-            byte_pos += 3;
-            token_idx += 2;
+            byte_offset += 3;
+            token_index += 2;
             if (entry0 | entry1) == 0 {
                 state = 0;
                 continue;
@@ -268,8 +268,8 @@ impl NfaFilter {
                 return true;
             }
         }
-        while token_idx < token_end {
-            let entry = nfa_masks[read_u12_token(payload, token_idx) & mask];
+        while token_index < token_end {
+            let entry = nfa_masks[read_u12_token(payload, token_index) & mask];
             if entry != 0 {
                 Self::step(entry, &mut state, &mut hit);
                 if hit != 0 {
@@ -278,7 +278,7 @@ impl NfaFilter {
             } else {
                 state = 0;
             }
-            token_idx += 1;
+            token_index += 1;
         }
         hit != 0
     }
@@ -292,13 +292,13 @@ impl SymbolTable {
     /// `target` in full cannot have any remaining tokens).
     #[must_use]
     pub(crate) fn build_eq_verdicts(&self, target: &[u8]) -> Vec<Verdict> {
-        let mut verdicts = vec![Verdict::Reject; self.table_cap()];
-        for (symbol_idx, slot) in verdicts
+        let mut verdicts = vec![Verdict::Reject; self.table_capacity()];
+        for (symbol_index, slot) in verdicts
             .iter_mut()
             .enumerate()
             .take(usize::from(self.symbol_count))
         {
-            let phrase = self.phrase(symbol_idx);
+            let phrase = self.phrase(symbol_index);
             *slot = if phrase.len() > target.len() || phrase != &target[..phrase.len()] {
                 Verdict::Reject
             } else if phrase.len() == target.len() {
@@ -313,13 +313,13 @@ impl SymbolTable {
     /// Build per-symbol first-token [`Verdict`] table for O(1) ASCII case-insensitive equality.
     #[must_use]
     pub(crate) fn build_eq_ignore_ascii_case_verdicts(&self, target: &[u8]) -> Vec<Verdict> {
-        let mut verdicts = vec![Verdict::Reject; self.table_cap()];
-        for (symbol_idx, slot) in verdicts
+        let mut verdicts = vec![Verdict::Reject; self.table_capacity()];
+        for (symbol_index, slot) in verdicts
             .iter_mut()
             .enumerate()
             .take(usize::from(self.symbol_count))
         {
-            let phrase = self.phrase(symbol_idx);
+            let phrase = self.phrase(symbol_index);
             *slot = if phrase.len() > target.len()
                 || !ascii_eq_ignore_case(phrase, &target[..phrase.len()])
             {
@@ -336,13 +336,13 @@ impl SymbolTable {
     /// Build per-symbol first-token [`Verdict`] table for O(1) `filter_starts_with(prefix)`.
     #[must_use]
     pub(crate) fn build_prefix_verdicts(&self, prefix: &[u8]) -> Vec<Verdict> {
-        let mut verdicts = vec![Verdict::Reject; self.table_cap()];
-        for (symbol_idx, slot) in verdicts
+        let mut verdicts = vec![Verdict::Reject; self.table_capacity()];
+        for (symbol_index, slot) in verdicts
             .iter_mut()
             .enumerate()
             .take(usize::from(self.symbol_count))
         {
-            let phrase = self.phrase(symbol_idx);
+            let phrase = self.phrase(symbol_index);
             let check_len = phrase.len().min(prefix.len());
             *slot = if phrase[..check_len] != prefix[..check_len] {
                 Verdict::Reject
@@ -358,13 +358,13 @@ impl SymbolTable {
     /// Build per-symbol first-token [`Verdict`] table for O(1) ASCII case-insensitive prefix.
     #[must_use]
     pub(crate) fn build_prefix_ignore_ascii_case_verdicts(&self, prefix: &[u8]) -> Vec<Verdict> {
-        let mut verdicts = vec![Verdict::Reject; self.table_cap()];
-        for (symbol_idx, slot) in verdicts
+        let mut verdicts = vec![Verdict::Reject; self.table_capacity()];
+        for (symbol_index, slot) in verdicts
             .iter_mut()
             .enumerate()
             .take(usize::from(self.symbol_count))
         {
-            let phrase = self.phrase(symbol_idx);
+            let phrase = self.phrase(symbol_index);
             let check_len = phrase.len().min(prefix.len());
             *slot = if !ascii_eq_ignore_case(&phrase[..check_len], &prefix[..check_len]) {
                 Verdict::Reject
@@ -380,13 +380,13 @@ impl SymbolTable {
     /// Build per-symbol last-token [`Verdict`] table for O(1) `filter_ends_with(suffix)`.
     #[must_use]
     pub(crate) fn build_suffix_verdicts(&self, suffix: &[u8]) -> Vec<Verdict> {
-        let mut verdicts = vec![Verdict::Reject; self.table_cap()];
-        for (symbol_idx, slot) in verdicts
+        let mut verdicts = vec![Verdict::Reject; self.table_capacity()];
+        for (symbol_index, slot) in verdicts
             .iter_mut()
             .enumerate()
             .take(usize::from(self.symbol_count))
         {
-            let phrase = self.phrase(symbol_idx);
+            let phrase = self.phrase(symbol_index);
             let check_len = phrase.len().min(suffix.len());
             *slot = if phrase[phrase.len() - check_len..] != suffix[suffix.len() - check_len..] {
                 Verdict::Reject
@@ -402,13 +402,13 @@ impl SymbolTable {
     /// Build per-symbol last-token [`Verdict`] table for O(1) ASCII case-insensitive suffix.
     #[must_use]
     pub(crate) fn build_suffix_ignore_ascii_case_verdicts(&self, suffix: &[u8]) -> Vec<Verdict> {
-        let mut verdicts = vec![Verdict::Reject; self.table_cap()];
-        for (symbol_idx, slot) in verdicts
+        let mut verdicts = vec![Verdict::Reject; self.table_capacity()];
+        for (symbol_index, slot) in verdicts
             .iter_mut()
             .enumerate()
             .take(usize::from(self.symbol_count))
         {
-            let phrase = self.phrase(symbol_idx);
+            let phrase = self.phrase(symbol_index);
             let check_len = phrase.len().min(suffix.len());
             *slot = if !ascii_eq_ignore_case(
                 &phrase[phrase.len() - check_len..],
@@ -427,13 +427,13 @@ impl SymbolTable {
     /// Build per-symbol first-token [`Verdict`] table for O(1) `filter_lt(bound)`.
     #[must_use]
     pub(crate) fn build_lt_verdicts(&self, bound: &[u8]) -> Vec<Verdict> {
-        let mut verdicts = vec![Verdict::Reject; self.table_cap()];
-        for (symbol_idx, slot) in verdicts
+        let mut verdicts = vec![Verdict::Reject; self.table_capacity()];
+        for (symbol_index, slot) in verdicts
             .iter_mut()
             .enumerate()
             .take(usize::from(self.symbol_count))
         {
-            let phrase = self.phrase(symbol_idx);
+            let phrase = self.phrase(symbol_index);
             let check_len = phrase.len().min(bound.len());
             *slot = match phrase[..check_len].cmp(&bound[..check_len]) {
                 Ordering::Less => Verdict::Accept,
@@ -453,13 +453,13 @@ impl SymbolTable {
     /// Build per-symbol first-token [`Verdict`] table for O(1) `filter_le(bound)`.
     #[must_use]
     pub(crate) fn build_le_verdicts(&self, bound: &[u8]) -> Vec<Verdict> {
-        let mut verdicts = vec![Verdict::Reject; self.table_cap()];
-        for (symbol_idx, slot) in verdicts
+        let mut verdicts = vec![Verdict::Reject; self.table_capacity()];
+        for (symbol_index, slot) in verdicts
             .iter_mut()
             .enumerate()
             .take(usize::from(self.symbol_count))
         {
-            let phrase = self.phrase(symbol_idx);
+            let phrase = self.phrase(symbol_index);
             let check_len = phrase.len().min(bound.len());
             *slot = match phrase[..check_len].cmp(&bound[..check_len]) {
                 Ordering::Less => Verdict::Accept,
@@ -481,13 +481,13 @@ impl SymbolTable {
     /// Build per-symbol first-token [`Verdict`] table for O(1) `filter_gt(bound)`.
     #[must_use]
     pub(crate) fn build_gt_verdicts(&self, bound: &[u8]) -> Vec<Verdict> {
-        let mut verdicts = vec![Verdict::Reject; self.table_cap()];
-        for (symbol_idx, slot) in verdicts
+        let mut verdicts = vec![Verdict::Reject; self.table_capacity()];
+        for (symbol_index, slot) in verdicts
             .iter_mut()
             .enumerate()
             .take(usize::from(self.symbol_count))
         {
-            let phrase = self.phrase(symbol_idx);
+            let phrase = self.phrase(symbol_index);
             let check_len = phrase.len().min(bound.len());
             *slot = match phrase[..check_len].cmp(&bound[..check_len]) {
                 Ordering::Greater => Verdict::Accept,
@@ -507,13 +507,13 @@ impl SymbolTable {
     /// Build per-symbol first-token [`Verdict`] table for O(1) `filter_ge(bound)`.
     #[must_use]
     pub(crate) fn build_ge_verdicts(&self, bound: &[u8]) -> Vec<Verdict> {
-        let mut verdicts = vec![Verdict::Reject; self.table_cap()];
-        for (symbol_idx, slot) in verdicts
+        let mut verdicts = vec![Verdict::Reject; self.table_capacity()];
+        for (symbol_index, slot) in verdicts
             .iter_mut()
             .enumerate()
             .take(usize::from(self.symbol_count))
         {
-            let phrase = self.phrase(symbol_idx);
+            let phrase = self.phrase(symbol_index);
             let check_len = phrase.len().min(bound.len());
             *slot = match phrase[..check_len].cmp(&bound[..check_len]) {
                 Ordering::Greater => Verdict::Accept,
@@ -536,13 +536,13 @@ impl SymbolTable {
     /// `Undecided` (safe fast rejection for multi-target `IN` lists).
     #[must_use]
     pub(crate) fn build_in_verdicts(&self, targets: &[&[u8]]) -> Vec<Verdict> {
-        let mut verdicts = vec![Verdict::Reject; self.table_cap()];
-        for (symbol_idx, slot) in verdicts
+        let mut verdicts = vec![Verdict::Reject; self.table_capacity()];
+        for (symbol_index, slot) in verdicts
             .iter_mut()
             .enumerate()
             .take(usize::from(self.symbol_count))
         {
-            let phrase = self.phrase(symbol_idx);
+            let phrase = self.phrase(symbol_index);
             for &target in targets {
                 if phrase.len() <= target.len() && phrase == &target[..phrase.len()] {
                     *slot = Verdict::Undecided;
@@ -567,7 +567,7 @@ impl SymbolTable {
     }
 
     fn build_nfa_filter_inner(&self, needle: &[u8], ignore_ascii_case: bool) -> NfaFilter {
-        let mut nfa_masks = vec![0u64; self.table_cap()];
+        let mut nfa_masks = vec![0u64; self.table_capacity()];
         // The 32-bit NFA tracks at most the needle's last 16 bytes (`is_exact` is false beyond
         // that, and hits are verified on decoded rows); a shorter needle is used whole.
         let pattern = &needle[needle.len().saturating_sub(16)..];
@@ -575,12 +575,12 @@ impl SymbolTable {
         let is_exact = needle.len() <= 16;
 
         let mut char_mask = [0u32; 256];
-        for (bit_pos, &byte) in pattern.iter().enumerate() {
+        for (bit_offset, &byte) in pattern.iter().enumerate() {
             if ignore_ascii_case && byte.is_ascii_alphabetic() {
-                char_mask[usize::from(byte.to_ascii_lowercase())] |= 1u32 << bit_pos;
-                char_mask[usize::from(byte.to_ascii_uppercase())] |= 1u32 << bit_pos;
+                char_mask[usize::from(byte.to_ascii_lowercase())] |= 1u32 << bit_offset;
+                char_mask[usize::from(byte.to_ascii_uppercase())] |= 1u32 << bit_offset;
             } else {
-                char_mask[usize::from(byte)] |= 1u32 << bit_pos;
+                char_mask[usize::from(byte)] |= 1u32 << bit_offset;
             }
         }
         let state_mask = if pattern_len <= 1 {
@@ -607,12 +607,12 @@ impl SymbolTable {
             }
         };
 
-        for (symbol_idx, slot) in nfa_masks
+        for (symbol_index, slot) in nfa_masks
             .iter_mut()
             .enumerate()
             .take(usize::from(self.symbol_count))
         {
-            let phrase = self.phrase(symbol_idx);
+            let phrase = self.phrase(symbol_index);
             let phrase_len = phrase.len();
             let hit_inside = u64::from(
                 phrase_len >= pattern_len
@@ -629,17 +629,20 @@ impl SymbolTable {
             let mut shift = 0u8;
 
             if pattern_len > 1 {
-                let max_prefix = (pattern_len - 1).min(phrase_len);
-                for bit_idx in 0..max_prefix {
-                    let prefix_len = bit_idx + 1;
+                let prefix_max = (pattern_len - 1).min(phrase_len);
+                for bit_index in 0..prefix_max {
+                    let prefix_len = bit_index + 1;
                     if eq_slice(&phrase[phrase_len - prefix_len..], &pattern[..prefix_len]) {
-                        emit |= 1u16 << bit_idx;
+                        emit |= 1u16 << bit_index;
                     }
                 }
                 for state_bit in 0..(pattern_len - 1) {
-                    let suffix_rem = pattern_len - (state_bit + 1);
-                    if phrase_len >= suffix_rem
-                        && eq_slice(&phrase[..suffix_rem], &pattern[state_bit + 1..pattern_len])
+                    let suffix_remainder = pattern_len - (state_bit + 1);
+                    if phrase_len >= suffix_remainder
+                        && eq_slice(
+                            &phrase[..suffix_remainder],
+                            &pattern[state_bit + 1..pattern_len],
+                        )
                     {
                         finish_mask |= 1u16 << state_bit;
                     }
@@ -674,10 +677,10 @@ impl SymbolTable {
 }
 
 #[inline(always)]
-fn symbol_code_at(symbol_table: &SymbolTable, payload: &[u8], token_idx: usize) -> usize {
+fn symbol_code_at(symbol_table: &SymbolTable, payload: &[u8], token_index: usize) -> usize {
     match symbol_table.width {
-        SymbolWidth::U8 => usize::from(payload[token_idx]),
-        SymbolWidth::U12 => read_u12_token(payload, token_idx),
+        SymbolWidth::U8 => usize::from(payload[token_index]),
+        SymbolWidth::U12 => read_u12_token(payload, token_index),
     }
 }
 
@@ -698,10 +701,10 @@ pub(crate) fn scan_symbol_verdicts(
         token_offsets,
         payload,
     } = stream;
-    let num_rows = active_rows.row_count();
+    let row_count = active_rows.row_count();
     if !active_rows.is_masked() {
         // Zero-overhead fast path for dense non-nullable full scans.
-        for row_id in 0..num_rows {
+        for row_id in 0..row_count {
             if let Some(decided) = precheck(row_id) {
                 if decided {
                     set_bit(output_bitmap, row_id);
@@ -732,13 +735,13 @@ pub(crate) fn scan_symbol_verdicts(
         return;
     }
 
-    let word_count = num_rows.div_ceil(BITMAP_WORD_BITS);
-    for (word_idx, out_word) in output_bitmap.iter_mut().enumerate().take(word_count) {
-        let mut active = active_rows.word(word_idx);
+    let word_count = row_count.div_ceil(BITMAP_WORD_BITS);
+    for (word_index, out_word) in output_bitmap.iter_mut().enumerate().take(word_count) {
+        let mut active = active_rows.word(word_index);
         if active == 0 {
             continue;
         }
-        let base_row = word_idx * BITMAP_WORD_BITS;
+        let base_row = word_index * BITMAP_WORD_BITS;
         let mut bits = 0u64;
         while active != 0 {
             let bit = active.trailing_zeros() as usize;
@@ -785,9 +788,9 @@ pub(crate) fn scan_symbol_verdicts(
 pub(crate) fn symbol_streams_eq(
     symbol_table: &SymbolTable,
     payload: &[u8],
-    mut left_pos: usize,
+    mut left_position: usize,
     left_end: usize,
-    mut right_pos: usize,
+    mut right_position: usize,
     right_end: usize,
 ) -> bool {
     let mut left_phrase: &[u8] = &[];
@@ -796,49 +799,53 @@ pub(crate) fn symbol_streams_eq(
         if left_phrase.is_empty() && right_phrase.is_empty() {
             match symbol_table.width {
                 SymbolWidth::U8 => {
-                    let skip =
-                        lcp_len(&payload[left_pos..left_end], &payload[right_pos..right_end]);
-                    left_pos += skip;
-                    right_pos += skip;
+                    let skip = lcp_len(
+                        &payload[left_position..left_end],
+                        &payload[right_position..right_end],
+                    );
+                    left_position += skip;
+                    right_position += skip;
                 }
                 SymbolWidth::U12 => {
-                    while left_pos < left_end && right_pos < right_end {
-                        let left_code = read_u12_token(payload, left_pos);
-                        let right_code = read_u12_token(payload, right_pos);
+                    while left_position < left_end && right_position < right_end {
+                        let left_code = read_u12_token(payload, left_position);
+                        let right_code = read_u12_token(payload, right_position);
                         if left_code != right_code {
                             left_phrase = symbol_table.phrase(left_code);
                             right_phrase = symbol_table.phrase(right_code);
-                            left_pos += 1;
-                            right_pos += 1;
+                            left_position += 1;
+                            right_position += 1;
                             break;
                         }
-                        left_pos += 1;
-                        right_pos += 1;
+                        left_position += 1;
+                        right_position += 1;
                     }
                 }
             }
             if left_phrase.is_empty() && right_phrase.is_empty() {
-                if left_pos == left_end || right_pos == right_end {
-                    return left_pos == left_end && right_pos == right_end;
+                if left_position == left_end || right_position == right_end {
+                    return left_position == left_end && right_position == right_end;
                 }
-                left_phrase = symbol_table.phrase(symbol_code_at(symbol_table, payload, left_pos));
+                left_phrase =
+                    symbol_table.phrase(symbol_code_at(symbol_table, payload, left_position));
                 right_phrase =
-                    symbol_table.phrase(symbol_code_at(symbol_table, payload, right_pos));
-                left_pos += 1;
-                right_pos += 1;
+                    symbol_table.phrase(symbol_code_at(symbol_table, payload, right_position));
+                left_position += 1;
+                right_position += 1;
             }
         } else if left_phrase.is_empty() {
-            if left_pos == left_end {
+            if left_position == left_end {
                 return false;
             }
-            left_phrase = symbol_table.phrase(symbol_code_at(symbol_table, payload, left_pos));
-            left_pos += 1;
+            left_phrase = symbol_table.phrase(symbol_code_at(symbol_table, payload, left_position));
+            left_position += 1;
         } else if right_phrase.is_empty() {
-            if right_pos == right_end {
+            if right_position == right_end {
                 return false;
             }
-            right_phrase = symbol_table.phrase(symbol_code_at(symbol_table, payload, right_pos));
-            right_pos += 1;
+            right_phrase =
+                symbol_table.phrase(symbol_code_at(symbol_table, payload, right_position));
+            right_position += 1;
         }
 
         let common_len = left_phrase.len().min(right_phrase.len());
@@ -916,16 +923,16 @@ fn filter_contains_direct_symbol_with<S: NfaScanner>(
         payload,
     } = stream;
     let is_exact = scanner.is_exact();
-    let num_rows = active_rows.row_count();
-    let mut row_buf = Vec::new();
-    let word_count = num_rows.div_ceil(BITMAP_WORD_BITS);
-    for (group_idx, out_word) in output_bitmap.iter_mut().enumerate().take(word_count) {
-        let mut active = active_rows.word(group_idx);
+    let row_count = active_rows.row_count();
+    let mut row_buffer = Vec::new();
+    let word_count = row_count.div_ceil(BITMAP_WORD_BITS);
+    for (group_index, out_word) in output_bitmap.iter_mut().enumerate().take(word_count) {
+        let mut active = active_rows.word(group_index);
         if active == 0 {
             continue;
         }
-        let group_start = group_idx * BITMAP_WORD_BITS;
-        let group_end = (group_start + BITMAP_WORD_BITS).min(num_rows);
+        let group_start = group_index * BITMAP_WORD_BITS;
+        let group_end = (group_start + BITMAP_WORD_BITS).min(row_count);
         let (group_token_start, group_token_end) = (
             token_offsets[group_start] as usize,
             token_offsets[group_end] as usize,
@@ -956,16 +963,16 @@ fn filter_contains_direct_symbol_with<S: NfaScanner>(
             } else {
                 // Cannot overflow: `row_len` is a `u32` difference (`config.rs` const assert).
                 let required = row_len + DECODE_BUFFER_PADDING as usize;
-                if row_buf.len() < required {
-                    row_buf.resize(required, 0);
+                if row_buffer.len() < required {
+                    row_buffer.resize(required, 0);
                 }
                 let decoded_len = symbol_table.decode_random_access_tokens_exact(
                     payload,
                     token_start,
                     token_end,
-                    &mut row_buf[..row_len],
+                    &mut row_buffer[..row_len],
                 );
-                if verify_decoded(&row_buf[..decoded_len]) {
+                if verify_decoded(&row_buffer[..decoded_len]) {
                     bits |= 1u64 << bit;
                 }
             }
@@ -1063,25 +1070,25 @@ fn try_for_each_symbol_phrase<T>(
             }
         }
         SymbolWidth::U12 => {
-            let mut token_idx = token_start;
-            if token_idx < token_end && (token_idx & 1) != 0 {
-                visitor(symbol_table.phrase(read_u12_token(payload, token_idx)))?;
-                token_idx += 1;
+            let mut token_index = token_start;
+            if token_index < token_end && (token_index & 1) != 0 {
+                visitor(symbol_table.phrase(read_u12_token(payload, token_index)))?;
+                token_index += 1;
             }
-            let mut byte_pos = u12_byte_offset(token_idx);
-            while token_idx + 2 <= token_end {
+            let mut byte_offset = u12_byte_offset(token_index);
+            while token_index + 2 <= token_end {
                 let (code0, code1) = unpack_u12_pair([
-                    payload[byte_pos],
-                    payload[byte_pos + 1],
-                    payload[byte_pos + 2],
+                    payload[byte_offset],
+                    payload[byte_offset + 1],
+                    payload[byte_offset + 2],
                 ]);
                 visitor(symbol_table.phrase(code0))?;
                 visitor(symbol_table.phrase(code1))?;
-                byte_pos += 3;
-                token_idx += 2;
+                byte_offset += 3;
+                token_index += 2;
             }
-            if token_idx < token_end {
-                visitor(symbol_table.phrase(read_u12_token(payload, token_idx)))?;
+            if token_index < token_end {
+                visitor(symbol_table.phrase(read_u12_token(payload, token_index)))?;
             }
         }
     }
@@ -1105,10 +1112,10 @@ fn try_for_each_symbol_phrase_reverse<T>(
             }
         }
         SymbolWidth::U12 => {
-            let mut token_idx = token_end;
-            while token_idx > token_start {
-                token_idx -= 1;
-                visitor(symbol_table.phrase(read_u12_token(payload, token_idx)))?;
+            let mut token_index = token_end;
+            while token_index > token_start {
+                token_index -= 1;
+                visitor(symbol_table.phrase(read_u12_token(payload, token_index)))?;
             }
         }
     }
@@ -1124,17 +1131,19 @@ pub(crate) fn symbol_early_exit_eq(
     token_end: usize,
     target: &[u8],
 ) -> bool {
-    let mut target_pos = 0usize;
+    let mut target_position = 0usize;
     match try_for_each_symbol_phrase(symbol_table, payload, token_start, token_end, |phrase| {
         let len = phrase.len();
-        if target_pos + len > target.len() || phrase != &target[target_pos..target_pos + len] {
+        if target_position + len > target.len()
+            || phrase != &target[target_position..target_position + len]
+        {
             return ControlFlow::Break(false);
         }
-        target_pos += len;
+        target_position += len;
         ControlFlow::Continue(())
     }) {
         ControlFlow::Break(result) => result,
-        ControlFlow::Continue(()) => target_pos == target.len(),
+        ControlFlow::Continue(()) => target_position == target.len(),
     }
 }
 
@@ -1148,19 +1157,19 @@ pub(crate) fn symbol_early_exit_eq_ignore_ascii_case(
     token_end: usize,
     target: &[u8],
 ) -> bool {
-    let mut target_pos = 0usize;
+    let mut target_position = 0usize;
     match try_for_each_symbol_phrase(symbol_table, payload, token_start, token_end, |phrase| {
         let len = phrase.len();
-        if target_pos + len > target.len()
-            || !ascii_eq_ignore_case(phrase, &target[target_pos..target_pos + len])
+        if target_position + len > target.len()
+            || !ascii_eq_ignore_case(phrase, &target[target_position..target_position + len])
         {
             return ControlFlow::Break(false);
         }
-        target_pos += len;
+        target_position += len;
         ControlFlow::Continue(())
     }) {
         ControlFlow::Break(result) => result,
-        ControlFlow::Continue(()) => target_pos == target.len(),
+        ControlFlow::Continue(()) => target_position == target.len(),
     }
 }
 
@@ -1173,20 +1182,20 @@ pub(crate) fn symbol_early_exit_starts_with(
     token_end: usize,
     prefix: &[u8],
 ) -> bool {
-    let mut prefix_pos = 0usize;
+    let mut prefix_position = 0usize;
     match try_for_each_symbol_phrase(symbol_table, payload, token_start, token_end, |phrase| {
-        let check = phrase.len().min(prefix.len() - prefix_pos);
-        if phrase[..check] != prefix[prefix_pos..prefix_pos + check] {
+        let check = phrase.len().min(prefix.len() - prefix_position);
+        if phrase[..check] != prefix[prefix_position..prefix_position + check] {
             return ControlFlow::Break(false);
         }
-        prefix_pos += check;
-        if prefix_pos == prefix.len() {
+        prefix_position += check;
+        if prefix_position == prefix.len() {
             return ControlFlow::Break(true);
         }
         ControlFlow::Continue(())
     }) {
         ControlFlow::Break(result) => result,
-        ControlFlow::Continue(()) => prefix_pos == prefix.len(),
+        ControlFlow::Continue(()) => prefix_position == prefix.len(),
     }
 }
 
@@ -1200,20 +1209,23 @@ pub(crate) fn symbol_early_exit_starts_with_ignore_ascii_case(
     token_end: usize,
     prefix: &[u8],
 ) -> bool {
-    let mut prefix_pos = 0usize;
+    let mut prefix_position = 0usize;
     match try_for_each_symbol_phrase(symbol_table, payload, token_start, token_end, |phrase| {
-        let check = phrase.len().min(prefix.len() - prefix_pos);
-        if !ascii_eq_ignore_case(&phrase[..check], &prefix[prefix_pos..prefix_pos + check]) {
+        let check = phrase.len().min(prefix.len() - prefix_position);
+        if !ascii_eq_ignore_case(
+            &phrase[..check],
+            &prefix[prefix_position..prefix_position + check],
+        ) {
             return ControlFlow::Break(false);
         }
-        prefix_pos += check;
-        if prefix_pos == prefix.len() {
+        prefix_position += check;
+        if prefix_position == prefix.len() {
             return ControlFlow::Break(true);
         }
         ControlFlow::Continue(())
     }) {
         ControlFlow::Break(result) => result,
-        ControlFlow::Continue(()) => prefix_pos == prefix.len(),
+        ControlFlow::Continue(()) => prefix_position == prefix.len(),
     }
 }
 
@@ -1300,21 +1312,21 @@ pub(crate) fn symbol_early_exit_compare(
     token_end: usize,
     bound: &[u8],
 ) -> Ordering {
-    let mut bound_pos = 0usize;
+    let mut bound_position = 0usize;
     match try_for_each_symbol_phrase(symbol_table, payload, token_start, token_end, |phrase| {
-        let remaining = bound.len() - bound_pos;
+        let remaining = bound.len() - bound_position;
         let check = phrase.len().min(remaining);
-        let ordering = phrase[..check].cmp(&bound[bound_pos..bound_pos + check]);
+        let ordering = phrase[..check].cmp(&bound[bound_position..bound_position + check]);
         if ordering != Ordering::Equal {
             return ControlFlow::Break(ordering);
         }
-        bound_pos += check;
+        bound_position += check;
         if phrase.len() > remaining {
             return ControlFlow::Break(Ordering::Greater);
         }
         ControlFlow::Continue(())
     }) {
         ControlFlow::Break(ordering) => ordering,
-        ControlFlow::Continue(()) => bound_pos.cmp(&bound.len()),
+        ControlFlow::Continue(()) => bound_position.cmp(&bound.len()),
     }
 }

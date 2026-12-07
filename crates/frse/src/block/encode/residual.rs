@@ -251,8 +251,8 @@ pub(super) fn try_encode_radix4<'a, R: RowSource<'a>>(
     match candidate {
         Radix4Candidate::SkeletonNibble16 { alphabet, skeleton } => {
             let valid_count = rows.len() - rows.null_count();
-            let per_row = usize::from(skeleton.var_len).div_ceil(2);
-            let meta_bytes = 16 + 9 + skeleton.const_mask.count_ones() as usize;
+            let per_row = usize::from(skeleton.variable_len).div_ceil(2);
+            let meta_bytes = 16 + 9 + skeleton.constant_mask.count_ones() as usize;
             let RadixEncoded {
                 offsets,
                 payload,

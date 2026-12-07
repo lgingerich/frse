@@ -24,16 +24,16 @@ impl<const N: usize> Alphabet<N> {
 impl Alphabet16 {
     /// Pack bytes into 4-bit nibbles (2 chars -> 1 byte, 2.0x compression).
     #[inline]
-    pub(crate) fn encode(&self, src: &[u8], out: &mut Vec<u8>) {
-        let mut byte_idx = 0usize;
-        while byte_idx + 1 < src.len() {
-            let low_nibble = self.digit(src[byte_idx]);
-            let high_nibble = self.digit(src[byte_idx + 1]);
+    pub(crate) fn encode(&self, source: &[u8], out: &mut Vec<u8>) {
+        let mut byte_index = 0usize;
+        while byte_index + 1 < source.len() {
+            let low_nibble = self.digit(source[byte_index]);
+            let high_nibble = self.digit(source[byte_index + 1]);
             out.push(low_nibble | (high_nibble << 4));
-            byte_idx += 2;
+            byte_index += 2;
         }
-        if byte_idx < src.len() {
-            out.push(self.digit(src[byte_idx]));
+        if byte_index < source.len() {
+            out.push(self.digit(source[byte_index]));
         }
     }
 }
@@ -41,8 +41,8 @@ impl Alphabet16 {
 impl Alphabet64 {
     /// Pack bytes into 6-bit triples (4 chars -> 3 bytes, 1.333x compression).
     #[inline]
-    pub(crate) fn encode(&self, src: &[u8], out: &mut Vec<u8>) {
-        let (chunks, remainder) = src.as_chunks::<4>();
+    pub(crate) fn encode(&self, source: &[u8], out: &mut Vec<u8>) {
+        let (chunks, remainder) = source.as_chunks::<4>();
         for chunk in chunks {
             let packed = u32::from(self.digit(chunk[0]))
                 | (u32::from(self.digit(chunk[1])) << 6)
@@ -53,19 +53,19 @@ impl Alphabet64 {
             out.push(((packed >> 16) & 0xFF) as u8);
         }
         if !remainder.is_empty() {
-            let mut bit_buf = 0u32;
+            let mut bit_buffer = 0u32;
             let mut bits = 0u32;
             for &byte in remainder {
-                bit_buf |= u32::from(self.digit(byte)) << bits;
+                bit_buffer |= u32::from(self.digit(byte)) << bits;
                 bits += 6;
                 while bits >= 8 {
-                    out.push((bit_buf & 0xFF) as u8);
-                    bit_buf >>= 8;
+                    out.push((bit_buffer & 0xFF) as u8);
+                    bit_buffer >>= 8;
                     bits -= 8;
                 }
             }
             if bits > 0 {
-                out.push((bit_buf & 0xFF) as u8);
+                out.push((bit_buffer & 0xFF) as u8);
             }
         }
     }
@@ -75,16 +75,18 @@ impl SkeletonTemplate {
     /// Pack variable bytes of `row` into 4-bit nibbles.
     #[inline]
     pub(crate) fn encode(&self, row: &[u8], alphabet: &Alphabet16, out: &mut Vec<u8>) {
-        let var_len = usize::from(self.var_len);
-        let mut var_idx = 0usize;
-        while var_idx + 1 < var_len {
-            let low_nibble = alphabet.digit(row[usize::from(self.var_positions[var_idx])]);
-            let high_nibble = alphabet.digit(row[usize::from(self.var_positions[var_idx + 1])]);
+        let variable_len = usize::from(self.variable_len);
+        let mut variable_index = 0usize;
+        while variable_index + 1 < variable_len {
+            let low_nibble =
+                alphabet.digit(row[usize::from(self.variable_positions[variable_index])]);
+            let high_nibble =
+                alphabet.digit(row[usize::from(self.variable_positions[variable_index + 1])]);
             out.push(low_nibble | (high_nibble << 4));
-            var_idx += 2;
+            variable_index += 2;
         }
-        if var_idx < var_len {
-            out.push(alphabet.digit(row[usize::from(self.var_positions[var_idx])]));
+        if variable_index < variable_len {
+            out.push(alphabet.digit(row[usize::from(self.variable_positions[variable_index])]));
         }
     }
 }
@@ -109,31 +111,31 @@ pub(crate) fn radix64_beats_ceiling<'a, R: RowSource<'a>>(
     alphabet: &Alphabet64,
 ) -> bool {
     let valid_count = rows.len() - rows.null_count();
-    let max_exception_rows = valid_count / 16;
-    let max_exception_bytes = total_raw_bytes / 10;
+    let exception_rows_max = valid_count / 16;
+    let exception_bytes_max = total_raw_bytes / 10;
     let mut payload_bytes = 0usize;
     let mut exception_ids = Vec::new();
     let mut exception_offsets = Vec::new();
     let mut exception_data_bytes = 0usize;
 
-    for row_idx in 0..rows.len() {
-        if !rows.is_valid(row_idx) {
+    for row_index in 0..rows.len() {
+        if !rows.is_valid(row_index) {
             continue;
         }
-        let row = rows.row(row_idx);
+        let row = rows.row(row_index);
         if alphabet.covers(row) {
             // Cannot overflow: a row is at most `u32::MAX` bytes and `usize` is 64 bits.
             payload_bytes += (row.len() * 6).div_ceil(8);
         } else {
-            if exception_ids.len() >= max_exception_rows
-                || exception_data_bytes + row.len() > max_exception_bytes
+            if exception_ids.len() >= exception_rows_max
+                || exception_data_bytes + row.len() > exception_bytes_max
             {
                 return false;
             }
             if exception_offsets.is_empty() {
                 exception_offsets.push(0u32);
             }
-            exception_ids.push(narrow(row_idx));
+            exception_ids.push(narrow(row_index));
             exception_data_bytes += row.len();
             exception_offsets.push(narrow(exception_data_bytes));
         }
@@ -149,7 +151,7 @@ pub(crate) fn radix64_beats_ceiling<'a, R: RowSource<'a>>(
 /// Encode `rows` into a uniform radix payload with optional PFOR sparse exceptions.
 ///
 /// `NULL` rows emit 0 payload bytes, are never placed in `RadixExceptions`, and never consume
-/// the 6.25% PFOR exception budget (`max_exception_rows = valid_count / 16`).
+/// the 6.25% PFOR exception budget (`exception_rows_max = valid_count / 16`).
 ///
 /// Returns `None` if exceptions exceed budget (`<= 6.25%` valid rows and `<= 10%` raw bytes) or if
 /// total wire bytes (`payload + meta_bytes + exceptions`) fail to strictly beat `ceiling_bytes`.
@@ -163,8 +165,8 @@ pub(crate) fn encode_with_pfor_exceptions<'a, R: RowSource<'a>>(
     encode_row: impl Fn(&[u8], &mut Vec<u8>),
 ) -> Option<RadixEncoded> {
     let valid_count = rows.len() - rows.null_count();
-    let max_exception_rows = valid_count / 16;
-    let max_exception_bytes = total_raw_bytes / 10;
+    let exception_rows_max = valid_count / 16;
+    let exception_bytes_max = total_raw_bytes / 10;
 
     let mut offsets = Vec::with_capacity(rows.len() + 1);
     let mut payload = Vec::with_capacity(estimated_payload + RESIDUAL_PADDING_BYTES);
@@ -172,24 +174,24 @@ pub(crate) fn encode_with_pfor_exceptions<'a, R: RowSource<'a>>(
     let mut exception_offsets = Vec::new();
     let mut exception_data = Vec::new();
 
-    for row_idx in 0..rows.len() {
+    for row_index in 0..rows.len() {
         offsets.push(narrow(payload.len()));
-        if !rows.is_valid(row_idx) {
+        if !rows.is_valid(row_index) {
             continue;
         }
-        let row = rows.row(row_idx);
+        let row = rows.row(row_index);
         if matches(row) {
             encode_row(row, &mut payload);
         } else {
-            if exception_ids.len() >= max_exception_rows
-                || exception_data.len() + row.len() > max_exception_bytes
+            if exception_ids.len() >= exception_rows_max
+                || exception_data.len() + row.len() > exception_bytes_max
             {
                 return None;
             }
             if exception_offsets.is_empty() {
                 exception_offsets.push(0u32);
             }
-            exception_ids.push(narrow(row_idx));
+            exception_ids.push(narrow(row_index));
             exception_data.extend_from_slice(row);
             exception_offsets.push(narrow(exception_data.len()));
         }
@@ -266,10 +268,10 @@ impl<'a> RadixSample<'a> {
                 byte_mask[usize::from(byte >> 6)] |= 1u64 << (byte & 63);
             }
         }
-        for row_idx in (0..rows.len()).step_by(step) {
-            if rows.is_valid(row_idx) {
+        for row_index in (0..rows.len()).step_by(step) {
+            if rows.is_valid(row_index) {
                 push_sample(
-                    rows.row(row_idx),
+                    rows.row(row_index),
                     &mut sample_rows,
                     &mut length_histogram,
                     &mut byte_mask,
@@ -285,13 +287,13 @@ impl<'a> RadixSample<'a> {
             length_histogram = [0u16; 65];
             let valid_step = coprime_stride(valid_count / sample_target);
             let mut seen_valid = 0usize;
-            for row_idx in 0..rows.len() {
-                if !rows.is_valid(row_idx) {
+            for row_index in 0..rows.len() {
+                if !rows.is_valid(row_index) {
                     continue;
                 }
                 if seen_valid.is_multiple_of(valid_step) {
                     push_sample(
-                        rows.row(row_idx),
+                        rows.row(row_index),
                         &mut sample_rows,
                         &mut length_histogram,
                         &mut byte_mask,
@@ -387,11 +389,11 @@ impl Radix4Candidate {
             // get zero exceptions even when a rare alphabet digit was absent from the sample.
             let mut full_mask = sample.byte_mask;
             let mut all_fit = true;
-            for row_idx in 0..rows.len() {
-                if !rows.is_valid(row_idx) {
+            for row_index in 0..rows.len() {
+                if !rows.is_valid(row_index) {
                     continue;
                 }
-                for &byte in rows.row(row_idx) {
+                for &byte in rows.row(row_index) {
                     full_mask[usize::from(byte >> 6)] |= 1u64 << (byte & 63);
                 }
                 if mask_popcount(full_mask) > 16 {
@@ -509,12 +511,12 @@ pub(crate) fn refine_radix64_alphabet<'a, R: RowSource<'a>>(
         return candidate.alphabet;
     }
     let mut full_mask = candidate.sample_mask;
-    for row_idx in 0..rows.len() {
-        if !rows.is_valid(row_idx) {
+    for row_index in 0..rows.len() {
+        if !rows.is_valid(row_index) {
             continue;
         }
         let mut next_mask = full_mask;
-        for &byte in rows.row(row_idx) {
+        for &byte in rows.row(row_index) {
             next_mask[usize::from(byte >> 6)] |= 1u64 << (byte & 63);
         }
         if mask_popcount(next_mask) <= 64 {
@@ -528,56 +530,56 @@ pub(crate) fn refine_radix64_alphabet<'a, R: RowSource<'a>>(
 }
 
 #[inline]
-fn matches_const_mask(row: &[u8], template_bytes: &[u8; 64], mut const_mask: u64) -> bool {
-    while const_mask != 0 {
-        let pos = const_mask.trailing_zeros() as usize;
-        if row[pos] != template_bytes[pos] {
+fn matches_constant_mask(row: &[u8], template_bytes: &[u8; 64], mut constant_mask: u64) -> bool {
+    while constant_mask != 0 {
+        let position = constant_mask.trailing_zeros() as usize;
+        if row[position] != template_bytes[position] {
             return false;
         }
-        const_mask &= const_mask - 1;
+        constant_mask &= constant_mask - 1;
     }
     true
 }
 
 /// Absorb any rare valid variable bytes up to 16 from clean skeleton-matching valid rows so
 /// clean columns never suffer spurious exceptions. Returns `false` if outliers exceed budget.
-fn absorb_skeleton_var_bytes<'a, R: RowSource<'a>>(
+fn absorb_skeleton_variable_bytes<'a, R: RowSource<'a>>(
     rows: &R,
     skeleton: &SkeletonTemplate,
     len: usize,
     valid_count: usize,
-    var_mask: &mut [u64; 4],
+    variable_mask: &mut [u64; 4],
 ) -> bool {
-    let max_scan_outliers = valid_count / 16;
+    let scan_outliers_max = valid_count / 16;
     let mut outliers = 0usize;
-    let var_positions = &skeleton.var_positions[..usize::from(skeleton.var_len)];
-    for row_idx in 0..rows.len() {
-        if !rows.is_valid(row_idx) {
+    let variable_positions = &skeleton.variable_positions[..usize::from(skeleton.variable_len)];
+    for row_index in 0..rows.len() {
+        if !rows.is_valid(row_index) {
             continue;
         }
-        let row = rows.row(row_idx);
+        let row = rows.row(row_index);
         if row.len() != len
-            || !matches_const_mask(row, &skeleton.template_bytes, skeleton.const_mask)
+            || !matches_constant_mask(row, &skeleton.template_bytes, skeleton.constant_mask)
         {
             outliers += 1;
-            if outliers > max_scan_outliers {
+            if outliers > scan_outliers_max {
                 return false;
             }
             continue;
         }
-        let mut next_mask = *var_mask;
-        for &var_pos in var_positions {
-            let byte = row[usize::from(var_pos)];
+        let mut next_mask = *variable_mask;
+        for &variable_position in variable_positions {
+            let byte = row[usize::from(variable_position)];
             next_mask[usize::from(byte >> 6)] |= 1u64 << (byte & 63);
         }
         if mask_popcount(next_mask) <= 16 {
-            *var_mask = next_mask;
-            if mask_popcount(*var_mask) == 16 {
+            *variable_mask = next_mask;
+            if mask_popcount(*variable_mask) == 16 {
                 break;
             }
         } else {
             outliers += 1;
-            if outliers > max_scan_outliers {
+            if outliers > scan_outliers_max {
                 return false;
             }
         }
@@ -602,49 +604,49 @@ fn discover_skeleton<'a, R: RowSource<'a>>(
     if matching_len.is_empty() {
         return None;
     }
-    let min_const_match = (matching_len.len() * 98).div_ceil(100);
+    let constant_match_min = (matching_len.len() * 98).div_ceil(100);
 
-    let mut const_mask = 0u64;
+    let mut constant_mask = 0u64;
     let mut template_bytes = [0u8; 64];
-    let mut const_count = 0usize;
-    for pos in 0..len {
+    let mut constant_count = 0usize;
+    for position in 0..len {
         // Test candidate constant bytes from up to the first 3 length-matching rows so a dirty
         // row 0 never breaks delimiter detection.
         let found = matching_len.iter().take(3).find_map(|probe_row| {
-            let candidate = probe_row[pos];
+            let candidate = probe_row[position];
             (matching_len
                 .iter()
-                .filter(|row| row[pos] == candidate)
+                .filter(|row| row[position] == candidate)
                 .count()
-                >= min_const_match)
+                >= constant_match_min)
                 .then_some(candidate)
         });
-        if let Some(const_byte) = found {
-            const_mask |= 1u64 << pos;
-            template_bytes[pos] = const_byte;
-            const_count += 1;
+        if let Some(constant_byte) = found {
+            constant_mask |= 1u64 << position;
+            template_bytes[position] = constant_byte;
+            constant_count += 1;
         }
     }
-    if const_count < 3 || const_count >= len - 4 {
+    if constant_count < 3 || constant_count >= len - 4 {
         return None;
     }
 
-    let skeleton = SkeletonTemplate::from_parts(narrow(len), template_bytes, const_mask);
+    let skeleton = SkeletonTemplate::from_parts(narrow(len), template_bytes, constant_mask);
 
     // Collect variable-position byte frequencies across delimiter-matching sampled rows.
-    let mut var_mask = [0u64; 4];
-    let mut var_counts = [0u32; 256];
+    let mut variable_mask = [0u64; 4];
+    let mut variable_counts = [0u32; 256];
     let mut delimiter_matches = 0usize;
-    let var_positions = &skeleton.var_positions[..usize::from(skeleton.var_len)];
+    let variable_positions = &skeleton.variable_positions[..usize::from(skeleton.variable_len)];
     for &row in &matching_len {
-        if !matches_const_mask(row, &template_bytes, const_mask) {
+        if !matches_constant_mask(row, &template_bytes, constant_mask) {
             continue;
         }
         delimiter_matches += 1;
-        for &var_pos in var_positions {
-            let byte = row[usize::from(var_pos)];
-            var_mask[usize::from(byte >> 6)] |= 1u64 << (byte & 63);
-            var_counts[usize::from(byte)] += 1;
+        for &variable_position in variable_positions {
+            let byte = row[usize::from(variable_position)];
+            variable_mask[usize::from(byte >> 6)] |= 1u64 << (byte & 63);
+            variable_counts[usize::from(byte)] += 1;
         }
     }
     if delimiter_matches * 100 < sample.len() * 92 {
@@ -652,18 +654,24 @@ fn discover_skeleton<'a, R: RowSource<'a>>(
     }
 
     let valid_count = rows.len() - rows.null_count();
-    let var_distinct = mask_popcount(var_mask);
-    if var_distinct <= 16 {
-        if var_distinct < 16
-            && !absorb_skeleton_var_bytes(rows, &skeleton, len, valid_count, &mut var_mask)
+    let variable_distinct = mask_popcount(variable_mask);
+    if variable_distinct <= 16 {
+        if variable_distinct < 16
+            && !absorb_skeleton_variable_bytes(
+                rows,
+                &skeleton,
+                len,
+                valid_count,
+                &mut variable_mask,
+            )
         {
             return None;
         }
-        return Some((Alphabet16::from_mask(var_mask), skeleton));
+        return Some((Alphabet16::from_mask(variable_mask), skeleton));
     }
 
-    if var_distinct <= 48 && valid_count >= 16 {
-        let alphabet = Alphabet16::from_mask(top_k_mask::<16>(&var_counts));
+    if variable_distinct <= 48 && valid_count >= 16 {
+        let alphabet = Alphabet16::from_mask(top_k_mask::<16>(&variable_counts));
         let covered = sample
             .iter()
             .filter(|&&row| skeleton.matches_row(row, &alphabet))

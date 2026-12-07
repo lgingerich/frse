@@ -32,7 +32,7 @@ pub(crate) struct SkeletonResidual {
     pub(crate) alphabet: Box<Alphabet16>,
     pub(crate) skeleton: Box<SkeletonTemplate>,
     /// `None` when `exceptions.is_none()` and the block has no `NULL`s (constant packed stride
-    /// `ceil(var_len / 2)`).
+    /// `ceil(variable_len / 2)`).
     pub(crate) offsets: Option<Vec<u32>>,
     /// 4-bit packed variable-position stream (padded `+32B` for SIMD loads).
     pub(crate) payload: Vec<u8>,
@@ -204,7 +204,7 @@ impl RadixResidual {
             }) => RadixSimdRegisters::Skeleton {
                 nibble: NibbleSimdRegisters::load(simd, alphabet),
                 skeleton: SkeletonSimdRegisters::load(simd, skeleton),
-                packed_len: skeleton.var_len.div_ceil(2),
+                packed_len: skeleton.variable_len.div_ceil(2),
                 total_len: skeleton.total_len,
             },
         }
@@ -355,7 +355,7 @@ impl RadixResidual {
                 Self::SkeletonNibble16(SkeletonResidual {
                     skeleton, offsets, ..
                 }) => {
-                    let packed_len = usize::from(skeleton.var_len).div_ceil(2);
+                    let packed_len = usize::from(skeleton.variable_len).div_ceil(2);
                     let (start, end) = skeleton_row_span(offsets.as_deref(), packed_len, row_id);
                     start == end
                 }
@@ -400,7 +400,7 @@ impl RadixResidual {
                 exceptions,
                 ..
             }) => {
-                let packed_var_len = usize::from(skeleton.var_len).div_ceil(2);
+                let packed_var_len = usize::from(skeleton.variable_len).div_ceil(2);
                 let (left_start, left_end) =
                     skeleton_row_span(offsets.as_deref(), packed_var_len, left_row_id);
                 let (right_start, right_end) =

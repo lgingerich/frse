@@ -296,12 +296,15 @@ impl FrseBlock {
                         anchor_offsets[const_id as usize + 1] - anchor_offsets[const_id as usize];
                     running_bytes += entry_len * narrow::<u32, _>(group_row_count);
                 }
-                GroupKind::Sparse { base_id, exc_mask } => {
-                    let exc_count = exc_mask.count_ones() as usize;
+                GroupKind::Sparse {
+                    base_id,
+                    exception_mask,
+                } => {
+                    let exc_count = exception_mask.count_ones() as usize;
                     let base_len =
                         anchor_offsets[base_id as usize + 1] - anchor_offsets[base_id as usize];
                     running_bytes += base_len * narrow::<u32, _>(group_row_count - exc_count);
-                    let mut mask = exc_mask;
+                    let mut mask = exception_mask;
                     while mask != 0 {
                         let lane = mask.trailing_zeros() as usize;
                         let anchor_id = ids[base_row + lane] as usize;

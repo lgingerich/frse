@@ -595,7 +595,7 @@ fn filter_compare_direct_skeleton(
         "filter_compare_inner answers an empty bound before scanning rows"
     );
     let first_bound_byte = bound[0];
-    let first_is_const = (skeleton.const_mask & 1) != 0;
+    let first_is_const = (skeleton.constant_mask & 1) != 0;
     let const_first_byte = skeleton.template_bytes[0];
     if first_is_const && const_first_byte != first_bound_byte {
         if op.matches(const_first_byte.cmp(&first_bound_byte)) {
@@ -620,7 +620,7 @@ fn filter_compare_direct_skeleton(
         "skeleton rows are at most 64 bytes, so one stack buffer holds a decoded row"
     );
     let total_len = usize::from(skeleton.total_len);
-    let packed_var_len = usize::from(skeleton.var_len).div_ceil(2);
+    let packed_var_len = usize::from(skeleton.variable_len).div_ceil(2);
     dispatch!(Level::new(), simd => {
         let nibble_regs = NibbleSimdRegisters::load(simd, alphabet);
         let skeleton_regs = SkeletonSimdRegisters::load(simd, skeleton);

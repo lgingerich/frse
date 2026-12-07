@@ -26,21 +26,21 @@ pub(super) struct HashSlot {
 /// Zero-cost abstraction for comparing phrase tail bytes (`8..len`) against either a flat
 /// training buffer (`[u8]`) or a finalized dictionary's padded table (`[[u8; 16]]`).
 pub(super) trait PhraseTail {
-    fn tail_eq(&self, slot: &HashSlot, src_tail: &[u8]) -> bool;
+    fn tail_eq(&self, slot: &HashSlot, source_tail: &[u8]) -> bool;
 }
 
 impl PhraseTail for [u8] {
     #[inline(always)]
-    fn tail_eq(&self, slot: &HashSlot, src_tail: &[u8]) -> bool {
+    fn tail_eq(&self, slot: &HashSlot, source_tail: &[u8]) -> bool {
         let offset = slot.offset as usize;
-        self[offset + 8..offset + usize::from(slot.len)] == *src_tail
+        self[offset + 8..offset + usize::from(slot.len)] == *source_tail
     }
 }
 
 impl PhraseTail for [[u8; 16]] {
     #[inline(always)]
-    fn tail_eq(&self, slot: &HashSlot, src_tail: &[u8]) -> bool {
-        self[usize::from(slot.code)][8..usize::from(slot.len)] == *src_tail
+    fn tail_eq(&self, slot: &HashSlot, source_tail: &[u8]) -> bool {
+        self[usize::from(slot.code)][8..usize::from(slot.len)] == *source_tail
     }
 }
 
@@ -56,9 +56,9 @@ pub(super) fn read_le_prefix8(slice: &[u8]) -> u64 {
             slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
         ])
     } else {
-        let mut buf = [0u8; 8];
-        buf[..slice.len()].copy_from_slice(slice);
-        u64::from_le_bytes(buf)
+        let mut buffer = [0u8; 8];
+        buffer[..slice.len()].copy_from_slice(slice);
+        u64::from_le_bytes(buffer)
     }
 }
 
@@ -131,14 +131,14 @@ impl Short2Map {
         let mut slots = vec![u32::MAX; capacity];
         'entries: for &(key16, code) in entries {
             let key = u32::from(key16);
-            let mut slot_idx = ((key.wrapping_mul(0x9E37_79B1) >> shift) & mask) as usize;
+            let mut slot_index = ((key.wrapping_mul(0x9E37_79B1) >> shift) & mask) as usize;
             for _ in 0..capacity {
-                let current = slots[slot_idx];
+                let current = slots[slot_index];
                 if current == u32::MAX || (current >> 16) == key {
-                    slots[slot_idx] = (key << 16) | u32::from(code);
+                    slots[slot_index] = (key << 16) | u32::from(code);
                     continue 'entries;
                 }
-                slot_idx = (slot_idx + 1) & mask as usize;
+                slot_index = (slot_index + 1) & mask as usize;
             }
             unreachable!("Short2Map always has an empty slot (asserted above)");
         }
@@ -147,16 +147,16 @@ impl Short2Map {
 
     #[inline(always)]
     pub(super) fn get(&self, key16: u32) -> u16 {
-        let mut slot_idx = ((key16.wrapping_mul(0x9E37_79B1) >> self.shift) & self.mask) as usize;
+        let mut slot_index = ((key16.wrapping_mul(0x9E37_79B1) >> self.shift) & self.mask) as usize;
         for _ in 0..self.slots.len() {
-            let entry = self.slots[slot_idx];
+            let entry = self.slots[slot_index];
             if entry == u32::MAX {
                 return u16::MAX;
             }
             if (entry >> 16) == key16 {
                 return (entry & 0xFFFF) as u16;
             }
-            slot_idx = (slot_idx + 1) & self.mask as usize;
+            slot_index = (slot_index + 1) & self.mask as usize;
         }
         unreachable!("Short2Map::build leaves at least one empty slot")
     }
@@ -366,13 +366,13 @@ impl PhraseIndex {
                 .cmp(&right.0)
                 .then_with(|| right.1.len.cmp(&left.1.len))
         });
-        let mut idx = 0usize;
-        while idx < overflow_pending.len() {
-            let bucket = overflow_pending[idx].0 as usize;
+        let mut index = 0usize;
+        while index < overflow_pending.len() {
+            let bucket = overflow_pending[index].0 as usize;
             let start = self.overflow.len();
-            while idx < overflow_pending.len() && overflow_pending[idx].0 as usize == bucket {
-                self.overflow.push(overflow_pending[idx].1);
-                idx += 1;
+            while index < overflow_pending.len() && overflow_pending[index].0 as usize == bucket {
+                self.overflow.push(overflow_pending[index].1);
+                index += 1;
             }
             let count = self.overflow.len() - start;
             self.overflow_span[bucket] = (narrow(start), narrow(count));
@@ -385,8 +385,8 @@ impl PhraseIndex {
         &self,
         bucket: usize,
         word: u64,
-        src: &[u8],
-        pos: usize,
+        source: &[u8],
+        position: usize,
         remaining: usize,
         tails: &T,
     ) -> Option<(usize, u16)> {
@@ -401,7 +401,7 @@ impl PhraseIndex {
                 }
             } else if phrase_len <= remaining
                 && word == slot.word
-                && tails.tail_eq(slot, &src[pos + 8..pos + phrase_len])
+                && tails.tail_eq(slot, &source[position + 8..position + phrase_len])
             {
                 return Some((phrase_len, slot.code));
             }
@@ -428,21 +428,21 @@ impl PhraseIndex {
         None
     }
 
-    /// Match a `len >= 3` phrase at `src[pos..]` where `src.len() - pos >= 8` and `word` holds
-    /// `src[pos..pos+8]`.
+    /// Match a `len >= 3` phrase at `source[position..]` where `source.len() - position >= 8` and
+    /// `word` holds `source[position..position+8]`.
     #[inline(always)]
     pub(super) fn match_fast8<T: PhraseTail + ?Sized>(
         &self,
         word: u64,
-        src: &[u8],
-        pos: usize,
+        source: &[u8],
+        position: usize,
         tails: &T,
     ) -> Option<(usize, u16)> {
         let bucket = hash3_bucket((word & 0x00FF_FFFF) as u32, self.hash_shift, self.hash_mask);
         if ((self.bucket_nonempty[bucket >> 6] >> (bucket & 63)) & 1) == 0 {
             return None;
         }
-        let remaining = src.len() - pos;
+        let remaining = source.len() - position;
         let slots = &self.hash3[bucket];
         for slot in slots {
             let phrase_len = usize::from(slot.len);
@@ -455,19 +455,19 @@ impl PhraseIndex {
                 }
             } else if phrase_len <= remaining
                 && word == slot.word
-                && tails.tail_eq(slot, &src[pos + 8..pos + phrase_len])
+                && tails.tail_eq(slot, &source[position + 8..position + phrase_len])
             {
                 return Some((phrase_len, slot.code));
             }
         }
         if slots[3].has_overflow {
-            return self.match_overflow_fast8(bucket, word, src, pos, remaining, tails);
+            return self.match_overflow_fast8(bucket, word, source, position, remaining, tails);
         }
         None
     }
 
     /// Match a `len >= 3` phrase in the `< 8`-byte tail where `remaining >= 3` and
-    /// `word = read_le_prefix8(&src[pos..])`.
+    /// `word = read_le_prefix8(&source[position..])`.
     #[inline(always)]
     pub(super) fn match_tail(&self, word: u64, remaining: usize) -> Option<(usize, u16)> {
         let bucket = hash3_bucket((word & 0x00FF_FFFF) as u32, self.hash_shift, self.hash_mask);
@@ -490,27 +490,27 @@ impl PhraseIndex {
         None
     }
 
-    /// Longest-match greedy lookup using a 64K direct 2-byte LUT (`src.len() - pos >= 8`).
+    /// Longest-match greedy lookup using a 64K direct 2-byte LUT (`source.len() - position >= 8`).
     #[inline(always)]
     pub(super) fn match_fast8_lut(
         &self,
-        src: &[u8],
-        pos: usize,
+        source: &[u8],
+        position: usize,
         table_bytes: &[u8],
         single: &[u16; 256],
         short2_lut: &[u16],
     ) -> (usize, u16) {
         let word = u64::from_le_bytes([
-            src[pos],
-            src[pos + 1],
-            src[pos + 2],
-            src[pos + 3],
-            src[pos + 4],
-            src[pos + 5],
-            src[pos + 6],
-            src[pos + 7],
+            source[position],
+            source[position + 1],
+            source[position + 2],
+            source[position + 3],
+            source[position + 4],
+            source[position + 5],
+            source[position + 6],
+            source[position + 7],
         ]);
-        if let Some(hit) = self.match_fast8(word, src, pos, table_bytes) {
+        if let Some(hit) = self.match_fast8(word, source, position, table_bytes) {
             return hit;
         }
         let pair_code = short2_lut[(word & 0xFFFF) as usize];
@@ -524,14 +524,14 @@ impl PhraseIndex {
     #[inline(always)]
     pub(super) fn match_tail_lut(
         &self,
-        src: &[u8],
-        pos: usize,
+        source: &[u8],
+        position: usize,
         single: &[u16; 256],
         short2_lut: &[u16],
     ) -> (usize, u16) {
-        let remaining = src.len() - pos;
+        let remaining = source.len() - position;
         if remaining >= 3 {
-            let word = read_le_prefix8(&src[pos..]);
+            let word = read_le_prefix8(&source[position..]);
             if let Some(hit) = self.match_tail(word, remaining) {
                 return hit;
             }
@@ -540,12 +540,12 @@ impl PhraseIndex {
                 return (2, pair_code);
             }
         } else if remaining == 2 {
-            let key = usize::from(src[pos]) | (usize::from(src[pos + 1]) << 8);
+            let key = usize::from(source[position]) | (usize::from(source[position + 1]) << 8);
             let pair_code = short2_lut[key];
             if pair_code != u16::MAX {
                 return (2, pair_code);
             }
         }
-        (1, single[usize::from(src[pos])])
+        (1, single[usize::from(source[position])])
     }
 }

@@ -712,7 +712,7 @@ fn write_residuals_wire(
                 }) => {
                     let raw_len = match offsets {
                         Some(row_offsets) => row_offsets[num_rows] as usize,
-                        None => num_rows * usize::from(skeleton.var_len).div_ceil(2),
+                        None => num_rows * usize::from(skeleton.variable_len).div_ceil(2),
                     };
                     (raw_len, payload.as_slice())
                 }
@@ -820,16 +820,19 @@ fn read_whole_dictionary_body(
                             detail: "WholeDictionary total uncompressed length overflow",
                         })?;
             }
-            GroupKind::Sparse { base_id, exc_mask } => {
+            GroupKind::Sparse {
+                base_id,
+                exception_mask,
+            } => {
                 let base_len =
                     anchors.offsets[base_id as usize + 1] - anchors.offsets[base_id as usize];
                 let null_mask = all_valid_mask & !valid_mask;
-                if (null_mask & !exc_mask) != 0 && base_len != 0 {
+                if (null_mask & !exception_mask) != 0 && base_len != 0 {
                     return Err(CodecError::CorruptBlock {
                         detail: "WholeDictionary NULL row points to non-empty anchor",
                     });
                 }
-                let exc_count = exc_mask.count_ones() as usize;
+                let exc_count = exception_mask.count_ones() as usize;
                 let base_bytes = base_len.checked_mul(narrow(count - exc_count)).ok_or(
                     CodecError::CorruptBlock {
                         detail: "WholeDictionary total uncompressed length overflow",
@@ -842,7 +845,7 @@ fn read_whole_dictionary_body(
                             detail: "WholeDictionary total uncompressed length overflow",
                         })?;
                 ids.unpack_sparse_exceptions(group_idx, exc_count, &mut group_buf);
-                let mut mask = exc_mask;
+                let mut mask = exception_mask;
                 let mut exc_idx = 0usize;
                 while mask != 0 {
                     let lane = mask.trailing_zeros() as usize;
@@ -1436,12 +1439,12 @@ fn read_residual_offsets_and_len(
             let RadixWireHeader::SkeletonNibble16 { skeleton, .. } = radix_header else {
                 unreachable!("SkeletonNibble16 always parses SkeletonTemplate header")
             };
-            if skeleton.var_len == 0 {
+            if skeleton.variable_len == 0 {
                 return Err(CodecError::CorruptBlock {
                     detail: "skeleton template has zero variable positions",
                 });
             }
-            let skeleton_packed_len = usize::from(skeleton.var_len).div_ceil(2);
+            let skeleton_packed_len = usize::from(skeleton.variable_len).div_ceil(2);
             let total_len = usize::from(skeleton.total_len);
             if exceptions.is_none() && layout.validity.is_none() {
                 for row_idx in 0..layout.num_rows() {
@@ -1631,15 +1634,15 @@ fn build_validated_residuals(
                 unreachable!("SkeletonNibble16 always parses SkeletonTemplate header")
             };
             let digits = alphabet.digits();
-            let var_len = usize::from(skeleton.var_len);
-            let skeleton_packed_len = var_len.div_ceil(2);
+            let variable_len = usize::from(skeleton.variable_len);
+            let skeleton_packed_len = variable_len.div_ceil(2);
             validate_radix_rows(
                 layout.num_rows(),
                 layout.validity,
                 exceptions.as_deref(),
                 raw_payload,
                 |row_idx| skeleton_row_span(offsets_opt.as_deref(), skeleton_packed_len, row_idx),
-                |_, compressed| alphabet.is_canonical(compressed, var_len, digits),
+                |_, compressed| alphabet.is_canonical(compressed, variable_len, digits),
                 "SkeletonNibble16 payload has out-of-alphabet digit or non-zero padding",
             )?;
             Ok(ResidualData::Radix(RadixResidual::SkeletonNibble16(

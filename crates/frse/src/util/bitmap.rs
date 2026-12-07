@@ -251,7 +251,7 @@ pub(crate) fn normalize_validity(
     let required_bytes = (row_count as usize).div_ceil(8);
     if raw.len() < required_bytes {
         return Err(CodecError::InvalidInput {
-            detail: "validity bitmap shorter than ceil(row_count / 8)",
+            detail: "validity bitmap shorter than ceil(num_rows / 8)",
         });
     }
     let mut bytes = raw[..required_bytes].to_vec();

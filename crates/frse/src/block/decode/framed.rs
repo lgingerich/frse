@@ -619,7 +619,7 @@ fn decode_framed_direct(
             payload,
             exceptions,
         })) => {
-            let skeleton_packed_len = usize::from(skeleton.var_len).div_ceil(2);
+            let skeleton_packed_len = usize::from(skeleton.variable_len).div_ceil(2);
             let total_len = usize::from(skeleton.total_len);
             let offsets_ref = offsets.as_deref();
             dispatch!(Level::new(), simd => {
@@ -908,7 +908,7 @@ fn decode_prefix_skeleton_entry(
     payload: &[u8],
     quarters: [Quarter<'_>; 4],
 ) {
-    let skeleton_packed_len = usize::from(skeleton.var_len).div_ceil(2);
+    let skeleton_packed_len = usize::from(skeleton.variable_len).div_ceil(2);
     let total_len = usize::from(skeleton.total_len);
     dispatch!(Level::new(), simd => {
         let nibble_regs = NibbleSimdRegisters::load(simd, alphabet);

@@ -112,11 +112,11 @@ pub(crate) fn nibble16_compressed_contains(
     if needle.len() > decoded_len || !alphabet.covers(needle) {
         return false;
     }
-    let max_pos = decoded_len - needle.len();
+    let position_max = decoded_len - needle.len();
     let first_nibble = alphabet.inverse[usize::from(needle[0])];
-    for pos in 0..=max_pos {
-        let byte = compressed[pos >> 1];
-        let nibble = if (pos & 1) == 0 {
+    for position in 0..=position_max {
+        let byte = compressed[position >> 1];
+        let nibble = if (position & 1) == 0 {
             byte & 0x0F
         } else {
             byte >> 4
@@ -124,9 +124,9 @@ pub(crate) fn nibble16_compressed_contains(
         if nibble == first_nibble {
             let mut matched = true;
             for (offset, &target_byte) in needle.iter().enumerate().skip(1) {
-                let char_pos = pos + offset;
-                let packed_byte = compressed[char_pos >> 1];
-                let current_nibble = if (char_pos & 1) == 0 {
+                let char_position = position + offset;
+                let packed_byte = compressed[char_position >> 1];
+                let current_nibble = if (char_position & 1) == 0 {
                     packed_byte & 0x0F
                 } else {
                     packed_byte >> 4

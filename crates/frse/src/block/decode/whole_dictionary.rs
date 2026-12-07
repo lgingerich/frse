@@ -474,14 +474,15 @@ fn decode_whole_group<S: Simd>(
                 quarter.write_pos += narrow::<u32, _>(total);
             }
         }
-        GroupKind::Sparse { base_id, exc_mask }
-            if anchors.offsets[base_id as usize + 1] == anchors.offsets[base_id as usize] =>
-        {
+        GroupKind::Sparse {
+            base_id,
+            exception_mask,
+        } if anchors.offsets[base_id as usize + 1] == anchors.offsets[base_id as usize] => {
             // Fast path for empty/NULL-dominated sparse groups: fill offsets directly and copy
             // only the `k` non-empty exception anchors.
-            let exc_count = exc_mask.count_ones() as usize;
+            let exc_count = exception_mask.count_ones() as usize;
             ids.unpack_sparse_exceptions(group_idx, exc_count, group_ids);
-            let mut mask = exc_mask;
+            let mut mask = exception_mask;
             let mut exc_idx = 0usize;
             let mut prev_lane = 0usize;
             while mask != 0 {

@@ -328,7 +328,10 @@ impl<'a> WholeDictionaryExport<'a> {
                 GroupKind::Constant(const_id) => {
                     output[out_pos..out_pos + take].fill(const_id);
                 }
-                GroupKind::Sparse { base_id, exc_mask } => {
+                GroupKind::Sparse {
+                    base_id,
+                    exception_mask,
+                } => {
                     if lane == 0
                         && let Some(chunk) = output[out_pos..].first_chunk_mut::<MINI_BLOCK_ROWS>()
                         && take == MINI_BLOCK_ROWS
@@ -337,7 +340,7 @@ impl<'a> WholeDictionaryExport<'a> {
                             group_idx,
                             MINI_BLOCK_ROWS,
                             base_id,
-                            exc_mask,
+                            exception_mask,
                             chunk,
                         );
                     } else {
@@ -345,7 +348,7 @@ impl<'a> WholeDictionaryExport<'a> {
                             group_idx,
                             group_len,
                             base_id,
-                            exc_mask,
+                            exception_mask,
                             &mut group_buf,
                         );
                         output[out_pos..out_pos + take]
@@ -892,7 +895,8 @@ pub(super) fn raw_row_span(
 /// Byte span `(start, end)` of `row_id` inside `ResidualData::SkeletonNibble16::payload`.
 ///
 /// For clean non-nullable skeleton blocks (`exceptions.is_none()` and no NULLs), `offsets` is
-/// `None` and every row has constant packed stride `skeleton_packed_len = ceil(skeleton.var_len / 2)`.
+/// `None` and every row has constant packed stride
+/// `skeleton_packed_len = ceil(skeleton.variable_len / 2)`.
 #[inline(always)]
 pub(super) fn skeleton_row_span(
     offsets: Option<&[u32]>,

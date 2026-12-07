@@ -418,10 +418,10 @@ fn estimate_framed_residuals_wire<'s>(
                 exceptions,
                 ..
             })) => {
-                let meta_bytes = 16 + 9 + skeleton.const_mask.count_ones() as usize;
+                let meta_bytes = 16 + 9 + skeleton.constant_mask.count_ones() as usize;
                 let payload_bytes = match offsets {
                     Some(row_offsets) => row_offsets[residual_rows.len()] as usize,
-                    None => residual_rows.len() * usize::from(skeleton.var_len).div_ceil(2),
+                    None => residual_rows.len() * usize::from(skeleton.variable_len).div_ceil(2),
                 };
                 let exc_bytes = exceptions.as_deref().map_or(0, RadixExceptions::wire_len);
                 meta_bytes + 4 + scale_bytes(payload_bytes + exc_bytes, scale)

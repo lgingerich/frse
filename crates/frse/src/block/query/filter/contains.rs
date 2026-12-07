@@ -306,18 +306,18 @@ fn filter_contains_direct_skeleton(
     let total_len = usize::from(skeleton.total_len);
     let possible = needle_len <= total_len
         && needle.iter().all(|&byte| {
-            alphabet.inverse[usize::from(byte)] != NO_DIGIT || skeleton.has_const_byte(byte)
+            alphabet.inverse[usize::from(byte)] != NO_DIGIT || skeleton.has_constant_byte(byte)
         });
     if possible {
-        let has_delim = needle.iter().any(|&byte| skeleton.has_const_byte(byte));
+        let has_delim = needle.iter().any(|&byte| skeleton.has_constant_byte(byte));
         let nibble_covered = alphabet.covers(needle);
         let mut row_buf = [0u8; 64];
         assert!(
             usize::from(skeleton.total_len) <= row_buf.len(),
             "skeleton rows are at most 64 bytes, so one stack buffer holds a decoded row"
         );
-        let var_len = usize::from(skeleton.var_len);
-        let packed_var_len = var_len.div_ceil(2);
+        let variable_len = usize::from(skeleton.variable_len);
+        let packed_var_len = variable_len.div_ceil(2);
         dispatch!(Level::new(), simd => {
             let nibble_regs = NibbleSimdRegisters::load(simd, alphabet);
             let skeleton_regs = SkeletonSimdRegisters::load(simd, skeleton);
@@ -340,7 +340,7 @@ fn filter_contains_direct_skeleton(
                     && !nibble16_compressed_contains_simd(
                         simd,
                         &payload[payload_start..payload_end],
-                        var_len,
+                        variable_len,
                         needle,
                         alphabet,
                         needle_simd,

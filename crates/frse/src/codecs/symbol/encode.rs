@@ -72,7 +72,7 @@ impl SymbolEncoder {
         let symbol_count = usize::from(symbol_table.symbol_count);
         let mut single = [u16::MAX; 256];
         let mut short2_entries: Vec<(u16, u16)> = Vec::with_capacity(symbol_count.min(512));
-        let mut long_syms: Vec<(u8, u16)> = Vec::with_capacity(symbol_count);
+        let mut long_symbols: Vec<(u8, u16)> = Vec::with_capacity(symbol_count);
 
         for symbol_id in 0..symbol_table.symbol_count {
             let len = symbol_table.lens_pad[usize::from(symbol_id)];
@@ -83,12 +83,12 @@ impl SymbolEncoder {
                 let key = u16::from(entry[0]) | (u16::from(entry[1]) << 8);
                 short2_entries.push((key, symbol_id));
             } else if len >= 3 {
-                long_syms.push((len, symbol_id));
+                long_symbols.push((len, symbol_id));
             }
         }
 
         let short2 = Short2Map::build(&short2_entries);
-        let index = PhraseIndex::build_from_symbol_table(&symbol_table, &mut long_syms);
+        let index = PhraseIndex::build_from_symbol_table(&symbol_table, &mut long_symbols);
         Self {
             symbol_table,
             single,
@@ -105,11 +105,12 @@ impl SymbolEncoder {
         self.symbol_table.symbol_count == 0
     }
 
-    /// True iff every byte in `src` has a single-byte fallback code in this encoder.
+    /// True iff every byte in `source` has a single-byte fallback code in this encoder.
     #[inline]
     #[must_use]
-    pub(crate) fn covers_all_bytes(&self, src: &[u8]) -> bool {
-        src.iter()
+    pub(crate) fn covers_all_bytes(&self, source: &[u8]) -> bool {
+        source
+            .iter()
             .all(|&byte| self.single[usize::from(byte)] != u16::MAX)
     }
 
@@ -117,24 +118,24 @@ impl SymbolEncoder {
     #[inline]
     #[must_use]
     pub(crate) fn covers_all_source<'a, R: RowSource<'a>>(&self, rows: &R) -> bool {
-        for row_idx in 0..rows.len() {
-            if rows.is_valid(row_idx) && !self.covers_all_bytes(rows.row(row_idx)) {
+        for row_index in 0..rows.len() {
+            if rows.is_valid(row_index) && !self.covers_all_bytes(rows.row(row_index)) {
                 return false;
             }
         }
         true
     }
 
-    /// Encode a single contiguous slice `src` into `out` (clears `out` first).
+    /// Encode a single contiguous slice `source` into `out` (clears `out` first).
     #[inline]
-    pub(crate) fn encode(&self, src: &[u8], out: &mut Vec<u8>) {
+    pub(crate) fn encode(&self, source: &[u8], out: &mut Vec<u8>) {
         out.clear();
         match self.symbol_table.width {
-            SymbolWidth::U8 => self.encode_u8_with(src, &self.short2, out),
+            SymbolWidth::U8 => self.encode_u8_with(source, &self.short2, out),
             SymbolWidth::U12 => {
                 let mut pending = None;
                 let mut total_tokens = 0u32;
-                self.encode_u12_stream(src, &self.short2, out, &mut pending, &mut total_tokens);
+                self.encode_u12_stream(source, &self.short2, out, &mut pending, &mut total_tokens);
                 if let Some(code) = pending {
                     push_u12_single(code, out);
                 }
@@ -147,7 +148,7 @@ impl SymbolEncoder {
     ///
     /// When `scratch` is `Some`, uses the caller-provided [`SymbolTrainScratch`] with zero TLS access.
     ///
-    /// Records **token offsets** (`num_rows + 1` entries) in `row_token_offsets`:
+    /// Records **token offsets** (`row_count + 1` entries) in `row_token_offsets`:
     /// - for `SymbolWidth::U8`, 1 token == 1 byte (`payload.len() == total_tokens`);
     /// - for `SymbolWidth::U12`, tokens are packed continuously across row boundaries with zero
     ///   per-row alignment padding (`payload.len() == (total_tokens * 3).div_ceil(2)`).
@@ -171,8 +172,8 @@ impl SymbolEncoder {
             }
         }
 
-        with_symbol_scratch(scratch, |sym_scratch| {
-            let lut: &mut [u16] = &mut sym_scratch.index_scratch.short2;
+        with_symbol_scratch(scratch, |symbol_scratch| {
+            let lut: &mut [u16] = &mut symbol_scratch.index_scratch.short2;
             for &(key, code) in &self.short2_entries {
                 lut[usize::from(key)] = code;
             }
@@ -184,10 +185,10 @@ impl SymbolEncoder {
             let lut: &[u16] = guard.lut;
             match self.symbol_table.width {
                 SymbolWidth::U8 => {
-                    for row_idx in 0..rows.len() {
+                    for row_index in 0..rows.len() {
                         row_token_offsets.push(narrow(payload.len()));
-                        if rows.is_valid(row_idx) {
-                            self.encode_u8_with(rows.row(row_idx), lut, payload);
+                        if rows.is_valid(row_index) {
+                            self.encode_u8_with(rows.row(row_index), lut, payload);
                         }
                     }
                     row_token_offsets.push(narrow(payload.len()));
@@ -195,11 +196,11 @@ impl SymbolEncoder {
                 SymbolWidth::U12 => {
                     let mut pending = None;
                     let mut total_tokens = 0u32;
-                    for row_idx in 0..rows.len() {
+                    for row_index in 0..rows.len() {
                         row_token_offsets.push(total_tokens);
-                        if rows.is_valid(row_idx) {
+                        if rows.is_valid(row_index) {
                             self.encode_u12_stream(
-                                rows.row(row_idx),
+                                rows.row(row_index),
                                 lut,
                                 payload,
                                 &mut pending,
@@ -228,59 +229,64 @@ impl SymbolEncoder {
     }
 
     #[inline(always)]
-    fn encode_u8_with<L: Short2Lookup + ?Sized>(&self, src: &[u8], short2: &L, out: &mut Vec<u8>) {
-        if src.is_empty() {
+    fn encode_u8_with<L: Short2Lookup + ?Sized>(
+        &self,
+        source: &[u8],
+        short2: &L,
+        out: &mut Vec<u8>,
+    ) {
+        if source.is_empty() {
             return;
         }
-        let src_len = src.len();
-        let mut pos = 0usize;
-        while pos + 8 <= src_len {
-            let (len, code) = self.match_fast8(src, pos, short2);
+        let source_len = source.len();
+        let mut position = 0usize;
+        while position + 8 <= source_len {
+            let (len, code) = self.match_fast8(source, position, short2);
             out.push(narrow(self.checked_code(code)));
-            pos += len;
+            position += len;
         }
-        while pos < src_len {
-            let (len, code) = self.match_tail(src, pos, short2);
+        while position < source_len {
+            let (len, code) = self.match_tail(source, position, short2);
             out.push(narrow(self.checked_code(code)));
-            pos += len;
+            position += len;
         }
     }
 
     #[inline(always)]
     fn encode_u12_stream<L: Short2Lookup + ?Sized>(
         &self,
-        src: &[u8],
+        source: &[u8],
         short2: &L,
         out: &mut Vec<u8>,
         pending: &mut Option<u16>,
         total_tokens: &mut u32,
     ) {
-        if src.is_empty() {
+        if source.is_empty() {
             return;
         }
-        let src_len = src.len();
-        let mut pos = 0usize;
+        let source_len = source.len();
+        let mut position = 0usize;
         let mut pending_code = *pending;
         let mut token_count = *total_tokens;
 
         if let Some(first) = pending_code.take() {
-            let (len, code) = if pos + 8 <= src_len {
-                self.match_fast8(src, pos, short2)
+            let (len, code) = if position + 8 <= source_len {
+                self.match_fast8(source, position, short2)
             } else {
-                self.match_tail(src, pos, short2)
+                self.match_tail(source, position, short2)
             };
-            pos += len;
+            position += len;
             push_u12_pair(first, self.checked_code(code), out);
             token_count += 1;
         }
 
-        while pos + 8 <= src_len {
-            let (len0, code0) = self.match_fast8(src, pos, short2);
+        while position + 8 <= source_len {
+            let (len0, code0) = self.match_fast8(source, position, short2);
             let code0 = self.checked_code(code0);
-            pos += len0;
-            if pos + 8 <= src_len {
-                let (len1, code1) = self.match_fast8(src, pos, short2);
-                pos += len1;
+            position += len0;
+            if position + 8 <= source_len {
+                let (len1, code1) = self.match_fast8(source, position, short2);
+                position += len1;
                 push_u12_pair(code0, self.checked_code(code1), out);
                 token_count += 2;
             } else {
@@ -290,10 +296,10 @@ impl SymbolEncoder {
             }
         }
 
-        while pos < src_len {
-            let (len, code) = self.match_tail(src, pos, short2);
+        while position < source_len {
+            let (len, code) = self.match_tail(source, position, short2);
             let code = self.checked_code(code);
-            pos += len;
+            position += len;
             token_count += 1;
             if let Some(first) = pending_code.take() {
                 push_u12_pair(first, code, out);
@@ -309,23 +315,23 @@ impl SymbolEncoder {
     #[inline(always)]
     fn match_fast8<L: Short2Lookup + ?Sized>(
         &self,
-        src: &[u8],
-        pos: usize,
+        source: &[u8],
+        position: usize,
         short2: &L,
     ) -> (usize, u16) {
         let word = u64::from_le_bytes([
-            src[pos],
-            src[pos + 1],
-            src[pos + 2],
-            src[pos + 3],
-            src[pos + 4],
-            src[pos + 5],
-            src[pos + 6],
-            src[pos + 7],
+            source[position],
+            source[position + 1],
+            source[position + 2],
+            source[position + 3],
+            source[position + 4],
+            source[position + 5],
+            source[position + 6],
+            source[position + 7],
         ]);
-        if let Some(hit) = self
-            .index
-            .match_fast8(word, src, pos, &self.symbol_table.table16[..])
+        if let Some(hit) =
+            self.index
+                .match_fast8(word, source, position, &self.symbol_table.table16[..])
         {
             return hit;
         }
@@ -339,13 +345,13 @@ impl SymbolEncoder {
     #[inline(always)]
     fn match_tail<L: Short2Lookup + ?Sized>(
         &self,
-        src: &[u8],
-        pos: usize,
+        source: &[u8],
+        position: usize,
         short2: &L,
     ) -> (usize, u16) {
-        let remaining = src.len() - pos;
+        let remaining = source.len() - position;
         if remaining >= 3 {
-            let word = read_le_prefix8(&src[pos..]);
+            let word = read_le_prefix8(&source[position..]);
             if let Some(hit) = self.index.match_tail(word, remaining) {
                 return hit;
             }
@@ -354,13 +360,13 @@ impl SymbolEncoder {
                 return (2, pair_code);
             }
         } else if remaining == 2 {
-            let key = u16::from(src[pos]) | (u16::from(src[pos + 1]) << 8);
+            let key = u16::from(source[position]) | (u16::from(source[position + 1]) << 8);
             let pair_code = short2.lookup(key);
             if pair_code != u16::MAX {
                 return (2, pair_code);
             }
         }
-        (1, self.single[usize::from(src[pos])])
+        (1, self.single[usize::from(source[position])])
     }
 }
 

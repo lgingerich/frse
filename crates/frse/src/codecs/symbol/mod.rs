@@ -112,7 +112,7 @@ pub(crate) struct SymbolTable {
     /// Number of active symbols (`<= 256` for `U8`, `<= SYMBOLS_MAX` for `U12`).
     pub(crate) symbol_count: u16,
     /// Maximum phrase length present in this dictionary (`0` if empty, else `1..=16`).
-    pub(crate) max_len: u8,
+    pub(crate) len_max: u8,
 }
 
 /// Borrowed compressed symbol token stream paired with its [`SymbolTable`] and per-row token
@@ -217,7 +217,7 @@ impl SymbolTable {
             lens_pad: Vec::new(),
             table16: Vec::new(),
             symbol_count: 0,
-            max_len: 0,
+            len_max: 0,
         }
     }
 
@@ -225,7 +225,7 @@ impl SymbolTable {
     /// in `{16, 64, 256, 512, 1024, 2048, 4096}` for `U12`).
     #[inline(always)]
     #[must_use]
-    pub(crate) fn table_cap(&self) -> usize {
+    pub(crate) fn table_capacity(&self) -> usize {
         self.table16.len()
     }
 
@@ -245,13 +245,13 @@ impl SymbolTable {
     #[inline(always)]
     #[must_use]
     pub(crate) const fn decoded_bytes_max(&self, compressed_len: usize) -> u64 {
-        let max_tokens = match self.width {
+        let tokens_max = match self.width {
             SymbolWidth::U8 => compressed_len as u64,
             // Floor: a trailing partial 12-bit slot is padding, not a token.
             SymbolWidth::U12 => ((compressed_len as u64) * 2) / 3,
         };
         // Saturating keeps this an upper bound; only a payload near 2^60 bytes reaches it.
-        max_tokens.saturating_mul(self.max_len as u64)
+        tokens_max.saturating_mul(self.len_max as u64)
     }
 
     /// Fixed 256-entry padded decode tables for zero-bounds-check `U8` lookup (non-empty `U8`
@@ -259,13 +259,14 @@ impl SymbolTable {
     #[inline(always)]
     #[must_use]
     pub(crate) fn tables_u8(&self) -> (&[[u8; 16]; 256], &[u8; 256]) {
-        self.tables_const::<256>()
+        self.tables_array::<256>()
     }
 
-    /// Fixed `N`-entry padded decode tables for zero-bounds-check lookup (`N == self.table_cap()`).
+    /// Fixed `N`-entry padded decode tables for zero-bounds-check lookup
+    /// (`N == self.table_capacity()`).
     #[inline(always)]
     #[must_use]
-    pub(crate) fn tables_const<const N: usize>(&self) -> (&[[u8; 16]; N], &[u8; N]) {
+    pub(crate) fn tables_array<const N: usize>(&self) -> (&[[u8; 16]; N], &[u8; N]) {
         let Some(table) = self.table16.first_chunk::<N>() else {
             unreachable!("table16 capacity must match dispatched power-of-two tier");
         };
@@ -275,12 +276,12 @@ impl SymbolTable {
         (table, lens)
     }
 
-    /// Borrow the exact byte slice for symbol `symbol_idx` (`symbol_idx < self.symbol_count`).
+    /// Borrow the exact byte slice for symbol `symbol_index` (`symbol_index < self.symbol_count`).
     /// `usize`: a per-value helper whose argument only indexes the decode tables.
     #[inline(always)]
     #[must_use]
-    pub(crate) fn phrase(&self, symbol_idx: usize) -> &[u8] {
-        let len = usize::from(self.lens_pad[symbol_idx]);
-        &self.table16[symbol_idx][..len]
+    pub(crate) fn phrase(&self, symbol_index: usize) -> &[u8] {
+        let len = usize::from(self.lens_pad[symbol_index]);
+        &self.table16[symbol_index][..len]
     }
 }

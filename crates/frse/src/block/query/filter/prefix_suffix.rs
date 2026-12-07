@@ -400,7 +400,7 @@ fn filter_starts_with_direct_skeleton(
     let total_len = usize::from(skeleton.total_len);
     let normal_possible = needle_len <= total_len
         && (0..needle_len).all(|pos| {
-            if ((skeleton.const_mask >> pos) & 1) != 0 {
+            if ((skeleton.constant_mask >> pos) & 1) != 0 {
                 skeleton.template_bytes[pos] == prefix_needle[pos]
             } else {
                 alphabet.inverse[usize::from(prefix_needle[pos])] != NO_DIGIT
@@ -408,8 +408,8 @@ fn filter_starts_with_direct_skeleton(
         });
     if normal_possible {
         let first_nibble = alphabet.inverse[usize::from(prefix_needle[0])];
-        let first_is_var = (skeleton.const_mask & 1) == 0;
-        let packed_var_len = usize::from(skeleton.var_len).div_ceil(2);
+        let first_is_var = (skeleton.constant_mask & 1) == 0;
+        let packed_var_len = usize::from(skeleton.variable_len).div_ceil(2);
         let mut row_buf = [0u8; 64];
         assert!(
             usize::from(skeleton.total_len) <= row_buf.len(),
@@ -465,7 +465,7 @@ fn skeleton_suffix_possible(
     let suffix_start = total_len - suffix_len;
     (0..suffix_len).all(|offset| {
         let pos = suffix_start + offset;
-        if ((skeleton.const_mask >> pos) & 1) != 0 {
+        if ((skeleton.constant_mask >> pos) & 1) != 0 {
             skeleton.template_bytes[pos] == suffix_needle[offset]
         } else {
             alphabet.inverse[usize::from(suffix_needle[offset])] != NO_DIGIT
@@ -501,7 +501,7 @@ fn filter_ends_with_direct_skeleton(
     let suffix_len = suffix_needle.len();
     if skeleton_suffix_possible(skeleton, alphabet, suffix_needle) {
         let total_len = usize::from(skeleton.total_len);
-        let packed_var_len = usize::from(skeleton.var_len).div_ceil(2);
+        let packed_var_len = usize::from(skeleton.variable_len).div_ceil(2);
         let offsets_ref = offsets.as_deref();
         let mut row_buf = [0u8; 64];
         assert!(

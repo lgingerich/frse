@@ -112,11 +112,11 @@ impl FlatPhraseSet {
         let hash = if hash == 0 { 1 } else { hash };
         assert!(
             self.touched.len() * 2 < self.hashes.len(),
-            "round_cap <= SYMBOLS_MAX keeps the phrase set under half full"
+            "round_capacity <= SYMBOLS_MAX keeps the phrase set under half full"
         );
-        let mut slot_idx = u64_to_usize(hash & u64::from(self.mask));
+        let mut slot_index = u64_to_usize(hash & u64::from(self.mask));
         for _ in 0..self.hashes.len() {
-            let existing_hash = self.hashes[slot_idx];
+            let existing_hash = self.hashes[slot_index];
             if existing_hash == 0 {
                 let id: u16 = narrow(symbol_slices.len());
                 let offset = table_bytes.len();
@@ -124,30 +124,30 @@ impl FlatPhraseSet {
                     table_bytes.extend_from_slice(part);
                 }
                 symbol_slices.push(PhraseSpan::new(offset, total_len));
-                self.hashes[slot_idx] = hash;
-                self.ids[slot_idx] = id;
-                self.touched.push(narrow(slot_idx));
+                self.hashes[slot_index] = hash;
+                self.ids[slot_index] = id;
+                self.touched.push(narrow(slot_index));
                 return true;
             }
             if existing_hash == hash {
-                let span = symbol_slices[usize::from(self.ids[slot_idx])];
+                let span = symbol_slices[usize::from(self.ids[slot_index])];
                 if span.len() == total_len {
                     let existing = span.bytes(table_bytes);
                     let mut matches = true;
-                    let mut pos = 0usize;
+                    let mut position = 0usize;
                     for part in parts {
-                        if &existing[pos..pos + part.len()] != *part {
+                        if &existing[position..position + part.len()] != *part {
                             matches = false;
                             break;
                         }
-                        pos += part.len();
+                        position += part.len();
                     }
                     if matches {
                         return false;
                     }
                 }
             }
-            slot_idx = (slot_idx + 1) & self.mask as usize;
+            slot_index = (slot_index + 1) & self.mask as usize;
         }
         unreachable!("the phrase set is under half full (asserted above), so a slot is empty")
     }
@@ -238,7 +238,7 @@ impl SymbolTrainScratch {
     }
 
     #[inline(always)]
-    fn tokenize(&mut self, src: &[u8], use_next: bool, single: &[u16; 256]) {
+    fn tokenize(&mut self, source: &[u8], use_next: bool, single: &[u16; 256]) {
         let table_bytes = if use_next {
             &self.next_bytes
         } else {
@@ -246,26 +246,26 @@ impl SymbolTrainScratch {
         };
         let short2 = &self.index_scratch.short2;
         self.token_buffer.clear();
-        let src_len = src.len();
-        let mut pos = 0usize;
-        while pos + 8 <= src_len {
-            let (len, code) = self
-                .index
-                .match_fast8_lut(src, pos, table_bytes, single, short2);
+        let source_len = source.len();
+        let mut position = 0usize;
+        while position + 8 <= source_len {
+            let (len, code) =
+                self.index
+                    .match_fast8_lut(source, position, table_bytes, single, short2);
             self.token_buffer.push(code);
-            pos += len;
+            position += len;
         }
-        while pos < src_len {
-            let (len, code) = self.index.match_tail_lut(src, pos, single, short2);
+        while position < source_len {
+            let (len, code) = self.index.match_tail_lut(source, position, single, short2);
             self.token_buffer.push(code);
-            pos += len;
+            position += len;
         }
     }
 }
 
 struct TrainingRoundParams {
     /// Phrases the next generation may hold (at most `SYMBOLS_MAX`).
-    round_cap: u32,
+    round_capacity: u32,
     is_final_round: bool,
     total_raw: u64,
     scale: f64,
@@ -323,9 +323,9 @@ impl SymbolTable {
         let distinct_bytes: usize = present.iter().map(|word| word.count_ones() as usize).sum();
         let rounds = usize::from(config.train_rounds);
         let symbols_max = usize::from(config.symbols_max);
-        let block_cap = (total_raw / 40).clamp(256, SYMBOLS_MAX);
-        let allow_u12 = symbols_max > 256 && block_cap > 256 && total_raw >= U12_RAW_BYTES_MIN;
-        let split_sample = collect_training_and_val_samples(
+        let block_capacity = (total_raw / 40).clamp(256, SYMBOLS_MAX);
+        let allow_u12 = symbols_max > 256 && block_capacity > 256 && total_raw >= U12_RAW_BYTES_MIN;
+        let split_sample = collect_training_and_validation_samples(
             rows,
             extra,
             scanned_raw,
@@ -336,17 +336,17 @@ impl SymbolTable {
         );
         let train_samples = &split_sample.train;
         let train_scale = (total_raw as f64) / (split_sample.train_bytes as f64);
-        let (eval_samples, eval_scale, has_holdout) = if split_sample.val_bytes > 0 {
+        let (eval_samples, eval_scale, has_holdout) = if split_sample.validation_bytes > 0 {
             (
-                split_sample.val.as_slice(),
-                (total_raw as f64) / (split_sample.val_bytes as f64),
+                split_sample.validation.as_slice(),
+                (total_raw as f64) / (split_sample.validation_bytes as f64),
                 true,
             )
         } else {
             (train_samples.as_slice(), train_scale, false)
         };
-        let u8_pool_cap = (distinct_bytes + 512).min(768);
-        let train_ctx = TrainContext {
+        let u8_pool_capacity = (distinct_bytes + 512).min(768);
+        let train_context = TrainContext {
             train_samples,
             present,
             distinct_bytes: narrow(distinct_bytes),
@@ -363,26 +363,26 @@ impl SymbolTable {
             }
         }
 
-        with_symbol_scratch(scratch, |sym_scratch| {
+        with_symbol_scratch(scratch, |symbol_scratch| {
             // RAII guard ensures `index_scratch.short2` is restored to all `u16::MAX` even on unwind.
-            let guard = TrainShort2Guard(sym_scratch);
-            let sym_scratch = &mut *guard.0;
+            let guard = TrainShort2Guard(symbol_scratch);
+            let symbol_scratch = &mut *guard.0;
 
             // Stage 1: Always train a clean `U8`-native table (compact `<= 768` merge pool) so
             // `U8` is never a degraded top-256 slice of a fragmented 1,600–4,096-entry `U12` pool,
             // and so `U12` competes apples-to-apples against a real `U8` dictionary on `eval_samples`.
-            let Some(u8_est_total) = train_u8_stage(
-                sym_scratch,
-                &train_ctx,
+            let Some(u8_total_estimate) = train_u8_stage(
+                symbol_scratch,
+                &train_context,
                 eval_samples,
                 eval_scale,
-                u8_pool_cap,
+                u8_pool_capacity,
                 allow_u12,
             ) else {
                 return build_final_table_slice(
-                    &sym_scratch.u8_bytes,
-                    &sym_scratch.u8_slices,
-                    &sym_scratch.u8_usage,
+                    &symbol_scratch.u8_bytes,
+                    &symbol_scratch.u8_slices,
+                    &symbol_scratch.u8_usage,
                     SymbolWidth::U8,
                     None,
                 );
@@ -391,10 +391,10 @@ impl SymbolTable {
             // Stage 2: Train a dedicated `U12` table cleanly from single bytes and accept it iff
             // it beats the native `U8` candidate by `> 3%` out-of-sample (amortizing `U12`'s
             // slower 12-bit decode path and larger dictionary).
-            let wide_cap = symbols_max.min(block_cap);
-            let wide_single = run_generation_rounds(sym_scratch, &train_ctx, wide_cap);
-            let (active_wide_syms, u12_est_total) = measure_wide_candidate(
-                sym_scratch,
+            let wide_capacity = symbols_max.min(block_capacity);
+            let wide_single = run_generation_rounds(symbol_scratch, &train_context, wide_capacity);
+            let (active_wide_symbols, u12_total_estimate) = measure_wide_candidate(
+                symbol_scratch,
                 train_samples,
                 eval_samples,
                 &wide_single,
@@ -403,22 +403,23 @@ impl SymbolTable {
                 has_holdout,
             );
 
-            if active_wide_syms.len() > 256 && (u8_est_total as f64) > (u12_est_total as f64) * 1.03
+            if active_wide_symbols.len() > 256
+                && (u8_total_estimate as f64) > (u12_total_estimate as f64) * 1.03
             {
                 let missing_singles = if universal_u12 { Some(present) } else { None };
                 build_final_table(
-                    &sym_scratch.table_bytes,
-                    &sym_scratch.symbol_slices,
-                    &sym_scratch.usage,
-                    &active_wide_syms,
+                    &symbol_scratch.table_bytes,
+                    &symbol_scratch.symbol_slices,
+                    &symbol_scratch.usage,
+                    &active_wide_symbols,
                     SymbolWidth::U12,
                     missing_singles,
                 )
             } else {
                 build_final_table_slice(
-                    &sym_scratch.u8_bytes,
-                    &sym_scratch.u8_slices,
-                    &sym_scratch.u8_usage,
+                    &symbol_scratch.u8_bytes,
+                    &symbol_scratch.u8_slices,
+                    &symbol_scratch.u8_usage,
                     SymbolWidth::U8,
                     None,
                 )
@@ -439,97 +440,99 @@ struct TrainContext<'a> {
     train_scale: f64,
 }
 
-/// Train the clean `U8`-native candidate into `sym_scratch.u8_*`.
-/// Returns `Some(u8_est_total)` when Stage 2 (`U12`) should compete against it, or `None` when
-/// `sym_scratch.u8_*` should be emitted immediately.
+/// Train the clean `U8`-native candidate into `symbol_scratch.u8_*`.
+/// Returns `Some(u8_total_estimate)` when Stage 2 (`U12`) should compete against it, or `None` when
+/// `symbol_scratch.u8_*` should be emitted immediately.
 fn train_u8_stage(
-    sym_scratch: &mut SymbolTrainScratch,
-    ctx: &TrainContext<'_>,
+    symbol_scratch: &mut SymbolTrainScratch,
+    context: &TrainContext<'_>,
     eval_samples: &[&[u8]],
     eval_scale: f64,
-    u8_pool_cap: usize,
+    u8_pool_capacity: usize,
     allow_u12: bool,
 ) -> Option<usize> {
-    if ctx.distinct_bytes == 256 {
+    if context.distinct_bytes == 256 {
         // All 256 byte values are present: `U8` has zero slots for multi-byte phrases.
-        seed_single_byte_symbols(sym_scratch, ctx.present);
-        sym_scratch.u8_bytes.clear();
-        sym_scratch.u8_slices.clear();
-        sym_scratch.u8_usage.clear();
-        sym_scratch
+        seed_single_byte_symbols(symbol_scratch, context.present);
+        symbol_scratch.u8_bytes.clear();
+        symbol_scratch.u8_slices.clear();
+        symbol_scratch.u8_usage.clear();
+        symbol_scratch
             .u8_bytes
-            .extend_from_slice(&sym_scratch.table_bytes);
-        sym_scratch
+            .extend_from_slice(&symbol_scratch.table_bytes);
+        symbol_scratch
             .u8_slices
-            .extend_from_slice(&sym_scratch.symbol_slices);
-        sym_scratch.u8_usage.resize(256, 1);
-        if !allow_u12 || ctx.total_raw < U12_PAYLOAD_BYTES_MIN as u64 {
+            .extend_from_slice(&symbol_scratch.symbol_slices);
+        symbol_scratch.u8_usage.resize(256, 1);
+        if !allow_u12 || context.total_raw < U12_PAYLOAD_BYTES_MIN as u64 {
             return None;
         }
-        return Some(4 + 256 + 256 + u64_to_usize(ctx.total_raw));
+        return Some(4 + 256 + 256 + u64_to_usize(context.total_raw));
     }
 
-    let u8_single = run_generation_rounds(sym_scratch, ctx, u8_pool_cap);
-    count_train_usage(sym_scratch, ctx.train_samples, &u8_single);
+    let u8_single = run_generation_rounds(symbol_scratch, context, u8_pool_capacity);
+    count_train_usage(symbol_scratch, context.train_samples, &u8_single);
     let u8_selected = select_top_u8_symbols(
-        &sym_scratch.symbol_slices,
-        &sym_scratch.usage,
-        usize::from(ctx.distinct_bytes),
-        ctx.train_scale,
+        &symbol_scratch.symbol_slices,
+        &symbol_scratch.usage,
+        usize::from(context.distinct_bytes),
+        context.train_scale,
     );
     if !allow_u12 || u8_selected.len() < 256 {
-        sym_scratch.u8_bytes.clear();
-        sym_scratch.u8_slices.clear();
-        sym_scratch.u8_usage.clear();
-        for &old_idx in &u8_selected {
-            let span = sym_scratch.symbol_slices[old_idx];
-            let dst_offset = sym_scratch.u8_bytes.len();
-            sym_scratch
+        symbol_scratch.u8_bytes.clear();
+        symbol_scratch.u8_slices.clear();
+        symbol_scratch.u8_usage.clear();
+        for &old_index in &u8_selected {
+            let span = symbol_scratch.symbol_slices[old_index];
+            let target_offset = symbol_scratch.u8_bytes.len();
+            symbol_scratch
                 .u8_bytes
-                .extend_from_slice(span.bytes(&sym_scratch.table_bytes));
-            sym_scratch
+                .extend_from_slice(span.bytes(&symbol_scratch.table_bytes));
+            symbol_scratch
                 .u8_slices
-                .push(PhraseSpan::new(dst_offset, span.len()));
-            sym_scratch.u8_usage.push(sym_scratch.usage[old_idx]);
+                .push(PhraseSpan::new(target_offset, span.len()));
+            symbol_scratch
+                .u8_usage
+                .push(symbol_scratch.usage[old_index]);
         }
         return None;
     }
-    let (payload_est, total_est) =
-        stash_and_evaluate_u8_candidate(sym_scratch, &u8_selected, eval_samples, eval_scale);
-    if payload_est < U12_PAYLOAD_BYTES_MIN {
+    let (payload_estimate, total_estimate) =
+        stash_and_evaluate_u8_candidate(symbol_scratch, &u8_selected, eval_samples, eval_scale);
+    if payload_estimate < U12_PAYLOAD_BYTES_MIN {
         return None;
     }
-    Some(total_est)
+    Some(total_estimate)
 }
 
 fn run_generation_rounds(
-    sym_scratch: &mut SymbolTrainScratch,
-    ctx: &TrainContext<'_>,
+    symbol_scratch: &mut SymbolTrainScratch,
+    context: &TrainContext<'_>,
     symbol_table_entries_max: usize,
 ) -> [u16; 256] {
     let (mut single_code, present_bytes, present_count) =
-        init_single_byte_generation(sym_scratch, ctx.present);
-    let distinct_bytes = usize::from(ctx.distinct_bytes);
-    for round in 0..ctx.rounds {
-        let round_cap = if round == 0 {
+        init_single_byte_generation(symbol_scratch, context.present);
+    let distinct_bytes = usize::from(context.distinct_bytes);
+    for round in 0..context.rounds {
+        let round_capacity = if round == 0 {
             symbol_table_entries_max.min(distinct_bytes + 1280)
-        } else if round == 1 && ctx.rounds >= 3 {
+        } else if round == 1 && context.rounds >= 3 {
             symbol_table_entries_max.min(distinct_bytes + 2560)
         } else {
             symbol_table_entries_max
         };
-        let is_final_round = round + 1 == ctx.rounds;
+        let is_final_round = round + 1 == context.rounds;
 
         let new_merges = run_generation_round(
-            sym_scratch,
-            ctx.train_samples,
+            symbol_scratch,
+            context.train_samples,
             &mut single_code,
             &present_bytes[..present_count],
             TrainingRoundParams {
-                round_cap: narrow(round_cap),
+                round_capacity: narrow(round_capacity),
                 is_final_round,
-                total_raw: ctx.total_raw,
-                scale: ctx.train_scale,
+                total_raw: context.total_raw,
+                scale: context.train_scale,
             },
         );
         if new_merges == 0 {
@@ -585,11 +588,11 @@ fn scan_present_bytes<'a, R: RowSource<'a>>(
     let mut total_raw = 0usize;
     let mut valid_nonempty = 0usize;
     let mut present = [0u64; 4];
-    for row_idx in 0..rows.len() {
-        if !rows.is_valid(row_idx) {
+    for row_index in 0..rows.len() {
+        if !rows.is_valid(row_index) {
             continue;
         }
-        let row = rows.row(row_idx);
+        let row = rows.row(row_index);
         if !row.is_empty() {
             valid_nonempty += 1;
             accumulate_present(row, &mut total_raw, &mut present);
@@ -610,21 +613,21 @@ fn scan_present_bytes<'a, R: RowSource<'a>>(
 struct TrainingSplit<'a> {
     train: Vec<&'a [u8]>,
     train_bytes: u32,
-    val: Vec<&'a [u8]>,
-    val_bytes: u32,
+    validation: Vec<&'a [u8]>,
+    validation_bytes: u32,
 }
 
 impl<'a> TrainingSplit<'a> {
     fn total_bytes(&self) -> usize {
-        self.train_bytes as usize + self.val_bytes as usize
+        self.train_bytes as usize + self.validation_bytes as usize
     }
 
     #[inline]
-    fn push_slice(&mut self, slice: &'a [u8], to_val: bool) {
+    fn push_slice(&mut self, slice: &'a [u8], to_value: bool) {
         let slice_bytes: u32 = narrow(slice.len());
-        if to_val {
-            self.val.push(slice);
-            self.val_bytes += slice_bytes;
+        if to_value {
+            self.validation.push(slice);
+            self.validation_bytes += slice_bytes;
         } else {
             self.train.push(slice);
             self.train_bytes += slice_bytes;
@@ -640,7 +643,7 @@ struct SampleCollector<'a> {
     long_rows: Vec<(&'a [u8], u32)>,
     /// Tiles taken so far (bounded by the sampling budget, as each tile holds a byte or more).
     taken: u32,
-    want_val: bool,
+    want_value: bool,
 }
 
 impl<'a> SampleCollector<'a> {
@@ -653,23 +656,25 @@ impl<'a> SampleCollector<'a> {
     /// remembering long rows for optional round-robin tiling.
     #[inline]
     fn take_initial_row_tile(&mut self, row: &'a [u8]) {
-        let cur_taken = self.taken as usize;
+        let current_taken = self.taken as usize;
         self.taken += 1;
-        let to_val = self.want_val && (cur_taken % 4 == 3);
+        let to_value = self.want_value && (current_taken % 4 == 3);
         if row.len() <= TRAINING_SAMPLE_CHUNK_BYTES_MAX {
-            self.split.push_slice(row, to_val);
+            self.split.push_slice(row, to_value);
             return;
         }
-        let num_tiles = row.len() / TRAINING_SAMPLE_CHUNK_BYTES_MAX;
-        let init_tile = if num_tiles <= 1 {
+        let tile_count = row.len() / TRAINING_SAMPLE_CHUNK_BYTES_MAX;
+        let init_tile = if tile_count <= 1 {
             0
         } else {
-            cur_taken.wrapping_mul(7) % num_tiles
+            current_taken.wrapping_mul(7) % tile_count
         };
         self.long_rows.push((row, narrow(init_tile)));
         let start = init_tile * TRAINING_SAMPLE_CHUNK_BYTES_MAX;
-        self.split
-            .push_slice(&row[start..start + TRAINING_SAMPLE_CHUNK_BYTES_MAX], to_val);
+        self.split.push_slice(
+            &row[start..start + TRAINING_SAMPLE_CHUNK_BYTES_MAX],
+            to_value,
+        );
     }
 
     fn top_up_long_row_tiles(&mut self, combined_budget: usize) {
@@ -677,16 +682,18 @@ impl<'a> SampleCollector<'a> {
         while self.split.total_bytes() < combined_budget {
             let mut added_any = false;
             for &(row, init_tile) in &self.long_rows {
-                let num_tiles = row.len() / TRAINING_SAMPLE_CHUNK_BYTES_MAX;
-                if offset_step >= num_tiles {
+                let tile_count = row.len() / TRAINING_SAMPLE_CHUNK_BYTES_MAX;
+                if offset_step >= tile_count {
                     continue;
                 }
-                let tile_idx = (init_tile as usize + offset_step) % num_tiles;
-                let start = tile_idx * TRAINING_SAMPLE_CHUNK_BYTES_MAX;
-                let to_val = self.want_val && (self.taken % 4 == 3);
+                let tile_index = (init_tile as usize + offset_step) % tile_count;
+                let start = tile_index * TRAINING_SAMPLE_CHUNK_BYTES_MAX;
+                let to_value = self.want_value && (self.taken % 4 == 3);
                 self.taken += 1;
-                self.split
-                    .push_slice(&row[start..start + TRAINING_SAMPLE_CHUNK_BYTES_MAX], to_val);
+                self.split.push_slice(
+                    &row[start..start + TRAINING_SAMPLE_CHUNK_BYTES_MAX],
+                    to_value,
+                );
                 added_any = true;
                 if self.split.total_bytes() >= combined_budget {
                     break;
@@ -705,7 +712,7 @@ fn sample_rows_strided<'a, R: RowSource<'a>>(
     stride: usize,
     dense_rows: bool,
     combined_budget: usize,
-    hard_cap: usize,
+    hard_capacity: usize,
     collector: &mut SampleCollector<'a>,
 ) {
     // When `coprime_stride` rounds up (e.g. raw stride 2..5 -> 7), a single pass at offset 0
@@ -716,32 +723,36 @@ fn sample_rows_strided<'a, R: RowSource<'a>>(
     let phase_step = (stride / 2).max(1);
     for pass in 0..stride {
         let phase = (pass * phase_step) % stride;
-        let pass_cap = if pass == 0 { hard_cap } else { combined_budget };
+        let pass_capacity = if pass == 0 {
+            hard_capacity
+        } else {
+            combined_budget
+        };
         if dense_rows {
-            let mut row_idx = phase;
-            while row_idx < rows.len() {
-                let row = rows.row(row_idx);
+            let mut row_index = phase;
+            while row_index < rows.len() {
+                let row = rows.row(row_index);
                 if !row.is_empty() {
                     collector.take_initial_row_tile(row);
-                    if collector.total_bytes() >= pass_cap {
+                    if collector.total_bytes() >= pass_capacity {
                         return;
                     }
                 }
-                row_idx += stride;
+                row_index += stride;
             }
         } else {
             let mut valid_seen = 0usize;
-            for row_idx in 0..rows.len() {
-                if !rows.is_valid(row_idx) {
+            for row_index in 0..rows.len() {
+                if !rows.is_valid(row_index) {
                     continue;
                 }
-                let row = rows.row(row_idx);
+                let row = rows.row(row_index);
                 if row.is_empty() {
                     continue;
                 }
                 if valid_seen % stride == phase {
                     collector.take_initial_row_tile(row);
-                    if collector.total_bytes() >= pass_cap {
+                    if collector.total_bytes() >= pass_capacity {
                         return;
                     }
                 }
@@ -756,7 +767,7 @@ fn sample_rows_strided<'a, R: RowSource<'a>>(
 
 /// Collect a chunk-aware coprime-strided training sample plus a strictly disjoint out-of-sample
 /// validation split whenever `allow_u12` is active and training subsamples the target block.
-fn collect_training_and_val_samples<'a, R: RowSource<'a>>(
+fn collect_training_and_validation_samples<'a, R: RowSource<'a>>(
     rows: &R,
     extra: &[&'a [u8]],
     scanned_raw: usize,
@@ -779,23 +790,23 @@ fn collect_training_and_val_samples<'a, R: RowSource<'a>>(
         _ => 48 * 1024,
     };
     let needs_generalization = total_raw > scanned_raw || scanned_raw > train_budget;
-    let want_val =
+    let want_value =
         allow_u12 && needs_generalization && (valid_nonempty >= 6 || scanned_raw >= 4 * 1024);
-    let val_budget = if want_val {
+    let validation_budget = if want_value {
         (train_budget / 3).clamp(4 * 1024, 12 * 1024)
     } else {
         0
     };
-    let combined_budget = train_budget + val_budget;
-    let hard_cap = combined_budget + 4096;
+    let combined_budget = train_budget + validation_budget;
+    let hard_capacity = combined_budget + 4096;
 
     assert!(
         valid_nonempty > 0,
         "train_impl returns early when no row has bytes"
     );
-    let avg_chunk = (scanned_raw / valid_nonempty).clamp(1, TRAINING_SAMPLE_CHUNK_BYTES_MAX);
+    let chunk_average = (scanned_raw / valid_nonempty).clamp(1, TRAINING_SAMPLE_CHUNK_BYTES_MAX);
     // Rows longer than the whole budget still yield one sampled item, not zero.
-    let target_items = (combined_budget / avg_chunk).max(1);
+    let target_items = (combined_budget / chunk_average).max(1);
     let stride = if valid_nonempty <= target_items {
         1
     } else {
@@ -805,12 +816,12 @@ fn collect_training_and_val_samples<'a, R: RowSource<'a>>(
     let split = TrainingSplit {
         train: Vec::with_capacity(target_items.min(SYMBOLS_MAX) + 16),
         train_bytes: 0,
-        val: Vec::with_capacity(if want_val {
+        validation: Vec::with_capacity(if want_value {
             (target_items / 2).min(SYMBOLS_MAX) + 16
         } else {
             0
         }),
-        val_bytes: 0,
+        validation_bytes: 0,
     };
 
     let dense_rows = !rows.has_nulls() && valid_nonempty * 2 >= rows.len() + extra.len();
@@ -818,28 +829,28 @@ fn collect_training_and_val_samples<'a, R: RowSource<'a>>(
         split,
         long_rows: Vec::new(),
         taken: 0,
-        want_val,
+        want_value,
     };
     sample_rows_strided(
         rows,
         stride,
         dense_rows,
         combined_budget,
-        hard_cap,
+        hard_capacity,
         &mut collector,
     );
 
-    if collector.total_bytes() < hard_cap && !extra.is_empty() {
-        let mut extra_idx = 0usize;
-        while extra_idx < extra.len() {
-            let slice = extra[extra_idx];
+    if collector.total_bytes() < hard_capacity && !extra.is_empty() {
+        let mut extra_index = 0usize;
+        while extra_index < extra.len() {
+            let slice = extra[extra_index];
             if !slice.is_empty() {
                 collector.take_initial_row_tile(slice);
-                if collector.total_bytes() >= hard_cap {
+                if collector.total_bytes() >= hard_capacity {
                     break;
                 }
             }
-            extra_idx += stride;
+            extra_index += stride;
         }
     }
 
@@ -848,9 +859,9 @@ fn collect_training_and_val_samples<'a, R: RowSource<'a>>(
     }
 
     let mut split = collector.split;
-    if split.train.is_empty() && !split.val.is_empty() {
-        std::mem::swap(&mut split.train, &mut split.val);
-        std::mem::swap(&mut split.train_bytes, &mut split.val_bytes);
+    if split.train.is_empty() && !split.validation.is_empty() {
+        std::mem::swap(&mut split.train, &mut split.validation);
+        std::mem::swap(&mut split.train_bytes, &mut split.validation_bytes);
     }
     assert!(
         split.train_bytes > 0,
@@ -899,34 +910,34 @@ fn accumulate_sample_pair_counts(
     samples: &[&[u8]],
     single_code: &[u16; 256],
 ) {
-    let max_phrase_len = usize::from(PHRASE_LEN_MAX);
+    let phrase_len_max = usize::from(PHRASE_LEN_MAX);
     for &row in samples {
         scratch.tokenize(row, false, single_code);
         let token_len = scratch.token_buffer.len();
-        for token_idx in 0..token_len {
-            let first = scratch.token_buffer[token_idx];
+        for token_index in 0..token_len {
+            let first = scratch.token_buffer[token_index];
             scratch.symbol_counts[usize::from(first)] += 1;
-            if token_idx + 1 < token_len {
-                let second = scratch.token_buffer[token_idx + 1];
+            if token_index + 1 < token_len {
+                let second = scratch.token_buffer[token_index + 1];
                 let merged_len = scratch.symbol_slices[usize::from(first)].len()
                     + scratch.symbol_slices[usize::from(second)].len();
-                if merged_len <= max_phrase_len {
+                if merged_len <= phrase_len_max {
                     let pair_key = (u32::from(first) << 16) | u32::from(second);
-                    let mut slot_idx =
+                    let mut slot_index =
                         (pair_key.wrapping_mul(0x9E37_79B1) >> 17) as usize & PAIR_TABLE_MASK;
                     for _ in 0..10 {
-                        let existing_key = scratch.pair_keys[slot_idx];
+                        let existing_key = scratch.pair_keys[slot_index];
                         if existing_key == pair_key {
-                            scratch.pair_counts[slot_idx] += 1;
+                            scratch.pair_counts[slot_index] += 1;
                             break;
                         }
                         if existing_key == u32::MAX {
-                            scratch.pair_keys[slot_idx] = pair_key;
-                            scratch.pair_counts[slot_idx] = 1;
-                            scratch.pair_touched.push(narrow(slot_idx));
+                            scratch.pair_keys[slot_index] = pair_key;
+                            scratch.pair_counts[slot_index] = 1;
+                            scratch.pair_touched.push(narrow(slot_index));
                             break;
                         }
-                        slot_idx = (slot_idx + 1) & PAIR_TABLE_MASK;
+                        slot_index = (slot_index + 1) & PAIR_TABLE_MASK;
                     }
                 }
             }
@@ -937,13 +948,13 @@ fn accumulate_sample_pair_counts(
 /// Populate `scratch.heap` with single-symbol and pair-merge candidates for conflict-aware pruning.
 fn push_round_candidates(
     scratch: &mut SymbolTrainScratch,
-    min_keep_count: u32,
-    min_merge_count: u32,
+    keep_count_min: u32,
+    merge_count_min: u32,
 ) {
     scratch.heap.clear();
     for (id, &count) in scratch.symbol_counts.iter().enumerate() {
         let phrase_len = scratch.symbol_slices[id].len();
-        if phrase_len >= 2 && count >= min_keep_count {
+        if phrase_len >= 2 && count >= keep_count_min {
             scratch.heap.push(HeapCandidate {
                 gain: u64::from(count) * (phrase_len as u64 - 1),
                 kind: CandidateKind::Single(narrow(id)),
@@ -952,7 +963,7 @@ fn push_round_candidates(
     }
     for &slot in &scratch.pair_touched {
         let count = scratch.pair_counts[slot as usize];
-        if count < min_merge_count {
+        if count < merge_count_min {
             continue;
         }
         let key = scratch.pair_keys[slot as usize];
@@ -983,13 +994,13 @@ fn run_generation_round(
 
     accumulate_sample_pair_counts(scratch, samples, single_code);
 
-    let min_merge_count: u32 = 2;
-    let min_keep_count: u32 = if params.is_final_round && params.total_raw <= 128 * 1024 {
+    let merge_count_min: u32 = 2;
+    let keep_count_min: u32 = if params.is_final_round && params.total_raw <= 128 * 1024 {
         2
     } else {
         1
     };
-    push_round_candidates(scratch, min_keep_count, min_merge_count);
+    push_round_candidates(scratch, keep_count_min, merge_count_min);
 
     // Build next generation starting with mandatory single bytes.
     scratch.next_bytes.clear();
@@ -1025,14 +1036,14 @@ fn run_generation_round(
         ..
     } = scratch;
 
-    while next_slices.len() < params.round_cap as usize {
+    while next_slices.len() < params.round_capacity as usize {
         let Some(top) = heap.pop() else {
             break;
         };
         match top.kind {
             CandidateKind::Single(first) => {
                 let live_count = symbol_counts[usize::from(first)];
-                if live_count < min_keep_count {
+                if live_count < keep_count_min {
                     continue;
                 }
                 let first_span = symbol_slices[usize::from(first)];
@@ -1060,7 +1071,7 @@ fn run_generation_round(
             }
             CandidateKind::Pair(first, second, slot) => {
                 let live_count = pair_counts[slot as usize];
-                if live_count < min_merge_count {
+                if live_count < merge_count_min {
                     continue;
                 }
                 let first_span = symbol_slices[usize::from(first)];
@@ -1074,7 +1085,7 @@ fn run_generation_round(
                     });
                     continue;
                 }
-                // `live_count >= min_merge_count` (2) here, so `live_count - 1` cannot underflow.
+                // `live_count >= merge_count_min` (2) here, so `live_count - 1` cannot underflow.
                 if params.is_final_round
                     && (((live_count - 1) as f64) * params.scale * 1.5 <= (1 + merged_len) as f64)
                 {
@@ -1119,17 +1130,17 @@ fn measure_wide_candidate(
 ) -> (Vec<usize>, usize) {
     let train_tokens_wide = count_train_usage(scratch, train_samples, single_code);
 
-    // Prune `active_wide_syms` strictly using `train_usage` (zero validation leakage):
+    // Prune `active_wide_symbols` strictly using `train_usage` (zero validation leakage):
     // when subsampling (`has_holdout`), apply Good-Turing shrinkage for pair-merge selection bias
     // and require each kept phrase's expected incremental savings to exceed its `1 + phrase_len`
     // dictionary wire cost.
-    let active_wide_syms: Vec<usize> = (0..scratch.symbol_slices.len())
-        .filter(|&symbol_idx| {
-            let phrase_len = scratch.symbol_slices[symbol_idx].len();
+    let active_wide_symbols: Vec<usize> = (0..scratch.symbol_slices.len())
+        .filter(|&symbol_index| {
+            let phrase_len = scratch.symbol_slices[symbol_index].len();
             if phrase_len == 1 {
                 return true;
             }
-            let hits = scratch.usage[symbol_idx];
+            let hits = scratch.usage[symbol_index];
             if hits == 0 {
                 return false;
             }
@@ -1138,7 +1149,7 @@ fn measure_wide_candidate(
             } else {
                 hits as f64
             };
-            let min_hits = if !has_holdout || train_scale < 6.0 {
+            let hits_min = if !has_holdout || train_scale < 6.0 {
                 2
             } else {
                 1
@@ -1148,53 +1159,53 @@ fn measure_wide_candidate(
             } else {
                 ((phrase_len as f64) - 1.5).max(0.5)
             };
-            hits >= min_hits && expected_hits * gain_per_hit > (1 + phrase_len) as f64
+            hits >= hits_min && expected_hits * gain_per_hit > (1 + phrase_len) as f64
         })
         .collect();
 
-    let wide_symbol_table_bytes: usize = 4 + active_wide_syms
+    let wide_symbol_table_bytes: usize = 4 + active_wide_symbols
         .iter()
-        .map(|&symbol_idx| 1 + scratch.symbol_slices[symbol_idx].len())
+        .map(|&symbol_index| 1 + scratch.symbol_slices[symbol_index].len())
         .sum::<usize>();
 
-    let eval_tokens_wide = if !has_holdout && active_wide_syms.len() == scratch.symbol_slices.len()
-    {
-        train_tokens_wide
-    } else {
-        // Measure the exact pruned `active_wide_syms` table on `eval_samples` (disjoint holdout
-        // when subsampling) so `U12` vs `U8` gating is strictly out-of-sample.
-        scratch.next_bytes.clear();
-        scratch.next_slices.clear();
-        let mut wide_single = [u16::MAX; 256];
-        for (new_id, &old_idx) in active_wide_syms.iter().enumerate() {
-            let span = scratch.symbol_slices[old_idx];
-            let phrase = span.bytes(&scratch.table_bytes);
-            let next_offset = scratch.next_bytes.len();
-            scratch.next_bytes.extend_from_slice(phrase);
-            scratch
-                .next_slices
-                .push(PhraseSpan::new(next_offset, span.len()));
-            if span.len() == 1 {
-                wide_single[usize::from(phrase[0])] = narrow(new_id);
+    let eval_tokens_wide =
+        if !has_holdout && active_wide_symbols.len() == scratch.symbol_slices.len() {
+            train_tokens_wide
+        } else {
+            // Measure the exact pruned `active_wide_symbols` table on `eval_samples` (disjoint
+            // holdout when subsampling) so `U12` vs `U8` gating is strictly out-of-sample.
+            scratch.next_bytes.clear();
+            scratch.next_slices.clear();
+            let mut wide_single = [u16::MAX; 256];
+            for (new_id, &old_index) in active_wide_symbols.iter().enumerate() {
+                let span = scratch.symbol_slices[old_index];
+                let phrase = span.bytes(&scratch.table_bytes);
+                let next_offset = scratch.next_bytes.len();
+                scratch.next_bytes.extend_from_slice(phrase);
+                scratch
+                    .next_slices
+                    .push(PhraseSpan::new(next_offset, span.len()));
+                if span.len() == 1 {
+                    wide_single[usize::from(phrase[0])] = narrow(new_id);
+                }
             }
-        }
-        scratch.index.rebuild_sparse(
-            &mut scratch.index_scratch,
-            &scratch.next_bytes,
-            &scratch.next_slices,
-        );
-        let mut tokens = 0usize;
-        for &row in eval_samples {
-            scratch.tokenize(row, true, &wide_single);
-            tokens += scratch.token_buffer.len();
-        }
-        tokens
-    };
+            scratch.index.rebuild_sparse(
+                &mut scratch.index_scratch,
+                &scratch.next_bytes,
+                &scratch.next_slices,
+            );
+            let mut tokens = 0usize;
+            for &row in eval_samples {
+                scratch.tokenize(row, true, &wide_single);
+                tokens += scratch.token_buffer.len();
+            }
+            tokens
+        };
 
     let u12_eval_bytes = (eval_tokens_wide * 3).div_ceil(2);
-    let u12_est_total =
+    let u12_total_estimate =
         wide_symbol_table_bytes + f64_to_usize((u12_eval_bytes as f64) * eval_scale);
-    (active_wide_syms, u12_est_total)
+    (active_wide_symbols, u12_total_estimate)
 }
 
 /// Select the top `<= 256` `U8` symbols, pruning multi-byte phrases whose expected payload savings
@@ -1208,13 +1219,13 @@ fn select_top_u8_symbols(
     let subsampled = train_scale > 1.05;
     let mut singles = Vec::with_capacity(distinct_bytes);
     let mut multis: Vec<(u64, usize)> = Vec::with_capacity(symbol_slices.len());
-    for (symbol_idx, span) in symbol_slices.iter().enumerate() {
+    for (symbol_index, span) in symbol_slices.iter().enumerate() {
         let phrase_len = span.len();
         if phrase_len == 1 {
-            singles.push(symbol_idx);
+            singles.push(symbol_index);
             continue;
         }
-        let hits = usage[symbol_idx];
+        let hits = usage[symbol_index];
         if hits == 0 {
             continue;
         }
@@ -1223,9 +1234,9 @@ fn select_top_u8_symbols(
         } else {
             (hits as f64) * train_scale
         };
-        let min_hits = if subsampled { 1 } else { 2 };
-        if hits >= min_hits && expected_hits * ((phrase_len - 1) as f64) > (1 + phrase_len) as f64 {
-            multis.push((hits * (phrase_len as u64 - 1), symbol_idx));
+        let hits_min = if subsampled { 1 } else { 2 };
+        if hits >= hits_min && expected_hits * ((phrase_len - 1) as f64) > (1 + phrase_len) as f64 {
+            multis.push((hits * (phrase_len as u64 - 1), symbol_index));
         }
     }
     multis.sort_unstable_by_key(|entry| Reverse(entry.0));
@@ -1237,14 +1248,14 @@ fn select_top_u8_symbols(
         "a table holds each single-byte symbol at most once"
     );
     let slots = 256 - singles.len();
-    for &(_, symbol_idx) in multis.iter().take(slots) {
-        u8_selected.push(symbol_idx);
+    for &(_, symbol_index) in multis.iter().take(slots) {
+        u8_selected.push(symbol_index);
     }
     u8_selected
 }
 
 /// Pack the clean `U8` candidate into `scratch.u8_*`, evaluate its exact out-of-sample wire cost
-/// on `eval_samples`, and return `(est_payload_bytes, est_total_bytes)`.
+/// on `eval_samples`, and return `(payload_bytes_estimate, total_bytes_estimate)`.
 fn stash_and_evaluate_u8_candidate(
     scratch: &mut SymbolTrainScratch,
     u8_selected: &[usize],
@@ -1255,15 +1266,15 @@ fn stash_and_evaluate_u8_candidate(
     scratch.next_slices.clear();
     scratch.u8_usage.clear();
     let mut u8_single = [u16::MAX; 256];
-    for (new_id, &old_idx) in u8_selected.iter().enumerate() {
-        let span = scratch.symbol_slices[old_idx];
+    for (new_id, &old_index) in u8_selected.iter().enumerate() {
+        let span = scratch.symbol_slices[old_index];
         let phrase = span.bytes(&scratch.table_bytes);
         let next_offset = scratch.next_bytes.len();
         scratch.next_bytes.extend_from_slice(phrase);
         scratch
             .next_slices
             .push(PhraseSpan::new(next_offset, span.len()));
-        scratch.u8_usage.push(scratch.usage[old_idx]);
+        scratch.u8_usage.push(scratch.usage[old_index]);
         if span.len() == 1 {
             u8_single[usize::from(phrase[0])] = narrow(new_id);
         }
@@ -1279,10 +1290,13 @@ fn stash_and_evaluate_u8_candidate(
         u8_tokens += scratch.token_buffer.len();
     }
     let u8_symbol_table_wire = 4 + scratch.next_slices.len() + scratch.next_bytes.len();
-    let u8_est_payload = f64_to_usize((u8_tokens as f64) * eval_scale);
+    let u8_payload_estimate = f64_to_usize((u8_tokens as f64) * eval_scale);
     std::mem::swap(&mut scratch.u8_bytes, &mut scratch.next_bytes);
     std::mem::swap(&mut scratch.u8_slices, &mut scratch.next_slices);
-    (u8_est_payload, u8_symbol_table_wire + u8_est_payload)
+    (
+        u8_payload_estimate,
+        u8_symbol_table_wire + u8_payload_estimate,
+    )
 }
 
 fn build_final_table_slice(
@@ -1314,7 +1328,7 @@ fn build_final_table(
     // Assign the lowest symbol IDs to the most frequent symbols so hot phrases pack tightly
     // into the first cache lines of `table16` / `lens_pad` (deterministic tie-break by index).
     let mut ordered = selected.to_vec();
-    ordered.sort_unstable_by_key(|&idx| (Reverse(usage[idx]), idx));
+    ordered.sort_unstable_by_key(|&index| (Reverse(usage[index]), index));
 
     let mut missing_bytes = Vec::new();
     if let Some(present) = universal_present {
@@ -1326,11 +1340,11 @@ fn build_final_table(
         // Evict lowest-usage multi-byte phrases if needed to fit all 256 single bytes in 4096.
         if ordered.len() + missing_bytes.len() > SYMBOLS_MAX {
             let mut to_drop = ordered.len() + missing_bytes.len() - SYMBOLS_MAX;
-            let mut pos = ordered.len();
-            while to_drop > 0 && pos > 0 {
-                pos -= 1;
-                if symbol_slices[ordered[pos]].len() > 1 {
-                    ordered.remove(pos);
+            let mut position = ordered.len();
+            while to_drop > 0 && position > 0 {
+                position -= 1;
+                if symbol_slices[ordered[position]].len() > 1 {
+                    ordered.remove(position);
                     to_drop -= 1;
                 }
             }
@@ -1342,23 +1356,23 @@ fn build_final_table(
     }
 
     let symbol_count = ordered.len() + missing_bytes.len();
-    let table_cap = symbol_table_capacity(width, symbol_count);
-    let mut lens_pad = vec![0u8; table_cap];
-    let mut table16 = vec![[0u8; 16]; table_cap];
-    let mut max_len = 0u8;
+    let table_capacity = symbol_table_capacity(width, symbol_count);
+    let mut lens_pad = vec![0u8; table_capacity];
+    let mut table16 = vec![[0u8; 16]; table_capacity];
+    let mut len_max = 0u8;
 
-    for (dst_id, &old_idx) in ordered.iter().enumerate() {
-        let span = symbol_slices[old_idx];
+    for (target_id, &old_index) in ordered.iter().enumerate() {
+        let span = symbol_slices[old_index];
         let phrase_len = span.len();
-        lens_pad[dst_id] = narrow(phrase_len);
-        table16[dst_id][..phrase_len].copy_from_slice(span.bytes(table_bytes));
-        max_len = max_len.max(lens_pad[dst_id]);
+        lens_pad[target_id] = narrow(phrase_len);
+        table16[target_id][..phrase_len].copy_from_slice(span.bytes(table_bytes));
+        len_max = len_max.max(lens_pad[target_id]);
     }
     for (offset, &byte) in missing_bytes.iter().enumerate() {
-        let dst_id = ordered.len() + offset;
-        lens_pad[dst_id] = 1;
-        table16[dst_id][0] = byte;
-        max_len = max_len.max(1);
+        let target_id = ordered.len() + offset;
+        lens_pad[target_id] = 1;
+        table16[target_id][0] = byte;
+        len_max = len_max.max(1);
     }
 
     let symbol_table = Arc::new(SymbolTable {
@@ -1366,7 +1380,7 @@ fn build_final_table(
         lens_pad,
         table16,
         symbol_count: narrow(symbol_count),
-        max_len,
+        len_max,
     });
     symbol_table.assert_wire_rules();
     let encoder = SymbolEncoder::from_symbol_table(Arc::clone(&symbol_table));

@@ -357,14 +357,17 @@ fn compute_zone_map_whole_dictionary(
             GroupKind::Constant(const_id) => {
                 include(const_id);
             }
-            GroupKind::Sparse { base_id, exc_mask } => {
-                if (valid_word & !exc_mask) != 0 {
+            GroupKind::Sparse {
+                base_id,
+                exception_mask,
+            } => {
+                if (valid_word & !exception_mask) != 0 {
                     include(base_id);
                 }
-                if (valid_word & exc_mask) != 0 {
-                    let exc_count = exc_mask.count_ones() as usize;
+                if (valid_word & exception_mask) != 0 {
+                    let exc_count = exception_mask.count_ones() as usize;
                     ids.unpack_sparse_exceptions(group_idx, exc_count, &mut group_ids);
-                    let mut mask = exc_mask;
+                    let mut mask = exception_mask;
                     let mut exc_idx = 0usize;
                     while mask != 0 {
                         let lane = mask.trailing_zeros() as usize;

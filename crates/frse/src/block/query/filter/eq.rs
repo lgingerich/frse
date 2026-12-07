@@ -524,7 +524,7 @@ fn filter_eq_direct_skeleton(
     let offsets = offsets.as_deref();
     let exceptions = exceptions.as_deref();
     if skeleton.matches_row(needle, alphabet) {
-        let packed_var_len = usize::from(skeleton.var_len).div_ceil(2);
+        let packed_var_len = usize::from(skeleton.variable_len).div_ceil(2);
         let total_len = usize::from(skeleton.total_len);
         let mut packed = Vec::with_capacity(packed_var_len);
         skeleton.encode(needle, alphabet, &mut packed);
