@@ -105,7 +105,8 @@ impl fmt::Display for CodecError {
             }
             Self::SeedMismatch { expected, actual } => write!(
                 f,
-                "external seed dictionary fingerprint mismatch: expected {expected:#034x}, got {actual:#034x}"
+                "external seed dictionary fingerprint mismatch: \
+                 expected {expected:#034x}, got {actual:#034x}"
             ),
             Self::ChecksumMismatch { expected, actual } => write!(
                 f,

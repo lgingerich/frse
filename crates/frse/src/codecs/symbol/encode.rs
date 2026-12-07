@@ -2,8 +2,8 @@
 //!
 //! Uses a single generic greedy encoder parameterized by the 2-byte lookup strategy:
 //! - single-slice encoding uses an L1d open-addressed [`Short2Map`];
-//! - batch uniform row encoding reuses the unified [`SymbolTrainScratch`] 64K direct `[u16; 65536]` LUT
-//!   with sparse setup/teardown, emitting a continuous bit-packed token stream for `U12`.
+//! - batch uniform row encoding reuses the unified [`SymbolTrainScratch`] 64K direct `[u16; 65536]`
+//!   LUT with sparse setup/teardown, emitting a continuous bit-packed token stream for `U12`.
 
 use std::sync::Arc;
 
@@ -171,7 +171,8 @@ impl SymbolEncoder {
     /// Batch-encode all rows of a uniform `Symbol` block using the unified 1-load direct
     /// `[u16; 65536]` 2-byte LUT (zero heap alloc, sparse setup/teardown).
     ///
-    /// When `scratch` is `Some`, uses the caller-provided [`SymbolTrainScratch`] with zero TLS access.
+    /// When `scratch` is `Some`, uses the caller-provided [`SymbolTrainScratch`] with zero TLS
+    /// access.
     ///
     /// Records **token offsets** (`row_count + 1` entries) in `row_token_offsets`:
     /// - for `SymbolWidth::U8`, 1 token == 1 byte (`payload.len() == total_tokens`);

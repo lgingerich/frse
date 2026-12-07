@@ -3,8 +3,8 @@
 //!   via `OnceLock` (hosts with external footers such as Parquet/Vortex/Iceberg can read
 //!   [`FrseBlock::value_min`] / [`FrseBlock::value_max`] at encode time and persist them in their
 //!   own page index).
-//! - Clean `Direct` radix alphabet (`Alphabet16` / `Alphabet64`) and `SkeletonTemplate` character-set /
-//!   format rejection in `O(1)`.
+//! - Clean `Direct` radix alphabet (`Alphabet16` / `Alphabet64`) and `SkeletonTemplate`
+//!   character-set / format rejection in `O(1)`.
 
 use std::ops::{Bound, Range};
 

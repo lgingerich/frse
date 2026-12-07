@@ -70,7 +70,8 @@ fn crc32c_checksum_detects_corruption_at_every_byte_offset() {
             );
             assert!(
                 matches!(ref_result, Err(CodecError::ChecksumMismatch { .. })),
-                "FrseBlockRef::from_bytes_checksummed must detect bit flip at offset {pos}: {ref_result:?}"
+                "FrseBlockRef::from_bytes_checksummed must detect bit flip at offset {pos}: \
+                 {ref_result:?}"
             );
             assert!(
                 matches!(
@@ -174,7 +175,8 @@ fn frse_block_ref_zero_copy_fast_paths_and_full_parity() {
         assert!(block_ref.is_materialized());
     }
 
-    // 1b. Nullable Direct + SkeletonNibble16: O(1) alphabet pruning, byte_len, & NULL decode stay unmaterialized.
+    // 1b. Nullable Direct + SkeletonNibble16: O(1) alphabet pruning, byte_len, & NULL decode stay
+    // unmaterialized.
     let mut validity = vec![0xFFu8; 16];
     validity[0] &= !0b100; // row 2 is NULL
     let null_uuid_block = codec.encode_nullable(&uuid_refs, Some(&validity)).unwrap();
@@ -195,7 +197,8 @@ fn frse_block_ref_zero_copy_fast_paths_and_full_parity() {
     let text_storage: Vec<Vec<u8>> = (0..256usize)
         .map(|row_idx| {
             format!(
-                "{{\"service\":\"payments\",\"region\":\"us-east-1\",\"status\":\"ok\",\"req\":\"r_{row_idx:05}\"}}"
+                "{{\"service\":\"payments\",\"region\":\"us-east-1\",\"status\":\"ok\",\
+                 \"req\":\"r_{row_idx:05}\"}}"
             )
             .into_bytes()
         })
@@ -213,7 +216,8 @@ fn frse_block_ref_zero_copy_fast_paths_and_full_parity() {
     assert!(seeded_block.uses_external_seed());
     let seeded_wire = seeded_block.to_bytes();
 
-    // Missing seed or mismatched 128-bit seed fingerprint must fail on both FrseBlock & FrseBlockRef.
+    // Missing seed or mismatched 128-bit seed fingerprint must fail on both FrseBlock &
+    // FrseBlockRef.
     assert_eq!(
         FrseBlockRef::from_bytes_checksummed(&seeded_wire, &ReadOptions::default()).err(),
         Some(CodecError::MissingExternalSeed)
@@ -363,7 +367,8 @@ fn golden_binary_wire_vectors_match_spec() {
     let v5_roundtrip = SeedDictionary::from_bytes(&v5_golden).unwrap();
     assert_eq!(v5_roundtrip.fingerprint(), v5_fingerprint_golden);
 
-    // Vector 6: WholeDictionary multi-group (64-row Constant group + 6-row partial Packed group, 43 bytes).
+    // Vector 6: WholeDictionary multi-group (64-row Constant group + 6-row partial Packed group, 43
+    // bytes).
     let v6_golden = spec_vector(6);
     let mut v6_rows: Vec<&[u8]> = vec![b"alpha"; 64];
     v6_rows.extend_from_slice(&[b"alpha", b"beta", b"alpha", b"beta", b"alpha", b"beta"]);

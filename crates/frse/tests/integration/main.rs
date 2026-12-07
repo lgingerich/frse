@@ -6,7 +6,8 @@
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
-    reason = "test helpers panic on bad fixtures; clippy's allow-*-in-tests stopped covering them once this crate moved under crates/"
+    reason = "test helpers panic on bad fixtures; clippy's allow-*-in-tests stopped covering \
+              them once this crate moved under crates/"
 )]
 
 // Bench-support modules shared with `benches/frse`: the synthetic corpus feeds the codec tests,
@@ -24,6 +25,7 @@ mod parquet_codecs;
 mod baselines_roundtrip;
 mod codec_invariants;
 mod columnar_io;
+mod line_width;
 mod memory_bounds;
 mod nullability;
 mod property_differential;

@@ -409,7 +409,9 @@ fn filter_starts_with_direct_skeleton(
                 if payload_start == payload_end {
                     return;
                 }
-                if first_is_variable && (payload[payload_start] & NIBBLE_DIGIT_MASK) != first_nibble {
+                if first_is_variable
+                    && (payload[payload_start] & NIBBLE_DIGIT_MASK) != first_nibble
+                {
                     return;
                 }
                 skeleton.decode_row_simd(
@@ -594,7 +596,8 @@ fn filter_ends_with_direct(
 
 /// [`filter_starts_with_prefix_verdicts`] bit: every row of the anchor matches.
 const STARTS_WITH_ACCEPT: u8 = 1;
-/// [`filter_starts_with_prefix_verdicts`] bit: the needle extends past the anchor, so the row decides.
+/// [`filter_starts_with_prefix_verdicts`] bit: the needle extends past the anchor, so the row
+/// decides.
 const STARTS_WITH_UNDECIDED: u8 = 2;
 
 /// Per-anchor `starts_with` verdict bits of a `PrefixDictionary` frame: `STARTS_WITH_ACCEPT`,

@@ -422,8 +422,8 @@ fn dirty_radix_pfor_exceptions_roundtrip_and_queries() {
         |block: &FrseBlock, rows: &[&[u8]], exception_indices: &[usize]| {
             verify_block_roundtrip_and_queries(block, rows, None);
 
-            // Explicitly verify exception-specific needles (including equal-length distinct exceptions
-            // like "N/A" vs "ERR", empty string "", and sentinel prefixes/substrings).
+            // Explicitly verify exception-specific needles (including equal-length distinct
+            // exceptions like "N/A" vs "ERR", empty string "", and sentinel prefixes/substrings).
             let extra_needles: &[&[u8]] = &[
                 b"",
                 b"N/A",
@@ -476,7 +476,8 @@ fn dirty_radix_pfor_exceptions_roundtrip_and_queries() {
                 }
             }
 
-            // Pairwise row_eq / compare_rows / hash_row across all exception pairs and exception-vs-normal.
+            // Pairwise row_eq / compare_rows / hash_row across all exception pairs and
+            // exception-vs-normal.
             let mut row_buf = Vec::new();
             for &row_a in exception_indices {
                 let id_a = u32::try_from(row_a).unwrap();
@@ -622,9 +623,10 @@ fn dirty_radix_pfor_exceptions_roundtrip_and_queries() {
     assert_exception_queries(&radix64_block, &radix64_refs, &radix64_exceptions);
 }
 
-/// Regression test: passing a `SeedDictionary` to a `Stride8Prefix` or `PrefixDictionary` block whose
-/// residuals are purely Radix/Raw (zero `Symbol` usage) must NOT set `uses_external_seed = true`
-/// when the seed is not needed by either anchor compression or residuals.
+/// Regression test: passing a `SeedDictionary` to a `Stride8Prefix` or `PrefixDictionary` block
+/// whose residuals are purely Radix/Raw (zero `Symbol` usage) must NOT set
+/// `uses_external_seed = true` when the seed is not needed by either anchor compression or
+/// residuals.
 #[test]
 fn prefix_mode_with_unused_external_seed_roundtrip() {
     let train_data: Vec<Vec<u8>> = (0..200)
@@ -909,7 +911,8 @@ fn continuous_u12_odd_and_even_token_parity_roundtrip_and_queries() {
 /// - all three prefix length tiers (`<= 32`, `33..=64`, `> 64` bytes),
 /// - both `Stride8Prefix` and `PrefixDictionary`,
 /// - empty, short (`<= 32`), medium (`33..=64`), long (`> 64`), and oversized (`> 8 KB`, exceeding
-///   `PREFIX_SCRATCH_CAPACITY`) suffixes placed in multiple quarters to hit the single-row fallback.
+///   `PREFIX_SCRATCH_CAPACITY`) suffixes placed in multiple quarters to hit the single-row
+///   fallback.
 #[test]
 fn prefix_sym_batched_oversized_and_varied_prefix_tiers_roundtrip() {
     let huge_suffix_a =
@@ -920,7 +923,10 @@ fn prefix_sym_batched_oversized_and_varied_prefix_tiers_roundtrip() {
     let tier_suffix_bases = [
         ".s.io/v1/u/",
         ".medium-prefix.example.com/api/v2/catalog/items/",
-        ".very-long-prefix.cdn.global-storage.example.org/region/us-east-1/service/warehouse/table/events/shard/",
+        concat!(
+            ".very-long-prefix.cdn.global-storage.example.org/region/us-east-1/service/warehouse/",
+            "table/events/shard/",
+        ),
     ];
     for (tier_idx, base) in tier_suffix_bases.iter().enumerate() {
         let mut storage: Vec<Vec<u8>> = Vec::with_capacity(2048);
@@ -947,7 +953,8 @@ fn prefix_sym_batched_oversized_and_varied_prefix_tiers_roundtrip() {
                 // Long suffix (> 64B, < scratch cap).
                 idx => row.extend_from_slice(
                     format!(
-                        "user=alice_{idx:04}/session=sess_{:08x}/action=click/referrer=https://search.example.com/q?term=compression&page={}",
+                        "user=alice_{idx:04}/session=sess_{:08x}/action=click/\
+                         referrer=https://search.example.com/q?term=compression&page={}",
                         idx.wrapping_mul(2_654_435_761),
                         idx % 17
                     )
@@ -967,7 +974,8 @@ fn prefix_sym_batched_oversized_and_varied_prefix_tiers_roundtrip() {
         verify_block_roundtrip_and_queries(&block, &refs, None);
     }
 
-    // 2. PrefixDictionary with unsorted prefixes spanning > 64B + oversized suffixes across quarters.
+    // 2. PrefixDictionary with unsorted prefixes spanning > 64B + oversized suffixes across
+    //    quarters.
     let dict_prefixes = [
         "arn:aws:s3:::prod-analytics-warehouse-us-east-1/events/v2/ingest/",
         "https://cdn.global-storage.example.com/v2/blobs/immutable/objects/production/",
@@ -983,7 +991,12 @@ fn prefix_sym_batched_oversized_and_varied_prefix_tiers_roundtrip() {
                 20 | 150 | 290 | 440 => row.extend_from_slice(huge_suffix_a.as_bytes()),
                 idx if idx % 23 == 0 => {}
                 idx => row.extend_from_slice(
-                    format!("Service=Billing/Region=US-West/Item_{idx:05}.parquet?q=QuickBrownFoxJumpsOverLazyDog&k={}#v2~!", idx % 97).as_bytes(),
+                    format!(
+                        "Service=Billing/Region=US-West/Item_{idx:05}.parquet\
+                         ?q=QuickBrownFoxJumpsOverLazyDog&k={}#v2~!",
+                        idx % 97
+                    )
+                    .as_bytes(),
                 ),
             }
             row

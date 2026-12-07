@@ -118,7 +118,8 @@ impl FrseBlock {
                     Ok(block) => return block,
                     Err(rows) => {
                         // WholeDictionary aborted mid-encode (cardinality or byte budget exceeded);
-                        // re-select among framed modes (`Stride8Prefix` / `PrefixDictionary` / `Direct`).
+                        // re-select among framed modes (`Stride8Prefix` / `PrefixDictionary` /
+                        // `Direct`).
                         let fallback = select_anchor_mode(
                             &sample,
                             settings,

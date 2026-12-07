@@ -55,10 +55,12 @@ pub(super) const WIRE_VERSION: u8 = 1;
 pub(super) const WIRE_HEADER_BYTES: usize = WIRE_MAGIC.len() + 1 + 1 + 1 + size_of::<u32>();
 /// Length of the optional trailing little-endian Castagnoli CRC32C checksum (`u32`).
 pub(super) const WIRE_CHECKSUM_BYTES: usize = size_of::<u32>();
-/// Minimum byte length of a valid checksummed wire block (`WIRE_HEADER_BYTES + WIRE_CHECKSUM_BYTES`).
+/// Minimum byte length of a valid checksummed wire block
+/// (`WIRE_HEADER_BYTES + WIRE_CHECKSUM_BYTES`).
 pub(super) const WIRE_CHECKSUMMED_BYTES_MIN: usize = WIRE_HEADER_BYTES + WIRE_CHECKSUM_BYTES;
 
-/// `ext_flags` bit 0: block carries an Arrow-compatible LSB-first validity bitmap (`null_count > 0`).
+/// `ext_flags` bit 0: block carries an Arrow-compatible LSB-first validity bitmap
+/// (`null_count > 0`).
 pub(super) const EXT_HAS_NULLS: u8 = 0x01;
 /// `ext_flags` bit 1: block carries a trailing 4-byte little-endian CRC32C checksum.
 pub(super) const EXT_HAS_CHECKSUM: u8 = 0x02;
@@ -223,7 +225,8 @@ impl TryFrom<u8> for ResidualMode {
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AnchorMode {
-    /// Whole-value dictionary (lexicographically sorted, optionally compressed anchor table + `O(1)` 64-row RLE/bit-packed IDs).
+    /// Whole-value dictionary (lexicographically sorted, optionally compressed anchor table +
+    /// `O(1)` 64-row RLE/bit-packed IDs).
     WholeDictionary = 0,
     /// Stride-8 local prefix frame (every 8th row is an anchor; others share prefix + residual).
     Stride8Prefix = 1,
@@ -526,7 +529,8 @@ impl Collation for BinaryCollation {
     }
 }
 
-/// ASCII case-insensitive collation (`'A'..='Z'` folded to `'a'..='z'`; non-ASCII compared by byte).
+/// ASCII case-insensitive collation (`'A'..='Z'` folded to `'a'..='z'`; non-ASCII compared by
+/// byte).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct AsciiCaseInsensitiveCollation;
 
@@ -674,7 +678,8 @@ pub(super) struct AnchorTable {
     pub(super) data: Vec<u8>,
     /// Prefix-sum byte offsets (`anchor_count + 1`).
     pub(super) offsets: Vec<u32>,
-    /// Lazily computed FNV-1a hashes per anchor (populated on first `WholeDictionary::hash_row` call).
+    /// Lazily computed FNV-1a hashes per anchor (populated on first `WholeDictionary::hash_row`
+    /// call).
     pub(super) hashes: OnceLock<Vec<u64>>,
     /// Compressed wire bytes when `SymbolTable`-compressed (`Symbol`-encoded full anchors when
     /// `!front_coded`, or `Symbol`-encoded suffixes when `front_coded`); `None` when stored
@@ -930,7 +935,8 @@ pub(super) fn skeleton_row_span(
 }
 
 /// Typed uniform block-level residual payload grouped into 3 families (+ `Empty`):
-/// - [`Self::Radix`]: Bounded-alphabet SIMD bit-packing (`SkeletonNibble16`, `Nibble16`, `Radix64`).
+/// - [`Self::Radix`]: Bounded-alphabet SIMD bit-packing (`SkeletonNibble16`, `Nibble16`,
+///   `Radix64`).
 /// - [`Self::Symbol`]: Zero-escape phrase dictionary codes (`U8` / `U12`).
 /// - [`Self::Raw`]: Uncompressed literal bytes.
 #[derive(Debug, Clone)]
@@ -1153,7 +1159,8 @@ impl FrseBlock {
         }
     }
 
-    /// Uniform residual mode for this block (`ResidualMode::Empty` for `WholeDictionary` or empty blocks).
+    /// Uniform residual mode for this block (`ResidualMode::Empty` for `WholeDictionary` or empty
+    /// blocks).
     #[inline]
     #[must_use]
     pub const fn residual_mode(&self) -> ResidualMode {

@@ -145,9 +145,9 @@ impl FrseBlock {
         }
     }
 
-    /// Exact row-to-row equality (`WholeDictionary` ID compare or compressed-domain streaming compare)
-    /// with SQL `NULL` semantics: returns `false` if either `left_row_id` or `right_row_id` is `NULL` (even when
-    /// `left_row_id == right_row_id`).
+    /// Exact row-to-row equality (`WholeDictionary` ID compare or compressed-domain streaming
+    /// compare) with SQL `NULL` semantics: returns `false` if either `left_row_id` or
+    /// `right_row_id` is `NULL` (even when `left_row_id == right_row_id`).
     ///
     /// # Errors
     /// Returns [`RowError::IdOutOfBounds`] if `left_row_id` or `right_row_id` is
@@ -161,7 +161,8 @@ impl FrseBlock {
                 || self.row_eq_valid(left_row_id as usize, right_row_id as usize)))
     }
 
-    /// Inner row-to-row equality assuming `left_row_id` and `right_row_id` are distinct, in bounds, and non-null.
+    /// Inner row-to-row equality assuming `left_row_id` and `right_row_id` are distinct, in bounds,
+    /// and non-null.
     fn row_eq_valid(&self, left_row_id: usize, right_row_id: usize) -> bool {
         match &self.data {
             BlockData::WholeDictionary { ids, .. } => ids.get(left_row_id) == ids.get(right_row_id),
@@ -236,8 +237,8 @@ impl FrseBlock {
         }
     }
 
-    /// 64-bit FNV-1a hash of `row_id` (`O(1)` lazily cached anchor hash in `WholeDictionary`), returning
-    /// `None` if `row_id` is `NULL`.
+    /// 64-bit FNV-1a hash of `row_id` (`O(1)` lazily cached anchor hash in `WholeDictionary`),
+    /// returning `None` if `row_id` is `NULL`.
     ///
     /// # Errors
     /// Returns [`RowError::IdOutOfBounds`] if `row_id >= self.row_count()`.

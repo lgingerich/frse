@@ -1,9 +1,9 @@
 //! Multi-round conflict-aware pair-merge symbol dictionary trainer and unified scratch workspace.
 //!
-//! Uses a reusable [`SymbolTrainScratch`] workspace (either caller-supplied or lazy, releasable TLS),
-//! shared [`PhraseIndex`], flat phrase deduplication, conflict-aware pruning with lazy max-heap
-//! revalidation, and out-of-sample total wire-byte gating comparing a clean `U8`-native candidate
-//! against a `U12` candidate.
+//! Uses a reusable [`SymbolTrainScratch`] workspace (either caller-supplied or lazy, releasable
+//! TLS), shared [`PhraseIndex`], flat phrase deduplication, conflict-aware pruning with lazy
+//! max-heap revalidation, and out-of-sample total wire-byte gating comparing a clean `U8`-native
+//! candidate against a `U12` candidate.
 
 use std::cell::RefCell;
 use std::cmp::{Ordering, Reverse};
@@ -71,7 +71,8 @@ thread_local! {
     static SYM_SCRATCH: RefCell<Option<Box<SymbolTrainScratch>>> = const { RefCell::new(None) };
 }
 
-/// Lazy allocation slot holding a [`SymbolTrainScratch`] workspace (allocated only on first `Symbol` use).
+/// Lazy allocation slot holding a [`SymbolTrainScratch`] workspace (allocated only on first
+/// `Symbol` use).
 pub(crate) type SymbolScratchSlot = Option<Box<SymbolTrainScratch>>;
 
 /// Run `callback` with either an explicit caller-owned [`SymbolScratchSlot`] (touching zero TLS and
@@ -444,13 +445,14 @@ impl SymbolTable {
         };
 
         let (symbol_table, encoder) = with_symbol_scratch(scratch, |unguarded| {
-            // RAII guard ensures `index_scratch.short2` is restored to all `u16::MAX` even on unwind.
+            // RAII guard ensures `index_scratch.short2` is restored to all `u16::MAX` even on
+            // unwind.
             let guard = TrainShort2Guard(unguarded);
             let symbol_scratch = &mut *guard.0;
 
-            // Stage 1: Always train a clean `U8`-native table (compact `<= 768` merge pool) so
-            // `U8` is never a degraded top-256 slice of a fragmented 1,600–4,096-entry `U12` pool,
-            // and so `U12` competes apples-to-apples against a real `U8` dictionary on `eval_samples`.
+            // Stage 1: Always train a clean `U8`-native table (compact `<= 768` merge pool) so `U8`
+            // is never a degraded top-256 slice of a fragmented 1,600–4,096-entry `U12` pool, and
+            // so `U12` competes apples-to-apples against a real `U8` dictionary on `eval_samples`.
             let Some(u8_total_estimate) =
                 train_u8_stage(symbol_scratch, &train_context, u8_pool_capacity, allow_u12)
             else {

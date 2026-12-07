@@ -73,7 +73,8 @@ pub(super) struct AnchorSample<'a> {
     /// Per-non-constant sampled chunk exception rate (fraction of rows differing from chunk mode)
     /// used to estimate `MiniBlockIds::Sparse` wire savings in MDL pre-filtering.
     chunk_exception_rates: Vec<f32>,
-    /// Distinct non-null sample rows in deterministic first-seen order (never iterated from `HashMap`).
+    /// Distinct non-null sample rows in deterministic first-seen order (never iterated from
+    /// `HashMap`).
     unique_rows: Vec<&'a [u8]>,
     unique_bytes: u32,
     /// Incidence counts across sampled chunks (Chao2 / Shen-Chao-Lin species accumulation).
@@ -524,8 +525,8 @@ fn estimate_framed_residuals_wire<'s>(
     let mut best_pays_symbol = false;
 
     // 2. Radix4 (`SkeletonNibble16` / `Nibble16` + optional PFOR exceptions).
-    // Mirrors `encode_direct` / `encode_prefix_frame_payload`: when Radix4 succeeds, skip Radix64 and
-    // Symbol training completely.
+    // Mirrors `encode_direct` / `encode_prefix_frame_payload`: when Radix4 succeeds, skip Radix64
+    // and Symbol training completely.
     let radix4_wire = estimate_framed_residuals_wire_radix4(
         residual_rows,
         radix_sample,

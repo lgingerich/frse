@@ -75,11 +75,8 @@ fn filter_id_eq_whole_dictionary_u8(
                 GroupKind::Constant(_) => {}
                 GroupKind::Packed if count == MINI_BLOCK_ROWS => {
                     let group_bytes = ids.packed_u8_group(group_index, MINI_BLOCK_ROWS);
-                    let mask0 = u8x16::from_slice(simd, &group_bytes[0..16]).simd_eq(target_vec).to_bitmask() & 0xFFFF;
-                    let mask1 = u8x16::from_slice(simd, &group_bytes[16..32]).simd_eq(target_vec).to_bitmask() & 0xFFFF;
-                    let mask2 = u8x16::from_slice(simd, &group_bytes[32..48]).simd_eq(target_vec).to_bitmask() & 0xFFFF;
-                    let mask3 = u8x16::from_slice(simd, &group_bytes[48..64]).simd_eq(target_vec).to_bitmask() & 0xFFFF;
-                    *out_word = (mask0 | (mask1 << 16) | (mask2 << 32) | (mask3 << 48)) & active_bits;
+                    *out_word =
+                        packed_u8_group_eq_mask(simd, group_bytes, target_vec) & active_bits;
                 }
                 GroupKind::Sparse { base_id, exception_mask } => {
                     if base_id == target_id {
@@ -117,6 +114,29 @@ fn filter_id_eq_whole_dictionary_u8(
             }
         }
     });
+}
+
+/// Bit `lane` set iff `group_bytes[lane] == target` for a full 64-row packed `u8` id group,
+/// compared 16 lanes at a time.
+#[inline(always)]
+fn packed_u8_group_eq_mask<S: Simd>(simd: S, group_bytes: &[u8], target_vec: u8x16<S>) -> u64 {
+    let mask0 = u8x16::from_slice(simd, &group_bytes[0..16])
+        .simd_eq(target_vec)
+        .to_bitmask()
+        & 0xFFFF;
+    let mask1 = u8x16::from_slice(simd, &group_bytes[16..32])
+        .simd_eq(target_vec)
+        .to_bitmask()
+        & 0xFFFF;
+    let mask2 = u8x16::from_slice(simd, &group_bytes[32..48])
+        .simd_eq(target_vec)
+        .to_bitmask()
+        & 0xFFFF;
+    let mask3 = u8x16::from_slice(simd, &group_bytes[48..64])
+        .simd_eq(target_vec)
+        .to_bitmask()
+        & 0xFFFF;
+    mask0 | (mask1 << 16) | (mask2 << 32) | (mask3 << 48)
 }
 
 /// [`filter_id_eq_whole_dictionary`] for ids wider than 8 bits, unpacked per group.
@@ -385,8 +405,8 @@ fn filter_id_range_whole_dictionary_wide(
     }
 }
 
-/// Evaluate `predicate` once per distinct `WholeDictionary` anchor and broadcast to all 64-row groups,
-/// masking with `selection_mask` and `validity`.
+/// Evaluate `predicate` once per distinct `WholeDictionary` anchor and broadcast to all 64-row
+/// groups, masking with `selection_mask` and `validity`.
 pub(super) fn broadcast_whole_dictionary_hits(
     anchors: &AnchorTable,
     ids: &MiniBlockIds,
@@ -504,7 +524,8 @@ mod tests {
             let last_id = (distinct - 1) as u32;
             let mid_id = (distinct / 2) as u32;
 
-            // 165 rows: group 0 constant (64 rows), group 1 packed (64 rows), group 2 partial (37 rows).
+            // 165 rows: group 0 constant (64 rows), group 1 packed (64 rows), group 2 partial (37
+            // rows).
             let mut row_ids = Vec::with_capacity(165);
             row_ids.extend(std::iter::repeat_n(0u32, 64));
             for row_offset in 0..101usize {

@@ -3,7 +3,8 @@
 //! collations.
 //!
 //! Submodules:
-//! - [`whole_dictionary`]: Stage 1 `WholeDictionary` bitmap filters (exact ID, ID range, hit broadcast).
+//! - [`whole_dictionary`]: Stage 1 `WholeDictionary` bitmap filters (exact ID, ID range, hit
+//!   broadcast).
 //! - [`eq`]: Equality, inequality, and set membership (`=`, `!=`, `IN`).
 //! - [`compare`]: Ordered comparisons and ranges (`<`, `<=`, `>`, `>=`, `BETWEEN`).
 //! - [`prefix_suffix`]: Prefix and suffix filters (`starts_with`, `ends_with`).
@@ -121,7 +122,8 @@ impl FrseBlock {
         Ok(())
     }
 
-    /// Vectorized `IS NOT NULL` filter respecting optional selection-mask pushdown `selection_mask`.
+    /// Vectorized `IS NOT NULL` filter respecting optional selection-mask pushdown
+    /// `selection_mask`.
     ///
     /// # Errors
     ///

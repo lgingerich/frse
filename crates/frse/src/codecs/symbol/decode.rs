@@ -1,5 +1,5 @@
-//! Fixed-size 16B-stride `fearless_simd` and branchless random-access decoders for `SymbolWidth::U8`
-//! and continuous bit-packed `SymbolWidth::U12`.
+//! Fixed-size 16B-stride `fearless_simd` and branchless random-access decoders for
+//! `SymbolWidth::U8` and continuous bit-packed `SymbolWidth::U12`.
 //!
 //! # Trust requirement
 //!

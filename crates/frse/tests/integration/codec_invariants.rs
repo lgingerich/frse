@@ -5,8 +5,9 @@ use frse::{
     SeedDictionary, SymbolWidth, release_thread_scratch,
 };
 
-/// 1.C: Wire accounting for `Symbol` vs `Raw` must include compact token-offset arrays and the exact
-/// inline/seed dictionary overhead, so short high-entropy strings never pay `Symbol` inflation.
+/// 1.C: Wire accounting for `Symbol` vs `Raw` must include compact token-offset arrays and the
+/// exact inline/seed dictionary overhead, so short high-entropy strings never pay `Symbol`
+/// inflation.
 #[test]
 fn short_high_entropy_rows_prefer_raw_over_inflated_sym() {
     let mut rng_state = 0xD1B5_4A32_D192_ED03u64;
@@ -16,8 +17,8 @@ fn short_high_entropy_rows_prefer_raw_over_inflated_sym() {
             .wrapping_add(1_442_695_040_888_963_407);
         rng_state
     };
-    // 256 short 5-byte binary rows spanning all 256 byte values: a SymbolTable + token offsets would
-    // cost hundreds of extra bytes on top of 1280 raw bytes, so Raw must win.
+    // 256 short 5-byte binary rows spanning all 256 byte values: a SymbolTable + token offsets
+    // would cost hundreds of extra bytes on top of 1280 raw bytes, so Raw must win.
     let storage: Vec<Vec<u8>> = (0..256usize)
         .map(|row_idx| {
             let mut row = Vec::with_capacity(5);
@@ -58,7 +59,8 @@ fn prefix_frame_non_sym_residuals_skip_unprofitable_anchor_sym_dict() {
             .collect()
     };
 
-    // PrefixDictionary with 2 short prefixes (~32 bytes total anchors) + pure hex residuals (Nibble16).
+    // PrefixDictionary with 2 short prefixes (~32 bytes total anchors) + pure hex residuals
+    // (Nibble16).
     let prefixes = ["acct_us_east_", "acct_eu_west_"];
     let storage: Vec<Vec<u8>> = (0..256usize)
         .map(|row_idx| format!("{}{}", prefixes[row_idx % 2], next_hex(24)).into_bytes())
@@ -84,8 +86,11 @@ fn u12_seed_dictionary_covers_unseen_binary_bytes_on_future_pages() {
     // Rich ASCII vocabulary (> 80 distinct printable ASCII chars, 500 distinct tokens across
     // 4000 rows) so `Radix64` cannot apply and `SeedDictionary::train` selects `SymbolWidth::U12`
     // while seeing only printable ASCII bytes `0x20..=0x7E`.
-    const ASCII: &[u8] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!@#$%^&*()-_=+[]{}|;:',.<>?/~`";
+    const ASCII: &[u8] = concat!(
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789",
+        "!@#$%^&*()-_=+[]{}|;:',.<>?/~`"
+    )
+    .as_bytes();
     let vocab: Vec<String> = (0..500usize)
         .map(|word_idx| {
             let char0 = char::from(ASCII[(word_idx * 7) % ASCII.len()]);
@@ -158,7 +163,9 @@ fn whole_dict_uses_external_seed_dictionary_when_profitable() {
     let dict_values: Vec<Vec<u8>> = (0..80usize)
         .map(|entry_idx| {
             format!(
-                "{{\"service\":\"checkout-api-v2\",\"region\":\"us-east-1\",\"endpoint\":\"/api/v2/orders/status\",\"status\":\"ok\",\"shard\":\"shard-{entry_idx:03}\"}}"
+                "{{\"service\":\"checkout-api-v2\",\"region\":\"us-east-1\",\
+                 \"endpoint\":\"/api/v2/orders/status\",\"status\":\"ok\",\
+                 \"shard\":\"shard-{entry_idx:03}\"}}"
             )
             .into_bytes()
         })
@@ -179,7 +186,8 @@ fn whole_dict_uses_external_seed_dictionary_when_profitable() {
     assert!(block.uses_external_seed());
     verify_block_roundtrip_and_queries(&block, &row_refs, Some(&seed));
 
-    // External seed must actually save wire bytes vs inline SymbolTable on the same WholeDictionary page.
+    // External seed must actually save wire bytes vs inline SymbolTable on the same WholeDictionary
+    // page.
     let unseeded = codec.encode(&row_refs).unwrap();
     assert_eq!(unseeded.anchor_mode(), AnchorMode::WholeDictionary);
     assert!(
@@ -274,7 +282,8 @@ fn codec_scratch_allocates_lazily_only_on_first_use() {
     assert!(format!("{scratch:?}").contains("symbol_allocated: false"));
     assert!(format!("{scratch:?}").contains("prefix_decode_allocated: false"));
 
-    // Fast-path WholeDictionary (constant run) touches neither SymbolTrainScratch nor PrefixDecodeScratch.
+    // Fast-path WholeDictionary (constant run) touches neither SymbolTrainScratch nor
+    // PrefixDecodeScratch.
     let constant_rows = vec![b"steady_state_value".as_slice(); 512];
     let whole_dict_block = codec
         .encode_with_options(
@@ -410,7 +419,8 @@ fn skeleton_nibble16_simd_boundaries_with_and_without_pfor_exceptions() {
                     .collect();
 
                 if dirty {
-                    // Inject <= 2% PFOR exceptions covering empty, short, and long non-template rows.
+                    // Inject <= 2% PFOR exceptions covering empty, short, and long non-template
+                    // rows.
                     storage[0] = Vec::new();
                     if num_rows > 40 {
                         storage[41] = b"EXCEPTION_ROW_OUTSIDE_ALPHA".to_vec();
@@ -524,7 +534,8 @@ fn nibble16_compressed_contains_across_odd_and_even_long_lengths() {
     let odd_idx = 10; // row_lengths[10] == 65
     assert_eq!(storage[odd_idx].len(), 65);
     storage[odd_idx][30..35].copy_from_slice(b"abcde"); // crosses 16B compressed chunk boundary
-    storage[odd_idx][62..65].copy_from_slice(b"fed"); // very tail of odd-length row (high pad nibble = 0 -> 0)
+    // The very tail of the odd-length row (its high pad nibble is 0).
+    storage[odd_idx][62..65].copy_from_slice(b"fed");
     let even_idx = 12; // row_lengths[12] == 96
     assert_eq!(storage[even_idx].len(), 96);
     storage[even_idx][62..67].copy_from_slice(b"98765");
@@ -543,7 +554,9 @@ fn nibble16_compressed_contains_across_odd_and_even_long_lengths() {
         b"bc",
         b"abcde",
         b"fed",
-        b"fed0", // trap: odd-length row ends with "fed" + high zero nibble (0); only exception matches!
+        // Trap: the odd-length row ends with "fed" plus a zero pad nibble, so only the exception
+        // row matches.
+        b"fed0",
         b"ed0",
         b"98765",
         b"0123456789abcdef0",
@@ -562,9 +575,9 @@ fn nibble16_compressed_contains_across_odd_and_even_long_lengths() {
     }
 }
 
-/// 2.D: Real encoded `WholeDictionary` blocks exercise `filter_eq_whole_dictionary` across `bit_width`
-/// `0, 1, 2, 4, 5, 7, 8, 9, 10` (both SIMD `bit_width == 8` and direct `anchor_id == target_id`
-/// for `bit_width != 8`).
+/// 2.D: Real encoded `WholeDictionary` blocks exercise `filter_eq_whole_dictionary` across
+/// `bit_width` `0, 1, 2, 4, 5, 7, 8, 9, 10` (both SIMD `bit_width == 8` and direct
+/// `anchor_id == target_id` for `bit_width != 8`).
 #[test]
 fn whole_dict_filter_eq_encoded_blocks_across_bit_widths() {
     let codec = FrseCodec::default();
@@ -672,8 +685,11 @@ fn filter_eq_prefix_dict_and_direct_sym_early_verdicts() {
     }
 
     // 2. Direct + Symbol (`U8` and `U12`): rich 500-word vocabulary over 3500 rows so U12 beats U8.
-    const ASCII: &[u8] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!@#$%^&*()-_=+[]{}|;:',.<>?/~`";
+    const ASCII: &[u8] = concat!(
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789",
+        "!@#$%^&*()-_=+[]{}|;:',.<>?/~`"
+    )
+    .as_bytes();
     let sym_vocab: Vec<String> = (0..500usize)
         .map(|word_idx| {
             let char0 = char::from(ASCII[(word_idx * 7) % ASCII.len()]);
@@ -686,8 +702,10 @@ fn filter_eq_prefix_dict_and_direct_sym_early_verdicts() {
     let mut sym_storage: Vec<Vec<u8>> = Vec::with_capacity(3500);
     sym_storage.push(Vec::new()); // empty row
     sym_storage.push(sym_vocab[0].as_bytes().to_vec()); // single-token Verdict::Accept candidate
-    sym_storage.push(format!("{} {}", sym_vocab[0], sym_vocab[1]).into_bytes()); // shares 1st token, longer!
-    sym_storage.push(format!("{} {}", sym_vocab[0], sym_vocab[2]).into_bytes()); // same-length sibling / Undecided
+    // Shares the first token but is longer.
+    sym_storage.push(format!("{} {}", sym_vocab[0], sym_vocab[1]).into_bytes());
+    // Same-length sibling (`Verdict::Undecided`).
+    sym_storage.push(format!("{} {}", sym_vocab[0], sym_vocab[2]).into_bytes());
     for _ in 4..3500usize {
         let word0 = &sym_vocab[usize::try_from(next_u64() % sym_vocab.len() as u64).unwrap()];
         let word1 = &sym_vocab[usize::try_from(next_u64() % sym_vocab.len() as u64).unwrap()];
@@ -830,13 +848,25 @@ fn prefix_cursor_tiers_32_64_and_long_roundtrip() {
         );
         verify_block_roundtrip_and_queries(&stride8_block, &stride8_refs, None);
 
-        // 2. PrefixDictionary (unsorted rows sharing 4 distinct ASCII prefixes of `prefix_len` bytes
-        //    followed by random hex residuals so PrefixDictionary + Nibble16 wins cleanly).
+        // 2. PrefixDictionary (unsorted rows sharing 4 distinct ASCII prefixes of `prefix_len`
+        //    bytes followed by random hex residuals so PrefixDictionary + Nibble16 wins cleanly).
         let bases = [
-            "https://us-east.api.example.org/v1/tenant/alpha/resource/stream/segment/bucket/node/00/",
-            "https://eu-west.api.example.org/v2/tenant/bravo/resource/stream/segment/bucket/node/01/",
-            "https://ap-south.api.example.org/v3/tenant/charlie/resource/stream/segment/bucket/node/",
-            "https://sa-east.api.example.org/v4/tenant/delta/resource/stream/segment/bucket/node/03/",
+            concat!(
+                "https://us-east.api.example.org/v1/tenant/alpha/",
+                "resource/stream/segment/bucket/node/00/"
+            ),
+            concat!(
+                "https://eu-west.api.example.org/v2/tenant/bravo/",
+                "resource/stream/segment/bucket/node/01/"
+            ),
+            concat!(
+                "https://ap-south.api.example.org/v3/tenant/charlie/",
+                "resource/stream/segment/bucket/node/"
+            ),
+            concat!(
+                "https://sa-east.api.example.org/v4/tenant/delta/",
+                "resource/stream/segment/bucket/node/03/"
+            ),
         ];
         let prefix_dict_prefixes: Vec<&str> =
             bases.iter().map(|base| &base[..prefix_len]).collect();

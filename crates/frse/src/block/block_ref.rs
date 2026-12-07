@@ -74,8 +74,8 @@ enum BorrowedMetadata<'a> {
     DirectSymbol {
         row_lens: BorrowedPackedU32<'a>,
     },
-    /// Borrowed `row_lens` for `Stride8Prefix` and `PrefixDictionary` blocks (enables `O(1)` zero-copy
-    /// `byte_len` and zero-allocation `total_raw_bytes`).
+    /// Borrowed `row_lens` for `Stride8Prefix` and `PrefixDictionary` blocks (enables `O(1)`
+    /// zero-copy `byte_len` and zero-allocation `total_raw_bytes`).
     PrefixFramed {
         row_lens: BorrowedPackedU32<'a>,
     },
@@ -301,9 +301,9 @@ impl<'a> FrseBlockRef<'a> {
     /// from the borrowed wire buffer with **zero block materialization and zero heap allocation**.
     ///
     /// Callers enforcing per-page or query-engine memory budgets (e.g. rejecting decompression
-    /// bombs before calling [`FrseBlock::decode_all`] or [`FrseBlock::decode_all_into`]) can inspect
-    /// this size up front on any `Direct`, `Stride8Prefix`, `PrefixDictionary`, or `WholeDictionary`
-    /// block.
+    /// bombs before calling [`FrseBlock::decode_all`] or [`FrseBlock::decode_all_into`]) can
+    /// inspect this size up front on any `Direct`, `Stride8Prefix`, `PrefixDictionary`, or
+    /// `WholeDictionary` block.
     ///
     /// # Errors
     /// Returns [`CodecError`] if the borrowed wire stream is truncated, corrupt, or overflows the
@@ -780,8 +780,8 @@ fn borrow_anchor_table_lens<'a>(
     Ok((anchor_count, anchor_lens))
 }
 
-/// Skip any residual metadata (`Alphabet16` / `SkeletonTemplate` / `Alphabet64`) before the anchor table
-/// in `Stride8Prefix` / `PrefixDictionary` blocks, then borrow `row_lens` in `O(1)`.
+/// Skip any residual metadata (`Alphabet16` / `SkeletonTemplate` / `Alphabet64`) before the anchor
+/// table in `Stride8Prefix` / `PrefixDictionary` blocks, then borrow `row_lens` in `O(1)`.
 fn parse_prefix_borrowed_metadata<'a>(
     mut reader: WireReader<'a>,
     flags: HeaderFlags,

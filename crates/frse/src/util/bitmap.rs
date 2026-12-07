@@ -185,7 +185,8 @@ impl<'a> ActiveRows<'a> {
         }
     }
 
-    /// True iff a selection mask or validity bitmap may exclude rows (otherwise every row is active).
+    /// True iff a selection mask or validity bitmap may exclude rows (otherwise every row is
+    /// active).
     #[inline(always)]
     pub(crate) const fn is_masked(self) -> bool {
         self.selection_mask.is_some() || self.validity.is_some()

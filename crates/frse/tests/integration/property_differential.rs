@@ -30,7 +30,8 @@ fn arbitrary_column() -> impl Strategy<Value = Vec<Option<Vec<u8>>>> {
             ),
             0..90
         ),
-        // 2. Structured prefix + suffix (triggers PrefixDictionary / Stride8Prefix + Symbol / Nibble16 + PFOR).
+        // 2. Structured prefix + suffix (triggers PrefixDictionary / Stride8Prefix + Symbol /
+        //    Nibble16 + PFOR).
         prop::collection::vec(
             (
                 0u8..4,
@@ -89,8 +90,9 @@ proptest! {
         ..ProptestConfig::default()
     })]
 
-    /// Differential property test: compare FRSE encode/decode/wire/ref/range/indices/filters/pruning
-    /// against naive `Vec<Option<Vec<u8>>>` ground truth.
+    /// Differential property test: compare FRSE
+    /// encode/decode/wire/ref/range/indices/filters/pruning against naive `Vec<Option<Vec<u8>>>`
+    /// ground truth.
     #[test]
     fn differential_roundtrip_columnar_ref_and_queries(
         column in arbitrary_column(),
@@ -182,8 +184,8 @@ proptest! {
                 .decode_range(mid..num_rows, &mut range_data, &mut range_offsets)
                 .unwrap();
             for (local_idx, row_idx) in (mid..num_rows).enumerate() {
-                let actual =
-                    &range_data[range_offsets[local_idx] as usize..range_offsets[local_idx + 1] as usize];
+                let (start, end) = (range_offsets[local_idx], range_offsets[local_idx + 1]);
+                let actual = &range_data[start as usize..end as usize];
                 prop_assert_eq!(actual, column[row_idx as usize].as_deref().unwrap_or(&[]));
             }
 

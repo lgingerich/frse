@@ -575,7 +575,8 @@ fn nullable_all_anchor_and_residual_modes_and_null_vs_empty() {
         let storage: Vec<Vec<u8>> = (0..640usize)
             .map(|row_idx| {
                 format!(
-                    "https://group{:04}.tenant{:03}.archive.example.org/docs/v2/partition={:02}/item_{row_idx:06}",
+                    "https://group{:04}.tenant{:03}.archive.example.org/docs/v2/\
+                     partition={:02}/item_{row_idx:06}",
                     row_idx / 8,
                     (row_idx / 8 * 73) % 997,
                     row_idx % 13
@@ -724,7 +725,8 @@ fn rejects_malformed_validity_bitmaps_on_encode_and_wire() {
         Err(CodecError::InvalidInput { .. })
     ));
 
-    // Take a valid nullable wire (9 rows, 1 NULL at row 0 -> validity = [0xFE, 0x01]) and mutate it.
+    // Take a valid nullable wire (9 rows, 1 NULL at row 0 -> validity = [0xFE, 0x01]) and mutate
+    // it.
     let validity = build_validity(&[false, true, true, true, true, true, true, true, true]);
     let block = codec.encode_nullable(&rows, Some(&validity)).unwrap();
     let wire = block.to_bytes();
@@ -763,7 +765,8 @@ fn sparse_null_and_sparse_empty_columns_roundtrip_and_queries() {
     let codec = FrseCodec::default();
     let num_rows = 2048usize;
 
-    // 1. 93% NULL column with 200 distinct recurring URLs -> `WholeDictionary` + `MiniBlockIds::Sparse`.
+    // 1. 93% NULL column with 200 distinct recurring URLs -> `WholeDictionary` +
+    //    `MiniBlockIds::Sparse`.
     let mut url_storage: Vec<Vec<u8>> = Vec::with_capacity(num_rows);
     let mut valid_flags: Vec<bool> = Vec::with_capacity(num_rows);
     for row_idx in 0..num_rows {

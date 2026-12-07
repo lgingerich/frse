@@ -1,4 +1,5 @@
-//! `WholeDictionary` 4-quarter SIMD decoder writing decoded bytes and `row_offsets` in a single pass.
+//! `WholeDictionary` 4-quarter SIMD decoder writing decoded bytes and `row_offsets` in a single
+//! pass.
 
 use std::ops::Range;
 

@@ -773,7 +773,8 @@ pub(crate) fn write_packed_u16_slice(values: &[u16], out: &mut impl WireSink) {
     write_packed(values, out);
 }
 
-/// Write prefix-sum offsets as 64-element FOR mini-block element lengths (`offsets[i+1] - offsets[i]`).
+/// Write prefix-sum offsets as 64-element FOR mini-block element lengths
+/// (`offsets[i+1] - offsets[i]`).
 pub(crate) fn write_packed_u32_lens(offsets: &[u32], out: &mut impl WireSink) {
     write_packed(&PackedLens::new(offsets), out);
 }
@@ -1645,8 +1646,8 @@ mod tests {
                             let written = packed_u32_slice_wire_len(&values);
                             assert!(
                                 estimate >= written,
-                                "range [{value_min}, {value_max}] count={count} group [{low}, {high}]: \
-                                 estimate {estimate} < written {written}"
+                                "range [{value_min}, {value_max}] count={count} \
+                                 group [{low}, {high}]: estimate {estimate} < written {written}"
                             );
                         }
                     }
@@ -1741,7 +1742,8 @@ mod tests {
             })
         ));
 
-        // 9. OOM bomb: count = 2_000_000_000 with payload_len = 31_250_000 in 4B buffer -> Truncated.
+        // 9. OOM bomb: count = 2_000_000_000 with payload_len = 31_250_000 in 4B buffer ->
+        //    Truncated.
         let big_len = 31_250_000u32.to_le_bytes();
         assert!(matches!(
             read_packed_u32_lens(&mut WireReader::new(&big_len), 2_000_000_000),
@@ -1783,7 +1785,8 @@ mod tests {
         for v in &mut values[128..192] {
             *v = 42;
         }
-        // Group 3 (192..200): partial tail (8 elements), min=0, 1 big delta -> 2+1+4=7 < 8*25b/8=25.
+        // Group 3 (192..200): partial tail (8 elements), min=0, 1 big delta -> 2+1+4=7 <
+        // 8*25b/8=25.
         values[195] = 1 << 24;
 
         let mut buffer = Vec::new();

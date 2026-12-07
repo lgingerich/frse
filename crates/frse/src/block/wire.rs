@@ -129,7 +129,8 @@ impl<'a> ReadOptions<'a> {
 /// - `7..11`: `row_count` (`u32` little-endian)
 ///
 /// `flags` bit layout:
-/// - `0..=1`: [`AnchorMode`] (`0 = WholeDictionary`, `1 = Stride8Prefix`, `2 = PrefixDictionary`, `3 = Direct`)
+/// - `0..=1`: [`AnchorMode`] (`0 = WholeDictionary`, `1 = Stride8Prefix`, `2 = PrefixDictionary`,
+///   `3 = Direct`)
 /// - `2`: `anchor_wire_compressed`
 /// - `3`: `uses_external_seed`
 /// - `4..=6`: [`ResidualMode`] (`0..=5`)

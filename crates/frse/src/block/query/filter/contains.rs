@@ -399,7 +399,8 @@ fn filter_contains_direct_radix64(
                     let target: &mut [u8] = if row_byte_len <= STACK_ROW_LEN_MAX {
                         &mut stack_buffer
                     } else {
-                        // Cannot overflow: a `u32` row length plus padding (`config.rs` const assert).
+                        // Cannot overflow: a `u32` row length plus padding (`config.rs` const
+                        // assert).
                         let needed_capacity = row_byte_len + DECODE_BUFFER_PADDING as usize;
                         if heap_buffer.len() < needed_capacity {
                             heap_buffer.resize(needed_capacity, 0);

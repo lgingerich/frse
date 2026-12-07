@@ -2,11 +2,13 @@
 //! phrases) plus reusable column-level [`SeedDictionary`].
 //!
 //! Submodules:
-//! - [`index`]: Shared lossless 4-way cache-line `PhraseIndex` (+ overflow) and `Short2Map` phrase matcher.
+//! - [`index`]: Shared lossless 4-way cache-line `PhraseIndex` (+ overflow) and `Short2Map` phrase
+//!   matcher.
 //! - [`train`]: Multi-round conflict-aware pair-merge dictionary trainer and unified scratch.
 //! - [`encode`]: Greedy zero-escape `U8` / `U12` single-slice and uniform batch encoders.
 //! - [`decode`]: Fixed-size 16B-stride `fearless_simd` and `O(1)` random-access decoders.
-//! - [`wire`]: `SymbolTable` / `SeedDictionary` serialization, deserialization, and stream validation.
+//! - [`wire`]: `SymbolTable` / `SeedDictionary` serialization, deserialization, and stream
+//!   validation.
 //! - [`query`]: First-token verdicts, early-exit token predicates, and Shift-And NFA `CONTAINS`.
 
 /// Run `$call` with the const `$tier` bound to the `U12` power-of-two table tier equal to
@@ -106,11 +108,13 @@ pub enum SymbolWidth {
     U12,
 }
 
-/// Minimum power-of-two table capacity covering `symbol_count` symbols for zero-bounds-check indexing.
+/// Minimum power-of-two table capacity covering `symbol_count` symbols for zero-bounds-check
+/// indexing.
 ///
 /// - `symbol_count == 0`: `0` (zero heap allocation for empty dictionaries).
 /// - `SymbolWidth::U8`: `256` (fixed 4.25 KiB L1d table).
-/// - `SymbolWidth::U12`: smallest tier in `{16, 64, 256, 512, 1024, 2048, 4096}` covering `symbol_count`.
+/// - `SymbolWidth::U12`: smallest tier in `{16, 64, 256, 512, 1024, 2048, 4096}` covering
+///   `symbol_count`.
 #[inline]
 #[must_use]
 pub(crate) const fn symbol_table_capacity(width: SymbolWidth, symbol_count: usize) -> usize {

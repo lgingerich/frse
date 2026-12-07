@@ -1,8 +1,10 @@
 //! Stage 1 (cross-row anchor framing) block encoders:
 //! - [`AnchorMode::WholeDictionary`](crate::AnchorMode::WholeDictionary): lexicographically sorted
-//!   deduplicated dictionary with optional front-coding / symbol compression and 64-row mini-block IDs.
+//!   deduplicated dictionary with optional front-coding / symbol compression and 64-row mini-block
+//!   IDs.
 //! - [`AnchorMode::Stride8Prefix`](crate::AnchorMode::Stride8Prefix): 1-hop sorted prefix sharing.
-//! - [`AnchorMode::PrefixDictionary`](crate::AnchorMode::PrefixDictionary): unsorted top-255 shared prefixes.
+//! - [`AnchorMode::PrefixDictionary`](crate::AnchorMode::PrefixDictionary): unsorted top-255 shared
+//!   prefixes.
 
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
@@ -33,7 +35,8 @@ use crate::util::input::RowSource;
 use crate::util::wire::{packed_u32_slice_wire_len, write_packed_u32_slice};
 use crate::util::{narrow, shrink_if_oversized, u64_to_usize};
 
-/// Zero-allocation `RowSource` view of `Stride8Prefix` residuals (`&rows.row(i)[prefix_lens[i]..]`).
+/// Zero-allocation `RowSource` view of `Stride8Prefix` residuals
+/// (`&rows.row(i)[prefix_lens[i]..]`).
 struct Stride8Residuals<'b, R> {
     rows: &'b R,
     prefix_lens: &'b [u16],

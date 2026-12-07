@@ -204,7 +204,8 @@ fn build_query_blocks() -> Vec<TestBlock> {
         let storage: Vec<Vec<u8>> = (0..320usize)
             .map(|row_idx| {
                 format!(
-                    "https://group{:04}.tenant{:03}.archive.example.org/docs/v2/partition={:02}/Page_{row_idx:04}.html",
+                    "https://group{:04}.tenant{:03}.archive.example.org/docs/v2/\
+                     partition={:02}/Page_{row_idx:04}.html",
                     row_idx / 8,
                     (row_idx / 8 * 73) % 997,
                     row_idx % 13
@@ -251,8 +252,9 @@ fn build_query_blocks() -> Vec<TestBlock> {
     blocks
 }
 
-/// Tests `selection_mask` pushdown (None, dense, sparse, short, dirty-tail) and every SQL filter operator
-/// (`ne`, `le`, `gt`, `ge`, `between`, `in`, `ends_with`, ASCII-CI, collations, `filter_predicate`).
+/// Tests `selection_mask` pushdown (None, dense, sparse, short, dirty-tail) and every SQL filter
+/// operator (`ne`, `le`, `gt`, `ge`, `between`, `in`, `ends_with`, ASCII-CI, collations,
+/// `filter_predicate`).
 #[test]
 fn all_sql_filter_operators_and_in_mask_pushdown() {
     for (name, block, expected) in build_query_blocks() {
@@ -565,7 +567,8 @@ fn all_sql_filter_operators_and_in_mask_pushdown() {
         );
     }
 
-    // Custom caller-defined `Collation` hook test (e.g. engine-provided locale / trimmed collation).
+    // Custom caller-defined `Collation` hook test (e.g. engine-provided locale / trimmed
+    // collation).
     struct TrimAsciiCollation;
     impl Collation for TrimAsciiCollation {
         fn compare(&self, left: &[u8], right: &[u8]) -> Ordering {

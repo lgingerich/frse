@@ -584,7 +584,8 @@ mod tests {
 
     #[test]
     fn siphash24_128_reference_vectors() {
-        // Official SipHash-2-4-128 test vectors (Aumasson & Bernstein, k = 00..0f, msg = 00..len-1).
+        // Official SipHash-2-4-128 test vectors (Aumasson & Bernstein, k = 00..0f, msg =
+        // 00..len-1).
         let key0 = 0x0706_0504_0302_0100u64;
         let key1 = 0x0f0e_0d0c_0b0a_0908u64;
         let expected: [[u8; 16]; 4] = [

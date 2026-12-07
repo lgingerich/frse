@@ -14,7 +14,8 @@ use crate::util::narrow;
 pub(super) struct HashSlot {
     /// Leading `min(len, 8)` bytes of the symbol (little-endian, high bytes zero).
     pub(super) word: u64,
-    /// Offset in `table_bytes` (only read by trainer when `len > 8`; unused by `SymbolTable::table16`).
+    /// Offset in `table_bytes` (only read by trainer when `len > 8`; unused by
+    /// `SymbolTable::table16`).
     pub(super) offset: u32,
     pub(super) code: u16,
     /// Exact phrase length (`0` = empty slot; `3..=16` = occupied).
@@ -203,7 +204,8 @@ pub(super) struct PhraseIndex {
     bucket_nonempty: Vec<u64>,
     /// 4-way cache-line direct hash table keyed by first 3 bytes (sorted longest-first).
     hash3: Vec<[HashSlot; 4]>,
-    /// Lossless overflow spans `(start, count)` per bucket (touched only if `slots[3].has_overflow`).
+    /// Lossless overflow spans `(start, count)` per bucket (touched only if
+    /// `slots[3].has_overflow`).
     overflow_span: Vec<(u16, u16)>,
     /// Flat overflow slots sorted longest-first within each bucket span.
     overflow: Vec<HashSlot>,
@@ -288,7 +290,8 @@ impl PhraseIndex {
         index
     }
 
-    /// Sparse-clear and rebuild both `self` and `scratch.short2` from `(table_bytes, symbol_slices)`.
+    /// Sparse-clear and rebuild both `self` and `scratch.short2` from
+    /// `(table_bytes, symbol_slices)`.
     pub(super) fn rebuild_sparse(
         &mut self,
         scratch: &mut IndexScratch,

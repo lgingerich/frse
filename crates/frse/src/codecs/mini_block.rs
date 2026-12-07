@@ -1217,7 +1217,8 @@ impl MiniBlockIds {
     }
 
     /// Sum uncompressed row lengths directly from borrowed `MiniBlockIds` wire bytes with **zero
-    /// heap allocation** (used by [`FrseBlockRef::total_raw_bytes`](crate::FrseBlockRef::total_raw_bytes)).
+    /// heap allocation** (used by
+    /// [`FrseBlockRef::total_raw_bytes`](crate::FrseBlockRef::total_raw_bytes)).
     pub(crate) fn sum_wire_lengths(
         reader: &mut WireReader<'_>,
         row_count: usize,

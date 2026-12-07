@@ -68,7 +68,8 @@ impl<S: Simd> Radix64SimdRegisters<S> {
     }
 }
 
-/// Preloaded `SkeletonNibble16` scatter registers for `<= 48B` templates with `<= 32` variable bytes.
+/// Preloaded `SkeletonNibble16` scatter registers for `<= 48B` templates with `<= 32` variable
+/// bytes.
 #[derive(Clone, Copy)]
 pub(crate) struct SkeletonSimdRegisters<S: Simd> {
     pub(crate) use_fast_path: bool,
@@ -114,7 +115,8 @@ pub(crate) enum RadixSimdRegisters<S: Simd> {
 }
 
 impl SkeletonTemplate {
-    /// Unified pure `fearless_simd` row decoder taking padded `compressed_padded` (`&payload[start..]`).
+    /// Unified pure `fearless_simd` row decoder taking padded `compressed_padded`
+    /// (`&payload[start..]`).
     ///
     /// Dispatches to the preloaded-register fast scatter path when
     /// `skeleton_registers.use_fast_path` (`variable_len <= 32` and `total_len <= 48`, e.g. UUIDs

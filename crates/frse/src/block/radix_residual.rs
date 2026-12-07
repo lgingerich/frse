@@ -1,8 +1,8 @@
 //! Unified bounded-alphabet SIMD radix residual family (`SkeletonNibble16`, `Nibble16`, `Radix64`).
 //!
 //! All three radix residual modes share PFOR-style sparse exception tables ([`RadixExceptions`]),
-//! `O(1)` alphabet/template block pruning, preloaded-register `fearless_simd` decoding, and
-//! (for `Nibble16` / `Radix64`) identical packed-alphabet scalar query logic via [`PackedAlphabet`].
+//! `O(1)` alphabet/template block pruning, preloaded-register `fearless_simd` decoding, and (for
+//! `Nibble16` / `Radix64`) identical packed-alphabet scalar query logic via [`PackedAlphabet`].
 
 use std::cmp::Ordering;
 use std::ops::Range;
@@ -26,7 +26,8 @@ pub(crate) enum RadixResidual {
     Radix64(PackedResidual<Alphabet64>),
 }
 
-/// `SkeletonNibble16` residual: fixed-length constant-delimiter template + 4-bit variable positions.
+/// `SkeletonNibble16` residual: fixed-length constant-delimiter template + 4-bit variable
+/// positions.
 #[derive(Debug, Clone)]
 pub(crate) struct SkeletonResidual {
     pub(crate) alphabet: Box<Alphabet16>,
@@ -99,7 +100,8 @@ impl RadixResidual {
         }
     }
 
-    /// Zero-false-negative block pruning check for exact equality against `needle` on `Direct` blocks.
+    /// Zero-false-negative block pruning check for exact equality against `needle` on `Direct`
+    /// blocks.
     #[inline]
     pub(super) fn might_contain_needle(&self, needle: &[u8]) -> bool {
         match self {
@@ -366,7 +368,8 @@ impl RadixResidual {
     }
 
     /// Compressed-domain row-to-row equality when both rows are non-exception packed payloads.
-    /// Returns `None` when either row may be a PFOR exception and must fall back to decoded compare.
+    /// Returns `None` when either row may be a PFOR exception and must fall back to decoded
+    /// compare.
     #[inline]
     pub(super) fn row_pair_eq(&self, left_row_id: usize, right_row_id: usize) -> Option<bool> {
         let PackedRowPair {

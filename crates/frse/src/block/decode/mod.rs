@@ -2,10 +2,10 @@
 //! and strict `O(1)` (`<= 1` hop) random access.
 //!
 //! Submodules:
-//! - [`whole_dictionary`]: 4-quarter SIMD `WholeDictionary` decoder (writes output bytes and row offsets in
-//!   one pass).
-//! - [`framed`]: 4-quarter ILP decoders for `Direct`, `Stride8Prefix`, and `PrefixDictionary` blocks
-//!   across all residual codecs, including L1-batched two-pass `Prefix + Symbol`.
+//! - [`whole_dictionary`]: 4-quarter SIMD `WholeDictionary` decoder (writes output bytes and row
+//!   offsets in one pass).
+//! - [`framed`]: 4-quarter ILP decoders for `Direct`, `Stride8Prefix`, and `PrefixDictionary`
+//!   blocks across all residual codecs, including L1-batched two-pass `Prefix + Symbol`.
 //! - [`columnar`]: Vectorized range/batch decode (`decode_range`) and hoisted-SIMD late
 //!   materialization (`decode_indices`).
 
@@ -84,9 +84,9 @@ impl FrseBlock {
     /// Inspect [`Self::validity_bitmap`] or [`Self::is_valid`] to distinguish `NULL` from `""`.
     ///
     /// # Errors
-    /// Returns [`CodecError::Row`] wrapping [`RowError::BufferTooSmall`] if `output` or `row_offsets`
-    /// is smaller than required,
-    /// or [`CodecError::LimitExceeded`] on length arithmetic overflow.
+    /// Returns [`CodecError::Row`] wrapping [`RowError::BufferTooSmall`] if `output` or
+    /// `row_offsets` is smaller than required, or [`CodecError::LimitExceeded`] on length
+    /// arithmetic overflow.
     pub fn decode_all_into(
         &self,
         output: &mut [u8],
@@ -101,9 +101,9 @@ impl FrseBlock {
     /// Same output contract as [`Self::decode_all_into`], including the zeroed padding.
     ///
     /// # Errors
-    /// Returns [`CodecError::Row`] wrapping [`RowError::BufferTooSmall`] if `output` or `row_offsets`
-    /// is smaller than required,
-    /// or [`CodecError::LimitExceeded`] on length arithmetic overflow.
+    /// Returns [`CodecError::Row`] wrapping [`RowError::BufferTooSmall`] if `output` or
+    /// `row_offsets` is smaller than required, or [`CodecError::LimitExceeded`] on length
+    /// arithmetic overflow.
     pub fn decode_all_into_with_scratch(
         &self,
         output: &mut [u8],
@@ -279,9 +279,9 @@ impl FrseBlock {
 
     /// Decode in-bounds, non-null `row_id` into `output`.
     ///
-    /// With `CHECK_BUFFER`, a `output` shorter than the row plus `DECODE_BUFFER_PADDING` is rejected
-    /// before anything is written. Without it the caller guarantees the size and no length is
-    /// loaded just for the check. Each arm checks where it already knows the row length, so the
+    /// With `CHECK_BUFFER`, a `output` shorter than the row plus `DECODE_BUFFER_PADDING` is
+    /// rejected before anything is written. Without it the caller guarantees the size and no length
+    /// is loaded just for the check. Each arm checks where it already knows the row length, so the
     /// check never repeats a dictionary or offset lookup.
     #[inline(always)]
     fn decode_valid_row_impl<const CHECK_BUFFER: bool>(
@@ -364,8 +364,8 @@ impl FrseBlock {
     /// Strict `O(|row_i|)` zero-allocation random-access decode into an **exact-sized** caller
     /// buffer (`output.len() >= self.byte_len(row_id)` — **no `+64B` tail padding required**).
     ///
-    /// Returns `Ok(None)` if `row_id` is `NULL` (`output` is untouched), or `Ok(Some(len))` with the
-    /// exact decoded byte length written into `output[..len]`.
+    /// Returns `Ok(None)` if `row_id` is `NULL` (`output` is untouched), or `Ok(Some(len))` with
+    /// the exact decoded byte length written into `output[..len]`.
     ///
     /// # Errors
     /// Returns [`RowError::IdOutOfBounds`] if `row_id >= self.row_count()`, and

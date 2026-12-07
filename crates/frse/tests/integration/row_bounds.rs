@@ -1,8 +1,8 @@
 //! Per-row calls reject out-of-range ids and short buffers with [`RowError`] on every block
 //! layout, instead of panicking or returning another row's data.
 //!
-//! The row counts are deliberately not multiples of 64: `WholeDictionary` stores ids in 64-row groups,
-//! so ids just past the end land inside the last group's padding and index real dictionary
+//! The row counts are deliberately not multiples of 64: `WholeDictionary` stores ids in 64-row
+//! groups, so ids just past the end land inside the last group's padding and index real dictionary
 //! entries unless they are checked.
 
 use frse::{

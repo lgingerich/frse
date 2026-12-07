@@ -46,8 +46,8 @@ pub(crate) const TRAINING_SAMPLE_CHUNK_BYTES_MAX: usize = 512;
 /// activates.
 pub(crate) const WHOLE_DICTIONARY_FALLBACK_ROWS_MIN: usize = 256;
 
-/// Maximum distinct-value percentage of `num_rows` tolerated during `WholeDictionary` encoding before
-/// aborting and falling back to framed encoding (`65%`).
+/// Maximum distinct-value percentage of `num_rows` tolerated during `WholeDictionary` encoding
+/// before aborting and falling back to framed encoding (`65%`).
 pub(crate) const WHOLE_DICTIONARY_DISTINCT_PERCENT_MAX: usize = 65;
 
 /// Parquet-style dictionary byte ceiling (`16 MiB`) enforced during `WholeDictionary` encoding once

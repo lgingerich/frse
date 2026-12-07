@@ -287,7 +287,8 @@ fn build_diverse_blocks() -> Vec<TestBlock> {
         let storage: Vec<Vec<u8>> = (0..1300usize)
             .map(|row_idx| {
                 format!(
-                    "https://group{:04}.tenant{:03}.archive.example.org/docs/v2/partition={:02}/file_{row_idx:06}.json",
+                    "https://group{:04}.tenant{:03}.archive.example.org/docs/v2/\
+                     partition={:02}/file_{row_idx:06}.json",
                     row_idx / 8,
                     (row_idx / 8 * 73) % 997,
                     row_idx % 13
@@ -380,7 +381,8 @@ fn columnar_decode_targets_range_indices_and_exact_ra() {
             assert!(block.as_whole_dictionary().is_none());
         }
 
-        // 3. decode_range + copy_validity_range (including non-byte-aligned start bits & 1024-row batches).
+        // 3. decode_range + copy_validity_range (including non-byte-aligned start bits & 1024-row
+        //    batches).
         let ranges = [
             0..0,
             0..1,
@@ -546,7 +548,8 @@ fn whole_dict_export_handles_constant_groups_across_bit_widths() {
         });
     }
     width1_rows.extend(std::iter::repeat_n(b"beta_packed".as_slice(), 20));
-    // Case C: bit_width = 8 (130 distinct values, EVERY 64-row group is Constant -> empty packed_data!).
+    // Case C: bit_width = 8 (130 distinct values, EVERY 64-row group is Constant -> empty
+    // packed_data!).
     let width8_storage: Vec<Vec<u8>> = (0..130usize)
         .map(|entry_idx| format!("constant_group_val_{entry_idx:03}").into_bytes())
         .collect();
@@ -655,7 +658,8 @@ fn decode_row_exact_never_clobbers_trailing_canary_bytes() {
                     buf[expected_bytes.len()..]
                         .iter()
                         .all(|&byte| byte == CANARY),
-                    "{name}: FrseBlock::decode_row_exact clobbered trailing bytes at row {row_id} slack {slack}"
+                    "{name}: FrseBlock::decode_row_exact clobbered trailing bytes at row {row_id} \
+                     slack {slack}"
                 );
 
                 buf.fill(CANARY);
@@ -672,7 +676,8 @@ fn decode_row_exact_never_clobbers_trailing_canary_bytes() {
                     buf[expected_bytes.len()..]
                         .iter()
                         .all(|&byte| byte == CANARY),
-                    "{name}: FrseBlockRef::decode_row_exact clobbered trailing bytes at row {row_id} slack {slack}"
+                    "{name}: FrseBlockRef::decode_row_exact clobbered trailing bytes at row \
+                     {row_id} slack {slack}"
                 );
             }
         }

@@ -653,7 +653,8 @@ impl SkeletonTemplate {
         true
     }
 
-    /// True iff `needle` can appear as a substring of any row matching this skeleton and `alphabet`.
+    /// True iff `needle` can appear as a substring of any row matching this skeleton and
+    /// `alphabet`.
     #[inline]
     #[must_use]
     pub(crate) fn might_contain_substring(&self, needle: &[u8], alphabet: &Alphabet16) -> bool {
@@ -930,7 +931,8 @@ mod tests {
                     let want = slice_contains(row, needle);
                     assert_eq!(
                         got, want,
-                        "nibble16_compressed_contains_simd mismatch at row_len={row_len} (comp={}) needle={:?}",
+                        "nibble16_compressed_contains_simd mismatch at row_len={row_len} \
+                         (comp={}) needle={:?}",
                         packed.len(),
                         std::str::from_utf8(needle)
                     );

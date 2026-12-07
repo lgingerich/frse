@@ -3,10 +3,10 @@
 //!
 //! Submodules:
 //! - [`scalar`]: Single-row SQL-nullable predicates (`byte_len`, `eq`, `ne`, `row_eq`,
-//!   `starts_with`, `ends_with`, `compare_bound`, `lt`, `le`, `gt`, `ge`, `compare_rows`, `contains`) and
-//!   scalar/batch hashing (`hash_row`, `hash_all`, `hash_all_with`).
-//! - [`filter`]: Vectorized 64-bit bitmap filters with selection-mask pushdown (`selection_mask`) and
-//!   SQL three-valued `NULL` semantics across equality, inequality, range, `BETWEEN`, `IN`,
+//!   `starts_with`, `ends_with`, `compare_bound`, `lt`, `le`, `gt`, `ge`, `compare_rows`,
+//!   `contains`) and scalar/batch hashing (`hash_row`, `hash_all`, `hash_all_with`).
+//! - [`filter`]: Vectorized 64-bit bitmap filters with selection-mask pushdown (`selection_mask`)
+//!   and SQL three-valued `NULL` semantics across equality, inequality, range, `BETWEEN`, `IN`,
 //!   prefix, suffix, substring, ASCII case-insensitive, `IS NULL` / `IS NOT NULL`, and pluggable
 //!   [`Collation`](super::Collation) hooks.
 //! - [`prune`]: Block-level zone-map (`value_min`, `value_max`) and radix alphabet/skeleton
@@ -59,7 +59,8 @@ impl FrseBlock {
                         batch_offsets,
                     )
                     .expect(
-                        "batch_start < batch_end <= row_count, so decode_range cannot reject the range",
+                        "batch_start < batch_end <= row_count, so decode_range cannot reject \
+                         the range",
                     );
                     assert_eq!(
                         batch_offsets.len(),

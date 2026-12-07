@@ -5,7 +5,8 @@
 //! - [`mini_block`]: 64-row `O(1)` RLE / bit-packed dictionary ID arrays.
 //! - [`radix`]: 4-bit (`Nibble16`, `SkeletonNibble16`) and 6-bit (`Radix64`) portable-SIMD
 //!   alphabets with optional PFOR sparse exception patching.
-//! - [`symbol`]: Zero-escape `U8` / `U12` phrase dictionary engine (`SymbolTable`, `SeedDictionary`).
+//! - [`symbol`]: Zero-escape `U8` / `U12` phrase dictionary engine (`SymbolTable`,
+//!   `SeedDictionary`).
 
 pub(crate) mod mini_block;
 pub(crate) mod radix;

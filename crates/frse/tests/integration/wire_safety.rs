@@ -487,8 +487,8 @@ fn rejects_oom_and_overflow_bombs() {
         corrupt("anchor table length exceeds what its symbol payload can decode to")
     );
 
-    // 5. WholeDictionary constant-run block with 100_000 identical rows deserializes in O(wire_bytes)
-    //    memory without allocating per-row arrays.
+    // 5. WholeDictionary constant-run block with 100_000 identical rows deserializes in
+    //    O(wire_bytes) memory without allocating per-row arrays.
     let many_identical = vec![b"constant_value".as_slice(); 100_000];
     let block = FrseCodec::default().encode(&many_identical).unwrap();
     assert_eq!(block.anchor_mode(), AnchorMode::WholeDictionary);
@@ -651,7 +651,8 @@ fn rejects_non_canonical_encodings() {
         bad_nibble
     );
 
-    // Direct Nibble16 with PFOR exception sidecar: row 0 = "abc" (normal), row 1 = "N/A" (exception).
+    // Direct Nibble16 with PFOR exception sidecar: row 0 = "abc" (normal), row 1 = "N/A"
+    // (exception).
     let nibble_with_exception = |exception_bytes: &[u8]| {
         let mut alphabet = [0u8; 16];
         alphabet[..3].copy_from_slice(b"abc");
@@ -947,7 +948,8 @@ fn rejects_non_canonical_continuous_u12_stream() {
 }
 
 /// Regression tests for canonical wire validation:
-/// - Reserved `ext_flags` bits (bits `2..=7`, including `0x04`) rejected by both `FrseBlock` and `FrseBlockRef`
+/// - Reserved `ext_flags` bits (bits `2..=7`, including `0x04`) rejected by both `FrseBlock` and
+///   `FrseBlockRef`
 /// - Non-zero trailing padding bits in partial `MiniBlockIds` packed groups rejected
 /// - Non-zero garbage bytes after duplicate in `Alphabet16` / `Alphabet64` rejected
 /// - `SkeletonTemplate` with `var_len == 0` rejected by both `FrseBlock` and `FrseBlockRef`
@@ -1065,7 +1067,8 @@ fn rejects_reserved_ext_flags_and_non_canonical_mini_block_alphabet_skeleton() {
         corrupt("alphabet has non-zero entries after first duplicate")
     );
 
-    // 4. SkeletonTemplate with var_len == 0 rejected by BOTH FrseBlock and FrseBlockRef::from_bytes_trusted.
+    // 4. SkeletonTemplate with var_len == 0 rejected by BOTH FrseBlock and
+    //    FrseBlockRef::from_bytes_trusted.
     let mut zero_var_skeleton = Vec::new();
     push_header(
         &mut zero_var_skeleton,
@@ -1080,7 +1083,8 @@ fn rejects_reserved_ext_flags_and_non_canonical_mini_block_alphabet_skeleton() {
     );
     zero_var_skeleton.extend_from_slice(b"0123456789abcdef"); // valid Alphabet16
     zero_var_skeleton.push(4); // total_len = 4
-    zero_var_skeleton.extend_from_slice(&0b1111u64.to_le_bytes()); // all 4 positions constant -> var_len == 0!
+    // All 4 positions constant, so var_len == 0.
+    zero_var_skeleton.extend_from_slice(&0b1111u64.to_le_bytes());
     zero_var_skeleton.extend_from_slice(b"----");
     push_packed_u32(&mut zero_var_skeleton, &[4]);
     zero_var_skeleton.extend_from_slice(&0u32.to_le_bytes());
@@ -1253,13 +1257,15 @@ fn row_eq_handles_non_canonical_sym_tokenizations() {
 /// Front-coded `WholeDictionary` (`EXT_ANCHOR_FRONT_CODED = 0x04`):
 /// - Roundtrips byte-exact (both raw-suffix and Symbol-compressed-suffix variants) with
 ///   `compressed_bytes() == to_bytes().len()` and full `FrseBlockRef` zero-copy parity
-/// - Rejects `anchor_count < 2`, `lcp > prev_len`/`cur_len`, non-canonical LCP (`prev[lcp] == suf[0]`),
-///   unsorted/duplicate suffixes, and decompression bombs exceeding `DecodeLimits::decoded_bytes_max`.
+/// - Rejects `anchor_count < 2`, `lcp > prev_len`/`cur_len`, non-canonical LCP
+///   (`prev[lcp] == suf[0]`), unsorted/duplicate suffixes, and decompression bombs exceeding
+///   `DecodeLimits::decoded_bytes_max`.
 #[test]
 fn front_coded_whole_dictionary_roundtrip_and_wire_safety() {
     use frse::{DecodeLimits, FrseBlockRef};
 
-    // A. Front-coded raw suffixes (< 128B anchor_data, long shared prefix -> front-coded without Symbol).
+    // A. Front-coded raw suffixes (< 128B anchor_data, long shared prefix -> front-coded without
+    // Symbol).
     let raw_dict_values: &[&[u8]] = &[
         b"https://cdn.example.org/assets/v1/alpha",
         b"https://cdn.example.org/assets/v1/beta",
@@ -1300,7 +1306,8 @@ fn front_coded_whole_dictionary_roundtrip_and_wire_safety() {
     let sym_dict_values: Vec<Vec<u8>> = (0..64)
         .map(|i| {
             format!(
-                "https://storage.example.net/tenant-prod-01/warehouse/events/2026/12/part_{i:04}_payload.parquet"
+                "https://storage.example.net/tenant-prod-01/warehouse/events/2026/12/\
+                 part_{i:04}_payload.parquet"
             )
             .into_bytes()
         })
@@ -1400,7 +1407,8 @@ fn front_coded_whole_dictionary_roundtrip_and_wire_safety() {
         corrupt("front-coded anchor LCP exceeds anchor length")
     );
 
-    // 3. Non-canonical under-reported LCP (`prev = "abx"`, `cur = "aby"`, forged lcp = 1 -> prev[1] == suf[0] == 'b').
+    // 3. Non-canonical under-reported LCP (`prev = "abx"`, `cur = "aby"`, forged lcp = 1 -> prev[1]
+    //    == suf[0] == 'b').
     let non_canon = build_fc_wire(&[3, 3], &[1], b"abxby");
     assert_eq!(
         FrseBlock::from_bytes(&non_canon, &ReadOptions::default()).err(),
@@ -1421,8 +1429,9 @@ fn front_coded_whole_dictionary_roundtrip_and_wire_safety() {
         corrupt("WholeDictionary anchor table is not canonically strictly sorted")
     );
 
-    // 6. Front-coding decompression bomb rejected by DecodeLimits::decoded_bytes_max BEFORE allocation.
-    //    200 anchors of length 250 each (= 50,000 raw anchor bytes) encoded with only ~450 wire bytes!
+    // 6. Front-coding decompression bomb rejected by DecodeLimits::decoded_bytes_max BEFORE
+    //    allocation. 200 anchors of length 250 each (= 50,000 raw anchor bytes) encoded with only
+    //    ~450 wire bytes!
     let mut bomb_lens = vec![250u8; 200];
     bomb_lens[0] = 249;
     let bomb_lcps = vec![249u8; 199];

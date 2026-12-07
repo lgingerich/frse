@@ -44,9 +44,11 @@ pub(crate) const NFA_PATTERN_LEN_MAX: usize = 16;
 /// Packs each symbol's complete Shift-And transition
 /// `(emit, cont_mask, finish_mask, shift, hit_inside)` into one `u64` (fixed-width padded,
 /// zero bounds checks):
-/// - For `needle.len() <= 16`: **100% exact** (`is_exact == true`, zero false positives, zero decoding).
+/// - For `needle.len() <= 16`: **100% exact** (`is_exact == true`, zero false positives, zero
+///   decoding).
 /// - For `needle.len() > 16`: exact filter on the last 16 bytes of `needle`.
-/// - 4-way/8-way chunk fast-skip: `(entry0 | ... | entry7) == 0` skips 8 whole phrases in one check.
+/// - 4-way/8-way chunk fast-skip: `(entry0 | ... | entry7) == 0` skips 8 whole phrases in one
+///   check.
 #[derive(Debug, Clone)]
 pub(crate) struct NfaFilter<'a> {
     nfa_masks: &'a [u64],
@@ -60,7 +62,8 @@ pub(crate) struct NfaFilter<'a> {
 }
 
 impl NfaFilter<'_> {
-    /// True iff `needle.len() <= 16` (meaning an NFA hit guarantees an exact match without decoding).
+    /// True iff `needle.len() <= 16` (meaning an NFA hit guarantees an exact match without
+    /// decoding).
     #[inline(always)]
     #[must_use]
     pub(crate) const fn is_exact(&self) -> bool {
@@ -612,7 +615,8 @@ impl SymbolTable {
         verdicts
     }
 
-    /// Build a homomorphic compressed-symbol Shift-And NFA for compressed-domain `CONTAINS(needle)`.
+    /// Build a homomorphic compressed-symbol Shift-And NFA for compressed-domain
+    /// `CONTAINS(needle)`.
     #[must_use]
     pub(crate) fn build_nfa_filter<'a>(
         &self,

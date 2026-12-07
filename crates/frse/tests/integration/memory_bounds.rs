@@ -1,6 +1,6 @@
 //! Regression tests for bounded memory usage across deserialization, zero-copy `FrseBlockRef`,
-//! caller-sized decode buffers, `WholeDictionary` fallback, chunked `SymbolTable` training, zero-copy
-//! zone maps, and compressed-domain query paths.
+//! caller-sized decode buffers, `WholeDictionary` fallback, chunked `SymbolTable` training,
+//! zero-copy zone maps, and compressed-domain query paths.
 
 use std::ops::Bound;
 
@@ -70,7 +70,8 @@ fn block_ref_zero_copy_total_raw_bytes_and_no_materialization() {
     let whole_dict_rows: Vec<Vec<u8>> = (0..1024)
         .map(|row_idx| {
             format!(
-                "https://cdn.example.org/shared/long_repeated_endpoint_name_number_{:02}/index.html",
+                "https://cdn.example.org/shared/long_repeated_endpoint_name_number_{:02}/\
+                 index.html",
                 row_idx % 32
             )
             .into_bytes()
@@ -131,7 +132,8 @@ fn block_ref_zero_copy_total_raw_bytes_and_no_materialization() {
         }
     }
 
-    // Also verify nullable WholeDictionary blocks stay zero-copy for total_raw_bytes and null_count.
+    // Also verify nullable WholeDictionary blocks stay zero-copy for total_raw_bytes and
+    // null_count.
     let nullable_whole_dict: Vec<Option<&[u8]>> = (0..256)
         .map(|row_idx| {
             if row_idx % 7 == 0 {
@@ -319,7 +321,8 @@ fn whole_dict_sample_trap_falls_back_while_low_cardinality_stays_whole_dict() {
         );
     }
 
-    // 2. Genuine low-cardinality block (32 distinct across 4096 rows) still chooses WholeDictionary.
+    // 2. Genuine low-cardinality block (32 distinct across 4096 rows) still chooses
+    //    WholeDictionary.
     let low_rows: Vec<Vec<u8>> = (0..num_rows)
         .map(|row_idx| {
             format!(
@@ -523,15 +526,16 @@ fn filter_in_huge_needle_and_zone_map_bounds_all_modes() {
 
 #[test]
 fn wire_early_reject_bad_anchors_and_large_whole_dict_dedup() {
-    // 1. Forge a Stride8Prefix block claiming anchor_count = u32::MAX (mismatch vs ceil(num_rows/8)):
-    //    must fail immediately before reading offsets or payload.
+    // 1. Forge a Stride8Prefix block claiming anchor_count = u32::MAX (mismatch vs
+    //    ceil(num_rows/8)): must fail immediately before reading offsets or payload.
     let mut bad_stride = Vec::new();
     bad_stride.extend_from_slice(b"FRSE");
     bad_stride.push(1); // version
     // anchor_mode = Stride8Prefix (1), residual_mode = Raw (5) => flags = 1 | (5 << 4)
     bad_stride.push(1 | (5 << 4));
     bad_stride.push(0); // ext_flags
-    bad_stride.extend_from_slice(&16u32.to_le_bytes()); // num_rows = 16 -> expected anchor_count = 2
+    // num_rows = 16, so the expected anchor_count is 2.
+    bad_stride.extend_from_slice(&16u32.to_le_bytes());
     bad_stride.extend_from_slice(&u32::MAX.to_le_bytes()); // forged anchor_count
     assert_eq!(
         FrseBlock::from_bytes(&bad_stride, &ReadOptions::default()).unwrap_err(),
@@ -555,8 +559,9 @@ fn wire_early_reject_bad_anchors_and_large_whole_dict_dedup() {
         }
     );
 
-    // 3. Large WholeDictionary (> 65_536 anchors) exercises the compact 4 B/entry index-sort dedup path:
-    //    verify valid 70_000-anchor wire succeeds and mutating 1 anchor to duplicate is rejected.
+    // 3. Large WholeDictionary (> 65_536 anchors) exercises the compact 4 B/entry index-sort dedup
+    //    path: verify valid 70_000-anchor wire succeeds and mutating 1 anchor to duplicate is
+    //    rejected.
     let anchor_count = 70_000u32;
     let mut wire = Vec::new();
     wire.extend_from_slice(b"FRSE");
@@ -603,7 +608,8 @@ fn wire_early_reject_bad_anchors_and_large_whole_dict_dedup() {
     assert_eq!(valid_ref.total_raw_bytes().unwrap(), anchor_count * 5);
     assert!(!valid_ref.is_materialized());
 
-    // Overwrite the last anchor with the first anchor ("00000") -> unsorted/duplicate must be rejected.
+    // Overwrite the last anchor with the first anchor ("00000") -> unsorted/duplicate must be
+    // rejected.
     let last_offset = anchor_data_start + (anchor_count as usize - 1) * 5;
     wire[last_offset..last_offset + 5].copy_from_slice(b"00000");
     assert_eq!(
@@ -688,7 +694,8 @@ fn read_options_and_decode_limits_reject_bombs_and_enforce_boundaries() {
     let parsed_bomb = FrseBlock::from_bytes(&bomb, &exact_ok).unwrap();
     assert_eq!(parsed_bomb.total_raw_bytes(), expected_raw);
 
-    // 2. Framed blocks (Direct, Stride8Prefix, PrefixDictionary) enforce exact row and byte boundaries.
+    // 2. Framed blocks (Direct, Stride8Prefix, PrefixDictionary) enforce exact row and byte
+    //    boundaries.
     let codec = FrseCodec::with_config(CodecConfig::default().with_checksum(true));
     let framed_rows: Vec<Vec<u8>> = (0..512)
         .map(|row_idx| {
