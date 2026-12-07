@@ -670,15 +670,16 @@ mod tests {
             mask[usize::from(byte >> 6)] |= 1 << (byte & 63);
         }
         let alphabet = Alphabet64::from_mask(mask);
+        let sizes = |ceiling: usize| PforSizes {
+            total_raw_bytes: narrow(total_raw_bytes),
+            payload_estimate: 0,
+            meta_bytes: narrow(Alphabet64::WIRE_LEN),
+            ceiling_bytes: narrow(ceiling),
+        };
         let encoded = |ceiling: usize| {
             encode_with_pfor_exceptions(
                 &source,
-                &PforSizes {
-                    total_raw_bytes: narrow(total_raw_bytes),
-                    payload_estimate: 0,
-                    meta_bytes: narrow(Alphabet64::WIRE_LEN),
-                    ceiling_bytes: narrow(ceiling),
-                },
+                &sizes(ceiling),
                 |row| alphabet.covers(row),
                 |row, out| alphabet.encode(row, out),
             )
@@ -692,7 +693,7 @@ mod tests {
             payload.len() - 32 + 64 + exceptions.map_or(0, |exception| exception.wire_len());
         for ceiling in exact - 3..=exact + 3 {
             assert_eq!(
-                radix64_beats_ceiling(&source, total_raw_bytes, ceiling, &alphabet),
+                radix64_beats_ceiling(&source, &sizes(ceiling), &alphabet),
                 encoded(ceiling).is_some(),
                 "ceiling {ceiling}, exact wire {exact}"
             );

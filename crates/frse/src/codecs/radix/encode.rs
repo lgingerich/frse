@@ -138,19 +138,18 @@ impl ExceptionBudget {
 }
 
 /// Exact wire-byte check determining whether `Radix64` with `alphabet` fits within the PFOR
-/// exception budget and strictly beats `ceiling_bytes`, without allocating the payload.
+/// exception budget and strictly beats `sizes.ceiling_bytes`, without allocating the payload.
 ///
-/// Returns `true` exactly when [`encode_with_pfor_exceptions`] with the same inputs (and the
-/// alphabet's [`Alphabet64::WIRE_LEN`] as `meta_bytes`) returns `Some`. Only the exception row
-/// ids and offsets are collected (at most `valid_count / 16` entries) so their packed sizes are
-/// exact.
+/// Returns `true` exactly when [`encode_with_pfor_exceptions`] with the same `rows` and `sizes`
+/// (`payload_estimate` only presizes, so it is ignored here) returns `Some`. Only the exception
+/// row ids and offsets are collected (at most `valid_count / 16` entries) so their packed sizes
+/// are exact.
 pub(crate) fn radix64_beats_ceiling<'a, R: RowSource<'a>>(
     rows: &R,
-    total_raw_bytes: usize,
-    ceiling_bytes: usize,
+    sizes: &PforSizes,
     alphabet: &Alphabet64,
 ) -> bool {
-    let budget = ExceptionBudget::new(rows, narrow(total_raw_bytes));
+    let budget = ExceptionBudget::new(rows, sizes.total_raw_bytes);
     let mut payload_bytes = 0usize;
     let mut exception_ids = Vec::new();
     let mut exception_offsets = Vec::new();
@@ -181,7 +180,7 @@ pub(crate) fn radix64_beats_ceiling<'a, R: RowSource<'a>>(
     } else {
         RadixExceptions::wire_len_of(&exception_ids, &exception_offsets, exception_data_bytes)
     };
-    payload_bytes + Alphabet64::WIRE_LEN + exception_wire < ceiling_bytes
+    narrow::<u64, _>(payload_bytes + exception_wire) + sizes.meta_bytes < sizes.ceiling_bytes
 }
 
 /// Encode `rows` into a uniform radix payload with optional PFOR sparse exceptions.

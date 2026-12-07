@@ -390,13 +390,9 @@ impl FrseBlockArrowExt for FrseBlock {
         let mut offsets = Vec::new();
         self.decode_range(range.clone(), &mut data, &mut offsets)?;
         let offset_buffer = u32_offsets_to_i32(offsets, data.len())?;
-        let mut validity_bytes = Vec::new();
-        let has_nulls = self.copy_validity_range(range.clone(), &mut validity_bytes)?;
-        let nulls = if has_nulls {
-            build_arrow_nulls(Some(&validity_bytes), range.len())
-        } else {
-            None
-        };
+        let nulls = exported_nulls(range.len(), |validity_bytes| {
+            self.copy_validity_range(range.clone(), validity_bytes)
+        })?;
         Ok(StringArray::try_new(
             offset_buffer,
             Buffer::from_vec(data),
@@ -423,13 +419,9 @@ impl FrseBlockArrowExt for FrseBlock {
             self.decode_range(range.clone(), &mut data, &mut offsets)?;
             flat_views(data, &offsets)?
         };
-        let mut validity_bytes = Vec::new();
-        let has_nulls = self.copy_validity_range(range.clone(), &mut validity_bytes)?;
-        let nulls = if has_nulls {
-            build_arrow_nulls(Some(&validity_bytes), range.len())
-        } else {
-            None
-        };
+        let nulls = exported_nulls(range.len(), |validity_bytes| {
+            self.copy_validity_range(range.clone(), validity_bytes)
+        })?;
         Ok(StringViewArray::try_new(
             ScalarBuffer::from(raw_views),
             buffers,
@@ -442,13 +434,9 @@ impl FrseBlockArrowExt for FrseBlock {
         let mut offsets = Vec::new();
         self.decode_indices(indices, &mut data, &mut offsets)?;
         let offset_buffer = u32_offsets_to_i32(offsets, data.len())?;
-        let mut validity_bytes = Vec::new();
-        let has_nulls = self.copy_validity_indices(indices, &mut validity_bytes)?;
-        let nulls = if has_nulls {
-            build_arrow_nulls(Some(&validity_bytes), indices.len())
-        } else {
-            None
-        };
+        let nulls = exported_nulls(indices.len(), |validity_bytes| {
+            self.copy_validity_indices(indices, validity_bytes)
+        })?;
         Ok(StringArray::try_new(
             offset_buffer,
             Buffer::from_vec(data),
@@ -468,13 +456,9 @@ impl FrseBlockArrowExt for FrseBlock {
             self.decode_indices(indices, &mut data, &mut offsets)?;
             flat_views(data, &offsets)?
         };
-        let mut validity_bytes = Vec::new();
-        let has_nulls = self.copy_validity_indices(indices, &mut validity_bytes)?;
-        let nulls = if has_nulls {
-            build_arrow_nulls(Some(&validity_bytes), indices.len())
-        } else {
-            None
-        };
+        let nulls = exported_nulls(indices.len(), |validity_bytes| {
+            self.copy_validity_indices(indices, validity_bytes)
+        })?;
         Ok(StringViewArray::try_new(
             ScalarBuffer::from(raw_views),
             buffers,
@@ -674,6 +658,21 @@ fn extract_arrow_validity(nulls: Option<&NullBuffer>, len: usize) -> Option<Vec<
         }
     }
     Some(packed)
+}
+
+/// Arrow nulls for `len` exported rows: `copy_validity` writes their validity bits into a
+/// scratch bitmap and reports whether any of them is NULL.
+fn exported_nulls(
+    len: usize,
+    copy_validity: impl FnOnce(&mut Vec<u8>) -> Result<bool, CodecError>,
+) -> Result<Option<NullBuffer>, CodecError> {
+    let mut validity_bytes = Vec::new();
+    let has_nulls = copy_validity(&mut validity_bytes)?;
+    Ok(if has_nulls {
+        build_arrow_nulls(Some(&validity_bytes), len)
+    } else {
+        None
+    })
 }
 
 fn build_arrow_nulls(validity: Option<&[u8]>, len: usize) -> Option<NullBuffer> {

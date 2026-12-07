@@ -21,7 +21,7 @@ use crate::codecs::symbol::{SeedDictionary, SymbolEncoder, SymbolScratchSlot, Sy
 use crate::config::RESIDUAL_PADDING_BYTES;
 use crate::util::input::RowSource;
 use crate::util::wire::packed_u32_lens_wire_len;
-use crate::util::{narrow, shrink_if_oversized, u64_to_usize};
+use crate::util::{narrow, shrink_if_oversized};
 
 /// Selected symbol dictionary & encoder (either a borrowed external [`SeedDictionary`] or a
 /// freshly trained per-block dictionary).
@@ -306,9 +306,7 @@ pub(super) fn try_encode_radix4<'a, R: RowSource<'a>>(
 /// Encode `rows` as uniform `Radix64` with a pre-refined [`Alphabet64`] alphabet.
 fn encode_radix64_with_alphabet<'a, R: RowSource<'a>>(
     rows: &R,
-    total_raw_bytes: usize,
-    payload_estimate: usize,
-    ceiling_bytes: usize,
+    sizes: &PforSizes,
     alphabet: Box<Alphabet64>,
 ) -> Option<ResidualData> {
     let RadixEncoded {
@@ -317,12 +315,7 @@ fn encode_radix64_with_alphabet<'a, R: RowSource<'a>>(
         exceptions,
     } = encode_with_pfor_exceptions(
         rows,
-        &PforSizes {
-            total_raw_bytes: narrow(total_raw_bytes),
-            payload_estimate: narrow(payload_estimate),
-            meta_bytes: narrow(Alphabet64::WIRE_LEN),
-            ceiling_bytes: narrow(ceiling_bytes),
-        },
+        sizes,
         |row| alphabet.covers(row),
         |row, out| alphabet.encode(row, out),
     )?;
@@ -357,13 +350,13 @@ pub(super) fn try_encode_radix64<'a, R: RowSource<'a>>(
         return None;
     }
     let alphabet = refine_radix64_alphabet(candidate, rows);
-    encode_radix64_with_alphabet(
-        rows,
-        total_raw_bytes,
-        u64_to_usize(payload_estimate),
-        ceiling_bytes,
-        alphabet,
-    )
+    let sizes = PforSizes {
+        total_raw_bytes: narrow(total_raw_bytes),
+        payload_estimate,
+        meta_bytes: narrow(Alphabet64::WIRE_LEN),
+        ceiling_bytes: narrow(ceiling_bytes),
+    };
+    encode_radix64_with_alphabet(rows, &sizes, alphabet)
 }
 
 /// How residuals relate to their rows, which decides whether `Raw` residuals store offsets.
@@ -415,17 +408,15 @@ pub(super) fn encode_symbol_or_radix64_or_raw<'a, R: RowSource<'a>>(
         // Check exact Radix64 wire cost with zero allocations so we can drop `best_symbol` BEFORE
         // allocating the winning Radix64 buffers (avoiding holding both payloads simultaneously).
         let alphabet = refine_radix64_alphabet(candidate, residuals);
-        if radix64_beats_ceiling(residuals, total_residual_bytes, ceiling, &alphabet) {
+        let sizes = PforSizes {
+            total_raw_bytes: narrow(total_residual_bytes),
+            payload_estimate: narrow((total_residual_bytes * 6).div_ceil(8)),
+            meta_bytes: narrow(Alphabet64::WIRE_LEN),
+            ceiling_bytes: narrow(ceiling),
+        };
+        if radix64_beats_ceiling(residuals, &sizes, &alphabet) {
             drop(best_symbol);
-            let payload_estimate = (total_residual_bytes * 6).div_ceil(8);
-            return encode_radix64_with_alphabet(
-                residuals,
-                total_residual_bytes,
-                payload_estimate,
-                ceiling,
-                alphabet,
-            )
-            .expect(
+            return encode_radix64_with_alphabet(residuals, &sizes, alphabet).expect(
                 "radix64_beats_ceiling computes the exact size encode_with_pfor_exceptions checks",
             );
         }

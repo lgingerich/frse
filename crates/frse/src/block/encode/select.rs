@@ -776,12 +776,9 @@ fn estimate_whole_dictionary_wire(
     prefilter: &WholeDictionaryPrefilter,
     scratch: Option<&mut SymbolScratchSlot>,
 ) -> usize {
-    let WholeDictionaryPrefilter {
-        distinct_estimate,
-        unique_bytes_estimate,
-        mini_ids_wire,
-        ..
-    } = *prefilter;
+    let distinct_estimate = u64_to_usize(prefilter.distinct_estimate);
+    let unique_bytes_estimate = u64_to_usize(prefilter.unique_bytes_estimate);
+    let mini_ids_wire = u64_to_usize(prefilter.mini_ids_wire);
     let empty_residual = ResidualEstimate::without_symbol(0);
 
     // Sort the unique sample (`<= 512` refs) to conservatively estimate front-coding LCP savings
@@ -1017,11 +1014,11 @@ fn estimate_prefix_dictionary_wire(
 #[derive(Clone, Copy)]
 struct WholeDictionaryPrefilter {
     /// Distinct values, counting the empty anchor NULL rows map to.
-    distinct_estimate: usize,
-    unique_bytes_estimate: usize,
-    mini_ids_wire: usize,
+    distinct_estimate: u64,
+    unique_bytes_estimate: u64,
+    mini_ids_wire: u64,
     /// Decoded dictionary bytes plus mini-block id wire bytes.
-    whole_dictionary_ram: usize,
+    whole_dictionary_ram: u64,
 }
 
 fn estimate_whole_dictionary_prefilter(sample: &AnchorSample<'_>) -> WholeDictionaryPrefilter {
@@ -1064,10 +1061,10 @@ fn estimate_whole_dictionary_prefilter(sample: &AnchorSample<'_>) -> WholeDictio
                 .round(),
         );
     WholeDictionaryPrefilter {
-        distinct_estimate,
-        unique_bytes_estimate,
-        mini_ids_wire,
-        whole_dictionary_ram: unique_bytes_estimate + mini_ids_wire,
+        distinct_estimate: narrow(distinct_estimate),
+        unique_bytes_estimate: narrow(unique_bytes_estimate),
+        mini_ids_wire: narrow(mini_ids_wire),
+        whole_dictionary_ram: narrow(unique_bytes_estimate + mini_ids_wire),
     }
 }
 
@@ -1113,7 +1110,7 @@ pub(super) fn select_anchor_mode<'a>(
     // (`< sampled_valid_count`).
     if allow_whole_dictionary
         && sample.unique_rows.len() < sample.sampled_valid_count as usize
-        && prefilter.whole_dictionary_ram * 4 <= total_raw_estimate
+        && u64_to_usize(prefilter.whole_dictionary_ram) * 4 <= total_raw_estimate
     {
         return AnchorChoice::WholeDictionary;
     }
@@ -1162,10 +1159,11 @@ fn select_anchor_mode_whole_dictionary_viable(
     total_raw_estimate: usize,
 ) -> bool {
     let row_count = sample.row_count();
+    let distinct_estimate = u64_to_usize(prefilter.distinct_estimate);
     sample.unique_rows.len() < sample.sampled_slots as usize
-        && prefilter.distinct_estimate < row_count
-        && (prefilter.whole_dictionary_ram * 100 <= total_raw_estimate * 65
-            || prefilter.distinct_estimate * 2 <= row_count)
+        && distinct_estimate < row_count
+        && (u64_to_usize(prefilter.whole_dictionary_ram) * 100 <= total_raw_estimate * 65
+            || distinct_estimate * 2 <= row_count)
 }
 
 /// `Stride8Prefix` is viable when the sample's shared 8-row prefixes outweigh their prefix-length

@@ -17,7 +17,7 @@ use crate::codecs::symbol::{
 use crate::config::DECODE_BUFFER_PADDING;
 use crate::errors::RowError;
 use crate::util::bitmap::{ActiveRows, set_bit};
-use crate::util::narrow;
+use crate::util::{narrow, u64_to_usize};
 
 /// Maximum needle count for linear `IN` membership probing before building a `HashSet`.
 const LINEAR_IN_NEEDLES_MAX: usize = 8;
@@ -51,8 +51,8 @@ impl<'a> NeedleLookup<'a> {
 /// Length range of an `IN` needle set, for rejecting rows by length before decoding.
 #[derive(Clone, Copy)]
 struct NeedleLenBounds {
-    len_min: usize,
-    len_max: usize,
+    len_min: u64,
+    len_max: u64,
     /// Whether the set contains the empty needle.
     has_empty: bool,
 }
@@ -60,7 +60,7 @@ struct NeedleLenBounds {
 impl NeedleLenBounds {
     fn new(needles: &[&[u8]]) -> Self {
         let mut bounds = Self {
-            len_min: usize::MAX,
+            len_min: u64::MAX,
             len_max: 0,
             has_empty: false,
         };
@@ -68,10 +68,17 @@ impl NeedleLenBounds {
             if needle.is_empty() {
                 bounds.has_empty = true;
             }
-            bounds.len_min = bounds.len_min.min(needle.len());
-            bounds.len_max = bounds.len_max.max(needle.len());
+            let needle_len = narrow(needle.len());
+            bounds.len_min = bounds.len_min.min(needle_len);
+            bounds.len_max = bounds.len_max.max(needle_len);
         }
         bounds
+    }
+
+    /// `(len_min, len_max)` widened once for per-row length checks; `len_min > len_max` for an
+    /// empty set, so every row falls outside.
+    fn len_range(self) -> (usize, usize) {
+        (u64_to_usize(self.len_min), u64_to_usize(self.len_max))
     }
 }
 
@@ -401,11 +408,8 @@ impl FrseBlock {
         active_rows: ActiveRows<'_>,
         output_bitmap: &mut [u64],
     ) {
-        let NeedleLenBounds {
-            len_min,
-            len_max,
-            has_empty,
-        } = needle_set.len_bounds;
+        let NeedleLenBounds { has_empty, .. } = needle_set.len_bounds;
+        let (len_min, len_max) = needle_set.len_bounds.len_range();
         let mut row_buffer = Vec::new();
         active_rows.for_each(|row_index| {
             let row_byte_len = row_len(row_out_offsets, row_index);
@@ -438,11 +442,8 @@ impl FrseBlock {
             payload,
             ..
         } = stream;
-        let NeedleLenBounds {
-            len_min,
-            len_max,
-            has_empty,
-        } = needle_set.len_bounds;
+        let NeedleLenBounds { has_empty, .. } = needle_set.len_bounds;
+        let (len_min, len_max) = needle_set.len_bounds.len_range();
         let lookup = &needle_set.lookup;
         let verdicts = symbol_table.build_in_verdicts(needle_set.needles);
         let current_row_len = Cell::new(0usize);
@@ -545,9 +546,7 @@ fn filter_in_direct_raw(
     active_rows: ActiveRows<'_>,
     output_bitmap: &mut [u64],
 ) {
-    let NeedleLenBounds {
-        len_min, len_max, ..
-    } = needle_set.len_bounds;
+    let (len_min, len_max) = needle_set.len_bounds.len_range();
     active_rows.for_each(|row_index| {
         let row_byte_len = row_len(rows.row_out_offsets, row_index);
         if row_byte_len >= len_min && row_byte_len <= len_max {
