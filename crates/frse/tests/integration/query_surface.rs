@@ -607,6 +607,51 @@ fn all_sql_filter_operators_and_in_mask_pushdown() {
     assert_eq!(bitmap, [0b111_000]);
 }
 
+/// `filter_in` gives the same rows at every needle count, so its lookup tiers (a linear scan up
+/// to 16 needles, sorted binary search up to 64, then a hash set) agree with each other and with
+/// a naive scan on every block layout. Each list mixes rows of the block with absent needles of
+/// equal and differing lengths, and every count past a tier limit is tested.
+#[test]
+fn filter_in_agrees_across_needle_counts() {
+    for (name, block, expected) in build_query_blocks() {
+        let mut present: Vec<&[u8]> = expected.iter().filter_map(Option::as_deref).collect();
+        present.sort_unstable();
+        present.dedup();
+        let absent: Vec<Vec<u8>> = present
+            .iter()
+            .map(|row| {
+                let mut changed = row.to_vec();
+                changed.push(b'~');
+                changed
+            })
+            .collect();
+        let mut bitmap = Vec::new();
+        for count in [2, 8, 9, 16, 17, 32, 64, 65, 200] {
+            // Alternate rows of the block with absent needles, spreading over the whole block.
+            let needles: Vec<&[u8]> = (0..count)
+                .map(|index| {
+                    let spread = index * present.len() / count;
+                    if index % 2 == 0 {
+                        present[spread]
+                    } else {
+                        absent[spread].as_slice()
+                    }
+                })
+                .collect();
+            block
+                .filter_in(&needles, None, &mut bitmap)
+                .expect("no selection mask is passed");
+            assert_bitmap_masked(
+                &expected,
+                None,
+                &bitmap,
+                |row| needles.contains(&row),
+                &format!("{name}/in/{count}"),
+            );
+        }
+    }
+}
+
 /// Block-level pruning (`value_min`, `value_max`, `might_contain*`): ZERO false negatives across
 /// all blocks (including dirty PFOR radix and nullable blocks) plus verified positive pruning via
 /// zone maps and `Alphabet16`/`Alphabet64` character sets.

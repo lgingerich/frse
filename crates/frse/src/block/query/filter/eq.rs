@@ -1,6 +1,7 @@
 //! Equality, inequality, and set membership filters (`=`, `!=`, `IN`).
 
 use std::cell::Cell;
+use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::ops::RangeInclusive;
 
@@ -11,6 +12,7 @@ use crate::block::{
     AnchorTable, BlockData, FrseBlock, PackedResidual, PrefixIndex, RadixResidual, ResidualData,
     ResidualMode, SkeletonResidual, raw_row_span, row_len, skeleton_row_span,
 };
+use crate::codecs::mini_block::MiniBlockIds;
 use crate::codecs::radix::PackedAlphabet;
 use crate::codecs::symbol::{
     SymbolStream, TokenVerdicts, VERDICT_SCRATCH, Verdict, scan_symbol_verdicts,
@@ -22,21 +24,73 @@ use crate::util::bitmap::{ActiveRows, set_bit};
 use crate::util::scratch::{ROW_SCRATCH, with_scratch};
 use crate::util::{narrow, u64_to_usize};
 
-/// Maximum needle count for linear `IN` membership probing before building a `HashSet`.
+/// Maximum needle count for linear `IN` membership probing before sorting the needles.
 const LINEAR_IN_NEEDLES_MAX: usize = 8;
+/// Maximum needle count for the sorted binary-search tier before building a `HashSet`.
+///
+/// Measured with `cargo bench --bench frse -- apis` (P10.09): against SipHash, the sorted tier is
+/// +6% to +131% at 16, 32, and 64 needles on every synthetic regime at 1 MiB and 4 KiB blocks,
+/// except 3_UnsortedUrls at 64 needles and 1 MiB (-2%, noise). The P10.02 measurement put a
+/// sorted lookup 24-37% behind hashing at 200 needles, so larger lists keep the `HashSet`.
+const SORTED_IN_NEEDLES_MAX: usize = 64;
 
-/// Zero-allocation linear probe for tiny `IN` lists, switching to `HashSet` above
-/// `LINEAR_IN_NEEDLES_MAX`.
+/// A needle in the sorted tier, ordered by `key` (its length, then its last 8 bytes) and then by
+/// its bytes, so most probes end at one integer compare. The key takes the last bytes because
+/// rows often share a prefix (URLs, paths, keys) and their tails tell them apart; it measured
+/// up to 36% faster than the first 8 bytes on such regimes, and either one beats comparing
+/// slices (up to 50% on equal-length hex ids).
+#[derive(Clone, Copy)]
+struct SortedNeedle<'a> {
+    key: u128,
+    bytes: &'a [u8],
+}
+
+impl<'a> SortedNeedle<'a> {
+    const EMPTY: Self = Self { key: 0, bytes: &[] };
+
+    fn new(bytes: &'a [u8]) -> Self {
+        let mut tail = [0u8; 8];
+        let tail_len = bytes.len().min(tail.len());
+        tail[..tail_len].copy_from_slice(&bytes[bytes.len() - tail_len..]);
+        let len: u64 = narrow(bytes.len());
+        Self {
+            key: (u128::from(len) << 64) | u128::from(u64::from_be_bytes(tail)),
+            bytes,
+        }
+    }
+
+    /// A total order consistent with byte equality: equal bytes give equal keys.
+    fn order(&self, other: &Self) -> Ordering {
+        self.key
+            .cmp(&other.key)
+            .then_with(|| self.bytes.cmp(other.bytes))
+    }
+}
+
+/// Stack storage for the sorted tier, filled only when a list needs it.
+type SortedStorage<'a> = Option<[SortedNeedle<'a>; SORTED_IN_NEEDLES_MAX]>;
+
+/// Membership lookup for an `IN` list, by size: a linear probe for tiny lists, binary search
+/// over the needles sorted on the stack for mid-size lists, and a `HashSet` above that.
 enum NeedleLookup<'a> {
     Linear(&'a [&'a [u8]]),
+    Sorted(&'a [SortedNeedle<'a>]),
     Hash(HashSet<&'a [u8]>),
 }
 
 impl<'a> NeedleLookup<'a> {
     #[inline]
-    fn new(needles: &'a [&'a [u8]]) -> Self {
+    fn new(needles: &'a [&'a [u8]], storage: &'a mut SortedStorage<'a>) -> Self {
         if needles.len() <= LINEAR_IN_NEEDLES_MAX {
             Self::Linear(needles)
+        } else if needles.len() <= SORTED_IN_NEEDLES_MAX {
+            let sorted =
+                &mut storage.insert([SortedNeedle::EMPTY; SORTED_IN_NEEDLES_MAX])[..needles.len()];
+            for (slot, &needle) in sorted.iter_mut().zip(needles) {
+                *slot = SortedNeedle::new(needle);
+            }
+            sorted.sort_unstable_by(SortedNeedle::order);
+            Self::Sorted(sorted)
         } else {
             Self::Hash(needles.iter().copied().collect())
         }
@@ -46,6 +100,12 @@ impl<'a> NeedleLookup<'a> {
     fn contains(&self, value: &[u8]) -> bool {
         match self {
             Self::Linear(slice) => slice.contains(&value),
+            Self::Sorted(sorted) => {
+                let probe = SortedNeedle::new(value);
+                sorted
+                    .binary_search_by(|needle| needle.order(&probe))
+                    .is_ok()
+            }
             Self::Hash(set) => set.contains(value),
         }
     }
@@ -103,10 +163,10 @@ struct NeedleSet<'a> {
 }
 
 impl<'a> NeedleSet<'a> {
-    fn new(needles: &'a [&'a [u8]]) -> Self {
+    fn new(needles: &'a [&'a [u8]], storage: &'a mut SortedStorage<'a>) -> Self {
         Self {
             needles,
-            lookup: NeedleLookup::new(needles),
+            lookup: NeedleLookup::new(needles, storage),
             len_bounds: NeedleLenBounds::new(needles),
         }
     }
@@ -345,17 +405,12 @@ impl FrseBlock {
         if needles.len() == 1 {
             return self.filter_eq(needles[0], selection_mask, output_bitmap);
         }
-        let needle_set = NeedleSet::new(needles);
+        let mut sorted_storage = None;
+        let needle_set = NeedleSet::new(needles, &mut sorted_storage);
         let lookup = &needle_set.lookup;
         let (prefix, row_out_offsets, residuals) = match &self.data {
             BlockData::WholeDictionary { anchors, ids, .. } => {
-                broadcast_whole_dictionary_hits(
-                    anchors,
-                    ids,
-                    active_rows,
-                    output_bitmap,
-                    |anchor_slice| lookup.contains(anchor_slice),
-                );
+                filter_in_whole_dictionary(anchors, ids, lookup, active_rows, output_bitmap);
                 return Ok(());
             }
             BlockData::Framed {
@@ -537,6 +592,27 @@ fn filter_eq_direct_packed<A: PackedAlphabet>(
     patch_filter_exceptions(exceptions, active_rows, output_bitmap, |raw| raw == needle);
 }
 
+/// `WholeDictionary` `IN`: look each anchor up once and broadcast the hits to its rows.
+fn filter_in_whole_dictionary(
+    anchors: &AnchorTable,
+    ids: &MiniBlockIds,
+    lookup: &NeedleLookup<'_>,
+    active_rows: ActiveRows<'_>,
+    output_bitmap: &mut [u64],
+) {
+    // The linear tier probes its list directly: matching on the tier inside the per-anchor
+    // predicate cost tiny lists ~8% on 4 KiB blocks.
+    if let NeedleLookup::Linear(list) = lookup {
+        broadcast_whole_dictionary_hits(anchors, ids, active_rows, output_bitmap, |anchor| {
+            list.contains(&anchor)
+        });
+    } else {
+        broadcast_whole_dictionary_hits(anchors, ids, active_rows, output_bitmap, |anchor| {
+            lookup.contains(anchor)
+        });
+    }
+}
+
 /// The raw rows of a `Direct` `Raw` block: each row's payload span comes from `offsets`, or from
 /// `row_out_offsets` when rows are stored back to back.
 #[derive(Clone, Copy)]
@@ -649,4 +725,41 @@ fn filter_eq_direct_skeleton(
         });
     }
     patch_filter_exceptions(exceptions, active_rows, output_bitmap, |raw| raw == needle);
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    /// Needles from a two-letter head and one of three tails, so that duplicates, equal lengths,
+    /// and equal sort keys (same length and last 8 bytes, different head) are common.
+    fn needle() -> impl Strategy<Value = Vec<u8>> {
+        (
+            prop::collection::vec(b'a'..=b'b', 0..4),
+            prop::sample::select(vec![&b""[..], b"-suffix8", b"-suffix9"]),
+        )
+            .prop_map(|(head, tail)| [head.as_slice(), tail].concat())
+    }
+
+    proptest! {
+        /// Every tier (linear, sorted, hashed) answers membership exactly like a linear scan,
+        /// for each needle count from empty up past the sorted tier's limit.
+        #[test]
+        fn needle_lookup_tiers_agree_with_a_linear_scan(
+            needles in prop::collection::vec(needle(), 0..SORTED_IN_NEEDLES_MAX + 8),
+            probes in prop::collection::vec(needle(), 0..16),
+        ) {
+            let needle_refs: Vec<&[u8]> = needles.iter().map(Vec::as_slice).collect();
+            for count in 0..=needle_refs.len() {
+                let subset = &needle_refs[..count];
+                let mut storage = None;
+                let lookup = NeedleLookup::new(subset, &mut storage);
+                for probe in probes.iter().map(Vec::as_slice).chain(needle_refs.iter().copied()) {
+                    prop_assert_eq!(lookup.contains(probe), subset.contains(&probe));
+                }
+            }
+        }
+    }
 }
