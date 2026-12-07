@@ -5,6 +5,20 @@ use crate::config::BLOCK_ROWS_MAX;
 use crate::util::narrow;
 use crate::util::wire::WireSink;
 
+/// Multiplier for 32-bit Fibonacci (multiplicative) hashing: Knuth's `2_654_435_761`, a prime
+/// near `2^32 / φ`. Multiplying by it spreads every key bit into the high bits of the product,
+/// so hash tables take their slot index from the top bits.
+pub(crate) const FIBONACCI_HASH_MULTIPLIER: u32 = 0x9E37_79B1;
+
+/// Longest needle [`find_substring_position`] scans with a first/last-byte prefilter instead of
+/// Two-Way search, whose setup (two maximal-suffix scans of the needle) costs more than it saves
+/// on needles this short.
+const SUBSTRING_PREFILTER_LEN_MAX: usize = 4;
+
+/// [`SUBSTRING_PREFILTER_LEN_MAX`] for [`ascii_contains_ignore_case`]: case-folding every needle
+/// byte makes its Two-Way setup costlier, so the prefilter scan covers longer needles.
+const ASCII_CI_SUBSTRING_PREFILTER_LEN_MAX: usize = 8;
+
 /// Fast 8-byte word-wise longest common prefix length.
 #[inline]
 #[must_use]
@@ -264,7 +278,9 @@ impl ByteNormalizer for AsciiLowerByte {
 #[inline]
 fn two_way_suffix_max<N: ByteNormalizer>(needle: &[u8], reverse: bool) -> (usize, usize) {
     let needle_len = needle.len();
-    let mut suffix_max = usize::MAX; // represents -1
+    // The maximal suffix starts at `suffix_max + 1`, so -1 (stored as `usize::MAX`) means the
+    // whole needle; the `wrapping_add` and `wrapping_sub` calls below read it as -1.
+    let mut suffix_max = usize::MAX;
     let mut candidate = 0usize;
     let mut offset = 1usize;
     let mut period = 1usize;
@@ -438,7 +454,7 @@ pub(crate) fn find_substring_position(haystack: &[u8], needle: &[u8]) -> Option<
     if needle_len == 1 {
         return haystack.iter().position(|&byte| byte == first_byte);
     }
-    if needle_len <= 4 {
+    if needle_len <= SUBSTRING_PREFILTER_LEN_MAX {
         let last_byte = needle[needle_len - 1];
         let position_max = haystack.len() - needle_len;
         for position in 0..=position_max {
@@ -503,7 +519,7 @@ pub(crate) fn ascii_contains_ignore_case(haystack: &[u8], needle: &[u8]) -> bool
             .iter()
             .any(|&byte| byte.to_ascii_lowercase() == first_lower);
     }
-    if needle_len <= 8 {
+    if needle_len <= ASCII_CI_SUBSTRING_PREFILTER_LEN_MAX {
         let last_lower = needle[needle_len - 1].to_ascii_lowercase();
         let position_max = haystack.len() - needle_len;
         for position in 0..=position_max {

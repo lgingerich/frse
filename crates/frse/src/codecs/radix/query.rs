@@ -2,7 +2,7 @@
 
 use fearless_simd::{Simd, prelude::*, u8x16};
 
-use super::Alphabet16;
+use super::{Alphabet16, NIBBLE_DIGIT_MASK};
 
 /// Precomputed SIMD byte-pair patterns for compressed-domain `Nibble16` substring pre-filtering.
 #[derive(Clone, Copy)]
@@ -125,7 +125,7 @@ pub(crate) fn nibble16_compressed_contains(
     for position in 0..=position_max {
         let byte = compressed[position >> 1];
         let nibble = if (position & 1) == 0 {
-            byte & 0x0F
+            byte & NIBBLE_DIGIT_MASK
         } else {
             byte >> 4
         };
@@ -135,7 +135,7 @@ pub(crate) fn nibble16_compressed_contains(
                 let char_position = position + offset;
                 let packed_byte = compressed[char_position >> 1];
                 let current_nibble = if (char_position & 1) == 0 {
-                    packed_byte & 0x0F
+                    packed_byte & NIBBLE_DIGIT_MASK
                 } else {
                     packed_byte >> 4
                 };

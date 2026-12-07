@@ -472,6 +472,10 @@ impl FrseBlockArrowExt for FrseBlock {
 // INTERNAL HELPERS
 // ================================================================================================
 
+/// Longest value a 16-byte Arrow view stores inline: after the 4-byte length, the other 12 bytes
+/// hold the value itself, while a longer value uses them for a 4-byte prefix, buffer index, and
+/// offset. Fixed by the Arrow columnar format's "Variable-size Binary View Layout"
+/// (`arrow_data::MAX_INLINE_VIEW_LEN`, not a dependency here).
 const VIEW_INLINE_LEN_MAX: usize = 12;
 
 /// View of `data[range]` in Arrow buffer 0 (every view array here has at most one data buffer);

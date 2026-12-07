@@ -1,4 +1,4 @@
-//! Shared O(1) lossless 4-way cache-line `Hash3` (+ overflow) + `Short2` phrase matcher.
+//! Shared O(1) lossless 4-way cache-line `PhraseIndex` (+ overflow) + `Short2Map` phrase matcher.
 //!
 //! Used by both the multi-round trainer ([`super::train`]) and the production greedy encoder
 //! ([`super::encode`]) so phrase lookup logic exists in exactly one place.
@@ -6,6 +6,7 @@
 use std::cmp::Reverse;
 
 use super::{LEN_MASK, SYMBOLS_MAX, SymbolTable};
+use crate::util::bytes::FIBONACCI_HASH_MULTIPLIER;
 use crate::util::narrow;
 
 /// One 16-byte hash slot inside a 64-byte 4-way cache-line bucket (`[HashSlot; 4]`).
@@ -46,7 +47,7 @@ impl PhraseTail for [[u8; 16]] {
 
 #[inline(always)]
 pub(super) fn hash3_bucket(prefix3: u32, shift: u32, mask: u32) -> usize {
-    ((prefix3.wrapping_mul(0x9E37_79B1) >> shift) & mask) as usize
+    ((prefix3.wrapping_mul(FIBONACCI_HASH_MULTIPLIER) >> shift) & mask) as usize
 }
 
 #[inline(always)]
@@ -131,7 +132,8 @@ impl Short2Map {
         let mut slots = vec![u32::MAX; capacity];
         'entries: for &(key16, code) in entries {
             let key = u32::from(key16);
-            let mut slot_index = ((key.wrapping_mul(0x9E37_79B1) >> shift) & mask) as usize;
+            let mut slot_index =
+                ((key.wrapping_mul(FIBONACCI_HASH_MULTIPLIER) >> shift) & mask) as usize;
             for _ in 0..capacity {
                 let current = slots[slot_index];
                 if current == u32::MAX || (current >> 16) == key {
@@ -147,7 +149,8 @@ impl Short2Map {
 
     #[inline(always)]
     pub(super) fn get(&self, key16: u32) -> u16 {
-        let mut slot_index = ((key16.wrapping_mul(0x9E37_79B1) >> self.shift) & self.mask) as usize;
+        let mut slot_index =
+            ((key16.wrapping_mul(FIBONACCI_HASH_MULTIPLIER) >> self.shift) & self.mask) as usize;
         for _ in 0..self.slots.len() {
             let entry = self.slots[slot_index];
             if entry == u32::MAX {
@@ -193,7 +196,7 @@ impl IndexScratch {
     }
 }
 
-/// Lossless 4-way cache-line `Hash3` (+ overflow) index for phrases of length `3..=16`.
+/// Lossless 4-way cache-line hash-of-3-bytes (+ overflow) index for phrases of length `3..=16`.
 #[derive(Debug, Clone)]
 pub(super) struct PhraseIndex {
     /// L1d occupancy bitmap (`1 bit/bucket`, 64B-512B) to skip empty buckets in 1 cycle.
@@ -253,6 +256,9 @@ impl PhraseIndex {
             long_symbols.len() <= usize::from(symbol_table.symbol_count),
             "long symbols are a subset of the table's symbols"
         );
+        // About two 4-way buckets per phrase for small and medium tables and one for the largest,
+        // which keeps most phrases in their home bucket. Lookups stay lossless at any size
+        // (full buckets spill to `overflow`), so this only trades memory for probe length.
         let bucket_count: usize = if symbol_table.symbol_count <= 256 {
             512
         } else if symbol_table.symbol_count <= 1024 {

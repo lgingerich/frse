@@ -13,7 +13,7 @@ use crate::codecs::radix::{
     Alphabet16, Alphabet64, NO_DIGIT, NibbleNeedleSimd, NibbleSimdRegisters, Radix64SimdRegisters,
     SkeletonSimdRegisters, decode_radix64_simd, nibble16_compressed_contains_simd,
 };
-use crate::codecs::symbol::query::NfaFilter;
+use crate::codecs::symbol::query::{NFA_PATTERN_LEN_MAX, NfaFilter};
 use crate::codecs::symbol::{SymbolStream, SymbolWidth, filter_contains_direct_symbol};
 use crate::config::DECODE_BUFFER_PADDING;
 use crate::errors::RowError;
@@ -442,9 +442,9 @@ fn filter_contains_prefix_anchor_ends(
         needle_len > 0,
         "filter_contains answers an empty needle before scanning anchors"
     );
-    // Mirrors `build_nfa_filter`: the NFA tracks at most the needle's last 16 bytes, and a
-    // shorter needle is used whole.
-    let tail_pattern = &needle[needle_len.saturating_sub(16)..];
+    // Mirrors `build_nfa_filter`: the NFA tracks at most the needle's last
+    // `NFA_PATTERN_LEN_MAX` bytes, and a shorter needle is used whole.
+    let tail_pattern = &needle[needle_len.saturating_sub(NFA_PATTERN_LEN_MAX)..];
     let anchor_count = prefix_frame.anchors.count();
     anchor_states.clear();
     anchor_ends.clear();

@@ -210,7 +210,7 @@ impl CodecConfig {
     /// Whether serialized wire blocks carry a trailing 4-byte CRC32C integrity checksum (default
     /// `false`).
     ///
-    /// Enabled via `ext_flags` bit `1` (`HAS_CHECKSUM`), allowing zero-copy
+    /// Enabled via `ext_flags` bit `1` (`EXT_HAS_CHECKSUM`), allowing zero-copy
     /// [`FrseBlockRef::from_bytes_checksummed`](crate::FrseBlockRef::from_bytes_checksummed)
     /// verification on cold/mmap storage pages.
     #[must_use]

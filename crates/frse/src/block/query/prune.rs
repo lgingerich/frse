@@ -182,8 +182,8 @@ impl FrseBlock {
         if self.valid_count() == 0 {
             return false;
         }
-        // Check O(log D) sorted dictionary membership or O(1) alphabet/skeleton first (avoids
-        // computing the lazy zone map when rejected!).
+        // Check O(log D) sorted dictionary membership or O(1) alphabet/skeleton first, so a
+        // rejected needle never computes the lazy zone map.
         match &self.data {
             BlockData::WholeDictionary { anchors, .. } => {
                 if anchors.binary_search(needle).is_err() {

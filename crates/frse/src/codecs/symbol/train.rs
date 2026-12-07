@@ -14,12 +14,49 @@ use super::encode::SymbolEncoder;
 use super::index::{IndexScratch, PhraseIndex, PhraseSpan};
 use super::{PHRASE_LEN_MAX, SYMBOLS_MAX, SymbolTable, SymbolWidth, symbol_table_capacity};
 use crate::config::{CodecConfig, TRAINING_SAMPLE_CHUNK_BYTES_MAX};
-use crate::util::bytes::{coprime_stride, fnv64_parts};
+use crate::util::bytes::{FIBONACCI_HASH_MULTIPLIER, coprime_stride, fnv64_parts};
 use crate::util::input::RowSource;
 use crate::util::{f64_to_usize, narrow, u64_to_usize};
 
+/// Slots in the open-addressed pair-count table: eight per possible `SYMBOLS_MAX` phrase, so
+/// probe runs stay short.
 const PAIR_TABLE_SIZE: usize = 32_768;
 const PAIR_TABLE_MASK: usize = PAIR_TABLE_SIZE - 1;
+/// Right shift that keeps the top `log2(PAIR_TABLE_SIZE)` bits of a Fibonacci hash as the slot.
+const PAIR_TABLE_HASH_SHIFT: u32 = u32::BITS - PAIR_TABLE_SIZE.trailing_zeros();
+/// Linear-probe steps before a pair is left uncounted for this round. Pair counts only rank
+/// merge candidates, so a dropped pair costs at most one missed merge, never correctness.
+const PAIR_TABLE_PROBES_MAX: usize = 10;
+const _: () = assert!(PAIR_TABLE_SIZE.is_power_of_two());
+
+/// Wire bytes of the `U8` table holding all 256 single-byte phrases: the 4-byte header
+/// (`n_syms`, `width_tag`, `max_len`), 256 length bytes, and 256 phrase bytes.
+const U8_ALL_SINGLES_TABLE_WIRE_BYTES: usize = 4 + 256 + 256;
+
+/// Estimated code bytes per kept phrase occurrence, between the 1-byte `U8` and 1.5-byte `U12`
+/// code widths, since the same final-round pruning serves both training stages.
+const CODE_BYTES_ESTIMATE: f64 = 1.2;
+/// Safety factor a final-round single phrase's estimated saving must clear over its
+/// `1 + len` table wire bytes, since the sample-scaled hit count is an estimate.
+const PHRASE_WIRE_COST_MARGIN: f64 = 1.2;
+/// Payload bytes one merge saves per occurrence: two codes become one, so it saves one code,
+/// taken at the wider `U12` width (1.5 bytes).
+const MERGE_SAVING_BYTES_PER_HIT: f64 = 1.5;
+/// Wide-candidate (`U12`) code width in bytes: a kept phrase of `len` bytes saves `len - 1.5`
+/// bytes per hit.
+const U12_CODE_BYTES: f64 = 1.5;
+/// Lowest per-hit saving credited to a wide phrase, so a 2-byte phrase (`2 - 1.5`) is not
+/// pruned on a saving estimate that rounds to nothing.
+const U12_SAVING_BYTES_PER_HIT_MIN: f64 = 0.5;
+/// Sample-to-block scale from which wide-candidate pruning credits per-phrase savings
+/// (`len - 1.5`) and, with a holdout, keeps a phrase on a single training hit. Below it every
+/// phrase is credited the flat [`WIDE_SAVING_BYTES_PER_HIT_FLAT`] and needs two hits.
+const WIDE_PRUNE_SCALE_MIN: f64 = 6.0;
+/// Conservative per-hit saving credited to every wide phrase below [`WIDE_PRUNE_SCALE_MIN`].
+const WIDE_SAVING_BYTES_PER_HIT_FLAT: f64 = 1.5;
+/// Good-Turing-style discount on each training hit before scaling it to the block: phrases were
+/// merged because they were frequent in the training sample, which overstates their true rate.
+const TRAIN_HIT_DISCOUNT: f64 = 0.75;
 
 /// Minimum target raw bytes before `SymbolWidth::U12` is eligible (`> 256`-entry dictionary plus
 /// 50% wider codes cannot amortize on smaller anchor tables or blocks).
@@ -223,6 +260,11 @@ impl SymbolTrainScratch {
         )
     }
 
+    /// Allocate the workspace. Most sizes only presize buffers that grow on demand; the fixed
+    /// ones are the phrase index (2048 4-way buckets hold twice `SYMBOLS_MAX` phrases before
+    /// overflowing, and overflow stays lossless), the dedup set (`4 * SYMBOLS_MAX` slots, so at
+    /// most a quarter fill), and the pair table ([`PAIR_TABLE_SIZE`]). The phrase-byte buffers
+    /// start at about 12 bytes per `SYMBOLS_MAX` phrase and the heap at two candidates per phrase.
     pub(crate) fn new() -> Self {
         Self {
             index: PhraseIndex::with_buckets(2048),
@@ -230,18 +272,18 @@ impl SymbolTrainScratch {
             pair_keys: vec![u32::MAX; PAIR_TABLE_SIZE],
             pair_counts: vec![0u32; PAIR_TABLE_SIZE],
             pair_touched: Vec::with_capacity(SYMBOLS_MAX),
-            dedup: FlatPhraseSet::new(16_384),
+            dedup: FlatPhraseSet::new(4 * SYMBOLS_MAX),
             table_bytes: Vec::with_capacity(48_000),
             symbol_slices: Vec::with_capacity(SYMBOLS_MAX),
             next_bytes: Vec::with_capacity(48_000),
             next_slices: Vec::with_capacity(SYMBOLS_MAX),
-            u8_bytes: Vec::with_capacity(4096),
+            u8_bytes: Vec::with_capacity(256 * usize::from(PHRASE_LEN_MAX)),
             u8_slices: Vec::with_capacity(256),
             u8_usage: Vec::with_capacity(256),
             token_buffer: Vec::with_capacity(TRAINING_SAMPLE_CHUNK_BYTES_MAX),
             symbol_counts: Vec::with_capacity(SYMBOLS_MAX),
             usage: Vec::with_capacity(SYMBOLS_MAX),
-            heap: BinaryHeap::with_capacity(8192),
+            heap: BinaryHeap::with_capacity(2 * SYMBOLS_MAX),
         }
     }
 
@@ -508,7 +550,8 @@ fn train_u8_stage(
         if !allow_u12 || context.total_raw < U12_PAYLOAD_BYTES_MIN as u64 {
             return None;
         }
-        return Some(4 + 256 + 256 + u64_to_usize(context.total_raw));
+        // The all-singles table plus one code byte per raw byte.
+        return Some(U8_ALL_SINGLES_TABLE_WIRE_BYTES + u64_to_usize(context.total_raw));
     }
 
     let u8_single = run_generation_rounds(symbol_scratch, context, u8_pool_capacity);
@@ -1055,9 +1098,10 @@ fn accumulate_sample_pair_counts(
                     + scratch.symbol_slices[usize::from(second)].len();
                 if merged_len <= phrase_len_max {
                     let pair_key = (u32::from(first) << 16) | u32::from(second);
-                    let mut slot_index =
-                        (pair_key.wrapping_mul(0x9E37_79B1) >> 17) as usize & PAIR_TABLE_MASK;
-                    for _ in 0..10 {
+                    let mut slot_index = (pair_key.wrapping_mul(FIBONACCI_HASH_MULTIPLIER)
+                        >> PAIR_TABLE_HASH_SHIFT) as usize
+                        & PAIR_TABLE_MASK;
+                    for _ in 0..PAIR_TABLE_PROBES_MAX {
                         let existing_key = scratch.pair_keys[slot_index];
                         if existing_key == pair_key {
                             scratch.pair_counts[slot_index] += 1;
@@ -1269,8 +1313,8 @@ impl SymbolTrainScratch {
             return;
         }
         if params.is_final_round
-            && ((live_count as f64) * params.scale * ((first_len as f64) - 1.2)
-                <= ((1 + first_len) as f64) * 1.2)
+            && ((live_count as f64) * params.scale * ((first_len as f64) - CODE_BYTES_ESTIMATE)
+                <= ((1 + first_len) as f64) * PHRASE_WIRE_COST_MARGIN)
         {
             return;
         }
@@ -1324,7 +1368,8 @@ impl SymbolTrainScratch {
         }
         // `live_count >= merge_count_min` (2) here, so `live_count - 1` cannot underflow.
         if params.is_final_round
-            && (((live_count - 1) as f64) * params.scale * 1.5 <= (1 + merged_len) as f64)
+            && (((live_count - 1) as f64) * params.scale * MERGE_SAVING_BYTES_PER_HIT
+                <= (1 + merged_len) as f64)
         {
             return false;
         }
@@ -1358,7 +1403,7 @@ fn measure_wide_candidate_active(
     train_scale: f64,
     has_holdout: bool,
 ) -> Vec<usize> {
-    // Prune `active_wide_symbols` strictly using `train_usage` (zero validation leakage):
+    // Prune the wide symbols strictly on training usage (`scratch.usage`, zero validation leakage):
     // when subsampling (`has_holdout`), apply Good-Turing shrinkage for pair-merge selection bias
     // and require each kept phrase's expected incremental savings to exceed its `1 + phrase_len`
     // dictionary wire cost.
@@ -1373,20 +1418,19 @@ fn measure_wide_candidate_active(
                 return false;
             }
             let expected_hits = if has_holdout {
-                (hits as f64) + ((hits as f64) - 0.75).max(0.0) * (train_scale - 1.0)
+                (hits as f64) + ((hits as f64) - TRAIN_HIT_DISCOUNT).max(0.0) * (train_scale - 1.0)
             } else {
                 hits as f64
             };
-            // A holdout sample scaled up 6x or more trusts a single hit.
-            let hits_min = if has_holdout && train_scale >= 6.0 {
+            let hits_min = if has_holdout && train_scale >= WIDE_PRUNE_SCALE_MIN {
                 1
             } else {
                 2
             };
-            let gain_per_hit = if train_scale < 6.0 {
-                1.5
+            let gain_per_hit = if train_scale < WIDE_PRUNE_SCALE_MIN {
+                WIDE_SAVING_BYTES_PER_HIT_FLAT
             } else {
-                ((phrase_len as f64) - 1.5).max(0.5)
+                ((phrase_len as f64) - U12_CODE_BYTES).max(U12_SAVING_BYTES_PER_HIT_MIN)
             };
             hits >= hits_min && expected_hits * gain_per_hit > (1 + phrase_len) as f64
         })

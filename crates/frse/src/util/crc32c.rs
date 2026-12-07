@@ -1,8 +1,13 @@
 //! Pure safe-Rust CRC32C (Castagnoli, reflected polynomial `0x82F6_3B78`) using compile-time
 //! slicing-by-8 lookup tables (zero `unsafe`, zero runtime initialization).
 
+/// The Castagnoli polynomial `0x1EDC_6F41` with its bits reversed, as the LSB-first (reflected)
+/// CRC algorithm below needs.
 const REVERSED_POLYNOMIAL: u32 = 0x82F6_3B78;
 
+/// Build the slicing-by-8 tables: `tables[0]` is the classic byte-at-a-time table, and
+/// `tables[k][b]` is the CRC of byte `b` followed by `k` zero bytes, so eight lookups advance the
+/// CRC by eight bytes at once.
 const fn build_tables() -> [[u32; 256]; 8] {
     let mut tables = [[0u32; 256]; 8];
     let mut byte = 0u32;
@@ -35,6 +40,7 @@ const fn build_tables() -> [[u32; 256]; 8] {
     tables
 }
 
+/// Slicing-by-8 lookup tables, built at compile time (see [`build_tables`]).
 static TABLES: [[u32; 256]; 8] = build_tables();
 
 /// Compute the RFC 3720 / iSCSI CRC32C (Castagnoli) checksum of `bytes`.

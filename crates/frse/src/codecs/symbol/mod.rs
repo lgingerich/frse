@@ -2,7 +2,7 @@
 //! phrases) plus reusable column-level [`SeedDictionary`].
 //!
 //! Submodules:
-//! - [`index`]: Shared lossless 4-way cache-line `Hash3` (+ overflow) and `Short2` phrase matcher.
+//! - [`index`]: Shared lossless 4-way cache-line `PhraseIndex` (+ overflow) and `Short2Map` phrase matcher.
 //! - [`train`]: Multi-round conflict-aware pair-merge dictionary trainer and unified scratch.
 //! - [`encode`]: Greedy zero-escape `U8` / `U12` single-slice and uniform batch encoders.
 //! - [`decode`]: Fixed-size 16B-stride `fearless_simd` and `O(1)` random-access decoders.
@@ -222,6 +222,10 @@ pub struct SeedDictionary {
 
 impl SeedDictionary {
     /// Train a reusable column-level seed dictionary from representative sample rows.
+    ///
+    /// # Panics
+    /// Panics only if an internal invariant is broken, which is a bug in this crate; never on
+    /// caller input.
     #[must_use]
     pub fn train(sample_rows: &[&[u8]], config: &CodecConfig) -> Self {
         let (symbol_table, encoder) = SymbolTable::train_seed(sample_rows, config);

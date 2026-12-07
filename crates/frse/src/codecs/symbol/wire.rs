@@ -18,6 +18,10 @@ const SEED_MAGIC: &[u8; 4] = b"FSD1";
 
 impl SeedDictionary {
     /// Serialize this seed dictionary into a self-describing byte stream.
+    ///
+    /// # Panics
+    /// Panics only if an internal invariant is broken, which is a bug in this crate; never on
+    /// caller input.
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
         let wire_len = u64_to_usize(self.compressed_bytes());
@@ -417,7 +421,7 @@ mod tests {
 
     #[test]
     fn read_wire_rejects_malformed_dictionaries() {
-        // symbol_count = 4097 (> 4096)
+        // `symbol_count = 4097` (more than 4096).
         let mut buffer = (4097u16).to_le_bytes().to_vec();
         buffer.extend_from_slice(&[0, 1]);
         assert!(matches!(
@@ -425,19 +429,19 @@ mod tests {
             Err(CodecError::CorruptBlock { .. })
         ));
 
-        // len_max = 0 with symbol_count = 1
+        // `len_max = 0` with `symbol_count = 1`.
         assert!(matches!(
             SymbolTable::read_wire(&mut WireReader::new(&[1, 0, 0, 0, 1, b'a'])),
             Err(CodecError::CorruptBlock { .. })
         ));
 
-        // len_max = 17 (> 16)
+        // `len_max = 17` (more than 16).
         assert!(matches!(
             SymbolTable::read_wire(&mut WireReader::new(&[1, 0, 0, 17, 1, b'a'])),
             Err(CodecError::CorruptBlock { .. })
         ));
 
-        // non-canonical len_max (claims 8, longest phrase is 1)
+        // Non-canonical `len_max` (claims 8, but the longest phrase is 1).
         assert!(matches!(
             SymbolTable::read_wire(&mut WireReader::new(&[1, 0, 0, 8, 1, b'a'])),
             Err(CodecError::CorruptBlock {
@@ -445,13 +449,13 @@ mod tests {
             })
         ));
 
-        // symbol length = 0
+        // A symbol length of 0.
         assert!(matches!(
             SymbolTable::read_wire(&mut WireReader::new(&[1, 0, 0, 8, 0])),
             Err(CodecError::CorruptBlock { .. })
         ));
 
-        // invalid width_tag = 2
+        // Invalid `width_tag = 2`.
         assert!(matches!(
             SymbolTable::read_wire(&mut WireReader::new(&[1, 0, 2, 8, 1, b'a'])),
             Err(CodecError::InvalidTag { tag: 2, .. })

@@ -4,7 +4,7 @@ use std::ops::Range;
 
 use fearless_simd::{Simd, prelude::*, u8x16, u8x32, u32x4};
 
-use super::{Alphabet16, Alphabet64, PackedAlphabet, SkeletonTemplate};
+use super::{Alphabet16, Alphabet64, NIBBLE_DIGIT_MASK, PackedAlphabet, SkeletonTemplate};
 use crate::config::RESIDUAL_PADDING_BYTES;
 
 /// Packed bytes the 32-digit `Radix64` SIMD step reads from `input_offset`: two 16-byte loads at
@@ -26,7 +26,7 @@ impl<S: Simd> NibbleSimdRegisters<S> {
     pub(crate) fn load(simd: S, alphabet: &Alphabet16) -> Self {
         Self {
             lut: u8x16::from_slice(simd, &alphabet.digit_bytes),
-            low_nibble_mask: u8x16::splat(simd, 0x0F),
+            low_nibble_mask: u8x16::splat(simd, NIBBLE_DIGIT_MASK),
         }
     }
 
@@ -322,7 +322,7 @@ pub(crate) fn decode_nibble16_simd<S: Simd>(
         while out_offset < decoded_len {
             let byte = compressed[input_offset];
             input_offset += 1;
-            target[out_offset] = digit_bytes[usize::from(byte & 0x0F)];
+            target[out_offset] = digit_bytes[usize::from(byte & NIBBLE_DIGIT_MASK)];
             out_offset += 1;
             if out_offset < decoded_len {
                 target[out_offset] = digit_bytes[usize::from(byte >> 4)];

@@ -33,6 +33,13 @@ use crate::util::{narrow, u64_to_usize};
 /// `inverse` entry for a byte outside the alphabet (every real digit is below 64).
 pub(crate) const NO_DIGIT: u8 = u8::MAX;
 
+/// Mask of one 4-bit `Nibble16` / `SkeletonNibble16` digit. Digits pack low nibble first, so
+/// `packed_byte & NIBBLE_DIGIT_MASK` is the first of the two digits a byte holds.
+pub(crate) const NIBBLE_DIGIT_MASK: u8 = 0x0F;
+/// Mask of one 6-bit `Radix64` digit. Digits pack least significant bits first, so
+/// `packed_byte & RADIX64_DIGIT_MASK` is the first digit of a packed group.
+pub(crate) const RADIX64_DIGIT_MASK: u8 = 0x3F;
+
 /// Bounded `N`-byte alphabet (`16` for 4-bit nibbles, `64` for 6-bit radix) with inverse LUT
 /// (`255` = absent).
 #[derive(Debug, Clone)]
@@ -162,7 +169,7 @@ impl Alphabet16 {
     #[inline(always)]
     #[must_use]
     pub(crate) fn byte_at(&self, compressed: &[u8], char_index: usize) -> u8 {
-        let nibble = (compressed[char_index >> 1] >> ((char_index & 1) * 4)) & 0x0F;
+        let nibble = (compressed[char_index >> 1] >> ((char_index & 1) * 4)) & NIBBLE_DIGIT_MASK;
         self.digit_bytes[usize::from(nibble)]
     }
 
@@ -185,7 +192,9 @@ impl Alphabet16 {
         }
         digits >= 16
             || (0..decoded_len).all(|char_index| {
-                usize::from((compressed[char_index >> 1] >> ((char_index & 1) * 4)) & 0x0F) < digits
+                usize::from(
+                    (compressed[char_index >> 1] >> ((char_index & 1) * 4)) & NIBBLE_DIGIT_MASK,
+                ) < digits
             })
     }
 }
@@ -258,7 +267,7 @@ impl PackedAlphabet for Alphabet16 {
 
     #[inline(always)]
     fn first_decoded_byte(&self, first_packed_byte: u8) -> u8 {
-        self.digit_bytes[usize::from(first_packed_byte & 0x0F)]
+        self.digit_bytes[usize::from(first_packed_byte & NIBBLE_DIGIT_MASK)]
     }
 
     #[inline(always)]
@@ -275,7 +284,7 @@ impl PackedAlphabet for Alphabet64 {
 
     #[inline(always)]
     fn first_decoded_byte(&self, first_packed_byte: u8) -> u8 {
-        self.digit_bytes[usize::from(first_packed_byte & 0x3F)]
+        self.digit_bytes[usize::from(first_packed_byte & RADIX64_DIGIT_MASK)]
     }
 
     #[inline(always)]

@@ -200,6 +200,9 @@ fn decode_whole_dictionary_simd_quarters<S: Simd>(
     let [quarter0, quarter1, quarter2, quarter3] = &mut quarters;
     let [ids0, ids1, ids2, ids3] = &mut group_id_buffers;
 
+    // The lockstep loop decodes whole `MINI_BLOCK_ROWS`-row groups. Quarter 3 ends with the
+    // block's last group, which may be partial, so it stops one group early and the tail loop
+    // below decodes that group with its real row count.
     while quarter0.groups.start < quarter0.groups.end
         && quarter1.groups.start < quarter1.groups.end
         && quarter2.groups.start < quarter2.groups.end

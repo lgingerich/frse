@@ -48,7 +48,7 @@ impl Drop for Short2Guard<'_> {
     }
 }
 
-/// O(1) lossless 4-way cache-line `Hash3` (+ overflow) + `Short2` zero-escape encoder.
+/// O(1) lossless 4-way cache-line `PhraseIndex` (+ overflow) + `Short2Map` zero-escape encoder.
 #[derive(Debug, Clone)]
 pub(crate) struct SymbolEncoder {
     symbol_table: Arc<SymbolTable>,

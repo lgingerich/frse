@@ -8,6 +8,63 @@ use crate::util::input::RowSource;
 use crate::util::shrink_if_oversized;
 use crate::util::{narrow, u64_to_usize};
 
+// Discovery thresholds. Percentages compare `count * 100` against `total * PERCENT`.
+
+/// Shortest row length `SkeletonNibble16` is tried for: shorter rows have too few positions to
+/// split into at least [`SKELETON_CONSTANTS_MIN`] delimiters and [`SKELETON_VARIABLES_MIN`]
+/// packed positions.
+const SKELETON_LEN_MIN: usize = 12;
+/// Share of sampled rows one row length must hold before a skeleton is tried, and share that
+/// must match the discovered delimiters. A loose prefilter, below the 93.75% that the 1/16 PFOR
+/// row budget needs, so sampling noise does not reject a viable skeleton; the encoder's exact
+/// budget check decides.
+const SKELETON_ROWS_PERCENT_MIN: usize = 92;
+/// Share of same-length rows that must agree on a byte for its position to become a skeleton
+/// delimiter. Stricter than [`SKELETON_ROWS_PERCENT_MIN`]: every row with a wrong delimiter
+/// becomes a PFOR exception.
+const SKELETON_CONSTANT_PERCENT_MIN: usize = 98;
+/// Fewest delimiter positions a skeleton needs to be told apart from a plain `Nibble16` row.
+const SKELETON_CONSTANTS_MIN: usize = 3;
+/// Fewest variable (packed) positions a skeleton needs: nearly constant rows leave too little for
+/// 4-bit packing to pay for the template.
+const SKELETON_VARIABLES_MIN: usize = 5;
+/// Distinct sample bytes above which a 4-bit alphabet is not tried without a skeleton: the top
+/// 16 bytes of so wide an alphabet rarely cover [`PFOR_COVERAGE_PERCENT_MIN`] of rows, and the
+/// cheap reject spares prose, JSON, and UTF-8 columns the counting pass.
+const RADIX4_DISTINCT_BYTES_MAX: u32 = 48;
+/// Distinct sample bytes above which `Radix64` is not tried: its top 64 bytes rarely cover
+/// [`PFOR_COVERAGE_PERCENT_MIN`] of rows.
+const RADIX64_DISTINCT_BYTES_MAX: u32 = 96;
+/// [`ExceptionBudget::VALID_ROWS_DIVISOR`] for `usize` row counts: discovery allows at most
+/// `valid_count / PFOR_ROWS_DIVISOR` outliers, the same row budget `encode_with_pfor_exceptions`
+/// enforces, so PFOR alphabets need at least this many valid rows to admit one exception.
+const PFOR_ROWS_DIVISOR: usize = 16;
+const _: () = assert!(PFOR_ROWS_DIVISOR as u64 == ExceptionBudget::VALID_ROWS_DIVISOR);
+/// Share of sampled rows a top-K alphabet (or a skeleton with one) must cover when the sample
+/// does not fit the alphabet exactly. The rest become PFOR exceptions, which may take at most
+/// 1/16 (6.25%) of valid rows, so 95% leaves a margin for sampling error.
+const PFOR_COVERAGE_PERCENT_MIN: usize = 95;
+
+// Bigram-entropy test that marks a `Radix64` candidate high-entropy (random-looking tokens such
+// as Base64, Base62, and ULIDs, which `Symbol` cannot beat), letting it skip `Symbol` training.
+
+/// Fewest alphabet bytes for the test: smaller alphabets have too few possible bigrams for the
+/// distinct-bigram share to separate random tokens from text.
+const HIGH_ENTROPY_ALPHABET_MIN: u32 = 24;
+/// Fewest sampled bigrams for the test to say anything.
+const HIGH_ENTROPY_BIGRAMS_MIN: usize = 256;
+/// Bigram count the distinct share is measured against at most. The 4096-bit filter saturates as
+/// the sample grows, so without a cap a large random sample could not reach the share.
+const HIGH_ENTROPY_BIGRAMS_CAP: usize = 3000;
+/// Share of the (capped) bigram count that must be distinct: random tokens over a wide alphabet
+/// rarely repeat a bigram, while text repeats its common ones.
+const HIGH_ENTROPY_DISTINCT_PERCENT_MIN: usize = 55;
+/// Odd multiplier that spreads a bigram's first byte across the filter's 12-bit index before the
+/// second byte is XORed in.
+const BIGRAM_HASH_MULTIPLIER: usize = 131;
+/// Bits in the hashed bigram filter (64 `u64` words).
+const BIGRAM_FILTER_BITS: usize = 4096;
+
 impl<const N: usize> Alphabet<N> {
     /// Digit of `byte`; the write-side pair of the reader's canonical-digit check.
     #[inline(always)]
@@ -429,20 +486,21 @@ impl Radix4Candidate {
         }
         let sample_count = sample.rows.len();
 
-        // Check whether a single length in `12..=64` accounts for >= 92% of sampled rows.
+        // Check whether a single length in `SKELETON_LEN_MIN..=64` accounts for enough rows.
         let mut best_len = 0usize;
         let mut best_count = 0usize;
-        for (len, &count_u16) in sample.length_histogram.iter().enumerate().skip(12) {
+        let length_counts = sample.length_histogram.iter().enumerate();
+        for (len, &count_u16) in length_counts.skip(SKELETON_LEN_MIN) {
             let count = usize::from(count_u16);
             if count > best_count {
                 best_count = count;
                 best_len = len;
             }
         }
-        let skeleton_viable = best_count * 100 >= sample_count * 92;
+        let skeleton_viable = best_count * 100 >= sample_count * SKELETON_ROWS_PERCENT_MIN;
 
         // Fast O(1) reject for prose/JSON/UTF-8 columns with wide byte alphabets and no skeleton.
-        if !skeleton_viable && sample.distinct_bytes > 48 {
+        if !skeleton_viable && sample.distinct_bytes > RADIX4_DISTINCT_BYTES_MAX {
             return None;
         }
 
@@ -481,7 +539,7 @@ impl Radix4Candidate {
 
         // Dirty-column PFOR fallback (17..=48 distinct sample bytes, or a clean sample with rare
         // dirty rows): take top-16 bytes from the sample and require >= 95% valid-row coverage.
-        if sample.distinct_bytes <= 48 && valid_count >= 16 {
+        if sample.distinct_bytes <= RADIX4_DISTINCT_BYTES_MAX && valid_count >= PFOR_ROWS_DIVISOR {
             let mut counts = [0u32; 256];
             for &row in &sample.rows {
                 for &byte in row {
@@ -494,7 +552,7 @@ impl Radix4Candidate {
                 .iter()
                 .filter(|&&row| alphabet.covers(row))
                 .count();
-            if covered * 100 >= sample_count * 95 {
+            if covered * 100 >= sample_count * PFOR_COVERAGE_PERCENT_MIN {
                 return Some(Self::Nibble16 {
                     alphabet: Box::new(alphabet),
                 });
@@ -507,12 +565,12 @@ impl Radix4Candidate {
 
 /// Sample-only `Radix64` discovery (zero full-block byte scan).
 ///
-/// Fast-rejects in `O(1)` when `sample.distinct_bytes > 96`, estimates bigram entropy on the
-/// already-collected sample rows, and builds either an exact `<= 64`-byte alphabet or a PFOR
-/// top-64 alphabet covering `>= 95%` of sampled rows.
+/// Fast-rejects in `O(1)` when `sample.distinct_bytes > RADIX64_DISTINCT_BYTES_MAX`, estimates
+/// bigram entropy on the already-collected sample rows, and builds either an exact `<= 64`-byte
+/// alphabet or a PFOR top-64 alphabet covering `>= PFOR_COVERAGE_PERCENT_MIN` of sampled rows.
 #[must_use]
 pub(crate) fn discover_radix64_sample(sample: &RadixSample<'_>) -> Option<Radix64Candidate> {
-    if sample.rows.is_empty() || sample.distinct_bytes > 96 {
+    if sample.rows.is_empty() || sample.distinct_bytes > RADIX64_DISTINCT_BYTES_MAX {
         return None;
     }
 
@@ -535,7 +593,7 @@ pub(crate) fn discover_radix64_sample(sample: &RadixSample<'_>) -> Option<Radix6
             .iter()
             .filter(|&&row| alphabet.covers(row))
             .count();
-        if covered * 100 < sample.rows.len() * 95 {
+        if covered * 100 < sample.rows.len() * PFOR_COVERAGE_PERCENT_MIN {
             return None;
         }
         (alphabet, false, 64)
@@ -546,12 +604,13 @@ pub(crate) fn discover_radix64_sample(sample: &RadixSample<'_>) -> Option<Radix6
     );
 
     // 4096-bit hashed bigram bloom filter for entropy check (Base64/Base62/ULID vs ASCII prose).
-    let mut seen_bigrams = [0u64; 64];
+    let mut seen_bigrams = [0u64; BIGRAM_FILTER_BITS / 64];
     let mut bigram_total = 0usize;
     let mut bigram_distinct = 0usize;
     for &row in &sample.rows {
         for pair in row.windows(2) {
-            let hash = ((usize::from(pair[0]) * 131) ^ usize::from(pair[1])) & 4095;
+            let hash = ((usize::from(pair[0]) * BIGRAM_HASH_MULTIPLIER) ^ usize::from(pair[1]))
+                & (BIGRAM_FILTER_BITS - 1);
             let bit = 1u64 << (hash & 63);
             if (seen_bigrams[hash >> 6] & bit) == 0 {
                 seen_bigrams[hash >> 6] |= bit;
@@ -563,9 +622,10 @@ pub(crate) fn discover_radix64_sample(sample: &RadixSample<'_>) -> Option<Radix6
     if bigram_total == 0 {
         return None;
     }
-    let high_entropy = alphabet_size >= 24
-        && bigram_total >= 256
-        && bigram_distinct * 100 >= bigram_total.min(3000) * 55;
+    let high_entropy = alphabet_size >= HIGH_ENTROPY_ALPHABET_MIN
+        && bigram_total >= HIGH_ENTROPY_BIGRAMS_MIN
+        && bigram_distinct * 100
+            >= bigram_total.min(HIGH_ENTROPY_BIGRAMS_CAP) * HIGH_ENTROPY_DISTINCT_PERCENT_MIN;
     Some(Radix64Candidate {
         alphabet: Box::new(alphabet),
         high_entropy,
@@ -632,7 +692,7 @@ fn absorb_skeleton_variable_bytes<'a, R: RowSource<'a>>(
     valid_count: usize,
     variable_mask: &mut [u64; 4],
 ) -> bool {
-    let scan_outliers_max = valid_count / 16;
+    let scan_outliers_max = valid_count / PFOR_ROWS_DIVISOR;
     let mut outliers = 0usize;
     let variable_positions = &skeleton.variable_positions[..usize::from(skeleton.variable_len)];
     for row_index in 0..rows.len() {
@@ -673,10 +733,11 @@ fn absorb_skeleton_variable_bytes<'a, R: RowSource<'a>>(
     true
 }
 
-/// The positions of `len`-byte rows that hold one byte in at least 98% of `matching_len` rows:
-/// their mask, the template with those bytes set, and their count.
+/// The positions of `len`-byte rows that hold one byte in at least
+/// [`SKELETON_CONSTANT_PERCENT_MIN`] of `matching_len` rows: their mask, the template with those
+/// bytes set, and their count.
 fn discover_skeleton_constants(matching_len: &[&[u8]], len: usize) -> (u64, [u8; 64], usize) {
-    let constant_match_min = (matching_len.len() * 98).div_ceil(100);
+    let constant_match_min = (matching_len.len() * SKELETON_CONSTANT_PERCENT_MIN).div_ceil(100);
     let mut constant_mask = 0u64;
     let mut template_bytes = [0u8; 64];
     let mut constant_count = 0usize;
@@ -723,8 +784,8 @@ fn discover_skeleton<'a, R: RowSource<'a>>(
         "skeleton lengths come from the 0..=64 length histogram"
     );
     assert!(
-        len >= 12,
-        "discover only proposes buckets 12..=64, so len - 4 below cannot wrap"
+        len >= SKELETON_LEN_MIN,
+        "discover only proposes length buckets SKELETON_LEN_MIN..=64"
     );
     let matching_len: Vec<&[u8]> = sample
         .iter()
@@ -736,7 +797,9 @@ fn discover_skeleton<'a, R: RowSource<'a>>(
     }
     let (constant_mask, template_bytes, constant_count) =
         discover_skeleton_constants(&matching_len, len);
-    if constant_count < 3 || constant_count >= len - 4 {
+    // `discover_skeleton_constants` asserts its positions lie inside the row, so
+    // `constant_count <= len`.
+    if constant_count < SKELETON_CONSTANTS_MIN || len - constant_count < SKELETON_VARIABLES_MIN {
         return None;
     }
 
@@ -758,7 +821,7 @@ fn discover_skeleton<'a, R: RowSource<'a>>(
             variable_counts[usize::from(byte)] += 1;
         }
     }
-    if delimiter_matches * 100 < sample.len() * 92 {
+    if delimiter_matches * 100 < sample.len() * SKELETON_ROWS_PERCENT_MIN {
         return None;
     }
 
@@ -779,13 +842,13 @@ fn discover_skeleton<'a, R: RowSource<'a>>(
         return Some((Alphabet16::from_mask(variable_mask), skeleton));
     }
 
-    if variable_distinct <= 48 && valid_count >= 16 {
+    if variable_distinct <= RADIX4_DISTINCT_BYTES_MAX && valid_count >= PFOR_ROWS_DIVISOR {
         let alphabet = Alphabet16::from_mask(top_k_mask::<16>(&variable_counts));
         let covered = sample
             .iter()
             .filter(|&&row| skeleton.matches_row(row, &alphabet))
             .count();
-        if covered * 100 >= sample.len() * 95 {
+        if covered * 100 >= sample.len() * PFOR_COVERAGE_PERCENT_MIN {
             return Some((alphabet, skeleton));
         }
     }

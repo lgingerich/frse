@@ -26,6 +26,14 @@ use crate::util::u64_to_usize;
 // The `U12` fast paths read codes in 8-byte words; padding keeps a row's last word in the payload.
 const _: () = assert!(RESIDUAL_PADDING_BYTES >= size_of::<u64>());
 
+/// Mask applied to every phrase length before it advances an output offset. Lengths are at most
+/// `PHRASE_LEN_MAX` (16), so the mask is a no-op on valid tables, but it lets LLVM prove each
+/// advance is below 32: three advances plus a 16-byte store stay inside a 128-byte window
+/// (`3 * 31 + 16 <= 128`), and one advance plus a store inside a 48-byte one, so the copies
+/// compile without bounds checks.
+const PHRASE_LEN_BOUND_MASK: u8 = 31;
+const _: () = assert!(PHRASE_LEN_MAX <= PHRASE_LEN_BOUND_MASK);
+
 /// Unpack 4 consecutive `U8` codes into `usize` table indices (`0..256`).
 #[inline(always)]
 fn unpack_u8_quad(chunk: [u8; 4]) -> [usize; 4] {
@@ -63,13 +71,13 @@ fn emit_four_tokens_128_scalar<const N: usize>(
     window: &mut [u8; 128],
 ) -> usize {
     window[0..16].copy_from_slice(&table[codes[0]]);
-    let mut out_offset = usize::from(lens[codes[0]] & 31);
+    let mut out_offset = usize::from(lens[codes[0]] & PHRASE_LEN_BOUND_MASK);
     window[out_offset..out_offset + 16].copy_from_slice(&table[codes[1]]);
-    out_offset += usize::from(lens[codes[1]] & 31);
+    out_offset += usize::from(lens[codes[1]] & PHRASE_LEN_BOUND_MASK);
     window[out_offset..out_offset + 16].copy_from_slice(&table[codes[2]]);
-    out_offset += usize::from(lens[codes[2]] & 31);
+    out_offset += usize::from(lens[codes[2]] & PHRASE_LEN_BOUND_MASK);
     window[out_offset..out_offset + 16].copy_from_slice(&table[codes[3]]);
-    out_offset + usize::from(lens[codes[3]] & 31)
+    out_offset + usize::from(lens[codes[3]] & PHRASE_LEN_BOUND_MASK)
 }
 
 /// Emit 4 phrases into a proven 128B output window using `u8x16` SIMD stores (zero bounds checks).
@@ -82,13 +90,13 @@ fn emit_four_tokens_128_simd<S: Simd, const N: usize>(
     window: &mut [u8; 128],
 ) -> usize {
     u8x16::from_slice(simd, &table[codes[0]]).store_slice(&mut window[0..16]);
-    let mut out_offset = usize::from(lens[codes[0]] & 31);
+    let mut out_offset = usize::from(lens[codes[0]] & PHRASE_LEN_BOUND_MASK);
     u8x16::from_slice(simd, &table[codes[1]]).store_slice(&mut window[out_offset..out_offset + 16]);
-    out_offset += usize::from(lens[codes[1]] & 31);
+    out_offset += usize::from(lens[codes[1]] & PHRASE_LEN_BOUND_MASK);
     u8x16::from_slice(simd, &table[codes[2]]).store_slice(&mut window[out_offset..out_offset + 16]);
-    out_offset += usize::from(lens[codes[2]] & 31);
+    out_offset += usize::from(lens[codes[2]] & PHRASE_LEN_BOUND_MASK);
     u8x16::from_slice(simd, &table[codes[3]]).store_slice(&mut window[out_offset..out_offset + 16]);
-    out_offset + usize::from(lens[codes[3]] & 31)
+    out_offset + usize::from(lens[codes[3]] & PHRASE_LEN_BOUND_MASK)
 }
 
 /// The payload bytes holding the whole 4-token quads of `token_start..token_end` (plus the two
@@ -163,10 +171,10 @@ fn emit_four_tokens_four_quarter_128_simd<S: Simd, const N: usize>(
     u8x16::from_slice(simd, &table[codes1[0]]).store_slice(&mut window1[0..16]);
     u8x16::from_slice(simd, &table[codes2[0]]).store_slice(&mut window2[0..16]);
     u8x16::from_slice(simd, &table[codes3[0]]).store_slice(&mut window3[0..16]);
-    let mut position0 = usize::from(lens[codes0[0]] & 31);
-    let mut position1 = usize::from(lens[codes1[0]] & 31);
-    let mut position2 = usize::from(lens[codes2[0]] & 31);
-    let mut position3 = usize::from(lens[codes3[0]] & 31);
+    let mut position0 = usize::from(lens[codes0[0]] & PHRASE_LEN_BOUND_MASK);
+    let mut position1 = usize::from(lens[codes1[0]] & PHRASE_LEN_BOUND_MASK);
+    let mut position2 = usize::from(lens[codes2[0]] & PHRASE_LEN_BOUND_MASK);
+    let mut position3 = usize::from(lens[codes3[0]] & PHRASE_LEN_BOUND_MASK);
 
     macro_rules! emit_step {
         ($index:literal) => {
@@ -178,10 +186,10 @@ fn emit_four_tokens_four_quarter_128_simd<S: Simd, const N: usize>(
                 .store_slice(&mut window2[position2..position2 + 16]);
             u8x16::from_slice(simd, &table[codes3[$index]])
                 .store_slice(&mut window3[position3..position3 + 16]);
-            position0 += usize::from(lens[codes0[$index]] & 31);
-            position1 += usize::from(lens[codes1[$index]] & 31);
-            position2 += usize::from(lens[codes2[$index]] & 31);
-            position3 += usize::from(lens[codes3[$index]] & 31);
+            position0 += usize::from(lens[codes0[$index]] & PHRASE_LEN_BOUND_MASK);
+            position1 += usize::from(lens[codes1[$index]] & PHRASE_LEN_BOUND_MASK);
+            position2 += usize::from(lens[codes2[$index]] & PHRASE_LEN_BOUND_MASK);
+            position3 += usize::from(lens[codes3[$index]] & PHRASE_LEN_BOUND_MASK);
         };
     }
     emit_step!(1);
@@ -487,9 +495,9 @@ impl SymbolTable {
             let code0 = word as usize & mask;
             let code1 = (word >> 12) as usize & mask;
             window[0..16].copy_from_slice(&table[code0]);
-            let phrase0_len = usize::from(lens[code0] & 31);
+            let phrase0_len = usize::from(lens[code0] & PHRASE_LEN_BOUND_MASK);
             window[phrase0_len..phrase0_len + 16].copy_from_slice(&table[code1]);
-            position += phrase0_len + usize::from(lens[code1] & 31);
+            position += phrase0_len + usize::from(lens[code1] & PHRASE_LEN_BOUND_MASK);
             byte_offset += 3;
             token_index += 2;
         }

@@ -35,6 +35,10 @@ pub(crate) enum Verdict {
     Undecided = 2,
 }
 
+/// Pattern bytes the Shift-And [`NfaFilter`] tracks: a symbol's `emit`, `cont`, and `finish`
+/// state masks are 16-bit fields packed into one `u64` entry, one bit per pattern byte.
+pub(crate) const NFA_PATTERN_LEN_MAX: usize = 16;
+
 /// Homomorphic compressed-symbol Shift-And NFA for compressed-domain `CONTAINS(needle)`.
 ///
 /// Packs each symbol's complete Shift-And transition
@@ -70,8 +74,8 @@ impl NfaFilter<'_> {
         u64_to_usize(self.needle_len)
     }
 
-    /// Compute exact `end_state` for a prefix known not to already contain `pattern`
-    /// (scans at most 15 tail bytes).
+    /// Compute the exact NFA state after `prefix`, which is known not to contain the pattern
+    /// already (scans at most `NFA_PATTERN_LEN_MAX - 1` tail bytes).
     #[inline(always)]
     #[must_use]
     pub(crate) fn eval_tail_state(&self, prefix: &[u8]) -> u32 {
@@ -641,9 +645,9 @@ impl SymbolTable {
         nfa_masks.resize(self.table_capacity(), 0);
         // The 32-bit NFA tracks at most the needle's last 16 bytes (`is_exact` is false beyond
         // that, and hits are verified on decoded rows); a shorter needle is used whole.
-        let pattern = &needle[needle.len().saturating_sub(16)..];
+        let pattern = &needle[needle.len().saturating_sub(NFA_PATTERN_LEN_MAX)..];
         let pattern_len = pattern.len();
-        let is_exact = needle.len() <= 16;
+        let is_exact = needle.len() <= NFA_PATTERN_LEN_MAX;
 
         let mut char_mask = [0u32; 256];
         for (bit_offset, &byte) in pattern.iter().enumerate() {

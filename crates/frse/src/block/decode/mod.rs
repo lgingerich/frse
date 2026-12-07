@@ -370,6 +370,10 @@ impl FrseBlock {
     /// # Errors
     /// Returns [`RowError::IdOutOfBounds`] if `row_id >= self.row_count()`, and
     /// [`RowError::BufferTooSmall`] if `output.len() < self.byte_len(row_id)`.
+    ///
+    /// # Panics
+    /// Panics only if an internal invariant is broken, which is a bug in this crate; never on
+    /// caller input (a bad row id or buffer returns an error).
     #[inline]
     pub fn decode_row_exact(
         &self,

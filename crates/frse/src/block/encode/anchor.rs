@@ -13,8 +13,8 @@ use super::residual::{
 };
 use super::select::TrainedSymbol;
 use super::{
-    ANCHOR_TRAINING_BYTES_MIN, BlockContents, EncodeSettings, OwnedRowSource,
-    SEED_FINGERPRINT_BYTES,
+    ANCHOR_TRAINING_BYTES_MIN, BlockContents, EncodeSettings, FRONT_CODING_SAVING_RATIO_MIN,
+    OwnedRowSource, SEED_FINGERPRINT_BYTES,
 };
 use super::{assert_framed_totals, collect_row_offsets};
 use crate::block::{
@@ -922,10 +922,11 @@ fn compress_whole_dictionary_anchors(
         buffer
     };
 
-    // When LCP removes >3x its own metadata overhead (or when `SymbolTable` won't run on tiny
-    // unseeded tables), front-code first and optionally `Symbol`-compress the shorter suffixes.
+    // When LCP removes more than `FRONT_CODING_SAVING_RATIO_MIN` times its own metadata overhead
+    // (or when `SymbolTable` won't run on tiny unseeded tables), front-code first and optionally
+    // `Symbol`-compress the shorter suffixes.
     let anchors_stay_raw = anchor_data.len() < ANCHOR_TRAINING_BYTES_MIN && settings.seed.is_none();
-    if anchors_stay_raw || total_lcp > lcp_wire_bytes * 3 {
+    if anchors_stay_raw || total_lcp > lcp_wire_bytes * FRONT_CODING_SAVING_RATIO_MIN {
         let mut suffix_data = Vec::with_capacity(anchor_data.len() - total_lcp);
         let suffix_slices: Vec<&[u8]> = anchor_slices
             .iter()

@@ -1703,7 +1703,7 @@ mod tests {
             })
         ));
 
-        // 5. Non-canonical base: min = 0, deltas = [1, 2] (no delta == 0!).
+        // 5. Non-canonical base: min = 0, deltas = [1, 2] (no delta is 0).
         assert!(matches!(
             read_packed_u32_slice(&mut WireReader::new(&[0x02, 0b0000_1001]), 2),
             Err(CodecError::CorruptBlock {
@@ -1711,7 +1711,7 @@ mod tests {
             })
         ));
 
-        // 6. Non-zero trailing padding bits for count = 2, bit_width = 1 (2 bits used, bit 2 set!).
+        // 6. Non-zero trailing padding bits for count = 2, bit_width = 1 (2 bits used, bit 2 set).
         assert!(matches!(
             read_packed_u32_slice(&mut WireReader::new(&[0x01, 0b0000_0110]), 2),
             Err(CodecError::CorruptBlock {
@@ -1755,7 +1755,8 @@ mod tests {
                 detail: "packed u16 base width out of range"
             })
         ));
-        // min = 65535 (value_min_code=2), bit_width = 1, deltas = [0, 1] -> 65536 > u16::MAX.
+        // `min = 65535` (`value_min_code = 2`), `bit_width = 1`, `deltas = [0, 1]`, so the second
+        // value is 65536 > `u16::MAX`.
         assert!(matches!(
             read_packed_u16_slice(&mut WireReader::new(&[0x81, 0xFF, 0xFF, 0b10]), 2),
             Err(CodecError::CorruptBlock {

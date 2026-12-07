@@ -289,6 +289,10 @@ impl<'a> WholeDictionaryExport<'a> {
     }
 
     /// Number of distinct dictionary entries.
+    ///
+    /// # Panics
+    /// Panics only if an internal invariant is broken, which is a bug in this crate; never on
+    /// caller input.
     #[inline]
     #[must_use]
     pub fn dictionary_count(&self) -> u32 {
@@ -354,6 +358,10 @@ impl<'a> WholeDictionaryExport<'a> {
     /// # Errors
     /// Returns [`RowError::RangeOutOfBounds`] if `range` is reversed or ends past
     /// `self.row_count()`, and [`RowError::BufferTooSmall`] if `output.len() < range.len()`.
+    ///
+    /// # Panics
+    /// Panics only if an internal invariant is broken, which is a bug in this crate; never on
+    /// caller input (a bad range or buffer returns an error).
     pub fn unpack_ids_range(&self, range: Range<u32>, output: &mut [u32]) -> Result<(), RowError> {
         RowError::check_range(&range, self.row_count)?;
         let len = (range.end - range.start) as usize;
@@ -461,17 +469,17 @@ impl<'a> WholeDictionaryExport<'a> {
 /// Comparison operator for [`FrseBlock::filter_with_collation`] and generic range/equality queries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompareOp {
-    /// Equal (`=`)
+    /// Equal (`=`).
     Eq,
-    /// Not equal (`!=` / `<>`)
+    /// Not equal (`!=` / `<>`).
     Ne,
-    /// Strictly less than (`<`)
+    /// Strictly less than (`<`).
     Lt,
-    /// Less than or equal (`<=`)
+    /// Less than or equal (`<=`).
     Le,
-    /// Strictly greater than (`>`)
+    /// Strictly greater than (`>`).
     Gt,
-    /// Greater than or equal (`>=`)
+    /// Greater than or equal (`>=`).
     Ge,
 }
 
@@ -1202,6 +1210,10 @@ impl FrseBlock {
     }
 
     /// Zero-copy dictionary export handle when this block uses [`AnchorMode::WholeDictionary`].
+    ///
+    /// # Panics
+    /// Panics only if an internal invariant is broken, which is a bug in this crate; never on
+    /// caller input.
     #[inline]
     #[must_use]
     pub fn as_whole_dictionary(&self) -> Option<WholeDictionaryExport<'_>> {

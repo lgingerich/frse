@@ -8,7 +8,7 @@ use fearless_simd::{Level, Simd, dispatch, prelude::*, u8x32};
 
 use super::super::{
     AnchorTable, PackedResidual, PrefixFrame, PrefixIndex, RadixResidual, ResidualData,
-    STRIDE8_ROW_SHIFT, SkeletonResidual, row_len, skeleton_row_span,
+    STRIDE8_ROW_SHIFT, STRIDE8_ROWS, SkeletonResidual, row_len, skeleton_row_span,
 };
 use super::split_quarters;
 use crate::codecs::radix::{
@@ -19,10 +19,26 @@ use crate::codecs::symbol::{SymbolStream, SymbolTable, SymbolWidth};
 use crate::config::DECODE_BUFFER_PADDING;
 use crate::util::narrow;
 
+/// Bytes of each quarter's Pass 1 scratch buffer: four of them (32 KiB) stay resident in a
+/// typical L1 data cache between Pass 1 and Pass 2.
 const PREFIX_SCRATCH_CAPACITY: usize = 8192;
-/// Residual bytes one Pass 1 batch may decode into a quarter's scratch buffer, leaving room for
-/// SIMD tail stores.
+/// Residual bytes one Pass 1 batch may decode into a quarter's scratch buffer. The
+/// `2 * DECODE_BUFFER_PADDING` (128-byte) slack past it keeps the symbol decoders' 128-byte
+/// output windows on their fast path up to a batch's last token, and keeps Pass 2's 64-byte
+/// stitch loads inside the buffer.
 const SCRATCH_LIMIT: usize = PREFIX_SCRATCH_CAPACITY - 2 * DECODE_BUFFER_PADDING as usize;
+
+/// Fewest rows decoded as four interleaved quarters (`Direct` radix and raw, and prefix frames).
+/// Prefix quarters split on 8-row `Stride8` boundaries, and this is the smallest count those
+/// splits cut into four non-empty quarters; below it a plain row loop is used.
+const QUARTER_ROWS_MIN: usize = 4 * STRIDE8_ROWS;
+/// Fewest rows decoded as four interleaved quarters for `Direct + Symbol`, which splits at any
+/// row. A tuning choice: each symbol row is several tokens of phrase copies, so four rows per
+/// quarter already keep four streams busy.
+const SYMBOL_QUARTER_ROWS_MIN: usize = 16;
+/// Fewest residual tokens for token-balanced prefix quarters (16 per quarter); with fewer, row-
+/// count quarters are balanced enough.
+const BALANCED_QUARTER_TOKENS_MIN: usize = 64;
 
 const _: () = assert!(DECODE_BUFFER_PADDING >= 64);
 const _: () = assert!(PREFIX_SCRATCH_CAPACITY > 2 * DECODE_BUFFER_PADDING as usize);
@@ -217,7 +233,8 @@ fn run_four_quarter_rows(
     }
 }
 
-/// Run a `Direct` per-row decoder across 4 quarters when `row_count >= 32`, or linearly otherwise.
+/// Run a `Direct` per-row decoder across 4 quarters when `row_count >= QUARTER_ROWS_MIN`, or
+/// linearly otherwise.
 #[inline(always)]
 fn run_direct_rows_four_quarter(
     out: &mut [u8],
@@ -225,7 +242,7 @@ fn run_direct_rows_four_quarter(
     row_count: usize,
     mut decode_row: impl FnMut(usize, &mut [u8]),
 ) {
-    if row_count >= 32 {
+    if row_count >= QUARTER_ROWS_MIN {
         let quarters = make_quarters(
             out,
             row_out_offsets,
@@ -315,7 +332,7 @@ fn make_token_balanced_prefix_quarters<'a>(
     row_count: usize,
 ) -> Option<[Quarter<'a>; 4]> {
     let total_tokens = offsets[row_count] as usize;
-    if total_tokens >= 64 {
+    if total_tokens >= BALANCED_QUARTER_TOKENS_MIN {
         let split1 = offsets.partition_point(|&offset| (offset as usize) < total_tokens / 4) & !7;
         let split2 = offsets.partition_point(|&offset| (offset as usize) < total_tokens / 2) & !7;
         let split3 =
@@ -789,7 +806,7 @@ fn decode_direct_symbol(
     out: &mut [u8],
 ) {
     dispatch!(Level::new(), simd => {
-        if row_count >= 16 {
+        if row_count >= SYMBOL_QUARTER_ROWS_MIN {
             let (split1, split2, split3) = (row_count / 4, row_count / 2, (row_count * 3) / 4);
             let (quarter0, quarter1, quarter2, quarter3) = split_quarters(
                 out,
@@ -864,7 +881,7 @@ fn decode_framed_prefix(
     out: &mut [u8],
     prefix_scratch: Option<&mut PrefixDecodeScratchSlot>,
 ) {
-    if row_count < 32 {
+    if row_count < QUARTER_ROWS_MIN {
         decode_prefix_general_entry(prefix, row_out_offsets, residuals, row_count, out);
         return;
     }
@@ -1329,8 +1346,8 @@ struct StitchQuarter<'a> {
 }
 
 /// Dispatch Pass 2 stitching for one quarter batch (`row..batch_end`) by
-/// `(PrefixIndex, len_max <= 32)`. Called once per ~100-row batch (~1 ns), avoiding monomorphizing
-/// `decode_four_quarter_u12/u8` 4x.
+/// `(PrefixIndex, len_max <= 32)`. It runs once per batch, so the dispatch costs little, and it
+/// avoids monomorphizing `decode_four_quarter_u12/u8` four times.
 #[inline(always)]
 fn stitch_prefix_batch_dispatch<S: Simd>(
     simd: S,

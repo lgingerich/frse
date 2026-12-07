@@ -8,7 +8,7 @@ use std::sync::Arc;
 use super::residual::{
     SymbolChoice, select_symbol_table_scaled, try_encode_radix4, try_encode_radix64,
 };
-use super::{ANCHOR_TRAINING_BYTES_MIN, EncodeSettings};
+use super::{ANCHOR_TRAINING_BYTES_MIN, EncodeSettings, FRONT_CODING_SAVING_RATIO_MIN};
 use crate::block::{PREFIX_DICTIONARY_PREFIXES_MAX, ResidualData, STRIDE8_ROWS};
 use crate::block::{PackedResidual, RadixResidual, SkeletonResidual};
 use crate::codecs::mini_block::{MINI_BLOCK_ROWS, id_byte_width};
@@ -16,7 +16,7 @@ use crate::codecs::radix::{
     Alphabet16, Alphabet64, RadixExceptions, RadixSample, discover_radix64_sample,
 };
 use crate::codecs::symbol::{SymbolEncoder, SymbolScratchSlot, SymbolTable};
-use crate::util::bytes::{lcp_len, mask_popcount};
+use crate::util::bytes::{FIBONACCI_HASH_MULTIPLIER, lcp_len, mask_popcount};
 use crate::util::input::RowSource;
 use crate::util::wire::{
     estimate_packed_u32_lens_scaled, estimate_packed_u32_range, estimate_packed_u32_slice_scaled,
@@ -112,14 +112,35 @@ struct SampledChunks<'a> {
     chunk_bounds: Vec<Range<usize>>,
 }
 
+/// Rows per contiguous sample chunk: four aligned 8-row `Stride8Prefix` groups, so a chunk shows
+/// local prefix sharing and runs of repeated values the way the full block does.
+const CHUNK_ROWS: usize = 32;
+/// Most chunks sampled per block, so the sample holds at most `CHUNK_ROWS * CHUNKS_MAX` (512)
+/// rows. Sixteen spread-out chunks are enough for Chao2 chunk-incidence counts.
+const CHUNKS_MAX: usize = 16;
+const _: () = assert!(CHUNK_ROWS.is_multiple_of(STRIDE8_ROWS));
+// Chunk ids and per-row chunk incidence counts are `u16` in `collect_anchor_sample`.
+const _: () = assert!(CHUNKS_MAX <= u16::MAX as usize);
+
+/// Fewest sample chunks for a holdout split (half mine prefixes, half score them).
+const HOLDOUT_CHUNKS_MIN: u32 = 4;
+/// Fewest valid sample rows for a holdout split, so each half is big enough to mine and score.
+const HOLDOUT_ROWS_MIN: usize = 128;
+/// Rows each evaluation chunk adds to the holdout set while it holds fewer than
+/// [`HOLDOUT_EVAL_BYTES_SOFT_MAX`] bytes, and [`HOLDOUT_EVAL_CHUNK_ROWS_LATE`] after that.
+const HOLDOUT_EVAL_CHUNK_ROWS: usize = 16;
+const HOLDOUT_EVAL_CHUNK_ROWS_LATE: usize = 8;
+/// Evaluation bytes after which each later chunk adds fewer rows: every candidate mode trial-
+/// encodes the evaluation rows, so long rows would make selection cost grow with row length.
+const HOLDOUT_EVAL_BYTES_SOFT_MAX: usize = 6 * 1024;
+
+/// A prefix frame must cost at most this percentage of `Direct`'s estimated wire bytes: it adds
+/// an anchor table and a per-row anchor lookup, so it must save at least 5% to be chosen.
+const PREFIX_FRAME_WIRE_PERCENT_MAX: usize = 95;
+
 /// Collect up to `CHUNKS_MAX` contiguous `CHUNK_ROWS`-row chunks aligned to `Stride8Prefix` groups.
 fn collect_aligned_chunks<'a, R: RowSource<'a>>(rows: &R) -> SampledChunks<'a> {
-    const CHUNK_ROWS: usize = 32;
-    const CHUNKS_MAX: usize = 16;
     const CHUNK_GROUPS: usize = CHUNK_ROWS / STRIDE8_ROWS;
-    const _: () = assert!(CHUNK_ROWS.is_multiple_of(STRIDE8_ROWS));
-    // Chunk ids and per-row chunk incidence counts are `u16` in `collect_anchor_sample`.
-    const _: () = assert!(CHUNKS_MAX <= u16::MAX as usize);
 
     let row_count = rows.len();
     let sample_capacity = row_count.min(CHUNK_ROWS * CHUNKS_MAX);
@@ -503,7 +524,7 @@ fn estimate_framed_residuals_wire<'s>(
     let mut best_pays_symbol = false;
 
     // 2. Radix4 (`SkeletonNibble16` / `Nibble16` + optional PFOR exceptions).
-    // Mirrors `encode_direct` / `finish_prefix_frame`: when Radix4 succeeds, skip Radix64 and
+    // Mirrors `encode_direct` / `encode_prefix_frame_payload`: when Radix4 succeeds, skip Radix64 and
     // Symbol training completely.
     let radix4_wire = estimate_framed_residuals_wire_radix4(
         residual_rows,
@@ -749,18 +770,21 @@ struct MdlProbeContext<'a> {
     settings: EncodeSettings<'a>,
 }
 
+/// Split the valid sample rows into `CHUNK_ROWS`-row chunks: even chunks mine prefixes, and
+/// the first rows of each odd chunk score them.
 fn split_holdout_chunks<'a>(rows: &[&'a [u8]]) -> (Vec<&'a [u8]>, Vec<&'a [u8]>) {
     let mut mine_rows = Vec::with_capacity(rows.len() / 2);
-    let mut eval_rows = Vec::with_capacity(96);
+    // A presizing hint (six full evaluation chunks); the vector grows if more rows arrive.
+    let mut eval_rows = Vec::with_capacity(6 * HOLDOUT_EVAL_CHUNK_ROWS);
     let mut eval_bytes = 0usize;
-    for (chunk_index, chunk) in rows.chunks(32).enumerate() {
+    for (chunk_index, chunk) in rows.chunks(CHUNK_ROWS).enumerate() {
         if chunk_index % 2 == 0 {
             mine_rows.extend_from_slice(chunk);
         } else {
-            let take = if eval_bytes >= 6 * 1024 {
-                8.min(chunk.len())
+            let take = if eval_bytes >= HOLDOUT_EVAL_BYTES_SOFT_MAX {
+                HOLDOUT_EVAL_CHUNK_ROWS_LATE.min(chunk.len())
             } else {
-                16.min(chunk.len())
+                HOLDOUT_EVAL_CHUNK_ROWS.min(chunk.len())
             };
             for &row in &chunk[..take] {
                 eval_bytes += row.len();
@@ -799,13 +823,14 @@ fn estimate_whole_dictionary_wire(
     let sample_lcp_wire = packed_u32_slice_wire_len(&sample_lcps);
     // A small table with no seed stays raw (`estimate_anchor_payload_wire` trains no symbol
     // table), so front coding pays once the shared prefixes outweigh their LCP table. Otherwise
-    // the symbol table already shrinks those prefixes, and front coding must win 3:1.
+    // the symbol table already shrinks those prefixes, and front coding must win
+    // `FRONT_CODING_SAVING_RATIO_MIN` to 1.
     let anchors_stay_raw =
         unique_bytes_estimate < ANCHOR_TRAINING_BYTES_MIN && context.settings.seed.is_none();
     let lcp_saving_min = if anchors_stay_raw {
         sample_lcp_wire
     } else {
-        sample_lcp_wire * 3
+        sample_lcp_wire * FRONT_CODING_SAVING_RATIO_MIN
     };
     let use_front_coding = sample_distinct >= 2 && sample_total_lcp > lcp_saving_min;
 
@@ -1127,7 +1152,8 @@ pub(super) fn select_anchor_mode<'a>(
     } else {
         false
     };
-    let use_holdout = sample.chunk_count >= 4 && sample_valid_len >= 128;
+    let use_holdout =
+        sample.chunk_count >= HOLDOUT_CHUNKS_MIN && sample_valid_len >= HOLDOUT_ROWS_MIN;
     let (mine_rows, eval_rows) = if use_holdout {
         split_holdout_chunks(&sample.radix.rows)
     } else {
@@ -1274,7 +1300,7 @@ fn select_anchor_mode_tournament<'a>(
     let mut best_choice = AnchorChoice::Direct(direct_trained);
     let mut best_wire = direct_wire;
     // A prefix frame must save at least 5% over `Direct` as well as beat the best so far.
-    let prefix_ceiling = (direct_wire * 95) / 100;
+    let prefix_ceiling = (direct_wire * PREFIX_FRAME_WIRE_PERCENT_MAX) / 100;
 
     // --- Candidate 1: WholeDictionary ---
     if let Some(prefilter) = candidates.whole_dictionary {
@@ -1312,6 +1338,10 @@ fn select_anchor_mode_tournament<'a>(
 
 /// Shortest prefix [`mine_frequent_prefixes`] keeps.
 const MINED_PREFIX_LEN_MIN: usize = 12;
+/// Longest prefix the LCP-interval scan mines: deeper shared runs mine their first 256 bytes.
+/// Rows that share more than that are mostly repeats, which `WholeDictionary` handles, and the cap
+/// keeps a few long rows from filling the prefix table with near-whole-row anchors.
+const MINED_PREFIX_LEN_MAX: usize = 256;
 /// Row-head bytes hashed by the mining pre-filter, read from every row at least
 /// `MINED_PREFIX_LEN_MIN` long.
 const MINED_PREFIX_HEAD_BYTES: usize = 4;
@@ -1374,7 +1404,7 @@ fn mine_frequent_prefixes_any_frequent_head(sample: &[&[u8]], support_min: usize
             let mut head = [0u8; MINED_PREFIX_HEAD_BYTES];
             head.copy_from_slice(&row[..MINED_PREFIX_HEAD_BYTES]);
             let key = u32::from_le_bytes(head);
-            let slot = (key.wrapping_mul(0x9E37_79B1) >> 24) as usize;
+            let slot = (key.wrapping_mul(FIBONACCI_HASH_MULTIPLIER) >> 24) as usize;
             let next = head_buckets[slot] + 1;
             head_buckets[slot] = next;
             if usize::from(next) >= support_min {
@@ -1397,7 +1427,7 @@ fn mine_frequent_prefixes_lcp_intervals<'a>(
     let mut stack: Vec<(usize, usize)> = Vec::with_capacity(64);
     for index in 0..sample_len {
         let next_lcp = if index + 1 < sample_len {
-            lcp_len(sorted[index], sorted[index + 1]).min(256)
+            lcp_len(sorted[index], sorted[index + 1]).min(MINED_PREFIX_LEN_MAX)
         } else {
             0
         };

@@ -12,8 +12,8 @@ use crate::block::{
     STRIDE8_ROWS, SkeletonResidual, raw_row_span, row_len, skeleton_row_span,
 };
 use crate::codecs::radix::{
-    Alphabet16, Alphabet64, NO_DIGIT, NibbleSimdRegisters, RadixExceptions, SkeletonSimdRegisters,
-    SkeletonTemplate,
+    Alphabet16, Alphabet64, NIBBLE_DIGIT_MASK, NO_DIGIT, NibbleSimdRegisters, RADIX64_DIGIT_MASK,
+    RadixExceptions, SkeletonSimdRegisters, SkeletonTemplate,
 };
 use crate::codecs::symbol::{
     SymbolStream, TokenVerdicts, VERDICT_SCRATCH, scan_symbol_verdicts,
@@ -282,7 +282,7 @@ impl FrseBlock {
                     return;
                 }
                 let compressed = &payload[payload_start..payload_end];
-                if (compressed[0] & 0x3F) != first_digit
+                if (compressed[0] & RADIX64_DIGIT_MASK) != first_digit
                     || compressed[..full_bytes] != packed_prefix[..full_bytes]
                 {
                     return;
@@ -409,7 +409,7 @@ fn filter_starts_with_direct_skeleton(
                 if payload_start == payload_end {
                     return;
                 }
-                if first_is_variable && (payload[payload_start] & 0x0F) != first_nibble {
+                if first_is_variable && (payload[payload_start] & NIBBLE_DIGIT_MASK) != first_nibble {
                     return;
                 }
                 skeleton.decode_row_simd(
@@ -660,10 +660,11 @@ fn filter_starts_with_direct_nibble16(
             let compressed = &payload[payload_start..payload_end];
             // Deliberate short-circuit: the first nibble rejects most rows before the whole-byte
             // compare, and an odd needle then checks its last nibble.
-            if (compressed[0] & 0x0F) == first_nibble
+            if (compressed[0] & NIBBLE_DIGIT_MASK) == first_nibble
                 && compressed[..full_bytes] == packed_prefix[..full_bytes]
                 && (needle_len & 1 == 0
-                    || (compressed[full_bytes] & 0x0F) == (packed_prefix[full_bytes] & 0x0F))
+                    || (compressed[full_bytes] & NIBBLE_DIGIT_MASK)
+                        == (packed_prefix[full_bytes] & NIBBLE_DIGIT_MASK))
             {
                 set_bit(output_bitmap, row_index);
             }

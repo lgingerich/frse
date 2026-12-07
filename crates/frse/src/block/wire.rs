@@ -124,7 +124,8 @@ impl<'a> ReadOptions<'a> {
 /// - `0..4`: magic (`b"FRSE"`)
 /// - `4`: wire format version (`WIRE_VERSION = 1`)
 /// - `5`: `flags` byte (below)
-/// - `6`: `ext_flags` byte (`0x01` = `HAS_NULLS`, `0x02` = `HAS_CHECKSUM`, `0x04` = `ANCHOR_FRONT_CODED`; bits `3..=7` reserved)
+/// - `6`: `ext_flags` byte (`0x01` = `EXT_HAS_NULLS`, `0x02` = `EXT_HAS_CHECKSUM`,
+///   `0x04` = `EXT_ANCHOR_FRONT_CODED`; bits `3..=7` reserved)
 /// - `7..11`: `row_count` (`u32` little-endian)
 ///
 /// `flags` bit layout:
@@ -132,7 +133,7 @@ impl<'a> ReadOptions<'a> {
 /// - `2`: `anchor_wire_compressed`
 /// - `3`: `uses_external_seed`
 /// - `4..=6`: [`ResidualMode`] (`0..=5`)
-/// - `7`: `has_exceptions` (PFOR sparse exception table; valid only for radix residual modes)
+/// - `7`: `has_exceptions` (PFOR sparse exception table; valid only for radix residual modes).
 #[derive(Debug, Clone, Copy)]
 pub(super) struct HeaderFlags {
     pub(super) anchor_mode: AnchorMode,
@@ -368,6 +369,10 @@ impl FrseBlock {
     /// Serialize this block into an exact, self-contained `FRSE` wire byte vector.
     ///
     /// Guaranteed invariant: `self.to_bytes().len() == self.compressed_bytes()`.
+    ///
+    /// # Panics
+    /// Panics only if an internal invariant is broken, which is a bug in this crate; never on
+    /// caller input.
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(u64_to_usize(self.wire_len));
@@ -1407,7 +1412,7 @@ fn read_anchor_payload<'a>(
         AnchorPayload::SymbolCompressed(symbol_table) => {
             if (decoded_len as u64) > symbol_table.decoded_bytes_max(wire_len) {
                 return Err(CodecError::CorruptBlock {
-                    detail: "symbol payload decoded length does not match row length",
+                    detail: "anchor table length exceeds what its symbol payload can decode to",
                 });
             }
             let padded = decoded_len

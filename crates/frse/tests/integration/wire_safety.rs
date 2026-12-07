@@ -484,7 +484,7 @@ fn rejects_oom_and_overflow_bombs() {
     // Must be rejected by O(1) expansion check *before* allocating `raw_anchor_len` bytes.
     assert_eq!(
         FrseBlock::from_bytes(&anchor_bomb, &ReadOptions::default()).err(),
-        corrupt("symbol payload decoded length does not match row length")
+        corrupt("anchor table length exceeds what its symbol payload can decode to")
     );
 
     // 5. WholeDictionary constant-run block with 100_000 identical rows deserializes in O(wire_bytes)

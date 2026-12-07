@@ -84,6 +84,10 @@ impl FrseBlock {
     ///
     /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(row_count / 64)`
     /// words.
+    ///
+    /// # Panics
+    /// Panics only if an internal invariant is broken, which is a bug in this crate; never on
+    /// caller input (a short mask returns an error).
     pub fn filter_is_null(
         &self,
         selection_mask: Option<&[u64]>,

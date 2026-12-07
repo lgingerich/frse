@@ -366,6 +366,10 @@ impl<'a> FrseBlockRef<'a> {
 
     /// Number of `NULL` rows in this block (`0` if non-nullable; computed once lazily from the
     /// borrowed validity bitmap).
+    ///
+    /// # Panics
+    /// Panics only if an internal invariant is broken, which is a bug in this crate; never on
+    /// caller input.
     #[inline]
     #[must_use]
     pub fn null_count(&self) -> u32 {
@@ -712,6 +716,10 @@ impl<'a> FrseBlockRef<'a> {
 
     /// Borrow the fully materialized [`FrseBlock`], lazily deserializing and caching it once
     /// across concurrent readers via [`OnceLock::get_or_init`].
+    ///
+    /// # Panics
+    /// Panics only if an internal invariant is broken, which is a bug in this crate; never on
+    /// caller input or wire bytes (those return errors).
     pub fn as_block(&self) -> Result<&FrseBlock, CodecError> {
         match self.owned.get_or_init(|| {
             let options = ReadOptions::new()

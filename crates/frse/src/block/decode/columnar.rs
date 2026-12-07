@@ -293,6 +293,10 @@ impl FrseBlock {
     /// # Errors
     /// Returns [`CodecError::Row`] wrapping [`RowError::RangeOutOfBounds`] if
     /// `range.start > range.end` or `range.end > self.row_count()`.
+    ///
+    /// # Panics
+    /// Panics only if an internal invariant is broken, which is a bug in this crate; never on
+    /// caller input (a bad range returns an error).
     pub fn decode_range(
         &self,
         range: Range<u32>,

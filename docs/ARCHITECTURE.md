@@ -35,7 +35,7 @@ In memory, [`BlockData`](../crates/frse/src/block/mod.rs) makes the valid combin
 ### Stage 1 — 1-Hop Anchor Frame (`AnchorMode`, 2 bits)
 - `WholeDictionary = 0`: Whole-value dictionary (strictly lexicographically sorted, wire-only front-coded + optionally `Symbol`-compressed anchor table kept flat in memory) + `O(1)` 64-row RLE/bit-packed/sparse `MiniBlockIds`. Residual mode is always `Empty`. Sorted anchors enable zero-allocation wire validation, `O(1)` ID-based `compare_rows`, `O(log D)` exact dictionary pruning and ID-range filtering, and zero-copy direct dictionary export (`WholeDictionaryExport`) for Arrow `DictionaryArray` and `StringViewArray` construction in `frse-arrow`.
 - `Stride8Prefix = 1`: Local/sorted prefix frame (`anchor_id = row >> 3`, compact `u16` per-row prefix length).
-- `PrefixDictionary = 2`: Global/unsorted prefix dictionary mined via exact LCP intervals on a contiguous block sample (up to 255 prefix-free prefixes; anchor `0 = ""`, exact full-anchor match in `1B/row` with zero sentinel or `prefix_lens` array).
+- `PrefixDictionary = 2`: Global/unsorted prefix dictionary mined via exact LCP intervals on a contiguous block sample (up to 255 prefix-free prefixes; each row stores a `u8` anchor id and its prefix is that whole anchor, with anchor `0 = ""` for rows matching none).
 - `Direct = 3`: Identity frame (zero prefix framing overhead).
 - Both prefix modes share a single unified `PrefixFrame` (`AnchorTable` + `PrefixIndex::{Stride8, Dictionary}`), so 4-quarter SIMD decoding, `O(1)` random access, range/take late materialization, and compressed-domain queries execute over one code path.
 
@@ -72,8 +72,8 @@ tests/integration           ──▶ frse, plus the same bench modules via #[pa
 Inside `src/`, all internal modules are crate-private (`lib.rs` re-exports the curated public API) and organized into three strict dependency tiers (`block` → `codecs` → `util`), sharing standalone `config.rs` and `errors.rs`:
 
 - **Top-level:**
-  - `lib.rs`: Crate docs, module tree, and public API re-exports (`FrseCodec`, `FrseBlock`, `FrseBlockRef`, `SeedDictionary`, `CodecConfig`, `CodecError`, `RowError`, `CodecScratch`, `AnchorMode`, `ResidualMode`, `SymbolWidth`, `WholeDictionaryExport`, `ColumnOffset`, `CompareOp`, `Collation`, `BinaryCollation`, `AsciiCaseInsensitiveCollation`, `verify_block_checksum`, and `release_thread_scratch`).
-  - `config.rs`: Numerical & wire-extension knobs (`CodecConfig`, validated when set; out-of-range values are rejected, never clamped). Depends only on `errors.rs`.
+  - `lib.rs`: Crate docs, module tree, and public API re-exports (`FrseCodec`, `FrseBlock`, `FrseBlockRef`, `SeedDictionary`, `CodecConfig`, `DecodeLimits`, `EncodeOptions`, `ReadOptions`, `CodecError`, `RowError`, `CodecScratch`, `AnchorMode`, `ResidualMode`, `SymbolWidth`, `WholeDictionaryExport`, `ColumnOffset`, `CompareOp`, `Collation`, `BinaryCollation`, `AsciiCaseInsensitiveCollation`, the `BLOCK_ROWS_MAX` / `BLOCK_UNCOMPRESSED_BYTES_MAX` / `DECODE_BUFFER_PADDING` constants, `verify_block_checksum`, and `release_thread_scratch`).
+  - `config.rs`: Numerical & wire-extension knobs (`CodecConfig`, validated when set; out-of-range values are rejected, never clamped), read-side `DecodeLimits`, and the block-size ceilings. Depends only on `errors.rs`.
   - `errors.rs`: Standalone public `CodecError` enum shared across all tiers, plus the compact `RowError` returned by per-row calls, sized so their results fit in registers (zero internal dependencies).
   - `crates/frse-arrow/`: Separate zero-`unsafe` workspace crate exposing idiomatic extension traits (`ArrowByteArray`, `FrseCodecArrowExt`, `FrseBlockArrowExt`) and the `FrseArrowError` decode error (wraps `CodecError` and `arrow-schema`'s `ArrowError`, exposed via `source()`) for `arrow-array` / `arrow-buffer` encode/decode (`StringArray`, `LargeStringArray`, `BinaryArray`, `LargeBinaryArray`, `StringViewArray`, `BinaryViewArray`, range/indices decode, and `WholeDictionary` `DictionaryArray<UInt32Type>` export, including sliced `NullBuffer` handling).
 - **Tier 0 — `util/`** (pure utilities; zero codec or block dependencies):
@@ -81,8 +81,8 @@ Inside `src/`, all internal modules are crate-private (`lib.rs` re-exports the c
   - `util/bytes.rs`: Byte primitives (`lcp_len`, `coprime_stride`, `fnv1a_64`, `fnv64_parts`, deterministic streaming `SipHasher24` (a `WireSink`), `mask_popcount`, linear-time Crochemore-Perrin Two-Way `find_substring_position`, ASCII case-insensitive helpers, `next_prefix_upper_bound`).
   - `util/scratch.rs`: Thread-local reusable query buffers (`with_scratch` take/use/put-back slots, re-entrancy safe), freed by `release_thread_scratch`.
   - `util/crc32c.rs`: Pure safe Rust slicing-by-8 Castagnoli CRC32C (`0x82F63B78`).
-  - `util/bitmap.rs`: 64-bit output bitmap & Arrow LSB-first validity / `selection_mask` active-row helpers (`init_bitmap`, `ActiveRows` (`selection_mask` ∧ validity view: `word`, `contains`, `for_each`, `fill`, `invert_within`), `is_valid_bit`, `normalize_validity`, `validate_borrowed_validity`, etc.).
-  - `util/wire.rs`: `WireSink` (`Vec<u8>`, `CountingSink`, and `SipHasher24` in `util/bytes.rs`), checked `WireReader` cursor, and compact `u16`/`u32` (including 64-element sparse mini-blocks) serialization + zero-copy borrowed random-access helpers (`borrow_compact_u16/u32_slice`, `read_compact_u32_at`).
+  - `util/bitmap.rs`: 64-bit output bitmap & Arrow LSB-first validity / `selection_mask` active-row helpers (`init_bitmap`, `ActiveRows` (`selection_mask` ∧ validity view: `word`, `contains`, `for_each`, `fill`, `invert_within`), `is_valid_bit`, `normalize_validity`, `copy_validity_range`, `copy_validity_indices`, etc.). Borrowed wire validity is checked by `validate_borrowed_validity` in `block/wire.rs`.
+  - `util/wire.rs`: `WireSink` (`Vec<u8>`, `CountingSink`, and `SipHasher24` in `util/bytes.rs`), checked `WireReader` cursor, and packed `u16`/`u32` serialization in 64-element Frame-of-Reference groups (including sparse groups) + the zero-copy `BorrowedPackedU32` view (`O(1)` open, random-access `get`).
   - `util/input.rs`: Sealed `ColumnOffset` (`i32`/`u32`/`i64`), zero-copy `RowSource<'a>` trait, `SliceRows`, and `FlatRows` (flat-buffer offset-array encode inputs avoiding a 16 B/row `Vec<&[u8]>` staging allocation).
 - **Tier 1 — `codecs/`** (self-contained compression building blocks; depend only on `util/` and `config.rs`):
   - `codecs/mod.rs`: Codec tier facade.
@@ -116,7 +116,7 @@ Inside `src/`, all internal modules are crate-private (`lib.rs` re-exports the c
     - `block/decode/framed.rs`: 4-quarter ILP `fearless_simd` decoders for `Direct` and `PrefixFrame` blocks (hoisted `PrefixCursor`, L1-batched two-pass `Prefix + Symbol`, post-SIMD PFOR exception patching).
     - `block/decode/columnar.rs`: Vectorized range decode (`decode_range`), hoisted-SIMD late materialization (`decode_indices`), and validity slice/gather helpers (`copy_validity_range`, `copy_validity_indices`).
   - `block/query/`:
-    - `block/query/mod.rs`: Shared stack-buffered row fallback (`with_decoded_row`).
+    - `block/query/mod.rs`: Shared decoded-row fallbacks over a stack buffer or reused thread-local scratch (`with_decoded_valid_row`, `with_decoded_valid_row_pair`) and batched row streaming (`for_each_row_batched`).
     - `block/query/scalar.rs`: SQL 3-valued scalar predicates (`byte_len`, `eq`, `ne`, `row_eq`, `hash_row`, `hash_all`, `hash_all_with`, `starts_with`, `ends_with`, `compare_bound`, `lt`, `le`, `gt`, `ge`, `compare_rows`, `contains`).
     - `block/query/prune.rs`: Block-level pruning (`value_min`, `value_max`, `might_contain`, `might_contain_range`, `might_contain_prefix`, `might_contain_substring`) combining lazily cached in-memory zone maps with `O(1)` `RadixResidual` alphabet/template rejection.
     - `block/query/filter/`: Vectorized 64-bit bitmap filters with `selection_mask: Option<&[u64]>` pushdown:

@@ -34,6 +34,11 @@ const SEED_FINGERPRINT_BYTES: usize = size_of::<u128>();
 /// the trained table's wire overhead outweighs what it can save.
 const ANCHOR_TRAINING_BYTES_MIN: usize = 128;
 
+/// How many times its own LCP-table wire bytes front coding must remove from a `WholeDictionary`
+/// table that also gets a `SymbolTable`: the symbol table already folds shared prefixes into
+/// multi-byte phrases, so front coding only pays when the prefixes are long.
+const FRONT_CODING_SAVING_RATIO_MIN: usize = 3;
+
 /// Read-only encode settings threaded through anchor/residual selection and building: the codec
 /// configuration plus an optional cross-page symbol seed.
 #[derive(Debug, Clone, Copy)]

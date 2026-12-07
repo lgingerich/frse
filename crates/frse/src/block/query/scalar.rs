@@ -181,6 +181,9 @@ impl FrseBlock {
                 let right_prefix = prefix.as_ref().map_or(&[][..], |prefix_frame| {
                     prefix_frame.prefix_slice(right_row_id)
                 });
+                // Equal prefixes reduce row equality to residual equality, compared encoded.
+                // Different prefixes can still spell equal rows (prefix `ab` plus residual `c`
+                // equals prefix `a` plus residual `bc`), so those rows decode and compare whole.
                 if left_prefix == right_prefix {
                     assert!(
                         left_prefix.len() <= left_len,
@@ -221,6 +224,7 @@ impl FrseBlock {
                             );
                         }
                         ResidualData::Radix(radix) => {
+                            // `None` (a row is a PFOR exception) falls through to the decode.
                             if let Some(matched) = radix.row_pair_eq(left_row_id, right_row_id) {
                                 return matched;
                             }
@@ -279,6 +283,10 @@ impl FrseBlock {
     /// - For other framed modes, decodes in L1/L2-friendly row- and byte-bounded streaming batches
     ///   and hashes directly.
     /// - For `NULL` rows, writes `0u64` without invoking `hasher`.
+    ///
+    /// # Panics
+    /// Panics only if an internal invariant is broken, which is a bug in this crate; never on
+    /// caller input. A panic from `hasher` itself propagates.
     pub fn hash_all_with<F>(&self, output: &mut Vec<u64>, mut hasher: F)
     where
         F: FnMut(&[u8]) -> u64,

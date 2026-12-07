@@ -13,7 +13,7 @@ use crate::block::{
     STRIDE8_ROWS, SkeletonResidual, raw_row_span, row_len, skeleton_row_span,
 };
 use crate::codecs::radix::{
-    NibbleSimdRegisters, PackedAlphabet, RadixExceptions, SkeletonSimdRegisters,
+    NIBBLE_DIGIT_MASK, NibbleSimdRegisters, PackedAlphabet, RadixExceptions, SkeletonSimdRegisters,
 };
 use crate::codecs::symbol::{
     SymbolStream, TokenVerdicts, VERDICT_SCRATCH, Verdict, scan_symbol_verdicts,
@@ -269,7 +269,7 @@ impl FrseBlock {
         {
             return self.filter_eq(low, selection_mask, output_bitmap);
         }
-        // O(1) zone-map reject if bounds are already cached or wire-loaded.
+        // O(1) zone-map reject if the bounds are already cached (they are never on the wire).
         if let Some((value_min, value_max)) = self.cached_zone_map_bounds()
             && zone_map_excludes(value_min, value_max, lower, upper)
         {
@@ -433,13 +433,14 @@ impl FrseBlock {
                 let anchor_verdicts = filter_compare_prefix_verdicts(prefix_frame, query);
                 active_rows.for_each(|row_index| {
                     match anchor_verdicts[usize::from(row_anchors[row_index])] {
-                        0 => {}
-                        1 => set_bit(output_bitmap, row_index),
-                        3 => {
+                        ANCHOR_VERDICT_REJECT => {}
+                        ANCHOR_VERDICT_ACCEPT => set_bit(output_bitmap, row_index),
+                        ANCHOR_VERDICT_LENGTH_DECIDES => {
                             if op.matches(row_len(row_out_offsets, row_index).cmp(&bound.len())) {
                                 set_bit(output_bitmap, row_index);
                             }
                         }
+                        // `ANCHOR_VERDICT_UNDECIDED`, the only other code.
                         _ => {
                             if op.matches(self.compare_bound_valid(row_index, bound)) {
                                 set_bit(output_bitmap, row_index);
@@ -668,7 +669,7 @@ fn filter_compare_direct_skeleton_scan(
             let first_row_byte = if first_is_constant {
                 constant_first_byte
             } else {
-                alphabet.digit_bytes()[usize::from(payload[payload_start] & 0x0F)]
+                alphabet.digit_bytes()[usize::from(payload[payload_start] & NIBBLE_DIGIT_MASK)]
             };
             let matched = match first_row_byte.cmp(&first_bound_byte) {
                 Ordering::Less => less_matches,
@@ -691,13 +692,26 @@ fn filter_compare_direct_skeleton_scan(
     });
 }
 
-/// Per-anchor range verdicts of a `PrefixDictionary` frame: 0 = reject, 1 = accept,
-/// 2 = undecided (decode the row), 3 = the anchor equals the bound, so the row length decides
-/// (`Le`/`Gt`).
+// Per-anchor range verdict codes of `filter_compare_prefix_verdicts`. Plain `u8` codes rather than
+// an enum: an enum version measured 5-7% slower on the `PrefixDictionary` `lt` filter
+// (5_NaturalText), so the codes stay bytes. `u8::from(bool)` yields REJECT or ACCEPT.
+/// No row with this anchor matches.
+const ANCHOR_VERDICT_REJECT: u8 = 0;
+/// Every row with this anchor matches.
+const ANCHOR_VERDICT_ACCEPT: u8 = 1;
+/// The residual decides: compare the decoded row.
+const ANCHOR_VERDICT_UNDECIDED: u8 = 2;
+/// The anchor equals the bound, so the row length decides (`Le` / `Gt`): a row with nothing
+/// past the anchor equals the bound, and any longer row sorts after it.
+const ANCHOR_VERDICT_LENGTH_DECIDES: u8 = 3;
+const _: () = assert!(ANCHOR_VERDICT_REJECT == 0 && ANCHOR_VERDICT_ACCEPT == 1);
+
+/// Per-anchor range verdicts of a `PrefixDictionary` frame, indexed by anchor id: one of the
+/// `ANCHOR_VERDICT_*` codes.
 #[inline]
 fn filter_compare_prefix_verdicts(prefix_frame: &PrefixFrame, query: RangeQuery<'_>) -> [u8; 256] {
     let RangeQuery { op, bound } = query;
-    let mut anchor_verdicts = [2u8; 256];
+    let mut anchor_verdicts = [ANCHOR_VERDICT_UNDECIDED; 256];
     assert!(
         prefix_frame.anchors.count() <= anchor_verdicts.len(),
         "a PrefixDictionary row stores its anchor id in one byte"
@@ -716,11 +730,11 @@ fn filter_compare_prefix_verdicts(prefix_frame: &PrefixFrame, query: RangeQuery<
                 u8::from(op.matches(Ordering::Greater))
             }
             Ordering::Equal if anchor_slice.len() == bound.len() => match op {
-                RangeOp::Lt => 0,
-                RangeOp::Ge => 1,
-                RangeOp::Le | RangeOp::Gt => 3,
+                RangeOp::Lt => ANCHOR_VERDICT_REJECT,
+                RangeOp::Ge => ANCHOR_VERDICT_ACCEPT,
+                RangeOp::Le | RangeOp::Gt => ANCHOR_VERDICT_LENGTH_DECIDES,
             },
-            Ordering::Equal => 2,
+            Ordering::Equal => ANCHOR_VERDICT_UNDECIDED,
         };
     }
     anchor_verdicts
