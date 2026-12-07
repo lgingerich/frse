@@ -23,7 +23,7 @@ impl FrseBlock {
     #[inline]
     #[must_use]
     pub fn value_min(&self) -> Option<&[u8]> {
-        self.zone_map_bounds().map(|(min_val, _)| min_val)
+        self.zone_map_bounds().map(|(value_min, _)| value_min)
     }
 
     /// Maximum non-null value in this block under unsigned byte lexicographic order (`None` if the
@@ -57,11 +57,11 @@ impl FrseBlock {
     #[inline]
     fn resolve_zone_map_cache<'a>(&'a self, cache: &'a ZoneMapCache) -> (&'a [u8], &'a [u8]) {
         match cache {
-            ZoneMapCache::WholeDictionaryAnchors { min_id, max_id } => {
+            ZoneMapCache::WholeDictionaryAnchors { id_min, id_max } => {
                 if let BlockData::WholeDictionary { anchors, .. } = &self.data {
                     (
-                        anchors.slice(*min_id as usize),
-                        anchors.slice(*max_id as usize),
+                        anchors.slice(*id_min as usize),
+                        anchors.slice(*id_max as usize),
                     )
                 } else {
                     unreachable!("ZoneMapCache variant is built from, and must match, BlockData")
@@ -93,7 +93,7 @@ impl FrseBlock {
         let validity = self.validity.as_deref();
         match &self.data {
             BlockData::WholeDictionary { ids, .. } => {
-                compute_zone_map_whole_dictionary(ids, self.num_rows as usize, validity)
+                compute_zone_map_whole_dictionary(ids, self.row_count as usize, validity)
             }
             BlockData::Framed {
                 prefix: None,
@@ -103,7 +103,7 @@ impl FrseBlock {
                 offsets.as_deref(),
                 row_out_offsets,
                 payload,
-                self.num_rows as usize,
+                self.row_count as usize,
                 validity,
             ),
             BlockData::Framed {
@@ -125,15 +125,15 @@ impl FrseBlock {
         row_out_offsets: &[u32],
         validity: Option<&[u8]>,
     ) -> Option<ZoneMapCache> {
-        let mut decoded_buf = Vec::new();
+        let mut decoded_buffer = Vec::new();
         let mut batch_offsets = Vec::new();
-        let mut min_buf = Vec::new();
-        let mut max_buf = Vec::new();
+        let mut value_min_buffer = Vec::new();
+        let mut value_max_buffer = Vec::new();
         let mut has_bounds = false;
-        let num_rows = self.num_rows as usize;
+        let row_count = self.row_count as usize;
         let mut batch_start = 0usize;
-        while batch_start < num_rows {
-            let row_limit = (batch_start + STREAM_BATCH_ROWS).min(num_rows);
+        while batch_start < row_count {
+            let row_limit = (batch_start + STREAM_BATCH_ROWS).min(row_count);
             let base_offset = row_out_offsets[batch_start];
             let mut batch_end = batch_start + 1;
             while batch_end < row_limit
@@ -147,28 +147,30 @@ impl FrseBlock {
             }
             self.decode_range(
                 narrow(batch_start)..narrow(batch_end),
-                &mut decoded_buf,
+                &mut decoded_buffer,
                 &mut batch_offsets,
             )
-            .expect("batch_start < batch_end <= num_rows, so decode_range cannot reject the range");
+            .expect(
+                "batch_start < batch_end <= row_count, so decode_range cannot reject the range",
+            );
             for local_row in 0..(batch_end - batch_start) {
                 if !is_valid_bit(validity, batch_start + local_row) {
                     continue;
                 }
-                let row_slice = &decoded_buf
+                let row_slice = &decoded_buffer
                     [batch_offsets[local_row] as usize..batch_offsets[local_row + 1] as usize];
                 if !has_bounds {
-                    min_buf.extend_from_slice(row_slice);
-                    max_buf.extend_from_slice(row_slice);
+                    value_min_buffer.extend_from_slice(row_slice);
+                    value_max_buffer.extend_from_slice(row_slice);
                     has_bounds = true;
                 } else {
-                    if row_slice < min_buf.as_slice() {
-                        min_buf.clear();
-                        min_buf.extend_from_slice(row_slice);
+                    if row_slice < value_min_buffer.as_slice() {
+                        value_min_buffer.clear();
+                        value_min_buffer.extend_from_slice(row_slice);
                     }
-                    if row_slice > max_buf.as_slice() {
-                        max_buf.clear();
-                        max_buf.extend_from_slice(row_slice);
+                    if row_slice > value_max_buffer.as_slice() {
+                        value_max_buffer.clear();
+                        value_max_buffer.extend_from_slice(row_slice);
                     }
                 }
             }
@@ -177,11 +179,11 @@ impl FrseBlock {
         if !has_bounds {
             return None;
         }
-        min_buf.shrink_to_fit();
-        max_buf.shrink_to_fit();
+        value_min_buffer.shrink_to_fit();
+        value_max_buffer.shrink_to_fit();
         Some(ZoneMapCache::Owned {
-            min: min_buf,
-            max: max_buf,
+            min: value_min_buffer,
+            max: value_max_buffer,
         })
     }
 
@@ -216,10 +218,10 @@ impl FrseBlock {
                 _ => {}
             }
         }
-        let Some((min_val, max_val)) = self.zone_map_bounds() else {
+        let Some((value_min, value_max)) = self.zone_map_bounds() else {
             return false;
         };
-        needle >= min_val && needle <= max_val
+        needle >= value_min && needle <= value_max
     }
 
     /// Block-level range pruning predicate with **zero false negatives**: returns `false` only
@@ -245,30 +247,30 @@ impl FrseBlock {
             return false;
         }
         if let BlockData::WholeDictionary { anchors, .. } = &self.data {
-            let lo = match lower {
+            let low = match lower {
                 Some((bound, true)) => anchors.partition_point(|entry| entry < bound),
                 Some((bound, false)) => anchors.partition_point(|entry| entry <= bound),
                 None => 0,
             };
-            let hi = match upper {
+            let high = match upper {
                 Some((bound, true)) => anchors.partition_point(|entry| entry <= bound),
                 Some((bound, false)) => anchors.partition_point(|entry| entry < bound),
                 None => anchors.count(),
             };
-            if lo >= hi {
+            if low >= high {
                 return false;
             }
         }
-        let Some((min_val, max_val)) = self.zone_map_bounds() else {
+        let Some((value_min, value_max)) = self.zone_map_bounds() else {
             return false;
         };
         if let Some((lower_bound, lower_inclusive)) = lower
-            && (max_val < lower_bound || (!lower_inclusive && max_val == lower_bound))
+            && (value_max < lower_bound || (!lower_inclusive && value_max == lower_bound))
         {
             return false;
         }
         if let Some((upper_bound, upper_inclusive)) = upper
-            && (min_val > upper_bound || (!upper_inclusive && min_val == upper_bound))
+            && (value_min > upper_bound || (!upper_inclusive && value_min == upper_bound))
         {
             return false;
         }
@@ -337,25 +339,25 @@ impl FrseBlock {
 /// (zero allocations, zero byte comparisons).
 fn compute_zone_map_whole_dictionary(
     ids: &MiniBlockIds,
-    num_rows: usize,
+    row_count: usize,
     validity: Option<&[u8]>,
 ) -> Option<ZoneMapCache> {
     let mut id_bounds: Option<(u32, u32)> = None;
     let mut include = |id: u32| {
-        id_bounds = Some(id_bounds.map_or((id, id), |(min_id, max_id)| {
-            (min_id.min(id), max_id.max(id))
+        id_bounds = Some(id_bounds.map_or((id, id), |(id_min, id_max)| {
+            (id_min.min(id), id_max.max(id))
         }));
     };
     let mut group_ids = [0u32; MINI_BLOCK_ROWS];
-    for group_idx in 0..ids.group_count() {
-        let count = (num_rows - group_idx * MINI_BLOCK_ROWS).min(MINI_BLOCK_ROWS);
-        let valid_word = validity_word(validity, group_idx, num_rows);
+    for group_index in 0..ids.group_count() {
+        let count = (row_count - group_index * MINI_BLOCK_ROWS).min(MINI_BLOCK_ROWS);
+        let valid_word = validity_word(validity, group_index, row_count);
         if valid_word == 0 {
             continue;
         }
-        match ids.group_kind(group_idx) {
-            GroupKind::Constant(const_id) => {
-                include(const_id);
+        match ids.group_kind(group_index) {
+            GroupKind::Constant(constant_id) => {
+                include(constant_id);
             }
             GroupKind::Sparse {
                 base_id,
@@ -365,22 +367,22 @@ fn compute_zone_map_whole_dictionary(
                     include(base_id);
                 }
                 if (valid_word & exception_mask) != 0 {
-                    let exc_count = exception_mask.count_ones() as usize;
-                    ids.unpack_sparse_exceptions(group_idx, exc_count, &mut group_ids);
+                    let exception_count = exception_mask.count_ones() as usize;
+                    ids.unpack_sparse_exceptions(group_index, exception_count, &mut group_ids);
                     let mut mask = exception_mask;
-                    let mut exc_idx = 0usize;
+                    let mut exception_index = 0usize;
                     while mask != 0 {
                         let lane = mask.trailing_zeros() as usize;
                         if ((valid_word >> lane) & 1) != 0 {
-                            include(group_ids[exc_idx]);
+                            include(group_ids[exception_index]);
                         }
-                        exc_idx += 1;
+                        exception_index += 1;
                         mask &= mask - 1;
                     }
                 }
             }
             GroupKind::Packed => {
-                ids.unpack_group(group_idx, count, &mut group_ids);
+                ids.unpack_group(group_index, count, &mut group_ids);
                 let mut active_mask = valid_word;
                 while active_mask != 0 {
                     let lane = active_mask.trailing_zeros() as usize;
@@ -390,7 +392,7 @@ fn compute_zone_map_whole_dictionary(
             }
         }
     }
-    id_bounds.map(|(min_id, max_id)| ZoneMapCache::WholeDictionaryAnchors { min_id, max_id })
+    id_bounds.map(|(id_min, id_max)| ZoneMapCache::WholeDictionaryAnchors { id_min, id_max })
 }
 
 /// Find `(min, max)` spans directly in `Direct + Raw` payload (zero byte duplication).
@@ -398,26 +400,26 @@ fn compute_zone_map_direct_raw(
     offsets: Option<&[u32]>,
     row_out_offsets: &[u32],
     payload: &[u8],
-    num_rows: usize,
+    row_count: usize,
     validity: Option<&[u8]>,
 ) -> Option<ZoneMapCache> {
-    let mut min_entry: Option<((usize, usize), &[u8])> = None;
-    let mut max_entry: Option<((usize, usize), &[u8])> = None;
-    for row_idx in 0..num_rows {
-        if !is_valid_bit(validity, row_idx) {
+    let mut entry_min: Option<((usize, usize), &[u8])> = None;
+    let mut entry_max: Option<((usize, usize), &[u8])> = None;
+    for row_index in 0..row_count {
+        if !is_valid_bit(validity, row_index) {
             continue;
         }
-        let span = raw_row_span(offsets, row_out_offsets, row_idx);
+        let span = raw_row_span(offsets, row_out_offsets, row_index);
         let row_slice = &payload[span.0..span.1];
-        if min_entry.is_none_or(|(_, current)| row_slice < current) {
-            min_entry = Some((span, row_slice));
+        if entry_min.is_none_or(|(_, current)| row_slice < current) {
+            entry_min = Some((span, row_slice));
         }
-        if max_entry.is_none_or(|(_, current)| row_slice > current) {
-            max_entry = Some((span, row_slice));
+        if entry_max.is_none_or(|(_, current)| row_slice > current) {
+            entry_max = Some((span, row_slice));
         }
     }
-    let min = min_entry?.0;
-    let max = max_entry?.0;
+    let min = entry_min?.0;
+    let max = entry_max?.0;
     Some(ZoneMapCache::RawSpans {
         min: narrow(min.0)..narrow(min.1),
         max: narrow(max.0)..narrow(max.1),

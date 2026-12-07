@@ -46,8 +46,8 @@ where
         self.rows.len()
     }
     #[inline(always)]
-    fn is_valid(&self, idx: usize) -> bool {
-        self.rows.is_valid(idx)
+    fn is_valid(&self, index: usize) -> bool {
+        self.rows.is_valid(index)
     }
     #[inline(always)]
     fn has_nulls(&self) -> bool {
@@ -58,12 +58,12 @@ where
         self.rows.null_count()
     }
     #[inline(always)]
-    fn row(&self, idx: usize) -> &'b [u8] {
-        if !self.rows.is_valid(idx) {
+    fn row(&self, index: usize) -> &'b [u8] {
+        if !self.rows.is_valid(index) {
             return &[];
         }
-        let row = self.rows.row(idx);
-        &row[usize::from(self.prefix_lens[idx])..]
+        let row = self.rows.row(index);
+        &row[usize::from(self.prefix_lens[index])..]
     }
 }
 
@@ -83,8 +83,8 @@ where
         self.rows.len()
     }
     #[inline(always)]
-    fn is_valid(&self, idx: usize) -> bool {
-        self.rows.is_valid(idx)
+    fn is_valid(&self, index: usize) -> bool {
+        self.rows.is_valid(index)
     }
     #[inline(always)]
     fn has_nulls(&self) -> bool {
@@ -95,14 +95,14 @@ where
         self.rows.null_count()
     }
     #[inline(always)]
-    fn row(&self, idx: usize) -> &'b [u8] {
-        if !self.rows.is_valid(idx) {
+    fn row(&self, index: usize) -> &'b [u8] {
+        if !self.rows.is_valid(index) {
             return &[];
         }
-        let anchor_id = usize::from(self.row_anchors[idx]);
+        let anchor_id = usize::from(self.row_anchors[index]);
         let prefix_len =
             (self.anchor_offsets[anchor_id + 1] - self.anchor_offsets[anchor_id]) as usize;
-        &self.rows.row(idx)[prefix_len..]
+        &self.rows.row(index)[prefix_len..]
     }
 }
 
@@ -126,7 +126,7 @@ struct WholeDictionaryDedup {
     anchor_offsets: Vec<u32>,
     ids: Vec<u32>,
     total_raw: u32,
-    max_anchor_len: u32,
+    anchor_len_max: u32,
 }
 
 /// Sort deduplicated `WholeDictionary` anchors in strict unsigned byte lexicographic order and
@@ -143,9 +143,9 @@ fn sort_whole_dictionary_anchors(dedup: &mut WholeDictionaryDedup) {
     fn slice_at<'a>(data: &'a [u8], offsets: &[u32], id: usize) -> &'a [u8] {
         &data[offsets[id] as usize..offsets[id + 1] as usize]
     }
-    let already_sorted = (1..distinct).all(|idx| {
-        slice_at(&dedup.anchor_data, &dedup.anchor_offsets, idx - 1)
-            < slice_at(&dedup.anchor_data, &dedup.anchor_offsets, idx)
+    let already_sorted = (1..distinct).all(|index| {
+        slice_at(&dedup.anchor_data, &dedup.anchor_offsets, index - 1)
+            < slice_at(&dedup.anchor_data, &dedup.anchor_offsets, index)
     });
     if already_sorted {
         return;
@@ -184,9 +184,9 @@ impl FrseBlock {
     fn deduplicate_whole_dictionary_rows<'a, R: RowSource<'a>>(
         rows: &R,
     ) -> Option<WholeDictionaryDedup> {
-        let num_rows = rows.len();
-        let max_distinct = if num_rows >= WHOLE_DICTIONARY_FALLBACK_ROWS_MIN {
-            (num_rows * WHOLE_DICTIONARY_DISTINCT_PERCENT_MAX) / 100
+        let row_count = rows.len();
+        let distinct_max = if row_count >= WHOLE_DICTIONARY_FALLBACK_ROWS_MIN {
+            (row_count * WHOLE_DICTIONARY_DISTINCT_PERCENT_MAX) / 100
         } else {
             usize::MAX
         };
@@ -194,13 +194,13 @@ impl FrseBlock {
         let mut anchor_offsets = Vec::with_capacity(512);
         anchor_offsets.push(0u32);
         let mut seen_values: HashMap<&[u8], u32> = HashMap::with_capacity(512);
-        let mut ids = Vec::with_capacity(num_rows);
+        let mut ids = Vec::with_capacity(row_count);
         let mut total_raw = 0u32;
-        let mut max_anchor_len = 0u32;
+        let mut anchor_len_max = 0u32;
         let mut empty_anchor_id: Option<u32> = None;
 
-        for row_idx in 0..num_rows {
-            if !rows.is_valid(row_idx) {
+        for row_index in 0..row_count {
+            if !rows.is_valid(row_index) {
                 let anchor_id = match empty_anchor_id {
                     Some(existing_id) => existing_id,
                     None => {
@@ -208,7 +208,7 @@ impl FrseBlock {
                             existing_id
                         } else {
                             let next_distinct = anchor_offsets.len();
-                            if next_distinct > max_distinct {
+                            if next_distinct > distinct_max {
                                 return None;
                             }
                             let new_id: u32 = narrow(next_distinct - 1);
@@ -223,7 +223,7 @@ impl FrseBlock {
                 ids.push(anchor_id);
                 continue;
             }
-            let row = rows.row(row_idx);
+            let row = rows.row(row_index);
             // The source checked every row and their total against the `u32` block byte limit.
             let row_len: u32 = narrow(row.len());
             total_raw += row_len;
@@ -231,7 +231,7 @@ impl FrseBlock {
                 existing_id
             } else {
                 let next_distinct = anchor_offsets.len();
-                if next_distinct > max_distinct
+                if next_distinct > distinct_max
                     // Cannot overflow: both lengths are within the `u32` block byte limit.
                     || (next_distinct >= WHOLE_DICTIONARY_FALLBACK_ROWS_MIN
                         && anchor_data.len() + row.len() > WHOLE_DICTIONARY_ANCHOR_BYTES_MAX)
@@ -241,7 +241,7 @@ impl FrseBlock {
                 let new_id: u32 = narrow(next_distinct - 1);
                 anchor_data.extend_from_slice(row);
                 anchor_offsets.push(narrow(anchor_data.len()));
-                max_anchor_len = max_anchor_len.max(row_len);
+                anchor_len_max = anchor_len_max.max(row_len);
                 seen_values.insert(row, new_id);
                 if row.is_empty() {
                     empty_anchor_id = Some(new_id);
@@ -256,7 +256,7 @@ impl FrseBlock {
             anchor_offsets,
             ids,
             total_raw,
-            max_anchor_len,
+            anchor_len_max,
         })
     }
 
@@ -265,7 +265,7 @@ impl FrseBlock {
         settings: EncodeSettings<'_>,
         scratch: Option<&mut SymbolScratchSlot>,
     ) -> Result<Self, R> {
-        let num_rows = rows.len();
+        let row_count = rows.len();
         let Some(mut dedup) = Self::deduplicate_whole_dictionary_rows(&rows) else {
             return Err(rows);
         };
@@ -275,7 +275,7 @@ impl FrseBlock {
             mut anchor_offsets,
             ids,
             total_raw,
-            max_anchor_len,
+            anchor_len_max,
         } = dedup;
 
         let distinct = anchor_offsets.len() - 1;
@@ -287,23 +287,23 @@ impl FrseBlock {
         let mut group_out_offsets = Vec::with_capacity(group_count + 1);
         group_out_offsets.push(0u32);
         let mut running_bytes = 0u32;
-        for group_idx in 0..group_count {
-            let base_row = group_idx * MINI_BLOCK_ROWS;
-            let group_row_count = (num_rows - base_row).min(MINI_BLOCK_ROWS);
-            match mini_ids.group_kind(group_idx) {
-                GroupKind::Constant(const_id) => {
-                    let entry_len =
-                        anchor_offsets[const_id as usize + 1] - anchor_offsets[const_id as usize];
+        for group_index in 0..group_count {
+            let base_row = group_index * MINI_BLOCK_ROWS;
+            let group_row_count = (row_count - base_row).min(MINI_BLOCK_ROWS);
+            match mini_ids.group_kind(group_index) {
+                GroupKind::Constant(constant_id) => {
+                    let entry_len = anchor_offsets[constant_id as usize + 1]
+                        - anchor_offsets[constant_id as usize];
                     running_bytes += entry_len * narrow::<u32, _>(group_row_count);
                 }
                 GroupKind::Sparse {
                     base_id,
                     exception_mask,
                 } => {
-                    let exc_count = exception_mask.count_ones() as usize;
+                    let exception_count = exception_mask.count_ones() as usize;
                     let base_len =
                         anchor_offsets[base_id as usize + 1] - anchor_offsets[base_id as usize];
-                    running_bytes += base_len * narrow::<u32, _>(group_row_count - exc_count);
+                    running_bytes += base_len * narrow::<u32, _>(group_row_count - exception_count);
                     let mut mask = exception_mask;
                     while mask != 0 {
                         let lane = mask.trailing_zeros() as usize;
@@ -345,8 +345,8 @@ impl FrseBlock {
         anchor_data.resize(anchor_data.len() + DECODE_BUFFER_PADDING as usize, 0);
         shrink_if_oversized(&mut anchor_data);
         shrink_if_oversized(&mut anchor_offsets);
-        if let Some(ref mut compressed_buf) = wire_compressed {
-            shrink_if_oversized(compressed_buf);
+        if let Some(ref mut compressed_buffer) = wire_compressed {
+            shrink_if_oversized(compressed_buffer);
         }
 
         let anchors = AnchorTable {
@@ -355,16 +355,16 @@ impl FrseBlock {
             hashes: OnceLock::new(),
             wire_compressed,
             front_coded_lcp_wire,
-            max_len: max_anchor_len,
+            len_max: anchor_len_max,
         };
 
         let (validity, null_count) = rows.into_validity();
         assert!(
-            null_count as usize <= num_rows,
+            null_count as usize <= row_count,
             "a block cannot hold more NULLs than rows"
         );
         let mut block = Self {
-            num_rows: narrow(num_rows),
+            row_count: narrow(row_count),
             total_raw_bytes: total_raw,
             validity,
             null_count,
@@ -391,35 +391,35 @@ impl FrseBlock {
         trained_symbol: Option<TrainedSymbol>,
         scratch: Option<&mut SymbolScratchSlot>,
     ) -> Self {
-        let num_rows = rows.len();
-        let anchor_count = num_rows.div_ceil(STRIDE8_ROWS);
+        let row_count = rows.len();
+        let anchor_count = row_count.div_ceil(STRIDE8_ROWS);
         let mut anchor_data = Vec::new();
         let mut anchor_offsets = Vec::with_capacity(anchor_count + 1);
         anchor_offsets.push(0u32);
-        let mut prefix_lens = Vec::with_capacity(num_rows);
-        let mut max_anchor_len = 0usize;
+        let mut prefix_lens = Vec::with_capacity(row_count);
+        let mut anchor_len_max = 0usize;
         let mut total_residual_bytes = 0usize;
 
-        for group_idx in 0..anchor_count {
-            let base_row = group_idx * STRIDE8_ROWS;
-            let end = (base_row + STRIDE8_ROWS).min(num_rows);
+        for group_index in 0..anchor_count {
+            let base_row = group_index * STRIDE8_ROWS;
+            let end = (base_row + STRIDE8_ROWS).min(row_count);
             let mut anchor: &[u8] = &[];
-            for row_idx in base_row..end {
-                if rows.is_valid(row_idx) {
-                    anchor = rows.row(row_idx);
+            for row_index in base_row..end {
+                if rows.is_valid(row_index) {
+                    anchor = rows.row(row_index);
                     break;
                 }
             }
             anchor_data.extend_from_slice(anchor);
             anchor_offsets.push(narrow(anchor_data.len()));
-            max_anchor_len = max_anchor_len.max(anchor.len());
+            anchor_len_max = anchor_len_max.max(anchor.len());
 
-            for row_idx in base_row..end {
-                if !rows.is_valid(row_idx) {
+            for row_index in base_row..end {
+                if !rows.is_valid(row_index) {
                     prefix_lens.push(0u16);
                     continue;
                 }
-                let row = rows.row(row_idx);
+                let row = rows.row(row_index);
                 // Prefix lengths are stored as `u16`. Clamping is lossless: a shorter shared
                 // prefix is still a prefix, and the remaining bytes go to the residual.
                 let prefix_len = lcp_len(anchor, row).min(usize::from(u16::MAX));
@@ -452,8 +452,8 @@ impl FrseBlock {
 
         anchor_data.resize(anchor_data.len() + DECODE_BUFFER_PADDING as usize, 0);
         shrink_if_oversized(&mut anchor_data);
-        if let Some(ref mut compressed_buf) = wire_compressed {
-            shrink_if_oversized(compressed_buf);
+        if let Some(ref mut compressed_buffer) = wire_compressed {
+            shrink_if_oversized(compressed_buffer);
         }
         let prefix = PrefixFrame {
             anchors: AnchorTable {
@@ -462,18 +462,18 @@ impl FrseBlock {
                 hashes: OnceLock::new(),
                 wire_compressed,
                 front_coded_lcp_wire: None,
-                max_len: narrow(max_anchor_len),
+                len_max: narrow(anchor_len_max),
             },
             index: PrefixIndex::Stride8 { prefix_lens },
         };
-        assert_framed_totals(&row_out_offsets, num_rows, total_raw_bytes);
+        assert_framed_totals(&row_out_offsets, row_count, total_raw_bytes);
         let (validity, null_count) = rows.into_validity();
         assert!(
-            null_count as usize <= num_rows,
+            null_count as usize <= row_count,
             "a block cannot hold more NULLs than rows"
         );
         let mut block = Self {
-            num_rows: narrow(num_rows),
+            row_count: narrow(row_count),
             total_raw_bytes: narrow(total_raw_bytes),
             validity,
             null_count,
@@ -501,28 +501,28 @@ impl FrseBlock {
         trained_symbol: Option<TrainedSymbol>,
         scratch: Option<&mut SymbolScratchSlot>,
     ) -> Self {
-        let num_rows = rows.len();
+        let row_count = rows.len();
         let buckets = prefix_first_byte_buckets(sorted_prefixes);
         let mut anchor_data = Vec::new();
         let mut anchor_offsets = Vec::with_capacity(sorted_prefixes.len() + 2);
         // Anchor 0 is always the empty prefix "" (eliminates any sentinel value).
         anchor_offsets.push(0u32);
         anchor_offsets.push(0u32);
-        let mut max_anchor_len = 0usize;
+        let mut anchor_len_max = 0usize;
         for &prefix in sorted_prefixes {
             anchor_data.extend_from_slice(prefix);
             anchor_offsets.push(narrow(anchor_data.len()));
-            max_anchor_len = max_anchor_len.max(prefix.len());
+            anchor_len_max = anchor_len_max.max(prefix.len());
         }
 
-        let mut row_anchors = Vec::with_capacity(num_rows);
+        let mut row_anchors = Vec::with_capacity(row_count);
         let mut total_residual_bytes = 0usize;
-        for row_idx in 0..num_rows {
-            if !rows.is_valid(row_idx) {
+        for row_index in 0..row_count {
+            if !rows.is_valid(row_index) {
                 row_anchors.push(0u8);
                 continue;
             }
-            let row = rows.row(row_idx);
+            let row = rows.row(row_index);
             let mut matched: Option<(usize, &[u8])> = None;
             if let Some(&first_byte) = row.first() {
                 let (bucket_start, bucket_end) = buckets[usize::from(first_byte)];
@@ -536,15 +536,15 @@ impl FrseBlock {
                         }
                     } else {
                         let bucket = &sorted_prefixes[bucket_start..bucket_end];
-                        let pos = bucket.partition_point(|&prefix| prefix <= row);
-                        if pos > 0 && row.starts_with(bucket[pos - 1]) {
-                            matched = Some((bucket_start + pos - 1, bucket[pos - 1]));
+                        let position = bucket.partition_point(|&prefix| prefix <= row);
+                        if position > 0 && row.starts_with(bucket[position - 1]) {
+                            matched = Some((bucket_start + position - 1, bucket[position - 1]));
                         }
                     }
                 }
             }
-            if let Some((prefix_idx, prefix)) = matched {
-                row_anchors.push(narrow(prefix_idx + 1));
+            if let Some((prefix_index, prefix)) = matched {
+                row_anchors.push(narrow(prefix_index + 1));
                 total_residual_bytes += row.len() - prefix.len();
             } else {
                 row_anchors.push(0u8);
@@ -577,8 +577,8 @@ impl FrseBlock {
 
         anchor_data.resize(anchor_data.len() + DECODE_BUFFER_PADDING as usize, 0);
         shrink_if_oversized(&mut anchor_data);
-        if let Some(ref mut compressed_buf) = wire_compressed {
-            shrink_if_oversized(compressed_buf);
+        if let Some(ref mut compressed_buffer) = wire_compressed {
+            shrink_if_oversized(compressed_buffer);
         }
         let prefix = PrefixFrame {
             anchors: AnchorTable {
@@ -587,18 +587,18 @@ impl FrseBlock {
                 hashes: OnceLock::new(),
                 wire_compressed,
                 front_coded_lcp_wire: None,
-                max_len: narrow(max_anchor_len),
+                len_max: narrow(anchor_len_max),
             },
             index: PrefixIndex::Dictionary { row_anchors },
         };
-        assert_framed_totals(&row_out_offsets, num_rows, total_raw_bytes);
+        assert_framed_totals(&row_out_offsets, row_count, total_raw_bytes);
         let (validity, null_count) = rows.into_validity();
         assert!(
-            null_count as usize <= num_rows,
+            null_count as usize <= row_count,
             "a block cannot hold more NULLs than rows"
         );
         let mut block = Self {
-            num_rows: narrow(num_rows),
+            row_count: narrow(row_count),
             total_raw_bytes: narrow(total_raw_bytes),
             validity,
             null_count,
@@ -621,7 +621,7 @@ impl FrseBlock {
 /// O(1) first-byte bucket table indexing `sorted_prefixes`: bucket `b` is the index range of the
 /// prefixes starting with byte `b` (sorted prefixes sharing a first byte are contiguous).
 fn prefix_first_byte_buckets(sorted_prefixes: &[&[u8]]) -> [(u8, u8); 256] {
-    // The cap keeps every bucket bound in `u8`.
+    // The capacity keeps every bucket bound in `u8`.
     assert!(
         sorted_prefixes.len() <= PREFIX_DICTIONARY_PREFIXES_MAX,
         "mine_frequent_prefixes keeps at most PREFIX_DICTIONARY_PREFIXES_MAX prefixes"
@@ -711,8 +711,8 @@ fn encode_prefix_frame_payload<'a, R: RowSource<'a>>(
         scratch,
     );
 
-    let residuals_use_sym = matches!(residual_data, ResidualData::Symbol { .. });
-    let anchor_symbol_table_cost = if residuals_use_sym {
+    let residuals_use_symbol = matches!(residual_data, ResidualData::Symbol { .. });
+    let anchor_symbol_table_cost = if residuals_use_symbol {
         0
     } else {
         choice.wire_overhead()
@@ -733,9 +733,9 @@ fn encode_prefix_frame_payload<'a, R: RowSource<'a>>(
         None
     };
 
-    let uses_sym = wire_compressed.is_some() || residuals_use_sym;
-    let final_symbol_table = uses_sym.then(|| choice.symbol_table_arc());
-    let final_seed_fingerprint = if uses_sym {
+    let uses_symbol = wire_compressed.is_some() || residuals_use_symbol;
+    let final_symbol_table = uses_symbol.then(|| choice.symbol_table_arc());
+    let final_seed_fingerprint = if uses_symbol {
         choice.seed_fingerprint()
     } else {
         None
@@ -783,8 +783,8 @@ fn compress_whole_dictionary_anchors(
 
     let mut lcp_lens = Vec::with_capacity(distinct - 1);
     let mut total_lcp = 0usize;
-    for idx in 1..distinct {
-        let shared = lcp_len(anchor_slices[idx - 1], anchor_slices[idx]);
+    for index in 1..distinct {
+        let shared = lcp_len(anchor_slices[index - 1], anchor_slices[index]);
         lcp_lens.push(narrow(shared));
         total_lcp += shared;
     }
@@ -804,9 +804,9 @@ fn compress_whole_dictionary_anchors(
     }
 
     let encode_lcp_wire = |lens: &[u32]| {
-        let mut buf = Vec::with_capacity(lcp_wire_bytes);
-        write_packed_u32_slice(lens, &mut buf);
-        buf
+        let mut buffer = Vec::with_capacity(lcp_wire_bytes);
+        write_packed_u32_slice(lens, &mut buffer);
+        buffer
     };
 
     let front_coded_raw_wire = lcp_wire_bytes + (anchor_data.len() - total_lcp);
@@ -817,9 +817,9 @@ fn compress_whole_dictionary_anchors(
         let mut suffix_slices = Vec::with_capacity(distinct);
         suffix_data.extend_from_slice(anchor_slices[0]);
         suffix_slices.push(anchor_slices[0]);
-        for idx in 1..distinct {
-            let shared = lcp_lens[idx - 1] as usize;
-            let suffix = &anchor_slices[idx][shared..];
+        for index in 1..distinct {
+            let shared = lcp_lens[index - 1] as usize;
+            let suffix = &anchor_slices[index][shared..];
             suffix_data.extend_from_slice(suffix);
             suffix_slices.push(suffix);
         }

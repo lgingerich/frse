@@ -21,7 +21,8 @@ impl FrseBlock {
     ///
     /// # Errors
     ///
-    /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(num_rows / 64)` words.
+    /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(row_count / 64)`
+    /// words.
     pub fn filter_eq_ignore_ascii_case(
         &self,
         needle: &[u8],
@@ -29,7 +30,7 @@ impl FrseBlock {
         output_bitmap: &mut Vec<u64>,
     ) -> Result<(), RowError> {
         let active_rows = self.active_rows(selection_mask)?;
-        if !init_bitmap(output_bitmap, self.num_rows as usize) || self.valid_count() == 0 {
+        if !init_bitmap(output_bitmap, self.row_count as usize) || self.valid_count() == 0 {
             return Ok(());
         }
         let (prefix, row_out_offsets, residuals) = match &self.data {
@@ -58,9 +59,9 @@ impl FrseBlock {
             } = residuals
         {
             if needle_len == 0 {
-                active_rows.for_each(|row_idx| {
-                    if row_len(row_out_offsets, row_idx) == 0 {
-                        set_bit(output_bitmap, row_idx);
+                active_rows.for_each(|row_index| {
+                    if row_len(row_out_offsets, row_index) == 0 {
+                        set_bit(output_bitmap, row_index);
                     }
                 });
                 return Ok(());
@@ -72,7 +73,7 @@ impl FrseBlock {
                 active_rows,
                 false,
                 output_bitmap,
-                |row_idx| (row_len(row_out_offsets, row_idx) != needle_len).then_some(false),
+                |row_index| (row_len(row_out_offsets, row_index) != needle_len).then_some(false),
                 |token_start, token_end| {
                     symbol_early_exit_eq_ignore_ascii_case(
                         symbol_table,
@@ -89,30 +90,30 @@ impl FrseBlock {
             && let ResidualData::Raw { offsets, payload } = residuals
         {
             let offsets_ref = offsets.as_deref();
-            active_rows.for_each(|row_idx| {
-                if row_len(row_out_offsets, row_idx) == needle_len {
+            active_rows.for_each(|row_index| {
+                if row_len(row_out_offsets, row_index) == needle_len {
                     let (payload_start, payload_end) =
-                        raw_row_span(offsets_ref, row_out_offsets, row_idx);
+                        raw_row_span(offsets_ref, row_out_offsets, row_index);
                     if ascii_eq_ignore_case(&payload[payload_start..payload_end], needle) {
-                        set_bit(output_bitmap, row_idx);
+                        set_bit(output_bitmap, row_index);
                     }
                 }
             });
             return Ok(());
         }
-        let mut row_buf = Vec::new();
-        active_rows.for_each(|row_idx| {
-            if row_len(row_out_offsets, row_idx) != needle_len {
+        let mut row_buffer = Vec::new();
+        active_rows.for_each(|row_index| {
+            if row_len(row_out_offsets, row_index) != needle_len {
                 return;
             }
             if needle_len == 0 {
-                set_bit(output_bitmap, row_idx);
+                set_bit(output_bitmap, row_index);
                 return;
             }
-            if self.with_decoded_valid_row_buf(row_idx, &mut row_buf, |decoded| {
+            if self.with_decoded_valid_row_buffer(row_index, &mut row_buffer, |decoded| {
                 ascii_eq_ignore_case(decoded, needle)
             }) {
-                set_bit(output_bitmap, row_idx);
+                set_bit(output_bitmap, row_index);
             }
         });
         Ok(())
@@ -123,7 +124,8 @@ impl FrseBlock {
     ///
     /// # Errors
     ///
-    /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(num_rows / 64)` words.
+    /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(row_count / 64)`
+    /// words.
     pub fn filter_starts_with_ignore_ascii_case(
         &self,
         prefix_needle: &[u8],
@@ -131,7 +133,7 @@ impl FrseBlock {
         output_bitmap: &mut Vec<u64>,
     ) -> Result<(), RowError> {
         let active_rows = self.active_rows(selection_mask)?;
-        if !init_bitmap(output_bitmap, self.num_rows as usize) || self.valid_count() == 0 {
+        if !init_bitmap(output_bitmap, self.row_count as usize) || self.valid_count() == 0 {
             return Ok(());
         }
         if prefix_needle.is_empty() {
@@ -170,7 +172,7 @@ impl FrseBlock {
                 active_rows,
                 false,
                 output_bitmap,
-                |row_idx| (row_len(row_out_offsets, row_idx) < prefix_len).then_some(false),
+                |row_index| (row_len(row_out_offsets, row_index) < prefix_len).then_some(false),
                 |token_start, token_end| {
                     symbol_early_exit_starts_with_ignore_ascii_case(
                         symbol_table,
@@ -195,7 +197,8 @@ impl FrseBlock {
     ///
     /// # Errors
     ///
-    /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(num_rows / 64)` words.
+    /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(row_count / 64)`
+    /// words.
     pub fn filter_ends_with_ignore_ascii_case(
         &self,
         suffix_needle: &[u8],
@@ -203,7 +206,7 @@ impl FrseBlock {
         output_bitmap: &mut Vec<u64>,
     ) -> Result<(), RowError> {
         let active_rows = self.active_rows(selection_mask)?;
-        if !init_bitmap(output_bitmap, self.num_rows as usize) || self.valid_count() == 0 {
+        if !init_bitmap(output_bitmap, self.row_count as usize) || self.valid_count() == 0 {
             return Ok(());
         }
         if suffix_needle.is_empty() {
@@ -242,7 +245,7 @@ impl FrseBlock {
                 active_rows,
                 true,
                 output_bitmap,
-                |row_idx| (row_len(row_out_offsets, row_idx) < suffix_len).then_some(false),
+                |row_index| (row_len(row_out_offsets, row_index) < suffix_len).then_some(false),
                 |token_start, token_end| {
                     symbol_early_exit_ends_with_ignore_ascii_case(
                         symbol_table,
@@ -267,7 +270,8 @@ impl FrseBlock {
     ///
     /// # Errors
     ///
-    /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(num_rows / 64)` words.
+    /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(row_count / 64)`
+    /// words.
     pub fn filter_contains_ignore_ascii_case(
         &self,
         needle: &[u8],
@@ -275,7 +279,7 @@ impl FrseBlock {
         output_bitmap: &mut Vec<u64>,
     ) -> Result<(), RowError> {
         let active_rows = self.active_rows(selection_mask)?;
-        if !init_bitmap(output_bitmap, self.num_rows as usize) || self.valid_count() == 0 {
+        if !init_bitmap(output_bitmap, self.row_count as usize) || self.valid_count() == 0 {
             return Ok(());
         }
         if needle.is_empty() {

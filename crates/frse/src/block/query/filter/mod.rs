@@ -37,10 +37,10 @@ pub(super) fn patch_filter_exceptions(
     output_bitmap: &mut [u64],
     mut predicate: impl FnMut(&[u8]) -> bool,
 ) {
-    if let Some(exc_store) = exceptions {
-        for (row_idx, raw) in exc_store.iter() {
-            if active_rows.contains(row_idx) && predicate(raw) {
-                set_bit(output_bitmap, row_idx);
+    if let Some(exception_store) = exceptions {
+        for (row_index, raw) in exception_store.iter() {
+            if active_rows.contains(row_index) && predicate(raw) {
+                set_bit(output_bitmap, row_index);
             }
         }
     }
@@ -57,14 +57,15 @@ impl FrseBlock {
         &'a self,
         selection_mask: Option<&'a [u64]>,
     ) -> Result<ActiveRows<'a>, RowError> {
-        ActiveRows::new(selection_mask, self.validity.as_deref(), self.num_rows)
+        ActiveRows::new(selection_mask, self.validity.as_deref(), self.row_count)
     }
 
     /// Vectorized `IS NULL` filter respecting optional selection-mask pushdown `selection_mask`.
     ///
     /// # Errors
     ///
-    /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(num_rows / 64)` words.
+    /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(row_count / 64)`
+    /// words.
     pub fn filter_is_null(
         &self,
         selection_mask: Option<&[u64]>,
@@ -72,16 +73,16 @@ impl FrseBlock {
     ) -> Result<(), RowError> {
         // Validates the mask; `IS NULL` selects the rows that `ActiveRows` would exclude.
         self.active_rows(selection_mask)?;
-        let num_rows = self.num_rows as usize;
-        if !init_bitmap(output_bitmap, num_rows) || self.null_count == 0 {
+        let row_count = self.row_count as usize;
+        if !init_bitmap(output_bitmap, row_count) || self.null_count == 0 {
             return Ok(());
         }
         let validity = self.validity.as_deref();
-        let word_count = num_rows.div_ceil(BITMAP_WORD_BITS);
-        for (word_idx, out_word) in output_bitmap.iter_mut().enumerate().take(word_count) {
-            let count = (num_rows - word_idx * BITMAP_WORD_BITS).min(BITMAP_WORD_BITS);
-            let mask = selection_mask.map_or(u64::MAX, |mask_words| mask_words[word_idx]);
-            let valid_word = validity_word(validity, word_idx, num_rows);
+        let word_count = row_count.div_ceil(BITMAP_WORD_BITS);
+        for (word_index, out_word) in output_bitmap.iter_mut().enumerate().take(word_count) {
+            let count = (row_count - word_index * BITMAP_WORD_BITS).min(BITMAP_WORD_BITS);
+            let mask = selection_mask.map_or(u64::MAX, |mask_words| mask_words[word_index]);
+            let valid_word = validity_word(validity, word_index, row_count);
             *out_word = mask & !valid_word & word_tail_mask(count);
         }
         Ok(())
@@ -91,14 +92,15 @@ impl FrseBlock {
     ///
     /// # Errors
     ///
-    /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(num_rows / 64)` words.
+    /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(row_count / 64)`
+    /// words.
     pub fn filter_is_not_null(
         &self,
         selection_mask: Option<&[u64]>,
         output_bitmap: &mut Vec<u64>,
     ) -> Result<(), RowError> {
         let active_rows = self.active_rows(selection_mask)?;
-        if init_bitmap(output_bitmap, self.num_rows as usize) {
+        if init_bitmap(output_bitmap, self.row_count as usize) {
             active_rows.fill(output_bitmap);
         }
         Ok(())
@@ -118,7 +120,8 @@ impl FrseBlock {
     ///
     /// # Errors
     ///
-    /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(num_rows / 64)` words.
+    /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(row_count / 64)`
+    /// words.
     pub fn filter_with_collation<C: Collation>(
         &self,
         operator: CompareOp,
@@ -143,7 +146,8 @@ impl FrseBlock {
     ///
     /// # Errors
     ///
-    /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(num_rows / 64)` words.
+    /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(row_count / 64)`
+    /// words.
     pub fn filter_predicate<F>(
         &self,
         mut predicate: F,
@@ -154,7 +158,7 @@ impl FrseBlock {
         F: FnMut(&[u8]) -> bool,
     {
         let active_rows = self.active_rows(selection_mask)?;
-        if !init_bitmap(output_bitmap, self.num_rows as usize) || self.valid_count() == 0 {
+        if !init_bitmap(output_bitmap, self.row_count as usize) || self.valid_count() == 0 {
             return Ok(());
         }
         match &self.data {
@@ -173,30 +177,30 @@ impl FrseBlock {
                 residuals: ResidualData::Raw { offsets, payload },
             } => {
                 let offsets_ref = offsets.as_deref();
-                active_rows.for_each(|row_idx| {
+                active_rows.for_each(|row_index| {
                     let (payload_start, payload_end) =
-                        raw_row_span(offsets_ref, row_out_offsets, row_idx);
+                        raw_row_span(offsets_ref, row_out_offsets, row_index);
                     if predicate(&payload[payload_start..payload_end]) {
-                        set_bit(output_bitmap, row_idx);
+                        set_bit(output_bitmap, row_index);
                     }
                 });
             }
             BlockData::Framed {
                 row_out_offsets, ..
             } => {
-                let mut row_buf = Vec::new();
-                active_rows.for_each(|row_idx| {
-                    let row_byte_len = row_len(row_out_offsets, row_idx);
+                let mut row_buffer = Vec::new();
+                active_rows.for_each(|row_index| {
+                    let row_byte_len = row_len(row_out_offsets, row_index);
                     if row_byte_len == 0 {
                         if predicate(b"") {
-                            set_bit(output_bitmap, row_idx);
+                            set_bit(output_bitmap, row_index);
                         }
                         return;
                     }
-                    if self.with_decoded_valid_row_buf(row_idx, &mut row_buf, |decoded| {
+                    if self.with_decoded_valid_row_buffer(row_index, &mut row_buffer, |decoded| {
                         predicate(decoded)
                     }) {
-                        set_bit(output_bitmap, row_idx);
+                        set_bit(output_bitmap, row_index);
                     }
                 });
             }

@@ -39,9 +39,9 @@ use crate::util::{narrow, u64_to_usize};
 /// let rows: Vec<&[u8]> = vec![b"alpha", b"beta"];
 /// let wire = FrseCodec::default().encode(&rows)?.to_bytes();
 ///
-/// let opts = ReadOptions::default()
+/// let options = ReadOptions::default()
 ///     .with_limits(DecodeLimits::default().with_decoded_bytes_max(64 << 20));
-/// let block = FrseBlock::from_bytes(&wire, &opts)?;
+/// let block = FrseBlock::from_bytes(&wire, &options)?;
 /// assert_eq!(block.row_count(), 2);
 /// # Ok::<(), frse::CodecError>(())
 /// ```
@@ -124,7 +124,7 @@ impl<'a> ReadOptions<'a> {
 /// - `4`: wire format version (`WIRE_VERSION = 1`)
 /// - `5`: `flags` byte (below)
 /// - `6`: `ext_flags` byte (`0x01` = `HAS_NULLS`, `0x02` = `HAS_CHECKSUM`, `0x04` = `ANCHOR_FRONT_CODED`; bits `3..=7` reserved)
-/// - `7..11`: `num_rows` (`u32` little-endian)
+/// - `7..11`: `row_count` (`u32` little-endian)
 ///
 /// `flags` bit layout:
 /// - `0..=1`: [`AnchorMode`] (`0 = WholeDictionary`, `1 = Stride8Prefix`, `2 = PrefixDictionary`, `3 = Direct`)
@@ -200,7 +200,7 @@ impl HeaderFlags {
 #[derive(Debug, Clone, Copy)]
 pub(super) struct ParsedHeader<'a> {
     pub(super) flags: HeaderFlags,
-    pub(super) num_rows: u32,
+    pub(super) row_count: u32,
     pub(super) has_nulls: bool,
     pub(super) has_checksum: bool,
     pub(super) anchor_front_coded: bool,
@@ -210,19 +210,19 @@ pub(super) struct ParsedHeader<'a> {
 
 /// Parse the 11-byte `FRSE` header and strip any trailing 4-byte checksum slice without verifying
 /// CRC32C.
-pub(super) fn parse_header(buf: &[u8]) -> Result<ParsedHeader<'_>, CodecError> {
-    if buf.len() < WIRE_HEADER_BYTES || buf[0..4] != WIRE_MAGIC {
+pub(super) fn parse_header(buffer: &[u8]) -> Result<ParsedHeader<'_>, CodecError> {
+    if buffer.len() < WIRE_HEADER_BYTES || buffer[0..4] != WIRE_MAGIC {
         return Err(CodecError::InvalidHeader);
     }
-    if buf[4] != WIRE_VERSION {
+    if buffer[4] != WIRE_VERSION {
         return Err(CodecError::InvalidHeader);
     }
-    let flags = HeaderFlags::decode(buf[5])?;
-    let ext_flags = buf[6];
+    let flags = HeaderFlags::decode(buffer[5])?;
+    let ext_flags = buffer[6];
     if (ext_flags & !EXT_KNOWN_MASK) != 0 {
         return Err(CodecError::InvalidHeader);
     }
-    let num_rows = u32::from_le_bytes([buf[7], buf[8], buf[9], buf[10]]);
+    let row_count = u32::from_le_bytes([buffer[7], buffer[8], buffer[9], buffer[10]]);
     let has_nulls = (ext_flags & EXT_HAS_NULLS) != 0;
     let has_checksum = (ext_flags & EXT_HAS_CHECKSUM) != 0;
     let anchor_front_coded = (ext_flags & EXT_ANCHOR_FRONT_CODED) != 0;
@@ -233,20 +233,20 @@ pub(super) fn parse_header(buf: &[u8]) -> Result<ParsedHeader<'_>, CodecError> {
     }
 
     let body = if has_checksum {
-        if buf.len() < WIRE_CHECKSUMMED_BYTES_MIN {
+        if buffer.len() < WIRE_CHECKSUMMED_BYTES_MIN {
             return Err(CodecError::Truncated {
                 expected: WIRE_CHECKSUMMED_BYTES_MIN as u64,
-                actual: buf.len() as u64,
+                actual: buffer.len() as u64,
             });
         }
-        &buf[..buf.len() - WIRE_CHECKSUM_BYTES]
+        &buffer[..buffer.len() - WIRE_CHECKSUM_BYTES]
     } else {
-        buf
+        buffer
     };
 
     Ok(ParsedHeader {
         flags,
-        num_rows,
+        row_count,
         has_nulls,
         has_checksum,
         anchor_front_coded,
@@ -255,12 +255,18 @@ pub(super) fn parse_header(buf: &[u8]) -> Result<ParsedHeader<'_>, CodecError> {
 }
 
 /// Parse the 11-byte `FRSE` header and verify any trailing CRC32C checksum.
-pub(super) fn parse_header_and_verify_checksum(buf: &[u8]) -> Result<ParsedHeader<'_>, CodecError> {
-    let header = parse_header(buf)?;
+pub(super) fn parse_header_and_verify_checksum(
+    buffer: &[u8],
+) -> Result<ParsedHeader<'_>, CodecError> {
+    let header = parse_header(buffer)?;
     if header.has_checksum {
         let split = header.body.len();
-        let expected =
-            u32::from_le_bytes([buf[split], buf[split + 1], buf[split + 2], buf[split + 3]]);
+        let expected = u32::from_le_bytes([
+            buffer[split],
+            buffer[split + 1],
+            buffer[split + 2],
+            buffer[split + 3],
+        ]);
         let actual = crc32c(header.body);
         if actual != expected {
             return Err(CodecError::ChecksumMismatch { expected, actual });
@@ -270,18 +276,21 @@ pub(super) fn parse_header_and_verify_checksum(buf: &[u8]) -> Result<ParsedHeade
 }
 
 /// Validate and count nulls in a borrowed canonical validity bitmap slice.
-pub(super) fn validate_borrowed_validity(raw: &[u8], num_rows: usize) -> Result<usize, CodecError> {
+pub(super) fn validate_borrowed_validity(
+    raw: &[u8],
+    row_count: usize,
+) -> Result<usize, CodecError> {
     assert_eq!(
         raw.len(),
-        num_rows.div_ceil(8),
-        "callers borrow exactly ceil(num_rows / 8) validity bytes"
+        row_count.div_ceil(8),
+        "callers borrow exactly ceil(row_count / 8) validity bytes"
     );
-    if num_rows == 0 {
+    if row_count == 0 {
         return Err(CodecError::CorruptBlock {
             detail: "EXT_HAS_NULLS flag set on empty block",
         });
     }
-    let tail_bits = num_rows & BYTE_BIT_MASK;
+    let tail_bits = row_count & BYTE_BIT_MASK;
     if tail_bits != 0 {
         let last_byte = raw[raw.len() - 1];
         if (last_byte >> tail_bits) != 0 {
@@ -291,7 +300,7 @@ pub(super) fn validate_borrowed_validity(raw: &[u8], num_rows: usize) -> Result<
         }
     }
     let valid_ones: usize = raw.iter().map(|byte| byte.count_ones() as usize).sum();
-    let null_count = num_rows - valid_ones;
+    let null_count = row_count - valid_ones;
     if null_count == 0 {
         return Err(CodecError::CorruptBlock {
             detail: "EXT_HAS_NULLS flag set on block with zero NULL rows",
@@ -379,9 +388,9 @@ impl FrseBlock {
         out.push_byte(WIRE_VERSION);
         out.push_byte(flags.encode());
         out.push_byte(ext_flags);
-        out.write_u32_le(self.num_rows);
+        out.write_u32_le(self.row_count);
 
-        // 0. Optional validity bitmap (`ceil(num_rows / 8)` bytes, Arrow LSB-first).
+        // 0. Optional validity bitmap (`ceil(row_count / 8)` bytes, Arrow LSB-first).
         if let Some(validity_bytes) = &self.validity {
             out.extend_bytes(validity_bytes);
         }
@@ -441,7 +450,7 @@ impl FrseBlock {
                         }
                     }
                 }
-                write_residuals_wire(residuals, row_out_offsets, self.num_rows as usize, out);
+                write_residuals_wire(residuals, row_out_offsets, self.row_count as usize, out);
             }
         }
     }
@@ -460,12 +469,12 @@ impl FrseBlock {
         let header = parse_header_and_verify_checksum(bytes)?;
         let flags = header.flags;
         let limits = options.limits;
-        if header.num_rows > limits.rows_max {
+        if header.row_count > limits.rows_max {
             return Err(CodecError::LimitExceeded {
                 detail: "num_rows exceeds DecodeLimits::rows_max",
             });
         }
-        let num_rows = header.num_rows as usize;
+        let row_count = header.row_count as usize;
         let decoded_bytes_max = limits.decoded_bytes_max as usize;
 
         let mut reader = WireReader::new(header.body);
@@ -473,14 +482,14 @@ impl FrseBlock {
 
         // 0. Optional validity bitmap.
         let (validity, null_count) = if header.has_nulls {
-            let raw_validity = reader.read_bytes(num_rows.div_ceil(8))?;
-            let count = validate_borrowed_validity(raw_validity, num_rows)?;
+            let raw_validity = reader.read_bytes(row_count.div_ceil(8))?;
+            let count = validate_borrowed_validity(raw_validity, row_count)?;
             (Some(raw_validity.to_vec()), count)
         } else {
             (None, 0)
         };
         assert!(
-            null_count <= num_rows,
+            null_count <= row_count,
             "the validity bitmap holds one bit per row"
         );
         let validity_ref = validity.as_deref();
@@ -497,7 +506,7 @@ impl FrseBlock {
             Some(read_anchor_table(
                 &mut reader,
                 flags.anchor_mode,
-                num_rows,
+                row_count,
                 flags.anchor_wire_compressed,
                 header.anchor_front_coded,
                 decoded_bytes_max,
@@ -517,12 +526,12 @@ impl FrseBlock {
             let (ids, group_out_offsets, total_raw_bytes) = read_whole_dictionary_body(
                 reader,
                 &anchors,
-                num_rows,
+                row_count,
                 validity_ref,
                 decoded_bytes_max,
             )?;
             let block = Self {
-                num_rows: header.num_rows,
+                row_count: header.row_count,
                 total_raw_bytes,
                 validity,
                 null_count: narrow(null_count),
@@ -554,7 +563,7 @@ impl FrseBlock {
             decoded_bytes_max,
         )?;
         let block = Self {
-            num_rows: header.num_rows,
+            row_count: header.row_count,
             total_raw_bytes,
             validity,
             null_count: narrow(null_count),
@@ -602,7 +611,7 @@ impl RadixWireHeader {
 /// Borrowed framed block row layout passed through residual deserialization and validation.
 #[derive(Clone, Copy)]
 struct FramedLayout<'a> {
-    num_rows: u32,
+    row_count: u32,
     validity: Option<&'a [u8]>,
     row_out_offsets: &'a [u32],
     prefix: Option<&'a PrefixFrame>,
@@ -610,14 +619,14 @@ struct FramedLayout<'a> {
 
 impl FramedLayout<'_> {
     #[inline(always)]
-    const fn num_rows(&self) -> usize {
-        self.num_rows as usize
+    const fn row_count(&self) -> usize {
+        self.row_count as usize
     }
 
     #[inline(always)]
-    fn residual_len(&self, row_idx: usize) -> usize {
-        let prefix_len = self.prefix.map_or(0, |frame| frame.prefix_len(row_idx));
-        let total_len = row_len(self.row_out_offsets, row_idx);
+    fn residual_len(&self, row_index: usize) -> usize {
+        let prefix_len = self.prefix.map_or(0, |frame| frame.prefix_len(row_index));
+        let total_len = row_len(self.row_out_offsets, row_index);
         assert!(
             prefix_len <= total_len,
             "read_prefix_frame rejects a prefix longer than its row"
@@ -636,18 +645,18 @@ fn read_framed_body(
     decoded_bytes_max: usize,
 ) -> Result<(BlockData, u32), CodecError> {
     let flags = header.flags;
-    let num_rows = header.num_rows as usize;
-    let row_out_offsets = read_packed_u32_lens(&mut reader, num_rows)?;
-    let total_raw_bytes = row_out_offsets[num_rows];
+    let row_count = header.row_count as usize;
+    let row_out_offsets = read_packed_u32_lens(&mut reader, row_count)?;
+    let total_raw_bytes = row_out_offsets[row_count];
     if total_raw_bytes as usize > decoded_bytes_max {
         return Err(CodecError::LimitExceeded {
             detail: "decoded size exceeds DecodeLimits::decoded_bytes_max",
         });
     }
     if let Some(validity_bytes) = validity_ref {
-        for row_idx in 0..num_rows {
-            if !is_valid_bit(Some(validity_bytes), row_idx)
-                && row_len(&row_out_offsets, row_idx) != 0
+        for row_index in 0..row_count {
+            if !is_valid_bit(Some(validity_bytes), row_index)
+                && row_len(&row_out_offsets, row_index) != 0
             {
                 return Err(CodecError::CorruptBlock {
                     detail: "NULL row has non-zero uncompressed length",
@@ -659,12 +668,12 @@ fn read_framed_body(
         &mut reader,
         flags.anchor_mode,
         anchors,
-        num_rows,
+        row_count,
         validity_ref,
         &row_out_offsets,
     )?;
     let layout = FramedLayout {
-        num_rows: narrow(num_rows),
+        row_count: narrow(row_count),
         validity: validity_ref,
         row_out_offsets: &row_out_offsets,
         prefix: prefix.as_ref(),
@@ -684,7 +693,7 @@ fn read_framed_body(
 fn write_residuals_wire(
     residuals: &ResidualData,
     row_out_offsets: &[u32],
-    num_rows: usize,
+    row_count: usize,
     out: &mut impl WireSink,
 ) {
     match residuals {
@@ -695,13 +704,13 @@ fn write_residuals_wire(
             payload,
         } => {
             write_packed_u32_lens(token_offsets, out);
-            let raw_len = symbol_table.payload_byte_len(token_offsets[num_rows] as usize);
+            let raw_len = symbol_table.payload_byte_len(token_offsets[row_count] as usize);
             out.write_u32_le(narrow(raw_len));
             out.extend_bytes(&payload[..raw_len]);
         }
         ResidualData::Radix(radix) => {
-            if let Some(exc) = radix.exceptions() {
-                exc.write_wire(out);
+            if let Some(exception) = radix.exceptions() {
+                exception.write_wire(out);
             }
             let (raw_len, payload) = match radix {
                 RadixResidual::SkeletonNibble16(SkeletonResidual {
@@ -711,8 +720,8 @@ fn write_residuals_wire(
                     ..
                 }) => {
                     let raw_len = match offsets {
-                        Some(row_offsets) => row_offsets[num_rows] as usize,
-                        None => num_rows * usize::from(skeleton.variable_len).div_ceil(2),
+                        Some(row_offsets) => row_offsets[row_count] as usize,
+                        None => row_count * usize::from(skeleton.variable_len).div_ceil(2),
                     };
                     (raw_len, payload.as_slice())
                 }
@@ -721,7 +730,7 @@ fn write_residuals_wire(
                 })
                 | RadixResidual::Radix64(PackedResidual {
                     offsets, payload, ..
-                }) => (offsets[num_rows] as usize, payload.as_slice()),
+                }) => (offsets[row_count] as usize, payload.as_slice()),
             };
             out.write_u32_le(narrow(raw_len));
             out.extend_bytes(&payload[..raw_len]);
@@ -729,8 +738,8 @@ fn write_residuals_wire(
         ResidualData::Raw { offsets, payload } => {
             let raw_len = offsets
                 .as_deref()
-                .map_or(row_out_offsets[num_rows], |row_offsets| {
-                    row_offsets[num_rows]
+                .map_or(row_out_offsets[row_count], |row_offsets| {
+                    row_offsets[row_count]
                 }) as usize;
             out.write_u32_le(narrow(raw_len));
             out.extend_bytes(&payload[..raw_len]);
@@ -774,34 +783,34 @@ fn read_symbol_table_or_seed(
 fn read_whole_dictionary_body(
     mut reader: WireReader<'_>,
     anchors: &AnchorTable,
-    num_rows: usize,
+    row_count: usize,
     validity_ref: Option<&[u8]>,
     decoded_bytes_max: usize,
 ) -> Result<(MiniBlockIds, Vec<u32>, u32), CodecError> {
     let anchor_count = anchors.count();
-    let ids = MiniBlockIds::read_wire(&mut reader, num_rows, anchor_count)?;
+    let ids = MiniBlockIds::read_wire(&mut reader, row_count, anchor_count)?;
     reader.finish()?;
 
     let group_count = ids.group_count();
-    let group_cap = group_count.checked_add(1).ok_or(CodecError::CorruptBlock {
+    let group_capacity = group_count.checked_add(1).ok_or(CodecError::CorruptBlock {
         detail: "WholeDictionary group count overflow",
     })?;
-    let mut group_out_offsets = Vec::with_capacity(group_cap);
+    let mut group_out_offsets = Vec::with_capacity(group_capacity);
     group_out_offsets.push(0u32);
     let mut running_total = 0u32;
-    let mut group_buf = [0u32; MINI_BLOCK_ROWS];
-    for group_idx in 0..group_count {
-        let count = (num_rows - group_idx * MINI_BLOCK_ROWS).min(MINI_BLOCK_ROWS);
-        let valid_mask = validity_word(validity_ref, group_idx, num_rows);
+    let mut group_buffer = [0u32; MINI_BLOCK_ROWS];
+    for group_index in 0..group_count {
+        let count = (row_count - group_index * MINI_BLOCK_ROWS).min(MINI_BLOCK_ROWS);
+        let valid_mask = validity_word(validity_ref, group_index, row_count);
         let all_valid_mask = if count == MINI_BLOCK_ROWS {
             u64::MAX
         } else {
             (1u64 << count) - 1
         };
-        match ids.group_kind(group_idx) {
-            GroupKind::Constant(const_id) => {
-                let anchor_len =
-                    anchors.offsets[const_id as usize + 1] - anchors.offsets[const_id as usize];
+        match ids.group_kind(group_index) {
+            GroupKind::Constant(constant_id) => {
+                let anchor_len = anchors.offsets[constant_id as usize + 1]
+                    - anchors.offsets[constant_id as usize];
                 if valid_mask != all_valid_mask && anchor_len != 0 {
                     return Err(CodecError::CorruptBlock {
                         detail: "WholeDictionary NULL row points to non-empty anchor",
@@ -832,24 +841,24 @@ fn read_whole_dictionary_body(
                         detail: "WholeDictionary NULL row points to non-empty anchor",
                     });
                 }
-                let exc_count = exception_mask.count_ones() as usize;
-                let base_bytes = base_len.checked_mul(narrow(count - exc_count)).ok_or(
-                    CodecError::CorruptBlock {
+                let exception_count = exception_mask.count_ones() as usize;
+                let base_bytes = base_len
+                    .checked_mul(narrow(count - exception_count))
+                    .ok_or(CodecError::CorruptBlock {
                         detail: "WholeDictionary total uncompressed length overflow",
-                    },
-                )?;
+                    })?;
                 running_total =
                     running_total
                         .checked_add(base_bytes)
                         .ok_or(CodecError::CorruptBlock {
                             detail: "WholeDictionary total uncompressed length overflow",
                         })?;
-                ids.unpack_sparse_exceptions(group_idx, exc_count, &mut group_buf);
+                ids.unpack_sparse_exceptions(group_index, exception_count, &mut group_buffer);
                 let mut mask = exception_mask;
-                let mut exc_idx = 0usize;
+                let mut exception_index = 0usize;
                 while mask != 0 {
                     let lane = mask.trailing_zeros() as usize;
-                    let anchor_id = group_buf[exc_idx];
+                    let anchor_id = group_buffer[exception_index];
                     let anchor_len = anchors.offsets[anchor_id as usize + 1]
                         - anchors.offsets[anchor_id as usize];
                     if ((valid_mask >> lane) & 1) == 0 && anchor_len != 0 {
@@ -863,13 +872,13 @@ fn read_whole_dictionary_body(
                             .ok_or(CodecError::CorruptBlock {
                                 detail: "WholeDictionary total uncompressed length overflow",
                             })?;
-                    exc_idx += 1;
+                    exception_index += 1;
                     mask &= mask - 1;
                 }
             }
             GroupKind::Packed => {
-                ids.unpack_group(group_idx, count, &mut group_buf);
-                for (lane, &anchor_id) in group_buf.iter().enumerate().take(count) {
+                ids.unpack_group(group_index, count, &mut group_buffer);
+                for (lane, &anchor_id) in group_buffer.iter().enumerate().take(count) {
                     let anchor_len = anchors.offsets[anchor_id as usize + 1]
                         - anchors.offsets[anchor_id as usize];
                     if ((valid_mask >> lane) & 1) == 0 && anchor_len != 0 {
@@ -900,7 +909,7 @@ fn read_prefix_frame(
     reader: &mut WireReader<'_>,
     anchor_mode: AnchorMode,
     anchors: Option<AnchorTable>,
-    num_rows: usize,
+    row_count: usize,
     validity_ref: Option<&[u8]>,
     row_out_offsets: &[u32],
 ) -> Result<Option<PrefixFrame>, CodecError> {
@@ -911,11 +920,11 @@ fn read_prefix_frame(
                     detail: "missing Stride8Prefix anchor table",
                 });
             };
-            let prefix_lens = read_packed_u16_slice(reader, num_rows)?;
-            for (row_idx, &raw_prefix_len) in prefix_lens.iter().enumerate() {
+            let prefix_lens = read_packed_u16_slice(reader, row_count)?;
+            for (row_index, &raw_prefix_len) in prefix_lens.iter().enumerate() {
                 let prefix_len = usize::from(raw_prefix_len);
-                let anchor_len = anchors.len_of(row_idx >> STRIDE8_ROW_SHIFT);
-                if prefix_len > row_len(row_out_offsets, row_idx) || prefix_len > anchor_len {
+                let anchor_len = anchors.len_of(row_index >> STRIDE8_ROW_SHIFT);
+                if prefix_len > row_len(row_out_offsets, row_index) || prefix_len > anchor_len {
                     return Err(CodecError::CorruptBlock {
                         detail: "Stride8Prefix row prefix length exceeds row or anchor length",
                     });
@@ -932,21 +941,21 @@ fn read_prefix_frame(
                     detail: "missing PrefixDictionary anchor table",
                 });
             };
-            let row_anchors = reader.read_bytes(num_rows)?.to_vec();
+            let row_anchors = reader.read_bytes(row_count)?.to_vec();
             let anchor_count = anchors.count();
-            for (row_idx, &raw_anchor_id) in row_anchors.iter().enumerate() {
+            for (row_index, &raw_anchor_id) in row_anchors.iter().enumerate() {
                 let anchor_id = usize::from(raw_anchor_id);
                 if anchor_id >= anchor_count {
                     return Err(CodecError::CorruptBlock {
                         detail: "PrefixDictionary row anchor ID out of bounds",
                     });
                 }
-                if !is_valid_bit(validity_ref, row_idx) && anchor_id != 0 {
+                if !is_valid_bit(validity_ref, row_index) && anchor_id != 0 {
                     return Err(CodecError::CorruptBlock {
                         detail: "PrefixDictionary NULL row must reference anchor 0",
                     });
                 }
-                if anchors.len_of(anchor_id) > row_len(row_out_offsets, row_idx) {
+                if anchors.len_of(anchor_id) > row_len(row_out_offsets, row_index) {
                     return Err(CodecError::CorruptBlock {
                         detail: "PrefixDictionary row prefix length exceeds row length",
                     });
@@ -990,16 +999,16 @@ fn write_anchor_table(anchors: &AnchorTable, out: &mut impl WireSink) {
                 out.skip_bytes(suffix_bytes);
             } else if count > 0 {
                 out.extend_bytes(anchors.slice(0));
-                let mut anchor_idx = 1usize;
+                let mut anchor_index = 1usize;
                 lcps.for_each_group(|group| {
                     for &shared in group {
-                        out.extend_bytes(&anchors.slice(anchor_idx)[shared as usize..]);
-                        anchor_idx += 1;
+                        out.extend_bytes(&anchors.slice(anchor_index)[shared as usize..]);
+                        anchor_index += 1;
                     }
                 })
                 .expect(LCP_VALID);
                 assert_eq!(
-                    anchor_idx, count,
+                    anchor_index, count,
                     "front-coding writes one suffix per anchor"
                 );
             }
@@ -1012,7 +1021,7 @@ fn write_anchor_table(anchors: &AnchorTable, out: &mut impl WireSink) {
 }
 
 /// Validate that `WholeDictionary` anchors are strictly sorted in unsigned byte lexicographic
-/// order (proving uniqueness and enabling `O(log D)` queries) and compute `max_len` in zero
+/// order (proving uniqueness and enabling `O(log D)` queries) and compute `len_max` in zero
 /// auxiliary memory.
 fn validate_whole_dictionary_sorted(
     data: &[u8],
@@ -1023,20 +1032,20 @@ fn validate_whole_dictionary_sorted(
         return Ok(0);
     }
     let anchor_slice =
-        |idx: usize| -> &[u8] { &data[offsets[idx] as usize..offsets[idx + 1] as usize] };
-    let mut prev = anchor_slice(0);
-    let mut max_len = prev.len();
+        |index: usize| -> &[u8] { &data[offsets[index] as usize..offsets[index + 1] as usize] };
+    let mut previous = anchor_slice(0);
+    let mut len_max = previous.len();
     for anchor_id in 1..anchor_count {
         let current = anchor_slice(anchor_id);
-        if prev >= current {
+        if previous >= current {
             return Err(CodecError::CorruptBlock {
                 detail: "WholeDictionary anchor table is not strictly sorted",
             });
         }
-        max_len = max_len.max(current.len());
-        prev = current;
+        len_max = len_max.max(current.len());
+        previous = current;
     }
-    Ok(max_len)
+    Ok(len_max)
 }
 
 /// Reconstruct a flat [`AnchorTable`] from front-coded `WholeDictionary` wire bytes in a single
@@ -1068,27 +1077,26 @@ fn read_front_coded_anchor_table(
     let (lcp_lens, lcp_raw_wire) = read_packed_u32_slice_with_raw(reader, anchor_count - 1)?;
     let mut total_suffix_bytes = offsets[1] as usize;
     for anchor_id in 1..anchor_count {
-        let prev_len = (offsets[anchor_id] - offsets[anchor_id - 1]) as usize;
-        let cur_len = (offsets[anchor_id + 1] - offsets[anchor_id]) as usize;
+        let previous_len = (offsets[anchor_id] - offsets[anchor_id - 1]) as usize;
+        let current_len = (offsets[anchor_id + 1] - offsets[anchor_id]) as usize;
         let shared = lcp_lens[anchor_id - 1] as usize;
-        if shared > prev_len || shared > cur_len {
+        if shared > previous_len || shared > current_len {
             return Err(CodecError::CorruptBlock {
                 detail: "front-coded anchor LCP exceeds anchor length",
             });
         }
-        total_suffix_bytes =
-            total_suffix_bytes
-                .checked_add(cur_len - shared)
-                .ok_or(CodecError::CorruptBlock {
-                    detail: "front-coded anchor suffix length overflow",
-                })?;
+        total_suffix_bytes = total_suffix_bytes.checked_add(current_len - shared).ok_or(
+            CodecError::CorruptBlock {
+                detail: "front-coded anchor suffix length overflow",
+            },
+        )?;
     }
 
     let wire_len = reader.read_u32_le()? as usize;
     let raw_wire = reader.read_bytes(wire_len)?;
 
     let mut decoded_suffixes = Vec::new();
-    let (suffix_src, wire_compressed_buf) = if wire_compressed {
+    let (suffix_source, wire_compressed_buffer) = if wire_compressed {
         let Some(symbol_table) = symbol_table else {
             return Err(CodecError::CorruptBlock {
                 detail: "compressed anchor payload missing SymbolTable",
@@ -1099,12 +1107,12 @@ fn read_front_coded_anchor_table(
                 detail: "symbol payload decoded length does not match row length",
             });
         }
-        let suf_padded = total_suffix_bytes
+        let suffix_padded = total_suffix_bytes
             .checked_add(DECODE_BUFFER_PADDING as usize)
             .ok_or(CodecError::CorruptBlock {
                 detail: "anchor table length overflow",
             })?;
-        decoded_suffixes.resize(suf_padded, 0);
+        decoded_suffixes.resize(suffix_padded, 0);
         symbol_table.decode_checked(raw_wire, total_suffix_bytes, &mut decoded_suffixes)?;
         (
             &decoded_suffixes[..total_suffix_bytes],
@@ -1127,35 +1135,37 @@ fn read_front_coded_anchor_table(
     let mut data = vec![0u8; padded];
 
     let len0 = offsets[1] as usize;
-    data[..len0].copy_from_slice(&suffix_src[..len0]);
-    let mut suf_pos = len0;
-    let mut max_len = len0;
+    data[..len0].copy_from_slice(&suffix_source[..len0]);
+    let mut suffix_position = len0;
+    let mut len_max = len0;
 
     for anchor_id in 1..anchor_count {
-        let prev_start = offsets[anchor_id - 1] as usize;
-        let prev_end = offsets[anchor_id] as usize;
-        let cur_start = prev_end;
-        let cur_end = offsets[anchor_id + 1] as usize;
-        let prev_len = prev_end - prev_start;
-        let cur_len = cur_end - cur_start;
+        let previous_start = offsets[anchor_id - 1] as usize;
+        let previous_end = offsets[anchor_id] as usize;
+        let current_start = previous_end;
+        let current_end = offsets[anchor_id + 1] as usize;
+        let previous_len = previous_end - previous_start;
+        let current_len = current_end - current_start;
         let shared = lcp_lens[anchor_id - 1] as usize;
-        let suf_len = cur_len - shared;
-        let suf = &suffix_src[suf_pos..suf_pos + suf_len];
-        suf_pos += suf_len;
+        let suffix_len = current_len - shared;
+        let suffix = &suffix_source[suffix_position..suffix_position + suffix_len];
+        suffix_position += suffix_len;
 
         // Canonical strict order check in O(1):
-        // - If `suf_len == 0`, then `cur <= prev` (duplicate or shorter prefix).
-        // - If `shared < prev_len`, then `prev[shared] < suf[0]` simultaneously proves `prev < cur`
-        //   and proves `shared` is the exact longest common prefix (rejecting forged shorter LCPs).
-        if suf_len == 0 || (shared < prev_len && data[prev_start + shared] >= suf[0]) {
+        // - If `suffix_len == 0`, then `current <= previous` (duplicate or shorter prefix).
+        // - If `shared < previous_len`, then `previous[shared] < suffix[0]` simultaneously proves
+        //   `previous < current` and proves `shared` is the exact longest common prefix (rejecting
+        //   forged shorter LCPs).
+        if suffix_len == 0 || (shared < previous_len && data[previous_start + shared] >= suffix[0])
+        {
             return Err(CodecError::CorruptBlock {
                 detail: "WholeDictionary anchor table is not canonically strictly sorted",
             });
         }
 
-        data.copy_within(prev_start..prev_start + shared, cur_start);
-        data[cur_start + shared..cur_end].copy_from_slice(suf);
-        max_len = max_len.max(cur_len);
+        data.copy_within(previous_start..previous_start + shared, current_start);
+        data[current_start + shared..current_end].copy_from_slice(suffix);
+        len_max = len_max.max(current_len);
     }
 
     let front_coded_lcp_wire = lcp_raw_wire.to_vec();
@@ -1164,16 +1174,16 @@ fn read_front_coded_anchor_table(
         data,
         offsets,
         hashes: OnceLock::new(),
-        wire_compressed: wire_compressed_buf,
+        wire_compressed: wire_compressed_buffer,
         front_coded_lcp_wire: Some(front_coded_lcp_wire),
-        max_len: narrow(max_len),
+        len_max: narrow(len_max),
     })
 }
 
 pub(super) fn read_anchor_table(
     reader: &mut WireReader<'_>,
     anchor_mode: AnchorMode,
-    num_rows: usize,
+    row_count: usize,
     wire_compressed: bool,
     front_coded: bool,
     decoded_bytes_max: usize,
@@ -1183,7 +1193,7 @@ pub(super) fn read_anchor_table(
     // Validate structural anchor counts BEFORE reading offsets or allocating/decompressing data.
     match anchor_mode {
         AnchorMode::WholeDictionary => {
-            if num_rows > 0 && anchor_count == 0 {
+            if row_count > 0 && anchor_count == 0 {
                 return Err(CodecError::CorruptBlock {
                     detail: "WholeDictionary block has rows but zero anchors",
                 });
@@ -1195,7 +1205,7 @@ pub(super) fn read_anchor_table(
             }
         }
         AnchorMode::Stride8Prefix => {
-            if anchor_count != num_rows.div_ceil(STRIDE8_ROWS) {
+            if anchor_count != row_count.div_ceil(STRIDE8_ROWS) {
                 return Err(CodecError::CorruptBlock {
                     detail: "Stride8Prefix anchor count does not match ceil(num_rows / 8)",
                 });
@@ -1237,7 +1247,7 @@ pub(super) fn read_anchor_table(
         });
     }
 
-    let (data, wire_compressed_buf) = if wire_compressed {
+    let (data, wire_compressed_buffer) = if wire_compressed {
         let Some(symbol_table) = symbol_table else {
             return Err(CodecError::CorruptBlock {
                 detail: "compressed anchor payload missing SymbolTable",
@@ -1253,9 +1263,9 @@ pub(super) fn read_anchor_table(
             .ok_or(CodecError::CorruptBlock {
                 detail: "anchor table length overflow",
             })?;
-        let mut buf = vec![0u8; padded];
-        symbol_table.decode_checked(raw_wire, raw_anchor_bytes, &mut buf)?;
-        (buf, Some(raw_wire.to_vec()))
+        let mut buffer = vec![0u8; padded];
+        symbol_table.decode_checked(raw_wire, raw_anchor_bytes, &mut buffer)?;
+        (buffer, Some(raw_wire.to_vec()))
     } else {
         if wire_len != raw_anchor_bytes {
             return Err(CodecError::CorruptBlock {
@@ -1267,13 +1277,13 @@ pub(super) fn read_anchor_table(
             .ok_or(CodecError::CorruptBlock {
                 detail: "anchor table length overflow",
             })?;
-        let mut buf = Vec::with_capacity(padded);
-        buf.extend_from_slice(raw_wire);
-        buf.resize(padded, 0);
-        (buf, None)
+        let mut buffer = Vec::with_capacity(padded);
+        buffer.extend_from_slice(raw_wire);
+        buffer.resize(padded, 0);
+        (buffer, None)
     };
 
-    let max_len = if anchor_mode == AnchorMode::WholeDictionary {
+    let len_max = if anchor_mode == AnchorMode::WholeDictionary {
         validate_whole_dictionary_sorted(&data, &offsets, anchor_count)?
     } else {
         // An anchor table with no anchors has a longest anchor of 0 bytes.
@@ -1288,23 +1298,23 @@ pub(super) fn read_anchor_table(
         data,
         offsets,
         hashes: OnceLock::new(),
-        wire_compressed: wire_compressed_buf,
+        wire_compressed: wire_compressed_buffer,
         front_coded_lcp_wire: None,
-        max_len: narrow(max_len),
+        len_max: narrow(len_max),
     })
 }
 
 /// Lockstep O(1)-per-row helper advancing `exception_cursor` over sorted
 /// `RadixExceptions::row_ids`.
 #[inline]
-fn next_exception_idx(
+fn next_exception_index(
     exceptions: Option<&RadixExceptions>,
     exception_cursor: &mut usize,
-    row_idx: usize,
+    row_index: usize,
 ) -> Option<usize> {
-    let exc_table = exceptions?;
-    if *exception_cursor < exc_table.row_ids.len()
-        && exc_table.row_ids[*exception_cursor] as usize == row_idx
+    let exception_table = exceptions?;
+    if *exception_cursor < exception_table.row_ids.len()
+        && exception_table.row_ids[*exception_cursor] as usize == row_index
     {
         let current = *exception_cursor;
         *exception_cursor += 1;
@@ -1318,31 +1328,31 @@ fn next_exception_idx(
 /// `SkeletonNibble16`, `Radix64`), skipping NULL rows (0 packed bytes) and validating each PFOR
 /// exception row's byte length inline.
 fn accumulate_radix_offsets(
-    num_rows: usize,
+    row_count: usize,
     validity: Option<&[u8]>,
     exceptions: Option<&RadixExceptions>,
     residual_len: impl Fn(usize) -> usize,
     mut row_packed_len: impl FnMut(usize) -> Result<u32, CodecError>,
 ) -> Result<(Vec<u32>, usize), CodecError> {
-    let offsets_cap = num_rows.checked_add(1).ok_or(CodecError::CorruptBlock {
+    let offsets_capacity = row_count.checked_add(1).ok_or(CodecError::CorruptBlock {
         detail: "residual offset count overflow",
     })?;
-    let mut offsets = Vec::with_capacity(offsets_cap);
+    let mut offsets = Vec::with_capacity(offsets_capacity);
     offsets.push(0u32);
     let mut running_offset = 0u32;
     let mut exception_cursor = 0usize;
-    for row_idx in 0..num_rows {
-        let is_valid = is_valid_bit(validity, row_idx);
-        if let Some(exc_table) = exceptions
-            && let Some(exc_idx) =
-                next_exception_idx(Some(exc_table), &mut exception_cursor, row_idx)
+    for row_index in 0..row_count {
+        let is_valid = is_valid_bit(validity, row_index);
+        if let Some(exception_table) = exceptions
+            && let Some(exception_index) =
+                next_exception_index(Some(exception_table), &mut exception_cursor, row_index)
         {
             if !is_valid {
                 return Err(CodecError::CorruptBlock {
                     detail: "radix exception cannot reference a NULL row",
                 });
             }
-            if exc_table.len_of(exc_idx) != residual_len(row_idx) {
+            if exception_table.len_of(exception_index) != residual_len(row_index) {
                 return Err(CodecError::CorruptBlock {
                     detail: "radix exception byte length does not match row residual length",
                 });
@@ -1354,7 +1364,7 @@ fn accumulate_radix_offsets(
             offsets.push(running_offset);
             continue;
         }
-        let packed_len = row_packed_len(row_idx)?;
+        let packed_len = row_packed_len(row_index)?;
         running_offset =
             running_offset
                 .checked_add(packed_len)
@@ -1368,7 +1378,7 @@ fn accumulate_radix_offsets(
 
 /// Validate every non-null, non-exception row slice in a radix residual payload against `is_valid`.
 fn validate_radix_rows(
-    num_rows: usize,
+    row_count: usize,
     validity: Option<&[u8]>,
     exceptions: Option<&RadixExceptions>,
     raw_payload: &[u8],
@@ -1377,15 +1387,15 @@ fn validate_radix_rows(
     detail: &'static str,
 ) -> Result<(), CodecError> {
     let mut exception_cursor = 0usize;
-    for row_idx in 0..num_rows {
-        if next_exception_idx(exceptions, &mut exception_cursor, row_idx).is_some() {
+    for row_index in 0..row_count {
+        if next_exception_index(exceptions, &mut exception_cursor, row_index).is_some() {
             continue;
         }
-        if !is_valid_bit(validity, row_idx) {
+        if !is_valid_bit(validity, row_index) {
             continue;
         }
-        let (packed_start, packed_end) = row_span(row_idx);
-        if !is_valid_row(row_idx, &raw_payload[packed_start..packed_end]) {
+        let (packed_start, packed_end) = row_span(row_index);
+        if !is_valid_row(row_index, &raw_payload[packed_start..packed_end]) {
             return Err(CodecError::CorruptBlock { detail });
         }
     }
@@ -1412,7 +1422,7 @@ fn read_residual_offsets_and_len(
     symbol_table: Option<&Arc<SymbolTable>>,
     radix_header: &RadixWireHeader,
 ) -> Result<(Option<Vec<u32>>, usize), CodecError> {
-    let residual_len = |row_idx: usize| layout.residual_len(row_idx);
+    let residual_len = |row_index: usize| layout.residual_len(row_index);
     match mode {
         ResidualMode::Symbol => {
             let Some(symbol_table) = symbol_table else {
@@ -1420,18 +1430,18 @@ fn read_residual_offsets_and_len(
                     detail: "Symbol residual mode present without symbol dictionary",
                 });
             };
-            let offsets = read_packed_u32_lens(reader, layout.num_rows())?;
+            let offsets = read_packed_u32_lens(reader, layout.row_count())?;
             let expected =
-                symbol_table.checked_payload_byte_len(offsets[layout.num_rows()] as usize)?;
+                symbol_table.checked_payload_byte_len(offsets[layout.row_count()] as usize)?;
             Ok((Some(offsets), expected))
         }
         ResidualMode::Nibble16 => {
             let (offsets, expected) = accumulate_radix_offsets(
-                layout.num_rows(),
+                layout.row_count(),
                 layout.validity,
                 exceptions,
                 residual_len,
-                |row_idx| Ok(narrow::<u32, _>(residual_len(row_idx)).div_ceil(2)),
+                |row_index| Ok(narrow::<u32, _>(residual_len(row_index)).div_ceil(2)),
             )?;
             Ok((Some(offsets), expected))
         }
@@ -1447,14 +1457,14 @@ fn read_residual_offsets_and_len(
             let skeleton_packed_len = usize::from(skeleton.variable_len).div_ceil(2);
             let total_len = usize::from(skeleton.total_len);
             if exceptions.is_none() && layout.validity.is_none() {
-                for row_idx in 0..layout.num_rows() {
-                    if residual_len(row_idx) != total_len {
+                for row_index in 0..layout.row_count() {
+                    if residual_len(row_index) != total_len {
                         return Err(CodecError::CorruptBlock {
                             detail: "SkeletonNibble16 residual length mismatch",
                         });
                     }
                 }
-                let expected = layout.num_rows().checked_mul(skeleton_packed_len).ok_or(
+                let expected = layout.row_count().checked_mul(skeleton_packed_len).ok_or(
                     CodecError::CorruptBlock {
                         detail: "residual payload offset overflow",
                     },
@@ -1463,12 +1473,12 @@ fn read_residual_offsets_and_len(
             } else {
                 let packed_len_u32: u32 = narrow(skeleton_packed_len);
                 let (offsets, expected) = accumulate_radix_offsets(
-                    layout.num_rows(),
+                    layout.row_count(),
                     layout.validity,
                     exceptions,
                     residual_len,
-                    |row_idx| {
-                        if residual_len(row_idx) != total_len {
+                    |row_index| {
+                        if residual_len(row_index) != total_len {
                             return Err(CodecError::CorruptBlock {
                                 detail: "SkeletonNibble16 residual length mismatch",
                             });
@@ -1481,12 +1491,12 @@ fn read_residual_offsets_and_len(
         }
         ResidualMode::Radix64 => {
             let (offsets, expected) = accumulate_radix_offsets(
-                layout.num_rows(),
+                layout.row_count(),
                 layout.validity,
                 exceptions,
                 residual_len,
-                |row_idx| {
-                    let bits = (residual_len(row_idx) as u64) * 6;
+                |row_index| {
+                    let bits = (residual_len(row_index) as u64) * 6;
                     u32::try_from(bits.div_ceil(8)).map_err(|_| CodecError::CorruptBlock {
                         detail: "residual payload offset overflow",
                     })
@@ -1496,14 +1506,14 @@ fn read_residual_offsets_and_len(
         }
         ResidualMode::Raw => {
             if layout.prefix.is_none() {
-                Ok((None, layout.row_out_offsets[layout.num_rows()] as usize))
+                Ok((None, layout.row_out_offsets[layout.row_count()] as usize))
             } else {
                 let (offsets, expected) = accumulate_radix_offsets(
-                    layout.num_rows(),
+                    layout.row_count(),
                     layout.validity,
                     None,
                     residual_len,
-                    |row_idx| Ok(narrow(residual_len(row_idx))),
+                    |row_index| Ok(narrow(residual_len(row_index))),
                 )?;
                 Ok((Some(offsets), expected))
             }
@@ -1522,8 +1532,8 @@ fn read_residuals(
     radix_header: RadixWireHeader,
 ) -> Result<ResidualData, CodecError> {
     if flags.residual_mode == ResidualMode::Empty {
-        for row_idx in 0..layout.num_rows() {
-            if layout.residual_len(row_idx) != 0 {
+        for row_index in 0..layout.row_count() {
+            if layout.residual_len(row_index) != 0 {
                 return Err(CodecError::CorruptBlock {
                     detail: "Empty residual mode has non-zero residual length",
                 });
@@ -1535,13 +1545,13 @@ fn read_residuals(
     let exceptions = if flags.has_exceptions {
         Some(Box::new(RadixExceptions::read_wire(
             reader,
-            layout.num_rows(),
+            layout.row_count(),
         )?))
     } else {
         None
     };
 
-    let (offsets_opt, expected_payload_len) = read_residual_offsets_and_len(
+    let (optional_offsets, expected_payload_len) = read_residual_offsets_and_len(
         reader,
         flags.residual_mode,
         layout,
@@ -1562,7 +1572,7 @@ fn read_residuals(
         flags.residual_mode,
         layout,
         exceptions,
-        offsets_opt,
+        optional_offsets,
         raw_payload,
         symbol_table,
         radix_header,
@@ -1573,12 +1583,12 @@ fn build_validated_residuals(
     mode: ResidualMode,
     layout: FramedLayout<'_>,
     exceptions: Option<Box<RadixExceptions>>,
-    offsets_opt: Option<Vec<u32>>,
+    optional_offsets: Option<Vec<u32>>,
     raw_payload: &[u8],
     symbol_table: Option<&Arc<SymbolTable>>,
     radix_header: RadixWireHeader,
 ) -> Result<ResidualData, CodecError> {
-    let residual_len = |row_idx: usize| layout.residual_len(row_idx);
+    let residual_len = |row_index: usize| layout.residual_len(row_index);
     match mode {
         ResidualMode::Symbol => {
             let Some(symbol_table) = symbol_table else {
@@ -1586,13 +1596,13 @@ fn build_validated_residuals(
                     detail: "Symbol residual mode present without symbol dictionary",
                 });
             };
-            let Some(offsets) = offsets_opt else {
+            let Some(offsets) = optional_offsets else {
                 unreachable!("read_residual_offsets_and_len always returns this mode's row offsets")
             };
             symbol_table.validate_rows_stream(
                 raw_payload,
                 &offsets,
-                layout.num_rows(),
+                layout.row_count(),
                 residual_len,
             )?;
             Ok(ResidualData::Symbol {
@@ -1605,18 +1615,18 @@ fn build_validated_residuals(
             let RadixWireHeader::Nibble16(alphabet) = radix_header else {
                 unreachable!("Nibble16 always parses Alphabet16 header")
             };
-            let Some(offsets) = offsets_opt else {
+            let Some(offsets) = optional_offsets else {
                 unreachable!("read_residual_offsets_and_len always returns this mode's row offsets")
             };
             let digits = alphabet.digits();
             validate_radix_rows(
-                layout.num_rows(),
+                layout.row_count(),
                 layout.validity,
                 exceptions.as_deref(),
                 raw_payload,
-                |row_idx| (offsets[row_idx] as usize, offsets[row_idx + 1] as usize),
-                |row_idx, compressed| {
-                    alphabet.is_canonical(compressed, residual_len(row_idx), digits)
+                |row_index| (offsets[row_index] as usize, offsets[row_index + 1] as usize),
+                |row_index, compressed| {
+                    alphabet.is_canonical(compressed, residual_len(row_index), digits)
                 },
                 "Nibble16 payload has out-of-alphabet digit or non-zero padding",
             )?;
@@ -1637,11 +1647,13 @@ fn build_validated_residuals(
             let variable_len = usize::from(skeleton.variable_len);
             let skeleton_packed_len = variable_len.div_ceil(2);
             validate_radix_rows(
-                layout.num_rows(),
+                layout.row_count(),
                 layout.validity,
                 exceptions.as_deref(),
                 raw_payload,
-                |row_idx| skeleton_row_span(offsets_opt.as_deref(), skeleton_packed_len, row_idx),
+                |row_index| {
+                    skeleton_row_span(optional_offsets.as_deref(), skeleton_packed_len, row_index)
+                },
                 |_, compressed| alphabet.is_canonical(compressed, variable_len, digits),
                 "SkeletonNibble16 payload has out-of-alphabet digit or non-zero padding",
             )?;
@@ -1649,7 +1661,7 @@ fn build_validated_residuals(
                 SkeletonResidual {
                     alphabet,
                     skeleton,
-                    offsets: offsets_opt,
+                    offsets: optional_offsets,
                     payload: copy_padded_payload(raw_payload),
                     exceptions,
                 },
@@ -1659,18 +1671,18 @@ fn build_validated_residuals(
             let RadixWireHeader::Radix64(alphabet) = radix_header else {
                 unreachable!("Radix64 always parses Alphabet64 header")
             };
-            let Some(offsets) = offsets_opt else {
+            let Some(offsets) = optional_offsets else {
                 unreachable!("read_residual_offsets_and_len always returns this mode's row offsets")
             };
             let digits = alphabet.digits();
             validate_radix_rows(
-                layout.num_rows(),
+                layout.row_count(),
                 layout.validity,
                 exceptions.as_deref(),
                 raw_payload,
-                |row_idx| (offsets[row_idx] as usize, offsets[row_idx + 1] as usize),
-                |row_idx, compressed| {
-                    alphabet.is_canonical(compressed, residual_len(row_idx), digits)
+                |row_index| (offsets[row_index] as usize, offsets[row_index + 1] as usize),
+                |row_index, compressed| {
+                    alphabet.is_canonical(compressed, residual_len(row_index), digits)
                 },
                 "Radix64 payload has out-of-alphabet digit or non-zero padding",
             )?;
@@ -1684,7 +1696,7 @@ fn build_validated_residuals(
             )))
         }
         ResidualMode::Raw => Ok(ResidualData::Raw {
-            offsets: offsets_opt,
+            offsets: optional_offsets,
             payload: copy_padded_payload(raw_payload),
         }),
         ResidualMode::Empty => {

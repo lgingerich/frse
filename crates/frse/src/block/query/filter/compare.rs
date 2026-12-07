@@ -40,42 +40,47 @@ impl RangeOp {
     }
 }
 
-/// Check whether cached block zone-map bounds `(min_val, max_val)` decisively resolve
+/// Check whether cached block zone-map bounds `(value_min, value_max)` decisively resolve
 /// `row <op> bound`.
 #[inline]
-fn zone_map_compare_verdict(op: RangeOp, bound: &[u8], min_val: &[u8], max_val: &[u8]) -> Verdict {
+fn zone_map_compare_verdict(
+    op: RangeOp,
+    bound: &[u8],
+    value_min: &[u8],
+    value_max: &[u8],
+) -> Verdict {
     match op {
         RangeOp::Lt => {
-            if min_val >= bound {
+            if value_min >= bound {
                 Verdict::Reject
-            } else if max_val < bound {
+            } else if value_max < bound {
                 Verdict::Accept
             } else {
                 Verdict::Undecided
             }
         }
         RangeOp::Le => {
-            if min_val > bound {
+            if value_min > bound {
                 Verdict::Reject
-            } else if max_val <= bound {
+            } else if value_max <= bound {
                 Verdict::Accept
             } else {
                 Verdict::Undecided
             }
         }
         RangeOp::Gt => {
-            if max_val <= bound {
+            if value_max <= bound {
                 Verdict::Reject
-            } else if min_val > bound {
+            } else if value_min > bound {
                 Verdict::Accept
             } else {
                 Verdict::Undecided
             }
         }
         RangeOp::Ge => {
-            if max_val < bound {
+            if value_max < bound {
                 Verdict::Reject
-            } else if min_val >= bound {
+            } else if value_min >= bound {
                 Verdict::Accept
             } else {
                 Verdict::Undecided
@@ -90,7 +95,8 @@ impl FrseBlock {
     ///
     /// # Errors
     ///
-    /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(num_rows / 64)` words.
+    /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(row_count / 64)`
+    /// words.
     pub fn filter_lt(
         &self,
         bound: &[u8],
@@ -105,7 +111,8 @@ impl FrseBlock {
     ///
     /// # Errors
     ///
-    /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(num_rows / 64)` words.
+    /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(row_count / 64)`
+    /// words.
     pub fn filter_le(
         &self,
         bound: &[u8],
@@ -120,7 +127,8 @@ impl FrseBlock {
     ///
     /// # Errors
     ///
-    /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(num_rows / 64)` words.
+    /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(row_count / 64)`
+    /// words.
     pub fn filter_gt(
         &self,
         bound: &[u8],
@@ -135,7 +143,8 @@ impl FrseBlock {
     ///
     /// # Errors
     ///
-    /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(num_rows / 64)` words.
+    /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(row_count / 64)`
+    /// words.
     pub fn filter_ge(
         &self,
         bound: &[u8],
@@ -150,7 +159,8 @@ impl FrseBlock {
     ///
     /// # Errors
     ///
-    /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(num_rows / 64)` words.
+    /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(row_count / 64)`
+    /// words.
     pub fn filter_between(
         &self,
         lower: &[u8],
@@ -161,7 +171,7 @@ impl FrseBlock {
         output_bitmap: &mut Vec<u64>,
     ) -> Result<(), RowError> {
         let active_rows = self.active_rows(selection_mask)?;
-        if !init_bitmap(output_bitmap, self.num_rows as usize) || self.valid_count() == 0 {
+        if !init_bitmap(output_bitmap, self.row_count as usize) || self.valid_count() == 0 {
             return Ok(());
         }
         match lower.cmp(upper) {
@@ -175,23 +185,23 @@ impl FrseBlock {
             Ordering::Less => {}
         }
         // O(1) zone-map reject if bounds are already cached or wire-loaded.
-        if let Some((min_val, max_val)) = self.cached_zone_map_bounds() {
-            if max_val < lower || (!inclusive_lower && max_val == lower) {
+        if let Some((value_min, value_max)) = self.cached_zone_map_bounds() {
+            if value_max < lower || (!inclusive_lower && value_max == lower) {
                 return Ok(());
             }
-            if min_val > upper || (!inclusive_upper && min_val == upper) {
+            if value_min > upper || (!inclusive_upper && value_min == upper) {
                 return Ok(());
             }
         }
         if let BlockData::WholeDictionary { anchors, ids, .. } = &self.data {
-            let lo = anchors.partition_point(|anchor_slice| {
+            let low = anchors.partition_point(|anchor_slice| {
                 if inclusive_lower {
                     anchor_slice < lower
                 } else {
                     anchor_slice <= lower
                 }
             });
-            let hi = anchors.partition_point(|anchor_slice| {
+            let high = anchors.partition_point(|anchor_slice| {
                 if inclusive_upper {
                     anchor_slice <= upper
                 } else {
@@ -201,8 +211,8 @@ impl FrseBlock {
             filter_id_range_whole_dictionary(
                 ids,
                 anchors.count(),
-                lo,
-                hi,
+                low,
+                high,
                 active_rows,
                 output_bitmap,
             );
@@ -231,7 +241,7 @@ impl FrseBlock {
         output_bitmap: &mut Vec<u64>,
     ) -> Result<(), RowError> {
         let active_rows = self.active_rows(selection_mask)?;
-        if !init_bitmap(output_bitmap, self.num_rows as usize) || self.valid_count() == 0 {
+        if !init_bitmap(output_bitmap, self.row_count as usize) || self.valid_count() == 0 {
             return Ok(());
         }
         if bound.is_empty() {
@@ -247,8 +257,8 @@ impl FrseBlock {
             }
             return Ok(());
         }
-        if let Some((min_val, max_val)) = self.cached_zone_map_bounds() {
-            match zone_map_compare_verdict(op, bound, min_val, max_val) {
+        if let Some((value_min, value_max)) = self.cached_zone_map_bounds() {
+            match zone_map_compare_verdict(op, bound, value_min, value_max) {
                 Verdict::Reject => return Ok(()),
                 Verdict::Accept => {
                     active_rows.fill(output_bitmap);
@@ -259,7 +269,7 @@ impl FrseBlock {
         }
         let (prefix, row_out_offsets, residuals) = match &self.data {
             BlockData::WholeDictionary { anchors, ids, .. } => {
-                let (lo, hi) = match op {
+                let (low, high) = match op {
                     RangeOp::Lt => (
                         0,
                         anchors.partition_point(|anchor_slice| anchor_slice < bound),
@@ -280,8 +290,8 @@ impl FrseBlock {
                 filter_id_range_whole_dictionary(
                     ids,
                     anchors.count(),
-                    lo,
-                    hi,
+                    low,
+                    high,
                     active_rows,
                     output_bitmap,
                 );
@@ -324,19 +334,19 @@ impl FrseBlock {
         active_rows: ActiveRows<'_>,
         output_bitmap: &mut [u64],
     ) {
-        let mut row_buf = Vec::new();
+        let mut row_buffer = Vec::new();
         match &prefix_frame.index {
             PrefixIndex::Stride8 { prefix_lens } => {
-                for group_idx in 0..prefix_frame.anchors.count() {
-                    let anchor_slice = prefix_frame.anchors.slice(group_idx);
+                for group_index in 0..prefix_frame.anchors.count() {
+                    let anchor_slice = prefix_frame.anchors.slice(group_index);
                     let anchor_lcp = lcp_len(anchor_slice, bound);
-                    let base_row = group_idx * STRIDE8_ROWS;
-                    let end_row = (base_row + STRIDE8_ROWS).min(self.num_rows as usize);
+                    let base_row = group_index * STRIDE8_ROWS;
+                    let end_row = (base_row + STRIDE8_ROWS).min(self.row_count as usize);
                     for (row_offset, &row_prefix_len) in
                         prefix_lens[base_row..end_row].iter().enumerate()
                     {
-                        let row_idx = base_row + row_offset;
-                        if !active_rows.contains(row_idx) {
+                        let row_index = base_row + row_offset;
+                        if !active_rows.contains(row_index) {
                             continue;
                         }
                         let prefix_len = usize::from(row_prefix_len);
@@ -344,28 +354,28 @@ impl FrseBlock {
                         {
                             if prefix_len > anchor_lcp {
                                 op.matches(anchor_slice[anchor_lcp].cmp(&bound[anchor_lcp]))
-                            } else if row_len(row_out_offsets, row_idx) == prefix_len {
+                            } else if row_len(row_out_offsets, row_index) == prefix_len {
                                 op.matches(Ordering::Less)
                             } else {
                                 op.matches(self.compare_bound_valid_buffer(
-                                    row_idx,
+                                    row_index,
                                     bound,
-                                    &mut row_buf,
+                                    &mut row_buffer,
                                 ))
                             }
                         } else if anchor_lcp == bound.len() && prefix_len >= bound.len() {
-                            op.matches(row_len(row_out_offsets, row_idx).cmp(&bound.len()))
-                        } else if row_len(row_out_offsets, row_idx) == prefix_len {
+                            op.matches(row_len(row_out_offsets, row_index).cmp(&bound.len()))
+                        } else if row_len(row_out_offsets, row_index) == prefix_len {
                             op.matches(Ordering::Less)
                         } else {
                             op.matches(self.compare_bound_valid_buffer(
-                                row_idx,
+                                row_index,
                                 bound,
-                                &mut row_buf,
+                                &mut row_buffer,
                             ))
                         };
                         if matched {
-                            set_bit(output_bitmap, row_idx);
+                            set_bit(output_bitmap, row_index);
                         }
                     }
                 }
@@ -377,12 +387,12 @@ impl FrseBlock {
                     prefix_frame.anchors.count() <= anchor_verdicts.len(),
                     "a PrefixDictionary row stores its anchor id in one byte"
                 );
-                for (anchor_idx, slot) in anchor_verdicts
+                for (anchor_index, slot) in anchor_verdicts
                     .iter_mut()
                     .take(prefix_frame.anchors.count())
                     .enumerate()
                 {
-                    let anchor_slice = prefix_frame.anchors.slice(anchor_idx);
+                    let anchor_slice = prefix_frame.anchors.slice(anchor_index);
                     let common_len = anchor_slice.len().min(bound.len());
                     *slot = match anchor_slice[..common_len].cmp(&bound[..common_len]) {
                         Ordering::Less => u8::from(op.matches(Ordering::Less)),
@@ -399,22 +409,22 @@ impl FrseBlock {
                     };
                 }
                 let bound_len = bound.len();
-                active_rows.for_each(|row_idx| {
-                    match anchor_verdicts[usize::from(row_anchors[row_idx])] {
+                active_rows.for_each(|row_index| {
+                    match anchor_verdicts[usize::from(row_anchors[row_index])] {
                         0 => {}
-                        1 => set_bit(output_bitmap, row_idx),
+                        1 => set_bit(output_bitmap, row_index),
                         3 => {
-                            if op.matches(row_len(row_out_offsets, row_idx).cmp(&bound_len)) {
-                                set_bit(output_bitmap, row_idx);
+                            if op.matches(row_len(row_out_offsets, row_index).cmp(&bound_len)) {
+                                set_bit(output_bitmap, row_index);
                             }
                         }
                         _ => {
                             if op.matches(self.compare_bound_valid_buffer(
-                                row_idx,
+                                row_index,
                                 bound,
-                                &mut row_buf,
+                                &mut row_buffer,
                             )) {
-                                set_bit(output_bitmap, row_idx);
+                                set_bit(output_bitmap, row_index);
                             }
                         }
                     }
@@ -441,11 +451,11 @@ impl FrseBlock {
             }
             ResidualData::Raw { offsets, payload } => {
                 let offsets_ref = offsets.as_deref();
-                active_rows.for_each(|row_idx| {
+                active_rows.for_each(|row_index| {
                     let (payload_start, payload_end) =
-                        raw_row_span(offsets_ref, row_out_offsets, row_idx);
+                        raw_row_span(offsets_ref, row_out_offsets, row_index);
                     if op.matches(payload[payload_start..payload_end].cmp(bound)) {
-                        set_bit(output_bitmap, row_idx);
+                        set_bit(output_bitmap, row_index);
                     }
                 });
             }
@@ -466,7 +476,7 @@ impl FrseBlock {
                     active_rows,
                     false,
                     output_bitmap,
-                    |row_idx| (row_len(row_out_offsets, row_idx) == 0).then_some(less_matches),
+                    |row_index| (row_len(row_out_offsets, row_index) == 0).then_some(less_matches),
                     |token_start, token_end| {
                         op.matches(symbol_early_exit_compare(
                             symbol_table,
@@ -538,16 +548,16 @@ impl FrseBlock {
         let first_bound_byte = bound[0];
         let less_matches = op.matches(Ordering::Less);
         let greater_matches = op.matches(Ordering::Greater);
-        let mut row_buf = Vec::new();
-        active_rows.for_each(|row_idx| {
-            if row_len(row_out_offsets, row_idx) == 0 {
+        let mut row_buffer = Vec::new();
+        active_rows.for_each(|row_index| {
+            if row_len(row_out_offsets, row_index) == 0 {
                 if less_matches {
-                    set_bit(output_bitmap, row_idx);
+                    set_bit(output_bitmap, row_index);
                 }
                 return;
             }
             let (payload_start, payload_end) =
-                (offsets[row_idx] as usize, offsets[row_idx + 1] as usize);
+                (offsets[row_index] as usize, offsets[row_index + 1] as usize);
             if payload_start == payload_end {
                 return;
             }
@@ -555,11 +565,11 @@ impl FrseBlock {
                 Ordering::Less => less_matches,
                 Ordering::Greater => greater_matches,
                 Ordering::Equal => {
-                    op.matches(self.compare_bound_valid_buffer(row_idx, bound, &mut row_buf))
+                    op.matches(self.compare_bound_valid_buffer(row_index, bound, &mut row_buffer))
                 }
             };
             if matched {
-                set_bit(output_bitmap, row_idx);
+                set_bit(output_bitmap, row_index);
             }
         });
         patch_filter_exceptions(exceptions, active_rows, output_bitmap, |raw| {
@@ -595,15 +605,15 @@ fn filter_compare_direct_skeleton(
         "filter_compare_inner answers an empty bound before scanning rows"
     );
     let first_bound_byte = bound[0];
-    let first_is_const = (skeleton.constant_mask & 1) != 0;
-    let const_first_byte = skeleton.template_bytes[0];
-    if first_is_const && const_first_byte != first_bound_byte {
-        if op.matches(const_first_byte.cmp(&first_bound_byte)) {
+    let first_is_constant = (skeleton.constant_mask & 1) != 0;
+    let constant_first_byte = skeleton.template_bytes[0];
+    if first_is_constant && constant_first_byte != first_bound_byte {
+        if op.matches(constant_first_byte.cmp(&first_bound_byte)) {
             active_rows.fill(output_bitmap);
-            if let Some(exc_store) = exceptions {
-                for (row_idx, raw) in exc_store.iter() {
-                    if active_rows.contains(row_idx) && !op.matches(raw.cmp(bound)) {
-                        clear_bit(output_bitmap, row_idx);
+            if let Some(exception_store) = exceptions {
+                for (row_index, raw) in exception_store.iter() {
+                    if active_rows.contains(row_index) && !op.matches(raw.cmp(bound)) {
+                        clear_bit(output_bitmap, row_index);
                     }
                 }
             }
@@ -614,31 +624,33 @@ fn filter_compare_direct_skeleton(
         }
         return;
     }
-    let mut row_buf = [0u8; 64];
+    let mut row_buffer = [0u8; 64];
     assert!(
-        usize::from(skeleton.total_len) <= row_buf.len(),
+        usize::from(skeleton.total_len) <= row_buffer.len(),
         "skeleton rows are at most 64 bytes, so one stack buffer holds a decoded row"
     );
     let total_len = usize::from(skeleton.total_len);
-    let packed_var_len = usize::from(skeleton.variable_len).div_ceil(2);
+    let packed_variable_len = usize::from(skeleton.variable_len).div_ceil(2);
     dispatch!(Level::new(), simd => {
-        let nibble_regs = NibbleSimdRegisters::load(simd, alphabet);
-        let skeleton_regs = SkeletonSimdRegisters::load(simd, skeleton);
-        active_rows.for_each(|row_idx| {
+        let nibble_registers = NibbleSimdRegisters::load(simd, alphabet);
+        let skeleton_registers = SkeletonSimdRegisters::load(simd, skeleton);
+        active_rows.for_each(|row_index| {
             let (payload_start, payload_end) =
-                skeleton_row_span(offsets, packed_var_len, row_idx);
+                skeleton_row_span(offsets, packed_variable_len, row_index);
             if payload_start == payload_end {
-                if packed_var_len == 0
-                    && row_len(row_out_offsets, row_idx) == total_len
-                    && exceptions.and_then(|exc_store| exc_store.get(narrow(row_idx))).is_none()
+                if packed_variable_len == 0
+                    && row_len(row_out_offsets, row_index) == total_len
+                    && exceptions
+                        .and_then(|exception_store| exception_store.get(narrow(row_index)))
+                        .is_none()
                     && op.matches(skeleton.template_bytes[..total_len].cmp(bound))
                 {
-                    set_bit(output_bitmap, row_idx);
+                    set_bit(output_bitmap, row_index);
                 }
                 return;
             }
-            let first_row_byte = if first_is_const {
-                const_first_byte
+            let first_row_byte = if first_is_constant {
+                constant_first_byte
             } else {
                 alphabet.digit_bytes[usize::from(payload[payload_start] & 0x0F)]
             };
@@ -649,16 +661,16 @@ fn filter_compare_direct_skeleton(
                     skeleton.decode_row_simd(
                         simd,
                         &payload[payload_start..],
-                        nibble_regs,
-                        skeleton_regs,
+                        nibble_registers,
+                        skeleton_registers,
                         alphabet,
-                        &mut row_buf,
+                        &mut row_buffer,
                     );
-                    op.matches(row_buf[..total_len].cmp(bound))
+                    op.matches(row_buffer[..total_len].cmp(bound))
                 }
             };
             if matched {
-                set_bit(output_bitmap, row_idx);
+                set_bit(output_bitmap, row_index);
             }
         });
     });

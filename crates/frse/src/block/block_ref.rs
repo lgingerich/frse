@@ -110,7 +110,7 @@ impl<'a> BorrowedMetadata<'a> {
 pub struct FrseBlockRef<'a> {
     bytes: &'a [u8],
     flags: HeaderFlags,
-    num_rows: u32,
+    row_count: u32,
     validity: Option<&'a [u8]>,
     null_count: OnceLock<u32>,
     total_raw_bytes: OnceLock<Result<u32, CodecError>>,
@@ -160,19 +160,19 @@ impl<'a> FrseBlockRef<'a> {
     }
 
     fn parse_borrowed_from_header(
-        buf: &'a [u8],
+        buffer: &'a [u8],
         header: ParsedHeader<'a>,
         options: &ReadOptions<'_>,
     ) -> Result<Self, CodecError> {
         let ParsedHeader {
             flags,
-            num_rows,
+            row_count,
             has_nulls,
             has_checksum,
             anchor_front_coded,
             body,
         } = header;
-        if num_rows > options.limits.rows_max {
+        if row_count > options.limits.rows_max {
             return Err(CodecError::LimitExceeded {
                 detail: "num_rows exceeds DecodeLimits::rows_max",
             });
@@ -182,12 +182,12 @@ impl<'a> FrseBlockRef<'a> {
 
         // 0. Optional validity bitmap (`O(1)` borrow).
         let validity = if has_nulls {
-            if num_rows == 0 {
+            if row_count == 0 {
                 return Err(CodecError::CorruptBlock {
                     detail: "EXT_HAS_NULLS flag set on empty block",
                 });
             }
-            let validity_len = (num_rows as usize).div_ceil(8);
+            let validity_len = (row_count as usize).div_ceil(8);
             Some(reader.read_bytes(validity_len)?)
         } else {
             None
@@ -219,13 +219,13 @@ impl<'a> FrseBlockRef<'a> {
         // 2. Borrowed metadata (`O(1)` zero-copy across all anchor modes).
         let metadata = match flags.anchor_mode {
             AnchorMode::Direct => {
-                parse_direct_borrowed_metadata(reader, flags, num_rows, has_nulls)?
+                parse_direct_borrowed_metadata(reader, flags, row_count, has_nulls)?
             }
             AnchorMode::Stride8Prefix | AnchorMode::PrefixDictionary => {
-                parse_prefix_borrowed_metadata(reader, flags, num_rows)?
+                parse_prefix_borrowed_metadata(reader, flags, row_count)?
             }
             AnchorMode::WholeDictionary => {
-                parse_whole_dictionary_borrowed_metadata(reader, num_rows, anchor_front_coded)?
+                parse_whole_dictionary_borrowed_metadata(reader, row_count, anchor_front_coded)?
             }
         };
 
@@ -234,16 +234,16 @@ impl<'a> FrseBlockRef<'a> {
         } else {
             OnceLock::new()
         };
-        let total_raw_bytes = if num_rows == 0 {
+        let total_raw_bytes = if row_count == 0 {
             OnceLock::from(Ok(0))
         } else {
             OnceLock::new()
         };
 
         Ok(Self {
-            bytes: buf,
+            bytes: buffer,
             flags,
-            num_rows,
+            row_count,
             validity,
             null_count,
             total_raw_bytes,
@@ -278,14 +278,14 @@ impl<'a> FrseBlockRef<'a> {
     #[inline]
     #[must_use]
     pub const fn row_count(&self) -> u32 {
-        self.num_rows
+        self.row_count
     }
 
     /// Returns `true` if the block contains zero rows.
     #[inline]
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.num_rows == 0
+        self.row_count == 0
     }
 
     /// Total uncompressed string payload size in bytes across all valid rows, computed directly
@@ -312,7 +312,7 @@ impl<'a> FrseBlockRef<'a> {
     /// # Errors
     /// Propagates any wire validation error from [`Self::total_raw_bytes`].
     pub fn decoded_buffer_len(&self) -> Result<u64, CodecError> {
-        if self.num_rows == 0 {
+        if self.row_count == 0 {
             return Ok(0);
         }
         Ok(u64::from(self.total_raw_bytes()?) + u64::from(DECODE_BUFFER_PADDING))
@@ -336,7 +336,7 @@ impl<'a> FrseBlockRef<'a> {
         let mut reader = WireReader::new(mini_block_raw);
         let total = MiniBlockIds::sum_wire_lengths(
             &mut reader,
-            self.num_rows as usize,
+            self.row_count as usize,
             *anchor_count as usize,
             |anchor_id| anchor_lens.get(anchor_id),
         )?;
@@ -361,20 +361,20 @@ impl<'a> FrseBlockRef<'a> {
                 return 0;
             };
             let mut valid = 0u32;
-            for (byte_idx, &byte) in (0u32..).zip(validity_bytes.iter()) {
-                let bits = (self.num_rows - byte_idx * 8).min(8);
+            for (byte_index, &byte) in (0u32..).zip(validity_bytes.iter()) {
+                let bits = (self.row_count - byte_index * 8).min(8);
                 let mask = if bits == 8 { 0xFF } else { (1u8 << bits) - 1 };
                 valid += (byte & mask).count_ones();
             }
-            self.num_rows - valid
+            self.row_count - valid
         })
     }
 
-    /// Number of non-null rows in this block (`num_rows() - null_count()`).
+    /// Number of non-null rows in this block (`row_count() - null_count()`).
     #[inline]
     #[must_use]
     pub fn valid_count(&self) -> u32 {
-        self.num_rows - self.null_count()
+        self.row_count - self.null_count()
     }
 
     /// Strict `O(1)` validity check directly over the borrowed validity bitmap.
@@ -383,7 +383,7 @@ impl<'a> FrseBlockRef<'a> {
     /// Returns [`RowError::IdOutOfBounds`] if `row_id >= self.row_count()`.
     #[inline(always)]
     pub fn is_valid(&self, row_id: u32) -> Result<bool, RowError> {
-        if row_id >= self.num_rows {
+        if row_id >= self.row_count {
             return Err(RowError::id_out_of_bounds(row_id));
         }
         Ok(is_valid_bit(self.validity, row_id as usize))
@@ -480,7 +480,7 @@ impl<'a> FrseBlockRef<'a> {
     /// `true` otherwise. [`FrseBlock::might_contain`] on [`Self::as_block`] adds zone-map bounds.
     #[must_use]
     pub fn might_contain(&self, needle: &[u8]) -> bool {
-        if self.num_rows == 0 {
+        if self.row_count == 0 {
             return false;
         }
         match &self.metadata {
@@ -529,7 +529,7 @@ impl<'a> FrseBlockRef<'a> {
     /// bounds.
     #[must_use]
     pub fn might_contain_prefix(&self, prefix: &[u8]) -> bool {
-        if self.num_rows == 0 {
+        if self.row_count == 0 {
             return false;
         }
         if prefix.is_empty() {
@@ -577,7 +577,7 @@ impl<'a> FrseBlockRef<'a> {
     /// Zero-false-negative block-level substring pruning (`O(1)` zero-copy, never materializes).
     #[must_use]
     pub fn might_contain_substring(&self, needle: &[u8]) -> bool {
-        if self.num_rows == 0 {
+        if self.row_count == 0 {
             return false;
         }
         if needle.is_empty() {
@@ -629,7 +629,7 @@ impl<'a> FrseBlockRef<'a> {
     /// Exact uncompressed byte length of `row_id` (`O(1)` zero-copy directly from the borrowed wire
     /// slice on all `Direct`, `Stride8Prefix`, and `PrefixDictionary` blocks).
     pub fn byte_len(&self, row_id: u32) -> Result<u32, CodecError> {
-        if row_id >= self.num_rows {
+        if row_id >= self.row_count {
             return Err(RowError::id_out_of_bounds(row_id).into());
         }
         if let Some(row_lens) = self.metadata.borrowed_row_lens() {
@@ -649,7 +649,7 @@ impl<'a> FrseBlockRef<'a> {
         row_id: u32,
         output: &mut [u8],
     ) -> Result<Option<u32>, CodecError> {
-        if row_id >= self.num_rows {
+        if row_id >= self.row_count {
             return Err(RowError::id_out_of_bounds(row_id).into());
         }
         if !is_valid_bit(self.validity, row_id as usize) {
@@ -685,13 +685,13 @@ impl<'a> FrseBlockRef<'a> {
                 padded[..skeleton_packed_len]
                     .copy_from_slice(&raw_payload[packed_start..packed_end]);
                 dispatch!(Level::new(), simd => {
-                    let nibble_regs = NibbleSimdRegisters::load(simd, alphabet);
-                    let skeleton_regs = SkeletonSimdRegisters::load(simd, skeleton);
+                    let nibble_registers = NibbleSimdRegisters::load(simd, alphabet);
+                    let skeleton_registers = SkeletonSimdRegisters::load(simd, skeleton);
                     skeleton.decode_row_simd(
                         simd,
                         &padded,
-                        nibble_regs,
-                        skeleton_regs,
+                        nibble_registers,
+                        skeleton_registers,
                         alphabet,
                         &mut output[..total_len],
                     );
@@ -756,7 +756,7 @@ fn borrow_anchor_table_lens<'a>(
 fn parse_prefix_borrowed_metadata<'a>(
     mut reader: WireReader<'a>,
     flags: HeaderFlags,
-    num_rows: u32,
+    row_count: u32,
 ) -> Result<BorrowedMetadata<'a>, CodecError> {
     // Validate and skip the residual header and anchor table (`?` propagates bad input); only the
     // reader position matters, because this view borrows nothing from them.
@@ -774,18 +774,18 @@ fn parse_prefix_borrowed_metadata<'a>(
         ResidualMode::Empty | ResidualMode::Symbol | ResidualMode::Raw => {}
     }
     let _ = borrow_anchor_table_lens(&mut reader, false)?;
-    let row_lens = BorrowedPackedU32::borrow(&mut reader, num_rows)?;
+    let row_lens = BorrowedPackedU32::borrow(&mut reader, row_count)?;
     Ok(BorrowedMetadata::PrefixFramed { row_lens })
 }
 
 /// Borrow `WholeDictionary` anchor lengths and `MiniBlockIds` wire slice in `O(1)`.
 fn parse_whole_dictionary_borrowed_metadata<'a>(
     mut reader: WireReader<'a>,
-    num_rows: u32,
+    row_count: u32,
     front_coded: bool,
 ) -> Result<BorrowedMetadata<'a>, CodecError> {
     let (anchor_count, anchor_lens) = borrow_anchor_table_lens(&mut reader, front_coded)?;
-    if num_rows > 0 && anchor_count == 0 {
+    if row_count > 0 && anchor_count == 0 {
         return Err(CodecError::CorruptBlock {
             detail: "WholeDictionary block has rows but zero anchors",
         });
@@ -804,22 +804,22 @@ fn parse_whole_dictionary_borrowed_metadata<'a>(
 fn parse_direct_borrowed_metadata<'a>(
     mut reader: WireReader<'a>,
     flags: HeaderFlags,
-    num_rows: u32,
+    row_count: u32,
     has_nulls: bool,
 ) -> Result<BorrowedMetadata<'a>, CodecError> {
     Ok(match flags.residual_mode {
         ResidualMode::Empty => BorrowedMetadata::DirectEmpty {
-            row_lens: BorrowedPackedU32::borrow(&mut reader, num_rows)?,
+            row_lens: BorrowedPackedU32::borrow(&mut reader, row_count)?,
         },
         ResidualMode::Raw => BorrowedMetadata::DirectRaw {
-            row_lens: BorrowedPackedU32::borrow(&mut reader, num_rows)?,
+            row_lens: BorrowedPackedU32::borrow(&mut reader, row_count)?,
         },
         ResidualMode::Symbol => BorrowedMetadata::DirectSymbol {
-            row_lens: BorrowedPackedU32::borrow(&mut reader, num_rows)?,
+            row_lens: BorrowedPackedU32::borrow(&mut reader, row_count)?,
         },
         ResidualMode::Nibble16 => {
             let alphabet = Box::new(Alphabet16::read_wire(&mut reader)?);
-            let row_lens = BorrowedPackedU32::borrow(&mut reader, num_rows)?;
+            let row_lens = BorrowedPackedU32::borrow(&mut reader, row_count)?;
             BorrowedMetadata::DirectNibble16 {
                 alphabet,
                 has_exceptions: flags.has_exceptions,
@@ -828,7 +828,7 @@ fn parse_direct_borrowed_metadata<'a>(
         }
         ResidualMode::Radix64 => {
             let alphabet = Box::new(Alphabet64::read_wire(&mut reader)?);
-            let row_lens = BorrowedPackedU32::borrow(&mut reader, num_rows)?;
+            let row_lens = BorrowedPackedU32::borrow(&mut reader, row_count)?;
             BorrowedMetadata::DirectRadix64 {
                 alphabet,
                 has_exceptions: flags.has_exceptions,
@@ -838,10 +838,10 @@ fn parse_direct_borrowed_metadata<'a>(
         ResidualMode::SkeletonNibble16 => {
             let alphabet = Box::new(Alphabet16::read_wire(&mut reader)?);
             let skeleton = Box::new(SkeletonTemplate::read_wire(&mut reader)?);
-            let row_lens = BorrowedPackedU32::borrow(&mut reader, num_rows)?;
+            let row_lens = BorrowedPackedU32::borrow(&mut reader, row_count)?;
             let clean_payload = if !flags.has_exceptions && !has_nulls {
                 let payload_len = u64::from(reader.read_u32_le()?);
-                let expected = u64::from(num_rows) * u64::from(skeleton.variable_len.div_ceil(2));
+                let expected = u64::from(row_count) * u64::from(skeleton.variable_len.div_ceil(2));
                 if payload_len != expected {
                     return Err(CodecError::CorruptBlock {
                         detail: "clean skeleton payload length mismatch",

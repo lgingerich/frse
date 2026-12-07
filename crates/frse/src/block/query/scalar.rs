@@ -30,7 +30,7 @@ impl FrseBlock {
     /// Returns [`RowError::IdOutOfBounds`] if `row_id >= self.row_count()`.
     #[inline(always)]
     pub fn byte_len(&self, row_id: u32) -> Result<u32, RowError> {
-        if row_id >= self.num_rows {
+        if row_id >= self.row_count {
             return Err(RowError::id_out_of_bounds(row_id));
         }
         Ok(narrow(self.row_byte_len(row_id as usize)))
@@ -73,17 +73,17 @@ impl FrseBlock {
     #[inline]
     pub(super) fn eq_valid(&self, row_id: usize, needle: &[u8]) -> bool {
         let mut scratch = Vec::new();
-        self.eq_valid_buf(row_id, needle, &mut scratch)
+        self.eq_valid_buffer(row_id, needle, &mut scratch)
     }
 
     /// Inner equality check reusing a caller-owned scratch buffer if a long exception row must be
     /// decoded.
     #[inline]
-    pub(super) fn eq_valid_buf(
+    pub(super) fn eq_valid_buffer(
         &self,
         row_id: usize,
         needle: &[u8],
-        scratch_buf: &mut Vec<u8>,
+        scratch_buffer: &mut Vec<u8>,
     ) -> bool {
         if self.row_byte_len(row_id) != needle.len() {
             return false;
@@ -135,7 +135,7 @@ impl FrseBlock {
                         if let Some(matched) = radix.row_eq(row_id, remaining) {
                             matched
                         } else {
-                            self.with_decoded_valid_row_buf(row_id, scratch_buf, |decoded| {
+                            self.with_decoded_valid_row_buffer(row_id, scratch_buffer, |decoded| {
                                 decoded == needle
                             })
                         }
@@ -249,7 +249,8 @@ impl FrseBlock {
         Ok(Some(self.with_decoded_valid_row(row_id, fnv1a_64)))
     }
 
-    /// Vectorized batch 64-bit FNV-1a hashing across all rows into `output` (`output.len() == num_rows`).
+    /// Vectorized batch 64-bit FNV-1a hashing across all rows into `output`
+    /// (`output.len() == row_count`).
     ///
     /// - For `WholeDictionary`, reuses lazily cached per-anchor FNV-1a hashes and broadcasts across
     ///   64-row mini-blocks without rehashing duplicate values.
@@ -260,7 +261,7 @@ impl FrseBlock {
             broadcast_whole_dictionary_hashes(
                 hashes,
                 ids,
-                self.num_rows as usize,
+                self.row_count as usize,
                 self.validity.as_deref(),
                 output,
             );
@@ -272,8 +273,8 @@ impl FrseBlock {
     /// Vectorized batch hashing across all rows using a caller-supplied hash function `hasher`
     /// (e.g. `ahash`, `xxh3`, `wyhash`, `SipHash`, or DuckDB/DataFusion join hashers).
     ///
-    /// - For `WholeDictionary`, invokes `hasher` **once per distinct dictionary entry** and broadcasts
-    ///   the resulting hashes across all `num_rows` rows.
+    /// - For `WholeDictionary`, invokes `hasher` **once per distinct dictionary entry** and
+    ///   broadcasts the resulting hashes across all `row_count` rows.
     /// - For `Direct + Raw`, hashes each row slice in place with zero copy.
     /// - For other framed modes, decodes in L1/L2-friendly row- and byte-bounded streaming batches
     ///   and hashes directly.
@@ -283,20 +284,20 @@ impl FrseBlock {
         F: FnMut(&[u8]) -> u64,
     {
         output.clear();
-        let num_rows = self.num_rows as usize;
-        if num_rows == 0 {
+        let row_count = self.row_count as usize;
+        if row_count == 0 {
             return;
         }
-        output.reserve(num_rows);
+        output.reserve(row_count);
         let validity = self.validity.as_deref();
 
         match &self.data {
             BlockData::WholeDictionary { anchors, ids, .. } => {
                 let mut anchor_hashes = Vec::with_capacity(anchors.count());
-                for anchor_idx in 0..anchors.count() {
-                    anchor_hashes.push(hasher(anchors.slice(anchor_idx)));
+                for anchor_index in 0..anchors.count() {
+                    anchor_hashes.push(hasher(anchors.slice(anchor_index)));
                 }
-                broadcast_whole_dictionary_hashes(&anchor_hashes, ids, num_rows, validity, output);
+                broadcast_whole_dictionary_hashes(&anchor_hashes, ids, row_count, validity, output);
             }
             BlockData::Framed {
                 prefix: None,
@@ -304,12 +305,12 @@ impl FrseBlock {
                 residuals: ResidualData::Raw { offsets, payload },
             } => {
                 let offsets_ref = offsets.as_deref();
-                for row_idx in 0..num_rows {
-                    if !is_valid_bit(validity, row_idx) {
+                for row_index in 0..row_count {
+                    if !is_valid_bit(validity, row_index) {
                         output.push(0);
                     } else {
                         let (payload_start, payload_end) =
-                            raw_row_span(offsets_ref, row_out_offsets, row_idx);
+                            raw_row_span(offsets_ref, row_out_offsets, row_index);
                         output.push(hasher(&payload[payload_start..payload_end]));
                     }
                 }
@@ -325,25 +326,25 @@ impl FrseBlock {
                     0
                 };
                 if let Some(validity_bytes) = validity {
-                    for row_idx in 0..num_rows {
-                        output.push(if is_valid_bit(Some(validity_bytes), row_idx) {
+                    for row_index in 0..row_count {
+                        output.push(if is_valid_bit(Some(validity_bytes), row_index) {
                             empty_hash
                         } else {
                             0
                         });
                     }
                 } else {
-                    output.resize(num_rows, empty_hash);
+                    output.resize(row_count, empty_hash);
                 }
             }
             BlockData::Framed {
                 row_out_offsets, ..
             } => {
-                let mut decoded_buf = Vec::new();
+                let mut decoded_buffer = Vec::new();
                 let mut batch_offsets = Vec::new();
                 let mut batch_start = 0usize;
-                while batch_start < num_rows {
-                    let row_limit = (batch_start + STREAM_BATCH_ROWS).min(num_rows);
+                while batch_start < row_count {
+                    let row_limit = (batch_start + STREAM_BATCH_ROWS).min(row_count);
                     let base_offset = row_out_offsets[batch_start];
                     let mut batch_end = batch_start + 1;
                     while batch_end < row_limit
@@ -358,18 +359,21 @@ impl FrseBlock {
                     }
                     self.decode_range(
                         narrow(batch_start)..narrow(batch_end),
-                        &mut decoded_buf,
+                        &mut decoded_buffer,
                         &mut batch_offsets,
                     )
-                    .expect("batch_start < batch_end <= num_rows, so decode_range cannot reject the range");
+                    .expect(
+                        "batch_start < batch_end <= row_count, so decode_range cannot reject the \
+                         range",
+                    );
                     for local_row in 0..(batch_end - batch_start) {
-                        let row_idx = batch_start + local_row;
-                        if !is_valid_bit(validity, row_idx) {
+                        let row_index = batch_start + local_row;
+                        if !is_valid_bit(validity, row_index) {
                             output.push(0);
                         } else {
                             let row_start = batch_offsets[local_row] as usize;
                             let row_end = batch_offsets[local_row + 1] as usize;
-                            output.push(hasher(&decoded_buf[row_start..row_end]));
+                            output.push(hasher(&decoded_buffer[row_start..row_end]));
                         }
                     }
                     batch_start = batch_end;
@@ -391,15 +395,15 @@ impl FrseBlock {
     #[inline]
     pub(super) fn starts_with_valid(&self, row_id: usize, prefix_needle: &[u8]) -> bool {
         let mut scratch = Vec::new();
-        self.starts_with_valid_buf(row_id, prefix_needle, &mut scratch)
+        self.starts_with_valid_buffer(row_id, prefix_needle, &mut scratch)
     }
 
     #[inline]
-    pub(super) fn starts_with_valid_buf(
+    pub(super) fn starts_with_valid_buffer(
         &self,
         row_id: usize,
         prefix_needle: &[u8],
-        scratch_buf: &mut Vec<u8>,
+        scratch_buffer: &mut Vec<u8>,
     ) -> bool {
         if prefix_needle.is_empty() {
             return true;
@@ -449,7 +453,7 @@ impl FrseBlock {
                         if let Some(matched) = radix.row_starts_with(row_id, remaining) {
                             matched
                         } else {
-                            self.with_decoded_valid_row_buf(row_id, scratch_buf, |decoded| {
+                            self.with_decoded_valid_row_buffer(row_id, scratch_buffer, |decoded| {
                                 decoded.starts_with(prefix_needle)
                             })
                         }
@@ -472,15 +476,15 @@ impl FrseBlock {
     #[inline]
     pub(super) fn ends_with_valid(&self, row_id: usize, suffix_needle: &[u8]) -> bool {
         let mut scratch = Vec::new();
-        self.ends_with_valid_buf(row_id, suffix_needle, &mut scratch)
+        self.ends_with_valid_buffer(row_id, suffix_needle, &mut scratch)
     }
 
     #[inline]
-    pub(super) fn ends_with_valid_buf(
+    pub(super) fn ends_with_valid_buffer(
         &self,
         row_id: usize,
         suffix_needle: &[u8],
-        scratch_buf: &mut Vec<u8>,
+        scratch_buffer: &mut Vec<u8>,
     ) -> bool {
         if suffix_needle.is_empty() {
             return true;
@@ -512,7 +516,7 @@ impl FrseBlock {
                             start_offset: narrow(residual_len - suffix_needle.len()),
                         },
                         suffix_needle,
-                        scratch_buf,
+                        scratch_buffer,
                     )
                 } else {
                     let needed_prefix_len = suffix_needle.len() - residual_len;
@@ -529,7 +533,7 @@ impl FrseBlock {
                         row_id,
                         ResidualSuffixTarget::Exact(remaining_suffix),
                         suffix_needle,
-                        scratch_buf,
+                        scratch_buffer,
                     )
                 }
             }
@@ -543,7 +547,7 @@ impl FrseBlock {
         row_id: usize,
         target: ResidualSuffixTarget<'_>,
         full_suffix: &[u8],
-        scratch_buf: &mut Vec<u8>,
+        scratch_buffer: &mut Vec<u8>,
     ) -> bool {
         let (target_bytes, exact, start_offset) = match target {
             ResidualSuffixTarget::Exact(bytes) => (bytes, true, 0),
@@ -596,7 +600,7 @@ impl FrseBlock {
                 {
                     matched
                 } else {
-                    self.with_decoded_valid_row_buf(row_id, scratch_buf, |decoded| {
+                    self.with_decoded_valid_row_buffer(row_id, scratch_buffer, |decoded| {
                         decoded.ends_with(full_suffix)
                     })
                 }
@@ -627,7 +631,7 @@ impl FrseBlock {
         &self,
         row_id: usize,
         bound: &[u8],
-        scratch_buf: &mut Vec<u8>,
+        scratch_buffer: &mut Vec<u8>,
     ) -> Ordering {
         match &self.data {
             BlockData::WholeDictionary { anchors, ids, .. } => {
@@ -679,7 +683,7 @@ impl FrseBlock {
                         {
                             order
                         } else {
-                            self.with_decoded_valid_row_buf(row_id, scratch_buf, |decoded| {
+                            self.with_decoded_valid_row_buffer(row_id, scratch_buffer, |decoded| {
                                 decoded.cmp(bound)
                             })
                         }
@@ -788,27 +792,27 @@ impl FrseBlock {
 fn broadcast_whole_dictionary_hashes(
     anchor_hashes: &[u64],
     ids: &crate::codecs::mini_block::MiniBlockIds,
-    num_rows: usize,
+    row_count: usize,
     validity: Option<&[u8]>,
     out: &mut Vec<u64>,
 ) {
     out.clear();
-    out.reserve(num_rows);
+    out.reserve(row_count);
     let mut group_ids = [0u32; MINI_BLOCK_ROWS];
-    for group_idx in 0..ids.group_count() {
-        let count = (num_rows - group_idx * MINI_BLOCK_ROWS).min(MINI_BLOCK_ROWS);
-        let valid_word = validity_word(validity, group_idx, num_rows);
+    for group_index in 0..ids.group_count() {
+        let count = (row_count - group_index * MINI_BLOCK_ROWS).min(MINI_BLOCK_ROWS);
+        let valid_word = validity_word(validity, group_index, row_count);
         let all_valid = count == MINI_BLOCK_ROWS && valid_word == u64::MAX
             || (count < MINI_BLOCK_ROWS && valid_word == (1u64 << count) - 1);
-        match ids.group_kind(group_idx) {
-            GroupKind::Constant(const_id) => {
-                let const_hash = anchor_hashes[const_id as usize];
+        match ids.group_kind(group_index) {
+            GroupKind::Constant(constant_id) => {
+                let constant_hash = anchor_hashes[constant_id as usize];
                 if all_valid {
-                    out.resize(out.len() + count, const_hash);
+                    out.resize(out.len() + count, constant_hash);
                 } else {
                     for lane in 0..count {
                         out.push(if ((valid_word >> lane) & 1) != 0 {
-                            const_hash
+                            constant_hash
                         } else {
                             0
                         });
@@ -816,7 +820,7 @@ fn broadcast_whole_dictionary_hashes(
                 }
             }
             kind @ (GroupKind::Packed | GroupKind::Sparse { .. }) => {
-                ids.unpack_group_ids(group_idx, count, kind, &mut group_ids);
+                ids.unpack_group_ids(group_index, count, kind, &mut group_ids);
                 if all_valid {
                     for &anchor_id in group_ids.iter().take(count) {
                         out.push(anchor_hashes[anchor_id as usize]);

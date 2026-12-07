@@ -28,40 +28,40 @@ fn decode_whole_dictionary_range(
     anchors: &AnchorTable,
     ids: &MiniBlockIds,
     group_out_offsets: &[u32],
-    num_rows: usize,
+    row_count: usize,
     range: Range<usize>,
     out: &mut Vec<u8>,
     row_offsets: &mut Vec<u32>,
 ) {
-    let row_count = range.len();
+    let range_row_count = range.len();
     row_offsets.clear();
-    row_offsets.reserve(row_count + 1);
+    row_offsets.reserve(range_row_count + 1);
 
     // Pass 1: exact total bytes for `range` (uses O(1) `group_out_offsets` for full groups).
     let mut total = 0usize;
     let mut group_ids = [0u32; MINI_BLOCK_ROWS];
-    let mut row_pos = range.start;
-    while row_pos < range.end {
-        let group_idx = row_pos >> MINI_BLOCK_ROW_SHIFT;
-        let lane = row_pos & MINI_BLOCK_ROW_MASK;
-        let group_len = (num_rows - (group_idx << MINI_BLOCK_ROW_SHIFT)).min(MINI_BLOCK_ROWS);
-        let take = (group_len - lane).min(range.end - row_pos);
+    let mut row_offset = range.start;
+    while row_offset < range.end {
+        let group_index = row_offset >> MINI_BLOCK_ROW_SHIFT;
+        let lane = row_offset & MINI_BLOCK_ROW_MASK;
+        let group_len = (row_count - (group_index << MINI_BLOCK_ROW_SHIFT)).min(MINI_BLOCK_ROWS);
+        let take = (group_len - lane).min(range.end - row_offset);
         if lane == 0 && take == group_len {
-            total += (group_out_offsets[group_idx + 1] - group_out_offsets[group_idx]) as usize;
+            total += (group_out_offsets[group_index + 1] - group_out_offsets[group_index]) as usize;
         } else {
-            match ids.group_kind(group_idx) {
-                GroupKind::Constant(const_id) => {
-                    total += anchors.len_of(const_id as usize) * take;
+            match ids.group_kind(group_index) {
+                GroupKind::Constant(constant_id) => {
+                    total += anchors.len_of(constant_id as usize) * take;
                 }
                 kind @ (GroupKind::Packed | GroupKind::Sparse { .. }) => {
-                    ids.unpack_group_ids(group_idx, group_len, kind, &mut group_ids);
+                    ids.unpack_group_ids(group_index, group_len, kind, &mut group_ids);
                     for &anchor_id in &group_ids[lane..lane + take] {
                         total += anchors.len_of(anchor_id as usize);
                     }
                 }
             }
         }
-        row_pos += take;
+        row_offset += take;
     }
 
     // Cannot overflow: the range total is at most `u32::MAX` bytes (`config.rs`).
@@ -70,74 +70,74 @@ fn decode_whole_dictionary_range(
         out.resize(needed, 0);
     }
 
-    // Pass 2: materialize bytes + 0-based offsets. `write_pos` is `u32` (bounded by `total`)
+    // Pass 2: materialize bytes + 0-based offsets. `write_offset` is `u32` (bounded by `total`)
     // so the per-row offset push needs no conversion; it widens only to slice `out`.
-    let mut write_pos = 0u32;
-    let mut row_pos = range.start;
-    while row_pos < range.end {
-        let group_idx = row_pos >> MINI_BLOCK_ROW_SHIFT;
-        let lane = row_pos & MINI_BLOCK_ROW_MASK;
-        let group_len = (num_rows - (group_idx << MINI_BLOCK_ROW_SHIFT)).min(MINI_BLOCK_ROWS);
-        let take = (group_len - lane).min(range.end - row_pos);
-        match ids.group_kind(group_idx) {
-            GroupKind::Constant(const_id) => {
-                let slice = anchors.slice(const_id as usize);
+    let mut write_offset = 0u32;
+    let mut row_offset = range.start;
+    while row_offset < range.end {
+        let group_index = row_offset >> MINI_BLOCK_ROW_SHIFT;
+        let lane = row_offset & MINI_BLOCK_ROW_MASK;
+        let group_len = (row_count - (group_index << MINI_BLOCK_ROW_SHIFT)).min(MINI_BLOCK_ROWS);
+        let take = (group_len - lane).min(range.end - row_offset);
+        match ids.group_kind(group_index) {
+            GroupKind::Constant(constant_id) => {
+                let slice = anchors.slice(constant_id as usize);
                 let len: u32 = narrow(slice.len());
                 for _ in 0..take {
-                    row_offsets.push(write_pos);
+                    row_offsets.push(write_offset);
                     if len > 0 {
-                        let pos = write_pos as usize;
-                        out[pos..pos + slice.len()].copy_from_slice(slice);
-                        write_pos += len;
+                        let position = write_offset as usize;
+                        out[position..position + slice.len()].copy_from_slice(slice);
+                        write_offset += len;
                     }
                 }
             }
             kind @ (GroupKind::Packed | GroupKind::Sparse { .. }) => {
-                ids.unpack_group_ids(group_idx, group_len, kind, &mut group_ids);
+                ids.unpack_group_ids(group_index, group_len, kind, &mut group_ids);
                 for &anchor_id in &group_ids[lane..lane + take] {
-                    row_offsets.push(write_pos);
+                    row_offsets.push(write_offset);
                     let anchor_start = anchors.offsets[anchor_id as usize];
                     let len = anchors.offsets[anchor_id as usize + 1] - anchor_start;
                     if len > 0 {
                         copy_padded_slice(
                             &anchors.data[anchor_start as usize..],
                             len as usize,
-                            &mut out[write_pos as usize..],
+                            &mut out[write_offset as usize..],
                         );
-                        write_pos += len;
+                        write_offset += len;
                     }
                 }
             }
         }
-        row_pos += take;
+        row_offset += take;
     }
     assert_eq!(
-        write_pos as usize, total,
+        write_offset as usize, total,
         "pass 2 writes exactly the bytes pass 1 counted from the same mini-block ids"
     );
-    row_offsets.push(write_pos);
-    out.truncate(write_pos as usize);
+    row_offsets.push(write_offset);
+    out.truncate(write_offset as usize);
 }
 
 /// Decode a single framed residual row using preloaded SIMD registers (no per-row dispatch!).
 ///
-/// Caller guarantees `residual_dst.len() >= residual_len + 64`.
+/// Caller guarantees `residual_target.len() >= residual_len + 64`.
 #[inline(always)]
 fn decode_framed_residual_hoisted<S: Simd>(
     simd: S,
     residuals: &ResidualData,
     row_out_offsets: &[u32],
-    radix_regs: Option<RadixSimdRegisters<S>>,
-    row_idx: usize,
+    radix_registers: Option<RadixSimdRegisters<S>>,
+    row_index: usize,
     residual_len: usize,
-    residual_dst: &mut [u8],
+    residual_target: &mut [u8],
 ) {
     match residuals {
         ResidualData::Empty => {}
         ResidualData::Raw { offsets, payload } => {
             let (packed_start, packed_end) =
-                raw_row_span(offsets.as_deref(), row_out_offsets, row_idx);
-            residual_dst[..residual_len].copy_from_slice(&payload[packed_start..packed_end]);
+                raw_row_span(offsets.as_deref(), row_out_offsets, row_index);
+            residual_target[..residual_len].copy_from_slice(&payload[packed_start..packed_end]);
         }
         ResidualData::Symbol {
             symbol_table,
@@ -145,8 +145,8 @@ fn decode_framed_residual_hoisted<S: Simd>(
             payload,
         } => {
             let (token_start, token_end) = (
-                token_offsets[row_idx] as usize,
-                token_offsets[row_idx + 1] as usize,
+                token_offsets[row_index] as usize,
+                token_offsets[row_index + 1] as usize,
             );
             if token_start != token_end {
                 decode_symbol_tokens(
@@ -155,15 +155,22 @@ fn decode_framed_residual_hoisted<S: Simd>(
                     payload,
                     token_start,
                     token_end,
-                    residual_dst,
+                    residual_target,
                     residual_len,
                 );
             }
         }
         ResidualData::Radix(radix) => {
-            let regs =
-                radix_regs.expect("preload_residual_registers loads every Radix block's registers");
-            radix.decode_row_simd(simd, regs, row_idx, residual_len, residual_dst, true);
+            let registers = radix_registers
+                .expect("preload_residual_registers loads every Radix block's registers");
+            radix.decode_row_simd(
+                simd,
+                registers,
+                row_index,
+                residual_len,
+                residual_target,
+                true,
+            );
         }
     }
 }
@@ -175,7 +182,7 @@ fn preload_residual_registers<S: Simd>(
     residuals: &ResidualData,
 ) -> Option<RadixSimdRegisters<S>> {
     match residuals {
-        ResidualData::Radix(radix) => Some(radix.load_simd_regs(simd)),
+        ResidualData::Radix(radix) => Some(radix.load_simd_registers(simd)),
         _ => None,
     }
 }
@@ -189,8 +196,8 @@ fn decode_framed_range_bytes(
     range: Range<usize>,
     out: &mut [u8],
 ) {
-    let output_start = row_out_offsets[range.start] as usize;
-    let total = row_out_offsets[range.end] as usize - output_start;
+    let base = row_out_offsets[range.start] as usize;
+    let total = row_out_offsets[range.end] as usize - base;
     if total == 0 {
         return;
     }
@@ -200,7 +207,7 @@ fn decode_framed_range_bytes(
         match residuals {
             ResidualData::Empty => return,
             ResidualData::Raw { payload, .. } => {
-                out[..total].copy_from_slice(&payload[output_start..output_start + total]);
+                out[..total].copy_from_slice(&payload[base..base + total]);
                 return;
             }
             ResidualData::Symbol {
@@ -224,36 +231,37 @@ fn decode_framed_range_bytes(
     }
 
     dispatch!(Level::new(), simd => {
-        let radix_regs = preload_residual_registers(simd, residuals);
+        let radix_registers = preload_residual_registers(simd, residuals);
         if let Some(frame) = prefix {
             dispatch_prefix_cursor!(simd, frame, |cursor| {
                 let mut active_cursor = cursor;
-                let mut dst_pos = 0usize;
-                for row_idx in range.clone() {
-                    let total_row_len = row_len(row_out_offsets, row_idx);
+                let mut target_offset = 0usize;
+                for row_index in range.clone() {
+                    let total_row_len = row_len(row_out_offsets, row_index);
                     if total_row_len == 0 {
                         continue;
                     }
-                    let prefix_len = active_cursor.write_prefix_fast(simd, row_idx, &mut out[dst_pos..]);
+                    let prefix_len =
+                        active_cursor.write_prefix_fast(simd, row_index, &mut out[target_offset..]);
                     let residual_len = total_row_len - prefix_len;
                     if residual_len > 0 {
                         decode_framed_residual_hoisted(
                             simd,
                             residuals,
                             row_out_offsets,
-                            radix_regs,
-                            row_idx,
+                            radix_registers,
+                            row_index,
                             residual_len,
-                            &mut out[dst_pos + prefix_len..],
+                            &mut out[target_offset + prefix_len..],
                         );
                     }
-                    dst_pos += total_row_len;
+                    target_offset += total_row_len;
                 }
             });
         } else {
-            let mut dst_pos = 0usize;
-            for row_idx in range {
-                let total_row_len = row_len(row_out_offsets, row_idx);
+            let mut target_offset = 0usize;
+            for row_index in range {
+                let total_row_len = row_len(row_out_offsets, row_index);
                 if total_row_len == 0 {
                     continue;
                 }
@@ -261,12 +269,12 @@ fn decode_framed_range_bytes(
                     simd,
                     residuals,
                     row_out_offsets,
-                    radix_regs,
-                    row_idx,
+                    radix_registers,
+                    row_index,
                     total_row_len,
-                    &mut out[dst_pos..],
+                    &mut out[target_offset..],
                 );
-                dst_pos += total_row_len;
+                target_offset += total_row_len;
             }
         }
     });
@@ -279,52 +287,53 @@ fn decode_framed_indices_bytes<F: Fn(usize) -> usize>(
     row_out_offsets: &[u32],
     residuals: &ResidualData,
     indices: &[u32],
-    out_pos_at: F,
+    out_offset_at: F,
     out: &mut [u8],
 ) {
     dispatch!(Level::new(), simd => {
-        let radix_regs = preload_residual_registers(simd, residuals);
+        let radix_registers = preload_residual_registers(simd, residuals);
         if let Some(frame) = prefix {
             dispatch_prefix_cursor!(simd, frame, |cursor| {
                 let mut active_cursor = cursor;
-                for (out_idx, &row_u32) in indices.iter().enumerate() {
-                    let row_idx = row_u32 as usize;
-                    let total_row_len = row_len(row_out_offsets, row_idx);
+                for (out_index, &row_u32) in indices.iter().enumerate() {
+                    let row_index = row_u32 as usize;
+                    let total_row_len = row_len(row_out_offsets, row_index);
                     if total_row_len == 0 {
                         continue;
                     }
-                    let dst_pos = out_pos_at(out_idx);
-                    let prefix_len = active_cursor.write_prefix_fast(simd, row_idx, &mut out[dst_pos..]);
+                    let target_offset = out_offset_at(out_index);
+                    let prefix_len =
+                        active_cursor.write_prefix_fast(simd, row_index, &mut out[target_offset..]);
                     let residual_len = total_row_len - prefix_len;
                     if residual_len > 0 {
                         decode_framed_residual_hoisted(
                             simd,
                             residuals,
                             row_out_offsets,
-                            radix_regs,
-                            row_idx,
+                            radix_registers,
+                            row_index,
                             residual_len,
-                            &mut out[dst_pos + prefix_len..],
+                            &mut out[target_offset + prefix_len..],
                         );
                     }
                 }
             });
         } else {
-            for (out_idx, &row_u32) in indices.iter().enumerate() {
-                let row_idx = row_u32 as usize;
-                let total_row_len = row_len(row_out_offsets, row_idx);
+            for (out_index, &row_u32) in indices.iter().enumerate() {
+                let row_index = row_u32 as usize;
+                let total_row_len = row_len(row_out_offsets, row_index);
                 if total_row_len == 0 {
                     continue;
                 }
-                let dst_pos = out_pos_at(out_idx);
+                let target_offset = out_offset_at(out_index);
                 decode_framed_residual_hoisted(
                     simd,
                     residuals,
                     row_out_offsets,
-                    radix_regs,
-                    row_idx,
+                    radix_registers,
+                    row_index,
                     total_row_len,
-                    &mut out[dst_pos..],
+                    &mut out[target_offset..],
                 );
             }
         }
@@ -348,7 +357,7 @@ impl FrseBlock {
         output: &mut Vec<u8>,
         row_offsets: &mut Vec<u32>,
     ) -> Result<(), CodecError> {
-        if range.start > range.end || range.end > self.num_rows {
+        if range.start > range.end || range.end > self.row_count {
             return Err(RowError::range_out_of_bounds(&range).into());
         }
         if range.is_empty() {
@@ -357,7 +366,7 @@ impl FrseBlock {
             row_offsets.push(0);
             return Ok(());
         }
-        if range.start == 0 && range.end == self.num_rows {
+        if range.start == 0 && range.end == self.row_count {
             self.decode_all(output, row_offsets);
             return Ok(());
         }
@@ -373,7 +382,7 @@ impl FrseBlock {
                     anchors,
                     ids,
                     group_out_offsets,
-                    self.num_rows as usize,
+                    self.row_count as usize,
                     range,
                     output,
                     row_offsets,
@@ -384,12 +393,12 @@ impl FrseBlock {
                 row_out_offsets,
                 residuals,
             } => {
-                let output_start = row_out_offsets[range.start];
-                let total = (row_out_offsets[range.end] - output_start) as usize;
+                let base = row_out_offsets[range.start];
+                let total = (row_out_offsets[range.end] - base) as usize;
                 row_offsets.clear();
                 row_offsets.reserve(range.len() + 1);
                 for &offset in &row_out_offsets[range.start..=range.end] {
-                    row_offsets.push(offset - output_start);
+                    row_offsets.push(offset - base);
                 }
                 let Some(needed) = total.checked_add(DECODE_BUFFER_PADDING as usize) else {
                     return Err(CodecError::OffsetOverflow {
@@ -425,7 +434,7 @@ impl FrseBlock {
         range: Range<u32>,
         output: &mut Vec<u8>,
     ) -> Result<bool, CodecError> {
-        if range.start > range.end || range.end > self.num_rows {
+        if range.start > range.end || range.end > self.row_count {
             return Err(RowError::range_out_of_bounds(&range).into());
         }
         Ok(copy_validity_range(
@@ -457,7 +466,7 @@ impl FrseBlock {
         // buffers, so an error leaves them unchanged.
         let mut total_u64 = 0u64;
         for &row_u32 in indices {
-            if row_u32 >= self.num_rows {
+            if row_u32 >= self.row_count {
                 return Err(RowError::id_out_of_bounds(row_u32).into());
             }
             total_u64 += self.row_byte_len(row_u32 as usize) as u64;
@@ -498,16 +507,16 @@ impl FrseBlock {
 
         match &self.data {
             BlockData::WholeDictionary { anchors, ids, .. } => {
-                for (out_idx, &row_u32) in indices.iter().enumerate() {
+                for (out_index, &row_u32) in indices.iter().enumerate() {
                     let anchor_id = ids.get(row_u32 as usize) as usize;
                     let anchor_start = anchors.offsets[anchor_id] as usize;
                     let len = anchors.offsets[anchor_id + 1] as usize - anchor_start;
                     if len > 0 {
-                        let dst_pos = row_offsets[out_idx] as usize;
+                        let target_offset = row_offsets[out_index] as usize;
                         copy_padded_slice(
                             &anchors.data[anchor_start..],
                             len,
-                            &mut output[dst_pos..],
+                            &mut output[target_offset..],
                         );
                     }
                 }
@@ -522,7 +531,7 @@ impl FrseBlock {
                     row_out_offsets,
                     residuals,
                     indices,
-                    |out_idx| row_offsets[out_idx] as usize,
+                    |out_index| row_offsets[out_index] as usize,
                     output,
                 );
             }
@@ -545,13 +554,13 @@ impl FrseBlock {
         output: &mut Vec<u8>,
     ) -> Result<bool, CodecError> {
         for &row_u32 in indices {
-            if row_u32 >= self.num_rows {
+            if row_u32 >= self.row_count {
                 return Err(RowError::id_out_of_bounds(row_u32).into());
             }
         }
         Ok(copy_validity_indices(
             self.validity.as_deref(),
-            self.num_rows as usize,
+            self.row_count as usize,
             indices,
             output,
         ))

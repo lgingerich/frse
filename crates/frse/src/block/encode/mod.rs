@@ -64,15 +64,15 @@ impl FrseBlock {
         mut scratch: Option<&mut SymbolScratchSlot>,
     ) -> Self {
         let settings = EncodeSettings { config, seed };
-        let num_rows = rows.len();
-        if num_rows == 0 {
+        let row_count = rows.len();
+        if row_count == 0 {
             return Self::empty_block(config.checksum);
         }
 
         // All-NULL block: store compactly as `WholeDictionary` (1 constant `""` anchor -> 4B per 64 rows)
         // for `>= 16` rows, or `Direct + Empty` for tiny blocks.
-        if rows.null_count() == num_rows {
-            let rows = if num_rows >= 16 {
+        if rows.null_count() == row_count {
+            let rows = if row_count >= 16 {
                 match Self::encode_whole_dictionary(rows, settings, scratch) {
                     Ok(block) => return block,
                     Err(rows) => rows,
@@ -91,11 +91,11 @@ impl FrseBlock {
             );
         }
 
-        let valid_count = num_rows - rows.null_count();
+        let valid_count = row_count - rows.null_count();
         let sample = collect_anchor_sample(&rows);
         let choice = select_anchor_mode(
             &sample,
-            num_rows,
+            row_count,
             valid_count,
             rows.has_nulls(),
             settings,
@@ -111,7 +111,7 @@ impl FrseBlock {
                         // re-select among framed modes (`Stride8Prefix` / `PrefixDictionary` / `Direct`).
                         let fallback = select_anchor_mode(
                             &sample,
-                            num_rows,
+                            row_count,
                             valid_count,
                             rows.has_nulls(),
                             settings,
@@ -164,7 +164,7 @@ impl FrseBlock {
 
     fn empty_block(has_checksum: bool) -> Self {
         let mut block = Self {
-            num_rows: 0,
+            row_count: 0,
             total_raw_bytes: 0,
             validity: None,
             null_count: 0,
@@ -186,15 +186,15 @@ impl FrseBlock {
 
 /// Assert the framed encoders' shared output invariant: a leading `0` plus one offset per row,
 /// ending at the block's raw byte total (the write-side pair of the reader's checked recompute).
-fn assert_framed_totals(row_out_offsets: &[u32], num_rows: usize, total_raw_bytes: usize) {
+fn assert_framed_totals(row_out_offsets: &[u32], row_count: usize, total_raw_bytes: usize) {
     assert_eq!(
         row_out_offsets.len(),
-        num_rows + 1,
+        row_count + 1,
         "row_out_offsets holds a leading 0 plus one end offset per row"
     );
     assert_eq!(row_out_offsets[0], 0, "the first row starts at byte 0");
     assert_eq!(
-        row_out_offsets[num_rows] as usize, total_raw_bytes,
+        row_out_offsets[row_count] as usize, total_raw_bytes,
         "row_out_offsets ends at the block's raw byte total"
     );
 }
@@ -203,9 +203,9 @@ fn collect_row_offsets<'a, R: RowSource<'a>>(rows: &R) -> (Vec<u32>, usize) {
     let mut row_out_offsets = Vec::with_capacity(rows.len() + 1);
     row_out_offsets.push(0u32);
     let mut running_offset = 0u32;
-    for row_idx in 0..rows.len() {
-        if rows.is_valid(row_idx) {
-            running_offset += narrow::<u32, _>(rows.row(row_idx).len());
+    for row_index in 0..rows.len() {
+        if rows.is_valid(row_index) {
+            running_offset += narrow::<u32, _>(rows.row(row_index).len());
         }
         row_out_offsets.push(running_offset);
     }

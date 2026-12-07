@@ -191,7 +191,7 @@ impl RadixResidual {
 
     /// Preload the `fearless_simd` LUT/scatter registers for this radix variant once per scan.
     #[inline(always)]
-    pub(super) fn load_simd_regs<S: Simd>(&self, simd: S) -> RadixSimdRegisters<S> {
+    pub(super) fn load_simd_registers<S: Simd>(&self, simd: S) -> RadixSimdRegisters<S> {
         match self {
             Self::Nibble16(PackedResidual { alphabet, .. }) => {
                 RadixSimdRegisters::Nibble16(NibbleSimdRegisters::load(simd, alphabet))
@@ -210,9 +210,9 @@ impl RadixResidual {
         }
     }
 
-    /// Decode `row_id`'s residual (`residual_len` output bytes) into `dst` using preloaded
-    /// `regs`. `dst` must hold at least `residual_len` bytes; `residual_len + 32` keeps the row on
-    /// the SIMD store path.
+    /// Decode `row_id`'s residual (`residual_len` output bytes) into `target` using preloaded
+    /// `registers`. `target` must hold at least `residual_len` bytes; `residual_len + 32` keeps the
+    /// row on the SIMD store path.
     ///
     /// When `copy_exception` is `true`, PFOR exception rows (`packed_start == packed_end`) are
     /// copied inline from `exceptions`; when `false`, the caller patches exceptions in a batch
@@ -221,17 +221,17 @@ impl RadixResidual {
     pub(super) fn decode_row_simd<S: Simd>(
         &self,
         simd: S,
-        regs: RadixSimdRegisters<S>,
+        registers: RadixSimdRegisters<S>,
         row_id: usize,
         residual_len: usize,
-        dst: &mut [u8],
+        target: &mut [u8],
         copy_exception: bool,
     ) {
         assert!(
-            dst.len() >= residual_len,
-            "the caller sized dst for this row's residual"
+            target.len() >= residual_len,
+            "the caller sized target for this row's residual"
         );
-        match (self, regs) {
+        match (self, registers) {
             (
                 Self::Nibble16(PackedResidual {
                     alphabet,
@@ -239,7 +239,7 @@ impl RadixResidual {
                     payload,
                     exceptions,
                 }),
-                RadixSimdRegisters::Nibble16(nib_regs),
+                RadixSimdRegisters::Nibble16(nibble_registers),
             ) => {
                 let (packed_start, packed_end) =
                     (offsets[row_id] as usize, offsets[row_id + 1] as usize);
@@ -248,16 +248,16 @@ impl RadixResidual {
                         simd,
                         &payload[packed_start..],
                         residual_len,
-                        nib_regs,
+                        nibble_registers,
                         alphabet,
-                        dst,
+                        target,
                     );
                 } else if copy_exception
                     && let Some(raw) = exceptions
                         .as_deref()
-                        .and_then(|exc| exc.get(narrow(row_id)))
+                        .and_then(|exception| exception.get(narrow(row_id)))
                 {
-                    dst[..raw.len()].copy_from_slice(raw);
+                    target[..raw.len()].copy_from_slice(raw);
                 } else {
                     assert!(
                         residual_len == 0 || !copy_exception,
@@ -272,7 +272,7 @@ impl RadixResidual {
                     payload,
                     exceptions,
                 }),
-                RadixSimdRegisters::Radix64(radix_regs),
+                RadixSimdRegisters::Radix64(radix_registers),
             ) => {
                 let (packed_start, packed_end) =
                     (offsets[row_id] as usize, offsets[row_id + 1] as usize);
@@ -282,16 +282,16 @@ impl RadixResidual {
                         &payload[packed_start..],
                         packed_end - packed_start,
                         residual_len,
-                        radix_regs,
+                        radix_registers,
                         alphabet,
-                        dst,
+                        target,
                     );
                 } else if copy_exception
                     && let Some(raw) = exceptions
                         .as_deref()
-                        .and_then(|exc| exc.get(narrow(row_id)))
+                        .and_then(|exception| exception.get(narrow(row_id)))
                 {
-                    dst[..raw.len()].copy_from_slice(raw);
+                    target[..raw.len()].copy_from_slice(raw);
                 } else {
                     assert!(
                         residual_len == 0 || !copy_exception,
@@ -308,8 +308,8 @@ impl RadixResidual {
                     exceptions,
                 }),
                 RadixSimdRegisters::Skeleton {
-                    nibble: nib_regs,
-                    skeleton: skel_regs,
+                    nibble: nibble_registers,
+                    skeleton: skeleton_registers,
                     packed_len,
                     total_len,
                 },
@@ -322,19 +322,19 @@ impl RadixResidual {
                     skeleton.decode_row_simd(
                         simd,
                         &payload[packed_start..],
-                        nib_regs,
-                        skel_regs,
+                        nibble_registers,
+                        skeleton_registers,
                         alphabet,
-                        dst,
+                        target,
                     );
                 } else if copy_exception
                     && let Some(raw) = exceptions
                         .as_deref()
-                        .and_then(|exc| exc.get(narrow(row_id)))
+                        .and_then(|exception| exception.get(narrow(row_id)))
                 {
-                    dst[..raw.len()].copy_from_slice(raw);
+                    target[..raw.len()].copy_from_slice(raw);
                 } else if packed_len == 0 && residual_len == total_len {
-                    dst[..total_len].copy_from_slice(&skeleton.template_bytes[..total_len]);
+                    target[..total_len].copy_from_slice(&skeleton.template_bytes[..total_len]);
                 } else {
                     assert!(
                         residual_len == 0 || !copy_exception,
@@ -346,11 +346,11 @@ impl RadixResidual {
         }
     }
 
-    /// Decode a single row (`O(1)` random access) into `dst` (pre-padded `+32B`), copying PFOR
+    /// Decode a single row (`O(1)` random access) into `target` (pre-padded `+32B`), copying PFOR
     /// exceptions directly without dispatching SIMD.
     #[inline]
-    pub(super) fn decode_single_row(&self, row_id: usize, residual_len: usize, dst: &mut [u8]) {
-        if let Some(exc_store) = self.exceptions() {
+    pub(super) fn decode_single_row(&self, row_id: usize, residual_len: usize, target: &mut [u8]) {
+        if let Some(exception_store) = self.exceptions() {
             let is_empty_packed = match self {
                 Self::SkeletonNibble16(SkeletonResidual {
                     skeleton, offsets, ..
@@ -364,14 +364,14 @@ impl RadixResidual {
                     offsets[row_id] == offsets[row_id + 1]
                 }
             };
-            if is_empty_packed && let Some(raw) = exc_store.get(narrow(row_id)) {
-                dst[..raw.len()].copy_from_slice(raw);
+            if is_empty_packed && let Some(raw) = exception_store.get(narrow(row_id)) {
+                target[..raw.len()].copy_from_slice(raw);
                 return;
             }
         }
         dispatch!(Level::new(), simd => {
-            let regs = self.load_simd_regs(simd);
-            self.decode_row_simd(simd, regs, row_id, residual_len, dst, false);
+            let registers = self.load_simd_registers(simd);
+            self.decode_row_simd(simd, registers, row_id, residual_len, target, false);
         });
     }
 
@@ -400,11 +400,11 @@ impl RadixResidual {
                 exceptions,
                 ..
             }) => {
-                let packed_var_len = usize::from(skeleton.variable_len).div_ceil(2);
+                let packed_variable_len = usize::from(skeleton.variable_len).div_ceil(2);
                 let (left_start, left_end) =
-                    skeleton_row_span(offsets.as_deref(), packed_var_len, left_row_id);
+                    skeleton_row_span(offsets.as_deref(), packed_variable_len, left_row_id);
                 let (right_start, right_end) =
-                    skeleton_row_span(offsets.as_deref(), packed_var_len, right_row_id);
+                    skeleton_row_span(offsets.as_deref(), packed_variable_len, right_row_id);
                 PackedRowPair {
                     left: left_start..left_end,
                     right: right_start..right_end,
@@ -504,7 +504,7 @@ impl<A: PackedAlphabet> PackedResidual<A> {
         if payload_start == payload_end {
             self.exceptions
                 .as_deref()
-                .and_then(|exc_store| exc_store.get(narrow(row_id)))
+                .and_then(|exception_store| exception_store.get(narrow(row_id)))
                 .is_some_and(|raw| raw == remaining)
         } else {
             let compressed = &self.payload[payload_start..payload_end];
@@ -512,10 +512,9 @@ impl<A: PackedAlphabet> PackedResidual<A> {
                 A::packed_len(remaining.len()) <= compressed.len(),
                 "callers check the row's residual length before comparing its packed bytes"
             );
-            remaining
-                .iter()
-                .enumerate()
-                .all(|(byte_idx, &byte)| self.alphabet.byte_at_index(compressed, byte_idx) == byte)
+            remaining.iter().enumerate().all(|(byte_index, &byte)| {
+                self.alphabet.byte_at_index(compressed, byte_index) == byte
+            })
         }
     }
 
@@ -528,7 +527,7 @@ impl<A: PackedAlphabet> PackedResidual<A> {
         if payload_start == payload_end {
             self.exceptions
                 .as_deref()
-                .and_then(|exc_store| exc_store.get(narrow(row_id)))
+                .and_then(|exception_store| exception_store.get(narrow(row_id)))
                 .is_some_and(|raw| raw.starts_with(remaining))
         } else {
             let compressed = &self.payload[payload_start..payload_end];
@@ -536,10 +535,9 @@ impl<A: PackedAlphabet> PackedResidual<A> {
                 A::packed_len(remaining.len()) <= compressed.len(),
                 "callers check the row's residual length before comparing its packed bytes"
             );
-            remaining
-                .iter()
-                .enumerate()
-                .all(|(byte_idx, &byte)| self.alphabet.byte_at_index(compressed, byte_idx) == byte)
+            remaining.iter().enumerate().all(|(byte_index, &byte)| {
+                self.alphabet.byte_at_index(compressed, byte_index) == byte
+            })
         }
     }
 
@@ -558,7 +556,7 @@ impl<A: PackedAlphabet> PackedResidual<A> {
         if payload_start == payload_end {
             self.exceptions
                 .as_deref()
-                .and_then(|exc_store| exc_store.get(narrow(row_id)))
+                .and_then(|exception_store| exception_store.get(narrow(row_id)))
                 .is_some_and(|raw| {
                     if exact {
                         raw == target
@@ -572,9 +570,9 @@ impl<A: PackedAlphabet> PackedResidual<A> {
                 A::packed_len(start_offset + target.len()) <= compressed.len(),
                 "callers check that the suffix ends inside the row's residual"
             );
-            target.iter().enumerate().all(|(byte_idx, &byte)| {
+            target.iter().enumerate().all(|(byte_index, &byte)| {
                 self.alphabet
-                    .byte_at_index(compressed, start_offset + byte_idx)
+                    .byte_at_index(compressed, start_offset + byte_index)
                     == byte
             })
         }
@@ -595,7 +593,7 @@ impl<A: PackedAlphabet> PackedResidual<A> {
             return self
                 .exceptions
                 .as_deref()
-                .and_then(|exc_store| exc_store.get(narrow(row_id)))
+                .and_then(|exception_store| exception_store.get(narrow(row_id)))
                 .map(|raw| raw.cmp(remaining_bound));
         }
         let compressed = &self.payload[payload_start..payload_end];
@@ -605,10 +603,10 @@ impl<A: PackedAlphabet> PackedResidual<A> {
             "a clean radix row packs exactly its residual length"
         );
         let compare_len = residual_len.min(remaining_bound.len());
-        for (byte_idx, &bound_byte) in remaining_bound[..compare_len].iter().enumerate() {
+        for (byte_index, &bound_byte) in remaining_bound[..compare_len].iter().enumerate() {
             let byte_order = self
                 .alphabet
-                .byte_at_index(compressed, byte_idx)
+                .byte_at_index(compressed, byte_index)
                 .cmp(&bound_byte);
             if byte_order != Ordering::Equal {
                 return Some(byte_order);

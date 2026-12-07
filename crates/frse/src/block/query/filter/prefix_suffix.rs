@@ -27,7 +27,8 @@ impl FrseBlock {
     ///
     /// # Errors
     ///
-    /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(num_rows / 64)` words.
+    /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(row_count / 64)`
+    /// words.
     pub fn filter_starts_with(
         &self,
         prefix_needle: &[u8],
@@ -35,7 +36,7 @@ impl FrseBlock {
         output_bitmap: &mut Vec<u64>,
     ) -> Result<(), RowError> {
         let active_rows = self.active_rows(selection_mask)?;
-        if !init_bitmap(output_bitmap, self.num_rows as usize) || self.valid_count() == 0 {
+        if !init_bitmap(output_bitmap, self.row_count as usize) || self.valid_count() == 0 {
             return Ok(());
         }
         if prefix_needle.is_empty() {
@@ -44,8 +45,8 @@ impl FrseBlock {
         }
         let (prefix, row_out_offsets, residuals) = match &self.data {
             BlockData::WholeDictionary { anchors, ids, .. } => {
-                let lo = anchors.partition_point(|anchor_slice| anchor_slice < prefix_needle);
-                let hi = match next_prefix_upper_bound(prefix_needle) {
+                let low = anchors.partition_point(|anchor_slice| anchor_slice < prefix_needle);
+                let high = match next_prefix_upper_bound(prefix_needle) {
                     Some(upper) => {
                         anchors.partition_point(|anchor_slice| anchor_slice < upper.as_slice())
                     }
@@ -54,8 +55,8 @@ impl FrseBlock {
                 filter_id_range_whole_dictionary(
                     ids,
                     anchors.count(),
-                    lo,
-                    hi,
+                    low,
+                    high,
                     active_rows,
                     output_bitmap,
                 );
@@ -95,27 +96,32 @@ impl FrseBlock {
         active_rows: ActiveRows<'_>,
         output_bitmap: &mut [u64],
     ) {
-        let mut row_buf = Vec::new();
+        let mut row_buffer = Vec::new();
         match &prefix_frame.index {
             PrefixIndex::Stride8 { prefix_lens } => {
-                for group_idx in 0..prefix_frame.anchors.count() {
-                    let base_row = group_idx * STRIDE8_ROWS;
-                    let end_row = (base_row + STRIDE8_ROWS).min(self.num_rows as usize);
-                    let anchor_lcp = lcp_len(prefix_frame.anchors.slice(group_idx), prefix_needle);
+                for group_index in 0..prefix_frame.anchors.count() {
+                    let base_row = group_index * STRIDE8_ROWS;
+                    let end_row = (base_row + STRIDE8_ROWS).min(self.row_count as usize);
+                    let anchor_lcp =
+                        lcp_len(prefix_frame.anchors.slice(group_index), prefix_needle);
                     for (row_offset, &row_prefix_len) in
                         prefix_lens[base_row..end_row].iter().enumerate()
                     {
-                        let row_idx = base_row + row_offset;
-                        if !active_rows.contains(row_idx) {
+                        let row_index = base_row + row_offset;
+                        if !active_rows.contains(row_index) {
                             continue;
                         }
                         let prefix_len = usize::from(row_prefix_len);
                         if anchor_lcp >= prefix_needle.len() && prefix_len >= prefix_needle.len() {
-                            set_bit(output_bitmap, row_idx);
+                            set_bit(output_bitmap, row_index);
                         } else if anchor_lcp < prefix_len && anchor_lcp < prefix_needle.len() {
                             continue;
-                        } else if self.starts_with_valid_buf(row_idx, prefix_needle, &mut row_buf) {
-                            set_bit(output_bitmap, row_idx);
+                        } else if self.starts_with_valid_buffer(
+                            row_index,
+                            prefix_needle,
+                            &mut row_buffer,
+                        ) {
+                            set_bit(output_bitmap, row_index);
                         }
                     }
                 }
@@ -126,12 +132,12 @@ impl FrseBlock {
                     prefix_frame.anchors.count() <= anchor_verdicts.len(),
                     "a PrefixDictionary row stores its anchor id in one byte"
                 );
-                for (anchor_idx, slot) in anchor_verdicts
+                for (anchor_index, slot) in anchor_verdicts
                     .iter_mut()
                     .take(prefix_frame.anchors.count())
                     .enumerate()
                 {
-                    let anchor_slice = prefix_frame.anchors.slice(anchor_idx);
+                    let anchor_slice = prefix_frame.anchors.slice(anchor_index);
                     *slot = if anchor_slice.len() >= prefix_needle.len() {
                         if anchor_slice.starts_with(prefix_needle) {
                             Verdict::Accept
@@ -148,15 +154,19 @@ impl FrseBlock {
                 // Bind the slice once: `set_bit` stores may alias the `Vec` header, which would
                 // otherwise force a header reload per row.
                 let row_anchors = row_anchors.as_slice();
-                active_rows.for_each(|row_idx| {
-                    match anchor_verdicts[usize::from(row_anchors[row_idx])] {
+                active_rows.for_each(|row_index| {
+                    match anchor_verdicts[usize::from(row_anchors[row_index])] {
                         Verdict::Reject => {}
-                        Verdict::Accept => set_bit(output_bitmap, row_idx),
+                        Verdict::Accept => set_bit(output_bitmap, row_index),
                         Verdict::Undecided => {
-                            if row_len(row_out_offsets, row_idx) >= needle_len
-                                && self.starts_with_valid_buf(row_idx, prefix_needle, &mut row_buf)
+                            if row_len(row_out_offsets, row_index) >= needle_len
+                                && self.starts_with_valid_buffer(
+                                    row_index,
+                                    prefix_needle,
+                                    &mut row_buffer,
+                                )
                             {
-                                set_bit(output_bitmap, row_idx);
+                                set_bit(output_bitmap, row_index);
                             }
                         }
                     }
@@ -178,11 +188,11 @@ impl FrseBlock {
             ResidualData::Empty => {}
             ResidualData::Raw { offsets, payload } => {
                 let offsets_ref = offsets.as_deref();
-                active_rows.for_each(|row_idx| {
+                active_rows.for_each(|row_index| {
                     let (payload_start, payload_end) =
-                        raw_row_span(offsets_ref, row_out_offsets, row_idx);
+                        raw_row_span(offsets_ref, row_out_offsets, row_index);
                     if payload[payload_start..payload_end].starts_with(prefix_needle) {
-                        set_bit(output_bitmap, row_idx);
+                        set_bit(output_bitmap, row_index);
                     }
                 });
             }
@@ -198,7 +208,7 @@ impl FrseBlock {
                     active_rows,
                     false,
                     output_bitmap,
-                    |row_idx| (row_len(row_out_offsets, row_idx) < needle_len).then_some(false),
+                    |row_index| (row_len(row_out_offsets, row_index) < needle_len).then_some(false),
                     |token_start, token_end| {
                         symbol_early_exit_starts_with(
                             symbol_table,
@@ -222,10 +232,10 @@ impl FrseBlock {
                     alphabet.encode(prefix_needle, &mut packed_prefix);
                     // Floor: an odd prefix ends in a half byte, compared separately.
                     let full_bytes = needle_len / 2;
-                    active_rows.for_each(|row_idx| {
+                    active_rows.for_each(|row_index| {
                         let (payload_start, payload_end) =
-                            (offsets[row_idx] as usize, offsets[row_idx + 1] as usize);
-                        if row_len(row_out_offsets, row_idx) < needle_len
+                            (offsets[row_index] as usize, offsets[row_index + 1] as usize);
+                        if row_len(row_out_offsets, row_index) < needle_len
                             || payload_start == payload_end
                         {
                             return;
@@ -237,7 +247,7 @@ impl FrseBlock {
                                 || (compressed[full_bytes] & 0x0F)
                                     == (packed_prefix[full_bytes] & 0x0F))
                         {
-                            set_bit(output_bitmap, row_idx);
+                            set_bit(output_bitmap, row_index);
                         }
                     });
                 }
@@ -291,10 +301,11 @@ impl FrseBlock {
             let tail_start = needle_len & !3;
             let mut packed_prefix = Vec::with_capacity((needle_len * 6).div_ceil(8));
             alphabet.encode(prefix_needle, &mut packed_prefix);
-            active_rows.for_each(|row_idx| {
+            active_rows.for_each(|row_index| {
                 let (payload_start, payload_end) =
-                    (offsets[row_idx] as usize, offsets[row_idx + 1] as usize);
-                if row_len(row_out_offsets, row_idx) < needle_len || payload_start == payload_end {
+                    (offsets[row_index] as usize, offsets[row_index + 1] as usize);
+                if row_len(row_out_offsets, row_index) < needle_len || payload_start == payload_end
+                {
                     return;
                 }
                 let compressed = &payload[payload_start..payload_end];
@@ -303,10 +314,10 @@ impl FrseBlock {
                 {
                     return;
                 }
-                if (tail_start..needle_len).all(|byte_idx| {
-                    alphabet.byte_at(compressed, byte_idx) == prefix_needle[byte_idx]
+                if (tail_start..needle_len).all(|byte_index| {
+                    alphabet.byte_at(compressed, byte_index) == prefix_needle[byte_index]
                 }) {
-                    set_bit(output_bitmap, row_idx);
+                    set_bit(output_bitmap, row_index);
                 }
             });
         }
@@ -321,7 +332,8 @@ impl FrseBlock {
     ///
     /// # Errors
     ///
-    /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(num_rows / 64)` words.
+    /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(row_count / 64)`
+    /// words.
     pub fn filter_ends_with(
         &self,
         suffix_needle: &[u8],
@@ -329,7 +341,7 @@ impl FrseBlock {
         output_bitmap: &mut Vec<u64>,
     ) -> Result<(), RowError> {
         let active_rows = self.active_rows(selection_mask)?;
-        if !init_bitmap(output_bitmap, self.num_rows as usize) || self.valid_count() == 0 {
+        if !init_bitmap(output_bitmap, self.row_count as usize) || self.valid_count() == 0 {
             return Ok(());
         }
         if suffix_needle.is_empty() {
@@ -365,12 +377,12 @@ impl FrseBlock {
             return Ok(());
         }
         let suffix_len = suffix_needle.len();
-        let mut row_buf = Vec::new();
-        active_rows.for_each(|row_idx| {
-            if row_len(row_out_offsets, row_idx) >= suffix_len
-                && self.ends_with_valid_buf(row_idx, suffix_needle, &mut row_buf)
+        let mut row_buffer = Vec::new();
+        active_rows.for_each(|row_index| {
+            if row_len(row_out_offsets, row_index) >= suffix_len
+                && self.ends_with_valid_buffer(row_index, suffix_needle, &mut row_buffer)
             {
-                set_bit(output_bitmap, row_idx);
+                set_bit(output_bitmap, row_index);
             }
         });
         Ok(())
@@ -399,50 +411,52 @@ fn filter_starts_with_direct_skeleton(
     let needle_len = prefix_needle.len();
     let total_len = usize::from(skeleton.total_len);
     let normal_possible = needle_len <= total_len
-        && (0..needle_len).all(|pos| {
-            if ((skeleton.constant_mask >> pos) & 1) != 0 {
-                skeleton.template_bytes[pos] == prefix_needle[pos]
+        && (0..needle_len).all(|position| {
+            if ((skeleton.constant_mask >> position) & 1) != 0 {
+                skeleton.template_bytes[position] == prefix_needle[position]
             } else {
-                alphabet.inverse[usize::from(prefix_needle[pos])] != NO_DIGIT
+                alphabet.inverse[usize::from(prefix_needle[position])] != NO_DIGIT
             }
         });
     if normal_possible {
         let first_nibble = alphabet.inverse[usize::from(prefix_needle[0])];
-        let first_is_var = (skeleton.constant_mask & 1) == 0;
-        let packed_var_len = usize::from(skeleton.variable_len).div_ceil(2);
-        let mut row_buf = [0u8; 64];
+        let first_is_variable = (skeleton.constant_mask & 1) == 0;
+        let packed_variable_len = usize::from(skeleton.variable_len).div_ceil(2);
+        let mut row_buffer = [0u8; 64];
         assert!(
-            usize::from(skeleton.total_len) <= row_buf.len(),
+            usize::from(skeleton.total_len) <= row_buffer.len(),
             "skeleton rows are at most 64 bytes, so one stack buffer holds a decoded row"
         );
         dispatch!(Level::new(), simd => {
-            let nibble_regs = NibbleSimdRegisters::load(simd, alphabet);
-            let skeleton_regs = SkeletonSimdRegisters::load(simd, skeleton);
-            active_rows.for_each(|row_idx| {
+            let nibble_registers = NibbleSimdRegisters::load(simd, alphabet);
+            let skeleton_registers = SkeletonSimdRegisters::load(simd, skeleton);
+            active_rows.for_each(|row_index| {
                 let (payload_start, payload_end) =
-                    skeleton_row_span(offsets, packed_var_len, row_idx);
+                    skeleton_row_span(offsets, packed_variable_len, row_index);
                 if payload_start == payload_end {
-                    if packed_var_len == 0
-                        && row_len(row_out_offsets, row_idx) == total_len
-                        && exceptions.and_then(|exc_store| exc_store.get(narrow(row_idx))).is_none()
+                    if packed_variable_len == 0
+                        && row_len(row_out_offsets, row_index) == total_len
+                        && exceptions
+                            .and_then(|exception_store| exception_store.get(narrow(row_index)))
+                            .is_none()
                     {
-                        set_bit(output_bitmap, row_idx);
+                        set_bit(output_bitmap, row_index);
                     }
                     return;
                 }
-                if first_is_var && (payload[payload_start] & 0x0F) != first_nibble {
+                if first_is_variable && (payload[payload_start] & 0x0F) != first_nibble {
                     return;
                 }
                 skeleton.decode_row_simd(
                     simd,
                     &payload[payload_start..],
-                    nibble_regs,
-                    skeleton_regs,
+                    nibble_registers,
+                    skeleton_registers,
                     alphabet,
-                    &mut row_buf,
+                    &mut row_buffer,
                 );
-                if row_buf[..needle_len] == *prefix_needle {
-                    set_bit(output_bitmap, row_idx);
+                if row_buffer[..needle_len] == *prefix_needle {
+                    set_bit(output_bitmap, row_index);
                 }
             });
         });
@@ -464,9 +478,9 @@ fn skeleton_suffix_possible(
     }
     let suffix_start = total_len - suffix_len;
     (0..suffix_len).all(|offset| {
-        let pos = suffix_start + offset;
-        if ((skeleton.constant_mask >> pos) & 1) != 0 {
-            skeleton.template_bytes[pos] == suffix_needle[offset]
+        let position = suffix_start + offset;
+        if ((skeleton.constant_mask >> position) & 1) != 0 {
+            skeleton.template_bytes[position] == suffix_needle[offset]
         } else {
             alphabet.inverse[usize::from(suffix_needle[offset])] != NO_DIGIT
         }
@@ -501,41 +515,41 @@ fn filter_ends_with_direct_skeleton(
     let suffix_len = suffix_needle.len();
     if skeleton_suffix_possible(skeleton, alphabet, suffix_needle) {
         let total_len = usize::from(skeleton.total_len);
-        let packed_var_len = usize::from(skeleton.variable_len).div_ceil(2);
+        let packed_variable_len = usize::from(skeleton.variable_len).div_ceil(2);
         let offsets_ref = offsets.as_deref();
-        let mut row_buf = [0u8; 64];
+        let mut row_buffer = [0u8; 64];
         assert!(
-            usize::from(skeleton.total_len) <= row_buf.len(),
+            usize::from(skeleton.total_len) <= row_buffer.len(),
             "skeleton rows are at most 64 bytes, so one stack buffer holds a decoded row"
         );
         dispatch!(Level::new(), simd => {
-            let nibble_regs = NibbleSimdRegisters::load(simd, alphabet);
-            let skeleton_regs = SkeletonSimdRegisters::load(simd, skeleton);
-            active_rows.for_each(|row_idx| {
+            let nibble_registers = NibbleSimdRegisters::load(simd, alphabet);
+            let skeleton_registers = SkeletonSimdRegisters::load(simd, skeleton);
+            active_rows.for_each(|row_index| {
                 let (payload_start, payload_end) =
-                    skeleton_row_span(offsets_ref, packed_var_len, row_idx);
+                    skeleton_row_span(offsets_ref, packed_variable_len, row_index);
                 if payload_start == payload_end {
-                    if packed_var_len == 0
-                        && row_len(row_out_offsets, row_idx) == total_len
+                    if packed_variable_len == 0
+                        && row_len(row_out_offsets, row_index) == total_len
                         && exceptions
                             .as_deref()
-                            .and_then(|exc_store| exc_store.get(narrow(row_idx)))
+                            .and_then(|exception_store| exception_store.get(narrow(row_index)))
                             .is_none()
                     {
-                        set_bit(output_bitmap, row_idx);
+                        set_bit(output_bitmap, row_index);
                     }
                     return;
                 }
                 skeleton.decode_row_simd(
                     simd,
                     &payload[payload_start..],
-                    nibble_regs,
-                    skeleton_regs,
+                    nibble_registers,
+                    skeleton_registers,
                     alphabet,
-                    &mut row_buf,
+                    &mut row_buffer,
                 );
-                if row_buf[total_len - suffix_len..total_len] == *suffix_needle {
-                    set_bit(output_bitmap, row_idx);
+                if row_buffer[total_len - suffix_len..total_len] == *suffix_needle {
+                    set_bit(output_bitmap, row_index);
                 }
             });
         });
@@ -560,11 +574,11 @@ fn filter_ends_with_direct(
         ResidualData::Empty => true,
         ResidualData::Raw { offsets, payload } => {
             let offsets_ref = offsets.as_deref();
-            active_rows.for_each(|row_idx| {
+            active_rows.for_each(|row_index| {
                 let (payload_start, payload_end) =
-                    raw_row_span(offsets_ref, row_out_offsets, row_idx);
+                    raw_row_span(offsets_ref, row_out_offsets, row_index);
                 if payload[payload_start..payload_end].ends_with(suffix_needle) {
-                    set_bit(output_bitmap, row_idx);
+                    set_bit(output_bitmap, row_index);
                 }
             });
             true
@@ -581,7 +595,7 @@ fn filter_ends_with_direct(
                 active_rows,
                 true,
                 output_bitmap,
-                |row_idx| (row_len(row_out_offsets, row_idx) < suffix_len).then_some(false),
+                |row_index| (row_len(row_out_offsets, row_index) < suffix_len).then_some(false),
                 |token_start, token_end| {
                     symbol_early_exit_ends_with(
                         symbol_table,

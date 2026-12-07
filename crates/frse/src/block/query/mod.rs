@@ -40,14 +40,14 @@ impl FrseBlock {
     ) -> R {
         let row_len = self.row_byte_len(row_id);
         if row_len <= STACK_ROW_LEN_MAX {
-            let mut stack_buf = [0u8; STACK_ROW_CAPACITY];
-            let decoded_len = self.decode_valid_row_into_slice(row_id, &mut stack_buf);
-            callback(&stack_buf[..decoded_len])
+            let mut stack_buffer = [0u8; STACK_ROW_CAPACITY];
+            let decoded_len = self.decode_valid_row_into_slice(row_id, &mut stack_buffer);
+            callback(&stack_buffer[..decoded_len])
         } else {
             // Cannot overflow: `row_len` is a `u32` difference (`config.rs` const assert).
-            let mut heap_buf = Vec::with_capacity(row_len + DECODE_BUFFER_PADDING as usize);
-            self.decode_valid_row(row_id, &mut heap_buf);
-            callback(&heap_buf)
+            let mut heap_buffer = Vec::with_capacity(row_len + DECODE_BUFFER_PADDING as usize);
+            self.decode_valid_row(row_id, &mut heap_buffer);
+            callback(&heap_buffer)
         }
     }
 
@@ -56,25 +56,25 @@ impl FrseBlock {
     ///
     /// Caller must ensure `row_id < self.row_count()` and `self.is_valid(row_id)`.
     #[inline]
-    pub(super) fn with_decoded_valid_row_buf<R>(
+    pub(super) fn with_decoded_valid_row_buffer<R>(
         &self,
         row_id: usize,
-        scratch_buf: &mut Vec<u8>,
+        scratch_buffer: &mut Vec<u8>,
         callback: impl FnOnce(&[u8]) -> R,
     ) -> R {
         let row_len = self.row_byte_len(row_id);
         if row_len <= STACK_ROW_LEN_MAX {
-            let mut stack_buf = [0u8; STACK_ROW_CAPACITY];
-            let decoded_len = self.decode_valid_row_into_slice(row_id, &mut stack_buf);
-            callback(&stack_buf[..decoded_len])
+            let mut stack_buffer = [0u8; STACK_ROW_CAPACITY];
+            let decoded_len = self.decode_valid_row_into_slice(row_id, &mut stack_buffer);
+            callback(&stack_buffer[..decoded_len])
         } else {
             // Cannot overflow: `row_len` is a `u32` difference (`config.rs` const assert).
             let needed_capacity = row_len + DECODE_BUFFER_PADDING as usize;
-            if scratch_buf.len() < needed_capacity {
-                scratch_buf.resize(needed_capacity, 0);
+            if scratch_buffer.len() < needed_capacity {
+                scratch_buffer.resize(needed_capacity, 0);
             }
-            let decoded_len = self.decode_valid_row_into_slice(row_id, scratch_buf);
-            callback(&scratch_buf[..decoded_len])
+            let decoded_len = self.decode_valid_row_into_slice(row_id, scratch_buffer);
+            callback(&scratch_buffer[..decoded_len])
         }
     }
 }

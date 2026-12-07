@@ -169,11 +169,11 @@ impl FrseBlock {
         residuals: ResidualData,
         external_seed_fingerprint: Option<u128>,
     ) -> Self {
-        let num_rows = rows.len();
-        assert_framed_totals(&row_out_offsets, num_rows, total_raw_bytes);
+        let row_count = rows.len();
+        assert_framed_totals(&row_out_offsets, row_count, total_raw_bytes);
         let (validity, null_count) = rows.into_validity();
         assert!(
-            null_count as usize <= num_rows,
+            null_count as usize <= row_count,
             "a block cannot hold more NULLs than rows"
         );
         let symbol_table = match &residuals {
@@ -181,7 +181,7 @@ impl FrseBlock {
             _ => None,
         };
         let mut block = Self {
-            num_rows: narrow(num_rows),
+            row_count: narrow(row_count),
             total_raw_bytes: narrow(total_raw_bytes),
             validity,
             null_count,
@@ -266,12 +266,12 @@ pub(super) fn try_encode_radix4<'a, R: RowSource<'a>>(
                 |row| skeleton.matches_row(row, &alphabet),
                 |row, out| skeleton.encode(row, &alphabet, out),
             )?;
-            let offsets_opt = (exceptions.is_some() || rows.has_nulls()).then_some(offsets);
+            let optional_offsets = (exceptions.is_some() || rows.has_nulls()).then_some(offsets);
             Some(ResidualData::Radix(RadixResidual::SkeletonNibble16(
                 SkeletonResidual {
                     alphabet,
                     skeleton,
-                    offsets: offsets_opt,
+                    offsets: optional_offsets,
                     payload,
                     exceptions,
                 },
@@ -279,8 +279,8 @@ pub(super) fn try_encode_radix4<'a, R: RowSource<'a>>(
         }
         Radix4Candidate::Nibble16 { alphabet } => {
             let mut nonempty_count = 0usize;
-            for row_idx in 0..rows.len() {
-                if rows.is_valid(row_idx) && !rows.row(row_idx).is_empty() {
+            for row_index in 0..rows.len() {
+                if rows.is_valid(row_index) && !rows.row(row_index).is_empty() {
                     nonempty_count += 1;
                 }
             }
@@ -316,7 +316,7 @@ pub(super) fn try_encode_radix4<'a, R: RowSource<'a>>(
 fn encode_radix64_with_alphabet<'a, R: RowSource<'a>>(
     rows: &R,
     total_raw_bytes: usize,
-    est_payload: usize,
+    payload_estimate: usize,
     ceiling_bytes: usize,
     alphabet: Box<Alphabet64>,
 ) -> Option<ResidualData> {
@@ -327,7 +327,7 @@ fn encode_radix64_with_alphabet<'a, R: RowSource<'a>>(
     } = encode_with_pfor_exceptions(
         rows,
         total_raw_bytes,
-        est_payload,
+        payload_estimate,
         64,
         ceiling_bytes,
         |row| alphabet.covers(row),
@@ -350,24 +350,24 @@ pub(super) fn try_encode_radix64<'a, R: RowSource<'a>>(
     ceiling_bytes: usize,
     candidate: Radix64Candidate,
 ) -> Option<ResidualData> {
-    let mut est_payload = 0u64;
+    let mut payload_estimate = 0u64;
     let mut total_raw_bytes = 0usize;
-    for row_idx in 0..rows.len() {
-        if rows.is_valid(row_idx) {
-            let row_len = rows.row(row_idx).len();
+    for row_index in 0..rows.len() {
+        if rows.is_valid(row_index) {
+            let row_len = rows.row(row_index).len();
             total_raw_bytes += row_len;
-            est_payload += ((row_len as u64) * 6).div_ceil(8);
+            payload_estimate += ((row_len as u64) * 6).div_ceil(8);
         }
     }
-    // Cannot overflow: `est_payload` is at most 6/8 of the `u32`-bounded block bytes.
-    if est_payload + 64 >= ceiling_bytes as u64 {
+    // Cannot overflow: `payload_estimate` is at most 6/8 of the `u32`-bounded block bytes.
+    if payload_estimate + 64 >= ceiling_bytes as u64 {
         return None;
     }
     let alphabet = refine_radix64_alphabet(candidate, rows);
     encode_radix64_with_alphabet(
         rows,
         total_raw_bytes,
-        u64_to_usize(est_payload),
+        u64_to_usize(payload_estimate),
         ceiling_bytes,
         alphabet,
     )
@@ -377,14 +377,14 @@ pub(super) fn try_encode_radix64<'a, R: RowSource<'a>>(
 pub(super) fn encode_symbol_or_radix64_or_raw<'a, R: RowSource<'a>>(
     residuals: &R,
     total_residual_bytes: usize,
-    sym: Option<&SymbolChoice<'_>>,
+    symbol: Option<&SymbolChoice<'_>>,
     radix64_candidate: Option<Radix64Candidate>,
     symbol_table_wire_overhead: usize,
     is_direct: bool,
     scratch: Option<&mut SymbolScratchSlot>,
 ) -> ResidualData {
-    let mut best_sym: Option<(usize, ResidualData)> = None;
-    if let Some(choice) = sym
+    let mut best_symbol: Option<(usize, ResidualData)> = None;
+    if let Some(choice) = symbol
         && !choice.encoder().is_empty()
     {
         let mut offsets = Vec::with_capacity(residuals.len() + 1);
@@ -393,12 +393,12 @@ pub(super) fn encode_symbol_or_radix64_or_raw<'a, R: RowSource<'a>>(
             .encoder()
             .encode_rows_uniform(residuals, &mut offsets, &mut payload, scratch);
         let offsets_wire = packed_u32_lens_wire_len(&offsets);
-        let sym_wire = payload.len() + offsets_wire + symbol_table_wire_overhead;
-        if sym_wire < total_residual_bytes {
+        let symbol_wire = payload.len() + offsets_wire + symbol_table_wire_overhead;
+        if symbol_wire < total_residual_bytes {
             payload.resize(payload.len() + RESIDUAL_PADDING_BYTES, 0);
             shrink_if_oversized(&mut payload);
-            best_sym = Some((
-                sym_wire,
+            best_symbol = Some((
+                symbol_wire,
                 ResidualData::Symbol {
                     symbol_table: choice.symbol_table_arc(),
                     token_offsets: offsets,
@@ -408,20 +408,20 @@ pub(super) fn encode_symbol_or_radix64_or_raw<'a, R: RowSource<'a>>(
         }
     }
 
-    let ceiling = best_sym
+    let ceiling = best_symbol
         .as_ref()
-        .map_or(total_residual_bytes, |(sym_wire, _)| *sym_wire);
+        .map_or(total_residual_bytes, |(symbol_wire, _)| *symbol_wire);
     if let Some(candidate) = radix64_candidate {
-        // Check exact Radix64 wire cost with zero allocations so we can drop `best_sym` BEFORE
+        // Check exact Radix64 wire cost with zero allocations so we can drop `best_symbol` BEFORE
         // allocating the winning Radix64 buffers (avoiding holding both payloads simultaneously).
         let alphabet = refine_radix64_alphabet(candidate, residuals);
         if radix64_beats_ceiling(residuals, total_residual_bytes, ceiling, &alphabet) {
-            drop(best_sym);
-            let est_payload = (total_residual_bytes * 6).div_ceil(8);
+            drop(best_symbol);
+            let payload_estimate = (total_residual_bytes * 6).div_ceil(8);
             return encode_radix64_with_alphabet(
                 residuals,
                 total_residual_bytes,
-                est_payload,
+                payload_estimate,
                 ceiling,
                 alphabet,
             )
@@ -431,24 +431,24 @@ pub(super) fn encode_symbol_or_radix64_or_raw<'a, R: RowSource<'a>>(
         }
     }
 
-    if let Some((_, sym_residuals)) = best_sym {
-        return sym_residuals;
+    if let Some((_, symbol_residuals)) = best_symbol {
+        return symbol_residuals;
     }
 
     let mut payload = Vec::with_capacity(total_residual_bytes + RESIDUAL_PADDING_BYTES);
     let offsets = if is_direct {
-        for row_idx in 0..residuals.len() {
-            if residuals.is_valid(row_idx) {
-                payload.extend_from_slice(residuals.row(row_idx));
+        for row_index in 0..residuals.len() {
+            if residuals.is_valid(row_index) {
+                payload.extend_from_slice(residuals.row(row_index));
             }
         }
         None
     } else {
         let mut row_offsets = Vec::with_capacity(residuals.len() + 1);
-        for row_idx in 0..residuals.len() {
+        for row_index in 0..residuals.len() {
             row_offsets.push(narrow(payload.len()));
-            if residuals.is_valid(row_idx) {
-                payload.extend_from_slice(residuals.row(row_idx));
+            if residuals.is_valid(row_index) {
+                payload.extend_from_slice(residuals.row(row_index));
             }
         }
         row_offsets.push(narrow(payload.len()));

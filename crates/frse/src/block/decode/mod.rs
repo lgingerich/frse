@@ -48,7 +48,7 @@ impl FrseBlock {
     #[inline]
     #[must_use]
     pub const fn decoded_buffer_len(&self) -> u64 {
-        if self.num_rows == 0 {
+        if self.row_count == 0 {
             0
         } else {
             self.total_raw_bytes as u64 + DECODE_BUFFER_PADDING as u64
@@ -122,14 +122,14 @@ impl FrseBlock {
         row_offsets: &mut [u32],
         prefix_scratch: Option<&mut PrefixDecodeScratchSlot>,
     ) -> Result<u32, CodecError> {
-        let num_rows = self.num_rows as usize;
-        let need_offsets = num_rows.checked_add(1).ok_or(CodecError::LimitExceeded {
+        let row_count = self.row_count as usize;
+        let need_offsets = row_count.checked_add(1).ok_or(CodecError::LimitExceeded {
             detail: "decoded row_offsets length overflow",
         })?;
         if row_offsets.len() < need_offsets {
             return Err(RowError::buffer_too_small(need_offsets as u64).into());
         }
-        if self.num_rows == 0 {
+        if self.row_count == 0 {
             row_offsets[0] = 0;
             return Ok(0);
         }
@@ -150,16 +150,16 @@ impl FrseBlock {
                 ids,
                 group_out_offsets,
             } => {
-                offsets_slice[num_rows] = self.total_raw_bytes;
+                offsets_slice[row_count] = self.total_raw_bytes;
                 let written = dispatch!(Level::new(), simd => {
                     whole_dictionary::decode_whole_dictionary_simd(
                         simd,
                         anchors,
                         ids,
                         group_out_offsets,
-                        num_rows,
+                        row_count,
                         out_slice,
-                        &mut offsets_slice[..num_rows],
+                        &mut offsets_slice[..row_count],
                     )
                 });
                 assert_eq!(
@@ -177,7 +177,7 @@ impl FrseBlock {
                     prefix.as_ref(),
                     row_out_offsets,
                     residuals,
-                    num_rows,
+                    row_count,
                     self.total_raw_bytes as usize,
                     out_slice,
                     prefix_scratch,
@@ -196,7 +196,7 @@ impl FrseBlock {
         row_offsets: &mut Vec<u32>,
         prefix_scratch: Option<&mut PrefixDecodeScratchSlot>,
     ) {
-        if self.num_rows == 0 {
+        if self.row_count == 0 {
             output.clear();
             row_offsets.clear();
             row_offsets.push(0);
@@ -204,7 +204,7 @@ impl FrseBlock {
         }
         // Cannot overflow: `u32` totals plus padding fit in a 64-bit `usize` (`config.rs`).
         let needed_bytes = self.total_raw_bytes as usize + DECODE_BUFFER_PADDING as usize;
-        let needed_offsets = self.num_rows as usize + 1;
+        let needed_offsets = self.row_count as usize + 1;
         if output.len() < needed_bytes {
             output.resize(needed_bytes, 0);
         }
@@ -218,7 +218,8 @@ impl FrseBlock {
     // STRICT O(1) RANDOM ACCESS (`<= 1 HOP`)
     // ============================================================================================
 
-    /// Strict `O(|row_i|)` zero-allocation random-access decode directly into pre-allocated `dst`.
+    /// Strict `O(|row_i|)` zero-allocation random-access decode directly into pre-allocated
+    /// `target`.
     ///
     /// Returns `None` if `row_id` is `NULL`, or `Some(len)` with the exact decoded byte length.
     /// `output[len..len + DECODE_BUFFER_PADDING]` is undefined SIMD scratch space: fixed-width
@@ -266,10 +267,10 @@ impl FrseBlock {
         row_id: usize,
         output: &mut [u8],
     ) -> Result<usize, RowError> {
-        let dst_len = output.len();
+        let target_len = output.len();
         let check_fits = |len: usize| {
             let required = len as u64 + u64::from(DECODE_BUFFER_PADDING);
-            if dst_len as u64 >= required {
+            if target_len as u64 >= required {
                 Ok(())
             } else {
                 Err(RowError::buffer_too_small(required))
@@ -436,10 +437,10 @@ impl FrseBlock {
     }
 }
 
-/// Decode a single non-empty residual row into `residual_dst`.
+/// Decode a single non-empty residual row into `residual_target`.
 ///
-/// When `EXACT` is `true`, `residual_dst.len() == residual_len` (no tail scratch padding
-/// required); when `false`, `residual_dst` has at least `+64B` tail padding for fixed-width SIMD
+/// When `EXACT` is `true`, `residual_target.len() == residual_len` (no tail scratch padding
+/// required); when `false`, `residual_target` has at least `+64B` tail padding for fixed-width SIMD
 /// stores.
 #[inline(always)]
 fn decode_residual_row<const EXACT: bool>(
@@ -447,7 +448,7 @@ fn decode_residual_row<const EXACT: bool>(
     row_out_offsets: &[u32],
     row_id: usize,
     residual_len: usize,
-    residual_dst: &mut [u8],
+    residual_target: &mut [u8],
 ) {
     match residuals {
         ResidualData::Empty => {}
@@ -463,7 +464,7 @@ fn decode_residual_row<const EXACT: bool>(
                     payload,
                     token_start,
                     token_end,
-                    residual_dst,
+                    residual_target,
                 );
                 assert_eq!(
                     written, residual_len,
@@ -474,39 +475,41 @@ fn decode_residual_row<const EXACT: bool>(
                     payload,
                     token_start,
                     token_end,
-                    residual_dst,
+                    residual_target,
                 );
             }
         }
         ResidualData::Raw { offsets, payload } => {
             let (packed_start, packed_end) =
                 raw_row_span(offsets.as_deref(), row_out_offsets, row_id);
-            residual_dst[..residual_len].copy_from_slice(&payload[packed_start..packed_end]);
+            residual_target[..residual_len].copy_from_slice(&payload[packed_start..packed_end]);
         }
-        ResidualData::Radix(radix) => radix.decode_single_row(row_id, residual_len, residual_dst),
+        ResidualData::Radix(radix) => {
+            radix.decode_single_row(row_id, residual_len, residual_target)
+        }
     }
 }
 
 #[inline(always)]
-fn copy_prefix_fast(prefix: &PrefixFrame, row_id: usize, dst: &mut [u8]) -> usize {
+fn copy_prefix_fast(prefix: &PrefixFrame, row_id: usize, target: &mut [u8]) -> usize {
     let (anchor_offset, prefix_len) = prefix.anchor_offset_and_len(row_id);
     if prefix_len == 0 {
         return 0;
     }
-    copy_padded_slice(&prefix.anchors.data[anchor_offset..], prefix_len, dst);
+    copy_padded_slice(&prefix.anchors.data[anchor_offset..], prefix_len, target);
     prefix_len
 }
 
-/// Fixed-width copy helper when both `src` and `dst` have at least `+64B` tail padding.
+/// Fixed-width copy helper when both `source` and `target` have at least `+64B` tail padding.
 #[inline(always)]
-pub(super) fn copy_padded_slice(src: &[u8], len: usize, dst: &mut [u8]) {
+pub(super) fn copy_padded_slice(source: &[u8], len: usize, target: &mut [u8]) {
     if len <= 16 {
-        dst[..16].copy_from_slice(&src[..16]);
+        target[..16].copy_from_slice(&source[..16]);
     } else if len <= 32 {
-        dst[..32].copy_from_slice(&src[..32]);
+        target[..32].copy_from_slice(&source[..32]);
     } else if len <= 64 {
-        dst[..64].copy_from_slice(&src[..64]);
+        target[..64].copy_from_slice(&source[..64]);
     } else {
-        dst[..len].copy_from_slice(&src[..len]);
+        target[..len].copy_from_slice(&source[..len]);
     }
 }

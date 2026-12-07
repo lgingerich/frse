@@ -48,7 +48,8 @@ use crate::util::narrow;
 
 pub(super) const WIRE_MAGIC: [u8; 4] = *b"FRSE";
 pub(super) const WIRE_VERSION: u8 = 1;
-/// Fixed length of the `FRSE` v1 wire header: `magic (4) + version (1) + flags (1) + ext_flags (1) + num_rows (4)`.
+/// Fixed length of the `FRSE` v1 wire header:
+/// `magic (4) + version (1) + flags (1) + ext_flags (1) + row_count (4)`.
 pub(super) const WIRE_HEADER_BYTES: usize = WIRE_MAGIC.len() + 1 + 1 + 1 + size_of::<u32>();
 /// Length of the optional trailing little-endian Castagnoli CRC32C checksum (`u32`).
 pub(super) const WIRE_CHECKSUM_BYTES: usize = size_of::<u32>();
@@ -214,7 +215,7 @@ pub struct WholeDictionaryExport<'a> {
     dictionary_data: &'a [u8],
     dictionary_offsets: &'a [u32],
     ids: &'a MiniBlockIds,
-    num_rows: u32,
+    row_count: u32,
     validity: Option<&'a [u8]>,
 }
 
@@ -264,7 +265,7 @@ impl<'a> WholeDictionaryExport<'a> {
     #[inline]
     #[must_use]
     pub const fn row_count(&self) -> u32 {
-        self.num_rows
+        self.row_count
     }
 
     /// Optional Arrow-compatible LSB-first validity bitmap (`None` when non-nullable).
@@ -280,18 +281,18 @@ impl<'a> WholeDictionaryExport<'a> {
     /// Returns [`RowError::IdOutOfBounds`] if `row_id >= self.row_count()`.
     #[inline]
     pub fn id_at(&self, row_id: u32) -> Result<u32, RowError> {
-        if row_id >= self.num_rows {
+        if row_id >= self.row_count {
             return Err(RowError::id_out_of_bounds(row_id));
         }
         Ok(self.ids.get(row_id as usize))
     }
 
-    /// Unpack all `num_rows` dictionary IDs into `output` (`output.len() >= num_rows`).
+    /// Unpack all `row_count` dictionary IDs into `output` (`output.len() >= row_count`).
     ///
     /// # Errors
     /// Returns [`RowError::BufferTooSmall`] if `output.len() < self.row_count()`.
     pub fn unpack_ids(&self, output: &mut [u32]) -> Result<(), RowError> {
-        self.unpack_ids_range(0..self.num_rows, output)
+        self.unpack_ids_range(0..self.row_count, output)
     }
 
     /// Unpack dictionary IDs for `range` into `output` (`output.len() >= range.len()`).
@@ -300,7 +301,7 @@ impl<'a> WholeDictionaryExport<'a> {
     /// Returns [`RowError::RangeOutOfBounds`] if `range` is reversed or ends past
     /// `self.row_count()`, and [`RowError::BufferTooSmall`] if `output.len() < range.len()`.
     pub fn unpack_ids_range(&self, range: Range<u32>, output: &mut [u32]) -> Result<(), RowError> {
-        if range.start > range.end || range.end > self.num_rows {
+        if range.start > range.end || range.end > self.row_count {
             return Err(RowError::range_out_of_bounds(&range));
         }
         let len = (range.end - range.start) as usize;
@@ -310,34 +311,37 @@ impl<'a> WholeDictionaryExport<'a> {
         if len == 0 {
             return Ok(());
         }
-        let num_rows = self.num_rows as usize;
+        let row_count = self.row_count as usize;
         let range_end = range.end as usize;
-        let mut row_pos = range.start as usize;
-        let mut out_pos = 0usize;
-        let mut group_buf = [0u32; MINI_BLOCK_ROWS];
-        while row_pos < range_end {
-            let group_idx = row_pos >> MINI_BLOCK_ROW_SHIFT;
-            let lane = row_pos & MINI_BLOCK_ROW_MASK;
-            let group_len = (num_rows - (group_idx << MINI_BLOCK_ROW_SHIFT)).min(MINI_BLOCK_ROWS);
-            let take = (group_len - lane).min(range_end - row_pos);
+        let mut row_offset = range.start as usize;
+        let mut out_offset = 0usize;
+        let mut group_buffer = [0u32; MINI_BLOCK_ROWS];
+        while row_offset < range_end {
+            let group_index = row_offset >> MINI_BLOCK_ROW_SHIFT;
+            let lane = row_offset & MINI_BLOCK_ROW_MASK;
+            let group_len =
+                (row_count - (group_index << MINI_BLOCK_ROW_SHIFT)).min(MINI_BLOCK_ROWS);
+            let take = (group_len - lane).min(range_end - row_offset);
             assert!(
                 take > 0,
-                "row_pos < range_end <= num_rows leaves rows in this group, so the loop progresses"
+                "row_offset < range_end <= row_count leaves rows in this group, so the loop \
+                 progresses"
             );
-            match self.ids.group_kind(group_idx) {
-                GroupKind::Constant(const_id) => {
-                    output[out_pos..out_pos + take].fill(const_id);
+            match self.ids.group_kind(group_index) {
+                GroupKind::Constant(constant_id) => {
+                    output[out_offset..out_offset + take].fill(constant_id);
                 }
                 GroupKind::Sparse {
                     base_id,
                     exception_mask,
                 } => {
                     if lane == 0
-                        && let Some(chunk) = output[out_pos..].first_chunk_mut::<MINI_BLOCK_ROWS>()
+                        && let Some(chunk) =
+                            output[out_offset..].first_chunk_mut::<MINI_BLOCK_ROWS>()
                         && take == MINI_BLOCK_ROWS
                     {
                         self.ids.unpack_sparse_group(
-                            group_idx,
+                            group_index,
                             MINI_BLOCK_ROWS,
                             base_id,
                             exception_mask,
@@ -345,31 +349,33 @@ impl<'a> WholeDictionaryExport<'a> {
                         );
                     } else {
                         self.ids.unpack_sparse_group(
-                            group_idx,
+                            group_index,
                             group_len,
                             base_id,
                             exception_mask,
-                            &mut group_buf,
+                            &mut group_buffer,
                         );
-                        output[out_pos..out_pos + take]
-                            .copy_from_slice(&group_buf[lane..lane + take]);
+                        output[out_offset..out_offset + take]
+                            .copy_from_slice(&group_buffer[lane..lane + take]);
                     }
                 }
                 GroupKind::Packed => {
                     if lane == 0
-                        && let Some(chunk) = output[out_pos..].first_chunk_mut::<MINI_BLOCK_ROWS>()
+                        && let Some(chunk) =
+                            output[out_offset..].first_chunk_mut::<MINI_BLOCK_ROWS>()
                         && take == MINI_BLOCK_ROWS
                     {
-                        self.ids.unpack_group(group_idx, MINI_BLOCK_ROWS, chunk);
+                        self.ids.unpack_group(group_index, MINI_BLOCK_ROWS, chunk);
                     } else {
-                        self.ids.unpack_group(group_idx, group_len, &mut group_buf);
-                        output[out_pos..out_pos + take]
-                            .copy_from_slice(&group_buf[lane..lane + take]);
+                        self.ids
+                            .unpack_group(group_index, group_len, &mut group_buffer);
+                        output[out_offset..out_offset + take]
+                            .copy_from_slice(&group_buffer[lane..lane + take]);
                     }
                 }
             }
-            row_pos += take;
-            out_pos += take;
+            row_offset += take;
+            out_offset += take;
         }
         Ok(())
     }
@@ -671,7 +677,7 @@ pub(super) struct AnchorTable {
     /// `data` is always flat and uncompressed.
     pub(super) front_coded_lcp_wire: Option<Vec<u8>>,
     /// Maximum byte length of any anchor in this table.
-    pub(super) max_len: u32,
+    pub(super) len_max: u32,
 }
 
 impl Clone for AnchorTable {
@@ -686,7 +692,7 @@ impl Clone for AnchorTable {
             hashes,
             wire_compressed: self.wire_compressed.clone(),
             front_coded_lcp_wire: self.front_coded_lcp_wire.clone(),
-            max_len: self.max_len,
+            len_max: self.len_max,
         }
     }
 }
@@ -725,7 +731,7 @@ impl AnchorTable {
     #[inline(always)]
     pub(super) fn raw_wire_bytes(&self) -> &[u8] {
         match &self.wire_compressed {
-            Some(buf) => buf,
+            Some(buffer) => buffer,
             None => &self.data[..self.offsets[self.count()] as usize],
         }
     }
@@ -760,34 +766,34 @@ impl AnchorTable {
     /// Binary-search a strictly sorted [`AnchorTable`] (`WholeDictionary`) for `needle`.
     #[inline]
     pub(super) fn binary_search(&self, needle: &[u8]) -> Result<usize, usize> {
-        let mut lo = 0usize;
-        let mut hi = self.count();
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
+        let mut low = 0usize;
+        let mut high = self.count();
+        while low < high {
+            let mid = low + (high - low) / 2;
             match self.slice(mid).cmp(needle) {
-                Ordering::Less => lo = mid + 1,
-                Ordering::Greater => hi = mid,
+                Ordering::Less => low = mid + 1,
+                Ordering::Greater => high = mid,
                 Ordering::Equal => return Ok(mid),
             }
         }
-        Err(lo)
+        Err(low)
     }
 
     /// Return the first index in `0..=self.count()` for which `pred(anchor)` is `false` on a
     /// strictly sorted [`AnchorTable`] (`WholeDictionary`).
     #[inline]
     pub(super) fn partition_point(&self, mut pred: impl FnMut(&[u8]) -> bool) -> usize {
-        let mut lo = 0usize;
-        let mut hi = self.count();
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
+        let mut low = 0usize;
+        let mut high = self.count();
+        while low < high {
+            let mid = low + (high - low) / 2;
             if pred(self.slice(mid)) {
-                lo = mid + 1;
+                low = mid + 1;
             } else {
-                hi = mid;
+                high = mid;
             }
         }
-        lo
+        low
     }
 }
 
@@ -964,7 +970,7 @@ impl ResidualData {
 #[derive(Debug, Clone)]
 pub(super) enum ZoneMapCache {
     /// Anchor ids of the smallest and largest valid values.
-    WholeDictionaryAnchors { min_id: u32, max_id: u32 },
+    WholeDictionaryAnchors { id_min: u32, id_max: u32 },
     /// Raw-payload byte spans of the smallest and largest valid values.
     RawSpans { min: Range<u32>, max: Range<u32> },
     /// Copies of the smallest and largest valid values.
@@ -999,7 +1005,7 @@ pub(super) enum BlockData {
 /// makes these methods panic.
 #[derive(Debug)]
 pub struct FrseBlock {
-    pub(super) num_rows: u32,
+    pub(super) row_count: u32,
     pub(super) total_raw_bytes: u32,
     /// Optional Arrow-compatible LSB-first validity bitmap (`None` iff `null_count == 0`).
     pub(super) validity: Option<Vec<u8>>,
@@ -1008,11 +1014,12 @@ pub struct FrseBlock {
     /// Whether this block emits a trailing CRC32C checksum on the wire (`EXT_HAS_CHECKSUM`).
     pub(super) has_checksum: bool,
     /// Lazily populated exact `(min, max)` over non-null rows (`None` iff
-    /// `num_rows == 0 || null_count == num_rows`).
+    /// `row_count == 0 || null_count == row_count`).
     pub(super) zone_map: OnceLock<Option<ZoneMapCache>>,
     /// Block-level symbol dictionary shared by compressed anchors and/or `ResidualData::Symbol`.
     pub(super) symbol_table: Option<Arc<SymbolTable>>,
-    /// If `Some(fp)`, `symbol_table` is supplied externally via a [`SeedDictionary`] matching `fp`.
+    /// If `Some(fingerprint)`, `symbol_table` is supplied externally via a [`SeedDictionary`]
+    /// matching `fingerprint`.
     pub(super) external_seed_fingerprint: Option<u128>,
     pub(super) data: BlockData,
     /// Exact serialized wire byte count (`== self.to_bytes().len()`).
@@ -1026,7 +1033,7 @@ impl Clone for FrseBlock {
             .get()
             .map_or_else(OnceLock::new, |cached| OnceLock::from(cached.clone()));
         Self {
-            num_rows: self.num_rows,
+            row_count: self.row_count,
             total_raw_bytes: self.total_raw_bytes,
             validity: self.validity.clone(),
             null_count: self.null_count,
@@ -1052,14 +1059,14 @@ impl FrseBlock {
     #[inline]
     #[must_use]
     pub const fn row_count(&self) -> u32 {
-        self.num_rows
+        self.row_count
     }
 
     /// Returns `true` if the block contains zero rows.
     #[inline]
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.num_rows == 0
+        self.row_count == 0
     }
 
     /// Total uncompressed string payload size in bytes across all valid (non-null) rows.
@@ -1083,11 +1090,11 @@ impl FrseBlock {
         self.null_count
     }
 
-    /// Number of non-null rows in this block (`num_rows() - null_count()`).
+    /// Number of non-null rows in this block (`row_count() - null_count()`).
     #[inline]
     #[must_use]
     pub const fn valid_count(&self) -> u32 {
-        self.num_rows - self.null_count
+        self.row_count - self.null_count
     }
 
     /// Returns `true` iff `row_id` is non-null (`O(1)`).
@@ -1096,7 +1103,7 @@ impl FrseBlock {
     /// Returns [`RowError::IdOutOfBounds`] if `row_id >= self.row_count()`.
     #[inline(always)]
     pub fn is_valid(&self, row_id: u32) -> Result<bool, RowError> {
-        if row_id >= self.num_rows {
+        if row_id >= self.row_count {
             return Err(RowError::id_out_of_bounds(row_id));
         }
         Ok(is_valid_bit(self.validity.as_deref(), row_id as usize))
@@ -1205,7 +1212,7 @@ impl FrseBlock {
             dictionary_data: anchors.raw_data_slice(),
             dictionary_offsets: &anchors.offsets,
             ids,
-            num_rows: self.num_rows,
+            row_count: self.row_count,
             validity: self.validity.as_deref(),
         })
     }
@@ -1215,7 +1222,7 @@ impl FrseBlock {
     #[must_use]
     pub fn row_len_max(&self) -> u32 {
         match &self.data {
-            BlockData::WholeDictionary { anchors, .. } => anchors.max_len,
+            BlockData::WholeDictionary { anchors, .. } => anchors.len_max,
             // A zero-row block has no rows, so its longest row is 0 bytes.
             BlockData::Framed {
                 row_out_offsets, ..
