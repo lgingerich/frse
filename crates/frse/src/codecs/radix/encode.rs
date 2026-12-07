@@ -621,25 +621,10 @@ fn absorb_skeleton_variable_bytes<'a, R: RowSource<'a>>(
     true
 }
 
-fn discover_skeleton<'a, R: RowSource<'a>>(
-    sample: &[&[u8]],
-    rows: &R,
-    len: usize,
-) -> Option<(Alphabet16, SkeletonTemplate)> {
-    assert!(
-        len <= 64,
-        "skeleton lengths come from the 0..=64 length histogram"
-    );
-    let matching_len: Vec<&[u8]> = sample
-        .iter()
-        .copied()
-        .filter(|row| row.len() == len)
-        .collect();
-    if matching_len.is_empty() {
-        return None;
-    }
+/// The positions of `len`-byte rows that hold one byte in at least 98% of `matching_len` rows:
+/// their mask, the template with those bytes set, and their count.
+fn discover_skeleton_constants(matching_len: &[&[u8]], len: usize) -> (u64, [u8; 64], usize) {
     let constant_match_min = (matching_len.len() * 98).div_ceil(100);
-
     let mut constant_mask = 0u64;
     let mut template_bytes = [0u8; 64];
     let mut constant_count = 0usize;
@@ -661,6 +646,28 @@ fn discover_skeleton<'a, R: RowSource<'a>>(
             constant_count += 1;
         }
     }
+    (constant_mask, template_bytes, constant_count)
+}
+
+fn discover_skeleton<'a, R: RowSource<'a>>(
+    sample: &[&[u8]],
+    rows: &R,
+    len: usize,
+) -> Option<(Alphabet16, SkeletonTemplate)> {
+    assert!(
+        len <= 64,
+        "skeleton lengths come from the 0..=64 length histogram"
+    );
+    let matching_len: Vec<&[u8]> = sample
+        .iter()
+        .copied()
+        .filter(|row| row.len() == len)
+        .collect();
+    if matching_len.is_empty() {
+        return None;
+    }
+    let (constant_mask, template_bytes, constant_count) =
+        discover_skeleton_constants(&matching_len, len);
     if constant_count < 3 || constant_count >= len - 4 {
         return None;
     }

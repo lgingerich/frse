@@ -387,29 +387,8 @@ fn parse_classic_wire<'a>(
         });
     }
 
-    let expected_packed = if packed_group_count == 0 {
-        0usize
-    } else {
-        let last_group = group_count - 1;
-        let last_is_constant =
-            ((constant_bitmap[last_group >> BYTE_SHIFT] >> (last_group & BYTE_BIT_MASK)) & 1) != 0;
-        let full_packed = if last_is_constant {
-            packed_group_count
-        } else {
-            packed_group_count - 1
-        };
-        let last_bytes = if last_is_constant {
-            0
-        } else {
-            packed_group_bytes(shape.group_row_count(last_group), width)
-        };
-        full_packed
-            .checked_mul(packed_group_bytes(MINI_BLOCK_ROWS, width))
-            .and_then(|bytes| bytes.checked_add(last_bytes))
-            .ok_or(CodecError::CorruptBlock {
-                detail: "mini-block packed size overflow",
-            })?
-    };
+    let expected_packed =
+        parse_classic_wire_packed_len(constant_bitmap, shape, packed_group_count)?;
 
     let constant_bytes =
         constant_group_count
@@ -426,13 +405,7 @@ fn parse_classic_wire<'a>(
     reader.ensure_remaining(required_wire)?;
 
     let constant_raw = reader.read_bytes(constant_bytes)?;
-    let packed_len = reader.read_u32_le()? as usize;
-    if packed_len != expected_packed {
-        return Err(CodecError::CorruptBlock {
-            detail: "mini-block packed payload length mismatch",
-        });
-    }
-    let raw_packed = reader.read_bytes(packed_len)?;
+    let raw_packed = read_packed_payload(reader, expected_packed)?;
 
     Ok(ParsedMiniBlockWire {
         has_sparse: false,
@@ -467,21 +440,8 @@ fn parse_sparse_wire<'a>(
         });
     }
 
-    let mut constant_group_count = 0usize;
-    let mut sparse_group_count = 0usize;
-    let mut packed_group_count = 0usize;
-    for group_index in 0..group_count {
-        match read_group_kind_tag(kind_bytes, group_index, true) {
-            GROUP_KIND_PACKED => packed_group_count += 1,
-            GROUP_KIND_CONSTANT => constant_group_count += 1,
-            GROUP_KIND_SPARSE => sparse_group_count += 1,
-            _ => {
-                return Err(CodecError::CorruptBlock {
-                    detail: "mini-block kind table contains reserved tag 3",
-                });
-            }
-        }
-    }
+    let [packed_group_count, constant_group_count, sparse_group_count] =
+        parse_sparse_wire_kind_counts(kind_bytes, group_count)?;
     if sparse_group_count == 0 {
         return Err(CodecError::CorruptBlock {
             detail: "non-canonical sparse mini-block flag with zero sparse groups",
@@ -513,13 +473,7 @@ fn parse_sparse_wire<'a>(
     let sparse_raw = reader.read_bytes(sparse_meta_bytes)?;
     let expected_packed = precheck_sparse_meta(kind_bytes, sparse_raw, shape)?;
 
-    let packed_len = reader.read_u32_le()? as usize;
-    if packed_len != expected_packed {
-        return Err(CodecError::CorruptBlock {
-            detail: "mini-block packed payload length mismatch",
-        });
-    }
-    let raw_packed = reader.read_bytes(packed_len)?;
+    let raw_packed = read_packed_payload(reader, expected_packed)?;
 
     Ok(ParsedMiniBlockWire {
         has_sparse: true,
@@ -603,6 +557,100 @@ fn precheck_sparse_meta(
     Ok(expected_packed)
 }
 
+/// Packed payload length a classic (constant-or-packed) kind table implies: every packed group is
+/// whole except possibly the last group.
+fn parse_classic_wire_packed_len(
+    constant_bitmap: &[u8],
+    shape: MiniBlockShape,
+    packed_group_count: usize,
+) -> Result<usize, CodecError> {
+    let width = shape.width();
+    let group_count = shape.group_count();
+    if packed_group_count == 0 {
+        return Ok(0);
+    }
+    let last_group = group_count - 1;
+    let last_is_constant =
+        ((constant_bitmap[last_group >> BYTE_SHIFT] >> (last_group & BYTE_BIT_MASK)) & 1) != 0;
+    let full_packed = if last_is_constant {
+        packed_group_count
+    } else {
+        packed_group_count - 1
+    };
+    let last_bytes = if last_is_constant {
+        0
+    } else {
+        packed_group_bytes(shape.group_row_count(last_group), width)
+    };
+    full_packed
+        .checked_mul(packed_group_bytes(MINI_BLOCK_ROWS, width))
+        .and_then(|bytes| bytes.checked_add(last_bytes))
+        .ok_or(CodecError::CorruptBlock {
+            detail: "mini-block packed size overflow",
+        })
+}
+
+/// Counts of each group kind in a sparse-mode kind table, indexed by tag
+/// (`[packed, constant, sparse]`); rejects the reserved tag 3.
+fn parse_sparse_wire_kind_counts(
+    kind_bytes: &[u8],
+    group_count: usize,
+) -> Result<[usize; 3], CodecError> {
+    let mut counts = [0usize; 3];
+    for group_index in 0..group_count {
+        let tag = read_group_kind_tag(kind_bytes, group_index, true);
+        let Some(count) = counts.get_mut(usize::from(tag)) else {
+            return Err(CodecError::CorruptBlock {
+                detail: "mini-block kind table contains reserved tag 3",
+            });
+        };
+        *count += 1;
+    }
+    Ok(counts)
+}
+
+/// Reads the `u32` packed payload length, which must equal the `expected_packed` length the
+/// group tables imply, then borrows the payload.
+fn read_packed_payload<'a>(
+    reader: &mut WireReader<'a>,
+    expected_packed: usize,
+) -> Result<&'a [u8], CodecError> {
+    let packed_len = reader.read_u32_le()? as usize;
+    if packed_len != expected_packed {
+        return Err(CodecError::CorruptBlock {
+            detail: "mini-block packed payload length mismatch",
+        });
+    }
+    let raw_packed = reader.read_bytes(packed_len)?;
+    Ok(raw_packed)
+}
+
+/// Reads the constant group id at `*offset` in `constant_raw` and advances past it, rejecting
+/// the packed sentinel and ids outside the anchor table.
+#[inline]
+fn read_constant_id(
+    constant_raw: &[u8],
+    offset: &mut usize,
+    shape: MiniBlockShape,
+) -> Result<u32, CodecError> {
+    let id_bytes = shape.id_bytes();
+    let id = decode_le_id(&constant_raw[*offset..*offset + id_bytes]);
+    *offset += id_bytes;
+    if id == PACKED_GROUP || (id as usize) >= shape.id_count() {
+        return Err(CodecError::CorruptBlock {
+            detail: "mini-block constant ID out of anchor bounds",
+        });
+    }
+    Ok(id)
+}
+
+/// A group's packed payload offset as stored in the `u32` offset table.
+fn packed_offset_u32(packed_offset: usize) -> Result<u32, CodecError> {
+    u32::try_from(packed_offset).map_err(|_| CodecError::CorruptBlock {
+        detail: "mini-block packed offset overflow",
+    })
+}
+
 impl MiniBlockIds {
     /// Encode dictionary IDs into 64-row mini-blocks (constant-run RLE, sparse base+exceptions,
     /// or dense bit-packed).
@@ -623,6 +671,61 @@ impl MiniBlockIds {
         let id_bytes = id_byte_width(width);
         let group_count = ids.len().div_ceil(MINI_BLOCK_ROWS);
 
+        let (plans, use_sparse) = Self::encode_plan_groups(ids, width, id_bytes);
+        let has_offsets = plans
+            .iter()
+            .any(|plan| !matches!(plan, GroupPlan::Const(_)));
+        let mut tables = GroupTablesBuilder::new(group_count, use_sparse, has_offsets);
+        let mut packed_data = Vec::new();
+        for (group_index, plan) in plans.into_iter().enumerate() {
+            let start = group_index * MINI_BLOCK_ROWS;
+            let group_ids = &ids[start..start + group_row_count(ids.len(), group_index)];
+            // Every later group starts past this offset, so an overflow here fails the
+            // `packed_wire_len` check below anyway.
+            let group_offset = u32::try_from(packed_data.len()).ok()?;
+            match plan {
+                GroupPlan::Const(first) => tables.push_constant(first),
+                GroupPlan::Sparse {
+                    base_id,
+                    exception_mask,
+                } if use_sparse => {
+                    tables.push_sparse(base_id, exception_mask, group_offset);
+                    pack_ids_into(
+                        group_ids.iter().enumerate().filter_map(|(lane, &id)| {
+                            (((exception_mask >> lane) & 1) != 0).then_some(id)
+                        }),
+                        width,
+                        &mut packed_data,
+                    );
+                }
+                GroupPlan::Packed | GroupPlan::Sparse { .. } => {
+                    tables.push_packed(group_offset);
+                    pack_ids_into(group_ids.iter().copied(), width, &mut packed_data);
+                }
+            }
+        }
+        let Ok(packed_wire_len) = u32::try_from(packed_data.len()) else {
+            return None;
+        };
+        if packed_wire_len > 0 {
+            packed_data.resize(packed_wire_len as usize + 8, 0);
+            shrink_if_oversized(&mut packed_data);
+        }
+        Some(Self {
+            bit_width,
+            group_constant: tables.constant,
+            group_sparse_mask: tables.sparse_mask,
+            group_offsets: tables.offsets,
+            packed_data,
+            packed_wire_len,
+            id_mask: bit_mask(bit_width),
+        })
+    }
+
+    /// Plans each 64-row group of `ids` (constant, sparse, or packed) and decides whether the
+    /// sparse kind table pays for itself.
+    fn encode_plan_groups(ids: &[u32], width: usize, id_bytes: usize) -> (Vec<GroupPlan>, bool) {
+        let group_count = ids.len().div_ceil(MINI_BLOCK_ROWS);
         let mut plans = Vec::with_capacity(group_count);
         let mut sparse_group_count = 0usize;
         let mut total_sparse_savings = 0usize;
@@ -646,84 +749,9 @@ impl MiniBlockIds {
                 plans.push(GroupPlan::Packed);
             }
         }
-
         let use_sparse =
             sparse_group_count > 0 && total_sparse_savings > extra_kind_table_bytes(group_count);
-
-        let mut group_constant = Vec::with_capacity(group_count);
-        let mut group_sparse_mask = if use_sparse {
-            Vec::with_capacity(group_count)
-        } else {
-            Vec::new()
-        };
-        let mut group_offsets: Vec<u32> = Vec::new();
-        let mut packed_data = Vec::new();
-
-        for (group_index, plan) in plans.into_iter().enumerate() {
-            let start = group_index * MINI_BLOCK_ROWS;
-            let end = start + group_row_count(ids.len(), group_index);
-            match plan {
-                GroupPlan::Const(first) => {
-                    group_constant.push(first);
-                    if use_sparse {
-                        group_sparse_mask.push(0);
-                    }
-                    if !group_offsets.is_empty() {
-                        group_offsets.push(0);
-                    }
-                }
-                GroupPlan::Sparse {
-                    base_id,
-                    exception_mask,
-                } if use_sparse => {
-                    if group_offsets.is_empty() {
-                        group_offsets.reserve_exact(group_count);
-                        group_offsets.resize(group_index, 0);
-                    }
-                    let group_offset = u32::try_from(packed_data.len()).ok()?;
-                    group_constant.push(base_id);
-                    group_sparse_mask.push(exception_mask);
-                    group_offsets.push(group_offset);
-                    let slice = &ids[start..end];
-                    pack_ids_into(
-                        slice.iter().enumerate().filter_map(|(lane, &id)| {
-                            (((exception_mask >> lane) & 1) != 0).then_some(id)
-                        }),
-                        width,
-                        &mut packed_data,
-                    );
-                }
-                GroupPlan::Packed | GroupPlan::Sparse { .. } => {
-                    if group_offsets.is_empty() {
-                        group_offsets.reserve_exact(group_count);
-                        group_offsets.resize(group_index, 0);
-                    }
-                    let group_offset = u32::try_from(packed_data.len()).ok()?;
-                    group_constant.push(PACKED_GROUP);
-                    if use_sparse {
-                        group_sparse_mask.push(0);
-                    }
-                    group_offsets.push(group_offset);
-                    pack_ids_into(ids[start..end].iter().copied(), width, &mut packed_data);
-                }
-            }
-        }
-        let Ok(packed_wire_len) = u32::try_from(packed_data.len()) else {
-            return None;
-        };
-        if packed_wire_len > 0 {
-            packed_data.resize(packed_wire_len as usize + 8, 0);
-            shrink_if_oversized(&mut packed_data);
-        }
-        Some(Self {
-            bit_width,
-            group_constant,
-            group_sparse_mask,
-            group_offsets,
-            packed_data,
-            packed_wire_len,
-            id_mask: bit_mask(bit_width),
-        })
+        (plans, use_sparse)
     }
 
     #[inline(always)]
@@ -1028,93 +1056,10 @@ impl MiniBlockIds {
         id_count: usize,
     ) -> Result<Self, CodecError> {
         let shape = MiniBlockShape::new(row_count, id_count);
-        let ParsedMiniBlockWire {
-            has_sparse,
-            kind_bytes,
-            constant_raw,
-            sparse_raw,
-            raw_packed,
-            has_packed_or_sparse,
-        } = parse_and_precheck_wire(reader, shape)?;
-        let group_count = shape.group_count();
-        let id_bytes = shape.id_bytes();
-        let width = shape.width();
-        let mut sparse_entries = sparse_raw.chunks_exact(id_bytes + 8);
-
-        let mut group_constant = Vec::with_capacity(group_count);
-        let mut group_sparse_mask = if has_sparse {
-            Vec::with_capacity(group_count)
-        } else {
-            Vec::new()
-        };
-        let mut group_offsets = if has_packed_or_sparse {
-            Vec::with_capacity(group_count)
-        } else {
-            Vec::new()
-        };
-        let mut constant_offset = 0usize;
-        let mut packed_offset = 0usize;
-
-        for group_index in 0..group_count {
-            match read_group_kind_tag(kind_bytes, group_index, has_sparse) {
-                GROUP_KIND_CONSTANT => {
-                    let id = decode_le_id(&constant_raw[constant_offset..][..id_bytes]);
-                    constant_offset += id_bytes;
-                    if id == PACKED_GROUP || (id as usize) >= id_count {
-                        return Err(CodecError::CorruptBlock {
-                            detail: "mini-block constant ID out of anchor bounds",
-                        });
-                    }
-                    group_constant.push(id);
-                    if has_sparse {
-                        group_sparse_mask.push(0);
-                    }
-                    if has_packed_or_sparse {
-                        group_offsets.push(0);
-                    }
-                }
-                GROUP_KIND_SPARSE => {
-                    let SparseEntry {
-                        base_id,
-                        exception_mask,
-                    } = SparseEntry::next(&mut sparse_entries, id_bytes);
-                    let exception_count = exception_mask.count_ones() as usize;
-                    let offset_u32 =
-                        u32::try_from(packed_offset).map_err(|_| CodecError::CorruptBlock {
-                            detail: "mini-block packed offset overflow",
-                        })?;
-                    group_constant.push(base_id);
-                    group_sparse_mask.push(exception_mask);
-                    group_offsets.push(offset_u32);
-                    packed_offset += packed_group_bytes(exception_count, width);
-                }
-                GROUP_KIND_PACKED => {
-                    let offset_u32 =
-                        u32::try_from(packed_offset).map_err(|_| CodecError::CorruptBlock {
-                            detail: "mini-block packed offset overflow",
-                        })?;
-                    group_constant.push(PACKED_GROUP);
-                    if has_sparse {
-                        group_sparse_mask.push(0);
-                    }
-                    group_offsets.push(offset_u32);
-                    packed_offset += packed_group_bytes(shape.group_row_count(group_index), width);
-                }
-                _ => unreachable!("kind tags were validated above"),
-            }
-        }
-        if packed_offset != raw_packed.len() {
-            return Err(CodecError::CorruptBlock {
-                detail: "mini-block packed groups do not cover the packed payload",
-            });
-        }
-
-        let group_tables = GroupTables {
-            constant: &group_constant,
-            sparse_mask: &group_sparse_mask,
-            offsets: &group_offsets,
-        };
-        validate_raw_packed_groups(raw_packed, &group_tables, shape)?;
+        let parsed = parse_and_precheck_wire(reader, shape)?;
+        let tables = Self::read_wire_group_tables(&parsed, shape)?;
+        let raw_packed = parsed.raw_packed;
+        validate_raw_packed_groups(raw_packed, &tables.tables(), shape)?;
 
         let packed_len = raw_packed.len();
         let packed_data = if packed_len > 0 {
@@ -1131,15 +1076,61 @@ impl MiniBlockIds {
 
         let mini = Self {
             bit_width: shape.bit_width,
-            group_constant,
-            group_sparse_mask,
-            group_offsets,
+            group_constant: tables.constant,
+            group_sparse_mask: tables.sparse_mask,
+            group_offsets: tables.offsets,
             packed_data,
             packed_wire_len: narrow(packed_len),
             id_mask: bit_mask(shape.bit_width),
         };
         mini.validate_packed_and_sparse_ids(shape)?;
         Ok(mini)
+    }
+
+    /// Builds the per-group tables from the prechecked wire sections, rejecting out-of-range
+    /// constant ids and packed groups that do not exactly cover the packed payload.
+    fn read_wire_group_tables(
+        parsed: &ParsedMiniBlockWire<'_>,
+        shape: MiniBlockShape,
+    ) -> Result<GroupTablesBuilder, CodecError> {
+        let id_bytes = shape.id_bytes();
+        let width = shape.width();
+        let mut sparse_entries = parsed.sparse_raw.chunks_exact(id_bytes + 8);
+        let mut tables = GroupTablesBuilder::new(
+            shape.group_count(),
+            parsed.has_sparse,
+            parsed.has_packed_or_sparse,
+        );
+        let mut constant_offset = 0usize;
+        let mut packed_offset = 0usize;
+        for group_index in 0..shape.group_count() {
+            match read_group_kind_tag(parsed.kind_bytes, group_index, parsed.has_sparse) {
+                GROUP_KIND_CONSTANT => {
+                    let id = read_constant_id(parsed.constant_raw, &mut constant_offset, shape)?;
+                    tables.push_constant(id);
+                }
+                GROUP_KIND_SPARSE => {
+                    let SparseEntry {
+                        base_id,
+                        exception_mask,
+                    } = SparseEntry::next(&mut sparse_entries, id_bytes);
+                    let exception_count = exception_mask.count_ones() as usize;
+                    tables.push_sparse(base_id, exception_mask, packed_offset_u32(packed_offset)?);
+                    packed_offset += packed_group_bytes(exception_count, width);
+                }
+                GROUP_KIND_PACKED => {
+                    tables.push_packed(packed_offset_u32(packed_offset)?);
+                    packed_offset += packed_group_bytes(shape.group_row_count(group_index), width);
+                }
+                _ => unreachable!("kind tags were validated above"),
+            }
+        }
+        if packed_offset != parsed.raw_packed.len() {
+            return Err(CodecError::CorruptBlock {
+                detail: "mini-block packed groups do not cover the packed payload",
+            });
+        }
+        Ok(tables)
     }
 
     /// Sum uncompressed row lengths directly from borrowed `MiniBlockIds` wire bytes with **zero
@@ -1171,54 +1162,40 @@ impl MiniBlockIds {
         let mut packed_offset = 0usize;
         for group_index in 0..shape.group_count() {
             let group_row_count = shape.group_row_count(group_index);
-            match read_group_kind_tag(kind_bytes, group_index, has_sparse) {
+            let tag = read_group_kind_tag(kind_bytes, group_index, has_sparse);
+            match tag {
                 GROUP_KIND_CONSTANT => {
-                    let id = decode_le_id(
-                        &constant_raw[constant_position..constant_position + id_bytes],
-                    );
-                    constant_position += id_bytes;
-                    if id == PACKED_GROUP || (id as usize) >= id_count {
-                        return Err(CodecError::CorruptBlock {
-                            detail: "mini-block constant ID out of anchor bounds",
-                        });
-                    }
+                    let id = read_constant_id(constant_raw, &mut constant_position, shape)?;
                     let group_bytes = anchor_len(id as usize)?
                         .checked_mul(narrow(group_row_count))
                         .ok_or(OVERFLOW)?;
                     total_bytes = total_bytes.checked_add(group_bytes).ok_or(OVERFLOW)?;
                 }
-                GROUP_KIND_SPARSE => {
-                    let SparseEntry {
+                GROUP_KIND_SPARSE | GROUP_KIND_PACKED => {
+                    // A Sparse group adds its base id's rows, then sums its packed exceptions; a
+                    // Packed group sums all its rows.
+                    let (packed_ids, base_id) = if tag == GROUP_KIND_SPARSE {
+                        let SparseEntry {
+                            base_id,
+                            exception_mask,
+                        } = SparseEntry::next(&mut sparse_entries, id_bytes);
+                        let exception_count = exception_mask.count_ones() as usize;
+                        let base_bytes = anchor_len(base_id as usize)?
+                            .checked_mul(narrow(group_row_count - exception_count))
+                            .ok_or(OVERFLOW)?;
+                        total_bytes = total_bytes.checked_add(base_bytes).ok_or(OVERFLOW)?;
+                        (exception_count, Some(base_id as usize))
+                    } else {
+                        (group_row_count, None)
+                    };
+                    let packed_bytes = packed_group_bytes(packed_ids, width);
+                    let group_slice = &raw_packed[packed_offset..packed_offset + packed_bytes];
+                    packed_offset += packed_bytes;
+                    total_bytes = sum_packed_slice_lengths(
+                        group_slice,
+                        packed_ids,
+                        shape,
                         base_id,
-                        exception_mask,
-                    } = SparseEntry::next(&mut sparse_entries, id_bytes);
-                    let exception_count = exception_mask.count_ones() as usize;
-                    let base_count = group_row_count - exception_count;
-                    let base_bytes = anchor_len(base_id as usize)?
-                        .checked_mul(narrow(base_count))
-                        .ok_or(OVERFLOW)?;
-                    total_bytes = total_bytes.checked_add(base_bytes).ok_or(OVERFLOW)?;
-                    let packed_bytes = packed_group_bytes(exception_count, width);
-                    let group_slice = &raw_packed[packed_offset..packed_offset + packed_bytes];
-                    packed_offset += packed_bytes;
-                    total_bytes = sum_packed_slice_lengths(
-                        group_slice,
-                        exception_count,
-                        shape,
-                        Some(base_id as usize),
-                        total_bytes,
-                        &anchor_len,
-                    )?;
-                }
-                GROUP_KIND_PACKED => {
-                    let packed_bytes = packed_group_bytes(group_row_count, width);
-                    let group_slice = &raw_packed[packed_offset..packed_offset + packed_bytes];
-                    packed_offset += packed_bytes;
-                    total_bytes = sum_packed_slice_lengths(
-                        group_slice,
-                        group_row_count,
-                        shape,
-                        None,
                         total_bytes,
                         &anchor_len,
                     )?;
@@ -1370,6 +1347,67 @@ struct GroupTables<'a> {
     /// Empty when no group is Sparse.
     sparse_mask: &'a [u64],
     offsets: &'a [u32],
+}
+
+/// Owned per-group tables of a [`MiniBlockIds`] under construction, shared by `encode` and
+/// `read_wire`. `sparse_mask` stays empty unless some group is Sparse, and `offsets` stays empty
+/// unless some group is Packed or Sparse.
+struct GroupTablesBuilder {
+    constant: Vec<u32>,
+    sparse_mask: Vec<u64>,
+    offsets: Vec<u32>,
+    has_sparse: bool,
+    has_offsets: bool,
+}
+
+impl GroupTablesBuilder {
+    fn new(group_count: usize, has_sparse: bool, has_offsets: bool) -> Self {
+        let capacity = |present: bool| if present { group_count } else { 0 };
+        Self {
+            constant: Vec::with_capacity(group_count),
+            sparse_mask: Vec::with_capacity(capacity(has_sparse)),
+            offsets: Vec::with_capacity(capacity(has_offsets)),
+            has_sparse,
+            has_offsets,
+        }
+    }
+
+    fn push_constant(&mut self, id: u32) {
+        self.constant.push(id);
+        if self.has_sparse {
+            self.sparse_mask.push(0);
+        }
+        if self.has_offsets {
+            self.offsets.push(0);
+        }
+    }
+
+    fn push_sparse(&mut self, base_id: u32, exception_mask: u64, offset: u32) {
+        assert!(
+            self.has_sparse && self.has_offsets,
+            "a Sparse group needs the sparse mask and offset tables"
+        );
+        self.constant.push(base_id);
+        self.sparse_mask.push(exception_mask);
+        self.offsets.push(offset);
+    }
+
+    fn push_packed(&mut self, offset: u32) {
+        assert!(self.has_offsets, "a Packed group needs the offset table");
+        self.constant.push(PACKED_GROUP);
+        if self.has_sparse {
+            self.sparse_mask.push(0);
+        }
+        self.offsets.push(offset);
+    }
+
+    fn tables(&self) -> GroupTables<'_> {
+        GroupTables {
+            constant: &self.constant,
+            sparse_mask: &self.sparse_mask,
+            offsets: &self.offsets,
+        }
+    }
 }
 
 /// Reject non-zero trailing padding bits on partial packed/sparse groups and out-of-bounds 8-bit

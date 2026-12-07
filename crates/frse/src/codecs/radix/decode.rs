@@ -358,14 +358,7 @@ pub(crate) fn decode_radix64_simd<S: Simd>(
         target.len() >= decoded_len,
         "the caller sized target for the decoded row"
     );
-    let shuffle = u8x16::from_slice(
-        simd,
-        &[0, 1, 2, 16, 3, 4, 5, 16, 6, 7, 8, 16, 9, 10, 11, 16],
-    );
-    let mask_digit0 = u32x4::splat(simd, 0x0000_003F);
-    let mask_digit1 = u32x4::splat(simd, 0x0000_3F00);
-    let mask_digit2 = u32x4::splat(simd, 0x003F_0000);
-    let mask_digit3 = u32x4::splat(simd, 0x3F00_0000);
+    let unpack = Radix64Unpack::new(simd);
 
     let mut input_offset = 0usize;
     let mut out_offset = 0usize;
@@ -373,25 +366,10 @@ pub(crate) fn decode_radix64_simd<S: Simd>(
         && input_offset + RADIX64_LOAD_WINDOW_BYTES <= compressed_padded.len()
         && out_offset + 32 <= target.len()
     {
-        let word0 = u8x16::from_slice(simd, &compressed_padded[input_offset..input_offset + 16])
-            .swizzle_dyn_precise(shuffle)
-            .bitcast::<u32x4<S>>();
-        let word1 = u8x16::from_slice(
-            simd,
+        let indices0 = unpack.indices(&compressed_padded[input_offset..input_offset + 16]);
+        let indices1 = unpack.indices(
             &compressed_padded[input_offset + 12..input_offset + RADIX64_LOAD_WINDOW_BYTES],
-        )
-        .swizzle_dyn_precise(shuffle)
-        .bitcast::<u32x4<S>>();
-        let indices0 = ((word0 & mask_digit0)
-            | ((word0 << 2) & mask_digit1)
-            | ((word0 << 4) & mask_digit2)
-            | ((word0 << 6) & mask_digit3))
-            .to_bytes();
-        let indices1 = ((word1 & mask_digit0)
-            | ((word1 << 2) & mask_digit1)
-            | ((word1 << 4) & mask_digit2)
-            | ((word1 << 6) & mask_digit3))
-            .to_bytes();
+        );
         registers
             .low_half
             .concat_swizzle_dyn(registers.high_half, indices0.combine(indices1))
@@ -403,14 +381,7 @@ pub(crate) fn decode_radix64_simd<S: Simd>(
         && input_offset + 16 <= compressed_padded.len()
         && out_offset + 16 <= target.len()
     {
-        let word0 = u8x16::from_slice(simd, &compressed_padded[input_offset..input_offset + 16])
-            .swizzle_dyn_precise(shuffle)
-            .bitcast::<u32x4<S>>();
-        let indices0 = ((word0 & mask_digit0)
-            | ((word0 << 2) & mask_digit1)
-            | ((word0 << 4) & mask_digit2)
-            | ((word0 << 6) & mask_digit3))
-            .to_bytes();
+        let indices0 = unpack.indices(&compressed_padded[input_offset..input_offset + 16]);
         let (out16, _) = registers
             .low_half
             .concat_swizzle_dyn(registers.high_half, indices0.combine(indices0))
@@ -426,18 +397,67 @@ pub(crate) fn decode_radix64_simd<S: Simd>(
             input_offset * 8 + (decoded_len - out_offset) * 6 <= compressed_len * 8,
             "the packed row holds six bits for every byte the tail decodes"
         );
+        decode_radix64_simd_tail(
+            &compressed_padded[input_offset..compressed_len],
+            alphabet,
+            &mut target[out_offset..decoded_len],
+        );
     }
+}
+
+/// Scalar `Radix64` tail: decodes `target.len()` digits, six bits each, from `packed`.
+#[inline(always)]
+fn decode_radix64_simd_tail(packed: &[u8], alphabet: &Alphabet64, target: &mut [u8]) {
     let mut bit_buffer = 0u32;
     let mut bits_buffered = 0u32;
-    while out_offset < decoded_len {
-        while bits_buffered < 6 && input_offset < compressed_len {
-            bit_buffer |= u32::from(compressed_padded[input_offset]) << bits_buffered;
+    let mut input_offset = 0usize;
+    for out in target {
+        while bits_buffered < 6 && input_offset < packed.len() {
+            bit_buffer |= u32::from(packed[input_offset]) << bits_buffered;
             bits_buffered += 8;
             input_offset += 1;
         }
-        target[out_offset] = alphabet.digit_bytes[(bit_buffer & 0x3F) as usize];
+        *out = alphabet.digit_bytes[(bit_buffer & 0x3F) as usize];
         bit_buffer >>= 6;
         bits_buffered -= 6;
-        out_offset += 1;
+    }
+}
+
+/// Unpacks a 16-byte load window's first twelve packed `Radix64` bytes (sixteen 6-bit digits)
+/// into sixteen digit indices.
+#[derive(Clone, Copy)]
+struct Radix64Unpack<S: Simd> {
+    shuffle: u8x16<S>,
+    mask_digit0: u32x4<S>,
+    mask_digit1: u32x4<S>,
+    mask_digit2: u32x4<S>,
+    mask_digit3: u32x4<S>,
+}
+
+impl<S: Simd> Radix64Unpack<S> {
+    #[inline(always)]
+    fn new(simd: S) -> Self {
+        Self {
+            shuffle: u8x16::from_slice(
+                simd,
+                &[0, 1, 2, 16, 3, 4, 5, 16, 6, 7, 8, 16, 9, 10, 11, 16],
+            ),
+            mask_digit0: u32x4::splat(simd, 0x0000_003F),
+            mask_digit1: u32x4::splat(simd, 0x0000_3F00),
+            mask_digit2: u32x4::splat(simd, 0x003F_0000),
+            mask_digit3: u32x4::splat(simd, 0x3F00_0000),
+        }
+    }
+
+    #[inline(always)]
+    fn indices(self, window: &[u8]) -> u8x16<S> {
+        let word = u8x16::from_slice(self.shuffle.simd, window)
+            .swizzle_dyn_precise(self.shuffle)
+            .bitcast::<u32x4<S>>();
+        ((word & self.mask_digit0)
+            | ((word << 2) & self.mask_digit1)
+            | ((word << 4) & self.mask_digit2)
+            | ((word << 6) & self.mask_digit3))
+            .to_bytes()
     }
 }

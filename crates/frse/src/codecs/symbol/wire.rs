@@ -1,6 +1,7 @@
 //! `SymbolTable` and `SeedDictionary` wire serialization, deserialization, and strict token-stream
 //! validation for untrusted inputs.
 
+use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
 use super::decode::{read_u12_token, unpack_u12_pair};
@@ -150,10 +151,9 @@ impl SymbolTable {
 
     /// Parse and strictly validate a dictionary's wire slices without allocating decode tables.
     /// Returns `Ok(None)` when `symbol_count == 0`.
-    #[allow(clippy::type_complexity)]
     fn parse_wire_slices<'a>(
         reader: &mut WireReader<'a>,
-    ) -> Result<Option<(SymbolWidth, usize, u8, &'a [u8], &'a [u8])>, CodecError> {
+    ) -> Result<Option<WireSlices<'a>>, CodecError> {
         let symbol_count = usize::from(reader.read_u16_le()?);
         if symbol_count == 0 {
             return Ok(None);
@@ -207,22 +207,32 @@ impl SymbolTable {
         }
 
         let raw_bytes = reader.read_bytes(total_bytes)?;
-        Ok(Some((width, symbol_count, len_max, raw_lens, raw_bytes)))
+        Ok(Some(WireSlices {
+            width,
+            len_max,
+            lens: raw_lens,
+            phrases: raw_bytes,
+        }))
     }
 
     /// Strictly validate and advance past a serialized dictionary in `reader` without allocating
     /// any heap buffers. Returns the number of symbols (`0..=4096`).
     pub(crate) fn skip_wire(reader: &mut WireReader<'_>) -> Result<usize, CodecError> {
-        Ok(Self::parse_wire_slices(reader)?.map_or(0, |(_, symbol_count, _, _, _)| symbol_count))
+        Ok(Self::parse_wire_slices(reader)?.map_or(0, |slices| slices.lens.len()))
     }
 
     /// Deserialize and strictly validate a dictionary from `reader`.
     pub(crate) fn read_wire(reader: &mut WireReader<'_>) -> Result<Self, CodecError> {
-        let Some((width, symbol_count, len_max, raw_lens, raw_bytes)) =
-            Self::parse_wire_slices(reader)?
+        let Some(WireSlices {
+            width,
+            len_max,
+            lens: raw_lens,
+            phrases: raw_bytes,
+        }) = Self::parse_wire_slices(reader)?
         else {
             return Ok(Self::empty());
         };
+        let symbol_count = raw_lens.len();
         let table_capacity = symbol_table_capacity(width, symbol_count);
         let mut lens_pad = vec![0u8; table_capacity];
         lens_pad[..symbol_count].copy_from_slice(raw_lens);
@@ -272,102 +282,116 @@ impl SymbolTable {
                 detail: "Symbol residual present with empty symbol dictionary",
             });
         }
-        match self.width {
-            SymbolWidth::U8 => {
-                for row_id in 0..row_count {
-                    let expected = residual_len(row_id);
-                    let compressed =
-                        &payload[offsets[row_id] as usize..offsets[row_id + 1] as usize];
-                    if expected == 0 {
-                        if !compressed.is_empty() {
-                            return Err(CodecError::CorruptBlock {
-                                detail: "non-empty symbol payload for empty residual",
-                            });
-                        }
-                        continue;
-                    }
-                    let mut decoded = 0u64;
-                    for &code in compressed {
-                        let symbol_index = usize::from(code);
-                        if symbol_index >= symbol_count {
-                            return Err(CodecError::CorruptBlock {
-                                detail: "U8 symbol code out of dictionary bounds",
-                            });
-                        }
-                        decoded += u64::from(self.lens_pad[symbol_index]);
-                    }
-                    if decoded != expected as u64 {
-                        return Err(CodecError::CorruptBlock {
-                            detail: "symbol payload decoded length does not match row length",
-                        });
-                    }
-                }
-            }
-            SymbolWidth::U12 => {
-                if (total_tokens & 1) == 1 && (payload[payload.len() - 1] >> 4) != 0 {
+        if self.width == SymbolWidth::U12
+            && (total_tokens & 1) == 1
+            && (payload[payload.len() - 1] >> 4) != 0
+        {
+            return Err(CodecError::CorruptBlock {
+                detail: "non-zero padding nibble after trailing U12 symbol code",
+            });
+        }
+        for row_id in 0..row_count {
+            let expected = residual_len(row_id);
+            let tokens = offsets[row_id] as usize..offsets[row_id + 1] as usize;
+            if expected == 0 {
+                if !tokens.is_empty() {
                     return Err(CodecError::CorruptBlock {
-                        detail: "non-zero padding nibble after trailing U12 symbol code",
+                        detail: "non-empty symbol payload for empty residual",
                     });
                 }
-                for row_id in 0..row_count {
-                    let expected = residual_len(row_id);
-                    let mut token_index = offsets[row_id] as usize;
-                    let token_end = offsets[row_id + 1] as usize;
-                    if expected == 0 {
-                        if token_index != token_end {
-                            return Err(CodecError::CorruptBlock {
-                                detail: "non-empty symbol payload for empty residual",
-                            });
-                        }
-                        continue;
-                    }
-                    let mut decoded = 0u64;
-                    if token_index < token_end && (token_index & 1) != 0 {
-                        let code = read_u12_token(payload, token_index);
-                        if code >= symbol_count {
-                            return Err(CodecError::CorruptBlock {
-                                detail: "U12 symbol code out of dictionary bounds",
-                            });
-                        }
-                        decoded += u64::from(self.lens_pad[code]);
-                        token_index += 1;
-                    }
-                    let mut byte_offset = u12_byte_offset(token_index);
-                    while token_index + 2 <= token_end {
-                        let (code0, code1) = unpack_u12_pair([
-                            payload[byte_offset],
-                            payload[byte_offset + 1],
-                            payload[byte_offset + 2],
-                        ]);
-                        if code0 >= symbol_count || code1 >= symbol_count {
-                            return Err(CodecError::CorruptBlock {
-                                detail: "U12 symbol code out of dictionary bounds",
-                            });
-                        }
-                        decoded +=
-                            u64::from(self.lens_pad[code0]) + u64::from(self.lens_pad[code1]);
-                        byte_offset += 3;
-                        token_index += 2;
-                    }
-                    if token_index < token_end {
-                        let code = read_u12_token(payload, token_index);
-                        if code >= symbol_count {
-                            return Err(CodecError::CorruptBlock {
-                                detail: "trailing U12 symbol code out of dictionary bounds",
-                            });
-                        }
-                        decoded += u64::from(self.lens_pad[code]);
-                    }
-                    if decoded != expected as u64 {
-                        return Err(CodecError::CorruptBlock {
-                            detail: "symbol payload decoded length does not match row length",
-                        });
-                    }
-                }
+                continue;
+            }
+            let decoded = match self.width {
+                SymbolWidth::U8 => self.validate_rows_stream_u8(&payload[tokens])?,
+                SymbolWidth::U12 => self.validate_rows_stream_u12(payload, tokens)?,
+            };
+            if decoded != expected as u64 {
+                return Err(CodecError::CorruptBlock {
+                    detail: "symbol payload decoded length does not match row length",
+                });
             }
         }
         Ok(())
     }
+
+    /// Decoded length of one `U8` row's codes, rejecting codes outside the dictionary.
+    #[inline]
+    fn validate_rows_stream_u8(&self, compressed: &[u8]) -> Result<u64, CodecError> {
+        let symbol_count = usize::from(self.symbol_count);
+        let mut decoded = 0u64;
+        for &code in compressed {
+            let symbol_index = usize::from(code);
+            if symbol_index >= symbol_count {
+                return Err(CodecError::CorruptBlock {
+                    detail: "U8 symbol code out of dictionary bounds",
+                });
+            }
+            decoded += u64::from(self.lens_pad[symbol_index]);
+        }
+        Ok(decoded)
+    }
+
+    /// Decoded length of one `U12` row's `tokens` (an odd leading token, whole pairs, then an
+    /// odd trailing token), rejecting codes outside the dictionary.
+    #[inline]
+    fn validate_rows_stream_u12(
+        &self,
+        payload: &[u8],
+        tokens: Range<usize>,
+    ) -> Result<u64, CodecError> {
+        let symbol_count = usize::from(self.symbol_count);
+        let Range {
+            start: mut token_index,
+            end: token_end,
+        } = tokens;
+        let mut decoded = 0u64;
+        if token_index < token_end && (token_index & 1) != 0 {
+            let code = read_u12_token(payload, token_index);
+            if code >= symbol_count {
+                return Err(CodecError::CorruptBlock {
+                    detail: "U12 symbol code out of dictionary bounds",
+                });
+            }
+            decoded += u64::from(self.lens_pad[code]);
+            token_index += 1;
+        }
+        let mut byte_offset = u12_byte_offset(token_index);
+        while token_index + 2 <= token_end {
+            let (code0, code1) = unpack_u12_pair([
+                payload[byte_offset],
+                payload[byte_offset + 1],
+                payload[byte_offset + 2],
+            ]);
+            if code0 >= symbol_count || code1 >= symbol_count {
+                return Err(CodecError::CorruptBlock {
+                    detail: "U12 symbol code out of dictionary bounds",
+                });
+            }
+            decoded += u64::from(self.lens_pad[code0]) + u64::from(self.lens_pad[code1]);
+            byte_offset += 3;
+            token_index += 2;
+        }
+        if token_index < token_end {
+            let code = read_u12_token(payload, token_index);
+            if code >= symbol_count {
+                return Err(CodecError::CorruptBlock {
+                    detail: "trailing U12 symbol code out of dictionary bounds",
+                });
+            }
+            decoded += u64::from(self.lens_pad[code]);
+        }
+        Ok(decoded)
+    }
+}
+
+/// A serialized dictionary's validated wire slices, borrowed before any decode table exists.
+struct WireSlices<'a> {
+    width: SymbolWidth,
+    len_max: u8,
+    /// One phrase length per symbol, so its length is the symbol count.
+    lens: &'a [u8],
+    /// Every phrase's bytes, back to back.
+    phrases: &'a [u8],
 }
 
 #[cfg(test)]

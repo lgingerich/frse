@@ -92,6 +92,63 @@ fn emit_four_tokens_128_simd<S: Simd, const N: usize>(
     out_offset + usize::from(lens[codes[3]] & 31)
 }
 
+/// The payload bytes holding the whole 4-token quads of `token_start..token_end` (plus the two
+/// bytes a final 8-byte quad load reads), clamped to the padded payload.
+#[inline(always)]
+fn u12_quad_stream(payload: &[u8], token_start: usize, token_end: usize) -> &[u8] {
+    let quad_count = (token_end - token_start) / 4;
+    if quad_count == 0 {
+        return &[];
+    }
+    let byte_start = u12_byte_offset(token_start);
+    let byte_end = (byte_start + quad_count * 6 + 2).min(payload.len());
+    &payload[byte_start..byte_end]
+}
+
+/// Each quarter's next `W`-byte input chunk at its offset, or `None` once any quarter has fewer
+/// than `W` bytes left (all four lookups run, as in a tuple of `get`s).
+#[inline(always)]
+fn four_quarter_chunks<const W: usize>(
+    streams: [&[u8]; 4],
+    offsets: [usize; 4],
+) -> Option<[&[u8; W]; 4]> {
+    let chunk = |quarter: usize| {
+        streams[quarter]
+            .get(offsets[quarter]..)
+            .and_then(|slice| slice.first_chunk::<W>())
+    };
+    match (chunk(0), chunk(1), chunk(2), chunk(3)) {
+        (Some(chunk0), Some(chunk1), Some(chunk2), Some(chunk3)) => {
+            Some([chunk0, chunk1, chunk2, chunk3])
+        }
+        _ => None,
+    }
+}
+
+/// Each quarter's 128-byte output window at its offset, or `None` once any quarter has fewer
+/// than 128 bytes left.
+#[inline(always)]
+fn four_quarter_windows(
+    [out0, out1, out2, out3]: [&mut [u8]; 4],
+    [offset0, offset1, offset2, offset3]: [usize; 4],
+) -> Option<[&mut [u8; 128]; 4]> {
+    match (
+        out0.get_mut(offset0..)
+            .and_then(|slice| slice.first_chunk_mut::<128>()),
+        out1.get_mut(offset1..)
+            .and_then(|slice| slice.first_chunk_mut::<128>()),
+        out2.get_mut(offset2..)
+            .and_then(|slice| slice.first_chunk_mut::<128>()),
+        out3.get_mut(offset3..)
+            .and_then(|slice| slice.first_chunk_mut::<128>()),
+    ) {
+        (Some(window0), Some(window1), Some(window2), Some(window3)) => {
+            Some([window0, window1, window2, window3])
+        }
+        _ => None,
+    }
+}
+
 /// Emit 4 phrases per quarter across four disjoint 128B windows, interleaving token-by-token
 /// across all four quarters for 4-way address-generation ILP with zero per-token bounds checks.
 #[inline(always)]
@@ -163,6 +220,7 @@ impl SymbolTable {
                 detail: "symbol payload decoded length does not match row length",
             });
         }
+        let target = &mut target[..expected_len];
         let mut position = 0usize;
         match self.width {
             SymbolWidth::U8 => {
@@ -173,76 +231,78 @@ impl SymbolTable {
                             detail: "U8 symbol code out of dictionary bounds",
                         });
                     }
-                    let phrase = self.phrase(symbol_index);
-                    if phrase.len() > expected_len - position {
-                        return Err(CodecError::CorruptBlock {
-                            detail: "symbol payload decoded length does not match row length",
-                        });
-                    }
-                    target[position..position + phrase.len()].copy_from_slice(phrase);
-                    position += phrase.len();
+                    self.decode_checked_phrase(symbol_index, target, &mut position)?;
                 }
             }
-            SymbolWidth::U12 => {
-                if compressed.len() % 3 == 1 {
-                    return Err(CodecError::CorruptBlock {
-                        detail: "invalid byte length in U12 symbol payload",
-                    });
-                }
-                let (triples, remainder) = compressed.as_chunks::<3>();
-                for triple in triples {
-                    let (code0, code1) = unpack_u12_pair(*triple);
-                    if code0 >= symbol_count || code1 >= symbol_count {
-                        return Err(CodecError::CorruptBlock {
-                            detail: "U12 symbol code out of dictionary bounds",
-                        });
-                    }
-                    let phrase0 = self.phrase(code0);
-                    if phrase0.len() > expected_len - position {
-                        return Err(CodecError::CorruptBlock {
-                            detail: "symbol payload decoded length does not match row length",
-                        });
-                    }
-                    target[position..position + phrase0.len()].copy_from_slice(phrase0);
-                    position += phrase0.len();
-                    let phrase1 = self.phrase(code1);
-                    if phrase1.len() > expected_len - position {
-                        return Err(CodecError::CorruptBlock {
-                            detail: "symbol payload decoded length does not match row length",
-                        });
-                    }
-                    target[position..position + phrase1.len()].copy_from_slice(phrase1);
-                    position += phrase1.len();
-                }
-                if remainder.len() == 2 {
-                    if remainder[1] >> 4 != 0 {
-                        return Err(CodecError::CorruptBlock {
-                            detail: "non-zero padding nibble after trailing U12 symbol code",
-                        });
-                    }
-                    let code0 =
-                        usize::from(remainder[0]) | ((usize::from(remainder[1]) & 0x0F) << 8);
-                    if code0 >= symbol_count {
-                        return Err(CodecError::CorruptBlock {
-                            detail: "trailing U12 symbol code out of dictionary bounds",
-                        });
-                    }
-                    let phrase0 = self.phrase(code0);
-                    if phrase0.len() > expected_len - position {
-                        return Err(CodecError::CorruptBlock {
-                            detail: "symbol payload decoded length does not match row length",
-                        });
-                    }
-                    target[position..position + phrase0.len()].copy_from_slice(phrase0);
-                    position += phrase0.len();
-                }
-            }
+            SymbolWidth::U12 => self.decode_checked_u12(compressed, target, &mut position)?,
         }
         if position != expected_len {
             return Err(CodecError::CorruptBlock {
                 detail: "symbol payload decoded length does not match row length",
             });
         }
+        Ok(())
+    }
+
+    /// [`Self::decode_checked`] for `U12` codes: validated code pairs, then an optional trailing
+    /// code whose padding nibble must be zero.
+    fn decode_checked_u12(
+        &self,
+        compressed: &[u8],
+        target: &mut [u8],
+        position: &mut usize,
+    ) -> Result<(), CodecError> {
+        let symbol_count = usize::from(self.symbol_count);
+        if compressed.len() % 3 == 1 {
+            return Err(CodecError::CorruptBlock {
+                detail: "invalid byte length in U12 symbol payload",
+            });
+        }
+        let (triples, remainder) = compressed.as_chunks::<3>();
+        for triple in triples {
+            let (code0, code1) = unpack_u12_pair(*triple);
+            if code0 >= symbol_count || code1 >= symbol_count {
+                return Err(CodecError::CorruptBlock {
+                    detail: "U12 symbol code out of dictionary bounds",
+                });
+            }
+            self.decode_checked_phrase(code0, target, position)?;
+            self.decode_checked_phrase(code1, target, position)?;
+        }
+        if remainder.len() == 2 {
+            if remainder[1] >> 4 != 0 {
+                return Err(CodecError::CorruptBlock {
+                    detail: "non-zero padding nibble after trailing U12 symbol code",
+                });
+            }
+            let code0 = usize::from(remainder[0]) | ((usize::from(remainder[1]) & 0x0F) << 8);
+            if code0 >= symbol_count {
+                return Err(CodecError::CorruptBlock {
+                    detail: "trailing U12 symbol code out of dictionary bounds",
+                });
+            }
+            self.decode_checked_phrase(code0, target, position)?;
+        }
+        Ok(())
+    }
+
+    /// Copies in-bounds symbol `code`'s phrase to `target[*position..]` and advances `position`,
+    /// rejecting a phrase that would run past `target` (the row's expected length).
+    #[inline]
+    fn decode_checked_phrase(
+        &self,
+        code: usize,
+        target: &mut [u8],
+        position: &mut usize,
+    ) -> Result<(), CodecError> {
+        let phrase = self.phrase(code);
+        if phrase.len() > target.len() - *position {
+            return Err(CodecError::CorruptBlock {
+                detail: "symbol payload decoded length does not match row length",
+            });
+        }
+        target[*position..*position + phrase.len()].copy_from_slice(phrase);
+        *position += phrase.len();
         Ok(())
     }
 
@@ -569,33 +629,18 @@ impl SymbolTable {
 
         // Batch 4 tokens per quarter into a proven 128B output window so LLVM elides every
         // per-token table and slice bounds check in safe Rust.
-        while let (Some(chunk0), Some(chunk1), Some(chunk2), Some(chunk3)) = (
-            compressed0
-                .get(input_offset0..)
-                .and_then(|slice| slice.first_chunk::<4>()),
-            compressed1
-                .get(input_offset1..)
-                .and_then(|slice| slice.first_chunk::<4>()),
-            compressed2
-                .get(input_offset2..)
-                .and_then(|slice| slice.first_chunk::<4>()),
-            compressed3
-                .get(input_offset3..)
-                .and_then(|slice| slice.first_chunk::<4>()),
+        while let Some([chunk0, chunk1, chunk2, chunk3]) = four_quarter_chunks::<4>(
+            [compressed0, compressed1, compressed2, compressed3],
+            [input_offset0, input_offset1, input_offset2, input_offset3],
         ) {
-            let (Some(window0), Some(window1), Some(window2), Some(window3)) = (
-                quarter_out0
-                    .get_mut(out_offset0..)
-                    .and_then(|slice| slice.first_chunk_mut::<128>()),
-                quarter_out1
-                    .get_mut(out_offset1..)
-                    .and_then(|slice| slice.first_chunk_mut::<128>()),
-                quarter_out2
-                    .get_mut(out_offset2..)
-                    .and_then(|slice| slice.first_chunk_mut::<128>()),
-                quarter_out3
-                    .get_mut(out_offset3..)
-                    .and_then(|slice| slice.first_chunk_mut::<128>()),
+            let Some([window0, window1, window2, window3]) = four_quarter_windows(
+                [
+                    &mut *quarter_out0,
+                    &mut *quarter_out1,
+                    &mut *quarter_out2,
+                    &mut *quarter_out3,
+                ],
+                [out_offset0, out_offset1, out_offset2, out_offset3],
             ) else {
                 break;
             };
@@ -622,30 +667,14 @@ impl SymbolTable {
             input_offset3 += 4;
         }
 
-        self.finish_u8_quarter(
-            simd,
-            &compressed0[input_offset0..],
-            quarter_out0,
-            out_offset0,
-        );
-        self.finish_u8_quarter(
-            simd,
-            &compressed1[input_offset1..],
-            quarter_out1,
-            out_offset1,
-        );
-        self.finish_u8_quarter(
-            simd,
-            &compressed2[input_offset2..],
-            quarter_out2,
-            out_offset2,
-        );
-        self.finish_u8_quarter(
-            simd,
-            &compressed3[input_offset3..],
-            quarter_out3,
-            out_offset3,
-        );
+        for (compressed, quarter_out, input_offset, out_offset) in [
+            (compressed0, quarter_out0, input_offset0, out_offset0),
+            (compressed1, quarter_out1, input_offset1, out_offset1),
+            (compressed2, quarter_out2, input_offset2, out_offset2),
+            (compressed3, quarter_out3, input_offset3, out_offset3),
+        ] {
+            self.finish_u8_quarter(simd, &compressed[input_offset..], quarter_out, out_offset);
+        }
     }
 
     /// Flat 4-quarter continuous `U12` decoder using branchless 64-bit word unpacking
@@ -690,51 +719,26 @@ impl SymbolTable {
             (token_start3 & 1) * 4,
         );
 
-        let payload_window = |token_start: usize, token_end: usize| -> &[u8] {
-            let quad_count = (token_end - token_start) / 4;
-            if quad_count == 0 {
-                return &[];
-            }
-            let byte_start = u12_byte_offset(token_start);
-            let byte_end = (byte_start + quad_count * 6 + 2).min(payload.len());
-            &payload[byte_start..byte_end]
-        };
-
-        let stream0 = payload_window(token_start0, token_end0);
-        let stream1 = payload_window(token_start1, token_end1);
-        let stream2 = payload_window(token_start2, token_end2);
-        let stream3 = payload_window(token_start3, token_end3);
+        let stream0 = u12_quad_stream(payload, token_start0, token_end0);
+        let stream1 = u12_quad_stream(payload, token_start1, token_end1);
+        let stream2 = u12_quad_stream(payload, token_start2, token_end2);
+        let stream3 = u12_quad_stream(payload, token_start3, token_end3);
         let (mut byte0, mut byte1, mut byte2, mut byte3) = (0usize, 0usize, 0usize, 0usize);
         let (mut out_offset0, mut out_offset1, mut out_offset2, mut out_offset3) =
             (0usize, 0usize, 0usize, 0usize);
 
-        while let (Some(chunk0), Some(chunk1), Some(chunk2), Some(chunk3)) = (
-            stream0
-                .get(byte0..)
-                .and_then(|slice| slice.first_chunk::<8>()),
-            stream1
-                .get(byte1..)
-                .and_then(|slice| slice.first_chunk::<8>()),
-            stream2
-                .get(byte2..)
-                .and_then(|slice| slice.first_chunk::<8>()),
-            stream3
-                .get(byte3..)
-                .and_then(|slice| slice.first_chunk::<8>()),
+        while let Some([chunk0, chunk1, chunk2, chunk3]) = four_quarter_chunks::<8>(
+            [stream0, stream1, stream2, stream3],
+            [byte0, byte1, byte2, byte3],
         ) {
-            let (Some(window0), Some(window1), Some(window2), Some(window3)) = (
-                quarter_out0
-                    .get_mut(out_offset0..)
-                    .and_then(|slice| slice.first_chunk_mut::<128>()),
-                quarter_out1
-                    .get_mut(out_offset1..)
-                    .and_then(|slice| slice.first_chunk_mut::<128>()),
-                quarter_out2
-                    .get_mut(out_offset2..)
-                    .and_then(|slice| slice.first_chunk_mut::<128>()),
-                quarter_out3
-                    .get_mut(out_offset3..)
-                    .and_then(|slice| slice.first_chunk_mut::<128>()),
+            let Some([window0, window1, window2, window3]) = four_quarter_windows(
+                [
+                    &mut *quarter_out0,
+                    &mut *quarter_out1,
+                    &mut *quarter_out2,
+                    &mut *quarter_out3,
+                ],
+                [out_offset0, out_offset1, out_offset2, out_offset3],
             ) else {
                 break;
             };
@@ -764,34 +768,20 @@ impl SymbolTable {
         // Exact division: every lane advanced from 0 in whole 6-byte quads (4 tokens). Not
         // asserted: an assert here, or a shared quad counter, shifts code layout and cost ~18%
         // on the unrelated 7_Utf8Multibyte `starts_with` benchmark.
-        self.finish_u12_quarter_tier::<S, N>(
-            simd,
-            payload,
-            token_start0 + (byte0 / 6) * 4..token_end0,
-            quarter_out0,
-            out_offset0,
-        );
-        self.finish_u12_quarter_tier::<S, N>(
-            simd,
-            payload,
-            token_start1 + (byte1 / 6) * 4..token_end1,
-            quarter_out1,
-            out_offset1,
-        );
-        self.finish_u12_quarter_tier::<S, N>(
-            simd,
-            payload,
-            token_start2 + (byte2 / 6) * 4..token_end2,
-            quarter_out2,
-            out_offset2,
-        );
-        self.finish_u12_quarter_tier::<S, N>(
-            simd,
-            payload,
-            token_start3 + (byte3 / 6) * 4..token_end3,
-            quarter_out3,
-            out_offset3,
-        );
+        for (tokens, quarter_out, byte, out_offset) in [
+            (token_start0..token_end0, quarter_out0, byte0, out_offset0),
+            (token_start1..token_end1, quarter_out1, byte1, out_offset1),
+            (token_start2..token_end2, quarter_out2, byte2, out_offset2),
+            (token_start3..token_end3, quarter_out3, byte3, out_offset3),
+        ] {
+            self.finish_u12_quarter_tier::<S, N>(
+                simd,
+                payload,
+                tokens.start + (byte / 6) * 4..tokens.end,
+                quarter_out,
+                out_offset,
+            );
+        }
     }
 
     #[inline(always)]

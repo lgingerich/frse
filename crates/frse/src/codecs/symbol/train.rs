@@ -205,6 +205,17 @@ pub(crate) struct SymbolTrainScratch {
 }
 
 impl SymbolTrainScratch {
+    /// The final table of the trained `U8` stage (`u8_bytes`, `u8_slices`, `u8_usage`).
+    fn u8_table(&self) -> (Arc<SymbolTable>, SymbolEncoder) {
+        build_final_table_slice(
+            &self.u8_bytes,
+            &self.u8_slices,
+            &self.u8_usage,
+            SymbolWidth::U8,
+            None,
+        )
+    }
+
     pub(crate) fn new() -> Self {
         Self {
             index: PhraseIndex::with_buckets(2048),
@@ -366,15 +377,7 @@ impl SymbolTable {
         );
         let train_samples = &split_sample.train;
         let train_scale = (total_raw as f64) / (split_sample.train_bytes as f64);
-        let (eval_samples, eval_scale, has_holdout) = if split_sample.validation_bytes > 0 {
-            (
-                split_sample.validation.as_slice(),
-                (total_raw as f64) / (split_sample.validation_bytes as f64),
-                true,
-            )
-        } else {
-            (train_samples.as_slice(), train_scale, false)
-        };
+        let (eval_samples, eval_scale, has_holdout) = split_sample.eval_samples(total_raw);
         let u8_pool_capacity = (distinct_bytes + 512).min(768);
         let train_context = TrainContext {
             train_samples,
@@ -399,13 +402,7 @@ impl SymbolTable {
             let Some(u8_total_estimate) =
                 train_u8_stage(symbol_scratch, &train_context, u8_pool_capacity, allow_u12)
             else {
-                return build_final_table_slice(
-                    &symbol_scratch.u8_bytes,
-                    &symbol_scratch.u8_slices,
-                    &symbol_scratch.u8_usage,
-                    SymbolWidth::U8,
-                    None,
-                );
+                return symbol_scratch.u8_table();
             };
 
             // Stage 2: Train a dedicated `U12` table cleanly from single bytes and accept it iff
@@ -432,13 +429,7 @@ impl SymbolTable {
                     missing_singles,
                 )
             } else {
-                build_final_table_slice(
-                    &symbol_scratch.u8_bytes,
-                    &symbol_scratch.u8_slices,
-                    &symbol_scratch.u8_usage,
-                    SymbolWidth::U8,
-                    None,
-                )
+                symbol_scratch.u8_table()
             }
         })
     }
@@ -659,6 +650,24 @@ struct TrainingSplit<'a> {
 }
 
 impl<'a> TrainingSplit<'a> {
+    /// The samples that judge candidate tables, their raw-byte scale up to `total_raw`, and
+    /// whether they are a disjoint holdout (else the training samples judge themselves).
+    fn eval_samples(&self, total_raw: usize) -> (&[&'a [u8]], f64, bool) {
+        if self.validation_bytes > 0 {
+            (
+                self.validation.as_slice(),
+                (total_raw as f64) / f64::from(self.validation_bytes),
+                true,
+            )
+        } else {
+            (
+                self.train.as_slice(),
+                (total_raw as f64) / f64::from(self.train_bytes),
+                false,
+            )
+        }
+    }
+
     fn total_bytes(&self) -> usize {
         self.train_bytes as usize + self.validation_bytes as usize
     }
@@ -696,6 +705,18 @@ impl<'a> SampleCollector<'a> {
     /// Record one row's initial bounded (`<= TRAINING_SAMPLE_CHUNK_BYTES_MAX`) tile into `split`,
     /// remembering long rows for optional round-robin tiling.
     #[inline]
+    /// Samples every `stride`-th non-empty `extra` row's first tile until `hard_capacity` bytes.
+    fn take_extra_row_tiles(&mut self, extra: &[&'a [u8]], stride: usize, hard_capacity: usize) {
+        for &slice in extra.iter().step_by(stride) {
+            if !slice.is_empty() {
+                self.take_initial_row_tile(slice);
+                if self.total_bytes() >= hard_capacity {
+                    break;
+                }
+            }
+        }
+    }
+
     fn take_initial_row_tile(&mut self, row: &'a [u8]) {
         let current_taken = self.taken as usize;
         self.taken += 1;
@@ -815,6 +836,23 @@ fn sample_rows_strided<'a, R: RowSource<'a>>(
     }
 }
 
+/// Training sample byte budget for `rounds` training rounds over a `total_raw`-byte block.
+fn training_sample_budget(rounds: u8, total_raw: usize) -> usize {
+    match rounds {
+        0..=1 => 6 * 1024,
+        2 => 10 * 1024,
+        3 => 16 * 1024,
+        4 => {
+            if total_raw >= 256 * 1024 {
+                32 * 1024
+            } else {
+                18 * 1024
+            }
+        }
+        _ => 48 * 1024,
+    }
+}
+
 /// Collect a chunk-aware coprime-strided training sample plus a strictly disjoint out-of-sample
 /// validation split whenever `allow_u12` is active and training subsamples the target block.
 fn collect_training_and_validation_samples<'a, R: RowSource<'a>>(
@@ -827,19 +865,7 @@ fn collect_training_and_validation_samples<'a, R: RowSource<'a>>(
 ) -> TrainingSplit<'a> {
     let scanned_raw = u64_to_usize(scan.scanned_raw);
     let valid_nonempty = u64_to_usize(scan.valid_nonempty);
-    let train_budget = match rounds {
-        0..=1 => 6 * 1024,
-        2 => 10 * 1024,
-        3 => 16 * 1024,
-        4 => {
-            if total_raw >= 256 * 1024 {
-                32 * 1024
-            } else {
-                18 * 1024
-            }
-        }
-        _ => 48 * 1024,
-    };
+    let train_budget = training_sample_budget(rounds, total_raw);
     let needs_generalization = total_raw > scanned_raw || scanned_raw > train_budget;
     let want_value =
         allow_u12 && needs_generalization && (valid_nonempty >= 6 || scanned_raw >= 4 * 1024);
@@ -895,18 +921,8 @@ fn collect_training_and_validation_samples<'a, R: RowSource<'a>>(
         &mut collector,
     );
 
-    if collector.total_bytes() < hard_capacity && !extra.is_empty() {
-        let mut extra_index = 0usize;
-        while extra_index < extra.len() {
-            let slice = extra[extra_index];
-            if !slice.is_empty() {
-                collector.take_initial_row_tile(slice);
-                if collector.total_bytes() >= hard_capacity {
-                    break;
-                }
-            }
-            extra_index += stride;
-        }
+    if collector.total_bytes() < hard_capacity {
+        collector.take_extra_row_tiles(extra, stride, hard_capacity);
     }
 
     if collector.total_bytes() < combined_budget && !collector.long_rows.is_empty() {
@@ -1058,6 +1074,43 @@ fn run_generation_round(
     push_round_candidates(scratch, keep_count_min, merge_count_min);
 
     // Build next generation starting with mandatory single bytes.
+    run_generation_round_seed_singles(scratch, single_code, present_bytes);
+
+    let mut new_merges = 0usize;
+    while scratch.next_slices.len() < params.round_capacity as usize {
+        let Some(top) = scratch.heap.pop() else {
+            break;
+        };
+        match top.kind {
+            CandidateKind::Single(first) => {
+                scratch.run_generation_round_keep_single(first, top.gain, &params, keep_count_min);
+            }
+            CandidateKind::Pair(first, second, slot) => {
+                let pair = PairCandidate {
+                    first,
+                    second,
+                    slot,
+                    gain: top.gain,
+                };
+                if scratch.run_generation_round_keep_pair(pair, &params, merge_count_min) {
+                    new_merges += 1;
+                }
+            }
+        }
+    }
+
+    std::mem::swap(&mut scratch.table_bytes, &mut scratch.next_bytes);
+    std::mem::swap(&mut scratch.symbol_slices, &mut scratch.next_slices);
+    new_merges
+}
+
+/// Seeds the next generation with one single-byte phrase per present byte, recording each
+/// byte's new id in `single_code`.
+fn run_generation_round_seed_singles(
+    scratch: &mut SymbolTrainScratch,
+    single_code: &mut [u16; 256],
+    present_bytes: &[u8],
+) {
     scratch.next_bytes.clear();
     scratch.next_slices.clear();
     scratch.dedup.clear();
@@ -1077,123 +1130,148 @@ fn run_generation_round(
             "single bytes go first into a cleared set, and present_bytes has no duplicates"
         );
     }
-
-    let mut new_merges = 0usize;
-    let SymbolTrainScratch {
-        table_bytes,
-        symbol_slices,
-        next_bytes,
-        next_slices,
-        symbol_counts,
-        pair_counts,
-        dedup,
-        heap,
-        ..
-    } = scratch;
-
-    while next_slices.len() < params.round_capacity as usize {
-        let Some(top) = heap.pop() else {
-            break;
-        };
-        match top.kind {
-            CandidateKind::Single(first) => {
-                let live_count = symbol_counts[usize::from(first)];
-                if live_count < keep_count_min {
-                    continue;
-                }
-                let first_span = symbol_slices[usize::from(first)];
-                let first_len = first_span.len();
-                let live_gain = u64::from(live_count) * (first_len as u64 - 1);
-                if live_gain < top.gain {
-                    heap.push(HeapCandidate {
-                        gain: live_gain,
-                        kind: top.kind,
-                    });
-                    continue;
-                }
-                if params.is_final_round
-                    && ((live_count as f64) * params.scale * ((first_len as f64) - 1.2)
-                        <= ((1 + first_len) as f64) * 1.2)
-                {
-                    continue;
-                }
-                let first_slice = first_span.bytes(table_bytes);
-                let hash = fnv64_parts(&[first_slice]);
-                // A phrase already kept this round (e.g. produced by an earlier merge) is not
-                // added twice, so a `false` (duplicate) result is intentionally ignored.
-                let _ =
-                    dedup.insert_if_new(hash, &[first_slice], first_len, next_bytes, next_slices);
-            }
-            CandidateKind::Pair(first, second, slot) => {
-                let live_count = pair_counts[slot as usize];
-                if live_count < merge_count_min {
-                    continue;
-                }
-                let first_span = symbol_slices[usize::from(first)];
-                let second_span = symbol_slices[usize::from(second)];
-                let merged_len = first_span.len() + second_span.len();
-                let live_gain = u64::from(live_count) * (merged_len as u64 - 1);
-                if live_gain < top.gain {
-                    heap.push(HeapCandidate {
-                        gain: live_gain,
-                        kind: top.kind,
-                    });
-                    continue;
-                }
-                // `live_count >= merge_count_min` (2) here, so `live_count - 1` cannot underflow.
-                if params.is_final_round
-                    && (((live_count - 1) as f64) * params.scale * 1.5 <= (1 + merged_len) as f64)
-                {
-                    continue;
-                }
-                let first_slice = first_span.bytes(table_bytes);
-                let second_slice = second_span.bytes(table_bytes);
-                let hash = fnv64_parts(&[first_slice, second_slice]);
-                if dedup.insert_if_new(
-                    hash,
-                    &[first_slice, second_slice],
-                    merged_len,
-                    next_bytes,
-                    next_slices,
-                ) {
-                    // Heuristic remaining-count estimate: one occurrence can sit in two merged
-                    // pairs (as left and as right element), so the subtractions can exceed the
-                    // count; saturating at 0 ("no occurrences left") is the intended floor.
-                    symbol_counts[usize::from(first)] =
-                        symbol_counts[usize::from(first)].saturating_sub(live_count);
-                    symbol_counts[usize::from(second)] =
-                        symbol_counts[usize::from(second)].saturating_sub(live_count);
-                    new_merges += 1;
-                }
-            }
-        }
-    }
-
-    std::mem::swap(table_bytes, next_bytes);
-    std::mem::swap(symbol_slices, next_slices);
-    new_merges
 }
 
-fn measure_wide_candidate(
-    scratch: &mut SymbolTrainScratch,
-    context: &TrainContext<'_>,
-    single_code: &[u16; 256],
-) -> (Vec<usize>, usize) {
-    let TrainContext {
-        train_samples,
-        train_scale,
-        eval_samples,
-        eval_scale,
-        has_holdout,
-        ..
-    } = *context;
-    let train_tokens_wide = count_train_usage(scratch, train_samples, single_code);
+/// A popped pair-merge heap candidate: the two symbols, their pair-count slot, and the gain it
+/// was pushed with.
+#[derive(Clone, Copy)]
+struct PairCandidate {
+    first: u16,
+    second: u16,
+    slot: u32,
+    gain: u64,
+}
 
+impl SymbolTrainScratch {
+    /// Keeps single symbol `first` in the next generation if its live count still earns its
+    /// `gain` (else re-queues it at its live gain) and, in the final round, pays for its wire
+    /// cost.
+    fn run_generation_round_keep_single(
+        &mut self,
+        first: u16,
+        gain: u64,
+        params: &TrainingRoundParams,
+        keep_count_min: u32,
+    ) {
+        let Self {
+            table_bytes,
+            symbol_slices,
+            next_bytes,
+            next_slices,
+            symbol_counts,
+            dedup,
+            heap,
+            ..
+        } = self;
+        let live_count = symbol_counts[usize::from(first)];
+        if live_count < keep_count_min {
+            return;
+        }
+        let first_span = symbol_slices[usize::from(first)];
+        let first_len = first_span.len();
+        let live_gain = u64::from(live_count) * (first_len as u64 - 1);
+        if live_gain < gain {
+            heap.push(HeapCandidate {
+                gain: live_gain,
+                kind: CandidateKind::Single(first),
+            });
+            return;
+        }
+        if params.is_final_round
+            && ((live_count as f64) * params.scale * ((first_len as f64) - 1.2)
+                <= ((1 + first_len) as f64) * 1.2)
+        {
+            return;
+        }
+        let first_slice = first_span.bytes(table_bytes);
+        let hash = fnv64_parts(&[first_slice]);
+        // A phrase already kept this round (e.g. produced by an earlier merge) is not
+        // added twice, so a `false` (duplicate) result is intentionally ignored.
+        let _ = dedup.insert_if_new(hash, &[first_slice], first_len, next_bytes, next_slices);
+    }
+
+    /// Merges `pair` into the next generation if its live count still earns its gain (else
+    /// re-queues it at its live gain) and, in the final round, pays for its wire cost. Returns
+    /// whether a new phrase was added.
+    fn run_generation_round_keep_pair(
+        &mut self,
+        pair: PairCandidate,
+        params: &TrainingRoundParams,
+        merge_count_min: u32,
+    ) -> bool {
+        let Self {
+            table_bytes,
+            symbol_slices,
+            next_bytes,
+            next_slices,
+            symbol_counts,
+            pair_counts,
+            dedup,
+            heap,
+            ..
+        } = self;
+        let PairCandidate {
+            first,
+            second,
+            slot,
+            gain,
+        } = pair;
+        let live_count = pair_counts[slot as usize];
+        if live_count < merge_count_min {
+            return false;
+        }
+        let first_span = symbol_slices[usize::from(first)];
+        let second_span = symbol_slices[usize::from(second)];
+        let merged_len = first_span.len() + second_span.len();
+        let live_gain = u64::from(live_count) * (merged_len as u64 - 1);
+        if live_gain < gain {
+            heap.push(HeapCandidate {
+                gain: live_gain,
+                kind: CandidateKind::Pair(first, second, slot),
+            });
+            return false;
+        }
+        // `live_count >= merge_count_min` (2) here, so `live_count - 1` cannot underflow.
+        if params.is_final_round
+            && (((live_count - 1) as f64) * params.scale * 1.5 <= (1 + merged_len) as f64)
+        {
+            return false;
+        }
+        let first_slice = first_span.bytes(table_bytes);
+        let second_slice = second_span.bytes(table_bytes);
+        let hash = fnv64_parts(&[first_slice, second_slice]);
+        if dedup.insert_if_new(
+            hash,
+            &[first_slice, second_slice],
+            merged_len,
+            next_bytes,
+            next_slices,
+        ) {
+            // Heuristic remaining-count estimate: one occurrence can sit in two merged
+            // pairs (as left and as right element), so the subtractions can exceed the
+            // count; saturating at 0 ("no occurrences left") is the intended floor.
+            symbol_counts[usize::from(first)] =
+                symbol_counts[usize::from(first)].saturating_sub(live_count);
+            symbol_counts[usize::from(second)] =
+                symbol_counts[usize::from(second)].saturating_sub(live_count);
+            return true;
+        }
+        false
+    }
+}
+
+/// The wide candidate's symbols worth keeping, judged on training usage only (zero validation
+/// leakage).
+fn measure_wide_candidate_active(
+    scratch: &SymbolTrainScratch,
+    train_scale: f64,
+    has_holdout: bool,
+) -> Vec<usize> {
     // Prune `active_wide_symbols` strictly using `train_usage` (zero validation leakage):
     // when subsampling (`has_holdout`), apply Good-Turing shrinkage for pair-merge selection bias
     // and require each kept phrase's expected incremental savings to exceed its `1 + phrase_len`
     // dictionary wire cost.
-    let active_wide_symbols: Vec<usize> = (0..scratch.symbol_slices.len())
+    (0..scratch.symbol_slices.len())
         .filter(|&symbol_index| {
             let phrase_len = scratch.symbol_slices[symbol_index].len();
             if phrase_len == 1 {
@@ -1220,7 +1298,25 @@ fn measure_wide_candidate(
             };
             hits >= hits_min && expected_hits * gain_per_hit > (1 + phrase_len) as f64
         })
-        .collect();
+        .collect()
+}
+
+fn measure_wide_candidate(
+    scratch: &mut SymbolTrainScratch,
+    context: &TrainContext<'_>,
+    single_code: &[u16; 256],
+) -> (Vec<usize>, usize) {
+    let TrainContext {
+        train_samples,
+        train_scale,
+        eval_samples,
+        eval_scale,
+        has_holdout,
+        ..
+    } = *context;
+    let train_tokens_wide = count_train_usage(scratch, train_samples, single_code);
+
+    let active_wide_symbols = measure_wide_candidate_active(scratch, train_scale, has_holdout);
 
     let wide_symbol_table_bytes: usize = 4 + active_wide_symbols
         .iter()

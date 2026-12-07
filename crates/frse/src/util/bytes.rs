@@ -256,7 +256,6 @@ fn find_substring_two_way<N: ByteNormalizer>(haystack: &[u8], needle: &[u8]) -> 
         needle_len <= haystack.len(),
         "callers reject needles longer than the haystack"
     );
-    let position_max = haystack.len() - needle_len;
     let (split_forward, period_forward) = two_way_suffix_max::<N>(needle, false);
     let (split_reverse, period_reverse) = two_way_suffix_max::<N>(needle, true);
     let (split, period) = if split_forward > split_reverse {
@@ -268,60 +267,86 @@ fn find_substring_two_way<N: ByteNormalizer>(haystack: &[u8], needle: &[u8]) -> 
     let prefix_periodic =
         (0..split).all(|index| N::normalize(needle[index]) == N::normalize(needle[period + index]));
     if prefix_periodic {
-        let mut position = 0usize;
-        let mut memory = 0usize;
-        while position <= position_max {
-            let mut right_index = split.max(memory);
-            while right_index < needle_len
-                && N::normalize(needle[right_index])
-                    == N::normalize(haystack[position + right_index])
-            {
-                right_index += 1;
-            }
-            if right_index < needle_len {
-                position += right_index - split + 1;
-                memory = 0;
-            } else {
-                let mut left_index = split;
-                while left_index > memory
-                    && N::normalize(needle[left_index - 1])
-                        == N::normalize(haystack[position + left_index - 1])
-                {
-                    left_index -= 1;
-                }
-                if left_index <= memory {
-                    return Some(position);
-                }
-                position += period;
-                memory = needle_len - period;
-            }
-        }
+        find_substring_two_way_periodic::<N>(haystack, needle, split, period)
     } else {
-        let shift = split.max(needle_len - split) + 1;
-        let mut position = 0usize;
-        while position <= position_max {
-            let mut right_index = split;
-            while right_index < needle_len
-                && N::normalize(needle[right_index])
-                    == N::normalize(haystack[position + right_index])
+        find_substring_two_way_aperiodic::<N>(haystack, needle, split)
+    }
+}
+
+/// Two-Way search for a needle whose left half repeats with `period`: after a full match
+/// attempt, `memory` remembers the needle prefix already known to match at the next position.
+#[inline(always)]
+fn find_substring_two_way_periodic<N: ByteNormalizer>(
+    haystack: &[u8],
+    needle: &[u8],
+    split: usize,
+    period: usize,
+) -> Option<usize> {
+    let needle_len = needle.len();
+    let position_max = haystack.len() - needle_len;
+    let mut position = 0usize;
+    let mut memory = 0usize;
+    while position <= position_max {
+        let mut right_index = split.max(memory);
+        while right_index < needle_len
+            && N::normalize(needle[right_index]) == N::normalize(haystack[position + right_index])
+        {
+            right_index += 1;
+        }
+        if right_index < needle_len {
+            position += right_index - split + 1;
+            memory = 0;
+        } else {
+            let mut left_index = split;
+            while left_index > memory
+                && N::normalize(needle[left_index - 1])
+                    == N::normalize(haystack[position + left_index - 1])
             {
-                right_index += 1;
+                left_index -= 1;
             }
-            if right_index < needle_len {
-                position += right_index - split + 1;
-            } else {
-                let mut left_index = split;
-                while left_index > 0
-                    && N::normalize(needle[left_index - 1])
-                        == N::normalize(haystack[position + left_index - 1])
-                {
-                    left_index -= 1;
-                }
-                if left_index == 0 {
-                    return Some(position);
-                }
-                position += shift;
+            if left_index <= memory {
+                return Some(position);
             }
+            position += period;
+            memory = needle_len - period;
+        }
+    }
+    None
+}
+
+/// Two-Way search for a needle without a periodic left half: a failed left scan shifts past
+/// the longer half.
+#[inline(always)]
+fn find_substring_two_way_aperiodic<N: ByteNormalizer>(
+    haystack: &[u8],
+    needle: &[u8],
+    split: usize,
+) -> Option<usize> {
+    let needle_len = needle.len();
+    let position_max = haystack.len() - needle_len;
+    let shift = split.max(needle_len - split) + 1;
+    let mut position = 0usize;
+    while position <= position_max {
+        let mut right_index = split;
+        while right_index < needle_len
+            && N::normalize(needle[right_index]) == N::normalize(haystack[position + right_index])
+        {
+            right_index += 1;
+        }
+        if right_index < needle_len {
+            position += right_index - split + 1;
+        } else {
+            let mut left_index = split;
+            while left_index > 0
+                && N::normalize(needle[left_index - 1])
+                    == N::normalize(haystack[position + left_index - 1])
+            {
+                left_index -= 1;
+            }
+            if left_index == 0 {
+                return Some(position);
+            }
+            position += shift;
         }
     }
     None

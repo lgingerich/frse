@@ -600,71 +600,12 @@ impl SymbolTable {
             };
         }
 
-        let eq_slice = |left: &[u8], right: &[u8]| -> bool {
-            if ignore_ascii_case {
-                ascii_eq_ignore_case(left, right)
-            } else {
-                left == right
-            }
-        };
-
         for (symbol_index, slot) in nfa_masks
             .iter_mut()
             .enumerate()
             .take(usize::from(self.symbol_count))
         {
-            let phrase = self.phrase(symbol_index);
-            let phrase_len = phrase.len();
-            let hit_inside = u64::from(
-                phrase_len >= pattern_len
-                    && if ignore_ascii_case {
-                        ascii_contains_ignore_case(phrase, pattern)
-                    } else {
-                        slice_contains(phrase, pattern)
-                    },
-            );
-
-            let mut emit = 0u16;
-            let mut finish_mask = 0u16;
-            let mut cont_mask = 0u16;
-            let mut shift = 0u8;
-
-            if pattern_len > 1 {
-                let prefix_max = (pattern_len - 1).min(phrase_len);
-                for bit_index in 0..prefix_max {
-                    let prefix_len = bit_index + 1;
-                    if eq_slice(&phrase[phrase_len - prefix_len..], &pattern[..prefix_len]) {
-                        emit |= 1u16 << bit_index;
-                    }
-                }
-                for state_bit in 0..(pattern_len - 1) {
-                    let suffix_remainder = pattern_len - (state_bit + 1);
-                    if phrase_len >= suffix_remainder
-                        && eq_slice(
-                            &phrase[..suffix_remainder],
-                            &pattern[state_bit + 1..pattern_len],
-                        )
-                    {
-                        finish_mask |= 1u16 << state_bit;
-                    }
-                }
-                if phrase_len < pattern_len - 1 {
-                    for end_bit in phrase_len..(pattern_len - 1) {
-                        if eq_slice(phrase, &pattern[end_bit + 1 - phrase_len..end_bit + 1]) {
-                            cont_mask |= 1u16 << end_bit;
-                        }
-                    }
-                    if cont_mask != 0 {
-                        shift = narrow(phrase_len);
-                    }
-                }
-            }
-
-            *slot = u64::from(emit)
-                | (u64::from(cont_mask) << 16)
-                | (u64::from(finish_mask) << 32)
-                | (u64::from(shift) << 48)
-                | (hit_inside << 56);
+            *slot = build_nfa_filter_inner_symbol_masks(self.phrase(symbol_index), pattern, case);
         }
 
         NfaFilter {
@@ -676,6 +617,73 @@ impl SymbolTable {
             needle_len,
         }
     }
+}
+
+/// One symbol's packed NFA masks for `pattern` (see [`NfaFilter`]): `emit` (bits 0-15, pattern
+/// prefixes the phrase ends with), `cont` (16-31, states a short phrase extends), `finish`
+/// (32-47, states the phrase completes), the `cont` shift (48-55), and whether the phrase holds
+/// the whole pattern (56).
+fn build_nfa_filter_inner_symbol_masks(phrase: &[u8], pattern: &[u8], case: CaseMatch) -> u64 {
+    let ignore_ascii_case = case == CaseMatch::AsciiInsensitive;
+    let pattern_len = pattern.len();
+    let eq_slice = |left: &[u8], right: &[u8]| -> bool {
+        if ignore_ascii_case {
+            ascii_eq_ignore_case(left, right)
+        } else {
+            left == right
+        }
+    };
+    let phrase_len = phrase.len();
+    let hit_inside = u64::from(
+        phrase_len >= pattern_len
+            && if ignore_ascii_case {
+                ascii_contains_ignore_case(phrase, pattern)
+            } else {
+                slice_contains(phrase, pattern)
+            },
+    );
+
+    let mut emit = 0u16;
+    let mut finish_mask = 0u16;
+    let mut cont_mask = 0u16;
+    let mut shift = 0u8;
+
+    if pattern_len > 1 {
+        let prefix_max = (pattern_len - 1).min(phrase_len);
+        for bit_index in 0..prefix_max {
+            let prefix_len = bit_index + 1;
+            if eq_slice(&phrase[phrase_len - prefix_len..], &pattern[..prefix_len]) {
+                emit |= 1u16 << bit_index;
+            }
+        }
+        for state_bit in 0..(pattern_len - 1) {
+            let suffix_remainder = pattern_len - (state_bit + 1);
+            if phrase_len >= suffix_remainder
+                && eq_slice(
+                    &phrase[..suffix_remainder],
+                    &pattern[state_bit + 1..pattern_len],
+                )
+            {
+                finish_mask |= 1u16 << state_bit;
+            }
+        }
+        if phrase_len < pattern_len - 1 {
+            for end_bit in phrase_len..(pattern_len - 1) {
+                if eq_slice(phrase, &pattern[end_bit + 1 - phrase_len..end_bit + 1]) {
+                    cont_mask |= 1u16 << end_bit;
+                }
+            }
+            if cont_mask != 0 {
+                shift = narrow(phrase_len);
+            }
+        }
+    }
+
+    u64::from(emit)
+        | (u64::from(cont_mask) << 16)
+        | (u64::from(finish_mask) << 32)
+        | (u64::from(shift) << 48)
+        | (hit_inside << 56)
 }
 
 /// How `build_nfa_filter_inner` compares needle bytes with phrase bytes.
@@ -743,40 +751,18 @@ pub(crate) fn scan_symbol_verdicts(
     mut precheck: impl FnMut(usize) -> Option<bool>,
     mut check_undecided: impl FnMut(Range<usize>) -> bool,
 ) {
-    let SymbolStream {
-        symbol_table,
-        token_offsets,
-        payload,
-    } = stream;
-    let TokenVerdicts { verdicts, probe } = token_verdicts;
     let row_count = active_rows.row_count();
     if !active_rows.is_masked() {
         // Zero-overhead fast path for dense non-nullable full scans.
         for row_id in 0..row_count {
-            if let Some(decided) = precheck(row_id) {
-                if decided {
-                    set_bit(output_bitmap, row_id);
-                }
-                continue;
-            }
-            let token_start = token_offsets[row_id] as usize;
-            let token_end = token_offsets[row_id + 1] as usize;
-            assert!(
-                token_start < token_end,
-                "precheck decides empty rows, so a scanned row has a token to probe"
-            );
-            let probe_index = match probe {
-                ProbeToken::First => token_start,
-                ProbeToken::Last => token_end - 1,
-            };
-            match verdicts[symbol_code_at(symbol_table, payload, probe_index)] {
-                Verdict::Reject => {}
-                Verdict::Accept => set_bit(output_bitmap, row_id),
-                Verdict::Undecided => {
-                    if check_undecided(token_start..token_end) {
-                        set_bit(output_bitmap, row_id);
-                    }
-                }
+            if scan_symbol_verdicts_row(
+                stream,
+                token_verdicts,
+                row_id,
+                &mut precheck,
+                &mut check_undecided,
+            ) {
+                set_bit(output_bitmap, row_id);
             }
         }
         return;
@@ -794,33 +780,53 @@ pub(crate) fn scan_symbol_verdicts(
             let bit = active.trailing_zeros() as usize;
             active &= active - 1;
             let row_id = base_row + bit;
-            if let Some(decided) = precheck(row_id) {
-                if decided {
-                    bits |= 1u64 << bit;
-                }
-                continue;
-            }
-            let token_start = token_offsets[row_id] as usize;
-            let token_end = token_offsets[row_id + 1] as usize;
-            assert!(
-                token_start < token_end,
-                "precheck decides empty rows, so a scanned row has a token to probe"
-            );
-            let probe_index = match probe {
-                ProbeToken::First => token_start,
-                ProbeToken::Last => token_end - 1,
-            };
-            match verdicts[symbol_code_at(symbol_table, payload, probe_index)] {
-                Verdict::Reject => {}
-                Verdict::Accept => bits |= 1u64 << bit,
-                Verdict::Undecided => {
-                    if check_undecided(token_start..token_end) {
-                        bits |= 1u64 << bit;
-                    }
-                }
+            if scan_symbol_verdicts_row(
+                stream,
+                token_verdicts,
+                row_id,
+                &mut precheck,
+                &mut check_undecided,
+            ) {
+                bits |= 1u64 << bit;
             }
         }
         *out_word = bits;
+    }
+}
+
+/// One row of [`scan_symbol_verdicts`]: `precheck`, else the probe token's verdict, else
+/// `check_undecided` on the row's tokens.
+#[inline(always)]
+fn scan_symbol_verdicts_row(
+    stream: SymbolStream<'_>,
+    token_verdicts: TokenVerdicts<'_>,
+    row_id: usize,
+    precheck: &mut impl FnMut(usize) -> Option<bool>,
+    check_undecided: &mut impl FnMut(Range<usize>) -> bool,
+) -> bool {
+    let SymbolStream {
+        symbol_table,
+        token_offsets,
+        payload,
+    } = stream;
+    let TokenVerdicts { verdicts, probe } = token_verdicts;
+    if let Some(decided) = precheck(row_id) {
+        return decided;
+    }
+    let token_start = token_offsets[row_id] as usize;
+    let token_end = token_offsets[row_id + 1] as usize;
+    assert!(
+        token_start < token_end,
+        "precheck decides empty rows, so a scanned row has a token to probe"
+    );
+    let probe_index = match probe {
+        ProbeToken::First => token_start,
+        ProbeToken::Last => token_end - 1,
+    };
+    match verdicts[symbol_code_at(symbol_table, payload, probe_index)] {
+        Verdict::Reject => false,
+        Verdict::Accept => true,
+        Verdict::Undecided => check_undecided(token_start..token_end),
     }
 }
 
