@@ -42,7 +42,7 @@ pub(crate) fn verify_block_roundtrip_and_queries(
     // 2. Sequential decode_all exactness on both original & wire-deserialized blocks.
     let mut decoded_data = Vec::new();
     let mut offsets = Vec::new();
-    block.decode_all(&mut decoded_data, &mut offsets);
+    block.decode().all(&mut decoded_data, &mut offsets);
     assert_eq!(offsets.len(), rows.len() + 1);
     for (row_idx, &expected) in rows.iter().enumerate() {
         let actual = &decoded_data[offsets[row_idx] as usize..offsets[row_idx + 1] as usize];
@@ -51,25 +51,28 @@ pub(crate) fn verify_block_roundtrip_and_queries(
 
     let mut wire_decoded_data = Vec::new();
     let mut wire_offsets = Vec::new();
-    decoded_block.decode_all(&mut wire_decoded_data, &mut wire_offsets);
+    decoded_block
+        .decode()
+        .all(&mut wire_decoded_data, &mut wire_offsets);
     assert_eq!(
         decoded_data, wire_decoded_data,
         "wire-deserialized decode_all mismatch"
     );
     assert_eq!(offsets, wire_offsets, "wire-deserialized offsets mismatch");
 
-    // Padding contract: bulk decode into a dirty caller buffer writes the exact bytes and zeroes
-    // the `DECODE_BUFFER_PADDING` tail.
-    let mut dirty = vec![0xAA_u8; usize::try_from(block.decoded_buffer_len()).unwrap()];
+    // Exact-slice contract: bulk decode into a dirty caller buffer writes the exact bytes and
+    // leaves trailing slack bytes untouched.
+    let mut dirty = vec![0xAA_u8; block.total_raw_bytes() as usize + 64];
     let mut dirty_offsets = vec![u32::MAX; rows.len() + 1];
     let written = block
-        .decode_all_into(&mut dirty, &mut dirty_offsets)
+        .decode()
+        .all_into(&mut dirty, &mut dirty_offsets)
         .unwrap() as usize;
     assert_eq!(&dirty[..written], decoded_data.as_slice());
     assert_eq!(dirty_offsets, offsets);
     assert!(
-        dirty[written..].iter().all(|&byte| byte == 0),
-        "decode_all_into must zero its padding: {:?}",
+        dirty[written..].iter().all(|&byte| byte == 0xAA),
+        "decode().all_into must preserve bytes past total_raw_bytes: {:?}",
         &dirty[written..]
     );
 
@@ -84,11 +87,11 @@ fn verify_reads_and_queries(block: &FrseBlock, rows: &[&[u8]]) {
     let mut row_buf = Vec::new();
     for row_idx in (0..row_count).step_by(step) {
         assert_eq!(
-            block.byte_len(row_idx).unwrap() as usize,
+            block.rows().byte_len(row_idx).unwrap() as usize,
             rows[row_idx as usize].len(),
             "byte_len mismatch at row {row_idx}"
         );
-        block.decode_row(row_idx, &mut row_buf).unwrap();
+        block.decode().row(row_idx, &mut row_buf).unwrap();
         assert_eq!(
             row_buf.as_slice(),
             rows[row_idx as usize],
@@ -136,7 +139,8 @@ fn verify_reads_and_queries(block: &FrseBlock, rows: &[&[u8]]) {
     let mut bitmap = Vec::new();
     for needle in &needles {
         block
-            .filter_eq(needle, None, &mut bitmap)
+            .filter()
+            .eq(needle, &mut bitmap)
             .expect("selection mask covers every row");
         for (row_idx, &row) in rows.iter().enumerate() {
             let got = ((bitmap[row_idx >> 6] >> (row_idx & 63)) & 1) != 0;
@@ -150,7 +154,8 @@ fn verify_reads_and_queries(block: &FrseBlock, rows: &[&[u8]]) {
         }
 
         block
-            .filter_starts_with(needle, None, &mut bitmap)
+            .filter()
+            .starts_with(needle, &mut bitmap)
             .expect("selection mask covers every row");
         for (row_idx, &row) in rows.iter().enumerate() {
             let got = ((bitmap[row_idx >> 6] >> (row_idx & 63)) & 1) != 0;
@@ -159,7 +164,8 @@ fn verify_reads_and_queries(block: &FrseBlock, rows: &[&[u8]]) {
         }
 
         block
-            .filter_lt(needle, None, &mut bitmap)
+            .filter()
+            .lt(needle, &mut bitmap)
             .expect("selection mask covers every row");
         for (row_idx, &row) in rows.iter().enumerate() {
             let got = ((bitmap[row_idx >> 6] >> (row_idx & 63)) & 1) != 0;
@@ -168,7 +174,8 @@ fn verify_reads_and_queries(block: &FrseBlock, rows: &[&[u8]]) {
         }
 
         block
-            .filter_contains(needle, None, &mut bitmap)
+            .filter()
+            .contains(needle, &mut bitmap)
             .expect("selection mask covers every row");
         for (row_idx, &row) in rows.iter().enumerate() {
             let got = ((bitmap[row_idx >> 6] >> (row_idx & 63)) & 1) != 0;
@@ -193,22 +200,22 @@ fn verify_reads_and_queries(block: &FrseBlock, rows: &[&[u8]]) {
         let row_b = (row_a * 7 + 3) % rows.len();
         let (id_a, id_b) = (u32::try_from(row_a).unwrap(), u32::try_from(row_b).unwrap());
         assert_eq!(
-            block.row_eq(id_a, id_b).unwrap(),
+            block.rows().row_eq(id_a, id_b).unwrap(),
             rows[row_a] == rows[row_b],
             "row_eq({row_a}, {row_b})"
         );
         assert_eq!(
-            block.compare_rows(id_a, id_b).unwrap(),
+            block.rows().compare(id_a, id_b).unwrap(),
             Some(rows[row_a].cmp(rows[row_b])),
             "compare_rows({row_a}, {row_b})"
         );
         assert_eq!(
-            block.gt(id_a, rows[row_b]).unwrap(),
+            block.rows().gt(id_a, rows[row_b]).unwrap(),
             rows[row_a] > rows[row_b],
             "gt({row_a}, rows[{row_b}])"
         );
         assert_eq!(
-            block.contains(id_a, rows[row_b]).unwrap(),
+            block.rows().contains(id_a, rows[row_b]).unwrap(),
             rows[row_b].is_empty()
                 || rows[row_a]
                     .windows(rows[row_b].len())
@@ -217,8 +224,8 @@ fn verify_reads_and_queries(block: &FrseBlock, rows: &[&[u8]]) {
         );
         if rows[row_a] == rows[row_b] {
             assert_eq!(
-                block.hash_row(id_a).unwrap(),
-                block.hash_row(id_b).unwrap(),
+                block.rows().hash(id_a).unwrap(),
+                block.rows().hash(id_b).unwrap(),
                 "hash_row consistency"
             );
         }
@@ -325,7 +332,10 @@ fn seed_dictionary_train_wire_and_roundtrip() {
 
             let codec = FrseCodec::with_config(config);
             let block = codec
-                .encode_with_options(page, EncodeOptions::new().with_seed(&seed))
+                .encode_with(
+                    frse::EncodeInput::slices(page),
+                    EncodeOptions::new().with_seed(&seed),
+                )
                 .unwrap();
             verify_block_roundtrip_and_queries(&block, page, Some(&seed_roundtrip));
         }
@@ -449,7 +459,8 @@ fn dirty_radix_pfor_exceptions_roundtrip_and_queries() {
             let mut bitmap = Vec::new();
             for &needle in extra_needles {
                 block
-                    .filter_eq(needle, None, &mut bitmap)
+                    .filter()
+                    .eq(needle, &mut bitmap)
                     .expect("selection mask covers every row");
                 for (row_idx, &row) in rows.iter().enumerate() {
                     assert_eq!(
@@ -458,7 +469,8 @@ fn dirty_radix_pfor_exceptions_roundtrip_and_queries() {
                     );
                 }
                 block
-                    .filter_starts_with(needle, None, &mut bitmap)
+                    .filter()
+                    .starts_with(needle, &mut bitmap)
                     .expect("selection mask covers every row");
                 for (row_idx, &row) in rows.iter().enumerate() {
                     assert_eq!(
@@ -467,7 +479,8 @@ fn dirty_radix_pfor_exceptions_roundtrip_and_queries() {
                     );
                 }
                 block
-                    .filter_lt(needle, None, &mut bitmap)
+                    .filter()
+                    .lt(needle, &mut bitmap)
                     .expect("selection mask covers every row");
                 for (row_idx, &row) in rows.iter().enumerate() {
                     assert_eq!(
@@ -476,7 +489,8 @@ fn dirty_radix_pfor_exceptions_roundtrip_and_queries() {
                     );
                 }
                 block
-                    .filter_contains(needle, None, &mut bitmap)
+                    .filter()
+                    .contains(needle, &mut bitmap)
                     .expect("selection mask covers every row");
                 for (row_idx, &row) in rows.iter().enumerate() {
                     let want = needle.is_empty()
@@ -490,30 +504,33 @@ fn dirty_radix_pfor_exceptions_roundtrip_and_queries() {
             let mut row_buf = Vec::new();
             for &row_a in exception_indices {
                 let id_a = u32::try_from(row_a).unwrap();
-                block.decode_row(id_a, &mut row_buf).unwrap();
+                block.decode().row(id_a, &mut row_buf).unwrap();
                 assert_eq!(row_buf.as_slice(), rows[row_a]);
                 for &row_b in exception_indices {
                     let id_b = u32::try_from(row_b).unwrap();
                     assert_eq!(
-                        block.row_eq(id_a, id_b).unwrap(),
+                        block.rows().row_eq(id_a, id_b).unwrap(),
                         rows[row_a] == rows[row_b],
                         "ex row_eq({row_a},{row_b})"
                     );
                     assert_eq!(
-                        block.compare_rows(id_a, id_b).unwrap(),
+                        block.rows().compare(id_a, id_b).unwrap(),
                         Some(rows[row_a].cmp(rows[row_b]))
                     );
                     if rows[row_a] == rows[row_b] {
-                        assert_eq!(block.hash_row(id_a).unwrap(), block.hash_row(id_b).unwrap());
+                        assert_eq!(
+                            block.rows().hash(id_a).unwrap(),
+                            block.rows().hash(id_b).unwrap()
+                        );
                     }
                 }
                 let normal_row = if row_a == 0 { 1 } else { 0 };
                 assert_eq!(
-                    block.row_eq(id_a, normal_row).unwrap(),
+                    block.rows().row_eq(id_a, normal_row).unwrap(),
                     rows[row_a] == rows[normal_row as usize]
                 );
                 assert_eq!(
-                    block.compare_rows(id_a, normal_row).unwrap(),
+                    block.rows().compare(id_a, normal_row).unwrap(),
                     Some(rows[row_a].cmp(rows[normal_row as usize]))
                 );
             }
@@ -661,7 +678,10 @@ fn prefix_mode_with_unused_external_seed_roundtrip() {
         .collect();
     let pdict_refs: Vec<&[u8]> = pdict_rows.iter().map(Vec::as_slice).collect();
     let pdict_block = codec
-        .encode_with_options(&pdict_refs, EncodeOptions::new().with_seed(&seed))
+        .encode_with(
+            frse::EncodeInput::slices(&pdict_refs),
+            EncodeOptions::new().with_seed(&seed),
+        )
         .unwrap();
     assert_eq!(pdict_block.anchor_mode(), AnchorMode::PrefixDictionary);
     verify_block_roundtrip_and_queries(&pdict_block, &pdict_refs, Some(&seed));
@@ -681,7 +701,10 @@ fn prefix_mode_with_unused_external_seed_roundtrip() {
         .collect();
     let stride8_refs: Vec<&[u8]> = stride8_rows.iter().map(Vec::as_slice).collect();
     let stride8_block = codec
-        .encode_with_options(&stride8_refs, EncodeOptions::new().with_seed(&seed))
+        .encode_with(
+            frse::EncodeInput::slices(&stride8_refs),
+            EncodeOptions::new().with_seed(&seed),
+        )
         .unwrap();
     assert_eq!(stride8_block.anchor_mode(), AnchorMode::Stride8Prefix);
     verify_block_roundtrip_and_queries(&stride8_block, &stride8_refs, Some(&seed));
@@ -725,7 +748,8 @@ fn filter_contains_two_byte_needles_on_nibble_packed_rows() {
             for second_byte in b"0123456789abcdef" {
                 let needle = [*first_byte, *second_byte];
                 block
-                    .filter_contains(&needle, None, &mut bitmap)
+                    .filter()
+                    .contains(&needle, &mut bitmap)
                     .expect("selection mask covers every row");
                 for (row_idx, row) in rows.iter().enumerate() {
                     let got = ((bitmap[row_idx >> 6] >> (row_idx & 63)) & 1) != 0;
@@ -765,13 +789,13 @@ fn decode_strategies_agree_across_row_count_thresholds() {
             saw_expected_mode |= block.anchor_mode() == expected_mode;
             let mut decoded_data = Vec::new();
             let mut offsets = Vec::new();
-            block.decode_all(&mut decoded_data, &mut offsets);
+            block.decode().all(&mut decoded_data, &mut offsets);
             let mut row_buf = Vec::new();
             for (row_idx, &want) in (0u32..).zip(slice) {
                 let row = row_idx as usize;
                 let got = &decoded_data[offsets[row] as usize..offsets[row + 1] as usize];
                 assert_eq!(got, want, "{regime:?} row_count={row_count} row {row_idx}");
-                block.decode_row(row_idx, &mut row_buf).unwrap();
+                block.decode().row(row_idx, &mut row_buf).unwrap();
                 assert_eq!(
                     row_buf.as_slice(),
                     want,
@@ -850,29 +874,30 @@ fn continuous_u12_odd_and_even_token_parity_roundtrip_and_queries() {
 
     // Every duplicate pair across odd/even token offsets must compare equal via `row_eq` and `eq`.
     for &row_a in &dup_a {
-        assert!(direct_block.eq(row_a, &probe_a).unwrap());
+        assert!(direct_block.rows().eq(row_a, &probe_a).unwrap());
         assert!(
             direct_block
+                .rows()
                 .starts_with(row_a, b"The quick brown fox")
                 .unwrap()
         );
-        assert!(direct_block.contains(row_a, b"lazy dog").unwrap());
+        assert!(direct_block.rows().contains(row_a, b"lazy dog").unwrap());
         for &row_b in &dup_a {
             assert!(
-                direct_block.row_eq(row_a, row_b).unwrap(),
+                direct_block.rows().row_eq(row_a, row_b).unwrap(),
                 "Direct U12 row_eq({row_a}, {row_b})"
             );
             assert_eq!(
-                direct_block.hash_row(row_a).unwrap(),
-                direct_block.hash_row(row_b).unwrap()
+                direct_block.rows().hash(row_a).unwrap(),
+                direct_block.rows().hash(row_b).unwrap()
             );
         }
     }
     for &row_a in &dup_b {
-        assert!(direct_block.eq(row_a, &probe_b).unwrap());
+        assert!(direct_block.rows().eq(row_a, &probe_b).unwrap());
         for &row_b in &dup_b {
             assert!(
-                direct_block.row_eq(row_a, row_b).unwrap(),
+                direct_block.rows().row_eq(row_a, row_b).unwrap(),
                 "Direct U12 short row_eq({row_a}, {row_b})"
             );
         }
@@ -910,10 +935,10 @@ fn continuous_u12_odd_and_even_token_parity_roundtrip_and_queries() {
     assert_eq!(stride8_block.residual_mode(), ResidualMode::Symbol);
     assert_eq!(stride8_block.symbol_width(), SymbolWidth::U12);
     verify_block_roundtrip_and_queries(&stride8_block, &url_refs, None);
-    assert!(stride8_block.row_eq(10, 11).unwrap());
-    assert!(stride8_block.row_eq(10, 12).unwrap());
-    assert!(stride8_block.row_eq(75, 76).unwrap());
-    assert!(stride8_block.row_eq(75, 77).unwrap());
+    assert!(stride8_block.rows().row_eq(10, 11).unwrap());
+    assert!(stride8_block.rows().row_eq(10, 12).unwrap());
+    assert!(stride8_block.rows().row_eq(75, 76).unwrap());
+    assert!(stride8_block.rows().row_eq(75, 77).unwrap());
 }
 
 /// Exercises the L1-batched 2-pass `PrefixFrame + Symbol` 4-quarter SIMD decoder across:

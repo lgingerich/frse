@@ -116,7 +116,10 @@ fn sample_wires(rows_per_block: usize) -> Vec<(String, Vec<u8>, Option<SeedDicti
         let config = CodecConfig::default();
         let seed = SeedDictionary::train(&rows, &config);
         let block = FrseCodec::with_config(config)
-            .encode_with_options(slice, EncodeOptions::new().with_seed(&seed))
+            .encode_with(
+                frse::EncodeInput::slices(slice),
+                EncodeOptions::new().with_seed(&seed),
+            )
             .unwrap();
         if block.uses_external_seed() {
             wires.push((format!("{regime:?}/seeded"), block.to_bytes(), Some(seed)));
@@ -219,35 +222,39 @@ fn sample_wires(rows_per_block: usize) -> Vec<(String, Vec<u8>, Option<SeedDicti
 fn exercise_block_panic_free(block: &FrseBlock) {
     let mut decoded_data = Vec::new();
     let mut offsets = Vec::new();
-    block.decode_all(&mut decoded_data, &mut offsets);
+    block.decode().all(&mut decoded_data, &mut offsets);
     assert_eq!(offsets.len(), block.row_count() as usize + 1);
 
     let mut bitmap = Vec::new();
     block
-        .filter_eq(b"probe", None, &mut bitmap)
+        .filter()
+        .eq(b"probe", &mut bitmap)
         .expect("selection mask covers every row");
     block
-        .filter_starts_with(b"pr", None, &mut bitmap)
+        .filter()
+        .starts_with(b"pr", &mut bitmap)
         .expect("selection mask covers every row");
     block
-        .filter_lt(b"m", None, &mut bitmap)
+        .filter()
+        .lt(b"m", &mut bitmap)
         .expect("selection mask covers every row");
     block
-        .filter_contains(b"abc", None, &mut bitmap)
+        .filter()
+        .contains(b"abc", &mut bitmap)
         .expect("selection mask covers every row");
 
     let mut row_buf = Vec::new();
     let step = (block.row_count() as usize / 16).max(1);
     for row_idx in (0..block.row_count()).step_by(step) {
-        let _ = block.byte_len(row_idx).unwrap();
-        block.decode_row(row_idx, &mut row_buf).unwrap();
-        let _ = block.eq(row_idx, b"probe").unwrap();
-        let _ = block.starts_with(row_idx, b"pr").unwrap();
-        let _ = block.lt(row_idx, b"m").unwrap();
-        let _ = block.hash_row(row_idx).unwrap();
-        let _ = block.contains(row_idx, b"abc").unwrap();
-        let _ = block.row_eq(0, row_idx).unwrap();
-        let _ = block.compare_rows(0, row_idx).unwrap();
+        let _ = block.rows().byte_len(row_idx).unwrap();
+        block.decode().row(row_idx, &mut row_buf).unwrap();
+        let _ = block.rows().eq(row_idx, b"probe").unwrap();
+        let _ = block.rows().starts_with(row_idx, b"pr").unwrap();
+        let _ = block.rows().lt(row_idx, b"m").unwrap();
+        let _ = block.rows().hash(row_idx).unwrap();
+        let _ = block.rows().contains(row_idx, b"abc").unwrap();
+        let _ = block.rows().row_eq(0, row_idx).unwrap();
+        let _ = block.rows().compare(0, row_idx).unwrap();
     }
 }
 
@@ -339,7 +346,10 @@ fn rejects_missing_and_mismatched_external_seed() {
     let seed = SeedDictionary::train(sample, &config);
     let codec = FrseCodec::with_config(config);
     let block = codec
-        .encode_with_options(sample, EncodeOptions::new().with_seed(&seed))
+        .encode_with(
+            frse::EncodeInput::slices(sample),
+            EncodeOptions::new().with_seed(&seed),
+        )
         .unwrap();
     assert!(block.uses_external_seed());
 
@@ -509,11 +519,11 @@ fn rejects_oom_and_overflow_bombs() {
     };
     assert_eq!(roundtrip.row_count(), 100_000);
     assert_eq!(
-        roundtrip.byte_len(99_999).unwrap() as usize,
+        roundtrip.rows().byte_len(99_999).unwrap() as usize,
         b"constant_value".len()
     );
     let mut row_buf = Vec::new();
-    roundtrip.decode_row(99_999, &mut row_buf).unwrap();
+    roundtrip.decode().row(99_999, &mut row_buf).unwrap();
     assert_eq!(row_buf, b"constant_value");
 }
 
@@ -601,7 +611,7 @@ fn rejects_non_canonical_encodings() {
     else {
         panic!("canonical WholeDictionary control wire must parse");
     };
-    assert!(!whole_dictionary_block.row_eq(0, 1).unwrap());
+    assert!(!whole_dictionary_block.rows().row_eq(0, 1).unwrap());
     assert_eq!(
         FrseBlock::from_bytes(&whole_dict(b"xx"), &ReadOptions::default()).err(),
         corrupt("WholeDictionary anchor table is not strictly sorted")
@@ -638,11 +648,12 @@ fn rejects_non_canonical_encodings() {
         panic!("canonical Nibble16 control wire must parse");
     };
     let mut row = Vec::new();
-    nibble_block.decode_row(0, &mut row).unwrap();
+    nibble_block.decode().row(0, &mut row).unwrap();
     assert_eq!(row, b"abc");
     let mut bitmap = Vec::new();
     nibble_block
-        .filter_eq(b"abc", None, &mut bitmap)
+        .filter()
+        .eq(b"abc", &mut bitmap)
         .expect("selection mask covers every row");
     assert_eq!(bitmap, [1]);
     let bad_nibble = corrupt("Nibble16 payload has out-of-alphabet digit or non-zero padding");
@@ -692,7 +703,7 @@ fn rejects_non_canonical_encodings() {
         panic!("canonical Nibble16+PFOR control wire must parse");
     };
     assert_eq!(exception_block.radix_exception_count(), 1);
-    exception_block.decode_row(1, &mut row).unwrap();
+    exception_block.decode().row(1, &mut row).unwrap();
     assert_eq!(row, b"N/A");
     assert_eq!(
         FrseBlock::from_bytes(&nibble_with_exception(b"NA"), &ReadOptions::default()).err(),
@@ -726,7 +737,7 @@ fn rejects_non_canonical_encodings() {
     else {
         panic!("canonical Radix64 control wire must parse");
     };
-    radix64_block.decode_row(0, &mut row).unwrap();
+    radix64_block.decode().row(0, &mut row).unwrap();
     assert_eq!(row, b"ab");
     let bad_radix64 = corrupt("Radix64 payload has out-of-alphabet digit or non-zero padding");
     // Non-zero trailing padding bits in high nibble of byte 1.
@@ -772,7 +783,7 @@ fn rejects_non_canonical_encodings() {
     let Ok(pdict_block) = FrseBlock::from_bytes(&prefix_dict(0, 1), &ReadOptions::default()) else {
         panic!("canonical PrefixDictionary control wire must parse");
     };
-    pdict_block.decode_row(0, &mut row).unwrap();
+    pdict_block.decode().row(0, &mut row).unwrap();
     assert_eq!(row, b"hi!");
     assert_eq!(
         FrseBlock::from_bytes(&prefix_dict(1, 1), &ReadOptions::default()).err(),
@@ -892,15 +903,16 @@ fn rejects_non_canonical_continuous_u12_stream() {
     };
     assert_eq!(block.compressed_bytes(), ok_wire.len() as u64);
     let mut row = Vec::new();
-    block.decode_row(0, &mut row).unwrap();
+    block.decode().row(0, &mut row).unwrap();
     assert_eq!(row, b"ab");
-    block.decode_row(1, &mut row).unwrap();
+    block.decode().row(1, &mut row).unwrap();
     assert_eq!(row, b"cdab");
-    assert!(block.eq(1, b"cdab").unwrap());
-    assert!(!block.row_eq(0, 1).unwrap());
+    assert!(block.rows().eq(1, b"cdab").unwrap());
+    assert!(!block.rows().row_eq(0, 1).unwrap());
     let mut bitmap = Vec::new();
     block
-        .filter_contains(b"da", None, &mut bitmap)
+        .filter()
+        .contains(b"da", &mut bitmap)
         .expect("selection mask covers every row");
     assert_eq!(bitmap, [0b10]);
 
@@ -1208,7 +1220,7 @@ fn row_eq_handles_non_canonical_sym_tokenizations() {
         };
         let mut row_buf = Vec::new();
         for (row_idx, &expected_row) in (0u32..).zip(expected.iter()) {
-            block.decode_row(row_idx, &mut row_buf).unwrap();
+            block.decode().row(row_idx, &mut row_buf).unwrap();
             assert_eq!(
                 row_buf.as_slice(),
                 expected_row,
@@ -1218,7 +1230,7 @@ fn row_eq_handles_non_canonical_sym_tokenizations() {
         for (row_a, expected_a) in (0u32..).zip(expected.iter()) {
             for (row_b, expected_b) in (0u32..).zip(expected.iter()) {
                 assert_eq!(
-                    block.row_eq(row_a, row_b).unwrap(),
+                    block.rows().row_eq(row_a, row_b).unwrap(),
                     expected_a == expected_b,
                     "{label}: row_eq({row_a}, {row_b})"
                 );
@@ -1260,10 +1272,10 @@ fn row_eq_handles_non_canonical_sym_tokenizations() {
     let Ok(block) = FrseBlock::from_bytes(&prefix_wire, &ReadOptions::default()) else {
         panic!("PrefixDictionary+U8: valid non-greedy Sym wire must deserialize");
     };
-    assert!(block.row_eq(0, 1).unwrap());
-    assert!(block.row_eq(1, 0).unwrap());
-    assert!(!block.row_eq(0, 2).unwrap());
-    assert!(!block.row_eq(1, 2).unwrap());
+    assert!(block.rows().row_eq(0, 1).unwrap());
+    assert!(block.rows().row_eq(1, 0).unwrap());
+    assert!(!block.rows().row_eq(0, 2).unwrap());
+    assert!(!block.rows().row_eq(1, 2).unwrap());
 }
 
 /// Front-coded `WholeDictionary` (`EXT_ANCHOR_FRONT_CODED = 0x04`):
@@ -1309,7 +1321,7 @@ fn front_coded_whole_dictionary_roundtrip_and_wire_safety() {
     );
     let mut out = Vec::new();
     let mut offs = Vec::new();
-    raw_re.decode_all(&mut out, &mut offs);
+    raw_re.decode().all(&mut out, &mut offs);
     for (idx, want) in raw_rows.iter().enumerate() {
         assert_eq!(&out[offs[idx] as usize..offs[idx + 1] as usize], *want);
     }
@@ -1335,7 +1347,10 @@ fn front_coded_whole_dictionary_roundtrip_and_wire_safety() {
         }
     }
     let sym_block = FrseCodec::default()
-        .encode_nullable(&sym_rows, Some(&validity))
+        .encode_with(
+            frse::EncodeInput::slices(&sym_rows).with_validity(&validity),
+            frse::EncodeOptions::new(),
+        )
         .unwrap();
     assert_eq!(sym_block.anchor_mode(), AnchorMode::WholeDictionary);
     let sym_wire = sym_block.to_bytes();
@@ -1357,7 +1372,7 @@ fn front_coded_whole_dictionary_roundtrip_and_wire_safety() {
         sym_ref.total_raw_bytes().unwrap(),
         sym_block.total_raw_bytes()
     );
-    sym_re.decode_all(&mut out, &mut offs);
+    sym_re.decode().all(&mut out, &mut offs);
     for i in 0..sym_rows.len() {
         let valid = (validity[i >> 3] >> (i & 7)) & 1 != 0;
         let got = &out[offs[i] as usize..offs[i + 1] as usize];

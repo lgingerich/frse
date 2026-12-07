@@ -19,13 +19,12 @@ mod scalar;
 
 pub use filter::InSet;
 
+use std::cell::Cell;
+
 use super::FrseBlock;
 use crate::config::{DECODE_BUFFER_PADDING, STREAM_BATCH_BYTES, STREAM_BATCH_ROWS};
 use crate::util::narrow;
-use crate::util::scratch::{
-    BATCH_BYTES_SCRATCH, BATCH_OFFSETS_SCRATCH, PAIR_ROW_SCRATCH, ROW_SCRATCH, ScratchSlot,
-    with_scratch,
-};
+use crate::util::scratch::{QueryScratch, with_query_scratch};
 
 /// Stack buffer size for zero-allocation scalar row fallback (`256B` row + `64B` SIMD tail pad).
 pub(super) const STACK_ROW_CAPACITY: usize = 256 + DECODE_BUFFER_PADDING as usize;
@@ -50,12 +49,17 @@ impl FrseBlock {
             row_count + 1,
             "row_out_offsets holds the base plus one end per row"
         );
-        with_scratch(&BATCH_BYTES_SCRATCH, |decoded_buffer| {
-            with_scratch(&BATCH_OFFSETS_SCRATCH, |batch_offsets| {
-                let mut batch_start = 0usize;
-                while batch_start < row_count {
-                    let batch_end = stream_batch_end(row_out_offsets, batch_start, row_count);
-                    self.decode_range(
+        with_query_scratch(
+            |scratch| &scratch.batch_bytes,
+            |decoded_buffer| {
+                with_query_scratch(
+                    |scratch| &scratch.batch_offsets,
+                    |batch_offsets| {
+                        let mut batch_start = 0usize;
+                        while batch_start < row_count {
+                            let batch_end =
+                                stream_batch_end(row_out_offsets, batch_start, row_count);
+                            self.decode_range_impl(
                         narrow(batch_start)..narrow(batch_end),
                         decoded_buffer,
                         batch_offsets,
@@ -64,20 +68,22 @@ impl FrseBlock {
                         "batch_start < batch_end <= row_count, so decode_range cannot reject \
                          the range",
                     );
-                    assert_eq!(
-                        batch_offsets.len(),
-                        batch_end - batch_start + 1,
-                        "decode_range writes the base plus one end per decoded row"
-                    );
-                    for local_row in 0..(batch_end - batch_start) {
-                        let row_start = batch_offsets[local_row] as usize;
-                        let row_end = batch_offsets[local_row + 1] as usize;
-                        visit(batch_start + local_row, &decoded_buffer[row_start..row_end]);
-                    }
-                    batch_start = batch_end;
-                }
-            });
-        });
+                            assert_eq!(
+                                batch_offsets.len(),
+                                batch_end - batch_start + 1,
+                                "decode_range writes the base plus one end per decoded row"
+                            );
+                            for local_row in 0..(batch_end - batch_start) {
+                                let row_start = batch_offsets[local_row] as usize;
+                                let row_end = batch_offsets[local_row + 1] as usize;
+                                visit(batch_start + local_row, &decoded_buffer[row_start..row_end]);
+                            }
+                            batch_start = batch_end;
+                        }
+                    },
+                );
+            },
+        );
     }
 
     /// Decode a known-valid `row_id` into a stack buffer for rows `<= 256B`, or into the reused
@@ -90,11 +96,11 @@ impl FrseBlock {
         row_id: usize,
         callback: impl FnOnce(&[u8]) -> R,
     ) -> R {
-        self.with_decoded_valid_row_in(&ROW_SCRATCH, row_id, callback)
+        self.with_decoded_valid_row_in(|scratch| &scratch.row, row_id, callback)
     }
 
     /// [`Self::with_decoded_valid_row`] for two rows at once; the second long row decodes into
-    /// its own slot, since the first may hold `ROW_SCRATCH`.
+    /// its own slot, since the first may hold `QueryScratch::row`.
     ///
     /// Caller must ensure both rows are in bounds and valid.
     #[inline]
@@ -105,16 +111,18 @@ impl FrseBlock {
         callback: impl FnOnce(&[u8], &[u8]) -> R,
     ) -> R {
         self.with_decoded_valid_row(left_row_id, |left_row| {
-            self.with_decoded_valid_row_in(&PAIR_ROW_SCRATCH, right_row_id, |right_row| {
-                callback(left_row, right_row)
-            })
+            self.with_decoded_valid_row_in(
+                |scratch| &scratch.pair_row,
+                right_row_id,
+                |right_row| callback(left_row, right_row),
+            )
         })
     }
 
     #[inline]
     fn with_decoded_valid_row_in<R>(
         &self,
-        long_row_slot: &'static ScratchSlot<u8>,
+        long_row_slot: fn(&QueryScratch) -> &Cell<Vec<u8>>,
         row_id: usize,
         callback: impl FnOnce(&[u8]) -> R,
     ) -> R {
@@ -137,12 +145,12 @@ impl FrseBlock {
     #[inline(never)]
     fn with_decoded_long_row<R>(
         &self,
-        long_row_slot: &'static ScratchSlot<u8>,
+        long_row_slot: fn(&QueryScratch) -> &Cell<Vec<u8>>,
         row_id: usize,
         row_len: usize,
         callback: impl FnOnce(&[u8]) -> R,
     ) -> R {
-        with_scratch(long_row_slot, |heap_buffer| {
+        with_query_scratch(long_row_slot, |heap_buffer| {
             // Cannot overflow: `row_len` is a `u32` difference (`config.rs` const assert).
             let needed_capacity = row_len + DECODE_BUFFER_PADDING as usize;
             if heap_buffer.len() < needed_capacity {

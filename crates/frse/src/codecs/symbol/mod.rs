@@ -68,7 +68,13 @@ pub(crate) use query::{
     symbol_early_exit_eq_ignore_ascii_case, symbol_early_exit_starts_with,
     symbol_early_exit_starts_with_ignore_ascii_case, symbol_streams_eq,
 };
-pub(crate) use train::{SymbolScratchSlot, release_symbol_thread_scratch};
+pub(crate) use train::SymbolScratchSlot;
+
+/// Release all per-thread symbol scratch buffers (training/encoding workspace and filter verdicts).
+pub(crate) fn release_symbol_thread_scratch() {
+    train::release_symbol_train_thread_scratch();
+    crate::util::scratch::release_scratch(&query::VERDICT_SCRATCH);
+}
 
 use crate::config::{CodecConfig, DECODE_BUFFER_PADDING};
 

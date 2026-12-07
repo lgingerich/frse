@@ -244,22 +244,26 @@ fn run_queries() {
         };
         let frse_eq_gbps = bench_query(&|block, output_bitmap| {
             block
-                .filter_eq(&eq_needle, None, output_bitmap)
+                .filter()
+                .eq(&eq_needle, output_bitmap)
                 .expect("selection mask covers every row");
         });
         let frse_starts_with_gbps = bench_query(&|block, output_bitmap| {
             block
-                .filter_starts_with(&prefix_needle, None, output_bitmap)
+                .filter()
+                .starts_with(&prefix_needle, output_bitmap)
                 .expect("selection mask covers every row");
         });
         let frse_lt_gbps = bench_query(&|block, output_bitmap| {
             block
-                .filter_lt(&lt_bound, None, output_bitmap)
+                .filter()
+                .lt(&lt_bound, output_bitmap)
                 .expect("selection mask covers every row");
         });
         let frse_contains_gbps = bench_query(&|block, output_bitmap| {
             block
-                .filter_contains(&contains_needle, None, output_bitmap)
+                .filter()
+                .contains(&contains_needle, output_bitmap)
                 .expect("selection mask covers every row");
         });
 
@@ -331,7 +335,7 @@ fn run_configs() {
             let readback_start = Instant::now();
             while iters < 5 || readback_start.elapsed().as_secs_f64() < 0.04 {
                 for block in &encoded_blocks {
-                    block.decode_all(&mut out, &mut offsets);
+                    block.decode().all(&mut out, &mut offsets);
                     checksum ^= simd_checksum(&out);
                 }
                 iters += 1;
@@ -358,7 +362,10 @@ fn run_configs() {
             .iter()
             .map(|block| {
                 codec
-                    .encode_with_options(block, EncodeOptions::new().with_seed(&seed))
+                    .encode_with(
+                        frse::EncodeInput::slices(block),
+                        EncodeOptions::new().with_seed(&seed),
+                    )
                     .unwrap_or_else(|err| panic!("bench encode failed: {err}"))
             })
             .collect();
@@ -373,7 +380,7 @@ fn run_configs() {
         let readback_start = Instant::now();
         while iters < 5 || readback_start.elapsed().as_secs_f64() < 0.04 {
             for block in &encoded_blocks {
-                block.decode_all(&mut out, &mut offsets);
+                block.decode().all(&mut out, &mut offsets);
                 checksum ^= simd_checksum(&out);
             }
             iters += 1;

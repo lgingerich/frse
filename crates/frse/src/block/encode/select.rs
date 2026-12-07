@@ -8,9 +8,13 @@ use super::residual::{
     SymbolChoice, select_symbol_table_scaled, try_encode_radix4, try_encode_radix64,
 };
 use super::{ANCHOR_TRAINING_BYTES_MIN, EncodeSettings, FRONT_CODING_SAVING_RATIO_MIN};
+use crate::block::wire::{ANCHOR_TABLE_HEADER_BYTES, PAYLOAD_LEN_BYTES};
 use crate::block::{PREFIX_DICTIONARY_PREFIXES_MAX, ResidualData, STRIDE8_ROWS};
 use crate::block::{PackedResidual, RadixResidual, SkeletonResidual};
-use crate::codecs::mini_block::{MINI_BLOCK_ROWS, id_byte_width};
+use crate::codecs::mini_block::{
+    MINI_BLOCK_ROWS, id_byte_width, packed_group_bytes, sparse_group_wire_len,
+    sparse_wire_header_bytes,
+};
 use crate::codecs::radix::{
     Alphabet16, Alphabet64, RadixExceptions, RadixSample, discover_radix64_sample,
 };
@@ -22,19 +26,6 @@ use crate::util::wire::{
     packed_u32_slice_wire_len,
 };
 use crate::util::{f64_to_usize, narrow, u64_to_usize};
-
-// Fixed-size wire fields the MDL estimators count, named after the writer calls they mirror
-// (`block/wire.rs`, `MiniBlockIds::write_wire`). Variable-size radix metadata (alphabets and
-// skeletons) comes from the writers' own `WIRE_LEN` and `wire_len()`.
-/// `u32` byte length the writer puts before each residual payload.
-const PAYLOAD_LEN_BYTES: usize = size_of::<u32>();
-/// `write_anchor_table` header: `u32` anchor count plus `u32` payload byte length.
-const ANCHOR_TABLE_HEADER_BYTES: usize = 2 * size_of::<u32>();
-/// Sparse `MiniBlockIds` fixed fields: `u8` bit width, `u32` group count, and the trailing `u32`
-/// packed byte length (the 2-bit group-kind table is counted separately).
-const SPARSE_MINI_IDS_HEADER_BYTES: usize = size_of::<u8>() + 2 * size_of::<u32>();
-/// `u64` exception mask a sparse mini-block group writes after its base id.
-const SPARSE_EXCEPTION_MASK_BYTES: usize = size_of::<u64>();
 
 /// Owned `(SymbolTable, SymbolEncoder)` trained during full-block MDL probing that can be reused
 /// directly by the final block encoder without re-training.
@@ -1297,7 +1288,7 @@ fn estimate_whole_dictionary_prefilter(sample: &AnchorSample<'_>) -> WholeDictio
         (distinct_estimate - 1).ilog2() as usize + 1
     };
     let id_bytes = id_byte_width(bit_width);
-    let dense_group_bytes = (MINI_BLOCK_ROWS * bit_width).div_ceil(8);
+    let dense_group_bytes = packed_group_bytes(MINI_BLOCK_ROWS, bit_width);
     let nonconstant_bytes_average = if sample.chunk_exception_rates.is_empty() || bit_width == 0 {
         dense_group_bytes as f64
     } else {
@@ -1308,14 +1299,12 @@ fn estimate_whole_dictionary_prefilter(sample: &AnchorSample<'_>) -> WholeDictio
                     .round()
                     .clamp(1.0, (MINI_BLOCK_ROWS - 1) as f64),
             );
-            let sparse_bytes =
-                id_bytes + SPARSE_EXCEPTION_MASK_BYTES + (exception_count * bit_width).div_ceil(8);
+            let sparse_bytes = sparse_group_wire_len(exception_count, bit_width, id_bytes);
             sum_bytes += dense_group_bytes.min(sparse_bytes) as f64;
         }
         sum_bytes / (sample.chunk_exception_rates.len() as f64)
     };
-    // The group-kind table packs four 2-bit kinds per byte.
-    let header_and_kinds = SPARSE_MINI_IDS_HEADER_BYTES + group_count.div_ceil(4);
+    let header_and_kinds = sparse_wire_header_bytes(group_count);
     let mini_ids_wire = header_and_kinds
         + f64_to_usize(
             ((group_count as f64)

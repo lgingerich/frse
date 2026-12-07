@@ -13,7 +13,7 @@ use crate::util::bytes::{
     ascii_contains_ignore_case, ascii_ends_with_ignore_case, ascii_eq_ignore_case,
     ascii_starts_with_ignore_case,
 };
-use crate::util::scratch::{NFA_MASK_SCRATCH, with_scratch};
+use crate::util::scratch::{with_query_scratch, with_scratch};
 
 impl FrseBlock {
     /// Vectorized ASCII case-insensitive equality filter (`ILIKE` exact match) with compressed
@@ -24,7 +24,7 @@ impl FrseBlock {
     ///
     /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(row_count / 64)`
     /// words.
-    pub fn filter_eq_ignore_ascii_case(
+    pub(in crate::block) fn filter_eq_ignore_ascii_case_impl(
         &self,
         needle: &[u8],
         selection_mask: Option<&[u64]>,
@@ -109,7 +109,7 @@ impl FrseBlock {
     ///
     /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(row_count / 64)`
     /// words.
-    pub fn filter_starts_with_ignore_ascii_case(
+    pub(in crate::block) fn filter_starts_with_ignore_ascii_case_impl(
         &self,
         prefix_needle: &[u8],
         selection_mask: Option<&[u64]>,
@@ -181,7 +181,7 @@ impl FrseBlock {
     ///
     /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(row_count / 64)`
     /// words.
-    pub fn filter_ends_with_ignore_ascii_case(
+    pub(in crate::block) fn filter_ends_with_ignore_ascii_case_impl(
         &self,
         suffix_needle: &[u8],
         selection_mask: Option<&[u64]>,
@@ -253,7 +253,7 @@ impl FrseBlock {
     ///
     /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(row_count / 64)`
     /// words.
-    pub fn filter_contains_ignore_ascii_case(
+    pub(in crate::block) fn filter_contains_ignore_ascii_case_impl(
         &self,
         needle: &[u8],
         selection_mask: Option<&[u64]>,
@@ -287,16 +287,19 @@ impl FrseBlock {
                 },
         } = &self.data
         {
-            with_scratch(&NFA_MASK_SCRATCH, |nfa_masks| {
-                filter_contains_direct_symbol_ignore_ascii_case(
-                    SymbolStream::new(symbol_table, token_offsets, payload),
-                    &symbol_table.build_nfa_filter_ignore_ascii_case(needle, nfa_masks),
-                    row_out_offsets,
-                    needle,
-                    active_rows,
-                    output_bitmap,
-                );
-            });
+            with_query_scratch(
+                |scratch| &scratch.nfa_mask,
+                |nfa_masks| {
+                    filter_contains_direct_symbol_ignore_ascii_case(
+                        SymbolStream::new(symbol_table, token_offsets, payload),
+                        &symbol_table.build_nfa_filter_ignore_ascii_case(needle, nfa_masks),
+                        row_out_offsets,
+                        needle,
+                        active_rows,
+                        output_bitmap,
+                    );
+                },
+            );
             return Ok(());
         }
         self.filter_predicate_rows(active_rows, output_bitmap, |row| {

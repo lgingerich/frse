@@ -10,23 +10,25 @@ use std::marker::PhantomData;
 use std::sync::{Arc, OnceLock};
 
 use super::{
-    AnchorMode, AnchorTable, BlockData, EXT_ANCHOR_FRONT_CODED, EXT_HAS_CHECKSUM, EXT_HAS_NULLS,
-    EXT_KNOWN_MASK, FrseBlock, PREFIX_DICTIONARY_PREFIXES_MAX, PackedResidual, PrefixFrame,
-    PrefixIndex, RadixResidual, ResidualData, ResidualMode, STRIDE8_ROW_SHIFT, STRIDE8_ROWS,
-    SkeletonResidual, Sorted, Unsorted, WIRE_CHECKSUM_BYTES, WIRE_CHECKSUMMED_BYTES_MIN,
-    WIRE_HEADER_BYTES, WIRE_MAGIC, WIRE_VERSION, row_len, skeleton_row_span,
+    AnchorMode, AnchorTable, AnchorWireState, BlockData, EXT_ANCHOR_FRONT_CODED, EXT_HAS_CHECKSUM,
+    EXT_HAS_NULLS, EXT_KNOWN_MASK, FrseBlock, PREFIX_DICTIONARY_PREFIXES_MAX, PackedResidual,
+    PrefixFrame, PrefixIndex, RadixResidual, ResidualData, ResidualMode, STRIDE8_ROW_SHIFT,
+    STRIDE8_ROWS, SkeletonResidual, Sorted, Unsorted, WIRE_CHECKSUM_BYTES,
+    WIRE_CHECKSUMMED_BYTES_MIN, WIRE_HEADER_BYTES, WIRE_MAGIC, WIRE_VERSION, row_len,
+    skeleton_row_span,
 };
 use crate::codecs::mini_block::{GroupKind, MINI_BLOCK_ROWS, MiniBlockIds, group_row_count};
 use crate::codecs::radix::{Alphabet16, Alphabet64, RadixExceptions, SkeletonTemplate};
-use crate::codecs::symbol::{SeedDictionary, SymbolTable};
+use crate::codecs::symbol::{SeedDictionary, SymbolEncoder, SymbolTable};
 use crate::config::{DECODE_BUFFER_PADDING, DecodeLimits, RESIDUAL_PADDING_BYTES};
 use crate::errors::CodecError;
 use crate::util::bitmap::{BYTE_BIT_MASK, is_valid_bit, validity_word, word_tail_mask};
+use crate::util::bytes::lcp_len;
 use crate::util::crc32c::crc32c;
 use crate::util::wire::{
     BorrowedPackedU32, CountingSink, WireReader, WireSink, read_packed_u16_slice,
-    read_packed_u32_lens, read_packed_u32_slice_with_raw, write_packed_u16_slice,
-    write_packed_u32_lens,
+    read_packed_u32_lens, read_packed_u32_slice, write_packed_u16_slice, write_packed_u32_lens,
+    write_packed_u32_slice,
 };
 use crate::util::{narrow, u64_to_usize};
 
@@ -561,7 +563,7 @@ impl FrseBlock {
     fn write_wire_body_payload(&self, out: &mut impl WireSink) {
         match &self.data {
             BlockData::WholeDictionary { anchors, ids, .. } => {
-                write_anchor_table(anchors, out);
+                write_anchor_table(anchors, self.symbol_table.as_ref(), out);
                 ids.write_wire(out);
             }
             BlockData::Framed {
@@ -570,7 +572,7 @@ impl FrseBlock {
                 residuals,
             } => {
                 if let Some(frame) = prefix {
-                    write_anchor_table(&frame.anchors, out);
+                    write_anchor_table(&frame.anchors, self.symbol_table.as_ref(), out);
                 }
                 write_packed_u32_lens(row_out_offsets, out);
                 if let Some(frame) = prefix {
@@ -600,6 +602,17 @@ impl FrseBlock {
     /// before allocation by caller-supplied [`DecodeLimits`] in `options`.
     pub fn from_bytes(bytes: &[u8], options: &ReadOptions<'_>) -> Result<Self, CodecError> {
         let header = ParsedHeader::parse(bytes)?.verify_checksum_if_present()?;
+        Self::from_verified_header(bytes, header, options)
+    }
+
+    /// Deserialize a [`FrseBlock`] from a header whose integrity has already been verified (or
+    /// explicitly trusted by [`FrseBlockRef::from_bytes_trusted`](crate::FrseBlockRef::from_bytes_trusted)),
+    /// avoiding a redundant CRC32C pass when materializing a [`FrseBlockRef`](crate::FrseBlockRef).
+    pub(super) fn from_verified_header<S: IntegrityChecked + Copy>(
+        bytes: &[u8],
+        header: ParsedHeader<'_, S>,
+        options: &ReadOptions<'_>,
+    ) -> Result<Self, CodecError> {
         let flags = header.flags;
         let limits = options.limits;
         if header.row_count > limits.rows_max {
@@ -786,9 +799,9 @@ impl FramedLayout<'_> {
     }
 }
 
-fn read_framed_body(
+fn read_framed_body<S: IntegrityChecked>(
     mut reader: WireReader<'_>,
-    header: ParsedHeader<'_, ChecksumVerified>,
+    header: ParsedHeader<'_, S>,
     anchors: Option<AnchorTable>,
     validity_ref: Option<&[u8]>,
     codecs: ResidualCodecs<'_>,
@@ -848,6 +861,12 @@ fn read_framed_body(
         total_raw_bytes,
     ))
 }
+
+/// Byte width of the `u32` payload length prefix written before each residual stream.
+pub(super) const PAYLOAD_LEN_BYTES: usize = size_of::<u32>();
+/// Fixed bytes written by [`write_anchor_table`]: `u32` anchor count plus `u32` payload byte
+/// length (variable-length `byte_offsets` and optional front-coded LCP streams are added on top).
+pub(super) const ANCHOR_TABLE_HEADER_BYTES: usize = 2 * size_of::<u32>();
 
 fn write_residuals_wire(
     residuals: &ResidualData,
@@ -1230,60 +1249,142 @@ fn read_prefix_dictionary_row_anchors(
     Ok(row_anchors)
 }
 
-fn write_anchor_table<S>(anchors: &AnchorTable<S>, out: &mut impl WireSink) {
+fn write_anchor_table<S>(
+    anchors: &AnchorTable<S>,
+    symbol_table: Option<&Arc<SymbolTable>>,
+    out: &mut impl WireSink,
+) {
     let count = anchors.count();
     out.write_u32_le(narrow(count));
     write_packed_u32_lens(&anchors.byte_offsets, out);
-    if let Some(lcp_wire) = &anchors.front_coded_lcp_wire {
+    match &anchors.wire_state {
+        AnchorWireState::Raw => {
+            let raw = &anchors.data[..anchors.raw_data_len()];
+            out.write_u32_le(narrow(raw.len()));
+            out.extend_bytes(raw);
+        }
+        AnchorWireState::Compressed(cached) => {
+            if let Some(compressed) = cached {
+                out.write_u32_le(narrow(compressed.len()));
+                out.extend_bytes(compressed);
+            } else {
+                write_symbol_encoded_bytes(
+                    &anchors.data[..anchors.raw_data_len()],
+                    symbol_table,
+                    out,
+                );
+            }
+        }
+        AnchorWireState::FrontCoded {
+            wire_compressed,
+            cached_lcp,
+            cached_compressed,
+        } => {
+            write_front_coded_anchor_payload(
+                anchors,
+                *wire_compressed,
+                cached_lcp.as_deref(),
+                cached_compressed.as_deref(),
+                symbol_table,
+                out,
+            );
+        }
+    }
+}
+
+fn write_symbol_encoded_bytes(
+    raw: &[u8],
+    symbol_table: Option<&Arc<SymbolTable>>,
+    out: &mut impl WireSink,
+) {
+    let symbol_table =
+        symbol_table.expect("a wire-compressed anchor table always has a block symbol table");
+    let encoder = SymbolEncoder::from_symbol_table(Arc::clone(symbol_table));
+    let mut compressed = Vec::with_capacity(raw.len());
+    encoder.encode(raw, &mut compressed);
+    out.write_u32_le(narrow(compressed.len()));
+    out.extend_bytes(&compressed);
+}
+
+fn write_front_coded_anchor_payload<S>(
+    anchors: &AnchorTable<S>,
+    wire_compressed: bool,
+    cached_lcp: Option<&[u8]>,
+    cached_compressed: Option<&[u8]>,
+    symbol_table: Option<&Arc<SymbolTable>>,
+    out: &mut impl WireSink,
+) {
+    let count = anchors.count();
+    assert!(
+        count >= 2,
+        "readers reject front-coded tables of fewer than 2 anchors"
+    );
+    if let Some(lcp_wire) = cached_lcp {
         out.extend_bytes(lcp_wire);
-        if let Some(compressed) = &anchors.wire_compressed {
+        if let Some(compressed) = cached_compressed {
             out.write_u32_le(narrow(compressed.len()));
             out.extend_bytes(compressed);
         } else {
-            // The LCP stream was produced by the encoder (or validated by the wire reader), so
-            // failing to re-read it is a programmer error, not bad input.
-            const LCP_VALID: &str = "front-coded LCP stream was produced or validated in-crate";
-            assert!(
-                count >= 2,
-                "readers reject front-coded tables of fewer than 2 anchors"
-            );
-            // `D` anchors have `D - 1` adjacent LCPs.
-            let lcp_count = count - 1;
-            let mut lcp_reader = WireReader::new(lcp_wire);
-            let lcps =
-                BorrowedPackedU32::borrow(&mut lcp_reader, narrow(lcp_count)).expect(LCP_VALID);
-            let total_lcp = lcps.sum().expect(LCP_VALID) as usize;
-            let raw_anchor_bytes = anchors.byte_offsets[count] as usize;
-            let suffix_bytes = raw_anchor_bytes - total_lcp;
-            out.write_u32_le(narrow(suffix_bytes));
-            // One path for counting and writing: a `CountingSink` sums the same suffix slices.
-            let suffixes_start = out.written_bytes();
-            if count > 0 {
-                out.extend_bytes(anchors.slice(0));
-                let mut anchor_index = 1usize;
-                lcps.for_each_group(|group| {
-                    for &shared in group {
-                        out.extend_bytes(&anchors.slice(anchor_index)[shared as usize..]);
-                        anchor_index += 1;
-                    }
-                })
-                .expect(LCP_VALID);
-                assert_eq!(
-                    anchor_index, count,
-                    "front-coding writes one suffix per anchor"
-                );
-            }
-            assert_eq!(
-                out.written_bytes() - suffixes_start,
-                suffix_bytes as u64,
-                "the suffixes sum to the anchor bytes minus their shared LCP bytes"
-            );
+            write_front_coded_cached_uncompressed(anchors, lcp_wire, out);
         }
         return;
     }
-    let wire = anchors.raw_wire_bytes();
-    out.write_u32_le(narrow(wire.len()));
-    out.extend_bytes(wire);
+    let mut lcps = Vec::with_capacity(count - 1);
+    let mut total_lcp = 0usize;
+    for anchor_index in 1..count {
+        let shared = lcp_len(anchors.slice(anchor_index - 1), anchors.slice(anchor_index));
+        total_lcp += shared;
+        lcps.push(narrow(shared));
+    }
+    write_packed_u32_slice(&lcps, out);
+    let suffix_bytes = anchors.raw_data_len() - total_lcp;
+    if wire_compressed {
+        let mut suffixes = Vec::with_capacity(suffix_bytes);
+        suffixes.extend_from_slice(anchors.slice(0));
+        for (anchor_index, &shared) in (1..count).zip(&lcps) {
+            suffixes.extend_from_slice(&anchors.slice(anchor_index)[shared as usize..]);
+        }
+        write_symbol_encoded_bytes(&suffixes, symbol_table, out);
+    } else {
+        out.write_u32_le(narrow(suffix_bytes));
+        out.extend_bytes(anchors.slice(0));
+        for (anchor_index, &shared) in (1..count).zip(&lcps) {
+            out.extend_bytes(&anchors.slice(anchor_index)[shared as usize..]);
+        }
+    }
+}
+
+fn write_front_coded_cached_uncompressed<S>(
+    anchors: &AnchorTable<S>,
+    lcp_wire: &[u8],
+    out: &mut impl WireSink,
+) {
+    const LCP_VALID: &str = "front-coded LCP stream was produced in-crate";
+    let count = anchors.count();
+    let mut lcp_reader = WireReader::new(lcp_wire);
+    let lcps = BorrowedPackedU32::borrow(&mut lcp_reader, narrow(count - 1)).expect(LCP_VALID);
+    let total_lcp = lcps.sum().expect(LCP_VALID) as usize;
+    let suffix_bytes = anchors.raw_data_len() - total_lcp;
+    out.write_u32_le(narrow(suffix_bytes));
+    let suffixes_start = out.written_bytes();
+    out.extend_bytes(anchors.slice(0));
+    let mut anchor_index = 1usize;
+    lcps.for_each_group(|group| {
+        for &shared in group {
+            out.extend_bytes(&anchors.slice(anchor_index)[shared as usize..]);
+            anchor_index += 1;
+        }
+    })
+    .expect(LCP_VALID);
+    assert_eq!(
+        anchor_index, count,
+        "front-coding writes one suffix per anchor"
+    );
+    assert_eq!(
+        out.written_bytes() - suffixes_start,
+        suffix_bytes as u64,
+        "the suffixes sum to the anchor bytes minus their shared LCP bytes"
+    );
 }
 
 /// Validate that `WholeDictionary` anchors are strictly sorted in unsigned byte lexicographic
@@ -1340,10 +1441,11 @@ fn read_front_coded_anchor_table(
             detail: "decoded size exceeds DecodeLimits::decoded_bytes_max",
         });
     }
-    let (lcp_lens, lcp_raw_wire) = read_packed_u32_slice_with_raw(reader, anchor_count - 1)?;
+    let lcp_lens = read_packed_u32_slice(reader, anchor_count - 1)?;
     let total_suffix_bytes = read_front_coded_anchor_table_suffix_bytes(&byte_offsets, &lcp_lens)?;
     // `total_suffix_bytes <= raw_anchor_bytes <= decoded_bytes_max`, so the payload reader's own
     // limit check cannot fire here.
+    let wire_compressed = matches!(payload, AnchorPayload::SymbolCompressed(_));
     let suffixes = read_anchor_payload(reader, payload, total_suffix_bytes, decoded_bytes_max)?;
 
     let padded = raw_anchor_bytes
@@ -1356,14 +1458,17 @@ fn read_front_coded_anchor_table(
         &mut data,
         &byte_offsets,
         &lcp_lens,
-        &suffixes.decoded[..total_suffix_bytes],
+        &suffixes[..total_suffix_bytes],
     )?;
 
     Ok(AnchorTable::new_sorted(
         data,
         byte_offsets,
-        suffixes.wire_compressed,
-        Some(lcp_raw_wire.to_vec()),
+        AnchorWireState::FrontCoded {
+            wire_compressed,
+            cached_lcp: None,
+            cached_compressed: None,
+        },
         narrow(len_max),
     ))
 }
@@ -1452,23 +1557,17 @@ fn read_front_coded_anchor_table_rebuild(
     Ok(len_max)
 }
 
-/// An anchor payload read by [`read_anchor_payload`].
-struct DecodedAnchorPayload<'a> {
-    /// The decoded bytes: borrowed raw wire bytes, or a decode buffer with
-    /// [`DECODE_BUFFER_PADDING`] zero bytes after the decoded length.
-    decoded: Cow<'a, [u8]>,
-    /// The `Symbol`-compressed wire bytes, kept so the block re-serializes byte for byte.
-    wire_compressed: Option<Vec<u8>>,
-}
-
 /// Read an anchor payload (`u32` wire length + bytes) that decodes to exactly `decoded_len`
 /// bytes, rejecting a decoded size over `decoded_bytes_max` before decoding.
+///
+/// Returns borrowed raw wire bytes or an owned decode buffer with [`DECODE_BUFFER_PADDING`] zero
+/// bytes after `decoded_len`.
 fn read_anchor_payload<'a>(
     reader: &mut WireReader<'a>,
     payload: AnchorPayload<'_>,
     decoded_len: usize,
     decoded_bytes_max: usize,
-) -> Result<DecodedAnchorPayload<'a>, CodecError> {
+) -> Result<Cow<'a, [u8]>, CodecError> {
     let wire_len = reader.read_u32_le()? as usize;
     let raw_wire = reader.read_bytes(wire_len)?;
     if decoded_len > decoded_bytes_max {
@@ -1490,10 +1589,7 @@ fn read_anchor_payload<'a>(
                 })?;
             let mut buffer = vec![0u8; padded];
             symbol_table.decode_checked(raw_wire, decoded_len, &mut buffer)?;
-            Ok(DecodedAnchorPayload {
-                decoded: Cow::Owned(buffer),
-                wire_compressed: Some(raw_wire.to_vec()),
-            })
+            Ok(Cow::Owned(buffer))
         }
         AnchorPayload::Raw => {
             if wire_len != decoded_len {
@@ -1501,10 +1597,7 @@ fn read_anchor_payload<'a>(
                     detail: "uncompressed anchor payload length mismatch",
                 });
             }
-            Ok(DecodedAnchorPayload {
-                decoded: Cow::Borrowed(raw_wire),
-                wire_compressed: None,
-            })
+            Ok(Cow::Borrowed(raw_wire))
         }
     }
 }
@@ -1521,7 +1614,7 @@ enum AnchorPayload<'a> {
 struct RawAnchorBuffers {
     data: Vec<u8>,
     byte_offsets: Vec<u32>,
-    wire_compressed: Option<Vec<u8>>,
+    wire_compressed: bool,
 }
 
 /// Read the anchor count, prefix-sum offsets, and uncompressed/decompressed padded anchor payload.
@@ -1533,8 +1626,9 @@ fn read_raw_anchor_buffers(
     decoded_bytes_max: usize,
 ) -> Result<RawAnchorBuffers, CodecError> {
     let raw_anchor_bytes = byte_offsets[anchor_count] as usize;
-    let anchor_payload = read_anchor_payload(reader, payload, raw_anchor_bytes, decoded_bytes_max)?;
-    let data = match anchor_payload.decoded {
+    let wire_compressed = matches!(payload, AnchorPayload::SymbolCompressed(_));
+    let decoded = read_anchor_payload(reader, payload, raw_anchor_bytes, decoded_bytes_max)?;
+    let data = match decoded {
         Cow::Owned(buffer) => buffer,
         Cow::Borrowed(raw_wire) => {
             let padded = raw_anchor_bytes
@@ -1556,12 +1650,12 @@ fn read_raw_anchor_buffers(
     Ok(RawAnchorBuffers {
         data,
         byte_offsets,
-        wire_compressed: anchor_payload.wire_compressed,
+        wire_compressed,
     })
 }
 
-fn resolve_anchor_payload<'s>(
-    header: &ParsedHeader<'_, ChecksumVerified>,
+fn resolve_anchor_payload<'s, S: IntegrityChecked>(
+    header: &ParsedHeader<'_, S>,
     symbol_table: Option<&'s SymbolTable>,
 ) -> Result<AnchorPayload<'s>, CodecError> {
     if header.flags.anchor_wire_compressed {
@@ -1577,9 +1671,9 @@ fn resolve_anchor_payload<'s>(
 }
 
 /// Read and strictly sort-validate a `WholeDictionary` anchor table.
-fn read_sorted_anchor_table(
+fn read_sorted_anchor_table<S: IntegrityChecked>(
     reader: &mut WireReader<'_>,
-    header: &ParsedHeader<'_, ChecksumVerified>,
+    header: &ParsedHeader<'_, S>,
     decoded_bytes_max: usize,
     symbol_table: Option<&SymbolTable>,
 ) -> Result<AnchorTable<Sorted>, CodecError> {
@@ -1613,19 +1707,23 @@ fn read_sorted_anchor_table(
         len_max <= raw.byte_offsets[anchor_count] as usize,
         "it is one anchor's length"
     );
+    let wire_state = if raw.wire_compressed {
+        AnchorWireState::Compressed(None)
+    } else {
+        AnchorWireState::Raw
+    };
     Ok(AnchorTable::new_sorted(
         raw.data,
         raw.byte_offsets,
-        raw.wire_compressed,
-        None,
+        wire_state,
         narrow(len_max),
     ))
 }
 
 /// Read an unsorted prefix-frame anchor table (`Stride8Prefix` or `PrefixDictionary`).
-fn read_unsorted_anchor_table(
+fn read_unsorted_anchor_table<S: IntegrityChecked>(
     reader: &mut WireReader<'_>,
-    header: &ParsedHeader<'_, ChecksumVerified>,
+    header: &ParsedHeader<'_, S>,
     decoded_bytes_max: usize,
     symbol_table: Option<&SymbolTable>,
 ) -> Result<AnchorTable<Unsorted>, CodecError> {
@@ -1664,17 +1762,22 @@ fn read_unsorted_anchor_table(
         len_max <= raw.byte_offsets[anchor_count] as usize,
         "it is one anchor's length"
     );
+    let wire_state = if raw.wire_compressed {
+        AnchorWireState::Compressed(None)
+    } else {
+        AnchorWireState::Raw
+    };
     Ok(AnchorTable::new_unsorted(
         raw.data,
         raw.byte_offsets,
-        raw.wire_compressed,
+        wire_state,
         narrow(len_max),
     ))
 }
 
 /// Reject an anchor count that does not fit the block's anchor mode and row count.
-fn read_anchor_table_check_count(
-    header: &ParsedHeader<'_, ChecksumVerified>,
+fn read_anchor_table_check_count<S: IntegrityChecked>(
+    header: &ParsedHeader<'_, S>,
     anchor_count: usize,
 ) -> Result<(), CodecError> {
     let row_count = header.row_count as usize;

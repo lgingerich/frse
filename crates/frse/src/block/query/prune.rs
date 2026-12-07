@@ -15,7 +15,7 @@ use crate::codecs::mini_block::{GroupKind, MINI_BLOCK_ROWS, MiniBlockIds, group_
 use crate::util::bitmap::{is_valid_bit, validity_word};
 use crate::util::bytes::next_prefix_upper_bound;
 use crate::util::narrow;
-use crate::util::scratch::{BOUND_SCRATCH, with_scratch};
+use crate::util::scratch::with_query_scratch;
 
 impl FrseBlock {
     /// Minimum non-null value in this block under unsigned byte lexicographic order (`None` if the
@@ -26,7 +26,7 @@ impl FrseBlock {
     /// statistics without duplicating raw strings inside the `FRSE` block header.
     #[inline]
     #[must_use]
-    pub fn value_min(&self) -> Option<&[u8]> {
+    pub(in crate::block) fn value_min_impl(&self) -> Option<&[u8]> {
         self.zone_map_bounds().map(|(value_min, _)| value_min)
     }
 
@@ -36,7 +36,7 @@ impl FrseBlock {
     /// Lazily computed once and cached in memory.
     #[inline]
     #[must_use]
-    pub fn value_max(&self) -> Option<&[u8]> {
+    pub(in crate::block) fn value_max_impl(&self) -> Option<&[u8]> {
         self.zone_map_bounds().map(|(_, value_max)| value_max)
     }
 
@@ -184,7 +184,7 @@ impl FrseBlock {
     ///    rejection in `O(1)` when `exceptions.is_none()`.
     /// 3. Exact `(min, max)` zone-map bounds check (`needle < min || needle > max`).
     #[must_use]
-    pub fn might_contain(&self, needle: &[u8]) -> bool {
+    pub(in crate::block) fn might_contain_impl(&self, needle: &[u8]) -> bool {
         if self.valid_count() == 0 {
             return false;
         }
@@ -220,7 +220,11 @@ impl FrseBlock {
     /// when no non-null row in this block can fall inside the interval bounded by `lower` and
     /// `upper` (each side `Included`, `Excluded`, or `Unbounded`).
     #[must_use]
-    pub fn might_contain_range(&self, lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> bool {
+    pub(in crate::block) fn might_contain_range_impl(
+        &self,
+        lower: Bound<&[u8]>,
+        upper: Bound<&[u8]>,
+    ) -> bool {
         if self.valid_count() == 0 {
             return false;
         }
@@ -241,7 +245,7 @@ impl FrseBlock {
     /// Block-level prefix pruning predicate with **zero false negatives**: returns `false` only
     /// when no non-null row in this block can start with `prefix`.
     #[must_use]
-    pub fn might_contain_prefix(&self, prefix: &[u8]) -> bool {
+    pub(in crate::block) fn might_contain_prefix_impl(&self, prefix: &[u8]) -> bool {
         if self.valid_count() == 0 {
             return false;
         }
@@ -260,20 +264,23 @@ impl FrseBlock {
                 _ => {}
             }
         }
-        with_scratch(&BOUND_SCRATCH, |bound_buffer| {
-            let upper = next_prefix_upper_bound(prefix, bound_buffer);
-            self.might_contain_range(
-                Bound::Included(prefix),
-                upper.map_or(Bound::Unbounded, Bound::Excluded),
-            )
-        })
+        with_query_scratch(
+            |scratch| &scratch.bound,
+            |bound_buffer| {
+                let upper = next_prefix_upper_bound(prefix, bound_buffer);
+                self.might_contain_range_impl(
+                    Bound::Included(prefix),
+                    upper.map_or(Bound::Unbounded, Bound::Excluded),
+                )
+            },
+        )
     }
 
     /// Block-level substring pruning predicate with **zero false negatives**: returns `false` only
     /// when no non-null row in this block can contain `needle` (e.g. all-null block, `Direct +
     /// Empty`, or clean `Direct` radix alphabet/skeleton character-set rejection).
     #[must_use]
-    pub fn might_contain_substring(&self, needle: &[u8]) -> bool {
+    pub(in crate::block) fn might_contain_substring_impl(&self, needle: &[u8]) -> bool {
         if self.valid_count() == 0 {
             return false;
         }

@@ -6,14 +6,41 @@ use crate::errors::CodecError;
 use crate::util::bitmap::{is_valid_bit, normalize_validity};
 
 mod private {
-    pub trait Sealed {}
-    impl Sealed for i32 {}
-    impl Sealed for u32 {}
-    impl Sealed for i64 {}
+    /// Erased borrowed offset slice for [`EncodeInput`](crate::EncodeInput).
+    #[derive(Debug, Clone, Copy)]
+    pub enum OffsetSlice<'a> {
+        I32(&'a [i32]),
+        U32(&'a [u32]),
+        I64(&'a [i64]),
+    }
+
+    pub trait Sealed: Sized {
+        fn as_offset_slice(slice: &[Self]) -> OffsetSlice<'_>;
+    }
+    impl Sealed for i32 {
+        #[inline(always)]
+        fn as_offset_slice(slice: &[Self]) -> OffsetSlice<'_> {
+            OffsetSlice::I32(slice)
+        }
+    }
+    impl Sealed for u32 {
+        #[inline(always)]
+        fn as_offset_slice(slice: &[Self]) -> OffsetSlice<'_> {
+            OffsetSlice::U32(slice)
+        }
+    }
+    impl Sealed for i64 {
+        #[inline(always)]
+        fn as_offset_slice(slice: &[Self]) -> OffsetSlice<'_> {
+            OffsetSlice::I64(slice)
+        }
+    }
 }
 
+pub(crate) use private::OffsetSlice;
+
 /// Sealed offset integer type supported by flat-buffer columnar encode inputs
-/// ([`FrseCodec::encode_offsets`](crate::FrseCodec::encode_offsets)):
+/// ([`EncodeInput::offsets`](crate::EncodeInput::offsets)):
 /// - `i32` (Apache Arrow `Utf8` / `Binary`)
 /// - `u32` (FRSE / DuckDB / compact unsigned offsets)
 /// - `i64` (Apache Arrow `LargeUtf8` / `LargeBinary`)
@@ -23,6 +50,10 @@ pub trait ColumnOffset: Copy + private::Sealed {
     /// The implementations map `try_from`'s error to `None` with `.ok()`: the only failure is
     /// "does not fit", which `FlatRows::new` reports as [`CodecError::InvalidInput`].
     fn to_usize_checked(self) -> Option<usize>;
+}
+
+pub(crate) fn erase_offsets<O: ColumnOffset>(slice: &[O]) -> OffsetSlice<'_> {
+    O::as_offset_slice(slice)
 }
 
 impl ColumnOffset for i32 {

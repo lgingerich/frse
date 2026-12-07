@@ -144,32 +144,45 @@ fn frse_block_ref_zero_copy_fast_paths_and_full_parity() {
         assert!(!block_ref.might_contain(b"zzzz-not-a-uuid"));
         assert!(!block_ref.might_contain_prefix(b"ZZZZ"));
         assert!(!block_ref.might_contain_substring(b"xyz"));
-        assert_eq!(block_ref.byte_len(2).unwrap(), 36);
-        assert_eq!(block_ref.byte_len(5).unwrap(), 36);
-
-        let mut dst = [0u8; 36];
-        assert_eq!(block_ref.decode_row_exact(2, &mut dst).unwrap(), Some(36));
-        assert_eq!(&dst, uuid_refs[2]);
-        assert_eq!(block_ref.decode_row_exact(5, &mut dst).unwrap(), Some(36));
-        assert_eq!(&dst, uuid_refs[5]);
         assert!(block_ref.might_contain(uuid_refs[5]));
         assert!(block_ref.might_contain_prefix(&uuid_refs[5][..8]));
         assert!(
             !block_ref.is_materialized(),
-            "pruning, byte_len, and clean Direct+SkeletonNibble16 RA must NOT materialize!"
+            "metadata and clean Direct+SkeletonNibble16 pruning must NOT materialize!"
         );
 
-        // Zone-map stats & filters live on the block materialized once via `as_block`.
+        // Zone-map stats, RA, & filters live on the block materialized once via `as_block`.
         let materialized = block_ref.as_block().unwrap();
-        assert_eq!(materialized.value_min(), uuid_block.value_min());
-        assert_eq!(materialized.value_max(), uuid_block.value_max());
+        assert_eq!(materialized.rows().byte_len(2).unwrap(), 36);
+        assert_eq!(materialized.rows().byte_len(5).unwrap(), 36);
+        let mut dst = [0u8; 36];
+        assert_eq!(
+            materialized.decode().row_into(2, &mut dst).unwrap(),
+            Some(36)
+        );
+        assert_eq!(&dst, uuid_refs[2]);
+        assert_eq!(
+            materialized.decode().row_into(5, &mut dst).unwrap(),
+            Some(36)
+        );
+        assert_eq!(&dst, uuid_refs[5]);
+        assert_eq!(
+            materialized.prune().value_min(),
+            uuid_block.prune().value_min()
+        );
+        assert_eq!(
+            materialized.prune().value_max(),
+            uuid_block.prune().value_max()
+        );
         let mut ref_bitmap = Vec::new();
         let mut owned_bitmap = Vec::new();
         materialized
-            .filter_eq(uuid_refs[5], None, &mut ref_bitmap)
+            .filter()
+            .eq(uuid_refs[5], &mut ref_bitmap)
             .expect("selection mask covers every row");
         uuid_block
-            .filter_eq(uuid_refs[5], None, &mut owned_bitmap)
+            .filter()
+            .eq(uuid_refs[5], &mut owned_bitmap)
             .expect("selection mask covers every row");
         assert_eq!(ref_bitmap, owned_bitmap);
         assert!(block_ref.is_materialized());
@@ -179,18 +192,26 @@ fn frse_block_ref_zero_copy_fast_paths_and_full_parity() {
     // unmaterialized.
     let mut validity = vec![0xFFu8; 16];
     validity[0] &= !0b100; // row 2 is NULL
-    let null_uuid_block = codec.encode_nullable(&uuid_refs, Some(&validity)).unwrap();
+    let null_uuid_block = codec
+        .encode_with(
+            frse::EncodeInput::slices(&uuid_refs).with_validity(&validity),
+            frse::EncodeOptions::new(),
+        )
+        .unwrap();
     let null_uuid_wire = null_uuid_block.to_bytes();
     let null_ref =
         FrseBlockRef::from_bytes_checksummed(&null_uuid_wire, &ReadOptions::default()).unwrap();
     assert!(!null_ref.is_materialized());
     assert_eq!(null_ref.null_count(), 1);
-    assert_eq!(null_ref.byte_len(2).unwrap(), 0);
-    assert_eq!(null_ref.byte_len(5).unwrap(), 36);
-    let mut dst = [0u8; 36];
-    assert_eq!(null_ref.decode_row_exact(2, &mut dst).unwrap(), None);
+    assert!(null_ref.is_null(2).unwrap());
+    assert!(null_ref.is_valid(5).unwrap());
     assert!(!null_ref.is_materialized());
-    assert_eq!(null_ref.decode_row_exact(5, &mut dst).unwrap(), Some(36));
+    let mat_null = null_ref.as_block().unwrap();
+    assert_eq!(mat_null.rows().byte_len(2).unwrap(), 0);
+    assert_eq!(mat_null.rows().byte_len(5).unwrap(), 36);
+    let mut dst = [0u8; 36];
+    assert_eq!(mat_null.decode().row_into(2, &mut dst).unwrap(), None);
+    assert_eq!(mat_null.decode().row_into(5, &mut dst).unwrap(), Some(36));
     assert_eq!(&dst, uuid_refs[5]);
 
     // 2. External SeedDictionary with 128-bit fingerprint + FrseBlockRef parity.
@@ -211,7 +232,10 @@ fn frse_block_ref_zero_copy_fast_paths_and_full_parity() {
     assert_ne!(fingerprint >> 64, 0); // genuine 128-bit fingerprint
 
     let seeded_block = FrseCodec::with_config(config)
-        .encode_with_options(&text_refs, EncodeOptions::new().with_seed(&seed))
+        .encode_with(
+            frse::EncodeInput::slices(&text_refs),
+            EncodeOptions::new().with_seed(&seed),
+        )
         .unwrap();
     assert!(seeded_block.uses_external_seed());
     let seeded_wire = seeded_block.to_bytes();
@@ -244,13 +268,16 @@ fn frse_block_ref_zero_copy_fast_paths_and_full_parity() {
             .unwrap();
     assert!(!seeded_ref.is_materialized());
     assert_eq!(
-        seeded_ref.as_block().unwrap().value_min(),
-        seeded_block.value_min()
+        seeded_ref.as_block().unwrap().prune().value_min(),
+        seeded_block.prune().value_min()
     );
     let mut seeded_dst = vec![0u8; seeded_block.row_len_max() as usize];
     for row_idx in [0u32, 17, 255] {
         let decoded_len = seeded_ref
-            .decode_row_exact(row_idx, &mut seeded_dst)
+            .as_block()
+            .unwrap()
+            .decode()
+            .row_into(row_idx, &mut seeded_dst)
             .unwrap()
             .unwrap();
         assert_eq!(
@@ -281,7 +308,10 @@ fn golden_binary_wire_vectors_match_spec() {
     let v2_golden = spec_vector(2);
     let config_crc = CodecConfig::default().with_checksum(true);
     let v2_block = FrseCodec::with_config(config_crc)
-        .encode_nullable(&[b"hi", b"ignored", b"bye"], Some(&[0b101]))
+        .encode_with(
+            frse::EncodeInput::slices(&[b"hi", b"ignored", b"bye"]).with_validity(&[0b101]),
+            frse::EncodeOptions::new(),
+        )
         .unwrap();
     assert_eq!(
         v2_block.to_bytes(),
@@ -290,13 +320,13 @@ fn golden_binary_wire_vectors_match_spec() {
     );
     let v2_roundtrip = FrseBlock::from_bytes(&v2_golden, &ReadOptions::default()).unwrap();
     assert_eq!(v2_roundtrip.null_count(), 1);
-    assert_eq!(v2_roundtrip.value_min(), Some(b"bye".as_slice()));
-    assert_eq!(v2_roundtrip.value_max(), Some(b"hi".as_slice()));
+    assert_eq!(v2_roundtrip.prune().value_min(), Some(b"bye".as_slice()));
+    assert_eq!(v2_roundtrip.prune().value_max(), Some(b"hi".as_slice()));
     let mut row = Vec::new();
-    assert!(v2_roundtrip.decode_row(0, &mut row).unwrap());
+    assert!(v2_roundtrip.decode().row(0, &mut row).unwrap());
     assert_eq!(row, b"hi");
-    assert!(!v2_roundtrip.decode_row(1, &mut row).unwrap());
-    assert!(v2_roundtrip.decode_row(2, &mut row).unwrap());
+    assert!(!v2_roundtrip.decode().row(1, &mut row).unwrap());
+    assert!(v2_roundtrip.decode().row(2, &mut row).unwrap());
     assert_eq!(row, b"bye");
 
     // Vector 3: WholeDictionary, 16 alternating ["alpha", "beta", ...] rows (43 bytes).
@@ -311,9 +341,9 @@ fn golden_binary_wire_vectors_match_spec() {
     );
     let v3_roundtrip = FrseBlock::from_bytes(&v3_golden, &ReadOptions::default()).unwrap();
     assert_eq!(v3_roundtrip.row_count(), 16);
-    assert!(v3_roundtrip.eq(0, b"alpha").unwrap());
-    assert!(v3_roundtrip.eq(1, b"beta").unwrap());
-    assert!(v3_roundtrip.eq(15, b"beta").unwrap());
+    assert!(v3_roundtrip.rows().eq(0, b"alpha").unwrap());
+    assert!(v3_roundtrip.rows().eq(1, b"beta").unwrap());
+    assert!(v3_roundtrip.rows().eq(15, b"beta").unwrap());
 
     // Vector 4: Direct + SkeletonNibble16, 10 structured hex rows with '-' skeleton (125 bytes).
     let v4_golden = spec_vector(4);
@@ -339,7 +369,7 @@ fn golden_binary_wire_vectors_match_spec() {
     let v4_roundtrip = FrseBlock::from_bytes(&v4_golden, &ReadOptions::default()).unwrap();
     for (row_idx, &want) in skeleton_rows.iter().enumerate() {
         let row_id = u32::try_from(row_idx).unwrap();
-        assert!(v4_roundtrip.decode_row(row_id, &mut row).unwrap());
+        assert!(v4_roundtrip.decode().row(row_id, &mut row).unwrap());
         assert_eq!(row.as_slice(), want);
     }
 

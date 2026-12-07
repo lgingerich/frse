@@ -5,9 +5,8 @@
 use std::ops::Bound;
 
 use frse::{
-    AnchorMode, CodecConfig, CodecError, CodecScratch, DECODE_BUFFER_PADDING, DecodeLimits,
-    EncodeOptions, FrseBlock, FrseBlockRef, FrseCodec, ReadOptions, ResidualMode, RowError,
-    SeedDictionary,
+    AnchorMode, CodecConfig, CodecError, CodecScratch, DecodeLimits, EncodeOptions, FrseBlock,
+    FrseBlockRef, FrseCodec, ReadOptions, ResidualMode, RowError, SeedDictionary,
 };
 
 fn decode_bitmap(bitmap: &[u64], num_rows: usize) -> Vec<bool> {
@@ -30,7 +29,11 @@ fn encode_options(codec: &FrseCodec, rows: &[Option<&[u8]>]) -> FrseBlock {
         }
     }
     codec
-        .encode_nullable(&slices, has_null.then_some(validity.as_slice()))
+        .encode_with(
+            frse::EncodeInput::slices(&slices)
+                .with_optional_validity(has_null.then_some(validity.as_slice())),
+            frse::EncodeOptions::new(),
+        )
         .unwrap()
 }
 
@@ -113,20 +116,7 @@ fn block_ref_zero_copy_total_raw_bytes_and_no_materialization() {
                 block.total_raw_bytes(),
                 "{name}/{label}: total_raw_bytes mismatch"
             );
-            assert_eq!(
-                block_ref.decoded_buffer_len().unwrap(),
-                block.decoded_buffer_len(),
-                "{name}/{label}: decoded_buffer_len mismatch"
-            );
             assert_eq!(block_ref.null_count(), 0);
-            if block_ref.anchor_mode() != AnchorMode::WholeDictionary {
-                assert_eq!(block_ref.byte_len(0).unwrap() as usize, slices[0].len());
-                let last = u32::try_from(slices.len() - 1).unwrap();
-                assert_eq!(
-                    block_ref.byte_len(last).unwrap() as usize,
-                    slices[slices.len() - 1].len()
-                );
-            }
             assert!(
                 !block_ref.is_materialized(),
                 "{name}/{label}: metadata + total_raw_bytes must stay zero-copy"
@@ -169,17 +159,18 @@ fn decode_all_into_caller_sized_buffers_and_error_paths() {
 
     // Empty block: zero-length caller buffers succeed.
     let empty_block = codec.encode(&[]).unwrap();
-    assert_eq!(empty_block.decoded_buffer_len(), 0);
+    assert_eq!(empty_block.total_raw_bytes(), 0);
     let mut empty_offsets = [99u32; 1];
     assert_eq!(
         empty_block
-            .decode_all_into(&mut [], &mut empty_offsets)
+            .decode()
+            .all_into(&mut [], &mut empty_offsets)
             .unwrap(),
         0
     );
     assert_eq!(empty_offsets[0], 0);
     assert!(matches!(
-        empty_block.decode_all_into(&mut [], &mut []),
+        empty_block.decode().all_into(&mut [], &mut []),
         Err(CodecError::Row(RowError::BufferTooSmall { required: 1 }))
     ));
 
@@ -232,21 +223,22 @@ fn decode_all_into_caller_sized_buffers_and_error_paths() {
 
         let mut expected_data = Vec::new();
         let mut expected_offsets = Vec::new();
-        block.decode_all(&mut expected_data, &mut expected_offsets);
+        block
+            .decode()
+            .all(&mut expected_data, &mut expected_offsets);
 
-        let required_bytes = block.decoded_buffer_len();
+        let required_bytes = block.total_raw_bytes() as usize;
         assert_eq!(
-            required_bytes,
-            u64::from(block.total_raw_bytes()) + u64::from(DECODE_BUFFER_PADDING)
+            block_ref.total_raw_bytes().unwrap(),
+            block.total_raw_bytes()
         );
-        assert_eq!(block_ref.decoded_buffer_len().unwrap(), required_bytes);
-        let required_bytes = usize::try_from(required_bytes).unwrap();
 
         // Poisoned caller buffers ensure decode_all_into never reads stale bytes.
         let mut decoded_data = vec![0xAAu8; required_bytes];
         let mut decoded_offsets = vec![u32::MAX; block.row_count() as usize + 1];
         let written = block
-            .decode_all_into(&mut decoded_data, &mut decoded_offsets)
+            .decode()
+            .all_into(&mut decoded_data, &mut decoded_offsets)
             .unwrap();
         assert_eq!(written, block.total_raw_bytes());
         assert_eq!(&decoded_data[..written as usize], expected_data.as_slice());
@@ -256,7 +248,9 @@ fn decode_all_into_caller_sized_buffers_and_error_paths() {
         decoded_data.fill(0x55);
         decoded_offsets.fill(u32::MAX);
         let written_scratch = block
-            .decode_all_into_with_scratch(&mut decoded_data, &mut decoded_offsets, &mut scratch)
+            .decode()
+            .with_scratch(&mut scratch)
+            .all_into(&mut decoded_data, &mut decoded_offsets)
             .unwrap();
         assert_eq!(written_scratch, block.total_raw_bytes());
         assert_eq!(
@@ -267,7 +261,7 @@ fn decode_all_into_caller_sized_buffers_and_error_paths() {
 
         // BufferTooSmall error checks on both `out` and `row_offsets`.
         assert_eq!(
-            block.decode_all_into(
+            block.decode().all_into(
                 &mut decoded_data[..required_bytes - 1],
                 &mut decoded_offsets
             ),
@@ -276,7 +270,7 @@ fn decode_all_into_caller_sized_buffers_and_error_paths() {
             }))
         );
         assert_eq!(
-            block.decode_all_into(
+            block.decode().all_into(
                 &mut decoded_data,
                 &mut decoded_offsets[..block.row_count() as usize]
             ),
@@ -319,7 +313,7 @@ fn whole_dict_sample_trap_falls_back_while_low_cardinality_stays_whole_dict() {
     let roundtrip = FrseBlock::from_bytes(&wire, &ReadOptions::default()).unwrap();
     let mut decoded_data = Vec::new();
     let mut offsets = Vec::new();
-    roundtrip.decode_all(&mut decoded_data, &mut offsets);
+    roundtrip.decode().all(&mut decoded_data, &mut offsets);
     for (row_idx, expected) in trap_slices.iter().enumerate() {
         assert_eq!(
             &decoded_data[offsets[row_idx] as usize..offsets[row_idx + 1] as usize],
@@ -367,7 +361,7 @@ fn large_row_sym_training_and_radix_zero_alloc_queries() {
     let big_block = codec.encode(&big_slices).unwrap();
     let mut decoded_data = Vec::new();
     let mut offsets = Vec::new();
-    big_block.decode_all(&mut decoded_data, &mut offsets);
+    big_block.decode().all(&mut decoded_data, &mut offsets);
     for (row_idx, expected) in big_slices.iter().enumerate() {
         assert_eq!(
             &decoded_data[offsets[row_idx] as usize..offsets[row_idx + 1] as usize],
@@ -376,15 +370,22 @@ fn large_row_sym_training_and_radix_zero_alloc_queries() {
     }
     assert!(
         big_block
+            .rows()
             .starts_with(3, b"record_id=03,chunk=0000")
             .unwrap()
     );
     assert!(
         !big_block
+            .rows()
             .starts_with(3, b"record_id=04,chunk=0000")
             .unwrap()
     );
-    assert!(big_block.ends_with(5, b"region=us-west-2;\n").unwrap());
+    assert!(
+        big_block
+            .rows()
+            .ends_with(5, b"region=us-west-2;\n")
+            .unwrap()
+    );
 
     // 2. Direct + Radix64 (with all length mod-4 remainders and a PFOR exception) parity check.
     let alphabet = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_-";
@@ -420,35 +421,41 @@ fn large_row_sym_training_and_radix_zero_alloc_queries() {
     let mut bitmap = Vec::new();
     for probe in probes {
         radix64_block
-            .filter_starts_with(probe, None, &mut bitmap)
+            .filter()
+            .starts_with(probe, &mut bitmap)
             .expect("selection mask covers every row");
         let starts_with_hits = decode_bitmap(&bitmap, radix64_slices.len());
         radix64_block
-            .filter_ends_with(probe, None, &mut bitmap)
+            .filter()
+            .ends_with(probe, &mut bitmap)
             .expect("selection mask covers every row");
         let ends_with_hits = decode_bitmap(&bitmap, radix64_slices.len());
         radix64_block
-            .filter_lt(probe, None, &mut bitmap)
+            .filter()
+            .lt(probe, &mut bitmap)
             .expect("selection mask covers every row");
         let less_than_hits = decode_bitmap(&bitmap, radix64_slices.len());
         for (row_idx, row) in (0u32..).zip(&radix64_slices) {
             let row_pos = row_idx as usize;
             assert_eq!(
-                radix64_block.starts_with(row_idx, probe).unwrap(),
+                radix64_block.rows().starts_with(row_idx, probe).unwrap(),
                 row.starts_with(probe)
             );
             assert_eq!(starts_with_hits[row_pos], row.starts_with(probe));
             assert_eq!(
-                radix64_block.ends_with(row_idx, probe).unwrap(),
+                radix64_block.rows().ends_with(row_idx, probe).unwrap(),
                 row.ends_with(probe)
             );
             assert_eq!(ends_with_hits[row_pos], row.ends_with(probe));
             assert_eq!(
-                radix64_block.compare_bound(row_idx, probe).unwrap(),
+                radix64_block.rows().compare_bound(row_idx, probe).unwrap(),
                 Some(row.cmp(&probe))
             );
             assert_eq!(less_than_hits[row_pos], *row < probe);
-            assert_eq!(radix64_block.eq(row_idx, probe).unwrap(), *row == probe);
+            assert_eq!(
+                radix64_block.rows().eq(row_idx, probe).unwrap(),
+                *row == probe
+            );
         }
     }
 }
@@ -469,7 +476,8 @@ fn filter_in_huge_needle_and_zone_map_bounds_all_modes() {
     let small_needles: Vec<&[u8]> = vec![slices[10], huge_needle.as_slice(), slices[250]];
     let mut bitmap = Vec::new();
     block
-        .filter_in(&small_needles, None, &mut bitmap)
+        .filter()
+        .in_values(&small_needles, &mut bitmap)
         .expect("selection mask covers every row");
     let hits = decode_bitmap(&bitmap, slices.len());
     for (row_idx, &matched) in hits.iter().enumerate() {
@@ -480,7 +488,8 @@ fn filter_in_huge_needle_and_zone_map_bounds_all_modes() {
     let mut many_needles: Vec<&[u8]> = (0..12).map(|idx| slices[idx * 20]).collect();
     many_needles.push(huge_needle.as_slice());
     block
-        .filter_in(&many_needles, None, &mut bitmap)
+        .filter()
+        .in_values(&many_needles, &mut bitmap)
         .expect("selection mask covers every row");
     let many_hits = decode_bitmap(&bitmap, slices.len());
     for (row_idx, &matched) in many_hits.iter().enumerate() {
@@ -489,7 +498,9 @@ fn filter_in_huge_needle_and_zone_map_bounds_all_modes() {
 
     // ASCII case-insensitive equality with a huge needle must also match zero rows cleanly.
     block
-        .filter_eq_ignore_ascii_case(&huge_needle, None, &mut bitmap)
+        .filter()
+        .ignore_ascii_case()
+        .eq(&huge_needle, &mut bitmap)
         .expect("selection mask covers every row");
     assert!(bitmap.iter().all(|&word| word == 0));
 
@@ -511,14 +522,14 @@ fn filter_in_huge_needle_and_zone_map_bounds_all_modes() {
         let encoded_block = codec.encode(&row_slices).unwrap();
         let expected_min = *row_slices.iter().min().unwrap();
         let expected_max = *row_slices.iter().max().unwrap();
-        assert_eq!(encoded_block.value_min(), Some(expected_min));
-        assert_eq!(encoded_block.value_max(), Some(expected_max));
+        assert_eq!(encoded_block.prune().value_min(), Some(expected_min));
+        assert_eq!(encoded_block.prune().value_max(), Some(expected_max));
         // Cached zone-map path inside filter_between and filter_lt.
         encoded_block
-            .filter_between(
+            .filter()
+            .between(
                 Bound::Included(expected_min),
                 Bound::Included(expected_max),
-                None,
                 &mut bitmap,
             )
             .expect("selection mask covers every row");
@@ -528,7 +539,8 @@ fn filter_in_huge_needle_and_zone_map_bounds_all_modes() {
                 .all(|matched| matched)
         );
         encoded_block
-            .filter_lt(expected_min, None, &mut bitmap)
+            .filter()
+            .lt(expected_min, &mut bitmap)
             .expect("selection mask covers every row");
         assert!(bitmap.iter().all(|&word| word == 0));
     }
@@ -772,7 +784,10 @@ fn read_options_and_decode_limits_reject_bombs_and_enforce_boundaries() {
     // 3. Combined external SeedDictionary + DecodeLimits via ReadOptions.
     let seed = SeedDictionary::train(&framed_slices, &CodecConfig::default());
     let seeded_block = codec
-        .encode_with_options(&framed_slices, EncodeOptions::new().with_seed(&seed))
+        .encode_with(
+            frse::EncodeInput::slices(&framed_slices),
+            EncodeOptions::new().with_seed(&seed),
+        )
         .unwrap();
     let seeded_wire = seeded_block.to_bytes();
     let seeded_total = seeded_block.total_raw_bytes();

@@ -225,26 +225,44 @@ fn scalar_rates(blocks: &[FrseBlock], probes: &Probes) -> [f64; 7] {
     let mirror = |block: &FrseBlock, row_id: u32| block.row_count() - 1 - row_id;
     [
         per_row_rate(blocks, |block, row_id| {
-            u64::from(block.eq(row_id, &probes.eq).expect(IN_RANGE))
+            u64::from(block.rows().eq(row_id, &probes.eq).expect(IN_RANGE))
         }),
         per_row_rate(blocks, |block, row_id| {
-            u64::from(block.lt(row_id, &probes.bound).expect(IN_RANGE))
+            u64::from(block.rows().lt(row_id, &probes.bound).expect(IN_RANGE))
         }),
         per_row_rate(blocks, |block, row_id| {
-            u64::from(block.contains(row_id, &probes.contains).expect(IN_RANGE))
+            u64::from(
+                block
+                    .rows()
+                    .contains(row_id, &probes.contains)
+                    .expect(IN_RANGE),
+            )
         }),
         per_row_rate(blocks, |block, row_id| {
-            u64::from(block.row_eq(row_id, mirror(block, row_id)).expect(IN_RANGE))
+            u64::from(
+                block
+                    .rows()
+                    .row_eq(row_id, mirror(block, row_id))
+                    .expect(IN_RANGE),
+            )
         }),
         per_row_rate(blocks, |block, row_id| {
-            let ordering = block.compare_rows(row_id, mirror(block, row_id));
+            let ordering = block.rows().compare(row_id, mirror(block, row_id));
             u64::from(ordering.expect(IN_RANGE) == Some(Ordering::Less))
         }),
         per_row_rate(blocks, |block, row_id| {
-            block.hash_row(row_id).expect(IN_RANGE).unwrap_or_default()
+            block
+                .rows()
+                .hash(row_id)
+                .expect(IN_RANGE)
+                .unwrap_or_default()
         }),
         per_row_rate(blocks, |block, _| {
-            u64::from(block.might_contain_prefix(black_box(&probes.prefix)))
+            u64::from(
+                block
+                    .prune()
+                    .might_contain_prefix(black_box(&probes.prefix)),
+            )
         }),
     ]
 }
@@ -272,29 +290,36 @@ fn filter_rates(blocks: &[FrseBlock], probes: &Probes, raw_gb: f64) -> [f64; 6] 
     let (lower, upper) = (probes.between.0.as_slice(), probes.between.1.as_slice());
     [
         filter_rate(blocks, raw_gb, |block, output| {
-            block.filter_eq(&probes.eq, None, output).expect(MASK);
+            block.filter().eq(&probes.eq, output).expect(MASK);
         }),
         filter_rate(blocks, raw_gb, |block, output| {
             block
-                .filter_starts_with(&probes.prefix, None, output)
+                .filter()
+                .starts_with(&probes.prefix, output)
                 .expect(MASK);
         }),
         filter_rate(blocks, raw_gb, |block, output| {
             block
-                .filter_ends_with(&probes.suffix, None, output)
+                .filter()
+                .ends_with(&probes.suffix, output)
                 .expect(MASK);
         }),
         filter_rate(blocks, raw_gb, |block, output| {
             block
-                .filter_between(Bound::Included(lower), Bound::Included(upper), None, output)
+                .filter()
+                .between(Bound::Included(lower), Bound::Included(upper), output)
                 .expect(MASK);
         }),
         filter_rate(blocks, raw_gb, |block, output| {
             block
-                .filter_contains_ignore_ascii_case(&probes.contains_upper, None, output)
+                .filter()
+                .ignore_ascii_case()
+                .contains(&probes.contains_upper, output)
                 .expect(MASK);
         }),
-        filter_rate(blocks, raw_gb, |block, output| block.hash_all(output)),
+        filter_rate(blocks, raw_gb, |block, output| {
+            block.rows().hash_all(output)
+        }),
     ]
 }
 
@@ -320,10 +345,10 @@ fn filter_in_rates(
         let in_set = InSet::new(&needle_refs);
         *rate = match path {
             InPath::Unprepared => filter_rate(blocks, raw_gb, |block, output| {
-                block.filter_in(&needle_refs, None, output).expect(MASK);
+                block.filter().in_values(&needle_refs, output).expect(MASK);
             }),
             InPath::Prepared => filter_rate(blocks, raw_gb, |block, output| {
-                block.filter_in_set(&in_set, None, output).expect(MASK);
+                block.filter().in_set(&in_set, output).expect(MASK);
             }),
         };
     }

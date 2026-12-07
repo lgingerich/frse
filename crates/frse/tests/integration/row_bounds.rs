@@ -5,10 +5,7 @@
 //! groups, so ids just past the end land inside the last group's padding and index real dictionary
 //! entries unless they are checked.
 
-use frse::{
-    AnchorMode, CodecError, DECODE_BUFFER_PADDING, FrseBlock, FrseBlockRef, FrseCodec, ReadOptions,
-    RowError,
-};
+use frse::{AnchorMode, CodecError, FrseBlock, FrseBlockRef, FrseCodec, ReadOptions, RowError};
 
 const NUM_ROWS: u32 = 100;
 
@@ -16,7 +13,12 @@ fn layouts() -> Vec<(&'static str, FrseBlock)> {
     let codec = FrseCodec::default();
     let encode = |rows: &[String], validity: Option<&[u8]>| {
         let refs: Vec<&[u8]> = rows.iter().map(String::as_bytes).collect();
-        codec.encode_nullable(&refs, validity).unwrap()
+        codec
+            .encode_with(
+                frse::EncodeInput::slices(&refs).with_optional_validity(validity),
+                frse::EncodeOptions::new(),
+            )
+            .unwrap()
     };
     let constant: Vec<String> = (0..NUM_ROWS).map(|_| "hello".to_owned()).collect();
     let low_cardinality: Vec<String> = (0..NUM_ROWS)
@@ -94,7 +96,7 @@ fn out_of_range_row_ids_are_rejected_on_every_layout() {
         for row_id in out_of_range_ids() {
             let context = format!("{label}, row_id {row_id}");
             assert_eq!(
-                block.byte_len(row_id),
+                block.rows().byte_len(row_id),
                 out_of_bounds_error(row_id),
                 "{context}"
             );
@@ -109,99 +111,99 @@ fn out_of_range_row_ids_are_rejected_on_every_layout() {
                 "{context}"
             );
             assert_eq!(
-                block.decode_row(row_id, &mut vec_out),
+                block.decode().row(row_id, &mut vec_out),
                 out_of_bounds_error(row_id),
                 "{context}"
             );
             assert_eq!(
-                block.decode_row_into_slice(row_id, &mut slice_out),
+                block.decode().row_into(row_id, &mut slice_out),
                 out_of_bounds_error(row_id),
                 "{context}"
             );
             assert_eq!(
-                block.eq(row_id, b"hello"),
+                block.rows().eq(row_id, b"hello"),
                 out_of_bounds_error(row_id),
                 "{context}"
             );
             assert_eq!(
-                block.ne(row_id, b"hello"),
+                block.rows().ne(row_id, b"hello"),
                 out_of_bounds_error(row_id),
                 "{context}"
             );
             assert_eq!(
-                block.starts_with(row_id, b"h"),
+                block.rows().starts_with(row_id, b"h"),
                 out_of_bounds_error(row_id),
                 "{context}"
             );
             assert_eq!(
-                block.ends_with(row_id, b"o"),
+                block.rows().ends_with(row_id, b"o"),
                 out_of_bounds_error(row_id),
                 "{context}"
             );
             assert_eq!(
-                block.contains(row_id, b"l"),
+                block.rows().contains(row_id, b"l"),
                 out_of_bounds_error(row_id),
                 "{context}"
             );
             assert_eq!(
-                block.contains(row_id, b""),
+                block.rows().contains(row_id, b""),
                 out_of_bounds_error(row_id),
                 "{context}"
             );
             assert_eq!(
-                block.lt(row_id, b"m"),
+                block.rows().lt(row_id, b"m"),
                 out_of_bounds_error(row_id),
                 "{context}"
             );
             assert_eq!(
-                block.le(row_id, b"m"),
+                block.rows().le(row_id, b"m"),
                 out_of_bounds_error(row_id),
                 "{context}"
             );
             assert_eq!(
-                block.gt(row_id, b"m"),
+                block.rows().gt(row_id, b"m"),
                 out_of_bounds_error(row_id),
                 "{context}"
             );
             assert_eq!(
-                block.ge(row_id, b"m"),
+                block.rows().ge(row_id, b"m"),
                 out_of_bounds_error(row_id),
                 "{context}"
             );
             assert_eq!(
-                block.compare_bound(row_id, b"m"),
+                block.rows().compare_bound(row_id, b"m"),
                 out_of_bounds_error(row_id),
                 "{context}"
             );
             assert_eq!(
-                block.hash_row(row_id),
+                block.rows().hash(row_id),
                 out_of_bounds_error(row_id),
                 "{context}"
             );
             assert_eq!(
-                block.decode_row_exact(row_id, &mut slice_out),
+                block.decode().row_into(row_id, &mut slice_out),
                 out_of_bounds_error(row_id),
                 "{context}"
             );
             // Either position, including next to a valid row, a NULL row, and itself.
             for other in [0, 1, row_id] {
                 assert_eq!(
-                    block.row_eq(row_id, other),
+                    block.rows().row_eq(row_id, other),
                     out_of_bounds_error(row_id),
                     "{context}"
                 );
                 assert_eq!(
-                    block.row_eq(other, row_id),
+                    block.rows().row_eq(other, row_id),
                     out_of_bounds_error(row_id),
                     "{context}"
                 );
                 assert_eq!(
-                    block.compare_rows(row_id, other),
+                    block.rows().compare(row_id, other),
                     out_of_bounds_error(row_id),
                     "{context}"
                 );
                 assert_eq!(
-                    block.compare_rows(other, row_id),
+                    block.rows().compare(other, row_id),
                     out_of_bounds_error(row_id),
                     "{context}"
                 );
@@ -227,11 +229,11 @@ fn out_of_range_row_ids_are_rejected_on_every_layout() {
 
         // The last in-range row still answers.
         let last = NUM_ROWS - 1;
-        assert!(block.byte_len(last).is_ok(), "{label}");
+        assert!(block.rows().byte_len(last).is_ok(), "{label}");
         assert_eq!(block.is_valid(last), Ok(true), "{label}");
-        assert_eq!(block.decode_row(last, &mut vec_out), Ok(true), "{label}");
+        assert_eq!(block.decode().row(last, &mut vec_out), Ok(true), "{label}");
         assert_eq!(
-            block.byte_len(last),
+            block.rows().byte_len(last),
             Ok(u32::try_from(vec_out.len()).unwrap()),
             "{label}"
         );
@@ -248,35 +250,30 @@ fn out_of_range_row_ids_are_rejected_on_every_layout() {
 fn short_output_buffers_are_rejected_not_overrun() {
     for (label, block) in layouts() {
         let row_id = NUM_ROWS - 1;
-        let len = block.byte_len(row_id).unwrap() as usize;
-        let exact = len + DECODE_BUFFER_PADDING as usize;
+        let len = block.rows().byte_len(row_id).unwrap() as usize;
 
-        let mut one_short = vec![0u8; exact - 1];
+        let mut one_short = vec![0u8; len - 1];
         assert_eq!(
-            block.decode_row_into_slice(row_id, &mut one_short),
-            buffer_too_small_error(exact),
+            block.decode().row_into(row_id, &mut one_short),
+            buffer_too_small_error(len),
             "{label}"
         );
         let mut empty: [u8; 0] = [];
         assert_eq!(
-            block.decode_row_into_slice(row_id, &mut empty),
-            buffer_too_small_error(exact),
+            block.decode().row_into(row_id, &mut empty),
+            buffer_too_small_error(len),
             "{label}"
         );
-        let mut enough = vec![0u8; exact];
+        let mut enough = vec![0u8; len];
         assert_eq!(
-            block.decode_row_into_slice(row_id, &mut enough),
-            Ok(Some(block.byte_len(row_id).unwrap())),
+            block.decode().row_into(row_id, &mut enough),
+            Ok(Some(block.rows().byte_len(row_id).unwrap())),
             "{label}"
         );
 
         // A NULL row writes nothing, so any buffer is accepted.
         if block.null_count() > 0 {
-            assert_eq!(
-                block.decode_row_into_slice(1, &mut empty),
-                Ok(None),
-                "{label}"
-            );
+            assert_eq!(block.decode().row_into(1, &mut empty), Ok(None), "{label}");
         }
     }
 }
@@ -341,73 +338,74 @@ fn batch_calls_report_the_same_row_error_wrapped() {
         let bad_index = NUM_ROWS;
 
         assert_eq!(
-            block.decode_range(0..past_end, &mut decoded_data, &mut offsets),
+            block
+                .decode()
+                .range(0..past_end, &mut decoded_data, &mut offsets),
             wrapped(range_out_of_bounds_error(0..past_end)),
             "{label}"
         );
         assert_eq!(
-            block.decode_indices(&[0, bad_index], &mut decoded_data, &mut offsets),
+            block
+                .decode()
+                .indices(&[0, bad_index], &mut decoded_data, &mut offsets),
             wrapped(out_of_bounds_error(NUM_ROWS)),
             "{label}"
         );
         assert_eq!(
-            block.copy_validity_range(0..past_end, &mut validity),
+            block.decode().validity_range(0..past_end, &mut validity),
             wrapped(range_out_of_bounds_error(0..past_end)),
             "{label}"
         );
         assert_eq!(
-            block.copy_validity_indices(&[bad_index], &mut validity),
+            block.decode().validity_indices(&[bad_index], &mut validity),
             wrapped(out_of_bounds_error(NUM_ROWS)),
             "{label}"
         );
         assert_eq!(
-            block_ref.byte_len(NUM_ROWS),
-            wrapped(out_of_bounds_error(NUM_ROWS)),
-            "{label}"
-        );
-        assert_eq!(
-            block_ref.decode_row_exact(NUM_ROWS, &mut [0u8; 64]),
-            wrapped(out_of_bounds_error(NUM_ROWS)),
+            block_ref.is_valid(NUM_ROWS),
+            out_of_bounds_error(NUM_ROWS),
             "{label}"
         );
 
-        // Short buffers: the exact-size decode on both views, and the whole-block decode.
+        // Short buffers: the exact-size row decode and the whole-block decode.
         let last = NUM_ROWS - 1;
-        let len = block.byte_len(last).unwrap() as usize;
+        let len = block.rows().byte_len(last).unwrap() as usize;
         assert!(len > 0, "{label}");
         let mut one_short = vec![0u8; len - 1];
         assert_eq!(
-            block.decode_row_exact(last, &mut one_short),
+            block.decode().row_into(last, &mut one_short),
             buffer_too_small_error(len),
-            "{label}"
-        );
-        assert_eq!(
-            block_ref.decode_row_exact(last, &mut one_short),
-            wrapped(buffer_too_small_error(len)),
             "{label}"
         );
         let mut exact = vec![0u8; len];
         assert_eq!(
-            block.decode_row_exact(last, &mut exact),
-            Ok(Some(block.byte_len(last).unwrap())),
+            block.decode().row_into(last, &mut exact),
+            Ok(Some(block.rows().byte_len(last).unwrap())),
             "{label}"
         );
 
-        let required_bytes = usize::try_from(block.decoded_buffer_len()).unwrap();
+        let required_bytes = block.total_raw_bytes() as usize;
         let mut bytes = vec![0u8; required_bytes];
         let mut row_offsets = vec![0u32; NUM_ROWS as usize + 1];
         assert_eq!(
-            block.decode_all_into(&mut bytes[..required_bytes - 1], &mut row_offsets),
+            block
+                .decode()
+                .all_into(&mut bytes[..required_bytes - 1], &mut row_offsets),
             wrapped(buffer_too_small_error(required_bytes)),
             "{label}"
         );
         assert_eq!(
-            block.decode_all_into(&mut bytes, &mut row_offsets[..NUM_ROWS as usize]),
+            block
+                .decode()
+                .all_into(&mut bytes, &mut row_offsets[..NUM_ROWS as usize]),
             wrapped(buffer_too_small_error(NUM_ROWS as usize + 1)),
             "{label}"
         );
         assert!(
-            block.decode_all_into(&mut bytes, &mut row_offsets).is_ok(),
+            block
+                .decode()
+                .all_into(&mut bytes, &mut row_offsets)
+                .is_ok(),
             "{label}"
         );
     }

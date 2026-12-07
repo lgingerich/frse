@@ -329,13 +329,17 @@ fn bench_frse(
         let enc = if let Some(ref sd) = seed
             && block_idx > 0
         {
-            codec.encode_nullable_with_options(
-                &blk.rows,
-                blk.validity.as_deref(),
+            codec.encode_with(
+                frse::EncodeInput::slices(&blk.rows)
+                    .with_optional_validity(blk.validity.as_deref()),
                 EncodeOptions::new().with_seed(sd),
             )
         } else {
-            codec.encode_nullable(&blk.rows, blk.validity.as_deref())
+            codec.encode_with(
+                frse::EncodeInput::slices(&blk.rows)
+                    .with_optional_validity(blk.validity.as_deref()),
+                frse::EncodeOptions::new(),
+            )
         }
         .map_err(|err| format!("FRSE encode failed: {err}"))?;
         encoded.push(enc);
@@ -360,7 +364,7 @@ fn bench_frse(
 
     // Exact roundtrip check on block 0
     if let (Some(blk0), Some(enc0)) = (blocks.first(), encoded.first()) {
-        enc0.decode_all(out, offsets);
+        enc0.decode().all(out, offsets);
         for (row_idx, &expected) in blk0.rows.iter().enumerate() {
             let start = offsets[row_idx] as usize;
             let end = offsets[row_idx + 1] as usize;
@@ -380,7 +384,7 @@ fn bench_frse(
     let t1 = Instant::now();
     for _ in 0..rb_iters {
         for enc in &encoded {
-            enc.decode_all(out, offsets);
+            enc.decode().all(out, offsets);
             *checksum = checksum.wrapping_add(crate::simd_checksum(black_box(out.as_slice())));
         }
     }
@@ -392,7 +396,7 @@ fn bench_frse(
         let t2 = Instant::now();
         for _ in 0..ra_iters {
             for &id in &ra_ids {
-                let _ = enc0.decode_row(id, row_buf);
+                let _ = enc0.decode().row(id, row_buf);
                 *checksum = checksum.wrapping_add(black_box(row_buf.len() as u64));
             }
         }
@@ -776,7 +780,11 @@ fn run_query_and_take_suite(
         let blocks = slice_nullable_blocks(&col, block_bytes);
         let mut frse_blocks = Vec::with_capacity(blocks.len());
         for blk in &blocks {
-            if let Ok(enc) = codec.encode_nullable(&blk.rows, blk.validity.as_deref()) {
+            if let Ok(enc) = codec.encode_with(
+                frse::EncodeInput::slices(&blk.rows)
+                    .with_optional_validity(blk.validity.as_deref()),
+                frse::EncodeOptions::new(),
+            ) {
                 frse_blocks.push(enc);
             }
         }
@@ -792,24 +800,28 @@ fn run_query_and_take_suite(
                     match pred.op.as_str() {
                         "eq" => {
                             let needle = unescape_tsv(&pred.arg);
-                            enc.filter_eq(needle.as_bytes(), None, &mut bitmap)
+                            enc.filter()
+                                .eq(needle.as_bytes(), &mut bitmap)
                                 .expect("selection mask covers every row");
                         }
                         "starts_with" => {
                             let needle = unescape_tsv(&pred.arg);
-                            enc.filter_starts_with(needle.as_bytes(), None, &mut bitmap)
+                            enc.filter()
+                                .starts_with(needle.as_bytes(), &mut bitmap)
                                 .expect("selection mask covers every row");
                         }
                         "contains" => {
                             let needle = unescape_tsv(&pred.arg);
-                            enc.filter_contains(needle.as_bytes(), None, &mut bitmap)
+                            enc.filter()
+                                .contains(needle.as_bytes(), &mut bitmap)
                                 .expect("selection mask covers every row");
                         }
                         "in" => {
                             let owned: Vec<String> =
                                 pred.arg.split('|').map(unescape_tsv).collect();
                             let refs: Vec<&[u8]> = owned.iter().map(String::as_bytes).collect();
-                            enc.filter_in(&refs, None, &mut bitmap)
+                            enc.filter()
+                                .in_values(&refs, &mut bitmap)
                                 .expect("selection mask covers every row");
                         }
                         _ => continue,
@@ -828,7 +840,7 @@ fn run_query_and_take_suite(
             let t1 = Instant::now();
             for _ in 0..4 {
                 for enc in &frse_blocks {
-                    enc.decode_all(&mut out, &mut offsets);
+                    enc.decode().all(&mut out, &mut offsets);
                     *checksum = checksum.wrapping_add(offsets.len() as u64);
                 }
             }
@@ -889,7 +901,11 @@ fn run_query_and_take_suite(
             if blk0.valid_rows.len() < 100 {
                 continue;
             }
-            let Ok(frse_blk) = codec.encode_nullable(&blk0.rows, blk0.validity.as_deref()) else {
+            let Ok(frse_blk) = codec.encode_with(
+                frse::EncodeInput::slices(&blk0.rows)
+                    .with_optional_validity(blk0.validity.as_deref()),
+                frse::EncodeOptions::new(),
+            ) else {
                 continue;
             };
             let zstd_blk =
@@ -910,7 +926,7 @@ fn run_query_and_take_suite(
             // FRSE `decode_indices`
             let t0 = Instant::now();
             for _ in 0..5 {
-                let _ = frse_blk.decode_indices(&indices, &mut out, &mut offsets);
+                let _ = frse_blk.decode().indices(&indices, &mut out, &mut offsets);
                 *checksum = checksum.wrapping_add(out.len() as u64);
             }
             frse_us.push(t0.elapsed().as_secs_f64() * 1e6 / 5.0);

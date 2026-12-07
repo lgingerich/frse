@@ -1,43 +1,34 @@
-//! Zero-copy borrowed [`FrseBlockRef<'a>`] view over mmap / page-cache `FRSE` byte buffers.
+//! Zero-copy cold-page [`FrseBlockRef<'a>`] handle over mmap / page-cache `FRSE` byte buffers.
 //!
-//! A lazy handle for pages whose integrity is already established, so that pages a query prunes
-//! never pay for a full parse. Two loaders:
+//! A lightweight, lazy handle for pages whose integrity is already established, so that pages a
+//! query prunes never pay for a full parse. Two loaders:
 //! - [`FrseBlockRef::from_bytes_checksummed`]: Requires and verifies the wire CRC32C checksum,
 //!   then performs an `O(1) + O(|dictionary|)` borrowed parse without the `O(N)` per-row
-//!   canonical scan. The parse copies no row or dictionary bytes; clean `Direct` radix blocks box
-//!   their small fixed-size alphabet and skeleton tables (at most two allocations).
+//!   canonical scan.
 //! - [`FrseBlockRef::from_bytes_trusted`]: Skips both CRC32C and the `O(N)` per-row canonical scan
 //!   for storage pages already verified by the caller's page cache, loading in
 //!   `O(1) + O(|dictionary|)` with zero dictionary allocation.
 //!
 //! There is deliberately no untrusted loader. Bytes with no checksum and no trusted source must be
 //! validated row by row before use, and that full scan is [`FrseBlock::from_bytes`], which already
-//! yields the parsed block. A lazy view over such bytes would pay for the scan up front and again
-//! on materialization.
+//! yields the parsed block.
 //!
-//! The view exposes only what the borrowed `&'a [u8]` slice can answer: metadata, validity
-//! queries, [`FrseBlockRef::total_raw_bytes`], non-materializing pruning (`might_contain*`),
-//! `byte_len`, and exact random access. Everything else (batch decodes, filters, zone-map
-//! statistics) lives on [`FrseBlock`], reached through the one explicit materialization boundary,
-//! [`FrseBlockRef::as_block`], which deserializes once and caches the result in a [`OnceLock`].
-//! Only `byte_len` on `WholeDictionary` blocks and `decode_row_exact` on variable-offset layouts
-//! materialize implicitly.
+//! Every method on `FrseBlockRef` is genuinely non-materializing: header metadata, validity
+//! queries, [`FrseBlockRef::total_raw_bytes`], and clean `Direct` radix pruning
+//! (`might_contain*`). When a page survives pruning, call [`FrseBlockRef::as_block`] (cached once
+//! in a [`OnceLock`]) or [`FrseBlockRef::to_owned_block`] to materialize a [`FrseBlock`] without
+//! re-running CRC32C verification.
 
 use std::sync::OnceLock;
-
-use fearless_simd::{Level, dispatch};
 
 use super::wire::{HeaderFlags, IntegrityChecked, ParsedHeader, ReadOptions};
 use super::{AnchorMode, FrseBlock, ResidualMode, WIRE_HEADER_BYTES};
 use crate::codecs::mini_block::MiniBlockIds;
-use crate::codecs::radix::{
-    Alphabet16, Alphabet64, NibbleSimdRegisters, SkeletonSimdRegisters, SkeletonTemplate,
-};
+use crate::codecs::radix::{Alphabet16, Alphabet64, SkeletonTemplate};
 use crate::codecs::symbol::{SeedDictionary, SymbolTable};
-use crate::config::{DECODE_BUFFER_PADDING, DecodeLimits};
+use crate::config::DecodeLimits;
 use crate::errors::{CodecError, RowError};
 use crate::util::bitmap::is_valid_bit;
-use crate::util::u64_to_usize;
 use crate::util::wire::{BorrowedPackedU32, WireReader};
 
 /// Zero-copy borrowed view over a serialized `FRSE` block buffer (`&'a [u8]`).
@@ -132,9 +123,7 @@ impl<'a> FrseBlockRef<'a> {
 
         // 2. Borrowed metadata (`O(1)` zero-copy across all anchor modes).
         let metadata = match flags.anchor_mode {
-            AnchorMode::Direct => {
-                parse_direct_borrowed_metadata(reader, flags, row_count, has_nulls)?
-            }
+            AnchorMode::Direct => parse_direct_borrowed_metadata(reader, flags, row_count)?,
             AnchorMode::Stride8Prefix | AnchorMode::PrefixDictionary => {
                 parse_prefix_borrowed_metadata(reader, flags, row_count)?
             }
@@ -235,7 +224,8 @@ impl<'a> FrseBlockRef<'a> {
     /// from the borrowed wire buffer with **zero block materialization and zero heap allocation**.
     ///
     /// Callers enforcing per-page or query-engine memory budgets (e.g. rejecting decompression
-    /// bombs before calling [`FrseBlock::decode_all`] or [`FrseBlock::decode_all_into`]) can
+    /// bombs before calling [`BlockDecoder::all`](crate::BlockDecoder::all) or
+    /// [`BlockDecoder::all_into`](crate::BlockDecoder::all_into)) can
     /// inspect this size up front on any `Direct`, `Stride8Prefix`, `PrefixDictionary`, or
     /// `WholeDictionary` block.
     ///
@@ -246,19 +236,6 @@ impl<'a> FrseBlockRef<'a> {
         self.total_raw_bytes
             .get_or_init(|| self.compute_total_raw_bytes_borrowed())
             .clone()
-    }
-
-    /// Minimum byte length required for the `out` slice passed to [`FrseBlock::decode_all_into`]
-    /// (`0` for empty blocks, otherwise `total_raw_bytes + DECODE_BUFFER_PADDING`), computed
-    /// without materializing the block.
-    ///
-    /// # Errors
-    /// Propagates any wire validation error from [`Self::total_raw_bytes`].
-    pub fn decoded_buffer_len(&self) -> Result<u64, CodecError> {
-        if self.row_count == 0 {
-            return Ok(0);
-        }
-        Ok(u64::from(self.total_raw_bytes()?) + u64::from(DECODE_BUFFER_PADDING))
     }
 
     fn compute_total_raw_bytes_borrowed(&self) -> Result<u32, CodecError> {
@@ -273,10 +250,8 @@ impl<'a> FrseBlockRef<'a> {
                 mini_block_raw,
             } => (anchor_lens, anchor_count, mini_block_raw),
             BorrowedMetadata::DirectEmpty { row_lens }
-            | BorrowedMetadata::DirectRaw { row_lens }
-            | BorrowedMetadata::DirectSymbol { row_lens }
-            | BorrowedMetadata::DirectNibble16 { row_lens, .. }
-            | BorrowedMetadata::DirectRadix64 { row_lens, .. }
+            | BorrowedMetadata::DirectOpaque { row_lens }
+            | BorrowedMetadata::DirectAlphabet { row_lens, .. }
             | BorrowedMetadata::DirectSkeleton { row_lens, .. }
             | BorrowedMetadata::PrefixFramed { row_lens } => return row_lens.sum(),
         };
@@ -424,7 +399,8 @@ impl<'a> FrseBlockRef<'a> {
     /// Zero-false-negative block-level point pruning (`O(1)` zero-copy, never materializes).
     ///
     /// Rejects only on borrowed clean `Direct` radix alphabet/skeleton metadata and answers
-    /// `true` otherwise. [`FrseBlock::might_contain`] on [`Self::as_block`] adds zone-map bounds.
+    /// `true` otherwise. [`BlockPruner::might_contain`](crate::BlockPruner::might_contain) on
+    /// [`Self::as_block`] adds zone-map bounds.
     #[must_use]
     pub fn might_contain(&self, needle: &[u8]) -> bool {
         if self.row_count == 0 {
@@ -432,38 +408,13 @@ impl<'a> FrseBlockRef<'a> {
         }
         match &self.metadata {
             BorrowedMetadata::DirectEmpty { .. } => needle.is_empty(),
-            BorrowedMetadata::DirectNibble16 {
-                alphabet,
-                has_exceptions: false,
-                ..
-            } => alphabet.covers(needle),
-            BorrowedMetadata::DirectRadix64 {
-                alphabet,
-                has_exceptions: false,
-                ..
-            } => alphabet.covers(needle),
+            BorrowedMetadata::DirectAlphabet { alphabet_bytes, .. } => {
+                needle.iter().all(|byte| alphabet_bytes.contains(byte))
+            }
             BorrowedMetadata::DirectSkeleton {
-                alphabet,
-                skeleton,
-                has_exceptions: false,
-                ..
+                alphabet, skeleton, ..
             } => skeleton.matches_row(needle, alphabet),
-            // Exception rows may hold any bytes, and the other layouts carry no per-byte
-            // metadata, so these cannot reject.
-            BorrowedMetadata::DirectNibble16 {
-                has_exceptions: true,
-                ..
-            }
-            | BorrowedMetadata::DirectRadix64 {
-                has_exceptions: true,
-                ..
-            }
-            | BorrowedMetadata::DirectSkeleton {
-                has_exceptions: true,
-                ..
-            }
-            | BorrowedMetadata::DirectRaw { .. }
-            | BorrowedMetadata::DirectSymbol { .. }
+            BorrowedMetadata::DirectOpaque { .. }
             | BorrowedMetadata::PrefixFramed { .. }
             | BorrowedMetadata::WholeDictionary { .. } => true,
         }
@@ -472,8 +423,9 @@ impl<'a> FrseBlockRef<'a> {
     /// Zero-false-negative block-level prefix pruning (`O(1)` zero-copy, never materializes).
     ///
     /// Rejects only on borrowed clean `Direct` radix alphabet/skeleton metadata and answers
-    /// `true` otherwise. [`FrseBlock::might_contain_prefix`] on [`Self::as_block`] adds zone-map
-    /// bounds.
+    /// `true` otherwise.
+    /// [`BlockPruner::might_contain_prefix`](crate::BlockPruner::might_contain_prefix) on
+    /// [`Self::as_block`] adds zone-map bounds.
     #[must_use]
     pub fn might_contain_prefix(&self, prefix: &[u8]) -> bool {
         if self.row_count == 0 {
@@ -484,38 +436,13 @@ impl<'a> FrseBlockRef<'a> {
         }
         match &self.metadata {
             BorrowedMetadata::DirectEmpty { .. } => false,
-            BorrowedMetadata::DirectNibble16 {
-                alphabet,
-                has_exceptions: false,
-                ..
-            } => alphabet.covers(prefix),
-            BorrowedMetadata::DirectRadix64 {
-                alphabet,
-                has_exceptions: false,
-                ..
-            } => alphabet.covers(prefix),
+            BorrowedMetadata::DirectAlphabet { alphabet_bytes, .. } => {
+                prefix.iter().all(|byte| alphabet_bytes.contains(byte))
+            }
             BorrowedMetadata::DirectSkeleton {
-                alphabet,
-                skeleton,
-                has_exceptions: false,
-                ..
+                alphabet, skeleton, ..
             } => skeleton.matches_prefix(prefix, alphabet),
-            // Exception rows may hold any bytes, and the other layouts carry no per-byte
-            // metadata, so these cannot reject.
-            BorrowedMetadata::DirectNibble16 {
-                has_exceptions: true,
-                ..
-            }
-            | BorrowedMetadata::DirectRadix64 {
-                has_exceptions: true,
-                ..
-            }
-            | BorrowedMetadata::DirectSkeleton {
-                has_exceptions: true,
-                ..
-            }
-            | BorrowedMetadata::DirectRaw { .. }
-            | BorrowedMetadata::DirectSymbol { .. }
+            BorrowedMetadata::DirectOpaque { .. }
             | BorrowedMetadata::PrefixFramed { .. }
             | BorrowedMetadata::WholeDictionary { .. } => true,
         }
@@ -532,191 +459,89 @@ impl<'a> FrseBlockRef<'a> {
         }
         match &self.metadata {
             BorrowedMetadata::DirectEmpty { .. } => false,
-            BorrowedMetadata::DirectNibble16 {
-                alphabet,
-                has_exceptions: false,
-                ..
-            } => alphabet.covers(needle),
-            BorrowedMetadata::DirectRadix64 {
-                alphabet,
-                has_exceptions: false,
-                ..
-            } => alphabet.covers(needle),
+            BorrowedMetadata::DirectAlphabet { alphabet_bytes, .. } => {
+                needle.iter().all(|byte| alphabet_bytes.contains(byte))
+            }
             BorrowedMetadata::DirectSkeleton {
-                alphabet,
-                skeleton,
-                has_exceptions: false,
-                ..
+                alphabet, skeleton, ..
             } => skeleton.might_contain_substring(needle, alphabet),
-            // Exception rows may hold any bytes, and the other layouts carry no per-byte
-            // metadata, so these cannot reject.
-            BorrowedMetadata::DirectNibble16 {
-                has_exceptions: true,
-                ..
-            }
-            | BorrowedMetadata::DirectRadix64 {
-                has_exceptions: true,
-                ..
-            }
-            | BorrowedMetadata::DirectSkeleton {
-                has_exceptions: true,
-                ..
-            }
-            | BorrowedMetadata::DirectRaw { .. }
-            | BorrowedMetadata::DirectSymbol { .. }
+            BorrowedMetadata::DirectOpaque { .. }
             | BorrowedMetadata::PrefixFramed { .. }
             | BorrowedMetadata::WholeDictionary { .. } => true,
         }
     }
 
     // ============================================================================================
-    // O(1) ZERO-COPY RANDOM ACCESS & LAZY MATERIALIZATION
+    // EXPLICIT MATERIALIZATION
     // ============================================================================================
-
-    /// Exact uncompressed byte length of `row_id` (`O(1)` zero-copy directly from the borrowed wire
-    /// slice on all `Direct`, `Stride8Prefix`, and `PrefixDictionary` blocks).
-    pub fn byte_len(&self, row_id: u32) -> Result<u32, CodecError> {
-        if row_id >= self.row_count {
-            return Err(RowError::id_out_of_bounds(row_id).into());
-        }
-        if let Some(row_lens) = self.metadata.borrowed_row_lens() {
-            return row_lens.get(row_id as usize);
-        }
-        Ok(self.as_block()?.byte_len(row_id)?)
-    }
-
-    /// Exact-slice `O(|row_i|)` random-access decode without `+64B` caller padding.
-    ///
-    /// Executes with **zero heap allocation and zero block materialization** directly over the
-    /// borrowed `&'a [u8]` buffer on `Direct + Empty` and clean `Direct + SkeletonNibble16`
-    /// blocks (e.g. UUIDs, ISO timestamps), and lazily materializes via [`Self::as_block`] for
-    /// variable-offset modes.
-    pub fn decode_row_exact(
-        &self,
-        row_id: u32,
-        output: &mut [u8],
-    ) -> Result<Option<u32>, CodecError> {
-        if row_id >= self.row_count {
-            return Err(RowError::id_out_of_bounds(row_id).into());
-        }
-        if !is_valid_bit(self.validity, row_id as usize) {
-            return Ok(None);
-        }
-        match &self.metadata {
-            BorrowedMetadata::DirectEmpty { .. } => return Ok(Some(0)),
-            BorrowedMetadata::DirectSkeleton {
-                alphabet,
-                skeleton,
-                clean_payload: Some(raw_payload),
-                ..
-            } => {
-                let row_len = u32::from(skeleton.total_len());
-                let total_len = row_len as usize;
-                if output.len() < total_len {
-                    return Err(RowError::buffer_too_small(u64::from(row_len)).into());
-                }
-                let skeleton_packed_len = usize::from(skeleton.variable_len()).div_ceil(2);
-                let packed_start = row_id as usize * skeleton_packed_len;
-                let packed_end = packed_start + skeleton_packed_len;
-                if packed_end > raw_payload.len() {
-                    return Err(CodecError::Truncated {
-                        expected: packed_end as u64,
-                        actual: raw_payload.len() as u64,
-                    });
-                }
-                let mut padded = [0u8; 64];
-                padded[..skeleton_packed_len]
-                    .copy_from_slice(&raw_payload[packed_start..packed_end]);
-                dispatch!(Level::new(), simd => {
-                    let nibble_registers = NibbleSimdRegisters::load(simd, alphabet);
-                    let skeleton_registers = SkeletonSimdRegisters::load(simd, skeleton);
-                    skeleton.decode_row_simd(
-                        simd,
-                        &padded,
-                        nibble_registers,
-                        skeleton_registers,
-                        &mut output[..total_len],
-                    );
-                });
-                return Ok(Some(row_len));
-            }
-            _ => {}
-        }
-        Ok(self.as_block()?.decode_row_exact(row_id, output)?)
-    }
 
     /// Borrow the fully materialized [`FrseBlock`], lazily deserializing and caching it once
     /// across concurrent readers via [`OnceLock::get_or_init`].
+    ///
+    /// Skips redundant CRC32C verification because integrity was already established when this
+    /// [`FrseBlockRef`] was constructed.
     ///
     /// # Panics
     /// Panics only if an internal invariant is broken, which is a bug in this crate; never on
     /// caller input or wire bytes (those return errors).
     pub fn as_block(&self) -> Result<&FrseBlock, CodecError> {
-        match self.owned.get_or_init(|| {
-            let options = ReadOptions::new()
-                .with_optional_seed(self.seed.as_ref())
-                .with_limits(self.limits);
-            let parsed = FrseBlock::from_bytes(self.bytes, &options);
-            if let Ok(block) = &parsed {
-                assert_eq!(
-                    block.row_count(),
-                    self.row_count,
-                    "the full parse reads the same header as the borrowed view"
-                );
-            }
-            parsed
-        }) {
+        match self.owned.get_or_init(|| self.materialize_block()) {
             Ok(block) => Ok(block),
             Err(err) => Err(err.clone()),
         }
     }
 
-    /// Convert (or clone) into an owned [`FrseBlock`].
+    /// Convert (or clone) into an owned [`FrseBlock`], skipping redundant CRC32C verification.
     pub fn to_owned_block(&self) -> Result<FrseBlock, CodecError> {
         if let Some(Ok(block)) = self.owned.get() {
             return Ok(block.clone());
         }
+        self.materialize_block()
+    }
+
+    fn materialize_block(&self) -> Result<FrseBlock, CodecError> {
         let options = ReadOptions::new()
             .with_optional_seed(self.seed.as_ref())
             .with_limits(self.limits);
-        FrseBlock::from_bytes(self.bytes, &options)
+        // Integrity was already established at construction (`from_bytes_checksummed` or
+        // `from_bytes_trusted`), so skip a redundant CRC32C pass.
+        let header = ParsedHeader::parse(self.bytes)?.assume_trusted();
+        let parsed = FrseBlock::from_verified_header(self.bytes, header, &options);
+        if let Ok(block) = &parsed {
+            assert_eq!(
+                block.row_count(),
+                self.row_count,
+                "the full parse reads the same header as the borrowed view"
+            );
+        }
+        parsed
     }
 }
 
 /// Borrowed residual and framing metadata parsed in `O(1)` from the `FRSE` wire slice for
-/// zero-copy pruning, `byte_len`, `total_raw_bytes`, and direct random access.
+/// zero-copy pruning and `total_raw_bytes`.
 #[derive(Debug, Clone)]
 enum BorrowedMetadata<'a> {
     DirectEmpty {
         row_lens: BorrowedPackedU32<'a>,
     },
-    DirectRaw {
+    /// Any `Direct` layout that cannot prune on borrowed metadata (`Raw`, `Symbol`, or radix with
+    /// PFOR exceptions).
+    DirectOpaque {
         row_lens: BorrowedPackedU32<'a>,
     },
-    DirectNibble16 {
-        alphabet: Box<Alphabet16>,
-        has_exceptions: bool,
+    /// Clean `Direct + Nibble16` or `Direct + Radix64`: zero-copy borrowed alphabet bytes.
+    DirectAlphabet {
+        alphabet_bytes: &'a [u8],
         row_lens: BorrowedPackedU32<'a>,
     },
-    DirectRadix64 {
-        alphabet: Box<Alphabet64>,
-        has_exceptions: bool,
-        row_lens: BorrowedPackedU32<'a>,
-    },
+    /// Clean `Direct + SkeletonNibble16` (no PFOR exceptions).
     DirectSkeleton {
         alphabet: Box<Alphabet16>,
         skeleton: Box<SkeletonTemplate>,
-        has_exceptions: bool,
-        row_lens: BorrowedPackedU32<'a>,
-        /// Borrowed raw packed skeleton bytes when `!has_exceptions && !has_nulls` (constant
-        /// `ceil(variable_len / 2)` byte stride per row -> strict `O(1)` zero-copy random access).
-        clean_payload: Option<&'a [u8]>,
-    },
-    DirectSymbol {
         row_lens: BorrowedPackedU32<'a>,
     },
-    /// Borrowed `row_lens` for `Stride8Prefix` and `PrefixDictionary` blocks (enables `O(1)`
-    /// zero-copy `byte_len` and zero-allocation `total_raw_bytes`).
+    /// Borrowed `row_lens` for `Stride8Prefix` and `PrefixDictionary` blocks.
     PrefixFramed {
         row_lens: BorrowedPackedU32<'a>,
     },
@@ -727,22 +552,6 @@ enum BorrowedMetadata<'a> {
         anchor_count: u32,
         mini_block_raw: &'a [u8],
     },
-}
-
-impl<'a> BorrowedMetadata<'a> {
-    #[inline]
-    const fn borrowed_row_lens(&self) -> Option<&BorrowedPackedU32<'a>> {
-        match self {
-            Self::DirectEmpty { row_lens }
-            | Self::DirectRaw { row_lens }
-            | Self::DirectSymbol { row_lens }
-            | Self::DirectNibble16 { row_lens, .. }
-            | Self::DirectRadix64 { row_lens, .. }
-            | Self::DirectSkeleton { row_lens, .. }
-            | Self::PrefixFramed { row_lens } => Some(row_lens),
-            Self::WholeDictionary { .. } => None,
-        }
-    }
 }
 
 /// Skip the serialized anchor table in `O(1)` (without allocating or decompressing) and return
@@ -832,74 +641,59 @@ fn parse_whole_dictionary_borrowed_metadata<'a>(
     })
 }
 
-/// Parse `O(1)` borrowed metadata (`row_lens`, radix alphabets, and clean skeleton payload) for a
-/// `Direct` block.
+/// Parse `O(1)` borrowed metadata (`row_lens` and clean radix pruning metadata) for a `Direct`
+/// block.
 fn parse_direct_borrowed_metadata<'a>(
     mut reader: WireReader<'a>,
     flags: HeaderFlags,
     row_count: u32,
-    has_nulls: bool,
 ) -> Result<BorrowedMetadata<'a>, CodecError> {
     Ok(match flags.residual_mode {
         ResidualMode::Empty => BorrowedMetadata::DirectEmpty {
             row_lens: BorrowedPackedU32::borrow(&mut reader, row_count)?,
         },
-        ResidualMode::Raw => BorrowedMetadata::DirectRaw {
-            row_lens: BorrowedPackedU32::borrow(&mut reader, row_count)?,
-        },
-        ResidualMode::Symbol => BorrowedMetadata::DirectSymbol {
+        ResidualMode::Raw | ResidualMode::Symbol => BorrowedMetadata::DirectOpaque {
             row_lens: BorrowedPackedU32::borrow(&mut reader, row_count)?,
         },
         ResidualMode::Nibble16 => {
-            let alphabet = Box::new(Alphabet16::read_wire(&mut reader)?);
+            let alphabet_bytes = Alphabet16::read_wire_borrowed(&mut reader)?;
             let row_lens = BorrowedPackedU32::borrow(&mut reader, row_count)?;
-            BorrowedMetadata::DirectNibble16 {
-                alphabet,
-                has_exceptions: flags.has_exceptions,
-                row_lens,
+            if flags.has_exceptions {
+                BorrowedMetadata::DirectOpaque { row_lens }
+            } else {
+                BorrowedMetadata::DirectAlphabet {
+                    alphabet_bytes,
+                    row_lens,
+                }
             }
         }
         ResidualMode::Radix64 => {
-            let alphabet = Box::new(Alphabet64::read_wire(&mut reader)?);
+            let alphabet_bytes = Alphabet64::read_wire_borrowed(&mut reader)?;
             let row_lens = BorrowedPackedU32::borrow(&mut reader, row_count)?;
-            BorrowedMetadata::DirectRadix64 {
-                alphabet,
-                has_exceptions: flags.has_exceptions,
-                row_lens,
+            if flags.has_exceptions {
+                BorrowedMetadata::DirectOpaque { row_lens }
+            } else {
+                BorrowedMetadata::DirectAlphabet {
+                    alphabet_bytes,
+                    row_lens,
+                }
             }
         }
         ResidualMode::SkeletonNibble16 => {
-            let alphabet = Box::new(Alphabet16::read_wire(&mut reader)?);
-            let skeleton = Box::new(SkeletonTemplate::read_wire(&mut reader)?);
-            let row_lens = BorrowedPackedU32::borrow(&mut reader, row_count)?;
-            // Only a block with no exceptions and no NULLs packs every row to one stride, which
-            // the borrowed view reads in place.
-            let clean_payload = if flags.has_exceptions || has_nulls {
-                None
+            if flags.has_exceptions {
+                let _ = Alphabet16::read_wire_borrowed(&mut reader)?;
+                let _ = SkeletonTemplate::read_wire(&mut reader)?;
+                let row_lens = BorrowedPackedU32::borrow(&mut reader, row_count)?;
+                BorrowedMetadata::DirectOpaque { row_lens }
             } else {
-                let payload_len = u64::from(reader.read_u32_le()?);
-                let expected =
-                    u64::from(row_count) * u64::from(skeleton.variable_len().div_ceil(2));
-                if payload_len != expected {
-                    return Err(CodecError::CorruptBlock {
-                        detail: "clean skeleton payload length mismatch",
-                    });
+                let alphabet = Box::new(Alphabet16::read_wire(&mut reader)?);
+                let skeleton = Box::new(SkeletonTemplate::read_wire(&mut reader)?);
+                let row_lens = BorrowedPackedU32::borrow(&mut reader, row_count)?;
+                BorrowedMetadata::DirectSkeleton {
+                    alphabet,
+                    skeleton,
+                    row_lens,
                 }
-                let slice = reader.read_bytes(u64_to_usize(payload_len))?;
-                reader.finish()?;
-                assert!(
-                    skeleton.variable_len() >= 1,
-                    "SkeletonTemplate::from_parts requires a variable position, so every clean \
-                     row has a non-empty packed stride"
-                );
-                Some(slice)
-            };
-            BorrowedMetadata::DirectSkeleton {
-                alphabet,
-                skeleton,
-                has_exceptions: flags.has_exceptions,
-                row_lens,
-                clean_payload,
             }
         }
     })

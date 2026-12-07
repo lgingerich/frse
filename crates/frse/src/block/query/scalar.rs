@@ -16,7 +16,7 @@ use crate::errors::RowError;
 use crate::util::bitmap::{is_valid_bit, validity_word, word_tail_mask};
 use crate::util::bytes::{fnv1a_64, slice_contains};
 use crate::util::narrow;
-use crate::util::scratch::{ANCHOR_HASH_SCRATCH, with_scratch};
+use crate::util::scratch::with_query_scratch;
 
 /// Target byte pattern for matching the suffix of a framed residual slice.
 enum ResidualSuffixTarget<'a> {
@@ -47,7 +47,7 @@ impl FrseBlock {
     /// # Errors
     /// Returns [`RowError::IdOutOfBounds`] if `row_id >= self.row_count()`.
     #[inline(always)]
-    pub fn byte_len(&self, row_id: u32) -> Result<u32, RowError> {
+    pub(in crate::block) fn byte_len_impl(&self, row_id: u32) -> Result<u32, RowError> {
         if row_id >= self.row_count {
             return Err(RowError::id_out_of_bounds(row_id));
         }
@@ -73,7 +73,7 @@ impl FrseBlock {
     /// # Errors
     /// Returns [`RowError::IdOutOfBounds`] if `row_id >= self.row_count()`.
     #[inline]
-    pub fn eq(&self, row_id: u32, needle: &[u8]) -> Result<bool, RowError> {
+    pub(in crate::block) fn eq_impl(&self, row_id: u32, needle: &[u8]) -> Result<bool, RowError> {
         Ok(self.is_valid(row_id)? && self.eq_valid(row_id as usize, needle))
     }
 
@@ -83,7 +83,7 @@ impl FrseBlock {
     /// # Errors
     /// Returns [`RowError::IdOutOfBounds`] if `row_id >= self.row_count()`.
     #[inline]
-    pub fn ne(&self, row_id: u32, needle: &[u8]) -> Result<bool, RowError> {
+    pub(in crate::block) fn ne_impl(&self, row_id: u32, needle: &[u8]) -> Result<bool, RowError> {
         Ok(self.is_valid(row_id)? && !self.eq_valid(row_id as usize, needle))
     }
 
@@ -158,7 +158,11 @@ impl FrseBlock {
     /// Returns [`RowError::IdOutOfBounds`] if `left_row_id` or `right_row_id` is
     /// `>= self.row_count()`.
     #[inline]
-    pub fn row_eq(&self, left_row_id: u32, right_row_id: u32) -> Result<bool, RowError> {
+    pub(in crate::block) fn row_eq_impl(
+        &self,
+        left_row_id: u32,
+        right_row_id: u32,
+    ) -> Result<bool, RowError> {
         // `&`, not `&&`: both ids are bounds-checked even when the first row is `NULL`.
         let both_valid = self.is_valid(left_row_id)? & self.is_valid(right_row_id)?;
         Ok(both_valid
@@ -219,7 +223,7 @@ impl FrseBlock {
     /// # Errors
     /// Returns [`RowError::IdOutOfBounds`] if `row_id >= self.row_count()`.
     #[inline]
-    pub fn hash_row(&self, row_id: u32) -> Result<Option<u64>, RowError> {
+    pub(in crate::block) fn hash_row_impl(&self, row_id: u32) -> Result<Option<u64>, RowError> {
         if !self.is_valid(row_id)? {
             return Ok(None);
         }
@@ -236,7 +240,7 @@ impl FrseBlock {
     /// - For `WholeDictionary`, reuses lazily cached per-anchor FNV-1a hashes and broadcasts across
     ///   64-row mini-blocks without rehashing duplicate values.
     /// - For `NULL` rows, writes `0u64` (inspect [`Self::validity_bitmap`] to identify `NULL`s).
-    pub fn hash_all(&self, output: &mut Vec<u64>) {
+    pub(in crate::block) fn hash_all_impl(&self, output: &mut Vec<u64>) {
         if let BlockData::WholeDictionary { anchors, ids, .. } = &self.data {
             let hashes = anchors.hashes();
             broadcast_whole_dictionary_hashes(
@@ -248,7 +252,7 @@ impl FrseBlock {
             );
             return;
         }
-        self.hash_all_with(output, fnv1a_64);
+        self.hash_all_with_impl(output, fnv1a_64);
     }
 
     /// Vectorized batch hashing across all rows using a caller-supplied hash function `hasher`
@@ -264,7 +268,7 @@ impl FrseBlock {
     /// # Panics
     /// Panics only if an internal invariant is broken, which is a bug in this crate; never on
     /// caller input. A panic from `hasher` itself propagates.
-    pub fn hash_all_with<F>(&self, output: &mut Vec<u64>, mut hasher: F)
+    pub(in crate::block) fn hash_all_with_impl<F>(&self, output: &mut Vec<u64>, mut hasher: F)
     where
         F: FnMut(&[u8]) -> u64,
     {
@@ -339,7 +343,11 @@ impl FrseBlock {
     /// # Errors
     /// Returns [`RowError::IdOutOfBounds`] if `row_id >= self.row_count()`.
     #[inline]
-    pub fn starts_with(&self, row_id: u32, prefix_needle: &[u8]) -> Result<bool, RowError> {
+    pub(in crate::block) fn starts_with_impl(
+        &self,
+        row_id: u32,
+        prefix_needle: &[u8],
+    ) -> Result<bool, RowError> {
         Ok(self.is_valid(row_id)? && self.starts_with_valid(row_id as usize, prefix_needle))
     }
 
@@ -411,7 +419,11 @@ impl FrseBlock {
     /// # Errors
     /// Returns [`RowError::IdOutOfBounds`] if `row_id >= self.row_count()`.
     #[inline]
-    pub fn ends_with(&self, row_id: u32, suffix_needle: &[u8]) -> Result<bool, RowError> {
+    pub(in crate::block) fn ends_with_impl(
+        &self,
+        row_id: u32,
+        suffix_needle: &[u8],
+    ) -> Result<bool, RowError> {
         Ok(self.is_valid(row_id)? && self.ends_with_valid(row_id as usize, suffix_needle))
     }
 
@@ -543,7 +555,11 @@ impl FrseBlock {
     /// # Errors
     /// Returns [`RowError::IdOutOfBounds`] if `row_id >= self.row_count()`.
     #[inline]
-    pub fn compare_bound(&self, row_id: u32, bound: &[u8]) -> Result<Option<Ordering>, RowError> {
+    pub(in crate::block) fn compare_bound_impl(
+        &self,
+        row_id: u32,
+        bound: &[u8],
+    ) -> Result<Option<Ordering>, RowError> {
         Ok(self
             .is_valid(row_id)?
             .then(|| self.compare_bound_valid(row_id as usize, bound)))
@@ -616,8 +632,8 @@ impl FrseBlock {
     /// # Errors
     /// Returns [`RowError::IdOutOfBounds`] if `row_id >= self.row_count()`.
     #[inline]
-    pub fn lt(&self, row_id: u32, bound: &[u8]) -> Result<bool, RowError> {
-        Ok(self.compare_bound(row_id, bound)? == Some(Ordering::Less))
+    pub(in crate::block) fn lt_impl(&self, row_id: u32, bound: &[u8]) -> Result<bool, RowError> {
+        Ok(self.compare_bound_impl(row_id, bound)? == Some(Ordering::Less))
     }
 
     /// Exact lexicographic less-than-or-equal check `row <= bound` (`false` if `NULL`).
@@ -625,9 +641,9 @@ impl FrseBlock {
     /// # Errors
     /// Returns [`RowError::IdOutOfBounds`] if `row_id >= self.row_count()`.
     #[inline]
-    pub fn le(&self, row_id: u32, bound: &[u8]) -> Result<bool, RowError> {
+    pub(in crate::block) fn le_impl(&self, row_id: u32, bound: &[u8]) -> Result<bool, RowError> {
         Ok(matches!(
-            self.compare_bound(row_id, bound)?,
+            self.compare_bound_impl(row_id, bound)?,
             Some(Ordering::Less | Ordering::Equal)
         ))
     }
@@ -637,8 +653,8 @@ impl FrseBlock {
     /// # Errors
     /// Returns [`RowError::IdOutOfBounds`] if `row_id >= self.row_count()`.
     #[inline]
-    pub fn gt(&self, row_id: u32, bound: &[u8]) -> Result<bool, RowError> {
-        Ok(self.compare_bound(row_id, bound)? == Some(Ordering::Greater))
+    pub(in crate::block) fn gt_impl(&self, row_id: u32, bound: &[u8]) -> Result<bool, RowError> {
+        Ok(self.compare_bound_impl(row_id, bound)? == Some(Ordering::Greater))
     }
 
     /// Exact lexicographic greater-than-or-equal check `row >= bound` (`false` if `NULL`).
@@ -646,9 +662,9 @@ impl FrseBlock {
     /// # Errors
     /// Returns [`RowError::IdOutOfBounds`] if `row_id >= self.row_count()`.
     #[inline]
-    pub fn ge(&self, row_id: u32, bound: &[u8]) -> Result<bool, RowError> {
+    pub(in crate::block) fn ge_impl(&self, row_id: u32, bound: &[u8]) -> Result<bool, RowError> {
         Ok(matches!(
-            self.compare_bound(row_id, bound)?,
+            self.compare_bound_impl(row_id, bound)?,
             Some(Ordering::Greater | Ordering::Equal)
         ))
     }
@@ -659,7 +675,7 @@ impl FrseBlock {
     /// Returns [`RowError::IdOutOfBounds`] if `left_row_id` or `right_row_id` is
     /// `>= self.row_count()`.
     #[inline]
-    pub fn compare_rows(
+    pub(in crate::block) fn compare_rows_impl(
         &self,
         left_row_id: u32,
         right_row_id: u32,
@@ -687,7 +703,11 @@ impl FrseBlock {
     /// # Errors
     /// Returns [`RowError::IdOutOfBounds`] if `row_id >= self.row_count()`.
     #[inline]
-    pub fn contains(&self, row_id: u32, needle: &[u8]) -> Result<bool, RowError> {
+    pub(in crate::block) fn contains_impl(
+        &self,
+        row_id: u32,
+        needle: &[u8],
+    ) -> Result<bool, RowError> {
         if !self.is_valid(row_id)? {
             return Ok(false);
         }
@@ -718,12 +738,16 @@ fn hash_whole_dictionary_with(
     output: &mut Vec<u64>,
     mut hasher: impl FnMut(&[u8]) -> u64,
 ) {
-    with_scratch(&ANCHOR_HASH_SCRATCH, |anchor_hashes| {
-        anchor_hashes.clear();
-        anchor_hashes
-            .extend((0..anchors.count()).map(|anchor_index| hasher(anchors.slice(anchor_index))));
-        broadcast_whole_dictionary_hashes(anchor_hashes, ids, row_count, validity, output);
-    });
+    with_query_scratch(
+        |scratch| &scratch.anchor_hash,
+        |anchor_hashes| {
+            anchor_hashes.clear();
+            anchor_hashes.extend(
+                (0..anchors.count()).map(|anchor_index| hasher(anchors.slice(anchor_index))),
+            );
+            broadcast_whole_dictionary_hashes(anchor_hashes, ids, row_count, validity, output);
+        },
+    );
 }
 
 /// Broadcast per-anchor 64-bit hashes across all 64-row mini-blocks (`0` for `NULL` rows).

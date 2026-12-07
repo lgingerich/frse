@@ -1,7 +1,7 @@
 //! Framed (`Direct` / `Stride8Prefix` / `PrefixDictionary`) 4-quarter ILP `fearless_simd` decoders
 //! including specialized [`PrefixCursor`] writers and L1-batched two-pass `Prefix + Symbol`.
 
-use std::cell::RefCell;
+use std::cell::Cell;
 use std::ops::Range;
 
 use fearless_simd::{Level, Simd, dispatch, prelude::*, u8x32};
@@ -421,37 +421,24 @@ impl PrefixDecodeScratch {
 
 thread_local! {
     /// Lazily allocated, releasable per-thread L1-resident 4x8 KB suffix scratch buffer.
-    static PREFIX_SYM_SCRATCH: RefCell<Option<PrefixDecodeScratch>> =
-        const { RefCell::new(None) };
+    static PREFIX_SYM_SCRATCH: Cell<Option<PrefixDecodeScratch>> = const { Cell::new(None) };
 }
 
 /// Release the current thread's lazily allocated `PrefixFrame + Symbol` decode scratch buffer.
 pub(crate) fn release_decode_thread_scratch() {
-    PREFIX_SYM_SCRATCH.with(|cell| {
-        // `try_borrow_mut` rather than a panicking borrow: if this runs while the scratch is
-        // borrowed (e.g. from a drop during unwind), skipping the release avoids a double panic.
-        if let Ok(mut guard) = cell.try_borrow_mut() {
-            *guard = None;
-        }
-    });
+    crate::util::scratch::release_lazy_scratch(&PREFIX_SYM_SCRATCH);
 }
 
 fn with_prefix_decode_scratch(
     explicit: Option<&mut PrefixDecodeScratchSlot>,
     func: impl FnOnce(&mut [[u8; PREFIX_SCRATCH_CAPACITY]; 4]),
 ) {
-    if let Some(slot) = explicit {
-        let scratch = slot.get_or_insert_with(PrefixDecodeScratch::new);
-        func(&mut scratch.buffers);
-        return;
-    }
-    PREFIX_SYM_SCRATCH.with(|cell| {
-        let mut guard = cell.try_borrow_mut().expect(
-            "no decode path re-enters the thread-local prefix scratch while it is borrowed",
-        );
-        let scratch = guard.get_or_insert_with(PrefixDecodeScratch::new);
-        func(&mut scratch.buffers);
-    });
+    crate::util::scratch::with_lazy_scratch(
+        explicit,
+        &PREFIX_SYM_SCRATCH,
+        PrefixDecodeScratch::new,
+        |scratch| func(&mut scratch.buffers),
+    );
 }
 
 /// One disjoint output quarter used by 4-quarter ILP decoders.

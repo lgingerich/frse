@@ -9,7 +9,7 @@ use fearless_simd::{Level, dispatch, prelude::*, u8x16};
 use crate::codecs::mini_block::{GroupKind, MINI_BLOCK_ROWS, MiniBlockIds, group_row_count};
 use crate::util::bitmap::{ActiveRows, word_tail_mask};
 use crate::util::narrow;
-use crate::util::scratch::{ANCHOR_FLAG_SCRATCH, with_scratch};
+use crate::util::scratch::with_query_scratch;
 
 /// Active-row lanes of 64-row group `group_index`, which holds `count` rows: every row when no
 /// selection mask or validity bitmap applies, else the mask word, with `None` for a group that has
@@ -414,13 +414,16 @@ pub(super) fn broadcast_whole_dictionary_hits(
     output_bitmap: &mut [u64],
     mut predicate: impl FnMut(&[u8]) -> bool,
 ) {
-    with_scratch(&ANCHOR_FLAG_SCRATCH, |anchor_matches| {
-        anchor_matches.clear();
-        anchor_matches.extend(
-            (0..anchors.count()).map(|anchor_index| predicate(anchors.slice(anchor_index))),
-        );
-        broadcast_anchor_matches(anchor_matches, ids, active_rows, output_bitmap);
-    });
+    with_query_scratch(
+        |scratch| &scratch.anchor_flag,
+        |anchor_matches| {
+            anchor_matches.clear();
+            anchor_matches.extend(
+                (0..anchors.count()).map(|anchor_index| predicate(anchors.slice(anchor_index))),
+            );
+            broadcast_anchor_matches(anchor_matches, ids, active_rows, output_bitmap);
+        },
+    );
 }
 
 /// Broadcast per-anchor `anchor_matches` to all 64-row groups, masking with `active_rows`.
@@ -501,7 +504,12 @@ mod tests {
             byte_offsets.push(narrow(data.len()));
         }
         data.resize(data.len() + DECODE_BUFFER_PADDING as usize, 0);
-        AnchorTable::new_sorted(data, byte_offsets, None, None, narrow(len_max))
+        AnchorTable::new_sorted(
+            data,
+            byte_offsets,
+            crate::block::AnchorWireState::Raw,
+            narrow(len_max),
+        )
     }
 
     #[test]

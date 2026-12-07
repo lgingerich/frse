@@ -21,13 +21,9 @@ pub const BLOCK_ROWS_MAX: u32 = u32::MAX;
 /// the host container.
 pub const BLOCK_UNCOMPRESSED_BYTES_MAX: u32 = u32::MAX;
 
-/// Trailing SIMD tail-padding bytes required past the exact decoded length when writing into
-/// caller-owned slices via [`FrseBlock::decode_all_into`](crate::FrseBlock::decode_all_into) or
-/// [`FrseBlock::decode_row_into_slice`](crate::FrseBlock::decode_row_into_slice).
-///
-/// Bulk decode (`decode_all_into`) zeroes these bytes after decoding. Single-row decode
-/// (`decode_row_into_slice`) leaves them as undefined SIMD scratch space.
-pub const DECODE_BUFFER_PADDING: u32 = 64;
+/// Internal trailing SIMD tail-padding bytes kept past the exact decoded length on internal
+/// scratch and `Vec<u8>` decode buffers so fixed-width 16..64-byte SIMD stores never bounds-check.
+pub(crate) const DECODE_BUFFER_PADDING: u32 = 64;
 
 /// Configuration parameters for [`FrseCodec`](crate::FrseCodec).
 ///

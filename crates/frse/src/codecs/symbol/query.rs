@@ -17,7 +17,7 @@ use crate::util::bytes::{
     ascii_contains_ignore_case, ascii_eq_ignore_case, lcp_len, slice_contains,
 };
 use crate::util::narrow;
-use crate::util::scratch::{ROW_SCRATCH, with_scratch};
+use crate::util::scratch::with_query_scratch;
 use crate::util::u64_to_usize;
 
 thread_local! {
@@ -1221,19 +1221,22 @@ fn filter_contains_direct_symbol_with<S: NfaScanner>(
             }
             // A non-exact NFA hit is confirmed on the decoded row.
             let matched = is_exact
-                || with_scratch(&ROW_SCRATCH, |row_buffer| {
-                    // Cannot overflow: `row_len` is a `u32` difference (`config.rs` const assert).
-                    let required = row_len + DECODE_BUFFER_PADDING as usize;
-                    if row_buffer.len() < required {
-                        row_buffer.resize(required, 0);
-                    }
-                    let decoded_len = symbol_table.decode_random_access_tokens_exact(
-                        payload,
-                        token_start..token_end,
-                        &mut row_buffer[..row_len],
-                    );
-                    verify_decoded(&row_buffer[..decoded_len])
-                });
+                || with_query_scratch(
+                    |scratch| &scratch.row,
+                    |row_buffer| {
+                        // Cannot overflow: `row_len` is a `u32` difference (`config.rs` const assert).
+                        let required = row_len + DECODE_BUFFER_PADDING as usize;
+                        if row_buffer.len() < required {
+                            row_buffer.resize(required, 0);
+                        }
+                        let decoded_len = symbol_table.decode_random_access_tokens_exact(
+                            payload,
+                            token_start..token_end,
+                            &mut row_buffer[..row_len],
+                        );
+                        verify_decoded(&row_buffer[..decoded_len])
+                    },
+                );
             if matched {
                 bits |= 1u64 << bit;
             }

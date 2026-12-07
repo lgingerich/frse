@@ -1405,17 +1405,6 @@ pub(crate) fn read_packed_u32_slice(
     Ok(values)
 }
 
-/// Read `count` `PackedU32` values and also return the exact raw wire bytes consumed from `reader`.
-pub(crate) fn read_packed_u32_slice_with_raw<'a>(
-    reader: &mut WireReader<'a>,
-    count: usize,
-) -> Result<(Vec<u32>, &'a [u8]), CodecError> {
-    let wire_start = reader.position();
-    let values = read_packed_u32_slice(reader, count)?;
-    let raw_wire = reader.slice_from(wire_start);
-    Ok((values, raw_wire))
-}
-
 /// Read `count` `PackedU32` element lengths and accumulate them directly into `count + 1`
 /// prefix-sum offsets, enforcing canonical encoding and `u32` overflow bounds in one pass.
 pub(crate) fn read_packed_u32_lens(

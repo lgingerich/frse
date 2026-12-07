@@ -1,7 +1,7 @@
 type TestBlock = (&'static str, FrseBlock, Vec<Option<Vec<u8>>>);
 
 use std::cmp::Ordering;
-use std::ops::{Bound, RangeBounds};
+use std::ops::Bound;
 
 use frse::{
     AnchorMode, AsciiCaseInsensitiveCollation, BinaryCollation, Collation, CompareOp, FrseBlock,
@@ -105,7 +105,12 @@ fn build_query_blocks() -> Vec<TestBlock> {
             }
         }
         let validity = build_validity(&mask);
-        let block = codec.encode_nullable(&raw_rows, Some(&validity)).unwrap();
+        let block = codec
+            .encode_with(
+                frse::EncodeInput::slices(&raw_rows).with_validity(&validity),
+                frse::EncodeOptions::new(),
+            )
+            .unwrap();
         assert_eq!(block.anchor_mode(), AnchorMode::WholeDictionary);
         blocks.push(("WholeDictionary", block, expected));
     }
@@ -130,7 +135,12 @@ fn build_query_blocks() -> Vec<TestBlock> {
         let mask: Vec<bool> = (0..130).map(|row_idx| row_idx % 11 != 0).collect();
         let refs: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
         let validity = build_validity(&mask);
-        let block = codec.encode_nullable(&refs, Some(&validity)).unwrap();
+        let block = codec
+            .encode_with(
+                frse::EncodeInput::slices(&refs).with_validity(&validity),
+                frse::EncodeOptions::new(),
+            )
+            .unwrap();
         assert_eq!(block.residual_mode(), ResidualMode::SkeletonNibble16);
         assert_eq!(block.radix_exception_count(), 0);
         let expected = storage
@@ -189,7 +199,12 @@ fn build_query_blocks() -> Vec<TestBlock> {
         let mask: Vec<bool> = (0..150).map(|row_idx| row_idx % 19 != 0).collect();
         let refs: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
         let validity = build_validity(&mask);
-        let block = codec.encode_nullable(&refs, Some(&validity)).unwrap();
+        let block = codec
+            .encode_with(
+                frse::EncodeInput::slices(&refs).with_validity(&validity),
+                frse::EncodeOptions::new(),
+            )
+            .unwrap();
         assert_eq!(block.anchor_mode(), AnchorMode::PrefixDictionary);
         let expected = storage
             .into_iter()
@@ -216,7 +231,12 @@ fn build_query_blocks() -> Vec<TestBlock> {
         let mask: Vec<bool> = (0..320).map(|row_idx| row_idx % 13 != 0).collect();
         let refs: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
         let validity = build_validity(&mask);
-        let block = codec.encode_nullable(&refs, Some(&validity)).unwrap();
+        let block = codec
+            .encode_with(
+                frse::EncodeInput::slices(&refs).with_validity(&validity),
+                frse::EncodeOptions::new(),
+            )
+            .unwrap();
         assert_eq!(block.anchor_mode(), AnchorMode::Stride8Prefix);
         let expected = storage
             .into_iter()
@@ -286,7 +306,9 @@ fn all_sql_filter_operators_and_in_mask_pushdown() {
             // eq, ne, lt, le, gt, ge
             for probe in [b"".as_slice(), sample, sample2, b"~_high_probe"] {
                 block
-                    .filter_eq(probe, selection_mask, &mut bitmap)
+                    .filter()
+                    .with_optional_selection_mask(selection_mask)
+                    .eq(probe, &mut bitmap)
                     .expect("selection mask covers every row");
                 assert_bitmap_masked(
                     &expected,
@@ -297,7 +319,9 @@ fn all_sql_filter_operators_and_in_mask_pushdown() {
                 );
 
                 block
-                    .filter_ne(probe, selection_mask, &mut bitmap)
+                    .filter()
+                    .with_optional_selection_mask(selection_mask)
+                    .ne(probe, &mut bitmap)
                     .expect("selection mask covers every row");
                 assert_bitmap_masked(
                     &expected,
@@ -308,7 +332,9 @@ fn all_sql_filter_operators_and_in_mask_pushdown() {
                 );
 
                 block
-                    .filter_lt(probe, selection_mask, &mut bitmap)
+                    .filter()
+                    .with_optional_selection_mask(selection_mask)
+                    .lt(probe, &mut bitmap)
                     .expect("selection mask covers every row");
                 assert_bitmap_masked(
                     &expected,
@@ -319,7 +345,9 @@ fn all_sql_filter_operators_and_in_mask_pushdown() {
                 );
 
                 block
-                    .filter_le(probe, selection_mask, &mut bitmap)
+                    .filter()
+                    .with_optional_selection_mask(selection_mask)
+                    .le(probe, &mut bitmap)
                     .expect("selection mask covers every row");
                 assert_bitmap_masked(
                     &expected,
@@ -330,7 +358,9 @@ fn all_sql_filter_operators_and_in_mask_pushdown() {
                 );
 
                 block
-                    .filter_gt(probe, selection_mask, &mut bitmap)
+                    .filter()
+                    .with_optional_selection_mask(selection_mask)
+                    .gt(probe, &mut bitmap)
                     .expect("selection mask covers every row");
                 assert_bitmap_masked(
                     &expected,
@@ -341,7 +371,9 @@ fn all_sql_filter_operators_and_in_mask_pushdown() {
                 );
 
                 block
-                    .filter_ge(probe, selection_mask, &mut bitmap)
+                    .filter()
+                    .with_optional_selection_mask(selection_mask)
+                    .ge(probe, &mut bitmap)
                     .expect("selection mask covers every row");
                 assert_bitmap_masked(
                     &expected,
@@ -374,13 +406,15 @@ fn all_sql_filter_operators_and_in_mask_pushdown() {
                 for lower in sides(lower_value) {
                     for upper in sides(upper_value) {
                         block
-                            .filter_between(lower, upper, selection_mask, &mut bitmap)
+                            .filter()
+                            .with_optional_selection_mask(selection_mask)
+                            .between(lower, upper, &mut bitmap)
                             .expect("selection mask covers every row");
                         assert_bitmap_masked(
                             &expected,
                             selection_mask,
                             &bitmap,
-                            |row| (lower, upper).contains(&row),
+                            |row| std::ops::RangeBounds::contains(&(lower, upper), &row),
                             &format!("{name}/{mask_label}/between {lower:?}..{upper:?}"),
                         );
                     }
@@ -394,7 +428,9 @@ fn all_sql_filter_operators_and_in_mask_pushdown() {
                 vec![sample2, sample, sample, b"absent_key".as_slice()],
             ] {
                 block
-                    .filter_in(&set, selection_mask, &mut bitmap)
+                    .filter()
+                    .with_optional_selection_mask(selection_mask)
+                    .in_values(&set, &mut bitmap)
                     .expect("selection mask covers every row");
                 assert_bitmap_masked(
                     &expected,
@@ -420,7 +456,9 @@ fn all_sql_filter_operators_and_in_mask_pushdown() {
                 b".JSON",
             ] {
                 block
-                    .filter_ends_with(suffix, selection_mask, &mut bitmap)
+                    .filter()
+                    .with_optional_selection_mask(selection_mask)
+                    .ends_with(suffix, &mut bitmap)
                     .expect("selection mask covers every row");
                 assert_bitmap_masked(
                     &expected,
@@ -446,7 +484,10 @@ fn all_sql_filter_operators_and_in_mask_pushdown() {
                 .collect();
 
             block
-                .filter_eq_ignore_ascii_case(&upper_sample, selection_mask, &mut bitmap)
+                .filter()
+                .with_optional_selection_mask(selection_mask)
+                .ignore_ascii_case()
+                .eq(&upper_sample, &mut bitmap)
                 .expect("selection mask covers every row");
             assert_bitmap_masked(
                 &expected,
@@ -457,7 +498,10 @@ fn all_sql_filter_operators_and_in_mask_pushdown() {
             );
 
             block
-                .filter_starts_with_ignore_ascii_case(&lower_prefix, selection_mask, &mut bitmap)
+                .filter()
+                .with_optional_selection_mask(selection_mask)
+                .ignore_ascii_case()
+                .starts_with(&lower_prefix, &mut bitmap)
                 .expect("selection mask covers every row");
             assert_bitmap_masked(
                 &expected,
@@ -471,7 +515,10 @@ fn all_sql_filter_operators_and_in_mask_pushdown() {
             );
 
             block
-                .filter_ends_with_ignore_ascii_case(&upper_suffix, selection_mask, &mut bitmap)
+                .filter()
+                .with_optional_selection_mask(selection_mask)
+                .ignore_ascii_case()
+                .ends_with(&upper_suffix, &mut bitmap)
                 .expect("selection mask covers every row");
             assert_bitmap_masked(
                 &expected,
@@ -485,7 +532,10 @@ fn all_sql_filter_operators_and_in_mask_pushdown() {
             );
 
             block
-                .filter_contains_ignore_ascii_case(&upper_mid, selection_mask, &mut bitmap)
+                .filter()
+                .with_optional_selection_mask(selection_mask)
+                .ignore_ascii_case()
+                .contains(&upper_mid, &mut bitmap)
                 .expect("selection mask covers every row");
             assert_bitmap_masked(
                 &expected,
@@ -502,11 +552,12 @@ fn all_sql_filter_operators_and_in_mask_pushdown() {
 
             // Collation hooks & filter_predicate
             block
-                .filter_with_collation(
+                .filter()
+                .with_optional_selection_mask(selection_mask)
+                .with_collation(
                     CompareOp::Eq,
                     &upper_sample,
                     &AsciiCaseInsensitiveCollation,
-                    selection_mask,
                     &mut bitmap,
                 )
                 .expect("selection mask covers every row");
@@ -518,13 +569,9 @@ fn all_sql_filter_operators_and_in_mask_pushdown() {
                 &format!("{name}/{mask_label}/coll_ascii_ci"),
             );
             block
-                .filter_with_collation(
-                    CompareOp::Le,
-                    sample,
-                    &BinaryCollation,
-                    selection_mask,
-                    &mut bitmap,
-                )
+                .filter()
+                .with_optional_selection_mask(selection_mask)
+                .with_collation(CompareOp::Le, sample, &BinaryCollation, &mut bitmap)
                 .expect("selection mask covers every row");
             assert_bitmap_masked(
                 &expected,
@@ -534,9 +581,9 @@ fn all_sql_filter_operators_and_in_mask_pushdown() {
                 &format!("{name}/{mask_label}/coll_bin_le"),
             );
             block
-                .filter_predicate(selection_mask, &mut bitmap, |row| {
-                    row.len() > 12 && row.contains(&b'.')
-                })
+                .filter()
+                .with_optional_selection_mask(selection_mask)
+                .predicate(|row| row.len() > 12 && row.contains(&b'.'), &mut bitmap)
                 .expect("selection mask covers every row");
             assert_bitmap_masked(
                 &expected,
@@ -553,10 +600,13 @@ fn all_sql_filter_operators_and_in_mask_pushdown() {
         let prefix = &sample[..sample.len().min(4)];
         let suffix = &sample[sample.len().saturating_sub(3)..];
         block
-            .filter_starts_with(prefix, None, &mut stage1)
+            .filter()
+            .starts_with(prefix, &mut stage1)
             .expect("selection mask covers every row");
         block
-            .filter_ends_with(suffix, Some(&stage1), &mut stage2)
+            .filter()
+            .with_selection_mask(&stage1)
+            .ends_with(suffix, &mut stage2)
             .expect("selection mask covers every row");
         assert_bitmap_masked(
             &expected,
@@ -586,23 +636,13 @@ fn all_sql_filter_operators_and_in_mask_pushdown() {
     let block = FrseCodec::default().encode(&padded_rows).unwrap();
     let mut bitmap = Vec::new();
     block
-        .filter_with_collation(
-            CompareOp::Eq,
-            b"alpha",
-            &TrimAsciiCollation,
-            None,
-            &mut bitmap,
-        )
+        .filter()
+        .with_collation(CompareOp::Eq, b"alpha", &TrimAsciiCollation, &mut bitmap)
         .expect("selection mask covers every row");
     assert_eq!(bitmap, [0b000_111]);
     block
-        .filter_with_collation(
-            CompareOp::Ge,
-            b"beta",
-            &TrimAsciiCollation,
-            None,
-            &mut bitmap,
-        )
+        .filter()
+        .with_collation(CompareOp::Ge, b"beta", &TrimAsciiCollation, &mut bitmap)
         .expect("selection mask covers every row");
     assert_eq!(bitmap, [0b111_000]);
 }
@@ -639,7 +679,8 @@ fn filter_in_agrees_across_needle_counts() {
                 })
                 .collect();
             block
-                .filter_in(&needles, None, &mut bitmap)
+                .filter()
+                .in_values(&needles, &mut bitmap)
                 .expect("no selection mask is passed");
             assert_bitmap_masked(
                 &expected,
@@ -699,10 +740,14 @@ fn filter_in_set_reused_across_layouts_matches_filter_in() {
             let alternating_mask: Vec<u64> = vec![0x5555_5555_5555_5555u64; word_count];
             for selection_mask in [None, Some(alternating_mask.as_slice())] {
                 block
-                    .filter_in_set(&in_set, selection_mask, &mut prepared_bitmap)
+                    .filter()
+                    .with_optional_selection_mask(selection_mask)
+                    .in_set(&in_set, &mut prepared_bitmap)
                     .expect("selection mask covers every row");
                 block
-                    .filter_in(needles, selection_mask, &mut direct_bitmap)
+                    .filter()
+                    .with_optional_selection_mask(selection_mask)
+                    .in_values(needles, &mut direct_bitmap)
                     .expect("selection mask covers every row");
                 assert_eq!(
                     prepared_bitmap, direct_bitmap,
@@ -719,7 +764,9 @@ fn filter_in_set_reused_across_layouts_matches_filter_in() {
             if word_count > 0 {
                 let short_mask = vec![u64::MAX; word_count - 1];
                 let err = block
-                    .filter_in_set(&in_set, Some(&short_mask), &mut prepared_bitmap)
+                    .filter()
+                    .with_selection_mask(&short_mask)
+                    .in_set(&in_set, &mut prepared_bitmap)
                     .expect_err("short selection mask must be rejected");
                 assert!(matches!(err, RowError::BufferTooSmall { .. }));
             }
@@ -736,27 +783,31 @@ fn block_pruning_zone_maps_and_alphabet_rejection() {
         let valid_rows: Vec<&[u8]> = expected.iter().filter_map(Option::as_deref).collect();
         let true_min = valid_rows.iter().copied().min();
         let true_max = valid_rows.iter().copied().max();
-        assert_eq!(block.value_min(), true_min, "{name}: value_min");
-        assert_eq!(block.value_max(), true_max, "{name}: value_max");
+        assert_eq!(block.prune().value_min(), true_min, "{name}: value_min");
+        assert_eq!(block.prune().value_max(), true_max, "{name}: value_max");
 
         // Zero false negatives for every present row, prefix, substring, and enclosing range!
         for &row in &valid_rows {
             assert!(
-                block.might_contain(row),
+                block.prune().might_contain(row),
                 "{name}: false negative on might_contain"
             );
             assert!(
-                block.might_contain_range(Bound::Included(row), Bound::Included(row)),
+                block
+                    .prune()
+                    .might_contain_range(Bound::Included(row), Bound::Included(row)),
                 "{name}: false negative on point range"
             );
             if !row.is_empty() {
                 assert!(
-                    block.might_contain_prefix(&row[..1]),
+                    block.prune().might_contain_prefix(&row[..1]),
                     "{name}: false negative on prefix"
                 );
                 let mid = row.len() / 2;
                 assert!(
-                    block.might_contain_substring(&row[mid..(mid + 3).min(row.len())]),
+                    block
+                        .prune()
+                        .might_contain_substring(&row[mid..(mid + 3).min(row.len())]),
                     "{name}: false negative on substring"
                 );
             }
@@ -764,22 +815,22 @@ fn block_pruning_zone_maps_and_alphabet_rejection() {
 
         // Zone-map positive pruning: strictly below min or strictly above max must be pruned.
         assert!(
-            !block.might_contain(b"\x00\x00_below_min"),
+            !block.prune().might_contain(b"\x00\x00_below_min"),
             "{name}: below min should prune"
         );
         assert!(
-            !block.might_contain(b"\xff\xff_above_max"),
+            !block.prune().might_contain(b"\xff\xff_above_max"),
             "{name}: above max should prune"
         );
         assert!(
-            !block.might_contain_range(
+            !block.prune().might_contain_range(
                 Bound::Included(b"\xff\xfe".as_slice()),
                 Bound::Included(b"\xff\xff".as_slice())
             ),
             "{name}: out-of-range high should prune"
         );
         assert!(
-            !block.might_contain_range(
+            !block.prune().might_contain_range(
                 Bound::Included(b"zzz".as_slice()),
                 Bound::Included(b"aaa".as_slice())
             ),
@@ -789,25 +840,25 @@ fn block_pruning_zone_maps_and_alphabet_rejection() {
         // Clean radix alphabet pruning (even WITHOUT zone maps!).
         if name == "Direct/SkeletonNibble16/clean" {
             assert!(
-                !block.might_contain_substring(b"Z"),
+                !block.prune().might_contain_substring(b"Z"),
                 "clean hex UUID SkeletonNibble16 must reject non-alphabet char 'Z'"
             );
             assert!(
-                !block.might_contain_prefix(b"00000000X"),
+                !block.prune().might_contain_prefix(b"00000000X"),
                 "clean UUID SkeletonNibble16 must reject wrong delimiter 'X' at position 8"
             );
         }
         if name == "Direct/Nibble16/dirty" {
             // Dirty PFOR block contains "ZZ_EXCEPTION_TAIL", so 'Z' MUST NOT be rejected!
             assert!(
-                block.might_contain_substring(b"ZZ_EXCEPTION"),
+                block.prune().might_contain_substring(b"ZZ_EXCEPTION"),
                 "dirty PFOR Nibble16 must NOT false-negative on exception characters"
             );
-            assert!(block.might_contain(b"ZZ_EXCEPTION_TAIL"));
+            assert!(block.prune().might_contain(b"ZZ_EXCEPTION_TAIL"));
         }
         if name == "Direct/Radix64/clean" {
             assert!(
-                !block.might_contain_substring(b"!"),
+                !block.prune().might_contain_substring(b"!"),
                 "clean Base64url Radix64 must reject out-of-alphabet '!'"
             );
         }
@@ -828,20 +879,20 @@ fn batch_hashing_matches_row_hashing_and_custom_hasher() {
 
     for (name, block, expected) in build_query_blocks() {
         let mut hashes = Vec::new();
-        block.hash_all(&mut hashes);
+        block.rows().hash_all(&mut hashes);
         assert_eq!(hashes.len(), expected.len(), "{name}: hash_all len");
         for (row_idx, maybe_row) in (0u32..).zip(expected.iter()) {
             match maybe_row {
                 Some(_) => {
                     assert_eq!(
                         Some(hashes[row_idx as usize]),
-                        block.hash_row(row_idx).unwrap(),
+                        block.rows().hash(row_idx).unwrap(),
                         "{name}: hash_all vs hash_row {row_idx}"
                     );
                 }
                 None => {
                     assert_eq!(
-                        block.hash_row(row_idx).unwrap(),
+                        block.rows().hash(row_idx).unwrap(),
                         None,
                         "{name}: NULL hash_row"
                     );
@@ -851,7 +902,7 @@ fn batch_hashing_matches_row_hashing_and_custom_hasher() {
         }
 
         let mut custom_hashes = Vec::new();
-        block.hash_all_with(&mut custom_hashes, fnv1a_64);
+        block.rows().hash_all_with(&mut custom_hashes, fnv1a_64);
         assert_eq!(custom_hashes.len(), expected.len());
         for (row_idx, maybe_row) in expected.iter().enumerate() {
             match maybe_row {
@@ -893,7 +944,10 @@ fn whole_dictionary_sorted_anchors_pruning_and_range_queries() {
         }
     }
     let block = FrseCodec::default()
-        .encode_nullable(&rows, Some(&validity))
+        .encode_with(
+            frse::EncodeInput::slices(&rows).with_validity(&validity),
+            frse::EncodeOptions::new(),
+        )
         .unwrap();
     assert_eq!(block.anchor_mode(), AnchorMode::WholeDictionary);
 
@@ -908,19 +962,19 @@ fn whole_dictionary_sorted_anchors_pruning_and_range_queries() {
     }
 
     // NULL placeholder anchor ("") must not leak into value_min().
-    assert_eq!(block.value_min(), Some(b"alpha".as_slice()));
-    assert_eq!(block.value_max(), Some(b"\xFF\xFF_high".as_slice()));
+    assert_eq!(block.prune().value_min(), Some(b"alpha".as_slice()));
+    assert_eq!(block.prune().value_max(), Some(b"\xFF\xFF_high".as_slice()));
 
     // Exact O(log D) dictionary pruning rejects missing values strictly between min and max.
-    assert!(!block.might_contain(b"charlie"));
-    assert!(!block.might_contain_prefix(b"ch"));
-    assert!(!block.might_contain_range(
+    assert!(!block.prune().might_contain(b"charlie"));
+    assert!(!block.prune().might_contain_prefix(b"ch"));
+    assert!(!block.prune().might_contain_range(
         Bound::Included(b"beta_after".as_slice()),
         Bound::Excluded(b"delta".as_slice()),
     ));
-    assert!(block.might_contain(b"delta"));
-    assert!(block.might_contain_prefix(b"\xFF\xFF"));
-    assert!(block.might_contain_range(
+    assert!(block.prune().might_contain(b"delta"));
+    assert!(block.prune().might_contain_prefix(b"\xFF\xFF"));
+    assert!(block.prune().might_contain_range(
         Bound::Excluded(b"beta".as_slice()),
         Bound::Included(b"delta".as_slice()),
     ));
@@ -933,7 +987,8 @@ fn whole_dictionary_sorted_anchors_pruning_and_range_queries() {
         b"missing".as_slice(),
     ] {
         block
-            .filter_starts_with(prefix, None, &mut bitmap)
+            .filter()
+            .starts_with(prefix, &mut bitmap)
             .expect("selection mask covers every row");
         for row_idx in 0..rows.len() {
             let valid = (validity[row_idx >> 3] >> (row_idx & 7)) & 1 != 0;
@@ -943,10 +998,10 @@ fn whole_dictionary_sorted_anchors_pruning_and_range_queries() {
         }
     }
     block
-        .filter_between(
+        .filter()
+        .between(
             Bound::Excluded(b"beta".as_slice()),
             Bound::Included(b"zeta".as_slice()),
-            None,
             &mut bitmap,
         )
         .expect("selection mask covers every row");
@@ -971,45 +1026,93 @@ fn every_filter_rejects_a_selection_mask_shorter_than_the_block() {
     let rows: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
     let block = FrseCodec::default().encode(&rows).expect("encodable rows");
     let filters: [(&str, FilterCall); 19] = [
-        ("eq", |b, m, o| b.filter_eq(b"row-129", m, o)),
-        ("ne", |b, m, o| b.filter_ne(b"row-129", m, o)),
-        ("in", |b, m, o| b.filter_in(&[b"row-001", b"row-129"], m, o)),
-        ("lt", |b, m, o| b.filter_lt(b"row-200", m, o)),
-        ("le", |b, m, o| b.filter_le(b"row-200", m, o)),
-        ("gt", |b, m, o| b.filter_gt(b"row-000", m, o)),
-        ("ge", |b, m, o| b.filter_ge(b"row-000", m, o)),
+        ("eq", |b, m, o| {
+            b.filter().with_optional_selection_mask(m).eq(b"row-129", o)
+        }),
+        ("ne", |b, m, o| {
+            b.filter().with_optional_selection_mask(m).ne(b"row-129", o)
+        }),
+        ("in", |b, m, o| {
+            b.filter()
+                .with_optional_selection_mask(m)
+                .in_values(&[b"row-001", b"row-129"], o)
+        }),
+        ("lt", |b, m, o| {
+            b.filter().with_optional_selection_mask(m).lt(b"row-200", o)
+        }),
+        ("le", |b, m, o| {
+            b.filter().with_optional_selection_mask(m).le(b"row-200", o)
+        }),
+        ("gt", |b, m, o| {
+            b.filter().with_optional_selection_mask(m).gt(b"row-000", o)
+        }),
+        ("ge", |b, m, o| {
+            b.filter().with_optional_selection_mask(m).ge(b"row-000", o)
+        }),
         ("between", |b, m, o| {
-            b.filter_between(
+            b.filter().with_optional_selection_mask(m).between(
                 Bound::Included(b"row-000".as_slice()),
                 Bound::Included(b"row-200".as_slice()),
-                m,
                 o,
             )
         }),
         ("starts_with", |b, m, o| {
-            b.filter_starts_with(b"row-1", m, o)
+            b.filter()
+                .with_optional_selection_mask(m)
+                .starts_with(b"row-1", o)
         }),
-        ("ends_with", |b, m, o| b.filter_ends_with(b"9", m, o)),
-        ("contains", |b, m, o| b.filter_contains(b"w-12", m, o)),
+        ("ends_with", |b, m, o| {
+            b.filter()
+                .with_optional_selection_mask(m)
+                .ends_with(b"9", o)
+        }),
+        ("contains", |b, m, o| {
+            b.filter()
+                .with_optional_selection_mask(m)
+                .contains(b"w-12", o)
+        }),
         ("eq_ci", |b, m, o| {
-            b.filter_eq_ignore_ascii_case(b"ROW-129", m, o)
+            b.filter()
+                .with_optional_selection_mask(m)
+                .ignore_ascii_case()
+                .eq(b"ROW-129", o)
         }),
         ("starts_with_ci", |b, m, o| {
-            b.filter_starts_with_ignore_ascii_case(b"ROW-1", m, o)
+            b.filter()
+                .with_optional_selection_mask(m)
+                .ignore_ascii_case()
+                .starts_with(b"ROW-1", o)
         }),
         ("ends_with_ci", |b, m, o| {
-            b.filter_ends_with_ignore_ascii_case(b"9", m, o)
+            b.filter()
+                .with_optional_selection_mask(m)
+                .ignore_ascii_case()
+                .ends_with(b"9", o)
         }),
         ("contains_ci", |b, m, o| {
-            b.filter_contains_ignore_ascii_case(b"W-12", m, o)
+            b.filter()
+                .with_optional_selection_mask(m)
+                .ignore_ascii_case()
+                .contains(b"W-12", o)
         }),
-        ("is_null", FrseBlock::filter_is_null),
-        ("is_not_null", FrseBlock::filter_is_not_null),
+        ("is_null", |b, m, o| {
+            b.filter().with_optional_selection_mask(m).is_null(o)
+        }),
+        ("is_not_null", |b, m, o| {
+            b.filter().with_optional_selection_mask(m).is_not_null(o)
+        }),
         ("predicate", |b, m, o| {
-            b.filter_predicate(m, o, |row| row.ends_with(b"9"))
+            b.filter()
+                .with_optional_selection_mask(m)
+                .predicate(|row| row.ends_with(b"9"), o)
         }),
         ("collation", |b, m, o| {
-            b.filter_with_collation(CompareOp::Ge, b"row-000", &BinaryCollation, m, o)
+            b.filter().with_optional_selection_mask(m).with_collation(
+                CompareOp::Ge,
+                b"row-000",
+                &BinaryCollation,
+                o,
+            )
         }),
     ];
     let short_mask = [u64::MAX; 2];

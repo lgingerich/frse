@@ -22,7 +22,7 @@ use crate::codecs::symbol::{
 use crate::config::DECODE_BUFFER_PADDING;
 use crate::errors::RowError;
 use crate::util::bitmap::{ActiveRows, set_bit};
-use crate::util::scratch::{PACKED_NEEDLE_SCRATCH, ROW_SCRATCH, with_scratch};
+use crate::util::scratch::{with_query_scratch, with_scratch};
 use crate::util::{narrow, u64_to_usize};
 
 /// Maximum needle count for linear `IN` membership probing before sorting the needles.
@@ -149,13 +149,14 @@ impl NeedleLenBounds {
     }
 }
 
-/// A prepared `IN` list for [`FrseBlock::filter_in_set`], built once per query and reused for
-/// every block it filters.
+/// A prepared `IN` list for [`BlockFilter::in_set`](crate::BlockFilter::in_set), built once per
+/// query and reused for every block it filters.
 ///
-/// [`FrseBlock::filter_in`] prepares its needles on every call: on small blocks with long lists
-/// that preparation (a sorted copy or a hash set of the needles, and the needle heads that
-/// symbol-compressed blocks reject rows with) can cost more than the filter itself. Build an
-/// `InSet` once and pass it to [`FrseBlock::filter_in_set`] for each block instead; the result is
+/// [`BlockFilter::in_values`](crate::BlockFilter::in_values) prepares its needles on every call:
+/// on small blocks with long lists that preparation (a sorted copy or a hash set of the needles,
+/// and the needle heads that symbol-compressed blocks reject rows with) can cost more than the
+/// filter itself. Build an `InSet` once and pass it to
+/// [`BlockFilter::in_set`](crate::BlockFilter::in_set) for each block instead; the result is
 /// identical. The set borrows the needles, and it is `Send + Sync`, so one set can serve blocks
 /// filtered on several threads.
 ///
@@ -173,9 +174,9 @@ impl NeedleLenBounds {
 /// let in_set = InSet::new(&needles);
 ///
 /// let mut bitmap = Vec::new();
-/// blocks[0].filter_in_set(&in_set, None, &mut bitmap)?;
+/// blocks[0].filter().in_set(&in_set, &mut bitmap)?;
 /// assert_eq!(bitmap, [0b010]);
-/// blocks[1].filter_in_set(&in_set, None, &mut bitmap)?;
+/// blocks[1].filter().in_set(&in_set, &mut bitmap)?;
 /// assert_eq!(bitmap, [0b110]);
 /// # Ok::<(), frse::CodecError>(())
 /// ```
@@ -190,8 +191,8 @@ pub struct InSet<'a> {
 }
 
 impl<'a> InSet<'a> {
-    /// Prepare `needles` for [`FrseBlock::filter_in_set`]. Duplicate needles are allowed and
-    /// change nothing.
+    /// Prepare `needles` for [`BlockFilter::in_set`](crate::BlockFilter::in_set). Duplicate
+    /// needles are allowed and change nothing.
     #[must_use]
     pub fn new(needles: &'a [&'a [u8]]) -> Self {
         Self {
@@ -229,7 +230,7 @@ impl FrseBlock {
     ///
     /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(row_count / 64)`
     /// words.
-    pub fn filter_eq(
+    pub(in crate::block) fn filter_eq_impl(
         &self,
         needle: &[u8],
         selection_mask: Option<&[u64]>,
@@ -415,14 +416,14 @@ impl FrseBlock {
     ///
     /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(row_count / 64)`
     /// words.
-    pub fn filter_ne(
+    pub(in crate::block) fn filter_ne_impl(
         &self,
         needle: &[u8],
         selection_mask: Option<&[u64]>,
         output_bitmap: &mut Vec<u64>,
     ) -> Result<(), RowError> {
         let active_rows = self.active_rows(selection_mask)?;
-        self.filter_eq(needle, selection_mask, output_bitmap)?;
+        self.filter_eq_impl(needle, selection_mask, output_bitmap)?;
         active_rows.invert_within(output_bitmap);
         Ok(())
     }
@@ -437,13 +438,13 @@ impl FrseBlock {
     ///
     /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(row_count / 64)`
     /// words.
-    pub fn filter_in(
+    pub(in crate::block) fn filter_in_impl(
         &self,
         needles: &[&[u8]],
         selection_mask: Option<&[u64]>,
         output_bitmap: &mut Vec<u64>,
     ) -> Result<(), RowError> {
-        self.filter_in_set(&InSet::new(needles), selection_mask, output_bitmap)
+        self.filter_in_set_impl(&InSet::new(needles), selection_mask, output_bitmap)
     }
 
     /// [`Self::filter_in`] with needles prepared once by [`InSet::new`], for filtering many
@@ -453,7 +454,7 @@ impl FrseBlock {
     ///
     /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(row_count / 64)`
     /// words.
-    pub fn filter_in_set(
+    pub(in crate::block) fn filter_in_set_impl(
         &self,
         in_set: &InSet<'_>,
         selection_mask: Option<&[u64]>,
@@ -467,7 +468,7 @@ impl FrseBlock {
             return Ok(());
         }
         if needles.len() == 1 {
-            return self.filter_eq(needles[0], selection_mask, output_bitmap);
+            return self.filter_eq_impl(needles[0], selection_mask, output_bitmap);
         }
         let lookup = &in_set.lookup;
         let (prefix, row_out_offsets, residuals) = match &self.data {
@@ -594,20 +595,23 @@ impl FrseBlock {
                         );
                         lookup.contains(&stack_buffer[..decoded_len])
                     } else {
-                        with_scratch(&ROW_SCRATCH, |heap_buffer| {
-                            // Cannot overflow: a `u32` row length plus padding (`config.rs` const
-                            // assert).
-                            let needed_capacity = row_byte_len + DECODE_BUFFER_PADDING as usize;
-                            if heap_buffer.len() < needed_capacity {
-                                heap_buffer.resize(needed_capacity, 0);
-                            }
-                            let decoded_len = symbol_table.decode_random_access_tokens(
-                                payload,
-                                tokens,
-                                heap_buffer,
-                            );
-                            lookup.contains(&heap_buffer[..decoded_len])
-                        })
+                        with_query_scratch(
+                            |scratch| &scratch.row,
+                            |heap_buffer| {
+                                // Cannot overflow: a `u32` row length plus padding (`config.rs` const
+                                // assert).
+                                let needed_capacity = row_byte_len + DECODE_BUFFER_PADDING as usize;
+                                if heap_buffer.len() < needed_capacity {
+                                    heap_buffer.resize(needed_capacity, 0);
+                                }
+                                let decoded_len = symbol_table.decode_random_access_tokens(
+                                    payload,
+                                    tokens,
+                                    heap_buffer,
+                                );
+                                lookup.contains(&heap_buffer[..decoded_len])
+                            },
+                        )
                     }
                 },
             );
@@ -638,34 +642,37 @@ fn filter_eq_direct_packed<A: PackedAlphabet>(
     let payload = payload.as_slice();
     let byte_offsets = byte_offsets.as_slice();
     let exceptions = exceptions.as_deref();
-    with_scratch(&PACKED_NEEDLE_SCRATCH, |packed_needle| {
-        packed_needle.clear();
-        if !pack_needle(packed_needle) {
-            return;
-        }
-        if needle.is_empty() {
-            active_rows.for_each(|row_index| {
-                if row_len(row_out_offsets, row_index) == 0 {
-                    set_bit(output_bitmap, row_index);
-                }
-            });
-        } else {
-            active_rows.for_each(|row_index| {
-                let (payload_start, payload_end) = (
-                    byte_offsets[row_index] as usize,
-                    byte_offsets[row_index + 1] as usize,
-                );
-                // Deliberate short-circuit: the length rejects most rows, and an empty span (a
-                // NULL or exception row) is skipped before the byte compare.
-                if row_len(row_out_offsets, row_index) == needle.len()
-                    && payload_start < payload_end
-                    && payload[payload_start..payload_end] == **packed_needle
-                {
-                    set_bit(output_bitmap, row_index);
-                }
-            });
-        }
-    });
+    with_query_scratch(
+        |scratch| &scratch.packed_needle,
+        |packed_needle| {
+            packed_needle.clear();
+            if !pack_needle(packed_needle) {
+                return;
+            }
+            if needle.is_empty() {
+                active_rows.for_each(|row_index| {
+                    if row_len(row_out_offsets, row_index) == 0 {
+                        set_bit(output_bitmap, row_index);
+                    }
+                });
+            } else {
+                active_rows.for_each(|row_index| {
+                    let (payload_start, payload_end) = (
+                        byte_offsets[row_index] as usize,
+                        byte_offsets[row_index + 1] as usize,
+                    );
+                    // Deliberate short-circuit: the length rejects most rows, and an empty span (a
+                    // NULL or exception row) is skipped before the byte compare.
+                    if row_len(row_out_offsets, row_index) == needle.len()
+                        && payload_start < payload_end
+                        && payload[payload_start..payload_end] == **packed_needle
+                    {
+                        set_bit(output_bitmap, row_index);
+                    }
+                });
+            }
+        },
+    );
     patch_filter_exceptions(exceptions, active_rows, output_bitmap, |raw| raw == needle);
 }
 
@@ -787,24 +794,29 @@ fn filter_eq_direct_skeleton(
     let exceptions = exceptions.as_deref();
     if skeleton.matches_row(needle, alphabet) {
         let packed_variable_len = usize::from(skeleton.variable_len()).div_ceil(2);
-        with_scratch(&PACKED_NEEDLE_SCRATCH, |packed| {
-            packed.clear();
-            skeleton.encode(needle, alphabet, packed);
-            assert_eq!(
-                packed.len(),
-                packed_variable_len,
-                "the skeleton packs a row's variable bytes the same way, so equal rows match bytes"
-            );
-            active_rows.for_each(|row_index| {
-                let (payload_start, payload_end) =
-                    skeleton_row_span(byte_offsets, packed_variable_len, row_index);
-                // An empty span is a NULL or exception row (patched below): a skeleton has a
-                // variable position (`SkeletonTemplate::from_parts`), so every other row packs.
-                if payload_start < payload_end && payload[payload_start..payload_end] == **packed {
-                    set_bit(output_bitmap, row_index);
-                }
-            });
-        });
+        with_query_scratch(
+            |scratch| &scratch.packed_needle,
+            |packed| {
+                packed.clear();
+                skeleton.encode(needle, alphabet, packed);
+                assert_eq!(
+                    packed.len(),
+                    packed_variable_len,
+                    "the skeleton packs a row's variable bytes the same way, so equal rows match bytes"
+                );
+                active_rows.for_each(|row_index| {
+                    let (payload_start, payload_end) =
+                        skeleton_row_span(byte_offsets, packed_variable_len, row_index);
+                    // An empty span is a NULL or exception row (patched below): a skeleton has a
+                    // variable position (`SkeletonTemplate::from_parts`), so every other row packs.
+                    if payload_start < payload_end
+                        && payload[payload_start..payload_end] == **packed
+                    {
+                        set_bit(output_bitmap, row_index);
+                    }
+                });
+            },
+        );
     }
     patch_filter_exceptions(exceptions, active_rows, output_bitmap, |raw| raw == needle);
 }

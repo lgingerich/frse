@@ -31,22 +31,22 @@ fuzz_target!(|data: &[u8]| {
         }
         let _ = block.compressed_bytes();
         let _ = block.null_count();
-        let _ = block.value_min();
-        let _ = block.value_max();
-        let _ = block.might_contain(b"test");
-        let _ = block.might_contain_range(
+        let _ = block.prune().value_min();
+        let _ = block.prune().value_max();
+        let _ = block.prune().might_contain(b"test");
+        let _ = block.prune().might_contain_range(
             Bound::Included(b"a".as_slice()),
             Bound::Excluded(b"z".as_slice()),
         );
-        let _ = block.might_contain_prefix(b"a");
-        let _ = block.might_contain_substring(b"a");
+        let _ = block.prune().might_contain_prefix(b"a");
+        let _ = block.prune().might_contain_substring(b"a");
 
         // Exercise bounded decode, late materialization, export & query operations on accepted
         // blocks.
         if num_rows <= 4096 {
             let mut decoded_data = Vec::new();
             let mut decoded_offsets = Vec::new();
-            block.decode_all(&mut decoded_data, &mut decoded_offsets);
+            block.decode().all(&mut decoded_data, &mut decoded_offsets);
             if let Some(export) = block.as_whole_dictionary() {
                 let mut ids = vec![0u32; num_rows as usize];
                 export
@@ -54,94 +54,89 @@ fuzz_target!(|data: &[u8]| {
                     .expect("ids holds num_rows entries");
             }
             let _ =
-                block.decode_range(0..num_rows.min(64), &mut decoded_data, &mut decoded_offsets);
+                block.decode().range(0..num_rows.min(64), &mut decoded_data, &mut decoded_offsets);
             let sample_indices: Vec<u32> = [0, num_rows / 2, num_rows.saturating_sub(1)]
                 .into_iter()
                 .filter(|&row_idx| row_idx < num_rows)
                 .collect();
-            let _ = block.decode_indices(&sample_indices, &mut decoded_data, &mut decoded_offsets);
+            let _ = block.decode().indices(&sample_indices, &mut decoded_data, &mut decoded_offsets);
             let mut scratch = vec![0u8; 256];
             for &row_idx in &sample_indices {
-                let _ = block.decode_row_exact(row_idx, &mut scratch);
-                let _ = block.hash_row(row_idx);
-                let _ = block.byte_len(row_idx);
-                let _ = block.row_eq(0, row_idx);
-                let _ = block.compare_rows(0, row_idx);
+                let _ = block.decode().row_into(row_idx, &mut scratch);
+                let _ = block.rows().hash(row_idx);
+                let _ = block.rows().byte_len(row_idx);
+                let _ = block.rows().row_eq(0, row_idx);
+                let _ = block.rows().compare(0, row_idx);
             }
             // Ids at and past the end, and a too-small buffer, must be rejected without panicking.
             for row_idx in [num_rows, num_rows + 1, num_rows.div_ceil(64) * 64, u32::MAX] {
-                assert!(block.byte_len(row_idx).is_err());
+                assert!(block.rows().byte_len(row_idx).is_err());
                 assert!(block.is_valid(row_idx).is_err());
-                assert!(block.eq(row_idx, b"a").is_err());
-                assert!(block.contains(row_idx, b"a").is_err());
-                assert!(block.hash_row(row_idx).is_err());
-                assert!(block.row_eq(0, row_idx).is_err());
-                assert!(block.decode_row(row_idx, &mut decoded_data).is_err());
-                assert!(block.decode_row_into_slice(row_idx, &mut scratch).is_err());
+                assert!(block.rows().eq(row_idx, b"a").is_err());
+                assert!(block.rows().contains(row_idx, b"a").is_err());
+                assert!(block.rows().hash(row_idx).is_err());
+                assert!(block.rows().row_eq(0, row_idx).is_err());
+                assert!(block.decode().row(row_idx, &mut decoded_data).is_err());
+                assert!(block.decode().row_into(row_idx, &mut scratch).is_err());
             }
             if num_rows > 0 {
-                let _ = block.decode_row_into_slice(0, &mut []);
+                let _ = block.decode().row_into(0, &mut []);
             }
             let mut bitmap = Vec::new();
             block
-                .filter_eq(b"a", None, &mut bitmap)
+                .filter().eq(b"a", &mut bitmap)
                 .expect("no selection mask to reject");
             block
-                .filter_ne(b"a", None, &mut bitmap)
+                .filter().ne(b"a", &mut bitmap)
                 .expect("no selection mask to reject");
             block
-                .filter_lt(b"m", None, &mut bitmap)
+                .filter().lt(b"m", &mut bitmap)
                 .expect("no selection mask to reject");
             block
-                .filter_le(b"m", None, &mut bitmap)
+                .filter().le(b"m", &mut bitmap)
                 .expect("no selection mask to reject");
             block
-                .filter_gt(b"m", None, &mut bitmap)
+                .filter().gt(b"m", &mut bitmap)
                 .expect("no selection mask to reject");
             block
-                .filter_ge(b"m", None, &mut bitmap)
+                .filter().ge(b"m", &mut bitmap)
                 .expect("no selection mask to reject");
             block
-                .filter_between(
-                    Bound::Included(b"a".as_slice()),
-                    Bound::Included(b"z".as_slice()),
-                    None,
-                    &mut bitmap,
-                )
+                .filter().between(Bound::Included(b"a".as_slice()), Bound::Included(b"z".as_slice()), &mut bitmap)
                 .expect("no selection mask to reject");
             block
-                .filter_in(&[b"a", b"b"], None, &mut bitmap)
+                .filter().in_values(&[b"a", b"b"], &mut bitmap)
                 .expect("no selection mask to reject");
             let in_set = InSet::new(&[b"a", b"b"]);
             block
-                .filter_in_set(&in_set, None, &mut bitmap)
+                .filter().in_set(&in_set, &mut bitmap)
                 .expect("no selection mask to reject");
             block
-                .filter_starts_with(b"a", None, &mut bitmap)
+                .filter().starts_with(b"a", &mut bitmap)
                 .expect("no selection mask to reject");
             block
-                .filter_contains(b"a", None, &mut bitmap)
+                .filter().contains(b"a", &mut bitmap)
                 .expect("no selection mask to reject");
             block
-                .filter_ends_with(b"a", None, &mut bitmap)
+                .filter().ends_with(b"a", &mut bitmap)
                 .expect("no selection mask to reject");
             block
-                .filter_eq_ignore_ascii_case(b"a", None, &mut bitmap)
+                .filter().ignore_ascii_case().eq(b"a", &mut bitmap)
                 .expect("no selection mask to reject");
             block
-                .filter_starts_with_ignore_ascii_case(b"a", None, &mut bitmap)
+                .filter().ignore_ascii_case().starts_with(b"a", &mut bitmap)
                 .expect("no selection mask to reject");
             block
-                .filter_ends_with_ignore_ascii_case(b"a", None, &mut bitmap)
+                .filter().ignore_ascii_case().ends_with(b"a", &mut bitmap)
                 .expect("no selection mask to reject");
             block
-                .filter_contains_ignore_ascii_case(b"a", None, &mut bitmap)
+                .filter().ignore_ascii_case().contains(b"a", &mut bitmap)
                 .expect("no selection mask to reject");
             block
-                .filter_is_null(None, &mut bitmap)
+                .filter().is_null(&mut bitmap)
                 .expect("no selection mask to reject");
             block
-                .filter_is_not_null(None, &mut bitmap)
+                .filter().is_not_null(&mut bitmap)
                 .expect("no selection mask to reject");
         }
     }

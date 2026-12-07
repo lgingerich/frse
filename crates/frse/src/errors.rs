@@ -176,9 +176,7 @@ pub enum RowError {
     BufferTooSmall {
         /// Smallest buffer length that would have been accepted, counted in the buffer's own
         /// elements: bytes for a decode, ids for an unpack, `u64` words for a selection mask.
-        /// A `u64`, because a row count plus one
-        /// or a byte length plus [`DECODE_BUFFER_PADDING`](crate::DECODE_BUFFER_PADDING) can
-        /// exceed `u32::MAX`.
+        /// A `u64`, because a row count plus one can exceed `u32::MAX`.
         required: u64,
     },
 }

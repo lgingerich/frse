@@ -10,8 +10,8 @@
 //! inputs.
 
 use frse::{
-    CodecConfig, CodecScratch, DECODE_BUFFER_PADDING, EncodeOptions, FrseBlock, FrseBlockRef,
-    FrseCodec, ReadOptions, SeedDictionary, verify_block_checksum,
+    CodecConfig, CodecScratch, EncodeOptions, FrseBlock, FrseBlockRef, FrseCodec, ReadOptions,
+    SeedDictionary, verify_block_checksum,
 };
 use libfuzzer_sys::arbitrary::{Result, Unstructured};
 use libfuzzer_sys::fuzz_target;
@@ -143,10 +143,10 @@ impl Case {
 
         // Every encode entry point must produce the same bytes for the same column.
         let block = codec
-            .encode_nullable(&row_slices, validity.as_deref())
+            .encode_with(frse::EncodeInput::slices(&row_slices).with_optional_validity(validity.as_deref()), frse::EncodeOptions::new())
             .expect("column is within block limits");
         let wire = block.to_bytes();
-        let flat = self.encode_offsets(&codec, validity.as_deref(), None);
+        let flat = self.encode_with(frse::EncodeInput::offsets(&codec, validity.as_deref()), frse::EncodeOptions::new());
         assert_eq!(
             flat.to_bytes(),
             wire,
@@ -175,16 +175,12 @@ impl Case {
             // Read with the deserialized seed so its wire form is what decoding depends on.
             let seed = SeedDictionary::from_bytes(&trained.to_bytes()).expect("seed round-trips");
             assert_eq!(seed.fingerprint(), trained.fingerprint());
-            let seeded = self.encode_offsets(&codec, validity.as_deref(), Some(&trained));
+            let seeded = self.encode_with(frse::EncodeInput::offsets(&codec, validity.as_deref()).with_validity(&trained), frse::EncodeOptions::new());
             let mut scratch = CodecScratch::new();
             let seeded_slices = codec
-                .encode_nullable_with_options(
-                    &row_slices,
-                    validity.as_deref(),
-                    EncodeOptions::new()
+                .encode_with(frse::EncodeInput::slices(&row_slices).with_optional_validity(validity.as_deref()), EncodeOptions::new()
                         .with_seed(&trained)
-                        .with_scratch(&mut scratch),
-                )
+                        .with_scratch(&mut scratch))
                 .expect("column is within block limits");
             assert_eq!(seeded.to_bytes(), seeded_slices.to_bytes());
             check_block(
@@ -218,15 +214,15 @@ impl Case {
         let result = match self.offset_width {
             OffsetWidth::I32 => {
                 let offsets: Vec<i32> = ends.iter().map(|&end| end as i32).collect();
-                codec.encode_offsets_with_options(&data, &offsets, validity, options)
+                codec.encode_with(frse::EncodeInput::offsets(&data, &offsets).with_optional_validity(validity), options)
             }
             OffsetWidth::U32 => {
                 let offsets: Vec<u32> = ends.iter().map(|&end| end as u32).collect();
-                codec.encode_offsets_with_options(&data, &offsets, validity, options)
+                codec.encode_with(frse::EncodeInput::offsets(&data, &offsets).with_optional_validity(validity), options)
             }
             OffsetWidth::I64 => {
                 let offsets: Vec<i64> = ends.iter().map(|&end| end as i64).collect();
-                codec.encode_offsets_with_options(&data, &offsets, validity, options)
+                codec.encode_with(frse::EncodeInput::offsets(&data, &offsets).with_optional_validity(validity), options)
             }
         };
         result.expect("column is within block limits")
@@ -275,10 +271,10 @@ fn check_block(
     for (row_id, row) in (0u32..).zip(expected) {
         assert_eq!(block_ref.is_valid(row_id).unwrap(), row.is_some());
         assert_eq!(
-            block_ref.byte_len(row_id).unwrap() as usize,
+            block_ref.rows().byte_len(row_id).unwrap() as usize,
             row.map_or(0, <[u8]>::len)
         );
-        let written = block_ref.decode_row_exact(row_id, &mut exact).unwrap();
+        let written = block_ref.decode().row_into(row_id, &mut exact).unwrap();
         assert_eq!(
             written.map(|len| &exact[..len as usize]),
             *row,
@@ -305,7 +301,7 @@ fn check_decodes(block: &FrseBlock, expected: &[Option<&[u8]>], case: &Case) {
 
     let mut output = Vec::new();
     let mut offsets = Vec::new();
-    block.decode_all(&mut output, &mut offsets);
+    block.decode().all(&mut output, &mut offsets);
     assert_rows(
         &output,
         &offsets,
@@ -313,20 +309,21 @@ fn check_decodes(block: &FrseBlock, expected: &[Option<&[u8]>], case: &Case) {
         "decode_all",
     );
 
-    // Dirty-buffer `decode_all_into` check: bulk decode must zero trailing SIMD padding (P11.01).
+    // Dirty-buffer `decode().all_into` check: bulk decode preserves trailing slack bytes untouched.
     let total_raw = block.total_raw_bytes() as usize;
-    let padded_len = total_raw + DECODE_BUFFER_PADDING as usize;
+    let padded_len = total_raw + 64;
     let mut dirty_out = vec![0xAAu8; padded_len];
     let mut dirty_offsets = vec![u32::MAX; block.row_count() as usize + 1];
     let written = block
-        .decode_all_into(&mut dirty_out, &mut dirty_offsets)
-        .expect("buffers are sized to decoded_buffer_len and row_count + 1");
+        .decode()
+        .all_into(&mut dirty_out, &mut dirty_offsets)
+        .expect("buffers are sized to total_raw_bytes and row_count + 1");
     assert_eq!(written as usize, total_raw);
     assert!(
         dirty_out[total_raw..padded_len]
             .iter()
-            .all(|&byte| byte == 0),
-        "decode_all_into left non-zero padding bytes"
+            .all(|&byte| byte == 0xAA),
+        "decode().all_into clobbered trailing slack bytes"
     );
     assert_rows(
         &dirty_out,
@@ -337,7 +334,7 @@ fn check_decodes(block: &FrseBlock, expected: &[Option<&[u8]>], case: &Case) {
 
     let (start, end) = case.range;
     block
-        .decode_range(start..end, &mut output, &mut offsets)
+        .decode().range(start..end, &mut output, &mut offsets)
         .unwrap();
     assert_rows(
         &output,
@@ -347,34 +344,34 @@ fn check_decodes(block: &FrseBlock, expected: &[Option<&[u8]>], case: &Case) {
     );
 
     block
-        .decode_indices(&case.indices, &mut output, &mut offsets)
+        .decode().indices(&case.indices, &mut output, &mut offsets)
         .unwrap();
     let selected = case.indices.iter().map(|&row_id| bytes_of(row_id));
     assert_rows(&output, &offsets, selected, "decode_indices");
 
     let mut row_buf = Vec::new();
-    let mut padded = vec![0u8; longest_row(expected) + DECODE_BUFFER_PADDING as usize];
+    let mut padded = vec![0u8; longest_row(expected) + 64];
     for (row_id, row) in (0u32..).zip(expected) {
         let len = row.map_or(0, <[u8]>::len);
         assert_eq!(block.is_valid(row_id).unwrap(), row.is_some());
-        assert_eq!(block.byte_len(row_id).unwrap() as usize, len);
+        assert_eq!(block.rows().byte_len(row_id).unwrap() as usize, len);
 
         assert_eq!(
-            block.decode_row(row_id, &mut row_buf).unwrap(),
+            block.decode().row(row_id, &mut row_buf).unwrap(),
             row.is_some()
         );
         assert_eq!(row_buf, bytes_of(row_id), "decode_row {row_id}");
 
         // Exactly `len` bytes must be enough, with no padding.
         let mut exact = vec![0u8; len];
-        let written = block.decode_row_exact(row_id, &mut exact).unwrap();
+        let written = block.decode().row_into(row_id, &mut exact).unwrap();
         assert_eq!(
             written.map(|len| &exact[..len as usize]),
             *row,
             "decode_row_exact {row_id}"
         );
 
-        let written = block.decode_row_into_slice(row_id, &mut padded).unwrap();
+        let written = block.decode().row_into(row_id, &mut padded).unwrap();
         assert_eq!(
             written.map(|len| &padded[..len as usize]),
             *row,

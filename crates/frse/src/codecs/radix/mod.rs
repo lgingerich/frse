@@ -145,6 +145,27 @@ impl<const N: usize> Alphabet<N> {
         out.extend_bytes(&self.digit_bytes);
     }
 
+    /// Validate and borrow the canonical leading slice of distinct alphabet bytes directly from
+    /// `reader` with zero heap allocation.
+    pub(crate) fn read_wire_borrowed<'a>(
+        reader: &mut WireReader<'a>,
+    ) -> Result<&'a [u8], CodecError> {
+        let raw = reader.read_bytes(N)?;
+        let mut seen = [false; 256];
+        let mut digits = 0usize;
+        while digits < N && !seen[usize::from(raw[digits])] {
+            seen[usize::from(raw[digits])] = true;
+            digits += 1;
+        }
+        assert!(digits >= 1, "the first digit byte is never a duplicate");
+        if raw[digits..].iter().any(|&byte| byte != 0) {
+            return Err(CodecError::CorruptBlock {
+                detail: "alphabet has non-zero entries after first duplicate",
+            });
+        }
+        Ok(&raw[..digits])
+    }
+
     pub(crate) fn read_wire(reader: &mut WireReader<'_>) -> Result<Self, CodecError> {
         let digit_bytes = reader.read_array::<N>()?;
         let mut seen = [false; 256];

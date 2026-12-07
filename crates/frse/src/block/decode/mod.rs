@@ -18,8 +18,7 @@ use fearless_simd::{Level, dispatch};
 pub(super) use framed::{PrefixDecodeScratchSlot, release_decode_thread_scratch};
 
 use super::{
-    AnchorTable, BlockData, CodecScratch, FrseBlock, PrefixFrame, ResidualData, Sorted,
-    raw_row_span, row_len,
+    AnchorTable, BlockData, FrseBlock, PrefixFrame, ResidualData, Sorted, raw_row_span, row_len,
 };
 use crate::codecs::mini_block::MiniBlockIds;
 use crate::config::DECODE_BUFFER_PADDING;
@@ -56,83 +55,7 @@ impl FrseBlock {
     // SEQUENTIAL DECODE (4-QUARTER ILP + PURE `fearless_simd` FAST PATHS)
     // ============================================================================================
 
-    /// Minimum byte length required for the `out` slice passed to [`Self::decode_all_into`]
-    /// (`0` for empty blocks, otherwise `self.total_raw_bytes() + DECODE_BUFFER_PADDING`).
-    ///
-    /// Callers enforcing a memory budget can inspect this size before allocating or reuse a
-    /// fixed-capacity arena across pages.
-    #[inline]
-    #[must_use]
-    pub const fn decoded_buffer_len(&self) -> u64 {
-        if self.row_count == 0 {
-            0
-        } else {
-            self.total_raw_bytes as u64 + DECODE_BUFFER_PADDING as u64
-        }
-    }
-
-    /// Decode the entire block sequentially into caller-sized buffers without growing or
-    /// allocating output memory.
-    ///
-    /// Requires `output.len() >= self.decoded_buffer_len()` and
-    /// `row_offsets.len() >= self.row_count() + 1`. Returns `Ok(n)` with the number of bytes
-    /// written (`self.total_raw_bytes()`); the exact decoded bytes live in `&output[..n]`, and
-    /// `output[n..n + DECODE_BUFFER_PADDING]` is zeroed (SIMD tail stores land there, so it never
-    /// holds stale bytes from scratch or earlier blocks). Bytes past that are untouched.
-    ///
-    /// For nullable blocks, `NULL` rows emit zero bytes (`row_offsets[r + 1] == row_offsets[r]`).
-    /// Inspect [`Self::validity_bitmap`] or [`Self::is_valid`] to distinguish `NULL` from `""`.
-    ///
-    /// # Errors
-    /// Returns [`CodecError::Row`] wrapping [`RowError::BufferTooSmall`] if `output` or
-    /// `row_offsets` is smaller than required, or [`CodecError::LimitExceeded`] on length
-    /// arithmetic overflow.
-    pub fn decode_all_into(
-        &self,
-        output: &mut [u8],
-        row_offsets: &mut [u32],
-    ) -> Result<u32, CodecError> {
-        self.decode_all_into_impl(output, row_offsets, None)
-    }
-
-    /// Decode the entire block sequentially into caller-sized buffers using a caller-owned
-    /// reusable [`CodecScratch`] (touching zero thread-local storage).
-    ///
-    /// Same output contract as [`Self::decode_all_into`], including the zeroed padding.
-    ///
-    /// # Errors
-    /// Returns [`CodecError::Row`] wrapping [`RowError::BufferTooSmall`] if `output` or
-    /// `row_offsets` is smaller than required, or [`CodecError::LimitExceeded`] on length
-    /// arithmetic overflow.
-    pub fn decode_all_into_with_scratch(
-        &self,
-        output: &mut [u8],
-        row_offsets: &mut [u32],
-        scratch: &mut CodecScratch,
-    ) -> Result<u32, CodecError> {
-        self.decode_all_into_impl(output, row_offsets, Some(&mut scratch.prefix_decode))
-    }
-
-    /// Decode the entire block sequentially into reusable `output` and `row_offsets`.
-    ///
-    /// For nullable blocks, `NULL` rows emit zero bytes (`row_offsets[r + 1] == row_offsets[r]`).
-    /// Inspect [`Self::validity_bitmap`] or [`Self::is_valid`] to distinguish `NULL` from `""`.
-    pub fn decode_all(&self, output: &mut Vec<u8>, row_offsets: &mut Vec<u32>) {
-        self.decode_all_impl(output, row_offsets, None);
-    }
-
-    /// Decode the entire block sequentially using a caller-owned reusable [`CodecScratch`]
-    /// (touching zero thread-local storage).
-    pub fn decode_all_with_scratch(
-        &self,
-        output: &mut Vec<u8>,
-        row_offsets: &mut Vec<u32>,
-        scratch: &mut CodecScratch,
-    ) {
-        self.decode_all_impl(output, row_offsets, Some(&mut scratch.prefix_decode));
-    }
-
-    fn decode_all_into_impl(
+    pub(super) fn decode_all_into_impl(
         &self,
         output: &mut [u8],
         row_offsets: &mut [u32],
@@ -149,17 +72,48 @@ impl FrseBlock {
             row_offsets[0] = 0;
             return Ok(0);
         }
-        let need_bytes = (self.total_raw_bytes as usize)
-            .checked_add(DECODE_BUFFER_PADDING as usize)
-            .ok_or(CodecError::LimitExceeded {
-                detail: "decoded output buffer length overflow",
-            })?;
-        if output.len() < need_bytes {
-            return Err(RowError::buffer_too_small(need_bytes as u64).into());
+        let total_raw = self.total_raw_bytes as usize;
+        if output.len() < total_raw {
+            return Err(RowError::buffer_too_small(total_raw as u64).into());
         }
-
-        let out_slice = &mut output[..need_bytes];
         let offsets_slice = &mut row_offsets[..need_offsets];
+        let padded_len = total_raw.checked_add(DECODE_BUFFER_PADDING as usize);
+        if let Some(need_padded) = padded_len
+            && output.len() >= need_padded
+        {
+            let mut saved_tail = [0u8; DECODE_BUFFER_PADDING as usize];
+            saved_tail.copy_from_slice(&output[total_raw..need_padded]);
+            self.decode_all_into_padded(&mut output[..need_padded], offsets_slice, prefix_scratch);
+            output[total_raw..need_padded].copy_from_slice(&saved_tail);
+            return Ok(self.total_raw_bytes);
+        }
+        let need_padded = padded_len.ok_or(CodecError::LimitExceeded {
+            detail: "decoded output buffer length overflow",
+        })?;
+        crate::util::scratch::with_query_scratch(
+            |scratch| &scratch.batch_bytes,
+            |padded_buffer| {
+                if padded_buffer.len() < need_padded {
+                    padded_buffer.resize(need_padded, 0);
+                }
+                self.decode_all_into_padded(
+                    &mut padded_buffer[..need_padded],
+                    offsets_slice,
+                    prefix_scratch,
+                );
+                output[..total_raw].copy_from_slice(&padded_buffer[..total_raw]);
+            },
+        );
+        Ok(self.total_raw_bytes)
+    }
+
+    fn decode_all_into_padded(
+        &self,
+        out_slice: &mut [u8],
+        offsets_slice: &mut [u32],
+        prefix_scratch: Option<&mut PrefixDecodeScratchSlot>,
+    ) {
+        let row_count = self.row_count as usize;
         match &self.data {
             BlockData::WholeDictionary {
                 anchors,
@@ -206,13 +160,9 @@ impl FrseBlock {
                 );
             }
         }
-        // Padding contract: SIMD tail stores may leave neighbour-row, anchor-table, or stale
-        // scratch bytes past the decoded length; one fixed-size fill makes the tail deterministic.
-        out_slice[self.total_raw_bytes as usize..].fill(0);
-        Ok(self.total_raw_bytes)
     }
 
-    fn decode_all_impl(
+    pub(super) fn decode_all_impl(
         &self,
         output: &mut Vec<u8>,
         row_offsets: &mut Vec<u32>,
@@ -231,8 +181,7 @@ impl FrseBlock {
             output.resize(needed_bytes, 0);
         }
         row_offsets.resize(needed_offsets, 0);
-        self.decode_all_into_impl(output, row_offsets, prefix_scratch)
-            .expect("decode_all sizes both buffers to what decode_all_into requires");
+        self.decode_all_into_padded(&mut output[..needed_bytes], row_offsets, prefix_scratch);
         output.truncate(self.total_raw_bytes as usize);
     }
 
@@ -240,35 +189,8 @@ impl FrseBlock {
     // STRICT O(1) RANDOM ACCESS (`<= 1 HOP`)
     // ============================================================================================
 
-    /// Strict `O(|row_i|)` zero-allocation random-access decode directly into pre-allocated
-    /// `target`.
-    ///
-    /// Returns `None` if `row_id` is `NULL`, or `Some(len)` with the exact decoded byte length.
-    /// `output[len..len + DECODE_BUFFER_PADDING]` is undefined SIMD scratch space: fixed-width
-    /// stores may leave arbitrary bytes there (unlike [`Self::decode_all_into`], it is not
-    /// zeroed, to keep short-row random access free of a per-row fill). Bytes past that are
-    /// untouched.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RowError::IdOutOfBounds`] if `row_id >= self.row_count()`, and
-    /// [`RowError::BufferTooSmall`] if `row_id` is valid and
-    /// `output.len() < self.byte_len(row_id) + DECODE_BUFFER_PADDING`.
-    #[inline(always)]
-    pub fn decode_row_into_slice(
-        &self,
-        row_id: u32,
-        output: &mut [u8],
-    ) -> Result<Option<u32>, RowError> {
-        if !self.is_valid(row_id)? {
-            return Ok(None);
-        }
-        self.decode_valid_row_impl::<true>(row_id as usize, output)
-            .map(|len| Some(narrow(len)))
-    }
-
-    /// Inner helper for `decode_row_into_slice`: the caller guarantees `row_id` is in bounds and
-    /// non-null and that `output` holds the row plus `DECODE_BUFFER_PADDING` bytes.
+    /// Inner helper for internal query scratch paths: the caller guarantees `row_id` is in bounds
+    /// and non-null and that `output` holds the row plus `DECODE_BUFFER_PADDING` bytes.
     #[inline(always)]
     pub(super) fn decode_valid_row_into_slice(&self, row_id: usize, output: &mut [u8]) -> usize {
         match self.decode_valid_row_impl::<false>(row_id, output) {
@@ -375,7 +297,7 @@ impl FrseBlock {
     /// Panics only if an internal invariant is broken, which is a bug in this crate; never on
     /// caller input (a bad row id or buffer returns an error).
     #[inline]
-    pub fn decode_row_exact(
+    pub(super) fn decode_row_exact_impl(
         &self,
         row_id: u32,
         output: &mut [u8],
@@ -434,7 +356,11 @@ impl FrseBlock {
     /// # Errors
     /// Returns [`RowError::IdOutOfBounds`] if `row_id >= self.row_count()`.
     #[inline]
-    pub fn decode_row(&self, row_id: u32, output: &mut Vec<u8>) -> Result<bool, RowError> {
+    pub(super) fn decode_row_impl(
+        &self,
+        row_id: u32,
+        output: &mut Vec<u8>,
+    ) -> Result<bool, RowError> {
         if !self.is_valid(row_id)? {
             output.clear();
             return Ok(false);

@@ -34,7 +34,7 @@ impl FrseBlock {
     /// # Panics
     /// Panics only if an internal invariant is broken, which is a bug in this crate; never on
     /// caller input (a bad range returns an error).
-    pub fn decode_range(
+    pub(in crate::block) fn decode_range_impl(
         &self,
         range: Range<u32>,
         output: &mut Vec<u8>,
@@ -48,7 +48,7 @@ impl FrseBlock {
             return Ok(());
         }
         if range.start == 0 && range.end == self.row_count {
-            self.decode_all(output, row_offsets);
+            self.decode_all_impl(output, row_offsets, None);
             return Ok(());
         }
         let row_range = range.start as usize..range.end as usize;
@@ -112,7 +112,7 @@ impl FrseBlock {
     /// # Errors
     /// Returns [`CodecError::Row`] wrapping [`RowError::RangeOutOfBounds`] if `range` is reversed
     /// or ends past `self.row_count()`.
-    pub fn copy_validity_range(
+    pub(in crate::block) fn copy_validity_range_impl(
         &self,
         range: Range<u32>,
         output: &mut Vec<u8>,
@@ -137,7 +137,7 @@ impl FrseBlock {
     /// Returns [`CodecError::Row`] wrapping [`RowError::IdOutOfBounds`] if any index
     /// `>= self.row_count()`, or [`CodecError::OffsetOverflow`] if the materialized output exceeds
     /// `u32::MAX` bytes.
-    pub fn decode_indices(
+    pub(in crate::block) fn decode_indices_impl(
         &self,
         indices: &[u32],
         output: &mut Vec<u8>,
@@ -229,7 +229,7 @@ impl FrseBlock {
     /// # Errors
     /// Returns [`CodecError::Row`] wrapping [`RowError::IdOutOfBounds`] if any index
     /// `>= self.row_count()`.
-    pub fn copy_validity_indices(
+    pub(in crate::block) fn copy_validity_indices_impl(
         &self,
         indices: &[u32],
         output: &mut Vec<u8>,

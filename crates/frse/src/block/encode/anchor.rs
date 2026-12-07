@@ -21,8 +21,8 @@ use super::{
 };
 use super::{assert_framed_totals, collect_row_offsets};
 use crate::block::{
-    AnchorTable, BlockData, FrseBlock, PREFIX_DICTIONARY_PREFIXES_MAX, PrefixFrame, PrefixIndex,
-    ResidualData, STRIDE8_ROWS, Sorted, Unsorted,
+    AnchorTable, AnchorWireState, BlockData, FrseBlock, PREFIX_DICTIONARY_PREFIXES_MAX,
+    PrefixFrame, PrefixIndex, ResidualData, STRIDE8_ROWS, Sorted, Unsorted,
 };
 use crate::codecs::mini_block::{GroupKind, MINI_BLOCK_ROWS, MiniBlockIds};
 use crate::codecs::radix::{Radix64Candidate, RadixSample, discover_radix64_sample};
@@ -605,7 +605,11 @@ fn padded_unsorted_anchor_table(
 ) -> AnchorTable<Unsorted> {
     let (data, byte_offsets, wire_compressed, len_max) =
         pad_anchor_buffers(anchors, wire_compressed);
-    AnchorTable::new_unsorted(data, byte_offsets, wire_compressed, len_max)
+    let wire_state = match wire_compressed {
+        Some(compressed) => AnchorWireState::Compressed(Some(compressed)),
+        None => AnchorWireState::Raw,
+    };
+    AnchorTable::new_unsorted(data, byte_offsets, wire_state, len_max)
 }
 
 /// Build a strictly sorted [`AnchorTable`] (`WholeDictionary`).
@@ -616,13 +620,18 @@ fn padded_sorted_anchor_table(
 ) -> AnchorTable<Sorted> {
     let (data, byte_offsets, wire_compressed, len_max) =
         pad_anchor_buffers(anchors, wire_compressed);
-    AnchorTable::new_sorted(
-        data,
-        byte_offsets,
-        wire_compressed,
-        front_coded_lcp_wire,
-        len_max,
-    )
+    let wire_state = match front_coded_lcp_wire {
+        Some(cached_lcp) => AnchorWireState::FrontCoded {
+            wire_compressed: wire_compressed.is_some(),
+            cached_lcp: Some(cached_lcp),
+            cached_compressed: wire_compressed,
+        },
+        None => match wire_compressed {
+            Some(compressed) => AnchorWireState::Compressed(Some(compressed)),
+            None => AnchorWireState::Raw,
+        },
+    };
+    AnchorTable::new_sorted(data, byte_offsets, wire_state, len_max)
 }
 
 /// [`encode_stride8_prefix_anchors`] result.

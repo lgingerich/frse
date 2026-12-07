@@ -143,10 +143,16 @@ fn u12_seed_dictionary_covers_unseen_binary_bytes_on_future_pages() {
 
     let codec = FrseCodec::with_config(config);
     let block1 = codec
-        .encode_with_options(&page_refs, EncodeOptions::new().with_seed(&seed))
+        .encode_with(
+            frse::EncodeInput::slices(&page_refs),
+            EncodeOptions::new().with_seed(&seed),
+        )
         .unwrap();
     let block2 = codec
-        .encode_with_options(&page_refs, EncodeOptions::new().with_seed(&roundtrip_seed))
+        .encode_with(
+            frse::EncodeInput::slices(&page_refs),
+            EncodeOptions::new().with_seed(&roundtrip_seed),
+        )
         .unwrap();
     assert!(block1.uses_external_seed());
     assert!(block2.uses_external_seed());
@@ -179,7 +185,10 @@ fn whole_dict_uses_external_seed_dictionary_when_profitable() {
     let seed = SeedDictionary::train(&row_refs, &config);
     let codec = FrseCodec::with_config(config);
     let block = codec
-        .encode_with_options(&row_refs, EncodeOptions::new().with_seed(&seed))
+        .encode_with(
+            frse::EncodeInput::slices(&row_refs),
+            EncodeOptions::new().with_seed(&seed),
+        )
         .unwrap();
 
     assert_eq!(block.anchor_mode(), AnchorMode::WholeDictionary);
@@ -214,7 +223,10 @@ fn explicit_codec_scratch_and_tls_release_are_bit_exact() {
 
         let block_tls = codec.encode(sample).unwrap();
         let block_explicit = codec
-            .encode_with_options(sample, EncodeOptions::new().with_scratch(&mut scratch))
+            .encode_with(
+                frse::EncodeInput::slices(sample),
+                EncodeOptions::new().with_scratch(&mut scratch),
+            )
             .unwrap();
         assert_eq!(
             block_tls.to_bytes(),
@@ -224,25 +236,27 @@ fn explicit_codec_scratch_and_tls_release_are_bit_exact() {
 
         let mut decoded_tls = Vec::new();
         let mut offsets_tls = Vec::new();
-        block_tls.decode_all(&mut decoded_tls, &mut offsets_tls);
+        block_tls.decode().all(&mut decoded_tls, &mut offsets_tls);
 
         let mut decoded_scratch = Vec::new();
         let mut offsets_scratch = Vec::new();
-        block_explicit.decode_all_with_scratch(
-            &mut decoded_scratch,
-            &mut offsets_scratch,
-            &mut scratch,
-        );
+        block_explicit
+            .decode()
+            .with_scratch(&mut scratch)
+            .all(&mut decoded_scratch, &mut offsets_scratch);
         assert_eq!(decoded_tls, decoded_scratch);
         assert_eq!(offsets_tls, offsets_scratch);
 
         let seed = SeedDictionary::train(sample, &config);
         let block_seed_tls = codec
-            .encode_with_options(sample, EncodeOptions::new().with_seed(&seed))
+            .encode_with(
+                frse::EncodeInput::slices(sample),
+                EncodeOptions::new().with_seed(&seed),
+            )
             .unwrap();
         let block_seed_scratch = codec
-            .encode_with_options(
-                sample,
+            .encode_with(
+                frse::EncodeInput::slices(sample),
                 EncodeOptions::new()
                     .with_seed(&seed)
                     .with_scratch(&mut scratch),
@@ -274,11 +288,17 @@ fn codec_scratch_allocates_lazily_only_on_first_use() {
 
     let codec = FrseCodec::default();
     let empty_block = codec
-        .encode_with_options(&[], EncodeOptions::new().with_scratch(&mut scratch))
+        .encode_with(
+            frse::EncodeInput::slices(&[]),
+            EncodeOptions::new().with_scratch(&mut scratch),
+        )
         .unwrap();
     let mut decoded_data = Vec::new();
     let mut offsets = Vec::new();
-    empty_block.decode_all_with_scratch(&mut decoded_data, &mut offsets, &mut scratch);
+    empty_block
+        .decode()
+        .with_scratch(&mut scratch)
+        .all(&mut decoded_data, &mut offsets);
     assert!(format!("{scratch:?}").contains("symbol_allocated: false"));
     assert!(format!("{scratch:?}").contains("prefix_decode_allocated: false"));
 
@@ -286,13 +306,16 @@ fn codec_scratch_allocates_lazily_only_on_first_use() {
     // PrefixDecodeScratch.
     let constant_rows = vec![b"steady_state_value".as_slice(); 512];
     let whole_dict_block = codec
-        .encode_with_options(
-            &constant_rows,
+        .encode_with(
+            frse::EncodeInput::slices(&constant_rows),
             EncodeOptions::new().with_scratch(&mut scratch),
         )
         .unwrap();
     assert_eq!(whole_dict_block.anchor_mode(), AnchorMode::WholeDictionary);
-    whole_dict_block.decode_all_with_scratch(&mut decoded_data, &mut offsets, &mut scratch);
+    whole_dict_block
+        .decode()
+        .with_scratch(&mut scratch)
+        .all(&mut decoded_data, &mut offsets);
     assert!(format!("{scratch:?}").contains("symbol_allocated: false"));
     assert!(format!("{scratch:?}").contains("prefix_decode_allocated: false"));
 
@@ -300,10 +323,16 @@ fn codec_scratch_allocates_lazily_only_on_first_use() {
     let urls = generate_column(Regime::SortedUrls, 64 * 1024);
     let url_rows = urls.rows();
     let url_block = codec
-        .encode_with_options(&url_rows, EncodeOptions::new().with_scratch(&mut scratch))
+        .encode_with(
+            frse::EncodeInput::slices(&url_rows),
+            EncodeOptions::new().with_scratch(&mut scratch),
+        )
         .unwrap();
     assert!(format!("{scratch:?}").contains("symbol_allocated: true"));
-    url_block.decode_all_with_scratch(&mut decoded_data, &mut offsets, &mut scratch);
+    url_block
+        .decode()
+        .with_scratch(&mut scratch)
+        .all(&mut decoded_data, &mut offsets);
     assert!(format!("{scratch:?}").contains("prefix_decode_allocated: true"));
 }
 
@@ -410,7 +439,8 @@ fn skeleton_nibble16_simd_boundaries_with_and_without_pfor_exceptions() {
                     b"zzzz-nonexistent".as_slice(),
                 ] {
                     block
-                        .filter_eq(probe, None, &mut bitmap)
+                        .filter()
+                        .eq(probe, &mut bitmap)
                         .expect("selection mask covers every row");
                     assert_bitmap_matches(
                         &row_refs,
@@ -426,7 +456,8 @@ fn skeleton_nibble16_simd_boundaries_with_and_without_pfor_exceptions() {
                     b"EXC".as_slice(),
                 ] {
                     block
-                        .filter_starts_with(prefix, None, &mut bitmap)
+                        .filter()
+                        .starts_with(prefix, &mut bitmap)
                         .expect("selection mask covers every row");
                     assert_bitmap_matches(
                         &row_refs,
@@ -442,7 +473,8 @@ fn skeleton_nibble16_simd_boundaries_with_and_without_pfor_exceptions() {
                     b"~".as_slice(),
                 ] {
                     block
-                        .filter_lt(bound, None, &mut bitmap)
+                        .filter()
+                        .lt(bound, &mut bitmap)
                         .expect("selection mask covers every row");
                     assert_bitmap_matches(
                         &row_refs,
@@ -459,7 +491,8 @@ fn skeleton_nibble16_simd_boundaries_with_and_without_pfor_exceptions() {
                     b"000000".as_slice(),
                 ] {
                     block
-                        .filter_contains(needle, None, &mut bitmap)
+                        .filter()
+                        .contains(needle, &mut bitmap)
                         .expect("selection mask covers every row");
                     assert_bitmap_matches(
                         &row_refs,
@@ -528,7 +561,8 @@ fn nibble16_compressed_contains_across_odd_and_even_long_lengths() {
         b"ffffffeeee",
     ] {
         block
-            .filter_contains(needle, None, &mut bitmap)
+            .filter()
+            .contains(needle, &mut bitmap)
             .expect("selection mask covers every row");
         assert_bitmap_matches(
             &row_refs,
@@ -584,7 +618,8 @@ fn filter_eq_prefix_dict_and_direct_sym_early_verdicts() {
         b"https://unknown.example.com/v9/",
     ] {
         prefix_dict_block
-            .filter_eq(probe, None, &mut bitmap)
+            .filter()
+            .eq(probe, &mut bitmap)
             .expect("selection mask covers every row");
         assert_bitmap_matches(
             &prefix_dict_refs,
@@ -643,7 +678,8 @@ fn filter_eq_prefix_dict_and_direct_sym_early_verdicts() {
             b"\xff\xfe_never_in_dict", // all-Reject early return
         ] {
             block
-                .filter_eq(probe, None, &mut bitmap)
+                .filter()
+                .eq(probe, &mut bitmap)
                 .expect("selection mask covers every row");
             assert_bitmap_matches(
                 &sym_refs,
@@ -720,7 +756,8 @@ fn filter_lt_stride8_prefix_early_verdicts_and_edge_cases() {
     ];
     for &bound in bounds {
         block
-            .filter_lt(bound, None, &mut bitmap)
+            .filter()
+            .lt(bound, &mut bitmap)
             .expect("selection mask covers every row");
         assert_bitmap_matches(
             &row_refs,
@@ -770,10 +807,11 @@ fn bulk_decode_padding_holds_no_bytes_from_a_previous_block() {
         block
     };
     let decode = |block: &FrseBlock| {
-        let mut output = vec![0u8; usize::try_from(block.decoded_buffer_len()).unwrap()];
+        let mut output = vec![0u8; block.total_raw_bytes() as usize + 64];
         let mut row_offsets = vec![0u32; block.row_count() as usize + 1];
         let written = block
-            .decode_all_into(&mut output, &mut row_offsets)
+            .decode()
+            .all_into(&mut output, &mut row_offsets)
             .expect("decodes");
         (output, written as usize)
     };

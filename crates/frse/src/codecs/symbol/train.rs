@@ -5,7 +5,7 @@
 //! max-heap revalidation, and out-of-sample total wire-byte gating comparing a clean `U8`-native
 //! candidate against a `U12` candidate.
 
-use std::cell::RefCell;
+use std::cell::Cell;
 use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
 use std::marker::PhantomData;
@@ -341,7 +341,7 @@ impl TrainingSession<'_, U8Trained> {
 }
 
 thread_local! {
-    static SYM_SCRATCH: RefCell<Option<Box<SymbolTrainScratch>>> = const { RefCell::new(None) };
+    static SYM_SCRATCH: Cell<Option<Box<SymbolTrainScratch>>> = const { Cell::new(None) };
 }
 
 /// Lazy allocation slot holding a [`SymbolTrainScratch`] workspace (allocated only on first
@@ -354,28 +354,17 @@ pub(crate) fn with_symbol_scratch<R>(
     explicit: Option<&mut SymbolScratchSlot>,
     callback: impl FnOnce(&mut SymbolTrainScratch) -> R,
 ) -> R {
-    if let Some(slot) = explicit {
-        let scratch = slot.get_or_insert_with(|| Box::new(SymbolTrainScratch::new()));
-        return callback(scratch);
-    }
-    SYM_SCRATCH.with(|cell| {
-        let mut guard = cell
-            .try_borrow_mut()
-            .expect("no training or encoding path re-enters the thread-local symbol scratch");
-        let scratch = guard.get_or_insert_with(|| Box::new(SymbolTrainScratch::new()));
-        callback(scratch)
-    })
+    crate::util::scratch::with_lazy_scratch(
+        explicit,
+        &SYM_SCRATCH,
+        || Box::new(SymbolTrainScratch::new()),
+        |boxed| callback(boxed),
+    )
 }
 
 /// Release the current thread's lazily allocated symbol training/encoding scratch buffer.
-pub(crate) fn release_symbol_thread_scratch() {
-    SYM_SCRATCH.with(|cell| {
-        // `try_borrow_mut` rather than a panicking borrow: if this runs while the scratch is
-        // borrowed (e.g. from a drop during unwind), skipping the release avoids a double panic.
-        if let Ok(mut guard) = cell.try_borrow_mut() {
-            *guard = None;
-        }
-    });
+pub(super) fn release_symbol_train_thread_scratch() {
+    crate::util::scratch::release_lazy_scratch(&SYM_SCRATCH);
 }
 
 /// Open-addressed deduplication set of byte slices stored inside `(table_bytes, symbol_slices)`.

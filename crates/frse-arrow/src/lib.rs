@@ -36,7 +36,8 @@ use arrow_array::{
 use arrow_buffer::{BooleanBuffer, Buffer, NullBuffer, OffsetBuffer, ScalarBuffer};
 use arrow_schema::ArrowError;
 use frse::{
-    CodecError, ColumnOffset, EncodeOptions, FrseBlock, FrseCodec, RowError, WholeDictionaryExport,
+    CodecError, ColumnOffset, EncodeInput, EncodeOptions, FrseBlock, FrseCodec, RowError,
+    WholeDictionaryExport,
 };
 
 /// Error returned when converting an [`FrseBlock`] into an Arrow array.
@@ -171,10 +172,9 @@ impl FrseCodecArrowExt for FrseCodec {
         options: EncodeOptions<'_>,
     ) -> Result<FrseBlock, CodecError> {
         let validity = extract_arrow_validity(array.nulls(), array.len());
-        self.encode_offsets_with_options(
-            array.flat_values(),
-            array.flat_offsets(),
-            validity.as_deref(),
+        self.encode_with(
+            EncodeInput::offsets(array.flat_values(), array.flat_offsets())
+                .with_optional_validity(validity.as_deref()),
             options,
         )
     }
@@ -278,7 +278,7 @@ impl FrseBlockArrowExt for FrseBlock {
     fn to_string_array(&self) -> Result<StringArray, FrseArrowError> {
         let mut data = Vec::new();
         let mut byte_offsets = Vec::new();
-        self.decode_all(&mut data, &mut byte_offsets);
+        self.decode().all(&mut data, &mut byte_offsets);
         let offset_buffer = u32_offsets_to_i32(byte_offsets, data.len())?;
         let nulls = build_arrow_nulls(self.validity_bitmap(), self.row_count() as usize);
         Ok(StringArray::try_new(
@@ -291,7 +291,7 @@ impl FrseBlockArrowExt for FrseBlock {
     fn to_large_string_array(&self) -> Result<LargeStringArray, FrseArrowError> {
         let mut data = Vec::new();
         let mut byte_offsets = Vec::new();
-        self.decode_all(&mut data, &mut byte_offsets);
+        self.decode().all(&mut data, &mut byte_offsets);
         let offset_buffer = u32_offsets_to_i64(byte_offsets);
         let nulls = build_arrow_nulls(self.validity_bitmap(), self.row_count() as usize);
         Ok(LargeStringArray::try_new(
@@ -304,7 +304,7 @@ impl FrseBlockArrowExt for FrseBlock {
     fn to_binary_array(&self) -> Result<BinaryArray, FrseArrowError> {
         let mut data = Vec::new();
         let mut byte_offsets = Vec::new();
-        self.decode_all(&mut data, &mut byte_offsets);
+        self.decode().all(&mut data, &mut byte_offsets);
         let offset_buffer = u32_offsets_to_i32(byte_offsets, data.len())?;
         let nulls = build_arrow_nulls(self.validity_bitmap(), self.row_count() as usize);
         Ok(BinaryArray::try_new(
@@ -317,7 +317,7 @@ impl FrseBlockArrowExt for FrseBlock {
     fn to_large_binary_array(&self) -> Result<LargeBinaryArray, FrseArrowError> {
         let mut data = Vec::new();
         let mut byte_offsets = Vec::new();
-        self.decode_all(&mut data, &mut byte_offsets);
+        self.decode().all(&mut data, &mut byte_offsets);
         let offset_buffer = u32_offsets_to_i64(byte_offsets);
         let nulls = build_arrow_nulls(self.validity_bitmap(), self.row_count() as usize);
         Ok(LargeBinaryArray::try_new(
@@ -388,10 +388,11 @@ impl FrseBlockArrowExt for FrseBlock {
     fn range_to_string_array(&self, range: Range<u32>) -> Result<StringArray, FrseArrowError> {
         let mut data = Vec::new();
         let mut byte_offsets = Vec::new();
-        self.decode_range(range.clone(), &mut data, &mut byte_offsets)?;
+        self.decode()
+            .range(range.clone(), &mut data, &mut byte_offsets)?;
         let offset_buffer = u32_offsets_to_i32(byte_offsets, data.len())?;
         let nulls = exported_nulls(range.len(), move |validity_bytes| {
-            self.copy_validity_range(range, validity_bytes)
+            self.decode().validity_range(range, validity_bytes)
         })?;
         Ok(StringArray::try_new(
             offset_buffer,
@@ -417,11 +418,12 @@ impl FrseBlockArrowExt for FrseBlock {
         } else {
             let mut data = Vec::new();
             let mut byte_offsets = Vec::new();
-            self.decode_range(range.clone(), &mut data, &mut byte_offsets)?;
+            self.decode()
+                .range(range.clone(), &mut data, &mut byte_offsets)?;
             flat_views(data, &byte_offsets)?
         };
         let nulls = exported_nulls(range.len(), move |validity_bytes| {
-            self.copy_validity_range(range, validity_bytes)
+            self.decode().validity_range(range, validity_bytes)
         })?;
         Ok(StringViewArray::try_new(
             ScalarBuffer::from(raw_views),
@@ -433,10 +435,11 @@ impl FrseBlockArrowExt for FrseBlock {
     fn take_to_string_array(&self, indices: &[u32]) -> Result<StringArray, FrseArrowError> {
         let mut data = Vec::new();
         let mut byte_offsets = Vec::new();
-        self.decode_indices(indices, &mut data, &mut byte_offsets)?;
+        self.decode()
+            .indices(indices, &mut data, &mut byte_offsets)?;
         let offset_buffer = u32_offsets_to_i32(byte_offsets, data.len())?;
         let nulls = exported_nulls(indices.len(), |validity_bytes| {
-            self.copy_validity_indices(indices, validity_bytes)
+            self.decode().validity_indices(indices, validity_bytes)
         })?;
         Ok(StringArray::try_new(
             offset_buffer,
@@ -454,11 +457,12 @@ impl FrseBlockArrowExt for FrseBlock {
         } else {
             let mut data = Vec::new();
             let mut byte_offsets = Vec::new();
-            self.decode_indices(indices, &mut data, &mut byte_offsets)?;
+            self.decode()
+                .indices(indices, &mut data, &mut byte_offsets)?;
             flat_views(data, &byte_offsets)?
         };
         let nulls = exported_nulls(indices.len(), |validity_bytes| {
-            self.copy_validity_indices(indices, validity_bytes)
+            self.decode().validity_indices(indices, validity_bytes)
         })?;
         Ok(StringViewArray::try_new(
             ScalarBuffer::from(raw_views),
@@ -544,7 +548,7 @@ fn build_block_views(block: &FrseBlock) -> Result<(Vec<u128>, Vec<Buffer>), Code
     }
     let mut data = Vec::new();
     let mut byte_offsets = Vec::new();
-    block.decode_all(&mut data, &mut byte_offsets);
+    block.decode().all(&mut data, &mut byte_offsets);
     let (raw_views, buffers) = flat_views(data, &byte_offsets)?;
     assert_eq!(
         raw_views.len(),

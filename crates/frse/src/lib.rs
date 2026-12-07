@@ -6,12 +6,13 @@
 //! portable SIMD via `fearless_simd`.
 //!
 //! Public API: [`FrseCodec`], [`FrseBlock`], [`FrseBlockRef`], [`SeedDictionary`],
-//! [`CodecConfig`], [`ReadOptions`], [`DecodeLimits`], [`CodecScratch`],
-//! [`release_thread_scratch`], [`CodecError`], [`RowError`],
-//! [`BLOCK_ROWS_MAX`], [`BLOCK_UNCOMPRESSED_BYTES_MAX`], [`DECODE_BUFFER_PADDING`],
-//! [`AnchorMode`], [`ResidualMode`], [`SymbolWidth`], [`ColumnOffset`], [`WholeDictionaryExport`],
-//! [`CompareOp`], [`InSet`], [`Collation`], [`BinaryCollation`],
-//! [`AsciiCaseInsensitiveCollation`], and [`verify_block_checksum`].
+//! [`CodecConfig`], [`EncodeInput`], [`EncodeOptions`], [`ReadOptions`], [`DecodeLimits`],
+//! [`CodecScratch`], [`release_thread_scratch`], [`CodecError`], [`RowError`],
+//! [`BLOCK_ROWS_MAX`], [`BLOCK_UNCOMPRESSED_BYTES_MAX`], [`BlockDecoder`], [`BlockFilter`],
+//! [`AsciiCiBlockFilter`], [`RowQueries`], [`BlockPruner`], [`AnchorMode`], [`ResidualMode`],
+//! [`SymbolWidth`], [`ColumnOffset`], [`WholeDictionaryExport`], [`CompareOp`], [`InSet`],
+//! [`Collation`], [`BinaryCollation`], [`AsciiCaseInsensitiveCollation`], and
+//! [`verify_block_checksum`].
 //!
 //! For Apache Arrow integration (`StringArray`, `LargeStringArray`, `StringViewArray`,
 //! `DictionaryArray`, etc.), see the companion `frse-arrow` crate.
@@ -40,8 +41,8 @@
 //! assert_eq!(wire.len() as u64, block.compressed_bytes());
 //!
 //! let decoded = FrseBlock::from_bytes(&wire, &ReadOptions::default())?;
-//! assert!(decoded.starts_with(0, b"https://example.com/")?);
-//! assert!(decoded.contains(1, b"/b")?);
+//! assert!(decoded.rows().starts_with(0, b"https://example.com/")?);
+//! assert!(decoded.rows().contains(1, b"/b")?);
 //! # Ok::<(), frse::CodecError>(())
 //! ```
 
@@ -55,13 +56,12 @@ mod errors;
 mod util;
 
 pub use block::{
-    AnchorMode, AsciiCaseInsensitiveCollation, BinaryCollation, CodecScratch, Collation, CompareOp,
-    EncodeOptions, FrseBlock, FrseBlockRef, FrseCodec, InSet, ReadOptions, ResidualMode,
+    AnchorMode, AsciiCaseInsensitiveCollation, AsciiCiBlockFilter, BinaryCollation, BlockDecoder,
+    BlockFilter, BlockPruner, CodecScratch, Collation, CompareOp, EncodeInput, EncodeOptions,
+    FrseBlock, FrseBlockRef, FrseCodec, InSet, ReadOptions, ResidualMode, RowQueries,
     WholeDictionaryExport, release_thread_scratch, verify_block_checksum,
 };
 pub use codecs::symbol::{SeedDictionary, SymbolWidth};
-pub use config::{
-    BLOCK_ROWS_MAX, BLOCK_UNCOMPRESSED_BYTES_MAX, CodecConfig, DECODE_BUFFER_PADDING, DecodeLimits,
-};
+pub use config::{BLOCK_ROWS_MAX, BLOCK_UNCOMPRESSED_BYTES_MAX, CodecConfig, DecodeLimits};
 pub use errors::{CodecError, RowError};
 pub use util::input::ColumnOffset;

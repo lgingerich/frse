@@ -152,7 +152,7 @@ fn regime_rates(arrays: &[BinaryArray], raw_gb: f64) -> [Option<f64>; COLUMNS.le
     let (mut bytes, mut offsets) = (Vec::new(), Vec::new());
     let decode_all_rate = best_rate(raw_gb, || {
         blocks.iter().fold(0u64, |sum, block| {
-            block.decode_all(&mut bytes, &mut offsets);
+            block.decode().all(&mut bytes, &mut offsets);
             sum.wrapping_add(offsets.len() as u64)
         })
     });

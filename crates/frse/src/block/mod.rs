@@ -20,6 +20,7 @@ mod decode;
 mod encode;
 mod query;
 mod radix_residual;
+mod views;
 mod wire;
 
 use radix_residual::{PackedResidual, RadixResidual, SkeletonResidual};
@@ -32,6 +33,7 @@ use std::sync::{Arc, OnceLock};
 
 pub use block_ref::FrseBlockRef;
 pub use query::InSet;
+pub use views::{AsciiCiBlockFilter, BlockDecoder, BlockFilter, BlockPruner, RowQueries};
 pub use wire::{ReadOptions, verify_block_checksum};
 
 use crate::codecs::mini_block::{
@@ -39,16 +41,15 @@ use crate::codecs::mini_block::{
 };
 use crate::codecs::radix::RadixExceptions;
 use crate::codecs::symbol::{
-    SeedDictionary, SymbolScratchSlot, SymbolTable, SymbolWidth, VERDICT_SCRATCH,
-    release_symbol_thread_scratch,
+    SeedDictionary, SymbolScratchSlot, SymbolTable, SymbolWidth, release_symbol_thread_scratch,
 };
 use crate::config::CodecConfig;
 use crate::errors::{CodecError, RowError};
 use crate::util::bitmap::is_valid_bit;
 use crate::util::bytes::fnv1a_64;
-use crate::util::input::{ColumnOffset, FlatRows, SliceRows};
+use crate::util::input::{ColumnOffset, FlatRows, OffsetSlice, SliceRows, erase_offsets};
 use crate::util::narrow;
-use crate::util::scratch::{release_query_thread_scratch, release_scratch};
+use crate::util::scratch::release_query_thread_scratch;
 
 pub(super) const WIRE_MAGIC: [u8; 4] = *b"FRSE";
 pub(super) const WIRE_VERSION: u8 = 1;
@@ -95,6 +96,80 @@ pub struct FrseCodec {
     config: CodecConfig,
 }
 
+/// Borrowed row input for [`FrseCodec::encode_with`]: either a slice of byte slices or an
+/// Arrow/DuckDB-style flat byte buffer with monotonic offsets, plus an optional LSB-first SQL
+/// `NULL` validity bitmap (`1` = valid, `0` = `NULL`).
+///
+/// ```
+/// use frse::{EncodeInput, EncodeOptions, FrseCodec};
+///
+/// let codec = FrseCodec::default();
+/// let data = b"alphabeta";
+/// let offsets: [u32; 3] = [0, 5, 9];
+/// let block = codec.encode_with(EncodeInput::offsets(data, &offsets), EncodeOptions::new())?;
+/// assert_eq!(block.row_count(), 2);
+/// # Ok::<(), frse::CodecError>(())
+/// ```
+#[derive(Debug, Clone, Copy)]
+pub struct EncodeInput<'a> {
+    source: EncodeSource<'a>,
+    validity: Option<&'a [u8]>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum EncodeSource<'a> {
+    Slices(&'a [&'a [u8]]),
+    Offsets {
+        data: &'a [u8],
+        byte_offsets: OffsetSlice<'a>,
+    },
+}
+
+impl<'a> EncodeInput<'a> {
+    /// Construct an input from a slice of byte slices (`&[&[u8]]`).
+    #[inline]
+    #[must_use]
+    pub const fn slices(rows: &'a [&'a [u8]]) -> Self {
+        Self {
+            source: EncodeSource::Slices(rows),
+            validity: None,
+        }
+    }
+
+    /// Construct a zero-copy input from a flat byte buffer and monotonic offset array (`i32` for
+    /// Arrow `Utf8`, `u32` for compact buffers, `i64` for Arrow `LargeUtf8`).
+    ///
+    /// Avoids allocating an intermediate 16 B/row `Vec<&[u8]>` staging vector.
+    #[inline]
+    #[must_use]
+    pub fn offsets<O: ColumnOffset>(data: &'a [u8], byte_offsets: &'a [O]) -> Self {
+        Self {
+            source: EncodeSource::Offsets {
+                data,
+                byte_offsets: erase_offsets(byte_offsets),
+            },
+            validity: None,
+        }
+    }
+
+    /// Attach an Arrow-compatible LSB-first validity bitmap (`1` = valid, `0` = `NULL`).
+    #[inline]
+    #[must_use]
+    pub const fn with_validity(mut self, validity: &'a [u8]) -> Self {
+        self.validity = Some(validity);
+        self
+    }
+
+    /// Attach an optional Arrow-compatible LSB-first validity bitmap (`None` or all-1s encodes
+    /// with zero nullability overhead).
+    #[inline]
+    #[must_use]
+    pub const fn with_optional_validity(mut self, validity: Option<&'a [u8]>) -> Self {
+        self.validity = validity;
+        self
+    }
+}
+
 impl FrseCodec {
     /// Create a codec with explicit [`CodecConfig`].
     #[must_use]
@@ -108,99 +183,53 @@ impl FrseCodec {
         self.config
     }
 
-    /// Encode a non-nullable block of string rows using this codec's configuration.
+    /// Encode a non-nullable slice of string rows using this codec's configuration.
+    ///
+    /// For nullable inputs, flat-buffer offset arrays, a pretrained [`SeedDictionary`], or
+    /// caller-owned [`CodecScratch`], use [`Self::encode_with`].
     ///
     /// # Errors
     /// Returns [`CodecError::LimitExceeded`] if `rows.len()` exceeds
     /// [`BLOCK_ROWS_MAX`](crate::BLOCK_ROWS_MAX) or valid uncompressed bytes exceed
     /// [`BLOCK_UNCOMPRESSED_BYTES_MAX`](crate::BLOCK_UNCOMPRESSED_BYTES_MAX).
     pub fn encode(&self, rows: &[&[u8]]) -> Result<FrseBlock, CodecError> {
-        self.encode_with_options(rows, EncodeOptions::new())
+        self.encode_with(EncodeInput::slices(rows), EncodeOptions::new())
     }
 
-    /// Encode a non-nullable block of string rows with an optional [`SeedDictionary`] and
-    /// [`CodecScratch`] ([`EncodeOptions`]).
-    ///
-    /// # Errors
-    /// Returns [`CodecError::LimitExceeded`] if block dimensions exceed
-    /// [`BLOCK_ROWS_MAX`](crate::BLOCK_ROWS_MAX) or
-    /// [`BLOCK_UNCOMPRESSED_BYTES_MAX`](crate::BLOCK_UNCOMPRESSED_BYTES_MAX).
-    pub fn encode_with_options(
-        &self,
-        rows: &[&[u8]],
-        options: EncodeOptions<'_>,
-    ) -> Result<FrseBlock, CodecError> {
-        self.encode_nullable_with_options(rows, None, options)
-    }
-
-    /// Encode a nullable block of string rows with an optional Arrow-compatible LSB-first
-    /// validity bitmap (`1` = valid, `0` = `NULL`).
-    ///
-    /// When `validity` is `None` or every row bit is `1`, the block is encoded as non-nullable
-    /// with zero overhead.
-    ///
-    /// # Errors
-    /// Returns [`CodecError::InvalidInput`] if `validity` is shorter than `ceil(rows.len() / 8)`
-    /// bytes, or [`CodecError::LimitExceeded`] if block dimensions exceed
-    /// [`BLOCK_ROWS_MAX`](crate::BLOCK_ROWS_MAX) or
-    /// [`BLOCK_UNCOMPRESSED_BYTES_MAX`](crate::BLOCK_UNCOMPRESSED_BYTES_MAX).
-    pub fn encode_nullable(
-        &self,
-        rows: &[&[u8]],
-        validity: Option<&[u8]>,
-    ) -> Result<FrseBlock, CodecError> {
-        self.encode_nullable_with_options(rows, validity, EncodeOptions::new())
-    }
-
-    /// [`Self::encode_nullable`] with an optional [`SeedDictionary`] and [`CodecScratch`]
-    /// ([`EncodeOptions`]).
-    ///
-    /// # Errors
-    /// Returns [`CodecError`] on invalid validity bitmap or exceeded block limits.
-    pub fn encode_nullable_with_options(
-        &self,
-        rows: &[&[u8]],
-        validity: Option<&[u8]>,
-        options: EncodeOptions<'_>,
-    ) -> Result<FrseBlock, CodecError> {
-        let rows_source = SliceRows::new(rows, validity)?;
-        Ok(FrseBlock::encode_source(rows_source, &self.config, options))
-    }
-
-    /// Zero-copy encode directly from an Arrow/DuckDB-style flat byte buffer and monotonic
-    /// offset array (`i32` for Arrow `Utf8`, `u32` for compact buffers, `i64` for Arrow
-    /// `LargeUtf8`) with optional LSB-first validity bitmap.
-    ///
-    /// Avoids allocating an intermediate 16 B/row `Vec<&[u8]>` staging vector.
+    /// Encode `input` (slices or flat offset buffer, with optional SQL `NULL` validity bitmap)
+    /// using `options` (optional [`SeedDictionary`] and [`CodecScratch`]).
     ///
     /// # Errors
     /// Returns [`CodecError::InvalidInput`] if offsets are negative, non-monotonic, or out of
-    /// bounds of `data`, or if `validity` is too short; returns [`CodecError::LimitExceeded`] if
-    /// row count exceeds [`BLOCK_ROWS_MAX`](crate::BLOCK_ROWS_MAX) or valid byte volume exceeds
+    /// bounds of `data`, or if `validity` is shorter than `ceil(row_count / 8)` bytes; returns
+    /// [`CodecError::LimitExceeded`] if block dimensions exceed
+    /// [`BLOCK_ROWS_MAX`](crate::BLOCK_ROWS_MAX) or
     /// [`BLOCK_UNCOMPRESSED_BYTES_MAX`](crate::BLOCK_UNCOMPRESSED_BYTES_MAX).
-    pub fn encode_offsets<O: ColumnOffset>(
+    pub fn encode_with(
         &self,
-        data: &[u8],
-        byte_offsets: &[O],
-        validity: Option<&[u8]>,
-    ) -> Result<FrseBlock, CodecError> {
-        self.encode_offsets_with_options(data, byte_offsets, validity, EncodeOptions::new())
-    }
-
-    /// [`Self::encode_offsets`] with an optional [`SeedDictionary`] and [`CodecScratch`]
-    /// ([`EncodeOptions`]).
-    ///
-    /// # Errors
-    /// Returns [`CodecError`] on invalid offsets/validity or exceeded block limits.
-    pub fn encode_offsets_with_options<O: ColumnOffset>(
-        &self,
-        data: &[u8],
-        byte_offsets: &[O],
-        validity: Option<&[u8]>,
+        input: EncodeInput<'_>,
         options: EncodeOptions<'_>,
     ) -> Result<FrseBlock, CodecError> {
-        let rows_source = FlatRows::new(data, byte_offsets, validity)?;
-        Ok(FrseBlock::encode_source(rows_source, &self.config, options))
+        match input.source {
+            EncodeSource::Slices(rows) => {
+                let rows_source = SliceRows::new(rows, input.validity)?;
+                Ok(FrseBlock::encode_source(rows_source, &self.config, options))
+            }
+            EncodeSource::Offsets { data, byte_offsets } => match byte_offsets {
+                OffsetSlice::I32(offsets) => {
+                    let rows_source = FlatRows::new(data, offsets, input.validity)?;
+                    Ok(FrseBlock::encode_source(rows_source, &self.config, options))
+                }
+                OffsetSlice::U32(offsets) => {
+                    let rows_source = FlatRows::new(data, offsets, input.validity)?;
+                    Ok(FrseBlock::encode_source(rows_source, &self.config, options))
+                }
+                OffsetSlice::I64(offsets) => {
+                    let rows_source = FlatRows::new(data, offsets, input.validity)?;
+                    Ok(FrseBlock::encode_source(rows_source, &self.config, options))
+                }
+            },
+        }
     }
 }
 
@@ -454,30 +483,61 @@ impl FrseBlock {
                 .unwrap_or(0),
         }
     }
+    /// Return a [`BlockDecoder`] view for bulk, range, late-materialization `indices`, and `O(1)`
+    /// single-row decoding.
+    #[inline]
+    #[must_use]
+    pub const fn decode(&self) -> BlockDecoder<'_> {
+        BlockDecoder::new(self)
+    }
+
+    /// Return a [`BlockFilter`] view for compressed-domain 64-bit bitmap filters.
+    #[inline]
+    #[must_use]
+    pub const fn filter(&self) -> BlockFilter<'_> {
+        BlockFilter::new(self)
+    }
+
+    /// Return a [`RowQueries`] view for scalar single-row predicates, row comparisons, and
+    /// hashing.
+    #[inline]
+    #[must_use]
+    pub const fn rows(&self) -> RowQueries<'_> {
+        RowQueries::new(self)
+    }
+
+    /// Return a [`BlockPruner`] view for lazy zone-map bounds and zero-false-negative block
+    /// pruning.
+    #[inline]
+    #[must_use]
+    pub const fn prune(&self) -> BlockPruner<'_> {
+        BlockPruner::new(self)
+    }
 }
 
 /// Reusable encode/decode scratch workspace eliminating thread-local scratch allocations.
 ///
-/// Pass a `&mut CodecScratch` through [`EncodeOptions::with_scratch`] or to
-/// [`FrseBlock::decode_all_with_scratch`]
-/// to keep thread-local storage at zero bytes and account scratch memory inside caller-managed
-/// memory pools (e.g. async runtimes or multi-tenant query engines).
+/// Pass a `&mut CodecScratch` through [`EncodeOptions::with_scratch`] or
+/// [`BlockDecoder::with_scratch`] to keep thread-local storage at zero bytes and account scratch
+/// memory inside caller-managed memory pools (e.g. async runtimes or multi-tenant query engines).
 #[derive(Default)]
 pub struct CodecScratch {
     pub(super) symbol: SymbolScratchSlot,
     pub(super) prefix_decode: decode::PrefixDecodeScratchSlot,
 }
 
-/// Optional inputs for [`FrseCodec::encode_with_options`],
-/// [`FrseCodec::encode_nullable_with_options`], and [`FrseCodec::encode_offsets_with_options`].
+/// Optional inputs for [`FrseCodec::encode_with`].
 ///
 /// ```
-/// use frse::{CodecScratch, EncodeOptions, FrseCodec};
+/// use frse::{CodecScratch, EncodeInput, EncodeOptions, FrseCodec};
 ///
 /// let codec = FrseCodec::default();
 /// let mut scratch = CodecScratch::new();
 /// let rows: [&[u8]; 2] = [b"alpha", b"beta"];
-/// let block = codec.encode_with_options(&rows, EncodeOptions::new().with_scratch(&mut scratch))?;
+/// let block = codec.encode_with(
+///     EncodeInput::slices(&rows),
+///     EncodeOptions::new().with_scratch(&mut scratch),
+/// )?;
 /// assert_eq!(block.row_count(), 2);
 /// # Ok::<(), frse::CodecError>(())
 /// ```
@@ -537,14 +597,13 @@ impl fmt::Debug for CodecScratch {
 /// calling thread.
 ///
 /// Useful for short-lived worker threads or memory-constrained pools that use the convenience
-/// methods ([`FrseCodec::encode`], [`FrseBlock::decode_all`]) without an explicit [`CodecScratch`].
+/// methods ([`FrseCodec::encode`], [`BlockDecoder::all`]) without an explicit [`CodecScratch`].
 /// Query scratch (filters, hashing, and long-row fallbacks) is always thread-local and keeps the
 /// capacity of the largest query on the thread until released.
 pub fn release_thread_scratch() {
     release_symbol_thread_scratch();
     decode::release_decode_thread_scratch();
     release_query_thread_scratch();
-    release_scratch(&VERDICT_SCRATCH);
 }
 
 /// Uniform block-level residual representation tag (ordered by information-theoretic code rate).
@@ -840,7 +899,7 @@ impl<'a> WholeDictionaryExport<'a> {
     }
 }
 
-/// Comparison operator for [`FrseBlock::filter_with_collation`] and generic range/equality queries.
+/// Comparison operator for [`BlockFilter::with_collation`] and generic range/equality queries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompareOp {
     /// Equal (`=`).
@@ -935,7 +994,27 @@ pub(super) struct Unsorted;
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Sorted;
 
-/// Materialized anchor table (`+64B` padded for SIMD loads) plus optional compressed wire payload.
+/// How an [`AnchorTable`] is represented on the wire, with optional cached buffers from
+/// `encode()`.
+///
+/// Deserialized blocks always leave the cached `Option<Vec<u8>>` fields `None` so the read path
+/// never retains a duplicate copy of the dictionary in RAM; `to_bytes()` recomputes them on
+/// demand if a deserialized block is re-serialized.
+#[derive(Debug, Clone)]
+pub(super) enum AnchorWireState {
+    /// Stored uncompressed on the wire.
+    Raw,
+    /// `Symbol`-compressed on the wire (`Some` caches bytes from `encode()`).
+    Compressed(Option<Vec<u8>>),
+    /// Adjacent-LCP front-coded `WholeDictionary` (`EXT_ANCHOR_FRONT_CODED`).
+    FrontCoded {
+        wire_compressed: bool,
+        cached_lcp: Option<Vec<u8>>,
+        cached_compressed: Option<Vec<u8>>,
+    },
+}
+
+/// Materialized anchor table (`+64B` padded for SIMD loads) plus wire-representation metadata.
 ///
 /// Parameterized by ordering state `S` ([`Unsorted`] for prefix frames, [`Sorted`] for
 /// `WholeDictionary`), so binary search, partition point, and front-coding are only callable on
@@ -949,14 +1028,8 @@ pub(super) struct AnchorTable<S = Unsorted> {
     /// Lazily computed FNV-1a hashes per anchor (populated on first `WholeDictionary::hash_row`
     /// call).
     pub(super) hashes: OnceLock<Vec<u64>>,
-    /// Compressed wire bytes when `SymbolTable`-compressed (`Symbol`-encoded full anchors when
-    /// `!front_coded`, or `Symbol`-encoded suffixes when `front_coded`); `None` when stored
-    /// uncompressed on the wire.
-    pub(super) wire_compressed: Option<Vec<u8>>,
-    /// Pre-serialized `CompactU32[D - 1]` LCP length stream when `WholeDictionary` anchors are
-    /// front-coded on the wire (`EXT_ANCHOR_FRONT_CODED`); `None` when not front-coded. In memory
-    /// `data` is always flat and uncompressed.
-    pub(super) front_coded_lcp_wire: Option<Vec<u8>>,
+    /// Wire representation (and optional encode-time cache).
+    pub(super) wire_state: AnchorWireState,
     /// Maximum byte length of any anchor in this table.
     pub(super) len_max: u32,
     order: PhantomData<S>,
@@ -972,8 +1045,7 @@ impl<S> Clone for AnchorTable<S> {
             data: self.data.clone(),
             byte_offsets: self.byte_offsets.clone(),
             hashes,
-            wire_compressed: self.wire_compressed.clone(),
-            front_coded_lcp_wire: self.front_coded_lcp_wire.clone(),
+            wire_state: self.wire_state.clone(),
             len_max: self.len_max,
             order: PhantomData,
         }
@@ -984,15 +1056,14 @@ impl AnchorTable<Unsorted> {
     pub(super) const fn new_unsorted(
         data: Vec<u8>,
         byte_offsets: Vec<u32>,
-        wire_compressed: Option<Vec<u8>>,
+        wire_state: AnchorWireState,
         len_max: u32,
     ) -> Self {
         Self {
             data,
             byte_offsets,
             hashes: OnceLock::new(),
-            wire_compressed,
-            front_coded_lcp_wire: None,
+            wire_state,
             len_max,
             order: PhantomData,
         }
@@ -1003,16 +1074,14 @@ impl AnchorTable<Sorted> {
     pub(super) const fn new_sorted(
         data: Vec<u8>,
         byte_offsets: Vec<u32>,
-        wire_compressed: Option<Vec<u8>>,
-        front_coded_lcp_wire: Option<Vec<u8>>,
+        wire_state: AnchorWireState,
         len_max: u32,
     ) -> Self {
         Self {
             data,
             byte_offsets,
             hashes: OnceLock::new(),
-            wire_compressed,
-            front_coded_lcp_wire,
+            wire_state,
             len_max,
             order: PhantomData,
         }
@@ -1020,7 +1089,7 @@ impl AnchorTable<Sorted> {
 
     #[inline(always)]
     pub(super) const fn is_front_coded(&self) -> bool {
-        self.front_coded_lcp_wire.is_some()
+        matches!(self.wire_state, AnchorWireState::FrontCoded { .. })
     }
 
     /// Binary-search a strictly sorted [`AnchorTable`] (`WholeDictionary`) for `needle`.
@@ -1080,15 +1149,14 @@ impl<S> AnchorTable<S> {
 
     #[inline(always)]
     pub(super) const fn is_wire_compressed(&self) -> bool {
-        self.wire_compressed.is_some()
-    }
-
-    #[inline(always)]
-    pub(super) fn raw_wire_bytes(&self) -> &[u8] {
-        match &self.wire_compressed {
-            Some(buffer) => buffer,
-            None => &self.data[..self.byte_offsets[self.count()] as usize],
-        }
+        matches!(
+            self.wire_state,
+            AnchorWireState::Compressed(_)
+                | AnchorWireState::FrontCoded {
+                    wire_compressed: true,
+                    ..
+                }
+        )
     }
 
     /// Total uncompressed anchor bytes (`offsets[count]`).

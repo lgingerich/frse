@@ -158,7 +158,7 @@ impl FrseBlock {
     ///
     /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(row_count / 64)`
     /// words.
-    pub fn filter_lt(
+    pub(in crate::block) fn filter_lt_impl(
         &self,
         bound: &[u8],
         selection_mask: Option<&[u64]>,
@@ -181,7 +181,7 @@ impl FrseBlock {
     ///
     /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(row_count / 64)`
     /// words.
-    pub fn filter_le(
+    pub(in crate::block) fn filter_le_impl(
         &self,
         bound: &[u8],
         selection_mask: Option<&[u64]>,
@@ -204,7 +204,7 @@ impl FrseBlock {
     ///
     /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(row_count / 64)`
     /// words.
-    pub fn filter_gt(
+    pub(in crate::block) fn filter_gt_impl(
         &self,
         bound: &[u8],
         selection_mask: Option<&[u64]>,
@@ -227,7 +227,7 @@ impl FrseBlock {
     ///
     /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(row_count / 64)`
     /// words.
-    pub fn filter_ge(
+    pub(in crate::block) fn filter_ge_impl(
         &self,
         bound: &[u8],
         selection_mask: Option<&[u64]>,
@@ -251,7 +251,7 @@ impl FrseBlock {
     ///
     /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(row_count / 64)`
     /// words.
-    pub fn filter_between(
+    pub(in crate::block) fn filter_between_impl(
         &self,
         lower: Bound<&[u8]>,
         upper: Bound<&[u8]>,
@@ -267,7 +267,7 @@ impl FrseBlock {
         if let (Bound::Included(low), Bound::Included(high)) = (lower, upper)
             && low == high
         {
-            return self.filter_eq(low, selection_mask, output_bitmap);
+            return self.filter_eq_impl(low, selection_mask, output_bitmap);
         }
         // O(1) zone-map reject if the bounds are already cached (they are never on the wire).
         if let Some((value_min, value_max)) = self.cached_zone_map_bounds()
@@ -321,11 +321,11 @@ impl FrseBlock {
             match op {
                 RangeOp::Lt => {}
                 RangeOp::Le => {
-                    self.filter_eq(b"", selection_mask, output_bitmap)?;
+                    self.filter_eq_impl(b"", selection_mask, output_bitmap)?;
                 }
                 RangeOp::Ge => active_rows.fill(output_bitmap),
                 RangeOp::Gt => {
-                    self.filter_ne(b"", selection_mask, output_bitmap)?;
+                    self.filter_ne_impl(b"", selection_mask, output_bitmap)?;
                 }
             }
             return Ok(());

@@ -772,8 +772,15 @@ fn id_bit_width(id_count: usize) -> u8 {
     narrow(bit_width)
 }
 
+/// Fixed header + 2-bit group-kind table wire bytes for sparse-mode `MiniBlockIds`:
+/// `bit_width (1) + group_count (4) + kind_table (ceil(group_count / 4)) + packed_len (4)`.
 #[inline]
-const fn packed_group_bytes(group_row_count: usize, bit_width: usize) -> usize {
+pub(crate) const fn sparse_wire_header_bytes(group_count: usize) -> usize {
+    size_of::<u8>() + size_of::<u32>() + group_count.div_ceil(4) + size_of::<u32>()
+}
+
+#[inline]
+pub(crate) const fn packed_group_bytes(group_row_count: usize, bit_width: usize) -> usize {
     assert!(
         group_row_count <= MINI_BLOCK_ROWS,
         "a packed group or exception list holds at most one group of rows"
@@ -796,8 +803,12 @@ pub(crate) const fn id_byte_width(bit_width: usize) -> usize {
 }
 
 #[inline]
-const fn sparse_group_wire_len(exception_count: usize, width: usize, id_bytes: usize) -> usize {
-    id_bytes + 8 + packed_group_bytes(exception_count, width)
+pub(crate) const fn sparse_group_wire_len(
+    exception_count: usize,
+    width: usize,
+    id_bytes: usize,
+) -> usize {
+    id_bytes + size_of::<u64>() + packed_group_bytes(exception_count, width)
 }
 
 #[inline]

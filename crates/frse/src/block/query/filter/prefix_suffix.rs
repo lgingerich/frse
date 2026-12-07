@@ -22,7 +22,7 @@ use crate::codecs::symbol::{
 use crate::errors::RowError;
 use crate::util::bitmap::{ActiveRows, BITMAP_WORD_BITS, set_bit};
 use crate::util::bytes::{lcp_len, next_prefix_upper_bound};
-use crate::util::scratch::{BOUND_SCRATCH, PACKED_NEEDLE_SCRATCH, with_scratch};
+use crate::util::scratch::{with_query_scratch, with_scratch};
 
 impl FrseBlock {
     /// Vectorized compressed-domain prefix filter (`row.starts_with(prefix)`) with optional
@@ -32,7 +32,7 @@ impl FrseBlock {
     ///
     /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(row_count / 64)`
     /// words.
-    pub fn filter_starts_with(
+    pub(in crate::block) fn filter_starts_with_impl(
         &self,
         prefix_needle: &[u8],
         selection_mask: Option<&[u64]>,
@@ -47,14 +47,17 @@ impl FrseBlock {
         }
         let (prefix, row_out_offsets, residuals) = match &self.data {
             BlockData::WholeDictionary { anchors, ids, .. } => {
-                let id_range = with_scratch(&BOUND_SCRATCH, |bound_buffer| {
-                    let upper = next_prefix_upper_bound(prefix_needle, bound_buffer);
-                    anchor_id_range(
-                        anchors,
-                        Bound::Included(prefix_needle),
-                        upper.map_or(Bound::Unbounded, Bound::Excluded),
-                    )
-                });
+                let id_range = with_query_scratch(
+                    |scratch| &scratch.bound,
+                    |bound_buffer| {
+                        let upper = next_prefix_upper_bound(prefix_needle, bound_buffer);
+                        anchor_id_range(
+                            anchors,
+                            Bound::Included(prefix_needle),
+                            upper.map_or(Bound::Unbounded, Bound::Excluded),
+                        )
+                    },
+                );
                 filter_id_range_whole_dictionary(
                     ids,
                     anchors.count(),
@@ -279,32 +282,35 @@ impl FrseBlock {
             // Floor: whole 4-digit groups pack into 3 bytes; the tail is compared separately.
             let full_bytes = (needle_len / 4) * 3;
             let tail_start = needle_len & !3;
-            with_scratch(&PACKED_NEEDLE_SCRATCH, |packed_prefix| {
-                packed_prefix.clear();
-                alphabet.encode(prefix_needle, packed_prefix);
-                active_rows.for_each(|row_index| {
-                    let (payload_start, payload_end) = (
-                        byte_offsets[row_index] as usize,
-                        byte_offsets[row_index + 1] as usize,
-                    );
-                    if row_len(row_out_offsets, row_index) < needle_len
-                        || payload_start == payload_end
-                    {
-                        return;
-                    }
-                    let compressed = &payload[payload_start..payload_end];
-                    if (compressed[0] & RADIX64_DIGIT_MASK) != first_digit
-                        || compressed[..full_bytes] != packed_prefix[..full_bytes]
-                    {
-                        return;
-                    }
-                    if (tail_start..needle_len).all(|byte_index| {
-                        alphabet.byte_at(compressed, byte_index) == prefix_needle[byte_index]
-                    }) {
-                        set_bit(output_bitmap, row_index);
-                    }
-                });
-            });
+            with_query_scratch(
+                |scratch| &scratch.packed_needle,
+                |packed_prefix| {
+                    packed_prefix.clear();
+                    alphabet.encode(prefix_needle, packed_prefix);
+                    active_rows.for_each(|row_index| {
+                        let (payload_start, payload_end) = (
+                            byte_offsets[row_index] as usize,
+                            byte_offsets[row_index + 1] as usize,
+                        );
+                        if row_len(row_out_offsets, row_index) < needle_len
+                            || payload_start == payload_end
+                        {
+                            return;
+                        }
+                        let compressed = &payload[payload_start..payload_end];
+                        if (compressed[0] & RADIX64_DIGIT_MASK) != first_digit
+                            || compressed[..full_bytes] != packed_prefix[..full_bytes]
+                        {
+                            return;
+                        }
+                        if (tail_start..needle_len).all(|byte_index| {
+                            alphabet.byte_at(compressed, byte_index) == prefix_needle[byte_index]
+                        }) {
+                            set_bit(output_bitmap, row_index);
+                        }
+                    });
+                },
+            );
         }
         patch_filter_exceptions(exceptions, active_rows, output_bitmap, |raw| {
             raw.starts_with(prefix_needle)
@@ -319,7 +325,7 @@ impl FrseBlock {
     ///
     /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(row_count / 64)`
     /// words.
-    pub fn filter_ends_with(
+    pub(in crate::block) fn filter_ends_with_impl(
         &self,
         suffix_needle: &[u8],
         selection_mask: Option<&[u64]>,
@@ -668,31 +674,35 @@ fn filter_starts_with_direct_nibble16(
         let first_nibble = alphabet.inverse()[usize::from(prefix_needle[0])];
         // Floor: an odd prefix ends in a half byte, compared separately.
         let full_bytes = needle_len / 2;
-        with_scratch(&PACKED_NEEDLE_SCRATCH, |packed_prefix| {
-            packed_prefix.clear();
-            alphabet.encode(prefix_needle, packed_prefix);
-            active_rows.for_each(|row_index| {
-                let (payload_start, payload_end) = (
-                    byte_offsets[row_index] as usize,
-                    byte_offsets[row_index + 1] as usize,
-                );
-                if row_len(row_out_offsets, row_index) < needle_len || payload_start == payload_end
-                {
-                    return;
-                }
-                let compressed = &payload[payload_start..payload_end];
-                // Deliberate short-circuit: the first nibble rejects most rows before the
-                // whole-byte compare, and an odd needle then checks its last nibble.
-                if (compressed[0] & NIBBLE_DIGIT_MASK) == first_nibble
-                    && compressed[..full_bytes] == packed_prefix[..full_bytes]
-                    && (needle_len & 1 == 0
-                        || (compressed[full_bytes] & NIBBLE_DIGIT_MASK)
-                            == (packed_prefix[full_bytes] & NIBBLE_DIGIT_MASK))
-                {
-                    set_bit(output_bitmap, row_index);
-                }
-            });
-        });
+        with_query_scratch(
+            |scratch| &scratch.packed_needle,
+            |packed_prefix| {
+                packed_prefix.clear();
+                alphabet.encode(prefix_needle, packed_prefix);
+                active_rows.for_each(|row_index| {
+                    let (payload_start, payload_end) = (
+                        byte_offsets[row_index] as usize,
+                        byte_offsets[row_index + 1] as usize,
+                    );
+                    if row_len(row_out_offsets, row_index) < needle_len
+                        || payload_start == payload_end
+                    {
+                        return;
+                    }
+                    let compressed = &payload[payload_start..payload_end];
+                    // Deliberate short-circuit: the first nibble rejects most rows before the
+                    // whole-byte compare, and an odd needle then checks its last nibble.
+                    if (compressed[0] & NIBBLE_DIGIT_MASK) == first_nibble
+                        && compressed[..full_bytes] == packed_prefix[..full_bytes]
+                        && (needle_len & 1 == 0
+                            || (compressed[full_bytes] & NIBBLE_DIGIT_MASK)
+                                == (packed_prefix[full_bytes] & NIBBLE_DIGIT_MASK))
+                    {
+                        set_bit(output_bitmap, row_index);
+                    }
+                });
+            },
+        );
     }
     patch_filter_exceptions(exceptions.as_deref(), active_rows, output_bitmap, |raw| {
         raw.starts_with(prefix_needle)

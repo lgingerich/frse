@@ -91,7 +91,7 @@ impl FrseBlock {
     /// # Panics
     /// Panics only if an internal invariant is broken, which is a bug in this crate; never on
     /// caller input (a short mask returns an error).
-    pub fn filter_is_null(
+    pub(in crate::block) fn filter_is_null_impl(
         &self,
         selection_mask: Option<&[u64]>,
         output_bitmap: &mut Vec<u64>,
@@ -131,7 +131,7 @@ impl FrseBlock {
     ///
     /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(row_count / 64)`
     /// words.
-    pub fn filter_is_not_null(
+    pub(in crate::block) fn filter_is_not_null_impl(
         &self,
         selection_mask: Option<&[u64]>,
         output_bitmap: &mut Vec<u64>,
@@ -158,7 +158,7 @@ impl FrseBlock {
     ///
     /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(row_count / 64)`
     /// words.
-    pub fn filter_with_collation<C: Collation>(
+    pub(in crate::block) fn filter_with_collation_impl<C: Collation>(
         &self,
         operator: CompareOp,
         bound: &[u8],
@@ -166,7 +166,7 @@ impl FrseBlock {
         selection_mask: Option<&[u64]>,
         output_bitmap: &mut Vec<u64>,
     ) -> Result<(), RowError> {
-        self.filter_predicate(selection_mask, output_bitmap, |row| match operator {
+        self.filter_predicate_impl(selection_mask, output_bitmap, |row| match operator {
             CompareOp::Eq => collation.eq(row, bound),
             CompareOp::Ne => !collation.eq(row, bound),
             _ => operator.matches(collation.compare(row, bound)),
@@ -180,7 +180,7 @@ impl FrseBlock {
     ///
     /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(row_count / 64)`
     /// words.
-    pub fn filter_predicate<F>(
+    pub(in crate::block) fn filter_predicate_impl<F>(
         &self,
         selection_mask: Option<&[u64]>,
         output_bitmap: &mut Vec<u64>,

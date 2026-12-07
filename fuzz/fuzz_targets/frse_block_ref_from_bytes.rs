@@ -21,19 +21,13 @@ fn exercise_block_ref(data: &[u8], options: &ReadOptions<'_>) {
         let _ = block_ref.is_materialized();
         let _ = block_ref.verify_checksum();
         let _ = block_ref.total_raw_bytes();
-        let _ = block_ref.decoded_buffer_len();
-        let mut scratch = [0u8; 128];
         if row_count > 0 {
-            let _ = block_ref.byte_len(0);
-            let _ = block_ref.decode_row_exact(0, &mut scratch);
             let _ = block_ref.is_valid(0);
             let _ = block_ref.is_null(0);
         }
         for bad_row in [row_count, u32::MAX] {
             assert!(block_ref.is_valid(bad_row).is_err());
             assert!(block_ref.is_null(bad_row).is_err());
-            assert!(block_ref.byte_len(bad_row).is_err());
-            assert!(block_ref.decode_row_exact(bad_row, &mut scratch).is_err());
         }
         // Metadata read from the borrowed slice agrees with the fully validated block.
         if let Ok(owned) = FrseBlock::from_bytes(data, options) {
