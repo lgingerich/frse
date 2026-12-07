@@ -16,3 +16,10 @@ frse = { path = "../frse" }
 
 [lints]
 workspace = true
+
+# Benchmark CLI, run with `cargo bench -p frse-arrow --bench arrow [-- --block-kb N]`.
+# `test = false` keeps `cargo test --all-targets` from running it.
+[[bench]]
+name = "arrow"
+harness = false
+test = false

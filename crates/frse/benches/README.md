@@ -37,6 +37,12 @@ cargo bench --bench frse -- configs
 cargo bench --bench frse -- apis
 cargo bench --bench frse -- apis --block-kb 4
 
+# frse-arrow (crates/frse-arrow/benches/arrow.rs): encode_arrow, decode_all, and every
+# FrseBlockArrowExt decode (binary/string/view/dictionary arrays, range and take) on the same
+# 8 synthetic regimes. `-` marks a decode the regime can't do (non-UTF-8 rows, no dictionary).
+cargo bench -p frse-arrow --bench arrow
+cargo bench -p frse-arrow --bench arrow -- --block-kb 4
+
 # Run official_synth, queries, configs, and apis in sequence
 cargo bench --bench frse -- all
 ```
