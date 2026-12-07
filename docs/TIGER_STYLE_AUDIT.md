@@ -85,28 +85,34 @@ removed or flipped to positive `if`/`else` were offset by new early-return guard
 predicates (`if !any_candidate`, `if !byte_allowed`, `if !(range).contains(..)`). The remaining
 compound `if` lines are 2-term guards, commented short-circuit bounds checks or prefilters, and
 commented hot-path guards kept as they are (radix nibble SIMD tails, mini-block word path).
+"After P9" is `main` after the Phase 9 commits (through the tracker commit), measured the same
+way. The shadowing row counts warnings by lint name (`shadow_unrelated` / `shadow_reuse`) in
+`--lib` code; the same count is 6 / 65 at the pre-P9 commit `0d27bb8`, and `--all-targets`
+`shadow_unrelated` went 38 -> 0 (P9.05). The function-length count was not re-measured after P7;
+the six functions over 70 lines came back after P7 and were already there at `0d27bb8` (P7.05).
+`if !` is up 2 from `needle_len > 0` becoming `!needle.is_empty()`.
 
-| Metric | Baseline | After P1 | After P2 | After P3 | After P4 | After P5 | After P6 | After P7 | After P8 | Target | How to measure |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
-| Runtime asserts in library code | 6 (5 debug-only) | 22 (6 debug-only) + 11 `.expect` | 136 (4 debug-only) + 19 `.expect` | 149 (4 debug-only) + 30 `.expect` | — | — | — | 463 (3 debug-only) + 35 `.expect` | — | ≥ 2 × non-trivial fn count, on average | `grep -rcE '\b(debug_)?assert(_eq\|_ne)?!'`, excluding test modules |
-| Library functions | 758 | — | — | — | — | — | — | — | — | — | |
-| Functions over 70 lines | 68 | 57 | 61 | 61 | — | — | 56 | 0 | — | 0 | `CLIPPY_CONF_DIR=.clippy-strict cargo clippy -p frse -p frse-arrow --lib -- -W clippy::too_many_lines` |
-| Functions with ≥ 7 parameters | 26 | 43 | 43 | 43 | — | — | 0 | 0 | — | 0 | `CLIPPY_CONF_DIR=.clippy-strict cargo clippy -p frse -p frse-arrow --lib -- -W clippy::too_many_arguments` |
-| Structs with `usize` fields | 25 | — (P4.01) | — | — | 0 | — | 2 (P4.10) | 0 | — | 0 | P4.01 list |
-| Possibly truncating, wrapping, or sign-losing casts | 269 | 266 | 261 | 260 | 0 | — | 0 | — | — | 0 | `cargo clippy -p frse -p frse-arrow --lib -- -W clippy::cast_possible_truncation -W clippy::cast_possible_wrap -W clippy::cast_sign_loss` |
-| Integer divisions without stated intent | 57 | 57 | — | — | 62 (audited) | — | — | — | — | 0 (audited in P4.03) | `-W clippy::integer_division` |
-| Shadowed bindings (`unrelated` / `reuse`) | 6 / 44 | 6 / 47 | — | — | — | — | — | — | — | 0 / confusing sites cleaned | `-W clippy::shadow_unrelated` (`-W clippy::shadow_reuse` for audit only) |
-| `if` lines with `&&` or `\|\|` | 185 | 186 | — | — | — | — | — | — | 124 | Only commented short-circuit bounds checks or simple 2-term guards | P8 table |
-| `else if` | 75 | 75 | 76 | 76 | — | — | — | — | 46 | Every chain ends in a considered `else` (or `match`) | P8 table |
-| `if !` | 105 | 105 | — | — | — | — | — | — | 100 | Early-return guards and justified checks only | P8 table |
-| `saturating_*` calls | 37 | 37 | 36 | 11 (all commented) | — | — | — | — | — | Each one commented, or 0 | P3 list |
-| `unwrap_or*` / `.ok()` / `let _ =` | 40 | 33 | 32 | 23 (all commented or `?`) | — | — | — | — | — | Each one commented, or 0 | P3 list |
-| Bare `unreachable!()` (no message) | 22 | 22 | 0 | 0 | — | — | 0 | — | — | 0 | `grep -rn 'unreachable!()'` |
-| Lines over 100 columns (library) | 112 (99 comments, 13 code) | 107 | 108 | 106 | — | 84 | 82 | — | — | 0 | `awk 'length > 100'` |
-| Lines over 100 columns (tests) | 71 | 71 | 71 | 71 | — | 70 | 70 | — | — | 0 | Same |
-| Qualifier-first `max_*`/`min_*` identifiers | 50 | 48 | — | — | — | 4 (all wire-spec `max_len` in `detail:` strings) | — | — | — | 0 | `grep -oE '\b(max\|min)_[a-z0-9_]+'` |
-| Qualifier-first `MAX_*`/`MIN_*` constants | 15 | 15 | 16 | 16 | — | 0 (the regex reports 16, all `SYMBOLS_MAX_RANGE` / `SYMBOLS_MAX_DEFAULT`) | — | — | — | 0 | `grep -oE '\b[A-Z0-9_]*(MAX\|MIN)_[A-Z0-9_]+'` |
-| `#[allow(..)]` in library code | 3 | 3 | 3 | 3 | 4 | 5 (unchanged; the command counts 5 at `0e97642`) | 5 | 2 | — | 0 | `grep -rn '#\[allow'` |
+| Metric | Baseline | After P1 | After P2 | After P3 | After P4 | After P5 | After P6 | After P7 | After P8 | After P9 | Target | How to measure |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| Runtime asserts in library code | 6 (5 debug-only) | 22 (6 debug-only) + 11 `.expect` | 136 (4 debug-only) + 19 `.expect` | 149 (4 debug-only) + 30 `.expect` | — | — | — | 463 (3 debug-only) + 35 `.expect` | — | — | ≥ 2 × non-trivial fn count, on average | `grep -rcE '\b(debug_)?assert(_eq\|_ne)?!'`, excluding test modules |
+| Library functions | 758 | — | — | — | — | — | — | — | — | — | — | |
+| Functions over 70 lines | 68 | 57 | 61 | 61 | — | — | 56 | 0 | — | 6 (P7.05) | 0 | `CLIPPY_CONF_DIR=.clippy-strict cargo clippy -p frse -p frse-arrow --lib -- -W clippy::too_many_lines` |
+| Functions with ≥ 7 parameters | 26 | 43 | 43 | 43 | — | — | 0 | 0 | — | 0 | 0 | `CLIPPY_CONF_DIR=.clippy-strict cargo clippy -p frse -p frse-arrow --lib -- -W clippy::too_many_arguments` |
+| Structs with `usize` fields | 25 | — (P4.01) | — | — | 0 | — | 2 (P4.10) | 0 | — | — | 0 | P4.01 list |
+| Possibly truncating, wrapping, or sign-losing casts | 269 | 266 | 261 | 260 | 0 | — | 0 | — | — | 0 | 0 | `cargo clippy -p frse -p frse-arrow --lib -- -W clippy::cast_possible_truncation -W clippy::cast_possible_wrap -W clippy::cast_sign_loss` |
+| Integer divisions without stated intent | 57 | 57 | — | — | 62 (audited) | — | — | — | — | — | 0 (audited in P4.03) | `-W clippy::integer_division` |
+| Shadowed bindings (`unrelated` / `reuse`) | 6 / 44 | 6 / 47 | — | — | — | — | — | — | — | 0 / 44 | 0 / confusing sites cleaned | `-W clippy::shadow_unrelated` (`-W clippy::shadow_reuse` for audit only) |
+| `if` lines with `&&` or `\|\|` | 185 | 186 | — | — | — | — | — | — | 124 | 124 | Only commented short-circuit bounds checks or simple 2-term guards | P8 table |
+| `else if` | 75 | 75 | 76 | 76 | — | — | — | — | 46 | 46 | Every chain ends in a considered `else` (or `match`) | P8 table |
+| `if !` | 105 | 105 | — | — | — | — | — | — | 100 | 102 | Early-return guards and justified checks only | P8 table |
+| `saturating_*` calls | 37 | 37 | 36 | 11 (all commented) | — | — | — | — | — | — | Each one commented, or 0 | P3 list |
+| `unwrap_or*` / `.ok()` / `let _ =` | 40 | 33 | 32 | 23 (all commented or `?`) | — | — | — | — | — | — | Each one commented, or 0 | P3 list |
+| Bare `unreachable!()` (no message) | 22 | 22 | 0 | 0 | — | — | 0 | — | — | 0 | 0 | `grep -rn 'unreachable!()'` |
+| Lines over 100 columns (library) | 112 (99 comments, 13 code) | 107 | 108 | 106 | — | 84 | 82 | — | — | — | 0 | `awk 'length > 100'` |
+| Lines over 100 columns (tests) | 71 | 71 | 71 | 71 | — | 70 | 70 | — | — | — | 0 | Same |
+| Qualifier-first `max_*`/`min_*` identifiers | 50 | 48 | — | — | — | 4 (all wire-spec `max_len` in `detail:` strings) | — | — | — | — | 0 | `grep -oE '\b(max\|min)_[a-z0-9_]+'` |
+| Qualifier-first `MAX_*`/`MIN_*` constants | 15 | 15 | 16 | 16 | — | 0 (the regex reports 16, all `SYMBOLS_MAX_RANGE` / `SYMBOLS_MAX_DEFAULT`) | — | — | — | — | 0 | `grep -oE '\b[A-Z0-9_]*(MAX\|MIN)_[A-Z0-9_]+'` |
+| `#[allow(..)]` in library code | 3 | 3 | 3 | 3 | 4 | 5 (unchanged; the command counts 5 at `0e97642`) | 5 | 2 | — | — | 0 | `grep -rn '#\[allow'` |
 
 ---
 
@@ -777,6 +783,8 @@ Tick each file when every site in it is resolved.
   +151% faster on the PrefixDictionary regimes. Still open: the U12 quad counter, and
   `1_LowCardEnums` `lt` (`filter_id_range_whole_dictionary`), which flipped between ~66 and ~72
   GB/s with unrelated edits all through Phase 6 (`#[inline(never)]` did not pin it).
+  P9.03 found the same function's `starts_with` cell (`1_LowCardEnums` `sw`) flipping from ~3,980
+  to ~3,240 GB/s when only `framed.rs`'s batched prefix decoder changed.
 - [x] **P4.09** (Finding, API) `ArrowByteArray::null_buffer` duplicates `Array::nulls` now that
   `Array` is a supertrait (P4.01). Drop it from the sealed trait and call `Array::nulls`. (9b88787)
 - [x] **P4.10** (Finding) Structs with `usize` fields that P4.01 missed: `WholeDictionaryPrefilter`
@@ -1156,6 +1164,13 @@ P9 scope issues, and P5 names. Tick it when it is ≤ 70 lines.
 - [x] **P7.04** Split functions over 70 lines in `codecs/*` and `util/*` (also remove
   `#[allow(clippy::type_complexity)]` at `codecs/symbol/wire.rs:123` by naming the type). (0d82b8f)
   `WireSlices` names the type. No function in frse or frse-arrow is over 70 lines.
+- [ ] **P7.05** (Finding) Commits after P7 (Phase 8, P6.14-P6.15) pushed six functions back over
+  70 lines (`.clippy-strict` command; CI's `clippy.toml` allows 120 until P14.01):
+  `unpack_group_checked` 82 (`util/wire.rs`), `read_prefix_frame` 73 (`block/wire.rs`),
+  `deduplicate_whole_dictionary_rows` 72 (`block/encode/anchor.rs`), `filter_starts_with_prefix`
+  71 (`block/query/filter/prefix_suffix.rs`), `decode_prefix_symbol_batched` 71
+  (`block/decode/framed.rs`; layout-sensitive, see P9.03), and `symbol_streams_eq` 71
+  (`codecs/symbol/query.rs`). Split them before P14.01 lowers the threshold.
 
 Full baseline checklist (68 functions):
 
@@ -1340,7 +1355,7 @@ Rules:
 
 *Suggested commits: 1–2 commits (P9.01–P9.04).*
 
-- [ ] **P9.01** Shadowing: fix all 6 `shadow_unrelated` clippy hits (enforced in P14) and clean up
+- [x] **P9.01** Shadowing: fix all 6 `shadow_unrelated` clippy hits (enforced in P14) and clean up
   confusing or re-typed `shadow_reuse` sites (44 baseline hits; idiomatic clear rebinds may stay).
   Known sites: `block/mod.rs:241`; `block/radix_residual.rs:252-253` (re-typed `packed_len`/`total_len`);
   `block/encode/anchor.rs:497-498`; `block/encode/mod.rs:74, 104`; `let row_id = row_id as usize;`
@@ -1348,28 +1363,60 @@ Rules:
   indexing helpers); `codecs/symbol/train.rs:355/358` (`sym_scratch`); `codecs/symbol/encode.rs:174/183`
   (`lut`); `util/crc32c.rs:8/26` (`byte_idx`); `util/wire.rs:1116` (`lane`); `block/decode/columnar.rs:87`
   (`mut row_pos`); `frse-arrow/lib.rs:368/385` (`raw_views`, `buffers`).
-- [ ] **P9.02** Aliases and duplicated state.
-  - [ ] `let x_len = x.len()` alongside repeated `x.len()`: `codecs/symbol/encode.rs:223, 249`;
+  (dd15074) The 6 library `shadow_unrelated` hits are gone, by a rename or by removing the first
+  binding (`decode_packed_groups4` borrows `quarters` in place; the training split is built inside
+  its collector); with P9.05, `--all-targets` has 0 too. `shadow_reuse` went 65 -> 44 (P6-P8
+  destructures had grown it from 47). Re-typed or far-from-origin rebinds got their own names:
+  `row_index` for a widened `row_id` (the four known sites; the helpers keep taking `usize`, as
+  `eq`/`byte_len` already called them), `dictionary_index`, `row_range` (`decode_range`),
+  `row_bounds` (`make_quarters`), `anchor_start`, the bucket bounds, `new_total` (`add_row_len`);
+  `encode_source` maps `options.scratch` once and matches on `select_anchor_mode` directly. Kept as
+  idiomatic: `let Some(x) = x else`, enum payload bindings (`Bound::Included(bound)`), borrowed
+  views right after a destructure (`let payload = payload.as_slice()`, 24 in the filter scans and
+  one in `framed.rs`), checked or normalized values (`checked_code`, the `hash` 0 -> 1 remap,
+  `u32::try_from`), and the `rows` that `encode_whole_dictionary` hands back on failure. The other
+  known sites (`radix_residual.rs`, `crc32c.rs`, `lane`, `row_pos`, frse-arrow) no longer shadow.
+- [x] **P9.02** Aliases and duplicated state. (dd15074)
+  - [x] `let x_len = x.len()` alongside repeated `x.len()`: `codecs/symbol/encode.rs:223, 249`;
     `codecs/symbol/train.rs:238`; `block/decode/mod.rs:121` (`num_rows` alongside `self.num_rows` at `:128`);
     `block/query/filter/compare.rs:373` (`bound_len` in one arm, with `bound.len()` ×6 in the other,
     `:318-332`); `block/query/filter/eq.rs:96` (`needle_len`); `block/encode/select.rs:292` (`sampled_slots`);
     `block/wire.rs:609-610`; `frse-arrow/lib.rs:444, 556` (`row_count()` vs `num_rows`), `:338-343`
     (`range.clone()` ×3), `:601, 604` (`len.div_ceil(8)` computed twice).
-  - [ ] Three names for the same `N - 1` mask: `codecs/symbol/decode.rs:383-384, 531-532`; `codecs/symbol/query.rs:206-208`.
-  - [ ] `codecs/symbol/wire.rs:221-229`: `num_rows` is passed alongside `offsets`, which already has
-    `num_rows + 1` entries. Drop the parameter, or assert they agree.
+    All `source_len`s, all five `needle_len`s in `eq.rs`, `bound_len`, and `sampled_slots` are gone;
+    `decode_all_into_impl` tests its `row_count` local; `read_framed_body` drops `flags` and keeps
+    `row_count`, the one widening of `header.row_count`. frse-arrow: the `row_count()`/`num_rows`
+    pair went with 6d5303d; the validity closures take `range` by move (one clone left per call,
+    for `decode_range`); `extract_arrow_validity` computes `byte_len` once.
+  - [x] Three names for the same `N - 1` mask: `codecs/symbol/decode.rs:383-384, 531-532`; `codecs/symbol/query.rs:206-208`.
+    One `mask = N - 1` per tier; the code words widen to `usize` before masking.
+  - [x] `codecs/symbol/wire.rs:221-229`: `num_rows` is passed alongside `offsets`, which already has
+    `num_rows + 1` entries. Drop the parameter, or assert they agree. `validate_rows_stream`
+    asserts they agree (637e88c); kept as a pair assertion against the caller's layout.
   - `block/encode/select.rs:813` (covered by P1.22).
-- [ ] **P9.03** Too many variables in scope: in `block/decode/framed.rs:957-998` (and the copy at
+- [x] **P9.03** Too many variables in scope: in `block/decode/framed.rs:957-998` (and the copy at
   `:1272-1313`), 12 parallel locals (`safe_endN`, `curN`, `rowN`, `posN`) are in scope at once. Use a
-  per-quarter state struct array `[QuarterState; 4]`.
-- [ ] **P9.04** Values computed or checked far from their use (the place-of-check to place-of-use gap):
-  - [ ] `block/block_ref.rs:451` `len() - 4` relies on the constructor check and duplicates
-    `parse_header_and_verify_checksum` (`block/wire.rs:258-266`). Reuse that function.
-  - [ ] `block/encode/select.rs:485` `raw_full` is computed before the early-return guard at `:486`.
-  - [ ] `codecs/mini_block.rs:977` `full_power_of_two` is first used 33 lines later.
-  - [ ] `frse-arrow/lib.rs:362 → 380` and `:439 → 456`: `dict_bytes` is length-checked about 18 lines
-    before its use.
-  - [ ] (`block/wire.rs:596, 1018-1019` are in P2.05.)
+  per-quarter state struct array `[QuarterState; 4]`. (6d2c8c9) `decode_prefix_rows_four_quarter`
+  keeps per-lane arrays (`safe_ends`, `rows`, `offsets`, `cursors`) and one lane loop; arrays rather
+  than a struct because the state is `usize`, which struct fields may not hold. Bench neutral
+  (geomean -0.01%). The copy in `decode_prefix_symbol_batched` keeps its 12 locals with a comment:
+  the same change there cost `1_LowCardEnums` `starts_with` 16-18% (three A/B runs) and `lt` 4-8%
+  across regimes through code layout (see P4.08).
+- [x] **P9.04** Values computed or checked far from their use (the place-of-check to place-of-use gap):
+  - [x] `block/block_ref.rs:451` `len() - 4` relies on the constructor check and duplicates
+    `parse_header_and_verify_checksum` (`block/wire.rs:258-266`). Reuse that function. (dd15074)
+  - [x] `block/encode/select.rs:485` `raw_full` is computed before the early-return guard at `:486`.
+    (dd15074) Also `flat` is now built only where it is encoded, after the early return.
+  - [x] `codecs/mini_block.rs:977` `full_power_of_two` is first used 33 lines later. (6d5303d; the
+    name is gone with the P6.07 dedupe.)
+  - [x] `frse-arrow/lib.rs:362 → 380` and `:439 → 456`: `dict_bytes` is length-checked about 18 lines
+    before its use. (6d5303d; `dictionary_view_parts` checks and uses it together.)
+  - (`block/wire.rs:596, 1018-1019` are in P2.05.)
+- [x] **P9.05** (Finding) `shadow_unrelated` outside the audited library code: 32 hits in library
+  test modules (`codecs/mini_block.rs`, `codecs/symbol/wire.rs`, `util/wire.rs`), integration
+  tests (`wire_golden.rs`, `wire_safety.rs`), and the bench harness (`benches/frse/main.rs`), which
+  would fail P14.01 once the lint is on workspace-wide. (dd15074) Single-use readers are inlined,
+  repeated test buffers get per-case names, and the bench timing loops are scoped blocks.
 
 ## Phase 10: Allocation on hot paths
 
