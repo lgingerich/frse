@@ -439,14 +439,14 @@ fn compute_zone_map_direct_raw(
             entry_max = Some((span, row_slice));
         }
     }
-    let (min, min_slice) = entry_min?;
-    let (max, max_slice) = entry_max?;
+    let (span_min, row_min) = entry_min?;
+    let (span_max, row_max) = entry_max?;
     assert!(
-        min_slice <= max_slice,
-        "min and max are the least and greatest of the same rows"
+        row_min <= row_max,
+        "row_min and row_max are the least and greatest of the same rows"
     );
     Some(ZoneMapCache::RawSpans {
-        min: narrow(min.0)..narrow(min.1),
-        max: narrow(max.0)..narrow(max.1),
+        min: narrow(span_min.0)..narrow(span_min.1),
+        max: narrow(span_max.0)..narrow(span_max.1),
     })
 }
