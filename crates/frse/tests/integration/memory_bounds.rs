@@ -5,8 +5,8 @@
 use std::ops::Bound;
 
 use frse::{
-    AnchorMode, CodecConfig, CodecError, CodecScratch, DecodeLimits, EncodeOptions, FrseBlock,
-    FrseBlockRef, FrseCodec, ReadOptions, ResidualMode, RowError, SeedDictionary,
+    AnchorMode, CodecConfig, CodecError, CodecScratch, EncodeOptions, FrseBlock, FrseBlockRef,
+    FrseCodec, ReadOptions, ResidualMode, RowError, SeedDictionary,
 };
 
 fn decode_bitmap(bitmap: &[u64], num_rows: usize) -> Vec<bool> {
@@ -712,11 +712,9 @@ fn read_options_and_decode_limits_reject_bombs_and_enforce_boundaries() {
     ));
 
     // Exact boundary succeeds on the same bomb when caller explicitly opts into >= 512 MiB.
-    let exact_ok = ReadOptions::new().with_limits(
-        DecodeLimits::new()
-            .with_rows_max(num_rows)
-            .with_decoded_bytes_max(expected_raw),
-    );
+    let exact_ok = ReadOptions::new()
+        .with_rows_max(num_rows)
+        .with_decoded_bytes_max(expected_raw);
     let parsed_bomb = FrseBlock::from_bytes(&bomb, &exact_ok).unwrap();
     assert_eq!(parsed_bomb.total_raw_bytes(), expected_raw);
 

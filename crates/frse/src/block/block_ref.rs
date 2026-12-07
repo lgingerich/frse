@@ -26,12 +26,47 @@ use super::{AnchorMode, FrseBlock, ResidualMode, WIRE_HEADER_BYTES};
 use crate::codecs::mini_block::MiniBlockIds;
 use crate::codecs::radix::{Alphabet16, Alphabet64, SkeletonTemplate};
 use crate::codecs::symbol::{SeedDictionary, SymbolTable};
-use crate::config::DecodeLimits;
 use crate::errors::{CodecError, RowError};
 use crate::util::bitmap::is_valid_bit;
 use crate::util::wire::{BorrowedPackedU32, WireReader};
 
-/// Zero-copy borrowed view over a serialized `FRSE` block buffer (`&'a [u8]`).
+/// Zero-copy borrowed view over a serialized `FRSE` block buffer (`&'a [u8]`) for `mmap` and
+/// cold-page caches (lower-level API).
+///
+/// Use `FrseBlockRef` when you want to inspect headers, check [`Self::total_raw_bytes`], or run
+/// `O(1)` radix pruning (`might_contain*`) on cold pages without allocating or parsing the full
+/// block. When a page survives pruning, call [`Self::as_block`] (cached once in a [`OnceLock`]) or
+/// [`Self::to_owned_block`] to materialize a [`FrseBlock`] without re-running CRC32C verification.
+///
+/// Two constructors are provided:
+/// - [`Self::from_bytes_checksummed`]: requires and verifies the trailing wire CRC32C checksum,
+///   then opens the page in `O(1) + O(|dictionary|)` without the `O(N)` per-row canonical scan.
+/// - [`Self::from_bytes_trusted`]: skips both CRC32C and the `O(N)` scan for pages already
+///   integrity-verified by the host storage layer (for example, Parquet or Vortex page checksums).
+///
+/// For untrusted bytes without a checksum, use [`FrseBlock::from_bytes`] directly.
+///
+/// # Example
+///
+/// ```
+/// use frse::{CodecConfig, FrseBlockRef, FrseCodec, ReadOptions};
+///
+/// let owned: Vec<String> = (0u64..32)
+///     .map(|i| format!("{:016x}", i.wrapping_mul(0x9E37_79B9_7F4A_7C15)))
+///     .collect();
+/// let rows: Vec<&[u8]> = owned.iter().map(String::as_bytes).collect();
+/// let codec = FrseCodec::with_config(CodecConfig::default().with_checksum(true));
+/// let wire = codec.encode(&rows)?.to_bytes();
+///
+/// let page = FrseBlockRef::from_bytes_checksummed(&wire, &ReadOptions::default())?;
+/// assert!(!page.is_materialized());
+/// assert_eq!(page.total_raw_bytes()?, 32 * 16);
+/// assert!(!page.might_contain(b"not-hex!"));
+///
+/// let block = page.as_block()?;
+/// assert_eq!(block.row_count(), 32);
+/// # Ok::<(), frse::CodecError>(())
+/// ```
 #[derive(Debug)]
 pub struct FrseBlockRef<'a> {
     bytes: &'a [u8],
@@ -43,7 +78,8 @@ pub struct FrseBlockRef<'a> {
     has_checksum: bool,
     external_seed_fingerprint: Option<u128>,
     seed: Option<SeedDictionary>,
-    limits: DecodeLimits,
+    rows_max: u32,
+    decoded_bytes_max: u32,
     metadata: BorrowedMetadata<'a>,
     owned: OnceLock<Result<FrseBlock, CodecError>>,
 }
@@ -54,7 +90,7 @@ impl<'a> FrseBlockRef<'a> {
     ///
     /// Requires the block to carry a trailing CRC32C checksum (`EXT_HAS_CHECKSUM`), returning
     /// [`CodecError::MissingChecksum`] if absent or [`CodecError::ChecksumMismatch`] on corruption.
-    /// Enforces [`DecodeLimits::rows_max`] immediately and retains [`DecodeLimits`] for any
+    /// Enforces [`ReadOptions::rows_max`] immediately and retains the read limits for any
     /// subsequent materialization via [`Self::as_block`] or [`Self::to_owned_block`]. Skips the
     /// `O(N)` per-row canonical validation scan and avoids allocating the symbol dictionary so
     /// metadata, [`Self::total_raw_bytes`], alphabet pruning, and `O(1)` borrowed random access
@@ -71,8 +107,8 @@ impl<'a> FrseBlockRef<'a> {
     /// symbol-dictionary allocation).
     ///
     /// Intended for storage pages already integrity-verified by the caller's page cache or
-    /// filesystem (e.g. Parquet/Vortex page checksums). Enforces [`DecodeLimits::rows_max`]
-    /// immediately and retains [`DecodeLimits`] for any subsequent materialization, while
+    /// filesystem (e.g. Parquet/Vortex page checksums). Enforces [`ReadOptions::rows_max`]
+    /// immediately and retains the read limits for any subsequent materialization, while
     /// skipping full per-row canonical validation until/unless [`Self::as_block`] runs.
     pub fn from_bytes_trusted(
         bytes: &'a [u8],
@@ -96,9 +132,9 @@ impl<'a> FrseBlockRef<'a> {
             body,
             ..
         } = header;
-        if row_count > options.limits.rows_max {
+        if row_count > options.rows_max {
             return Err(CodecError::LimitExceeded {
-                detail: "num_rows exceeds DecodeLimits::rows_max",
+                detail: "num_rows exceeds ReadOptions::rows_max",
             });
         }
         let external_seed = options.external_seed;
@@ -153,7 +189,8 @@ impl<'a> FrseBlockRef<'a> {
             has_checksum,
             external_seed_fingerprint,
             seed: external_seed.cloned(),
-            limits: options.limits,
+            rows_max: options.rows_max,
+            decoded_bytes_max: options.decoded_bytes_max,
             metadata,
             owned: OnceLock::new(),
         })
@@ -382,16 +419,6 @@ impl<'a> FrseBlockRef<'a> {
         self.owned.get().is_some_and(Result::is_ok)
     }
 
-    /// Verify the block's trailing CRC32C checksum on demand.
-    ///
-    /// # Errors
-    /// Returns [`CodecError::MissingChecksum`] if `EXT_HAS_CHECKSUM` is not set, or
-    /// [`CodecError::ChecksumMismatch`] if the checksum fails.
-    pub fn verify_checksum(&self) -> Result<(), CodecError> {
-        ParsedHeader::parse(self.bytes)?.verify_required_checksum()?;
-        Ok(())
-    }
-
     // ============================================================================================
     // BLOCK-LEVEL PRUNING
     // ============================================================================================
@@ -502,7 +529,8 @@ impl<'a> FrseBlockRef<'a> {
     fn materialize_block(&self) -> Result<FrseBlock, CodecError> {
         let options = ReadOptions::new()
             .with_optional_seed(self.seed.as_ref())
-            .with_limits(self.limits);
+            .with_rows_max(self.rows_max)
+            .with_decoded_bytes_max(self.decoded_bytes_max);
         // Integrity was already established at construction (`from_bytes_checksummed` or
         // `from_bytes_trusted`), so skip a redundant CRC32C pass.
         let header = ParsedHeader::parse(self.bytes)?.assume_trusted();

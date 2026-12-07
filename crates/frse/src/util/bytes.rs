@@ -82,18 +82,6 @@ pub(crate) fn coprime_stride(raw_stride: usize) -> usize {
     unreachable!("one of three consecutive odd numbers is coprime to 3 and 5")
 }
 
-/// 64-bit FNV-1a hash of a byte slice.
-#[inline]
-#[must_use]
-pub(crate) fn fnv1a_64(bytes: &[u8]) -> u64 {
-    let mut hash = 0xCBF2_9CE4_8422_2325u64;
-    for &byte in bytes {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01B3);
-    }
-    hash
-}
-
 /// Non-zero 64-bit FNV-1a hash across concatenated byte-slice parts (LSB forced to `1` for
 /// open-addressed hash tables using `0` as the empty-slot sentinel).
 #[inline(always)]

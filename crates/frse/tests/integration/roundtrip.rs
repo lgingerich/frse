@@ -222,13 +222,6 @@ fn verify_reads_and_queries(block: &FrseBlock, rows: &[&[u8]]) {
                     .any(|window| window == rows[row_b]),
             "contains({row_a}, rows[{row_b}])"
         );
-        if rows[row_a] == rows[row_b] {
-            assert_eq!(
-                block.rows().hash(id_a).unwrap(),
-                block.rows().hash(id_b).unwrap(),
-                "hash_row consistency"
-            );
-        }
     }
 }
 
@@ -517,12 +510,6 @@ fn dirty_radix_pfor_exceptions_roundtrip_and_queries() {
                         block.rows().compare(id_a, id_b).unwrap(),
                         Some(rows[row_a].cmp(rows[row_b]))
                     );
-                    if rows[row_a] == rows[row_b] {
-                        assert_eq!(
-                            block.rows().hash(id_a).unwrap(),
-                            block.rows().hash(id_b).unwrap()
-                        );
-                    }
                 }
                 let normal_row = if row_a == 0 { 1 } else { 0 };
                 assert_eq!(
@@ -886,10 +873,6 @@ fn continuous_u12_odd_and_even_token_parity_roundtrip_and_queries() {
             assert!(
                 direct_block.rows().row_eq(row_a, row_b).unwrap(),
                 "Direct U12 row_eq({row_a}, {row_b})"
-            );
-            assert_eq!(
-                direct_block.rows().hash(row_a).unwrap(),
-                direct_block.rows().hash(row_b).unwrap()
             );
         }
     }

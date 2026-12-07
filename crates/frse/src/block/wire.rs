@@ -20,7 +20,9 @@ use super::{
 use crate::codecs::mini_block::{GroupKind, MINI_BLOCK_ROWS, MiniBlockIds, group_row_count};
 use crate::codecs::radix::{Alphabet16, Alphabet64, RadixExceptions, SkeletonTemplate};
 use crate::codecs::symbol::{SeedDictionary, SymbolEncoder, SymbolTable};
-use crate::config::{DECODE_BUFFER_PADDING, DecodeLimits, RESIDUAL_PADDING_BYTES};
+use crate::config::{
+    BLOCK_ROWS_MAX, BLOCK_UNCOMPRESSED_BYTES_MAX, DECODE_BUFFER_PADDING, RESIDUAL_PADDING_BYTES,
+};
 use crate::errors::CodecError;
 use crate::util::bitmap::{BYTE_BIT_MASK, is_valid_bit, validity_word, word_tail_mask};
 use crate::util::bytes::lcp_len;
@@ -35,34 +37,48 @@ use crate::util::{narrow, u64_to_usize};
 /// Options controlling [`FrseBlock::from_bytes`] and [`FrseBlockRef`](crate::FrseBlockRef)
 /// deserialization.
 ///
-/// Bundles an optional external [`SeedDictionary`] with caller-enforced [`DecodeLimits`].
+/// Bundles an optional external [`SeedDictionary`] with caller-enforced row and decoded-byte
+/// ceilings (defaulting to [`BLOCK_ROWS_MAX`] and [`BLOCK_UNCOMPRESSED_BYTES_MAX`]). Supply
+/// tighter limits when reading untrusted wire buffers so high-ratio decompression bombs are
+/// rejected during parsing with [`CodecError::LimitExceeded`] before large output buffers are
+/// allocated.
 ///
 /// ```
-/// use frse::{DecodeLimits, FrseBlock, FrseCodec, ReadOptions};
+/// use frse::{FrseBlock, FrseCodec, ReadOptions};
 ///
 /// let rows: Vec<&[u8]> = vec![b"alpha", b"beta"];
 /// let wire = FrseCodec::default().encode(&rows)?.to_bytes();
 ///
-/// let options = ReadOptions::default()
-///     .with_limits(DecodeLimits::default().with_decoded_bytes_max(64 << 20));
+/// let options = ReadOptions::new()
+///     .with_rows_max(1 << 20)
+///     .with_decoded_bytes_max(64 << 20);
 /// let block = FrseBlock::from_bytes(&wire, &options)?;
 /// assert_eq!(block.row_count(), 2);
 /// # Ok::<(), frse::CodecError>(())
 /// ```
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 pub struct ReadOptions<'a> {
     pub(crate) external_seed: Option<&'a SeedDictionary>,
-    pub(crate) limits: DecodeLimits,
+    pub(crate) rows_max: u32,
+    pub(crate) decoded_bytes_max: u32,
+}
+
+impl Default for ReadOptions<'_> {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl<'a> ReadOptions<'a> {
-    /// Construct default read options (no external seed, wire-format [`DecodeLimits`]).
+    /// Construct default read options (no external seed, wire-format ceilings
+    /// [`BLOCK_ROWS_MAX`] and [`BLOCK_UNCOMPRESSED_BYTES_MAX`]).
     #[inline]
     #[must_use]
     pub const fn new() -> Self {
         Self {
             external_seed: None,
-            limits: DecodeLimits::new(),
+            rows_max: BLOCK_ROWS_MAX,
+            decoded_bytes_max: BLOCK_UNCOMPRESSED_BYTES_MAX,
         }
     }
 
@@ -82,27 +98,19 @@ impl<'a> ReadOptions<'a> {
         self
     }
 
-    /// Set the [`DecodeLimits`] enforced during deserialization.
-    #[inline]
-    #[must_use]
-    pub const fn with_limits(mut self, limits: DecodeLimits) -> Self {
-        self.limits = limits;
-        self
-    }
-
-    /// Convenience setter for [`DecodeLimits::with_rows_max`].
+    /// Set the maximum row count permitted while deserializing a block.
     #[inline]
     #[must_use]
     pub const fn with_rows_max(mut self, rows_max: u32) -> Self {
-        self.limits = self.limits.with_rows_max(rows_max);
+        self.rows_max = rows_max;
         self
     }
 
-    /// Convenience setter for [`DecodeLimits::with_decoded_bytes_max`].
+    /// Set the maximum total uncompressed byte size permitted while deserializing a block.
     #[inline]
     #[must_use]
     pub const fn with_decoded_bytes_max(mut self, decoded_bytes_max: u32) -> Self {
-        self.limits = self.limits.with_decoded_bytes_max(decoded_bytes_max);
+        self.decoded_bytes_max = decoded_bytes_max;
         self
     }
 
@@ -113,11 +121,18 @@ impl<'a> ReadOptions<'a> {
         self.external_seed
     }
 
-    /// Configured [`DecodeLimits`].
+    /// Maximum permitted row count.
     #[inline]
     #[must_use]
-    pub const fn limits(&self) -> DecodeLimits {
-        self.limits
+    pub const fn rows_max(&self) -> u32 {
+        self.rows_max
+    }
+
+    /// Maximum permitted total uncompressed payload bytes.
+    #[inline]
+    #[must_use]
+    pub const fn decoded_bytes_max(&self) -> u32 {
+        self.decoded_bytes_max
     }
 }
 
@@ -418,11 +433,15 @@ pub(super) fn validate_borrowed_validity(
 }
 
 /// Verify the optional CRC32C integrity checksum of a raw `FRSE` block buffer without
-/// deserializing it.
+/// deserializing it (lower-level API).
 ///
-/// Returns `Ok(true)` if the block carries a checksum and it matches, `Ok(false)` if the block
-/// was encoded without a checksum (`CodecConfig::checksum == false`), or an error on invalid
-/// header, truncation, or [`CodecError::ChecksumMismatch`].
+/// Returns `Ok(true)` if the block carries a checksum and it matches, or `Ok(false)` if the block
+/// was encoded without a checksum ([`CodecConfig::with_checksum`](crate::CodecConfig::with_checksum)
+/// set to `false`).
+///
+/// # Errors
+/// Returns [`CodecError::InvalidHeader`], [`CodecError::Truncated`], or
+/// [`CodecError::ChecksumMismatch`] if the header is invalid or the checksum fails.
 pub fn verify_block_checksum(bytes: &[u8]) -> Result<bool, CodecError> {
     let header = ParsedHeader::parse(bytes)?.verify_checksum_if_present()?;
     Ok(header.has_checksum())
@@ -599,7 +618,8 @@ impl FrseBlock {
     /// (including for `WholeDictionary` blocks with huge constant runs), while materialized anchor
     /// tables (including front-coded `WholeDictionary` dictionaries, which can expand
     /// super-linearly relative to `bytes.len()`) and decoded row payloads are strictly bounded
-    /// before allocation by caller-supplied [`DecodeLimits`] in `options`.
+    /// before allocation by caller-supplied limits in `options` ([`ReadOptions::rows_max`] and
+    /// [`ReadOptions::decoded_bytes_max`]).
     pub fn from_bytes(bytes: &[u8], options: &ReadOptions<'_>) -> Result<Self, CodecError> {
         let header = ParsedHeader::parse(bytes)?.verify_checksum_if_present()?;
         Self::from_verified_header(bytes, header, options)
@@ -614,14 +634,13 @@ impl FrseBlock {
         options: &ReadOptions<'_>,
     ) -> Result<Self, CodecError> {
         let flags = header.flags;
-        let limits = options.limits;
-        if header.row_count > limits.rows_max {
+        if header.row_count > options.rows_max {
             return Err(CodecError::LimitExceeded {
-                detail: "num_rows exceeds DecodeLimits::rows_max",
+                detail: "num_rows exceeds ReadOptions::rows_max",
             });
         }
         let row_count = header.row_count as usize;
-        let decoded_bytes_max = limits.decoded_bytes_max as usize;
+        let decoded_bytes_max = options.decoded_bytes_max as usize;
 
         let mut reader = WireReader::new(header.body);
         let _header_bytes = reader.read_bytes(WIRE_HEADER_BYTES)?;
@@ -817,7 +836,7 @@ fn read_framed_body<S: IntegrityChecked>(
     let total_raw_bytes = row_out_offsets[row_count];
     if total_raw_bytes as usize > decoded_bytes_max {
         return Err(CodecError::LimitExceeded {
-            detail: "decoded size exceeds DecodeLimits::decoded_bytes_max",
+            detail: "decoded size exceeds ReadOptions::decoded_bytes_max",
         });
     }
     if let Some(validity_bytes) = validity_ref {
@@ -1014,7 +1033,7 @@ fn read_whole_dictionary_body(
         walker.add_group(group_index, count, valid_mask, &mut group_buffer)?;
         if (walker.running_total as usize) > decoded_bytes_max {
             return Err(CodecError::LimitExceeded {
-                detail: "decoded size exceeds DecodeLimits::decoded_bytes_max",
+                detail: "decoded size exceeds ReadOptions::decoded_bytes_max",
             });
         }
         group_out_offsets.push(walker.running_total);
@@ -1438,7 +1457,7 @@ fn read_front_coded_anchor_table(
     let raw_anchor_bytes = byte_offsets[anchor_count] as usize;
     if raw_anchor_bytes > decoded_bytes_max {
         return Err(CodecError::LimitExceeded {
-            detail: "decoded size exceeds DecodeLimits::decoded_bytes_max",
+            detail: "decoded size exceeds ReadOptions::decoded_bytes_max",
         });
     }
     let lcp_lens = read_packed_u32_slice(reader, anchor_count - 1)?;
@@ -1572,7 +1591,7 @@ fn read_anchor_payload<'a>(
     let raw_wire = reader.read_bytes(wire_len)?;
     if decoded_len > decoded_bytes_max {
         return Err(CodecError::LimitExceeded {
-            detail: "decoded size exceeds DecodeLimits::decoded_bytes_max",
+            detail: "decoded size exceeds ReadOptions::decoded_bytes_max",
         });
     }
     match payload {

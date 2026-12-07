@@ -446,7 +446,7 @@ Deserializing from wire bytes does more than parse fields — it **validates unt
    - `lens_pad: Vec<u8>` of length `256` (`U8`) or `4096` (`U12`)
    - Payload buffers are padded with trailing zeros.
    Because the table length matches the full bit-width of the code (`u8` → `256`, 12-bit mask `0xFFF` → `4096`), Rust/LLVM statically proves every table lookup is in bounds without emitting bounds checks.
-4. **Hardened Single-Pass Canonical Validation:** Before allocating, `WireReader` checks buffer bounds, `DecodeLimits`, and integer overflows. Every FOR group's minimal bit width, symbol code, decoded length, mini-block ID, radix digit, padding bit, and `WholeDictionary` strict-sortedness invariant is verified inline during reading, guaranteeing canonical wire length by construction. For checksum-verified or trusted pages, [`FrseBlockRef`](../crates/frse/src/block/block_ref.rs) defers full materialization behind an explicit `as_block()` boundary (`OnceLock<FrseBlock>`).
+4. **Hardened Single-Pass Canonical Validation:** Before allocating, `WireReader` checks buffer bounds, `ReadOptions` limits, and integer overflows. Every FOR group's minimal bit width, symbol code, decoded length, mini-block ID, radix digit, padding bit, and `WholeDictionary` strict-sortedness invariant is verified inline during reading, guaranteeing canonical wire length by construction. For checksum-verified or trusted pages, [`FrseBlockRef`](../crates/frse/src/block/block_ref.rs) defers full materialization behind an explicit `as_block()` boundary (`OnceLock<FrseBlock>`).
 
 ---
 

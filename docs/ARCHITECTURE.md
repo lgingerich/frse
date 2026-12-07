@@ -72,8 +72,8 @@ tests/integration           ──▶ frse, plus the same bench modules via #[pa
 Inside `src/`, all internal modules are crate-private (`lib.rs` re-exports the curated public API) and organized into three strict dependency tiers (`block` → `codecs` → `util`), sharing standalone `config.rs` and `errors.rs`:
 
 - **Top-level:**
-  - `lib.rs`: Crate docs, module tree, and public API re-exports (`FrseCodec`, `FrseBlock`, `FrseBlockRef`, `SeedDictionary`, `CodecConfig`, `DecodeLimits`, `EncodeInput`, `EncodeOptions`, `ReadOptions`, `CodecError`, `RowError`, `CodecScratch`, `BlockDecoder`, `BlockFilter`, `AsciiCiBlockFilter`, `RowQueries`, `BlockPruner`, `AnchorMode`, `ResidualMode`, `SymbolWidth`, `WholeDictionaryExport`, `ColumnOffset`, `CompareOp`, `InSet`, `Collation`, `BinaryCollation`, `AsciiCaseInsensitiveCollation`, the `BLOCK_ROWS_MAX` / `BLOCK_UNCOMPRESSED_BYTES_MAX` constants, `verify_block_checksum`, and `release_thread_scratch`).
-  - `config.rs`: Numerical & wire-extension knobs (`CodecConfig`, validated when set; out-of-range values are rejected, never clamped), read-side `DecodeLimits`, and the block-size ceilings. Depends only on `errors.rs`.
+  - `lib.rs`: Crate docs, module tree, and public API re-exports (`FrseCodec`, `FrseBlock`, `FrseBlockRef`, `SeedDictionary`, `CodecConfig`, `EncodeInput`, `EncodeOptions`, `ReadOptions`, `CodecError`, `RowError`, `CodecScratch`, `BlockDecoder`, `BlockFilter`, `AsciiCiBlockFilter`, `RowQueries`, `BlockPruner`, `AnchorMode`, `ResidualMode`, `SymbolWidth`, `WholeDictionaryExport`, `ColumnOffset`, `InSet`, the `BLOCK_ROWS_MAX` / `BLOCK_UNCOMPRESSED_BYTES_MAX` constants, `verify_block_checksum`, and `release_thread_scratch`).
+  - `config.rs`: Numerical & wire-extension knobs (`CodecConfig`, validated when set; out-of-range values are rejected, never clamped) and the block-size ceilings. Depends only on `errors.rs`.
   - `errors.rs`: Standalone public `CodecError` enum shared across all tiers, plus the compact `RowError` returned by per-row calls, sized so their results fit in registers (zero internal dependencies).
   - `crates/frse-arrow/`: Separate zero-`unsafe` workspace crate exposing idiomatic extension traits (`ArrowByteArray`, `FrseCodecArrowExt`, `FrseBlockArrowExt`) and the `FrseArrowError` decode error (wraps `CodecError` and `arrow-schema`'s `ArrowError`, exposed via `source()`) for `arrow-array` / `arrow-buffer` encode/decode (`StringArray`, `LargeStringArray`, `BinaryArray`, `LargeBinaryArray`, `StringViewArray`, `BinaryViewArray`, range/indices decode, and `WholeDictionary` `DictionaryArray<UInt32Type>` export, including sliced `NullBuffer` handling).
 - **Tier 0 — `util/`** (pure utilities; zero codec or block dependencies):
@@ -101,7 +101,7 @@ Inside `src/`, all internal modules are crate-private (`lib.rs` re-exports the c
     - `codecs/symbol/wire.rs`: `SymbolTable` / `SeedDictionary` (`FSD1`) serialization, deserialization, and bounded stream validation.
     - `codecs/symbol/query.rs`: First-token `Verdict` tables, word-skipping `selection_mask`+`validity` verdict scanners, backward `O(suffix_len)` `ends_with` early exits, ASCII-CI NFA & early-exit helpers, and homomorphic Shift-And `NfaFilter`.
 - **Tier 2 — `block/`** (core `FrseCodec`, `FrseBlock`, & `FrseBlockRef` orchestration, mirroring Stage 1 × Stage 2):
-  - `block/mod.rs`: `AnchorMode`, `ResidualMode`, `WholeDictionaryExport`, `CompareOp`, `Collation` + built-in collations (`BinaryCollation`, `AsciiCaseInsensitiveCollation`), fallible `FrseCodec::encode*` / `encode_nullable*` / `encode_offsets*`, `FrseBlock`, `AnchorTable`, unified `PrefixFrame`, 3-family `ResidualData` (`Radix` / `Symbol` / `Raw` / `Empty`), and `BlockData::{WholeDictionary, Framed}`.
+  - `block/mod.rs`: `AnchorMode`, `ResidualMode`, `WholeDictionaryExport`, fallible `FrseCodec::encode` / `encode_with`, `EncodeInput`, `EncodeOptions`, `FrseBlock`, `AnchorTable`, unified `PrefixFrame`, 3-family `ResidualData` (`Radix` / `Symbol` / `Raw` / `Empty`), and `BlockData::{WholeDictionary, Framed}`.
   - `block/radix_residual.rs`: Unified `RadixResidual` enum (`SkeletonNibble16`, `Nibble16`, `Radix64`) centralizing alphabet/template pruning, preloaded SIMD row decoding, and `PackedAlphabet`-generic scalar queries.
   - `block/encode/` (explicitly mirrors Stage 1 → Stage 2):
     - `block/encode/mod.rs`: Thin top-level `FrseBlock::encode_source` orchestrator (`select` → Stage 1 `anchor` / Stage 2 `residual`) and `OwnedRowSource`.
@@ -117,10 +117,10 @@ Inside `src/`, all internal modules are crate-private (`lib.rs` re-exports the c
     - `block/decode/columnar.rs`: Vectorized range decode (`decode_range`), hoisted-SIMD late materialization (`decode_indices`), and validity slice/gather helpers (`copy_validity_range`, `copy_validity_indices`).
   - `block/query/`:
     - `block/query/mod.rs`: Shared decoded-row fallbacks over a stack buffer or reused thread-local scratch (`with_decoded_valid_row`, `with_decoded_valid_row_pair`) and batched row streaming (`for_each_row_batched`).
-    - `block/query/scalar.rs`: SQL 3-valued scalar predicates (`byte_len`, `eq`, `ne`, `row_eq`, `hash_row`, `hash_all`, `hash_all_with`, `starts_with`, `ends_with`, `compare_bound`, `lt`, `le`, `gt`, `ge`, `compare_rows`, `contains`).
+    - `block/query/scalar.rs`: SQL 3-valued scalar predicates (`byte_len`, `eq`, `ne`, `row_eq`, `hash_all_with`, `starts_with`, `ends_with`, `compare_bound`, `lt`, `le`, `gt`, `ge`, `compare_rows`, `contains`).
     - `block/query/prune.rs`: Block-level pruning (`value_min`, `value_max`, `might_contain`, `might_contain_range`, `might_contain_prefix`, `might_contain_substring`) combining lazily cached in-memory zone maps with `O(1)` `RadixResidual` alphabet/template rejection.
     - `block/query/filter/`: Vectorized 64-bit bitmap filters with `selection_mask: Option<&[u64]>` pushdown:
-      - `filter/mod.rs`: Shared active-row & PFOR exception helpers, `filter_is_null`, `filter_is_not_null`, `filter_with_collation`, `filter_predicate`.
+      - `filter/mod.rs`: Shared active-row & PFOR exception helpers, `filter_is_null`, `filter_is_not_null`, `filter_predicate`.
       - `filter/whole_dictionary.rs`: Stage 1 `WholeDictionary` ID-equality, sorted ID-range, and hit-broadcast bitmap filters.
       - `filter/eq.rs`: `filter_eq`, `filter_ne`, `filter_in`, `filter_in_set`.
       - `filter/compare.rs`: `filter_lt`, `filter_le`, `filter_gt`, `filter_ge`, `filter_between`.

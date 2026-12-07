@@ -33,12 +33,46 @@ FRSE is one encoding meant to cover all of these cases. It inspects each block a
 
 ## Usage
 
-FRSE is implemented as a Rust library, `frse`, in safe Rust with no C or C++ dependencies. Its only dependency is [`fearless_simd`](https://crates.io/crates/fearless_simd), for portable SIMD.
+FRSE is implemented as a Rust library, `frse`, in 100% safe Rust with no C or C++ dependencies. Its only dependency is [`fearless_simd`](https://crates.io/crates/fearless_simd), for portable SIMD.
+
+The API is organized into three layers: **Core Encode/Decode**, **Compressed-Domain Queries & Pruning**, and **Lower-Level Engine Integration**.
+
+### 1. Core Encode & Decode
+
+Most callers only need `FrseCodec`, `FrseBlock`, `ReadOptions`, and `block.decode()`:
+
+```rust
+use frse::{FrseBlock, FrseCodec, ReadOptions};
+
+// Encode a column of strings into a self-describing block.
+let rows: &[&[u8]] = &[
+    b"https://shop.example.com/checkout/cart",
+    b"https://shop.example.com/checkout/pay",
+    b"https://shop.example.com/products/4410",
+];
+let block = FrseCodec::default().encode(rows)?;
+let wire: Vec<u8> = block.to_bytes();
+
+// Deserialize (enforce row / byte ceilings on untrusted inputs via ReadOptions).
+let block = FrseBlock::from_bytes(&wire, &ReadOptions::default())?;
+
+// Full-block decode into reusable flat buffers.
+let (mut data, mut offsets) = (Vec::new(), Vec::new());
+block.decode().all(&mut data, &mut offsets);
+
+// Strict O(1) random access for a single row (no block scan).
+let mut row = Vec::new();
+block.decode().row(1, &mut row)?;
+assert_eq!(row, b"https://shop.example.com/checkout/pay");
+```
+
+### 2. Compressed-Domain Queries & Pruning
+
+Filter, compare, and prune directly on compressed blocks without decoding:
 
 ```rust
 use frse::FrseCodec;
 
-// Two columns of a page-view log, each compressed into its own block.
 let codec = FrseCodec::default();
 let country = codec.encode(&[b"US", b"DE", b"CA", b"US"])?;
 let url = codec.encode(&[
@@ -49,17 +83,31 @@ let url = codec.encode(&[
 ])?;
 
 // WHERE country IN ('US', 'CA') AND url LIKE 'https://shop.example.com/checkout/%'
-// Filters run on the compressed data and return one bit per row; the first narrows the second.
+// Filters write 64-bit bitmaps; pass upstream bitmaps via `with_selection_mask`.
 let (mut in_country, mut hits) = (Vec::new(), Vec::new());
 country.filter().in_values(&[b"US", b"CA"], &mut in_country)?;
-url.filter().with_selection_mask(&in_country).starts_with(b"https://shop.example.com/checkout/", &mut hits)?;
+url.filter()
+    .with_selection_mask(&in_country)
+    .starts_with(b"https://shop.example.com/checkout/", &mut hits)?;
 assert_eq!(hits[0], 0b1001); // rows 0 and 3
 
-// Read a matching row directly: O(1), no scan.
-let mut row = Vec::new();
-url.decode().row(3, &mut row)?;
-assert_eq!(row, b"https://shop.example.com/checkout/pay");
+// Case-insensitive (`ILIKE`), range (`lt`/`le`/`gt`/`ge`/`between`), `IS [NOT] NULL`,
+// reusable `InSet`, block pruning (`block.prune()`), and scalar lookups (`block.rows()`):
+let mut ci_hits = Vec::new();
+url.filter().ignore_ascii_case().contains(b"CHECKOUT", &mut ci_hits)?;
+assert!(url.prune().might_contain_prefix(b"https://shop.example.com/"));
+assert!(url.rows().ends_with(3, b"/pay")?);
 ```
+
+### 3. Lower-Level & Engine Integration
+
+For columnar engines (Arrow, Vortex, DuckDB, DataFusion), `mmap` page caches, and memory-pooled runtimes:
+
+- **Zero-staging flat buffers & SQL `NULL`s:** `EncodeInput::offsets(values, offsets).with_optional_validity(nulls)` encodes directly from `i32` / `u32` / `i64` offset arrays without staging `&[&[u8]]`.
+- **Zero-copy cold-page views (`FrseBlockRef`):** `FrseBlockRef::from_bytes_trusted` / `from_bytes_checksummed` open borrowed `mmap` pages in `O(1)` for header inspection, `total_raw_bytes()`, and radix pruning before materializing via `as_block()`.
+- **Shared cross-page dictionaries (`SeedDictionary`):** train once per column (`SeedDictionary::train`) and share across small pages via `EncodeOptions::with_seed` / `ReadOptions::with_seed`.
+- **Direct dictionary export (`WholeDictionaryExport`):** `block.as_whole_dictionary()` exposes sorted dictionary bytes and `u32` IDs without expanding rows.
+- **Explicit scratch & slice targets:** `CodecScratch` (via `EncodeOptions::with_scratch` / `BlockDecoder::with_scratch`), `decode().all_into` / `row_into` / `range` / `indices`, `release_thread_scratch()`, and `verify_block_checksum()`.
 
 ### Apache Arrow
 

@@ -271,7 +271,8 @@ fn frse_block_ref_zero_copy_fast_paths_and_full_parity() {
         seeded_ref.as_block().unwrap().prune().value_min(),
         seeded_block.prune().value_min()
     );
-    let mut seeded_dst = vec![0u8; seeded_block.row_len_max() as usize];
+    let max_row_len = text_refs.iter().map(|row| row.len()).max().unwrap_or(0);
+    let mut seeded_dst = vec![0u8; max_row_len];
     for row_idx in [0u32, 17, 255] {
         let decoded_len = seeded_ref
             .as_block()

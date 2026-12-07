@@ -46,7 +46,6 @@ use crate::codecs::symbol::{
 use crate::config::CodecConfig;
 use crate::errors::{CodecError, RowError};
 use crate::util::bitmap::is_valid_bit;
-use crate::util::bytes::fnv1a_64;
 use crate::util::input::{ColumnOffset, FlatRows, OffsetSlice, SliceRows, erase_offsets};
 use crate::util::narrow;
 use crate::util::scratch::release_query_thread_scratch;
@@ -88,9 +87,25 @@ const _: () = assert!(STRIDE8_ROWS == 1 << STRIDE8_ROW_SHIFT);
 const PREFIX_DICTIONARY_PREFIXES_MAX: usize = 255;
 const _: () = assert!(PREFIX_DICTIONARY_PREFIXES_MAX <= u8::MAX as usize);
 
-/// Top-level configurable codec entry point.
+/// Top-level configurable codec entry point (core API).
 ///
-/// `FrseCodec::default()` uses zero-config defaults (`CodecConfig::default()`).
+/// `FrseCodec::default()` uses zero-config defaults ([`CodecConfig::default`]).
+///
+/// - Use [`Self::encode`] for non-nullable `&[&[u8]]` slices.
+/// - Use [`Self::encode_with`] with [`EncodeInput`] and [`EncodeOptions`] for Arrow/DuckDB flat
+///   offset buffers, SQL `NULL` validity bitmaps, shared [`SeedDictionary`]s, or caller-owned
+///   [`CodecScratch`].
+///
+/// # Example
+///
+/// ```
+/// use frse::FrseCodec;
+///
+/// let codec = FrseCodec::default();
+/// let block = codec.encode(&[b"alpha".as_slice(), b"beta"])?;
+/// assert_eq!(block.row_count(), 2);
+/// # Ok::<(), frse::CodecError>(())
+/// ```
 #[derive(Debug, Clone, Copy, Default)]
 pub struct FrseCodec {
     config: CodecConfig,
@@ -233,9 +248,24 @@ impl FrseCodec {
     }
 }
 
-/// A self-describing compressed columnar string block with strict `O(1)` random access
-/// (`<= 1` anchor hop), optional SQL `NULL` validity bitmaps, optional CRC32C integrity
-/// checksums, lazily cached zone-map statistics, and exact compressed-domain query execution.
+/// A self-describing compressed columnar string block (core API).
+///
+/// Provides strict `O(1)` random access (`<= 1` anchor hop), optional SQL `NULL` validity bitmaps,
+/// optional CRC32C integrity checksums, lazily cached zone-map statistics, and exact
+/// compressed-domain query execution.
+///
+/// Serialize with [`Self::to_bytes`] and deserialize with [`Self::from_bytes`] (or use
+/// [`FrseBlockRef`] for zero-copy cold-page inspection). Operations are grouped into four borrowed
+/// views:
+/// - [`Self::decode`] → [`BlockDecoder`]: bulk, range, gather (`indices`), and `O(1)` row decoding.
+/// - [`Self::filter`] → [`BlockFilter`]: vectorized 64-bit bitmap filters (`=`, `!=`, `<`, `<=`,
+///   `>`, `>=`, `BETWEEN`, `IN`, `LIKE`, `ILIKE`, `IS [NOT] NULL`, `predicate`).
+/// - [`Self::rows`] → [`RowQueries`]: `O(1)` / early-exit per-row predicates, comparisons, and
+///   custom batch hashing.
+/// - [`Self::prune`] → [`BlockPruner`]: lazy zone-map bounds and zero-false-negative pruning.
+///
+/// For zero-expansion dictionary export on `WholeDictionary` blocks, see
+/// [`Self::as_whole_dictionary`].
 ///
 /// # Errors
 ///
@@ -467,22 +497,6 @@ impl FrseBlock {
         })
     }
 
-    /// Maximum uncompressed row byte length in this block (useful for sizing scratch buffers).
-    #[inline]
-    #[must_use]
-    pub fn row_len_max(&self) -> u32 {
-        match &self.data {
-            BlockData::WholeDictionary { anchors, .. } => anchors.len_max,
-            // A zero-row block has no rows, so its longest row is 0 bytes.
-            BlockData::Framed {
-                row_out_offsets, ..
-            } => row_out_offsets
-                .windows(2)
-                .map(|pair| pair[1] - pair[0])
-                .max()
-                .unwrap_or(0),
-        }
-    }
     /// Return a [`BlockDecoder`] view for bulk, range, late-materialization `indices`, and `O(1)`
     /// single-row decoding.
     #[inline]
@@ -566,11 +580,27 @@ impl<'a> EncodeOptions<'a> {
         self
     }
 
+    /// Optionally reuse a pretrained column-level [`SeedDictionary`].
+    #[inline]
+    #[must_use]
+    pub const fn with_optional_seed(mut self, seed: Option<&'a SeedDictionary>) -> Self {
+        self.seed = seed;
+        self
+    }
+
     /// Train symbols in a caller-owned [`CodecScratch`] instead of thread-local storage.
     #[inline]
     #[must_use]
     pub const fn with_scratch(mut self, scratch: &'a mut CodecScratch) -> Self {
         self.scratch = Some(scratch);
+        self
+    }
+
+    /// Optionally train symbols in a caller-owned [`CodecScratch`] instead of thread-local storage.
+    #[inline]
+    #[must_use]
+    pub const fn with_optional_scratch(mut self, scratch: Option<&'a mut CodecScratch>) -> Self {
+        self.scratch = scratch;
         self
     }
 }
@@ -606,9 +636,13 @@ pub fn release_thread_scratch() {
     release_query_thread_scratch();
 }
 
-/// Uniform block-level residual representation tag (ordered by information-theoretic code rate).
+/// Uniform block-level residual representation tag (ordered by information-theoretic code rate;
+/// diagnostic/observability tag).
+///
+/// New variants may be added in minor releases, so a `match` on this type needs a wildcard arm.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ResidualMode {
     /// Zero-length residuals (`WholeDictionary`, empty block, or all-empty residuals).
     Empty = 0,
@@ -642,18 +676,13 @@ impl ResidualMode {
     }
 }
 
-impl TryFrom<u8> for ResidualMode {
-    type Error = CodecError;
-
-    #[inline]
-    fn try_from(tag: u8) -> Result<Self, Self::Error> {
-        Self::from_tag(tag)
-    }
-}
-
-/// Unified 1-hop anchor frame mode (auto-selected per block; strictly `<= 1 hop` `O(1)` RA).
+/// Unified 1-hop anchor frame mode (auto-selected per block; strictly `<= 1 hop` `O(1)` RA;
+/// diagnostic/observability tag).
+///
+/// New variants may be added in minor releases, so a `match` on this type needs a wildcard arm.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum AnchorMode {
     /// Whole-value dictionary (lexicographically sorted, optionally compressed anchor table +
     /// `O(1)` 64-row RLE/bit-packed IDs).
@@ -682,21 +711,29 @@ impl AnchorMode {
     }
 }
 
-impl TryFrom<u8> for AnchorMode {
-    type Error = CodecError;
-
-    #[inline]
-    fn try_from(tag: u8) -> Result<Self, Self::Error> {
-        Self::from_tag(tag)
-    }
-}
-
-/// Zero-copy dictionary export handle for [`AnchorMode::WholeDictionary`] blocks.
+/// Zero-copy dictionary export handle for [`AnchorMode::WholeDictionary`] blocks (lower-level API).
 ///
 /// Dictionary entries are guaranteed to be strictly sorted in unsigned byte lexicographic order.
 /// Allows columnar query engines (Arrow `DictionaryArray<UInt32Type>`, DuckDB, Velox) to
 /// consume the deduplicated dictionary values directly without materializing expanded row strings
 /// and unpack compact `u32` row IDs on demand.
+///
+/// # Example
+///
+/// ```
+/// use frse::FrseCodec;
+///
+/// let rows: Vec<&[u8]> = vec![b"US"; 64];
+/// let block = FrseCodec::default().encode(&rows)?;
+/// if let Some(export) = block.as_whole_dictionary() {
+///     assert_eq!(export.dictionary_count(), 1);
+///     assert_eq!(export.value(0)?, b"US");
+///     let mut ids = vec![0u32; export.row_count() as usize];
+///     export.unpack_ids(&mut ids)?;
+///     assert!(ids.iter().all(|&id| id == 0));
+/// }
+/// # Ok::<(), frse::CodecError>(())
+/// ```
 #[derive(Debug, Clone, Copy)]
 pub struct WholeDictionaryExport<'a> {
     dictionary_data: &'a [u8],
@@ -899,91 +936,6 @@ impl<'a> WholeDictionaryExport<'a> {
     }
 }
 
-/// Comparison operator for [`BlockFilter::with_collation`] and generic range/equality queries.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CompareOp {
-    /// Equal (`=`).
-    Eq,
-    /// Not equal (`!=` / `<>`).
-    Ne,
-    /// Strictly less than (`<`).
-    Lt,
-    /// Less than or equal (`<=`).
-    Le,
-    /// Strictly greater than (`>`).
-    Gt,
-    /// Greater than or equal (`>=`).
-    Ge,
-}
-
-impl CompareOp {
-    #[inline(always)]
-    #[must_use]
-    pub(crate) const fn matches(self, ord: Ordering) -> bool {
-        match self {
-            Self::Eq => matches!(ord, Ordering::Equal),
-            Self::Ne => !matches!(ord, Ordering::Equal),
-            Self::Lt => matches!(ord, Ordering::Less),
-            Self::Le => matches!(ord, Ordering::Less | Ordering::Equal),
-            Self::Gt => matches!(ord, Ordering::Greater),
-            Self::Ge => matches!(ord, Ordering::Greater | Ordering::Equal),
-        }
-    }
-}
-
-/// Pluggable string collation hook for custom SQL / ICU / case-insensitive comparison filters.
-pub trait Collation {
-    /// Compare two byte slices under this collation's total order.
-    fn compare(&self, left: &[u8], right: &[u8]) -> Ordering;
-
-    /// Check equality under this collation (defaults to `compare(left, right) == Ordering::Equal`).
-    #[inline]
-    fn eq(&self, left: &[u8], right: &[u8]) -> bool {
-        self.compare(left, right) == Ordering::Equal
-    }
-}
-
-/// Standard unsigned byte-order (UTF-8 code-point order) collation.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct BinaryCollation;
-
-impl Collation for BinaryCollation {
-    #[inline(always)]
-    fn compare(&self, left: &[u8], right: &[u8]) -> Ordering {
-        left.cmp(right)
-    }
-
-    #[inline(always)]
-    fn eq(&self, left: &[u8], right: &[u8]) -> bool {
-        left == right
-    }
-}
-
-/// ASCII case-insensitive collation (`'A'..='Z'` folded to `'a'..='z'`; non-ASCII compared by
-/// byte).
-#[derive(Debug, Clone, Copy, Default)]
-pub struct AsciiCaseInsensitiveCollation;
-
-impl Collation for AsciiCaseInsensitiveCollation {
-    #[inline]
-    fn compare(&self, left: &[u8], right: &[u8]) -> Ordering {
-        for (&left_byte, &right_byte) in left.iter().zip(right.iter()) {
-            let ord = left_byte
-                .to_ascii_lowercase()
-                .cmp(&right_byte.to_ascii_lowercase());
-            if ord != Ordering::Equal {
-                return ord;
-            }
-        }
-        left.len().cmp(&right.len())
-    }
-
-    #[inline]
-    fn eq(&self, left: &[u8], right: &[u8]) -> bool {
-        left.eq_ignore_ascii_case(right)
-    }
-}
-
 /// Type-state marker for an [`AnchorTable`] whose entries have no ordering guarantee
 /// (`Stride8Prefix`, `PrefixDictionary`).
 #[derive(Debug, Clone, Copy)]
@@ -1025,9 +977,6 @@ pub(super) struct AnchorTable<S = Unsorted> {
     pub(super) data: Vec<u8>,
     /// Prefix-sum byte offsets (`anchor_count + 1`).
     pub(super) byte_offsets: Vec<u32>,
-    /// Lazily computed FNV-1a hashes per anchor (populated on first `WholeDictionary::hash_row`
-    /// call).
-    pub(super) hashes: OnceLock<Vec<u64>>,
     /// Wire representation (and optional encode-time cache).
     pub(super) wire_state: AnchorWireState,
     /// Maximum byte length of any anchor in this table.
@@ -1037,14 +986,9 @@ pub(super) struct AnchorTable<S = Unsorted> {
 
 impl<S> Clone for AnchorTable<S> {
     fn clone(&self) -> Self {
-        let hashes = self
-            .hashes
-            .get()
-            .map_or_else(OnceLock::new, |cached| OnceLock::from(cached.clone()));
         Self {
             data: self.data.clone(),
             byte_offsets: self.byte_offsets.clone(),
-            hashes,
             wire_state: self.wire_state.clone(),
             len_max: self.len_max,
             order: PhantomData,
@@ -1062,7 +1006,6 @@ impl AnchorTable<Unsorted> {
         Self {
             data,
             byte_offsets,
-            hashes: OnceLock::new(),
             wire_state,
             len_max,
             order: PhantomData,
@@ -1080,7 +1023,6 @@ impl AnchorTable<Sorted> {
         Self {
             data,
             byte_offsets,
-            hashes: OnceLock::new(),
             wire_state,
             len_max,
             order: PhantomData,
@@ -1172,18 +1114,6 @@ impl<S> AnchorTable<S> {
     #[inline(always)]
     pub(super) fn raw_data_slice(&self) -> &[u8] {
         &self.data[..self.raw_data_len()]
-    }
-
-    #[inline]
-    pub(super) fn hashes(&self) -> &[u64] {
-        self.hashes.get_or_init(|| {
-            let count = self.count();
-            let mut hashes = Vec::with_capacity(count);
-            for anchor_id in 0..count {
-                hashes.push(fnv1a_64(self.slice(anchor_id)));
-            }
-            hashes
-        })
     }
 }
 

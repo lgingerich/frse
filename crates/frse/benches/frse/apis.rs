@@ -1,8 +1,8 @@
 //! `apis` mode: public query APIs that the `queries` mode does not time.
 //!
-//! Covers the scalar per-row calls (`eq`, `lt`, `contains`, `row_eq`, `compare_rows`,
-//! `hash_row`), `might_contain_prefix`, the block filters `filter_ends_with`, `filter_between`,
-//! `filter_contains_ignore_ascii_case`, and `hash_all`, and `filter_in` at several needle counts
+//! Covers the scalar per-row calls (`eq`, `lt`, `contains`, `row_eq`, `compare_rows`),
+//! `might_contain_prefix`, the block filters `filter_ends_with`, `filter_between`,
+//! `filter_contains_ignore_ascii_case`, and `hash_all_with`, and `filter_in` at several needle counts
 //! (a linear scan up to 8 needles, binary search up to 64, SipHash above), both as `filter_in`,
 //! which prepares the needles on every block, and as `filter_in_set` with one `InSet` prepared
 //! outside the timed loop. `filter_eq` and
@@ -84,7 +84,7 @@ impl Probes {
 
 /// One regime's results: scalar calls in M calls/s, filters in effective GB/s.
 struct RegimeRates {
-    scalar: [f64; 7],
+    scalar: [f64; 6],
     filters: [f64; 6],
     filter_in: [f64; IN_NEEDLE_COUNTS.len()],
     filter_in_set: [f64; IN_NEEDLE_COUNTS.len()],
@@ -134,17 +134,16 @@ pub fn run_apis(args: &[String]) {
 fn print_tables(results: &[RegimeRates]) {
     println!("\nScalar calls (M calls/s; `might_contain_prefix` runs once per row)");
     println!(
-        "| Regime | `eq` | `lt` | `contains` | `row_eq` | `compare_rows` | `hash_row` | \
-         `might_contain_prefix` |"
+        "| Regime | `eq` | `lt` | `contains` | `row_eq` | `compare_rows` | `might_contain_prefix` |"
     );
-    println!("|---|---:|---:|---:|---:|---:|---:|---:|");
+    println!("|---|---:|---:|---:|---:|---:|---:|");
     for (regime, rates) in Regime::ALL.iter().zip(results) {
         print_row(regime.name(), &rates.scalar);
     }
     println!("\nBlock filters (effective GB/s)");
     println!(
         "| Regime | `filter_eq` | `filter_starts_with` | `filter_ends_with` | `filter_between` | \
-         `filter_contains_ignore_ascii_case` | `hash_all` |"
+         `filter_contains_ignore_ascii_case` | `hash_all_with` |"
     );
     println!("|---|---:|---:|---:|---:|---:|---:|");
     for (regime, rates) in Regime::ALL.iter().zip(results) {
@@ -219,7 +218,7 @@ fn per_row_rate(blocks: &[FrseBlock], mut call: impl FnMut(&FrseBlock, u32) -> u
     rate
 }
 
-fn scalar_rates(blocks: &[FrseBlock], probes: &Probes) -> [f64; 7] {
+fn scalar_rates(blocks: &[FrseBlock], probes: &Probes) -> [f64; 6] {
     const IN_RANGE: &str = "row ids come from 0..row_count";
     // `row_eq` and `compare_rows` pair each row with its mirror, so most pairs differ.
     let mirror = |block: &FrseBlock, row_id: u32| block.row_count() - 1 - row_id;
@@ -249,13 +248,6 @@ fn scalar_rates(blocks: &[FrseBlock], probes: &Probes) -> [f64; 7] {
         per_row_rate(blocks, |block, row_id| {
             let ordering = block.rows().compare(row_id, mirror(block, row_id));
             u64::from(ordering.expect(IN_RANGE) == Some(Ordering::Less))
-        }),
-        per_row_rate(blocks, |block, row_id| {
-            block
-                .rows()
-                .hash(row_id)
-                .expect(IN_RANGE)
-                .unwrap_or_default()
         }),
         per_row_rate(blocks, |block, _| {
             u64::from(
@@ -318,7 +310,14 @@ fn filter_rates(blocks: &[FrseBlock], probes: &Probes, raw_gb: f64) -> [f64; 6] 
                 .expect(MASK);
         }),
         filter_rate(blocks, raw_gb, |block, output| {
-            block.rows().hash_all(output)
+            block.rows().hash_all_with(output, |row| {
+                let mut hash = 0xCBF2_9CE4_8422_2325u64;
+                for &byte in row {
+                    hash ^= u64::from(byte);
+                    hash = hash.wrapping_mul(0x0000_0100_0000_01B3);
+                }
+                hash
+            });
         }),
     ]
 }

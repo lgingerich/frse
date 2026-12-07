@@ -1,12 +1,8 @@
 type TestBlock = (&'static str, FrseBlock, Vec<Option<Vec<u8>>>);
 
-use std::cmp::Ordering;
 use std::ops::Bound;
 
-use frse::{
-    AnchorMode, AsciiCaseInsensitiveCollation, BinaryCollation, Collation, CompareOp, FrseBlock,
-    FrseCodec, InSet, ResidualMode, RowError,
-};
+use frse::{AnchorMode, FrseBlock, FrseCodec, InSet, ResidualMode, RowError};
 
 fn build_validity(mask: &[bool]) -> Vec<u8> {
     let mut bytes = vec![0u8; mask.len().div_ceil(8)];
@@ -550,36 +546,7 @@ fn all_sql_filter_operators_and_in_mask_pushdown() {
                 &format!("{name}/{mask_label}/contains_ci"),
             );
 
-            // Collation hooks & filter_predicate
-            block
-                .filter()
-                .with_optional_selection_mask(selection_mask)
-                .with_collation(
-                    CompareOp::Eq,
-                    &upper_sample,
-                    &AsciiCaseInsensitiveCollation,
-                    &mut bitmap,
-                )
-                .expect("selection mask covers every row");
-            assert_bitmap_masked(
-                &expected,
-                selection_mask,
-                &bitmap,
-                |row| row.eq_ignore_ascii_case(&upper_sample),
-                &format!("{name}/{mask_label}/coll_ascii_ci"),
-            );
-            block
-                .filter()
-                .with_optional_selection_mask(selection_mask)
-                .with_collation(CompareOp::Le, sample, &BinaryCollation, &mut bitmap)
-                .expect("selection mask covers every row");
-            assert_bitmap_masked(
-                &expected,
-                selection_mask,
-                &bitmap,
-                |row| row <= sample,
-                &format!("{name}/{mask_label}/coll_bin_le"),
-            );
+            // Generic predicate pushdown
             block
                 .filter()
                 .with_optional_selection_mask(selection_mask)
@@ -617,14 +584,7 @@ fn all_sql_filter_operators_and_in_mask_pushdown() {
         );
     }
 
-    // Custom caller-defined `Collation` hook test (e.g. engine-provided locale / trimmed
-    // collation).
-    struct TrimAsciiCollation;
-    impl Collation for TrimAsciiCollation {
-        fn compare(&self, left: &[u8], right: &[u8]) -> Ordering {
-            left.trim_ascii().cmp(right.trim_ascii())
-        }
-    }
+    // Custom caller-defined predicate test (e.g. engine-provided locale / trimmed comparison).
     let padded_rows: Vec<&[u8]> = vec![
         b"  alpha  ",
         b"alpha",
@@ -637,12 +597,12 @@ fn all_sql_filter_operators_and_in_mask_pushdown() {
     let mut bitmap = Vec::new();
     block
         .filter()
-        .with_collation(CompareOp::Eq, b"alpha", &TrimAsciiCollation, &mut bitmap)
+        .predicate(|row| row.trim_ascii() == b"alpha", &mut bitmap)
         .expect("selection mask covers every row");
     assert_eq!(bitmap, [0b000_111]);
     block
         .filter()
-        .with_collation(CompareOp::Ge, b"beta", &TrimAsciiCollation, &mut bitmap)
+        .predicate(|row| row.trim_ascii() >= b"beta", &mut bitmap)
         .expect("selection mask covers every row");
     assert_eq!(bitmap, [0b111_000]);
 }
@@ -878,29 +838,6 @@ fn batch_hashing_matches_row_hashing_and_custom_hasher() {
     }
 
     for (name, block, expected) in build_query_blocks() {
-        let mut hashes = Vec::new();
-        block.rows().hash_all(&mut hashes);
-        assert_eq!(hashes.len(), expected.len(), "{name}: hash_all len");
-        for (row_idx, maybe_row) in (0u32..).zip(expected.iter()) {
-            match maybe_row {
-                Some(_) => {
-                    assert_eq!(
-                        Some(hashes[row_idx as usize]),
-                        block.rows().hash(row_idx).unwrap(),
-                        "{name}: hash_all vs hash_row {row_idx}"
-                    );
-                }
-                None => {
-                    assert_eq!(
-                        block.rows().hash(row_idx).unwrap(),
-                        None,
-                        "{name}: NULL hash_row"
-                    );
-                    assert_eq!(hashes[row_idx as usize], 0, "{name}: NULL hash_all slot");
-                }
-            }
-        }
-
         let mut custom_hashes = Vec::new();
         block.rows().hash_all_with(&mut custom_hashes, fnv1a_64);
         assert_eq!(custom_hashes.len(), expected.len());
@@ -1025,7 +962,7 @@ fn every_filter_rejects_a_selection_mask_shorter_than_the_block() {
         .collect();
     let rows: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
     let block = FrseCodec::default().encode(&rows).expect("encodable rows");
-    let filters: [(&str, FilterCall); 19] = [
+    let filters: [(&str, FilterCall); 18] = [
         ("eq", |b, m, o| {
             b.filter().with_optional_selection_mask(m).eq(b"row-129", o)
         }),
@@ -1105,14 +1042,6 @@ fn every_filter_rejects_a_selection_mask_shorter_than_the_block() {
             b.filter()
                 .with_optional_selection_mask(m)
                 .predicate(|row| row.ends_with(b"9"), o)
-        }),
-        ("collation", |b, m, o| {
-            b.filter().with_optional_selection_mask(m).with_collation(
-                CompareOp::Ge,
-                b"row-000",
-                &BinaryCollation,
-                o,
-            )
         }),
     ];
     let short_mask = [u64::MAX; 2];

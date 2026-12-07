@@ -105,8 +105,11 @@ const _: () = assert!(PHRASE_LEN_MAX as usize == 16);
 // 4-phrase unrolled SIMD decode writes up to `4 * PHRASE_LEN_MAX` bytes within output tail padding.
 const _: () = assert!(DECODE_BUFFER_PADDING as usize >= 4 * (PHRASE_LEN_MAX as usize));
 
-/// Code width of the zero-escape symbol dictionary.
+/// Code width of the zero-escape symbol dictionary (diagnostic/observability tag).
+///
+/// New variants may be added in minor releases, so a `match` on this type needs a wildcard arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SymbolWidth {
     /// 1-byte codes (`0..=255`), zero escapes.
     U8,
@@ -204,13 +207,6 @@ impl<'a> SymbolStream<'a> {
     }
 }
 
-/// Pretrained column-level seed dictionary shared across many blocks or 64 KB storage pages.
-///
-/// Sharing a single `SeedDictionary` eliminates both per-page dictionary training time and
-/// per-page dictionary storage overhead on the wire. Each block encoded with an external seed
-/// records its 128-bit [`fingerprint`](Self::fingerprint) so mismatched seeds fail fast with
-/// [`CodecError::SeedMismatch`](crate::CodecError::SeedMismatch).
-///
 /// Byte offset of `U12` token `token_index` in a packed payload (12 bits per token).
 ///
 /// Floor division on purpose: an odd token starts at the high nibble of the byte this returns.
@@ -219,10 +215,47 @@ pub(super) const fn u12_byte_offset(token_index: usize) -> usize {
     token_index * 3 / 2
 }
 
+/// Pretrained column-level seed dictionary shared across many blocks or 64 KiB storage pages
+/// (lower-level API).
+///
+/// Sharing a single `SeedDictionary` eliminates both per-page dictionary training time and
+/// per-page dictionary storage overhead on the wire. Each block encoded with an external seed
+/// records its 128-bit [`fingerprint`](Self::fingerprint) so mismatched seeds fail fast with
+/// [`CodecError::SeedMismatch`](crate::CodecError::SeedMismatch).
+///
 /// Dictionaries trained with [`SymbolWidth::U12`] include fallback entries for all 256 single-byte
 /// values (`0..=255`) so unseen bytes on future pages never trigger per-page fallback training.
 /// On [`from_bytes`](Self::from_bytes), the encoder lookup table is constructed lazily on first
 /// encode so read-only query/decode paths pay zero encoder memory or CPU.
+///
+/// # Example
+///
+/// ```
+/// use frse::{
+///     CodecConfig, EncodeInput, EncodeOptions, FrseBlock, FrseCodec, ReadOptions, SeedDictionary,
+/// };
+///
+/// let sample: Vec<&[u8]> = vec![
+///     b"https://cdn.example.org/assets/v1/alpha.js",
+///     b"https://cdn.example.org/assets/v1/beta.js",
+/// ];
+/// let config = CodecConfig::default();
+/// let seed = SeedDictionary::train(&sample, &config);
+/// let seed_wire = seed.to_bytes();
+///
+/// let codec = FrseCodec::with_config(config);
+/// let page = codec.encode_with(
+///     EncodeInput::slices(&sample),
+///     EncodeOptions::new().with_seed(&seed),
+/// )?;
+/// let page_wire = page.to_bytes();
+///
+/// let loaded_seed = SeedDictionary::from_bytes(&seed_wire)?;
+/// let loaded_page =
+///     FrseBlock::from_bytes(&page_wire, &ReadOptions::new().with_seed(&loaded_seed))?;
+/// assert_eq!(loaded_page.row_count(), 2);
+/// # Ok::<(), frse::CodecError>(())
+/// ```
 #[derive(Debug, Clone)]
 pub struct SeedDictionary {
     pub(crate) symbol_table: Arc<SymbolTable>,

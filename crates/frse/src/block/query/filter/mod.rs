@@ -22,9 +22,7 @@ pub use eq::InSet;
 
 use whole_dictionary::broadcast_whole_dictionary_hits;
 
-use crate::block::{
-    BlockData, Collation, CompareOp, FrseBlock, ResidualData, raw_row_span, row_len,
-};
+use crate::block::{BlockData, FrseBlock, ResidualData, raw_row_span, row_len};
 use crate::codecs::radix::RadixExceptions;
 use crate::errors::RowError;
 use crate::util::bitmap::{
@@ -143,35 +141,8 @@ impl FrseBlock {
     }
 
     // ============================================================================================
-    // COLLATION & GENERIC PREDICATE FILTERS
+    // GENERIC PREDICATE FILTER
     // ============================================================================================
-
-    /// Vectorized comparison filter evaluated under a caller-supplied [`Collation`] (e.g.
-    /// [`BinaryCollation`](crate::BinaryCollation),
-    /// [`AsciiCaseInsensitiveCollation`](crate::AsciiCaseInsensitiveCollation), or a
-    /// locale-aware ICU/SQL collation).
-    ///
-    /// On `WholeDictionary`, evaluates the collation **once per distinct dictionary entry** and
-    /// broadcasts across all rows. Respects `selection_mask` and SQL three-valued `NULL` semantics.
-    ///
-    /// # Errors
-    ///
-    /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(row_count / 64)`
-    /// words.
-    pub(in crate::block) fn filter_with_collation_impl<C: Collation>(
-        &self,
-        operator: CompareOp,
-        bound: &[u8],
-        collation: &C,
-        selection_mask: Option<&[u64]>,
-        output_bitmap: &mut Vec<u64>,
-    ) -> Result<(), RowError> {
-        self.filter_predicate_impl(selection_mask, output_bitmap, |row| match operator {
-            CompareOp::Eq => collation.eq(row, bound),
-            CompareOp::Ne => !collation.eq(row, bound),
-            _ => operator.matches(collation.compare(row, bound)),
-        })
-    }
 
     /// Evaluate an arbitrary predicate `predicate(&[u8]) -> bool` over all active non-null rows
     /// with `WholeDictionary` dictionary-level evaluation and `Direct + Raw` zero-copy slicing.

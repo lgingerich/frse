@@ -10,13 +10,15 @@
 use std::cmp::Ordering;
 use std::ops::{Bound, Range};
 
-use super::{CodecScratch, Collation, CompareOp, FrseBlock, InSet};
+use super::{CodecScratch, FrseBlock, InSet};
 use crate::errors::{CodecError, RowError};
 
-/// Decoding view returned by [`FrseBlock::decode`].
+/// Decoding view returned by [`FrseBlock::decode`] (core & lower-level API).
 ///
-/// Supports full-block, range, gather (`indices`), and `O(1)` single-row decoding. Attach a
-/// caller-owned [`CodecScratch`] with [`Self::with_scratch`] to avoid thread-local scratch.
+/// Supports full-block ([`Self::all`], [`Self::all_into`]), contiguous range ([`Self::range`]),
+/// late-materialization gather ([`Self::indices`]), and strict `O(1)` single-row decoding
+/// ([`Self::row`], [`Self::row_into`]) without caller-managed SIMD padding. Attach a caller-owned
+/// [`CodecScratch`] with [`Self::with_scratch`] to avoid thread-local scratch.
 #[derive(Debug)]
 pub struct BlockDecoder<'a> {
     block: &'a FrseBlock,
@@ -155,12 +157,27 @@ impl<'a> BlockDecoder<'a> {
     }
 }
 
-/// Vectorized compressed-domain bitmap filter view returned by [`FrseBlock::filter`].
+/// Vectorized compressed-domain bitmap filter view returned by [`FrseBlock::filter`] (query API).
 ///
 /// Every filter writes one bit per row into `output_bitmap` (LSB-first `u64` words) and obeys
 /// SQL three-valued `NULL` semantics (`NULL` never matches value predicates). Chain
 /// [`Self::with_selection_mask`] to push down an upstream filter bitmap, or
-/// [`Self::ignore_ascii_case`] for ASCII case-insensitive predicates.
+/// [`Self::ignore_ascii_case`] for ASCII case-insensitive (`ILIKE`) predicates.
+///
+/// # Example
+///
+/// ```
+/// use frse::FrseCodec;
+///
+/// let block = FrseCodec::default().encode(&[b"alpha".as_slice(), b"BETA", b"gamma"])?;
+/// let mut mask = Vec::new();
+/// block.filter().ge(b"alpha", &mut mask)?;
+///
+/// let mut hits = Vec::new();
+/// block.filter().ignore_ascii_case().eq(b"beta", &mut hits)?;
+/// assert_eq!(hits, [0b010]);
+/// # Ok::<(), frse::CodecError>(())
+/// ```
 #[derive(Debug, Clone, Copy)]
 pub struct BlockFilter<'a> {
     block: &'a FrseBlock,
@@ -354,27 +371,6 @@ impl<'a> BlockFilter<'a> {
             .filter_is_not_null_impl(self.selection_mask, output_bitmap)
     }
 
-    /// Vectorized comparison under a pluggable [`Collation`].
-    ///
-    /// # Errors
-    /// Returns [`RowError::BufferTooSmall`] if `selection_mask` is shorter than
-    /// `ceil(row_count / 64)` words.
-    pub fn with_collation<C: Collation>(
-        &self,
-        op: CompareOp,
-        bound: &[u8],
-        collation: &C,
-        output_bitmap: &mut Vec<u64>,
-    ) -> Result<(), RowError> {
-        self.block.filter_with_collation_impl(
-            op,
-            bound,
-            collation,
-            self.selection_mask,
-            output_bitmap,
-        )
-    }
-
     /// Vectorized arbitrary byte-slice predicate (`WholeDictionary` evaluates once per unique
     /// anchor and broadcasts hits across mini-blocks).
     ///
@@ -448,9 +444,11 @@ impl AsciiCiBlockFilter<'_> {
     }
 }
 
-/// Scalar row-predicate and hashing view returned by [`FrseBlock::rows`].
+/// Scalar row-predicate and custom batch-hashing view returned by [`FrseBlock::rows`] (query API).
 ///
-/// Every method taking a row id returns [`RowError::IdOutOfBounds`] if `row_id >= block.row_count()`.
+/// Uses `O(1)` length/dictionary checks and compressed-domain token early exits where applicable.
+/// Every method taking a row id returns [`RowError::IdOutOfBounds`] if
+/// `row_id >= block.row_count()`.
 #[derive(Debug, Clone, Copy)]
 pub struct RowQueries<'a> {
     block: &'a FrseBlock,
@@ -583,20 +581,6 @@ impl<'a> RowQueries<'a> {
         self.block.compare_rows_impl(left_row_id, right_row_id)
     }
 
-    /// Deterministic 64-bit FNV-1a hash of `row_id` (`Ok(None)` if `NULL`).
-    ///
-    /// # Errors
-    /// Returns [`RowError::IdOutOfBounds`] if `row_id >= block.row_count()`.
-    #[inline]
-    pub fn hash(&self, row_id: u32) -> Result<Option<u64>, RowError> {
-        self.block.hash_row_impl(row_id)
-    }
-
-    /// Compute 64-bit FNV-1a hashes for every row into `output` (`0` for `NULL` rows).
-    pub fn hash_all(&self, output: &mut Vec<u64>) {
-        self.block.hash_all_impl(output);
-    }
-
     /// Compute 64-bit hashes for every row using a custom `hasher` (`0` for `NULL` rows).
     pub fn hash_all_with<F>(&self, output: &mut Vec<u64>, hasher: F)
     where
@@ -606,7 +590,21 @@ impl<'a> RowQueries<'a> {
     }
 }
 
-/// Block-level zone-map and radix-pruning view returned by [`FrseBlock::prune`].
+/// Block-level zone-map and radix-pruning view returned by [`FrseBlock::prune`] (query API).
+///
+/// Every `might_contain*` method maintains a strict zero-false-negative invariant: returning
+/// `false` proves no row in the block can match, while `true` means the block must be scanned.
+///
+/// # Example
+///
+/// ```
+/// use frse::FrseCodec;
+///
+/// let block = FrseCodec::default().encode(&[b"2026-01-01".as_slice(), b"2026-01-31"])?;
+/// assert_eq!(block.prune().value_min(), Some(b"2026-01-01".as_slice()));
+/// assert!(!block.prune().might_contain_prefix(b"2025-"));
+/// # Ok::<(), frse::CodecError>(())
+/// ```
 #[derive(Debug, Clone, Copy)]
 pub struct BlockPruner<'a> {
     block: &'a FrseBlock,

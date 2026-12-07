@@ -117,7 +117,12 @@ fn verify_nullable_block_full(block: &FrseBlock, expected: &[Option<&[u8]>], lab
 
         // O(1) decode_row / decode_row_into_slice / decode_row_exact.
         let mut row_buf = Vec::new();
-        let mut padded_buf = vec![0u8; current_block.row_len_max() as usize + 64];
+        let max_row_len = expected
+            .iter()
+            .filter_map(|row| row.map(<[u8]>::len))
+            .max()
+            .unwrap_or(0);
+        let mut padded_buf = vec![0u8; max_row_len + 64];
         for (row_idx, &expected_opt) in (0u32..).zip(expected) {
             let valid = current_block.decode().row(row_idx, &mut row_buf).unwrap();
             let slice_result = current_block
@@ -146,7 +151,6 @@ fn verify_nullable_block_full(block: &FrseBlock, expected: &[Option<&[u8]>], lab
                         Some(expected_bytes.len())
                     );
                     assert_eq!(exact_buf.as_slice(), expected_bytes);
-                    assert!(current_block.rows().hash(row_idx).unwrap().is_some());
                 }
                 None => {
                     assert!(
@@ -156,7 +160,6 @@ fn verify_nullable_block_full(block: &FrseBlock, expected: &[Option<&[u8]>], lab
                     assert!(row_buf.is_empty());
                     assert_eq!(slice_result, None);
                     assert_eq!(exact_result, None);
-                    assert_eq!(current_block.rows().hash(row_idx).unwrap(), None);
                 }
             }
         }

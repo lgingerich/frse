@@ -282,9 +282,11 @@ fn check_block(
         );
     }
     if case.config.checksum() {
-        block_ref
-            .verify_checksum()
-            .expect("checksummed block_ref must verify");
+        assert_eq!(
+            verify_block_checksum(block_ref.wire_bytes()),
+            Ok(true),
+            "checksummed block_ref must verify"
+        );
     }
     assert_eq!(block_ref.as_block().unwrap().to_bytes(), wire);
     assert_eq!(block_ref.to_owned_block().unwrap().to_bytes(), wire);

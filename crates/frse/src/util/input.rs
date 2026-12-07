@@ -16,11 +16,20 @@ mod private {
 
     pub trait Sealed: Sized {
         fn as_offset_slice(slice: &[Self]) -> OffsetSlice<'_>;
+        /// Convert this offset to `usize`, returning `None` if negative or out of `usize` range.
+        ///
+        /// The implementations map `try_from`'s error to `None` with `.ok()`: the only failure is
+        /// "does not fit", which `FlatRows::new` reports as [`CodecError::InvalidInput`].
+        fn to_usize_checked(self) -> Option<usize>;
     }
     impl Sealed for i32 {
         #[inline(always)]
         fn as_offset_slice(slice: &[Self]) -> OffsetSlice<'_> {
             OffsetSlice::I32(slice)
+        }
+        #[inline(always)]
+        fn to_usize_checked(self) -> Option<usize> {
+            usize::try_from(self).ok()
         }
     }
     impl Sealed for u32 {
@@ -28,11 +37,19 @@ mod private {
         fn as_offset_slice(slice: &[Self]) -> OffsetSlice<'_> {
             OffsetSlice::U32(slice)
         }
+        #[inline(always)]
+        fn to_usize_checked(self) -> Option<usize> {
+            usize::try_from(self).ok()
+        }
     }
     impl Sealed for i64 {
         #[inline(always)]
         fn as_offset_slice(slice: &[Self]) -> OffsetSlice<'_> {
             OffsetSlice::I64(slice)
+        }
+        #[inline(always)]
+        fn to_usize_checked(self) -> Option<usize> {
+            usize::try_from(self).ok()
         }
     }
 }
@@ -44,38 +61,15 @@ pub(crate) use private::OffsetSlice;
 /// - `i32` (Apache Arrow `Utf8` / `Binary`)
 /// - `u32` (FRSE / DuckDB / compact unsigned offsets)
 /// - `i64` (Apache Arrow `LargeUtf8` / `LargeBinary`)
-pub trait ColumnOffset: Copy + private::Sealed {
-    /// Convert this offset to `usize`, returning `None` if negative or out of `usize` range.
-    ///
-    /// The implementations map `try_from`'s error to `None` with `.ok()`: the only failure is
-    /// "does not fit", which `FlatRows::new` reports as [`CodecError::InvalidInput`].
-    fn to_usize_checked(self) -> Option<usize>;
-}
+pub trait ColumnOffset: Copy + private::Sealed {}
 
 pub(crate) fn erase_offsets<O: ColumnOffset>(slice: &[O]) -> OffsetSlice<'_> {
     O::as_offset_slice(slice)
 }
 
-impl ColumnOffset for i32 {
-    #[inline(always)]
-    fn to_usize_checked(self) -> Option<usize> {
-        usize::try_from(self).ok()
-    }
-}
-
-impl ColumnOffset for u32 {
-    #[inline(always)]
-    fn to_usize_checked(self) -> Option<usize> {
-        usize::try_from(self).ok()
-    }
-}
-
-impl ColumnOffset for i64 {
-    #[inline(always)]
-    fn to_usize_checked(self) -> Option<usize> {
-        usize::try_from(self).ok()
-    }
-}
+impl ColumnOffset for i32 {}
+impl ColumnOffset for u32 {}
+impl ColumnOffset for i64 {}
 
 /// Zero-copy indexed row source supporting both `&[&[u8]]` and flat-buffer offset arrays without
 /// allocating a 16 B/row `Vec<&[u8]>` staging vector.

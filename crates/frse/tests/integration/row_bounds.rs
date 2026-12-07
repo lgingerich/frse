@@ -176,11 +176,6 @@ fn out_of_range_row_ids_are_rejected_on_every_layout() {
                 "{context}"
             );
             assert_eq!(
-                block.rows().hash(row_id),
-                out_of_bounds_error(row_id),
-                "{context}"
-            );
-            assert_eq!(
                 block.decode().row_into(row_id, &mut slice_out),
                 out_of_bounds_error(row_id),
                 "{context}"

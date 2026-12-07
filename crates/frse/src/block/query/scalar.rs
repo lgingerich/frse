@@ -14,7 +14,7 @@ use crate::codecs::symbol::{
 };
 use crate::errors::RowError;
 use crate::util::bitmap::{is_valid_bit, validity_word, word_tail_mask};
-use crate::util::bytes::{fnv1a_64, slice_contains};
+use crate::util::bytes::slice_contains;
 use crate::util::narrow;
 use crate::util::scratch::with_query_scratch;
 
@@ -215,44 +215,6 @@ impl FrseBlock {
                 self.with_decoded_valid_row_pair(left_row_id, right_row_id, <[u8]>::eq)
             }
         }
-    }
-
-    /// 64-bit FNV-1a hash of `row_id` (`O(1)` lazily cached anchor hash in `WholeDictionary`),
-    /// returning `None` if `row_id` is `NULL`.
-    ///
-    /// # Errors
-    /// Returns [`RowError::IdOutOfBounds`] if `row_id >= self.row_count()`.
-    #[inline]
-    pub(in crate::block) fn hash_row_impl(&self, row_id: u32) -> Result<Option<u64>, RowError> {
-        if !self.is_valid(row_id)? {
-            return Ok(None);
-        }
-        let row_index = row_id as usize;
-        if let BlockData::WholeDictionary { anchors, ids, .. } = &self.data {
-            return Ok(Some(anchors.hashes()[ids.get(row_index) as usize]));
-        }
-        Ok(Some(self.with_decoded_valid_row(row_index, fnv1a_64)))
-    }
-
-    /// Vectorized batch 64-bit FNV-1a hashing across all rows into `output`
-    /// (`output.len() == row_count`).
-    ///
-    /// - For `WholeDictionary`, reuses lazily cached per-anchor FNV-1a hashes and broadcasts across
-    ///   64-row mini-blocks without rehashing duplicate values.
-    /// - For `NULL` rows, writes `0u64` (inspect [`Self::validity_bitmap`] to identify `NULL`s).
-    pub(in crate::block) fn hash_all_impl(&self, output: &mut Vec<u64>) {
-        if let BlockData::WholeDictionary { anchors, ids, .. } = &self.data {
-            let hashes = anchors.hashes();
-            broadcast_whole_dictionary_hashes(
-                hashes,
-                ids,
-                self.row_count as usize,
-                self.validity.as_deref(),
-                output,
-            );
-            return;
-        }
-        self.hash_all_with_impl(output, fnv1a_64);
     }
 
     /// Vectorized batch hashing across all rows using a caller-supplied hash function `hasher`

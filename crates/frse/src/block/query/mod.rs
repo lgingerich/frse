@@ -4,11 +4,11 @@
 //! Submodules:
 //! - [`scalar`]: Single-row SQL-nullable predicates (`byte_len`, `eq`, `ne`, `row_eq`,
 //!   `starts_with`, `ends_with`, `compare_bound`, `lt`, `le`, `gt`, `ge`, `compare_rows`,
-//!   `contains`) and scalar/batch hashing (`hash_row`, `hash_all`, `hash_all_with`).
+//!   `contains`) and batch hashing (`hash_all_with`).
 //! - [`filter`]: Vectorized 64-bit bitmap filters with selection-mask pushdown (`selection_mask`)
 //!   and SQL three-valued `NULL` semantics across equality, inequality, range, `BETWEEN`, `IN`,
-//!   prefix, suffix, substring, ASCII case-insensitive, `IS NULL` / `IS NOT NULL`, and pluggable
-//!   [`Collation`](super::Collation) hooks.
+//!   prefix, suffix, substring, ASCII case-insensitive, `IS NULL` / `IS NOT NULL`, and generic
+//!   predicate pushdown.
 //! - [`prune`]: Block-level zone-map (`value_min`, `value_max`) and radix alphabet/skeleton
 //!   pruning (`might_contain`, `might_contain_range`, `might_contain_prefix`,
 //!   `might_contain_substring`).

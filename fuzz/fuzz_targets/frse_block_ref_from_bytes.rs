@@ -19,7 +19,7 @@ fn exercise_block_ref(data: &[u8], options: &ReadOptions<'_>) {
         let _ = block_ref.has_nulls();
         let _ = block_ref.valid_count();
         let _ = block_ref.is_materialized();
-        let _ = block_ref.verify_checksum();
+        let _ = frse::verify_block_checksum(block_ref.wire_bytes());
         let _ = block_ref.total_raw_bytes();
         if row_count > 0 {
             let _ = block_ref.is_valid(0);
