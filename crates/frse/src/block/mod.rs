@@ -26,6 +26,7 @@ use radix_residual::{PackedResidual, RadixResidual, SkeletonResidual};
 
 use std::cmp::Ordering;
 use std::fmt;
+use std::marker::PhantomData;
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
@@ -924,9 +925,23 @@ impl Collation for AsciiCaseInsensitiveCollation {
     }
 }
 
+/// Type-state marker for an [`AnchorTable`] whose entries have no ordering guarantee
+/// (`Stride8Prefix`, `PrefixDictionary`).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Unsorted;
+
+/// Type-state marker for an [`AnchorTable`] whose entries are guaranteed to be in strict unsigned
+/// byte lexicographic order (`WholeDictionary`).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Sorted;
+
 /// Materialized anchor table (`+64B` padded for SIMD loads) plus optional compressed wire payload.
+///
+/// Parameterized by ordering state `S` ([`Unsorted`] for prefix frames, [`Sorted`] for
+/// `WholeDictionary`), so binary search, partition point, and front-coding are only callable on
+/// strictly sorted tables.
 #[derive(Debug)]
-pub(super) struct AnchorTable {
+pub(super) struct AnchorTable<S = Unsorted> {
     /// Materialized anchor bytes (padded `+64B`).
     pub(super) data: Vec<u8>,
     /// Prefix-sum byte offsets (`anchor_count + 1`).
@@ -944,9 +959,10 @@ pub(super) struct AnchorTable {
     pub(super) front_coded_lcp_wire: Option<Vec<u8>>,
     /// Maximum byte length of any anchor in this table.
     pub(super) len_max: u32,
+    order: PhantomData<S>,
 }
 
-impl Clone for AnchorTable {
+impl<S> Clone for AnchorTable<S> {
     fn clone(&self) -> Self {
         let hashes = self
             .hashes
@@ -959,11 +975,89 @@ impl Clone for AnchorTable {
             wire_compressed: self.wire_compressed.clone(),
             front_coded_lcp_wire: self.front_coded_lcp_wire.clone(),
             len_max: self.len_max,
+            order: PhantomData,
         }
     }
 }
 
-impl AnchorTable {
+impl AnchorTable<Unsorted> {
+    pub(super) const fn new_unsorted(
+        data: Vec<u8>,
+        byte_offsets: Vec<u32>,
+        wire_compressed: Option<Vec<u8>>,
+        len_max: u32,
+    ) -> Self {
+        Self {
+            data,
+            byte_offsets,
+            hashes: OnceLock::new(),
+            wire_compressed,
+            front_coded_lcp_wire: None,
+            len_max,
+            order: PhantomData,
+        }
+    }
+}
+
+impl AnchorTable<Sorted> {
+    pub(super) const fn new_sorted(
+        data: Vec<u8>,
+        byte_offsets: Vec<u32>,
+        wire_compressed: Option<Vec<u8>>,
+        front_coded_lcp_wire: Option<Vec<u8>>,
+        len_max: u32,
+    ) -> Self {
+        Self {
+            data,
+            byte_offsets,
+            hashes: OnceLock::new(),
+            wire_compressed,
+            front_coded_lcp_wire,
+            len_max,
+            order: PhantomData,
+        }
+    }
+
+    #[inline(always)]
+    pub(super) const fn is_front_coded(&self) -> bool {
+        self.front_coded_lcp_wire.is_some()
+    }
+
+    /// Binary-search a strictly sorted [`AnchorTable`] (`WholeDictionary`) for `needle`.
+    #[inline]
+    pub(super) fn binary_search(&self, needle: &[u8]) -> Result<usize, usize> {
+        let mut low = 0usize;
+        let mut high = self.count();
+        while low < high {
+            let mid = low + (high - low) / 2;
+            match self.slice(mid).cmp(needle) {
+                Ordering::Less => low = mid + 1,
+                Ordering::Greater => high = mid,
+                Ordering::Equal => return Ok(mid),
+            }
+        }
+        Err(low)
+    }
+
+    /// Return the first index in `0..=self.count()` for which `pred(anchor)` is `false` on a
+    /// strictly sorted [`AnchorTable`] (`WholeDictionary`).
+    #[inline]
+    pub(super) fn partition_point(&self, mut pred: impl FnMut(&[u8]) -> bool) -> usize {
+        let mut low = 0usize;
+        let mut high = self.count();
+        while low < high {
+            let mid = low + (high - low) / 2;
+            if pred(self.slice(mid)) {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+        low
+    }
+}
+
+impl<S> AnchorTable<S> {
     #[inline(always)]
     pub(super) fn count(&self) -> usize {
         self.byte_offsets
@@ -987,11 +1081,6 @@ impl AnchorTable {
     #[inline(always)]
     pub(super) const fn is_wire_compressed(&self) -> bool {
         self.wire_compressed.is_some()
-    }
-
-    #[inline(always)]
-    pub(super) const fn is_front_coded(&self) -> bool {
-        self.front_coded_lcp_wire.is_some()
     }
 
     #[inline(always)]
@@ -1027,39 +1116,6 @@ impl AnchorTable {
             }
             hashes
         })
-    }
-
-    /// Binary-search a strictly sorted [`AnchorTable`] (`WholeDictionary`) for `needle`.
-    #[inline]
-    pub(super) fn binary_search(&self, needle: &[u8]) -> Result<usize, usize> {
-        let mut low = 0usize;
-        let mut high = self.count();
-        while low < high {
-            let mid = low + (high - low) / 2;
-            match self.slice(mid).cmp(needle) {
-                Ordering::Less => low = mid + 1,
-                Ordering::Greater => high = mid,
-                Ordering::Equal => return Ok(mid),
-            }
-        }
-        Err(low)
-    }
-
-    /// Return the first index in `0..=self.count()` for which `pred(anchor)` is `false` on a
-    /// strictly sorted [`AnchorTable`] (`WholeDictionary`).
-    #[inline]
-    pub(super) fn partition_point(&self, mut pred: impl FnMut(&[u8]) -> bool) -> usize {
-        let mut low = 0usize;
-        let mut high = self.count();
-        while low < high {
-            let mid = low + (high - low) / 2;
-            if pred(self.slice(mid)) {
-                low = mid + 1;
-            } else {
-                high = mid;
-            }
-        }
-        low
     }
 }
 
@@ -1248,7 +1304,7 @@ pub(super) enum ZoneMapCache {
 #[derive(Debug, Clone)]
 pub(super) enum BlockData {
     WholeDictionary {
-        anchors: AnchorTable,
+        anchors: AnchorTable<Sorted>,
         ids: MiniBlockIds,
         /// Byte offset at the start of each 64-row mini-block (`group_count + 1`), enabling
         /// `O(wire_len)` deserialization memory and 4-quarter ILP decode.

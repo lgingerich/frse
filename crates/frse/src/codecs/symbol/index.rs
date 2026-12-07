@@ -83,10 +83,11 @@ impl PhraseIndex {
         let mut index = Self::with_buckets(bucket_count);
         let mut overflow_pending = Vec::new();
         long_symbols.sort_unstable_by_key(|entry| Reverse(entry.0));
+        let mut builder = index.begin_build(&mut overflow_pending);
         for &(len_u8, code) in long_symbols.iter() {
             let phrase = symbol_table.phrase(usize::from(code));
             let word = read_le_prefix8(phrase);
-            index.insert_slot(
+            builder.insert_slot(
                 HashSlot {
                     word,
                     offset: 0,
@@ -94,11 +95,10 @@ impl PhraseIndex {
                     len: len_u8,
                     has_overflow: false,
                 },
-                &mut overflow_pending,
                 None,
             );
         }
-        index.finalize_overflow(&mut overflow_pending);
+        builder.finish();
         index
     }
 
@@ -122,9 +122,7 @@ impl PhraseIndex {
             self.bucket_nonempty[bucket >> 6] &= !(1u64 << (bucket & 63));
         }
         scratch.used3.clear();
-        self.overflow.clear();
         scratch.long_symbols.clear();
-        scratch.overflow_pending.clear();
 
         for (id, span) in symbol_slices.iter().enumerate() {
             // The trainer holds at most `SYMBOLS_MAX` phrases, so ids fit a `u16` code.
@@ -146,11 +144,12 @@ impl PhraseIndex {
         scratch
             .long_symbols
             .sort_unstable_by_key(|entry| Reverse(entry.0));
+        let mut builder = self.begin_build(&mut scratch.overflow_pending);
         for &(len_u8, code, offset_u32) in &scratch.long_symbols {
             let offset = offset_u32 as usize;
             let len = usize::from(len_u8);
             let word = read_le_prefix8(&table_bytes[offset..offset + len]);
-            self.insert_slot(
+            builder.insert_slot(
                 HashSlot {
                     word,
                     offset: offset_u32,
@@ -158,11 +157,10 @@ impl PhraseIndex {
                     len: len_u8,
                     has_overflow: false,
                 },
-                &mut scratch.overflow_pending,
                 Some(&mut scratch.used3),
             );
         }
-        self.finalize_overflow(&mut scratch.overflow_pending);
+        builder.finish();
         assert!(
             scratch.used2.len() <= symbol_slices.len(),
             "each 2-byte phrase marks at most one short2 key"
@@ -173,67 +171,18 @@ impl PhraseIndex {
         );
     }
 
-    #[inline]
-    fn insert_slot(
-        &mut self,
-        entry: HashSlot,
-        overflow_pending: &mut Vec<(u16, HashSlot)>,
-        used3: Option<&mut Vec<u16>>,
-    ) {
-        let bucket = hash3_bucket(
-            (entry.word & 0x00FF_FFFF) as u32,
-            self.hash_shift,
-            self.hash_mask,
-        );
-        let slots = &mut self.hash3[bucket];
-        if slots[0].len == 0 {
-            if let Some(used_buckets) = used3 {
-                used_buckets.push(narrow(bucket));
-            }
-            self.bucket_nonempty[bucket >> 6] |= 1u64 << (bucket & 63);
+    /// Enter the build phase, clearing `overflow` and `overflow_pending` so every spilled slot is
+    /// finalized exactly once via [`PhraseIndexBuilder::finish`].
+    fn begin_build<'a>(
+        &'a mut self,
+        overflow_pending: &'a mut Vec<(u16, HashSlot)>,
+    ) -> PhraseIndexBuilder<'a> {
+        self.overflow.clear();
+        overflow_pending.clear();
+        PhraseIndexBuilder {
+            index: self,
+            overflow_pending,
         }
-        for slot in slots.iter_mut() {
-            if slot.len == 0 {
-                *slot = entry;
-                return;
-            }
-        }
-        overflow_pending.push((narrow(bucket), entry));
-    }
-
-    fn finalize_overflow(&mut self, overflow_pending: &mut [(u16, HashSlot)]) {
-        assert!(
-            self.overflow.is_empty(),
-            "overflow spans index from 0, so callers start from a cleared overflow list"
-        );
-        if overflow_pending.is_empty() {
-            return;
-        }
-        overflow_pending.sort_unstable_by(|left, right| {
-            left.0
-                .cmp(&right.0)
-                .then_with(|| right.1.len.cmp(&left.1.len))
-        });
-        let mut index = 0usize;
-        while index < overflow_pending.len() {
-            let bucket = overflow_pending[index].0 as usize;
-            let start = self.overflow.len();
-            while index < overflow_pending.len() && overflow_pending[index].0 as usize == bucket {
-                self.overflow.push(overflow_pending[index].1);
-                index += 1;
-            }
-            let count = self.overflow.len() - start;
-            self.overflow_span[bucket] = OverflowSpan {
-                start: narrow(start),
-                count: narrow(count),
-            };
-            self.hash3[bucket][3].has_overflow = true;
-        }
-        assert_eq!(
-            self.overflow.len(),
-            overflow_pending.len(),
-            "every pending overflow slot lands in exactly one bucket span"
-        );
     }
 
     #[inline(never)]
@@ -403,6 +352,72 @@ impl PhraseIndex {
             // One byte left: only a single-byte code fits.
         }
         (1, single[usize::from(source[position])])
+    }
+}
+
+/// Scoped build handle for [`PhraseIndex`] that prevents querying before overflow spans are
+/// finalized and prevents double-finalization by consuming `self` in [`Self::finish`].
+#[must_use = "call finish() to finalize overflow spans before querying PhraseIndex"]
+struct PhraseIndexBuilder<'a> {
+    index: &'a mut PhraseIndex,
+    overflow_pending: &'a mut Vec<(u16, HashSlot)>,
+}
+
+impl PhraseIndexBuilder<'_> {
+    #[inline]
+    fn insert_slot(&mut self, entry: HashSlot, used3: Option<&mut Vec<u16>>) {
+        let bucket = hash3_bucket(
+            (entry.word & 0x00FF_FFFF) as u32,
+            self.index.hash_shift,
+            self.index.hash_mask,
+        );
+        let slots = &mut self.index.hash3[bucket];
+        if slots[0].len == 0 {
+            if let Some(used_buckets) = used3 {
+                used_buckets.push(narrow(bucket));
+            }
+            self.index.bucket_nonempty[bucket >> 6] |= 1u64 << (bucket & 63);
+        }
+        for slot in slots.iter_mut() {
+            if slot.len == 0 {
+                *slot = entry;
+                return;
+            }
+        }
+        self.overflow_pending.push((narrow(bucket), entry));
+    }
+
+    fn finish(self) {
+        if self.overflow_pending.is_empty() {
+            return;
+        }
+        self.overflow_pending.sort_unstable_by(|left, right| {
+            left.0
+                .cmp(&right.0)
+                .then_with(|| right.1.len.cmp(&left.1.len))
+        });
+        let mut index = 0usize;
+        while index < self.overflow_pending.len() {
+            let bucket = self.overflow_pending[index].0 as usize;
+            let start = self.index.overflow.len();
+            while index < self.overflow_pending.len()
+                && self.overflow_pending[index].0 as usize == bucket
+            {
+                self.index.overflow.push(self.overflow_pending[index].1);
+                index += 1;
+            }
+            let count = self.index.overflow.len() - start;
+            self.index.overflow_span[bucket] = OverflowSpan {
+                start: narrow(start),
+                count: narrow(count),
+            };
+            self.index.hash3[bucket][3].has_overflow = true;
+        }
+        assert_eq!(
+            self.index.overflow.len(),
+            self.overflow_pending.len(),
+            "every pending overflow slot lands in exactly one bucket span"
+        );
     }
 }
 
@@ -579,10 +594,33 @@ impl Short2Map {
     }
 }
 
+/// RAII guard returned by [`IndexScratch::load_short2`] that restores every loaded key back to
+/// `u16::MAX` on drop, even on unwind, so the shared 64K 2-byte LUT stays clean between uses.
+pub(super) struct Short2LutGuard<'a> {
+    lut: &'a mut [u16],
+    entries: &'a [(u16, u16)],
+}
+
+impl Short2LutGuard<'_> {
+    #[inline(always)]
+    pub(super) fn lut(&self) -> &[u16] {
+        self.lut
+    }
+}
+
+impl Drop for Short2LutGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        for &(key, _) in self.entries {
+            self.lut[usize::from(key)] = u16::MAX;
+        }
+    }
+}
+
 /// Reusable scratch buffers for sparse-clearing [`PhraseIndex`] across training rounds
 /// and sharing the 64K direct 2-byte LUT with batch row encoding.
 pub(super) struct IndexScratch {
-    pub(super) short2: Vec<u16>,
+    short2: Vec<u16>,
     used2: Vec<u16>,
     used3: Vec<u16>,
     long_symbols: Vec<(u8, u16, u32)>,
@@ -598,6 +636,23 @@ impl IndexScratch {
             long_symbols: Vec::with_capacity(SYMBOLS_MAX),
             overflow_pending: Vec::with_capacity(512),
         }
+    }
+
+    /// Borrow the 64K 2-byte lookup table for read-only matching during training.
+    #[inline(always)]
+    pub(super) fn short2_lut(&self) -> &[u16] {
+        &self.short2
+    }
+
+    /// Populate `short2` with `entries` and return an RAII guard that resets them to `u16::MAX`
+    /// when dropped.
+    #[inline]
+    pub(super) fn load_short2<'a>(&'a mut self, entries: &'a [(u16, u16)]) -> Short2LutGuard<'a> {
+        let lut = &mut self.short2[..];
+        for &(key, code) in entries {
+            lut[usize::from(key)] = code;
+        }
+        Short2LutGuard { lut, entries }
     }
 
     /// Sparse-reset `short2` back to all `u16::MAX` so batch encoding can safely reuse it.

@@ -7,7 +7,8 @@
 //!   prefixes.
 
 use std::collections::HashMap;
-use std::sync::{Arc, OnceLock};
+use std::marker::PhantomData;
+use std::sync::Arc;
 
 use super::residual::{
     ResidualFraming, SymbolChoice, encode_symbol_or_radix64_or_raw, select_symbol_table,
@@ -21,7 +22,7 @@ use super::{
 use super::{assert_framed_totals, collect_row_offsets};
 use crate::block::{
     AnchorTable, BlockData, FrseBlock, PREFIX_DICTIONARY_PREFIXES_MAX, PrefixFrame, PrefixIndex,
-    ResidualData, STRIDE8_ROWS,
+    ResidualData, STRIDE8_ROWS, Sorted, Unsorted,
 };
 use crate::codecs::mini_block::{GroupKind, MINI_BLOCK_ROWS, MiniBlockIds};
 use crate::codecs::radix::{Radix64Candidate, RadixSample, discover_radix64_sample};
@@ -126,73 +127,81 @@ struct AnchorCompression {
     seed_fingerprint: Option<u128>,
 }
 
-struct WholeDictionaryDedup {
+struct WholeDictionaryDedup<S = Unsorted> {
     anchor_data: Vec<u8>,
     anchor_offsets: Vec<u32>,
     ids: Vec<u32>,
     total_raw: u32,
     anchor_len_max: u32,
+    order: PhantomData<S>,
 }
 
-/// Sort deduplicated `WholeDictionary` anchors in strict unsigned byte lexicographic order and
-/// remap `ids` accordingly. Skips sorting/copying when the anchors are already strictly ascending.
-fn sort_whole_dictionary_anchors(dedup: &mut WholeDictionaryDedup) {
-    let distinct = dedup
-        .anchor_offsets
-        .len()
-        .checked_sub(1)
-        .expect("anchor_offsets is a prefix-sum array seeded with offsets[0]");
-    if distinct <= 1 {
-        return;
-    }
-    fn slice_at<'a>(data: &'a [u8], byte_offsets: &[u32], id: usize) -> &'a [u8] {
-        &data[byte_offsets[id] as usize..byte_offsets[id + 1] as usize]
-    }
-    let already_sorted = (1..distinct).all(|index| {
-        slice_at(&dedup.anchor_data, &dedup.anchor_offsets, index - 1)
-            < slice_at(&dedup.anchor_data, &dedup.anchor_offsets, index)
-    });
-    if already_sorted {
-        return;
-    }
+impl WholeDictionaryDedup<Unsorted> {
+    /// Sort deduplicated `WholeDictionary` anchors in strict unsigned byte lexicographic order and
+    /// remap `ids` accordingly. Skips sorting/copying when the anchors are already strictly
+    /// ascending.
+    fn sort(mut self) -> WholeDictionaryDedup<Sorted> {
+        let distinct = self
+            .anchor_offsets
+            .len()
+            .checked_sub(1)
+            .expect("anchor_offsets is a prefix-sum array seeded with offsets[0]");
+        fn slice_at<'a>(data: &'a [u8], byte_offsets: &[u32], id: usize) -> &'a [u8] {
+            &data[byte_offsets[id] as usize..byte_offsets[id + 1] as usize]
+        }
+        let already_sorted = distinct <= 1
+            || (1..distinct).all(|index| {
+                slice_at(&self.anchor_data, &self.anchor_offsets, index - 1)
+                    < slice_at(&self.anchor_data, &self.anchor_offsets, index)
+            });
+        if !already_sorted {
+            let mut order: Vec<u32> = (0..narrow::<u32, _>(distinct)).collect();
+            order.sort_unstable_by(|&left_id, &right_id| {
+                slice_at(&self.anchor_data, &self.anchor_offsets, left_id as usize).cmp(slice_at(
+                    &self.anchor_data,
+                    &self.anchor_offsets,
+                    right_id as usize,
+                ))
+            });
 
-    let mut order: Vec<u32> = (0..narrow::<u32, _>(distinct)).collect();
-    order.sort_unstable_by(|&left_id, &right_id| {
-        slice_at(&dedup.anchor_data, &dedup.anchor_offsets, left_id as usize).cmp(slice_at(
-            &dedup.anchor_data,
-            &dedup.anchor_offsets,
-            right_id as usize,
-        ))
-    });
-
-    let mut remap = vec![0u32; distinct];
-    let mut sorted_data = Vec::with_capacity(dedup.anchor_data.len());
-    let mut sorted_offsets = Vec::with_capacity(distinct + 1);
-    sorted_offsets.push(0u32);
-    for (new_id, &old_id) in order.iter().enumerate() {
-        remap[old_id as usize] = narrow(new_id);
-        sorted_data.extend_from_slice(slice_at(
-            &dedup.anchor_data,
-            &dedup.anchor_offsets,
-            old_id as usize,
-        ));
-        sorted_offsets.push(narrow(sorted_data.len()));
+            let mut remap = vec![0u32; distinct];
+            let mut sorted_data = Vec::with_capacity(self.anchor_data.len());
+            let mut sorted_offsets = Vec::with_capacity(distinct + 1);
+            sorted_offsets.push(0u32);
+            for (new_id, &old_id) in order.iter().enumerate() {
+                remap[old_id as usize] = narrow(new_id);
+                sorted_data.extend_from_slice(slice_at(
+                    &self.anchor_data,
+                    &self.anchor_offsets,
+                    old_id as usize,
+                ));
+                sorted_offsets.push(narrow(sorted_data.len()));
+            }
+            for row_anchor_id in &mut self.ids {
+                *row_anchor_id = remap[*row_anchor_id as usize];
+            }
+            assert_eq!(
+                sorted_data.len(),
+                self.anchor_data.len(),
+                "sorting permutes the anchors without adding or dropping bytes"
+            );
+            assert_eq!(
+                sorted_offsets.len(),
+                distinct + 1,
+                "sorting keeps one offset per anchor plus the end"
+            );
+            self.anchor_data = sorted_data;
+            self.anchor_offsets = sorted_offsets;
+        }
+        WholeDictionaryDedup {
+            anchor_data: self.anchor_data,
+            anchor_offsets: self.anchor_offsets,
+            ids: self.ids,
+            total_raw: self.total_raw,
+            anchor_len_max: self.anchor_len_max,
+            order: PhantomData,
+        }
     }
-    for row_anchor_id in &mut dedup.ids {
-        *row_anchor_id = remap[*row_anchor_id as usize];
-    }
-    assert_eq!(
-        sorted_data.len(),
-        dedup.anchor_data.len(),
-        "sorting permutes the anchors without adding or dropping bytes"
-    );
-    assert_eq!(
-        sorted_offsets.len(),
-        distinct + 1,
-        "sorting keeps one offset per anchor plus the end"
-    );
-    dedup.anchor_data = sorted_data;
-    dedup.anchor_offsets = sorted_offsets;
 }
 
 /// Most distinct values a `WholeDictionary` block of `row_count` rows may hold before encode
@@ -281,6 +290,7 @@ impl FrseBlock {
             ids,
             total_raw,
             anchor_len_max,
+            order: PhantomData,
         })
     }
 
@@ -290,17 +300,17 @@ impl FrseBlock {
         scratch: Option<&mut SymbolScratchSlot>,
     ) -> Result<Self, R> {
         let row_count = rows.len();
-        let Some(mut dedup) = Self::deduplicate_whole_dictionary_rows(&rows) else {
+        let Some(dedup) = Self::deduplicate_whole_dictionary_rows(&rows) else {
             return Err(rows);
         };
-        sort_whole_dictionary_anchors(&mut dedup);
         let WholeDictionaryDedup {
             anchor_data,
             anchor_offsets,
             ids,
             total_raw,
             anchor_len_max,
-        } = dedup;
+            order: PhantomData::<Sorted>,
+        } = dedup.sort();
 
         let distinct = anchor_offsets.len() - 1;
         assert_eq!(
@@ -339,7 +349,7 @@ impl FrseBlock {
         } = compress_whole_dictionary_anchors(&anchor_data, &anchor_slices, settings, scratch);
         drop(anchor_slices);
 
-        let anchors = padded_anchor_table(
+        let anchors = padded_sorted_anchor_table(
             AnchorBytesOwned {
                 data: anchor_data,
                 byte_offsets: anchor_offsets,
@@ -398,7 +408,7 @@ impl FrseBlock {
             scratch,
         );
         let prefix = PrefixFrame {
-            anchors: padded_anchor_table(anchors, payload.anchors.wire_compressed, None),
+            anchors: padded_unsorted_anchor_table(anchors, payload.anchors.wire_compressed),
             index: PrefixIndex::Stride8 { prefix_lens },
         };
         assert_framed_totals(&row_out_offsets, row_count, total_raw_bytes);
@@ -472,7 +482,7 @@ impl FrseBlock {
             len_max: narrow(anchor_len_max),
         };
         let prefix = PrefixFrame {
-            anchors: padded_anchor_table(anchors, payload.anchors.wire_compressed, None),
+            anchors: padded_unsorted_anchor_table(anchors, payload.anchors.wire_compressed),
             index: PrefixIndex::Dictionary { row_anchors },
         };
         assert_framed_totals(&row_out_offsets, row_count, total_raw_bytes);
@@ -560,13 +570,11 @@ struct AnchorBytesOwned {
     len_max: u32,
 }
 
-/// Pad the anchor bytes with [`DECODE_BUFFER_PADDING`] for SIMD loads, release oversized
-/// capacity, and build the in-memory [`AnchorTable`].
-fn padded_anchor_table(
+/// Pad anchor bytes with [`DECODE_BUFFER_PADDING`] for SIMD loads and release oversized capacity.
+fn pad_anchor_buffers(
     anchors: AnchorBytesOwned,
     mut wire_compressed: Option<Vec<u8>>,
-    front_coded_lcp_wire: Option<Vec<u8>>,
-) -> AnchorTable {
+) -> (Vec<u8>, Vec<u32>, Option<Vec<u8>>, u32) {
     let AnchorBytesOwned {
         mut data,
         mut byte_offsets,
@@ -587,14 +595,34 @@ fn padded_anchor_table(
     if let Some(ref mut compressed_buffer) = wire_compressed {
         shrink_if_oversized(compressed_buffer);
     }
-    AnchorTable {
+    (data, byte_offsets, wire_compressed, len_max)
+}
+
+/// Build an unsorted [`AnchorTable`] (`Stride8Prefix` / `PrefixDictionary`).
+fn padded_unsorted_anchor_table(
+    anchors: AnchorBytesOwned,
+    wire_compressed: Option<Vec<u8>>,
+) -> AnchorTable<Unsorted> {
+    let (data, byte_offsets, wire_compressed, len_max) =
+        pad_anchor_buffers(anchors, wire_compressed);
+    AnchorTable::new_unsorted(data, byte_offsets, wire_compressed, len_max)
+}
+
+/// Build a strictly sorted [`AnchorTable`] (`WholeDictionary`).
+fn padded_sorted_anchor_table(
+    anchors: AnchorBytesOwned,
+    wire_compressed: Option<Vec<u8>>,
+    front_coded_lcp_wire: Option<Vec<u8>>,
+) -> AnchorTable<Sorted> {
+    let (data, byte_offsets, wire_compressed, len_max) =
+        pad_anchor_buffers(anchors, wire_compressed);
+    AnchorTable::new_sorted(
         data,
         byte_offsets,
-        hashes: OnceLock::new(),
         wire_compressed,
         front_coded_lcp_wire,
         len_max,
-    }
+    )
 }
 
 /// [`encode_stride8_prefix_anchors`] result.

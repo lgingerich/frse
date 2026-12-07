@@ -4,7 +4,9 @@
 use std::cmp::Ordering;
 
 use super::super::radix_residual::SuffixPlacement;
-use super::super::{AnchorTable, BlockData, FrseBlock, ResidualData, raw_row_span, row_len};
+use super::super::{
+    AnchorTable, BlockData, FrseBlock, ResidualData, Sorted, raw_row_span, row_len,
+};
 use crate::codecs::mini_block::{GroupKind, MINI_BLOCK_ROWS, MiniBlockIds, group_row_count};
 use crate::codecs::symbol::{
     symbol_early_exit_compare, symbol_early_exit_ends_with, symbol_early_exit_eq,
@@ -709,7 +711,7 @@ impl FrseBlock {
 /// Hash each `WholeDictionary` anchor once with `hasher` and broadcast the hashes to all
 /// `row_count` rows (`0` for `NULL` rows).
 fn hash_whole_dictionary_with(
-    anchors: &AnchorTable,
+    anchors: &AnchorTable<Sorted>,
     ids: &MiniBlockIds,
     row_count: usize,
     validity: Option<&[u8]>,

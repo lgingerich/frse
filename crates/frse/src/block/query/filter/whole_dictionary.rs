@@ -3,7 +3,7 @@
 
 use std::ops::Range;
 
-use crate::block::AnchorTable;
+use crate::block::{AnchorTable, Sorted};
 use fearless_simd::{Level, dispatch, prelude::*, u8x16};
 
 use crate::codecs::mini_block::{GroupKind, MINI_BLOCK_ROWS, MiniBlockIds, group_row_count};
@@ -24,7 +24,7 @@ fn group_active_bits(active_rows: ActiveRows<'_>, group_index: usize, count: usi
 }
 
 pub(super) fn filter_eq_whole_dictionary(
-    anchors: &AnchorTable,
+    anchors: &AnchorTable<Sorted>,
     ids: &MiniBlockIds,
     needle: &[u8],
     active_rows: ActiveRows<'_>,
@@ -408,7 +408,7 @@ fn filter_id_range_whole_dictionary_wide(
 /// Evaluate `predicate` once per distinct `WholeDictionary` anchor and broadcast to all 64-row
 /// groups, masking with `selection_mask` and `validity`.
 pub(super) fn broadcast_whole_dictionary_hits(
-    anchors: &AnchorTable,
+    anchors: &AnchorTable<Sorted>,
     ids: &MiniBlockIds,
     active_rows: ActiveRows<'_>,
     output_bitmap: &mut [u64],
@@ -486,11 +486,10 @@ fn broadcast_anchor_matches(
 mod tests {
     use crate::config::DECODE_BUFFER_PADDING;
     use crate::util::bitmap::init_bitmap;
-    use std::sync::OnceLock;
 
     use super::*;
 
-    fn build_anchor_table(count: usize) -> AnchorTable {
+    fn build_anchor_table(count: usize) -> AnchorTable<Sorted> {
         let mut data = Vec::with_capacity(count * 8 + DECODE_BUFFER_PADDING as usize);
         let mut byte_offsets = Vec::with_capacity(count + 1);
         byte_offsets.push(0);
@@ -502,14 +501,7 @@ mod tests {
             byte_offsets.push(narrow(data.len()));
         }
         data.resize(data.len() + DECODE_BUFFER_PADDING as usize, 0);
-        AnchorTable {
-            data,
-            byte_offsets,
-            hashes: OnceLock::new(),
-            wire_compressed: None,
-            front_coded_lcp_wire: None,
-            len_max: narrow(len_max),
-        }
+        AnchorTable::new_sorted(data, byte_offsets, None, None, narrow(len_max))
     }
 
     #[test]

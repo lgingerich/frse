@@ -11,7 +11,7 @@ use super::whole_dictionary::{broadcast_whole_dictionary_hits, filter_eq_whole_d
 use crate::block::query::{STACK_ROW_CAPACITY, STACK_ROW_LEN_MAX};
 use crate::block::{
     AnchorTable, BlockData, FrseBlock, PackedResidual, PrefixIndex, RadixResidual, ResidualData,
-    ResidualMode, SkeletonResidual, raw_row_span, row_len, skeleton_row_span,
+    ResidualMode, SkeletonResidual, Sorted, raw_row_span, row_len, skeleton_row_span,
 };
 use crate::codecs::mini_block::MiniBlockIds;
 use crate::codecs::radix::PackedAlphabet;
@@ -671,7 +671,7 @@ fn filter_eq_direct_packed<A: PackedAlphabet>(
 
 /// `WholeDictionary` `IN`: look each anchor up once and broadcast the hits to its rows.
 fn filter_in_whole_dictionary(
-    anchors: &AnchorTable,
+    anchors: &AnchorTable<Sorted>,
     ids: &MiniBlockIds,
     lookup: &NeedleLookup<'_>,
     active_rows: ActiveRows<'_>,

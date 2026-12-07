@@ -8,10 +8,11 @@
 use std::cell::RefCell;
 use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
+use std::marker::PhantomData;
 use std::sync::Arc;
 
 use super::encode::SymbolEncoder;
-use super::index::{IndexScratch, PhraseIndex, PhraseSpan};
+use super::index::{IndexScratch, PhraseIndex, PhraseSpan, Short2LutGuard};
 use super::{PHRASE_LEN_MAX, SYMBOLS_MAX, SymbolTable, SymbolWidth, symbol_table_capacity};
 use crate::config::{CodecConfig, TRAINING_SAMPLE_CHUNK_BYTES_MAX};
 use crate::util::bytes::{FIBONACCI_HASH_MULTIPLIER, coprime_stride, fnv64_parts};
@@ -159,46 +160,26 @@ impl SymbolTable {
             has_holdout,
         };
 
-        let (symbol_table, encoder) = with_symbol_scratch(scratch, |unguarded| {
-            // RAII guard ensures `index_scratch.short2` is restored to all `u16::MAX` even on
-            // unwind.
-            let guard = TrainShort2Guard(unguarded);
-            let symbol_scratch = &mut *guard.0;
-
-            // Stage 1: Always train a clean `U8`-native table (compact `<= 768` merge pool) so `U8`
-            // is never a degraded top-256 slice of a fragmented 1,600–4,096-entry `U12` pool, and
-            // so `U12` competes apples-to-apples against a real `U8` dictionary on `eval_samples`.
-            let Some(u8_total_estimate) =
-                train_u8_stage(symbol_scratch, &train_context, u8_pool_capacity, allow_u12)
-            else {
-                return symbol_scratch.u8_table();
-            };
-
-            // Stage 2: Train a dedicated `U12` table cleanly from single bytes and accept it iff
-            // it beats the native `U8` candidate by `> 3%` out-of-sample (amortizing `U12`'s
-            // slower 12-bit decode path and larger dictionary).
-            let wide_capacity = symbols_max.min(block_capacity);
-            let wide_single = run_generation_rounds(symbol_scratch, &train_context, wide_capacity);
-            let (active_wide_symbols, u12_total_estimate) =
-                measure_wide_candidate(symbol_scratch, &train_context, &wide_single);
-
-            if active_wide_symbols.len() > 256
-                && (u8_total_estimate as f64) > (u12_total_estimate as f64) * 1.03
-            {
-                let missing_singles = match coverage {
-                    U12ByteCoverage::All => Some(present),
-                    U12ByteCoverage::Present => None,
-                };
-                build_final_table(
-                    &symbol_scratch.table_bytes,
-                    &symbol_scratch.symbol_slices,
-                    &symbol_scratch.usage,
-                    active_wide_symbols,
-                    SymbolWidth::U12,
-                    missing_singles,
-                )
-            } else {
-                symbol_scratch.u8_table()
+        let (symbol_table, encoder) = with_symbol_scratch(scratch, |symbol_scratch| {
+            // Scoped training session restores `index_scratch.short2` to all `u16::MAX` on drop
+            // (even on unwind) and enforces Stage 1 (`U8`) before `into_u8_table` or Stage 2
+            // (`U12`).
+            let (session, u8_total_estimate) = symbol_scratch.start_training().train_u8_stage(
+                &train_context,
+                u8_pool_capacity,
+                allow_u12,
+            );
+            match u8_total_estimate {
+                None => session.into_u8_table(),
+                Some(u8_total_estimate) => {
+                    let wide_capacity = symbols_max.min(block_capacity);
+                    session.train_u12_or_u8(
+                        &train_context,
+                        wide_capacity,
+                        u8_total_estimate,
+                        coverage,
+                    )
+                }
             }
         });
         assert!(
@@ -260,6 +241,102 @@ impl Drop for TrainShort2Guard<'_> {
     #[inline]
     fn drop(&mut self) {
         self.0.index_scratch.clear_short2();
+    }
+}
+
+/// Type-state marker for a [`TrainingSession`] before Stage 1 (`U8`) has populated `u8_*`.
+struct Idle;
+
+/// Type-state marker for a [`TrainingSession`] whose Stage 1 (`U8`) candidate is populated in
+/// `u8_bytes` / `u8_slices` / `u8_usage`.
+struct U8Trained;
+
+/// Scoped training session over [`SymbolTrainScratch`] that:
+/// 1. guarantees `index_scratch.short2` is restored to `u16::MAX` on drop (even on unwind), and
+/// 2. enforces that Stage 1 (`U8`) populates `u8_*` before `into_u8_table` or Stage 2 (`U12`) runs.
+struct TrainingSession<'a, S> {
+    guard: TrainShort2Guard<'a>,
+    state: PhantomData<S>,
+}
+
+impl<'a> TrainingSession<'a, Idle> {
+    /// Stage 1: Train a clean `U8`-native table (compact `<= 768` merge pool) so `U8` is never a
+    /// degraded top-256 slice of a fragmented 1,600–4,096-entry `U12` pool, and so `U12` competes
+    /// apples-to-apples against a real `U8` dictionary on `eval_samples`.
+    ///
+    /// Returns the transitioned [`U8Trained`] session plus `Some(u8_total_estimate)` when Stage 2
+    /// (`U12`) should compete against it, or `None` when the `U8` table should be emitted directly.
+    fn train_u8_stage(
+        self,
+        context: &TrainContext<'_>,
+        u8_pool_capacity: usize,
+        allow_u12: bool,
+    ) -> (TrainingSession<'a, U8Trained>, Option<usize>) {
+        let u8_estimate = train_u8_stage(self.guard.0, context, u8_pool_capacity, allow_u12);
+        let trained = TrainingSession {
+            guard: self.guard,
+            state: PhantomData::<U8Trained>,
+        };
+        (trained, u8_estimate)
+    }
+}
+
+impl TrainingSession<'_, U8Trained> {
+    /// Materialize the final table of the trained `U8` stage (`u8_bytes`, `u8_slices`, `u8_usage`).
+    fn into_u8_table(self) -> (Arc<SymbolTable>, SymbolEncoder) {
+        let scratch = &*self.guard.0;
+        assert!(
+            scratch.u8_slices.len() <= 256,
+            "U8 symbol codes are one byte"
+        );
+        assert_eq!(
+            scratch.u8_usage.len(),
+            scratch.u8_slices.len(),
+            "the U8 stage stores one usage count per phrase"
+        );
+        build_final_table(
+            &scratch.u8_bytes,
+            &scratch.u8_slices,
+            &scratch.u8_usage,
+            (0..scratch.u8_slices.len()).collect(),
+            SymbolWidth::U8,
+            None,
+        )
+    }
+
+    /// Stage 2: Train a dedicated `U12` table cleanly from single bytes and accept it iff it beats
+    /// the native `U8` candidate by `> 3%` out-of-sample (amortizing `U12`'s slower 12-bit decode
+    /// path and larger dictionary).
+    fn train_u12_or_u8(
+        self,
+        context: &TrainContext<'_>,
+        wide_capacity: usize,
+        u8_total_estimate: usize,
+        coverage: U12ByteCoverage,
+    ) -> (Arc<SymbolTable>, SymbolEncoder) {
+        let scratch = &mut *self.guard.0;
+        let wide_single = run_generation_rounds(scratch, context, wide_capacity);
+        let (active_wide_symbols, u12_total_estimate) =
+            measure_wide_candidate(scratch, context, &wide_single);
+
+        if active_wide_symbols.len() > 256
+            && (u8_total_estimate as f64) > (u12_total_estimate as f64) * 1.03
+        {
+            let missing_singles = match coverage {
+                U12ByteCoverage::All => Some(context.present),
+                U12ByteCoverage::Present => None,
+            };
+            build_final_table(
+                &scratch.table_bytes,
+                &scratch.symbol_slices,
+                &scratch.usage,
+                active_wide_symbols,
+                SymbolWidth::U12,
+                missing_singles,
+            )
+        } else {
+            self.into_u8_table()
+        }
     }
 }
 
@@ -419,7 +496,7 @@ impl PartialOrd for HeapCandidate {
 /// Unified reusable scratch workspace shared by symbol dictionary training and batch encoding.
 pub(crate) struct SymbolTrainScratch {
     index: PhraseIndex,
-    pub(super) index_scratch: IndexScratch,
+    index_scratch: IndexScratch,
     pair_keys: Vec<u32>,
     pair_counts: Vec<u32>,
     /// Occupied `pair_keys` slot indices, so `reset_counts` touches only those.
@@ -439,22 +516,20 @@ pub(crate) struct SymbolTrainScratch {
 }
 
 impl SymbolTrainScratch {
-    /// The final table of the trained `U8` stage (`u8_bytes`, `u8_slices`, `u8_usage`).
-    fn u8_table(&self) -> (Arc<SymbolTable>, SymbolEncoder) {
-        assert!(self.u8_slices.len() <= 256, "U8 symbol codes are one byte");
-        assert_eq!(
-            self.u8_usage.len(),
-            self.u8_slices.len(),
-            "the U8 stage stores one usage count per phrase"
-        );
-        build_final_table(
-            &self.u8_bytes,
-            &self.u8_slices,
-            &self.u8_usage,
-            (0..self.u8_slices.len()).collect(),
-            SymbolWidth::U8,
-            None,
-        )
+    /// Start a scoped training session that guarantees `short2` cleanup on drop and enforces the
+    /// Stage 1 (`U8`) -> Stage 2 (`U12`) lifecycle.
+    fn start_training(&mut self) -> TrainingSession<'_, Idle> {
+        TrainingSession {
+            guard: TrainShort2Guard(self),
+            state: PhantomData,
+        }
+    }
+
+    /// Populate the shared 64K 2-byte LUT for batch encoding, returning an RAII guard that
+    /// restores all loaded keys back to `u16::MAX` on drop.
+    #[inline]
+    pub(super) fn load_short2<'a>(&'a mut self, entries: &'a [(u16, u16)]) -> Short2LutGuard<'a> {
+        self.index_scratch.load_short2(entries)
     }
 
     /// Allocate the workspace. Most sizes only presize buffers that grow on demand; the fixed
@@ -504,7 +579,7 @@ impl SymbolTrainScratch {
             TokenizeTable::Generation => &self.table_bytes,
             TokenizeTable::Candidate => &self.next_bytes,
         };
-        let short2 = &self.index_scratch.short2;
+        let short2 = self.index_scratch.short2_lut();
         self.token_buffer.clear();
         let mut position = 0usize;
         while position + 8 <= source.len() {

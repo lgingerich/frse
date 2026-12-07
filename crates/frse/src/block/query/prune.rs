@@ -8,7 +8,9 @@
 
 use std::ops::{Bound, Range};
 
-use super::super::{AnchorTable, BlockData, FrseBlock, ResidualData, ZoneMapCache, raw_row_span};
+use super::super::{
+    AnchorTable, BlockData, FrseBlock, ResidualData, Sorted, ZoneMapCache, raw_row_span,
+};
 use crate::codecs::mini_block::{GroupKind, MINI_BLOCK_ROWS, MiniBlockIds, group_row_count};
 use crate::util::bitmap::{is_valid_bit, validity_word};
 use crate::util::bytes::next_prefix_upper_bound;
@@ -331,7 +333,7 @@ pub(super) fn zone_map_excludes(
 /// Ids of the (strictly sorted) `WholeDictionary` anchors between `lower` and `upper`; empty
 /// (possibly with `start > end`) when none are.
 pub(super) fn anchor_id_range(
-    anchors: &AnchorTable,
+    anchors: &AnchorTable<Sorted>,
     lower: Bound<&[u8]>,
     upper: Bound<&[u8]>,
 ) -> Range<usize> {

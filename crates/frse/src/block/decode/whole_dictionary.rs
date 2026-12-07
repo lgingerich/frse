@@ -5,7 +5,7 @@ use std::ops::Range;
 
 use fearless_simd::{Simd, prelude::*, u8x16, u8x32};
 
-use super::super::AnchorTable;
+use super::super::{AnchorTable, Sorted};
 use super::{WholeDictionaryRows, split_quarters};
 use crate::codecs::mini_block::{GroupKind, MINI_BLOCK_ROWS, group_row_count};
 use crate::config::DECODE_BUFFER_PADDING;
@@ -36,7 +36,7 @@ struct WholeDictionaryQuarter<'a> {
 #[inline(always)]
 fn copy_anchor_simd16<S: Simd>(
     simd: S,
-    anchors: &AnchorTable,
+    anchors: &AnchorTable<Sorted>,
     anchor_id: usize,
     target: &mut [u8],
     write_offset: u32,
@@ -52,7 +52,7 @@ fn copy_anchor_simd16<S: Simd>(
 #[inline(always)]
 fn copy_anchor_simd32<S: Simd>(
     simd: S,
-    anchors: &AnchorTable,
+    anchors: &AnchorTable<Sorted>,
     anchor_id: usize,
     target: &mut [u8],
     write_offset: u32,
@@ -68,7 +68,7 @@ fn copy_anchor_simd32<S: Simd>(
 #[inline(always)]
 fn copy_anchor_simd64<S: Simd>(
     simd: S,
-    anchors: &AnchorTable,
+    anchors: &AnchorTable<Sorted>,
     anchor_id: usize,
     target: &mut [u8],
     write_offset: u32,
@@ -92,7 +92,7 @@ fn copy_anchor_simd64<S: Simd>(
 
 #[inline(always)]
 fn copy_anchor_exact(
-    anchors: &AnchorTable,
+    anchors: &AnchorTable<Sorted>,
     anchor_id: usize,
     target: &mut [u8],
     write_offset: u32,
@@ -126,7 +126,7 @@ fn anchor_copy_width(len_max: u32) -> usize {
 #[inline(always)]
 fn copy_anchor<S: Simd, const WIDTH: usize>(
     simd: S,
-    anchors: &AnchorTable,
+    anchors: &AnchorTable<Sorted>,
     anchor_id: usize,
     target: &mut [u8],
     write_offset: u32,
@@ -385,7 +385,7 @@ fn decode_packed_groups4<S: Simd>(
 #[inline(always)]
 fn decode_packed_lanes4<S: Simd, const WIDTH: usize>(
     simd: S,
-    anchors: &AnchorTable,
+    anchors: &AnchorTable<Sorted>,
     quarters: [&mut WholeDictionaryQuarter<'_>; 4],
     group_ids: [&[u32; MINI_BLOCK_ROWS]; 4],
 ) {
@@ -493,7 +493,7 @@ fn group_offsets_target<'q>(
 /// A constant group: every row is anchor `anchor_id`, copied by doubling `copy_within`.
 #[inline(always)]
 fn decode_whole_group_constant(
-    anchors: &AnchorTable,
+    anchors: &AnchorTable<Sorted>,
     quarter: &mut WholeDictionaryQuarter<'_>,
     anchor_id: usize,
     count: usize,
@@ -526,7 +526,7 @@ fn decode_whole_group_constant(
 /// copy only the non-empty exception anchors (`group_ids[..exception_mask.count_ones()]`).
 #[inline(always)]
 fn decode_whole_group_sparse_empty(
-    anchors: &AnchorTable,
+    anchors: &AnchorTable<Sorted>,
     quarter: &mut WholeDictionaryQuarter<'_>,
     exception_mask: u64,
     count: usize,
@@ -560,7 +560,7 @@ fn decode_whole_group_sparse_empty(
 #[inline(always)]
 fn decode_whole_group_rows<S: Simd>(
     simd: S,
-    anchors: &AnchorTable,
+    anchors: &AnchorTable<Sorted>,
     quarter: &mut WholeDictionaryQuarter<'_>,
     group_ids: &[u32],
 ) {
@@ -587,7 +587,7 @@ fn decode_whole_group_rows<S: Simd>(
 #[inline(always)]
 fn decode_whole_group_copy_rows<S: Simd, const WIDTH: usize>(
     simd: S,
-    anchors: &AnchorTable,
+    anchors: &AnchorTable<Sorted>,
     quarter: &mut WholeDictionaryQuarter<'_>,
     group_ids: &[u32],
     use_fast: bool,

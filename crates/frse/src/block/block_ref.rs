@@ -27,9 +27,7 @@ use std::sync::OnceLock;
 
 use fearless_simd::{Level, dispatch};
 
-use super::wire::{
-    HeaderFlags, ParsedHeader, ReadOptions, parse_header, parse_header_and_verify_checksum,
-};
+use super::wire::{HeaderFlags, IntegrityChecked, ParsedHeader, ReadOptions};
 use super::{AnchorMode, FrseBlock, ResidualMode, WIRE_HEADER_BYTES};
 use crate::codecs::mini_block::MiniBlockIds;
 use crate::codecs::radix::{
@@ -74,10 +72,7 @@ impl<'a> FrseBlockRef<'a> {
         bytes: &'a [u8],
         options: &ReadOptions<'_>,
     ) -> Result<Self, CodecError> {
-        let header = parse_header_and_verify_checksum(bytes)?;
-        if !header.has_checksum {
-            return Err(CodecError::MissingChecksum);
-        }
+        let header = ParsedHeader::parse(bytes)?.verify_required_checksum()?;
         Self::parse_borrowed_from_header(bytes, header, options)
     }
 
@@ -92,22 +87,23 @@ impl<'a> FrseBlockRef<'a> {
         bytes: &'a [u8],
         options: &ReadOptions<'_>,
     ) -> Result<Self, CodecError> {
-        let header = parse_header(bytes)?;
+        let header = ParsedHeader::parse(bytes)?.assume_trusted();
         Self::parse_borrowed_from_header(bytes, header, options)
     }
 
-    fn parse_borrowed_from_header(
+    fn parse_borrowed_from_header<S: IntegrityChecked>(
         buffer: &'a [u8],
-        header: ParsedHeader<'a>,
+        header: ParsedHeader<'a, S>,
         options: &ReadOptions<'_>,
     ) -> Result<Self, CodecError> {
+        let has_checksum = header.has_checksum();
         let ParsedHeader {
             flags,
             row_count,
             has_nulls,
-            has_checksum,
             anchor_front_coded,
             body,
+            ..
         } = header;
         if row_count > options.limits.rows_max {
             return Err(CodecError::LimitExceeded {
@@ -417,10 +413,7 @@ impl<'a> FrseBlockRef<'a> {
     /// Returns [`CodecError::MissingChecksum`] if `EXT_HAS_CHECKSUM` is not set, or
     /// [`CodecError::ChecksumMismatch`] if the checksum fails.
     pub fn verify_checksum(&self) -> Result<(), CodecError> {
-        if !self.has_checksum {
-            return Err(CodecError::MissingChecksum);
-        }
-        parse_header_and_verify_checksum(self.bytes)?;
+        ParsedHeader::parse(self.bytes)?.verify_required_checksum()?;
         Ok(())
     }
 

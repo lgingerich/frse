@@ -18,8 +18,8 @@ use fearless_simd::{Level, dispatch};
 pub(super) use framed::{PrefixDecodeScratchSlot, release_decode_thread_scratch};
 
 use super::{
-    AnchorTable, BlockData, CodecScratch, FrseBlock, PrefixFrame, ResidualData, raw_row_span,
-    row_len,
+    AnchorTable, BlockData, CodecScratch, FrseBlock, PrefixFrame, ResidualData, Sorted,
+    raw_row_span, row_len,
 };
 use crate::codecs::mini_block::MiniBlockIds;
 use crate::config::DECODE_BUFFER_PADDING;
@@ -44,7 +44,7 @@ pub(super) fn split_quarters<T>(
 /// value to the `WholeDictionary` decoders.
 #[derive(Clone, Copy)]
 struct WholeDictionaryRows<'a> {
-    anchors: &'a AnchorTable,
+    anchors: &'a AnchorTable<Sorted>,
     ids: &'a MiniBlockIds,
     /// Byte offset at the start of each 64-row group (`group_count + 1` entries).
     group_out_offsets: &'a [u32],
