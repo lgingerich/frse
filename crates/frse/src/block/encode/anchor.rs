@@ -904,18 +904,13 @@ fn encode_prefix_frame_payload<'a, R: RowSource<'a>>(
     let residuals_use_symbol = matches!(residual_data, ResidualData::Symbol { .. });
     PrefixFramePayload {
         residuals: residual_data,
-        anchors: encode_prefix_frame_payload_anchors(
-            anchor_data,
-            &choice,
-            residuals_use_symbol,
-            scratch,
-        ),
+        anchors: compress_anchors_with_choice(anchor_data, &choice, residuals_use_symbol, scratch),
     }
 }
 
-/// Compress the anchors with the residuals' symbol table `choice` when that beats the raw
-/// anchors, counting the table's wire cost unless the residuals already pay it.
-fn encode_prefix_frame_payload_anchors(
+/// Compress `anchor_data` with `choice` when that beats the raw anchors, counting the table's wire
+/// cost unless the residuals already pay it.
+fn compress_anchors_with_choice(
     anchor_data: &[u8],
     choice: &SymbolChoice<'_>,
     residuals_use_symbol: bool,
@@ -1087,23 +1082,16 @@ fn compress_anchors_standalone<'a, R: RowSource<'a>>(
     if anchor_data.is_empty() {
         return AnchorCompression::default();
     }
-    if let Some(seed_dictionary) = settings.seed {
-        let encoder = seed_dictionary.encoder();
-        if seed_dictionary.symbol_table.symbol_count() > 0 && encoder.covers_all_bytes(anchor_data)
-        {
-            let mut compressed = Vec::with_capacity(anchor_data.len());
-            encoder.encode_with_scratch(anchor_data, &mut compressed, scratch);
-            return if SEED_FINGERPRINT_BYTES + compressed.len() < anchor_data.len() {
-                shrink_if_oversized(&mut compressed);
-                AnchorCompression {
-                    wire_compressed: Some(compressed),
-                    symbol_table: Some(Arc::clone(&seed_dictionary.symbol_table)),
-                    seed_fingerprint: Some(seed_dictionary.fingerprint()),
-                }
-            } else {
-                AnchorCompression::default()
-            };
-        }
+    if let Some(seed_dictionary) = settings.seed
+        && seed_dictionary.symbol_table.symbol_count() > 0
+        && seed_dictionary.encoder().covers_all_bytes(anchor_data)
+    {
+        return compress_anchors_with_choice(
+            anchor_data,
+            &SymbolChoice::Seed(seed_dictionary),
+            false,
+            scratch,
+        );
     }
     if anchor_data.len() < ANCHOR_TRAINING_BYTES_MIN {
         return AnchorCompression::default();
@@ -1111,19 +1099,12 @@ fn compress_anchors_standalone<'a, R: RowSource<'a>>(
     let mut scratch = scratch;
     let (symbol_table, encoder) =
         SymbolTable::train_scaled(anchors, 0, settings.config, scratch.as_deref_mut());
-    if symbol_table.symbol_count() > 0 {
-        let mut compressed = Vec::with_capacity(anchor_data.len());
-        encoder.encode_with_scratch(anchor_data, &mut compressed, scratch);
-        if symbol_table.wire_len() + compressed.len() < anchor_data.len() {
-            shrink_if_oversized(&mut compressed);
-            return AnchorCompression {
-                wire_compressed: Some(compressed),
-                symbol_table: Some(symbol_table),
-                seed_fingerprint: None,
-            };
-        }
-    }
-    AnchorCompression::default()
+    compress_anchors_with_choice(
+        anchor_data,
+        &SymbolChoice::Trained(symbol_table, Box::new(encoder)),
+        false,
+        scratch,
+    )
 }
 
 #[cfg(test)]
