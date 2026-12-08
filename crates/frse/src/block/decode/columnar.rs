@@ -662,6 +662,26 @@ fn decode_whole_dictionary_range_total(
 ///
 /// Caller guarantees every row's output slice keeps `+64B` of slack in `out`.
 #[inline(always)]
+fn run_framed_rows<S: Simd, C: PrefixCursor<S>>(
+    simd: S,
+    mut cursor: C,
+    rows: impl Iterator<Item = (usize, usize, usize)>,
+    out: &mut [u8],
+    decode_residual: &mut impl FnMut(usize, usize, &mut [u8]),
+) {
+    for (row_index, target_offset, total_row_len) in rows {
+        decode_one_framed_row(
+            simd,
+            &mut cursor,
+            row_index,
+            total_row_len,
+            &mut out[target_offset..],
+            decode_residual,
+        );
+    }
+}
+
+#[inline(always)]
 fn decode_framed_rows<S: Simd>(
     simd: S,
     prefix: Option<&PrefixFrame>,
@@ -671,29 +691,10 @@ fn decode_framed_rows<S: Simd>(
 ) {
     if let Some(frame) = prefix {
         dispatch_prefix_cursor!(simd, frame, |cursor| {
-            let mut active_cursor = cursor;
-            for (row_index, target_offset, total_row_len) in rows {
-                if total_row_len == 0 {
-                    continue;
-                }
-                let prefix_len =
-                    active_cursor.write_prefix_fast(simd, row_index, &mut out[target_offset..]);
-                let residual_len = total_row_len - prefix_len;
-                if residual_len > 0 {
-                    decode_residual(
-                        row_index,
-                        residual_len,
-                        &mut out[target_offset + prefix_len..],
-                    );
-                }
-            }
+            run_framed_rows(simd, cursor, rows, out, &mut decode_residual);
         });
     } else {
-        for (row_index, target_offset, total_row_len) in rows {
-            if total_row_len > 0 {
-                decode_residual(row_index, total_row_len, &mut out[target_offset..]);
-            }
-        }
+        run_framed_rows(simd, NoPrefixCursor, rows, out, &mut decode_residual);
     }
 }
 

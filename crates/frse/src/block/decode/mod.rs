@@ -233,43 +233,9 @@ impl FrseBlock {
         // Cannot overflow: `u32` totals plus padding fit in a 64-bit `usize` (`config.rs`).
         let needed_bytes = total_raw + DECODE_BUFFER_PADDING as usize;
         ensure_decode_buf(output, needed_bytes);
-        match &self.data {
-            BlockData::Framed {
-                prefix,
-                row_out_offsets,
-                residuals,
-            } => {
-                assert_eq!(
-                    row_out_offsets[self.row_count as usize], self.total_raw_bytes,
-                    "encode and parse both take the raw byte total from the last row offset"
-                );
-                row_offsets.clear();
-                row_offsets.extend_from_slice(row_out_offsets);
-                framed::decode_framed(
-                    prefix.as_ref(),
-                    row_out_offsets,
-                    residuals,
-                    0..self.row_count as usize,
-                    &mut output[..needed_bytes],
-                    prefix_scratch,
-                );
-            }
-            BlockData::WholeDictionary {
-                anchors,
-                ids,
-                group_out_offsets,
-            } => {
-                ensure_decode_buf(row_offsets, self.row_count as usize + 1);
-                row_offsets.truncate(self.row_count as usize + 1);
-                self.decode_whole_dictionary_into(
-                    anchors,
-                    ids,
-                    group_out_offsets,
-                    &mut output[..needed_bytes],
-                    row_offsets,
-                );
-            }
-        }
+        ensure_decode_buf(row_offsets, self.row_count as usize + 1);
+        row_offsets.truncate(self.row_count as usize + 1);
+        self.decode_all_into_slice(&mut output[..needed_bytes], row_offsets, prefix_scratch);
         output.truncate(total_raw);
     }
 
@@ -310,20 +276,14 @@ impl FrseBlock {
                 residuals,
             } => {
                 let total_len = row_len(row_out_offsets, row_id);
-                if total_len == 0 {
-                    return 0;
-                }
-                let prefix_len = prefix
-                    .as_ref()
-                    .map_or(0, |frame| copy_prefix_fast(frame, row_id, output));
-                let residual_len = total_len - prefix_len;
-                if residual_len > 0 {
-                    decode_residual_row::<false>(
-                        residuals,
+                if total_len > 0 {
+                    decode_framed_padded_row(
+                        prefix.as_ref(),
                         row_out_offsets,
+                        residuals,
                         row_id,
-                        residual_len,
-                        &mut output[prefix_len..],
+                        total_len,
+                        output,
                     );
                 }
                 total_len
@@ -460,22 +420,40 @@ impl FrseBlock {
                 if output.len() < needed {
                     output.resize(needed, 0);
                 }
-                let prefix_len = prefix
-                    .as_ref()
-                    .map_or(0, |frame| copy_prefix_fast(frame, row_id, output));
-                let residual_len = total_len - prefix_len;
-                if residual_len > 0 {
-                    decode_residual_row::<false>(
-                        residuals,
-                        row_out_offsets,
-                        row_id,
-                        residual_len,
-                        &mut output[prefix_len..],
-                    );
-                }
+                decode_framed_padded_row(
+                    prefix.as_ref(),
+                    row_out_offsets,
+                    residuals,
+                    row_id,
+                    total_len,
+                    output,
+                );
                 output.truncate(total_len);
             }
         }
+    }
+}
+
+/// Decode one non-empty framed row into `output` (caller guarantees `+64B` tail padding).
+#[inline(always)]
+fn decode_framed_padded_row(
+    prefix: Option<&PrefixFrame>,
+    row_out_offsets: &[u32],
+    residuals: &ResidualData,
+    row_id: usize,
+    total_len: usize,
+    output: &mut [u8],
+) {
+    let prefix_len = prefix.map_or(0, |frame| copy_prefix_fast(frame, row_id, output));
+    let residual_len = total_len - prefix_len;
+    if residual_len > 0 {
+        decode_residual_row::<false>(
+            residuals,
+            row_out_offsets,
+            row_id,
+            residual_len,
+            &mut output[prefix_len..],
+        );
     }
 }
 
