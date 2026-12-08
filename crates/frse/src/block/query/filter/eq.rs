@@ -756,7 +756,7 @@ impl FrseBlock {
                     let row_byte_len = current_row_len.get();
                     if row_byte_len <= STACK_ROW_LEN_MAX {
                         let mut stack_buffer = [0u8; STACK_ROW_CAPACITY];
-                        let decoded_len = symbol_table.decode_random_access_tokens(
+                        let decoded_len = symbol_table.decode_random_access_tokens::<false>(
                             payload,
                             tokens,
                             &mut stack_buffer,
@@ -853,7 +853,7 @@ fn filter_in_direct_symbol_long(
                 heap_buffer.resize(needed_capacity, 0);
             }
             let decoded_len =
-                symbol_table.decode_random_access_tokens(payload, tokens, heap_buffer);
+                symbol_table.decode_random_access_tokens::<false>(payload, tokens, heap_buffer);
             lookup.contains(&heap_buffer[..decoded_len])
         },
     )

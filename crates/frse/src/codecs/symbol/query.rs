@@ -1291,8 +1291,8 @@ fn filter_contains_direct_symbol_with<S: NfaScanner>(
                         if row_buffer.len() < required {
                             row_buffer.resize(required, 0);
                         }
-                        let decoded_len =
-                            symbol_table.decode_random_access_tokens(payload, tokens, row_buffer);
+                        let decoded_len = symbol_table
+                            .decode_random_access_tokens::<false>(payload, tokens, row_buffer);
                         verify_decoded(&row_buffer[..decoded_len])
                     },
                 );

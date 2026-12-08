@@ -13,7 +13,7 @@ use super::super::{
 };
 use super::split_quarters;
 use crate::codecs::radix::RadixExceptions;
-use crate::codecs::symbol::{SymbolStream, SymbolTable, SymbolWidth};
+use crate::codecs::symbol::{SymbolStream, SymbolTable};
 use crate::config::DECODE_BUFFER_PADDING;
 use crate::util::narrow;
 
@@ -315,36 +315,21 @@ fn decode_direct_symbol(
                 token_offsets[split3] as usize,
                 token_offsets[row_range.end] as usize,
             );
-            match symbol_table.width() {
-                SymbolWidth::U8 => {
-                    symbol_table.decode_four_quarter_u8(
-                        simd,
-                        [
-                            (&payload[token0..token1], quarter0),
-                            (&payload[token1..token2], quarter1),
-                            (&payload[token2..token3], quarter2),
-                            (&payload[token3..token_end], quarter3),
-                        ],
-                    );
-                }
-                SymbolWidth::U12 => {
-                    symbol_table.decode_four_quarter_u12(
-                        simd,
-                        payload,
-                        [
-                            (token0..token1, quarter0),
-                            (token1..token2, quarter1),
-                            (token2..token3, quarter2),
-                            (token3..token_end, quarter3),
-                        ],
-                    );
-                }
-            }
+            symbol_table.decode_four_quarter(
+                simd,
+                payload,
+                [
+                    (token0..token1, quarter0),
+                    (token1..token2, quarter1),
+                    (token2..token3, quarter2),
+                    (token3..token_end, quarter3),
+                ],
+            );
             return;
         }
         let tokens = token_offsets[start] as usize..token_offsets[row_range.end] as usize;
         if !tokens.is_empty() {
-            decode_symbol_tokens(simd, symbol_table, payload, tokens, out);
+            symbol_table.decode_tokens_simd(simd, payload, tokens, out);
         }
     });
 }
@@ -1035,11 +1020,10 @@ macro_rules! dispatch_residual_decoder {
                                 let token_start = token_offsets[row_index] as usize;
                                 let token_end = token_offsets[row_index + 1] as usize;
                                 if token_start < token_end {
-                                    symbol_table.finish_u8_quarter(
+                                    symbol_table.decode_u8_simd(
                                         simd,
                                         &payload[token_start..token_end],
                                         target,
-                                        0,
                                     );
                                 }
                             };
@@ -1051,12 +1035,11 @@ macro_rules! dispatch_residual_decoder {
                                 let token_start = token_offsets[row_index] as usize;
                                 let token_end = token_offsets[row_index + 1] as usize;
                                 if token_start < token_end {
-                                    symbol_table.finish_u12_quarter(
+                                    symbol_table.decode_u12_simd(
                                         simd,
                                         payload,
                                         token_start..token_end,
                                         target,
-                                        0,
                                     );
                                 }
                             };
@@ -1281,13 +1264,7 @@ fn decode_one_prefix_symbol_row<S: Simd>(
     let prefix_len = copy_prefix_simd(simd, prefix, row_index, target);
     let tokens = token_offsets[row_index] as usize..token_offsets[row_index + 1] as usize;
     if !tokens.is_empty() {
-        decode_symbol_tokens(
-            simd,
-            symbol_table,
-            payload,
-            tokens,
-            &mut target[prefix_len..],
-        );
+        symbol_table.decode_tokens_simd(simd, payload, tokens, &mut target[prefix_len..]);
     }
     total_row_len
 }
@@ -1439,31 +1416,16 @@ fn decode_symbol_four_quarter_batch<S: Simd>(
     let tokens2 = token_range(token_offsets, rows2);
     let tokens3 = token_range(token_offsets, rows3);
 
-    match symbol_table.width() {
-        SymbolWidth::U8 => {
-            symbol_table.decode_four_quarter_u8(
-                simd,
-                [
-                    (&payload[tokens0], scratch0),
-                    (&payload[tokens1], scratch1),
-                    (&payload[tokens2], scratch2),
-                    (&payload[tokens3], scratch3),
-                ],
-            );
-        }
-        SymbolWidth::U12 => {
-            symbol_table.decode_four_quarter_u12(
-                simd,
-                payload,
-                [
-                    (tokens0, scratch0),
-                    (tokens1, scratch1),
-                    (tokens2, scratch2),
-                    (tokens3, scratch3),
-                ],
-            );
-        }
-    }
+    symbol_table.decode_four_quarter(
+        simd,
+        payload,
+        [
+            (tokens0, scratch0),
+            (tokens1, scratch1),
+            (tokens2, scratch2),
+            (tokens3, scratch3),
+        ],
+    );
 }
 
 /// One batch of all four quarters: Pass 1 symbol-decodes each quarter's `rows` residuals into
@@ -1535,7 +1497,7 @@ fn decode_prefix_symbol_batched_pass<S: Simd, C: PrefixCursor<S>>(
 
 /// After the 4-way batch loop: check each quarter's `(row, byte offset)` cursor against
 /// `row_out_offsets`, keep decoding remaining rows up to `safe_end` via single-quarter L1 batches
-/// (`finish_u8_quarter` / `finish_u12_quarter` + hoisted [`PrefixCursor`]), then finish the final
+/// (`decode_tokens_simd` + hoisted [`PrefixCursor`]), then finish the final
 /// unpadded tail rows one at a time.
 #[inline(always)]
 fn decode_prefix_symbol_batched_tail<S: Simd, C: PrefixCursor<S>>(
@@ -1595,25 +1557,9 @@ fn decode_prefix_symbol_quarter_tail<S: Simd, C: PrefixCursor<S>>(
             continue;
         }
         let tokens = token_range(stream.token_offsets, &(row..batch_end));
-        match stream.symbol_table.width() {
-            SymbolWidth::U8 => {
-                stream.symbol_table.finish_u8_quarter(
-                    simd,
-                    &stream.payload[tokens],
-                    quarter_scratch,
-                    0,
-                );
-            }
-            SymbolWidth::U12 => {
-                stream.symbol_table.finish_u12_quarter(
-                    simd,
-                    stream.payload,
-                    tokens,
-                    quarter_scratch,
-                    0,
-                );
-            }
-        }
+        stream
+            .symbol_table
+            .decode_tokens_simd(simd, stream.payload, tokens, quarter_scratch);
         out_offset = stitch_prefix_batch(
             simd,
             &mut cursor,
@@ -1723,27 +1669,4 @@ pub(super) fn copy_prefix_simd<S: Simd>(
             .copy_from_slice(&prefix.anchors.data[anchor_offset..anchor_offset + prefix_len]);
     }
     prefix_len
-}
-
-/// Decode the symbol tokens `tokens` (indices into `payload`'s token stream) into `target`.
-#[inline(always)]
-fn decode_symbol_tokens<S: Simd>(
-    simd: S,
-    symbol_table: &SymbolTable,
-    payload: &[u8],
-    tokens: Range<usize>,
-    target: &mut [u8],
-) {
-    let Range {
-        start: token_start,
-        end: token_end,
-    } = tokens;
-    match symbol_table.width() {
-        SymbolWidth::U8 => {
-            symbol_table.finish_u8_quarter(simd, &payload[token_start..token_end], target, 0);
-        }
-        SymbolWidth::U12 => {
-            symbol_table.finish_u12_quarter(simd, payload, token_start..token_end, target, 0);
-        }
-    }
 }

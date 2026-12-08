@@ -266,7 +266,11 @@ impl FrseBlock {
                 // Ultra-fast 1-hop Direct+Symbol path: zero `row_out_offsets` load.
                 let token_start = token_offsets[row_id] as usize;
                 let token_end = token_offsets[row_id + 1] as usize;
-                symbol_table.decode_random_access_tokens(payload, token_start..token_end, output)
+                symbol_table.decode_random_access_tokens::<false>(
+                    payload,
+                    token_start..token_end,
+                    output,
+                )
             }
             BlockData::Framed {
                 prefix,
@@ -477,21 +481,15 @@ fn decode_residual_row<const EXACT: bool>(
         } => {
             let token_start = token_offsets[row_id] as usize;
             let token_end = token_offsets[row_id + 1] as usize;
+            let written = symbol_table.decode_random_access_tokens::<EXACT>(
+                payload,
+                token_start..token_end,
+                residual_target,
+            );
             if EXACT {
-                let written = symbol_table.decode_random_access_tokens_exact(
-                    payload,
-                    token_start..token_end,
-                    residual_target,
-                );
                 assert_eq!(
                     written, residual_len,
                     "a row's symbol tokens decode to its residual length"
-                );
-            } else {
-                symbol_table.decode_random_access_tokens(
-                    payload,
-                    token_start..token_end,
-                    residual_target,
                 );
             }
         }
