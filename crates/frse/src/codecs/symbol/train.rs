@@ -162,55 +162,19 @@ impl SymbolTable {
         targets: SymbolProbeTargets<'_>,
         scratch: Option<&mut SymbolScratchSlot>,
     ) -> Option<SymbolProbeResult> {
-        let scan = scan_present_bytes(rows, &extra);
-        if scan.scanned_raw == 0 {
-            return None;
-        }
-        let present = scan.present;
-        let total_raw = target_raw_bytes.max(u64_to_usize(scan.scanned_raw));
-        let distinct_bytes: usize = present.iter().map(|word| word.count_ones() as usize).sum();
-        let symbols_max = usize::from(config.symbols_max());
-        let block_capacity = (total_raw / 40).clamp(256, SYMBOLS_MAX);
-        let allow_u12 = symbols_max > 256 && block_capacity > 256 && total_raw >= U12_RAW_BYTES_MIN;
-        let split_sample = collect_training_and_validation_samples(
+        let options = TrainOptions {
+            target_raw_bytes: target_raw_bytes as u64,
+            config,
+            coverage: U12ByteCoverage::Present,
+        };
+        run_training_and_select(
             rows,
             &extra,
-            &scan,
-            total_raw,
-            config.train_rounds(),
-            allow_u12,
-        );
-        let train_samples = &split_sample.train;
-        let train_scale = (total_raw as f64) / (split_sample.train_bytes as f64);
-        let (eval_samples, eval_scale, has_holdout) = split_sample.eval_samples(total_raw);
-        let u8_pool_capacity = (distinct_bytes + 512).min(768);
-        let wide_capacity = symbols_max.min(block_capacity);
-        let train_context = TrainContext {
-            train_samples,
-            present,
-            distinct_bytes: narrow(distinct_bytes),
-            rounds: config.train_rounds(),
-            total_raw: total_raw as u64,
-            train_scale,
-            eval_samples,
-            eval_scale,
-            has_holdout,
-        };
-
-        let result = with_symbol_scratch(scratch, |symbol_scratch| {
-            let (session, u8_total_estimate) = symbol_scratch.start_training().train_u8_stage(
-                &train_context,
-                u8_pool_capacity,
-                allow_u12,
-            );
-            session.probe_winning_candidate(
-                &train_context,
-                wide_capacity,
-                u8_total_estimate,
-                targets,
-            )
-        });
-        Some(result)
+            options,
+            None,
+            scratch,
+            |session, _context, winner| session.probe_winning_candidate(winner, targets),
+        )
     }
 
     fn train_impl<'a, R: RowSource<'a>, E: RowSource<'a>>(
@@ -220,76 +184,100 @@ impl SymbolTable {
         precomputed_scan: Option<ByteScan>,
         scratch: Option<&mut SymbolScratchSlot>,
     ) -> (Arc<Self>, SymbolEncoder) {
-        let TrainOptions {
-            target_raw_bytes,
-            config,
-            coverage,
-        } = options;
-        let scan = match precomputed_scan {
-            Some(scan) => scan,
-            None => scan_present_bytes(rows, extra),
-        };
-        if scan.scanned_raw == 0 {
-            return (Arc::new(Self::empty()), SymbolEncoder::empty());
-        }
-        let present = scan.present;
-        let total_raw = u64_to_usize(target_raw_bytes.max(scan.scanned_raw));
-        let distinct_bytes: usize = present.iter().map(|word| word.count_ones() as usize).sum();
-        let symbols_max = usize::from(config.symbols_max());
-        let block_capacity = (total_raw / 40).clamp(256, SYMBOLS_MAX);
-        let allow_u12 = symbols_max > 256 && block_capacity > 256 && total_raw >= U12_RAW_BYTES_MIN;
-        let split_sample = collect_training_and_validation_samples(
+        let coverage = options.coverage;
+        run_training_and_select(
             rows,
             extra,
-            &scan,
-            total_raw,
-            config.train_rounds(),
+            options,
+            precomputed_scan,
+            scratch,
+            |session, context, winner| {
+                let (symbol_table, encoder) =
+                    session.materialize_winner(context, winner, coverage);
+                assert!(
+                    usize::from(symbol_table.symbol_count()) >= usize::from(context.distinct_bytes),
+                    "every present byte keeps its single-byte fallback, so encoding needs no escapes"
+                );
+                (symbol_table, encoder)
+            },
+        )
+        .unwrap_or_else(|| (Arc::new(Self::empty()), SymbolEncoder::empty()))
+    }
+}
+
+/// Result of the two-stage `U8` vs `U12` training tournament inside [`SymbolTrainScratch`].
+enum WinningCandidate {
+    /// Keep the `U8`-native table stashed in `scratch.u8_*`.
+    U8,
+    /// Promote the `U12` symbols indexed in `scratch.symbol_slices` / `scratch.table_bytes`.
+    U12(Vec<usize>),
+}
+
+/// Shared training pipeline for [`SymbolTable::probe_wire_sizes`] and [`SymbolTable::train_impl`]:
+/// scans bytes, builds the split sample, runs Stage 1 (`U8`) and optional Stage 2 (`U12`)
+/// selection inside [`SymbolTrainScratch`], and hands the winning candidate to `finish`.
+fn run_training_and_select<'a, R: RowSource<'a>, E: RowSource<'a>, T>(
+    rows: &R,
+    extra: &E,
+    options: TrainOptions<'_>,
+    precomputed_scan: Option<ByteScan>,
+    scratch: Option<&mut SymbolScratchSlot>,
+    finish: impl FnOnce(TrainingSession<'_, U8Trained>, &TrainContext<'_>, WinningCandidate) -> T,
+) -> Option<T> {
+    let TrainOptions {
+        target_raw_bytes,
+        config,
+        ..
+    } = options;
+    let scan = match precomputed_scan {
+        Some(scan) => scan,
+        None => scan_present_bytes(rows, extra),
+    };
+    if scan.scanned_raw == 0 {
+        return None;
+    }
+    let present = scan.present;
+    let total_raw = u64_to_usize(target_raw_bytes.max(scan.scanned_raw));
+    let distinct_bytes: usize = present.iter().map(|word| word.count_ones() as usize).sum();
+    let symbols_max = usize::from(config.symbols_max());
+    let block_capacity = (total_raw / 40).clamp(256, SYMBOLS_MAX);
+    let allow_u12 = symbols_max > 256 && block_capacity > 256 && total_raw >= U12_RAW_BYTES_MIN;
+    let split_sample = collect_training_and_validation_samples(
+        rows,
+        extra,
+        &scan,
+        total_raw,
+        config.train_rounds(),
+        allow_u12,
+    );
+    let train_samples = &split_sample.train;
+    let train_scale = (total_raw as f64) / (split_sample.train_bytes as f64);
+    let (eval_samples, eval_scale, has_holdout) = split_sample.eval_samples(total_raw);
+    let u8_pool_capacity = (distinct_bytes + 512).min(768);
+    let wide_capacity = symbols_max.min(block_capacity);
+    let train_context = TrainContext {
+        train_samples,
+        present,
+        distinct_bytes: narrow(distinct_bytes),
+        rounds: config.train_rounds(),
+        total_raw: total_raw as u64,
+        train_scale,
+        eval_samples,
+        eval_scale,
+        has_holdout,
+    };
+
+    Some(with_symbol_scratch(scratch, |symbol_scratch| {
+        // Scoped training session restores `index_scratch.short2` to all `u16::MAX` on drop
+        // (even on unwind) and enforces Stage 1 (`U8`) before Stage 2 (`U12`) or materialization.
+        let (mut session, u8_total_estimate) = symbol_scratch.start_training().train_u8_stage(
+            &train_context,
+            u8_pool_capacity,
             allow_u12,
         );
-        let train_samples = &split_sample.train;
-        let train_scale = (total_raw as f64) / (split_sample.train_bytes as f64);
-        let (eval_samples, eval_scale, has_holdout) = split_sample.eval_samples(total_raw);
-        let u8_pool_capacity = (distinct_bytes + 512).min(768);
-        let train_context = TrainContext {
-            train_samples,
-            present,
-            distinct_bytes: narrow(distinct_bytes),
-            rounds: config.train_rounds(),
-            total_raw: total_raw as u64,
-            train_scale,
-            eval_samples,
-            eval_scale,
-            has_holdout,
-        };
-
-        let (symbol_table, encoder) = with_symbol_scratch(scratch, |symbol_scratch| {
-            // Scoped training session restores `index_scratch.short2` to all `u16::MAX` on drop
-            // (even on unwind) and enforces Stage 1 (`U8`) before `into_u8_table` or Stage 2
-            // (`U12`).
-            let (session, u8_total_estimate) = symbol_scratch.start_training().train_u8_stage(
-                &train_context,
-                u8_pool_capacity,
-                allow_u12,
-            );
-            match u8_total_estimate {
-                None => session.into_u8_table(),
-                Some(u8_total_estimate) => {
-                    let wide_capacity = symbols_max.min(block_capacity);
-                    session.train_u12_or_u8(
-                        &train_context,
-                        wide_capacity,
-                        u8_total_estimate,
-                        coverage,
-                    )
-                }
-            }
-        });
-        assert!(
-            usize::from(symbol_table.symbol_count()) >= distinct_bytes,
-            "every present byte keeps its single-byte fallback, so encoding needs no escapes"
-        );
-        (symbol_table, encoder)
-    }
+        let winner = session.select_winner(&train_context, wide_capacity, u8_total_estimate);
+        finish(session, &train_context, winner)
+    }))
 }
 
 /// Training policy parameters passed to [`SymbolTable::train_impl`].
@@ -404,88 +392,84 @@ impl TrainingSession<'_, U8Trained> {
         )
     }
 
-    /// Stage 2: Train a dedicated `U12` table cleanly from single bytes and accept it iff it beats
-    /// the native `U8` candidate by `> 3%` out-of-sample (amortizing `U12`'s slower 12-bit decode
-    /// path and larger dictionary).
-    fn train_u12_or_u8(
-        self,
+    /// Stage 2: Train a dedicated `U12` table cleanly from single bytes when `u8_total_estimate`
+    /// is `Some` and accept it iff it beats the native `U8` candidate by `> 3%` out-of-sample
+    /// (amortizing `U12`'s slower 12-bit decode path and larger dictionary).
+    fn select_winner(
+        &mut self,
         context: &TrainContext<'_>,
         wide_capacity: usize,
-        u8_total_estimate: usize,
-        coverage: U12ByteCoverage,
-    ) -> (Arc<SymbolTable>, SymbolEncoder) {
+        u8_total_estimate: Option<usize>,
+    ) -> WinningCandidate {
+        let Some(u8_total_estimate) = u8_total_estimate else {
+            return WinningCandidate::U8;
+        };
         let scratch = &mut *self.guard.0;
         let wide_single = run_generation_rounds(scratch, context, wide_capacity);
         let (active_wide_symbols, u12_total_estimate) =
             measure_wide_candidate(scratch, context, &wide_single);
-
         if active_wide_symbols.len() > 256
             && (u8_total_estimate as f64) > (u12_total_estimate as f64) * 1.03
         {
-            let missing_singles = match coverage {
-                U12ByteCoverage::All => Some(context.present),
-                U12ByteCoverage::Present => None,
-            };
-            build_final_table(
-                &scratch.table_bytes,
-                &scratch.symbol_slices,
-                &scratch.usage,
-                active_wide_symbols,
-                SymbolWidth::U12,
-                missing_singles,
-            )
+            WinningCandidate::U12(active_wide_symbols)
         } else {
-            self.into_u8_table()
+            WinningCandidate::U8
         }
     }
 
-    /// Finish training (`U8` vs optional `U12`) and count exact wire sizes for `targets` directly
-    /// in `SymbolTrainScratch` without constructing `SymbolTable` or `SymbolEncoder`.
-    fn probe_winning_candidate(
+    /// Materialize the winning `U8` or `U12` candidate as `(Arc<SymbolTable>, SymbolEncoder)`.
+    fn materialize_winner(
         self,
         context: &TrainContext<'_>,
-        wide_capacity: usize,
-        u8_total_estimate: Option<usize>,
+        winner: WinningCandidate,
+        coverage: U12ByteCoverage,
+    ) -> (Arc<SymbolTable>, SymbolEncoder) {
+        match winner {
+            WinningCandidate::U8 => self.into_u8_table(),
+            WinningCandidate::U12(active_wide_symbols) => {
+                let scratch = &*self.guard.0;
+                let missing_singles = match coverage {
+                    U12ByteCoverage::All => Some(context.present),
+                    U12ByteCoverage::Present => None,
+                };
+                build_final_table(
+                    &scratch.table_bytes,
+                    &scratch.symbol_slices,
+                    &scratch.usage,
+                    active_wide_symbols,
+                    SymbolWidth::U12,
+                    missing_singles,
+                )
+            }
+        }
+    }
+
+    /// Count exact wire sizes for `targets` directly in `SymbolTrainScratch` for `winner` without
+    /// constructing `SymbolTable` or `SymbolEncoder`.
+    fn probe_winning_candidate(
+        self,
+        winner: WinningCandidate,
         targets: SymbolProbeTargets<'_>,
     ) -> SymbolProbeResult {
         let scratch = &mut *self.guard.0;
-        let winning_width =
-            select_winning_candidate_in_scratch(scratch, context, wide_capacity, u8_total_estimate);
+        let winning_width = match winner {
+            WinningCandidate::U8 => SymbolWidth::U8,
+            WinningCandidate::U12(active_wide_symbols) => {
+                scratch.next_bytes.clear();
+                scratch.next_slices.clear();
+                for &old_index in &active_wide_symbols {
+                    let span = scratch.symbol_slices[old_index];
+                    let phrase = span.bytes(&scratch.table_bytes);
+                    let next_offset = scratch.next_bytes.len();
+                    scratch.next_bytes.extend_from_slice(phrase);
+                    scratch
+                        .next_slices
+                        .push(PhraseSpan::new(next_offset, span.len()));
+                }
+                SymbolWidth::U12
+            }
+        };
         measure_probe_targets(scratch, winning_width, targets)
-    }
-}
-
-/// Run Stage 2 (`U12`) if `u8_total_estimate` is `Some`, pack the winning `U12` phrases into
-/// `scratch.next_*` if `U12` wins, and return the winning [`SymbolWidth`].
-fn select_winning_candidate_in_scratch(
-    scratch: &mut SymbolTrainScratch,
-    context: &TrainContext<'_>,
-    wide_capacity: usize,
-    u8_total_estimate: Option<usize>,
-) -> SymbolWidth {
-    let Some(u8_total_estimate) = u8_total_estimate else {
-        return SymbolWidth::U8;
-    };
-    let wide_single = run_generation_rounds(scratch, context, wide_capacity);
-    let (active_wide_symbols, u12_total_estimate) =
-        measure_wide_candidate(scratch, context, &wide_single);
-    if active_wide_symbols.len() > 256
-        && (u8_total_estimate as f64) > (u12_total_estimate as f64) * 1.03
-    {
-        scratch.next_bytes.clear();
-        scratch.next_slices.clear();
-        for &old_index in &active_wide_symbols {
-            let span = scratch.symbol_slices[old_index];
-            let phrase = span.bytes(&scratch.table_bytes);
-            let next_offset = scratch.next_bytes.len();
-            scratch.next_bytes.extend_from_slice(phrase);
-            scratch
-                .next_slices
-                .push(PhraseSpan::new(next_offset, span.len()));
-        }
-        SymbolWidth::U12
-    } else {
-        SymbolWidth::U8
     }
 }
 
