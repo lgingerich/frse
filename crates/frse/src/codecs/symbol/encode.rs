@@ -218,19 +218,16 @@ impl SymbolEncoder {
     #[inline(always)]
     fn count_tokens_with_lut(&self, source: &[u8], short2: &[u16]) -> usize {
         let mut tokens = 0usize;
-        let mut position = 0usize;
-        while position + 8 <= source.len() {
-            let (len, code) = self.match_fast8(source, position, short2);
-            let _ = self.checked_code(code);
-            tokens += 1;
-            position += len;
-        }
-        while position < source.len() {
-            let (len, code) = self.match_tail(source, position, short2);
-            let _ = self.checked_code(code);
-            tokens += 1;
-            position += len;
-        }
+        self.index.for_each_match(
+            source,
+            self.symbol_table.table16.as_slice(),
+            &self.single,
+            short2,
+            |code| {
+                let _ = self.checked_code(code);
+                tokens += 1;
+            },
+        );
         tokens
     }
 
@@ -322,20 +319,13 @@ impl SymbolEncoder {
 
     #[inline(always)]
     fn encode_u8_with(&self, source: &[u8], short2: &[u16], out: &mut Vec<u8>) {
-        if source.is_empty() {
-            return;
-        }
-        let mut position = 0usize;
-        while position + 8 <= source.len() {
-            let (len, code) = self.match_fast8(source, position, short2);
-            out.push(narrow(self.checked_code(code)));
-            position += len;
-        }
-        while position < source.len() {
-            let (len, code) = self.match_tail(source, position, short2);
-            out.push(narrow(self.checked_code(code)));
-            position += len;
-        }
+        self.index.for_each_match(
+            source,
+            self.symbol_table.table16.as_slice(),
+            &self.single,
+            short2,
+            |code| out.push(narrow(self.checked_code(code))),
+        );
     }
 
     #[inline(always)]

@@ -353,6 +353,30 @@ impl PhraseIndex {
         }
         (1, single[usize::from(source[position])])
     }
+
+    /// Stream every greedy longest-match code in `source` through `on_code`, using the 8-byte
+    /// fast path while `>= 8` bytes remain and the tail matcher for the final `< 8` bytes.
+    #[inline(always)]
+    pub(super) fn for_each_match<T: PhraseTail + ?Sized>(
+        &self,
+        source: &[u8],
+        tails: &T,
+        single: &[u16; 256],
+        short2_lut: &[u16],
+        mut on_code: impl FnMut(u16),
+    ) {
+        let mut position = 0usize;
+        while position + 8 <= source.len() {
+            let (len, code) = self.match_fast8_lut(source, position, tails, single, short2_lut);
+            on_code(code);
+            position += len;
+        }
+        while position < source.len() {
+            let (len, code) = self.match_tail_lut(source, position, single, short2_lut);
+            on_code(code);
+            position += len;
+        }
+    }
 }
 
 /// Scoped build handle for [`PhraseIndex`] that prevents querying before overflow spans are

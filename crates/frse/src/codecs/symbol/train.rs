@@ -808,19 +808,10 @@ impl SymbolTrainScratch {
         let table_bytes = self.table_bytes.as_slice();
         let short2 = self.index_scratch.short2_lut();
         self.token_buffer.clear();
-        let mut position = 0usize;
-        while position + 8 <= source.len() {
-            let (len, code) =
-                self.index
-                    .match_fast8_lut(source, position, table_bytes, single, short2);
-            self.token_buffer.push(code);
-            position += len;
-        }
-        while position < source.len() {
-            let (len, code) = self.index.match_tail_lut(source, position, single, short2);
-            self.token_buffer.push(code);
-            position += len;
-        }
+        self.index
+            .for_each_match(source, table_bytes, single, short2, |code| {
+                self.token_buffer.push(code);
+            });
     }
 }
 
@@ -834,29 +825,21 @@ fn count_tokens_with(
     table_bytes: &[u8],
     single: &[u16; 256],
 ) -> usize {
-    let short2 = index_scratch.short2_lut();
     let mut tokens = 0usize;
-    let mut position = 0usize;
-    while position + 8 <= source.len() {
-        let (len, code) = index.match_fast8_lut(source, position, table_bytes, single, short2);
-        assert_ne!(
-            code,
-            u16::MAX,
-            "every byte in probed input has a single-byte fallback"
-        );
-        tokens += 1;
-        position += len;
-    }
-    while position < source.len() {
-        let (len, code) = index.match_tail_lut(source, position, single, short2);
-        assert_ne!(
-            code,
-            u16::MAX,
-            "every byte in probed input has a single-byte fallback"
-        );
-        tokens += 1;
-        position += len;
-    }
+    index.for_each_match(
+        source,
+        table_bytes,
+        single,
+        index_scratch.short2_lut(),
+        |code| {
+            assert_ne!(
+                code,
+                u16::MAX,
+                "every byte in probed input has a single-byte fallback"
+            );
+            tokens += 1;
+        },
+    );
     tokens
 }
 
