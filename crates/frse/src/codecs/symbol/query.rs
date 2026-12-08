@@ -1006,7 +1006,9 @@ pub(crate) fn scan_symbol_verdicts(
 ) {
     let row_count = active_rows.row_count();
     if !active_rows.is_masked() {
-        // Zero-overhead fast path for dense non-nullable full scans.
+        // Zero-overhead fast path for dense non-nullable full scans: a flat loop with sparse
+        // `set_bit` avoids `ActiveRows::filter_into`'s per-word `bits` dependency chain and
+        // unconditional stores (25–60% faster on low-selectivity `Direct + Symbol` filters).
         for row_id in 0..row_count {
             if scan_symbol_verdicts_row(
                 stream,

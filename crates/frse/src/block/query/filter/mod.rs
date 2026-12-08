@@ -291,27 +291,15 @@ impl FrseBlock {
         row_out_offsets: &[u32],
         active_rows: ActiveRows<'_>,
         output_bitmap: &mut [u64],
-        mut matches_row: impl FnMut(usize, &[u8]) -> bool,
+        matches_row: impl FnMut(usize, &[u8]) -> bool,
     ) -> bool {
         if !active_rows.is_masked() {
-            let mut cur_word = 0usize;
-            let mut cur_bits = 0u64;
-            self.for_each_row_batched(row_out_offsets, |row_index, decoded| {
-                let word_index = row_index >> BITMAP_WORD_SHIFT;
-                if word_index != cur_word {
-                    if cur_bits != 0 {
-                        output_bitmap[cur_word] = cur_bits;
-                        cur_bits = 0;
-                    }
-                    cur_word = word_index;
-                }
-                if matches_row(row_index, decoded) {
-                    cur_bits |= 1u64 << (row_index & BITMAP_WORD_MASK);
-                }
-            });
-            if cur_bits != 0 {
-                output_bitmap[cur_word] = cur_bits;
-            }
+            self.filter_framed_batched_loop::<false>(
+                row_out_offsets,
+                active_rows,
+                output_bitmap,
+                matches_row,
+            );
             return true;
         }
         let active_count = active_rows.count_ones();
@@ -319,30 +307,52 @@ impl FrseBlock {
             return true;
         }
         if active_count * 4 >= self.row_count as usize {
-            let mut cur_word = 0usize;
-            let mut cur_bits = 0u64;
-            let mut cur_active = active_rows.word(0);
-            self.for_each_row_batched(row_out_offsets, |row_index, decoded| {
-                let word_index = row_index >> BITMAP_WORD_SHIFT;
-                if word_index != cur_word {
-                    if cur_bits != 0 {
-                        output_bitmap[cur_word] = cur_bits;
-                        cur_bits = 0;
-                    }
-                    cur_word = word_index;
-                    cur_active = active_rows.word(word_index);
-                }
-                let bit_mask = 1u64 << (row_index & BITMAP_WORD_MASK);
-                if (cur_active & bit_mask) != 0 && matches_row(row_index, decoded) {
-                    cur_bits |= bit_mask;
-                }
-            });
-            if cur_bits != 0 {
-                output_bitmap[cur_word] = cur_bits;
-            }
+            self.filter_framed_batched_loop::<true>(
+                row_out_offsets,
+                active_rows,
+                output_bitmap,
+                matches_row,
+            );
             return true;
         }
         false
+    }
+
+    #[inline(always)]
+    fn filter_framed_batched_loop<const MASKED: bool>(
+        &self,
+        row_out_offsets: &[u32],
+        active_rows: ActiveRows<'_>,
+        output_bitmap: &mut [u64],
+        mut matches_row: impl FnMut(usize, &[u8]) -> bool,
+    ) {
+        let mut cur_word = 0usize;
+        let mut cur_bits = 0u64;
+        let mut cur_active = if MASKED {
+            active_rows.word(0)
+        } else {
+            u64::MAX
+        };
+        self.for_each_row_batched(row_out_offsets, |row_index, decoded| {
+            let word_index = row_index >> BITMAP_WORD_SHIFT;
+            if word_index != cur_word {
+                if cur_bits != 0 {
+                    output_bitmap[cur_word] = cur_bits;
+                    cur_bits = 0;
+                }
+                cur_word = word_index;
+                if MASKED {
+                    cur_active = active_rows.word(word_index);
+                }
+            }
+            let bit_mask = 1u64 << (row_index & BITMAP_WORD_MASK);
+            if (!MASKED || (cur_active & bit_mask) != 0) && matches_row(row_index, decoded) {
+                cur_bits |= bit_mask;
+            }
+        });
+        if cur_bits != 0 {
+            output_bitmap[cur_word] = cur_bits;
+        }
     }
 
     /// Evaluate a generic predicate over a `Framed` block: uses L1-batched SIMD range decoding
