@@ -589,7 +589,7 @@ impl<'a> FrseBlockRef<'a> {
         // `from_bytes_trusted`), so skip a redundant CRC32C pass and use the fast trusted
         // `WholeDictionary` path when under default decode limits.
         let header = ParsedHeader::parse(self.bytes)?.assume_trusted();
-        let parsed = FrseBlock::from_verified_header(self.bytes, header, &options, true);
+        let parsed = FrseBlock::from_verified_header(self.bytes, header, &options);
         if let Ok(block) = &parsed {
             assert_eq!(
                 block.row_count(),

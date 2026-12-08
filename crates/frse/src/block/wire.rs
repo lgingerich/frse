@@ -267,9 +267,17 @@ pub(super) struct Trusted;
 
 /// Marker trait for header states allowed into borrowed page parsing (`ChecksumVerified` or
 /// `Trusted`, never `Unverified`).
-pub(super) trait IntegrityChecked {}
-impl IntegrityChecked for ChecksumVerified {}
-impl IntegrityChecked for Trusted {}
+pub(super) trait IntegrityChecked {
+    /// Whether the caller vouches for page integrity (`Trusted`), allowing deserialization to
+    /// skip redundant per-row validation passes and use fast SIMD anchor decoding.
+    const IS_TRUSTED: bool;
+}
+impl IntegrityChecked for ChecksumVerified {
+    const IS_TRUSTED: bool = false;
+}
+impl IntegrityChecked for Trusted {
+    const IS_TRUSTED: bool = true;
+}
 
 /// Decoded 11-byte `FRSE` block header plus CRC32C-stripped body slice, parameterized by
 /// integrity-verification state `S` ([`Unverified`], [`ChecksumVerified`], or [`Trusted`]).
@@ -685,22 +693,24 @@ impl FrseBlock {
     /// [`ReadOptions::decoded_bytes_max`]).
     pub fn from_bytes(bytes: &[u8], options: &ReadOptions<'_>) -> Result<Self, CodecError> {
         let header = ParsedHeader::parse(bytes)?.verify_checksum_if_present()?;
-        Self::from_verified_header(bytes, header, options, false)
+        Self::from_verified_header(bytes, header, options)
     }
 
     /// Deserialize a [`FrseBlock`] from trusted `FRSE` wire bytes (for example, storage pages
     /// already integrity-verified by a container or page cache such as Parquet or Vortex).
     ///
-    /// Skips trailing CRC32C verification and, for `WholeDictionary` blocks under the default
-    /// `decoded_bytes_max` ceiling, loads `MiniBlockIds` in `O(num_groups)` time without unpacking
-    /// per-row IDs or eagerly computing `group_out_offsets` / `total_raw_bytes` (those are
-    /// computed lazily if `decode().all()` / `decode().all_into()` / `decode().range()` /
-    /// `total_raw_bytes()` is called).
+    /// Skips trailing CRC32C verification, uses fast SIMD anchor decoding without per-token
+    /// validation, skips redundant front-coded order checks and `Symbol` residual stream
+    /// validation, and—for `WholeDictionary` blocks under the default `decoded_bytes_max`
+    /// ceiling—loads `MiniBlockIds` in `O(num_groups)` time without unpacking per-row IDs or
+    /// eagerly computing `group_out_offsets` / `total_raw_bytes` (those are computed lazily if
+    /// `decode().all()` / `decode().all_into()` / `decode().range()` / `total_raw_bytes()` is
+    /// called).
     ///
     /// For untrusted inputs, always use [`Self::from_bytes`].
     pub fn from_bytes_trusted(bytes: &[u8], options: &ReadOptions<'_>) -> Result<Self, CodecError> {
         let header = ParsedHeader::parse(bytes)?.assume_trusted();
-        Self::from_verified_header(bytes, header, options, true)
+        Self::from_verified_header(bytes, header, options)
     }
 
     /// Deserialize a [`FrseBlock`] from a header whose integrity has already been verified (or
@@ -711,7 +721,6 @@ impl FrseBlock {
         bytes: &[u8],
         header: ParsedHeader<'_, S>,
         options: &ReadOptions<'_>,
-        trusted: bool,
     ) -> Result<Self, CodecError> {
         let flags = header.flags;
         if header.row_count > options.rows_max {
@@ -752,7 +761,7 @@ impl FrseBlock {
                 row_count,
                 validity_ref,
                 decoded_bytes_max,
-                trusted && options.decoded_bytes_max == BLOCK_UNCOMPRESSED_BYTES_MAX,
+                S::IS_TRUSTED && options.decoded_bytes_max == BLOCK_UNCOMPRESSED_BYTES_MAX,
             )?
         } else {
             // 4b. Framed path (`Stride8Prefix`, `PrefixDictionary`, or `Direct`).
@@ -966,7 +975,7 @@ fn read_framed_body<S: IntegrityChecked>(
         row_out_offsets: &row_out_offsets,
         prefix: prefix.as_ref(),
     };
-    let residuals = read_residuals(&mut reader, header.flags, layout, codecs)?;
+    let residuals = read_residuals::<S>(&mut reader, header.flags, layout, codecs)?;
     reader.finish()?;
     Ok(BlockData::Framed {
         prefix,
@@ -1623,7 +1632,7 @@ fn validate_whole_dictionary_sorted(
 /// Reconstruct a flat [`AnchorTable`] from front-coded `WholeDictionary` wire bytes in a single
 /// linear pass, enforcing `decoded_bytes_max` before allocation and verifying canonical strict
 /// lexicographic ordering + exact LCP lengths in `O(1)` per anchor.
-fn read_front_coded_anchor_table(
+fn read_front_coded_anchor_table<S: IntegrityChecked>(
     reader: &mut WireReader<'_>,
     anchor_count: usize,
     byte_offsets: Vec<u32>,
@@ -1650,26 +1659,21 @@ fn read_front_coded_anchor_table(
     // `total_suffix_bytes <= raw_anchor_bytes <= decoded_bytes_max`, so the payload reader's own
     // limit check cannot fire here.
     let wire_compressed = matches!(payload, AnchorPayload::SymbolCompressed(_));
-    let suffixes = read_anchor_payload(reader, payload, total_suffix_bytes, 0, decoded_bytes_max)?;
+    let suffixes =
+        read_anchor_payload::<S>(reader, payload, total_suffix_bytes, 0, decoded_bytes_max)?;
 
     let padded = raw_anchor_bytes
         .checked_add(DECODE_BUFFER_PADDING as usize)
         .ok_or(CodecError::CorruptBlock {
             detail: "anchor table length overflow",
         })?;
-    let mut data = Vec::with_capacity(padded);
-    let len_max = read_front_coded_anchor_table_rebuild(
-        &mut data,
+    let mut data = vec![0u8; padded];
+    let len_max = read_front_coded_anchor_table_rebuild::<S>(
+        &mut data[..raw_anchor_bytes],
         &byte_offsets,
         &lcp_lens,
         &suffixes[..total_suffix_bytes],
     )?;
-    assert_eq!(
-        data.len(),
-        raw_anchor_bytes,
-        "rebuilt front-coded anchors fill byte_offsets[anchor_count] bytes"
-    );
-    data.resize(padded, 0);
 
     Ok(AnchorTable::new_sorted(
         data,
@@ -1713,16 +1717,17 @@ fn read_front_coded_anchor_table_suffix_bytes(
     Ok(total_suffix_bytes)
 }
 
-/// Rebuild the flat anchor bytes into `data` from `suffixes`, checking canonical strict order
-/// and exact LCPs in `O(1)` per anchor. Returns the longest anchor's length.
-fn read_front_coded_anchor_table_rebuild(
-    data: &mut Vec<u8>,
+/// Rebuild the flat anchor bytes into pre-sized `data` from `suffixes`, checking canonical strict
+/// order and exact LCPs in `O(1)` per anchor on untrusted loads. Returns the longest anchor's
+/// length.
+fn read_front_coded_anchor_table_rebuild<S: IntegrityChecked>(
+    data: &mut [u8],
     byte_offsets: &[u32],
     lcp_lens: &[u32],
     suffixes: &[u8],
 ) -> Result<usize, CodecError> {
     let len0 = byte_offsets[1] as usize;
-    data.extend_from_slice(&suffixes[..len0]);
+    data[..len0].copy_from_slice(&suffixes[..len0]);
     let mut suffix_position = len0;
     let mut len_max = len0;
 
@@ -1738,25 +1743,27 @@ fn read_front_coded_anchor_table_rebuild(
         let suffix = &suffixes[suffix_position..suffix_position + suffix_len];
         suffix_position += suffix_len;
 
-        // Canonical strict order check in O(1). An empty suffix makes `current <= previous` (a
-        // duplicate or a shorter prefix).
-        if suffix_len == 0 {
-            return Err(CodecError::CorruptBlock {
-                detail: "WholeDictionary anchor table is not canonically strictly sorted",
-            });
-        }
-        // When `previous` continues past `shared` (the short-circuit guards the index),
-        // `previous[shared] < suffix[0]` proves both `previous < current` and that `shared` is the
-        // exact LCP (rejecting forged shorter LCPs). Otherwise `previous` is a proper prefix of
-        // `current`, which is already ascending with an exact LCP.
-        if shared < previous_len && data[previous_start + shared] >= suffix[0] {
-            return Err(CodecError::CorruptBlock {
-                detail: "WholeDictionary anchor table is not canonically strictly sorted",
-            });
+        if !S::IS_TRUSTED {
+            // Canonical strict order check in O(1). An empty suffix makes `current <= previous` (a
+            // duplicate or a shorter prefix).
+            if suffix_len == 0 {
+                return Err(CodecError::CorruptBlock {
+                    detail: "WholeDictionary anchor table is not canonically strictly sorted",
+                });
+            }
+            // When `previous` continues past `shared` (the short-circuit guards the index),
+            // `previous[shared] < suffix[0]` proves both `previous < current` and that `shared` is
+            // the exact LCP (rejecting forged shorter LCPs). Otherwise `previous` is a proper prefix
+            // of `current`, which is already ascending with an exact LCP.
+            if shared < previous_len && data[previous_start + shared] >= suffix[0] {
+                return Err(CodecError::CorruptBlock {
+                    detail: "WholeDictionary anchor table is not canonically strictly sorted",
+                });
+            }
         }
 
-        data.extend_from_within(previous_start..previous_start + shared);
-        data.extend_from_slice(suffix);
+        data.copy_within(previous_start..previous_start + shared, current_start);
+        data[current_start + shared..current_end].copy_from_slice(suffix);
         len_max = len_max.max(current_len);
     }
     assert_eq!(
@@ -1772,7 +1779,7 @@ fn read_front_coded_anchor_table_rebuild(
 ///
 /// Returns borrowed raw wire bytes or an owned decode buffer with `trailing_padding` zero bytes
 /// after `decoded_len`.
-fn read_anchor_payload<'a>(
+fn read_anchor_payload<'a, S: IntegrityChecked>(
     reader: &mut WireReader<'a>,
     payload: AnchorPayload<'_>,
     decoded_len: usize,
@@ -1799,12 +1806,27 @@ fn read_anchor_payload<'a>(
                     .ok_or(CodecError::CorruptBlock {
                         detail: "anchor table length overflow",
                     })?;
-            let mut buffer = Vec::with_capacity(padded);
-            symbol_table.decode_checked(raw_wire, decoded_len, &mut buffer)?;
-            if trailing_padding > 0 {
-                buffer.resize(padded, 0);
+            if S::IS_TRUSTED {
+                let alloc_len = decoded_len
+                    .checked_add(trailing_padding.max(DECODE_BUFFER_PADDING as usize))
+                    .ok_or(CodecError::CorruptBlock {
+                        detail: "anchor table length overflow",
+                    })?;
+                let mut buffer = vec![0u8; alloc_len];
+                symbol_table.decode_trusted(raw_wire, decoded_len, &mut buffer)?;
+                buffer.truncate(padded);
+                if trailing_padding > 0 {
+                    buffer[decoded_len..].fill(0);
+                }
+                Ok(Cow::Owned(buffer))
+            } else {
+                let mut buffer = Vec::with_capacity(padded);
+                symbol_table.decode_checked(raw_wire, decoded_len, &mut buffer)?;
+                if trailing_padding > 0 {
+                    buffer.resize(padded, 0);
+                }
+                Ok(Cow::Owned(buffer))
             }
-            Ok(Cow::Owned(buffer))
         }
         AnchorPayload::Raw => {
             if wire_len != decoded_len {
@@ -1833,7 +1855,7 @@ struct RawAnchorBuffers {
 }
 
 /// Read the anchor count, prefix-sum offsets, and uncompressed/decompressed padded anchor payload.
-fn read_raw_anchor_buffers(
+fn read_raw_anchor_buffers<S: IntegrityChecked>(
     reader: &mut WireReader<'_>,
     anchor_count: usize,
     byte_offsets: Vec<u32>,
@@ -1842,7 +1864,7 @@ fn read_raw_anchor_buffers(
 ) -> Result<RawAnchorBuffers, CodecError> {
     let raw_anchor_bytes = byte_offsets[anchor_count] as usize;
     let wire_compressed = matches!(payload, AnchorPayload::SymbolCompressed(_));
-    let decoded = read_anchor_payload(
+    let decoded = read_anchor_payload::<S>(
         reader,
         payload,
         raw_anchor_bytes,
@@ -1908,7 +1930,7 @@ fn read_sorted_anchor_table<S: IntegrityChecked>(
     let byte_offsets = read_packed_u32_lens(reader, anchor_count)?;
     let payload = resolve_anchor_payload(header, symbol_table)?;
     if header.anchor_front_coded {
-        return read_front_coded_anchor_table(
+        return read_front_coded_anchor_table::<S>(
             reader,
             anchor_count,
             byte_offsets,
@@ -1916,7 +1938,7 @@ fn read_sorted_anchor_table<S: IntegrityChecked>(
             decoded_bytes_max,
         );
     }
-    let raw = read_raw_anchor_buffers(
+    let raw = read_raw_anchor_buffers::<S>(
         reader,
         anchor_count,
         byte_offsets,
@@ -1965,7 +1987,7 @@ fn read_unsorted_anchor_table<S: IntegrityChecked>(
         });
     }
     let payload = resolve_anchor_payload(header, symbol_table)?;
-    let raw = read_raw_anchor_buffers(
+    let raw = read_raw_anchor_buffers::<S>(
         reader,
         anchor_count,
         byte_offsets,
@@ -2298,7 +2320,7 @@ fn read_residual_offsets_and_len_skeleton(
     Ok((Some(byte_offsets), expected))
 }
 
-fn read_residuals(
+fn read_residuals<S: IntegrityChecked>(
     reader: &mut WireReader<'_>,
     flags: HeaderFlags,
     layout: FramedLayout<'_>,
@@ -2340,7 +2362,7 @@ fn read_residuals(
     }
     let raw_payload = reader.read_bytes(payload_len)?;
 
-    build_validated_residuals(
+    build_validated_residuals::<S>(
         flags.residual_mode,
         layout,
         exceptions,
@@ -2350,7 +2372,7 @@ fn read_residuals(
     )
 }
 
-fn build_validated_residuals(
+fn build_validated_residuals<S: IntegrityChecked>(
     mode: ResidualMode,
     layout: FramedLayout<'_>,
     exceptions: Option<Box<RadixExceptions>>,
@@ -2368,7 +2390,7 @@ fn build_validated_residuals(
     let radix = match mode {
         ResidualMode::Symbol => {
             let token_offsets = expect_offsets(optional_offsets);
-            return build_validated_residuals_symbol(
+            return build_validated_residuals_symbol::<S>(
                 layout,
                 symbol_table,
                 token_offsets,
@@ -2428,8 +2450,8 @@ fn build_validated_residuals(
     Ok(ResidualData::Radix(radix))
 }
 
-/// Validate a continuous per-row `Symbol` token stream, then build the residual.
-fn build_validated_residuals_symbol(
+/// Validate a continuous per-row `Symbol` token stream (on untrusted loads), then build the residual.
+fn build_validated_residuals_symbol<S: IntegrityChecked>(
     layout: FramedLayout<'_>,
     symbol_table: Option<&Arc<SymbolTable>>,
     token_offsets: Vec<u32>,
@@ -2440,12 +2462,14 @@ fn build_validated_residuals_symbol(
             detail: "Symbol residual mode present without symbol dictionary",
         });
     };
-    symbol_table.validate_rows_stream(
-        raw_payload,
-        &token_offsets,
-        layout.row_count(),
-        |row_index: usize| layout.residual_len(row_index),
-    )?;
+    if !S::IS_TRUSTED {
+        symbol_table.validate_rows_stream(
+            raw_payload,
+            &token_offsets,
+            layout.row_count(),
+            |row_index: usize| layout.residual_len(row_index),
+        )?;
+    }
     Ok(ResidualData::Symbol {
         symbol_table: Arc::clone(symbol_table),
         token_offsets,
@@ -2728,5 +2752,163 @@ mod tests {
             FrseBlock::from_bytes_trusted(&wire, &tight),
             Err(CodecError::LimitExceeded { .. })
         ));
+    }
+
+    fn assert_trusted_matches_untrusted(wire: &[u8]) {
+        let untrusted = FrseBlock::from_bytes(wire, &ReadOptions::default()).expect("from_bytes");
+        let trusted = FrseBlock::from_bytes_trusted(wire, &ReadOptions::default())
+            .expect("from_bytes_trusted");
+        let from_ref = crate::FrseBlockRef::from_bytes_trusted(wire, &ReadOptions::default())
+            .expect("block_ref")
+            .to_owned_block()
+            .expect("to_owned_block");
+
+        let (mut out_u, mut off_u) = (Vec::new(), Vec::new());
+        let (mut out_t, mut off_t) = (Vec::new(), Vec::new());
+        let (mut out_r, mut off_r) = (Vec::new(), Vec::new());
+        untrusted.decode().all(&mut out_u, &mut off_u);
+        trusted.decode().all(&mut out_t, &mut off_t);
+        from_ref.decode().all(&mut out_r, &mut off_r);
+        assert_eq!((&out_t, &off_t), (&out_u, &off_u));
+        assert_eq!((&out_r, &off_r), (&out_u, &off_u));
+        assert_eq!(trusted.to_bytes(), wire);
+        assert_eq!(from_ref.to_bytes(), wire);
+    }
+
+    #[test]
+    fn from_bytes_trusted_parity_whole_dict_u8_and_u12() {
+        for symbols_max in [256u16, 4096u16] {
+            let codec = crate::FrseCodec::with_config(
+                crate::CodecConfig::default()
+                    .with_symbols_max(symbols_max)
+                    .expect("symbols_max")
+                    .with_checksum(true),
+            );
+            let dict: Vec<String> = (0..180)
+                .map(|i| format!("https://example.org/search?q=item_{i:03}&tab=all&lang=en"))
+                .collect();
+            let wd_rows: Vec<String> = (0..640)
+                .map(|i| dict[(i * 13 + 7) % dict.len()].clone())
+                .collect();
+            let wd_refs: Vec<&[u8]> = wd_rows.iter().map(String::as_bytes).collect();
+            let mut wd_block = codec.encode(&wd_refs).expect("encode WholeDictionary");
+            assert_eq!(wd_block.anchor_mode(), AnchorMode::WholeDictionary);
+            assert!(wd_block.symbol_table.is_some());
+
+            // FrontCoded + SymbolCompressed
+            if let BlockData::WholeDictionary { anchors, .. } = &mut wd_block.data {
+                anchors.wire_state = AnchorWireState::FrontCoded {
+                    wire_compressed: true,
+                    cached_lcp: None,
+                    cached_compressed: None,
+                };
+            }
+            wd_block.wire_len = OnceLock::new();
+            assert_trusted_matches_untrusted(&wd_block.to_bytes());
+
+            // SymbolCompressed only (not front-coded)
+            if let BlockData::WholeDictionary { anchors, .. } = &mut wd_block.data {
+                anchors.wire_state = AnchorWireState::Compressed(None);
+            }
+            wd_block.wire_len = OnceLock::new();
+            assert_trusted_matches_untrusted(&wd_block.to_bytes());
+
+            // FrontCoded only (uncompressed suffixes, no symbol table needed)
+            wd_block.symbol_table = None;
+            if let BlockData::WholeDictionary { anchors, .. } = &mut wd_block.data {
+                anchors.wire_state = AnchorWireState::FrontCoded {
+                    wire_compressed: false,
+                    cached_lcp: None,
+                    cached_compressed: None,
+                };
+            }
+            wd_block.wire_len = OnceLock::new();
+            assert_trusted_matches_untrusted(&wd_block.to_bytes());
+
+            // Raw (neither front-coded nor symbol-compressed)
+            if let BlockData::WholeDictionary { anchors, .. } = &mut wd_block.data {
+                anchors.wire_state = AnchorWireState::Raw;
+            }
+            wd_block.wire_len = OnceLock::new();
+            assert_trusted_matches_untrusted(&wd_block.to_bytes());
+        }
+    }
+
+    #[test]
+    fn from_bytes_trusted_parity_framed_u8_and_u12() {
+        for symbols_max in [256u16, 4096u16] {
+            let codec = crate::FrseCodec::with_config(
+                crate::CodecConfig::default()
+                    .with_symbols_max(symbols_max)
+                    .expect("symbols_max")
+                    .with_checksum(true),
+            );
+
+            // 1. Framed: Direct × Symbol
+            let words = [
+                "alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india",
+                "juliet", "kilo", "lima", "mike", "november", "oscar", "papa",
+            ];
+            let direct_rows: Vec<String> = (0..512)
+                .map(|i| {
+                    format!(
+                        "{:03x}-{}-{}-log_entry_{i}: status=ok path=/api/v1/resource/{}/detail?trace={:x}",
+                        (i * 197 + 13) % 4096,
+                        words[i % words.len()],
+                        words[(i * 7 + 2) % words.len()],
+                        i * 17 % 997,
+                        i * 0x9e37
+                    )
+                })
+                .collect();
+            let direct_refs: Vec<&[u8]> = direct_rows.iter().map(String::as_bytes).collect();
+            let direct_block = codec.encode(&direct_refs).expect("encode Direct×Symbol");
+            assert_eq!(direct_block.anchor_mode(), AnchorMode::Direct);
+            assert_eq!(direct_block.residual_mode(), ResidualMode::Symbol);
+            assert_trusted_matches_untrusted(&direct_block.to_bytes());
+
+            // 2. Framed: PrefixDictionary × Symbol
+            let prefixes = [
+                "https://cdn.example.com/static/assets/v2/images/",
+                "https://api.example.org/graphql/v3/queries/users/",
+                "https://docs.example.net/reference/modules/core/",
+                "https://media.example.io/streams/hd/segments/eu/",
+            ];
+            let pdict_rows: Vec<String> = (0..512)
+                .map(|i| {
+                    format!(
+                        "{}{}_{i}_chunk_{}_meta={:x}&fmt=webp&tag={}",
+                        prefixes[i % prefixes.len()],
+                        words[(i * 5) % words.len()],
+                        (i * 31) % 251,
+                        i * 0x45d9,
+                        words[(i * 11) % words.len()],
+                    )
+                })
+                .collect();
+            let pdict_refs: Vec<&[u8]> = pdict_rows.iter().map(String::as_bytes).collect();
+            let pdict_block = codec.encode(&pdict_refs).expect("encode PrefixDict×Symbol");
+            assert_eq!(pdict_block.anchor_mode(), AnchorMode::PrefixDictionary);
+            assert_eq!(pdict_block.residual_mode(), ResidualMode::Symbol);
+            assert_trusted_matches_untrusted(&pdict_block.to_bytes());
+
+            // 3. Framed: Stride8Prefix × Symbol (sorted unique URLs with long shared prefixes)
+            let stride_rows: Vec<String> = (0..512)
+                .map(|i| {
+                    format!(
+                        "https://archive.example.org/year/2026/bucket_{:02}/{}_record_{i}/payload?sig={:x}&extra={}",
+                        i / 8,
+                        words[(i * 3) % words.len()],
+                        i * 0x1337,
+                        words[(i * 7) % words.len()],
+                    )
+                })
+                .collect();
+            let stride_refs: Vec<&[u8]> = stride_rows.iter().map(String::as_bytes).collect();
+            let stride_block = codec.encode(&stride_refs).expect("encode Stride8×Symbol");
+            assert_eq!(stride_block.anchor_mode(), AnchorMode::Stride8Prefix);
+            assert_eq!(stride_block.residual_mode(), ResidualMode::Symbol);
+            assert_trusted_matches_untrusted(&stride_block.to_bytes());
+        }
     }
 }

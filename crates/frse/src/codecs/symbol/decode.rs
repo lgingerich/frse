@@ -7,16 +7,16 @@
 //! `& (N - 1)` so LLVM can drop table bounds checks, and `U8` codes index the 256-entry table
 //! directly. Either is a no-op on valid streams, where every code is `< symbol_count`, and silent
 //! repair (wrong bytes, no error) on any other. Every stream these decoders see is valid:
-//! encoder output by construction (`SymbolEncoder::checked_code`), row payloads because
-//! `FrseBlock::from_bytes` runs `SymbolTable::validate_rows_stream` before building a block, and
-//! compressed anchor tables because they go through `SymbolTable::decode_checked`.
-//! `FrseBlockRef` (including `from_bytes_trusted`) never decodes symbol payloads itself; it reaches
-//! them only through `as_block`, which runs `from_bytes`. A new path that builds a block from
-//! unvalidated symbol payloads must validate them first.
+//! encoder output by construction (`SymbolEncoder::checked_code`), untrusted row payloads because
+//! `FrseBlock::from_bytes` runs `SymbolTable::validate_rows_stream` before building a block,
+//! untrusted compressed anchor tables because they go through `SymbolTable::decode_checked`, and
+//! trusted loads (`FrseBlock::from_bytes_trusted` / `FrseBlockRef`) because the caller vouches
+//! for page integrity (e.g. via storage or page-cache checksums). A new path that builds a block
+//! from unvalidated untrusted symbol payloads must validate them first.
 
 use std::ops::Range;
 
-use fearless_simd::{Simd, prelude::*, u8x16};
+use fearless_simd::{Level, Simd, dispatch, prelude::*, u8x16};
 
 use super::{PHRASE_LEN_MAX, SymbolTable, SymbolWidth, u12_byte_offset};
 use crate::config::RESIDUAL_PADDING_BYTES;
@@ -151,6 +151,65 @@ impl SymbolTable {
             });
         }
         out.extend_from_slice(phrase);
+        Ok(())
+    }
+
+    /// Fast SIMD decode of a trusted contiguous slice `compressed` into pre-sized `out`
+    /// (`out.len() >= expected_len + PHRASE_LEN_MAX`), verifying that the decoded length equals
+    /// `expected_len`.
+    pub(crate) fn decode_trusted(
+        &self,
+        compressed: &[u8],
+        expected_len: usize,
+        out: &mut [u8],
+    ) -> Result<(), CodecError> {
+        if expected_len == 0 {
+            return if compressed.is_empty() {
+                Ok(())
+            } else {
+                Err(CodecError::CorruptBlock {
+                    detail: "non-empty symbol payload for empty residual",
+                })
+            };
+        }
+        if self.symbol_count == 0 {
+            return Err(CodecError::CorruptBlock {
+                detail: "Symbol residual present with empty symbol dictionary",
+            });
+        }
+        assert!(
+            out.len() >= expected_len + usize::from(PHRASE_LEN_MAX),
+            "caller pre-sizes out with tail padding for 16-byte stores"
+        );
+        let decoded = match self.width {
+            SymbolWidth::U8 => dispatch!(Level::new(), simd => {
+                self.decode_u8_stream::<false, _>(SimdEmitter(simd), compressed, out, 0)
+            }),
+            SymbolWidth::U12 => {
+                let rem = compressed.len() % 3;
+                if rem == 1 {
+                    return Err(CodecError::CorruptBlock {
+                        detail: "invalid byte length in U12 symbol payload",
+                    });
+                }
+                let token_count = (compressed.len() / 3) * 2 + usize::from(rem == 2);
+                dispatch!(Level::new(), simd => {
+                    dispatch_u12_tier!(self.table_capacity(), N => {
+                        self.decode_u12_stream_tier::<N, false, _>(
+                            SimdEmitter(simd),
+                            compressed,
+                            0..token_count,
+                            out,
+                        )
+                    })
+                })
+            }
+        };
+        if decoded != expected_len {
+            return Err(CodecError::CorruptBlock {
+                detail: "symbol payload decoded length does not match row length",
+            });
+        }
         Ok(())
     }
 
@@ -754,8 +813,6 @@ pub(super) fn unpack_u12_pair(triple: [u8; 3]) -> (usize, usize) {
 
 #[cfg(test)]
 mod tests {
-    use fearless_simd::{Level, dispatch};
-
     use super::*;
     use crate::codecs::symbol::symbol_table_capacity;
     use crate::util::narrow;
@@ -810,6 +867,71 @@ mod tests {
                         (expected.len(), expected.as_slice())
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn decode_trusted_matches_decode_checked_u8_and_u12() {
+        for (width, phrase_count) in [(SymbolWidth::U8, 40usize), (SymbolWidth::U12, 320usize)] {
+            let phrases: Vec<Vec<u8>> = (0..phrase_count)
+                .map(|i| {
+                    (0..(i % 16) + 1)
+                        .map(|j| b'a' + narrow::<u8, _>((i * 7 + j * 3) % 26))
+                        .collect()
+                })
+                .collect();
+            let cap = symbol_table_capacity(width, phrases.len());
+            let (mut lens_pad, mut table16) = (vec![0u8; cap], vec![[0u8; 16]; cap]);
+            for (i, p) in phrases.iter().enumerate() {
+                lens_pad[i] = narrow(p.len());
+                table16[i][..p.len()].copy_from_slice(p);
+            }
+            let table = SymbolTable::new(width, lens_pad, table16, narrow(phrases.len()), 16);
+
+            for count in [0usize, 1, 2, 3, 4, 5, 7, 8, 63, 64, 65, 67] {
+                let codes: Vec<usize> = (0..count).map(|i| (i * 19 + 5) % phrases.len()).collect();
+                let expected: Vec<u8> = codes
+                    .iter()
+                    .flat_map(|&c| phrases[c].iter().copied())
+                    .collect();
+                let compressed = match width {
+                    SymbolWidth::U8 => codes.iter().map(|&c| narrow::<u8, _>(c)).collect(),
+                    SymbolWidth::U12 => {
+                        let mut bytes = Vec::with_capacity(count * 3 / 2 + 2);
+                        let mut iter = codes.iter().copied();
+                        while let Some(c0) = iter.next() {
+                            if let Some(c1) = iter.next() {
+                                bytes.push(narrow::<u8, _>(c0 & 0xFF));
+                                bytes
+                                    .push(narrow::<u8, _>(((c0 >> 8) & 0x0F) | ((c1 & 0x0F) << 4)));
+                                bytes.push(narrow::<u8, _>(c1 >> 4));
+                            } else {
+                                bytes.push(narrow::<u8, _>(c0 & 0xFF));
+                                bytes.push(narrow::<u8, _>((c0 >> 8) & 0x0F));
+                            }
+                        }
+                        bytes
+                    }
+                };
+
+                let mut checked = Vec::with_capacity(expected.len());
+                table
+                    .decode_checked(&compressed, expected.len(), &mut checked)
+                    .expect("decode_checked");
+                assert_eq!(checked, expected);
+
+                let mut trusted = vec![0xAAu8; expected.len() + usize::from(PHRASE_LEN_MAX)];
+                table
+                    .decode_trusted(&compressed, expected.len(), &mut trusted)
+                    .expect("decode_trusted");
+                assert_eq!(&trusted[..expected.len()], expected.as_slice());
+            }
+
+            if width == SymbolWidth::U12 {
+                let mut out = vec![0u8; 32];
+                assert!(table.decode_trusted(&[0u8; 1], 1, &mut out).is_err());
+                assert!(table.decode_trusted(&[0u8; 4], 2, &mut out).is_err());
             }
         }
     }
