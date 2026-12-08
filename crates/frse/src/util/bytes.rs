@@ -1,6 +1,8 @@
 //! Shared byte-slice utilities (`lcp_len`, `coprime_stride`, FNV-1a and SipHash-2-4-128 hashing,
 //! byte-mask popcount, linear-time Two-Way substring search, and ASCII case-insensitive helpers).
 
+use fearless_simd::{Simd, mask8x16, prelude::*, u8x16};
+
 use crate::config::BLOCK_ROWS_MAX;
 use crate::util::wire::WireSink;
 use crate::util::{narrow, u64_to_usize};
@@ -495,6 +497,215 @@ impl AsRef<[u8]> for PreparedAsciiCiNeedle<'_> {
     }
 }
 
+/// Preloaded `fearless_simd` two-byte (or single-byte) substring scanner for large contiguous
+/// haystacks, parameterized by `IGNORE_ASCII_CASE` so exact and ASCII case-insensitive scans share
+/// one branchless 64B-unrolled kernel.
+#[derive(Clone, Copy)]
+pub(crate) struct SimdSubstringScanner<'a, S: Simd, const IGNORE_ASCII_CASE: bool> {
+    simd: S,
+    needle: &'a [u8],
+    first: u8,
+    second: u8,
+    second_offset: usize,
+    v_first: u8x16<S>,
+    v_first_mask: u8x16<S>,
+    v_second: u8x16<S>,
+    v_second_mask: u8x16<S>,
+}
+
+impl<'a, S: Simd, const IGNORE_ASCII_CASE: bool> SimdSubstringScanner<'a, S, IGNORE_ASCII_CASE> {
+    #[inline(always)]
+    const fn normalize(byte: u8) -> u8 {
+        if IGNORE_ASCII_CASE {
+            byte.to_ascii_lowercase()
+        } else {
+            byte
+        }
+    }
+
+    #[inline(always)]
+    const fn case_mask(normalized: u8) -> u8 {
+        if IGNORE_ASCII_CASE && normalized.is_ascii_lowercase() {
+            0x20
+        } else {
+            0x00
+        }
+    }
+
+    /// Preload SIMD search registers for a non-empty `needle`.
+    #[inline]
+    pub(crate) fn prepare(simd: S, needle: &'a [u8]) -> Self {
+        assert!(
+            !needle.is_empty(),
+            "SimdSubstringScanner requires a non-empty needle"
+        );
+        let first = Self::normalize(needle[0]);
+        let second_offset = if needle.len() == 1 {
+            0
+        } else {
+            needle
+                .iter()
+                .rposition(|&b| Self::normalize(b) != first)
+                .unwrap_or(needle.len() - 1)
+        };
+        let second = Self::normalize(needle[second_offset]);
+        Self {
+            simd,
+            needle,
+            first,
+            second,
+            second_offset,
+            v_first: u8x16::splat(simd, first),
+            v_first_mask: u8x16::splat(simd, Self::case_mask(first)),
+            v_second: u8x16::splat(simd, second),
+            v_second_mask: u8x16::splat(simd, Self::case_mask(second)),
+        }
+    }
+
+    /// First byte offset of the prepared needle inside `haystack`, or `None`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn find(&self, haystack: &[u8]) -> Option<usize> {
+        if self.needle.len() > haystack.len() {
+            return None;
+        }
+        if self.needle.len() == 1 {
+            self.find_single(haystack)
+        } else {
+            self.find_multi(haystack)
+        }
+    }
+
+    #[inline(always)]
+    fn eq_vec(&self, chunk: u8x16<S>, target: u8x16<S>, mask: u8x16<S>) -> mask8x16<S> {
+        if IGNORE_ASCII_CASE {
+            (chunk | mask).simd_eq(target)
+        } else {
+            chunk.simd_eq(target)
+        }
+    }
+
+    #[inline(always)]
+    fn chunk_first_eq(&self, haystack: &[u8], pos: usize) -> mask8x16<S> {
+        self.eq_vec(
+            u8x16::from_slice(self.simd, &haystack[pos..pos + 16]),
+            self.v_first,
+            self.v_first_mask,
+        )
+    }
+
+    #[inline(always)]
+    fn chunk_pair_eq(&self, haystack: &[u8], pos: usize) -> mask8x16<S> {
+        let first_eq = self.chunk_first_eq(haystack, pos);
+        let second_pos = pos + self.second_offset;
+        let second_eq = self.eq_vec(
+            u8x16::from_slice(self.simd, &haystack[second_pos..second_pos + 16]),
+            self.v_second,
+            self.v_second_mask,
+        );
+        first_eq & second_eq
+    }
+
+    #[inline(always)]
+    fn matches_full(&self, candidate: &[u8]) -> bool {
+        if IGNORE_ASCII_CASE {
+            candidate.eq_ignore_ascii_case(self.needle)
+        } else {
+            candidate == self.needle
+        }
+    }
+
+    #[inline(always)]
+    fn verify_mask(&self, haystack: &[u8], base: usize, mut mask: u64) -> Option<usize> {
+        let needle_len = self.needle.len();
+        while mask != 0 {
+            let lane = mask.trailing_zeros() as usize;
+            let cand = base + lane;
+            if self.matches_full(&haystack[cand..cand + needle_len]) {
+                return Some(cand);
+            }
+            mask &= mask - 1;
+        }
+        None
+    }
+
+    fn find_single(&self, haystack: &[u8]) -> Option<usize> {
+        let len = haystack.len();
+        let mut pos = 0usize;
+        while pos + 64 <= len {
+            let eq0 = self.chunk_first_eq(haystack, pos);
+            let eq1 = self.chunk_first_eq(haystack, pos + 16);
+            let eq2 = self.chunk_first_eq(haystack, pos + 32);
+            let eq3 = self.chunk_first_eq(haystack, pos + 48);
+            if (eq0 | eq1 | eq2 | eq3).to_bitmask() != 0 {
+                for (offset, eq) in [(0, eq0), (16, eq1), (32, eq2), (48, eq3)] {
+                    let mask = eq.to_bitmask() & 0xFFFF;
+                    if mask != 0 {
+                        return Some(pos + offset + mask.trailing_zeros() as usize);
+                    }
+                }
+            }
+            pos += 64;
+        }
+        while pos + 16 <= len {
+            let mask = self.chunk_first_eq(haystack, pos).to_bitmask() & 0xFFFF;
+            if mask != 0 {
+                return Some(pos + mask.trailing_zeros() as usize);
+            }
+            pos += 16;
+        }
+        while pos < len {
+            if Self::normalize(haystack[pos]) == self.first {
+                return Some(pos);
+            }
+            pos += 1;
+        }
+        None
+    }
+
+    fn find_multi(&self, haystack: &[u8]) -> Option<usize> {
+        let needle_len = self.needle.len();
+        let num_positions = haystack.len() - needle_len + 1;
+        let mut pos = 0usize;
+        while pos + 64 <= num_positions {
+            let eq0 = self.chunk_pair_eq(haystack, pos);
+            let eq1 = self.chunk_pair_eq(haystack, pos + 16);
+            let eq2 = self.chunk_pair_eq(haystack, pos + 32);
+            let eq3 = self.chunk_pair_eq(haystack, pos + 48);
+            if (eq0 | eq1 | eq2 | eq3).to_bitmask() != 0 {
+                for (offset, eq) in [(0, eq0), (16, eq1), (32, eq2), (48, eq3)] {
+                    let mask = eq.to_bitmask() & 0xFFFF;
+                    if mask != 0
+                        && let Some(hit) = self.verify_mask(haystack, pos + offset, mask)
+                    {
+                        return Some(hit);
+                    }
+                }
+            }
+            pos += 64;
+        }
+        while pos + 16 <= num_positions {
+            let mask = self.chunk_pair_eq(haystack, pos).to_bitmask() & 0xFFFF;
+            if mask != 0
+                && let Some(hit) = self.verify_mask(haystack, pos, mask)
+            {
+                return Some(hit);
+            }
+            pos += 16;
+        }
+        while pos < num_positions {
+            if Self::normalize(haystack[pos]) == self.first
+                && Self::normalize(haystack[pos + self.second_offset]) == self.second
+                && self.matches_full(&haystack[pos..pos + needle_len])
+            {
+                return Some(pos);
+            }
+            pos += 1;
+        }
+        None
+    }
+}
+
 /// First byte offset of `needle` inside `haystack`, or `None`.
 #[inline]
 #[must_use]
@@ -984,5 +1195,55 @@ mod tests {
                 assert_eq!((pc.find(h), pc.contains(h)), (wc, wc.is_some()));
             }
         }
+    }
+
+    #[test]
+    fn simd_substring_scanner_matches_naive_across_alignments_and_cases() {
+        use fearless_simd::{Level, dispatch};
+
+        let needles: &[&[u8]] = &[
+            b"a",
+            b"Z",
+            b"/",
+            b"aa",
+            b"aaaa",
+            b"google",
+            b"GoOgLe",
+            b"aabaa",
+            b"aBaBaBaC",
+            "café".as_bytes(),
+        ];
+        // Build haystacks spanning tail (<16B), single-chunk (16..63B), and multi-64B paths.
+        let mut long_hay = vec![b'x'; 200];
+        long_hay[13..19].copy_from_slice(b"gOoGle");
+        long_hay[77..83].copy_from_slice(b"google");
+        long_hay[155..159].copy_from_slice(b"aaaa");
+        long_hay[190..195].copy_from_slice(b"aabaa");
+        let mut long_utf8 = vec![b'.'; 140];
+        long_utf8[95..100].copy_from_slice("café".as_bytes());
+        let haystacks: &[&[u8]] = &[
+            b"",
+            b"a",
+            b"A",
+            b"google",
+            b"0123456789abcdefgoogle",
+            b"prefix/aBaBaBaC/suffix",
+            &long_hay,
+            &long_utf8,
+        ];
+        dispatch!(Level::new(), simd => {
+            for &needle in needles {
+                let exact = SimdSubstringScanner::<_, false>::prepare(simd, needle);
+                let ci = SimdSubstringScanner::<_, true>::prepare(simd, needle);
+                for &haystack in haystacks {
+                    let expected_exact = haystack.windows(needle.len()).position(|w| w == needle);
+                    let expected_ci = haystack
+                        .windows(needle.len())
+                        .position(|w| w.eq_ignore_ascii_case(needle));
+                    assert_eq!(exact.find(haystack), expected_exact, "exact needle={needle:?}");
+                    assert_eq!(ci.find(haystack), expected_ci, "ci needle={needle:?}");
+                }
+            }
+        });
     }
 }

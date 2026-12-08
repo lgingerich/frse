@@ -2,7 +2,7 @@
 
 use super::contains::FramedRows;
 use super::prefix_suffix::{filter_ends_with_direct_symbol, filter_starts_with_direct_symbol};
-use super::whole_dictionary::broadcast_whole_dictionary_hits;
+use super::whole_dictionary::{broadcast_whole_dictionary_hits, filter_contains_whole_dictionary};
 use crate::block::{BlockData, FrseBlock, ResidualData, raw_row_span, row_len};
 use crate::codecs::symbol::{SymbolStream, filter_contains_direct_symbol_ignore_ascii_case};
 use crate::errors::RowError;
@@ -258,15 +258,14 @@ impl FrseBlock {
             active_rows.fill(output_bitmap);
             return Ok(());
         }
-        let prepared_needle = PreparedAsciiCiNeedle::new(needle);
         let (prefix, row_out_offsets, residuals) = match &self.data {
             BlockData::WholeDictionary { anchors, ids, .. } => {
-                broadcast_whole_dictionary_hits(
+                filter_contains_whole_dictionary::<true>(
                     anchors,
                     ids,
+                    needle,
                     active_rows,
                     output_bitmap,
-                    |anchor_slice| prepared_needle.contains(anchor_slice),
                 );
                 return Ok(());
             }
@@ -276,6 +275,7 @@ impl FrseBlock {
                 residuals,
             } => (prefix, row_out_offsets, residuals),
         };
+        let prepared_needle = PreparedAsciiCiNeedle::new(needle);
         if let Some(prefix_frame) = prefix {
             self.filter_contains_prefix(
                 prefix_frame,

@@ -8,6 +8,7 @@ use fearless_simd::{Level, Simd, dispatch, prelude::*, u8x16};
 
 use crate::codecs::mini_block::{GroupKind, MINI_BLOCK_ROWS, MiniBlockIds, group_row_count};
 use crate::util::bitmap::{ActiveRows, word_tail_mask};
+use crate::util::bytes::SimdSubstringScanner;
 use crate::util::narrow;
 use crate::util::scratch::with_query_scratch;
 
@@ -709,6 +710,87 @@ pub(super) fn broadcast_whole_dictionary_hits(
     );
 }
 
+/// Contiguous SIMD `contains` filter over `WholeDictionary` anchors: scans `anchors.data` as one
+/// flat buffer, maps each in-bounds hit back to its anchor via monotonic binary search on
+/// `byte_offsets`, and broadcasts the matching anchor IDs to all 64-row mini-block groups.
+pub(super) fn filter_contains_whole_dictionary<const IGNORE_ASCII_CASE: bool>(
+    anchors: &AnchorTable<Sorted>,
+    ids: &MiniBlockIds,
+    needle: &[u8],
+    active_rows: ActiveRows<'_>,
+    output_bitmap: &mut [u64],
+) {
+    if needle.is_empty() {
+        active_rows.fill(output_bitmap);
+        return;
+    }
+    let anchor_count = anchors.count();
+    let needle_len = needle.len();
+    if anchor_count == 0 || needle_len > anchors.len_max as usize {
+        return;
+    }
+    let byte_offsets = anchors.byte_offsets.as_slice();
+    let total_bytes = byte_offsets[anchor_count] as usize;
+    let haystack = &anchors.data[..total_bytes];
+    dispatch!(Level::new(), simd => {
+        let scanner = SimdSubstringScanner::<_, IGNORE_ASCII_CASE>::prepare(simd, needle);
+        let Some(first_hit) = scanner.find(haystack) else {
+            return;
+        };
+        with_query_scratch(
+            |scratch| &scratch.anchor_flag,
+            |anchor_matches| {
+                anchor_matches.clear();
+                anchor_matches.resize(anchor_count, false);
+                let mut match_count = 0usize;
+                let mut last_match_id = 0u32;
+                let mut next_anchor = 0usize;
+                let mut hit_pos = first_hit;
+                loop {
+                    let rel_anchor = byte_offsets[next_anchor..]
+                        .partition_point(|&offset| (offset as usize) <= hit_pos);
+                    let anchor_id = next_anchor + rel_anchor - 1;
+                    let anchor_end = byte_offsets[anchor_id + 1] as usize;
+                    if hit_pos + needle_len <= anchor_end {
+                        anchor_matches[anchor_id] = true;
+                        match_count += 1;
+                        last_match_id = narrow(anchor_id);
+                    }
+                    // Whether `hit_pos` matched or spanned past `anchor_end`, no start in
+                    // `hit_pos..anchor_end` can fit inside `anchor_id`, so jump directly to
+                    // `anchor_end` (the start of `anchor_id + 1`).
+                    let scan_pos = anchor_end;
+                    next_anchor = anchor_id + 1;
+                    if scan_pos + needle_len > total_bytes {
+                        break;
+                    }
+                    let Some(rel) = scanner.find(&haystack[scan_pos..]) else {
+                        break;
+                    };
+                    hit_pos = scan_pos + rel;
+                }
+                if match_count == 0 {
+                    return;
+                }
+                if match_count == anchor_count {
+                    active_rows.fill(output_bitmap);
+                    return;
+                }
+                if match_count == 1 {
+                    filter_id_eq_whole_dictionary(ids, last_match_id, active_rows, output_bitmap);
+                    return;
+                }
+                scan_whole_dictionary_anchor_matches(
+                    ids,
+                    anchor_matches,
+                    active_rows,
+                    output_bitmap,
+                );
+            },
+        );
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use crate::config::DECODE_BUFFER_PADDING;
@@ -939,5 +1021,108 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn build_custom_anchor_table(entries: &[&[u8]]) -> AnchorTable<Sorted> {
+        let mut sorted: Vec<&[u8]> = entries.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        let mut data = Vec::new();
+        let mut byte_offsets = Vec::with_capacity(sorted.len() + 1);
+        byte_offsets.push(0);
+        let mut len_max = 0usize;
+        for entry in sorted {
+            len_max = len_max.max(entry.len());
+            data.extend_from_slice(entry);
+            byte_offsets.push(narrow(data.len()));
+        }
+        data.resize(data.len() + DECODE_BUFFER_PADDING as usize, 0);
+        AnchorTable::new_sorted(
+            data,
+            byte_offsets,
+            crate::block::AnchorWireState::Raw,
+            narrow(len_max),
+        )
+    }
+
+    #[test]
+    fn filter_contains_whole_dictionary_boundary_and_edge_cases() {
+        // Includes: empty anchor "", cross-boundary "foo"+"bar" (Wait: sorted order puts "bar"
+        // before "foo", so use "ab" + "abab" and "bar" + "foo" -> "arfo" spans boundary!),
+        // multiple hits inside one anchor ("abaaba"), uppercase/lowercase ASCII, and >64B total
+        // anchor payload so the 64B SIMD loop, 16B SIMD loop, and scalar tail are all exercised.
+        let anchors = build_custom_anchor_table(&[
+            b"",
+            b"AB",
+            b"ab",
+            b"abaaba",
+            b"abab",
+            b"bar",
+            b"foo",
+            b"https://www.GoOgLe.com/search?q=1",
+            b"https://www.example.com/padding/0123456789abcdef0123456789abcdef",
+            b"https://www.google.com/maps",
+            b"zz_tail_google_zz",
+        ]);
+        let distinct = anchors.count();
+        let row_ids: Vec<u32> = (0..133).map(|i| narrow::<u32, _>(i % distinct)).collect();
+        let ids = MiniBlockIds::encode(&row_ids, distinct).expect("encode");
+        let active = ActiveRows::new(None, None, narrow(row_ids.len())).expect("active");
+        let mut bm = Vec::new();
+
+        let needles: &[&[u8]] = &[
+            b"",
+            b"a",
+            b"A",
+            b"z",
+            // Cross-anchor boundary false positive: "bar" immediately precedes "foo" in sorted
+            // order ("barfoo"), so "arfo" appears in `anchors.data` but in NO single anchor.
+            b"arfo",
+            // Boundary false positive ("ab" + "abaaba" starts with "ababa") followed immediately
+            // by real matches inside "abaaba" and "abab", plus multiple matches inside "abaaba".
+            b"aba",
+            b"ABA",
+            // Longer than every anchor.
+            &[b'x'; 200],
+            // Multi-anchor exact vs case-insensitive.
+            b"google",
+            b"GOOGLE",
+            b"www.example.com",
+            // Zero matches.
+            b"not_present_anywhere",
+        ];
+
+        for &needle in needles {
+            init_bitmap(&mut bm, row_ids.len());
+            filter_contains_whole_dictionary::<false>(&anchors, &ids, needle, active, &mut bm);
+            check_bitmap(&row_ids, active, &bm, |id| {
+                let s = anchors.slice(id as usize);
+                needle.is_empty() || s.windows(needle.len()).any(|w| w == needle)
+            });
+
+            init_bitmap(&mut bm, row_ids.len());
+            filter_contains_whole_dictionary::<true>(&anchors, &ids, needle, active, &mut bm);
+            check_bitmap(&row_ids, active, &bm, |id| {
+                let s = anchors.slice(id as usize);
+                needle.is_empty()
+                    || s.windows(needle.len())
+                        .any(|w| w.eq_ignore_ascii_case(needle))
+            });
+        }
+
+        // All-match block (every non-empty anchor contains "a", no empty anchor).
+        let all_match_anchors = build_custom_anchor_table(&[b"aa", b"ba", b"ca", b"da"]);
+        let all_ids: Vec<u32> = (0..70).map(|i| narrow::<u32, _>(i % 4)).collect();
+        let all_mb = MiniBlockIds::encode(&all_ids, 4).expect("encode");
+        let all_active = ActiveRows::new(None, None, narrow(all_ids.len())).expect("active");
+        init_bitmap(&mut bm, all_ids.len());
+        filter_contains_whole_dictionary::<false>(
+            &all_match_anchors,
+            &all_mb,
+            b"a",
+            all_active,
+            &mut bm,
+        );
+        check_bitmap(&all_ids, all_active, &bm, |_| true);
     }
 }

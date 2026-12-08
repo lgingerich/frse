@@ -3,7 +3,7 @@
 use fearless_simd::{Level, dispatch};
 
 use super::patch_filter_exceptions;
-use super::whole_dictionary::broadcast_whole_dictionary_hits;
+use super::whole_dictionary::filter_contains_whole_dictionary;
 use crate::block::{
     BlockData, FrseBlock, PackedResidual, PrefixFrame, RadixResidual, ResidualData,
     SkeletonResidual, raw_row_span, row_len, skeleton_row_span,
@@ -124,15 +124,14 @@ impl FrseBlock {
             active_rows.fill(output_bitmap);
             return Ok(());
         }
-        let prepared_needle = PreparedNeedle::new(needle);
         let (prefix, row_out_offsets, residuals) = match &self.data {
             BlockData::WholeDictionary { anchors, ids, .. } => {
-                broadcast_whole_dictionary_hits(
+                filter_contains_whole_dictionary::<false>(
                     anchors,
                     ids,
+                    needle,
                     active_rows,
                     output_bitmap,
-                    |anchor_slice| prepared_needle.contains(anchor_slice),
                 );
                 return Ok(());
             }
@@ -142,6 +141,7 @@ impl FrseBlock {
                 residuals,
             } => (prefix, row_out_offsets, residuals),
         };
+        let prepared_needle = PreparedNeedle::new(needle);
         if let Some(prefix_frame) = prefix {
             self.filter_contains_prefix(
                 prefix_frame,
