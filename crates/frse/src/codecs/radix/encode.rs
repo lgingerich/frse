@@ -1,7 +1,7 @@
 //! Radix sample telemetry, alphabet/skeleton discovery, bit-packing encoders, and shared PFOR
 //! sparse exception collection.
 
-use super::{Alphabet, Alphabet16, Alphabet64, NO_DIGIT, RadixExceptions, SkeletonTemplate};
+use super::{Alphabet16, Alphabet64, NO_DIGIT, RadixExceptions, SkeletonTemplate};
 use crate::config::RESIDUAL_PADDING_BYTES;
 use crate::util::bytes::{coprime_stride, mask_popcount};
 use crate::util::input::RowSource;
@@ -65,22 +65,9 @@ const BIGRAM_HASH_MULTIPLIER: usize = 131;
 /// Bits in the hashed bigram filter (64 `u64` words).
 const BIGRAM_FILTER_BITS: usize = 4096;
 
-impl<const N: usize> Alphabet<N> {
-    /// Digit of `byte`; the write-side pair of the reader's canonical-digit check.
-    #[inline(always)]
-    fn digit(&self, byte: u8) -> u8 {
-        let digit = self.inverse[usize::from(byte)];
-        assert_ne!(
-            digit, 255,
-            "radix encoders only see rows that were admitted to the alphabet"
-        );
-        digit
-    }
-}
-
-/// Zero-cost sink for [`encode_pfor_with_sink`], shared between full payload encoding
-/// ([`AllocatingPforSink`]) and zero-payload-allocation wire sizing ([`CountingPforSink`]).
-pub(crate) trait PforSink {
+/// Byte-stream sink for radix bit-packers, shared by [`Vec<u8>`] (single-needle encoding),
+/// [`AllocatingPforSink`] (full block encoding), and [`CountingPforSink`] (wire-size probing).
+pub(crate) trait PayloadSink {
     /// Current packed payload byte length.
     fn payload_len(&self) -> usize;
 
@@ -89,7 +76,28 @@ pub(crate) trait PforSink {
 
     /// Roll back the payload to `len` when a row turns out to be a PFOR exception.
     fn truncate_payload(&mut self, len: usize);
+}
 
+impl PayloadSink for Vec<u8> {
+    #[inline(always)]
+    fn payload_len(&self) -> usize {
+        self.len()
+    }
+
+    #[inline(always)]
+    fn push_payload_byte(&mut self, byte: u8) {
+        self.push(byte);
+    }
+
+    #[inline(always)]
+    fn truncate_payload(&mut self, len: usize) {
+        self.truncate(len);
+    }
+}
+
+/// Zero-cost sink for [`encode_pfor_with_sink`], shared between full payload encoding
+/// ([`AllocatingPforSink`]) and zero-payload-allocation wire sizing ([`CountingPforSink`]).
+pub(crate) trait PforSink: PayloadSink {
     /// Record the current payload offset at the start of a row (no-op when counting).
     fn push_row_offset(&mut self);
 
@@ -107,7 +115,7 @@ pub(crate) struct AllocatingPforSink {
     exception_data: Vec<u8>,
 }
 
-impl PforSink for AllocatingPforSink {
+impl PayloadSink for AllocatingPforSink {
     #[inline(always)]
     fn payload_len(&self) -> usize {
         self.payload.len()
@@ -122,7 +130,9 @@ impl PforSink for AllocatingPforSink {
     fn truncate_payload(&mut self, len: usize) {
         self.payload.truncate(len);
     }
+}
 
+impl PforSink for AllocatingPforSink {
     #[inline(always)]
     fn push_row_offset(&mut self) {
         self.byte_offsets.push(narrow(self.payload.len()));
@@ -145,7 +155,7 @@ pub(crate) struct CountingPforSink {
     exception_data_bytes: u64,
 }
 
-impl PforSink for CountingPforSink {
+impl PayloadSink for CountingPforSink {
     #[inline(always)]
     fn payload_len(&self) -> usize {
         u64_to_usize(self.payload_bytes)
@@ -160,7 +170,9 @@ impl PforSink for CountingPforSink {
     fn truncate_payload(&mut self, len: usize) {
         self.payload_bytes = narrow(len);
     }
+}
 
+impl PforSink for CountingPforSink {
     #[inline(always)]
     fn push_row_offset(&mut self) {}
 
@@ -179,22 +191,16 @@ impl Alphabet16 {
     /// Pack bytes into 4-bit nibbles (2 chars -> 1 byte, 2.0x compression).
     #[inline]
     pub(crate) fn encode(&self, source: &[u8], out: &mut Vec<u8>) {
-        let mut byte_index = 0usize;
-        while byte_index + 1 < source.len() {
-            let low_nibble = self.digit(source[byte_index]);
-            let high_nibble = self.digit(source[byte_index + 1]);
-            out.push(low_nibble | (high_nibble << 4));
-            byte_index += 2;
-        }
-        if byte_index < source.len() {
-            out.push(self.digit(source[byte_index]));
-        }
+        assert!(
+            self.try_encode_row(source, out),
+            "radix encoders only see rows that were admitted to the alphabet"
+        );
     }
 
     /// Fused alphabet-check and 4-bit nibble pack into `sink`, looking up `inverse` once per byte
     /// and rolling back `sink` only if a byte falls outside the alphabet.
     #[inline]
-    pub(crate) fn try_encode_row(&self, source: &[u8], sink: &mut impl PforSink) -> bool {
+    pub(crate) fn try_encode_row(&self, source: &[u8], sink: &mut impl PayloadSink) -> bool {
         let start_len = sink.payload_len();
         let mut byte_index = 0usize;
         while byte_index + 1 < source.len() {
@@ -224,38 +230,16 @@ impl Alphabet64 {
     /// Pack bytes into 6-bit triples (4 chars -> 3 bytes, 1.333x compression).
     #[inline]
     pub(crate) fn encode(&self, source: &[u8], out: &mut Vec<u8>) {
-        let (chunks, remainder) = source.as_chunks::<4>();
-        for chunk in chunks {
-            let packed = u32::from(self.digit(chunk[0]))
-                | (u32::from(self.digit(chunk[1])) << 6)
-                | (u32::from(self.digit(chunk[2])) << 12)
-                | (u32::from(self.digit(chunk[3])) << 18);
-            out.push((packed & 0xFF) as u8);
-            out.push(((packed >> 8) & 0xFF) as u8);
-            out.push(((packed >> 16) & 0xFF) as u8);
-        }
-        if !remainder.is_empty() {
-            let mut bit_buffer = 0u32;
-            let mut bits = 0u32;
-            for &byte in remainder {
-                bit_buffer |= u32::from(self.digit(byte)) << bits;
-                bits += 6;
-                while bits >= 8 {
-                    out.push((bit_buffer & 0xFF) as u8);
-                    bit_buffer >>= 8;
-                    bits -= 8;
-                }
-            }
-            if bits > 0 {
-                out.push((bit_buffer & 0xFF) as u8);
-            }
-        }
+        assert!(
+            self.try_encode_row(source, out),
+            "radix encoders only see rows that were admitted to the alphabet"
+        );
     }
 
     /// Fused alphabet-check and 6-bit triple pack into `sink`, looking up `inverse` once per byte
     /// and rolling back `sink` only if a byte falls outside the alphabet.
     #[inline]
-    pub(crate) fn try_encode_row(&self, source: &[u8], sink: &mut impl PforSink) -> bool {
+    pub(crate) fn try_encode_row(&self, source: &[u8], sink: &mut impl PayloadSink) -> bool {
         let start_len = sink.payload_len();
         let (chunks, remainder) = source.as_chunks::<4>();
         for chunk in chunks {
@@ -305,19 +289,10 @@ impl SkeletonTemplate {
     /// Pack variable bytes of `row` into 4-bit nibbles.
     #[inline]
     pub(crate) fn encode(&self, row: &[u8], alphabet: &Alphabet16, out: &mut Vec<u8>) {
-        let variable_len = usize::from(self.variable_len);
-        let mut variable_index = 0usize;
-        while variable_index + 1 < variable_len {
-            let low_nibble =
-                alphabet.digit(row[usize::from(self.variable_positions[variable_index])]);
-            let high_nibble =
-                alphabet.digit(row[usize::from(self.variable_positions[variable_index + 1])]);
-            out.push(low_nibble | (high_nibble << 4));
-            variable_index += 2;
-        }
-        if variable_index < variable_len {
-            out.push(alphabet.digit(row[usize::from(self.variable_positions[variable_index])]));
-        }
+        assert!(
+            self.try_encode_row(row, alphabet, out),
+            "skeleton encoder only sees rows matching the template and alphabet"
+        );
     }
 
     /// Fused skeleton-check (length, constant delimiters, variable alphabet) and 4-bit nibble pack
@@ -328,7 +303,7 @@ impl SkeletonTemplate {
         &self,
         row: &[u8],
         alphabet: &Alphabet16,
-        sink: &mut impl PforSink,
+        sink: &mut impl PayloadSink,
     ) -> bool {
         if row.len() != usize::from(self.total_len) {
             return false;
