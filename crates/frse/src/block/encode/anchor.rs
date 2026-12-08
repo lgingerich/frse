@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use super::assert_framed_totals;
 use super::residual::{
@@ -364,7 +364,7 @@ impl FrseBlock {
                 data: BlockData::WholeDictionary {
                     anchors,
                     ids: mini_ids,
-                    group_out_offsets,
+                    group_out_offsets: OnceLock::from(group_out_offsets),
                 },
             },
         ))

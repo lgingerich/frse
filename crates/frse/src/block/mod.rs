@@ -38,6 +38,7 @@ pub use wire::{ReadOptions, verify_block_checksum};
 
 use crate::codecs::mini_block::{
     GroupKind, MINI_BLOCK_ROW_MASK, MINI_BLOCK_ROW_SHIFT, MINI_BLOCK_ROWS, MiniBlockIds,
+    group_row_count,
 };
 use crate::codecs::radix::RadixExceptions;
 use crate::codecs::symbol::{
@@ -295,7 +296,6 @@ impl FrseCodec {
 #[derive(Debug)]
 pub struct FrseBlock {
     pub(super) row_count: u32,
-    pub(super) total_raw_bytes: u32,
     /// Optional Arrow-compatible LSB-first validity bitmap (`None` iff `null_count == 0`).
     pub(super) validity: Option<Vec<u8>>,
     /// Number of `NULL` rows (`0` iff `validity.is_none()`).
@@ -328,7 +328,6 @@ impl Clone for FrseBlock {
             .map_or_else(OnceLock::new, OnceLock::from);
         Self {
             row_count: self.row_count,
-            total_raw_bytes: self.total_raw_bytes,
             validity: self.validity.clone(),
             null_count: self.null_count,
             has_checksum: self.has_checksum,
@@ -366,8 +365,38 @@ impl FrseBlock {
     /// Total uncompressed string payload size in bytes across all valid (non-null) rows.
     #[inline]
     #[must_use]
-    pub const fn total_raw_bytes(&self) -> u32 {
-        self.total_raw_bytes
+    pub fn total_raw_bytes(&self) -> u32 {
+        match &self.data {
+            BlockData::WholeDictionary {
+                anchors,
+                ids,
+                group_out_offsets,
+            } => {
+                let offsets = Self::whole_dict_group_out_offsets(
+                    anchors,
+                    ids,
+                    group_out_offsets,
+                    self.row_count as usize,
+                );
+                offsets.last().copied().unwrap_or(0)
+            }
+            BlockData::Framed {
+                row_out_offsets, ..
+            } => row_out_offsets[self.row_count as usize],
+        }
+    }
+
+    /// Lazily compute (or return cached) per-group output byte offsets (`group_count + 1`) for a
+    /// `WholeDictionary` block.
+    #[inline]
+    pub(super) fn whole_dict_group_out_offsets<'a>(
+        anchors: &AnchorTable<Sorted>,
+        ids: &MiniBlockIds,
+        group_out_offsets: &'a OnceLock<Vec<u32>>,
+        row_count: usize,
+    ) -> &'a [u32] {
+        group_out_offsets
+            .get_or_init(|| compute_whole_dictionary_group_out_offsets(anchors, ids, row_count))
     }
 
     /// Returns `true` iff this block contains at least one `NULL` row.
@@ -1330,18 +1359,96 @@ pub(super) enum ZoneMapCache {
 }
 
 /// Typed internal block storage eliminating mode-specific Option/empty-Vec clutter.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(super) enum BlockData {
     WholeDictionary {
         anchors: AnchorTable<Sorted>,
         ids: MiniBlockIds,
         /// Byte offset at the start of each 64-row mini-block (`group_count + 1`), enabling
-        /// `O(wire_len)` deserialization memory and 4-quarter ILP decode.
-        group_out_offsets: Vec<u32>,
+        /// `O(wire_len)` deserialization memory and 4-quarter ILP decode. Populated eagerly on
+        /// encode and untrusted `from_bytes`, and lazily on demand for trusted loads.
+        group_out_offsets: OnceLock<Vec<u32>>,
     },
     Framed {
         prefix: Option<PrefixFrame>,
         row_out_offsets: Vec<u32>,
         residuals: ResidualData,
     },
+}
+
+impl Clone for BlockData {
+    fn clone(&self) -> Self {
+        match self {
+            Self::WholeDictionary {
+                anchors,
+                ids,
+                group_out_offsets,
+            } => Self::WholeDictionary {
+                anchors: anchors.clone(),
+                ids: ids.clone(),
+                group_out_offsets: group_out_offsets
+                    .get()
+                    .map_or_else(OnceLock::new, |cached| OnceLock::from(cached.clone())),
+            },
+            Self::Framed {
+                prefix,
+                row_out_offsets,
+                residuals,
+            } => Self::Framed {
+                prefix: prefix.clone(),
+                row_out_offsets: row_out_offsets.clone(),
+                residuals: residuals.clone(),
+            },
+        }
+    }
+}
+
+/// Compute prefix-sum decoded byte offsets per 64-row mini-block group (`group_count + 1` entries)
+/// for a `WholeDictionary` block.
+fn compute_whole_dictionary_group_out_offsets(
+    anchors: &AnchorTable<Sorted>,
+    ids: &MiniBlockIds,
+    row_count: usize,
+) -> Vec<u32> {
+    let group_count = ids.group_count();
+    let mut offsets = Vec::with_capacity(group_count + 1);
+    offsets.push(0u32);
+    let anchor_offsets = &anchors.byte_offsets;
+    let anchor_len = |anchor_id: u32| {
+        anchor_offsets[anchor_id as usize + 1] - anchor_offsets[anchor_id as usize]
+    };
+    let mut running = 0u32;
+    let mut group_buf = [0u32; MINI_BLOCK_ROWS];
+    for group_index in 0..group_count {
+        let count = group_row_count(row_count, group_index);
+        match ids.group_kind(group_index) {
+            GroupKind::Constant(constant_id) => {
+                running += anchor_len(constant_id) * narrow::<u32, _>(count);
+            }
+            GroupKind::Sparse {
+                base_id,
+                exception_mask,
+            } => {
+                let exception_count = exception_mask.count_ones() as usize;
+                running += anchor_len(base_id) * narrow::<u32, _>(count - exception_count);
+                ids.unpack_sparse_exceptions(group_index, exception_count, &mut group_buf);
+                for &anchor_id in &group_buf[..exception_count] {
+                    running += anchor_len(anchor_id);
+                }
+            }
+            GroupKind::Packed => {
+                ids.unpack_group(group_index, count, &mut group_buf);
+                for &anchor_id in &group_buf[..count] {
+                    running += anchor_len(anchor_id);
+                }
+            }
+        }
+        offsets.push(running);
+    }
+    assert_eq!(
+        offsets.len(),
+        group_count + 1,
+        "a leading 0 plus one end offset per mini-block group"
+    );
+    offsets
 }

@@ -181,7 +181,6 @@ impl FrseBlock {
         }
         Self {
             row_count: narrow(row_count),
-            total_raw_bytes,
             validity,
             null_count,
             has_checksum,

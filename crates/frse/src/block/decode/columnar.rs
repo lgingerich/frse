@@ -81,6 +81,12 @@ impl FrseBlock {
                 ids,
                 group_out_offsets,
             } => {
+                let group_out_offsets = Self::whole_dict_group_out_offsets(
+                    anchors,
+                    ids,
+                    group_out_offsets,
+                    self.row_count as usize,
+                );
                 let rows = WholeDictionaryRows {
                     anchors,
                     ids,
@@ -220,15 +226,11 @@ impl FrseBlock {
             return Ok(());
         }
         match &self.data {
-            BlockData::WholeDictionary {
-                anchors,
-                ids,
-                group_out_offsets,
-            } => {
+            BlockData::WholeDictionary { anchors, ids, .. } => {
                 let rows = WholeDictionaryRows {
                     anchors,
                     ids,
-                    group_out_offsets,
+                    group_out_offsets: &[],
                     row_count: self.row_count,
                 };
                 decode_whole_dictionary_indices(
@@ -296,15 +298,11 @@ impl FrseBlock {
         }
         let batch_scratch = scratch.map(|slot| &mut slot.batch_offsets);
         match &self.data {
-            BlockData::WholeDictionary {
-                anchors,
-                ids,
-                group_out_offsets,
-            } => {
+            BlockData::WholeDictionary { anchors, ids, .. } => {
                 let rows = WholeDictionaryRows {
                     anchors,
                     ids,
-                    group_out_offsets,
+                    group_out_offsets: &[],
                     row_count: self.row_count,
                 };
                 decode_whole_dictionary_mask(

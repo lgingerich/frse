@@ -586,9 +586,10 @@ impl<'a> FrseBlockRef<'a> {
             .with_rows_max(self.rows_max)
             .with_decoded_bytes_max(self.decoded_bytes_max);
         // Integrity was already established at construction (`from_bytes_checksummed` or
-        // `from_bytes_trusted`), so skip a redundant CRC32C pass.
+        // `from_bytes_trusted`), so skip a redundant CRC32C pass and use the fast trusted
+        // `WholeDictionary` path when under default decode limits.
         let header = ParsedHeader::parse(self.bytes)?.assume_trusted();
-        let parsed = FrseBlock::from_verified_header(self.bytes, header, &options);
+        let parsed = FrseBlock::from_verified_header(self.bytes, header, &options, true);
         if let Ok(block) = &parsed {
             assert_eq!(
                 block.row_count(),

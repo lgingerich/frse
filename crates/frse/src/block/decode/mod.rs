@@ -85,7 +85,8 @@ impl FrseBlock {
             row_offsets[0] = 0;
             return Ok(0);
         }
-        let total_raw = self.total_raw_bytes as usize;
+        let total_raw_bytes = self.total_raw_bytes();
+        let total_raw = total_raw_bytes as usize;
         if output.len() < total_raw {
             return Err(RowError::buffer_too_small(total_raw as u64).into());
         }
@@ -93,7 +94,7 @@ impl FrseBlock {
         if let Some((row_out_offsets, payload)) = self.direct_raw_parts() {
             offsets_slice.copy_from_slice(row_out_offsets);
             output[..total_raw].copy_from_slice(&payload[..total_raw]);
-            return Ok(self.total_raw_bytes);
+            return Ok(total_raw_bytes);
         }
         if let Some(need_padded) = total_raw.checked_add(DECODE_BUFFER_PADDING as usize)
             && output.len() >= need_padded
@@ -105,7 +106,7 @@ impl FrseBlock {
         } else {
             self.decode_all_into_slice(&mut output[..total_raw], offsets_slice, prefix_scratch);
         }
-        Ok(self.total_raw_bytes)
+        Ok(total_raw_bytes)
     }
 
     fn decode_all_into_slice(
@@ -121,6 +122,8 @@ impl FrseBlock {
                 ids,
                 group_out_offsets,
             } => {
+                let group_out_offsets =
+                    Self::whole_dict_group_out_offsets(anchors, ids, group_out_offsets, row_count);
                 self.decode_whole_dictionary_into(
                     anchors,
                     ids,
@@ -135,10 +138,6 @@ impl FrseBlock {
                 residuals,
             } => {
                 offsets_slice.copy_from_slice(row_out_offsets);
-                assert_eq!(
-                    row_out_offsets[row_count], self.total_raw_bytes,
-                    "encode and parse both take the raw byte total from the last row offset"
-                );
                 framed::decode_framed(
                     prefix.as_ref(),
                     row_out_offsets,
@@ -160,7 +159,10 @@ impl FrseBlock {
         offsets_slice: &mut [u32],
     ) {
         let row_count = self.row_count as usize;
-        offsets_slice[row_count] = self.total_raw_bytes;
+        let total_raw_bytes = *group_out_offsets
+            .last()
+            .expect("group_out_offsets always starts with a leading 0");
+        offsets_slice[row_count] = total_raw_bytes;
         let rows = WholeDictionaryRows {
             anchors,
             ids,
@@ -178,7 +180,7 @@ impl FrseBlock {
             )
         });
         assert_eq!(
-            written, self.total_raw_bytes as usize,
+            written, total_raw_bytes as usize,
             "WholeDictionary rows decode to the block's raw byte total"
         );
     }
@@ -203,10 +205,6 @@ impl FrseBlock {
             byte_offsets.is_none(),
             "Direct Raw rows are stored back to back, so row_out_offsets index the payload"
         );
-        assert_eq!(
-            row_out_offsets[self.row_count as usize], self.total_raw_bytes,
-            "encode and parse both take the raw byte total from the last row offset"
-        );
         Some((row_out_offsets, payload))
     }
 
@@ -222,7 +220,7 @@ impl FrseBlock {
             row_offsets.push(0);
             return;
         }
-        let total_raw = self.total_raw_bytes as usize;
+        let total_raw = self.total_raw_bytes() as usize;
         if let Some((row_out_offsets, payload)) = self.direct_raw_parts() {
             output.clear();
             output.extend_from_slice(&payload[..total_raw]);

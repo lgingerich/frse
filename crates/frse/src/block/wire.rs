@@ -685,16 +685,33 @@ impl FrseBlock {
     /// [`ReadOptions::decoded_bytes_max`]).
     pub fn from_bytes(bytes: &[u8], options: &ReadOptions<'_>) -> Result<Self, CodecError> {
         let header = ParsedHeader::parse(bytes)?.verify_checksum_if_present()?;
-        Self::from_verified_header(bytes, header, options)
+        Self::from_verified_header(bytes, header, options, false)
+    }
+
+    /// Deserialize a [`FrseBlock`] from trusted `FRSE` wire bytes (for example, storage pages
+    /// already integrity-verified by a container or page cache such as Parquet or Vortex).
+    ///
+    /// Skips trailing CRC32C verification and, for `WholeDictionary` blocks under the default
+    /// `decoded_bytes_max` ceiling, loads `MiniBlockIds` in `O(num_groups)` time without unpacking
+    /// per-row IDs or eagerly computing `group_out_offsets` / `total_raw_bytes` (those are
+    /// computed lazily if `decode().all()` / `decode().all_into()` / `decode().range()` /
+    /// `total_raw_bytes()` is called).
+    ///
+    /// For untrusted inputs, always use [`Self::from_bytes`].
+    pub fn from_bytes_trusted(bytes: &[u8], options: &ReadOptions<'_>) -> Result<Self, CodecError> {
+        let header = ParsedHeader::parse(bytes)?.assume_trusted();
+        Self::from_verified_header(bytes, header, options, true)
     }
 
     /// Deserialize a [`FrseBlock`] from a header whose integrity has already been verified (or
-    /// explicitly trusted by [`FrseBlockRef::from_bytes_trusted`](crate::FrseBlockRef::from_bytes_trusted)),
+    /// explicitly trusted by [`Self::from_bytes_trusted`] /
+    /// [`FrseBlockRef::from_bytes_trusted`](crate::FrseBlockRef::from_bytes_trusted)),
     /// avoiding a redundant CRC32C pass when materializing a [`FrseBlockRef`](crate::FrseBlockRef).
     pub(super) fn from_verified_header<S: IntegrityChecked + Copy>(
         bytes: &[u8],
         header: ParsedHeader<'_, S>,
         options: &ReadOptions<'_>,
+        trusted: bool,
     ) -> Result<Self, CodecError> {
         let flags = header.flags;
         if header.row_count > options.rows_max {
@@ -720,7 +737,7 @@ impl FrseBlock {
         let radix_header = RadixWireHeader::read_wire(&mut reader, flags.residual_mode)?;
 
         // 3 & 4. Anchor table + block body.
-        let (data, total_raw_bytes) = if flags.anchor_mode == AnchorMode::WholeDictionary {
+        let data = if flags.anchor_mode == AnchorMode::WholeDictionary {
             // 4a. WholeDictionary path: strictly sorted anchors + O(wire_len) memory via
             // `group_out_offsets` (no per-row arrays).
             let anchors = read_sorted_anchor_table(
@@ -729,7 +746,14 @@ impl FrseBlock {
                 decoded_bytes_max,
                 symbol_table.as_deref(),
             )?;
-            read_whole_dictionary_body(reader, anchors, row_count, validity_ref, decoded_bytes_max)?
+            read_whole_dictionary_body(
+                reader,
+                anchors,
+                row_count,
+                validity_ref,
+                decoded_bytes_max,
+                trusted && options.decoded_bytes_max == BLOCK_UNCOMPRESSED_BYTES_MAX,
+            )?
         } else {
             // 4b. Framed path (`Stride8Prefix`, `PrefixDictionary`, or `Direct`).
             let anchors = if flags.anchor_mode == AnchorMode::Direct {
@@ -757,7 +781,6 @@ impl FrseBlock {
         };
         let block = Self {
             row_count: header.row_count,
-            total_raw_bytes,
             validity,
             null_count: narrow(null_count),
             has_checksum: header.has_checksum(),
@@ -910,7 +933,7 @@ fn read_framed_body<S: IntegrityChecked>(
     validity_ref: Option<&[u8]>,
     codecs: ResidualCodecs<'_>,
     decoded_bytes_max: usize,
-) -> Result<(BlockData, u32), CodecError> {
+) -> Result<BlockData, CodecError> {
     let row_count = header.row_count as usize;
     let row_out_offsets = read_packed_u32_lens(&mut reader, row_count)?;
     assert_eq!(
@@ -945,14 +968,11 @@ fn read_framed_body<S: IntegrityChecked>(
     };
     let residuals = read_residuals(&mut reader, header.flags, layout, codecs)?;
     reader.finish()?;
-    Ok((
-        BlockData::Framed {
-            prefix,
-            row_out_offsets,
-            residuals,
-        },
-        total_raw_bytes,
-    ))
+    Ok(BlockData::Framed {
+        prefix,
+        row_out_offsets,
+        residuals,
+    })
 }
 
 /// Byte width of the `u32` payload length prefix written before each residual stream.
@@ -1084,16 +1104,28 @@ const WHOLE_DICTIONARY_NULL_NON_EMPTY: CodecError = CodecError::CorruptBlock {
     detail: "WholeDictionary NULL row points to non-empty anchor",
 };
 
-/// Read the `WholeDictionary` mini-block ids and derive each group's decoded output offset in a
-/// single unpack pass, checking that NULL rows map to the empty anchor and that the decoded size
-/// fits `decoded_bytes_max`.
+/// Read the `WholeDictionary` mini-block ids. On trusted loads under the default
+/// `decoded_bytes_max` ceiling (`trusted == true`), loads in `O(num_groups)` time and leaves
+/// `group_out_offsets` (and `total_raw_bytes`) lazily computed on demand. Otherwise derives each
+/// group's decoded output offset in a single unpack pass, checking that NULL rows map to the
+/// empty anchor and that the decoded size fits `decoded_bytes_max`.
 fn read_whole_dictionary_body(
     mut reader: WireReader<'_>,
     anchors: AnchorTable<Sorted>,
     row_count: usize,
     validity_ref: Option<&[u8]>,
     decoded_bytes_max: usize,
-) -> Result<(BlockData, u32), CodecError> {
+    trusted: bool,
+) -> Result<BlockData, CodecError> {
+    if trusted {
+        let ids = MiniBlockIds::read_wire_trusted(&mut reader, row_count, anchors.count())?;
+        reader.finish()?;
+        return Ok(BlockData::WholeDictionary {
+            anchors,
+            ids,
+            group_out_offsets: OnceLock::new(),
+        });
+    }
     let group_count = row_count.div_ceil(MINI_BLOCK_ROWS);
     let group_capacity = group_count.checked_add(1).ok_or(CodecError::CorruptBlock {
         detail: "WholeDictionary group count overflow",
@@ -1139,12 +1171,11 @@ fn read_whole_dictionary_body(
         total_raw_bytes as usize <= decoded_bytes_max,
         "the group loop rejects a decoded size over decoded_bytes_max"
     );
-    let data = BlockData::WholeDictionary {
+    Ok(BlockData::WholeDictionary {
         anchors,
         ids,
-        group_out_offsets,
-    };
-    Ok((data, total_raw_bytes))
+        group_out_offsets: OnceLock::from(group_out_offsets),
+    })
 }
 
 /// Running decoded length of the `WholeDictionary` groups [`read_whole_dictionary_body`] has
@@ -2608,5 +2639,94 @@ mod tests {
         let decoded = FrseBlock::from_bytes(&wire, &ReadOptions::new()).expect("from_bytes");
         assert_eq!(decoded.wire_len.get(), Some(&(wire.len() as u64)));
         assert_eq!(decoded.compressed_bytes(), wire.len() as u64);
+    }
+
+    fn sample_whole_dictionary_wire() -> Vec<u8> {
+        let dict: Vec<String> = (0..180)
+            .map(|i| format!("https://example.org/search?q=item_{i:03}&tab=all"))
+            .collect();
+        let mut owned_rows = Vec::with_capacity(640);
+        for g in 0..10usize {
+            for lane in 0..64usize {
+                let s = match g {
+                    0 | 1 => dict[5].clone(),
+                    2 | 3 if lane == 7 || lane == 51 => dict[42].clone(),
+                    2 | 3 => dict[10].clone(),
+                    _ => dict[(g * 31 + lane * 7) % dict.len()].clone(),
+                };
+                owned_rows.push(s);
+            }
+        }
+        let refs: Vec<&[u8]> = owned_rows.iter().map(String::as_bytes).collect();
+        let codec =
+            crate::FrseCodec::with_config(crate::CodecConfig::default().with_checksum(true));
+        let encoded = codec.encode(&refs).expect("encode");
+        assert_eq!(encoded.anchor_mode(), AnchorMode::WholeDictionary);
+        encoded.to_bytes()
+    }
+
+    fn is_whole_dict_offsets_init(block: &FrseBlock) -> bool {
+        match &block.data {
+            BlockData::WholeDictionary {
+                group_out_offsets, ..
+            } => group_out_offsets.get().is_some(),
+            BlockData::Framed { .. } => panic!("expected WholeDictionary"),
+        }
+    }
+
+    #[test]
+    fn from_bytes_trusted_lazy_whole_dictionary_matches_from_bytes() {
+        let wire = sample_whole_dictionary_wire();
+        let untrusted = FrseBlock::from_bytes(&wire, &ReadOptions::default()).expect("from_bytes");
+        let trusted = FrseBlock::from_bytes_trusted(&wire, &ReadOptions::default())
+            .expect("from_bytes_trusted");
+        let block_ref = crate::FrseBlockRef::from_bytes_trusted(&wire, &ReadOptions::default())
+            .expect("block_ref");
+        let from_ref = block_ref.to_owned_block().expect("to_owned_block");
+
+        assert!(is_whole_dict_offsets_init(&untrusted));
+        assert!(!is_whole_dict_offsets_init(&trusted));
+        assert!(!is_whole_dict_offsets_init(&from_ref));
+
+        let (mut mask_u, mut mask_t) = (vec![0u64; 10], vec![0u64; 10]);
+        untrusted
+            .filter()
+            .contains(b"item_042", &mut mask_u)
+            .unwrap();
+        trusted.filter().contains(b"item_042", &mut mask_t).unwrap();
+        assert_eq!(mask_t, mask_u);
+        assert!(!is_whole_dict_offsets_init(&trusted));
+
+        let (mut out_u, mut off_u) = (Vec::new(), Vec::new());
+        let (mut out_t, mut off_t) = (Vec::new(), Vec::new());
+        untrusted
+            .decode()
+            .mask(&mask_u, &mut out_u, &mut off_u)
+            .unwrap();
+        trusted
+            .decode()
+            .mask(&mask_t, &mut out_t, &mut off_t)
+            .unwrap();
+        assert_eq!((&out_t, &off_t), (&out_u, &off_u));
+        assert!(!is_whole_dict_offsets_init(&trusted));
+
+        assert_eq!(trusted.total_raw_bytes(), untrusted.total_raw_bytes());
+        assert!(is_whole_dict_offsets_init(&trusted));
+
+        let (mut all_u, mut all_off_u) = (Vec::new(), Vec::new());
+        let (mut all_t, mut all_off_t) = (Vec::new(), Vec::new());
+        let (mut all_r, mut all_off_r) = (Vec::new(), Vec::new());
+        untrusted.decode().all(&mut all_u, &mut all_off_u);
+        trusted.decode().all(&mut all_t, &mut all_off_t);
+        from_ref.decode().all(&mut all_r, &mut all_off_r);
+        assert!(is_whole_dict_offsets_init(&from_ref));
+        assert_eq!((&all_t, &all_off_t), (&all_u, &all_off_u));
+        assert_eq!((&all_r, &all_off_r), (&all_u, &all_off_u));
+
+        let tight = ReadOptions::new().with_decoded_bytes_max(untrusted.total_raw_bytes() - 1);
+        assert!(matches!(
+            FrseBlock::from_bytes_trusted(&wire, &tight),
+            Err(CodecError::LimitExceeded { .. })
+        ));
     }
 }

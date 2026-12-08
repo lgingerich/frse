@@ -572,6 +572,17 @@ impl MiniBlockIds {
     ) -> Result<Self, CodecError> {
         let shape = MiniBlockShape::new(row_count, id_count);
         let parsed = parse_and_precheck_wire(reader, shape)?;
+        if shape.width() == 8
+            && shape.id_count() < 256
+            && parsed
+                .raw_packed
+                .iter()
+                .any(|&byte| usize::from(byte) >= shape.id_count())
+        {
+            return Err(CodecError::CorruptBlock {
+                detail: "mini-block packed ID out of anchor bounds",
+            });
+        }
         let tables = Self::read_wire_group_tables(&parsed, shape)?;
         let raw_packed = parsed.raw_packed;
 
@@ -606,6 +617,51 @@ impl MiniBlockIds {
         Ok(mini)
     }
 
+    /// Deserialize a `MiniBlockIds` array from a trusted wire buffer in `O(num_groups)` time
+    /// without unpacking per-row IDs.
+    ///
+    /// Still validates the header, kind table, group count, constant/sparse metadata, and exact
+    /// packed payload bounds before allocating `packed_data`.
+    pub(crate) fn read_wire_trusted(
+        reader: &mut WireReader<'_>,
+        row_count: usize,
+        id_count: usize,
+    ) -> Result<Self, CodecError> {
+        let shape = MiniBlockShape::new(row_count, id_count);
+        let parsed = parse_and_precheck_wire(reader, shape)?;
+        let tables = Self::read_wire_group_tables(&parsed, shape)?;
+        let raw_packed = parsed.raw_packed;
+
+        let packed_len = raw_packed.len();
+        let packed_data = if packed_len > 0 {
+            let padded_len = packed_len.checked_add(8).ok_or(CodecError::CorruptBlock {
+                detail: "mini-block padded payload overflow",
+            })?;
+            let mut buffer = Vec::with_capacity(padded_len);
+            buffer.extend_from_slice(raw_packed);
+            buffer.resize(padded_len, 0);
+            buffer
+        } else {
+            Vec::new()
+        };
+
+        let mini = Self {
+            bit_width: shape.bit_width,
+            group_constant: tables.constant,
+            group_sparse_mask: tables.sparse_mask,
+            group_offsets: tables.group_offsets,
+            packed_data,
+            packed_wire_len: narrow(packed_len),
+            id_mask: bit_mask(shape.bit_width),
+        };
+        assert_eq!(
+            mini.group_constant.len(),
+            shape.group_count(),
+            "one table entry per 64-row group"
+        );
+        Ok(mini)
+    }
+
     #[cfg(test)]
     pub(crate) fn read_wire(
         reader: &mut WireReader<'_>,
@@ -625,18 +681,6 @@ impl MiniBlockIds {
     ) -> Result<GroupTablesBuilder, CodecError> {
         let id_bytes = shape.id_bytes();
         let width = shape.width();
-        let id_count = shape.id_count();
-        if width == 8
-            && id_count < 256
-            && parsed
-                .raw_packed
-                .iter()
-                .any(|&byte| usize::from(byte) >= id_count)
-        {
-            return Err(CodecError::CorruptBlock {
-                detail: "mini-block packed ID out of anchor bounds",
-            });
-        }
         let mut sparse_entries = parsed.sparse_raw.chunks_exact(id_bytes + 8);
         let mut tables = GroupTablesBuilder::new(
             shape.group_count(),
