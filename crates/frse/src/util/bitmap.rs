@@ -406,7 +406,7 @@ pub(crate) fn count_null_bits(validity: &[u8], row_count: u32) -> u32 {
 /// Masks off any trailing bits past `row_count` and normalizes all-valid bitmaps
 /// (`null_count == 0`) to `(None, 0)` so non-nullable and zero-null blocks pay zero wire or runtime
 /// overhead.
-pub(crate) fn normalize_validity(
+fn normalize_validity(
     validity: Option<&[u8]>,
     row_count: u32,
 ) -> Result<(Option<Vec<u8>>, u32), CodecError> {

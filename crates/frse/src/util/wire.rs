@@ -1305,21 +1305,8 @@ impl<'a> BorrowedPackedU32<'a> {
     }
 
     /// Stream every group's unpacked values into `visit` with **zero heap allocation**.
-    pub(crate) fn for_each_group(&self, mut visit: impl FnMut(&[u32])) -> Result<(), CodecError> {
-        if self.count == 0 {
-            return Ok(());
-        }
-        let mut reader = WireReader::new(self.raw);
-        let mut remaining = self.len();
-        let mut group_buffer = [0u32; PACKED_GROUP_SIZE];
-        while remaining > 0 {
-            let group_len = remaining.min(PACKED_GROUP_SIZE);
-            let group = parse_group(&mut reader, group_len, PackedWidth::U32)?;
-            unpack_group_checked(group, group_len, PackedWidth::U32, &mut group_buffer)?;
-            visit(&group_buffer[..group_len]);
-            remaining -= group_len;
-        }
-        reader.finish()
+    pub(crate) fn for_each_group(&self, visit: impl FnMut(&[u32])) -> Result<(), CodecError> {
+        for_each_packed_group(self.raw, self.len(), PackedWidth::U32, visit)
     }
 
     /// Unpack all elements into `out[..self.count]` with **zero heap allocation**, checking

@@ -1041,26 +1041,12 @@ fn u32_offsets_to_i32_slice(
     data_len: usize,
     overflow_detail: &'static str,
 ) -> Result<OffsetBuffer<i32>, CodecError> {
-    assert_eq!(
-        byte_offsets.first().copied(),
-        Some(0),
-        "decoded offsets start at 0"
-    );
-    assert_eq!(
-        byte_offsets.last().map(|&offset| offset as usize),
-        Some(data_len),
-        "decoded offsets end at the decoded byte length"
-    );
     if data_len > i32::MAX as usize {
         return Err(CodecError::OffsetOverflow {
             detail: overflow_detail,
         });
     }
-    let offsets: Vec<i32> = byte_offsets
-        .iter()
-        .map(|&offset| i32::try_from(offset).expect("offset <= data_len <= i32::MAX"))
-        .collect();
-    Ok(OffsetBuffer::new(ScalarBuffer::from(offsets)))
+    u32_offsets_to_i32_owned(byte_offsets.to_vec(), data_len, overflow_detail)
 }
 
 fn u32_offsets_to_i64(byte_offsets: &[u32]) -> OffsetBuffer<i64> {
