@@ -513,6 +513,36 @@ impl<'a> RowQueries<'a> {
         self.block.byte_len_impl(row_id)
     }
 
+    /// Write the uncompressed byte length of every row in the block into `output`
+    /// (`0` for `NULL` rows; `output.len() >= block.row_count()`).
+    ///
+    /// Elements past `output[..block.row_count()]` are preserved untouched.
+    ///
+    /// # Errors
+    /// Returns [`RowError::BufferTooSmall`] if `output.len() < block.row_count()`.
+    #[inline]
+    pub fn byte_lengths(&self, output: &mut [u32]) -> Result<(), RowError> {
+        self.block
+            .byte_lengths_range_impl(0..self.block.row_count(), output)
+    }
+
+    /// Write the uncompressed byte length of each row in `range` into `output`
+    /// (`0` for `NULL` rows; `output.len() >= range.len()`).
+    ///
+    /// Elements past `output[..range.len()]` are preserved untouched.
+    ///
+    /// # Errors
+    /// Returns [`RowError::RangeOutOfBounds`] if `range` is reversed or ends past
+    /// `block.row_count()`, or [`RowError::BufferTooSmall`] if `output.len() < range.len()`.
+    #[inline]
+    pub fn byte_lengths_range(
+        &self,
+        range: Range<u32>,
+        output: &mut [u32],
+    ) -> Result<(), RowError> {
+        self.block.byte_lengths_range_impl(range, output)
+    }
+
     /// SQL equality `row[row_id] = needle` (`false` for `NULL` rows).
     ///
     /// # Errors

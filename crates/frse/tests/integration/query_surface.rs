@@ -1357,3 +1357,225 @@ fn compare_rows_and_contains_empty_and_proper_prefix_edge_cases() {
     assert_eq!(pdb.anchor_mode(), AnchorMode::PrefixDictionary);
     check_cmp(&pdb, &pd, 20, 6);
 }
+
+fn assert_byte_lengths_match_scalar(block: &FrseBlock, label: &str) {
+    let row_count = block.row_count();
+    let rows = block.rows();
+    let expected: Vec<u32> = (0..row_count).map(|r| rows.byte_len(r).unwrap()).collect();
+
+    // Full-block `byte_lengths` with trailing sentinel preserved.
+    let sentinel = 0xDEAD_BEEFu32;
+    let mut out = vec![sentinel; row_count as usize + 3];
+    rows.byte_lengths(&mut out).unwrap();
+    assert_eq!(&out[..row_count as usize], &expected[..], "{label}: full");
+    assert_eq!(
+        &out[row_count as usize..],
+        &[sentinel; 3],
+        "{label}: trailing sentinel"
+    );
+
+    // Representative sub-ranges: empty, single-row, mid-group, cross-group, tail.
+    let mut ranges = vec![0..0, row_count..row_count, 0..row_count];
+    if row_count > 0 {
+        ranges.push(0..1);
+        ranges.push((row_count - 1)..row_count);
+    }
+    for &(start, end) in &[
+        (1, 5),
+        (5, 63),
+        (0, 64),
+        (60, 68),
+        (63, 65),
+        (64, 128),
+        (65, 190),
+        (127, 193),
+        (130, 140),
+        (192, row_count),
+        (200, row_count),
+    ] {
+        if start <= end && end <= row_count {
+            ranges.push(start..end);
+        }
+    }
+    for range in ranges {
+        let len = (range.end - range.start) as usize;
+        let mut buf = vec![sentinel; len + 2];
+        rows.byte_lengths_range(range.clone(), &mut buf).unwrap();
+        assert_eq!(
+            &buf[..len],
+            &expected[range.start as usize..range.end as usize],
+            "{label}: range {range:?}"
+        );
+        assert_eq!(
+            &buf[len..],
+            &[sentinel; 2],
+            "{label}: range {range:?} sentinel"
+        );
+    }
+}
+
+#[test]
+fn bulk_byte_lengths_match_scalar_across_all_block_layouts() {
+    for (label, block, expected) in build_query_blocks() {
+        assert_byte_lengths_match_scalar(&block, label);
+        let mut out = vec![0u32; block.row_count() as usize];
+        block.rows().byte_lengths(&mut out).unwrap();
+        for (idx, (got, maybe_row)) in out.iter().zip(&expected).enumerate() {
+            let want = maybe_row
+                .as_ref()
+                .map_or(0, |v| u32::try_from(v.len()).unwrap());
+            assert_eq!(*got, want, "{label}: row {idx}");
+        }
+    }
+}
+
+#[test]
+fn bulk_byte_lengths_whole_dictionary_constant_sparse_packed_and_nullable() {
+    let codec = FrseCodec::default();
+
+    // 1. Mixed Constant + Sparse + Packed (bit_width != 8) + partial tail (275 rows) + NULLs.
+    let mut rows_mixed: Vec<Option<Vec<u8>>> = Vec::with_capacity(275);
+    // Group 0 (0..64): Constant
+    for _ in 0..64 {
+        rows_mixed.push(Some(b"constant-group-value".to_vec()));
+    }
+    // Group 1 (64..128): Sparse (base with exceptions at lanes 0, 17, 40, 63, including a NULL)
+    for lane in 0..64 {
+        match lane {
+            0 => rows_mixed.push(Some(b"exc0".to_vec())),
+            17 => rows_mixed.push(None),
+            40 => rows_mixed.push(Some(b"exception-forty-longer".to_vec())),
+            63 => rows_mixed.push(Some(b"x".to_vec())),
+            _ => rows_mixed.push(Some(b"sparse-base".to_vec())),
+        }
+    }
+    // Group 2 (128..192): Sparse with exceptions only in the first half (lanes 2, 5)
+    for lane in 0..64 {
+        if lane == 2 || lane == 5 {
+            rows_mixed.push(Some(b"early-exc".to_vec()));
+        } else {
+            rows_mixed.push(Some(b"sparse-base".to_vec()));
+        }
+    }
+    // Group 3 (192..256): Packed (varied values + NULLs)
+    let vocab = [
+        &b"a"[..],
+        &b"bb"[..],
+        &b"ccc"[..],
+        &b"dddd"[..],
+        &b"eeeee"[..],
+        &b"ffffff"[..],
+    ];
+    for lane in 0..64 {
+        if lane % 11 == 0 {
+            rows_mixed.push(None);
+        } else {
+            rows_mixed.push(Some(vocab[(lane * 5 + 1) % vocab.len()].to_vec()));
+        }
+    }
+    // Group 4 (256..275): Partial tail (19 rows, sparse with exception at lane 18 and NULL at 7)
+    for lane in 0..19 {
+        match lane {
+            7 => rows_mixed.push(None),
+            18 => rows_mixed.push(Some(b"tail-exception".to_vec())),
+            _ => rows_mixed.push(Some(b"sparse-base".to_vec())),
+        }
+    }
+
+    let block_mixed = encode_nullable_rows(&codec, &rows_mixed);
+    assert_eq!(block_mixed.anchor_mode(), AnchorMode::WholeDictionary);
+    assert_byte_lengths_match_scalar(&block_mixed, "WholeDictionary mixed");
+
+    // Exhaustive sub-range check inside Sparse group 1 & 2 (every interesting lane window).
+    for range in [
+        64..65,
+        65..80,
+        65..82,
+        80..105,
+        104..128,
+        105..127,
+        127..128,
+        128..131,
+        134..192,
+        256..275,
+        260..274,
+    ] {
+        let len = (range.end - range.start) as usize;
+        let mut buf = vec![0u32; len];
+        block_mixed
+            .rows()
+            .byte_lengths_range(range.clone(), &mut buf)
+            .unwrap();
+        for (i, r) in range.enumerate() {
+            assert_eq!(buf[i], block_mixed.rows().byte_len(r).unwrap());
+        }
+    }
+
+    // 2. WholeDictionary with bit_width == 8 (180 distinct values) and partial tail.
+    let vocab_u8: Vec<Vec<u8>> = (0..180usize)
+        .map(|i| format!("dict-u8-{i:03}-{}", "x".repeat(i % 13)).into_bytes())
+        .collect();
+    let rows_u8: Vec<&[u8]> = (0..1000usize)
+        .map(|i| vocab_u8[(i * 37 + 3) % vocab_u8.len()].as_slice())
+        .collect();
+    let block_u8 = codec.encode(&rows_u8).unwrap();
+    assert_eq!(block_u8.anchor_mode(), AnchorMode::WholeDictionary);
+    assert_byte_lengths_match_scalar(&block_u8, "WholeDictionary u8");
+
+    // 3. WholeDictionary with bit_width == 9 (300 distinct values) and partial tail.
+    let vocab_u9: Vec<Vec<u8>> = (0..300usize)
+        .map(|i| format!("dict-u9-{i:03}-{}", "y".repeat(i % 17)).into_bytes())
+        .collect();
+    let rows_u9: Vec<&[u8]> = (0..1500usize)
+        .map(|i| vocab_u9[(i * 53 + 7) % vocab_u9.len()].as_slice())
+        .collect();
+    let block_u9 = codec.encode(&rows_u9).unwrap();
+    assert_eq!(block_u9.anchor_mode(), AnchorMode::WholeDictionary);
+    assert_byte_lengths_match_scalar(&block_u9, "WholeDictionary u9");
+}
+
+#[test]
+fn bulk_byte_lengths_error_cases_and_empty_block() {
+    let codec = FrseCodec::default();
+
+    // Empty block.
+    let empty = codec.encode(&[]).unwrap();
+    assert_eq!(empty.rows().byte_lengths(&mut []), Ok(()));
+    assert_eq!(empty.rows().byte_lengths_range(0..0, &mut []), Ok(()));
+    assert_eq!(
+        empty.rows().byte_lengths_range(0..1, &mut [0]),
+        Err(RowError::RangeOutOfBounds { start: 0, end: 1 })
+    );
+
+    // Non-empty block.
+    let rows: Vec<&[u8]> = vec![b"alpha", b"beta", b"gamma", b"delta", b"epsilon"];
+    let block = codec.encode(&rows).unwrap();
+    assert_eq!(
+        block.rows().byte_lengths(&mut [0u32; 4]),
+        Err(RowError::BufferTooSmall { required: 5 })
+    );
+    assert_eq!(
+        block.rows().byte_lengths_range(1..4, &mut [0u32; 2]),
+        Err(RowError::BufferTooSmall { required: 3 })
+    );
+    assert_eq!(
+        block
+            .rows()
+            .byte_lengths_range(std::ops::Range { start: 4, end: 3 }, &mut [0u32; 5]),
+        Err(RowError::RangeOutOfBounds { start: 4, end: 3 })
+    );
+    assert_eq!(
+        block.rows().byte_lengths_range(0..6, &mut [0u32; 6]),
+        Err(RowError::RangeOutOfBounds { start: 0, end: 6 })
+    );
+    assert_eq!(
+        block.rows().byte_lengths_range(u32::MAX..u32::MAX, &mut []),
+        Err(RowError::RangeOutOfBounds {
+            start: u32::MAX,
+            end: u32::MAX
+        })
+    );
+    // Empty range inside bounds succeeds even with empty output slice.
+    assert_eq!(block.rows().byte_lengths_range(3..3, &mut []), Ok(()));
+    assert_eq!(block.rows().byte_lengths_range(5..5, &mut []), Ok(()));
+}

@@ -2,12 +2,16 @@
 //! `NULL` semantics.
 
 use std::cmp::Ordering;
+use std::ops::Range;
 
 use super::super::radix_residual::SuffixPlacement;
 use super::super::{
     AnchorTable, BlockData, FrseBlock, ResidualData, Sorted, raw_row_span, row_len,
 };
-use crate::codecs::mini_block::{GroupKind, MINI_BLOCK_ROWS, MiniBlockIds, group_row_count};
+use crate::codecs::mini_block::{
+    GroupKind, MINI_BLOCK_ROW_MASK, MINI_BLOCK_ROW_SHIFT, MINI_BLOCK_ROWS, MiniBlockIds,
+    group_row_count,
+};
 use crate::codecs::symbol::{
     symbol_early_exit_compare, symbol_early_exit_ends_with, symbol_early_exit_eq,
     symbol_early_exit_eq_ignore_ascii_case, symbol_early_exit_starts_with,
@@ -38,6 +42,52 @@ impl FrseBlock {
             return Err(RowError::id_out_of_bounds(row_id));
         }
         Ok(narrow(self.row_byte_len(row_id as usize)))
+    }
+
+    /// Bulk uncompressed byte lengths for `range` written into `output[..range.len()]` (`0` for
+    /// `NULL` rows).
+    ///
+    /// # Errors
+    /// Returns [`RowError::RangeOutOfBounds`] if `range` is reversed or ends past
+    /// `self.row_count()`, or [`RowError::BufferTooSmall`] if `output.len() < range.len()`.
+    pub(in crate::block) fn byte_lengths_range_impl(
+        &self,
+        range: Range<u32>,
+        output: &mut [u32],
+    ) -> Result<(), RowError> {
+        RowError::check_range(&range, self.row_count)?;
+        let len = (range.end - range.start) as usize;
+        if output.len() < len {
+            return Err(RowError::buffer_too_small(len as u64));
+        }
+        if len == 0 {
+            return Ok(());
+        }
+        let dst = &mut output[..len];
+        let start = range.start as usize;
+        let end = range.end as usize;
+        match &self.data {
+            BlockData::Framed {
+                row_out_offsets, ..
+            } => {
+                // Prefix-sum differences; NULL rows already have zero span.
+                let starts = &row_out_offsets[start..end];
+                let ends = &row_out_offsets[start + 1..=end];
+                for ((out_len, &row_start), &row_end) in dst.iter_mut().zip(starts).zip(ends) {
+                    *out_len = row_end - row_start;
+                }
+            }
+            BlockData::WholeDictionary { anchors, ids, .. } => {
+                fill_whole_dictionary_byte_lengths(
+                    &anchors.byte_offsets,
+                    ids,
+                    self.row_count as usize,
+                    start..end,
+                    dst,
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Byte length of `row_id`, which the caller guarantees is `< self.row_count()`.
@@ -824,6 +874,84 @@ impl FrseBlock {
         };
         Ok(matched)
     }
+}
+
+/// Fill `output` with the uncompressed byte lengths for `range` in a `WholeDictionary` block.
+///
+/// `NULL` rows map to anchor `0` (`""`, length `0`), so no separate validity pass is required.
+fn fill_whole_dictionary_byte_lengths(
+    anchor_offsets: &[u32],
+    ids: &MiniBlockIds,
+    row_count: usize,
+    range: Range<usize>,
+    output: &mut [u32],
+) {
+    let mut row_offset = range.start;
+    let range_end = range.end;
+    let mut out_offset = 0usize;
+    let mut group_ids = [0u32; MINI_BLOCK_ROWS];
+    while row_offset < range_end {
+        let group_index = row_offset >> MINI_BLOCK_ROW_SHIFT;
+        let lane = row_offset & MINI_BLOCK_ROW_MASK;
+        let group_len = group_row_count(row_count, group_index);
+        let take = (group_len - lane).min(range_end - row_offset);
+        let out_slice = &mut output[out_offset..out_offset + take];
+        match ids.group_kind(group_index) {
+            GroupKind::Constant(constant_id) => {
+                let id = constant_id as usize;
+                let byte_len = anchor_offsets[id + 1] - anchor_offsets[id];
+                out_slice.fill(byte_len);
+            }
+            GroupKind::Sparse {
+                base_id,
+                exception_mask,
+            } => {
+                let base_idx = base_id as usize;
+                let base_len = anchor_offsets[base_idx + 1] - anchor_offsets[base_idx];
+                out_slice.fill(base_len);
+
+                let lower_mask = (1u64 << lane) - 1;
+                let upper_mask = u64::MAX >> (MINI_BLOCK_ROWS - (lane + take));
+                let mut mask = exception_mask & upper_mask & !lower_mask;
+                if mask != 0 {
+                    let exception_count = exception_mask.count_ones() as usize;
+                    ids.unpack_sparse_exceptions(group_index, exception_count, &mut group_ids);
+                    let mut exc_idx = (exception_mask & lower_mask).count_ones() as usize;
+                    while mask != 0 {
+                        let exc_lane = mask.trailing_zeros() as usize;
+                        let id = group_ids[exc_idx] as usize;
+                        out_slice[exc_lane - lane] = anchor_offsets[id + 1] - anchor_offsets[id];
+                        exc_idx += 1;
+                        mask &= mask - 1;
+                    }
+                }
+            }
+            GroupKind::Packed => {
+                if ids.bit_width() == 8 {
+                    let packed = &ids.packed_u8_group(group_index, group_len)[lane..lane + take];
+                    for (out_len, &anchor_id) in out_slice.iter_mut().zip(packed) {
+                        let id = usize::from(anchor_id);
+                        *out_len = anchor_offsets[id + 1] - anchor_offsets[id];
+                    }
+                } else {
+                    ids.unpack_group(group_index, group_len, &mut group_ids);
+                    for (out_len, &anchor_id) in
+                        out_slice.iter_mut().zip(&group_ids[lane..lane + take])
+                    {
+                        let id = anchor_id as usize;
+                        *out_len = anchor_offsets[id + 1] - anchor_offsets[id];
+                    }
+                }
+            }
+        }
+        row_offset += take;
+        out_offset += take;
+    }
+    assert_eq!(
+        out_offset,
+        output.len(),
+        "the group walk writes exactly one byte length per requested row"
+    );
 }
 
 /// Hash each `WholeDictionary` anchor once with `hasher` and broadcast the hashes to all
