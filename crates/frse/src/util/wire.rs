@@ -1063,27 +1063,47 @@ fn unpack_deltas_checked(
             }
         }
         _ => {
-            let bit_width_u32 = u32::from(bit_width);
-            let mask = (1u64 << bit_width_u32) - 1;
-            let mut bit_buffer = 0u64;
-            let mut bits_in_buffer = 0u32;
-            let mut byte_index = 0usize;
-            for target in &mut deltas[..count] {
-                while bits_in_buffer < bit_width_u32 {
-                    bit_buffer |= u64::from(packed[byte_index]) << bits_in_buffer;
-                    byte_index += 1;
-                    bits_in_buffer += 8;
-                }
-                let delta: u32 = narrow(bit_buffer & mask);
-                bit_buffer >>= bit_width_u32;
-                bits_in_buffer -= bit_width_u32;
-                has_zero |= delta == 0;
-                delta_max = delta_max.max(delta);
-                *target = delta;
-            }
+            return Ok(unpack_deltas_bit_packed(
+                packed,
+                bit_width,
+                &mut deltas[..count],
+            ));
         }
     }
     Ok((has_zero, delta_max))
+}
+
+#[inline]
+fn unpack_deltas_bit_packed(packed: &[u8], bit_width: u8, deltas: &mut [u32]) -> (bool, u32) {
+    let bit_width_usize = usize::from(bit_width);
+    let mask = (1u64 << u32::from(bit_width)) - 1;
+    let tail_start = packed.len().saturating_sub(8);
+    let mut tail_bytes = [0u8; 8];
+    let tail_slice = &packed[tail_start..];
+    tail_bytes[..tail_slice.len()].copy_from_slice(tail_slice);
+    let tail_word = u64::from_le_bytes(tail_bytes);
+    let mut has_zero = false;
+    let mut delta_max = 0u32;
+    let mut bit_pos = 0usize;
+    for target in deltas {
+        let byte_index = bit_pos >> 3;
+        let delta: u32 = if byte_index + 8 <= packed.len() {
+            let word = u64::from_le_bytes(
+                packed[byte_index..byte_index + 8]
+                    .try_into()
+                    .expect("byte_index + 8 <= packed.len() guarantees an 8-byte window"),
+            );
+            narrow((word >> (bit_pos & BYTE_BIT_MASK)) & mask)
+        } else {
+            let rel_shift = bit_pos - (tail_start << 3);
+            narrow((tail_word >> rel_shift) & mask)
+        };
+        bit_pos += bit_width_usize;
+        has_zero |= delta == 0;
+        delta_max = delta_max.max(delta);
+        *target = delta;
+    }
+    (has_zero, delta_max)
 }
 
 /// Check a packed group's widest delta `delta_max`: it must use the top bit of `bit_width`
@@ -1372,6 +1392,28 @@ impl<'a> BorrowedPackedU32<'a> {
     }
 }
 
+/// Walk all `count` packed elements in `raw`, unpacking each `1..=64`-element group into a stack
+/// buffer and passing it to `on_group`.
+#[inline]
+fn for_each_packed_group(
+    raw: &[u8],
+    count: usize,
+    width: PackedWidth,
+    mut on_group: impl FnMut(&[u32]),
+) -> Result<(), CodecError> {
+    let mut inner = WireReader::new(raw);
+    let mut remaining = count;
+    let mut group_buffer = [0u32; PACKED_GROUP_SIZE];
+    while remaining > 0 {
+        let group_len = remaining.min(PACKED_GROUP_SIZE);
+        let group = parse_group(&mut inner, group_len, width)?;
+        unpack_group_checked(group, group_len, width, &mut group_buffer)?;
+        on_group(&group_buffer[..group_len]);
+        remaining -= group_len;
+    }
+    inner.finish()
+}
+
 /// Read `count` `PackedU16` values, validating bounds, canonical group encoding, and `u16` range
 /// before/during decoding.
 pub(crate) fn read_packed_u16_slice(
@@ -1380,19 +1422,11 @@ pub(crate) fn read_packed_u16_slice(
 ) -> Result<Vec<u16>, CodecError> {
     let raw = borrow_packed_groups_raw(reader, count, PackedWidth::U16)?;
     let mut values = Vec::with_capacity(count);
-    let mut inner = WireReader::new(raw);
-    let mut remaining = count;
-    let mut group_buffer = [0u32; PACKED_GROUP_SIZE];
-    while remaining > 0 {
-        let group_len = remaining.min(PACKED_GROUP_SIZE);
-        let group = parse_group(&mut inner, group_len, PackedWidth::U16)?;
-        unpack_group_checked(group, group_len, PackedWidth::U16, &mut group_buffer)?;
-        for &value in &group_buffer[..group_len] {
+    for_each_packed_group(raw, count, PackedWidth::U16, |group| {
+        for &value in group {
             values.push(narrow(value));
         }
-        remaining -= group_len;
-    }
-    inner.finish()?;
+    })?;
     Ok(values)
 }
 
@@ -1403,17 +1437,9 @@ pub(crate) fn read_packed_u32_slice(
 ) -> Result<Vec<u32>, CodecError> {
     let raw = borrow_packed_groups_raw(reader, count, PackedWidth::U32)?;
     let mut values = Vec::with_capacity(count);
-    let mut inner = WireReader::new(raw);
-    let mut remaining = count;
-    let mut group_buffer = [0u32; PACKED_GROUP_SIZE];
-    while remaining > 0 {
-        let group_len = remaining.min(PACKED_GROUP_SIZE);
-        let group = parse_group(&mut inner, group_len, PackedWidth::U32)?;
-        unpack_group_checked(group, group_len, PackedWidth::U32, &mut group_buffer)?;
-        values.extend_from_slice(&group_buffer[..group_len]);
-        remaining -= group_len;
-    }
-    inner.finish()?;
+    for_each_packed_group(raw, count, PackedWidth::U32, |group| {
+        values.extend_from_slice(group);
+    })?;
     Ok(values)
 }
 
@@ -1438,26 +1464,34 @@ pub(crate) fn read_packed_u32_lens(
         let group = parse_group(&mut inner, group_len, PackedWidth::U32)?;
         if group.bit_width == 0 {
             let step = group.value_min;
-            for _ in 0..group_len {
-                running_offset =
-                    running_offset
-                        .checked_add(step)
-                        .ok_or(CodecError::CorruptBlock {
-                            detail: "prefix-sum offset overflow",
-                        })?;
-                prefix_offsets.push(running_offset);
+            let end_offset = u64::from(running_offset) + u64::from(step) * (group_len as u64);
+            if u32::try_from(end_offset).is_err() {
+                return Err(CodecError::CorruptBlock {
+                    detail: "prefix-sum offset overflow",
+                });
             }
+            for slot in &mut group_buffer[..group_len] {
+                running_offset += step;
+                *slot = running_offset;
+            }
+            prefix_offsets.extend_from_slice(&group_buffer[..group_len]);
         } else {
             unpack_group_checked(group, group_len, PackedWidth::U32, &mut group_buffer)?;
-            for &element_len in &group_buffer[..group_len] {
-                running_offset =
-                    running_offset
-                        .checked_add(element_len)
-                        .ok_or(CodecError::CorruptBlock {
-                            detail: "prefix-sum offset overflow",
-                        })?;
-                prefix_offsets.push(running_offset);
+            let group_sum: u64 = group_buffer[..group_len]
+                .iter()
+                .map(|&len| u64::from(len))
+                .sum();
+            let end_offset = u64::from(running_offset) + group_sum;
+            if u32::try_from(end_offset).is_err() {
+                return Err(CodecError::CorruptBlock {
+                    detail: "prefix-sum offset overflow",
+                });
             }
+            for slot in &mut group_buffer[..group_len] {
+                running_offset += *slot;
+                *slot = running_offset;
+            }
+            prefix_offsets.extend_from_slice(&group_buffer[..group_len]);
         }
         remaining -= group_len;
     }

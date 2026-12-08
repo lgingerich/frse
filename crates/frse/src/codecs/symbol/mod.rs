@@ -66,7 +66,7 @@ pub(crate) use query::{
     symbol_early_exit_compare, symbol_early_exit_ends_with,
     symbol_early_exit_ends_with_ignore_ascii_case, symbol_early_exit_eq,
     symbol_early_exit_eq_ignore_ascii_case, symbol_early_exit_starts_with,
-    symbol_early_exit_starts_with_ignore_ascii_case, symbol_streams_eq,
+    symbol_early_exit_starts_with_ignore_ascii_case, symbol_streams_cmp, symbol_streams_eq,
 };
 pub(crate) use train::{
     SymbolProbeResult, SymbolProbeTargets, SymbolScratchSlot, scan_present_bytes,

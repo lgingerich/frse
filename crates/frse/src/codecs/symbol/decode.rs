@@ -169,32 +169,7 @@ impl SymbolTable {
         }
         let decoded_len = match self.width {
             SymbolWidth::U8 => {
-                let (table, lens) = self.tables_u8();
-                let compressed = &payload[tokens];
-                let mut position = 0usize;
-                let mut token_index = 0usize;
-                while let Some(chunk) = compressed
-                    .get(token_index..)
-                    .and_then(|slice| slice.first_chunk::<4>())
-                    && let Some(window) = target
-                        .get_mut(position..)
-                        .and_then(|slice| slice.first_chunk_mut::<128>())
-                {
-                    position += emit_four_tokens_128(
-                        ScalarEmitter,
-                        unpack_u8_quad(*chunk),
-                        table,
-                        lens,
-                        window,
-                    );
-                    token_index += 4;
-                }
-                for &code in &compressed[token_index..] {
-                    let symbol_index = usize::from(code);
-                    target[position..position + 16].copy_from_slice(&table[symbol_index]);
-                    position += usize::from(lens[symbol_index]);
-                }
-                position
+                self.decode_u8_stream::<false, _>(ScalarEmitter, &payload[tokens], target, 0)
             }
             SymbolWidth::U12 => {
                 dispatch_u12_tier!(self.table_capacity(), N => {
@@ -207,6 +182,16 @@ impl SymbolTable {
             "callers size target for the row plus one 16-byte phrase store"
         );
         decoded_len
+    }
+
+    /// Read a single token code (`U8` or `U12`) at `token_index` from `payload`.
+    #[inline(always)]
+    #[must_use]
+    pub(crate) fn token_at(&self, payload: &[u8], token_index: usize) -> usize {
+        match self.width {
+            SymbolWidth::U8 => usize::from(payload[token_index]),
+            SymbolWidth::U12 => read_u12_token(payload, token_index),
+        }
     }
 
     /// Exact-capacity single-row random-access decode of token range `tokens` into `target`
@@ -226,30 +211,59 @@ impl SymbolTable {
         }
         match self.width {
             SymbolWidth::U8 => {
-                let (table, lens) = self.tables_u8();
-                let mut position = 0usize;
-                let Range {
-                    start: mut token_index,
-                    end: token_end,
-                } = tokens;
-                while token_index < token_end && position + 16 <= target.len() {
-                    let symbol_index = usize::from(payload[token_index]);
-                    target[position..position + 16].copy_from_slice(&table[symbol_index]);
-                    position += usize::from(lens[symbol_index]);
-                    token_index += 1;
-                }
-                while token_index < token_end {
-                    let phrase = self.phrase(usize::from(payload[token_index]));
-                    target[position..position + phrase.len()].copy_from_slice(phrase);
-                    position += phrase.len();
-                    token_index += 1;
-                }
-                position
+                self.decode_u8_stream::<true, _>(ScalarEmitter, &payload[tokens], target, 0)
             }
             SymbolWidth::U12 => dispatch_u12_tier!(self.table_capacity(), N => {
                 self.decode_u12_stream_tier::<N, true, _>(ScalarEmitter, payload, tokens, target)
             }),
         }
+    }
+
+    /// Unified single-stream `U8` decoder (4-token 128B quads, 1-token 16B stores, and exact tail
+    /// copies when `EXACT = true`), parameterized over scalar vs. SIMD emission.
+    #[inline(always)]
+    fn decode_u8_stream<const EXACT: bool, E: PhraseEmitter>(
+        &self,
+        emitter: E,
+        compressed: &[u8],
+        target: &mut [u8],
+        mut position: usize,
+    ) -> usize {
+        if compressed.is_empty() || self.symbol_count == 0 {
+            return position;
+        }
+        let (table, lens) = self.tables_u8();
+        let mut token_index = 0usize;
+        while let Some(chunk) = compressed
+            .get(token_index..)
+            .and_then(|slice| slice.first_chunk::<4>())
+            && let Some(window) = target
+                .get_mut(position..)
+                .and_then(|slice| slice.first_chunk_mut::<128>())
+        {
+            position += emit_four_tokens_128(emitter, unpack_u8_quad(*chunk), table, lens, window);
+            token_index += 4;
+        }
+        if EXACT {
+            while token_index < compressed.len() && position + 16 <= target.len() {
+                let code = usize::from(compressed[token_index]);
+                emitter.store_16(&table[code], &mut target[position..position + 16]);
+                position += usize::from(lens[code]);
+                token_index += 1;
+            }
+            for &code in &compressed[token_index..] {
+                let phrase = self.phrase(usize::from(code));
+                target[position..position + phrase.len()].copy_from_slice(phrase);
+                position += phrase.len();
+            }
+        } else {
+            for &code in &compressed[token_index..] {
+                let code = usize::from(code);
+                emitter.store_16(&table[code], &mut target[position..position + 16]);
+                position += usize::from(lens[code]);
+            }
+        }
+        position
     }
 
     /// Unified single-stream `U12` decoder for tier capacity `N` (4-token 128B quads, 2-token 48B
@@ -341,35 +355,7 @@ impl SymbolTable {
         compressed: &[u8],
         target: &mut [u8],
     ) -> usize {
-        if compressed.is_empty() || self.symbol_count == 0 {
-            return 0;
-        }
-        let (table, lens) = self.tables_u8();
-        let mut position = 0usize;
-        let mut token_index = 0usize;
-        while let Some(chunk) = compressed
-            .get(token_index..)
-            .and_then(|slice| slice.first_chunk::<4>())
-            && let Some(window) = target
-                .get_mut(position..)
-                .and_then(|slice| slice.first_chunk_mut::<128>())
-        {
-            position += emit_four_tokens_128(
-                SimdEmitter(simd),
-                unpack_u8_quad(*chunk),
-                table,
-                lens,
-                window,
-            );
-            token_index += 4;
-        }
-        for &code in &compressed[token_index..] {
-            let symbol_index = usize::from(code);
-            u8x16::from_slice(simd, &table[symbol_index])
-                .store_slice(&mut target[position..position + 16]);
-            position += usize::from(lens[symbol_index]);
-        }
-        position
+        self.decode_u8_stream::<false, _>(SimdEmitter(simd), compressed, target, 0)
     }
 
     /// Single-stream `U12` SIMD decode of token range `tokens` into `target` (caller ensures
@@ -573,39 +559,9 @@ impl SymbolTable {
         simd: S,
         compressed: &[u8],
         target: &mut [u8],
-        mut position: usize,
+        position: usize,
     ) {
-        if compressed.is_empty() || self.symbol_count == 0 {
-            return;
-        }
-        let (table, lens) = self.tables_u8();
-        let mut token_index = 0usize;
-        while let Some(chunk) = compressed
-            .get(token_index..)
-            .and_then(|slice| slice.first_chunk::<4>())
-        {
-            let Some(window) = target
-                .get_mut(position..)
-                .and_then(|slice| slice.first_chunk_mut::<128>())
-            else {
-                break;
-            };
-            position += emit_four_tokens_128(
-                SimdEmitter(simd),
-                unpack_u8_quad(*chunk),
-                table,
-                lens,
-                window,
-            );
-            token_index += 4;
-        }
-        while token_index < compressed.len() && position + 16 <= target.len() {
-            let code = usize::from(compressed[token_index]);
-            u8x16::from_slice(simd, &table[code]).store_slice(&mut target[position..position + 16]);
-            position += usize::from(lens[code]);
-            token_index += 1;
-        }
-        self.finish_u8_safe(&compressed[token_index..], target, position);
+        let _ = self.decode_u8_stream::<true, _>(SimdEmitter(simd), compressed, target, position);
     }
 
     /// Decode a single `U12` quarter (or remaining tail) into `target[position..]` using 128B

@@ -226,6 +226,41 @@ impl<'a> ActiveRows<'a> {
         }
     }
 
+    /// Evaluate `predicate` on every active row, accumulating 64-bit words in a register and
+    /// storing once per 64-row word instead of 64× memory read-modify-writes per word.
+    #[inline(always)]
+    pub(crate) fn filter_into(
+        self,
+        output_bitmap: &mut [u64],
+        mut predicate: impl FnMut(usize) -> bool,
+    ) {
+        let word_count = self.row_count().div_ceil(BITMAP_WORD_BITS);
+        if !self.is_masked() {
+            let row_count = self.row_count();
+            for (word_index, slot) in output_bitmap.iter_mut().take(word_count).enumerate() {
+                let base_row = word_index * BITMAP_WORD_BITS;
+                let lanes = (row_count - base_row).min(BITMAP_WORD_BITS);
+                let mut bits = 0u64;
+                for bit in 0..lanes {
+                    bits |= u64::from(predicate(base_row + bit)) << bit;
+                }
+                *slot = bits;
+            }
+            return;
+        }
+        for (word_index, slot) in output_bitmap.iter_mut().take(word_count).enumerate() {
+            let mut active = self.word(word_index);
+            let base_row = word_index * BITMAP_WORD_BITS;
+            let mut bits = 0u64;
+            while active != 0 {
+                let bit = active.trailing_zeros();
+                active &= active - 1;
+                bits |= u64::from(predicate(base_row + bit as usize)) << bit;
+            }
+            *slot = bits;
+        }
+    }
+
     /// Overwrite `bitmap` with the active mask (every active row matches).
     // `inline(always)`: an out-of-line call takes `self` (40 B) by memory and spills the caller's
     // hot-loop registers (`cargo bench --bench frse -- queries`, `7_Utf8Multibyte` `starts_with`:

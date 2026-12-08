@@ -292,6 +292,30 @@ impl TwoWayStrategy {
     }
 }
 
+/// SWAR 8-byte-at-a-time exact byte search with zero SIMD dispatch overhead.
+#[inline]
+fn find_byte_swar(haystack: &[u8], needle: u8) -> Option<usize> {
+    if haystack.len() < 16 {
+        return haystack.iter().position(|&b| b == needle);
+    }
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    let broadcast = u64::from(needle) * LO;
+    let (chunks, remainder) = haystack.as_chunks::<8>();
+    for (chunk_idx, chunk) in chunks.iter().enumerate() {
+        let xor = u64::from_le_bytes(*chunk) ^ broadcast;
+        let has_zero = xor.wrapping_sub(LO) & !xor & HI;
+        if has_zero != 0 {
+            return Some(chunk_idx * 8 + (has_zero.trailing_zeros() as usize >> 3));
+        }
+    }
+    let tail_offset = chunks.len() * 8;
+    remainder
+        .iter()
+        .position(|&b| b == needle)
+        .map(|rel| tail_offset + rel)
+}
+
 /// Stack-allocated exact substring matcher with precomputed Crochemore-Perrin Two-Way
 /// factorization (`O(n + m)` worst-case time, `O(1)` space, zero heap allocation).
 #[derive(Clone, Copy)]
@@ -321,20 +345,19 @@ impl<'a> PreparedNeedle<'a> {
         }
         match self.strategy {
             TwoWayStrategy::Empty => Some(0),
-            TwoWayStrategy::Single { byte } => {
-                haystack.iter().position(|&candidate| candidate == byte)
-            }
+            TwoWayStrategy::Single { byte } => find_byte_swar(haystack, byte),
             TwoWayStrategy::Short { first, last } => {
                 let position_max = haystack.len() - needle_len;
-                for position in 0..=position_max {
-                    // Deliberate short-circuit prefilter: the first and last bytes reject most
-                    // positions before the full compare.
-                    if haystack[position] == first
-                        && haystack[position + needle_len - 1] == last
+                let mut position = 0usize;
+                while position <= position_max {
+                    let rel = find_byte_swar(&haystack[position..=position_max], first)?;
+                    position += rel;
+                    if haystack[position + needle_len - 1] == last
                         && haystack[position..position + needle_len] == *self.needle
                     {
                         return Some(position);
                     }
+                    position += 1;
                 }
                 None
             }

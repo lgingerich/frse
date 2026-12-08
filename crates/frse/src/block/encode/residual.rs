@@ -574,7 +574,12 @@ pub(super) fn encode_symbol_or_radix64_or_raw<'a, R: RowSource<'a>>(
             meta_bytes: narrow(Alphabet64::WIRE_LEN),
             ceiling_bytes: narrow(ceiling),
         };
-        if radix64_beats_ceiling(residuals, &sizes, &alphabet) {
+        if best_symbol.is_none() {
+            // No `Symbol` payload is live to drop first, so encode `Radix64` directly in one pass.
+            if let Some(radix64) = encode_radix64_with_alphabet(residuals, &sizes, alphabet) {
+                return radix64;
+            }
+        } else if radix64_beats_ceiling(residuals, &sizes, &alphabet) {
             drop(best_symbol);
             return encode_radix64_with_alphabet(residuals, &sizes, alphabet).expect(
                 "radix64_beats_ceiling computes the exact size encode_with_pfor_exceptions checks",

@@ -276,27 +276,11 @@ impl<'a, O: ColumnOffset> FlatRows<'a, O> {
         }
         let (norm_validity, null_count) = normalize_validity(validity, row_count)?;
         let validity_ref = norm_validity.as_deref();
-        let mut previous_offset = first;
-        let mut total_bytes = 0u64;
-        for (row_index, &offset) in byte_offsets[1..].iter().enumerate() {
-            let current_offset = offset.to_usize_checked().ok_or(CodecError::InvalidInput {
-                detail: "negative or out-of-range offset",
-            })?;
-            if current_offset < previous_offset {
-                return Err(CodecError::InvalidInput {
-                    detail: "offsets must be monotonically non-decreasing",
-                });
-            }
-            if current_offset > data.len() {
-                return Err(CodecError::InvalidInput {
-                    detail: "offset exceeds data buffer length",
-                });
-            }
-            if is_valid_bit(validity_ref, row_index) {
-                total_bytes = add_row_len(total_bytes, current_offset - previous_offset)?;
-            }
-            previous_offset = current_offset;
-        }
+        let (previous_offset, total_bytes) = if validity_ref.is_none() {
+            validate_flat_offsets_nonnull(data.len(), first, &byte_offsets[1..])?
+        } else {
+            validate_flat_offsets_nullable(data.len(), first, &byte_offsets[1..], validity_ref)?
+        };
         assert!(
             previous_offset <= data.len(),
             "every offset was checked against data"
@@ -356,4 +340,60 @@ impl<'a, O: ColumnOffset> RowSource<'a> for FlatRows<'a, O> {
             .expect(VALIDATED);
         Some(&self.data[start..end])
     }
+}
+
+fn validate_flat_offsets_nonnull<O: ColumnOffset>(
+    data_len: usize,
+    first: usize,
+    tail_offsets: &[O],
+) -> Result<(usize, u64), CodecError> {
+    let mut previous_offset = first;
+    for &offset in tail_offsets {
+        let current_offset = offset.to_usize_checked().ok_or(CodecError::InvalidInput {
+            detail: "negative or out-of-range offset",
+        })?;
+        if current_offset < previous_offset {
+            return Err(CodecError::InvalidInput {
+                detail: "offsets must be monotonically non-decreasing",
+            });
+        }
+        previous_offset = current_offset;
+    }
+    if previous_offset > data_len {
+        return Err(CodecError::InvalidInput {
+            detail: "offset exceeds data buffer length",
+        });
+    }
+    let total_bytes = add_row_len(0, previous_offset - first)?;
+    Ok((previous_offset, total_bytes))
+}
+
+fn validate_flat_offsets_nullable<O: ColumnOffset>(
+    data_len: usize,
+    first: usize,
+    tail_offsets: &[O],
+    validity_ref: Option<&[u8]>,
+) -> Result<(usize, u64), CodecError> {
+    let mut previous_offset = first;
+    let mut total_bytes = 0u64;
+    for (row_index, &offset) in tail_offsets.iter().enumerate() {
+        let current_offset = offset.to_usize_checked().ok_or(CodecError::InvalidInput {
+            detail: "negative or out-of-range offset",
+        })?;
+        if current_offset < previous_offset {
+            return Err(CodecError::InvalidInput {
+                detail: "offsets must be monotonically non-decreasing",
+            });
+        }
+        if current_offset > data_len {
+            return Err(CodecError::InvalidInput {
+                detail: "offset exceeds data buffer length",
+            });
+        }
+        if is_valid_bit(validity_ref, row_index) {
+            total_bytes = add_row_len(total_bytes, current_offset - previous_offset)?;
+        }
+        previous_offset = current_offset;
+    }
+    Ok((previous_offset, total_bytes))
 }

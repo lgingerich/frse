@@ -212,6 +212,18 @@ impl FrseBlock {
             } => match residuals {
                 ResidualData::Empty => return needle.is_empty(),
                 ResidualData::Radix(radix) if !radix.might_contain_needle(needle) => return false,
+                ResidualData::Symbol { symbol_table, .. } if !needle.is_empty() => {
+                    let all_rejected = crate::util::scratch::with_scratch(
+                        &crate::codecs::symbol::VERDICT_SCRATCH,
+                        |verdict_buffer| {
+                            let verdicts = symbol_table.build_eq_verdicts(needle, verdict_buffer);
+                            symbol_table.all_verdicts_rejected(verdicts)
+                        },
+                    );
+                    if all_rejected {
+                        return false;
+                    }
+                }
                 _ => {}
             },
             // A prefix frame has no O(1) membership check; the zone map decides.
@@ -260,6 +272,43 @@ impl FrseBlock {
                 residuals: ResidualData::Empty,
                 ..
             } => return !zone_map_excludes(b"", b"", lower, upper),
+            BlockData::Framed {
+                prefix: None,
+                residuals: ResidualData::Symbol { symbol_table, .. },
+                ..
+            } if zone_map_excludes(b"", b"", lower, upper) => {
+                // Every non-empty row starts with a symbol phrase; if all symbols are rejected by
+                // either bound, no row can fall inside the interval (zero-decode `O(|S|)` prune).
+                let excluded = crate::util::scratch::with_scratch(
+                    &crate::codecs::symbol::VERDICT_SCRATCH,
+                    |verdict_buffer| {
+                        let lower_rejects = match lower {
+                            Bound::Unbounded => false,
+                            Bound::Included(bound) => symbol_table.all_verdicts_rejected(
+                                symbol_table.build_ge_verdicts(bound, verdict_buffer),
+                            ),
+                            Bound::Excluded(bound) => symbol_table.all_verdicts_rejected(
+                                symbol_table.build_gt_verdicts(bound, verdict_buffer),
+                            ),
+                        };
+                        if lower_rejects {
+                            return true;
+                        }
+                        match upper {
+                            Bound::Unbounded => false,
+                            Bound::Included(bound) => symbol_table.all_verdicts_rejected(
+                                symbol_table.build_le_verdicts(bound, verdict_buffer),
+                            ),
+                            Bound::Excluded(bound) => symbol_table.all_verdicts_rejected(
+                                symbol_table.build_lt_verdicts(bound, verdict_buffer),
+                            ),
+                        }
+                    },
+                );
+                if excluded {
+                    return false;
+                }
+            }
             BlockData::Framed { .. } => {}
         }
         let Some((value_min, value_max)) = self.zone_map_bounds() else {

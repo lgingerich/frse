@@ -6,12 +6,12 @@
 
 use std::cmp::Ordering;
 
-use fearless_simd::{Level, Simd, dispatch};
+use fearless_simd::{Level, dispatch};
 
 use crate::codecs::radix::{
     Alphabet16, Alphabet64, NibbleSimdRegisters, PackedAlphabet, Radix64SimdRegisters,
-    RadixExceptions, RadixSimdRegisters, SkeletonSimdRegisters, SkeletonTemplate,
-    decode_nibble16_scalar, decode_nibble16_simd, decode_radix64_scalar, decode_radix64_simd,
+    RadixExceptions, SkeletonSimdRegisters, SkeletonTemplate, decode_nibble16_scalar,
+    decode_nibble16_simd, decode_radix64_scalar, decode_radix64_simd,
 };
 
 use super::{ResidualMode, skeleton_row_span};
@@ -207,111 +207,10 @@ impl RadixResidual {
         }
     }
 
-    /// Preload the `fearless_simd` LUT/scatter registers for this radix variant once per scan.
-    #[inline(always)]
-    pub(super) fn load_simd_registers<S: Simd>(&self, simd: S) -> RadixSimdRegisters<S> {
-        match self {
-            Self::Nibble16(PackedResidual { alphabet, .. }) => {
-                RadixSimdRegisters::Nibble16(NibbleSimdRegisters::load(simd, alphabet))
-            }
-            Self::Radix64(PackedResidual { alphabet, .. }) => {
-                RadixSimdRegisters::Radix64(Radix64SimdRegisters::load(simd, alphabet))
-            }
-            Self::SkeletonNibble16(SkeletonResidual {
-                alphabet, skeleton, ..
-            }) => RadixSimdRegisters::Skeleton {
-                nibble: NibbleSimdRegisters::load(simd, alphabet),
-                skeleton: SkeletonSimdRegisters::load(simd, skeleton),
-                packed_len: skeleton.variable_len().div_ceil(2),
-            },
-        }
-    }
-
-    /// Decode `row_id`'s residual (`residual_len` output bytes) into `target` using preloaded
-    /// `registers`. `target` must hold at least `residual_len` bytes; `residual_len + 32` keeps the
-    /// row on the SIMD store path.
-    ///
-    /// `exception_rows` says whether PFOR exception rows are copied inline from `exceptions` or
-    /// patched by the caller. The SIMD token is the one `registers` were loaded with (every
-    /// `fearless_simd` vector carries its token).
-    #[inline(always)]
-    pub(super) fn decode_row_simd<S: Simd>(
-        &self,
-        registers: RadixSimdRegisters<S>,
-        row_id: usize,
-        residual_len: usize,
-        target: &mut [u8],
-        exception_rows: ExceptionRows,
-    ) {
-        assert!(
-            target.len() >= residual_len,
-            "the caller sized target for this row's residual"
-        );
-        // Each arm decodes a packed row and returns; an unpacked row falls through.
-        match (self, registers) {
-            (Self::Nibble16(residual), RadixSimdRegisters::Nibble16(nibble_registers)) => {
-                let (packed_start, packed_end) = residual.row_span(row_id);
-                if packed_start < packed_end {
-                    decode_nibble16_simd(
-                        nibble_registers.lut.simd,
-                        &residual.payload[packed_start..],
-                        residual_len,
-                        nibble_registers,
-                        target,
-                    );
-                    return;
-                }
-            }
-            (Self::Radix64(residual), RadixSimdRegisters::Radix64(radix_registers)) => {
-                let (packed_start, packed_end) = residual.row_span(row_id);
-                if packed_start < packed_end {
-                    decode_radix64_simd(
-                        &residual.payload,
-                        packed_start..packed_end,
-                        residual_len,
-                        radix_registers,
-                        &residual.alphabet,
-                        target,
-                    );
-                    return;
-                }
-            }
-            (
-                Self::SkeletonNibble16(residual),
-                RadixSimdRegisters::Skeleton {
-                    nibble: nibble_registers,
-                    skeleton: skeleton_registers,
-                    packed_len,
-                },
-            ) => {
-                let skeleton = &residual.skeleton;
-                let (packed_start, packed_end) = skeleton_row_span(
-                    residual.byte_offsets.as_deref(),
-                    usize::from(packed_len),
-                    row_id,
-                );
-                if packed_start < packed_end {
-                    skeleton.decode_row_simd(
-                        nibble_registers.lut.simd,
-                        &residual.payload[packed_start..],
-                        nibble_registers,
-                        skeleton_registers,
-                        target,
-                    );
-                    return;
-                }
-                // A skeleton has at least one variable position (`SkeletonTemplate::from_parts`),
-                // so every unpacked skeleton row is an exception or NULL.
-            }
-            _ => unreachable!("RadixSimdRegisters always matches its RadixResidual variant"),
-        }
-        self.decode_row_simd_unpacked(row_id, residual_len, target, exception_rows);
-    }
-
     /// Fills `target` for a row with no packed bytes: an inline-copied PFOR exception, else
     /// nothing (an empty row, or an exception the caller patches).
     #[inline(always)]
-    fn decode_row_simd_unpacked(
+    pub(super) fn decode_row_simd_unpacked(
         &self,
         row_id: usize,
         residual_len: usize,
@@ -334,7 +233,7 @@ impl RadixResidual {
     }
 
     /// Decode a single row (`O(1)` random access) into `target`, copying PFOR exceptions directly
-    /// and bypassing SIMD dispatch when `target.len() < 16`.
+    /// and bypassing SIMD dispatch when `target.len() < 16` or for tiny non-skeleton residuals.
     #[inline]
     pub(super) fn decode_single_row(&self, row_id: usize, residual_len: usize, target: &mut [u8]) {
         assert!(
@@ -346,7 +245,7 @@ impl RadixResidual {
             self.decode_row_simd_unpacked(row_id, residual_len, target, ExceptionRows::CopyInline);
             return;
         }
-        if target.len() < 16 {
+        if target.len() < 16 || (!matches!(self, Self::SkeletonNibble16(_)) && residual_len <= 8) {
             self.decode_packed_row_scalar(packed_start, packed_end, residual_len, target);
         } else {
             self.decode_packed_row_simd(packed_start, packed_end, residual_len, target);
@@ -438,6 +337,28 @@ impl RadixResidual {
         }
     }
 
+    /// Compressed-domain row-to-row lexicographic compare when both rows are non-exception packed
+    /// payloads (`Nibble16` / `Radix64`). Returns `None` when either row may be a PFOR exception
+    /// or for `SkeletonNibble16`.
+    #[inline]
+    pub(super) fn row_pair_cmp(
+        &self,
+        left_row_id: usize,
+        left_len: usize,
+        right_row_id: usize,
+        right_len: usize,
+    ) -> Option<Ordering> {
+        match self {
+            Self::Nibble16(residual) => {
+                residual.row_pair_cmp(left_row_id, left_len, right_row_id, right_len)
+            }
+            Self::Radix64(residual) => {
+                residual.row_pair_cmp(left_row_id, left_len, right_row_id, right_len)
+            }
+            Self::SkeletonNibble16(_) => None,
+        }
+    }
+
     /// Compressed-domain row-to-row equality when both rows are non-exception packed payloads.
     /// Returns `None` when either row may be a PFOR exception and must fall back to decoded
     /// compare.
@@ -496,27 +417,28 @@ impl RadixResidual {
     }
 
     /// Scalar compressed-domain residual equality for `Nibble16` and `Radix64` (`None` for
-    /// `SkeletonNibble16`, which falls back to SIMD row decode).
+    /// Scalar compressed-domain residual equality across all radix variants (avoids SIMD dispatch
+    /// and prefix re-copy on `PrefixFrame + SkeletonNibble16`).
     #[inline]
     pub(super) fn row_eq(&self, row_id: usize, remaining: &[u8]) -> Option<bool> {
         match self {
             Self::Nibble16(packed) => Some(packed.row_eq(row_id, remaining)),
             Self::Radix64(packed) => Some(packed.row_eq(row_id, remaining)),
-            Self::SkeletonNibble16(_) => None,
+            Self::SkeletonNibble16(skel) => Some(skel.row_eq(row_id, remaining)),
         }
     }
 
-    /// Scalar compressed-domain residual prefix match for `Nibble16` and `Radix64`.
+    /// Scalar compressed-domain residual prefix match across all radix variants.
     #[inline]
     pub(super) fn row_starts_with(&self, row_id: usize, remaining: &[u8]) -> Option<bool> {
         match self {
             Self::Nibble16(packed) => Some(packed.row_starts_with(row_id, remaining)),
             Self::Radix64(packed) => Some(packed.row_starts_with(row_id, remaining)),
-            Self::SkeletonNibble16(_) => None,
+            Self::SkeletonNibble16(skel) => Some(skel.row_starts_with(row_id, remaining)),
         }
     }
 
-    /// Scalar compressed-domain residual suffix match for `Nibble16` and `Radix64`.
+    /// Scalar compressed-domain residual suffix match across all radix variants.
     #[inline]
     pub(super) fn row_matches_suffix(
         &self,
@@ -527,11 +449,13 @@ impl RadixResidual {
         match self {
             Self::Nibble16(packed) => Some(packed.row_matches_suffix(row_id, target, placement)),
             Self::Radix64(packed) => Some(packed.row_matches_suffix(row_id, target, placement)),
-            Self::SkeletonNibble16(_) => None,
+            Self::SkeletonNibble16(skel) => {
+                Some(skel.row_matches_suffix(row_id, target, placement))
+            }
         }
     }
 
-    /// Scalar compressed-domain lexicographic comparison for `Nibble16` and `Radix64`.
+    /// Scalar compressed-domain lexicographic comparison across all radix variants.
     #[inline]
     pub(super) fn row_compare(
         &self,
@@ -542,8 +466,62 @@ impl RadixResidual {
         match self {
             Self::Nibble16(packed) => packed.row_compare(row_id, residual_len, remaining_bound),
             Self::Radix64(packed) => packed.row_compare(row_id, residual_len, remaining_bound),
-            Self::SkeletonNibble16(_) => None,
+            Self::SkeletonNibble16(skel) => skel.row_compare(row_id, remaining_bound),
         }
+    }
+}
+
+impl SkeletonResidual {
+    #[inline(always)]
+    fn with_row_slice<R>(&self, row_id: usize, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
+        let packed_len = usize::from(self.skeleton.variable_len()).div_ceil(2);
+        let (start, end) = skeleton_row_span(self.byte_offsets.as_deref(), packed_len, row_id);
+        if start == end {
+            return self
+                .exceptions
+                .as_deref()
+                .and_then(|ex| ex.get(narrow(row_id)))
+                .map(f);
+        }
+        let mut buf = [0u8; 64];
+        let total_len = usize::from(self.skeleton.total_len());
+        self.skeleton.decode_row_scalar(
+            &self.payload[start..end],
+            &self.alphabet,
+            &mut buf[..total_len],
+        );
+        Some(f(&buf[..total_len]))
+    }
+
+    #[inline(always)]
+    pub(crate) fn row_eq(&self, row_id: usize, remaining: &[u8]) -> bool {
+        self.with_row_slice(row_id, |row| row == remaining)
+            .unwrap_or(false)
+    }
+
+    #[inline(always)]
+    pub(crate) fn row_starts_with(&self, row_id: usize, remaining: &[u8]) -> bool {
+        self.with_row_slice(row_id, |row| row.starts_with(remaining))
+            .unwrap_or(false)
+    }
+
+    #[inline(always)]
+    pub(crate) fn row_matches_suffix(
+        &self,
+        row_id: usize,
+        target: &[u8],
+        placement: SuffixPlacement,
+    ) -> bool {
+        self.with_row_slice(row_id, |row| match placement {
+            SuffixPlacement::Whole => row == target,
+            SuffixPlacement::Tail { .. } => row.ends_with(target),
+        })
+        .unwrap_or(false)
+    }
+
+    #[inline(always)]
+    pub(crate) fn row_compare(&self, row_id: usize, remaining_bound: &[u8]) -> Option<Ordering> {
+        self.with_row_slice(row_id, |row| row.cmp(remaining_bound))
     }
 }
 
@@ -663,5 +641,33 @@ impl<A: PackedAlphabet> PackedResidual<A> {
             }
         }
         Some(residual_len.cmp(&remaining_bound.len()))
+    }
+
+    #[inline(always)]
+    pub(crate) fn row_pair_cmp(
+        &self,
+        left_row_id: usize,
+        left_len: usize,
+        right_row_id: usize,
+        right_len: usize,
+    ) -> Option<Ordering> {
+        let (left_start, left_end) = self.row_span(left_row_id);
+        let (right_start, right_end) = self.row_span(right_row_id);
+        if (left_start == left_end && left_len > 0) || (right_start == right_end && right_len > 0) {
+            return None;
+        }
+        let left_compressed = &self.payload[left_start..left_end];
+        let right_compressed = &self.payload[right_start..right_end];
+        let compare_len = left_len.min(right_len);
+        for byte_index in 0..compare_len {
+            let order = self
+                .alphabet
+                .byte_at_index(left_compressed, byte_index)
+                .cmp(&self.alphabet.byte_at_index(right_compressed, byte_index));
+            if order != Ordering::Equal {
+                return Some(order);
+            }
+        }
+        Some(left_len.cmp(&right_len))
     }
 }

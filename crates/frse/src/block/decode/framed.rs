@@ -6,15 +6,13 @@ use std::ops::Range;
 
 use fearless_simd::{Level, Simd, dispatch, prelude::*, u8x32};
 
+use super::super::radix_residual::ExceptionRows;
 use super::super::{
-    AnchorTable, PackedResidual, PrefixFrame, PrefixIndex, RadixResidual, ResidualData,
-    STRIDE8_ROW_SHIFT, STRIDE8_ROWS, SkeletonResidual, row_len, skeleton_row_span,
+    AnchorTable, PrefixFrame, PrefixIndex, RadixResidual, ResidualData, STRIDE8_ROW_SHIFT,
+    STRIDE8_ROWS, row_len,
 };
 use super::split_quarters;
-use crate::codecs::radix::{
-    NibbleSimdRegisters, Radix64SimdRegisters, RadixExceptions, SkeletonSimdRegisters,
-    decode_nibble16_simd, decode_radix64_simd,
-};
+use crate::codecs::radix::RadixExceptions;
 use crate::codecs::symbol::{SymbolStream, SymbolTable, SymbolWidth};
 use crate::config::DECODE_BUFFER_PADDING;
 use crate::util::narrow;
@@ -124,15 +122,20 @@ fn decode_framed_direct(
 /// per-row enum matching). PFOR exception rows (`packed_start == packed_end`) are left for the
 /// caller to patch afterwards.
 macro_rules! dispatch_radix_decoder {
-    ($simd:expr, $radix:expr, |$decode_residual:ident| $body:expr) => {
+    ($simd:expr, $radix:expr, $copy_exception:expr, |$decode_residual:ident| $body:expr) => {
+        let copy_exception = $copy_exception;
         match $radix {
-            RadixResidual::Nibble16(PackedResidual {
-                alphabet,
-                byte_offsets,
-                payload,
-                ..
-            }) => {
-                let nibble_registers = NibbleSimdRegisters::load($simd, alphabet);
+            $crate::block::radix_residual::RadixResidual::Nibble16(
+                $crate::block::radix_residual::PackedResidual {
+                    alphabet,
+                    byte_offsets,
+                    payload,
+                    ..
+                },
+            ) => {
+                let nibble_registers =
+                    $crate::codecs::radix::NibbleSimdRegisters::load($simd, alphabet);
+                let radix_ref = $radix;
                 let $decode_residual =
                     move |row_index: usize, residual_len: usize, target: &mut [u8]| {
                         let (packed_start, packed_end) = (
@@ -140,32 +143,47 @@ macro_rules! dispatch_radix_decoder {
                             byte_offsets[row_index + 1] as usize,
                         );
                         if packed_start < packed_end {
-                            decode_nibble16_simd(
+                            $crate::codecs::radix::decode_nibble16_simd(
                                 $simd,
                                 &payload[packed_start..],
                                 residual_len,
                                 nibble_registers,
                                 target,
                             );
+                        } else {
+                            radix_ref.decode_row_simd_unpacked(
+                                row_index,
+                                residual_len,
+                                target,
+                                copy_exception,
+                            );
                         }
                     };
                 $body
             }
-            RadixResidual::SkeletonNibble16(SkeletonResidual {
-                alphabet,
-                skeleton,
-                byte_offsets,
-                payload,
-                ..
-            }) => {
-                let nibble_registers = NibbleSimdRegisters::load($simd, alphabet);
-                let skeleton_registers = SkeletonSimdRegisters::load($simd, skeleton);
+            $crate::block::radix_residual::RadixResidual::SkeletonNibble16(
+                $crate::block::radix_residual::SkeletonResidual {
+                    alphabet,
+                    skeleton,
+                    byte_offsets,
+                    payload,
+                    ..
+                },
+            ) => {
+                let nibble_registers =
+                    $crate::codecs::radix::NibbleSimdRegisters::load($simd, alphabet);
+                let skeleton_registers =
+                    $crate::codecs::radix::SkeletonSimdRegisters::load($simd, skeleton);
                 let skeleton_packed_len = usize::from(skeleton.variable_len()).div_ceil(2);
                 let byte_offsets = byte_offsets.as_deref();
+                let radix_ref = $radix;
                 let $decode_residual =
-                    move |row_index: usize, _residual_len: usize, target: &mut [u8]| {
-                        let (packed_start, packed_end) =
-                            skeleton_row_span(byte_offsets, skeleton_packed_len, row_index);
+                    move |row_index: usize, residual_len: usize, target: &mut [u8]| {
+                        let (packed_start, packed_end) = $crate::block::skeleton_row_span(
+                            byte_offsets,
+                            skeleton_packed_len,
+                            row_index,
+                        );
                         if packed_start < packed_end {
                             skeleton.decode_row_simd(
                                 $simd,
@@ -174,17 +192,28 @@ macro_rules! dispatch_radix_decoder {
                                 skeleton_registers,
                                 target,
                             );
+                        } else {
+                            radix_ref.decode_row_simd_unpacked(
+                                row_index,
+                                residual_len,
+                                target,
+                                copy_exception,
+                            );
                         }
                     };
                 $body
             }
-            RadixResidual::Radix64(PackedResidual {
-                alphabet,
-                byte_offsets,
-                payload,
-                ..
-            }) => {
-                let radix64_registers = Radix64SimdRegisters::load($simd, alphabet);
+            $crate::block::radix_residual::RadixResidual::Radix64(
+                $crate::block::radix_residual::PackedResidual {
+                    alphabet,
+                    byte_offsets,
+                    payload,
+                    ..
+                },
+            ) => {
+                let radix64_registers =
+                    $crate::codecs::radix::Radix64SimdRegisters::load($simd, alphabet);
+                let radix_ref = $radix;
                 let $decode_residual =
                     move |row_index: usize, residual_len: usize, target: &mut [u8]| {
                         let (packed_start, packed_end) = (
@@ -192,13 +221,20 @@ macro_rules! dispatch_radix_decoder {
                             byte_offsets[row_index + 1] as usize,
                         );
                         if packed_start < packed_end {
-                            decode_radix64_simd(
+                            $crate::codecs::radix::decode_radix64_simd(
                                 payload,
                                 packed_start..packed_end,
                                 residual_len,
                                 radix64_registers,
                                 alphabet,
                                 target,
+                            );
+                        } else {
+                            radix_ref.decode_row_simd_unpacked(
+                                row_index,
+                                residual_len,
+                                target,
+                                copy_exception,
                             );
                         }
                     };
@@ -217,12 +253,37 @@ fn decode_framed_direct_radix(
     out: &mut [u8],
 ) {
     dispatch!(Level::new(), simd => {
-        dispatch_radix_decoder!(simd, radix, |decode_residual| {
+        dispatch_radix_decoder!(simd, radix, ExceptionRows::CallerPatches, |decode_residual| {
             run_direct_rows_four_quarter(out, row_out_offsets, row_range, |row_index, target| {
                 decode_residual(row_index, row_len(row_out_offsets, row_index), target);
             });
         });
     });
+}
+
+fn direct_symbol_quarter_splits(
+    token_offsets: &[u32],
+    row_range: &Range<usize>,
+) -> (usize, usize, usize) {
+    let start = row_range.start;
+    let row_count = row_range.len();
+    let token_start = token_offsets[start] as usize;
+    let total_tokens = token_offsets[row_range.end] as usize - token_start;
+    if total_tokens >= BALANCED_QUARTER_TOKENS_MIN {
+        let slice = &token_offsets[start..=row_range.end];
+        let s1 = start + slice.partition_point(|&t| (t as usize - token_start) < total_tokens / 4);
+        let s2 = start + slice.partition_point(|&t| (t as usize - token_start) < total_tokens / 2);
+        let s3 =
+            start + slice.partition_point(|&t| (t as usize - token_start) < (total_tokens * 3) / 4);
+        if start < s1 && s1 < s2 && s2 < s3 && s3 < row_range.end {
+            return (s1, s2, s3);
+        }
+    }
+    (
+        start + row_count / 4,
+        start + row_count / 2,
+        start + (row_count * 3) / 4,
+    )
 }
 
 fn decode_direct_symbol(
@@ -238,11 +299,7 @@ fn decode_direct_symbol(
     let base = row_out_offsets[start] as usize;
     dispatch!(Level::new(), simd => {
         if row_count >= SYMBOL_QUARTER_ROWS_MIN {
-            let (split1, split2, split3) = (
-                start + row_count / 4,
-                start + row_count / 2,
-                start + (row_count * 3) / 4,
-            );
+            let (split1, split2, split3) = direct_symbol_quarter_splits(token_offsets, &row_range);
             let (quarter0, quarter1, quarter2, quarter3) = split_quarters(
                 out,
                 [
@@ -339,7 +396,15 @@ fn decode_framed_prefix(
             }
             None => false,
         },
-        ResidualData::Empty => false,
+        ResidualData::Empty => {
+            match make_prefix_quarters(out, row_out_offsets, row_range.clone()) {
+                Some(quarters) => {
+                    decode_prefix_empty_entry(prefix, row_out_offsets, quarters);
+                    true
+                }
+                None => false,
+            }
+        }
         ResidualData::Radix(_) | ResidualData::Raw { .. } => {
             match make_prefix_quarters(out, row_out_offsets, row_range.clone()) {
                 Some(quarters) => {
@@ -973,7 +1038,7 @@ macro_rules! dispatch_residual_decoder {
                                     if target.len() >= residual_len + 16 {
                                         symbol_table.decode_u8_single(simd, compressed, target);
                                     } else {
-                                        symbol_table.finish_u8_safe(compressed, target, 0);
+                                        symbol_table.finish_u8_quarter(simd, compressed, target, 0);
                                     }
                                 }
                             };
@@ -993,7 +1058,8 @@ macro_rules! dispatch_residual_decoder {
                                             target,
                                         );
                                     } else {
-                                        symbol_table.finish_u12_safe(
+                                        symbol_table.finish_u12_quarter(
+                                            simd,
                                             payload,
                                             token_start..token_end,
                                             target,
@@ -1007,24 +1073,38 @@ macro_rules! dispatch_residual_decoder {
                 }
             }
             $crate::block::ResidualData::Radix(radix) => {
-                let simd = $simd;
-                let registers = radix.load_simd_registers(simd);
-                let $decode_residual =
-                    move |row_index: usize, residual_len: usize, target: &mut [u8]| {
-                        radix.decode_row_simd(
-                            registers,
-                            row_index,
-                            residual_len,
-                            target,
-                            $copy_exception,
-                        );
-                    };
-                $body
+                $crate::block::decode::framed::dispatch_radix_decoder!(
+                    $simd,
+                    radix,
+                    $copy_exception,
+                    |$decode_residual| $body
+                );
             }
         }
     };
 }
+pub(super) use dispatch_radix_decoder;
 pub(super) use dispatch_residual_decoder;
+
+#[inline(never)]
+fn decode_prefix_empty_entry(
+    prefix: &PrefixFrame,
+    row_out_offsets: &[u32],
+    quarters: [Quarter<'_>; 4],
+) {
+    dispatch!(Level::new(), simd => {
+        dispatch_prefix_cursor!(simd, prefix, |cursor| {
+            decode_prefix_rows_four_quarter(
+                simd,
+                prefix,
+                row_out_offsets,
+                quarters,
+                cursor,
+                |_, _, _| {},
+            );
+        });
+    });
+}
 
 #[inline(never)]
 fn decode_prefix_radix_entry(
@@ -1034,7 +1114,7 @@ fn decode_prefix_radix_entry(
     quarters: [Quarter<'_>; 4],
 ) {
     dispatch!(Level::new(), simd => {
-        dispatch_radix_decoder!(simd, radix, |decode_residual| {
+        dispatch_radix_decoder!(simd, radix, ExceptionRows::CallerPatches, |decode_residual| {
             dispatch_prefix_cursor!(simd, prefix, |cursor| {
                 decode_prefix_rows_four_quarter(
                     simd,

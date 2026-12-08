@@ -459,11 +459,12 @@ impl FrseBlock {
     /// caller input.
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = self
+        let initial_cap = self
             .wire_len
             .get()
             .copied()
-            .map_or_else(Vec::new, |len| Vec::with_capacity(u64_to_usize(len)));
+            .map_or_else(|| self.estimate_wire_capacity(), u64_to_usize);
+        let mut out = Vec::with_capacity(initial_cap);
         self.write_wire_body(&mut out);
         if self.has_checksum {
             let checksum = crc32c(&out);
@@ -476,6 +477,62 @@ impl FrseBlock {
             "to_bytes and compressed_bytes run the same write_wire_body"
         );
         out
+    }
+
+    /// `O(1)` lower-bound capacity hint for `to_bytes()` when `wire_len` is not yet cached,
+    /// avoiding ~15–20 geometric `Vec` reallocations on freshly encoded blocks.
+    fn estimate_wire_capacity(&self) -> usize {
+        let mut cap = WIRE_HEADER_BYTES
+            + self.validity.as_ref().map_or(0, Vec::len)
+            + if self.has_checksum {
+                WIRE_CHECKSUM_BYTES
+            } else {
+                0
+            };
+        if self.external_seed_fingerprint.is_some() {
+            cap = cap.saturating_add(16);
+        }
+        let row_count = self.row_count as usize;
+        match &self.data {
+            BlockData::WholeDictionary { anchors, ids, .. } => {
+                cap = cap
+                    .saturating_add(anchor_wire_capacity_hint(anchors))
+                    .saturating_add(ids.wire_len());
+            }
+            BlockData::Framed {
+                prefix, residuals, ..
+            } => {
+                // Packed row lengths + optional prefix table + residual payload.
+                cap = cap.saturating_add(row_count);
+                if let Some(frame) = prefix {
+                    cap = cap.saturating_add(anchor_wire_capacity_hint(&frame.anchors));
+                    match &frame.index {
+                        PrefixIndex::Stride8 { .. } => cap = cap.saturating_add(row_count),
+                        PrefixIndex::Dictionary { row_anchors } => {
+                            cap = cap.saturating_add(row_anchors.len());
+                        }
+                    }
+                }
+                match residuals {
+                    ResidualData::Empty => {}
+                    ResidualData::Raw { payload, .. } => {
+                        cap = cap.saturating_add(payload.len());
+                    }
+                    ResidualData::Symbol { payload, .. } => {
+                        cap = cap.saturating_add(payload.len()).saturating_add(row_count);
+                    }
+                    ResidualData::Radix(radix) => {
+                        let payload_len = match radix {
+                            RadixResidual::Nibble16(r) => r.payload.len(),
+                            RadixResidual::Radix64(r) => r.payload.len(),
+                            RadixResidual::SkeletonNibble16(r) => r.payload.len(),
+                        };
+                        cap = cap.saturating_add(payload_len).saturating_add(64);
+                    }
+                }
+            }
+        }
+        cap
     }
 
     pub(super) fn compute_wire_len(&self) -> u64 {
@@ -1317,6 +1374,27 @@ fn read_prefix_dictionary_row_anchors(
     Ok(row_anchors)
 }
 
+fn anchor_wire_capacity_hint<S>(anchors: &AnchorTable<S>) -> usize {
+    let base = size_of::<u32>() * 2 + anchors.count();
+    let payload_hint = match &anchors.wire_state {
+        AnchorWireState::Raw => anchors.raw_data_len(),
+        AnchorWireState::Compressed(Some(cached)) => cached.len(),
+        AnchorWireState::Compressed(None) => anchors.raw_data_len() / 2,
+        AnchorWireState::FrontCoded {
+            cached_lcp,
+            cached_compressed,
+            ..
+        } => {
+            let lcp_hint = cached_lcp.as_ref().map_or(anchors.count(), Vec::len);
+            let data_hint = cached_compressed
+                .as_ref()
+                .map_or(anchors.raw_data_len() / 2, Vec::len);
+            lcp_hint.saturating_add(data_hint)
+        }
+    };
+    base.saturating_add(payload_hint)
+}
+
 fn write_anchor_table<S>(
     anchors: &AnchorTable<S>,
     symbol_table: Option<&Arc<SymbolTable>>,
@@ -1415,6 +1493,10 @@ fn write_front_coded_anchor_payload<S>(
         write_symbol_encoded_bytes(&suffixes, symbol_table, out);
     } else {
         out.write_u32_le(narrow(suffix_bytes));
+        if out.is_counting() {
+            out.skip_bytes(suffix_bytes);
+            return;
+        }
         out.extend_bytes(anchors.slice(0));
         for (anchor_index, &shared) in (1..count).zip(&lcps) {
             out.extend_bytes(&anchors.slice(anchor_index)[shared as usize..]);
@@ -2243,13 +2325,12 @@ fn build_validated_residuals(
                 unreachable!("Nibble16 always parses Alphabet16 header")
             };
             let byte_offsets = expect_offsets(optional_offsets);
-            RadixResidual::Nibble16(build_validated_packed_residual(
+            RadixResidual::Nibble16(build_validated_nibble16_residual(
                 layout,
                 alphabet,
                 byte_offsets,
                 exceptions,
                 raw_payload,
-                "Nibble16 payload has out-of-alphabet digit or non-zero padding",
             )?)
         }
         ResidualMode::SkeletonNibble16 => {
@@ -2317,7 +2398,57 @@ fn build_validated_residuals_symbol(
     })
 }
 
-/// Validate every `Nibble16` / `Radix64` row's digits and padding, then build the residual.
+/// Validate every `Nibble16` row's digits and odd-length padding, then build the residual.
+///
+/// When `digits < 16`, a single flat byte scan over `raw_payload` validates all nibble digits
+/// (canonical zero padding nibbles always satisfy `0 < digits`), leaving only odd-length rows to
+/// verify their zero high-nibble padding.
+fn build_validated_nibble16_residual(
+    layout: FramedLayout<'_>,
+    alphabet: Box<Alphabet16>,
+    byte_offsets: Vec<u32>,
+    exceptions: Option<Box<RadixExceptions>>,
+    raw_payload: &[u8],
+) -> Result<PackedResidual<Alphabet16>, CodecError> {
+    const DETAIL: &str = "Nibble16 payload has out-of-alphabet digit or non-zero padding";
+    let digits = alphabet.digits();
+    if digits < 16 {
+        let limit = narrow::<u8, _>(digits);
+        if !raw_payload
+            .iter()
+            .all(|&byte| (byte & 0x0F) < limit && (byte >> 4) < limit)
+        {
+            return Err(CodecError::CorruptBlock { detail: DETAIL });
+        }
+    }
+    validate_radix_rows(
+        layout,
+        exceptions.as_deref(),
+        raw_payload,
+        DETAIL,
+        |row_index| {
+            (
+                byte_offsets[row_index] as usize,
+                byte_offsets[row_index + 1] as usize,
+            )
+        },
+        |row_index, compressed| {
+            let residual_len = layout.residual_len(row_index);
+            if residual_len & 1 == 0 {
+                return true;
+            }
+            compressed[residual_len / 2] >> 4 == 0
+        },
+    )?;
+    Ok(PackedResidual {
+        alphabet,
+        byte_offsets,
+        payload: copy_padded_payload(raw_payload),
+        exceptions,
+    })
+}
+
+/// Validate every `Radix64` row's digits and padding, then build the residual.
 fn build_validated_packed_residual<A: PackedAlphabet>(
     layout: FramedLayout<'_>,
     alphabet: Box<A>,
@@ -2339,7 +2470,11 @@ fn build_validated_packed_residual<A: PackedAlphabet>(
             )
         },
         |row_index, compressed| {
-            alphabet.is_canonical_row(compressed, layout.residual_len(row_index), digits)
+            let residual_len = layout.residual_len(row_index);
+            if digits >= 64 && (residual_len & 3) == 0 {
+                return true;
+            }
+            alphabet.is_canonical_row(compressed, residual_len, digits)
         },
     )?;
     Ok(PackedResidual {
@@ -2359,17 +2494,31 @@ fn build_validated_residuals_skeleton(
     exceptions: Option<Box<RadixExceptions>>,
     raw_payload: &[u8],
 ) -> Result<RadixResidual, CodecError> {
+    const DETAIL: &str = "SkeletonNibble16 payload has out-of-alphabet digit or non-zero padding";
     let digits = alphabet.digits();
     let variable_len = usize::from(skeleton.variable_len());
-    let skeleton_packed_len = variable_len.div_ceil(2);
-    validate_radix_rows(
-        layout,
-        exceptions.as_deref(),
-        raw_payload,
-        "SkeletonNibble16 payload has out-of-alphabet digit or non-zero padding",
-        |row_index| skeleton_row_span(byte_offsets.as_deref(), skeleton_packed_len, row_index),
-        |_, compressed| alphabet.is_canonical(compressed, variable_len, digits),
-    )?;
+    if variable_len & 1 == 0 {
+        // Even variable length has no padding nibble; when `digits == 16`, every byte is valid.
+        if digits < 16 {
+            let limit = narrow::<u8, _>(digits);
+            if !raw_payload
+                .iter()
+                .all(|&byte| (byte & 0x0F) < limit && (byte >> 4) < limit)
+            {
+                return Err(CodecError::CorruptBlock { detail: DETAIL });
+            }
+        }
+    } else {
+        let skeleton_packed_len = variable_len.div_ceil(2);
+        validate_radix_rows(
+            layout,
+            exceptions.as_deref(),
+            raw_payload,
+            DETAIL,
+            |row_index| skeleton_row_span(byte_offsets.as_deref(), skeleton_packed_len, row_index),
+            |_, compressed| alphabet.is_canonical(compressed, variable_len, digits),
+        )?;
+    }
     Ok(RadixResidual::SkeletonNibble16(SkeletonResidual {
         alphabet,
         skeleton,

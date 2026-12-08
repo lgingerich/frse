@@ -269,65 +269,28 @@ impl FrseBlock {
     /// and non-null and that `output` holds the row plus `DECODE_BUFFER_PADDING` bytes.
     #[inline(always)]
     pub(super) fn decode_valid_row_into_slice(&self, row_id: usize, output: &mut [u8]) -> usize {
-        match self.decode_valid_row_impl::<false>(row_id, output) {
-            Ok(len) => len,
-            Err(_) => unreachable!("the unchecked decode never reports a short buffer"),
-        }
-    }
-
-    /// Decode in-bounds, non-null `row_id` into `output`.
-    ///
-    /// With `CHECK_BUFFER`, a `output` shorter than the row plus `DECODE_BUFFER_PADDING` is
-    /// rejected before anything is written. Without it the caller guarantees the size and no length
-    /// is loaded just for the check. Each arm checks where it already knows the row length, so the
-    /// check never repeats a dictionary or offset lookup.
-    #[inline(always)]
-    fn decode_valid_row_impl<const CHECK_BUFFER: bool>(
-        &self,
-        row_id: usize,
-        output: &mut [u8],
-    ) -> Result<usize, RowError> {
-        let target_len = output.len();
-        let check_fits = |len: usize| {
-            let required = len as u64 + u64::from(DECODE_BUFFER_PADDING);
-            if target_len as u64 >= required {
-                Ok(())
-            } else {
-                Err(RowError::buffer_too_small(required))
-            }
-        };
         match &self.data {
             BlockData::WholeDictionary { anchors, ids, .. } => {
                 let anchor_id = ids.get(row_id) as usize;
                 let anchor_start = anchors.byte_offsets[anchor_id] as usize;
                 let len = anchors.byte_offsets[anchor_id + 1] as usize - anchor_start;
-                if CHECK_BUFFER {
-                    check_fits(len)?;
-                }
                 copy_padded_slice(&anchors.data[anchor_start..], len, output);
-                Ok(len)
+                len
             }
             BlockData::Framed {
                 prefix: None,
-                row_out_offsets,
                 residuals:
                     ResidualData::Symbol {
                         symbol_table,
                         token_offsets,
                         payload,
                     },
+                ..
             } => {
-                if CHECK_BUFFER {
-                    check_fits(row_len(row_out_offsets, row_id))?;
-                }
-                // Ultra-fast 1-hop Direct+Symbol path: zero `row_out_offsets` load when unchecked.
+                // Ultra-fast 1-hop Direct+Symbol path: zero `row_out_offsets` load.
                 let token_start = token_offsets[row_id] as usize;
                 let token_end = token_offsets[row_id + 1] as usize;
-                Ok(symbol_table.decode_random_access_tokens(
-                    payload,
-                    token_start..token_end,
-                    output,
-                ))
+                symbol_table.decode_random_access_tokens(payload, token_start..token_end, output)
             }
             BlockData::Framed {
                 prefix,
@@ -335,11 +298,8 @@ impl FrseBlock {
                 residuals,
             } => {
                 let total_len = row_len(row_out_offsets, row_id);
-                if CHECK_BUFFER {
-                    check_fits(total_len)?;
-                }
                 if total_len == 0 {
-                    return Ok(0);
+                    return 0;
                 }
                 let prefix_len = prefix
                     .as_ref()
@@ -354,7 +314,7 @@ impl FrseBlock {
                         &mut output[prefix_len..],
                     );
                 }
-                Ok(total_len)
+                total_len
             }
         }
     }
@@ -454,30 +414,56 @@ impl FrseBlock {
     /// Decode `row_id` into `output`; the caller guarantees it is in bounds and non-null.
     #[inline]
     pub(super) fn decode_valid_row(&self, row_id: usize, output: &mut Vec<u8>) {
-        if let BlockData::WholeDictionary { anchors, ids, .. } = &self.data {
-            output.clear();
-            output.extend_from_slice(anchors.slice(ids.get(row_id) as usize));
-            return;
+        match &self.data {
+            BlockData::WholeDictionary { anchors, ids, .. } => {
+                output.clear();
+                output.extend_from_slice(anchors.slice(ids.get(row_id) as usize));
+            }
+            BlockData::Framed {
+                prefix: None,
+                row_out_offsets,
+                residuals:
+                    ResidualData::Raw {
+                        byte_offsets: None,
+                        payload,
+                    },
+            } => {
+                let start = row_out_offsets[row_id] as usize;
+                let end = row_out_offsets[row_id + 1] as usize;
+                output.clear();
+                output.extend_from_slice(&payload[start..end]);
+            }
+            BlockData::Framed {
+                prefix,
+                row_out_offsets,
+                residuals,
+            } => {
+                let total_len = row_len(row_out_offsets, row_id);
+                if total_len == 0 {
+                    output.clear();
+                    return;
+                }
+                // Cannot overflow: a row is at most `u32::MAX` bytes (`config.rs`).
+                let needed = total_len + DECODE_BUFFER_PADDING as usize;
+                if output.len() < needed {
+                    output.resize(needed, 0);
+                }
+                let prefix_len = prefix
+                    .as_ref()
+                    .map_or(0, |frame| copy_prefix_fast(frame, row_id, output));
+                let residual_len = total_len - prefix_len;
+                if residual_len > 0 {
+                    decode_residual_row::<false>(
+                        residuals,
+                        row_out_offsets,
+                        row_id,
+                        residual_len,
+                        &mut output[prefix_len..],
+                    );
+                }
+                output.truncate(total_len);
+            }
         }
-        if let Some((row_out_offsets, payload)) = self.direct_raw_parts() {
-            let start = row_out_offsets[row_id] as usize;
-            let end = row_out_offsets[row_id + 1] as usize;
-            output.clear();
-            output.extend_from_slice(&payload[start..end]);
-            return;
-        }
-        let total_len = self.row_byte_len(row_id);
-        if total_len == 0 {
-            output.clear();
-            return;
-        }
-        // Cannot overflow: a row is at most `u32::MAX` bytes (`config.rs`).
-        let needed = total_len + DECODE_BUFFER_PADDING as usize;
-        if output.len() < needed {
-            output.resize(needed, 0);
-        }
-        let len = self.decode_valid_row_into_slice(row_id, output);
-        output.truncate(len);
     }
 }
 

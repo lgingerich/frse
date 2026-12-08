@@ -42,6 +42,12 @@ impl FrseBlock {
             active_rows.fill(output_bitmap);
             return Ok(());
         }
+        if let Some((value_min, value_max)) = self.cached_zone_map_bounds()
+            && (value_max < prefix_needle
+                || (value_min > prefix_needle && !value_min.starts_with(prefix_needle)))
+        {
+            return Ok(());
+        }
         let (prefix, row_out_offsets, residuals) = match &self.data {
             BlockData::WholeDictionary { anchors, ids, .. } => {
                 let id_range = with_query_scratch(

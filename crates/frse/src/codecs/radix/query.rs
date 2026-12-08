@@ -77,7 +77,7 @@ pub(crate) fn nibble16_compressed_contains_simd<S: Simd>(
     pattern: NibbleNeedleSimd<S>,
 ) -> bool {
     if needle.len() < 3 || decoded_len < needle.len() {
-        return nibble16_compressed_contains(compressed, decoded_len, needle, alphabet);
+        return nibble16_compressed_contains_covered(compressed, decoded_len, needle, alphabet);
     }
     if compressed.len() >= 16 && pattern.has_odd {
         let (chunks, remainder) = compressed.as_chunks::<16>();
@@ -102,13 +102,13 @@ pub(crate) fn nibble16_compressed_contains_simd<S: Simd>(
             return false;
         }
     }
-    nibble16_compressed_contains(compressed, decoded_len, needle, alphabet)
+    nibble16_compressed_contains_covered(compressed, decoded_len, needle, alphabet)
 }
 
-/// Exact compressed-domain `Nibble16` substring scan across even and odd nibble alignments.
+/// Inner `Nibble16` verifier when the caller already proved `alphabet.covers(needle)`.
 #[inline]
 #[must_use]
-pub(crate) fn nibble16_compressed_contains(
+fn nibble16_compressed_contains_covered(
     compressed: &[u8],
     decoded_len: usize,
     needle: &[u8],
@@ -117,36 +117,64 @@ pub(crate) fn nibble16_compressed_contains(
     if needle.is_empty() {
         return true;
     }
-    if needle.len() > decoded_len || !alphabet.covers(needle) {
+    if needle.len() > decoded_len {
         return false;
     }
+    debug_assert!(
+        alphabet.covers(needle),
+        "nibble16_compressed_contains_covered requires alphabet.covers(needle)"
+    );
     let position_max = decoded_len - needle.len();
     let first_nibble = alphabet.inverse[usize::from(needle[0])];
+    if needle.len() <= 64 {
+        let mut digits = [0u8; 64];
+        for (slot, &byte) in digits.iter_mut().zip(needle.iter()) {
+            *slot = alphabet.inverse[usize::from(byte)];
+        }
+        return nibble16_contains_digits(
+            compressed,
+            position_max,
+            first_nibble,
+            &digits[1..needle.len()],
+        );
+    }
     for position in 0..=position_max {
-        let byte = compressed[position >> 1];
-        let nibble = if (position & 1) == 0 {
-            byte & NIBBLE_DIGIT_MASK
-        } else {
-            byte >> 4
-        };
-        if nibble == first_nibble {
-            let mut matched = true;
-            for (offset, &target_byte) in needle.iter().enumerate().skip(1) {
-                let char_position = position + offset;
-                let packed_byte = compressed[char_position >> 1];
-                let current_nibble = if (char_position & 1) == 0 {
-                    packed_byte & NIBBLE_DIGIT_MASK
-                } else {
-                    packed_byte >> 4
-                };
-                if current_nibble != alphabet.inverse[usize::from(target_byte)] {
-                    matched = false;
-                    break;
-                }
-            }
-            if matched {
-                return true;
-            }
+        if nibble_at(compressed, position) == first_nibble
+            && needle.iter().enumerate().skip(1).all(|(offset, &b)| {
+                nibble_at(compressed, position + offset) == alphabet.inverse[usize::from(b)]
+            })
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[inline(always)]
+fn nibble_at(compressed: &[u8], position: usize) -> u8 {
+    let byte = compressed[position >> 1];
+    if (position & 1) == 0 {
+        byte & NIBBLE_DIGIT_MASK
+    } else {
+        byte >> 4
+    }
+}
+
+#[inline]
+fn nibble16_contains_digits(
+    compressed: &[u8],
+    position_max: usize,
+    first_nibble: u8,
+    tail_digits: &[u8],
+) -> bool {
+    for position in 0..=position_max {
+        if nibble_at(compressed, position) == first_nibble
+            && tail_digits
+                .iter()
+                .enumerate()
+                .all(|(offset, &digit)| nibble_at(compressed, position + 1 + offset) == digit)
+        {
+            return true;
         }
     }
     false

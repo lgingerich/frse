@@ -549,6 +549,65 @@ fn filter_id_range_whole_dictionary_u8(
     });
 }
 
+/// `O(K log D)` `WholeDictionary` `IN` filter: binary-searches each needle in `AnchorTable<Sorted>`
+/// instead of scanning all `D` anchors, dispatching 0/1/all-match fast paths directly.
+pub(super) fn filter_in_whole_dictionary_binary_search(
+    anchors: &AnchorTable<Sorted>,
+    ids: &MiniBlockIds,
+    needles: &[&[u8]],
+    active_rows: ActiveRows<'_>,
+    output_bitmap: &mut [u64],
+) {
+    let anchor_count = anchors.count();
+    let mut matched_ids = [0u32; 64];
+    let mut match_count = 0usize;
+    for &needle in needles {
+        if let Ok(anchor_index) = anchors.binary_search(needle) {
+            let id: u32 = narrow(anchor_index);
+            if !matched_ids[..match_count].contains(&id) {
+                matched_ids[match_count] = id;
+                match_count += 1;
+            }
+        }
+    }
+    if match_count == 0 {
+        return;
+    }
+    if match_count == anchor_count {
+        active_rows.fill(output_bitmap);
+        return;
+    }
+    if match_count == 1 {
+        filter_id_eq_whole_dictionary(ids, matched_ids[0], active_rows, output_bitmap);
+        return;
+    }
+    with_query_scratch(
+        |scratch| &scratch.anchor_flag,
+        |anchor_matches| {
+            anchor_matches.clear();
+            anchor_matches.resize(anchor_count, false);
+            for &id in &matched_ids[..match_count] {
+                anchor_matches[id as usize] = true;
+            }
+            if ids.bit_width() == 8 {
+                scan_whole_dictionary_groups(
+                    ids,
+                    active_rows,
+                    output_bitmap,
+                    &BroadcastU8Matcher { anchor_matches },
+                );
+            } else {
+                scan_whole_dictionary_groups(
+                    ids,
+                    active_rows,
+                    output_bitmap,
+                    &BroadcastWideMatcher { anchor_matches },
+                );
+            }
+        },
+    );
+}
+
 /// Evaluate `predicate` once per distinct `WholeDictionary` anchor and broadcast to all 64-row
 /// groups, masking with `selection_mask` and `validity`.
 pub(super) fn broadcast_whole_dictionary_hits(

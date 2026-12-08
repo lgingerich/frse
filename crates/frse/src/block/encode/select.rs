@@ -871,11 +871,14 @@ fn estimate_framed_residuals_wire_symbol_stage<'s>(
         return (wire, ResidualSymbol::Choice(choice));
     }
     if context.full_block_eval {
+        // `seed_covers` above already checked and rejected the seed, so skip re-checking it.
+        let mut settings = context.settings;
+        settings.seed = None;
         let choice = select_symbol_table_scaled(
             &residual_rows,
             &extra_anchors,
             target_residual_bytes,
-            context.settings,
+            settings,
             scratch.as_deref_mut(),
         );
         let wire = estimate_framed_residuals_wire_symbol(
@@ -994,10 +997,10 @@ fn estimate_framed_residuals_wire_symbol(
         return None;
     }
     let mut token_offsets = Vec::with_capacity(residual_rows.len() + 1);
-    let mut payload = Vec::with_capacity(total_sample_bytes / 2 + 64);
     choice
         .encoder()
-        .encode_rows_uniform(&residual_rows, &mut token_offsets, &mut payload, scratch);
+        .count_rows_uniform(&residual_rows, &mut token_offsets, scratch);
+    let _ = total_sample_bytes;
     let sample_payload = choice
         .symbol_table()
         .payload_byte_len(token_offsets[residual_rows.len()] as usize);
@@ -1147,9 +1150,9 @@ fn encode_anchor_sample_with_choice(
         flat.extend_from_slice(anchor);
     }
     if choice.symbol_table().symbol_count() > 0 && choice.encoder().covers_all_bytes(&flat) {
-        let mut compressed = Vec::with_capacity(flat.len());
-        choice.encoder().encode(&flat, &mut compressed);
-        let compressed_full = symbol_table_extra + scale_bytes(compressed.len(), anchor_scale);
+        let token_count = choice.encoder().count_slice_tokens(&flat, None);
+        let compressed_len = choice.symbol_table().payload_byte_len(token_count);
+        let compressed_full = symbol_table_extra + scale_bytes(compressed_len, anchor_scale);
         compressed_full.min(raw_full)
     } else {
         raw_full

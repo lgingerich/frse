@@ -296,6 +296,9 @@ impl FrseBlock {
                 self.filter_compare_inner(query, selection_mask, output_bitmap)
             }
             (Some(lower_query), Some(upper_query)) => {
+                if self.filter_between_fused(lower_query, upper_query, active_rows, output_bitmap) {
+                    return Ok(());
+                }
                 // One allocation per call, kept on purpose: a reused thread-local mask measured
                 // 4-8% slower on prefix-frame blocks than this fresh `Vec` (P10.02).
                 let mut lower_mask = Vec::new();
@@ -305,6 +308,81 @@ impl FrseBlock {
                 }
                 self.filter_compare_inner(upper_query, Some(&lower_mask), output_bitmap)
             }
+        }
+    }
+
+    /// Single-pass fused `BETWEEN` for `Direct + Raw` and `PrefixDictionary` blocks, avoiding
+    /// allocating an intermediate `lower_mask` and scanning/decoding rows twice.
+    fn filter_between_fused(
+        &self,
+        lower_query: RangeQuery<'_>,
+        upper_query: RangeQuery<'_>,
+        active_rows: ActiveRows<'_>,
+        output_bitmap: &mut [u64],
+    ) -> bool {
+        match &self.data {
+            BlockData::Framed {
+                prefix: None,
+                row_out_offsets,
+                residuals:
+                    ResidualData::Raw {
+                        byte_offsets,
+                        payload,
+                    },
+            } => {
+                let offsets = byte_offsets.as_deref();
+                active_rows.filter_into(output_bitmap, |row_index| {
+                    let (start, end) = raw_row_span(offsets, row_out_offsets, row_index);
+                    let row = &payload[start..end];
+                    lower_query.op.matches(row.cmp(lower_query.bound))
+                        && upper_query.op.matches(row.cmp(upper_query.bound))
+                });
+                true
+            }
+            BlockData::Framed {
+                prefix: Some(prefix_frame),
+                row_out_offsets,
+                residuals,
+            } if matches!(prefix_frame.index, PrefixIndex::Dictionary { .. }) => {
+                let PrefixIndex::Dictionary { row_anchors } = &prefix_frame.index else {
+                    unreachable!("checked by match guard");
+                };
+                let lower_v = filter_compare_prefix_verdicts(prefix_frame, lower_query);
+                let upper_v = filter_compare_prefix_verdicts(prefix_frame, upper_query);
+                let any_possible = (0..prefix_frame.anchors.count()).any(|idx| {
+                    lower_v[idx] != ANCHOR_VERDICT_REJECT && upper_v[idx] != ANCHOR_VERDICT_REJECT
+                });
+                if !any_possible {
+                    return true;
+                }
+                let eval =
+                    |verdict: u8, query: RangeQuery<'_>, anchor_id: usize, row_index: usize| {
+                        match verdict {
+                            ANCHOR_VERDICT_REJECT => false,
+                            ANCHOR_VERDICT_ACCEPT => true,
+                            ANCHOR_VERDICT_LENGTH_DECIDES => query.op.matches(
+                                row_len(row_out_offsets, row_index).cmp(&query.bound.len()),
+                            ),
+                            _ => {
+                                let prefix_len = prefix_frame.anchors.len_of(anchor_id);
+                                query.op.matches(self.residual_compare(
+                                    residuals,
+                                    row_out_offsets,
+                                    row_index,
+                                    prefix_len,
+                                    query.bound,
+                                ))
+                            }
+                        }
+                    };
+                active_rows.filter_into(output_bitmap, |row_index| {
+                    let anchor_id = usize::from(row_anchors[row_index]);
+                    eval(lower_v[anchor_id], lower_query, anchor_id, row_index)
+                        && eval(upper_v[anchor_id], upper_query, anchor_id, row_index)
+                });
+                true
+            }
+            _ => false,
         }
     }
 
@@ -492,28 +570,24 @@ impl FrseBlock {
         } = framed;
         let RangeQuery { op, bound } = query;
         let anchor_verdicts = filter_compare_prefix_verdicts(prefix_frame, query);
-        active_rows.for_each(|row_index| {
+        active_rows.filter_into(output_bitmap, |row_index| {
             let anchor_id = usize::from(row_anchors[row_index]);
             match anchor_verdicts[anchor_id] {
-                ANCHOR_VERDICT_REJECT => {}
-                ANCHOR_VERDICT_ACCEPT => set_bit(output_bitmap, row_index),
+                ANCHOR_VERDICT_REJECT => false,
+                ANCHOR_VERDICT_ACCEPT => true,
                 ANCHOR_VERDICT_LENGTH_DECIDES => {
-                    if op.matches(row_len(row_out_offsets, row_index).cmp(&bound.len())) {
-                        set_bit(output_bitmap, row_index);
-                    }
+                    op.matches(row_len(row_out_offsets, row_index).cmp(&bound.len()))
                 }
                 // `ANCHOR_VERDICT_UNDECIDED`, the only other code.
                 _ => {
                     let prefix_len = prefix_frame.anchors.len_of(anchor_id);
-                    if op.matches(self.residual_compare(
+                    op.matches(self.residual_compare(
                         residuals,
                         row_out_offsets,
                         row_index,
                         prefix_len,
                         bound,
-                    )) {
-                        set_bit(output_bitmap, row_index);
-                    }
+                    ))
                 }
             }
         });
@@ -616,27 +690,34 @@ impl FrseBlock {
         let first_bound_byte = bound[0];
         let less_matches = op.matches(Ordering::Less);
         let greater_matches = op.matches(Ordering::Greater);
-        active_rows.for_each(|row_index| {
-            if row_len(row_out_offsets, row_index) == 0 {
-                if less_matches {
-                    set_bit(output_bitmap, row_index);
-                }
-                return;
+        active_rows.filter_into(output_bitmap, |row_index| {
+            let row_byte_len = row_len(row_out_offsets, row_index);
+            if row_byte_len == 0 {
+                return less_matches;
             }
             let (payload_start, payload_end) = (
                 byte_offsets[row_index] as usize,
                 byte_offsets[row_index + 1] as usize,
             );
             if payload_start == payload_end {
-                return;
+                return false;
             }
-            let matched = match first_byte(payload[payload_start]).cmp(&first_bound_byte) {
+            match first_byte(payload[payload_start]).cmp(&first_bound_byte) {
                 Ordering::Less => less_matches,
                 Ordering::Greater => greater_matches,
-                Ordering::Equal => op.matches(self.compare_bound_valid(row_index, bound)),
-            };
-            if matched {
-                set_bit(output_bitmap, row_index);
+                Ordering::Equal => {
+                    let compressed = &payload[payload_start..payload_end];
+                    let compare_len = row_byte_len.min(bound.len());
+                    for (byte_index, &bound_byte) in bound[1..compare_len].iter().enumerate() {
+                        let order = alphabet
+                            .byte_at_index(compressed, byte_index + 1)
+                            .cmp(&bound_byte);
+                        if order != Ordering::Equal {
+                            return op.matches(order);
+                        }
+                    }
+                    op.matches(row_byte_len.cmp(&bound.len()))
+                }
             }
         });
         patch_filter_exceptions(exceptions, active_rows, output_bitmap, |raw| {

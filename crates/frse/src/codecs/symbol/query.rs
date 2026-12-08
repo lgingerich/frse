@@ -569,6 +569,34 @@ impl SymbolTable {
         verdicts
     }
 
+    /// Shared `u128` big-endian SWAR range verdict builder for `lt`, `le`, `gt`, and `ge`.
+    ///
+    /// Big-endian `u128` numeric order is identical to unsigned byte lexicographic order; when
+    /// `bound.len() > 16`, `check_len == phrase_len <= 16` so `bound_head` holds all `check_len`
+    /// bytes and the `Ordering::Equal` tie-breaker compares `phrase_len` against full `bound.len()`.
+    #[inline(always)]
+    fn build_range_verdicts_be<'v>(
+        &self,
+        bound: &[u8],
+        buffer: &'v mut Vec<Verdict>,
+        classify: impl Fn(Ordering, usize, usize) -> Verdict,
+    ) -> &'v [Verdict] {
+        let verdicts = self.reset_verdicts(buffer);
+        let bound_head = head_be(bound);
+        let bound_len = bound.len();
+        for (symbol_index, slot) in verdicts
+            .iter_mut()
+            .enumerate()
+            .take(usize::from(self.symbol_count))
+        {
+            let (phrase, phrase_len) = self.phrase_be(symbol_index);
+            let mask = high_bytes_mask(phrase_len.min(bound_len));
+            let order = (phrase & mask).cmp(&(bound_head & mask));
+            *slot = classify(order, phrase_len, bound_len);
+        }
+        verdicts
+    }
+
     /// Build per-symbol first-token [`Verdict`] table for O(1) `filter_lt(bound)`.
     #[must_use]
     pub(crate) fn build_lt_verdicts<'v>(
@@ -576,27 +604,17 @@ impl SymbolTable {
         bound: &[u8],
         buffer: &'v mut Vec<Verdict>,
     ) -> &'v [Verdict] {
-        let verdicts = self.reset_verdicts(buffer);
-        for (symbol_index, slot) in verdicts
-            .iter_mut()
-            .enumerate()
-            .take(usize::from(self.symbol_count))
-        {
-            let phrase = self.phrase(symbol_index);
-            let check_len = phrase.len().min(bound.len());
-            *slot = match phrase[..check_len].cmp(&bound[..check_len]) {
-                Ordering::Less => Verdict::Accept,
-                Ordering::Greater => Verdict::Reject,
-                Ordering::Equal => {
-                    if phrase.len() < bound.len() {
-                        Verdict::Undecided
-                    } else {
-                        Verdict::Reject
-                    }
+        self.build_range_verdicts_be(bound, buffer, |order, phrase_len, bound_len| match order {
+            Ordering::Less => Verdict::Accept,
+            Ordering::Greater => Verdict::Reject,
+            Ordering::Equal => {
+                if phrase_len < bound_len {
+                    Verdict::Undecided
+                } else {
+                    Verdict::Reject
                 }
-            };
-        }
-        verdicts
+            }
+        })
     }
 
     /// Build per-symbol first-token [`Verdict`] table for O(1) `filter_le(bound)`.
@@ -606,29 +624,19 @@ impl SymbolTable {
         bound: &[u8],
         buffer: &'v mut Vec<Verdict>,
     ) -> &'v [Verdict] {
-        let verdicts = self.reset_verdicts(buffer);
-        for (symbol_index, slot) in verdicts
-            .iter_mut()
-            .enumerate()
-            .take(usize::from(self.symbol_count))
-        {
-            let phrase = self.phrase(symbol_index);
-            let check_len = phrase.len().min(bound.len());
-            *slot = match phrase[..check_len].cmp(&bound[..check_len]) {
-                Ordering::Less => Verdict::Accept,
-                Ordering::Greater => Verdict::Reject,
-                Ordering::Equal => {
-                    if phrase.len() > bound.len() {
-                        Verdict::Reject
-                    } else {
-                        // Even when `phrase.len() == bound.len()`, subsequent tokens would make
-                        // the row strictly greater than `bound`, so check row/remaining tokens.
-                        Verdict::Undecided
-                    }
+        self.build_range_verdicts_be(bound, buffer, |order, phrase_len, bound_len| match order {
+            Ordering::Less => Verdict::Accept,
+            Ordering::Greater => Verdict::Reject,
+            Ordering::Equal => {
+                if phrase_len > bound_len {
+                    Verdict::Reject
+                } else {
+                    // Even when `phrase_len == bound_len`, subsequent tokens would make the row
+                    // strictly greater than `bound`, so check row/remaining tokens.
+                    Verdict::Undecided
                 }
-            };
-        }
-        verdicts
+            }
+        })
     }
 
     /// Build per-symbol first-token [`Verdict`] table for O(1) `filter_gt(bound)`.
@@ -638,27 +646,17 @@ impl SymbolTable {
         bound: &[u8],
         buffer: &'v mut Vec<Verdict>,
     ) -> &'v [Verdict] {
-        let verdicts = self.reset_verdicts(buffer);
-        for (symbol_index, slot) in verdicts
-            .iter_mut()
-            .enumerate()
-            .take(usize::from(self.symbol_count))
-        {
-            let phrase = self.phrase(symbol_index);
-            let check_len = phrase.len().min(bound.len());
-            *slot = match phrase[..check_len].cmp(&bound[..check_len]) {
-                Ordering::Greater => Verdict::Accept,
-                Ordering::Less => Verdict::Reject,
-                Ordering::Equal => {
-                    if phrase.len() > bound.len() {
-                        Verdict::Accept
-                    } else {
-                        Verdict::Undecided
-                    }
+        self.build_range_verdicts_be(bound, buffer, |order, phrase_len, bound_len| match order {
+            Ordering::Greater => Verdict::Accept,
+            Ordering::Less => Verdict::Reject,
+            Ordering::Equal => {
+                if phrase_len > bound_len {
+                    Verdict::Accept
+                } else {
+                    Verdict::Undecided
                 }
-            };
-        }
-        verdicts
+            }
+        })
     }
 
     /// Build per-symbol first-token [`Verdict`] table for O(1) `filter_ge(bound)`.
@@ -668,27 +666,17 @@ impl SymbolTable {
         bound: &[u8],
         buffer: &'v mut Vec<Verdict>,
     ) -> &'v [Verdict] {
-        let verdicts = self.reset_verdicts(buffer);
-        for (symbol_index, slot) in verdicts
-            .iter_mut()
-            .enumerate()
-            .take(usize::from(self.symbol_count))
-        {
-            let phrase = self.phrase(symbol_index);
-            let check_len = phrase.len().min(bound.len());
-            *slot = match phrase[..check_len].cmp(&bound[..check_len]) {
-                Ordering::Greater => Verdict::Accept,
-                Ordering::Less => Verdict::Reject,
-                Ordering::Equal => {
-                    if phrase.len() >= bound.len() {
-                        Verdict::Accept
-                    } else {
-                        Verdict::Undecided
-                    }
+        self.build_range_verdicts_be(bound, buffer, |order, phrase_len, bound_len| match order {
+            Ordering::Greater => Verdict::Accept,
+            Ordering::Less => Verdict::Reject,
+            Ordering::Equal => {
+                if phrase_len >= bound_len {
+                    Verdict::Accept
+                } else {
+                    Verdict::Undecided
                 }
-            };
-        }
-        verdicts
+            }
+        })
     }
 
     /// Build per-symbol first-token [`Verdict`] table for O(1) `filter_in(targets)` rejection.
@@ -1081,6 +1069,18 @@ fn next_phrase<'a>(
 pub(crate) fn symbol_streams_eq(
     symbol_table: &SymbolTable,
     payload: &[u8],
+    left_tokens: Range<usize>,
+    right_tokens: Range<usize>,
+) -> bool {
+    symbol_streams_cmp(symbol_table, payload, left_tokens, right_tokens) == Ordering::Equal
+}
+
+/// Compressed-domain lexicographic comparison of two `Symbol` token ranges without decoding either
+/// full row, fast-skipping identical aligned tokens and resolving non-canonical tokenizations
+/// byte-by-byte across phrase boundaries.
+pub(crate) fn symbol_streams_cmp(
+    symbol_table: &SymbolTable,
+    payload: &[u8],
     Range {
         start: mut left_position,
         end: left_end,
@@ -1089,7 +1089,7 @@ pub(crate) fn symbol_streams_eq(
         start: mut right_position,
         end: right_end,
     }: Range<usize>,
-) -> bool {
+) -> Ordering {
     let mut left_phrase: &[u8] = &[];
     let mut right_phrase: &[u8] = &[];
     loop {
@@ -1122,7 +1122,7 @@ pub(crate) fn symbol_streams_eq(
                 }
                 if left_phrase.is_empty() && right_phrase.is_empty() {
                     if left_position == left_end || right_position == right_end {
-                        return left_position == left_end && right_position == right_end;
+                        return (left_position != left_end).cmp(&(right_position != right_end));
                     }
                     left_phrase = next_phrase(symbol_table, payload, &mut left_position);
                     right_phrase = next_phrase(symbol_table, payload, &mut right_position);
@@ -1130,13 +1130,13 @@ pub(crate) fn symbol_streams_eq(
             }
             (true, false) => {
                 if left_position == left_end {
-                    return false;
+                    return Ordering::Less;
                 }
                 left_phrase = next_phrase(symbol_table, payload, &mut left_position);
             }
             (false, true) => {
                 if right_position == right_end {
-                    return false;
+                    return Ordering::Greater;
                 }
                 right_phrase = next_phrase(symbol_table, payload, &mut right_position);
             }
@@ -1149,8 +1149,9 @@ pub(crate) fn symbol_streams_eq(
             common_len > 0,
             "SymbolTable construction and wire validation reject zero-length phrases"
         );
-        if left_phrase[..common_len] != right_phrase[..common_len] {
-            return false;
+        let order = left_phrase[..common_len].cmp(&right_phrase[..common_len]);
+        if order != Ordering::Equal {
+            return order;
         }
         left_phrase = &left_phrase[common_len..];
         right_phrase = &right_phrase[common_len..];

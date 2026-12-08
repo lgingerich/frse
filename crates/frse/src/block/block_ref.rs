@@ -29,6 +29,7 @@ use crate::codecs::symbol::{SeedDictionary, SymbolTable};
 use crate::errors::{CodecError, RowError};
 use crate::util::bitmap::is_valid_bit;
 use crate::util::narrow;
+use crate::util::scratch::with_query_scratch;
 use crate::util::wire::{BorrowedPackedU32, PACKED_GROUP_SIZE, WireReader};
 
 /// Zero-copy borrowed view over a serialized `FRSE` block buffer (`&'a [u8]`) for `mmap` and
@@ -294,41 +295,49 @@ impl<'a> FrseBlockRef<'a> {
             | BorrowedMetadata::PrefixFramed { row_lens } => return row_lens.sum(),
         };
         const STACK_TABLE_MAX_ANCHORS: usize = 256;
+        const SCRATCH_TABLE_MAX_ANCHORS: usize = 65_536;
         const GROUP_CACHE_SLOTS: usize = 4;
 
         let anchor_count = *anchor_count as usize;
+        let row_count = self.row_count as usize;
         let mut reader = WireReader::new(mini_block_raw);
         let total = if anchor_count <= STACK_TABLE_MAX_ANCHORS {
             let mut len_table = [0u32; STACK_TABLE_MAX_ANCHORS];
             anchor_lens.unpack_into(&mut len_table[..anchor_count])?;
-            MiniBlockIds::sum_wire_lengths(
-                &mut reader,
-                self.row_count as usize,
-                anchor_count,
-                |id| Ok(len_table[id]),
+            MiniBlockIds::sum_wire_lengths(&mut reader, row_count, anchor_count, |id| {
+                Ok(len_table[id])
+            })?
+        } else if anchor_count <= row_count.min(SCRATCH_TABLE_MAX_ANCHORS) {
+            // Unpack all anchor lengths once into a reused thread-local scratch buffer so
+            // unsorted `WholeDictionary` rows do `O(1)` lookups instead of thrashing 64-element
+            // `PackedU32` group decodes per row.
+            with_query_scratch(
+                |scratch| &scratch.batch_offsets,
+                |len_table| {
+                    len_table.resize(anchor_count, 0);
+                    anchor_lens.unpack_into(&mut len_table[..anchor_count])?;
+                    MiniBlockIds::sum_wire_lengths(&mut reader, row_count, anchor_count, |id| {
+                        Ok(len_table[id])
+                    })
+                },
             )?
         } else {
-            // Direct-mapped 4-slot stack cache (1 KiB) of decoded 64-anchor length groups.
+            // Direct-mapped 4-slot stack cache (1 KiB) fallback for pathological anchor counts.
             // `u32::MAX` is an impossible group index (`anchor_count <= u32::MAX` =>
             // `group_index <= u32::MAX / 64 < u32::MAX`).
             let mut cache_tags = [u32::MAX; GROUP_CACHE_SLOTS];
             let mut cache_values = [[0u32; PACKED_GROUP_SIZE]; GROUP_CACHE_SLOTS];
-            MiniBlockIds::sum_wire_lengths(
-                &mut reader,
-                self.row_count as usize,
-                anchor_count,
-                |anchor_id| {
-                    let group_index = anchor_id / PACKED_GROUP_SIZE;
-                    let lane = anchor_id % PACKED_GROUP_SIZE;
-                    let slot = group_index & (GROUP_CACHE_SLOTS - 1);
-                    let tag: u32 = narrow(group_index);
-                    if cache_tags[slot] != tag {
-                        let _ = anchor_lens.unpack_group(group_index, &mut cache_values[slot])?;
-                        cache_tags[slot] = tag;
-                    }
-                    Ok(cache_values[slot][lane])
-                },
-            )?
+            MiniBlockIds::sum_wire_lengths(&mut reader, row_count, anchor_count, |anchor_id| {
+                let group_index = anchor_id / PACKED_GROUP_SIZE;
+                let lane = anchor_id % PACKED_GROUP_SIZE;
+                let slot = group_index & (GROUP_CACHE_SLOTS - 1);
+                let tag: u32 = narrow(group_index);
+                if cache_tags[slot] != tag {
+                    let _ = anchor_lens.unpack_group(group_index, &mut cache_values[slot])?;
+                    cache_tags[slot] = tag;
+                }
+                Ok(cache_values[slot][lane])
+            })?
         };
         reader.finish()?;
         Ok(total)
@@ -466,8 +475,8 @@ impl<'a> FrseBlockRef<'a> {
         }
         match &self.metadata {
             BorrowedMetadata::DirectEmpty { .. } => needle.is_empty(),
-            BorrowedMetadata::DirectAlphabet { alphabet_bytes, .. } => {
-                needle.iter().all(|byte| alphabet_bytes.contains(byte))
+            BorrowedMetadata::DirectAlphabet { alphabet_mask, .. } => {
+                mask_covers_bytes(alphabet_mask, needle)
             }
             BorrowedMetadata::DirectSkeleton {
                 alphabet, skeleton, ..
@@ -494,8 +503,8 @@ impl<'a> FrseBlockRef<'a> {
         }
         match &self.metadata {
             BorrowedMetadata::DirectEmpty { .. } => false,
-            BorrowedMetadata::DirectAlphabet { alphabet_bytes, .. } => {
-                prefix.iter().all(|byte| alphabet_bytes.contains(byte))
+            BorrowedMetadata::DirectAlphabet { alphabet_mask, .. } => {
+                mask_covers_bytes(alphabet_mask, prefix)
             }
             BorrowedMetadata::DirectSkeleton {
                 alphabet, skeleton, ..
@@ -517,8 +526,8 @@ impl<'a> FrseBlockRef<'a> {
         }
         match &self.metadata {
             BorrowedMetadata::DirectEmpty { .. } => false,
-            BorrowedMetadata::DirectAlphabet { alphabet_bytes, .. } => {
-                needle.iter().all(|byte| alphabet_bytes.contains(byte))
+            BorrowedMetadata::DirectAlphabet { alphabet_mask, .. } => {
+                mask_covers_bytes(alphabet_mask, needle)
             }
             BorrowedMetadata::DirectSkeleton {
                 alphabet, skeleton, ..
@@ -551,8 +560,8 @@ impl<'a> FrseBlockRef<'a> {
 
     /// Convert (or clone) into an owned [`FrseBlock`], skipping redundant CRC32C verification.
     pub fn to_owned_block(&self) -> Result<FrseBlock, CodecError> {
-        if let Some(Ok(block)) = self.owned.get() {
-            return Ok(block.clone());
+        if let Some(cached) = self.owned.get() {
+            return cached.clone();
         }
         self.materialize_block()
     }
@@ -589,9 +598,10 @@ enum BorrowedMetadata<'a> {
     DirectOpaque {
         row_lens: BorrowedPackedU32<'a>,
     },
-    /// Clean `Direct + Nibble16` or `Direct + Radix64`: zero-copy borrowed alphabet bytes.
+    /// Clean `Direct + Nibble16` or `Direct + Radix64`: 256-bit presence mask for `O(1)` byte
+    /// coverage checks.
     DirectAlphabet {
-        alphabet_bytes: &'a [u8],
+        alphabet_mask: [u64; 4],
         row_lens: BorrowedPackedU32<'a>,
     },
     /// Clean `Direct + SkeletonNibble16` (no PFOR exceptions).
@@ -641,6 +651,13 @@ fn borrow_anchor_table_lens<'a>(
     Ok((anchor_count, anchor_lens))
 }
 
+#[inline]
+fn mask_covers_bytes(mask: &[u64; 4], bytes: &[u8]) -> bool {
+    bytes
+        .iter()
+        .all(|&byte| (mask[usize::from(byte >> 6)] & (1u64 << (byte & 63))) != 0)
+}
+
 /// Skip any residual metadata (`Alphabet16` / `SkeletonTemplate` / `Alphabet64`) before the anchor
 /// table in `Stride8Prefix` / `PrefixDictionary` blocks, then borrow `row_lens` in `O(1)`.
 fn parse_prefix_borrowed_metadata<'a>(
@@ -652,18 +669,38 @@ fn parse_prefix_borrowed_metadata<'a>(
     // reader position matters, because this view borrows nothing from them.
     match flags.residual_mode {
         ResidualMode::Nibble16 => {
-            let _ = Alphabet16::read_wire_borrowed(&mut reader)?;
+            let _ = Alphabet16::read_wire_mask(&mut reader)?;
         }
         ResidualMode::SkeletonNibble16 => {
-            let _ = Alphabet16::read_wire_borrowed(&mut reader)?;
+            let _ = Alphabet16::read_wire_mask(&mut reader)?;
             SkeletonTemplate::skip_wire(&mut reader)?;
         }
         ResidualMode::Radix64 => {
-            let _ = Alphabet64::read_wire_borrowed(&mut reader)?;
+            let _ = Alphabet64::read_wire_mask(&mut reader)?;
         }
         ResidualMode::Empty | ResidualMode::Symbol | ResidualMode::Raw => {}
     }
-    let _ = borrow_anchor_table_lens(&mut reader, false)?;
+    let (anchor_count, _) = borrow_anchor_table_lens(&mut reader, false)?;
+    match flags.anchor_mode {
+        AnchorMode::Stride8Prefix => {
+            let expected = row_count.div_ceil(8);
+            if anchor_count != expected {
+                return Err(CodecError::CorruptBlock {
+                    detail: "Stride8Prefix anchor count does not match ceil(row_count / 8)",
+                });
+            }
+        }
+        AnchorMode::PrefixDictionary => {
+            if anchor_count == 0 || anchor_count > 256 {
+                return Err(CodecError::CorruptBlock {
+                    detail: "PrefixDictionary anchor count must be in 1..=256",
+                });
+            }
+        }
+        AnchorMode::WholeDictionary | AnchorMode::Direct => {
+            unreachable!("parse_prefix_borrowed_metadata is only for prefix anchor modes")
+        }
+    }
     let row_lens = BorrowedPackedU32::borrow(&mut reader, row_count)?;
     Ok(BorrowedMetadata::PrefixFramed { row_lens })
 }
@@ -715,32 +752,32 @@ fn parse_direct_borrowed_metadata<'a>(
             row_lens: BorrowedPackedU32::borrow(&mut reader, row_count)?,
         },
         ResidualMode::Nibble16 => {
-            let alphabet_bytes = Alphabet16::read_wire_borrowed(&mut reader)?;
+            let alphabet_mask = Alphabet16::read_wire_mask(&mut reader)?;
             let row_lens = BorrowedPackedU32::borrow(&mut reader, row_count)?;
             if flags.has_exceptions {
                 BorrowedMetadata::DirectOpaque { row_lens }
             } else {
                 BorrowedMetadata::DirectAlphabet {
-                    alphabet_bytes,
+                    alphabet_mask,
                     row_lens,
                 }
             }
         }
         ResidualMode::Radix64 => {
-            let alphabet_bytes = Alphabet64::read_wire_borrowed(&mut reader)?;
+            let alphabet_mask = Alphabet64::read_wire_mask(&mut reader)?;
             let row_lens = BorrowedPackedU32::borrow(&mut reader, row_count)?;
             if flags.has_exceptions {
                 BorrowedMetadata::DirectOpaque { row_lens }
             } else {
                 BorrowedMetadata::DirectAlphabet {
-                    alphabet_bytes,
+                    alphabet_mask,
                     row_lens,
                 }
             }
         }
         ResidualMode::SkeletonNibble16 => {
             if flags.has_exceptions {
-                let _ = Alphabet16::read_wire_borrowed(&mut reader)?;
+                let _ = Alphabet16::read_wire_mask(&mut reader)?;
                 SkeletonTemplate::skip_wire(&mut reader)?;
                 let row_lens = BorrowedPackedU32::borrow(&mut reader, row_count)?;
                 BorrowedMetadata::DirectOpaque { row_lens }

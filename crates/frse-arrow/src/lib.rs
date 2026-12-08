@@ -23,6 +23,7 @@
 #![deny(unsafe_code)]
 #![warn(missing_docs)]
 
+use std::collections::HashMap;
 use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
@@ -283,35 +284,35 @@ pub trait FrseBlockArrowExt: sealed::Sealed {
 
 impl FrseBlockArrowExt for FrseBlock {
     fn to_string_array(&self) -> Result<StringArray, FrseArrowError> {
-        decode_to_byte_array::<Utf8Type>(self, UTF8_OFFSET_OVERFLOW_DETAIL)
+        decode_to_byte_array::<Utf8Type, true>(self, UTF8_OFFSET_OVERFLOW_DETAIL)
     }
 
     fn to_large_string_array(&self) -> Result<LargeStringArray, FrseArrowError> {
-        decode_to_byte_array::<LargeUtf8Type>(self, "")
+        decode_to_byte_array::<LargeUtf8Type, true>(self, "")
     }
 
     fn to_binary_array(&self) -> Result<BinaryArray, FrseArrowError> {
-        decode_to_byte_array::<BinaryType>(self, BINARY_OFFSET_OVERFLOW_DETAIL)
+        decode_to_byte_array::<BinaryType, false>(self, BINARY_OFFSET_OVERFLOW_DETAIL)
     }
 
     fn to_large_binary_array(&self) -> Result<LargeBinaryArray, FrseArrowError> {
-        decode_to_byte_array::<LargeBinaryType>(self, "")
+        decode_to_byte_array::<LargeBinaryType, false>(self, "")
     }
 
     fn to_string_view_array(&self) -> Result<StringViewArray, FrseArrowError> {
         let (raw_views, buffers) = build_block_views::<true>(self)?;
         let nulls = build_arrow_nulls(self.validity_bitmap(), self.row_count() as usize);
-        Ok(new_validated_string_view_array(raw_views, buffers, nulls))
+        Ok(new_validated_byte_view_array::<
+            arrow_array::types::StringViewType,
+        >(raw_views, buffers, nulls))
     }
 
     fn to_binary_view_array(&self) -> Result<BinaryViewArray, FrseArrowError> {
         let (raw_views, buffers) = build_block_views::<false>(self)?;
         let nulls = build_arrow_nulls(self.validity_bitmap(), self.row_count() as usize);
-        Ok(BinaryViewArray::try_new(
-            ScalarBuffer::from(raw_views),
-            buffers,
-            nulls,
-        )?)
+        Ok(new_validated_byte_view_array::<
+            arrow_array::types::BinaryViewType,
+        >(raw_views, buffers, nulls))
     }
 
     fn to_dictionary_array(&self) -> Result<Option<DictionaryArray<UInt32Type>>, FrseArrowError> {
@@ -319,7 +320,7 @@ impl FrseBlockArrowExt for FrseBlock {
             return Ok(None);
         };
         let values = StringArray::try_new(
-            u32_offsets_to_i32(
+            u32_offsets_to_i32_slice(
                 export.dictionary_offsets(),
                 export.dictionary_data().len(),
                 "WholeDictionary dictionary data exceeds i32::MAX",
@@ -340,7 +341,7 @@ impl FrseBlockArrowExt for FrseBlock {
         self.decode()
             .range(range.clone(), &mut data, &mut byte_offsets)?;
         let offset_buffer =
-            u32_offsets_to_i32(&byte_offsets, data.len(), UTF8_OFFSET_OVERFLOW_DETAIL)?;
+            u32_offsets_to_i32_owned(byte_offsets, data.len(), UTF8_OFFSET_OVERFLOW_DETAIL)?;
         let nulls = if self.has_nulls() {
             exported_nulls(range.len(), move |validity_bytes| {
                 self.decode().validity_range(range, validity_bytes)
@@ -383,7 +384,9 @@ impl FrseBlockArrowExt for FrseBlock {
         } else {
             None
         };
-        Ok(new_validated_string_view_array(raw_views, buffers, nulls))
+        Ok(new_validated_byte_view_array::<
+            arrow_array::types::StringViewType,
+        >(raw_views, buffers, nulls))
     }
 
     fn take_to_string_array(&self, indices: &[u32]) -> Result<StringArray, FrseArrowError> {
@@ -392,7 +395,7 @@ impl FrseBlockArrowExt for FrseBlock {
         self.decode()
             .indices(indices, &mut data, &mut byte_offsets)?;
         let offset_buffer =
-            u32_offsets_to_i32(&byte_offsets, data.len(), UTF8_OFFSET_OVERFLOW_DETAIL)?;
+            u32_offsets_to_i32_owned(byte_offsets, data.len(), UTF8_OFFSET_OVERFLOW_DETAIL)?;
         let nulls = if self.has_nulls() {
             exported_nulls(indices.len(), |validity_bytes| {
                 self.decode().validity_indices(indices, validity_bytes)
@@ -427,7 +430,9 @@ impl FrseBlockArrowExt for FrseBlock {
         } else {
             None
         };
-        Ok(new_validated_string_view_array(raw_views, buffers, nulls))
+        Ok(new_validated_byte_view_array::<
+            arrow_array::types::StringViewType,
+        >(raw_views, buffers, nulls))
     }
 }
 
@@ -539,13 +544,13 @@ fn validate_utf8_slice(bytes: &[u8]) -> Result<(), FrseArrowError> {
 /// produced by the `VALIDATE_UTF8 = true` view builders below.
 #[allow(
     unsafe_code,
-    reason = "single-pass UTF-8 validation avoids arrow-array's per-row O(N) re-validation in StringViewArray::try_new"
+    reason = "single-pass validation avoids arrow-array's per-row O(N) view re-validation in try_new"
 )]
-fn new_validated_string_view_array(
+fn new_validated_byte_view_array<T: arrow_array::types::ByteViewType>(
     raw_views: Vec<u128>,
     buffers: Vec<Buffer>,
     nulls: Option<NullBuffer>,
-) -> StringViewArray {
+) -> arrow_array::GenericByteViewArray<T> {
     assert!(
         nulls
             .as_ref()
@@ -558,11 +563,18 @@ fn new_validated_string_view_array(
     //    value, buffer index 0, offset + len <= buffers[0].len() <= i32::MAX).
     // 2. Whenever any out-of-line view exists, `buffers` holds the single backing buffer at index
     //    0; otherwise `buffers` is empty and every view is inline.
-    // 3. Every view's bytes (including at NULL positions) were validated as UTF-8: either via
-    //    single-pass `std::str::from_utf8` plus `is_char_boundary` on every offset, or per
-    //    selected entry in `push_compacted_dictionary_view`.
+    // 3. For `StringViewType` (`VALIDATE_UTF8 = true`), every view's bytes (including at NULL
+    //    positions) were validated as UTF-8: either via single-pass `std::str::from_utf8` plus
+    //    `is_char_boundary` on every offset, or per distinct entry in
+    //    `push_compacted_dictionary_view`.
     // 4. `nulls`, if present, was just asserted to have length `raw_views.len()`.
-    unsafe { StringViewArray::new_unchecked(ScalarBuffer::from(raw_views), buffers, nulls) }
+    unsafe {
+        arrow_array::GenericByteViewArray::<T>::new_unchecked(
+            ScalarBuffer::from(raw_views),
+            buffers,
+            nulls,
+        )
+    }
 }
 
 fn build_block_views<const VALIDATE_UTF8: bool>(
@@ -624,9 +636,14 @@ fn push_compacted_dictionary_view<const VALIDATE_UTF8: bool>(
     dictionary_data: &[u8],
     dictionary_offsets: &[u32],
     dictionary_id: u32,
+    seen_views: &mut HashMap<u32, u128>,
     raw_views: &mut Vec<u128>,
     out_of_line_data: &mut Vec<u8>,
 ) -> Result<(), FrseArrowError> {
+    if let Some(&cached_view) = seen_views.get(&dictionary_id) {
+        raw_views.push(cached_view);
+        return Ok(());
+    }
     let entry_index = dictionary_id as usize;
     let start = dictionary_offsets[entry_index] as usize;
     let end = dictionary_offsets[entry_index + 1] as usize;
@@ -634,25 +651,28 @@ fn push_compacted_dictionary_view<const VALIDATE_UTF8: bool>(
     if VALIDATE_UTF8 {
         validate_utf8_slice(bytes)?;
     }
-    if bytes.len() <= VIEW_INLINE_LEN_MAX {
-        raw_views.push(encode_inline_byte_view(bytes));
-        return Ok(());
-    }
-    if out_of_line_data
-        .len()
-        .checked_add(bytes.len())
-        .is_none_or(|len| len > i32::MAX as usize)
-    {
-        return Err(CodecError::OffsetOverflow {
-            detail: "Arrow ByteView buffer exceeds i32::MAX",
+    let view = if bytes.len() <= VIEW_INLINE_LEN_MAX {
+        encode_inline_byte_view(bytes)
+    } else {
+        if out_of_line_data
+            .len()
+            .checked_add(bytes.len())
+            .is_none_or(|len| len > i32::MAX as usize)
+        {
+            return Err(CodecError::OffsetOverflow {
+                detail: "Arrow ByteView buffer exceeds i32::MAX",
+            }
+            .into());
         }
-        .into());
-    }
-    let offset = u32::try_from(out_of_line_data.len())
-        .expect("out_of_line_data length is bounded by i32::MAX");
-    let len = u32::try_from(bytes.len()).expect("dictionary entry length is bounded by i32::MAX");
-    out_of_line_data.extend_from_slice(bytes);
-    raw_views.push(encode_out_of_line_byte_view(bytes, offset, len));
+        let offset = u32::try_from(out_of_line_data.len())
+            .expect("out_of_line_data length is bounded by i32::MAX");
+        let len =
+            u32::try_from(bytes.len()).expect("dictionary entry length is bounded by i32::MAX");
+        out_of_line_data.extend_from_slice(bytes);
+        encode_out_of_line_byte_view(bytes, offset, len)
+    };
+    seen_views.insert(dictionary_id, view);
+    raw_views.push(view);
     Ok(())
 }
 
@@ -661,13 +681,16 @@ fn for_each_dictionary_id_in_range(
     range: Range<u32>,
     mut visit: impl FnMut(u32) -> Result<(), FrseArrowError>,
 ) -> Result<(), FrseArrowError> {
-    let mut id_chunk = [0u32; 64];
+    let mut id_chunk = [0u32; 1024];
     let mut row_offset = range.start;
     while row_offset < range.end {
-        // Align to the next 64-row mini-block boundary so at most the first chunk is unaligned;
-        // every subsequent chunk starts at lane 0 and hits the direct group fast path.
-        // Saturating is exact here: the chunk end is clamped to `range.end` anyway.
-        let next_boundary = (row_offset & !63).saturating_add(64);
+        // Align the first chunk to a 64-row mini-block boundary so every subsequent chunk starts
+        // at lane 0 and unpacks full groups directly into `id_chunk`.
+        let next_boundary = if (row_offset & 63) != 0 {
+            (row_offset & !63).saturating_add(64)
+        } else {
+            row_offset.saturating_add(1024)
+        };
         let chunk_end = next_boundary.min(range.end);
         let chunk_len = (chunk_end - row_offset) as usize;
         export.unpack_ids_range(row_offset..chunk_end, &mut id_chunk[..chunk_len])?;
@@ -679,31 +702,36 @@ fn for_each_dictionary_id_in_range(
     Ok(())
 }
 
-/// Views for the `WholeDictionary` rows in `range`, pointing into one copy of the dictionary
-/// (or a compact buffer of referenced out-of-line entries when `range` is small).
-fn whole_dictionary_range_views<const VALIDATE_UTF8: bool>(
+/// Shared view builder for `WholeDictionary` range and take selections, deduplicating compacted
+/// out-of-line entries and UTF-8 validation across repeated dictionary IDs.
+fn whole_dictionary_views<const VALIDATE_UTF8: bool>(
     export: &WholeDictionaryExport<'_>,
-    range: Range<u32>,
+    selected_len: usize,
+    for_each_id: impl FnOnce(
+        &mut dyn FnMut(u32) -> Result<(), FrseArrowError>,
+    ) -> Result<(), FrseArrowError>,
 ) -> Result<(Vec<u128>, Vec<Buffer>), FrseArrowError> {
-    if range.is_empty() {
+    if selected_len == 0 {
         return Ok((Vec::new(), Vec::new()));
     }
-    let range_len = range.len();
-    if should_compact_dictionary_views(range_len, export.dictionary_count()) {
+    if should_compact_dictionary_views(selected_len, export.dictionary_count()) {
         let dictionary_data = export.dictionary_data();
         let dictionary_offsets = export.dictionary_offsets();
-        let mut raw_views = Vec::with_capacity(range_len);
+        let mut raw_views = Vec::with_capacity(selected_len);
         let mut out_of_line_data = Vec::new();
-        for_each_dictionary_id_in_range(export, range, |dictionary_id| {
+        let mut seen_views = HashMap::new();
+        let mut visit = |dictionary_id: u32| {
             push_compacted_dictionary_view::<VALIDATE_UTF8>(
                 dictionary_data,
                 dictionary_offsets,
                 dictionary_id,
+                &mut seen_views,
                 &mut raw_views,
                 &mut out_of_line_data,
             )
-        })?;
-        assert_eq!(raw_views.len(), range_len, "one view per row in the range");
+        };
+        for_each_id(&mut visit)?;
+        assert_eq!(raw_views.len(), selected_len, "one view per selected row");
         let buffers = if out_of_line_data.is_empty() {
             Vec::new()
         } else {
@@ -712,13 +740,26 @@ fn whole_dictionary_range_views<const VALIDATE_UTF8: bool>(
         return Ok((raw_views, buffers));
     }
     let (dictionary_views, buffers) = dictionary_view_parts::<VALIDATE_UTF8>(export)?;
-    let mut raw_views = Vec::with_capacity(range_len);
-    for_each_dictionary_id_in_range(export, range, |dictionary_id| {
+    let mut raw_views = Vec::with_capacity(selected_len);
+    let mut visit = |dictionary_id: u32| {
         raw_views.push(dictionary_views[dictionary_id as usize]);
         Ok(())
-    })?;
-    assert_eq!(raw_views.len(), range_len, "one view per row in the range");
+    };
+    for_each_id(&mut visit)?;
+    assert_eq!(raw_views.len(), selected_len, "one view per selected row");
     Ok((raw_views, buffers))
+}
+
+/// Views for the `WholeDictionary` rows in `range`, pointing into one copy of the dictionary
+/// (or a compact buffer of referenced out-of-line entries when `range` is small).
+fn whole_dictionary_range_views<const VALIDATE_UTF8: bool>(
+    export: &WholeDictionaryExport<'_>,
+    range: Range<u32>,
+) -> Result<(Vec<u128>, Vec<Buffer>), FrseArrowError> {
+    let range_len = range.len();
+    whole_dictionary_views::<VALIDATE_UTF8>(export, range_len, |visit| {
+        for_each_dictionary_id_in_range(export, range, visit)
+    })
 }
 
 /// Views for the `WholeDictionary` rows at `indices`, pointing into one copy of the dictionary
@@ -727,40 +768,13 @@ fn whole_dictionary_take_views<const VALIDATE_UTF8: bool>(
     export: &WholeDictionaryExport<'_>,
     indices: &[u32],
 ) -> Result<(Vec<u128>, Vec<Buffer>), FrseArrowError> {
-    if indices.is_empty() {
-        return Ok((Vec::new(), Vec::new()));
-    }
-    if should_compact_dictionary_views(indices.len(), export.dictionary_count()) {
-        let dictionary_data = export.dictionary_data();
-        let dictionary_offsets = export.dictionary_offsets();
-        let mut raw_views = Vec::with_capacity(indices.len());
-        let mut out_of_line_data = Vec::new();
+    whole_dictionary_views::<VALIDATE_UTF8>(export, indices.len(), |visit| {
         for &row_index in indices {
             let dictionary_id = export.id_at(row_index)?;
-            push_compacted_dictionary_view::<VALIDATE_UTF8>(
-                dictionary_data,
-                dictionary_offsets,
-                dictionary_id,
-                &mut raw_views,
-                &mut out_of_line_data,
-            )?;
+            visit(dictionary_id)?;
         }
-        assert_eq!(raw_views.len(), indices.len(), "one view per index");
-        let buffers = if out_of_line_data.is_empty() {
-            Vec::new()
-        } else {
-            vec![Buffer::from_vec(out_of_line_data)]
-        };
-        return Ok((raw_views, buffers));
-    }
-    let (dictionary_views, buffers) = dictionary_view_parts::<VALIDATE_UTF8>(export)?;
-    let mut raw_views = Vec::with_capacity(indices.len());
-    for &row_index in indices {
-        let dictionary_id = export.id_at(row_index)? as usize;
-        raw_views.push(dictionary_views[dictionary_id]);
-    }
-    assert_eq!(raw_views.len(), indices.len(), "one view per index");
-    Ok((raw_views, buffers))
+        Ok(())
+    })
 }
 
 /// Views for decoded rows (`data` split at `offsets`), plus the buffers they point into (empty
@@ -836,54 +850,119 @@ const UTF8_OFFSET_OVERFLOW_DETAIL: &str = "decoded byte length exceeds Arrow Utf
 const BINARY_OFFSET_OVERFLOW_DETAIL: &str = "decoded byte length exceeds Arrow Binary i32::MAX";
 
 trait ArrowByteOffset: OffsetSizeTrait {
+    fn check_total_bytes(
+        total_raw_bytes: u32,
+        overflow_detail: &'static str,
+    ) -> Result<(), CodecError>;
+
     fn from_u32_offsets(
-        byte_offsets: &[u32],
+        byte_offsets: Vec<u32>,
         data_len: usize,
         overflow_detail: &'static str,
     ) -> Result<OffsetBuffer<Self>, CodecError>;
 }
 
 impl ArrowByteOffset for i32 {
+    fn check_total_bytes(
+        total_raw_bytes: u32,
+        overflow_detail: &'static str,
+    ) -> Result<(), CodecError> {
+        if total_raw_bytes as usize > i32::MAX as usize {
+            return Err(CodecError::OffsetOverflow {
+                detail: overflow_detail,
+            });
+        }
+        Ok(())
+    }
+
     fn from_u32_offsets(
-        byte_offsets: &[u32],
+        byte_offsets: Vec<u32>,
         data_len: usize,
         overflow_detail: &'static str,
     ) -> Result<OffsetBuffer<Self>, CodecError> {
-        u32_offsets_to_i32(byte_offsets, data_len, overflow_detail)
+        u32_offsets_to_i32_owned(byte_offsets, data_len, overflow_detail)
     }
 }
 
 impl ArrowByteOffset for i64 {
+    fn check_total_bytes(
+        _total_raw_bytes: u32,
+        _overflow_detail: &'static str,
+    ) -> Result<(), CodecError> {
+        Ok(())
+    }
+
     fn from_u32_offsets(
-        byte_offsets: &[u32],
+        byte_offsets: Vec<u32>,
         _data_len: usize,
         _overflow_detail: &'static str,
     ) -> Result<OffsetBuffer<Self>, CodecError> {
-        Ok(u32_offsets_to_i64(byte_offsets))
+        Ok(u32_offsets_to_i64(&byte_offsets))
     }
 }
 
-fn decode_to_byte_array<T: ByteArrayType>(
+#[allow(
+    unsafe_code,
+    reason = "WholeDictionary UTF-8 validation over O(|dict|) dictionary entries avoids O(total_raw_bytes) re-validation in GenericByteArray::try_new"
+)]
+fn new_validated_byte_array<T: ByteArrayType>(
+    offsets: OffsetBuffer<T::Offset>,
+    values: Buffer,
+    nulls: Option<NullBuffer>,
+) -> GenericByteArray<T> {
+    assert!(
+        nulls
+            .as_ref()
+            .is_none_or(|null_buffer| null_buffer.len() == offsets.len() - 1),
+        "Arrow null buffer length must match row count"
+    );
+    // SAFETY:
+    // 1. `offsets` was validated by `OffsetBuffer::new` (monotonic, starting at 0, ending at
+    //    `values.len()`).
+    // 2. Every decoded row in `values` is either an empty 0-byte slice (at NULL positions) or a
+    //    verbatim copy of an entry from `WholeDictionaryExport::dictionary_data()`, whose entire
+    //    table + boundaries were just validated as UTF-8 by `validate_utf8_with_offsets`.
+    // 3. `nulls`, if present, was just asserted to match `offsets.len() - 1`.
+    unsafe { GenericByteArray::<T>::new_unchecked(offsets, values, nulls) }
+}
+
+fn decode_to_byte_array<T: ByteArrayType, const VALIDATE_UTF8: bool>(
     block: &FrseBlock,
     overflow_detail: &'static str,
 ) -> Result<GenericByteArray<T>, FrseArrowError>
 where
     T::Offset: ArrowByteOffset,
 {
+    T::Offset::check_total_bytes(block.total_raw_bytes(), overflow_detail)?;
+    let whole_dict_utf8_checked = if VALIDATE_UTF8 && let Some(export) = block.as_whole_dictionary()
+    {
+        validate_utf8_with_offsets(export.dictionary_data(), export.dictionary_offsets())?;
+        true
+    } else {
+        false
+    };
     let mut data = Vec::new();
     let mut byte_offsets = Vec::new();
     block.decode().all(&mut data, &mut byte_offsets);
-    let offset_buffer = T::Offset::from_u32_offsets(&byte_offsets, data.len(), overflow_detail)?;
+    let offset_buffer = T::Offset::from_u32_offsets(byte_offsets, data.len(), overflow_detail)?;
     let nulls = build_arrow_nulls(block.validity_bitmap(), block.row_count() as usize);
-    Ok(GenericByteArray::<T>::try_new(
-        offset_buffer,
-        Buffer::from_vec(data),
-        nulls,
-    )?)
+    if whole_dict_utf8_checked {
+        Ok(new_validated_byte_array::<T>(
+            offset_buffer,
+            Buffer::from_vec(data),
+            nulls,
+        ))
+    } else {
+        Ok(GenericByteArray::<T>::try_new(
+            offset_buffer,
+            Buffer::from_vec(data),
+            nulls,
+        )?)
+    }
 }
 
-fn u32_offsets_to_i32(
-    byte_offsets: &[u32],
+fn u32_offsets_to_i32_owned(
+    byte_offsets: Vec<u32>,
     data_len: usize,
     overflow_detail: &'static str,
 ) -> Result<OffsetBuffer<i32>, CodecError> {
@@ -904,11 +983,38 @@ fn u32_offsets_to_i32(
             detail: overflow_detail,
         });
     }
-    Ok(OffsetBuffer::from_lengths(
-        byte_offsets
-            .windows(2)
-            .map(|pair| (pair[1] - pair[0]) as usize),
-    ))
+    // Every `u32` offset is `<= i32::MAX`, so its bit pattern is an identical non-negative `i32`.
+    // Reinterpreting the owned `Vec<u32>` buffer avoids a second allocation and diff/resum pass.
+    let offset_count = byte_offsets.len();
+    let scalar = ScalarBuffer::<i32>::new(Buffer::from_vec(byte_offsets), 0, offset_count);
+    Ok(OffsetBuffer::new(scalar))
+}
+
+fn u32_offsets_to_i32_slice(
+    byte_offsets: &[u32],
+    data_len: usize,
+    overflow_detail: &'static str,
+) -> Result<OffsetBuffer<i32>, CodecError> {
+    assert_eq!(
+        byte_offsets.first().copied(),
+        Some(0),
+        "decoded offsets start at 0"
+    );
+    assert_eq!(
+        byte_offsets.last().map(|&offset| offset as usize),
+        Some(data_len),
+        "decoded offsets end at the decoded byte length"
+    );
+    if data_len > i32::MAX as usize {
+        return Err(CodecError::OffsetOverflow {
+            detail: overflow_detail,
+        });
+    }
+    let offsets: Vec<i32> = byte_offsets
+        .iter()
+        .map(|&offset| i32::try_from(offset).expect("offset <= data_len <= i32::MAX"))
+        .collect();
+    Ok(OffsetBuffer::new(ScalarBuffer::from(offsets)))
 }
 
 fn u32_offsets_to_i64(byte_offsets: &[u32]) -> OffsetBuffer<i64> {
@@ -917,11 +1023,11 @@ fn u32_offsets_to_i64(byte_offsets: &[u32]) -> OffsetBuffer<i64> {
         Some(0),
         "decoded offsets start at 0"
     );
-    OffsetBuffer::from_lengths(
-        byte_offsets
-            .windows(2)
-            .map(|pair| (pair[1] - pair[0]) as usize),
-    )
+    let offsets: Vec<i64> = byte_offsets
+        .iter()
+        .map(|&offset| i64::from(offset))
+        .collect();
+    OffsetBuffer::new(ScalarBuffer::from(offsets))
 }
 
 #[cfg(test)]

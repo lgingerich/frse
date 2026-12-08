@@ -6,7 +6,10 @@ use std::collections::HashSet;
 use std::ops::RangeInclusive;
 use std::sync::OnceLock;
 
-use super::whole_dictionary::{broadcast_whole_dictionary_hits, filter_eq_whole_dictionary};
+use super::whole_dictionary::{
+    broadcast_whole_dictionary_hits, filter_eq_whole_dictionary,
+    filter_in_whole_dictionary_binary_search,
+};
 use super::{PrefixFramed, patch_filter_exceptions};
 use crate::block::query::{STACK_ROW_CAPACITY, STACK_ROW_LEN_MAX};
 use crate::block::{
@@ -233,6 +236,11 @@ impl FrseBlock {
         let Some(active_rows) = self.begin_filter(selection_mask, output_bitmap)? else {
             return Ok(());
         };
+        if let Some((value_min, value_max)) = self.cached_zone_map_bounds()
+            && (needle < value_min || needle > value_max)
+        {
+            return Ok(());
+        }
         let (prefix, row_out_offsets, residuals) = match &self.data {
             BlockData::WholeDictionary { anchors, ids, .. } => {
                 filter_eq_whole_dictionary(anchors, ids, needle, active_rows, output_bitmap);
@@ -275,25 +283,15 @@ impl FrseBlock {
                 }
             }
             None => {
-                let handled = self.filter_eq_direct(
+                self.filter_eq_direct(
                     row_out_offsets,
                     residuals,
                     needle,
                     active_rows,
                     output_bitmap,
                 );
-                if handled {
-                    return Ok(());
-                }
             }
         }
-        active_rows.for_each(|row_index| {
-            if row_len(row_out_offsets, row_index) == needle.len()
-                && self.eq_valid(row_index, needle)
-            {
-                set_bit(output_bitmap, row_index);
-            }
-        });
         Ok(())
     }
 
@@ -375,47 +373,44 @@ impl FrseBlock {
             anchors.count() <= anchor_verdicts.len(),
             "a PrefixDictionary row stores its anchor id in one byte"
         );
+        let mut any_possible = false;
         for (anchor_index, slot) in anchor_verdicts.iter_mut().take(anchors.count()).enumerate() {
             let anchor_slice = anchors.slice(anchor_index);
             *slot = if !needle.starts_with(anchor_slice) {
                 Verdict::Reject
             } else if anchor_slice.len() == needle.len() {
+                any_possible = true;
                 Verdict::Accept
             } else if no_residuals {
                 Verdict::Reject
             } else {
+                any_possible = true;
                 Verdict::Undecided
             };
         }
-        active_rows.for_each(|row_index| {
+        if !any_possible {
+            return;
+        }
+        active_rows.filter_into(output_bitmap, |row_index| {
             let anchor_id = usize::from(row_anchors[row_index]);
             match anchor_verdicts[anchor_id] {
-                Verdict::Reject => {}
-                Verdict::Accept => {
-                    if row_len(row_out_offsets, row_index) == needle.len() {
-                        set_bit(output_bitmap, row_index);
-                    }
-                }
+                Verdict::Reject => false,
+                Verdict::Accept => row_len(row_out_offsets, row_index) == needle.len(),
                 Verdict::Undecided => {
-                    if row_len(row_out_offsets, row_index) == needle.len() {
-                        let prefix_len = anchors.len_of(anchor_id);
-                        if self.residual_eq(
+                    row_len(row_out_offsets, row_index) == needle.len()
+                        && self.residual_eq(
                             residuals,
                             row_out_offsets,
                             row_index,
-                            &needle[prefix_len..],
+                            &needle[anchors.len_of(anchor_id)..],
                             needle,
-                        ) {
-                            set_bit(output_bitmap, row_index);
-                        }
-                    }
+                        )
                 }
             }
         });
     }
 
-    /// Compressed-domain `Direct` equality fast paths (`Symbol`, `SkeletonNibble16`, `Nibble16`,
-    /// `Radix64`). Returns `true` if handled, `false` to fall back to generic active scan.
+    /// Compressed-domain `Direct` equality fast paths covering every [`ResidualData`] variant.
     fn filter_eq_direct(
         &self,
         row_out_offsets: &[u32],
@@ -423,8 +418,24 @@ impl FrseBlock {
         needle: &[u8],
         active_rows: ActiveRows<'_>,
         output_bitmap: &mut [u64],
-    ) -> bool {
+    ) {
         match residuals {
+            ResidualData::Empty => {
+                if needle.is_empty() {
+                    active_rows.fill(output_bitmap);
+                }
+            }
+            ResidualData::Raw {
+                byte_offsets,
+                payload,
+            } => {
+                let offsets = byte_offsets.as_deref();
+                let needle_len = needle.len();
+                active_rows.filter_into(output_bitmap, |row_index| {
+                    let (start, end) = raw_row_span(offsets, row_out_offsets, row_index);
+                    end - start == needle_len && &payload[start..end] == needle
+                });
+            }
             ResidualData::Symbol {
                 symbol_table,
                 token_offsets,
@@ -437,11 +448,9 @@ impl FrseBlock {
                     active_rows,
                     output_bitmap,
                 );
-                true
             }
             ResidualData::Radix(RadixResidual::SkeletonNibble16(residual)) => {
                 filter_eq_direct_skeleton(residual, needle, active_rows, output_bitmap);
-                true
             }
             ResidualData::Radix(RadixResidual::Nibble16(residual)) => {
                 filter_eq_direct_packed(
@@ -451,7 +460,6 @@ impl FrseBlock {
                     active_rows,
                     output_bitmap,
                 );
-                true
             }
             ResidualData::Radix(RadixResidual::Radix64(residual)) => {
                 filter_eq_direct_packed(
@@ -461,9 +469,7 @@ impl FrseBlock {
                     active_rows,
                     output_bitmap,
                 );
-                true
             }
-            _ => false,
         }
     }
 
@@ -528,56 +534,140 @@ impl FrseBlock {
         if needles.len() == 1 {
             return self.filter_eq_impl(needles[0], selection_mask, output_bitmap);
         }
-        let lookup = &in_set.lookup;
         let (prefix, row_out_offsets, residuals) = match &self.data {
             BlockData::WholeDictionary { anchors, ids, .. } => {
-                filter_in_whole_dictionary(anchors, ids, lookup, active_rows, output_bitmap);
+                filter_in_whole_dictionary(anchors, ids, in_set, active_rows, output_bitmap);
                 return Ok(());
             }
             BlockData::Framed {
                 prefix,
                 row_out_offsets,
                 residuals,
-            } => (prefix, row_out_offsets, residuals),
+            } => (prefix.as_ref(), row_out_offsets, residuals),
         };
+        self.filter_in_framed(
+            (prefix, row_out_offsets, residuals),
+            in_set,
+            active_rows,
+            output_bitmap,
+        );
+        Ok(())
+    }
 
-        if prefix.is_none()
-            && let ResidualData::Symbol {
-                symbol_table,
-                token_offsets,
-                payload,
-            } = residuals
+    fn filter_in_framed(
+        &self,
+        (prefix, row_out_offsets, residuals): (
+            Option<&crate::block::PrefixFrame>,
+            &[u32],
+            &ResidualData,
+        ),
+        in_set: &InSet<'_>,
+        active_rows: ActiveRows<'_>,
+        output_bitmap: &mut [u64],
+    ) {
+        if prefix.is_none() {
+            match residuals {
+                ResidualData::Empty => {
+                    if in_set.len_bounds.has_empty {
+                        active_rows.fill(output_bitmap);
+                    }
+                    return;
+                }
+                ResidualData::Symbol {
+                    symbol_table,
+                    token_offsets,
+                    payload,
+                } => {
+                    Self::filter_in_direct_symbol(
+                        SymbolStream::new(symbol_table, token_offsets, payload),
+                        row_out_offsets,
+                        in_set,
+                        active_rows,
+                        output_bitmap,
+                    );
+                    return;
+                }
+                ResidualData::Raw {
+                    byte_offsets,
+                    payload,
+                } => {
+                    filter_in_direct_raw(
+                        RawRows {
+                            byte_offsets: byte_offsets.as_deref(),
+                            row_out_offsets,
+                            payload,
+                        },
+                        in_set,
+                        active_rows,
+                        output_bitmap,
+                    );
+                    return;
+                }
+                ResidualData::Radix(radix)
+                    if radix.exceptions().is_none()
+                        && !in_set
+                            .needles
+                            .iter()
+                            .any(|&n| radix.might_contain_needle(n)) =>
+                {
+                    return;
+                }
+                ResidualData::Radix(_) => {}
+            }
+        }
+        if let Some(prefix_frame) = prefix
+            && let PrefixIndex::Dictionary { row_anchors } = &prefix_frame.index
+            && in_set.needles.len() <= 64
         {
-            Self::filter_in_direct_symbol(
-                SymbolStream::new(symbol_table, token_offsets, payload),
+            self.filter_in_prefix_dictionary(
+                (prefix_frame, row_anchors),
                 row_out_offsets,
                 in_set,
                 active_rows,
                 output_bitmap,
             );
-            return Ok(());
-        }
-
-        if prefix.is_none()
-            && let ResidualData::Raw {
-                byte_offsets,
-                payload,
-            } = residuals
-        {
-            filter_in_direct_raw(
-                RawRows {
-                    byte_offsets: byte_offsets.as_deref(),
-                    row_out_offsets,
-                    payload,
-                },
-                in_set,
-                active_rows,
-                output_bitmap,
-            );
-            return Ok(());
+            return;
         }
         self.filter_in_decoded(row_out_offsets, in_set, active_rows, output_bitmap);
-        Ok(())
+    }
+
+    /// `PrefixDictionary` `IN` prefilter: rejects anchors that are not a prefix of any needle
+    /// before decoding surviving rows.
+    fn filter_in_prefix_dictionary(
+        &self,
+        (prefix_frame, row_anchors): (&crate::block::PrefixFrame, &[u8]),
+        row_out_offsets: &[u32],
+        in_set: &InSet<'_>,
+        active_rows: ActiveRows<'_>,
+        output_bitmap: &mut [u64],
+    ) {
+        let anchors = &prefix_frame.anchors;
+        let mut anchor_possible = [false; 256];
+        let mut any_possible = false;
+        for (anchor_index, slot) in anchor_possible.iter_mut().take(anchors.count()).enumerate() {
+            let anchor_slice = anchors.slice(anchor_index);
+            let possible = in_set.needles.iter().any(|&n| n.starts_with(anchor_slice));
+            *slot = possible;
+            any_possible |= possible;
+        }
+        if !any_possible {
+            return;
+        }
+        let NeedleLenBounds { has_empty, .. } = in_set.len_bounds;
+        let len_range = in_set.len_bounds.len_range();
+        active_rows.filter_into(output_bitmap, |row_index| {
+            if !anchor_possible[usize::from(row_anchors[row_index])] {
+                return false;
+            }
+            let row_byte_len = row_len(row_out_offsets, row_index);
+            if !len_range.contains(&row_byte_len) {
+                return false;
+            }
+            if row_byte_len == 0 {
+                return has_empty;
+            }
+            self.with_decoded_valid_row(row_index, |decoded| in_set.lookup.contains(decoded))
+        });
     }
 
     /// `IN` over decoded rows: uses L1-batched SIMD range decoding when dense, and per-row
@@ -606,20 +696,15 @@ impl FrseBlock {
         ) {
             return;
         }
-        active_rows.for_each(|row_index| {
+        active_rows.filter_into(output_bitmap, |row_index| {
             let row_byte_len = row_len(row_out_offsets, row_index);
             if !len_range.contains(&row_byte_len) {
-                return;
+                return false;
             }
             if row_byte_len == 0 {
-                if has_empty {
-                    set_bit(output_bitmap, row_index);
-                }
-                return;
+                return has_empty;
             }
-            if self.with_decoded_valid_row(row_index, |decoded| in_set.lookup.contains(decoded)) {
-                set_bit(output_bitmap, row_index);
-            }
+            self.with_decoded_valid_row(row_index, |decoded| in_set.lookup.contains(decoded))
         });
     }
 
@@ -662,6 +747,12 @@ impl FrseBlock {
                     }
                 },
                 |tokens| {
+                    // Single-token fast path: compare the phrase slice directly without zeroing
+                    // a 320B stack buffer or copying bytes.
+                    if tokens.end - tokens.start == 1 {
+                        let code = symbol_table.token_at(payload, tokens.start);
+                        return lookup.contains(symbol_table.phrase(code));
+                    }
                     let row_byte_len = current_row_len.get();
                     if row_byte_len <= STACK_ROW_LEN_MAX {
                         let mut stack_buffer = [0u8; STACK_ROW_CAPACITY];
@@ -672,22 +763,12 @@ impl FrseBlock {
                         );
                         lookup.contains(&stack_buffer[..decoded_len])
                     } else {
-                        with_query_scratch(
-                            |scratch| &scratch.row,
-                            |heap_buffer| {
-                                // Cannot overflow: a `u32` row length plus padding (`config.rs` const
-                                // assert).
-                                let needed_capacity = row_byte_len + DECODE_BUFFER_PADDING as usize;
-                                if heap_buffer.len() < needed_capacity {
-                                    heap_buffer.resize(needed_capacity, 0);
-                                }
-                                let decoded_len = symbol_table.decode_random_access_tokens(
-                                    payload,
-                                    tokens,
-                                    heap_buffer,
-                                );
-                                lookup.contains(&heap_buffer[..decoded_len])
-                            },
+                        filter_in_direct_symbol_long(
+                            symbol_table,
+                            payload,
+                            tokens,
+                            row_byte_len,
+                            lookup,
                         )
                     }
                 },
@@ -752,14 +833,53 @@ fn filter_eq_direct_packed<A: PackedAlphabet>(
     patch_filter_exceptions(exceptions, active_rows, output_bitmap, |raw| raw == needle);
 }
 
-/// `WholeDictionary` `IN`: look each anchor up once and broadcast the hits to its rows.
+/// Out-of-line long-row (`> STACK_ROW_LEN_MAX`) fallback for `filter_in_direct_symbol` so TLS
+/// scratch access never pollutes the hot short-row loop.
+#[cold]
+#[inline(never)]
+fn filter_in_direct_symbol_long(
+    symbol_table: &crate::codecs::symbol::SymbolTable,
+    payload: &[u8],
+    tokens: std::ops::Range<usize>,
+    row_byte_len: usize,
+    lookup: &NeedleLookup<'_>,
+) -> bool {
+    with_query_scratch(
+        |scratch| &scratch.row,
+        |heap_buffer| {
+            // Cannot overflow: a `u32` row length plus padding (`config.rs` const assert).
+            let needed_capacity = row_byte_len + DECODE_BUFFER_PADDING as usize;
+            if heap_buffer.len() < needed_capacity {
+                heap_buffer.resize(needed_capacity, 0);
+            }
+            let decoded_len =
+                symbol_table.decode_random_access_tokens(payload, tokens, heap_buffer);
+            lookup.contains(&heap_buffer[..decoded_len])
+        },
+    )
+}
+
+/// `WholeDictionary` `IN`: binary-search `AnchorTable<Sorted>` in `O(K log D)` when the needle
+/// set is small relative to the dictionary, otherwise scan anchors once and broadcast hits.
 fn filter_in_whole_dictionary(
     anchors: &AnchorTable<Sorted>,
     ids: &MiniBlockIds,
-    lookup: &NeedleLookup<'_>,
+    in_set: &InSet<'_>,
     active_rows: ActiveRows<'_>,
     output_bitmap: &mut [u64],
 ) {
+    let needle_count = in_set.needles.len();
+    if needle_count <= 64 && anchors.count() > needle_count * 4 {
+        filter_in_whole_dictionary_binary_search(
+            anchors,
+            ids,
+            in_set.needles,
+            active_rows,
+            output_bitmap,
+        );
+        return;
+    }
+    let lookup = &in_set.lookup;
     // The linear tier probes its list directly: matching on the tier inside the per-anchor
     // predicate cost tiny lists ~8% on 4 KiB blocks.
     if let NeedleLookup::Linear(list) = lookup {

@@ -14,7 +14,7 @@ use super::framed::{
     PrefixCursor, PrefixDictionaryCursor32, PrefixDictionaryCursorGeneral, Stride8Cursor32,
     Stride8CursorGeneral, decode_framed, dispatch_prefix_cursor, dispatch_residual_decoder,
 };
-use super::whole_dictionary::{WHOLE_DICT_QUARTER_GROUPS_MIN, decode_whole_dictionary_simd};
+use super::whole_dictionary::decode_whole_dictionary_simd;
 use super::{WholeDictionaryRows, copy_padded_slice, copy_repeated_slice, split_quarters};
 use crate::codecs::mini_block::{
     GroupKind, MINI_BLOCK_ROW_MASK, MINI_BLOCK_ROW_SHIFT, MINI_BLOCK_ROWS, group_row_count,
@@ -103,28 +103,59 @@ impl FrseBlock {
                 for &offset in &row_out_offsets[row_range.start..=row_range.end] {
                     row_offsets.push(offset - base);
                 }
-                if total == 0 {
-                    output.clear();
-                } else {
-                    let Some(needed) = total.checked_add(DECODE_BUFFER_PADDING as usize) else {
-                        return Err(CodecError::OffsetOverflow {
-                            detail: "decoded byte length exceeds u32::MAX",
-                        });
-                    };
-                    if output.len() < needed {
-                        output.resize(needed, 0);
-                    }
-                    decode_framed(
-                        prefix.as_ref(),
-                        row_out_offsets,
-                        residuals,
-                        row_range,
-                        &mut output[..needed],
-                        scratch.map(|slot| &mut slot.prefix_decode),
-                    );
-                    output.truncate(total);
-                }
+                self.decode_framed_range_bytes(
+                    prefix.as_ref(),
+                    row_out_offsets,
+                    residuals,
+                    row_range,
+                    base as usize,
+                    total,
+                    output,
+                    scratch.map(|slot| &mut slot.prefix_decode),
+                )?;
             }
+        }
+        Ok(())
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal helper splitting framed range decode out of decode_range_impl"
+    )]
+    fn decode_framed_range_bytes(
+        &self,
+        prefix: Option<&PrefixFrame>,
+        row_out_offsets: &[u32],
+        residuals: &ResidualData,
+        row_range: Range<usize>,
+        base: usize,
+        total: usize,
+        output: &mut Vec<u8>,
+        prefix_scratch: Option<&mut super::framed::PrefixDecodeScratchSlot>,
+    ) -> Result<(), CodecError> {
+        if total == 0 {
+            output.clear();
+        } else if let Some((_, payload)) = self.direct_raw_parts() {
+            output.clear();
+            output.extend_from_slice(&payload[base..base + total]);
+        } else {
+            let Some(needed) = total.checked_add(DECODE_BUFFER_PADDING as usize) else {
+                return Err(CodecError::OffsetOverflow {
+                    detail: "decoded byte length exceeds u32::MAX",
+                });
+            };
+            if output.len() < needed {
+                output.resize(needed, 0);
+            }
+            decode_framed(
+                prefix,
+                row_out_offsets,
+                residuals,
+                row_range,
+                &mut output[..needed],
+                prefix_scratch,
+            );
+            output.truncate(total);
         }
         Ok(())
     }
@@ -173,6 +204,19 @@ impl FrseBlock {
             output.clear();
             row_offsets.clear();
             row_offsets.push(0);
+            return Ok(());
+        }
+        if indices.len() == self.row_count as usize
+            && indices
+                .iter()
+                .enumerate()
+                .all(|(pos, &row_id)| row_id as usize == pos)
+        {
+            self.decode_all_impl(
+                output,
+                row_offsets,
+                scratch.map(|slot| &mut slot.prefix_decode),
+            );
             return Ok(());
         }
         match &self.data {
@@ -403,25 +447,24 @@ fn decode_whole_dictionary_range(
     row_offsets.resize(range_row_count + 1, 0);
     let first_full_group = range.start.div_ceil(MINI_BLOCK_ROWS);
     let last_full_group = range.end >> MINI_BLOCK_ROW_SHIFT;
-    let write_offset =
-        if last_full_group.saturating_sub(first_full_group) >= WHOLE_DICT_QUARTER_GROUPS_MIN {
-            decode_whole_dictionary_range_simd(
-                rows,
-                range,
-                first_full_group..last_full_group,
-                &mut out[..needed],
-                &mut row_offsets[..range_row_count],
-                &mut group_ids,
-            )
-        } else {
-            decode_whole_dictionary_range_linear(
-                rows,
-                range,
-                out,
-                &mut row_offsets[..range_row_count],
-                &mut group_ids,
-            )
-        };
+    let write_offset = if first_full_group < last_full_group {
+        decode_whole_dictionary_range_simd(
+            rows,
+            range,
+            first_full_group..last_full_group,
+            &mut out[..needed],
+            &mut row_offsets[..range_row_count],
+            &mut group_ids,
+        )
+    } else {
+        decode_whole_dictionary_range_linear(
+            rows,
+            range,
+            out,
+            &mut row_offsets[..range_row_count],
+            &mut group_ids,
+        )
+    };
 
     assert_eq!(
         write_offset as usize, total,

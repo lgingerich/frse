@@ -316,15 +316,6 @@ struct TrainContext<'a> {
     has_holdout: bool,
 }
 
-/// Which phrase table [`SymbolTrainScratch::tokenize`] matches rows against.
-#[derive(Debug, Clone, Copy)]
-enum TokenizeTable {
-    /// `table_bytes` / `symbol_slices`: the generation being trained.
-    Generation,
-    /// `next_bytes` / `next_slices`: a pruned candidate table being scored.
-    Candidate,
-}
-
 /// Which single-byte phrases a trained `U12` table must hold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum U12ByteCoverage {
@@ -803,11 +794,8 @@ impl SymbolTrainScratch {
     }
 
     #[inline(always)]
-    fn tokenize(&mut self, source: &[u8], table: TokenizeTable, single: &[u16; 256]) {
-        let table_bytes = match table {
-            TokenizeTable::Generation => &self.table_bytes,
-            TokenizeTable::Candidate => &self.next_bytes,
-        };
+    fn tokenize(&mut self, source: &[u8], single: &[u16; 256]) {
+        let table_bytes = &self.table_bytes;
         let short2 = self.index_scratch.short2_lut();
         self.token_buffer.clear();
         let mut position = 0usize;
@@ -994,7 +982,7 @@ fn count_train_usage(
     scratch.usage.resize(scratch.symbol_slices.len(), 0);
     let mut train_tokens = 0usize;
     for &row in train_samples {
-        scratch.tokenize(row, TokenizeTable::Generation, single_code);
+        scratch.tokenize(row, single_code);
         train_tokens += scratch.token_buffer.len();
         for &id in &scratch.token_buffer {
             scratch.usage[usize::from(id)] += 1;
@@ -1497,6 +1485,49 @@ fn init_single_byte_generation(
 
 /// Tokenize `samples` under the current generation and accumulate single-symbol and adjacent-pair
 /// frequencies into `scratch.symbol_counts` and `scratch.pair_*`.
+fn accumulate_sample_pair_counts_round0(
+    scratch: &mut SymbolTrainScratch,
+    samples: &[&[u8]],
+    single_code: &[u16; 256],
+) {
+    assert_eq!(
+        scratch.symbol_counts.len(),
+        scratch.symbol_slices.len(),
+        "reset_counts sizes symbol_counts to the generation"
+    );
+    for &row in samples {
+        let len = row.len();
+        if len == 0 {
+            continue;
+        }
+        let mut first = single_code[usize::from(row[0])];
+        scratch.symbol_counts[usize::from(first)] += 1;
+        for &next_byte in &row[1..] {
+            let second = single_code[usize::from(next_byte)];
+            scratch.symbol_counts[usize::from(second)] += 1;
+            let pair_key = (u32::from(first) << 16) | u32::from(second);
+            let mut slot_index = (pair_key.wrapping_mul(FIBONACCI_HASH_MULTIPLIER)
+                >> PAIR_TABLE_HASH_SHIFT) as usize
+                & PAIR_TABLE_MASK;
+            for _ in 0..PAIR_TABLE_PROBES_MAX {
+                let existing_key = scratch.pair_keys[slot_index];
+                if existing_key == pair_key {
+                    scratch.pair_counts[slot_index] += 1;
+                    break;
+                }
+                if existing_key == u32::MAX {
+                    scratch.pair_keys[slot_index] = pair_key;
+                    scratch.pair_counts[slot_index] = 1;
+                    scratch.pair_touched.push(narrow(slot_index));
+                    break;
+                }
+                slot_index = (slot_index + 1) & PAIR_TABLE_MASK;
+            }
+            first = second;
+        }
+    }
+}
+
 fn accumulate_sample_pair_counts(
     scratch: &mut SymbolTrainScratch,
     samples: &[&[u8]],
@@ -1509,7 +1540,7 @@ fn accumulate_sample_pair_counts(
     );
     let phrase_len_max = usize::from(PHRASE_LEN_MAX);
     for &row in samples {
-        scratch.tokenize(row, TokenizeTable::Generation, single_code);
+        scratch.tokenize(row, single_code);
         let token_len = scratch.token_buffer.len();
         for token_index in 0..token_len {
             let first = scratch.token_buffer[token_index];
@@ -1600,14 +1631,19 @@ fn run_generation_round(
         present_bytes.len() <= round_capacity,
         "the mandatory single-byte phrases fit the round"
     );
-    scratch.index.rebuild_sparse(
-        &mut scratch.index_scratch,
-        &scratch.table_bytes,
-        &scratch.symbol_slices,
-    );
     scratch.reset_counts(scratch.symbol_slices.len());
-
-    accumulate_sample_pair_counts(scratch, samples, single_code);
+    if scratch.symbol_slices.len() == present_bytes.len() {
+        // Round 0 contains only 1-byte phrases (`hash3` and `short2` are empty): skip
+        // `rebuild_sparse`, `tokenize`, and `token_buffer` and count bytes/adjacent pairs directly.
+        accumulate_sample_pair_counts_round0(scratch, samples, single_code);
+    } else {
+        scratch.index.rebuild_sparse(
+            &mut scratch.index_scratch,
+            &scratch.table_bytes,
+            &scratch.symbol_slices,
+        );
+        accumulate_sample_pair_counts(scratch, samples, single_code);
+    }
 
     let merge_count_min: u32 = 2;
     let keep_count_min: u32 = if params.is_final_round && params.total_raw <= 128 * 1024 {
@@ -1911,8 +1947,13 @@ fn measure_wide_candidate(
         );
         let mut tokens = 0usize;
         for &row in eval_samples {
-            scratch.tokenize(row, TokenizeTable::Candidate, &wide_single);
-            tokens += scratch.token_buffer.len();
+            tokens += count_tokens_with(
+                &scratch.index,
+                &scratch.index_scratch,
+                row,
+                &scratch.next_bytes,
+                &wide_single,
+            );
         }
         tokens
     };
@@ -2017,8 +2058,13 @@ fn stash_and_evaluate_u8_candidate(
     );
     let mut u8_tokens = 0usize;
     for &row in eval_samples {
-        scratch.tokenize(row, TokenizeTable::Candidate, &u8_single);
-        u8_tokens += scratch.token_buffer.len();
+        u8_tokens += count_tokens_with(
+            &scratch.index,
+            &scratch.index_scratch,
+            row,
+            &scratch.next_bytes,
+            &u8_single,
+        );
     }
     let u8_symbol_table_wire = 4 + scratch.next_slices.len() + scratch.next_bytes.len();
     let u8_payload_estimate = f64_to_usize((u8_tokens as f64) * eval_scale);

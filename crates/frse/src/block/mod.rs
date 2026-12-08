@@ -856,7 +856,6 @@ impl<'a> WholeDictionaryExport<'a> {
         let range_end = range.end as usize;
         let mut row_offset = range.start as usize;
         let mut out_offset = 0usize;
-        let mut group_buffer = [0u32; MINI_BLOCK_ROWS];
         while row_offset < range_end {
             let group_index = row_offset >> MINI_BLOCK_ROW_SHIFT;
             let lane = row_offset & MINI_BLOCK_ROW_MASK;
@@ -873,7 +872,6 @@ impl<'a> WholeDictionaryExport<'a> {
                 group_len,
                 lane,
                 &mut output[out_offset..out_offset + take],
-                &mut group_buffer,
             );
             row_offset += take;
             out_offset += take;
@@ -886,7 +884,7 @@ impl<'a> WholeDictionaryExport<'a> {
     }
 
     /// Unpacks the `out.len()` ids of group `group_index` (`group_len` rows) starting at `lane`.
-    /// A whole group unpacks straight into `out`; a partial one goes through `group_buffer`.
+    /// A whole group unpacks straight into `out`; a partial one goes through a stack buffer.
     #[inline]
     fn unpack_ids_range_group(
         &self,
@@ -894,7 +892,6 @@ impl<'a> WholeDictionaryExport<'a> {
         group_len: usize,
         lane: usize,
         out: &mut [u32],
-        group_buffer: &mut [u32; MINI_BLOCK_ROWS],
     ) {
         assert!(
             group_len <= MINI_BLOCK_ROWS,
@@ -923,12 +920,13 @@ impl<'a> WholeDictionaryExport<'a> {
                         chunk,
                     );
                 } else {
+                    let mut group_buffer = [0u32; MINI_BLOCK_ROWS];
                     self.ids.unpack_sparse_group(
                         group_index,
                         group_len,
                         base_id,
                         exception_mask,
-                        group_buffer,
+                        &mut group_buffer,
                     );
                     out.copy_from_slice(&group_buffer[lane..lane + out.len()]);
                 }
@@ -939,7 +937,9 @@ impl<'a> WholeDictionaryExport<'a> {
                 {
                     self.ids.unpack_group(group_index, MINI_BLOCK_ROWS, chunk);
                 } else {
-                    self.ids.unpack_group(group_index, group_len, group_buffer);
+                    let mut group_buffer = [0u32; MINI_BLOCK_ROWS];
+                    self.ids
+                        .unpack_group(group_index, group_len, &mut group_buffer);
                     out.copy_from_slice(&group_buffer[lane..lane + out.len()]);
                 }
             }

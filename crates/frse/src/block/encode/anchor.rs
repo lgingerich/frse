@@ -655,7 +655,7 @@ struct Stride8Anchors {
 fn encode_stride8_prefix_anchors<'a, R: RowSource<'a>>(rows: &R) -> Stride8Anchors {
     let row_count = rows.len();
     let anchor_count = row_count.div_ceil(STRIDE8_ROWS);
-    let mut anchor_data = Vec::new();
+    let mut anchor_data = Vec::with_capacity(anchor_count * 16 + DECODE_BUFFER_PADDING as usize);
     let mut anchor_offsets = Vec::with_capacity(anchor_count + 1);
     anchor_offsets.push(0u32);
     let mut prefix_lens = Vec::with_capacity(row_count);
@@ -668,17 +668,23 @@ fn encode_stride8_prefix_anchors<'a, R: RowSource<'a>>(rows: &R) -> Stride8Ancho
     for group_index in 0..anchor_count {
         let base_row = group_index * STRIDE8_ROWS;
         let end = (base_row + STRIDE8_ROWS).min(row_count);
-        let anchor: &[u8] = match (base_row..end).find_map(|row_index| rows.row_opt(row_index)) {
-            Some(row) => row,
+        let (anchor_row_index, anchor): (Option<usize>, &[u8]) = match (base_row..end)
+            .find_map(|row_index| rows.row_opt(row_index).map(|r| (row_index, r)))
+        {
+            Some((row_index, row)) => (Some(row_index), row),
             // An all-NULL 8-row group uses the empty anchor "".
-            None => &[],
+            None => (None, &[]),
         };
         anchor_data.extend_from_slice(anchor);
         anchor_offsets.push(narrow(anchor_data.len()));
         anchor_len_max = anchor_len_max.max(anchor.len());
 
         for row_index in base_row..end {
-            let Some(row) = rows.row_opt(row_index) else {
+            let Some(row) = (if anchor_row_index == Some(row_index) {
+                Some(anchor)
+            } else {
+                rows.row_opt(row_index)
+            }) else {
                 prefix_lens.push(0u16);
                 row_out_offsets.push(running_offset);
                 continue;
@@ -687,7 +693,11 @@ fn encode_stride8_prefix_anchors<'a, R: RowSource<'a>>(rows: &R) -> Stride8Ancho
             row_out_offsets.push(running_offset);
             // Prefix lengths are stored as `u16`. Clamping is lossless: a shorter shared
             // prefix is still a prefix, and the remaining bytes go to the residual.
-            let prefix_len = lcp_len(anchor, row).min(usize::from(u16::MAX));
+            let prefix_len = if anchor_row_index == Some(row_index) {
+                anchor.len().min(usize::from(u16::MAX))
+            } else {
+                lcp_len(anchor, row).min(usize::from(u16::MAX))
+            };
             prefix_lens.push(narrow(prefix_len));
             total_residual_bytes += row.len() - prefix_len;
         }

@@ -51,7 +51,16 @@ impl SeedDictionary {
         let _magic = reader.read_array::<4>()?;
         let symbol_table = SymbolTable::read_wire(&mut reader)?;
         reader.finish()?;
-        let fingerprint = symbol_table.fingerprint();
+        // `SymbolTable::read_wire` + `reader.finish()` validated that `&bytes[4..]` is canonical,
+        // so hash the contiguous slice directly instead of re-serializing every phrase.
+        let mut hasher = SipHasher24::with_frse_keys();
+        hasher.extend_bytes(&bytes[SEED_MAGIC.len()..]);
+        let fingerprint = hasher.finish();
+        debug_assert_eq!(
+            fingerprint,
+            symbol_table.fingerprint(),
+            "canonical wire bytes hash identically to SymbolTable::write_wire"
+        );
         Ok(Self {
             symbol_table: Arc::new(symbol_table),
             encoder: Arc::new(OnceLock::new()),

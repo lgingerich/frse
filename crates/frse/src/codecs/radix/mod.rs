@@ -11,8 +11,8 @@ mod encode;
 mod query;
 
 pub(crate) use decode::{
-    NibbleSimdRegisters, Radix64SimdRegisters, RadixSimdRegisters, SkeletonSimdRegisters,
-    decode_nibble16_scalar, decode_nibble16_simd, decode_radix64_scalar, decode_radix64_simd,
+    NibbleSimdRegisters, Radix64SimdRegisters, SkeletonSimdRegisters, decode_nibble16_scalar,
+    decode_nibble16_simd, decode_radix64_scalar, decode_radix64_simd,
 };
 pub(crate) use encode::{
     PforCounted, PforSizes, Radix4Candidate, Radix64Candidate, RadixEncoded, RadixSample,
@@ -145,14 +145,21 @@ impl<const N: usize> Alphabet<N> {
         out.extend_bytes(&self.digit_bytes);
     }
 
-    /// Validate `raw` (`raw.len() == N`) and return the count of leading pairwise-distinct digits
-    /// (`1..=N`), rejecting non-zero padding entries after the first duplicate.
-    fn validate_wire_slice(raw: &[u8]) -> Result<usize, CodecError> {
+    /// Validate `raw` (`raw.len() == N`) and return `(digits, byte_mask)` for the leading
+    /// pairwise-distinct digits (`1..=N`), rejecting non-zero padding entries after the first
+    /// duplicate.
+    fn validate_wire_slice(raw: &[u8]) -> Result<(usize, [u64; 4]), CodecError> {
         assert_eq!(raw.len(), N, "alphabet wire slice has exactly N bytes");
-        let mut seen = [false; 256];
+        let mut mask = [0u64; 4];
         let mut digits = 0usize;
-        while digits < N && !seen[usize::from(raw[digits])] {
-            seen[usize::from(raw[digits])] = true;
+        while digits < N {
+            let byte = raw[digits];
+            let bit = 1u64 << (byte & 63);
+            let word = &mut mask[usize::from(byte >> 6)];
+            if (*word & bit) != 0 {
+                break;
+            }
+            *word |= bit;
             digits += 1;
         }
         assert!(digits >= 1, "the first digit byte is never a duplicate");
@@ -161,17 +168,15 @@ impl<const N: usize> Alphabet<N> {
                 detail: "alphabet has non-zero entries after first duplicate",
             });
         }
-        Ok(digits)
+        Ok((digits, mask))
     }
 
-    /// Validate and borrow the canonical leading slice of distinct alphabet bytes directly from
-    /// `reader` with zero heap allocation.
-    pub(crate) fn read_wire_borrowed<'a>(
-        reader: &mut WireReader<'a>,
-    ) -> Result<&'a [u8], CodecError> {
+    /// Validate the canonical wire alphabet and return its 256-bit presence mask with zero heap
+    /// allocation.
+    pub(crate) fn read_wire_mask(reader: &mut WireReader<'_>) -> Result<[u64; 4], CodecError> {
         let raw = reader.read_bytes(N)?;
-        let digits = Self::validate_wire_slice(raw)?;
-        Ok(&raw[..digits])
+        let (_digits, mask) = Self::validate_wire_slice(raw)?;
+        Ok(mask)
     }
 
     pub(crate) fn read_wire(reader: &mut WireReader<'_>) -> Result<Self, CodecError> {

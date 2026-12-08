@@ -772,7 +772,17 @@ impl Radix4Candidate {
             });
         }
 
-        if sample.distinct_bytes <= 16
+        if sample.distinct_bytes == 16 {
+            // The sample already fills all 16 nibble slots, so an exact scan cannot discover any
+            // new byte; let `encode_with_pfor_exceptions` handle clean and PFOR-dirty rows in one
+            // pass.
+            return Some(Self::Nibble16 {
+                alphabet: Box::new(Alphabet16::from_mask(sample.byte_mask)),
+                all_fit: false,
+                nonempty_count: None,
+            });
+        }
+        if sample.distinct_bytes < 16
             && let Some(exact) = discover_nibble16_exact(sample.byte_mask, rows)
         {
             return Some(exact);
@@ -789,7 +799,7 @@ impl Radix4Candidate {
 }
 
 /// Exact full-block 4-bit alphabet scan: covers 100% of valid rows within `<= 16` distinct bytes
-/// while counting valid non-empty rows in the same pass.
+/// while counting valid non-empty rows in the same pass, stopping early once all 16 slots fill.
 fn discover_nibble16_exact<'a, R: RowSource<'a>>(
     sample_mask: [u64; 4],
     rows: &R,
@@ -806,8 +816,18 @@ fn discover_nibble16_exact<'a, R: RowSource<'a>>(
         for &byte in row {
             full_mask[usize::from(byte >> 6)] |= 1u64 << (byte & 63);
         }
-        if mask_popcount(full_mask) > 16 {
+        let pop = mask_popcount(full_mask);
+        if pop > 16 {
             return None;
+        }
+        if pop == 16 {
+            // All 16 nibble slots are full; let `encode_with_pfor_exceptions` verify remaining
+            // rows in one pass.
+            return Some(Radix4Candidate::Nibble16 {
+                alphabet: Box::new(Alphabet16::from_mask(full_mask)),
+                all_fit: false,
+                nonempty_count: None,
+            });
         }
     }
     Some(Radix4Candidate::Nibble16 {
