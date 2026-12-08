@@ -1,22 +1,17 @@
 //! ASCII case-insensitive bitmap filters (`eq`, `starts_with`, `ends_with`, `contains`).
 
 use super::contains::FramedRows;
+use super::prefix_suffix::{filter_ends_with_direct_symbol, filter_starts_with_direct_symbol};
 use super::whole_dictionary::broadcast_whole_dictionary_hits;
-use crate::block::{
-    BlockData, FrseBlock, PrefixFrame, PrefixIndex, ResidualData, raw_row_span, row_len,
-};
-use crate::codecs::symbol::{
-    SymbolStream, TokenVerdicts, VERDICT_SCRATCH, Verdict,
-    filter_contains_direct_symbol_ignore_ascii_case, scan_symbol_verdicts,
-    symbol_early_exit_ends_with_ignore_ascii_case, symbol_early_exit_starts_with_ignore_ascii_case,
-};
+use crate::block::{BlockData, FrseBlock, ResidualData, raw_row_span, row_len};
+use crate::codecs::symbol::{SymbolStream, filter_contains_direct_symbol_ignore_ascii_case};
 use crate::errors::RowError;
-use crate::util::bitmap::{ActiveRows, BITMAP_WORD_BITS, set_bit};
+use crate::util::bitmap::{ActiveRows, set_bit};
 use crate::util::bytes::{
     PreparedAsciiCiNeedle, ascii_ends_with_ignore_case, ascii_eq_ignore_case,
     ascii_starts_with_ignore_case,
 };
-use crate::util::scratch::{with_query_scratch, with_scratch};
+use crate::util::scratch::with_query_scratch;
 
 impl FrseBlock {
     /// Vectorized ASCII case-insensitive equality filter (`ILIKE` exact match) with compressed
@@ -134,47 +129,39 @@ impl FrseBlock {
             } => (prefix, row_out_offsets, residuals),
         };
         let prefix_len = prefix_needle.len();
-        if let Some(prefix_frame) = prefix
-            && self.filter_starts_with_ignore_ascii_case_prefix_dictionary(
-                prefix_frame,
-                row_out_offsets,
-                prefix_needle,
-                active_rows,
-                output_bitmap,
-            )
-        {
-            return Ok(());
-        }
-        if prefix.is_none()
-            && let ResidualData::Symbol {
-                symbol_table,
-                token_offsets,
-                payload,
-            } = residuals
-        {
-            filter_starts_with_ignore_ascii_case_symbol(
-                SymbolStream::new(symbol_table, token_offsets, payload),
-                row_out_offsets,
+        if let Some(prefix_frame) = prefix {
+            self.filter_starts_with_prefix::<true>(
+                super::PrefixFramed {
+                    prefix: prefix_frame,
+                    row_out_offsets,
+                    residuals,
+                },
                 prefix_needle,
                 active_rows,
                 output_bitmap,
             );
             return Ok(());
         }
-        if prefix.is_none() && matches!(residuals, ResidualData::Empty) {
-            // `prefix_needle` is non-empty here, so no empty row can start with it.
-            return Ok(());
-        }
-        if let Some(prefix_frame) = prefix
-            && self.filter_starts_with_ignore_ascii_case_stride8(
-                prefix_frame,
-                row_out_offsets,
-                prefix_needle,
-                active_rows,
-                output_bitmap,
-            )
-        {
-            return Ok(());
+        match residuals {
+            ResidualData::Empty => {
+                // `prefix_needle` is non-empty here, so no empty row can start with it.
+                return Ok(());
+            }
+            ResidualData::Symbol {
+                symbol_table,
+                token_offsets,
+                payload,
+            } => {
+                filter_starts_with_direct_symbol::<true>(
+                    SymbolStream::new(symbol_table, token_offsets, payload),
+                    row_out_offsets,
+                    prefix_needle,
+                    active_rows,
+                    output_bitmap,
+                );
+                return Ok(());
+            }
+            _ => {}
         }
         self.filter_predicate_rows(active_rows, prefix_len, output_bitmap, |row| {
             ascii_starts_with_ignore_case(row, prefix_needle)
@@ -236,28 +223,13 @@ impl FrseBlock {
                 );
                 return Ok(());
             }
-            with_scratch(&VERDICT_SCRATCH, |verdict_buffer| {
-                let verdicts = symbol_table
-                    .build_suffix_ignore_ascii_case_verdicts(suffix_needle, verdict_buffer);
-                if symbol_table.all_verdicts_rejected(verdicts) {
-                    return;
-                }
-                scan_symbol_verdicts(
-                    SymbolStream::new(symbol_table, token_offsets, payload),
-                    TokenVerdicts::last(verdicts),
-                    active_rows,
-                    output_bitmap,
-                    |row_index| (row_len(row_out_offsets, row_index) < suffix_len).then_some(false),
-                    |tokens| {
-                        symbol_early_exit_ends_with_ignore_ascii_case(
-                            symbol_table,
-                            payload,
-                            tokens,
-                            suffix_needle,
-                        )
-                    },
-                );
-            });
+            filter_ends_with_direct_symbol::<true>(
+                SymbolStream::new(symbol_table, token_offsets, payload),
+                row_out_offsets,
+                suffix_needle,
+                active_rows,
+                output_bitmap,
+            );
             return Ok(());
         }
         self.filter_predicate_rows(active_rows, suffix_len, output_bitmap, |row| {
@@ -343,184 +315,6 @@ impl FrseBlock {
         });
         Ok(())
     }
-
-    fn filter_starts_with_ignore_ascii_case_stride8(
-        &self,
-        prefix_frame: &PrefixFrame,
-        row_out_offsets: &[u32],
-        prefix_needle: &[u8],
-        active_rows: ActiveRows<'_>,
-        output_bitmap: &mut [u64],
-    ) -> bool {
-        let PrefixIndex::Stride8 { prefix_lens } = &prefix_frame.index else {
-            return false;
-        };
-        let needle_len = prefix_needle.len();
-        let BlockData::Framed { residuals, .. } = &self.data else {
-            unreachable!("Stride8Prefix filter only runs on Framed blocks");
-        };
-        super::scan_stride8_groups(
-            prefix_frame,
-            prefix_lens,
-            active_rows,
-            output_bitmap,
-            |anchor| {
-                anchor
-                    .iter()
-                    .zip(prefix_needle.iter())
-                    .take_while(|&(a, b)| a.eq_ignore_ascii_case(b))
-                    .count()
-            },
-            |&mut shared_ci, row_index, p_len| {
-                if p_len > shared_ci && shared_ci < needle_len {
-                    return false;
-                }
-                p_len >= needle_len
-                    || (row_len(row_out_offsets, row_index) >= needle_len
-                        && self.ascii_ci_residual_starts_with(
-                            residuals,
-                            row_out_offsets,
-                            row_index,
-                            prefix_needle,
-                            p_len,
-                        ))
-            },
-        );
-        true
-    }
-
-    /// `PrefixDictionary` ASCII case-insensitive prefix filter using a 256-entry anchor verdict
-    /// table. Returns `true` if `prefix_frame` is a `PrefixDictionary`, `false` otherwise.
-    fn filter_starts_with_ignore_ascii_case_prefix_dictionary(
-        &self,
-        prefix_frame: &PrefixFrame,
-        row_out_offsets: &[u32],
-        prefix_needle: &[u8],
-        active_rows: ActiveRows<'_>,
-        output_bitmap: &mut [u64],
-    ) -> bool {
-        let PrefixIndex::Dictionary { row_anchors } = &prefix_frame.index else {
-            return false;
-        };
-        let anchors = &prefix_frame.anchors;
-        let prefix_len = prefix_needle.len();
-        let Some(anchor_verdicts) =
-            build_prefix_dict_starts_with_ci_verdicts(anchors, prefix_needle)
-        else {
-            return true;
-        };
-        let residuals = match &self.data {
-            BlockData::Framed { residuals, .. } => residuals,
-            BlockData::WholeDictionary { .. } => {
-                unreachable!("PrefixDictionary filter only runs on Framed blocks")
-            }
-        };
-        let row_count = active_rows.row_count();
-        for (word_index, row_anchor_word) in row_anchors[..row_count]
-            .chunks(BITMAP_WORD_BITS)
-            .enumerate()
-        {
-            let active = active_rows.word(word_index);
-            if active == 0 {
-                continue;
-            }
-            let mut accept = 0u64;
-            let mut undecided = 0u64;
-            for (bit, &anchor) in row_anchor_word.iter().enumerate() {
-                let verdict = anchor_verdicts[usize::from(anchor)];
-                accept |= u64::from(verdict == Verdict::Accept) << bit;
-                undecided |= u64::from(verdict == Verdict::Undecided) << bit;
-            }
-            let mut bits = accept & active;
-            let mut pending = undecided & active;
-            let base_row = word_index * BITMAP_WORD_BITS;
-            while pending != 0 {
-                let bit = pending.trailing_zeros();
-                pending &= pending - 1;
-                let row_index = base_row + bit as usize;
-                if row_len(row_out_offsets, row_index) < prefix_len {
-                    continue;
-                }
-                let anchor_id = usize::from(row_anchors[row_index]);
-                if self.ascii_ci_residual_starts_with(
-                    residuals,
-                    row_out_offsets,
-                    row_index,
-                    prefix_needle,
-                    anchors.len_of(anchor_id),
-                ) {
-                    bits |= 1u64 << bit;
-                }
-            }
-            output_bitmap[word_index] = bits;
-        }
-        true
-    }
-
-    #[inline]
-    fn ascii_ci_residual_starts_with(
-        &self,
-        residuals: &ResidualData,
-        row_out_offsets: &[u32],
-        row_index: usize,
-        prefix_needle: &[u8],
-        anchor_len: usize,
-    ) -> bool {
-        let tail = &prefix_needle[anchor_len..];
-        match residuals {
-            ResidualData::Symbol {
-                symbol_table,
-                token_offsets,
-                payload,
-            } => symbol_early_exit_starts_with_ignore_ascii_case(
-                symbol_table,
-                payload,
-                token_offsets[row_index] as usize..token_offsets[row_index + 1] as usize,
-                tail,
-            ),
-            ResidualData::Raw {
-                byte_offsets,
-                payload,
-            } => {
-                let (start, end) =
-                    crate::block::raw_row_span(byte_offsets.as_deref(), row_out_offsets, row_index);
-                ascii_starts_with_ignore_case(&payload[start..end], tail)
-            }
-            _ => self.with_decoded_valid_row(row_index, |decoded| {
-                ascii_starts_with_ignore_case(decoded, prefix_needle)
-            }),
-        }
-    }
-}
-
-fn build_prefix_dict_starts_with_ci_verdicts(
-    anchors: &crate::block::AnchorTable<crate::block::Unsorted>,
-    prefix_needle: &[u8],
-) -> Option<[Verdict; 256]> {
-    let prefix_len = prefix_needle.len();
-    let mut anchor_verdicts = [Verdict::Reject; 256];
-    assert!(
-        anchors.count() <= anchor_verdicts.len(),
-        "a PrefixDictionary row stores its anchor id in one byte"
-    );
-    let mut any_possible = false;
-    for (anchor_index, slot) in anchor_verdicts.iter_mut().take(anchors.count()).enumerate() {
-        let anchor_slice = anchors.slice(anchor_index);
-        *slot = if anchor_slice.len() >= prefix_len {
-            if ascii_starts_with_ignore_case(anchor_slice, prefix_needle) {
-                any_possible = true;
-                Verdict::Accept
-            } else {
-                Verdict::Reject
-            }
-        } else if ascii_starts_with_ignore_case(prefix_needle, anchor_slice) {
-            any_possible = true;
-            Verdict::Undecided
-        } else {
-            Verdict::Reject
-        };
-    }
-    any_possible.then_some(anchor_verdicts)
 }
 
 /// `Direct` ASCII case-insensitive equality fast paths (`Symbol` and `Raw`). Returns `true` if
@@ -566,45 +360,6 @@ fn filter_eq_ignore_ascii_case_direct(
         }
         _ => false,
     }
-}
-
-/// `Direct` `Symbol` case-insensitive prefix filter: per-symbol first-token verdicts with
-/// early-exit token compare for undecided rows.
-fn filter_starts_with_ignore_ascii_case_symbol(
-    stream: SymbolStream<'_>,
-    row_out_offsets: &[u32],
-    prefix_needle: &[u8],
-    active_rows: ActiveRows<'_>,
-    output_bitmap: &mut [u64],
-) {
-    let SymbolStream {
-        symbol_table,
-        payload,
-        ..
-    } = stream;
-    let prefix_len = prefix_needle.len();
-    with_scratch(&VERDICT_SCRATCH, |verdict_buffer| {
-        let verdicts =
-            symbol_table.build_prefix_ignore_ascii_case_verdicts(prefix_needle, verdict_buffer);
-        if symbol_table.all_verdicts_rejected(verdicts) {
-            return;
-        }
-        scan_symbol_verdicts(
-            stream,
-            TokenVerdicts::first(verdicts),
-            active_rows,
-            output_bitmap,
-            |row_index| (row_len(row_out_offsets, row_index) < prefix_len).then_some(false),
-            |tokens| {
-                symbol_early_exit_starts_with_ignore_ascii_case(
-                    symbol_table,
-                    payload,
-                    tokens,
-                    prefix_needle,
-                )
-            },
-        );
-    });
 }
 
 #[cfg(test)]

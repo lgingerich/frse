@@ -14,11 +14,12 @@ use crate::codecs::radix::{
 };
 use crate::codecs::symbol::{
     SymbolStream, TokenVerdicts, VERDICT_SCRATCH, scan_symbol_verdicts,
-    symbol_early_exit_ends_with, symbol_early_exit_starts_with,
+    symbol_early_exit_ends_with, symbol_early_exit_ends_with_ignore_ascii_case,
+    symbol_early_exit_starts_with, symbol_early_exit_starts_with_ignore_ascii_case,
 };
 use crate::errors::RowError;
 use crate::util::bitmap::{ActiveRows, BITMAP_WORD_BITS, set_bit};
-use crate::util::bytes::{lcp_len, next_prefix_upper_bound};
+use crate::util::bytes::{ascii_starts_with_ignore_case, lcp_len, next_prefix_upper_bound};
 use crate::util::scratch::{with_query_scratch, with_scratch};
 
 impl FrseBlock {
@@ -77,7 +78,7 @@ impl FrseBlock {
             } => (prefix, row_out_offsets, residuals),
         };
         if let Some(prefix_frame) = prefix {
-            self.filter_starts_with_prefix(
+            self.filter_starts_with_prefix::<false>(
                 PrefixFramed {
                     prefix: prefix_frame,
                     row_out_offsets,
@@ -99,7 +100,7 @@ impl FrseBlock {
         Ok(())
     }
 
-    fn filter_starts_with_prefix(
+    pub(super) fn filter_starts_with_prefix<const IGNORE_ASCII_CASE: bool>(
         &self,
         framed: PrefixFramed<'_>,
         prefix_needle: &[u8],
@@ -108,7 +109,7 @@ impl FrseBlock {
     ) {
         match &framed.prefix.index {
             PrefixIndex::Stride8 { prefix_lens } => {
-                self.filter_starts_with_stride8(
+                self.filter_starts_with_stride8::<IGNORE_ASCII_CASE>(
                     framed,
                     prefix_lens,
                     prefix_needle,
@@ -117,7 +118,7 @@ impl FrseBlock {
                 );
             }
             PrefixIndex::Dictionary { row_anchors } => {
-                self.filter_starts_with_prefix_dictionary(
+                self.filter_starts_with_prefix_dictionary::<IGNORE_ASCII_CASE>(
                     framed,
                     row_anchors,
                     prefix_needle,
@@ -128,7 +129,7 @@ impl FrseBlock {
         }
     }
 
-    fn filter_starts_with_stride8(
+    fn filter_starts_with_stride8<const IGNORE_ASCII_CASE: bool>(
         &self,
         framed: PrefixFramed<'_>,
         prefix_lens: &[u16],
@@ -147,7 +148,15 @@ impl FrseBlock {
             active_rows,
             output_bitmap,
             |anchor_slice| {
-                let anchor_lcp = lcp_len(anchor_slice, prefix_needle);
+                let anchor_lcp = if IGNORE_ASCII_CASE {
+                    anchor_slice
+                        .iter()
+                        .zip(prefix_needle.iter())
+                        .take_while(|&(a, b)| a.eq_ignore_ascii_case(b))
+                        .count()
+                } else {
+                    lcp_len(anchor_slice, prefix_needle)
+                };
                 (anchor_lcp, anchor_lcp == prefix_needle.len())
             },
             |&mut (anchor_lcp, anchor_starts_with_needle), row_index, prefix_len| {
@@ -160,10 +169,11 @@ impl FrseBlock {
                     anchor_starts_with_needle
                 } else {
                     row_len(row_out_offsets, row_index) >= prefix_needle.len()
-                        && self.residual_starts_with(
+                        && self.residual_starts_with_inner::<IGNORE_ASCII_CASE>(
                             residuals,
                             row_out_offsets,
                             row_index,
+                            prefix_len,
                             &prefix_needle[prefix_len..],
                         )
                 }
@@ -171,7 +181,7 @@ impl FrseBlock {
         );
     }
 
-    fn filter_starts_with_prefix_dictionary(
+    fn filter_starts_with_prefix_dictionary<const IGNORE_ASCII_CASE: bool>(
         &self,
         framed: PrefixFramed<'_>,
         row_anchors: &[u8],
@@ -184,7 +194,8 @@ impl FrseBlock {
             row_out_offsets,
             residuals,
         } = framed;
-        let anchor_verdicts = filter_starts_with_prefix_verdicts(prefix_frame, prefix_needle);
+        let anchor_verdicts =
+            filter_starts_with_prefix_verdicts::<IGNORE_ASCII_CASE>(prefix_frame, prefix_needle);
         if anchor_verdicts[..prefix_frame.anchors.count()]
             .iter()
             .all(|&verdict| verdict == 0)
@@ -222,10 +233,11 @@ impl FrseBlock {
                     let prefix_len = prefix_frame
                         .anchors
                         .len_of(usize::from(row_anchors[row_index]));
-                    if self.residual_starts_with(
+                    if self.residual_starts_with_inner::<IGNORE_ASCII_CASE>(
                         residuals,
                         row_out_offsets,
                         row_index,
+                        prefix_len,
                         &prefix_needle[prefix_len..],
                     ) {
                         bits |= 1u64 << bit;
@@ -264,7 +276,7 @@ impl FrseBlock {
                 token_offsets,
                 payload,
             } => {
-                filter_starts_with_direct_symbol(
+                filter_starts_with_direct_symbol::<false>(
                     SymbolStream::new(symbol_table, token_offsets, payload),
                     row_out_offsets,
                     prefix_needle,
@@ -748,7 +760,7 @@ fn scan_skeleton_suffix_nibbles(
     });
 }
 
-fn filter_starts_with_direct_symbol(
+pub(super) fn filter_starts_with_direct_symbol<const IGNORE_ASCII_CASE: bool>(
     stream: SymbolStream<'_>,
     row_out_offsets: &[u32],
     prefix_needle: &[u8],
@@ -762,7 +774,11 @@ fn filter_starts_with_direct_symbol(
     } = stream;
     let needle_len = prefix_needle.len();
     with_scratch(&VERDICT_SCRATCH, |verdict_buffer| {
-        let verdicts = symbol_table.build_prefix_verdicts(prefix_needle, verdict_buffer);
+        let verdicts = if IGNORE_ASCII_CASE {
+            symbol_table.build_prefix_ignore_ascii_case_verdicts(prefix_needle, verdict_buffer)
+        } else {
+            symbol_table.build_prefix_verdicts(prefix_needle, verdict_buffer)
+        };
         if symbol_table.all_verdicts_rejected(verdicts) {
             return;
         }
@@ -772,12 +788,23 @@ fn filter_starts_with_direct_symbol(
             active_rows,
             output_bitmap,
             |row_index| (row_len(row_out_offsets, row_index) < needle_len).then_some(false),
-            |tokens| symbol_early_exit_starts_with(symbol_table, payload, tokens, prefix_needle),
+            |tokens| {
+                if IGNORE_ASCII_CASE {
+                    symbol_early_exit_starts_with_ignore_ascii_case(
+                        symbol_table,
+                        payload,
+                        tokens,
+                        prefix_needle,
+                    )
+                } else {
+                    symbol_early_exit_starts_with(symbol_table, payload, tokens, prefix_needle)
+                }
+            },
         );
     });
 }
 
-fn filter_ends_with_direct_symbol(
+pub(super) fn filter_ends_with_direct_symbol<const IGNORE_ASCII_CASE: bool>(
     stream: SymbolStream<'_>,
     row_out_offsets: &[u32],
     suffix_needle: &[u8],
@@ -791,7 +818,11 @@ fn filter_ends_with_direct_symbol(
     } = stream;
     let suffix_len = suffix_needle.len();
     with_scratch(&VERDICT_SCRATCH, |verdict_buffer| {
-        let verdicts = symbol_table.build_suffix_verdicts(suffix_needle, verdict_buffer);
+        let verdicts = if IGNORE_ASCII_CASE {
+            symbol_table.build_suffix_ignore_ascii_case_verdicts(suffix_needle, verdict_buffer)
+        } else {
+            symbol_table.build_suffix_verdicts(suffix_needle, verdict_buffer)
+        };
         if symbol_table.all_verdicts_rejected(verdicts) {
             return;
         }
@@ -801,7 +832,18 @@ fn filter_ends_with_direct_symbol(
             active_rows,
             output_bitmap,
             |row_index| (row_len(row_out_offsets, row_index) < suffix_len).then_some(false),
-            |tokens| symbol_early_exit_ends_with(symbol_table, payload, tokens, suffix_needle),
+            |tokens| {
+                if IGNORE_ASCII_CASE {
+                    symbol_early_exit_ends_with_ignore_ascii_case(
+                        symbol_table,
+                        payload,
+                        tokens,
+                        suffix_needle,
+                    )
+                } else {
+                    symbol_early_exit_ends_with(symbol_table, payload, tokens, suffix_needle)
+                }
+            },
         );
     });
 }
@@ -833,7 +875,7 @@ fn filter_ends_with_direct(
             token_offsets,
             payload,
         } => {
-            filter_ends_with_direct_symbol(
+            filter_ends_with_direct_symbol::<false>(
                 SymbolStream::new(symbol_table, token_offsets, payload),
                 row_out_offsets,
                 suffix_needle,
@@ -1034,7 +1076,7 @@ const STARTS_WITH_UNDECIDED: u8 = 2;
 
 /// Per-anchor `starts_with` verdict bits of a `PrefixDictionary` frame: `STARTS_WITH_ACCEPT`,
 /// `STARTS_WITH_UNDECIDED`, or 0 (no row of the anchor matches).
-fn filter_starts_with_prefix_verdicts(
+fn filter_starts_with_prefix_verdicts<const IGNORE_ASCII_CASE: bool>(
     prefix_frame: &PrefixFrame,
     prefix_needle: &[u8],
 ) -> [u8; 256] {
@@ -1050,15 +1092,19 @@ fn filter_starts_with_prefix_verdicts(
     {
         let anchor_slice = prefix_frame.anchors.slice(anchor_index);
         *slot = if anchor_slice.len() >= prefix_needle.len() {
-            if anchor_slice.starts_with(prefix_needle) {
-                STARTS_WITH_ACCEPT
+            let matches = if IGNORE_ASCII_CASE {
+                ascii_starts_with_ignore_case(anchor_slice, prefix_needle)
             } else {
-                0
-            }
-        } else if prefix_needle.starts_with(anchor_slice) {
-            STARTS_WITH_UNDECIDED
+                anchor_slice.starts_with(prefix_needle)
+            };
+            if matches { STARTS_WITH_ACCEPT } else { 0 }
         } else {
-            0
+            let matches = if IGNORE_ASCII_CASE {
+                ascii_starts_with_ignore_case(prefix_needle, anchor_slice)
+            } else {
+                prefix_needle.starts_with(anchor_slice)
+            };
+            if matches { STARTS_WITH_UNDECIDED } else { 0 }
         };
     }
     anchor_verdicts
