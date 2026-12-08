@@ -78,11 +78,14 @@ pub(crate) trait WireSink {
     /// Reserve 4 bytes for a little-endian `u32` that will be filled in later via
     /// [`Self::patch_u32_le`].
     ///
-    /// Returns `Some(pos)` on sinks that support random-access patching (such as `Vec<u8>`),
-    /// or `None` on streaming/counting sinks.
+    /// # Panics
+    ///
+    /// Panics on sinks that do not support random-access patching (counting sinks check
+    /// [`Self::is_counting`] first; streaming sinks like `SipHasher24` are only used for
+    /// flat writers such as `SymbolTable::write_wire`).
     #[inline]
-    fn reserve_u32_le(&mut self) -> Option<usize> {
-        None
+    fn reserve_u32_le(&mut self) -> usize {
+        unreachable!("reserve_u32_le is only valid on a patchable WireSink such as Vec<u8>");
     }
 
     /// Overwrite the 4-byte little-endian `u32` previously reserved at `pos` by
@@ -90,11 +93,10 @@ pub(crate) trait WireSink {
     ///
     /// # Panics
     ///
-    /// Panics on sinks that do not support patching (where [`Self::reserve_u32_le`] returns
-    /// `None`), or if `pos` is out of bounds.
+    /// Panics on sinks that do not support patching, or if `pos` is out of bounds.
     #[inline]
     fn patch_u32_le(&mut self, _pos: usize, _value: u32) {
-        unreachable!("patch_u32_le is only valid after reserve_u32_le returned Some(pos)");
+        unreachable!("patch_u32_le is only valid on a patchable WireSink such as Vec<u8>");
     }
 }
 
@@ -115,10 +117,10 @@ impl WireSink for Vec<u8> {
     }
 
     #[inline]
-    fn reserve_u32_le(&mut self) -> Option<usize> {
+    fn reserve_u32_le(&mut self) -> usize {
         let pos = self.len();
         self.extend_from_slice(&[0u8; size_of::<u32>()]);
-        Some(pos)
+        pos
     }
 
     #[inline]
@@ -815,9 +817,8 @@ pub(crate) fn write_packed_u32_lens(prefix_offsets: &[u32], out: &mut impl WireS
 /// Write `values` as one canonical packed array: nothing for zero values, one bare group for up to
 /// [`PACKED_GROUP_SIZE`] values, else the `payload_len` header and the groups.
 ///
-/// Patchable sinks (`Vec<u8>`) write all groups in a single pass and patch `payload_len`
-/// afterwards; counting sinks run only the sizing pass; non-patchable streaming sinks
-/// (`SipHasher24`) fall back to two passes when a `payload_len` header is required.
+/// Counting sinks run only the sizing pass; patchable sinks (`Vec<u8>`) write all groups in a
+/// single pass and patch `payload_len` afterwards.
 fn write_packed(values: &(impl PackedValues + ?Sized), out: &mut impl WireSink) {
     let count = values.count();
     if count == 0 {
@@ -842,35 +843,15 @@ fn write_packed(values: &(impl PackedValues + ?Sized), out: &mut impl WireSink) 
         write_packed_group(values.group(0..count, &mut scratch), out);
         return;
     }
-    if let Some(len_pos) = out.reserve_u32_le() {
-        let payload_start = out.written_bytes();
-        for range in group_ranges(count) {
-            write_packed_group(values.group(range, &mut scratch), out);
-        }
-        let payload_len = out.written_bytes() - payload_start;
-        let payload_len_u32 = u32::try_from(payload_len)
-            .expect("block limits keep a packed array payload under 4 GiB");
-        out.patch_u32_le(len_pos, payload_len_u32);
-        return;
-    }
-    let mut payload_len = 0usize;
-    for range in group_ranges(count) {
-        let group = values.group(range, &mut scratch);
-        payload_len += GroupStats::of(group).wire_len(group.len());
-    }
-    let start = out.written_bytes();
-    out.write_u32_le(
-        u32::try_from(payload_len).expect("block limits keep a packed array payload under 4 GiB"),
-    );
+    let len_pos = out.reserve_u32_le();
+    let payload_start = out.written_bytes();
     for range in group_ranges(count) {
         write_packed_group(values.group(range, &mut scratch), out);
     }
-    // Write-side pair of the reader's `payload_len` check.
-    assert_eq!(
-        out.written_bytes() - start,
-        (header_len + payload_len) as u64,
-        "a packed array is its length header plus exactly payload_len group bytes"
-    );
+    let payload_len = out.written_bytes() - payload_start;
+    let payload_len_u32 =
+        u32::try_from(payload_len).expect("block limits keep a packed array payload under 4 GiB");
+    out.patch_u32_le(len_pos, payload_len_u32);
 }
 
 /// Parsed single FOR mini-block group header and borrowed delta slice.
@@ -1905,9 +1886,7 @@ mod tests {
     }
 
     #[test]
-    fn write_packed_matches_counting_sink_and_siphasher() {
-        use crate::util::bytes::SipHasher24;
-
+    fn write_packed_matches_counting_sink() {
         let mut mixed_u32 = vec![0u32; 200];
         // Group 0: sparse (min=0)
         mixed_u32[5] = 4000;
@@ -1939,12 +1918,6 @@ mod tests {
             write_packed_u32_slice(values, &mut counter);
             assert_eq!(counter.written_bytes(), vec_out.len() as u64);
 
-            let mut direct_hash = SipHasher24::with_frse_keys();
-            write_packed_u32_slice(values, &mut direct_hash);
-            let mut vec_hash = SipHasher24::with_frse_keys();
-            vec_hash.write(&vec_out);
-            assert_eq!(direct_hash.finish(), vec_hash.finish());
-
             let mut reader = WireReader::new(&vec_out);
             let decoded = read_packed_u32_slice(&mut reader, values.len()).expect("roundtrip u32");
             assert_eq!(decoded, values);
@@ -1957,10 +1930,5 @@ mod tests {
         let mut u16_counter = CountingSink::default();
         write_packed_u16_slice(&u16_values, &mut u16_counter);
         assert_eq!(u16_counter.written_bytes(), u16_vec.len() as u64);
-        let mut u16_direct_hash = SipHasher24::with_frse_keys();
-        write_packed_u16_slice(&u16_values, &mut u16_direct_hash);
-        let mut u16_vec_hash = SipHasher24::with_frse_keys();
-        u16_vec_hash.write(&u16_vec);
-        assert_eq!(u16_direct_hash.finish(), u16_vec_hash.finish());
     }
 }

@@ -1541,14 +1541,7 @@ fn write_front_coded_cached_uncompressed<S>(
         out.skip_bytes(suffix_bytes);
         return;
     }
-    let reserved_or_expected = if let Some(len_pos) = out.reserve_u32_le() {
-        Err(len_pos)
-    } else {
-        let total_lcp = lcps.sum().expect(LCP_VALID) as usize;
-        let suffix_bytes = anchors.raw_data_len() - total_lcp;
-        out.write_u32_le(narrow(suffix_bytes));
-        Ok(suffix_bytes)
-    };
+    let len_pos = out.reserve_u32_le();
     let suffixes_start = out.written_bytes();
     out.extend_bytes(anchors.slice(0));
     let mut anchor_index = 1usize;
@@ -1564,13 +1557,7 @@ fn write_front_coded_cached_uncompressed<S>(
         "front-coding writes one suffix per anchor"
     );
     let written_suffix_bytes = out.written_bytes() - suffixes_start;
-    match reserved_or_expected {
-        Err(len_pos) => out.patch_u32_le(len_pos, narrow(written_suffix_bytes)),
-        Ok(expected_suffix_bytes) => assert_eq!(
-            written_suffix_bytes, expected_suffix_bytes as u64,
-            "the suffixes sum to the anchor bytes minus their shared LCP bytes"
-        ),
-    }
+    out.patch_u32_le(len_pos, narrow(written_suffix_bytes));
 }
 
 /// Validate that `WholeDictionary` anchors are strictly sorted in unsigned byte lexicographic
@@ -2568,10 +2555,9 @@ fn build_validated_residuals_skeleton(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::util::bytes::SipHasher24;
 
     #[test]
-    fn front_coded_cached_uncompressed_counting_vec_and_siphash_agree() {
+    fn front_coded_cached_uncompressed_counting_and_vec_agree() {
         let entries: Vec<String> = (0..150)
             .map(|i| format!("https://example.com/api/v1/resource/item-{i:04}"))
             .collect();
@@ -2599,12 +2585,6 @@ mod tests {
         let mut counter = CountingSink::default();
         write_front_coded_cached_uncompressed(&anchors, &lcp_wire, &mut counter);
         assert_eq!(counter.written_bytes(), vec_out.len() as u64);
-
-        let mut direct_hash = SipHasher24::with_frse_keys();
-        write_front_coded_cached_uncompressed(&anchors, &lcp_wire, &mut direct_hash);
-        let mut vec_hash = SipHasher24::with_frse_keys();
-        vec_hash.write(&vec_out);
-        assert_eq!(direct_hash.finish(), vec_hash.finish());
     }
 
     #[test]
