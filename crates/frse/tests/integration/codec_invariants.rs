@@ -336,6 +336,84 @@ fn codec_scratch_allocates_lazily_only_on_first_use() {
     assert!(format!("{scratch:?}").contains("prefix_decode_allocated: true"));
 }
 
+#[test]
+fn decoder_with_scratch_matches_tls_across_all_decode_methods() {
+    let codec = FrseCodec::default();
+    let dict_rows: Vec<&[u8]> = (0..128)
+        .map(|i| [b"US".as_slice(), b"DE", b"JP", b"FR"][i % 4])
+        .collect();
+    let urls = generate_column(Regime::SortedUrls, 64 * 1024);
+    let cases = [
+        (
+            codec.encode(&dict_rows).unwrap(),
+            AnchorMode::WholeDictionary,
+        ),
+        (
+            codec.encode(&urls.rows()).unwrap(),
+            AnchorMode::Stride8Prefix,
+        ),
+    ];
+    let mut scratch = CodecScratch::new();
+    for (block, expected_mode) in cases {
+        assert_eq!(block.anchor_mode(), expected_mode);
+        let n = block.row_count();
+        let (mut d_tls, mut o_tls, mut d_scr, mut o_scr) = (vec![], vec![], vec![], vec![]);
+        block.decode().all(&mut d_tls, &mut o_tls);
+        block
+            .decode()
+            .with_scratch(&mut scratch)
+            .all(&mut d_scr, &mut o_scr);
+        assert_eq!((&d_tls, &o_tls), (&d_scr, &o_scr));
+
+        let (mut buf, mut off) = (
+            vec![0u8; block.total_raw_bytes() as usize],
+            vec![0u32; n as usize + 1],
+        );
+        assert_eq!(
+            block
+                .decode()
+                .with_scratch(&mut scratch)
+                .all_into(&mut buf, &mut off)
+                .unwrap(),
+            block.total_raw_bytes()
+        );
+        assert_eq!((&buf, &off), (&d_tls, &o_tls));
+
+        let range = 7..(n - 5);
+        block
+            .decode()
+            .range(range.clone(), &mut d_tls, &mut o_tls)
+            .unwrap();
+        block
+            .decode()
+            .with_scratch(&mut scratch)
+            .range(range, &mut d_scr, &mut o_scr)
+            .unwrap();
+        assert_eq!((&d_tls, &o_tls), (&d_scr, &o_scr));
+
+        let ids: Vec<u32> = (0..n).step_by(3).rev().collect();
+        block
+            .decode()
+            .indices(&ids, &mut d_tls, &mut o_tls)
+            .unwrap();
+        block
+            .decode()
+            .with_scratch(&mut scratch)
+            .indices(&ids, &mut d_scr, &mut o_scr)
+            .unwrap();
+        assert_eq!((&d_tls, &o_tls), (&d_scr, &o_scr));
+
+        let mask = vec![0x5555_5555_5555_5555u64; (n as usize).div_ceil(64)];
+        block.decode().mask(&mask, &mut d_tls, &mut o_tls).unwrap();
+        block
+            .decode()
+            .with_scratch(&mut scratch)
+            .mask(&mask, &mut d_scr, &mut o_scr)
+            .unwrap();
+        assert_eq!((&d_tls, &o_tls), (&d_scr, &o_scr));
+    }
+}
+
 /// Helper: assert a filter bitmap matches a brute-force predicate on every row (and has no dirty
 /// trailing bits past `rows.len()`).
 fn assert_bitmap_matches(

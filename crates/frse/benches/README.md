@@ -47,3 +47,8 @@ cargo bench -p frse-arrow --bench arrow -- --block-kb 4
 # Run official_synth, queries, configs, and apis in sequence
 cargo bench --bench frse -- all
 ```
+
+## Planned Scenarios
+
+- **Pre-materialization filter pushdown cost across encodings (FRSE vs FSST vs OnPair vs Parquet/Arrow baselines):** Today Parquet (`arrow-rs`/`parquet`) and many columnar readers fully materialize string columns into Arrow arrays before evaluating filters and pruning rows. Proposals exist to push filters down directly into compressed/encoded data prior to materialization (not yet implemented in `arrow-rs`/`parquet`). Once/as that architecture is evaluated, a key tradeoff is how cheap vs. expensive pre-materialization filter pushdown actually is per encoding. Benchmark the end-to-end cost (filter evaluation + surviving-row materialization vs. full materialize-then-filter) across encodings (`FRSE`, `FSST`, `OnPair`, and Parquet baselines) across selectivity regimes and predicate types.
+

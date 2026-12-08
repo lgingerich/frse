@@ -21,14 +21,15 @@
 
 use std::sync::OnceLock;
 
-use super::wire::{HeaderFlags, IntegrityChecked, ParsedHeader, ReadOptions};
+use super::wire::{HeaderFlags, IntegrityChecked, ParsedHeader, ReadOptions, verify_external_seed};
 use super::{AnchorMode, FrseBlock, ResidualMode, WIRE_HEADER_BYTES};
 use crate::codecs::mini_block::MiniBlockIds;
 use crate::codecs::radix::{Alphabet16, Alphabet64, SkeletonTemplate};
 use crate::codecs::symbol::{SeedDictionary, SymbolTable};
 use crate::errors::{CodecError, RowError};
 use crate::util::bitmap::is_valid_bit;
-use crate::util::wire::{BorrowedPackedU32, WireReader};
+use crate::util::narrow;
+use crate::util::wire::{BorrowedPackedU32, PACKED_GROUP_SIZE, WireReader};
 
 /// Zero-copy borrowed view over a serialized `FRSE` block buffer (`&'a [u8]`) for `mmap` and
 /// cold-page caches (lower-level API).
@@ -188,7 +189,11 @@ impl<'a> FrseBlockRef<'a> {
             total_raw_bytes,
             has_checksum,
             external_seed_fingerprint,
-            seed: external_seed.cloned(),
+            seed: if flags.uses_external_seed {
+                external_seed.cloned()
+            } else {
+                None
+            },
             rows_max: options.rows_max,
             decoded_bytes_max: options.decoded_bytes_max,
             metadata,
@@ -214,14 +219,7 @@ impl<'a> FrseBlockRef<'a> {
             }
             return Ok(None);
         }
-        let expected_fingerprint = reader.read_u128_le()?;
-        let seed = external_seed.ok_or(CodecError::MissingExternalSeed)?;
-        if seed.fingerprint() != expected_fingerprint {
-            return Err(CodecError::SeedMismatch {
-                expected: expected_fingerprint,
-                actual: seed.fingerprint(),
-            });
-        }
+        let (_seed, expected_fingerprint) = verify_external_seed(reader, external_seed)?;
         Ok(Some(expected_fingerprint))
     }
 
@@ -258,7 +256,10 @@ impl<'a> FrseBlockRef<'a> {
     }
 
     /// Total uncompressed string payload size in bytes across all valid rows, computed directly
-    /// from the borrowed wire buffer with **zero block materialization and zero heap allocation**.
+    /// from the borrowed wire buffer with **zero block materialization** (zero heap allocation
+    /// for all non-`WholeDictionary` blocks and for `WholeDictionary` blocks with `<= 256`
+    /// anchors; larger `WholeDictionary` tables lazily index one `u32` byte offset per 64-anchor
+    /// group).
     ///
     /// Callers enforcing per-page or query-engine memory budgets (e.g. rejecting decompression
     /// bombs before calling [`BlockDecoder::all`](crate::BlockDecoder::all) or
@@ -292,13 +293,43 @@ impl<'a> FrseBlockRef<'a> {
             | BorrowedMetadata::DirectSkeleton { row_lens, .. }
             | BorrowedMetadata::PrefixFramed { row_lens } => return row_lens.sum(),
         };
+        const STACK_TABLE_MAX_ANCHORS: usize = 256;
+        const GROUP_CACHE_SLOTS: usize = 4;
+
+        let anchor_count = *anchor_count as usize;
         let mut reader = WireReader::new(mini_block_raw);
-        let total = MiniBlockIds::sum_wire_lengths(
-            &mut reader,
-            self.row_count as usize,
-            *anchor_count as usize,
-            |anchor_id| anchor_lens.get(anchor_id),
-        )?;
+        let total = if anchor_count <= STACK_TABLE_MAX_ANCHORS {
+            let mut len_table = [0u32; STACK_TABLE_MAX_ANCHORS];
+            anchor_lens.unpack_into(&mut len_table[..anchor_count])?;
+            MiniBlockIds::sum_wire_lengths(
+                &mut reader,
+                self.row_count as usize,
+                anchor_count,
+                |id| Ok(len_table[id]),
+            )?
+        } else {
+            // Direct-mapped 4-slot stack cache (1 KiB) of decoded 64-anchor length groups.
+            // `u32::MAX` is an impossible group index (`anchor_count <= u32::MAX` =>
+            // `group_index <= u32::MAX / 64 < u32::MAX`).
+            let mut cache_tags = [u32::MAX; GROUP_CACHE_SLOTS];
+            let mut cache_values = [[0u32; PACKED_GROUP_SIZE]; GROUP_CACHE_SLOTS];
+            MiniBlockIds::sum_wire_lengths(
+                &mut reader,
+                self.row_count as usize,
+                anchor_count,
+                |anchor_id| {
+                    let group_index = anchor_id / PACKED_GROUP_SIZE;
+                    let lane = anchor_id % PACKED_GROUP_SIZE;
+                    let slot = group_index & (GROUP_CACHE_SLOTS - 1);
+                    let tag: u32 = narrow(group_index);
+                    if cache_tags[slot] != tag {
+                        let _ = anchor_lens.unpack_group(group_index, &mut cache_values[slot])?;
+                        cache_tags[slot] = tag;
+                    }
+                    Ok(cache_values[slot][lane])
+                },
+            )?
+        };
         reader.finish()?;
         Ok(total)
     }
@@ -621,14 +652,14 @@ fn parse_prefix_borrowed_metadata<'a>(
     // reader position matters, because this view borrows nothing from them.
     match flags.residual_mode {
         ResidualMode::Nibble16 => {
-            let _ = Alphabet16::read_wire(&mut reader)?;
+            let _ = Alphabet16::read_wire_borrowed(&mut reader)?;
         }
         ResidualMode::SkeletonNibble16 => {
-            let _ = Alphabet16::read_wire(&mut reader)?;
-            let _ = SkeletonTemplate::read_wire(&mut reader)?;
+            let _ = Alphabet16::read_wire_borrowed(&mut reader)?;
+            SkeletonTemplate::skip_wire(&mut reader)?;
         }
         ResidualMode::Radix64 => {
-            let _ = Alphabet64::read_wire(&mut reader)?;
+            let _ = Alphabet64::read_wire_borrowed(&mut reader)?;
         }
         ResidualMode::Empty | ResidualMode::Symbol | ResidualMode::Raw => {}
     }
@@ -710,7 +741,7 @@ fn parse_direct_borrowed_metadata<'a>(
         ResidualMode::SkeletonNibble16 => {
             if flags.has_exceptions {
                 let _ = Alphabet16::read_wire_borrowed(&mut reader)?;
-                let _ = SkeletonTemplate::read_wire(&mut reader)?;
+                SkeletonTemplate::skip_wire(&mut reader)?;
                 let row_lens = BorrowedPackedU32::borrow(&mut reader, row_count)?;
                 BorrowedMetadata::DirectOpaque { row_lens }
             } else {
@@ -725,4 +756,61 @@ fn parse_direct_borrowed_metadata<'a>(
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::FrseCodec;
+
+    /// Verify `FrseBlockRef::total_raw_bytes()` matches `FrseBlock::total_raw_bytes()` on
+    /// `WholeDictionary` blocks both at/below the 256-anchor stack-table threshold and above it
+    /// (exercising the 4-slot decoded-group cache).
+    #[test]
+    fn whole_dictionary_total_raw_bytes_small_and_large_anchor_tables() {
+        let codec = FrseCodec::default();
+        for anchor_count in [100usize, 256, 257, 400] {
+            // Distinct strings of varying lengths (28..=59 bytes) repeated 12x so `WholeDictionary`
+            // is unambiguously chosen and anchor lengths span multiple bit-packed groups.
+            let anchors: Vec<String> = (0..anchor_count)
+                .map(|idx| {
+                    let pad = "x".repeat(idx % 32);
+                    format!("tenant-endpoint/{idx:04}/region/{pad}")
+                })
+                .collect();
+            let row_count = anchor_count * 12;
+            let rows: Vec<&[u8]> = (0..row_count)
+                .map(|row_idx| {
+                    // Mix sequential runs and strided jumps across groups to hit both cache hits
+                    // and evictions.
+                    let anchor_idx = if row_idx % 3 == 0 {
+                        (row_idx / 3) % anchor_count
+                    } else {
+                        (row_idx * 73) % anchor_count
+                    };
+                    anchors[anchor_idx].as_bytes()
+                })
+                .collect();
+
+            let block = codec.encode(&rows).expect("encode WholeDictionary");
+            assert_eq!(
+                block.anchor_mode(),
+                AnchorMode::WholeDictionary,
+                "anchor_count={anchor_count} should encode as WholeDictionary"
+            );
+            let wire = block.to_bytes();
+            let block_ref = FrseBlockRef::from_bytes_trusted(&wire, &ReadOptions::default())
+                .expect("open FrseBlockRef");
+            assert!(!block_ref.is_materialized());
+            assert_eq!(
+                block_ref.total_raw_bytes().expect("total_raw_bytes"),
+                block.total_raw_bytes(),
+                "total_raw_bytes mismatch for anchor_count={anchor_count}"
+            );
+            assert!(
+                !block_ref.is_materialized(),
+                "total_raw_bytes must not materialize the block"
+            );
+        }
+    }
 }

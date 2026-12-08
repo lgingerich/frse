@@ -34,7 +34,8 @@ impl<'a> BlockDecoder<'a> {
         }
     }
 
-    /// Reuse caller-owned `scratch` during bulk decoding instead of thread-local storage.
+    /// Reuse caller-owned `scratch` during decoding ([`Self::all`], [`Self::all_into`],
+    /// [`Self::range`], [`Self::indices`], and [`Self::mask`]) instead of thread-local storage.
     #[inline]
     #[must_use]
     pub const fn with_scratch(mut self, scratch: &'a mut CodecScratch) -> Self {
@@ -78,12 +79,13 @@ impl<'a> BlockDecoder<'a> {
     /// Returns [`CodecError::Row`] wrapping [`RowError::RangeOutOfBounds`] if `range` is inverted
     /// or exceeds `block.row_count()`.
     pub fn range(
-        &self,
+        &mut self,
         range: Range<u32>,
         output: &mut Vec<u8>,
         row_offsets: &mut Vec<u32>,
     ) -> Result<(), CodecError> {
-        self.block.decode_range_impl(range, output, row_offsets)
+        self.block
+            .decode_range_impl(range, output, row_offsets, self.scratch.as_deref_mut())
     }
 
     /// Gather-decode arbitrary `row_ids` (late materialization) into reusable flat `output` and
@@ -94,12 +96,13 @@ impl<'a> BlockDecoder<'a> {
     /// `>= block.row_count()`, or [`CodecError::OffsetOverflow`] if the gathered bytes exceed
     /// `u32::MAX`.
     pub fn indices(
-        &self,
+        &mut self,
         row_ids: &[u32],
         output: &mut Vec<u8>,
         row_offsets: &mut Vec<u32>,
     ) -> Result<(), CodecError> {
-        self.block.decode_indices_impl(row_ids, output, row_offsets)
+        self.block
+            .decode_indices_impl(row_ids, output, row_offsets, self.scratch.as_deref_mut())
     }
 
     /// Gather-decode all rows selected by a 64-bit LSB-first `selection_mask` (such as one
@@ -117,9 +120,12 @@ impl<'a> BlockDecoder<'a> {
         output: &mut Vec<u8>,
         row_offsets: &mut Vec<u32>,
     ) -> Result<(), CodecError> {
-        let scratch = self.scratch.as_mut().map(|slot| &mut slot.prefix_decode);
-        self.block
-            .decode_mask_impl(selection_mask, output, row_offsets, scratch)
+        self.block.decode_mask_impl(
+            selection_mask,
+            output,
+            row_offsets,
+            self.scratch.as_deref_mut(),
+        )
     }
 
     /// Copy the LSB-first validity bitmap for contiguous `range` into `output`.

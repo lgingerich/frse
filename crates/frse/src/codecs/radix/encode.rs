@@ -1,7 +1,7 @@
 //! Radix sample telemetry, alphabet/skeleton discovery, bit-packing encoders, and shared PFOR
 //! sparse exception collection.
 
-use super::{Alphabet, Alphabet16, Alphabet64, RadixExceptions, SkeletonTemplate};
+use super::{Alphabet, Alphabet16, Alphabet64, NO_DIGIT, RadixExceptions, SkeletonTemplate};
 use crate::config::RESIDUAL_PADDING_BYTES;
 use crate::util::bytes::{coprime_stride, mask_popcount};
 use crate::util::input::RowSource;
@@ -78,6 +78,103 @@ impl<const N: usize> Alphabet<N> {
     }
 }
 
+/// Zero-cost sink for [`encode_pfor_with_sink`], shared between full payload encoding
+/// ([`AllocatingPforSink`]) and zero-payload-allocation wire sizing ([`CountingPforSink`]).
+pub(crate) trait PforSink {
+    /// Current packed payload byte length.
+    fn payload_len(&self) -> usize;
+
+    /// Append one packed payload byte.
+    fn push_payload_byte(&mut self, byte: u8);
+
+    /// Roll back the payload to `len` when a row turns out to be a PFOR exception.
+    fn truncate_payload(&mut self, len: usize);
+
+    /// Record the current payload offset at the start of a row (no-op when counting).
+    fn push_row_offset(&mut self);
+
+    /// Append raw bytes of an exception row.
+    fn push_exception_bytes(&mut self, row: &[u8]);
+
+    /// Total raw exception bytes accumulated so far.
+    fn exception_data_bytes(&self) -> usize;
+}
+
+/// [`PforSink`] that materializes packed payloads, row offsets, and raw exception bytes.
+pub(crate) struct AllocatingPforSink {
+    byte_offsets: Vec<u32>,
+    payload: Vec<u8>,
+    exception_data: Vec<u8>,
+}
+
+impl PforSink for AllocatingPforSink {
+    #[inline(always)]
+    fn payload_len(&self) -> usize {
+        self.payload.len()
+    }
+
+    #[inline(always)]
+    fn push_payload_byte(&mut self, byte: u8) {
+        self.payload.push(byte);
+    }
+
+    #[inline(always)]
+    fn truncate_payload(&mut self, len: usize) {
+        self.payload.truncate(len);
+    }
+
+    #[inline(always)]
+    fn push_row_offset(&mut self) {
+        self.byte_offsets.push(narrow(self.payload.len()));
+    }
+
+    #[inline(always)]
+    fn push_exception_bytes(&mut self, row: &[u8]) {
+        self.exception_data.extend_from_slice(row);
+    }
+
+    #[inline(always)]
+    fn exception_data_bytes(&self) -> usize {
+        self.exception_data.len()
+    }
+}
+
+/// [`PforSink`] that counts exact payload and exception byte lengths without allocating payloads.
+pub(crate) struct CountingPforSink {
+    payload_bytes: u64,
+    exception_data_bytes: u64,
+}
+
+impl PforSink for CountingPforSink {
+    #[inline(always)]
+    fn payload_len(&self) -> usize {
+        u64_to_usize(self.payload_bytes)
+    }
+
+    #[inline(always)]
+    fn push_payload_byte(&mut self, _byte: u8) {
+        self.payload_bytes += 1;
+    }
+
+    #[inline(always)]
+    fn truncate_payload(&mut self, len: usize) {
+        self.payload_bytes = narrow(len);
+    }
+
+    #[inline(always)]
+    fn push_row_offset(&mut self) {}
+
+    #[inline(always)]
+    fn push_exception_bytes(&mut self, row: &[u8]) {
+        self.exception_data_bytes += narrow::<u64, _>(row.len());
+    }
+
+    #[inline(always)]
+    fn exception_data_bytes(&self) -> usize {
+        u64_to_usize(self.exception_data_bytes)
+    }
+}
+
 impl Alphabet16 {
     /// Pack bytes into 4-bit nibbles (2 chars -> 1 byte, 2.0x compression).
     #[inline]
@@ -92,6 +189,34 @@ impl Alphabet16 {
         if byte_index < source.len() {
             out.push(self.digit(source[byte_index]));
         }
+    }
+
+    /// Fused alphabet-check and 4-bit nibble pack into `sink`, looking up `inverse` once per byte
+    /// and rolling back `sink` only if a byte falls outside the alphabet.
+    #[inline]
+    pub(crate) fn try_encode_row(&self, source: &[u8], sink: &mut impl PforSink) -> bool {
+        let start_len = sink.payload_len();
+        let mut byte_index = 0usize;
+        while byte_index + 1 < source.len() {
+            let low_nibble = self.inverse[usize::from(source[byte_index])];
+            let high_nibble = self.inverse[usize::from(source[byte_index + 1])];
+            // Valid 4-bit digits are in `0..16`, so `low | high == NO_DIGIT` iff either is absent.
+            if (low_nibble | high_nibble) == NO_DIGIT {
+                sink.truncate_payload(start_len);
+                return false;
+            }
+            sink.push_payload_byte(low_nibble | (high_nibble << 4));
+            byte_index += 2;
+        }
+        if byte_index < source.len() {
+            let nibble = self.inverse[usize::from(source[byte_index])];
+            if nibble == NO_DIGIT {
+                sink.truncate_payload(start_len);
+                return false;
+            }
+            sink.push_payload_byte(nibble);
+        }
+        true
     }
 }
 
@@ -126,6 +251,54 @@ impl Alphabet64 {
             }
         }
     }
+
+    /// Fused alphabet-check and 6-bit triple pack into `sink`, looking up `inverse` once per byte
+    /// and rolling back `sink` only if a byte falls outside the alphabet.
+    #[inline]
+    pub(crate) fn try_encode_row(&self, source: &[u8], sink: &mut impl PforSink) -> bool {
+        let start_len = sink.payload_len();
+        let (chunks, remainder) = source.as_chunks::<4>();
+        for chunk in chunks {
+            let d0 = self.inverse[usize::from(chunk[0])];
+            let d1 = self.inverse[usize::from(chunk[1])];
+            let d2 = self.inverse[usize::from(chunk[2])];
+            let d3 = self.inverse[usize::from(chunk[3])];
+            // Valid 6-bit digits are in `0..64`, so their OR equals `NO_DIGIT` iff any is absent.
+            if (d0 | d1 | d2 | d3) == NO_DIGIT {
+                sink.truncate_payload(start_len);
+                return false;
+            }
+            let packed = u32::from(d0)
+                | (u32::from(d1) << 6)
+                | (u32::from(d2) << 12)
+                | (u32::from(d3) << 18);
+            sink.push_payload_byte((packed & 0xFF) as u8);
+            sink.push_payload_byte(((packed >> 8) & 0xFF) as u8);
+            sink.push_payload_byte(((packed >> 16) & 0xFF) as u8);
+        }
+        if !remainder.is_empty() {
+            let mut bit_buffer = 0u32;
+            let mut bits = 0u32;
+            for &byte in remainder {
+                let digit = self.inverse[usize::from(byte)];
+                if digit == NO_DIGIT {
+                    sink.truncate_payload(start_len);
+                    return false;
+                }
+                bit_buffer |= u32::from(digit) << bits;
+                bits += 6;
+                while bits >= 8 {
+                    sink.push_payload_byte((bit_buffer & 0xFF) as u8);
+                    bit_buffer >>= 8;
+                    bits -= 8;
+                }
+            }
+            if bits > 0 {
+                sink.push_payload_byte((bit_buffer & 0xFF) as u8);
+            }
+        }
+        true
+    }
 }
 
 impl SkeletonTemplate {
@@ -145,6 +318,50 @@ impl SkeletonTemplate {
         if variable_index < variable_len {
             out.push(alphabet.digit(row[usize::from(self.variable_positions[variable_index])]));
         }
+    }
+
+    /// Fused skeleton-check (length, constant delimiters, variable alphabet) and 4-bit nibble pack
+    /// into `sink`, looking up each byte once and rolling back `sink` only if a variable byte falls
+    /// outside `alphabet`.
+    #[inline]
+    pub(crate) fn try_encode_row(
+        &self,
+        row: &[u8],
+        alphabet: &Alphabet16,
+        sink: &mut impl PforSink,
+    ) -> bool {
+        if row.len() != usize::from(self.total_len) {
+            return false;
+        }
+        if !matches_constant_mask(row, &self.template_bytes, self.constant_mask) {
+            return false;
+        }
+        let start_len = sink.payload_len();
+        let variable_len = usize::from(self.variable_len);
+        let inverse = alphabet.inverse();
+        let mut variable_index = 0usize;
+        while variable_index + 1 < variable_len {
+            let low_nibble =
+                inverse[usize::from(row[usize::from(self.variable_positions[variable_index])])];
+            let high_nibble =
+                inverse[usize::from(row[usize::from(self.variable_positions[variable_index + 1])])];
+            if (low_nibble | high_nibble) == NO_DIGIT {
+                sink.truncate_payload(start_len);
+                return false;
+            }
+            sink.push_payload_byte(low_nibble | (high_nibble << 4));
+            variable_index += 2;
+        }
+        if variable_index < variable_len {
+            let nibble =
+                inverse[usize::from(row[usize::from(self.variable_positions[variable_index])])];
+            if nibble == NO_DIGIT {
+                sink.truncate_payload(start_len);
+                return false;
+            }
+            sink.push_payload_byte(nibble);
+        }
+        true
     }
 }
 
@@ -194,50 +411,72 @@ impl ExceptionBudget {
     }
 }
 
-/// Exact wire-byte check determining whether `Radix64` with `alphabet` fits within the PFOR
-/// exception budget and strictly beats `sizes.ceiling_bytes`, without allocating the payload.
+/// Exact wire-byte sizes of a radix encoding counted via [`CountingPforSink`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PforCounted {
+    pub(crate) payload_bytes: u64,
+    pub(crate) exception_wire_bytes: u64,
+}
+
+/// Output of the shared [`encode_pfor_with_sink`] driver.
+struct PforSinkResult<S> {
+    sink: S,
+    exception_ids: Vec<u32>,
+    exception_offsets: Vec<u32>,
+    exception_wire_bytes: u64,
+}
+
+/// Single source of truth for PFOR radix encoding and count-only wire sizing.
 ///
-/// Returns `true` exactly when [`encode_with_pfor_exceptions`] with the same `rows` and `sizes`
-/// (`payload_estimate` only presizes, so it is ignored here) returns `Some`. Only the exception
-/// row ids and offsets are collected (at most `valid_count / 16` entries) so their packed sizes
-/// are exact.
-pub(crate) fn radix64_beats_ceiling<'a, R: RowSource<'a>>(
+/// Both [`encode_with_pfor_exceptions`] and [`count_with_pfor_exceptions`] run this exact row
+/// loop, `ExceptionBudget`, exception id/offset accumulation, monotonic early-exit ceiling check,
+/// and `RadixExceptions::wire_len_of` calculation so sizing can never drift from encoding.
+fn encode_pfor_with_sink<'a, R: RowSource<'a>, S: PforSink>(
     rows: &R,
     sizes: &PforSizes,
-    alphabet: &Alphabet64,
-) -> bool {
+    mut sink: S,
+    mut try_encode_row: impl FnMut(&[u8], &mut S) -> bool,
+) -> Option<PforSinkResult<S>> {
+    let meta_bytes = u64_to_usize(sizes.meta_bytes);
+    let ceiling_bytes = u64_to_usize(sizes.ceiling_bytes);
+    if meta_bytes >= ceiling_bytes {
+        return None;
+    }
+    let body_ceiling = ceiling_bytes - meta_bytes;
     let budget = ExceptionBudget::new(rows, sizes.total_raw_bytes);
-    let mut payload_bytes = 0usize;
     let mut exception_ids = Vec::new();
     let mut exception_offsets = Vec::new();
-    let mut exception_data_bytes = 0usize;
 
     for row_index in 0..rows.len() {
-        if !rows.is_valid(row_index) {
+        sink.push_row_offset();
+        let Some(row) = rows.row_opt(row_index) else {
             continue;
-        }
-        let row = rows.row(row_index);
-        if alphabet.covers(row) {
-            // Cannot overflow: a row is at most `u32::MAX` bytes and `usize` is 64 bits.
-            payload_bytes += (row.len() * 6).div_ceil(8);
-        } else {
-            if !budget.admits(exception_ids.len(), exception_data_bytes, row.len()) {
-                return false;
+        };
+        if !try_encode_row(row, &mut sink) {
+            if !budget.admits(exception_ids.len(), sink.exception_data_bytes(), row.len()) {
+                return None;
             }
             if exception_offsets.is_empty() {
                 exception_offsets.push(0u32);
             }
             exception_ids.push(narrow(row_index));
-            exception_data_bytes += row.len();
-            exception_offsets.push(narrow(exception_data_bytes));
+            sink.push_exception_bytes(row);
+            exception_offsets.push(narrow(sink.exception_data_bytes()));
+        }
+        // `payload_len` and `exception_data_bytes` are monotonic and `RadixExceptions::wire_len_of`
+        // is always `>= exception_data_bytes`, so reaching `body_ceiling` rules out beating the
+        // ceiling.
+        if sink.payload_len() + sink.exception_data_bytes() >= body_ceiling {
+            return None;
         }
     }
+    sink.push_row_offset();
     assert!(
         narrow::<u64, _>(exception_ids.len()) <= budget.rows_max,
         "budget.admits caps the exception rows"
     );
     assert!(
-        narrow::<u64, _>(exception_data_bytes) <= budget.bytes_max,
+        narrow::<u64, _>(sink.exception_data_bytes()) <= budget.bytes_max,
         "budget.admits caps the exception bytes"
     );
     let exception_wire = if exception_ids.is_empty() {
@@ -247,9 +486,61 @@ pub(crate) fn radix64_beats_ceiling<'a, R: RowSource<'a>>(
         );
         0
     } else {
-        RadixExceptions::wire_len_of(&exception_ids, &exception_offsets, exception_data_bytes)
+        RadixExceptions::wire_len_of(
+            &exception_ids,
+            &exception_offsets,
+            sink.exception_data_bytes(),
+        )
     };
-    narrow::<u64, _>(payload_bytes + exception_wire) + sizes.meta_bytes < sizes.ceiling_bytes
+    if narrow::<u64, _>(sink.payload_len() + exception_wire) + sizes.meta_bytes
+        >= sizes.ceiling_bytes
+    {
+        return None;
+    }
+    Some(PforSinkResult {
+        sink,
+        exception_ids,
+        exception_offsets,
+        exception_wire_bytes: narrow(exception_wire),
+    })
+}
+
+/// Count exact payload and PFOR exception wire bytes without allocating the packed payload.
+///
+/// Returns `Some` iff [`encode_with_pfor_exceptions`] with the same `rows`, `sizes`, and
+/// `try_encode_row` returns `Some`.
+pub(crate) fn count_with_pfor_exceptions<'a, R: RowSource<'a>>(
+    rows: &R,
+    sizes: &PforSizes,
+    try_encode_row: impl FnMut(&[u8], &mut CountingPforSink) -> bool,
+) -> Option<PforCounted> {
+    let result = encode_pfor_with_sink(
+        rows,
+        sizes,
+        CountingPforSink {
+            payload_bytes: 0,
+            exception_data_bytes: 0,
+        },
+        try_encode_row,
+    )?;
+    Some(PforCounted {
+        payload_bytes: result.sink.payload_bytes,
+        exception_wire_bytes: result.exception_wire_bytes,
+    })
+}
+
+/// Exact wire-byte check determining whether `Radix64` with `alphabet` fits within the PFOR
+/// exception budget and strictly beats `sizes.ceiling_bytes`, without allocating the payload.
+///
+/// Returns `true` iff [`encode_with_pfor_exceptions`] with the same `rows` and `sizes`
+/// (`payload_estimate` only presizes, so it is ignored here) returns `Some`.
+pub(crate) fn radix64_beats_ceiling<'a, R: RowSource<'a>>(
+    rows: &R,
+    sizes: &PforSizes,
+    alphabet: &Alphabet64,
+) -> bool {
+    count_with_pfor_exceptions(rows, sizes, |row, sink| alphabet.try_encode_row(row, sink))
+        .is_some()
 }
 
 /// Encode `rows` into a uniform radix payload with optional PFOR sparse exceptions.
@@ -262,51 +553,28 @@ pub(crate) fn radix64_beats_ceiling<'a, R: RowSource<'a>>(
 pub(crate) fn encode_with_pfor_exceptions<'a, R: RowSource<'a>>(
     rows: &R,
     sizes: &PforSizes,
-    matches: impl Fn(&[u8]) -> bool,
-    encode_row: impl Fn(&[u8], &mut Vec<u8>),
+    try_encode_row: impl FnMut(&[u8], &mut AllocatingPforSink) -> bool,
 ) -> Option<RadixEncoded> {
-    let budget = ExceptionBudget::new(rows, sizes.total_raw_bytes);
-
-    let mut byte_offsets = Vec::with_capacity(rows.len() + 1);
-    let mut payload =
-        Vec::with_capacity(u64_to_usize(sizes.payload_estimate) + RESIDUAL_PADDING_BYTES);
-    let mut exception_ids = Vec::new();
-    let mut exception_offsets = Vec::new();
-    let mut exception_data = Vec::new();
-
-    for row_index in 0..rows.len() {
-        byte_offsets.push(narrow(payload.len()));
-        if !rows.is_valid(row_index) {
-            continue;
-        }
-        let row = rows.row(row_index);
-        if matches(row) {
-            encode_row(row, &mut payload);
-        } else {
-            if !budget.admits(exception_ids.len(), exception_data.len(), row.len()) {
-                return None;
-            }
-            if exception_offsets.is_empty() {
-                exception_offsets.push(0u32);
-            }
-            exception_ids.push(narrow(row_index));
-            exception_data.extend_from_slice(row);
-            exception_offsets.push(narrow(exception_data.len()));
-        }
-    }
-    byte_offsets.push(narrow(payload.len()));
+    let sink = AllocatingPforSink {
+        byte_offsets: Vec::with_capacity(rows.len() + 1),
+        payload: Vec::with_capacity(u64_to_usize(sizes.payload_estimate) + RESIDUAL_PADDING_BYTES),
+        exception_data: Vec::new(),
+    };
+    let PforSinkResult {
+        sink:
+            AllocatingPforSink {
+                byte_offsets,
+                mut payload,
+                mut exception_data,
+            },
+        mut exception_ids,
+        mut exception_offsets,
+        ..
+    } = encode_pfor_with_sink(rows, sizes, sink, try_encode_row)?;
     assert_eq!(
         byte_offsets.len(),
         rows.len() + 1,
         "one payload offset per row plus the end"
-    );
-    assert!(
-        narrow::<u64, _>(exception_ids.len()) <= budget.rows_max,
-        "budget.admits caps the exception rows"
-    );
-    assert!(
-        narrow::<u64, _>(exception_data.len()) <= budget.bytes_max,
-        "budget.admits caps the exception bytes"
     );
 
     let exceptions = if exception_ids.is_empty() {
@@ -321,11 +589,6 @@ pub(crate) fn encode_with_pfor_exceptions<'a, R: RowSource<'a>>(
             exception_data,
         )))
     };
-    let exception_wire = exceptions.as_deref().map_or(0, RadixExceptions::wire_len);
-    let wire_bytes: u64 = narrow(payload.len() + exception_wire);
-    if wire_bytes + sizes.meta_bytes >= sizes.ceiling_bytes {
-        return None;
-    }
     payload.resize(payload.len() + RESIDUAL_PADDING_BYTES, 0);
     shrink_if_oversized(&mut payload);
     Some(RadixEncoded {
@@ -384,13 +647,8 @@ impl<'a> RadixSample<'a> {
         let mut byte_mask = [0u64; 4];
         let mut length_histogram = [0u16; 65];
         for row_index in (0..rows.len()).step_by(step) {
-            if rows.is_valid(row_index) {
-                push_sample(
-                    rows.row(row_index),
-                    &mut sample_rows,
-                    &mut length_histogram,
-                    &mut byte_mask,
-                );
+            if let Some(row) = rows.row_opt(row_index) {
+                push_sample(row, &mut sample_rows, &mut length_histogram, &mut byte_mask);
             }
         }
         // On very sparse-valid blocks (>90% NULLs), the strided pass may hit mostly NULLs; fall
@@ -405,16 +663,11 @@ impl<'a> RadixSample<'a> {
             let valid_step = coprime_stride(valid_count / sample_target);
             let mut seen_valid = 0usize;
             for row_index in 0..rows.len() {
-                if !rows.is_valid(row_index) {
+                let Some(row) = rows.row_opt(row_index) else {
                     continue;
-                }
+                };
                 if seen_valid.is_multiple_of(valid_step) {
-                    push_sample(
-                        rows.row(row_index),
-                        &mut sample_rows,
-                        &mut length_histogram,
-                        &mut byte_mask,
-                    );
+                    push_sample(row, &mut sample_rows, &mut length_histogram, &mut byte_mask);
                     if sample_rows.len() >= sample_target {
                         break;
                     }
@@ -459,6 +712,11 @@ pub(crate) enum Radix4Candidate {
     },
     Nibble16 {
         alphabet: Box<Alphabet16>,
+        /// True iff the exact full-block scan confirmed every valid row fits `alphabet`.
+        all_fit: bool,
+        /// Exact count of valid non-empty rows collected during the exact full-block scan,
+        /// avoiding a second scan in `try_encode_radix4`.
+        nonempty_count: Option<u32>,
     },
 }
 
@@ -514,54 +772,71 @@ impl Radix4Candidate {
             });
         }
 
-        if sample.distinct_bytes <= 16 {
-            // Fast exact path: try to cover 100% of valid rows within <= 16 bytes so clean blocks
-            // get zero exceptions even when a rare alphabet digit was absent from the sample.
-            let mut full_mask = sample.byte_mask;
-            let mut all_fit = true;
-            for row_index in 0..rows.len() {
-                if !rows.is_valid(row_index) {
-                    continue;
-                }
-                for &byte in rows.row(row_index) {
-                    full_mask[usize::from(byte >> 6)] |= 1u64 << (byte & 63);
-                }
-                if mask_popcount(full_mask) > 16 {
-                    all_fit = false;
-                    break;
-                }
-            }
-            if all_fit {
-                return Some(Self::Nibble16 {
-                    alphabet: Box::new(Alphabet16::from_mask(full_mask)),
-                });
-            }
+        if sample.distinct_bytes <= 16
+            && let Some(exact) = discover_nibble16_exact(sample.byte_mask, rows)
+        {
+            return Some(exact);
         }
 
         // Dirty-column PFOR fallback (17..=48 distinct sample bytes, or a clean sample with rare
         // dirty rows): take top-16 bytes from the sample and require >= 95% valid-row coverage.
         if sample.distinct_bytes <= RADIX4_DISTINCT_BYTES_MAX && valid_count >= PFOR_ROWS_DIVISOR {
-            let mut counts = [0u32; 256];
-            for &row in &sample.rows {
-                for &byte in row {
-                    counts[usize::from(byte)] += 1;
-                }
-            }
-            let alphabet = Alphabet16::from_mask(top_k_mask::<16>(&counts));
-            let covered = sample
-                .rows
-                .iter()
-                .filter(|&&row| alphabet.covers(row))
-                .count();
-            if covered * 100 >= sample_count * PFOR_COVERAGE_PERCENT_MIN {
-                return Some(Self::Nibble16 {
-                    alphabet: Box::new(alphabet),
-                });
-            }
+            return discover_nibble16_pfor(&sample.rows);
         }
 
         None
     }
+}
+
+/// Exact full-block 4-bit alphabet scan: covers 100% of valid rows within `<= 16` distinct bytes
+/// while counting valid non-empty rows in the same pass.
+fn discover_nibble16_exact<'a, R: RowSource<'a>>(
+    sample_mask: [u64; 4],
+    rows: &R,
+) -> Option<Radix4Candidate> {
+    let mut full_mask = sample_mask;
+    let mut nonempty_count = 0u32;
+    for row_index in 0..rows.len() {
+        let Some(row) = rows.row_opt(row_index) else {
+            continue;
+        };
+        if !row.is_empty() {
+            nonempty_count += 1;
+        }
+        for &byte in row {
+            full_mask[usize::from(byte >> 6)] |= 1u64 << (byte & 63);
+        }
+        if mask_popcount(full_mask) > 16 {
+            return None;
+        }
+    }
+    Some(Radix4Candidate::Nibble16 {
+        alphabet: Box::new(Alphabet16::from_mask(full_mask)),
+        all_fit: true,
+        nonempty_count: Some(nonempty_count),
+    })
+}
+
+/// Top-16 PFOR fallback candidate on a sample with `<= RADIX4_DISTINCT_BYTES_MAX` distinct bytes.
+fn discover_nibble16_pfor(sample_rows: &[&[u8]]) -> Option<Radix4Candidate> {
+    let mut counts = [0u32; 256];
+    for &row in sample_rows {
+        for &byte in row {
+            counts[usize::from(byte)] += 1;
+        }
+    }
+    let alphabet = Alphabet16::from_mask(top_k_mask::<16>(&counts));
+    let covered = sample_rows
+        .iter()
+        .filter(|&&row| alphabet.covers(row))
+        .count();
+    (covered * 100 >= sample_rows.len() * PFOR_COVERAGE_PERCENT_MIN).then(|| {
+        Radix4Candidate::Nibble16 {
+            alphabet: Box::new(alphabet),
+            all_fit: false,
+            nonempty_count: None,
+        }
+    })
 }
 
 /// Sample-only `Radix64` discovery (zero full-block byte scan).
@@ -648,11 +923,11 @@ pub(crate) fn refine_radix64_alphabet<'a, R: RowSource<'a>>(
     }
     let mut full_mask = candidate.sample_mask;
     for row_index in 0..rows.len() {
-        if !rows.is_valid(row_index) {
+        let Some(row) = rows.row_opt(row_index) else {
             continue;
-        }
+        };
         let mut next_mask = full_mask;
-        for &byte in rows.row(row_index) {
+        for &byte in row {
             next_mask[usize::from(byte >> 6)] |= 1u64 << (byte & 63);
         }
         if mask_popcount(next_mask) <= 64 {
@@ -697,10 +972,9 @@ fn absorb_skeleton_variable_bytes<'a, R: RowSource<'a>>(
     let mut outliers = 0usize;
     let variable_positions = &skeleton.variable_positions[..usize::from(skeleton.variable_len)];
     for row_index in 0..rows.len() {
-        if !rows.is_valid(row_index) {
+        let Some(row) = rows.row_opt(row_index) else {
             continue;
-        }
-        let row = rows.row(row_index);
+        };
         if row.len() != len
             || !matches_constant_mask(row, &skeleton.template_bytes, skeleton.constant_mask)
         {

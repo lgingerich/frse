@@ -77,37 +77,25 @@ impl FrseBlock {
             return Err(RowError::buffer_too_small(total_raw as u64).into());
         }
         let offsets_slice = &mut row_offsets[..need_offsets];
-        let padded_len = total_raw.checked_add(DECODE_BUFFER_PADDING as usize);
-        if let Some(need_padded) = padded_len
+        if let Some((row_out_offsets, payload)) = self.direct_raw_parts() {
+            offsets_slice.copy_from_slice(row_out_offsets);
+            output[..total_raw].copy_from_slice(&payload[..total_raw]);
+            return Ok(self.total_raw_bytes);
+        }
+        if let Some(need_padded) = total_raw.checked_add(DECODE_BUFFER_PADDING as usize)
             && output.len() >= need_padded
         {
             let mut saved_tail = [0u8; DECODE_BUFFER_PADDING as usize];
             saved_tail.copy_from_slice(&output[total_raw..need_padded]);
-            self.decode_all_into_padded(&mut output[..need_padded], offsets_slice, prefix_scratch);
+            self.decode_all_into_slice(&mut output[..need_padded], offsets_slice, prefix_scratch);
             output[total_raw..need_padded].copy_from_slice(&saved_tail);
-            return Ok(self.total_raw_bytes);
+        } else {
+            self.decode_all_into_slice(&mut output[..total_raw], offsets_slice, prefix_scratch);
         }
-        let need_padded = padded_len.ok_or(CodecError::LimitExceeded {
-            detail: "decoded output buffer length overflow",
-        })?;
-        crate::util::scratch::with_query_scratch(
-            |scratch| &scratch.batch_bytes,
-            |padded_buffer| {
-                if padded_buffer.len() < need_padded {
-                    padded_buffer.resize(need_padded, 0);
-                }
-                self.decode_all_into_padded(
-                    &mut padded_buffer[..need_padded],
-                    offsets_slice,
-                    prefix_scratch,
-                );
-                output[..total_raw].copy_from_slice(&padded_buffer[..total_raw]);
-            },
-        );
         Ok(self.total_raw_bytes)
     }
 
-    fn decode_all_into_padded(
+    fn decode_all_into_slice(
         &self,
         out_slice: &mut [u8],
         offsets_slice: &mut [u32],
@@ -120,24 +108,12 @@ impl FrseBlock {
                 ids,
                 group_out_offsets,
             } => {
-                offsets_slice[row_count] = self.total_raw_bytes;
-                let rows = WholeDictionaryRows {
+                self.decode_whole_dictionary_into(
                     anchors,
                     ids,
                     group_out_offsets,
-                    row_count: self.row_count,
-                };
-                let written = dispatch!(Level::new(), simd => {
-                    whole_dictionary::decode_whole_dictionary_simd(
-                        simd,
-                        rows,
-                        out_slice,
-                        &mut offsets_slice[..row_count],
-                    )
-                });
-                assert_eq!(
-                    written, self.total_raw_bytes as usize,
-                    "WholeDictionary rows decode to the block's raw byte total"
+                    out_slice,
+                    offsets_slice,
                 );
             }
             BlockData::Framed {
@@ -154,12 +130,71 @@ impl FrseBlock {
                     prefix.as_ref(),
                     row_out_offsets,
                     residuals,
-                    row_count,
+                    0..row_count,
                     out_slice,
                     prefix_scratch,
                 );
             }
         }
+    }
+
+    fn decode_whole_dictionary_into(
+        &self,
+        anchors: &AnchorTable<Sorted>,
+        ids: &MiniBlockIds,
+        group_out_offsets: &[u32],
+        out_slice: &mut [u8],
+        offsets_slice: &mut [u32],
+    ) {
+        let row_count = self.row_count as usize;
+        offsets_slice[row_count] = self.total_raw_bytes;
+        let rows = WholeDictionaryRows {
+            anchors,
+            ids,
+            group_out_offsets,
+            row_count: self.row_count,
+        };
+        let written = dispatch!(Level::new(), simd => {
+            whole_dictionary::decode_whole_dictionary_simd(
+                simd,
+                rows,
+                0..ids.group_count(),
+                0,
+                out_slice,
+                &mut offsets_slice[..row_count],
+            )
+        });
+        assert_eq!(
+            written, self.total_raw_bytes as usize,
+            "WholeDictionary rows decode to the block's raw byte total"
+        );
+    }
+
+    /// Returns `(row_out_offsets, payload)` when this block is `Direct + Raw`, asserting its
+    /// contiguous layout invariants once.
+    #[inline(always)]
+    fn direct_raw_parts(&self) -> Option<(&[u32], &[u8])> {
+        let BlockData::Framed {
+            prefix: None,
+            row_out_offsets,
+            residuals:
+                ResidualData::Raw {
+                    byte_offsets,
+                    payload,
+                },
+        } = &self.data
+        else {
+            return None;
+        };
+        assert!(
+            byte_offsets.is_none(),
+            "Direct Raw rows are stored back to back, so row_out_offsets index the payload"
+        );
+        assert_eq!(
+            row_out_offsets[self.row_count as usize], self.total_raw_bytes,
+            "encode and parse both take the raw byte total from the last row offset"
+        );
+        Some((row_out_offsets, payload))
     }
 
     pub(super) fn decode_all_impl(
@@ -174,15 +209,56 @@ impl FrseBlock {
             row_offsets.push(0);
             return;
         }
+        let total_raw = self.total_raw_bytes as usize;
+        if let Some((row_out_offsets, payload)) = self.direct_raw_parts() {
+            output.clear();
+            output.extend_from_slice(&payload[..total_raw]);
+            row_offsets.clear();
+            row_offsets.extend_from_slice(row_out_offsets);
+            return;
+        }
         // Cannot overflow: `u32` totals plus padding fit in a 64-bit `usize` (`config.rs`).
-        let needed_bytes = self.total_raw_bytes as usize + DECODE_BUFFER_PADDING as usize;
-        let needed_offsets = self.row_count as usize + 1;
+        let needed_bytes = total_raw + DECODE_BUFFER_PADDING as usize;
         if output.len() < needed_bytes {
             output.resize(needed_bytes, 0);
         }
-        row_offsets.resize(needed_offsets, 0);
-        self.decode_all_into_padded(&mut output[..needed_bytes], row_offsets, prefix_scratch);
-        output.truncate(self.total_raw_bytes as usize);
+        match &self.data {
+            BlockData::Framed {
+                prefix,
+                row_out_offsets,
+                residuals,
+            } => {
+                assert_eq!(
+                    row_out_offsets[self.row_count as usize], self.total_raw_bytes,
+                    "encode and parse both take the raw byte total from the last row offset"
+                );
+                row_offsets.clear();
+                row_offsets.extend_from_slice(row_out_offsets);
+                framed::decode_framed(
+                    prefix.as_ref(),
+                    row_out_offsets,
+                    residuals,
+                    0..self.row_count as usize,
+                    &mut output[..needed_bytes],
+                    prefix_scratch,
+                );
+            }
+            BlockData::WholeDictionary {
+                anchors,
+                ids,
+                group_out_offsets,
+            } => {
+                row_offsets.resize(self.row_count as usize + 1, 0);
+                self.decode_whole_dictionary_into(
+                    anchors,
+                    ids,
+                    group_out_offsets,
+                    &mut output[..needed_bytes],
+                    row_offsets,
+                );
+            }
+        }
+        output.truncate(total_raw);
     }
 
     // ============================================================================================
@@ -306,24 +382,30 @@ impl FrseBlock {
             return Ok(None);
         }
         let row_index = row_id as usize;
-        let total_len = self.row_byte_len(row_index);
-        if output.len() < total_len {
-            return Err(RowError::buffer_too_small(total_len as u64));
-        }
-        if total_len == 0 {
-            return Ok(Some(0));
-        }
-
         match &self.data {
             BlockData::WholeDictionary { anchors, ids, .. } => {
                 let anchor_bytes = anchors.slice(ids.get(row_index) as usize);
-                output[..total_len].copy_from_slice(anchor_bytes);
+                let total_len = anchor_bytes.len();
+                if output.len() < total_len {
+                    return Err(RowError::buffer_too_small(total_len as u64));
+                }
+                if total_len > 0 {
+                    output[..total_len].copy_from_slice(anchor_bytes);
+                }
+                Ok(Some(narrow(total_len)))
             }
             BlockData::Framed {
                 prefix,
                 row_out_offsets,
                 residuals,
             } => {
+                let total_len = row_len(row_out_offsets, row_index);
+                if output.len() < total_len {
+                    return Err(RowError::buffer_too_small(total_len as u64));
+                }
+                if total_len == 0 {
+                    return Ok(Some(0));
+                }
                 let prefix_len = prefix.as_ref().map_or(0, |frame| {
                     let (prefix_bytes, prefix_len) = frame.prefix_and_len(row_index);
                     output[..prefix_len].copy_from_slice(prefix_bytes);
@@ -343,9 +425,9 @@ impl FrseBlock {
                         &mut output[prefix_len..total_len],
                     );
                 }
+                Ok(Some(narrow(total_len)))
             }
         }
-        Ok(Some(narrow(total_len)))
     }
 
     /// Strict `O(|row_i|)` random-access decode of a single row into a reusable `Vec<u8>`.
@@ -375,6 +457,13 @@ impl FrseBlock {
         if let BlockData::WholeDictionary { anchors, ids, .. } = &self.data {
             output.clear();
             output.extend_from_slice(anchors.slice(ids.get(row_id) as usize));
+            return;
+        }
+        if let Some((row_out_offsets, payload)) = self.direct_raw_parts() {
+            let start = row_out_offsets[row_id] as usize;
+            let end = row_out_offsets[row_id + 1] as usize;
+            output.clear();
+            output.extend_from_slice(&payload[start..end]);
             return;
         }
         let total_len = self.row_byte_len(row_id);
@@ -467,5 +556,136 @@ pub(super) fn copy_padded_slice(source: &[u8], len: usize, target: &mut [u8]) {
         target[..64].copy_from_slice(&source[..64]);
     } else {
         target[..len].copy_from_slice(&source[..len]);
+    }
+}
+
+/// Copy `slice` `count` times consecutively into the front of `out` using doubling `copy_within`,
+/// returning the number of bytes written (`slice.len() * count`).
+#[inline(always)]
+pub(super) fn copy_repeated_slice(slice: &[u8], count: usize, out: &mut [u8]) -> usize {
+    let len = slice.len();
+    if len == 0 || count == 0 {
+        return 0;
+    }
+    let total = len * count;
+    out[..len].copy_from_slice(slice);
+    let mut filled = len;
+    while filled < total {
+        let step = filled.min(total - filled);
+        out.copy_within(..step, filled);
+        filled += step;
+    }
+    total
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{AnchorMode, CodecScratch, FrseBlock, FrseCodec, ReadOptions, ResidualMode};
+
+    const SENTINEL: u8 = 0x5A;
+    const OFF_SENTINEL: u32 = 0xDEAD_BEEF;
+
+    fn check_all_into(block: &FrseBlock, expected: &[Vec<u8>], label: &str) {
+        let total = block.total_raw_bytes() as usize;
+        let n = block.row_count() as usize;
+        let (mut all_out, mut all_off) = (Vec::new(), Vec::new());
+        block.decode().all(&mut all_out, &mut all_off);
+        for (i, exp) in expected.iter().enumerate() {
+            assert_eq!(
+                &all_out[all_off[i] as usize..all_off[i + 1] as usize],
+                exp.as_slice(),
+                "{label}:{i}"
+            );
+        }
+        // Exact-fit, unpadded slack, and >=64B padded save/restore `all_into` + `with_scratch`.
+        for extra in [0usize, 1, 64] {
+            let mut buf = vec![SENTINEL; total + extra];
+            let mut off = vec![OFF_SENTINEL; n + 1 + (extra % 2)];
+            let w = block
+                .decode()
+                .all_into(&mut buf, &mut off)
+                .expect("all_into");
+            assert_eq!(
+                (w as usize, &buf[..total], &off[..=n]),
+                (total, &all_out[..], &all_off[..]),
+                "{label}:extra={extra}"
+            );
+            assert!(buf[total..].iter().all(|&b| b == SENTINEL));
+            assert!(off[n + 1..].iter().all(|&o| o == OFF_SENTINEL));
+        }
+        let mut scratch = CodecScratch::new();
+        let (mut buf, mut off) = (vec![SENTINEL; total], vec![OFF_SENTINEL; n + 1]);
+        let w = block
+            .decode()
+            .with_scratch(&mut scratch)
+            .all_into(&mut buf, &mut off)
+            .expect("with_scratch");
+        assert_eq!(
+            (w as usize, &buf[..], &off[..]),
+            (total, &all_out[..], &all_off[..])
+        );
+    }
+
+    #[test]
+    fn all_into_exact_tiny_empty_and_skewed_prefix_symbol_tail() {
+        let codec = FrseCodec::default();
+        let enc = |rows: &[Vec<u8>]| {
+            let refs: Vec<&[u8]> = rows.iter().map(Vec::as_slice).collect();
+            codec.encode(&refs).expect("encode")
+        };
+
+        // Direct + Empty
+        let empty = vec![Vec::new(); 64];
+        let eb = enc(&empty);
+        assert_eq!(
+            (eb.anchor_mode(), eb.residual_mode()),
+            (AnchorMode::Direct, ResidualMode::Empty)
+        );
+        check_all_into(&eb, &empty, "direct_empty");
+
+        // Tiny blocks (< 64B total raw) where unpadded `all_into` cannot use 64B tail padding.
+        for rows in [
+            vec![b"x".to_vec()],
+            vec![b"0123456789abcde".to_vec()],
+            vec![b"0123456789abcdef".to_vec(), b"fedcba987654321".to_vec()],
+            vec![b"a".repeat(21), b"b".repeat(21), b"c".repeat(21)],
+            vec![b"hi".to_vec(); 20],
+        ] {
+            let b = enc(&rows);
+            assert!((b.total_raw_bytes() as usize) < 64);
+            check_all_into(&b, &rows, "tiny");
+        }
+
+        // Skewed quarter lengths in Prefix+Symbol: quarter 0 > SCRATCH_LIMIT, quarters 1..3 short,
+        // exercising `decode_prefix_symbol_batched_tail`.
+        let rows: Vec<Vec<u8>> = (0..1024usize)
+            .map(|i| {
+                let mut r = format!(
+                    "https://cdn.example.internal/v2/assets/bucket-{:04}/",
+                    i / 8
+                )
+                .into_bytes();
+                if i < 256 {
+                    for k in 0..(if i == 100 { 400 } else { 14 }) {
+                        r.extend_from_slice(
+                            format!("seg_{:02}_pay_{:04}_", k % 17, (i + k) % 97).as_bytes(),
+                        );
+                    }
+                } else {
+                    r.extend_from_slice(
+                        format!("item_{i:04}_tok_{:03}_end", (i * 13) % 251).as_bytes(),
+                    );
+                }
+                r
+            })
+            .collect();
+        let b = enc(&rows);
+        assert!(matches!(
+            b.anchor_mode(),
+            AnchorMode::Stride8Prefix | AnchorMode::PrefixDictionary
+        ));
+        assert_eq!(b.residual_mode(), ResidualMode::Symbol);
+        let reloaded = FrseBlock::from_bytes(&b.to_bytes(), &ReadOptions::default()).expect("wire");
+        check_all_into(&reloaded, &rows, "skewed_prefix_sym");
     }
 }

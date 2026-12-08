@@ -180,28 +180,37 @@ impl FrseBlock {
     ///
     /// Combines:
     /// 1. All-null / empty-block rejection.
-    /// 2. Clean `Direct` radix alphabet (`Alphabet16` / `Alphabet64`) and `SkeletonTemplate` format
-    ///    rejection in `O(1)` when `exceptions.is_none()`.
-    /// 3. Exact `(min, max)` zone-map bounds check (`needle < min || needle > max`).
+    /// 2. `O(log D)` sorted dictionary membership on `WholeDictionary` (reusing cached zone-map
+    ///    bounds if already populated, without triggering an `O(N)` full-block unpack), exact
+    ///    `needle.is_empty()` on `Direct + Empty`, and `O(1)` clean `Direct` radix alphabet
+    ///    (`Alphabet16` / `Alphabet64`) / `SkeletonTemplate` format rejection when
+    ///    `exceptions.is_none()`.
+    /// 3. Exact `(min, max)` zone-map bounds check (`needle < min || needle > max`) on framed
+    ///    blocks with payload data.
     #[must_use]
     pub(in crate::block) fn might_contain_impl(&self, needle: &[u8]) -> bool {
         if self.valid_count() == 0 {
             return false;
         }
-        // Check O(log D) sorted dictionary membership or O(1) alphabet/skeleton first, so a
-        // rejected needle never computes the lazy zone map.
+        // Check O(log D) sorted dictionary membership or O(1) empty/alphabet/skeleton first, so a
+        // rejected or dictionary-resolved needle never computes the lazy zone map.
         match &self.data {
             BlockData::WholeDictionary { anchors, .. } => {
                 if anchors.binary_search(needle).is_err() {
                     return false;
                 }
+                return self
+                    .cached_zone_map_bounds()
+                    .is_none_or(|(value_min, value_max)| {
+                        needle >= value_min && needle <= value_max
+                    });
             }
             BlockData::Framed {
                 prefix: None,
                 residuals,
                 ..
             } => match residuals {
-                ResidualData::Empty if !needle.is_empty() => return false,
+                ResidualData::Empty => return needle.is_empty(),
                 ResidualData::Radix(radix) if !radix.might_contain_needle(needle) => return false,
                 _ => {}
             },
@@ -219,6 +228,10 @@ impl FrseBlock {
     /// Block-level range pruning predicate with **zero false negatives**: returns `false` only
     /// when no non-null row in this block can fall inside the interval bounded by `lower` and
     /// `upper` (each side `Included`, `Excluded`, or `Unbounded`).
+    ///
+    /// On `WholeDictionary`, checks the sorted anchor table in `O(log D)` and consults cached
+    /// zone-map bounds only if already populated, avoiding an `O(N)` full-block unpack. On
+    /// `Direct + Empty`, checks `b""` directly against `(lower, upper)`.
     #[must_use]
     pub(in crate::block) fn might_contain_range_impl(
         &self,
@@ -231,10 +244,23 @@ impl FrseBlock {
         if interval_is_empty(lower, upper) {
             return false;
         }
-        if let BlockData::WholeDictionary { anchors, .. } = &self.data
-            && anchor_id_range(anchors, lower, upper).is_empty()
-        {
-            return false;
+        match &self.data {
+            BlockData::WholeDictionary { anchors, .. } => {
+                if anchor_id_range(anchors, lower, upper).is_empty() {
+                    return false;
+                }
+                return self
+                    .cached_zone_map_bounds()
+                    .is_none_or(|(value_min, value_max)| {
+                        !zone_map_excludes(value_min, value_max, lower, upper)
+                    });
+            }
+            BlockData::Framed {
+                prefix: None,
+                residuals: ResidualData::Empty,
+                ..
+            } => return !zone_map_excludes(b"", b"", lower, upper),
+            BlockData::Framed { .. } => {}
         }
         let Some((value_min, value_max)) = self.zone_map_bounds() else {
             return false;
@@ -244,6 +270,10 @@ impl FrseBlock {
 
     /// Block-level prefix pruning predicate with **zero false negatives**: returns `false` only
     /// when no non-null row in this block can start with `prefix`.
+    ///
+    /// Delegates to [`Self::might_contain_range_impl`] after `O(1)` `Direct` radix/empty checks,
+    /// so `WholeDictionary` prefix pruning also runs in `O(log D)` without populating the lazy
+    /// zone map.
     #[must_use]
     pub(in crate::block) fn might_contain_prefix_impl(&self, prefix: &[u8]) -> bool {
         if self.valid_count() == 0 {
@@ -462,4 +492,101 @@ fn compute_zone_map_direct_raw(
         min: narrow(span_min.0)..narrow(span_min.1),
         max: narrow(span_max.0)..narrow(span_max.1),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ops::Bound;
+
+    use super::*;
+    use crate::{EncodeInput, EncodeOptions, FrseCodec};
+
+    #[test]
+    fn whole_dictionary_and_direct_empty_might_contain_lazy_zone_map() {
+        // Nullable WholeDictionary with NULL-only `""` placeholder anchor.
+        let mut validity = [0u8; 16];
+        let rows: Vec<&[u8]> = (0..128usize)
+            .map(|i| {
+                if i % 4 != 3 {
+                    validity[i / 8] |= 1u8 << (i % 8);
+                }
+                [b"bravo".as_slice(), b"delta", b"echo", b""][i % 4]
+            })
+            .collect();
+        let block = FrseCodec::default()
+            .encode_with(
+                EncodeInput::slices(&rows).with_validity(&validity),
+                EncodeOptions::default(),
+            )
+            .expect("encode");
+        assert!(matches!(block.data, BlockData::WholeDictionary { .. }));
+        assert!(block.zone_map.get().is_none());
+
+        let pruner = block.prune();
+        for (v, ok) in [
+            (b"bravo".as_slice(), true),
+            (b"echo", true),
+            (b"alpha", false),
+            (b"charlie", false),
+            (b"zulu", false),
+        ] {
+            assert_eq!(pruner.might_contain(v), ok);
+        }
+        for (lo, hi, ok) in [
+            (
+                Bound::Included(b"charlie".as_slice()),
+                Bound::Included(b"delta".as_slice()),
+                true,
+            ),
+            (Bound::Excluded(b"bravo"), Bound::Excluded(b"echo"), true),
+            (Bound::Included(b"ca"), Bound::Included(b"cz"), false),
+            (Bound::Excluded(b"bravo"), Bound::Excluded(b"delta"), false),
+            (Bound::Excluded(b"echo"), Bound::Unbounded, false),
+        ] {
+            assert_eq!(pruner.might_contain_range(lo, hi), ok);
+        }
+        for (p, ok) in [
+            (b"".as_slice(), true),
+            (b"br", true),
+            (b"ch", false),
+            (b"z", false),
+        ] {
+            assert_eq!(pruner.might_contain_prefix(p), ok);
+        }
+        assert!(
+            block.zone_map.get().is_none(),
+            "must not trigger O(N) zone map"
+        );
+
+        // Populating zone map must tighten bounds to reject NULL-only `""` placeholder.
+        assert_eq!(
+            (pruner.value_min(), pruner.value_max()),
+            (Some(b"bravo".as_slice()), Some(b"echo".as_slice()))
+        );
+        assert!(block.zone_map.get().is_some());
+        assert!(!pruner.might_contain(b""));
+        assert!(!pruner.might_contain_range(Bound::Unbounded, Bound::Excluded(b"bravo")));
+        assert!(pruner.might_contain(b"delta") && pruner.might_contain_prefix(b"ec"));
+    }
+
+    #[test]
+    fn direct_empty_might_contain_skips_lazy_zone_map() {
+        let empty = FrseCodec::default()
+            .encode(&[b"".as_slice(); 32])
+            .expect("empty");
+        assert!(matches!(
+            empty.data,
+            BlockData::Framed {
+                prefix: None,
+                residuals: ResidualData::Empty,
+                ..
+            }
+        ));
+        let ep = empty.prune();
+        assert!(ep.might_contain(b"") && !ep.might_contain(b"a"));
+        assert!(ep.might_contain_range(Bound::Included(b""), Bound::Included(b"")));
+        assert!(!ep.might_contain_range(Bound::Excluded(b""), Bound::Unbounded));
+        assert!(ep.might_contain_prefix(b"") && !ep.might_contain_prefix(b"a"));
+        assert!(empty.zone_map.get().is_none());
+    }
 }

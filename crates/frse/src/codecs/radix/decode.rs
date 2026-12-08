@@ -115,6 +115,42 @@ pub(crate) enum RadixSimdRegisters<S: Simd> {
 }
 
 impl SkeletonTemplate {
+    /// Scalar `SkeletonNibble16` row decode using `alphabet.digit_bytes` (no SIMD dispatch).
+    #[inline(always)]
+    pub(crate) fn decode_row_scalar(
+        &self,
+        compressed: &[u8],
+        alphabet: &Alphabet16,
+        target: &mut [u8],
+    ) {
+        let total_len = usize::from(self.total_len);
+        let variable_len = usize::from(self.variable_len);
+        assert!(
+            compressed.len() >= variable_len.div_ceil(2),
+            "the packed skeleton row holds one nibble per variable byte"
+        );
+        assert!(
+            target.len() >= total_len,
+            "the caller sized target for the decoded skeleton row"
+        );
+        target[..total_len].copy_from_slice(&self.template_bytes[..total_len]);
+        let digit_bytes = &alphabet.digit_bytes;
+        let mut input_offset = 0usize;
+        let mut var_index = 0usize;
+        while var_index < variable_len {
+            let byte = compressed[input_offset];
+            input_offset += 1;
+            target[usize::from(self.variable_positions[var_index])] =
+                digit_bytes[usize::from(byte & NIBBLE_DIGIT_MASK)];
+            var_index += 1;
+            if var_index < variable_len {
+                target[usize::from(self.variable_positions[var_index])] =
+                    digit_bytes[usize::from(byte >> 4)];
+                var_index += 1;
+            }
+        }
+    }
+
     /// Unified pure `fearless_simd` row decoder taking padded `compressed_padded`
     /// (`&payload[start..]`).
     ///
@@ -243,6 +279,37 @@ fn scatter_32var_chunks<S: Simd>(
                 .concat_swizzle_dyn_precise(variable_chunk1, skeleton_registers.source_indices[2])
                 | skeleton_registers.constant_values[2])
                 .store_slice(&mut out[32..48]);
+        }
+    }
+}
+
+/// Scalar `Nibble16` row decode using `alphabet.digit_bytes` (no SIMD dispatch).
+#[inline(always)]
+pub(crate) fn decode_nibble16_scalar(
+    compressed: &[u8],
+    decoded_len: usize,
+    alphabet: &Alphabet16,
+    target: &mut [u8],
+) {
+    assert!(
+        compressed.len() >= decoded_len.div_ceil(2),
+        "the packed row holds one nibble per decoded byte"
+    );
+    assert!(
+        target.len() >= decoded_len,
+        "the caller sized target for the decoded row"
+    );
+    let digit_bytes = &alphabet.digit_bytes;
+    let mut input_offset = 0usize;
+    let mut out_offset = 0usize;
+    while out_offset < decoded_len {
+        let byte = compressed[input_offset];
+        input_offset += 1;
+        target[out_offset] = digit_bytes[usize::from(byte & NIBBLE_DIGIT_MASK)];
+        out_offset += 1;
+        if out_offset < decoded_len {
+            target[out_offset] = digit_bytes[usize::from(byte >> 4)];
+            out_offset += 1;
         }
     }
 }
@@ -412,6 +479,26 @@ pub(crate) fn decode_radix64_simd<S: Simd>(
             &mut target[out_offset..decoded_len],
         );
     }
+}
+
+/// Scalar `Radix64` row decode: decodes `decoded_len` digits, six bits each, from `packed`
+/// (no SIMD dispatch).
+#[inline(always)]
+pub(crate) fn decode_radix64_scalar(
+    packed: &[u8],
+    decoded_len: usize,
+    alphabet: &Alphabet64,
+    target: &mut [u8],
+) {
+    assert!(
+        decoded_len * 6 <= packed.len() * 8,
+        "the packed row holds six bits for every byte decoded"
+    );
+    assert!(
+        target.len() >= decoded_len,
+        "the caller sized target for the decoded row"
+    );
+    decode_radix64_simd_tail(packed, alphabet, &mut target[..decoded_len]);
 }
 
 /// Scalar `Radix64` tail: decodes `target.len()` digits, six bits each, from `packed`.

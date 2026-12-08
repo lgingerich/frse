@@ -1062,3 +1062,298 @@ fn every_filter_rejects_a_selection_mask_shorter_than_the_block() {
         }
     }
 }
+
+fn encode_nullable_rows(codec: &FrseCodec, rows: &[Option<Vec<u8>>]) -> frse::FrseBlock {
+    let slices: Vec<&[u8]> = rows.iter().map(|r| r.as_deref().unwrap_or(&[])).collect();
+    let mut val = vec![0u8; rows.len().div_ceil(8)];
+    for (i, r) in rows.iter().enumerate() {
+        if r.is_some() {
+            val[i / 8] |= 1u8 << (i % 8);
+        }
+    }
+    codec
+        .encode_with(
+            frse::EncodeInput::slices(&slices).with_validity(&val),
+            frse::EncodeOptions::default(),
+        )
+        .expect("enc")
+}
+
+#[test]
+fn compressed_prefix_suffix_paths_on_dirty_radix_and_prefix_symbol() {
+    let codec = FrseCodec::default();
+    let b62 = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    let sparse = [0b1010_0001_0011_1101u64, 0, 0b1001_0000_0111];
+    let mut bm = Vec::new();
+
+    // 1. Odd-nibble SkeletonNibble16 with PFOR exceptions & NULLs (starts_with & ends_with).
+    let mut odd_sk: Vec<Option<Vec<u8>>> = (0..140)
+        .map(|i| {
+            Some(
+                format!(
+                    "ID_{:03x}-{:04x}_Z",
+                    (i * 17) & 0xFFF,
+                    (i * 31 + 5) & 0xFFFF
+                )
+                .into_bytes(),
+            )
+        })
+        .collect();
+    odd_sk[4] = Some(b"ID_ERR_Z".to_vec());
+    odd_sk[9] = None;
+    odd_sk[128] = None;
+    let odd_b = encode_nullable_rows(&codec, &odd_sk);
+    assert_eq!(
+        (odd_b.anchor_mode(), odd_b.residual_mode()),
+        (AnchorMode::Direct, ResidualMode::SkeletonNibble16)
+    );
+    let o1 = odd_sk[1].as_deref().unwrap();
+    for m in [None, Some(sparse.as_slice())] {
+        for p in [b"ID".as_slice(), &o1[..5], o1, b"ID_ERR", b"NOPE"] {
+            odd_b
+                .filter()
+                .with_optional_selection_mask(m)
+                .starts_with(p, &mut bm)
+                .unwrap();
+            assert_bitmap_masked(&odd_sk, m, &bm, |r| r.starts_with(p), "odd_sw");
+        }
+        for s in [b"Z".as_slice(), &o1[7..], o1, b"ERR_Z", b"NOPE"] {
+            odd_b
+                .filter()
+                .with_optional_selection_mask(m)
+                .ends_with(s, &mut bm)
+                .unwrap();
+            assert_bitmap_masked(&odd_sk, m, &bm, |r| r.ends_with(s), "odd_ew");
+        }
+    }
+
+    // 2. Dirty Direct + Radix64 ends_with with PFOR exceptions & NULLs.
+    let mut r64: Vec<Option<Vec<u8>>> = (0..160usize)
+        .map(|i| {
+            let mut st = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xA5A5_5A5A;
+            Some(
+                (0..10 + (i % 15))
+                    .map(|_| {
+                        st = st.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                        b62[((st >> 32) as usize) % b62.len()]
+                    })
+                    .collect(),
+            )
+        })
+        .collect();
+    r64[3] = Some(b"***err***".to_vec());
+    r64[11] = None;
+    let r64_b = encode_nullable_rows(&codec, &r64);
+    assert_eq!(
+        (r64_b.anchor_mode(), r64_b.residual_mode()),
+        (AnchorMode::Direct, ResidualMode::Radix64)
+    );
+    let rs = r64[5].as_deref().unwrap();
+    for m in [None, Some(sparse.as_slice())] {
+        for s in [&rs[rs.len() - 1..], &rs[rs.len() - 5..], rs, b"***"] {
+            r64_b
+                .filter()
+                .with_optional_selection_mask(m)
+                .ends_with(s, &mut bm)
+                .unwrap();
+            assert_bitmap_masked(&r64, m, &bm, |r| r.ends_with(s), "r64_ew");
+        }
+    }
+
+    // 3. PrefixFrame + Symbol: empty/short residual & prefix-only '@' byte.
+    let mut psym: Vec<Option<Vec<u8>>> = (0..160)
+        .map(|i| {
+            let tail = match i % 8 {
+                0 => String::new(),
+                1 => format!("x{}", i % 10),
+                _ => format!(
+                    "item/order-summary-detail-{i:04}/status-active-region-us-east-{}",
+                    i % 7
+                ),
+            };
+            Some(
+                format!(
+                    "https://tenant-{:02}@api.example.com/v1/resource/{tail}",
+                    i / 8
+                )
+                .into_bytes(),
+            )
+        })
+        .collect();
+    psym[15] = None;
+    let psym_b = encode_nullable_rows(&codec, &psym);
+    assert!(matches!(
+        psym_b.anchor_mode(),
+        AnchorMode::Stride8Prefix | AnchorMode::PrefixDictionary
+    ));
+    assert_eq!(psym_b.residual_mode(), ResidualMode::Symbol);
+    let (probe, pfx) = (
+        psym[2].as_deref().unwrap(),
+        b"https://tenant-00@api.example.com/v1/resource/x",
+    );
+    for m in [None, Some(sparse.as_slice())] {
+        for s in [
+            b"us-east-3".as_slice(),
+            b"resource/",
+            b"@api.example.com/v1/resource/x1",
+            b"never_~~~",
+        ] {
+            psym_b
+                .filter()
+                .with_optional_selection_mask(m)
+                .ends_with(s, &mut bm)
+                .unwrap();
+            assert_bitmap_masked(&psym, m, &bm, |r| r.ends_with(s), "psym_ew");
+        }
+        psym_b
+            .filter()
+            .with_optional_selection_mask(m)
+            .eq(probe, &mut bm)
+            .unwrap();
+        assert_bitmap_masked(&psym, m, &bm, |r| r == probe, "psym_eq");
+        psym_b
+            .filter()
+            .with_optional_selection_mask(m)
+            .lt(probe, &mut bm)
+            .unwrap();
+        assert_bitmap_masked(&psym, m, &bm, |r| r < probe, "psym_lt");
+        psym_b
+            .filter()
+            .with_optional_selection_mask(m)
+            .starts_with(pfx, &mut bm)
+            .unwrap();
+        assert_bitmap_masked(&psym, m, &bm, |r| r.starts_with(pfx), "psym_sw");
+    }
+}
+
+#[test]
+fn between_empty_lower_mask_and_symbol_contains_long_needle_sparse_mask() {
+    let codec = FrseCodec::default();
+    let needle = b"extraordinary-substring-match-token";
+    let mut rows: Vec<Option<Vec<u8>>> = (0..200)
+        .map(|i| {
+            let s = if i % 19 == 0 {
+                format!(
+                    "event-{i:03} payload has {} inside log #{i} alpha beta gamma",
+                    std::str::from_utf8(needle).unwrap()
+                )
+            } else {
+                format!("event-{i:03} ordinary log number {i} alpha beta gamma delta")
+            };
+            Some(s.into_bytes())
+        })
+        .collect();
+    rows[0] = None;
+    rows[19] = None;
+    let block = encode_nullable_rows(&codec, &rows);
+    assert_eq!(
+        (block.anchor_mode(), block.residual_mode()),
+        (AnchorMode::Direct, ResidualMode::Symbol)
+    );
+
+    let mut bm = vec![u64::MAX; 10];
+    block
+        .filter()
+        .between(
+            Bound::Included(b"zzzz_above_all".as_slice()),
+            Bound::Included(b"zzzz_upper".as_slice()),
+            &mut bm,
+        )
+        .unwrap();
+    assert_eq!(bm, vec![0u64; rows.len().div_ceil(64)]);
+
+    let sparse = [0b1000_0001u64, 0, 0b1000_0000_0000_0010, 1];
+    let dense = [
+        0xFFFF_00FF_00FF_FFFFu64,
+        0x00FF_00FF_00FF_00FF,
+        u64::MAX,
+        0xFF,
+    ];
+    for m in [None, Some(sparse.as_slice()), Some(dense.as_slice())] {
+        block
+            .filter()
+            .with_optional_selection_mask(m)
+            .contains(needle, &mut bm)
+            .unwrap();
+        assert_bitmap_masked(
+            &rows,
+            m,
+            &bm,
+            |r| r.windows(needle.len()).any(|w| w == needle),
+            "sym_contains",
+        );
+    }
+}
+
+#[test]
+fn compare_rows_and_contains_empty_and_proper_prefix_edge_cases() {
+    let codec = FrseCodec::default();
+    let check_cmp = |blk: &frse::FrseBlock, rows: &[Option<Vec<u8>>], limit: u32, null_id: u32| {
+        for l in 0..limit {
+            for r in 0..limit {
+                let want = rows[l as usize]
+                    .as_ref()
+                    .zip(rows[r as usize].as_ref())
+                    .map(|(a, b)| a.cmp(b));
+                assert_eq!(blk.rows().compare(l, r).unwrap(), want);
+            }
+        }
+        assert_eq!(
+            blk.rows().compare(null_id, 999),
+            Err(RowError::IdOutOfBounds { id: 999 })
+        );
+    };
+
+    // 1. Direct + Empty
+    let empty: Vec<Option<Vec<u8>>> = vec![Some(vec![]), None, Some(vec![]), Some(vec![])];
+    let eb = encode_nullable_rows(&codec, &empty);
+    assert_eq!(
+        (eb.anchor_mode(), eb.residual_mode()),
+        (AnchorMode::Direct, ResidualMode::Empty)
+    );
+    check_cmp(&eb, &empty, 4, 1);
+    assert!(!eb.rows().contains(0, b"a").unwrap() && eb.rows().contains(0, b"").unwrap());
+
+    // 2. Stride8Prefix with proper-prefix pairs
+    let mut s8: Vec<Option<Vec<u8>>> = Vec::new();
+    for g in 0..20 {
+        let base = format!("https://sorted-host-{g:02}.example.com/path/to/item/");
+        for t in [
+            "abca-anchor",
+            "abca",
+            "abcd",
+            "abc",
+            "ab",
+            "abz",
+            "abca-anchor",
+        ] {
+            s8.push(Some(format!("{base}{t}").into_bytes()));
+        }
+        s8.push((g != 0).then(|| format!("{base}abca-tail-{g}").into_bytes()));
+    }
+    let s8b = encode_nullable_rows(&codec, &s8);
+    assert_eq!(s8b.anchor_mode(), AnchorMode::Stride8Prefix);
+    check_cmp(&s8b, &s8, 16, 7);
+
+    // 3. PrefixDictionary with proper-prefix anchors
+    let pfxs = [
+        "https://api.service.example.com/",
+        "https://api.service.example.com/v1/",
+        "https://cdn.static.example.org/assets/",
+    ];
+    let mut pd: Vec<Option<Vec<u8>>> = (0..150)
+        .map(|i| {
+            let tail = match i {
+                2 => String::new(),
+                _ if i % 4 == 0 => format!("zzz-{i:04}"),
+                _ if i % 4 == 1 => format!("aaa-{i:04}"),
+                _ => format!("res-{i:04}-payload"),
+            };
+            Some(format!("{}{tail}", pfxs[(i * 7) % 3]).into_bytes())
+        })
+        .collect();
+    pd[6] = None;
+    let pdb = encode_nullable_rows(&codec, &pd);
+    assert_eq!(pdb.anchor_mode(), AnchorMode::PrefixDictionary);
+    check_cmp(&pdb, &pd, 20, 6);
+}

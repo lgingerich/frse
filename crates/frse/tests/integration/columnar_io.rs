@@ -406,11 +406,23 @@ fn columnar_decode_targets_range_indices_and_exact_ra() {
     for (name, block, expected) in build_diverse_blocks() {
         let num_rows = u32::try_from(expected.len()).unwrap();
 
-        // 1. decode_all (`u32` offsets).
+        // 1. decode_all (`u32` offsets) and exact/slack `all_into` (0, 1, 64B tail sentinel).
         let mut decoded_data = Vec::new();
         let mut offsets = Vec::new();
         block.decode().all(&mut decoded_data, &mut offsets);
         assert_eq!(offsets.len(), num_rows as usize + 1);
+        for extra in [0usize, 1, 64] {
+            let total = decoded_data.len();
+            let mut buf = vec![0x5Au8; total + extra];
+            let mut off = vec![u32::MAX; num_rows as usize + 1];
+            let w = block.decode().all_into(&mut buf, &mut off).unwrap();
+            assert_eq!(
+                (w as usize, &buf[..total], &off[..]),
+                (total, &decoded_data[..], &offsets[..]),
+                "{name}: all_into extra={extra}"
+            );
+            assert!(buf[total..].iter().all(|&b| b == 0x5A));
+        }
         for (row_idx, expected_opt) in expected.iter().enumerate() {
             let slice = &decoded_data[offsets[row_idx] as usize..offsets[row_idx + 1] as usize];
             match expected_opt {
@@ -807,21 +819,48 @@ fn rejects_inputs_exceeding_4gib_with_limit_exceeded() {
 }
 
 /// `decode_indices` used to rewrite `row_offsets` while validating, so an out-of-bounds index
-/// late in the selection returned an error after clobbering the caller's buffers.
+/// late in the selection returned an error after clobbering the caller's buffers. Verify both
+/// `Framed` and `WholeDictionary` blocks preserve empty and pre-populated buffers on error.
 #[test]
 fn decode_indices_leaves_buffers_untouched_when_an_index_is_out_of_bounds() {
-    let rows: Vec<&[u8]> = vec![b"alpha", b"beta", b"gamma", b"delta"];
-    let block = FrseCodec::default().encode(&rows).expect("encodable rows");
-    let mut output = b"caller bytes".to_vec();
-    let mut row_offsets = vec![7u32, 8, 9];
-    assert_eq!(
-        block
-            .decode()
-            .indices(&[0, 2, 4, 1], &mut output, &mut row_offsets),
-        Err(CodecError::Row(RowError::IdOutOfBounds { id: 4 }))
-    );
-    assert_eq!(output, b"caller bytes");
-    assert_eq!(row_offsets, [7, 8, 9]);
+    let framed_rows: Vec<&[u8]> = vec![b"alpha", b"beta", b"gamma", b"delta"];
+    let framed_block = FrseCodec::default()
+        .encode(&framed_rows)
+        .expect("encodable framed rows");
+    assert_ne!(framed_block.anchor_mode(), AnchorMode::WholeDictionary);
+
+    let dict_rows: Vec<&[u8]> = vec![b"repeated_dict_value"; 64];
+    let dict_block = FrseCodec::default()
+        .encode(&dict_rows)
+        .expect("encodable dictionary rows");
+    assert_eq!(dict_block.anchor_mode(), AnchorMode::WholeDictionary);
+
+    for block in [&framed_block, &dict_block] {
+        let oob = block.row_count();
+        // Pre-populated caller buffers stay untouched.
+        let mut output = b"caller bytes".to_vec();
+        let mut row_offsets = vec![7u32, 8, 9];
+        assert_eq!(
+            block
+                .decode()
+                .indices(&[0, 2, oob, 1], &mut output, &mut row_offsets),
+            Err(CodecError::Row(RowError::IdOutOfBounds { id: oob }))
+        );
+        assert_eq!(output, b"caller bytes");
+        assert_eq!(row_offsets, [7, 8, 9]);
+
+        // Empty `row_offsets` also stays empty (direct-write transactional rollback).
+        let mut empty_output = Vec::new();
+        let mut empty_offsets = Vec::new();
+        assert_eq!(
+            block
+                .decode()
+                .indices(&[0, 1, oob], &mut empty_output, &mut empty_offsets),
+            Err(CodecError::Row(RowError::IdOutOfBounds { id: oob }))
+        );
+        assert!(empty_output.is_empty());
+        assert!(empty_offsets.is_empty());
+    }
 }
 
 /// Bitmap-native `decode().mask` / `validity_mask`, 4-quarter ILP `decode().indices` (including
@@ -1006,5 +1045,166 @@ fn decode_mask_four_quarter_indices_and_dense_predicate_across_layouts() {
                 "{name}/predicate/{label}: bitmap mismatch"
             );
         }
+    }
+}
+
+/// Tests `decode_range` edge cases beyond `build_diverse_blocks()`: `WholeDictionary` `>= 8`
+/// interior full groups across all 4 anchor width classes (`<=16/<=32/<=64/>64`), `Direct + Empty`,
+/// `Direct + Symbol U12`, and unaligned `Stride8Prefix` / `PrefixDictionary` with PFOR exceptions.
+#[test]
+fn decode_range_whole_dictionary_widths_u12_and_pfor_prefix_frames() {
+    let codec = FrseCodec::default();
+    let check_ranges = |label: &str, block: &FrseBlock, ranges: &[std::ops::Range<u32>]| {
+        let (mut all_data, mut all_off) = (Vec::new(), Vec::new());
+        block.decode().all(&mut all_data, &mut all_off);
+        let (mut rd, mut ro) = (vec![0xDEu8; 257], vec![999u32; 17]);
+        for r in ranges {
+            block.decode().range(r.clone(), &mut rd, &mut ro).unwrap();
+            let (s, e) = (r.start as usize, r.end as usize);
+            let base = all_off[s];
+            let want_off: Vec<u32> = all_off[s..=e].iter().map(|&o| o - base).collect();
+            assert_eq!(ro, want_off, "{label}:{r:?}");
+            assert_eq!(
+                rd.as_slice(),
+                &all_data[base as usize..all_off[e] as usize],
+                "{label}:{r:?}"
+            );
+        }
+    };
+    let enc = |rows: &[Vec<u8>], val: Option<&[u8]>| {
+        let refs: Vec<&[u8]> = rows.iter().map(Vec::as_slice).collect();
+        let inp = match val {
+            Some(v) => frse::EncodeInput::slices(&refs).with_validity(v),
+            None => frse::EncodeInput::slices(&refs),
+        };
+        codec.encode_with(inp, frse::EncodeOptions::new()).unwrap()
+    };
+
+    // 1. WholeDictionary: 720 rows (7 vs 8 interior full groups), <=16/<=32/<=64/>64 widths,
+    //    Constant/Sparse/Packed/empty groups.
+    let wd_ranges = [0..0, 5..19, 7..520, 7..585, 63..640, 1..720, 643..699];
+    for (name, pad) in [("le16", 6usize), ("le32", 20), ("le64", 44), ("gt64", 84)] {
+        let anchors: Vec<Vec<u8>> = (0..12usize)
+            .map(|id| {
+                [
+                    format!("wd_{name}_{id:02}_").into_bytes(),
+                    vec![b'a' + u8::try_from(id).unwrap(); pad],
+                ]
+                .concat()
+            })
+            .collect();
+        let mut mask = vec![true; 720];
+        let rows: Vec<&[u8]> = (0..720)
+            .map(|i| match (i / 64, i % 64) {
+                (0 | 5, _) => anchors[(i / 64) % 12].as_slice(),
+                (1 | 6, 17) => anchors[9].as_slice(),
+                (1 | 6, _) => anchors[2].as_slice(),
+                (2 | 7, 5 | 51) => anchors[4].as_slice(),
+                (2 | 7, l) => {
+                    mask[i] = l % 2 != 0;
+                    b""
+                }
+                (10, l) => {
+                    mask[i] = l % 3 == 0;
+                    b""
+                }
+                (g, _) => anchors[(i * 7 + g * 3) % 12].as_slice(),
+            })
+            .collect();
+        let v = build_validity(&mask);
+        let b = codec
+            .encode_with(
+                frse::EncodeInput::slices(&rows).with_validity(&v),
+                frse::EncodeOptions::new(),
+            )
+            .unwrap();
+        assert_eq!(b.anchor_mode(), AnchorMode::WholeDictionary, "{name}");
+        check_ranges(name, &b, &wd_ranges);
+    }
+
+    // 2. Direct + Empty & Direct + Symbol U12.
+    let eb = enc(&vec![Vec::new(); 200], None);
+    assert_eq!(eb.residual_mode(), ResidualMode::Empty);
+    check_ranges("direct_empty", &eb, &[0..1, 5..19, 1..135, 199..200]);
+
+    let mut rng = 0xCAFE_BABE_1234_5678u64;
+    let mut next_u64 = || {
+        rng = rng
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        rng
+    };
+    let words: Vec<String> = (0..450usize)
+        .map(|i| {
+            format!(
+                "{}{}{}_{i:03}_tok",
+                char::from(b'a' + u8::try_from(i % 26).unwrap()),
+                char::from(b'a' + u8::try_from((i / 26) % 26).unwrap()),
+                char::from(b'A' + u8::try_from((i * 7) % 26).unwrap())
+            )
+        })
+        .collect();
+    let u12_rows: Vec<Vec<u8>> = (0..4096)
+        .map(|_| {
+            (0..5)
+                .map(|_| words[((next_u64() >> 33) as usize) % words.len()].as_str())
+                .collect::<Vec<_>>()
+                .join(" ")
+                .into_bytes()
+        })
+        .collect();
+    let u12_b = enc(&u12_rows, None);
+    assert_eq!(u12_b.symbol_width(), frse::SymbolWidth::U12);
+    check_ranges(
+        "direct_sym_u12",
+        &u12_b,
+        &[0..1, 1..135, 13..2061, 4095..4096],
+    );
+
+    // 3. Stride8Prefix (unaligned start%8!=0) & PrefixDictionary with PFOR radix exceptions + NULLs.
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let n = 680usize;
+    let val = build_validity(&(0..n).map(|i| i % 13 != 0).collect::<Vec<_>>());
+    let mut g_pfx: Vec<Vec<u8>> = (0..n.div_ceil(8))
+        .map(|g| {
+            let mut p = format!("{g:04x}:").into_bytes();
+            p.extend((0..21).map(|_| b'!' + u8::try_from((next_u64() >> 56) % 90).unwrap()));
+            p.push(b'/');
+            p
+        })
+        .collect();
+    g_pfx.sort();
+    let pfx_list = [
+        "arn:aws:s3:::prod-us-east-1-analytics-lake/",
+        "arn:aws:s3:::prod-eu-west-1-analytics-lake/",
+        "arn:aws:dynamodb:us-west-2:123456789012:table/",
+        "arn:aws:kinesis:ap-northeast-1:123456789012:stream/",
+    ];
+    for expect_anchor in [AnchorMode::Stride8Prefix, AnchorMode::PrefixDictionary] {
+        let pfx = |i: usize| -> &[u8] {
+            if expect_anchor == AnchorMode::Stride8Prefix {
+                &g_pfx[i / 8]
+            } else {
+                pfx_list[(i * 3 + 1) % 4].as_bytes()
+            }
+        };
+        let mut rad: Vec<Vec<u8>> = (0..n)
+            .map(|i| {
+                let mut r = pfx(i).to_vec();
+                r.extend((0..24).map(|_| HEX[(next_u64() >> 60) as usize]));
+                r
+            })
+            .collect();
+        for &p in &[1usize, 7, 63, 200, 519, n - 1] {
+            rad[p] = [pfx(p), b"OUTLIER!"].concat();
+        }
+        let b = enc(&rad, Some(&val));
+        assert_eq!(b.anchor_mode(), expect_anchor);
+        assert!(b.radix_exception_count() > 0);
+        check_ranges(
+            "pfx_rad",
+            &b,
+            &[0..1, 1..33, 3..35, 7..39, 1..135, 63..640, 679..680],
+        );
     }
 }

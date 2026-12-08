@@ -115,36 +115,50 @@ impl FrseBlock {
                     0
                 };
                 let remaining = &needle[prefix_len..];
-                if remaining.is_empty() {
-                    return true;
-                }
-                match residuals {
-                    ResidualData::Empty => true,
-                    ResidualData::Raw {
-                        byte_offsets,
-                        payload,
-                    } => {
-                        let (payload_start, payload_end) =
-                            raw_row_span(byte_offsets.as_deref(), row_out_offsets, row_id);
-                        &payload[payload_start..payload_end] == remaining
-                    }
-                    ResidualData::Symbol {
-                        symbol_table,
-                        token_offsets,
-                        payload,
-                    } => symbol_early_exit_eq(
-                        symbol_table,
-                        payload,
-                        token_offsets[row_id] as usize..token_offsets[row_id + 1] as usize,
-                        remaining,
-                    ),
-                    ResidualData::Radix(radix) => {
-                        if let Some(matched) = radix.row_eq(row_id, remaining) {
-                            matched
-                        } else {
-                            self.with_decoded_valid_row(row_id, |decoded| decoded == needle)
-                        }
-                    }
+                self.residual_eq(residuals, row_out_offsets, row_id, remaining, needle)
+            }
+        }
+    }
+
+    /// Compare `row_id`'s residual against `remaining` (the tail of `full_needle` past the row's
+    /// already-verified prefix). Caller must ensure `row_len(row_id) == full_needle.len()`.
+    #[inline]
+    pub(super) fn residual_eq(
+        &self,
+        residuals: &ResidualData,
+        row_out_offsets: &[u32],
+        row_id: usize,
+        remaining: &[u8],
+        full_needle: &[u8],
+    ) -> bool {
+        if remaining.is_empty() {
+            return true;
+        }
+        match residuals {
+            ResidualData::Empty => false,
+            ResidualData::Raw {
+                byte_offsets,
+                payload,
+            } => {
+                let (payload_start, payload_end) =
+                    raw_row_span(byte_offsets.as_deref(), row_out_offsets, row_id);
+                &payload[payload_start..payload_end] == remaining
+            }
+            ResidualData::Symbol {
+                symbol_table,
+                token_offsets,
+                payload,
+            } => symbol_early_exit_eq(
+                symbol_table,
+                payload,
+                token_offsets[row_id] as usize..token_offsets[row_id + 1] as usize,
+                remaining,
+            ),
+            ResidualData::Radix(radix) => {
+                if let Some(matched) = radix.row_eq(row_id, remaining) {
+                    matched
+                } else {
+                    self.with_decoded_valid_row(row_id, |decoded| decoded == full_needle)
                 }
             }
         }
@@ -341,35 +355,56 @@ impl FrseBlock {
                     return true;
                 }
                 let remaining = &prefix_needle[prefix_slice.len()..];
-                match residuals {
-                    ResidualData::Empty => false,
-                    ResidualData::Raw {
-                        byte_offsets,
-                        payload,
-                    } => {
-                        let (payload_start, payload_end) =
-                            raw_row_span(byte_offsets.as_deref(), row_out_offsets, row_id);
-                        payload[payload_start..payload_end].starts_with(remaining)
-                    }
-                    ResidualData::Symbol {
-                        symbol_table,
-                        token_offsets,
-                        payload,
-                    } => symbol_early_exit_starts_with(
-                        symbol_table,
-                        payload,
-                        token_offsets[row_id] as usize..token_offsets[row_id + 1] as usize,
-                        remaining,
-                    ),
-                    ResidualData::Radix(radix) => {
-                        if let Some(matched) = radix.row_starts_with(row_id, remaining) {
-                            matched
-                        } else {
-                            self.with_decoded_valid_row(row_id, |decoded| {
-                                decoded.starts_with(prefix_needle)
-                            })
-                        }
-                    }
+                self.residual_starts_with(
+                    residuals,
+                    row_out_offsets,
+                    row_id,
+                    remaining,
+                    prefix_needle,
+                )
+            }
+        }
+    }
+
+    /// Check whether `row_id`'s residual starts with `remaining` (the tail of `full_prefix` past
+    /// the row's already-verified prefix). Caller must ensure `row_len(row_id) >= full_prefix.len()`.
+    #[inline]
+    pub(super) fn residual_starts_with(
+        &self,
+        residuals: &ResidualData,
+        row_out_offsets: &[u32],
+        row_id: usize,
+        remaining: &[u8],
+        full_prefix: &[u8],
+    ) -> bool {
+        if remaining.is_empty() {
+            return true;
+        }
+        match residuals {
+            ResidualData::Empty => false,
+            ResidualData::Raw {
+                byte_offsets,
+                payload,
+            } => {
+                let (payload_start, payload_end) =
+                    raw_row_span(byte_offsets.as_deref(), row_out_offsets, row_id);
+                payload[payload_start..payload_end].starts_with(remaining)
+            }
+            ResidualData::Symbol {
+                symbol_table,
+                token_offsets,
+                payload,
+            } => symbol_early_exit_starts_with(
+                symbol_table,
+                payload,
+                token_offsets[row_id] as usize..token_offsets[row_id + 1] as usize,
+                remaining,
+            ),
+            ResidualData::Radix(radix) => {
+                if let Some(matched) = radix.row_starts_with(row_id, remaining) {
+                    matched
+                } else {
+                    self.with_decoded_valid_row(row_id, |decoded| decoded.starts_with(full_prefix))
                 }
             }
         }
@@ -550,40 +585,68 @@ impl FrseBlock {
                 if bound.len() <= prefix_slice.len() {
                     return total_len.cmp(&bound.len());
                 }
-                let residual_len = total_len - prefix_slice.len();
-                if residual_len == 0 {
-                    return Ordering::Less;
+                self.residual_compare(
+                    residuals,
+                    row_out_offsets,
+                    row_id,
+                    prefix_slice.len(),
+                    bound,
+                )
+            }
+        }
+    }
+
+    /// Compare `row_id`'s residual lexicographically against `&full_bound[prefix_len..]` (the tail
+    /// of `full_bound` past the row's already-verified `prefix_len`-byte prefix).
+    #[inline]
+    pub(super) fn residual_compare(
+        &self,
+        residuals: &ResidualData,
+        row_out_offsets: &[u32],
+        row_id: usize,
+        prefix_len: usize,
+        full_bound: &[u8],
+    ) -> Ordering {
+        let residual_len = row_len(row_out_offsets, row_id) - prefix_len;
+        let remaining_bound = &full_bound[prefix_len..];
+        if residual_len == 0 {
+            return if remaining_bound.is_empty() {
+                Ordering::Equal
+            } else {
+                Ordering::Less
+            };
+        }
+        match residuals {
+            ResidualData::Empty => {
+                if remaining_bound.is_empty() {
+                    Ordering::Equal
+                } else {
+                    Ordering::Less
                 }
-                let remaining_bound = &bound[prefix_slice.len()..];
-                match residuals {
-                    ResidualData::Empty => Ordering::Less,
-                    ResidualData::Raw {
-                        byte_offsets,
-                        payload,
-                    } => {
-                        let (payload_start, payload_end) =
-                            raw_row_span(byte_offsets.as_deref(), row_out_offsets, row_id);
-                        payload[payload_start..payload_end].cmp(remaining_bound)
-                    }
-                    ResidualData::Symbol {
-                        symbol_table,
-                        token_offsets,
-                        payload,
-                    } => symbol_early_exit_compare(
-                        symbol_table,
-                        payload,
-                        token_offsets[row_id] as usize..token_offsets[row_id + 1] as usize,
-                        remaining_bound,
-                    ),
-                    ResidualData::Radix(radix) => {
-                        if let Some(order) =
-                            radix.row_compare(row_id, residual_len, remaining_bound)
-                        {
-                            order
-                        } else {
-                            self.with_decoded_valid_row(row_id, |decoded| decoded.cmp(bound))
-                        }
-                    }
+            }
+            ResidualData::Raw {
+                byte_offsets,
+                payload,
+            } => {
+                let (payload_start, payload_end) =
+                    raw_row_span(byte_offsets.as_deref(), row_out_offsets, row_id);
+                payload[payload_start..payload_end].cmp(remaining_bound)
+            }
+            ResidualData::Symbol {
+                symbol_table,
+                token_offsets,
+                payload,
+            } => symbol_early_exit_compare(
+                symbol_table,
+                payload,
+                token_offsets[row_id] as usize..token_offsets[row_id + 1] as usize,
+                remaining_bound,
+            ),
+            ResidualData::Radix(radix) => {
+                if let Some(order) = radix.row_compare(row_id, residual_len, remaining_bound) {
+                    order
+                } else {
+                    self.with_decoded_valid_row(row_id, |decoded| decoded.cmp(full_bound))
                 }
             }
         }
@@ -650,14 +713,84 @@ impl FrseBlock {
             return Ok(Some(Ordering::Equal));
         }
         let (left_row_index, right_row_index) = (left_row_id as usize, right_row_id as usize);
-        if let BlockData::WholeDictionary { ids, .. } = &self.data {
-            return Ok(Some(ids.get(left_row_index).cmp(&ids.get(right_row_index))));
+        let order = match &self.data {
+            BlockData::WholeDictionary { ids, .. } => {
+                ids.get(left_row_index).cmp(&ids.get(right_row_index))
+            }
+            BlockData::Framed {
+                prefix: None,
+                residuals: ResidualData::Empty,
+                ..
+            } => Ordering::Equal,
+            BlockData::Framed {
+                prefix: None,
+                row_out_offsets,
+                residuals:
+                    ResidualData::Raw {
+                        byte_offsets,
+                        payload,
+                    },
+            } => {
+                let (left_start, left_end) =
+                    raw_row_span(byte_offsets.as_deref(), row_out_offsets, left_row_index);
+                let (right_start, right_end) =
+                    raw_row_span(byte_offsets.as_deref(), row_out_offsets, right_row_index);
+                payload[left_start..left_end].cmp(&payload[right_start..right_end])
+            }
+            BlockData::Framed {
+                prefix: Some(prefix_frame),
+                row_out_offsets,
+                residuals,
+            } => self.compare_prefix_rows(
+                prefix_frame,
+                row_out_offsets,
+                residuals,
+                left_row_index,
+                right_row_index,
+            ),
+            BlockData::Framed { prefix: None, .. } => {
+                self.with_decoded_valid_row_pair(left_row_index, right_row_index, <[u8]>::cmp)
+            }
+        };
+        Ok(Some(order))
+    }
+
+    fn compare_prefix_rows(
+        &self,
+        prefix_frame: &super::super::PrefixFrame,
+        row_out_offsets: &[u32],
+        residuals: &ResidualData,
+        left_row_index: usize,
+        right_row_index: usize,
+    ) -> Ordering {
+        let left_prefix = prefix_frame.prefix_slice(left_row_index);
+        let right_prefix = prefix_frame.prefix_slice(right_row_index);
+        let common_len = left_prefix.len().min(right_prefix.len());
+        let prefix_order = left_prefix[..common_len].cmp(&right_prefix[..common_len]);
+        if prefix_order != Ordering::Equal {
+            return prefix_order;
         }
-        Ok(Some(self.with_decoded_valid_row_pair(
-            left_row_index,
-            right_row_index,
-            <[u8]>::cmp,
-        )))
+        if left_prefix.len() == right_prefix.len() {
+            let left_residual_len = row_len(row_out_offsets, left_row_index) - left_prefix.len();
+            let right_residual_len = row_len(row_out_offsets, right_row_index) - right_prefix.len();
+            if left_residual_len == 0 || right_residual_len == 0 {
+                return left_residual_len.cmp(&right_residual_len);
+            }
+            if let ResidualData::Raw {
+                byte_offsets,
+                payload,
+            } = residuals
+            {
+                let (left_start, left_end) =
+                    raw_row_span(byte_offsets.as_deref(), row_out_offsets, left_row_index);
+                let (right_start, right_end) =
+                    raw_row_span(byte_offsets.as_deref(), row_out_offsets, right_row_index);
+                return payload[left_start..left_end].cmp(&payload[right_start..right_end]);
+            }
+        }
+        // Proper-prefix pair or non-raw equal-prefix residuals: never decide from prefix length
+        // alone (e.g. ("ab", "cd") > ("abc", "a") despite len("ab") < len("abc")).
+        self.with_decoded_valid_row_pair(left_row_index, right_row_index, <[u8]>::cmp)
     }
 
     /// Exact single-row substring check `row.contains(needle)` (`false` if `row_id` is `NULL`).
@@ -680,13 +813,33 @@ impl FrseBlock {
         if self.row_byte_len(row_index) < needle.len() {
             return Ok(false);
         }
-        if let BlockData::WholeDictionary { anchors, ids, .. } = &self.data {
-            return Ok(slice_contains(
-                anchors.slice(ids.get(row_index) as usize),
-                needle,
-            ));
-        }
-        Ok(self.with_decoded_valid_row(row_index, |decoded| slice_contains(decoded, needle)))
+        let matched = match &self.data {
+            BlockData::WholeDictionary { anchors, ids, .. } => {
+                slice_contains(anchors.slice(ids.get(row_index) as usize), needle)
+            }
+            BlockData::Framed {
+                prefix: None,
+                residuals: ResidualData::Empty,
+                ..
+            } => false,
+            BlockData::Framed {
+                prefix: None,
+                row_out_offsets,
+                residuals:
+                    ResidualData::Raw {
+                        byte_offsets,
+                        payload,
+                    },
+            } => {
+                let (payload_start, payload_end) =
+                    raw_row_span(byte_offsets.as_deref(), row_out_offsets, row_index);
+                slice_contains(&payload[payload_start..payload_end], needle)
+            }
+            BlockData::Framed { .. } => {
+                self.with_decoded_valid_row(row_index, |decoded| slice_contains(decoded, needle))
+            }
+        };
+        Ok(matched)
     }
 }
 

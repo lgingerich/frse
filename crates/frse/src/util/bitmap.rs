@@ -268,22 +268,39 @@ pub(crate) fn normalize_validity(
             detail: "validity bitmap shorter than ceil(num_rows / 8)",
         });
     }
-    let mut bytes = raw[..required_bytes].to_vec();
     let tail_bits = (row_count as usize) & BYTE_BIT_MASK;
-    if tail_bits != 0 {
-        bytes[required_bytes - 1] &= (1u8 << tail_bits) - 1;
+    let tail_mask = if tail_bits != 0 {
+        (1u8 << tail_bits) - 1
+    } else {
+        u8::MAX
+    };
+    let slice = &raw[..required_bytes];
+    // Popcount word-wise before allocating so all-valid bitmaps return `(None, 0)` with zero heap
+    // allocation.
+    let (full_bytes, last_byte) = (
+        &slice[..required_bytes - 1],
+        slice[required_bytes - 1] & tail_mask,
+    );
+    let (words, remainder) = full_bytes.as_chunks::<8>();
+    let mut valid_count = 0u64;
+    for &word in words {
+        valid_count += u64::from(u64::from_le_bytes(word).count_ones());
     }
-    let valid_count: u64 = bytes.iter().map(|&byte| u64::from(byte.count_ones())).sum();
+    for &byte in remainder {
+        valid_count += u64::from(byte.count_ones());
+    }
+    valid_count += u64::from(last_byte.count_ones());
     assert!(
         valid_count <= u64::from(row_count),
         "bits past row_count were masked off above"
     );
     let null_count = row_count - narrow::<u32, _>(valid_count);
     if null_count == 0 {
-        Ok((None, 0))
-    } else {
-        Ok((Some(bytes), null_count))
+        return Ok((None, 0));
     }
+    let mut bytes = slice.to_vec();
+    bytes[required_bytes - 1] = last_byte;
+    Ok((Some(bytes), null_count))
 }
 
 /// Extract an Arrow LSB-first validity bitmap for `range` into `out`.
@@ -309,36 +326,88 @@ pub(crate) fn copy_validity_range(
         "the validity bitmap covers every row of the range"
     );
     let out_bytes = len.div_ceil(8);
+    let tail_bits = len & BYTE_BIT_MASK;
+    let tail_mask = if tail_bits != 0 {
+        (1u8 << tail_bits) - 1
+    } else {
+        u8::MAX
+    };
     out.resize(out_bytes, 0);
     let bit_shift = range.start & BYTE_BIT_MASK;
     let byte_start = range.start >> BYTE_SHIFT;
+    let mut all_valid = true;
+
     if bit_shift == 0 {
-        out.copy_from_slice(&validity_bytes[byte_start..byte_start + out_bytes]);
-    } else {
-        let inverse_shift = 8 - bit_shift;
-        for (byte_index, target) in out.iter_mut().enumerate() {
-            let low_bits = validity_bytes[byte_start + byte_index] >> bit_shift;
-            // Past the bitmap's last byte the 0 only fills bit positions `>= len`, which the
-            // tail mask below clears.
-            let high_bits = validity_bytes
-                .get(byte_start + byte_index + 1)
-                .copied()
-                .unwrap_or(0)
-                << inverse_shift;
-            *target = low_bits | high_bits;
+        let src = &validity_bytes[byte_start..byte_start + out_bytes];
+        let (full_src, last_src) = (&src[..out_bytes - 1], src[out_bytes - 1] & tail_mask);
+        let (words, remainder) = full_src.as_chunks::<8>();
+        let (dst_words, _) = out.as_chunks_mut::<8>();
+        for (word, dst) in words.iter().zip(dst_words) {
+            all_valid &= u64::from_le_bytes(*word) == u64::MAX;
+            *dst = *word;
         }
+        let rem_offset = words.len() * 8;
+        for (index, &byte) in remainder.iter().enumerate() {
+            all_valid &= byte == u8::MAX;
+            out[rem_offset + index] = byte;
+        }
+        out[out_bytes - 1] = last_src;
+        all_valid &= last_src == tail_mask;
+    } else {
+        all_valid =
+            copy_validity_range_unaligned(validity_bytes, byte_start, bit_shift, tail_mask, out);
     }
-    let tail_bits = len & BYTE_BIT_MASK;
-    if tail_bits != 0 {
-        out[out_bytes - 1] &= (1u8 << tail_bits) - 1;
-    }
-    let valid_count: usize = out.iter().map(|&byte| byte.count_ones() as usize).sum();
-    if valid_count == len {
+
+    if all_valid {
         out.clear();
         false
     } else {
         true
     }
+}
+
+/// Shift unaligned validity bits (`bit_shift` in `1..=7`) from `validity_bytes[byte_start..]`
+/// into `out`, returning `true` iff every copied bit is valid.
+fn copy_validity_range_unaligned(
+    validity_bytes: &[u8],
+    byte_start: usize,
+    bit_shift: usize,
+    tail_mask: u8,
+    out: &mut [u8],
+) -> bool {
+    let out_bytes = out.len();
+    let inverse_shift = 8 - bit_shift;
+    let mut all_valid = true;
+    let mut byte_index = 0usize;
+    while byte_index + 8 < out_bytes && byte_start + byte_index + 9 <= validity_bytes.len() {
+        let src_pos = byte_start + byte_index;
+        let low_word = u64::from_le_bytes(
+            validity_bytes[src_pos..src_pos + 8]
+                .try_into()
+                .expect("loop bound guarantees 8 source bytes"),
+        );
+        let next_byte = u64::from(validity_bytes[src_pos + 8]);
+        let shifted = (low_word >> bit_shift) | (next_byte << (64 - bit_shift));
+        out[byte_index..byte_index + 8].copy_from_slice(&shifted.to_le_bytes());
+        all_valid &= shifted == u64::MAX;
+        byte_index += 8;
+    }
+    while byte_index < out_bytes - 1 {
+        let src_pos = byte_start + byte_index;
+        let byte =
+            (validity_bytes[src_pos] >> bit_shift) | (validity_bytes[src_pos + 1] << inverse_shift);
+        out[byte_index] = byte;
+        all_valid &= byte == u8::MAX;
+        byte_index += 1;
+    }
+    let src_pos = byte_start + out_bytes - 1;
+    let low_bits = validity_bytes[src_pos] >> bit_shift;
+    // Past the bitmap's last byte the 0 only fills bit positions `>= len`, which `tail_mask`
+    // clears.
+    let high_bits = validity_bytes.get(src_pos + 1).copied().unwrap_or(0) << inverse_shift;
+    let last_byte = (low_bits | high_bits) & tail_mask;
+    out[out_bytes - 1] = last_byte;
+    all_valid & (last_byte == tail_mask)
 }
 
 /// Extract an Arrow LSB-first validity bitmap for arbitrary row `indices` into `out`.
@@ -359,19 +428,43 @@ pub(crate) fn copy_validity_indices(
         return false;
     }
     let out_bytes = indices.len().div_ceil(8);
-    out.resize(out_bytes, 0);
+    out.reserve(out_bytes);
     let mut any_null = false;
-    for (out_offset, &row) in indices.iter().enumerate() {
-        let row_index = row as usize;
-        assert!(
-            row_index < row_count,
-            "the caller bounds-checked every index"
-        );
-        if ((validity_bytes[row_index >> BYTE_SHIFT] >> (row_index & BYTE_BIT_MASK)) & 1) != 0 {
-            out[out_offset >> BYTE_SHIFT] |= 1u8 << (out_offset & BYTE_BIT_MASK);
-        } else {
+    let (chunks, remainder) = indices.as_chunks::<8>();
+    for chunk in chunks {
+        let mut packed = 0u8;
+        for (bit, &row) in chunk.iter().enumerate() {
+            let row_index = row as usize;
+            assert!(
+                row_index < row_count,
+                "the caller bounds-checked every index"
+            );
+            let valid =
+                (validity_bytes[row_index >> BYTE_SHIFT] >> (row_index & BYTE_BIT_MASK)) & 1;
+            packed |= valid << bit;
+        }
+        if packed != u8::MAX {
             any_null = true;
         }
+        out.push(packed);
+    }
+    if !remainder.is_empty() {
+        let mut packed = 0u8;
+        for (bit, &row) in remainder.iter().enumerate() {
+            let row_index = row as usize;
+            assert!(
+                row_index < row_count,
+                "the caller bounds-checked every index"
+            );
+            let valid =
+                (validity_bytes[row_index >> BYTE_SHIFT] >> (row_index & BYTE_BIT_MASK)) & 1;
+            packed |= valid << bit;
+        }
+        let expected = (1u8 << remainder.len()) - 1;
+        if packed != expected {
+            any_null = true;
+        }
+        out.push(packed);
     }
     if !any_null {
         out.clear();
@@ -449,4 +542,112 @@ pub(crate) fn copy_validity_mask(
         out.clear();
     }
     any_null
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_bitmap(bits: &[bool]) -> Vec<u8> {
+        let mut out = vec![0u8; bits.len().div_ceil(8)];
+        for (i, &v) in bits.iter().enumerate() {
+            if v {
+                out[i >> 3] |= 1u8 << (i & 7);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn validity_bitmap_normalize_range_and_indices_wordwise() {
+        // 1. normalize_validity: all-valid with trailing garbage -> None; mixed masks tail bits.
+        for n in [0u32, 1, 7, 8, 9, 63, 64, 65, 130, 200] {
+            let req = (n as usize).div_ceil(8);
+            assert_eq!(
+                normalize_validity(Some(&vec![0xFFu8; req + 2]), n).expect("ok"),
+                (None, 0)
+            );
+            if n > 0 {
+                let mut mixed = vec![0xFFu8; req];
+                mixed[0] &= !1;
+                let last = (n - 1) as usize;
+                mixed[last >> 3] &= !(1u8 << (last & 7));
+                let (norm, nulls) = normalize_validity(Some(&mixed), n).expect("ok");
+                assert_eq!(nulls, if n == 1 { 1 } else { 2 });
+                let norm = norm.expect("has nulls");
+                assert_eq!(norm.len(), req);
+                if (n & 7) != 0 {
+                    assert_eq!(norm[req - 1] >> (n & 7), 0);
+                }
+            }
+        }
+
+        // 2. copy_validity_range: aligned & unaligned, all-valid & mixed, multi-word.
+        let mut bits = vec![true; 200];
+        for i in [5, 73, 140, 199] {
+            bits[i] = false;
+        }
+        let raw = build_bitmap(&bits);
+        let mut out = Vec::new();
+        for r in [
+            0..0,
+            0..8,
+            8..72,
+            8..73,
+            16..150,
+            6..73,
+            3..199,
+            74..140,
+            195..200,
+            192..199,
+        ] {
+            let exp = &bits[r.clone()];
+            let exp_null = exp.iter().any(|&b| !b);
+            assert_eq!(
+                copy_validity_range(Some(&raw), r.clone(), &mut out),
+                exp_null
+            );
+            assert_eq!(
+                out,
+                if exp_null {
+                    build_bitmap(exp)
+                } else {
+                    Vec::new()
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn copy_validity_indices_chunked_multiples_and_remainder() {
+        let bits80: Vec<bool> = (0..80).map(|i| i % 7 != 0).collect();
+        let raw80 = build_bitmap(&bits80);
+        let mut out = Vec::new();
+        for count in [0usize, 1, 7, 8, 9, 16, 23] {
+            let idx: Vec<u32> = (0..count).map(|i| narrow::<u32, _>((i * 5) % 80)).collect();
+            let exp: Vec<bool> = idx.iter().map(|&i| bits80[i as usize]).collect();
+            let exp_null = exp.iter().any(|&b| !b);
+            assert_eq!(
+                copy_validity_indices(Some(&raw80), 80, &idx, &mut out),
+                exp_null
+            );
+            assert_eq!(
+                out,
+                if exp_null {
+                    build_bitmap(&exp)
+                } else {
+                    Vec::new()
+                }
+            );
+
+            let valid_idx: Vec<u32> = (0..80u32)
+                .filter(|&i| i % 7 != 0)
+                .cycle()
+                .take(count)
+                .collect();
+            assert!(
+                !copy_validity_indices(Some(&raw80), 80, &valid_idx, &mut out) && out.is_empty()
+            );
+        }
+    }
 }

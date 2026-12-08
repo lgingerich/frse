@@ -12,7 +12,7 @@ use std::ops::{Range, RangeInclusive};
 use std::sync::OnceLock;
 
 use crate::errors::CodecError;
-use crate::util::bitmap::{BYTE_BIT_MASK, BYTE_SHIFT};
+use crate::util::bitmap::BYTE_BIT_MASK;
 use crate::util::{f64_to_usize, narrow, u64_to_usize};
 
 /// Number of integers per packed FOR mini-block group (`64`, matching `MINI_BLOCK_ROWS` and
@@ -74,6 +74,28 @@ pub(crate) trait WireSink {
     fn write_u128_le(&mut self, value: u128) {
         self.extend_bytes(&value.to_le_bytes());
     }
+
+    /// Reserve 4 bytes for a little-endian `u32` that will be filled in later via
+    /// [`Self::patch_u32_le`].
+    ///
+    /// Returns `Some(pos)` on sinks that support random-access patching (such as `Vec<u8>`),
+    /// or `None` on streaming/counting sinks.
+    #[inline]
+    fn reserve_u32_le(&mut self) -> Option<usize> {
+        None
+    }
+
+    /// Overwrite the 4-byte little-endian `u32` previously reserved at `pos` by
+    /// [`Self::reserve_u32_le`].
+    ///
+    /// # Panics
+    ///
+    /// Panics on sinks that do not support patching (where [`Self::reserve_u32_le`] returns
+    /// `None`), or if `pos` is out of bounds.
+    #[inline]
+    fn patch_u32_le(&mut self, _pos: usize, _value: u32) {
+        unreachable!("patch_u32_le is only valid after reserve_u32_le returned Some(pos)");
+    }
 }
 
 impl WireSink for Vec<u8> {
@@ -90,6 +112,18 @@ impl WireSink for Vec<u8> {
     #[inline]
     fn written_bytes(&self) -> u64 {
         self.len() as u64
+    }
+
+    #[inline]
+    fn reserve_u32_le(&mut self) -> Option<usize> {
+        let pos = self.len();
+        self.extend_from_slice(&[0u8; size_of::<u32>()]);
+        Some(pos)
+    }
+
+    #[inline]
+    fn patch_u32_le(&mut self, pos: usize, value: u32) {
+        self[pos..pos + size_of::<u32>()].copy_from_slice(&value.to_le_bytes());
     }
 }
 
@@ -710,23 +744,8 @@ fn write_packed_group(values: &[u32], out: &mut impl WireSink) {
     let value_min_code = value_min_code_of(value_min);
     let start = out.written_bytes();
 
-    let mut exception_indices = [0u8; PACKED_GROUP_SIZE];
-    let mut exception_deltas = [0u32; PACKED_GROUP_SIZE];
-    let mut exception_count = 0usize;
-    if bit_width > 0 {
-        for (lane, &value) in values.iter().enumerate() {
-            if value != value_min {
-                exception_indices[exception_count] = narrow(lane);
-                exception_deltas[exception_count] = value - value_min;
-                exception_count += 1;
-            }
-        }
-    }
-    assert_eq!(
-        exception_count, stats.exception_count as usize,
-        "every value other than the minimum is an exception"
-    );
-    let use_sparse = sparse_is_canonical(count, exception_count, u32::from(bit_width));
+    let use_sparse =
+        sparse_is_canonical(count, stats.exception_count as usize, u32::from(bit_width));
 
     let header = (value_min_code << 6)
         | if use_sparse {
@@ -742,6 +761,20 @@ fn write_packed_group(values: &[u32], out: &mut impl WireSink) {
         _ => out.write_u32_le(value_min),
     }
     if use_sparse {
+        let mut exception_indices = [0u8; PACKED_GROUP_SIZE];
+        let mut exception_deltas = [0u32; PACKED_GROUP_SIZE];
+        let mut exception_count = 0usize;
+        for (lane, &value) in values.iter().enumerate() {
+            if value != value_min {
+                exception_indices[exception_count] = narrow(lane);
+                exception_deltas[exception_count] = value - value_min;
+                exception_count += 1;
+            }
+        }
+        assert_eq!(
+            exception_count, stats.exception_count as usize,
+            "every value other than the minimum is an exception"
+        );
         out.push_byte(narrow(exception_count));
         out.push_byte(bit_width);
         out.extend_bytes(&exception_indices[..exception_count]);
@@ -782,9 +815,9 @@ pub(crate) fn write_packed_u32_lens(prefix_offsets: &[u32], out: &mut impl WireS
 /// Write `values` as one canonical packed array: nothing for zero values, one bare group for up to
 /// [`PACKED_GROUP_SIZE`] values, else the `payload_len` header and the groups.
 ///
-/// Group statistics are computed twice, once to size `payload_len` and once while writing each
-/// group: the header precedes the groups and [`WireSink`] cannot patch bytes it already wrote. A
-/// counting sink stops after the first pass.
+/// Patchable sinks (`Vec<u8>`) write all groups in a single pass and patch `payload_len`
+/// afterwards; counting sinks run only the sizing pass; non-patchable streaming sinks
+/// (`SipHasher24`) fall back to two passes when a `payload_len` header is required.
 fn write_packed(values: &(impl PackedValues + ?Sized), out: &mut impl WireSink) {
     let count = values.count();
     if count == 0 {
@@ -796,22 +829,39 @@ fn write_packed(values: &(impl PackedValues + ?Sized), out: &mut impl WireSink) 
         0
     };
     let mut scratch = [0u32; PACKED_GROUP_SIZE];
+    if out.is_counting() {
+        let mut payload_len = 0usize;
+        for range in group_ranges(count) {
+            let group = values.group(range, &mut scratch);
+            payload_len += GroupStats::of(group).wire_len(group.len());
+        }
+        out.skip_bytes(header_len + payload_len);
+        return;
+    }
+    if header_len == 0 {
+        write_packed_group(values.group(0..count, &mut scratch), out);
+        return;
+    }
+    if let Some(len_pos) = out.reserve_u32_le() {
+        let payload_start = out.written_bytes();
+        for range in group_ranges(count) {
+            write_packed_group(values.group(range, &mut scratch), out);
+        }
+        let payload_len = out.written_bytes() - payload_start;
+        let payload_len_u32 = u32::try_from(payload_len)
+            .expect("block limits keep a packed array payload under 4 GiB");
+        out.patch_u32_le(len_pos, payload_len_u32);
+        return;
+    }
     let mut payload_len = 0usize;
     for range in group_ranges(count) {
         let group = values.group(range, &mut scratch);
         payload_len += GroupStats::of(group).wire_len(group.len());
     }
-    if out.is_counting() {
-        out.skip_bytes(header_len + payload_len);
-        return;
-    }
     let start = out.written_bytes();
-    if header_len > 0 {
-        out.write_u32_le(
-            u32::try_from(payload_len)
-                .expect("block limits keep a packed array payload under 4 GiB"),
-        );
-    }
+    out.write_u32_le(
+        u32::try_from(payload_len).expect("block limits keep a packed array payload under 4 GiB"),
+    );
     for range in group_ranges(count) {
         write_packed_group(values.group(range, &mut scratch), out);
     }
@@ -1170,8 +1220,8 @@ fn borrow_packed_groups_raw<'a>(
 }
 
 /// Zero-copy borrowed view over a serialized `PackedU32` wire array (`O(1)` open, zero allocation
-/// for `sum()` and for `count <= 64` `get()`, and lazy `O(G)` group-offset indexing for `O(1)`
-/// random access when `count > 64`).
+/// for `sum()`/`unpack_into()`/`for_each_group()`, and lazy `O(G)` group-offset indexing for
+/// `O(1)` group-level random access via `unpack_group()` when `count > 64`).
 #[derive(Debug, Clone)]
 pub(crate) struct BorrowedPackedU32<'a> {
     count: u32,
@@ -1252,6 +1302,47 @@ impl<'a> BorrowedPackedU32<'a> {
         reader.finish()
     }
 
+    /// Unpack all elements into `out[..self.count]` with **zero heap allocation**, checking
+    /// truncation and canonical encoding.
+    pub(crate) fn unpack_into(&self, out: &mut [u32]) -> Result<(), CodecError> {
+        assert!(
+            out.len() >= self.len(),
+            "callers provide an output slice of at least self.count elements"
+        );
+        let mut offset = 0usize;
+        self.for_each_group(|group| {
+            let end = offset + group.len();
+            out[offset..end].copy_from_slice(group);
+            offset = end;
+        })?;
+        assert_eq!(offset, self.len(), "for_each_group visits every element");
+        Ok(())
+    }
+
+    /// Unpack the `group_index`-th 64-element group into `out` and return its valid length
+    /// (`1..=PACKED_GROUP_SIZE`), validating canonical encoding.
+    pub(crate) fn unpack_group(
+        &self,
+        group_index: usize,
+        out: &mut [u32; PACKED_GROUP_SIZE],
+    ) -> Result<usize, CodecError> {
+        let group_start_element = group_index * PACKED_GROUP_SIZE;
+        assert!(
+            group_start_element < self.len(),
+            "callers bounds-check group_index against the array group count"
+        );
+        let group_len = (self.len() - group_start_element).min(PACKED_GROUP_SIZE);
+        let group_byte_start = if self.len() <= PACKED_GROUP_SIZE {
+            0usize
+        } else {
+            self.group_offsets()?[group_index] as usize
+        };
+        let mut reader = WireReader::new(&self.raw[group_byte_start..]);
+        let group = parse_group(&mut reader, group_len, PackedWidth::U32)?;
+        unpack_group_checked(group, group_len, PackedWidth::U32, out)?;
+        Ok(group_len)
+    }
+
     /// Lazily build the `ceil(count / 64)` group byte-offset index for `O(1)` random access when
     /// `count > 64`.
     fn group_offsets(&self) -> Result<&[u32], CodecError> {
@@ -1277,85 +1368,6 @@ impl<'a> BorrowedPackedU32<'a> {
         match cached {
             Ok(group_byte_offsets) => Ok(group_byte_offsets.as_slice()),
             Err(err) => Err(err.clone()),
-        }
-    }
-
-    /// Read the `index`-th element (`index < self.count`) in `O(1)` time without materializing the
-    /// full array.
-    #[inline]
-    pub(crate) fn get(&self, index: usize) -> Result<u32, CodecError> {
-        assert!(
-            index < self.len(),
-            "callers bounds-check index against the array count before get"
-        );
-        let (group_start, group_len, lane) = if self.len() <= PACKED_GROUP_SIZE {
-            (0usize, self.len(), index)
-        } else {
-            let group_byte_offsets = self.group_offsets()?;
-            let group_index = index / PACKED_GROUP_SIZE;
-            let lane = index % PACKED_GROUP_SIZE;
-            let group_len = (self.len() - group_index * PACKED_GROUP_SIZE).min(PACKED_GROUP_SIZE);
-            (group_byte_offsets[group_index] as usize, group_len, lane)
-        };
-        let mut reader = WireReader::new(&self.raw[group_start..]);
-        let group = parse_group(&mut reader, group_len, PackedWidth::U32)?;
-        let delta = match group.sparse_indices {
-            None => read_packed_lane(group.bit_width, group.packed, lane),
-            Some(indices) => match indices.binary_search(&narrow(lane)) {
-                Ok(exception_offset) => {
-                    read_packed_lane(group.bit_width, group.packed, exception_offset)
-                }
-                Err(_) => 0,
-            },
-        };
-        group
-            .value_min
-            .checked_add(delta)
-            .ok_or(CodecError::CorruptBlock {
-                detail: "packed integer value overflow",
-            })
-    }
-}
-
-/// Extract the `lane`-th `bit_width`-bit unsigned integer (LSB-first) from `packed` in `O(1)`.
-#[inline(always)]
-fn read_packed_lane(bit_width: u8, packed: &[u8], lane: usize) -> u32 {
-    match bit_width {
-        0 => 0,
-        8 => u32::from(packed[lane]),
-        16 => {
-            let position = lane * 2;
-            u32::from(u16::from_le_bytes([packed[position], packed[position + 1]]))
-        }
-        32 => {
-            let position = lane * 4;
-            u32::from_le_bytes([
-                packed[position],
-                packed[position + 1],
-                packed[position + 2],
-                packed[position + 3],
-            ])
-        }
-        _ => {
-            assert!(
-                bit_width < 32,
-                "dense widths are 0..=32 and 0, 8, 16, 32 are matched above"
-            );
-            let bit_width_usize = usize::from(bit_width);
-            let bit_offset = lane * bit_width_usize;
-            assert!(
-                bit_offset + bit_width_usize <= packed.len() * 8,
-                "callers check lane < group_len, so the lane's bits lie inside packed"
-            );
-            let byte_offset = bit_offset >> BYTE_SHIFT;
-            let bit_shift: u32 = narrow(bit_offset & BYTE_BIT_MASK);
-            let mask = (1u64 << u32::from(bit_width)) - 1;
-            let avail = (packed.len() - byte_offset).min(5);
-            let mut word = 0u64;
-            for offset in 0..avail {
-                word |= u64::from(packed[byte_offset + offset]) << (offset * 8);
-            }
-            narrow((word >> bit_shift) & mask)
         }
     }
 }
@@ -1506,7 +1518,7 @@ mod tests {
             assert_eq!(decoded, values);
             assert!(reader.finish().is_ok());
 
-            // Verify BorrowedPackedU32 sum() and O(1) get() match every element.
+            // Verify BorrowedPackedU32 sum(), unpack_into(), and unpack_group() match every element.
             let mut b_reader = WireReader::new(&buffer);
             let Ok(borrowed) = BorrowedPackedU32::borrow(
                 &mut b_reader,
@@ -1518,8 +1530,15 @@ mod tests {
             if let Some(expected_sum) = values.iter().try_fold(0u32, |acc, &v| acc.checked_add(v)) {
                 assert_eq!(borrowed.sum().ok(), Some(expected_sum));
             }
-            for (index, &want) in values.iter().enumerate() {
-                assert_eq!(borrowed.get(index).ok(), Some(want));
+            let mut unpacked = vec![0u32; values.len()];
+            borrowed.unpack_into(&mut unpacked).expect("unpack_into");
+            assert_eq!(unpacked, values);
+            let mut group_buf = [0u32; PACKED_GROUP_SIZE];
+            for (group_index, chunk) in values.chunks(PACKED_GROUP_SIZE).enumerate() {
+                let len = borrowed
+                    .unpack_group(group_index, &mut group_buf)
+                    .expect("unpack_group");
+                assert_eq!(&group_buf[..len], chunk);
             }
         }
     }
@@ -1557,11 +1576,15 @@ mod tests {
                 u32::try_from(values.len()).expect("test sizes fit u32"),
             )
             .expect("borrow");
-            for index in [0, 1, 2, 3, 63, 64, 65, 128, 129] {
+            let mut group_buf = [0u32; PACKED_GROUP_SIZE];
+            for (group_index, chunk) in values.chunks(PACKED_GROUP_SIZE).enumerate() {
+                let len = borrowed
+                    .unpack_group(group_index, &mut group_buf)
+                    .expect("unpack_group");
                 assert_eq!(
-                    borrowed.get(index).expect("get"),
-                    values[index],
-                    "get bit_width={bit_width} index={index}"
+                    &group_buf[..len],
+                    chunk,
+                    "unpack_group bit_width={bit_width} group={group_index}"
                 );
             }
         }
@@ -1763,7 +1786,7 @@ mod tests {
         assert_eq!(decoded, values);
         assert!(reader.finish().is_ok());
 
-        // Zero-copy BorrowedPackedU32::get() parity across every index.
+        // Zero-copy BorrowedPackedU32::unpack_into() and unpack_group() parity across every index.
         let mut borrow_reader = WireReader::new(&buffer);
         let borrowed = BorrowedPackedU32::borrow(
             &mut borrow_reader,
@@ -1771,11 +1794,20 @@ mod tests {
         )
         .expect("sparse borrow");
         assert!(borrow_reader.finish().is_ok());
-        for (index, &expected) in values.iter().enumerate() {
+        let mut unpacked = vec![0u32; values.len()];
+        borrowed
+            .unpack_into(&mut unpacked)
+            .expect("sparse unpack_into");
+        assert_eq!(unpacked, values);
+        let mut group_buf = [0u32; PACKED_GROUP_SIZE];
+        for (group_index, chunk) in values.chunks(PACKED_GROUP_SIZE).enumerate() {
+            let len = borrowed
+                .unpack_group(group_index, &mut group_buf)
+                .expect("sparse unpack_group");
             assert_eq!(
-                borrowed.get(index),
-                Ok(expected),
-                "borrowed mismatch at {index}"
+                &group_buf[..len],
+                chunk,
+                "borrowed mismatch at group {group_index}"
             );
         }
 
@@ -1849,5 +1881,65 @@ mod tests {
             read_packed_u32_slice(&mut reader, 64),
             Err(CodecError::CorruptBlock { .. })
         ));
+    }
+
+    #[test]
+    fn write_packed_matches_counting_sink_and_siphasher() {
+        use crate::util::bytes::SipHasher24;
+
+        let mut mixed_u32 = vec![0u32; 200];
+        // Group 0: sparse (min=0)
+        mixed_u32[5] = 4000;
+        mixed_u32[41] = 2048;
+        // Group 1: dense (diverse values)
+        for (offset, slot) in (0u32..).zip(&mut mixed_u32[64..128]) {
+            *slot = 100 + offset * 37;
+        }
+        // Group 2: constant
+        mixed_u32[128..192].fill(77_777);
+        // Group 3: partial dense tail
+        for (offset, slot) in (0u32..).zip(&mut mixed_u32[192..200]) {
+            *slot = 10 + offset * 3;
+        }
+
+        let u32_cases: &[&[u32]] = &[
+            &[],
+            &[42],
+            &[10; 64],
+            &mixed_u32[..64],
+            &mixed_u32[64..128],
+            &mixed_u32,
+        ];
+        for &values in u32_cases {
+            let mut vec_out = Vec::new();
+            write_packed_u32_slice(values, &mut vec_out);
+
+            let mut counter = CountingSink::default();
+            write_packed_u32_slice(values, &mut counter);
+            assert_eq!(counter.written_bytes(), vec_out.len() as u64);
+
+            let mut direct_hash = SipHasher24::with_frse_keys();
+            write_packed_u32_slice(values, &mut direct_hash);
+            let mut vec_hash = SipHasher24::with_frse_keys();
+            vec_hash.write(&vec_out);
+            assert_eq!(direct_hash.finish(), vec_hash.finish());
+
+            let mut reader = WireReader::new(&vec_out);
+            let decoded = read_packed_u32_slice(&mut reader, values.len()).expect("roundtrip u32");
+            assert_eq!(decoded, values);
+            assert!(reader.finish().is_ok());
+        }
+
+        let u16_values: Vec<u16> = (0..135u16).map(|i| (i * 19) % 500).collect();
+        let mut u16_vec = Vec::new();
+        write_packed_u16_slice(&u16_values, &mut u16_vec);
+        let mut u16_counter = CountingSink::default();
+        write_packed_u16_slice(&u16_values, &mut u16_counter);
+        assert_eq!(u16_counter.written_bytes(), u16_vec.len() as u64);
+        let mut u16_direct_hash = SipHasher24::with_frse_keys();
+        write_packed_u16_slice(&u16_values, &mut u16_direct_hash);
+        let mut u16_vec_hash = SipHasher24::with_frse_keys();
+        u16_vec_hash.write(&u16_vec);
+        assert_eq!(u16_direct_hash.finish(), u16_vec_hash.finish());
     }
 }

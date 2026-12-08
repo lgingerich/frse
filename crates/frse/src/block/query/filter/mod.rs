@@ -22,12 +22,20 @@ pub use eq::InSet;
 
 use whole_dictionary::broadcast_whole_dictionary_hits;
 
-use crate::block::{BlockData, FrseBlock, ResidualData, raw_row_span, row_len};
+use crate::block::{BlockData, FrseBlock, PrefixFrame, ResidualData, raw_row_span, row_len};
 use crate::codecs::radix::RadixExceptions;
 use crate::errors::RowError;
 use crate::util::bitmap::{
     ActiveRows, BITMAP_WORD_BITS, init_bitmap, set_bit, validity_word, word_tail_mask,
 };
+
+/// A `PrefixFrame`-backed framed block's prefix, row offsets, and residual stage borrowed together.
+#[derive(Clone, Copy)]
+pub(super) struct PrefixFramed<'a> {
+    pub(super) prefix: &'a PrefixFrame,
+    pub(super) row_out_offsets: &'a [u32],
+    pub(super) residuals: &'a ResidualData,
+}
 
 /// Evaluate `predicate` over active PFOR sparse radix exception rows (`O(|exceptions|)`, zero cost
 /// when `None`).
@@ -161,16 +169,18 @@ impl FrseBlock {
         F: FnMut(&[u8]) -> bool,
     {
         if let Some(active_rows) = self.begin_filter(selection_mask, output_bitmap)? {
-            self.filter_predicate_rows(active_rows, output_bitmap, predicate);
+            self.filter_predicate_rows(active_rows, 0, output_bitmap, predicate);
         }
         Ok(())
     }
 
     /// [`Self::filter_predicate`] after the filter prologue, for filters that ran
-    /// [`Self::begin_filter`] themselves before falling back to a generic predicate.
+    /// [`Self::begin_filter`] themselves before falling back to a generic predicate. Rows shorter
+    /// than `min_len` cannot match and skip per-row decoding.
     fn filter_predicate_rows(
         &self,
         active_rows: ActiveRows<'_>,
+        min_len: usize,
         output_bitmap: &mut [u64],
         mut predicate: impl FnMut(&[u8]) -> bool,
     ) {
@@ -202,7 +212,9 @@ impl FrseBlock {
                 active_rows.for_each(|row_index| {
                     let (payload_start, payload_end) =
                         raw_row_span(offsets_ref, row_out_offsets, row_index);
-                    if predicate(&payload[payload_start..payload_end]) {
+                    if payload_end - payload_start >= min_len
+                        && predicate(&payload[payload_start..payload_end])
+                    {
                         set_bit(output_bitmap, row_index);
                     }
                 });
@@ -213,11 +225,47 @@ impl FrseBlock {
                 self.filter_predicate_framed(
                     row_out_offsets,
                     active_rows,
+                    min_len,
                     output_bitmap,
                     predicate,
                 );
             }
         }
+    }
+
+    /// Evaluates a predicate over a `Framed` block using L1-batched SIMD range decoding when
+    /// `active_rows` is unmasked or selects at least 25% of rows (`active_count * 4 >= row_count`).
+    /// Returns `true` if handled (including when `active_rows` is empty), or `false` when the
+    /// caller should run its sparse per-row path.
+    #[inline]
+    pub(super) fn try_filter_framed_batched(
+        &self,
+        row_out_offsets: &[u32],
+        active_rows: ActiveRows<'_>,
+        output_bitmap: &mut [u64],
+        mut matches_row: impl FnMut(usize, &[u8]) -> bool,
+    ) -> bool {
+        if !active_rows.is_masked() {
+            self.for_each_row_batched(row_out_offsets, |row_index, decoded| {
+                if matches_row(row_index, decoded) {
+                    set_bit(output_bitmap, row_index);
+                }
+            });
+            return true;
+        }
+        let active_count = active_rows.count_ones();
+        if active_count == 0 {
+            return true;
+        }
+        if active_count * 4 >= self.row_count as usize {
+            self.for_each_row_batched(row_out_offsets, |row_index, decoded| {
+                if active_rows.contains(row_index) && matches_row(row_index, decoded) {
+                    set_bit(output_bitmap, row_index);
+                }
+            });
+            return true;
+        }
+        false
     }
 
     /// Evaluate a generic predicate over a `Framed` block: uses L1-batched SIMD range decoding
@@ -226,40 +274,154 @@ impl FrseBlock {
         &self,
         row_out_offsets: &[u32],
         active_rows: ActiveRows<'_>,
+        min_len: usize,
         output_bitmap: &mut [u64],
         mut predicate: impl FnMut(&[u8]) -> bool,
     ) {
-        if !active_rows.is_masked() {
-            self.for_each_row_batched(row_out_offsets, |row_index, decoded| {
-                if predicate(decoded) {
-                    set_bit(output_bitmap, row_index);
-                }
-            });
+        if self.try_filter_framed_batched(
+            row_out_offsets,
+            active_rows,
+            output_bitmap,
+            |_, decoded| decoded.len() >= min_len && predicate(decoded),
+        ) {
             return;
         }
-        let active_count = active_rows.count_ones();
-        if active_count == 0 {
-            return;
-        }
-        if active_count * 4 >= self.row_count as usize {
-            self.for_each_row_batched(row_out_offsets, |row_index, decoded| {
-                if active_rows.contains(row_index) && predicate(decoded) {
+        active_rows.for_each(|row_index| {
+            let row_byte_len = row_len(row_out_offsets, row_index);
+            if row_byte_len < min_len {
+                return;
+            }
+            if row_byte_len == 0 {
+                if predicate(b"") {
                     set_bit(output_bitmap, row_index);
                 }
-            });
+                return;
+            }
+            if self.with_decoded_valid_row(row_index, |decoded| predicate(decoded)) {
+                set_bit(output_bitmap, row_index);
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codecs::symbol::NeedleHeads;
+    use crate::{AnchorMode, EncodeInput, EncodeOptions, FrseCodec, ResidualMode};
+
+    fn expected_bm(
+        rows: &[Option<Vec<u8>>],
+        mask: Option<&[u64]>,
+        mut pred: impl FnMut(&[u8]) -> bool,
+    ) -> Vec<u64> {
+        let mut out = vec![0u64; rows.len().div_ceil(64)];
+        for (i, r) in rows.iter().enumerate() {
+            if mask.is_none_or(|m| (m[i / 64] >> (i % 64)) & 1 != 0)
+                && r.as_deref().is_some_and(&mut pred)
+            {
+                out[i / 64] |= 1u64 << (i % 64);
+            }
+        }
+        out
+    }
+
+    fn encode_opt(rows: &[Option<Vec<u8>>]) -> FrseBlock {
+        let mut val = vec![0u8; rows.len().div_ceil(8)];
+        let slices: Vec<&[u8]> = rows
+            .iter()
+            .enumerate()
+            .map(|(i, r)| match r {
+                Some(b) => {
+                    val[i / 8] |= 1u8 << (i % 8);
+                    b.as_slice()
+                }
+                None => b"",
+            })
+            .collect();
+        let inp = if rows.iter().any(Option::is_none) {
+            EncodeInput::slices(&slices).with_validity(&val)
         } else {
-            active_rows.for_each(|row_index| {
-                let row_byte_len = row_len(row_out_offsets, row_index);
-                if row_byte_len == 0 {
-                    if predicate(b"") {
-                        set_bit(output_bitmap, row_index);
-                    }
-                    return;
-                }
-                if self.with_decoded_valid_row(row_index, |decoded| predicate(decoded)) {
-                    set_bit(output_bitmap, row_index);
-                }
-            });
+            EncodeInput::slices(&slices)
+        };
+        FrseCodec::default()
+            .encode_with(inp, EncodeOptions::new())
+            .expect("encode")
+    }
+
+    #[test]
+    fn direct_symbol_all_reject_verdicts_and_empty_row_semantics() {
+        let rows: Vec<Option<Vec<u8>>> = (0..200usize)
+            .map(|i| {
+                match i {
+            _ if i % 19 == 0 => None,
+            _ if i % 13 == 0 => Some(Vec::new()),
+            _ => Some(
+                format!(
+                    "{}{}{}-{i:03} the quick brown fox jumps over the lazy dog and returns home",
+                    char::from(b'A' + u8::try_from(i % 26).expect("u8")),
+                    char::from(b'a' + u8::try_from((i * 7) % 26).expect("u8")),
+                    char::from(b'0' + u8::try_from((i * 3) % 10).expect("u8"))
+                )
+                .into_bytes(),
+            ),
         }
+            })
+            .collect();
+        let block = encode_opt(&rows);
+        assert_eq!(
+            (block.anchor_mode(), block.residual_mode()),
+            (AnchorMode::Direct, ResidualMode::Symbol)
+        );
+        let BlockData::Framed {
+            prefix: None,
+            residuals: ResidualData::Symbol {
+                symbol_table: st, ..
+            },
+            ..
+        } = &block.data
+        else {
+            unreachable!()
+        };
+
+        let (mut vb, heads) = (Vec::new(), NeedleHeads::new(&[b"~a1".as_slice(), b"~a2"]));
+        for rej in [
+            st.all_verdicts_rejected(st.build_in_verdicts(&heads, &mut vb)),
+            st.all_verdicts_rejected(st.build_prefix_verdicts(b"~nope", &mut vb)),
+            st.all_verdicts_rejected(st.build_suffix_verdicts(b"nope~", &mut vb)),
+            st.all_verdicts_rejected(st.build_gt_verdicts(b"\xff", &mut vb)),
+            st.all_verdicts_rejected(st.build_ge_verdicts(b"\xff", &mut vb)),
+            st.all_verdicts_rejected(st.build_lt_verdicts(b"\x01", &mut vb)),
+            st.all_verdicts_rejected(st.build_le_verdicts(b"\x01", &mut vb)),
+            st.all_verdicts_rejected(st.build_eq_ignore_ascii_case_verdicts(b"~nope", &mut vb)),
+            st.all_verdicts_rejected(st.build_prefix_ignore_ascii_case_verdicts(b"~nope", &mut vb)),
+            st.all_verdicts_rejected(st.build_suffix_ignore_ascii_case_verdicts(b"nope~", &mut vb)),
+        ] {
+            assert!(rej);
+        }
+
+        let (empty_bm, zero) = (
+            expected_bm(&rows, None, <[u8]>::is_empty),
+            vec![0u64; rows.len().div_ceil(64)],
+        );
+        let mut bm = Vec::new();
+        let (f, ci) = (block.filter(), block.filter().ignore_ascii_case());
+        let check = |buf: &mut Vec<u64>,
+                     run: &dyn Fn(&mut Vec<u64>) -> Result<(), RowError>,
+                     want: &[u64]| {
+            run(buf).expect("filter");
+            assert_eq!(buf.as_slice(), want);
+        };
+        check(&mut bm, &|o| f.in_values(&[b"~a1", b"~a2"], o), &zero);
+        check(&mut bm, &|o| f.in_values(&[b"", b"~a1"], o), &empty_bm);
+        check(&mut bm, &|o| f.starts_with(b"~nope", o), &zero);
+        check(&mut bm, &|o| f.ends_with(b"nope~", o), &zero);
+        check(&mut bm, &|o| f.gt(b"\xff", o), &zero);
+        check(&mut bm, &|o| f.ge(b"\xff", o), &zero);
+        check(&mut bm, &|o| f.lt(b"\x01", o), &empty_bm);
+        check(&mut bm, &|o| f.le(b"\x01", o), &empty_bm);
+        check(&mut bm, &|o| ci.eq(b"~nope", o), &zero);
+        check(&mut bm, &|o| ci.starts_with(b"~nope", o), &zero);
+        check(&mut bm, &|o| ci.ends_with(b"nope~", o), &zero);
     }
 }

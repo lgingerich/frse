@@ -19,7 +19,9 @@ mod select;
 
 use std::sync::{Arc, OnceLock};
 
-use select::{AnchorChoice, WholeDictionaryCandidate, collect_anchor_sample, select_anchor_mode};
+use select::{
+    AnchorChoice, FramedChoice, WholeDictionaryCandidate, collect_anchor_sample, select_anchor_mode,
+};
 
 use super::{BlockData, EncodeOptions, FrseBlock, ResidualData};
 use crate::codecs::symbol::{SeedDictionary, SymbolTable};
@@ -113,45 +115,50 @@ impl FrseBlock {
             scratch.as_deref_mut(),
             WholeDictionaryCandidate::Included,
         ) {
-            AnchorChoice::WholeDictionary => {
+            AnchorChoice::WholeDictionary { fallback } => {
                 match Self::encode_whole_dictionary(rows, settings, scratch.as_deref_mut()) {
                     Ok(block) => return block,
                     Err(rows) => {
                         // WholeDictionary aborted mid-encode (cardinality or byte budget exceeded);
-                        // re-select among framed modes (`Stride8Prefix` / `PrefixDictionary` /
-                        // `Direct`).
-                        let fallback = select_anchor_mode(
-                            &sample,
-                            settings,
-                            scratch.as_deref_mut(),
-                            WholeDictionaryCandidate::Excluded,
-                        );
-                        (rows, fallback)
+                        // dispatch the tournament's winning framed mode directly when available,
+                        // or run framed selection if WholeDictionary took the prefilter fast-path.
+                        let framed = match fallback {
+                            Some(framed) => framed,
+                            None => match select_anchor_mode(
+                                &sample,
+                                settings,
+                                scratch.as_deref_mut(),
+                                WholeDictionaryCandidate::Excluded,
+                            ) {
+                                AnchorChoice::Framed(framed) => framed,
+                                AnchorChoice::WholeDictionary { .. } => {
+                                    unreachable!("WholeDictionary disabled on fallback selection")
+                                }
+                            },
+                        };
+                        (rows, framed)
                     }
                 }
             }
-            other => (rows, other),
+            AnchorChoice::Framed(framed) => (rows, framed),
         };
 
         match choice {
-            AnchorChoice::Stride8Prefix(trained_symbol) => {
+            FramedChoice::Stride8Prefix(trained_symbol) => {
                 Self::encode_stride8_prefix(rows, settings, trained_symbol, scratch)
             }
-            AnchorChoice::PrefixDictionary {
+            FramedChoice::PrefixDictionary {
                 prefixes,
                 trained_symbol,
             } => Self::encode_prefix_dictionary(rows, &prefixes, settings, trained_symbol, scratch),
-            AnchorChoice::Direct(trained_symbol) => {
+            FramedChoice::Direct(trained_symbol) => {
                 Self::encode_direct(rows, &sample.radix, settings, trained_symbol, scratch)
-            }
-            AnchorChoice::WholeDictionary => {
-                unreachable!("WholeDictionary disabled on fallback selection")
             }
         }
     }
 
-    /// The one constructor for encoded blocks: takes the validity bitmap from `rows` and computes
-    /// `wire_len` from the finished block, so no caller sees a placeholder size.
+    /// The one constructor for encoded blocks: takes the validity bitmap from `rows` and
+    /// initializes lazy `zone_map` and `wire_len` caches.
     fn assemble<'a, R: OwnedRowSource<'a>>(
         rows: R,
         has_checksum: bool,
@@ -172,7 +179,7 @@ impl FrseBlock {
         if null_count as usize == row_count {
             assert_eq!(total_raw_bytes, 0, "NULL rows hold no bytes");
         }
-        let mut block = Self {
+        Self {
             row_count: narrow(row_count),
             total_raw_bytes,
             validity,
@@ -182,16 +189,13 @@ impl FrseBlock {
             symbol_table,
             external_seed_fingerprint,
             data,
-            wire_len: 0,
-        };
-        // `compute_wire_len` counts the block's own writer, so it runs on the finished block.
-        block.wire_len = block.compute_wire_len();
-        block
+            wire_len: OnceLock::new(),
+        }
     }
 }
 
 /// The parts of a block an encoder chooses; [`FrseBlock::assemble`] adds the row count, validity,
-/// checksum flag, and wire size.
+/// and checksum flag.
 struct BlockContents {
     total_raw_bytes: u32,
     symbol_table: Option<Arc<SymbolTable>>,
@@ -220,10 +224,76 @@ fn collect_row_offsets<'a, R: RowSource<'a>>(rows: &R) -> (Vec<u32>, usize) {
     row_out_offsets.push(0u32);
     let mut running_offset = 0u32;
     for row_index in 0..rows.len() {
-        if rows.is_valid(row_index) {
-            running_offset += narrow::<u32, _>(rows.row(row_index).len());
+        if let Some(row) = rows.row_opt(row_index) {
+            running_offset += narrow::<u32, _>(row.len());
         }
         row_out_offsets.push(running_offset);
     }
     (row_out_offsets, running_offset as usize)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::util::input::SliceRows;
+    use crate::{AnchorMode, FrseCodec, ReadOptions};
+
+    #[test]
+    fn whole_dictionary_abort_dispatches_tournament_and_prefilter_fallbacks() {
+        let config = CodecConfig::default();
+        let settings = EncodeSettings {
+            config: &config,
+            seed: None,
+        };
+        let codec = FrseCodec::with_config(config);
+        let mk_row = |mut h: u64| -> Vec<u8> {
+            (0..48)
+                .map(|_| {
+                    h = h.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                    33 + ((h >> 56) as u8 % 90)
+                })
+                .collect()
+        };
+
+        // Case 1: tournament-selected WholeDictionary (`fallback: Some(_)`).
+        // Case 2: prefilter fast-path WholeDictionary (`fallback: None`).
+        for (row_count, pool, expect_fallback) in [(1024usize, 256usize, true), (4096, 4, false)] {
+            let max_g8 =
+                (row_count / crate::block::STRIDE8_ROWS) - (32 / crate::block::STRIDE8_ROWS);
+            let mut sampled = vec![false; row_count];
+            for c in 0..16usize {
+                let s = ((c * max_g8) / 15) * crate::block::STRIDE8_ROWS;
+                sampled[s..s + 32].fill(true);
+            }
+            let mut seq = 0usize;
+            let storage: Vec<Vec<u8>> = sampled
+                .iter()
+                .enumerate()
+                .map(|(i, &is_s)| {
+                    if is_s {
+                        let id = seq % pool;
+                        seq += 1;
+                        mk_row((id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+                    } else {
+                        mk_row((i as u64 + 1_000_000).wrapping_mul(0xBF58_476D_1CE4_E5B9))
+                    }
+                })
+                .collect();
+            let refs: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
+            let sample = collect_anchor_sample(&SliceRows::new(&refs, None).expect("rows"));
+            assert!(matches!(
+                select_anchor_mode(&sample, settings, None, WholeDictionaryCandidate::Included),
+                AnchorChoice::WholeDictionary { fallback } if fallback.is_some() == expect_fallback
+            ));
+            let block = codec.encode(&refs).expect("encode");
+            assert_ne!(block.anchor_mode(), AnchorMode::WholeDictionary);
+            let decoded =
+                FrseBlock::from_bytes(&block.to_bytes(), &ReadOptions::new()).expect("wire");
+            let (mut bytes, mut offsets) = (Vec::new(), Vec::new());
+            decoded.decode().all(&mut bytes, &mut offsets);
+            for (i, &exp) in refs.iter().enumerate() {
+                assert_eq!(&bytes[offsets[i] as usize..offsets[i + 1] as usize], exp);
+            }
+        }
+    }
 }

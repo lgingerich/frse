@@ -146,6 +146,20 @@ impl SymbolTable {
     /// Serialize dictionary into `out`.
     pub(crate) fn write_wire(&self, out: &mut impl WireSink) {
         self.assert_wire_rules();
+        if out.is_counting() {
+            if self.symbol_count == 0 {
+                out.skip_bytes(size_of::<u16>());
+                return;
+            }
+            let symbol_count = usize::from(self.symbol_count);
+            let phrase_bytes: usize = self.lens_pad[..symbol_count]
+                .iter()
+                .map(|&len| usize::from(len))
+                .sum();
+            // u16 symbol_count + u8 width_tag + u8 len_max + symbol_count lens + phrase_bytes
+            out.skip_bytes(size_of::<u16>() + 2 + symbol_count + phrase_bytes);
+            return;
+        }
         out.write_u16_le(self.symbol_count);
         if self.symbol_count == 0 {
             return;
@@ -521,5 +535,35 @@ mod tests {
         assert!(restored.encoder.get().is_none());
         assert!(restored.encoder().covers_all_bytes(&all_bytes));
         assert!(restored.encoder.get().is_some());
+    }
+
+    #[test]
+    fn write_wire_counting_sink_matches_vec_len() {
+        use crate::util::bytes::SipHasher24;
+        use crate::util::wire::CountingSink;
+
+        let empty = SymbolTable::empty();
+        let u8_table = SymbolTable::read_wire(&mut WireReader::new(&[
+            2, 0, 0, 3, 1, 3, b'x', b'a', b'b', b'c',
+        ]))
+        .expect("u8 table");
+        let u12_table =
+            SymbolTable::read_wire(&mut WireReader::new(&[2, 0, 1, 2, 2, 1, b'h', b'i', b'!']))
+                .expect("u12 table");
+
+        for table in [&empty, &u8_table, &u12_table] {
+            let mut wire = Vec::new();
+            table.write_wire(&mut wire);
+
+            let mut counter = CountingSink::default();
+            table.write_wire(&mut counter);
+            assert_eq!(counter.written_bytes(), wire.len() as u64);
+
+            let mut direct_hash = SipHasher24::with_frse_keys();
+            table.write_wire(&mut direct_hash);
+            let mut vec_hash = SipHasher24::with_frse_keys();
+            vec_hash.write(&wire);
+            assert_eq!(direct_hash.finish(), vec_hash.finish());
+        }
     }
 }

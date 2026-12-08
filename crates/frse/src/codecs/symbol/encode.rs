@@ -5,7 +5,7 @@
 //! - batch uniform row encoding reuses the unified [`SymbolTrainScratch`] 64K direct `[u16; 65536]`
 //!   LUT with sparse setup/teardown, emitting a continuous bit-packed token stream for `U12`.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use super::index::{PhraseIndex, Short2Map, read_le_prefix8};
 use super::train::{SymbolScratchSlot, with_symbol_scratch};
@@ -38,9 +38,13 @@ pub(crate) struct SymbolEncoder {
     symbol_table: Arc<SymbolTable>,
     /// Single-byte direct map (`byte -> code`). Valid for every byte present in the block.
     single: [u16; 256],
-    /// Compact L1d-resident 2-byte LUT (`key16 -> code`, `u16::MAX` if absent).
-    short2: Short2Map,
-    /// Raw 2-byte symbol list `(key16, code)` for sparse setup/teardown of the 64K LUT.
+    /// 256-bit bitmap of bytes with a single-byte fallback code in `single`.
+    covered_mask: [u64; 4],
+    /// Compact L1d-resident 2-byte LUT (`key16 -> code`, `u16::MAX` if absent), built lazily on
+    /// first single-slice `encode()` so `Direct` blocks never allocate it.
+    short2: OnceLock<Short2Map>,
+    /// Raw 2-byte symbol list `(key16, code)` for sparse setup/teardown of the 64K LUT and lazy
+    /// `Short2Map` construction.
     short2_entries: Vec<(u16, u16)>,
     index: PhraseIndex,
 }
@@ -51,7 +55,8 @@ impl SymbolEncoder {
         Self {
             symbol_table: Arc::new(SymbolTable::empty()),
             single: [u16::MAX; 256],
-            short2: Short2Map::empty(),
+            covered_mask: [0; 4],
+            short2: OnceLock::new(),
             short2_entries: Vec::new(),
             index: PhraseIndex::empty(),
         }
@@ -64,13 +69,15 @@ impl SymbolEncoder {
             return Self {
                 symbol_table,
                 single: [u16::MAX; 256],
-                short2: Short2Map::empty(),
+                covered_mask: [0; 4],
+                short2: OnceLock::new(),
                 short2_entries: Vec::new(),
                 index: PhraseIndex::empty(),
             };
         }
         let symbol_count = usize::from(symbol_table.symbol_count);
         let mut single = [u16::MAX; 256];
+        let mut covered_mask = [0u64; 4];
         let mut short2_entries: Vec<(u16, u16)> = Vec::with_capacity(symbol_count.min(512));
         let mut long_symbols: Vec<(u8, u16)> = Vec::with_capacity(symbol_count);
 
@@ -78,7 +85,11 @@ impl SymbolEncoder {
             let len = symbol_table.lens_pad[usize::from(symbol_id)];
             let entry = &symbol_table.table16[usize::from(symbol_id)];
             match len {
-                1 => single[usize::from(entry[0])] = symbol_id,
+                1 => {
+                    let byte = entry[0];
+                    single[usize::from(byte)] = symbol_id;
+                    covered_mask[usize::from(byte >> 6)] |= 1u64 << (byte & 63);
+                }
                 2 => {
                     let key = u16::from(entry[0]) | (u16::from(entry[1]) << 8);
                     short2_entries.push((key, symbol_id));
@@ -88,12 +99,12 @@ impl SymbolEncoder {
             }
         }
 
-        let short2 = Short2Map::build(&short2_entries);
         let index = PhraseIndex::build_from_symbol_table(&symbol_table, &mut long_symbols);
         Self {
             symbol_table,
             single,
-            short2,
+            covered_mask,
+            short2: OnceLock::new(),
             short2_entries,
             index,
         }
@@ -106,21 +117,41 @@ impl SymbolEncoder {
         self.symbol_table.symbol_count == 0
     }
 
+    /// True iff all 256 byte values have a single-byte fallback code (always true for `U12` seeds).
+    #[inline]
+    #[must_use]
+    pub(crate) fn covers_all_possible_bytes(&self) -> bool {
+        self.covered_mask == [u64::MAX; 4]
+    }
+
+    /// True iff every byte bit set in `present` has a single-byte fallback code in this encoder.
+    #[inline]
+    #[must_use]
+    pub(crate) fn covers_byte_mask(&self, present: [u64; 4]) -> bool {
+        (0..4).all(|word| (present[word] & !self.covered_mask[word]) == 0)
+    }
+
     /// True iff every byte in `source` has a single-byte fallback code in this encoder.
     #[inline]
     #[must_use]
     pub(crate) fn covers_all_bytes(&self, source: &[u8]) -> bool {
-        source
-            .iter()
-            .all(|&byte| self.single[usize::from(byte)] != u16::MAX)
+        self.covers_all_possible_bytes()
+            || source
+                .iter()
+                .all(|&byte| self.single[usize::from(byte)] != u16::MAX)
     }
 
     /// True iff every byte in every valid row of `rows` has a single-byte fallback code.
     #[inline]
     #[must_use]
     pub(crate) fn covers_all_source<'a, R: RowSource<'a>>(&self, rows: &R) -> bool {
+        if self.covers_all_possible_bytes() {
+            return true;
+        }
         for row_index in 0..rows.len() {
-            if rows.is_valid(row_index) && !self.covers_all_bytes(rows.row(row_index)) {
+            if let Some(row) = rows.row_opt(row_index)
+                && !self.covers_all_bytes(row)
+            {
                 return false;
             }
         }
@@ -131,12 +162,15 @@ impl SymbolEncoder {
     #[inline]
     pub(crate) fn encode(&self, source: &[u8], out: &mut Vec<u8>) {
         out.clear();
+        let short2 = self
+            .short2
+            .get_or_init(|| Short2Map::build(&self.short2_entries));
         match self.symbol_table.width {
-            SymbolWidth::U8 => self.encode_u8_with(source, &self.short2, out),
+            SymbolWidth::U8 => self.encode_u8_with(source, short2, out),
             SymbolWidth::U12 => {
                 let mut pending = None;
                 let mut total_tokens = 0u32;
-                self.encode_u12_stream(source, &self.short2, out, &mut pending, &mut total_tokens);
+                self.encode_u12_stream(source, short2, out, &mut pending, &mut total_tokens);
                 if let Some(code) = pending {
                     push_u12_single(code, out);
                 }
@@ -186,8 +220,8 @@ impl SymbolEncoder {
                 SymbolWidth::U8 => {
                     for row_index in 0..rows.len() {
                         row_token_offsets.push(narrow(payload.len()));
-                        if rows.is_valid(row_index) {
-                            self.encode_u8_with(rows.row(row_index), lut, payload);
+                        if let Some(row) = rows.row_opt(row_index) {
+                            self.encode_u8_with(row, lut, payload);
                         }
                     }
                     row_token_offsets.push(narrow(payload.len()));
@@ -197,9 +231,9 @@ impl SymbolEncoder {
                     let mut total_tokens = 0u32;
                     for row_index in 0..rows.len() {
                         row_token_offsets.push(total_tokens);
-                        if rows.is_valid(row_index) {
+                        if let Some(row) = rows.row_opt(row_index) {
                             self.encode_u12_stream(
-                                rows.row(row_index),
+                                row,
                                 lut,
                                 payload,
                                 &mut pending,
@@ -393,4 +427,27 @@ fn push_u12_pair(code0: u16, code1: u16, out: &mut Vec<u8>) {
 fn push_u12_single(code: u16, out: &mut Vec<u8>) {
     out.push((code & 0xFF) as u8);
     out.push((code >> 8) as u8);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::CodecConfig;
+
+    #[test]
+    fn short2_map_is_built_lazily_on_first_single_slice_encode() {
+        let rows: Vec<&[u8]> = vec![b"ababab_cdcdcd_efef"; 32];
+        let slice = rows.as_slice();
+        let (_table, encoder) = SymbolTable::train_scaled(&slice, 0, &CodecConfig::default(), None);
+        assert!(encoder.short2.get().is_none());
+
+        let (mut offsets, mut payload) = (Vec::new(), Vec::new());
+        encoder.encode_rows_uniform(&slice, &mut offsets, &mut payload, None);
+        assert!(encoder.short2.get().is_none());
+
+        let mut single = Vec::new();
+        encoder.encode(rows[0], &mut single);
+        assert!(encoder.short2.get().is_some());
+        assert_eq!(single, &payload[offsets[0] as usize..offsets[1] as usize]);
+    }
 }

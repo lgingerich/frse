@@ -60,10 +60,11 @@ impl FrseBlock {
                             let batch_end =
                                 stream_batch_end(row_out_offsets, batch_start, row_count);
                             self.decode_range_impl(
-                        narrow(batch_start)..narrow(batch_end),
-                        decoded_buffer,
-                        batch_offsets,
-                    )
+                                narrow(batch_start)..narrow(batch_end),
+                                decoded_buffer,
+                                batch_offsets,
+                                None,
+                            )
                     .expect(
                         "batch_start < batch_end <= row_count, so decode_range cannot reject \
                          the range",

@@ -13,9 +13,7 @@ use super::decode::{read_u12_token, unpack_u12_pair};
 use super::{SymbolStream, SymbolTable, SymbolWidth, u12_byte_offset};
 use crate::config::DECODE_BUFFER_PADDING;
 use crate::util::bitmap::{ActiveRows, BITMAP_WORD_BITS, set_bit};
-use crate::util::bytes::{
-    ascii_contains_ignore_case, ascii_eq_ignore_case, lcp_len, slice_contains,
-};
+use crate::util::bytes::{PreparedAsciiCiNeedle, PreparedNeedle, ascii_eq_ignore_case, lcp_len};
 use crate::util::narrow;
 use crate::util::scratch::with_query_scratch;
 use crate::util::u64_to_usize;
@@ -380,6 +378,15 @@ impl SymbolTable {
         buffer.clear();
         buffer.resize(self.table_capacity(), Verdict::Reject);
         buffer
+    }
+
+    /// True iff every active symbol (`0..self.symbol_count`) has [`Verdict::Reject`].
+    #[inline]
+    #[must_use]
+    pub(crate) fn all_verdicts_rejected(&self, verdicts: &[Verdict]) -> bool {
+        verdicts[..usize::from(self.symbol_count)]
+            .iter()
+            .all(|&verdict| verdict == Verdict::Reject)
     }
 
     /// Phrase `symbol_index` as a big-endian `u128`: its bytes from the top, then the table
@@ -786,12 +793,14 @@ impl SymbolTable {
             };
         }
 
+        let prepared_pattern = PreparedPattern::new(pattern, case);
         for (symbol_index, slot) in nfa_masks
             .iter_mut()
             .enumerate()
             .take(usize::from(self.symbol_count))
         {
-            *slot = build_nfa_filter_inner_symbol_masks(self.phrase(symbol_index), pattern, case);
+            *slot =
+                build_nfa_filter_inner_symbol_masks(self.phrase(symbol_index), prepared_pattern);
         }
 
         NfaFilter {
@@ -809,25 +818,11 @@ impl SymbolTable {
 /// prefixes the phrase ends with), `cont` (16-31, states a short phrase extends), `finish`
 /// (32-47, states the phrase completes), the `cont` shift (48-55), and whether the phrase holds
 /// the whole pattern (56).
-fn build_nfa_filter_inner_symbol_masks(phrase: &[u8], pattern: &[u8], case: CaseMatch) -> u64 {
-    let ignore_ascii_case = case == CaseMatch::AsciiInsensitive;
-    let pattern_len = pattern.len();
-    let eq_slice = |left: &[u8], right: &[u8]| -> bool {
-        if ignore_ascii_case {
-            ascii_eq_ignore_case(left, right)
-        } else {
-            left == right
-        }
-    };
+fn build_nfa_filter_inner_symbol_masks(phrase: &[u8], pattern: PreparedPattern<'_>) -> u64 {
+    let pattern_bytes = pattern.as_bytes();
+    let pattern_len = pattern_bytes.len();
     let phrase_len = phrase.len();
-    let hit_inside = u64::from(
-        phrase_len >= pattern_len
-            && if ignore_ascii_case {
-                ascii_contains_ignore_case(phrase, pattern)
-            } else {
-                slice_contains(phrase, pattern)
-            },
-    );
+    let hit_inside = u64::from(phrase_len >= pattern_len && pattern.contains(phrase));
 
     let mut emit = 0u16;
     let mut finish_mask = 0u16;
@@ -838,16 +833,19 @@ fn build_nfa_filter_inner_symbol_masks(phrase: &[u8], pattern: &[u8], case: Case
         let prefix_max = (pattern_len - 1).min(phrase_len);
         for bit_index in 0..prefix_max {
             let prefix_len = bit_index + 1;
-            if eq_slice(&phrase[phrase_len - prefix_len..], &pattern[..prefix_len]) {
+            if pattern.eq_bytes(
+                &phrase[phrase_len - prefix_len..],
+                &pattern_bytes[..prefix_len],
+            ) {
                 emit |= 1u16 << bit_index;
             }
         }
         for state_bit in 0..(pattern_len - 1) {
             let suffix_remainder = pattern_len - (state_bit + 1);
             if phrase_len >= suffix_remainder
-                && eq_slice(
+                && pattern.eq_bytes(
                     &phrase[..suffix_remainder],
-                    &pattern[state_bit + 1..pattern_len],
+                    &pattern_bytes[state_bit + 1..pattern_len],
                 )
             {
                 finish_mask |= 1u16 << state_bit;
@@ -855,7 +853,10 @@ fn build_nfa_filter_inner_symbol_masks(phrase: &[u8], pattern: &[u8], case: Case
         }
         if phrase_len < pattern_len - 1 {
             for end_bit in phrase_len..(pattern_len - 1) {
-                if eq_slice(phrase, &pattern[end_bit + 1 - phrase_len..end_bit + 1]) {
+                if pattern.eq_bytes(
+                    phrase,
+                    &pattern_bytes[end_bit + 1 - phrase_len..end_bit + 1],
+                ) {
                     cont_mask |= 1u16 << end_bit;
                 }
             }
@@ -870,6 +871,49 @@ fn build_nfa_filter_inner_symbol_masks(phrase: &[u8], pattern: &[u8], case: Case
         | (u64::from(finish_mask) << 32)
         | (u64::from(shift) << 48)
         | (hit_inside << 56)
+}
+
+/// Prepared NFA tail pattern reused across all symbols in `build_nfa_filter_inner`.
+#[derive(Clone, Copy)]
+enum PreparedPattern<'a> {
+    Exact(PreparedNeedle<'a>),
+    AsciiInsensitive(PreparedAsciiCiNeedle<'a>),
+}
+
+impl<'a> PreparedPattern<'a> {
+    #[inline]
+    fn new(pattern: &'a [u8], case: CaseMatch) -> Self {
+        match case {
+            CaseMatch::Exact => Self::Exact(PreparedNeedle::new(pattern)),
+            CaseMatch::AsciiInsensitive => {
+                Self::AsciiInsensitive(PreparedAsciiCiNeedle::new(pattern))
+            }
+        }
+    }
+
+    #[inline]
+    fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Exact(needle) => needle.as_ref(),
+            Self::AsciiInsensitive(needle) => needle.as_ref(),
+        }
+    }
+
+    #[inline]
+    fn contains(self, haystack: &[u8]) -> bool {
+        match self {
+            Self::Exact(needle) => needle.contains(haystack),
+            Self::AsciiInsensitive(needle) => needle.contains(haystack),
+        }
+    }
+
+    #[inline]
+    fn eq_bytes(self, left: &[u8], right: &[u8]) -> bool {
+        match self {
+            Self::Exact(_) => left == right,
+            Self::AsciiInsensitive(_) => ascii_eq_ignore_case(left, right),
+        }
+    }
 }
 
 /// How `build_nfa_filter_inner` compares needle bytes with phrase bytes.
@@ -1178,12 +1222,61 @@ fn filter_contains_direct_symbol_with<S: NfaScanner>(
     scanner: S,
     mut verify_decoded: impl FnMut(&[u8]) -> bool,
 ) {
+    if scanner.is_exact() {
+        filter_contains_direct_symbol_loop(
+            stream,
+            row_out_offsets,
+            active_rows,
+            output_bitmap,
+            scanner,
+            |_, _| true,
+        );
+    } else {
+        let SymbolStream {
+            symbol_table,
+            payload,
+            ..
+        } = stream;
+        with_query_scratch(
+            |scratch| &scratch.row,
+            |row_buffer| {
+                filter_contains_direct_symbol_loop(
+                    stream,
+                    row_out_offsets,
+                    active_rows,
+                    output_bitmap,
+                    scanner,
+                    |row_len, tokens| {
+                        // Cannot overflow: `row_len` is a `u32` difference (`config.rs` const
+                        // assert).
+                        let required = row_len + DECODE_BUFFER_PADDING as usize;
+                        if row_buffer.len() < required {
+                            row_buffer.resize(required, 0);
+                        }
+                        let decoded_len =
+                            symbol_table.decode_random_access_tokens(payload, tokens, row_buffer);
+                        verify_decoded(&row_buffer[..decoded_len])
+                    },
+                );
+            },
+        );
+    }
+}
+
+#[inline(always)]
+fn filter_contains_direct_symbol_loop<S: NfaScanner>(
+    stream: SymbolStream<'_>,
+    row_out_offsets: &[u32],
+    active_rows: ActiveRows<'_>,
+    output_bitmap: &mut [u64],
+    scanner: S,
+    mut confirm_hit: impl FnMut(usize, Range<usize>) -> bool,
+) {
     let SymbolStream {
-        symbol_table,
         token_offsets,
         payload,
+        ..
     } = stream;
-    let is_exact = scanner.is_exact();
     let needle_len = scanner.needle_len();
     let row_count = active_rows.row_count();
     let word_count = row_count.div_ceil(BITMAP_WORD_BITS);
@@ -1193,15 +1286,19 @@ fn filter_contains_direct_symbol_with<S: NfaScanner>(
             continue;
         }
         let group_start = group_index * BITMAP_WORD_BITS;
-        let group_end = (group_start + BITMAP_WORD_BITS).min(row_count);
-        let (group_token_start, group_token_end) = (
-            token_offsets[group_start] as usize,
-            token_offsets[group_end] as usize,
-        );
-        if group_token_start == group_token_end
-            || !scanner.scan_super(payload, group_token_start..group_token_end)
-        {
-            continue;
+        // On sparse selection masks (<= 4 active rows in the 64-row group), scanning only the
+        // active rows avoids touching all 64 rows' tokens in `scan_super`.
+        if active.count_ones() > 4 {
+            let group_end = (group_start + BITMAP_WORD_BITS).min(row_count);
+            let (group_token_start, group_token_end) = (
+                token_offsets[group_start] as usize,
+                token_offsets[group_end] as usize,
+            );
+            if group_token_start == group_token_end
+                || !scanner.scan_super(payload, group_token_start..group_token_end)
+            {
+                continue;
+            }
         }
         let mut bits = 0u64;
         while active != 0 {
@@ -1216,28 +1313,9 @@ fn filter_contains_direct_symbol_with<S: NfaScanner>(
                 token_offsets[row_id] as usize,
                 token_offsets[row_id + 1] as usize,
             );
-            if !scanner.scan_row(payload, token_start..token_end) {
-                continue;
-            }
-            // A non-exact NFA hit is confirmed on the decoded row.
-            let matched = is_exact
-                || with_query_scratch(
-                    |scratch| &scratch.row,
-                    |row_buffer| {
-                        // Cannot overflow: `row_len` is a `u32` difference (`config.rs` const assert).
-                        let required = row_len + DECODE_BUFFER_PADDING as usize;
-                        if row_buffer.len() < required {
-                            row_buffer.resize(required, 0);
-                        }
-                        let decoded_len = symbol_table.decode_random_access_tokens_exact(
-                            payload,
-                            token_start..token_end,
-                            &mut row_buffer[..row_len],
-                        );
-                        verify_decoded(&row_buffer[..decoded_len])
-                    },
-                );
-            if matched {
+            if scanner.scan_row(payload, token_start..token_end)
+                && confirm_hit(row_len, token_start..token_end)
+            {
                 bits |= 1u64 << bit;
             }
         }
@@ -1279,13 +1357,13 @@ pub(crate) fn filter_contains_direct_symbol(
     stream: SymbolStream<'_>,
     filter: &NfaFilter<'_>,
     row_out_offsets: &[u32],
-    needle: &[u8],
+    needle: PreparedNeedle<'_>,
     active_rows: ActiveRows<'_>,
     output_bitmap: &mut [u64],
 ) {
     assert_eq!(
         filter.needle_len(),
-        needle.len(),
+        needle.as_ref().len(),
         "callers build `filter` from `needle`"
     );
     filter_contains_direct_symbol_dispatch(
@@ -1294,7 +1372,7 @@ pub(crate) fn filter_contains_direct_symbol(
         row_out_offsets,
         active_rows,
         output_bitmap,
-        |row| slice_contains(row, needle),
+        |row| needle.contains(row),
     );
 }
 
@@ -1303,13 +1381,13 @@ pub(crate) fn filter_contains_direct_symbol_ignore_ascii_case(
     stream: SymbolStream<'_>,
     filter: &NfaFilter<'_>,
     row_out_offsets: &[u32],
-    needle: &[u8],
+    needle: PreparedAsciiCiNeedle<'_>,
     active_rows: ActiveRows<'_>,
     output_bitmap: &mut [u64],
 ) {
     assert_eq!(
         filter.needle_len(),
-        needle.len(),
+        needle.as_ref().len(),
         "callers build `filter` from `needle`"
     );
     filter_contains_direct_symbol_dispatch(
@@ -1318,7 +1396,7 @@ pub(crate) fn filter_contains_direct_symbol_ignore_ascii_case(
         row_out_offsets,
         active_rows,
         output_bitmap,
-        |row| ascii_contains_ignore_case(row, needle),
+        |row| needle.contains(row),
     );
 }
 
@@ -1395,9 +1473,17 @@ fn try_for_each_symbol_phrase_reverse<T>(
     ControlFlow::Continue(())
 }
 
-/// Early-exit equality check over a compressed `Symbol` token range `tokens`.
+#[inline(always)]
+fn slices_eq<const IGNORE_ASCII_CASE: bool>(left: &[u8], right: &[u8]) -> bool {
+    if IGNORE_ASCII_CASE {
+        ascii_eq_ignore_case(left, right)
+    } else {
+        left == right
+    }
+}
+
 #[inline]
-pub(crate) fn symbol_early_exit_eq(
+fn symbol_early_exit_eq_inner<const IGNORE_ASCII_CASE: bool>(
     symbol_table: &SymbolTable,
     payload: &[u8],
     tokens: Range<usize>,
@@ -1407,7 +1493,10 @@ pub(crate) fn symbol_early_exit_eq(
     match try_for_each_symbol_phrase(symbol_table, payload, tokens, |phrase| {
         let len = phrase.len();
         if target_position + len > target.len()
-            || phrase != &target[target_position..target_position + len]
+            || !slices_eq::<IGNORE_ASCII_CASE>(
+                phrase,
+                &target[target_position..target_position + len],
+            )
         {
             return ControlFlow::Break(false);
         }
@@ -1417,6 +1506,17 @@ pub(crate) fn symbol_early_exit_eq(
         ControlFlow::Break(result) => result,
         ControlFlow::Continue(()) => target_position == target.len(),
     }
+}
+
+/// Early-exit equality check over a compressed `Symbol` token range `tokens`.
+#[inline]
+pub(crate) fn symbol_early_exit_eq(
+    symbol_table: &SymbolTable,
+    payload: &[u8],
+    tokens: Range<usize>,
+    target: &[u8],
+) -> bool {
+    symbol_early_exit_eq_inner::<false>(symbol_table, payload, tokens, target)
 }
 
 /// Early-exit ASCII case-insensitive equality check over a compressed `Symbol` token range
@@ -1428,25 +1528,11 @@ pub(crate) fn symbol_early_exit_eq_ignore_ascii_case(
     tokens: Range<usize>,
     target: &[u8],
 ) -> bool {
-    let mut target_position = 0usize;
-    match try_for_each_symbol_phrase(symbol_table, payload, tokens, |phrase| {
-        let len = phrase.len();
-        if target_position + len > target.len()
-            || !ascii_eq_ignore_case(phrase, &target[target_position..target_position + len])
-        {
-            return ControlFlow::Break(false);
-        }
-        target_position += len;
-        ControlFlow::Continue(())
-    }) {
-        ControlFlow::Break(result) => result,
-        ControlFlow::Continue(()) => target_position == target.len(),
-    }
+    symbol_early_exit_eq_inner::<true>(symbol_table, payload, tokens, target)
 }
 
-/// Early-exit prefix check over a compressed `Symbol` token range `tokens`.
 #[inline]
-pub(crate) fn symbol_early_exit_starts_with(
+fn symbol_early_exit_starts_with_inner<const IGNORE_ASCII_CASE: bool>(
     symbol_table: &SymbolTable,
     payload: &[u8],
     tokens: Range<usize>,
@@ -1455,33 +1541,7 @@ pub(crate) fn symbol_early_exit_starts_with(
     let mut prefix_position = 0usize;
     match try_for_each_symbol_phrase(symbol_table, payload, tokens, |phrase| {
         let check = phrase.len().min(prefix.len() - prefix_position);
-        if phrase[..check] != prefix[prefix_position..prefix_position + check] {
-            return ControlFlow::Break(false);
-        }
-        prefix_position += check;
-        if prefix_position == prefix.len() {
-            return ControlFlow::Break(true);
-        }
-        ControlFlow::Continue(())
-    }) {
-        ControlFlow::Break(result) => result,
-        ControlFlow::Continue(()) => prefix_position == prefix.len(),
-    }
-}
-
-/// Early-exit ASCII case-insensitive prefix check over a compressed `Symbol` token range
-/// `tokens`.
-#[inline]
-pub(crate) fn symbol_early_exit_starts_with_ignore_ascii_case(
-    symbol_table: &SymbolTable,
-    payload: &[u8],
-    tokens: Range<usize>,
-    prefix: &[u8],
-) -> bool {
-    let mut prefix_position = 0usize;
-    match try_for_each_symbol_phrase(symbol_table, payload, tokens, |phrase| {
-        let check = phrase.len().min(prefix.len() - prefix_position);
-        if !ascii_eq_ignore_case(
+        if !slices_eq::<IGNORE_ASCII_CASE>(
             &phrase[..check],
             &prefix[prefix_position..prefix_position + check],
         ) {
@@ -1498,37 +1558,31 @@ pub(crate) fn symbol_early_exit_starts_with_ignore_ascii_case(
     }
 }
 
-/// Early-exit backward suffix check over a compressed `Symbol` token range `tokens`.
+/// Early-exit prefix check over a compressed `Symbol` token range `tokens`.
 #[inline]
-pub(crate) fn symbol_early_exit_ends_with(
+pub(crate) fn symbol_early_exit_starts_with(
     symbol_table: &SymbolTable,
     payload: &[u8],
     tokens: Range<usize>,
-    suffix: &[u8],
+    prefix: &[u8],
 ) -> bool {
-    let mut remaining = suffix.len();
-    if remaining == 0 {
-        return true;
-    }
-    match try_for_each_symbol_phrase_reverse(symbol_table, payload, tokens, |phrase| {
-        let check = phrase.len().min(remaining);
-        if phrase[phrase.len() - check..] != suffix[remaining - check..remaining] {
-            return ControlFlow::Break(false);
-        }
-        remaining -= check;
-        if remaining == 0 {
-            return ControlFlow::Break(true);
-        }
-        ControlFlow::Continue(())
-    }) {
-        ControlFlow::Break(result) => result,
-        ControlFlow::Continue(()) => remaining == 0,
-    }
+    symbol_early_exit_starts_with_inner::<false>(symbol_table, payload, tokens, prefix)
 }
 
-/// Early-exit backward ASCII case-insensitive suffix check over token range `tokens`.
+/// Early-exit ASCII case-insensitive prefix check over a compressed `Symbol` token range
+/// `tokens`.
 #[inline]
-pub(crate) fn symbol_early_exit_ends_with_ignore_ascii_case(
+pub(crate) fn symbol_early_exit_starts_with_ignore_ascii_case(
+    symbol_table: &SymbolTable,
+    payload: &[u8],
+    tokens: Range<usize>,
+    prefix: &[u8],
+) -> bool {
+    symbol_early_exit_starts_with_inner::<true>(symbol_table, payload, tokens, prefix)
+}
+
+#[inline]
+fn symbol_early_exit_ends_with_inner<const IGNORE_ASCII_CASE: bool>(
     symbol_table: &SymbolTable,
     payload: &[u8],
     tokens: Range<usize>,
@@ -1540,7 +1594,7 @@ pub(crate) fn symbol_early_exit_ends_with_ignore_ascii_case(
     }
     match try_for_each_symbol_phrase_reverse(symbol_table, payload, tokens, |phrase| {
         let check = phrase.len().min(remaining);
-        if !ascii_eq_ignore_case(
+        if !slices_eq::<IGNORE_ASCII_CASE>(
             &phrase[phrase.len() - check..],
             &suffix[remaining - check..remaining],
         ) {
@@ -1555,6 +1609,28 @@ pub(crate) fn symbol_early_exit_ends_with_ignore_ascii_case(
         ControlFlow::Break(result) => result,
         ControlFlow::Continue(()) => remaining == 0,
     }
+}
+
+/// Early-exit backward suffix check over a compressed `Symbol` token range `tokens`.
+#[inline]
+pub(crate) fn symbol_early_exit_ends_with(
+    symbol_table: &SymbolTable,
+    payload: &[u8],
+    tokens: Range<usize>,
+    suffix: &[u8],
+) -> bool {
+    symbol_early_exit_ends_with_inner::<false>(symbol_table, payload, tokens, suffix)
+}
+
+/// Early-exit backward ASCII case-insensitive suffix check over token range `tokens`.
+#[inline]
+pub(crate) fn symbol_early_exit_ends_with_ignore_ascii_case(
+    symbol_table: &SymbolTable,
+    payload: &[u8],
+    tokens: Range<usize>,
+    suffix: &[u8],
+) -> bool {
+    symbol_early_exit_ends_with_inner::<true>(symbol_table, payload, tokens, suffix)
 }
 
 /// Early-exit lexicographic comparison over a compressed `Symbol` token range

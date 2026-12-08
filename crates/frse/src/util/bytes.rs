@@ -2,21 +2,21 @@
 //! byte-mask popcount, linear-time Two-Way substring search, and ASCII case-insensitive helpers).
 
 use crate::config::BLOCK_ROWS_MAX;
-use crate::util::narrow;
 use crate::util::wire::WireSink;
+use crate::util::{narrow, u64_to_usize};
 
 /// Multiplier for 32-bit Fibonacci (multiplicative) hashing: Knuth's `2_654_435_761`, a prime
 /// near `2^32 / φ`. Multiplying by it spreads every key bit into the high bits of the product,
 /// so hash tables take their slot index from the top bits.
 pub(crate) const FIBONACCI_HASH_MULTIPLIER: u32 = 0x9E37_79B1;
 
-/// Longest needle [`find_substring_position`] scans with a first/last-byte prefilter instead of
-/// Two-Way search, whose setup (two maximal-suffix scans of the needle) costs more than it saves
-/// on needles this short.
+/// Longest needle [`PreparedNeedle`] scans with a first/last-byte prefilter instead of Two-Way
+/// search, whose setup (two maximal-suffix scans of the needle) costs more than it saves on
+/// needles this short.
 const SUBSTRING_PREFILTER_LEN_MAX: usize = 4;
 
-/// [`SUBSTRING_PREFILTER_LEN_MAX`] for [`ascii_contains_ignore_case`]: case-folding every needle
-/// byte makes its Two-Way setup costlier, so the prefilter scan covers longer needles.
+/// [`SUBSTRING_PREFILTER_LEN_MAX`] for [`PreparedAsciiCiNeedle`]: case-folding every needle byte
+/// makes its Two-Way setup costlier, so the prefilter scan covers longer needles.
 const ASCII_CI_SUBSTRING_PREFILTER_LEN_MAX: usize = 8;
 
 /// Fast 8-byte word-wise longest common prefix length.
@@ -241,37 +241,248 @@ pub(crate) fn mask_popcount(mask: [u64; 4]) -> u32 {
     mask.iter().map(|word| word.count_ones()).sum()
 }
 
+/// Precomputed search strategy for [`PreparedNeedle`] and [`PreparedAsciiCiNeedle`].
+#[derive(Clone, Copy)]
+enum TwoWayStrategy {
+    Empty,
+    Single { byte: u8 },
+    Short { first: u8, last: u8 },
+    TwoWayPeriodic { split: u64, period: u64 },
+    TwoWayAperiodic { split: u64, shift: u64 },
+}
+
+impl TwoWayStrategy {
+    #[inline]
+    fn new<N: ByteNormalizer>(needle: &[u8], prefilter_len_max: usize) -> Self {
+        let needle_len = needle.len();
+        if needle_len == 0 {
+            return Self::Empty;
+        }
+        let first = N::normalize(needle[0]);
+        if needle_len == 1 {
+            return Self::Single { byte: first };
+        }
+        if needle_len <= prefilter_len_max {
+            return Self::Short {
+                first,
+                last: N::normalize(needle[needle_len - 1]),
+            };
+        }
+        let (split_forward, period_forward) = two_way_suffix_max::<N>(needle, false);
+        let (split_reverse, period_reverse) = two_way_suffix_max::<N>(needle, true);
+        let (split, period) = if split_forward > split_reverse {
+            (split_forward, period_forward)
+        } else {
+            (split_reverse, period_reverse)
+        };
+        let prefix_periodic = (0..split)
+            .all(|index| N::normalize(needle[index]) == N::normalize(needle[period + index]));
+        if prefix_periodic {
+            Self::TwoWayPeriodic {
+                split: narrow(split),
+                period: narrow(period),
+            }
+        } else {
+            let shift = split.max(needle_len - split) + 1;
+            Self::TwoWayAperiodic {
+                split: narrow(split),
+                shift: narrow(shift),
+            }
+        }
+    }
+}
+
+/// Stack-allocated exact substring matcher with precomputed Crochemore-Perrin Two-Way
+/// factorization (`O(n + m)` worst-case time, `O(1)` space, zero heap allocation).
+#[derive(Clone, Copy)]
+pub(crate) struct PreparedNeedle<'a> {
+    needle: &'a [u8],
+    strategy: TwoWayStrategy,
+}
+
+impl<'a> PreparedNeedle<'a> {
+    /// Prepare `needle` once for repeated exact substring searches.
+    #[inline]
+    #[must_use]
+    pub(crate) fn new(needle: &'a [u8]) -> Self {
+        Self {
+            needle,
+            strategy: TwoWayStrategy::new::<ExactByte>(needle, SUBSTRING_PREFILTER_LEN_MAX),
+        }
+    }
+
+    /// First byte offset of the prepared needle inside `haystack`, or `None`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn find(&self, haystack: &[u8]) -> Option<usize> {
+        let needle_len = self.needle.len();
+        if needle_len > haystack.len() {
+            return None;
+        }
+        match self.strategy {
+            TwoWayStrategy::Empty => Some(0),
+            TwoWayStrategy::Single { byte } => {
+                haystack.iter().position(|&candidate| candidate == byte)
+            }
+            TwoWayStrategy::Short { first, last } => {
+                let position_max = haystack.len() - needle_len;
+                for position in 0..=position_max {
+                    // Deliberate short-circuit prefilter: the first and last bytes reject most
+                    // positions before the full compare.
+                    if haystack[position] == first
+                        && haystack[position + needle_len - 1] == last
+                        && haystack[position..position + needle_len] == *self.needle
+                    {
+                        return Some(position);
+                    }
+                }
+                None
+            }
+            TwoWayStrategy::TwoWayPeriodic { split, period } => {
+                find_substring_two_way_periodic::<ExactByte>(
+                    haystack,
+                    self.needle,
+                    u64_to_usize(split),
+                    u64_to_usize(period),
+                )
+            }
+            TwoWayStrategy::TwoWayAperiodic { split, shift } => {
+                find_substring_two_way_aperiodic::<ExactByte>(
+                    haystack,
+                    self.needle,
+                    u64_to_usize(split),
+                    u64_to_usize(shift),
+                )
+            }
+        }
+    }
+
+    /// Returns `true` iff the prepared needle occurs anywhere inside `haystack`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn contains(&self, haystack: &[u8]) -> bool {
+        self.find(haystack).is_some()
+    }
+
+    /// Borrow the underlying needle slice with its original lifetime.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn as_bytes(self) -> &'a [u8] {
+        self.needle
+    }
+}
+
+impl AsRef<[u8]> for PreparedNeedle<'_> {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self.needle
+    }
+}
+
+/// Stack-allocated ASCII case-insensitive substring matcher with precomputed Crochemore-Perrin
+/// Two-Way factorization (`O(n + m)` worst-case time, `O(1)` space, zero heap allocation).
+#[derive(Clone, Copy)]
+pub(crate) struct PreparedAsciiCiNeedle<'a> {
+    needle: &'a [u8],
+    strategy: TwoWayStrategy,
+}
+
+impl<'a> PreparedAsciiCiNeedle<'a> {
+    /// Prepare `needle` once for repeated ASCII case-insensitive substring searches.
+    #[inline]
+    #[must_use]
+    pub(crate) fn new(needle: &'a [u8]) -> Self {
+        Self {
+            needle,
+            strategy: TwoWayStrategy::new::<AsciiLowerByte>(
+                needle,
+                ASCII_CI_SUBSTRING_PREFILTER_LEN_MAX,
+            ),
+        }
+    }
+
+    /// First byte offset of the prepared needle inside `haystack` (ASCII case-insensitive), or
+    /// `None`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn find(&self, haystack: &[u8]) -> Option<usize> {
+        let needle_len = self.needle.len();
+        if needle_len > haystack.len() {
+            return None;
+        }
+        match self.strategy {
+            TwoWayStrategy::Empty => Some(0),
+            TwoWayStrategy::Single { byte } => haystack
+                .iter()
+                .position(|&candidate| candidate.to_ascii_lowercase() == byte),
+            TwoWayStrategy::Short { first, last } => {
+                let position_max = haystack.len() - needle_len;
+                for position in 0..=position_max {
+                    // Deliberate short-circuit prefilter: the first and last bytes reject most
+                    // positions before the full compare.
+                    if haystack[position].to_ascii_lowercase() == first
+                        && haystack[position + needle_len - 1].to_ascii_lowercase() == last
+                        && haystack[position..position + needle_len]
+                            .eq_ignore_ascii_case(self.needle)
+                    {
+                        return Some(position);
+                    }
+                }
+                None
+            }
+            TwoWayStrategy::TwoWayPeriodic { split, period } => {
+                find_substring_two_way_periodic::<AsciiLowerByte>(
+                    haystack,
+                    self.needle,
+                    u64_to_usize(split),
+                    u64_to_usize(period),
+                )
+            }
+            TwoWayStrategy::TwoWayAperiodic { split, shift } => {
+                find_substring_two_way_aperiodic::<AsciiLowerByte>(
+                    haystack,
+                    self.needle,
+                    u64_to_usize(split),
+                    u64_to_usize(shift),
+                )
+            }
+        }
+    }
+
+    /// Returns `true` iff the prepared needle occurs anywhere inside `haystack` (ASCII
+    /// case-insensitive).
+    #[inline]
+    #[must_use]
+    pub(crate) fn contains(&self, haystack: &[u8]) -> bool {
+        self.find(haystack).is_some()
+    }
+
+    /// Borrow the underlying needle slice with its original lifetime.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn as_bytes(self) -> &'a [u8] {
+        self.needle
+    }
+}
+
+impl AsRef<[u8]> for PreparedAsciiCiNeedle<'_> {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self.needle
+    }
+}
+
 /// First byte offset of `needle` inside `haystack`, or `None`.
 #[inline]
 #[must_use]
 pub(crate) fn find_substring_position(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    let needle_len = needle.len();
-    if needle_len == 0 {
+    if needle.is_empty() {
         return Some(0);
     }
-    if needle_len > haystack.len() {
+    if needle.len() > haystack.len() {
         return None;
     }
-    let first_byte = needle[0];
-    if needle_len == 1 {
-        return haystack.iter().position(|&byte| byte == first_byte);
-    }
-    if needle_len <= SUBSTRING_PREFILTER_LEN_MAX {
-        let last_byte = needle[needle_len - 1];
-        let position_max = haystack.len() - needle_len;
-        for position in 0..=position_max {
-            // Deliberate short-circuit prefilter: the first and last bytes reject most positions
-            // before the full compare.
-            if haystack[position] == first_byte
-                && haystack[position + needle_len - 1] == last_byte
-                && haystack[position..position + needle_len] == *needle
-            {
-                return Some(position);
-            }
-        }
-        return None;
-    }
-    find_substring_two_way::<ExactByte>(haystack, needle)
+    PreparedNeedle::new(needle).find(haystack)
 }
 
 /// Returns `true` iff `needle` occurs anywhere inside `haystack`.
@@ -301,42 +512,6 @@ pub(crate) fn ascii_starts_with_ignore_case(haystack: &[u8], prefix: &[u8]) -> b
 pub(crate) fn ascii_ends_with_ignore_case(haystack: &[u8], suffix: &[u8]) -> bool {
     haystack.len() >= suffix.len()
         && haystack[haystack.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
-}
-
-/// ASCII case-insensitive substring check (`O(n + m)` worst-case time, `O(1)` space, zero heap
-/// allocations for all needle lengths).
-#[inline]
-#[must_use]
-pub(crate) fn ascii_contains_ignore_case(haystack: &[u8], needle: &[u8]) -> bool {
-    let needle_len = needle.len();
-    if needle_len == 0 {
-        return true;
-    }
-    if needle_len > haystack.len() {
-        return false;
-    }
-    let first_lower = needle[0].to_ascii_lowercase();
-    if needle_len == 1 {
-        return haystack
-            .iter()
-            .any(|&byte| byte.to_ascii_lowercase() == first_lower);
-    }
-    if needle_len <= ASCII_CI_SUBSTRING_PREFILTER_LEN_MAX {
-        let last_lower = needle[needle_len - 1].to_ascii_lowercase();
-        let position_max = haystack.len() - needle_len;
-        for position in 0..=position_max {
-            // Deliberate short-circuit prefilter: the first and last bytes reject most positions
-            // before the full compare.
-            if haystack[position].to_ascii_lowercase() == first_lower
-                && haystack[position + needle_len - 1].to_ascii_lowercase() == last_lower
-                && haystack[position..position + needle_len].eq_ignore_ascii_case(needle)
-            {
-                return true;
-            }
-        }
-        return false;
-    }
-    find_substring_two_way::<AsciiLowerByte>(haystack, needle).is_some()
 }
 
 /// Compute the lexicographically smallest byte string strictly greater than every string starting
@@ -439,35 +614,6 @@ fn two_way_suffix_max<N: ByteNormalizer>(needle: &[u8], reverse: bool) -> (usize
     (split, period)
 }
 
-/// Crochemore-Perrin Two-Way substring search: `O(n + m)` worst-case time, `O(1)` space,
-/// zero heap allocation for both exact and ASCII case-insensitive matching.
-fn find_substring_two_way<N: ByteNormalizer>(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    let needle_len = needle.len();
-    assert!(
-        needle_len >= 2,
-        "callers answer empty and 1-byte needles directly"
-    );
-    assert!(
-        needle_len <= haystack.len(),
-        "callers reject needles longer than the haystack"
-    );
-    let (split_forward, period_forward) = two_way_suffix_max::<N>(needle, false);
-    let (split_reverse, period_reverse) = two_way_suffix_max::<N>(needle, true);
-    let (split, period) = if split_forward > split_reverse {
-        (split_forward, period_forward)
-    } else {
-        (split_reverse, period_reverse)
-    };
-
-    let prefix_periodic =
-        (0..split).all(|index| N::normalize(needle[index]) == N::normalize(needle[period + index]));
-    if prefix_periodic {
-        find_substring_two_way_periodic::<N>(haystack, needle, split, period)
-    } else {
-        find_substring_two_way_aperiodic::<N>(haystack, needle, split)
-    }
-}
-
 /// Two-Way search for a needle whose left half repeats with `period`: after a full match
 /// attempt, `memory` remembers the needle prefix already known to match at the next position.
 #[inline(always)]
@@ -516,10 +662,10 @@ fn find_substring_two_way_aperiodic<N: ByteNormalizer>(
     haystack: &[u8],
     needle: &[u8],
     split: usize,
+    shift: usize,
 ) -> Option<usize> {
     let needle_len = needle.len();
     let position_max = haystack.len() - needle_len;
-    let shift = split.max(needle_len - split) + 1;
     let mut position = 0usize;
     while position <= position_max {
         let mut right_index = split;
@@ -723,6 +869,9 @@ mod tests {
 
     #[test]
     fn ascii_case_insensitive_and_next_prefix_helpers() {
+        let ascii_contains_ignore_case =
+            |haystack: &[u8], needle: &[u8]| PreparedAsciiCiNeedle::new(needle).contains(haystack);
+
         assert!(ascii_contains_ignore_case(b"Hello World", b"WORLD"));
         assert!(ascii_contains_ignore_case(
             b"prefix/Api/V2/Users/Profile",
@@ -758,5 +907,59 @@ mod tests {
         );
         assert_eq!(next_prefix_upper_bound(&[0xFF, 0xFF], &mut buffer), None);
         assert_eq!(next_prefix_upper_bound(b"", &mut buffer), None);
+    }
+
+    #[test]
+    fn prepared_needles_match_naive_across_lengths_periodicity_and_utf8() {
+        let needles: &[&[u8]] = &[
+            b"",
+            b"a",
+            b"Z",
+            b"AbC",
+            b"aBaB",
+            b"ababa",
+            b"aBaBaBaC",
+            b"abcabcabc",
+            b"TheQuickBrownFoxJumpsOver",
+            b"aAaAaAaAaAaAaAaAaAb",
+            "café".as_bytes(),
+            "CAFÉ".as_bytes(),
+            "naïve-API-v2-résumé".as_bytes(),
+        ];
+        let haystacks: &[&[u8]] = &[
+            b"",
+            b"a",
+            b"A",
+            b"AbC",
+            b"xababay",
+            b"abcabcabcabc",
+            b"aBaBaBaBaBaBaBaBaBaC",
+            b"prefix-thequickbrownfoxjumpsover-suffix",
+            b"aAaAaAaAaAaAaAaAaAaAaAaAb",
+            "un café au lait".as_bytes(),
+            "UN CAFé AU LAIT".as_bytes(),
+            "prefix/NAÏVE-api-V2-RÉSumé/end".as_bytes(),
+        ];
+        for &n in needles {
+            let (pe, pc) = (PreparedNeedle::new(n), PreparedAsciiCiNeedle::new(n));
+            assert_eq!((pe.as_ref(), pc.as_ref()), (n, n));
+            for &h in haystacks {
+                let we = if n.is_empty() {
+                    Some(0)
+                } else {
+                    h.windows(n.len()).position(|w| w == n)
+                };
+                let wc = if n.is_empty() {
+                    Some(0)
+                } else {
+                    h.windows(n.len()).position(|w| w.eq_ignore_ascii_case(n))
+                };
+                assert_eq!(
+                    (pe.find(h), pe.contains(h), slice_contains(h, n)),
+                    (we, we.is_some(), we.is_some())
+                );
+                assert_eq!((pc.find(h), pc.contains(h)), (wc, wc.is_some()));
+            }
+        }
     }
 }

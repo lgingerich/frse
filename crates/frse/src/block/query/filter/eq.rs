@@ -6,12 +6,12 @@ use std::collections::HashSet;
 use std::ops::RangeInclusive;
 use std::sync::OnceLock;
 
-use super::patch_filter_exceptions;
 use super::whole_dictionary::{broadcast_whole_dictionary_hits, filter_eq_whole_dictionary};
+use super::{PrefixFramed, patch_filter_exceptions};
 use crate::block::query::{STACK_ROW_CAPACITY, STACK_ROW_LEN_MAX};
 use crate::block::{
     AnchorTable, BlockData, FrseBlock, PackedResidual, PrefixIndex, RadixResidual, ResidualData,
-    ResidualMode, SkeletonResidual, Sorted, raw_row_span, row_len, skeleton_row_span,
+    ResidualMode, STRIDE8_ROWS, SkeletonResidual, Sorted, raw_row_span, row_len, skeleton_row_span,
 };
 use crate::codecs::mini_block::MiniBlockIds;
 use crate::codecs::radix::PackedAlphabet;
@@ -21,7 +21,8 @@ use crate::codecs::symbol::{
 };
 use crate::config::DECODE_BUFFER_PADDING;
 use crate::errors::RowError;
-use crate::util::bitmap::{ActiveRows, set_bit};
+use crate::util::bitmap::{ActiveRows, BITMAP_WORD_BITS, set_bit};
+use crate::util::bytes::lcp_len;
 use crate::util::scratch::{with_query_scratch, with_scratch};
 use crate::util::{narrow, u64_to_usize};
 
@@ -215,13 +216,6 @@ impl<'a> InSet<'a> {
     }
 }
 
-/// A prefix frame known to use the `PrefixDictionary` index: its anchors and each row's anchor id.
-#[derive(Clone, Copy)]
-struct PrefixDictionaryView<'a> {
-    anchors: &'a AnchorTable,
-    row_anchors: &'a [u8],
-}
-
 impl FrseBlock {
     /// Vectorized compressed-domain equality filter (`row == needle`) with optional selection-mask
     /// pushdown `selection_mask` and SQL `NULL` exclusion.
@@ -252,18 +246,32 @@ impl FrseBlock {
         };
         match prefix {
             Some(prefix_frame) => {
-                if let PrefixIndex::Dictionary { row_anchors } = &prefix_frame.index {
-                    self.filter_eq_prefix_dictionary(
-                        PrefixDictionaryView {
-                            anchors: &prefix_frame.anchors,
+                let framed = PrefixFramed {
+                    prefix: prefix_frame,
+                    row_out_offsets,
+                    residuals,
+                };
+                match &prefix_frame.index {
+                    PrefixIndex::Dictionary { row_anchors } => {
+                        self.filter_eq_prefix_dictionary(
+                            framed,
                             row_anchors,
-                        },
-                        row_out_offsets,
-                        needle,
-                        active_rows,
-                        output_bitmap,
-                    );
-                    return Ok(());
+                            needle,
+                            active_rows,
+                            output_bitmap,
+                        );
+                        return Ok(());
+                    }
+                    PrefixIndex::Stride8 { prefix_lens } => {
+                        self.filter_eq_stride8(
+                            framed,
+                            prefix_lens,
+                            needle,
+                            active_rows,
+                            output_bitmap,
+                        );
+                        return Ok(());
+                    }
                 }
             }
             None => {
@@ -289,18 +297,78 @@ impl FrseBlock {
         Ok(())
     }
 
-    fn filter_eq_prefix_dictionary(
+    fn filter_eq_stride8(
         &self,
-        dictionary: PrefixDictionaryView<'_>,
-        row_out_offsets: &[u32],
+        framed: PrefixFramed<'_>,
+        prefix_lens: &[u16],
         needle: &[u8],
         active_rows: ActiveRows<'_>,
         output_bitmap: &mut [u64],
     ) {
-        let PrefixDictionaryView {
-            anchors,
-            row_anchors,
-        } = dictionary;
+        const GROUPS_PER_WORD: usize = BITMAP_WORD_BITS / STRIDE8_ROWS;
+        let PrefixFramed {
+            prefix: prefix_frame,
+            row_out_offsets,
+            residuals,
+        } = framed;
+        let group_count = prefix_frame.anchors.count();
+        let word_count = active_rows.row_count().div_ceil(BITMAP_WORD_BITS);
+        for (word_index, out_word) in output_bitmap.iter_mut().enumerate().take(word_count) {
+            let active_word = active_rows.word(word_index);
+            if active_word == 0 {
+                continue;
+            }
+            let mut bits = 0u64;
+            let first_group = word_index * GROUPS_PER_WORD;
+            let end_group = (first_group + GROUPS_PER_WORD).min(group_count);
+            for group_index in first_group..end_group {
+                let group_shift = (group_index - first_group) * STRIDE8_ROWS;
+                let mut group_active = (active_word >> group_shift) & 0xFF;
+                if group_active == 0 {
+                    continue;
+                }
+                let anchor_lcp = lcp_len(prefix_frame.anchors.slice(group_index), needle);
+                let base_row = group_index * STRIDE8_ROWS;
+                while group_active != 0 {
+                    let lane = group_active.trailing_zeros() as usize;
+                    group_active &= group_active - 1;
+                    let row_index = base_row + lane;
+                    if row_len(row_out_offsets, row_index) != needle.len() {
+                        continue;
+                    }
+                    let prefix_len = usize::from(prefix_lens[row_index]);
+                    if prefix_len > anchor_lcp {
+                        continue;
+                    }
+                    if self.residual_eq(
+                        residuals,
+                        row_out_offsets,
+                        row_index,
+                        &needle[prefix_len..],
+                        needle,
+                    ) {
+                        bits |= 1u64 << (group_shift + lane);
+                    }
+                }
+            }
+            *out_word = bits;
+        }
+    }
+
+    fn filter_eq_prefix_dictionary(
+        &self,
+        framed: PrefixFramed<'_>,
+        row_anchors: &[u8],
+        needle: &[u8],
+        active_rows: ActiveRows<'_>,
+        output_bitmap: &mut [u64],
+    ) {
+        let PrefixFramed {
+            prefix: prefix_frame,
+            row_out_offsets,
+            residuals,
+        } = framed;
+        let anchors = &prefix_frame.anchors;
         let no_residuals = self.residual_mode() == ResidualMode::Empty;
         let mut anchor_verdicts = [Verdict::Reject; 256];
         assert!(
@@ -320,7 +388,8 @@ impl FrseBlock {
             };
         }
         active_rows.for_each(|row_index| {
-            match anchor_verdicts[usize::from(row_anchors[row_index])] {
+            let anchor_id = usize::from(row_anchors[row_index]);
+            match anchor_verdicts[anchor_id] {
                 Verdict::Reject => {}
                 Verdict::Accept => {
                     if row_len(row_out_offsets, row_index) == needle.len() {
@@ -328,10 +397,17 @@ impl FrseBlock {
                     }
                 }
                 Verdict::Undecided => {
-                    if row_len(row_out_offsets, row_index) == needle.len()
-                        && self.eq_valid(row_index, needle)
-                    {
-                        set_bit(output_bitmap, row_index);
+                    if row_len(row_out_offsets, row_index) == needle.len() {
+                        let prefix_len = anchors.len_of(anchor_id);
+                        if self.residual_eq(
+                            residuals,
+                            row_out_offsets,
+                            row_index,
+                            &needle[prefix_len..],
+                            needle,
+                        ) {
+                            set_bit(output_bitmap, row_index);
+                        }
                     }
                 }
             }
@@ -368,38 +444,20 @@ impl FrseBlock {
                 true
             }
             ResidualData::Radix(RadixResidual::Nibble16(residual)) => {
-                let alphabet = &*residual.alphabet;
-                let pack_needle = |packed: &mut Vec<u8>| {
-                    let covered = alphabet.covers(needle);
-                    if covered {
-                        alphabet.encode(needle, packed);
-                    }
-                    covered
-                };
                 filter_eq_direct_packed(
                     row_out_offsets,
                     residual,
                     needle,
-                    pack_needle,
                     active_rows,
                     output_bitmap,
                 );
                 true
             }
             ResidualData::Radix(RadixResidual::Radix64(residual)) => {
-                let alphabet = &*residual.alphabet;
-                let pack_needle = |packed: &mut Vec<u8>| {
-                    let covered = alphabet.covers(needle);
-                    if covered {
-                        alphabet.encode(needle, packed);
-                    }
-                    covered
-                };
                 filter_eq_direct_packed(
                     row_out_offsets,
                     residual,
                     needle,
-                    pack_needle,
                     active_rows,
                     output_bitmap,
                 );
@@ -522,7 +580,8 @@ impl FrseBlock {
         Ok(())
     }
 
-    /// `IN` over rows decoded one at a time (rows outside the needle length range skip decoding).
+    /// `IN` over decoded rows: uses L1-batched SIMD range decoding when dense, and per-row
+    /// decoding with length pre-filtering when sparse.
     fn filter_in_decoded(
         &self,
         row_out_offsets: &[u32],
@@ -532,6 +591,21 @@ impl FrseBlock {
     ) {
         let NeedleLenBounds { has_empty, .. } = in_set.len_bounds;
         let len_range = in_set.len_bounds.len_range();
+        if self.try_filter_framed_batched(
+            row_out_offsets,
+            active_rows,
+            output_bitmap,
+            |_, decoded| {
+                len_range.contains(&decoded.len())
+                    && if decoded.is_empty() {
+                        has_empty
+                    } else {
+                        in_set.lookup.contains(decoded)
+                    }
+            },
+        ) {
+            return;
+        }
         active_rows.for_each(|row_index| {
             let row_byte_len = row_len(row_out_offsets, row_index);
             if !len_range.contains(&row_byte_len) {
@@ -567,6 +641,9 @@ impl FrseBlock {
         let heads = in_set.symbol_heads();
         with_scratch(&VERDICT_SCRATCH, |verdict_buffer| {
             let verdicts = symbol_table.build_in_verdicts(heads, verdict_buffer);
+            if !has_empty && symbol_table.all_verdicts_rejected(verdicts) {
+                return;
+            }
             let current_row_len = Cell::new(0usize);
             scan_symbol_verdicts(
                 stream,
@@ -619,8 +696,8 @@ impl FrseBlock {
     }
 }
 
-/// `Direct` `Nibble16` / `Radix64` equality: `pack_needle` packs the needle into the block's
-/// alphabet (returning `false` if a byte is outside it), and rows compare packed bytes.
+/// `Direct` `Nibble16` / `Radix64` equality: packs the needle into the block's alphabet (exiting
+/// early if a byte is outside it) and compares packed bytes.
 ///
 /// Out of line so the thread-local scratch access stays out of `filter_eq`: inlined, it cost the
 /// `PrefixDictionary` equality loop there 4% (7_Utf8Multibyte, 1 MiB blocks).
@@ -629,15 +706,14 @@ fn filter_eq_direct_packed<A: PackedAlphabet>(
     row_out_offsets: &[u32],
     residual: &PackedResidual<A>,
     needle: &[u8],
-    pack_needle: impl FnOnce(&mut Vec<u8>) -> bool,
     active_rows: ActiveRows<'_>,
     output_bitmap: &mut [u64],
 ) {
     let PackedResidual {
+        alphabet,
         byte_offsets,
         payload,
         exceptions,
-        ..
     } = residual;
     let payload = payload.as_slice();
     let byte_offsets = byte_offsets.as_slice();
@@ -646,7 +722,7 @@ fn filter_eq_direct_packed<A: PackedAlphabet>(
         |scratch| &scratch.packed_needle,
         |packed_needle| {
             packed_needle.clear();
-            if !pack_needle(packed_needle) {
+            if !alphabet.try_pack_needle(needle, packed_needle) {
                 return;
             }
             if needle.is_empty() {
@@ -754,10 +830,7 @@ fn filter_eq_direct_symbol(
     }
     with_scratch(&VERDICT_SCRATCH, |verdict_buffer| {
         let verdicts = symbol_table.build_eq_verdicts(needle, verdict_buffer);
-        if verdicts[..usize::from(symbol_table.symbol_count())]
-            .iter()
-            .all(|&verdict| verdict == Verdict::Reject)
-        {
+        if symbol_table.all_verdicts_rejected(verdicts) {
             return;
         }
         scan_symbol_verdicts(

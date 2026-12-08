@@ -77,9 +77,6 @@ pub(crate) trait RowSource<'a> {
     /// Total number of rows (including `NULL` rows).
     fn len(&self) -> usize;
 
-    /// True iff row `index` is non-null.
-    fn is_valid(&self, index: usize) -> bool;
-
     /// True iff this source contains at least one `NULL` row.
     fn has_nulls(&self) -> bool;
 
@@ -88,17 +85,16 @@ pub(crate) trait RowSource<'a> {
 
     /// Borrow the byte slice of row `index` (always `&[]` for `NULL` rows).
     fn row(&self, index: usize) -> &'a [u8];
+
+    /// Borrow the byte slice of row `index` if valid, or `None` if `NULL` (checking bounds and
+    /// validity once).
+    fn row_opt(&self, index: usize) -> Option<&'a [u8]>;
 }
 
 impl<'a> RowSource<'a> for &[&'a [u8]] {
     #[inline(always)]
     fn len(&self) -> usize {
         <[&'a [u8]]>::len(self)
-    }
-
-    #[inline(always)]
-    fn is_valid(&self, _index: usize) -> bool {
-        true
     }
 
     #[inline(always)]
@@ -114,6 +110,11 @@ impl<'a> RowSource<'a> for &[&'a [u8]] {
     #[inline(always)]
     fn row(&self, index: usize) -> &'a [u8] {
         self[index]
+    }
+
+    #[inline(always)]
+    fn row_opt(&self, index: usize) -> Option<&'a [u8]> {
+        Some(self[index])
     }
 }
 
@@ -213,12 +214,6 @@ impl<'a> RowSource<'a> for SliceRows<'a> {
     }
 
     #[inline(always)]
-    fn is_valid(&self, index: usize) -> bool {
-        assert!(index < self.len(), "encoders only visit rows of the source");
-        is_valid_bit(self.validity.as_deref(), index)
-    }
-
-    #[inline(always)]
     fn has_nulls(&self) -> bool {
         self.null_count > 0
     }
@@ -230,11 +225,16 @@ impl<'a> RowSource<'a> for SliceRows<'a> {
 
     #[inline(always)]
     fn row(&self, index: usize) -> &'a [u8] {
-        if self.is_valid(index) {
-            self.rows[index]
-        } else {
-            &[]
+        match self.row_opt(index) {
+            Some(row) => row,
+            None => &[],
         }
+    }
+
+    #[inline(always)]
+    fn row_opt(&self, index: usize) -> Option<&'a [u8]> {
+        assert!(index < self.len(), "encoders only visit rows of the source");
+        is_valid_bit(self.validity.as_deref(), index).then(|| self.rows[index])
     }
 }
 
@@ -324,12 +324,6 @@ impl<'a, O: ColumnOffset> RowSource<'a> for FlatRows<'a, O> {
     }
 
     #[inline(always)]
-    fn is_valid(&self, index: usize) -> bool {
-        assert!(index < self.len(), "encoders only visit rows of the source");
-        is_valid_bit(self.validity.as_deref(), index)
-    }
-
-    #[inline(always)]
     fn has_nulls(&self) -> bool {
         self.null_count > 0
     }
@@ -341,8 +335,17 @@ impl<'a, O: ColumnOffset> RowSource<'a> for FlatRows<'a, O> {
 
     #[inline(always)]
     fn row(&self, index: usize) -> &'a [u8] {
-        if !self.is_valid(index) {
-            return &[];
+        match self.row_opt(index) {
+            Some(row) => row,
+            None => &[],
+        }
+    }
+
+    #[inline(always)]
+    fn row_opt(&self, index: usize) -> Option<&'a [u8]> {
+        assert!(index < self.len(), "encoders only visit rows of the source");
+        if !is_valid_bit(self.validity.as_deref(), index) {
+            return None;
         }
         const VALIDATED: &str = "FlatRows::new converted and bounds-checked every offset";
         let start = self.byte_offsets[index]
@@ -351,6 +354,6 @@ impl<'a, O: ColumnOffset> RowSource<'a> for FlatRows<'a, O> {
         let end = self.byte_offsets[index + 1]
             .to_usize_checked()
             .expect(VALIDATED);
-        &self.data[start..end]
+        Some(&self.data[start..end])
     }
 }

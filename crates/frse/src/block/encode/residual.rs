@@ -13,11 +13,13 @@ use crate::block::{
     BlockData, FrseBlock, PackedResidual, RadixResidual, ResidualData, SkeletonResidual,
 };
 use crate::codecs::radix::{
-    Alphabet16, Alphabet64, PforSizes, Radix4Candidate, Radix64Candidate, RadixEncoded,
-    RadixSample, discover_radix64_sample, encode_with_pfor_exceptions, radix64_beats_ceiling,
-    refine_radix64_alphabet,
+    Alphabet16, Alphabet64, PforCounted, PforSizes, Radix4Candidate, Radix64Candidate,
+    RadixEncoded, RadixSample, count_with_pfor_exceptions, discover_radix64_sample,
+    encode_with_pfor_exceptions, radix64_beats_ceiling, refine_radix64_alphabet,
 };
-use crate::codecs::symbol::{SeedDictionary, SymbolEncoder, SymbolScratchSlot, SymbolTable};
+use crate::codecs::symbol::{
+    SeedDictionary, SymbolEncoder, SymbolScratchSlot, SymbolTable, scan_present_bytes,
+};
 use crate::config::RESIDUAL_PADDING_BYTES;
 use crate::util::input::RowSource;
 use crate::util::wire::packed_u32_lens_wire_len;
@@ -89,50 +91,26 @@ impl FrseBlock {
         mut scratch: Option<&mut SymbolScratchSlot>,
     ) -> Self {
         let (row_out_offsets, total_raw_bytes) = collect_row_offsets(&rows);
-        if total_raw_bytes == 0 {
-            return Self::finish_direct(
-                rows,
-                0,
-                settings.config.checksum(),
-                row_out_offsets,
-                ResidualData::Empty,
-                None,
-            );
-        }
-
-        let mut deferred_radix64: Option<Radix64Candidate> = None;
-        if let Some(radix4_residuals) = try_encode_radix4(&rows, sample, total_raw_bytes) {
-            return Self::finish_direct(
-                rows,
-                total_raw_bytes,
-                settings.config.checksum(),
-                row_out_offsets,
-                radix4_residuals,
-                None,
-            );
-        }
-        if let Some(candidate) = discover_radix64_sample(sample) {
-            if candidate.high_entropy {
-                if let Some(radix64_residuals) =
-                    try_encode_radix64(&rows, total_raw_bytes, candidate)
-                {
-                    return Self::finish_direct(
-                        rows,
-                        total_raw_bytes,
-                        settings.config.checksum(),
-                        row_out_offsets,
-                        radix64_residuals,
-                        None,
-                    );
-                }
-            } else {
-                deferred_radix64 = Some(candidate);
+        let deferred_radix64 = match encode_fast_residual(&rows, Some(sample), total_raw_bytes) {
+            FastResidual::Encoded(residuals) => {
+                return Self::finish_direct(
+                    rows,
+                    total_raw_bytes,
+                    settings.config.checksum(),
+                    row_out_offsets,
+                    residuals,
+                    None,
+                );
             }
-        }
+            FastResidual::Deferred(candidate) => candidate,
+        };
 
         let choice = match trained_symbol {
             Some((symbol_table, encoder)) => SymbolChoice::Trained(symbol_table, encoder),
-            None => select_symbol_table(&rows, &[], settings, scratch.as_deref_mut()),
+            None => {
+                let empty: &[&[u8]] = &[];
+                select_symbol_table(&rows, &empty, settings, scratch.as_deref_mut())
+            }
         };
         let residual_data = encode_symbol_or_radix64_or_raw(
             &rows,
@@ -206,42 +184,67 @@ impl FrseBlock {
     }
 }
 
-pub(super) fn select_symbol_table<'a, 's, R: RowSource<'a>>(
+pub(super) fn select_symbol_table<'a, 's, R: RowSource<'a>, E: RowSource<'a>>(
     residuals: &R,
-    extra: &[&'a [u8]],
+    extra: &E,
     settings: EncodeSettings<'s>,
     scratch: Option<&mut SymbolScratchSlot>,
 ) -> SymbolChoice<'s> {
     select_symbol_table_scaled(residuals, extra, 0, settings, scratch)
 }
 
-pub(super) fn select_symbol_table_scaled<'a, 's, R: RowSource<'a>>(
+pub(super) fn select_symbol_table_scaled<'a, 's, R: RowSource<'a>, E: RowSource<'a>>(
     residuals: &R,
-    extra: &[&'a [u8]],
+    extra: &E,
     target_raw_bytes: usize,
     settings: EncodeSettings<'s>,
     scratch: Option<&mut SymbolScratchSlot>,
 ) -> SymbolChoice<'s> {
+    let mut precomputed_scan = None;
     if let Some(seed_dictionary) = settings.seed {
         let encoder = seed_dictionary.encoder();
-        let all_covered = encoder.covers_all_source(residuals)
-            && extra.iter().all(|row| encoder.covers_all_bytes(row));
-        if all_covered {
+        if encoder.covers_all_possible_bytes() {
             return SymbolChoice::Seed(seed_dictionary);
         }
+        let scan = scan_present_bytes(residuals, extra);
+        if encoder.covers_byte_mask(scan.present()) {
+            return SymbolChoice::Seed(seed_dictionary);
+        }
+        precomputed_scan = Some(scan);
     }
-    let (symbol_table, encoder) = if extra.is_empty() {
-        SymbolTable::train_scaled(residuals, target_raw_bytes, settings.config, scratch)
-    } else {
-        SymbolTable::train_scaled_with_extra(
-            residuals,
-            extra,
-            target_raw_bytes,
-            settings.config,
-            scratch,
-        )
-    };
+    let (symbol_table, encoder) = SymbolTable::train_scaled_with_extra(
+        residuals,
+        extra,
+        target_raw_bytes,
+        settings.config,
+        precomputed_scan,
+        scratch,
+    );
     SymbolChoice::Trained(symbol_table, Box::new(encoder))
+}
+
+/// Exact wire-byte components of a count-only radix sizing probe (no payload allocation).
+#[derive(Clone, Copy)]
+pub(super) struct RadixWireCount {
+    pub(super) meta_bytes: u32,
+    pub(super) payload_bytes: u64,
+    pub(super) exception_wire_bytes: u64,
+}
+
+/// Count valid non-empty rows when `discover` did not already perform an exact full-block scan.
+fn resolve_nibble16_nonempty_count<'a, R: RowSource<'a>>(rows: &R, known: Option<u32>) -> usize {
+    if let Some(count) = known {
+        return count as usize;
+    }
+    let mut nonempty_count = 0usize;
+    for row_index in 0..rows.len() {
+        if let Some(row) = rows.row_opt(row_index)
+            && !row.is_empty()
+        {
+            nonempty_count += 1;
+        }
+    }
+    nonempty_count
 }
 
 /// Try uniform `SkeletonNibble16` or `Nibble16` encoding with optional PFOR sparse exceptions.
@@ -267,12 +270,9 @@ pub(super) fn try_encode_radix4<'a, R: RowSource<'a>>(
                 byte_offsets,
                 payload,
                 exceptions,
-            } = encode_with_pfor_exceptions(
-                rows,
-                &sizes,
-                |row| skeleton.matches_row(row, &alphabet),
-                |row, out| skeleton.encode(row, &alphabet, out),
-            )?;
+            } = encode_with_pfor_exceptions(rows, &sizes, |row, sink| {
+                skeleton.try_encode_row(row, &alphabet, sink)
+            })?;
             let optional_offsets =
                 (exceptions.is_some() || rows.has_nulls()).then_some(byte_offsets);
             Some(ResidualData::Radix(RadixResidual::SkeletonNibble16(
@@ -285,13 +285,12 @@ pub(super) fn try_encode_radix4<'a, R: RowSource<'a>>(
                 },
             )))
         }
-        Radix4Candidate::Nibble16 { alphabet } => {
-            let mut nonempty_count = 0usize;
-            for row_index in 0..rows.len() {
-                if rows.is_valid(row_index) && !rows.row(row_index).is_empty() {
-                    nonempty_count += 1;
-                }
-            }
+        Radix4Candidate::Nibble16 {
+            alphabet,
+            all_fit,
+            nonempty_count,
+        } => {
+            let nonempty_count = resolve_nibble16_nonempty_count(rows, nonempty_count);
             if nonempty_count == 0 || total_raw_bytes < nonempty_count * 6 {
                 return None;
             }
@@ -307,9 +306,14 @@ pub(super) fn try_encode_radix4<'a, R: RowSource<'a>>(
                     meta_bytes: narrow(Alphabet16::WIRE_LEN),
                     ceiling_bytes: narrow(total_raw_bytes),
                 },
-                |row| alphabet.covers(row),
-                |row, out| alphabet.encode(row, out),
+                |row, sink| alphabet.try_encode_row(row, sink),
             )?;
+            if all_fit {
+                assert!(
+                    exceptions.is_none(),
+                    "an exact full-block Nibble16 alphabet covers every valid row with no exceptions"
+                );
+            }
             Some(ResidualData::Radix(RadixResidual::Nibble16(
                 PackedResidual {
                     alphabet,
@@ -318,6 +322,65 @@ pub(super) fn try_encode_radix4<'a, R: RowSource<'a>>(
                     exceptions,
                 },
             )))
+        }
+    }
+}
+
+/// Count-only counterpart of [`try_encode_radix4`] for MDL sample estimation (zero payload
+/// allocation, sharing the exact same PFOR budget and wire-length logic).
+pub(super) fn count_radix4_wire<'a, R: RowSource<'a>>(
+    rows: &R,
+    sample: &RadixSample<'_>,
+    total_raw_bytes: usize,
+) -> Option<RadixWireCount> {
+    let candidate = Radix4Candidate::discover(sample, rows)?;
+    match candidate {
+        Radix4Candidate::SkeletonNibble16 { alphabet, skeleton } => {
+            let meta_bytes = Alphabet16::WIRE_LEN + skeleton.wire_len();
+            let sizes = PforSizes {
+                total_raw_bytes: narrow(total_raw_bytes),
+                payload_estimate: 0,
+                meta_bytes: narrow(meta_bytes),
+                ceiling_bytes: narrow(total_raw_bytes),
+            };
+            let PforCounted {
+                payload_bytes,
+                exception_wire_bytes,
+            } = count_with_pfor_exceptions(rows, &sizes, |row, sink| {
+                skeleton.try_encode_row(row, &alphabet, sink)
+            })?;
+            Some(RadixWireCount {
+                meta_bytes: narrow(meta_bytes),
+                payload_bytes,
+                exception_wire_bytes,
+            })
+        }
+        Radix4Candidate::Nibble16 {
+            alphabet,
+            nonempty_count,
+            ..
+        } => {
+            let nonempty_count = resolve_nibble16_nonempty_count(rows, nonempty_count);
+            if nonempty_count == 0 || total_raw_bytes < nonempty_count * 6 {
+                return None;
+            }
+            let sizes = PforSizes {
+                total_raw_bytes: narrow(total_raw_bytes),
+                payload_estimate: 0,
+                meta_bytes: narrow(Alphabet16::WIRE_LEN),
+                ceiling_bytes: narrow(total_raw_bytes),
+            };
+            let PforCounted {
+                payload_bytes,
+                exception_wire_bytes,
+            } = count_with_pfor_exceptions(rows, &sizes, |row, sink| {
+                alphabet.try_encode_row(row, sink)
+            })?;
+            Some(RadixWireCount {
+                meta_bytes: narrow(Alphabet16::WIRE_LEN),
+                payload_bytes,
+                exception_wire_bytes,
+            })
         }
     }
 }
@@ -332,12 +395,7 @@ fn encode_radix64_with_alphabet<'a, R: RowSource<'a>>(
         byte_offsets,
         payload,
         exceptions,
-    } = encode_with_pfor_exceptions(
-        rows,
-        sizes,
-        |row| alphabet.covers(row),
-        |row, out| alphabet.encode(row, out),
-    )?;
+    } = encode_with_pfor_exceptions(rows, sizes, |row, sink| alphabet.try_encode_row(row, sink))?;
     Some(ResidualData::Radix(RadixResidual::Radix64(
         PackedResidual {
             alphabet,
@@ -352,38 +410,106 @@ fn encode_radix64_with_alphabet<'a, R: RowSource<'a>>(
 /// bytes (`payload + 64B alphabet + exceptions`) strictly beat `ceiling_bytes`.
 pub(super) fn try_encode_radix64<'a, R: RowSource<'a>>(
     rows: &R,
+    total_raw_bytes: usize,
     ceiling_bytes: usize,
     candidate: Radix64Candidate,
 ) -> Option<ResidualData> {
-    let mut payload_estimate = 0u64;
-    let mut total_raw_bytes = 0usize;
-    for row_index in 0..rows.len() {
-        if rows.is_valid(row_index) {
-            let row_len = rows.row(row_index).len();
-            total_raw_bytes += row_len;
-            payload_estimate += ((row_len as u64) * 6).div_ceil(8);
-        }
-    }
-    assert!(
-        payload_estimate <= total_raw_bytes as u64,
-        "6-bit packing never takes more than one byte per raw byte"
-    );
     assert!(
         total_raw_bytes <= ceiling_bytes,
-        "callers pass the Raw size, which counts every residual byte, as the ceiling"
+        "callers pass a ceiling at least as large as total_raw_bytes"
     );
-    // Cannot overflow: `payload_estimate` is at most 6/8 of the `u32`-bounded block bytes.
-    if payload_estimate + 64 >= ceiling_bytes as u64 {
+    // Exact zero-false-negative lower bound: `sum(ceil(6L_i/8)) >= floor(6 * sum(L_i) / 8)`.
+    if (total_raw_bytes * 6) / 8 + Alphabet64::WIRE_LEN >= ceiling_bytes {
         return None;
     }
     let alphabet = refine_radix64_alphabet(candidate, rows);
     let sizes = PforSizes {
         total_raw_bytes: narrow(total_raw_bytes),
-        payload_estimate,
+        payload_estimate: narrow((total_raw_bytes * 6).div_ceil(8)),
         meta_bytes: narrow(Alphabet64::WIRE_LEN),
         ceiling_bytes: narrow(ceiling_bytes),
     };
     encode_radix64_with_alphabet(rows, &sizes, alphabet)
+}
+
+/// Count-only counterpart of [`try_encode_radix64`] for MDL sample estimation (zero payload
+/// allocation, sharing the exact same PFOR budget and wire-length logic).
+pub(super) fn count_radix64_wire<'a, R: RowSource<'a>>(
+    rows: &R,
+    total_raw_bytes: usize,
+    ceiling_bytes: usize,
+    candidate: Radix64Candidate,
+) -> Option<RadixWireCount> {
+    assert!(
+        total_raw_bytes <= ceiling_bytes,
+        "callers pass a ceiling at least as large as total_raw_bytes"
+    );
+    if (total_raw_bytes * 6) / 8 + Alphabet64::WIRE_LEN >= ceiling_bytes {
+        return None;
+    }
+    let alphabet = refine_radix64_alphabet(candidate, rows);
+    let sizes = PforSizes {
+        total_raw_bytes: narrow(total_raw_bytes),
+        payload_estimate: 0,
+        meta_bytes: narrow(Alphabet64::WIRE_LEN),
+        ceiling_bytes: narrow(ceiling_bytes),
+    };
+    let PforCounted {
+        payload_bytes,
+        exception_wire_bytes,
+    } = count_with_pfor_exceptions(rows, &sizes, |row, sink| alphabet.try_encode_row(row, sink))?;
+    Some(RadixWireCount {
+        meta_bytes: narrow(Alphabet64::WIRE_LEN),
+        payload_bytes,
+        exception_wire_bytes,
+    })
+}
+
+/// [`encode_fast_residual`] result.
+pub(super) enum FastResidual {
+    /// Residuals encoded without symbol training (`Empty`, `Radix4`, or high-entropy `Radix64`).
+    Encoded(ResidualData),
+    /// Residuals still to encode, with a `Radix64` candidate to weigh against `Symbol`.
+    Deferred(Option<Radix64Candidate>),
+}
+
+/// Encode `residuals` right away when they are empty, fit `Radix4`, or are high-entropy
+/// `Radix64` tokens; otherwise defer to `Symbol` training. Reuses `sample` when provided, or
+/// samples `residuals` on demand.
+pub(super) fn encode_fast_residual<'a, R: RowSource<'a>>(
+    residuals: &R,
+    sample: Option<&RadixSample<'_>>,
+    total_residual_bytes: usize,
+) -> FastResidual {
+    if total_residual_bytes == 0 {
+        return FastResidual::Encoded(ResidualData::Empty);
+    }
+    let owned_sample;
+    let sample = match sample {
+        Some(sample) => sample,
+        None => {
+            owned_sample = RadixSample::from_source(residuals);
+            &owned_sample
+        }
+    };
+    if let Some(radix4_residuals) = try_encode_radix4(residuals, sample, total_residual_bytes) {
+        return FastResidual::Encoded(radix4_residuals);
+    }
+    let Some(candidate) = discover_radix64_sample(sample) else {
+        return FastResidual::Deferred(None);
+    };
+    if !candidate.high_entropy {
+        return FastResidual::Deferred(Some(candidate));
+    }
+    match try_encode_radix64(
+        residuals,
+        total_residual_bytes,
+        total_residual_bytes,
+        candidate,
+    ) {
+        Some(radix64_residuals) => FastResidual::Encoded(radix64_residuals),
+        None => FastResidual::Deferred(None),
+    }
 }
 
 /// How residuals relate to their rows, which decides whether `Raw` residuals store offsets.
@@ -432,7 +558,13 @@ pub(super) fn encode_symbol_or_radix64_or_raw<'a, R: RowSource<'a>>(
         .as_ref()
         .map_or(total_residual_bytes, |(symbol_wire, _)| *symbol_wire);
     assert!(ceiling <= total_residual_bytes, "a kept Symbol beats Raw");
-    if let Some(candidate) = radix64_candidate {
+    // Exact zero-false-negative lower bound on Radix64 wire cost: every covered row of length L
+    // packs to `ceil(6L/8) >= 6L/8` bytes, every exception stores raw `L >= ceil(6L/8)` bytes plus
+    // id/offset overhead, and `sum(ceil(6L_i/8)) >= floor(6 * sum(L_i) / 8)`. Skipping here avoids
+    // two full-block scans when `Symbol` already beat Radix64's mathematical floor.
+    if let Some(candidate) = radix64_candidate
+        && (total_residual_bytes * 6) / 8 + Alphabet64::WIRE_LEN < ceiling
+    {
         // Check exact Radix64 wire cost with zero allocations so we can drop `best_symbol` BEFORE
         // allocating the winning Radix64 buffers (avoiding holding both payloads simultaneously).
         let alphabet = refine_radix64_alphabet(candidate, residuals);
@@ -465,8 +597,8 @@ fn encode_raw_residuals<'a, R: RowSource<'a>>(
     let byte_offsets = match framing {
         ResidualFraming::Direct => {
             for row_index in 0..residuals.len() {
-                if residuals.is_valid(row_index) {
-                    payload.extend_from_slice(residuals.row(row_index));
+                if let Some(row) = residuals.row_opt(row_index) {
+                    payload.extend_from_slice(row);
                 }
             }
             None
@@ -475,8 +607,8 @@ fn encode_raw_residuals<'a, R: RowSource<'a>>(
             let mut row_offsets = Vec::with_capacity(residuals.len() + 1);
             for row_index in 0..residuals.len() {
                 row_offsets.push(narrow(payload.len()));
-                if residuals.is_valid(row_index) {
-                    payload.extend_from_slice(residuals.row(row_index));
+                if let Some(row) = residuals.row_opt(row_index) {
+                    payload.extend_from_slice(row);
                 }
             }
             row_offsets.push(narrow(payload.len()));
@@ -488,5 +620,159 @@ fn encode_raw_residuals<'a, R: RowSource<'a>>(
     ResidualData::Raw {
         byte_offsets,
         payload,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codecs::radix::RadixExceptions;
+    use crate::util::input::SliceRows;
+
+    fn assert_beats_ceiling_agrees(
+        rows: &[&[u8]],
+        validity: Option<&[u8]>,
+        alphabet: &Alphabet64,
+        ceilings: &[usize],
+    ) {
+        let source = SliceRows::new(rows, validity).expect("valid rows");
+        let total_raw: usize = (0..source.len())
+            .filter_map(|i| source.row_opt(i).map(<[u8]>::len))
+            .sum();
+        let lower_bound = (total_raw * 6) / 8 + Alphabet64::WIRE_LEN;
+        for &ceiling in ceilings {
+            let sizes = PforSizes {
+                total_raw_bytes: narrow(total_raw),
+                payload_estimate: narrow((total_raw * 6).div_ceil(8)),
+                meta_bytes: narrow(Alphabet64::WIRE_LEN),
+                ceiling_bytes: narrow(ceiling),
+            };
+            let predicted = radix64_beats_ceiling(&source, &sizes, alphabet);
+            let encoded = encode_radix64_with_alphabet(&source, &sizes, Box::new(alphabet.clone()));
+            assert_eq!(predicted, encoded.is_some(), "ceiling={ceiling}");
+            if encoded.is_some() {
+                assert!(lower_bound < ceiling);
+            }
+        }
+    }
+
+    #[test]
+    fn radix64_beats_ceiling_matches_encoder_across_clean_empty_and_pfor() {
+        let alphabet = Alphabet64::from_digit_bytes(
+            *b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/",
+        );
+
+        // 1. Clean varied lengths (mod 4 = 0..3) + NULL at row 8.
+        let clean: &[&[u8]] = &[
+            b"",
+            b"A",
+            b"AB",
+            b"ABC",
+            b"ABCD",
+            b"ABCDE",
+            b"ABCDEFG",
+            b"0123456789abcdef",
+            b"!NULL!",
+            b"XYZ0123456789+/",
+        ];
+        let val = [0xFFu8, 0b10];
+        let payload: usize = [0usize, 1, 2, 3, 4, 5, 7, 16, 15]
+            .into_iter()
+            .map(|l| (l * 6).div_ceil(8))
+            .sum();
+        let w = payload + Alphabet64::WIRE_LEN;
+        assert_beats_ceiling_agrees(
+            clean,
+            Some(&val),
+            &alphabet,
+            &[0, Alphabet64::WIRE_LEN, w - 1, w, w + 1],
+        );
+
+        // 2. All-NULL rows.
+        assert_beats_ceiling_agrees(
+            &[b"!!!", b"@@@"],
+            Some(&[0u8]),
+            &alphabet,
+            &[0, Alphabet64::WIRE_LEN, Alphabet64::WIRE_LEN + 1],
+        );
+
+        // 3. Within-budget PFOR exception (1/32 rows, <10% bytes) sweeping exact threshold.
+        let mut with_exc: Vec<&[u8]> = vec![b"0123456789abcdef"; 32];
+        with_exc[1] = b"!@#$%^&*";
+        let src = SliceRows::new(&with_exc, None).expect("valid");
+        let raw: usize = with_exc.iter().map(|r| r.len()).sum();
+        let probe = PforSizes {
+            total_raw_bytes: narrow(raw),
+            payload_estimate: narrow((raw * 6).div_ceil(8)),
+            meta_bytes: narrow(Alphabet64::WIRE_LEN),
+            ceiling_bytes: u64::MAX,
+        };
+        let exact_wire =
+            match encode_radix64_with_alphabet(&src, &probe, Box::new(alphabet.clone())) {
+                Some(ResidualData::Radix(RadixResidual::Radix64(p))) => {
+                    (p.payload.len() - RESIDUAL_PADDING_BYTES)
+                        + p.exceptions.as_deref().map_or(0, RadixExceptions::wire_len)
+                        + Alphabet64::WIRE_LEN
+                }
+                _ => panic!("expected Radix64"),
+            };
+        let body_lower = 31 * (16usize * 6).div_ceil(8) + 8 + Alphabet64::WIRE_LEN;
+        let mut ceilings = vec![0, Alphabet64::WIRE_LEN, Alphabet64::WIRE_LEN + 20];
+        ceilings.extend((body_lower - 1)..=(exact_wire + 1));
+        assert_beats_ceiling_agrees(&with_exc, None, &alphabet, &ceilings);
+
+        // 4. Over-budget PFOR exceptions (2/16 > 1/16).
+        let mut over: Vec<&[u8]> = vec![b"0123456789abcdef"; 16];
+        over[0] = b"!";
+        over[1] = b"@";
+        assert_beats_ceiling_agrees(&over, None, &alphabet, &[0, Alphabet64::WIRE_LEN, 100_000]);
+    }
+
+    #[test]
+    fn seed_miss_carries_byte_scan_without_rescanning() {
+        use crate::config::CodecConfig;
+        use std::cell::Cell;
+
+        struct Counting<'a>(&'a [&'a [u8]], Cell<usize>);
+        impl<'a> RowSource<'a> for Counting<'a> {
+            fn len(&self) -> usize {
+                self.0.len()
+            }
+            fn has_nulls(&self) -> bool {
+                false
+            }
+            fn null_count(&self) -> usize {
+                0
+            }
+            fn row(&self, i: usize) -> &'a [u8] {
+                self.0[i]
+            }
+            fn row_opt(&self, i: usize) -> Option<&'a [u8]> {
+                self.1.set(self.1.get() + 1);
+                Some(self.0[i])
+            }
+        }
+
+        let cfg = CodecConfig::default();
+        let seed_rows: Vec<&[u8]> = vec![b"aaaaaaaa_bbbbbbbb"; 32];
+        let seed = SeedDictionary::train(seed_rows.as_slice(), &cfg);
+        let mut miss_rows: Vec<&[u8]> = vec![b"aaaaaaaa_bbbbbbbb"; 32];
+        miss_rows[31] = b"aaaaaaaa_bbbbbbbb_Z";
+        let src = Counting(&miss_rows, Cell::new(0));
+        let empty: &[&[u8]] = &[];
+        let choice = select_symbol_table_scaled(
+            &src,
+            &empty,
+            0,
+            EncodeSettings {
+                config: &cfg,
+                seed: Some(&seed),
+            },
+            None,
+        );
+        assert!(choice.seed_fingerprint().is_none());
+        assert!(choice.encoder().covers_all_bytes(b"aaaaaaaa_bbbbbbbb_Z"));
+        // Single `scan_present_bytes` pass (previously `covers_all_source` + rescan = 2 * len).
+        assert_eq!(src.1.get(), miss_rows.len());
     }
 }

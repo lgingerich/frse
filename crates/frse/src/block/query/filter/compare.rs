@@ -5,8 +5,8 @@ use std::ops::Bound;
 
 use fearless_simd::{Level, dispatch};
 
-use super::patch_filter_exceptions;
 use super::whole_dictionary::filter_id_range_whole_dictionary;
+use super::{PrefixFramed, patch_filter_exceptions};
 use crate::block::query::prune::{anchor_id_range, interval_is_empty, zone_map_excludes};
 use crate::block::{
     BlockData, FrseBlock, PackedResidual, PrefixFrame, PrefixIndex, RadixResidual, ResidualData,
@@ -20,7 +20,7 @@ use crate::codecs::symbol::{
     symbol_early_exit_compare,
 };
 use crate::errors::RowError;
-use crate::util::bitmap::{ActiveRows, clear_bit, set_bit};
+use crate::util::bitmap::{ActiveRows, BITMAP_WORD_BITS, clear_bit, set_bit};
 use crate::util::bytes::lcp_len;
 use crate::util::narrow;
 use crate::util::scratch::with_scratch;
@@ -300,6 +300,9 @@ impl FrseBlock {
                 // 4-8% slower on prefix-frame blocks than this fresh `Vec` (P10.02).
                 let mut lower_mask = Vec::new();
                 self.filter_compare_inner(lower_query, selection_mask, &mut lower_mask)?;
+                if lower_mask.iter().all(|&word| word == 0) {
+                    return Ok(());
+                }
                 self.filter_compare_inner(upper_query, Some(&lower_mask), output_bitmap)
             }
         }
@@ -363,14 +366,13 @@ impl FrseBlock {
                 residuals,
             } => (prefix, row_out_offsets, residuals),
         };
-        if let Some(prefix_frame) = prefix {
-            self.filter_compare_prefix(
-                prefix_frame,
+        if let Some(prefix) = prefix {
+            let framed = PrefixFramed {
+                prefix,
                 row_out_offsets,
-                query,
-                active_rows,
-                output_bitmap,
-            );
+                residuals,
+            };
+            self.filter_compare_prefix(framed, query, active_rows, output_bitmap);
         } else {
             self.filter_compare_direct(
                 row_out_offsets,
@@ -385,71 +387,136 @@ impl FrseBlock {
 
     fn filter_compare_prefix(
         &self,
-        prefix_frame: &PrefixFrame,
-        row_out_offsets: &[u32],
+        framed: PrefixFramed<'_>,
         query: RangeQuery<'_>,
         active_rows: ActiveRows<'_>,
         output_bitmap: &mut [u64],
     ) {
+        match &framed.prefix.index {
+            PrefixIndex::Stride8 { prefix_lens } => {
+                self.filter_compare_stride8(framed, prefix_lens, query, active_rows, output_bitmap);
+            }
+            PrefixIndex::Dictionary { row_anchors } => {
+                self.filter_compare_prefix_dictionary(
+                    framed,
+                    row_anchors,
+                    query,
+                    active_rows,
+                    output_bitmap,
+                );
+            }
+        }
+    }
+
+    fn filter_compare_stride8(
+        &self,
+        framed: PrefixFramed<'_>,
+        prefix_lens: &[u16],
+        query: RangeQuery<'_>,
+        active_rows: ActiveRows<'_>,
+        output_bitmap: &mut [u64],
+    ) {
+        const GROUPS_PER_WORD: usize = BITMAP_WORD_BITS / STRIDE8_ROWS;
+        let PrefixFramed {
+            prefix: prefix_frame,
+            row_out_offsets,
+            residuals,
+        } = framed;
         let RangeQuery { op, bound } = query;
         let less_matches = op.matches(Ordering::Less);
-        match &prefix_frame.index {
-            PrefixIndex::Stride8 { prefix_lens } => {
-                for group_index in 0..prefix_frame.anchors.count() {
-                    let anchor_slice = prefix_frame.anchors.slice(group_index);
-                    let anchor_lcp = lcp_len(anchor_slice, bound);
-                    let anchor_order = AnchorBoundOrder::new(anchor_slice, query, anchor_lcp);
-                    let base_row = group_index * STRIDE8_ROWS;
-                    let end_row = (base_row + STRIDE8_ROWS).min(self.row_count as usize);
-                    for (row_offset, &row_prefix_len) in
-                        prefix_lens[base_row..end_row].iter().enumerate()
-                    {
-                        let row_index = base_row + row_offset;
-                        if !active_rows.contains(row_index) {
-                            continue;
+        let group_count = prefix_frame.anchors.count();
+        let word_count = active_rows.row_count().div_ceil(BITMAP_WORD_BITS);
+        for (word_index, out_word) in output_bitmap.iter_mut().enumerate().take(word_count) {
+            let active_word = active_rows.word(word_index);
+            if active_word == 0 {
+                continue;
+            }
+            let mut bits = 0u64;
+            let first_group = word_index * GROUPS_PER_WORD;
+            let end_group = (first_group + GROUPS_PER_WORD).min(group_count);
+            for group_index in first_group..end_group {
+                let group_shift = (group_index - first_group) * STRIDE8_ROWS;
+                let mut group_active = (active_word >> group_shift) & 0xFF;
+                if group_active == 0 {
+                    continue;
+                }
+                let anchor_slice = prefix_frame.anchors.slice(group_index);
+                let anchor_lcp = lcp_len(anchor_slice, bound);
+                let anchor_order = AnchorBoundOrder::new(anchor_slice, query, anchor_lcp);
+                let base_row = group_index * STRIDE8_ROWS;
+                while group_active != 0 {
+                    let lane = group_active.trailing_zeros() as usize;
+                    group_active &= group_active - 1;
+                    let row_index = base_row + lane;
+                    let prefix_len = usize::from(prefix_lens[row_index]);
+                    let total_len = row_len(row_out_offsets, row_index);
+                    let matched = match anchor_order {
+                        // The row's shared prefix reaches the first anchor/bound difference.
+                        AnchorBoundOrder::DiffersAt(matched) if prefix_len > anchor_lcp => matched,
+                        // The row starts with the bound: only its length can differ.
+                        AnchorBoundOrder::BoundIsPrefix if prefix_len >= bound.len() => {
+                            op.matches(total_len.cmp(&bound.len()))
                         }
-                        let prefix_len = usize::from(row_prefix_len);
-                        let matched = match anchor_order {
-                            // The row's shared prefix reaches the first anchor/bound difference.
-                            AnchorBoundOrder::DiffersAt(matched) if prefix_len > anchor_lcp => {
-                                matched
-                            }
-                            // The row starts with the bound: only its length can differ.
-                            AnchorBoundOrder::BoundIsPrefix if prefix_len >= bound.len() => {
-                                op.matches(row_len(row_out_offsets, row_index).cmp(&bound.len()))
-                            }
-                            // Otherwise the shared prefix is a proper prefix of the bound, so a
-                            // row with nothing past it sorts first.
-                            _ if row_len(row_out_offsets, row_index) == prefix_len => less_matches,
-                            _ => op.matches(self.compare_bound_valid(row_index, bound)),
-                        };
-                        if matched {
-                            set_bit(output_bitmap, row_index);
-                        }
+                        // Otherwise the shared prefix is a proper prefix of the bound, so a
+                        // row with nothing past it sorts first.
+                        _ if total_len == prefix_len => less_matches,
+                        _ => op.matches(self.residual_compare(
+                            residuals,
+                            row_out_offsets,
+                            row_index,
+                            prefix_len,
+                            bound,
+                        )),
+                    };
+                    if matched {
+                        bits |= 1u64 << (group_shift + lane);
                     }
                 }
             }
-            PrefixIndex::Dictionary { row_anchors } => {
-                let anchor_verdicts = filter_compare_prefix_verdicts(prefix_frame, query);
-                active_rows.for_each(|row_index| {
-                    match anchor_verdicts[usize::from(row_anchors[row_index])] {
-                        ANCHOR_VERDICT_REJECT => {}
-                        ANCHOR_VERDICT_ACCEPT => set_bit(output_bitmap, row_index),
-                        ANCHOR_VERDICT_LENGTH_DECIDES => {
-                            if op.matches(row_len(row_out_offsets, row_index).cmp(&bound.len())) {
-                                set_bit(output_bitmap, row_index);
-                            }
-                        }
-                        // `ANCHOR_VERDICT_UNDECIDED`, the only other code.
-                        _ => {
-                            if op.matches(self.compare_bound_valid(row_index, bound)) {
-                                set_bit(output_bitmap, row_index);
-                            }
-                        }
-                    }
-                });
-            }
+            *out_word = bits;
         }
+    }
+
+    fn filter_compare_prefix_dictionary(
+        &self,
+        framed: PrefixFramed<'_>,
+        row_anchors: &[u8],
+        query: RangeQuery<'_>,
+        active_rows: ActiveRows<'_>,
+        output_bitmap: &mut [u64],
+    ) {
+        let PrefixFramed {
+            prefix: prefix_frame,
+            row_out_offsets,
+            residuals,
+        } = framed;
+        let RangeQuery { op, bound } = query;
+        let anchor_verdicts = filter_compare_prefix_verdicts(prefix_frame, query);
+        active_rows.for_each(|row_index| {
+            let anchor_id = usize::from(row_anchors[row_index]);
+            match anchor_verdicts[anchor_id] {
+                ANCHOR_VERDICT_REJECT => {}
+                ANCHOR_VERDICT_ACCEPT => set_bit(output_bitmap, row_index),
+                ANCHOR_VERDICT_LENGTH_DECIDES => {
+                    if op.matches(row_len(row_out_offsets, row_index).cmp(&bound.len())) {
+                        set_bit(output_bitmap, row_index);
+                    }
+                }
+                // `ANCHOR_VERDICT_UNDECIDED`, the only other code.
+                _ => {
+                    let prefix_len = prefix_frame.anchors.len_of(anchor_id);
+                    if op.matches(self.residual_compare(
+                        residuals,
+                        row_out_offsets,
+                        row_index,
+                        prefix_len,
+                        bound,
+                    )) {
+                        set_bit(output_bitmap, row_index);
+                    }
+                }
+            }
+        });
     }
 
     fn filter_compare_direct(
@@ -767,6 +834,9 @@ fn filter_compare_direct_symbol(
             RangeOp::Gt => symbol_table.build_gt_verdicts(bound, verdict_buffer),
             RangeOp::Ge => symbol_table.build_ge_verdicts(bound, verdict_buffer),
         };
+        if !less_matches && symbol_table.all_verdicts_rejected(verdicts) {
+            return;
+        }
         scan_symbol_verdicts(
             stream,
             TokenVerdicts::first(verdicts),

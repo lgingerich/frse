@@ -291,8 +291,8 @@ pub struct FrseBlock {
     /// matching `fingerprint`.
     pub(super) external_seed_fingerprint: Option<u128>,
     pub(super) data: BlockData,
-    /// Exact serialized wire byte count (`== self.to_bytes().len()`).
-    pub(super) wire_len: u64,
+    /// Lazily cached exact serialized wire byte count (`== self.to_bytes().len()`).
+    pub(super) wire_len: OnceLock<u64>,
 }
 
 impl Clone for FrseBlock {
@@ -301,6 +301,11 @@ impl Clone for FrseBlock {
             .zone_map
             .get()
             .map_or_else(OnceLock::new, |cached| OnceLock::from(cached.clone()));
+        let wire_len = self
+            .wire_len
+            .get()
+            .copied()
+            .map_or_else(OnceLock::new, OnceLock::from);
         Self {
             row_count: self.row_count,
             total_raw_bytes: self.total_raw_bytes,
@@ -311,7 +316,7 @@ impl Clone for FrseBlock {
             symbol_table: self.symbol_table.clone(),
             external_seed_fingerprint: self.external_seed_fingerprint,
             data: self.data.clone(),
-            wire_len: self.wire_len,
+            wire_len,
         }
     }
 }
@@ -320,8 +325,8 @@ impl FrseBlock {
     /// Exact total compressed bytes on the wire (`== self.to_bytes().len()`).
     #[inline]
     #[must_use]
-    pub const fn compressed_bytes(&self) -> u64 {
-        self.wire_len
+    pub fn compressed_bytes(&self) -> u64 {
+        *self.wire_len.get_or_init(|| self.compute_wire_len())
     }
 
     /// Number of rows stored in this block (including any `NULL` rows).
@@ -532,12 +537,16 @@ impl FrseBlock {
 /// Reusable encode/decode scratch workspace eliminating thread-local scratch allocations.
 ///
 /// Pass a `&mut CodecScratch` through [`EncodeOptions::with_scratch`] or
-/// [`BlockDecoder::with_scratch`] to keep thread-local storage at zero bytes and account scratch
-/// memory inside caller-managed memory pools (e.g. async runtimes or multi-tenant query engines).
+/// [`BlockDecoder::with_scratch`] (covering [`BlockDecoder::all`], [`BlockDecoder::all_into`],
+/// [`BlockDecoder::range`], [`BlockDecoder::indices`], and [`BlockDecoder::mask`]) to keep
+/// thread-local storage at zero bytes and account scratch memory inside caller-managed memory
+/// pools (e.g. async runtimes or multi-tenant query engines).
 #[derive(Default)]
 pub struct CodecScratch {
     pub(super) symbol: SymbolScratchSlot,
     pub(super) prefix_decode: decode::PrefixDecodeScratchSlot,
+    pub(super) batch_offsets: Vec<u32>,
+    pub(super) staged_offsets: Vec<u32>,
 }
 
 /// Optional inputs for [`FrseCodec::encode_with`].
@@ -619,6 +628,8 @@ impl fmt::Debug for CodecScratch {
             .debug_struct("CodecScratch")
             .field("symbol_allocated", &self.symbol.is_some())
             .field("prefix_decode_allocated", &self.prefix_decode.is_some())
+            .field("batch_offsets_capacity", &self.batch_offsets.capacity())
+            .field("staged_offsets_capacity", &self.staged_offsets.capacity())
             .finish()
     }
 }
