@@ -112,7 +112,7 @@ fn decode_framed_direct(
         ),
         ResidualData::Radix(radix) => {
             decode_framed_direct_radix(radix, row_out_offsets, row_range.clone(), out);
-            patch_direct_exceptions(radix.exceptions(), row_out_offsets, row_range, out);
+            patch_radix_exceptions(radix.exceptions(), None, row_out_offsets, row_range, out);
         }
     }
 }
@@ -342,12 +342,9 @@ fn decode_direct_symbol(
             }
             return;
         }
-        for row_index in row_range {
-            let out_start = row_out_offsets[row_index] as usize - base;
-            let tokens = token_offsets[row_index] as usize..token_offsets[row_index + 1] as usize;
-            if !tokens.is_empty() {
-                decode_symbol_tokens(simd, symbol_table, payload, tokens, &mut out[out_start..]);
-            }
+        let tokens = token_offsets[start] as usize..token_offsets[row_range.end] as usize;
+        if !tokens.is_empty() {
+            decode_symbol_tokens(simd, symbol_table, payload, tokens, out);
         }
     });
 }
@@ -389,22 +386,13 @@ fn decode_framed_prefix(
             }
             None => false,
         },
-        ResidualData::Empty => {
-            match make_prefix_quarters(out, row_out_offsets, row_range.clone()) {
-                Some(quarters) => {
-                    decode_prefix_empty_entry(prefix, row_out_offsets, quarters);
-                    true
-                }
-                None => false,
-            }
-        }
-        ResidualData::Radix(_) | ResidualData::Raw { .. } => {
+        ResidualData::Empty | ResidualData::Radix(_) | ResidualData::Raw { .. } => {
             match make_prefix_quarters(out, row_out_offsets, row_range.clone()) {
                 Some(quarters) => {
                     decode_framed_prefix_quarters(prefix, row_out_offsets, residuals, quarters);
-                    patch_prefix_exceptions(
+                    patch_radix_exceptions(
                         residuals.exceptions(),
-                        prefix,
+                        Some(prefix),
                         row_out_offsets,
                         row_range.clone(),
                         out,
@@ -420,34 +408,71 @@ fn decode_framed_prefix(
     }
 }
 
-/// Decode a non-`Symbol`, non-`Empty` prefix-framed block as four row quarters (radix
-/// exception rows are patched afterwards).
+/// Decode a non-`Symbol` prefix-framed block as four row quarters (radix exception rows are
+/// patched afterwards).
+#[inline(never)]
 fn decode_framed_prefix_quarters(
     prefix: &PrefixFrame,
     row_out_offsets: &[u32],
     residuals: &ResidualData,
     quarters: [Quarter<'_>; 4],
 ) {
-    match residuals {
-        ResidualData::Radix(radix) => {
-            decode_prefix_radix_entry(prefix, radix, row_out_offsets, quarters);
+    dispatch!(Level::new(), simd => {
+        match residuals {
+            ResidualData::Empty => dispatch_prefix_cursor!(simd, prefix, |cursor| {
+                decode_prefix_rows_four_quarter(
+                    simd,
+                    prefix,
+                    row_out_offsets,
+                    quarters,
+                    cursor,
+                    |_, _, _| {},
+                );
+            }),
+            ResidualData::Radix(radix) => {
+                dispatch_radix_decoder!(simd, radix, ExceptionRows::CallerPatches, |decode_residual| {
+                    dispatch_prefix_cursor!(simd, prefix, |cursor| {
+                        decode_prefix_rows_four_quarter(
+                            simd,
+                            prefix,
+                            row_out_offsets,
+                            quarters,
+                            cursor,
+                            decode_residual,
+                        );
+                    });
+                });
+            }
+            ResidualData::Raw {
+                byte_offsets,
+                payload,
+            } => {
+                let byte_offsets = byte_offsets.as_deref().expect(
+                    "a prefix frame strips row bytes, so Raw residuals carry their own offsets",
+                );
+                dispatch_prefix_cursor!(simd, prefix, |cursor| {
+                    decode_prefix_rows_four_quarter(
+                        simd,
+                        prefix,
+                        row_out_offsets,
+                        quarters,
+                        cursor,
+                        |row_index, residual_len, residual_target| {
+                            if residual_len > 0 {
+                                let packed_start = byte_offsets[row_index] as usize;
+                                residual_target[..residual_len].copy_from_slice(
+                                    &payload[packed_start..packed_start + residual_len],
+                                );
+                            }
+                        },
+                    );
+                });
+            }
+            ResidualData::Symbol { .. } => {
+                unreachable!("decode_framed_prefix decodes Symbol residuals via the batched path")
+            }
         }
-        ResidualData::Raw {
-            byte_offsets,
-            payload,
-        } => decode_prefix_raw_entry(
-            prefix,
-            row_out_offsets,
-            byte_offsets.as_deref().expect(
-                "a prefix frame strips row bytes, so Raw residuals carry their own offsets",
-            ),
-            payload,
-            quarters,
-        ),
-        ResidualData::Symbol { .. } | ResidualData::Empty => {
-            unreachable!("decode_framed_prefix decodes Symbol and Empty residuals itself")
-        }
-    }
+    });
 }
 
 /// Reusable L1-resident 4x8 KB suffix scratch buffer for 2-pass `PrefixFrame + Symbol` decoding.
@@ -672,10 +697,11 @@ fn run_direct_rows_four_quarter(
     }
 }
 
-/// Patch PFOR sparse radix exceptions within `row_range` after the uniform SIMD pass completes.
+/// Patch PFOR sparse radix exceptions within `row_range` after a framed SIMD pass completes.
 #[inline]
-fn patch_direct_exceptions(
+fn patch_radix_exceptions(
     exceptions: Option<&RadixExceptions>,
+    prefix: Option<&PrefixFrame>,
     row_out_offsets: &[u32],
     row_range: Range<usize>,
     out: &mut [u8],
@@ -683,26 +709,8 @@ fn patch_direct_exceptions(
     if let Some(exception_table) = exceptions {
         let base = row_out_offsets[row_range.start] as usize;
         for (row_index, raw) in exception_table.iter_range(row_range) {
-            let start = row_out_offsets[row_index] as usize - base;
-            out[start..start + raw.len()].copy_from_slice(raw);
-        }
-    }
-}
-
-/// Patch PFOR sparse radix exceptions within `row_range` after a framed prefix SIMD pass
-/// completes.
-#[inline]
-fn patch_prefix_exceptions(
-    exceptions: Option<&RadixExceptions>,
-    prefix: &PrefixFrame,
-    row_out_offsets: &[u32],
-    row_range: Range<usize>,
-    out: &mut [u8],
-) {
-    if let Some(exception_table) = exceptions {
-        let base = row_out_offsets[row_range.start] as usize;
-        for (row_index, raw) in exception_table.iter_range(row_range) {
-            let start = row_out_offsets[row_index] as usize - base + prefix.prefix_len(row_index);
+            let prefix_len = prefix.map_or(0, |frame| frame.prefix_len(row_index));
+            let start = row_out_offsets[row_index] as usize - base + prefix_len;
             out[start..start + raw.len()].copy_from_slice(raw);
         }
     }
@@ -1069,77 +1077,6 @@ macro_rules! dispatch_residual_decoder {
 }
 pub(super) use dispatch_radix_decoder;
 pub(super) use dispatch_residual_decoder;
-
-#[inline(never)]
-fn decode_prefix_empty_entry(
-    prefix: &PrefixFrame,
-    row_out_offsets: &[u32],
-    quarters: [Quarter<'_>; 4],
-) {
-    dispatch!(Level::new(), simd => {
-        dispatch_prefix_cursor!(simd, prefix, |cursor| {
-            decode_prefix_rows_four_quarter(
-                simd,
-                prefix,
-                row_out_offsets,
-                quarters,
-                cursor,
-                |_, _, _| {},
-            );
-        });
-    });
-}
-
-#[inline(never)]
-fn decode_prefix_radix_entry(
-    prefix: &PrefixFrame,
-    radix: &RadixResidual,
-    row_out_offsets: &[u32],
-    quarters: [Quarter<'_>; 4],
-) {
-    dispatch!(Level::new(), simd => {
-        dispatch_radix_decoder!(simd, radix, ExceptionRows::CallerPatches, |decode_residual| {
-            dispatch_prefix_cursor!(simd, prefix, |cursor| {
-                decode_prefix_rows_four_quarter(
-                    simd,
-                    prefix,
-                    row_out_offsets,
-                    quarters,
-                    cursor,
-                    decode_residual,
-                );
-            });
-        });
-    });
-}
-
-#[inline(never)]
-fn decode_prefix_raw_entry(
-    prefix: &PrefixFrame,
-    row_out_offsets: &[u32],
-    byte_offsets: &[u32],
-    payload: &[u8],
-    quarters: [Quarter<'_>; 4],
-) {
-    dispatch!(Level::new(), simd => {
-        dispatch_prefix_cursor!(simd, prefix, |cursor| {
-            decode_prefix_rows_four_quarter(
-                simd,
-                prefix,
-                row_out_offsets,
-                quarters,
-                cursor,
-                |row_index, residual_len, residual_target| {
-                    if residual_len > 0 {
-                        let packed_start = byte_offsets[row_index] as usize;
-                        residual_target[..residual_len]
-                            .copy_from_slice(&payload[packed_start..packed_start + residual_len]);
-                    }
-                },
-            );
-        });
-    });
-}
 
 /// 4-quarter row-interleaved prefix + residual decoder with hoisted [`PrefixCursor`] and
 /// incremental output cursors (`position += row_len(row_out_offsets, row_index)`).
@@ -1719,9 +1656,9 @@ fn decode_prefix_general_entry(
     dispatch!(Level::new(), simd => {
         decode_prefix_general(simd, prefix, row_out_offsets, residuals, row_range.clone(), out);
     });
-    patch_prefix_exceptions(
+    patch_radix_exceptions(
         residuals.exceptions(),
-        prefix,
+        Some(prefix),
         row_out_offsets,
         row_range,
         out,
