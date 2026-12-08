@@ -348,29 +348,19 @@ impl MiniBlockIds {
         let mask = self.id_mask;
         // Word-load fast paths hoist the `+8B` tail-padding slice check outside the loop:
         // `width <= 12` fits 4 IDs (<= 48 + 7 = 55 bits) per 8-byte load;
-        // `13..=15` fits 3 IDs (<= 45 + 7 = 52 bits) per 8-byte load.
-        if width <= 16 {
-            let group_bytes = packed_group_bytes(group_row_count, width);
-            let data = &self.packed_data[group_start..group_start + group_bytes + 8];
-            if width <= 12 {
-                unpack_word_lanes::<4>(data, width, mask, &mut buffer[..group_row_count]);
-            } else {
-                unpack_word_lanes::<3>(data, width, mask, &mut buffer[..group_row_count]);
-            }
-            return;
-        }
-        let mut byte_index = group_start;
-        let mut bit_buffer = 0u64;
-        let mut bits = 0usize;
-        for slot in buffer.iter_mut().take(group_row_count) {
-            while bits < width && byte_index < self.packed_data.len() {
-                bit_buffer |= u64::from(self.packed_data[byte_index]) << bits;
-                bits += 8;
-                byte_index += 1;
-            }
-            *slot = low_u32(bit_buffer) & mask;
-            bit_buffer >>= width;
-            bits -= width;
+        // `13..=15` fits 3 IDs (<= 45 + 7 = 52 bits);
+        // `17..=28` fits 2 IDs (<= 56 + 7 = 63 bits); `29..=32` unpacks 1 ID per load.
+        let group_bytes = packed_group_bytes(group_row_count, width);
+        let data = &self.packed_data[group_start..group_start + group_bytes + 8];
+        let target = &mut buffer[..group_row_count];
+        if width <= 12 {
+            unpack_word_lanes::<4>(data, width, mask, target);
+        } else if width <= 16 {
+            unpack_word_lanes::<3>(data, width, mask, target);
+        } else if width <= 28 {
+            unpack_word_lanes::<2>(data, width, mask, target);
+        } else {
+            unpack_word_lanes::<1>(data, width, mask, target);
         }
     }
 
