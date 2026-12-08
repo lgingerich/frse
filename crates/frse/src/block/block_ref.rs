@@ -338,6 +338,7 @@ fn sum_whole_dictionary_lengths_cached(
     anchor_lens: &BorrowedPackedU32<'_>,
 ) -> Result<u32, CodecError> {
     const GROUP_CACHE_SLOTS: usize = 4;
+    let group_offsets = anchor_lens.group_offsets()?;
     // `u32::MAX` is an impossible group index (`anchor_count <= u32::MAX` =>
     // `group_index <= u32::MAX / 64 < u32::MAX`).
     let mut cache_tags = [u32::MAX; GROUP_CACHE_SLOTS];
@@ -348,7 +349,11 @@ fn sum_whole_dictionary_lengths_cached(
         let slot = group_index & (GROUP_CACHE_SLOTS - 1);
         let tag: u32 = narrow(group_index);
         if cache_tags[slot] != tag {
-            let _ = anchor_lens.unpack_group(group_index, &mut cache_values[slot])?;
+            let _ = anchor_lens.unpack_group_at(
+                group_index,
+                group_offsets[group_index],
+                &mut cache_values[slot],
+            )?;
             cache_tags[slot] = tag;
         }
         Ok(cache_values[slot][lane])
