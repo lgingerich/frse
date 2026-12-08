@@ -348,6 +348,7 @@ fn select_anchor_mode_evaluate<'a>(
         settings: EncodeSettings {
             config: &probe_config,
             seed: settings.seed,
+            cached_symbol: None,
         },
     };
     let direct_sample = (!use_holdout).then_some(&sample.radix);
@@ -1816,6 +1817,7 @@ mod tests {
         let settings = EncodeSettings {
             config: &config,
             seed: None,
+            cached_symbol: None,
         };
         let choice =
             select_anchor_mode(&sample, settings, None, WholeDictionaryCandidate::Included);

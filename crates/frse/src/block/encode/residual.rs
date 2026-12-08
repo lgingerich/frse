@@ -26,10 +26,12 @@ use crate::util::input::RowSource;
 use crate::util::wire::packed_u32_lens_wire_len;
 use crate::util::{narrow, shrink_if_oversized};
 
-/// Selected symbol dictionary & encoder (either a borrowed external [`SeedDictionary`] or a
+/// Selected symbol dictionary & encoder (a borrowed external [`SeedDictionary`], a cached
+/// [`ColumnEncoder`](super::ColumnEncoder) encoder whose table is still written inline, or a
 /// freshly trained per-block dictionary).
 pub(super) enum SymbolChoice<'s> {
     Seed(&'s SeedDictionary),
+    Cached(&'s SymbolEncoder),
     Trained(Arc<SymbolTable>, Box<SymbolEncoder>),
 }
 
@@ -38,6 +40,7 @@ impl<'s> SymbolChoice<'s> {
     pub(super) fn symbol_table(&self) -> &SymbolTable {
         match self {
             Self::Seed(seed) => &seed.symbol_table,
+            Self::Cached(encoder) => encoder.symbol_table(),
             Self::Trained(symbol_table, _) => symbol_table,
         }
     }
@@ -46,6 +49,7 @@ impl<'s> SymbolChoice<'s> {
     pub(super) fn symbol_table_arc(&self) -> Arc<SymbolTable> {
         match self {
             Self::Seed(seed) => Arc::clone(&seed.symbol_table),
+            Self::Cached(encoder) => encoder.symbol_table_arc(),
             Self::Trained(symbol_table, _) => Arc::clone(symbol_table),
         }
     }
@@ -54,6 +58,7 @@ impl<'s> SymbolChoice<'s> {
     pub(super) fn encoder(&self) -> &SymbolEncoder {
         match self {
             Self::Seed(seed) => seed.encoder(),
+            Self::Cached(encoder) => encoder,
             Self::Trained(_, encoder) => encoder,
         }
     }
@@ -62,7 +67,7 @@ impl<'s> SymbolChoice<'s> {
     pub(super) fn seed_fingerprint(&self) -> Option<u128> {
         match self {
             Self::Seed(seed) => Some(seed.fingerprint()),
-            Self::Trained(_, _) => None,
+            Self::Cached(_) | Self::Trained(_, _) => None,
         }
     }
 
@@ -70,6 +75,7 @@ impl<'s> SymbolChoice<'s> {
     pub(super) fn wire_overhead(&self) -> usize {
         match self {
             Self::Seed(_) => SEED_FINGERPRINT_BYTES,
+            Self::Cached(encoder) => encoder.symbol_table().wire_len(),
             Self::Trained(symbol_table, _) => symbol_table.wire_len(),
         }
     }
@@ -77,7 +83,7 @@ impl<'s> SymbolChoice<'s> {
     #[inline]
     pub(super) fn into_trained(self) -> Option<TrainedSymbol> {
         match self {
-            Self::Seed(_) => None,
+            Self::Seed(_) | Self::Cached(_) => None,
             Self::Trained(symbol_table, encoder) => Some((symbol_table, encoder)),
         }
     }
@@ -246,6 +252,17 @@ pub(super) fn select_symbol_table_scaled<'a, 's, R: RowSource<'a>, E: RowSource<
         let scan = scan_present_bytes(residuals, extra);
         if encoder.covers_byte_mask(scan.present()) {
             return SymbolChoice::Seed(seed_dictionary);
+        }
+        precomputed_scan = Some(scan);
+    } else if let Some(cached) = settings.cached_symbol
+        && !cached.is_empty()
+    {
+        if cached.covers_all_possible_bytes() {
+            return SymbolChoice::Cached(cached);
+        }
+        let scan = scan_present_bytes(residuals, extra);
+        if cached.covers_byte_mask(scan.present()) {
+            return SymbolChoice::Cached(cached);
         }
         precomputed_scan = Some(scan);
     }
@@ -792,6 +809,7 @@ mod tests {
             EncodeSettings {
                 config: &cfg,
                 seed: Some(&seed),
+                cached_symbol: None,
             },
             None,
         );

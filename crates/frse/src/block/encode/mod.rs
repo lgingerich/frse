@@ -29,7 +29,7 @@ use select::{
 
 use super::{BlockData, EncodeOptions, FrseBlock, ResidualData};
 use crate::codecs::radix::RadixSample;
-use crate::codecs::symbol::{SeedDictionary, SymbolScratchSlot, SymbolTable};
+use crate::codecs::symbol::{SeedDictionary, SymbolEncoder, SymbolScratchSlot, SymbolTable};
 use crate::config::CodecConfig;
 use crate::util::input::RowSource;
 use crate::util::narrow;
@@ -47,11 +47,14 @@ const ANCHOR_TRAINING_BYTES_MIN: usize = 128;
 const FRONT_CODING_SAVING_RATIO_MIN: usize = 3;
 
 /// Read-only encode settings threaded through anchor/residual selection and building: the codec
-/// configuration plus an optional cross-page symbol seed.
+/// configuration, an optional cross-page external symbol seed, and an optional cached
+/// [`SymbolEncoder`] reused across blocks of a [`ColumnEncoder`] while still writing each block's
+/// inline `SymbolTable` to wire.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct EncodeSettings<'a> {
     pub(super) config: &'a CodecConfig,
     pub(super) seed: Option<&'a SeedDictionary>,
+    pub(super) cached_symbol: Option<&'a SymbolEncoder>,
 }
 
 /// Ownership helper to extract canonical validity bytes out of a validated `RowSource`.
@@ -87,6 +90,7 @@ impl FrseBlock {
         let settings = EncodeSettings {
             config,
             seed: options.seed,
+            cached_symbol: None,
         };
         let row_count = rows.len();
 
@@ -262,6 +266,7 @@ mod tests {
         let settings = EncodeSettings {
             config: &config,
             seed: None,
+            cached_symbol: None,
         };
         let codec = FrseCodec::with_config(config);
         let mk_row = |mut h: u64| -> Vec<u8> {

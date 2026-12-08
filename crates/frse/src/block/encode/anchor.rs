@@ -1127,6 +1127,18 @@ fn compress_anchors_standalone<'a, R: RowSource<'a>>(
     if anchor_data.len() < ANCHOR_TRAINING_BYTES_MIN {
         return AnchorCompression::default();
     }
+    if settings.seed.is_none()
+        && let Some(cached) = settings.cached_symbol
+        && !cached.is_empty()
+        && cached.covers_all_bytes(anchor_data)
+    {
+        return compress_anchors_with_choice(
+            anchor_data,
+            &SymbolChoice::Cached(cached),
+            false,
+            scratch,
+        );
+    }
     let mut scratch = scratch;
     let (symbol_table, encoder) =
         SymbolTable::train_scaled(anchors, 0, settings.config, scratch.as_deref_mut());
@@ -1213,6 +1225,7 @@ mod tests {
         let settings = EncodeSettings {
             config: &config,
             seed: None,
+            cached_symbol: None,
         };
         let block = FrseBlock::encode_whole_dictionary(src, settings, None)
             .unwrap_or_else(|_| panic!("wd"));

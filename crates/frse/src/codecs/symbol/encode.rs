@@ -90,6 +90,20 @@ impl SymbolEncoder {
         self.symbol_table.symbol_count == 0
     }
 
+    /// Borrow the underlying [`SymbolTable`].
+    #[inline]
+    #[must_use]
+    pub(crate) fn symbol_table(&self) -> &Arc<SymbolTable> {
+        &self.symbol_table
+    }
+
+    /// Clone the shared [`Arc<SymbolTable>`].
+    #[inline]
+    #[must_use]
+    pub(crate) fn symbol_table_arc(&self) -> Arc<SymbolTable> {
+        Arc::clone(&self.symbol_table)
+    }
+
     /// True iff all 256 byte values have a single-byte fallback code (always true for `U12` seeds).
     #[inline]
     #[must_use]

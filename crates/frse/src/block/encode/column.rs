@@ -1,6 +1,8 @@
 //! Stateful per-column block encoder ([`ColumnEncoder`]) with sticky mode hints and reusable
 //! scratch buffers.
 
+use std::sync::Arc;
+
 use super::residual::ResidualPlan;
 use super::select::{
     AnchorChoice, WholeDictionaryCandidate, collect_anchor_sample, mine_frequent_prefixes,
@@ -11,7 +13,7 @@ use crate::block::{
     AnchorMode, BlockData, CodecScratch, EncodeInput, EncodeOptions, EncodeSource, FrseBlock,
     FrseCodec, PrefixFrame, PrefixIndex, ResidualMode,
 };
-use crate::codecs::symbol::SeedDictionary;
+use crate::codecs::symbol::{SeedDictionary, SymbolEncoder, SymbolTable};
 use crate::errors::CodecError;
 use crate::util::input::{FlatRows, OffsetSlice, RowSource, SliceRows};
 
@@ -31,6 +33,42 @@ const RATIO_DEGRADATION_FACTOR: f64 = 1.15;
 /// `select_anchor_mode` always short-circuits to `Direct`).
 const HINT_MIN_ROWS: usize = 16;
 
+/// Lazily initialized cached [`SymbolEncoder`] retained across hinted blocks of a
+/// [`ColumnEncoder`]. Single-block columns never pay to construct a `SymbolEncoder`.
+#[derive(Debug, Clone)]
+enum CachedSymbol {
+    Pending(Arc<SymbolTable>),
+    Ready(Arc<SymbolEncoder>),
+}
+
+impl CachedSymbol {
+    fn from_block(block: &FrseBlock, seed: Option<&SeedDictionary>) -> Option<Self> {
+        if seed.is_some() || block.external_seed_fingerprint.is_some() {
+            return None;
+        }
+        let table = block.symbol_table.as_ref()?;
+        (table.symbol_count() > 0).then(|| Self::Pending(Arc::clone(table)))
+    }
+
+    fn symbol_table(&self) -> &Arc<SymbolTable> {
+        match self {
+            Self::Pending(table) => table,
+            Self::Ready(encoder) => encoder.symbol_table(),
+        }
+    }
+
+    fn encoder_arc(&mut self) -> Arc<SymbolEncoder> {
+        match self {
+            Self::Ready(encoder) => Arc::clone(encoder),
+            Self::Pending(table) => {
+                let encoder = Arc::new(SymbolEncoder::from_symbol_table(Arc::clone(table)));
+                *self = Self::Ready(Arc::clone(&encoder));
+                encoder
+            }
+        }
+    }
+}
+
 /// Sticky per-column encoding mode hint cached across blocks by [`ColumnEncoder`].
 #[derive(Debug, Clone)]
 struct ColumnModeHint {
@@ -38,6 +76,9 @@ struct ColumnModeHint {
     residual_mode: ResidualMode,
     /// Cached sorted, non-empty, prefix-free prefixes when `anchor_mode == PrefixDictionary`.
     prefixes: Vec<Vec<u8>>,
+    /// Cached trained `SymbolEncoder` reused on subsequent unseeded hinted blocks (still writing
+    /// each block's inline `SymbolTable` to wire).
+    cached_symbol: Option<CachedSymbol>,
     /// Baseline `compressed_bytes / total_raw_bytes` from the last full-tournament probe on a
     /// block with at least [`RATIO_GUARD_RAW_BYTES_MIN`] raw bytes.
     baseline_ratio: Option<f64>,
@@ -46,7 +87,7 @@ struct ColumnModeHint {
 }
 
 impl ColumnModeHint {
-    fn from_block(block: &FrseBlock) -> Self {
+    fn from_block(block: &FrseBlock, seed: Option<&SeedDictionary>) -> Self {
         let anchor_mode = block.anchor_mode();
         let residual_mode = block.residual_mode();
         let prefixes = match &block.data {
@@ -62,6 +103,7 @@ impl ColumnModeHint {
                 .collect(),
             _ => Vec::new(),
         };
+        let cached_symbol = CachedSymbol::from_block(block, seed);
         let raw_bytes = block.total_raw_bytes() as usize;
         let baseline_ratio = (raw_bytes >= RATIO_GUARD_RAW_BYTES_MIN)
             .then(|| (block.compressed_bytes() as f64) / (raw_bytes as f64));
@@ -69,6 +111,7 @@ impl ColumnModeHint {
             anchor_mode,
             residual_mode,
             prefixes,
+            cached_symbol,
             baseline_ratio,
             blocks_since_probe: 0,
         }
@@ -233,7 +276,7 @@ impl ColumnEncoder {
                 .with_optional_seed(seed)
                 .with_scratch(&mut self.scratch),
         );
-        self.hint = Some(ColumnModeHint::from_block(&block));
+        self.hint = Some(ColumnModeHint::from_block(&block, seed));
         block
     }
 
@@ -243,9 +286,16 @@ impl ColumnEncoder {
         seed: Option<&SeedDictionary>,
     ) -> FrseBlock {
         let config = self.codec.config();
+        let cached_symbol = self.cached_symbol_for_hint(seed);
         let settings = EncodeSettings {
             config: &config,
             seed,
+            cached_symbol: cached_symbol.as_deref(),
+        };
+        let uncached = EncodeSettings {
+            config: &config,
+            seed,
+            cached_symbol: None,
         };
         let active = self
             .hint
@@ -261,7 +311,7 @@ impl ColumnEncoder {
                     Some(&mut self.scratch.symbol),
                 ) {
                     Ok(block) => block,
-                    Err(rows) => return self.fallback_from_whole_dictionary(rows, settings),
+                    Err(rows) => return self.fallback_from_whole_dictionary(rows, uncached),
                 }
             }
             AnchorMode::Stride8Prefix if config.allow_prefix_framing() => {
@@ -286,7 +336,7 @@ impl ColumnEncoder {
                         Some(&mut self.scratch.symbol),
                     )
                 } else {
-                    return self.reprobe_prefix_dictionary(rows, seed, settings, plan);
+                    return self.reprobe_prefix_dictionary(rows, seed, uncached, plan);
                 }
             }
             AnchorMode::Direct => {
@@ -295,8 +345,21 @@ impl ColumnEncoder {
             _ => return self.probe_and_record(rows, seed),
         };
 
-        self.update_hint_after_block(&block);
+        self.update_hint_after_block(&block, seed);
         block
+    }
+
+    fn cached_symbol_for_hint(
+        &mut self,
+        seed: Option<&SeedDictionary>,
+    ) -> Option<Arc<SymbolEncoder>> {
+        if seed.is_some() {
+            return None;
+        }
+        self.hint
+            .as_mut()
+            .and_then(|hint| hint.cached_symbol.as_mut())
+            .map(CachedSymbol::encoder_arc)
     }
 
     fn reprobe_prefix_dictionary<'a, R: OwnedRowSource<'a>>(
@@ -330,7 +393,7 @@ impl ColumnEncoder {
         if let Some(active) = self.hint.as_mut() {
             active.prefixes = owned;
         }
-        self.update_hint_after_block(&block);
+        self.update_hint_after_block(&block, seed);
         block
     }
 
@@ -358,11 +421,11 @@ impl ColumnEncoder {
             settings,
             Some(&mut self.scratch.symbol),
         );
-        self.hint = Some(ColumnModeHint::from_block(&block));
+        self.hint = Some(ColumnModeHint::from_block(&block, settings.seed));
         block
     }
 
-    fn update_hint_after_block(&mut self, block: &FrseBlock) {
+    fn update_hint_after_block(&mut self, block: &FrseBlock, seed: Option<&SeedDictionary>) {
         let Some(active) = self.hint.as_mut() else {
             return;
         };
@@ -382,6 +445,19 @@ impl ColumnEncoder {
                     active.baseline_ratio = Some(ratio);
                 }
                 Some(_) => {}
+            }
+        }
+        if seed.is_none()
+            && block.external_seed_fingerprint.is_none()
+            && let Some(ref table) = block.symbol_table
+            && table.symbol_count() > 0
+        {
+            let same_table = active
+                .cached_symbol
+                .as_ref()
+                .is_some_and(|cached| Arc::ptr_eq(cached.symbol_table(), table));
+            if !same_table {
+                active.cached_symbol = Some(CachedSymbol::Pending(Arc::clone(table)));
             }
         }
         active.blocks_since_probe += 1;
@@ -709,5 +785,181 @@ mod tests {
         let b_after_reset = encoder.encode(&raw_refs).expect("after reset");
         assert_eq!(b_after_reset.anchor_mode(), AnchorMode::Direct);
         assert_eq!(b_after_reset.residual_mode(), ResidualMode::Raw);
+    }
+
+    #[test]
+    fn column_encoder_caches_symbol_and_retrains_on_unseen_bytes_direct() {
+        let mut encoder = ColumnEncoder::new();
+        let b0_rows = make_prose_block(0, 512);
+        let b1_rows = make_prose_block(1, 512);
+        let mut b2_rows = make_prose_block(2, 512);
+        b2_rows[17].extend_from_slice(b"\x00caf\xc3\xa9 \xf0\x9f\x9a\x80\xff");
+        let mut b3_rows = make_prose_block(3, 512);
+        b3_rows[42].extend_from_slice(b"\x00caf\xc3\xa9 \xf0\x9f\x9a\x80\xff");
+
+        let r0: Vec<&[u8]> = b0_rows.iter().map(Vec::as_slice).collect();
+        let r1: Vec<&[u8]> = b1_rows.iter().map(Vec::as_slice).collect();
+        let r2: Vec<&[u8]> = b2_rows.iter().map(Vec::as_slice).collect();
+        let r3: Vec<&[u8]> = b3_rows.iter().map(Vec::as_slice).collect();
+
+        let b0 = encoder.encode(&r0).expect("b0");
+        let b1 = encoder.encode(&r1).expect("b1");
+        let b2 = encoder.encode(&r2).expect("b2");
+        let b3 = encoder.encode(&r3).expect("b3");
+
+        for (block, refs) in [(&b0, &r0), (&b1, &r1), (&b2, &r2), (&b3, &r3)] {
+            assert_eq!(block.anchor_mode(), AnchorMode::Direct);
+            assert_eq!(block.residual_mode(), ResidualMode::Symbol);
+            assert!(block.external_seed_fingerprint.is_none());
+            assert_roundtrip(block, refs);
+        }
+
+        let t0 = b0.symbol_table.as_ref().expect("b0 symbol table");
+        let t1 = b1.symbol_table.as_ref().expect("b1 symbol table");
+        let t2 = b2.symbol_table.as_ref().expect("b2 symbol table");
+        let t3 = b3.symbol_table.as_ref().expect("b3 symbol table");
+        assert!(
+            Arc::ptr_eq(t0, t1),
+            "matching alphabet block should reuse cached SymbolEncoder/SymbolTable"
+        );
+        assert!(
+            !Arc::ptr_eq(t0, t2),
+            "block with unseen bytes must re-train a fresh SymbolTable"
+        );
+        assert!(
+            Arc::ptr_eq(t2, t3),
+            "subsequent block with the new alphabet should hit the refreshed cache"
+        );
+    }
+
+    #[test]
+    fn column_encoder_caches_symbol_and_retrains_on_unseen_bytes_prefix() {
+        let mut url_encoder = ColumnEncoder::new();
+        let u0_rows = make_url_block(0, 512);
+        let u1_rows = make_url_block(1, 512);
+        let mut u2_rows = make_url_block(2, 512);
+        u2_rows[10].extend_from_slice(b"?q=\x00\xff\xc3\xa9");
+        let ur0: Vec<&[u8]> = u0_rows.iter().map(Vec::as_slice).collect();
+        let ur1: Vec<&[u8]> = u1_rows.iter().map(Vec::as_slice).collect();
+        let ur2: Vec<&[u8]> = u2_rows.iter().map(Vec::as_slice).collect();
+        let ub0 = url_encoder.encode(&ur0).expect("url b0");
+        let ub1 = url_encoder.encode(&ur1).expect("url b1");
+        let ub2 = url_encoder.encode(&ur2).expect("url b2");
+        for (block, refs) in [(&ub0, &ur0), (&ub1, &ur1), (&ub2, &ur2)] {
+            assert_eq!(block.anchor_mode(), AnchorMode::PrefixDictionary);
+            assert!(block.external_seed_fingerprint.is_none());
+            assert_roundtrip(block, refs);
+        }
+        if let (Some(t0), Some(t1), Some(t2)) = (
+            ub0.symbol_table.as_ref(),
+            ub1.symbol_table.as_ref(),
+            ub2.symbol_table.as_ref(),
+        ) {
+            assert!(Arc::ptr_eq(t0, t1), "URL block 1 should reuse cached table");
+            assert!(
+                !Arc::ptr_eq(t0, t2),
+                "URL block 2 with unseen bytes must re-train"
+            );
+        }
+    }
+
+    #[test]
+    fn column_encoder_caches_symbol_and_retrains_on_unseen_bytes_whole_dict() {
+        let make_long_dict_block = |salt: usize, extra: &[u8]| -> Vec<Vec<u8>> {
+            let entries: Vec<Vec<u8>> = (0..64)
+                .map(|i| {
+                    let mut v = format!(
+                        "region-us-east-warehouse-analytics-partition-{:02}-shard-{:02}-bucket",
+                        (i + salt) % 64,
+                        (i * 3 + salt) % 32
+                    )
+                    .into_bytes();
+                    if i == 0 {
+                        v.extend_from_slice(extra);
+                    }
+                    v
+                })
+                .collect();
+            (0..1024)
+                .map(|r| entries[r % entries.len()].clone())
+                .collect()
+        };
+        let mut wd_encoder = ColumnEncoder::new();
+        let w0_rows = make_long_dict_block(0, b"");
+        let w1_rows = make_long_dict_block(1, b"");
+        let w2_rows = make_long_dict_block(2, b"\x00\xff\xf0\x9f\x9a\x80");
+        let wr0: Vec<&[u8]> = w0_rows.iter().map(Vec::as_slice).collect();
+        let wr1: Vec<&[u8]> = w1_rows.iter().map(Vec::as_slice).collect();
+        let wr2: Vec<&[u8]> = w2_rows.iter().map(Vec::as_slice).collect();
+        let wb0 = wd_encoder.encode(&wr0).expect("wd b0");
+        let wb1 = wd_encoder.encode(&wr1).expect("wd b1");
+        let wb2 = wd_encoder.encode(&wr2).expect("wd b2");
+        for (block, refs) in [(&wb0, &wr0), (&wb1, &wr1), (&wb2, &wr2)] {
+            assert_eq!(block.anchor_mode(), AnchorMode::WholeDictionary);
+            assert!(block.external_seed_fingerprint.is_none());
+            assert_roundtrip(block, refs);
+        }
+        let wt0 = wb0.symbol_table.as_ref().expect("wd b0 symbol table");
+        let wt1 = wb1.symbol_table.as_ref().expect("wd b1 symbol table");
+        let wt2 = wb2.symbol_table.as_ref().expect("wd b2 symbol table");
+        assert!(
+            Arc::ptr_eq(wt0, wt1),
+            "WholeDictionary block 1 should reuse cached anchor SymbolTable"
+        );
+        assert!(
+            !Arc::ptr_eq(wt0, wt2),
+            "WholeDictionary block 2 with unseen bytes must re-train anchor SymbolTable"
+        );
+    }
+
+    #[test]
+    fn column_encoder_regime_shift_prose_uuids_urls_binary() {
+        let mut sequence: Vec<Vec<Vec<u8>>> = Vec::new();
+        for b in 0..10 {
+            sequence.push(make_prose_block(b, 512));
+        }
+        for b in 0..10 {
+            sequence.push(make_uuid_block(b, 512));
+        }
+        for b in 0..10 {
+            sequence.push(make_url_block(b, 512));
+        }
+        for b in 0..10 {
+            sequence.push(make_random_raw_block(b, 512));
+        }
+
+        let stateless = FrseCodec::default();
+        let mut stateful = ColumnEncoder::new();
+        let mut stateless_total = 0u64;
+        let mut stateful_total = 0u64;
+
+        for (idx, storage) in sequence.iter().enumerate() {
+            let refs: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
+            let b_stateless = stateless.encode(&refs).expect("stateless");
+            let b_stateful = stateful.encode(&refs).expect("stateful");
+            assert_roundtrip(&b_stateful, &refs);
+            stateless_total += b_stateless.compressed_bytes();
+            stateful_total += b_stateful.compressed_bytes();
+
+            if idx == 9 {
+                assert_eq!(b_stateful.anchor_mode(), AnchorMode::Direct);
+                assert_eq!(b_stateful.residual_mode(), ResidualMode::Symbol);
+            } else if idx == 19 {
+                assert_eq!(b_stateful.anchor_mode(), AnchorMode::Direct);
+                assert_eq!(b_stateful.residual_mode(), ResidualMode::SkeletonNibble16);
+            } else if idx == 29 {
+                assert_eq!(b_stateful.anchor_mode(), AnchorMode::PrefixDictionary);
+            } else if idx == 39 {
+                assert_eq!(b_stateful.anchor_mode(), AnchorMode::Direct);
+                assert_eq!(b_stateful.residual_mode(), ResidualMode::Raw);
+            }
+        }
+
+        let overhead_pct =
+            ((stateful_total as f64 - stateless_total as f64) / (stateless_total as f64)) * 100.0;
+        assert!(
+            overhead_pct <= 5.0,
+            "stateful total {stateful_total} exceeded stateless {stateless_total} by {overhead_pct:.2}%"
+        );
     }
 }
