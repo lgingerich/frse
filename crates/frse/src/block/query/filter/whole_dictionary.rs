@@ -704,21 +704,7 @@ pub(super) fn broadcast_whole_dictionary_hits(
                 filter_id_eq_whole_dictionary(ids, last_match_id, active_rows, output_bitmap);
                 return;
             }
-            if ids.bit_width() == 8 {
-                scan_whole_dictionary_groups(
-                    ids,
-                    active_rows,
-                    output_bitmap,
-                    &BroadcastU8Matcher { anchor_matches },
-                );
-            } else {
-                scan_whole_dictionary_groups(
-                    ids,
-                    active_rows,
-                    output_bitmap,
-                    &BroadcastWideMatcher { anchor_matches },
-                );
-            }
+            scan_whole_dictionary_anchor_matches(ids, anchor_matches, active_rows, output_bitmap);
         },
     );
 }

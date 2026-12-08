@@ -21,7 +21,7 @@ pub use filter::InSet;
 
 use std::cell::Cell;
 
-use super::{BlockData, FrseBlock, decode::decode_framed};
+use super::{BlockData, FrseBlock, ResidualData, decode::decode_framed};
 use crate::config::{DECODE_BUFFER_PADDING, STREAM_BATCH_BYTES, STREAM_BATCH_ROWS};
 use crate::util::scratch::{QueryScratch, with_query_scratch};
 
@@ -51,20 +51,26 @@ impl FrseBlock {
         if row_count == 0 {
             return;
         }
-        if let Some((_, payload)) = self.direct_raw_parts() {
-            for row_index in 0..row_count {
-                let row_start = row_out_offsets[row_index] as usize;
-                let row_end = row_out_offsets[row_index + 1] as usize;
-                visit(row_index, &payload[row_start..row_end]);
-            }
-            return;
-        }
         let BlockData::Framed {
             prefix, residuals, ..
         } = &self.data
         else {
             unreachable!("for_each_row_batched is only called on BlockData::Framed");
         };
+        if prefix.is_none()
+            && let ResidualData::Raw {
+                byte_offsets,
+                payload,
+            } = residuals
+        {
+            let offsets_ref = byte_offsets.as_deref();
+            for row_index in 0..row_count {
+                let (row_start, row_end) =
+                    super::raw_row_span(offsets_ref, row_out_offsets, row_index);
+                visit(row_index, &payload[row_start..row_end]);
+            }
+            return;
+        }
         with_query_scratch(
             |scratch| &scratch.batch_bytes,
             |decoded_buffer| {

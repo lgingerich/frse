@@ -4,7 +4,6 @@ use fearless_simd::{Level, dispatch};
 
 use super::patch_filter_exceptions;
 use super::whole_dictionary::broadcast_whole_dictionary_hits;
-use crate::block::query::{STACK_ROW_CAPACITY, STACK_ROW_LEN_MAX};
 use crate::block::{
     BlockData, FrseBlock, PackedResidual, PrefixFrame, RadixResidual, ResidualData,
     SkeletonResidual, raw_row_span, row_len, skeleton_row_span,
@@ -533,7 +532,6 @@ fn filter_contains_direct_radix64(
         with_query_scratch(
             |scratch| &scratch.row,
             |heap_buffer| {
-                let mut stack_buffer = [0u8; STACK_ROW_CAPACITY];
                 dispatch!(Level::new(), simd => {
                     let radix_registers = Radix64SimdRegisters::load(simd, alphabet);
                     active_rows.for_each(|row_index| {
@@ -543,26 +541,21 @@ fn filter_contains_direct_radix64(
                         if row_byte_len < needle_len || payload_start == payload_end {
                             return;
                         }
-                        let target: &mut [u8] = if row_byte_len <= STACK_ROW_LEN_MAX {
-                            &mut stack_buffer
-                        } else {
-                            // Cannot overflow: a `u32` row length plus padding (`config.rs` const
-                            // assert).
-                            let needed_capacity = row_byte_len + DECODE_BUFFER_PADDING as usize;
-                            if heap_buffer.len() < needed_capacity {
-                                heap_buffer.resize(needed_capacity, 0);
-                            }
-                            heap_buffer
-                        };
+                        // Cannot overflow: a `u32` row length plus padding (`config.rs` const
+                        // assert).
+                        let needed_capacity = row_byte_len + DECODE_BUFFER_PADDING as usize;
+                        if heap_buffer.len() < needed_capacity {
+                            heap_buffer.resize(needed_capacity, 0);
+                        }
                         decode_radix64_simd(
                             payload,
                             payload_start..payload_end,
                             row_byte_len,
                             radix_registers,
                             alphabet,
-                            target,
+                            heap_buffer,
                         );
-                        if needle.contains(&target[..row_byte_len]) {
+                        if needle.contains(&heap_buffer[..row_byte_len]) {
                             set_bit(output_bitmap, row_index);
                         }
                     });

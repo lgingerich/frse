@@ -271,26 +271,6 @@ impl FrseBlock {
             }
             BlockData::Framed {
                 prefix: None,
-                row_out_offsets,
-                residuals:
-                    ResidualData::Raw {
-                        byte_offsets,
-                        payload,
-                    },
-            } => {
-                let offsets_ref = byte_offsets.as_deref();
-                for row_index in 0..row_count {
-                    if is_valid_bit(validity, row_index) {
-                        let (payload_start, payload_end) =
-                            raw_row_span(offsets_ref, row_out_offsets, row_index);
-                        output.push(hasher(&payload[payload_start..payload_end]));
-                    } else {
-                        output.push(0);
-                    }
-                }
-            }
-            BlockData::Framed {
-                prefix: None,
                 residuals: ResidualData::Empty,
                 ..
             } => {
@@ -741,21 +721,11 @@ impl FrseBlock {
                 ids.get(left_row_index).cmp(&ids.get(right_row_index))
             }
             BlockData::Framed {
-                prefix: None,
+                prefix,
                 row_out_offsets,
                 residuals,
-            } => self.compare_direct_rows(
-                row_out_offsets,
-                residuals,
-                left_row_index,
-                right_row_index,
-            ),
-            BlockData::Framed {
-                prefix: Some(prefix_frame),
-                row_out_offsets,
-                residuals,
-            } => self.compare_prefix_rows(
-                prefix_frame,
+            } => self.compare_framed_rows(
+                prefix.as_ref(),
                 row_out_offsets,
                 residuals,
                 left_row_index,
@@ -765,108 +735,44 @@ impl FrseBlock {
         Ok(Some(order))
     }
 
-    fn compare_direct_rows(
+    fn compare_framed_rows(
         &self,
+        prefix: Option<&super::super::PrefixFrame>,
         row_out_offsets: &[u32],
         residuals: &ResidualData,
         left_row_index: usize,
         right_row_index: usize,
     ) -> Ordering {
-        match residuals {
-            ResidualData::Empty => Ordering::Equal,
-            ResidualData::Raw {
-                byte_offsets,
-                payload,
-            } => {
-                let (left_start, left_end) =
-                    raw_row_span(byte_offsets.as_deref(), row_out_offsets, left_row_index);
-                let (right_start, right_end) =
-                    raw_row_span(byte_offsets.as_deref(), row_out_offsets, right_row_index);
-                payload[left_start..left_end].cmp(&payload[right_start..right_end])
+        let prefix_len = if let Some(prefix_frame) = prefix {
+            let left_prefix = prefix_frame.prefix_slice(left_row_index);
+            let right_prefix = prefix_frame.prefix_slice(right_row_index);
+            let common_len = left_prefix.len().min(right_prefix.len());
+            let prefix_order = left_prefix[..common_len].cmp(&right_prefix[..common_len]);
+            if prefix_order != Ordering::Equal {
+                return prefix_order;
             }
-            ResidualData::Symbol {
-                symbol_table,
-                token_offsets,
-                payload,
-            } => {
-                let left_tokens = token_offsets[left_row_index] as usize
-                    ..token_offsets[left_row_index + 1] as usize;
-                let right_tokens = token_offsets[right_row_index] as usize
-                    ..token_offsets[right_row_index + 1] as usize;
-                symbol_streams_cmp(symbol_table, payload, left_tokens, right_tokens)
+            if left_prefix.len() != right_prefix.len() {
+                // Proper-prefix pair: never decide from prefix length alone
+                // (e.g. ("ab", "cd") > ("abc", "a") despite len("ab") < len("abc")).
+                return self.with_decoded_valid_row_pair(
+                    left_row_index,
+                    right_row_index,
+                    <[u8]>::cmp,
+                );
             }
-            ResidualData::Radix(radix) => {
-                let left_len = row_len(row_out_offsets, left_row_index);
-                let right_len = row_len(row_out_offsets, right_row_index);
-                if let Some(order) =
-                    radix.row_pair_cmp(left_row_index, left_len, right_row_index, right_len)
-                {
-                    order
-                } else {
-                    self.with_decoded_valid_row_pair(left_row_index, right_row_index, <[u8]>::cmp)
-                }
-            }
+            left_prefix.len()
+        } else {
+            0
+        };
+        if let Some(order) = compare_encoded_residuals(
+            residuals,
+            row_out_offsets,
+            prefix_len,
+            left_row_index,
+            right_row_index,
+        ) {
+            return order;
         }
-    }
-
-    fn compare_prefix_rows(
-        &self,
-        prefix_frame: &super::super::PrefixFrame,
-        row_out_offsets: &[u32],
-        residuals: &ResidualData,
-        left_row_index: usize,
-        right_row_index: usize,
-    ) -> Ordering {
-        let left_prefix = prefix_frame.prefix_slice(left_row_index);
-        let right_prefix = prefix_frame.prefix_slice(right_row_index);
-        let common_len = left_prefix.len().min(right_prefix.len());
-        let prefix_order = left_prefix[..common_len].cmp(&right_prefix[..common_len]);
-        if prefix_order != Ordering::Equal {
-            return prefix_order;
-        }
-        if left_prefix.len() == right_prefix.len() {
-            let left_residual_len = row_len(row_out_offsets, left_row_index) - left_prefix.len();
-            let right_residual_len = row_len(row_out_offsets, right_row_index) - right_prefix.len();
-            if left_residual_len == 0 || right_residual_len == 0 {
-                return left_residual_len.cmp(&right_residual_len);
-            }
-            match residuals {
-                ResidualData::Raw {
-                    byte_offsets,
-                    payload,
-                } => {
-                    let (left_start, left_end) =
-                        raw_row_span(byte_offsets.as_deref(), row_out_offsets, left_row_index);
-                    let (right_start, right_end) =
-                        raw_row_span(byte_offsets.as_deref(), row_out_offsets, right_row_index);
-                    return payload[left_start..left_end].cmp(&payload[right_start..right_end]);
-                }
-                ResidualData::Symbol {
-                    symbol_table,
-                    token_offsets,
-                    payload,
-                } => {
-                    let left_tokens = token_offsets[left_row_index] as usize
-                        ..token_offsets[left_row_index + 1] as usize;
-                    let right_tokens = token_offsets[right_row_index] as usize
-                        ..token_offsets[right_row_index + 1] as usize;
-                    return symbol_streams_cmp(symbol_table, payload, left_tokens, right_tokens);
-                }
-                ResidualData::Radix(radix) => {
-                    if let Some(order) = radix.row_pair_cmp(
-                        left_row_index,
-                        left_residual_len,
-                        right_row_index,
-                        right_residual_len,
-                    ) {
-                        return order;
-                    }
-                }
-                ResidualData::Empty => return Ordering::Equal,
-            }
-        }
-        // Proper-prefix pair or non-raw equal-prefix residuals: never decide from prefix length
-        // alone (e.g. ("ab", "cd") > ("abc", "a") despite len("ab") < len("abc")).
         self.with_decoded_valid_row_pair(left_row_index, right_row_index, <[u8]>::cmp)
     }
 
@@ -1034,5 +940,58 @@ fn row_eq_encoded_residuals(
             ))
         }
         ResidualData::Radix(radix) => radix.row_pair_eq(left_row_id, right_row_id),
+    }
+}
+
+/// Lexicographically compare two valid rows' residuals in encoded form when their prefixes are
+/// equal; returns `None` when a PFOR radix exception requires falling back to decoding.
+fn compare_encoded_residuals(
+    residuals: &ResidualData,
+    row_out_offsets: &[u32],
+    prefix_len: usize,
+    left_row_index: usize,
+    right_row_index: usize,
+) -> Option<Ordering> {
+    match residuals {
+        ResidualData::Empty => Some(Ordering::Equal),
+        ResidualData::Raw {
+            byte_offsets,
+            payload,
+        } => {
+            let (left_start, left_end) =
+                raw_row_span(byte_offsets.as_deref(), row_out_offsets, left_row_index);
+            let (right_start, right_end) =
+                raw_row_span(byte_offsets.as_deref(), row_out_offsets, right_row_index);
+            Some(payload[left_start..left_end].cmp(&payload[right_start..right_end]))
+        }
+        ResidualData::Symbol {
+            symbol_table,
+            token_offsets,
+            payload,
+        } => {
+            let left_tokens =
+                token_offsets[left_row_index] as usize..token_offsets[left_row_index + 1] as usize;
+            let right_tokens = token_offsets[right_row_index] as usize
+                ..token_offsets[right_row_index + 1] as usize;
+            Some(symbol_streams_cmp(
+                symbol_table,
+                payload,
+                left_tokens,
+                right_tokens,
+            ))
+        }
+        ResidualData::Radix(radix) => {
+            let left_residual_len = row_len(row_out_offsets, left_row_index) - prefix_len;
+            let right_residual_len = row_len(row_out_offsets, right_row_index) - prefix_len;
+            if left_residual_len == 0 || right_residual_len == 0 {
+                return Some(left_residual_len.cmp(&right_residual_len));
+            }
+            radix.row_pair_cmp(
+                left_row_index,
+                left_residual_len,
+                right_row_index,
+                right_residual_len,
+            )
+        }
     }
 }
