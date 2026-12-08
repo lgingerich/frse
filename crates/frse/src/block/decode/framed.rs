@@ -346,14 +346,7 @@ fn decode_direct_symbol(
             let out_start = row_out_offsets[row_index] as usize - base;
             let tokens = token_offsets[row_index] as usize..token_offsets[row_index + 1] as usize;
             if !tokens.is_empty() {
-                decode_symbol_tokens(
-                    simd,
-                    symbol_table,
-                    payload,
-                    tokens,
-                    &mut out[out_start..],
-                    row_len(row_out_offsets, row_index),
-                );
+                decode_symbol_tokens(simd, symbol_table, payload, tokens, &mut out[out_start..]);
             }
         }
     });
@@ -1030,42 +1023,33 @@ macro_rules! dispatch_residual_decoder {
                 match symbol_table.width() {
                     $crate::codecs::symbol::SymbolWidth::U8 => {
                         let $decode_residual =
-                            move |row_index: usize, residual_len: usize, target: &mut [u8]| {
+                            move |row_index: usize, _residual_len: usize, target: &mut [u8]| {
                                 let token_start = token_offsets[row_index] as usize;
                                 let token_end = token_offsets[row_index + 1] as usize;
                                 if token_start < token_end {
-                                    let compressed = &payload[token_start..token_end];
-                                    if target.len() >= residual_len + 16 {
-                                        symbol_table.decode_u8_single(simd, compressed, target);
-                                    } else {
-                                        symbol_table.finish_u8_quarter(simd, compressed, target, 0);
-                                    }
+                                    symbol_table.finish_u8_quarter(
+                                        simd,
+                                        &payload[token_start..token_end],
+                                        target,
+                                        0,
+                                    );
                                 }
                             };
                         $body
                     }
                     $crate::codecs::symbol::SymbolWidth::U12 => {
                         let $decode_residual =
-                            move |row_index: usize, residual_len: usize, target: &mut [u8]| {
+                            move |row_index: usize, _residual_len: usize, target: &mut [u8]| {
                                 let token_start = token_offsets[row_index] as usize;
                                 let token_end = token_offsets[row_index + 1] as usize;
                                 if token_start < token_end {
-                                    if target.len() >= residual_len + 16 {
-                                        symbol_table.decode_u12_tokens_simd(
-                                            simd,
-                                            payload,
-                                            token_start..token_end,
-                                            target,
-                                        );
-                                    } else {
-                                        symbol_table.finish_u12_quarter(
-                                            simd,
-                                            payload,
-                                            token_start..token_end,
-                                            target,
-                                            0,
-                                        );
-                                    }
+                                    symbol_table.finish_u12_quarter(
+                                        simd,
+                                        payload,
+                                        token_start..token_end,
+                                        target,
+                                        0,
+                                    );
                                 }
                             };
                         $body
@@ -1366,7 +1350,6 @@ fn decode_one_prefix_symbol_row<S: Simd>(
             payload,
             tokens,
             &mut target[prefix_len..],
-            total_row_len - prefix_len,
         );
     }
     total_row_len
@@ -1805,8 +1788,7 @@ pub(super) fn copy_prefix_simd<S: Simd>(
     prefix_len
 }
 
-/// Decode the symbol tokens `tokens` (indices into `payload`'s token stream) into `target`,
-/// which receives `residual_len` bytes.
+/// Decode the symbol tokens `tokens` (indices into `payload`'s token stream) into `target`.
 #[inline(always)]
 fn decode_symbol_tokens<S: Simd>(
     simd: S,
@@ -1814,29 +1796,17 @@ fn decode_symbol_tokens<S: Simd>(
     payload: &[u8],
     tokens: Range<usize>,
     target: &mut [u8],
-    residual_len: usize,
 ) {
     let Range {
         start: token_start,
         end: token_end,
     } = tokens;
-    if target.len() >= residual_len + 16 {
-        match symbol_table.width() {
-            SymbolWidth::U8 => {
-                symbol_table.decode_u8_single(simd, &payload[token_start..token_end], target);
-            }
-            SymbolWidth::U12 => {
-                symbol_table.decode_u12_tokens_simd(simd, payload, token_start..token_end, target);
-            }
+    match symbol_table.width() {
+        SymbolWidth::U8 => {
+            symbol_table.finish_u8_quarter(simd, &payload[token_start..token_end], target, 0);
         }
-    } else {
-        match symbol_table.width() {
-            SymbolWidth::U8 => {
-                symbol_table.finish_u8_quarter(simd, &payload[token_start..token_end], target, 0);
-            }
-            SymbolWidth::U12 => {
-                symbol_table.finish_u12_quarter(simd, payload, token_start..token_end, target, 0);
-            }
+        SymbolWidth::U12 => {
+            symbol_table.finish_u12_quarter(simd, payload, token_start..token_end, target, 0);
         }
     }
 }

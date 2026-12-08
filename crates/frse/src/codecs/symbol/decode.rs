@@ -346,36 +346,6 @@ impl SymbolTable {
         position
     }
 
-    /// Single-stream `U8` SIMD decode into `target` (caller ensures `target` has >= 16B tail
-    /// padding).
-    #[inline(always)]
-    pub(crate) fn decode_u8_single<S: Simd>(
-        &self,
-        simd: S,
-        compressed: &[u8],
-        target: &mut [u8],
-    ) -> usize {
-        self.decode_u8_stream::<false, _>(SimdEmitter(simd), compressed, target, 0)
-    }
-
-    /// Single-stream `U12` SIMD decode of token range `tokens` into `target` (caller ensures
-    /// `target` has >= 16B tail padding and `payload` has +32B tail padding).
-    #[inline(always)]
-    pub(crate) fn decode_u12_tokens_simd<S: Simd>(
-        &self,
-        simd: S,
-        payload: &[u8],
-        tokens: Range<usize>,
-        target: &mut [u8],
-    ) -> usize {
-        if tokens.is_empty() || self.symbol_count == 0 {
-            return 0;
-        }
-        dispatch_u12_tier!(self.table_capacity(), N => {
-            self.decode_u12_stream_tier::<N, false, _>(SimdEmitter(simd), payload, tokens, target)
-        })
-    }
-
     /// 4-quarter batched zero-bounds-check `fearless_simd` decoder for `U8`.
     #[inline(always)]
     pub(crate) fn decode_four_quarter_u8<S: Simd>(
@@ -825,20 +795,21 @@ mod tests {
             payload.extend_from_slice(&tokens);
             payload.extend_from_slice(&[0u8; 32]);
 
-            for extra in [16usize, 64, 127, 128] {
+            for extra in [0usize, 16, 64, 127, 128] {
                 let mut single = vec![0xA5u8; expected.len() + extra];
-                let sw = dispatch!(Level::new(), simd => table.decode_u8_single(simd, &tokens, &mut single));
-                assert_eq!(
-                    (sw, &single[..expected.len()]),
-                    (expected.len(), expected.as_slice())
-                );
+                dispatch!(Level::new(), simd => {
+                    table.finish_u8_quarter(simd, &tokens, &mut single, 0);
+                });
+                assert_eq!(&single[..expected.len()], expected.as_slice());
 
-                let mut ra = vec![0x5Au8; expected.len() + extra];
-                let rw = table.decode_random_access_tokens(&payload, 5..5 + count, &mut ra);
-                assert_eq!(
-                    (rw, &ra[..expected.len()]),
-                    (expected.len(), expected.as_slice())
-                );
+                if extra >= 16 {
+                    let mut ra = vec![0x5Au8; expected.len() + extra];
+                    let rw = table.decode_random_access_tokens(&payload, 5..5 + count, &mut ra);
+                    assert_eq!(
+                        (rw, &ra[..expected.len()]),
+                        (expected.len(), expected.as_slice())
+                    );
+                }
             }
         }
     }
