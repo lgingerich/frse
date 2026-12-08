@@ -1,7 +1,7 @@
 //! Shared byte-slice utilities (`lcp_len`, `coprime_stride`, FNV-1a and SipHash-2-4-128 hashing,
 //! byte-mask popcount, linear-time Two-Way substring search, and ASCII case-insensitive helpers).
 
-use fearless_simd::{Simd, mask8x16, prelude::*, u8x16};
+use fearless_simd::{Level, Simd, dispatch, mask8x16, prelude::*, u8x16};
 
 use crate::config::BLOCK_ROWS_MAX;
 use crate::util::wire::WireSink;
@@ -20,6 +20,11 @@ const SUBSTRING_PREFILTER_LEN_MAX: usize = 4;
 /// [`SUBSTRING_PREFILTER_LEN_MAX`] for [`PreparedAsciiCiNeedle`]: case-folding every needle byte
 /// makes its Two-Way setup costlier, so the prefilter scan covers longer needles.
 const ASCII_CI_SUBSTRING_PREFILTER_LEN_MAX: usize = 8;
+
+/// Minimum haystack length for [`PreparedNeedle::find`] and [`PreparedAsciiCiNeedle::find`] to
+/// dispatch into [`SimdSubstringScanner`]; shorter slices stay on SWAR/Two-Way to avoid SIMD
+/// dispatch overhead.
+const SIMD_SUBSTRING_HAYSTACK_LEN_MIN: usize = 64;
 
 /// Fast 8-byte word-wise longest common prefix length.
 #[inline]
@@ -345,6 +350,11 @@ impl<'a> PreparedNeedle<'a> {
         if needle_len > haystack.len() {
             return None;
         }
+        if haystack.len() >= SIMD_SUBSTRING_HAYSTACK_LEN_MIN && needle_len != 0 {
+            return dispatch!(Level::new(), simd => {
+                SimdSubstringScanner::<_, false>::prepare(simd, self.needle).find(haystack)
+            });
+        }
         match self.strategy {
             TwoWayStrategy::Empty => Some(0),
             TwoWayStrategy::Single { byte } => find_byte_swar(haystack, byte),
@@ -434,6 +444,11 @@ impl<'a> PreparedAsciiCiNeedle<'a> {
         let needle_len = self.needle.len();
         if needle_len > haystack.len() {
             return None;
+        }
+        if haystack.len() >= SIMD_SUBSTRING_HAYSTACK_LEN_MIN && needle_len != 0 {
+            return dispatch!(Level::new(), simd => {
+                SimdSubstringScanner::<_, true>::prepare(simd, self.needle).find(haystack)
+            });
         }
         match self.strategy {
             TwoWayStrategy::Empty => Some(0),
@@ -1199,8 +1214,6 @@ mod tests {
 
     #[test]
     fn simd_substring_scanner_matches_naive_across_alignments_and_cases() {
-        use fearless_simd::{Level, dispatch};
-
         let needles: &[&[u8]] = &[
             b"a",
             b"Z",
@@ -1245,5 +1258,63 @@ mod tests {
                 }
             }
         });
+    }
+
+    #[test]
+    fn prepared_needles_simd_large_haystacks_across_alignments_lengths_and_cases() {
+        let needles: &[&[u8]] = &[
+            b"q",
+            b"Q",
+            b"ab",
+            b"Ab",
+            b"xYz!",
+            b"GoOgLe",
+            b"0123456789AbCdEf",
+            b"TheQuickBrownFoxJumpsOverLazyDog",
+        ];
+        for &needle in needles {
+            let (exact, ci) = (
+                PreparedNeedle::new(needle),
+                PreparedAsciiCiNeedle::new(needle),
+            );
+            let flipped: Vec<u8> = needle
+                .iter()
+                .map(|&b| if b.is_ascii_alphabetic() { b ^ 0x20 } else { b })
+                .collect();
+            for hay_len in [64usize, 65, 79, 80, 128, 193] {
+                let absent = vec![b'.'; hay_len];
+                assert_eq!((exact.find(&absent), ci.find(&absent)), (None, None));
+                let max_pos = hay_len - needle.len();
+                for pos in [
+                    0,
+                    1,
+                    15,
+                    16,
+                    31,
+                    32,
+                    47,
+                    48,
+                    63,
+                    64,
+                    max_pos.saturating_sub(1),
+                    max_pos,
+                ] {
+                    if pos > max_pos {
+                        continue;
+                    }
+                    let mut hay = vec![b'.'; hay_len];
+                    hay[pos..pos + needle.len()].copy_from_slice(needle);
+                    assert_eq!((exact.find(&hay), ci.find(&hay)), (Some(pos), Some(pos)));
+
+                    let mut hay_ci = vec![b'.'; hay_len];
+                    hay_ci[pos..pos + needle.len()].copy_from_slice(&flipped);
+                    let want_exact = (flipped == needle).then_some(pos);
+                    assert_eq!(
+                        (exact.find(&hay_ci), ci.find(&hay_ci)),
+                        (want_exact, Some(pos))
+                    );
+                }
+            }
+        }
     }
 }

@@ -629,20 +629,39 @@ fn filter_in_whole_dictionary_binary_search_wide(
                     match_count += 1;
                 }
             }
-            if match_count == 0 {
-                return;
-            }
-            if match_count == anchor_count {
-                active_rows.fill(output_bitmap);
-                return;
-            }
-            if match_count == 1 {
-                filter_id_eq_whole_dictionary(ids, last_match_id, active_rows, output_bitmap);
-                return;
-            }
-            scan_whole_dictionary_anchor_matches(ids, anchor_matches, active_rows, output_bitmap);
+            dispatch_whole_dictionary_matches(
+                ids,
+                anchor_matches,
+                match_count,
+                last_match_id,
+                active_rows,
+                output_bitmap,
+            );
         },
     );
+}
+
+#[inline]
+fn dispatch_whole_dictionary_matches(
+    ids: &MiniBlockIds,
+    anchor_matches: &[bool],
+    match_count: usize,
+    last_match_id: u32,
+    active_rows: ActiveRows<'_>,
+    output_bitmap: &mut [u64],
+) {
+    if match_count == 0 {
+        return;
+    }
+    if match_count == anchor_matches.len() {
+        active_rows.fill(output_bitmap);
+        return;
+    }
+    if match_count == 1 {
+        filter_id_eq_whole_dictionary(ids, last_match_id, active_rows, output_bitmap);
+        return;
+    }
+    scan_whole_dictionary_anchor_matches(ids, anchor_matches, active_rows, output_bitmap);
 }
 
 #[inline]
@@ -694,18 +713,14 @@ pub(super) fn broadcast_whole_dictionary_hits(
                     last_match_id = narrow(anchor_index);
                 }
             }
-            if match_count == 0 {
-                return;
-            }
-            if match_count == anchor_count {
-                active_rows.fill(output_bitmap);
-                return;
-            }
-            if match_count == 1 {
-                filter_id_eq_whole_dictionary(ids, last_match_id, active_rows, output_bitmap);
-                return;
-            }
-            scan_whole_dictionary_anchor_matches(ids, anchor_matches, active_rows, output_bitmap);
+            dispatch_whole_dictionary_matches(
+                ids,
+                anchor_matches,
+                match_count,
+                last_match_id,
+                active_rows,
+                output_bitmap,
+            );
         },
     );
 }
@@ -769,20 +784,11 @@ pub(super) fn filter_contains_whole_dictionary<const IGNORE_ASCII_CASE: bool>(
                     };
                     hit_pos = scan_pos + rel;
                 }
-                if match_count == 0 {
-                    return;
-                }
-                if match_count == anchor_count {
-                    active_rows.fill(output_bitmap);
-                    return;
-                }
-                if match_count == 1 {
-                    filter_id_eq_whole_dictionary(ids, last_match_id, active_rows, output_bitmap);
-                    return;
-                }
-                scan_whole_dictionary_anchor_matches(
+                dispatch_whole_dictionary_matches(
                     ids,
                     anchor_matches,
+                    match_count,
+                    last_match_id,
                     active_rows,
                     output_bitmap,
                 );
