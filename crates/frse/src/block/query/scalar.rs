@@ -10,11 +10,12 @@ use super::super::{
 use crate::codecs::mini_block::{GroupKind, MINI_BLOCK_ROWS, MiniBlockIds, group_row_count};
 use crate::codecs::symbol::{
     symbol_early_exit_compare, symbol_early_exit_ends_with, symbol_early_exit_eq,
-    symbol_early_exit_starts_with, symbol_streams_cmp, symbol_streams_eq,
+    symbol_early_exit_eq_ignore_ascii_case, symbol_early_exit_starts_with, symbol_streams_cmp,
+    symbol_streams_eq,
 };
 use crate::errors::RowError;
 use crate::util::bitmap::{is_valid_bit, validity_word, word_tail_mask};
-use crate::util::bytes::slice_contains;
+use crate::util::bytes::{ascii_eq_ignore_case, slice_contains};
 use crate::util::narrow;
 use crate::util::scratch::with_query_scratch;
 
@@ -115,6 +116,20 @@ impl FrseBlock {
         row_id: usize,
         remaining: &[u8],
     ) -> bool {
+        self.residual_eq_inner::<false>(residuals, row_out_offsets, row_id, remaining)
+    }
+
+    /// Exact (`IGNORE_ASCII_CASE = false`) or ASCII case-insensitive (`true`) residual equality
+    /// against `remaining` (the tail of the needle past the row's already-verified prefix).
+    /// Caller must ensure `row_len(row_id) == prefix_len + remaining.len()`.
+    #[inline]
+    pub(super) fn residual_eq_inner<const IGNORE_ASCII_CASE: bool>(
+        &self,
+        residuals: &ResidualData,
+        row_out_offsets: &[u32],
+        row_id: usize,
+        remaining: &[u8],
+    ) -> bool {
         if remaining.is_empty() {
             return true;
         }
@@ -126,19 +141,35 @@ impl FrseBlock {
             } => {
                 let (payload_start, payload_end) =
                     raw_row_span(byte_offsets.as_deref(), row_out_offsets, row_id);
-                &payload[payload_start..payload_end] == remaining
+                let slice = &payload[payload_start..payload_end];
+                if IGNORE_ASCII_CASE {
+                    ascii_eq_ignore_case(slice, remaining)
+                } else {
+                    slice == remaining
+                }
             }
             ResidualData::Symbol {
                 symbol_table,
                 token_offsets,
                 payload,
-            } => symbol_early_exit_eq(
-                symbol_table,
-                payload,
-                token_offsets[row_id] as usize..token_offsets[row_id + 1] as usize,
-                remaining,
-            ),
-            ResidualData::Radix(radix) => radix.row_eq(row_id, remaining),
+            } => {
+                let tokens = token_offsets[row_id] as usize..token_offsets[row_id + 1] as usize;
+                if IGNORE_ASCII_CASE {
+                    symbol_early_exit_eq_ignore_ascii_case(symbol_table, payload, tokens, remaining)
+                } else {
+                    symbol_early_exit_eq(symbol_table, payload, tokens, remaining)
+                }
+            }
+            ResidualData::Radix(radix) => {
+                if IGNORE_ASCII_CASE {
+                    self.with_decoded_valid_row(row_id, |decoded| {
+                        let tail = &decoded[decoded.len() - remaining.len()..];
+                        ascii_eq_ignore_case(tail, remaining)
+                    })
+                } else {
+                    radix.row_eq(row_id, remaining)
+                }
+            }
         }
     }
 

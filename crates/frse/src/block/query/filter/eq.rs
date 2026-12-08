@@ -20,12 +20,12 @@ use crate::codecs::mini_block::MiniBlockIds;
 use crate::codecs::radix::PackedAlphabet;
 use crate::codecs::symbol::{
     NeedleHeads, SymbolStream, TokenVerdicts, VERDICT_SCRATCH, Verdict, scan_symbol_verdicts,
-    symbol_early_exit_eq,
+    symbol_early_exit_eq, symbol_early_exit_eq_ignore_ascii_case,
 };
 use crate::config::DECODE_BUFFER_PADDING;
 use crate::errors::RowError;
 use crate::util::bitmap::{ActiveRows, set_bit};
-use crate::util::bytes::lcp_len;
+use crate::util::bytes::{ascii_starts_with_ignore_case, lcp_len};
 use crate::util::scratch::{with_query_scratch, with_scratch};
 use crate::util::{narrow, u64_to_usize};
 
@@ -254,33 +254,16 @@ impl FrseBlock {
         };
         match prefix {
             Some(prefix_frame) => {
-                let framed = PrefixFramed {
-                    prefix: prefix_frame,
-                    row_out_offsets,
-                    residuals,
-                };
-                match &prefix_frame.index {
-                    PrefixIndex::Dictionary { row_anchors } => {
-                        self.filter_eq_prefix_dictionary(
-                            framed,
-                            row_anchors,
-                            needle,
-                            active_rows,
-                            output_bitmap,
-                        );
-                        return Ok(());
-                    }
-                    PrefixIndex::Stride8 { prefix_lens } => {
-                        self.filter_eq_stride8(
-                            framed,
-                            prefix_lens,
-                            needle,
-                            active_rows,
-                            output_bitmap,
-                        );
-                        return Ok(());
-                    }
-                }
+                self.filter_eq_prefix::<false>(
+                    PrefixFramed {
+                        prefix: prefix_frame,
+                        row_out_offsets,
+                        residuals,
+                    },
+                    needle,
+                    active_rows,
+                    output_bitmap,
+                );
             }
             None => {
                 self.filter_eq_direct(
@@ -295,7 +278,36 @@ impl FrseBlock {
         Ok(())
     }
 
-    fn filter_eq_stride8(
+    pub(super) fn filter_eq_prefix<const IGNORE_ASCII_CASE: bool>(
+        &self,
+        framed: PrefixFramed<'_>,
+        needle: &[u8],
+        active_rows: ActiveRows<'_>,
+        output_bitmap: &mut [u64],
+    ) {
+        match &framed.prefix.index {
+            PrefixIndex::Dictionary { row_anchors } => {
+                self.filter_eq_prefix_dictionary::<IGNORE_ASCII_CASE>(
+                    framed,
+                    row_anchors,
+                    needle,
+                    active_rows,
+                    output_bitmap,
+                );
+            }
+            PrefixIndex::Stride8 { prefix_lens } => {
+                self.filter_eq_stride8::<IGNORE_ASCII_CASE>(
+                    framed,
+                    prefix_lens,
+                    needle,
+                    active_rows,
+                    output_bitmap,
+                );
+            }
+        }
+    }
+
+    pub(super) fn filter_eq_stride8<const IGNORE_ASCII_CASE: bool>(
         &self,
         framed: PrefixFramed<'_>,
         prefix_lens: &[u16],
@@ -313,11 +325,21 @@ impl FrseBlock {
             prefix_lens,
             active_rows,
             output_bitmap,
-            |anchor_slice| lcp_len(anchor_slice, needle),
+            |anchor_slice| {
+                if IGNORE_ASCII_CASE {
+                    anchor_slice
+                        .iter()
+                        .zip(needle.iter())
+                        .take_while(|&(a, b)| a.eq_ignore_ascii_case(b))
+                        .count()
+                } else {
+                    lcp_len(anchor_slice, needle)
+                }
+            },
             |&mut anchor_lcp, row_index, prefix_len| {
                 row_len(row_out_offsets, row_index) == needle.len()
                     && prefix_len <= anchor_lcp
-                    && self.residual_eq(
+                    && self.residual_eq_inner::<IGNORE_ASCII_CASE>(
                         residuals,
                         row_out_offsets,
                         row_index,
@@ -327,7 +349,7 @@ impl FrseBlock {
         );
     }
 
-    fn filter_eq_prefix_dictionary(
+    pub(super) fn filter_eq_prefix_dictionary<const IGNORE_ASCII_CASE: bool>(
         &self,
         framed: PrefixFramed<'_>,
         row_anchors: &[u8],
@@ -350,7 +372,12 @@ impl FrseBlock {
         let mut any_possible = false;
         for (anchor_index, slot) in anchor_verdicts.iter_mut().take(anchors.count()).enumerate() {
             let anchor_slice = anchors.slice(anchor_index);
-            *slot = if !needle.starts_with(anchor_slice) {
+            let anchor_matches = if IGNORE_ASCII_CASE {
+                ascii_starts_with_ignore_case(needle, anchor_slice)
+            } else {
+                needle.starts_with(anchor_slice)
+            };
+            *slot = if !anchor_matches {
                 Verdict::Reject
             } else if anchor_slice.len() == needle.len() {
                 any_possible = true;
@@ -372,7 +399,7 @@ impl FrseBlock {
                 Verdict::Accept => row_len(row_out_offsets, row_index) == needle.len(),
                 Verdict::Undecided => {
                     row_len(row_out_offsets, row_index) == needle.len()
-                        && self.residual_eq(
+                        && self.residual_eq_inner::<IGNORE_ASCII_CASE>(
                             residuals,
                             row_out_offsets,
                             row_index,
@@ -414,7 +441,7 @@ impl FrseBlock {
                 token_offsets,
                 payload,
             } => {
-                filter_eq_direct_symbol(
+                filter_eq_direct_symbol::<false>(
                     SymbolStream::new(symbol_table, token_offsets, payload),
                     row_out_offsets,
                     needle,
@@ -908,7 +935,7 @@ fn filter_in_direct_raw(
 /// `Direct` `Symbol` equality: per-token first-symbol verdicts with an early-exit compare for
 /// undecided rows.
 #[inline]
-fn filter_eq_direct_symbol(
+pub(super) fn filter_eq_direct_symbol<const IGNORE_ASCII_CASE: bool>(
     stream: SymbolStream<'_>,
     row_out_offsets: &[u32],
     needle: &[u8],
@@ -929,7 +956,11 @@ fn filter_eq_direct_symbol(
         return;
     }
     with_scratch(&VERDICT_SCRATCH, |verdict_buffer| {
-        let verdicts = symbol_table.build_eq_verdicts(needle, verdict_buffer);
+        let verdicts = if IGNORE_ASCII_CASE {
+            symbol_table.build_eq_ignore_ascii_case_verdicts(needle, verdict_buffer)
+        } else {
+            symbol_table.build_eq_verdicts(needle, verdict_buffer)
+        };
         if symbol_table.all_verdicts_rejected(verdicts) {
             return;
         }
@@ -939,7 +970,13 @@ fn filter_eq_direct_symbol(
             active_rows,
             output_bitmap,
             |row_index| (row_len(row_out_offsets, row_index) != needle.len()).then_some(false),
-            |tokens| symbol_early_exit_eq(symbol_table, payload, tokens, needle),
+            |tokens| {
+                if IGNORE_ASCII_CASE {
+                    symbol_early_exit_eq_ignore_ascii_case(symbol_table, payload, tokens, needle)
+                } else {
+                    symbol_early_exit_eq(symbol_table, payload, tokens, needle)
+                }
+            },
         );
     });
 }
