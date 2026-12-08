@@ -380,55 +380,9 @@ Two codecs pack sub-byte-aligned units continuously in little-endian bit order:
 
 ---
 
-## 5. `FRSE` v1 Wire Format Overview
+## 5. Decoding: Why It Is Much More Than Reversing Encoding
 
-Every [`FrseBlock::to_bytes()`](../crates/frse/src/block/wire.rs) writes a single self-describing byte stream (and `compressed_bytes()` runs the exact same `write_wire_body` method through a zero-alloc `CountingSink`, guaranteeing `compressed_bytes() == to_bytes().len()` by construction). See [WIRE_FORMAT.md](WIRE_FORMAT.md) for exact canonical validation rules and golden vectors.
-
-```text
-┌──────────────┬───────────┬───────────┬──────────────┬─────────────────┐
-│ Magic "FRSE" │ version=1 │ flags (1B)│ ext_flags(1B)│ num_rows (4B LE)│  <-- 11-byte fixed header
-└──────────────┴───────────┴───────────┴──────────────┴─────────────────┘
-  flags bit layout:
-    bits 0..=1 : AnchorMode (0=WholeDictionary, 1=Stride8Prefix, 2=PrefixDictionary, 3=Direct)
-    bit  2     : anchor_compressed  (1 = AnchorTable wire bytes are Symbol-compressed)
-    bit  3     : uses_external_seed (1 = 16B SipHash-2-4-128 seed fingerprint instead of inline SymbolTable)
-    bits 4..=6 : ResidualMode (0=Empty, 1=SkeletonNibble16, 2=Nibble16, 3=Radix64, 4=Symbol, 5=Raw)
-    bit  7     : has_exceptions     (1 = RadixExceptions sidecar present; radix modes only)
-
-  ext_flags bit layout:
-    bit  0     : EXT_HAS_NULLS          (1 = Arrow LSB-first validity bitmap follows header)
-    bit  1     : EXT_HAS_CHECKSUM       (1 = trailing 4B LE Castagnoli CRC32C checksum)
-    bit  2     : EXT_ANCHOR_FRONT_CODED (1 = WholeDictionary anchors are adjacent-LCP front-coded)
-    bits 3..=7 : reserved (MUST be 0)
-
-Followed sequentially by:
-  1. Optional Validity Bitmap (iff EXT_HAS_NULLS): ceil(num_rows / 8) bytes
-  2. Symbol Dictionary (iff uses_external_seed || anchor_compressed || ResidualMode::Symbol):
-       - If uses_external_seed: 16B LE SipHash-2-4-128 fingerprint
-       - Else: inline SymbolTable (n_syms, width_tag, max_len, phrase lengths, phrase bytes)
-  3. Residual Metadata (radix modes only):
-       - SkeletonNibble16: Alphabet16 (16B) + SkeletonTemplate (total_len + const_mask + const bytes)
-       - Nibble16:         Alphabet16 (16B)
-       - Radix64:          Alphabet64 (64B)
-  4. Block Data (integer metadata uses 64-element FOR packed_u32 / packed_u16):
-       - If WholeDictionary:
-           AnchorTable (n_anchors, packed anchor_lens, [packed lcp_lens], wire_len, wire_bytes)
-           MiniBlockIds (width_byte + SPARSE_MODE_FLAG, n_groups, group_kinds, const_ids, [sparse_meta], packed_data)
-       - If Framed (Stride8Prefix / PrefixDictionary / Direct):
-           [AnchorTable if Stride8Prefix or PrefixDictionary]
-           row_lens (packed_u32)
-           [prefix_lens (packed_u16) if Stride8Prefix | row_anchors (1B/row) if PrefixDictionary]
-           [ResidualData]:
-             - Empty:  (nothing)
-             - Symbol: packed token counts + raw_len + packed token stream
-             - Radix*: [RadixExceptions if has_exceptions] + raw_len + packed stream
-             - Raw:    raw_len + raw bytes
-  5. Optional Trailing Checksum (iff EXT_HAS_CHECKSUM): 4B LE CRC32C
-```
-
----
-
-## 6. Decoding: Why It Is Much More Than Reversing Encoding
+*(For the exact `FRSE` v1 binary header, `flags` / `ext_flags`, section order, canonical validation rules, and golden vectors written by [`FrseBlock::to_bytes()`](../crates/frse/src/block/wire.rs), see [WIRE_FORMAT.md](WIRE_FORMAT.md).)*
 
 A naive decoder would simply invert Stage 2 then Stage 1 one row at a time. FRSE's decoder ([`src/block/wire.rs`](../crates/frse/src/block/wire.rs), [`src/block/decode/`](../crates/frse/src/block/decode/mod.rs), [`src/codecs/symbol/decode.rs`](../crates/frse/src/codecs/symbol/decode.rs), [`src/codecs/radix/decode.rs`](../crates/frse/src/codecs/radix/decode.rs)) is split into **wire deserialization (`from_bytes` / `FrseBlockRef`)** and **materialization (`decode_all` / `decode_range` / `decode_indices` / `decode_row`)**, using several non-obvious techniques to reach multi-GB/s throughput in 100% safe Rust.
 

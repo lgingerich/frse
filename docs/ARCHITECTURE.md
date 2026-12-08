@@ -6,56 +6,15 @@ Project-specific architecture and invariants for `FrseCodec`. Universal Rust wor
 
 The `frse` library (`crates/frse/`) implements **FRSE** (*Framed Residual String Encoding*), a self-describing, portable-SIMD columnar string codec (`FRSE` wire format) designed for analytical databases and data warehouses (Arrow, Parquet, Vortex, Lance, DataFusion, DuckDB, Polars, Velox). It provides high compression ratios, multi-GB/s sequential decoding, strict `O(1)` random access, first-class SQL `NULL` validity bitmaps, zero-copy lazy page views (`FrseBlockRef`), and compressed-domain predicate evaluation without sacrificing memory safety or CPU portability. Core `src/` does **not** perform file/network I/O, carry Arrow dependencies, or contain unsafe/architecture-specific FFI (Apache Arrow integration lives in the separate `crates/frse-arrow` workspace crate so `arrow-rs` major bumps never break `frse` SemVer).
 
-## Two-Stage Algebraic Architecture (`AnchorMode × ResidualMode`)
+## Two-Stage Layout Summary
 
-Every `FrseBlock` represents each row as the concatenation of two orthogonal, block-uniform stages plus optional wire extensions (`ext_flags`):
+Every `FrseBlock` factors each row into two orthogonal, block-uniform stages (`row[i] = AnchorPrefix(i) || Residual(i)`). For the full algorithm walkthrough, MDL selection, worked examples, and SIMD decode internals, see [FUNDAMENTALS.md](FUNDAMENTALS.md); for exact bit layouts, `ext_flags`, and golden vectors, see [WIRE_FORMAT.md](WIRE_FORMAT.md).
 
-```text
-row[i]  =  Stage 1: AnchorPrefix(i)  ||  Stage 2: Residual(i)
-           ────────────────────────      ────────────────────
-           cross-row redundancy          within-row redundancy
-           (<= 1 lookup hop -> O(1) RA)  (3 residual families)
-```
+In memory, [`BlockData`](../crates/frse/src/block/mod.rs) enforces valid stage combinations via two physical layouts:
+- **`BlockData::WholeDictionary`**: Stage 1 is `WholeDictionary` (strictly sorted anchor table + `O(1)` 64-row `MiniBlockIds`), and Stage 2 is always `Empty`.
+- **`BlockData::Framed { prefix, row_out_offsets, residuals }`**: Stage 1 is `Stride8Prefix`, `PrefixDictionary`, or `Direct` (`prefix: None`), and Stage 2 is one uniform `ResidualData` family (`Radix` with optional PFOR `RadixExceptions`, `Symbol` `U8`/`U12`, `Raw`, or `Empty`).
 
-In memory, [`BlockData`](../crates/frse/src/block/mod.rs) makes the valid combinations explicit via two physical layouts:
-- `BlockData::WholeDictionary`: Stage 1 is `WholeDictionary` and Stage 2 is always `Empty` (no residual payload at all).
-- `BlockData::Framed { prefix, row_out_offsets, residuals }`: Stage 1 is `Stride8Prefix`, `PrefixDictionary`, or `Direct` (`prefix: None`), and Stage 2 is one uniform `ResidualData` family (`Radix`, `Symbol`, `Raw`, or `Empty`).
-
-| Stage 1 (`AnchorMode`) | Stage 2 (`ResidualData` family) | Typical columns |
-|---|---|---|
-| `WholeDictionary = 0` | `Empty` *(anchor table itself can be front-coded + `Symbol`-compressed)* | Repeated categories, countries, status codes, foreign keys |
-| `Stride8Prefix = 1` | `Radix` / `Symbol` / `Raw` | Sorted URLs, file paths, timestamps, log keys |
-| `PrefixDictionary = 2` | `Radix` / `Symbol` / `Raw` | Unsorted URLs, ARNs, paths, namespaces |
-| `Direct = 3` | `Radix` (`SkeletonNibble16`, `Nibble16`, `Radix64`) | UUIDs, ISO timestamps, hex hashes, Base58/Base62/Base64 keys & tokens |
-| `Direct = 3` | `Symbol` (`U8` / `U12`) | Free text, JSON, HTML, logs |
-| `Direct = 3` | `Raw` | Incompressible binary / arbitrary high-entropy UTF-8 |
-
-> **Disambiguating the three "dictionaries":** `WholeDictionary` (Stage 1) deduplicates *entire repeated rows* (like Parquet `RLE_DICTIONARY`). `PrefixDictionary` (Stage 1) deduplicates *shared leading prefixes* across unsorted rows. `Symbol` (Stage 2) is a *substring phrase table* (like FSST / OnPair) applied inside individual rows.
-
-### Stage 1 — 1-Hop Anchor Frame (`AnchorMode`, 2 bits)
-- `WholeDictionary = 0`: Whole-value dictionary (strictly lexicographically sorted, wire-only front-coded + optionally `Symbol`-compressed anchor table kept flat in memory) + `O(1)` 64-row RLE/bit-packed/sparse `MiniBlockIds`. Residual mode is always `Empty`. Sorted anchors enable zero-allocation wire validation, `O(1)` ID-based `compare_rows`, `O(log D)` exact dictionary pruning and ID-range filtering, and zero-copy direct dictionary export (`WholeDictionaryExport`) for Arrow `DictionaryArray` and `StringViewArray` construction in `frse-arrow`.
-- `Stride8Prefix = 1`: Local/sorted prefix frame (`anchor_id = row >> 3`, compact `u16` per-row prefix length).
-- `PrefixDictionary = 2`: Global/unsorted prefix dictionary mined via exact LCP intervals on a contiguous block sample (up to 255 prefix-free prefixes; each row stores a `u8` anchor id and its prefix is that whole anchor, with anchor `0 = ""` for rows matching none).
-- `Direct = 3`: Identity frame (zero prefix framing overhead).
-- Both prefix modes share a single unified `PrefixFrame` (`AnchorTable` + `PrefixIndex::{Stride8, Dictionary}`), so 4-quarter SIMD decoding, `O(1)` random access, range/take late materialization, and compressed-domain queries execute over one code path.
-
-### Stage 2 — Uniform Block Residual Codec (`ResidualMode`, 3 bits, ordered by code rate)
-Grouped in code under [`ResidualData`](../crates/frse/src/block/mod.rs) into **3 families** (+ `Empty`):
-1. **Bounded-alphabet SIMD bit-packing — `ResidualData::Radix(RadixResidual)`** ([`block/radix_residual.rs`](../crates/frse/src/block/radix_residual.rs)):
-   - `SkeletonNibble16 = 1`: Fixed-length constant-delimiter 64-bit mask + 4-bit variable alphabet (`< 4 bits/char`; UUIDs, ISO timestamps, structured IDs).
-   - `Nibble16 = 2`: Variable-length 4-bit alphabet (`|Σ| <= 16`, `4 bits/char` = `2.0x`; hex, numeric, DNA).
-   - `Radix64 = 3`: Variable-length 6-bit alphabet (`|Σ| <= 64`, `6 bits/char` = `1.33x`; Base58/Base62/Base64/ULID/JWT tokens), MDL-selected against `Symbol` with a fast bigram-entropy bypass.
-   - **PFOR-Style Sparse Radix Exceptions (`HeaderFlags` bit 7 = `has_exceptions`):** All three radix variants share an optional `Option<Box<RadixExceptions>>` sidecar storing out-of-alphabet or wrong-skeleton outlier rows (`"N/A"`, `"null"`, `""`, malformed tokens) as sorted `(row_id, raw_residual)` entries with `offsets[r] == offsets[r + 1]` in the compressed stream. Clean blocks pay `0` wire bytes and zero branches in SIMD/RA hot loops; SQL `NULL` rows are skipped during radix discovery/encoding and never consume the 6.25% PFOR exception budget.
-2. **Learned phrase compression — `ResidualData::Symbol` (`Symbol = 4`):**
-   - Zero-escape two-tier fixed-width phrase coding (`SymbolWidth::U8` 256-entry L1d / `SymbolWidth::U12` 4096-entry L2, `16B = u8x16` single-register SIMD phrases, 4-round conflict-aware pair-merge trainer since `2^4 = 16`, optional cross-page `SeedDictionary` with 128-bit SipHash-2-4-128 fingerprint verification).
-3. **Trivial — `ResidualData::Empty` (`Empty = 0`) & `ResidualData::Raw` (`Raw = 5`):**
-   - Zero-length residuals (`0 bits/char`) or contiguous uncompressed literal fallback (`8 bits/char`).
-
-### Canonical Wire Extensions (`ext_flags` in `FRSE` v1 header)
-- `EXT_HAS_NULLS` (`0x01`): Arrow-compatible LSB-first validity bitmap (`ceil(num_rows / 8)` bytes; zero overhead when all rows are valid). All predicates obey SQL three-valued logic (`NULL` distinct from `""`).
-- `EXT_HAS_CHECKSUM` (`0x02`): Trailing 4-byte little-endian Castagnoli CRC32C checksum (via the hardware-accelerated `crc32c` crate).
-- `EXT_ANCHOR_FRONT_CODED` (`0x04`): Wire-only adjacent LCP front-coding on strictly sorted `WholeDictionary` anchor tables (reconstructed flat on load).
-- Bits `3..=7` are reserved (`0`). Framing envelopes and persisted zone maps belong to the host container format (see Design Tradeoffs below).
+> **Disambiguating the three "dictionaries":** `WholeDictionary` (Stage 1) deduplicates *entire repeated rows*; `PrefixDictionary` (Stage 1) deduplicates *shared leading prefixes* across unsorted rows; `Symbol` (Stage 2) is a *substring phrase table* applied within individual rows.
 
 ## Module Boundaries
 
