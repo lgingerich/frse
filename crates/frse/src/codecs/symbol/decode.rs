@@ -35,13 +35,14 @@ const PHRASE_LEN_BOUND_MASK: u8 = 31;
 const _: () = assert!(PHRASE_LEN_MAX <= PHRASE_LEN_BOUND_MASK);
 
 impl SymbolTable {
-    /// Validate and decode a contiguous slice `compressed`, appending exactly `expected_len` bytes
-    /// into `out` in a single pass (used during deserialization of compressed anchor tables).
+    /// Validate and decode a contiguous slice `compressed` into pre-sized `out`
+    /// (`out.len() >= expected_len + PHRASE_LEN_MAX`), verifying every symbol code, `U12`
+    /// framing, and that the decoded length equals `expected_len`.
     pub(crate) fn decode_checked(
         &self,
         compressed: &[u8],
         expected_len: usize,
-        out: &mut Vec<u8>,
+        out: &mut [u8],
     ) -> Result<(), CodecError> {
         if expected_len == 0 {
             return if compressed.is_empty() {
@@ -58,12 +59,16 @@ impl SymbolTable {
                 detail: "Symbol residual present with empty symbol dictionary",
             });
         }
-        let target_end = out
-            .len()
-            .checked_add(expected_len)
-            .expect("caller pre-sized out for expected_len");
-        match self.width {
+        assert!(
+            out.len() >= expected_len + usize::from(PHRASE_LEN_MAX),
+            "caller pre-sizes out with tail padding for 16-byte stores"
+        );
+        let out = &mut out[..expected_len + usize::from(PHRASE_LEN_MAX)];
+        let table = &self.table16[..symbol_count];
+        let lens = &self.lens_pad[..symbol_count];
+        let pos = match self.width {
             SymbolWidth::U8 => {
+                let mut pos = 0usize;
                 for &code in compressed {
                     let symbol_index = usize::from(code);
                     if symbol_index >= symbol_count {
@@ -71,86 +76,21 @@ impl SymbolTable {
                             detail: "U8 symbol code out of dictionary bounds",
                         });
                     }
-                    self.decode_checked_phrase(symbol_index, out, target_end)?;
+                    decode_checked_phrase(table, lens, symbol_index, out, &mut pos, expected_len)?;
                 }
+                pos
             }
-            SymbolWidth::U12 => self.decode_checked_u12(compressed, out, target_end)?,
-        }
+            SymbolWidth::U12 => decode_checked_u12(table, lens, compressed, out, expected_len)?,
+        };
         assert!(
-            out.len() <= target_end,
-            "decode_checked_phrase rejects any phrase that runs past the row"
+            pos <= expected_len,
+            "decode_checked rejects any phrase that runs past the row"
         );
-        if out.len() != target_end {
+        if pos != expected_len {
             return Err(CodecError::CorruptBlock {
                 detail: "symbol payload decoded length does not match row length",
             });
         }
-        Ok(())
-    }
-
-    /// [`Self::decode_checked`] for `U12` codes: validated code pairs, then an optional trailing
-    /// code whose padding nibble must be zero.
-    fn decode_checked_u12(
-        &self,
-        compressed: &[u8],
-        out: &mut Vec<u8>,
-        target_end: usize,
-    ) -> Result<(), CodecError> {
-        let symbol_count = usize::from(self.symbol_count);
-        if compressed.len() % 3 == 1 {
-            return Err(CodecError::CorruptBlock {
-                detail: "invalid byte length in U12 symbol payload",
-            });
-        }
-        let (triples, remainder) = compressed.as_chunks::<3>();
-        for triple in triples {
-            let (code0, code1) = unpack_u12_pair(*triple);
-            if code0 >= symbol_count || code1 >= symbol_count {
-                return Err(CodecError::CorruptBlock {
-                    detail: "U12 symbol code out of dictionary bounds",
-                });
-            }
-            self.decode_checked_phrase(code0, out, target_end)?;
-            self.decode_checked_phrase(code1, out, target_end)?;
-        }
-        assert_ne!(
-            remainder.len(),
-            1,
-            "a one-byte remainder (len % 3 == 1) was rejected above"
-        );
-        if remainder.len() == 2 {
-            if remainder[1] >> 4 != 0 {
-                return Err(CodecError::CorruptBlock {
-                    detail: "non-zero padding nibble after trailing U12 symbol code",
-                });
-            }
-            let code0 = usize::from(remainder[0]) | ((usize::from(remainder[1]) & 0x0F) << 8);
-            if code0 >= symbol_count {
-                return Err(CodecError::CorruptBlock {
-                    detail: "trailing U12 symbol code out of dictionary bounds",
-                });
-            }
-            self.decode_checked_phrase(code0, out, target_end)?;
-        }
-        Ok(())
-    }
-
-    /// Appends in-bounds symbol `code`'s phrase to `out`, rejecting a phrase that would push
-    /// `out.len()` past `target_end`.
-    #[inline]
-    fn decode_checked_phrase(
-        &self,
-        code: usize,
-        out: &mut Vec<u8>,
-        target_end: usize,
-    ) -> Result<(), CodecError> {
-        let phrase = self.phrase(code);
-        if phrase.len() > target_end - out.len() {
-            return Err(CodecError::CorruptBlock {
-                detail: "symbol payload decoded length does not match row length",
-            });
-        }
-        out.extend_from_slice(phrase);
         Ok(())
     }
 
@@ -565,6 +505,93 @@ impl SymbolTable {
     }
 }
 
+/// [`SymbolTable::decode_checked`] for `U12` codes: validated code pairs, then an optional
+/// trailing code whose padding nibble must be zero.
+#[inline]
+fn decode_checked_u12(
+    table: &[[u8; 16]],
+    lens: &[u8],
+    compressed: &[u8],
+    out: &mut [u8],
+    expected_len: usize,
+) -> Result<usize, CodecError> {
+    let symbol_count = table.len();
+    assert_eq!(
+        lens.len(),
+        symbol_count,
+        "lens and table share symbol_count"
+    );
+    if compressed.len() % 3 == 1 {
+        return Err(CodecError::CorruptBlock {
+            detail: "invalid byte length in U12 symbol payload",
+        });
+    }
+    let mut pos = 0usize;
+    let (triples, remainder) = compressed.as_chunks::<3>();
+    for triple in triples {
+        let (code0, code1) = unpack_u12_pair(*triple);
+        if code0 >= symbol_count || code1 >= symbol_count {
+            return Err(CodecError::CorruptBlock {
+                detail: "U12 symbol code out of dictionary bounds",
+            });
+        }
+        let len0 = usize::from(lens[code0]);
+        let len1 = usize::from(lens[code1]);
+        let next = pos + len0 + len1;
+        if next > expected_len {
+            return Err(CodecError::CorruptBlock {
+                detail: "symbol payload decoded length does not match row length",
+            });
+        }
+        out[pos..pos + 16].copy_from_slice(&table[code0]);
+        out[pos + len0..pos + len0 + 16].copy_from_slice(&table[code1]);
+        pos = next;
+    }
+    assert_ne!(
+        remainder.len(),
+        1,
+        "a one-byte remainder (len % 3 == 1) was rejected above"
+    );
+    if remainder.len() == 2 {
+        if remainder[1] >> 4 != 0 {
+            return Err(CodecError::CorruptBlock {
+                detail: "non-zero padding nibble after trailing U12 symbol code",
+            });
+        }
+        let code0 = usize::from(remainder[0]) | ((usize::from(remainder[1]) & 0x0F) << 8);
+        if code0 >= symbol_count {
+            return Err(CodecError::CorruptBlock {
+                detail: "trailing U12 symbol code out of dictionary bounds",
+            });
+        }
+        decode_checked_phrase(table, lens, code0, out, &mut pos, expected_len)?;
+    }
+    Ok(pos)
+}
+
+/// Writes in-bounds symbol `code`'s 16-byte phrase slot into `out` at `*pos` and advances `*pos`
+/// by the phrase length, rejecting a phrase that would push `*pos` past `expected_len`.
+#[inline(always)]
+fn decode_checked_phrase(
+    table: &[[u8; 16]],
+    lens: &[u8],
+    code: usize,
+    out: &mut [u8],
+    pos: &mut usize,
+    expected_len: usize,
+) -> Result<(), CodecError> {
+    let phrase_len = usize::from(lens[code]);
+    let next = *pos + phrase_len;
+    if next > expected_len {
+        return Err(CodecError::CorruptBlock {
+            detail: "symbol payload decoded length does not match row length",
+        });
+    }
+    out[*pos..*pos + 16].copy_from_slice(&table[code]);
+    *pos = next;
+    Ok(())
+}
+
 /// Unpack 4 consecutive `U8` codes into `usize` table indices (`0..256`).
 #[inline(always)]
 fn unpack_u8_quad(chunk: [u8; 4]) -> [usize; 4] {
@@ -914,11 +941,11 @@ mod tests {
                     }
                 };
 
-                let mut checked = Vec::with_capacity(expected.len());
+                let mut checked = vec![0x55u8; expected.len() + usize::from(PHRASE_LEN_MAX)];
                 table
                     .decode_checked(&compressed, expected.len(), &mut checked)
                     .expect("decode_checked");
-                assert_eq!(checked, expected);
+                assert_eq!(&checked[..expected.len()], expected.as_slice());
 
                 let mut trusted = vec![0xAAu8; expected.len() + usize::from(PHRASE_LEN_MAX)];
                 table

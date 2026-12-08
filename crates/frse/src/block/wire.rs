@@ -1806,27 +1806,22 @@ fn read_anchor_payload<'a, S: IntegrityChecked>(
                     .ok_or(CodecError::CorruptBlock {
                         detail: "anchor table length overflow",
                     })?;
+            let alloc_len = decoded_len
+                .checked_add(trailing_padding.max(DECODE_BUFFER_PADDING as usize))
+                .ok_or(CodecError::CorruptBlock {
+                    detail: "anchor table length overflow",
+                })?;
+            let mut buffer = vec![0u8; alloc_len];
             if S::IS_TRUSTED {
-                let alloc_len = decoded_len
-                    .checked_add(trailing_padding.max(DECODE_BUFFER_PADDING as usize))
-                    .ok_or(CodecError::CorruptBlock {
-                        detail: "anchor table length overflow",
-                    })?;
-                let mut buffer = vec![0u8; alloc_len];
                 symbol_table.decode_trusted(raw_wire, decoded_len, &mut buffer)?;
-                buffer.truncate(padded);
-                if trailing_padding > 0 {
-                    buffer[decoded_len..].fill(0);
-                }
-                Ok(Cow::Owned(buffer))
             } else {
-                let mut buffer = Vec::with_capacity(padded);
                 symbol_table.decode_checked(raw_wire, decoded_len, &mut buffer)?;
-                if trailing_padding > 0 {
-                    buffer.resize(padded, 0);
-                }
-                Ok(Cow::Owned(buffer))
             }
+            buffer.truncate(padded);
+            if trailing_padding > 0 {
+                buffer[decoded_len..].fill(0);
+            }
+            Ok(Cow::Owned(buffer))
         }
         AnchorPayload::Raw => {
             if wire_len != decoded_len {
