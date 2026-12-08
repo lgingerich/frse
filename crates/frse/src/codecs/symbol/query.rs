@@ -639,6 +639,41 @@ impl SymbolTable {
         })
     }
 
+    /// Intersect an existing lower-bound [`Verdict`] table in place with an upper bound
+    /// (`<= bound` when `inclusive`, `< bound` otherwise), using big-endian `u128` SWAR compares.
+    pub(crate) fn intersect_upper_verdicts(
+        &self,
+        bound: &[u8],
+        inclusive: bool,
+        verdicts: &mut [Verdict],
+    ) {
+        let bound_head = head_be(bound);
+        let bound_len = bound.len();
+        for (symbol_index, slot) in verdicts
+            .iter_mut()
+            .enumerate()
+            .take(usize::from(self.symbol_count))
+        {
+            if *slot == Verdict::Reject {
+                continue;
+            }
+            let (phrase, phrase_len) = self.phrase_be(symbol_index);
+            let mask = high_bytes_mask(phrase_len.min(bound_len));
+            let upper_verdict = match (phrase & mask).cmp(&(bound_head & mask)) {
+                Ordering::Less => Verdict::Accept,
+                Ordering::Greater => Verdict::Reject,
+                Ordering::Equal if phrase_len > bound_len => Verdict::Reject,
+                Ordering::Equal if phrase_len == bound_len && !inclusive => Verdict::Reject,
+                Ordering::Equal => Verdict::Undecided,
+            };
+            *slot = match (*slot, upper_verdict) {
+                (_, Verdict::Reject) => Verdict::Reject,
+                (Verdict::Accept, Verdict::Accept) => Verdict::Accept,
+                _ => Verdict::Undecided,
+            };
+        }
+    }
+
     /// Build per-symbol first-token [`Verdict`] table for O(1) `filter_gt(bound)`.
     #[must_use]
     pub(crate) fn build_gt_verdicts<'v>(

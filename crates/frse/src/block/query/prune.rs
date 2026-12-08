@@ -6,7 +6,6 @@
 //! - Clean `Direct` radix alphabet (`Alphabet16` / `Alphabet64`) and `SkeletonTemplate`
 //!   character-set / format rejection in `O(1)`.
 
-use std::cmp::Ordering;
 use std::ops::{Bound, Range};
 
 use super::super::{
@@ -567,19 +566,8 @@ fn symbol_range_excluded(
                     Bound::Excluded(bound) => (bound, false),
                     Bound::Unbounded => unreachable!(),
                 };
-                let symbol_count = usize::from(symbol_table.symbol_count());
-                (0..symbol_count).all(|sym_id| {
-                    if lower_verdicts[sym_id] == crate::codecs::symbol::Verdict::Reject {
-                        return true;
-                    }
-                    let phrase = symbol_table.phrase(sym_id);
-                    let common = phrase.len().min(upper_bytes.len());
-                    match phrase[..common].cmp(&upper_bytes[..common]) {
-                        Ordering::Greater => true,
-                        Ordering::Less => false,
-                        Ordering::Equal => phrase.len() >= upper_bytes.len() && !upper_inclusive,
-                    }
-                })
+                symbol_table.intersect_upper_verdicts(upper_bytes, upper_inclusive, verdict_buffer);
+                symbol_table.all_verdicts_rejected(verdict_buffer)
             }
         }
     })

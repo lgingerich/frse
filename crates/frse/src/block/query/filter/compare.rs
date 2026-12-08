@@ -82,6 +82,14 @@ struct BetweenBounds<'a> {
     upper: RangeQuery<'a>,
 }
 
+impl BetweenBounds<'_> {
+    #[inline(always)]
+    fn matches(self, row: &[u8]) -> bool {
+        self.lower.op.matches(row.cmp(self.lower.bound))
+            && self.upper.op.matches(row.cmp(self.upper.bound))
+    }
+}
+
 /// How a `Stride8Prefix` group's anchor compares with a range query's bound, given their LCP.
 #[derive(Debug, Clone, Copy)]
 enum AnchorBoundOrder {
@@ -786,19 +794,12 @@ impl FrseBlock {
             match first_byte(payload[payload_start]).cmp(&first_bound_byte) {
                 Ordering::Less => less_matches,
                 Ordering::Greater => greater_matches,
-                Ordering::Equal => {
-                    let compressed = &payload[payload_start..payload_end];
-                    let compare_len = row_byte_len.min(bound.len());
-                    for (byte_index, &bound_byte) in bound[1..compare_len].iter().enumerate() {
-                        let order = alphabet
-                            .byte_at_index(compressed, byte_index + 1)
-                            .cmp(&bound_byte);
-                        if order != Ordering::Equal {
-                            return op.matches(order);
-                        }
-                    }
-                    op.matches(row_byte_len.cmp(&bound.len()))
-                }
+                Ordering::Equal => compare_packed_tail(
+                    alphabet,
+                    &payload[payload_start..payload_end],
+                    row_byte_len,
+                    query,
+                ),
             }
         });
         patch_filter_exceptions(exceptions, active_rows, output_bitmap, |raw| {
@@ -982,6 +983,12 @@ fn filter_between_direct(
     output_bitmap: &mut [u64],
 ) -> bool {
     match residuals {
+        ResidualData::Empty => {
+            if bounds.matches(b"") {
+                active_rows.fill(output_bitmap);
+            }
+            true
+        }
         ResidualData::Raw {
             byte_offsets,
             payload,
@@ -989,9 +996,7 @@ fn filter_between_direct(
             let offsets = byte_offsets.as_deref();
             active_rows.filter_into(output_bitmap, |row_index| {
                 let (start, end) = raw_row_span(offsets, row_out_offsets, row_index);
-                let row = &payload[start..end];
-                bounds.lower.op.matches(row.cmp(bounds.lower.bound))
-                    && bounds.upper.op.matches(row.cmp(bounds.upper.bound))
+                bounds.matches(&payload[start..end])
             });
             true
         }
@@ -1041,41 +1046,6 @@ fn filter_between_direct(
     }
 }
 
-fn intersect_upper_verdicts(
-    symbol_table: &crate::codecs::symbol::SymbolTable,
-    verdicts: &mut [crate::codecs::symbol::Verdict],
-    upper_query: RangeQuery<'_>,
-) {
-    use crate::codecs::symbol::Verdict;
-    let upper_bound = upper_query.bound;
-    let upper_inclusive = matches!(upper_query.op, RangeOp::Le);
-    for (sym_id, slot) in verdicts.iter_mut().enumerate() {
-        if *slot == Verdict::Reject {
-            continue;
-        }
-        let phrase = symbol_table.phrase(sym_id);
-        let common = phrase.len().min(upper_bound.len());
-        let upper_verdict = match phrase[..common].cmp(&upper_bound[..common]) {
-            Ordering::Less => Verdict::Accept,
-            Ordering::Greater => Verdict::Reject,
-            Ordering::Equal if phrase.len() > upper_bound.len() => Verdict::Reject,
-            Ordering::Equal if phrase.len() == upper_bound.len() => {
-                if upper_inclusive {
-                    Verdict::Undecided
-                } else {
-                    Verdict::Reject
-                }
-            }
-            Ordering::Equal => Verdict::Undecided,
-        };
-        *slot = match (*slot, upper_verdict) {
-            (_, Verdict::Reject) => Verdict::Reject,
-            (Verdict::Accept, Verdict::Accept) => Verdict::Accept,
-            _ => Verdict::Undecided,
-        };
-    }
-}
-
 /// Single-pass fused `Direct + Symbol` `BETWEEN`: intersects `lower` and `upper` first-token
 /// verdicts in place, then scans the token stream once.
 fn filter_between_direct_symbol(
@@ -1108,15 +1078,17 @@ fn filter_between_direct_symbol(
             }
             RangeOp::Lt | RangeOp::Le => unreachable!("lower_query is always Ge or Gt"),
         }
-        let symbol_count = usize::from(symbol_table.symbol_count());
-        let verdicts = &mut verdict_buffer[..symbol_count];
-        intersect_upper_verdicts(symbol_table, verdicts, bounds.upper);
-        if !empty_matches && symbol_table.all_verdicts_rejected(verdicts) {
+        symbol_table.intersect_upper_verdicts(
+            bounds.upper.bound,
+            matches!(bounds.upper.op, RangeOp::Le),
+            verdict_buffer,
+        );
+        if !empty_matches && symbol_table.all_verdicts_rejected(verdict_buffer) {
             return;
         }
         scan_symbol_verdicts(
             stream,
-            TokenVerdicts::first(verdicts),
+            TokenVerdicts::first(verdict_buffer),
             active_rows,
             output_bitmap,
             |row_index| (row_len(row_out_offsets, row_index) == 0).then_some(empty_matches),
@@ -1137,6 +1109,26 @@ fn filter_between_direct_symbol(
     });
 }
 
+/// Compare bytes `1..` of a packed radix row whose first byte already matched `query.bound[0]`.
+#[inline(always)]
+fn compare_packed_tail<A: PackedAlphabet>(
+    alphabet: &A,
+    compressed: &[u8],
+    row_byte_len: usize,
+    query: RangeQuery<'_>,
+) -> bool {
+    let compare_len = row_byte_len.min(query.bound.len());
+    for (byte_index, &bound_byte) in query.bound[1..compare_len].iter().enumerate() {
+        let order = alphabet
+            .byte_at_index(compressed, byte_index + 1)
+            .cmp(&bound_byte);
+        if order != Ordering::Equal {
+            return query.op.matches(order);
+        }
+    }
+    query.op.matches(row_byte_len.cmp(&query.bound.len()))
+}
+
 /// Single-pass fused `Direct + Nibble16/Radix64` `BETWEEN`: compares byte 0 against both bounds
 /// and patches PFOR exceptions once.
 fn filter_between_direct_packed<A: PackedAlphabet>(
@@ -1152,18 +1144,6 @@ fn filter_between_direct_packed<A: PackedAlphabet>(
     let exceptions = residual.exceptions.as_deref();
     let lower_b0 = bounds.lower.bound[0];
     let upper_b0 = bounds.upper.bound[0];
-    let cmp_tail = |compressed: &[u8], row_byte_len: usize, query: RangeQuery<'_>| {
-        let compare_len = row_byte_len.min(query.bound.len());
-        for (byte_index, &bound_byte) in query.bound[1..compare_len].iter().enumerate() {
-            let order = alphabet
-                .byte_at_index(compressed, byte_index + 1)
-                .cmp(&bound_byte);
-            if order != Ordering::Equal {
-                return query.op.matches(order);
-            }
-        }
-        query.op.matches(row_byte_len.cmp(&query.bound.len()))
-    };
     active_rows.filter_into(output_bitmap, |row_index| {
         let row_byte_len = row_len(row_out_offsets, row_index);
         if row_byte_len == 0 {
@@ -1177,15 +1157,18 @@ fn filter_between_direct_packed<A: PackedAlphabet>(
             return false;
         }
         let compressed = &payload[payload_start..payload_end];
-        let first_byte = alphabet.byte_at_index(compressed, 0);
+        let first_byte = alphabet.first_decoded_byte(compressed[0]);
         if first_byte < lower_b0 || first_byte > upper_b0 {
             return false;
         }
         if first_byte > lower_b0 && first_byte < upper_b0 {
             return true;
         }
-        let lower_ok = first_byte > lower_b0 || cmp_tail(compressed, row_byte_len, bounds.lower);
-        lower_ok && (first_byte < upper_b0 || cmp_tail(compressed, row_byte_len, bounds.upper))
+        let lower_ok = first_byte > lower_b0
+            || compare_packed_tail(alphabet, compressed, row_byte_len, bounds.lower);
+        lower_ok
+            && (first_byte < upper_b0
+                || compare_packed_tail(alphabet, compressed, row_byte_len, bounds.upper))
     });
     patch_filter_exceptions(exceptions, active_rows, output_bitmap, |raw| {
         bounds.lower.op.matches(raw.cmp(bounds.lower.bound))
