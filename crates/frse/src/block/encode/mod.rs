@@ -89,7 +89,7 @@ impl FrseBlock {
         // (1 constant `""` anchor -> 4B per 64 rows) for `>= 16` rows; empty and tiny blocks are
         // `Direct + Empty`.
         if rows.null_count() == row_count {
-            let rows = if row_count >= 16 {
+            let rows = if row_count >= 16 && config.allow_whole_dictionary() {
                 match Self::encode_whole_dictionary(rows, settings, scratch) {
                     Ok(block) => return block,
                     Err(rows) => rows,

@@ -33,7 +33,7 @@ FRSE is one encoding meant to cover all of these cases. It inspects each block a
 
 ## Usage
 
-FRSE is implemented as a Rust library, `frse`, in 100% safe Rust with no C or C++ dependencies. Its only dependency is [`fearless_simd`](https://crates.io/crates/fearless_simd), for portable SIMD.
+FRSE is implemented as a Rust library, `frse`, in 100% safe Rust with no C or C++ dependencies. Its only runtime dependencies are [`fearless_simd`](https://crates.io/crates/fearless_simd) (for portable SIMD) and [`crc32c`](https://crates.io/crates/crc32c) (for hardware-accelerated optional block checksums).
 
 The API is organized into three layers: **Core Encode/Decode**, **Compressed-Domain Queries & Pruning**, and **Lower-Level Engine Integration**.
 
@@ -180,7 +180,7 @@ cargo test --lib --tests                    # library and integration tests
 cargo bench --bench frse -- real --split dev # benchmark on the canonical real-world corpus (needs .bench_vendor/)
 ```
 
-`.cargo/config.toml` uses `kache` as the compiler wrapper; prefix commands with `RUSTC_WRAPPER=""` if it isn't installed. The full benchmark suite, including comparisons against FSST, OnPair, and Parquet encodings, is described in [crates/frse/benches/README.md](crates/frse/benches/README.md). The Arrow adapter lives in [`crates/frse-arrow/`](crates/frse-arrow).
+The full benchmark suite, including comparisons against FSST, OnPair, and Parquet encodings, is described in [crates/frse/benches/README.md](crates/frse/benches/README.md). The Arrow adapter lives in [`crates/frse-arrow/`](crates/frse-arrow).
 
 ## Documentation
 

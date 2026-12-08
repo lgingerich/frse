@@ -185,7 +185,8 @@ pub(super) fn select_anchor_mode<'a>(
     whole_dictionary: WholeDictionaryCandidate,
 ) -> AnchorChoice<'a> {
     let row_count = sample.row_count();
-    let allow_whole_dictionary = whole_dictionary == WholeDictionaryCandidate::Included;
+    let allow_whole_dictionary = whole_dictionary == WholeDictionaryCandidate::Included
+        && settings.config.allow_whole_dictionary();
     // The rows the MDL estimators mine and evaluate: the chunk sample's valid rows, or the
     // whole-block backfill on >90%-NULL blocks. `sample.sampled_valid_count` instead counts the
     // chunk rows that `unique_rows` is drawn from, and only pairs with it. The two differ after the
@@ -234,10 +235,13 @@ pub(super) fn select_anchor_mode<'a>(
         (&sample.radix.rows, &sample.radix.rows)
     };
 
+    let allow_prefix = settings.config.allow_prefix_framing();
     let candidates = AnchorCandidates {
         whole_dictionary: whole_dictionary_candidate,
-        stride8: select_anchor_mode_stride8_viable(sample),
-        prefix_dictionary: mine_frequent_prefixes(mine_slice, row_count),
+        stride8: allow_prefix && select_anchor_mode_stride8_viable(sample),
+        prefix_dictionary: allow_prefix
+            .then(|| mine_frequent_prefixes(mine_slice, row_count))
+            .flatten(),
     };
     let any_candidate = candidates.whole_dictionary.is_some()
         || candidates.stride8
@@ -783,15 +787,21 @@ fn estimate_framed_residuals_wire<'s>(
     let mut best_wire = PAYLOAD_LEN_BYTES + scale_bytes(total_sample_bytes, scale);
     let mut best_pays_symbol = false;
 
+    let allow_radix = context.settings.config.allow_radix();
+
     // 2. Radix4 (`SkeletonNibble16` / `Nibble16` + optional PFOR exceptions).
     // Mirrors `encode_direct` / `encode_prefix_frame_payload`: when Radix4 succeeds, skip Radix64
     // and Symbol training completely.
-    let radix4_wire = estimate_framed_residuals_wire_radix4(
-        residual_rows,
-        radix_sample,
-        total_sample_bytes,
-        scale,
-    );
+    let radix4_wire = if allow_radix {
+        estimate_framed_residuals_wire_radix4(
+            residual_rows,
+            radix_sample,
+            total_sample_bytes,
+            scale,
+        )
+    } else {
+        None
+    };
     if let Some(wire_estimate) = radix4_wire
         && wire_estimate < best_wire
     {
@@ -801,12 +811,16 @@ fn estimate_framed_residuals_wire<'s>(
     // 3. Radix64 (`Alphabet64` + optional PFOR exceptions).
     // High-entropy Radix64 (Base64/ULID/JWT) short-circuits Symbol training just like
     // `encode_direct`.
-    let radix64 = estimate_framed_residuals_wire_radix64(
-        residual_rows,
-        radix_sample,
-        total_sample_bytes,
-        scale,
-    );
+    let radix64 = if allow_radix {
+        estimate_framed_residuals_wire_radix64(
+            residual_rows,
+            radix_sample,
+            total_sample_bytes,
+            scale,
+        )
+    } else {
+        None
+    };
     if let Some(Radix64Estimate {
         wire_len,
         high_entropy,

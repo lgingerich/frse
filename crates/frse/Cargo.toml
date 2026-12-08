@@ -4,11 +4,17 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Adaptive, queryable string-column compression for analytical engines and file formats."
 readme = "../../README.md"
 keywords = ["compression", "columnar", "simd", "string", "database"]
 categories = ["compression", "database", "encoding", "algorithms"]
-exclude = ["benches/data/"]
+exclude = ["benches/"]
+
+[features]
+default = []
+# Internal benchmark-only stage toggles on `CodecConfig` for paper ablations.
+ablation = []
 
 [dependencies]
 crc32c = "0.6"

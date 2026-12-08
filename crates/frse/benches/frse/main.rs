@@ -14,6 +14,7 @@ mod baselines;
 mod corpus;
 mod parquet_codecs;
 mod real;
+mod selectivity;
 
 use std::hint::black_box;
 use std::time::Instant;
@@ -43,10 +44,13 @@ fn main() {
         "queries" => run_queries(),
         "configs" => run_configs(),
         "apis" => apis::run_apis(&args[1..]),
+        "selectivity" => selectivity::run_selectivity(&args[1..]),
         "all" => {
             real::run_official_synth();
             println!();
             run_queries();
+            println!();
+            selectivity::run_selectivity(&[]);
             println!();
             run_configs();
             println!();
@@ -67,12 +71,15 @@ fn print_usage() {
         "Modes:\n",
         "  official_synth          8 synthetic regimes vs official C++ & Parquet (default)\n",
         "  real [--split dev|heldout|all|real92] [--block-kb N] [--max-symbols N]\n",
-        "       [--seed] [--queries] [--csv <path>]\n",
+        "       [--train-rounds N] [--seed] [--checksum] [--queries] [--csv <path>]\n",
+        "       [--no-whole-dict] [--no-prefix] [--no-radix] (requires --features ablation)\n",
         "                          Canonical real-world corpus (Parquet dev/heldout or real92)\n",
         "  queries                 Compressed-domain queries vs official C++ FSST-8 & OnPair16\n",
+        "  selectivity [--block-kb N]\n",
+        "                          Predicate-pushdown selectivity sweep (0.1%..100%) vs Dec+Scan\n",
         "  configs                 CodecConfig & SeedDictionary @ 64 KB pages\n",
         "  apis [--block-kb N]     Scalar row APIs, filters, filter_in by needle count\n",
-        "  all                     Run official_synth, queries, configs, and apis"
+        "  all                     Run official_synth, queries, selectivity, configs, and apis"
     ));
 }
 

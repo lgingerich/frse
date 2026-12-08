@@ -30,8 +30,7 @@ jobs:
       RUSTC_WRAPPER: ""
     steps:
       - uses: actions/checkout@v7
-      # Installs the toolchain and components pinned in rust-toolchain.toml.
-      - run: rustup toolchain install
+      - run: rustup toolchain install stable --component rustfmt clippy && rustup default stable
       # Saved from `main` only: pull requests restore `main`'s cache without evicting it.
       - uses: Swatinem/rust-cache@v2
         with:

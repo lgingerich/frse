@@ -879,14 +879,18 @@ fn encode_prefix_frame_payload<'a, R: RowSource<'a>>(
         "anchor offsets end at the anchor byte total"
     );
 
-    let deferred_radix64 = match encode_fast_residual(residuals, None, total_residual_bytes) {
-        FastResidual::Encoded(residual_data) => {
-            return PrefixFramePayload {
-                residuals: residual_data,
-                anchors: compress_anchors_standalone(anchor_data, &anchors, settings, scratch),
-            };
+    let deferred_radix64 = if settings.config.allow_radix() {
+        match encode_fast_residual(residuals, None, total_residual_bytes) {
+            FastResidual::Encoded(residual_data) => {
+                return PrefixFramePayload {
+                    residuals: residual_data,
+                    anchors: compress_anchors_standalone(anchor_data, &anchors, settings, scratch),
+                };
+            }
+            FastResidual::Deferred(candidate) => candidate,
         }
-        FastResidual::Deferred(candidate) => candidate,
+    } else {
+        None
     };
 
     let choice = match trained_symbol {

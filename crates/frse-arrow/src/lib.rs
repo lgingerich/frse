@@ -525,12 +525,8 @@ fn validate_utf8_slice(bytes: &[u8]) -> Result<(), FrseArrowError> {
     Ok(())
 }
 
-/// Construct a [`GenericByteViewArray`](arrow_array::GenericByteViewArray) (`StringViewArray` or
-/// `BinaryViewArray`) from views and buffers already validated by this module.
-///
-/// One of this crate's two audited `unsafe` boundaries (alongside [`new_validated_byte_array`]):
-/// callers must only pass `(raw_views, buffers)` produced by the view builders below (with
-/// `VALIDATE_UTF8 = true` for `StringViewType`).
+/// Build a `StringViewArray` or `BinaryViewArray` from views and buffers already validated by
+/// this module (`VALIDATE_UTF8 = true` for `StringViewType`).
 #[allow(
     unsafe_code,
     reason = "single-pass validation avoids arrow-array's per-row O(N) view re-validation in try_new"
@@ -546,17 +542,10 @@ fn new_validated_byte_view_array<T: arrow_array::types::ByteViewType>(
             .is_none_or(|null_buffer| null_buffer.len() == raw_views.len()),
         "Arrow null buffer length must match view count"
     );
-    // SAFETY:
-    // 1. Every view in `raw_views` was built by `encode_inline_byte_view` (len <= 12, trailing
-    //    bytes zeroed) or `encode_out_of_line_byte_view` (len > 12, 4-byte prefix copied from the
-    //    value, buffer index 0, offset + len <= buffers[0].len() <= i32::MAX).
-    // 2. Whenever any out-of-line view exists, `buffers` holds the single backing buffer at index
-    //    0; otherwise `buffers` is empty and every view is inline.
-    // 3. For `StringViewType` (`VALIDATE_UTF8 = true`), every view's bytes (including at NULL
-    //    positions) were validated as UTF-8: either via single-pass `std::str::from_utf8` plus
-    //    `is_char_boundary` on every offset, or per distinct entry in
-    //    `push_compacted_dictionary_view`.
-    // 4. `nulls`, if present, was just asserted to have length `raw_views.len()`.
+    // SAFETY: `raw_views` and `buffers` were built by this module's view builders: inline views
+    // are <= 12B with zeroed trailing bytes, out-of-line views reference `buffers[0]` in-bounds
+    // with matching 4B prefixes, `StringViewType` bytes were UTF-8 validated, and `nulls.len()`
+    // was just asserted to match `raw_views.len()`.
     unsafe {
         arrow_array::GenericByteViewArray::<T>::new_unchecked(
             ScalarBuffer::from(raw_views),
@@ -919,6 +908,8 @@ impl ArrowByteOffset for i64 {
     }
 }
 
+/// Build a `StringArray` or `LargeStringArray` from `WholeDictionary` buffers whose dictionary
+/// entries were already validated as UTF-8.
 #[allow(
     unsafe_code,
     reason = "WholeDictionary UTF-8 validation over O(|dict|) dictionary entries avoids O(total_raw_bytes) re-validation in GenericByteArray::try_new"
@@ -934,13 +925,9 @@ fn new_validated_byte_array<T: ByteArrayType>(
             .is_none_or(|null_buffer| null_buffer.len() == offsets.len() - 1),
         "Arrow null buffer length must match row count"
     );
-    // SAFETY:
-    // 1. `offsets` was validated by `OffsetBuffer::new` (monotonic, starting at 0, ending at
-    //    `values.len()`).
-    // 2. Every decoded row in `values` is either an empty 0-byte slice (at NULL positions) or a
-    //    verbatim copy of an entry from `WholeDictionaryExport::dictionary_data()`, whose entire
-    //    table + boundaries were just validated as UTF-8 by `validate_utf8_with_offsets`.
-    // 3. `nulls`, if present, was just asserted to match `offsets.len() - 1`.
+    // SAFETY: `offsets` was validated by `OffsetBuffer::new`, every slice in `values` is either
+    // empty (NULL) or copied from a dictionary already UTF-8 validated by
+    // `validate_utf8_with_offsets`, and `nulls.len()` was just asserted to match `offsets.len() - 1`.
     unsafe { GenericByteArray::<T>::new_unchecked(offsets, values, nulls) }
 }
 

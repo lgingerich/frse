@@ -4,29 +4,41 @@
 
 - [`frse/`](frse): the benchmark CLI (`real.rs` is the canonical runner for all real-world and synthetic suites).
 - [`ffi/`](ffi): dev-only FFI wrappers (`official_baselines`) around the upstream C++ codecs, linked against prebuilt libraries in `.bench_vendor/`. Not needed to build or test the library.
-- [`.datasets/`](../../../.datasets):
-  - `corpus/`: the canonical Parquet-native analytical corpus (`fetch_corpus.py`) with exact Arrow NULL bitmaps, multiline UTF-8, real Public BI Tableau SQL predicates, and a strict workbook/source-level **Dev vs Held-Out** split (`dev/` vs `heldout/`).
-  - `real92/`: the 92-column OptFSST-paper real-world string corpus (`fetch_real92.py`), selectable via `--split real92` for paper comparability.
+- [`scripts/`](../../../scripts):
+  - `setup_bench_vendor.sh`: fetches pinned upstream C++ revisions (`cwida/fsst`, `Hedi-Chehaidar/optfsst`, `gargiulofrancesco/onpair_cpp`) and builds `.bench_vendor/`.
+  - `fetch_corpus.py`: builds the canonical Parquet-native analytical corpus (`.datasets/corpus/`) with exact Arrow NULL bitmaps, multiline UTF-8, real Public BI Tableau SQL predicates, and a strict workbook/source-level **Dev vs Held-Out** split (`dev/` vs `heldout/`).
+  - `fetch_real92.py`: fetches the 92-column OptFSST-paper real-world string corpus (`.datasets/real92/`), selectable via `--split real92` for paper comparability.
 
 `cargo bench` builds with the `release` profile settings (fat LTO, one codegen unit). Use `--profile release-profiling` to keep symbols for a profiler.
 
 ```bash
+# 0. One-time setup: build pinned upstream C++ baselines into .bench_vendor/
+./scripts/setup_bench_vendor.sh
+
 # 8 synthetic regimes vs official C++ (FSST-8/12, OptFSST-8/12, OnPair16) & Parquet baselines
 cargo bench --bench frse -- official_synth
 
 # Canonical real-world corpus (.datasets/corpus/) — defaults to --split dev (keeps heldout sealed!)
-python3 .datasets/fetch_corpus.py --split all
+python3 scripts/fetch_corpus.py --split all
 cargo bench --bench frse -- real --split dev --block-kb 1024 --queries
 cargo bench --bench frse -- real --split dev --block-kb 64
 cargo bench --bench frse -- real --split dev --max-symbols 256
+cargo bench --bench frse --features ablation -- real --split dev --no-whole-dict
+cargo bench --bench frse --features ablation -- real --split dev --no-prefix
+cargo bench --bench frse --features ablation -- real --split dev --no-radix
 cargo bench --bench frse -- real --split heldout --block-kb 1024 --queries
 
 # Legacy 92-column OptFSST-paper corpus (.datasets/real92/)
+python3 scripts/fetch_real92.py
 cargo bench --bench frse -- real --split real92
 cargo bench --bench frse -- real --split real92 --filter url --csv /tmp/urls.csv
 
 # Compressed-domain queries (eq, starts_with, lt, contains) vs official C++ FSST-8 & OnPair16
 cargo bench --bench frse -- queries
+
+# Predicate-pushdown selectivity sweep (0.1%..100%): pushdown + late materialization vs full decode+scan
+cargo bench --bench frse -- selectivity
+cargo bench --bench frse -- selectivity --block-kb 64
 
 # CodecConfig (symbols_max / train_rounds) sweep & cross-page SeedDictionary (@ 64 KB pages)
 cargo bench --bench frse -- configs

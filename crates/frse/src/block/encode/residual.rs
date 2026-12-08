@@ -91,18 +91,22 @@ impl FrseBlock {
         mut scratch: Option<&mut SymbolScratchSlot>,
     ) -> Self {
         let (row_out_offsets, total_raw_bytes) = collect_row_offsets(&rows);
-        let deferred_radix64 = match encode_fast_residual(&rows, Some(sample), total_raw_bytes) {
-            FastResidual::Encoded(residuals) => {
-                return Self::finish_direct(
-                    rows,
-                    total_raw_bytes,
-                    settings.config.checksum(),
-                    row_out_offsets,
-                    residuals,
-                    None,
-                );
+        let deferred_radix64 = if settings.config.allow_radix() {
+            match encode_fast_residual(&rows, Some(sample), total_raw_bytes) {
+                FastResidual::Encoded(residuals) => {
+                    return Self::finish_direct(
+                        rows,
+                        total_raw_bytes,
+                        settings.config.checksum(),
+                        row_out_offsets,
+                        residuals,
+                        None,
+                    );
+                }
+                FastResidual::Deferred(candidate) => candidate,
             }
-            FastResidual::Deferred(candidate) => candidate,
+        } else {
+            None
         };
 
         let choice = match trained_symbol {

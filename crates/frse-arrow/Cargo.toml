@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Apache Arrow integration for FRSE: adaptive, queryable string-column compression"
 keywords = ["compression", "columnar", "arrow", "string", "frse"]
 categories = ["compression", "database", "encoding"]
@@ -12,7 +13,7 @@ categories = ["compression", "database", "encoding"]
 arrow-array = { version = "58", default-features = false }
 arrow-buffer = { version = "58", default-features = false }
 arrow-schema = { version = "58", default-features = false }
-frse = { path = "../frse" }
+frse = { version = "0.1.0", path = "../frse" }
 
 [lints]
 workspace = true

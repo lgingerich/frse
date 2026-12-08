@@ -1195,6 +1195,10 @@ pub fn run_real(args: &[String]) {
         .and_then(|p| p[1].parse().ok())
         .unwrap_or(4);
     let use_seed = args.iter().any(|arg| arg == "--seed");
+    let use_checksum = args.iter().any(|arg| arg == "--checksum");
+    let no_whole_dict = args.iter().any(|arg| arg == "--no-whole-dict");
+    let no_prefix = args.iter().any(|arg| arg == "--no-prefix");
+    let no_radix = args.iter().any(|arg| arg == "--no-radix");
     let run_queries = args.iter().any(|arg| arg == "--queries");
     let filter_sub = args
         .windows(2)
@@ -1205,13 +1209,29 @@ pub fn run_real(args: &[String]) {
         .find(|p| p[0] == "--csv")
         .map(|p| p[1].clone());
 
-    let Ok(config) = CodecConfig::default()
+    let Ok(mut config) = CodecConfig::default()
         .with_symbols_max(symbols_max)
         .and_then(|cfg| cfg.with_train_rounds(train_rounds))
     else {
         eprintln!("Invalid CodecConfig: symbols_max={symbols_max}, train_rounds={train_rounds}");
         return;
     };
+    config = config.with_checksum(use_checksum);
+
+    #[cfg(feature = "ablation")]
+    {
+        config = config
+            .with_whole_dictionary_enabled(!no_whole_dict)
+            .with_prefix_framing_enabled(!no_prefix)
+            .with_radix_enabled(!no_radix);
+    }
+    #[cfg(not(feature = "ablation"))]
+    if no_whole_dict || no_prefix || no_radix {
+        eprintln!(
+            "Stage ablation flags (--no-whole-dict, --no-prefix, --no-radix) require `--features ablation`."
+        );
+        std::process::exit(2);
+    }
 
     let is_real92 = split_arg == "real92";
     let root = if is_real92 {

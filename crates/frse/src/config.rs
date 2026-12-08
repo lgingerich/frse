@@ -47,7 +47,16 @@ pub struct CodecConfig {
     symbols_max: u16,
     train_rounds: u8,
     checksum: bool,
+    #[cfg(feature = "ablation")]
+    ablation_disable: u8,
 }
+
+#[cfg(feature = "ablation")]
+const ABLATION_NO_WHOLE_DICT: u8 = 1 << 0;
+#[cfg(feature = "ablation")]
+const ABLATION_NO_PREFIX: u8 = 1 << 1;
+#[cfg(feature = "ablation")]
+const ABLATION_NO_RADIX: u8 = 1 << 2;
 
 impl Default for CodecConfig {
     fn default() -> Self {
@@ -55,6 +64,8 @@ impl Default for CodecConfig {
             symbols_max: SYMBOLS_MAX_DEFAULT,
             train_rounds: TRAIN_ROUNDS_DEFAULT,
             checksum: false,
+            #[cfg(feature = "ablation")]
+            ablation_disable: 0,
         }
     }
 }
@@ -139,6 +150,86 @@ impl CodecConfig {
     pub const fn checksum(&self) -> bool {
         self.checksum
     }
+
+    /// Enable or disable Stage 1 `WholeDictionary` selection (benchmark ablation only).
+    #[cfg(feature = "ablation")]
+    #[doc(hidden)]
+    #[inline]
+    #[must_use]
+    pub const fn with_whole_dictionary_enabled(mut self, enabled: bool) -> Self {
+        if enabled {
+            self.ablation_disable &= !ABLATION_NO_WHOLE_DICT;
+        } else {
+            self.ablation_disable |= ABLATION_NO_WHOLE_DICT;
+        }
+        self
+    }
+
+    /// Enable or disable Stage 1 prefix framing (`Stride8Prefix` and `PrefixDictionary`,
+    /// benchmark ablation only).
+    #[cfg(feature = "ablation")]
+    #[doc(hidden)]
+    #[inline]
+    #[must_use]
+    pub const fn with_prefix_framing_enabled(mut self, enabled: bool) -> Self {
+        if enabled {
+            self.ablation_disable &= !ABLATION_NO_PREFIX;
+        } else {
+            self.ablation_disable |= ABLATION_NO_PREFIX;
+        }
+        self
+    }
+
+    /// Enable or disable Stage 2 `Radix` residuals (`SkeletonNibble16`, `Nibble16`, `Radix64`,
+    /// benchmark ablation only).
+    #[cfg(feature = "ablation")]
+    #[doc(hidden)]
+    #[inline]
+    #[must_use]
+    pub const fn with_radix_enabled(mut self, enabled: bool) -> Self {
+        if enabled {
+            self.ablation_disable &= !ABLATION_NO_RADIX;
+        } else {
+            self.ablation_disable |= ABLATION_NO_RADIX;
+        }
+        self
+    }
+
+    #[inline]
+    pub(crate) const fn allow_whole_dictionary(&self) -> bool {
+        #[cfg(feature = "ablation")]
+        {
+            (self.ablation_disable & ABLATION_NO_WHOLE_DICT) == 0
+        }
+        #[cfg(not(feature = "ablation"))]
+        {
+            true
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn allow_prefix_framing(&self) -> bool {
+        #[cfg(feature = "ablation")]
+        {
+            (self.ablation_disable & ABLATION_NO_PREFIX) == 0
+        }
+        #[cfg(not(feature = "ablation"))]
+        {
+            true
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn allow_radix(&self) -> bool {
+        #[cfg(feature = "ablation")]
+        {
+            (self.ablation_disable & ABLATION_NO_RADIX) == 0
+        }
+        #[cfg(not(feature = "ablation"))]
+        {
+            true
+        }
+    }
 }
 
 /// Default [`CodecConfig::symbols_max`].
@@ -214,3 +305,52 @@ const _: () = assert!(*CodecConfig::SYMBOLS_MAX_RANGE.start() <= SYMBOLS_MAX_DEF
 const _: () = assert!(SYMBOLS_MAX_DEFAULT <= *CodecConfig::SYMBOLS_MAX_RANGE.end());
 const _: () = assert!(*CodecConfig::TRAIN_ROUNDS_RANGE.start() <= TRAIN_ROUNDS_DEFAULT);
 const _: () = assert!(TRAIN_ROUNDS_DEFAULT <= *CodecConfig::TRAIN_ROUNDS_RANGE.end());
+
+#[cfg(all(test, feature = "ablation"))]
+mod ablation_tests {
+    use crate::{AnchorMode, CodecConfig, FrseCodec, ResidualMode};
+
+    #[test]
+    fn ablation_toggles_disable_targeted_stages() {
+        // Low-cardinality enums normally choose WholeDictionary.
+        let enums: Vec<&[u8]> = (0..128)
+            .map(|i| match i % 3 {
+                0 => b"us-east-1".as_slice(),
+                1 => b"eu-west-1".as_slice(),
+                _ => b"ap-south-1".as_slice(),
+            })
+            .collect();
+        let no_wd = CodecConfig::default().with_whole_dictionary_enabled(false);
+        let enum_block = FrseCodec::with_config(no_wd)
+            .encode(&enums)
+            .expect("encode");
+        assert_ne!(enum_block.anchor_mode(), AnchorMode::WholeDictionary);
+
+        // Shared-prefix URLs normally choose Stride8Prefix or PrefixDictionary.
+        let urls: Vec<Vec<u8>> = (0..128)
+            .map(|i| {
+                format!("https://shop.example.com/api/v2/orders/item-{i:04}-payload").into_bytes()
+            })
+            .collect();
+        let url_slices: Vec<&[u8]> = urls.iter().map(Vec::as_slice).collect();
+        let no_prefix = CodecConfig::default().with_prefix_framing_enabled(false);
+        let url_block = FrseCodec::with_config(no_prefix)
+            .encode(&url_slices)
+            .expect("encode");
+        assert_eq!(url_block.anchor_mode(), AnchorMode::Direct);
+
+        // Fixed-shape hex strings normally choose SkeletonNibble16 or Nibble16.
+        let hexes: Vec<Vec<u8>> = (0..128)
+            .map(|i| format!("{i:08x}-1234-4abc-8def-{:012x}", i * 2654435761u64).into_bytes())
+            .collect();
+        let hex_slices: Vec<&[u8]> = hexes.iter().map(Vec::as_slice).collect();
+        let no_radix = CodecConfig::default().with_radix_enabled(false);
+        let hex_block = FrseCodec::with_config(no_radix)
+            .encode(&hex_slices)
+            .expect("encode");
+        assert!(!matches!(
+            hex_block.residual_mode(),
+            ResidualMode::SkeletonNibble16 | ResidualMode::Nibble16 | ResidualMode::Radix64
+        ));
+    }
+}
