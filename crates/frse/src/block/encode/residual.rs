@@ -10,7 +10,8 @@ use super::select::TrainedSymbol;
 use super::{BlockContents, EncodeSettings, OwnedRowSource, SEED_FINGERPRINT_BYTES};
 use super::{assert_framed_totals, collect_row_offsets};
 use crate::block::{
-    BlockData, FrseBlock, PackedResidual, RadixResidual, ResidualData, SkeletonResidual,
+    BlockData, FrseBlock, PackedResidual, RadixResidual, ResidualData, ResidualMode,
+    SkeletonResidual,
 };
 use crate::codecs::radix::{
     Alphabet16, Alphabet64, PforCounted, PforSizes, Radix4Candidate, Radix64Candidate,
@@ -82,31 +83,71 @@ impl<'s> SymbolChoice<'s> {
     }
 }
 
+/// Stage 2 residual strategy passed to framed encoders.
+pub(super) enum ResidualPlan {
+    /// Run full Stage 2 selection (radix discovery, symbol training, and raw fallback), reusing
+    /// a `SymbolTable` already trained during full-block MDL probing when present.
+    Auto(Option<TrainedSymbol>),
+    /// Skip radix discovery and encode directly with `Symbol` (falling back to `Raw` if `Symbol`
+    /// does not beat `Raw`).
+    Symbol,
+    /// Skip radix discovery and symbol training, emitting `Raw` residuals directly.
+    Raw,
+}
+
+impl ResidualPlan {
+    #[inline]
+    pub(super) const fn from_hint(mode: ResidualMode) -> Self {
+        match mode {
+            ResidualMode::Symbol => Self::Symbol,
+            ResidualMode::Raw => Self::Raw,
+            ResidualMode::Empty
+            | ResidualMode::SkeletonNibble16
+            | ResidualMode::Nibble16
+            | ResidualMode::Radix64 => Self::Auto(None),
+        }
+    }
+}
+
 impl FrseBlock {
     pub(super) fn encode_direct<'a, R: OwnedRowSource<'a>>(
         rows: R,
-        sample: &RadixSample<'_>,
+        sample: Option<&RadixSample<'_>>,
         settings: EncodeSettings<'_>,
-        trained_symbol: Option<TrainedSymbol>,
+        plan: ResidualPlan,
         mut scratch: Option<&mut SymbolScratchSlot>,
     ) -> Self {
         let (row_out_offsets, total_raw_bytes) = collect_row_offsets(&rows);
-        let deferred_radix64 = if settings.config.allow_radix() {
-            match encode_fast_residual(&rows, Some(sample), total_raw_bytes) {
-                FastResidual::Encoded(residuals) => {
-                    return Self::finish_direct(
-                        rows,
-                        total_raw_bytes,
-                        settings.config.checksum(),
-                        row_out_offsets,
-                        residuals,
-                        None,
-                    );
-                }
-                FastResidual::Deferred(candidate) => candidate,
+        let finish = |source: R, residuals: ResidualData, seed_fp: Option<u128>| {
+            Self::finish_direct(
+                source,
+                total_raw_bytes,
+                settings.config.checksum(),
+                row_out_offsets,
+                residuals,
+                seed_fp,
+            )
+        };
+        if total_raw_bytes == 0 {
+            return finish(rows, ResidualData::Empty, None);
+        }
+        let (trained_symbol, deferred_radix64) = match plan {
+            ResidualPlan::Raw => {
+                let raw = encode_raw_residuals(&rows, total_raw_bytes, ResidualFraming::Direct);
+                return finish(rows, raw, None);
             }
-        } else {
-            None
+            ResidualPlan::Symbol => (None, None),
+            ResidualPlan::Auto(trained_symbol) => {
+                let deferred = if settings.config.allow_radix() {
+                    match encode_fast_residual(&rows, sample, total_raw_bytes) {
+                        FastResidual::Encoded(residuals) => return finish(rows, residuals, None),
+                        FastResidual::Deferred(candidate) => candidate,
+                    }
+                } else {
+                    None
+                };
+                (trained_symbol, deferred)
+            }
         };
 
         let choice = match trained_symbol {
@@ -129,15 +170,7 @@ impl FrseBlock {
         } else {
             None
         };
-
-        Self::finish_direct(
-            rows,
-            total_raw_bytes,
-            settings.config.checksum(),
-            row_out_offsets,
-            residual_data,
-            seed_fingerprint,
-        )
+        finish(rows, residual_data, seed_fingerprint)
     }
 
     pub(super) fn finish_direct<'a, R: OwnedRowSource<'a>>(
@@ -580,7 +613,7 @@ pub(super) fn encode_symbol_or_radix64_or_raw<'a, R: RowSource<'a>>(
     encode_raw_residuals(residuals, total_residual_bytes, framing)
 }
 
-fn encode_raw_residuals<'a, R: RowSource<'a>>(
+pub(super) fn encode_raw_residuals<'a, R: RowSource<'a>>(
     residuals: &R,
     total_residual_bytes: usize,
     framing: ResidualFraming,

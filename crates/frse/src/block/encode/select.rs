@@ -1590,7 +1590,10 @@ const _: () = assert!(MINED_PREFIX_LEN_MIN >= 4);
 /// (`len >= MINED_PREFIX_LEN_MIN`) from the sample using exact LCP-interval mining on the sorted
 /// sample. Includes an exact 4-byte prefix bucket pre-filter (zero false negatives) so
 /// non-prefixed prose/JSON/random columns skip sorting in ~1 us.
-fn mine_frequent_prefixes<'a>(sample: &[&'a [u8]], row_count: usize) -> Option<Vec<&'a [u8]>> {
+pub(super) fn mine_frequent_prefixes<'a>(
+    sample: &[&'a [u8]],
+    row_count: usize,
+) -> Option<Vec<&'a [u8]>> {
     let sample_len = sample.len();
     if sample_len < 16 {
         return None;

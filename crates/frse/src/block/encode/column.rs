@@ -1,0 +1,713 @@
+//! Stateful per-column block encoder ([`ColumnEncoder`]) with sticky mode hints and reusable
+//! scratch buffers.
+
+use super::residual::ResidualPlan;
+use super::select::{
+    AnchorChoice, WholeDictionaryCandidate, collect_anchor_sample, mine_frequent_prefixes,
+    select_anchor_mode,
+};
+use super::{EncodeSettings, OwnedRowSource};
+use crate::block::{
+    AnchorMode, BlockData, CodecScratch, EncodeInput, EncodeOptions, EncodeSource, FrseBlock,
+    FrseCodec, PrefixFrame, PrefixIndex, ResidualMode,
+};
+use crate::codecs::symbol::SeedDictionary;
+use crate::errors::CodecError;
+use crate::util::input::{FlatRows, OffsetSlice, RowSource, SliceRows};
+
+/// Re-run the full MDL tournament every `REPROBE_INTERVAL` blocks to catch regime shifts toward
+/// more compressible data.
+const REPROBE_INTERVAL: u32 = 32;
+
+/// Minimum uncompressed byte volume required before recording or enforcing the compression-ratio
+/// degradation guard.
+const RATIO_GUARD_RAW_BYTES_MIN: usize = 4096;
+
+/// Relative compression-ratio degradation threshold (`+15%`) that invalidates the sticky hint so
+/// the next block re-runs the full MDL tournament.
+const RATIO_DEGRADATION_FACTOR: f64 = 1.15;
+
+/// Minimum row count required to record or apply a sticky mode hint (below 16 rows,
+/// `select_anchor_mode` always short-circuits to `Direct`).
+const HINT_MIN_ROWS: usize = 16;
+
+/// Sticky per-column encoding mode hint cached across blocks by [`ColumnEncoder`].
+#[derive(Debug, Clone)]
+struct ColumnModeHint {
+    anchor_mode: AnchorMode,
+    residual_mode: ResidualMode,
+    /// Cached sorted, non-empty, prefix-free prefixes when `anchor_mode == PrefixDictionary`.
+    prefixes: Vec<Vec<u8>>,
+    /// Baseline `compressed_bytes / total_raw_bytes` from the last full-tournament probe on a
+    /// block with at least [`RATIO_GUARD_RAW_BYTES_MIN`] raw bytes.
+    baseline_ratio: Option<f64>,
+    /// Number of hinted blocks encoded since the last full-tournament probe.
+    blocks_since_probe: u32,
+}
+
+impl ColumnModeHint {
+    fn from_block(block: &FrseBlock) -> Self {
+        let anchor_mode = block.anchor_mode();
+        let residual_mode = block.residual_mode();
+        let prefixes = match &block.data {
+            BlockData::Framed {
+                prefix:
+                    Some(PrefixFrame {
+                        anchors,
+                        index: PrefixIndex::Dictionary { .. },
+                    }),
+                ..
+            } => (1..anchors.count())
+                .map(|anchor_id| anchors.slice(anchor_id).to_vec())
+                .collect(),
+            _ => Vec::new(),
+        };
+        let raw_bytes = block.total_raw_bytes() as usize;
+        let baseline_ratio = (raw_bytes >= RATIO_GUARD_RAW_BYTES_MIN)
+            .then(|| (block.compressed_bytes() as f64) / (raw_bytes as f64));
+        Self {
+            anchor_mode,
+            residual_mode,
+            prefixes,
+            baseline_ratio,
+            blocks_since_probe: 0,
+        }
+    }
+}
+
+/// Stateful per-column block encoder with sticky mode hints and reusable scratch buffers.
+///
+/// On the first block (and periodically or after a regime shift), runs the full holdout MDL
+/// tournament to pick the best anchor framing and residual coding mode, then reuses that winning
+/// mode family directly on subsequent blocks without repeating the tournament.
+///
+/// Safety valves protect compression ratio across regime shifts:
+/// - A hinted [`AnchorMode::WholeDictionary`] that exceeds its cardinality or byte budget
+///   mid-encode falls back immediately to the full framed tournament and updates the hint.
+/// - If a block of at least 4 KiB raw bytes degrades by more than 15% relative to the baseline
+///   compression ratio, the hint is invalidated so the next block re-runs the full tournament.
+/// - Every 32 blocks, a periodic re-probe runs the full tournament to pick up improvements if the
+///   column becomes more compressible.
+///
+/// For strictly stateless, per-block deterministic encoding, use [`FrseCodec`] directly.
+///
+/// # Example
+///
+/// ```
+/// use frse::ColumnEncoder;
+///
+/// let mut encoder = ColumnEncoder::new();
+/// let rows: Vec<&[u8]> = vec![b"https://example.com/a", b"https://example.com/b"];
+/// let block = encoder.encode(&rows)?;
+/// assert_eq!(block.row_count(), 2);
+/// # Ok::<(), frse::CodecError>(())
+/// ```
+#[derive(Debug, Default)]
+pub struct ColumnEncoder {
+    codec: FrseCodec,
+    scratch: CodecScratch,
+    hint: Option<ColumnModeHint>,
+}
+
+impl ColumnEncoder {
+    /// Create a stateful column encoder with default [`FrseCodec`] settings and sticky mode hints
+    /// enabled.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Create a stateful column encoder backed by an explicit [`FrseCodec`] configuration.
+    #[must_use]
+    pub fn with_codec(codec: FrseCodec) -> Self {
+        Self {
+            codec,
+            scratch: CodecScratch::new(),
+            hint: None,
+        }
+    }
+
+    /// Return the underlying [`FrseCodec`].
+    #[must_use]
+    pub const fn codec(&self) -> FrseCodec {
+        self.codec
+    }
+
+    /// Clear any cached sticky mode hint so the next block runs the full MDL tournament.
+    pub fn reset_hint(&mut self) {
+        self.hint = None;
+    }
+
+    /// Encode a non-nullable slice of string rows, reusing the column's sticky mode hint and
+    /// internal [`CodecScratch`].
+    ///
+    /// # Errors
+    /// Returns [`CodecError::LimitExceeded`] if `rows.len()` exceeds
+    /// [`BLOCK_ROWS_MAX`](crate::BLOCK_ROWS_MAX) or valid uncompressed bytes exceed
+    /// [`BLOCK_UNCOMPRESSED_BYTES_MAX`](crate::BLOCK_UNCOMPRESSED_BYTES_MAX).
+    pub fn encode(&mut self, rows: &[&[u8]]) -> Result<FrseBlock, CodecError> {
+        self.encode_with(EncodeInput::slices(rows), None)
+    }
+
+    /// Encode `input` (slices or flat offset buffer, with optional SQL `NULL` validity bitmap)
+    /// using an optional pretrained [`SeedDictionary`], reusing the column's sticky mode hint and
+    /// internal [`CodecScratch`].
+    ///
+    /// # Errors
+    /// Returns [`CodecError::InvalidInput`] if offsets are negative, non-monotonic, or out of
+    /// bounds of `data`, or if `validity` is shorter than `ceil(row_count / 8)` bytes; returns
+    /// [`CodecError::LimitExceeded`] if block dimensions exceed
+    /// [`BLOCK_ROWS_MAX`](crate::BLOCK_ROWS_MAX) or
+    /// [`BLOCK_UNCOMPRESSED_BYTES_MAX`](crate::BLOCK_UNCOMPRESSED_BYTES_MAX).
+    pub fn encode_with(
+        &mut self,
+        input: EncodeInput<'_>,
+        seed: Option<&SeedDictionary>,
+    ) -> Result<FrseBlock, CodecError> {
+        match input.source {
+            EncodeSource::Slices(rows) => {
+                let rows_source =
+                    SliceRows::new_at(rows, input.validity, input.validity_bit_offset)?;
+                Ok(self.encode_source(rows_source, seed))
+            }
+            EncodeSource::Offsets { data, byte_offsets } => match byte_offsets {
+                OffsetSlice::I32(offsets) => {
+                    let rows_source =
+                        FlatRows::new_at(data, offsets, input.validity, input.validity_bit_offset)?;
+                    Ok(self.encode_source(rows_source, seed))
+                }
+                OffsetSlice::U32(offsets) => {
+                    let rows_source =
+                        FlatRows::new_at(data, offsets, input.validity, input.validity_bit_offset)?;
+                    Ok(self.encode_source(rows_source, seed))
+                }
+                OffsetSlice::I64(offsets) => {
+                    let rows_source =
+                        FlatRows::new_at(data, offsets, input.validity, input.validity_bit_offset)?;
+                    Ok(self.encode_source(rows_source, seed))
+                }
+            },
+        }
+    }
+
+    fn encode_source<'a, R: OwnedRowSource<'a>>(
+        &mut self,
+        rows: R,
+        seed: Option<&SeedDictionary>,
+    ) -> FrseBlock {
+        let config = self.codec.config();
+        let row_count = rows.len();
+
+        // Empty, all-NULL, or tiny blocks bypass and preserve any existing column hint.
+        if rows.null_count() == row_count || row_count < HINT_MIN_ROWS {
+            return FrseBlock::encode_source(
+                rows,
+                &config,
+                EncodeOptions::new()
+                    .with_optional_seed(seed)
+                    .with_scratch(&mut self.scratch),
+            );
+        }
+
+        let needs_probe = self
+            .hint
+            .as_ref()
+            .is_none_or(|hint| hint.blocks_since_probe >= REPROBE_INTERVAL);
+        if needs_probe {
+            return self.probe_and_record(rows, seed);
+        }
+
+        self.encode_hinted(rows, seed)
+    }
+
+    fn probe_and_record<'a, R: OwnedRowSource<'a>>(
+        &mut self,
+        rows: R,
+        seed: Option<&SeedDictionary>,
+    ) -> FrseBlock {
+        let config = self.codec.config();
+        let block = FrseBlock::encode_source(
+            rows,
+            &config,
+            EncodeOptions::new()
+                .with_optional_seed(seed)
+                .with_scratch(&mut self.scratch),
+        );
+        self.hint = Some(ColumnModeHint::from_block(&block));
+        block
+    }
+
+    fn encode_hinted<'a, R: OwnedRowSource<'a>>(
+        &mut self,
+        rows: R,
+        seed: Option<&SeedDictionary>,
+    ) -> FrseBlock {
+        let config = self.codec.config();
+        let settings = EncodeSettings {
+            config: &config,
+            seed,
+        };
+        let active = self
+            .hint
+            .as_ref()
+            .expect("encode_hinted is called only with an active hint");
+        let plan = ResidualPlan::from_hint(active.residual_mode);
+
+        let block = match active.anchor_mode {
+            AnchorMode::WholeDictionary if config.allow_whole_dictionary() => {
+                match FrseBlock::encode_whole_dictionary(
+                    rows,
+                    settings,
+                    Some(&mut self.scratch.symbol),
+                ) {
+                    Ok(block) => block,
+                    Err(rows) => return self.fallback_from_whole_dictionary(rows, settings),
+                }
+            }
+            AnchorMode::Stride8Prefix if config.allow_prefix_framing() => {
+                FrseBlock::encode_stride8_prefix(
+                    rows,
+                    settings,
+                    plan,
+                    Some(&mut self.scratch.symbol),
+                )
+            }
+            AnchorMode::PrefixDictionary
+                if config.allow_prefix_framing() && !active.prefixes.is_empty() =>
+            {
+                if cached_prefixes_hit_well(&rows, &active.prefixes) {
+                    let prefix_refs: Vec<&[u8]> =
+                        active.prefixes.iter().map(Vec::as_slice).collect();
+                    FrseBlock::encode_prefix_dictionary(
+                        rows,
+                        &prefix_refs,
+                        settings,
+                        plan,
+                        Some(&mut self.scratch.symbol),
+                    )
+                } else {
+                    return self.reprobe_prefix_dictionary(rows, seed, settings, plan);
+                }
+            }
+            AnchorMode::Direct => {
+                FrseBlock::encode_direct(rows, None, settings, plan, Some(&mut self.scratch.symbol))
+            }
+            _ => return self.probe_and_record(rows, seed),
+        };
+
+        self.update_hint_after_block(&block);
+        block
+    }
+
+    fn reprobe_prefix_dictionary<'a, R: OwnedRowSource<'a>>(
+        &mut self,
+        rows: R,
+        seed: Option<&SeedDictionary>,
+        settings: EncodeSettings<'_>,
+        plan: ResidualPlan,
+    ) -> FrseBlock {
+        let row_count = rows.len();
+        let step = (row_count / 512).max(1);
+        let mut sample = Vec::with_capacity(row_count.min(512));
+        let mut idx = 0usize;
+        while idx < row_count && sample.len() < 512 {
+            if let Some(row) = rows.row_opt(idx) {
+                sample.push(row);
+            }
+            idx += step;
+        }
+        let Some(fresh_prefixes) = mine_frequent_prefixes(&sample, row_count) else {
+            return self.probe_and_record(rows, seed);
+        };
+        let owned: Vec<Vec<u8>> = fresh_prefixes.iter().map(|p| p.to_vec()).collect();
+        let block = FrseBlock::encode_prefix_dictionary(
+            rows,
+            &fresh_prefixes,
+            settings,
+            plan,
+            Some(&mut self.scratch.symbol),
+        );
+        if let Some(active) = self.hint.as_mut() {
+            active.prefixes = owned;
+        }
+        self.update_hint_after_block(&block);
+        block
+    }
+
+    fn fallback_from_whole_dictionary<'a, R: OwnedRowSource<'a>>(
+        &mut self,
+        rows: R,
+        settings: EncodeSettings<'_>,
+    ) -> FrseBlock {
+        let sample = collect_anchor_sample(&rows);
+        let framed = match select_anchor_mode(
+            &sample,
+            settings,
+            Some(&mut self.scratch.symbol),
+            WholeDictionaryCandidate::Excluded,
+        ) {
+            AnchorChoice::Framed(framed) => framed,
+            AnchorChoice::WholeDictionary { .. } => {
+                unreachable!("WholeDictionary disabled on fallback selection")
+            }
+        };
+        let block = FrseBlock::encode_framed_choice(
+            rows,
+            framed,
+            &sample.radix,
+            settings,
+            Some(&mut self.scratch.symbol),
+        );
+        self.hint = Some(ColumnModeHint::from_block(&block));
+        block
+    }
+
+    fn update_hint_after_block(&mut self, block: &FrseBlock) {
+        let Some(active) = self.hint.as_mut() else {
+            return;
+        };
+        if block.residual_mode() != active.residual_mode {
+            self.hint = None;
+            return;
+        }
+        let raw_bytes = block.total_raw_bytes() as usize;
+        if raw_bytes >= RATIO_GUARD_RAW_BYTES_MIN {
+            let ratio = (block.compressed_bytes() as f64) / (raw_bytes as f64);
+            match active.baseline_ratio {
+                Some(baseline) if ratio > baseline * RATIO_DEGRADATION_FACTOR => {
+                    self.hint = None;
+                    return;
+                }
+                None => {
+                    active.baseline_ratio = Some(ratio);
+                }
+                Some(_) => {}
+            }
+        }
+        active.blocks_since_probe += 1;
+    }
+}
+
+/// Fast 32-row probe checking whether cached `PrefixDictionary` prefixes still match at least
+/// half of sampled valid rows (catching prefix drift and regime shifts in <1 us).
+fn cached_prefixes_hit_well<'a, R: RowSource<'a>>(rows: &R, prefixes: &[Vec<u8>]) -> bool {
+    let row_count = rows.len();
+    let step = (row_count / 32).max(1);
+    let mut checked = 0usize;
+    let mut matched = 0usize;
+    let mut idx = 0usize;
+    while idx < row_count && checked < 32 {
+        if let Some(row) = rows.row_opt(idx) {
+            checked += 1;
+            let pos = prefixes.partition_point(|prefix| prefix.as_slice() <= row);
+            if pos > 0 && row.starts_with(&prefixes[pos - 1]) {
+                matched += 1;
+            }
+        }
+        idx += step;
+    }
+    checked > 0 && matched * 2 >= checked
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ReadOptions;
+
+    fn assert_roundtrip(block: &FrseBlock, expected: &[&[u8]]) {
+        let wire = block.to_bytes();
+        let decoded = FrseBlock::from_bytes(&wire, &ReadOptions::new()).expect("valid wire block");
+        assert_eq!(decoded.row_count() as usize, expected.len());
+        let (mut data, mut offsets) = (Vec::new(), Vec::new());
+        decoded.decode().all(&mut data, &mut offsets);
+        for (i, &exp) in expected.iter().enumerate() {
+            assert_eq!(
+                &data[offsets[i] as usize..offsets[i + 1] as usize],
+                exp,
+                "row {i} mismatch"
+            );
+        }
+    }
+
+    fn make_whole_dict_block(block_idx: usize, rows: usize) -> Vec<Vec<u8>> {
+        const VALUES: &[&[u8]] = &[
+            b"UNITED STATES",
+            b"GERMANY",
+            b"JAPAN",
+            b"CANADA",
+            b"FRANCE",
+            b"BRAZIL",
+            b"INDIA",
+            b"AUSTRALIA",
+        ];
+        (0..rows)
+            .map(|i| VALUES[(i + block_idx) % VALUES.len()].to_vec())
+            .collect()
+    }
+
+    fn make_uuid_block(block_idx: usize, rows: usize) -> Vec<Vec<u8>> {
+        let mut h = (block_idx as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let hex = b"0123456789abcdef";
+        (0..rows)
+            .map(|_| {
+                let mut out = Vec::with_capacity(36);
+                for pos in 0..36 {
+                    if matches!(pos, 8 | 13 | 18 | 23) {
+                        out.push(b'-');
+                    } else {
+                        h = h.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                        out.push(hex[((h >> 60) & 0xF) as usize]);
+                    }
+                }
+                out
+            })
+            .collect()
+    }
+
+    fn make_url_block(block_idx: usize, rows: usize) -> Vec<Vec<u8>> {
+        const PREFIXES: &[&str] = &[
+            "https://api.example.com/v2/catalog/items/",
+            "https://cdn.example.net/static/assets/images/",
+            "https://shop.example.org/orders/fulfillment/",
+            "https://metrics.example.io/ingest/telemetry/",
+        ];
+        (0..rows)
+            .map(|i| {
+                let p = PREFIXES[(i * 7 + block_idx) % PREFIXES.len()];
+                let id = (block_idx * 100_000 + i * 31) % 999_999;
+                format!("{p}item-{id:06}-page-{block_idx:02}").into_bytes()
+            })
+            .collect()
+    }
+
+    fn make_sorted_stride8_block(block_idx: usize, rows: usize) -> Vec<Vec<u8>> {
+        let mut h = (block_idx as u64 + 3).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let alpha = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let groups = rows.div_ceil(8);
+        let mut out = Vec::with_capacity(rows);
+        for g in 0..groups {
+            let mut prefix = Vec::with_capacity(48);
+            for _ in 0..48 {
+                h = h.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                prefix.push(alpha[((h >> 58) & 63) as usize]);
+            }
+            for lane in 0..8 {
+                if out.len() == rows {
+                    break;
+                }
+                let mut row = prefix.clone();
+                row.extend_from_slice(format!("/{g:04}-{lane:02}").as_bytes());
+                out.push(row);
+            }
+        }
+        out
+    }
+
+    fn make_prose_block(block_idx: usize, rows: usize) -> Vec<Vec<u8>> {
+        const WORDS: &[&str] = &[
+            "quickly",
+            "around",
+            "regular",
+            "packages",
+            "detect",
+            "furiously",
+            "special",
+            "deposits",
+            "ironic",
+            "theodolites",
+            "haggle",
+            "slyly",
+            "above",
+            "final",
+            "accounts",
+            "sleep",
+        ];
+        let mut h = (block_idx as u64 + 7).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        (0..rows)
+            .map(|_| {
+                let mut s = String::with_capacity(64);
+                for w in 0..7 {
+                    if w > 0 {
+                        s.push(' ');
+                    }
+                    h = h.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                    s.push_str(WORDS[((h >> 56) as usize) % WORDS.len()]);
+                }
+                s.into_bytes()
+            })
+            .collect()
+    }
+
+    fn make_random_raw_block(block_idx: usize, rows: usize) -> Vec<Vec<u8>> {
+        let mut h = (block_idx as u64 + 13).wrapping_mul(0xD1B5_4A32_D192_ED03);
+        (0..rows)
+            .map(|_| {
+                (0..40)
+                    .map(|_| {
+                        h = h.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                        (h >> 56) as u8
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    struct ModeWorkload {
+        name: &'static str,
+        blocks: Vec<Vec<Vec<u8>>>,
+        expected_anchor: AnchorMode,
+        expected_residual: Option<ResidualMode>,
+    }
+
+    #[test]
+    fn column_encoder_roundtrips_every_mode_across_multiple_blocks() {
+        let workloads = [
+            ModeWorkload {
+                name: "whole_dict",
+                blocks: (0..4).map(|b| make_whole_dict_block(b, 512)).collect(),
+                expected_anchor: AnchorMode::WholeDictionary,
+                expected_residual: Some(ResidualMode::Empty),
+            },
+            ModeWorkload {
+                name: "stride8",
+                blocks: (0..4).map(|b| make_sorted_stride8_block(b, 512)).collect(),
+                expected_anchor: AnchorMode::Stride8Prefix,
+                expected_residual: None,
+            },
+            ModeWorkload {
+                name: "prefix_dict",
+                blocks: (0..4).map(|b| make_url_block(b, 512)).collect(),
+                expected_anchor: AnchorMode::PrefixDictionary,
+                expected_residual: None,
+            },
+            ModeWorkload {
+                name: "direct_radix",
+                blocks: (0..4).map(|b| make_uuid_block(b, 512)).collect(),
+                expected_anchor: AnchorMode::Direct,
+                expected_residual: Some(ResidualMode::SkeletonNibble16),
+            },
+            ModeWorkload {
+                name: "direct_symbol",
+                blocks: (0..4).map(|b| make_prose_block(b, 512)).collect(),
+                expected_anchor: AnchorMode::Direct,
+                expected_residual: Some(ResidualMode::Symbol),
+            },
+            ModeWorkload {
+                name: "direct_raw",
+                blocks: (0..4).map(|b| make_random_raw_block(b, 512)).collect(),
+                expected_anchor: AnchorMode::Direct,
+                expected_residual: Some(ResidualMode::Raw),
+            },
+        ];
+
+        for workload in &workloads {
+            let mut encoder = ColumnEncoder::new();
+            for (idx, storage) in workload.blocks.iter().enumerate() {
+                let refs: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
+                let block = encoder.encode(&refs).expect("encode");
+                assert_eq!(
+                    block.anchor_mode(),
+                    workload.expected_anchor,
+                    "{} block {idx} anchor mode",
+                    workload.name
+                );
+                if let Some(res) = workload.expected_residual {
+                    assert_eq!(
+                        block.residual_mode(),
+                        res,
+                        "{} block {idx} residual mode",
+                        workload.name
+                    );
+                }
+                assert_roundtrip(&block, &refs);
+            }
+        }
+    }
+
+    #[test]
+    fn column_encoder_handles_regime_shifts_near_stateless_size() {
+        let mut sequence: Vec<Vec<Vec<u8>>> = Vec::new();
+        for b in 0..10 {
+            sequence.push(make_whole_dict_block(b, 512));
+        }
+        for b in 0..10 {
+            sequence.push(make_uuid_block(b, 512));
+        }
+        for b in 0..10 {
+            sequence.push(make_url_block(b, 512));
+        }
+        for b in 0..10 {
+            sequence.push(make_prose_block(b, 512));
+        }
+
+        let stateless = FrseCodec::default();
+        let mut stateful = ColumnEncoder::new();
+        let mut stateless_total = 0u64;
+        let mut stateful_total = 0u64;
+
+        for (idx, storage) in sequence.iter().enumerate() {
+            let refs: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
+            let b_stateless = stateless.encode(&refs).expect("stateless");
+            let b_stateful = stateful.encode(&refs).expect("stateful");
+            assert_roundtrip(&b_stateful, &refs);
+            stateless_total += b_stateless.compressed_bytes();
+            stateful_total += b_stateful.compressed_bytes();
+
+            // After each transition block, verify the column encoder converged onto the new regime.
+            if idx == 9 {
+                assert_eq!(b_stateful.anchor_mode(), AnchorMode::WholeDictionary);
+            } else if idx == 19 {
+                assert_eq!(b_stateful.anchor_mode(), AnchorMode::Direct);
+                assert_eq!(b_stateful.residual_mode(), ResidualMode::SkeletonNibble16);
+            } else if idx == 29 {
+                assert_eq!(b_stateful.anchor_mode(), AnchorMode::PrefixDictionary);
+            } else if idx == 39 {
+                assert_eq!(b_stateful.anchor_mode(), AnchorMode::Direct);
+                assert_eq!(b_stateful.residual_mode(), ResidualMode::Symbol);
+            }
+        }
+
+        let overhead_pct =
+            ((stateful_total as f64 - stateless_total as f64) / (stateless_total as f64)) * 100.0;
+        assert!(
+            overhead_pct <= 5.0,
+            "stateful total {stateful_total} exceeded stateless {stateless_total} by {overhead_pct:.2}%"
+        );
+    }
+
+    #[test]
+    fn column_encoder_periodic_reprobe_and_reset_hint() {
+        let mut encoder = ColumnEncoder::new();
+
+        // Start in Direct + Raw (ratio ~1.0).
+        let raw_block = make_random_raw_block(0, 512);
+        let raw_refs: Vec<&[u8]> = raw_block.iter().map(Vec::as_slice).collect();
+        let b0 = encoder.encode(&raw_refs).expect("raw");
+        assert_eq!(b0.anchor_mode(), AnchorMode::Direct);
+        assert_eq!(b0.residual_mode(), ResidualMode::Raw);
+
+        // Switch to WholeDictionary data: Raw does not degrade by >15%, so periodic re-probe at
+        // REPROBE_INTERVAL must catch the improvement.
+        let dict_block = make_whole_dict_block(0, 512);
+        let dict_refs: Vec<&[u8]> = dict_block.iter().map(Vec::as_slice).collect();
+        let mut caught = false;
+        for _ in 0..=REPROBE_INTERVAL {
+            let block = encoder.encode(&dict_refs).expect("dict");
+            assert_roundtrip(&block, &dict_refs);
+            if block.anchor_mode() == AnchorMode::WholeDictionary {
+                caught = true;
+                break;
+            }
+        }
+        assert!(
+            caught,
+            "periodic re-probe should catch shift to WholeDictionary"
+        );
+
+        // Manual reset_hint forces immediate re-probe on next block.
+        encoder.reset_hint();
+        let b_after_reset = encoder.encode(&raw_refs).expect("after reset");
+        assert_eq!(b_after_reset.anchor_mode(), AnchorMode::Direct);
+        assert_eq!(b_after_reset.residual_mode(), ResidualMode::Raw);
+    }
+}

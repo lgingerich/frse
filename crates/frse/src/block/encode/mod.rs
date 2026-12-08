@@ -14,17 +14,22 @@
 //!   MDL residual selection).
 
 mod anchor;
+mod column;
 mod residual;
 mod select;
 
+pub use column::ColumnEncoder;
+
 use std::sync::{Arc, OnceLock};
 
+use residual::ResidualPlan;
 use select::{
     AnchorChoice, FramedChoice, WholeDictionaryCandidate, collect_anchor_sample, select_anchor_mode,
 };
 
 use super::{BlockData, EncodeOptions, FrseBlock, ResidualData};
-use crate::codecs::symbol::{SeedDictionary, SymbolTable};
+use crate::codecs::radix::RadixSample;
+use crate::codecs::symbol::{SeedDictionary, SymbolScratchSlot, SymbolTable};
 use crate::config::CodecConfig;
 use crate::util::input::RowSource;
 use crate::util::narrow;
@@ -143,17 +148,40 @@ impl FrseBlock {
             AnchorChoice::Framed(framed) => (rows, framed),
         };
 
+        Self::encode_framed_choice(rows, choice, &sample.radix, settings, scratch)
+    }
+
+    fn encode_framed_choice<'a, R: OwnedRowSource<'a>>(
+        rows: R,
+        choice: FramedChoice<'_>,
+        radix_sample: &RadixSample<'_>,
+        settings: EncodeSettings<'_>,
+        scratch: Option<&mut SymbolScratchSlot>,
+    ) -> Self {
         match choice {
-            FramedChoice::Stride8Prefix(trained_symbol) => {
-                Self::encode_stride8_prefix(rows, settings, trained_symbol, scratch)
-            }
+            FramedChoice::Stride8Prefix(trained_symbol) => Self::encode_stride8_prefix(
+                rows,
+                settings,
+                ResidualPlan::Auto(trained_symbol),
+                scratch,
+            ),
             FramedChoice::PrefixDictionary {
                 prefixes,
                 trained_symbol,
-            } => Self::encode_prefix_dictionary(rows, &prefixes, settings, trained_symbol, scratch),
-            FramedChoice::Direct(trained_symbol) => {
-                Self::encode_direct(rows, &sample.radix, settings, trained_symbol, scratch)
-            }
+            } => Self::encode_prefix_dictionary(
+                rows,
+                &prefixes,
+                settings,
+                ResidualPlan::Auto(trained_symbol),
+                scratch,
+            ),
+            FramedChoice::Direct(trained_symbol) => Self::encode_direct(
+                rows,
+                Some(radix_sample),
+                settings,
+                ResidualPlan::Auto(trained_symbol),
+                scratch,
+            ),
         }
     }
 

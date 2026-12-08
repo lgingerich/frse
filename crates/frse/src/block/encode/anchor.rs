@@ -12,10 +12,9 @@ use std::sync::{Arc, OnceLock};
 
 use super::assert_framed_totals;
 use super::residual::{
-    FastResidual, ResidualFraming, SymbolChoice, encode_fast_residual,
-    encode_symbol_or_radix64_or_raw, select_symbol_table,
+    FastResidual, ResidualFraming, ResidualPlan, SymbolChoice, encode_fast_residual,
+    encode_raw_residuals, encode_symbol_or_radix64_or_raw, select_symbol_table,
 };
-use super::select::TrainedSymbol;
 use super::{
     ANCHOR_TRAINING_BYTES_MIN, BlockContents, EncodeSettings, FRONT_CODING_SAVING_RATIO_MIN,
     OwnedRowSource, SEED_FINGERPRINT_BYTES,
@@ -373,7 +372,7 @@ impl FrseBlock {
     pub(super) fn encode_stride8_prefix<'a, R: OwnedRowSource<'a>>(
         rows: R,
         settings: EncodeSettings<'_>,
-        trained_symbol: Option<TrainedSymbol>,
+        plan: ResidualPlan,
         scratch: Option<&mut SymbolScratchSlot>,
     ) -> Self {
         let row_count = rows.len();
@@ -401,7 +400,7 @@ impl FrseBlock {
             &residual_view,
             u64_to_usize(total_residual_bytes),
             settings,
-            trained_symbol,
+            plan,
             scratch,
         );
         let prefix = PrefixFrame {
@@ -429,7 +428,7 @@ impl FrseBlock {
         rows: R,
         sorted_prefixes: &[&[u8]],
         settings: EncodeSettings<'_>,
-        trained_symbol: Option<TrainedSymbol>,
+        plan: ResidualPlan,
         scratch: Option<&mut SymbolScratchSlot>,
     ) -> Self {
         let row_count = rows.len();
@@ -475,7 +474,7 @@ impl FrseBlock {
             &residual_view,
             total_residual_bytes,
             settings,
-            trained_symbol,
+            plan,
             scratch,
         );
         let anchors = AnchorBytesOwned {
@@ -869,7 +868,7 @@ fn encode_prefix_frame_payload<'a, R: RowSource<'a>>(
     residuals: &R,
     total_residual_bytes: usize,
     settings: EncodeSettings<'_>,
-    trained_symbol: Option<TrainedSymbol>,
+    plan: ResidualPlan,
     mut scratch: Option<&mut SymbolScratchSlot>,
 ) -> PrefixFramePayload {
     let anchor_data = anchors.data;
@@ -879,18 +878,46 @@ fn encode_prefix_frame_payload<'a, R: RowSource<'a>>(
         "anchor offsets end at the anchor byte total"
     );
 
-    let deferred_radix64 = if settings.config.allow_radix() {
-        match encode_fast_residual(residuals, None, total_residual_bytes) {
-            FastResidual::Encoded(residual_data) => {
-                return PrefixFramePayload {
-                    residuals: residual_data,
-                    anchors: compress_anchors_standalone(anchor_data, &anchors, settings, scratch),
-                };
-            }
-            FastResidual::Deferred(candidate) => candidate,
+    if total_residual_bytes == 0 {
+        return PrefixFramePayload {
+            residuals: ResidualData::Empty,
+            anchors: compress_anchors_standalone(anchor_data, &anchors, settings, scratch),
+        };
+    }
+
+    let (trained_symbol, deferred_radix64) = match plan {
+        ResidualPlan::Raw => {
+            return PrefixFramePayload {
+                residuals: encode_raw_residuals(
+                    residuals,
+                    total_residual_bytes,
+                    ResidualFraming::Prefixed,
+                ),
+                anchors: compress_anchors_standalone(anchor_data, &anchors, settings, scratch),
+            };
         }
-    } else {
-        None
+        ResidualPlan::Symbol => (None, None),
+        ResidualPlan::Auto(trained_symbol) => {
+            let deferred = if settings.config.allow_radix() {
+                match encode_fast_residual(residuals, None, total_residual_bytes) {
+                    FastResidual::Encoded(residual_data) => {
+                        return PrefixFramePayload {
+                            residuals: residual_data,
+                            anchors: compress_anchors_standalone(
+                                anchor_data,
+                                &anchors,
+                                settings,
+                                scratch,
+                            ),
+                        };
+                    }
+                    FastResidual::Deferred(candidate) => candidate,
+                }
+            } else {
+                None
+            };
+            (trained_symbol, deferred)
+        }
     };
 
     let choice = match trained_symbol {

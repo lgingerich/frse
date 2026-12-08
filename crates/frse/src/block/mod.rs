@@ -32,6 +32,7 @@ use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
 pub use block_ref::FrseBlockRef;
+pub use encode::ColumnEncoder;
 pub use query::InSet;
 pub use views::{AsciiCiBlockFilter, BlockDecoder, BlockFilter, BlockPruner, RowQueries};
 pub use wire::{ReadOptions, verify_block_checksum};

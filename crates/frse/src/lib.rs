@@ -105,8 +105,9 @@ mod util;
 
 pub use block::{
     AnchorMode, AsciiCiBlockFilter, BlockDecoder, BlockFilter, BlockPruner, CodecScratch,
-    EncodeInput, EncodeOptions, FrseBlock, FrseBlockRef, FrseCodec, InSet, ReadOptions,
-    ResidualMode, RowQueries, WholeDictionaryExport, release_thread_scratch, verify_block_checksum,
+    ColumnEncoder, EncodeInput, EncodeOptions, FrseBlock, FrseBlockRef, FrseCodec, InSet,
+    ReadOptions, ResidualMode, RowQueries, WholeDictionaryExport, release_thread_scratch,
+    verify_block_checksum,
 };
 pub use codecs::symbol::{SeedDictionary, SymbolWidth};
 pub use config::{BLOCK_ROWS_MAX, BLOCK_UNCOMPRESSED_BYTES_MAX, CodecConfig};
