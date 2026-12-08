@@ -182,6 +182,8 @@ pub(crate) struct SymbolTable {
     symbol_count: u16,
     /// Maximum phrase length present in this dictionary (`0` if empty, else `1..=16`).
     len_max: u8,
+    /// 256-bit presence bitmask of every byte occurring in at least one active phrase.
+    present_bytes: [u64; 4],
 }
 
 /// Borrowed compressed symbol token stream paired with its [`SymbolTable`] and per-row token
@@ -362,12 +364,19 @@ impl SymbolTable {
             len_max == 0,
             "len_max is 0 exactly when the table is empty"
         );
+        let mut present_bytes = [0u64; 4];
+        for (phrase, &phrase_len) in table16[..count].iter().zip(&lens_pad[..count]) {
+            for &byte in &phrase[..usize::from(phrase_len)] {
+                present_bytes[usize::from(byte >> 6)] |= 1u64 << (byte & 63);
+            }
+        }
         Self {
             width,
             lens_pad,
             table16,
             symbol_count,
             len_max,
+            present_bytes,
         }
     }
 
@@ -453,5 +462,39 @@ impl SymbolTable {
     pub(crate) fn phrase(&self, symbol_index: usize) -> &[u8] {
         let len = usize::from(self.lens_pad[symbol_index]);
         &self.table16[symbol_index][..len]
+    }
+
+    /// 256-bit presence bitmask of every byte appearing in at least one phrase of this dictionary.
+    #[cfg(test)]
+    #[inline(always)]
+    #[must_use]
+    pub(crate) const fn present_bytes(&self) -> [u64; 4] {
+        self.present_bytes
+    }
+
+    /// True iff every byte in `needle` appears in at least one phrase of this dictionary.
+    #[inline]
+    #[must_use]
+    pub(crate) fn might_contain_bytes(&self, needle: &[u8]) -> bool {
+        needle
+            .iter()
+            .all(|&byte| (self.present_bytes[usize::from(byte >> 6)] & (1u64 << (byte & 63))) != 0)
+    }
+
+    /// True iff every byte in `needle` has a case-equivalent byte (either ASCII case for ASCII
+    /// letters, exact for all other bytes) in at least one phrase of this dictionary.
+    #[inline]
+    #[must_use]
+    pub(crate) fn might_contain_bytes_ignore_ascii_case(&self, needle: &[u8]) -> bool {
+        needle.iter().all(|&byte| {
+            if byte.is_ascii_alphabetic() {
+                let lower = byte | 0x20;
+                let upper = byte & !0x20;
+                // Both `A..=Z` (`0x41..=0x5A`) and `a..=z` (`0x61..=0x7A`) live in word 1.
+                (self.present_bytes[1] & ((1u64 << (lower & 63)) | (1u64 << (upper & 63)))) != 0
+            } else {
+                (self.present_bytes[usize::from(byte >> 6)] & (1u64 << (byte & 63))) != 0
+            }
+        })
     }
 }

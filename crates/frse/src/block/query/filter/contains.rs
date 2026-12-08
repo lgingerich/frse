@@ -383,6 +383,9 @@ fn filter_contains_direct(
             token_offsets,
             payload,
         } => {
+            if !symbol_table.might_contain_bytes(needle.as_ref()) {
+                return;
+            }
             with_query_scratch(
                 |scratch| &scratch.nfa_mask,
                 |nfa_masks| {

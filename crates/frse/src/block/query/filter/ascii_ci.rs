@@ -295,6 +295,9 @@ impl FrseBlock {
             payload,
         } = residuals
         {
+            if !symbol_table.might_contain_bytes_ignore_ascii_case(needle) {
+                return Ok(());
+            }
             with_query_scratch(
                 |scratch| &scratch.nfa_mask,
                 |nfa_masks| {

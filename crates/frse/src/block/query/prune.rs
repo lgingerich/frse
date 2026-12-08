@@ -212,18 +212,22 @@ impl FrseBlock {
             } => match residuals {
                 ResidualData::Empty => return needle.is_empty(),
                 ResidualData::Radix(radix) if !radix.might_contain_needle(needle) => return false,
-                ResidualData::Symbol { symbol_table, .. }
-                    if !needle.is_empty() && self.cached_zone_map_bounds().is_none() =>
-                {
-                    let all_rejected = crate::util::scratch::with_scratch(
-                        &crate::codecs::symbol::VERDICT_SCRATCH,
-                        |verdict_buffer| {
-                            let verdicts = symbol_table.build_eq_verdicts(needle, verdict_buffer);
-                            symbol_table.all_verdicts_rejected(verdicts)
-                        },
-                    );
-                    if all_rejected {
+                ResidualData::Symbol { symbol_table, .. } if !needle.is_empty() => {
+                    if !symbol_table.might_contain_bytes(needle) {
                         return false;
+                    }
+                    if self.cached_zone_map_bounds().is_none() {
+                        let all_rejected = crate::util::scratch::with_scratch(
+                            &crate::codecs::symbol::VERDICT_SCRATCH,
+                            |verdict_buffer| {
+                                let verdicts =
+                                    symbol_table.build_eq_verdicts(needle, verdict_buffer);
+                                symbol_table.all_verdicts_rejected(verdicts)
+                            },
+                        );
+                        if all_rejected {
+                            return false;
+                        }
                     }
                 }
                 _ => {}
@@ -315,19 +319,22 @@ impl FrseBlock {
             match residuals {
                 ResidualData::Empty => return false,
                 ResidualData::Radix(radix) if !radix.might_start_with(prefix) => return false,
-                ResidualData::Symbol { symbol_table, .. }
-                    if self.cached_zone_map_bounds().is_none() =>
-                {
-                    let all_rejected = crate::util::scratch::with_scratch(
-                        &crate::codecs::symbol::VERDICT_SCRATCH,
-                        |verdict_buffer| {
-                            let verdicts =
-                                symbol_table.build_prefix_verdicts(prefix, verdict_buffer);
-                            symbol_table.all_verdicts_rejected(verdicts)
-                        },
-                    );
-                    if all_rejected {
+                ResidualData::Symbol { symbol_table, .. } => {
+                    if !symbol_table.might_contain_bytes(prefix) {
                         return false;
+                    }
+                    if self.cached_zone_map_bounds().is_none() {
+                        let all_rejected = crate::util::scratch::with_scratch(
+                            &crate::codecs::symbol::VERDICT_SCRATCH,
+                            |verdict_buffer| {
+                                let verdicts =
+                                    symbol_table.build_prefix_verdicts(prefix, verdict_buffer);
+                                symbol_table.all_verdicts_rejected(verdicts)
+                            },
+                        );
+                        if all_rejected {
+                            return false;
+                        }
                     }
                 }
                 _ => {}
@@ -365,6 +372,9 @@ impl FrseBlock {
             match residuals {
                 ResidualData::Empty => return false,
                 ResidualData::Radix(radix) => return radix.might_contain_substring(needle),
+                ResidualData::Symbol { symbol_table, .. } => {
+                    return symbol_table.might_contain_bytes(needle);
+                }
                 _ => {}
             }
         }
@@ -724,5 +734,98 @@ mod tests {
         assert!(pruner.might_contain_prefix(&rows[0][..3]));
         assert!(pruner.might_contain_prefix(&rows[1][..3]));
         assert!(block.zone_map.get().is_some());
+    }
+
+    fn check_direct_symbol_present_bytes(block: &FrseBlock, rows: &[&[u8]]) {
+        assert!(matches!(
+            block.data,
+            BlockData::Framed {
+                prefix: None,
+                residuals: ResidualData::Symbol { .. },
+                ..
+            }
+        ));
+        let pruner = block.prune();
+        assert!(pruner.might_contain_substring(b""));
+        assert!(pruner.might_contain_substring(b"bravo"));
+        assert!(pruner.might_contain_substring(b"item 00"));
+        for absent in [
+            b"BRAVO".as_slice(),
+            b"bravoZ",
+            b"q",
+            b"z",
+            &[0x80],
+            b"alpha\xff",
+        ] {
+            assert!(!pruner.might_contain_substring(absent), "{absent:?}");
+            assert!(!pruner.might_contain(absent), "{absent:?}");
+            assert!(!pruner.might_contain_prefix(absent), "{absent:?}");
+        }
+        assert!(block.zone_map.get().is_none());
+
+        let expect = |pred: &dyn Fn(&[u8]) -> bool| -> Vec<u64> {
+            let mut out = vec![0u64; rows.len().div_ceil(64)];
+            for (i, r) in rows.iter().enumerate() {
+                if pred(r) {
+                    out[i / 64] |= 1u64 << (i % 64);
+                }
+            }
+            out
+        };
+        let mut bm = Vec::new();
+        for needle in [
+            b"".as_slice(),
+            b"bravo",
+            b"BRAVO",
+            b"bravoZ",
+            b"Z",
+            b"q",
+            &[0xFF],
+            b"delta echo",
+        ] {
+            block.filter().contains(needle, &mut bm).expect("contains");
+            assert_eq!(
+                bm,
+                expect(&|r| needle.is_empty() || r.windows(needle.len()).any(|w| w == needle)),
+            );
+            block
+                .filter()
+                .ignore_ascii_case()
+                .contains(needle, &mut bm)
+                .expect("contains ci");
+            assert_eq!(
+                bm,
+                expect(&|r| needle.is_empty()
+                    || r.windows(needle.len())
+                        .any(|w| w.eq_ignore_ascii_case(needle))),
+            );
+        }
+    }
+
+    #[test]
+    fn direct_symbol_present_bytes_pruning_and_contains_filters() {
+        let words = [
+            "alpha", "bravo", "delta", "echo", "foxtrot", "hotel", "india", "lima", "oscar",
+            "tango",
+        ];
+        let rows_owned: Vec<String> = (0..512)
+            .map(|i| {
+                format!(
+                    "{:02x} {} {} {} {} item {i:04}",
+                    (i * 37) & 0xFF,
+                    words[i % words.len()],
+                    words[(i * 3 + 1) % words.len()],
+                    words[(i * 7 + 2) % words.len()],
+                    words[(i * 11 + 3) % words.len()],
+                )
+            })
+            .collect();
+        let rows: Vec<&[u8]> = rows_owned.iter().map(String::as_bytes).collect();
+        let encoded = FrseCodec::default().encode(&rows).expect("encode");
+        let roundtripped =
+            FrseBlock::from_bytes(&encoded.to_bytes(), &crate::ReadOptions::default())
+                .expect("roundtrip");
+        check_direct_symbol_present_bytes(&encoded, &rows);
+        check_direct_symbol_present_bytes(&roundtripped, &rows);
     }
 }

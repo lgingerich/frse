@@ -1777,5 +1777,69 @@ mod tests {
                 );
             }
         }
+
+        /// `present_bytes`, `might_contain_bytes`, and `might_contain_bytes_ignore_ascii_case`
+        /// match brute-force byte-set membership across arbitrary byte values (`0..=255`).
+        #[test]
+        fn present_bytes_masks_match_phrase_bytes(
+            phrases in prop::collection::vec(prop::collection::vec(any::<u8>(), 1..17), 0..48),
+            needle in prop::collection::vec(any::<u8>(), 0..24),
+        ) {
+            let table = table_of(&phrases);
+            let mut present = [false; 256];
+            for phrase in &phrases {
+                for &byte in phrase {
+                    present[usize::from(byte)] = true;
+                }
+            }
+            let mask = table.present_bytes();
+            for byte in 0u8..=u8::MAX {
+                let bit = (mask[usize::from(byte >> 6)] & (1u64 << (byte & 63))) != 0;
+                prop_assert_eq!(bit, present[usize::from(byte)]);
+            }
+            let expected_exact = needle.iter().all(|&byte| present[usize::from(byte)]);
+            let expected_ci = needle.iter().all(|&byte| {
+                if byte.is_ascii_alphabetic() {
+                    present[usize::from(byte.to_ascii_lowercase())]
+                        || present[usize::from(byte.to_ascii_uppercase())]
+                } else {
+                    present[usize::from(byte)]
+                }
+            });
+            prop_assert_eq!(table.might_contain_bytes(&needle), expected_exact);
+            prop_assert_eq!(
+                table.might_contain_bytes_ignore_ascii_case(&needle),
+                expected_ci
+            );
+        }
+    }
+
+    #[test]
+    fn present_bytes_edge_cases() {
+        let empty = SymbolTable::empty();
+        assert_eq!(empty.present_bytes(), [0; 4]);
+        assert!(empty.might_contain_bytes(b""));
+        assert!(empty.might_contain_bytes_ignore_ascii_case(b""));
+        assert!(!empty.might_contain_bytes(b"a"));
+        assert!(!empty.might_contain_bytes_ignore_ascii_case(b"a"));
+
+        // Lowercase-only letters plus non-letter punctuation (`@` = 0x40, `[` = 0x5B) and high
+        // byte `0xC1` (must NOT case-fold to `0xE1` or `` ` `` / `{`).
+        let table = table_of(&[b"abc".to_vec(), vec![b'@', b'[', 0xC1]]);
+        assert!(table.might_contain_bytes(b""));
+        assert!(table.might_contain_bytes(b"cab@["));
+        assert!(!table.might_contain_bytes(b"A"));
+        assert!(!table.might_contain_bytes(b"d"));
+        assert!(table.might_contain_bytes_ignore_ascii_case(b"ABC"));
+        assert!(table.might_contain_bytes_ignore_ascii_case(b"aBc@["));
+        assert!(!table.might_contain_bytes_ignore_ascii_case(b"D"));
+        // Non-alphabetic bytes in word 1 (`@` vs `` ` ``, `[` vs `{`) must not fold.
+        assert!(!table.might_contain_bytes_ignore_ascii_case(b"`"));
+        assert!(!table.might_contain_bytes_ignore_ascii_case(b"{"));
+        // Non-ASCII bytes (`>= 0x80`) must match exactly in both modes.
+        assert!(table.might_contain_bytes(&[0xC1]));
+        assert!(table.might_contain_bytes_ignore_ascii_case(&[0xC1]));
+        assert!(!table.might_contain_bytes(&[0xE1]));
+        assert!(!table.might_contain_bytes_ignore_ascii_case(&[0xE1]));
     }
 }
