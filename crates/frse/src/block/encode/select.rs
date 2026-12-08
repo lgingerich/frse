@@ -58,8 +58,9 @@ pub(super) enum WholeDictionaryCandidate {
     Excluded,
 }
 
-/// Fused contiguous-block sample (`<= 512` rows, aligned to 8-row `Stride8` groups) feeding both
-/// anchor-frame MDL selection and `Direct` radix discovery in a single pass.
+/// Fused contiguous-block sample (up to `512` / `1024` / `2048` rows depending on block size,
+/// aligned to 8-row `Stride8` groups) feeding both anchor-frame MDL selection and `Direct` radix
+/// discovery in a single pass.
 pub(super) struct AnchorSample<'a> {
     pub(super) radix: RadixSample<'a>,
     /// Rows in the sampled block, including NULL rows.
@@ -109,9 +110,10 @@ impl AnchorSample<'_> {
     }
 }
 
-/// Collect up to `512` rows as `<= 16` contiguous 32-row chunks (each containing 4 exact aligned
-/// 8-row `Stride8` groups), inspired by BtrBlocks/Vortex/DuckDB block-level sampling so both
-/// local prefix correlation and constant mini-blocks are observed faithfully.
+/// Collect up to `16` / `32` / `64` contiguous 32-row chunks (`512` / `1024` / `2048` rows,
+/// scaling with block size; each chunk contains 4 exact aligned 8-row `Stride8` groups), inspired
+/// by BtrBlocks/Vortex/DuckDB block-level sampling so both local prefix correlation and constant
+/// mini-blocks are observed faithfully.
 ///
 /// `NULL` rows are excluded from `radix` (so sparse-NULL structured columns still discover
 /// `SkeletonNibble16`/`Nibble16`/`Radix64` cleanly) while preserving chunk alignment for
@@ -200,7 +202,8 @@ pub(super) fn select_anchor_mode<'a>(
         return AnchorChoice::Framed(FramedChoice::Direct(None));
     }
 
-    // `sampled_slots` is `min(row_count, 512)`, and `row_count >= 16` here.
+    // `sampled_slots` is at most `CHUNK_ROWS * sample_chunks_target(row_count)`, and
+    // `row_count >= 16` here.
     let scale_all = (row_count as f64) / (sample.sampled_slots as f64);
     let total_raw_estimate = scale_bytes(sample.sampled_bytes as usize, scale_all);
     if total_raw_estimate == 0 {
@@ -210,11 +213,15 @@ pub(super) fn select_anchor_mode<'a>(
     // --- Exact zero-false-negative pre-filters ---
     let whole_dictionary_candidate = if allow_whole_dictionary {
         let prefilter = estimate_whole_dictionary_prefilter(sample);
-        // Fast-path WholeDictionary only when non-null values genuinely repeat
-        // (`< sampled_valid_count`) and the dictionary is at most a quarter of the raw bytes.
-        let values_repeat = sample.unique_rows.len() < sample.sampled_valid_count as usize;
+        // Fast-path WholeDictionary only when the observed sample itself shows strong repetition
+        // (`<= 50%` distinct valid rows) and the extrapolated dictionary is at most a quarter of
+        // the raw bytes. Requiring sample-level repetition prevents bimodal hot+unique columns
+        // (where Chao2's lower bound can under-estimate) from skipping the tournament and
+        // triggering a fallback-less mid-encode abort.
+        let sample_repeats_strongly =
+            sample.unique_rows.len() * 2 <= sample.sampled_valid_count as usize;
         let dictionary_ram = u64_to_usize(prefilter.whole_dictionary_ram);
-        if values_repeat && dictionary_ram * 4 <= total_raw_estimate {
+        if sample_repeats_strongly && dictionary_ram * 4 <= total_raw_estimate {
             return AnchorChoice::WholeDictionary { fallback: None };
         }
         select_anchor_mode_whole_dictionary_viable(sample, &prefilter, total_raw_estimate)
@@ -429,17 +436,43 @@ struct SampledChunks<'a> {
 /// Rows per contiguous sample chunk: four aligned 8-row `Stride8Prefix` groups, so a chunk shows
 /// local prefix sharing and runs of repeated values the way the full block does.
 const CHUNK_ROWS: usize = 32;
-/// Most chunks sampled per block, so the sample holds at most `CHUNK_ROWS * CHUNKS_MAX` (512)
-/// rows. Sixteen spread-out chunks are enough for Chao2 chunk-incidence counts.
-const CHUNKS_MAX: usize = 16;
+/// Base chunk budget for small/medium pages (`< 16K` rows, e.g. 64–256 KiB pages): `512` rows.
+const CHUNKS_SMALL_MAX: usize = 16;
+/// Chunk budget for standard analytical pages (`16K..256K` rows, e.g. 1–4 MiB Parquet data pages
+/// and DuckDB 122K row groups): `1024` rows, cutting Chao2 error ~2x and eliminating the
+/// `Q2 = 0 -> 1` cliff across the 65% `WholeDictionary` threshold.
+const CHUNKS_MEDIUM_MAX: usize = 32;
+/// Chunk budget for large row-group column chunks (`>= 256K` rows, e.g. 256K–1M+ row Parquet /
+/// Arrow chunks): `2048` rows (`<= 0.78%` of the block), keeping expected doubletons `n^2 / N`
+/// healthy at high row counts.
+const CHUNKS_LARGE_MAX: usize = 64;
+/// Row-count threshold where sampling steps from [`CHUNKS_SMALL_MAX`] to [`CHUNKS_MEDIUM_MAX`].
+const CHUNKS_MEDIUM_ROWS_MIN: usize = 16_384;
+/// Row-count threshold where sampling steps from [`CHUNKS_MEDIUM_MAX`] to [`CHUNKS_LARGE_MAX`].
+const CHUNKS_LARGE_ROWS_MIN: usize = 262_144;
 const _: () = assert!(CHUNK_ROWS.is_multiple_of(STRIDE8_ROWS));
-// Chunk ids and per-row chunk incidence counts are `u16` in `collect_anchor_sample`.
-const _: () = assert!(CHUNKS_MAX <= u16::MAX as usize);
+// Chunk ids, per-row chunk incidence counts, and length histograms are `u16`.
+const _: () = assert!(CHUNKS_LARGE_MAX <= u16::MAX as usize);
+const _: () = assert!(CHUNK_ROWS * CHUNKS_LARGE_MAX <= u16::MAX as usize);
+
+/// Target number of 32-row chunks to sample for a block of `row_count` rows.
+const fn sample_chunks_target(row_count: usize) -> usize {
+    if row_count >= CHUNKS_LARGE_ROWS_MIN {
+        CHUNKS_LARGE_MAX
+    } else if row_count >= CHUNKS_MEDIUM_ROWS_MIN {
+        CHUNKS_MEDIUM_MAX
+    } else {
+        CHUNKS_SMALL_MAX
+    }
+}
 
 /// Fewest sample chunks for a holdout split (half mine prefixes, half score them).
 const HOLDOUT_CHUNKS_MIN: u32 = 4;
 /// Fewest valid sample rows for a holdout split, so each half is big enough to mine and score.
 const HOLDOUT_ROWS_MIN: usize = 128;
+/// Maximum number of odd chunks contributing to `eval_rows` (`<= 8 * 16 = 128` rows), keeping
+/// MDL tournament probing `O(1)` even when large blocks sample `32` or `64` chunks for Chao2.
+const HOLDOUT_EVAL_CHUNKS_MAX: usize = 8;
 /// Rows each evaluation chunk adds to the holdout set while it holds fewer than
 /// [`HOLDOUT_EVAL_BYTES_SOFT_MAX`] bytes, and [`HOLDOUT_EVAL_CHUNK_ROWS_LATE`] after that.
 const HOLDOUT_EVAL_CHUNK_ROWS: usize = 16;
@@ -447,21 +480,25 @@ const HOLDOUT_EVAL_CHUNK_ROWS_LATE: usize = 8;
 /// Evaluation bytes after which each later chunk adds fewer rows: every candidate mode trial-
 /// encodes the evaluation rows, so long rows would make selection cost grow with row length.
 const HOLDOUT_EVAL_BYTES_SOFT_MAX: usize = 6 * 1024;
+const _: () = assert!(HOLDOUT_EVAL_CHUNK_ROWS.is_multiple_of(STRIDE8_ROWS));
+const _: () = assert!(HOLDOUT_EVAL_CHUNK_ROWS_LATE.is_multiple_of(STRIDE8_ROWS));
 
 /// A prefix frame must cost at most this percentage of `Direct`'s estimated wire bytes: it adds
 /// an anchor table and a per-row anchor lookup, so it must save at least 5% to be chosen.
 const PREFIX_FRAME_WIRE_PERCENT_MAX: usize = 95;
 
-/// Collect up to `CHUNKS_MAX` contiguous `CHUNK_ROWS`-row chunks aligned to `Stride8Prefix` groups.
+/// Collect up to `sample_chunks_target(row_count)` contiguous `CHUNK_ROWS`-row chunks aligned to
+/// `Stride8Prefix` groups.
 fn collect_aligned_chunks<'a, R: RowSource<'a>>(rows: &R) -> SampledChunks<'a> {
     const CHUNK_GROUPS: usize = CHUNK_ROWS / STRIDE8_ROWS;
 
     let row_count = rows.len();
-    let sample_capacity = row_count.min(CHUNK_ROWS * CHUNKS_MAX);
+    let chunks_max = sample_chunks_target(row_count);
+    let sample_capacity = row_count.min(CHUNK_ROWS * chunks_max);
     let mut sample_slots: Vec<(bool, &'a [u8])> = Vec::with_capacity(sample_capacity);
     let mut radix_rows: Vec<&'a [u8]> = Vec::with_capacity(sample_capacity);
 
-    if row_count <= CHUNK_ROWS * CHUNKS_MAX {
+    if row_count <= CHUNK_ROWS * chunks_max {
         for row_index in 0..row_count {
             if let Some(row) = rows.row_opt(row_index) {
                 sample_slots.push((true, row));
@@ -472,8 +509,8 @@ fn collect_aligned_chunks<'a, R: RowSource<'a>>(rows: &R) -> SampledChunks<'a> {
         }
     } else {
         let start_group8_max = (row_count / STRIDE8_ROWS) - CHUNK_GROUPS;
-        for chunk_index in 0..CHUNKS_MAX {
-            let start = ((chunk_index * start_group8_max) / (CHUNKS_MAX - 1)) * STRIDE8_ROWS;
+        for chunk_index in 0..chunks_max {
+            let start = ((chunk_index * start_group8_max) / (chunks_max - 1)) * STRIDE8_ROWS;
             for row_index in start..start + CHUNK_ROWS {
                 if let Some(row) = rows.row_opt(row_index) {
                     sample_slots.push((true, row));
@@ -485,7 +522,7 @@ fn collect_aligned_chunks<'a, R: RowSource<'a>>(rows: &R) -> SampledChunks<'a> {
         }
         assert_eq!(
             sample_slots.len(),
-            CHUNK_ROWS * CHUNKS_MAX,
+            CHUNK_ROWS * chunks_max,
             "every spread-out chunk is a full CHUNK_ROWS rows"
         );
     }
@@ -494,8 +531,8 @@ fn collect_aligned_chunks<'a, R: RowSource<'a>>(rows: &R) -> SampledChunks<'a> {
         "encode_source encodes empty blocks before sampling, so there is at least one row"
     );
     assert!(
-        sample_slots.len() <= CHUNK_ROWS * CHUNKS_MAX,
-        "both branches sample at most CHUNKS_MAX chunks of CHUNK_ROWS rows"
+        sample_slots.len() <= CHUNK_ROWS * chunks_max,
+        "both branches sample at most chunks_max chunks of CHUNK_ROWS rows"
     );
     SampledChunks {
         slots: sample_slots,
@@ -601,7 +638,7 @@ impl<'a> AnchorSampleTally<'a> {
             Some(entry) => {
                 if entry.0 != chunk_id {
                     entry.0 = chunk_id;
-                    entry.1 += 1; // At most `CHUNKS_MAX` (16): cannot overflow `u16`.
+                    entry.1 += 1; // At most `CHUNKS_LARGE_MAX` (64): cannot overflow `u16`.
                 }
             }
             None => {
@@ -692,10 +729,13 @@ fn extrapolate_whole_dictionary_cardinality(sample: &AnchorSample<'_>) -> (usize
         // Zero cross-chunk repeats (e.g. sorted or all-unique column): linear growth per chunk.
         (singletons / sampled_chunks) * remaining_chunks
     } else {
-        let unseen_upper_bound = (((sampled_chunks - 1.0) / sampled_chunks)
+        // Do not clamp `unseen_upper_bound` to `distinct_max - observed_unique` before computing
+        // `discovery_prob`: doing so forces `(1 - p)^remaining_chunks -> 1/e` on high-cardinality
+        // blocks and artificially caps the estimate near `63.2% * N`. The final sum is clamped to
+        // `distinct_max` below.
+        let unseen_upper_bound = ((sampled_chunks - 1.0) / sampled_chunks)
             * (singletons * (singletons - 1.0))
-            / (2.0 * (doubletons + 1.0)))
-            .min((distinct_max - observed_unique) as f64);
+            / (2.0 * (doubletons + 1.0));
         if unseen_upper_bound <= 0.0 {
             0.0
         } else {
@@ -1196,17 +1236,29 @@ struct MdlProbeContext<'a> {
     settings: EncodeSettings<'a>,
 }
 
-/// Split the valid sample rows into `CHUNK_ROWS`-row chunks: even chunks mine prefixes, and
-/// the first rows of each odd chunk score them.
+/// Split the valid sample rows into `CHUNK_ROWS`-row chunks: even chunks mine prefixes, and up to
+/// [`HOLDOUT_EVAL_CHUNKS_MAX`] evenly spaced odd chunks score them (preserving 8-row `Stride8`
+/// group alignment inside each evaluated chunk).
 fn split_holdout_chunks<'a>(rows: &[&'a [u8]]) -> (Vec<&'a [u8]>, Vec<&'a [u8]>) {
+    let total_chunks = rows.len().div_ceil(CHUNK_ROWS);
+    let odd_chunks = total_chunks / 2;
+    // Stride across odd chunks when large blocks sample >16 chunks so `eval_rows` stays bounded
+    // at `<= HOLDOUT_EVAL_CHUNKS_MAX * HOLDOUT_EVAL_CHUNK_ROWS` (128 rows) while still spanning
+    // the full block.
+    let odd_stride = (odd_chunks / HOLDOUT_EVAL_CHUNKS_MAX).max(1);
     let mut mine_rows = Vec::with_capacity(rows.len() / 2);
     // A presizing hint (six full evaluation chunks); the vector grows if more rows arrive.
     let mut eval_rows = Vec::with_capacity(6 * HOLDOUT_EVAL_CHUNK_ROWS);
     let mut eval_bytes = 0usize;
+    let mut eval_chunks_taken = 0usize;
     for (chunk_index, chunk) in rows.chunks(CHUNK_ROWS).enumerate() {
         if chunk_index % 2 == 0 {
             mine_rows.extend_from_slice(chunk);
         } else {
+            let odd_index = chunk_index / 2;
+            if odd_index % odd_stride != 0 || eval_chunks_taken >= HOLDOUT_EVAL_CHUNKS_MAX {
+                continue;
+            }
             let take = if eval_bytes >= HOLDOUT_EVAL_BYTES_SOFT_MAX {
                 HOLDOUT_EVAL_CHUNK_ROWS_LATE.min(chunk.len())
             } else {
@@ -1216,6 +1268,7 @@ fn split_holdout_chunks<'a>(rows: &[&'a [u8]]) -> (Vec<&'a [u8]>, Vec<&'a [u8]>)
                 eval_bytes += row.len();
                 eval_rows.push(row);
             }
+            eval_chunks_taken += 1;
         }
     }
     (mine_rows, eval_rows)
@@ -1578,7 +1631,7 @@ fn mine_frequent_prefixes<'a>(sample: &[&'a [u8]], row_count: usize) -> Option<V
 fn mine_frequent_prefixes_any_frequent_head(sample: &[&[u8]], support_min: usize) -> bool {
     assert!(
         sample.len() <= usize::from(u16::MAX),
-        "the mined sample is at most 512 rows, so u16 bucket counts cannot overflow"
+        "the mined sample is at most CHUNK_ROWS * CHUNKS_LARGE_MAX rows, so u16 bucket counts cannot overflow"
     );
     let mut head_buckets = [0u16; 256];
     let mut any_frequent_head = false;
@@ -1668,4 +1721,104 @@ fn mine_frequent_prefixes_select<'a>(mut candidates: Vec<(&'a [u8], usize)>) -> 
 /// byte.
 fn scale_bytes(bytes: usize, scale: f64) -> usize {
     f64_to_usize(((bytes as f64) * scale).round())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::CodecConfig;
+    use crate::util::input::SliceRows;
+
+    #[test]
+    fn chao2_high_cardinality_not_capped_at_one_minus_inv_e() {
+        // 65,536-row block with ~88% distinct values (~57.6K distinct out of 65,536).
+        // With the old pre-clamp bug, any sample with `doubleton_count > 0` capped at ~63.2%
+        // (~41.4K). Without pre-clamping, 32x32=1024 rows estimates accurately above 65%.
+        let row_count = 65_536usize;
+        let mut h = 0x9E37_79B9_7F4A_7C15u64;
+        let storage: Vec<[u8; 8]> = (0..row_count)
+            .map(|_| {
+                h = h.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                let id = (h >> 32) % 250_000;
+                id.to_le_bytes()
+            })
+            .collect();
+        let refs: Vec<&[u8]> = storage.iter().map(<[u8; 8]>::as_slice).collect();
+        let sample = collect_anchor_sample(&SliceRows::new(&refs, None).expect("rows"));
+        assert_eq!(sample.chunk_count as usize, CHUNKS_MEDIUM_MAX);
+        assert!(
+            sample.doubleton_count > 0,
+            "1024-row sample of 250k pool should observe at least one cross-chunk doubleton"
+        );
+        let (distinct_est, _) = extrapolate_whole_dictionary_cardinality(&sample);
+        assert!(
+            distinct_est * 100 > row_count * 65,
+            "expected >65% distinct estimate (above old 63.2% pre-clamp cap) for ~88% distinct column, got {distinct_est}/{row_count}"
+        );
+    }
+
+    #[test]
+    fn adaptive_chunk_sampling_and_holdout_eval_cap() {
+        let storage: Vec<[u8; 8]> = (0..CHUNKS_LARGE_ROWS_MIN)
+            .map(|i| (i as u64).to_le_bytes())
+            .collect();
+        let all_refs: Vec<&[u8]> = storage.iter().map(<[u8; 8]>::as_slice).collect();
+
+        for (row_count, expected_chunks) in [
+            (4_096usize, CHUNKS_SMALL_MAX),
+            (CHUNKS_MEDIUM_ROWS_MIN, CHUNKS_MEDIUM_MAX),
+            (CHUNKS_LARGE_ROWS_MIN, CHUNKS_LARGE_MAX),
+        ] {
+            let sample =
+                collect_anchor_sample(&SliceRows::new(&all_refs[..row_count], None).expect("rows"));
+            assert_eq!(sample.chunk_count as usize, expected_chunks);
+            assert_eq!(sample.sampled_slots as usize, expected_chunks * CHUNK_ROWS);
+
+            let (mine_rows, eval_rows) = split_holdout_chunks(&sample.radix.rows);
+            assert_eq!(mine_rows.len(), (expected_chunks / 2) * CHUNK_ROWS);
+            assert!(
+                eval_rows.len() <= HOLDOUT_EVAL_CHUNKS_MAX * HOLDOUT_EVAL_CHUNK_ROWS,
+                "eval_rows ({}) must stay capped at <= 128 rows for {row_count}-row block",
+                eval_rows.len()
+            );
+            assert_eq!(
+                eval_rows.len() % STRIDE8_ROWS,
+                0,
+                "eval_rows must preserve STRIDE8_ROWS alignment"
+            );
+        }
+    }
+
+    #[test]
+    fn whole_dictionary_fast_path_rejects_mostly_unique_bimodal_sample() {
+        // 30% hot (50 keys) + 70% unique across 16K rows: Chao2's lower bound can collapse due to
+        // hot keys landing in Q2, but >50% of the sample itself is unique so the prefilter
+        // fast-path (`fallback: None`) must not fire.
+        let row_count = 16_384usize;
+        let mut h = 0xD1B5_4A32_D192_ED03u64;
+        let storage: Vec<Vec<u8>> = (0..row_count)
+            .map(|i| {
+                h = h.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                if (h >> 56) % 10 < 3 {
+                    let key = (h >> 32) % 50;
+                    format!("hot-key-value-padding-{key:04}").into_bytes()
+                } else {
+                    format!("unique-row-value-padding-{i:08}").into_bytes()
+                }
+            })
+            .collect();
+        let refs: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
+        let sample = collect_anchor_sample(&SliceRows::new(&refs, None).expect("rows"));
+        let config = CodecConfig::default();
+        let settings = EncodeSettings {
+            config: &config,
+            seed: None,
+        };
+        let choice =
+            select_anchor_mode(&sample, settings, None, WholeDictionaryCandidate::Included);
+        assert!(
+            !matches!(choice, AnchorChoice::WholeDictionary { fallback: None }),
+            "mostly-unique bimodal sample must never take the fallback-less WholeDictionary fast-path"
+        );
+    }
 }
