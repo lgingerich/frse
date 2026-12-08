@@ -6,6 +6,7 @@
 //! - Clean `Direct` radix alphabet (`Alphabet16` / `Alphabet64`) and `SkeletonTemplate`
 //!   character-set / format rejection in `O(1)`.
 
+use std::cmp::Ordering;
 use std::ops::{Bound, Range};
 
 use super::super::{
@@ -212,7 +213,9 @@ impl FrseBlock {
             } => match residuals {
                 ResidualData::Empty => return needle.is_empty(),
                 ResidualData::Radix(radix) if !radix.might_contain_needle(needle) => return false,
-                ResidualData::Symbol { symbol_table, .. } if !needle.is_empty() => {
+                ResidualData::Symbol { symbol_table, .. }
+                    if !needle.is_empty() && self.cached_zone_map_bounds().is_none() =>
+                {
                     let all_rejected = crate::util::scratch::with_scratch(
                         &crate::codecs::symbol::VERDICT_SCRATCH,
                         |verdict_buffer| {
@@ -276,38 +279,11 @@ impl FrseBlock {
                 prefix: None,
                 residuals: ResidualData::Symbol { symbol_table, .. },
                 ..
-            } if zone_map_excludes(b"", b"", lower, upper) => {
-                // Every non-empty row starts with a symbol phrase; if all symbols are rejected by
-                // either bound, no row can fall inside the interval (zero-decode `O(|S|)` prune).
-                let excluded = crate::util::scratch::with_scratch(
-                    &crate::codecs::symbol::VERDICT_SCRATCH,
-                    |verdict_buffer| {
-                        let lower_rejects = match lower {
-                            Bound::Unbounded => false,
-                            Bound::Included(bound) => symbol_table.all_verdicts_rejected(
-                                symbol_table.build_ge_verdicts(bound, verdict_buffer),
-                            ),
-                            Bound::Excluded(bound) => symbol_table.all_verdicts_rejected(
-                                symbol_table.build_gt_verdicts(bound, verdict_buffer),
-                            ),
-                        };
-                        if lower_rejects {
-                            return true;
-                        }
-                        match upper {
-                            Bound::Unbounded => false,
-                            Bound::Included(bound) => symbol_table.all_verdicts_rejected(
-                                symbol_table.build_le_verdicts(bound, verdict_buffer),
-                            ),
-                            Bound::Excluded(bound) => symbol_table.all_verdicts_rejected(
-                                symbol_table.build_lt_verdicts(bound, verdict_buffer),
-                            ),
-                        }
-                    },
-                );
-                if excluded {
-                    return false;
-                }
+            } if self.cached_zone_map_bounds().is_none()
+                && zone_map_excludes(b"", b"", lower, upper)
+                && symbol_range_excluded(symbol_table, lower, upper) =>
+            {
+                return false;
             }
             BlockData::Framed { .. } => {}
         }
@@ -340,6 +316,21 @@ impl FrseBlock {
             match residuals {
                 ResidualData::Empty => return false,
                 ResidualData::Radix(radix) if !radix.might_start_with(prefix) => return false,
+                ResidualData::Symbol { symbol_table, .. }
+                    if self.cached_zone_map_bounds().is_none() =>
+                {
+                    let all_rejected = crate::util::scratch::with_scratch(
+                        &crate::codecs::symbol::VERDICT_SCRATCH,
+                        |verdict_buffer| {
+                            let verdicts =
+                                symbol_table.build_prefix_verdicts(prefix, verdict_buffer);
+                            symbol_table.all_verdicts_rejected(verdicts)
+                        },
+                    );
+                    if all_rejected {
+                        return false;
+                    }
+                }
                 _ => {}
             }
         }
@@ -543,6 +534,57 @@ fn compute_zone_map_direct_raw(
     })
 }
 
+/// Returns `true` when no symbol phrase in `symbol_table` can start a non-empty row inside
+/// `(lower, upper)`. Used on cold `Direct + Symbol` blocks to prune in `O(|S|)` without computing
+/// the lazy zone map.
+fn symbol_range_excluded(
+    symbol_table: &crate::codecs::symbol::SymbolTable,
+    lower: Bound<&[u8]>,
+    upper: Bound<&[u8]>,
+) -> bool {
+    crate::util::scratch::with_scratch(&crate::codecs::symbol::VERDICT_SCRATCH, |verdict_buffer| {
+        match (lower, upper) {
+            (Bound::Unbounded, Bound::Unbounded) => false,
+            (Bound::Included(bound), Bound::Unbounded) => symbol_table
+                .all_verdicts_rejected(symbol_table.build_ge_verdicts(bound, verdict_buffer)),
+            (Bound::Excluded(bound), Bound::Unbounded) => symbol_table
+                .all_verdicts_rejected(symbol_table.build_gt_verdicts(bound, verdict_buffer)),
+            (Bound::Unbounded, Bound::Included(bound)) => symbol_table
+                .all_verdicts_rejected(symbol_table.build_le_verdicts(bound, verdict_buffer)),
+            (Bound::Unbounded, Bound::Excluded(bound)) => symbol_table
+                .all_verdicts_rejected(symbol_table.build_lt_verdicts(bound, verdict_buffer)),
+            (lower_bound, upper_bound) => {
+                let lower_verdicts = match lower_bound {
+                    Bound::Included(bound) => symbol_table.build_ge_verdicts(bound, verdict_buffer),
+                    Bound::Excluded(bound) => symbol_table.build_gt_verdicts(bound, verdict_buffer),
+                    Bound::Unbounded => unreachable!(),
+                };
+                if symbol_table.all_verdicts_rejected(lower_verdicts) {
+                    return true;
+                }
+                let (upper_bytes, upper_inclusive) = match upper_bound {
+                    Bound::Included(bound) => (bound, true),
+                    Bound::Excluded(bound) => (bound, false),
+                    Bound::Unbounded => unreachable!(),
+                };
+                let symbol_count = usize::from(symbol_table.symbol_count());
+                (0..symbol_count).all(|sym_id| {
+                    if lower_verdicts[sym_id] == crate::codecs::symbol::Verdict::Reject {
+                        return true;
+                    }
+                    let phrase = symbol_table.phrase(sym_id);
+                    let common = phrase.len().min(upper_bytes.len());
+                    match phrase[..common].cmp(&upper_bytes[..common]) {
+                        Ordering::Greater => true,
+                        Ordering::Less => false,
+                        Ordering::Equal => phrase.len() >= upper_bytes.len() && !upper_inclusive,
+                    }
+                })
+            }
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::ops::Bound;
@@ -637,5 +679,62 @@ mod tests {
         assert!(!ep.might_contain_range(Bound::Excluded(b""), Bound::Unbounded));
         assert!(ep.might_contain_prefix(b"") && !ep.might_contain_prefix(b"a"));
         assert!(empty.zone_map.get().is_none());
+    }
+
+    #[test]
+    fn direct_symbol_cold_pruning_rejects_joint_range_and_prefix_without_zone_map() {
+        // Two disjoint leading-byte bands (`a..f` and `t..z`) with varied starts so `Direct +
+        // Symbol` is selected and no symbol starts with `m` (`middle`).
+        let words = [
+            "quick", "brown", "fox", "leaps", "over", "lazy", "dog", "river", "stone", "cloud",
+        ];
+        let rows_owned: Vec<String> = (0..512)
+            .map(|i| {
+                let lead = if i % 2 == 0 {
+                    (b'a' + narrow::<u8, _>(i % 6)) as char
+                } else {
+                    (b't' + narrow::<u8, _>(i % 7)) as char
+                };
+                format!(
+                    "{lead}{:02x} {} {} {} {} record {i:04}",
+                    (i * 37) & 0xFF,
+                    words[i % words.len()],
+                    words[(i * 3 + 1) % words.len()],
+                    words[(i * 7 + 2) % words.len()],
+                    words[(i * 11 + 3) % words.len()],
+                )
+            })
+            .collect();
+        let rows: Vec<&[u8]> = rows_owned.iter().map(String::as_bytes).collect();
+        let block = FrseCodec::default().encode(&rows).expect("encode");
+        assert!(
+            matches!(
+                block.data,
+                BlockData::Framed {
+                    prefix: None,
+                    residuals: ResidualData::Symbol { .. },
+                    ..
+                }
+            ),
+            "expected Direct + Symbol, got {:?}/{:?}",
+            block.anchor_mode(),
+            block.residual_mode()
+        );
+        let pruner = block.prune();
+        // Neither lower (`>= "middle"`) nor upper (`< "middlf"`) alone rejects all symbols,
+        // because `"zebra..." >= "middle"` and `"alpha..." < "middlf"`. Joint intersection
+        // rejects in `O(|S|)` without populating the lazy zone map.
+        assert!(!pruner.might_contain_prefix(b"middle"));
+        assert!(
+            !pruner.might_contain_range(Bound::Included(b"middle"), Bound::Excluded(b"middlf"))
+        );
+        assert!(
+            block.zone_map.get().is_none(),
+            "cold Direct + Symbol rejection must not populate lazy zone map"
+        );
+        // Existing rows still pass (zero false negatives) and populate the zone map.
+        assert!(pruner.might_contain_prefix(&rows[0][..3]));
+        assert!(pruner.might_contain_prefix(&rows[1][..3]));
+        assert!(block.zone_map.get().is_some());
     }
 }

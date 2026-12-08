@@ -2,7 +2,7 @@
 //! phrases) plus reusable column-level [`SeedDictionary`].
 //!
 //! Submodules:
-//! - [`index`]: Shared lossless 4-way cache-line `PhraseIndex` (+ overflow) and `Short2Map` phrase
+//! - [`index`]: Shared lossless 4-way cache-line `PhraseIndex` (+ overflow) and 2-byte LUT phrase
 //!   matcher.
 //! - [`train`]: Multi-round conflict-aware pair-merge dictionary trainer and unified scratch.
 //! - [`encode`]: Greedy zero-escape `U8` / `U12` single-slice and uniform batch encoders.
@@ -68,6 +68,8 @@ pub(crate) use query::{
     symbol_early_exit_eq_ignore_ascii_case, symbol_early_exit_starts_with,
     symbol_early_exit_starts_with_ignore_ascii_case, symbol_streams_cmp, symbol_streams_eq,
 };
+#[cfg(test)]
+pub(crate) use train::has_symbol_train_thread_scratch;
 pub(crate) use train::{
     SymbolProbeResult, SymbolProbeTargets, SymbolScratchSlot, scan_present_bytes,
 };

@@ -587,30 +587,6 @@ impl SymbolTable {
             );
         });
     }
-
-    #[inline(always)]
-    pub(crate) fn finish_u8_safe(&self, compressed: &[u8], target: &mut [u8], mut position: usize) {
-        for &code in compressed {
-            let phrase = self.phrase(usize::from(code));
-            target[position..position + phrase.len()].copy_from_slice(phrase);
-            position += phrase.len();
-        }
-    }
-
-    #[inline(always)]
-    pub(crate) fn finish_u12_safe(
-        &self,
-        payload: &[u8],
-        tokens: Range<usize>,
-        target: &mut [u8],
-        mut position: usize,
-    ) {
-        for token_index in tokens {
-            let phrase = self.phrase(read_u12_token(payload, token_index));
-            target[position..position + phrase.len()].copy_from_slice(phrase);
-            position += phrase.len();
-        }
-    }
 }
 
 /// Unpack 4 consecutive `U8` codes into `usize` table indices (`0..256`).

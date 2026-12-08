@@ -899,12 +899,17 @@ fn encode_prefix_frame_payload<'a, R: RowSource<'a>>(
         &choice,
         deferred_radix64,
         ResidualFraming::Prefixed,
-        scratch,
+        scratch.as_deref_mut(),
     );
     let residuals_use_symbol = matches!(residual_data, ResidualData::Symbol { .. });
     PrefixFramePayload {
         residuals: residual_data,
-        anchors: encode_prefix_frame_payload_anchors(anchor_data, &choice, residuals_use_symbol),
+        anchors: encode_prefix_frame_payload_anchors(
+            anchor_data,
+            &choice,
+            residuals_use_symbol,
+            scratch,
+        ),
     }
 }
 
@@ -914,6 +919,7 @@ fn encode_prefix_frame_payload_anchors(
     anchor_data: &[u8],
     choice: &SymbolChoice<'_>,
     residuals_use_symbol: bool,
+    scratch: Option<&mut SymbolScratchSlot>,
 ) -> AnchorCompression {
     if residuals_use_symbol {
         assert!(
@@ -929,7 +935,9 @@ fn encode_prefix_frame_payload_anchors(
     let anything_to_code = choice.symbol_table().symbol_count() > 0 && !anchor_data.is_empty();
     let wire_compressed = if anything_to_code && choice.encoder().covers_all_bytes(anchor_data) {
         let mut compressed = Vec::with_capacity(anchor_data.len());
-        choice.encoder().encode(anchor_data, &mut compressed);
+        choice
+            .encoder()
+            .encode_with_scratch(anchor_data, &mut compressed, scratch);
         if anchor_symbol_table_cost + compressed.len() < anchor_data.len() {
             shrink_if_oversized(&mut compressed);
             Some(compressed)
@@ -1084,7 +1092,7 @@ fn compress_anchors_standalone<'a, R: RowSource<'a>>(
         if seed_dictionary.symbol_table.symbol_count() > 0 && encoder.covers_all_bytes(anchor_data)
         {
             let mut compressed = Vec::with_capacity(anchor_data.len());
-            encoder.encode(anchor_data, &mut compressed);
+            encoder.encode_with_scratch(anchor_data, &mut compressed, scratch);
             return if SEED_FINGERPRINT_BYTES + compressed.len() < anchor_data.len() {
                 shrink_if_oversized(&mut compressed);
                 AnchorCompression {
@@ -1100,10 +1108,12 @@ fn compress_anchors_standalone<'a, R: RowSource<'a>>(
     if anchor_data.len() < ANCHOR_TRAINING_BYTES_MIN {
         return AnchorCompression::default();
     }
-    let (symbol_table, encoder) = SymbolTable::train_scaled(anchors, 0, settings.config, scratch);
+    let mut scratch = scratch;
+    let (symbol_table, encoder) =
+        SymbolTable::train_scaled(anchors, 0, settings.config, scratch.as_deref_mut());
     if symbol_table.symbol_count() > 0 {
         let mut compressed = Vec::with_capacity(anchor_data.len());
-        encoder.encode(anchor_data, &mut compressed);
+        encoder.encode_with_scratch(anchor_data, &mut compressed, scratch);
         if symbol_table.wire_len() + compressed.len() < anchor_data.len() {
             shrink_if_oversized(&mut compressed);
             return AnchorCompression {
@@ -1217,5 +1227,77 @@ mod tests {
             row_count: distinct * 2,
         };
         assert!(FrseBlock::deduplicate_whole_dictionary_rows(&big).is_none());
+    }
+
+    #[test]
+    fn explicit_codec_scratch_never_allocates_symbol_tls_on_anchor_paths() {
+        use crate::block::{AnchorMode, CodecScratch, EncodeInput, EncodeOptions, FrseCodec};
+        use crate::codecs::symbol::{SeedDictionary, has_symbol_train_thread_scratch};
+
+        let sorted_urls: Vec<String> = (0..1024)
+            .map(|i| {
+                format!(
+                    "org-{:03}.example.com/tenant-{:03}/service-{:03}/item-{:04}-payload-alpha-{:04}",
+                    i / 16,
+                    i / 8,
+                    i / 4,
+                    i,
+                    i * 7
+                )
+            })
+            .collect();
+        let unsorted_urls: Vec<String> = (0..512)
+            .map(|i| {
+                let prefix = [
+                    "https://cdn.example.net/assets/images/2026/",
+                    "https://api.example.org/v1/telemetry/events/",
+                    "https://storage.example.io/buckets/prod-us-east/",
+                    "https://auth.example.com/oauth2/sessions/tokens/",
+                ][i % 4];
+                format!("{prefix}item-{i:05}-hash-{:08x}", i * 2_654_435_761usize)
+            })
+            .collect();
+        let dict_entries: Vec<String> = (0..128)
+            .map(|i| {
+                format!(
+                    "arn:aws:s3:::prod-analytics-warehouse-bucket-us-east-1/partition-{i:03}/data.parquet"
+                )
+            })
+            .collect();
+        let unsorted_refs_seed: Vec<&[u8]> = unsorted_urls.iter().map(String::as_bytes).collect();
+        let seed = SeedDictionary::train(&unsorted_refs_seed, &CodecConfig::default());
+
+        std::thread::spawn(move || {
+            assert!(!has_symbol_train_thread_scratch());
+            let codec = FrseCodec::default();
+            let mut scratch = CodecScratch::new();
+            let sorted_refs: Vec<&[u8]> = sorted_urls.iter().map(String::as_bytes).collect();
+            let unsorted_refs: Vec<&[u8]> = unsorted_urls.iter().map(String::as_bytes).collect();
+            let wd_refs: Vec<&[u8]> = (0..1024)
+                .map(|i| dict_entries[i % dict_entries.len()].as_bytes())
+                .collect();
+
+            for (rows, expected, use_seed) in [
+                (&sorted_refs, AnchorMode::Stride8Prefix, false),
+                (&unsorted_refs, AnchorMode::PrefixDictionary, false),
+                (&wd_refs, AnchorMode::WholeDictionary, false),
+                (&unsorted_refs, AnchorMode::PrefixDictionary, true),
+            ] {
+                let mut opts = EncodeOptions::new().with_scratch(&mut scratch);
+                if use_seed {
+                    opts = opts.with_seed(&seed);
+                }
+                let block = codec
+                    .encode_with(EncodeInput::slices(rows), opts)
+                    .expect("encode");
+                assert_eq!(block.anchor_mode(), expected);
+                assert!(
+                    !has_symbol_train_thread_scratch(),
+                    "explicit CodecScratch leaked TLS SYM_SCRATCH on {expected:?} (seed={use_seed})"
+                );
+            }
+        })
+        .join()
+        .expect("worker thread panicked");
     }
 }

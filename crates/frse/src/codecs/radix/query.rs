@@ -4,7 +4,8 @@ use fearless_simd::{Simd, prelude::*, u8x16};
 
 use super::{Alphabet16, NIBBLE_DIGIT_MASK};
 
-/// Precomputed SIMD byte-pair patterns for compressed-domain `Nibble16` substring pre-filtering.
+/// Precomputed SIMD byte-pair patterns and nibble digits for compressed-domain `Nibble16`
+/// substring pre-filtering and exact verification.
 #[derive(Clone, Copy)]
 pub(crate) struct NibbleNeedleSimd<S: Simd> {
     pub(crate) pattern_even0: u8x16<S>,
@@ -13,6 +14,9 @@ pub(crate) struct NibbleNeedleSimd<S: Simd> {
     pub(crate) pattern_odd1: u8x16<S>,
     pub(crate) has_odd: bool,
     pub(crate) has_pair2: bool,
+    /// Pre-mapped nibble digits for `needle` when `possible && needle.len() <= 64`, hoisted once
+    /// per query outside the row loop.
+    pub(crate) digits: [u8; 64],
 }
 
 impl<S: Simd> NibbleNeedleSimd<S> {
@@ -51,6 +55,12 @@ impl<S: Simd> NibbleNeedleSimd<S> {
         } else {
             0
         };
+        let mut digits = [0u8; 64];
+        if possible && needle.len() <= digits.len() {
+            for (slot, &byte) in digits.iter_mut().zip(needle.iter()) {
+                *slot = alphabet.inverse[usize::from(byte)];
+            }
+        }
         Self {
             pattern_even0: u8x16::splat(simd, pattern_even0),
             pattern_odd0: u8x16::splat(simd, pattern_odd0),
@@ -58,6 +68,7 @@ impl<S: Simd> NibbleNeedleSimd<S> {
             pattern_odd1: u8x16::splat(simd, pattern_odd1),
             has_odd,
             has_pair2,
+            digits,
         }
     }
 }
@@ -77,7 +88,13 @@ pub(crate) fn nibble16_compressed_contains_simd<S: Simd>(
     pattern: NibbleNeedleSimd<S>,
 ) -> bool {
     if needle.len() < 3 || decoded_len < needle.len() {
-        return nibble16_compressed_contains_covered(compressed, decoded_len, needle, alphabet);
+        return nibble16_compressed_contains_covered(
+            compressed,
+            decoded_len,
+            needle,
+            alphabet,
+            &pattern.digits,
+        );
     }
     if compressed.len() >= 16 && pattern.has_odd {
         let (chunks, remainder) = compressed.as_chunks::<16>();
@@ -102,7 +119,7 @@ pub(crate) fn nibble16_compressed_contains_simd<S: Simd>(
             return false;
         }
     }
-    nibble16_compressed_contains_covered(compressed, decoded_len, needle, alphabet)
+    nibble16_compressed_contains_covered(compressed, decoded_len, needle, alphabet, &pattern.digits)
 }
 
 /// Inner `Nibble16` verifier when the caller already proved `alphabet.covers(needle)`.
@@ -113,6 +130,7 @@ fn nibble16_compressed_contains_covered(
     decoded_len: usize,
     needle: &[u8],
     alphabet: &Alphabet16,
+    precomputed_digits: &[u8; 64],
 ) -> bool {
     if needle.is_empty() {
         return true;
@@ -125,19 +143,15 @@ fn nibble16_compressed_contains_covered(
         "nibble16_compressed_contains_covered requires alphabet.covers(needle)"
     );
     let position_max = decoded_len - needle.len();
-    let first_nibble = alphabet.inverse[usize::from(needle[0])];
-    if needle.len() <= 64 {
-        let mut digits = [0u8; 64];
-        for (slot, &byte) in digits.iter_mut().zip(needle.iter()) {
-            *slot = alphabet.inverse[usize::from(byte)];
-        }
+    if needle.len() <= precomputed_digits.len() {
         return nibble16_contains_digits(
             compressed,
             position_max,
-            first_nibble,
-            &digits[1..needle.len()],
+            precomputed_digits[0],
+            &precomputed_digits[1..needle.len()],
         );
     }
+    let first_nibble = alphabet.inverse[usize::from(needle[0])];
     for position in 0..=position_max {
         if nibble_at(compressed, position) == first_nibble
             && needle.iter().enumerate().skip(1).all(|(offset, &b)| {

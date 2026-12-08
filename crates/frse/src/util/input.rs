@@ -3,7 +3,8 @@
 
 use crate::config::{BLOCK_ROWS_MAX, BLOCK_UNCOMPRESSED_BYTES_MAX};
 use crate::errors::CodecError;
-use crate::util::bitmap::{is_valid_bit, normalize_validity};
+use crate::util::bitmap::{is_valid_bit, normalize_validity_at};
+use crate::util::narrow;
 
 mod private {
     /// Erased borrowed offset slice for [`EncodeInput`](crate::EncodeInput).
@@ -89,6 +90,21 @@ pub(crate) trait RowSource<'a> {
     /// Borrow the byte slice of row `index` if valid, or `None` if `NULL` (checking bounds and
     /// validity once).
     fn row_opt(&self, index: usize) -> Option<&'a [u8]>;
+
+    /// Materialize 0-based cumulative `u32` byte offsets (`len() + 1` entries) and total raw byte
+    /// length across valid rows (`NULL` rows contribute length `0`).
+    fn collect_row_offsets(&self) -> (Vec<u32>, usize) {
+        let mut row_out_offsets = Vec::with_capacity(self.len() + 1);
+        row_out_offsets.push(0u32);
+        let mut running_offset = 0u32;
+        for row_index in 0..self.len() {
+            if let Some(row) = self.row_opt(row_index) {
+                running_offset += narrow::<u32, _>(row.len());
+            }
+            row_out_offsets.push(running_offset);
+        }
+        (row_out_offsets, running_offset as usize)
+    }
 }
 
 impl<'a> RowSource<'a> for &[&'a [u8]] {
@@ -183,9 +199,19 @@ pub(crate) struct SliceRows<'a> {
 }
 
 impl<'a> SliceRows<'a> {
+    #[cfg(test)]
     pub(crate) fn new(rows: &'a [&'a [u8]], validity: Option<&[u8]>) -> Result<Self, CodecError> {
+        Self::new_at(rows, validity, 0)
+    }
+
+    pub(crate) fn new_at(
+        rows: &'a [&'a [u8]],
+        validity: Option<&[u8]>,
+        validity_bit_offset: u64,
+    ) -> Result<Self, CodecError> {
         let row_count = checked_row_count(rows.len())?;
-        let (norm_validity, null_count) = normalize_validity(validity, row_count)?;
+        let (norm_validity, null_count) =
+            normalize_validity_at(validity, validity_bit_offset, row_count)?;
         let validity_ref = norm_validity.as_deref();
         let mut total_bytes = 0u64;
         for (row_index, &row) in rows.iter().enumerate() {
@@ -249,10 +275,20 @@ pub(crate) struct FlatRows<'a, O: ColumnOffset> {
 }
 
 impl<'a, O: ColumnOffset> FlatRows<'a, O> {
+    #[cfg(test)]
     pub(crate) fn new(
         data: &'a [u8],
         byte_offsets: &'a [O],
         validity: Option<&[u8]>,
+    ) -> Result<Self, CodecError> {
+        Self::new_at(data, byte_offsets, validity, 0)
+    }
+
+    pub(crate) fn new_at(
+        data: &'a [u8],
+        byte_offsets: &'a [O],
+        validity: Option<&[u8]>,
+        validity_bit_offset: u64,
     ) -> Result<Self, CodecError> {
         if byte_offsets.is_empty() {
             return Ok(Self {
@@ -274,7 +310,8 @@ impl<'a, O: ColumnOffset> FlatRows<'a, O> {
                 detail: "offset exceeds data buffer length",
             });
         }
-        let (norm_validity, null_count) = normalize_validity(validity, row_count)?;
+        let (norm_validity, null_count) =
+            normalize_validity_at(validity, validity_bit_offset, row_count)?;
         let validity_ref = norm_validity.as_deref();
         let (previous_offset, total_bytes) = if validity_ref.is_none() {
             validate_flat_offsets_nonnull(data.len(), first, &byte_offsets[1..])?
@@ -339,6 +376,36 @@ impl<'a, O: ColumnOffset> RowSource<'a> for FlatRows<'a, O> {
             .to_usize_checked()
             .expect(VALIDATED);
         Some(&self.data[start..end])
+    }
+
+    fn collect_row_offsets(&self) -> (Vec<u32>, usize) {
+        if self.byte_offsets.is_empty() {
+            return (vec![0u32], 0);
+        }
+        if !self.has_nulls() {
+            let first = self.byte_offsets[0]
+                .to_usize_checked()
+                .expect("FlatRows::new validated every offset");
+            let mut out = Vec::with_capacity(self.byte_offsets.len());
+            for &offset in self.byte_offsets {
+                let pos = offset
+                    .to_usize_checked()
+                    .expect("FlatRows::new validated every offset");
+                out.push(narrow::<u32, _>(pos - first));
+            }
+            let total = *out.last().expect("non-empty byte_offsets") as usize;
+            return (out, total);
+        }
+        let mut row_out_offsets = Vec::with_capacity(self.len() + 1);
+        row_out_offsets.push(0u32);
+        let mut running_offset = 0u32;
+        for row_index in 0..self.len() {
+            if let Some(row) = self.row_opt(row_index) {
+                running_offset += narrow::<u32, _>(row.len());
+            }
+            row_out_offsets.push(running_offset);
+        }
+        (row_out_offsets, running_offset as usize)
     }
 }
 

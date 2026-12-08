@@ -22,11 +22,14 @@ pub use eq::InSet;
 
 use whole_dictionary::broadcast_whole_dictionary_hits;
 
-use crate::block::{BlockData, FrseBlock, PrefixFrame, ResidualData, raw_row_span, row_len};
+use crate::block::{
+    BlockData, FrseBlock, PrefixFrame, ResidualData, STRIDE8_ROWS, raw_row_span, row_len,
+};
 use crate::codecs::radix::RadixExceptions;
 use crate::errors::RowError;
 use crate::util::bitmap::{
-    ActiveRows, BITMAP_WORD_BITS, init_bitmap, set_bit, validity_word, word_tail_mask,
+    ActiveRows, BITMAP_WORD_BITS, BITMAP_WORD_MASK, BITMAP_WORD_SHIFT, init_bitmap, set_bit,
+    validity_word, word_tail_mask,
 };
 
 /// A `PrefixFrame`-backed framed block's prefix, row offsets, and residual stage borrowed together.
@@ -35,6 +38,51 @@ pub(super) struct PrefixFramed<'a> {
     pub(super) prefix: &'a PrefixFrame,
     pub(super) row_out_offsets: &'a [u32],
     pub(super) residuals: &'a ResidualData,
+}
+
+/// Scan active rows of a `Stride8Prefix` frame 8 groups (64 rows) per output bitmap word.
+/// Calls `prepare_group(anchor_slice)` once per active 8-row group and
+/// `eval_row(&mut group_state, row_index, prefix_len)` per active row in the group.
+#[inline(always)]
+pub(super) fn scan_stride8_groups<'a, G>(
+    prefix_frame: &'a PrefixFrame,
+    prefix_lens: &[u16],
+    active_rows: ActiveRows<'_>,
+    output_bitmap: &mut [u64],
+    mut prepare_group: impl FnMut(&'a [u8]) -> G,
+    mut eval_row: impl FnMut(&mut G, usize, usize) -> bool,
+) {
+    const GROUPS_PER_WORD: usize = BITMAP_WORD_BITS / STRIDE8_ROWS;
+    let group_count = prefix_frame.anchors.count();
+    let word_count = active_rows.row_count().div_ceil(BITMAP_WORD_BITS);
+    for (word_index, out_word) in output_bitmap.iter_mut().enumerate().take(word_count) {
+        let active_word = active_rows.word(word_index);
+        if active_word == 0 {
+            continue;
+        }
+        let mut bits = 0u64;
+        let first_group = word_index * GROUPS_PER_WORD;
+        let end_group = (first_group + GROUPS_PER_WORD).min(group_count);
+        for group_index in first_group..end_group {
+            let group_shift = (group_index - first_group) * STRIDE8_ROWS;
+            let mut group_active = (active_word >> group_shift) & 0xFF;
+            if group_active == 0 {
+                continue;
+            }
+            let mut state = prepare_group(prefix_frame.anchors.slice(group_index));
+            let base_row = group_index * STRIDE8_ROWS;
+            while group_active != 0 {
+                let lane = group_active.trailing_zeros() as usize;
+                group_active &= group_active - 1;
+                let row_index = base_row + lane;
+                let prefix_len = usize::from(prefix_lens[row_index]);
+                if eval_row(&mut state, row_index, prefix_len) {
+                    bits |= 1u64 << (group_shift + lane);
+                }
+            }
+        }
+        *out_word = bits;
+    }
 }
 
 /// Evaluate `predicate` over active PFOR sparse radix exception rows (`O(|exceptions|)`, zero cost
@@ -81,7 +129,7 @@ impl FrseBlock {
         let active_rows = self.active_rows(selection_mask)?;
         init_bitmap(output_bitmap, self.row_count as usize);
         // `valid_count()` is also 0 for an empty block.
-        if self.valid_count() == 0 {
+        if self.valid_count() == 0 || (selection_mask.is_some() && active_rows.is_empty()) {
             return Ok(None);
         }
         Ok(Some(active_rows))
@@ -246,11 +294,24 @@ impl FrseBlock {
         mut matches_row: impl FnMut(usize, &[u8]) -> bool,
     ) -> bool {
         if !active_rows.is_masked() {
+            let mut cur_word = 0usize;
+            let mut cur_bits = 0u64;
             self.for_each_row_batched(row_out_offsets, |row_index, decoded| {
+                let word_index = row_index >> BITMAP_WORD_SHIFT;
+                if word_index != cur_word {
+                    if cur_bits != 0 {
+                        output_bitmap[cur_word] = cur_bits;
+                        cur_bits = 0;
+                    }
+                    cur_word = word_index;
+                }
                 if matches_row(row_index, decoded) {
-                    set_bit(output_bitmap, row_index);
+                    cur_bits |= 1u64 << (row_index & BITMAP_WORD_MASK);
                 }
             });
+            if cur_bits != 0 {
+                output_bitmap[cur_word] = cur_bits;
+            }
             return true;
         }
         let active_count = active_rows.count_ones();
@@ -258,11 +319,27 @@ impl FrseBlock {
             return true;
         }
         if active_count * 4 >= self.row_count as usize {
+            let mut cur_word = 0usize;
+            let mut cur_bits = 0u64;
+            let mut cur_active = active_rows.word(0);
             self.for_each_row_batched(row_out_offsets, |row_index, decoded| {
-                if active_rows.contains(row_index) && matches_row(row_index, decoded) {
-                    set_bit(output_bitmap, row_index);
+                let word_index = row_index >> BITMAP_WORD_SHIFT;
+                if word_index != cur_word {
+                    if cur_bits != 0 {
+                        output_bitmap[cur_word] = cur_bits;
+                        cur_bits = 0;
+                    }
+                    cur_word = word_index;
+                    cur_active = active_rows.word(word_index);
+                }
+                let bit_mask = 1u64 << (row_index & BITMAP_WORD_MASK);
+                if (cur_active & bit_mask) != 0 && matches_row(row_index, decoded) {
+                    cur_bits |= bit_mask;
                 }
             });
+            if cur_bits != 0 {
+                output_bitmap[cur_word] = cur_bits;
+            }
             return true;
         }
         false

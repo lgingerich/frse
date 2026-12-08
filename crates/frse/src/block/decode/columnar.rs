@@ -15,7 +15,9 @@ use super::framed::{
     Stride8CursorGeneral, decode_framed, dispatch_prefix_cursor, dispatch_residual_decoder,
 };
 use super::whole_dictionary::decode_whole_dictionary_simd;
-use super::{WholeDictionaryRows, copy_padded_slice, copy_repeated_slice, split_quarters};
+use super::{
+    WholeDictionaryRows, copy_padded_slice, copy_repeated_slice, ensure_decode_buf, split_quarters,
+};
 use crate::codecs::mini_block::{
     GroupKind, MINI_BLOCK_ROW_MASK, MINI_BLOCK_ROW_SHIFT, MINI_BLOCK_ROWS, group_row_count,
 };
@@ -144,9 +146,7 @@ impl FrseBlock {
                     detail: "decoded byte length exceeds u32::MAX",
                 });
             };
-            if output.len() < needed {
-                output.resize(needed, 0);
-            }
+            ensure_decode_buf(output, needed);
             decode_framed(
                 prefix,
                 row_out_offsets,
@@ -231,19 +231,13 @@ impl FrseBlock {
                     group_out_offsets,
                     row_count: self.row_count,
                 };
-                if decode_whole_dictionary_indices(
+                decode_whole_dictionary_indices(
                     rows,
                     indices,
                     output,
                     row_offsets,
                     scratch.as_deref_mut(),
-                )? {
-                    self.decode_all_impl(
-                        output,
-                        row_offsets,
-                        scratch.map(|slot| &mut slot.prefix_decode),
-                    );
-                }
+                )?;
             }
             BlockData::Framed {
                 prefix,
@@ -256,14 +250,8 @@ impl FrseBlock {
                     residuals,
                     row_count: self.row_count,
                 };
-                let staged = scratch.as_deref_mut().map(|slot| &mut slot.staged_offsets);
-                if decode_framed_indices(framed, indices, output, row_offsets, staged)? {
-                    self.decode_all_impl(
-                        output,
-                        row_offsets,
-                        scratch.map(|slot| &mut slot.prefix_decode),
-                    );
-                }
+                let staged = scratch.map(|slot| &mut slot.staged_offsets);
+                decode_framed_indices(framed, indices, output, row_offsets, staged)?;
             }
         }
         Ok(())
@@ -440,11 +428,9 @@ fn decode_whole_dictionary_range(
 
     // Cannot overflow: the range total is at most `u32::MAX` bytes (`config.rs`).
     let needed = total + DECODE_BUFFER_PADDING as usize;
-    if out.len() < needed {
-        out.resize(needed, 0);
-    }
-
-    row_offsets.resize(range_row_count + 1, 0);
+    ensure_decode_buf(out, needed);
+    ensure_decode_buf(row_offsets, range_row_count + 1);
+    row_offsets.truncate(range_row_count + 1);
     let first_full_group = range.start.div_ceil(MINI_BLOCK_ROWS);
     let last_full_group = range.end >> MINI_BLOCK_ROW_SHIFT;
     let write_offset = if first_full_group < last_full_group {
@@ -524,8 +510,7 @@ fn decode_whole_dictionary_range_simd(
     write_offset
 }
 
-/// Lean single-stream range decode for small `WholeDictionary` ranges (`< 8` interior full
-/// groups).
+/// Lean single-stream range decode for `WholeDictionary` ranges with no interior full groups.
 fn decode_whole_dictionary_range_linear(
     rows: WholeDictionaryRows<'_>,
     range: Range<usize>,
@@ -608,8 +593,9 @@ fn decode_whole_dictionary_group_slice(
     write_offset
 }
 
-/// Decoded byte length of the `WholeDictionary` rows in `range`: full groups read
-/// `group_out_offsets`, partial groups sum their rows' anchor lengths.
+/// Decoded byte length of the `WholeDictionary` rows in `range`: interior full groups read
+/// `group_out_offsets` in `O(1)`, and at most two partial edge groups sum their rows' anchor
+/// lengths.
 fn decode_whole_dictionary_range_total(
     rows: WholeDictionaryRows<'_>,
     range: Range<usize>,
@@ -622,29 +608,50 @@ fn decode_whole_dictionary_range_total(
         ..
     } = rows;
     let row_count = rows.row_count as usize;
-    let mut total = 0usize;
-    let mut row_offset = range.start;
-    while row_offset < range.end {
-        let group_index = row_offset >> MINI_BLOCK_ROW_SHIFT;
-        let lane = row_offset & MINI_BLOCK_ROW_MASK;
+    let mut sum_partial = |group_index: usize, lane: usize, take: usize| -> usize {
         let group_len = (row_count - (group_index << MINI_BLOCK_ROW_SHIFT)).min(MINI_BLOCK_ROWS);
-        let take = (group_len - lane).min(range.end - row_offset);
-        if lane == 0 && take == group_len {
-            total += (group_out_offsets[group_index + 1] - group_out_offsets[group_index]) as usize;
-        } else {
-            match ids.group_kind(group_index) {
-                GroupKind::Constant(constant_id) => {
-                    total += anchors.len_of(constant_id as usize) * take;
-                }
-                kind @ (GroupKind::Packed | GroupKind::Sparse { .. }) => {
-                    ids.unpack_group_ids(group_index, group_len, kind, group_ids);
-                    for &anchor_id in &group_ids[lane..lane + take] {
-                        total += anchors.len_of(anchor_id as usize);
-                    }
-                }
+        match ids.group_kind(group_index) {
+            GroupKind::Constant(constant_id) => anchors.len_of(constant_id as usize) * take,
+            kind @ (GroupKind::Packed | GroupKind::Sparse { .. }) => {
+                ids.unpack_group_ids(group_index, group_len, kind, group_ids);
+                group_ids[lane..lane + take]
+                    .iter()
+                    .map(|&anchor_id| anchors.len_of(anchor_id as usize))
+                    .sum()
             }
         }
-        row_offset += take;
+    };
+    let first_group = range.start >> MINI_BLOCK_ROW_SHIFT;
+    let first_lane = range.start & MINI_BLOCK_ROW_MASK;
+    let first_group_len = (row_count - (first_group << MINI_BLOCK_ROW_SHIFT)).min(MINI_BLOCK_ROWS);
+    // Single-group range (partial or full).
+    if range.end <= (first_group << MINI_BLOCK_ROW_SHIFT) + first_group_len {
+        let take = range.len();
+        return if first_lane == 0 && take == first_group_len {
+            (group_out_offsets[first_group + 1] - group_out_offsets[first_group]) as usize
+        } else {
+            sum_partial(first_group, first_lane, take)
+        };
+    }
+    let mut total = 0usize;
+    let first_full_group = if first_lane == 0 {
+        first_group
+    } else {
+        total += sum_partial(first_group, first_lane, first_group_len - first_lane);
+        first_group + 1
+    };
+    let last_group = (range.end - 1) >> MINI_BLOCK_ROW_SHIFT;
+    let last_group_len = (row_count - (last_group << MINI_BLOCK_ROW_SHIFT)).min(MINI_BLOCK_ROWS);
+    let last_take = range.end - (last_group << MINI_BLOCK_ROW_SHIFT);
+    let last_full_group = if last_take == last_group_len {
+        last_group + 1
+    } else {
+        total += sum_partial(last_group, 0, last_take);
+        last_group
+    };
+    if first_full_group < last_full_group {
+        total +=
+            (group_out_offsets[last_full_group] - group_out_offsets[first_full_group]) as usize;
     }
     total
 }
@@ -734,13 +741,13 @@ fn with_u32_scratch<R>(
 
 /// Run `build` against `row_offsets` directly when empty (clearing on error so it stays
 /// untouched), or against a reusable scratch buffer when `row_offsets` already holds caller data
-/// (copying into `row_offsets` only after validation succeeds and `is_identity` is false).
+/// (copying into `row_offsets` only after validation succeeds).
 fn with_transactional_offsets(
     row_offsets: &mut Vec<u32>,
     explicit: Option<&mut Vec<u32>>,
     scratch_slot: impl FnOnce(&QueryScratch) -> &Cell<Vec<u32>>,
-    build: impl FnOnce(&mut Vec<u32>) -> Result<bool, CodecError>,
-) -> Result<bool, CodecError> {
+    build: impl FnOnce(&mut Vec<u32>) -> Result<(), CodecError>,
+) -> Result<(), CodecError> {
     if row_offsets.is_empty() {
         let result = build(row_offsets);
         if result.is_err() {
@@ -749,25 +756,22 @@ fn with_transactional_offsets(
         return result;
     }
     with_u32_scratch(explicit, scratch_slot, |staged| {
-        let is_identity = build(staged)?;
-        if !is_identity {
-            row_offsets.clear();
-            row_offsets.extend_from_slice(staged);
-        }
-        Ok(is_identity)
+        build(staged)?;
+        row_offsets.clear();
+        row_offsets.extend_from_slice(staged);
+        Ok(())
     })
 }
 
 /// Gather-decode `indices` for a `WholeDictionary` block, resolving `ids.get` once per row and
 /// building `row_offsets` during the single validation/length pass.
-/// Returns `Ok(true)` if `indices` is the identity `0..row_count` (caller runs `decode_all`).
 fn decode_whole_dictionary_indices(
     rows: WholeDictionaryRows<'_>,
     indices: &[u32],
     output: &mut Vec<u8>,
     row_offsets: &mut Vec<u32>,
     scratch: Option<&mut CodecScratch>,
-) -> Result<bool, CodecError> {
+) -> Result<(), CodecError> {
     let WholeDictionaryRows {
         anchors,
         ids,
@@ -787,7 +791,7 @@ fn decode_whole_dictionary_indices(
         |resolved_ids| {
             resolved_ids.clear();
             resolved_ids.reserve(indices.len());
-            let is_identity = with_transactional_offsets(
+            with_transactional_offsets(
                 row_offsets,
                 staged_scratch,
                 |tls| &tls.anchor_state,
@@ -796,12 +800,10 @@ fn decode_whole_dictionary_indices(
                     offsets.reserve(indices.len() + 1);
                     offsets.push(0);
                     let mut total_u64 = 0u64;
-                    let mut is_identity = indices.len() == row_count as usize;
-                    for (pos, &row_u32) in indices.iter().enumerate() {
+                    for &row_u32 in indices {
                         if row_u32 >= row_count {
                             return Err(RowError::id_out_of_bounds(row_u32).into());
                         }
-                        is_identity &= row_u32 as usize == pos;
                         let anchor_id = ids.get(row_u32 as usize);
                         resolved_ids.push(anchor_id);
                         total_u64 += anchors.len_of(anchor_id as usize) as u64;
@@ -812,67 +814,91 @@ fn decode_whole_dictionary_indices(
                         };
                         offsets.push(running_offset);
                     }
-                    Ok(is_identity)
+                    Ok(())
                 },
             )?;
-            if is_identity {
-                return Ok(true);
-            }
             let total = *row_offsets
                 .last()
                 .expect("decode_whole_dictionary_indices pushes leading 0")
                 as usize;
             if total == 0 {
                 output.clear();
-                return Ok(false);
+                return Ok(());
             }
             let needed = total + DECODE_BUFFER_PADDING as usize;
-            if output.len() < needed {
-                output.resize(needed, 0);
-            }
-            copy_whole_dictionary_resolved_ids(anchors, resolved_ids, output, total);
+            ensure_decode_buf(output, needed);
+            let written =
+                copy_whole_dictionary_resolved_ids::<false, _>(anchors, resolved_ids, output);
+            assert_eq!(
+                written, total,
+                "whole-dictionary indices copy writes exactly the bytes counted in pass 1"
+            );
             output.truncate(total);
-            Ok(false)
+            Ok(())
         },
     )
 }
 
-fn copy_whole_dictionary_resolved_ids<O>(
+/// Copy `resolved_ids` from `anchors` into `out`.
+///
+/// When `COALESCE_RUNS` is `true` (used by `decode_mask`, where filter masks often select runs of
+/// identical IDs), coalesces consecutive identical anchor IDs with doubling-memcpy
+/// [`copy_repeated_slice`]. When `false` (used by `decode_indices`, where gathered rows rarely
+/// repeat consecutively), avoids the extra per-row run-detection branch.
+fn copy_whole_dictionary_resolved_ids<const COALESCE_RUNS: bool, O>(
     anchors: &crate::block::AnchorTable<O>,
     resolved_ids: &[u32],
-    output: &mut [u8],
-    total: usize,
-) {
+    out: &mut [u8],
+) -> usize {
     let mut write_offset = 0usize;
-    for &anchor_id in resolved_ids {
+    if !COALESCE_RUNS {
+        for &anchor_id in resolved_ids {
+            let anchor_start = anchors.byte_offsets[anchor_id as usize] as usize;
+            let len = anchors.byte_offsets[anchor_id as usize + 1] as usize - anchor_start;
+            if len > 0 {
+                copy_padded_slice(&anchors.data[anchor_start..], len, &mut out[write_offset..]);
+                write_offset += len;
+            }
+        }
+        return write_offset;
+    }
+    let mut index = 0usize;
+    while index < resolved_ids.len() {
+        let anchor_id = resolved_ids[index];
+        let mut run_end = index + 1;
+        while run_end < resolved_ids.len() && resolved_ids[run_end] == anchor_id {
+            run_end += 1;
+        }
+        let run_len = run_end - index;
         let anchor_start = anchors.byte_offsets[anchor_id as usize] as usize;
         let len = anchors.byte_offsets[anchor_id as usize + 1] as usize - anchor_start;
         if len > 0 {
-            copy_padded_slice(
-                &anchors.data[anchor_start..],
-                len,
-                &mut output[write_offset..],
-            );
-            write_offset += len;
+            if run_len == 1 {
+                copy_padded_slice(&anchors.data[anchor_start..], len, &mut out[write_offset..]);
+                write_offset += len;
+            } else {
+                write_offset += copy_repeated_slice(
+                    &anchors.data[anchor_start..anchor_start + len],
+                    run_len,
+                    &mut out[write_offset..],
+                );
+            }
         }
+        index = run_end;
     }
-    assert_eq!(
-        write_offset, total,
-        "whole-dictionary indices copy writes exactly the bytes counted in pass 1"
-    );
+    write_offset
 }
 
 /// Gather-decode `indices` for a `Framed` block, building `row_offsets` during the single
-/// validation/length pass. Returns `Ok(true)` if `indices` is the identity `0..row_count`
-/// (caller runs `decode_all`).
+/// validation/length pass.
 fn decode_framed_indices(
     framed: FramedRows<'_>,
     indices: &[u32],
     output: &mut Vec<u8>,
     row_offsets: &mut Vec<u32>,
     staged_scratch: Option<&mut Vec<u32>>,
-) -> Result<bool, CodecError> {
-    let is_identity = with_transactional_offsets(
+) -> Result<(), CodecError> {
+    with_transactional_offsets(
         row_offsets,
         staged_scratch,
         |scratch| &scratch.batch_offsets,
@@ -881,12 +907,10 @@ fn decode_framed_indices(
             offsets.reserve(indices.len() + 1);
             offsets.push(0);
             let mut total_u64 = 0u64;
-            let mut is_identity = indices.len() == framed.row_count as usize;
-            for (pos, &row_u32) in indices.iter().enumerate() {
+            for &row_u32 in indices {
                 if row_u32 >= framed.row_count {
                     return Err(RowError::id_out_of_bounds(row_u32).into());
                 }
-                is_identity &= row_u32 as usize == pos;
                 total_u64 += row_len(framed.row_out_offsets, row_u32 as usize) as u64;
                 let Ok(running_offset) = u32::try_from(total_u64) else {
                     return Err(CodecError::OffsetOverflow {
@@ -895,23 +919,18 @@ fn decode_framed_indices(
                 };
                 offsets.push(running_offset);
             }
-            Ok(is_identity)
+            Ok(())
         },
     )?;
-    if is_identity {
-        return Ok(true);
-    }
     let total = *row_offsets
         .last()
         .expect("decode_framed_indices pushes leading 0") as usize;
     if total == 0 {
         output.clear();
-        return Ok(false);
+        return Ok(());
     }
     let needed = total + DECODE_BUFFER_PADDING as usize;
-    if output.len() < needed {
-        output.resize(needed, 0);
-    }
+    ensure_decode_buf(output, needed);
     decode_framed_indices_bytes(
         framed.prefix,
         framed.row_out_offsets,
@@ -921,7 +940,7 @@ fn decode_framed_indices(
         output,
     );
     output.truncate(total);
-    Ok(false)
+    Ok(())
 }
 
 /// Bitmap-native gather for a `Framed` block: builds `row_offsets` and a scratch index list in
@@ -971,9 +990,7 @@ fn decode_framed_mask(
                 return;
             }
             let needed = total + DECODE_BUFFER_PADDING as usize;
-            if output.len() < needed {
-                output.resize(needed, 0);
-            }
+            ensure_decode_buf(output, needed);
             decode_framed_indices_bytes(
                 framed.prefix,
                 framed.row_out_offsets,
@@ -1257,10 +1274,9 @@ fn decode_whole_dictionary_mask(
                 return;
             }
             let needed = total + DECODE_BUFFER_PADDING as usize;
-            if out.len() < needed {
-                out.resize(needed, 0);
-            }
-            let written = whole_dictionary_mask_copy(rows.anchors, resolved_ids, out);
+            ensure_decode_buf(out, needed);
+            let written =
+                copy_whole_dictionary_resolved_ids::<true, _>(rows.anchors, resolved_ids, out);
             assert_eq!(
                 written, total,
                 "mask pass 2 writes exactly the bytes pass 1 counted"
@@ -1383,39 +1399,6 @@ fn push_repeated_mask_id(
         row_offsets.push(running_offset);
     }
     running_offset
-}
-
-fn whole_dictionary_mask_copy(
-    anchors: &AnchorTable<Sorted>,
-    resolved_ids: &[u32],
-    out: &mut [u8],
-) -> usize {
-    let mut write_offset = 0usize;
-    let mut index = 0usize;
-    while index < resolved_ids.len() {
-        let anchor_id = resolved_ids[index];
-        let mut run_end = index + 1;
-        while run_end < resolved_ids.len() && resolved_ids[run_end] == anchor_id {
-            run_end += 1;
-        }
-        let run_len = run_end - index;
-        let anchor_start = anchors.byte_offsets[anchor_id as usize] as usize;
-        let len = anchors.byte_offsets[anchor_id as usize + 1] as usize - anchor_start;
-        if len > 0 {
-            if run_len == 1 {
-                copy_padded_slice(&anchors.data[anchor_start..], len, &mut out[write_offset..]);
-                write_offset += len;
-            } else {
-                write_offset += copy_repeated_slice(
-                    &anchors.data[anchor_start..anchor_start + len],
-                    run_len,
-                    &mut out[write_offset..],
-                );
-            }
-        }
-        index = run_end;
-    }
-    write_offset
 }
 
 #[cfg(test)]

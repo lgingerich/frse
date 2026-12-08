@@ -43,7 +43,7 @@ const _: () = assert!(PREFIX_SCRATCH_CAPACITY > 2 * DECODE_BUFFER_PADDING as usi
 
 /// Decode `row_range` of a `BlockData::Framed` block into `out` (starting at byte 0 for
 /// `row_range.start`), performing at most one SIMD runtime dispatch per call.
-pub(super) fn decode_framed(
+pub(in crate::block) fn decode_framed(
     prefix: Option<&PrefixFrame>,
     row_out_offsets: &[u32],
     residuals: &ResidualData,
@@ -1832,10 +1832,10 @@ fn decode_symbol_tokens<S: Simd>(
     } else {
         match symbol_table.width() {
             SymbolWidth::U8 => {
-                symbol_table.finish_u8_safe(&payload[token_start..token_end], target, 0)
+                symbol_table.finish_u8_quarter(simd, &payload[token_start..token_end], target, 0);
             }
             SymbolWidth::U12 => {
-                symbol_table.finish_u12_safe(payload, token_start..token_end, target, 0)
+                symbol_table.finish_u12_quarter(simd, payload, token_start..token_end, target, 0);
             }
         }
     }

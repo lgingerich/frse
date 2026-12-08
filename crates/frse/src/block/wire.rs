@@ -424,8 +424,7 @@ pub(super) fn validate_borrowed_validity(
             });
         }
     }
-    let valid_ones: usize = raw.iter().map(|byte| byte.count_ones() as usize).sum();
-    let null_count = row_count - valid_ones;
+    let null_count = crate::util::bitmap::count_null_bits(raw, narrow(row_count)) as usize;
     if null_count == 0 {
         return Err(CodecError::CorruptBlock {
             detail: "EXT_HAS_NULLS flag set on block with zero NULL rows",
@@ -846,6 +845,28 @@ impl RadixWireHeader {
             ResidualMode::Empty | ResidualMode::Symbol | ResidualMode::Raw => Ok(Self::None),
         }
     }
+}
+
+/// Validate and skip a radix residual wire header (`Alphabet16` / `SkeletonTemplate` /
+/// `Alphabet64`) without allocating decoded lookup tables.
+pub(super) fn skip_radix_wire_header(
+    reader: &mut WireReader<'_>,
+    mode: ResidualMode,
+) -> Result<(), CodecError> {
+    match mode {
+        ResidualMode::Nibble16 => {
+            let _ = Alphabet16::read_wire_mask(reader)?;
+        }
+        ResidualMode::SkeletonNibble16 => {
+            let _ = Alphabet16::read_wire_mask(reader)?;
+            SkeletonTemplate::skip_wire(reader)?;
+        }
+        ResidualMode::Radix64 => {
+            let _ = Alphabet64::read_wire_mask(reader)?;
+        }
+        ResidualMode::Empty | ResidualMode::Symbol | ResidualMode::Raw => {}
+    }
+    Ok(())
 }
 
 /// Residual codec metadata parsed ahead of the framed body: the block's symbol dictionary (own or
@@ -1957,20 +1978,23 @@ fn read_unsorted_anchor_table<S: IntegrityChecked>(
     ))
 }
 
-/// Reject an anchor count that does not fit the block's anchor mode and row count.
-fn read_anchor_table_check_count<S: IntegrityChecked>(
-    header: &ParsedHeader<'_, S>,
+/// Reject an anchor count that does not fit `anchor_mode`, `anchor_front_coded`, and `row_count`.
+/// Shared by both [`FrseBlock::from_bytes`] and [`super::FrseBlockRef`] so wire validation rules
+/// live in one place.
+pub(super) fn check_anchor_count(
+    anchor_mode: AnchorMode,
+    anchor_front_coded: bool,
+    row_count: usize,
     anchor_count: usize,
 ) -> Result<(), CodecError> {
-    let row_count = header.row_count as usize;
-    match header.flags.anchor_mode {
+    match anchor_mode {
         AnchorMode::WholeDictionary => {
             if row_count > 0 && anchor_count == 0 {
                 return Err(CodecError::CorruptBlock {
                     detail: "WholeDictionary block has rows but zero anchors",
                 });
             }
-            if header.anchor_front_coded && anchor_count < 2 {
+            if anchor_front_coded && anchor_count < 2 {
                 return Err(CodecError::CorruptBlock {
                     detail: "front-coded anchor table requires at least 2 anchors",
                 });
@@ -1993,6 +2017,19 @@ fn read_anchor_table_check_count<S: IntegrityChecked>(
         AnchorMode::Direct => unreachable!("from_bytes reads no anchor table for Direct blocks"),
     }
     Ok(())
+}
+
+/// Reject an anchor count that does not fit the block's anchor mode and row count.
+fn read_anchor_table_check_count<S: IntegrityChecked>(
+    header: &ParsedHeader<'_, S>,
+    anchor_count: usize,
+) -> Result<(), CodecError> {
+    check_anchor_count(
+        header.flags.anchor_mode,
+        header.anchor_front_coded,
+        header.row_count as usize,
+        anchor_count,
+    )
 }
 
 /// Lockstep O(1)-per-row helper advancing `exception_cursor` over sorted
@@ -2351,7 +2388,7 @@ fn build_validated_residuals(
                 unreachable!("Radix64 always parses Alphabet64 header")
             };
             let byte_offsets = expect_offsets(optional_offsets);
-            RadixResidual::Radix64(build_validated_packed_residual(
+            RadixResidual::Radix64(build_validated_radix64_residual(
                 layout,
                 alphabet,
                 byte_offsets,
@@ -2449,14 +2486,14 @@ fn build_validated_nibble16_residual(
 }
 
 /// Validate every `Radix64` row's digits and padding, then build the residual.
-fn build_validated_packed_residual<A: PackedAlphabet>(
+fn build_validated_radix64_residual(
     layout: FramedLayout<'_>,
-    alphabet: Box<A>,
+    alphabet: Box<Alphabet64>,
     byte_offsets: Vec<u32>,
     exceptions: Option<Box<RadixExceptions>>,
     raw_payload: &[u8],
     detail: &'static str,
-) -> Result<PackedResidual<A>, CodecError> {
+) -> Result<PackedResidual<Alphabet64>, CodecError> {
     let digits = alphabet.canonical_digits();
     validate_radix_rows(
         layout,

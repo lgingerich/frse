@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use super::index::{PhraseIndex, read_le_prefix8};
+use super::index::PhraseIndex;
 use super::train::{SymbolScratchSlot, with_symbol_scratch};
 use super::{SymbolTable, SymbolWidth};
 use crate::util::input::RowSource;
@@ -399,51 +399,19 @@ impl SymbolEncoder {
 
     #[inline(always)]
     fn match_fast8(&self, source: &[u8], position: usize, short2: &[u16]) -> (usize, u16) {
-        let word = u64::from_le_bytes([
-            source[position],
-            source[position + 1],
-            source[position + 2],
-            source[position + 3],
-            source[position + 4],
-            source[position + 5],
-            source[position + 6],
-            source[position + 7],
-        ]);
-        if let Some(hit) =
-            self.index
-                .match_fast8(word, source, position, &self.symbol_table.table16[..])
-        {
-            return hit;
-        }
-        let pair_code = short2[(word & 0xFFFF) as usize];
-        if pair_code != u16::MAX {
-            return (2, pair_code);
-        }
-        (1, self.single[(word & 0xFF) as usize])
+        self.index.match_fast8_lut(
+            source,
+            position,
+            &self.symbol_table.table16[..],
+            &self.single,
+            short2,
+        )
     }
 
     #[inline(always)]
     fn match_tail(&self, source: &[u8], position: usize, short2: &[u16]) -> (usize, u16) {
-        let remaining = source.len() - position;
-        if remaining >= 3 {
-            let word = read_le_prefix8(&source[position..]);
-            if let Some(hit) = self.index.match_tail(word, remaining) {
-                return hit;
-            }
-            let pair_code = short2[(word & 0xFFFF) as usize];
-            if pair_code != u16::MAX {
-                return (2, pair_code);
-            }
-        } else if remaining == 2 {
-            let key = usize::from(source[position]) | (usize::from(source[position + 1]) << 8);
-            let pair_code = short2[key];
-            if pair_code != u16::MAX {
-                return (2, pair_code);
-            }
-        } else {
-            // One byte left: only a single-byte code fits.
-        }
-        (1, self.single[usize::from(source[position])])
+        self.index
+            .match_tail_lut(source, position, &self.single, short2)
     }
 }
 

@@ -1,0 +1,1603 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>FRSE Interactive Deep-Dive Walkthrough</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --c-fg: var(--foreground, #18181b);
+  --c-muted: var(--muted-foreground, #71717a);
+  --c-card: var(--card, #f4f4f5);
+  --c-sec: var(--secondary, #e4e4e7);
+  --c-border: var(--border, #d4d4d8);
+  --c-code: var(--code-background, #1e1e24);
+  --c-primary: var(--primary, #2563eb);
+  --c-primary-fg: var(--primary-foreground, #ffffff);
+  --c-accent: var(--accent, #7c3aed);
+  --c-accent-surf: var(--accent-surface, rgba(124, 58, 237, 0.12));
+  --c-success: var(--success, #16a34a);
+  --c-warning: var(--warning, #d97706);
+  --c-warning-surf: var(--warning-surface, rgba(217, 119, 6, 0.12));
+  --c-danger: var(--destructive, #dc2626);
+  --c-danger-surf: var(--destructive-surface, rgba(220, 38, 38, 0.12));
+  --c-info: var(--info, #0284c7);
+  --c-ch1: var(--chart-1, #2563eb);
+  --c-ch2: var(--chart-2, #16a34a);
+  --c-ch3: var(--chart-3, #d97706);
+  --c-ch4: var(--chart-4, #7c3aed);
+  --c-ch5: var(--chart-5, #db2777);
+  --c-ch6: var(--chart-6, #0891b2);
+  --rad: var(--radius, 8px);
+  --f-sans: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif);
+  --f-mono: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace);
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --c-fg: var(--foreground, #f4f4f5);
+    --c-muted: var(--muted-foreground, #a1a1aa);
+    --c-card: var(--card, #1c1c22);
+    --c-sec: var(--secondary, #27272f);
+    --c-border: var(--border, #3f3f46);
+    --c-code: var(--code-background, #121216);
+    --c-primary: var(--primary, #60a5fa);
+    --c-primary-fg: var(--primary-foreground, #09090b);
+    --c-accent: var(--accent, #a78bfa);
+    --c-success: var(--success, #4ade80);
+    --c-warning: var(--warning, #fbbf24);
+    --c-danger: var(--destructive, #f87171);
+    --c-info: var(--info, #38bdf8);
+  }
+}
+
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  font-family: var(--f-sans);
+  color: var(--c-fg);
+  font-size: 14px;
+  line-height: 1.55;
+}
+
+.app {
+  max-width: 1020px;
+  margin: 0 auto;
+}
+
+/* Navigation strip */
+.nav-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 14px;
+}
+.nav-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.brand {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+.brand-name {
+  font-weight: 700;
+  font-size: 16px;
+  letter-spacing: -0.02em;
+}
+.brand-sub {
+  font-size: 12px;
+  color: var(--c-muted);
+}
+.progress-pill {
+  font-family: var(--f-mono);
+  font-size: 11px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: var(--c-sec);
+  color: var(--c-muted);
+  border: 1px solid var(--c-border);
+}
+
+.tabs {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 6px;
+}
+@media (max-width: 520px) {
+  .tabs { grid-template-columns: repeat(2, 1fr); }
+}
+.tab-btn {
+  appearance: none;
+  border: 1px solid var(--c-border);
+  background: var(--c-card);
+  color: var(--c-muted);
+  border-radius: var(--rad);
+  padding: 7px 9px;
+  text-align: left;
+  cursor: pointer;
+  font-family: var(--f-sans);
+  font-size: 12px;
+  line-height: 1.25;
+  transition: border-color 0.15s, color 0.15s, background 0.15s;
+}
+.tab-btn:hover {
+  border-color: var(--c-primary);
+  color: var(--c-fg);
+}
+.tab-btn.active {
+  border-color: var(--c-primary);
+  background: var(--c-sec);
+  color: var(--c-fg);
+  font-weight: 600;
+  box-shadow: inset 0 0 0 1px var(--c-primary);
+}
+.tab-num {
+  display: block;
+  font-family: var(--f-mono);
+  font-size: 10px;
+  color: var(--c-primary);
+  margin-bottom: 2px;
+}
+
+/* Chapter layout */
+.chapter { display: none; }
+.chapter.active { display: block; }
+
+.ch-head {
+  margin-bottom: 12px;
+}
+.ch-kicker {
+  font-family: var(--f-mono);
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--c-primary);
+  margin-bottom: 2px;
+}
+.ch-title {
+  margin: 0 0 4px 0;
+  font-size: 19px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+.ch-lead {
+  margin: 0;
+  color: var(--c-muted);
+  font-size: 13.5px;
+}
+
+/* Cards & callouts */
+.box {
+  background: var(--c-card);
+  border: 1px solid var(--c-border);
+  border-radius: var(--rad);
+  padding: 16px;
+  margin-bottom: 12px;
+}
+.box h3 {
+  margin: 0 0 8px 0;
+  font-size: 14.5px;
+  font-weight: 650;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.box p { margin: 0 0 8px 0; }
+.box p:last-child { margin-bottom: 0; }
+
+.why-box {
+  background: var(--c-accent-surf);
+  border: 1px solid var(--c-border);
+  border-left: 3px solid var(--c-accent);
+  border-radius: var(--rad);
+  padding: 12px 14px;
+  margin: 10px 0;
+  font-size: 13px;
+}
+.why-box strong.why-label {
+  color: var(--c-accent);
+  font-family: var(--f-mono);
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  display: block;
+  margin-bottom: 3px;
+}
+
+.warn-box {
+  background: var(--c-warning-surf);
+  border: 1px solid var(--c-border);
+  border-left: 3px solid var(--c-warning);
+  border-radius: var(--rad);
+  padding: 11px 14px;
+  margin: 10px 0;
+  font-size: 13px;
+}
+
+/* Controls & buttons */
+.ctrl-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  margin-bottom: 10px;
+}
+.btn {
+  appearance: none;
+  border: 1px solid var(--c-border);
+  background: var(--c-sec);
+  color: var(--c-fg);
+  border-radius: var(--rad);
+  padding: 5px 11px;
+  font-size: 12px;
+  font-family: var(--f-sans);
+  font-weight: 500;
+  cursor: pointer;
+  transition: border-color 0.12s, background 0.12s;
+}
+.btn:hover { border-color: var(--c-primary); }
+.btn.active, .btn.primary {
+  background: var(--c-primary);
+  color: var(--c-primary-fg);
+  border-color: var(--c-primary);
+}
+.btn.sm { padding: 3px 8px; font-size: 11.5px; }
+
+input[type="text"], textarea, select {
+  background: var(--c-code);
+  color: var(--c-fg);
+  border: 1px solid var(--c-border);
+  border-radius: var(--rad);
+  padding: 6px 9px;
+  font-family: var(--f-mono);
+  font-size: 12px;
+}
+input[type="text"]:focus, textarea:focus {
+  outline: 2px solid var(--c-primary);
+  outline-offset: -1px;
+}
+
+/* Tables & Grids */
+.grid-2 {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(270px, 1fr));
+  gap: 10px;
+}
+.grid-3 {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(195px, 1fr));
+  gap: 8px;
+}
+.grid-4 {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
+  gap: 8px;
+}
+
+.mini-card {
+  background: var(--c-sec);
+  border: 1px solid var(--c-border);
+  border-radius: var(--rad);
+  padding: 10px 12px;
+}
+.mini-card .k {
+  font-family: var(--f-mono);
+  font-size: 10.5px;
+  color: var(--c-muted);
+  text-transform: uppercase;
+}
+.mini-card .v {
+  font-family: var(--f-mono);
+  font-size: 16px;
+  font-weight: 700;
+  margin-top: 2px;
+}
+.mini-card .s {
+  font-size: 11.5px;
+  color: var(--c-muted);
+  margin-top: 2px;
+}
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+}
+th, td {
+  text-align: left;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--c-border);
+}
+th {
+  font-family: var(--f-mono);
+  font-size: 11px;
+  color: var(--c-muted);
+  font-weight: 600;
+}
+tr:last-child td { border-bottom: none; }
+.num { text-align: right; font-family: var(--f-mono); }
+
+.mono { font-family: var(--f-mono); font-size: 12px; }
+code {
+  font-family: var(--f-mono);
+  font-size: 12px;
+  background: var(--c-sec);
+  padding: 1px 5px;
+  border-radius: 4px;
+}
+pre.code {
+  background: var(--c-code);
+  border: 1px solid var(--c-border);
+  border-radius: var(--rad);
+  padding: 10px 12px;
+  font-family: var(--f-mono);
+  font-size: 11.5px;
+  overflow-x: auto;
+  margin: 8px 0;
+  line-height: 1.45;
+  color: var(--c-fg);
+}
+
+.badge {
+  display: inline-block;
+  white-space: nowrap;
+  font-family: var(--f-mono);
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--c-border);
+  background: var(--c-sec);
+}
+.badge.good { color: var(--c-success); border-color: var(--c-success); }
+.badge.warn { color: var(--c-warning); border-color: var(--c-warning); }
+.badge.bad  { color: var(--c-danger);  border-color: var(--c-danger); }
+.badge.info { color: var(--c-info);    border-color: var(--c-info); }
+
+/* Visual byte cells */
+.byte-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px;
+  margin: 6px 0;
+}
+.bcell {
+  font-family: var(--f-mono);
+  font-size: 11px;
+  min-width: 24px;
+  height: 26px;
+  padding: 0 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 4px;
+  border: 1px solid var(--c-border);
+  background: var(--c-sec);
+}
+.bcell.anchor { border-color: var(--c-ch1); color: var(--c-ch1); font-weight: 600; }
+.bcell.res    { border-color: var(--c-ch2); color: var(--c-ch2); }
+.bcell.const  { border-color: var(--c-ch3); background: var(--c-warning-surf); color: var(--c-warning); font-weight: 700; }
+.bcell.var    { border-color: var(--c-ch4); color: var(--c-ch4); }
+.bcell.exc    { border-color: var(--c-danger); background: var(--c-danger-surf); color: var(--c-danger); font-weight: 700; }
+.bcell.zero   { opacity: 0.45; }
+.bcell.hit    { border-color: var(--c-success); background: rgba(22, 163, 74, 0.18); color: var(--c-success); font-weight: 700; }
+
+/* Bar charts */
+.bar-row {
+  display: grid;
+  grid-template-columns: 128px 1fr 68px;
+  align-items: center;
+  gap: 8px;
+  margin: 5px 0;
+  font-size: 12px;
+}
+.bar-track {
+  height: 16px;
+  background: var(--c-sec);
+  border-radius: 4px;
+  overflow: hidden;
+  border: 1px solid var(--c-border);
+}
+.bar-fill {
+  height: 100%;
+  border-radius: 3px;
+  transition: width 0.25s ease;
+}
+
+/* MiniBlock 64-row grid */
+.mb-grid {
+  display: grid;
+  grid-template-columns: repeat(16, 1fr);
+  gap: 3px;
+  margin: 8px 0;
+}
+.mb-cell {
+  aspect-ratio: 1.3;
+  border-radius: 4px;
+  border: 1px solid var(--c-border);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-family: var(--f-mono);
+  font-size: 10px;
+  cursor: pointer;
+  user-select: none;
+  transition: transform 0.08s;
+}
+.mb-cell:hover { transform: scale(1.08); border-color: var(--c-primary); }
+
+/* 4-quarter lanes */
+.lane-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 8px;
+  margin: 8px 0;
+}
+.lane {
+  background: var(--c-code);
+  border: 1px solid var(--c-border);
+  border-radius: var(--rad);
+  padding: 8px 10px;
+}
+.lane-head {
+  font-family: var(--f-mono);
+  font-size: 11px;
+  font-weight: 700;
+  margin-bottom: 5px;
+  display: flex;
+  justify-content: space-between;
+}
+
+/* Wire format interactive segments */
+.wire-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin: 8px 0;
+}
+.wseg {
+  border: 1px solid var(--c-border);
+  background: var(--c-sec);
+  border-radius: var(--rad);
+  padding: 7px 10px;
+  cursor: pointer;
+  font-family: var(--f-mono);
+  font-size: 11.5px;
+  transition: border-color 0.12s, background 0.12s;
+}
+.wseg:hover { border-color: var(--c-primary); }
+.wseg.active {
+  border-color: var(--c-primary);
+  background: var(--c-primary);
+  color: var(--c-primary-fg);
+}
+.wseg small { display: block; font-size: 9.5px; opacity: 0.8; }
+
+/* Footer pager */
+.pager {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-top: 14px;
+  padding-top: 10px;
+  border-top: 1px solid var(--c-border);
+}
+
+/* Timeline pills */
+.timeline {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+</style>
+</head>
+<body>
+<div class="app">
+  <div class="nav-wrap">
+    <div class="nav-top">
+      <div class="brand">
+        <span class="brand-name">FRSE Deep-Dive Walkthrough</span>
+        <span class="brand-sub">Framed Residual String Encoding &middot; First Principles &amp; Design Decisions</span>
+      </div>
+      <span class="progress-pill" id="progressPill">Chapter 1 / 8</span>
+    </div>
+    <div class="tabs" id="chapterTabs"></div>
+  </div>
+
+  <!-- ===================================================================== -->
+  <!-- CHAPTER 1: ORIGIN STORY & CHAIN OF DECISIONS                          -->
+  <!-- ===================================================================== -->
+  <section class="chapter active" id="ch-0">
+    <div class="ch-head">
+      <div class="ch-kicker">Chapter 1 &middot; Origin Story &amp; Chain of Decisions</div>
+      <h2 class="ch-title">Why FRSE Exists: Solving the String Compression Trilemma</h2>
+      <p class="ch-lead">Before looking at a single bit-packing trick, understand the exact problem that broke every existing columnar codec — and the 6-phase experimental journey that shaped FRSE.</p>
+    </div>
+
+    <div class="box">
+      <h3>The Problem: Every Existing Columnar String Codec Picks One Winner and Fails Elsewhere</h3>
+      <p>Analytical engines (DuckDB, DataFusion, Polars, Parquet, Vortex) want <strong>four things simultaneously</strong> from a string column: (1) high compression ratio, (2) multi-GB/s sequential decode, (3) strict <code>O(1)</code> random access for point lookups &amp; late materialization, and (4) compressed-domain filtering without decoding. Existing formats force an ugly menu:</p>
+      <table>
+        <thead>
+          <tr>
+            <th>Existing Approach</th>
+            <th>Strong On</th>
+            <th>Where It Breaks (and Why)</th>
+            <th class="num">Random Access</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>RLE_DICTIONARY</strong> (Parquet)</td>
+            <td>Low-cardinality enums (33.9&times;)</td>
+            <td>Collapses to <code>0.88–1.36&times;</code> on unique IDs, URLs, or prose; RLE runs force linear scan on RA.</td>
+            <td class="num"><span class="badge warn">~80–91 ns</span></td>
+          </tr>
+          <tr>
+            <td><strong>DELTA_BYTE_ARRAY</strong> (Front-coding)</td>
+            <td>Sorted URLs / paths (4.19&times;)</td>
+            <td>Row <code>i</code> depends on row <code>i-1</code> (unbounded chain!). Unsorted data drops to <code>1.0&times;</code>.</td>
+            <td class="num"><span class="badge bad">800–46,800 ns</span></td>
+          </tr>
+          <tr>
+            <td><strong>FSST / OnPair</strong> (Symbol tables)</td>
+            <td>Free text, JSON, UTF-8</td>
+            <td><strong>Expands random UUIDs/hashes</strong> (OnPair <code>0.93&times;</code>) &amp; stalls on short <code>&lt;24B</code> strings (FSST8 <code>1.04&times;</code>).</td>
+            <td class="num"><span class="badge good">15–30 ns</span></td>
+          </tr>
+          <tr>
+            <td><strong>PLAIN + LZ4 / Zstd</strong> (Block LZ)</td>
+            <td>Great bulk ratio everywhere</td>
+            <td>Reading 1 row decompresses the entire 64 KB–1 MB block. Zero compressed filtering.</td>
+            <td class="num"><span class="badge bad">4,000–328,000 ns</span></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="box">
+      <h3>How We Got Here: Interactive Chain of Decisions (Phase 1 &rarr; FRSE v1)</h3>
+      <p>Click each phase from the project's research log to see what was tried, what the measurements exposed, and <strong>why</strong> the architecture pivoted:</p>
+      <div class="timeline" id="phaseButtons"></div>
+      <div id="phaseDetail"></div>
+    </div>
+
+    <div class="box">
+      <h3>Interactive Ablation Proof: Turn Off Any Core Mechanism to See Why It Earns Its Keep</h3>
+      <p>Measured on Apple M3 Max (<code>RESEARCH_LOG.md</code> Part 4). Click a mechanism to disable it and inspect which workload breaks:</p>
+      <div class="ctrl-row" id="ablationBtns"></div>
+      <div id="ablationView"></div>
+    </div>
+  </section>
+
+  <!-- ===================================================================== -->
+  <!-- CHAPTER 2: TWO-STAGE ALGEBRA & AUTOMATIC SELECTION                    -->
+  <!-- ===================================================================== -->
+  <section class="chapter" id="ch-1">
+    <div class="ch-head">
+      <div class="ch-kicker">Chapter 2 &middot; Architecture &amp; Mode Selection</div>
+      <h2 class="ch-title">The <code>AnchorMode &times; ResidualMode</code> Algebra &amp; Holdout MDL</h2>
+      <p class="ch-lead">How FRSE factors every row into two orthogonal stages — and how it automatically picks the winning combination in microseconds without encoding the whole block twice.</p>
+    </div>
+
+    <div class="box">
+      <h3>The Algebraic Factorization: <code>row[i] = Stage 1: AnchorPrefix(i) || Stage 2: Residual(i)</code></h3>
+      <div class="grid-3">
+        <div class="mini-card">
+          <div class="k">Stage 1 &middot; Cross-Row</div>
+          <div class="v" style="color:var(--c-ch1)">AnchorMode (2b)</div>
+          <div class="s">Removes redundancy <em>between</em> rows. Strict <code>&le; 1</code> lookup hop guarantees <code>O(1)</code> random access.</div>
+        </div>
+        <div class="mini-card">
+          <div class="k">Stage 2 &middot; Within-Row</div>
+          <div class="v" style="color:var(--c-ch2)">ResidualMode (3b)</div>
+          <div class="s">Compresses whatever bytes remain using <strong>one uniform codec</strong> for the whole block.</div>
+        </div>
+        <div class="mini-card">
+          <div class="k">Don't Confuse the 3 Dicts!</div>
+          <div class="v" style="color:var(--c-ch4)">Whole / Prefix / Sym</div>
+          <div class="s"><code>WholeDict</code> = entire rows. <code>PrefixDict</code> = leading prefixes. <code>Symbol</code> = inner substrings.</div>
+        </div>
+      </div>
+
+      <div class="why-box">
+        <strong class="why-label">Why Block-Uniform Instead of Per-Row Mode Tags?</strong>
+        Early prototypes allowed each row to pick its own mode (e.g., row 0 = Nibble, row 1 = Symbol, row 2 = Raw). On 92 real-world columns, 90.2% of blocks were naturally uniform anyway, and per-row mode dispatch injected unpredictable branches into the inner SIMD loop! By making Stage 2 <strong>block-uniform</strong> and isolating rare bad rows into a tiny <strong>PFOR exception sidecar</strong>, FRSE gets straight-line branchless SIMD AND handles dirty data.
+      </div>
+    </div>
+
+    <div class="box">
+      <h3>Interactive Encoder Decision Simulator</h3>
+      <p>Choose a realistic column workload to trace how <code>select.rs</code> &amp; <code>residual.rs</code> sample the block, run pre-filters, hold the MDL tournament, and pick the exact wire layout:</p>
+      <div class="ctrl-row" id="simPresets"></div>
+      <div id="simOutput"></div>
+    </div>
+
+    <div class="box">
+      <h3>Four Subtle Tricks Inside Mode Selection (And Why Each Matters)</h3>
+      <div class="grid-2">
+        <div class="mini-card">
+          <div class="k">1. Contiguous 32-Row Chunk Sampling</div>
+          <p style="margin:4px 0 0 0;font-size:12.5px">Instead of picking 512 random rows, FRSE grabs up to 16 <strong>contiguous 32-row chunks</strong> (each = 4 aligned 8-row <code>Stride8</code> groups). <em>Why?</em> Random sampling destroys local prefix correlation and breaks constant 64-row RLE runs, blinding the selector to <code>Stride8Prefix</code> and <code>WholeDictionary</code>.</p>
+        </div>
+        <div class="mini-card">
+          <div class="k">2. Chao2 Cardinality Extrapolation</div>
+          <p style="margin:4px 0 0 0;font-size:12.5px">From ecology! Counts unique values seen in only 1 chunk (singletons <code>f1</code>) vs 2 chunks (doubletons <code>f2</code>) to estimate unseen distinct values across the full block without hashing every row. Tells us early whether <code>WholeDictionary</code> will blow its RAM budget.</p>
+        </div>
+        <div class="mini-card">
+          <div class="k">3. Holdout Split-Sample MDL Tournament</div>
+          <p style="margin:4px 0 0 0;font-size:12.5px"><code>PrefixDictionary</code> mines candidate prefixes on <em>even</em> chunks and scores wire bytes on <em>odd</em> chunks. <em>Why?</em> Mining and scoring on the same rows overfits prefixes that don't generalize. Prefix modes must also beat <code>Direct</code> by <strong>&ge; 5%</strong> to justify extra decode work.</p>
+        </div>
+        <div class="mini-card">
+          <div class="k">4. 4096-Bit Bigram-Entropy Bypass</div>
+          <p style="margin:4px 0 0 0;font-size:12.5px">ASCII prose has <code>&le; 64</code> chars, so naive checks would send prose to <code>Radix64</code> (1.33&times;) instead of <code>Symbol</code> (3–5&times;). Hashing adjacent byte pairs into a 4096-bit Bloom filter measures bigram diversity: high-entropy Base58/JWT tokens bypass <code>Symbol</code> training; low-entropy prose defers <code>Radix64</code> to MDL.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ===================================================================== -->
+  <!-- CHAPTER 3: STAGE 1 — 1-HOP ANCHOR FRAMES                              -->
+  <!-- ===================================================================== -->
+  <section class="chapter" id="ch-2">
+    <div class="ch-head">
+      <div class="ch-kicker">Chapter 3 &middot; Stage 1 Internals</div>
+      <h2 class="ch-title">1-Hop Anchor Frames: <code>WholeDictionary</code>, <code>Stride8Prefix</code>, <code>PrefixDictionary</code></h2>
+      <p class="ch-lead">How FRSE eliminates cross-row redundancy while preserving strict <code>O(1)</code> random access — and why every single detail (64-row groups, stride-8, prefix-free mining) is designed the way it is.</p>
+    </div>
+
+    <div class="box">
+      <h3>Interactive Lab 1: 64-Row <code>MiniBlockIds</code> (Click Cells to Toggle Values!)</h3>
+      <p>In <code>WholeDictionary</code>, row IDs are partitioned into <strong>64-row mini-blocks</strong>. Click any cell below (or use a preset) to see how FRSE canonically picks between <code>Constant</code>, <code>Sparse</code>, and <code>Packed</code> — and computes exact wire bytes:</p>
+      <div class="ctrl-row">
+        <button class="btn sm" onclick="mbPreset('const')">All "OK" (Constant)</button>
+        <button class="btn sm" onclick="mbPreset('sparse')">2 Outliers (Sparse)</button>
+        <button class="btn sm" onclick="mbPreset('packed')">Mixed (Packed)</button>
+        <span class="mono" style="margin-left:auto;color:var(--c-muted)">Dict: 0="ERROR", 1="OK", 2="PENDING", 3="TIMEOUT" (2b/ID)</span>
+      </div>
+      <div class="mb-grid" id="mbGrid"></div>
+      <div id="mbStats"></div>
+      <div class="why-box">
+        <strong class="why-label">Why Exactly 64 Rows Per Mini-Block &amp; Strictly Sorted Anchors?</strong>
+        (1) <strong>64 rows = 1 <code>u64</code> word</strong>: <code>group = row &gt;&gt; 6</code>, <code>lane = row &amp; 63</code>. For <code>Sparse</code>, the exception mask is a single <code>u64</code> and random access finds the packed exception slot via <code>(exc_mask &amp; ((1 &lt;&lt; lane) - 1)).count_ones()</code> — 1 CPU instruction (<code>popcnt</code>), strict <code>O(1)</code>!<br>
+        (2) <strong>Strictly lexicographically sorted anchors</strong>: enables <code>O(1)</code> row comparison by comparing integer IDs, <code>O(log D)</code> binary search for range/prefix filters, zero-alloc wire validation, and wire-only adjacent-LCP front-coding (<code>EXT_ANCHOR_FRONT_CODED</code>).
+      </div>
+    </div>
+
+    <div class="box">
+      <h3>Interactive Lab 2: <code>Stride8Prefix</code> vs <code>PrefixDictionary</code> (Sorted vs Unsorted)</h3>
+      <div class="ctrl-row">
+        <button class="btn sm active" id="s1BtnStride" onclick="setS1Mode('stride8')">Stride8Prefix (Sorted Keys)</button>
+        <button class="btn sm" id="s1BtnPrefix" onclick="setS1Mode('prefix')">PrefixDictionary (Unsorted URLs)</button>
+      </div>
+      <div id="s1View"></div>
+    </div>
+  </section>
+
+  <!-- ===================================================================== -->
+  <!-- CHAPTER 4: STAGE 2A — BOUNDED-ALPHABET SIMD RADIX & PFOR              -->
+  <!-- ===================================================================== -->
+  <section class="chapter" id="ch-3">
+    <div class="ch-head">
+      <div class="ch-kicker">Chapter 4 &middot; Stage 2A: Bounded-Alphabet SIMD Radix</div>
+      <h2 class="ch-title">SkeletonNibble16, Nibble16, Radix64 &amp; PFOR Outlier Patching</h2>
+      <p class="ch-lead">Why phrase compressors fail on UUIDs, hashes, and Base58 tokens — and how FRSE packs them to information-theoretic limits and decodes 32 bytes per SIMD step with zero branches.</p>
+    </div>
+
+    <div class="box">
+      <h3>Interactive Radix Bit-Packer &amp; SIMD Swizzle Inspector</h3>
+      <div class="ctrl-row">
+        <button class="btn sm active" id="rxBtnSkel" onclick="setRadixTab('skel')">1: SkeletonNibble16 (UUID)</button>
+        <button class="btn sm" id="rxBtnNib" onclick="setRadixTab('nib')">2: Nibble16 (Hex/Digits)</button>
+        <button class="btn sm" id="rxBtnR64" onclick="setRadixTab('r64')">3: Radix64 (Base58/64)</button>
+      </div>
+      <div id="radixLab"></div>
+    </div>
+
+    <div class="box">
+      <h3>Interactive PFOR <code>RadixExceptions</code> Lab: Why One <code>"N/A"</code> Won't Ruin a Million UUIDs</h3>
+      <p>Toggle dirty rows in a UUID block to see how PFOR exception isolation preserves <code>SkeletonNibble16</code> without adding a single branch to the SIMD hot loop:</p>
+      <div class="ctrl-row">
+        <button class="btn sm active" id="pforClean" onclick="setPforMode('clean')">Clean Block (0 outliers)</button>
+        <button class="btn sm" id="pforDirty" onclick="setPforMode('dirty')">Dirty Block ("N/A" + SQL NULL)</button>
+        <button class="btn sm" id="pforOver" onclick="setPforMode('over')">Too Many Outliers (&gt;6.25%)</button>
+      </div>
+      <div id="pforView"></div>
+    </div>
+  </section>
+
+  <!-- ===================================================================== -->
+  <!-- CHAPTER 5: STAGE 2B — ZERO-ESCAPE SYMBOL PHRASE ENGINE                -->
+  <!-- ===================================================================== -->
+  <section class="chapter" id="ch-4">
+    <div class="ch-head">
+      <div class="ch-kicker">Chapter 5 &middot; Stage 2B: Learned Phrase Compression</div>
+      <h2 class="ch-title">Zero-Escape <code>Symbol</code> Engine: 4-Round Conflict-Aware Pair-Merge &amp; <code>U8</code> vs <code>U12</code></h2>
+      <p class="ch-lead">How FRSE learns 16-byte phrases in 4 rounds, eliminates FSST's escape branch, prevents sub-phrase dictionary bloat, and decides between L1d <code>U8</code> and L2 <code>U12</code>.</p>
+    </div>
+
+    <div class="box">
+      <h3>Interactive 4-Round Conflict-Aware Pair-Merge Trainer</h3>
+      <p>Step through how <code>codecs/symbol/train.rs</code> grows phrases from 1-byte seeds up to 16-byte SIMD phrases (<code>2<sup>4</sup> = 16</code>) on a sample of JSON log strings:</p>
+      <div class="ctrl-row" id="trainRoundBtns"></div>
+      <div id="trainView"></div>
+      <div class="why-box">
+        <strong class="why-label">Why Conflict-Aware Lazy Revalidation &amp; Zero Escapes?</strong>
+        (1) <strong>Zero Escapes:</strong> Before Round 0, a single pass collects every distinct byte present in the block into a 256-bit mask and reserves a 1-byte symbol for each. Every byte is always encodable &rarr; <strong>no escape code, no escape branch in decode</strong>!<br>
+        (2) <strong>Conflict-Aware Pruning:</strong> Suppose <code>"http"</code> and <code>"s://"</code> occur 100 times together. When we merge them into <code>"https://"</code>, the trainer immediately decrements the remaining counts of <code>"http"</code> and <code>"s://"</code> by 100. Without that decrement, stale sub-phrases would hog dictionary slots even though the greedy longest-match encoder will now pick <code>"https://"</code>!
+      </div>
+    </div>
+
+    <div class="box">
+      <h3>Interactive <code>U8</code> (256-entry L1d) vs <code>U12</code> (4096-entry L2) Tradeoff Explorer</h3>
+      <p>Drag the block size slider to see why FRSE prefers <code>U8</code> on small blocks and only unlocks <code>U12</code> when payload savings overcome the <strong>1.5&times; code-width tax</strong> + larger dictionary:</p>
+      <div class="ctrl-row">
+        <label class="mono" for="u12Slider">Block Raw Size:</label>
+        <input type="range" id="u12Slider" min="4" max="512" step="4" value="64" style="width:190px" oninput="renderU12Calc()">
+        <span class="mono" id="u12SizeLabel" style="font-weight:700">64 KB</span>
+        <label style="margin-left:10px;font-size:12px;display:inline-flex;align-items:center;gap:5px;cursor:pointer">
+          <input type="checkbox" id="u12SeedChk" onchange="renderU12Calc()"> Use Shared <code>SeedDictionary</code> (16B fingerprint)
+        </label>
+      </div>
+      <div id="u12View"></div>
+    </div>
+  </section>
+
+  <!-- ===================================================================== -->
+  <!-- CHAPTER 6: DECODING INTERNALS — SAFE MULTI-GB/S SIMD & ILP            -->
+  <!-- ===================================================================== -->
+  <section class="chapter" id="ch-5">
+    <div class="ch-head">
+      <div class="ch-kicker">Chapter 6 &middot; Decoding Internals</div>
+      <h2 class="ch-title">Why Decoding Is Far More Than Reversing Encoding</h2>
+      <p class="ch-lead">How FRSE hits multi-GB/s in <code>#![deny(unsafe_code)]</code> Rust: breaking the serial dependency chain with 4-quarter ILP, overlapping 16B SIMD over-stores, bounds-check elision proofs, and branchless <code>U12</code> parity unpacking.</p>
+    </div>
+
+    <div class="box">
+      <h3>Interactive Lab 1: Overlapping 16-Byte SIMD Over-Stores ("Store 16, Advance by <code>len</code>")</h3>
+      <p>Step through decoding <code>["https://", "api.", "frse", ".dev"]</code>. Instead of branching on phrase length or calling <code>memcpy</code>, every token executes ONE unconditional 16-byte SIMD store and advances <code>pos += len</code>:</p>
+      <div class="ctrl-row">
+        <button class="btn sm primary" onclick="overstoreStep(-1)">&larr; Prev Token</button>
+        <button class="btn sm primary" onclick="overstoreStep(1)">Next Token &rarr;</button>
+        <button class="btn sm" onclick="overstoreReset()">Reset</button>
+        <span class="mono" id="overstoreStatus" style="margin-left:auto"></span>
+      </div>
+      <div id="overstoreView"></div>
+      <div class="why-box">
+        <strong class="why-label">How Does Safe Rust Eliminate Bounds Checks Without <code>unsafe</code>?</strong>
+        Two compiler-friendly invariants work together:<br>
+        1. <strong>Power-of-2 padded tables:</strong> <code>table16</code> has length <code>256</code> (<code>U8</code>) or <code>4096</code> (<code>U12</code>). Indexing by <code>u8</code> or <code>code &amp; 0xFFF</code> is statically proven in-bounds by LLVM.<br>
+        2. <strong>128-Byte Safe Output Windows:</strong> Every 4 tokens, the decoder borrows a 128-byte output chunk (<code>first_chunk_mut::&lt;128&gt;()</code>) and advances by <code>lens[tok] &amp; 31</code>. Because <code>3 &times; 31 + 16 = 109 &le; 128</code>, LLVM proves all 4 overlapping 16-byte writes fit inside the chunk and <strong>elides every single bounds check</strong>!
+      </div>
+    </div>
+
+    <div class="box">
+      <h3>Interactive Lab 2: 4-Quarter ILP &amp; Branchless <code>U12</code> Parity Unpacking</h3>
+      <div class="grid-2">
+        <div>
+          <p style="font-size:12.5px"><strong>Why 4-Quarter ILP?</strong> In a single stream, write address <code>pos<sub>k+1</sub> = pos<sub>k</sub> + len(tok<sub>k</sub>)</code> creates a serial latency chain. Splitting the output buffer via safe <code>split_at_mut</code> into 4 independent quarters lets the CPU issue 4 loads &amp; 4 SIMD stores in parallel per loop iteration:</p>
+          <div class="ctrl-row">
+            <button class="btn sm primary" onclick="ilpTick()">Step All 4 Quarters in Lockstep</button>
+            <button class="btn sm" onclick="ilpReset()">Reset</button>
+          </div>
+          <div class="lane-grid" id="ilpLanes"></div>
+        </div>
+        <div>
+          <p style="font-size:12.5px"><strong>Branchless Continuous <code>U12</code> Unpacking:</strong> Because <code>U12</code> packs 2 tokens into 3 bytes <em>across row boundaries</em>, a row or quarter may start on an <strong>odd</strong> token index. Toggle parity below to see how one <code>u64</code> load + shift extracts 4 tokens with zero branches:</p>
+          <div class="ctrl-row">
+            <button class="btn sm active" id="u12EvenBtn" onclick="setU12Parity(0)">Even Start (t=0, sh=0)</button>
+            <button class="btn sm" id="u12OddBtn" onclick="setU12Parity(1)">Odd Start (t=1, sh=4)</button>
+          </div>
+          <div id="u12ParityView"></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ===================================================================== -->
+  <!-- CHAPTER 7: COMPRESSED-DOMAIN QUERIES & PRUNING                        -->
+  <!-- ===================================================================== -->
+  <section class="chapter" id="ch-6">
+    <div class="ch-head">
+      <div class="ch-kicker">Chapter 7 &middot; Compressed-Domain Execution</div>
+      <h2 class="ch-title">Skipping Decoding Altogether: Shift-And NFA, First-Token Verdicts &amp; Pruning</h2>
+      <p class="ch-lead">Why decode 100 MB of strings when a <code>WHERE</code> clause only matches 0.5% of rows? FRSE evaluates <code>=</code>, <code>&lt;</code>, <code>starts_with</code>, <code>ends_with</code>, <code>IN</code>, and <code>CONTAINS</code> directly on compressed codes.</p>
+    </div>
+
+    <div class="box">
+      <h3>Interactive Lab 1: Homomorphic Compressed-Symbol Shift-And <code>NfaFilter</code> (Live!)</h3>
+      <p>Type any short needle (&le; 16 chars) to watch FRSE compile each dictionary phrase into a <strong>single <code>u64</code> state-transition summary</strong> and run exact <code>CONTAINS</code> directly over compressed token IDs — zero decoding!</p>
+      <div class="ctrl-row">
+        <label class="mono" for="nfaNeedle">Needle:</label>
+        <input type="text" id="nfaNeedle" value="checkout" maxlength="16" style="width:160px" oninput="runNfaLab()">
+        <button class="btn sm" onclick="document.getElementById('nfaNeedle').value='checkout';runNfaLab()">"checkout"</button>
+        <button class="btn sm" onclick="document.getElementById('nfaNeedle').value='pay';runNfaLab()">"pay"</button>
+        <button class="btn sm" onclick="document.getElementById('nfaNeedle').value='t/p';runNfaLab()">"t/p" (cross-token!)</button>
+        <button class="btn sm" onclick="document.getElementById('nfaNeedle').value='xyz';runNfaLab()">"xyz" (8-way skip!)</button>
+      </div>
+      <div id="nfaLabView"></div>
+    </div>
+
+    <div class="box">
+      <h3>Interactive Lab 2: First-Token <code>Verdict</code> Table (<code>starts_with</code> / <code>lt</code> / <code>eq</code>)</h3>
+      <p>Before scanning rows, FRSE classifies every symbol code <code>0..N</code> once into <code>Accept</code>, <code>Reject</code>, or <code>Undecided</code> using a big-endian <code>u128</code> prefix mask. Try changing the prefix needle:</p>
+      <div class="ctrl-row">
+        <label class="mono" for="verdNeedle">Prefix:</label>
+        <input type="text" id="verdNeedle" value="https://api" maxlength="16" style="width:160px" oninput="runVerdictLab()">
+        <button class="btn sm" onclick="document.getElementById('verdNeedle').value='https://api';runVerdictLab()">"https://api"</button>
+        <button class="btn sm" onclick="document.getElementById('verdNeedle').value='http';runVerdictLab()">"http"</button>
+        <button class="btn sm" onclick="document.getElementById('verdNeedle').value='ftp://';runVerdictLab()">"ftp://"</button>
+      </div>
+      <div id="verdictView"></div>
+    </div>
+  </section>
+
+  <!-- ===================================================================== -->
+  <!-- CHAPTER 8: WIRE FORMAT, HARDENED SAFETY & TRADEOFFS                   -->
+  <!-- ===================================================================== -->
+  <section class="chapter" id="ch-7">
+    <div class="ch-head">
+      <div class="ch-kicker">Chapter 8 &middot; Wire Format, Safety &amp; Tradeoffs</div>
+      <h2 class="ch-title">Inside the <code>FRSE</code> v1 Wire Stream &amp; Conscious Engineering Tradeoffs</h2>
+      <p class="ch-lead">Every byte on disk is canonical, self-describing, and hardened against malicious inputs — with honest byte accounting and explicit architectural tradeoffs.</p>
+    </div>
+
+    <div class="box">
+      <h3>Interactive <code>FRSE</code> v1 Wire Format Inspector (Click Any Section)</h3>
+      <p>Click a section of the wire format below to inspect its exact byte layout, canonical validation rules, and <strong>why</strong> it is structured that way:</p>
+      <div class="wire-bar" id="wireBar"></div>
+      <div id="wireDetail"></div>
+    </div>
+
+    <div class="box">
+      <h3>Hardened Untrusted Deserialization &amp; Conscious Design Tradeoffs</h3>
+      <div class="grid-2">
+        <div class="mini-card">
+          <div class="k">Defense Against OOM Bombs</div>
+          <p style="margin:4px 0 0 0;font-size:12.5px">An attacker could craft a tiny 200-byte <code>WholeDictionary</code> wire block claiming 100 million constant-run rows. Because <code>from_bytes</code> stores <code>group_out_offsets</code> (1 <code>u32</code> per <strong>64 rows</strong>, not per row) and checks <code>ReadOptions</code> ceilings before allocating, RAM stays strictly <code>O(wire_bytes)</code> and never panics.</p>
+        </div>
+        <div class="mini-card">
+          <div class="k">Honest Byte Accounting by Construction</div>
+          <p style="margin:4px 0 0 0;font-size:12.5px"><code>compressed_bytes()</code> and <code>to_bytes()</code> run the <strong>exact same</strong> <code>write_wire_body</code> function over a <code>WireSink</code> trait (<code>CountingSink</code> vs <code>Vec&lt;u8&gt;</code>). It is structurally impossible for reported size to drift from serialized bytes.</p>
+        </div>
+        <div class="mini-card">
+          <div class="k">Tradeoff 1: Lazy In-Memory Zone Maps</div>
+          <p style="margin:4px 0 0 0;font-size:12.5px"><code>value_min()</code>/<code>value_max()</code> are cached lazily in RAM (<code>OnceLock</code>) instead of stored in the wire header. <em>Why?</em> Parquet/Vortex/Iceberg already store page min/max in external footers, and trusting wire bounds on untrusted input would require an <code>O(N)</code> verification pass anyway. Reserved <code>ext_flags</code> bits <code>3..=7</code> leave room if standalone <code>mmap</code> pages ever need it.</p>
+        </div>
+        <div class="mini-card">
+          <div class="k">Tradeoff 2: Owned +64B Padded Buffers vs <code>FrseBlockRef</code></div>
+          <p style="margin:4px 0 0 0;font-size:12.5px"><code>FrseBlock::from_bytes</code> copies payloads into owned <code>+64B</code>-padded <code>Vec&lt;u8&gt;</code>s so SIMD loads never check tails. For cold <code>mmap</code> pages that might be pruned away, <code>FrseBlockRef&lt;'a&gt;</code> opens in <code>O(1)</code> zero-copy for metadata &amp; radix pruning, materializing only when a page survives.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <div class="pager">
+    <button class="btn" id="prevBtn" onclick="goChapter(curChapter - 1)">&larr; Previous Chapter</button>
+    <span class="mono" id="pagerInfo" style="color:var(--c-muted)"></span>
+    <button class="btn primary" id="nextBtn" onclick="goChapter(curChapter + 1)">Next Chapter &rarr;</button>
+  </div>
+</div>
+
+<script>
+const CHAPTERS = [
+  { num: '01', title: 'Origin & Decisions' },
+  { num: '02', title: '2-Stage & MDL' },
+  { num: '03', title: 'Stage 1 Anchors' },
+  { num: '04', title: 'Radix & PFOR' },
+  { num: '05', title: 'Symbol Engine' },
+  { num: '06', title: 'Safe SIMD Decode' },
+  { num: '07', title: 'Compressed Queries' },
+  { num: '08', title: 'Wire & Tradeoffs' },
+];
+
+let curChapter = 0;
+
+function renderTabs() {
+  const el = document.getElementById('chapterTabs');
+  el.innerHTML = CHAPTERS.map((c, i) => `
+    <button class="tab-btn ${i === curChapter ? 'active' : ''}" onclick="goChapter(${i})">
+      <span class="tab-num">CH ${c.num}</span>${c.title}
+    </button>
+  `).join('');
+  document.getElementById('progressPill').textContent = `Chapter ${curChapter + 1} / ${CHAPTERS.length}`;
+  document.getElementById('pagerInfo').textContent = `${CHAPTERS[curChapter].num} · ${CHAPTERS[curChapter].title}`;
+  document.getElementById('prevBtn').disabled = curChapter === 0;
+  document.getElementById('prevBtn').style.opacity = curChapter === 0 ? 0.4 : 1;
+  document.getElementById('nextBtn').disabled = curChapter === CHAPTERS.length - 1;
+  document.getElementById('nextBtn').style.opacity = curChapter === CHAPTERS.length - 1 ? 0.4 : 1;
+}
+
+function goChapter(idx) {
+  if (idx < 0 || idx >= CHAPTERS.length) return;
+  document.getElementById(`ch-${curChapter}`).classList.remove('active');
+  curChapter = idx;
+  document.getElementById(`ch-${curChapter}`).classList.add('active');
+  renderTabs();
+  window.scrollTo({ top: 0, behavior: 'smooth' });
+}
+
+/* ================= CHAPTER 1: TIMELINE & ABLATIONS ================= */
+const PHASES = [
+  {
+    id: 'p1', label: 'Phase 1: Speed-of-Light',
+    headline: 'Proving 100% Safe Portable SIMD Hits 46–69 GB/s',
+    what: 'Before designing a format, we benchmarked fearless_simd micro-kernels on Apple M3 Max: u8x16::swizzle_dyn (NEON vqtbl1q_u8) hit 69.1 GB/s for Nibble16 vs 84.5 GB/s raw memcpy.',
+    why: 'This proved we did NOT need unsafe assembly or C++ intrinsics to saturate memory bandwidth — as long as our wire format kept inner loops branchless and aligned to register-sized LUTs.'
+  },
+  {
+    id: 'p2', label: 'Phase 2: 3-Way Tournament',
+    headline: 'FOQ-Swizzle vs SwizzlePack-VL vs HopFrame',
+    what: 'We built 3 completely different prototypes: (1) FOQ-Swizzle (fixed 4B quanta + 2b tag), (2) SwizzlePack-VL (1..4B register LUT + SIMD compaction), (3) HopFrame (1-hop anchors + algebraic radix + 16B phrases).',
+    why: 'FOQ suffered 4B phase-shift ratio loss (1.8x) and mispredicted 4-way tag branches (1.2 GB/s). SwizzlePack capped phrases at 4B, limiting prose to 1.6x. HopFrame won across 6 of 8 regimes — so we kept HopFrame as the structural backbone and imported SwizzlePack\'s register-LUT insight for Radix.'
+  },
+  {
+    id: 'p3', label: 'Phase 3–4: 4 Bottlenecks',
+    headline: 'Eliminating Escape Branches, Serial Stalls & UUID Expansion',
+    what: 'Resolved 4 concrete bottlenecks in HopFrame: (A) Zero-escape U8/U12 phrase engine + 4-quarter ILP, (B) 64-row O(1) MiniBlockIds (18.9 GB/s, 18.4 ns RA), (C) SkeletonNibble16 + SIMD Radix64 (UUIDs jumped to 2.25x @ 11.6 GB/s), (D) Homomorphic Shift-And NFA compressed queries.',
+    why: 'Every single optimization targeted a measured stall: escape branches killed OoO execution, single-stream pos += len created a serial dependency chain, and RLE_DICT scans ruined random access.'
+  },
+  {
+    id: 'p6', label: 'Phase 6: 92 Real Columns',
+    headline: 'The Reality Check: 48% of Real-World Columns Are < 24 Bytes!',
+    what: 'Benchmarked against official C++ FSST8, OptFSST8/12, and OnPair16 across 92 real-world columns (ClickBench, PublicBI, NextiaJD, dbtext). FRSE won CF on 90/92 vs FSST8 and 88/92 vs OnPair16 (2.20x geomean vs 1.47x/1.31x), and beat Zstd3 on PublicBI & NextiaJD while keeping 16.7 ns RA.',
+    why: 'Crucial discovery: 90.2% of real columns used only 3 clean uniform primitives (1-Hop Anchors, Zero-Escape U8/U12, Uniform Radix). That led to the FRSE v1 simplification: dropping U16 and per-row mixed modes, cutting decoder complexity in half while keeping >98% of CF and 100% of SIMD speed!'
+  }
+];
+let curPhase = 0;
+
+function renderPhases() {
+  document.getElementById('phaseButtons').innerHTML = PHASES.map((p, i) => `
+    <button class="btn sm ${i === curPhase ? 'active' : ''}" onclick="curPhase=${i};renderPhases()">${p.label}</button>
+  `).join('');
+  const p = PHASES[curPhase];
+  document.getElementById('phaseDetail').innerHTML = `
+    <div class="mini-card">
+      <div style="font-weight:700;margin-bottom:4px">${p.headline}</div>
+      <p style="font-size:12.5px;margin:0 0 6px 0"><strong>What happened:</strong> ${p.what}</p>
+      <p style="font-size:12.5px;margin:0;color:var(--c-muted)"><strong>Why it shaped FRSE:</strong> ${p.why}</p>
+    </div>
+  `;
+}
+
+const ABLATIONS = [
+  { id: 'full', name: 'Full FRSE (Baseline)', low: 36.97, url: 6.50, txt: 5.08, uuid: 1.76, decTxt: 6.77, contains: 9.1,
+    note: 'All 5 mechanisms active: strong compression, multi-GB/s decode, and 9.1 GB/s compressed CONTAINS across every regime.' },
+  { id: 'no_anc', name: 'Disable 1-Hop Anchors', low: 9.32, url: 7.32, txt: 5.08, uuid: 1.76, decTxt: 6.83, contains: 7.2,
+    note: 'Low-cardinality enums collapse from 36.97x to 9.32x (4x worse!) and decode drops from 16.1 to 10.5 GB/s because repeated strings can no longer collapse into 64-row MiniBlockIds.' },
+  { id: 'no_rad', name: 'Disable SIMD Radix', low: 37.01, url: 6.11, txt: 5.08, uuid: 0.95, decTxt: 6.82, contains: 9.2,
+    note: 'UUIDs/Hashes COLLAPSE from 1.76x @ 10.4 GB/s down to 0.95x (expansion!) @ 2.5 GB/s. Phrase tables cannot compress high-entropy hex/Base58 — algebraic bit-packing is irreplaceable.' },
+  { id: 'no_ilp', name: 'Disable 4-Quarter ILP', low: 36.97, url: 6.50, txt: 5.08, uuid: 1.76, decTxt: 6.18, contains: 8.1,
+    note: 'Compression ratio stays identical, but NaturalText & UUID decode throughput drops ~10% because the single-stream pos += len dependency chain stalls the CPU out-of-order pipeline.' },
+  { id: 'no_wide', name: 'Cap Phrases at 8B (vs 16B+)', low: 36.96, url: 5.32, txt: 3.00, uuid: 1.76, decTxt: 8.38, contains: 8.1,
+    note: 'NaturalText ratio plunges from 5.08x to 3.00x (-41%!) and SortedUrls drops from 6.50x to 5.32x. 16-byte SIMD phrases capture whole words and URL segments in a single u8x16 store.' },
+  { id: 'no_qry', name: 'Disable Compressed Queries', low: 36.97, url: 6.50, txt: 5.08, uuid: 1.76, decTxt: 6.77, contains: 1.6,
+    note: 'UnsortedUrl CONTAINS plummets from 9.1 GB/s down to 1.6 GB/s (5.7x slower!) because every row must be decoded into RAM before scanning for the substring.' },
+];
+let curAbl = 0;
+
+function renderAblations() {
+  document.getElementById('ablationBtns').innerHTML = ABLATIONS.map((a, i) => `
+    <button class="btn sm ${i === curAbl ? 'active' : ''}" onclick="curAbl=${i};renderAblations()">${a.name}</button>
+  `).join('');
+  const a = ABLATIONS[curAbl];
+  const base = ABLATIONS[0];
+  const row = (label, val, baseVal, max, unit) => {
+    const pct = Math.min(100, (val / max) * 100);
+    const drop = val < baseVal * 0.92;
+    const color = drop ? 'var(--c-danger)' : 'var(--c-ch1)';
+    return `
+      <div class="bar-row">
+        <span>${label}</span>
+        <div class="bar-track"><div class="bar-fill" style="width:${pct}%;background:${color}"></div></div>
+        <span class="num" style="color:${drop ? 'var(--c-danger)' : 'inherit'};font-weight:${drop ? 700 : 400}">${val}${unit}</span>
+      </div>`;
+  };
+  document.getElementById('ablationView').innerHTML = `
+    ${row('LowCard Enums CF', a.low, base.low, 40, 'x')}
+    ${row('NaturalText CF', a.txt, base.txt, 6, 'x')}
+    ${row('UUIDs / Hashes CF', a.uuid, base.uuid, 2.2, 'x')}
+    ${row('Text Decode GB/s', a.decTxt, base.decTxt, 10, ' GB/s')}
+    ${row('URL CONTAINS GB/s', a.contains, base.contains, 10, ' GB/s')}
+    <div class="why-box" style="margin-top:8px">
+      <strong class="why-label">Measured Impact</strong>${a.note}
+    </div>
+  `;
+}
+
+/* ================= CHAPTER 2: MODE SELECTION SIMULATOR ================= */
+const SIM_PRESETS = [
+  {
+    name: 'Status Enums',
+    rows: ['"OK"', '"OK"', '"OK"', '"ERROR"', '"OK"', '"PENDING"', '"OK"', '"OK"'],
+    sample: 'Chao2 estimates distinct = 3 across 16,384 rows; dictionary RAM = 16 B (0.04% of raw bytes, well below 25% fast-path threshold).',
+    s1: 'WholeDictionary (Fast-Path)',
+    s2: 'Empty (0 residual bytes)',
+    why: 'Values repeat heavily and dictionary RAM <= 25% of raw bytes, so WholeDictionary wins immediately without even running the MDL tournament! Rows become 2-bit MiniBlockIds (with 64-row Constant runs taking just 1 byte).'
+  },
+  {
+    name: 'Sorted Timestamped Hex',
+    rows: ['2026-04-01T12:00:00Z/00a1f9', '2026-04-01T12:00:00Z/00a20b', '2026-04-01T12:00:00Z/00a214', '2026-04-01T12:00:00Z/00a23c'],
+    sample: '32-row chunks show avg 8-row LCP = 24 bytes >> prefix_len metadata (~2B/row). WholeDict rejected (all unique).',
+    s1: 'Stride8Prefix',
+    s2: 'Nibble16 (4 bits/char = 2.0x)',
+    why: 'Stride8Prefix strips the 24-byte shared timestamp+prefix in 1 hop (anchor = row >> 3), leaving tiny 3-byte hex residuals ("20b", "214"). Stage 2 sees |Σ| <= 16 on residuals and packs them 2-per-byte with Nibble16!'
+  },
+  {
+    name: 'Unsorted API URLs',
+    rows: ['https://api.example.com/v1/users/42', 'https://cdn.example.com/img/logo.png', 'https://api.example.com/v1/orders/99', 'http://localhost/health'],
+    sample: 'Adjacent LCP is low (Stride8 loses). Holdout even chunks mine 2 prefix-free hot prefixes; odd chunks confirm >5% wire savings over Direct.',
+    s1: 'PrefixDictionary (1B/row ID)',
+    s2: 'Symbol (U8, shared with AnchorTable)',
+    why: 'Because rows are unsorted, Stride8Prefix fails. PrefixDictionary stores 255 global prefixes with anchor 0 = "" (row 3 matches nothing -> ID 0). Residuals ("users/42", "orders/99") + anchors share one U8 SymbolTable.'
+  },
+  {
+    name: 'Dirty UUIDs + NULL',
+    rows: ['550e8400-e29b-41d4-a716-446655440000', 'N/A (dirty!)', 'NULL (SQL null)', '6ba7b810-9dad-11d1-80b4-00c04fd430c8'],
+    sample: 'NULL skipped. 99% of valid rows have len=36 with "-" at positions {8,13,18,23} and 32 hex chars (|Σ|=16). Outliers = 0.5% <= 6.25% PFOR budget.',
+    s1: 'Direct (0 framing bytes)',
+    s2: 'SkeletonNibble16 + PFOR RadixExceptions',
+    why: 'No shared prefix -> Direct. SkeletonNibble16 strips the 4 hyphens once into a 64-bit const_mask and packs 32 hex chars into 16 bytes (2.25x). "N/A" goes to RadixExceptions; NULL goes to the validity bitmap.'
+  },
+  {
+    name: 'Base58 Solana Wallets',
+    rows: ['5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp', 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf', 'So111111111111111111111111111112', 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4w'],
+    sample: 'Unique, no prefixes -> Direct. |Σ| = 58 <= 64. 4096-bit bigram Bloom filter detects HIGH bigram entropy!',
+    s1: 'Direct (0 framing bytes)',
+    s2: 'Radix64 (6 bits/char = 1.33x, fast bypass)',
+    why: 'The bigram-entropy bypass sees high pair diversity, so it IMMEDIATELY encodes with Radix64 and skips SymbolTable training completely — saving encode time and avoiding Symbol expansion.'
+  }
+];
+let curSim = 0;
+
+function renderSim() {
+  document.getElementById('simPresets').innerHTML = SIM_PRESETS.map((s, i) => `
+    <button class="btn sm ${i === curSim ? 'active' : ''}" onclick="curSim=${i};renderSim()">${s.name}</button>
+  `).join('');
+  const s = SIM_PRESETS[curSim];
+  document.getElementById('simOutput').innerHTML = `
+    <pre class="code">${s.rows.map((r, i) => `Row ${i}: ${r}`).join('\n')}</pre>
+    <div class="grid-3" style="margin-top:8px">
+      <div class="mini-card"><div class="k">1. Chunk Sample Telemetry</div><div class="s" style="color:var(--c-fg);margin-top:4px">${s.sample}</div></div>
+      <div class="mini-card"><div class="k">2. Winning Stage 1</div><div class="v" style="font-size:14px;color:var(--c-ch1)">${s.s1}</div></div>
+      <div class="mini-card"><div class="k">3. Winning Stage 2</div><div class="v" style="font-size:14px;color:var(--c-ch2)">${s.s2}</div></div>
+    </div>
+    <div class="why-box"><strong class="why-label">Why This Exact Combination Won</strong>${s.why}</div>
+  `;
+}
+
+/* ================= CHAPTER 3: MINIBLOCK & STAGE 1 ================= */
+let mbData = new Array(64).fill(1);
+const MB_COLORS = ['var(--c-danger)', 'var(--c-ch1)', 'var(--c-ch3)', 'var(--c-ch4)'];
+const MB_NAMES = ['0:ERR', '1:OK', '2:PND', '3:TMO'];
+
+function mbPreset(kind) {
+  if (kind === 'const') mbData = new Array(64).fill(1);
+  else if (kind === 'sparse') {
+    mbData = new Array(64).fill(1);
+    mbData[11] = 0; mbData[47] = 2;
+  } else {
+    mbData = Array.from({ length: 64 }, (_, i) => (i * 7 + (i >> 2)) % 4);
+  }
+  renderMb();
+}
+
+function toggleMb(i) {
+  mbData[i] = (mbData[i] + 1) % 4;
+  renderMb();
+}
+
+function renderMb() {
+  const grid = document.getElementById('mbGrid');
+  grid.innerHTML = mbData.map((v, i) => `
+    <div class="mb-cell" onclick="toggleMb(${i})" title="Row ${i}: ${MB_NAMES[v]} (click to cycle)"
+         style="border-color:${MB_COLORS[v]};color:${MB_COLORS[v]};background:${v===1?'transparent':'var(--c-sec)'}">
+      ${v}
+    </div>
+  `).join('');
+
+  const counts = [0, 0, 0, 0];
+  mbData.forEach(v => counts[v]++);
+  let modeVal = 0;
+  for (let i = 1; i < 4; i++) if (counts[i] > counts[modeVal]) modeVal = i;
+  const excCount = 64 - counts[modeVal];
+  const packedBytes = 16; // 64 * 2 bits = 16 bytes
+  const constBytes = 1;   // 1 byte for ID (bit_width <= 8)
+  const sparseBytes = 1 + 8 + Math.ceil((excCount * 2) / 8); // base_id(1B) + mask(8B) + packed exc
+
+  let chosen = 'Packed', chosenBytes = packedBytes, badge = 'info';
+  if (excCount === 0) { chosen = `Constant(${modeVal})`; chosenBytes = constBytes; badge = 'good'; }
+  else if (sparseBytes < packedBytes) { chosen = `Sparse(base=${modeVal}, ${excCount} exc)`; chosenBytes = sparseBytes; badge = 'good'; }
+
+  document.getElementById('mbStats').innerHTML = `
+    <div class="grid-3" style="margin-top:8px">
+      <div class="mini-card">
+        <div class="k">Canonical GroupKind</div>
+        <div class="v" style="font-size:14px"><span class="badge ${badge}">${chosen}</span></div>
+        <div class="s">Mode ID = ${modeVal} (${counts[modeVal]}/64 rows)</div>
+      </div>
+      <div class="mini-card">
+        <div class="k">Wire Size Comparison</div>
+        <div class="s" style="color:var(--c-fg);font-family:var(--f-mono)">
+          Constant: ${excCount===0 ? constBytes+' B' : 'n/a'}<br>
+          Sparse: ${sparseBytes} B (1B base + 8B mask + ${Math.ceil(excCount*2/8)}B exc)<br>
+          Packed: ${packedBytes} B (64 &times; 2 bits)
+        </div>
+      </div>
+      <div class="mini-card">
+        <div class="k">O(1) Random Access Formula</div>
+        <div class="s" style="color:var(--c-fg);font-family:var(--f-mono)">
+          ${excCount===0 ? `return ${modeVal} // 0 memory reads!` :
+            sparseBytes < packedBytes ? `if (mask >> lane)&1 == 0 { ${modeVal} }<br>else { packed[popcnt(mask &amp; low)] }` :
+            `(u64_load(bit_off>>3) >> (bit_off&7)) &amp; 3`}
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+let s1Mode = 'stride8';
+function setS1Mode(m) {
+  s1Mode = m;
+  document.getElementById('s1BtnStride').classList.toggle('active', m === 'stride8');
+  document.getElementById('s1BtnPrefix').classList.toggle('active', m === 'prefix');
+  const el = document.getElementById('s1View');
+  if (m === 'stride8') {
+    el.innerHTML = `
+      <p style="font-size:12.5px">Every 8th row (<code>row 0, 8, 16, ...</code>) is stored in full as an anchor. Row <code>r</code> finds its anchor with a single bit-shift: <code>anchor_id = r &gt;&gt; 3</code>. No anchor-ID array is needed — only a FOR-packed <code>prefix_lens: u16</code>!</p>
+      <pre class="code">Anchor 0 (row 0): "2026-04-01T12:00:00Z/00a1f9"  (stored once in AnchorTable)
+
+Row 0 (0&gt;&gt;3 = 0): plen = 27  |  Anchor[..27] || Residual ""      (0 B!)
+Row 1 (1&gt;&gt;3 = 0): plen = 24  |  Anchor[..24] || Residual "20b"   (3 B)
+Row 2 (2&gt;&gt;3 = 0): plen = 24  |  Anchor[..24] || Residual "214"   (3 B)
+Row 7 (7&gt;&gt;3 = 0): plen = 21  |  Anchor[..21] || Residual "00b91e" (6 B)</pre>
+      <div class="why-box"><strong class="why-label">Why Stride 8 (Not Stride 64 or Delta Chains)?</strong>
+      In Parquet <code>DELTA_BYTE_ARRAY</code>, row 63 depends on row 62 &rarr; 61 &rarr; ... &rarr; 0 (63 hops = slow RA!). With Stride 8, every row is <strong>1 hop</strong> from its anchor, anchors are only 12.5% of rows (and compressed by the shared SymbolTable!), and 8 adjacent sorted rows still share almost their entire prefix.</div>
+    `;
+  } else {
+    el.innerHTML = `
+      <p style="font-size:12.5px">For <strong>unsorted</strong> columns, adjacent rows don't share prefixes. <code>mine_frequent_prefixes</code> runs a 3-step exact LCP-interval miner on the training sample:</p>
+      <pre class="code">Step 1 (O(m) Pre-filter): Hash first 4 bytes of each sample row into stack buckets.
+                          If no 4B prefix hits support threshold -> abort with 0 allocs!
+Step 2 (Monotone Stack):  Sort sample, scan adjacent LCPs to enumerate maximal frequent intervals.
+Step 3 (Prefix-Free):     Greedily pick up to 255 prefix-free anchors + anchor 0 = "".
+
+Anchor 0: ""                            (0 B — fallback for rows matching no prefix)
+Anchor 1: "https://api.example.com/v1/" (27 B)
+Anchor 2: "https://cdn.example.com/"    (24 B)
+
+Row 0 -&gt; anchor_id = 1 (1B) | residual = "users/42"
+Row 1 -&gt; anchor_id = 2 (1B) | residual = "img/logo.png"
+Row 2 -&gt; anchor_id = 1 (1B) | residual = "orders/99"
+Row 3 -&gt; anchor_id = 0 (1B) | residual = "http://localhost/health"</pre>
+      <div class="why-box"><strong class="why-label">Why Enforce Prefix-Free Anchors + Anchor 0 = ""?</strong>
+      (1) Because no anchor is a prefix of another, every row matches at most ONE anchor — and always matches the <strong>entire</strong> anchor, eliminating the <code>prefix_lens</code> array completely (just 1 byte/row!).<br>
+      (2) Reserving <code>ID 0 = ""</code> avoids sentinel branches during decode: row 3 simply copies 0 prefix bytes from Anchor 0 and decodes its full residual.</div>
+    `;
+  }
+}
+
+/* ================= CHAPTER 4: RADIX & PFOR ================= */
+let curRadix = 'skel';
+function setRadixTab(tab) {
+  curRadix = tab;
+  ['skel','nib','r64'].forEach(t => document.getElementById('rxBtn'+t[0].toUpperCase()+t.slice(1)).classList.toggle('active', t === tab));
+  const el = document.getElementById('radixLab');
+  if (tab === 'skel') {
+    const uuid = '550e8400-e29b-41d4-a716-446655440000';
+    const cells = [...uuid].map((ch, idx) => {
+      const isC = ch === '-';
+      return `<span class="bcell ${isC ? 'const' : 'var'}" title="pos ${idx}: ${isC ? 'constant' : 'variable'}">${ch}</span>`;
+    }).join('');
+    el.innerHTML = `
+      <p style="font-size:12.5px"><strong>SkeletonNibble16 (&lt; 4 bits/char):</strong> When &ge; 92% of valid rows share fixed length <code>L &isin; 12..=64</code> and &ge; 3 positions repeat the same byte in &ge; 98% of rows, constant delimiters are stored ONCE in a 64-bit <code>const_mask</code>:</p>
+      <div class="byte-strip">${cells}</div>
+      <div class="grid-2" style="margin-top:8px">
+        <div class="mini-card">
+          <div class="k">Compression Math (36B UUID)</div>
+          <div class="v" style="color:var(--c-success)">36 B &rarr; 16 B (2.25&times;)</div>
+          <div class="s">4 hyphens stored in template (0 B/row). 32 hex chars packed 2/byte = 16 B (3.56 bits/char). Offsets omitted on wire (<code>r * 16</code>)!</div>
+        </div>
+        <div class="mini-card">
+          <div class="k">Zero-Branch SIMD Scatter (decode_fast_simd)</div>
+          <div class="s" style="color:var(--c-fg);font-family:var(--f-mono)">
+            (v0, v1) = unpack_nibbles(packed[0..16])<br>
+            out[c] = v0.concat_swizzle_dyn_precise(v1, idx[c])<br>
+            &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;| const_vals[c]
+          </div>
+          <div class="s">Delimiter lanes set <code>idx = 64</code> (out-of-range &rarr; 0), then bitwise <code>|</code> injects <code>'-'</code> in 1 instruction!</div>
+        </div>
+      </div>
+    `;
+  } else if (tab === 'nib') {
+    el.innerHTML = `
+      <p style="font-size:12.5px"><strong>Nibble16 (4 bits/char = 2.0&times;):</strong> Any variable-length column with <code>|&Sigma;| &le; 16</code> (hex hashes, numeric strings, DNA <code>ACGT</code>). Packs 2 bytes into 1: <code>inv[c0] | (inv[c1] &lt;&lt; 4)</code>.</p>
+      <pre class="code">Input (16 packed bytes in 1 u8x16 register):
+  packed = [ 0xE5, 0x48, ... ]   // low nibble = '5'(5), high nibble = 'e'(14)
+
+4-Instruction fearless_simd Unpack (produces 32 decoded bytes!):
+  1. lo_idx = packed &amp; 0x0F              // extract even characters
+  2. hi_idx = packed &gt;&gt; 4                // extract odd characters
+  3. lo_chr = lut.swizzle_dyn(lo_idx)    // NEON vqtbl1q_u8: 16 parallel lookups!
+     hi_chr = lut.swizzle_dyn(hi_idx)    // 16 more parallel lookups!
+  4. out0   = lo_chr.zip_low(hi_chr)     // interleave [c0,c1,c2,c3,...,c15]
+     out1   = lo_chr.zip_high(hi_chr)    // interleave [c16,c17,...,c31]</pre>
+      <div class="why-box"><strong class="why-label">Why Zero Stored Offsets?</strong>
+      Every row's packed length is deterministically <code>ceil(res_len / 2)</code> (or 0 if NULL / PFOR exception). The wire format omits residual offsets completely and reconstructs them from <code>row_lens</code> during <code>from_bytes()</code>.</div>
+    `;
+  } else {
+    el.innerHTML = `
+      <p style="font-size:12.5px"><strong>Radix64 (6 bits/char = 1.33&times;):</strong> Variable-length strings over <code>|&Sigma;| &le; 64</code> (Base58, Base62, Base64, ULID, JWT). Packs 4 characters (24 bits) into 3 bytes in little-endian bit order:</p>
+      <pre class="code">4 chars (6b each) -&gt; 3 bytes:
+  Byte 0: [ c1[1:0] | c0[5:0] ]
+  Byte 1: [ c2[3:0] | c1[5:2] ]
+  Byte 2: [ c3[5:0] | c2[5:4] ]
+
+SIMD Decode (decode_radix64_simd — 32 output bytes per step!):
+  1. Load 12 packed bytes -&gt; shuffle into 4 x u32 lanes (u32x4)
+  2. Bit-scatter 4 x 6-bit digits into 4 bytes per lane:
+     (w &amp; 0x3F) | ((w &lt;&lt; 2) &amp; 0x3F00) | ((w &lt;&lt; 4) &amp; 0x3F0000) | ((w &lt;&lt; 6) &amp; 0x3F000000)
+  3. Lookup 32 bytes at once across 64-byte Alphabet64 split into (u8x32, u8x32):
+     regs.low_half.concat_swizzle_dyn(regs.high_half, indices)</pre>
+    `;
+  }
+}
+
+function setPforMode(mode) {
+  ['Clean','Dirty','Over'].forEach(k => document.getElementById('pfor'+k).classList.toggle('active', k.toLowerCase() === mode));
+  const el = document.getElementById('pforView');
+  if (mode === 'clean') {
+    el.innerHTML = `
+      <div class="grid-3">
+        <div class="mini-card"><div class="k">flags bit 7 (has_exceptions)</div><div class="v" style="color:var(--c-success)">0 (Absent)</div><div class="s">0 wire bytes, 0 sidecar RAM</div></div>
+        <div class="mini-card"><div class="k">SIMD Hot Loop</div><div class="v">100% Straight-Line</div><div class="s"><code>offsets: None</code> (offset = <code>r * 16</code>)</div></div>
+        <div class="mini-card"><div class="k">Random Access</div><div class="v">0 Exception Checks</div><div class="s">Never touches RadixExceptions</div></div>
+      </div>`;
+  } else if (mode === 'dirty') {
+    el.innerHTML = `
+      <pre class="code">Row 0: "550e8400-e29b-41d4-a716-446655440000" -&gt; packed[0..16]  (16 B in main SIMD stream)
+Row 1: "N/A"  (outlier!)                      -&gt; packed[16..16] ( 0 B! ps == pe flags skip)
+Row 2: NULL   (SQL null!)                     -&gt; packed[16..16] ( 0 B! validity bit = 0; 0 PFOR budget!)
+Row 3: "6ba7b810-9dad-11d1-80b4-00c04fd430c8" -&gt; packed[16..32] (16 B in main SIMD stream)
+
+RadixExceptions sidecar (flags bit 7 = 1):
+  row_ids: [1], offsets: [0, 3], data: b"N/A"</pre>
+      <div class="why-box"><strong class="why-label">Two-Pass Decode = Zero Branch Penalty on Clean Rows</strong>
+      Pass 1 runs the exact same uniform SIMD loop (skipping any row where <code>ps == pe</code>). Pass 2 iterates ONLY the tiny <code>RadixExceptions</code> list and copies <code>"N/A"</code> into Row 1's output slice. Clean rows never pay for dirty rows!</div>`;
+  } else {
+    el.innerHTML = `
+      <div class="warn-box">
+        <strong>Budget Guard Triggered:</strong> Exceptions are accepted ONLY when outliers are <code>&le; 6.25%</code> of rows (<code>N / 16</code>), <code>&le; 10%</code> of raw bytes, AND total wire bytes (including sidecar) still beat the ceiling. Above that threshold, the encoder cleanly rejects Radix and falls through to <code>Symbol</code> or <code>Raw</code>!
+      </div>`;
+  }
+}
+
+/* ================= CHAPTER 5: SYMBOL TRAINER & U8/U12 ================= */
+const TRAIN_ROUNDS = [
+  {
+    r: 'Init (Mask)', maxLen: 1,
+    dict: ['"','{','}',':',',',' ','a','c','d','e','h','i','k','o','p','s','t','u','/'],
+    tokens: ['{','"','p','a','t','h','"',':','"','/','c','h','e','c','k','o','u','t','"','}'],
+    note: 'Single pass records every present byte in a 256-bit mask and assigns a 1-byte symbol to each. Result: 100% coverage, ZERO escape codes ever needed.'
+  },
+  {
+    r: 'Round 1 (max 2B)', maxLen: 2,
+    dict: ['{"', 'pa', 'th', '":', '"/', 'ch', 'ec', 'ko', 'ut', '"}', '...+singles'],
+    tokens: ['{"','pa','th','":','"/','ch','ec','ko','ut','"}'],
+    note: 'Tokenizes sample with 4-way cache-line PhraseIndex, counts adjacent pairs in a 32K Fibonacci hash table, and merges top byte-saving pairs. Max phrase length doubles: 1 -> 2 bytes.'
+  },
+  {
+    r: 'Round 2 (max 4B)', maxLen: 4,
+    dict: ['{"pa', 'th":', '"/ch', 'ecko', 'ut"}', '...+prev'],
+    tokens: ['{"pa','th":','"/ch','ecko','ut"}'],
+    note: 'Conflict-aware lazy max-heap: when ("th", ":") merges into "th": with count 100, remaining counts of "th" and ":" drop by 100 so redundant fragments don\'t waste dictionary slots! Max len: 2 -> 4B.'
+  },
+  {
+    r: 'Round 3 (max 8B)', maxLen: 8,
+    dict: ['{"path":', '"/checko', 'ut"}', '...+prev'],
+    tokens: ['{"path":','"/checko','ut"}'],
+    note: 'Merges 4B pairs into 8B phrases. Notice 20 raw bytes are now just 3 tokens (6.7x on this string!). Max len: 4 -> 8B.'
+  },
+  {
+    r: 'Round 4 (max 16B)', maxLen: 16,
+    dict: ['{"path":"/checko', 'ut"}', '(freq-sorted!)'],
+    tokens: ['{"path":"/checko', 'ut"}'],
+    note: 'Final round reaches 16 bytes — the exact width of one u8x16 SIMD register (2^4 = 16, which is why default train_rounds = 4!). Symbols are then sorted by frequency so hot phrases sit in the lowest L1d cache lines.'
+  }
+];
+let curTrain = 0;
+
+function renderTrain() {
+  document.getElementById('trainRoundBtns').innerHTML = TRAIN_ROUNDS.map((t, i) => `
+    <button class="btn sm ${i === curTrain ? 'active' : ''}" onclick="curTrain=${i};renderTrain()">${t.r}</button>
+  `).join('');
+  const t = TRAIN_ROUNDS[curTrain];
+  const cells = t.tokens.map(tok => `<span class="bcell res" style="padding:0 6px">${tok}</span>`).join('');
+  document.getElementById('trainView').innerHTML = `
+    <div style="font-size:12px;color:var(--c-muted);margin-bottom:4px">Sample row tokenized (${t.tokens.length} tokens, max phrase = ${t.maxLen} B):</div>
+    <div class="byte-strip">${cells}</div>
+    <div class="mini-card" style="margin-top:8px">
+      <div class="k">What Happened in ${t.r}</div>
+      <div class="s" style="color:var(--c-fg);margin-top:3px">${t.note}</div>
+    </div>
+  `;
+}
+
+function renderU12Calc() {
+  const kb = parseInt(document.getElementById('u12Slider').value, 10);
+  const seeded = document.getElementById('u12SeedChk').checked;
+  document.getElementById('u12SizeLabel').textContent = `${kb} KB`;
+  const raw = kb * 1024;
+  // Illustrative model matching train.rs gating thresholds (U12_RAW_BYTES_MIN = 32 KB)
+  const u8Dict = seeded ? 16 : 1650;
+  const u8Pay = Math.round(raw * 0.42);
+  const u8Tot = u8Dict + u8Pay;
+
+  const u12Eligible = seeded || raw >= 32 * 1024;
+  const u12Dict = seeded ? 16 : 24000;
+  // U12 averages longer phrases (~1.75x) but pays 1.5x code width (12b vs 8b) -> ~0.86x payload of U8
+  const u12Pay = Math.round(u8Pay * 0.84);
+  const u12Tot = u12Dict + u12Pay;
+  const u12Wins = u12Eligible && (u12Tot * 1.03 < u8Tot);
+
+  document.getElementById('u12View').innerHTML = `
+    <div class="grid-3">
+      <div class="mini-card">
+        <div class="k">SymbolWidth::U8 (L1d 4 KB)</div>
+        <div class="v">${(u8Tot/1024).toFixed(1)} KB <span style="font-size:12px;color:var(--c-muted)">(${(raw/u8Tot).toFixed(2)}&times;)</span></div>
+        <div class="s">Dict: ${u8Dict} B + Payload: ${(u8Pay/1024).toFixed(1)} KB (1B/tok)</div>
+      </div>
+      <div class="mini-card">
+        <div class="k">SymbolWidth::U12 (L2 64 KB)</div>
+        <div class="v">${(u12Tot/1024).toFixed(1)} KB <span style="font-size:12px;color:var(--c-muted)">(${(raw/u12Tot).toFixed(2)}&times;)</span></div>
+        <div class="s">Dict: ${u12Dict} B + Payload: ${(u12Pay/1024).toFixed(1)} KB (1.5B/tok)</div>
+      </div>
+      <div class="mini-card">
+        <div class="k">Out-of-Sample Gate Decision</div>
+        <div class="v" style="font-size:15px;color:${u12Wins ? 'var(--c-ch4)' : 'var(--c-ch1)'}">${u12Wins ? 'Pick U12' : 'Pick U8 (L1d Fast)'}</div>
+        <div class="s">${!u12Eligible ? 'Skipped: raw &lt; 32 KB floor' : u12Wins ? 'U12 beats U8 by &gt;3% total wire bytes!' : 'U12 dict + 1.5x code width don\'t beat U8 by 3%.'}</div>
+      </div>
+    </div>
+  `;
+}
+
+/* ================= CHAPTER 6: OVERSTORE, 4-QUARTER ILP, U12 PARITY ================= */
+const OS_TOKS = ['https://', 'api.', 'frse', '.dev'];
+let osStep = 0;
+
+function overstoreStep(d) {
+  osStep = Math.max(0, Math.min(OS_TOKS.length, osStep + d));
+  renderOverstore();
+}
+function overstoreReset() { osStep = 0; renderOverstore(); }
+
+function renderOverstore() {
+  const buf = new Array(32).fill('·');
+  const cls = new Array(32).fill('zero');
+  let pos = 0;
+  let lastWrite = 'Ready — click Next Token to execute 16-byte SIMD over-stores.';
+  for (let i = 0; i < osStep; i++) {
+    const tok = OS_TOKS[i];
+    for (let j = 0; j < 16 && pos + j < 32; j++) {
+      if (j < tok.length) {
+        buf[pos + j] = tok[j];
+        cls[pos + j] = (i === osStep - 1) ? 'hit' : 'res';
+      } else {
+        buf[pos + j] = '0';
+        cls[pos + j] = 'const';
+      }
+    }
+    lastWrite = `Token ${i} ("${tok}", len=${tok.length}): wrote 16B at dst[${pos}..${pos+16}], then pos += ${tok.length} -> ${pos + tok.length}`;
+    pos += tok.length;
+  }
+  document.getElementById('overstoreStatus').textContent = `pos = ${pos} / 32 (+64B tail pad)`;
+  document.getElementById('overstoreView').innerHTML = `
+    <div class="byte-strip">${buf.map((ch, i) => `<span class="bcell ${cls[i]}" title="dst[${i}]">${ch}</span>`).join('')}</div>
+    <div class="mono" style="font-size:11.5px;color:var(--c-muted);margin-top:4px">${lastWrite}</div>
+  `;
+}
+
+const ILP_STREAMS = [
+  ['https://', 'shop.', 'com/', 'cart'],
+  ['https://', 'api.',  'io/',  'v2'],
+  ['https://', 'cdn.',  'net/', 'img'],
+  ['https://', 'docs.', 'rs/',  'frse']
+];
+let ilpStep = 0;
+function ilpTick() { ilpStep = (ilpStep + 1) % 5; renderIlp(); }
+function ilpReset() { ilpStep = 0; renderIlp(); }
+function renderIlp() {
+  document.getElementById('ilpLanes').innerHTML = ILP_STREAMS.map((st, q) => {
+    const done = st.slice(0, ilpStep).join('');
+    return `
+      <div class="lane">
+        <div class="lane-head"><span style="color:var(--c-ch1)">Quarter ${q}</span><span>pos=${done.length}</span></div>
+        <div class="mono" style="font-size:11px;word-break:break-all;min-height:20px">${done || '<span style="opacity:0.4">(empty)</span>'}</div>
+      </div>`;
+  }).join('');
+}
+
+function setU12Parity(odd) {
+  document.getElementById('u12EvenBtn').classList.toggle('active', !odd);
+  document.getElementById('u12OddBtn').classList.toggle('active', !!odd);
+  const sh = odd ? 4 : 0;
+  document.getElementById('u12ParityView').innerHTML = `
+    <pre class="code">// 1 branchless u64 load extracts 4 tokens (48 bits):
+let sh = (token_idx &amp; 1) * 4;     // = ${sh} bits
+let b  = (token_idx * 3) &gt;&gt; 1;    // byte offset
+let w  = u64::from_le_bytes(payload[b..b+8]) &gt;&gt; ${sh};
+let c0 = (w      ) &amp; 0xFFF;  // bits ${sh}..${sh+11}
+let c1 = (w &gt;&gt; 12) &amp; 0xFFF;  // bits ${sh+12}..${sh+23}
+let c2 = (w &gt;&gt; 24) &amp; 0xFFF;  // bits ${sh+24}..${sh+35}
+let c3 = (w &gt;&gt; 36) &amp; 0xFFF;  // bits ${sh+36}..${sh+47}
+b += 6; // 4 tokens * 1.5B = 6B -> parity NEVER changes!</pre>
+  `;
+}
+
+/* ================= CHAPTER 7: SHIFT-AND NFA & VERDICTS ================= */
+const NFA_DICT = ['https://', 'shop.', 'example.com/', 'checkout', '/pay', 'products/', '4410'];
+const NFA_ROW  = [0, 1, 2, 3, 4]; // "https://shop.example.com/checkout/pay"
+
+function compileSymbolNfa(sym, needle) {
+  const m = needle.length;
+  if (m === 0) return { emit: 0, cont: 0, finish: 0, shift: 0, hitInside: 1 };
+  const charMask = {};
+  for (let i = 0; i < m; i++) {
+    const ch = needle[i];
+    charMask[ch] = (charMask[ch] || 0) | (1 << i);
+  }
+  const acceptBit = 1 << (m - 1);
+  // 1) Start from empty state (0): compute emit & hitInside
+  let st0 = 0, hitInside = 0;
+  for (const ch of sym) {
+    st0 = ((st0 << 1) | 1) & (charMask[ch] || 0);
+    if (st0 & acceptBit) hitInside = 1;
+  }
+  // 2) For each possible incoming bit k (0..m-1), see if it survives or finishes
+  let cont = 0, finish = 0;
+  const L = sym.length;
+  for (let k = 0; k < m; k++) {
+    let st = 1 << k;
+    let finished = false;
+    for (const ch of sym) {
+      st = (st << 1) & (charMask[ch] || 0);
+      if (st & acceptBit) finished = true;
+    }
+    if (finished) finish |= (1 << k);
+    if (L < m && (st & (1 << (k + L)))) cont |= (1 << (k + L));
+  }
+  const allZero = (st0 === 0 && cont === 0 && finish === 0 && hitInside === 0);
+  return { emit: st0, cont, finish, shift: Math.min(L, 15), hitInside, allZero };
+}
+
+function runNfaLab() {
+  const needle = document.getElementById('nfaNeedle').value;
+  const compiled = NFA_DICT.map(sym => compileSymbolNfa(sym, needle));
+  const m = needle.length;
+  let state = 0, matched = false;
+  let allZeroRow = true;
+  const steps = NFA_ROW.map(tok => {
+    const tr = compiled[tok];
+    if (!tr.allZero) allZeroRow = false;
+    const hitNow = tr.hitInside || ((state & tr.finish) !== 0);
+    if (hitNow) matched = true;
+    const nextState = (((state << tr.shift) & tr.cont) | tr.emit) & ((1 << m) - 1);
+    const info = { tok, sym: NFA_DICT[tok], tr, prevState: state, nextState, hitNow };
+    state = nextState;
+    return info;
+  });
+
+  document.getElementById('nfaLabView').innerHTML = `
+    <div style="font-size:12px;margin-bottom:6px">
+      Compressed row tokens (never decoded!): <code>[0, 1, 2, 3, 4]</code>
+      &rarr; Result: <span class="badge ${matched ? 'good' : 'bad'}">${matched ? 'EXACT MATCH (0 bytes decoded!)' : allZeroRow ? 'SKIPPED IN 1 CHECK: (e0|e1|e2|e3|e4) == 0!' : 'NO MATCH'}</span>
+    </div>
+    <table>
+      <thead><tr><th>Tok</th><th>Phrase</th><th>u64 Transition Summary</th><th>State Before &rarr; After</th><th>Hit?</th></tr></thead>
+      <tbody>
+        ${steps.map(s => `
+          <tr>
+            <td class="mono">${s.tok}</td>
+            <td class="mono">"${s.sym}"</td>
+            <td class="mono" style="font-size:11px">${s.tr.allZero ? '<span style="opacity:0.5">0x00000000 (skip!)</span>' :
+              `emit=0b${s.tr.emit.toString(2)} fin=0b${s.tr.finish.toString(2)} inside=${s.tr.hitInside}`}</td>
+            <td class="mono">0b${s.prevState.toString(2)} &rarr; 0b${s.nextState.toString(2)}</td>
+            <td>${s.hitNow ? '<span class="badge good">HIT!</span>' : '<span class="mono" style="opacity:0.5">—</span>'}</td>
+          </tr>`).join('')}
+      </tbody>
+    </table>
+  `;
+}
+
+const VERDICT_SYMS = ['https://api.io/', 'https://cdn.io/', 'http', 'https://', 'ftp://files/', 'users/'];
+function runVerdictLab() {
+  const pfx = document.getElementById('verdNeedle').value;
+  const rows = VERDICT_SYMS.map((sym, i) => {
+    let v = 'Reject', cls = 'bad', reason = 'First bytes diverge — reject row in O(1)!';
+    if (sym.startsWith(pfx)) { v = 'Accept'; cls = 'good'; reason = 'Phrase already starts with entire prefix — accept row in O(1)!'; }
+    else if (pfx.startsWith(sym)) { v = 'Undecided'; cls = 'warn'; reason = 'Phrase matches prefix so far, but shorter — inspect token 1.'; }
+    return `<tr><td class="mono">${i}</td><td class="mono">"${sym}"</td><td><span class="badge ${cls}">${v}</span></td><td style="font-size:12px;color:var(--c-muted)">${reason}</td></tr>`;
+  }).join('');
+  document.getElementById('verdictView').innerHTML = `
+    <table>
+      <thead><tr><th>Code</th><th>First-Token Phrase</th><th>Verdict</th><th>Action During Row Scan</th></tr></thead>
+      <tbody>${rows}</tbody>
+    </table>
+  `;
+}
+
+/* ================= CHAPTER 8: WIRE FORMAT INSPECTOR ================= */
+const WIRE_SEGS = [
+  { id: 'hdr', name: '11B Header', sub: 'Magic + Flags + N',
+    body: `<pre class="code">Bytes 0..4:  Magic "FRSE"
+Byte  4:     version = 1
+Byte  5:     flags:
+               bits 0..=1 : AnchorMode (0=WholeDict, 1=Stride8, 2=PrefixDict, 3=Direct)
+               bit  2     : anchor_compressed (AnchorTable is Symbol-compressed)
+               bit  3     : uses_external_seed (16B SipHash fingerprint instead of inline dict)
+               bits 4..=6 : ResidualMode (0=Empty, 1=SkeletonNibble16, 2=Nibble16, 3=Radix64, 4=Symbol, 5=Raw)
+               bit  7     : has_exceptions (PFOR RadixExceptions sidecar present)
+Byte  6:     ext_flags:
+               bit  0     : EXT_HAS_NULLS (Arrow LSB-first validity bitmap)
+               bit  1     : EXT_HAS_CHECKSUM (trailing 4B CRC32C)
+               bit  2     : EXT_ANCHOR_FRONT_CODED (adjacent-LCP WholeDict anchors)
+               bits 3..=7 : reserved (MUST be 0)
+Bytes 7..11: num_rows (u32 LE)</pre>
+    <p style="font-size:12.5px"><strong>Why 11 bytes?</strong> Fixed, self-describing, zero ambiguity. <code>FrseBlockRef</code> parses this in <code>O(1)</code> without allocating.</p>` },
+  { id: 'nulls', name: 'Validity Bitmap', sub: 'Optional (ext bit 0)',
+    body: `<p style="font-size:12.5px">Present iff <code>EXT_HAS_NULLS = 1</code>. Exact Arrow-compatible LSB-first bitset of <code>ceil(num_rows / 8)</code> bytes (<code>1 = valid, 0 = SQL NULL</code>). Canonical rule: unused trailing bits in the final byte MUST be <code>0</code>.</p>
+    <p style="font-size:12.5px"><strong>Why Arrow-compatible?</strong> <code>frse-arrow</code> can borrow or copy the validity bitmap directly without bit-reversal or per-row conversion, and non-nullable columns pay <strong>0 bytes</strong>.</p>` },
+  { id: 'dict', name: 'Symbol Dict / Seed', sub: 'Inline or 16B Hash',
+    body: `<p style="font-size:12.5px">Present iff <code>uses_external_seed || anchor_compressed || ResidualMode::Symbol</code>.</p>
+    <p style="font-size:12.5px">&bull; <strong>External Seed:</strong> Just a <strong>16-byte SipHash-2-4-128 fingerprint</strong>! On read, verified against the caller's <code>SeedDictionary</code> so a mismatched dictionary returns a clean <code>CodecError</code> instead of silent garbage.<br>
+    &bull; <strong>Inline Table:</strong> <code>n_syms</code>, <code>width_tag (U8/U12)</code>, <code>max_len</code>, phrase lengths, phrase bytes. Shared across both anchors and residuals!</p>` },
+  { id: 'rad', name: 'Radix Metadata', sub: 'Alphabet / Skeleton',
+    body: `<p style="font-size:12.5px">Present for Radix residual modes only:<br>
+    &bull; <code>Nibble16</code>: 16-byte <code>Alphabet16</code>.<br>
+    &bull; <code>SkeletonNibble16</code>: 16-byte <code>Alphabet16</code> + <code>SkeletonTemplate</code> (<code>total_len</code>, 64-bit <code>const_mask</code>, constant delimiter bytes).<br>
+    &bull; <code>Radix64</code>: 64-byte <code>Alphabet64</code>.</p>
+    <p style="font-size:12.5px">Validated on load: every alphabet byte must be strictly distinct (no duplicate mapping).</p>` },
+  { id: 'data', name: 'Block Data + FOR', sub: 'Anchors, Lens, Payload',
+    body: `<p style="font-size:12.5px">Integer arrays (<code>row_lens</code>, <code>prefix_lens</code>, <code>token_counts</code>) are stored in <strong>64-element Frame-of-Reference (FOR)</strong> bit-packed groups (including sparse groups) with canonical minimal bit-width validation.</p>
+    <p style="font-size:12.5px">&bull; <strong>WholeDictionary:</strong> Sorted <code>AnchorTable</code> (optionally front-coded &amp; Symbol-compressed) + <code>MiniBlockIds</code>.<br>
+    &bull; <strong>Framed:</strong> Optional <code>AnchorTable</code> + <code>row_lens</code> + (<code>prefix_lens</code> or 1B/row <code>row_anchors</code>) + optional <code>RadixExceptions</code> + packed residual stream.</p>` },
+  { id: 'crc', name: 'CRC32C', sub: 'Optional 4B LE',
+    body: `<p style="font-size:12.5px">Present iff <code>EXT_HAS_CHECKSUM = 1</code>. Trailing 4-byte little-endian Castagnoli CRC32C (<code>0x82F63B78</code>) implemented in pure safe Rust slicing-by-8 over every preceding wire byte.</p>
+    <p style="font-size:12.5px"><strong>Why optional?</strong> Container formats like Parquet/Vortex may already verify page CRCs; standalone FRSE blocks can enable it with <code>CodecConfig::with_checksum(true)</code>.</p>` }
+];
+let curWire = 0;
+
+function renderWire() {
+  document.getElementById('wireBar').innerHTML = WIRE_SEGS.map((w, i) => `
+    <div class="wseg ${i === curWire ? 'active' : ''}" onclick="curWire=${i};renderWire()">
+      ${w.name}<small>${w.sub}</small>
+    </div>
+  `).join('');
+  document.getElementById('wireDetail').innerHTML = `<div class="mini-card">${WIRE_SEGS[curWire].body}</div>`;
+}
+
+/* ================= INIT ALL ================= */
+renderTabs();
+renderPhases();
+renderAblations();
+renderSim();
+renderMb();
+setS1Mode('stride8');
+setRadixTab('skel');
+setPforMode('clean');
+renderTrain();
+renderU12Calc();
+renderOverstore();
+renderIlp();
+setU12Parity(0);
+runNfaLab();
+runVerdictLab();
+renderWire();
+</script>
+</body>
+</html>

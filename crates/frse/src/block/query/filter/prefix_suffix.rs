@@ -7,7 +7,7 @@ use super::{PrefixFramed, patch_filter_exceptions};
 use crate::block::query::prune::anchor_id_range;
 use crate::block::{
     BlockData, FrseBlock, PackedResidual, PrefixFrame, PrefixIndex, RadixResidual, ResidualData,
-    STRIDE8_ROWS, SkeletonResidual, raw_row_span, row_len, skeleton_row_span,
+    SkeletonResidual, raw_row_span, row_len, skeleton_row_span,
 };
 use crate::codecs::radix::{
     Alphabet16, Alphabet64, NIBBLE_DIGIT_MASK, RADIX64_DIGIT_MASK, RadixExceptions,
@@ -136,63 +136,39 @@ impl FrseBlock {
         active_rows: ActiveRows<'_>,
         output_bitmap: &mut [u64],
     ) {
-        const GROUPS_PER_WORD: usize = BITMAP_WORD_BITS / STRIDE8_ROWS;
         let PrefixFramed {
             prefix: prefix_frame,
             row_out_offsets,
             residuals,
         } = framed;
-        let group_count = prefix_frame.anchors.count();
-        let word_count = active_rows.row_count().div_ceil(BITMAP_WORD_BITS);
-        for (word_index, out_word) in output_bitmap.iter_mut().enumerate().take(word_count) {
-            let active_word = active_rows.word(word_index);
-            if active_word == 0 {
-                continue;
-            }
-            let mut bits = 0u64;
-            let first_group = word_index * GROUPS_PER_WORD;
-            let end_group = (first_group + GROUPS_PER_WORD).min(group_count);
-            for group_index in first_group..end_group {
-                let group_shift = (group_index - first_group) * STRIDE8_ROWS;
-                let mut group_active = (active_word >> group_shift) & 0xFF;
-                if group_active == 0 {
-                    continue;
+        super::scan_stride8_groups(
+            prefix_frame,
+            prefix_lens,
+            active_rows,
+            output_bitmap,
+            |anchor_slice| {
+                let anchor_lcp = lcp_len(anchor_slice, prefix_needle);
+                (anchor_lcp, anchor_lcp == prefix_needle.len())
+            },
+            |&mut (anchor_lcp, anchor_starts_with_needle), row_index, prefix_len| {
+                let anchor_decides = if anchor_starts_with_needle {
+                    prefix_len >= prefix_needle.len()
+                } else {
+                    prefix_len > anchor_lcp
+                };
+                if anchor_decides {
+                    anchor_starts_with_needle
+                } else {
+                    row_len(row_out_offsets, row_index) >= prefix_needle.len()
+                        && self.residual_starts_with(
+                            residuals,
+                            row_out_offsets,
+                            row_index,
+                            &prefix_needle[prefix_len..],
+                        )
                 }
-                let anchor_lcp = lcp_len(prefix_frame.anchors.slice(group_index), prefix_needle);
-                let anchor_starts_with_needle = anchor_lcp == prefix_needle.len();
-                let base_row = group_index * STRIDE8_ROWS;
-                while group_active != 0 {
-                    let lane = group_active.trailing_zeros() as usize;
-                    group_active &= group_active - 1;
-                    let row_index = base_row + lane;
-                    let prefix_len = usize::from(prefix_lens[row_index]);
-                    // The anchor alone decides a row whose shared prefix covers the whole
-                    // needle (when the anchor starts with it) or the byte where anchor and
-                    // needle first differ.
-                    let anchor_decides = if anchor_starts_with_needle {
-                        prefix_len >= prefix_needle.len()
-                    } else {
-                        prefix_len > anchor_lcp
-                    };
-                    let matched = if anchor_decides {
-                        anchor_starts_with_needle
-                    } else {
-                        row_len(row_out_offsets, row_index) >= prefix_needle.len()
-                            && self.residual_starts_with(
-                                residuals,
-                                row_out_offsets,
-                                row_index,
-                                &prefix_needle[prefix_len..],
-                                prefix_needle,
-                            )
-                    };
-                    if matched {
-                        bits |= 1u64 << (group_shift + lane);
-                    }
-                }
-            }
-            *out_word = bits;
-        }
+            },
+        );
     }
 
     fn filter_starts_with_prefix_dictionary(
@@ -209,6 +185,12 @@ impl FrseBlock {
             residuals,
         } = framed;
         let anchor_verdicts = filter_starts_with_prefix_verdicts(prefix_frame, prefix_needle);
+        if anchor_verdicts[..prefix_frame.anchors.count()]
+            .iter()
+            .all(|&verdict| verdict == 0)
+        {
+            return;
+        }
         let needle_len = prefix_needle.len();
         let row_count = active_rows.row_count();
         // Build each output word branch-free from the verdict bits, then resolve only
@@ -245,7 +227,6 @@ impl FrseBlock {
                         row_out_offsets,
                         row_index,
                         &prefix_needle[prefix_len..],
-                        prefix_needle,
                     ) {
                         bits |= 1u64 << bit;
                     }
@@ -475,30 +456,55 @@ impl FrseBlock {
         active_rows: ActiveRows<'_>,
         output_bitmap: &mut [u64],
     ) {
-        let PrefixFramed {
-            prefix: prefix_frame,
-            row_out_offsets,
-            ..
-        } = framed;
+        self.filter_ends_with_prefix_symbol_inner::<false>(
+            (framed.prefix, framed.row_out_offsets),
+            stream,
+            suffix_needle,
+            active_rows,
+            output_bitmap,
+        );
+    }
+
+    /// Unified `PrefixFrame + Symbol` suffix filter for both exact and ASCII case-insensitive
+    /// matching (`const IGNORE_ASCII_CASE: bool`), sharing `all_verdicts_rejected` short-circuit
+    /// and batched `scan_symbol_verdicts`.
+    pub(super) fn filter_ends_with_prefix_symbol_inner<const IGNORE_ASCII_CASE: bool>(
+        &self,
+        (prefix_frame, row_out_offsets): (&PrefixFrame, &[u32]),
+        stream: SymbolStream<'_>,
+        suffix_needle: &[u8],
+        active_rows: ActiveRows<'_>,
+        output_bitmap: &mut [u64],
+    ) {
         let SymbolStream {
             symbol_table,
             payload,
             ..
         } = stream;
         let suffix_len = suffix_needle.len();
+        let boundary_matches = |row_index: usize| {
+            if IGNORE_ASCII_CASE {
+                self.with_decoded_valid_row(row_index, |decoded| {
+                    crate::util::bytes::ascii_ends_with_ignore_case(decoded, suffix_needle)
+                })
+            } else {
+                self.ends_with_valid(row_index, suffix_needle)
+            }
+        };
         with_scratch(&VERDICT_SCRATCH, |verdict_buffer| {
-            let verdicts = symbol_table.build_suffix_verdicts(suffix_needle, verdict_buffer);
+            let verdicts = if IGNORE_ASCII_CASE {
+                symbol_table.build_suffix_ignore_ascii_case_verdicts(suffix_needle, verdict_buffer)
+            } else {
+                symbol_table.build_suffix_verdicts(suffix_needle, verdict_buffer)
+            };
             if symbol_table.all_verdicts_rejected(verdicts) {
                 // No row with `residual_len >= suffix_len` can match; only rows whose suffix
                 // reaches into the prefix can still match.
-                active_rows.for_each(|row_index| {
+                active_rows.filter_into(output_bitmap, |row_index| {
                     let total_len = row_len(row_out_offsets, row_index);
-                    if total_len >= suffix_len
+                    total_len >= suffix_len
                         && total_len - prefix_frame.prefix_len(row_index) < suffix_len
-                        && self.ends_with_valid(row_index, suffix_needle)
-                    {
-                        set_bit(output_bitmap, row_index);
-                    }
+                        && boundary_matches(row_index)
                 });
                 return;
             }
@@ -512,12 +518,23 @@ impl FrseBlock {
                     if total_len < suffix_len {
                         Some(false)
                     } else if total_len - prefix_frame.prefix_len(row_index) < suffix_len {
-                        Some(self.ends_with_valid(row_index, suffix_needle))
+                        Some(boundary_matches(row_index))
                     } else {
                         None
                     }
                 },
-                |tokens| symbol_early_exit_ends_with(symbol_table, payload, tokens, suffix_needle),
+                |tokens| {
+                    if IGNORE_ASCII_CASE {
+                        crate::codecs::symbol::symbol_early_exit_ends_with_ignore_ascii_case(
+                            symbol_table,
+                            payload,
+                            tokens,
+                            suffix_needle,
+                        )
+                    } else {
+                        symbol_early_exit_ends_with(symbol_table, payload, tokens, suffix_needle)
+                    }
+                },
             );
         });
     }

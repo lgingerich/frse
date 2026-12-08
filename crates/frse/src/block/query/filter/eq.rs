@@ -14,7 +14,7 @@ use super::{PrefixFramed, patch_filter_exceptions};
 use crate::block::query::{STACK_ROW_CAPACITY, STACK_ROW_LEN_MAX};
 use crate::block::{
     AnchorTable, BlockData, FrseBlock, PackedResidual, PrefixIndex, RadixResidual, ResidualData,
-    ResidualMode, STRIDE8_ROWS, SkeletonResidual, Sorted, raw_row_span, row_len, skeleton_row_span,
+    ResidualMode, SkeletonResidual, Sorted, raw_row_span, row_len, skeleton_row_span,
 };
 use crate::codecs::mini_block::MiniBlockIds;
 use crate::codecs::radix::PackedAlphabet;
@@ -24,7 +24,7 @@ use crate::codecs::symbol::{
 };
 use crate::config::DECODE_BUFFER_PADDING;
 use crate::errors::RowError;
-use crate::util::bitmap::{ActiveRows, BITMAP_WORD_BITS, set_bit};
+use crate::util::bitmap::{ActiveRows, set_bit};
 use crate::util::bytes::lcp_len;
 use crate::util::scratch::{with_query_scratch, with_scratch};
 use crate::util::{narrow, u64_to_usize};
@@ -303,54 +303,28 @@ impl FrseBlock {
         active_rows: ActiveRows<'_>,
         output_bitmap: &mut [u64],
     ) {
-        const GROUPS_PER_WORD: usize = BITMAP_WORD_BITS / STRIDE8_ROWS;
         let PrefixFramed {
             prefix: prefix_frame,
             row_out_offsets,
             residuals,
         } = framed;
-        let group_count = prefix_frame.anchors.count();
-        let word_count = active_rows.row_count().div_ceil(BITMAP_WORD_BITS);
-        for (word_index, out_word) in output_bitmap.iter_mut().enumerate().take(word_count) {
-            let active_word = active_rows.word(word_index);
-            if active_word == 0 {
-                continue;
-            }
-            let mut bits = 0u64;
-            let first_group = word_index * GROUPS_PER_WORD;
-            let end_group = (first_group + GROUPS_PER_WORD).min(group_count);
-            for group_index in first_group..end_group {
-                let group_shift = (group_index - first_group) * STRIDE8_ROWS;
-                let mut group_active = (active_word >> group_shift) & 0xFF;
-                if group_active == 0 {
-                    continue;
-                }
-                let anchor_lcp = lcp_len(prefix_frame.anchors.slice(group_index), needle);
-                let base_row = group_index * STRIDE8_ROWS;
-                while group_active != 0 {
-                    let lane = group_active.trailing_zeros() as usize;
-                    group_active &= group_active - 1;
-                    let row_index = base_row + lane;
-                    if row_len(row_out_offsets, row_index) != needle.len() {
-                        continue;
-                    }
-                    let prefix_len = usize::from(prefix_lens[row_index]);
-                    if prefix_len > anchor_lcp {
-                        continue;
-                    }
-                    if self.residual_eq(
+        super::scan_stride8_groups(
+            prefix_frame,
+            prefix_lens,
+            active_rows,
+            output_bitmap,
+            |anchor_slice| lcp_len(anchor_slice, needle),
+            |&mut anchor_lcp, row_index, prefix_len| {
+                row_len(row_out_offsets, row_index) == needle.len()
+                    && prefix_len <= anchor_lcp
+                    && self.residual_eq(
                         residuals,
                         row_out_offsets,
                         row_index,
                         &needle[prefix_len..],
-                        needle,
-                    ) {
-                        bits |= 1u64 << (group_shift + lane);
-                    }
-                }
-            }
-            *out_word = bits;
-        }
+                    )
+            },
+        );
     }
 
     fn filter_eq_prefix_dictionary(
@@ -403,7 +377,6 @@ impl FrseBlock {
                             row_out_offsets,
                             row_index,
                             &needle[anchors.len_of(anchor_id)..],
-                            needle,
                         )
                 }
             }
@@ -869,7 +842,14 @@ fn filter_in_whole_dictionary(
     output_bitmap: &mut [u64],
 ) {
     let needle_count = in_set.needles.len();
-    if needle_count <= 64 && anchors.count() > needle_count * 4 {
+    let anchor_count = anchors.count();
+    let use_binary_search = if needle_count <= 64 {
+        anchor_count > needle_count * 4
+    } else {
+        anchor_count > 0
+            && needle_count.saturating_mul(anchor_count.ilog2() as usize + 1) < anchor_count
+    };
+    if use_binary_search {
         filter_in_whole_dictionary_binary_search(
             anchors,
             ids,

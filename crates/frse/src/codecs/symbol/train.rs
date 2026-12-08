@@ -149,7 +149,7 @@ impl SymbolTable {
 
     /// Train a zero-escape dictionary directly inside [`SymbolTrainScratch`] and measure exact
     /// wire sizes for `targets` without constructing `Arc<SymbolTable>`, `SymbolEncoder`,
-    /// `PhraseIndex`, or `Short2Map`.
+    /// or an owned `PhraseIndex`.
     ///
     /// Returns `None` when the training input contains zero bytes (matching an empty
     /// [`SymbolTable`]).
@@ -598,6 +598,16 @@ pub(super) fn release_symbol_train_thread_scratch() {
     crate::util::scratch::release_lazy_scratch(&SYM_SCRATCH);
 }
 
+#[cfg(test)]
+pub(crate) fn has_symbol_train_thread_scratch() -> bool {
+    SYM_SCRATCH.with(|cell| {
+        let slot = cell.take();
+        let present = slot.is_some();
+        cell.set(slot);
+        present
+    })
+}
+
 /// Open-addressed deduplication set of byte slices stored inside `(table_bytes, symbol_slices)`.
 struct FlatPhraseSet {
     hashes: Vec<u64>,
@@ -795,7 +805,7 @@ impl SymbolTrainScratch {
 
     #[inline(always)]
     fn tokenize(&mut self, source: &[u8], single: &[u16; 256]) {
-        let table_bytes = &self.table_bytes;
+        let table_bytes = self.table_bytes.as_slice();
         let short2 = self.index_scratch.short2_lut();
         self.token_buffer.clear();
         let mut position = 0usize;

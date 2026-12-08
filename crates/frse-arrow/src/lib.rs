@@ -173,12 +173,11 @@ impl FrseCodecArrowExt for FrseCodec {
         array: &A,
         options: EncodeOptions<'_>,
     ) -> Result<FrseBlock, CodecError> {
-        let validity = extract_arrow_validity(array.nulls(), array.len());
-        self.encode_with(
-            EncodeInput::offsets(array.flat_values(), array.flat_offsets())
-                .with_optional_validity(validity.as_deref()),
-            options,
-        )
+        let mut input = EncodeInput::offsets(array.flat_values(), array.flat_offsets());
+        if let Some((validity, bit_offset)) = extract_arrow_validity(array.nulls(), array.len()) {
+            input = input.with_validity_at(validity, bit_offset);
+        }
+        self.encode_with(input, options)
     }
 }
 
@@ -340,8 +339,6 @@ impl FrseBlockArrowExt for FrseBlock {
         let mut byte_offsets = Vec::new();
         self.decode()
             .range(range.clone(), &mut data, &mut byte_offsets)?;
-        let offset_buffer =
-            u32_offsets_to_i32_owned(byte_offsets, data.len(), UTF8_OFFSET_OVERFLOW_DETAIL)?;
         let nulls = if self.has_nulls() {
             exported_nulls(range.len(), move |validity_bytes| {
                 self.decode().validity_range(range, validity_bytes)
@@ -349,11 +346,7 @@ impl FrseBlockArrowExt for FrseBlock {
         } else {
             None
         };
-        Ok(StringArray::try_new(
-            offset_buffer,
-            Buffer::from_vec(data),
-            nulls,
-        )?)
+        finish_selected_string_array(self, data, byte_offsets, nulls)
     }
 
     fn range_to_string_view_array(
@@ -394,8 +387,6 @@ impl FrseBlockArrowExt for FrseBlock {
         let mut byte_offsets = Vec::new();
         self.decode()
             .indices(indices, &mut data, &mut byte_offsets)?;
-        let offset_buffer =
-            u32_offsets_to_i32_owned(byte_offsets, data.len(), UTF8_OFFSET_OVERFLOW_DETAIL)?;
         let nulls = if self.has_nulls() {
             exported_nulls(indices.len(), |validity_bytes| {
                 self.decode().validity_indices(indices, validity_bytes)
@@ -403,11 +394,7 @@ impl FrseBlockArrowExt for FrseBlock {
         } else {
             None
         };
-        Ok(StringArray::try_new(
-            offset_buffer,
-            Buffer::from_vec(data),
-            nulls,
-        )?)
+        finish_selected_string_array(self, data, byte_offsets, nulls)
     }
 
     fn take_to_string_view_array(
@@ -538,10 +525,12 @@ fn validate_utf8_slice(bytes: &[u8]) -> Result<(), FrseArrowError> {
     Ok(())
 }
 
-/// Construct a [`StringViewArray`] from views and buffers already validated by this module.
+/// Construct a [`GenericByteViewArray`](arrow_array::GenericByteViewArray) (`StringViewArray` or
+/// `BinaryViewArray`) from views and buffers already validated by this module.
 ///
-/// Centralizes the crate's sole `unsafe` boundary: callers must only pass `(raw_views, buffers)`
-/// produced by the `VALIDATE_UTF8 = true` view builders below.
+/// One of this crate's two audited `unsafe` boundaries (alongside [`new_validated_byte_array`]):
+/// callers must only pass `(raw_views, buffers)` produced by the view builders below (with
+/// `VALIDATE_UTF8 = true` for `StringViewType`).
 #[allow(
     unsafe_code,
     reason = "single-pass validation avoids arrow-array's per-row O(N) view re-validation in try_new"
@@ -702,14 +691,53 @@ fn for_each_dictionary_id_in_range(
     Ok(())
 }
 
+/// Static source of `WholeDictionary` dictionary IDs for [`whole_dictionary_views`], avoiding
+/// per-row virtual dispatch (`&mut dyn FnMut`).
+trait DictionaryIdSource {
+    fn for_each_id(
+        self,
+        visit: impl FnMut(u32) -> Result<(), FrseArrowError>,
+    ) -> Result<(), FrseArrowError>;
+}
+
+struct DictionaryIdRange<'a> {
+    export: &'a WholeDictionaryExport<'a>,
+    range: Range<u32>,
+}
+
+impl DictionaryIdSource for DictionaryIdRange<'_> {
+    fn for_each_id(
+        self,
+        visit: impl FnMut(u32) -> Result<(), FrseArrowError>,
+    ) -> Result<(), FrseArrowError> {
+        for_each_dictionary_id_in_range(self.export, self.range, visit)
+    }
+}
+
+struct DictionaryIdTake<'a> {
+    export: &'a WholeDictionaryExport<'a>,
+    indices: &'a [u32],
+}
+
+impl DictionaryIdSource for DictionaryIdTake<'_> {
+    fn for_each_id(
+        self,
+        mut visit: impl FnMut(u32) -> Result<(), FrseArrowError>,
+    ) -> Result<(), FrseArrowError> {
+        for &row_index in self.indices {
+            let dictionary_id = self.export.id_at(row_index)?;
+            visit(dictionary_id)?;
+        }
+        Ok(())
+    }
+}
+
 /// Shared view builder for `WholeDictionary` range and take selections, deduplicating compacted
 /// out-of-line entries and UTF-8 validation across repeated dictionary IDs.
 fn whole_dictionary_views<const VALIDATE_UTF8: bool>(
     export: &WholeDictionaryExport<'_>,
     selected_len: usize,
-    for_each_id: impl FnOnce(
-        &mut dyn FnMut(u32) -> Result<(), FrseArrowError>,
-    ) -> Result<(), FrseArrowError>,
+    source: impl DictionaryIdSource,
 ) -> Result<(Vec<u128>, Vec<Buffer>), FrseArrowError> {
     if selected_len == 0 {
         return Ok((Vec::new(), Vec::new()));
@@ -719,8 +747,9 @@ fn whole_dictionary_views<const VALIDATE_UTF8: bool>(
         let dictionary_offsets = export.dictionary_offsets();
         let mut raw_views = Vec::with_capacity(selected_len);
         let mut out_of_line_data = Vec::new();
-        let mut seen_views = HashMap::new();
-        let mut visit = |dictionary_id: u32| {
+        let mut seen_views =
+            HashMap::with_capacity(selected_len.min(export.dictionary_count() as usize));
+        source.for_each_id(|dictionary_id| {
             push_compacted_dictionary_view::<VALIDATE_UTF8>(
                 dictionary_data,
                 dictionary_offsets,
@@ -729,8 +758,7 @@ fn whole_dictionary_views<const VALIDATE_UTF8: bool>(
                 &mut raw_views,
                 &mut out_of_line_data,
             )
-        };
-        for_each_id(&mut visit)?;
+        })?;
         assert_eq!(raw_views.len(), selected_len, "one view per selected row");
         let buffers = if out_of_line_data.is_empty() {
             Vec::new()
@@ -741,11 +769,10 @@ fn whole_dictionary_views<const VALIDATE_UTF8: bool>(
     }
     let (dictionary_views, buffers) = dictionary_view_parts::<VALIDATE_UTF8>(export)?;
     let mut raw_views = Vec::with_capacity(selected_len);
-    let mut visit = |dictionary_id: u32| {
+    source.for_each_id(|dictionary_id| {
         raw_views.push(dictionary_views[dictionary_id as usize]);
         Ok(())
-    };
-    for_each_id(&mut visit)?;
+    })?;
     assert_eq!(raw_views.len(), selected_len, "one view per selected row");
     Ok((raw_views, buffers))
 }
@@ -757,9 +784,7 @@ fn whole_dictionary_range_views<const VALIDATE_UTF8: bool>(
     range: Range<u32>,
 ) -> Result<(Vec<u128>, Vec<Buffer>), FrseArrowError> {
     let range_len = range.len();
-    whole_dictionary_views::<VALIDATE_UTF8>(export, range_len, |visit| {
-        for_each_dictionary_id_in_range(export, range, visit)
-    })
+    whole_dictionary_views::<VALIDATE_UTF8>(export, range_len, DictionaryIdRange { export, range })
 }
 
 /// Views for the `WholeDictionary` rows at `indices`, pointing into one copy of the dictionary
@@ -768,13 +793,11 @@ fn whole_dictionary_take_views<const VALIDATE_UTF8: bool>(
     export: &WholeDictionaryExport<'_>,
     indices: &[u32],
 ) -> Result<(Vec<u128>, Vec<Buffer>), FrseArrowError> {
-    whole_dictionary_views::<VALIDATE_UTF8>(export, indices.len(), |visit| {
-        for &row_index in indices {
-            let dictionary_id = export.id_at(row_index)?;
-            visit(dictionary_id)?;
-        }
-        Ok(())
-    })
+    whole_dictionary_views::<VALIDATE_UTF8>(
+        export,
+        indices.len(),
+        DictionaryIdTake { export, indices },
+    )
 }
 
 /// Views for decoded rows (`data` split at `offsets`), plus the buffers they point into (empty
@@ -799,9 +822,9 @@ fn flat_views<const VALIDATE_UTF8: bool>(
     Ok((raw_views, vec![Buffer::from_vec(data)]))
 }
 
-/// The validity bits of an Arrow array with at least one NULL, as a bitmap starting at bit 0:
-/// zero-copy when the array's bit offset is byte-aligned, one word-wise copy otherwise.
-fn extract_arrow_validity(nulls: Option<&NullBuffer>, len: usize) -> Option<Buffer> {
+/// Borrow the validity bits of an Arrow array with at least one NULL together with its starting
+/// bit offset (zero-copy even when the Arrow `NullBuffer` slice is not byte-aligned).
+fn extract_arrow_validity(nulls: Option<&NullBuffer>, len: usize) -> Option<(&[u8], u64)> {
     let null_buffer = nulls?;
     assert_eq!(
         null_buffer.len(),
@@ -811,13 +834,8 @@ fn extract_arrow_validity(nulls: Option<&NullBuffer>, len: usize) -> Option<Buff
     if null_buffer.null_count() == 0 {
         return None;
     }
-    let validity = null_buffer.inner().sliced();
-    assert_eq!(
-        validity.len(),
-        len.div_ceil(8),
-        "a sliced Arrow bitmap holds exactly ceil(len / 8) bytes"
-    );
-    Some(validity)
+    let boolean_buffer = null_buffer.inner();
+    Some((boolean_buffer.values(), boolean_buffer.offset() as u64))
 }
 
 /// Arrow nulls for `len` exported rows: `copy_validity` writes their validity bits into a
@@ -924,6 +942,34 @@ fn new_validated_byte_array<T: ByteArrayType>(
     //    table + boundaries were just validated as UTF-8 by `validate_utf8_with_offsets`.
     // 3. `nulls`, if present, was just asserted to match `offsets.len() - 1`.
     unsafe { GenericByteArray::<T>::new_unchecked(offsets, values, nulls) }
+}
+
+/// Finish a `range_to_string_array` / `take_to_string_array` decode, using `O(|dict|)` UTF-8
+/// validation on `WholeDictionary` blocks when the decoded selection exceeds the dictionary size
+/// (falling back to `StringArray::try_new` if an unreferenced dictionary entry is non-UTF-8).
+fn finish_selected_string_array(
+    block: &FrseBlock,
+    data: Vec<u8>,
+    byte_offsets: Vec<u32>,
+    nulls: Option<NullBuffer>,
+) -> Result<StringArray, FrseArrowError> {
+    let offset_buffer =
+        u32_offsets_to_i32_owned(byte_offsets, data.len(), UTF8_OFFSET_OVERFLOW_DETAIL)?;
+    if let Some(export) = block.as_whole_dictionary()
+        && data.len() > export.dictionary_data().len()
+        && validate_utf8_with_offsets(export.dictionary_data(), export.dictionary_offsets()).is_ok()
+    {
+        return Ok(new_validated_byte_array::<arrow_array::types::Utf8Type>(
+            offset_buffer,
+            Buffer::from_vec(data),
+            nulls,
+        ));
+    }
+    Ok(StringArray::try_new(
+        offset_buffer,
+        Buffer::from_vec(data),
+        nulls,
+    )?)
 }
 
 fn decode_to_byte_array<T: ByteArrayType, const VALIDATE_UTF8: bool>(

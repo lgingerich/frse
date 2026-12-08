@@ -56,13 +56,19 @@ impl FrseBlock {
             } => (prefix, row_out_offsets, residuals),
         };
         if let Some(prefix_frame) = prefix
-            && self.filter_eq_ignore_ascii_case_prefix_dictionary(
+            && (self.filter_eq_ignore_ascii_case_prefix_dictionary(
                 prefix_frame,
                 row_out_offsets,
                 needle,
                 active_rows,
                 output_bitmap,
-            )
+            ) || self.filter_eq_ignore_ascii_case_stride8(
+                prefix_frame,
+                row_out_offsets,
+                needle,
+                active_rows,
+                output_bitmap,
+            ))
         {
             return Ok(());
         }
@@ -227,7 +233,7 @@ impl FrseBlock {
         } = residuals
         {
             if let Some(prefix_frame) = prefix {
-                self.filter_ends_with_ignore_ascii_case_prefix_symbol(
+                self.filter_ends_with_prefix_symbol_inner::<true>(
                     (prefix_frame, row_out_offsets),
                     SymbolStream::new(symbol_table, token_offsets, payload),
                     suffix_needle,
@@ -344,6 +350,47 @@ impl FrseBlock {
         Ok(())
     }
 
+    fn filter_eq_ignore_ascii_case_stride8(
+        &self,
+        prefix_frame: &PrefixFrame,
+        row_out_offsets: &[u32],
+        needle: &[u8],
+        active_rows: ActiveRows<'_>,
+        output_bitmap: &mut [u64],
+    ) -> bool {
+        let PrefixIndex::Stride8 { prefix_lens } = &prefix_frame.index else {
+            return false;
+        };
+        let BlockData::Framed { residuals, .. } = &self.data else {
+            unreachable!("Stride8Prefix filter only runs on Framed blocks");
+        };
+        super::scan_stride8_groups(
+            prefix_frame,
+            prefix_lens,
+            active_rows,
+            output_bitmap,
+            |anchor| {
+                anchor
+                    .iter()
+                    .zip(needle.iter())
+                    .take_while(|&(a, b)| a.eq_ignore_ascii_case(b))
+                    .count()
+            },
+            |&mut shared_ci, row_index, p_len| {
+                row_len(row_out_offsets, row_index) == needle.len()
+                    && p_len <= shared_ci
+                    && self.ascii_ci_residual_eq(
+                        residuals,
+                        row_out_offsets,
+                        row_index,
+                        needle,
+                        p_len,
+                    )
+            },
+        );
+        true
+    }
+
     fn filter_starts_with_ignore_ascii_case_stride8(
         &self,
         prefix_frame: &PrefixFrame,
@@ -355,62 +402,37 @@ impl FrseBlock {
         let PrefixIndex::Stride8 { prefix_lens } = &prefix_frame.index else {
             return false;
         };
-        let anchors = &prefix_frame.anchors;
         let needle_len = prefix_needle.len();
-        let residuals = match &self.data {
-            BlockData::Framed { residuals, .. } => residuals,
-            BlockData::WholeDictionary { .. } => {
-                unreachable!("Stride8Prefix filter only runs on Framed blocks")
-            }
+        let BlockData::Framed { residuals, .. } = &self.data else {
+            unreachable!("Stride8Prefix filter only runs on Framed blocks");
         };
-        const GROUPS_PER_WORD: usize = BITMAP_WORD_BITS / crate::block::STRIDE8_ROWS;
-        let group_count = anchors.count();
-        let word_count = active_rows.row_count().div_ceil(BITMAP_WORD_BITS);
-        for (word_index, out_word) in output_bitmap.iter_mut().enumerate().take(word_count) {
-            let active_word = active_rows.word(word_index);
-            if active_word == 0 {
-                continue;
-            }
-            let first_group = word_index * GROUPS_PER_WORD;
-            let end_group = (first_group + GROUPS_PER_WORD).min(group_count);
-            let mut bits = 0u64;
-            for group_index in first_group..end_group {
-                let group_shift = (group_index - first_group) * crate::block::STRIDE8_ROWS;
-                let mut group_active = (active_word >> group_shift) & 0xFF;
-                if group_active == 0 {
-                    continue;
-                }
-                let anchor = anchors.slice(group_index);
-                let shared_ci = anchor
+        super::scan_stride8_groups(
+            prefix_frame,
+            prefix_lens,
+            active_rows,
+            output_bitmap,
+            |anchor| {
+                anchor
                     .iter()
                     .zip(prefix_needle.iter())
                     .take_while(|&(a, b)| a.eq_ignore_ascii_case(b))
-                    .count();
-                let base_row = group_index * crate::block::STRIDE8_ROWS;
-                while group_active != 0 {
-                    let lane = group_active.trailing_zeros() as usize;
-                    group_active &= group_active - 1;
-                    let row_index = base_row + lane;
-                    let p_len = usize::from(prefix_lens[row_index]);
-                    if p_len > shared_ci && shared_ci < needle_len {
-                        continue;
-                    }
-                    let matched = p_len >= needle_len
-                        || (row_len(row_out_offsets, row_index) >= needle_len
-                            && self.ascii_ci_residual_starts_with(
-                                residuals,
-                                row_out_offsets,
-                                row_index,
-                                prefix_needle,
-                                p_len,
-                            ));
-                    if matched {
-                        bits |= 1u64 << (group_shift + lane);
-                    }
+                    .count()
+            },
+            |&mut shared_ci, row_index, p_len| {
+                if p_len > shared_ci && shared_ci < needle_len {
+                    return false;
                 }
-            }
-            *out_word = bits;
-        }
+                p_len >= needle_len
+                    || (row_len(row_out_offsets, row_index) >= needle_len
+                        && self.ascii_ci_residual_starts_with(
+                            residuals,
+                            row_out_offsets,
+                            row_index,
+                            prefix_needle,
+                            p_len,
+                        ))
+            },
+        );
         true
     }
 
@@ -513,59 +535,6 @@ impl FrseBlock {
             _ => self
                 .with_decoded_valid_row(row_index, |decoded| ascii_eq_ignore_case(decoded, needle)),
         }
-    }
-
-    /// `PrefixFrame + Symbol` ASCII case-insensitive suffix filter: checks the residual's last
-    /// token verdict first when `residual_len >= suffix_len`, and falls back to full-row check
-    /// only when the suffix spans the prefix/residual boundary.
-    fn filter_ends_with_ignore_ascii_case_prefix_symbol(
-        &self,
-        (prefix_frame, row_out_offsets): (&PrefixFrame, &[u32]),
-        stream: SymbolStream<'_>,
-        suffix_needle: &[u8],
-        active_rows: ActiveRows<'_>,
-        output_bitmap: &mut [u64],
-    ) {
-        let SymbolStream {
-            symbol_table,
-            token_offsets,
-            payload,
-        } = stream;
-        let suffix_len = suffix_needle.len();
-        with_scratch(&VERDICT_SCRATCH, |verdict_buffer| {
-            let verdicts =
-                symbol_table.build_suffix_ignore_ascii_case_verdicts(suffix_needle, verdict_buffer);
-            active_rows.for_each(|row_index| {
-                let total_len = row_len(row_out_offsets, row_index);
-                if total_len < suffix_len {
-                    return;
-                }
-                let prefix_len = prefix_frame.prefix_len(row_index);
-                let residual_len = total_len - prefix_len;
-                let matched = if residual_len >= suffix_len {
-                    let token_start = token_offsets[row_index] as usize;
-                    let token_end = token_offsets[row_index + 1] as usize;
-                    let last_code = symbol_table.token_at(payload, token_end - 1);
-                    match verdicts[last_code] {
-                        Verdict::Reject => false,
-                        Verdict::Accept => true,
-                        Verdict::Undecided => symbol_early_exit_ends_with_ignore_ascii_case(
-                            symbol_table,
-                            payload,
-                            token_start..token_end,
-                            suffix_needle,
-                        ),
-                    }
-                } else {
-                    self.with_decoded_valid_row(row_index, |decoded| {
-                        ascii_ends_with_ignore_case(decoded, suffix_needle)
-                    })
-                };
-                if matched {
-                    set_bit(output_bitmap, row_index);
-                }
-            });
-        });
     }
 
     /// `PrefixDictionary` ASCII case-insensitive prefix filter using a 256-entry anchor verdict

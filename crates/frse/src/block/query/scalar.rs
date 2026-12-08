@@ -20,25 +20,10 @@ use crate::util::scratch::with_query_scratch;
 
 /// Target byte pattern for matching the suffix of a framed residual slice.
 enum ResidualSuffixTarget<'a> {
-    /// The entire residual must equal `residual_bytes`, the tail of `full_suffix` (when the full
-    /// needle spans into the prefix).
-    Exact {
-        residual_bytes: &'a [u8],
-        full_suffix: &'a [u8],
-    },
-    /// The residual must end with `suffix` (the full needle) starting at byte offset
-    /// `start_offset`.
+    /// The entire residual must equal `residual_bytes` (when the full needle spans into the prefix).
+    Exact { residual_bytes: &'a [u8] },
+    /// The residual must end with `suffix` starting at byte offset `start_offset`.
     Tail { suffix: &'a [u8], start_offset: u32 },
-}
-
-impl ResidualSuffixTarget<'_> {
-    /// The whole suffix needle, for the decode-and-compare fallback.
-    const fn full_suffix(&self) -> &[u8] {
-        match self {
-            Self::Exact { full_suffix, .. } => full_suffix,
-            Self::Tail { suffix, .. } => suffix,
-        }
-    }
 }
 
 impl FrseBlock {
@@ -115,13 +100,13 @@ impl FrseBlock {
                     0
                 };
                 let remaining = &needle[prefix_len..];
-                self.residual_eq(residuals, row_out_offsets, row_id, remaining, needle)
+                self.residual_eq(residuals, row_out_offsets, row_id, remaining)
             }
         }
     }
 
-    /// Compare `row_id`'s residual against `remaining` (the tail of `full_needle` past the row's
-    /// already-verified prefix). Caller must ensure `row_len(row_id) == full_needle.len()`.
+    /// Compare `row_id`'s residual against `remaining` (the tail of the needle past the row's
+    /// already-verified prefix). Caller must ensure `row_len(row_id) == needle.len()`.
     #[inline]
     pub(super) fn residual_eq(
         &self,
@@ -129,7 +114,6 @@ impl FrseBlock {
         row_out_offsets: &[u32],
         row_id: usize,
         remaining: &[u8],
-        full_needle: &[u8],
     ) -> bool {
         if remaining.is_empty() {
             return true;
@@ -154,13 +138,7 @@ impl FrseBlock {
                 token_offsets[row_id] as usize..token_offsets[row_id + 1] as usize,
                 remaining,
             ),
-            ResidualData::Radix(radix) => {
-                if let Some(matched) = radix.row_eq(row_id, remaining) {
-                    matched
-                } else {
-                    self.with_decoded_valid_row(row_id, |decoded| decoded == full_needle)
-                }
-            }
+            ResidualData::Radix(radix) => radix.row_eq(row_id, remaining),
         }
     }
 
@@ -355,19 +333,13 @@ impl FrseBlock {
                     return true;
                 }
                 let remaining = &prefix_needle[prefix_slice.len()..];
-                self.residual_starts_with(
-                    residuals,
-                    row_out_offsets,
-                    row_id,
-                    remaining,
-                    prefix_needle,
-                )
+                self.residual_starts_with(residuals, row_out_offsets, row_id, remaining)
             }
         }
     }
 
-    /// Check whether `row_id`'s residual starts with `remaining` (the tail of `full_prefix` past
-    /// the row's already-verified prefix). Caller must ensure `row_len(row_id) >= full_prefix.len()`.
+    /// Check whether `row_id`'s residual starts with `remaining` (the tail of the prefix past the
+    /// row's already-verified prefix). Caller must ensure `row_len(row_id) >= full_prefix.len()`.
     #[inline]
     pub(super) fn residual_starts_with(
         &self,
@@ -375,7 +347,6 @@ impl FrseBlock {
         row_out_offsets: &[u32],
         row_id: usize,
         remaining: &[u8],
-        full_prefix: &[u8],
     ) -> bool {
         if remaining.is_empty() {
             return true;
@@ -400,13 +371,7 @@ impl FrseBlock {
                 token_offsets[row_id] as usize..token_offsets[row_id + 1] as usize,
                 remaining,
             ),
-            ResidualData::Radix(radix) => {
-                if let Some(matched) = radix.row_starts_with(row_id, remaining) {
-                    matched
-                } else {
-                    self.with_decoded_valid_row(row_id, |decoded| decoded.starts_with(full_prefix))
-                }
-            }
+            ResidualData::Radix(radix) => radix.row_starts_with(row_id, remaining),
         }
     }
 
@@ -471,7 +436,6 @@ impl FrseBlock {
                         row_id,
                         ResidualSuffixTarget::Exact {
                             residual_bytes: remaining_suffix,
-                            full_suffix: suffix_needle,
                         },
                     )
                 }
@@ -486,9 +450,8 @@ impl FrseBlock {
         row_id: usize,
         target: ResidualSuffixTarget<'_>,
     ) -> bool {
-        let full_suffix = target.full_suffix();
         let (target_bytes, placement) = match target {
-            ResidualSuffixTarget::Exact { residual_bytes, .. } => {
+            ResidualSuffixTarget::Exact { residual_bytes } => {
                 (residual_bytes, SuffixPlacement::Whole)
             }
             ResidualSuffixTarget::Tail {
@@ -536,13 +499,7 @@ impl FrseBlock {
                     )
                 }
             }
-            ResidualData::Radix(radix) => {
-                if let Some(matched) = radix.row_matches_suffix(row_id, target_bytes, placement) {
-                    matched
-                } else {
-                    self.with_decoded_valid_row(row_id, |decoded| decoded.ends_with(full_suffix))
-                }
-            }
+            ResidualData::Radix(radix) => radix.row_matches_suffix(row_id, target_bytes, placement),
         }
     }
 

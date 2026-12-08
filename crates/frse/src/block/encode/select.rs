@@ -1076,11 +1076,14 @@ fn estimate_anchor_payload_wire(
 
     encode_anchor_sample_with_choice(
         anchor_slices,
-        raw_sample_bytes,
-        anchor_scale,
-        raw_full,
+        AnchorSampleScale {
+            raw_sample_bytes,
+            anchor_scale,
+            raw_full,
+        },
         choice,
         symbol_table_extra,
+        scratch,
     )
 }
 
@@ -1103,11 +1106,14 @@ fn estimate_anchor_payload_wire_standalone(
             let choice = SymbolChoice::Seed(seed_dictionary);
             return encode_anchor_sample_with_choice(
                 anchor_slices,
-                raw_sample_bytes,
-                anchor_scale,
-                raw_full,
+                AnchorSampleScale {
+                    raw_sample_bytes,
+                    anchor_scale,
+                    raw_full,
+                },
                 &choice,
                 choice.wire_overhead(),
+                scratch,
             );
         }
     } else if raw_full < ANCHOR_TRAINING_BYTES_MIN {
@@ -1137,25 +1143,30 @@ fn estimate_anchor_payload_wire_standalone(
     }
 }
 
-fn encode_anchor_sample_with_choice(
-    anchor_slices: &[&[u8]],
+struct AnchorSampleScale {
     raw_sample_bytes: usize,
     anchor_scale: f64,
     raw_full: usize,
+}
+
+fn encode_anchor_sample_with_choice(
+    anchor_slices: &[&[u8]],
+    scale: AnchorSampleScale,
     choice: &SymbolChoice<'_>,
     symbol_table_extra: usize,
+    scratch: Option<&mut SymbolScratchSlot>,
 ) -> usize {
-    let mut flat = Vec::with_capacity(raw_sample_bytes);
+    let mut flat = Vec::with_capacity(scale.raw_sample_bytes);
     for &anchor in anchor_slices {
         flat.extend_from_slice(anchor);
     }
     if choice.symbol_table().symbol_count() > 0 && choice.encoder().covers_all_bytes(&flat) {
-        let token_count = choice.encoder().count_slice_tokens(&flat, None);
+        let token_count = choice.encoder().count_slice_tokens(&flat, scratch);
         let compressed_len = choice.symbol_table().payload_byte_len(token_count);
-        let compressed_full = symbol_table_extra + scale_bytes(compressed_len, anchor_scale);
-        compressed_full.min(raw_full)
+        let compressed_full = symbol_table_extra + scale_bytes(compressed_len, scale.anchor_scale);
+        compressed_full.min(scale.raw_full)
     } else {
-        raw_full
+        scale.raw_full
     }
 }
 

@@ -129,6 +129,7 @@ pub struct FrseCodec {
 pub struct EncodeInput<'a> {
     source: EncodeSource<'a>,
     validity: Option<&'a [u8]>,
+    validity_bit_offset: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -148,6 +149,7 @@ impl<'a> EncodeInput<'a> {
         Self {
             source: EncodeSource::Slices(rows),
             validity: None,
+            validity_bit_offset: 0,
         }
     }
 
@@ -164,6 +166,7 @@ impl<'a> EncodeInput<'a> {
                 byte_offsets: erase_offsets(byte_offsets),
             },
             validity: None,
+            validity_bit_offset: 0,
         }
     }
 
@@ -172,6 +175,18 @@ impl<'a> EncodeInput<'a> {
     #[must_use]
     pub const fn with_validity(mut self, validity: &'a [u8]) -> Self {
         self.validity = Some(validity);
+        self.validity_bit_offset = 0;
+        self
+    }
+
+    /// Attach an Arrow-compatible LSB-first validity bitmap starting at `bit_offset` bits into
+    /// `validity` (`1` = valid, `0` = `NULL`), avoiding an intermediate copy for sliced bitmaps
+    /// whose start is not byte-aligned.
+    #[inline]
+    #[must_use]
+    pub const fn with_validity_at(mut self, validity: &'a [u8], bit_offset: u64) -> Self {
+        self.validity = Some(validity);
+        self.validity_bit_offset = bit_offset;
         self
     }
 
@@ -181,6 +196,7 @@ impl<'a> EncodeInput<'a> {
     #[must_use]
     pub const fn with_optional_validity(mut self, validity: Option<&'a [u8]>) -> Self {
         self.validity = validity;
+        self.validity_bit_offset = 0;
         self
     }
 }
@@ -227,20 +243,24 @@ impl FrseCodec {
     ) -> Result<FrseBlock, CodecError> {
         match input.source {
             EncodeSource::Slices(rows) => {
-                let rows_source = SliceRows::new(rows, input.validity)?;
+                let rows_source =
+                    SliceRows::new_at(rows, input.validity, input.validity_bit_offset)?;
                 Ok(FrseBlock::encode_source(rows_source, &self.config, options))
             }
             EncodeSource::Offsets { data, byte_offsets } => match byte_offsets {
                 OffsetSlice::I32(offsets) => {
-                    let rows_source = FlatRows::new(data, offsets, input.validity)?;
+                    let rows_source =
+                        FlatRows::new_at(data, offsets, input.validity, input.validity_bit_offset)?;
                     Ok(FrseBlock::encode_source(rows_source, &self.config, options))
                 }
                 OffsetSlice::U32(offsets) => {
-                    let rows_source = FlatRows::new(data, offsets, input.validity)?;
+                    let rows_source =
+                        FlatRows::new_at(data, offsets, input.validity, input.validity_bit_offset)?;
                     Ok(FrseBlock::encode_source(rows_source, &self.config, options))
                 }
                 OffsetSlice::I64(offsets) => {
-                    let rows_source = FlatRows::new(data, offsets, input.validity)?;
+                    let rows_source =
+                        FlatRows::new_at(data, offsets, input.validity, input.validity_bit_offset)?;
                     Ok(FrseBlock::encode_source(rows_source, &self.config, options))
                 }
             },

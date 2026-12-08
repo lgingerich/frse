@@ -1,4 +1,4 @@
-//! Shared O(1) lossless 4-way cache-line `PhraseIndex` (+ overflow) + `Short2Map` phrase matcher.
+//! Shared O(1) lossless 4-way cache-line `PhraseIndex` (+ overflow) and 2-byte LUT phrase matcher.
 //!
 //! Used by both the multi-round trainer ([`super::train`]) and the production greedy encoder
 //! ([`super::encode`]) so phrase lookup logic exists in exactly one place.
@@ -295,11 +295,11 @@ impl PhraseIndex {
 
     /// Longest-match greedy lookup using a 64K direct 2-byte LUT (`source.len() - position >= 8`).
     #[inline(always)]
-    pub(super) fn match_fast8_lut(
+    pub(super) fn match_fast8_lut<T: PhraseTail + ?Sized>(
         &self,
         source: &[u8],
         position: usize,
-        table_bytes: &[u8],
+        tails: &T,
         single: &[u16; 256],
         short2_lut: &[u16],
     ) -> (usize, u16) {
@@ -313,7 +313,7 @@ impl PhraseIndex {
             source[position + 6],
             source[position + 7],
         ]);
-        if let Some(hit) = self.match_fast8(word, source, position, table_bytes) {
+        if let Some(hit) = self.match_fast8(word, source, position, tails) {
             return hit;
         }
         let pair_code = short2_lut[(word & 0xFFFF) as usize];

@@ -19,7 +19,7 @@ const _: () = assert!(GROUP_ROWS as usize == MINI_BLOCK_ROWS);
 
 /// Minimum number of mini-block groups before [`decode_whole_dictionary_simd`] splits into four
 /// interleaved ILP quarters (2 groups per quarter).
-pub(super) const WHOLE_DICT_QUARTER_GROUPS_MIN: usize = 8;
+const WHOLE_DICT_QUARTER_GROUPS_MIN: usize = 8;
 
 /// One disjoint group quarter used by the 4-quarter `WholeDictionary` decoder.
 ///

@@ -559,6 +559,16 @@ pub(super) fn filter_in_whole_dictionary_binary_search(
     output_bitmap: &mut [u64],
 ) {
     let anchor_count = anchors.count();
+    if needles.len() > 64 {
+        filter_in_whole_dictionary_binary_search_wide(
+            anchors,
+            ids,
+            needles,
+            active_rows,
+            output_bitmap,
+        );
+        return;
+    }
     let mut matched_ids = [0u32; 64];
     let mut match_count = 0usize;
     for &needle in needles {
@@ -589,23 +599,73 @@ pub(super) fn filter_in_whole_dictionary_binary_search(
             for &id in &matched_ids[..match_count] {
                 anchor_matches[id as usize] = true;
             }
-            if ids.bit_width() == 8 {
-                scan_whole_dictionary_groups(
-                    ids,
-                    active_rows,
-                    output_bitmap,
-                    &BroadcastU8Matcher { anchor_matches },
-                );
-            } else {
-                scan_whole_dictionary_groups(
-                    ids,
-                    active_rows,
-                    output_bitmap,
-                    &BroadcastWideMatcher { anchor_matches },
-                );
-            }
+            scan_whole_dictionary_anchor_matches(ids, anchor_matches, active_rows, output_bitmap);
         },
     );
+}
+
+fn filter_in_whole_dictionary_binary_search_wide(
+    anchors: &AnchorTable<Sorted>,
+    ids: &MiniBlockIds,
+    needles: &[&[u8]],
+    active_rows: ActiveRows<'_>,
+    output_bitmap: &mut [u64],
+) {
+    let anchor_count = anchors.count();
+    with_query_scratch(
+        |scratch| &scratch.anchor_flag,
+        |anchor_matches| {
+            anchor_matches.clear();
+            anchor_matches.resize(anchor_count, false);
+            let mut match_count = 0usize;
+            let mut last_match_id = 0u32;
+            for &needle in needles {
+                if let Ok(anchor_index) = anchors.binary_search(needle)
+                    && !anchor_matches[anchor_index]
+                {
+                    anchor_matches[anchor_index] = true;
+                    last_match_id = narrow(anchor_index);
+                    match_count += 1;
+                }
+            }
+            if match_count == 0 {
+                return;
+            }
+            if match_count == anchor_count {
+                active_rows.fill(output_bitmap);
+                return;
+            }
+            if match_count == 1 {
+                filter_id_eq_whole_dictionary(ids, last_match_id, active_rows, output_bitmap);
+                return;
+            }
+            scan_whole_dictionary_anchor_matches(ids, anchor_matches, active_rows, output_bitmap);
+        },
+    );
+}
+
+#[inline]
+fn scan_whole_dictionary_anchor_matches(
+    ids: &MiniBlockIds,
+    anchor_matches: &[bool],
+    active_rows: ActiveRows<'_>,
+    output_bitmap: &mut [u64],
+) {
+    if ids.bit_width() == 8 {
+        scan_whole_dictionary_groups(
+            ids,
+            active_rows,
+            output_bitmap,
+            &BroadcastU8Matcher { anchor_matches },
+        );
+    } else {
+        scan_whole_dictionary_groups(
+            ids,
+            active_rows,
+            output_bitmap,
+            &BroadcastWideMatcher { anchor_matches },
+        );
+    }
 }
 
 /// Evaluate `predicate` once per distinct `WholeDictionary` anchor and broadcast to all 64-row

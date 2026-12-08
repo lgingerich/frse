@@ -220,16 +220,7 @@ fn assert_framed_totals(row_out_offsets: &[u32], row_count: usize, total_raw_byt
 }
 
 fn collect_row_offsets<'a, R: RowSource<'a>>(rows: &R) -> (Vec<u32>, usize) {
-    let mut row_out_offsets = Vec::with_capacity(rows.len() + 1);
-    row_out_offsets.push(0u32);
-    let mut running_offset = 0u32;
-    for row_index in 0..rows.len() {
-        if let Some(row) = rows.row_opt(row_index) {
-            running_offset += narrow::<u32, _>(row.len());
-        }
-        row_out_offsets.push(running_offset);
-    }
-    (row_out_offsets, running_offset as usize)
+    rows.collect_row_offsets()
 }
 
 #[cfg(test)]

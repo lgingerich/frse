@@ -83,7 +83,7 @@ pub struct FrseBlockRef<'a> {
     rows_max: u32,
     decoded_bytes_max: u32,
     metadata: BorrowedMetadata<'a>,
-    owned: OnceLock<Result<FrseBlock, CodecError>>,
+    owned: OnceLock<Result<Box<FrseBlock>, CodecError>>,
 }
 
 impl<'a> FrseBlockRef<'a> {
@@ -259,8 +259,9 @@ impl<'a> FrseBlockRef<'a> {
     /// Total uncompressed string payload size in bytes across all valid rows, computed directly
     /// from the borrowed wire buffer with **zero block materialization** (zero heap allocation
     /// for all non-`WholeDictionary` blocks and for `WholeDictionary` blocks with `<= 256`
-    /// anchors; larger `WholeDictionary` tables lazily index one `u32` byte offset per 64-anchor
-    /// group).
+    /// anchors; `257..=65_536` anchors unpack into a reused thread-local scratch table, and
+    /// larger tables fall back to a 4-slot decoded-group stack cache with lazily indexed
+    /// 64-anchor group offsets).
     ///
     /// Callers enforcing per-page or query-engine memory budgets (e.g. rejecting decompression
     /// bombs before calling [`BlockDecoder::all`](crate::BlockDecoder::all) or
@@ -296,7 +297,6 @@ impl<'a> FrseBlockRef<'a> {
         };
         const STACK_TABLE_MAX_ANCHORS: usize = 256;
         const SCRATCH_TABLE_MAX_ANCHORS: usize = 65_536;
-        const GROUP_CACHE_SLOTS: usize = 4;
 
         let anchor_count = *anchor_count as usize;
         let row_count = self.row_count as usize;
@@ -322,27 +322,40 @@ impl<'a> FrseBlockRef<'a> {
                 },
             )?
         } else {
-            // Direct-mapped 4-slot stack cache (1 KiB) fallback for pathological anchor counts.
-            // `u32::MAX` is an impossible group index (`anchor_count <= u32::MAX` =>
-            // `group_index <= u32::MAX / 64 < u32::MAX`).
-            let mut cache_tags = [u32::MAX; GROUP_CACHE_SLOTS];
-            let mut cache_values = [[0u32; PACKED_GROUP_SIZE]; GROUP_CACHE_SLOTS];
-            MiniBlockIds::sum_wire_lengths(&mut reader, row_count, anchor_count, |anchor_id| {
-                let group_index = anchor_id / PACKED_GROUP_SIZE;
-                let lane = anchor_id % PACKED_GROUP_SIZE;
-                let slot = group_index & (GROUP_CACHE_SLOTS - 1);
-                let tag: u32 = narrow(group_index);
-                if cache_tags[slot] != tag {
-                    let _ = anchor_lens.unpack_group(group_index, &mut cache_values[slot])?;
-                    cache_tags[slot] = tag;
-                }
-                Ok(cache_values[slot][lane])
-            })?
+            sum_whole_dictionary_lengths_cached(&mut reader, row_count, anchor_count, anchor_lens)?
         };
         reader.finish()?;
         Ok(total)
     }
+}
 
+/// Direct-mapped 4-slot stack cache (1 KiB) fallback for `WholeDictionary` `total_raw_bytes`
+/// when `anchor_count` exceeds the TLS scratch table ceiling.
+fn sum_whole_dictionary_lengths_cached(
+    reader: &mut WireReader<'_>,
+    row_count: usize,
+    anchor_count: usize,
+    anchor_lens: &BorrowedPackedU32<'_>,
+) -> Result<u32, CodecError> {
+    const GROUP_CACHE_SLOTS: usize = 4;
+    // `u32::MAX` is an impossible group index (`anchor_count <= u32::MAX` =>
+    // `group_index <= u32::MAX / 64 < u32::MAX`).
+    let mut cache_tags = [u32::MAX; GROUP_CACHE_SLOTS];
+    let mut cache_values = [[0u32; PACKED_GROUP_SIZE]; GROUP_CACHE_SLOTS];
+    MiniBlockIds::sum_wire_lengths(reader, row_count, anchor_count, |anchor_id| {
+        let group_index = anchor_id / PACKED_GROUP_SIZE;
+        let lane = anchor_id % PACKED_GROUP_SIZE;
+        let slot = group_index & (GROUP_CACHE_SLOTS - 1);
+        let tag: u32 = narrow(group_index);
+        if cache_tags[slot] != tag {
+            let _ = anchor_lens.unpack_group(group_index, &mut cache_values[slot])?;
+            cache_tags[slot] = tag;
+        }
+        Ok(cache_values[slot][lane])
+    })
+}
+
+impl<'a> FrseBlockRef<'a> {
     /// Returns `true` if this block carries a wire validity bitmap (`EXT_HAS_NULLS`).
     #[inline]
     #[must_use]
@@ -368,17 +381,7 @@ impl<'a> FrseBlockRef<'a> {
                 (self.row_count as usize).div_ceil(8),
                 "the loader borrows exactly ceil(row_count / 8) bitmap bytes"
             );
-            let mut valid = 0u32;
-            for (byte_index, &byte) in (0u32..).zip(validity_bytes.iter()) {
-                let bits = (self.row_count - byte_index * 8).min(8);
-                let mask = if bits == 8 { 0xFF } else { (1u8 << bits) - 1 };
-                valid += (byte & mask).count_ones();
-            }
-            assert!(
-                valid <= self.row_count,
-                "bits past row_count are masked off above"
-            );
-            self.row_count - valid
+            crate::util::bitmap::count_null_bits(validity_bytes, self.row_count)
         })
     }
 
@@ -552,7 +555,10 @@ impl<'a> FrseBlockRef<'a> {
     /// Panics only if an internal invariant is broken, which is a bug in this crate; never on
     /// caller input or wire bytes (those return errors).
     pub fn as_block(&self) -> Result<&FrseBlock, CodecError> {
-        match self.owned.get_or_init(|| self.materialize_block()) {
+        match self
+            .owned
+            .get_or_init(|| self.materialize_block().map(Box::new))
+        {
             Ok(block) => Ok(block),
             Err(err) => Err(err.clone()),
         }
@@ -561,7 +567,10 @@ impl<'a> FrseBlockRef<'a> {
     /// Convert (or clone) into an owned [`FrseBlock`], skipping redundant CRC32C verification.
     pub fn to_owned_block(&self) -> Result<FrseBlock, CodecError> {
         if let Some(cached) = self.owned.get() {
-            return cached.clone();
+            return match cached {
+                Ok(block) => Ok((**block).clone()),
+                Err(err) => Err(err.clone()),
+            };
         }
         self.materialize_block()
     }
@@ -667,40 +676,14 @@ fn parse_prefix_borrowed_metadata<'a>(
 ) -> Result<BorrowedMetadata<'a>, CodecError> {
     // Validate and skip the residual header and anchor table (`?` propagates bad input); only the
     // reader position matters, because this view borrows nothing from them.
-    match flags.residual_mode {
-        ResidualMode::Nibble16 => {
-            let _ = Alphabet16::read_wire_mask(&mut reader)?;
-        }
-        ResidualMode::SkeletonNibble16 => {
-            let _ = Alphabet16::read_wire_mask(&mut reader)?;
-            SkeletonTemplate::skip_wire(&mut reader)?;
-        }
-        ResidualMode::Radix64 => {
-            let _ = Alphabet64::read_wire_mask(&mut reader)?;
-        }
-        ResidualMode::Empty | ResidualMode::Symbol | ResidualMode::Raw => {}
-    }
+    super::wire::skip_radix_wire_header(&mut reader, flags.residual_mode)?;
     let (anchor_count, _) = borrow_anchor_table_lens(&mut reader, false)?;
-    match flags.anchor_mode {
-        AnchorMode::Stride8Prefix => {
-            let expected = row_count.div_ceil(8);
-            if anchor_count != expected {
-                return Err(CodecError::CorruptBlock {
-                    detail: "Stride8Prefix anchor count does not match ceil(row_count / 8)",
-                });
-            }
-        }
-        AnchorMode::PrefixDictionary => {
-            if anchor_count == 0 || anchor_count > 256 {
-                return Err(CodecError::CorruptBlock {
-                    detail: "PrefixDictionary anchor count must be in 1..=256",
-                });
-            }
-        }
-        AnchorMode::WholeDictionary | AnchorMode::Direct => {
-            unreachable!("parse_prefix_borrowed_metadata is only for prefix anchor modes")
-        }
-    }
+    super::wire::check_anchor_count(
+        flags.anchor_mode,
+        false,
+        row_count as usize,
+        anchor_count as usize,
+    )?;
     let row_lens = BorrowedPackedU32::borrow(&mut reader, row_count)?;
     Ok(BorrowedMetadata::PrefixFramed { row_lens })
 }
@@ -712,11 +695,12 @@ fn parse_whole_dictionary_borrowed_metadata<'a>(
     front_coded: bool,
 ) -> Result<BorrowedMetadata<'a>, CodecError> {
     let (anchor_count, anchor_lens) = borrow_anchor_table_lens(&mut reader, front_coded)?;
-    if row_count > 0 && anchor_count == 0 {
-        return Err(CodecError::CorruptBlock {
-            detail: "WholeDictionary block has rows but zero anchors",
-        });
-    }
+    super::wire::check_anchor_count(
+        AnchorMode::WholeDictionary,
+        front_coded,
+        row_count as usize,
+        anchor_count as usize,
+    )?;
     let remaining = reader.remaining();
     let mini_block_raw = reader.read_bytes(remaining)?;
     assert_eq!(
@@ -848,6 +832,29 @@ mod tests {
                 !block_ref.is_materialized(),
                 "total_raw_bytes must not materialize the block"
             );
+            // Also directly exercise the 4-slot decoded-group cache fallback used above
+            // `SCRATCH_TABLE_MAX_ANCHORS` without needing >65,536 distinct anchors in unit tests.
+            if let BorrowedMetadata::WholeDictionary {
+                anchor_count: borrowed_anchors,
+                anchor_lens,
+                mini_block_raw,
+            } = &block_ref.metadata
+            {
+                let mut reader = WireReader::new(mini_block_raw);
+                let cached_total = sum_whole_dictionary_lengths_cached(
+                    &mut reader,
+                    block_ref.row_count as usize,
+                    *borrowed_anchors as usize,
+                    anchor_lens,
+                )
+                .expect("cached total_raw_bytes");
+                reader.finish().expect("mini_block_raw consumed");
+                assert_eq!(
+                    cached_total,
+                    block.total_raw_bytes(),
+                    "4-slot cache mismatch for anchor_count={anchor_count}"
+                );
+            }
         }
     }
 }

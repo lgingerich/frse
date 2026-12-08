@@ -4,7 +4,7 @@ Project-specific architecture and invariants for `FrseCodec`. Universal Rust wor
 
 ## Purpose
 
-The `frse` library (`crates/frse/`) implements **FRSE** (*Framed Residual String Encoding*), a self-describing, portable-SIMD columnar string codec (`FRSE` wire format) designed for analytical databases and data warehouses (Arrow, Parquet, Vortex, Lance, DataFusion, DuckDB, Polars, Velox). It provides high compression ratios, multi-GB/s sequential decoding, strict `O(1)` random access, first-class SQL `NULL` validity bitmaps, zero-copy lazy page views (`FrseBlockRef`), and compressed-domain predicate evaluation without sacrificing memory safety or CPU portability. Core `src/` does **not** perform file/network I/O, carry Arrow dependencies, or contain unsafe/architecture-specific FFI (zero-`unsafe` Apache Arrow integration lives in the separate `crates/frse-arrow` workspace crate so `arrow-rs` major bumps never break `frse` SemVer).
+The `frse` library (`crates/frse/`) implements **FRSE** (*Framed Residual String Encoding*), a self-describing, portable-SIMD columnar string codec (`FRSE` wire format) designed for analytical databases and data warehouses (Arrow, Parquet, Vortex, Lance, DataFusion, DuckDB, Polars, Velox). It provides high compression ratios, multi-GB/s sequential decoding, strict `O(1)` random access, first-class SQL `NULL` validity bitmaps, zero-copy lazy page views (`FrseBlockRef`), and compressed-domain predicate evaluation without sacrificing memory safety or CPU portability. Core `src/` does **not** perform file/network I/O, carry Arrow dependencies, or contain unsafe/architecture-specific FFI (Apache Arrow integration lives in the separate `crates/frse-arrow` workspace crate so `arrow-rs` major bumps never break `frse` SemVer).
 
 ## Two-Stage Algebraic Architecture (`AnchorMode × ResidualMode`)
 
@@ -53,19 +53,19 @@ Grouped in code under [`ResidualData`](../crates/frse/src/block/mod.rs) into **3
 
 ### Canonical Wire Extensions (`ext_flags` in `FRSE` v1 header)
 - `EXT_HAS_NULLS` (`0x01`): Arrow-compatible LSB-first validity bitmap (`ceil(num_rows / 8)` bytes; zero overhead when all rows are valid). All predicates obey SQL three-valued logic (`NULL` distinct from `""`).
-- `EXT_HAS_CHECKSUM` (`0x02`): Trailing 4-byte little-endian Castagnoli CRC32C checksum (pure safe Rust slicing-by-8).
+- `EXT_HAS_CHECKSUM` (`0x02`): Trailing 4-byte little-endian Castagnoli CRC32C checksum (via the hardware-accelerated `crc32c` crate).
 - `EXT_ANCHOR_FRONT_CODED` (`0x04`): Wire-only adjacent LCP front-coding on strictly sorted `WholeDictionary` anchor tables (reconstructed flat on load).
 - Bits `3..=7` are reserved (`0`). Framing envelopes and persisted zone maps belong to the host container format (see Design Tradeoffs below).
 
 ## Module Boundaries
 
-Workspace members are `crates/frse` (`frse`), `crates/frse-arrow` (`frse-arrow`, zero-`unsafe` Apache Arrow adapter), and `crates/frse/benches/ffi` (`official_baselines`, dev-only, excluded from `default-members`). `fuzz/` is a standalone `cargo-fuzz` package excluded from the workspace. Unless prefixed with `crates/`, paths below (`src/`, `tests/`, `benches/`) are relative to `crates/frse/`. Dependency direction is strictly acyclic:
+Workspace members are `crates/frse` (`frse`), `crates/frse-arrow` (`frse-arrow`, Apache Arrow adapter), and `crates/frse/benches/ffi` (`official_baselines`, dev-only, excluded from `default-members`). `fuzz/` is a standalone `cargo-fuzz` package excluded from the workspace. Unless prefixed with `crates/`, paths below (`src/`, `tests/`, `benches/`) are relative to `crates/frse/`. Dependency direction is strictly acyclic:
 
 ```text
 benches/frse (bench target) ──▶ frse (src/)
                             ──▶ official_baselines (benches/ffi; C++ FFI isolated here only)
                             ──▶ corpus.rs, baselines.rs, parquet_codecs.rs (bench modules)
-crates/frse-arrow           ──▶ frse (zero-unsafe Apache Arrow adapter isolated outside core `frse`)
+crates/frse-arrow           ──▶ frse (Apache Arrow adapter isolated outside core `frse`)
 tests/integration           ──▶ frse, plus the same bench modules via #[path]
 ```
 
@@ -75,14 +75,14 @@ Inside `src/`, all internal modules are crate-private (`lib.rs` re-exports the c
   - `lib.rs`: Crate docs, module tree, and public API re-exports (`FrseCodec`, `FrseBlock`, `FrseBlockRef`, `SeedDictionary`, `CodecConfig`, `EncodeInput`, `EncodeOptions`, `ReadOptions`, `CodecError`, `RowError`, `CodecScratch`, `BlockDecoder`, `BlockFilter`, `AsciiCiBlockFilter`, `RowQueries`, `BlockPruner`, `AnchorMode`, `ResidualMode`, `SymbolWidth`, `WholeDictionaryExport`, `ColumnOffset`, `InSet`, the `BLOCK_ROWS_MAX` / `BLOCK_UNCOMPRESSED_BYTES_MAX` constants, `verify_block_checksum`, and `release_thread_scratch`).
   - `config.rs`: Numerical & wire-extension knobs (`CodecConfig`, validated when set; out-of-range values are rejected, never clamped) and the block-size ceilings. Depends only on `errors.rs`.
   - `errors.rs`: Standalone public `CodecError` enum shared across all tiers, plus the compact `RowError` returned by per-row calls, sized so their results fit in registers (zero internal dependencies).
-  - `crates/frse-arrow/`: Separate zero-`unsafe` workspace crate exposing idiomatic extension traits (`ArrowByteArray`, `FrseCodecArrowExt`, `FrseBlockArrowExt`) and the `FrseArrowError` decode error (wraps `CodecError` and `arrow-schema`'s `ArrowError`, exposed via `source()`) for `arrow-array` / `arrow-buffer` encode/decode (`StringArray`, `LargeStringArray`, `BinaryArray`, `LargeBinaryArray`, `StringViewArray`, `BinaryViewArray`, range/indices decode, and `WholeDictionary` `DictionaryArray<UInt32Type>` export, including sliced `NullBuffer` handling).
+  - `crates/frse-arrow/`: Separate workspace crate exposing idiomatic extension traits (`ArrowByteArray`, `FrseCodecArrowExt`, `FrseBlockArrowExt`) and the `FrseArrowError` decode error (wraps `CodecError` and `arrow-schema`'s `ArrowError`, exposed via `source()`) for `arrow-array` / `arrow-buffer` encode/decode (`StringArray`, `LargeStringArray`, `BinaryArray`, `LargeBinaryArray`, `StringViewArray`, `BinaryViewArray`, range/indices decode, and `WholeDictionary` `DictionaryArray<UInt32Type>` export, including sliced `NullBuffer` handling; isolates two audited `new_unchecked` array constructors behind single-pass UTF-8/view validation).
 - **Tier 0 — `util/`** (pure utilities; zero codec or block dependencies):
   - `util/mod.rs`: Module facade.
   - `util/bytes.rs`: Byte primitives (`lcp_len`, `coprime_stride`, `fnv1a_64`, `fnv64_parts`, deterministic streaming `SipHasher24` (a `WireSink`), `mask_popcount`, linear-time Crochemore-Perrin Two-Way `find_substring_position`, ASCII case-insensitive helpers, `next_prefix_upper_bound`).
   - `util/scratch.rs`: Thread-local reusable query buffers (`with_scratch` take/use/put-back slots, re-entrancy safe), freed by `release_thread_scratch`.
-  - `util/crc32c.rs`: Pure safe Rust slicing-by-8 Castagnoli CRC32C (`0x82F63B78`).
+  - `util/crc32c.rs`: Hardware-accelerated Castagnoli CRC32C (`0x82F63B78`) wrapper over `::crc32c`.
   - `util/bitmap.rs`: 64-bit output bitmap & Arrow LSB-first validity / `selection_mask` active-row helpers (`init_bitmap`, `ActiveRows` (`selection_mask` ∧ validity view: `word`, `contains`, `for_each`, `fill`, `invert_within`), `is_valid_bit`, `normalize_validity`, `copy_validity_range`, `copy_validity_indices`, etc.). Borrowed wire validity is checked by `validate_borrowed_validity` in `block/wire.rs`.
-  - `util/wire.rs`: `WireSink` (`Vec<u8>`, `CountingSink`, and `SipHasher24` in `util/bytes.rs`), checked `WireReader` cursor, and packed `u16`/`u32` serialization in 64-element Frame-of-Reference groups (including sparse groups) + the zero-copy `BorrowedPackedU32` view (`O(1)` open, random-access `get`).
+  - `util/wire.rs`: `WireSink` (`Vec<u8>`, `CountingSink`, and `SipHasher24` in `util/bytes.rs`), checked `WireReader` cursor, and packed `u16`/`u32` serialization in 64-element Frame-of-Reference groups (including sparse groups) + the zero-copy `BorrowedPackedU32` view (`O(1)` open, bulk `unpack_into` and per-group `unpack_group`).
   - `util/input.rs`: Sealed `ColumnOffset` (`i32`/`u32`/`i64`), zero-copy `RowSource<'a>` trait, `SliceRows`, and `FlatRows` (flat-buffer offset-array encode inputs avoiding a 16 B/row `Vec<&[u8]>` staging allocation).
 - **Tier 1 — `codecs/`** (self-contained compression building blocks; depend only on `util/` and `config.rs`):
   - `codecs/mod.rs`: Codec tier facade.
@@ -90,13 +90,13 @@ Inside `src/`, all internal modules are crate-private (`lib.rs` re-exports the c
   - `codecs/radix/`: Fixed-width alphabet/template micro-codecs (`SkeletonNibble16`, `Nibble16`, `Radix64`):
     - `codecs/radix/mod.rs`: `Alphabet<const N: usize>` (`Alphabet16`, `Alphabet64`), shared `PackedAlphabet` trait, `SkeletonTemplate` (with `matches_row`, `matches_prefix`, `might_contain_substring`), `RadixExceptions` PFOR patch table, and wire serialization/validation.
     - `codecs/radix/encode.rs`: NULL-skipping `RadixSample` discovery, `encode_with_pfor_exceptions`, and bit-packing encoders.
-    - `codecs/radix/decode.rs`: Unified `RadixSimdRegisters` bundle and preloaded `fearless_simd` LUT decoders (`decode_nibble16_simd`, `SkeletonTemplate::decode_row_simd`, `decode_radix64_simd`).
+    - `codecs/radix/decode.rs`: Preloaded `fearless_simd` LUT decoders (`NibbleSimdRegisters`, `Radix64SimdRegisters`, `SkeletonSimdRegisters`, `decode_nibble16_simd`, `SkeletonTemplate::decode_row_simd`, `decode_radix64_simd`).
     - `codecs/radix/query.rs`: Compressed-domain SIMD nibble `CONTAINS` (`NibbleNeedleSimd`, `nibble16_compressed_contains_simd`).
   - `codecs/symbol/`: Zero-escape dual-width (`U8` / `U12`) 16B-phrase engine:
     - `codecs/symbol/mod.rs`: `SymbolWidth`, `SymbolTable`, `SeedDictionary` (128-bit SipHash fingerprint + lazy `OnceLock<SymbolEncoder>`), and fixed-size padded `table16`/`lens_pad` tables.
-    - `codecs/symbol/index.rs`: Shared `O(1)` lossless 4-way cache-line `PhraseIndex` + `Short2Map`.
+    - `codecs/symbol/index.rs`: Shared `O(1)` lossless 4-way cache-line `PhraseIndex` + 2-byte LUT (`short2`) phrase matcher.
     - `codecs/symbol/train.rs`: 4-round conflict-aware pair-merge trainer with reusable `SymbolScratchSlot`, universal 256-byte coverage for `U12` seeds, and out-of-sample `U8`-native-first wire-byte gating.
-    - `codecs/symbol/encode.rs`: Single generic greedy longest-match encoder (`SymbolEncoder`) parameterized over `Short2Lookup`.
+    - `codecs/symbol/encode.rs`: Greedy longest-match encoder (`SymbolEncoder`) over `PhraseIndex` and a flat 64K 2-byte LUT.
     - `codecs/symbol/decode.rs`: Fixed-size 16B-stride `fearless_simd` decoders (4-quarter ILP `U8`/`U12`, single-stream, branchless RA, exact-slice RA).
     - `codecs/symbol/wire.rs`: `SymbolTable` / `SeedDictionary` (`FSD1`) serialization, deserialization, and bounded stream validation.
     - `codecs/symbol/query.rs`: First-token `Verdict` tables, word-skipping `selection_mask`+`validity` verdict scanners, backward `O(suffix_len)` `ends_with` early exits, ASCII-CI NFA & early-exit helpers, and homomorphic Shift-And `NfaFilter`.
@@ -138,7 +138,7 @@ Inside `src/`, all internal modules are crate-private (`lib.rs` re-exports the c
 
 ## Core Invariants
 
-1. **100% Safe, Portable SIMD in `src/`**: `#![deny(unsafe_code)]` is enforced at both crate and package level. All vectorization goes exclusively through `fearless_simd` (`dispatch!(Level::new(), ...)`). Zero `unsafe`, `core::arch`, `std::arch`, `asm!`, `global_asm!`, or FFI in `src/` or `crates/frse-arrow/`. Non-test library code has no `.unwrap()`. Internal invariants (programmer errors) are checked with always-on `assert!` or `.expect("why")`, each carrying a message that says why the property must hold; untrusted input (wire bytes, encode input, caller-supplied ids and buffers) returns typed errors instead, and per-row calls never panic on a caller-supplied row id or output buffer. The crate requires a 64-bit `usize` (`const _: () = assert!(usize::BITS >= 64)` in `config.rs`).
+1. **100% Safe, Portable SIMD in `src/`**: `#![deny(unsafe_code)]` is enforced at both crate and package level. All vectorization goes exclusively through `fearless_simd` (`dispatch!(Level::new(), ...)`). Zero `unsafe`, `core::arch`, `std::arch`, `asm!`, `global_asm!`, or FFI in `crates/frse/src/` (`crates/frse-arrow` isolates two audited `new_unchecked` Arrow array constructors behind single-pass validation). Non-test library code has no `.unwrap()`. Internal invariants (programmer errors) are checked with always-on `assert!` or `.expect("why")`, each carrying a message that says why the property must hold; untrusted input (wire bytes, encode input, caller-supplied ids and buffers) returns typed errors instead, and per-row calls never panic on a caller-supplied row id or output buffer. The crate requires a 64-bit `usize` (`const _: () = assert!(usize::BITS >= 64)` in `config.rs`).
 2. **Strict `O(1)` Random Access**: Every `AnchorMode` (`WholeDictionary`, `Stride8Prefix`, `PrefixDictionary`, `Direct`) resolves any row in at most 1 anchor hop plus decoding that single row's residual (`decode_row_into_slice` / `decode_row` / `decode_row_exact`). `byte_len(row_id)` and `is_valid(row_id)` are `O(1)`.
 3. **Honest Byte Accounting**: `FrseBlock::compressed_bytes()` equals `FrseBlock::to_bytes().len()` by construction (both run `write_wire_body` via `WireSink` plus 4B when CRC32C is enabled), covering headers, validity bitmaps, dictionaries (or 16-byte 128-bit external seed fingerprint), anchor tables, row lengths, sparse radix exceptions, payloads, and trailing checksums.
 4. **Exact Roundtrip, SQL Nullability & Hardened Wire Safety**: `to_bytes()` / `from_bytes()` and all decode/query APIs are byte-exact for arbitrary byte sequences (empty blocks, empty rows vs SQL `NULL`, `0x00`/`0xFF`, multibyte UTF-8, 64 KB+ blobs). Untrusted wire deserialization returns typed `CodecError` without panicking, with allocation strictly bounded by `O(wire_bytes)`. Block-level pruning (`might_contain*`) maintains a strict zero-false-negative invariant. Per-row calls (`byte_len`, `eq`, `decode_row`, and the rest) never panic on a caller-supplied row id or output buffer; they return `RowError`.

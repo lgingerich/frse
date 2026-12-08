@@ -8,9 +8,9 @@ use crate::util::narrow;
 /// Number of row bits packed into each `u64` selection/filter bitmap word.
 pub(crate) const BITMAP_WORD_BITS: usize = u64::BITS as usize;
 /// Base-2 logarithm of [`BITMAP_WORD_BITS`] (`row_id >> BITMAP_WORD_SHIFT` gives `word_index`).
-const BITMAP_WORD_SHIFT: usize = 6;
+pub(crate) const BITMAP_WORD_SHIFT: usize = 6;
 /// Bitmask for a row's bit position inside its `u64` bitmap word (`BITMAP_WORD_BITS - 1`).
-const BITMAP_WORD_MASK: usize = BITMAP_WORD_BITS - 1;
+pub(crate) const BITMAP_WORD_MASK: usize = BITMAP_WORD_BITS - 1;
 
 /// Base-2 logarithm of `u8::BITS` (`bit_index >> BYTE_SHIFT` gives the byte holding the bit).
 pub(crate) const BYTE_SHIFT: usize = 3;
@@ -192,6 +192,19 @@ impl<'a> ActiveRows<'a> {
         self.selection_mask.is_some() || self.validity.is_some()
     }
 
+    /// True iff no active rows remain (`O(row_count / 64)` with early exit on the first set word).
+    #[inline]
+    pub(crate) fn is_empty(self) -> bool {
+        if self.row_count == 0 {
+            return true;
+        }
+        if !self.is_masked() {
+            return false;
+        }
+        let word_count = self.row_count().div_ceil(BITMAP_WORD_BITS);
+        (0..word_count).all(|word_index| self.word(word_index) == 0)
+    }
+
     /// Count active rows across the block (`O(row_count / 64)`).
     #[inline]
     pub(crate) fn count_ones(self) -> usize {
@@ -282,6 +295,112 @@ impl<'a> ActiveRows<'a> {
     }
 }
 
+/// Validate and canonicalize a caller-supplied Arrow LSB-first validity bitmap starting at
+/// `bit_offset` bits into `validity` for `row_count`.
+///
+/// Masks off any trailing bits past `row_count` and normalizes all-valid bitmaps
+/// (`null_count == 0`) to `(None, 0)` so non-nullable and zero-null blocks pay zero wire or runtime
+/// overhead.
+pub(crate) fn normalize_validity_at(
+    validity: Option<&[u8]>,
+    bit_offset: u64,
+    row_count: u32,
+) -> Result<(Option<Vec<u8>>, u32), CodecError> {
+    let Some(raw) = validity else {
+        return Ok((None, 0));
+    };
+    if row_count == 0 {
+        return Ok((None, 0));
+    }
+    let byte_offset: usize = narrow(bit_offset >> BYTE_SHIFT);
+    let bit_shift: usize = narrow(bit_offset & BYTE_BIT_MASK as u64);
+    if bit_shift == 0 {
+        let Some(aligned) = raw.get(byte_offset..) else {
+            return Err(CodecError::InvalidInput {
+                detail: "validity bitmap shorter than bit_offset + ceil(num_rows / 8)",
+            });
+        };
+        return normalize_validity(Some(aligned), row_count);
+    }
+    let Some(end_bit) = bit_offset.checked_add(u64::from(row_count)) else {
+        return Err(CodecError::InvalidInput {
+            detail: "validity bitmap bit_offset overflow",
+        });
+    };
+    let required_raw_bytes: usize = narrow(end_bit.div_ceil(8));
+    if raw.len() < required_raw_bytes {
+        return Err(CodecError::InvalidInput {
+            detail: "validity bitmap shorter than bit_offset + ceil(num_rows / 8)",
+        });
+    }
+    let out_bytes_len = (row_count as usize).div_ceil(8);
+    let tail_bits = (row_count as usize) & BYTE_BIT_MASK;
+    let tail_mask = if tail_bits != 0 {
+        (1u8 << tail_bits) - 1
+    } else {
+        u8::MAX
+    };
+    let inv_shift = 8 - bit_shift;
+    let mut out = Vec::with_capacity(out_bytes_len);
+    let mut valid_count = 0u64;
+    for out_idx in 0..out_bytes_len {
+        let lo = raw[byte_offset + out_idx] >> bit_shift;
+        let hi = raw
+            .get(byte_offset + out_idx + 1)
+            .map_or(0, |&b| b << inv_shift);
+        let mut byte = lo | hi;
+        if out_idx + 1 == out_bytes_len {
+            byte &= tail_mask;
+        }
+        valid_count += u64::from(byte.count_ones());
+        out.push(byte);
+    }
+    let null_count = row_count - narrow::<u32, _>(valid_count);
+    if null_count == 0 {
+        return Ok((None, 0));
+    }
+    Ok((Some(out), null_count))
+}
+
+/// Count `NULL` (`0`) bits in a validity bitmap of at least `ceil(row_count / 8)` bytes,
+/// masking off any trailing padding bits past `row_count`, using word-wise `u64` popcount.
+#[inline]
+pub(crate) fn count_null_bits(validity: &[u8], row_count: u32) -> u32 {
+    if row_count == 0 {
+        return 0;
+    }
+    let required_bytes = (row_count as usize).div_ceil(8);
+    assert!(
+        validity.len() >= required_bytes,
+        "count_null_bits requires at least ceil(row_count / 8) bytes"
+    );
+    let tail_bits = (row_count as usize) & BYTE_BIT_MASK;
+    let tail_mask = if tail_bits != 0 {
+        (1u8 << tail_bits) - 1
+    } else {
+        u8::MAX
+    };
+    let slice = &validity[..required_bytes];
+    let (full_bytes, last_byte) = (
+        &slice[..required_bytes - 1],
+        slice[required_bytes - 1] & tail_mask,
+    );
+    let (words, remainder) = full_bytes.as_chunks::<8>();
+    let mut valid_count = 0u64;
+    for &word in words {
+        valid_count += u64::from(u64::from_le_bytes(word).count_ones());
+    }
+    for &byte in remainder {
+        valid_count += u64::from(byte.count_ones());
+    }
+    valid_count += u64::from(last_byte.count_ones());
+    assert!(
+        valid_count <= u64::from(row_count),
+        "bits past row_count were masked off above"
+    );
+    row_count - narrow::<u32, _>(valid_count)
+}
+
 /// Validate and canonicalize a caller-supplied Arrow LSB-first validity bitmap for `row_count`.
 ///
 /// Masks off any trailing bits past `row_count` and normalizes all-valid bitmaps
@@ -312,29 +431,12 @@ pub(crate) fn normalize_validity(
     let slice = &raw[..required_bytes];
     // Popcount word-wise before allocating so all-valid bitmaps return `(None, 0)` with zero heap
     // allocation.
-    let (full_bytes, last_byte) = (
-        &slice[..required_bytes - 1],
-        slice[required_bytes - 1] & tail_mask,
-    );
-    let (words, remainder) = full_bytes.as_chunks::<8>();
-    let mut valid_count = 0u64;
-    for &word in words {
-        valid_count += u64::from(u64::from_le_bytes(word).count_ones());
-    }
-    for &byte in remainder {
-        valid_count += u64::from(byte.count_ones());
-    }
-    valid_count += u64::from(last_byte.count_ones());
-    assert!(
-        valid_count <= u64::from(row_count),
-        "bits past row_count were masked off above"
-    );
-    let null_count = row_count - narrow::<u32, _>(valid_count);
+    let null_count = count_null_bits(slice, row_count);
     if null_count == 0 {
         return Ok((None, 0));
     }
     let mut bytes = slice.to_vec();
-    bytes[required_bytes - 1] = last_byte;
+    bytes[required_bytes - 1] &= tail_mask;
     Ok((Some(bytes), null_count))
 }
 
@@ -684,5 +786,45 @@ mod tests {
                 !copy_validity_indices(Some(&raw80), 80, &valid_idx, &mut out) && out.is_empty()
             );
         }
+    }
+
+    #[test]
+    fn normalize_validity_at_handles_aligned_unaligned_and_short_buffers() {
+        let mut bits = vec![true; 96];
+        for i in [0, 3, 11, 45, 79, 95] {
+            bits[i] = false;
+        }
+        let raw = build_bitmap(&bits);
+
+        // Unaligned mixed slices match expected shifted bitmaps and null counts.
+        for (bit_offset, row_count) in [(0u64, 96u32), (3, 1), (3, 8), (3, 9), (5, 75), (8, 88)] {
+            let start = usize::try_from(bit_offset).expect("fits");
+            let exp = &bits[start..start + row_count as usize];
+            let exp_nulls = u32::try_from(exp.iter().filter(|&&b| !b).count()).expect("fits");
+            let (norm, nulls) =
+                normalize_validity_at(Some(&raw), bit_offset, row_count).expect("valid slice");
+            assert_eq!(nulls, exp_nulls);
+            if exp_nulls == 0 {
+                assert!(norm.is_none());
+            } else {
+                assert_eq!(norm.expect("has nulls"), build_bitmap(exp));
+            }
+        }
+
+        // Unaligned all-valid slice normalizes to `(None, 0)` even with nulls outside the window.
+        assert_eq!(
+            normalize_validity_at(Some(&raw), 12, 33).expect("all valid"),
+            (None, 0)
+        );
+
+        // Short buffer and offset overflow return `InvalidInput`.
+        assert!(matches!(
+            normalize_validity_at(Some(&raw[..2]), 3, 14),
+            Err(CodecError::InvalidInput { .. })
+        ));
+        assert!(matches!(
+            normalize_validity_at(Some(&raw), u64::MAX, 1),
+            Err(CodecError::InvalidInput { .. })
+        ));
     }
 }

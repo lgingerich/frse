@@ -15,7 +15,7 @@ mod whole_dictionary;
 
 use fearless_simd::{Level, dispatch};
 
-pub(super) use framed::{PrefixDecodeScratchSlot, release_decode_thread_scratch};
+pub(super) use framed::{PrefixDecodeScratchSlot, decode_framed, release_decode_thread_scratch};
 
 use super::{
     AnchorTable, BlockData, FrseBlock, PrefixFrame, ResidualData, Sorted, raw_row_span, row_len,
@@ -24,6 +24,19 @@ use crate::codecs::mini_block::MiniBlockIds;
 use crate::config::DECODE_BUFFER_PADDING;
 use crate::errors::{CodecError, RowError};
 use crate::util::narrow;
+
+/// Ensure `buf` has at least `needed` elements, replacing an under-capacity buffer via
+/// `vec![T::default(); needed]` (`Global::allocate_zeroed` / `calloc`) so fresh large decode
+/// buffers avoid an eager userspace `memset(0)` and stale-byte `realloc` copy.
+#[inline]
+pub(super) fn ensure_decode_buf<T: Copy + Default>(buf: &mut Vec<T>, needed: usize) {
+    if buf.capacity() < needed {
+        *buf = Vec::new();
+        *buf = vec![T::default(); needed];
+    } else if buf.len() < needed {
+        buf.resize(needed, T::default());
+    }
+}
 
 /// Split `slice` at the ascending indices `[split1, split2, split3]` into four quarters.
 #[inline(always)]
@@ -173,7 +186,7 @@ impl FrseBlock {
     /// Returns `(row_out_offsets, payload)` when this block is `Direct + Raw`, asserting its
     /// contiguous layout invariants once.
     #[inline(always)]
-    fn direct_raw_parts(&self) -> Option<(&[u32], &[u8])> {
+    pub(super) fn direct_raw_parts(&self) -> Option<(&[u32], &[u8])> {
         let BlockData::Framed {
             prefix: None,
             row_out_offsets,
@@ -219,9 +232,7 @@ impl FrseBlock {
         }
         // Cannot overflow: `u32` totals plus padding fit in a 64-bit `usize` (`config.rs`).
         let needed_bytes = total_raw + DECODE_BUFFER_PADDING as usize;
-        if output.len() < needed_bytes {
-            output.resize(needed_bytes, 0);
-        }
+        ensure_decode_buf(output, needed_bytes);
         match &self.data {
             BlockData::Framed {
                 prefix,
@@ -248,7 +259,8 @@ impl FrseBlock {
                 ids,
                 group_out_offsets,
             } => {
-                row_offsets.resize(self.row_count as usize + 1, 0);
+                ensure_decode_buf(row_offsets, self.row_count as usize + 1);
+                row_offsets.truncate(self.row_count as usize + 1);
                 self.decode_whole_dictionary_into(
                     anchors,
                     ids,

@@ -420,21 +420,21 @@ impl RadixResidual {
     /// Scalar compressed-domain residual equality across all radix variants (avoids SIMD dispatch
     /// and prefix re-copy on `PrefixFrame + SkeletonNibble16`).
     #[inline]
-    pub(super) fn row_eq(&self, row_id: usize, remaining: &[u8]) -> Option<bool> {
+    pub(super) fn row_eq(&self, row_id: usize, remaining: &[u8]) -> bool {
         match self {
-            Self::Nibble16(packed) => Some(packed.row_eq(row_id, remaining)),
-            Self::Radix64(packed) => Some(packed.row_eq(row_id, remaining)),
-            Self::SkeletonNibble16(skel) => Some(skel.row_eq(row_id, remaining)),
+            Self::Nibble16(packed) => packed.row_eq(row_id, remaining),
+            Self::Radix64(packed) => packed.row_eq(row_id, remaining),
+            Self::SkeletonNibble16(skel) => skel.row_eq(row_id, remaining),
         }
     }
 
     /// Scalar compressed-domain residual prefix match across all radix variants.
     #[inline]
-    pub(super) fn row_starts_with(&self, row_id: usize, remaining: &[u8]) -> Option<bool> {
+    pub(super) fn row_starts_with(&self, row_id: usize, remaining: &[u8]) -> bool {
         match self {
-            Self::Nibble16(packed) => Some(packed.row_starts_with(row_id, remaining)),
-            Self::Radix64(packed) => Some(packed.row_starts_with(row_id, remaining)),
-            Self::SkeletonNibble16(skel) => Some(skel.row_starts_with(row_id, remaining)),
+            Self::Nibble16(packed) => packed.row_starts_with(row_id, remaining),
+            Self::Radix64(packed) => packed.row_starts_with(row_id, remaining),
+            Self::SkeletonNibble16(skel) => skel.row_starts_with(row_id, remaining),
         }
     }
 
@@ -445,13 +445,11 @@ impl RadixResidual {
         row_id: usize,
         target: &[u8],
         placement: SuffixPlacement,
-    ) -> Option<bool> {
+    ) -> bool {
         match self {
-            Self::Nibble16(packed) => Some(packed.row_matches_suffix(row_id, target, placement)),
-            Self::Radix64(packed) => Some(packed.row_matches_suffix(row_id, target, placement)),
-            Self::SkeletonNibble16(skel) => {
-                Some(skel.row_matches_suffix(row_id, target, placement))
-            }
+            Self::Nibble16(packed) => packed.row_matches_suffix(row_id, target, placement),
+            Self::Radix64(packed) => packed.row_matches_suffix(row_id, target, placement),
+            Self::SkeletonNibble16(skel) => skel.row_matches_suffix(row_id, target, placement),
         }
     }
 
@@ -473,15 +471,16 @@ impl RadixResidual {
 
 impl SkeletonResidual {
     #[inline(always)]
-    fn with_row_slice<R>(&self, row_id: usize, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
+    fn with_row_slice<R>(&self, row_id: usize, f: impl FnOnce(&[u8]) -> R) -> R {
         let packed_len = usize::from(self.skeleton.variable_len()).div_ceil(2);
         let (start, end) = skeleton_row_span(self.byte_offsets.as_deref(), packed_len, row_id);
         if start == end {
-            return self
+            let raw = self
                 .exceptions
                 .as_deref()
                 .and_then(|ex| ex.get(narrow(row_id)))
-                .map(f);
+                .expect("a valid SkeletonNibble16 row with empty packed span is a PFOR exception");
+            return f(raw);
         }
         let mut buf = [0u8; 64];
         let total_len = usize::from(self.skeleton.total_len());
@@ -490,19 +489,17 @@ impl SkeletonResidual {
             &self.alphabet,
             &mut buf[..total_len],
         );
-        Some(f(&buf[..total_len]))
+        f(&buf[..total_len])
     }
 
     #[inline(always)]
     pub(crate) fn row_eq(&self, row_id: usize, remaining: &[u8]) -> bool {
         self.with_row_slice(row_id, |row| row == remaining)
-            .unwrap_or(false)
     }
 
     #[inline(always)]
     pub(crate) fn row_starts_with(&self, row_id: usize, remaining: &[u8]) -> bool {
         self.with_row_slice(row_id, |row| row.starts_with(remaining))
-            .unwrap_or(false)
     }
 
     #[inline(always)]
@@ -516,12 +513,11 @@ impl SkeletonResidual {
             SuffixPlacement::Whole => row == target,
             SuffixPlacement::Tail { .. } => row.ends_with(target),
         })
-        .unwrap_or(false)
     }
 
     #[inline(always)]
     pub(crate) fn row_compare(&self, row_id: usize, remaining_bound: &[u8]) -> Option<Ordering> {
-        self.with_row_slice(row_id, |row| row.cmp(remaining_bound))
+        Some(self.with_row_slice(row_id, |row| row.cmp(remaining_bound)))
     }
 }
 

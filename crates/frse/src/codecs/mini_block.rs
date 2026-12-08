@@ -90,20 +90,13 @@ impl MiniBlockIds {
     /// Returns `None` if the bit-packed payload would exceed the `u32::MAX` wire length limit.
     #[must_use]
     pub(crate) fn encode(ids: &[u32], id_count: usize) -> Option<Self> {
-        // Write-side pair of `read_wire`'s `id < id_count` check. One vectorized O(n) pass over
-        // the ids, next to the O(n) dedup that produced them, so it stays on in release.
-        if let Some(id_max) = ids.iter().copied().max() {
-            assert!(
-                (id_max as usize) < id_count,
-                "every row id indexes the deduplicated anchors"
-            );
-        }
         let bit_width = id_bit_width(id_count);
         let width = usize::from(bit_width);
         let id_bytes = id_byte_width(width);
         let group_count = ids.len().div_ceil(MINI_BLOCK_ROWS);
 
-        let (plans, use_sparse, packed_bytes) = Self::encode_plan_groups(ids, width, id_bytes);
+        let (plans, use_sparse, packed_bytes) =
+            Self::encode_plan_groups(ids, id_count, width, id_bytes);
         let has_offsets = packed_bytes > 0;
         let mut tables = GroupTablesBuilder::new(group_count, use_sparse, has_offsets);
         let mut packed_data = Vec::with_capacity(if packed_bytes > 0 {
@@ -168,10 +161,12 @@ impl MiniBlockIds {
         })
     }
 
-    /// Plans each 64-row group of `ids` (constant, sparse, or packed), decides whether the sparse
-    /// kind table pays for itself, and returns the exact packed payload byte count.
+    /// Plans each 64-row group of `ids` (constant, sparse, or packed), verifies `id < id_count`
+    /// in the same pass, decides whether the sparse kind table pays for itself, and returns the
+    /// exact packed payload byte count.
     fn encode_plan_groups(
         ids: &[u32],
+        id_count: usize,
         width: usize,
         id_bytes: usize,
     ) -> (Vec<GroupPlan>, bool, usize) {
@@ -186,7 +181,17 @@ impl MiniBlockIds {
             let end = start + group_row_count(ids.len(), group_index);
             let slice = &ids[start..end];
             let first = slice[0];
-            if width == 0 || slice.iter().all(|&id| id == first) {
+            let mut all_equal = true;
+            let mut group_max = first;
+            for &id in &slice[1..] {
+                all_equal &= id == first;
+                group_max = group_max.max(id);
+            }
+            assert!(
+                (group_max as usize) < id_count,
+                "every row id indexes the deduplicated anchors"
+            );
+            if width == 0 || all_equal {
                 plans.push(GroupPlan::Const(first));
             } else if let Some((base_id, exception_mask, saving)) =
                 find_sparse_candidate(slice, width, id_bytes)
