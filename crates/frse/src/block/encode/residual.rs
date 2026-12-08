@@ -247,6 +247,42 @@ fn resolve_nibble16_nonempty_count<'a, R: RowSource<'a>>(rows: &R, known: Option
     nonempty_count
 }
 
+/// Discover a viable `Radix4` candidate (`SkeletonNibble16` or `Nibble16`), enforce the Nibble16
+/// length guard, and build its [`PforSizes`], shared by [`try_encode_radix4`] and
+/// [`count_radix4_wire`].
+fn prepare_radix4<'a, R: RowSource<'a>>(
+    rows: &R,
+    sample: &RadixSample<'_>,
+    total_raw_bytes: usize,
+) -> Option<(Radix4Candidate, PforSizes)> {
+    let candidate = Radix4Candidate::discover(sample, rows)?;
+    let sizes = match &candidate {
+        Radix4Candidate::SkeletonNibble16 { skeleton, .. } => {
+            let valid_count = rows.len() - rows.null_count();
+            let per_row = usize::from(skeleton.variable_len()).div_ceil(2);
+            PforSizes {
+                total_raw_bytes: narrow(total_raw_bytes),
+                payload_estimate: narrow(valid_count * per_row),
+                meta_bytes: narrow(Alphabet16::WIRE_LEN + skeleton.wire_len()),
+                ceiling_bytes: narrow(total_raw_bytes),
+            }
+        }
+        Radix4Candidate::Nibble16 { nonempty_count, .. } => {
+            let nonempty_count = resolve_nibble16_nonempty_count(rows, *nonempty_count);
+            if nonempty_count == 0 || total_raw_bytes < nonempty_count * 6 {
+                return None;
+            }
+            PforSizes {
+                total_raw_bytes: narrow(total_raw_bytes),
+                payload_estimate: narrow(total_raw_bytes / 2),
+                meta_bytes: narrow(Alphabet16::WIRE_LEN),
+                ceiling_bytes: narrow(total_raw_bytes),
+            }
+        }
+    };
+    Some((candidate, sizes))
+}
+
 /// Try uniform `SkeletonNibble16` or `Nibble16` encoding with optional PFOR sparse exceptions.
 /// Returns `Some(ResidualData)` only when exceptions stay within budget (`<= 6.25%` valid rows
 /// and `<= 10%` raw bytes) and total wire bytes strictly beat `Raw`.
@@ -255,17 +291,9 @@ pub(super) fn try_encode_radix4<'a, R: RowSource<'a>>(
     sample: &RadixSample<'_>,
     total_raw_bytes: usize,
 ) -> Option<ResidualData> {
-    let candidate = Radix4Candidate::discover(sample, rows)?;
+    let (candidate, sizes) = prepare_radix4(rows, sample, total_raw_bytes)?;
     match candidate {
         Radix4Candidate::SkeletonNibble16 { alphabet, skeleton } => {
-            let valid_count = rows.len() - rows.null_count();
-            let per_row = usize::from(skeleton.variable_len()).div_ceil(2);
-            let sizes = PforSizes {
-                total_raw_bytes: narrow(total_raw_bytes),
-                payload_estimate: narrow(valid_count * per_row),
-                meta_bytes: narrow(Alphabet16::WIRE_LEN + skeleton.wire_len()),
-                ceiling_bytes: narrow(total_raw_bytes),
-            };
             let RadixEncoded {
                 byte_offsets,
                 payload,
@@ -286,28 +314,15 @@ pub(super) fn try_encode_radix4<'a, R: RowSource<'a>>(
             )))
         }
         Radix4Candidate::Nibble16 {
-            alphabet,
-            all_fit,
-            nonempty_count,
+            alphabet, all_fit, ..
         } => {
-            let nonempty_count = resolve_nibble16_nonempty_count(rows, nonempty_count);
-            if nonempty_count == 0 || total_raw_bytes < nonempty_count * 6 {
-                return None;
-            }
             let RadixEncoded {
                 byte_offsets,
                 payload,
                 exceptions,
-            } = encode_with_pfor_exceptions(
-                rows,
-                &PforSizes {
-                    total_raw_bytes: narrow(total_raw_bytes),
-                    payload_estimate: narrow(total_raw_bytes / 2),
-                    meta_bytes: narrow(Alphabet16::WIRE_LEN),
-                    ceiling_bytes: narrow(total_raw_bytes),
-                },
-                |row, sink| alphabet.try_encode_row(row, sink),
-            )?;
+            } = encode_with_pfor_exceptions(rows, &sizes, |row, sink| {
+                alphabet.try_encode_row(row, sink)
+            })?;
             if all_fit {
                 assert!(
                     exceptions.is_none(),
@@ -333,56 +348,49 @@ pub(super) fn count_radix4_wire<'a, R: RowSource<'a>>(
     sample: &RadixSample<'_>,
     total_raw_bytes: usize,
 ) -> Option<RadixWireCount> {
-    let candidate = Radix4Candidate::discover(sample, rows)?;
-    match candidate {
+    let (candidate, sizes) = prepare_radix4(rows, sample, total_raw_bytes)?;
+    let PforCounted {
+        payload_bytes,
+        exception_wire_bytes,
+    } = match candidate {
         Radix4Candidate::SkeletonNibble16 { alphabet, skeleton } => {
-            let meta_bytes = Alphabet16::WIRE_LEN + skeleton.wire_len();
-            let sizes = PforSizes {
-                total_raw_bytes: narrow(total_raw_bytes),
-                payload_estimate: 0,
-                meta_bytes: narrow(meta_bytes),
-                ceiling_bytes: narrow(total_raw_bytes),
-            };
-            let PforCounted {
-                payload_bytes,
-                exception_wire_bytes,
-            } = count_with_pfor_exceptions(rows, &sizes, |row, sink| {
+            count_with_pfor_exceptions(rows, &sizes, |row, sink| {
                 skeleton.try_encode_row(row, &alphabet, sink)
-            })?;
-            Some(RadixWireCount {
-                meta_bytes: narrow(meta_bytes),
-                payload_bytes,
-                exception_wire_bytes,
-            })
+            })?
         }
-        Radix4Candidate::Nibble16 {
-            alphabet,
-            nonempty_count,
-            ..
-        } => {
-            let nonempty_count = resolve_nibble16_nonempty_count(rows, nonempty_count);
-            if nonempty_count == 0 || total_raw_bytes < nonempty_count * 6 {
-                return None;
-            }
-            let sizes = PforSizes {
-                total_raw_bytes: narrow(total_raw_bytes),
-                payload_estimate: 0,
-                meta_bytes: narrow(Alphabet16::WIRE_LEN),
-                ceiling_bytes: narrow(total_raw_bytes),
-            };
-            let PforCounted {
-                payload_bytes,
-                exception_wire_bytes,
-            } = count_with_pfor_exceptions(rows, &sizes, |row, sink| {
+        Radix4Candidate::Nibble16 { alphabet, .. } => {
+            count_with_pfor_exceptions(rows, &sizes, |row, sink| {
                 alphabet.try_encode_row(row, sink)
-            })?;
-            Some(RadixWireCount {
-                meta_bytes: narrow(Alphabet16::WIRE_LEN),
-                payload_bytes,
-                exception_wire_bytes,
-            })
+            })?
         }
+    };
+    Some(RadixWireCount {
+        meta_bytes: narrow(sizes.meta_bytes),
+        payload_bytes,
+        exception_wire_bytes,
+    })
+}
+
+/// Check the exact zero-false-negative Radix64 wire floor against `ceiling_bytes`, refine
+/// `candidate` over `rows`, and build [`PforSizes`].
+fn prepare_radix64<'a, R: RowSource<'a>>(
+    rows: &R,
+    total_raw_bytes: usize,
+    ceiling_bytes: usize,
+    candidate: Radix64Candidate,
+) -> Option<(Box<Alphabet64>, PforSizes)> {
+    // Exact zero-false-negative lower bound: `sum(ceil(6L_i/8)) >= floor(6 * sum(L_i) / 8)`.
+    if (total_raw_bytes * 6) / 8 + Alphabet64::WIRE_LEN >= ceiling_bytes {
+        return None;
     }
+    let alphabet = refine_radix64_alphabet(candidate, rows);
+    let sizes = PforSizes {
+        total_raw_bytes: narrow(total_raw_bytes),
+        payload_estimate: narrow((total_raw_bytes * 6).div_ceil(8)),
+        meta_bytes: narrow(Alphabet64::WIRE_LEN),
+        ceiling_bytes: narrow(ceiling_bytes),
+    };
+    Some((alphabet, sizes))
 }
 
 /// Encode `rows` as uniform `Radix64` with a pre-refined [`Alphabet64`] alphabet.
@@ -418,17 +426,7 @@ pub(super) fn try_encode_radix64<'a, R: RowSource<'a>>(
         total_raw_bytes <= ceiling_bytes,
         "callers pass a ceiling at least as large as total_raw_bytes"
     );
-    // Exact zero-false-negative lower bound: `sum(ceil(6L_i/8)) >= floor(6 * sum(L_i) / 8)`.
-    if (total_raw_bytes * 6) / 8 + Alphabet64::WIRE_LEN >= ceiling_bytes {
-        return None;
-    }
-    let alphabet = refine_radix64_alphabet(candidate, rows);
-    let sizes = PforSizes {
-        total_raw_bytes: narrow(total_raw_bytes),
-        payload_estimate: narrow((total_raw_bytes * 6).div_ceil(8)),
-        meta_bytes: narrow(Alphabet64::WIRE_LEN),
-        ceiling_bytes: narrow(ceiling_bytes),
-    };
+    let (alphabet, sizes) = prepare_radix64(rows, total_raw_bytes, ceiling_bytes, candidate)?;
     encode_radix64_with_alphabet(rows, &sizes, alphabet)
 }
 
@@ -444,22 +442,13 @@ pub(super) fn count_radix64_wire<'a, R: RowSource<'a>>(
         total_raw_bytes <= ceiling_bytes,
         "callers pass a ceiling at least as large as total_raw_bytes"
     );
-    if (total_raw_bytes * 6) / 8 + Alphabet64::WIRE_LEN >= ceiling_bytes {
-        return None;
-    }
-    let alphabet = refine_radix64_alphabet(candidate, rows);
-    let sizes = PforSizes {
-        total_raw_bytes: narrow(total_raw_bytes),
-        payload_estimate: 0,
-        meta_bytes: narrow(Alphabet64::WIRE_LEN),
-        ceiling_bytes: narrow(ceiling_bytes),
-    };
+    let (alphabet, sizes) = prepare_radix64(rows, total_raw_bytes, ceiling_bytes, candidate)?;
     let PforCounted {
         payload_bytes,
         exception_wire_bytes,
     } = count_with_pfor_exceptions(rows, &sizes, |row, sink| alphabet.try_encode_row(row, sink))?;
     Some(RadixWireCount {
-        meta_bytes: narrow(Alphabet64::WIRE_LEN),
+        meta_bytes: narrow(sizes.meta_bytes),
         payload_bytes,
         exception_wire_bytes,
     })
@@ -563,17 +552,11 @@ pub(super) fn encode_symbol_or_radix64_or_raw<'a, R: RowSource<'a>>(
     // id/offset overhead, and `sum(ceil(6L_i/8)) >= floor(6 * sum(L_i) / 8)`. Skipping here avoids
     // two full-block scans when `Symbol` already beat Radix64's mathematical floor.
     if let Some(candidate) = radix64_candidate
-        && (total_residual_bytes * 6) / 8 + Alphabet64::WIRE_LEN < ceiling
+        && let Some((alphabet, sizes)) =
+            prepare_radix64(residuals, total_residual_bytes, ceiling, candidate)
     {
         // Check exact Radix64 wire cost with zero allocations so we can drop `best_symbol` BEFORE
         // allocating the winning Radix64 buffers (avoiding holding both payloads simultaneously).
-        let alphabet = refine_radix64_alphabet(candidate, residuals);
-        let sizes = PforSizes {
-            total_raw_bytes: narrow(total_residual_bytes),
-            payload_estimate: narrow((total_residual_bytes * 6).div_ceil(8)),
-            meta_bytes: narrow(Alphabet64::WIRE_LEN),
-            ceiling_bytes: narrow(ceiling),
-        };
         if best_symbol.is_none() {
             // No `Symbol` payload is live to drop first, so encode `Radix64` directly in one pass.
             if let Some(radix64) = encode_radix64_with_alphabet(residuals, &sizes, alphabet) {
