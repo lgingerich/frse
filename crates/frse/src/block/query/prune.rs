@@ -384,7 +384,7 @@ impl FrseBlock {
 
 /// Whether no value can lie between `lower` and `upper`: `lower > upper`, or `lower == upper`
 /// with either side exclusive.
-pub(super) fn interval_is_empty(lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> bool {
+pub(in crate::block) fn interval_is_empty(lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> bool {
     match (lower, upper) {
         (Bound::Included(low), Bound::Included(high)) => low > high,
         (
@@ -397,7 +397,7 @@ pub(super) fn interval_is_empty(lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> boo
 
 /// Whether a block whose non-null values span `value_min..=value_max` (its zone map) has none
 /// between `lower` and `upper`.
-pub(super) fn zone_map_excludes(
+pub(in crate::block) fn zone_map_excludes(
     value_min: &[u8],
     value_max: &[u8],
     lower: Bound<&[u8]>,

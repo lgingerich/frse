@@ -14,12 +14,13 @@ use super::framed::{
     PrefixCursor, PrefixDictionaryCursor32, PrefixDictionaryCursorGeneral, Stride8Cursor32,
     Stride8CursorGeneral, decode_framed, dispatch_prefix_cursor, dispatch_residual_decoder,
 };
-use super::whole_dictionary::decode_whole_dictionary_simd;
+use super::whole_dictionary::{WHOLE_DICT_QUARTER_GROUPS_MIN, decode_whole_dictionary_simd};
 use super::{
     WholeDictionaryRows, copy_padded_slice, copy_repeated_slice, ensure_decode_buf, split_quarters,
 };
 use crate::codecs::mini_block::{
-    GroupKind, MINI_BLOCK_ROW_MASK, MINI_BLOCK_ROW_SHIFT, MINI_BLOCK_ROWS, group_row_count,
+    GroupKind, MINI_BLOCK_ROW_MASK, MINI_BLOCK_ROW_SHIFT, MINI_BLOCK_ROWS, MiniBlockIds,
+    group_row_count,
 };
 use crate::config::DECODE_BUFFER_PADDING;
 use crate::errors::{CodecError, RowError};
@@ -81,19 +82,14 @@ impl FrseBlock {
                 ids,
                 group_out_offsets,
             } => {
-                let group_out_offsets = Self::whole_dict_group_out_offsets(
+                self.decode_whole_dictionary_range_dispatch(
                     anchors,
                     ids,
                     group_out_offsets,
-                    self.row_count as usize,
+                    row_range,
+                    output,
+                    row_offsets,
                 );
-                let rows = WholeDictionaryRows {
-                    anchors,
-                    ids,
-                    group_out_offsets,
-                    row_count: self.row_count,
-                };
-                decode_whole_dictionary_range(rows, row_range, output, row_offsets);
             }
             BlockData::Framed {
                 prefix,
@@ -124,6 +120,56 @@ impl FrseBlock {
             }
         }
         Ok(())
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal helper dispatching warm vs lazy cold WholeDictionary range decode"
+    )]
+    fn decode_whole_dictionary_range_dispatch(
+        &self,
+        anchors: &AnchorTable<Sorted>,
+        ids: &MiniBlockIds,
+        group_out_offsets: &std::sync::OnceLock<Vec<u32>>,
+        row_range: Range<usize>,
+        output: &mut Vec<u8>,
+        row_offsets: &mut Vec<u32>,
+    ) {
+        let first_full_group = row_range.start.div_ceil(MINI_BLOCK_ROWS);
+        let last_full_group = row_range.end >> MINI_BLOCK_ROW_SHIFT;
+        let interior_full_groups = last_full_group.saturating_sub(first_full_group);
+        let cached_offsets = if let Some(cached) = group_out_offsets.get() {
+            Some(cached.as_slice())
+        } else if interior_full_groups >= WHOLE_DICT_QUARTER_GROUPS_MIN
+            && row_range.len() >= (self.row_count as usize) / 4
+        {
+            Some(Self::whole_dict_group_out_offsets(
+                anchors,
+                ids,
+                group_out_offsets,
+                self.row_count as usize,
+            ))
+        } else {
+            None
+        };
+        if let Some(offsets) = cached_offsets {
+            let rows = WholeDictionaryRows {
+                anchors,
+                ids,
+                group_out_offsets: offsets,
+                row_count: self.row_count,
+            };
+            decode_whole_dictionary_range(rows, row_range, output, row_offsets);
+        } else {
+            decode_whole_dictionary_range_cold(
+                anchors,
+                ids,
+                self.row_count,
+                row_range,
+                output,
+                row_offsets,
+            );
+        }
     }
 
     #[allow(
@@ -538,22 +584,291 @@ fn decode_whole_dictionary_range_linear(
     write_offset
 }
 
+/// Decode a `WholeDictionary` row range directly in `O(range.len())` without initializing the
+/// block-wide `group_out_offsets` table.
+fn decode_whole_dictionary_range_cold(
+    anchors: &AnchorTable<Sorted>,
+    ids: &MiniBlockIds,
+    row_count: u32,
+    range: Range<usize>,
+    out: &mut Vec<u8>,
+    row_offsets: &mut Vec<u32>,
+) {
+    let row_count_usize = row_count as usize;
+    assert!(
+        range.end <= row_count_usize,
+        "decode_range rejects ranges past row_count before decoding"
+    );
+    let range_row_count = range.len();
+    let first_group = range.start >> MINI_BLOCK_ROW_SHIFT;
+    let last_group = (range.end - 1) >> MINI_BLOCK_ROW_SHIFT;
+    let mut group_ids = [0u32; MINI_BLOCK_ROWS];
+
+    if first_group == last_group {
+        decode_whole_dictionary_single_group_cold(
+            anchors,
+            ids,
+            row_count_usize,
+            range,
+            out,
+            row_offsets,
+            &mut group_ids,
+        );
+        return;
+    }
+
+    // Multi-group cold path: Pass 1 sums bytes over the requested groups only; Pass 2 decodes
+    // linearly without touching the rest of the block.
+    let total = sum_whole_dictionary_range_cold(
+        anchors,
+        ids,
+        row_count_usize,
+        range.clone(),
+        &mut group_ids,
+    );
+    if total == 0 {
+        row_offsets.clear();
+        row_offsets.resize(range_row_count + 1, 0);
+        out.clear();
+        return;
+    }
+
+    let needed = total + DECODE_BUFFER_PADDING as usize;
+    ensure_decode_buf(out, needed);
+    ensure_decode_buf(row_offsets, range_row_count + 1);
+    row_offsets.truncate(range_row_count + 1);
+    let mut write_offset = 0u32;
+    let mut decode_cursor = range.start;
+    while decode_cursor < range.end {
+        let group_index = decode_cursor >> MINI_BLOCK_ROW_SHIFT;
+        let lane = decode_cursor & MINI_BLOCK_ROW_MASK;
+        let take =
+            (group_row_count(row_count_usize, group_index) - lane).min(range.end - decode_cursor);
+        let out_row = decode_cursor - range.start;
+        write_offset = decode_whole_dictionary_group_slice_raw(
+            anchors,
+            ids,
+            row_count,
+            decode_cursor..decode_cursor + take,
+            write_offset,
+            &mut out[..needed],
+            &mut row_offsets[out_row..out_row + take],
+            &mut group_ids,
+        );
+        decode_cursor += take;
+    }
+    assert_eq!(
+        write_offset as usize, total,
+        "pass 2 writes exactly the bytes pass 1 counted from the same mini-block ids"
+    );
+    row_offsets[range_row_count] = write_offset;
+    out.truncate(write_offset as usize);
+}
+
+fn sum_whole_dictionary_range_cold(
+    anchors: &AnchorTable<Sorted>,
+    ids: &MiniBlockIds,
+    row_count: usize,
+    range: Range<usize>,
+    group_ids: &mut [u32; MINI_BLOCK_ROWS],
+) -> usize {
+    let mut total = 0usize;
+    let mut cursor = range.start;
+    while cursor < range.end {
+        let group_index = cursor >> MINI_BLOCK_ROW_SHIFT;
+        let lane = cursor & MINI_BLOCK_ROW_MASK;
+        let take = (group_row_count(row_count, group_index) - lane).min(range.end - cursor);
+        total += sum_whole_dictionary_group_slice(
+            anchors,
+            ids,
+            row_count,
+            cursor..cursor + take,
+            group_ids,
+        );
+        cursor += take;
+    }
+    total
+}
+
+/// Single-group fast path for [`decode_whole_dictionary_range_cold`]: unpacks the group at most
+/// once (or reads individual packed lanes for `take <= 4`), then sizes and copies in one pass.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal single-group fast path split out of decode_whole_dictionary_range_cold"
+)]
+fn decode_whole_dictionary_single_group_cold(
+    anchors: &AnchorTable<Sorted>,
+    ids: &MiniBlockIds,
+    row_count: usize,
+    range: Range<usize>,
+    out: &mut Vec<u8>,
+    row_offsets: &mut Vec<u32>,
+    group_ids: &mut [u32; MINI_BLOCK_ROWS],
+) {
+    let group_index = range.start >> MINI_BLOCK_ROW_SHIFT;
+    let lane = range.start & MINI_BLOCK_ROW_MASK;
+    let range_row_count = range.len();
+    let group_len = group_row_count(row_count, group_index);
+
+    if let GroupKind::Constant(constant_id) = ids.group_kind(group_index) {
+        let slice = anchors.slice(constant_id as usize);
+        let total = slice.len() * range_row_count;
+        if total == 0 {
+            row_offsets.clear();
+            row_offsets.resize(range_row_count + 1, 0);
+            out.clear();
+            return;
+        }
+        let needed = total + DECODE_BUFFER_PADDING as usize;
+        ensure_decode_buf(out, needed);
+        ensure_decode_buf(row_offsets, range_row_count + 1);
+        row_offsets.truncate(range_row_count + 1);
+        let len: u32 = narrow(slice.len());
+        let mut offset = 0u32;
+        for slot in &mut row_offsets[..range_row_count] {
+            *slot = offset;
+            offset += len;
+        }
+        let written = copy_repeated_slice(slice, range_row_count, &mut out[..needed]);
+        let write_offset: u32 = narrow(written);
+        assert_eq!(write_offset as usize, total);
+        row_offsets[range_row_count] = write_offset;
+        out.truncate(write_offset as usize);
+        return;
+    }
+
+    let slice_ids: &[u32] = match ids.group_kind(group_index) {
+        GroupKind::Packed if range_row_count <= 4 => {
+            for (i, slot) in group_ids.iter_mut().enumerate().take(range_row_count) {
+                *slot = ids.read_packed_lane(group_index, lane + i);
+            }
+            &group_ids[..range_row_count]
+        }
+        kind @ (GroupKind::Packed | GroupKind::Sparse { .. }) => {
+            ids.unpack_group_ids(group_index, group_len, kind, group_ids);
+            &group_ids[lane..lane + range_row_count]
+        }
+        GroupKind::Constant(_) => unreachable!("Constant handled above"),
+    };
+
+    let total: usize = slice_ids
+        .iter()
+        .map(|&anchor_id| anchors.len_of(anchor_id as usize))
+        .sum();
+    if total == 0 {
+        row_offsets.clear();
+        row_offsets.resize(range_row_count + 1, 0);
+        out.clear();
+        return;
+    }
+    let needed = total + DECODE_BUFFER_PADDING as usize;
+    ensure_decode_buf(out, needed);
+    ensure_decode_buf(row_offsets, range_row_count + 1);
+    row_offsets.truncate(range_row_count + 1);
+    let write_offset = copy_anchor_ids_to_out(
+        anchors,
+        slice_ids,
+        0,
+        &mut out[..needed],
+        &mut row_offsets[..range_row_count],
+    );
+    assert_eq!(write_offset as usize, total);
+    row_offsets[range_row_count] = write_offset;
+    out.truncate(write_offset as usize);
+}
+
+#[inline]
+fn sum_whole_dictionary_group_slice(
+    anchors: &AnchorTable<Sorted>,
+    ids: &MiniBlockIds,
+    row_count: usize,
+    group_rows: Range<usize>,
+    group_ids: &mut [u32; MINI_BLOCK_ROWS],
+) -> usize {
+    let group_index = group_rows.start >> MINI_BLOCK_ROW_SHIFT;
+    let lane = group_rows.start & MINI_BLOCK_ROW_MASK;
+    let take = group_rows.len();
+    let group_len = group_row_count(row_count, group_index);
+    match ids.group_kind(group_index) {
+        GroupKind::Constant(constant_id) => anchors.len_of(constant_id as usize) * take,
+        GroupKind::Packed if take <= 4 => (0..take)
+            .map(|i| anchors.len_of(ids.read_packed_lane(group_index, lane + i) as usize))
+            .sum(),
+        kind @ (GroupKind::Packed | GroupKind::Sparse { .. }) => {
+            ids.unpack_group_ids(group_index, group_len, kind, group_ids);
+            group_ids[lane..lane + take]
+                .iter()
+                .map(|&anchor_id| anchors.len_of(anchor_id as usize))
+                .sum()
+        }
+    }
+}
+
+#[inline]
+fn copy_anchor_ids_to_out(
+    anchors: &AnchorTable<Sorted>,
+    anchor_ids: &[u32],
+    mut write_offset: u32,
+    out: &mut [u8],
+    row_offsets: &mut [u32],
+) -> u32 {
+    for (slot, &anchor_id) in row_offsets.iter_mut().zip(anchor_ids) {
+        *slot = write_offset;
+        let anchor_start = anchors.byte_offsets[anchor_id as usize];
+        let len = anchors.byte_offsets[anchor_id as usize + 1] - anchor_start;
+        if len > 0 {
+            copy_padded_slice(
+                &anchors.data[anchor_start as usize..],
+                len as usize,
+                &mut out[write_offset as usize..],
+            );
+            write_offset += len;
+        }
+    }
+    write_offset
+}
+
 /// Decode `group_rows` (a non-empty slice contained within a single `WholeDictionary` mini-block),
 /// writing `write_offset`-based row offsets into `row_offsets` and bytes into `out[write_offset..]`,
 /// returning the updated `write_offset`.
 fn decode_whole_dictionary_group_slice(
     rows: WholeDictionaryRows<'_>,
     group_rows: Range<usize>,
+    write_offset: u32,
+    out: &mut [u8],
+    row_offsets: &mut [u32],
+    group_ids: &mut [u32; MINI_BLOCK_ROWS],
+) -> u32 {
+    decode_whole_dictionary_group_slice_raw(
+        rows.anchors,
+        rows.ids,
+        rows.row_count,
+        group_rows,
+        write_offset,
+        out,
+        row_offsets,
+        group_ids,
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal helper shared by warm and cold WholeDictionary range decoders"
+)]
+fn decode_whole_dictionary_group_slice_raw(
+    anchors: &AnchorTable<Sorted>,
+    ids: &MiniBlockIds,
+    row_count: u32,
+    group_rows: Range<usize>,
     mut write_offset: u32,
     out: &mut [u8],
     row_offsets: &mut [u32],
     group_ids: &mut [u32; MINI_BLOCK_ROWS],
 ) -> u32 {
-    let WholeDictionaryRows { anchors, ids, .. } = rows;
     let group_index = group_rows.start >> MINI_BLOCK_ROW_SHIFT;
     let lane = group_rows.start & MINI_BLOCK_ROW_MASK;
     let take = group_rows.len();
-    let group_len = group_row_count(rows.row_count as usize, group_index);
+    let group_len = group_row_count(row_count as usize, group_index);
     assert_eq!(
         row_offsets.len(),
         take,
@@ -571,21 +886,22 @@ fn decode_whole_dictionary_group_slice(
             let written = copy_repeated_slice(slice, take, &mut out[write_offset as usize..]);
             write_offset += narrow::<u32, _>(written);
         }
+        GroupKind::Packed if take <= 4 => {
+            for (i, slot) in group_ids.iter_mut().enumerate().take(take) {
+                *slot = ids.read_packed_lane(group_index, lane + i);
+            }
+            write_offset =
+                copy_anchor_ids_to_out(anchors, &group_ids[..take], write_offset, out, row_offsets);
+        }
         kind @ (GroupKind::Packed | GroupKind::Sparse { .. }) => {
             ids.unpack_group_ids(group_index, group_len, kind, group_ids);
-            for (slot, &anchor_id) in row_offsets.iter_mut().zip(&group_ids[lane..lane + take]) {
-                *slot = write_offset;
-                let anchor_start = anchors.byte_offsets[anchor_id as usize];
-                let len = anchors.byte_offsets[anchor_id as usize + 1] - anchor_start;
-                if len > 0 {
-                    copy_padded_slice(
-                        &anchors.data[anchor_start as usize..],
-                        len as usize,
-                        &mut out[write_offset as usize..],
-                    );
-                    write_offset += len;
-                }
-            }
+            write_offset = copy_anchor_ids_to_out(
+                anchors,
+                &group_ids[lane..lane + take],
+                write_offset,
+                out,
+                row_offsets,
+            );
         }
     }
     write_offset
@@ -1478,5 +1794,99 @@ mod tests {
             }
             assert_eq!((&out, &row_offsets), (&exp_b, &exp_o));
         }
+    }
+
+    fn build_mixed_whole_dictionary_wire() -> Vec<u8> {
+        let dict: Vec<String> = (0..200)
+            .map(|i| format!("tenant-{i:03}/endpoint/{}", "x".repeat(i % 17)))
+            .collect();
+        let mut rows: Vec<&[u8]> = Vec::with_capacity(4096);
+        rows.extend(std::iter::repeat_n(dict[5].as_bytes(), 64));
+        for lane in 0..64 {
+            let idx = match lane {
+                2 => 199,
+                31 => 0,
+                63 => 77,
+                _ => 12,
+            };
+            rows.push(dict[idx].as_bytes());
+        }
+        for i in 128..4096 {
+            rows.push(dict[(i * 37 + 11) % dict.len()].as_bytes());
+        }
+        let block = crate::FrseCodec::default()
+            .encode(&rows)
+            .expect("encode WholeDictionary");
+        assert_eq!(block.anchor_mode(), crate::AnchorMode::WholeDictionary);
+        block.to_bytes()
+    }
+
+    #[test]
+    fn cold_whole_dictionary_range_stays_lazy_and_matches_warm_and_all() {
+        let wire = build_mixed_whole_dictionary_wire();
+        let cold = FrseBlock::from_bytes_trusted(&wire, &crate::ReadOptions::default())
+            .expect("from_bytes_trusted");
+        let warm =
+            FrseBlock::from_bytes(&wire, &crate::ReadOptions::default()).expect("from_bytes");
+        let is_offsets_init = |b: &FrseBlock| match &b.data {
+            BlockData::WholeDictionary {
+                group_out_offsets, ..
+            } => group_out_offsets.get().is_some(),
+            BlockData::Framed { .. } => unreachable!(),
+        };
+        assert!(!is_offsets_init(&cold));
+        assert!(is_offsets_init(&warm));
+
+        let (mut all_bytes, mut all_offsets) = (Vec::new(), Vec::new());
+        warm.decode().all(&mut all_bytes, &mut all_offsets);
+        let mut all_lens = vec![0u32; warm.row_count() as usize];
+        warm.rows()
+            .byte_lengths(&mut all_lens)
+            .expect("byte_lengths");
+
+        let small_ranges: [Range<u32>; 9] = [
+            0..1,
+            64..67,
+            128..129,
+            129..133,
+            130..140,
+            0..64,
+            64..128,
+            128..192,
+            60..580,
+        ];
+        let (mut out_c, mut off_c, mut out_w, mut off_w) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for range in small_ranges {
+            cold.decode()
+                .range(range.clone(), &mut out_c, &mut off_c)
+                .expect("cold range");
+            assert!(!is_offsets_init(&cold), "range {range:?} stayed lazy");
+            warm.decode()
+                .range(range.clone(), &mut out_w, &mut off_w)
+                .expect("warm range");
+            assert_eq!((&out_c, &off_c), (&out_w, &off_w), "range {range:?}");
+            let base = all_offsets[range.start as usize] as usize;
+            let end = all_offsets[range.end as usize] as usize;
+            assert_eq!(out_c.as_slice(), &all_bytes[base..end]);
+
+            let mut range_lens = vec![0u32; (range.end - range.start) as usize];
+            cold.rows()
+                .byte_lengths_range(range.clone(), &mut range_lens)
+                .expect("byte_lengths_range");
+            assert_eq!(
+                range_lens.as_slice(),
+                &all_lens[range.start as usize..range.end as usize]
+            );
+        }
+
+        cold.decode()
+            .range(0..2048, &mut out_c, &mut off_c)
+            .expect("large range");
+        assert!(is_offsets_init(&cold));
+        warm.decode()
+            .range(0..2048, &mut out_w, &mut off_w)
+            .expect("warm large range");
+        assert_eq!((&out_c, &off_c), (&out_w, &off_w));
     }
 }

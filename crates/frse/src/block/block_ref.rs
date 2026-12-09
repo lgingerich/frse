@@ -19,8 +19,10 @@
 //! in a [`OnceLock`]) or [`FrseBlockRef::to_owned_block`] to materialize a [`FrseBlock`] without
 //! re-running CRC32C verification.
 
+use std::ops::Bound;
 use std::sync::OnceLock;
 
+use super::query::prune::{interval_is_empty, zone_map_excludes};
 use super::wire::{HeaderFlags, IntegrityChecked, ParsedHeader, ReadOptions, verify_external_seed};
 use super::{AnchorMode, FrseBlock, ResidualMode, WIRE_HEADER_BYTES};
 use crate::codecs::mini_block::MiniBlockIds;
@@ -28,6 +30,7 @@ use crate::codecs::radix::{Alphabet16, Alphabet64, SkeletonTemplate};
 use crate::codecs::symbol::{SeedDictionary, SymbolTable};
 use crate::errors::{CodecError, RowError};
 use crate::util::bitmap::is_valid_bit;
+use crate::util::bytes::next_prefix_upper_bound;
 use crate::util::narrow;
 use crate::util::scratch::with_query_scratch;
 use crate::util::wire::{BorrowedPackedU32, PACKED_GROUP_SIZE, WireReader};
@@ -165,9 +168,12 @@ impl<'a> FrseBlockRef<'a> {
             AnchorMode::Stride8Prefix | AnchorMode::PrefixDictionary => {
                 parse_prefix_borrowed_metadata(reader, flags, row_count)?
             }
-            AnchorMode::WholeDictionary => {
-                parse_whole_dictionary_borrowed_metadata(reader, row_count, anchor_front_coded)?
-            }
+            AnchorMode::WholeDictionary => parse_whole_dictionary_borrowed_metadata(
+                reader,
+                flags,
+                row_count,
+                anchor_front_coded,
+            )?,
         };
 
         let null_count = if validity.is_none() {
@@ -288,6 +294,7 @@ impl<'a> FrseBlockRef<'a> {
                 anchor_lens,
                 anchor_count,
                 mini_block_raw,
+                ..
             } => (anchor_lens, anchor_count, mini_block_raw),
             BorrowedMetadata::DirectEmpty { row_lens }
             | BorrowedMetadata::DirectOpaque { row_lens }
@@ -297,6 +304,7 @@ impl<'a> FrseBlockRef<'a> {
         };
         const STACK_TABLE_MAX_ANCHORS: usize = 256;
         const SCRATCH_TABLE_MAX_ANCHORS: usize = 65_536;
+        const TEMP_TABLE_MAX_ANCHORS: usize = 1 << 20;
 
         let anchor_count = *anchor_count as usize;
         let row_count = self.row_count as usize;
@@ -321,6 +329,15 @@ impl<'a> FrseBlockRef<'a> {
                     })
                 },
             )?
+        } else if anchor_count <= row_count.min(TEMP_TABLE_MAX_ANCHORS) {
+            // Unpack into a temporary table (dropped immediately so TLS scratch does not retain
+            // large allocations) to keep `O(anchor_count + row_count)` lookup time above 65,536
+            // anchors without cache thrashing.
+            let mut len_table = vec![0u32; anchor_count];
+            anchor_lens.unpack_into(&mut len_table)?;
+            MiniBlockIds::sum_wire_lengths(&mut reader, row_count, anchor_count, |id| {
+                Ok(len_table[id])
+            })?
         } else {
             sum_whole_dictionary_lengths_cached(&mut reader, row_count, anchor_count, anchor_lens)?
         };
@@ -329,15 +346,15 @@ impl<'a> FrseBlockRef<'a> {
     }
 }
 
-/// Direct-mapped 4-slot stack cache (1 KiB) fallback for `WholeDictionary` `total_raw_bytes`
-/// when `anchor_count` exceeds the TLS scratch table ceiling.
+/// Direct-mapped 32-slot stack cache (8 KiB) fallback for `WholeDictionary` `total_raw_bytes`
+/// when `anchor_count` exceeds the flat length-table ceiling.
 fn sum_whole_dictionary_lengths_cached(
     reader: &mut WireReader<'_>,
     row_count: usize,
     anchor_count: usize,
     anchor_lens: &BorrowedPackedU32<'_>,
 ) -> Result<u32, CodecError> {
-    const GROUP_CACHE_SLOTS: usize = 4;
+    const GROUP_CACHE_SLOTS: usize = 32;
     let group_offsets = anchor_lens.group_offsets()?;
     // `u32::MAX` is an impossible group index (`anchor_count <= u32::MAX` =>
     // `group_index <= u32::MAX / 64 < u32::MAX`).
@@ -471,14 +488,81 @@ impl<'a> FrseBlockRef<'a> {
     // BLOCK-LEVEL PRUNING
     // ============================================================================================
 
+    /// Minimum non-null value in this block under unsigned byte lexicographic order when readable
+    /// directly from the borrowed wire buffer without materializing (`None` if the block has zero
+    /// valid rows or if determining the exact minimum requires decoding the payload).
+    ///
+    /// Available in `O(1)` zero-copy for `Direct + Empty` blocks, non-nullable uncompressed
+    /// `WholeDictionary` blocks (raw or front-coded), and single-anchor nullable
+    /// `WholeDictionary` blocks. For nullable `WholeDictionary` blocks with multiple anchors,
+    /// anchor 0 may be a NULL-only `""` placeholder, so this returns `None` rather than scanning
+    /// the row-ID stream; use [`Self::as_block`] and
+    /// [`BlockPruner::value_min`](crate::BlockPruner::value_min) for exact bounds on any block.
+    #[inline]
+    #[must_use]
+    pub fn value_min(&self) -> Option<&'a [u8]> {
+        if self.valid_count() == 0 {
+            return None;
+        }
+        match &self.metadata {
+            BorrowedMetadata::DirectEmpty { .. } => Some(b""),
+            BorrowedMetadata::WholeDictionary {
+                anchor_count,
+                anchor_bounds,
+                ..
+            } => {
+                if self.has_nulls() && *anchor_count > 1 {
+                    return None;
+                }
+                match anchor_bounds {
+                    BorrowedAnchorBounds::MinOnly(min) | BorrowedAnchorBounds::MinMax(min, _) => {
+                        Some(min)
+                    }
+                    BorrowedAnchorBounds::None => None,
+                }
+            }
+            BorrowedMetadata::DirectOpaque { .. }
+            | BorrowedMetadata::DirectAlphabet { .. }
+            | BorrowedMetadata::DirectSkeleton { .. }
+            | BorrowedMetadata::PrefixFramed { .. } => None,
+        }
+    }
+
+    /// Maximum non-null value in this block under unsigned byte lexicographic order when readable
+    /// directly from the borrowed wire buffer without materializing (`None` if the block has zero
+    /// valid rows or if determining the exact maximum requires decoding the payload).
+    ///
+    /// Available in `O(1)` zero-copy for `Direct + Empty` blocks and uncompressed non-front-coded
+    /// `WholeDictionary` blocks. For other layouts, use [`Self::as_block`] and
+    /// [`BlockPruner::value_max`](crate::BlockPruner::value_max).
+    #[inline]
+    #[must_use]
+    pub fn value_max(&self) -> Option<&'a [u8]> {
+        if self.valid_count() == 0 {
+            return None;
+        }
+        match &self.metadata {
+            BorrowedMetadata::DirectEmpty { .. } => Some(b""),
+            BorrowedMetadata::WholeDictionary { anchor_bounds, .. } => match anchor_bounds {
+                BorrowedAnchorBounds::MinMax(_, max) => Some(max),
+                BorrowedAnchorBounds::None | BorrowedAnchorBounds::MinOnly(_) => None,
+            },
+            BorrowedMetadata::DirectOpaque { .. }
+            | BorrowedMetadata::DirectAlphabet { .. }
+            | BorrowedMetadata::DirectSkeleton { .. }
+            | BorrowedMetadata::PrefixFramed { .. } => None,
+        }
+    }
+
     /// Zero-false-negative block-level point pruning (`O(1)` zero-copy, never materializes).
     ///
-    /// Rejects only on borrowed clean `Direct` radix alphabet/skeleton metadata and answers
-    /// `true` otherwise. [`BlockPruner::might_contain`](crate::BlockPruner::might_contain) on
-    /// [`Self::as_block`] adds zone-map bounds.
+    /// Rejects on empty/all-null blocks, borrowed clean `Direct` radix alphabet/skeleton metadata,
+    /// `Direct + Empty`, and borrowed uncompressed `WholeDictionary` anchor bounds; answers `true`
+    /// otherwise. [`BlockPruner::might_contain`](crate::BlockPruner::might_contain) on
+    /// [`Self::as_block`] adds exact dictionary membership and framed zone-map bounds.
     #[must_use]
     pub fn might_contain(&self, needle: &[u8]) -> bool {
-        if self.row_count == 0 {
+        if self.valid_count() == 0 {
             return false;
         }
         match &self.metadata {
@@ -489,25 +573,63 @@ impl<'a> FrseBlockRef<'a> {
             BorrowedMetadata::DirectSkeleton {
                 alphabet, skeleton, ..
             } => skeleton.matches_row(needle, alphabet),
+            BorrowedMetadata::WholeDictionary { anchor_bounds, .. } => match anchor_bounds {
+                BorrowedAnchorBounds::MinMax(min, max) => needle >= *min && needle <= *max,
+                BorrowedAnchorBounds::MinOnly(min) => needle >= *min,
+                BorrowedAnchorBounds::None => true,
+            },
+            BorrowedMetadata::DirectOpaque { .. } | BorrowedMetadata::PrefixFramed { .. } => true,
+        }
+    }
+
+    /// Zero-false-negative block-level range pruning (`O(1)` zero-copy, never materializes).
+    ///
+    /// Returns `false` only when no non-null row in this block can fall inside the interval
+    /// bounded by `lower` and `upper` (each side `Included`, `Excluded`, or `Unbounded`).
+    /// Prunes empty/all-null blocks, empty intervals, `Direct + Empty`, and uncompressed
+    /// `WholeDictionary` blocks using borrowed anchor bounds; returns `true` otherwise.
+    #[must_use]
+    pub fn might_contain_range(&self, lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> bool {
+        if self.valid_count() == 0 {
+            return false;
+        }
+        if interval_is_empty(lower, upper) {
+            return false;
+        }
+        match &self.metadata {
+            BorrowedMetadata::DirectEmpty { .. } => !zone_map_excludes(b"", b"", lower, upper),
+            BorrowedMetadata::WholeDictionary { anchor_bounds, .. } => match anchor_bounds {
+                BorrowedAnchorBounds::MinMax(min, max) => {
+                    !zone_map_excludes(min, max, lower, upper)
+                }
+                BorrowedAnchorBounds::MinOnly(min) => !match upper {
+                    Bound::Included(bound) => *min > bound,
+                    Bound::Excluded(bound) => *min >= bound,
+                    Bound::Unbounded => false,
+                },
+                BorrowedAnchorBounds::None => true,
+            },
             BorrowedMetadata::DirectOpaque { .. }
-            | BorrowedMetadata::PrefixFramed { .. }
-            | BorrowedMetadata::WholeDictionary { .. } => true,
+            | BorrowedMetadata::DirectAlphabet { .. }
+            | BorrowedMetadata::DirectSkeleton { .. }
+            | BorrowedMetadata::PrefixFramed { .. } => true,
         }
     }
 
     /// Zero-false-negative block-level prefix pruning (`O(1)` zero-copy, never materializes).
     ///
-    /// Rejects only on borrowed clean `Direct` radix alphabet/skeleton metadata and answers
-    /// `true` otherwise.
+    /// Rejects on empty/all-null blocks, borrowed clean `Direct` radix alphabet/skeleton metadata,
+    /// `Direct + Empty`, and borrowed uncompressed `WholeDictionary` anchor bounds; answers `true`
+    /// otherwise.
     /// [`BlockPruner::might_contain_prefix`](crate::BlockPruner::might_contain_prefix) on
-    /// [`Self::as_block`] adds zone-map bounds.
+    /// [`Self::as_block`] adds exact dictionary membership and framed zone-map bounds.
     #[must_use]
     pub fn might_contain_prefix(&self, prefix: &[u8]) -> bool {
-        if self.row_count == 0 {
+        if self.valid_count() == 0 {
             return false;
         }
         if prefix.is_empty() {
-            return self.valid_count() > 0;
+            return true;
         }
         match &self.metadata {
             BorrowedMetadata::DirectEmpty { .. } => false,
@@ -517,20 +639,33 @@ impl<'a> FrseBlockRef<'a> {
             BorrowedMetadata::DirectSkeleton {
                 alphabet, skeleton, ..
             } => skeleton.matches_prefix(prefix, alphabet),
-            BorrowedMetadata::DirectOpaque { .. }
-            | BorrowedMetadata::PrefixFramed { .. }
-            | BorrowedMetadata::WholeDictionary { .. } => true,
+            BorrowedMetadata::WholeDictionary { anchor_bounds, .. } => match anchor_bounds {
+                BorrowedAnchorBounds::MinMax(_, _) | BorrowedAnchorBounds::MinOnly(_) => {
+                    with_query_scratch(
+                        |scratch| &scratch.bound,
+                        |bound_buffer| {
+                            let upper = next_prefix_upper_bound(prefix, bound_buffer);
+                            self.might_contain_range(
+                                Bound::Included(prefix),
+                                upper.map_or(Bound::Unbounded, Bound::Excluded),
+                            )
+                        },
+                    )
+                }
+                BorrowedAnchorBounds::None => true,
+            },
+            BorrowedMetadata::DirectOpaque { .. } | BorrowedMetadata::PrefixFramed { .. } => true,
         }
     }
 
     /// Zero-false-negative block-level substring pruning (`O(1)` zero-copy, never materializes).
     #[must_use]
     pub fn might_contain_substring(&self, needle: &[u8]) -> bool {
-        if self.row_count == 0 {
+        if self.valid_count() == 0 {
             return false;
         }
         if needle.is_empty() {
-            return self.valid_count() > 0;
+            return true;
         }
         match &self.metadata {
             BorrowedMetadata::DirectEmpty { .. } => false,
@@ -601,6 +736,20 @@ impl<'a> FrseBlockRef<'a> {
     }
 }
 
+/// Zero-copy sorted anchor bounds borrowed directly from an uncompressed `WholeDictionary` wire
+/// payload.
+#[derive(Debug, Clone, Copy)]
+enum BorrowedAnchorBounds<'a> {
+    /// Bounds cannot be read without decompressing the anchor payload (`Symbol`-compressed anchors
+    /// or empty anchor table).
+    None,
+    /// Uncompressed front-coded anchors: only anchor 0 is stored whole on the wire.
+    MinOnly(&'a [u8]),
+    /// Uncompressed non-front-coded anchors: both first and last anchors are borrowed directly
+    /// from the flat wire payload.
+    MinMax(&'a [u8], &'a [u8]),
+}
+
 /// Borrowed residual and framing metadata parsed in `O(1)` from the `FRSE` wire slice for
 /// zero-copy pruning and `total_raw_bytes`.
 #[derive(Debug, Clone)]
@@ -629,21 +778,22 @@ enum BorrowedMetadata<'a> {
     PrefixFramed {
         row_lens: BorrowedPackedU32<'a>,
     },
-    /// Borrowed anchor lengths and mini-block ID stream for `WholeDictionary` blocks (enables
-    /// non-materializing `total_raw_bytes` without decompressing anchors).
+    /// Borrowed anchor lengths, mini-block ID stream, and zero-copy sorted anchor bounds for
+    /// `WholeDictionary` blocks (enables non-materializing `total_raw_bytes` and range pruning).
     WholeDictionary {
         anchor_lens: BorrowedPackedU32<'a>,
         anchor_count: u32,
         mini_block_raw: &'a [u8],
+        anchor_bounds: BorrowedAnchorBounds<'a>,
     },
 }
 
 /// Skip the serialized anchor table in `O(1)` (without allocating or decompressing) and return
-/// `(anchor_count, anchor_lens)`.
+/// `(anchor_count, anchor_lens, raw_wire)`.
 fn borrow_anchor_table_lens<'a>(
     reader: &mut WireReader<'a>,
     front_coded: bool,
-) -> Result<(u32, BorrowedPackedU32<'a>), CodecError> {
+) -> Result<(u32, BorrowedPackedU32<'a>, &'a [u8]), CodecError> {
     let anchor_count = reader.read_u32_le()?;
     if front_coded && anchor_count < 2 {
         return Err(CodecError::CorruptBlock {
@@ -656,14 +806,14 @@ fn borrow_anchor_table_lens<'a>(
         let _ = BorrowedPackedU32::borrow(reader, anchor_count - 1)?;
     }
     let wire_len = reader.read_u32_le()? as usize;
-    let _raw_wire = reader.read_bytes(wire_len)?;
+    let raw_wire = reader.read_bytes(wire_len)?;
     if front_coded {
         assert!(
             anchor_count >= 2,
             "front-coded tables with fewer than 2 anchors are rejected above"
         );
     }
-    Ok((anchor_count, anchor_lens))
+    Ok((anchor_count, anchor_lens, raw_wire))
 }
 
 #[inline]
@@ -683,7 +833,7 @@ fn parse_prefix_borrowed_metadata<'a>(
     // Validate and skip the residual header and anchor table (`?` propagates bad input); only the
     // reader position matters, because this view borrows nothing from them.
     super::wire::skip_radix_wire_header(&mut reader, flags.residual_mode)?;
-    let (anchor_count, _) = borrow_anchor_table_lens(&mut reader, false)?;
+    let (anchor_count, _, _) = borrow_anchor_table_lens(&mut reader, false)?;
     super::wire::check_anchor_count(
         flags.anchor_mode,
         false,
@@ -694,19 +844,52 @@ fn parse_prefix_borrowed_metadata<'a>(
     Ok(BorrowedMetadata::PrefixFramed { row_lens })
 }
 
-/// Borrow `WholeDictionary` anchor lengths and `MiniBlockIds` wire slice in `O(1)`.
+/// Borrow `WholeDictionary` anchor lengths, zero-copy bounds, and `MiniBlockIds` wire slice.
 fn parse_whole_dictionary_borrowed_metadata<'a>(
     mut reader: WireReader<'a>,
+    flags: HeaderFlags,
     row_count: u32,
     front_coded: bool,
 ) -> Result<BorrowedMetadata<'a>, CodecError> {
-    let (anchor_count, anchor_lens) = borrow_anchor_table_lens(&mut reader, front_coded)?;
+    let (anchor_count, anchor_lens, raw_wire) = borrow_anchor_table_lens(&mut reader, front_coded)?;
     super::wire::check_anchor_count(
         AnchorMode::WholeDictionary,
         front_coded,
         row_count as usize,
         anchor_count as usize,
     )?;
+    let anchor_bounds = if anchor_count == 0 || flags.anchor_wire_compressed {
+        BorrowedAnchorBounds::None
+    } else if front_coded {
+        let first_len = anchor_lens.first()?.unwrap_or(0) as usize;
+        if first_len > raw_wire.len() {
+            return Err(CodecError::CorruptBlock {
+                detail: "front-coded anchor 0 length exceeds anchor payload",
+            });
+        }
+        BorrowedAnchorBounds::MinOnly(&raw_wire[..first_len])
+    } else if let Some((first_len, last_len)) = anchor_lens.first_and_last()? {
+        let first_len = first_len as usize;
+        let last_len = last_len as usize;
+        let bounds_valid = if anchor_count == 1 {
+            first_len == raw_wire.len()
+        } else {
+            first_len
+                .checked_add(last_len)
+                .is_some_and(|sum| sum <= raw_wire.len())
+        };
+        if !bounds_valid {
+            return Err(CodecError::CorruptBlock {
+                detail: "uncompressed anchor payload length mismatch",
+            });
+        }
+        BorrowedAnchorBounds::MinMax(
+            &raw_wire[..first_len],
+            &raw_wire[raw_wire.len() - last_len..],
+        )
+    } else {
+        BorrowedAnchorBounds::None
+    };
     let remaining = reader.remaining();
     let mini_block_raw = reader.read_bytes(remaining)?;
     assert_eq!(
@@ -724,6 +907,7 @@ fn parse_whole_dictionary_borrowed_metadata<'a>(
         anchor_lens,
         anchor_count,
         mini_block_raw,
+        anchor_bounds,
     })
 }
 
@@ -844,6 +1028,7 @@ mod tests {
                 anchor_count: borrowed_anchors,
                 anchor_lens,
                 mini_block_raw,
+                ..
             } = &block_ref.metadata
             {
                 let mut reader = WireReader::new(mini_block_raw);
@@ -862,5 +1047,168 @@ mod tests {
                 );
             }
         }
+    }
+
+    type ByteRange<'b> = (Bound<&'b [u8]>, Bound<&'b [u8]>);
+
+    fn encode_nullable_test_block(codec: &FrseCodec, rows: &[Option<&[u8]>]) -> FrseBlock {
+        use crate::{EncodeInput, EncodeOptions};
+
+        let slices: Vec<&[u8]> = rows.iter().map(|r| r.unwrap_or(b"")).collect();
+        let mut validity = vec![0u8; rows.len().div_ceil(8)];
+        for (i, row) in rows.iter().enumerate() {
+            if row.is_some() {
+                validity[i / 8] |= 1 << (i % 8);
+            }
+        }
+        codec
+            .encode_with(
+                EncodeInput::slices(&slices).with_validity(&validity),
+                EncodeOptions::default(),
+            )
+            .expect("encode_with nullable")
+    }
+
+    fn assert_block_ref_pruning_consistent(
+        name: &str,
+        block: &FrseBlock,
+        expect_min: bool,
+        expect_max: bool,
+        probe_bounds: &[ByteRange<'_>],
+        probe_needles: &[&[u8]],
+    ) {
+        let wire = block.to_bytes();
+        let block_ref = FrseBlockRef::from_bytes_trusted(&wire, &ReadOptions::default())
+            .expect("open FrseBlockRef");
+        let pruner = block.prune();
+
+        let ref_min = block_ref.value_min();
+        let ref_max = block_ref.value_max();
+        assert!(!expect_min || ref_min.is_some(), "{name}: expected min");
+        assert!(!expect_max || ref_max.is_some(), "{name}: expected max");
+        if let Some(min_val) = ref_min {
+            assert_eq!(Some(min_val), pruner.value_min(), "{name}: min mismatch");
+        }
+        if let Some(max_val) = ref_max {
+            assert_eq!(Some(max_val), pruner.value_max(), "{name}: max mismatch");
+        }
+        for &(lower, upper) in probe_bounds {
+            if !block_ref.might_contain_range(lower, upper) {
+                assert!(
+                    !pruner.might_contain_range(lower, upper),
+                    "{name}: false negative on range ({lower:?}, {upper:?})"
+                );
+            }
+        }
+        for &needle in probe_needles {
+            if !block_ref.might_contain(needle) {
+                assert!(!pruner.might_contain(needle), "{name}: eq false negative");
+            }
+            if !block_ref.might_contain_prefix(needle) {
+                assert!(
+                    !pruner.might_contain_prefix(needle),
+                    "{name}: prefix false negative"
+                );
+            }
+        }
+        assert!(
+            !block_ref.is_materialized(),
+            "{name}: zero-copy pruning must not materialize FrseBlock"
+        );
+    }
+
+    fn build_block_ref_pruning_cases(
+        codec: &FrseCodec,
+    ) -> Vec<(&'static str, FrseBlock, bool, bool)> {
+        let dict_vals = ["bravo", "charlie", "delta", "echo", "foxtrot"];
+        let empty: [&[u8]; 0] = [];
+        let all_null: Vec<Option<&[u8]>> = vec![None; 64];
+        let direct_empty: Vec<&[u8]> = vec![b""; 64];
+        let mut direct_empty_null: Vec<Option<&[u8]>> = vec![Some(b""); 64];
+        direct_empty_null[0] = None;
+        let wd_rows: Vec<&[u8]> = (0..512).map(|i| dict_vals[i % 5].as_bytes()).collect();
+        let wd_null: Vec<Option<&[u8]>> = (0..512)
+            .map(|i| (i % 16 != 0).then(|| dict_vals[i % 5].as_bytes()))
+            .collect();
+        let wd_single: Vec<Option<&[u8]>> = (0..128)
+            .map(|i| (i % 4 != 0).then_some(b"only".as_slice()))
+            .collect();
+        let uuids: Vec<String> = (0..256u32)
+            .map(|i| format!("{i:08x}-1234-4abc-8def-{:012x}", u64::from(i) * 97))
+            .collect();
+        let uuid_refs: Vec<&[u8]> = uuids.iter().map(String::as_bytes).collect();
+        let urls: Vec<String> = (0..256)
+            .map(|i| format!("https://example.org/api/v1/items/row-{i:04}/detail?k={i}"))
+            .collect();
+        let url_refs: Vec<&[u8]> = urls.iter().map(String::as_bytes).collect();
+        let enc = |rows: &[&[u8]]| codec.encode(rows).expect("encode");
+        let enc_n = |rows: &[Option<&[u8]>]| encode_nullable_test_block(codec, rows);
+
+        vec![
+            ("empty", enc(&empty), false, false),
+            ("all_null", enc_n(&all_null), false, false),
+            ("direct_empty", enc(&direct_empty), true, true),
+            (
+                "direct_empty_nullable",
+                enc_n(&direct_empty_null),
+                true,
+                true,
+            ),
+            ("wd_raw", enc(&wd_rows), true, true),
+            ("wd_nullable_no_empty", enc_n(&wd_null), false, true),
+            ("wd_single_nullable", enc_n(&wd_single), false, true),
+            ("uuid_skeleton", enc(&uuid_refs), false, false),
+            ("framed_urls", enc(&url_refs), false, false),
+        ]
+    }
+
+    #[test]
+    fn block_ref_zero_copy_bounds_and_range_pruning_match_block_pruner() {
+        let codec = FrseCodec::default();
+        let cases = build_block_ref_pruning_cases(&codec);
+
+        let probe_bounds: &[ByteRange<'_>] = &[
+            (Bound::Unbounded, Bound::Unbounded),
+            (Bound::Included(b""), Bound::Included(b"")),
+            (Bound::Excluded(b""), Bound::Unbounded),
+            (Bound::Unbounded, Bound::Excluded(b"")),
+            (Bound::Included(b"aaa"), Bound::Included(b"aab")),
+            (Bound::Unbounded, Bound::Excluded(b"bravo")),
+            (Bound::Unbounded, Bound::Included(b"bravo")),
+            (Bound::Included(b"foxtrot"), Bound::Unbounded),
+            (Bound::Excluded(b"foxtrot"), Bound::Unbounded),
+            (Bound::Included(b"golf"), Bound::Included(b"hotel")),
+            (Bound::Included(b"delta"), Bound::Included(b"echo")),
+            (Bound::Included(b"z"), Bound::Included(b"a")),
+            (Bound::Excluded(b"delta"), Bound::Included(b"delta")),
+            (Bound::Included(b"delta"), Bound::Excluded(b"delta")),
+        ];
+        let probe_needles: &[&[u8]] = &[b"", b"aaa", b"bravo", b"delta", b"foxtrot", b"zzz"];
+
+        for (name, block, expect_min, expect_max) in &cases {
+            assert_block_ref_pruning_consistent(
+                name,
+                block,
+                *expect_min,
+                *expect_max,
+                probe_bounds,
+                probe_needles,
+            );
+        }
+
+        // Explicitly verify raw WholeDictionary prunes out-of-range queries zero-copy.
+        let wire = cases[4].1.to_bytes();
+        let block_ref = FrseBlockRef::from_bytes_trusted(&wire, &ReadOptions::default())
+            .expect("open FrseBlockRef");
+        assert_eq!(block_ref.value_min(), Some(b"bravo".as_slice()));
+        assert_eq!(block_ref.value_max(), Some(b"foxtrot".as_slice()));
+        assert!(!block_ref.might_contain_range(Bound::Unbounded, Bound::Excluded(b"bravo")));
+        assert!(!block_ref.might_contain_range(Bound::Excluded(b"foxtrot"), Bound::Unbounded));
+        assert!(!block_ref.might_contain(b"alpha"));
+        assert!(!block_ref.might_contain(b"golf"));
+        assert!(!block_ref.might_contain_prefix(b"a"));
+        assert!(!block_ref.might_contain_prefix(b"g"));
+        assert!(block_ref.might_contain_prefix(b"br"));
+        assert!(!block_ref.is_materialized());
     }
 }

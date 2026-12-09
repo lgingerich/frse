@@ -14,7 +14,7 @@
 //!   `might_contain_substring`).
 
 mod filter;
-mod prune;
+pub(in crate::block) mod prune;
 mod scalar;
 
 pub use filter::InSet;

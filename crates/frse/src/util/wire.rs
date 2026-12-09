@@ -1301,6 +1301,73 @@ impl<'a> BorrowedPackedU32<'a> {
         Ok(())
     }
 
+    /// Read the first element in `O(1)` time with zero heap allocation (`None` if empty).
+    pub(crate) fn first(&self) -> Result<Option<u32>, CodecError> {
+        if self.count == 0 {
+            return Ok(None);
+        }
+        let mut reader = WireReader::new(self.raw);
+        let group_len = self.len().min(PACKED_GROUP_SIZE);
+        let group = parse_group(&mut reader, group_len, PackedWidth::U32)?;
+        if group.bit_width == 0 {
+            return Ok(Some(group.value_min));
+        }
+        let mut group_buffer = [0u32; PACKED_GROUP_SIZE];
+        unpack_group_checked(group, group_len, PackedWidth::U32, &mut group_buffer)?;
+        Ok(Some(group_buffer[0]))
+    }
+
+    /// Read the first and last elements in `O(1 + count / 64)` time with zero heap allocation
+    /// (`None` if empty). Intermediate groups are skipped via their header without unpacking.
+    pub(crate) fn first_and_last(&self) -> Result<Option<(u32, u32)>, CodecError> {
+        if self.count == 0 {
+            return Ok(None);
+        }
+        let mut reader = WireReader::new(self.raw);
+        let mut remaining = self.len();
+        let mut group_buffer = [0u32; PACKED_GROUP_SIZE];
+
+        let first_group_len = remaining.min(PACKED_GROUP_SIZE);
+        let first_group = parse_group(&mut reader, first_group_len, PackedWidth::U32)?;
+        let first_bit_width = first_group.bit_width;
+        let first_value_min = first_group.value_min;
+        let first = if first_bit_width == 0 {
+            first_value_min
+        } else {
+            unpack_group_checked(
+                first_group,
+                first_group_len,
+                PackedWidth::U32,
+                &mut group_buffer,
+            )?;
+            group_buffer[0]
+        };
+        remaining -= first_group_len;
+        if remaining == 0 {
+            reader.finish()?;
+            let last = if first_bit_width == 0 {
+                first_value_min
+            } else {
+                group_buffer[first_group_len - 1]
+            };
+            return Ok(Some((first, last)));
+        }
+
+        while remaining > PACKED_GROUP_SIZE {
+            let _ = parse_group(&mut reader, PACKED_GROUP_SIZE, PackedWidth::U32)?;
+            remaining -= PACKED_GROUP_SIZE;
+        }
+        let last_group = parse_group(&mut reader, remaining, PackedWidth::U32)?;
+        reader.finish()?;
+        let last = if last_group.bit_width == 0 {
+            last_group.value_min
+        } else {
+            unpack_group_checked(last_group, remaining, PackedWidth::U32, &mut group_buffer)?;
+            group_buffer[remaining - 1]
+        };
+        Ok(Some((first, last)))
+    }
+
     /// Build the `ceil(count / 64)` group byte-offset index for `O(1)` random access via
     /// [`Self::unpack_group_at`].
     pub(crate) fn group_offsets(&self) -> Result<Vec<u32>, CodecError> {

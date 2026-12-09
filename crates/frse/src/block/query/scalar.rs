@@ -933,6 +933,11 @@ fn fill_whole_dictionary_byte_lengths(
                         let id = usize::from(anchor_id);
                         *out_len = anchor_offsets[id + 1] - anchor_offsets[id];
                     }
+                } else if take <= 4 {
+                    for (i, out_len) in out_slice.iter_mut().enumerate() {
+                        let id = ids.read_packed_lane(group_index, lane + i) as usize;
+                        *out_len = anchor_offsets[id + 1] - anchor_offsets[id];
+                    }
                 } else {
                     ids.unpack_group(group_index, group_len, &mut group_ids);
                     for (out_len, &anchor_id) in

@@ -956,7 +956,7 @@ fn read_framed_body<S: IntegrityChecked>(
             detail: "decoded size exceeds ReadOptions::decoded_bytes_max",
         });
     }
-    let prefix = read_prefix_frame(
+    let prefix = read_prefix_frame::<S>(
         &mut reader,
         header.flags.anchor_mode,
         anchors,
@@ -1287,7 +1287,7 @@ impl WholeDictionaryLenWalker<'_> {
     }
 }
 
-fn read_prefix_frame(
+fn read_prefix_frame<S: IntegrityChecked>(
     reader: &mut WireReader<'_>,
     anchor_mode: AnchorMode,
     anchors: Option<AnchorTable>,
@@ -1302,7 +1302,7 @@ fn read_prefix_frame(
                     detail: "missing Stride8Prefix anchor table",
                 });
             };
-            let prefix_lens = read_stride8_prefix_lens(
+            let prefix_lens = read_stride8_prefix_lens::<S>(
                 reader,
                 &anchors,
                 row_count,
@@ -1320,7 +1320,7 @@ fn read_prefix_frame(
                     detail: "missing PrefixDictionary anchor table",
                 });
             };
-            let row_anchors = read_prefix_dictionary_row_anchors(
+            let row_anchors = read_prefix_dictionary_row_anchors::<S>(
                 reader,
                 &anchors,
                 row_count,
@@ -1333,16 +1333,10 @@ fn read_prefix_frame(
             }))
         }
         AnchorMode::Direct => {
-            if let Some(validity_bytes) = validity_ref {
-                for row_index in 0..row_count {
-                    if !is_valid_bit(Some(validity_bytes), row_index)
-                        && row_len(row_out_offsets, row_index) != 0
-                    {
-                        return Err(CodecError::CorruptBlock {
-                            detail: "NULL row has non-zero uncompressed length",
-                        });
-                    }
-                }
+            if !S::IS_TRUSTED
+                && let Some(validity_bytes) = validity_ref
+            {
+                validate_direct_null_lens(validity_bytes, row_count, row_out_offsets)?;
             }
             Ok(None)
         }
@@ -1352,9 +1346,26 @@ fn read_prefix_frame(
     }
 }
 
-/// Read and validate a `Stride8Prefix` block's per-row prefix lengths: each fits both its row and
-/// its group's anchor, and every `NULL` row has zero length.
-fn read_stride8_prefix_lens(
+fn validate_direct_null_lens(
+    validity_bytes: &[u8],
+    row_count: usize,
+    row_out_offsets: &[u32],
+) -> Result<(), CodecError> {
+    for row_index in 0..row_count {
+        if !is_valid_bit(Some(validity_bytes), row_index)
+            && row_len(row_out_offsets, row_index) != 0
+        {
+            return Err(CodecError::CorruptBlock {
+                detail: "NULL row has non-zero uncompressed length",
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Read (and on untrusted loads validate) a `Stride8Prefix` block's per-row prefix lengths: each
+/// fits both its row and its group's anchor, and every `NULL` row has zero length.
+fn read_stride8_prefix_lens<S: IntegrityChecked>(
     reader: &mut WireReader<'_>,
     anchors: &AnchorTable,
     row_count: usize,
@@ -1367,6 +1378,18 @@ fn read_stride8_prefix_lens(
         "read_anchor_table_check_count pins one Stride8Prefix anchor per 8 rows"
     );
     let prefix_lens = read_packed_u16_slice(reader, row_count)?;
+    if !S::IS_TRUSTED {
+        validate_stride8_prefix_lens(&prefix_lens, anchors, validity_ref, row_out_offsets)?;
+    }
+    Ok(prefix_lens)
+}
+
+fn validate_stride8_prefix_lens(
+    prefix_lens: &[u16],
+    anchors: &AnchorTable,
+    validity_ref: Option<&[u8]>,
+    row_out_offsets: &[u32],
+) -> Result<(), CodecError> {
     for (row_index, &raw_prefix_len) in prefix_lens.iter().enumerate() {
         let prefix_len = usize::from(raw_prefix_len);
         let anchor_len = anchors.len_of(row_index >> STRIDE8_ROW_SHIFT);
@@ -1387,12 +1410,13 @@ fn read_stride8_prefix_lens(
             });
         }
     }
-    Ok(prefix_lens)
+    Ok(())
 }
 
-/// Read and validate a `PrefixDictionary` block's per-row anchor ids: each is in bounds, `0` for a
-/// `NULL` row (which must have zero length), and names an anchor no longer than its row.
-fn read_prefix_dictionary_row_anchors(
+/// Read (and on untrusted loads validate) a `PrefixDictionary` block's per-row anchor ids: each
+/// is in bounds, `0` for a `NULL` row (which must have zero length), and names an anchor no
+/// longer than its row.
+fn read_prefix_dictionary_row_anchors<S: IntegrityChecked>(
     reader: &mut WireReader<'_>,
     anchors: &AnchorTable,
     row_count: usize,
@@ -1405,6 +1429,23 @@ fn read_prefix_dictionary_row_anchors(
         "read_anchor_table_check_count keeps every anchor id addressable by one byte"
     );
     let row_anchors = reader.read_bytes(row_count)?.to_vec();
+    if !S::IS_TRUSTED {
+        validate_prefix_dictionary_row_anchors(
+            &row_anchors,
+            anchors,
+            validity_ref,
+            row_out_offsets,
+        )?;
+    }
+    Ok(row_anchors)
+}
+
+fn validate_prefix_dictionary_row_anchors(
+    row_anchors: &[u8],
+    anchors: &AnchorTable,
+    validity_ref: Option<&[u8]>,
+    row_out_offsets: &[u32],
+) -> Result<(), CodecError> {
     let anchor_count = anchors.count();
     for (row_index, &raw_anchor_id) in row_anchors.iter().enumerate() {
         let anchor_id = usize::from(raw_anchor_id);
@@ -1432,7 +1473,7 @@ fn read_prefix_dictionary_row_anchors(
             });
         }
     }
-    Ok(row_anchors)
+    Ok(())
 }
 
 fn anchor_wire_capacity_hint<S>(anchors: &AnchorTable<S>) -> usize {
@@ -1940,7 +1981,15 @@ fn read_sorted_anchor_table<S: IntegrityChecked>(
         payload,
         decoded_bytes_max,
     )?;
-    let len_max = validate_whole_dictionary_sorted(&raw.data, &raw.byte_offsets, anchor_count)?;
+    let len_max = if S::IS_TRUSTED {
+        raw.byte_offsets
+            .windows(2)
+            .map(|pair| (pair[1] - pair[0]) as usize)
+            .max()
+            .unwrap_or(0)
+    } else {
+        validate_whole_dictionary_sorted(&raw.data, &raw.byte_offsets, anchor_count)?
+    };
     assert!(
         len_max <= raw.byte_offsets[anchor_count] as usize,
         "it is one anchor's length"
@@ -2198,7 +2247,7 @@ fn copy_padded_payload(raw_payload: &[u8]) -> Vec<u8> {
     payload
 }
 
-fn read_residual_offsets_and_len(
+fn read_residual_offsets_and_len<S: IntegrityChecked>(
     reader: &mut WireReader<'_>,
     mode: ResidualMode,
     layout: FramedLayout<'_>,
@@ -2232,7 +2281,7 @@ fn read_residual_offsets_and_len(
             let RadixWireHeader::SkeletonNibble16 { skeleton, .. } = &codecs.radix_header else {
                 unreachable!("SkeletonNibble16 always parses SkeletonTemplate header")
             };
-            read_residual_offsets_and_len_skeleton(layout, exceptions, skeleton)
+            read_residual_offsets_and_len_skeleton::<S>(layout, exceptions, skeleton)
         }
         ResidualMode::Radix64 => {
             let (byte_offsets, expected) = accumulate_radix_offsets(
@@ -2272,7 +2321,7 @@ fn read_residual_offsets_and_len(
 /// `SkeletonNibble16` row offsets and payload length: every non-NULL, non-exception row must be
 /// exactly `skeleton.total_len()` bytes. A clean non-nullable block needs no offsets (each row
 /// packs to the same length).
-fn read_residual_offsets_and_len_skeleton(
+fn read_residual_offsets_and_len_skeleton<S: IntegrityChecked>(
     layout: FramedLayout<'_>,
     exceptions: Option<&RadixExceptions>,
     skeleton: &SkeletonTemplate,
@@ -2283,11 +2332,13 @@ fn read_residual_offsets_and_len_skeleton(
     // With no exceptions and no NULLs, every row packs to the same length.
     let every_row_packed = exceptions.is_none() && layout.validity.is_none();
     if every_row_packed {
-        for row_index in 0..layout.row_count() {
-            if residual_len(row_index) != total_len {
-                return Err(CodecError::CorruptBlock {
-                    detail: "SkeletonNibble16 residual length mismatch",
-                });
+        if !S::IS_TRUSTED {
+            for row_index in 0..layout.row_count() {
+                if residual_len(row_index) != total_len {
+                    return Err(CodecError::CorruptBlock {
+                        detail: "SkeletonNibble16 residual length mismatch",
+                    });
+                }
             }
         }
         let expected = layout.row_count().checked_mul(skeleton_packed_len).ok_or(
@@ -2304,7 +2355,7 @@ fn read_residual_offsets_and_len_skeleton(
         exceptions,
         residual_len,
         |row_index| {
-            if residual_len(row_index) != total_len {
+            if !S::IS_TRUSTED && residual_len(row_index) != total_len {
                 return Err(CodecError::CorruptBlock {
                     detail: "SkeletonNibble16 residual length mismatch",
                 });
@@ -2322,11 +2373,13 @@ fn read_residuals<S: IntegrityChecked>(
     codecs: ResidualCodecs<'_>,
 ) -> Result<ResidualData, CodecError> {
     if flags.residual_mode == ResidualMode::Empty {
-        for row_index in 0..layout.row_count() {
-            if layout.residual_len(row_index) != 0 {
-                return Err(CodecError::CorruptBlock {
-                    detail: "Empty residual mode has non-zero residual length",
-                });
+        if !S::IS_TRUSTED {
+            for row_index in 0..layout.row_count() {
+                if layout.residual_len(row_index) != 0 {
+                    return Err(CodecError::CorruptBlock {
+                        detail: "Empty residual mode has non-zero residual length",
+                    });
+                }
             }
         }
         return Ok(ResidualData::Empty);
@@ -2341,7 +2394,7 @@ fn read_residuals<S: IntegrityChecked>(
         None
     };
 
-    let (optional_offsets, expected_payload_len) = read_residual_offsets_and_len(
+    let (optional_offsets, expected_payload_len) = read_residual_offsets_and_len::<S>(
         reader,
         flags.residual_mode,
         layout,
@@ -2397,7 +2450,7 @@ fn build_validated_residuals<S: IntegrityChecked>(
                 unreachable!("Nibble16 always parses Alphabet16 header")
             };
             let byte_offsets = expect_offsets(optional_offsets);
-            RadixResidual::Nibble16(build_validated_nibble16_residual(
+            RadixResidual::Nibble16(build_validated_nibble16_residual::<S>(
                 layout,
                 alphabet,
                 byte_offsets,
@@ -2409,7 +2462,7 @@ fn build_validated_residuals<S: IntegrityChecked>(
             let RadixWireHeader::SkeletonNibble16 { alphabet, skeleton } = radix_header else {
                 unreachable!("SkeletonNibble16 always parses SkeletonTemplate header")
             };
-            build_validated_residuals_skeleton(
+            build_validated_residuals_skeleton::<S>(
                 layout,
                 alphabet,
                 skeleton,
@@ -2423,7 +2476,7 @@ fn build_validated_residuals<S: IntegrityChecked>(
                 unreachable!("Radix64 always parses Alphabet64 header")
             };
             let byte_offsets = expect_offsets(optional_offsets);
-            RadixResidual::Radix64(build_validated_radix64_residual(
+            RadixResidual::Radix64(build_validated_radix64_residual::<S>(
                 layout,
                 alphabet,
                 byte_offsets,
@@ -2472,107 +2525,22 @@ fn build_validated_residuals_symbol<S: IntegrityChecked>(
     })
 }
 
-/// Validate every `Nibble16` row's digits and odd-length padding, then build the residual.
+/// Validate every `Nibble16` row's digits and odd-length padding (on untrusted loads), then build
+/// the residual.
 ///
 /// When `digits < 16`, a single flat byte scan over `raw_payload` validates all nibble digits
 /// (canonical zero padding nibbles always satisfy `0 < digits`), leaving only odd-length rows to
 /// verify their zero high-nibble padding.
-fn build_validated_nibble16_residual(
+fn build_validated_nibble16_residual<S: IntegrityChecked>(
     layout: FramedLayout<'_>,
     alphabet: Box<Alphabet16>,
     byte_offsets: Vec<u32>,
     exceptions: Option<Box<RadixExceptions>>,
     raw_payload: &[u8],
 ) -> Result<PackedResidual<Alphabet16>, CodecError> {
-    const DETAIL: &str = "Nibble16 payload has out-of-alphabet digit or non-zero padding";
-    let digits = alphabet.digits();
-    if digits < 16 {
-        let limit = narrow::<u8, _>(digits);
-        if !raw_payload
-            .iter()
-            .all(|&byte| (byte & 0x0F) < limit && (byte >> 4) < limit)
-        {
-            return Err(CodecError::CorruptBlock { detail: DETAIL });
-        }
-    }
-    validate_radix_rows(
-        layout,
-        exceptions.as_deref(),
-        raw_payload,
-        DETAIL,
-        |row_index| {
-            (
-                byte_offsets[row_index] as usize,
-                byte_offsets[row_index + 1] as usize,
-            )
-        },
-        |row_index, compressed| {
-            let residual_len = layout.residual_len(row_index);
-            if residual_len & 1 == 0 {
-                return true;
-            }
-            compressed[residual_len / 2] >> 4 == 0
-        },
-    )?;
-    Ok(PackedResidual {
-        alphabet,
-        byte_offsets,
-        payload: copy_padded_payload(raw_payload),
-        exceptions,
-    })
-}
-
-/// Validate every `Radix64` row's digits and padding, then build the residual.
-fn build_validated_radix64_residual(
-    layout: FramedLayout<'_>,
-    alphabet: Box<Alphabet64>,
-    byte_offsets: Vec<u32>,
-    exceptions: Option<Box<RadixExceptions>>,
-    raw_payload: &[u8],
-    detail: &'static str,
-) -> Result<PackedResidual<Alphabet64>, CodecError> {
-    let digits = alphabet.canonical_digits();
-    validate_radix_rows(
-        layout,
-        exceptions.as_deref(),
-        raw_payload,
-        detail,
-        |row_index| {
-            (
-                byte_offsets[row_index] as usize,
-                byte_offsets[row_index + 1] as usize,
-            )
-        },
-        |row_index, compressed| {
-            let residual_len = layout.residual_len(row_index);
-            if digits >= 64 && (residual_len & 3) == 0 {
-                return true;
-            }
-            alphabet.is_canonical_row(compressed, residual_len, digits)
-        },
-    )?;
-    Ok(PackedResidual {
-        alphabet,
-        byte_offsets,
-        payload: copy_padded_payload(raw_payload),
-        exceptions,
-    })
-}
-
-/// Validate every `SkeletonNibble16` row's variable digits and padding, then build the residual.
-fn build_validated_residuals_skeleton(
-    layout: FramedLayout<'_>,
-    alphabet: Box<Alphabet16>,
-    skeleton: Box<SkeletonTemplate>,
-    byte_offsets: Option<Vec<u32>>,
-    exceptions: Option<Box<RadixExceptions>>,
-    raw_payload: &[u8],
-) -> Result<RadixResidual, CodecError> {
-    const DETAIL: &str = "SkeletonNibble16 payload has out-of-alphabet digit or non-zero padding";
-    let digits = alphabet.digits();
-    let variable_len = usize::from(skeleton.variable_len());
-    if variable_len & 1 == 0 {
-        // Even variable length has no padding nibble; when `digits == 16`, every byte is valid.
+    if !S::IS_TRUSTED {
+        const DETAIL: &str = "Nibble16 payload has out-of-alphabet digit or non-zero padding";
+        let digits = alphabet.digits();
         if digits < 16 {
             let limit = narrow::<u8, _>(digits);
             if !raw_payload
@@ -2582,16 +2550,112 @@ fn build_validated_residuals_skeleton(
                 return Err(CodecError::CorruptBlock { detail: DETAIL });
             }
         }
-    } else {
-        let skeleton_packed_len = variable_len.div_ceil(2);
         validate_radix_rows(
             layout,
             exceptions.as_deref(),
             raw_payload,
             DETAIL,
-            |row_index| skeleton_row_span(byte_offsets.as_deref(), skeleton_packed_len, row_index),
-            |_, compressed| alphabet.is_canonical(compressed, variable_len, digits),
+            |row_index| {
+                (
+                    byte_offsets[row_index] as usize,
+                    byte_offsets[row_index + 1] as usize,
+                )
+            },
+            |row_index, compressed| {
+                let residual_len = layout.residual_len(row_index);
+                if residual_len & 1 == 0 {
+                    return true;
+                }
+                compressed[residual_len / 2] >> 4 == 0
+            },
         )?;
+    }
+    Ok(PackedResidual {
+        alphabet,
+        byte_offsets,
+        payload: copy_padded_payload(raw_payload),
+        exceptions,
+    })
+}
+
+/// Validate every `Radix64` row's digits and padding (on untrusted loads), then build the residual.
+fn build_validated_radix64_residual<S: IntegrityChecked>(
+    layout: FramedLayout<'_>,
+    alphabet: Box<Alphabet64>,
+    byte_offsets: Vec<u32>,
+    exceptions: Option<Box<RadixExceptions>>,
+    raw_payload: &[u8],
+    detail: &'static str,
+) -> Result<PackedResidual<Alphabet64>, CodecError> {
+    if !S::IS_TRUSTED {
+        let digits = alphabet.canonical_digits();
+        validate_radix_rows(
+            layout,
+            exceptions.as_deref(),
+            raw_payload,
+            detail,
+            |row_index| {
+                (
+                    byte_offsets[row_index] as usize,
+                    byte_offsets[row_index + 1] as usize,
+                )
+            },
+            |row_index, compressed| {
+                let residual_len = layout.residual_len(row_index);
+                if digits >= 64 && (residual_len & 3) == 0 {
+                    return true;
+                }
+                alphabet.is_canonical_row(compressed, residual_len, digits)
+            },
+        )?;
+    }
+    Ok(PackedResidual {
+        alphabet,
+        byte_offsets,
+        payload: copy_padded_payload(raw_payload),
+        exceptions,
+    })
+}
+
+/// Validate every `SkeletonNibble16` row's variable digits and padding (on untrusted loads), then
+/// build the residual.
+fn build_validated_residuals_skeleton<S: IntegrityChecked>(
+    layout: FramedLayout<'_>,
+    alphabet: Box<Alphabet16>,
+    skeleton: Box<SkeletonTemplate>,
+    byte_offsets: Option<Vec<u32>>,
+    exceptions: Option<Box<RadixExceptions>>,
+    raw_payload: &[u8],
+) -> Result<RadixResidual, CodecError> {
+    if !S::IS_TRUSTED {
+        const DETAIL: &str =
+            "SkeletonNibble16 payload has out-of-alphabet digit or non-zero padding";
+        let digits = alphabet.digits();
+        let variable_len = usize::from(skeleton.variable_len());
+        if variable_len & 1 == 0 {
+            // Even variable length has no padding nibble; when `digits == 16`, every byte is valid.
+            if digits < 16 {
+                let limit = narrow::<u8, _>(digits);
+                if !raw_payload
+                    .iter()
+                    .all(|&byte| (byte & 0x0F) < limit && (byte >> 4) < limit)
+                {
+                    return Err(CodecError::CorruptBlock { detail: DETAIL });
+                }
+            }
+        } else {
+            let skeleton_packed_len = variable_len.div_ceil(2);
+            validate_radix_rows(
+                layout,
+                exceptions.as_deref(),
+                raw_payload,
+                DETAIL,
+                |row_index| {
+                    skeleton_row_span(byte_offsets.as_deref(), skeleton_packed_len, row_index)
+                },
+                |_, compressed| alphabet.is_canonical(compressed, variable_len, digits),
+            )?;
+        }
     }
     Ok(RadixResidual::SkeletonNibble16(SkeletonResidual {
         alphabet,
@@ -2905,5 +2969,134 @@ mod tests {
             assert_eq!(stride_block.residual_mode(), ResidualMode::Symbol);
             assert_trusted_matches_untrusted(&stride_block.to_bytes());
         }
+    }
+
+    #[test]
+    fn untrusted_rejects_corrupt_radix_while_trusted_loads_valid() {
+        let codec = crate::FrseCodec::default();
+
+        // 1. Nibble16 (unique variable-length decimal digits ending on an odd-length row so both
+        // digit and high-nibble padding checks are exercised)
+        let nib_rows: Vec<String> = (0..128u64)
+            .map(|i| {
+                let len = if i == 127 { 15 } else { 11 + (i % 7) as usize };
+                let mut state = i.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                (0..len)
+                    .map(|_| {
+                        state = state
+                            .wrapping_mul(6_364_136_223_846_793_005)
+                            .wrapping_add(1);
+                        char::from(b'0' + u8::try_from((state >> 32) % 10).expect("mod 10"))
+                    })
+                    .collect()
+            })
+            .collect();
+        let nib_refs: Vec<&[u8]> = nib_rows.iter().map(String::as_bytes).collect();
+        let nib_block = codec.encode(&nib_refs).expect("encode Nibble16");
+        assert_eq!(nib_block.residual_mode(), ResidualMode::Nibble16);
+        let nib_wire = nib_block.to_bytes();
+        assert_trusted_matches_untrusted(&nib_wire);
+        let mut nib_bad = nib_wire;
+        *nib_bad.last_mut().expect("non-empty wire") |= 0xF0;
+        assert!(matches!(
+            FrseBlock::from_bytes(&nib_bad, &ReadOptions::default()),
+            Err(CodecError::CorruptBlock { .. })
+        ));
+
+        // 2. Radix64 (unique non-multiple-of-4 length so trailing padding bits are checked)
+        let b64_chars = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let r64_rows: Vec<Vec<u8>> = (0..128u64)
+            .map(|i| {
+                let mut state = i.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(7);
+                (0..17)
+                    .map(|_| {
+                        state = state
+                            .wrapping_mul(6_364_136_223_846_793_005)
+                            .wrapping_add(1);
+                        b64_chars[((state >> 32) as usize) % b64_chars.len()]
+                    })
+                    .collect()
+            })
+            .collect();
+        let r64_refs: Vec<&[u8]> = r64_rows.iter().map(Vec::as_slice).collect();
+        let r64_block = codec.encode(&r64_refs).expect("encode Radix64");
+        assert_eq!(r64_block.residual_mode(), ResidualMode::Radix64);
+        let r64_wire = r64_block.to_bytes();
+        assert_trusted_matches_untrusted(&r64_wire);
+        let mut r64_bad = r64_wire;
+        *r64_bad.last_mut().expect("non-empty wire") |= 0xC0;
+        assert!(matches!(
+            FrseBlock::from_bytes(&r64_bad, &ReadOptions::default()),
+            Err(CodecError::CorruptBlock { .. })
+        ));
+
+        // 3. SkeletonNibble16 (odd variable length 9 so padding nibble is validated)
+        let skel_rows: Vec<String> = (0..128u32)
+            .map(|i| format!("id-{:09}-ok", i * 7919))
+            .collect();
+        let skel_refs: Vec<&[u8]> = skel_rows.iter().map(String::as_bytes).collect();
+        let skel_block = codec.encode(&skel_refs).expect("encode SkeletonNibble16");
+        assert_eq!(skel_block.residual_mode(), ResidualMode::SkeletonNibble16);
+        let skel_wire = skel_block.to_bytes();
+        assert_trusted_matches_untrusted(&skel_wire);
+        let mut skel_bad = skel_wire;
+        *skel_bad.last_mut().expect("non-empty wire") |= 0xF0;
+        assert!(matches!(
+            FrseBlock::from_bytes(&skel_bad, &ReadOptions::default()),
+            Err(CodecError::CorruptBlock { .. })
+        ));
+    }
+
+    #[test]
+    fn untrusted_rejects_corrupt_prefix_and_whole_dict_while_trusted_loads_valid() {
+        let codec = crate::FrseCodec::default();
+
+        // 1. Non-front-coded WholeDictionary: unsorted anchor bytes must be rejected by from_bytes.
+        let wd_vals = [b"alpha".as_slice(), b"bravo", b"charl", b"delta"];
+        let wd_rows: Vec<&[u8]> = (0..128).map(|i| wd_vals[i % wd_vals.len()]).collect();
+        let mut wd_block = codec.encode(&wd_rows).expect("encode WholeDictionary");
+        assert_eq!(wd_block.anchor_mode(), AnchorMode::WholeDictionary);
+        if let BlockData::WholeDictionary { anchors, .. } = &mut wd_block.data {
+            anchors.wire_state = AnchorWireState::Raw;
+        }
+        wd_block.wire_len = OnceLock::new();
+        let wd_wire = wd_block.to_bytes();
+        assert_trusted_matches_untrusted(&wd_wire);
+        let mut wd_bad = wd_wire;
+        let pos = wd_bad
+            .windows(5)
+            .position(|w| w == b"alpha")
+            .expect("anchor 'alpha' in raw wire");
+        wd_bad[pos] = b'z';
+        assert!(matches!(
+            FrseBlock::from_bytes(&wd_bad, &ReadOptions::default()),
+            Err(CodecError::CorruptBlock { .. })
+        ));
+
+        // 2. PrefixDictionary: out-of-bounds row anchor ID must be rejected by from_bytes.
+        let pdict_prefixes = ["https://alpha.example/", "https://beta.example/"];
+        let pdict_rows: Vec<String> = (0..128)
+            .map(|i| format!("{}item-{i:04}-payload-{}", pdict_prefixes[i % 2], i * 31))
+            .collect();
+        let pdict_refs: Vec<&[u8]> = pdict_rows.iter().map(String::as_bytes).collect();
+        let mut pdict_block = codec.encode(&pdict_refs).expect("encode PrefixDictionary");
+        assert_eq!(pdict_block.anchor_mode(), AnchorMode::PrefixDictionary);
+        assert_trusted_matches_untrusted(&pdict_block.to_bytes());
+        if let BlockData::Framed {
+            prefix:
+                Some(PrefixFrame {
+                    index: PrefixIndex::Dictionary { row_anchors },
+                    ..
+                }),
+            ..
+        } = &mut pdict_block.data
+        {
+            row_anchors[0] = 250;
+        }
+        pdict_block.wire_len = OnceLock::new();
+        assert!(matches!(
+            FrseBlock::from_bytes(&pdict_block.to_bytes(), &ReadOptions::default()),
+            Err(CodecError::CorruptBlock { .. })
+        ));
     }
 }
