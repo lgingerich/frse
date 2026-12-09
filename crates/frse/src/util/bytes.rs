@@ -1,6 +1,8 @@
 //! Shared byte-slice utilities (`lcp_len`, `coprime_stride`, FNV-1a and SipHash-2-4-128 hashing,
 //! byte-mask popcount, linear-time Two-Way substring search, and ASCII case-insensitive helpers).
 
+use std::hash::{BuildHasherDefault, Hasher};
+
 use fearless_simd::{Level, Simd, dispatch, mask8x16, prelude::*, u8x16};
 
 use crate::config::BLOCK_ROWS_MAX;
@@ -103,6 +105,55 @@ pub(crate) fn fnv64_parts(parts: &[&[u8]]) -> u64 {
     }
     hash | 1
 }
+
+/// Non-cryptographic 64-bit word-wise multiplicative hasher for bounded internal sampling maps.
+#[derive(Default)]
+pub(crate) struct FastHasher {
+    state: u64,
+}
+
+impl FastHasher {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+
+    #[inline(always)]
+    fn mix(&mut self, word: u64) {
+        self.state = (self.state.rotate_left(5) ^ word).wrapping_mul(Self::K);
+    }
+}
+
+impl Hasher for FastHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.state
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for &chunk in chunks {
+            self.mix(u64::from_le_bytes(chunk));
+        }
+        if !rem.is_empty() {
+            let mut tail = [0u8; 8];
+            tail[..rem.len()].copy_from_slice(rem);
+            self.mix(u64::from_le_bytes(tail));
+        }
+        self.mix(bytes.len() as u64);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.mix(i as u64);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.mix(i);
+    }
+}
+
+/// [`BuildHasherDefault`] alias for [`FastHasher`].
+pub(crate) type FastBuildHasher = BuildHasherDefault<FastHasher>;
 
 #[inline(always)]
 fn sipround(state0: &mut u64, state1: &mut u64, state2: &mut u64, state3: &mut u64) {

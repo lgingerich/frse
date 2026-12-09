@@ -15,9 +15,9 @@ pub(crate) use decode::{
     decode_nibble16_simd, decode_radix64_scalar, decode_radix64_simd,
 };
 pub(crate) use encode::{
-    PforCounted, PforSizes, Radix4Candidate, Radix64Candidate, RadixEncoded, RadixSample,
-    count_with_pfor_exceptions, discover_radix64_sample, encode_with_pfor_exceptions,
-    radix64_beats_ceiling, refine_radix64_alphabet,
+    PforCounted, PforSizes, RADIX64_DISTINCT_BYTES_MAX, Radix4Candidate, Radix64Candidate,
+    RadixEncoded, RadixSample, count_with_pfor_exceptions, discover_radix64_sample,
+    encode_with_pfor_exceptions, radix64_beats_ceiling, refine_radix64_alphabet,
 };
 pub(crate) use query::{NibbleNeedleSimd, nibble16_compressed_contains_simd};
 

@@ -34,7 +34,7 @@ const SKELETON_VARIABLES_MIN: usize = 5;
 const RADIX4_DISTINCT_BYTES_MAX: u32 = 48;
 /// Distinct sample bytes above which `Radix64` is not tried: its top 64 bytes rarely cover
 /// [`PFOR_COVERAGE_PERCENT_MIN`] of rows.
-const RADIX64_DISTINCT_BYTES_MAX: u32 = 96;
+pub(crate) const RADIX64_DISTINCT_BYTES_MAX: u32 = 96;
 /// [`ExceptionBudget::VALID_ROWS_DIVISOR`] for `usize` row counts: discovery allows at most
 /// `valid_count / PFOR_ROWS_DIVISOR` outliers, the same row budget `encode_with_pfor_exceptions`
 /// enforces, so PFOR alphabets need at least this many valid rows to admit one exception.

@@ -486,6 +486,17 @@ impl FrseBlock {
         out
     }
 
+    /// `O(1)` wire byte estimate: returns exact cached `wire_len` when known, otherwise the
+    /// in-memory wire capacity estimate without walking the block through a `CountingSink`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn estimated_compressed_bytes(&self) -> u64 {
+        self.wire_len
+            .get()
+            .copied()
+            .unwrap_or_else(|| self.estimate_wire_capacity() as u64)
+    }
+
     /// `O(1)` lower-bound capacity hint for `to_bytes()` when `wire_len` is not yet cached,
     /// avoiding ~15–20 geometric `Vec` reallocations on freshly encoded blocks.
     fn estimate_wire_capacity(&self) -> usize {
@@ -498,6 +509,8 @@ impl FrseBlock {
             };
         if self.external_seed_fingerprint.is_some() {
             cap = cap.saturating_add(16);
+        } else if let Some(ref table) = self.symbol_table {
+            cap = cap.saturating_add(table.wire_len());
         }
         let row_count = self.row_count as usize;
         match &self.data {

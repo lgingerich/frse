@@ -1,6 +1,7 @@
 //! Stateful per-column block encoder ([`ColumnEncoder`]) with sticky mode hints and reusable
 //! scratch buffers.
 
+use std::hash::Hasher;
 use std::sync::Arc;
 
 use super::residual::ResidualPlan;
@@ -15,6 +16,7 @@ use crate::block::{
 };
 use crate::codecs::symbol::{SeedDictionary, SymbolEncoder, SymbolTable};
 use crate::errors::CodecError;
+use crate::util::bytes::FastHasher;
 use crate::util::input::{FlatRows, OffsetSlice, RowSource, SliceRows};
 
 /// Re-run the full MDL tournament every `REPROBE_INTERVAL` blocks to catch regime shifts toward
@@ -29,9 +31,21 @@ const RATIO_GUARD_RAW_BYTES_MIN: usize = 4096;
 /// the next block re-runs the full MDL tournament.
 const RATIO_DEGRADATION_FACTOR: f64 = 1.15;
 
+/// Relative compression-ratio improvement threshold (`-25%`) that invalidates the sticky hint so
+/// the next block re-runs the full MDL tournament when the column shifts toward a more
+/// compressible regime.
+const RATIO_IMPROVEMENT_FACTOR: f64 = 0.75;
+
 /// Minimum row count required to record or apply a sticky mode hint (below 16 rows,
 /// `select_anchor_mode` always short-circuits to `Direct`).
 const HINT_MIN_ROWS: usize = 16;
+
+/// Number of strided rows inspected by lightweight pre-encode drift probes.
+const DRIFT_PROBE_ROWS: usize = 32;
+
+/// Maximum head/tail bytes hashed per row during the lightweight pre-encode distinctness probe so
+/// 64 KiB rows stay sub-microsecond.
+const DRIFT_PROBE_EDGE_BYTES: usize = 128;
 
 /// Lazily initialized cached [`SymbolEncoder`] retained across hinted blocks of a
 /// [`ColumnEncoder`]. Single-block columns never pay to construct a `SymbolEncoder`.
@@ -79,15 +93,23 @@ struct ColumnModeHint {
     /// Cached trained `SymbolEncoder` reused on subsequent unseeded hinted blocks (still writing
     /// each block's inline `SymbolTable` to wire).
     cached_symbol: Option<CachedSymbol>,
-    /// Baseline `compressed_bytes / total_raw_bytes` from the last full-tournament probe on a
-    /// block with at least [`RATIO_GUARD_RAW_BYTES_MIN`] raw bytes.
+    /// Baseline `estimated_compressed_bytes / total_raw_bytes` from the last full-tournament probe
+    /// on a block with at least [`RATIO_GUARD_RAW_BYTES_MIN`] raw bytes.
     baseline_ratio: Option<f64>,
+    /// Whether to run the pre-encode 32-row repetition probe before reusing a non-`WholeDictionary`
+    /// hint (disabled if the probed block itself had `<= 50%` distinct sample rows yet still chose
+    /// a framed mode, preventing per-block re-probe thrashing on bimodal columns).
+    allow_whole_dict_drift_probe: bool,
     /// Number of hinted blocks encoded since the last full-tournament probe.
     blocks_since_probe: u32,
 }
 
 impl ColumnModeHint {
-    fn from_block(block: &FrseBlock, seed: Option<&SeedDictionary>) -> Self {
+    fn from_block(
+        block: &FrseBlock,
+        seed: Option<&SeedDictionary>,
+        allow_whole_dict_drift_probe: bool,
+    ) -> Self {
         let anchor_mode = block.anchor_mode();
         let residual_mode = block.residual_mode();
         let prefixes = match &block.data {
@@ -106,13 +128,14 @@ impl ColumnModeHint {
         let cached_symbol = CachedSymbol::from_block(block, seed);
         let raw_bytes = block.total_raw_bytes() as usize;
         let baseline_ratio = (raw_bytes >= RATIO_GUARD_RAW_BYTES_MIN)
-            .then(|| (block.compressed_bytes() as f64) / (raw_bytes as f64));
+            .then(|| (block.estimated_compressed_bytes() as f64) / (raw_bytes as f64));
         Self {
             anchor_mode,
             residual_mode,
             prefixes,
             cached_symbol,
             baseline_ratio,
+            allow_whole_dict_drift_probe,
             blocks_since_probe: 0,
         }
     }
@@ -150,6 +173,7 @@ pub struct ColumnEncoder {
     codec: FrseCodec,
     scratch: CodecScratch,
     hint: Option<ColumnModeHint>,
+    last_compression_ratio: Option<f64>,
 }
 
 impl ColumnEncoder {
@@ -167,6 +191,7 @@ impl ColumnEncoder {
             codec,
             scratch: CodecScratch::new(),
             hint: None,
+            last_compression_ratio: None,
         }
     }
 
@@ -179,6 +204,13 @@ impl ColumnEncoder {
     /// Clear any cached sticky mode hint so the next block runs the full MDL tournament.
     pub fn reset_hint(&mut self) {
         self.hint = None;
+    }
+
+    /// Estimated `compressed / raw` ratio of the most recently encoded non-empty block, or `None`
+    /// before any non-empty block has been encoded.
+    #[must_use]
+    pub const fn last_compression_ratio(&self) -> Option<f64> {
+        self.last_compression_ratio
     }
 
     /// Encode a non-nullable slice of string rows, reusing the column's sticky mode hint and
@@ -243,13 +275,15 @@ impl ColumnEncoder {
 
         // Empty, all-NULL, or tiny blocks bypass and preserve any existing column hint.
         if rows.null_count() == row_count || row_count < HINT_MIN_ROWS {
-            return FrseBlock::encode_source(
+            let block = FrseBlock::encode_source(
                 rows,
                 &config,
                 EncodeOptions::new()
                     .with_optional_seed(seed)
                     .with_scratch(&mut self.scratch),
             );
+            self.record_last_ratio(&block);
+            return block;
         }
 
         let needs_probe = self
@@ -263,12 +297,22 @@ impl ColumnEncoder {
         self.encode_hinted(rows, seed)
     }
 
+    fn record_last_ratio(&mut self, block: &FrseBlock) {
+        let raw_bytes = block.total_raw_bytes();
+        if raw_bytes > 0 {
+            self.last_compression_ratio =
+                Some((block.estimated_compressed_bytes() as f64) / f64::from(raw_bytes));
+        }
+    }
+
     fn probe_and_record<'a, R: OwnedRowSource<'a>>(
         &mut self,
         rows: R,
         seed: Option<&SeedDictionary>,
     ) -> FrseBlock {
         let config = self.codec.config();
+        let sample_repeats_strongly =
+            config.allow_whole_dictionary() && probe_shows_strong_repetition(&rows);
         let block = FrseBlock::encode_source(
             rows,
             &config,
@@ -276,7 +320,10 @@ impl ColumnEncoder {
                 .with_optional_seed(seed)
                 .with_scratch(&mut self.scratch),
         );
-        self.hint = Some(ColumnModeHint::from_block(&block, seed));
+        self.record_last_ratio(&block);
+        let allow_drift_probe =
+            block.anchor_mode() == AnchorMode::WholeDictionary || !sample_repeats_strongly;
+        self.hint = Some(ColumnModeHint::from_block(&block, seed, allow_drift_probe));
         block
     }
 
@@ -286,6 +333,13 @@ impl ColumnEncoder {
         seed: Option<&SeedDictionary>,
     ) -> FrseBlock {
         let config = self.codec.config();
+        let check_repetition_drift = config.allow_whole_dictionary()
+            && self.hint.as_ref().is_some_and(|hint| {
+                hint.anchor_mode != AnchorMode::WholeDictionary && hint.allow_whole_dict_drift_probe
+            });
+        if check_repetition_drift && probe_shows_strong_repetition(&rows) {
+            return self.probe_and_record(rows, seed);
+        }
         let cached_symbol = self.cached_symbol_for_hint(seed);
         let settings = EncodeSettings {
             config: &config,
@@ -421,11 +475,13 @@ impl ColumnEncoder {
             settings,
             Some(&mut self.scratch.symbol),
         );
-        self.hint = Some(ColumnModeHint::from_block(&block, settings.seed));
+        self.record_last_ratio(&block);
+        self.hint = Some(ColumnModeHint::from_block(&block, settings.seed, true));
         block
     }
 
     fn update_hint_after_block(&mut self, block: &FrseBlock, seed: Option<&SeedDictionary>) {
+        self.record_last_ratio(block);
         let Some(active) = self.hint.as_mut() else {
             return;
         };
@@ -435,9 +491,12 @@ impl ColumnEncoder {
         }
         let raw_bytes = block.total_raw_bytes() as usize;
         if raw_bytes >= RATIO_GUARD_RAW_BYTES_MIN {
-            let ratio = (block.compressed_bytes() as f64) / (raw_bytes as f64);
+            let ratio = (block.estimated_compressed_bytes() as f64) / (raw_bytes as f64);
             match active.baseline_ratio {
-                Some(baseline) if ratio > baseline * RATIO_DEGRADATION_FACTOR => {
+                Some(baseline)
+                    if ratio > baseline * RATIO_DEGRADATION_FACTOR
+                        || ratio < baseline * RATIO_IMPROVEMENT_FACTOR =>
+                {
                     self.hint = None;
                     return;
                 }
@@ -462,6 +521,53 @@ impl ColumnEncoder {
         }
         active.blocks_since_probe += 1;
     }
+}
+
+/// Fast stack-only 32-row distinctness probe: returns `true` when at least 16 valid rows are
+/// sampled and `<= 50%` of them are distinct (indicating a low-cardinality `WholeDictionary`
+/// regime shift in <1 us, zero heap allocation).
+fn probe_shows_strong_repetition<'a, R: RowSource<'a>>(rows: &R) -> bool {
+    let row_count = rows.len();
+    let step = (row_count / DRIFT_PROBE_ROWS).max(1);
+    let mut hashes = [0u64; DRIFT_PROBE_ROWS];
+    let mut slices: [&[u8]; DRIFT_PROBE_ROWS] = [&[]; DRIFT_PROBE_ROWS];
+    let mut checked = 0usize;
+    let mut distinct = 0usize;
+    let mut idx = 0usize;
+    while idx < row_count && checked < DRIFT_PROBE_ROWS {
+        if let Some(row) = rows.row_opt(idx) {
+            checked += 1;
+            let hash = hash_row_fingerprint(row);
+            let mut seen = false;
+            for i in 0..distinct {
+                if hashes[i] == hash && slices[i] == row {
+                    seen = true;
+                    break;
+                }
+            }
+            if !seen {
+                hashes[distinct] = hash;
+                slices[distinct] = row;
+                distinct += 1;
+            }
+        }
+        idx += step;
+    }
+    checked >= HINT_MIN_ROWS && distinct * 2 <= checked
+}
+
+/// Hash a row's length plus up to `2 * DRIFT_PROBE_EDGE_BYTES` edge bytes so long rows stay O(1).
+#[inline]
+fn hash_row_fingerprint(row: &[u8]) -> u64 {
+    let mut hasher = FastHasher::default();
+    hasher.write_usize(row.len());
+    if row.len() <= DRIFT_PROBE_EDGE_BYTES * 2 {
+        hasher.write(row);
+    } else {
+        hasher.write(&row[..DRIFT_PROBE_EDGE_BYTES]);
+        hasher.write(&row[row.len() - DRIFT_PROBE_EDGE_BYTES..]);
+    }
+    hasher.finish()
 }
 
 /// Fast 32-row probe checking whether cached `PrefixDictionary` prefixes still match at least
@@ -960,6 +1066,59 @@ mod tests {
         assert!(
             overhead_pct <= 5.0,
             "stateful total {stateful_total} exceeded stateless {stateless_total} by {overhead_pct:.2}%"
+        );
+    }
+
+    #[test]
+    fn column_encoder_bidirectional_drift_recovers_fast_and_tracks_ratio() {
+        let mut encoder = ColumnEncoder::new();
+        assert_eq!(encoder.last_compression_ratio(), None);
+
+        // Empty block leaves `last_compression_ratio()` as `None`.
+        let empty: [&[u8]; 0] = [];
+        let _ = encoder.encode(&empty).expect("empty");
+        assert_eq!(encoder.last_compression_ratio(), None);
+
+        // Phase 1: Direct/Symbol prose blocks.
+        for b in 0..3 {
+            let prose = make_prose_block(b, 512);
+            let refs: Vec<&[u8]> = prose.iter().map(Vec::as_slice).collect();
+            let block = encoder.encode(&refs).expect("prose");
+            assert_eq!(block.anchor_mode(), AnchorMode::Direct);
+            assert_eq!(block.residual_mode(), ResidualMode::Symbol);
+            assert_roundtrip(&block, &refs);
+
+            let reported = encoder
+                .last_compression_ratio()
+                .expect("non-empty block records ratio");
+            let exact = (block.compressed_bytes() as f64) / f64::from(block.total_raw_bytes());
+            assert!(
+                reported > 0.0 && reported < 2.0 && (reported - exact).abs() < 0.25,
+                "reported ratio {reported:.3} should track exact {exact:.3}"
+            );
+        }
+
+        // Phase 2: Drift directly to WholeDictionary — must recover within 1-2 blocks (not 32).
+        let mut recovered_at = None;
+        for b in 0..3 {
+            let dict = make_whole_dict_block(b, 512);
+            let refs: Vec<&[u8]> = dict.iter().map(Vec::as_slice).collect();
+            let block = encoder.encode(&refs).expect("dict");
+            assert_roundtrip(&block, &refs);
+            if block.anchor_mode() == AnchorMode::WholeDictionary && recovered_at.is_none() {
+                recovered_at = Some(b);
+            }
+        }
+        assert!(
+            recovered_at.is_some_and(|idx| idx <= 1),
+            "expected Direct/Symbol -> WholeDictionary recovery within 1-2 blocks, got {recovered_at:?}"
+        );
+        let dict_ratio = encoder
+            .last_compression_ratio()
+            .expect("whole-dict ratio recorded");
+        assert!(
+            dict_ratio < 0.25,
+            "WholeDictionary ratio should be compact, got {dict_ratio:.3}"
         );
     }
 }

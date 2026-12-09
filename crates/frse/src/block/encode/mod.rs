@@ -24,7 +24,8 @@ use std::sync::{Arc, OnceLock};
 
 use residual::ResidualPlan;
 use select::{
-    AnchorChoice, FramedChoice, WholeDictionaryCandidate, collect_anchor_sample, select_anchor_mode,
+    AnchorChoice, FramedChoice, SMALL_BLOCK_BYTES_MAX, WholeDictionaryCandidate,
+    collect_anchor_sample, select_anchor_mode,
 };
 
 use super::{BlockData, EncodeOptions, FrseBlock, ResidualData};
@@ -118,14 +119,20 @@ impl FrseBlock {
         }
 
         let sample = collect_anchor_sample(&rows);
+        let effective_config = effective_block_config(config, sample.estimated_total_raw_bytes());
+        let block_settings = EncodeSettings {
+            config: &effective_config,
+            seed: options.seed,
+            cached_symbol: None,
+        };
         let (rows, choice) = match select_anchor_mode(
             &sample,
-            settings,
+            block_settings,
             scratch.as_deref_mut(),
             WholeDictionaryCandidate::Included,
         ) {
             AnchorChoice::WholeDictionary { fallback } => {
-                match Self::encode_whole_dictionary(rows, settings, scratch.as_deref_mut()) {
+                match Self::encode_whole_dictionary(rows, block_settings, scratch.as_deref_mut()) {
                     Ok(block) => return block,
                     Err(rows) => {
                         // WholeDictionary aborted mid-encode (cardinality or byte budget exceeded);
@@ -135,7 +142,7 @@ impl FrseBlock {
                             Some(framed) => framed,
                             None => match select_anchor_mode(
                                 &sample,
-                                settings,
+                                block_settings,
                                 scratch.as_deref_mut(),
                                 WholeDictionaryCandidate::Excluded,
                             ) {
@@ -152,7 +159,7 @@ impl FrseBlock {
             AnchorChoice::Framed(framed) => (rows, framed),
         };
 
-        Self::encode_framed_choice(rows, choice, &sample.radix, settings, scratch)
+        Self::encode_framed_choice(rows, choice, &sample.radix, block_settings, scratch)
     }
 
     fn encode_framed_choice<'a, R: OwnedRowSource<'a>>(
@@ -252,6 +259,18 @@ fn assert_framed_totals(row_out_offsets: &[u32], row_count: usize, total_raw_byt
 
 fn collect_row_offsets<'a, R: RowSource<'a>>(rows: &R) -> (Vec<u32>, usize) {
     rows.collect_row_offsets()
+}
+
+/// Cap symbol training rounds to 2 on blocks below [`SMALL_BLOCK_BYTES_MAX`] so small blocks do
+/// not spend multi-round training overhead on tiny inputs.
+fn effective_block_config(config: &CodecConfig, estimated_raw_bytes: usize) -> CodecConfig {
+    if estimated_raw_bytes < SMALL_BLOCK_BYTES_MAX && config.train_rounds() > 2 {
+        config
+            .with_train_rounds(2)
+            .expect("2 is inside TRAIN_ROUNDS_RANGE")
+    } else {
+        *config
+    }
 }
 
 #[cfg(test)]

@@ -47,12 +47,11 @@ pub struct CodecConfig {
     symbols_max: u16,
     train_rounds: u8,
     checksum: bool,
+    whole_dictionary: bool,
     #[cfg(feature = "ablation")]
     ablation_disable: u8,
 }
 
-#[cfg(feature = "ablation")]
-const ABLATION_NO_WHOLE_DICT: u8 = 1 << 0;
 #[cfg(feature = "ablation")]
 const ABLATION_NO_PREFIX: u8 = 1 << 1;
 #[cfg(feature = "ablation")]
@@ -64,6 +63,7 @@ impl Default for CodecConfig {
             symbols_max: SYMBOLS_MAX_DEFAULT,
             train_rounds: TRAIN_ROUNDS_DEFAULT,
             checksum: false,
+            whole_dictionary: true,
             #[cfg(feature = "ablation")]
             ablation_disable: 0,
         }
@@ -121,6 +121,17 @@ impl CodecConfig {
         self
     }
 
+    /// Enable or disable Stage 1 `WholeDictionary` anchor framing (default `true`).
+    ///
+    /// When disabled, blocks are encoded using framed modes (`Direct`, `PrefixDictionary`, or
+    /// `Stride8Prefix`) only.
+    #[inline]
+    #[must_use]
+    pub const fn with_whole_dictionary(mut self, whole_dictionary: bool) -> Self {
+        self.whole_dictionary = whole_dictionary;
+        self
+    }
+
     /// Maximum symbol dictionary capacity (default `4096`).
     ///
     /// Values `<= 256` naturally stay in 8-bit (`SymbolWidth::U8`, `<= 4 KB` L1d-resident) and skip
@@ -151,18 +162,20 @@ impl CodecConfig {
         self.checksum
     }
 
-    /// Enable or disable Stage 1 `WholeDictionary` selection (benchmark ablation only).
+    /// Whether Stage 1 `WholeDictionary` anchor framing is enabled (default `true`).
+    #[must_use]
+    pub const fn whole_dictionary(&self) -> bool {
+        self.whole_dictionary
+    }
+
+    /// Enable or disable Stage 1 `WholeDictionary` selection (benchmark ablation alias for
+    /// [`Self::with_whole_dictionary`]).
     #[cfg(feature = "ablation")]
     #[doc(hidden)]
     #[inline]
     #[must_use]
-    pub const fn with_whole_dictionary_enabled(mut self, enabled: bool) -> Self {
-        if enabled {
-            self.ablation_disable &= !ABLATION_NO_WHOLE_DICT;
-        } else {
-            self.ablation_disable |= ABLATION_NO_WHOLE_DICT;
-        }
-        self
+    pub const fn with_whole_dictionary_enabled(self, enabled: bool) -> Self {
+        self.with_whole_dictionary(enabled)
     }
 
     /// Enable or disable Stage 1 prefix framing (`Stride8Prefix` and `PrefixDictionary`,
@@ -197,14 +210,7 @@ impl CodecConfig {
 
     #[inline]
     pub(crate) const fn allow_whole_dictionary(&self) -> bool {
-        #[cfg(feature = "ablation")]
-        {
-            (self.ablation_disable & ABLATION_NO_WHOLE_DICT) == 0
-        }
-        #[cfg(not(feature = "ablation"))]
-        {
-            true
-        }
+        self.whole_dictionary
     }
 
     #[inline]
@@ -305,6 +311,65 @@ const _: () = assert!(*CodecConfig::SYMBOLS_MAX_RANGE.start() <= SYMBOLS_MAX_DEF
 const _: () = assert!(SYMBOLS_MAX_DEFAULT <= *CodecConfig::SYMBOLS_MAX_RANGE.end());
 const _: () = assert!(*CodecConfig::TRAIN_ROUNDS_RANGE.start() <= TRAIN_ROUNDS_DEFAULT);
 const _: () = assert!(TRAIN_ROUNDS_DEFAULT <= *CodecConfig::TRAIN_ROUNDS_RANGE.end());
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        AnchorMode, CodecConfig, ColumnEncoder, EncodeInput, EncodeOptions, FrseCodec, ReadOptions,
+    };
+
+    #[test]
+    fn with_whole_dictionary_false_never_emits_whole_dictionary() {
+        let config = CodecConfig::default().with_whole_dictionary(false);
+        assert!(!config.whole_dictionary());
+        assert!(CodecConfig::default().whole_dictionary());
+
+        let codec = FrseCodec::with_config(config);
+        let mut column = ColumnEncoder::with_codec(codec);
+
+        let constant: Vec<&[u8]> = vec![b"CONSTANT_VALUE_0001"; 256];
+        let enums: Vec<&[u8]> = (0..512)
+            .map(|i| match i % 4 {
+                0 => b"us-east-1".as_slice(),
+                1 => b"eu-west-1".as_slice(),
+                2 => b"ap-south-1".as_slice(),
+                _ => b"sa-east-1".as_slice(),
+            })
+            .collect();
+
+        for rows in [&constant, &enums] {
+            for block in [
+                codec.encode(rows).expect("stateless encode"),
+                column.encode(rows).expect("column encode"),
+                column.encode(rows).expect("column encode hinted"),
+            ] {
+                assert_ne!(block.anchor_mode(), AnchorMode::WholeDictionary);
+                let decoded =
+                    crate::FrseBlock::from_bytes(&block.to_bytes(), &ReadOptions::new()).unwrap();
+                let (mut data, mut offsets) = (Vec::new(), Vec::new());
+                decoded.decode().all(&mut data, &mut offsets);
+                for (i, &expected) in rows.iter().enumerate() {
+                    assert_eq!(
+                        &data[offsets[i] as usize..offsets[i + 1] as usize],
+                        expected
+                    );
+                }
+            }
+        }
+
+        // All-NULL blocks (>= 16 rows) must also respect `with_whole_dictionary(false)`.
+        let empty_rows: Vec<&[u8]> = vec![b""; 64];
+        let all_null_validity = [0u8; 8];
+        let null_block = codec
+            .encode_with(
+                EncodeInput::slices(&empty_rows).with_validity(&all_null_validity),
+                EncodeOptions::new(),
+            )
+            .expect("all-null encode");
+        assert_ne!(null_block.anchor_mode(), AnchorMode::WholeDictionary);
+        assert_eq!(null_block.null_count(), 64);
+    }
+}
 
 #[cfg(all(test, feature = "ablation"))]
 mod ablation_tests {
