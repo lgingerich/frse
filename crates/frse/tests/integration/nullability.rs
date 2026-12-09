@@ -822,10 +822,11 @@ fn rejects_malformed_validity_bitmaps_on_encode_and_wire() {
         .unwrap();
     let wire = block.to_bytes();
     assert_eq!(wire[6] & 0x01, 0x01); // EXT_HAS_NULLS set
+    assert_eq!(wire[11], 0x01); // VALIDITY_TAG_RAW (2 raw bytes)
 
     // 1. Set dirty trailing bit (bit 1 of byte 1, row index 9 >= num_rows=9).
     let mut dirty_tail = wire.clone();
-    dirty_tail[12] |= 0x02;
+    dirty_tail[13] |= 0x02;
     assert!(matches!(
         FrseBlock::from_bytes(&dirty_tail, &ReadOptions::default()),
         Err(CodecError::CorruptBlock { .. })
@@ -833,7 +834,7 @@ fn rejects_malformed_validity_bitmaps_on_encode_and_wire() {
 
     // 2. Flip bit 0 to 1 so all 9 rows are valid while EXT_HAS_NULLS is still set (non-canonical).
     let mut all_ones = wire;
-    all_ones[11] |= 0x01;
+    all_ones[12] |= 0x01;
     assert!(matches!(
         FrseBlock::from_bytes(&all_ones, &ReadOptions::default()),
         Err(CodecError::CorruptBlock { .. })

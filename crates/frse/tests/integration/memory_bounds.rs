@@ -593,33 +593,34 @@ fn wire_early_reject_bad_anchors_and_large_whole_dict_dedup() {
     wire.push(0); // anchor_mode = WholeDictionary (0), residual_mode = Empty (0)
     wire.push(0); // ext_flags
     wire.extend_from_slice(&anchor_count.to_le_bytes());
-    // Anchor table: anchor_count, PackedU32 lens (1_094 constant groups of [0x40, 5]), payload.
+    // Anchor table: anchor_count, PackedU32 lens (1 constant run of 1_094 groups of value 5),
+    // payload.
     wire.extend_from_slice(&anchor_count.to_le_bytes());
     let anchor_groups = anchor_count.div_ceil(64);
-    wire.extend_from_slice(&(anchor_groups * 2).to_le_bytes());
-    for _ in 0..anchor_groups {
-        wire.extend_from_slice(&[0x40, 5]);
-    }
+    let run_minus_2 = anchor_groups - 2; // 1_092 = 0x0444 -> LEB128 [0xC4, 0x08]
+    let lens_payload = [
+        0x40 | 62,
+        5,
+        u8::try_from(run_minus_2 & 0x7F).unwrap() | 0x80,
+        u8::try_from(run_minus_2 >> 7).unwrap(),
+    ];
+    wire.extend_from_slice(&4u32.to_le_bytes());
+    wire.extend_from_slice(&lens_payload);
     wire.extend_from_slice(&(anchor_count * 5).to_le_bytes());
     let anchor_data_start = wire.len();
     for anchor_idx in 0..anchor_count {
         wire.extend_from_slice(&format!("{anchor_idx:05}").into_bytes());
     }
-    // MiniBlockIds: bit_width = 17 (min width for 70_000 anchors), group_count, bitmap, const IDs.
+    // MiniBlockIds: bit_width = 17 | RLE_GROUPS_FLAG (0x40), group_count, 1 constant run of
+    // `group_count` groups with id = 0 (3 bytes LE).
     let group_count = anchor_count.div_ceil(64);
-    let bitmap_bytes = group_count.div_ceil(8);
-    wire.push(17u8); // bit_width
+    wire.push(17u8 | 0x40); // bit_width | RLE_GROUPS_FLAG
     wire.extend_from_slice(&group_count.to_le_bytes());
-    for byte_idx in 0..bitmap_bytes {
-        let remaining_groups = group_count - byte_idx * 8;
-        wire.push(if remaining_groups >= 8 {
-            0xFF
-        } else {
-            (1u8 << remaining_groups) - 1
-        });
-    }
-    // const_count = group_count constant IDs, each 3 bytes LE (= 0).
-    wire.resize(wire.len() + group_count as usize * 3, 0u8);
+    let rle_extra = group_count - 64; // 1_030 -> LEB128 [0x86, 0x08]
+    wire.push(0x3F); // RLE_TAG_CONSTANT (0) | 63 (extended)
+    wire.push(u8::try_from(rle_extra & 0x7F).unwrap() | 0x80);
+    wire.push(u8::try_from(rle_extra >> 7).unwrap());
+    wire.extend_from_slice(&[0u8; 3]); // id = 0 (3 bytes LE)
     // packed payload length = 0.
     wire.extend_from_slice(&0u32.to_le_bytes());
 
@@ -666,11 +667,14 @@ fn read_options_and_decode_limits_reject_bombs_and_enforce_boundaries() {
     bomb.extend_from_slice(&anchor_len.to_le_bytes());
     bomb.extend_from_slice(&u32::from(anchor_len).to_le_bytes());
     bomb.resize(bomb.len() + usize::from(anchor_len), b'a');
-    // MiniBlockIds: bit_width = 0 (1 distinct anchor), 2,048 all-constant groups.
-    bomb.push(0u8);
+    // MiniBlockIds: bit_width = 0 | RLE_GROUPS_FLAG (0x40), 2,048 all-constant groups of anchor 0.
+    bomb.push(0x40u8);
     bomb.extend_from_slice(&group_count.to_le_bytes());
-    bomb.resize(bomb.len() + group_count as usize / 8, 0xFF);
-    bomb.resize(bomb.len() + group_count as usize, 0u8); // id_bytes = 1, all anchor 0
+    let rle_extra = group_count - 64; // 1_984 -> LEB128 [0xC0, 0x0F]
+    bomb.push(0x3F);
+    bomb.push(u8::try_from(rle_extra & 0x7F).unwrap() | 0x80);
+    bomb.push(u8::try_from(rle_extra >> 7).unwrap());
+    bomb.push(0u8); // id = 0 (1 byte LE)
     bomb.extend_from_slice(&0u32.to_le_bytes()); // packed_wire_len = 0
     assert!(
         bomb.len() < 8_192,

@@ -27,7 +27,9 @@ use crate::config::{
     BLOCK_ROWS_MAX, BLOCK_UNCOMPRESSED_BYTES_MAX, DECODE_BUFFER_PADDING, RESIDUAL_PADDING_BYTES,
 };
 use crate::errors::CodecError;
-use crate::util::bitmap::{BYTE_BIT_MASK, is_valid_bit, validity_word, word_tail_mask};
+use crate::util::bitmap::{
+    is_valid_bit, read_validity_wire, validity_word, word_tail_mask, write_validity_wire,
+};
 use crate::util::bytes::lcp_len;
 use crate::util::crc32c::crc32c;
 use crate::util::wire::{
@@ -476,39 +478,6 @@ fn validate_ext_flags(
     Ok(())
 }
 
-/// Validate and count nulls in a borrowed canonical validity bitmap slice.
-pub(super) fn validate_borrowed_validity(
-    raw: &[u8],
-    row_count: usize,
-) -> Result<usize, CodecError> {
-    assert_eq!(
-        raw.len(),
-        row_count.div_ceil(8),
-        "callers borrow exactly ceil(row_count / 8) validity bytes"
-    );
-    if row_count == 0 {
-        return Err(CodecError::CorruptBlock {
-            detail: "EXT_HAS_NULLS flag set on empty block",
-        });
-    }
-    let tail_bits = row_count & BYTE_BIT_MASK;
-    if tail_bits != 0 {
-        let last_byte = raw[raw.len() - 1];
-        if (last_byte >> tail_bits) != 0 {
-            return Err(CodecError::CorruptBlock {
-                detail: "non-zero trailing padding bits in validity bitmap",
-            });
-        }
-    }
-    let null_count = crate::util::bitmap::count_null_bits(raw, narrow(row_count)) as usize;
-    if null_count == 0 {
-        return Err(CodecError::CorruptBlock {
-            detail: "EXT_HAS_NULLS flag set on block with zero NULL rows",
-        });
-    }
-    Ok(null_count)
-}
-
 /// Verify the optional CRC32C integrity checksum of a raw `FRSE` block buffer without
 /// deserializing it (lower-level API).
 ///
@@ -569,7 +538,7 @@ impl FrseBlock {
     /// avoiding ~15–20 geometric `Vec` reallocations on freshly encoded blocks.
     fn estimate_wire_capacity(&self) -> usize {
         let mut cap = WIRE_HEADER_BYTES
-            + self.validity.as_ref().map_or(0, Vec::len)
+            + self.validity.as_ref().map_or(0, |v| v.len() + 1)
             + if self.has_checksum {
                 WIRE_CHECKSUM_BYTES
             } else {
@@ -649,14 +618,9 @@ impl FrseBlock {
         out.push_byte(self.write_wire_body_ext_flags());
         out.write_u32_le(self.row_count);
 
-        // 0. Optional validity bitmap (`ceil(row_count / 8)` bytes, Arrow LSB-first).
+        // 0. Optional compact/tagged validity bitmap (`EXT_HAS_NULLS`).
         if let Some(validity_bytes) = &self.validity {
-            assert_eq!(
-                validity_bytes.len(),
-                (self.row_count as usize).div_ceil(8),
-                "the reader borrows exactly ceil(row_count / 8) validity bytes"
-            );
-            out.extend_bytes(validity_bytes);
+            write_validity_wire(validity_bytes, self.row_count as usize, out);
         }
 
         // 1. Symbol dictionary (external 16B u128 fingerprint or inline SymbolTable when needed).
@@ -873,7 +837,8 @@ impl FrseBlock {
         let _header_bytes = reader.read_bytes(WIRE_HEADER_BYTES)?;
 
         // 0. Optional validity bitmap.
-        let (validity, null_count) = read_validity(&mut reader, header.has_nulls, row_count)?;
+        let (validity, null_count) =
+            read_validity(&mut reader, header.has_nulls, row_count, !S::IS_TRUSTED)?;
         let validity_ref = validity.as_deref();
 
         // 1. Symbol dictionary or external 128-bit seed verification.
@@ -976,17 +941,17 @@ fn read_validity(
     reader: &mut WireReader<'_>,
     has_nulls: bool,
     row_count: usize,
+    verify_canonical: bool,
 ) -> Result<(Option<Vec<u8>>, usize), CodecError> {
     if !has_nulls {
         return Ok((None, 0));
     }
-    let raw_validity = reader.read_bytes(row_count.div_ceil(8))?;
-    let null_count = validate_borrowed_validity(raw_validity, row_count)?;
+    let (bitmap, null_count) = read_validity_wire(reader, row_count, verify_canonical)?;
     assert!(
         null_count <= row_count,
         "the validity bitmap holds one bit per row"
     );
-    Ok((Some(raw_validity.to_vec()), null_count))
+    Ok((Some(bitmap), null_count))
 }
 
 /// Mutually exclusive radix residual metadata parsed from the block header section before the

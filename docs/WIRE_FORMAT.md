@@ -241,23 +241,23 @@ All vectors below are verified byte-for-byte by `tests/integration/wire_golden.r
   ```
 - Breakdown: `FRSE` | `v1` | `flags=0x03 (Direct, Empty)` | `ext=0x00` | `num_rows=0` (`row_lens` = `0` bytes).
 
-### Vector 2 — `Direct + Raw` with `NULL`s & CRC32C (`27` bytes)
+### Vector 2 — `Direct + Raw` with `NULL`s & CRC32C (`28` bytes)
 
 - Input: `["hi", NULL, "bye"]` (`validity = [0b101]`), `checksum = true`.
 - Hex:
   ```text
   46525345 01 53 03 03000000
-  05
+  01 05
   02 32
   05000000 6869627965
-  22678ff2
+  3a382dbf
   ```
 - Breakdown:
   - Header: `FRSE` | `v1` | `flags=0x53 (Direct, Raw)` | `ext=0x03 (HAS_NULLS|HAS_CHECKSUM)` | `num_rows=3`.
-  - Validity: `05` (`0b0000_0101`: rows 0 and 2 valid, row 1 `NULL`).
+  - Validity: `01` (`VALIDITY_TAG_RAW`) + `05` (`0b0000_0101`: rows 0 and 2 valid, row 1 `NULL`).
   - `row_lens`: `packed_u32([2, 0, 3])` -> `hdr=0x02 (min_code=0, bw=2)`, `packed=0x32`.
   - Payload: `len=5`, `"hibye"`.
-  - Trailing CRC32C: `0xF28F6722` (`22678ff2` LE).
+  - Trailing CRC32C: `0xBF2D383A` (`3a382dbf` LE).
 
 ### Vector 3 — `WholeDictionary` Single Packed Group (`43` bytes)
 

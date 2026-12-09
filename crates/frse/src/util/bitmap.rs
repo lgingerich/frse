@@ -4,6 +4,7 @@ use std::ops::Range;
 
 use crate::errors::{CodecError, RowError};
 use crate::util::narrow;
+use crate::util::wire::{CountingSink, WireReader, WireSink, varint_u32_len};
 
 /// Number of row bits packed into each `u64` selection/filter bitmap word.
 pub(crate) const BITMAP_WORD_BITS: usize = u64::BITS as usize;
@@ -686,6 +687,594 @@ pub(crate) fn copy_validity_mask(
     any_null
 }
 
+// ================================================================================================
+// COMPACT WIRE CODEC FOR VALIDITY BITMAPS
+// ================================================================================================
+
+/// Wire tag: all rows in the block are `NULL` (`0` payload bytes).
+pub(crate) const VALIDITY_TAG_ALL_NULL: u8 = 0;
+/// Wire tag: raw uncompressed Arrow LSB-first bitmap (`ceil(row_count / 8)` bytes).
+pub(crate) const VALIDITY_TAG_RAW: u8 = 1;
+/// Wire tag: PackBits-style byte-RLE validity bitmap (`payload_len: varint` + RLE stream).
+pub(crate) const VALIDITY_TAG_RLE: u8 = 2;
+/// Wire tag: delta-varint valid row indices (`payload_len: varint` + `count: varint` + deltas).
+pub(crate) const VALIDITY_TAG_SPARSE_VALID: u8 = 3;
+/// Wire tag: delta-varint null row indices (`payload_len: varint` + `count: varint` + deltas).
+pub(crate) const VALIDITY_TAG_SPARSE_NULL: u8 = 4;
+
+/// Borrowed wire representation of an `EXT_HAS_NULLS` validity section (`O(1)` open).
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum BorrowedValidityWire<'a> {
+    /// Every row is `NULL` (tag `0`).
+    AllNull,
+    /// Raw uncompressed Arrow LSB-first bitmap borrowed directly from wire (tag `1`).
+    Raw(&'a [u8]),
+    /// Compact RLE or sparse validity payload borrowed directly from wire (tags `2..=4`).
+    Compact { tag: u8, payload: &'a [u8] },
+}
+
+impl BorrowedValidityWire<'_> {
+    /// Count `NULL` rows directly from the borrowed wire representation with **zero heap
+    /// allocation** (`O(1)` for `AllNull` and `Sparse*`, `O(N/64)` for `Raw`, `O(|payload|)` for
+    /// `Rle`).
+    pub(crate) fn count_nulls(&self, row_count: u32) -> u32 {
+        match *self {
+            Self::AllNull => row_count,
+            Self::Raw(raw) => count_null_bits(raw, row_count),
+            Self::Compact { tag, payload } => match tag {
+                VALIDITY_TAG_SPARSE_VALID => {
+                    let mut reader = WireReader::new(payload);
+                    let valid_count = reader.read_varint_u32().unwrap_or(0).min(row_count);
+                    row_count - valid_count
+                }
+                VALIDITY_TAG_SPARSE_NULL => {
+                    let mut reader = WireReader::new(payload);
+                    reader.read_varint_u32().unwrap_or(0).min(row_count)
+                }
+                VALIDITY_TAG_RLE => count_nulls_rle_payload(payload, row_count),
+                _ => 0,
+            },
+        }
+    }
+
+    /// Decode a `Compact` or `AllNull` validity payload into a canonical Arrow LSB-first bitmap of
+    /// length `ceil(row_count / 8)`.
+    pub(crate) fn decode_bitmap(&self, row_count: usize) -> Result<Vec<u8>, CodecError> {
+        let raw_len = row_count.div_ceil(8);
+        match *self {
+            Self::AllNull => Ok(vec![0u8; raw_len]),
+            Self::Raw(raw) => Ok(raw.to_vec()),
+            Self::Compact { tag, payload } => match tag {
+                VALIDITY_TAG_RLE => decode_rle_bytes(payload, raw_len),
+                VALIDITY_TAG_SPARSE_VALID => {
+                    decode_sparse_indices(payload, row_count, true).map(|(b, _)| b)
+                }
+                VALIDITY_TAG_SPARSE_NULL => {
+                    decode_sparse_indices(payload, row_count, false).map(|(b, _)| b)
+                }
+                _ => Err(CodecError::CorruptBlock {
+                    detail: "unknown validity bitmap encoding tag",
+                }),
+            },
+        }
+    }
+}
+
+/// Selected canonical encoding and exact payload length (excluding tag and payload-length varint).
+#[derive(Debug, Clone, Copy)]
+struct ValidityWireChoice {
+    tag: u8,
+    payload_len: usize,
+    total_wire_len: usize,
+}
+
+fn choose_validity_encoding(
+    validity: &[u8],
+    row_count: usize,
+    null_count: usize,
+) -> ValidityWireChoice {
+    let raw_len = row_count.div_ceil(8);
+    if null_count == row_count {
+        return ValidityWireChoice {
+            tag: VALIDITY_TAG_ALL_NULL,
+            payload_len: 0,
+            total_wire_len: 1,
+        };
+    }
+    let mut best = ValidityWireChoice {
+        tag: VALIDITY_TAG_RAW,
+        payload_len: raw_len,
+        total_wire_len: 1 + raw_len,
+    };
+    // Compact encodings carry at least `1 (tag) + 1 (payload_len varint) + 2 (min payload) = 4`
+    // bytes, so they can only beat `Raw` when `raw_len >= 4`.
+    if raw_len < 4 {
+        return best;
+    }
+
+    let rle_payload = count_rle_bytes(validity);
+    if let Ok(rle_len_u32) = u32::try_from(rle_payload) {
+        let rle_total = 1 + varint_u32_len(rle_len_u32) + rle_payload;
+        if rle_total < best.total_wire_len {
+            best = ValidityWireChoice {
+                tag: VALIDITY_TAG_RLE,
+                payload_len: rle_payload,
+                total_wire_len: rle_total,
+            };
+        }
+    }
+
+    let valid_count = row_count - null_count;
+    if valid_count < raw_len {
+        let sv_payload = count_sparse_indices_bytes(validity, row_count, valid_count, true);
+        if let Ok(sv_len_u32) = u32::try_from(sv_payload) {
+            let sv_total = 1 + varint_u32_len(sv_len_u32) + sv_payload;
+            if sv_total < best.total_wire_len {
+                best = ValidityWireChoice {
+                    tag: VALIDITY_TAG_SPARSE_VALID,
+                    payload_len: sv_payload,
+                    total_wire_len: sv_total,
+                };
+            }
+        }
+    }
+
+    if null_count < raw_len {
+        let sn_payload = count_sparse_indices_bytes(validity, row_count, null_count, false);
+        if let Ok(sn_len_u32) = u32::try_from(sn_payload) {
+            let sn_total = 1 + varint_u32_len(sn_len_u32) + sn_payload;
+            if sn_total < best.total_wire_len {
+                best = ValidityWireChoice {
+                    tag: VALIDITY_TAG_SPARSE_NULL,
+                    payload_len: sn_payload,
+                    total_wire_len: sn_total,
+                };
+            }
+        }
+    }
+
+    best
+}
+
+/// Write a canonical tagged validity bitmap (for `EXT_HAS_NULLS` blocks with `row_count > 0` and
+/// `null_count > 0`) into `out`.
+pub(crate) fn write_validity_wire(validity: &[u8], row_count: usize, out: &mut impl WireSink) {
+    assert_eq!(
+        validity.len(),
+        row_count.div_ceil(8),
+        "validity bitmap must hold exactly ceil(row_count / 8) bytes"
+    );
+    let null_count = count_null_bits(validity, narrow(row_count)) as usize;
+    assert!(
+        null_count > 0 && null_count <= row_count,
+        "EXT_HAS_NULLS validity bitmap must have at least one NULL row"
+    );
+    let choice = choose_validity_encoding(validity, row_count, null_count);
+    if out.is_counting() {
+        out.skip_bytes(choice.total_wire_len);
+        return;
+    }
+    let start = out.written_bytes();
+    out.push_byte(choice.tag);
+    match choice.tag {
+        VALIDITY_TAG_ALL_NULL => {}
+        VALIDITY_TAG_RAW => out.extend_bytes(validity),
+        VALIDITY_TAG_RLE => {
+            out.write_varint_u32(narrow(choice.payload_len));
+            encode_rle_bytes(validity, out);
+        }
+        VALIDITY_TAG_SPARSE_VALID => {
+            out.write_varint_u32(narrow(choice.payload_len));
+            encode_sparse_indices(validity, row_count, row_count - null_count, true, out);
+        }
+        VALIDITY_TAG_SPARSE_NULL => {
+            out.write_varint_u32(narrow(choice.payload_len));
+            encode_sparse_indices(validity, row_count, null_count, false, out);
+        }
+        _ => unreachable!("choose_validity_encoding only emits known tags"),
+    }
+    assert_eq!(
+        out.written_bytes() - start,
+        choice.total_wire_len as u64,
+        "written validity wire bytes match computed total_wire_len"
+    );
+}
+
+/// Borrow a tagged validity bitmap from `reader` in `O(1)` time without allocating or decoding the
+/// payload (used by [`FrseBlockRef`](crate::FrseBlockRef)).
+pub(crate) fn borrow_validity_wire<'a>(
+    reader: &mut WireReader<'a>,
+    row_count: usize,
+) -> Result<BorrowedValidityWire<'a>, CodecError> {
+    if row_count == 0 {
+        return Err(CodecError::CorruptBlock {
+            detail: "EXT_HAS_NULLS flag set on empty block",
+        });
+    }
+    let raw_len = row_count.div_ceil(8);
+    let tag = reader.read_u8()?;
+    match tag {
+        VALIDITY_TAG_ALL_NULL => Ok(BorrowedValidityWire::AllNull),
+        VALIDITY_TAG_RAW => Ok(BorrowedValidityWire::Raw(reader.read_bytes(raw_len)?)),
+        VALIDITY_TAG_RLE | VALIDITY_TAG_SPARSE_VALID | VALIDITY_TAG_SPARSE_NULL => {
+            let payload_len_u32 = reader.read_varint_u32()?;
+            let payload_len = payload_len_u32 as usize;
+            if payload_len == 0 || varint_u32_len(payload_len_u32) + payload_len >= raw_len {
+                return Err(CodecError::CorruptBlock {
+                    detail: "non-canonical or empty compact validity payload",
+                });
+            }
+            let payload = reader.read_bytes(payload_len)?;
+            Ok(BorrowedValidityWire::Compact { tag, payload })
+        }
+        _ => Err(CodecError::CorruptBlock {
+            detail: "unknown validity bitmap encoding tag",
+        }),
+    }
+}
+
+/// Deserialize and validate a tagged validity bitmap from `reader`, returning the canonical Arrow
+/// LSB-first bitmap and its exact `null_count`.
+///
+/// When `verify_canonical` is `true` (untrusted reads), enforces that the wire tag matches the
+/// canonical smallest encoding so malformed inputs cannot produce non-canonical wire sizes.
+pub(crate) fn read_validity_wire(
+    reader: &mut WireReader<'_>,
+    row_count: usize,
+    verify_canonical: bool,
+) -> Result<(Vec<u8>, usize), CodecError> {
+    let borrowed = borrow_validity_wire(reader, row_count)?;
+    let raw_len = row_count.div_ceil(8);
+    let (tag, bitmap, null_count) = match borrowed {
+        BorrowedValidityWire::AllNull => {
+            return Ok((vec![0u8; raw_len], row_count));
+        }
+        BorrowedValidityWire::Raw(raw) => {
+            validate_canonical_tail_bits(raw, row_count)?;
+            let null_count = count_null_bits(raw, narrow(row_count)) as usize;
+            if null_count == 0 {
+                return Err(CodecError::CorruptBlock {
+                    detail: "EXT_HAS_NULLS flag set on block with zero NULL rows",
+                });
+            }
+            if null_count == row_count {
+                return Err(CodecError::CorruptBlock {
+                    detail: "non-canonical raw validity bitmap for all-null block",
+                });
+            }
+            (VALIDITY_TAG_RAW, raw.to_vec(), null_count)
+        }
+        BorrowedValidityWire::Compact { tag, payload } => match tag {
+            VALIDITY_TAG_RLE => {
+                let decoded = decode_rle_bytes(payload, raw_len)?;
+                validate_canonical_tail_bits(&decoded, row_count)?;
+                let null_count = count_null_bits(&decoded, narrow(row_count)) as usize;
+                if null_count == 0 || null_count == row_count {
+                    return Err(CodecError::CorruptBlock {
+                        detail: "non-canonical RLE validity bitmap for all-valid or all-null block",
+                    });
+                }
+                (tag, decoded, null_count)
+            }
+            VALIDITY_TAG_SPARSE_VALID => {
+                let (decoded, count) = decode_sparse_indices(payload, row_count, true)?;
+                (tag, decoded, row_count - count)
+            }
+            VALIDITY_TAG_SPARSE_NULL => {
+                let (decoded, count) = decode_sparse_indices(payload, row_count, false)?;
+                (tag, decoded, count)
+            }
+            _ => unreachable!("borrow_validity_wire only returns valid tags"),
+        },
+    };
+    if verify_canonical {
+        let canonical = choose_validity_encoding(&bitmap, row_count, null_count);
+        if canonical.tag != tag {
+            return Err(CodecError::CorruptBlock {
+                detail: "non-canonical validity bitmap encoding",
+            });
+        }
+    }
+    Ok((bitmap, null_count))
+}
+
+#[inline]
+fn validate_canonical_tail_bits(raw: &[u8], row_count: usize) -> Result<(), CodecError> {
+    let tail_bits = row_count & BYTE_BIT_MASK;
+    if tail_bits != 0 && (raw[raw.len() - 1] >> tail_bits) != 0 {
+        return Err(CodecError::CorruptBlock {
+            detail: "non-zero trailing padding bits in validity bitmap",
+        });
+    }
+    Ok(())
+}
+
+// ---- PackBits-style byte-RLE helpers ----
+
+fn count_rle_bytes(raw: &[u8]) -> usize {
+    let mut sink = CountingSink::default();
+    encode_rle_bytes(raw, &mut sink);
+    crate::util::u64_to_usize(sink.written_bytes())
+}
+
+fn write_rle_repeat(byte: u8, run_len: usize, out: &mut impl WireSink) {
+    assert!(run_len >= 3, "RLE repeat runs hold at least 3 bytes");
+    if run_len < 130 {
+        out.push_byte(0x80 | narrow::<u8, _>(run_len - 3));
+    } else {
+        out.push_byte(0xFF);
+        out.write_varint_u32(narrow(run_len - 130));
+    }
+    out.push_byte(byte);
+}
+
+fn write_rle_literals(literals: &[u8], out: &mut impl WireSink) {
+    if literals.is_empty() {
+        return;
+    }
+    let len = literals.len();
+    if len < 128 {
+        out.push_byte(narrow::<u8, _>(len - 1));
+    } else {
+        out.push_byte(0x7F);
+        out.write_varint_u32(narrow(len - 128));
+    }
+    out.extend_bytes(literals);
+}
+
+fn encode_rle_bytes(raw: &[u8], out: &mut impl WireSink) {
+    let len = raw.len();
+    let mut pos = 0usize;
+    let mut lit_start = 0usize;
+    while pos < len {
+        let byte = raw[pos];
+        if pos + 2 < len && raw[pos + 1] == byte && raw[pos + 2] == byte {
+            if lit_start < pos {
+                write_rle_literals(&raw[lit_start..pos], out);
+            }
+            let mut run_end = pos + 3;
+            while run_end < len && raw[run_end] == byte {
+                run_end += 1;
+            }
+            write_rle_repeat(byte, run_end - pos, out);
+            pos = run_end;
+            lit_start = pos;
+        } else {
+            pos += 1;
+        }
+    }
+    if lit_start < len {
+        write_rle_literals(&raw[lit_start..len], out);
+    }
+}
+
+fn decode_rle_bytes(payload: &[u8], expected_len: usize) -> Result<Vec<u8>, CodecError> {
+    let mut reader = WireReader::new(payload);
+    let mut out = Vec::with_capacity(expected_len);
+    while reader.remaining() > 0 {
+        let ctrl = reader.read_u8()?;
+        if (ctrl & 0x80) != 0 {
+            let low = usize::from(ctrl & 0x7F);
+            let run_len = if low < 127 {
+                low + 3
+            } else {
+                let extra = reader.read_varint_u32()? as usize;
+                130usize
+                    .checked_add(extra)
+                    .ok_or(CodecError::CorruptBlock {
+                        detail: "RLE validity repeat length overflow",
+                    })?
+            };
+            let byte = reader.read_u8()?;
+            let new_len = out
+                .len()
+                .checked_add(run_len)
+                .ok_or(CodecError::CorruptBlock {
+                    detail: "RLE validity output overflow",
+                })?;
+            if new_len > expected_len {
+                return Err(CodecError::CorruptBlock {
+                    detail: "RLE validity output exceeds bitmap length",
+                });
+            }
+            out.resize(new_len, byte);
+        } else {
+            let low = usize::from(ctrl & 0x7F);
+            let lit_len = if low < 127 {
+                low + 1
+            } else {
+                let extra = reader.read_varint_u32()? as usize;
+                128usize
+                    .checked_add(extra)
+                    .ok_or(CodecError::CorruptBlock {
+                        detail: "RLE validity literal length overflow",
+                    })?
+            };
+            let slice = reader.read_bytes(lit_len)?;
+            if out.len() + slice.len() > expected_len {
+                return Err(CodecError::CorruptBlock {
+                    detail: "RLE validity output exceeds bitmap length",
+                });
+            }
+            out.extend_from_slice(slice);
+        }
+    }
+    if out.len() != expected_len {
+        return Err(CodecError::CorruptBlock {
+            detail: "RLE validity output shorter than bitmap length",
+        });
+    }
+    Ok(out)
+}
+
+fn count_nulls_rle_payload(payload: &[u8], row_count: u32) -> u32 {
+    let expected_len = (row_count as usize).div_ceil(8);
+    let tail_bits = (row_count as usize) & BYTE_BIT_MASK;
+    let tail_mask = if tail_bits != 0 {
+        (1u8 << tail_bits) - 1
+    } else {
+        u8::MAX
+    };
+    let mut reader = WireReader::new(payload);
+    let mut written = 0usize;
+    let mut valid_count = 0u64;
+    while reader.remaining() > 0 && written < expected_len {
+        let Ok(ctrl) = reader.read_u8() else {
+            break;
+        };
+        if (ctrl & 0x80) != 0 {
+            let low = usize::from(ctrl & 0x7F);
+            let run_len = if low < 127 {
+                low + 3
+            } else {
+                let Ok(extra) = reader.read_varint_u32() else {
+                    break;
+                };
+                130usize.saturating_add(extra as usize)
+            };
+            let Ok(byte) = reader.read_u8() else {
+                break;
+            };
+            let take = run_len.min(expected_len - written);
+            if take == 0 {
+                continue;
+            }
+            let reaches_end = written + take == expected_len;
+            if reaches_end && tail_bits != 0 {
+                valid_count += u64::from(byte.count_ones()) * ((take - 1) as u64);
+                valid_count += u64::from((byte & tail_mask).count_ones());
+            } else {
+                valid_count += u64::from(byte.count_ones()) * (take as u64);
+            }
+            written += take;
+        } else {
+            let low = usize::from(ctrl & 0x7F);
+            let lit_len = if low < 127 {
+                low + 1
+            } else {
+                let Ok(extra) = reader.read_varint_u32() else {
+                    break;
+                };
+                128usize.saturating_add(extra as usize)
+            };
+            let Ok(slice) = reader.read_bytes(lit_len) else {
+                break;
+            };
+            let take = slice.len().min(expected_len - written);
+            let reaches_end = written + take == expected_len;
+            for (idx, &byte) in slice[..take].iter().enumerate() {
+                let b = if reaches_end && idx + 1 == take {
+                    byte & tail_mask
+                } else {
+                    byte
+                };
+                valid_count += u64::from(b.count_ones());
+            }
+            written += take;
+        }
+    }
+    row_count.saturating_sub(narrow::<u32, _>(valid_count.min(u64::from(row_count))))
+}
+
+// ---- Sparse delta-varint row-index helpers ----
+
+fn count_sparse_indices_bytes(
+    validity: &[u8],
+    row_count: usize,
+    expected_count: usize,
+    target_valid: bool,
+) -> usize {
+    let mut sink = CountingSink::default();
+    encode_sparse_indices(validity, row_count, expected_count, target_valid, &mut sink);
+    crate::util::u64_to_usize(sink.written_bytes())
+}
+
+fn encode_sparse_indices(
+    validity: &[u8],
+    row_count: usize,
+    expected_count: usize,
+    target_valid: bool,
+    out: &mut impl WireSink,
+) {
+    out.write_varint_u32(narrow(expected_count));
+    let word_count = row_count.div_ceil(BITMAP_WORD_BITS);
+    let mut prev: Option<usize> = None;
+    let mut emitted = 0usize;
+    for word_idx in 0..word_count {
+        let base_row = word_idx * BITMAP_WORD_BITS;
+        let lanes = (row_count - base_row).min(BITMAP_WORD_BITS);
+        let valid = validity_word(Some(validity), word_idx, row_count);
+        let mut bits = if target_valid {
+            valid
+        } else {
+            (!valid) & word_tail_mask(lanes)
+        };
+        while bits != 0 {
+            let lane = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            let row = base_row + lane;
+            let delta = match prev {
+                None => row,
+                Some(p) => row - p - 1,
+            };
+            out.write_varint_u32(narrow(delta));
+            prev = Some(row);
+            emitted += 1;
+        }
+    }
+    assert_eq!(
+        emitted, expected_count,
+        "sparse validity encoder emitted exact count of target rows"
+    );
+}
+
+fn decode_sparse_indices(
+    payload: &[u8],
+    row_count: usize,
+    target_valid: bool,
+) -> Result<(Vec<u8>, usize), CodecError> {
+    let mut reader = WireReader::new(payload);
+    let count = reader.read_varint_u32()? as usize;
+    if count == 0 || count >= row_count {
+        return Err(CodecError::CorruptBlock {
+            detail: "invalid sparse validity index count",
+        });
+    }
+    let raw_len = row_count.div_ceil(8);
+    let mut bitmap = vec![if target_valid { 0x00u8 } else { 0xFFu8 }; raw_len];
+    if !target_valid {
+        let tail_bits = row_count & BYTE_BIT_MASK;
+        if tail_bits != 0 {
+            bitmap[raw_len - 1] &= (1u8 << tail_bits) - 1;
+        }
+    }
+    let mut prev: Option<usize> = None;
+    for _ in 0..count {
+        let delta = reader.read_varint_u32()? as usize;
+        let row = match prev {
+            None => delta,
+            Some(p) => p.checked_add(1).and_then(|v| v.checked_add(delta)).ok_or(
+                CodecError::CorruptBlock {
+                    detail: "sparse validity row index overflow",
+                },
+            )?,
+        };
+        if row >= row_count {
+            return Err(CodecError::CorruptBlock {
+                detail: "sparse validity row index out of bounds",
+            });
+        }
+        if target_valid {
+            bitmap[row >> BYTE_SHIFT] |= 1u8 << (row & BYTE_BIT_MASK);
+        } else {
+            bitmap[row >> BYTE_SHIFT] &= !(1u8 << (row & BYTE_BIT_MASK));
+        }
+        prev = Some(row);
+    }
+    reader.finish()?;
+    Ok((bitmap, count))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -876,5 +1465,132 @@ mod tests {
                 assert_eq!(masked.count_ones_up_to(0), Some(0));
             }
         }
+    }
+
+    fn check_validity_wire_roundtrip(bits: &[bool], expected_tag: Option<u8>) -> Vec<u8> {
+        let n = bits.len();
+        let raw = build_bitmap(bits);
+        let exp_nulls = bits.iter().filter(|&&b| !b).count();
+        let mut wire = Vec::new();
+        write_validity_wire(&raw, n, &mut wire);
+        let mut counter = CountingSink::default();
+        write_validity_wire(&raw, n, &mut counter);
+        assert_eq!(counter.written_bytes(), wire.len() as u64);
+        if let Some(tag) = expected_tag {
+            assert_eq!(wire[0], tag, "unexpected tag for n={n}");
+        }
+        let mut reader = WireReader::new(&wire);
+        let (dec, nulls) = read_validity_wire(&mut reader, n, true).expect("untrusted read");
+        reader.finish().expect("consumed");
+        assert_eq!(dec, raw);
+        assert_eq!(nulls, exp_nulls);
+        let mut reader_t = WireReader::new(&wire);
+        let (dec_t, nulls_t) = read_validity_wire(&mut reader_t, n, false).expect("trusted");
+        reader_t.finish().expect("consumed");
+        assert_eq!(dec_t, raw);
+        assert_eq!(nulls_t, exp_nulls);
+        let mut b_reader = WireReader::new(&wire);
+        let borrowed = borrow_validity_wire(&mut b_reader, n).expect("borrow");
+        b_reader.finish().expect("consumed");
+        assert_eq!(borrowed.count_nulls(narrow(n)) as usize, exp_nulls);
+        assert_eq!(borrowed.decode_bitmap(n).expect("decode_bitmap"), raw);
+        wire
+    }
+
+    #[test]
+    fn validity_wire_codec_roundtrip_and_compression() {
+        for n in [1usize, 7, 8, 9, 63, 64, 65, 65_536] {
+            let wire = check_validity_wire_roundtrip(&vec![false; n], Some(VALIDITY_TAG_ALL_NULL));
+            assert_eq!(wire.len(), 1);
+        }
+
+        let sparse_valid: Vec<bool> = (0..65_536).map(|i| i % 200 == 17).collect();
+        let sv_wire = check_validity_wire_roundtrip(&sparse_valid, Some(VALIDITY_TAG_SPARSE_VALID));
+        assert!(
+            sv_wire.len() < 1_000,
+            "expected <1KB, got {}",
+            sv_wire.len()
+        );
+
+        let sparse_null: Vec<bool> = (0..65_536).map(|i| i % 200 != 17).collect();
+        let sn_wire = check_validity_wire_roundtrip(&sparse_null, Some(VALIDITY_TAG_SPARSE_NULL));
+        assert!(
+            sn_wire.len() < 1_000,
+            "expected <1KB, got {}",
+            sn_wire.len()
+        );
+
+        let grouped: Vec<bool> = (0..65_536).map(|i| (i / 4096) % 2 == 0).collect();
+        let grp_wire = check_validity_wire_roundtrip(&grouped, Some(VALIDITY_TAG_RLE));
+        assert!(
+            grp_wire.len() < 128,
+            "expected <128B, got {}",
+            grp_wire.len()
+        );
+
+        let mut rng = 0x1234_5678_9ABC_DEF0u64;
+        let random_bits: Vec<bool> = (0..4096)
+            .map(|_| {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                (rng & 1) != 0
+            })
+            .collect();
+        let rnd_wire = check_validity_wire_roundtrip(&random_bits, Some(VALIDITY_TAG_RAW));
+        assert_eq!(rnd_wire.len(), 1 + 4096 / 8);
+
+        for n in [1usize, 7, 8, 9, 63, 64, 65, 131] {
+            let mut bits = vec![false; n];
+            if n > 1 {
+                bits[0] = true;
+                bits[n - 1] = true;
+            }
+            let _ = check_validity_wire_roundtrip(&bits, None);
+        }
+    }
+
+    #[test]
+    fn validity_wire_codec_rejects_malformed_inputs() {
+        assert!(matches!(
+            read_validity_wire(&mut WireReader::new(&[5, 0]), 8, true),
+            Err(CodecError::CorruptBlock { .. })
+        ));
+        assert!(matches!(
+            read_validity_wire(&mut WireReader::new(&[0]), 0, true),
+            Err(CodecError::CorruptBlock { .. })
+        ));
+        assert!(matches!(
+            read_validity_wire(&mut WireReader::new(&[VALIDITY_TAG_RAW, 0]), 8, true),
+            Err(CodecError::CorruptBlock { .. })
+        ));
+        assert!(matches!(
+            read_validity_wire(&mut WireReader::new(&[VALIDITY_TAG_RLE, 0]), 64, true),
+            Err(CodecError::CorruptBlock { .. })
+        ));
+        let sparse_valid: Vec<bool> = (0..4096).map(|i| i % 200 == 17).collect();
+        let grouped: Vec<bool> = (0..4096).map(|i| (i / 512) % 2 == 0).collect();
+        for bits in [&sparse_valid, &grouped] {
+            let raw = build_bitmap(bits);
+            let mut wire = Vec::new();
+            write_validity_wire(&raw, bits.len(), &mut wire);
+            for cut in 0..wire.len() {
+                assert!(
+                    read_validity_wire(&mut WireReader::new(&wire[..cut]), bits.len(), true)
+                        .is_err(),
+                    "truncated validity at cut={cut} must fail"
+                );
+            }
+        }
+        let oob_sparse = [VALIDITY_TAG_SPARSE_VALID, 2, 1, 64];
+        assert!(matches!(
+            read_validity_wire(&mut WireReader::new(&oob_sparse), 64, true),
+            Err(CodecError::CorruptBlock { .. })
+        ));
+        let overflow_rle = [VALIDITY_TAG_RLE, 2, 0x80 | 7, 0xFF];
+        assert!(matches!(
+            read_validity_wire(&mut WireReader::new(&overflow_rle), 64, true),
+            Err(CodecError::CorruptBlock { .. })
+        ));
     }
 }

@@ -32,7 +32,7 @@ use crate::codecs::mini_block::MiniBlockIds;
 use crate::codecs::radix::{Alphabet16, Alphabet64, SkeletonTemplate};
 use crate::codecs::symbol::{SeedDictionary, SymbolTable};
 use crate::errors::{CodecError, RowError};
-use crate::util::bitmap::is_valid_bit;
+use crate::util::bitmap::{BorrowedValidityWire, borrow_validity_wire, is_valid_bit};
 use crate::util::bytes::next_prefix_upper_bound;
 use crate::util::narrow;
 use crate::util::scratch::with_query_scratch;
@@ -80,7 +80,8 @@ pub struct FrseBlockRef<'a> {
     bytes: &'a [u8],
     flags: HeaderFlags,
     row_count: u32,
-    validity: Option<&'a [u8]>,
+    validity: Option<BorrowedValidityWire<'a>>,
+    decoded_validity: OnceLock<Vec<u8>>,
     null_count: OnceLock<u32>,
     total_raw_bytes: OnceLock<Result<u32, CodecError>>,
     has_checksum: bool,
@@ -152,13 +153,7 @@ impl<'a> FrseBlockRef<'a> {
 
         // 0. Optional validity bitmap (`O(1)` borrow).
         let validity = if has_nulls {
-            if row_count == 0 {
-                return Err(CodecError::CorruptBlock {
-                    detail: "EXT_HAS_NULLS flag set on empty block",
-                });
-            }
-            let validity_len = (row_count as usize).div_ceil(8);
-            Some(reader.read_bytes(validity_len)?)
+            Some(borrow_validity_wire(&mut reader, row_count as usize)?)
         } else {
             None
         };
@@ -177,10 +172,10 @@ impl<'a> FrseBlockRef<'a> {
             options.external_whole_dict,
         )?;
 
-        let null_count = if validity.is_none() {
-            OnceLock::from(0)
-        } else {
-            OnceLock::new()
+        let null_count = match validity {
+            None => OnceLock::from(0),
+            Some(BorrowedValidityWire::AllNull) => OnceLock::from(row_count),
+            Some(_) => OnceLock::new(),
         };
         let total_raw_bytes = if row_count == 0 {
             OnceLock::from(Ok(0))
@@ -193,6 +188,7 @@ impl<'a> FrseBlockRef<'a> {
             flags,
             row_count,
             validity,
+            decoded_validity: OnceLock::new(),
             null_count,
             total_raw_bytes,
             has_checksum,
@@ -402,24 +398,15 @@ impl<'a> FrseBlockRef<'a> {
     }
 
     /// Number of `NULL` rows in this block (`0` if non-nullable; computed once lazily from the
-    /// borrowed validity bitmap).
-    ///
-    /// # Panics
-    /// Panics only if an internal invariant is broken, which is a bug in this crate; never on
-    /// caller input.
+    /// borrowed validity representation with zero heap allocation).
     #[inline]
     #[must_use]
     pub fn null_count(&self) -> u32 {
         *self.null_count.get_or_init(|| {
-            let Some(validity_bytes) = self.validity else {
+            let Some(validity) = self.validity else {
                 return 0;
             };
-            assert_eq!(
-                validity_bytes.len(),
-                (self.row_count as usize).div_ceil(8),
-                "the loader borrows exactly ceil(row_count / 8) bitmap bytes"
-            );
-            crate::util::bitmap::count_null_bits(validity_bytes, self.row_count)
+            validity.count_nulls(self.row_count)
         })
     }
 
@@ -430,7 +417,8 @@ impl<'a> FrseBlockRef<'a> {
         self.row_count - self.null_count()
     }
 
-    /// Strict `O(1)` validity check directly over the borrowed validity bitmap.
+    /// Strict validity check over the borrowed validity representation (`O(1)` for non-nullable,
+    /// all-null, and raw bitmaps; lazily materializes compact bitmaps once on first row query).
     ///
     /// # Errors
     /// Returns [`RowError::IdOutOfBounds`] if `row_id >= self.row_count()`.
@@ -439,10 +427,22 @@ impl<'a> FrseBlockRef<'a> {
         if row_id >= self.row_count {
             return Err(RowError::id_out_of_bounds(row_id));
         }
-        Ok(is_valid_bit(self.validity, row_id as usize))
+        match self.validity {
+            None => Ok(true),
+            Some(BorrowedValidityWire::AllNull) => Ok(false),
+            Some(BorrowedValidityWire::Raw(raw)) => Ok(is_valid_bit(Some(raw), row_id as usize)),
+            Some(compact @ BorrowedValidityWire::Compact { .. }) => {
+                let decoded = self.decoded_validity.get_or_init(|| {
+                    compact
+                        .decode_bitmap(self.row_count as usize)
+                        .unwrap_or_else(|_| vec![0u8; (self.row_count as usize).div_ceil(8)])
+                });
+                Ok(is_valid_bit(Some(decoded), row_id as usize))
+            }
+        }
     }
 
-    /// Strict `O(1)` null check directly over the borrowed validity bitmap.
+    /// Strict null check over the borrowed validity representation.
     ///
     /// # Errors
     /// Returns [`RowError::IdOutOfBounds`] if `row_id >= self.row_count()`.
@@ -451,11 +451,22 @@ impl<'a> FrseBlockRef<'a> {
         Ok(!self.is_valid(row_id)?)
     }
 
-    /// Borrow the Arrow-compatible LSB-first validity bitmap directly from the wire buffer.
+    /// Borrow the Arrow-compatible LSB-first validity bitmap (zero-copy for raw wire bitmaps;
+    /// lazily decoded once for compact/all-null wire encodings).
     #[inline]
     #[must_use]
-    pub const fn validity_bitmap(&self) -> Option<&'a [u8]> {
-        self.validity
+    pub fn validity_bitmap(&self) -> Option<&[u8]> {
+        match self.validity? {
+            BorrowedValidityWire::Raw(raw) => Some(raw),
+            other @ (BorrowedValidityWire::AllNull | BorrowedValidityWire::Compact { .. }) => {
+                let decoded = self.decoded_validity.get_or_init(|| {
+                    other
+                        .decode_bitmap(self.row_count as usize)
+                        .unwrap_or_else(|_| vec![0u8; (self.row_count as usize).div_ceil(8)])
+                });
+                Some(decoded.as_slice())
+            }
+        }
     }
 
     /// Returns `true` if this block carries a wire CRC32C checksum.

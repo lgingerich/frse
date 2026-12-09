@@ -48,9 +48,17 @@ const PACKED_GROUP: u32 = u32::MAX;
 /// [`GroupKind::Sparse`] groups. When clear (`0`), the classic 1-bit/group layout is used with
 /// zero overhead on dense blocks.
 const SPARSE_MODE_FLAG: u8 = 0x80;
+/// Bit 6 of the wire `bit_width` byte signaling the run-length encoded group stream (mutually
+/// exclusive with [`SPARSE_MODE_FLAG`]), which encodes runs of identical `Constant(id)`, `Packed`,
+/// and `Sparse` groups in a single compact stream whenever strictly smaller than the flat layout.
+const RLE_GROUPS_FLAG: u8 = 0x40;
 const GROUP_KIND_PACKED: u8 = 0;
 const GROUP_KIND_CONSTANT: u8 = 1;
 const GROUP_KIND_SPARSE: u8 = 2;
+
+const RLE_TAG_CONSTANT: u8 = 0;
+const RLE_TAG_PACKED: u8 = 1;
+const RLE_TAG_SPARSE: u8 = 2;
 
 /// Representation of a single 64-row group inside [`MiniBlockIds`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -430,8 +438,9 @@ impl MiniBlockIds {
         }
     }
 
-    /// Exact wire byte count written by [`Self::write_wire`].
-    pub(crate) fn wire_len(&self) -> usize {
+    /// Exact wire byte count of the flat (classic or sparse) metadata section, excluding the
+    /// leading `bit_width + group_count` (5 B) and trailing `packed_wire_len + packed_data`.
+    fn flat_meta_len(&self) -> usize {
         let group_count = self.group_constant.len();
         let id_bytes = id_byte_width(usize::from(self.bit_width));
         if self.group_sparse_mask.is_empty() {
@@ -440,12 +449,7 @@ impl MiniBlockIds {
                 .iter()
                 .filter(|&&constant_id| constant_id != PACKED_GROUP)
                 .count();
-            return 1
-                + size_of::<u32>()
-                + group_count.div_ceil(8)
-                + constant_groups * id_bytes
-                + size_of::<u32>()
-                + self.packed_wire_len as usize;
+            return group_count.div_ceil(8) + constant_groups * id_bytes;
         }
         assert_eq!(
             self.group_sparse_mask.len(),
@@ -467,20 +471,89 @@ impl MiniBlockIds {
             sparse_groups > 0,
             "sparse mode holds at least one Sparse group, as the reader requires"
         );
-        1 + size_of::<u32>()
-            + group_count.div_ceil(4)
+        group_count.div_ceil(4)
             + constant_groups * id_bytes
             + sparse_groups * (id_bytes + size_of::<u64>())
-            + size_of::<u32>()
-            + self.packed_wire_len as usize
+    }
+
+    /// Exact wire byte count of the RLE group stream (`RLE_GROUPS_FLAG`), excluding the leading
+    /// `bit_width + group_count` (5 B) and trailing `packed_wire_len + packed_data`.
+    fn rle_stream_len(&self) -> usize {
+        let mut sink = crate::util::wire::CountingSink::default();
+        self.write_rle_stream(&mut sink);
+        crate::util::u64_to_usize(sink.written_bytes())
+    }
+
+    /// Write the RLE group stream covering all `group_constant.len()` groups.
+    fn write_rle_stream(&self, out: &mut impl WireSink) {
+        let group_count = self.group_constant.len();
+        let id_bytes = id_byte_width(usize::from(self.bit_width));
+        let mut idx = 0usize;
+        while idx < group_count {
+            match self.group_kind(idx) {
+                GroupKind::Constant(id) => {
+                    let mut end = idx + 1;
+                    while end < group_count && self.group_kind(end) == GroupKind::Constant(id) {
+                        end += 1;
+                    }
+                    write_rle_run_tag(RLE_TAG_CONSTANT, end - idx, out);
+                    out.extend_bytes(&id.to_le_bytes()[..id_bytes]);
+                    idx = end;
+                }
+                GroupKind::Packed => {
+                    let mut end = idx + 1;
+                    while end < group_count && self.group_kind(end) == GroupKind::Packed {
+                        end += 1;
+                    }
+                    write_rle_run_tag(RLE_TAG_PACKED, end - idx, out);
+                    idx = end;
+                }
+                GroupKind::Sparse { .. } => {
+                    let mut end = idx + 1;
+                    while end < group_count
+                        && matches!(self.group_kind(end), GroupKind::Sparse { .. })
+                    {
+                        end += 1;
+                    }
+                    write_rle_run_tag(RLE_TAG_SPARSE, end - idx, out);
+                    for g in idx..end {
+                        out.extend_bytes(&self.group_constant[g].to_le_bytes()[..id_bytes]);
+                        out.extend_bytes(&self.group_sparse_mask[g].to_le_bytes());
+                    }
+                    idx = end;
+                }
+            }
+        }
+    }
+
+    /// Exact wire byte count written by [`Self::write_wire`].
+    pub(crate) fn wire_len(&self) -> usize {
+        let flat_meta = self.flat_meta_len();
+        let rle_meta = self.rle_stream_len();
+        let meta_len = flat_meta.min(rle_meta);
+        1 + size_of::<u32>() + meta_len + size_of::<u32>() + self.packed_wire_len as usize
     }
 
     pub(crate) fn write_wire(&self, out: &mut impl WireSink) {
+        let flat_meta = self.flat_meta_len();
+        let rle_meta = self.rle_stream_len();
+        let use_rle = rle_meta < flat_meta;
         if out.is_counting() {
-            out.skip_bytes(self.wire_len());
+            let meta_len = if use_rle { rle_meta } else { flat_meta };
+            out.skip_bytes(
+                1 + size_of::<u32>() + meta_len + size_of::<u32>() + self.packed_wire_len as usize,
+            );
             return;
         }
         let group_count = self.group_constant.len();
+        if use_rle {
+            out.push_byte(self.bit_width | RLE_GROUPS_FLAG);
+            out.write_u32_le(narrow(group_count));
+            self.write_rle_stream(out);
+            out.write_u32_le(self.packed_wire_len);
+            out.extend_bytes(&self.packed_data[..self.packed_wire_len as usize]);
+            return;
+        }
         let id_bytes = id_byte_width(usize::from(self.bit_width));
         if self.group_sparse_mask.is_empty() {
             self.write_wire_classic(group_count, id_bytes, out);
@@ -613,6 +686,12 @@ impl MiniBlockIds {
             shape.group_count(),
             "one table entry per 64-row group"
         );
+        let expected_rle = mini.rle_stream_len() < mini.flat_meta_len();
+        if parsed.is_rle() != expected_rle {
+            return Err(CodecError::CorruptBlock {
+                detail: "non-canonical mini-block RLE encoding",
+            });
+        }
         mini.validate_and_visit_groups(shape, &mut on_group)?;
         Ok(mini)
     }
@@ -679,58 +758,23 @@ impl MiniBlockIds {
         parsed: &ParsedMiniBlockWire<'_>,
         shape: MiniBlockShape,
     ) -> Result<GroupTablesBuilder, CodecError> {
-        let id_bytes = shape.id_bytes();
-        let width = shape.width();
-        let mut sparse_entries = parsed.sparse_raw.chunks_exact(id_bytes + 8);
         let mut tables = GroupTablesBuilder::new(
             shape.group_count(),
             parsed.has_sparse,
             parsed.has_packed_or_sparse,
         );
-        let mut constant_offset = 0usize;
-        let mut packed_offset = 0usize;
-        for group_index in 0..shape.group_count() {
-            match read_group_kind_tag(parsed.kind_bytes, group_index, parsed.has_sparse) {
-                GROUP_KIND_CONSTANT => {
-                    let id = read_constant_id(parsed.constant_raw, &mut constant_offset, shape)?;
-                    tables.push_constant(id);
-                }
-                GROUP_KIND_SPARSE => {
-                    let SparseEntry {
-                        base_id,
-                        exception_mask,
-                    } = SparseEntry::next(&mut sparse_entries, id_bytes);
-                    let exception_count = exception_mask.count_ones() as usize;
-                    tables.push_sparse(base_id, exception_mask, packed_offset_u32(packed_offset)?);
-                    packed_offset += check_packed_group_padding(
-                        parsed.raw_packed,
-                        packed_offset,
-                        exception_count,
-                        width,
-                    )?;
-                }
-                GROUP_KIND_PACKED => {
-                    tables.push_packed(packed_offset_u32(packed_offset)?);
-                    packed_offset += check_packed_group_padding(
-                        parsed.raw_packed,
-                        packed_offset,
-                        shape.group_row_count(group_index),
-                        width,
-                    )?;
-                }
-                _ => unreachable!("kind tags were validated above"),
+        let packed_offset = match parsed.layout {
+            ParsedWireLayout::Flat(flat) => read_wire_group_tables_flat(
+                flat,
+                parsed.raw_packed,
+                parsed.has_sparse,
+                shape,
+                &mut tables,
+            )?,
+            ParsedWireLayout::Rle { rle_raw } => {
+                read_wire_group_tables_rle(rle_raw, parsed.raw_packed, shape, &mut tables)?
             }
-        }
-        assert_eq!(
-            constant_offset,
-            parsed.constant_raw.len(),
-            "the prechecked constant section holds one id per Constant group"
-        );
-        assert_eq!(
-            sparse_entries.len(),
-            0,
-            "the prechecked sparse metadata holds one entry per Sparse group"
-        );
+        };
         if packed_offset != parsed.raw_packed.len() {
             return Err(CodecError::CorruptBlock {
                 detail: "mini-block packed groups do not cover the packed payload",
@@ -748,73 +792,21 @@ impl MiniBlockIds {
         id_count: usize,
         mut anchor_len: impl FnMut(usize) -> Result<u32, CodecError>,
     ) -> Result<u32, CodecError> {
-        const OVERFLOW: CodecError = CodecError::CorruptBlock {
-            detail: "WholeDictionary total uncompressed length overflow",
-        };
         let shape = MiniBlockShape::new(row_count, id_count);
         let ParsedMiniBlockWire {
             has_sparse,
-            kind_bytes,
-            constant_raw,
-            sparse_raw,
+            layout,
             raw_packed,
             ..
         } = parse_and_precheck_wire(reader, shape)?;
-        let id_bytes = shape.id_bytes();
-        let width = shape.width();
-        let mut sparse_entries = sparse_raw.chunks_exact(id_bytes + 8);
-
-        let mut total_bytes = 0u32;
-        let mut constant_position = 0usize;
-        let mut packed_offset = 0usize;
-        for group_index in 0..shape.group_count() {
-            let group_row_count = shape.group_row_count(group_index);
-            let tag = read_group_kind_tag(kind_bytes, group_index, has_sparse);
-            match tag {
-                GROUP_KIND_CONSTANT => {
-                    let id = read_constant_id(constant_raw, &mut constant_position, shape)?;
-                    let group_bytes = anchor_len(id as usize)?
-                        .checked_mul(narrow(group_row_count))
-                        .ok_or(OVERFLOW)?;
-                    total_bytes = total_bytes.checked_add(group_bytes).ok_or(OVERFLOW)?;
-                }
-                GROUP_KIND_SPARSE | GROUP_KIND_PACKED => {
-                    // A Sparse group adds its base id's rows, then sums its packed exceptions; a
-                    // Packed group sums all its rows.
-                    let (packed_ids, base_id) = if tag == GROUP_KIND_SPARSE {
-                        let SparseEntry {
-                            base_id,
-                            exception_mask,
-                        } = SparseEntry::next(&mut sparse_entries, id_bytes);
-                        let exception_count = exception_mask.count_ones() as usize;
-                        let base_bytes = anchor_len(base_id as usize)?
-                            .checked_mul(narrow(group_row_count - exception_count))
-                            .ok_or(OVERFLOW)?;
-                        total_bytes = total_bytes.checked_add(base_bytes).ok_or(OVERFLOW)?;
-                        (exception_count, Some(base_id as usize))
-                    } else {
-                        (group_row_count, None)
-                    };
-                    let packed_bytes = packed_group_bytes(packed_ids, width);
-                    let group_slice = &raw_packed[packed_offset..packed_offset + packed_bytes];
-                    packed_offset += packed_bytes;
-                    total_bytes = sum_packed_slice_lengths(
-                        group_slice,
-                        packed_ids,
-                        shape,
-                        base_id,
-                        total_bytes,
-                        &mut anchor_len,
-                    )?;
-                }
-                _ => unreachable!("kind tags were validated above"),
+        let (total_bytes, packed_offset) = match layout {
+            ParsedWireLayout::Flat(flat) => {
+                sum_wire_lengths_flat(flat, raw_packed, has_sparse, shape, &mut anchor_len)?
             }
-        }
-        assert_eq!(
-            constant_position,
-            constant_raw.len(),
-            "the prechecked constant section holds one id per Constant group"
-        );
+            ParsedWireLayout::Rle { rle_raw } => {
+                sum_wire_lengths_rle(rle_raw, raw_packed, shape, &mut anchor_len)?
+            }
+        };
         assert_eq!(
             packed_offset,
             raw_packed.len(),
@@ -1124,13 +1116,63 @@ enum GroupPlan {
     Sparse { base_id: u32, exception_mask: u64 },
 }
 
-struct ParsedMiniBlockWire<'a> {
-    has_sparse: bool,
+#[derive(Clone, Copy)]
+struct FlatWireSections<'a> {
     kind_bytes: &'a [u8],
     constant_raw: &'a [u8],
     sparse_raw: &'a [u8],
+}
+
+enum ParsedWireLayout<'a> {
+    Flat(FlatWireSections<'a>),
+    Rle { rle_raw: &'a [u8] },
+}
+
+struct ParsedMiniBlockWire<'a> {
+    has_sparse: bool,
+    layout: ParsedWireLayout<'a>,
     raw_packed: &'a [u8],
     has_packed_or_sparse: bool,
+}
+
+impl ParsedMiniBlockWire<'_> {
+    #[inline]
+    const fn is_rle(&self) -> bool {
+        matches!(self.layout, ParsedWireLayout::Rle { .. })
+    }
+}
+
+#[inline]
+fn write_rle_run_tag(tag_kind: u8, run_groups: usize, out: &mut impl WireSink) {
+    assert!(run_groups >= 1, "RLE group run must cover at least 1 group");
+    let shifted = tag_kind << 6;
+    if run_groups < 64 {
+        out.push_byte(shifted | narrow::<u8, _>(run_groups - 1));
+    } else {
+        out.push_byte(shifted | 0x3F);
+        out.write_varint_u32(narrow(run_groups - 64));
+    }
+}
+
+#[inline]
+fn read_rle_run_tag(reader: &mut WireReader<'_>) -> Result<(u8, usize), CodecError> {
+    let tag = reader.read_u8()?;
+    let tag_kind = tag >> 6;
+    if tag_kind > RLE_TAG_SPARSE {
+        return Err(CodecError::CorruptBlock {
+            detail: "mini-block RLE stream contains reserved tag 3",
+        });
+    }
+    let low = usize::from(tag & 0x3F);
+    let run_groups = if low < 63 {
+        low + 1
+    } else {
+        let extra = reader.read_varint_u32()? as usize;
+        64usize.checked_add(extra).ok_or(CodecError::CorruptBlock {
+            detail: "mini-block RLE run length overflow",
+        })?
+    };
+    Ok((tag_kind, run_groups))
 }
 
 /// What a mini-block array read from the wire must match: the block's row count and the number of
@@ -1228,7 +1270,13 @@ fn parse_and_precheck_wire<'a>(
 ) -> Result<ParsedMiniBlockWire<'a>, CodecError> {
     let raw_width = reader.read_u8()?;
     let has_sparse = (raw_width & SPARSE_MODE_FLAG) != 0;
-    let bit_width = raw_width & !SPARSE_MODE_FLAG;
+    let has_rle = (raw_width & RLE_GROUPS_FLAG) != 0;
+    if has_sparse && has_rle {
+        return Err(CodecError::CorruptBlock {
+            detail: "mini-block SPARSE_MODE_FLAG and RLE_GROUPS_FLAG cannot both be set",
+        });
+    }
+    let bit_width = raw_width & !(SPARSE_MODE_FLAG | RLE_GROUPS_FLAG);
     if bit_width != shape.bit_width {
         return Err(CodecError::CorruptBlock {
             detail: "mini-block bit_width does not match the anchor count",
@@ -1241,11 +1289,458 @@ fn parse_and_precheck_wire<'a>(
         });
     }
 
-    if has_sparse {
+    if has_rle {
+        parse_rle_wire(reader, shape)
+    } else if has_sparse {
         parse_sparse_wire(reader, shape)
     } else {
         parse_classic_wire(reader, shape)
     }
+}
+
+fn precheck_rle_packed_run(
+    run_groups: usize,
+    next_group: usize,
+    shape: MiniBlockShape,
+) -> Result<usize, CodecError> {
+    let width = shape.width();
+    if width == 0 {
+        return Err(CodecError::CorruptBlock {
+            detail: "packed mini-block group with zero bit_width",
+        });
+    }
+    let group_count = shape.group_count();
+    let last_is_partial = next_group == group_count;
+    let full_count = if last_is_partial {
+        run_groups - 1
+    } else {
+        run_groups
+    };
+    let full_bytes = full_count
+        .checked_mul(packed_group_bytes(MINI_BLOCK_ROWS, width))
+        .ok_or(CodecError::CorruptBlock {
+            detail: "mini-block packed size overflow",
+        })?;
+    let tail_bytes = if last_is_partial {
+        packed_group_bytes(shape.group_row_count(group_count - 1), width)
+    } else {
+        0
+    };
+    full_bytes
+        .checked_add(tail_bytes)
+        .ok_or(CodecError::CorruptBlock {
+            detail: "mini-block packed size overflow",
+        })
+}
+
+fn precheck_rle_sparse_run(
+    reader: &mut WireReader<'_>,
+    start_group: usize,
+    run_groups: usize,
+    shape: MiniBlockShape,
+) -> Result<(usize, usize), CodecError> {
+    let width = shape.width();
+    if width == 0 {
+        return Err(CodecError::CorruptBlock {
+            detail: "sparse mini-block mode with zero bit_width",
+        });
+    }
+    let id_bytes = shape.id_bytes();
+    let id_count = shape.id_count();
+    let mut run_packed = 0usize;
+    let mut run_savings = 0usize;
+    for offset in 0..run_groups {
+        let group_row_count = shape.group_row_count(start_group + offset);
+        let base_id = decode_le_id(reader.read_bytes(id_bytes)?);
+        let exception_mask = reader.read_u64_le()?;
+        if base_id == PACKED_GROUP || (base_id as usize) >= id_count {
+            return Err(CodecError::CorruptBlock {
+                detail: "mini-block sparse base ID out of anchor bounds",
+            });
+        }
+        if group_row_count < MINI_BLOCK_ROWS && (exception_mask >> group_row_count) != 0 {
+            return Err(CodecError::CorruptBlock {
+                detail: "mini-block sparse exc_mask has out-of-range lane bits",
+            });
+        }
+        let exception_count = exception_mask.count_ones() as usize;
+        if exception_count == 0 || exception_count >= group_row_count {
+            return Err(CodecError::CorruptBlock {
+                detail: "non-canonical mini-block sparse exception count",
+            });
+        }
+        let sparse_bytes = sparse_group_wire_len(exception_count, width, id_bytes);
+        let dense_bytes = packed_group_bytes(group_row_count, width);
+        if sparse_bytes >= dense_bytes {
+            return Err(CodecError::CorruptBlock {
+                detail: "non-canonical mini-block sparse group is not smaller than packed",
+            });
+        }
+        run_savings += dense_bytes - sparse_bytes;
+        run_packed = run_packed
+            .checked_add(packed_group_bytes(exception_count, width))
+            .ok_or(CodecError::CorruptBlock {
+                detail: "mini-block packed size overflow",
+            })?;
+    }
+    Ok((run_packed, run_savings))
+}
+
+#[derive(Default)]
+struct RlePrecheckCounts {
+    constant_groups: usize,
+    sparse_groups: usize,
+    packed_groups: usize,
+    expected_packed: usize,
+    total_sparse_savings: usize,
+}
+
+fn check_no_adjacent_rle_dup(
+    prev: &mut Option<(u8, u32)>,
+    cur: (u8, u32),
+) -> Result<(), CodecError> {
+    if *prev == Some(cur) {
+        return Err(CodecError::CorruptBlock {
+            detail: "non-canonical adjacent identical mini-block RLE runs",
+        });
+    }
+    *prev = Some(cur);
+    Ok(())
+}
+
+fn precheck_rle_stream(
+    reader: &mut WireReader<'_>,
+    shape: MiniBlockShape,
+) -> Result<RlePrecheckCounts, CodecError> {
+    let group_count = shape.group_count();
+    let id_bytes = shape.id_bytes();
+    let id_count = shape.id_count();
+    let mut counts = RlePrecheckCounts::default();
+    let mut group_index = 0usize;
+    let mut prev_run: Option<(u8, u32)> = None;
+
+    while group_index < group_count {
+        let (tag_kind, run_groups) = read_rle_run_tag(reader)?;
+        let next_group = group_index
+            .checked_add(run_groups)
+            .filter(|&n| n <= group_count)
+            .ok_or(CodecError::CorruptBlock {
+                detail: "mini-block RLE run exceeds group count",
+            })?;
+        match tag_kind {
+            RLE_TAG_CONSTANT => {
+                let id = decode_le_id(reader.read_bytes(id_bytes)?);
+                if id == PACKED_GROUP || (id as usize) >= id_count {
+                    return Err(CodecError::CorruptBlock {
+                        detail: "mini-block constant ID out of anchor bounds",
+                    });
+                }
+                check_no_adjacent_rle_dup(&mut prev_run, (RLE_TAG_CONSTANT, id))?;
+                counts.constant_groups += run_groups;
+            }
+            RLE_TAG_PACKED => {
+                check_no_adjacent_rle_dup(&mut prev_run, (RLE_TAG_PACKED, 0))?;
+                let run_bytes = precheck_rle_packed_run(run_groups, next_group, shape)?;
+                counts.expected_packed = counts.expected_packed.checked_add(run_bytes).ok_or(
+                    CodecError::CorruptBlock {
+                        detail: "mini-block packed size overflow",
+                    },
+                )?;
+                counts.packed_groups += run_groups;
+            }
+            RLE_TAG_SPARSE => {
+                check_no_adjacent_rle_dup(&mut prev_run, (RLE_TAG_SPARSE, 0))?;
+                let (run_packed, run_savings) =
+                    precheck_rle_sparse_run(reader, group_index, run_groups, shape)?;
+                counts.total_sparse_savings += run_savings;
+                counts.expected_packed = counts.expected_packed.checked_add(run_packed).ok_or(
+                    CodecError::CorruptBlock {
+                        detail: "mini-block packed size overflow",
+                    },
+                )?;
+                counts.sparse_groups += run_groups;
+            }
+            _ => unreachable!("read_rle_run_tag rejects tag 3"),
+        }
+        group_index = next_group;
+    }
+    Ok(counts)
+}
+
+fn parse_rle_wire<'a>(
+    reader: &mut WireReader<'a>,
+    shape: MiniBlockShape,
+) -> Result<ParsedMiniBlockWire<'a>, CodecError> {
+    let group_count = shape.group_count();
+    let id_bytes = shape.id_bytes();
+    let rle_start = reader.position();
+    let counts = precheck_rle_stream(reader, shape)?;
+
+    if counts.sparse_groups > 0
+        && counts.total_sparse_savings <= extra_kind_table_bytes(group_count)
+    {
+        return Err(CodecError::CorruptBlock {
+            detail: "non-canonical mini-block sparse layout does not save wire bytes",
+        });
+    }
+
+    let rle_raw = reader.slice_from(rle_start);
+    let flat_meta_len = if counts.sparse_groups > 0 {
+        group_count.div_ceil(4)
+            + counts.constant_groups * id_bytes
+            + counts.sparse_groups * (id_bytes + size_of::<u64>())
+    } else {
+        group_count.div_ceil(8) + counts.constant_groups * id_bytes
+    };
+    if rle_raw.len() >= flat_meta_len {
+        return Err(CodecError::CorruptBlock {
+            detail: "non-canonical mini-block RLE encoding does not save wire bytes",
+        });
+    }
+
+    let raw_packed = read_packed_payload(reader, counts.expected_packed)?;
+    Ok(ParsedMiniBlockWire {
+        has_sparse: counts.sparse_groups > 0,
+        layout: ParsedWireLayout::Rle { rle_raw },
+        raw_packed,
+        has_packed_or_sparse: counts.packed_groups > 0 || counts.sparse_groups > 0,
+    })
+}
+
+fn read_wire_group_tables_flat(
+    flat: FlatWireSections<'_>,
+    raw_packed: &[u8],
+    has_sparse: bool,
+    shape: MiniBlockShape,
+    tables: &mut GroupTablesBuilder,
+) -> Result<usize, CodecError> {
+    let id_bytes = shape.id_bytes();
+    let width = shape.width();
+    let mut sparse_entries = flat.sparse_raw.chunks_exact(id_bytes + 8);
+    let mut constant_offset = 0usize;
+    let mut packed_offset = 0usize;
+    for group_index in 0..shape.group_count() {
+        match read_group_kind_tag(flat.kind_bytes, group_index, has_sparse) {
+            GROUP_KIND_CONSTANT => {
+                let id = read_constant_id(flat.constant_raw, &mut constant_offset, shape)?;
+                tables.push_constant(id);
+            }
+            GROUP_KIND_SPARSE => {
+                let SparseEntry {
+                    base_id,
+                    exception_mask,
+                } = SparseEntry::next(&mut sparse_entries, id_bytes);
+                let exception_count = exception_mask.count_ones() as usize;
+                tables.push_sparse(base_id, exception_mask, packed_offset_u32(packed_offset)?);
+                packed_offset +=
+                    check_packed_group_padding(raw_packed, packed_offset, exception_count, width)?;
+            }
+            GROUP_KIND_PACKED => {
+                tables.push_packed(packed_offset_u32(packed_offset)?);
+                packed_offset += check_packed_group_padding(
+                    raw_packed,
+                    packed_offset,
+                    shape.group_row_count(group_index),
+                    width,
+                )?;
+            }
+            _ => unreachable!("kind tags were validated above"),
+        }
+    }
+    assert_eq!(constant_offset, flat.constant_raw.len());
+    assert_eq!(sparse_entries.len(), 0);
+    Ok(packed_offset)
+}
+
+fn read_wire_group_tables_rle(
+    rle_raw: &[u8],
+    raw_packed: &[u8],
+    shape: MiniBlockShape,
+    tables: &mut GroupTablesBuilder,
+) -> Result<usize, CodecError> {
+    let id_bytes = shape.id_bytes();
+    let width = shape.width();
+    let mut rle_reader = WireReader::new(rle_raw);
+    let mut group_index = 0usize;
+    let mut packed_offset = 0usize;
+    while group_index < shape.group_count() {
+        let (tag_kind, run_groups) = read_rle_run_tag(&mut rle_reader)?;
+        match tag_kind {
+            RLE_TAG_CONSTANT => {
+                let id = decode_le_id(rle_reader.read_bytes(id_bytes)?);
+                for _ in 0..run_groups {
+                    tables.push_constant(id);
+                }
+                group_index += run_groups;
+            }
+            RLE_TAG_PACKED => {
+                for _ in 0..run_groups {
+                    tables.push_packed(packed_offset_u32(packed_offset)?);
+                    packed_offset += check_packed_group_padding(
+                        raw_packed,
+                        packed_offset,
+                        shape.group_row_count(group_index),
+                        width,
+                    )?;
+                    group_index += 1;
+                }
+            }
+            RLE_TAG_SPARSE => {
+                for _ in 0..run_groups {
+                    let base_id = decode_le_id(rle_reader.read_bytes(id_bytes)?);
+                    let exception_mask = rle_reader.read_u64_le()?;
+                    let exception_count = exception_mask.count_ones() as usize;
+                    tables.push_sparse(base_id, exception_mask, packed_offset_u32(packed_offset)?);
+                    packed_offset += check_packed_group_padding(
+                        raw_packed,
+                        packed_offset,
+                        exception_count,
+                        width,
+                    )?;
+                    group_index += 1;
+                }
+            }
+            _ => unreachable!("RLE tags were validated in parse_rle_wire"),
+        }
+    }
+    assert_eq!(rle_reader.remaining(), 0);
+    Ok(packed_offset)
+}
+
+fn sum_wire_lengths_flat(
+    flat: FlatWireSections<'_>,
+    raw_packed: &[u8],
+    has_sparse: bool,
+    shape: MiniBlockShape,
+    anchor_len: &mut impl FnMut(usize) -> Result<u32, CodecError>,
+) -> Result<(u32, usize), CodecError> {
+    const OVERFLOW: CodecError = CodecError::CorruptBlock {
+        detail: "WholeDictionary total uncompressed length overflow",
+    };
+    let id_bytes = shape.id_bytes();
+    let width = shape.width();
+    let mut sparse_entries = flat.sparse_raw.chunks_exact(id_bytes + 8);
+    let mut constant_position = 0usize;
+    let mut total_bytes = 0u32;
+    let mut packed_offset = 0usize;
+    for group_index in 0..shape.group_count() {
+        let group_row_count = shape.group_row_count(group_index);
+        let tag = read_group_kind_tag(flat.kind_bytes, group_index, has_sparse);
+        match tag {
+            GROUP_KIND_CONSTANT => {
+                let id = read_constant_id(flat.constant_raw, &mut constant_position, shape)?;
+                let group_bytes = anchor_len(id as usize)?
+                    .checked_mul(narrow(group_row_count))
+                    .ok_or(OVERFLOW)?;
+                total_bytes = total_bytes.checked_add(group_bytes).ok_or(OVERFLOW)?;
+            }
+            GROUP_KIND_SPARSE | GROUP_KIND_PACKED => {
+                let (packed_ids, base_id) = if tag == GROUP_KIND_SPARSE {
+                    let SparseEntry {
+                        base_id,
+                        exception_mask,
+                    } = SparseEntry::next(&mut sparse_entries, id_bytes);
+                    let exception_count = exception_mask.count_ones() as usize;
+                    let base_bytes = anchor_len(base_id as usize)?
+                        .checked_mul(narrow(group_row_count - exception_count))
+                        .ok_or(OVERFLOW)?;
+                    total_bytes = total_bytes.checked_add(base_bytes).ok_or(OVERFLOW)?;
+                    (exception_count, Some(base_id as usize))
+                } else {
+                    (group_row_count, None)
+                };
+                let packed_bytes = packed_group_bytes(packed_ids, width);
+                let group_slice = &raw_packed[packed_offset..packed_offset + packed_bytes];
+                packed_offset += packed_bytes;
+                total_bytes = sum_packed_slice_lengths(
+                    group_slice,
+                    packed_ids,
+                    shape,
+                    base_id,
+                    total_bytes,
+                    anchor_len,
+                )?;
+            }
+            _ => unreachable!("kind tags were validated above"),
+        }
+    }
+    assert_eq!(constant_position, flat.constant_raw.len());
+    Ok((total_bytes, packed_offset))
+}
+
+fn sum_wire_lengths_rle(
+    rle_raw: &[u8],
+    raw_packed: &[u8],
+    shape: MiniBlockShape,
+    anchor_len: &mut impl FnMut(usize) -> Result<u32, CodecError>,
+) -> Result<(u32, usize), CodecError> {
+    const OVERFLOW: CodecError = CodecError::CorruptBlock {
+        detail: "WholeDictionary total uncompressed length overflow",
+    };
+    let total_groups = shape.group_count();
+    let (id_bytes, width) = (shape.id_bytes(), shape.width());
+    let mut rle_reader = WireReader::new(rle_raw);
+    let (mut group_index, mut total_bytes, mut packed_offset) = (0usize, 0u32, 0usize);
+    while group_index < total_groups {
+        let (tag_kind, run_groups) = read_rle_run_tag(&mut rle_reader)?;
+        match tag_kind {
+            RLE_TAG_CONSTANT => {
+                let id = decode_le_id(rle_reader.read_bytes(id_bytes)?);
+                let run_rows = if group_index + run_groups < total_groups {
+                    run_groups * MINI_BLOCK_ROWS
+                } else {
+                    (run_groups - 1) * MINI_BLOCK_ROWS + shape.group_row_count(total_groups - 1)
+                };
+                let run_bytes = anchor_len(id as usize)?
+                    .checked_mul(narrow(run_rows))
+                    .ok_or(OVERFLOW)?;
+                total_bytes = total_bytes.checked_add(run_bytes).ok_or(OVERFLOW)?;
+                group_index += run_groups;
+            }
+            RLE_TAG_PACKED => {
+                for _ in 0..run_groups {
+                    let rows = shape.group_row_count(group_index);
+                    let bytes = packed_group_bytes(rows, width);
+                    let slice = &raw_packed[packed_offset..packed_offset + bytes];
+                    packed_offset += bytes;
+                    total_bytes = sum_packed_slice_lengths(
+                        slice,
+                        rows,
+                        shape,
+                        None,
+                        total_bytes,
+                        anchor_len,
+                    )?;
+                    group_index += 1;
+                }
+            }
+            RLE_TAG_SPARSE => {
+                for _ in 0..run_groups {
+                    let rows = shape.group_row_count(group_index);
+                    let base_id = decode_le_id(rle_reader.read_bytes(id_bytes)?);
+                    let exc_count = rle_reader.read_u64_le()?.count_ones() as usize;
+                    let base_bytes = anchor_len(base_id as usize)?
+                        .checked_mul(narrow(rows - exc_count))
+                        .ok_or(OVERFLOW)?;
+                    total_bytes = total_bytes.checked_add(base_bytes).ok_or(OVERFLOW)?;
+                    let bytes = packed_group_bytes(exc_count, width);
+                    let slice = &raw_packed[packed_offset..packed_offset + bytes];
+                    packed_offset += bytes;
+                    total_bytes = sum_packed_slice_lengths(
+                        slice,
+                        exc_count,
+                        shape,
+                        Some(base_id as usize),
+                        total_bytes,
+                        anchor_len,
+                    )?;
+                    group_index += 1;
+                }
+            }
+            _ => unreachable!("RLE tags were validated in parse_rle_wire"),
+        }
+    }
+    Ok((total_bytes, packed_offset))
 }
 
 fn parse_classic_wire<'a>(
@@ -1302,9 +1797,11 @@ fn parse_classic_wire<'a>(
 
     Ok(ParsedMiniBlockWire {
         has_sparse: false,
-        kind_bytes: constant_bitmap,
-        constant_raw,
-        sparse_raw: &[],
+        layout: ParsedWireLayout::Flat(FlatWireSections {
+            kind_bytes: constant_bitmap,
+            constant_raw,
+            sparse_raw: &[],
+        }),
         raw_packed,
         has_packed_or_sparse: packed_group_count > 0,
     })
@@ -1370,9 +1867,11 @@ fn parse_sparse_wire<'a>(
 
     Ok(ParsedMiniBlockWire {
         has_sparse: true,
-        kind_bytes,
-        constant_raw,
-        sparse_raw,
+        layout: ParsedWireLayout::Flat(FlatWireSections {
+            kind_bytes,
+            constant_raw,
+            sparse_raw,
+        }),
         raw_packed,
         has_packed_or_sparse: packed_group_count > 0 || sparse_group_count > 0,
     })
@@ -2105,5 +2604,95 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn mini_block_constant_run_rle_roundtrip() {
+        // 1. All-constant 65,536 rows -> RLE_GROUPS_FLAG, collapses to 13 bytes!
+        let all_const = vec![3u32; 65_536];
+        let mini = MiniBlockIds::encode(&all_const, 16).expect("encode");
+        let mut wire = Vec::new();
+        mini.write_wire(&mut wire);
+        assert_ne!(wire[0] & RLE_GROUPS_FLAG, 0);
+        assert_eq!(wire.len(), 13);
+        let decoded =
+            MiniBlockIds::read_wire(&mut WireReader::new(&wire), 65_536, 16).expect("read");
+        assert_eq!(decoded.get(0), 3);
+        assert_eq!(decoded.get(65_535), 3);
+        let trusted = MiniBlockIds::read_wire_trusted(&mut WireReader::new(&wire), 65_536, 16)
+            .expect("trusted");
+        assert_eq!(trusted.get(12_345), 3);
+        let summed =
+            MiniBlockIds::sum_wire_lengths(&mut WireReader::new(&wire), 65_536, 16, |id| {
+                Ok(narrow::<u32, _>(id) + 10)
+            })
+            .expect("sum");
+        assert_eq!(summed, 65_536 * 13);
+
+        // 2. Single constant group stays flat (tie goes to classic).
+        let single = vec![2u32; 64];
+        let single_mini = MiniBlockIds::encode(&single, 16).expect("encode");
+        let mut single_wire = Vec::new();
+        single_mini.write_wire(&mut single_wire);
+        assert_eq!(single_wire[0] & RLE_GROUPS_FLAG, 0);
+
+        // 3. Mixed constant runs + packed groups + sparse groups + partial final group.
+        let total = 64 * 100 + 27;
+        let mut mixed = vec![0u32; total];
+        mixed[..64 * 40].fill(5);
+        for (i, slot) in mixed[64 * 40..64 * 42].iter_mut().enumerate() {
+            *slot = (narrow::<u32, _>(i) * 13) % 1000;
+        }
+        mixed[64 * 42..64 * 45].fill(7);
+        for g in 42..45 {
+            mixed[g * 64 + 3] = 888;
+            mixed[g * 64 + 51] = 999;
+        }
+        mixed[64 * 45..].fill(11);
+
+        let mixed_mini = MiniBlockIds::encode(&mixed, 1000).expect("encode");
+        let mut mixed_wire = Vec::new();
+        mixed_mini.write_wire(&mut mixed_wire);
+        assert_ne!(mixed_wire[0] & RLE_GROUPS_FLAG, 0);
+        assert_eq!(mixed_mini.wire_len(), mixed_wire.len());
+        let dec =
+            MiniBlockIds::read_wire(&mut WireReader::new(&mixed_wire), total, 1000).expect("read");
+        assert_groups_unpack_to(&dec, &mixed);
+        let expected_sum: u32 = mixed.iter().map(|&id| id + 1).sum();
+        let got_sum =
+            MiniBlockIds::sum_wire_lengths(&mut WireReader::new(&mixed_wire), total, 1000, |id| {
+                Ok(narrow::<u32, _>(id) + 1)
+            })
+            .expect("sum");
+        assert_eq!(got_sum, expected_sum);
+    }
+
+    #[test]
+    fn mini_block_constant_run_rle_rejects_malformed() {
+        let both_flags = [4 | SPARSE_MODE_FLAG | RLE_GROUPS_FLAG, 1, 0, 0, 0];
+        assert!(matches!(
+            MiniBlockIds::read_wire(&mut WireReader::new(&both_flags), 64, 16),
+            Err(CodecError::CorruptBlock { .. })
+        ));
+        let bad_tag = [4 | RLE_GROUPS_FLAG, 10, 0, 0, 0, 0xC0];
+        assert!(matches!(
+            MiniBlockIds::read_wire(&mut WireReader::new(&bad_tag), 640, 16),
+            Err(CodecError::CorruptBlock { .. })
+        ));
+        let over_run = [4 | RLE_GROUPS_FLAG, 10, 0, 0, 0, 10, 0, 0, 0, 0, 0];
+        assert!(matches!(
+            MiniBlockIds::read_wire(&mut WireReader::new(&over_run), 640, 16),
+            Err(CodecError::CorruptBlock { .. })
+        ));
+        let adj_dup = [4 | RLE_GROUPS_FLAG, 10, 0, 0, 0, 4, 0, 4, 0, 0, 0, 0, 0];
+        assert!(matches!(
+            MiniBlockIds::read_wire(&mut WireReader::new(&adj_dup), 640, 16),
+            Err(CodecError::CorruptBlock { .. })
+        ));
+        let oob_id = [4 | RLE_GROUPS_FLAG, 10, 0, 0, 0, 9, 16, 0, 0, 0, 0];
+        assert!(matches!(
+            MiniBlockIds::read_wire(&mut WireReader::new(&oob_id), 640, 16),
+            Err(CodecError::CorruptBlock { .. })
+        ));
     }
 }
