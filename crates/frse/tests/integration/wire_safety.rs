@@ -1514,3 +1514,69 @@ fn front_coded_whole_dictionary_roundtrip_and_wire_safety() {
         Err(CodecError::LimitExceeded { .. })
     ));
 }
+
+#[test]
+fn front_coded_inline_copy_length_tiers_and_restart_points() {
+    // Exercise every inline-copy length tier in `copy_inline_padded` (0-len restart prefix,
+    // 1..=16 padded & unpadded tail, 17..=32, 33..=64, 65..=256, and >256 bytes) across both
+    // trusted and untrusted loads and repeated TLS scratch reuse.
+    let prefix_20 = "a".repeat(20);
+    let prefix_48 = "b".repeat(48);
+    let prefix_120 = "c".repeat(120);
+    let prefix_300 = "d".repeat(300);
+    let long_suffix_300 = "z".repeat(300);
+
+    let dict: Vec<String> = vec![
+        // Restart point (prefix 0) + tiny suffix
+        "!".to_string(),
+        // Short prefix (<= 16) + various suffix tiers
+        format!("{prefix_20}0"),
+        format!("{prefix_20}1_suffix_10b"),
+        format!("{prefix_20}2_{}", "x".repeat(24)),
+        format!("{prefix_20}3_{}", "y".repeat(50)),
+        format!("{prefix_20}4_{}", "w".repeat(140)),
+        format!("{prefix_20}5_{long_suffix_300}"),
+        // 0-len prefix restart to `b` + 33..=64 prefix tier
+        format!("{prefix_48}a"),
+        format!("{prefix_48}bcdefghijklm"),
+        // 0-len prefix restart to `c` + 65..=256 prefix tier
+        format!("{prefix_120}a"),
+        format!("{prefix_120}b_{}", "m".repeat(80)),
+        // 0-len prefix restart to `d` + >256 prefix tier + 1-byte final suffix (unpadded tail)
+        format!("{prefix_300}a"),
+        format!("{prefix_300}b"),
+    ];
+    let rows: Vec<&[u8]> = (0..512).map(|i| dict[i % dict.len()].as_bytes()).collect();
+    let block = FrseCodec::default().encode(&rows).unwrap();
+    assert_eq!(block.anchor_mode(), AnchorMode::WholeDictionary);
+    let wire = block.to_bytes();
+    assert_ne!(
+        wire[6] & 0x04,
+        0,
+        "expected EXT_ANCHOR_FRONT_CODED on tiered-prefix WholeDictionary"
+    );
+
+    let opts = ReadOptions::default();
+    // Load twice each (trusted + untrusted) to exercise warm TLS scratch reuse.
+    for _ in 0..2 {
+        for loaded in [
+            FrseBlock::from_bytes(&wire, &opts).unwrap(),
+            FrseBlock::from_bytes_trusted(&wire, &opts).unwrap(),
+        ] {
+            let wd = loaded.as_whole_dictionary().unwrap();
+            assert_eq!(wd.dictionary_count() as usize, dict.len());
+            let dict_data = wd.dictionary_data();
+            let dict_offsets = wd.dictionary_offsets();
+            for (idx, want) in dict.iter().enumerate() {
+                let got = &dict_data[dict_offsets[idx] as usize..dict_offsets[idx + 1] as usize];
+                assert_eq!(got, want.as_bytes());
+            }
+            let mut out = Vec::new();
+            let mut offs = Vec::new();
+            loaded.decode().all(&mut out, &mut offs);
+            for (idx, want) in rows.iter().enumerate() {
+                assert_eq!(&out[offs[idx] as usize..offs[idx + 1] as usize], *want);
+            }
+        }
+    }
+}

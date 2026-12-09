@@ -12,7 +12,7 @@ use std::ops::{Range, RangeInclusive};
 
 use crate::errors::CodecError;
 use crate::util::bitmap::BYTE_BIT_MASK;
-use crate::util::{f64_to_usize, narrow, u64_to_usize};
+use crate::util::{f64_to_usize, low_u32, narrow, u64_to_usize};
 
 /// Number of integers per packed FOR mini-block group (`64`, matching `MINI_BLOCK_ROWS` and
 /// `BITMAP_WORD_BITS`).
@@ -1210,52 +1210,135 @@ fn unpack_deltas_checked(
             detail: "packed integer group has non-zero padding bits",
         });
     }
-    let mut has_zero = false;
-    let mut delta_max = 0u32;
+    let out = &mut deltas[..count];
     match bit_width {
+        1 => unpack_deltas_1bit(packed, out),
+        2 => unpack_deltas_2bit(packed, out),
+        3 => unpack_deltas_octet::<3>(packed, out),
+        4 => unpack_deltas_4bit(packed, out),
+        5 => unpack_deltas_octet::<5>(packed, out),
+        6 => unpack_deltas_octet::<6>(packed, out),
+        7 => unpack_deltas_octet::<7>(packed, out),
         8 => {
-            for (target, &byte) in deltas[..count].iter_mut().zip(packed.iter()) {
-                let delta = u32::from(byte);
-                has_zero |= delta == 0;
-                delta_max = delta_max.max(delta);
-                *target = delta;
+            for (target, &byte) in out.iter_mut().zip(packed.iter()) {
+                *target = u32::from(byte);
             }
         }
         16 => {
-            for (target, chunk) in deltas[..count]
-                .iter_mut()
-                .zip(packed.as_chunks::<2>().0.iter())
-            {
-                let delta = u32::from(u16::from_le_bytes(*chunk));
-                has_zero |= delta == 0;
-                delta_max = delta_max.max(delta);
-                *target = delta;
+            for (target, chunk) in out.iter_mut().zip(packed.as_chunks::<2>().0.iter()) {
+                *target = u32::from(u16::from_le_bytes(*chunk));
             }
         }
         32 => {
-            for (target, chunk) in deltas[..count]
-                .iter_mut()
-                .zip(packed.as_chunks::<4>().0.iter())
-            {
-                let delta = u32::from_le_bytes(*chunk);
-                has_zero |= delta == 0;
-                delta_max = delta_max.max(delta);
-                *target = delta;
+            for (target, chunk) in out.iter_mut().zip(packed.as_chunks::<4>().0.iter()) {
+                *target = u32::from_le_bytes(*chunk);
             }
         }
-        _ => {
-            return Ok(unpack_deltas_bit_packed(
-                packed,
-                bit_width,
-                &mut deltas[..count],
-            ));
-        }
+        _ => unpack_deltas_bit_packed(packed, bit_width, out),
     }
-    Ok((has_zero, delta_max))
+    let mut delta_min = u32::MAX;
+    let mut delta_max = 0u32;
+    for &delta in out.iter() {
+        delta_min = delta_min.min(delta);
+        delta_max = delta_max.max(delta);
+    }
+    Ok((delta_min == 0, delta_max))
 }
 
 #[inline]
-fn unpack_deltas_bit_packed(packed: &[u8], bit_width: u8, deltas: &mut [u32]) -> (bool, u32) {
+fn unpack_deltas_1bit(packed: &[u8], out: &mut [u32]) {
+    let (chunks, tail) = out.as_chunks_mut::<8>();
+    for (chunk, &byte) in chunks.iter_mut().zip(packed.iter()) {
+        chunk[0] = u32::from(byte & 1);
+        chunk[1] = u32::from((byte >> 1) & 1);
+        chunk[2] = u32::from((byte >> 2) & 1);
+        chunk[3] = u32::from((byte >> 3) & 1);
+        chunk[4] = u32::from((byte >> 4) & 1);
+        chunk[5] = u32::from((byte >> 5) & 1);
+        chunk[6] = u32::from((byte >> 6) & 1);
+        chunk[7] = u32::from(byte >> 7);
+    }
+    if !tail.is_empty() {
+        let mut byte = packed[chunks.len()];
+        for slot in tail {
+            *slot = u32::from(byte & 1);
+            byte >>= 1;
+        }
+    }
+}
+
+#[inline]
+fn unpack_deltas_2bit(packed: &[u8], out: &mut [u32]) {
+    let (chunks, tail) = out.as_chunks_mut::<4>();
+    for (chunk, &byte) in chunks.iter_mut().zip(packed.iter()) {
+        chunk[0] = u32::from(byte & 0x03);
+        chunk[1] = u32::from((byte >> 2) & 0x03);
+        chunk[2] = u32::from((byte >> 4) & 0x03);
+        chunk[3] = u32::from(byte >> 6);
+    }
+    if !tail.is_empty() {
+        let mut byte = packed[chunks.len()];
+        for slot in tail {
+            *slot = u32::from(byte & 0x03);
+            byte >>= 2;
+        }
+    }
+}
+
+#[inline]
+fn unpack_deltas_4bit(packed: &[u8], out: &mut [u32]) {
+    let (chunks, tail) = out.as_chunks_mut::<2>();
+    for (chunk, &byte) in chunks.iter_mut().zip(packed.iter()) {
+        chunk[0] = u32::from(byte & 0x0F);
+        chunk[1] = u32::from(byte >> 4);
+    }
+    if let [last] = tail {
+        *last = u32::from(packed[chunks.len()] & 0x0F);
+    }
+}
+
+/// Unpack `out.len()` (`<= 64`) `W`-bit deltas (`W` in `{3, 5, 6, 7}`) eight lanes per 64-bit load.
+#[inline]
+fn unpack_deltas_octet<const W: usize>(packed: &[u8], out: &mut [u32]) {
+    const {
+        assert!(W >= 1 && W <= 7, "octet unpack handles 1..=7 bit widths");
+    }
+    let mask = (1u64 << W) - 1;
+    let mut padded = [0u8; PACKED_GROUP_SIZE];
+    padded[..packed.len()].copy_from_slice(packed);
+    let (chunks, tail) = out.as_chunks_mut::<8>();
+    for (octet_idx, chunk) in chunks.iter_mut().enumerate() {
+        let byte_offset = octet_idx * W;
+        let word = u64::from_le_bytes(
+            *padded[byte_offset..]
+                .first_chunk::<8>()
+                .expect("count <= 64 and W <= 7 keeps every octet + 8 bytes within 64B"),
+        );
+        chunk[0] = low_u32(word & mask);
+        chunk[1] = low_u32((word >> W) & mask);
+        chunk[2] = low_u32((word >> (W * 2)) & mask);
+        chunk[3] = low_u32((word >> (W * 3)) & mask);
+        chunk[4] = low_u32((word >> (W * 4)) & mask);
+        chunk[5] = low_u32((word >> (W * 5)) & mask);
+        chunk[6] = low_u32((word >> (W * 6)) & mask);
+        chunk[7] = low_u32((word >> (W * 7)) & mask);
+    }
+    if !tail.is_empty() {
+        let byte_offset = chunks.len() * W;
+        let mut word = u64::from_le_bytes(
+            *padded[byte_offset..]
+                .first_chunk::<8>()
+                .expect("tail octet + 8 bytes fits within 64B"),
+        );
+        for slot in tail {
+            *slot = low_u32(word & mask);
+            word >>= W;
+        }
+    }
+}
+
+#[inline]
+fn unpack_deltas_bit_packed(packed: &[u8], bit_width: u8, deltas: &mut [u32]) {
     let bit_width_usize = usize::from(bit_width);
     let mask = (1u64 << u32::from(bit_width)) - 1;
     let tail_start = packed.len().saturating_sub(8);
@@ -1263,8 +1346,6 @@ fn unpack_deltas_bit_packed(packed: &[u8], bit_width: u8, deltas: &mut [u32]) ->
     let tail_slice = &packed[tail_start..];
     tail_bytes[..tail_slice.len()].copy_from_slice(tail_slice);
     let tail_word = u64::from_le_bytes(tail_bytes);
-    let mut has_zero = false;
-    let mut delta_max = 0u32;
     let mut bit_pos = 0usize;
     for target in deltas {
         let byte_index = bit_pos >> 3;
@@ -1280,11 +1361,8 @@ fn unpack_deltas_bit_packed(packed: &[u8], bit_width: u8, deltas: &mut [u32]) ->
             narrow((tail_word >> rel_shift) & mask)
         };
         bit_pos += bit_width_usize;
-        has_zero |= delta == 0;
-        delta_max = delta_max.max(delta);
         *target = delta;
     }
-    (has_zero, delta_max)
 }
 
 /// Check a packed group's widest delta `delta_max`: it must use the top bit of `bit_width`
@@ -1690,16 +1768,28 @@ pub(crate) fn read_packed_u16_slice(
     Ok(values)
 }
 
+/// Read `count` `PackedU32` values into `out` (replacing its contents), validating bounds and
+/// canonical group encoding.
+pub(crate) fn read_packed_u32_into(
+    reader: &mut WireReader<'_>,
+    count: usize,
+    out: &mut Vec<u32>,
+) -> Result<(), CodecError> {
+    let raw = borrow_packed_groups_raw(reader, count, PackedWidth::U32)?;
+    out.clear();
+    out.reserve(count);
+    for_each_packed_group(raw, count, PackedWidth::U32, |group| {
+        out.extend_from_slice(group);
+    })
+}
+
 /// Read `count` `PackedU32` values, validating bounds and canonical group encoding.
 pub(crate) fn read_packed_u32_slice(
     reader: &mut WireReader<'_>,
     count: usize,
 ) -> Result<Vec<u32>, CodecError> {
-    let raw = borrow_packed_groups_raw(reader, count, PackedWidth::U32)?;
-    let mut values = Vec::with_capacity(count);
-    for_each_packed_group(raw, count, PackedWidth::U32, |group| {
-        values.extend_from_slice(group);
-    })?;
+    let mut values = Vec::new();
+    read_packed_u32_into(reader, count, &mut values)?;
     Ok(values)
 }
 
@@ -2310,5 +2400,38 @@ mod tests {
             read_packed_u32_slice(&mut WireReader::new(&overlong_varint), 640),
             Err(CodecError::CorruptBlock { .. })
         ));
+    }
+
+    #[test]
+    fn unpack_deltas_all_bit_widths_and_partial_group_lengths() {
+        const LENGTHS: [usize; 13] = [1, 2, 3, 4, 7, 8, 9, 15, 16, 31, 32, 63, 64];
+        let mut reused = Vec::new();
+        for bit_width in 1u32..=32 {
+            let delta_max = if bit_width == 32 {
+                u32::MAX
+            } else {
+                (1u32 << bit_width) - 1
+            };
+            let base = if bit_width == 32 { 0 } else { 5 };
+            for &len in &LENGTHS {
+                if len == 1 {
+                    continue;
+                }
+                let values: Vec<u32> = (0..len)
+                    .map(|i| match i {
+                        0 => base,
+                        1 => base + delta_max,
+                        _ => base + (narrow::<u32, _>(i).wrapping_mul(2_654_435_761) & delta_max),
+                    })
+                    .collect();
+                let mut wire = Vec::new();
+                write_packed_u32_slice(&values, &mut wire);
+                let mut reader = WireReader::new(&wire);
+                read_packed_u32_into(&mut reader, values.len(), &mut reused)
+                    .expect("read_packed_u32_into");
+                assert_eq!(reused, values, "bw={bit_width} len={len}");
+                assert!(reader.finish().is_ok());
+            }
+        }
     }
 }

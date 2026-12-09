@@ -43,6 +43,10 @@ pub(crate) struct QueryScratch {
     pub(crate) nfa_mask: Cell<Vec<u64>>,
     /// One fast-skip start flag per symbol of a `CONTAINS` NFA (`0` = no-op from state 0).
     pub(crate) nfa_start: Cell<Vec<u8>>,
+    /// Unpacked LCP lengths for front-coded `WholeDictionary` anchor reconstruction.
+    pub(crate) front_code_lcp: Cell<Vec<u32>>,
+    /// Symbol-decompressed suffix bytes for front-coded `WholeDictionary` anchor reconstruction.
+    pub(crate) front_code_suffixes: Cell<Vec<u8>>,
 }
 
 impl QueryScratch {
@@ -60,6 +64,8 @@ impl QueryScratch {
             anchor_end: Cell::new(Vec::new()),
             nfa_mask: Cell::new(Vec::new()),
             nfa_start: Cell::new(Vec::new()),
+            front_code_lcp: Cell::new(Vec::new()),
+            front_code_suffixes: Cell::new(Vec::new()),
         }
     }
 
@@ -78,6 +84,8 @@ impl QueryScratch {
             anchor_end,
             nfa_mask,
             nfa_start,
+            front_code_lcp,
+            front_code_suffixes,
         } = self;
         drop(row.take());
         drop(pair_row.take());
@@ -91,6 +99,8 @@ impl QueryScratch {
         drop(anchor_end.take());
         drop(nfa_mask.take());
         drop(nfa_start.take());
+        drop(front_code_lcp.take());
+        drop(front_code_suffixes.take());
     }
 }
 

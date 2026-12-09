@@ -32,9 +32,10 @@ use crate::util::bitmap::{
 };
 use crate::util::bytes::lcp_len;
 use crate::util::crc32c::crc32c;
+use crate::util::scratch::with_query_scratch;
 use crate::util::wire::{
     BorrowedPackedU32, CountingSink, WireReader, WireSink, read_packed_u16_slice,
-    read_packed_u32_lens, read_packed_u32_slice, write_packed_u16_slice, write_packed_u32_lens,
+    read_packed_u32_into, read_packed_u32_lens, write_packed_u16_slice, write_packed_u32_lens,
     write_packed_u32_slice,
 };
 use crate::util::{narrow, u64_to_usize};
@@ -1874,25 +1875,42 @@ fn read_front_coded_anchor_table<S: IntegrityChecked>(
             detail: "decoded size exceeds ReadOptions::decoded_bytes_max",
         });
     }
-    let lcp_lens = read_packed_u32_slice(reader, anchor_count - 1)?;
-    let total_suffix_bytes = read_front_coded_anchor_table_suffix_bytes(&byte_offsets, &lcp_lens)?;
-    // `total_suffix_bytes <= raw_anchor_bytes <= decoded_bytes_max`, so the payload reader's own
-    // limit check cannot fire here.
     let wire_compressed = matches!(payload, AnchorPayload::SymbolCompressed(_));
-    let suffixes =
-        read_anchor_payload::<S>(reader, payload, total_suffix_bytes, 0, decoded_bytes_max)?;
-
     let padded = raw_anchor_bytes
         .checked_add(DECODE_BUFFER_PADDING as usize)
         .ok_or(CodecError::CorruptBlock {
             detail: "anchor table length overflow",
         })?;
-    let mut data = vec![0u8; padded];
-    let len_max = read_front_coded_anchor_table_rebuild::<S>(
-        &mut data[..raw_anchor_bytes],
-        &byte_offsets,
-        &lcp_lens,
-        &suffixes[..total_suffix_bytes],
+
+    let (data, len_max) = with_query_scratch(
+        |scratch| &scratch.front_code_lcp,
+        |lcp_lens| {
+            read_packed_u32_into(reader, anchor_count - 1, lcp_lens)?;
+            let total_suffix_bytes =
+                read_front_coded_anchor_table_suffix_bytes(&byte_offsets, lcp_lens)?;
+            with_query_scratch(
+                |scratch| &scratch.front_code_suffixes,
+                |suffix_scratch| {
+                    let suffixes = read_anchor_payload_into::<S>(
+                        reader,
+                        payload,
+                        total_suffix_bytes,
+                        suffix_scratch,
+                    )?;
+                    let mut data = vec![0u8; padded];
+                    let len_max = read_front_coded_anchor_table_rebuild::<S>(
+                        &mut data,
+                        raw_anchor_bytes,
+                        &byte_offsets,
+                        lcp_lens,
+                        suffixes,
+                        total_suffix_bytes,
+                    )?;
+                    data[raw_anchor_bytes..].fill(0);
+                    Ok::<_, CodecError>((data, len_max))
+                },
+            )
+        },
     )?;
 
     Ok(AnchorTable::new_sorted(
@@ -1918,11 +1936,14 @@ fn read_front_coded_anchor_table_suffix_bytes(
         byte_offsets.len(),
         "one LCP per adjacent anchor pair"
     );
-    let mut total_suffix_bytes = byte_offsets[1] as usize;
-    for anchor_id in 1..byte_offsets.len() - 1 {
-        let previous_len = (byte_offsets[anchor_id] - byte_offsets[anchor_id - 1]) as usize;
-        let current_len = (byte_offsets[anchor_id + 1] - byte_offsets[anchor_id]) as usize;
-        let shared = lcp_lens[anchor_id - 1] as usize;
+    let mut previous_start = 0usize;
+    let mut previous_end = byte_offsets[1] as usize;
+    let mut total_suffix_bytes = previous_end;
+    for (&current_end_u32, &shared_u32) in byte_offsets[2..].iter().zip(lcp_lens.iter()) {
+        let current_end = current_end_u32 as usize;
+        let previous_len = previous_end - previous_start;
+        let current_len = current_end - previous_end;
+        let shared = shared_u32 as usize;
         if shared > previous_len.min(current_len) {
             return Err(CodecError::CorruptBlock {
                 detail: "front-coded anchor LCP exceeds anchor length",
@@ -1933,34 +1954,114 @@ fn read_front_coded_anchor_table_suffix_bytes(
                 detail: "front-coded anchor suffix length overflow",
             },
         )?;
+        previous_start = previous_end;
+        previous_end = current_end;
     }
     Ok(total_suffix_bytes)
 }
 
-/// Rebuild the flat anchor bytes into pre-sized `data` from `suffixes`, checking canonical strict
-/// order and exact LCPs in `O(1)` per anchor on untrusted loads. Returns the longest anchor's
-/// length.
+/// Copy `len` bytes from `src` into `dst` (which must have at least `len.max(16)` bytes available)
+/// using inline 16/32-byte fixed-size copies so short prefixes and suffixes never call into libc
+/// `memmove`.
+///
+/// May overwrite up to `16 - len` slack bytes past `dst[..len]` when `len < 16` and `src.len() >= 16`.
+#[inline(always)]
+fn copy_inline_padded(src: &[u8], len: usize, dst: &mut [u8]) {
+    if len == 0 {
+        return;
+    }
+    if len <= 16 {
+        if let (Some(s), Some(d)) = (src.first_chunk::<16>(), dst.first_chunk_mut::<16>()) {
+            *d = *s;
+            return;
+        }
+        let mut off = 0usize;
+        if len >= 8 {
+            dst[..8].copy_from_slice(&src[..8]);
+            off = 8;
+        }
+        if len - off >= 4 {
+            dst[off..off + 4].copy_from_slice(&src[off..off + 4]);
+            off += 4;
+        }
+        while off < len {
+            dst[off] = src[off];
+            off += 1;
+        }
+        return;
+    }
+    if len <= 32 {
+        *dst.first_chunk_mut::<16>()
+            .expect("dst has at least len >= 17 bytes") = *src
+            .first_chunk::<16>()
+            .expect("src has at least len >= 17 bytes");
+        *dst[..len]
+            .last_chunk_mut::<16>()
+            .expect("dst[..len] has at least 16 bytes") = *src[..len]
+            .last_chunk::<16>()
+            .expect("src[..len] has at least 16 bytes");
+        return;
+    }
+    if len <= 64 {
+        *dst.first_chunk_mut::<32>()
+            .expect("dst has at least len >= 33 bytes") = *src
+            .first_chunk::<32>()
+            .expect("src has at least len >= 33 bytes");
+        *dst[..len]
+            .last_chunk_mut::<32>()
+            .expect("dst[..len] has at least 32 bytes") = *src[..len]
+            .last_chunk::<32>()
+            .expect("src[..len] has at least 32 bytes");
+        return;
+    }
+    if len > 256 {
+        dst[..len].copy_from_slice(&src[..len]);
+        return;
+    }
+    let (dst_chunks, _) = dst[..len].as_chunks_mut::<32>();
+    let (src_chunks, _) = src[..len].as_chunks::<32>();
+    for (d, s) in dst_chunks.iter_mut().zip(src_chunks.iter()) {
+        *d = *s;
+    }
+    *dst[..len]
+        .last_chunk_mut::<32>()
+        .expect("dst[..len] has at least 65 bytes") = *src[..len]
+        .last_chunk::<32>()
+        .expect("src[..len] has at least 65 bytes");
+}
+
+/// Rebuild the flat anchor bytes into pre-sized `data` (which carries `+DECODE_BUFFER_PADDING`
+/// slack bytes past `raw_anchor_bytes`) from `suffixes`, checking canonical strict order and exact
+/// LCPs in `O(1)` per anchor on untrusted loads. Returns the longest anchor's length.
 fn read_front_coded_anchor_table_rebuild<S: IntegrityChecked>(
     data: &mut [u8],
+    raw_anchor_bytes: usize,
     byte_offsets: &[u32],
     lcp_lens: &[u32],
     suffixes: &[u8],
+    total_suffix_bytes: usize,
 ) -> Result<usize, CodecError> {
+    assert!(
+        data.len() >= raw_anchor_bytes + 16,
+        "data carries DECODE_BUFFER_PADDING slack past raw_anchor_bytes for 16B inline stores"
+    );
     let len0 = byte_offsets[1] as usize;
     data[..len0].copy_from_slice(&suffixes[..len0]);
+    let mut previous_start = 0usize;
+    let mut previous_end = len0;
     let mut suffix_position = len0;
     let mut len_max = len0;
 
-    for anchor_id in 1..byte_offsets.len() - 1 {
-        let previous_start = byte_offsets[anchor_id - 1] as usize;
-        let previous_end = byte_offsets[anchor_id] as usize;
-        let current_start = previous_end;
-        let current_end = byte_offsets[anchor_id + 1] as usize;
+    for (&current_end_u32, &shared_u32) in byte_offsets[2..].iter().zip(lcp_lens.iter()) {
+        let current_end = current_end_u32 as usize;
         let previous_len = previous_end - previous_start;
-        let current_len = current_end - current_start;
-        let shared = lcp_lens[anchor_id - 1] as usize;
+        let current_len = current_end - previous_end;
+        let shared = shared_u32 as usize;
         let suffix_len = current_len - shared;
-        let suffix = &suffixes[suffix_position..suffix_position + suffix_len];
+
+        let (prev_buf, curr_buf) = data.split_at_mut(previous_end);
+        let prev_slice = &prev_buf[previous_start..];
+        let suffix_src = &suffixes[suffix_position..];
         suffix_position += suffix_len;
 
         if !S::IS_TRUSTED {
@@ -1975,23 +2076,82 @@ fn read_front_coded_anchor_table_rebuild<S: IntegrityChecked>(
             // `previous[shared] < suffix[0]` proves both `previous < current` and that `shared` is
             // the exact LCP (rejecting forged shorter LCPs). Otherwise `previous` is a proper prefix
             // of `current`, which is already ascending with an exact LCP.
-            if shared < previous_len && data[previous_start + shared] >= suffix[0] {
+            if shared < previous_len && prev_slice[shared] >= suffix_src[0] {
                 return Err(CodecError::CorruptBlock {
                     detail: "WholeDictionary anchor table is not canonically strictly sorted",
                 });
             }
         }
 
-        data.copy_within(previous_start..previous_start + shared, current_start);
-        data[current_start + shared..current_end].copy_from_slice(suffix);
+        copy_inline_padded(prev_slice, shared, curr_buf);
+        copy_inline_padded(suffix_src, suffix_len, &mut curr_buf[shared..]);
         len_max = len_max.max(current_len);
+        previous_start = previous_end;
+        previous_end = current_end;
     }
     assert_eq!(
-        suffix_position,
-        suffixes.len(),
+        suffix_position, total_suffix_bytes,
         "the suffix byte total counts every anchor's suffix"
     );
     Ok(len_max)
+}
+
+/// Read an anchor payload (`u32` wire length + bytes) into `scratch` when symbol-compressed, or
+/// borrow the raw wire slice directly. Returned slice has at least `decoded_len` bytes (plus
+/// `DECODE_BUFFER_PADDING` slack when symbol-compressed).
+fn read_anchor_payload_into<'w: 's, 's, S: IntegrityChecked>(
+    reader: &mut WireReader<'w>,
+    payload: AnchorPayload<'_>,
+    decoded_len: usize,
+    scratch: &'s mut Vec<u8>,
+) -> Result<&'s [u8], CodecError> {
+    let wire_len = reader.read_u32_le()? as usize;
+    let raw_wire = reader.read_bytes(wire_len)?;
+    match payload {
+        AnchorPayload::SymbolCompressed(symbol_table) => {
+            decode_symbol_anchor_payload::<S>(symbol_table, raw_wire, decoded_len, 0, scratch)?;
+            Ok(scratch.as_slice())
+        }
+        AnchorPayload::Raw => {
+            if wire_len != decoded_len {
+                return Err(CodecError::CorruptBlock {
+                    detail: "uncompressed anchor payload length mismatch",
+                });
+            }
+            Ok(raw_wire)
+        }
+    }
+}
+
+/// Decode a `SymbolCompressed` anchor payload into `buffer`, growing it to at least
+/// `decoded_len + max(trailing_padding, DECODE_BUFFER_PADDING)` without zeroing already-present
+/// bytes. Leaves `buffer[..decoded_len]` holding the decoded payload.
+fn decode_symbol_anchor_payload<S: IntegrityChecked>(
+    symbol_table: &SymbolTable,
+    raw_wire: &[u8],
+    decoded_len: usize,
+    trailing_padding: usize,
+    buffer: &mut Vec<u8>,
+) -> Result<(), CodecError> {
+    if (decoded_len as u64) > symbol_table.decoded_bytes_max(raw_wire.len()) {
+        return Err(CodecError::CorruptBlock {
+            detail: "anchor table length exceeds what its symbol payload can decode to",
+        });
+    }
+    let alloc_len = decoded_len
+        .checked_add(trailing_padding.max(DECODE_BUFFER_PADDING as usize))
+        .ok_or(CodecError::CorruptBlock {
+            detail: "anchor table length overflow",
+        })?;
+    if buffer.len() < alloc_len {
+        buffer.resize(alloc_len, 0);
+    }
+    if S::IS_TRUSTED {
+        symbol_table.decode_trusted(raw_wire, decoded_len, &mut buffer[..alloc_len])?;
+    } else {
+        symbol_table.decode_checked(raw_wire, decoded_len, &mut buffer[..alloc_len])?;
+    }
+    Ok(())
 }
 
 /// Read an anchor payload (`u32` wire length + bytes) that decodes to exactly `decoded_len`
@@ -2015,28 +2175,20 @@ fn read_anchor_payload<'a, S: IntegrityChecked>(
     }
     match payload {
         AnchorPayload::SymbolCompressed(symbol_table) => {
-            if (decoded_len as u64) > symbol_table.decoded_bytes_max(wire_len) {
-                return Err(CodecError::CorruptBlock {
-                    detail: "anchor table length exceeds what its symbol payload can decode to",
-                });
-            }
             let padded =
                 decoded_len
                     .checked_add(trailing_padding)
                     .ok_or(CodecError::CorruptBlock {
                         detail: "anchor table length overflow",
                     })?;
-            let alloc_len = decoded_len
-                .checked_add(trailing_padding.max(DECODE_BUFFER_PADDING as usize))
-                .ok_or(CodecError::CorruptBlock {
-                    detail: "anchor table length overflow",
-                })?;
-            let mut buffer = vec![0u8; alloc_len];
-            if S::IS_TRUSTED {
-                symbol_table.decode_trusted(raw_wire, decoded_len, &mut buffer)?;
-            } else {
-                symbol_table.decode_checked(raw_wire, decoded_len, &mut buffer)?;
-            }
+            let mut buffer = Vec::new();
+            decode_symbol_anchor_payload::<S>(
+                symbol_table,
+                raw_wire,
+                decoded_len,
+                trailing_padding,
+                &mut buffer,
+            )?;
             buffer.truncate(padded);
             if trailing_padding > 0 {
                 buffer[decoded_len..].fill(0);
