@@ -1042,6 +1042,12 @@ fn filter_between_direct(
             );
             true
         }
+        ResidualData::Radix(RadixResidual::SkeletonNibble16(residual))
+            if !bounds.lower.bound.is_empty() && !bounds.upper.bound.is_empty() =>
+        {
+            filter_between_direct_skeleton(residual, bounds, active_rows, output_bitmap);
+            true
+        }
         _ => false,
     }
 }
@@ -1176,6 +1182,111 @@ fn filter_between_direct_packed<A: PackedAlphabet>(
     });
 }
 
+/// Single-pass fused `Direct + SkeletonNibble16` `BETWEEN`: decides rows from their first byte
+/// when possible, decodes undecided rows at most once, and patches PFOR exceptions once.
+fn filter_between_direct_skeleton(
+    residual: &SkeletonResidual,
+    bounds: BetweenBounds<'_>,
+    active_rows: ActiveRows<'_>,
+    output_bitmap: &mut [u64],
+) {
+    let exceptions = residual.exceptions.as_deref();
+    let lower_b0 = bounds.lower.bound[0];
+    let upper_b0 = bounds.upper.bound[0];
+    let first_is_constant = (residual.skeleton.constant_mask() & 1) != 0;
+    let constant_first_byte = residual.skeleton.template_bytes()[0];
+    if first_is_constant {
+        if constant_first_byte < lower_b0 || constant_first_byte > upper_b0 {
+            patch_filter_exceptions(exceptions, active_rows, output_bitmap, |raw| {
+                bounds.matches(raw)
+            });
+            return;
+        }
+        if constant_first_byte > lower_b0 && constant_first_byte < upper_b0 {
+            active_rows.fill(output_bitmap);
+            if let Some(exception_store) = exceptions {
+                for (row_index, raw) in exception_store.iter() {
+                    if active_rows.contains(row_index) && !bounds.matches(raw) {
+                        clear_bit(output_bitmap, row_index);
+                    }
+                }
+            }
+            return;
+        }
+    }
+    filter_between_direct_skeleton_scan(residual, bounds, active_rows, output_bitmap);
+    patch_filter_exceptions(exceptions, active_rows, output_bitmap, |raw| {
+        bounds.matches(raw)
+    });
+}
+
+/// Row scan for fused `Direct + SkeletonNibble16` `BETWEEN`: each row is decoded at most once
+/// (only when its first byte equals `lower_b0` or `upper_b0`).
+fn filter_between_direct_skeleton_scan(
+    residual: &SkeletonResidual,
+    bounds: BetweenBounds<'_>,
+    active_rows: ActiveRows<'_>,
+    output_bitmap: &mut [u64],
+) {
+    let SkeletonResidual {
+        alphabet,
+        skeleton,
+        byte_offsets,
+        payload,
+        ..
+    } = residual;
+    let alphabet = &**alphabet;
+    let skeleton = &**skeleton;
+    let payload = payload.as_slice();
+    let byte_offsets = byte_offsets.as_deref();
+    let lower_b0 = bounds.lower.bound[0];
+    let upper_b0 = bounds.upper.bound[0];
+    let first_is_constant = (skeleton.constant_mask() & 1) != 0;
+    let constant_first_byte = skeleton.template_bytes()[0];
+    let mut row_buffer = [0u8; 64];
+    assert!(
+        usize::from(skeleton.total_len()) <= row_buffer.len(),
+        "skeleton rows are at most 64 bytes, so one stack buffer holds a decoded row"
+    );
+    let total_len = usize::from(skeleton.total_len());
+    let packed_variable_len = usize::from(skeleton.variable_len()).div_ceil(2);
+    dispatch!(Level::new(), simd => {
+        let nibble_registers = NibbleSimdRegisters::load(simd, alphabet);
+        let skeleton_registers = SkeletonSimdRegisters::load(simd, skeleton);
+        active_rows.filter_into(output_bitmap, |row_index| {
+            let (payload_start, payload_end) =
+                skeleton_row_span(byte_offsets, packed_variable_len, row_index);
+            if payload_start == payload_end {
+                return false;
+            }
+            let first_row_byte = if first_is_constant {
+                constant_first_byte
+            } else {
+                alphabet.digit_bytes()[usize::from(payload[payload_start] & NIBBLE_DIGIT_MASK)]
+            };
+            if first_row_byte < lower_b0 || first_row_byte > upper_b0 {
+                return false;
+            }
+            if first_row_byte > lower_b0 && first_row_byte < upper_b0 {
+                return true;
+            }
+            skeleton.decode_row_simd(
+                simd,
+                &payload[payload_start..],
+                nibble_registers,
+                skeleton_registers,
+                &mut row_buffer,
+            );
+            let decoded = &row_buffer[..total_len];
+            let lower_ok = first_row_byte > lower_b0
+                || bounds.lower.op.matches(decoded.cmp(bounds.lower.bound));
+            lower_ok
+                && (first_row_byte < upper_b0
+                    || bounds.upper.op.matches(decoded.cmp(bounds.upper.bound)))
+        });
+    });
+}
+
 /// `Direct` `Symbol` range filter: per-symbol verdicts decide most rows from their first token.
 fn filter_compare_direct_symbol(
     stream: SymbolStream<'_>,
@@ -1243,5 +1354,233 @@ fn filter_compare_direct_skeleton_constant_first(
         patch_filter_exceptions(exceptions, active_rows, output_bitmap, |raw| {
             op.matches(raw.cmp(bound))
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ops::Bound;
+
+    use crate::{AnchorMode, EncodeInput, EncodeOptions, FrseCodec, ResidualMode};
+
+    fn xorshift(state: &mut u64) -> u64 {
+        let mut x = *state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *state = x;
+        x
+    }
+
+    type ByteInterval<'a> = (Bound<&'a [u8]>, Bound<&'a [u8]>);
+
+    const TEST_MASK: [u64; 4] = [
+        0xAAAA_5555_AAAA_5555,
+        0x0F0F_F0F0_3333_CCCC,
+        0x5555_AAAA_00FF_FF00,
+        0xFFFF_0000_F0F0_0F0F,
+    ];
+
+    fn verify_between_cases(
+        block: &crate::FrseBlock,
+        rows: &[Option<Vec<u8>>],
+        intervals: &[ByteInterval<'_>],
+        masks: &[Option<&[u64]>],
+    ) {
+        let mut bm = Vec::new();
+        for &sel in masks {
+            let filter = block.filter().with_optional_selection_mask(sel);
+            for &(lower, upper) in intervals {
+                filter.between(lower, upper, &mut bm).unwrap();
+                let mut expected = vec![0u64; rows.len().div_ceil(64)];
+                for (i, r) in rows.iter().enumerate() {
+                    let active = sel.is_none_or(|m| (m[i / 64] >> (i % 64)) & 1 != 0);
+                    if active
+                        && r.as_deref().is_some_and(|row| {
+                            let lo_ok = match lower {
+                                Bound::Included(b) => row >= b,
+                                Bound::Excluded(b) => row > b,
+                                Bound::Unbounded => true,
+                            };
+                            let hi_ok = match upper {
+                                Bound::Included(b) => row <= b,
+                                Bound::Excluded(b) => row < b,
+                                Bound::Unbounded => true,
+                            };
+                            lo_ok && hi_ok
+                        })
+                    {
+                        expected[i / 64] |= 1u64 << (i % 64);
+                    }
+                }
+                assert_eq!(
+                    bm,
+                    expected,
+                    "between({lower:?}, {upper:?}) sel={}",
+                    sel.is_some()
+                );
+            }
+        }
+    }
+
+    fn encode_optional(rows: &[Option<Vec<u8>>]) -> crate::FrseBlock {
+        let mut val = vec![0u8; rows.len().div_ceil(8)];
+        let slices: Vec<&[u8]> = rows
+            .iter()
+            .enumerate()
+            .map(|(i, r)| match r {
+                Some(b) => {
+                    val[i / 8] |= 1u8 << (i % 8);
+                    b.as_slice()
+                }
+                None => b"",
+            })
+            .collect();
+        FrseCodec::default()
+            .encode_with(
+                EncodeInput::slices(&slices).with_validity(&val),
+                EncodeOptions::new(),
+            )
+            .expect("encode")
+    }
+
+    #[test]
+    fn direct_skeleton_nibble16_between_variable_first_byte() {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let masks = [None, Some(TEST_MASK.as_slice())];
+        let lo = b"40000000-0000-0000-0000-000000000000".as_slice();
+        let hi = b"bfffffff-ffff-ffff-ffff-ffffffffffff".as_slice();
+        let narrow_lo = b"84000000-0000-0000-0000-000000000000".as_slice();
+        let narrow_hi = b"87ffffff-ffff-ffff-ffff-ffffffffffff".as_slice();
+
+        for with_exceptions in [false, true] {
+            let mut rng = 0x1234_5678_9abc_def0u64;
+            let mut uuids: Vec<Option<Vec<u8>>> = (0..256usize)
+                .map(|i| {
+                    if i % 19 == 0 {
+                        return None;
+                    }
+                    let mut s = [0u8; 36];
+                    let mut pos = 0;
+                    for _ in 0..32 {
+                        if matches!(pos, 8 | 13 | 18 | 23) {
+                            s[pos] = b'-';
+                            pos += 1;
+                        }
+                        s[pos] = HEX[(xorshift(&mut rng) & 0xF) as usize];
+                        pos += 1;
+                    }
+                    Some(s.to_vec())
+                })
+                .collect();
+            uuids[5] = Some(lo.to_vec());
+            uuids[6] = Some(hi.to_vec());
+            uuids[7] = Some(narrow_lo.to_vec());
+            if with_exceptions {
+                uuids[10] = Some(b"".to_vec());
+                uuids[20] = Some(b"5555-exception-in-range".to_vec());
+                uuids[30] = Some(b"84000000-exception-narrow".to_vec());
+                uuids[40] = Some(b"zzzz-exception-high".to_vec());
+            }
+            let block = encode_optional(&uuids);
+            assert_eq!(block.anchor_mode(), AnchorMode::Direct);
+            assert_eq!(block.residual_mode(), ResidualMode::SkeletonNibble16);
+            verify_between_cases(
+                &block,
+                &uuids,
+                &[
+                    (Bound::Included(lo), Bound::Included(hi)),
+                    (Bound::Excluded(lo), Bound::Included(hi)),
+                    (Bound::Included(lo), Bound::Excluded(hi)),
+                    (Bound::Excluded(lo), Bound::Excluded(hi)),
+                    (Bound::Included(narrow_lo), Bound::Included(narrow_hi)),
+                    (Bound::Excluded(narrow_lo), Bound::Excluded(narrow_hi)),
+                    (Bound::Included(lo), Bound::Included(lo)),
+                    (Bound::Excluded(lo), Bound::Included(lo)),
+                    (Bound::Included(hi), Bound::Included(lo)),
+                    (Bound::Included(b"".as_slice()), Bound::Included(lo)),
+                    (Bound::Excluded(b"".as_slice()), Bound::Included(lo)),
+                    (Bound::Unbounded, Bound::Included(lo)),
+                    (Bound::Included(hi), Bound::Unbounded),
+                    (Bound::Unbounded, Bound::Unbounded),
+                    (
+                        Bound::Included(b"0".as_slice()),
+                        Bound::Included(b"z".as_slice()),
+                    ),
+                    (
+                        Bound::Included(b"x".as_slice()),
+                        Bound::Included(b"z".as_slice()),
+                    ),
+                ],
+                &masks,
+            );
+        }
+    }
+
+    #[test]
+    fn direct_skeleton_nibble16_between_constant_first_byte() {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let masks = [None, Some(TEST_MASK.as_slice())];
+
+        for with_exceptions in [false, true] {
+            let mut rng = 0xfeed_face_dead_beefu64;
+            let mut prefixed: Vec<Option<Vec<u8>>> = (0..256usize)
+                .map(|i| {
+                    if i % 23 == 0 {
+                        return None;
+                    }
+                    let mut s = [0u8; 20];
+                    s[0] = b'#';
+                    for (pos, slot) in s.iter_mut().enumerate().skip(1) {
+                        *slot = if pos == 9 || pos == 14 {
+                            b'-'
+                        } else {
+                            HEX[(xorshift(&mut rng) & 0xF) as usize]
+                        };
+                    }
+                    Some(s.to_vec())
+                })
+                .collect();
+            prefixed[4] = Some(b"#40000000-0000-00000".to_vec());
+            if with_exceptions {
+                prefixed[11] = Some(b"!low-exception".to_vec());
+                prefixed[22] = Some(b"#50000000-exc".to_vec());
+                prefixed[33] = Some(b"~high-exception".to_vec());
+            }
+            let const_block = encode_optional(&prefixed);
+            assert_eq!(const_block.anchor_mode(), AnchorMode::Direct);
+            assert_eq!(const_block.residual_mode(), ResidualMode::SkeletonNibble16);
+            verify_between_cases(
+                &const_block,
+                &prefixed,
+                &[
+                    (
+                        Bound::Included(b"!".as_slice()),
+                        Bound::Included(b"~".as_slice()),
+                    ),
+                    (
+                        Bound::Excluded(b"!".as_slice()),
+                        Bound::Excluded(b"~".as_slice()),
+                    ),
+                    (
+                        Bound::Included(b"a".as_slice()),
+                        Bound::Included(b"z".as_slice()),
+                    ),
+                    (
+                        Bound::Included(b" ".as_slice()),
+                        Bound::Included(b"\"".as_slice()),
+                    ),
+                    (
+                        Bound::Included(b"#40000000-0000-00000".as_slice()),
+                        Bound::Included(b"#bfffffff-ffff-fffff".as_slice()),
+                    ),
+                    (
+                        Bound::Excluded(b"#40000000-0000-00000".as_slice()),
+                        Bound::Excluded(b"#bfffffff-ffff-fffff".as_slice()),
+                    ),
+                ],
+                &masks,
+            );
+        }
     }
 }

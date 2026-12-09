@@ -122,6 +122,14 @@ impl<const N: usize> Alphabet<N> {
         Self::from_parts(digit_bytes, inverse)
     }
 
+    /// True iff `byte` (or its opposite ASCII case) belongs to this alphabet.
+    #[inline(always)]
+    #[must_use]
+    pub(crate) fn contains_ignore_ascii_case(&self, byte: u8) -> bool {
+        self.inverse[usize::from(byte)] != NO_DIGIT
+            || (byte.is_ascii_alphabetic() && self.inverse[usize::from(byte ^ 0x20)] != NO_DIGIT)
+    }
+
     /// True iff every byte in `slice` belongs to this alphabet.
     #[inline]
     #[must_use]
@@ -129,6 +137,16 @@ impl<const N: usize> Alphabet<N> {
         slice
             .iter()
             .all(|&byte| self.inverse[usize::from(byte)] != NO_DIGIT)
+    }
+
+    /// True iff every byte in `slice` belongs to this alphabet, matching ASCII letters
+    /// case-insensitively.
+    #[inline]
+    #[must_use]
+    pub(crate) fn covers_ignore_ascii_case(&self, slice: &[u8]) -> bool {
+        slice
+            .iter()
+            .all(|&byte| self.contains_ignore_ascii_case(byte))
     }
 
     /// Leading run of pairwise-distinct entries in `digit_bytes` (number of canonical digits).
@@ -818,6 +836,22 @@ impl SkeletonTemplate {
         true
     }
 
+    /// True iff `byte` (or its opposite ASCII case) appears as one of this skeleton's constant
+    /// delimiter bytes.
+    #[inline]
+    #[must_use]
+    pub(crate) fn has_constant_byte_ignore_ascii_case(&self, byte: u8) -> bool {
+        let mut remaining_mask = self.constant_mask;
+        while remaining_mask != 0 {
+            let position = remaining_mask.trailing_zeros() as usize;
+            if self.template_bytes[position].eq_ignore_ascii_case(&byte) {
+                return true;
+            }
+            remaining_mask &= remaining_mask - 1;
+        }
+        false
+    }
+
     /// True iff `needle` can appear as a substring of any row matching this skeleton and
     /// `alphabet`.
     #[inline]
@@ -827,6 +861,94 @@ impl SkeletonTemplate {
             && needle.iter().all(|&byte| {
                 alphabet.inverse[usize::from(byte)] != NO_DIGIT || self.has_constant_byte(byte)
             })
+    }
+
+    /// True iff `needle` fits within this skeleton's row length and every byte matches `alphabet`
+    /// or one of this skeleton's constant bytes (case-insensitively for ASCII).
+    #[inline]
+    #[must_use]
+    pub(crate) fn covers_ignore_ascii_case(&self, needle: &[u8], alphabet: &Alphabet16) -> bool {
+        needle.len() <= usize::from(self.total_len)
+            && needle.iter().all(|&byte| {
+                alphabet.contains_ignore_ascii_case(byte)
+                    || self.has_constant_byte_ignore_ascii_case(byte)
+            })
+    }
+
+    /// True iff `row` can match this skeleton's length, constant delimiters, and `alphabet`
+    /// under ASCII case-insensitive comparison.
+    #[inline]
+    #[must_use]
+    pub(crate) fn matches_row_ignore_ascii_case(&self, row: &[u8], alphabet: &Alphabet16) -> bool {
+        if row.len() != usize::from(self.total_len) {
+            return false;
+        }
+        let mut remaining_mask = self.constant_mask;
+        while remaining_mask != 0 {
+            let position = remaining_mask.trailing_zeros() as usize;
+            if !row[position].eq_ignore_ascii_case(&self.template_bytes[position]) {
+                return false;
+            }
+            remaining_mask &= remaining_mask - 1;
+        }
+        self.variable_positions[..usize::from(self.variable_len)]
+            .iter()
+            .all(|&variable_position| {
+                alphabet.contains_ignore_ascii_case(row[usize::from(variable_position)])
+            })
+    }
+
+    /// True iff `prefix` can be an ASCII case-insensitive prefix of any row matching this
+    /// skeleton and `alphabet`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn matches_prefix_ignore_ascii_case(
+        &self,
+        prefix: &[u8],
+        alphabet: &Alphabet16,
+    ) -> bool {
+        if prefix.len() > usize::from(self.total_len) {
+            return false;
+        }
+        for (position, &byte) in prefix.iter().enumerate() {
+            let byte_allowed = if ((self.constant_mask >> position) & 1) != 0 {
+                self.template_bytes[position].eq_ignore_ascii_case(&byte)
+            } else {
+                alphabet.contains_ignore_ascii_case(byte)
+            };
+            if !byte_allowed {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// True iff `suffix` can be an ASCII case-insensitive suffix of any row matching this
+    /// skeleton and `alphabet`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn matches_suffix_ignore_ascii_case(
+        &self,
+        suffix: &[u8],
+        alphabet: &Alphabet16,
+    ) -> bool {
+        let total_len = usize::from(self.total_len);
+        if suffix.len() > total_len {
+            return false;
+        }
+        let suffix_start = total_len - suffix.len();
+        for (offset, &byte) in suffix.iter().enumerate() {
+            let position = suffix_start + offset;
+            let byte_allowed = if ((self.constant_mask >> position) & 1) != 0 {
+                self.template_bytes[position].eq_ignore_ascii_case(&byte)
+            } else {
+                alphabet.contains_ignore_ascii_case(byte)
+            };
+            if !byte_allowed {
+                return false;
+            }
+        }
+        true
     }
 }
 

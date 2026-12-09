@@ -207,6 +207,61 @@ impl RadixResidual {
         }
     }
 
+    /// Zero-false-negative clean-row check: true iff every byte of `needle` can appear in a
+    /// non-exception row under ASCII case-insensitive matching (for `SkeletonNibble16`, also
+    /// requires `needle.len() <= skeleton.total_len()`). Callers must still patch
+    /// [`Self::exceptions`] when this returns `false`.
+    #[inline]
+    pub(super) fn covers_ignore_ascii_case(&self, needle: &[u8]) -> bool {
+        match self {
+            Self::Nibble16(PackedResidual { alphabet, .. }) => {
+                alphabet.covers_ignore_ascii_case(needle)
+            }
+            Self::Radix64(PackedResidual { alphabet, .. }) => {
+                alphabet.covers_ignore_ascii_case(needle)
+            }
+            Self::SkeletonNibble16(SkeletonResidual {
+                alphabet, skeleton, ..
+            }) => skeleton.covers_ignore_ascii_case(needle, alphabet),
+        }
+    }
+
+    /// Clean-row check for ASCII case-insensitive equality on `Direct` blocks. Callers must still
+    /// patch [`Self::exceptions`] when this returns `false`.
+    #[inline]
+    pub(super) fn might_eq_ignore_ascii_case(&self, needle: &[u8]) -> bool {
+        match self {
+            Self::SkeletonNibble16(SkeletonResidual {
+                alphabet, skeleton, ..
+            }) => skeleton.matches_row_ignore_ascii_case(needle, alphabet),
+            Self::Nibble16(_) | Self::Radix64(_) => self.covers_ignore_ascii_case(needle),
+        }
+    }
+
+    /// Clean-row check for ASCII case-insensitive `starts_with` on `Direct` blocks. Callers must
+    /// still patch [`Self::exceptions`] when this returns `false`.
+    #[inline]
+    pub(super) fn might_start_with_ignore_ascii_case(&self, prefix: &[u8]) -> bool {
+        match self {
+            Self::SkeletonNibble16(SkeletonResidual {
+                alphabet, skeleton, ..
+            }) => skeleton.matches_prefix_ignore_ascii_case(prefix, alphabet),
+            Self::Nibble16(_) | Self::Radix64(_) => self.covers_ignore_ascii_case(prefix),
+        }
+    }
+
+    /// Clean-row check for ASCII case-insensitive `ends_with` on `Direct` blocks. Callers must
+    /// still patch [`Self::exceptions`] when this returns `false`.
+    #[inline]
+    pub(super) fn might_end_with_ignore_ascii_case(&self, suffix: &[u8]) -> bool {
+        match self {
+            Self::SkeletonNibble16(SkeletonResidual {
+                alphabet, skeleton, ..
+            }) => skeleton.matches_suffix_ignore_ascii_case(suffix, alphabet),
+            Self::Nibble16(_) | Self::Radix64(_) => self.covers_ignore_ascii_case(suffix),
+        }
+    }
+
     /// Fills `target` for a row with no packed bytes: an inline-copied PFOR exception, else
     /// nothing (an empty row, or an exception the caller patches).
     #[inline(always)]
