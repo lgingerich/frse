@@ -23,7 +23,6 @@
 #![deny(unsafe_code)]
 #![warn(missing_docs)]
 
-use std::collections::HashMap;
 use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
@@ -279,6 +278,53 @@ pub trait FrseBlockArrowExt: sealed::Sealed {
     /// [`CodecError::OffsetOverflow`], or [`FrseArrowError::Arrow`] (invalid UTF-8).
     fn take_to_string_view_array(&self, indices: &[u32])
     -> Result<StringViewArray, FrseArrowError>;
+
+    /// Bitmap-native late materialization of rows selected by a 64-bit LSB-first `mask` (such as
+    /// one produced by [`frse::BlockFilter`]) into an Arrow [`BinaryArray`], without allocating an
+    /// intermediate `Vec<u32>` index list.
+    ///
+    /// Bits past `self.row_count()` and trailing words past `ceil(row_count / 64)` are ignored.
+    ///
+    /// # Errors
+    /// Returns [`FrseArrowError::Codec`] wrapping [`CodecError::Row`]
+    /// ([`RowError::BufferTooSmall`]) if `mask` has fewer than `ceil(row_count / 64)` words, or
+    /// [`CodecError::OffsetOverflow`] if decoded bytes exceed `i32::MAX`.
+    fn mask_to_binary_array(&self, mask: &[u64]) -> Result<BinaryArray, FrseArrowError>;
+
+    /// Bitmap-native late materialization of rows selected by a 64-bit LSB-first `mask` into an
+    /// Arrow [`StringArray`], validating UTF-8 with SIMD acceleration and without allocating an
+    /// intermediate `Vec<u32>` index list.
+    ///
+    /// Bits past `self.row_count()` and trailing words past `ceil(row_count / 64)` are ignored.
+    ///
+    /// # Errors
+    /// Returns [`FrseArrowError::Codec`] wrapping [`CodecError::Row`]
+    /// ([`RowError::BufferTooSmall`]) or [`CodecError::OffsetOverflow`], or
+    /// [`FrseArrowError::Arrow`] if decoded bytes are not valid UTF-8.
+    fn mask_to_string_array(&self, mask: &[u64]) -> Result<StringArray, FrseArrowError>;
+
+    /// Bitmap-native late materialization of rows selected by a 64-bit LSB-first `mask` into an
+    /// Arrow [`BinaryViewArray`]. For `WholeDictionary`, views reference the deduplicated
+    /// dictionary (or a compacted buffer for small selections) without expanding row bytes.
+    ///
+    /// Bits past `self.row_count()` and trailing words past `ceil(row_count / 64)` are ignored.
+    ///
+    /// # Errors
+    /// Returns [`FrseArrowError::Codec`] wrapping [`CodecError::Row`]
+    /// ([`RowError::BufferTooSmall`]) or [`CodecError::OffsetOverflow`].
+    fn mask_to_binary_view_array(&self, mask: &[u64]) -> Result<BinaryViewArray, FrseArrowError>;
+
+    /// Bitmap-native late materialization of rows selected by a 64-bit LSB-first `mask` into an
+    /// Arrow [`StringViewArray`]. For `WholeDictionary`, views reference the deduplicated
+    /// dictionary (or a compacted buffer for small selections) without expanding row bytes.
+    ///
+    /// Bits past `self.row_count()` and trailing words past `ceil(row_count / 64)` are ignored.
+    ///
+    /// # Errors
+    /// Returns [`FrseArrowError::Codec`] wrapping [`CodecError::Row`]
+    /// ([`RowError::BufferTooSmall`]) or [`CodecError::OffsetOverflow`], or
+    /// [`FrseArrowError::Arrow`] if decoded bytes are not valid UTF-8.
+    fn mask_to_string_view_array(&self, mask: &[u64]) -> Result<StringViewArray, FrseArrowError>;
 }
 
 impl FrseBlockArrowExt for FrseBlock {
@@ -318,7 +364,8 @@ impl FrseBlockArrowExt for FrseBlock {
         let Some(export) = self.as_whole_dictionary() else {
             return Ok(None);
         };
-        let values = StringArray::try_new(
+        validate_utf8_with_offsets(export.dictionary_data(), export.dictionary_offsets())?;
+        let values = new_validated_byte_array::<Utf8Type>(
             u32_offsets_to_i32_slice(
                 export.dictionary_offsets(),
                 export.dictionary_data().len(),
@@ -326,7 +373,7 @@ impl FrseBlockArrowExt for FrseBlock {
             )?,
             Buffer::from_slice_ref(export.dictionary_data()),
             None,
-        )?;
+        );
         let mut keys = vec![0u32; export.row_count() as usize];
         export.unpack_ids(&mut keys)?;
         let nulls = build_arrow_nulls(self.validity_bitmap(), self.row_count() as usize);
@@ -353,7 +400,8 @@ impl FrseBlockArrowExt for FrseBlock {
         &self,
         range: Range<u32>,
     ) -> Result<StringViewArray, FrseArrowError> {
-        // `whole_dictionary_range_views` indexes the range directly, so check it first.
+        // `whole_dictionary_range_views` and the zero-payload path index the range directly, so
+        // check bounds first.
         if range.start > range.end || range.end > self.row_count() {
             return Err(RowError::RangeOutOfBounds {
                 start: range.start,
@@ -361,7 +409,9 @@ impl FrseBlockArrowExt for FrseBlock {
             }
             .into());
         }
-        let (raw_views, buffers) = if let Some(export) = self.as_whole_dictionary() {
+        let (raw_views, buffers) = if is_zero_payload(self) {
+            (vec![0u128; range.len()], Vec::new())
+        } else if let Some(export) = self.as_whole_dictionary() {
             whole_dictionary_range_views::<true>(&export, range.clone())?
         } else {
             let mut data = Vec::new();
@@ -401,7 +451,14 @@ impl FrseBlockArrowExt for FrseBlock {
         &self,
         indices: &[u32],
     ) -> Result<StringViewArray, FrseArrowError> {
-        let (raw_views, buffers) = if let Some(export) = self.as_whole_dictionary() {
+        let (raw_views, buffers) = if is_zero_payload(self) {
+            for &row_id in indices {
+                if row_id >= self.row_count() {
+                    return Err(RowError::IdOutOfBounds { id: row_id }.into());
+                }
+            }
+            (vec![0u128; indices.len()], Vec::new())
+        } else if let Some(export) = self.as_whole_dictionary() {
             whole_dictionary_take_views::<true>(&export, indices)?
         } else {
             let mut data = Vec::new();
@@ -420,6 +477,50 @@ impl FrseBlockArrowExt for FrseBlock {
         Ok(new_validated_byte_view_array::<
             arrow_array::types::StringViewType,
         >(raw_views, buffers, nulls))
+    }
+
+    fn mask_to_binary_array(&self, mask: &[u64]) -> Result<BinaryArray, FrseArrowError> {
+        let mut data = Vec::new();
+        let mut byte_offsets = Vec::new();
+        self.decode().mask(mask, &mut data, &mut byte_offsets)?;
+        let selected_rows = byte_offsets.len() - 1;
+        let offset_buffer =
+            u32_offsets_to_i32_owned(byte_offsets, data.len(), BINARY_OFFSET_OVERFLOW_DETAIL)?;
+        let nulls = if self.has_nulls() && selected_rows > 0 {
+            exported_nulls(selected_rows, |validity_bytes| {
+                self.decode().validity_mask(mask, validity_bytes)
+            })?
+        } else {
+            None
+        };
+        Ok(BinaryArray::try_new(
+            offset_buffer,
+            Buffer::from_vec(data),
+            nulls,
+        )?)
+    }
+
+    fn mask_to_string_array(&self, mask: &[u64]) -> Result<StringArray, FrseArrowError> {
+        let mut data = Vec::new();
+        let mut byte_offsets = Vec::new();
+        self.decode().mask(mask, &mut data, &mut byte_offsets)?;
+        let selected_rows = byte_offsets.len() - 1;
+        let nulls = if self.has_nulls() && selected_rows > 0 {
+            exported_nulls(selected_rows, |validity_bytes| {
+                self.decode().validity_mask(mask, validity_bytes)
+            })?
+        } else {
+            None
+        };
+        finish_selected_string_array(self, data, byte_offsets, nulls)
+    }
+
+    fn mask_to_binary_view_array(&self, mask: &[u64]) -> Result<BinaryViewArray, FrseArrowError> {
+        mask_to_byte_view_array::<arrow_array::types::BinaryViewType, false>(self, mask)
+    }
+
+    fn mask_to_string_view_array(&self, mask: &[u64]) -> Result<StringViewArray, FrseArrowError> {
+        mask_to_byte_view_array::<arrow_array::types::StringViewType, true>(self, mask)
     }
 }
 
@@ -501,13 +602,107 @@ fn build_views_from_u32_offsets(data: &[u8], byte_offsets: &[u32]) -> (Vec<u128>
     (views, any_out_of_line)
 }
 
-/// Validate that `bytes` is valid UTF-8 and every offset in `offsets` lands on a UTF-8 char
-/// boundary, in a single pass over `bytes` plus an `O(offsets.len())` boundary check.
+/// Bits per 64-bit selection-mask word.
+const BITMAP_WORD_BITS: usize = 64;
+
+/// High-bit mask covering the 12 inline value bytes (`bytes[4..16]`) of an Arrow ByteView `u128`.
+/// When `(view & INLINE_NON_ASCII_MASK) == 0`, every inline byte is pure ASCII (`< 0x80`).
+const INLINE_NON_ASCII_MASK: u128 = 0x8080_8080_8080_8080_8080_8080_0000_0000;
+
+/// Sentinel key in [`CompactedViewCache`] representing an empty slot.
+const CACHE_EMPTY_KEY: u32 = u32::MAX;
+
+/// Multiplicative Fibonacci hash constant (`floor(2^32 / phi)`) for 32-bit dictionary IDs.
+const FIBONACCI_HASH_32: u32 = 0x9E37_79B9;
+
+/// Maximum set bits in a 64-row mask word for which direct `id_at` lookups beat unpacking the
+/// entire 64-row `WholeDictionary` mini-block.
+const SPARSE_MASK_WORD_BITS_MAX: u32 = 8;
+
+/// Returns `true` in `O(1)` when every row in `block` is either `NULL` or `""` (zero payload
+/// bytes), without triggering lazy `WholeDictionary` group offset initialization.
+#[inline]
+fn is_zero_payload(block: &FrseBlock) -> bool {
+    if let Some(export) = block.as_whole_dictionary() {
+        export.dictionary_data().is_empty()
+    } else {
+        block.total_raw_bytes() == 0
+    }
+}
+
+#[inline]
+const fn word_tail_mask(count: usize) -> u64 {
+    if count >= BITMAP_WORD_BITS {
+        u64::MAX
+    } else {
+        (1u64 << count) - 1
+    }
+}
+
+fn validate_and_count_mask(mask: &[u64], row_count: usize) -> Result<usize, FrseArrowError> {
+    let word_count = row_count.div_ceil(BITMAP_WORD_BITS);
+    if mask.len() < word_count {
+        return Err(RowError::BufferTooSmall {
+            required: word_count as u64,
+        }
+        .into());
+    }
+    let mut selected = 0usize;
+    for (word_index, &raw_word) in mask.iter().take(word_count).enumerate() {
+        let count = (row_count - word_index * BITMAP_WORD_BITS).min(BITMAP_WORD_BITS);
+        selected += (raw_word & word_tail_mask(count)).count_ones() as usize;
+    }
+    Ok(selected)
+}
+
+fn mask_to_byte_view_array<T: arrow_array::types::ByteViewType, const VALIDATE_UTF8: bool>(
+    block: &FrseBlock,
+    mask: &[u64],
+) -> Result<arrow_array::GenericByteViewArray<T>, FrseArrowError> {
+    let selected_rows = validate_and_count_mask(mask, block.row_count() as usize)?;
+    if selected_rows == 0 {
+        return Ok(new_validated_byte_view_array::<T>(
+            Vec::new(),
+            Vec::new(),
+            None,
+        ));
+    }
+    let (raw_views, buffers) = if is_zero_payload(block) {
+        (vec![0u128; selected_rows], Vec::new())
+    } else if let Some(export) = block.as_whole_dictionary() {
+        whole_dictionary_mask_views::<VALIDATE_UTF8>(&export, mask, selected_rows)?
+    } else {
+        let mut data = Vec::new();
+        let mut byte_offsets = Vec::new();
+        block.decode().mask(mask, &mut data, &mut byte_offsets)?;
+        flat_views::<VALIDATE_UTF8>(data, &byte_offsets)?
+    };
+    let nulls = if block.has_nulls() {
+        exported_nulls(selected_rows, |validity_bytes| {
+            block.decode().validity_mask(mask, validity_bytes)
+        })?
+    } else {
+        None
+    };
+    Ok(new_validated_byte_view_array::<T>(
+        raw_views, buffers, nulls,
+    ))
+}
+
+/// Validate that `bytes` is valid UTF-8 (SIMD-accelerated via `simdutf8`) and every offset in
+/// `offsets` lands on a UTF-8 char boundary, in a single pass over `bytes` plus an
+/// `O(offsets.len())` boundary check.
 fn validate_utf8_with_offsets(bytes: &[u8], offsets: &[u32]) -> Result<(), FrseArrowError> {
-    let text = std::str::from_utf8(bytes)
+    if bytes.is_empty() && offsets.last().copied().unwrap_or(0) == 0 {
+        return Ok(());
+    }
+    simdutf8::basic::from_utf8(bytes)
         .map_err(|err| ArrowError::InvalidArgumentError(format!("invalid utf-8: {err}")))?;
     for &offset in offsets {
-        if !text.is_char_boundary(offset as usize) {
+        let idx = offset as usize;
+        let is_boundary =
+            idx == bytes.len() || bytes.get(idx).is_some_and(|&byte| (byte & 0xC0) != 0x80);
+        if !is_boundary {
             return Err(ArrowError::InvalidArgumentError(format!(
                 "invalid utf-8: byte offset {offset} is not a UTF-8 char boundary"
             ))
@@ -520,7 +715,7 @@ fn validate_utf8_with_offsets(bytes: &[u8], offsets: &[u32]) -> Result<(), FrseA
 /// Validate that a single slice is valid UTF-8, matching `StringViewArray::try_new`'s error type.
 #[inline]
 fn validate_utf8_slice(bytes: &[u8]) -> Result<(), FrseArrowError> {
-    std::str::from_utf8(bytes)
+    simdutf8::basic::from_utf8(bytes)
         .map_err(|err| ArrowError::InvalidArgumentError(format!("invalid utf-8: {err}")))?;
     Ok(())
 }
@@ -558,6 +753,9 @@ fn new_validated_byte_view_array<T: arrow_array::types::ByteViewType>(
 fn build_block_views<const VALIDATE_UTF8: bool>(
     block: &FrseBlock,
 ) -> Result<(Vec<u128>, Vec<Buffer>), FrseArrowError> {
+    if is_zero_payload(block) {
+        return Ok((vec![0u128; block.row_count() as usize], Vec::new()));
+    }
     if let Some(export) = block.as_whole_dictionary() {
         return whole_dictionary_range_views::<VALIDATE_UTF8>(&export, 0..export.row_count());
     }
@@ -609,47 +807,119 @@ fn should_compact_dictionary_views(selected_len: usize, dictionary_count: u32) -
     selected_len < (dictionary_count as usize) / 2
 }
 
+/// Lightweight open-addressed cache mapping out-of-line `dictionary_id -> raw_views index`
+/// during `WholeDictionary` view compaction, avoiding SipHash and 16B-aligned value slots.
+struct CompactedViewCache {
+    slots: Vec<(u32, u32)>,
+    shift: u32,
+}
+
+impl CompactedViewCache {
+    fn new(max_entries: usize) -> Self {
+        let cap = max_entries
+            .saturating_mul(2)
+            .next_power_of_two()
+            .clamp(16, 1 << 30);
+        Self {
+            slots: vec![(CACHE_EMPTY_KEY, 0); cap],
+            shift: 32 - cap.trailing_zeros(),
+        }
+    }
+
+    #[inline]
+    fn mask(&self) -> usize {
+        self.slots.len() - 1
+    }
+
+    #[inline]
+    fn lookup(&self, key: u32) -> Option<usize> {
+        let mask = self.mask();
+        let mut slot = (key.wrapping_mul(FIBONACCI_HASH_32) >> self.shift) as usize;
+        loop {
+            let (stored_key, view_pos) = self.slots[slot];
+            if stored_key == key {
+                return Some(view_pos as usize);
+            }
+            if stored_key == CACHE_EMPTY_KEY {
+                return None;
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, key: u32, view_pos: u32) {
+        let mask = self.mask();
+        let mut slot = (key.wrapping_mul(FIBONACCI_HASH_32) >> self.shift) as usize;
+        loop {
+            if self.slots[slot].0 == CACHE_EMPTY_KEY {
+                self.slots[slot] = (key, view_pos);
+                return;
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+}
+
 #[inline]
 fn push_compacted_dictionary_view<const VALIDATE_UTF8: bool>(
     dictionary_data: &[u8],
     dictionary_offsets: &[u32],
     dictionary_id: u32,
-    seen_views: &mut HashMap<u32, u128>,
+    seen_views: &mut Option<CompactedViewCache>,
     raw_views: &mut Vec<u128>,
     out_of_line_data: &mut Vec<u8>,
 ) -> Result<(), FrseArrowError> {
-    if let Some(&cached_view) = seen_views.get(&dictionary_id) {
-        raw_views.push(cached_view);
-        return Ok(());
-    }
     let entry_index = dictionary_id as usize;
     let start = dictionary_offsets[entry_index] as usize;
     let end = dictionary_offsets[entry_index + 1] as usize;
     let bytes = &dictionary_data[start..end];
-    if VALIDATE_UTF8 {
-        validate_utf8_slice(bytes)?;
+    if bytes.is_empty() {
+        raw_views.push(0);
+        return Ok(());
     }
-    let view = if bytes.len() <= VIEW_INLINE_LEN_MAX {
-        encode_inline_byte_view(bytes)
-    } else {
-        if out_of_line_data
-            .len()
-            .checked_add(bytes.len())
-            .is_none_or(|len| len > i32::MAX as usize)
-        {
-            return Err(CodecError::OffsetOverflow {
-                detail: "Arrow ByteView buffer exceeds i32::MAX",
-            }
-            .into());
+    if bytes.len() <= VIEW_INLINE_LEN_MAX {
+        let view = encode_inline_byte_view(bytes);
+        if VALIDATE_UTF8 && (view & INLINE_NON_ASCII_MASK) != 0 {
+            validate_utf8_slice(bytes)?;
         }
-        let offset = u32::try_from(out_of_line_data.len())
-            .expect("out_of_line_data length is bounded by i32::MAX");
-        let len =
-            u32::try_from(bytes.len()).expect("dictionary entry length is bounded by i32::MAX");
-        out_of_line_data.extend_from_slice(bytes);
-        encode_out_of_line_byte_view(bytes, offset, len)
-    };
-    seen_views.insert(dictionary_id, view);
+        raw_views.push(view);
+        return Ok(());
+    }
+    if let Some(cache) = seen_views.as_ref()
+        && let Some(view_pos) = cache.lookup(dictionary_id)
+    {
+        raw_views.push(raw_views[view_pos]);
+        return Ok(());
+    }
+    // Checking that every appended out-of-line entry begins on a non-continuation byte lets us
+    // validate the entire compacted buffer once in bulk via `simdutf8` after the loop.
+    if VALIDATE_UTF8 && (bytes[0] & 0xC0) == 0x80 {
+        return Err(ArrowError::InvalidArgumentError(
+            "invalid utf-8: dictionary entry begins with a UTF-8 continuation byte".to_string(),
+        )
+        .into());
+    }
+    if out_of_line_data
+        .len()
+        .checked_add(bytes.len())
+        .is_none_or(|len| len > i32::MAX as usize)
+    {
+        return Err(CodecError::OffsetOverflow {
+            detail: "Arrow ByteView buffer exceeds i32::MAX",
+        }
+        .into());
+    }
+    let offset = u32::try_from(out_of_line_data.len())
+        .expect("out_of_line_data length is bounded by i32::MAX");
+    let len = u32::try_from(bytes.len()).expect("dictionary entry length is bounded by i32::MAX");
+    out_of_line_data.extend_from_slice(bytes);
+    let view = encode_out_of_line_byte_view(bytes, offset, len);
+    if let Some(cache) = seen_views.as_mut() {
+        let view_pos = u32::try_from(raw_views.len())
+            .expect("selected view count is bounded by block row_count (u32)");
+        cache.insert(dictionary_id, view_pos);
+    }
     raw_views.push(view);
     Ok(())
 }
@@ -687,6 +957,12 @@ trait DictionaryIdSource {
         self,
         visit: impl FnMut(u32) -> Result<(), FrseArrowError>,
     ) -> Result<(), FrseArrowError>;
+
+    fn fill_views(
+        self,
+        dictionary_views: &[u128],
+        raw_views: &mut Vec<u128>,
+    ) -> Result<(), FrseArrowError>;
 }
 
 struct DictionaryIdRange<'a> {
@@ -700,6 +976,33 @@ impl DictionaryIdSource for DictionaryIdRange<'_> {
         visit: impl FnMut(u32) -> Result<(), FrseArrowError>,
     ) -> Result<(), FrseArrowError> {
         for_each_dictionary_id_in_range(self.export, self.range, visit)
+    }
+
+    fn fill_views(
+        self,
+        dictionary_views: &[u128],
+        raw_views: &mut Vec<u128>,
+    ) -> Result<(), FrseArrowError> {
+        let mut id_chunk = [0u32; 1024];
+        let mut row_offset = self.range.start;
+        while row_offset < self.range.end {
+            let next_boundary = if (row_offset & 63) != 0 {
+                (row_offset & !63).saturating_add(64)
+            } else {
+                row_offset.saturating_add(1024)
+            };
+            let chunk_end = next_boundary.min(self.range.end);
+            let chunk_len = (chunk_end - row_offset) as usize;
+            self.export
+                .unpack_ids_range(row_offset..chunk_end, &mut id_chunk[..chunk_len])?;
+            raw_views.extend(
+                id_chunk[..chunk_len]
+                    .iter()
+                    .map(|&dictionary_id| dictionary_views[dictionary_id as usize]),
+            );
+            row_offset = chunk_end;
+        }
+        Ok(())
     }
 }
 
@@ -719,10 +1022,76 @@ impl DictionaryIdSource for DictionaryIdTake<'_> {
         }
         Ok(())
     }
+
+    fn fill_views(
+        self,
+        dictionary_views: &[u128],
+        raw_views: &mut Vec<u128>,
+    ) -> Result<(), FrseArrowError> {
+        for &row_index in self.indices {
+            let dictionary_id = self.export.id_at(row_index)?;
+            raw_views.push(dictionary_views[dictionary_id as usize]);
+        }
+        Ok(())
+    }
 }
 
-/// Shared view builder for `WholeDictionary` range and take selections, deduplicating compacted
-/// out-of-line entries and UTF-8 validation across repeated dictionary IDs.
+struct DictionaryIdMask<'a> {
+    export: &'a WholeDictionaryExport<'a>,
+    mask: &'a [u64],
+}
+
+impl DictionaryIdSource for DictionaryIdMask<'_> {
+    fn for_each_id(
+        self,
+        mut visit: impl FnMut(u32) -> Result<(), FrseArrowError>,
+    ) -> Result<(), FrseArrowError> {
+        let row_count = self.export.row_count() as usize;
+        let word_count = row_count.div_ceil(BITMAP_WORD_BITS);
+        let mut group_ids = [0u32; BITMAP_WORD_BITS];
+        for (word_index, &raw_word) in self.mask.iter().take(word_count).enumerate() {
+            let base_row = word_index * BITMAP_WORD_BITS;
+            let group_len = (row_count - base_row).min(BITMAP_WORD_BITS);
+            let mut active = raw_word & word_tail_mask(group_len);
+            if active == 0 {
+                continue;
+            }
+            if active.count_ones() <= SPARSE_MASK_WORD_BITS_MAX {
+                while active != 0 {
+                    let bit = active.trailing_zeros();
+                    active &= active - 1;
+                    let row_id = u32::try_from(base_row).expect("row index fits in u32") + bit;
+                    visit(self.export.id_at(row_id)?)?;
+                }
+            } else {
+                let start = u32::try_from(base_row).expect("row index fits in u32");
+                let end = start + u32::try_from(group_len).expect("group_len <= 64");
+                self.export
+                    .unpack_ids_range(start..end, &mut group_ids[..group_len])?;
+                while active != 0 {
+                    let bit = active.trailing_zeros() as usize;
+                    active &= active - 1;
+                    visit(group_ids[bit])?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn fill_views(
+        self,
+        dictionary_views: &[u128],
+        raw_views: &mut Vec<u128>,
+    ) -> Result<(), FrseArrowError> {
+        self.for_each_id(|dictionary_id| {
+            raw_views.push(dictionary_views[dictionary_id as usize]);
+            Ok(())
+        })
+    }
+}
+
+/// Shared view builder for `WholeDictionary` range, take, and mask selections, deduplicating
+/// compacted out-of-line entries with a fast open-addressed cache and bulk `simdutf8` validation.
 fn whole_dictionary_views<const VALIDATE_UTF8: bool>(
     export: &WholeDictionaryExport<'_>,
     selected_len: usize,
@@ -736,8 +1105,8 @@ fn whole_dictionary_views<const VALIDATE_UTF8: bool>(
         let dictionary_offsets = export.dictionary_offsets();
         let mut raw_views = Vec::with_capacity(selected_len);
         let mut out_of_line_data = Vec::new();
-        let mut seen_views =
-            HashMap::with_capacity(selected_len.min(export.dictionary_count() as usize));
+        let mut seen_views = (selected_len > 2)
+            .then(|| CompactedViewCache::new(selected_len.min(export.dictionary_count() as usize)));
         source.for_each_id(|dictionary_id| {
             push_compacted_dictionary_view::<VALIDATE_UTF8>(
                 dictionary_data,
@@ -749,6 +1118,9 @@ fn whole_dictionary_views<const VALIDATE_UTF8: bool>(
             )
         })?;
         assert_eq!(raw_views.len(), selected_len, "one view per selected row");
+        if VALIDATE_UTF8 && !out_of_line_data.is_empty() {
+            validate_utf8_slice(&out_of_line_data)?;
+        }
         let buffers = if out_of_line_data.is_empty() {
             Vec::new()
         } else {
@@ -758,10 +1130,7 @@ fn whole_dictionary_views<const VALIDATE_UTF8: bool>(
     }
     let (dictionary_views, buffers) = dictionary_view_parts::<VALIDATE_UTF8>(export)?;
     let mut raw_views = Vec::with_capacity(selected_len);
-    source.for_each_id(|dictionary_id| {
-        raw_views.push(dictionary_views[dictionary_id as usize]);
-        Ok(())
-    })?;
+    source.fill_views(&dictionary_views, &mut raw_views)?;
     assert_eq!(raw_views.len(), selected_len, "one view per selected row");
     Ok((raw_views, buffers))
 }
@@ -786,6 +1155,23 @@ fn whole_dictionary_take_views<const VALIDATE_UTF8: bool>(
         export,
         indices.len(),
         DictionaryIdTake { export, indices },
+    )
+}
+
+/// Views for the `WholeDictionary` rows selected by `mask`, pointing into one copy of the
+/// dictionary (or a compact buffer of referenced out-of-line entries when `selected_rows` is small).
+fn whole_dictionary_mask_views<const VALIDATE_UTF8: bool>(
+    export: &WholeDictionaryExport<'_>,
+    mask: &[u64],
+    selected_rows: usize,
+) -> Result<(Vec<u128>, Vec<Buffer>), FrseArrowError> {
+    if selected_rows == export.row_count() as usize {
+        return whole_dictionary_range_views::<VALIDATE_UTF8>(export, 0..export.row_count());
+    }
+    whole_dictionary_views::<VALIDATE_UTF8>(
+        export,
+        selected_rows,
+        DictionaryIdMask { export, mask },
     )
 }
 
@@ -901,18 +1287,18 @@ impl ArrowByteOffset for i64 {
 
     fn from_u32_offsets(
         byte_offsets: Vec<u32>,
-        _data_len: usize,
+        data_len: usize,
         _overflow_detail: &'static str,
     ) -> Result<OffsetBuffer<Self>, CodecError> {
-        Ok(u32_offsets_to_i64(&byte_offsets))
+        Ok(u32_offsets_to_i64(&byte_offsets, data_len))
     }
 }
 
-/// Build a `StringArray` or `LargeStringArray` from `WholeDictionary` buffers whose dictionary
-/// entries were already validated as UTF-8.
+/// Build a `StringArray` or `LargeStringArray` from buffers already UTF-8 validated by this
+/// module (`validate_utf8_with_offsets` via `simdutf8`).
 #[allow(
     unsafe_code,
-    reason = "WholeDictionary UTF-8 validation over O(|dict|) dictionary entries avoids O(total_raw_bytes) re-validation in GenericByteArray::try_new"
+    reason = "single-pass simdutf8 validation (or O(|dict|) WholeDictionary validation) avoids scalar std::str::from_utf8 in GenericByteArray::try_new"
 )]
 fn new_validated_byte_array<T: ByteArrayType>(
     offsets: OffsetBuffer<T::Offset>,
@@ -925,38 +1311,38 @@ fn new_validated_byte_array<T: ByteArrayType>(
             .is_none_or(|null_buffer| null_buffer.len() == offsets.len() - 1),
         "Arrow null buffer length must match row count"
     );
-    // SAFETY: `offsets` was validated by `OffsetBuffer::new`, every slice in `values` is either
-    // empty (NULL) or copied from a dictionary already UTF-8 validated by
-    // `validate_utf8_with_offsets`, and `nulls.len()` was just asserted to match `offsets.len() - 1`.
+    // SAFETY: `offsets` was validated by `OffsetBuffer::new` and checked to span `0..values.len()`,
+    // every row slice in `values` was UTF-8 validated by `validate_utf8_with_offsets` (either
+    // directly over the decoded buffer or over the `WholeDictionary` table it was copied from),
+    // and `nulls.len()` was just asserted to match `offsets.len() - 1`.
     unsafe { GenericByteArray::<T>::new_unchecked(offsets, values, nulls) }
 }
 
-/// Finish a `range_to_string_array` / `take_to_string_array` decode, using `O(|dict|)` UTF-8
-/// validation on `WholeDictionary` blocks when the decoded selection exceeds the dictionary size
-/// (falling back to `StringArray::try_new` if an unreferenced dictionary entry is non-UTF-8).
+/// Finish a `range_to_string_array` / `take_to_string_array` / `mask_to_string_array` decode,
+/// using `O(|dict|)` `simdutf8` validation on `WholeDictionary` blocks when the decoded selection
+/// exceeds the dictionary size (falling back to validating the selected buffer with `simdutf8`
+/// otherwise or if an unreferenced dictionary entry is non-UTF-8).
 fn finish_selected_string_array(
     block: &FrseBlock,
     data: Vec<u8>,
     byte_offsets: Vec<u32>,
     nulls: Option<NullBuffer>,
 ) -> Result<StringArray, FrseArrowError> {
+    let whole_dict_utf8_checked = block.as_whole_dictionary().is_some_and(|export| {
+        data.len() > export.dictionary_data().len()
+            && validate_utf8_with_offsets(export.dictionary_data(), export.dictionary_offsets())
+                .is_ok()
+    });
+    if !whole_dict_utf8_checked {
+        validate_utf8_with_offsets(&data, &byte_offsets)?;
+    }
     let offset_buffer =
         u32_offsets_to_i32_owned(byte_offsets, data.len(), UTF8_OFFSET_OVERFLOW_DETAIL)?;
-    if let Some(export) = block.as_whole_dictionary()
-        && data.len() > export.dictionary_data().len()
-        && validate_utf8_with_offsets(export.dictionary_data(), export.dictionary_offsets()).is_ok()
-    {
-        return Ok(new_validated_byte_array::<arrow_array::types::Utf8Type>(
-            offset_buffer,
-            Buffer::from_vec(data),
-            nulls,
-        ));
-    }
-    Ok(StringArray::try_new(
+    Ok(new_validated_byte_array::<Utf8Type>(
         offset_buffer,
         Buffer::from_vec(data),
         nulls,
-    )?)
+    ))
 }
 
 fn decode_to_byte_array<T: ByteArrayType, const VALIDATE_UTF8: bool>(
@@ -977,9 +1363,12 @@ where
     let mut data = Vec::new();
     let mut byte_offsets = Vec::new();
     block.decode().all(&mut data, &mut byte_offsets);
+    if VALIDATE_UTF8 && !whole_dict_utf8_checked {
+        validate_utf8_with_offsets(&data, &byte_offsets)?;
+    }
     let offset_buffer = T::Offset::from_u32_offsets(byte_offsets, data.len(), overflow_detail)?;
     let nulls = build_arrow_nulls(block.validity_bitmap(), block.row_count() as usize);
-    if whole_dict_utf8_checked {
+    if VALIDATE_UTF8 {
         Ok(new_validated_byte_array::<T>(
             offset_buffer,
             Buffer::from_vec(data),
@@ -1036,11 +1425,16 @@ fn u32_offsets_to_i32_slice(
     u32_offsets_to_i32_owned(byte_offsets.to_vec(), data_len, overflow_detail)
 }
 
-fn u32_offsets_to_i64(byte_offsets: &[u32]) -> OffsetBuffer<i64> {
+fn u32_offsets_to_i64(byte_offsets: &[u32], data_len: usize) -> OffsetBuffer<i64> {
     assert_eq!(
         byte_offsets.first().copied(),
         Some(0),
         "decoded offsets start at 0"
+    );
+    assert_eq!(
+        byte_offsets.last().map(|&offset| offset as usize),
+        Some(data_len),
+        "decoded offsets end at the decoded byte length"
     );
     let offsets: Vec<i64> = byte_offsets
         .iter()
@@ -1616,14 +2010,220 @@ mod tests {
         assert_eq!(split_dict.anchor_mode(), AnchorMode::WholeDictionary);
         for b in [&split_framed, &split_dict] {
             for r in [
+                b.to_string_array().map(|_| ()),
+                b.to_large_string_array().map(|_| ()),
                 b.to_string_view_array().map(|_| ()),
+                b.range_to_string_array(0..2).map(|_| ()),
                 b.range_to_string_view_array(0..2).map(|_| ()),
+                b.take_to_string_array(&[0, 1]).map(|_| ()),
                 b.take_to_string_view_array(&[0, 1]).map(|_| ()),
+                b.mask_to_string_array(&[0b11, 0]).map(|_| ()),
+                b.mask_to_string_view_array(&[0b11, 0]).map(|_| ()),
             ] {
                 assert!(matches!(
                     r,
                     Err(FrseArrowError::Arrow(ArrowError::InvalidArgumentError(_)))
                 ));
+            }
+        }
+    }
+
+    /// Out-of-line (`> 12B`) split codepoints across compacted `WholeDictionary` entries are
+    /// rejected even when their concatenation would form valid UTF-8.
+    #[test]
+    fn compacted_whole_dictionary_rejects_out_of_line_split_codepoints() {
+        let codec = FrseCodec::default();
+        let mut ool_a = b"prefix_123456".to_vec();
+        ool_a.push(0xC3);
+        let mut ool_b = vec![0xA9];
+        ool_b.extend_from_slice(b"_suffix_123456");
+        let ool_rows: Vec<&[u8]> = (0..128)
+            .map(|i| match i % 16 {
+                0 => ool_a.as_slice(),
+                1 => ool_b.as_slice(),
+                k => [
+                    b"valid_out_of_line_entry_0".as_slice(),
+                    b"valid_out_of_line_entry_1".as_slice(),
+                    b"valid_out_of_line_entry_2".as_slice(),
+                    b"valid_out_of_line_entry_3".as_slice(),
+                ][k % 4],
+            })
+            .collect();
+        let ool_dict = codec.encode_arrow(&BinaryArray::from(ool_rows)).unwrap();
+        assert_eq!(ool_dict.anchor_mode(), AnchorMode::WholeDictionary);
+        assert!(matches!(
+            ool_dict.take_to_string_view_array(&[0, 1]),
+            Err(FrseArrowError::Arrow(ArrowError::InvalidArgumentError(_)))
+        ));
+        assert!(matches!(
+            ool_dict.mask_to_string_view_array(&[0b11, 0]),
+            Err(FrseArrowError::Arrow(ArrowError::InvalidArgumentError(_)))
+        ));
+    }
+
+    fn verify_zero_payload_block(codec: &FrseCodec, arr: &StringArray, label: &str) {
+        let encoded = codec.encode_arrow(arr).unwrap();
+        assert_eq!(encoded.anchor_mode(), AnchorMode::Direct, "{label}");
+        assert_eq!(
+            encoded.residual_mode(),
+            frse::ResidualMode::Empty,
+            "{label}"
+        );
+        let wire = encoded.to_bytes();
+        let block = FrseBlock::from_bytes(&wire, &frse::ReadOptions::new()).unwrap();
+        assert_eq!(block.anchor_mode(), AnchorMode::Direct, "{label}");
+        assert_eq!(block.total_raw_bytes(), 0, "{label}");
+
+        assert_eq!(block.to_string_array().unwrap(), *arr, "{label}");
+        let expected: Vec<Option<&str>> = arr.iter().collect();
+        let sv = block.to_string_view_array().unwrap();
+        assert!(sv.data_buffers().is_empty(), "{label}");
+        assert_string_views_match(&sv, &expected);
+
+        let bv = block.to_binary_view_array().unwrap();
+        assert!(bv.data_buffers().is_empty(), "{label}");
+        assert_eq!(bv.len(), arr.len(), "{label}");
+
+        let rv = block.range_to_string_view_array(10..70).unwrap();
+        assert!(rv.data_buffers().is_empty(), "{label}");
+        assert_string_views_match(&rv, &expected[10..70]);
+
+        let tv = block.take_to_string_view_array(&[0, 1, 63, 255]).unwrap();
+        assert!(tv.data_buffers().is_empty(), "{label}");
+        assert_string_views_match(
+            &tv,
+            &[expected[0], expected[1], expected[63], expected[255]],
+        );
+
+        let mask = [0b1010_0101u64, 0, u64::MAX, 1];
+        let mv = block.mask_to_string_view_array(&mask).unwrap();
+        assert!(mv.data_buffers().is_empty(), "{label}");
+        let ms = block.mask_to_string_array(&mask).unwrap();
+        let mask_expected: Vec<Option<&str>> = ms.iter().collect();
+        assert_string_views_match(&mv, &mask_expected);
+    }
+
+    /// All-NULL and all-empty blocks encode as `Direct/Empty` (never `WholeDictionary`), roundtrip
+    /// through the wire format, and take zero-payload fast paths in `frse-arrow`.
+    #[test]
+    fn zero_payload_all_null_and_all_empty_direct_empty_roundtrip() {
+        let codec = FrseCodec::default();
+        let all_null = StringArray::from(vec![Option::<&str>::None; 256]);
+        let all_empty = StringArray::from(vec![Some(""); 256]);
+        let mixed_empty: Vec<Option<&str>> = (0..256).map(|i| (i % 3 != 0).then_some("")).collect();
+        let mixed_arr = StringArray::from(mixed_empty);
+
+        verify_zero_payload_block(&codec, &all_null, "all_null");
+        verify_zero_payload_block(&codec, &all_empty, "all_empty");
+        verify_zero_payload_block(&codec, &mixed_arr, "mixed_null_empty");
+    }
+
+    fn verify_mask_parity_on_block(block: &FrseBlock, expected: &[Option<&str>], mask: &[u64]) {
+        let mut indices = Vec::new();
+        for row in 0..expected.len() {
+            if (mask[row / 64] >> (row % 64)) & 1 != 0 {
+                indices.push(u32::try_from(row).unwrap());
+            }
+        }
+        let expected_sel: Vec<Option<&str>> =
+            indices.iter().map(|&i| expected[i as usize]).collect();
+
+        let take_sa = block.take_to_string_array(&indices).unwrap();
+        let mask_sa = block.mask_to_string_array(mask).unwrap();
+        assert_eq!(mask_sa, take_sa);
+
+        let mask_sv = block.mask_to_string_view_array(mask).unwrap();
+        assert_string_views_match(&mask_sv, &expected_sel);
+
+        let expected_bytes: Vec<Option<&[u8]>> = expected_sel
+            .iter()
+            .map(|opt| opt.map(str::as_bytes))
+            .collect();
+        assert!(
+            block
+                .mask_to_binary_array(mask)
+                .unwrap()
+                .iter()
+                .eq(expected_bytes.iter().copied())
+        );
+        assert!(
+            block
+                .mask_to_binary_view_array(mask)
+                .unwrap()
+                .iter()
+                .eq(expected_bytes.iter().copied())
+        );
+    }
+
+    /// `mask_to_binary_array`, `mask_to_string_array`, `mask_to_binary_view_array`, and
+    /// `mask_to_string_view_array` match `take_to_*` across `WholeDictionary` and `Framed`
+    /// blocks (sparse, dense, empty, full, trailing bits, nulls, empty strings, multibyte UTF-8).
+    #[test]
+    fn mask_to_arrays_match_take_across_whole_dictionary_and_framed() {
+        let codec = FrseCodec::default();
+        let row_count = 197usize; // Non-multiple of 64 to exercise tail masking.
+        let dict_owned: Vec<Option<String>> = (0..row_count)
+            .map(|i| match i % 11 {
+                0 => None,
+                1 => Some(String::new()),
+                2 => Some("café".to_string()),
+                3 => Some("123456789012".to_string()),
+                _ => Some(format!("héllo_🦀_tenant_{:02}_out_of_line_payload", i % 19)),
+            })
+            .collect();
+        let framed_owned: Vec<Option<String>> = (0..row_count)
+            .map(|i| match i % 9 {
+                0 => None,
+                1 => Some(String::new()),
+                2 => Some("🦀hi".to_string()),
+                _ => Some(format!(
+                    "https://example.org/日本語/row_{i:04}/payload_café"
+                )),
+            })
+            .collect();
+
+        let dict_refs: Vec<Option<&str>> = dict_owned.iter().map(Option::as_deref).collect();
+        let framed_refs: Vec<Option<&str>> = framed_owned.iter().map(Option::as_deref).collect();
+        let dict_block = codec
+            .encode_arrow(&StringArray::from(dict_refs.clone()))
+            .unwrap();
+        let framed_block = codec
+            .encode_arrow(&StringArray::from(framed_refs.clone()))
+            .unwrap();
+        assert_eq!(dict_block.anchor_mode(), AnchorMode::WholeDictionary);
+        assert_ne!(framed_block.anchor_mode(), AnchorMode::WholeDictionary);
+
+        // 4 words cover 197 rows (last word has 5 valid bits + 59 ignored tail bits).
+        let masks: Vec<Vec<u64>> = vec![
+            vec![0, 0, 0, 0],
+            vec![u64::MAX, u64::MAX, u64::MAX, u64::MAX],
+            vec![0b1, 0, 0, 1u64 << 4 | (1u64 << 63)],
+            vec![0x0001_0001_0001_0001, 0x0101_0000_0000_0000, 0, 31],
+            vec![
+                0x5555_5555_5555_5555,
+                0xAAAA_AAAA_AAAA_AAAA,
+                u64::MAX,
+                0b10101,
+            ],
+            vec![0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xDEAD_BEEF],
+        ];
+
+        for (block, expected) in [(&dict_block, &dict_refs), (&framed_block, &framed_refs)] {
+            for short_res in [
+                block.mask_to_binary_array(&[0, 0, 0]).map(|_| ()),
+                block.mask_to_string_array(&[0, 0, 0]).map(|_| ()),
+                block.mask_to_binary_view_array(&[0, 0, 0]).map(|_| ()),
+                block.mask_to_string_view_array(&[0, 0, 0]).map(|_| ()),
+            ] {
+                assert!(matches!(
+                    short_res,
+                    Err(FrseArrowError::Codec(CodecError::Row(
+                        RowError::BufferTooSmall { required: 4 }
+                    )))
+                ));
+            }
+            for mask in &masks {
+                verify_mask_parity_on_block(block, expected, mask);
             }
         }
     }

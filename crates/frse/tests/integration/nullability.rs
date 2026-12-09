@@ -424,6 +424,7 @@ fn nullable_all_anchor_and_residual_modes_and_null_vs_empty() {
                 frse::EncodeOptions::new(),
             )
             .unwrap();
+        assert_eq!(block.anchor_mode(), AnchorMode::Direct);
         assert_eq!(block.residual_mode(), ResidualMode::Empty);
         assert_eq!(block.null_count(), 130);
         assert_eq!(block.prune().value_min(), None);

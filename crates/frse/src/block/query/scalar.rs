@@ -70,6 +70,10 @@ impl FrseBlock {
             BlockData::Framed {
                 row_out_offsets, ..
             } => {
+                if row_out_offsets[start] == row_out_offsets[end] {
+                    dst.fill(0);
+                    return Ok(());
+                }
                 // Prefix-sum differences; NULL rows already have zero span.
                 let starts = &row_out_offsets[start..end];
                 let ends = &row_out_offsets[start + 1..=end];

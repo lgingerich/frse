@@ -38,6 +38,19 @@ pub(super) fn ensure_decode_buf<T: Copy + Default>(buf: &mut Vec<T>, needed: usi
     }
 }
 
+/// Fill `row_offsets` with `len` zeros, using `vec![0u32; len]` (`calloc`) on under-capacity
+/// buffers to avoid eager page faults and reusing existing capacity when already large enough.
+#[inline]
+pub(super) fn fill_zero_offsets(row_offsets: &mut Vec<u32>, len: usize) {
+    if row_offsets.capacity() < len {
+        *row_offsets = Vec::new();
+        *row_offsets = vec![0u32; len];
+    } else {
+        row_offsets.clear();
+        row_offsets.resize(len, 0);
+    }
+}
+
 /// Split `slice` at the ascending indices `[split1, split2, split3]` into four quarters.
 #[inline(always)]
 pub(super) fn split_quarters<T>(
@@ -91,6 +104,10 @@ impl FrseBlock {
             return Err(RowError::buffer_too_small(total_raw as u64).into());
         }
         let offsets_slice = &mut row_offsets[..need_offsets];
+        if total_raw == 0 {
+            offsets_slice.fill(0);
+            return Ok(0);
+        }
         if let Some((row_out_offsets, payload)) = self.direct_raw_parts() {
             offsets_slice.copy_from_slice(row_out_offsets);
             output[..total_raw].copy_from_slice(&payload[..total_raw]);
@@ -221,6 +238,11 @@ impl FrseBlock {
             return;
         }
         let total_raw = self.total_raw_bytes() as usize;
+        if total_raw == 0 {
+            output.clear();
+            fill_zero_offsets(row_offsets, self.row_count as usize + 1);
+            return;
+        }
         if let Some((row_out_offsets, payload)) = self.direct_raw_parts() {
             output.clear();
             output.extend_from_slice(&payload[..total_raw]);

@@ -88,34 +88,12 @@ impl FrseBlock {
         let mut scratch = options
             .scratch
             .map(|codec_scratch| &mut codec_scratch.symbol);
-        let settings = EncodeSettings {
-            config,
-            seed: options.seed,
-            cached_symbol: None,
-        };
         let row_count = rows.len();
 
-        // Empty or all-NULL block. All-NULL blocks store compactly as `WholeDictionary`
-        // (1 constant `""` anchor -> 4B per 64 rows) for `>= 16` rows; empty and tiny blocks are
-        // `Direct + Empty`.
+        // Empty or all-NULL block: always encode as `Direct + Empty` (100% wire-compatible,
+        // avoiding `WholeDictionary` table/mini-block overhead and enabling O(R) zero-fill decode).
         if rows.null_count() == row_count {
-            let rows = if row_count >= 16 && config.allow_whole_dictionary() {
-                match Self::encode_whole_dictionary(rows, settings, scratch) {
-                    Ok(block) => return block,
-                    Err(rows) => rows,
-                }
-            } else {
-                rows
-            };
-            let (row_out_offsets, total_raw_bytes) = collect_row_offsets(&rows);
-            return Self::finish_direct(
-                rows,
-                total_raw_bytes,
-                config.checksum(),
-                row_out_offsets,
-                ResidualData::Empty,
-                None,
-            );
+            return Self::finish_zero_payload(rows, config.checksum());
         }
 
         let sample = collect_anchor_sample(&rows);
@@ -194,6 +172,22 @@ impl FrseBlock {
                 scratch,
             ),
         }
+    }
+
+    /// Encode any zero-payload (`AllNull` or `AllEmpty`) block as wire-compatible `Direct + Empty`.
+    pub(super) fn finish_zero_payload<'a, R: OwnedRowSource<'a>>(
+        rows: R,
+        has_checksum: bool,
+    ) -> Self {
+        let row_out_offsets = vec![0u32; rows.len() + 1];
+        Self::finish_direct(
+            rows,
+            0,
+            has_checksum,
+            row_out_offsets,
+            ResidualData::Empty,
+            None,
+        )
     }
 
     /// The one constructor for encoded blocks: takes the validity bitmap from `rows` and

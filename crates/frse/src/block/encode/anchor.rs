@@ -304,6 +304,9 @@ impl FrseBlock {
         let Some(dedup) = Self::deduplicate_whole_dictionary_rows(&rows) else {
             return Err(rows);
         };
+        if dedup.total_raw == 0 {
+            return Ok(Self::finish_zero_payload(rows, settings.config.checksum()));
+        }
         let SortedWholeDictionaryAnchors {
             anchor_data,
             anchor_offsets,

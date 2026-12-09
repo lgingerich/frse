@@ -16,7 +16,8 @@ use super::framed::{
 };
 use super::whole_dictionary::{WHOLE_DICT_QUARTER_GROUPS_MIN, decode_whole_dictionary_simd};
 use super::{
-    WholeDictionaryRows, copy_padded_slice, copy_repeated_slice, ensure_decode_buf, split_quarters,
+    WholeDictionaryRows, copy_padded_slice, copy_repeated_slice, ensure_decode_buf,
+    fill_zero_offsets, split_quarters,
 };
 use crate::codecs::mini_block::{
     GroupKind, MINI_BLOCK_ROW_MASK, MINI_BLOCK_ROW_SHIFT, MINI_BLOCK_ROWS, MiniBlockIds,
@@ -102,6 +103,11 @@ impl FrseBlock {
                     "row_out_offsets ascend: encode and parse build them as prefix sums"
                 );
                 let total = (row_out_offsets[row_range.end] - base) as usize;
+                if total == 0 {
+                    output.clear();
+                    fill_zero_offsets(row_offsets, row_range.len() + 1);
+                    return Ok(());
+                }
                 row_offsets.clear();
                 row_offsets.reserve(row_range.len() + 1);
                 for &offset in &row_out_offsets[row_range.start..=row_range.end] {
@@ -292,6 +298,16 @@ impl FrseBlock {
                 row_out_offsets,
                 residuals,
             } => {
+                if row_out_offsets[self.row_count as usize] == 0 {
+                    for &row_u32 in indices {
+                        if row_u32 >= self.row_count {
+                            return Err(RowError::id_out_of_bounds(row_u32).into());
+                        }
+                    }
+                    output.clear();
+                    fill_zero_offsets(row_offsets, indices.len() + 1);
+                    return Ok(());
+                }
                 let framed = FramedRows {
                     prefix: prefix.as_ref(),
                     row_out_offsets,
@@ -365,6 +381,11 @@ impl FrseBlock {
                 row_out_offsets,
                 residuals,
             } => {
+                if row_out_offsets[row_count] == 0 {
+                    output.clear();
+                    fill_zero_offsets(row_offsets, selected_rows + 1);
+                    return Ok(());
+                }
                 let framed = FramedRows {
                     prefix: prefix.as_ref(),
                     row_out_offsets,
