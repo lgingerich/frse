@@ -12,7 +12,7 @@ use super::select::{
 use super::{EncodeSettings, OwnedRowSource};
 use crate::block::{
     AnchorMode, BlockData, CodecScratch, EncodeInput, EncodeOptions, EncodeSource, FrseBlock,
-    FrseCodec, PrefixFrame, PrefixIndex, ResidualMode,
+    FrseCodec, PrefixFrame, PrefixIndex, ResidualMode, SharedWholeDictionary,
 };
 use crate::codecs::symbol::{SeedDictionary, SymbolEncoder, SymbolTable};
 use crate::errors::CodecError;
@@ -263,6 +263,28 @@ impl ColumnEncoder {
                 }
             },
         }
+    }
+
+    /// Encode `input` against a [`SharedWholeDictionary`] when every valid row is covered (zero
+    /// anchor-table bytes on the wire), falling back automatically to [`Self::encode_with`] if any
+    /// row is unseen.
+    ///
+    /// # Errors
+    /// Returns [`CodecError::InvalidInput`] or [`CodecError::LimitExceeded`] if `input` violates
+    /// structural or block-capacity preconditions.
+    pub fn encode_with_shared_dictionary(
+        &mut self,
+        input: EncodeInput<'_>,
+        dict: &SharedWholeDictionary,
+        seed: Option<&SeedDictionary>,
+    ) -> Result<FrseBlock, CodecError> {
+        if let Some(block) =
+            FrseBlock::try_encode_with_shared_dictionary(input, dict, &self.codec.config())?
+        {
+            self.record_last_ratio(&block);
+            return Ok(block);
+        }
+        self.encode_with(input, seed)
     }
 
     fn encode_source<'a, R: OwnedRowSource<'a>>(

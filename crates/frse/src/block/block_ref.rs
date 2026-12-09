@@ -23,8 +23,11 @@ use std::ops::Bound;
 use std::sync::OnceLock;
 
 use super::query::prune::{interval_is_empty, zone_map_excludes};
-use super::wire::{HeaderFlags, IntegrityChecked, ParsedHeader, ReadOptions, verify_external_seed};
-use super::{AnchorMode, FrseBlock, ResidualMode, WIRE_HEADER_BYTES};
+use super::wire::{
+    HeaderFlags, IntegrityChecked, ParsedHeader, ReadOptions, verify_external_seed,
+    verify_external_whole_dictionary,
+};
+use super::{AnchorMode, FrseBlock, ResidualMode, SharedWholeDictionary, WIRE_HEADER_BYTES};
 use crate::codecs::mini_block::MiniBlockIds;
 use crate::codecs::radix::{Alphabet16, Alphabet64, SkeletonTemplate};
 use crate::codecs::symbol::{SeedDictionary, SymbolTable};
@@ -83,6 +86,7 @@ pub struct FrseBlockRef<'a> {
     has_checksum: bool,
     external_seed_fingerprint: Option<u128>,
     seed: Option<SeedDictionary>,
+    external_whole_dict_fingerprint: Option<u128>,
     rows_max: u32,
     decoded_bytes_max: u32,
     metadata: BorrowedMetadata<'a>,
@@ -134,6 +138,7 @@ impl<'a> FrseBlockRef<'a> {
             row_count,
             has_nulls,
             anchor_front_coded,
+            external_whole_dict,
             body,
             ..
         } = header;
@@ -163,18 +168,14 @@ impl<'a> FrseBlockRef<'a> {
             Self::parse_borrowed_from_header_seed(&mut reader, flags, external_seed)?;
 
         // 2. Borrowed metadata (`O(1)` zero-copy across all anchor modes).
-        let metadata = match flags.anchor_mode {
-            AnchorMode::Direct => parse_direct_borrowed_metadata(reader, flags, row_count)?,
-            AnchorMode::Stride8Prefix | AnchorMode::PrefixDictionary => {
-                parse_prefix_borrowed_metadata(reader, flags, row_count)?
-            }
-            AnchorMode::WholeDictionary => parse_whole_dictionary_borrowed_metadata(
-                reader,
-                flags,
-                row_count,
-                anchor_front_coded,
-            )?,
-        };
+        let (metadata, external_whole_dict_fingerprint) = parse_borrowed_metadata(
+            reader,
+            flags,
+            row_count,
+            anchor_front_coded,
+            external_whole_dict,
+            options.external_whole_dict,
+        )?;
 
         let null_count = if validity.is_none() {
             OnceLock::from(0)
@@ -201,6 +202,7 @@ impl<'a> FrseBlockRef<'a> {
             } else {
                 None
             },
+            external_whole_dict_fingerprint,
             rows_max: options.rows_max,
             decoded_bytes_max: options.decoded_bytes_max,
             metadata,
@@ -296,6 +298,20 @@ impl<'a> FrseBlockRef<'a> {
                 mini_block_raw,
                 ..
             } => (anchor_lens, anchor_count, mini_block_raw),
+            BorrowedMetadata::ExternalWholeDictionary {
+                dict,
+                mini_block_raw,
+            } => {
+                let mut reader = WireReader::new(mini_block_raw);
+                let total = MiniBlockIds::sum_wire_lengths(
+                    &mut reader,
+                    self.row_count as usize,
+                    dict.anchor_count(),
+                    |id| Ok(narrow(dict.anchors.len_of(id))),
+                )?;
+                reader.finish()?;
+                return Ok(total);
+            }
             BorrowedMetadata::DirectEmpty { row_lens }
             | BorrowedMetadata::DirectOpaque { row_lens }
             | BorrowedMetadata::DirectAlphabet { row_lens, .. }
@@ -477,6 +493,20 @@ impl<'a> FrseBlockRef<'a> {
         self.external_seed_fingerprint
     }
 
+    /// Returns `true` if this block references an external [`SharedWholeDictionary`].
+    #[inline]
+    #[must_use]
+    pub const fn uses_external_whole_dictionary(&self) -> bool {
+        self.external_whole_dict_fingerprint.is_some()
+    }
+
+    /// External 128-bit fingerprint if this block uses an external [`SharedWholeDictionary`].
+    #[inline]
+    #[must_use]
+    pub const fn external_whole_dictionary_fingerprint(&self) -> Option<u128> {
+        self.external_whole_dict_fingerprint
+    }
+
     /// Returns `true` if the full [`FrseBlock`] has been materialized into the internal cache.
     #[inline]
     #[must_use]
@@ -524,7 +554,8 @@ impl<'a> FrseBlockRef<'a> {
             BorrowedMetadata::DirectOpaque { .. }
             | BorrowedMetadata::DirectAlphabet { .. }
             | BorrowedMetadata::DirectSkeleton { .. }
-            | BorrowedMetadata::PrefixFramed { .. } => None,
+            | BorrowedMetadata::PrefixFramed { .. }
+            | BorrowedMetadata::ExternalWholeDictionary { .. } => None,
         }
     }
 
@@ -550,7 +581,8 @@ impl<'a> FrseBlockRef<'a> {
             BorrowedMetadata::DirectOpaque { .. }
             | BorrowedMetadata::DirectAlphabet { .. }
             | BorrowedMetadata::DirectSkeleton { .. }
-            | BorrowedMetadata::PrefixFramed { .. } => None,
+            | BorrowedMetadata::PrefixFramed { .. }
+            | BorrowedMetadata::ExternalWholeDictionary { .. } => None,
         }
     }
 
@@ -578,6 +610,9 @@ impl<'a> FrseBlockRef<'a> {
                 BorrowedAnchorBounds::MinOnly(min) => needle >= *min,
                 BorrowedAnchorBounds::None => true,
             },
+            BorrowedMetadata::ExternalWholeDictionary { dict, .. } => {
+                dict.anchors.binary_search(needle).is_ok()
+            }
             BorrowedMetadata::DirectOpaque { .. } | BorrowedMetadata::PrefixFramed { .. } => true,
         }
     }
@@ -609,6 +644,20 @@ impl<'a> FrseBlockRef<'a> {
                 },
                 BorrowedAnchorBounds::None => true,
             },
+            BorrowedMetadata::ExternalWholeDictionary { dict, .. } => {
+                let anchors = &dict.anchors;
+                let start = match lower {
+                    Bound::Unbounded => 0,
+                    Bound::Included(bound) => anchors.partition_point(|a| a < bound),
+                    Bound::Excluded(bound) => anchors.partition_point(|a| a <= bound),
+                };
+                let end = match upper {
+                    Bound::Unbounded => anchors.count(),
+                    Bound::Included(bound) => anchors.partition_point(|a| a <= bound),
+                    Bound::Excluded(bound) => anchors.partition_point(|a| a < bound),
+                };
+                start < end
+            }
             BorrowedMetadata::DirectOpaque { .. }
             | BorrowedMetadata::DirectAlphabet { .. }
             | BorrowedMetadata::DirectSkeleton { .. }
@@ -654,6 +703,16 @@ impl<'a> FrseBlockRef<'a> {
                 }
                 BorrowedAnchorBounds::None => true,
             },
+            BorrowedMetadata::ExternalWholeDictionary { .. } => with_query_scratch(
+                |scratch| &scratch.bound,
+                |bound_buffer| {
+                    let upper = next_prefix_upper_bound(prefix, bound_buffer);
+                    self.might_contain_range(
+                        Bound::Included(prefix),
+                        upper.map_or(Bound::Unbounded, Bound::Excluded),
+                    )
+                },
+            ),
             BorrowedMetadata::DirectOpaque { .. } | BorrowedMetadata::PrefixFramed { .. } => true,
         }
     }
@@ -677,7 +736,8 @@ impl<'a> FrseBlockRef<'a> {
             } => skeleton.might_contain_substring(needle, alphabet),
             BorrowedMetadata::DirectOpaque { .. }
             | BorrowedMetadata::PrefixFramed { .. }
-            | BorrowedMetadata::WholeDictionary { .. } => true,
+            | BorrowedMetadata::WholeDictionary { .. }
+            | BorrowedMetadata::ExternalWholeDictionary { .. } => true,
         }
     }
 
@@ -716,8 +776,13 @@ impl<'a> FrseBlockRef<'a> {
     }
 
     fn materialize_block(&self) -> Result<FrseBlock, CodecError> {
+        let shared_dict = match &self.metadata {
+            BorrowedMetadata::ExternalWholeDictionary { dict, .. } => Some(dict),
+            _ => None,
+        };
         let options = ReadOptions::new()
             .with_optional_seed(self.seed.as_ref())
+            .with_optional_shared_dictionary(shared_dict)
             .with_rows_max(self.rows_max)
             .with_decoded_bytes_max(self.decoded_bytes_max);
         // Integrity was already established at construction (`from_bytes_checksummed` or
@@ -786,6 +851,49 @@ enum BorrowedMetadata<'a> {
         mini_block_raw: &'a [u8],
         anchor_bounds: BorrowedAnchorBounds<'a>,
     },
+    /// Borrowed mini-block ID stream for a `WholeDictionary` block referencing an external
+    /// [`SharedWholeDictionary`].
+    ExternalWholeDictionary {
+        dict: SharedWholeDictionary,
+        mini_block_raw: &'a [u8],
+    },
+}
+
+fn parse_borrowed_metadata<'a>(
+    mut reader: WireReader<'a>,
+    flags: HeaderFlags,
+    row_count: u32,
+    anchor_front_coded: bool,
+    external_whole_dict: bool,
+    supplied_dict: Option<&SharedWholeDictionary>,
+) -> Result<(BorrowedMetadata<'a>, Option<u128>), CodecError> {
+    match flags.anchor_mode {
+        AnchorMode::Direct => Ok((
+            parse_direct_borrowed_metadata(reader, flags, row_count)?,
+            None,
+        )),
+        AnchorMode::Stride8Prefix | AnchorMode::PrefixDictionary => Ok((
+            parse_prefix_borrowed_metadata(reader, flags, row_count)?,
+            None,
+        )),
+        AnchorMode::WholeDictionary if external_whole_dict => {
+            let (dict, fingerprint) =
+                verify_external_whole_dictionary(&mut reader, supplied_dict, row_count as usize)?;
+            let remaining = reader.remaining();
+            let mini_block_raw = reader.read_bytes(remaining)?;
+            Ok((
+                BorrowedMetadata::ExternalWholeDictionary {
+                    dict: dict.clone(),
+                    mini_block_raw,
+                },
+                Some(fingerprint),
+            ))
+        }
+        AnchorMode::WholeDictionary => Ok((
+            parse_whole_dictionary_borrowed_metadata(reader, flags, row_count, anchor_front_coded)?,
+            None,
+        )),
+    }
 }
 
 #[inline]

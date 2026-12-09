@@ -363,6 +363,7 @@ impl FrseBlock {
                 total_raw_bytes: total_raw,
                 symbol_table: compression.symbol_table,
                 external_seed_fingerprint: compression.seed_fingerprint,
+                external_whole_dict_fingerprint: None,
                 data: BlockData::WholeDictionary {
                     anchors: crate::block::LazyAnchorTable::from_eager(anchors),
                     ids: mini_ids,
@@ -418,6 +419,7 @@ impl FrseBlock {
                 total_raw_bytes: narrow(total_raw_bytes),
                 symbol_table: payload.anchors.symbol_table,
                 external_seed_fingerprint: payload.anchors.seed_fingerprint,
+                external_whole_dict_fingerprint: None,
                 data: BlockData::Framed {
                     prefix: Some(prefix),
                     row_out_offsets,
@@ -497,6 +499,7 @@ impl FrseBlock {
                 total_raw_bytes: narrow(total_raw_bytes),
                 symbol_table: payload.anchors.symbol_table,
                 external_seed_fingerprint: payload.anchors.seed_fingerprint,
+                external_whole_dict_fingerprint: None,
                 data: BlockData::Framed {
                     prefix: Some(prefix),
                     row_out_offsets,
@@ -509,7 +512,7 @@ impl FrseBlock {
 
 /// Decoded output byte offset of each 64-row mini-block group (`group_count + 1` prefix sums):
 /// the summed anchor lengths of the group's rows.
-fn encode_whole_dictionary_group_offsets(
+pub(in crate::block) fn encode_whole_dictionary_group_offsets(
     mini_ids: &MiniBlockIds,
     ids: &[u32],
     anchor_offsets: &[u32],

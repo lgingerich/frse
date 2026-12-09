@@ -2227,4 +2227,74 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn shared_whole_dictionary_arrow_roundtrip_parity() {
+        use frse::{EncodeInput, FrseBlock, SharedWholeDictionary};
+
+        let codec = FrseCodec::default();
+        let vocab: Vec<String> = std::iter::once(String::new())
+            .chain((0..32).map(|i| format!("https://cdn.example.org/assets/v1/item-{i:04}.js")))
+            .collect();
+        let block0_vals: Vec<Option<&str>> = (0..512)
+            .map(|i| (i % 13 != 0).then(|| vocab[i % vocab.len()].as_str()))
+            .collect();
+        let block0 = codec.encode_arrow(&StringArray::from(block0_vals)).unwrap();
+        let dict = SharedWholeDictionary::from_block(&block0).expect("WholeDictionary");
+        let dict_loaded = SharedWholeDictionary::from_bytes(&dict.to_bytes()).unwrap();
+
+        let block1_vals: Vec<Option<&str>> = (0..256)
+            .map(|i| (i % 11 != 0).then(|| vocab[5 + (i * 3) % 15].as_str()))
+            .collect();
+        let arr1 = StringArray::from(block1_vals.clone());
+        let slices: Vec<&[u8]> = block1_vals
+            .iter()
+            .map(|v| v.map_or(&b""[..], str::as_bytes))
+            .collect();
+        let validity = arr1.nulls().unwrap().validity();
+        let ext_block = codec
+            .try_encode_with_shared_dictionary(
+                EncodeInput::slices(&slices).with_validity(validity),
+                &dict_loaded,
+            )
+            .unwrap()
+            .expect("covered by shared dictionary");
+        assert!(ext_block.uses_external_whole_dictionary());
+        let loaded = FrseBlock::from_bytes_trusted_with_shared_dictionary(
+            &ext_block.to_bytes(),
+            &dict_loaded,
+        )
+        .unwrap();
+
+        let out_str = loaded.to_string_array().unwrap();
+        assert_eq!(out_str, arr1);
+
+        let out_view = loaded.to_string_view_array().unwrap();
+        assert_eq!(out_view.len(), arr1.len());
+        for i in 0..arr1.len() {
+            assert_eq!(out_view.is_null(i), arr1.is_null(i));
+            if !arr1.is_null(i) {
+                assert_eq!(out_view.value(i), arr1.value(i));
+            }
+        }
+
+        let out_dict = loaded
+            .to_dictionary_array()
+            .unwrap()
+            .expect("WholeDictionary");
+        assert_eq!(out_dict.len(), arr1.len());
+        let dict_values = out_dict
+            .values()
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert_eq!(dict_values.len(), dict_loaded.anchor_count());
+        for i in 0..arr1.len() {
+            assert_eq!(out_dict.is_null(i), arr1.is_null(i));
+            if !arr1.is_null(i) {
+                let key = out_dict.keys().value(i) as usize;
+                assert_eq!(dict_values.value(key), arr1.value(i));
+            }
+        }
+    }
 }

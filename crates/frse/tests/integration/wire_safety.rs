@@ -303,8 +303,8 @@ fn rejects_bad_headers_reserved_flags_and_trailing_bytes() {
         Some(CodecError::InvalidHeader)
     );
 
-    // Reserved extension flags (byte 6 != 0) must fail with InvalidHeader.
-    for bad_ext_flags in [0x08u8, 0x10u8, 0x80u8, 0xFFu8] {
+    // Reserved extension flags (bits 4..=7) must fail with InvalidHeader.
+    for bad_ext_flags in [0x10u8, 0x20u8, 0x80u8, 0xFFu8] {
         let mut wire = valid.clone();
         wire[6] = bad_ext_flags;
         assert_eq!(
@@ -980,13 +980,14 @@ fn rejects_non_canonical_continuous_u12_stream() {
 fn rejects_reserved_ext_flags_and_non_canonical_mini_block_alphabet_skeleton() {
     use frse::FrseBlockRef;
 
-    // 1. Reserved ext_flags bits (bits 3..=7, e.g. 0x08..=0x80) must be rejected with
-    //    InvalidHeader, and bit 2 (EXT_ANCHOR_FRONT_CODED) must be rejected on non-WholeDictionary.
+    // 1. Reserved ext_flags bits (bits 4..=7, e.g. 0x10..=0x80) must be rejected with
+    //    InvalidHeader, and bits 2..=3 (EXT_ANCHOR_FRONT_CODED / EXT_EXTERNAL_WHOLE_DICT) must be
+    //    rejected on non-WholeDictionary.
     let valid_wire = FrseCodec::default()
         .encode(&[b"apple", b"zebra"])
         .unwrap()
         .to_bytes();
-    for bit in 3u8..8 {
+    for bit in 4u8..8 {
         let mut corrupted = valid_wire.clone();
         corrupted[6] |= 1u8 << bit;
         assert_eq!(
@@ -1000,16 +1001,18 @@ fn rejects_reserved_ext_flags_and_non_canonical_mini_block_alphabet_skeleton() {
             "FrseBlockRef must reject reserved ext_flags bit {bit}"
         );
     }
-    let mut bad_front_coded = valid_wire.clone();
-    bad_front_coded[6] |= 0x04;
-    assert!(matches!(
-        FrseBlock::from_bytes(&bad_front_coded, &ReadOptions::default()),
-        Err(CodecError::CorruptBlock { .. })
-    ));
-    assert!(matches!(
-        FrseBlockRef::from_bytes_trusted(&bad_front_coded, &ReadOptions::default()),
-        Err(CodecError::CorruptBlock { .. })
-    ));
+    for flag in [0x04u8, 0x08u8] {
+        let mut bad_flag = valid_wire.clone();
+        bad_flag[6] |= flag;
+        assert!(matches!(
+            FrseBlock::from_bytes(&bad_flag, &ReadOptions::default()),
+            Err(CodecError::CorruptBlock { .. })
+        ));
+        assert!(matches!(
+            FrseBlockRef::from_bytes_trusted(&bad_flag, &ReadOptions::default()),
+            Err(CodecError::CorruptBlock { .. })
+        ));
+    }
 
     // 2. Non-zero trailing padding bits in a partial packed MiniBlockIds group.
     let mut mini_block_wire = Vec::new();

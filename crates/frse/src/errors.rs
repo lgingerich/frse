@@ -38,6 +38,18 @@ pub enum CodecError {
         /// 128-bit fingerprint of the supplied seed dictionary.
         actual: u128,
     },
+    /// The block requires an externally supplied
+    /// [`SharedWholeDictionary`](crate::SharedWholeDictionary), but `None` was provided to
+    /// deserialization.
+    MissingExternalWholeDictionary,
+    /// The supplied external [`SharedWholeDictionary`](crate::SharedWholeDictionary) does not
+    /// match the 128-bit fingerprint recorded in the block.
+    WholeDictionaryMismatch {
+        /// 128-bit fingerprint recorded in the block.
+        expected: u128,
+        /// 128-bit fingerprint of the supplied shared whole dictionary.
+        actual: u128,
+    },
     /// CRC32C integrity checksum verification failed.
     ChecksumMismatch {
         /// Checksum stored at the end of the block.
@@ -106,6 +118,14 @@ impl fmt::Display for CodecError {
             Self::SeedMismatch { expected, actual } => write!(
                 f,
                 "external seed dictionary fingerprint mismatch: \
+                 expected {expected:#034x}, got {actual:#034x}"
+            ),
+            Self::MissingExternalWholeDictionary => f.write_str(
+                "block requires an external shared whole dictionary, but none was provided",
+            ),
+            Self::WholeDictionaryMismatch { expected, actual } => write!(
+                f,
+                "external shared whole dictionary fingerprint mismatch: \
                  expected {expected:#034x}, got {actual:#034x}"
             ),
             Self::ChecksumMismatch { expected, actual } => write!(

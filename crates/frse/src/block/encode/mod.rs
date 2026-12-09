@@ -18,6 +18,7 @@ mod column;
 mod residual;
 mod select;
 
+pub(super) use anchor::encode_whole_dictionary_group_offsets;
 pub use column::ColumnEncoder;
 
 use std::sync::{Arc, OnceLock};
@@ -192,7 +193,7 @@ impl FrseBlock {
 
     /// The one constructor for encoded blocks: takes the validity bitmap from `rows` and
     /// initializes lazy `zone_map` and `wire_len` caches.
-    fn assemble<'a, R: OwnedRowSource<'a>>(
+    pub(super) fn assemble<'a, R: OwnedRowSource<'a>>(
         rows: R,
         has_checksum: bool,
         contents: BlockContents,
@@ -201,6 +202,7 @@ impl FrseBlock {
             total_raw_bytes,
             symbol_table,
             external_seed_fingerprint,
+            external_whole_dict_fingerprint,
             data,
         } = contents;
         let row_count = rows.len();
@@ -220,6 +222,7 @@ impl FrseBlock {
             zone_map: OnceLock::new(),
             symbol_table,
             external_seed_fingerprint,
+            external_whole_dict_fingerprint,
             data,
             wire_len: OnceLock::new(),
         }
@@ -228,12 +231,14 @@ impl FrseBlock {
 
 /// The parts of a block an encoder chooses; [`FrseBlock::assemble`] adds the row count, validity,
 /// and checksum flag.
-struct BlockContents {
-    total_raw_bytes: u32,
-    symbol_table: Option<Arc<SymbolTable>>,
+pub(super) struct BlockContents {
+    pub(super) total_raw_bytes: u32,
+    pub(super) symbol_table: Option<Arc<SymbolTable>>,
     /// Set when `symbol_table` is the caller's seed dictionary.
-    external_seed_fingerprint: Option<u128>,
-    data: BlockData,
+    pub(super) external_seed_fingerprint: Option<u128>,
+    /// Set when `BlockData::WholeDictionary::anchors` is a shared external whole dictionary.
+    pub(super) external_whole_dict_fingerprint: Option<u128>,
+    pub(super) data: BlockData,
 }
 
 /// Assert the framed encoders' shared output invariant: a leading `0` plus one offset per row,

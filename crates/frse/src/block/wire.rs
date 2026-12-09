@@ -11,11 +11,12 @@ use std::sync::{Arc, OnceLock};
 
 use super::{
     AnchorMode, AnchorTable, AnchorWireState, BlockData, DeferredAnchorWire,
-    EXT_ANCHOR_FRONT_CODED, EXT_HAS_CHECKSUM, EXT_HAS_NULLS, EXT_KNOWN_MASK, FrseBlock,
-    LazyAnchorTable, PREFIX_DICTIONARY_PREFIXES_MAX, PackedResidual, PrefixFrame, PrefixIndex,
-    RadixResidual, ResidualData, ResidualMode, STRIDE8_ROW_SHIFT, STRIDE8_ROWS, SkeletonResidual,
-    Sorted, Unsorted, WIRE_CHECKSUM_BYTES, WIRE_CHECKSUMMED_BYTES_MIN, WIRE_HEADER_BYTES,
-    WIRE_MAGIC, WIRE_VERSION, row_len, skeleton_row_span,
+    EXT_ANCHOR_FRONT_CODED, EXT_EXTERNAL_WHOLE_DICT, EXT_HAS_CHECKSUM, EXT_HAS_NULLS,
+    EXT_KNOWN_MASK, FrseBlock, LazyAnchorTable, PREFIX_DICTIONARY_PREFIXES_MAX, PackedResidual,
+    PrefixFrame, PrefixIndex, RadixResidual, ResidualData, ResidualMode, STRIDE8_ROW_SHIFT,
+    STRIDE8_ROWS, SharedWholeDictionary, SkeletonResidual, Sorted, Unsorted, WIRE_CHECKSUM_BYTES,
+    WIRE_CHECKSUMMED_BYTES_MIN, WIRE_HEADER_BYTES, WIRE_MAGIC, WIRE_VERSION, row_len,
+    skeleton_row_span,
 };
 use crate::codecs::mini_block::{GroupKind, MINI_BLOCK_ROWS, MiniBlockIds, group_row_count};
 use crate::codecs::radix::{
@@ -61,6 +62,7 @@ use crate::util::{narrow, u64_to_usize};
 #[derive(Debug, Clone, Copy)]
 pub struct ReadOptions<'a> {
     pub(crate) external_seed: Option<&'a SeedDictionary>,
+    pub(crate) external_whole_dict: Option<&'a SharedWholeDictionary>,
     pub(crate) rows_max: u32,
     pub(crate) decoded_bytes_max: u32,
 }
@@ -72,13 +74,14 @@ impl Default for ReadOptions<'_> {
 }
 
 impl<'a> ReadOptions<'a> {
-    /// Construct default read options (no external seed, wire-format ceilings
+    /// Construct default read options (no external seed or shared dictionary, wire-format ceilings
     /// [`BLOCK_ROWS_MAX`] and [`BLOCK_UNCOMPRESSED_BYTES_MAX`]).
     #[inline]
     #[must_use]
     pub const fn new() -> Self {
         Self {
             external_seed: None,
+            external_whole_dict: None,
             rows_max: BLOCK_ROWS_MAX,
             decoded_bytes_max: BLOCK_UNCOMPRESSED_BYTES_MAX,
         }
@@ -97,6 +100,26 @@ impl<'a> ReadOptions<'a> {
     #[must_use]
     pub const fn with_optional_seed(mut self, seed: Option<&'a SeedDictionary>) -> Self {
         self.external_seed = seed;
+        self
+    }
+
+    /// Supply an external [`SharedWholeDictionary`] required to deserialize `WholeDictionary`
+    /// blocks encoded against that shared dictionary.
+    #[inline]
+    #[must_use]
+    pub const fn with_shared_dictionary(mut self, dict: &'a SharedWholeDictionary) -> Self {
+        self.external_whole_dict = Some(dict);
+        self
+    }
+
+    /// Supply an optional external [`SharedWholeDictionary`].
+    #[inline]
+    #[must_use]
+    pub const fn with_optional_shared_dictionary(
+        mut self,
+        dict: Option<&'a SharedWholeDictionary>,
+    ) -> Self {
+        self.external_whole_dict = dict;
         self
     }
 
@@ -121,6 +144,13 @@ impl<'a> ReadOptions<'a> {
     #[must_use]
     pub const fn seed(&self) -> Option<&'a SeedDictionary> {
         self.external_seed
+    }
+
+    /// Configured external [`SharedWholeDictionary`], if any.
+    #[inline]
+    #[must_use]
+    pub const fn shared_dictionary(&self) -> Option<&'a SharedWholeDictionary> {
+        self.external_whole_dict
     }
 
     /// Maximum permitted row count.
@@ -288,6 +318,7 @@ pub(super) struct ParsedHeader<'a, S> {
     pub(super) has_nulls: bool,
     trailing_checksum: Option<u32>,
     pub(super) anchor_front_coded: bool,
+    pub(super) external_whole_dict: bool,
     /// Slice covering the entire block *excluding* any trailing 4-byte CRC32C checksum.
     pub(super) body: &'a [u8],
     integrity: PhantomData<S>,
@@ -322,11 +353,8 @@ impl<'a> ParsedHeader<'a, Unverified> {
         let has_nulls = (ext_flags & EXT_HAS_NULLS) != 0;
         let has_checksum = (ext_flags & EXT_HAS_CHECKSUM) != 0;
         let anchor_front_coded = (ext_flags & EXT_ANCHOR_FRONT_CODED) != 0;
-        if anchor_front_coded && flags.anchor_mode != AnchorMode::WholeDictionary {
-            return Err(CodecError::CorruptBlock {
-                detail: "EXT_ANCHOR_FRONT_CODED flag is only valid for WholeDictionary blocks",
-            });
-        }
+        let external_whole_dict = (ext_flags & EXT_EXTERNAL_WHOLE_DICT) != 0;
+        validate_ext_flags(flags, anchor_front_coded, external_whole_dict)?;
 
         let (body, trailing_checksum) = if has_checksum {
             if buffer.len() < WIRE_CHECKSUMMED_BYTES_MIN {
@@ -357,6 +385,7 @@ impl<'a> ParsedHeader<'a, Unverified> {
             has_nulls,
             trailing_checksum,
             anchor_front_coded,
+            external_whole_dict,
             body,
             integrity: PhantomData,
         })
@@ -378,6 +407,7 @@ impl<'a> ParsedHeader<'a, Unverified> {
             has_nulls: self.has_nulls,
             trailing_checksum: self.trailing_checksum,
             anchor_front_coded: self.anchor_front_coded,
+            external_whole_dict: self.external_whole_dict,
             body: self.body,
             integrity: PhantomData,
         })
@@ -402,10 +432,48 @@ impl<'a> ParsedHeader<'a, Unverified> {
             has_nulls: self.has_nulls,
             trailing_checksum: self.trailing_checksum,
             anchor_front_coded: self.anchor_front_coded,
+            external_whole_dict: self.external_whole_dict,
             body: self.body,
             integrity: PhantomData,
         }
     }
+}
+
+/// Validate interactions between `ext_flags` (`EXT_ANCHOR_FRONT_CODED`, `EXT_EXTERNAL_WHOLE_DICT`)
+/// and primary header `flags`.
+fn validate_ext_flags(
+    flags: HeaderFlags,
+    anchor_front_coded: bool,
+    external_whole_dict: bool,
+) -> Result<(), CodecError> {
+    if anchor_front_coded && flags.anchor_mode != AnchorMode::WholeDictionary {
+        return Err(CodecError::CorruptBlock {
+            detail: "EXT_ANCHOR_FRONT_CODED flag is only valid for WholeDictionary blocks",
+        });
+    }
+    if external_whole_dict {
+        if flags.anchor_mode != AnchorMode::WholeDictionary {
+            return Err(CodecError::CorruptBlock {
+                detail: "EXT_EXTERNAL_WHOLE_DICT flag is only valid for WholeDictionary blocks",
+            });
+        }
+        if anchor_front_coded {
+            return Err(CodecError::CorruptBlock {
+                detail: "EXT_EXTERNAL_WHOLE_DICT cannot be combined with EXT_ANCHOR_FRONT_CODED",
+            });
+        }
+        if flags.anchor_wire_compressed {
+            return Err(CodecError::CorruptBlock {
+                detail: "EXT_EXTERNAL_WHOLE_DICT cannot be combined with compressed anchor payload",
+            });
+        }
+        if flags.uses_external_seed {
+            return Err(CodecError::CorruptBlock {
+                detail: "EXT_EXTERNAL_WHOLE_DICT cannot be combined with external seed",
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Validate and count nulls in a borrowed canonical validity bitmap slice.
@@ -515,9 +583,13 @@ impl FrseBlock {
         let row_count = self.row_count as usize;
         match &self.data {
             BlockData::WholeDictionary { anchors, ids, .. } => {
-                let anchor_hint = anchors
-                    .deferred_wire_bytes()
-                    .map_or_else(|| anchor_wire_capacity_hint(anchors.get()), <[u8]>::len);
+                let anchor_hint = if self.external_whole_dict_fingerprint.is_some() {
+                    size_of::<u32>() + size_of::<u128>()
+                } else {
+                    anchors
+                        .deferred_wire_bytes()
+                        .map_or_else(|| anchor_wire_capacity_hint(anchors.get()), <[u8]>::len)
+                };
                 cap = cap
                     .saturating_add(anchor_hint)
                     .saturating_add(ids.wire_len());
@@ -626,7 +698,13 @@ impl FrseBlock {
     /// The header's mode and flag byte, derived from the block's contents.
     fn write_wire_body_flags(&self) -> HeaderFlags {
         let (anchor_wire_compressed, has_exceptions) = match &self.data {
-            BlockData::WholeDictionary { anchors, .. } => (anchors.is_wire_compressed(), false),
+            BlockData::WholeDictionary { anchors, .. } => {
+                if self.external_whole_dict_fingerprint.is_some() {
+                    (false, false)
+                } else {
+                    (anchors.is_wire_compressed(), false)
+                }
+            }
             BlockData::Framed {
                 prefix, residuals, ..
             } => (
@@ -646,7 +724,7 @@ impl FrseBlock {
     }
 
     /// The header's `ext_flags` byte (`EXT_HAS_NULLS`, `EXT_HAS_CHECKSUM`,
-    /// `EXT_ANCHOR_FRONT_CODED`).
+    /// `EXT_ANCHOR_FRONT_CODED`, `EXT_EXTERNAL_WHOLE_DICT`).
     fn write_wire_body_ext_flags(&self) -> u8 {
         let mut ext_flags = 0u8;
         if self.validity.is_some() {
@@ -655,7 +733,9 @@ impl FrseBlock {
         if self.has_checksum {
             ext_flags |= EXT_HAS_CHECKSUM;
         }
-        if matches!(
+        if self.external_whole_dict_fingerprint.is_some() {
+            ext_flags |= EXT_EXTERNAL_WHOLE_DICT;
+        } else if matches!(
             &self.data,
             BlockData::WholeDictionary { anchors, .. } if anchors.is_front_coded()
         ) {
@@ -669,7 +749,10 @@ impl FrseBlock {
     fn write_wire_body_payload(&self, out: &mut impl WireSink) {
         match &self.data {
             BlockData::WholeDictionary { anchors, ids, .. } => {
-                if let Some(wire_bytes) = anchors.deferred_wire_bytes() {
+                if let Some(fingerprint) = self.external_whole_dict_fingerprint {
+                    out.write_u32_le(narrow(anchors.count()));
+                    out.write_u128_le(fingerprint);
+                } else if let Some(wire_bytes) = anchors.deferred_wire_bytes() {
                     out.extend_bytes(wire_bytes);
                 } else {
                     write_anchor_table(anchors.get(), self.symbol_table.as_ref(), out);
@@ -734,6 +817,40 @@ impl FrseBlock {
         Self::from_verified_header(bytes, header, options)
     }
 
+    /// Deserialize and structurally validate a [`FrseBlock`] encoded against a shared external
+    /// [`SharedWholeDictionary`].
+    ///
+    /// Convenience wrapper around
+    /// [`Self::from_bytes`]`(bytes, &ReadOptions::new().with_shared_dictionary(dict))`.
+    ///
+    /// # Errors
+    /// Returns [`CodecError`] on invalid/corrupt wire bytes, checksum mismatch, or dictionary
+    /// fingerprint/anchor-count mismatch.
+    pub fn from_bytes_with_shared_dictionary(
+        bytes: &[u8],
+        dict: &SharedWholeDictionary,
+    ) -> Result<Self, CodecError> {
+        Self::from_bytes(bytes, &ReadOptions::new().with_shared_dictionary(dict))
+    }
+
+    /// Deserialize a [`FrseBlock`] from integrity-trusted wire bytes encoded against a shared
+    /// external [`SharedWholeDictionary`].
+    ///
+    /// Convenience wrapper around
+    /// [`Self::from_bytes_trusted`]`(bytes, &ReadOptions::new().with_shared_dictionary(dict))`.
+    /// Attaches `Arc::clone(&dict.anchors)` directly with zero anchor bytes read and zero anchor
+    /// decompression.
+    ///
+    /// # Errors
+    /// Returns [`CodecError`] on invalid/corrupt framing or dictionary fingerprint/anchor-count
+    /// mismatch.
+    pub fn from_bytes_trusted_with_shared_dictionary(
+        bytes: &[u8],
+        dict: &SharedWholeDictionary,
+    ) -> Result<Self, CodecError> {
+        Self::from_bytes_trusted(bytes, &ReadOptions::new().with_shared_dictionary(dict))
+    }
+
     /// Deserialize a [`FrseBlock`] from a header whose integrity has already been verified (or
     /// explicitly trusted by [`Self::from_bytes_trusted`] /
     /// [`FrseBlockRef::from_bytes_trusted`](crate::FrseBlockRef::from_bytes_trusted)),
@@ -767,41 +884,46 @@ impl FrseBlock {
         let radix_header = RadixWireHeader::read_wire(&mut reader, flags.residual_mode)?;
 
         // 3 & 4. Anchor table + block body.
-        let data = if flags.anchor_mode == AnchorMode::WholeDictionary {
-            // 4a. WholeDictionary path: strictly sorted anchors + O(wire_len) memory via
-            // `group_out_offsets` (no per-row arrays).
-            read_whole_dictionary_section(
-                reader,
-                &header,
-                symbol_table.as_ref(),
-                validity_ref,
-                decoded_bytes_max,
-            )?
-        } else {
-            // 4b. Framed path (`Stride8Prefix`, `PrefixDictionary`, or `Direct`).
-            let anchors = if flags.anchor_mode == AnchorMode::Direct {
-                None
-            } else {
-                Some(read_unsorted_anchor_table(
-                    &mut reader,
+        let (data, external_whole_dict_fingerprint) =
+            if flags.anchor_mode == AnchorMode::WholeDictionary {
+                // 4a. WholeDictionary path: strictly sorted anchors + O(wire_len) memory via
+                // `group_out_offsets` (no per-row arrays).
+                read_whole_dictionary_section(
+                    reader,
                     &header,
+                    symbol_table.as_ref(),
+                    options.external_whole_dict,
+                    validity_ref,
                     decoded_bytes_max,
-                    symbol_table.as_deref(),
-                )?)
+                )?
+            } else {
+                // 4b. Framed path (`Stride8Prefix`, `PrefixDictionary`, or `Direct`).
+                let anchors = if flags.anchor_mode == AnchorMode::Direct {
+                    None
+                } else {
+                    Some(read_unsorted_anchor_table(
+                        &mut reader,
+                        &header,
+                        decoded_bytes_max,
+                        symbol_table.as_deref(),
+                    )?)
+                };
+                let codecs = ResidualCodecs {
+                    symbol_table: symbol_table.as_ref(),
+                    radix_header,
+                };
+                (
+                    read_framed_body(
+                        reader,
+                        header,
+                        anchors,
+                        validity_ref,
+                        codecs,
+                        decoded_bytes_max,
+                    )?,
+                    None,
+                )
             };
-            let codecs = ResidualCodecs {
-                symbol_table: symbol_table.as_ref(),
-                radix_header,
-            };
-            read_framed_body(
-                reader,
-                header,
-                anchors,
-                validity_ref,
-                codecs,
-                decoded_bytes_max,
-            )?
-        };
         let block = Self {
             row_count: header.row_count,
             validity,
@@ -810,6 +932,7 @@ impl FrseBlock {
             zone_map: OnceLock::new(),
             symbol_table,
             external_seed_fingerprint,
+            external_whole_dict_fingerprint,
             data,
             wire_len: OnceLock::from(bytes.len() as u64),
         };
@@ -1127,33 +1250,81 @@ const WHOLE_DICTIONARY_NULL_NON_EMPTY: CodecError = CodecError::CorruptBlock {
     detail: "WholeDictionary NULL row points to non-empty anchor",
 };
 
-/// Read a `WholeDictionary` block's anchor table and mini-block IDs.
+/// Read the `anchor_count` + 128-bit fingerprint for an external `WholeDictionary` block and
+/// verify it matches `external_whole_dict`.
+pub(super) fn verify_external_whole_dictionary<'a>(
+    reader: &mut WireReader<'_>,
+    external_whole_dict: Option<&'a SharedWholeDictionary>,
+    row_count: usize,
+) -> Result<(&'a SharedWholeDictionary, u128), CodecError> {
+    let expected_anchor_count = reader.read_u32_le()? as usize;
+    let expected_fingerprint = reader.read_u128_le()?;
+    let dict = external_whole_dict.ok_or(CodecError::MissingExternalWholeDictionary)?;
+    if dict.fingerprint() != expected_fingerprint {
+        return Err(CodecError::WholeDictionaryMismatch {
+            expected: expected_fingerprint,
+            actual: dict.fingerprint(),
+        });
+    }
+    if expected_anchor_count != dict.anchor_count() {
+        return Err(CodecError::CorruptBlock {
+            detail: "external whole dictionary anchor count mismatch",
+        });
+    }
+    check_anchor_count(
+        AnchorMode::WholeDictionary,
+        false,
+        row_count,
+        dict.anchor_count(),
+    )?;
+    Ok((dict, expected_fingerprint))
+}
+
+/// Read a `WholeDictionary` block's anchor table (inline or shared external) and mini-block IDs.
 fn read_whole_dictionary_section<S: IntegrityChecked>(
     mut reader: WireReader<'_>,
     header: &ParsedHeader<'_, S>,
     symbol_table: Option<&Arc<SymbolTable>>,
+    external_whole_dict: Option<&SharedWholeDictionary>,
     validity_ref: Option<&[u8]>,
     decoded_bytes_max: usize,
-) -> Result<BlockData, CodecError> {
+) -> Result<(BlockData, Option<u128>), CodecError> {
     let lazy_trusted = S::IS_TRUSTED && decoded_bytes_max == BLOCK_UNCOMPRESSED_BYTES_MAX as usize;
-    let anchors = if lazy_trusted {
-        read_lazy_sorted_anchor_table(&mut reader, header, symbol_table)?
-    } else {
-        LazyAnchorTable::from_eager(read_sorted_anchor_table(
+    let (anchors, external_fingerprint) = if header.external_whole_dict {
+        let (dict, fingerprint) = verify_external_whole_dictionary(
             &mut reader,
-            header,
-            decoded_bytes_max,
-            symbol_table.map(Arc::as_ref),
-        )?)
+            external_whole_dict,
+            header.row_count as usize,
+        )?;
+        (
+            LazyAnchorTable::from_shared(Arc::clone(&dict.anchors)),
+            Some(fingerprint),
+        )
+    } else if lazy_trusted {
+        (
+            read_lazy_sorted_anchor_table(&mut reader, header, symbol_table)?,
+            None,
+        )
+    } else {
+        (
+            LazyAnchorTable::from_eager(read_sorted_anchor_table(
+                &mut reader,
+                header,
+                decoded_bytes_max,
+                symbol_table.map(Arc::as_ref),
+            )?),
+            None,
+        )
     };
-    read_whole_dictionary_body(
+    let data = read_whole_dictionary_body(
         reader,
         anchors,
         header.row_count as usize,
         validity_ref,
         decoded_bytes_max,
         lazy_trusted,
-    )
+    )?;
+    Ok((data, external_fingerprint))
 }
 
 /// Read the `WholeDictionary` mini-block ids. On trusted loads under the default
@@ -1540,7 +1711,7 @@ fn anchor_wire_capacity_hint<S>(anchors: &AnchorTable<S>) -> usize {
     base.saturating_add(payload_hint)
 }
 
-fn write_anchor_table<S>(
+pub(super) fn write_anchor_table<S>(
     anchors: &AnchorTable<S>,
     symbol_table: Option<&Arc<SymbolTable>>,
     out: &mut impl WireSink,
@@ -2107,7 +2278,7 @@ fn read_sorted_anchor_table<S: IntegrityChecked>(
     )
 }
 
-fn read_sorted_anchor_table_inner<S: IntegrityChecked>(
+pub(super) fn read_sorted_anchor_table_inner<S: IntegrityChecked>(
     reader: &mut WireReader<'_>,
     anchor_front_coded: bool,
     anchor_wire_compressed: bool,
