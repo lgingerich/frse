@@ -1945,7 +1945,7 @@ mod tests {
     #[test]
     fn present_bytes_edge_cases() {
         let empty = SymbolTable::empty();
-        assert_eq!(empty.present_bytes(), [0; 4]);
+        assert_eq!(*empty.present_bytes(), [0; 4]);
         assert!(empty.might_contain_bytes(b""));
         assert!(empty.might_contain_bytes_ignore_ascii_case(b""));
         assert!(!empty.might_contain_bytes(b"a"));
@@ -1969,6 +1969,42 @@ mod tests {
         assert!(table.might_contain_bytes_ignore_ascii_case(&[0xC1]));
         assert!(!table.might_contain_bytes(&[0xE1]));
         assert!(!table.might_contain_bytes_ignore_ascii_case(&[0xE1]));
+    }
+
+    #[test]
+    fn present_bytes_lazy_init_clone_and_eq() {
+        let fresh = table_of(&[b"abc".to_vec(), vec![b'@', 0xC1]]);
+        assert!(!fresh.has_present_bytes());
+        assert!(fresh.might_contain_bytes(b""));
+        assert!(fresh.might_contain_bytes_ignore_ascii_case(b""));
+        assert!(!fresh.has_present_bytes());
+
+        // Cloning an uninitialized table preserves its uninitialized cache.
+        let exact_clone = fresh.clone();
+        let ci_clone = fresh.clone();
+        assert!(!exact_clone.has_present_bytes());
+        assert_eq!(fresh, exact_clone);
+
+        // First exact and ASCII-CI lookups each initialize `present_bytes` on demand.
+        assert!(exact_clone.might_contain_bytes(b"cab@"));
+        assert!(exact_clone.has_present_bytes());
+        assert!(ci_clone.might_contain_bytes_ignore_ascii_case(b"ABC@"));
+        assert!(ci_clone.has_present_bytes());
+        assert!(!fresh.has_present_bytes());
+
+        // PartialEq ignores cached `OnceLock` state.
+        assert_eq!(fresh, exact_clone);
+        assert_eq!(fresh, ci_clone);
+
+        // Cloning an initialized table preserves its populated mask.
+        let init_clone = ci_clone.clone();
+        assert!(init_clone.has_present_bytes());
+        assert_eq!(init_clone, fresh);
+        assert_eq!(init_clone.present_bytes(), ci_clone.present_bytes());
+
+        // Distinct phrases compare unequal.
+        let other = table_of(&[b"xyz".to_vec()]);
+        assert_ne!(fresh, other);
     }
 
     /// Brute-force slice reference for one symbol's packed NFA mask and `start_flags` class.

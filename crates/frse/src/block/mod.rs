@@ -592,6 +592,17 @@ impl FrseBlock {
         self.external_whole_dict_fingerprint
     }
 
+    /// Number of dictionary entries when this block uses [`AnchorMode::WholeDictionary`], without
+    /// materializing deferred anchors.
+    #[inline]
+    #[must_use]
+    pub const fn whole_dictionary_count(&self) -> Option<usize> {
+        match &self.data {
+            BlockData::WholeDictionary { anchors, .. } => Some(anchors.count()),
+            BlockData::Framed { .. } => None,
+        }
+    }
+
     /// Zero-copy dictionary export handle when this block uses [`AnchorMode::WholeDictionary`].
     ///
     /// # Panics

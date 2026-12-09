@@ -3780,4 +3780,48 @@ mod tests {
             Err(CodecError::CorruptBlock { .. })
         ));
     }
+
+    #[test]
+    fn whole_dictionary_count_zero_decode_and_framed_none() {
+        for (include_empty, with_nulls) in [(false, false), (true, false), (false, true)] {
+            for (label, wire) in build_whole_dict_wire_variants(include_empty, with_nulls) {
+                let untrusted =
+                    FrseBlock::from_bytes(&wire, &ReadOptions::default()).expect("from_bytes");
+                let trusted = FrseBlock::from_bytes_trusted(&wire, &ReadOptions::default())
+                    .expect("from_bytes_trusted");
+                assert!(!is_whole_dict_anchors_init(&trusted), "{label}");
+
+                let expected = untrusted
+                    .as_whole_dictionary()
+                    .expect("WholeDictionary export")
+                    .dictionary_count() as usize;
+                assert_eq!(trusted.whole_dictionary_count(), Some(expected), "{label}");
+                assert_eq!(
+                    untrusted.whole_dictionary_count(),
+                    Some(expected),
+                    "{label}"
+                );
+                assert!(
+                    !is_whole_dict_anchors_init(&trusted),
+                    "whole_dictionary_count must not materialize deferred anchors ({label})"
+                );
+            }
+        }
+
+        // Framed blocks (`Direct`, `PrefixDictionary`, `Stride8Prefix`) return `None`.
+        let codec = crate::FrseCodec::with_config(
+            crate::CodecConfig::default().with_whole_dictionary(false),
+        );
+        let framed_rows: Vec<String> = (0..128)
+            .map(|i| format!("https://example.org/framed/item-{i:04}-{}", i * 31))
+            .collect();
+        let framed_refs: Vec<&[u8]> = framed_rows.iter().map(String::as_bytes).collect();
+        let framed = codec.encode(&framed_refs).expect("encode framed");
+        assert_ne!(framed.anchor_mode(), AnchorMode::WholeDictionary);
+        assert_eq!(framed.whole_dictionary_count(), None);
+        let framed_trusted =
+            FrseBlock::from_bytes_trusted(&framed.to_bytes(), &ReadOptions::default())
+                .expect("trusted framed");
+        assert_eq!(framed_trusted.whole_dictionary_count(), None);
+    }
 }

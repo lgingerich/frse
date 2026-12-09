@@ -168,10 +168,10 @@ pub(crate) const fn symbol_table_capacity(width: SymbolWidth, symbol_count: usiz
 /// Zero-escape phrase dictionary with power-of-two padded 16B-stride L1d decode tables (`256` for
 /// `U8`, `{16, 64, 256, 512, 1024, 2048, 4096}` for `U12`) enabling zero-bounds-check safe-Rust
 /// indexing.
-#[derive(Debug, Clone)]
 ///
 /// Fields are private: every table is built by [`SymbolTable::new`], which asserts the shape
 /// invariants the decode tables rely on.
+#[derive(Debug)]
 pub(crate) struct SymbolTable {
     width: SymbolWidth,
     /// Power-of-two padded phrase lengths (`0` when empty) for zero-bounds-check lookup.
@@ -182,9 +182,40 @@ pub(crate) struct SymbolTable {
     symbol_count: u16,
     /// Maximum phrase length present in this dictionary (`0` if empty, else `1..=16`).
     len_max: u8,
-    /// 256-bit presence bitmask of every byte occurring in at least one active phrase.
-    present_bytes: [u64; 4],
+    /// Lazily computed 256-bit presence bitmask of every byte occurring in at least one active
+    /// phrase.
+    present_bytes: OnceLock<[u64; 4]>,
 }
+
+impl Clone for SymbolTable {
+    fn clone(&self) -> Self {
+        let present_bytes = self
+            .present_bytes
+            .get()
+            .copied()
+            .map_or_else(OnceLock::new, OnceLock::from);
+        Self {
+            width: self.width,
+            lens_pad: self.lens_pad.clone(),
+            table16: self.table16.clone(),
+            symbol_count: self.symbol_count,
+            len_max: self.len_max,
+            present_bytes,
+        }
+    }
+}
+
+impl PartialEq for SymbolTable {
+    fn eq(&self, other: &Self) -> bool {
+        self.width == other.width
+            && self.symbol_count == other.symbol_count
+            && self.len_max == other.len_max
+            && self.lens_pad == other.lens_pad
+            && self.table16 == other.table16
+    }
+}
+
+impl Eq for SymbolTable {}
 
 /// Borrowed compressed symbol token stream paired with its [`SymbolTable`] and per-row token
 /// offsets.
@@ -364,19 +395,13 @@ impl SymbolTable {
             len_max == 0,
             "len_max is 0 exactly when the table is empty"
         );
-        let mut present_bytes = [0u64; 4];
-        for (phrase, &phrase_len) in table16[..count].iter().zip(&lens_pad[..count]) {
-            for &byte in &phrase[..usize::from(phrase_len)] {
-                present_bytes[usize::from(byte >> 6)] |= 1u64 << (byte & 63);
-            }
-        }
         Self {
             width,
             lens_pad,
             table16,
             symbol_count,
             len_max,
-            present_bytes,
+            present_bytes: OnceLock::new(),
         }
     }
 
@@ -464,21 +489,38 @@ impl SymbolTable {
         &self.table16[symbol_index][..len]
     }
 
-    /// 256-bit presence bitmask of every byte appearing in at least one phrase of this dictionary.
-    #[cfg(test)]
-    #[inline(always)]
+    /// Lazily computed 256-bit presence bitmask of every byte appearing in at least one active
+    /// phrase of this dictionary.
+    #[inline]
     #[must_use]
-    pub(crate) const fn present_bytes(&self) -> [u64; 4] {
-        self.present_bytes
+    pub(crate) fn present_bytes(&self) -> &[u64; 4] {
+        self.present_bytes.get_or_init(|| {
+            compute_present_bytes(
+                &self.table16,
+                &self.lens_pad,
+                usize::from(self.symbol_count),
+            )
+        })
+    }
+
+    /// True iff `present_bytes` has already been materialized.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn has_present_bytes(&self) -> bool {
+        self.present_bytes.get().is_some()
     }
 
     /// True iff every byte in `needle` appears in at least one phrase of this dictionary.
     #[inline]
     #[must_use]
     pub(crate) fn might_contain_bytes(&self, needle: &[u8]) -> bool {
+        if needle.is_empty() {
+            return true;
+        }
+        let present = self.present_bytes();
         needle
             .iter()
-            .all(|&byte| (self.present_bytes[usize::from(byte >> 6)] & (1u64 << (byte & 63))) != 0)
+            .all(|&byte| (present[usize::from(byte >> 6)] & (1u64 << (byte & 63))) != 0)
     }
 
     /// True iff every byte in `needle` has a case-equivalent byte (either ASCII case for ASCII
@@ -486,15 +528,29 @@ impl SymbolTable {
     #[inline]
     #[must_use]
     pub(crate) fn might_contain_bytes_ignore_ascii_case(&self, needle: &[u8]) -> bool {
+        if needle.is_empty() {
+            return true;
+        }
+        let present = self.present_bytes();
         needle.iter().all(|&byte| {
             if byte.is_ascii_alphabetic() {
                 let lower = byte | 0x20;
                 let upper = byte & !0x20;
                 // Both `A..=Z` (`0x41..=0x5A`) and `a..=z` (`0x61..=0x7A`) live in word 1.
-                (self.present_bytes[1] & ((1u64 << (lower & 63)) | (1u64 << (upper & 63)))) != 0
+                (present[1] & ((1u64 << (lower & 63)) | (1u64 << (upper & 63)))) != 0
             } else {
-                (self.present_bytes[usize::from(byte >> 6)] & (1u64 << (byte & 63))) != 0
+                (present[usize::from(byte >> 6)] & (1u64 << (byte & 63))) != 0
             }
         })
     }
+}
+
+fn compute_present_bytes(table16: &[[u8; 16]], lens_pad: &[u8], count: usize) -> [u64; 4] {
+    let mut present_bytes = [0u64; 4];
+    for (phrase, &phrase_len) in table16[..count].iter().zip(&lens_pad[..count]) {
+        for &byte in &phrase[..usize::from(phrase_len)] {
+            present_bytes[usize::from(byte >> 6)] |= 1u64 << (byte & 63);
+        }
+    }
+    present_bytes
 }
