@@ -41,6 +41,8 @@ pub(crate) struct QueryScratch {
     pub(crate) anchor_end: Cell<Vec<usize>>,
     /// One packed transition word per symbol of a `CONTAINS` NFA.
     pub(crate) nfa_mask: Cell<Vec<u64>>,
+    /// One fast-skip start flag per symbol of a `CONTAINS` NFA (`0` = no-op from state 0).
+    pub(crate) nfa_start: Cell<Vec<u8>>,
 }
 
 impl QueryScratch {
@@ -57,6 +59,7 @@ impl QueryScratch {
             anchor_state: Cell::new(Vec::new()),
             anchor_end: Cell::new(Vec::new()),
             nfa_mask: Cell::new(Vec::new()),
+            nfa_start: Cell::new(Vec::new()),
         }
     }
 
@@ -74,6 +77,7 @@ impl QueryScratch {
             anchor_state,
             anchor_end,
             nfa_mask,
+            nfa_start,
         } = self;
         drop(row.take());
         drop(pair_row.take());
@@ -86,6 +90,7 @@ impl QueryScratch {
         drop(anchor_state.take());
         drop(anchor_end.take());
         drop(nfa_mask.take());
+        drop(nfa_start.take());
     }
 }
 

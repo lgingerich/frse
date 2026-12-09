@@ -12,13 +12,13 @@ use crate::codecs::radix::{
     Alphabet16, Alphabet64, NibbleNeedleSimd, NibbleSimdRegisters, Radix64SimdRegisters,
     SkeletonSimdRegisters, decode_radix64_simd, nibble16_compressed_contains_simd,
 };
-use crate::codecs::symbol::query::{NFA_PATTERN_LEN_MAX, NfaFilter};
-use crate::codecs::symbol::{
-    SymbolStream, SymbolTable, SymbolWidth, filter_contains_direct_symbol,
+use crate::codecs::symbol::query::{
+    NFA_PATTERN_LEN_MAX, NfaFilter, NfaRowScanner, NfaScanAction, dispatch_nfa_scanner,
 };
+use crate::codecs::symbol::{SymbolStream, SymbolTable, filter_contains_direct_symbol};
 use crate::config::DECODE_BUFFER_PADDING;
 use crate::errors::RowError;
-use crate::util::bitmap::{ActiveRows, set_bit};
+use crate::util::bitmap::{ActiveRows, BITMAP_WORD_BITS, set_bit};
 use crate::util::bytes::{PreparedAsciiCiNeedle, PreparedNeedle};
 use crate::util::scratch::with_query_scratch;
 
@@ -28,6 +28,20 @@ use crate::util::scratch::with_query_scratch;
 pub(super) fn skip_symbol_nfa(active_rows: ActiveRows<'_>, symbol_table: &SymbolTable) -> bool {
     let limit = (usize::from(symbol_table.symbol_count()) / 8).clamp(32, 128);
     active_rows.is_masked() && active_rows.count_ones_up_to(limit).is_some()
+}
+
+/// Borrow both thread-local `NfaFilter` scratch buffers (`nfa_mask` and `nfa_start`) together.
+#[inline]
+fn with_nfa_scratch<R>(body: impl FnOnce(&mut Vec<u64>, &mut Vec<u8>) -> R) -> R {
+    with_query_scratch(
+        |scratch| &scratch.nfa_mask,
+        |nfa_masks| {
+            with_query_scratch(
+                |scratch| &scratch.nfa_start,
+                |nfa_starts| body(nfa_masks, nfa_starts),
+            )
+        },
+    )
 }
 
 /// Match end for an anchor that does not contain the pattern. It exceeds every prefix length, so
@@ -42,7 +56,12 @@ pub(super) trait ContainsNeedle<'a>: Copy {
     fn find(self, haystack: &[u8]) -> Option<usize>;
     fn contains(self, haystack: &[u8]) -> bool;
     fn might_contain(self, symbol_table: &SymbolTable) -> bool;
-    fn build_nfa<'m>(self, symbol_table: &SymbolTable, masks: &'m mut Vec<u64>) -> NfaFilter<'m>;
+    fn build_nfa<'m>(
+        self,
+        symbol_table: &SymbolTable,
+        masks: &'m mut Vec<u64>,
+        start_flags: &'m mut Vec<u8>,
+    ) -> NfaFilter<'m>;
 }
 
 impl<'a> ContainsNeedle<'a> for PreparedNeedle<'a> {
@@ -72,8 +91,13 @@ impl<'a> ContainsNeedle<'a> for PreparedNeedle<'a> {
     }
 
     #[inline]
-    fn build_nfa<'m>(self, symbol_table: &SymbolTable, masks: &'m mut Vec<u64>) -> NfaFilter<'m> {
-        symbol_table.build_nfa_filter(self.bytes(), masks)
+    fn build_nfa<'m>(
+        self,
+        symbol_table: &SymbolTable,
+        masks: &'m mut Vec<u64>,
+        start_flags: &'m mut Vec<u8>,
+    ) -> NfaFilter<'m> {
+        symbol_table.build_nfa_filter(self.bytes(), masks, start_flags)
     }
 }
 
@@ -104,8 +128,13 @@ impl<'a> ContainsNeedle<'a> for PreparedAsciiCiNeedle<'a> {
     }
 
     #[inline]
-    fn build_nfa<'m>(self, symbol_table: &SymbolTable, masks: &'m mut Vec<u64>) -> NfaFilter<'m> {
-        symbol_table.build_nfa_filter_ignore_ascii_case(self.bytes(), masks)
+    fn build_nfa<'m>(
+        self,
+        symbol_table: &SymbolTable,
+        masks: &'m mut Vec<u64>,
+        start_flags: &'m mut Vec<u8>,
+    ) -> NfaFilter<'m> {
+        symbol_table.build_nfa_filter_ignore_ascii_case(self.bytes(), masks, start_flags)
     }
 }
 
@@ -227,22 +256,19 @@ impl FrseBlock {
         } = framed_rows.residuals
             && !skip_symbol_nfa(active_rows, symbol_table)
         {
-            with_query_scratch(
-                |scratch| &scratch.nfa_mask,
-                |nfa_masks| {
-                    let nfa_filter = needle.build_nfa(symbol_table, nfa_masks);
-                    self.filter_contains_stride8_symbol(
-                        (prefix_frame, prefix_lens, framed_rows.row_out_offsets),
-                        (
-                            SymbolStream::new(symbol_table, token_offsets, payload),
-                            &nfa_filter,
-                        ),
-                        needle,
-                        active_rows,
-                        output_bitmap,
-                    );
-                },
-            );
+            with_nfa_scratch(|nfa_masks, nfa_starts| {
+                let nfa_filter = needle.build_nfa(symbol_table, nfa_masks, nfa_starts);
+                self.filter_contains_stride8_symbol(
+                    (prefix_frame, prefix_lens, framed_rows.row_out_offsets),
+                    (
+                        SymbolStream::new(symbol_table, token_offsets, payload),
+                        &nfa_filter,
+                    ),
+                    needle,
+                    active_rows,
+                    output_bitmap,
+                );
+            });
             return;
         }
         self.filter_contains_stride8_decoded(
@@ -261,62 +287,19 @@ impl FrseBlock {
         active_rows: ActiveRows<'_>,
         output_bitmap: &mut [u64],
     ) {
-        let needle_bytes = needle.bytes();
-        let needle_len = needle_bytes.len();
-        let tail_pattern = &needle_bytes[needle_len.saturating_sub(NFA_PATTERN_LEN_MAX)..];
-        let prepared_tail = (tail_pattern.len() != needle_len).then(|| N::from_bytes(tail_pattern));
-        let is_u8 = stream.symbol_table.width() == SymbolWidth::U8;
-        let token_offsets = stream.token_offsets;
-        let payload = stream.payload;
-        let nfa_exact = nfa_filter.is_exact();
-        scan_stride8_groups(
-            prefix_frame,
-            prefix_lens,
-            active_rows,
-            output_bitmap,
-            |anchor_slice| {
-                let anchor_state = nfa_filter.eval_tail_state(anchor_slice);
-                let match_end = needle
-                    .find(anchor_slice)
-                    .map_or(NO_MATCH_END, |position| position + needle_len);
-                let pattern_end = match prepared_tail {
-                    None => match_end,
-                    Some(tail) => tail
-                        .find(anchor_slice)
-                        .map_or(NO_MATCH_END, |position| position + tail_pattern.len()),
-                };
-                (anchor_slice, anchor_state, match_end, pattern_end)
-            },
-            |&mut (anchor_slice, anchor_state, match_end, pattern_end), row_index, prefix_len| {
-                if row_len(row_out_offsets, row_index) < needle_len {
-                    return false;
-                }
-                if match_end <= prefix_len {
-                    return true;
-                }
-                if pattern_end > prefix_len {
-                    let initial_state = if prefix_len == 0 {
-                        0
-                    } else if prefix_len == anchor_slice.len() {
-                        anchor_state
-                    } else {
-                        nfa_filter.eval_tail_state(&anchor_slice[..prefix_len])
-                    };
-                    let token_start = token_offsets[row_index] as usize;
-                    let token_end = token_offsets[row_index + 1] as usize;
-                    let matched = if is_u8 {
-                        nfa_filter.scan_u8(&payload[token_start..token_end], initial_state)
-                    } else {
-                        nfa_filter.scan_u12(payload, token_start..token_end, initial_state)
-                    };
-                    if !matched {
-                        return false;
-                    }
-                    if nfa_exact {
-                        return true;
-                    }
-                }
-                self.with_decoded_valid_row(row_index, |decoded| needle.contains(decoded))
+        dispatch_nfa_scanner(
+            stream.symbol_table.width(),
+            nfa_filter,
+            Stride8SymbolAction {
+                block: self,
+                prefix_frame,
+                prefix_lens,
+                row_out_offsets,
+                stream,
+                nfa_filter,
+                needle,
+                active_rows,
+                output_bitmap,
             },
         );
     }
@@ -398,52 +381,49 @@ impl FrseBlock {
             );
             return;
         }
-        with_query_scratch(
-            |scratch| &scratch.nfa_mask,
-            |nfa_masks| {
-                let symbol_nfa = match framed_rows.residuals {
-                    ResidualData::Symbol {
-                        symbol_table,
-                        token_offsets,
-                        payload,
-                    } => Some((
-                        SymbolStream::new(symbol_table, token_offsets, payload),
-                        needle.build_nfa(symbol_table, nfa_masks),
-                    )),
-                    _ => None,
-                };
-                with_query_scratch(
-                    |scratch| &scratch.anchor_state,
-                    |anchor_states| {
-                        with_query_scratch(
-                            |scratch| &scratch.anchor_end,
-                            |anchor_ends| {
-                                filter_contains_prefix_anchor_ends(
+        with_nfa_scratch(|nfa_masks, nfa_starts| {
+            let symbol_nfa = match framed_rows.residuals {
+                ResidualData::Symbol {
+                    symbol_table,
+                    token_offsets,
+                    payload,
+                } => Some((
+                    SymbolStream::new(symbol_table, token_offsets, payload),
+                    needle.build_nfa(symbol_table, nfa_masks, nfa_starts),
+                )),
+                _ => None,
+            };
+            with_query_scratch(
+                |scratch| &scratch.anchor_state,
+                |anchor_states| {
+                    with_query_scratch(
+                        |scratch| &scratch.anchor_end,
+                        |anchor_ends| {
+                            filter_contains_prefix_anchor_ends(
+                                prefix_frame,
+                                needle,
+                                symbol_nfa.as_ref().map(|(_, nfa_filter)| nfa_filter),
+                                anchor_states,
+                                anchor_ends,
+                            );
+                            self.filter_contains_prefix_dict_rows(
+                                &PrefixDictContainsState {
                                     prefix_frame,
-                                    needle,
-                                    symbol_nfa.as_ref().map(|(_, nfa_filter)| nfa_filter),
+                                    row_anchors,
+                                    row_out_offsets: framed_rows.row_out_offsets,
+                                    symbol_nfa: symbol_nfa.as_ref(),
                                     anchor_states,
                                     anchor_ends,
-                                );
-                                self.filter_contains_prefix_dict_rows(
-                                    &PrefixDictContainsState {
-                                        prefix_frame,
-                                        row_anchors,
-                                        row_out_offsets: framed_rows.row_out_offsets,
-                                        symbol_nfa: symbol_nfa.as_ref(),
-                                        anchor_states,
-                                        anchor_ends,
-                                    },
-                                    needle,
-                                    active_rows,
-                                    output_bitmap,
-                                );
-                            },
-                        );
-                    },
-                );
-            },
-        );
+                                },
+                                needle,
+                                active_rows,
+                                output_bitmap,
+                            );
+                        },
+                    );
+                },
+            );
+        });
     }
 
     fn filter_contains_prefix_dict_rows<'a, N: ContainsNeedle<'a>>(
@@ -505,41 +485,18 @@ impl FrseBlock {
         active_rows: ActiveRows<'_>,
         output_bitmap: &mut [u64],
     ) {
-        let needle_len = needle.bytes().len();
-        let (anchor_match_ends, anchor_pattern_ends) = state
-            .anchor_ends
-            .split_at(state.prefix_frame.anchors.count());
-        let is_u8 = stream.symbol_table.width() == SymbolWidth::U8;
-        let token_offsets = stream.token_offsets;
-        let payload = stream.payload;
-        let nfa_exact = nfa_filter.is_exact();
-        active_rows.filter_into(output_bitmap, |row_index| {
-            if row_len(state.row_out_offsets, row_index) < needle_len {
-                return false;
-            }
-            let anchor_id = usize::from(state.row_anchors[row_index]);
-            let prefix_len = state.prefix_frame.anchors.len_of(anchor_id);
-            if anchor_match_ends[anchor_id] <= prefix_len {
-                return true;
-            }
-            if anchor_pattern_ends[anchor_id] > prefix_len {
-                let initial_state = state.anchor_states[anchor_id];
-                let token_start = token_offsets[row_index] as usize;
-                let token_end = token_offsets[row_index + 1] as usize;
-                let matched = if is_u8 {
-                    nfa_filter.scan_u8(&payload[token_start..token_end], initial_state)
-                } else {
-                    nfa_filter.scan_u12(payload, token_start..token_end, initial_state)
-                };
-                if !matched {
-                    return false;
-                }
-                if nfa_exact {
-                    return true;
-                }
-            }
-            self.with_decoded_valid_row(row_index, |decoded| needle.contains(decoded))
-        });
+        dispatch_nfa_scanner(
+            stream.symbol_table.width(),
+            nfa_filter,
+            PrefixDictSymbolAction {
+                block: self,
+                state,
+                stream,
+                needle,
+                active_rows,
+                output_bitmap,
+            },
+        );
     }
 
     fn filter_contains_direct(
@@ -636,19 +593,207 @@ impl FrseBlock {
             );
             return;
         }
-        with_query_scratch(
-            |scratch| &scratch.nfa_mask,
-            |nfa_masks| {
-                run_nfa(
-                    stream,
-                    &needle.build_nfa(stream.symbol_table, nfa_masks),
-                    row_out_offsets,
-                    needle,
-                    active_rows,
-                    output_bitmap,
-                );
+        with_nfa_scratch(|nfa_masks, nfa_starts| {
+            run_nfa(
+                stream,
+                &needle.build_nfa(stream.symbol_table, nfa_masks, nfa_starts),
+                row_out_offsets,
+                needle,
+                active_rows,
+                output_bitmap,
+            );
+        });
+    }
+}
+
+struct Stride8SymbolAction<'a, N> {
+    block: &'a FrseBlock,
+    prefix_frame: &'a PrefixFrame,
+    prefix_lens: &'a [u16],
+    row_out_offsets: &'a [u32],
+    stream: SymbolStream<'a>,
+    nfa_filter: &'a NfaFilter<'a>,
+    needle: N,
+    active_rows: ActiveRows<'a>,
+    output_bitmap: &'a mut [u64],
+}
+
+impl<'n, N: ContainsNeedle<'n>> NfaScanAction for Stride8SymbolAction<'_, N> {
+    #[inline(always)]
+    fn run<S: NfaRowScanner>(self, scanner: S) {
+        let needle_bytes = self.needle.bytes();
+        let needle_len = needle_bytes.len();
+        let tail_pattern = &needle_bytes[needle_len.saturating_sub(NFA_PATTERN_LEN_MAX)..];
+        let prepared_tail = (tail_pattern.len() != needle_len).then(|| N::from_bytes(tail_pattern));
+        let token_offsets = self.stream.token_offsets;
+        let payload = self.stream.payload;
+        let nfa_exact = scanner.is_exact();
+        scan_stride8_groups(
+            self.prefix_frame,
+            self.prefix_lens,
+            self.active_rows,
+            self.output_bitmap,
+            |anchor_slice| {
+                let match_end = self
+                    .needle
+                    .find(anchor_slice)
+                    .map_or(NO_MATCH_END, |position| position + needle_len);
+                let pattern_end = match prepared_tail {
+                    None => match_end,
+                    Some(tail) => tail
+                        .find(anchor_slice)
+                        .map_or(NO_MATCH_END, |position| position + tail_pattern.len()),
+                };
+                (anchor_slice, match_end, pattern_end)
+            },
+            |&mut (anchor_slice, match_end, pattern_end), row_index, prefix_len| {
+                if row_len(self.row_out_offsets, row_index) < needle_len {
+                    return false;
+                }
+                if match_end <= prefix_len {
+                    return true;
+                }
+                if pattern_end > prefix_len {
+                    let token_start = token_offsets[row_index] as usize;
+                    let token_end = token_offsets[row_index + 1] as usize;
+                    if token_start == token_end {
+                        return false;
+                    }
+                    let initial_state = if prefix_len == 0 {
+                        0
+                    } else {
+                        self.nfa_filter.eval_tail_state(&anchor_slice[..prefix_len])
+                    };
+                    if !scanner.scan_row(payload, token_start..token_end, initial_state) {
+                        return false;
+                    }
+                    if nfa_exact {
+                        return true;
+                    }
+                }
+                self.block
+                    .with_decoded_valid_row(row_index, |decoded| self.needle.contains(decoded))
             },
         );
+    }
+}
+
+struct PrefixDictSymbolAction<'a, N> {
+    block: &'a FrseBlock,
+    state: &'a PrefixDictContainsState<'a>,
+    stream: SymbolStream<'a>,
+    needle: N,
+    active_rows: ActiveRows<'a>,
+    output_bitmap: &'a mut [u64],
+}
+
+impl<'n, N: ContainsNeedle<'n>> PrefixDictSymbolAction<'_, N> {
+    #[inline(always)]
+    fn run_super_block<S: NfaRowScanner>(self, scanner: S) {
+        let needle_len = self.needle.bytes().len();
+        let token_offsets = self.stream.token_offsets;
+        let payload = self.stream.payload;
+        let nfa_exact = scanner.is_exact();
+        let row_count = self.active_rows.row_count();
+        let word_count = row_count.div_ceil(BITMAP_WORD_BITS);
+        for (group_index, out_word) in self.output_bitmap.iter_mut().enumerate().take(word_count) {
+            let mut active = self.active_rows.word(group_index);
+            if active == 0 {
+                continue;
+            }
+            let group_start = group_index * BITMAP_WORD_BITS;
+            let mut first_hit_token = 0usize;
+            if active.count_ones() > 4 {
+                let group_end = (group_start + BITMAP_WORD_BITS).min(row_count);
+                let (group_token_start, group_token_end) = (
+                    token_offsets[group_start] as usize,
+                    token_offsets[group_end] as usize,
+                );
+                if group_token_start == group_token_end {
+                    continue;
+                }
+                let Some(hit_token) =
+                    scanner.scan_super(payload, group_token_start..group_token_end)
+                else {
+                    continue;
+                };
+                first_hit_token = hit_token;
+            }
+            let mut bits = 0u64;
+            while active != 0 {
+                let bit = active.trailing_zeros() as usize;
+                active &= active - 1;
+                let row_index = group_start + bit;
+                if row_len(self.state.row_out_offsets, row_index) < needle_len {
+                    continue;
+                }
+                let (token_start, token_end) = (
+                    token_offsets[row_index] as usize,
+                    token_offsets[row_index + 1] as usize,
+                );
+                if token_end <= first_hit_token {
+                    continue;
+                }
+                if scanner.scan_row(payload, token_start..token_end, 0)
+                    && (nfa_exact
+                        || self.block.with_decoded_valid_row(row_index, |decoded| {
+                            self.needle.contains(decoded)
+                        }))
+                {
+                    bits |= 1u64 << bit;
+                }
+            }
+            *out_word = bits;
+        }
+    }
+}
+
+impl<'n, N: ContainsNeedle<'n>> NfaScanAction for PrefixDictSymbolAction<'_, N> {
+    #[inline(always)]
+    fn run<S: NfaRowScanner>(self, scanner: S) {
+        let needle_len = self.needle.bytes().len();
+        let (anchor_match_ends, anchor_pattern_ends) = self
+            .state
+            .anchor_ends
+            .split_at(self.state.prefix_frame.anchors.count());
+        // When no anchor contains the needle/tail-pattern and no anchor ends with a non-zero NFA
+        // prefix state, every row starts its residual scan at `state = 0`, enabling 64-row
+        // super-block monotonic skipping identical to `Direct + Symbol`.
+        let super_block_eligible = self.state.anchor_states.iter().all(|&s| s == 0)
+            && anchor_match_ends.iter().all(|&e| e == NO_MATCH_END)
+            && anchor_pattern_ends.iter().all(|&e| e == NO_MATCH_END);
+        if super_block_eligible {
+            self.run_super_block(scanner);
+            return;
+        }
+
+        let token_offsets = self.stream.token_offsets;
+        let payload = self.stream.payload;
+        let nfa_exact = scanner.is_exact();
+        self.active_rows
+            .filter_into(self.output_bitmap, |row_index| {
+                if row_len(self.state.row_out_offsets, row_index) < needle_len {
+                    return false;
+                }
+                let anchor_id = usize::from(self.state.row_anchors[row_index]);
+                let prefix_len = self.state.prefix_frame.anchors.len_of(anchor_id);
+                if anchor_match_ends[anchor_id] <= prefix_len {
+                    return true;
+                }
+                if anchor_pattern_ends[anchor_id] > prefix_len {
+                    let initial_state = self.state.anchor_states[anchor_id];
+                    let token_start = token_offsets[row_index] as usize;
+                    let token_end = token_offsets[row_index + 1] as usize;
+                    if !scanner.scan_row(payload, token_start..token_end, initial_state) {
+                        return false;
+                    }
+                    if nfa_exact {
+                        return true;
+                    }
+                }
+                self.block
+                    .with_decoded_valid_row(row_index, |decoded| self.needle.contains(decoded))
+            });
     }
 }
 
@@ -909,4 +1054,224 @@ fn filter_contains_direct_nibble16(
     patch_filter_exceptions(exceptions.as_deref(), active_rows, output_bitmap, |raw| {
         needle.contains(raw)
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::block::{AnchorMode, ResidualMode};
+    use crate::util::bytes::PreparedAsciiCiNeedle;
+    use crate::{CodecConfig, EncodeInput, EncodeOptions, FrseBlock, FrseCodec};
+
+    fn encode_optional(codec: &FrseCodec, rows: &[Option<&[u8]>]) -> FrseBlock {
+        let slices: Vec<&[u8]> = rows.iter().map(|row| row.unwrap_or(b"")).collect();
+        let mut validity = vec![0u8; rows.len().div_ceil(8)];
+        for (index, row) in rows.iter().enumerate() {
+            if row.is_some() {
+                validity[index >> 3] |= 1u8 << (index & 7);
+            }
+        }
+        codec
+            .encode_with(
+                EncodeInput::slices(&slices).with_validity(&validity),
+                EncodeOptions::new(),
+            )
+            .unwrap()
+    }
+
+    fn assert_contains_parity(
+        block: &FrseBlock,
+        rows: &[Option<&[u8]>],
+        needles: &[&[u8]],
+        masks: &[Option<Vec<u64>>],
+    ) {
+        let mut bitmap = Vec::new();
+        for &needle in needles {
+            let ci = PreparedAsciiCiNeedle::new(needle);
+            for mask in masks {
+                // Exact `contains`
+                let filter = match mask.as_deref() {
+                    Some(m) => block.filter().with_selection_mask(m),
+                    None => block.filter(),
+                };
+                filter.contains(needle, &mut bitmap).unwrap();
+                for (row_index, row) in rows.iter().enumerate() {
+                    let masked_in = mask
+                        .as_deref()
+                        .is_none_or(|m| (m[row_index >> 6] >> (row_index & 63)) & 1 != 0);
+                    let expected = masked_in
+                        && row.is_some_and(|bytes| {
+                            needle.is_empty()
+                                || bytes.windows(needle.len()).any(|window| window == needle)
+                        });
+                    let actual = (bitmap[row_index >> 6] >> (row_index & 63)) & 1 != 0;
+                    assert_eq!(
+                        actual,
+                        expected,
+                        "exact contains mismatch row={row_index} mode={:?}/{:?} needle={:?} masked={}",
+                        block.anchor_mode(),
+                        block.residual_mode(),
+                        String::from_utf8_lossy(needle),
+                        mask.is_some()
+                    );
+                }
+
+                // ASCII case-insensitive `contains`
+                let ci_filter = match mask.as_deref() {
+                    Some(m) => block.filter().with_selection_mask(m).ignore_ascii_case(),
+                    None => block.filter().ignore_ascii_case(),
+                };
+                ci_filter.contains(needle, &mut bitmap).unwrap();
+                for (row_index, row) in rows.iter().enumerate() {
+                    let masked_in = mask
+                        .as_deref()
+                        .is_none_or(|m| (m[row_index >> 6] >> (row_index & 63)) & 1 != 0);
+                    let expected = masked_in && row.is_some_and(|bytes| ci.contains(bytes));
+                    let actual = (bitmap[row_index >> 6] >> (row_index & 63)) & 1 != 0;
+                    assert_eq!(
+                        actual,
+                        expected,
+                        "ascii_ci contains mismatch row={row_index} mode={:?}/{:?} needle={:?} masked={}",
+                        block.anchor_mode(),
+                        block.residual_mode(),
+                        String::from_utf8_lossy(needle),
+                        mask.is_some()
+                    );
+                }
+            }
+        }
+    }
+
+    fn build_masks(row_count: usize) -> Vec<Option<Vec<u64>>> {
+        let words = row_count.div_ceil(64);
+        let mut sparse = vec![0u64; words];
+        for i in (0..row_count).step_by(97) {
+            sparse[i >> 6] |= 1u64 << (i & 63);
+        }
+        let mut medium = vec![0u64; words];
+        for i in (0..row_count).step_by(3) {
+            medium[i >> 6] |= 1u64 << (i & 63);
+        }
+        let mut dense = vec![0u64; words];
+        for i in 0..row_count {
+            dense[i >> 6] |= 1u64 << (i & 63);
+        }
+        vec![None, Some(sparse), Some(medium), Some(dense)]
+    }
+
+    type OwnedRows = Vec<Option<Vec<u8>>>;
+
+    fn build_symbol_contains_datasets(row_count: usize) -> (OwnedRows, OwnedRows, OwnedRows) {
+        let direct_owned: OwnedRows = (0..row_count)
+            .map(|i| {
+                (i % 29 != 0).then(|| {
+                    let marker = match i % 7 {
+                        0 => "canary",
+                        1 => "exact_16_byte_ok",
+                        2 => "long_needle_exceeding_16_bytes_boundary",
+                        _ => "plain",
+                    };
+                    format!(
+                        "{:08x}|payload|{marker}|/v2/orders/item_{i:04}",
+                        i.wrapping_mul(2_654_435_761)
+                    )
+                    .into_bytes()
+                })
+            })
+            .collect();
+
+        let prefixes = [
+            "https://api.example.com/v2/orders/",
+            "https://cdn.example.com/assets/v2/",
+            "https://logs.internal.net/streams/",
+            "https://auth.identity.io/sessions/",
+        ];
+        let pdict_owned: OwnedRows = (0..row_count)
+            .map(|i| {
+                (i % 31 != 0).then(|| {
+                    let p = prefixes[(i * 7 + 3) % prefixes.len()];
+                    let extra = match i {
+                        _ if i % 11 == 0 => "long_needle_exceeding_16_bytes_boundary",
+                        _ if i % 5 == 0 => "exact_16_byte_ok",
+                        _ if i % 3 == 0 => "canary",
+                        _ => "item_00",
+                    };
+                    format!("{p}{extra}_{i:04}_{:06x}", i.wrapping_mul(1_000_003)).into_bytes()
+                })
+            })
+            .collect();
+
+        let mut stride_raw: Vec<Vec<u8>> = (0..row_count)
+            .map(|i| {
+                let shard = i / 16;
+                let extra = match i {
+                    _ if i % 13 == 0 => "long_needle_exceeding_16_bytes_boundary",
+                    _ if i % 6 == 0 => "exact_16_byte_ok",
+                    _ if i % 4 == 0 => "canary",
+                    _ => "tail",
+                };
+                format!("https://sorted.example.org/shard_{shard:02}/v2/orders/item_{i:04}_{extra}")
+                    .into_bytes()
+            })
+            .collect();
+        stride_raw.sort();
+        let stride_owned: OwnedRows = stride_raw
+            .into_iter()
+            .enumerate()
+            .map(|(i, row)| (i % 37 != 0).then_some(row))
+            .collect();
+
+        (direct_owned, pdict_owned, stride_owned)
+    }
+
+    #[test]
+    fn symbol_contains_parity_u8_u12_direct_prefix_dict_and_stride8() {
+        let row_count = 320usize;
+        let masks = build_masks(row_count);
+        let needles: &[&[u8]] = &[
+            b"",
+            b"/",
+            b"Z",
+            b"v2",
+            b"canary",
+            b"CANARY",
+            b"orders/item_00",
+            b"exact_16_byte_ok",
+            b"long_needle_exceeding_16_bytes_boundary",
+            b"LONG_NEEDLE_EXCEEDING_16_BYTES_BOUNDARY",
+            b"definitely_not_present_xyz",
+            b"q",
+        ];
+
+        let (direct_owned, pdict_owned, stride_owned) = build_symbol_contains_datasets(row_count);
+        let direct_refs: Vec<Option<&[u8]>> = direct_owned.iter().map(|o| o.as_deref()).collect();
+        let pdict_refs: Vec<Option<&[u8]>> = pdict_owned.iter().map(|o| o.as_deref()).collect();
+        let stride_refs: Vec<Option<&[u8]>> = stride_owned.iter().map(|o| o.as_deref()).collect();
+
+        for symbols_max in [256u16, 4096u16] {
+            let config = CodecConfig::default()
+                .with_symbols_max(symbols_max)
+                .unwrap()
+                .with_whole_dictionary(false);
+            let codec = FrseCodec::with_config(config);
+
+            for (label, rows, expected_anchor) in [
+                ("direct", &direct_refs, AnchorMode::Direct),
+                ("prefix_dict", &pdict_refs, AnchorMode::PrefixDictionary),
+                ("stride8", &stride_refs, AnchorMode::Stride8Prefix),
+            ] {
+                let block = encode_optional(&codec, rows);
+                assert_eq!(
+                    block.anchor_mode(),
+                    expected_anchor,
+                    "{label} (symbols_max={symbols_max}) selected unexpected anchor mode"
+                );
+                assert_eq!(
+                    block.residual_mode(),
+                    ResidualMode::Symbol,
+                    "{label} (symbols_max={symbols_max}) selected unexpected residual mode"
+                );
+                assert_contains_parity(&block, rows, needles, &masks);
+            }
+        }
+    }
 }
