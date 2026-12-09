@@ -307,6 +307,7 @@ impl FrseBlock {
     /// # Panics
     /// Panics only if an internal invariant is broken, which is a bug in this crate; never on
     /// caller input. A panic from `hasher` itself propagates.
+    #[inline]
     pub(in crate::block) fn hash_all_with_impl<F>(&self, output: &mut Vec<u64>, mut hasher: F)
     where
         F: FnMut(&[u8]) -> u64,
@@ -333,24 +334,52 @@ impl FrseBlock {
                 } else {
                     0
                 };
-                output.extend((0..row_count).map(|row_index| {
-                    if is_valid_bit(validity, row_index) {
-                        empty_hash
-                    } else {
-                        0
+                match validity {
+                    None => output.resize(row_count, empty_hash),
+                    Some(bits) => {
+                        output.extend((0..row_count).map(|row_index| {
+                            if is_valid_bit(Some(bits), row_index) {
+                                empty_hash
+                            } else {
+                                0
+                            }
+                        }));
                     }
-                }));
+                }
             }
             BlockData::Framed {
                 row_out_offsets, ..
             } => {
-                self.for_each_row_batched(row_out_offsets, |row_index, row| {
-                    if is_valid_bit(validity, row_index) {
-                        output.push(hasher(row));
-                    } else {
-                        output.push(0);
-                    }
-                });
+                self.for_each_decoded_batch(
+                    row_out_offsets,
+                    |batch_range, batch_byte_base, batch_bytes| {
+                        let starts = &row_out_offsets[batch_range.start..batch_range.end];
+                        let ends = &row_out_offsets[batch_range.start + 1..=batch_range.end];
+                        match validity {
+                            None => {
+                                output.extend(starts.iter().zip(ends).map(|(&start, &end)| {
+                                    let row_start = start as usize - batch_byte_base;
+                                    let row_end = end as usize - batch_byte_base;
+                                    hasher(&batch_bytes[row_start..row_end])
+                                }));
+                            }
+                            Some(bits) => {
+                                let base_row = batch_range.start;
+                                output.extend(starts.iter().zip(ends).enumerate().map(
+                                    |(offset, (&start, &end))| {
+                                        if is_valid_bit(Some(bits), base_row + offset) {
+                                            let row_start = start as usize - batch_byte_base;
+                                            let row_end = end as usize - batch_byte_base;
+                                            hasher(&batch_bytes[row_start..row_end])
+                                        } else {
+                                            0
+                                        }
+                                    },
+                                ));
+                            }
+                        }
+                    },
+                );
             }
         }
         assert_eq!(output.len(), row_count, "every row gets exactly one hash");
@@ -1006,29 +1035,54 @@ fn broadcast_whole_dictionary_hashes(
                 if all_valid {
                     out.resize(out.len() + count, constant_hash);
                 } else {
-                    for lane in 0..count {
-                        out.push(if ((valid_word >> lane) & 1) != 0 {
+                    out.extend((0..count).map(|lane| {
+                        if ((valid_word >> lane) & 1) != 0 {
                             constant_hash
                         } else {
                             0
-                        });
-                    }
+                        }
+                    }));
+                }
+            }
+            GroupKind::Packed if ids.bit_width() == 8 => {
+                let packed = ids.packed_u8_group(group_index, count);
+                if all_valid {
+                    out.extend(
+                        packed
+                            .iter()
+                            .map(|&anchor_id| anchor_hashes[usize::from(anchor_id)]),
+                    );
+                } else {
+                    out.extend(packed.iter().enumerate().map(|(lane, &anchor_id)| {
+                        if ((valid_word >> lane) & 1) != 0 {
+                            anchor_hashes[usize::from(anchor_id)]
+                        } else {
+                            0
+                        }
+                    }));
                 }
             }
             kind @ (GroupKind::Packed | GroupKind::Sparse { .. }) => {
                 ids.unpack_group_ids(group_index, count, kind, &mut group_ids);
                 if all_valid {
-                    for &anchor_id in group_ids.iter().take(count) {
-                        out.push(anchor_hashes[anchor_id as usize]);
-                    }
+                    out.extend(
+                        group_ids[..count]
+                            .iter()
+                            .map(|&anchor_id| anchor_hashes[anchor_id as usize]),
+                    );
                 } else {
-                    for (lane, &anchor_id) in group_ids.iter().take(count).enumerate() {
-                        out.push(if ((valid_word >> lane) & 1) != 0 {
-                            anchor_hashes[anchor_id as usize]
-                        } else {
-                            0
-                        });
-                    }
+                    out.extend(
+                        group_ids[..count]
+                            .iter()
+                            .enumerate()
+                            .map(|(lane, &anchor_id)| {
+                                if ((valid_word >> lane) & 1) != 0 {
+                                    anchor_hashes[anchor_id as usize]
+                                } else {
+                                    0
+                                }
+                            }),
+                    );
                 }
             }
         }

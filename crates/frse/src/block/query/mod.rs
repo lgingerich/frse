@@ -20,6 +20,7 @@ mod scalar;
 pub use filter::InSet;
 
 use std::cell::Cell;
+use std::ops::Range;
 
 use super::{BlockData, FrseBlock, ResidualData, decode::decode_framed};
 use crate::config::{DECODE_BUFFER_PADDING, STREAM_BATCH_BYTES, STREAM_BATCH_ROWS};
@@ -33,14 +34,15 @@ const _: () = assert!(STACK_ROW_LEN_MAX > 0);
 const _: () = assert!(STACK_ROW_CAPACITY == STACK_ROW_LEN_MAX + DECODE_BUFFER_PADDING as usize);
 
 impl FrseBlock {
-    /// Decode every row of this framed block (whose row ends are `row_out_offsets`) in streaming
-    /// batches of at most `STREAM_BATCH_ROWS` rows and about `STREAM_BATCH_BYTES` bytes (a batch
-    /// always holds at least one row), calling `visit(row_index, row)` for each row in order.
-    /// `NULL` rows decode empty; callers check validity.
-    pub(super) fn for_each_row_batched(
+    /// Decode this framed block in streaming batches of at most `STREAM_BATCH_ROWS` rows and about
+    /// `STREAM_BATCH_BYTES` bytes (a batch always holds at least one row), invoking
+    /// `visit(batch_range, batch_byte_base, batch_bytes)` for each batch. For `Direct + Raw`,
+    /// yields the entire block in a single zero-copy call.
+    #[inline]
+    pub(super) fn for_each_decoded_batch(
         &self,
         row_out_offsets: &[u32],
-        mut visit: impl FnMut(usize, &[u8]),
+        mut visit: impl FnMut(Range<usize>, usize, &[u8]),
     ) {
         let row_count = self.row_count as usize;
         assert_eq!(
@@ -55,7 +57,7 @@ impl FrseBlock {
             prefix, residuals, ..
         } = &self.data
         else {
-            unreachable!("for_each_row_batched is only called on BlockData::Framed");
+            unreachable!("for_each_decoded_batch is only called on BlockData::Framed");
         };
         if prefix.is_none()
             && let ResidualData::Raw {
@@ -63,12 +65,11 @@ impl FrseBlock {
                 payload,
             } = residuals
         {
-            let offsets_ref = byte_offsets.as_deref();
-            for row_index in 0..row_count {
-                let (row_start, row_end) =
-                    super::raw_row_span(offsets_ref, row_out_offsets, row_index);
-                visit(row_index, &payload[row_start..row_end]);
-            }
+            assert!(
+                byte_offsets.is_none(),
+                "Direct Raw rows are stored back to back, so row_out_offsets index the payload"
+            );
+            visit(0..row_count, 0, payload);
             return;
         }
         with_query_scratch(
@@ -93,12 +94,39 @@ impl FrseBlock {
                             None,
                         );
                     }
-                    for row_index in batch_start..batch_end {
-                        let row_start = row_out_offsets[row_index] as usize - batch_byte_base;
-                        let row_end = row_out_offsets[row_index + 1] as usize - batch_byte_base;
-                        visit(row_index, &decoded_buffer[row_start..row_end]);
-                    }
+                    visit(
+                        batch_start..batch_end,
+                        batch_byte_base,
+                        &decoded_buffer[..batch_total],
+                    );
                     batch_start = batch_end;
+                }
+            },
+        );
+    }
+
+    /// Decode every row of this framed block (whose row ends are `row_out_offsets`) in streaming
+    /// batches of at most `STREAM_BATCH_ROWS` rows and about `STREAM_BATCH_BYTES` bytes (a batch
+    /// always holds at least one row), calling `visit(row_index, row)` for each row in order.
+    /// `NULL` rows decode empty; callers check validity.
+    #[inline]
+    pub(super) fn for_each_row_batched(
+        &self,
+        row_out_offsets: &[u32],
+        mut visit: impl FnMut(usize, &[u8]),
+    ) {
+        self.for_each_decoded_batch(
+            row_out_offsets,
+            |batch_range, batch_byte_base, batch_bytes| {
+                let starts = &row_out_offsets[batch_range.start..batch_range.end];
+                let ends = &row_out_offsets[batch_range.start + 1..=batch_range.end];
+                for (offset_in_batch, (&start, &end)) in starts.iter().zip(ends).enumerate() {
+                    let row_start = start as usize - batch_byte_base;
+                    let row_end = end as usize - batch_byte_base;
+                    visit(
+                        batch_range.start + offset_in_batch,
+                        &batch_bytes[row_start..row_end],
+                    );
                 }
             },
         );
@@ -186,18 +214,14 @@ impl FrseBlock {
 
 /// End of the streaming batch that starts at `batch_start`: at most `STREAM_BATCH_ROWS` rows and
 /// about `STREAM_BATCH_BYTES` bytes, and always at least one row.
+#[inline]
 fn stream_batch_end(row_out_offsets: &[u32], batch_start: usize, row_count: usize) -> usize {
     let row_limit = (batch_start + STREAM_BATCH_ROWS).min(row_count);
     let base_offset = row_out_offsets[batch_start];
-    let mut batch_end = batch_start + 1;
-    while batch_end < row_limit
-        && (row_out_offsets[batch_end + 1]
-            .checked_sub(base_offset)
-            .expect("row_out_offsets are monotonic by construction and wire validation")
-            as usize)
-            <= STREAM_BATCH_BYTES
-    {
-        batch_end += 1;
+    if (row_out_offsets[row_limit] - base_offset) as usize <= STREAM_BATCH_BYTES {
+        return row_limit;
     }
-    batch_end
+    let candidates = &row_out_offsets[batch_start + 1..=row_limit];
+    let fit = candidates.partition_point(|&end| (end - base_offset) as usize <= STREAM_BATCH_BYTES);
+    batch_start + fit.max(1)
 }

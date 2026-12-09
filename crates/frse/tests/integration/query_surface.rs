@@ -857,6 +857,148 @@ fn batch_hashing_matches_row_hashing_and_custom_hasher() {
     }
 }
 
+/// `hash_all_with` parity on empty blocks, `Direct + Empty` (non-null, nullable, all-NULL),
+/// `WholeDictionary` with 8-bit packed IDs, and multi-batch framed streaming (`> 2048` rows and
+/// `> 64 KiB` raw bytes).
+#[test]
+fn hash_all_with_covers_empty_bitwidth8_and_multibatch_streaming() {
+    fn fnv1a_64(bytes: &[u8]) -> u64 {
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        for &byte in bytes {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        hash
+    }
+
+    let codec = FrseCodec::default();
+    let assert_hashes = |name: &str, block: &frse::FrseBlock, expected: &[Option<&[u8]>]| {
+        let mut hashes = vec![0xDEAD_BEEF_u64; 7];
+        block.rows().hash_all_with(&mut hashes, fnv1a_64);
+        assert_eq!(hashes.len(), expected.len(), "{name}: length mismatch");
+        for (idx, maybe_row) in expected.iter().enumerate() {
+            let want = maybe_row.map_or(0, fnv1a_64);
+            assert_eq!(hashes[idx], want, "{name}: row {idx}");
+        }
+    };
+
+    // Empty block (0 rows).
+    let empty_block = codec.encode(&[] as &[&[u8]]).unwrap();
+    assert_hashes("empty", &empty_block, &[]);
+
+    // Direct + Empty (all empty strings): non-null, nullable, and all-NULL.
+    let no_wd_codec =
+        FrseCodec::with_config(frse::CodecConfig::default().with_whole_dictionary(false));
+    let empty_rows = vec![b"".as_slice(); 80];
+    let direct_empty = no_wd_codec.encode(&empty_rows).unwrap();
+    assert_hashes(
+        "Direct+Empty/non-null",
+        &direct_empty,
+        &vec![Some(b"".as_slice()); 80],
+    );
+
+    let mask: Vec<bool> = (0..80).map(|i| i % 3 != 0).collect();
+    let validity = build_validity(&mask);
+    let direct_empty_nullable = no_wd_codec
+        .encode_with(
+            frse::EncodeInput::slices(&empty_rows).with_validity(&validity),
+            frse::EncodeOptions::new(),
+        )
+        .unwrap();
+    let expected_nullable: Vec<Option<&[u8]>> =
+        mask.iter().map(|&v| v.then_some(b"".as_slice())).collect();
+    assert_hashes(
+        "Direct+Empty/nullable",
+        &direct_empty_nullable,
+        &expected_nullable,
+    );
+
+    let all_null_validity = vec![0u8; 10];
+    let direct_empty_all_null = no_wd_codec
+        .encode_with(
+            frse::EncodeInput::slices(&empty_rows).with_validity(&all_null_validity),
+            frse::EncodeOptions::new(),
+        )
+        .unwrap();
+    assert_hashes(
+        "Direct+Empty/all-null",
+        &direct_empty_all_null,
+        &vec![None; 80],
+    );
+
+    // WholeDictionary with bit_width == 8 (200 distinct values -> 129..=256 anchors).
+    let vocab: Vec<Vec<u8>> = (0..200usize)
+        .map(|i| format!("dict_entry_{i:04}").into_bytes())
+        .collect();
+    let wd_rows: Vec<&[u8]> = (0..1024usize)
+        .map(|i| vocab[(i * 37) % vocab.len()].as_slice())
+        .collect();
+    let wd_non_null = codec.encode(&wd_rows).unwrap();
+    assert_eq!(wd_non_null.anchor_mode(), AnchorMode::WholeDictionary);
+    let wd_expected: Vec<Option<&[u8]>> = wd_rows.iter().copied().map(Some).collect();
+    assert_hashes("WholeDictionary/u8/non-null", &wd_non_null, &wd_expected);
+
+    let wd_mask: Vec<bool> = (0..wd_rows.len()).map(|i| i % 17 != 0).collect();
+    let wd_validity = build_validity(&wd_mask);
+    let wd_nullable = codec
+        .encode_with(
+            frse::EncodeInput::slices(&wd_rows).with_validity(&wd_validity),
+            frse::EncodeOptions::new(),
+        )
+        .unwrap();
+    assert_eq!(wd_nullable.anchor_mode(), AnchorMode::WholeDictionary);
+    let wd_expected_null: Vec<Option<&[u8]>> = wd_rows
+        .iter()
+        .zip(&wd_mask)
+        .map(|(&r, &v)| v.then_some(r))
+        .collect();
+    assert_hashes(
+        "WholeDictionary/u8/nullable",
+        &wd_nullable,
+        &wd_expected_null,
+    );
+
+    // Multi-batch framed streaming (> 2048 rows and > 64 KiB raw bytes, triggering both the
+    // row-limit and byte-limit binary-search paths in `stream_batch_end`).
+    let framed_storage: Vec<Vec<u8>> = (0..2500usize)
+        .map(|i| {
+            format!(
+                "https://cdn.example.com/assets/2026/shard-{:02}/object-{i:06}-payload-data",
+                i % 16
+            )
+            .into_bytes()
+        })
+        .collect();
+    let framed_refs: Vec<&[u8]> = framed_storage.iter().map(Vec::as_slice).collect();
+    let framed_non_null = codec.encode(&framed_refs).unwrap();
+    assert_ne!(framed_non_null.anchor_mode(), AnchorMode::WholeDictionary);
+    let framed_expected: Vec<Option<&[u8]>> = framed_refs.iter().copied().map(Some).collect();
+    assert_hashes(
+        "Framed/multibatch/non-null",
+        &framed_non_null,
+        &framed_expected,
+    );
+
+    let framed_mask: Vec<bool> = (0..framed_refs.len()).map(|i| i % 19 != 0).collect();
+    let framed_validity = build_validity(&framed_mask);
+    let framed_nullable = codec
+        .encode_with(
+            frse::EncodeInput::slices(&framed_refs).with_validity(&framed_validity),
+            frse::EncodeOptions::new(),
+        )
+        .unwrap();
+    let framed_expected_null: Vec<Option<&[u8]>> = framed_refs
+        .iter()
+        .zip(&framed_mask)
+        .map(|(&r, &v)| v.then_some(r))
+        .collect();
+    assert_hashes(
+        "Framed/multibatch/nullable",
+        &framed_nullable,
+        &framed_expected_null,
+    );
+}
+
 /// `WholeDictionary` stores anchors in strictly sorted unsigned byte order, enabling exact
 /// `O(log D)` pruning (`might_contain*` rejects missing interior values), `O(1)` ID-based
 /// `compare_rows`, and ID-range filtering (including all-`0xFF` prefixes and NULL placeholders).

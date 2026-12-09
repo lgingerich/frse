@@ -656,6 +656,7 @@ impl<'a> RowQueries<'a> {
     }
 
     /// Compute 64-bit hashes for every row using a custom `hasher` (`0` for `NULL` rows).
+    #[inline]
     pub fn hash_all_with<F>(&self, output: &mut Vec<u64>, hasher: F)
     where
         F: FnMut(&[u8]) -> u64,
