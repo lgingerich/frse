@@ -399,7 +399,7 @@ impl FrseBlock {
         let (prefix, row_out_offsets, residuals) = match &self.data {
             BlockData::WholeDictionary { anchors, ids, .. } => {
                 broadcast_whole_dictionary_hits(
-                    anchors,
+                    anchors.get(),
                     ids,
                     active_rows,
                     output_bitmap,

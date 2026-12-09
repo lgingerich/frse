@@ -84,7 +84,7 @@ impl FrseBlock {
                 group_out_offsets,
             } => {
                 self.decode_whole_dictionary_range_dispatch(
-                    anchors,
+                    anchors.get(),
                     ids,
                     group_out_offsets,
                     row_range,
@@ -280,7 +280,7 @@ impl FrseBlock {
         match &self.data {
             BlockData::WholeDictionary { anchors, ids, .. } => {
                 let rows = WholeDictionaryRows {
-                    anchors,
+                    anchors: anchors.get(),
                     ids,
                     group_out_offsets: &[],
                     row_count: self.row_count,
@@ -362,7 +362,7 @@ impl FrseBlock {
         match &self.data {
             BlockData::WholeDictionary { anchors, ids, .. } => {
                 let rows = WholeDictionaryRows {
-                    anchors,
+                    anchors: anchors.get(),
                     ids,
                     group_out_offsets: &[],
                     row_count: self.row_count,

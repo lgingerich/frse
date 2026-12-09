@@ -240,7 +240,7 @@ impl FrseBlock {
         match &self.data {
             BlockData::WholeDictionary { anchors, ids, .. } => {
                 broadcast_whole_dictionary_hits(
-                    anchors,
+                    anchors.get(),
                     ids,
                     active_rows,
                     output_bitmap,

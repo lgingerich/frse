@@ -175,7 +175,7 @@ impl FrseBlock {
         let (prefix, row_out_offsets, residuals) = match &self.data {
             BlockData::WholeDictionary { anchors, ids, .. } => {
                 filter_contains_whole_dictionary::<false>(
-                    anchors,
+                    anchors.get(),
                     ids,
                     needle,
                     active_rows,

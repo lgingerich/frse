@@ -788,34 +788,6 @@ enum BorrowedMetadata<'a> {
     },
 }
 
-/// Skip the serialized anchor table in `O(1)` (without allocating or decompressing) and return
-/// `(anchor_count, anchor_lens, raw_wire)`.
-fn borrow_anchor_table_lens<'a>(
-    reader: &mut WireReader<'a>,
-    front_coded: bool,
-) -> Result<(u32, BorrowedPackedU32<'a>, &'a [u8]), CodecError> {
-    let anchor_count = reader.read_u32_le()?;
-    if front_coded && anchor_count < 2 {
-        return Err(CodecError::CorruptBlock {
-            detail: "front-coded anchor table requires at least 2 anchors",
-        });
-    }
-    let anchor_lens = BorrowedPackedU32::borrow(reader, anchor_count)?;
-    if front_coded {
-        // Validate and skip the LCP stream; only its position matters here.
-        let _ = BorrowedPackedU32::borrow(reader, anchor_count - 1)?;
-    }
-    let wire_len = reader.read_u32_le()? as usize;
-    let raw_wire = reader.read_bytes(wire_len)?;
-    if front_coded {
-        assert!(
-            anchor_count >= 2,
-            "front-coded tables with fewer than 2 anchors are rejected above"
-        );
-    }
-    Ok((anchor_count, anchor_lens, raw_wire))
-}
-
 #[inline]
 fn mask_covers_bytes(mask: &[u64; 4], bytes: &[u8]) -> bool {
     bytes
@@ -833,7 +805,7 @@ fn parse_prefix_borrowed_metadata<'a>(
     // Validate and skip the residual header and anchor table (`?` propagates bad input); only the
     // reader position matters, because this view borrows nothing from them.
     super::wire::skip_radix_wire_header(&mut reader, flags.residual_mode)?;
-    let (anchor_count, _, _) = borrow_anchor_table_lens(&mut reader, false)?;
+    let (anchor_count, _, _) = super::wire::borrow_anchor_table_lens(&mut reader, false)?;
     super::wire::check_anchor_count(
         flags.anchor_mode,
         false,
@@ -851,7 +823,8 @@ fn parse_whole_dictionary_borrowed_metadata<'a>(
     row_count: u32,
     front_coded: bool,
 ) -> Result<BorrowedMetadata<'a>, CodecError> {
-    let (anchor_count, anchor_lens, raw_wire) = borrow_anchor_table_lens(&mut reader, front_coded)?;
+    let (anchor_count, anchor_lens, raw_wire) =
+        super::wire::borrow_anchor_table_lens(&mut reader, front_coded)?;
     super::wire::check_anchor_count(
         AnchorMode::WholeDictionary,
         front_coded,

@@ -364,7 +364,7 @@ impl FrseBlock {
                 symbol_table: compression.symbol_table,
                 external_seed_fingerprint: compression.seed_fingerprint,
                 data: BlockData::WholeDictionary {
-                    anchors,
+                    anchors: crate::block::LazyAnchorTable::from_eager(anchors),
                     ids: mini_ids,
                     group_out_offsets: OnceLock::from(group_out_offsets),
                 },

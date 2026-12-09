@@ -139,6 +139,7 @@ impl FrseBlock {
                 ids,
                 group_out_offsets,
             } => {
+                let anchors = anchors.get();
                 let group_out_offsets =
                     Self::whole_dict_group_out_offsets(anchors, ids, group_out_offsets, row_count);
                 self.decode_whole_dictionary_into(
@@ -269,6 +270,7 @@ impl FrseBlock {
     pub(super) fn decode_valid_row_into_slice(&self, row_id: usize, output: &mut [u8]) -> usize {
         match &self.data {
             BlockData::WholeDictionary { anchors, ids, .. } => {
+                let anchors = anchors.get();
                 let anchor_id = ids.get(row_id) as usize;
                 let anchor_start = anchors.byte_offsets[anchor_id] as usize;
                 let len = anchors.byte_offsets[anchor_id + 1] as usize - anchor_start;
@@ -340,7 +342,7 @@ impl FrseBlock {
         let row_index = row_id as usize;
         match &self.data {
             BlockData::WholeDictionary { anchors, ids, .. } => {
-                let anchor_bytes = anchors.slice(ids.get(row_index) as usize);
+                let anchor_bytes = anchors.get().slice(ids.get(row_index) as usize);
                 let total_len = anchor_bytes.len();
                 if output.len() < total_len {
                     return Err(RowError::buffer_too_small(total_len as u64));
@@ -413,7 +415,7 @@ impl FrseBlock {
         match &self.data {
             BlockData::WholeDictionary { anchors, ids, .. } => {
                 output.clear();
-                output.extend_from_slice(anchors.slice(ids.get(row_id) as usize));
+                output.extend_from_slice(anchors.get().slice(ids.get(row_id) as usize));
             }
             BlockData::Framed {
                 prefix: None,

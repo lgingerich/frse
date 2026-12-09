@@ -9,7 +9,7 @@
 use std::ops::{Bound, Range};
 
 use super::super::{
-    AnchorTable, BlockData, FrseBlock, ResidualData, Sorted, ZoneMapCache, raw_row_span,
+    BlockData, FrseBlock, LazyAnchorTable, ResidualData, ZoneMapCache, raw_row_span,
 };
 use crate::codecs::mini_block::{GroupKind, MINI_BLOCK_ROWS, MiniBlockIds, group_row_count};
 use crate::util::bitmap::{is_valid_bit, validity_word};
@@ -63,6 +63,7 @@ impl FrseBlock {
         match cache {
             ZoneMapCache::WholeDictionaryAnchors { id_min, id_max } => {
                 if let BlockData::WholeDictionary { anchors, .. } = &self.data {
+                    let anchors = anchors.get();
                     (
                         anchors.slice(*id_min as usize),
                         anchors.slice(*id_max as usize),
@@ -196,7 +197,11 @@ impl FrseBlock {
         // rejected or dictionary-resolved needle never computes the lazy zone map.
         match &self.data {
             BlockData::WholeDictionary { anchors, .. } => {
-                if anchors.binary_search(needle).is_err() {
+                if needle.is_empty() {
+                    if !anchors.first_anchor_is_empty() {
+                        return false;
+                    }
+                } else if anchors.get().binary_search(needle).is_err() {
                     return false;
                 }
                 return self
@@ -419,18 +424,21 @@ pub(in crate::block) fn zone_map_excludes(
 /// Ids of the (strictly sorted) `WholeDictionary` anchors between `lower` and `upper`; empty
 /// (possibly with `start > end`) when none are.
 pub(super) fn anchor_id_range(
-    anchors: &AnchorTable<Sorted>,
+    anchors: &LazyAnchorTable,
     lower: Bound<&[u8]>,
     upper: Bound<&[u8]>,
 ) -> Range<usize> {
     let start = match lower {
-        Bound::Included(bound) => anchors.partition_point(|anchor| anchor < bound),
-        Bound::Excluded(bound) => anchors.partition_point(|anchor| anchor <= bound),
-        Bound::Unbounded => 0,
+        Bound::Included(b"") | Bound::Unbounded => 0,
+        Bound::Excluded(b"") => usize::from(anchors.first_anchor_is_empty()),
+        Bound::Included(bound) => anchors.get().partition_point(|anchor| anchor < bound),
+        Bound::Excluded(bound) => anchors.get().partition_point(|anchor| anchor <= bound),
     };
     let end = match upper {
-        Bound::Included(bound) => anchors.partition_point(|anchor| anchor <= bound),
-        Bound::Excluded(bound) => anchors.partition_point(|anchor| anchor < bound),
+        Bound::Included(b"") => usize::from(anchors.first_anchor_is_empty()),
+        Bound::Excluded(b"") => 0,
+        Bound::Included(bound) => anchors.get().partition_point(|anchor| anchor <= bound),
+        Bound::Excluded(bound) => anchors.get().partition_point(|anchor| anchor < bound),
         Bound::Unbounded => anchors.count(),
     };
     assert!(

@@ -2,7 +2,10 @@
 
 use super::contains::FramedRows;
 use super::prefix_suffix::{filter_ends_with_direct_symbol, filter_starts_with_direct_symbol};
-use super::whole_dictionary::{broadcast_whole_dictionary_hits, filter_contains_whole_dictionary};
+use super::whole_dictionary::{
+    broadcast_whole_dictionary_hits, filter_contains_whole_dictionary,
+    filter_id_eq_whole_dictionary,
+};
 use crate::block::{BlockData, FrseBlock, ResidualData, raw_row_span, row_len};
 use crate::codecs::symbol::{SymbolStream, filter_contains_direct_symbol_ignore_ascii_case};
 use crate::errors::RowError;
@@ -32,8 +35,14 @@ impl FrseBlock {
         };
         let (prefix, row_out_offsets, residuals) = match &self.data {
             BlockData::WholeDictionary { anchors, ids, .. } => {
+                if needle.is_empty() {
+                    if anchors.first_anchor_is_empty() {
+                        filter_id_eq_whole_dictionary(ids, 0, active_rows, output_bitmap);
+                    }
+                    return Ok(());
+                }
                 broadcast_whole_dictionary_hits(
-                    anchors,
+                    anchors.get(),
                     ids,
                     active_rows,
                     output_bitmap,
@@ -111,7 +120,7 @@ impl FrseBlock {
         let (prefix, row_out_offsets, residuals) = match &self.data {
             BlockData::WholeDictionary { anchors, ids, .. } => {
                 broadcast_whole_dictionary_hits(
-                    anchors,
+                    anchors.get(),
                     ids,
                     active_rows,
                     output_bitmap,
@@ -189,7 +198,7 @@ impl FrseBlock {
         let (prefix, row_out_offsets, residuals) = match &self.data {
             BlockData::WholeDictionary { anchors, ids, .. } => {
                 broadcast_whole_dictionary_hits(
-                    anchors,
+                    anchors.get(),
                     ids,
                     active_rows,
                     output_bitmap,
@@ -258,7 +267,7 @@ impl FrseBlock {
         let (prefix, row_out_offsets, residuals) = match &self.data {
             BlockData::WholeDictionary { anchors, ids, .. } => {
                 filter_contains_whole_dictionary::<true>(
-                    anchors,
+                    anchors.get(),
                     ids,
                     needle,
                     active_rows,

@@ -10,12 +10,12 @@ use std::marker::PhantomData;
 use std::sync::{Arc, OnceLock};
 
 use super::{
-    AnchorMode, AnchorTable, AnchorWireState, BlockData, EXT_ANCHOR_FRONT_CODED, EXT_HAS_CHECKSUM,
-    EXT_HAS_NULLS, EXT_KNOWN_MASK, FrseBlock, PREFIX_DICTIONARY_PREFIXES_MAX, PackedResidual,
-    PrefixFrame, PrefixIndex, RadixResidual, ResidualData, ResidualMode, STRIDE8_ROW_SHIFT,
-    STRIDE8_ROWS, SkeletonResidual, Sorted, Unsorted, WIRE_CHECKSUM_BYTES,
-    WIRE_CHECKSUMMED_BYTES_MIN, WIRE_HEADER_BYTES, WIRE_MAGIC, WIRE_VERSION, row_len,
-    skeleton_row_span,
+    AnchorMode, AnchorTable, AnchorWireState, BlockData, DeferredAnchorWire,
+    EXT_ANCHOR_FRONT_CODED, EXT_HAS_CHECKSUM, EXT_HAS_NULLS, EXT_KNOWN_MASK, FrseBlock,
+    LazyAnchorTable, PREFIX_DICTIONARY_PREFIXES_MAX, PackedResidual, PrefixFrame, PrefixIndex,
+    RadixResidual, ResidualData, ResidualMode, STRIDE8_ROW_SHIFT, STRIDE8_ROWS, SkeletonResidual,
+    Sorted, Unsorted, WIRE_CHECKSUM_BYTES, WIRE_CHECKSUMMED_BYTES_MIN, WIRE_HEADER_BYTES,
+    WIRE_MAGIC, WIRE_VERSION, row_len, skeleton_row_span,
 };
 use crate::codecs::mini_block::{GroupKind, MINI_BLOCK_ROWS, MiniBlockIds, group_row_count};
 use crate::codecs::radix::{
@@ -515,8 +515,11 @@ impl FrseBlock {
         let row_count = self.row_count as usize;
         match &self.data {
             BlockData::WholeDictionary { anchors, ids, .. } => {
+                let anchor_hint = anchors
+                    .deferred_wire_bytes()
+                    .map_or_else(|| anchor_wire_capacity_hint(anchors.get()), <[u8]>::len);
                 cap = cap
-                    .saturating_add(anchor_wire_capacity_hint(anchors))
+                    .saturating_add(anchor_hint)
                     .saturating_add(ids.wire_len());
             }
             BlockData::Framed {
@@ -666,7 +669,11 @@ impl FrseBlock {
     fn write_wire_body_payload(&self, out: &mut impl WireSink) {
         match &self.data {
             BlockData::WholeDictionary { anchors, ids, .. } => {
-                write_anchor_table(anchors, self.symbol_table.as_ref(), out);
+                if let Some(wire_bytes) = anchors.deferred_wire_bytes() {
+                    out.extend_bytes(wire_bytes);
+                } else {
+                    write_anchor_table(anchors.get(), self.symbol_table.as_ref(), out);
+                }
                 ids.write_wire(out);
             }
             BlockData::Framed {
@@ -715,10 +722,11 @@ impl FrseBlock {
     /// Skips trailing CRC32C verification, uses fast SIMD anchor decoding without per-token
     /// validation, skips redundant front-coded order checks and `Symbol` residual stream
     /// validation, and—for `WholeDictionary` blocks under the default `decoded_bytes_max`
-    /// ceiling—loads `MiniBlockIds` in `O(num_groups)` time without unpacking per-row IDs or
-    /// eagerly computing `group_out_offsets` / `total_raw_bytes` (those are computed lazily if
-    /// `decode().all()` / `decode().all_into()` / `decode().range()` / `total_raw_bytes()` is
-    /// called).
+    /// ceiling—defers anchor-table decompression/reconstruction (recording only `O(1)` framing
+    /// metadata so `eq(b"")` / `ne(b"")` / empty-bound filters, `prune().might_contain(b"")`, and
+    /// `to_bytes()` run without decoding anchors) and loads `MiniBlockIds` in `O(num_groups)` time
+    /// without unpacking per-row IDs or eagerly computing `group_out_offsets` / `total_raw_bytes`
+    /// (those are computed lazily on demand).
     ///
     /// For untrusted inputs, always use [`Self::from_bytes`].
     pub fn from_bytes_trusted(bytes: &[u8], options: &ReadOptions<'_>) -> Result<Self, CodecError> {
@@ -762,19 +770,12 @@ impl FrseBlock {
         let data = if flags.anchor_mode == AnchorMode::WholeDictionary {
             // 4a. WholeDictionary path: strictly sorted anchors + O(wire_len) memory via
             // `group_out_offsets` (no per-row arrays).
-            let anchors = read_sorted_anchor_table(
-                &mut reader,
-                &header,
-                decoded_bytes_max,
-                symbol_table.as_deref(),
-            )?;
-            read_whole_dictionary_body(
+            read_whole_dictionary_section(
                 reader,
-                anchors,
-                row_count,
+                &header,
+                symbol_table.as_ref(),
                 validity_ref,
                 decoded_bytes_max,
-                S::IS_TRUSTED && options.decoded_bytes_max == BLOCK_UNCOMPRESSED_BYTES_MAX,
             )?
         } else {
             // 4b. Framed path (`Stride8Prefix`, `PrefixDictionary`, or `Direct`).
@@ -1126,6 +1127,35 @@ const WHOLE_DICTIONARY_NULL_NON_EMPTY: CodecError = CodecError::CorruptBlock {
     detail: "WholeDictionary NULL row points to non-empty anchor",
 };
 
+/// Read a `WholeDictionary` block's anchor table and mini-block IDs.
+fn read_whole_dictionary_section<S: IntegrityChecked>(
+    mut reader: WireReader<'_>,
+    header: &ParsedHeader<'_, S>,
+    symbol_table: Option<&Arc<SymbolTable>>,
+    validity_ref: Option<&[u8]>,
+    decoded_bytes_max: usize,
+) -> Result<BlockData, CodecError> {
+    let lazy_trusted = S::IS_TRUSTED && decoded_bytes_max == BLOCK_UNCOMPRESSED_BYTES_MAX as usize;
+    let anchors = if lazy_trusted {
+        read_lazy_sorted_anchor_table(&mut reader, header, symbol_table)?
+    } else {
+        LazyAnchorTable::from_eager(read_sorted_anchor_table(
+            &mut reader,
+            header,
+            decoded_bytes_max,
+            symbol_table.map(Arc::as_ref),
+        )?)
+    };
+    read_whole_dictionary_body(
+        reader,
+        anchors,
+        header.row_count as usize,
+        validity_ref,
+        decoded_bytes_max,
+        lazy_trusted,
+    )
+}
+
 /// Read the `WholeDictionary` mini-block ids. On trusted loads under the default
 /// `decoded_bytes_max` ceiling (`trusted == true`), loads in `O(num_groups)` time and leaves
 /// `group_out_offsets` (and `total_raw_bytes`) lazily computed on demand. Otherwise derives each
@@ -1133,7 +1163,7 @@ const WHOLE_DICTIONARY_NULL_NON_EMPTY: CodecError = CodecError::CorruptBlock {
 /// empty anchor and that the decoded size fits `decoded_bytes_max`.
 fn read_whole_dictionary_body(
     mut reader: WireReader<'_>,
-    anchors: AnchorTable<Sorted>,
+    anchors: LazyAnchorTable,
     row_count: usize,
     validity_ref: Option<&[u8]>,
     decoded_bytes_max: usize,
@@ -1154,7 +1184,7 @@ fn read_whole_dictionary_body(
     })?;
     let mut group_out_offsets = Vec::new();
     let mut walker = WholeDictionaryLenWalker {
-        anchor_offsets: &anchors.byte_offsets,
+        anchor_offsets: &anchors.get().byte_offsets,
         running_total: 0,
     };
     let ids = MiniBlockIds::read_wire_with(
@@ -1946,11 +1976,40 @@ fn read_raw_anchor_buffers<S: IntegrityChecked>(
     })
 }
 
-fn resolve_anchor_payload<'s, S: IntegrityChecked>(
-    header: &ParsedHeader<'_, S>,
+/// Skip the serialized anchor table in `O(1)` (without allocating or decompressing) and return
+/// `(anchor_count, anchor_lens, raw_wire)`. Shared by [`super::FrseBlockRef`] and lazy trusted
+/// `WholeDictionary` loading.
+pub(super) fn borrow_anchor_table_lens<'a>(
+    reader: &mut WireReader<'a>,
+    front_coded: bool,
+) -> Result<(u32, BorrowedPackedU32<'a>, &'a [u8]), CodecError> {
+    let anchor_count = reader.read_u32_le()?;
+    if front_coded && anchor_count < 2 {
+        return Err(CodecError::CorruptBlock {
+            detail: "front-coded anchor table requires at least 2 anchors",
+        });
+    }
+    let anchor_lens = BorrowedPackedU32::borrow(reader, anchor_count)?;
+    if front_coded {
+        // Validate and skip the LCP stream; only its position matters here.
+        let _ = BorrowedPackedU32::borrow(reader, anchor_count - 1)?;
+    }
+    let wire_len = reader.read_u32_le()? as usize;
+    let raw_wire = reader.read_bytes(wire_len)?;
+    if front_coded {
+        assert!(
+            anchor_count >= 2,
+            "front-coded tables with fewer than 2 anchors are rejected above"
+        );
+    }
+    Ok((anchor_count, anchor_lens, raw_wire))
+}
+
+fn resolve_anchor_payload_flags<'s>(
+    anchor_wire_compressed: bool,
     symbol_table: Option<&'s SymbolTable>,
 ) -> Result<AnchorPayload<'s>, CodecError> {
-    if header.flags.anchor_wire_compressed {
+    if anchor_wire_compressed {
         let Some(symbol_table) = symbol_table else {
             return Err(CodecError::CorruptBlock {
                 detail: "compressed anchor payload missing SymbolTable",
@@ -1960,6 +2019,70 @@ fn resolve_anchor_payload<'s, S: IntegrityChecked>(
     } else {
         Ok(AnchorPayload::Raw)
     }
+}
+
+fn resolve_anchor_payload<'s, S: IntegrityChecked>(
+    header: &ParsedHeader<'_, S>,
+    symbol_table: Option<&'s SymbolTable>,
+) -> Result<AnchorPayload<'s>, CodecError> {
+    resolve_anchor_payload_flags(header.flags.anchor_wire_compressed, symbol_table)
+}
+
+/// Validate and capture `WholeDictionary` anchor framing in `O(1)` on trusted loads, deferring
+/// decompression and anchor-table reconstruction until first full-anchor access.
+fn read_lazy_sorted_anchor_table<S: IntegrityChecked>(
+    reader: &mut WireReader<'_>,
+    header: &ParsedHeader<'_, S>,
+    symbol_table: Option<&Arc<SymbolTable>>,
+) -> Result<LazyAnchorTable, CodecError> {
+    assert!(
+        S::IS_TRUSTED,
+        "read_lazy_sorted_anchor_table is only valid for trusted loads"
+    );
+    assert_eq!(
+        header.flags.anchor_mode,
+        AnchorMode::WholeDictionary,
+        "read_lazy_sorted_anchor_table is only for WholeDictionary blocks"
+    );
+    let anchor_start = reader.position();
+    let (anchor_count, anchor_lens, _raw_wire) =
+        borrow_anchor_table_lens(reader, header.anchor_front_coded)?;
+    read_anchor_table_check_count(header, anchor_count as usize)?;
+    let _ = resolve_anchor_payload(header, symbol_table.map(Arc::as_ref))?;
+    let first_anchor_is_empty = anchor_lens.first()?.is_some_and(|len| len == 0);
+    let wire_bytes = Box::<[u8]>::from(reader.slice_from(anchor_start));
+    Ok(LazyAnchorTable::from_deferred(
+        anchor_count,
+        first_anchor_is_empty,
+        DeferredAnchorWire {
+            wire_bytes,
+            anchor_front_coded: header.anchor_front_coded,
+            anchor_wire_compressed: header.flags.anchor_wire_compressed,
+            symbol_table: if header.flags.anchor_wire_compressed {
+                symbol_table.cloned()
+            } else {
+                None
+            },
+        },
+    ))
+}
+
+/// Materialize a deferred trusted `WholeDictionary` anchor table via the shared
+/// [`read_sorted_anchor_table_inner`] path.
+pub(super) fn decode_deferred_sorted_anchor_table(
+    deferred: &DeferredAnchorWire,
+) -> Result<AnchorTable<Sorted>, CodecError> {
+    let mut reader = WireReader::new(&deferred.wire_bytes);
+    let table = read_sorted_anchor_table_inner::<Trusted>(
+        &mut reader,
+        deferred.anchor_front_coded,
+        deferred.anchor_wire_compressed,
+        0,
+        BLOCK_UNCOMPRESSED_BYTES_MAX as usize,
+        deferred.symbol_table.as_deref(),
+    )?;
+    reader.finish()?;
+    Ok(table)
 }
 
 /// Read and strictly sort-validate a `WholeDictionary` anchor table.
@@ -1974,11 +2097,34 @@ fn read_sorted_anchor_table<S: IntegrityChecked>(
         AnchorMode::WholeDictionary,
         "read_sorted_anchor_table is only for WholeDictionary blocks"
     );
+    read_sorted_anchor_table_inner::<S>(
+        reader,
+        header.anchor_front_coded,
+        header.flags.anchor_wire_compressed,
+        header.row_count as usize,
+        decoded_bytes_max,
+        symbol_table,
+    )
+}
+
+fn read_sorted_anchor_table_inner<S: IntegrityChecked>(
+    reader: &mut WireReader<'_>,
+    anchor_front_coded: bool,
+    anchor_wire_compressed: bool,
+    row_count: usize,
+    decoded_bytes_max: usize,
+    symbol_table: Option<&SymbolTable>,
+) -> Result<AnchorTable<Sorted>, CodecError> {
     let anchor_count = reader.read_u32_le()? as usize;
-    read_anchor_table_check_count(header, anchor_count)?;
+    check_anchor_count(
+        AnchorMode::WholeDictionary,
+        anchor_front_coded,
+        row_count,
+        anchor_count,
+    )?;
     let byte_offsets = read_packed_u32_lens(reader, anchor_count)?;
-    let payload = resolve_anchor_payload(header, symbol_table)?;
-    if header.anchor_front_coded {
+    let payload = resolve_anchor_payload_flags(anchor_wire_compressed, symbol_table)?;
+    if anchor_front_coded {
         return read_front_coded_anchor_table::<S>(
             reader,
             anchor_count,
@@ -2770,6 +2916,240 @@ mod tests {
         }
     }
 
+    fn is_whole_dict_anchors_init(block: &FrseBlock) -> bool {
+        match &block.data {
+            BlockData::WholeDictionary { anchors, .. } => anchors.is_materialized(),
+            BlockData::Framed { .. } => panic!("expected WholeDictionary"),
+        }
+    }
+
+    fn build_whole_dict_wire_variants(
+        include_empty: bool,
+        with_nulls: bool,
+    ) -> Vec<(&'static str, Vec<u8>)> {
+        let codec =
+            crate::FrseCodec::with_config(crate::CodecConfig::default().with_checksum(true));
+        let mut dict: Vec<String> = (0..180)
+            .map(|i| format!("https://example.org/trace?id=item_{i:03}&env=prod"))
+            .collect();
+        if include_empty {
+            dict.push(String::new());
+        }
+        let row_count = 640usize;
+        let mut validity = vec![0u8; row_count.div_ceil(8)];
+        let rows: Vec<&[u8]> = (0..row_count)
+            .map(|i| {
+                let is_null = with_nulls && (i % 7 == 0);
+                if !is_null {
+                    validity[i / 8] |= 1u8 << (i % 8);
+                }
+                if is_null || (include_empty && i % 5 == 0) {
+                    b"".as_slice()
+                } else {
+                    dict[(i * 13 + 7) % dict.len()].as_bytes()
+                }
+            })
+            .collect();
+        let input = if with_nulls {
+            crate::EncodeInput::slices(&rows).with_validity(&validity)
+        } else {
+            crate::EncodeInput::slices(&rows)
+        };
+        let mut base = codec
+            .encode_with(input, crate::EncodeOptions::default())
+            .expect("encode WholeDictionary");
+        assert_eq!(base.anchor_mode(), AnchorMode::WholeDictionary);
+        assert!(base.symbol_table.is_some());
+
+        let mut variants = Vec::new();
+        // 1. Symbol + FrontCoded
+        if let BlockData::WholeDictionary { anchors, .. } = &mut base.data {
+            anchors.get_mut_eager().wire_state = AnchorWireState::FrontCoded {
+                wire_compressed: true,
+                cached_lcp: None,
+                cached_compressed: None,
+            };
+        }
+        base.wire_len = OnceLock::new();
+        variants.push(("sym+front_coded", base.to_bytes()));
+
+        // 2. FrontCoded only
+        base.symbol_table = None;
+        if let BlockData::WholeDictionary { anchors, .. } = &mut base.data {
+            anchors.get_mut_eager().wire_state = AnchorWireState::FrontCoded {
+                wire_compressed: false,
+                cached_lcp: None,
+                cached_compressed: None,
+            };
+        }
+        base.wire_len = OnceLock::new();
+        variants.push(("front_coded", base.to_bytes()));
+
+        // 3. Raw
+        if let BlockData::WholeDictionary { anchors, .. } = &mut base.data {
+            anchors.get_mut_eager().wire_state = AnchorWireState::Raw;
+        }
+        base.wire_len = OnceLock::new();
+        variants.push(("raw", base.to_bytes()));
+        variants
+    }
+
+    fn assert_empty_filters_match(
+        label: &str,
+        untrusted: &FrseBlock,
+        trusted: &FrseBlock,
+        mask: Option<&[u64]>,
+    ) {
+        let (mut bm_u, mut bm_t) = (Vec::new(), Vec::new());
+        let fu = untrusted.filter().with_optional_selection_mask(mask);
+        let ft = trusted.filter().with_optional_selection_mask(mask);
+        fu.eq(b"", &mut bm_u).expect("eq");
+        ft.eq(b"", &mut bm_t).expect("eq");
+        assert_eq!(bm_t, bm_u, "eq('') {label}");
+        fu.ne(b"", &mut bm_u).expect("ne");
+        ft.ne(b"", &mut bm_t).expect("ne");
+        assert_eq!(bm_t, bm_u, "ne('') {label}");
+        fu.gt(b"", &mut bm_u).expect("gt");
+        ft.gt(b"", &mut bm_t).expect("gt");
+        assert_eq!(bm_t, bm_u, "gt('') {label}");
+        fu.le(b"", &mut bm_u).expect("le");
+        ft.le(b"", &mut bm_t).expect("le");
+        assert_eq!(bm_t, bm_u, "le('') {label}");
+        fu.ignore_ascii_case().eq(b"", &mut bm_u).expect("eq ci");
+        ft.ignore_ascii_case().eq(b"", &mut bm_t).expect("eq ci");
+        assert_eq!(bm_t, bm_u, "eq_ci('') {label}");
+    }
+
+    fn assert_lazy_empty_predicates_match(label: &str, wire: &[u8]) {
+        use std::ops::Bound;
+
+        let untrusted = FrseBlock::from_bytes(wire, &ReadOptions::default()).expect("from_bytes");
+        let trusted =
+            FrseBlock::from_bytes_trusted(wire, &ReadOptions::default()).expect("trusted");
+        assert!(is_whole_dict_anchors_init(&untrusted), "{label}");
+        assert!(!is_whole_dict_anchors_init(&trusted), "{label}");
+        assert!(!is_whole_dict_offsets_init(&trusted), "{label}");
+
+        let selection: Vec<u64> = (0..trusted.row_count().div_ceil(64))
+            .map(|w| 0x5555_AAAA_3333_CCCCu64.rotate_left(w * 7))
+            .collect();
+        for mask in [None, Some(selection.as_slice())] {
+            assert_empty_filters_match(label, &untrusted, &trusted, mask);
+        }
+
+        for row_id in [0u32, 1, 5, 7, 63, 64, trusted.row_count() - 1] {
+            assert_eq!(
+                trusted.rows().eq(row_id, b"").expect("row eq"),
+                untrusted.rows().eq(row_id, b"").expect("row eq")
+            );
+            assert_eq!(
+                trusted.rows().ne(row_id, b"").expect("row ne"),
+                untrusted.rows().ne(row_id, b"").expect("row ne")
+            );
+            assert_eq!(
+                trusted.rows().gt(row_id, b"").expect("row gt"),
+                untrusted.rows().gt(row_id, b"").expect("row gt")
+            );
+            assert_eq!(
+                trusted.rows().le(row_id, b"").expect("row le"),
+                untrusted.rows().le(row_id, b"").expect("row le")
+            );
+        }
+
+        assert_eq!(
+            trusted.prune().might_contain(b""),
+            untrusted.prune().might_contain(b"")
+        );
+        assert_eq!(
+            trusted
+                .prune()
+                .might_contain_range(Bound::Excluded(b""), Bound::Unbounded),
+            untrusted
+                .prune()
+                .might_contain_range(Bound::Excluded(b""), Bound::Unbounded)
+        );
+        assert_eq!(trusted.compressed_bytes(), untrusted.compressed_bytes());
+        assert_eq!(trusted.to_bytes(), wire);
+
+        let cloned = trusted.clone();
+        assert!(!is_whole_dict_anchors_init(&trusted), "{label}");
+        assert!(!is_whole_dict_anchors_init(&cloned), "{label}");
+        assert!(!is_whole_dict_offsets_init(&trusted), "{label}");
+    }
+
+    #[test]
+    fn from_bytes_trusted_lazy_anchors_empty_predicates_stay_unmaterialized() {
+        for (include_empty, with_nulls) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
+            for (label, wire) in build_whole_dict_wire_variants(include_empty, with_nulls) {
+                assert_lazy_empty_predicates_match(label, &wire);
+            }
+        }
+    }
+
+    #[test]
+    fn from_bytes_trusted_lazy_anchors_materialize_on_demand_parity() {
+        for (label, wire) in build_whole_dict_wire_variants(true, true) {
+            let untrusted =
+                FrseBlock::from_bytes(&wire, &ReadOptions::default()).expect("from_bytes");
+            let probe = b"https://example.org/trace?id=item_042&env=prod";
+
+            // 1. filter().contains()
+            let t1 = FrseBlock::from_bytes_trusted(&wire, &ReadOptions::default()).expect("t1");
+            assert!(!is_whole_dict_anchors_init(&t1));
+            let (mut bm_u, mut bm_t) = (Vec::new(), Vec::new());
+            untrusted
+                .filter()
+                .contains(b"item_042", &mut bm_u)
+                .expect("u");
+            t1.filter().contains(b"item_042", &mut bm_t).expect("t");
+            assert!(is_whole_dict_anchors_init(&t1), "contains {label}");
+            assert_eq!(bm_t, bm_u, "contains {label}");
+
+            // 2. filter().eq(non_empty)
+            let t2 = FrseBlock::from_bytes_trusted(&wire, &ReadOptions::default()).expect("t2");
+            assert!(!is_whole_dict_anchors_init(&t2));
+            untrusted.filter().eq(probe, &mut bm_u).expect("u");
+            t2.filter().eq(probe, &mut bm_t).expect("t");
+            assert!(is_whole_dict_anchors_init(&t2), "eq {label}");
+            assert_eq!(bm_t, bm_u, "eq {label}");
+
+            // 3. decode().all()
+            let t3 = FrseBlock::from_bytes_trusted(&wire, &ReadOptions::default()).expect("t3");
+            assert!(!is_whole_dict_anchors_init(&t3));
+            let (mut all_u, mut off_u, mut all_t, mut off_t) =
+                (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            untrusted.decode().all(&mut all_u, &mut off_u);
+            t3.decode().all(&mut all_t, &mut off_t);
+            assert!(is_whole_dict_anchors_init(&t3), "all {label}");
+            assert_eq!((&all_t, &off_t), (&all_u, &off_u), "all {label}");
+            assert_eq!(t3.to_bytes(), wire, "to_bytes after materialize {label}");
+
+            // 4. decode().range()
+            let t4 = FrseBlock::from_bytes_trusted(&wire, &ReadOptions::default()).expect("t4");
+            assert!(!is_whole_dict_anchors_init(&t4));
+            untrusted
+                .decode()
+                .range(10..150, &mut all_u, &mut off_u)
+                .expect("u");
+            t4.decode()
+                .range(10..150, &mut all_t, &mut off_t)
+                .expect("t");
+            assert!(is_whole_dict_anchors_init(&t4), "range {label}");
+            assert_eq!((&all_t, &off_t), (&all_u, &off_u), "range {label}");
+
+            // 5. as_whole_dictionary()
+            let t5 = FrseBlock::from_bytes_trusted(&wire, &ReadOptions::default()).expect("t5");
+            assert!(!is_whole_dict_anchors_init(&t5));
+            let eu = untrusted.as_whole_dictionary().expect("eu");
+            let et = t5.as_whole_dictionary().expect("et");
+            assert!(is_whole_dict_anchors_init(&t5), "export {label}");
+            assert_eq!(et.dictionary_data(), eu.dictionary_data());
+            assert_eq!(et.dictionary_offsets(), eu.dictionary_offsets());
+        }
+    }
+
     #[test]
     fn from_bytes_trusted_lazy_whole_dictionary_matches_from_bytes() {
         let wire = sample_whole_dictionary_wire();
@@ -2869,7 +3249,7 @@ mod tests {
 
             // FrontCoded + SymbolCompressed
             if let BlockData::WholeDictionary { anchors, .. } = &mut wd_block.data {
-                anchors.wire_state = AnchorWireState::FrontCoded {
+                anchors.get_mut_eager().wire_state = AnchorWireState::FrontCoded {
                     wire_compressed: true,
                     cached_lcp: None,
                     cached_compressed: None,
@@ -2880,7 +3260,7 @@ mod tests {
 
             // SymbolCompressed only (not front-coded)
             if let BlockData::WholeDictionary { anchors, .. } = &mut wd_block.data {
-                anchors.wire_state = AnchorWireState::Compressed(None);
+                anchors.get_mut_eager().wire_state = AnchorWireState::Compressed(None);
             }
             wd_block.wire_len = OnceLock::new();
             assert_trusted_matches_untrusted(&wd_block.to_bytes());
@@ -2888,7 +3268,7 @@ mod tests {
             // FrontCoded only (uncompressed suffixes, no symbol table needed)
             wd_block.symbol_table = None;
             if let BlockData::WholeDictionary { anchors, .. } = &mut wd_block.data {
-                anchors.wire_state = AnchorWireState::FrontCoded {
+                anchors.get_mut_eager().wire_state = AnchorWireState::FrontCoded {
                     wire_compressed: false,
                     cached_lcp: None,
                     cached_compressed: None,
@@ -2899,7 +3279,7 @@ mod tests {
 
             // Raw (neither front-coded nor symbol-compressed)
             if let BlockData::WholeDictionary { anchors, .. } = &mut wd_block.data {
-                anchors.wire_state = AnchorWireState::Raw;
+                anchors.get_mut_eager().wire_state = AnchorWireState::Raw;
             }
             wd_block.wire_len = OnceLock::new();
             assert_trusted_matches_untrusted(&wd_block.to_bytes());
@@ -3070,7 +3450,7 @@ mod tests {
         let mut wd_block = codec.encode(&wd_rows).expect("encode WholeDictionary");
         assert_eq!(wd_block.anchor_mode(), AnchorMode::WholeDictionary);
         if let BlockData::WholeDictionary { anchors, .. } = &mut wd_block.data {
-            anchors.wire_state = AnchorWireState::Raw;
+            anchors.get_mut_eager().wire_state = AnchorWireState::Raw;
         }
         wd_block.wire_len = OnceLock::new();
         let wd_wire = wd_block.to_bytes();

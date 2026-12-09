@@ -3,7 +3,7 @@
 
 use std::ops::Range;
 
-use crate::block::{AnchorTable, Sorted};
+use crate::block::{AnchorTable, LazyAnchorTable, Sorted};
 use fearless_simd::{Level, Simd, dispatch, prelude::*, u8x16};
 
 use crate::codecs::mini_block::{GroupKind, MINI_BLOCK_ROWS, MiniBlockIds, group_row_count};
@@ -475,20 +475,26 @@ impl WholeDictionaryMatcher for BroadcastWideMatcher<'_> {
 }
 
 pub(super) fn filter_eq_whole_dictionary(
-    anchors: &AnchorTable<Sorted>,
+    anchors: &LazyAnchorTable,
     ids: &MiniBlockIds,
     needle: &[u8],
     active_rows: ActiveRows<'_>,
     output_bitmap: &mut [u64],
 ) {
-    let Ok(target_index) = anchors.binary_search(needle) else {
+    if needle.is_empty() {
+        if anchors.first_anchor_is_empty() {
+            filter_id_eq_whole_dictionary(ids, 0, active_rows, output_bitmap);
+        }
+        return;
+    }
+    let Ok(target_index) = anchors.get().binary_search(needle) else {
         return;
     };
     filter_id_eq_whole_dictionary(ids, narrow(target_index), active_rows, output_bitmap);
 }
 
 /// Match every active `WholeDictionary` row whose dictionary ID is `target_id`.
-fn filter_id_eq_whole_dictionary(
+pub(super) fn filter_id_eq_whole_dictionary(
     ids: &MiniBlockIds,
     target_id: u32,
     active_rows: ActiveRows<'_>,
@@ -894,6 +900,7 @@ mod tests {
                 bit_width,
                 "unexpected bit_width for distinct={distinct}"
             );
+            let lazy_anchors = LazyAnchorTable::from_eager(anchors);
 
             let mut bitmap = Vec::new();
             for probe in [
@@ -904,7 +911,7 @@ mod tests {
             ] {
                 init_bitmap(&mut bitmap, row_ids.len());
                 filter_eq_whole_dictionary(
-                    &anchors,
+                    &lazy_anchors,
                     &ids,
                     &probe,
                     ActiveRows::new(
@@ -916,7 +923,7 @@ mod tests {
                     &mut bitmap,
                 );
                 for (row_index, &anchor_id) in row_ids.iter().enumerate() {
-                    let expected = anchors.slice(anchor_id as usize) == probe.as_slice();
+                    let expected = lazy_anchors.get().slice(anchor_id as usize) == probe.as_slice();
                     let actual = ((bitmap[row_index / 64] >> (row_index % 64)) & 1) != 0;
                     assert_eq!(
                         actual, expected,

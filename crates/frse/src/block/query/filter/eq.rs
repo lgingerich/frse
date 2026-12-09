@@ -488,6 +488,15 @@ impl FrseBlock {
         selection_mask: Option<&[u64]>,
         output_bitmap: &mut Vec<u64>,
     ) -> Result<(), RowError> {
+        if needle.is_empty()
+            && let BlockData::WholeDictionary { anchors, .. } = &self.data
+            && !anchors.first_anchor_is_empty()
+        {
+            if let Some(active_rows) = self.begin_filter(selection_mask, output_bitmap)? {
+                active_rows.fill(output_bitmap);
+            }
+            return Ok(());
+        }
         let active_rows = self.active_rows(selection_mask)?;
         self.filter_eq_impl(needle, selection_mask, output_bitmap)?;
         active_rows.invert_within(output_bitmap);
@@ -538,7 +547,7 @@ impl FrseBlock {
         }
         let (prefix, row_out_offsets, residuals) = match &self.data {
             BlockData::WholeDictionary { anchors, ids, .. } => {
-                filter_in_whole_dictionary(anchors, ids, in_set, active_rows, output_bitmap);
+                filter_in_whole_dictionary(anchors.get(), ids, in_set, active_rows, output_bitmap);
                 return Ok(());
             }
             BlockData::Framed {

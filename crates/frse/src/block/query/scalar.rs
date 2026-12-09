@@ -83,7 +83,7 @@ impl FrseBlock {
             }
             BlockData::WholeDictionary { anchors, ids, .. } => {
                 fill_whole_dictionary_byte_lengths(
-                    &anchors.byte_offsets,
+                    &anchors.get().byte_offsets,
                     ids,
                     self.row_count as usize,
                     start..end,
@@ -99,7 +99,7 @@ impl FrseBlock {
     pub(in crate::block) fn row_byte_len(&self, row_id: usize) -> usize {
         match &self.data {
             BlockData::WholeDictionary { anchors, ids, .. } => {
-                anchors.len_of(ids.get(row_id) as usize)
+                anchors.get().len_of(ids.get(row_id) as usize)
             }
             BlockData::Framed {
                 row_out_offsets, ..
@@ -130,6 +130,11 @@ impl FrseBlock {
     /// Inner equality check assuming `row_id` is known non-null.
     #[inline]
     pub(super) fn eq_valid(&self, row_id: usize, needle: &[u8]) -> bool {
+        if needle.is_empty()
+            && let BlockData::WholeDictionary { anchors, ids, .. } = &self.data
+        {
+            return anchors.first_anchor_is_empty() && ids.get(row_id) == 0;
+        }
         if self.row_byte_len(row_id) != needle.len() {
             return false;
         }
@@ -138,7 +143,7 @@ impl FrseBlock {
         }
         match &self.data {
             BlockData::WholeDictionary { anchors, ids, .. } => {
-                anchors.slice(ids.get(row_id) as usize) == needle
+                anchors.get().slice(ids.get(row_id) as usize) == needle
             }
             BlockData::Framed {
                 prefix,
@@ -322,7 +327,7 @@ impl FrseBlock {
 
         match &self.data {
             BlockData::WholeDictionary { anchors, ids, .. } => {
-                hash_whole_dictionary_with(anchors, ids, row_count, validity, output, hasher);
+                hash_whole_dictionary_with(anchors.get(), ids, row_count, validity, output, hasher);
             }
             BlockData::Framed {
                 prefix: None,
@@ -409,6 +414,7 @@ impl FrseBlock {
         }
         match &self.data {
             BlockData::WholeDictionary { anchors, ids, .. } => anchors
+                .get()
                 .slice(ids.get(row_id) as usize)
                 .starts_with(prefix_needle),
             BlockData::Framed {
@@ -529,6 +535,7 @@ impl FrseBlock {
         }
         match &self.data {
             BlockData::WholeDictionary { anchors, ids, .. } => anchors
+                .get()
                 .slice(ids.get(row_id) as usize)
                 .ends_with(suffix_needle),
             BlockData::Framed {
@@ -652,7 +659,15 @@ impl FrseBlock {
     pub(super) fn compare_bound_valid(&self, row_id: usize, bound: &[u8]) -> Ordering {
         match &self.data {
             BlockData::WholeDictionary { anchors, ids, .. } => {
-                anchors.slice(ids.get(row_id) as usize).cmp(bound)
+                if bound.is_empty() {
+                    if anchors.first_anchor_is_empty() && ids.get(row_id) == 0 {
+                        Ordering::Equal
+                    } else {
+                        Ordering::Greater
+                    }
+                } else {
+                    anchors.get().slice(ids.get(row_id) as usize).cmp(bound)
+                }
             }
             BlockData::Framed {
                 prefix,
@@ -881,7 +896,7 @@ impl FrseBlock {
         }
         let matched = match &self.data {
             BlockData::WholeDictionary { anchors, ids, .. } => {
-                slice_contains(anchors.slice(ids.get(row_index) as usize), needle)
+                slice_contains(anchors.get().slice(ids.get(row_index) as usize), needle)
             }
             BlockData::Framed {
                 prefix: None,

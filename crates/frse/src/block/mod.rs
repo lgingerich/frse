@@ -374,7 +374,7 @@ impl FrseBlock {
                 group_out_offsets,
             } => {
                 let offsets = Self::whole_dict_group_out_offsets(
-                    anchors,
+                    anchors.get(),
                     ids,
                     group_out_offsets,
                     self.row_count as usize,
@@ -537,6 +537,7 @@ impl FrseBlock {
         let BlockData::WholeDictionary { anchors, ids, .. } = &self.data else {
             return None;
         };
+        let anchors = anchors.get();
         if self.row_count > 0 {
             assert!(
                 anchors.count() > 0,
@@ -1178,6 +1179,138 @@ impl<S> AnchorTable<S> {
     }
 }
 
+/// Deferred wire payload for a lazily decoded `WholeDictionary` [`AnchorTable<Sorted>`].
+#[derive(Debug, Clone)]
+pub(super) struct DeferredAnchorWire {
+    /// Exact serialized anchor-table wire bytes (`anchor_count` + `PackedU32` lengths + optional
+    /// front-coded LCP stream + `u32` payload len + payload bytes).
+    pub(super) wire_bytes: Box<[u8]>,
+    pub(super) anchor_front_coded: bool,
+    pub(super) anchor_wire_compressed: bool,
+    /// Block `SymbolTable` handle when `anchor_wire_compressed` is `true`.
+    pub(super) symbol_table: Option<Arc<SymbolTable>>,
+}
+
+/// Lazily materialized `WholeDictionary` [`AnchorTable<Sorted>`].
+///
+/// Eagerly populated by `encode()` and untrusted [`FrseBlock::from_bytes`]. On
+/// [`FrseBlock::from_bytes_trusted`] under the default `decoded_bytes_max` ceiling, records the
+/// `O(1)` framing metadata (`anchor_count`, `first_anchor_is_empty`) and retains the exact raw
+/// anchor wire slice so metadata queries, `to_bytes()`, `eq(b"")` / `ne(b"")` / empty-bound
+/// filters, and `prune().might_contain(b"")` run without decompressing or rebuilding the anchor
+/// table; other operations materialize `AnchorTable<Sorted>` once into `OnceLock` on demand.
+#[derive(Debug)]
+pub(super) struct LazyAnchorTable {
+    anchor_count: u32,
+    first_anchor_is_empty: bool,
+    materialized: OnceLock<AnchorTable<Sorted>>,
+    deferred: Option<DeferredAnchorWire>,
+}
+
+impl Clone for LazyAnchorTable {
+    fn clone(&self) -> Self {
+        let materialized = self
+            .materialized
+            .get()
+            .map_or_else(OnceLock::new, |cached| OnceLock::from(cached.clone()));
+        Self {
+            anchor_count: self.anchor_count,
+            first_anchor_is_empty: self.first_anchor_is_empty,
+            materialized,
+            deferred: self.deferred.clone(),
+        }
+    }
+}
+
+impl LazyAnchorTable {
+    pub(super) fn from_eager(table: AnchorTable<Sorted>) -> Self {
+        let count = table.count();
+        let first_anchor_is_empty = count > 0 && table.len_of(0) == 0;
+        Self {
+            anchor_count: narrow(count),
+            first_anchor_is_empty,
+            materialized: OnceLock::from(table),
+            deferred: None,
+        }
+    }
+
+    pub(super) const fn from_deferred(
+        anchor_count: u32,
+        first_anchor_is_empty: bool,
+        deferred: DeferredAnchorWire,
+    ) -> Self {
+        Self {
+            anchor_count,
+            first_anchor_is_empty,
+            materialized: OnceLock::new(),
+            deferred: Some(deferred),
+        }
+    }
+
+    #[inline(always)]
+    pub(super) const fn count(&self) -> usize {
+        self.anchor_count as usize
+    }
+
+    #[inline(always)]
+    pub(super) const fn first_anchor_is_empty(&self) -> bool {
+        self.first_anchor_is_empty
+    }
+
+    #[inline(always)]
+    pub(super) fn is_wire_compressed(&self) -> bool {
+        self.deferred.as_ref().map_or_else(
+            || self.get().is_wire_compressed(),
+            |deferred| deferred.anchor_wire_compressed,
+        )
+    }
+
+    #[inline(always)]
+    pub(super) fn is_front_coded(&self) -> bool {
+        self.deferred.as_ref().map_or_else(
+            || self.get().is_front_coded(),
+            |deferred| deferred.anchor_front_coded,
+        )
+    }
+
+    #[inline(always)]
+    pub(super) fn deferred_wire_bytes(&self) -> Option<&[u8]> {
+        self.deferred
+            .as_ref()
+            .map(|deferred| deferred.wire_bytes.as_ref())
+    }
+
+    /// Borrow the materialized [`AnchorTable<Sorted>`], decoding deferred wire bytes once on
+    /// demand.
+    #[inline]
+    pub(super) fn get(&self) -> &AnchorTable<Sorted> {
+        self.materialized.get_or_init(|| {
+            let deferred = self
+                .deferred
+                .as_ref()
+                .expect("unmaterialized LazyAnchorTable always carries deferred wire bytes");
+            wire::decode_deferred_sorted_anchor_table(deferred)
+                .expect("trusted WholeDictionary anchor wire bytes must decode cleanly")
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_materialized(&self) -> bool {
+        self.materialized.get().is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn get_mut_eager(&mut self) -> &mut AnchorTable<Sorted> {
+        assert!(
+            self.deferred.is_none(),
+            "test helper only mutates eagerly constructed AnchorTable"
+        );
+        self.materialized
+            .get_mut()
+            .expect("eager LazyAnchorTable is always materialized")
+    }
+}
+
 /// Prefix indexing strategy inside a [`PrefixFrame`].
 #[derive(Debug, Clone)]
 pub(super) enum PrefixIndex {
@@ -1363,7 +1496,7 @@ pub(super) enum ZoneMapCache {
 #[derive(Debug)]
 pub(super) enum BlockData {
     WholeDictionary {
-        anchors: AnchorTable<Sorted>,
+        anchors: LazyAnchorTable,
         ids: MiniBlockIds,
         /// Byte offset at the start of each 64-row mini-block (`group_count + 1`), enabling
         /// `O(wire_len)` deserialization memory and 4-quarter ILP decode. Populated eagerly on
