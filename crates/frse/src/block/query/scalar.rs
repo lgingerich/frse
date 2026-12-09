@@ -10,7 +10,7 @@ use super::super::{
 };
 use crate::codecs::mini_block::{
     GroupKind, MINI_BLOCK_ROW_MASK, MINI_BLOCK_ROW_SHIFT, MINI_BLOCK_ROWS, MiniBlockIds,
-    group_row_count,
+    dispatch_u8_width, group_row_count,
 };
 use crate::codecs::symbol::{
     symbol_early_exit_compare, symbol_early_exit_ends_with, symbol_early_exit_eq,
@@ -924,6 +924,20 @@ impl FrseBlock {
     }
 }
 
+/// Build a 256-entry anchor byte-length lookup table for `bit_width <= 8` (`anchor_count <= 256`).
+#[inline]
+fn build_u8_anchor_len_lut(anchor_offsets: &[u32]) -> [u32; 256] {
+    let mut len_lut = [0u32; 256];
+    let anchor_count = anchor_offsets.len() - 1;
+    for (slot, pair) in len_lut[..anchor_count]
+        .iter_mut()
+        .zip(anchor_offsets.windows(2))
+    {
+        *slot = pair[1] - pair[0];
+    }
+    len_lut
+}
+
 /// Fill `output` with the uncompressed byte lengths for `range` in a `WholeDictionary` block.
 ///
 /// `NULL` rows map to anchor `0` (`""`, length `0`), so no separate validity pass is required.
@@ -933,6 +947,126 @@ fn fill_whole_dictionary_byte_lengths(
     row_count: usize,
     range: Range<usize>,
     output: &mut [u32],
+) {
+    match ids.bit_width() {
+        0 => output.fill(anchor_offsets[1] - anchor_offsets[0]),
+        1 => {
+            let lens = [
+                anchor_offsets[1] - anchor_offsets[0],
+                anchor_offsets[2] - anchor_offsets[1],
+            ];
+            fill_whole_dictionary_byte_lengths_loop(
+                anchor_offsets,
+                ids,
+                row_count,
+                range,
+                output,
+                |group_index, _group_len, lane, out_slice, _group_ids| {
+                    let word = ids.packed_u1_word(group_index) >> lane;
+                    for (i, out_len) in out_slice.iter_mut().enumerate() {
+                        *out_len = lens[((word >> i) & 1) as usize];
+                    }
+                },
+            );
+        }
+        bw @ 2..=8 if output.len() >= MINI_BLOCK_ROWS => {
+            let len_lut = build_u8_anchor_len_lut(anchor_offsets);
+            let mut u8_buf = [0u8; MINI_BLOCK_ROWS];
+            dispatch_u8_width!(bw, WIDTH => {
+                fill_whole_dictionary_byte_lengths_loop(
+                    anchor_offsets,
+                    ids,
+                    row_count,
+                    range,
+                    output,
+                    |group_index, group_len, lane, out_slice, _group_ids| {
+                        fill_packed_byte_lengths_u8::<WIDTH>(
+                            ids,
+                            &len_lut,
+                            (group_index, group_len, lane),
+                            out_slice,
+                            &mut u8_buf,
+                        );
+                    },
+                );
+            });
+        }
+        _ => fill_whole_dictionary_byte_lengths_loop(
+            anchor_offsets,
+            ids,
+            row_count,
+            range,
+            output,
+            |group_index, group_len, lane, out_slice, group_ids| {
+                fill_packed_byte_lengths_wide(
+                    anchor_offsets,
+                    ids,
+                    (group_index, group_len, lane),
+                    out_slice,
+                    group_ids,
+                );
+            },
+        ),
+    }
+}
+
+#[inline(always)]
+fn fill_packed_byte_lengths_u8<const WIDTH: usize>(
+    ids: &MiniBlockIds,
+    len_lut: &[u32; 256],
+    (group_index, group_len, lane): (usize, usize, usize),
+    out_slice: &mut [u32],
+    u8_buf: &mut [u8; MINI_BLOCK_ROWS],
+) {
+    let take = out_slice.len();
+    let packed: &[u8] = if WIDTH == 8 {
+        &ids.packed_u8_group(group_index, group_len)[lane..lane + take]
+    } else if take <= 4 {
+        for (i, out_len) in out_slice.iter_mut().enumerate() {
+            let id = ids.read_packed_lane(group_index, lane + i) as usize;
+            *out_len = len_lut[id & 0xFF];
+        }
+        return;
+    } else {
+        ids.unpack_group_u8_const::<WIDTH>(group_index, group_len, u8_buf);
+        &u8_buf[lane..lane + take]
+    };
+    for (out_len, &anchor_id) in out_slice.iter_mut().zip(packed) {
+        *out_len = len_lut[usize::from(anchor_id)];
+    }
+}
+
+#[inline(always)]
+fn fill_packed_byte_lengths_wide(
+    anchor_offsets: &[u32],
+    ids: &MiniBlockIds,
+    (group_index, group_len, lane): (usize, usize, usize),
+    out_slice: &mut [u32],
+    group_ids: &mut [u32; MINI_BLOCK_ROWS],
+) {
+    let take = out_slice.len();
+    if take <= 4 {
+        for (i, out_len) in out_slice.iter_mut().enumerate() {
+            let id = ids.read_packed_lane(group_index, lane + i) as usize;
+            *out_len = anchor_offsets[id + 1] - anchor_offsets[id];
+        }
+    } else {
+        ids.unpack_group(group_index, group_len, group_ids);
+        for (out_len, &anchor_id) in out_slice.iter_mut().zip(&group_ids[lane..lane + take]) {
+            let id = anchor_id as usize;
+            *out_len = anchor_offsets[id + 1] - anchor_offsets[id];
+        }
+    }
+}
+
+#[inline(always)]
+fn fill_whole_dictionary_byte_lengths_loop(
+    anchor_offsets: &[u32],
+    ids: &MiniBlockIds,
+    row_count: usize,
+    range: Range<usize>,
+    output: &mut [u32],
+    mut fill_packed: impl FnMut(usize, usize, usize, &mut [u32], &mut [u32; MINI_BLOCK_ROWS]),
 ) {
     let mut row_offset = range.start;
     let range_end = range.end;
@@ -975,26 +1109,7 @@ fn fill_whole_dictionary_byte_lengths(
                 }
             }
             GroupKind::Packed => {
-                if ids.bit_width() == 8 {
-                    let packed = &ids.packed_u8_group(group_index, group_len)[lane..lane + take];
-                    for (out_len, &anchor_id) in out_slice.iter_mut().zip(packed) {
-                        let id = usize::from(anchor_id);
-                        *out_len = anchor_offsets[id + 1] - anchor_offsets[id];
-                    }
-                } else if take <= 4 {
-                    for (i, out_len) in out_slice.iter_mut().enumerate() {
-                        let id = ids.read_packed_lane(group_index, lane + i) as usize;
-                        *out_len = anchor_offsets[id + 1] - anchor_offsets[id];
-                    }
-                } else {
-                    ids.unpack_group(group_index, group_len, &mut group_ids);
-                    for (out_len, &anchor_id) in
-                        out_slice.iter_mut().zip(&group_ids[lane..lane + take])
-                    {
-                        let id = anchor_id as usize;
-                        *out_len = anchor_offsets[id + 1] - anchor_offsets[id];
-                    }
-                }
+                fill_packed(group_index, group_len, lane, out_slice, &mut group_ids);
             }
         }
         row_offset += take;
@@ -1039,6 +1154,111 @@ fn broadcast_whole_dictionary_hashes(
 ) {
     out.clear();
     out.reserve(row_count);
+    match ids.bit_width() {
+        1 => {
+            let hashes = [anchor_hashes[0], anchor_hashes[1]];
+            broadcast_whole_dictionary_hashes_loop(
+                anchor_hashes,
+                ids,
+                row_count,
+                validity,
+                out,
+                |group_index, count, valid_word, all_valid, _group_ids, out| {
+                    let word = ids.packed_u1_word(group_index);
+                    extend_masked_hashes(
+                        out,
+                        valid_word,
+                        all_valid,
+                        (0..count).map(|lane| hashes[((word >> lane) & 1) as usize]),
+                    );
+                },
+            );
+        }
+        bw @ 2..=8 => {
+            let mut hash_lut = [0u64; 256];
+            hash_lut[..anchor_hashes.len()].copy_from_slice(anchor_hashes);
+            let mut u8_buf = [0u8; MINI_BLOCK_ROWS];
+            dispatch_u8_width!(bw, WIDTH => {
+                broadcast_whole_dictionary_hashes_loop(
+                    anchor_hashes,
+                    ids,
+                    row_count,
+                    validity,
+                    out,
+                    |group_index, count, valid_word, all_valid, _group_ids, out| {
+                        let packed: &[u8] = if WIDTH == 8 {
+                            ids.packed_u8_group(group_index, count)
+                        } else {
+                            ids.unpack_group_u8_const::<WIDTH>(group_index, count, &mut u8_buf);
+                            &u8_buf[..count]
+                        };
+                        extend_masked_hashes(
+                            out,
+                            valid_word,
+                            all_valid,
+                            packed.iter().map(|&id| hash_lut[usize::from(id)]),
+                        );
+                    },
+                );
+            });
+        }
+        _ => broadcast_whole_dictionary_hashes_loop(
+            anchor_hashes,
+            ids,
+            row_count,
+            validity,
+            out,
+            |group_index, count, valid_word, all_valid, group_ids, out| {
+                ids.unpack_group(group_index, count, group_ids);
+                extend_masked_hashes(
+                    out,
+                    valid_word,
+                    all_valid,
+                    group_ids[..count]
+                        .iter()
+                        .map(|&id| anchor_hashes[id as usize]),
+                );
+            },
+        ),
+    }
+}
+
+#[inline(always)]
+fn extend_masked_hashes(
+    out: &mut Vec<u64>,
+    valid_word: u64,
+    all_valid: bool,
+    hashes: impl Iterator<Item = u64>,
+) {
+    if all_valid {
+        out.extend(hashes);
+    } else {
+        out.extend(hashes.enumerate().map(|(lane, hash)| {
+            if ((valid_word >> lane) & 1) != 0 {
+                hash
+            } else {
+                0
+            }
+        }));
+    }
+}
+
+#[inline(always)]
+fn broadcast_whole_dictionary_hashes_loop(
+    anchor_hashes: &[u64],
+    ids: &MiniBlockIds,
+    row_count: usize,
+    validity: Option<&[u8]>,
+    out: &mut Vec<u64>,
+    mut broadcast_packed: impl FnMut(
+        usize,
+        usize,
+        u64,
+        bool,
+        &mut [u32; MINI_BLOCK_ROWS],
+        &mut Vec<u64>,
+    ),
+) {
     let mut group_ids = [0u32; MINI_BLOCK_ROWS];
     for group_index in 0..ids.group_count() {
         let count = group_row_count(row_count, group_index);
@@ -1059,25 +1279,17 @@ fn broadcast_whole_dictionary_hashes(
                     }));
                 }
             }
-            GroupKind::Packed if ids.bit_width() == 8 => {
-                let packed = ids.packed_u8_group(group_index, count);
-                if all_valid {
-                    out.extend(
-                        packed
-                            .iter()
-                            .map(|&anchor_id| anchor_hashes[usize::from(anchor_id)]),
-                    );
-                } else {
-                    out.extend(packed.iter().enumerate().map(|(lane, &anchor_id)| {
-                        if ((valid_word >> lane) & 1) != 0 {
-                            anchor_hashes[usize::from(anchor_id)]
-                        } else {
-                            0
-                        }
-                    }));
-                }
+            GroupKind::Packed => {
+                broadcast_packed(
+                    group_index,
+                    count,
+                    valid_word,
+                    all_valid,
+                    &mut group_ids,
+                    out,
+                );
             }
-            kind @ (GroupKind::Packed | GroupKind::Sparse { .. }) => {
+            kind @ GroupKind::Sparse { .. } => {
                 ids.unpack_group_ids(group_index, count, kind, &mut group_ids);
                 if all_valid {
                     out.extend(
@@ -1198,6 +1410,167 @@ fn compare_encoded_residuals(
                 right_row_index,
                 right_residual_len,
             )
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::util::narrow;
+    use crate::{EncodeInput, EncodeOptions, FrseBlock, FrseCodec, ReadOptions};
+
+    fn build_narrow_dict_rows(bw: u8) -> (Vec<String>, Vec<usize>, Vec<u8>) {
+        let distinct = if bw == 0 { 1usize } else { 1usize << bw };
+        let dict: Vec<String> = (0..distinct)
+            .map(|i| format!("k{i}_{}", "x".repeat(i % 13)))
+            .collect();
+        let seed_len = 229usize;
+        let mut seed_ids = Vec::with_capacity(seed_len);
+        for r in 0..seed_len {
+            let group = r / 64;
+            let lane = r % 64;
+            let id = if bw == 0 {
+                0
+            } else {
+                match group {
+                    0 => (lane * 7 + 1) % distinct,
+                    1 => distinct - 1,
+                    2 => match lane {
+                        3 => distinct - 1,
+                        47 => 1.min(distinct - 1),
+                        _ => 0,
+                    },
+                    _ => (r * 13 + 5) % distinct,
+                }
+            };
+            seed_ids.push(id);
+        }
+        let mut ids = seed_ids.clone();
+        while ids.len() < (distinct * 6).max(seed_len) + 193 {
+            ids.extend_from_slice(&seed_ids);
+        }
+        let target_len = ids.len() - (ids.len() % 64) + 37;
+        ids.truncate(target_len);
+        for (i, slot) in ids.iter_mut().enumerate().take(distinct) {
+            *slot = i;
+        }
+        let mut validity = vec![0u8; ids.len().div_ceil(8)];
+        for r in 0..ids.len() {
+            if r % 7 != 0 {
+                validity[r / 8] |= 1u8 << (r % 8);
+            }
+        }
+        (dict, ids, validity)
+    }
+
+    fn fnv1a(bytes: &[u8]) -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        h
+    }
+
+    fn assert_narrow_dict_block_parity(
+        bw: u8,
+        nullable: bool,
+        rows: &[&[u8]],
+        validity: &[u8],
+        lazy: &FrseBlock,
+    ) {
+        let row_count_u32: u32 = narrow(rows.len());
+        let is_valid = |r: usize| !nullable || ((validity[r / 8] >> (r % 8)) & 1) != 0;
+
+        let expected_lens: Vec<u32> = rows
+            .iter()
+            .enumerate()
+            .map(|(r, s)| if is_valid(r) { narrow(s.len()) } else { 0 })
+            .collect();
+        assert_eq!(
+            lazy.total_raw_bytes(),
+            expected_lens.iter().sum::<u32>(),
+            "bw={bw} nullable={nullable} total_raw_bytes"
+        );
+
+        let mut got_lens = vec![0u32; rows.len()];
+        lazy.rows()
+            .byte_lengths(&mut got_lens)
+            .expect("byte_lengths");
+        assert_eq!(got_lens, expected_lens, "bw={bw} nullable={nullable}");
+
+        for range in [
+            0u32..3,
+            62..66,
+            63..131,
+            (row_count_u32 - 39)..row_count_u32,
+        ] {
+            let mut slice_lens = vec![0u32; (range.end - range.start) as usize];
+            lazy.rows()
+                .byte_lengths_range(range.clone(), &mut slice_lens)
+                .expect("byte_lengths_range");
+            assert_eq!(
+                slice_lens,
+                expected_lens[range.start as usize..range.end as usize],
+                "bw={bw} nullable={nullable} range={range:?}"
+            );
+        }
+
+        let expected_hashes: Vec<u64> = rows
+            .iter()
+            .enumerate()
+            .map(|(r, s)| if is_valid(r) { fnv1a(s) } else { 0 })
+            .collect();
+        let mut got_hashes = Vec::new();
+        lazy.rows().hash_all_with(&mut got_hashes, fnv1a);
+        assert_eq!(got_hashes, expected_hashes, "bw={bw} nullable={nullable}");
+
+        let export = lazy.as_whole_dictionary().expect("whole_dictionary");
+        let mut all_ids = vec![0u32; rows.len()];
+        export.unpack_ids(&mut all_ids).expect("unpack_ids");
+        let offsets = export.dictionary_offsets();
+        let data = export.dictionary_data();
+        for (r, &id) in all_ids.iter().enumerate() {
+            let expected = if is_valid(r) { rows[r] } else { b"" };
+            let got = &data[offsets[id as usize] as usize..offsets[id as usize + 1] as usize];
+            assert_eq!(got, expected, "bw={bw} nullable={nullable} row={r}");
+        }
+        let range = 61u32..(row_count_u32 - 3);
+        let mut range_ids = vec![0u32; (range.end - range.start) as usize];
+        export
+            .unpack_ids_range(range.clone(), &mut range_ids)
+            .expect("unpack_ids_range");
+        assert_eq!(
+            range_ids,
+            all_ids[range.start as usize..range.end as usize],
+            "bw={bw} nullable={nullable} unpack_ids_range"
+        );
+    }
+
+    #[test]
+    fn narrow_whole_dictionary_scalar_hashes_offsets_and_unpack_ids_parity() {
+        let codec = FrseCodec::default();
+        for bw in 0u8..=9 {
+            let (dict, row_ids, validity) = build_narrow_dict_rows(bw);
+            let rows: Vec<&[u8]> = row_ids.iter().map(|&id| dict[id].as_bytes()).collect();
+            for nullable in [false, true] {
+                let input = if nullable {
+                    EncodeInput::slices(&rows).with_validity(&validity)
+                } else {
+                    EncodeInput::slices(&rows)
+                };
+                let block = codec
+                    .encode_with(input, EncodeOptions::new())
+                    .expect("encode");
+                assert!(
+                    block.as_whole_dictionary().is_some(),
+                    "expected WholeDictionary for bw={bw} nullable={nullable}"
+                );
+                let wire = block.to_bytes();
+                let lazy = FrseBlock::from_bytes_trusted(&wire, &ReadOptions::default())
+                    .expect("trusted load");
+                assert_narrow_dict_block_parity(bw, nullable, &rows, &validity, &lazy);
+            }
         }
     }
 }

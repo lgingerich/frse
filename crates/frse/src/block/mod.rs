@@ -41,7 +41,7 @@ pub use wire::{ReadOptions, verify_block_checksum};
 
 use crate::codecs::mini_block::{
     GroupKind, MINI_BLOCK_ROW_MASK, MINI_BLOCK_ROW_SHIFT, MINI_BLOCK_ROWS, MiniBlockIds,
-    group_row_count,
+    dispatch_u8_width, group_row_count,
 };
 use crate::codecs::radix::RadixExceptions;
 use crate::codecs::symbol::{
@@ -49,7 +49,7 @@ use crate::codecs::symbol::{
 };
 use crate::config::CodecConfig;
 use crate::errors::{CodecError, RowError};
-use crate::util::bitmap::is_valid_bit;
+use crate::util::bitmap::{is_valid_bit, word_tail_mask};
 use crate::util::input::{ColumnOffset, FlatRows, OffsetSlice, SliceRows, erase_offsets};
 use crate::util::narrow;
 use crate::util::scratch::release_query_thread_scratch;
@@ -969,6 +969,35 @@ impl<'a> WholeDictionaryExport<'a> {
         if len == 0 {
             return Ok(());
         }
+        let dst = &mut output[..len];
+        match self.ids.bit_width() {
+            0 => dst.fill(0),
+            1 => self.unpack_ids_range_loop(range, dst, |group_index, count, buf| {
+                self.ids
+                    .unpack_group_u32_const::<1>(group_index, count, buf);
+            }),
+            bw @ 2..=8 => {
+                dispatch_u8_width!(bw, WIDTH => {
+                    self.unpack_ids_range_loop(range, dst, |group_index, count, buf| {
+                        self.ids
+                            .unpack_group_u32_const::<WIDTH>(group_index, count, buf);
+                    });
+                });
+            }
+            _ => self.unpack_ids_range_loop(range, dst, |group_index, count, buf| {
+                self.ids.unpack_group(group_index, count, buf);
+            }),
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn unpack_ids_range_loop(
+        &self,
+        range: Range<u32>,
+        output: &mut [u32],
+        mut unpack_packed: impl FnMut(usize, usize, &mut [u32; MINI_BLOCK_ROWS]),
+    ) {
         let row_count = self.row_count as usize;
         let range_end = range.end as usize;
         let mut row_offset = range.start as usize;
@@ -989,26 +1018,28 @@ impl<'a> WholeDictionaryExport<'a> {
                 group_len,
                 lane,
                 &mut output[out_offset..out_offset + take],
+                &mut unpack_packed,
             );
             row_offset += take;
             out_offset += take;
         }
         assert_eq!(
-            out_offset, len,
+            out_offset,
+            output.len(),
             "the group walk writes exactly one id per requested row"
         );
-        Ok(())
     }
 
     /// Unpacks the `out.len()` ids of group `group_index` (`group_len` rows) starting at `lane`.
     /// A whole group unpacks straight into `out`; a partial one goes through a stack buffer.
-    #[inline]
+    #[inline(always)]
     fn unpack_ids_range_group(
         &self,
         group_index: usize,
         group_len: usize,
         lane: usize,
         out: &mut [u32],
+        unpack_packed: &mut impl FnMut(usize, usize, &mut [u32; MINI_BLOCK_ROWS]),
     ) {
         assert!(
             group_len <= MINI_BLOCK_ROWS,
@@ -1052,11 +1083,10 @@ impl<'a> WholeDictionaryExport<'a> {
                 if lane == 0
                     && let Some(chunk) = out.first_chunk_mut::<MINI_BLOCK_ROWS>()
                 {
-                    self.ids.unpack_group(group_index, MINI_BLOCK_ROWS, chunk);
+                    unpack_packed(group_index, MINI_BLOCK_ROWS, chunk);
                 } else {
                     let mut group_buffer = [0u32; MINI_BLOCK_ROWS];
-                    self.ids
-                        .unpack_group(group_index, group_len, &mut group_buffer);
+                    unpack_packed(group_index, group_len, &mut group_buffer);
                     out.copy_from_slice(&group_buffer[lane..lane + out.len()]);
                 }
             }
@@ -1629,10 +1659,116 @@ fn compute_whole_dictionary_group_out_offsets(
     ids: &MiniBlockIds,
     row_count: usize,
 ) -> Vec<u32> {
+    let anchor_offsets = &anchors.byte_offsets;
+    let anchor_len = |anchor_id: u32| {
+        anchor_offsets[anchor_id as usize + 1] - anchor_offsets[anchor_id as usize]
+    };
+    match ids.bit_width() {
+        0 => compute_whole_dictionary_constant_offsets(
+            ids.group_count(),
+            row_count,
+            if ids.group_count() == 0 {
+                0
+            } else {
+                anchor_len(0)
+            },
+        ),
+        1 => {
+            let (len0, len1) = (anchor_len(0), anchor_len(1));
+            compute_whole_dictionary_group_out_offsets_loop(
+                anchor_offsets,
+                ids,
+                row_count,
+                |group_index, count, _| {
+                    let ones =
+                        (ids.packed_u1_word(group_index) & word_tail_mask(count)).count_ones();
+                    ones * len1 + (narrow::<u32, _>(count) - ones) * len0
+                },
+            )
+        }
+        bw @ 2..=8 => {
+            let mut len_lut = [0u32; 256];
+            for (slot, pair) in len_lut[..anchors.count()]
+                .iter_mut()
+                .zip(anchor_offsets.windows(2))
+            {
+                *slot = pair[1] - pair[0];
+            }
+            let mut u8_buf = [0u8; MINI_BLOCK_ROWS];
+            dispatch_u8_width!(bw, WIDTH => {
+                compute_whole_dictionary_group_out_offsets_loop(
+                    anchor_offsets,
+                    ids,
+                    row_count,
+                    |group_index, count, _| {
+                        sum_packed_group_len_u8::<WIDTH>(
+                            ids, &len_lut, group_index, count, &mut u8_buf,
+                        )
+                    },
+                )
+            })
+        }
+        _ => compute_whole_dictionary_group_out_offsets_loop(
+            anchor_offsets,
+            ids,
+            row_count,
+            |group_index, count, group_buf| {
+                ids.unpack_group(group_index, count, group_buf);
+                group_buf[..count]
+                    .iter()
+                    .map(|&id| anchor_offsets[id as usize + 1] - anchor_offsets[id as usize])
+                    .sum()
+            },
+        ),
+    }
+}
+
+fn compute_whole_dictionary_constant_offsets(
+    group_count: usize,
+    row_count: usize,
+    len0: u32,
+) -> Vec<u32> {
+    let mut offsets = Vec::with_capacity(group_count + 1);
+    offsets.push(0u32);
+    let mut running = 0u32;
+    for group_index in 0..group_count {
+        running += len0 * narrow::<u32, _>(group_row_count(row_count, group_index));
+        offsets.push(running);
+    }
+    offsets
+}
+
+#[inline(always)]
+fn sum_packed_group_len_u8<const WIDTH: usize>(
+    ids: &MiniBlockIds,
+    len_lut: &[u32; 256],
+    group_index: usize,
+    count: usize,
+    u8_buf: &mut [u8; MINI_BLOCK_ROWS],
+) -> u32 {
+    let packed: &[u8] = if WIDTH == 8 {
+        ids.packed_u8_group(group_index, count)
+    } else {
+        ids.unpack_group_u8_const::<WIDTH>(group_index, count, u8_buf);
+        &u8_buf[..count]
+    };
+    let mut sum = 0u32;
+    for &anchor_id in packed {
+        sum += len_lut[usize::from(anchor_id)];
+    }
+    sum
+}
+
+#[inline(always)]
+fn compute_whole_dictionary_group_out_offsets_loop(
+    anchor_offsets: &[u32],
+    ids: &MiniBlockIds,
+    row_count: usize,
+    mut sum_packed: impl FnMut(usize, usize, &mut [u32; MINI_BLOCK_ROWS]) -> u32,
+) -> Vec<u32> {
     let group_count = ids.group_count();
     let mut offsets = Vec::with_capacity(group_count + 1);
     offsets.push(0u32);
-    let anchor_offsets = &anchors.byte_offsets;
     let anchor_len = |anchor_id: u32| {
         anchor_offsets[anchor_id as usize + 1] - anchor_offsets[anchor_id as usize]
     };
@@ -1656,10 +1792,7 @@ fn compute_whole_dictionary_group_out_offsets(
                 }
             }
             GroupKind::Packed => {
-                ids.unpack_group(group_index, count, &mut group_buf);
-                for &anchor_id in &group_buf[..count] {
-                    running += anchor_len(anchor_id);
-                }
+                running += sum_packed(group_index, count, &mut group_buf);
             }
         }
         offsets.push(running);

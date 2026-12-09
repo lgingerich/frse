@@ -6,7 +6,9 @@ use std::ops::Range;
 use crate::block::{AnchorTable, LazyAnchorTable, Sorted};
 use fearless_simd::{Level, Simd, dispatch, prelude::*, u8x16};
 
-use crate::codecs::mini_block::{GroupKind, MINI_BLOCK_ROWS, MiniBlockIds, group_row_count};
+use crate::codecs::mini_block::{
+    GroupKind, MINI_BLOCK_ROWS, MiniBlockIds, dispatch_u8_width, group_row_count,
+};
 use crate::util::bitmap::{ActiveRows, word_tail_mask};
 use crate::util::bytes::SimdSubstringScanner;
 use crate::util::narrow;
@@ -245,42 +247,6 @@ fn match_wide_exceptions(
         mask &= mask - 1;
     }
     bits
-}
-
-macro_rules! dispatch_u8_width {
-    ($bit_width:expr, $width:ident => $body:expr) => {
-        match $bit_width {
-            2 => {
-                const $width: usize = 2;
-                $body
-            }
-            3 => {
-                const $width: usize = 3;
-                $body
-            }
-            4 => {
-                const $width: usize = 4;
-                $body
-            }
-            5 => {
-                const $width: usize = 5;
-                $body
-            }
-            6 => {
-                const $width: usize = 6;
-                $body
-            }
-            7 => {
-                const $width: usize = 7;
-                $body
-            }
-            8 => {
-                const $width: usize = 8;
-                $body
-            }
-            _ => unreachable!("dispatch_u8_width requires bit_width in 2..=8"),
-        }
-    };
 }
 
 /// 1-bit `WholeDictionary` matcher: each 64-row packed group is one `u64` word (`!word` for id 0,
@@ -547,11 +513,82 @@ impl WholeDictionaryMatcher for RangeWideMatcher {
     }
 }
 
-struct BroadcastU8Matcher<'a, const WIDTH: usize> {
+/// SIMD `u8x16::swizzle_dyn` LUT broadcast matcher for `bit_width` in `2..=8`:
+/// - `WIDTH <= 4` (<= 16 anchors): direct 16-byte `0xFF`/`0x00` table lookup (1 `swizzle_dyn`).
+/// - `WIDTH in 5..=7` (<= 128 anchors): 128-bit bitmap in `lut_lo` (2 `swizzle_dyn`).
+/// - `WIDTH == 8` (<= 256 anchors): 256-bit bitmap in `(lut_lo, lut_hi)` (3 `swizzle_dyn` + select).
+struct BroadcastU8Matcher<'a, S: Simd, const WIDTH: usize> {
+    simd: S,
     anchor_matches: &'a [bool],
+    lut_lo: u8x16<S>,
+    lut_hi: u8x16<S>,
+    bit_lut: u8x16<S>,
+    mask_7: u8x16<S>,
+    mask_7f: u8x16<S>,
+    hi_bit: u8x16<S>,
+    zero: u8x16<S>,
 }
 
-impl<const WIDTH: usize> WholeDictionaryMatcher for BroadcastU8Matcher<'_, WIDTH> {
+impl<'a, S: Simd, const WIDTH: usize> BroadcastU8Matcher<'a, S, WIDTH> {
+    #[inline]
+    fn new(simd: S, anchor_matches: &'a [bool]) -> Self {
+        let mut lut_lo_bytes = [0u8; 16];
+        let mut lut_hi_bytes = [0u8; 16];
+        if WIDTH <= 4 {
+            for (slot, &matched) in lut_lo_bytes.iter_mut().zip(anchor_matches.iter()) {
+                *slot = if matched { 0xFF } else { 0x00 };
+            }
+        } else {
+            for (id, &matched) in anchor_matches.iter().enumerate() {
+                if matched {
+                    let byte_idx = (id >> 3) & 0x0F;
+                    let bit = 1u8 << (id & 7);
+                    if id < 128 {
+                        lut_lo_bytes[byte_idx] |= bit;
+                    } else {
+                        lut_hi_bytes[byte_idx] |= bit;
+                    }
+                }
+            }
+        }
+        let bit_lut_bytes: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0];
+        Self {
+            simd,
+            anchor_matches,
+            lut_lo: u8x16::from_slice(simd, &lut_lo_bytes),
+            lut_hi: u8x16::from_slice(simd, &lut_hi_bytes),
+            bit_lut: u8x16::from_slice(simd, &bit_lut_bytes),
+            mask_7: u8x16::splat(simd, 7),
+            mask_7f: u8x16::splat(simd, 0x7F),
+            hi_bit: u8x16::splat(simd, 0x80),
+            zero: u8x16::splat(simd, 0),
+        }
+    }
+
+    #[inline(always)]
+    fn match_chunk(&self, chunk: u8x16<S>) -> u64 {
+        if WIDTH <= 4 {
+            self.lut_lo
+                .swizzle_dyn(chunk)
+                .simd_ne(self.zero)
+                .to_bitmask()
+        } else if WIDTH <= 7 {
+            let byte = self.lut_lo.swizzle_dyn(chunk >> 3);
+            let bit = self.bit_lut.swizzle_dyn(chunk & self.mask_7);
+            (byte & bit).simd_ne(self.zero).to_bitmask()
+        } else {
+            let byte_idx = (chunk & self.mask_7f) >> 3;
+            let lo = self.lut_lo.swizzle_dyn(byte_idx);
+            let hi = self.lut_hi.swizzle_dyn(byte_idx);
+            let is_hi = (chunk & self.hi_bit).simd_ne(self.zero);
+            let byte = is_hi.select(hi, lo);
+            let bit = self.bit_lut.swizzle_dyn(chunk & self.mask_7);
+            (byte & bit).simd_ne(self.zero).to_bitmask()
+        }
+    }
+}
+
+impl<S: Simd, const WIDTH: usize> WholeDictionaryMatcher for BroadcastU8Matcher<'_, S, WIDTH> {
     #[inline(always)]
     fn matches_id(&self, id: u32) -> bool {
         self.anchor_matches[id as usize]
@@ -565,9 +602,20 @@ impl<const WIDTH: usize> WholeDictionaryMatcher for BroadcastU8Matcher<'_, WIDTH
         count: usize,
         _group_ids: &mut [u32; MINI_BLOCK_ROWS],
     ) -> u64 {
-        match_u8_packed_scalar::<WIDTH>(ids, group_index, count, |byte| {
-            self.anchor_matches[usize::from(byte)]
-        })
+        if WIDTH == 8 {
+            if count == MINI_BLOCK_ROWS {
+                let group_bytes = ids.packed_u8_group(group_index, MINI_BLOCK_ROWS);
+                packed_u8_group_simd_mask(self.simd, group_bytes, |chunk| self.match_chunk(chunk))
+            } else {
+                match_u8_packed_scalar::<8>(ids, group_index, count, |byte| {
+                    self.anchor_matches[usize::from(byte)]
+                })
+            }
+        } else {
+            let mut buf = [0u8; MINI_BLOCK_ROWS];
+            ids.unpack_group_u8_const::<WIDTH>(group_index, count, &mut buf);
+            packed_u8_group_simd_mask(self.simd, &buf, |chunk| self.match_chunk(chunk))
+        }
     }
 
     #[inline(always)]
@@ -894,13 +942,11 @@ fn scan_whole_dictionary_anchor_matches(
             output_bitmap,
         ),
         bw @ 2..=8 => {
-            dispatch_u8_width!(bw, WIDTH => {
-                scan_whole_dictionary_groups(
-                    ids,
-                    active_rows,
-                    output_bitmap,
-                    &BroadcastU8Matcher::<WIDTH> { anchor_matches },
-                );
+            dispatch!(Level::new(), simd => {
+                dispatch_u8_width!(bw, WIDTH => {
+                    let matcher = BroadcastU8Matcher::<_, WIDTH>::new(simd, anchor_matches);
+                    scan_whole_dictionary_groups(ids, active_rows, output_bitmap, &matcher);
+                });
             });
         }
         _ => {

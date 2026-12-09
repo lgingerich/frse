@@ -23,6 +23,47 @@ const _: () = assert!(MINI_BLOCK_ROW_MASK == MINI_BLOCK_ROWS - 1);
 const _: () = assert!(MINI_BLOCK_ROWS == BITMAP_WORD_BITS);
 const _: () = assert!(MINI_BLOCK_ROWS.is_multiple_of(4));
 
+/// Dispatch a runtime `bit_width` in `2..=8` to a compile-time `const $width: usize` so callers
+/// monomorphize `MiniBlockIds::unpack_group_u8_const` / `unpack_group_u32_const` once outside their
+/// per-group loop.
+macro_rules! dispatch_u8_width {
+    ($bit_width:expr, $width:ident => $body:expr) => {
+        match $bit_width {
+            2 => {
+                const $width: usize = 2;
+                $body
+            }
+            3 => {
+                const $width: usize = 3;
+                $body
+            }
+            4 => {
+                const $width: usize = 4;
+                $body
+            }
+            5 => {
+                const $width: usize = 5;
+                $body
+            }
+            6 => {
+                const $width: usize = 6;
+                $body
+            }
+            7 => {
+                const $width: usize = 7;
+                $body
+            }
+            8 => {
+                const $width: usize = 8;
+                $body
+            }
+            _ => unreachable!("dispatch_u8_width requires bit_width in 2..=8"),
+        }
+    };
+}
+
+pub(crate) use dispatch_u8_width;
+
 /// Rows in group `group_index` of a `row_count`-row block: [`MINI_BLOCK_ROWS`], or fewer for the
 /// last group.
 #[inline]
@@ -312,6 +353,19 @@ impl MiniBlockIds {
         let group_bytes = packed_group_bytes(count, WIDTH);
         if WIDTH == 8 {
             dst[..count].copy_from_slice(&self.packed_data[group_start..group_start + count]);
+        } else if WIDTH == 1 {
+            let src = &self.packed_data[group_start..group_start + group_bytes];
+            let (octets, _) = dst.as_chunks_mut::<8>();
+            for (octet, &byte) in octets.iter_mut().zip(src) {
+                octet[0] = byte & 1;
+                octet[1] = (byte >> 1) & 1;
+                octet[2] = (byte >> 2) & 1;
+                octet[3] = (byte >> 3) & 1;
+                octet[4] = (byte >> 4) & 1;
+                octet[5] = (byte >> 5) & 1;
+                octet[6] = (byte >> 6) & 1;
+                octet[7] = byte >> 7;
+            }
         } else if WIDTH == 2 {
             let src = &self.packed_data[group_start..group_start + group_bytes];
             let (quads, _) = dst.as_chunks_mut::<4>();
@@ -331,6 +385,45 @@ impl MiniBlockIds {
         } else {
             let data = &self.packed_data[group_start..group_start + group_bytes + 8];
             unpack_octets_u8::<WIDTH>(data, count, dst);
+        }
+    }
+
+    /// Unpack `count` bit-packed values from `group_index` into `dst[..count]` for a compile-time
+    /// `WIDTH` in `1..=8` (zero heap allocation).
+    #[inline(always)]
+    pub(crate) fn unpack_group_u32_const<const WIDTH: usize>(
+        &self,
+        group_index: usize,
+        count: usize,
+        dst: &mut [u32; MINI_BLOCK_ROWS],
+    ) {
+        const {
+            assert!(
+                WIDTH >= 1 && WIDTH <= 8,
+                "unpack_group_u32_const requires bit width in 1..=8"
+            );
+        }
+        assert_eq!(
+            usize::from(self.bit_width),
+            WIDTH,
+            "unpack_group_u32_const WIDTH must match MiniBlockIds::bit_width"
+        );
+        if count == 0 {
+            return;
+        }
+        if WIDTH == 8 {
+            for (target, &source) in dst[..count]
+                .iter_mut()
+                .zip(self.packed_u8_group(group_index, count))
+            {
+                *target = u32::from(source);
+            }
+            return;
+        }
+        let mut u8_buf = [0u8; MINI_BLOCK_ROWS];
+        self.unpack_group_u8_const::<WIDTH>(group_index, count, &mut u8_buf);
+        for (target, &source) in dst[..count].iter_mut().zip(&u8_buf[..count]) {
+            *target = u32::from(source);
         }
     }
 
@@ -411,7 +504,7 @@ impl MiniBlockIds {
     ///
     /// Used for both full `GroupKind::Packed` groups (`count` rows) and the `k` exception IDs of a
     /// `GroupKind::Sparse` group (`count == exception_mask.count_ones()`).
-    #[inline(always)]
+    #[inline]
     pub(crate) fn unpack_group(
         &self,
         group_index: usize,
@@ -421,21 +514,25 @@ impl MiniBlockIds {
         if group_row_count == 0 {
             return;
         }
-        let width = usize::from(self.bit_width);
-        if width == 0 {
-            buffer[..group_row_count].fill(0);
-            return;
-        }
-        let group_start = self.group_offsets[group_index] as usize;
-        if width == 8 {
-            for (target, &source) in buffer
-                .iter_mut()
-                .zip(&self.packed_data[group_start..group_start + group_row_count])
-            {
-                *target = u32::from(source);
+        match self.bit_width {
+            0 => {
+                buffer[..group_row_count].fill(0);
+                return;
             }
-            return;
+            1 => {
+                self.unpack_group_u32_const::<1>(group_index, group_row_count, buffer);
+                return;
+            }
+            bw @ 2..=8 => {
+                dispatch_u8_width!(bw, WIDTH => {
+                    self.unpack_group_u32_const::<WIDTH>(group_index, group_row_count, buffer);
+                });
+                return;
+            }
+            _ => {}
         }
+        let width = usize::from(self.bit_width);
+        let group_start = self.group_offsets[group_index] as usize;
         if width == 16 {
             let bytes = &self.packed_data[group_start..group_start + group_row_count * 2];
             let (chunks, _) = bytes.as_chunks::<2>();
@@ -2842,10 +2939,15 @@ mod tests {
                         mini.unpack_group(g, count, &mut u32_buf);
                         mini.unpack_group_u8(g, count, &mut u8_buf);
                         for lane in 0..count {
+                            let expected = input[g * MINI_BLOCK_ROWS + lane];
+                            assert_eq!(
+                                u32_buf[lane], expected,
+                                "unpack_group bw={bw} tail={tail} g={g} lane={lane}"
+                            );
                             assert_eq!(
                                 u32::from(u8_buf[lane]),
-                                u32_buf[lane],
-                                "bw={bw} tail={tail} g={g} lane={lane}"
+                                expected,
+                                "unpack_group_u8 bw={bw} tail={tail} g={g} lane={lane}"
                             );
                         }
                         if bw == 1 {
