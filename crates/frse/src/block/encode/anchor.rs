@@ -363,7 +363,6 @@ impl FrseBlock {
                 total_raw_bytes: total_raw,
                 symbol_table: compression.symbol_table,
                 external_seed_fingerprint: compression.seed_fingerprint,
-                external_whole_dict_fingerprint: None,
                 data: BlockData::WholeDictionary {
                     anchors: crate::block::LazyAnchorTable::from_eager(anchors),
                     ids: mini_ids,
@@ -419,7 +418,6 @@ impl FrseBlock {
                 total_raw_bytes: narrow(total_raw_bytes),
                 symbol_table: payload.anchors.symbol_table,
                 external_seed_fingerprint: payload.anchors.seed_fingerprint,
-                external_whole_dict_fingerprint: None,
                 data: BlockData::Framed {
                     prefix: Some(prefix),
                     row_out_offsets,
@@ -499,7 +497,6 @@ impl FrseBlock {
                 total_raw_bytes: narrow(total_raw_bytes),
                 symbol_table: payload.anchors.symbol_table,
                 external_seed_fingerprint: payload.anchors.seed_fingerprint,
-                external_whole_dict_fingerprint: None,
                 data: BlockData::Framed {
                     prefix: Some(prefix),
                     row_out_offsets,

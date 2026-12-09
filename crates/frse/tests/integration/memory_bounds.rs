@@ -28,12 +28,12 @@ fn encode_options(codec: &FrseCodec, rows: &[Option<&[u8]>]) -> FrseBlock {
             has_null = true;
         }
     }
+    let mut input = frse::EncodeInput::slices(&slices);
+    if has_null {
+        input = input.with_validity(validity.as_slice());
+    }
     codec
-        .encode_with(
-            frse::EncodeInput::slices(&slices)
-                .with_optional_validity(has_null.then_some(validity.as_slice())),
-            frse::EncodeOptions::new(),
-        )
+        .encode_with(input, frse::EncodeOptions::new())
         .unwrap()
 }
 

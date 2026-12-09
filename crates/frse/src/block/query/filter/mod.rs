@@ -545,7 +545,10 @@ mod tests {
     ) {
         let in_set = InSet::new(probe.in_needles);
         let run_op = |op: usize, m: Option<&[u64]>, o: &mut Vec<u64>| {
-            let f = block.filter().with_optional_selection_mask(m);
+            let mut f = block.filter();
+            if let Some(mask) = m {
+                f = f.with_selection_mask(mask);
+            }
             match op {
                 0 => f.eq(probe.eq, o),
                 1 => f.lt(probe.lt, o),

@@ -538,7 +538,10 @@ mod tests {
                 b"NO-SUCH-NEEDLE",
             ] {
                 for sel in [None, Some(mask.as_slice())] {
-                    let f = block.filter().with_optional_selection_mask(sel);
+                    let mut f = block.filter();
+                    if let Some(m) = sel {
+                        f = f.with_selection_mask(m);
+                    }
                     f.ignore_ascii_case().contains(needle, &mut bm).expect("ci");
                     let mut exp = vec![0u64; rows.len().div_ceil(64)];
                     for (i, r) in rows.iter().enumerate() {
@@ -576,10 +579,11 @@ mod tests {
             out
         };
         for &sel in masks {
-            let ci = block
-                .filter()
-                .with_optional_selection_mask(sel)
-                .ignore_ascii_case();
+            let mut f = block.filter();
+            if let Some(m) = sel {
+                f = f.with_selection_mask(m);
+            }
+            let ci = f.ignore_ascii_case();
             for &n in needles {
                 ci.eq(n, &mut bm).unwrap();
                 assert_eq!(

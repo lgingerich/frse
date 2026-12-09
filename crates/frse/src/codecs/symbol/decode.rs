@@ -134,11 +134,67 @@ impl SymbolTable {
             }
         };
         let decoded = dispatch!(Level::new(), simd => {
-            self.decode_stream::<false, _>(SimdEmitter(simd), compressed, 0..token_count, out)
+            self.decode_stream::<false, false, _>(
+                SimdEmitter(simd),
+                compressed,
+                0..token_count,
+                0,
+                out,
+            )
         });
         if decoded != expected_len {
             return Err(CodecError::CorruptBlock {
                 detail: "symbol payload decoded length does not match row length",
+            });
+        }
+        Ok(())
+    }
+
+    /// Fast SIMD prefix decode of a trusted contiguous slice `compressed` into pre-sized `out`
+    /// (`out.len() >= target_len + 128`), stopping as soon as at least `target_len` decoded bytes
+    /// have been written to `out[..target_len]`.
+    pub(crate) fn decode_trusted_prefix(
+        &self,
+        compressed: &[u8],
+        target_len: usize,
+        out: &mut [u8],
+    ) -> Result<(), CodecError> {
+        if target_len == 0 {
+            return Ok(());
+        }
+        if self.symbol_count == 0 {
+            return Err(CodecError::CorruptBlock {
+                detail: "Symbol residual present with empty symbol dictionary",
+            });
+        }
+        assert!(
+            out.len() >= target_len + 128,
+            "caller pre-sizes out with 128-byte tail slack for 4-token SIMD quad stores"
+        );
+        let token_count = match self.width {
+            SymbolWidth::U8 => compressed.len(),
+            SymbolWidth::U12 => {
+                let rem = compressed.len() % 3;
+                if rem == 1 {
+                    return Err(CodecError::CorruptBlock {
+                        detail: "invalid byte length in U12 symbol payload",
+                    });
+                }
+                (compressed.len() / 3) * 2 + usize::from(rem == 2)
+            }
+        };
+        let decoded = dispatch!(Level::new(), simd => {
+            self.decode_stream::<false, true, _>(
+                SimdEmitter(simd),
+                compressed,
+                0..token_count,
+                target_len,
+                out,
+            )
+        });
+        if decoded < target_len {
+            return Err(CodecError::CorruptBlock {
+                detail: "symbol payload decoded length shorter than requested prefix",
             });
         }
         Ok(())
@@ -162,7 +218,8 @@ impl SymbolTable {
         if tokens.is_empty() || self.symbol_count == 0 {
             return 0;
         }
-        let decoded_len = self.decode_stream::<EXACT, _>(ScalarEmitter, payload, tokens, target);
+        let decoded_len =
+            self.decode_stream::<EXACT, false, _>(ScalarEmitter, payload, tokens, 0, target);
         if !EXACT {
             assert!(
                 decoded_len + usize::from(PHRASE_LEN_MAX) <= target.len(),
@@ -182,7 +239,7 @@ impl SymbolTable {
         tokens: Range<usize>,
         target: &mut [u8],
     ) {
-        let _ = self.decode_stream::<true, _>(SimdEmitter(simd), payload, tokens, target);
+        let _ = self.decode_stream::<true, false, _>(SimdEmitter(simd), payload, tokens, 0, target);
     }
 
     /// Read a single token code (`U8` or `U12`) at `token_index` from `payload`.
@@ -196,22 +253,31 @@ impl SymbolTable {
     }
 
     /// Unified single-stream decoder across `U8` and `U12` tiers, parameterized over exact tail
-    /// handling (`EXACT`) and scalar vs. SIMD 16-byte phrase emission (`E`).
+    /// handling (`EXACT`), optional prefix early-stop (`STOP_AT_LEN`), and scalar vs. SIMD
+    /// 16-byte phrase emission (`E`).
     #[inline(always)]
-    fn decode_stream<const EXACT: bool, E: PhraseEmitter>(
+    fn decode_stream<const EXACT: bool, const STOP_AT_LEN: bool, E: PhraseEmitter>(
         &self,
         emitter: E,
         payload: &[u8],
         tokens: Range<usize>,
+        stop_len: usize,
         target: &mut [u8],
     ) -> usize {
         if tokens.is_empty() || self.symbol_count == 0 {
             return 0;
         }
         match self.width {
-            SymbolWidth::U8 => self.decode_u8_stream::<EXACT, _>(emitter, &payload[tokens], target),
+            SymbolWidth::U8 => self.decode_u8_stream::<EXACT, STOP_AT_LEN, _>(
+                emitter,
+                &payload[tokens],
+                stop_len,
+                target,
+            ),
             SymbolWidth::U12 => dispatch_u12_tier!(self.table_capacity(), N => {
-                self.decode_u12_stream_tier::<N, EXACT, _>(emitter, payload, tokens, target)
+                self.decode_u12_stream_tier::<N, EXACT, STOP_AT_LEN, _>(
+                    emitter, payload, tokens, stop_len, target,
+                )
             }),
         }
     }
@@ -219,10 +285,11 @@ impl SymbolTable {
     /// Unified single-stream `U8` decoder (4-token 128B quads, 1-token 16B stores, and exact tail
     /// copies when `EXACT = true`), parameterized over scalar vs. SIMD emission.
     #[inline(always)]
-    fn decode_u8_stream<const EXACT: bool, E: PhraseEmitter>(
+    fn decode_u8_stream<const EXACT: bool, const STOP_AT_LEN: bool, E: PhraseEmitter>(
         &self,
         emitter: E,
         compressed: &[u8],
+        stop_len: usize,
         target: &mut [u8],
     ) -> usize {
         if compressed.is_empty() || self.symbol_count == 0 {
@@ -231,9 +298,10 @@ impl SymbolTable {
         let (table, lens) = self.tables_u8();
         let mut token_index = 0usize;
         let mut position = 0usize;
-        while let Some(chunk) = compressed
-            .get(token_index..)
-            .and_then(|slice| slice.first_chunk::<4>())
+        while (!STOP_AT_LEN || position < stop_len)
+            && let Some(chunk) = compressed
+                .get(token_index..)
+                .and_then(|slice| slice.first_chunk::<4>())
             && let Some(window) = target
                 .get_mut(position..)
                 .and_then(|slice| slice.first_chunk_mut::<128>())
@@ -242,19 +310,28 @@ impl SymbolTable {
             token_index += 4;
         }
         if EXACT {
-            while token_index < compressed.len() && position + 16 <= target.len() {
+            while token_index < compressed.len()
+                && (!STOP_AT_LEN || position < stop_len)
+                && position + 16 <= target.len()
+            {
                 let code = usize::from(compressed[token_index]);
                 emitter.store_16(&table[code], &mut target[position..position + 16]);
                 position += usize::from(lens[code]);
                 token_index += 1;
             }
             for &code in &compressed[token_index..] {
+                if STOP_AT_LEN && position >= stop_len {
+                    break;
+                }
                 let phrase = self.phrase(usize::from(code));
                 target[position..position + phrase.len()].copy_from_slice(phrase);
                 position += phrase.len();
             }
         } else {
             for &code in &compressed[token_index..] {
+                if STOP_AT_LEN && position >= stop_len {
+                    break;
+                }
                 let code = usize::from(code);
                 emitter.store_16(&table[code], &mut target[position..position + 16]);
                 position += usize::from(lens[code]);
@@ -267,7 +344,12 @@ impl SymbolTable {
     /// pairs, and 1-token tail). When `EXACT` is `true`, switches to exact phrase copies once
     /// fewer than 16 bytes remain in `target` (no tail padding required on `target` or `payload`).
     #[inline(always)]
-    fn decode_u12_stream_tier<const N: usize, const EXACT: bool, E: PhraseEmitter>(
+    fn decode_u12_stream_tier<
+        const N: usize,
+        const EXACT: bool,
+        const STOP_AT_LEN: bool,
+        E: PhraseEmitter,
+    >(
         &self,
         emitter: E,
         payload: &[u8],
@@ -275,6 +357,7 @@ impl SymbolTable {
             start: mut token_index,
             end: token_end,
         }: Range<usize>,
+        stop_len: usize,
         target: &mut [u8],
     ) -> usize {
         let (table, lens) = self.tables_array::<N>();
@@ -283,7 +366,8 @@ impl SymbolTable {
         let bit_shift = (token_index & 1) * 4;
         let mut byte_offset = u12_byte_offset(token_index);
         let mut position = 0usize;
-        while token_index + 4 <= token_end
+        while (!STOP_AT_LEN || position < stop_len)
+            && token_index + 4 <= token_end
             && let Some(chunk) = payload
                 .get(byte_offset..)
                 .and_then(|slice| slice.first_chunk::<8>())
@@ -301,7 +385,8 @@ impl SymbolTable {
             byte_offset += 6;
             token_index += 4;
         }
-        while token_index + 2 <= token_end
+        while (!STOP_AT_LEN || position < stop_len)
+            && token_index + 2 <= token_end
             && let Some(chunk) = payload
                 .get(byte_offset..)
                 .and_then(|slice| slice.first_chunk::<4>())
@@ -320,20 +405,23 @@ impl SymbolTable {
             token_index += 2;
         }
         if EXACT {
-            while token_index < token_end && position + 16 <= target.len() {
+            while token_index < token_end
+                && (!STOP_AT_LEN || position < stop_len)
+                && position + 16 <= target.len()
+            {
                 let code = read_u12_token(payload, token_index) & mask;
                 emitter.store_16(&table[code], &mut target[position..position + 16]);
                 position += usize::from(lens[code]);
                 token_index += 1;
             }
-            while token_index < token_end {
+            while token_index < token_end && (!STOP_AT_LEN || position < stop_len) {
                 let phrase = self.phrase(read_u12_token(payload, token_index));
                 target[position..position + phrase.len()].copy_from_slice(phrase);
                 position += phrase.len();
                 token_index += 1;
             }
         } else {
-            while token_index < token_end {
+            while token_index < token_end && (!STOP_AT_LEN || position < stop_len) {
                 let code = read_u12_token(payload, token_index) & mask;
                 emitter.store_16(&table[code], &mut target[position..position + 16]);
                 position += usize::from(lens[code]);
@@ -470,10 +558,11 @@ impl SymbolTable {
             (tokens2, quarter_out2, out_offset2),
             (tokens3, quarter_out3, out_offset3),
         ] {
-            self.decode_u12_stream_tier::<N, true, _>(
+            self.decode_u12_stream_tier::<N, true, false, _>(
                 SimdEmitter(simd),
                 payload,
                 tokens.start + decoded_tokens..tokens.end,
+                0,
                 &mut quarter_out[out_offset..],
             );
         }
@@ -483,7 +572,7 @@ impl SymbolTable {
     /// 16B stores and then exact copies near the end.
     #[inline(always)]
     pub(crate) fn decode_u8_simd<S: Simd>(&self, simd: S, compressed: &[u8], target: &mut [u8]) {
-        let _ = self.decode_u8_stream::<true, _>(SimdEmitter(simd), compressed, target);
+        let _ = self.decode_u8_stream::<true, false, _>(SimdEmitter(simd), compressed, 0, target);
     }
 
     /// Decode a `U12` token range from `payload` into `target` using 128B batched SIMD windows,
@@ -500,7 +589,13 @@ impl SymbolTable {
             return;
         }
         dispatch_u12_tier!(self.table_capacity(), N => {
-            self.decode_u12_stream_tier::<N, true, _>(SimdEmitter(simd), payload, tokens, target);
+            self.decode_u12_stream_tier::<N, true, false, _>(
+                SimdEmitter(simd),
+                payload,
+                tokens,
+                0,
+                target,
+            );
         });
     }
 }

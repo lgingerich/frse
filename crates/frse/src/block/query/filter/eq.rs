@@ -1459,16 +1459,12 @@ mod tests {
             let in_set = InSet::new(&needle_refs);
             for mask in masks {
                 let want = expected_in_bitmap(rows, &needle_refs, mask);
-                block
-                    .filter()
-                    .with_optional_selection_mask(mask)
-                    .in_set(&in_set, &mut out_set)
-                    .expect("in_set");
-                block
-                    .filter()
-                    .with_optional_selection_mask(mask)
-                    .in_values(&needle_refs, &mut out_val)
-                    .expect("in_values");
+                let mut f = block.filter();
+                if let Some(m) = mask {
+                    f = f.with_selection_mask(m);
+                }
+                f.in_set(&in_set, &mut out_set).expect("in_set");
+                f.in_values(&needle_refs, &mut out_val).expect("in_values");
                 assert_eq!(
                     out_set,
                     want,

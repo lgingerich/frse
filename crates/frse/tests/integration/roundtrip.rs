@@ -24,9 +24,11 @@ pub(crate) fn verify_block_roundtrip_and_queries(
         wire.len() as u64,
         "compressed_bytes must equal to_bytes().len()"
     );
-    let Ok(decoded_block) =
-        FrseBlock::from_bytes(&wire, &ReadOptions::new().with_optional_seed(seed))
-    else {
+    let mut read_opts = ReadOptions::new();
+    if let Some(seed) = seed {
+        read_opts = read_opts.with_seed(seed);
+    }
+    let Ok(decoded_block) = FrseBlock::from_bytes(&wire, &read_opts) else {
         panic!("wire deserialization must succeed");
     };
     assert_eq!(decoded_block.row_count() as usize, rows.len());

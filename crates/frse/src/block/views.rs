@@ -245,14 +245,6 @@ impl<'a> BlockFilter<'a> {
         self
     }
 
-    /// Optionally restrict evaluation to rows whose bit is set in `selection_mask`.
-    #[inline]
-    #[must_use]
-    pub const fn with_optional_selection_mask(mut self, selection_mask: Option<&'a [u64]>) -> Self {
-        self.selection_mask = selection_mask;
-        self
-    }
-
     /// Switch to ASCII case-insensitive matching (`'A'..='Z'` folded to `'a'..='z'`).
     #[inline]
     #[must_use]

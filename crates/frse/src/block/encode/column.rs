@@ -12,7 +12,7 @@ use super::select::{
 use super::{EncodeSettings, OwnedRowSource};
 use crate::block::{
     AnchorMode, BlockData, CodecScratch, EncodeInput, EncodeOptions, EncodeSource, FrseBlock,
-    FrseCodec, PrefixFrame, PrefixIndex, ResidualMode, SharedWholeDictionary,
+    FrseCodec, PrefixFrame, PrefixIndex, ResidualMode,
 };
 use crate::codecs::symbol::{SeedDictionary, SymbolEncoder, SymbolTable};
 use crate::errors::CodecError;
@@ -265,28 +265,6 @@ impl ColumnEncoder {
         }
     }
 
-    /// Encode `input` against a [`SharedWholeDictionary`] when every valid row is covered (zero
-    /// anchor-table bytes on the wire), falling back automatically to [`Self::encode_with`] if any
-    /// row is unseen.
-    ///
-    /// # Errors
-    /// Returns [`CodecError::InvalidInput`] or [`CodecError::LimitExceeded`] if `input` violates
-    /// structural or block-capacity preconditions.
-    pub fn encode_with_shared_dictionary(
-        &mut self,
-        input: EncodeInput<'_>,
-        dict: &SharedWholeDictionary,
-        seed: Option<&SeedDictionary>,
-    ) -> Result<FrseBlock, CodecError> {
-        if let Some(block) =
-            FrseBlock::try_encode_with_shared_dictionary(input, dict, &self.codec.config())?
-        {
-            self.record_last_ratio(&block);
-            return Ok(block);
-        }
-        self.encode_with(input, seed)
-    }
-
     fn encode_source<'a, R: OwnedRowSource<'a>>(
         &mut self,
         rows: R,
@@ -297,13 +275,11 @@ impl ColumnEncoder {
 
         // Empty, all-NULL, or tiny blocks bypass and preserve any existing column hint.
         if rows.null_count() == row_count || row_count < HINT_MIN_ROWS {
-            let block = FrseBlock::encode_source(
-                rows,
-                &config,
-                EncodeOptions::new()
-                    .with_optional_seed(seed)
-                    .with_scratch(&mut self.scratch),
-            );
+            let mut options = EncodeOptions::new().with_scratch(&mut self.scratch);
+            if let Some(seed) = seed {
+                options = options.with_seed(seed);
+            }
+            let block = FrseBlock::encode_source(rows, &config, options);
             self.record_last_ratio(&block);
             return block;
         }
@@ -335,13 +311,11 @@ impl ColumnEncoder {
         let config = self.codec.config();
         let sample_repeats_strongly =
             config.allow_whole_dictionary() && probe_shows_strong_repetition(&rows);
-        let block = FrseBlock::encode_source(
-            rows,
-            &config,
-            EncodeOptions::new()
-                .with_optional_seed(seed)
-                .with_scratch(&mut self.scratch),
-        );
+        let mut options = EncodeOptions::new().with_scratch(&mut self.scratch);
+        if let Some(seed) = seed {
+            options = options.with_seed(seed);
+        }
+        let block = FrseBlock::encode_source(rows, &config, options);
         self.record_last_ratio(&block);
         let allow_drift_probe =
             block.anchor_mode() == AnchorMode::WholeDictionary || !sample_repeats_strongly;

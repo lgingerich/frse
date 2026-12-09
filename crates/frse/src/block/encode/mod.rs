@@ -18,7 +18,6 @@ mod column;
 mod residual;
 mod select;
 
-pub(super) use anchor::encode_whole_dictionary_group_offsets;
 pub use column::ColumnEncoder;
 
 use std::sync::{Arc, OnceLock};
@@ -202,7 +201,6 @@ impl FrseBlock {
             total_raw_bytes,
             symbol_table,
             external_seed_fingerprint,
-            external_whole_dict_fingerprint,
             data,
         } = contents;
         let row_count = rows.len();
@@ -222,7 +220,6 @@ impl FrseBlock {
             zone_map: OnceLock::new(),
             symbol_table,
             external_seed_fingerprint,
-            external_whole_dict_fingerprint,
             data,
             wire_len: OnceLock::new(),
         }
@@ -236,8 +233,6 @@ pub(super) struct BlockContents {
     pub(super) symbol_table: Option<Arc<SymbolTable>>,
     /// Set when `symbol_table` is the caller's seed dictionary.
     pub(super) external_seed_fingerprint: Option<u128>,
-    /// Set when `BlockData::WholeDictionary::anchors` is a shared external whole dictionary.
-    pub(super) external_whole_dict_fingerprint: Option<u128>,
     pub(super) data: BlockData,
 }
 

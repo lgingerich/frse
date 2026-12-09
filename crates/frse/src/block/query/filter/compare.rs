@@ -1389,7 +1389,10 @@ mod tests {
     ) {
         let mut bm = Vec::new();
         for &sel in masks {
-            let filter = block.filter().with_optional_selection_mask(sel);
+            let mut filter = block.filter();
+            if let Some(m) = sel {
+                filter = filter.with_selection_mask(m);
+            }
             for &(lower, upper) in intervals {
                 filter.between(lower, upper, &mut bm).unwrap();
                 let mut expected = vec![0u64; rows.len().div_ceil(64)];

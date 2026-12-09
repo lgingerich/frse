@@ -111,8 +111,12 @@ proptest! {
         let config = crate::test_config(if use_u8_only { 256 } else { 1024 }, 2)
             .with_checksum(checksum);
         let codec = FrseCodec::with_config(config);
+        let mut input = frse::EncodeInput::slices(&raw_slices);
+        if has_any_null {
+            input = input.with_validity(validity_bytes.as_slice());
+        }
         let block = codec
-            .encode_with(frse::EncodeInput::slices(&raw_slices).with_optional_validity(has_any_null.then_some(validity_bytes.as_slice())), frse::EncodeOptions::new())
+            .encode_with(input, frse::EncodeOptions::new())
             .unwrap();
 
         // 1. Wire roundtrip + exact accounting + framing + FrseBlockRef parity.
@@ -230,8 +234,12 @@ proptest! {
                 }
             };
 
-            roundtrip
-                .filter().with_optional_selection_mask(selection_mask).eq(&probe, &mut bitmap)
+            let mut filter = roundtrip.filter();
+            if let Some(sel_mask) = selection_mask {
+                filter = filter.with_selection_mask(sel_mask);
+            }
+            filter
+                .eq(&probe, &mut bitmap)
                 .expect("selection mask covers every row");
             for (row_idx, opt_row) in column.iter().enumerate() {
                 prop_assert_eq!(
@@ -239,8 +247,8 @@ proptest! {
                     is_allowed(row_idx) && opt_row.as_deref() == Some(probe.as_slice())
                 );
             }
-            roundtrip
-                .filter().with_optional_selection_mask(selection_mask).ne(&probe, &mut bitmap)
+            filter
+                .ne(&probe, &mut bitmap)
                 .expect("selection mask covers every row");
             for (row_idx, opt_row) in column.iter().enumerate() {
                 prop_assert_eq!(
@@ -249,8 +257,8 @@ proptest! {
                         && opt_row.as_deref().is_some_and(|row| row != probe.as_slice())
                 );
             }
-            roundtrip
-                .filter().with_optional_selection_mask(selection_mask).lt(&probe, &mut bitmap)
+            filter
+                .lt(&probe, &mut bitmap)
                 .expect("selection mask covers every row");
             for (row_idx, opt_row) in column.iter().enumerate() {
                 prop_assert_eq!(
@@ -259,8 +267,8 @@ proptest! {
                         && opt_row.as_deref().is_some_and(|row| row < probe.as_slice())
                 );
             }
-            roundtrip
-                .filter().with_optional_selection_mask(selection_mask).le(&probe, &mut bitmap)
+            filter
+                .le(&probe, &mut bitmap)
                 .expect("selection mask covers every row");
             for (row_idx, opt_row) in column.iter().enumerate() {
                 prop_assert_eq!(
@@ -269,8 +277,8 @@ proptest! {
                         && opt_row.as_deref().is_some_and(|row| row <= probe.as_slice())
                 );
             }
-            roundtrip
-                .filter().with_optional_selection_mask(selection_mask).starts_with(&probe, &mut bitmap)
+            filter
+                .starts_with(&probe, &mut bitmap)
                 .expect("selection mask covers every row");
             for (row_idx, opt_row) in column.iter().enumerate() {
                 prop_assert_eq!(
@@ -279,8 +287,8 @@ proptest! {
                         && opt_row.as_deref().is_some_and(|row| row.starts_with(&probe))
                 );
             }
-            roundtrip
-                .filter().with_optional_selection_mask(selection_mask).ends_with(&probe, &mut bitmap)
+            filter
+                .ends_with(&probe, &mut bitmap)
                 .expect("selection mask covers every row");
             for (row_idx, opt_row) in column.iter().enumerate() {
                 prop_assert_eq!(
@@ -289,8 +297,8 @@ proptest! {
                         && opt_row.as_deref().is_some_and(|row| row.ends_with(&probe))
                 );
             }
-            roundtrip
-                .filter().with_optional_selection_mask(selection_mask).contains(&probe, &mut bitmap)
+            filter
+                .contains(&probe, &mut bitmap)
                 .expect("selection mask covers every row");
             for (row_idx, opt_row) in column.iter().enumerate() {
                 let expected_match = is_allowed(row_idx)
@@ -300,8 +308,8 @@ proptest! {
                     });
                 prop_assert_eq!(bit_is_set(&bitmap, row_idx), expected_match);
             }
-            roundtrip
-                .filter().with_optional_selection_mask(selection_mask).is_null(&mut bitmap)
+            filter
+                .is_null(&mut bitmap)
                 .expect("selection mask covers every row");
             for (row_idx, opt_row) in column.iter().enumerate() {
                 prop_assert_eq!(

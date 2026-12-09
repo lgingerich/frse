@@ -326,22 +326,19 @@ fn bench_frse(
     let t0 = Instant::now();
     let mut encoded = Vec::with_capacity(blocks.len());
     for (block_idx, blk) in blocks.iter().enumerate() {
-        let enc = if let Some(ref sd) = seed
+        let mut input = frse::EncodeInput::slices(&blk.rows);
+        if let Some(validity) = blk.validity.as_deref() {
+            input = input.with_validity(validity);
+        }
+        let mut options = EncodeOptions::new();
+        if let Some(ref sd) = seed
             && block_idx > 0
         {
-            codec.encode_with(
-                frse::EncodeInput::slices(&blk.rows)
-                    .with_optional_validity(blk.validity.as_deref()),
-                EncodeOptions::new().with_seed(sd),
-            )
-        } else {
-            codec.encode_with(
-                frse::EncodeInput::slices(&blk.rows)
-                    .with_optional_validity(blk.validity.as_deref()),
-                frse::EncodeOptions::new(),
-            )
+            options = options.with_seed(sd);
         }
-        .map_err(|err| format!("FRSE encode failed: {err}"))?;
+        let enc = codec
+            .encode_with(input, options)
+            .map_err(|err| format!("FRSE encode failed: {err}"))?;
         encoded.push(enc);
     }
     let enc_sec = t0.elapsed().as_secs_f64();
@@ -780,11 +777,11 @@ fn run_query_and_take_suite(
         let blocks = slice_nullable_blocks(&col, block_bytes);
         let mut frse_blocks = Vec::with_capacity(blocks.len());
         for blk in &blocks {
-            if let Ok(enc) = codec.encode_with(
-                frse::EncodeInput::slices(&blk.rows)
-                    .with_optional_validity(blk.validity.as_deref()),
-                frse::EncodeOptions::new(),
-            ) {
+            let mut input = frse::EncodeInput::slices(&blk.rows);
+            if let Some(validity) = blk.validity.as_deref() {
+                input = input.with_validity(validity);
+            }
+            if let Ok(enc) = codec.encode_with(input, frse::EncodeOptions::new()) {
                 frse_blocks.push(enc);
             }
         }
@@ -901,11 +898,11 @@ fn run_query_and_take_suite(
             if blk0.valid_rows.len() < 100 {
                 continue;
             }
-            let Ok(frse_blk) = codec.encode_with(
-                frse::EncodeInput::slices(&blk0.rows)
-                    .with_optional_validity(blk0.validity.as_deref()),
-                frse::EncodeOptions::new(),
-            ) else {
+            let mut input = frse::EncodeInput::slices(&blk0.rows);
+            if let Some(validity) = blk0.validity.as_deref() {
+                input = input.with_validity(validity);
+            }
+            let Ok(frse_blk) = codec.encode_with(input, frse::EncodeOptions::new()) else {
                 continue;
             };
             let zstd_blk =

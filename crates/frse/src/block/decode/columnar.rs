@@ -7,8 +7,8 @@ use std::ops::Range;
 use fearless_simd::{Level, Simd, dispatch};
 
 use super::super::{
-    AnchorTable, BlockData, CodecScratch, FrseBlock, PrefixFrame, PrefixIndex, ResidualData,
-    Sorted, row_len,
+    AnchorTable, BlockData, CodecScratch, FrseBlock, LazyAnchorTable, PrefixFrame, PrefixIndex,
+    ResidualData, Sorted, row_len, wire,
 };
 use super::framed::{
     PrefixCursor, PrefixDictionaryCursor32, PrefixDictionaryCursorGeneral, Stride8Cursor32,
@@ -37,6 +37,22 @@ const _: () = assert!(MINI_BLOCK_ROWS == BITMAP_WORD_BITS);
 /// Minimum number of gathered rows before [`decode_framed_indices_bytes`] splits into four
 /// interleaved ILP quarters (8 rows per quarter).
 const INDICES_QUARTER_ROWS_MIN: usize = 32;
+
+/// Minimum dictionary size before sparse decode on an unmaterialized `WholeDictionary` block
+/// beats full [`LazyAnchorTable`] materialization.
+const WHOLE_DICT_SPARSE_ANCHORS_MIN: usize = 64;
+
+/// Maximum selected row count for sparse `WholeDictionary` decode before falling back to full
+/// [`LazyAnchorTable`] materialization.
+const WHOLE_DICT_SPARSE_ROWS_MAX: usize = 512;
+
+#[inline(always)]
+const fn should_use_sparse_whole_dict(anchors: &LazyAnchorTable, selected_rows: usize) -> bool {
+    let anchor_count = anchors.count();
+    anchor_count >= WHOLE_DICT_SPARSE_ANCHORS_MIN
+        && selected_rows <= WHOLE_DICT_SPARSE_ROWS_MAX
+        && selected_rows.saturating_mul(4) < anchor_count
+}
 
 impl FrseBlock {
     // ============================================================================================
@@ -279,14 +295,10 @@ impl FrseBlock {
         }
         match &self.data {
             BlockData::WholeDictionary { anchors, ids, .. } => {
-                let rows = WholeDictionaryRows {
-                    anchors: anchors.get(),
+                decode_whole_dictionary_indices_auto(
+                    anchors,
                     ids,
-                    group_out_offsets: &[],
-                    row_count: self.row_count,
-                };
-                decode_whole_dictionary_indices(
-                    rows,
+                    self.row_count,
                     indices,
                     output,
                     row_offsets,
@@ -361,16 +373,16 @@ impl FrseBlock {
         let batch_scratch = scratch.map(|slot| &mut slot.batch_offsets);
         match &self.data {
             BlockData::WholeDictionary { anchors, ids, .. } => {
-                let rows = WholeDictionaryRows {
-                    anchors: anchors.get(),
-                    ids,
-                    group_out_offsets: &[],
-                    row_count: self.row_count,
-                };
-                decode_whole_dictionary_mask(
-                    rows,
-                    selection_mask,
-                    selected_rows,
+                decode_whole_dictionary_mask_auto(
+                    DeferredWholeDict {
+                        anchors,
+                        ids,
+                        row_count: self.row_count,
+                    },
+                    MaskSelection {
+                        selection_mask,
+                        selected_rows,
+                    },
                     output,
                     row_offsets,
                     batch_scratch,
@@ -1097,6 +1109,379 @@ fn with_transactional_offsets(
         row_offsets.extend_from_slice(staged);
         Ok(())
     })
+}
+
+#[derive(Clone, Copy)]
+struct DeferredWholeDict<'a> {
+    anchors: &'a LazyAnchorTable,
+    ids: &'a MiniBlockIds,
+    row_count: u32,
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal dispatch helper bridging BlockData::WholeDictionary to sparse or warm gather"
+)]
+fn decode_whole_dictionary_indices_auto(
+    anchors: &LazyAnchorTable,
+    ids: &MiniBlockIds,
+    row_count: u32,
+    indices: &[u32],
+    output: &mut Vec<u8>,
+    row_offsets: &mut Vec<u32>,
+    scratch: Option<&mut CodecScratch>,
+) -> Result<(), CodecError> {
+    if let Some(table) = anchors.get_if_materialized() {
+        let rows = WholeDictionaryRows {
+            anchors: table,
+            ids,
+            group_out_offsets: &[],
+            row_count,
+        };
+        decode_whole_dictionary_indices(rows, indices, output, row_offsets, scratch)
+    } else if should_use_sparse_whole_dict(anchors, indices.len()) {
+        decode_whole_dictionary_indices_sparse(
+            DeferredWholeDict {
+                anchors,
+                ids,
+                row_count,
+            },
+            indices,
+            output,
+            row_offsets,
+            scratch,
+        )
+    } else {
+        let rows = WholeDictionaryRows {
+            anchors: anchors.get(),
+            ids,
+            group_out_offsets: &[],
+            row_count,
+        };
+        decode_whole_dictionary_indices(rows, indices, output, row_offsets, scratch)
+    }
+}
+
+fn decode_whole_dictionary_mask_auto(
+    dict: DeferredWholeDict<'_>,
+    selection: MaskSelection<'_>,
+    output: &mut Vec<u8>,
+    row_offsets: &mut Vec<u32>,
+    batch_scratch: Option<&mut Vec<u32>>,
+) {
+    if let Some(table) = dict.anchors.get_if_materialized() {
+        let rows = WholeDictionaryRows {
+            anchors: table,
+            ids: dict.ids,
+            group_out_offsets: &[],
+            row_count: dict.row_count,
+        };
+        decode_whole_dictionary_mask(
+            rows,
+            selection.selection_mask,
+            selection.selected_rows,
+            output,
+            row_offsets,
+            batch_scratch,
+        );
+    } else if should_use_sparse_whole_dict(dict.anchors, selection.selected_rows) {
+        decode_whole_dictionary_mask_sparse(dict, selection, output, row_offsets, batch_scratch);
+    } else {
+        let rows = WholeDictionaryRows {
+            anchors: dict.anchors.get(),
+            ids: dict.ids,
+            group_out_offsets: &[],
+            row_count: dict.row_count,
+        };
+        decode_whole_dictionary_mask(
+            rows,
+            selection.selection_mask,
+            selection.selected_rows,
+            output,
+            row_offsets,
+            batch_scratch,
+        );
+    }
+}
+
+/// Sparse gather-decode `indices` on an unmaterialized `WholeDictionary` block without
+/// materializing [`LazyAnchorTable`].
+fn decode_whole_dictionary_indices_sparse(
+    dict: DeferredWholeDict<'_>,
+    indices: &[u32],
+    output: &mut Vec<u8>,
+    row_offsets: &mut Vec<u32>,
+    scratch: Option<&mut CodecScratch>,
+) -> Result<(), CodecError> {
+    let (resolved_scratch, staged_scratch) = match scratch {
+        Some(slot) => (
+            Some(&mut slot.batch_offsets),
+            Some(&mut slot.staged_offsets),
+        ),
+        None => (None, None),
+    };
+    with_u32_scratch(
+        resolved_scratch,
+        |tls| &tls.batch_offsets,
+        |resolved_ids| {
+            resolved_ids.clear();
+            resolved_ids.reserve(indices.len());
+            for &row_u32 in indices {
+                if row_u32 >= dict.row_count {
+                    return Err(RowError::id_out_of_bounds(row_u32).into());
+                }
+                resolved_ids.push(dict.ids.get(row_u32 as usize));
+            }
+            emit_sparse_whole_dictionary_rows(
+                dict.anchors,
+                resolved_ids,
+                output,
+                row_offsets,
+                staged_scratch,
+            )
+        },
+    )
+}
+
+/// Sparse bitmap-native gather on an unmaterialized `WholeDictionary` block without materializing
+/// [`LazyAnchorTable`].
+fn decode_whole_dictionary_mask_sparse(
+    dict: DeferredWholeDict<'_>,
+    selection: MaskSelection<'_>,
+    output: &mut Vec<u8>,
+    row_offsets: &mut Vec<u32>,
+    batch_scratch: Option<&mut Vec<u32>>,
+) {
+    with_u32_scratch(
+        batch_scratch,
+        |tls| &tls.batch_offsets,
+        |resolved_ids| {
+            let mut group_ids = [0u32; MINI_BLOCK_ROWS];
+            collect_whole_dictionary_mask_ids(
+                dict.ids,
+                dict.row_count as usize,
+                selection.selection_mask,
+                selection.selected_rows,
+                resolved_ids,
+                &mut group_ids,
+            );
+            emit_sparse_whole_dictionary_rows(
+                dict.anchors,
+                resolved_ids,
+                output,
+                row_offsets,
+                None,
+            )
+            .expect("mask selection is bounded by block decoded size <= u32::MAX");
+        },
+    );
+}
+
+/// Collect the anchor IDs selected by `selection_mask` into `resolved_ids` without touching the
+/// anchor table.
+fn collect_whole_dictionary_mask_ids(
+    ids: &MiniBlockIds,
+    row_count: usize,
+    selection_mask: &[u64],
+    selected_rows: usize,
+    resolved_ids: &mut Vec<u32>,
+    group_ids: &mut [u32; MINI_BLOCK_ROWS],
+) {
+    let word_count = row_count.div_ceil(BITMAP_WORD_BITS);
+    resolved_ids.clear();
+    resolved_ids.reserve(selected_rows);
+    for (word_index, &raw_word) in selection_mask.iter().take(word_count).enumerate() {
+        let group_len = (row_count - word_index * MINI_BLOCK_ROWS).min(MINI_BLOCK_ROWS);
+        let active = raw_word & word_tail_mask(group_len);
+        if active == 0 {
+            continue;
+        }
+        let kind = ids.group_kind(word_index);
+        let repeated_id = match kind {
+            GroupKind::Constant(id) => Some(id),
+            GroupKind::Sparse {
+                base_id,
+                exception_mask,
+            } if (active & exception_mask) == 0 => Some(base_id),
+            GroupKind::Packed | GroupKind::Sparse { .. } => None,
+        };
+        if let Some(anchor_id) = repeated_id {
+            resolved_ids.extend(std::iter::repeat_n(anchor_id, active.count_ones() as usize));
+        } else if matches!(kind, GroupKind::Packed) && active.count_ones() <= 4 {
+            let group_base = word_index * MINI_BLOCK_ROWS;
+            let mut bits = active;
+            while bits != 0 {
+                let lane = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                resolved_ids.push(ids.get(group_base + lane));
+            }
+        } else {
+            ids.unpack_group_ids(word_index, group_len, kind, group_ids);
+            let mut bits = active;
+            while bits != 0 {
+                let lane = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                resolved_ids.push(group_ids[lane]);
+            }
+        }
+    }
+    assert_eq!(
+        resolved_ids.len(),
+        selected_rows,
+        "sparse mask pass collects one anchor id per selected row"
+    );
+}
+
+fn emit_single_sparse_whole_dictionary_value(
+    value: &[u8],
+    count: usize,
+    output: &mut Vec<u8>,
+    row_offsets: &mut Vec<u32>,
+) -> Result<(), CodecError> {
+    let total_u64 = (value.len() as u64) * (count as u64);
+    let Ok(total_u32) = u32::try_from(total_u64) else {
+        return Err(CodecError::OffsetOverflow {
+            detail: "decoded byte length exceeds u32::MAX",
+        });
+    };
+    let len_u32: u32 = narrow(value.len());
+    row_offsets.clear();
+    row_offsets.reserve(count + 1);
+    let mut running = 0u32;
+    row_offsets.push(0);
+    for _ in 0..count {
+        running += len_u32;
+        row_offsets.push(running);
+    }
+    if value.is_empty() {
+        output.clear();
+        return Ok(());
+    }
+    let total = total_u32 as usize;
+    let needed = total + DECODE_BUFFER_PADDING as usize;
+    ensure_decode_buf(output, needed);
+    let written = copy_repeated_slice(value, count, out_slice_padded(output, needed));
+    assert_eq!(written, total);
+    output.truncate(total);
+    Ok(())
+}
+
+fn gather_sparse_whole_dictionary_bytes(
+    resolved_positions: &[u32],
+    sparse_data: &[u8],
+    sparse_offsets: &[u32],
+    total: usize,
+    output: &mut Vec<u8>,
+) {
+    if total == 0 {
+        output.clear();
+        return;
+    }
+    let needed = total + DECODE_BUFFER_PADDING as usize;
+    ensure_decode_buf(output, needed);
+    let mut write_offset = 0usize;
+    for &pos_u32 in resolved_positions {
+        let pos = pos_u32 as usize;
+        let start = sparse_offsets[pos] as usize;
+        let len = sparse_offsets[pos + 1] as usize - start;
+        if len > 0 {
+            copy_padded_slice(&sparse_data[start..], len, &mut output[write_offset..]);
+            write_offset += len;
+        }
+    }
+    assert_eq!(
+        write_offset, total,
+        "sparse whole-dictionary copy writes exactly the bytes counted in pass 1"
+    );
+    output.truncate(total);
+}
+
+/// Decode only the unique anchor IDs referenced by `resolved_ids` from `anchors`'s deferred wire
+/// payload and write the gathered rows into `output` and `row_offsets`.
+fn emit_sparse_whole_dictionary_rows(
+    anchors: &LazyAnchorTable,
+    resolved_ids: &mut [u32],
+    output: &mut Vec<u8>,
+    row_offsets: &mut Vec<u32>,
+    staged_scratch: Option<&mut Vec<u32>>,
+) -> Result<(), CodecError> {
+    let mut unique_ids = resolved_ids.to_vec();
+    unique_ids.sort_unstable();
+    unique_ids.dedup();
+    if unique_ids.len() == 1 && unique_ids[0] == 0 && anchors.first_anchor_is_empty() {
+        output.clear();
+        fill_zero_offsets(row_offsets, resolved_ids.len() + 1);
+        return Ok(());
+    }
+    let deferred = anchors
+        .deferred_wire()
+        .expect("unmaterialized LazyAnchorTable always carries deferred wire bytes");
+    with_query_scratch(
+        |tls| &tls.batch_bytes,
+        |sparse_data| {
+            let mut sparse_offsets = Vec::with_capacity(unique_ids.len() + 1);
+            wire::decode_deferred_sorted_anchors_sparse(
+                deferred,
+                &unique_ids,
+                sparse_data,
+                &mut sparse_offsets,
+            )
+            .expect("trusted WholeDictionary anchor wire bytes must decode cleanly");
+
+            if unique_ids.len() == 1 {
+                return emit_single_sparse_whole_dictionary_value(
+                    &sparse_data[..sparse_offsets[1] as usize],
+                    resolved_ids.len(),
+                    output,
+                    row_offsets,
+                );
+            }
+
+            with_transactional_offsets(
+                row_offsets,
+                staged_scratch,
+                |tls| &tls.anchor_state,
+                |offsets| {
+                    offsets.clear();
+                    offsets.reserve(resolved_ids.len() + 1);
+                    offsets.push(0);
+                    let mut total_u64 = 0u64;
+                    for slot in resolved_ids.iter_mut() {
+                        let pos = unique_ids
+                            .binary_search(slot)
+                            .expect("every resolved id is present in unique_ids");
+                        *slot = narrow(pos);
+                        let len = sparse_offsets[pos + 1] - sparse_offsets[pos];
+                        total_u64 += u64::from(len);
+                        let Ok(running_offset) = u32::try_from(total_u64) else {
+                            return Err(CodecError::OffsetOverflow {
+                                detail: "decoded byte length exceeds u32::MAX",
+                            });
+                        };
+                        offsets.push(running_offset);
+                    }
+                    Ok(())
+                },
+            )?;
+            let total = *row_offsets
+                .last()
+                .expect("emit_sparse_whole_dictionary_rows pushes leading 0")
+                as usize;
+            gather_sparse_whole_dictionary_bytes(
+                resolved_ids,
+                sparse_data,
+                &sparse_offsets,
+                total,
+                output,
+            );
+            Ok(())
+        },
+    )
+}
+
+#[inline(always)]
+fn out_slice_padded(output: &mut [u8], needed: usize) -> &mut [u8] {
+    &mut output[..needed]
 }
 
 /// Gather-decode `indices` for a `WholeDictionary` block, resolving `ids.get` once per row and
@@ -1909,5 +2294,220 @@ mod tests {
             .range(0..2048, &mut out_w, &mut off_w)
             .expect("warm large range");
         assert_eq!((&out_c, &off_c), (&out_w, &off_w));
+    }
+
+    fn build_sparse_whole_dict_variants() -> Vec<(&'static str, Vec<u8>)> {
+        use std::sync::OnceLock;
+
+        let dict: Vec<String> = (0..256usize)
+            .map(|i| {
+                format!(
+                    "https://logs.example.org/tenant-{:02}/svc-{:02}/item_{:04}?ok=1",
+                    i / 32,
+                    (i / 4) % 8,
+                    i
+                )
+            })
+            .collect();
+        let row_count = 4096usize;
+        let mut validity = vec![0u8; row_count.div_ceil(8)];
+        let rows: Vec<&[u8]> = (0..row_count)
+            .map(|i| {
+                let is_null = i % 19 == 0;
+                if !is_null {
+                    validity[i / 8] |= 1u8 << (i % 8);
+                }
+                if is_null || i % 23 == 0 {
+                    b"".as_slice()
+                } else {
+                    dict[(i * 13 + 7) % dict.len()].as_bytes()
+                }
+            })
+            .collect();
+        let input = crate::EncodeInput::slices(&rows).with_validity(&validity);
+        let mut base = crate::FrseCodec::default()
+            .encode_with(input, crate::EncodeOptions::default())
+            .expect("encode WholeDictionary");
+        assert_eq!(base.anchor_mode(), crate::AnchorMode::WholeDictionary);
+        assert!(base.symbol_table.is_some());
+
+        let mut variants = Vec::new();
+        // 1. Symbol + FrontCoded
+        if let BlockData::WholeDictionary { anchors, .. } = &mut base.data {
+            anchors.get_mut_eager().wire_state = AnchorWireState::FrontCoded {
+                wire_compressed: true,
+                cached_lcp: None,
+                cached_compressed: None,
+            };
+        }
+        base.wire_len = OnceLock::new();
+        variants.push(("sym+front_coded", base.to_bytes()));
+
+        // 2. Symbol + Raw
+        if let BlockData::WholeDictionary { anchors, .. } = &mut base.data {
+            anchors.get_mut_eager().wire_state = AnchorWireState::Compressed(None);
+        }
+        base.wire_len = OnceLock::new();
+        variants.push(("sym+raw", base.to_bytes()));
+
+        // 3. FrontCoded
+        base.symbol_table = None;
+        if let BlockData::WholeDictionary { anchors, .. } = &mut base.data {
+            anchors.get_mut_eager().wire_state = AnchorWireState::FrontCoded {
+                wire_compressed: false,
+                cached_lcp: None,
+                cached_compressed: None,
+            };
+        }
+        base.wire_len = OnceLock::new();
+        variants.push(("front_coded", base.to_bytes()));
+
+        // 4. Raw
+        if let BlockData::WholeDictionary { anchors, .. } = &mut base.data {
+            anchors.get_mut_eager().wire_state = AnchorWireState::Raw;
+        }
+        base.wire_len = OnceLock::new();
+        variants.push(("raw", base.to_bytes()));
+
+        variants
+    }
+
+    fn is_anchors_materialized(block: &FrseBlock) -> bool {
+        match &block.data {
+            BlockData::WholeDictionary { anchors, .. } => anchors.is_materialized(),
+            BlockData::Framed { .. } => panic!("expected WholeDictionary"),
+        }
+    }
+
+    fn expected_from_all(
+        all_bytes: &[u8],
+        all_offsets: &[u32],
+        indices: &[u32],
+    ) -> (Vec<u8>, Vec<u32>) {
+        let mut bytes = Vec::new();
+        let mut offsets = Vec::with_capacity(indices.len() + 1);
+        offsets.push(0);
+        for &row in indices {
+            let start = all_offsets[row as usize] as usize;
+            let end = all_offsets[row as usize + 1] as usize;
+            bytes.extend_from_slice(&all_bytes[start..end]);
+            offsets.push(narrow(bytes.len()));
+        }
+        (bytes, offsets)
+    }
+
+    fn build_mask(row_count: usize, selected: &[u32]) -> Vec<u64> {
+        let mut mask = vec![0u64; row_count.div_ceil(64)];
+        for &row in selected {
+            mask[(row / 64) as usize] |= 1u64 << (row % 64);
+        }
+        mask
+    }
+
+    fn assert_matches_rows(
+        all_bytes: &[u8],
+        all_offsets: &[u32],
+        rows: &[u32],
+        actual_bytes: &[u8],
+        actual_offsets: &[u32],
+        context: &str,
+    ) {
+        let (exp_b, exp_o) = expected_from_all(all_bytes, all_offsets, rows);
+        assert_eq!(
+            (actual_bytes, actual_offsets),
+            (&exp_b[..], &exp_o[..]),
+            "{context}"
+        );
+    }
+
+    fn verify_sparse_whole_dict_variant(label: &str, wire: &[u8]) {
+        let warm = FrseBlock::from_bytes(wire, &crate::ReadOptions::default()).expect("from_bytes");
+        let row_count_u32 = warm.row_count();
+        let row_count = row_count_u32 as usize;
+        let (mut all_bytes, mut all_offsets) = (Vec::new(), Vec::new());
+        warm.decode().all(&mut all_bytes, &mut all_offsets);
+
+        let cold = FrseBlock::from_bytes_trusted(wire, &crate::ReadOptions::default())
+            .expect("from_bytes_trusted");
+        assert!(!is_anchors_materialized(&cold), "{label}: starts lazy");
+        let (mut out, mut off) = (Vec::new(), Vec::new());
+
+        // Empty, single-row, null, unsorted-duplicate, and sparse mask selections
+        cold.decode()
+            .indices(&[], &mut out, &mut off)
+            .expect("empty indices");
+        assert_eq!((&out[..], &off[..]), (&[][..], &[0u32][..]));
+        cold.decode()
+            .mask(&vec![0u64; row_count.div_ceil(64)], &mut out, &mut off)
+            .expect("empty mask");
+        assert_eq!((&out[..], &off[..]), (&[][..], &[0u32][..]));
+
+        for single in [0u32, 1, 255, row_count_u32 - 1] {
+            cold.decode()
+                .indices(&[single], &mut out, &mut off)
+                .expect("single index");
+            assert_matches_rows(&all_bytes, &all_offsets, &[single], &out, &off, label);
+            cold.decode()
+                .mask(&build_mask(row_count, &[single]), &mut out, &mut off)
+                .expect("single mask");
+            assert_matches_rows(&all_bytes, &all_offsets, &[single], &out, &off, label);
+        }
+
+        let null_rows: Vec<u32> = (0..10u32).map(|k| k * 19).collect();
+        cold.decode()
+            .indices(&null_rows, &mut out, &mut off)
+            .expect("null indices");
+        assert_matches_rows(&all_bytes, &all_offsets, &null_rows, &out, &off, label);
+        cold.decode()
+            .mask(&build_mask(row_count, &null_rows), &mut out, &mut off)
+            .expect("null mask");
+        assert_matches_rows(&all_bytes, &all_offsets, &null_rows, &out, &off, label);
+
+        let unsorted_dups = [
+            4000, 19, 1, 4000, 777, 0, 23, 1, 1024, 2048, 3072, 19, 512, 512, 99, 15,
+        ];
+        cold.decode()
+            .indices(&unsorted_dups, &mut out, &mut off)
+            .expect("unsorted dup indices");
+        assert_matches_rows(&all_bytes, &all_offsets, &unsorted_dups, &out, &off, label);
+
+        let mask_rows: Vec<u32> = (0..24u32).map(|k| k * 167 + 3).collect();
+        cold.decode()
+            .mask(&build_mask(row_count, &mask_rows), &mut out, &mut off)
+            .expect("sparse mask");
+        assert_matches_rows(&all_bytes, &all_offsets, &mask_rows, &out, &off, label);
+        assert!(
+            !is_anchors_materialized(&cold),
+            "{label}: sparse calls stay lazy"
+        );
+
+        // Out-of-bounds index leaves buffers untouched and stays lazy
+        let (saved_out, saved_off) = (out.clone(), off.clone());
+        assert!(
+            cold.decode()
+                .indices(&[1, row_count_u32], &mut out, &mut off)
+                .is_err()
+        );
+        assert_eq!((&out, &off), (&saved_out, &saved_off));
+        assert!(!is_anchors_materialized(&cold), "{label}: oob stays lazy");
+
+        // Large selection falls back to materialized AnchorTable and matches full decode
+        let large_rows: Vec<u32> = (0..1024u32).map(|k| k * 3 + 1).collect();
+        let large_mask = build_mask(row_count, &large_rows);
+        cold.decode()
+            .mask(&large_mask, &mut out, &mut off)
+            .expect("large mask");
+        assert!(
+            is_anchors_materialized(&cold),
+            "{label}: large selection materializes"
+        );
+        assert_matches_rows(&all_bytes, &all_offsets, &large_rows, &out, &off, label);
+    }
+
+    #[test]
+    fn sparse_whole_dictionary_mask_and_indices_stay_unmaterialized_across_encodings() {
+        for (label, wire) in build_sparse_whole_dict_variants() {
+            verify_sparse_whole_dict_variant(label, &wire);
+        }
     }
 }

@@ -801,17 +801,14 @@ fn truncation_at_every_offset_never_panics() {
     let wires = sample_wires(128);
     assert!(wires.iter().any(|(_, _, seed)| seed.is_some()));
     for (name, wire, seed) in wires {
-        assert!(
-            FrseBlock::from_bytes(&wire, &ReadOptions::new().with_optional_seed(seed.as_ref()))
-                .is_ok()
-        );
+        let mut opts = ReadOptions::new();
+        if let Some(seed) = seed.as_ref() {
+            opts = opts.with_seed(seed);
+        }
+        assert!(FrseBlock::from_bytes(&wire, &opts).is_ok());
         for cut in 0..wire.len() {
             assert!(
-                FrseBlock::from_bytes(
-                    &wire[..cut],
-                    &ReadOptions::new().with_optional_seed(seed.as_ref())
-                )
-                .is_err(),
+                FrseBlock::from_bytes(&wire[..cut], &opts).is_err(),
                 "truncated wire at {cut}/{} for {name} must fail",
                 wire.len()
             );
@@ -832,6 +829,10 @@ fn mutated_wire_bytes_never_panic_on_decode_or_query() {
     };
 
     for (_, wire, seed) in sample_wires(96) {
+        let mut opts = ReadOptions::new();
+        if let Some(seed) = seed.as_ref() {
+            opts = opts.with_seed(seed);
+        }
         // Single-byte mutations across header, metadata, and payload.
         for trial in 0..120 {
             let mut mutated = wire.clone();
@@ -843,10 +844,7 @@ fn mutated_wire_bytes_never_panic_on_decode_or_query() {
             let delta = ((next_u64() & 0xFE) as u8) | 1;
             mutated[pos] ^= delta;
 
-            if let Ok(block) = FrseBlock::from_bytes(
-                &mutated,
-                &ReadOptions::new().with_optional_seed(seed.as_ref()),
-            ) {
+            if let Ok(block) = FrseBlock::from_bytes(&mutated, &opts) {
                 assert_eq!(block.compressed_bytes(), block.to_bytes().len() as u64);
                 exercise_block_panic_free(&block);
             }
@@ -980,14 +978,13 @@ fn rejects_non_canonical_continuous_u12_stream() {
 fn rejects_reserved_ext_flags_and_non_canonical_mini_block_alphabet_skeleton() {
     use frse::FrseBlockRef;
 
-    // 1. Reserved ext_flags bits (bits 4..=7, e.g. 0x10..=0x80) must be rejected with
-    //    InvalidHeader, and bits 2..=3 (EXT_ANCHOR_FRONT_CODED / EXT_EXTERNAL_WHOLE_DICT) must be
-    //    rejected on non-WholeDictionary.
+    // 1. Reserved ext_flags bits (bits 3..=7, e.g. 0x08..=0x80) must be rejected with
+    //    InvalidHeader, and bit 2 (EXT_ANCHOR_FRONT_CODED) must be rejected on non-WholeDictionary.
     let valid_wire = FrseCodec::default()
         .encode(&[b"apple", b"zebra"])
         .unwrap()
         .to_bytes();
-    for bit in 4u8..8 {
+    for bit in 3u8..8 {
         let mut corrupted = valid_wire.clone();
         corrupted[6] |= 1u8 << bit;
         assert_eq!(
@@ -1001,18 +998,16 @@ fn rejects_reserved_ext_flags_and_non_canonical_mini_block_alphabet_skeleton() {
             "FrseBlockRef must reject reserved ext_flags bit {bit}"
         );
     }
-    for flag in [0x04u8, 0x08u8] {
-        let mut bad_flag = valid_wire.clone();
-        bad_flag[6] |= flag;
-        assert!(matches!(
-            FrseBlock::from_bytes(&bad_flag, &ReadOptions::default()),
-            Err(CodecError::CorruptBlock { .. })
-        ));
-        assert!(matches!(
-            FrseBlockRef::from_bytes_trusted(&bad_flag, &ReadOptions::default()),
-            Err(CodecError::CorruptBlock { .. })
-        ));
-    }
+    let mut bad_flag = valid_wire.clone();
+    bad_flag[6] |= 0x04;
+    assert!(matches!(
+        FrseBlock::from_bytes(&bad_flag, &ReadOptions::default()),
+        Err(CodecError::CorruptBlock { .. })
+    ));
+    assert!(matches!(
+        FrseBlockRef::from_bytes_trusted(&bad_flag, &ReadOptions::default()),
+        Err(CodecError::CorruptBlock { .. })
+    ));
 
     // 2. Non-zero trailing padding bits in a partial packed MiniBlockIds group.
     let mut mini_block_wire = Vec::new();

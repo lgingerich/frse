@@ -13,11 +13,12 @@ fn layouts() -> Vec<(&'static str, FrseBlock)> {
     let codec = FrseCodec::default();
     let encode = |rows: &[String], validity: Option<&[u8]>| {
         let refs: Vec<&[u8]> = rows.iter().map(String::as_bytes).collect();
+        let mut input = frse::EncodeInput::slices(&refs);
+        if let Some(validity) = validity {
+            input = input.with_validity(validity);
+        }
         codec
-            .encode_with(
-                frse::EncodeInput::slices(&refs).with_optional_validity(validity),
-                frse::EncodeOptions::new(),
-            )
+            .encode_with(input, frse::EncodeOptions::new())
             .unwrap()
     };
     let constant: Vec<String> = (0..NUM_ROWS).map(|_| "hello".to_owned()).collect();

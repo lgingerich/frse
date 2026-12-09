@@ -1027,11 +1027,11 @@ fn decode_mask_four_quarter_indices_and_dense_predicate_across_layouts() {
             ("sparse", Some(sparse_mask.as_slice())),
             ("empty", Some(empty_mask.as_slice())),
         ] {
-            block
-                .filter()
-                .with_optional_selection_mask(mask_opt)
-                .predicate(pred, &mut got_bitmap)
-                .unwrap();
+            let mut filter = block.filter();
+            if let Some(mask) = mask_opt {
+                filter = filter.with_selection_mask(mask);
+            }
+            filter.predicate(pred, &mut got_bitmap).unwrap();
             let mut expected_bitmap = vec![0u64; word_count];
             for (row_idx, row_opt) in expected.iter().enumerate() {
                 let selected =

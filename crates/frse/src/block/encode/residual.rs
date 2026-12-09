@@ -217,7 +217,6 @@ impl FrseBlock {
                 total_raw_bytes: narrow(total_raw_bytes),
                 symbol_table,
                 external_seed_fingerprint,
-                external_whole_dict_fingerprint: None,
                 data: BlockData::Framed {
                     prefix: None,
                     row_out_offsets,

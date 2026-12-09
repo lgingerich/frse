@@ -20,7 +20,6 @@ mod decode;
 mod encode;
 mod query;
 mod radix_residual;
-mod shared_dict;
 mod views;
 mod wire;
 
@@ -35,7 +34,6 @@ use std::sync::{Arc, OnceLock};
 pub use block_ref::FrseBlockRef;
 pub use encode::ColumnEncoder;
 pub use query::InSet;
-pub use shared_dict::SharedWholeDictionary;
 pub use views::{AsciiCiBlockFilter, BlockDecoder, BlockFilter, BlockPruner, RowQueries};
 pub use wire::{ReadOptions, verify_block_checksum};
 
@@ -73,20 +71,13 @@ pub(super) const EXT_HAS_CHECKSUM: u8 = 0x02;
 /// `ext_flags` bit 2: `WholeDictionary` `AnchorTable` wire payload is front-coded (`lcp_lens` +
 /// adjacent-prefix-stripped suffixes, optionally `SymbolTable`-compressed).
 pub(super) const EXT_ANCHOR_FRONT_CODED: u8 = 0x04;
-/// `ext_flags` bit 3: `WholeDictionary` `AnchorTable` is supplied externally via a
-/// [`SharedWholeDictionary`] rather than serialized inline.
-pub(super) const EXT_EXTERNAL_WHOLE_DICT: u8 = 0x08;
-pub(super) const EXT_KNOWN_MASK: u8 =
-    EXT_HAS_NULLS | EXT_HAS_CHECKSUM | EXT_ANCHOR_FRONT_CODED | EXT_EXTERNAL_WHOLE_DICT;
+pub(super) const EXT_KNOWN_MASK: u8 = EXT_HAS_NULLS | EXT_HAS_CHECKSUM | EXT_ANCHOR_FRONT_CODED;
 
 const _: () = assert!(WIRE_HEADER_BYTES == 11);
 const _: () = assert!(WIRE_CHECKSUM_BYTES == 4);
 const _: () = assert!(WIRE_CHECKSUMMED_BYTES_MIN == WIRE_HEADER_BYTES + WIRE_CHECKSUM_BYTES);
 const _: () = assert!((EXT_HAS_NULLS & EXT_HAS_CHECKSUM) == 0);
 const _: () = assert!(((EXT_HAS_NULLS | EXT_HAS_CHECKSUM) & EXT_ANCHOR_FRONT_CODED) == 0);
-const _: () = assert!(
-    ((EXT_HAS_NULLS | EXT_HAS_CHECKSUM | EXT_ANCHOR_FRONT_CODED) & EXT_EXTERNAL_WHOLE_DICT) == 0
-);
 
 /// Rows per `Stride8Prefix` anchor group: row `r` uses anchor `r >> STRIDE8_ROW_SHIFT`.
 const STRIDE8_ROWS: usize = 8;
@@ -200,16 +191,6 @@ impl<'a> EncodeInput<'a> {
         self.validity_bit_offset = bit_offset;
         self
     }
-
-    /// Attach an optional Arrow-compatible LSB-first validity bitmap (`None` or all-1s encodes
-    /// with zero nullability overhead).
-    #[inline]
-    #[must_use]
-    pub const fn with_optional_validity(mut self, validity: Option<&'a [u8]>) -> Self {
-        self.validity = validity;
-        self.validity_bit_offset = 0;
-        self
-    }
 }
 
 impl FrseCodec {
@@ -277,43 +258,6 @@ impl FrseCodec {
             },
         }
     }
-
-    /// Attempt to encode `input` as a `WholeDictionary` block referencing an external
-    /// [`SharedWholeDictionary`] (writing zero anchor-table bytes on the wire).
-    ///
-    /// Returns `Ok(Some(block))` when every valid row in `input` is present in `dict` (and, if
-    /// `input` contains `NULL` rows alongside valid rows, `dict` contains the empty anchor `""`).
-    /// Returns `Ok(None)` immediately on the first unseen value so the caller can fall back to
-    /// self-contained encoding.
-    ///
-    /// # Errors
-    /// Returns [`CodecError::InvalidInput`] or [`CodecError::LimitExceeded`] if `input` violates
-    /// structural or block-capacity preconditions.
-    pub fn try_encode_with_shared_dictionary(
-        &self,
-        input: EncodeInput<'_>,
-        dict: &SharedWholeDictionary,
-    ) -> Result<Option<FrseBlock>, CodecError> {
-        FrseBlock::try_encode_with_shared_dictionary(input, dict, &self.config)
-    }
-
-    /// Encode `input` against `dict` when every valid row is covered, falling back automatically
-    /// to [`Self::encode_with`] (self-contained block) if any row is unseen.
-    ///
-    /// # Errors
-    /// Returns [`CodecError::InvalidInput`] or [`CodecError::LimitExceeded`] if `input` violates
-    /// structural or block-capacity preconditions.
-    pub fn encode_with_shared_dictionary(
-        &self,
-        input: EncodeInput<'_>,
-        dict: &SharedWholeDictionary,
-        options: EncodeOptions<'_>,
-    ) -> Result<FrseBlock, CodecError> {
-        if let Some(block) = self.try_encode_with_shared_dictionary(input, dict)? {
-            return Ok(block);
-        }
-        self.encode_with(input, options)
-    }
 }
 
 /// A self-describing compressed columnar string block (core API).
@@ -357,9 +301,6 @@ pub struct FrseBlock {
     /// If `Some(fingerprint)`, `symbol_table` is supplied externally via a [`SeedDictionary`]
     /// matching `fingerprint`.
     pub(super) external_seed_fingerprint: Option<u128>,
-    /// If `Some(fingerprint)`, `BlockData::WholeDictionary::anchors` is supplied externally via a
-    /// [`SharedWholeDictionary`] matching `fingerprint` (`EXT_EXTERNAL_WHOLE_DICT`).
-    pub(super) external_whole_dict_fingerprint: Option<u128>,
     pub(super) data: BlockData,
     /// Lazily cached exact serialized wire byte count (`== self.to_bytes().len()`).
     pub(super) wire_len: OnceLock<u64>,
@@ -384,7 +325,6 @@ impl Clone for FrseBlock {
             zone_map,
             symbol_table: self.symbol_table.clone(),
             external_seed_fingerprint: self.external_seed_fingerprint,
-            external_whole_dict_fingerprint: self.external_whole_dict_fingerprint,
             data: self.data.clone(),
             wire_len,
         }
@@ -576,22 +516,6 @@ impl FrseBlock {
         self.external_seed_fingerprint
     }
 
-    /// Returns `true` if this `WholeDictionary` block omits its anchor table on the wire because
-    /// it references a shared external [`SharedWholeDictionary`].
-    #[inline]
-    #[must_use]
-    pub const fn uses_external_whole_dictionary(&self) -> bool {
-        self.external_whole_dict_fingerprint.is_some()
-    }
-
-    /// External [`SharedWholeDictionary`] 128-bit fingerprint if this block uses an external
-    /// whole dictionary.
-    #[inline]
-    #[must_use]
-    pub const fn external_whole_dictionary_fingerprint(&self) -> Option<u128> {
-        self.external_whole_dict_fingerprint
-    }
-
     /// Number of dictionary entries when this block uses [`AnchorMode::WholeDictionary`], without
     /// materializing deferred anchors.
     #[inline]
@@ -717,27 +641,11 @@ impl<'a> EncodeOptions<'a> {
         self
     }
 
-    /// Optionally reuse a pretrained column-level [`SeedDictionary`].
-    #[inline]
-    #[must_use]
-    pub const fn with_optional_seed(mut self, seed: Option<&'a SeedDictionary>) -> Self {
-        self.seed = seed;
-        self
-    }
-
     /// Train symbols in a caller-owned [`CodecScratch`] instead of thread-local storage.
     #[inline]
     #[must_use]
     pub const fn with_scratch(mut self, scratch: &'a mut CodecScratch) -> Self {
         self.scratch = Some(scratch);
-        self
-    }
-
-    /// Optionally train symbols in a caller-owned [`CodecScratch`] instead of thread-local storage.
-    #[inline]
-    #[must_use]
-    pub const fn with_optional_scratch(mut self, scratch: Option<&'a mut CodecScratch>) -> Self {
-        self.scratch = scratch;
         self
     }
 }
@@ -1331,16 +1239,12 @@ impl Clone for LazyAnchorTable {
 
 impl LazyAnchorTable {
     pub(super) fn from_eager(table: AnchorTable<Sorted>) -> Self {
-        Self::from_shared(Arc::new(table))
-    }
-
-    pub(super) fn from_shared(table: Arc<AnchorTable<Sorted>>) -> Self {
         let count = table.count();
         let first_anchor_is_empty = count > 0 && table.len_of(0) == 0;
         Self {
             anchor_count: narrow(count),
             first_anchor_is_empty,
-            materialized: OnceLock::from(table),
+            materialized: OnceLock::from(Arc::new(table)),
             deferred: None,
         }
     }
@@ -1391,17 +1295,24 @@ impl LazyAnchorTable {
             .map(|deferred| deferred.wire_bytes.as_ref())
     }
 
+    /// Borrow the already-materialized [`AnchorTable<Sorted>`] without decoding deferred wire
+    /// bytes.
+    #[inline(always)]
+    pub(super) fn get_if_materialized(&self) -> Option<&AnchorTable<Sorted>> {
+        self.materialized.get().map(Arc::as_ref)
+    }
+
+    /// Borrow the deferred wire payload when this table was lazily loaded.
+    #[inline(always)]
+    pub(super) fn deferred_wire(&self) -> Option<&DeferredAnchorWire> {
+        self.deferred.as_ref()
+    }
+
     /// Borrow the materialized [`AnchorTable<Sorted>`], decoding deferred wire bytes once on
     /// demand.
     #[inline]
     pub(super) fn get(&self) -> &AnchorTable<Sorted> {
         self.get_arc_ref().as_ref()
-    }
-
-    /// Clone the `Arc<AnchorTable<Sorted>>`, decoding deferred wire bytes once on demand.
-    #[inline]
-    pub(super) fn get_arc(&self) -> Arc<AnchorTable<Sorted>> {
-        Arc::clone(self.get_arc_ref())
     }
 
     #[inline]
