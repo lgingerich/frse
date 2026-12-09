@@ -205,18 +205,23 @@ impl<'a> ActiveRows<'a> {
         (0..word_count).all(|word_index| self.word(word_index) == 0)
     }
 
-    /// Count active rows across the block (`O(row_count / 64)`).
+    /// Count active rows up to `limit`, returning `Some(count)` when `count <= limit` and
+    /// short-circuiting with `None` as soon as the running count exceeds `limit`.
     #[inline]
-    pub(crate) fn count_ones(self) -> usize {
+    pub(crate) fn count_ones_up_to(self, limit: usize) -> Option<usize> {
         if !self.is_masked() {
-            return self.row_count();
+            let count = self.row_count();
+            return (count <= limit).then_some(count);
         }
         let word_count = self.row_count().div_ceil(BITMAP_WORD_BITS);
         let mut total = 0usize;
         for word_index in 0..word_count {
             total += self.word(word_index).count_ones() as usize;
+            if total > limit {
+                return None;
+            }
         }
-        total
+        Some(total)
     }
 
     /// Iterate every active row index with 64-row word skipping.
@@ -826,5 +831,50 @@ mod tests {
             normalize_validity_at(Some(&raw), u64::MAX, 1),
             Err(CodecError::InvalidInput { .. })
         ));
+    }
+
+    #[test]
+    fn active_rows_count_ones_up_to_matches_exact_count_and_short_circuits() {
+        for n in [0u32, 1, 7, 63, 64, 65, 130] {
+            let unmasked = ActiveRows::new(None, None, n).expect("valid");
+            let nu = n as usize;
+            assert_eq!(unmasked.count_ones_up_to(nu), Some(nu));
+            if nu > 0 {
+                assert_eq!(unmasked.count_ones_up_to(nu - 1), None);
+            }
+            assert_eq!(unmasked.count_ones_up_to(nu + 5), Some(nu));
+
+            let words = nu.div_ceil(BITMAP_WORD_BITS);
+            let mut mask = vec![0u64; words];
+            let mut val_bits = vec![true; nu];
+            let mut expected = 0usize;
+            for i in 0..nu {
+                if i % 5 == 0 {
+                    val_bits[i] = false;
+                }
+                if i % 3 == 0 {
+                    mask[i >> BITMAP_WORD_SHIFT] |= 1u64 << (i & BITMAP_WORD_MASK);
+                    if val_bits[i] {
+                        expected += 1;
+                    }
+                }
+            }
+            // Add trailing garbage bits past `n` in the last mask word to ensure tail masking.
+            if let Some(last) = mask.last_mut()
+                && (nu & BITMAP_WORD_MASK) != 0
+            {
+                *last |= !word_tail_mask(nu & BITMAP_WORD_MASK);
+            }
+            let val = build_bitmap(&val_bits);
+            let masked = ActiveRows::new(Some(&mask), Some(&val), n).expect("valid");
+            assert_eq!(masked.count_ones_up_to(expected), Some(expected));
+            assert_eq!(masked.count_ones_up_to(expected + 1), Some(expected));
+            if expected > 0 {
+                assert_eq!(masked.count_ones_up_to(expected - 1), None);
+                assert_eq!(masked.count_ones_up_to(0), None);
+            } else {
+                assert_eq!(masked.count_ones_up_to(0), Some(0));
+            }
+        }
     }
 }

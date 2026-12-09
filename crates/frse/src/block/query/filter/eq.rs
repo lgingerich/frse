@@ -618,6 +618,10 @@ impl FrseBlock {
         if let Some(prefix_frame) = prefix
             && let PrefixIndex::Dictionary { row_anchors } = &prefix_frame.index
             && in_set.needles.len() <= 64
+            && !(active_rows.is_masked()
+                && active_rows
+                    .count_ones_up_to(prefix_frame.anchors.count() / 2)
+                    .is_some())
         {
             self.filter_in_prefix_dictionary(
                 (prefix_frame, row_anchors),
@@ -681,31 +685,19 @@ impl FrseBlock {
     ) {
         let NeedleLenBounds { has_empty, .. } = in_set.len_bounds;
         let len_range = in_set.len_bounds.len_range();
-        if self.try_filter_framed_batched(
+        self.filter_framed_rows(
             row_out_offsets,
             active_rows,
             output_bitmap,
-            |_, decoded| {
-                len_range.contains(&decoded.len())
-                    && if decoded.is_empty() {
-                        has_empty
-                    } else {
-                        in_set.lookup.contains(decoded)
-                    }
+            |len| len_range.contains(&len),
+            |decoded| {
+                if decoded.is_empty() {
+                    has_empty
+                } else {
+                    in_set.lookup.contains(decoded)
+                }
             },
-        ) {
-            return;
-        }
-        active_rows.filter_into(output_bitmap, |row_index| {
-            let row_byte_len = row_len(row_out_offsets, row_index);
-            if !len_range.contains(&row_byte_len) {
-                return false;
-            }
-            if row_byte_len == 0 {
-                return has_empty;
-            }
-            self.with_decoded_valid_row(row_index, |decoded| in_set.lookup.contains(decoded))
-        });
+        );
     }
 
     fn filter_in_direct_symbol(
@@ -877,6 +869,14 @@ fn filter_in_whole_dictionary(
             && needle_count.saturating_mul(anchor_count.ilog2() as usize + 1) < anchor_count
     };
     if use_binary_search {
+        if active_rows.is_masked() && active_rows.count_ones_up_to(needle_count).is_some() {
+            active_rows.filter_into(output_bitmap, |row_index| {
+                in_set
+                    .lookup
+                    .contains(anchors.slice(ids.get(row_index) as usize))
+            });
+            return;
+        }
         filter_in_whole_dictionary_binary_search(
             anchors,
             ids,

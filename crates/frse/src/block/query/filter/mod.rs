@@ -270,11 +270,11 @@ impl FrseBlock {
             BlockData::Framed {
                 row_out_offsets, ..
             } => {
-                self.filter_predicate_framed(
+                self.filter_framed_rows(
                     row_out_offsets,
                     active_rows,
-                    min_len,
                     output_bitmap,
+                    |len| len >= min_len,
                     predicate,
                 );
             }
@@ -302,20 +302,20 @@ impl FrseBlock {
             );
             return true;
         }
-        let active_count = active_rows.count_ones();
-        if active_count == 0 {
-            return true;
+        let sparse_limit = (self.row_count as usize).saturating_sub(1) / 4;
+        match active_rows.count_ones_up_to(sparse_limit) {
+            Some(0) => true,
+            Some(_) => false,
+            None => {
+                self.filter_framed_batched_loop::<true>(
+                    row_out_offsets,
+                    active_rows,
+                    output_bitmap,
+                    matches_row,
+                );
+                true
+            }
         }
-        if active_count * 4 >= self.row_count as usize {
-            self.filter_framed_batched_loop::<true>(
-                row_out_offsets,
-                active_rows,
-                output_bitmap,
-                matches_row,
-            );
-            return true;
-        }
-        false
     }
 
     #[inline(always)]
@@ -355,38 +355,55 @@ impl FrseBlock {
         }
     }
 
-    /// Evaluate a generic predicate over a `Framed` block: uses L1-batched SIMD range decoding
-    /// when at least 25% of rows are active, and O(1) per-row decoding for sparse selections.
-    fn filter_predicate_framed(
+    /// Evaluate a row predicate over a `Framed` block: uses L1-batched SIMD range decoding when
+    /// `active_rows` is dense (`!is_masked()` or at least 25% active), and `O(1)` per-row decoding
+    /// with `len_ok(row_len)` pre-filtering when sparse.
+    #[inline]
+    pub(super) fn filter_framed_rows(
         &self,
         row_out_offsets: &[u32],
         active_rows: ActiveRows<'_>,
-        min_len: usize,
         output_bitmap: &mut [u64],
+        mut len_ok: impl FnMut(usize) -> bool,
         mut predicate: impl FnMut(&[u8]) -> bool,
     ) {
         if self.try_filter_framed_batched(
             row_out_offsets,
             active_rows,
             output_bitmap,
-            |_, decoded| decoded.len() >= min_len && predicate(decoded),
+            |_, decoded| len_ok(decoded.len()) && predicate(decoded),
         ) {
             return;
         }
-        active_rows.for_each(|row_index| {
+        self.filter_framed_rows_sparse(
+            row_out_offsets,
+            active_rows,
+            output_bitmap,
+            len_ok,
+            predicate,
+        );
+    }
+
+    /// Evaluate a row predicate over sparse active rows of a `Framed` block via `O(1)` per-row
+    /// decoding with `len_ok(row_len)` pre-filtering.
+    #[inline]
+    pub(super) fn filter_framed_rows_sparse(
+        &self,
+        row_out_offsets: &[u32],
+        active_rows: ActiveRows<'_>,
+        output_bitmap: &mut [u64],
+        mut len_ok: impl FnMut(usize) -> bool,
+        mut predicate: impl FnMut(&[u8]) -> bool,
+    ) {
+        active_rows.filter_into(output_bitmap, |row_index| {
             let row_byte_len = row_len(row_out_offsets, row_index);
-            if row_byte_len < min_len {
-                return;
+            if !len_ok(row_byte_len) {
+                return false;
             }
             if row_byte_len == 0 {
-                if predicate(b"") {
-                    set_bit(output_bitmap, row_index);
-                }
-                return;
+                return predicate(b"");
             }
-            if self.with_decoded_valid_row(row_index, |decoded| predicate(decoded)) {
-                set_bit(output_bitmap, row_index);
-            }
+            self.with_decoded_valid_row(row_index, &mut predicate)
         });
     }
 }
@@ -510,5 +527,240 @@ mod tests {
         check(&mut bm, &|o| ci.eq(b"~nope", o), &zero);
         check(&mut bm, &|o| ci.starts_with(b"~nope", o), &zero);
         check(&mut bm, &|o| ci.ends_with(b"nope~", o), &zero);
+    }
+
+    struct FilterProbe<'a> {
+        eq: &'a [u8],
+        lt: &'a [u8],
+        pfx: &'a [u8],
+        sfx: &'a [u8],
+        sub: &'a [u8],
+        in_needles: &'a [&'a [u8]],
+    }
+
+    fn assert_masked_matches_unmasked(
+        block: &FrseBlock,
+        masks: &[Vec<u64>],
+        probe: &FilterProbe<'_>,
+    ) {
+        let in_set = InSet::new(probe.in_needles);
+        let run_op = |op: usize, m: Option<&[u64]>, o: &mut Vec<u64>| {
+            let f = block.filter().with_optional_selection_mask(m);
+            match op {
+                0 => f.eq(probe.eq, o),
+                1 => f.lt(probe.lt, o),
+                2 => f.starts_with(probe.pfx, o),
+                3 => f.ends_with(probe.sfx, o),
+                4 => f.contains(probe.sub, o),
+                5 => f.ignore_ascii_case().contains(probe.sub, o),
+                6 => f.ignore_ascii_case().eq(probe.eq, o),
+                7 => f.in_set(&in_set, o),
+                _ => f.predicate(|r| r.len() >= probe.pfx.len() && r.ends_with(probe.sfx), o),
+            }
+            .expect("filter");
+        };
+        let (mut unmasked, mut masked) = (Vec::new(), Vec::new());
+        for op in 0..9 {
+            run_op(op, None, &mut unmasked);
+            for mask in masks {
+                run_op(op, Some(mask), &mut masked);
+                let want: Vec<u64> = unmasked.iter().zip(mask).map(|(&u, &m)| u & m).collect();
+                assert_eq!(
+                    masked,
+                    want,
+                    "mismatch op={op} for {:?}/{:?}",
+                    block.anchor_mode(),
+                    block.residual_mode()
+                );
+            }
+        }
+    }
+
+    fn test_masks(n: usize) -> Vec<Vec<u64>> {
+        let w = n.div_ceil(64);
+        let mut one_first = vec![0u64; w];
+        one_first[0] = 1;
+        let mut one_last = vec![0u64; w];
+        one_last[(n - 1) / 64] = 1u64 << ((n - 1) % 64);
+        let mut sparse = vec![0u64; w];
+        for i in (1..n).step_by(73) {
+            sparse[i / 64] |= 1u64 << (i % 64);
+        }
+        let mut dense = vec![0u64; w];
+        for i in 0..n {
+            if i % 2 == 0 {
+                dense[i / 64] |= 1u64 << (i % 64);
+            }
+        }
+        vec![vec![0u64; w], one_first, one_last, sparse, dense]
+    }
+
+    #[test]
+    fn cardinality_aware_filters_match_unmasked_whole_dict_and_direct_radix() {
+        for (distinct, n) in [(64usize, 515usize), (320, 1283)] {
+            let rows: Vec<Option<Vec<u8>>> = (0..n)
+                .map(|i| {
+                    (i % 23 != 0).then(|| {
+                        let d = i % distinct;
+                        format!(
+                            "svc://realm-{}/node-{d:04}/Token-{:02}-{}",
+                            d % 7,
+                            d % 17,
+                            "x".repeat(d % 5)
+                        )
+                        .into_bytes()
+                    })
+                })
+                .collect();
+            let block = encode_opt(&rows);
+            assert_eq!(block.anchor_mode(), AnchorMode::WholeDictionary);
+            assert_masked_matches_unmasked(
+                &block,
+                &test_masks(n),
+                &FilterProbe {
+                    eq: b"SVC://REALM-1/NODE-0001/TOKEN-01-X",
+                    lt: b"svc://realm-3/node-0100",
+                    pfx: b"svc://realm-2/",
+                    sfx: b"Token-05-",
+                    sub: b"node-001",
+                    in_needles: &[
+                        b"svc://realm-1/node-0001/Token-01-x",
+                        b"svc://realm-3/node-0010/Token-10-",
+                        b"missing",
+                    ],
+                },
+            );
+        }
+
+        let n = 259;
+        let hex_rows: Vec<Option<Vec<u8>>> = (0..n)
+            .map(|i| {
+                (i % 13 != 0).then(|| {
+                    let h = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                    let extra = if i % 2 == 0 { "cafe" } else { "" };
+                    format!("{h:016x}deadbeef{extra}").into_bytes()
+                })
+            })
+            .collect();
+        let b_hex = encode_opt(&hex_rows);
+        assert_eq!(
+            (b_hex.anchor_mode(), b_hex.residual_mode()),
+            (AnchorMode::Direct, ResidualMode::Nibble16)
+        );
+        let hex_row_5 = hex_rows[5].as_deref().expect("non-null");
+        let hex_row_5_upper: Vec<u8> = hex_row_5.iter().map(u8::to_ascii_uppercase).collect();
+        assert_masked_matches_unmasked(
+            &b_hex,
+            &test_masks(n),
+            &FilterProbe {
+                eq: &hex_row_5_upper,
+                lt: b"8000000000000000",
+                pfx: &hex_row_5[..4],
+                sfx: b"cafe",
+                sub: b"DEADBEEF",
+                in_needles: &[hex_row_5, hex_rows[10].as_deref().expect("non-null")],
+            },
+        );
+    }
+
+    #[test]
+    fn cardinality_aware_filters_match_unmasked_stride8() {
+        let n = 259;
+        let s8_sym: Vec<Option<Vec<u8>>> = (0..n)
+            .map(|i| {
+                (i % 19 != 0).then(|| {
+                    format!(
+                        "https://service-{:02}.Example.Com/path/v1/Item-{i:04}/Detail-Token-{}",
+                        i / 8,
+                        i % 13
+                    )
+                    .into_bytes()
+                })
+            })
+            .collect();
+        let b_s8_sym = encode_opt(&s8_sym);
+        assert_eq!(
+            (b_s8_sym.anchor_mode(), b_s8_sym.residual_mode()),
+            (AnchorMode::Stride8Prefix, ResidualMode::Symbol)
+        );
+        assert_masked_matches_unmasked(
+            &b_s8_sym,
+            &test_masks(n),
+            &FilterProbe {
+                eq: b"https://service-02.example.com/path/v1/item-0016/detail-token-3",
+                lt: b"https://service-10.Example.Com/",
+                pfx: b"https://service-03.",
+                sfx: b"Detail-Token-4",
+                sub: b"EXAMPLE.COM/path",
+                in_needles: &[
+                    b"https://service-02.Example.Com/path/v1/Item-0016/Detail-Token-3",
+                    b"https://service-05.Example.Com/path/v1/Item-0040/Detail-Token-1",
+                ],
+            },
+        );
+
+        let s8_raw: Vec<Option<Vec<u8>>> = (0..n)
+            .map(|i| {
+                (i % 21 != 0).then(|| {
+                    let mut row = format!("https://raw-{:02}.Example.Com/p/", i / 8).into_bytes();
+                    row.push(u8::try_from((i * 73 + 11) % 256).expect("u8"));
+                    row.push(u8::try_from((i * 137 + 5) % 256).expect("u8"));
+                    row.push(b'Z');
+                    row
+                })
+            })
+            .collect();
+        let b_s8_raw = encode_opt(&s8_raw);
+        assert_eq!(
+            (b_s8_raw.anchor_mode(), b_s8_raw.residual_mode()),
+            (AnchorMode::Stride8Prefix, ResidualMode::Raw)
+        );
+        let raw_row_2 = s8_raw[2].as_deref().expect("non-null");
+        assert_masked_matches_unmasked(
+            &b_s8_raw,
+            &test_masks(n),
+            &FilterProbe {
+                eq: raw_row_2,
+                lt: b"https://raw-10.Example.Com/",
+                pfx: b"https://raw-03.",
+                sfx: b"Z",
+                sub: b"EXAMPLE.COM/p/",
+                in_needles: &[raw_row_2, b"missing"],
+            },
+        );
+    }
+
+    #[test]
+    fn cardinality_aware_filters_match_unmasked_prefix_dict() {
+        let n = 259;
+        let pdict: Vec<Option<Vec<u8>>> = (0..n)
+            .map(|i| {
+                (i % 17 != 0).then(|| {
+                    let p = if i % 2 == 0 {
+                        "https://Alpha.Example.Com/v1/users/"
+                    } else {
+                        "https://Beta.Example.Com/v2/orders/"
+                    };
+                    format!("{p}item-{i:04}/Suffix-{:02}", i % 9).into_bytes()
+                })
+            })
+            .collect();
+        let b_pdict = encode_opt(&pdict);
+        assert_eq!(b_pdict.anchor_mode(), AnchorMode::PrefixDictionary);
+        assert_masked_matches_unmasked(
+            &b_pdict,
+            &test_masks(n),
+            &FilterProbe {
+                eq: b"https://alpha.example.com/v1/users/item-0002/suffix-02",
+                lt: b"https://Beta.Example.Com/v2/orders/item-0100",
+                pfx: b"https://Alpha.Example.Com/",
+                sfx: b"Suffix-03",
+                sub: b"users/item-00",
+                in_needles: &[
+                    b"https://Alpha.Example.Com/v1/users/item-0002/Suffix-02",
+                    b"https://Beta.Example.Com/v2/orders/item-0003/Suffix-03",
+                ],
+            },
+        );
     }
 }

@@ -260,7 +260,7 @@ impl MiniBlockIds {
     }
 
     #[inline(always)]
-    fn read_packed_lane(&self, group_index: usize, packed_lane: usize) -> u32 {
+    pub(crate) fn read_packed_lane(&self, group_index: usize, packed_lane: usize) -> u32 {
         let width = usize::from(self.bit_width);
         if width == 8 {
             return u32::from(

@@ -12,6 +12,18 @@ use crate::util::bytes::SimdSubstringScanner;
 use crate::util::narrow;
 use crate::util::scratch::with_query_scratch;
 
+/// Maximum active lanes in a `GroupKind::Packed` 64-row group to probe via direct lane reads
+/// instead of unpacking all 64 IDs.
+const PACKED_GROUP_SPARSE_LANES_MAX: u32 = 8;
+
+/// True when `active_rows` is masked and sparse enough (`active_count <= anchor_count / 2`) that
+/// evaluating the predicate directly on active rows beats scanning all `anchor_count` dictionary
+/// entries and broadcasting.
+#[inline]
+fn use_sparse_whole_dictionary_rows(active_rows: ActiveRows<'_>, anchor_count: usize) -> bool {
+    active_rows.is_masked() && active_rows.count_ones_up_to(anchor_count / 2).is_some()
+}
+
 /// Active-row lanes of 64-row group `group_index`, which holds `count` rows: every row when no
 /// selection mask or validity bitmap applies, else the mask word, with `None` for a group that has
 /// no active row (so the caller skips it).
@@ -63,6 +75,7 @@ fn scan_whole_dictionary_groups<M: WholeDictionaryMatcher>(
     matcher: &M,
 ) {
     let row_count = active_rows.row_count();
+    let is_masked = active_rows.is_masked();
     let mut group_ids = [0u32; MINI_BLOCK_ROWS];
     for (group_index, out_word) in output_bitmap.iter_mut().enumerate().take(ids.group_count()) {
         let count = group_row_count(row_count, group_index);
@@ -97,8 +110,21 @@ fn scan_whole_dictionary_groups<M: WholeDictionaryMatcher>(
                 *out_word = bits & active_bits;
             }
             GroupKind::Packed => {
-                *out_word =
-                    matcher.match_packed(ids, group_index, count, &mut group_ids) & active_bits;
+                if is_masked && active_bits.count_ones() <= PACKED_GROUP_SPARSE_LANES_MAX {
+                    let mut mask = active_bits;
+                    let mut bits = 0u64;
+                    while mask != 0 {
+                        let lane = mask.trailing_zeros() as usize;
+                        mask &= mask - 1;
+                        if matcher.matches_id(ids.read_packed_lane(group_index, lane)) {
+                            bits |= 1u64 << lane;
+                        }
+                    }
+                    *out_word = bits;
+                } else {
+                    *out_word =
+                        matcher.match_packed(ids, group_index, count, &mut group_ids) & active_bits;
+                }
             }
         }
     }
@@ -688,8 +714,9 @@ fn scan_whole_dictionary_anchor_matches(
     }
 }
 
-/// Evaluate `predicate` once per distinct `WholeDictionary` anchor and broadcast to all 64-row
-/// groups, masking with `selection_mask` and `validity`.
+/// Evaluate `predicate` over a `WholeDictionary` block: directly on active rows when `active_rows`
+/// is sparse (`<= anchor_count / 2`), otherwise once per distinct anchor and broadcast to all
+/// 64-row groups.
 pub(super) fn broadcast_whole_dictionary_hits(
     anchors: &AnchorTable<Sorted>,
     ids: &MiniBlockIds,
@@ -697,10 +724,16 @@ pub(super) fn broadcast_whole_dictionary_hits(
     output_bitmap: &mut [u64],
     mut predicate: impl FnMut(&[u8]) -> bool,
 ) {
+    let anchor_count = anchors.count();
+    if use_sparse_whole_dictionary_rows(active_rows, anchor_count) {
+        active_rows.filter_into(output_bitmap, |row_index| {
+            predicate(anchors.slice(ids.get(row_index) as usize))
+        });
+        return;
+    }
     with_query_scratch(
         |scratch| &scratch.anchor_flag,
         |anchor_matches| {
-            let anchor_count = anchors.count();
             anchor_matches.clear();
             anchor_matches.reserve(anchor_count);
             let mut match_count = 0usize;
@@ -744,11 +777,17 @@ pub(super) fn filter_contains_whole_dictionary<const IGNORE_ASCII_CASE: bool>(
     if anchor_count == 0 || needle_len > anchors.len_max as usize {
         return;
     }
-    let byte_offsets = anchors.byte_offsets.as_slice();
-    let total_bytes = byte_offsets[anchor_count] as usize;
-    let haystack = &anchors.data[..total_bytes];
     dispatch!(Level::new(), simd => {
         let scanner = SimdSubstringScanner::<_, IGNORE_ASCII_CASE>::prepare(simd, needle);
+        if use_sparse_whole_dictionary_rows(active_rows, anchor_count) {
+            active_rows.filter_into(output_bitmap, |row_index| {
+                scanner.find(anchors.slice(ids.get(row_index) as usize)).is_some()
+            });
+            return;
+        }
+        let byte_offsets = anchors.byte_offsets.as_slice();
+        let total_bytes = byte_offsets[anchor_count] as usize;
+        let haystack = &anchors.data[..total_bytes];
         let Some(first_hit) = scanner.find(haystack) else {
             return;
         };

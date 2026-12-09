@@ -11,7 +11,6 @@ use crate::util::bytes::{
     PreparedAsciiCiNeedle, ascii_ends_with_ignore_case, ascii_eq_ignore_case,
     ascii_starts_with_ignore_case,
 };
-use crate::util::scratch::with_query_scratch;
 
 impl FrseBlock {
     /// Vectorized ASCII case-insensitive equality filter (`ILIKE` exact match) with compressed
@@ -79,15 +78,13 @@ impl FrseBlock {
             return Ok(());
         }
         let needle_len = needle.len();
-        active_rows.filter_into(output_bitmap, |row_index| {
-            if row_len(row_out_offsets, row_index) != needle_len {
-                return false;
-            }
-            if needle_len == 0 {
-                return true;
-            }
-            self.with_decoded_valid_row(row_index, |decoded| ascii_eq_ignore_case(decoded, needle))
-        });
+        self.filter_framed_rows(
+            row_out_offsets,
+            active_rows,
+            output_bitmap,
+            |len| len == needle_len,
+            |decoded| ascii_eq_ignore_case(decoded, needle),
+        );
         Ok(())
     }
 
@@ -295,21 +292,15 @@ impl FrseBlock {
             payload,
         } = residuals
         {
-            if !symbol_table.might_contain_bytes_ignore_ascii_case(needle) {
-                return Ok(());
-            }
-            with_query_scratch(
-                |scratch| &scratch.nfa_mask,
-                |nfa_masks| {
-                    filter_contains_direct_symbol_ignore_ascii_case(
-                        SymbolStream::new(symbol_table, token_offsets, payload),
-                        &symbol_table.build_nfa_filter_ignore_ascii_case(needle, nfa_masks),
-                        row_out_offsets,
-                        prepared_needle,
-                        active_rows,
-                        output_bitmap,
-                    );
-                },
+            self.filter_contains_direct_symbol_or_sparse(
+                (
+                    SymbolStream::new(symbol_table, token_offsets, payload),
+                    row_out_offsets,
+                ),
+                prepared_needle,
+                active_rows,
+                output_bitmap,
+                filter_contains_direct_symbol_ignore_ascii_case,
             );
             return Ok(());
         }
