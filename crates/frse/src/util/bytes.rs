@@ -129,7 +129,25 @@ impl Hasher for FastHasher {
 
     #[inline]
     fn write(&mut self, bytes: &[u8]) {
-        let (chunks, rem) = bytes.as_chunks::<8>();
+        let (quads, rest) = bytes.as_chunks::<32>();
+        if !quads.is_empty() {
+            let mut s0 = self.state;
+            let mut s1 = Self::K;
+            let mut s2 = Self::K.wrapping_mul(3);
+            let mut s3 = Self::K.wrapping_mul(5);
+            for quad in quads {
+                let (words, _) = quad.as_chunks::<8>();
+                s0 = (s0.rotate_left(5) ^ u64::from_le_bytes(words[0])).wrapping_mul(Self::K);
+                s1 = (s1.rotate_left(5) ^ u64::from_le_bytes(words[1])).wrapping_mul(Self::K);
+                s2 = (s2.rotate_left(5) ^ u64::from_le_bytes(words[2])).wrapping_mul(Self::K);
+                s3 = (s3.rotate_left(5) ^ u64::from_le_bytes(words[3])).wrapping_mul(Self::K);
+            }
+            self.state = s0;
+            self.mix(s1);
+            self.mix(s2);
+            self.mix(s3);
+        }
+        let (chunks, rem) = rest.as_chunks::<8>();
         for &chunk in chunks {
             self.mix(u64::from_le_bytes(chunk));
         }
