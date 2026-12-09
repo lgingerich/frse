@@ -42,6 +42,11 @@ trait WholeDictionaryMatcher {
     /// match (by the canonical sparse invariant), so exception lanes are not scanned.
     const BASE_MATCH_EXCLUDES_EXCEPTIONS: bool = false;
 
+    /// When `true`, masked `GroupKind::Packed` groups with at most
+    /// [`PACKED_GROUP_SPARSE_LANES_MAX`] active lanes probe individual lanes instead of unpacking
+    /// the group. Disabled for `bit_width == 1`, where a single 64-bit load beats probing.
+    const USE_SPARSE_LANE_PROBE: bool = true;
+
     fn matches_id(&self, id: u32) -> bool;
 
     /// Match a `GroupKind::Packed` group of `count` rows, returning a 64-bit lane mask (need not
@@ -110,7 +115,10 @@ fn scan_whole_dictionary_groups<M: WholeDictionaryMatcher>(
                 *out_word = bits & active_bits;
             }
             GroupKind::Packed => {
-                if is_masked && active_bits.count_ones() <= PACKED_GROUP_SPARSE_LANES_MAX {
+                if M::USE_SPARSE_LANE_PROBE
+                    && is_masked
+                    && active_bits.count_ones() <= PACKED_GROUP_SPARSE_LANES_MAX
+                {
                     let mut mask = active_bits;
                     let mut bits = 0u64;
                     while mask != 0 {
@@ -146,14 +154,21 @@ fn packed_u8_group_simd_mask<S: Simd>(
 }
 
 #[inline(always)]
-fn match_u8_packed_scalar(
+fn match_u8_packed_scalar<const WIDTH: usize>(
     ids: &MiniBlockIds,
     group_index: usize,
     count: usize,
     pred: impl Fn(u8) -> bool,
 ) -> u64 {
+    let mut buf = [0u8; MINI_BLOCK_ROWS];
+    let group_bytes: &[u8] = if WIDTH == 8 {
+        ids.packed_u8_group(group_index, count)
+    } else {
+        ids.unpack_group_u8_const::<WIDTH>(group_index, count, &mut buf);
+        &buf[..count]
+    };
     let mut bits = 0u64;
-    for (lane, &byte) in ids.packed_u8_group(group_index, count).iter().enumerate() {
+    for (lane, &byte) in group_bytes.iter().enumerate() {
         if pred(byte) {
             bits |= 1u64 << lane;
         }
@@ -162,14 +177,20 @@ fn match_u8_packed_scalar(
 }
 
 #[inline(always)]
-fn match_u8_exceptions(
+fn match_u8_exceptions<const WIDTH: usize>(
     ids: &MiniBlockIds,
     group_index: usize,
     exception_mask: u64,
     pred: impl Fn(u8) -> bool,
 ) -> u64 {
     let exception_count = exception_mask.count_ones() as usize;
-    let exception_bytes = ids.packed_u8_group(group_index, exception_count);
+    let mut buf = [0u8; MINI_BLOCK_ROWS];
+    let exception_bytes: &[u8] = if WIDTH == 8 {
+        ids.packed_u8_group(group_index, exception_count)
+    } else {
+        ids.unpack_group_u8_const::<WIDTH>(group_index, exception_count, &mut buf);
+        &buf[..exception_count]
+    };
     let mut bits = 0u64;
     let mut mask = exception_mask;
     let mut exception_index = 0usize;
@@ -226,14 +247,124 @@ fn match_wide_exceptions(
     bits
 }
 
-struct EqU8Matcher<S: Simd> {
+macro_rules! dispatch_u8_width {
+    ($bit_width:expr, $width:ident => $body:expr) => {
+        match $bit_width {
+            2 => {
+                const $width: usize = 2;
+                $body
+            }
+            3 => {
+                const $width: usize = 3;
+                $body
+            }
+            4 => {
+                const $width: usize = 4;
+                $body
+            }
+            5 => {
+                const $width: usize = 5;
+                $body
+            }
+            6 => {
+                const $width: usize = 6;
+                $body
+            }
+            7 => {
+                const $width: usize = 7;
+                $body
+            }
+            8 => {
+                const $width: usize = 8;
+                $body
+            }
+            _ => unreachable!("dispatch_u8_width requires bit_width in 2..=8"),
+        }
+    };
+}
+
+/// 1-bit `WholeDictionary` matcher: each 64-row packed group is one `u64` word (`!word` for id 0,
+/// `word` for id 1), with zero unpacking.
+struct Bit1Matcher {
+    target_id: u32,
+    match_one: bool,
+}
+
+impl WholeDictionaryMatcher for Bit1Matcher {
+    const BASE_MATCH_EXCLUDES_EXCEPTIONS: bool = true;
+    const USE_SPARSE_LANE_PROBE: bool = false;
+
+    #[inline(always)]
+    fn matches_id(&self, id: u32) -> bool {
+        id == self.target_id
+    }
+
+    #[inline(always)]
+    fn match_packed(
+        &self,
+        ids: &MiniBlockIds,
+        group_index: usize,
+        _count: usize,
+        _group_ids: &mut [u32; MINI_BLOCK_ROWS],
+    ) -> u64 {
+        let word = ids.packed_u1_word(group_index);
+        if self.match_one { word } else { !word }
+    }
+
+    #[inline(always)]
+    fn match_sparse_exceptions(
+        &self,
+        ids: &MiniBlockIds,
+        group_index: usize,
+        exception_mask: u64,
+        group_ids: &mut [u32; MINI_BLOCK_ROWS],
+    ) -> u64 {
+        match_wide_exceptions(ids, group_index, exception_mask, group_ids, |id| {
+            id == self.target_id
+        })
+    }
+}
+
+#[inline]
+fn scan_bit1_whole_dictionary(
+    ids: &MiniBlockIds,
+    match_zero: bool,
+    match_one: bool,
+    active_rows: ActiveRows<'_>,
+    output_bitmap: &mut [u64],
+) {
+    match (match_zero, match_one) {
+        (false, false) => {}
+        (true, true) => active_rows.fill(output_bitmap),
+        (false, true) => scan_whole_dictionary_groups(
+            ids,
+            active_rows,
+            output_bitmap,
+            &Bit1Matcher {
+                target_id: 1,
+                match_one: true,
+            },
+        ),
+        (true, false) => scan_whole_dictionary_groups(
+            ids,
+            active_rows,
+            output_bitmap,
+            &Bit1Matcher {
+                target_id: 0,
+                match_one: false,
+            },
+        ),
+    }
+}
+
+struct EqU8Matcher<S: Simd, const WIDTH: usize> {
     simd: S,
     target_id: u32,
     target_u8: u8,
     target_vec: u8x16<S>,
 }
 
-impl<S: Simd> WholeDictionaryMatcher for EqU8Matcher<S> {
+impl<S: Simd, const WIDTH: usize> WholeDictionaryMatcher for EqU8Matcher<S, WIDTH> {
     const BASE_MATCH_EXCLUDES_EXCEPTIONS: bool = true;
 
     #[inline(always)]
@@ -249,13 +380,21 @@ impl<S: Simd> WholeDictionaryMatcher for EqU8Matcher<S> {
         count: usize,
         _group_ids: &mut [u32; MINI_BLOCK_ROWS],
     ) -> u64 {
-        if count == MINI_BLOCK_ROWS {
-            let group_bytes = ids.packed_u8_group(group_index, MINI_BLOCK_ROWS);
-            packed_u8_group_simd_mask(self.simd, group_bytes, |chunk| {
+        if WIDTH == 8 {
+            if count == MINI_BLOCK_ROWS {
+                let group_bytes = ids.packed_u8_group(group_index, MINI_BLOCK_ROWS);
+                packed_u8_group_simd_mask(self.simd, group_bytes, |chunk| {
+                    chunk.simd_eq(self.target_vec).to_bitmask()
+                })
+            } else {
+                match_u8_packed_scalar::<8>(ids, group_index, count, |byte| byte == self.target_u8)
+            }
+        } else {
+            let mut buf = [0u8; MINI_BLOCK_ROWS];
+            ids.unpack_group_u8_const::<WIDTH>(group_index, count, &mut buf);
+            packed_u8_group_simd_mask(self.simd, &buf, |chunk| {
                 chunk.simd_eq(self.target_vec).to_bitmask()
             })
-        } else {
-            match_u8_packed_scalar(ids, group_index, count, |byte| byte == self.target_u8)
         }
     }
 
@@ -267,7 +406,7 @@ impl<S: Simd> WholeDictionaryMatcher for EqU8Matcher<S> {
         exception_mask: u64,
         _group_ids: &mut [u32; MINI_BLOCK_ROWS],
     ) -> u64 {
-        match_u8_exceptions(ids, group_index, exception_mask, |byte| {
+        match_u8_exceptions::<WIDTH>(ids, group_index, exception_mask, |byte| {
             byte == self.target_u8
         })
     }
@@ -312,7 +451,7 @@ impl WholeDictionaryMatcher for EqWideMatcher {
     }
 }
 
-struct RangeU8Matcher<S: Simd> {
+struct RangeU8Matcher<S: Simd, const WIDTH: usize> {
     simd: S,
     low: u32,
     high: u32,
@@ -322,7 +461,7 @@ struct RangeU8Matcher<S: Simd> {
     span_vec: u8x16<S>,
 }
 
-impl<S: Simd> WholeDictionaryMatcher for RangeU8Matcher<S> {
+impl<S: Simd, const WIDTH: usize> WholeDictionaryMatcher for RangeU8Matcher<S, WIDTH> {
     #[inline(always)]
     fn matches_id(&self, id: u32) -> bool {
         id >= self.low && id < self.high
@@ -336,14 +475,22 @@ impl<S: Simd> WholeDictionaryMatcher for RangeU8Matcher<S> {
         count: usize,
         _group_ids: &mut [u32; MINI_BLOCK_ROWS],
     ) -> u64 {
-        if count == MINI_BLOCK_ROWS {
-            let group_bytes = ids.packed_u8_group(group_index, MINI_BLOCK_ROWS);
-            packed_u8_group_simd_mask(self.simd, group_bytes, |chunk| {
-                (chunk - self.low_vec).simd_le(self.span_vec).to_bitmask()
-            })
+        if WIDTH == 8 {
+            if count == MINI_BLOCK_ROWS {
+                let group_bytes = ids.packed_u8_group(group_index, MINI_BLOCK_ROWS);
+                packed_u8_group_simd_mask(self.simd, group_bytes, |chunk| {
+                    (chunk - self.low_vec).simd_le(self.span_vec).to_bitmask()
+                })
+            } else {
+                match_u8_packed_scalar::<8>(ids, group_index, count, |byte| {
+                    byte >= self.low_u8 && byte <= self.high_inclusive_u8
+                })
+            }
         } else {
-            match_u8_packed_scalar(ids, group_index, count, |byte| {
-                byte >= self.low_u8 && byte <= self.high_inclusive_u8
+            let mut buf = [0u8; MINI_BLOCK_ROWS];
+            ids.unpack_group_u8_const::<WIDTH>(group_index, count, &mut buf);
+            packed_u8_group_simd_mask(self.simd, &buf, |chunk| {
+                (chunk - self.low_vec).simd_le(self.span_vec).to_bitmask()
             })
         }
     }
@@ -356,7 +503,7 @@ impl<S: Simd> WholeDictionaryMatcher for RangeU8Matcher<S> {
         exception_mask: u64,
         _group_ids: &mut [u32; MINI_BLOCK_ROWS],
     ) -> u64 {
-        match_u8_exceptions(ids, group_index, exception_mask, |byte| {
+        match_u8_exceptions::<WIDTH>(ids, group_index, exception_mask, |byte| {
             byte >= self.low_u8 && byte <= self.high_inclusive_u8
         })
     }
@@ -400,11 +547,11 @@ impl WholeDictionaryMatcher for RangeWideMatcher {
     }
 }
 
-struct BroadcastU8Matcher<'a> {
+struct BroadcastU8Matcher<'a, const WIDTH: usize> {
     anchor_matches: &'a [bool],
 }
 
-impl WholeDictionaryMatcher for BroadcastU8Matcher<'_> {
+impl<const WIDTH: usize> WholeDictionaryMatcher for BroadcastU8Matcher<'_, WIDTH> {
     #[inline(always)]
     fn matches_id(&self, id: u32) -> bool {
         self.anchor_matches[id as usize]
@@ -418,7 +565,7 @@ impl WholeDictionaryMatcher for BroadcastU8Matcher<'_> {
         count: usize,
         _group_ids: &mut [u32; MINI_BLOCK_ROWS],
     ) -> u64 {
-        match_u8_packed_scalar(ids, group_index, count, |byte| {
+        match_u8_packed_scalar::<WIDTH>(ids, group_index, count, |byte| {
             self.anchor_matches[usize::from(byte)]
         })
     }
@@ -431,7 +578,7 @@ impl WholeDictionaryMatcher for BroadcastU8Matcher<'_> {
         exception_mask: u64,
         _group_ids: &mut [u32; MINI_BLOCK_ROWS],
     ) -> u64 {
-        match_u8_exceptions(ids, group_index, exception_mask, |byte| {
+        match_u8_exceptions::<WIDTH>(ids, group_index, exception_mask, |byte| {
             self.anchor_matches[usize::from(byte)]
         })
     }
@@ -500,25 +647,40 @@ pub(super) fn filter_id_eq_whole_dictionary(
     active_rows: ActiveRows<'_>,
     output_bitmap: &mut [u64],
 ) {
-    if ids.bit_width() == 8 {
-        let target_u8 = u8::try_from(target_id)
-            .expect("bit_width() == 8 means at most 256 anchors, so every id fits in u8");
-        dispatch!(Level::new(), simd => {
-            let matcher = EqU8Matcher {
-                simd,
-                target_id,
-                target_u8,
-                target_vec: u8x16::splat(simd, target_u8),
-            };
-            scan_whole_dictionary_groups(ids, active_rows, output_bitmap, &matcher);
-        });
-    } else {
-        scan_whole_dictionary_groups(
+    match ids.bit_width() {
+        1 => scan_bit1_whole_dictionary(
             ids,
+            target_id == 0,
+            target_id == 1,
             active_rows,
             output_bitmap,
-            &EqWideMatcher { target_id },
-        );
+        ),
+        bw @ 2..=8 => {
+            if target_id >= (1u32 << bw) {
+                return;
+            }
+            let target_u8 = narrow::<u8, u32>(target_id);
+            dispatch!(Level::new(), simd => {
+                let target_vec = u8x16::splat(simd, target_u8);
+                dispatch_u8_width!(bw, WIDTH => {
+                    let matcher = EqU8Matcher::<_, WIDTH> {
+                        simd,
+                        target_id,
+                        target_u8,
+                        target_vec,
+                    };
+                    scan_whole_dictionary_groups(ids, active_rows, output_bitmap, &matcher);
+                });
+            });
+        }
+        _ => {
+            scan_whole_dictionary_groups(
+                ids,
+                active_rows,
+                output_bitmap,
+                &EqWideMatcher { target_id },
+            );
+        }
     }
 }
 
@@ -543,19 +705,34 @@ pub(super) fn filter_id_range_whole_dictionary(
         filter_id_eq_whole_dictionary(ids, low, active_rows, output_bitmap);
         return;
     }
-    if ids.bit_width() == 8 {
-        filter_id_range_whole_dictionary_u8(ids, low..high, active_rows, output_bitmap);
-    } else {
-        scan_whole_dictionary_groups(
+    match ids.bit_width() {
+        1 => scan_bit1_whole_dictionary(
             ids,
+            low == 0 && high > 0,
+            low <= 1 && high > 1,
             active_rows,
             output_bitmap,
-            &RangeWideMatcher { low, high },
-        );
+        ),
+        bw @ 2..=8 => {
+            let max_end = 1u32 << bw;
+            if low >= max_end {
+                return;
+            }
+            let clamped_high = high.min(max_end);
+            filter_id_range_whole_dictionary_u8(ids, low..clamped_high, active_rows, output_bitmap);
+        }
+        _ => {
+            scan_whole_dictionary_groups(
+                ids,
+                active_rows,
+                output_bitmap,
+                &RangeWideMatcher { low, high },
+            );
+        }
     }
 }
 
-/// [`filter_id_range_whole_dictionary`] for 8-bit ids, compared 16 lanes at a time in place.
+/// [`filter_id_range_whole_dictionary`] for `2..=8`-bit ids, compared 16 lanes at a time in SIMD.
 fn filter_id_range_whole_dictionary_u8(
     ids: &MiniBlockIds,
     id_range: Range<u32>,
@@ -564,21 +741,26 @@ fn filter_id_range_whole_dictionary_u8(
 ) {
     let (low, high) = (id_range.start, id_range.end);
     let low_u8 = u8::try_from(low)
-        .expect("bit_width() == 8 means at most 256 anchors, so every id fits in u8");
+        .expect("bit_width() <= 8 means at most 256 anchors, so every id fits in u8");
     let high_inclusive_u8 = u8::try_from(high - 1)
-        .expect("bit_width() == 8 means at most 256 anchors, so every id fits in u8");
+        .expect("bit_width() <= 8 means at most 256 anchors, so every id fits in u8");
     let span_u8 = high_inclusive_u8 - low_u8;
+    let bw = ids.bit_width();
     dispatch!(Level::new(), simd => {
-        let matcher = RangeU8Matcher {
-            simd,
-            low,
-            high,
-            low_u8,
-            high_inclusive_u8,
-            low_vec: u8x16::splat(simd, low_u8),
-            span_vec: u8x16::splat(simd, span_u8),
-        };
-        scan_whole_dictionary_groups(ids, active_rows, output_bitmap, &matcher);
+        let low_vec = u8x16::splat(simd, low_u8);
+        let span_vec = u8x16::splat(simd, span_u8);
+        dispatch_u8_width!(bw, WIDTH => {
+            let matcher = RangeU8Matcher::<_, WIDTH> {
+                simd,
+                low,
+                high,
+                low_u8,
+                high_inclusive_u8,
+                low_vec,
+                span_vec,
+            };
+            scan_whole_dictionary_groups(ids, active_rows, output_bitmap, &matcher);
+        });
     });
 }
 
@@ -703,20 +885,32 @@ fn scan_whole_dictionary_anchor_matches(
     active_rows: ActiveRows<'_>,
     output_bitmap: &mut [u64],
 ) {
-    if ids.bit_width() == 8 {
-        scan_whole_dictionary_groups(
+    match ids.bit_width() {
+        1 => scan_bit1_whole_dictionary(
             ids,
+            anchor_matches.first().copied().unwrap_or(false),
+            anchor_matches.get(1).copied().unwrap_or(false),
             active_rows,
             output_bitmap,
-            &BroadcastU8Matcher { anchor_matches },
-        );
-    } else {
-        scan_whole_dictionary_groups(
-            ids,
-            active_rows,
-            output_bitmap,
-            &BroadcastWideMatcher { anchor_matches },
-        );
+        ),
+        bw @ 2..=8 => {
+            dispatch_u8_width!(bw, WIDTH => {
+                scan_whole_dictionary_groups(
+                    ids,
+                    active_rows,
+                    output_bitmap,
+                    &BroadcastU8Matcher::<WIDTH> { anchor_matches },
+                );
+            });
+        }
+        _ => {
+            scan_whole_dictionary_groups(
+                ids,
+                active_rows,
+                output_bitmap,
+                &BroadcastWideMatcher { anchor_matches },
+            );
+        }
     }
 }
 
@@ -1176,5 +1370,232 @@ mod tests {
             &mut bm,
         );
         check_bitmap(&all_ids, all_active, &bm, |_| true);
+    }
+
+    fn make_mixed_row_ids(bw: u8, total: usize) -> (usize, Vec<u32>) {
+        let distinct = 1usize << bw;
+        let max_id = narrow::<u32, _>(distinct - 1);
+        let mut row_ids = Vec::with_capacity(total);
+        for row in 0..total {
+            let group = row / MINI_BLOCK_ROWS;
+            let lane = row % MINI_BLOCK_ROWS;
+            let id = match group {
+                // Group 0: Packed (varied values across every lane)
+                0 => narrow::<u32, _>((lane * 7 + 1) % distinct),
+                // Group 1: Constant (if total > 64)
+                1 => max_id,
+                // Group 2: Sparse candidate (mostly 0, 2 exceptions) when bw >= 2
+                2 => match lane {
+                    5 => max_id,
+                    41 => 1.min(max_id),
+                    _ => 0,
+                },
+                // Remaining groups (including partial tail): Packed
+                _ => narrow::<u32, _>((row * 13 + 3) % distinct),
+            };
+            row_ids.push(id);
+        }
+        (distinct, row_ids)
+    }
+
+    #[test]
+    fn id_eq_range_and_broadcast_parity_across_bit_widths_1_to_16() {
+        let mut bm = Vec::new();
+        for bw in 1u8..=16 {
+            let (distinct, row_ids) = make_mixed_row_ids(bw, 229); // 3 full + 37 partial
+            let max_id = narrow::<u32, _>(distinct - 1);
+            let ids = MiniBlockIds::encode(&row_ids, distinct).expect("encode");
+            assert_eq!(ids.bit_width(), bw);
+
+            let mut validity = vec![0u8; row_ids.len().div_ceil(8)];
+            for r in 0..row_ids.len() {
+                if r % 6 != 0 {
+                    validity[r / 8] |= 1u8 << (r % 8);
+                }
+            }
+            // Sparse mask (<= 4 active bits per word) and dense mask.
+            let sparse_sel = [0x0001_0010_0000_0101u64; 4];
+            let dense_sel = [0xAAAA_5555_FFFF_0F0Fu64; 4];
+            let masks = [
+                (None, None),
+                (Some(sparse_sel.as_slice()), Some(validity.as_slice())),
+                (Some(dense_sel.as_slice()), Some(validity.as_slice())),
+            ];
+
+            for (sel, val) in masks {
+                let active = ActiveRows::new(sel, val, narrow(row_ids.len())).expect("active");
+                // Target IDs: 0, 1, max_id, and out-of-range (> max_in_group, e.g. 300 on bw=3).
+                for target in [0u32, 1, max_id / 2, max_id, max_id + 1, 300] {
+                    init_bitmap(&mut bm, row_ids.len());
+                    filter_id_eq_whole_dictionary(&ids, target, active, &mut bm);
+                    check_bitmap(&row_ids, active, &bm, |id| id == target);
+                }
+                // Ranges: empty, single, lower half, upper half, interior, full, out-of-bounds.
+                let mid = distinct / 2;
+                for range in [
+                    0..0usize,
+                    0..1,
+                    1..2.min(distinct),
+                    0..mid.max(1),
+                    mid..distinct,
+                    1..distinct.max(2) - 1,
+                    0..distinct,
+                    distinct..distinct + 10,
+                ] {
+                    init_bitmap(&mut bm, row_ids.len());
+                    filter_id_range_whole_dictionary(
+                        &ids,
+                        distinct,
+                        range.clone(),
+                        active,
+                        &mut bm,
+                    );
+                    check_bitmap(&row_ids, active, &bm, |id| range.contains(&(id as usize)));
+                }
+                // Broadcast anchor matches (multi-match and partial).
+                let anchor_matches: Vec<bool> = (0..distinct).map(|i| i % 3 == 1).collect();
+                init_bitmap(&mut bm, row_ids.len());
+                scan_whole_dictionary_anchor_matches(&ids, &anchor_matches, active, &mut bm);
+                check_bitmap(&row_ids, active, &bm, |id| anchor_matches[id as usize]);
+            }
+        }
+    }
+
+    #[test]
+    fn partial_group_counts_parity_across_narrow_bit_widths() {
+        let mut bm = Vec::new();
+        for bw in 1u8..=8 {
+            for total in [1usize, 7, 15, 31, 63, 64, 65, 129] {
+                let (distinct, row_ids) = make_mixed_row_ids(bw, total);
+                let max_id = narrow::<u32, _>(distinct - 1);
+                let ids = MiniBlockIds::encode(&row_ids, distinct).expect("encode");
+                assert_eq!(ids.bit_width(), bw);
+                let active = ActiveRows::new(None, None, narrow(total)).expect("active");
+                for target in [0u32, 1, max_id, max_id + 1, 300] {
+                    init_bitmap(&mut bm, total);
+                    filter_id_eq_whole_dictionary(&ids, target, active, &mut bm);
+                    check_bitmap(&row_ids, active, &bm, |id| id == target);
+                }
+                let range = 0..(distinct / 2).max(1);
+                init_bitmap(&mut bm, total);
+                filter_id_range_whole_dictionary(&ids, distinct, range.clone(), active, &mut bm);
+                check_bitmap(&row_ids, active, &bm, |id| range.contains(&(id as usize)));
+            }
+        }
+    }
+
+    fn check_block_filter_ops(
+        block: &crate::FrseBlock,
+        rows: &[Option<&[u8]>],
+        sel: Option<&[u64]>,
+        dict: &[Vec<u8>],
+    ) {
+        use std::ops::Bound;
+
+        let mut bm = Vec::new();
+        let active_at = |i: usize| {
+            rows[i].is_some() && sel.is_none_or(|mask| ((mask[i / 64] >> (i % 64)) & 1) != 0)
+        };
+        let verify = |bits: &[u64], pred: &dyn Fn(&[u8]) -> bool| {
+            for (i, row) in rows.iter().enumerate() {
+                let got = ((bits[i / 64] >> (i % 64)) & 1) != 0;
+                let want = active_at(i) && row.is_some_and(pred);
+                assert_eq!(got, want, "row={i}");
+            }
+        };
+        let make_filter = || match sel {
+            Some(mask) => block.filter().with_selection_mask(mask),
+            None => block.filter(),
+        };
+
+        let first = dict[0].as_slice();
+        let mid = dict[dict.len() / 2].as_slice();
+        let last = dict[dict.len() - 1].as_slice();
+
+        make_filter().eq(mid, &mut bm).expect("eq");
+        verify(&bm, &|s| s == mid);
+        make_filter().ne(mid, &mut bm).expect("ne");
+        verify(&bm, &|s| s != mid);
+        make_filter().lt(mid, &mut bm).expect("lt");
+        verify(&bm, &|s| s < mid);
+        make_filter().le(mid, &mut bm).expect("le");
+        verify(&bm, &|s| s <= mid);
+        make_filter().gt(mid, &mut bm).expect("gt");
+        verify(&bm, &|s| s > mid);
+        make_filter().ge(mid, &mut bm).expect("ge");
+        verify(&bm, &|s| s >= mid);
+        make_filter()
+            .between(Bound::Included(first), Bound::Excluded(last), &mut bm)
+            .expect("between");
+        verify(&bm, &|s| s >= first && s < last);
+        make_filter()
+            .starts_with(b"p0_", &mut bm)
+            .expect("starts_with");
+        verify(&bm, &|s| s.starts_with(b"p0_"));
+        make_filter()
+            .ends_with(b"_end", &mut bm)
+            .expect("ends_with");
+        verify(&bm, &|s| s.ends_with(b"_end"));
+        make_filter().contains(b"00", &mut bm).expect("contains");
+        verify(&bm, &|s| s.windows(2).any(|w| w == b"00"));
+        let needles = [first, mid, last, b"__absent__"];
+        let set = crate::InSet::new(&needles);
+        make_filter().in_set(&set, &mut bm).expect("in_set");
+        verify(&bm, &|s| s == first || s == mid || s == last);
+    }
+
+    #[test]
+    fn end_to_end_whole_dictionary_filter_parity_widths_1_to_10() {
+        let codec = crate::FrseCodec::default();
+        for (bw, distinct) in [
+            (1u8, 2usize),
+            (2, 4),
+            (3, 8),
+            (4, 16),
+            (5, 32),
+            (6, 64),
+            (7, 128),
+            (8, 256),
+            (9, 300),
+            (10, 600),
+        ] {
+            let dict: Vec<Vec<u8>> = (0..distinct)
+                .map(|i| {
+                    let prefix = if i % 2 == 0 { "p0" } else { "p1" };
+                    let suffix = if i % 3 == 0 { "_end" } else { "_mid" };
+                    format!("{prefix}_{i:04}{suffix}").into_bytes()
+                })
+                .collect();
+            let num_rows = (distinct * 2).max(195);
+            let mut raw_rows = Vec::with_capacity(num_rows);
+            let mut rows = Vec::with_capacity(num_rows);
+            let mut validity = vec![0u8; num_rows.div_ceil(8)];
+            for r in 0..num_rows {
+                if r % 11 == 0 {
+                    raw_rows.push(b"".as_slice());
+                    rows.push(None);
+                } else {
+                    let s = dict[(r * 7 + 1) % distinct].as_slice();
+                    raw_rows.push(s);
+                    rows.push(Some(s));
+                    validity[r / 8] |= 1u8 << (r % 8);
+                }
+            }
+            let input = crate::EncodeInput::slices(&raw_rows).with_validity(&validity);
+            let block = codec
+                .encode_with(input, crate::EncodeOptions::default())
+                .expect("encode_with");
+            let words = num_rows.div_ceil(64);
+            let sparse_sel = vec![0x0001_0000_0010_0005u64; words];
+            let dense_sel = vec![0x55AA_F0F0_CCCC_3333u64; words];
+            for sel in [
+                None,
+                Some(sparse_sel.as_slice()),
+                Some(dense_sel.as_slice()),
+            ] {
+                check_block_filter_ops(&block, &rows, sel, &dict);
+            }
+            let _ = bw;
+        }
     }
 }

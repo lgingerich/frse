@@ -267,6 +267,97 @@ impl MiniBlockIds {
         &self.packed_data[group_start..group_start + group_row_count]
     }
 
+    /// Load the 64-lane 1-bit packed word for `group_index` (`bit_width() == 1`).
+    ///
+    /// For partial trailing groups (`count < 64`), bits at or above `count` are zero-padded and
+    /// callers mask against `active_bits`.
+    #[inline(always)]
+    pub(crate) fn packed_u1_word(&self, group_index: usize) -> u64 {
+        assert_eq!(self.bit_width, 1, "packed_u1_word requires bit_width == 1");
+        let group_start = self.group_offsets[group_index] as usize;
+        u64::from_le_bytes(
+            *self.packed_data[group_start..]
+                .first_chunk::<8>()
+                .expect("packed_data carries +8B tail padding past every group"),
+        )
+    }
+
+    /// Unpack `count` bit-packed values from `group_index` into `dst` for a compile-time
+    /// `WIDTH` in `1..=8` (zero heap allocation).
+    ///
+    /// At least `dst[..count]` are populated with the decoded IDs; lanes in `count..64` may be
+    /// overwritten with trailing unpacked/zero bytes and must be ignored or masked by the caller.
+    #[inline(always)]
+    pub(crate) fn unpack_group_u8_const<const WIDTH: usize>(
+        &self,
+        group_index: usize,
+        count: usize,
+        dst: &mut [u8; MINI_BLOCK_ROWS],
+    ) {
+        const {
+            assert!(
+                WIDTH >= 1 && WIDTH <= 8,
+                "unpack_group_u8_const requires bit width in 1..=8"
+            );
+        }
+        assert_eq!(
+            usize::from(self.bit_width),
+            WIDTH,
+            "unpack_group_u8_const WIDTH must match MiniBlockIds::bit_width"
+        );
+        if count == 0 {
+            return;
+        }
+        let group_start = self.group_offsets[group_index] as usize;
+        let group_bytes = packed_group_bytes(count, WIDTH);
+        if WIDTH == 8 {
+            dst[..count].copy_from_slice(&self.packed_data[group_start..group_start + count]);
+        } else if WIDTH == 2 {
+            let src = &self.packed_data[group_start..group_start + group_bytes];
+            let (quads, _) = dst.as_chunks_mut::<4>();
+            for (quad, &byte) in quads.iter_mut().zip(src) {
+                quad[0] = byte & 0x03;
+                quad[1] = (byte >> 2) & 0x03;
+                quad[2] = (byte >> 4) & 0x03;
+                quad[3] = byte >> 6;
+            }
+        } else if WIDTH == 4 {
+            let src = &self.packed_data[group_start..group_start + group_bytes];
+            let (pairs, _) = dst.as_chunks_mut::<2>();
+            for (pair, &byte) in pairs.iter_mut().zip(src) {
+                pair[0] = byte & 0x0F;
+                pair[1] = byte >> 4;
+            }
+        } else {
+            let data = &self.packed_data[group_start..group_start + group_bytes + 8];
+            unpack_octets_u8::<WIDTH>(data, count, dst);
+        }
+    }
+
+    /// Unpack `count` bit-packed values from `group_index` into `dst[..count]` for `bit_width <= 8`
+    /// (zero heap allocation).
+    #[cfg(test)]
+    #[inline(always)]
+    pub(crate) fn unpack_group_u8(
+        &self,
+        group_index: usize,
+        count: usize,
+        dst: &mut [u8; MINI_BLOCK_ROWS],
+    ) {
+        match self.bit_width {
+            0 => dst[..count].fill(0),
+            1 => self.unpack_group_u8_const::<1>(group_index, count, dst),
+            2 => self.unpack_group_u8_const::<2>(group_index, count, dst),
+            3 => self.unpack_group_u8_const::<3>(group_index, count, dst),
+            4 => self.unpack_group_u8_const::<4>(group_index, count, dst),
+            5 => self.unpack_group_u8_const::<5>(group_index, count, dst),
+            6 => self.unpack_group_u8_const::<6>(group_index, count, dst),
+            7 => self.unpack_group_u8_const::<7>(group_index, count, dst),
+            8 => self.unpack_group_u8_const::<8>(group_index, count, dst),
+            width => panic!("unpack_group_u8 requires bit_width <= 8, got {width}"),
+        }
+    }
+
     #[inline(always)]
     pub(crate) fn read_packed_lane(&self, group_index: usize, packed_lane: usize) -> u32 {
         let width = usize::from(self.bit_width);
@@ -888,6 +979,35 @@ const fn bit_mask(bit_width: u8) -> u32 {
         0 => 0,
         32 => u32::MAX,
         width => (1u32 << width) - 1,
+    }
+}
+
+/// Unpack `count` `W`-bit IDs (`1 <= W <= 7`) from `data` (which carries `+8B` tail padding past
+/// the group) into `dst`, extracting 8 byte-aligned lanes (`8 * W` bits = `W` bytes) per 64-bit
+/// load.
+#[inline(always)]
+fn unpack_octets_u8<const W: usize>(data: &[u8], count: usize, dst: &mut [u8; MINI_BLOCK_ROWS]) {
+    const {
+        assert!(W >= 1 && W <= 8, "octet u8 unpack handles 1..=8 bit widths");
+    }
+    let mask = narrow::<u8, u32>((1u32 << W) - 1);
+    let octets = count.div_ceil(8);
+    let (chunks, _) = dst.as_chunks_mut::<8>();
+    for (octet_idx, chunk) in chunks[..octets].iter_mut().enumerate() {
+        let byte_offset = octet_idx * W;
+        let word = u64::from_le_bytes(
+            *data[byte_offset..]
+                .first_chunk::<8>()
+                .expect("packed_data carries +8B tail padding past every group"),
+        );
+        chunk[0] = ((word & 0xFF) as u8) & mask;
+        chunk[1] = (((word >> W) & 0xFF) as u8) & mask;
+        chunk[2] = (((word >> (W * 2)) & 0xFF) as u8) & mask;
+        chunk[3] = (((word >> (W * 3)) & 0xFF) as u8) & mask;
+        chunk[4] = (((word >> (W * 4)) & 0xFF) as u8) & mask;
+        chunk[5] = (((word >> (W * 5)) & 0xFF) as u8) & mask;
+        chunk[6] = (((word >> (W * 6)) & 0xFF) as u8) & mask;
+        chunk[7] = (((word >> (W * 7)) & 0xFF) as u8) & mask;
     }
 }
 
@@ -2694,5 +2814,53 @@ mod tests {
             MiniBlockIds::read_wire(&mut WireReader::new(&oob_id), 640, 16),
             Err(CodecError::CorruptBlock { .. })
         ));
+    }
+
+    #[test]
+    fn unpack_group_u8_and_packed_u1_word_match_u32_across_widths_0_to_8() {
+        for bw in 0u8..=8 {
+            let distinct = if bw == 0 { 1usize } else { 1usize << bw };
+            let mask = if bw == 0 { 0u32 } else { (1u32 << bw) - 1 };
+            for tail in 1usize..=64 {
+                let total = MINI_BLOCK_ROWS + tail;
+                let input: Vec<u32> = (0..total)
+                    .map(|r| {
+                        if bw == 0 {
+                            0
+                        } else {
+                            (narrow::<u32, _>(r).wrapping_mul(37).wrapping_add(5)) & mask
+                        }
+                    })
+                    .collect();
+                let mini = MiniBlockIds::encode(&input, distinct).expect("encode");
+                assert_eq!(mini.bit_width(), bw);
+                let mut u32_buf = [0u32; MINI_BLOCK_ROWS];
+                let mut u8_buf = [0xAAu8; MINI_BLOCK_ROWS];
+                for g in 0..mini.group_count() {
+                    let count = group_row_count(total, g);
+                    if matches!(mini.group_kind(g), GroupKind::Packed) {
+                        mini.unpack_group(g, count, &mut u32_buf);
+                        mini.unpack_group_u8(g, count, &mut u8_buf);
+                        for lane in 0..count {
+                            assert_eq!(
+                                u32::from(u8_buf[lane]),
+                                u32_buf[lane],
+                                "bw={bw} tail={tail} g={g} lane={lane}"
+                            );
+                        }
+                        if bw == 1 {
+                            let word = mini.packed_u1_word(g);
+                            for (lane, &expected) in u32_buf.iter().enumerate().take(count) {
+                                assert_eq!(
+                                    ((word >> lane) & 1) as u32,
+                                    expected,
+                                    "packed_u1_word tail={tail} g={g} lane={lane}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
