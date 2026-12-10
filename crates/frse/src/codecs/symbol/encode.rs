@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use super::index::PhraseIndex;
-use super::train::{SymbolScratchSlot, with_symbol_scratch};
+use super::train::with_symbol_scratch;
 use super::{SymbolTable, SymbolWidth};
 use crate::util::input::RowSource;
 use crate::util::narrow;
@@ -90,32 +90,11 @@ impl SymbolEncoder {
         self.symbol_table.symbol_count == 0
     }
 
-    /// Borrow the underlying [`SymbolTable`].
-    #[inline]
-    #[must_use]
-    pub(crate) fn symbol_table(&self) -> &Arc<SymbolTable> {
-        &self.symbol_table
-    }
-
-    /// Clone the shared [`Arc<SymbolTable>`].
-    #[inline]
-    #[must_use]
-    pub(crate) fn symbol_table_arc(&self) -> Arc<SymbolTable> {
-        Arc::clone(&self.symbol_table)
-    }
-
-    /// True iff all 256 byte values have a single-byte fallback code (always true for `U12` seeds).
+    /// True iff all 256 byte values have a single-byte fallback code.
     #[inline]
     #[must_use]
     pub(crate) fn covers_all_possible_bytes(&self) -> bool {
         self.covered_mask == [u64::MAX; 4]
-    }
-
-    /// True iff every byte bit set in `present` has a single-byte fallback code in this encoder.
-    #[inline]
-    #[must_use]
-    pub(crate) fn covers_byte_mask(&self, present: [u64; 4]) -> bool {
-        (0..4).all(|word| (present[word] & !self.covered_mask[word]) == 0)
     }
 
     /// True iff every byte in `source` has a single-byte fallback code in this encoder.
@@ -128,41 +107,12 @@ impl SymbolEncoder {
                 .all(|&byte| self.single[usize::from(byte)] != u16::MAX)
     }
 
-    /// True iff every byte in every valid row of `rows` has a single-byte fallback code.
-    #[inline]
-    #[must_use]
-    pub(crate) fn covers_all_source<'a, R: RowSource<'a>>(&self, rows: &R) -> bool {
-        if self.covers_all_possible_bytes() {
-            return true;
-        }
-        for row_index in 0..rows.len() {
-            if let Some(row) = rows.row_opt(row_index)
-                && !self.covers_all_bytes(row)
-            {
-                return false;
-            }
-        }
-        true
-    }
-
     /// Encode a single contiguous slice `source` into `out` (clears `out` first), reusing the
     /// thread-local 64K 2-byte LUT with zero heap allocation.
     #[inline]
     pub(crate) fn encode(&self, source: &[u8], out: &mut Vec<u8>) {
-        self.encode_with_scratch(source, out, None);
-    }
-
-    /// Encode a single contiguous slice `source` into `out` (clears `out` first) using an explicit
-    /// or thread-local [`SymbolScratchSlot`].
-    #[inline]
-    pub(crate) fn encode_with_scratch(
-        &self,
-        source: &[u8],
-        out: &mut Vec<u8>,
-        scratch: Option<&mut SymbolScratchSlot>,
-    ) {
         out.clear();
-        with_symbol_scratch(scratch, |symbol_scratch| {
+        with_symbol_scratch(|symbol_scratch| {
             let guard = symbol_scratch.load_short2(&self.short2_entries);
             let lut: &[u16] = guard.lut();
             match self.symbol_table.width {
@@ -189,15 +139,11 @@ impl SymbolEncoder {
 
     /// Count tokens for a single slice without allocating an output payload buffer.
     #[inline]
-    pub(crate) fn count_slice_tokens(
-        &self,
-        source: &[u8],
-        scratch: Option<&mut SymbolScratchSlot>,
-    ) -> usize {
+    pub(crate) fn count_slice_tokens(&self, source: &[u8]) -> usize {
         if source.is_empty() {
             return 0;
         }
-        with_symbol_scratch(scratch, |symbol_scratch| {
+        with_symbol_scratch(|symbol_scratch| {
             let guard = symbol_scratch.load_short2(&self.short2_entries);
             let lut: &[u16] = guard.lut();
             self.count_tokens_with_lut(source, lut)
@@ -209,13 +155,12 @@ impl SymbolEncoder {
         &self,
         rows: &R,
         row_token_offsets: &mut Vec<u32>,
-        scratch: Option<&mut SymbolScratchSlot>,
     ) {
         assert!(
             row_token_offsets.is_empty(),
             "callers pass a fresh offsets buffer so offsets start at token 0"
         );
-        with_symbol_scratch(scratch, |symbol_scratch| {
+        with_symbol_scratch(|symbol_scratch| {
             let guard = symbol_scratch.load_short2(&self.short2_entries);
             let lut: &[u16] = guard.lut();
             let mut total_tokens = 0u32;
@@ -248,9 +193,6 @@ impl SymbolEncoder {
     /// Batch-encode all rows of a uniform `Symbol` block using the unified 1-load direct
     /// `[u16; 65536]` 2-byte LUT (zero heap alloc, sparse setup/teardown).
     ///
-    /// When `scratch` is `Some`, uses the caller-provided [`SymbolTrainScratch`] with zero TLS
-    /// access.
-    ///
     /// Records **token offsets** (`row_count + 1` entries) in `row_token_offsets`:
     /// - for `SymbolWidth::U8`, 1 token == 1 byte (`payload.len() == total_tokens`);
     /// - for `SymbolWidth::U12`, tokens are packed continuously across row boundaries with zero
@@ -260,7 +202,6 @@ impl SymbolEncoder {
         rows: &R,
         row_token_offsets: &mut Vec<u32>,
         payload: &mut Vec<u8>,
-        scratch: Option<&mut SymbolScratchSlot>,
     ) {
         // Offsets are computed from `payload.len()` (`U8`) or a token count starting at 0 (`U12`).
         assert!(
@@ -271,7 +212,7 @@ impl SymbolEncoder {
             payload.is_empty(),
             "callers pass a fresh payload buffer so offsets count only this block's tokens"
         );
-        with_symbol_scratch(scratch, |symbol_scratch| {
+        with_symbol_scratch(|symbol_scratch| {
             // RAII guard populates and restores `short2` to all `u16::MAX` even if encoding unwinds.
             let guard = symbol_scratch.load_short2(&self.short2_entries);
             let lut: &[u16] = guard.lut();
@@ -443,10 +384,10 @@ mod tests {
     fn single_slice_encode_matches_uniform_row_encode() {
         let rows: Vec<&[u8]> = vec![b"ababab_cdcdcd_efef"; 32];
         let slice = rows.as_slice();
-        let (_table, encoder) = SymbolTable::train_scaled(&slice, 0, &CodecConfig::default(), None);
+        let (_table, encoder) = SymbolTable::train_scaled(&slice, 0, &CodecConfig::default());
 
         let (mut offsets, mut payload) = (Vec::new(), Vec::new());
-        encoder.encode_rows_uniform(&slice, &mut offsets, &mut payload, None);
+        encoder.encode_rows_uniform(&slice, &mut offsets, &mut payload);
 
         let mut single = Vec::new();
         encoder.encode(rows[0], &mut single);

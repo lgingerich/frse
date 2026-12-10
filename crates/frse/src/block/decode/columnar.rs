@@ -7,8 +7,8 @@ use std::ops::Range;
 use fearless_simd::{Level, Simd, dispatch};
 
 use super::super::{
-    AnchorTable, BlockData, CodecScratch, FrseBlock, LazyAnchorTable, PrefixFrame, PrefixIndex,
-    ResidualData, Sorted, row_len, wire,
+    AnchorTable, BlockData, FrseBlock, LazyAnchorTable, PrefixFrame, PrefixIndex, ResidualData,
+    Sorted, row_len, wire,
 };
 use super::framed::{
     PrefixCursor, PrefixDictionaryCursor32, PrefixDictionaryCursorGeneral, Stride8Cursor32,
@@ -16,18 +16,18 @@ use super::framed::{
 };
 use super::whole_dictionary::{WHOLE_DICT_QUARTER_GROUPS_MIN, decode_whole_dictionary_simd};
 use super::{
-    WholeDictionaryRows, copy_padded_slice, copy_repeated_slice, ensure_decode_buf,
-    fill_zero_offsets, split_quarters,
+    WholeDictionaryRows, copy_padded_slice, copy_repeated_slice, ensure_append_decode_buf,
+    ensure_decode_buf, fill_zero_offsets, split_quarters,
 };
 use crate::codecs::mini_block::{
     GroupKind, MINI_BLOCK_ROW_MASK, MINI_BLOCK_ROW_SHIFT, MINI_BLOCK_ROWS, MiniBlockIds,
     group_row_count,
 };
 use crate::config::DECODE_BUFFER_PADDING;
-use crate::errors::{CodecError, RowError};
+use crate::errors::FrseError;
 use crate::util::bitmap::{
-    BITMAP_WORD_BITS, copy_validity_indices, copy_validity_mask, copy_validity_range,
-    word_tail_mask,
+    BITMAP_WORD_BITS, BITMAP_WORD_MASK, BITMAP_WORD_SHIFT, copy_validity_indices,
+    copy_validity_mask, copy_validity_range, word_tail_mask,
 };
 use crate::util::narrow;
 use crate::util::scratch::{QueryScratch, with_query_scratch};
@@ -59,36 +59,35 @@ impl FrseBlock {
     // VECTORIZED RANGE / BATCH DECODE (`decode_range*`)
     // ============================================================================================
 
-    /// Decode a contiguous row slice `range` (e.g. a 1024- or 2048-row engine batch) into `output`
-    /// and 0-based `row_offsets` without decompressing the rest of the block.
+    /// Decode a contiguous row slice `range` (e.g. a 1024- or 2048-row engine batch), appending
+    /// the decoded bytes to `output` while preserving `output[..base]` (`base = output.len()`) and
+    /// writing 0-based relative `row_offsets` (`0..=appended_bytes`) without decompressing the
+    /// rest of the block.
     ///
     /// # Errors
-    /// Returns [`CodecError::Row`] wrapping [`RowError::RangeOutOfBounds`] if
-    /// `range.start > range.end` or `range.end > self.row_count()`.
+    /// Returns [`FrseError::RangeOutOfBounds`] if
+    /// `range.start > range.end` or `range.end > self.row_count()`, or
+    /// [`FrseError::LimitExceeded`] if `output.len()` plus the decoded byte length overflows
+    /// `usize`.
     ///
     /// # Panics
     /// Panics only if an internal invariant is broken, which is a bug in this crate; never on
     /// caller input (a bad range returns an error).
-    pub(in crate::block) fn decode_range_impl(
+    pub(in crate::block) fn decode_append_range_impl(
         &self,
         range: Range<u32>,
         output: &mut Vec<u8>,
         row_offsets: &mut Vec<u32>,
-        scratch: Option<&mut CodecScratch>,
-    ) -> Result<(), CodecError> {
-        RowError::check_range(&range, self.row_count)?;
+    ) -> Result<(), FrseError> {
+        FrseError::check_range(&range, self.row_count)?;
         if range.is_empty() {
-            output.clear();
             row_offsets.clear();
             row_offsets.push(0);
             return Ok(());
         }
-        if range.start == 0 && range.end == self.row_count {
-            self.decode_all_impl(
-                output,
-                row_offsets,
-                scratch.map(|slot| &mut slot.prefix_decode),
-            );
+        let out_base = output.len();
+        if out_base == 0 && range.start == 0 && range.end == self.row_count {
+            self.decode_all_impl(output, row_offsets);
             return Ok(());
         }
         let row_range = range.start as usize..range.end as usize;
@@ -104,9 +103,10 @@ impl FrseBlock {
                     ids,
                     group_out_offsets,
                     row_range,
+                    out_base,
                     output,
                     row_offsets,
-                );
+                )?;
             }
             BlockData::Framed {
                 prefix,
@@ -120,7 +120,6 @@ impl FrseBlock {
                 );
                 let total = (row_out_offsets[row_range.end] - base) as usize;
                 if total == 0 {
-                    output.clear();
                     fill_zero_offsets(row_offsets, row_range.len() + 1);
                     return Ok(());
                 }
@@ -136,8 +135,8 @@ impl FrseBlock {
                     row_range,
                     base as usize,
                     total,
+                    out_base,
                     output,
-                    scratch.map(|slot| &mut slot.prefix_decode),
                 )?;
             }
         }
@@ -154,9 +153,10 @@ impl FrseBlock {
         ids: &MiniBlockIds,
         group_out_offsets: &std::sync::OnceLock<Vec<u32>>,
         row_range: Range<usize>,
+        out_base: usize,
         output: &mut Vec<u8>,
         row_offsets: &mut Vec<u32>,
-    ) {
+    ) -> Result<(), FrseError> {
         let first_full_group = row_range.start.div_ceil(MINI_BLOCK_ROWS);
         let last_full_group = row_range.end >> MINI_BLOCK_ROW_SHIFT;
         let interior_full_groups = last_full_group.saturating_sub(first_full_group);
@@ -181,22 +181,23 @@ impl FrseBlock {
                 group_out_offsets: offsets,
                 row_count: self.row_count,
             };
-            decode_whole_dictionary_range(rows, row_range, output, row_offsets);
+            decode_whole_dictionary_range(rows, row_range, out_base, output, row_offsets)
         } else {
             decode_whole_dictionary_range_cold(
                 anchors,
                 ids,
                 self.row_count,
                 row_range,
+                out_base,
                 output,
                 row_offsets,
-            );
+            )
         }
     }
 
     #[allow(
         clippy::too_many_arguments,
-        reason = "internal helper splitting framed range decode out of decode_range_impl"
+        reason = "internal helper splitting framed range decode out of decode_append_range_impl"
     )]
     fn decode_framed_range_bytes(
         &self,
@@ -206,30 +207,29 @@ impl FrseBlock {
         row_range: Range<usize>,
         base: usize,
         total: usize,
+        out_base: usize,
         output: &mut Vec<u8>,
-        prefix_scratch: Option<&mut super::framed::PrefixDecodeScratchSlot>,
-    ) -> Result<(), CodecError> {
+    ) -> Result<(), FrseError> {
         if total == 0 {
-            output.clear();
-        } else if let Some((_, payload)) = self.direct_raw_parts() {
-            output.clear();
+            return Ok(());
+        }
+        if let Some((_, payload)) = self.direct_raw_parts() {
             output.extend_from_slice(&payload[base..base + total]);
         } else {
             let Some(needed) = total.checked_add(DECODE_BUFFER_PADDING as usize) else {
-                return Err(CodecError::OffsetOverflow {
+                return Err(FrseError::OffsetOverflow {
                     detail: "decoded byte length exceeds u32::MAX",
                 });
             };
-            ensure_decode_buf(output, needed);
+            ensure_append_decode_buf(output, out_base, needed)?;
             decode_framed(
                 prefix,
                 row_out_offsets,
                 residuals,
                 row_range,
-                &mut output[..needed],
-                prefix_scratch,
+                &mut output[out_base..out_base + needed],
             );
-            output.truncate(total);
+            output.truncate(out_base + total);
         }
         Ok(())
     }
@@ -240,14 +240,14 @@ impl FrseBlock {
     /// bytes to `output`), or `Ok(false)` if all rows in `range` are non-null (clearing `output`).
     ///
     /// # Errors
-    /// Returns [`CodecError::Row`] wrapping [`RowError::RangeOutOfBounds`] if `range` is reversed
+    /// Returns [`FrseError::RangeOutOfBounds`] if `range` is reversed
     /// or ends past `self.row_count()`.
     pub(in crate::block) fn copy_validity_range_impl(
         &self,
         range: Range<u32>,
         output: &mut Vec<u8>,
-    ) -> Result<bool, CodecError> {
-        RowError::check_range(&range, self.row_count)?;
+    ) -> Result<bool, FrseError> {
+        FrseError::check_range(&range, self.row_count)?;
         Ok(copy_validity_range(
             self.validity.as_deref(),
             range.start as usize..range.end as usize,
@@ -264,16 +264,15 @@ impl FrseBlock {
     /// hoisting SIMD dispatch, LUT registers, and prefix cursors **once** across the entire batch.
     ///
     /// # Errors
-    /// Returns [`CodecError::Row`] wrapping [`RowError::IdOutOfBounds`] if any index
-    /// `>= self.row_count()`, or [`CodecError::OffsetOverflow`] if the materialized output exceeds
+    /// Returns [`FrseError::IdOutOfBounds`] if any index
+    /// `>= self.row_count()`, or [`FrseError::OffsetOverflow`] if the materialized output exceeds
     /// `u32::MAX` bytes.
     pub(in crate::block) fn decode_indices_impl(
         &self,
         indices: &[u32],
         output: &mut Vec<u8>,
         row_offsets: &mut Vec<u32>,
-        mut scratch: Option<&mut CodecScratch>,
-    ) -> Result<(), CodecError> {
+    ) -> Result<(), FrseError> {
         if indices.is_empty() {
             output.clear();
             row_offsets.clear();
@@ -286,11 +285,7 @@ impl FrseBlock {
                 .enumerate()
                 .all(|(pos, &row_id)| row_id as usize == pos)
         {
-            self.decode_all_impl(
-                output,
-                row_offsets,
-                scratch.map(|slot| &mut slot.prefix_decode),
-            );
+            self.decode_all_impl(output, row_offsets);
             return Ok(());
         }
         match &self.data {
@@ -302,7 +297,6 @@ impl FrseBlock {
                     indices,
                     output,
                     row_offsets,
-                    scratch.as_deref_mut(),
                 )?;
             }
             BlockData::Framed {
@@ -313,7 +307,7 @@ impl FrseBlock {
                 if row_out_offsets[self.row_count as usize] == 0 {
                     for &row_u32 in indices {
                         if row_u32 >= self.row_count {
-                            return Err(RowError::id_out_of_bounds(row_u32).into());
+                            return Err(FrseError::id_out_of_bounds(row_u32).into());
                         }
                     }
                     output.clear();
@@ -326,51 +320,54 @@ impl FrseBlock {
                     residuals,
                     row_count: self.row_count,
                 };
-                let staged = scratch.map(|slot| &mut slot.staged_offsets);
-                decode_framed_indices(framed, indices, output, row_offsets, staged)?;
+                decode_framed_indices(framed, indices, output, row_offsets)?;
             }
         }
         Ok(())
     }
 
-    /// Bitmap-native late materialization: decode every row whose bit is set in `selection_mask`
-    /// into `output` and 0-based `row_offsets`.
+    /// Bitmap-native late materialization over a contiguous `range`: decode every row `range.start + i`
+    /// whose bit `i` is set in the range-relative `selection_mask` into `output` and 0-based
+    /// `row_offsets`.
     ///
-    /// Dispatches straight to full-block 4-quarter SIMD decoding when every row in the block is
+    /// Dispatches straight to full-block or range SIMD decoding when every row in `range` is
     /// selected, bulk-unpacks 64-row mini-blocks for `WholeDictionary`, and uses 4-quarter ILP
     /// for `Framed` blocks.
     ///
     /// # Errors
-    /// Returns [`CodecError::Row`] wrapping [`RowError::BufferTooSmall`] if `selection_mask` has
-    /// fewer than `ceil(row_count / 64)` words.
-    pub(in crate::block) fn decode_mask_impl(
+    /// Returns [`FrseError::RangeOutOfBounds`] if `range` is inverted or exceeds
+    /// `self.row_count()`, or [`FrseError::BufferTooSmall`] if `selection_mask` has fewer than
+    /// `ceil(range.len() / 64)` words.
+    pub(in crate::block) fn decode_mask_range_impl(
         &self,
+        range: Range<u32>,
         selection_mask: &[u64],
         output: &mut Vec<u8>,
         row_offsets: &mut Vec<u32>,
-        scratch: Option<&mut CodecScratch>,
-    ) -> Result<(), CodecError> {
-        let row_count = self.row_count as usize;
-        let word_count = row_count.div_ceil(BITMAP_WORD_BITS);
+    ) -> Result<(), FrseError> {
+        FrseError::check_range(&range, self.row_count)?;
+        let range_len = (range.end - range.start) as usize;
+        let word_count = range_len.div_ceil(BITMAP_WORD_BITS);
         if selection_mask.len() < word_count {
-            return Err(RowError::buffer_too_small(word_count as u64).into());
+            return Err(FrseError::buffer_too_small(word_count as u64));
         }
-        let selected_rows = count_selected_rows(selection_mask, row_count);
+        let selected_rows = count_selected_rows(selection_mask, range_len);
         if selected_rows == 0 {
             output.clear();
             row_offsets.clear();
             row_offsets.push(0);
             return Ok(());
         }
-        if selected_rows == row_count {
-            self.decode_all_impl(
-                output,
-                row_offsets,
-                scratch.map(|slot| &mut slot.prefix_decode),
-            );
-            return Ok(());
+        if selected_rows == range_len {
+            output.clear();
+            return self.decode_append_range_impl(range, output, row_offsets);
         }
-        let batch_scratch = scratch.map(|slot| &mut slot.batch_offsets);
+        let selection = MaskSelection {
+            selection_mask,
+            range_start: range.start,
+            range_end: range.end,
+            selected_rows: narrow(selected_rows),
+        };
         match &self.data {
             BlockData::WholeDictionary { anchors, ids, .. } => {
                 decode_whole_dictionary_mask_auto(
@@ -379,13 +376,9 @@ impl FrseBlock {
                         ids,
                         row_count: self.row_count,
                     },
-                    MaskSelection {
-                        selection_mask,
-                        selected_rows,
-                    },
+                    selection,
                     output,
                     row_offsets,
-                    batch_scratch,
                 );
             }
             BlockData::Framed {
@@ -393,7 +386,7 @@ impl FrseBlock {
                 row_out_offsets,
                 residuals,
             } => {
-                if row_out_offsets[row_count] == 0 {
+                if row_out_offsets[range.end as usize] == row_out_offsets[range.start as usize] {
                     output.clear();
                     fill_zero_offsets(row_offsets, selected_rows + 1);
                     return Ok(());
@@ -404,16 +397,7 @@ impl FrseBlock {
                     residuals,
                     row_count: self.row_count,
                 };
-                decode_framed_mask(
-                    framed,
-                    MaskSelection {
-                        selection_mask,
-                        selected_rows,
-                    },
-                    output,
-                    row_offsets,
-                    batch_scratch,
-                );
+                decode_framed_mask(framed, selection, output, row_offsets);
             }
         }
         Ok(())
@@ -426,17 +410,17 @@ impl FrseBlock {
     /// valid (clearing `output`).
     ///
     /// # Errors
-    /// Returns [`CodecError::Row`] wrapping [`RowError::BufferTooSmall`] if `selection_mask` has
+    /// Returns [`FrseError::BufferTooSmall`] if `selection_mask` has
     /// fewer than `ceil(row_count / 64)` words.
     pub(in crate::block) fn copy_validity_mask_impl(
         &self,
         selection_mask: &[u64],
         output: &mut Vec<u8>,
-    ) -> Result<bool, CodecError> {
+    ) -> Result<bool, FrseError> {
         let row_count = self.row_count as usize;
         let word_count = row_count.div_ceil(BITMAP_WORD_BITS);
         if selection_mask.len() < word_count {
-            return Err(RowError::buffer_too_small(word_count as u64).into());
+            return Err(FrseError::buffer_too_small(word_count as u64).into());
         }
         Ok(copy_validity_mask(
             self.validity.as_deref(),
@@ -452,16 +436,16 @@ impl FrseBlock {
     /// valid (clearing `output`).
     ///
     /// # Errors
-    /// Returns [`CodecError::Row`] wrapping [`RowError::IdOutOfBounds`] if any index
+    /// Returns [`FrseError::IdOutOfBounds`] if any index
     /// `>= self.row_count()`.
     pub(in crate::block) fn copy_validity_indices_impl(
         &self,
         indices: &[u32],
         output: &mut Vec<u8>,
-    ) -> Result<bool, CodecError> {
+    ) -> Result<bool, FrseError> {
         for &row_u32 in indices {
             if row_u32 >= self.row_count {
-                return Err(RowError::id_out_of_bounds(row_u32).into());
+                return Err(FrseError::id_out_of_bounds(row_u32).into());
             }
         }
         Ok(copy_validity_indices(
@@ -482,9 +466,10 @@ impl FrseBlock {
 fn decode_whole_dictionary_range(
     rows: WholeDictionaryRows<'_>,
     range: Range<usize>,
+    out_base: usize,
     out: &mut Vec<u8>,
     row_offsets: &mut Vec<u32>,
-) {
+) -> Result<(), FrseError> {
     let row_count = rows.row_count as usize;
     assert!(
         range.end <= row_count,
@@ -499,13 +484,12 @@ fn decode_whole_dictionary_range(
     if total == 0 {
         row_offsets.clear();
         row_offsets.resize(range_row_count + 1, 0);
-        out.clear();
-        return;
+        return Ok(());
     }
 
     // Cannot overflow: the range total is at most `u32::MAX` bytes (`config.rs`).
     let needed = total + DECODE_BUFFER_PADDING as usize;
-    ensure_decode_buf(out, needed);
+    ensure_append_decode_buf(out, out_base, needed)?;
     ensure_decode_buf(row_offsets, range_row_count + 1);
     row_offsets.truncate(range_row_count + 1);
     let first_full_group = range.start.div_ceil(MINI_BLOCK_ROWS);
@@ -515,7 +499,7 @@ fn decode_whole_dictionary_range(
             rows,
             range,
             first_full_group..last_full_group,
-            &mut out[..needed],
+            &mut out[out_base..out_base + needed],
             &mut row_offsets[..range_row_count],
             &mut group_ids,
         )
@@ -523,7 +507,7 @@ fn decode_whole_dictionary_range(
         decode_whole_dictionary_range_linear(
             rows,
             range,
-            out,
+            &mut out[out_base..out_base + needed],
             &mut row_offsets[..range_row_count],
             &mut group_ids,
         )
@@ -534,7 +518,8 @@ fn decode_whole_dictionary_range(
         "pass 2 writes exactly the bytes pass 1 counted from the same mini-block ids"
     );
     row_offsets[range_row_count] = write_offset;
-    out.truncate(write_offset as usize);
+    out.truncate(out_base + write_offset as usize);
+    Ok(())
 }
 
 /// Decode a `WholeDictionary` range spanning at least [`WHOLE_DICT_QUARTER_GROUPS_MIN`] interior
@@ -619,14 +604,19 @@ fn decode_whole_dictionary_range_linear(
 
 /// Decode a `WholeDictionary` row range directly in `O(range.len())` without initializing the
 /// block-wide `group_out_offsets` table.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal cold-path range decode helper"
+)]
 fn decode_whole_dictionary_range_cold(
     anchors: &AnchorTable<Sorted>,
     ids: &MiniBlockIds,
     row_count: u32,
     range: Range<usize>,
+    out_base: usize,
     out: &mut Vec<u8>,
     row_offsets: &mut Vec<u32>,
-) {
+) -> Result<(), FrseError> {
     let row_count_usize = row_count as usize;
     assert!(
         range.end <= row_count_usize,
@@ -638,16 +628,16 @@ fn decode_whole_dictionary_range_cold(
     let mut group_ids = [0u32; MINI_BLOCK_ROWS];
 
     if first_group == last_group {
-        decode_whole_dictionary_single_group_cold(
+        return decode_whole_dictionary_single_group_cold(
             anchors,
             ids,
             row_count_usize,
             range,
+            out_base,
             out,
             row_offsets,
             &mut group_ids,
         );
-        return;
     }
 
     // Multi-group cold path: Pass 1 sums bytes over the requested groups only; Pass 2 decodes
@@ -662,12 +652,11 @@ fn decode_whole_dictionary_range_cold(
     if total == 0 {
         row_offsets.clear();
         row_offsets.resize(range_row_count + 1, 0);
-        out.clear();
-        return;
+        return Ok(());
     }
 
     let needed = total + DECODE_BUFFER_PADDING as usize;
-    ensure_decode_buf(out, needed);
+    ensure_append_decode_buf(out, out_base, needed)?;
     ensure_decode_buf(row_offsets, range_row_count + 1);
     row_offsets.truncate(range_row_count + 1);
     let mut write_offset = 0u32;
@@ -684,7 +673,7 @@ fn decode_whole_dictionary_range_cold(
             row_count,
             decode_cursor..decode_cursor + take,
             write_offset,
-            &mut out[..needed],
+            &mut out[out_base..out_base + needed],
             &mut row_offsets[out_row..out_row + take],
             &mut group_ids,
         );
@@ -695,7 +684,8 @@ fn decode_whole_dictionary_range_cold(
         "pass 2 writes exactly the bytes pass 1 counted from the same mini-block ids"
     );
     row_offsets[range_row_count] = write_offset;
-    out.truncate(write_offset as usize);
+    out.truncate(out_base + write_offset as usize);
+    Ok(())
 }
 
 fn sum_whole_dictionary_range_cold(
@@ -734,10 +724,11 @@ fn decode_whole_dictionary_single_group_cold(
     ids: &MiniBlockIds,
     row_count: usize,
     range: Range<usize>,
+    out_base: usize,
     out: &mut Vec<u8>,
     row_offsets: &mut Vec<u32>,
     group_ids: &mut [u32; MINI_BLOCK_ROWS],
-) {
+) -> Result<(), FrseError> {
     let group_index = range.start >> MINI_BLOCK_ROW_SHIFT;
     let lane = range.start & MINI_BLOCK_ROW_MASK;
     let range_row_count = range.len();
@@ -749,11 +740,10 @@ fn decode_whole_dictionary_single_group_cold(
         if total == 0 {
             row_offsets.clear();
             row_offsets.resize(range_row_count + 1, 0);
-            out.clear();
-            return;
+            return Ok(());
         }
         let needed = total + DECODE_BUFFER_PADDING as usize;
-        ensure_decode_buf(out, needed);
+        ensure_append_decode_buf(out, out_base, needed)?;
         ensure_decode_buf(row_offsets, range_row_count + 1);
         row_offsets.truncate(range_row_count + 1);
         let len: u32 = narrow(slice.len());
@@ -762,12 +752,16 @@ fn decode_whole_dictionary_single_group_cold(
             *slot = offset;
             offset += len;
         }
-        let written = copy_repeated_slice(slice, range_row_count, &mut out[..needed]);
+        let written = copy_repeated_slice(
+            slice,
+            range_row_count,
+            &mut out[out_base..out_base + needed],
+        );
         let write_offset: u32 = narrow(written);
         assert_eq!(write_offset as usize, total);
         row_offsets[range_row_count] = write_offset;
-        out.truncate(write_offset as usize);
-        return;
+        out.truncate(out_base + write_offset as usize);
+        return Ok(());
     }
 
     let slice_ids: &[u32] = match ids.group_kind(group_index) {
@@ -791,23 +785,23 @@ fn decode_whole_dictionary_single_group_cold(
     if total == 0 {
         row_offsets.clear();
         row_offsets.resize(range_row_count + 1, 0);
-        out.clear();
-        return;
+        return Ok(());
     }
     let needed = total + DECODE_BUFFER_PADDING as usize;
-    ensure_decode_buf(out, needed);
+    ensure_append_decode_buf(out, out_base, needed)?;
     ensure_decode_buf(row_offsets, range_row_count + 1);
     row_offsets.truncate(range_row_count + 1);
     let write_offset = copy_anchor_ids_to_out(
         anchors,
         slice_ids,
         0,
-        &mut out[..needed],
+        &mut out[out_base..out_base + needed],
         &mut row_offsets[..range_row_count],
     );
     assert_eq!(write_offset as usize, total);
     row_offsets[range_row_count] = write_offset;
-    out.truncate(write_offset as usize);
+    out.truncate(out_base + write_offset as usize);
+    Ok(())
 }
 
 #[inline]
@@ -1054,11 +1048,43 @@ struct FramedRows<'a> {
     row_count: u32,
 }
 
-/// Validated 64-bit selection mask paired with its pre-counted hit total.
+/// Validated range-relative 64-bit selection mask paired with its row range and pre-counted hit
+/// total.
 #[derive(Clone, Copy)]
 struct MaskSelection<'a> {
     selection_mask: &'a [u64],
-    selected_rows: usize,
+    range_start: u32,
+    range_end: u32,
+    selected_rows: u32,
+}
+
+impl MaskSelection<'_> {
+    #[inline(always)]
+    const fn range_len(self) -> usize {
+        (self.range_end - self.range_start) as usize
+    }
+
+    /// Group-aligned 64-bit active mask for `group_index` (`group_index * 64 .. +64`), extracting
+    /// only bits belonging to `self.range_start..self.range_end`.
+    #[inline(always)]
+    fn group_active_mask(self, group_index: usize) -> u64 {
+        let range_start = self.range_start as usize;
+        let range_end = self.range_end as usize;
+        let group_base = group_index * MINI_BLOCK_ROWS;
+        let group_end = group_base + MINI_BLOCK_ROWS;
+        let lo = range_start.max(group_base);
+        let hi = range_end.min(group_end);
+        let count = hi - lo;
+        let lo_lane = lo - group_base;
+        let rel = lo - range_start;
+        let word_index = rel >> BITMAP_WORD_SHIFT;
+        let bit_shift = rel & BITMAP_WORD_MASK;
+        let mut bits = self.selection_mask[word_index] >> bit_shift;
+        if bit_shift != 0 && bit_shift + count > BITMAP_WORD_BITS {
+            bits |= self.selection_mask[word_index + 1] << (BITMAP_WORD_BITS - bit_shift);
+        }
+        (bits & word_tail_mask(count)) << lo_lane
+    }
 }
 
 /// Count set bits in `selection_mask` across `row_count` rows (masking off tail bits).
@@ -1072,30 +1098,14 @@ fn count_selected_rows(selection_mask: &[u64], row_count: usize) -> usize {
     selected_rows
 }
 
-/// Run `body` with caller-supplied `explicit` scratch when present, falling back to `tls_slot`
-/// in thread-local [`QueryScratch`] otherwise.
-#[inline]
-fn with_u32_scratch<R>(
-    explicit: Option<&mut Vec<u32>>,
-    tls_slot: impl FnOnce(&QueryScratch) -> &Cell<Vec<u32>>,
-    body: impl FnOnce(&mut Vec<u32>) -> R,
-) -> R {
-    if let Some(buffer) = explicit {
-        body(buffer)
-    } else {
-        with_query_scratch(tls_slot, body)
-    }
-}
-
 /// Run `build` against `row_offsets` directly when empty (clearing on error so it stays
 /// untouched), or against a reusable scratch buffer when `row_offsets` already holds caller data
 /// (copying into `row_offsets` only after validation succeeds).
 fn with_transactional_offsets(
     row_offsets: &mut Vec<u32>,
-    explicit: Option<&mut Vec<u32>>,
     scratch_slot: impl FnOnce(&QueryScratch) -> &Cell<Vec<u32>>,
-    build: impl FnOnce(&mut Vec<u32>) -> Result<(), CodecError>,
-) -> Result<(), CodecError> {
+    build: impl FnOnce(&mut Vec<u32>) -> Result<(), FrseError>,
+) -> Result<(), FrseError> {
     if row_offsets.is_empty() {
         let result = build(row_offsets);
         if result.is_err() {
@@ -1103,7 +1113,7 @@ fn with_transactional_offsets(
         }
         return result;
     }
-    with_u32_scratch(explicit, scratch_slot, |staged| {
+    with_query_scratch(scratch_slot, |staged| {
         build(staged)?;
         row_offsets.clear();
         row_offsets.extend_from_slice(staged);
@@ -1118,10 +1128,6 @@ struct DeferredWholeDict<'a> {
     row_count: u32,
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "internal dispatch helper bridging BlockData::WholeDictionary to sparse or warm gather"
-)]
 fn decode_whole_dictionary_indices_auto(
     anchors: &LazyAnchorTable,
     ids: &MiniBlockIds,
@@ -1129,8 +1135,7 @@ fn decode_whole_dictionary_indices_auto(
     indices: &[u32],
     output: &mut Vec<u8>,
     row_offsets: &mut Vec<u32>,
-    scratch: Option<&mut CodecScratch>,
-) -> Result<(), CodecError> {
+) -> Result<(), FrseError> {
     if let Some(table) = anchors.get_if_materialized() {
         let rows = WholeDictionaryRows {
             anchors: table,
@@ -1138,7 +1143,7 @@ fn decode_whole_dictionary_indices_auto(
             group_out_offsets: &[],
             row_count,
         };
-        decode_whole_dictionary_indices(rows, indices, output, row_offsets, scratch)
+        decode_whole_dictionary_indices(rows, indices, output, row_offsets)
     } else if should_use_sparse_whole_dict(anchors, indices.len()) {
         decode_whole_dictionary_indices_sparse(
             DeferredWholeDict {
@@ -1149,7 +1154,6 @@ fn decode_whole_dictionary_indices_auto(
             indices,
             output,
             row_offsets,
-            scratch,
         )
     } else {
         let rows = WholeDictionaryRows {
@@ -1158,7 +1162,7 @@ fn decode_whole_dictionary_indices_auto(
             group_out_offsets: &[],
             row_count,
         };
-        decode_whole_dictionary_indices(rows, indices, output, row_offsets, scratch)
+        decode_whole_dictionary_indices(rows, indices, output, row_offsets)
     }
 }
 
@@ -1167,7 +1171,6 @@ fn decode_whole_dictionary_mask_auto(
     selection: MaskSelection<'_>,
     output: &mut Vec<u8>,
     row_offsets: &mut Vec<u32>,
-    batch_scratch: Option<&mut Vec<u32>>,
 ) {
     if let Some(table) = dict.anchors.get_if_materialized() {
         let rows = WholeDictionaryRows {
@@ -1176,16 +1179,9 @@ fn decode_whole_dictionary_mask_auto(
             group_out_offsets: &[],
             row_count: dict.row_count,
         };
-        decode_whole_dictionary_mask(
-            rows,
-            selection.selection_mask,
-            selection.selected_rows,
-            output,
-            row_offsets,
-            batch_scratch,
-        );
-    } else if should_use_sparse_whole_dict(dict.anchors, selection.selected_rows) {
-        decode_whole_dictionary_mask_sparse(dict, selection, output, row_offsets, batch_scratch);
+        decode_whole_dictionary_mask(rows, selection, output, row_offsets);
+    } else if should_use_sparse_whole_dict(dict.anchors, selection.selected_rows as usize) {
+        decode_whole_dictionary_mask_sparse(dict, selection, output, row_offsets);
     } else {
         let rows = WholeDictionaryRows {
             anchors: dict.anchors.get(),
@@ -1193,14 +1189,7 @@ fn decode_whole_dictionary_mask_auto(
             group_out_offsets: &[],
             row_count: dict.row_count,
         };
-        decode_whole_dictionary_mask(
-            rows,
-            selection.selection_mask,
-            selection.selected_rows,
-            output,
-            row_offsets,
-            batch_scratch,
-        );
+        decode_whole_dictionary_mask(rows, selection, output, row_offsets);
     }
 }
 
@@ -1211,34 +1200,19 @@ fn decode_whole_dictionary_indices_sparse(
     indices: &[u32],
     output: &mut Vec<u8>,
     row_offsets: &mut Vec<u32>,
-    scratch: Option<&mut CodecScratch>,
-) -> Result<(), CodecError> {
-    let (resolved_scratch, staged_scratch) = match scratch {
-        Some(slot) => (
-            Some(&mut slot.batch_offsets),
-            Some(&mut slot.staged_offsets),
-        ),
-        None => (None, None),
-    };
-    with_u32_scratch(
-        resolved_scratch,
+) -> Result<(), FrseError> {
+    with_query_scratch(
         |tls| &tls.batch_offsets,
         |resolved_ids| {
             resolved_ids.clear();
             resolved_ids.reserve(indices.len());
             for &row_u32 in indices {
                 if row_u32 >= dict.row_count {
-                    return Err(RowError::id_out_of_bounds(row_u32).into());
+                    return Err(FrseError::id_out_of_bounds(row_u32).into());
                 }
                 resolved_ids.push(dict.ids.get(row_u32 as usize));
             }
-            emit_sparse_whole_dictionary_rows(
-                dict.anchors,
-                resolved_ids,
-                output,
-                row_offsets,
-                staged_scratch,
-            )
+            emit_sparse_whole_dictionary_rows(dict.anchors, resolved_ids, output, row_offsets)
         },
     )
 }
@@ -1250,53 +1224,45 @@ fn decode_whole_dictionary_mask_sparse(
     selection: MaskSelection<'_>,
     output: &mut Vec<u8>,
     row_offsets: &mut Vec<u32>,
-    batch_scratch: Option<&mut Vec<u32>>,
 ) {
-    with_u32_scratch(
-        batch_scratch,
+    with_query_scratch(
         |tls| &tls.batch_offsets,
         |resolved_ids| {
             let mut group_ids = [0u32; MINI_BLOCK_ROWS];
             collect_whole_dictionary_mask_ids(
                 dict.ids,
                 dict.row_count as usize,
-                selection.selection_mask,
-                selection.selected_rows,
+                selection,
                 resolved_ids,
                 &mut group_ids,
             );
-            emit_sparse_whole_dictionary_rows(
-                dict.anchors,
-                resolved_ids,
-                output,
-                row_offsets,
-                None,
-            )
-            .expect("mask selection is bounded by block decoded size <= u32::MAX");
+            emit_sparse_whole_dictionary_rows(dict.anchors, resolved_ids, output, row_offsets)
+                .expect("mask selection is bounded by block decoded size <= u32::MAX");
         },
     );
 }
 
-/// Collect the anchor IDs selected by `selection_mask` into `resolved_ids` without touching the
+/// Collect the anchor IDs selected by `selection` into `resolved_ids` without touching the
 /// anchor table.
 fn collect_whole_dictionary_mask_ids(
     ids: &MiniBlockIds,
     row_count: usize,
-    selection_mask: &[u64],
-    selected_rows: usize,
+    selection: MaskSelection<'_>,
     resolved_ids: &mut Vec<u32>,
     group_ids: &mut [u32; MINI_BLOCK_ROWS],
 ) {
-    let word_count = row_count.div_ceil(BITMAP_WORD_BITS);
+    let selected_rows = selection.selected_rows as usize;
+    let first_group = (selection.range_start as usize) >> MINI_BLOCK_ROW_SHIFT;
+    let last_group = ((selection.range_end as usize) - 1) >> MINI_BLOCK_ROW_SHIFT;
     resolved_ids.clear();
     resolved_ids.reserve(selected_rows);
-    for (word_index, &raw_word) in selection_mask.iter().take(word_count).enumerate() {
-        let group_len = (row_count - word_index * MINI_BLOCK_ROWS).min(MINI_BLOCK_ROWS);
-        let active = raw_word & word_tail_mask(group_len);
+    for group_index in first_group..=last_group {
+        let group_len = group_row_count(row_count, group_index);
+        let active = selection.group_active_mask(group_index);
         if active == 0 {
             continue;
         }
-        let kind = ids.group_kind(word_index);
+        let kind = ids.group_kind(group_index);
         let repeated_id = match kind {
             GroupKind::Constant(id) => Some(id),
             GroupKind::Sparse {
@@ -1308,7 +1274,7 @@ fn collect_whole_dictionary_mask_ids(
         if let Some(anchor_id) = repeated_id {
             resolved_ids.extend(std::iter::repeat_n(anchor_id, active.count_ones() as usize));
         } else if matches!(kind, GroupKind::Packed) && active.count_ones() <= 4 {
-            let group_base = word_index * MINI_BLOCK_ROWS;
+            let group_base = group_index * MINI_BLOCK_ROWS;
             let mut bits = active;
             while bits != 0 {
                 let lane = bits.trailing_zeros() as usize;
@@ -1316,7 +1282,7 @@ fn collect_whole_dictionary_mask_ids(
                 resolved_ids.push(ids.get(group_base + lane));
             }
         } else {
-            ids.unpack_group_ids(word_index, group_len, kind, group_ids);
+            ids.unpack_group_ids(group_index, group_len, kind, group_ids);
             let mut bits = active;
             while bits != 0 {
                 let lane = bits.trailing_zeros() as usize;
@@ -1337,10 +1303,10 @@ fn emit_single_sparse_whole_dictionary_value(
     count: usize,
     output: &mut Vec<u8>,
     row_offsets: &mut Vec<u32>,
-) -> Result<(), CodecError> {
+) -> Result<(), FrseError> {
     let total_u64 = (value.len() as u64) * (count as u64);
     let Ok(total_u32) = u32::try_from(total_u64) else {
-        return Err(CodecError::OffsetOverflow {
+        return Err(FrseError::OffsetOverflow {
             detail: "decoded byte length exceeds u32::MAX",
         });
     };
@@ -1403,8 +1369,7 @@ fn emit_sparse_whole_dictionary_rows(
     resolved_ids: &mut [u32],
     output: &mut Vec<u8>,
     row_offsets: &mut Vec<u32>,
-    staged_scratch: Option<&mut Vec<u32>>,
-) -> Result<(), CodecError> {
+) -> Result<(), FrseError> {
     let mut unique_ids = resolved_ids.to_vec();
     unique_ids.sort_unstable();
     unique_ids.dedup();
@@ -1439,7 +1404,6 @@ fn emit_sparse_whole_dictionary_rows(
 
             with_transactional_offsets(
                 row_offsets,
-                staged_scratch,
                 |tls| &tls.anchor_state,
                 |offsets| {
                     offsets.clear();
@@ -1454,7 +1418,7 @@ fn emit_sparse_whole_dictionary_rows(
                         let len = sparse_offsets[pos + 1] - sparse_offsets[pos];
                         total_u64 += u64::from(len);
                         let Ok(running_offset) = u32::try_from(total_u64) else {
-                            return Err(CodecError::OffsetOverflow {
+                            return Err(FrseError::OffsetOverflow {
                                 detail: "decoded byte length exceeds u32::MAX",
                             });
                         };
@@ -1491,30 +1455,20 @@ fn decode_whole_dictionary_indices(
     indices: &[u32],
     output: &mut Vec<u8>,
     row_offsets: &mut Vec<u32>,
-    scratch: Option<&mut CodecScratch>,
-) -> Result<(), CodecError> {
+) -> Result<(), FrseError> {
     let WholeDictionaryRows {
         anchors,
         ids,
         row_count,
         ..
     } = rows;
-    let (resolved_scratch, staged_scratch) = match scratch {
-        Some(slot) => (
-            Some(&mut slot.batch_offsets),
-            Some(&mut slot.staged_offsets),
-        ),
-        None => (None, None),
-    };
-    with_u32_scratch(
-        resolved_scratch,
+    with_query_scratch(
         |tls| &tls.batch_offsets,
         |resolved_ids| {
             resolved_ids.clear();
             resolved_ids.reserve(indices.len());
             with_transactional_offsets(
                 row_offsets,
-                staged_scratch,
                 |tls| &tls.anchor_state,
                 |offsets| {
                     offsets.clear();
@@ -1523,13 +1477,13 @@ fn decode_whole_dictionary_indices(
                     let mut total_u64 = 0u64;
                     for &row_u32 in indices {
                         if row_u32 >= row_count {
-                            return Err(RowError::id_out_of_bounds(row_u32).into());
+                            return Err(FrseError::id_out_of_bounds(row_u32).into());
                         }
                         let anchor_id = ids.get(row_u32 as usize);
                         resolved_ids.push(anchor_id);
                         total_u64 += anchors.len_of(anchor_id as usize) as u64;
                         let Ok(running_offset) = u32::try_from(total_u64) else {
-                            return Err(CodecError::OffsetOverflow {
+                            return Err(FrseError::OffsetOverflow {
                                 detail: "decoded byte length exceeds u32::MAX",
                             });
                         };
@@ -1617,11 +1571,9 @@ fn decode_framed_indices(
     indices: &[u32],
     output: &mut Vec<u8>,
     row_offsets: &mut Vec<u32>,
-    staged_scratch: Option<&mut Vec<u32>>,
-) -> Result<(), CodecError> {
+) -> Result<(), FrseError> {
     with_transactional_offsets(
         row_offsets,
-        staged_scratch,
         |scratch| &scratch.batch_offsets,
         |offsets| {
             offsets.clear();
@@ -1630,11 +1582,11 @@ fn decode_framed_indices(
             let mut total_u64 = 0u64;
             for &row_u32 in indices {
                 if row_u32 >= framed.row_count {
-                    return Err(RowError::id_out_of_bounds(row_u32).into());
+                    return Err(FrseError::id_out_of_bounds(row_u32).into());
                 }
                 total_u64 += row_len(framed.row_out_offsets, row_u32 as usize) as u64;
                 let Ok(running_offset) = u32::try_from(total_u64) else {
-                    return Err(CodecError::OffsetOverflow {
+                    return Err(FrseError::OffsetOverflow {
                         detail: "decoded byte length exceeds u32::MAX",
                     });
                 };
@@ -1671,26 +1623,26 @@ fn decode_framed_mask(
     selection: MaskSelection<'_>,
     output: &mut Vec<u8>,
     row_offsets: &mut Vec<u32>,
-    batch_scratch: Option<&mut Vec<u32>>,
 ) {
-    let row_count = framed.row_count as usize;
-    let word_count = row_count.div_ceil(BITMAP_WORD_BITS);
-    with_u32_scratch(
-        batch_scratch,
+    let range_start = selection.range_start as usize;
+    let range_len = selection.range_len();
+    let selected_rows = selection.selected_rows as usize;
+    let word_count = range_len.div_ceil(BITMAP_WORD_BITS);
+    with_query_scratch(
         |scratch| &scratch.batch_offsets,
         |selected_ids| {
             selected_ids.clear();
-            selected_ids.reserve(selection.selected_rows);
+            selected_ids.reserve(selected_rows);
             row_offsets.clear();
-            row_offsets.reserve(selection.selected_rows + 1);
+            row_offsets.reserve(selected_rows + 1);
             row_offsets.push(0);
             let mut running_offset = 0u32;
             for (word_index, &raw_word) in
                 selection.selection_mask.iter().take(word_count).enumerate()
             {
-                let count = (row_count - word_index * BITMAP_WORD_BITS).min(BITMAP_WORD_BITS);
+                let count = (range_len - word_index * BITMAP_WORD_BITS).min(BITMAP_WORD_BITS);
                 let mut active = raw_word & word_tail_mask(count);
-                let base_row = word_index * BITMAP_WORD_BITS;
+                let base_row = range_start + word_index * BITMAP_WORD_BITS;
                 while active != 0 {
                     let bit = active.trailing_zeros() as usize;
                     active &= active - 1;
@@ -1702,7 +1654,7 @@ fn decode_framed_mask(
             }
             assert_eq!(
                 selected_ids.len(),
-                selection.selected_rows,
+                selected_rows,
                 "mask scan collects exactly the counted selected bits"
             );
             let total = running_offset as usize;
@@ -1971,21 +1923,17 @@ fn finish_quarter_tails<S: Simd>(
 /// mini-block a second time.
 fn decode_whole_dictionary_mask(
     rows: WholeDictionaryRows<'_>,
-    selection_mask: &[u64],
-    selected_rows: usize,
+    selection: MaskSelection<'_>,
     out: &mut Vec<u8>,
     row_offsets: &mut Vec<u32>,
-    batch_scratch: Option<&mut Vec<u32>>,
 ) {
-    with_u32_scratch(
-        batch_scratch,
+    with_query_scratch(
         |scratch| &scratch.batch_offsets,
         |resolved_ids| {
             let mut group_ids = [0u32; MINI_BLOCK_ROWS];
             let total = whole_dictionary_mask_offsets(
                 rows,
-                selection_mask,
-                selected_rows,
+                selection,
                 row_offsets,
                 resolved_ids,
                 &mut group_ids,
@@ -2009,15 +1957,16 @@ fn decode_whole_dictionary_mask(
 
 fn whole_dictionary_mask_offsets(
     rows: WholeDictionaryRows<'_>,
-    selection_mask: &[u64],
-    selected_rows: usize,
+    selection: MaskSelection<'_>,
     row_offsets: &mut Vec<u32>,
     resolved_ids: &mut Vec<u32>,
     group_ids: &mut [u32; MINI_BLOCK_ROWS],
 ) -> usize {
     let WholeDictionaryRows { anchors, ids, .. } = rows;
     let row_count = rows.row_count as usize;
-    let word_count = row_count.div_ceil(BITMAP_WORD_BITS);
+    let selected_rows = selection.selected_rows as usize;
+    let first_group = (selection.range_start as usize) >> MINI_BLOCK_ROW_SHIFT;
+    let last_group = ((selection.range_end as usize) - 1) >> MINI_BLOCK_ROW_SHIFT;
     row_offsets.clear();
     row_offsets.reserve(selected_rows + 1);
     row_offsets.push(0);
@@ -2025,13 +1974,13 @@ fn whole_dictionary_mask_offsets(
     resolved_ids.reserve(selected_rows);
 
     let mut running_offset = 0u32;
-    for (word_index, &raw_word) in selection_mask.iter().take(word_count).enumerate() {
-        let group_len = (row_count - word_index * MINI_BLOCK_ROWS).min(MINI_BLOCK_ROWS);
-        let active = raw_word & word_tail_mask(group_len);
+    for group_index in first_group..=last_group {
+        let group_len = group_row_count(row_count, group_index);
+        let active = selection.group_active_mask(group_index);
         if active == 0 {
             continue;
         }
-        let kind = ids.group_kind(word_index);
+        let kind = ids.group_kind(group_index);
         let repeated_id = match kind {
             GroupKind::Constant(id) => Some(id),
             GroupKind::Sparse {
@@ -2050,7 +1999,7 @@ fn whole_dictionary_mask_offsets(
                 resolved_ids,
             );
         } else if matches!(kind, GroupKind::Packed) && active.count_ones() <= 4 {
-            let group_base = word_index * MINI_BLOCK_ROWS;
+            let group_base = group_index * MINI_BLOCK_ROWS;
             running_offset = push_active_mask_ids(
                 anchors,
                 active,
@@ -2060,7 +2009,7 @@ fn whole_dictionary_mask_offsets(
                 |lane| ids.get(group_base + lane),
             );
         } else {
-            ids.unpack_group_ids(word_index, group_len, kind, group_ids);
+            ids.unpack_group_ids(group_index, group_len, kind, group_ids);
             running_offset = push_active_mask_ids(
                 anchors,
                 active,
@@ -2190,7 +2139,13 @@ mod tests {
         let (mut out, mut row_offsets) = (Vec::new(), Vec::new());
         for mask in masks {
             let sel = count_selected_rows(mask, row_ids.len());
-            decode_whole_dictionary_mask(rows, mask, sel, &mut out, &mut row_offsets, None);
+            let selection = MaskSelection {
+                selection_mask: mask,
+                range_start: 0,
+                range_end: narrow(row_ids.len()),
+                selected_rows: narrow(sel),
+            };
+            decode_whole_dictionary_mask(rows, selection, &mut out, &mut row_offsets);
             let (mut exp_b, mut exp_o) = (Vec::new(), vec![0u32]);
             for (i, &id) in row_ids.iter().enumerate() {
                 if ((mask[i / 64] >> (i % 64)) & 1) != 0 {
@@ -2230,10 +2185,10 @@ mod tests {
     #[test]
     fn cold_whole_dictionary_range_stays_lazy_and_matches_warm_and_all() {
         let wire = build_mixed_whole_dictionary_wire();
-        let cold = FrseBlock::from_bytes_trusted(&wire, &crate::ReadOptions::default())
+        let cold = FrseBlock::from_bytes_trusted(&wire, &crate::DecodeOptions::default())
             .expect("from_bytes_trusted");
         let warm =
-            FrseBlock::from_bytes(&wire, &crate::ReadOptions::default()).expect("from_bytes");
+            FrseBlock::from_bytes(&wire, &crate::DecodeOptions::default()).expect("from_bytes");
         let is_offsets_init = |b: &FrseBlock| match &b.data {
             BlockData::WholeDictionary {
                 group_out_offsets, ..
@@ -2326,7 +2281,7 @@ mod tests {
             .collect();
         let input = crate::EncodeInput::slices(&rows).with_validity(&validity);
         let mut base = crate::FrseCodec::default()
-            .encode_with(input, crate::EncodeOptions::default())
+            .encode_with(input)
             .expect("encode WholeDictionary");
         assert_eq!(base.anchor_mode(), crate::AnchorMode::WholeDictionary);
         assert!(base.symbol_table.is_some());
@@ -2421,13 +2376,14 @@ mod tests {
     }
 
     fn verify_sparse_whole_dict_variant(label: &str, wire: &[u8]) {
-        let warm = FrseBlock::from_bytes(wire, &crate::ReadOptions::default()).expect("from_bytes");
+        let warm =
+            FrseBlock::from_bytes(wire, &crate::DecodeOptions::default()).expect("from_bytes");
         let row_count_u32 = warm.row_count();
         let row_count = row_count_u32 as usize;
         let (mut all_bytes, mut all_offsets) = (Vec::new(), Vec::new());
         warm.decode().all(&mut all_bytes, &mut all_offsets);
 
-        let cold = FrseBlock::from_bytes_trusted(wire, &crate::ReadOptions::default())
+        let cold = FrseBlock::from_bytes_trusted(wire, &crate::DecodeOptions::default())
             .expect("from_bytes_trusted");
         assert!(!is_anchors_materialized(&cold), "{label}: starts lazy");
         let (mut out, mut off) = (Vec::new(), Vec::new());

@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use arrow_array::{Array, LargeStringArray, StringArray, StringViewArray};
-use frse::{CodecConfig, EncodeOptions, FrseBlock, FrseCodec, SeedDictionary};
+use frse::{CodecConfig, FrseBlock, FrseCodec};
 use official_baselines::{OfficialFsst8, OfficialFsst12, OfficialOnPair, flatten_rows};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
@@ -317,27 +317,17 @@ fn bench_frse(
     checksum: &mut u64,
 ) -> Result<(Metric, Vec<FrseBlock>, String), String> {
     let codec = FrseCodec::with_config(config);
-    let seed: Option<SeedDictionary> = if use_seed && blocks.len() >= 2 {
-        Some(SeedDictionary::train(&blocks[0].valid_rows, &config))
-    } else {
-        None
-    };
+    let _ = use_seed;
 
     let t0 = Instant::now();
     let mut encoded = Vec::with_capacity(blocks.len());
-    for (block_idx, blk) in blocks.iter().enumerate() {
+    for blk in blocks {
         let mut input = frse::EncodeInput::slices(&blk.rows);
         if let Some(validity) = blk.validity.as_deref() {
             input = input.with_validity(validity);
         }
-        let mut options = EncodeOptions::new();
-        if let Some(ref sd) = seed
-            && block_idx > 0
-        {
-            options = options.with_seed(sd);
-        }
         let enc = codec
-            .encode_with(input, options)
+            .encode_with(input)
             .map_err(|err| format!("FRSE encode failed: {err}"))?;
         encoded.push(enc);
     }
@@ -781,7 +771,7 @@ fn run_query_and_take_suite(
             if let Some(validity) = blk.validity.as_deref() {
                 input = input.with_validity(validity);
             }
-            if let Ok(enc) = codec.encode_with(input, frse::EncodeOptions::new()) {
+            if let Ok(enc) = codec.encode_with(input) {
                 frse_blocks.push(enc);
             }
         }
@@ -902,7 +892,7 @@ fn run_query_and_take_suite(
             if let Some(validity) = blk0.validity.as_deref() {
                 input = input.with_validity(validity);
             }
-            let Ok(frse_blk) = codec.encode_with(input, frse::EncodeOptions::new()) else {
+            let Ok(frse_blk) = codec.encode_with(input) else {
                 continue;
             };
             let zstd_blk =

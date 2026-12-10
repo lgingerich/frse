@@ -1,5 +1,5 @@
 //! Zero-escape dual-width phrase symbol engine (`U8` 1B/code and `U12` 1.5B/code, 16-byte SIMD
-//! phrases) plus reusable column-level [`SeedDictionary`].
+//! phrases).
 //!
 //! Submodules:
 //! - [`index`]: Shared lossless 4-way cache-line `PhraseIndex` (+ overflow) and 2-byte LUT phrase
@@ -7,8 +7,7 @@
 //! - [`train`]: Multi-round conflict-aware pair-merge dictionary trainer and unified scratch.
 //! - [`encode`]: Greedy zero-escape `U8` / `U12` single-slice and uniform batch encoders.
 //! - [`decode`]: Fixed-size 16B-stride `fearless_simd` and `O(1)` random-access decoders.
-//! - [`wire`]: `SymbolTable` / `SeedDictionary` serialization, deserialization, and stream
-//!   validation.
+//! - [`wire`]: `SymbolTable` serialization, deserialization, and stream validation.
 //! - [`query`]: First-token verdicts, early-exit token predicates, and Shift-And NFA `CONTAINS`.
 
 /// Run `$call` with the const `$tier` bound to the `U12` power-of-two table tier equal to
@@ -57,7 +56,7 @@ pub(crate) mod query;
 mod train;
 mod wire;
 
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 
 pub(crate) use encode::SymbolEncoder;
 pub(crate) use query::{
@@ -68,17 +67,7 @@ pub(crate) use query::{
     symbol_early_exit_eq_ignore_ascii_case, symbol_early_exit_starts_with,
     symbol_early_exit_starts_with_ignore_ascii_case, symbol_streams_cmp, symbol_streams_eq,
 };
-#[cfg(test)]
-pub(crate) use train::has_symbol_train_thread_scratch;
-pub(crate) use train::{
-    SymbolProbeResult, SymbolProbeTargets, SymbolScratchSlot, scan_present_bytes,
-};
-
-/// Release all per-thread symbol scratch buffers (training/encoding workspace and filter verdicts).
-pub(crate) fn release_symbol_thread_scratch() {
-    train::release_symbol_train_thread_scratch();
-    crate::util::scratch::release_scratch(&query::VERDICT_SCRATCH);
-}
+pub(crate) use train::{SymbolProbeResult, SymbolProbeTargets};
 
 use crate::config::{CodecConfig, DECODE_BUFFER_PADDING};
 
@@ -252,105 +241,6 @@ pub(super) const fn u12_byte_offset(token_index: usize) -> usize {
     token_index * 3 / 2
 }
 
-/// Pretrained column-level seed dictionary shared across many blocks or 64 KiB storage pages
-/// (lower-level API).
-///
-/// Sharing a single `SeedDictionary` eliminates both per-page dictionary training time and
-/// per-page dictionary storage overhead on the wire. Each block encoded with an external seed
-/// records its 128-bit [`fingerprint`](Self::fingerprint) so mismatched seeds fail fast with
-/// [`CodecError::SeedMismatch`](crate::CodecError::SeedMismatch).
-///
-/// Dictionaries trained with [`SymbolWidth::U12`] include fallback entries for all 256 single-byte
-/// values (`0..=255`) so unseen bytes on future pages never trigger per-page fallback training.
-/// On [`from_bytes`](Self::from_bytes), the encoder lookup table is constructed lazily on first
-/// encode so read-only query/decode paths pay zero encoder memory or CPU.
-///
-/// # Example
-///
-/// ```
-/// use frse::{
-///     CodecConfig, EncodeInput, EncodeOptions, FrseBlock, FrseCodec, ReadOptions, SeedDictionary,
-/// };
-///
-/// let sample: Vec<&[u8]> = vec![
-///     b"https://cdn.example.org/assets/v1/alpha.js",
-///     b"https://cdn.example.org/assets/v1/beta.js",
-/// ];
-/// let config = CodecConfig::default();
-/// let seed = SeedDictionary::train(&sample, &config);
-/// let seed_wire = seed.to_bytes();
-///
-/// let codec = FrseCodec::with_config(config);
-/// let page = codec.encode_with(
-///     EncodeInput::slices(&sample),
-///     EncodeOptions::new().with_seed(&seed),
-/// )?;
-/// let page_wire = page.to_bytes();
-///
-/// let loaded_seed = SeedDictionary::from_bytes(&seed_wire)?;
-/// let loaded_page =
-///     FrseBlock::from_bytes(&page_wire, &ReadOptions::new().with_seed(&loaded_seed))?;
-/// assert_eq!(loaded_page.row_count(), 2);
-/// # Ok::<(), frse::CodecError>(())
-/// ```
-#[derive(Debug, Clone)]
-pub struct SeedDictionary {
-    pub(crate) symbol_table: Arc<SymbolTable>,
-    pub(super) encoder: Arc<OnceLock<SymbolEncoder>>,
-    pub(super) fingerprint: u128,
-}
-
-impl SeedDictionary {
-    /// Train a reusable column-level seed dictionary from representative sample rows.
-    ///
-    /// # Panics
-    /// Panics only if an internal invariant is broken, which is a bug in this crate; never on
-    /// caller input.
-    #[must_use]
-    pub fn train(sample_rows: &[&[u8]], config: &CodecConfig) -> Self {
-        let (symbol_table, encoder) = SymbolTable::train_seed(sample_rows, config);
-        if symbol_table.width == SymbolWidth::U12 {
-            let every_byte: Vec<u8> = (0..=u8::MAX).collect();
-            assert!(
-                encoder.covers_all_bytes(&every_byte),
-                "U12 seeds carry all 256 single-byte fallbacks so unseen bytes never escape"
-            );
-        }
-        let fingerprint = symbol_table.fingerprint();
-        Self {
-            symbol_table,
-            encoder: Arc::new(OnceLock::from(encoder)),
-            fingerprint,
-        }
-    }
-
-    /// Borrow (or lazily construct on first encode) the greedy encoder for this seed dictionary.
-    #[inline]
-    #[must_use]
-    pub(crate) fn encoder(&self) -> &SymbolEncoder {
-        self.encoder
-            .get_or_init(|| SymbolEncoder::from_symbol_table(Arc::clone(&self.symbol_table)))
-    }
-
-    /// Number of symbols in this seed dictionary.
-    #[must_use]
-    pub fn symbol_count(&self) -> u16 {
-        self.symbol_table.symbol_count
-    }
-
-    /// Symbol code width selected for this seed dictionary.
-    #[must_use]
-    pub fn symbol_width(&self) -> SymbolWidth {
-        self.symbol_table.width
-    }
-
-    /// Deterministic 128-bit SipHash-2-4 fingerprint of the canonical dictionary wire bytes.
-    #[must_use]
-    pub const fn fingerprint(&self) -> u128 {
-        self.fingerprint
-    }
-}
-
 impl SymbolTable {
     /// The one constructor. Asserts the O(1) shape invariants: at most `SYMBOLS_MAX` symbols
     /// (256 for `U8`), both tables padded to the width's capacity tier, and `len_max` in
@@ -487,6 +377,15 @@ impl SymbolTable {
     pub(crate) fn phrase(&self, symbol_index: usize) -> &[u8] {
         let len = usize::from(self.lens_pad[symbol_index]);
         &self.table16[symbol_index][..len]
+    }
+
+    /// True iff every byte across all active phrases in this dictionary is ASCII (`<= 0x7F`).
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_ascii(&self) -> bool {
+        self.table16[..usize::from(self.symbol_count)]
+            .iter()
+            .all(|entry| entry.is_ascii())
     }
 
     /// Lazily computed 256-bit presence bitmask of every byte appearing in at least one active

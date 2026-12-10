@@ -1,11 +1,11 @@
-//! Per-row calls reject out-of-range ids and short buffers with [`RowError`] on every block
+//! Per-row calls reject out-of-range ids and short buffers with [`FrseError`] on every block
 //! layout, instead of panicking or returning another row's data.
 //!
 //! The row counts are deliberately not multiples of 64: `WholeDictionary` stores ids in 64-row
 //! groups, so ids just past the end land inside the last group's padding and index real dictionary
 //! entries unless they are checked.
 
-use frse::{AnchorMode, CodecError, FrseBlock, FrseBlockRef, FrseCodec, ReadOptions, RowError};
+use frse::{AnchorMode, DecodeOptions, FrseBlock, FrseBlockRef, FrseCodec, FrseError};
 
 const NUM_ROWS: u32 = 100;
 
@@ -17,9 +17,7 @@ fn layouts() -> Vec<(&'static str, FrseBlock)> {
         if let Some(validity) = validity {
             input = input.with_validity(validity);
         }
-        codec
-            .encode_with(input, frse::EncodeOptions::new())
-            .unwrap()
+        codec.encode_with(input).unwrap()
     };
     let constant: Vec<String> = (0..NUM_ROWS).map(|_| "hello".to_owned()).collect();
     let low_cardinality: Vec<String> = (0..NUM_ROWS)
@@ -60,26 +58,26 @@ fn out_of_range_ids() -> [u32; 5] {
 }
 
 /// The error a per-row call must return for out-of-range `index`.
-fn out_of_bounds_error<T>(id: u32) -> Result<T, RowError> {
-    Err(RowError::IdOutOfBounds { id })
+fn out_of_bounds_error<T>(id: u32) -> Result<T, FrseError> {
+    Err(FrseError::IdOutOfBounds { id })
 }
 
-fn range_out_of_bounds_error<T>(range: std::ops::Range<u32>) -> Result<T, RowError> {
-    Err(RowError::RangeOutOfBounds {
+fn range_out_of_bounds_error<T>(range: std::ops::Range<u32>) -> Result<T, FrseError> {
+    Err(FrseError::RangeOutOfBounds {
         start: range.start,
         end: range.end,
     })
 }
 
 /// The error a call must return when its buffer needs `required` elements.
-fn buffer_too_small_error<T>(required: usize) -> Result<T, RowError> {
-    Err(RowError::BufferTooSmall {
+fn buffer_too_small_error<T>(required: usize) -> Result<T, FrseError> {
+    Err(FrseError::BufferTooSmall {
         required: required as u64,
     })
 }
 
 /// Out-of-range row ids (at `row_count`, past padding, and `u32::MAX`) return
-/// `RowError::IdOutOfBounds` on every per-row `FrseBlock` and `FrseBlockRef` method across all
+/// `FrseError::IdOutOfBounds` on every per-row `FrseBlock` and `FrseBlockRef` method across all
 /// layouts.
 #[test]
 fn out_of_range_row_ids_are_rejected_on_every_layout() {
@@ -90,7 +88,7 @@ fn out_of_range_row_ids_are_rejected_on_every_layout() {
         seen_whole_dict |= block.anchor_mode() == AnchorMode::WholeDictionary;
         seen_framed |= block.anchor_mode() != AnchorMode::WholeDictionary;
         let wire = block.to_bytes();
-        let block_ref = FrseBlockRef::from_bytes_trusted(&wire, &ReadOptions::default()).unwrap();
+        let block_ref = FrseBlockRef::from_bytes_trusted(&wire, &DecodeOptions::default()).unwrap();
         let mut vec_out = Vec::new();
         let mut slice_out = vec![0u8; 256];
 
@@ -241,7 +239,7 @@ fn out_of_range_row_ids_are_rejected_on_every_layout() {
 }
 
 /// `decode_row_into_slice` and `decode_row_exact` reject buffers one byte short of the required
-/// length with `RowError::BufferTooSmall` instead of panicking or overrunning.
+/// length with `FrseError::BufferTooSmall` instead of panicking or overrunning.
 #[test]
 fn short_output_buffers_are_rejected_not_overrun() {
     for (label, block) in layouts() {
@@ -275,7 +273,7 @@ fn short_output_buffers_are_rejected_not_overrun() {
 }
 
 /// `WholeDictionaryExport` accepts the last valid id/range and rejects out-of-bounds dictionary
-/// ids, inverted/past-end ranges, and undersized output slices with typed `RowError`s.
+/// ids, inverted/past-end ranges, and undersized output slices with typed `FrseError`s.
 #[test]
 fn whole_dict_export_rejects_bad_ids_ranges_and_buffers() {
     let (_, block) = layouts().swap_remove(1);
@@ -318,17 +316,17 @@ fn whole_dict_export_rejects_bad_ids_ranges_and_buffers() {
     );
 }
 
-/// Batch calls can fail in other ways too, so they return `CodecError`, but a bad id, range, or
-/// buffer is reported through the same `RowError` that per-row calls return, never a second
+/// Batch calls can fail in other ways too, so they return `FrseError`, but a bad id, range, or
+/// buffer is reported through the same `FrseError` that per-row calls return, never a second
 /// spelling of the same condition.
 #[test]
 fn batch_calls_report_the_same_row_error_wrapped() {
-    fn wrapped<T>(err: Result<T, RowError>) -> Result<T, CodecError> {
-        err.map_err(CodecError::Row)
+    fn wrapped<T>(err: Result<T, FrseError>) -> Result<T, FrseError> {
+        err
     }
     for (label, block) in layouts() {
         let wire = block.to_bytes();
-        let block_ref = FrseBlockRef::from_bytes_trusted(&wire, &ReadOptions::default()).unwrap();
+        let block_ref = FrseBlockRef::from_bytes_trusted(&wire, &DecodeOptions::default()).unwrap();
         let (mut decoded_data, mut offsets, mut validity) = (Vec::new(), Vec::new(), Vec::new());
         let past_end = NUM_ROWS + 1;
         let bad_index = NUM_ROWS;

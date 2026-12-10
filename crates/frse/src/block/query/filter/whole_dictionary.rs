@@ -1585,8 +1585,9 @@ mod tests {
         make_filter().contains(b"00", &mut bm).expect("contains");
         verify(&bm, &|s| s.windows(2).any(|w| w == b"00"));
         let needles = [first, mid, last, b"__absent__"];
-        let set = crate::InSet::new(&needles);
-        make_filter().in_set(&set, &mut bm).expect("in_set");
+        make_filter()
+            .in_values(&needles, &mut bm)
+            .expect("in_values");
         verify(&bm, &|s| s == first || s == mid || s == last);
     }
 
@@ -1628,9 +1629,7 @@ mod tests {
                 }
             }
             let input = crate::EncodeInput::slices(&raw_rows).with_validity(&validity);
-            let block = codec
-                .encode_with(input, crate::EncodeOptions::default())
-                .expect("encode_with");
+            let block = codec.encode_with(input).expect("encode_with");
             let words = num_rows.div_ceil(64);
             let sparse_sel = vec![0x0001_0000_0010_0005u64; words];
             let dense_sel = vec![0x55AA_F0F0_CCCC_3333u64; words];

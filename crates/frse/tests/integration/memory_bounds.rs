@@ -5,8 +5,8 @@
 use std::ops::Bound;
 
 use frse::{
-    AnchorMode, CodecConfig, CodecError, CodecScratch, EncodeOptions, FrseBlock, FrseBlockRef,
-    FrseCodec, ReadOptions, ResidualMode, RowError, SeedDictionary,
+    AnchorMode, CodecConfig, DecodeOptions, FrseBlock, FrseBlockRef, FrseCodec, FrseError,
+    ResidualMode,
 };
 
 fn decode_bitmap(bitmap: &[u64], num_rows: usize) -> Vec<bool> {
@@ -32,9 +32,7 @@ fn encode_options(codec: &FrseCodec, rows: &[Option<&[u8]>]) -> FrseBlock {
     if has_null {
         input = input.with_validity(validity.as_slice());
     }
-    codec
-        .encode_with(input, frse::EncodeOptions::new())
-        .unwrap()
+    codec.encode_with(input).unwrap()
 }
 
 /// `FrseBlockRef::total_raw_bytes` and `decoded_buffer_len` agree with the owned block across all
@@ -100,11 +98,11 @@ fn block_ref_zero_copy_total_raw_bytes_and_no_materialization() {
         for (label, block_ref) in [
             (
                 "checksummed",
-                FrseBlockRef::from_bytes_checksummed(&wire, &ReadOptions::default()).unwrap(),
+                FrseBlockRef::from_bytes_checksummed(&wire, &DecodeOptions::default()).unwrap(),
             ),
             (
                 "trusted",
-                FrseBlockRef::from_bytes_trusted(&wire, &ReadOptions::default()).unwrap(),
+                FrseBlockRef::from_bytes_trusted(&wire, &DecodeOptions::default()).unwrap(),
             ),
         ] {
             assert!(
@@ -141,7 +139,7 @@ fn block_ref_zero_copy_total_raw_bytes_and_no_materialization() {
         .collect();
     let block = encode_options(&codec, &nullable_whole_dict);
     let wire = block.to_bytes();
-    let block_ref = FrseBlockRef::from_bytes_trusted(&wire, &ReadOptions::default()).unwrap();
+    let block_ref = FrseBlockRef::from_bytes_trusted(&wire, &DecodeOptions::default()).unwrap();
     assert!(!block_ref.is_materialized());
     assert_eq!(
         block_ref.total_raw_bytes().unwrap(),
@@ -152,7 +150,7 @@ fn block_ref_zero_copy_total_raw_bytes_and_no_materialization() {
 }
 
 /// `decode_all_into` succeeds with caller-sized buffers (including empty blocks) and rejects
-/// buffers shorter than `decoded_buffer_len` or `row_count + 1` with `RowError::BufferTooSmall`.
+/// buffers shorter than `decoded_buffer_len` or `row_count + 1` with `FrseError::BufferTooSmall`.
 #[test]
 fn decode_all_into_caller_sized_buffers_and_error_paths() {
     let codec = FrseCodec::default();
@@ -171,7 +169,7 @@ fn decode_all_into_caller_sized_buffers_and_error_paths() {
     assert_eq!(empty_offsets[0], 0);
     assert!(matches!(
         empty_block.decode().all_into(&mut [], &mut []),
-        Err(CodecError::Row(RowError::BufferTooSmall { required: 1 }))
+        Err(FrseError::BufferTooSmall { required: 1 })
     ));
 
     let datasets: Vec<Vec<Option<Vec<u8>>>> = vec![
@@ -214,12 +212,11 @@ fn decode_all_into_caller_sized_buffers_and_error_paths() {
             .collect(),
     ];
 
-    let mut scratch = CodecScratch::new();
     for owned in &datasets {
         let opt_slices: Vec<Option<&[u8]>> = owned.iter().map(|opt| opt.as_deref()).collect();
         let block = encode_options(&codec, &opt_slices);
         let wire = block.to_bytes();
-        let block_ref = FrseBlockRef::from_bytes_trusted(&wire, &ReadOptions::default()).unwrap();
+        let block_ref = FrseBlockRef::from_bytes_trusted(&wire, &DecodeOptions::default()).unwrap();
 
         let mut expected_data = Vec::new();
         let mut expected_offsets = Vec::new();
@@ -244,39 +241,24 @@ fn decode_all_into_caller_sized_buffers_and_error_paths() {
         assert_eq!(&decoded_data[..written as usize], expected_data.as_slice());
         assert_eq!(decoded_offsets, expected_offsets);
 
-        // With explicit CodecScratch.
-        decoded_data.fill(0x55);
-        decoded_offsets.fill(u32::MAX);
-        let written_scratch = block
-            .decode()
-            .with_scratch(&mut scratch)
-            .all_into(&mut decoded_data, &mut decoded_offsets)
-            .unwrap();
-        assert_eq!(written_scratch, block.total_raw_bytes());
-        assert_eq!(
-            &decoded_data[..written_scratch as usize],
-            expected_data.as_slice()
-        );
-        assert_eq!(decoded_offsets, expected_offsets);
-
         // BufferTooSmall error checks on both `out` and `row_offsets`.
         assert_eq!(
             block.decode().all_into(
                 &mut decoded_data[..required_bytes - 1],
                 &mut decoded_offsets
             ),
-            Err(CodecError::Row(RowError::BufferTooSmall {
+            Err(FrseError::BufferTooSmall {
                 required: required_bytes as u64
-            }))
+            })
         );
         assert_eq!(
             block.decode().all_into(
                 &mut decoded_data,
                 &mut decoded_offsets[..block.row_count() as usize]
             ),
-            Err(CodecError::Row(RowError::BufferTooSmall {
+            Err(FrseError::BufferTooSmall {
                 required: u64::from(block.row_count()) + 1
-            }))
+            })
         );
     }
 }
@@ -310,7 +292,7 @@ fn whole_dict_sample_trap_falls_back_while_low_cardinality_stays_whole_dict() {
         "mid-encode WholeDictionary cardinality fallback should abort high-cardinality sample trap"
     );
     let wire = trap_block.to_bytes();
-    let roundtrip = FrseBlock::from_bytes(&wire, &ReadOptions::default()).unwrap();
+    let roundtrip = FrseBlock::from_bytes(&wire, &DecodeOptions::default()).unwrap();
     let mut decoded_data = Vec::new();
     let mut offsets = Vec::new();
     roundtrip.decode().all(&mut decoded_data, &mut offsets);
@@ -499,8 +481,7 @@ fn filter_in_huge_needle_and_zone_map_bounds_all_modes() {
     // ASCII case-insensitive equality with a huge needle must also match zero rows cleanly.
     block
         .filter()
-        .ignore_ascii_case()
-        .eq(&huge_needle, &mut bitmap)
+        .eq_ignore_ascii_case(&huge_needle, &mut bitmap)
         .expect("selection mask covers every row");
     assert!(bitmap.iter().all(|&word| word == 0));
 
@@ -522,8 +503,8 @@ fn filter_in_huge_needle_and_zone_map_bounds_all_modes() {
         let encoded_block = codec.encode(&row_slices).unwrap();
         let expected_min = *row_slices.iter().min().unwrap();
         let expected_max = *row_slices.iter().max().unwrap();
-        assert_eq!(encoded_block.prune().value_min(), Some(expected_min));
-        assert_eq!(encoded_block.prune().value_max(), Some(expected_max));
+        assert_eq!(encoded_block.value_min(), Some(expected_min));
+        assert_eq!(encoded_block.value_max(), Some(expected_max));
         // Cached zone-map path inside filter_between and filter_lt.
         encoded_block
             .filter()
@@ -562,8 +543,8 @@ fn wire_early_reject_bad_anchors_and_large_whole_dict_dedup() {
     bad_stride.extend_from_slice(&16u32.to_le_bytes());
     bad_stride.extend_from_slice(&u32::MAX.to_le_bytes()); // forged anchor_count
     assert_eq!(
-        FrseBlock::from_bytes(&bad_stride, &ReadOptions::default()).unwrap_err(),
-        CodecError::CorruptBlock {
+        FrseBlock::from_bytes(&bad_stride, &DecodeOptions::default()).unwrap_err(),
+        FrseError::CorruptBlock {
             detail: "Stride8Prefix anchor count does not match ceil(num_rows / 8)",
         }
     );
@@ -577,8 +558,8 @@ fn wire_early_reject_bad_anchors_and_large_whole_dict_dedup() {
     bad_prefix_dict.extend_from_slice(&16u32.to_le_bytes());
     bad_prefix_dict.extend_from_slice(&257u32.to_le_bytes());
     assert_eq!(
-        FrseBlock::from_bytes(&bad_prefix_dict, &ReadOptions::default()).unwrap_err(),
-        CodecError::CorruptBlock {
+        FrseBlock::from_bytes(&bad_prefix_dict, &DecodeOptions::default()).unwrap_err(),
+        FrseError::CorruptBlock {
             detail: "PrefixDictionary anchor count must be in 1..=256",
         }
     );
@@ -624,11 +605,11 @@ fn wire_early_reject_bad_anchors_and_large_whole_dict_dedup() {
     // packed payload length = 0.
     wire.extend_from_slice(&0u32.to_le_bytes());
 
-    let valid_block = FrseBlock::from_bytes(&wire, &ReadOptions::default()).unwrap();
+    let valid_block = FrseBlock::from_bytes(&wire, &DecodeOptions::default()).unwrap();
     assert_eq!(valid_block.row_count(), anchor_count);
     assert_eq!(valid_block.total_raw_bytes(), anchor_count * 5);
     // Also verify zero-copy total_raw_bytes on this 70_000-anchor WholeDictionary block!
-    let valid_ref = FrseBlockRef::from_bytes_trusted(&wire, &ReadOptions::default()).unwrap();
+    let valid_ref = FrseBlockRef::from_bytes_trusted(&wire, &DecodeOptions::default()).unwrap();
     assert!(!valid_ref.is_materialized());
     assert_eq!(valid_ref.total_raw_bytes().unwrap(), anchor_count * 5);
     assert!(!valid_ref.is_materialized());
@@ -638,14 +619,14 @@ fn wire_early_reject_bad_anchors_and_large_whole_dict_dedup() {
     let last_offset = anchor_data_start + (anchor_count as usize - 1) * 5;
     wire[last_offset..last_offset + 5].copy_from_slice(b"00000");
     assert_eq!(
-        FrseBlock::from_bytes(&wire, &ReadOptions::default()).unwrap_err(),
-        CodecError::CorruptBlock {
+        FrseBlock::from_bytes(&wire, &DecodeOptions::default()).unwrap_err(),
+        FrseError::CorruptBlock {
             detail: "WholeDictionary anchor table is not strictly sorted",
         }
     );
 }
 
-/// `ReadOptions` and `DecodeLimits` reject high-expansion `WholeDictionary` bombs and enforce
+/// `DecodeOptions` and `DecodeLimits` reject high-expansion `WholeDictionary` bombs and enforce
 /// exact `rows_max` and `decoded_bytes_max` acceptance/rejection boundaries.
 #[test]
 fn read_options_and_decode_limits_reject_bombs_and_enforce_boundaries() {
@@ -683,21 +664,21 @@ fn read_options_and_decode_limits_reject_bombs_and_enforce_boundaries() {
     );
 
     // Tight byte budget rejects during parsing on FrseBlock::from_bytes.
-    let tight_bytes = ReadOptions::new().with_decoded_bytes_max(1 << 20);
+    let tight_bytes = DecodeOptions::new().with_decoded_bytes_max(1 << 20);
     assert!(matches!(
         FrseBlock::from_bytes(&bomb, &tight_bytes),
-        Err(CodecError::LimitExceeded { .. })
+        Err(FrseError::LimitExceeded { .. })
     ));
 
     // Tight row budget rejects immediately from the 11-byte header on ALL constructors.
-    let tight_rows = ReadOptions::new().with_rows_max(65_536);
+    let tight_rows = DecodeOptions::new().with_rows_max(65_536);
     assert!(matches!(
         FrseBlock::from_bytes(&bomb, &tight_rows),
-        Err(CodecError::LimitExceeded { .. })
+        Err(FrseError::LimitExceeded { .. })
     ));
     assert!(matches!(
         FrseBlockRef::from_bytes_trusted(&bomb, &tight_rows),
-        Err(CodecError::LimitExceeded { .. })
+        Err(FrseError::LimitExceeded { .. })
     ));
 
     // Trusted FrseBlockRef with tight_bytes opens in O(1), reports the true 512 MiB size with
@@ -708,15 +689,15 @@ fn read_options_and_decode_limits_reject_bombs_and_enforce_boundaries() {
     assert!(!trusted_ref.is_materialized());
     assert!(matches!(
         trusted_ref.as_block(),
-        Err(CodecError::LimitExceeded { .. })
+        Err(FrseError::LimitExceeded { .. })
     ));
     assert!(matches!(
         trusted_ref.to_owned_block(),
-        Err(CodecError::LimitExceeded { .. })
+        Err(FrseError::LimitExceeded { .. })
     ));
 
     // Exact boundary succeeds on the same bomb when caller explicitly opts into >= 512 MiB.
-    let exact_ok = ReadOptions::new()
+    let exact_ok = DecodeOptions::new()
         .with_rows_max(num_rows)
         .with_decoded_bytes_max(expected_raw);
     let parsed_bomb = FrseBlock::from_bytes(&bomb, &exact_ok).unwrap();
@@ -745,7 +726,7 @@ fn read_options_and_decode_limits_reject_bombs_and_enforce_boundaries() {
     assert!(
         FrseBlock::from_bytes(
             &wire,
-            &ReadOptions::new()
+            &DecodeOptions::new()
                 .with_rows_max(framed_num_rows)
                 .with_decoded_bytes_max(total_raw),
         )
@@ -754,66 +735,32 @@ fn read_options_and_decode_limits_reject_bombs_and_enforce_boundaries() {
     assert!(matches!(
         FrseBlock::from_bytes(
             &wire,
-            &ReadOptions::new().with_rows_max(framed_num_rows - 1)
+            &DecodeOptions::new().with_rows_max(framed_num_rows - 1)
         ),
-        Err(CodecError::LimitExceeded { .. })
+        Err(FrseError::LimitExceeded { .. })
     ));
     assert!(matches!(
         FrseBlock::from_bytes(
             &wire,
-            &ReadOptions::new().with_decoded_bytes_max(total_raw - 1)
+            &DecodeOptions::new().with_decoded_bytes_max(total_raw - 1)
         ),
-        Err(CodecError::LimitExceeded { .. })
+        Err(FrseError::LimitExceeded { .. })
     ));
     assert!(matches!(
         FrseBlockRef::from_bytes_checksummed(
             &wire,
-            &ReadOptions::new().with_rows_max(framed_num_rows - 1)
+            &DecodeOptions::new().with_rows_max(framed_num_rows - 1)
         ),
-        Err(CodecError::LimitExceeded { .. })
+        Err(FrseError::LimitExceeded { .. })
     ));
     let checksummed_ref = FrseBlockRef::from_bytes_checksummed(
         &wire,
-        &ReadOptions::new().with_decoded_bytes_max(total_raw - 1),
+        &DecodeOptions::new().with_decoded_bytes_max(total_raw - 1),
     )
     .unwrap();
     assert_eq!(checksummed_ref.total_raw_bytes().unwrap(), total_raw);
     assert!(matches!(
         checksummed_ref.as_block(),
-        Err(CodecError::LimitExceeded { .. })
+        Err(FrseError::LimitExceeded { .. })
     ));
-
-    // 3. Combined external SeedDictionary + DecodeLimits via ReadOptions.
-    let seed = SeedDictionary::train(&framed_slices, &CodecConfig::default());
-    let seeded_block = codec
-        .encode_with(
-            frse::EncodeInput::slices(&framed_slices),
-            EncodeOptions::new().with_seed(&seed),
-        )
-        .unwrap();
-    let seeded_wire = seeded_block.to_bytes();
-    let seeded_total = seeded_block.total_raw_bytes();
-
-    // Missing seed still returns MissingExternalSeed; tight limit rejects; valid seed+limit passes.
-    assert_eq!(
-        FrseBlock::from_bytes(&seeded_wire, &ReadOptions::default()).unwrap_err(),
-        CodecError::MissingExternalSeed
-    );
-    assert!(matches!(
-        FrseBlock::from_bytes(
-            &seeded_wire,
-            &ReadOptions::new()
-                .with_seed(&seed)
-                .with_decoded_bytes_max(seeded_total - 1),
-        ),
-        Err(CodecError::LimitExceeded { .. })
-    ));
-    let valid_seeded = FrseBlock::from_bytes(
-        &seeded_wire,
-        &ReadOptions::new()
-            .with_seed(&seed)
-            .with_decoded_bytes_max(seeded_total),
-    )
-    .unwrap();
-    assert_eq!(valid_seeded.total_raw_bytes(), seeded_total);
 }

@@ -14,10 +14,9 @@
 //!   `might_contain_substring`).
 
 mod filter;
+pub(in crate::block) use filter::like::LikePattern;
 pub(in crate::block) mod prune;
 mod scalar;
-
-pub use filter::InSet;
 
 use std::cell::Cell;
 use std::ops::Range;
@@ -91,7 +90,6 @@ impl FrseBlock {
                             residuals,
                             batch_start..batch_end,
                             &mut decoded_buffer[..needed],
-                            None,
                         );
                     }
                     visit(

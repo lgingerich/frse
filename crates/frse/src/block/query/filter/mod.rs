@@ -9,16 +9,16 @@
 //! - [`compare`]: Ordered comparisons and ranges (`<`, `<=`, `>`, `>=`, `BETWEEN`).
 //! - [`prefix_suffix`]: Prefix and suffix filters (`starts_with`, `ends_with`).
 //! - [`contains`]: Substring search (`contains`).
+//! - [`like`]: Full SQL `LIKE` / `ILIKE` parsing, pre-filter chaining, and exact verification.
 //! - [`ascii_ci`]: ASCII case-insensitive filters (`ILIKE`-style eq/prefix/suffix/contains).
 
 mod ascii_ci;
 mod compare;
 mod contains;
 mod eq;
+pub(in crate::block) mod like;
 mod prefix_suffix;
 mod whole_dictionary;
-
-pub use eq::InSet;
 
 use whole_dictionary::broadcast_whole_dictionary_hits;
 
@@ -26,7 +26,7 @@ use crate::block::{
     BlockData, FrseBlock, PrefixFrame, ResidualData, STRIDE8_ROWS, raw_row_span, row_len,
 };
 use crate::codecs::radix::RadixExceptions;
-use crate::errors::RowError;
+use crate::errors::FrseError;
 use crate::util::bitmap::{
     ActiveRows, BITMAP_WORD_BITS, BITMAP_WORD_MASK, BITMAP_WORD_SHIFT, init_bitmap, set_bit,
     validity_word, word_tail_mask,
@@ -113,7 +113,7 @@ impl FrseBlock {
     fn active_rows<'a>(
         &'a self,
         selection_mask: Option<&'a [u64]>,
-    ) -> Result<ActiveRows<'a>, RowError> {
+    ) -> Result<ActiveRows<'a>, FrseError> {
         ActiveRows::new(selection_mask, self.validity.as_deref(), self.row_count)
     }
 
@@ -125,7 +125,7 @@ impl FrseBlock {
         &'a self,
         selection_mask: Option<&'a [u64]>,
         output_bitmap: &mut Vec<u64>,
-    ) -> Result<Option<ActiveRows<'a>>, RowError> {
+    ) -> Result<Option<ActiveRows<'a>>, FrseError> {
         let active_rows = self.active_rows(selection_mask)?;
         init_bitmap(output_bitmap, self.row_count as usize);
         // `valid_count()` is also 0 for an empty block.
@@ -139,7 +139,7 @@ impl FrseBlock {
     ///
     /// # Errors
     ///
-    /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(row_count / 64)`
+    /// [`FrseError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(row_count / 64)`
     /// words.
     ///
     /// # Panics
@@ -149,7 +149,7 @@ impl FrseBlock {
         &self,
         selection_mask: Option<&[u64]>,
         output_bitmap: &mut Vec<u64>,
-    ) -> Result<(), RowError> {
+    ) -> Result<(), FrseError> {
         // Validates the mask; `IS NULL` selects the rows that `ActiveRows` would exclude.
         self.active_rows(selection_mask)?;
         let row_count = self.row_count as usize;
@@ -183,13 +183,13 @@ impl FrseBlock {
     ///
     /// # Errors
     ///
-    /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(row_count / 64)`
+    /// [`FrseError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(row_count / 64)`
     /// words.
     pub(in crate::block) fn filter_is_not_null_impl(
         &self,
         selection_mask: Option<&[u64]>,
         output_bitmap: &mut Vec<u64>,
-    ) -> Result<(), RowError> {
+    ) -> Result<(), FrseError> {
         if let Some(active_rows) = self.begin_filter(selection_mask, output_bitmap)? {
             active_rows.fill(output_bitmap);
         }
@@ -205,14 +205,14 @@ impl FrseBlock {
     ///
     /// # Errors
     ///
-    /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(row_count / 64)`
+    /// [`FrseError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(row_count / 64)`
     /// words.
     pub(in crate::block) fn filter_predicate_impl<F>(
         &self,
         selection_mask: Option<&[u64]>,
         output_bitmap: &mut Vec<u64>,
         predicate: F,
-    ) -> Result<(), RowError>
+    ) -> Result<(), FrseError>
     where
         F: FnMut(&[u8]) -> bool,
     {
@@ -412,7 +412,7 @@ impl FrseBlock {
 mod tests {
     use super::*;
     use crate::codecs::symbol::NeedleHeads;
-    use crate::{AnchorMode, EncodeInput, EncodeOptions, FrseCodec, ResidualMode};
+    use crate::{AnchorMode, EncodeInput, FrseCodec, ResidualMode};
 
     fn expected_bm(
         rows: &[Option<Vec<u8>>],
@@ -448,9 +448,7 @@ mod tests {
         } else {
             EncodeInput::slices(&slices)
         };
-        FrseCodec::default()
-            .encode_with(inp, EncodeOptions::new())
-            .expect("encode")
+        FrseCodec::default().encode_with(inp).expect("encode")
     }
 
     #[test]
@@ -509,9 +507,9 @@ mod tests {
             vec![0u64; rows.len().div_ceil(64)],
         );
         let mut bm = Vec::new();
-        let (f, ci) = (block.filter(), block.filter().ignore_ascii_case());
+        let f = block.filter();
         let check = |buf: &mut Vec<u64>,
-                     run: &dyn Fn(&mut Vec<u64>) -> Result<(), RowError>,
+                     run: &dyn Fn(&mut Vec<u64>) -> Result<(), FrseError>,
                      want: &[u64]| {
             run(buf).expect("filter");
             assert_eq!(buf.as_slice(), want);
@@ -524,9 +522,17 @@ mod tests {
         check(&mut bm, &|o| f.ge(b"\xff", o), &zero);
         check(&mut bm, &|o| f.lt(b"\x01", o), &empty_bm);
         check(&mut bm, &|o| f.le(b"\x01", o), &empty_bm);
-        check(&mut bm, &|o| ci.eq(b"~nope", o), &zero);
-        check(&mut bm, &|o| ci.starts_with(b"~nope", o), &zero);
-        check(&mut bm, &|o| ci.ends_with(b"nope~", o), &zero);
+        check(&mut bm, &|o| f.eq_ignore_ascii_case(b"~nope", o), &zero);
+        check(
+            &mut bm,
+            &|o| f.starts_with_ignore_ascii_case(b"~nope", o),
+            &zero,
+        );
+        check(
+            &mut bm,
+            &|o| f.ends_with_ignore_ascii_case(b"nope~", o),
+            &zero,
+        );
     }
 
     struct FilterProbe<'a> {
@@ -543,7 +549,6 @@ mod tests {
         masks: &[Vec<u64>],
         probe: &FilterProbe<'_>,
     ) {
-        let in_set = InSet::new(probe.in_needles);
         let run_op = |op: usize, m: Option<&[u64]>, o: &mut Vec<u64>| {
             let mut f = block.filter();
             if let Some(mask) = m {
@@ -555,9 +560,9 @@ mod tests {
                 2 => f.starts_with(probe.pfx, o),
                 3 => f.ends_with(probe.sfx, o),
                 4 => f.contains(probe.sub, o),
-                5 => f.ignore_ascii_case().contains(probe.sub, o),
-                6 => f.ignore_ascii_case().eq(probe.eq, o),
-                7 => f.in_set(&in_set, o),
+                5 => f.contains_ignore_ascii_case(probe.sub, o),
+                6 => f.eq_ignore_ascii_case(probe.eq, o),
+                7 => f.in_values(probe.in_needles, o),
                 _ => f.predicate(|r| r.len() >= probe.pfx.len() && r.ends_with(probe.sfx), o),
             }
             .expect("filter");

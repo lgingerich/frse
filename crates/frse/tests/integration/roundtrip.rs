@@ -1,7 +1,7 @@
 use crate::corpus::{Regime, generate_column};
 use frse::{
-    AnchorMode, CodecConfig, CodecError, EncodeOptions, FrseBlock, FrseCodec, ReadOptions,
-    ResidualMode, SeedDictionary, SymbolWidth,
+    AnchorMode, CodecConfig, DecodeOptions, FrseBlock, FrseCodec, FrseError, ResidualMode,
+    SymbolWidth,
 };
 
 fn test_configs() -> [CodecConfig; 3] {
@@ -12,11 +12,7 @@ fn test_configs() -> [CodecConfig; 3] {
     ]
 }
 
-pub(crate) fn verify_block_roundtrip_and_queries(
-    block: &FrseBlock,
-    rows: &[&[u8]],
-    seed: Option<&SeedDictionary>,
-) {
+pub(crate) fn verify_block_roundtrip_and_queries(block: &FrseBlock, rows: &[&[u8]]) {
     // 1. Exact wire roundtrip & honest byte accounting.
     let wire = block.to_bytes();
     assert_eq!(
@@ -24,11 +20,7 @@ pub(crate) fn verify_block_roundtrip_and_queries(
         wire.len() as u64,
         "compressed_bytes must equal to_bytes().len()"
     );
-    let mut read_opts = ReadOptions::new();
-    if let Some(seed) = seed {
-        read_opts = read_opts.with_seed(seed);
-    }
-    let Ok(decoded_block) = FrseBlock::from_bytes(&wire, &read_opts) else {
+    let Ok(decoded_block) = FrseBlock::from_bytes(&wire, &DecodeOptions::new()) else {
         panic!("wire deserialization must succeed");
     };
     assert_eq!(decoded_block.row_count() as usize, rows.len());
@@ -235,16 +227,16 @@ fn edge_cases_and_adversarial_inputs() {
 
     // 1. Empty block.
     let empty: Vec<&[u8]> = Vec::new();
-    verify_block_roundtrip_and_queries(&codec.encode(&empty).unwrap(), &empty, None);
+    verify_block_roundtrip_and_queries(&codec.encode(&empty).unwrap(), &empty);
 
     // 2. Single empty row & many empty rows.
     let empties: Vec<&[u8]> = vec![b""; 100];
-    verify_block_roundtrip_and_queries(&codec.encode(&empties).unwrap(), &empties, None);
+    verify_block_roundtrip_and_queries(&codec.encode(&empties).unwrap(), &empties);
 
     // 3. 1-byte rows covering all 256 byte values including 0x00 and 0xFF.
     let all_single_bytes: Vec<Vec<u8>> = (0..=255u8).map(|byte| vec![byte]).collect();
     let refs: Vec<&[u8]> = all_single_bytes.iter().map(Vec::as_slice).collect();
-    verify_block_roundtrip_and_queries(&codec.encode(&refs).unwrap(), &refs, None);
+    verify_block_roundtrip_and_queries(&codec.encode(&refs).unwrap(), &refs);
 
     // 4. 64 KB single blob + all-0x00 + all-0xFF + UTF-8 emoji/CJK boundaries.
     let blob64k = vec![0xA5u8; 65_536];
@@ -279,7 +271,6 @@ fn edge_cases_and_adversarial_inputs() {
         verify_block_roundtrip_and_queries(
             &configured_codec.encode(&mixed_refs).unwrap(),
             &mixed_refs,
-            None,
         );
     }
 }
@@ -296,43 +287,7 @@ fn all_8_regimes_all_configs_and_queries() {
         for config in test_configs() {
             let codec = FrseCodec::with_config(config);
             let block = codec.encode(slice).unwrap();
-            verify_block_roundtrip_and_queries(&block, slice, None);
-        }
-    }
-}
-
-/// `SeedDictionary` trains, serializes with honest `compressed_bytes`, roundtrips on the wire,
-/// and encodes/decodes pages across all 8 regimes and test configs.
-#[test]
-fn seed_dictionary_train_wire_and_roundtrip() {
-    for regime in Regime::ALL {
-        let column = generate_column(regime, 256 * 1024);
-        let rows = column.rows();
-        let sample = &rows[..rows.len().min(1000)];
-        let page = &rows[rows.len() / 2..(rows.len() / 2 + 500).min(rows.len())];
-
-        for config in test_configs() {
-            let seed = SeedDictionary::train(sample, &config);
-            let seed_wire = seed.to_bytes();
-            assert_eq!(
-                usize::try_from(seed.compressed_bytes()).unwrap(),
-                seed_wire.len()
-            );
-            let Ok(seed_roundtrip) = SeedDictionary::from_bytes(&seed_wire) else {
-                panic!("seed dictionary wire roundtrip must succeed");
-            };
-            assert_eq!(seed_roundtrip.fingerprint(), seed.fingerprint());
-            assert_eq!(seed_roundtrip.symbol_count(), seed.symbol_count());
-            assert_eq!(seed_roundtrip.symbol_width(), seed.symbol_width());
-
-            let codec = FrseCodec::with_config(config);
-            let block = codec
-                .encode_with(
-                    frse::EncodeInput::slices(page),
-                    EncodeOptions::new().with_seed(&seed),
-                )
-                .unwrap();
-            verify_block_roundtrip_and_queries(&block, page, Some(&seed_roundtrip));
+            verify_block_roundtrip_and_queries(&block, slice);
         }
     }
 }
@@ -365,7 +320,7 @@ fn prefix_dict_and_radix64_workloads_roundtrip_and_queries() {
     let radix64_block = FrseCodec::default().encode(&base64_refs).unwrap();
     assert_eq!(radix64_block.anchor_mode(), AnchorMode::Direct);
     assert_eq!(radix64_block.residual_mode(), ResidualMode::Radix64);
-    verify_block_roundtrip_and_queries(&radix64_block, &base64_refs, None);
+    verify_block_roundtrip_and_queries(&radix64_block, &base64_refs);
 
     // 2. Unsorted multi-tenant ARN/URL column -> PrefixDictionary + Radix64 / Sym.
     let prefixes = [
@@ -391,7 +346,7 @@ fn prefix_dict_and_radix64_workloads_roundtrip_and_queries() {
     let pdict_radix64_refs: Vec<&[u8]> = pdict_radix64_storage.iter().map(Vec::as_slice).collect();
     let pdict_block = FrseCodec::default().encode(&pdict_radix64_refs).unwrap();
     assert_eq!(pdict_block.anchor_mode(), AnchorMode::PrefixDictionary);
-    verify_block_roundtrip_and_queries(&pdict_block, &pdict_radix64_refs, None);
+    verify_block_roundtrip_and_queries(&pdict_block, &pdict_radix64_refs);
 
     // 3. Unsorted long prefixes + natural-text suffixes -> PrefixDictionary + Symbol.
     let pdict_sym_storage: Vec<Vec<u8>> = (0..600)
@@ -408,7 +363,7 @@ fn prefix_dict_and_radix64_workloads_roundtrip_and_queries() {
     let pdict_sym_block = FrseCodec::default().encode(&pdict_sym_refs).unwrap();
     assert_eq!(pdict_sym_block.anchor_mode(), AnchorMode::PrefixDictionary);
     assert_eq!(pdict_sym_block.residual_mode(), ResidualMode::Symbol);
-    verify_block_roundtrip_and_queries(&pdict_sym_block, &pdict_sym_refs, None);
+    verify_block_roundtrip_and_queries(&pdict_sym_block, &pdict_sym_refs);
 }
 
 /// PFOR-style sparse exception sidecar: dirty sentinel/malformed rows (`"N/A"`, `"ERR"`, `"null"`,
@@ -434,7 +389,7 @@ fn dirty_radix_pfor_exceptions_roundtrip_and_queries() {
 
     let assert_exception_queries =
         |block: &FrseBlock, rows: &[&[u8]], exception_indices: &[usize]| {
-            verify_block_roundtrip_and_queries(block, rows, None);
+            verify_block_roundtrip_and_queries(block, rows);
 
             // Explicitly verify exception-specific needles (including equal-length distinct
             // exceptions like "N/A" vs "ERR", empty string "", and sentinel prefixes/substrings).
@@ -638,67 +593,6 @@ fn dirty_radix_pfor_exceptions_roundtrip_and_queries() {
     assert_exception_queries(&radix64_block, &radix64_refs, &radix64_exceptions);
 }
 
-/// Regression test: passing a `SeedDictionary` to a `Stride8Prefix` or `PrefixDictionary` block
-/// whose residuals are purely Radix/Raw (zero `Symbol` usage) must NOT set
-/// `uses_external_seed = true` when the seed is not needed by either anchor compression or
-/// residuals.
-#[test]
-fn prefix_mode_with_unused_external_seed_roundtrip() {
-    let train_data: Vec<Vec<u8>> = (0..200)
-        .map(|row_idx| {
-            format!("https://example.com/resource/item/{row_idx:08x}/detail?v=1").into_bytes()
-        })
-        .collect();
-    let train_refs: Vec<&[u8]> = train_data.iter().map(Vec::as_slice).collect();
-    let config = CodecConfig::default();
-    let seed = SeedDictionary::train(&train_refs, &config);
-    let codec = FrseCodec::with_config(config);
-
-    // Constant-prefix hex residuals -> PrefixDictionary + Nibble16 (zero Symbol residuals).
-    let pdict_rows: Vec<Vec<u8>> = (0..256u32)
-        .map(|row_idx| {
-            format!(
-                "https://cdn.example.org/objects/sha256/{:016x}{:016x}",
-                u64::from(row_idx).wrapping_mul(0x9E37_79B9_7F4A_7C15),
-                u64::from(row_idx ^ 0x55AA).wrapping_mul(0xBF58_476D_1CE4_E5B9),
-            )
-            .into_bytes()
-        })
-        .collect();
-    let pdict_refs: Vec<&[u8]> = pdict_rows.iter().map(Vec::as_slice).collect();
-    let pdict_block = codec
-        .encode_with(
-            frse::EncodeInput::slices(&pdict_refs),
-            EncodeOptions::new().with_seed(&seed),
-        )
-        .unwrap();
-    assert_eq!(pdict_block.anchor_mode(), AnchorMode::PrefixDictionary);
-    verify_block_roundtrip_and_queries(&pdict_block, &pdict_refs, Some(&seed));
-
-    // Per-8-row varying sorted prefix (varies at byte 9 so PrefixDictionary cannot capture it)
-    // + pure hex residuals -> Stride8Prefix + Nibble16.
-    let stride8_rows: Vec<Vec<u8>> = (0..512u32)
-        .map(|row_idx| {
-            format!(
-                "https://b{:04}.cdn.example.org/objects/sha256/{:016x}{:016x}",
-                row_idx / 8,
-                u64::from(row_idx).wrapping_mul(0x9E37_79B9_7F4A_7C15),
-                u64::from(row_idx ^ 0x55AA).wrapping_mul(0xBF58_476D_1CE4_E5B9),
-            )
-            .into_bytes()
-        })
-        .collect();
-    let stride8_refs: Vec<&[u8]> = stride8_rows.iter().map(Vec::as_slice).collect();
-    let stride8_block = codec
-        .encode_with(
-            frse::EncodeInput::slices(&stride8_refs),
-            EncodeOptions::new().with_seed(&seed),
-        )
-        .unwrap();
-    assert_eq!(stride8_block.anchor_mode(), AnchorMode::Stride8Prefix);
-    verify_block_roundtrip_and_queries(&stride8_block, &stride8_refs, Some(&seed));
-}
-
 /// Regression: 2-byte `filter_contains` needles that start at an odd character offset straddle
 /// two packed nibble bytes in `Nibble16` / `SkeletonNibble16` rows and must still match.
 #[test]
@@ -859,7 +753,7 @@ fn continuous_u12_odd_and_even_token_parity_roundtrip_and_queries() {
     assert_eq!(direct_block.anchor_mode(), AnchorMode::Direct);
     assert_eq!(direct_block.residual_mode(), ResidualMode::Symbol);
     assert_eq!(direct_block.symbol_width(), SymbolWidth::U12);
-    verify_block_roundtrip_and_queries(&direct_block, &direct_refs, None);
+    verify_block_roundtrip_and_queries(&direct_block, &direct_refs);
 
     // Every duplicate pair across odd/even token offsets must compare equal via `row_eq` and `eq`.
     for &row_a in &dup_a {
@@ -919,7 +813,7 @@ fn continuous_u12_odd_and_even_token_parity_roundtrip_and_queries() {
     assert_eq!(stride8_block.anchor_mode(), AnchorMode::Stride8Prefix);
     assert_eq!(stride8_block.residual_mode(), ResidualMode::Symbol);
     assert_eq!(stride8_block.symbol_width(), SymbolWidth::U12);
-    verify_block_roundtrip_and_queries(&stride8_block, &url_refs, None);
+    verify_block_roundtrip_and_queries(&stride8_block, &url_refs);
     assert!(stride8_block.rows().row_eq(10, 11).unwrap());
     assert!(stride8_block.rows().row_eq(10, 12).unwrap());
     assert!(stride8_block.rows().row_eq(75, 76).unwrap());
@@ -990,7 +884,7 @@ fn prefix_sym_batched_oversized_and_varied_prefix_tiers_roundtrip() {
             "tier {tier_idx} expected Stride8Prefix"
         );
         assert_eq!(block.residual_mode(), ResidualMode::Symbol);
-        verify_block_roundtrip_and_queries(&block, &refs, None);
+        verify_block_roundtrip_and_queries(&block, &refs);
     }
 
     // 2. PrefixDictionary with unsorted prefixes spanning > 64B + oversized suffixes across
@@ -1025,7 +919,7 @@ fn prefix_sym_batched_oversized_and_varied_prefix_tiers_roundtrip() {
     let pdict_block = FrseCodec::default().encode(&pdict_refs).unwrap();
     assert_eq!(pdict_block.anchor_mode(), AnchorMode::PrefixDictionary);
     assert_eq!(pdict_block.residual_mode(), ResidualMode::Symbol);
-    verify_block_roundtrip_and_queries(&pdict_block, &pdict_refs, None);
+    verify_block_roundtrip_and_queries(&pdict_block, &pdict_refs);
 }
 
 /// Exercises the 4-quarter SIMD `PrefixFrame + Nibble16` path with PFOR sparse exceptions across
@@ -1060,7 +954,7 @@ fn prefix_nibble16_pfor_exceptions_4quarter_roundtrip() {
         assert_eq!(block.anchor_mode(), AnchorMode::PrefixDictionary);
         assert_eq!(block.residual_mode(), ResidualMode::Nibble16);
         assert!(block.radix_exception_count() > 0);
-        verify_block_roundtrip_and_queries(&block, slice, None);
+        verify_block_roundtrip_and_queries(&block, slice);
     }
 
     // 2. Per-8-row varying sorted prefix -> Stride8Prefix + Nibble16 + PFOR exceptions.
@@ -1081,7 +975,7 @@ fn prefix_nibble16_pfor_exceptions_4quarter_roundtrip() {
         assert_eq!(block.anchor_mode(), AnchorMode::Stride8Prefix);
         assert_eq!(block.residual_mode(), ResidualMode::Nibble16);
         assert!(block.radix_exception_count() > 0);
-        verify_block_roundtrip_and_queries(&block, slice, None);
+        verify_block_roundtrip_and_queries(&block, slice);
     }
 }
 
@@ -1128,13 +1022,13 @@ fn codec_config_max_symbols_bounds_sym_width() {
     assert_eq!(block_u8.residual_mode(), ResidualMode::Symbol);
     assert_eq!(block_u8.symbol_width(), SymbolWidth::U8);
     assert!(block_u8.symbol_count() <= 256);
-    verify_block_roundtrip_and_queries(&block_u8, &rows, None);
+    verify_block_roundtrip_and_queries(&block_u8, &rows);
 
     let block_u12 = FrseCodec::default().encode(&rows).unwrap();
     assert_eq!(block_u12.residual_mode(), ResidualMode::Symbol);
     assert_eq!(block_u12.symbol_width(), SymbolWidth::U12);
     assert!(block_u12.symbol_count() > 256);
-    verify_block_roundtrip_and_queries(&block_u12, &rows, None);
+    verify_block_roundtrip_and_queries(&block_u12, &rows);
 }
 
 /// When `symbols_max > 256` rejects `U12` on a 64 KiB text page, the emitted `U8` dictionary must
@@ -1196,7 +1090,7 @@ fn u8_fallback_matches_u8_native_without_u12_pool_fragmentation() {
         def_bytes <= u8_bytes + u8_bytes / 50,
         "default U8 fallback ({def_bytes} B) regressed >2% vs U8-only ({u8_bytes} B)"
     );
-    verify_block_roundtrip_and_queries(&default_block, &rows, None);
+    verify_block_roundtrip_and_queries(&default_block, &rows);
 }
 
 /// Out-of-range `CodecConfig` values are rejected when set and never clamped; the boundary values
@@ -1207,7 +1101,7 @@ fn codec_config_rejects_out_of_range_values_at_construction() {
     for invalid_max in [0u16, 255, 4097, u16::MAX] {
         assert_eq!(
             base.with_symbols_max(invalid_max),
-            Err(CodecError::InvalidConfig {
+            Err(FrseError::InvalidConfig {
                 field: "symbols_max",
                 min: 256,
                 max: 4096,
@@ -1218,7 +1112,7 @@ fn codec_config_rejects_out_of_range_values_at_construction() {
     for invalid_rounds in [0u8, 6, u8::MAX] {
         assert_eq!(
             base.with_train_rounds(invalid_rounds),
-            Err(CodecError::InvalidConfig {
+            Err(FrseError::InvalidConfig {
                 field: "train_rounds",
                 min: 1,
                 max: 5,

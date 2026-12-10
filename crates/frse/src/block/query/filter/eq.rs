@@ -21,7 +21,7 @@ use crate::codecs::symbol::{
     symbol_early_exit_eq, symbol_early_exit_eq_ignore_ascii_case,
 };
 use crate::config::DECODE_BUFFER_PADDING;
-use crate::errors::RowError;
+use crate::errors::FrseError;
 use crate::util::bitmap::{ActiveRows, set_bit};
 use crate::util::bytes::{FastBuildHasher, ascii_starts_with_ignore_case, lcp_len};
 use crate::util::scratch::{with_query_scratch, with_scratch};
@@ -142,39 +142,9 @@ fn sample_favors_batched_decode(row_count: usize, mut survives: impl FnMut(usize
     survived * 4 >= SAMPLE_ROWS
 }
 
-/// A prepared `IN` list for [`BlockFilter::in_set`](crate::BlockFilter::in_set), built once per
-/// query and reused for every block it filters.
-///
-/// [`BlockFilter::in_values`](crate::BlockFilter::in_values) prepares its needles on every call:
-/// on small blocks with long lists that preparation (a sorted copy or a hash set of the needles,
-/// and the needle heads that symbol-compressed blocks reject rows with) can cost more than the
-/// filter itself. Build an `InSet` once and pass it to
-/// [`BlockFilter::in_set`](crate::BlockFilter::in_set) for each block instead; the result is
-/// identical. The set borrows the needles, and it is `Send + Sync`, so one set can serve blocks
-/// filtered on several threads.
-///
-/// # Example
-///
-/// ```
-/// use frse::{FrseCodec, InSet};
-///
-/// let codec = FrseCodec::default();
-/// let blocks = [
-///     codec.encode(&[b"apple".as_slice(), b"kiwi", b"pear"])?,
-///     codec.encode(&[b"plum".as_slice(), b"kiwi", b"fig"])?,
-/// ];
-/// let needles: [&[u8]; 2] = [b"kiwi", b"fig"];
-/// let in_set = InSet::new(&needles);
-///
-/// let mut bitmap = Vec::new();
-/// blocks[0].filter().in_set(&in_set, &mut bitmap)?;
-/// assert_eq!(bitmap, [0b010]);
-/// blocks[1].filter().in_set(&in_set, &mut bitmap)?;
-/// assert_eq!(bitmap, [0b110]);
-/// # Ok::<(), frse::CodecError>(())
-/// ```
+/// Prepared `IN` list used internally by [`BlockFilter::in_values`](crate::BlockFilter::in_values).
 #[derive(Debug, Clone)]
-pub struct InSet<'a> {
+pub(super) struct InSet<'a> {
     needles: &'a [&'a [u8]],
     lookup: NeedleLookup<'a>,
     len_bounds: NeedleLenBounds,
@@ -187,10 +157,7 @@ pub struct InSet<'a> {
 }
 
 impl<'a> InSet<'a> {
-    /// Prepare `needles` for [`BlockFilter::in_set`](crate::BlockFilter::in_set). Duplicate
-    /// needles are allowed and change nothing.
-    #[must_use]
-    pub fn new(needles: &'a [&'a [u8]]) -> Self {
+    pub(super) fn new(needles: &'a [&'a [u8]]) -> Self {
         Self {
             needles,
             lookup: NeedleLookup::new(needles),
@@ -198,12 +165,6 @@ impl<'a> InSet<'a> {
             symbol_heads: OnceLock::new(),
             sorted_needles: OnceLock::new(),
         }
-    }
-
-    /// The needles this set was built from, in the order given.
-    #[must_use]
-    pub fn needles(&self) -> &'a [&'a [u8]] {
-        self.needles
     }
 
     fn symbol_heads(&self) -> &NeedleHeads {
@@ -227,14 +188,14 @@ impl FrseBlock {
     ///
     /// # Errors
     ///
-    /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(row_count / 64)`
+    /// [`FrseError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(row_count / 64)`
     /// words.
     pub(in crate::block) fn filter_eq_impl(
         &self,
         needle: &[u8],
         selection_mask: Option<&[u64]>,
         output_bitmap: &mut Vec<u64>,
-    ) -> Result<(), RowError> {
+    ) -> Result<(), FrseError> {
         let Some(active_rows) = self.begin_filter(selection_mask, output_bitmap)? else {
             return Ok(());
         };
@@ -480,14 +441,14 @@ impl FrseBlock {
     ///
     /// # Errors
     ///
-    /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(row_count / 64)`
+    /// [`FrseError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(row_count / 64)`
     /// words.
     pub(in crate::block) fn filter_ne_impl(
         &self,
         needle: &[u8],
         selection_mask: Option<&[u64]>,
         output_bitmap: &mut Vec<u64>,
-    ) -> Result<(), RowError> {
+    ) -> Result<(), FrseError> {
         if needle.is_empty()
             && let BlockData::WholeDictionary { anchors, .. } = &self.data
             && !anchors.first_anchor_is_empty()
@@ -511,14 +472,14 @@ impl FrseBlock {
     ///
     /// # Errors
     ///
-    /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(row_count / 64)`
+    /// [`FrseError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(row_count / 64)`
     /// words.
     pub(in crate::block) fn filter_in_impl(
         &self,
         needles: &[&[u8]],
         selection_mask: Option<&[u64]>,
         output_bitmap: &mut Vec<u64>,
-    ) -> Result<(), RowError> {
+    ) -> Result<(), FrseError> {
         self.filter_in_set_impl(&InSet::new(needles), selection_mask, output_bitmap)
     }
 
@@ -527,14 +488,14 @@ impl FrseBlock {
     ///
     /// # Errors
     ///
-    /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(row_count / 64)`
+    /// [`FrseError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(row_count / 64)`
     /// words.
-    pub(in crate::block) fn filter_in_set_impl(
+    fn filter_in_set_impl(
         &self,
         in_set: &InSet<'_>,
         selection_mask: Option<&[u64]>,
         output_bitmap: &mut Vec<u64>,
-    ) -> Result<(), RowError> {
+    ) -> Result<(), FrseError> {
         let Some(active_rows) = self.begin_filter(selection_mask, output_bitmap)? else {
             return Ok(());
         };
@@ -1371,7 +1332,7 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
-    use crate::{AnchorMode, EncodeInput, EncodeOptions, FrseCodec, ResidualMode};
+    use crate::{AnchorMode, EncodeInput, FrseCodec, ResidualMode};
 
     /// Needles from a two-letter head and one of three tails, so that duplicates, equal lengths,
     /// and equal sort keys (same length and last 8 bytes, different head) are common.
@@ -1401,9 +1362,7 @@ mod tests {
         } else {
             EncodeInput::slices(&slices)
         };
-        FrseCodec::default()
-            .encode_with(inp, EncodeOptions::new())
-            .expect("encode")
+        FrseCodec::default().encode_with(inp).expect("encode")
     }
 
     fn expected_in_bitmap(
@@ -1441,7 +1400,6 @@ mod tests {
         }
         let masks: [Option<&[u64]>; 3] = [None, Some(&sparse_mask), Some(&dense_mask)];
 
-        let mut out_set = Vec::new();
         let mut out_val = Vec::new();
         for k in [0usize, 1, 4, 16, 64, 256] {
             let mut owned: Vec<Vec<u8>> = Vec::with_capacity(k);
@@ -1456,21 +1414,13 @@ mod tests {
                 }
             }
             let needle_refs: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
-            let in_set = InSet::new(&needle_refs);
             for mask in masks {
                 let want = expected_in_bitmap(rows, &needle_refs, mask);
                 let mut f = block.filter();
                 if let Some(m) = mask {
                     f = f.with_selection_mask(m);
                 }
-                f.in_set(&in_set, &mut out_set).expect("in_set");
                 f.in_values(&needle_refs, &mut out_val).expect("in_values");
-                assert_eq!(
-                    out_set,
-                    want,
-                    "in_set mismatch for mode={expected_mode:?} k={k} masked={}",
-                    mask.is_some()
-                );
                 assert_eq!(
                     out_val,
                     want,

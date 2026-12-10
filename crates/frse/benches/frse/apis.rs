@@ -18,7 +18,7 @@ use std::hint::black_box;
 use std::ops::Bound;
 use std::time::Instant;
 
-use frse::{FrseBlock, FrseCodec, InSet};
+use frse::{FrseBlock, FrseCodec};
 
 use crate::corpus::{Regime, generate_column};
 use crate::pick_query_probes;
@@ -87,7 +87,6 @@ struct RegimeRates {
     scalar: [f64; 6],
     filters: [f64; 6],
     filter_in: [f64; IN_NEEDLE_COUNTS.len()],
-    filter_in_set: [f64; IN_NEEDLE_COUNTS.len()],
 }
 
 /// Entrypoint for `cargo bench --bench frse -- apis [--block-kb N]`.
@@ -124,8 +123,7 @@ pub fn run_apis(args: &[String]) {
         results.push(RegimeRates {
             scalar: scalar_rates(&frse_blocks, &probes),
             filters: filter_rates(&frse_blocks, &probes, raw_gb),
-            filter_in: filter_in_rates(&frse_blocks, &probes, raw_gb, InPath::Unprepared),
-            filter_in_set: filter_in_rates(&frse_blocks, &probes, raw_gb, InPath::Prepared),
+            filter_in: filter_in_rates(&frse_blocks, &probes, raw_gb),
         });
     }
     print_tables(&results);
@@ -150,15 +148,10 @@ fn print_tables(results: &[RegimeRates]) {
         print_row(regime.name(), &rates.filters);
     }
     let counts: Vec<String> = IN_NEEDLE_COUNTS.iter().map(usize::to_string).collect();
-    for (title, rates_of) in [
-        (
-            "`filter_in`",
-            (|rates| &rates.filter_in) as fn(&RegimeRates) -> &[f64],
-        ),
-        ("`filter_in_set` (one `InSet` per query)", |rates| {
-            &rates.filter_in_set
-        }),
-    ] {
+    for (title, rates_of) in [(
+        "`filter_in`",
+        (|rates| &rates.filter_in) as fn(&RegimeRates) -> &[f64],
+    )] {
         println!("\n{title} by needle count (effective GB/s)");
         println!("| Regime | {} |", counts.join(" | "));
         println!("|---|{}", "---:|".repeat(IN_NEEDLE_COUNTS.len()));
@@ -250,11 +243,7 @@ fn scalar_rates(blocks: &[FrseBlock], probes: &Probes) -> [f64; 6] {
             u64::from(ordering.expect(IN_RANGE) == Some(Ordering::Less))
         }),
         per_row_rate(blocks, |block, _| {
-            u64::from(
-                block
-                    .prune()
-                    .might_contain_prefix(black_box(&probes.prefix)),
-            )
+            u64::from(block.might_contain_prefix(black_box(&probes.prefix)))
         }),
     ]
 }
@@ -305,8 +294,7 @@ fn filter_rates(blocks: &[FrseBlock], probes: &Probes, raw_gb: f64) -> [f64; 6] 
         filter_rate(blocks, raw_gb, |block, output| {
             block
                 .filter()
-                .ignore_ascii_case()
-                .contains(&probes.contains_upper, output)
+                .contains_ignore_ascii_case(&probes.contains_upper, output)
                 .expect(MASK);
         }),
         filter_rate(blocks, raw_gb, |block, output| {
@@ -323,33 +311,18 @@ fn filter_rates(blocks: &[FrseBlock], probes: &Probes, raw_gb: f64) -> [f64; 6] 
 }
 
 /// How a `filter_in` cell passes its needles.
-#[derive(Clone, Copy)]
-enum InPath {
-    /// `filter_in`, which prepares the needles on every block.
-    Unprepared,
-    /// `filter_in_set` with one [`InSet`] built before timing.
-    Prepared,
-}
-
 fn filter_in_rates(
     blocks: &[FrseBlock],
     probes: &Probes,
     raw_gb: f64,
-    path: InPath,
 ) -> [f64; IN_NEEDLE_COUNTS.len()] {
     const MASK: &str = "no selection mask is passed";
     let mut rates = [0.0; IN_NEEDLE_COUNTS.len()];
     for (rate, needles) in rates.iter_mut().zip(&probes.in_lists) {
         let needle_refs: Vec<&[u8]> = needles.iter().map(Vec::as_slice).collect();
-        let in_set = InSet::new(&needle_refs);
-        *rate = match path {
-            InPath::Unprepared => filter_rate(blocks, raw_gb, |block, output| {
-                block.filter().in_values(&needle_refs, output).expect(MASK);
-            }),
-            InPath::Prepared => filter_rate(blocks, raw_gb, |block, output| {
-                block.filter().in_set(&in_set, output).expect(MASK);
-            }),
-        };
+        *rate = filter_rate(blocks, raw_gb, |block, output| {
+            block.filter().in_values(&needle_refs, output).expect(MASK);
+        });
     }
     rates
 }

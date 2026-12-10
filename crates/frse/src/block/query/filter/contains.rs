@@ -17,7 +17,7 @@ use crate::codecs::symbol::query::{
 };
 use crate::codecs::symbol::{SymbolStream, SymbolTable, filter_contains_direct_symbol};
 use crate::config::DECODE_BUFFER_PADDING;
-use crate::errors::RowError;
+use crate::errors::FrseError;
 use crate::util::bitmap::{ActiveRows, BITMAP_WORD_BITS, set_bit};
 use crate::util::bytes::{PreparedAsciiCiNeedle, PreparedNeedle};
 use crate::util::scratch::with_query_scratch;
@@ -157,14 +157,14 @@ impl FrseBlock {
     ///
     /// # Errors
     ///
-    /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(row_count / 64)`
+    /// [`FrseError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(row_count / 64)`
     /// words.
     pub(in crate::block) fn filter_contains_impl(
         &self,
         needle: &[u8],
         selection_mask: Option<&[u64]>,
         output_bitmap: &mut Vec<u64>,
-    ) -> Result<(), RowError> {
+    ) -> Result<(), FrseError> {
         let Some(active_rows) = self.begin_filter(selection_mask, output_bitmap)? else {
             return Ok(());
         };
@@ -1060,7 +1060,7 @@ fn filter_contains_direct_nibble16(
 mod tests {
     use crate::block::{AnchorMode, ResidualMode};
     use crate::util::bytes::PreparedAsciiCiNeedle;
-    use crate::{CodecConfig, EncodeInput, EncodeOptions, FrseBlock, FrseCodec};
+    use crate::{CodecConfig, EncodeInput, FrseBlock, FrseCodec};
 
     fn encode_optional(codec: &FrseCodec, rows: &[Option<&[u8]>]) -> FrseBlock {
         let slices: Vec<&[u8]> = rows.iter().map(|row| row.unwrap_or(b"")).collect();
@@ -1071,10 +1071,7 @@ mod tests {
             }
         }
         codec
-            .encode_with(
-                EncodeInput::slices(&slices).with_validity(&validity),
-                EncodeOptions::new(),
-            )
+            .encode_with(EncodeInput::slices(&slices).with_validity(&validity))
             .unwrap()
     }
 
@@ -1117,10 +1114,12 @@ mod tests {
 
                 // ASCII case-insensitive `contains`
                 let ci_filter = match mask.as_deref() {
-                    Some(m) => block.filter().with_selection_mask(m).ignore_ascii_case(),
-                    None => block.filter().ignore_ascii_case(),
+                    Some(m) => block.filter().with_selection_mask(m),
+                    None => block.filter(),
                 };
-                ci_filter.contains(needle, &mut bitmap).unwrap();
+                ci_filter
+                    .contains_ignore_ascii_case(needle, &mut bitmap)
+                    .unwrap();
                 for (row_index, row) in rows.iter().enumerate() {
                     let masked_in = mask
                         .as_deref()

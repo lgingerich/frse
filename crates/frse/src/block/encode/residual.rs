@@ -7,40 +7,31 @@
 use std::sync::Arc;
 
 use super::select::TrainedSymbol;
-use super::{BlockContents, EncodeSettings, OwnedRowSource, SEED_FINGERPRINT_BYTES};
+use super::{BlockContents, OwnedRowSource};
 use super::{assert_framed_totals, collect_row_offsets};
 use crate::block::{
-    BlockData, FrseBlock, PackedResidual, RadixResidual, ResidualData, ResidualMode,
-    SkeletonResidual,
+    BlockData, FrseBlock, PackedResidual, RadixResidual, ResidualData, SkeletonResidual,
 };
 use crate::codecs::radix::{
     Alphabet16, Alphabet64, PforCounted, PforSizes, Radix4Candidate, Radix64Candidate,
     RadixEncoded, RadixSample, count_with_pfor_exceptions, discover_radix64_sample,
     encode_with_pfor_exceptions, radix64_beats_ceiling, refine_radix64_alphabet,
 };
-use crate::codecs::symbol::{
-    SeedDictionary, SymbolEncoder, SymbolScratchSlot, SymbolTable, scan_present_bytes,
-};
-use crate::config::RESIDUAL_PADDING_BYTES;
+use crate::codecs::symbol::{SymbolEncoder, SymbolTable};
+use crate::config::{CodecConfig, RESIDUAL_PADDING_BYTES};
 use crate::util::input::RowSource;
 use crate::util::wire::packed_u32_lens_wire_len;
 use crate::util::{narrow, shrink_if_oversized};
 
-/// Selected symbol dictionary & encoder (a borrowed external [`SeedDictionary`], a cached
-/// [`ColumnEncoder`](super::ColumnEncoder) encoder whose table is still written inline, or a
-/// freshly trained per-block dictionary).
-pub(super) enum SymbolChoice<'s> {
-    Seed(&'s SeedDictionary),
-    Cached(&'s SymbolEncoder),
+/// Selected symbol dictionary & encoder (freshly trained per-block dictionary).
+pub(super) enum SymbolChoice {
     Trained(Arc<SymbolTable>, Box<SymbolEncoder>),
 }
 
-impl<'s> SymbolChoice<'s> {
+impl SymbolChoice {
     #[inline]
     pub(super) fn symbol_table(&self) -> &SymbolTable {
         match self {
-            Self::Seed(seed) => &seed.symbol_table,
-            Self::Cached(encoder) => encoder.symbol_table(),
             Self::Trained(symbol_table, _) => symbol_table,
         }
     }
@@ -48,8 +39,6 @@ impl<'s> SymbolChoice<'s> {
     #[inline]
     pub(super) fn symbol_table_arc(&self) -> Arc<SymbolTable> {
         match self {
-            Self::Seed(seed) => Arc::clone(&seed.symbol_table),
-            Self::Cached(encoder) => encoder.symbol_table_arc(),
             Self::Trained(symbol_table, _) => Arc::clone(symbol_table),
         }
     }
@@ -57,25 +46,13 @@ impl<'s> SymbolChoice<'s> {
     #[inline]
     pub(super) fn encoder(&self) -> &SymbolEncoder {
         match self {
-            Self::Seed(seed) => seed.encoder(),
-            Self::Cached(encoder) => encoder,
             Self::Trained(_, encoder) => encoder,
-        }
-    }
-
-    #[inline]
-    pub(super) fn seed_fingerprint(&self) -> Option<u128> {
-        match self {
-            Self::Seed(seed) => Some(seed.fingerprint()),
-            Self::Cached(_) | Self::Trained(_, _) => None,
         }
     }
 
     #[inline]
     pub(super) fn wire_overhead(&self) -> usize {
         match self {
-            Self::Seed(_) => SEED_FINGERPRINT_BYTES,
-            Self::Cached(encoder) => encoder.symbol_table().wire_len(),
             Self::Trained(symbol_table, _) => symbol_table.wire_len(),
         }
     }
@@ -83,7 +60,6 @@ impl<'s> SymbolChoice<'s> {
     #[inline]
     pub(super) fn into_trained(self) -> Option<TrainedSymbol> {
         match self {
-            Self::Seed(_) | Self::Cached(_) => None,
             Self::Trained(symbol_table, encoder) => Some((symbol_table, encoder)),
         }
     }
@@ -94,73 +70,43 @@ pub(super) enum ResidualPlan {
     /// Run full Stage 2 selection (radix discovery, symbol training, and raw fallback), reusing
     /// a `SymbolTable` already trained during full-block MDL probing when present.
     Auto(Option<TrainedSymbol>),
-    /// Skip radix discovery and encode directly with `Symbol` (falling back to `Raw` if `Symbol`
-    /// does not beat `Raw`).
-    Symbol,
-    /// Skip radix discovery and symbol training, emitting `Raw` residuals directly.
-    Raw,
-}
-
-impl ResidualPlan {
-    #[inline]
-    pub(super) const fn from_hint(mode: ResidualMode) -> Self {
-        match mode {
-            ResidualMode::Symbol => Self::Symbol,
-            ResidualMode::Raw => Self::Raw,
-            ResidualMode::Empty
-            | ResidualMode::SkeletonNibble16
-            | ResidualMode::Nibble16
-            | ResidualMode::Radix64 => Self::Auto(None),
-        }
-    }
 }
 
 impl FrseBlock {
     pub(super) fn encode_direct<'a, R: OwnedRowSource<'a>>(
         rows: R,
         sample: Option<&RadixSample<'_>>,
-        settings: EncodeSettings<'_>,
+        config: &CodecConfig,
         plan: ResidualPlan,
-        mut scratch: Option<&mut SymbolScratchSlot>,
     ) -> Self {
         let (row_out_offsets, total_raw_bytes) = collect_row_offsets(&rows);
-        let finish = |source: R, residuals: ResidualData, seed_fp: Option<u128>| {
+        let finish = |source: R, residuals: ResidualData| {
             Self::finish_direct(
                 source,
                 total_raw_bytes,
-                settings.config.checksum(),
+                config.checksum(),
                 row_out_offsets,
                 residuals,
-                seed_fp,
             )
         };
         if total_raw_bytes == 0 {
-            return finish(rows, ResidualData::Empty, None);
+            return finish(rows, ResidualData::Empty);
         }
-        let (trained_symbol, deferred_radix64) = match plan {
-            ResidualPlan::Raw => {
-                let raw = encode_raw_residuals(&rows, total_raw_bytes, ResidualFraming::Direct);
-                return finish(rows, raw, None);
+        let ResidualPlan::Auto(trained_symbol) = plan;
+        let deferred_radix64 = if config.allow_radix() {
+            match encode_fast_residual(&rows, sample, total_raw_bytes) {
+                FastResidual::Encoded(residuals) => return finish(rows, residuals),
+                FastResidual::Deferred(candidate) => candidate,
             }
-            ResidualPlan::Symbol => (None, None),
-            ResidualPlan::Auto(trained_symbol) => {
-                let deferred = if settings.config.allow_radix() {
-                    match encode_fast_residual(&rows, sample, total_raw_bytes) {
-                        FastResidual::Encoded(residuals) => return finish(rows, residuals, None),
-                        FastResidual::Deferred(candidate) => candidate,
-                    }
-                } else {
-                    None
-                };
-                (trained_symbol, deferred)
-            }
+        } else {
+            None
         };
 
         let choice = match trained_symbol {
             Some((symbol_table, encoder)) => SymbolChoice::Trained(symbol_table, encoder),
             None => {
                 let empty: &[&[u8]] = &[];
-                select_symbol_table(&rows, &empty, settings, scratch.as_deref_mut())
+                select_symbol_table(&rows, &empty, config)
             }
         };
         let residual_data = encode_symbol_or_radix64_or_raw(
@@ -169,14 +115,8 @@ impl FrseBlock {
             &choice,
             deferred_radix64,
             ResidualFraming::Direct,
-            scratch,
         );
-        let seed_fingerprint = if matches!(residual_data, ResidualData::Symbol { .. }) {
-            choice.seed_fingerprint()
-        } else {
-            None
-        };
-        finish(rows, residual_data, seed_fingerprint)
+        finish(rows, residual_data)
     }
 
     pub(super) fn finish_direct<'a, R: OwnedRowSource<'a>>(
@@ -185,7 +125,6 @@ impl FrseBlock {
         has_checksum: bool,
         row_out_offsets: Vec<u32>,
         residuals: ResidualData,
-        external_seed_fingerprint: Option<u128>,
     ) -> Self {
         assert_framed_totals(&row_out_offsets, rows.len(), total_raw_bytes);
         if total_raw_bytes == 0 {
@@ -200,12 +139,6 @@ impl FrseBlock {
                 "Empty residuals decode to no bytes, so the block must hold none"
             );
         }
-        if external_seed_fingerprint.is_some() {
-            assert!(
-                matches!(residuals, ResidualData::Symbol { .. }),
-                "a Direct block references the seed only when its Symbol residuals use it"
-            );
-        }
         let symbol_table = match &residuals {
             ResidualData::Symbol { symbol_table, .. } => Some(Arc::clone(symbol_table)),
             _ => None,
@@ -216,7 +149,6 @@ impl FrseBlock {
             BlockContents {
                 total_raw_bytes: narrow(total_raw_bytes),
                 symbol_table,
-                external_seed_fingerprint,
                 data: BlockData::Framed {
                     prefix: None,
                     row_out_offsets,
@@ -227,53 +159,22 @@ impl FrseBlock {
     }
 }
 
-pub(super) fn select_symbol_table<'a, 's, R: RowSource<'a>, E: RowSource<'a>>(
+pub(super) fn select_symbol_table<'a, R: RowSource<'a>, E: RowSource<'a>>(
     residuals: &R,
     extra: &E,
-    settings: EncodeSettings<'s>,
-    scratch: Option<&mut SymbolScratchSlot>,
-) -> SymbolChoice<'s> {
-    select_symbol_table_scaled(residuals, extra, 0, settings, scratch)
+    config: &CodecConfig,
+) -> SymbolChoice {
+    select_symbol_table_scaled(residuals, extra, 0, config)
 }
 
-pub(super) fn select_symbol_table_scaled<'a, 's, R: RowSource<'a>, E: RowSource<'a>>(
+pub(super) fn select_symbol_table_scaled<'a, R: RowSource<'a>, E: RowSource<'a>>(
     residuals: &R,
     extra: &E,
     target_raw_bytes: usize,
-    settings: EncodeSettings<'s>,
-    scratch: Option<&mut SymbolScratchSlot>,
-) -> SymbolChoice<'s> {
-    let mut precomputed_scan = None;
-    if let Some(seed_dictionary) = settings.seed {
-        let encoder = seed_dictionary.encoder();
-        if encoder.covers_all_possible_bytes() {
-            return SymbolChoice::Seed(seed_dictionary);
-        }
-        let scan = scan_present_bytes(residuals, extra);
-        if encoder.covers_byte_mask(scan.present()) {
-            return SymbolChoice::Seed(seed_dictionary);
-        }
-        precomputed_scan = Some(scan);
-    } else if let Some(cached) = settings.cached_symbol
-        && !cached.is_empty()
-    {
-        if cached.covers_all_possible_bytes() {
-            return SymbolChoice::Cached(cached);
-        }
-        let scan = scan_present_bytes(residuals, extra);
-        if cached.covers_byte_mask(scan.present()) {
-            return SymbolChoice::Cached(cached);
-        }
-        precomputed_scan = Some(scan);
-    }
-    let (symbol_table, encoder) = SymbolTable::train_scaled_with_extra(
-        residuals,
-        extra,
-        target_raw_bytes,
-        settings.config,
-        precomputed_scan,
-        scratch,
-    );
+    config: &CodecConfig,
+) -> SymbolChoice {
+    let (symbol_table, encoder) =
+        SymbolTable::train_scaled_with_extra(residuals, extra, target_raw_bytes, config, None);
     SymbolChoice::Trained(symbol_table, Box::new(encoder))
 }
 
@@ -569,10 +470,9 @@ pub(super) enum ResidualFraming {
 pub(super) fn encode_symbol_or_radix64_or_raw<'a, R: RowSource<'a>>(
     residuals: &R,
     total_residual_bytes: usize,
-    choice: &SymbolChoice<'_>,
+    choice: &SymbolChoice,
     radix64_candidate: Option<Radix64Candidate>,
     framing: ResidualFraming,
-    scratch: Option<&mut SymbolScratchSlot>,
 ) -> ResidualData {
     let mut best_symbol: Option<(usize, ResidualData)> = None;
     if !choice.encoder().is_empty() {
@@ -580,7 +480,7 @@ pub(super) fn encode_symbol_or_radix64_or_raw<'a, R: RowSource<'a>>(
         let mut payload = Vec::with_capacity(total_residual_bytes / 2 + 64);
         choice
             .encoder()
-            .encode_rows_uniform(residuals, &mut token_offsets, &mut payload, scratch);
+            .encode_rows_uniform(residuals, &mut token_offsets, &mut payload);
         let offsets_wire = packed_u32_lens_wire_len(&token_offsets);
         let symbol_wire = payload.len() + offsets_wire + choice.wire_overhead();
         if symbol_wire < total_residual_bytes {
@@ -768,54 +668,5 @@ mod tests {
         over[0] = b"!";
         over[1] = b"@";
         assert_beats_ceiling_agrees(&over, None, &alphabet, &[0, Alphabet64::WIRE_LEN, 100_000]);
-    }
-
-    #[test]
-    fn seed_miss_carries_byte_scan_without_rescanning() {
-        use crate::config::CodecConfig;
-        use std::cell::Cell;
-
-        struct Counting<'a>(&'a [&'a [u8]], Cell<usize>);
-        impl<'a> RowSource<'a> for Counting<'a> {
-            fn len(&self) -> usize {
-                self.0.len()
-            }
-            fn has_nulls(&self) -> bool {
-                false
-            }
-            fn null_count(&self) -> usize {
-                0
-            }
-            fn row(&self, i: usize) -> &'a [u8] {
-                self.0[i]
-            }
-            fn row_opt(&self, i: usize) -> Option<&'a [u8]> {
-                self.1.set(self.1.get() + 1);
-                Some(self.0[i])
-            }
-        }
-
-        let cfg = CodecConfig::default();
-        let seed_rows: Vec<&[u8]> = vec![b"aaaaaaaa_bbbbbbbb"; 32];
-        let seed = SeedDictionary::train(seed_rows.as_slice(), &cfg);
-        let mut miss_rows: Vec<&[u8]> = vec![b"aaaaaaaa_bbbbbbbb"; 32];
-        miss_rows[31] = b"aaaaaaaa_bbbbbbbb_Z";
-        let src = Counting(&miss_rows, Cell::new(0));
-        let empty: &[&[u8]] = &[];
-        let choice = select_symbol_table_scaled(
-            &src,
-            &empty,
-            0,
-            EncodeSettings {
-                config: &cfg,
-                seed: Some(&seed),
-                cached_symbol: None,
-            },
-            None,
-        );
-        assert!(choice.seed_fingerprint().is_none());
-        assert!(choice.encoder().covers_all_bytes(b"aaaaaaaa_bbbbbbbb_Z"));
-        // Single `scan_present_bytes` pass (previously `covers_all_source` + rescan = 2 * len).
-        assert_eq!(src.1.get(), miss_rows.len());
     }
 }

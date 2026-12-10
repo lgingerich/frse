@@ -93,22 +93,6 @@ pub(crate) struct SymbolProbeResult {
 }
 
 impl SymbolTable {
-    /// Train a column-level seed dictionary (`U12` dictionaries automatically include all 256
-    /// single-byte fallback symbols so unseen bytes on future pages never break coverage).
-    #[must_use]
-    pub(crate) fn train_seed<'a, R: RowSource<'a>>(
-        rows: R,
-        config: &CodecConfig,
-    ) -> (Arc<Self>, SymbolEncoder) {
-        let empty: &[&'a [u8]] = &[];
-        let options = TrainOptions {
-            target_raw_bytes: 0,
-            config,
-            coverage: U12ByteCoverage::All,
-        };
-        Self::train_impl(&rows, &empty, options, None, None)
-    }
-
     /// Train a zero-escape dictionary on `rows`, scaling symbol capacity and `U8` vs `U12` wire
     /// amortization to `target_raw_bytes` when `rows` is a subsample of a larger block.
     #[must_use]
@@ -116,20 +100,17 @@ impl SymbolTable {
         rows: &R,
         target_raw_bytes: usize,
         config: &CodecConfig,
-        scratch: Option<&mut SymbolScratchSlot>,
     ) -> (Arc<Self>, SymbolEncoder) {
         let empty: &[&'a [u8]] = &[];
         let options = TrainOptions {
             target_raw_bytes: target_raw_bytes as u64,
             config,
-            coverage: U12ByteCoverage::Present,
         };
-        Self::train_impl(rows, &empty, options, None, scratch)
+        Self::train_impl(rows, &empty, options, None)
     }
 
     /// Train a zero-escape dictionary covering both `rows` and `extra` without allocating a
-    /// combined `Vec<&[u8]>`, reusing `precomputed_scan` when a prior seed-coverage check already
-    /// scanned both inputs.
+    /// combined `Vec<&[u8]>`.
     #[must_use]
     pub(crate) fn train_scaled_with_extra<'a, R: RowSource<'a>, E: RowSource<'a>>(
         rows: &R,
@@ -137,14 +118,12 @@ impl SymbolTable {
         target_raw_bytes: usize,
         config: &CodecConfig,
         precomputed_scan: Option<ByteScan>,
-        scratch: Option<&mut SymbolScratchSlot>,
     ) -> (Arc<Self>, SymbolEncoder) {
         let options = TrainOptions {
             target_raw_bytes: target_raw_bytes as u64,
             config,
-            coverage: U12ByteCoverage::Present,
         };
-        Self::train_impl(rows, extra, options, precomputed_scan, scratch)
+        Self::train_impl(rows, extra, options, precomputed_scan)
     }
 
     /// Train a zero-escape dictionary directly inside [`SymbolTrainScratch`] and measure exact
@@ -160,21 +139,14 @@ impl SymbolTable {
         target_raw_bytes: usize,
         config: &CodecConfig,
         targets: SymbolProbeTargets<'_>,
-        scratch: Option<&mut SymbolScratchSlot>,
     ) -> Option<SymbolProbeResult> {
         let options = TrainOptions {
             target_raw_bytes: target_raw_bytes as u64,
             config,
-            coverage: U12ByteCoverage::Present,
         };
-        run_training_and_select(
-            rows,
-            &extra,
-            options,
-            None,
-            scratch,
-            |session, _context, winner| session.probe_winning_candidate(winner, targets),
-        )
+        run_training_and_select(rows, &extra, options, None, |session, _context, winner| {
+            session.probe_winning_candidate(winner, targets)
+        })
     }
 
     fn train_impl<'a, R: RowSource<'a>, E: RowSource<'a>>(
@@ -182,18 +154,14 @@ impl SymbolTable {
         extra: &E,
         options: TrainOptions<'_>,
         precomputed_scan: Option<ByteScan>,
-        scratch: Option<&mut SymbolScratchSlot>,
     ) -> (Arc<Self>, SymbolEncoder) {
-        let coverage = options.coverage;
         run_training_and_select(
             rows,
             extra,
             options,
             precomputed_scan,
-            scratch,
             |session, context, winner| {
-                let (symbol_table, encoder) =
-                    session.materialize_winner(context, winner, coverage);
+                let (symbol_table, encoder) = session.materialize_winner(winner);
                 assert!(
                     usize::from(symbol_table.symbol_count()) >= usize::from(context.distinct_bytes),
                     "every present byte keeps its single-byte fallback, so encoding needs no escapes"
@@ -221,7 +189,6 @@ fn run_training_and_select<'a, R: RowSource<'a>, E: RowSource<'a>, T>(
     extra: &E,
     options: TrainOptions<'_>,
     precomputed_scan: Option<ByteScan>,
-    scratch: Option<&mut SymbolScratchSlot>,
     finish: impl FnOnce(TrainingSession<'_, U8Trained>, &TrainContext<'_>, WinningCandidate) -> T,
 ) -> Option<T> {
     let TrainOptions {
@@ -267,7 +234,7 @@ fn run_training_and_select<'a, R: RowSource<'a>, E: RowSource<'a>, T>(
         has_holdout,
     };
 
-    Some(with_symbol_scratch(scratch, |symbol_scratch| {
+    Some(with_symbol_scratch(|symbol_scratch| {
         // Scoped training session restores `index_scratch.short2` to all `u16::MAX` on drop
         // (even on unwind) and enforces Stage 1 (`U8`) before Stage 2 (`U12`) or materialization.
         let (mut session, u8_total_estimate) = symbol_scratch.start_training().train_u8_stage(
@@ -284,7 +251,6 @@ fn run_training_and_select<'a, R: RowSource<'a>, E: RowSource<'a>, T>(
 struct TrainOptions<'a> {
     target_raw_bytes: u64,
     config: &'a CodecConfig,
-    coverage: U12ByteCoverage,
 }
 
 /// Immutable sample statistics and schedule shared across Stage 1 (`U8`) and Stage 2 (`U12`)
@@ -302,15 +268,6 @@ struct TrainContext<'a> {
     eval_samples: &'a [&'a [u8]],
     eval_scale: f64,
     has_holdout: bool,
-}
-
-/// Which single-byte phrases a trained `U12` table must hold.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum U12ByteCoverage {
-    /// Only the bytes present in the training rows (a per-block table).
-    Present,
-    /// All 256 byte values, so a seed dictionary covers bytes unseen in its sample.
-    All,
 }
 
 struct TrainingRoundParams {
@@ -418,27 +375,18 @@ impl TrainingSession<'_, U8Trained> {
     }
 
     /// Materialize the winning `U8` or `U12` candidate as `(Arc<SymbolTable>, SymbolEncoder)`.
-    fn materialize_winner(
-        self,
-        context: &TrainContext<'_>,
-        winner: WinningCandidate,
-        coverage: U12ByteCoverage,
-    ) -> (Arc<SymbolTable>, SymbolEncoder) {
+    fn materialize_winner(self, winner: WinningCandidate) -> (Arc<SymbolTable>, SymbolEncoder) {
         match winner {
             WinningCandidate::U8 => self.into_u8_table(),
             WinningCandidate::U12(active_wide_symbols) => {
                 let scratch = &*self.guard.0;
-                let missing_singles = match coverage {
-                    U12ByteCoverage::All => Some(context.present),
-                    U12ByteCoverage::Present => None,
-                };
                 build_final_table(
                     &scratch.table_bytes,
                     &scratch.symbol_slices,
                     &scratch.usage,
                     active_wide_symbols,
                     SymbolWidth::U12,
-                    missing_singles,
+                    None,
                 )
             }
         }
@@ -559,37 +507,13 @@ thread_local! {
     static SYM_SCRATCH: Cell<Option<Box<SymbolTrainScratch>>> = const { Cell::new(None) };
 }
 
-/// Lazy allocation slot holding a [`SymbolTrainScratch`] workspace (allocated only on first
-/// `Symbol` use).
-pub(crate) type SymbolScratchSlot = Option<Box<SymbolTrainScratch>>;
-
-/// Run `callback` with either an explicit caller-owned [`SymbolScratchSlot`] (touching zero TLS and
-/// allocating lazily on first use) or the lazily allocated thread-local scratch.
-pub(crate) fn with_symbol_scratch<R>(
-    explicit: Option<&mut SymbolScratchSlot>,
-    callback: impl FnOnce(&mut SymbolTrainScratch) -> R,
-) -> R {
+/// Run `callback` with the lazily allocated thread-local [`SymbolTrainScratch`] workspace.
+pub(crate) fn with_symbol_scratch<R>(callback: impl FnOnce(&mut SymbolTrainScratch) -> R) -> R {
     crate::util::scratch::with_lazy_scratch(
-        explicit,
         &SYM_SCRATCH,
         || Box::new(SymbolTrainScratch::new()),
         |boxed| callback(boxed),
     )
-}
-
-/// Release the current thread's lazily allocated symbol training/encoding scratch buffer.
-pub(super) fn release_symbol_train_thread_scratch() {
-    crate::util::scratch::release_lazy_scratch(&SYM_SCRATCH);
-}
-
-#[cfg(test)]
-pub(crate) fn has_symbol_train_thread_scratch() -> bool {
-    SYM_SCRATCH.with(|cell| {
-        let slot = cell.take();
-        let present = slot.is_some();
-        cell.set(slot);
-        present
-    })
 }
 
 /// Open-addressed deduplication set of byte slices stored inside `(table_bytes, symbol_slices)`.
@@ -991,15 +915,6 @@ pub(crate) struct ByteScan {
     valid_nonempty: u64,
     /// 256-bit byte-presence bitmap.
     present: [u64; 4],
-}
-
-impl ByteScan {
-    /// 256-bit bitmap of byte values observed during the scan.
-    #[inline]
-    #[must_use]
-    pub(crate) const fn present(&self) -> [u64; 4] {
-        self.present
-    }
 }
 
 /// Single fused pass computing total raw bytes, non-empty valid item count, and a 256-bit
@@ -2278,16 +2193,15 @@ mod tests {
                 .chain(&sp.validation)
                 .all(|&r| seen.insert(r))
         );
-        let (tbl, enc) = SymbolTable::train_scaled(&src2, raw2, &CodecConfig::default(), None);
+        let (tbl, enc) = SymbolTable::train_scaled(&src2, raw2, &CodecConfig::default());
         assert!(tbl.symbol_count() > 0 && s2.iter().all(|row| enc.covers_all_bytes(row)));
     }
 
     fn assert_probe_matches(rows: &[&[u8]], extra: &[&[u8]], target: usize, want_w: SymbolWidth) {
         let cfg = CodecConfig::default();
-        let (tbl, enc) =
-            SymbolTable::train_scaled_with_extra(&rows, &extra, target, &cfg, None, None);
+        let (tbl, enc) = SymbolTable::train_scaled_with_extra(&rows, &extra, target, &cfg, None);
         let (mut ref_off, mut ref_pay, mut ref_anc) = (Vec::new(), Vec::new(), Vec::new());
-        enc.encode_rows_uniform(&rows, &mut ref_off, &mut ref_pay, None);
+        enc.encode_rows_uniform(&rows, &mut ref_off, &mut ref_pay);
         let flat: Vec<u8> = extra.iter().flat_map(|s| s.iter().copied()).collect();
         if !flat.is_empty() {
             enc.encode(&flat, &mut ref_anc);
@@ -2301,7 +2215,6 @@ mod tests {
                 rows,
                 anchor_slices: extra,
             },
-            None,
         )
         .expect("probe");
         assert_eq!(
@@ -2381,7 +2294,6 @@ mod tests {
                     rows: empty,
                     anchor_slices: &[]
                 },
-                None
             )
             .is_none()
         );

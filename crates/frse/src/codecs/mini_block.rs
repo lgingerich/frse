@@ -3,7 +3,7 @@
 
 use std::cmp::Ordering;
 
-use crate::errors::CodecError;
+use crate::errors::FrseError;
 use crate::util::bitmap::{BITMAP_WORD_BITS, BYTE_BIT_MASK, BYTE_SHIFT};
 use crate::util::wire::{WireReader, WireSink};
 use crate::util::{low_u32, narrow, shrink_if_oversized};
@@ -427,6 +427,81 @@ impl MiniBlockIds {
         }
     }
 
+    /// Unpack `count` bit-packed values from `group_index` into `dst[..count]` for a compile-time
+    /// `WIDTH` in `1..=8` (zero heap allocation).
+    #[inline(always)]
+    pub(crate) fn unpack_group_u16_const<const WIDTH: usize>(
+        &self,
+        group_index: usize,
+        count: usize,
+        dst: &mut [u16; MINI_BLOCK_ROWS],
+    ) {
+        const {
+            assert!(
+                WIDTH >= 1 && WIDTH <= 8,
+                "unpack_group_u16_const requires bit width in 1..=8"
+            );
+        }
+        assert_eq!(
+            usize::from(self.bit_width),
+            WIDTH,
+            "unpack_group_u16_const WIDTH must match MiniBlockIds::bit_width"
+        );
+        if count == 0 {
+            return;
+        }
+        if WIDTH == 8 {
+            for (target, &source) in dst[..count]
+                .iter_mut()
+                .zip(self.packed_u8_group(group_index, count))
+            {
+                *target = u16::from(source);
+            }
+            return;
+        }
+        let mut u8_buf = [0u8; MINI_BLOCK_ROWS];
+        self.unpack_group_u8_const::<WIDTH>(group_index, count, &mut u8_buf);
+        for (target, &source) in dst[..count].iter_mut().zip(&u8_buf[..count]) {
+            *target = u16::from(source);
+        }
+    }
+
+    /// Unpack `count` bit-packed values from `group_index` into `dst[..count]` for `bit_width <= 16`
+    /// (zero heap allocation).
+    #[inline]
+    pub(crate) fn unpack_group_u16(
+        &self,
+        group_index: usize,
+        group_row_count: usize,
+        dst: &mut [u16; MINI_BLOCK_ROWS],
+    ) {
+        assert!(
+            self.bit_width <= 16,
+            "unpack_group_u16 requires bit_width <= 16, got {}",
+            self.bit_width
+        );
+        if group_row_count == 0 {
+            return;
+        }
+        if self.bit_width == 16 {
+            let group_start = self.group_offsets[group_index] as usize;
+            let bytes = &self.packed_data[group_start..group_start + group_row_count * 2];
+            let (chunks, _) = bytes.as_chunks::<2>();
+            for (target, &chunk) in dst.iter_mut().zip(chunks) {
+                *target = u16::from_le_bytes(chunk);
+            }
+            return;
+        }
+        let mut u32_buf = [0u32; MINI_BLOCK_ROWS];
+        self.unpack_group(group_index, group_row_count, &mut u32_buf);
+        for (target, &source) in dst[..group_row_count]
+            .iter_mut()
+            .zip(&u32_buf[..group_row_count])
+        {
+            *target = narrow(source);
+        }
+    }
+
     /// Unpack `count` bit-packed values from `group_index` into `dst[..count]` for `bit_width <= 8`
     /// (zero heap allocation).
     #[cfg(test)]
@@ -829,8 +904,8 @@ impl MiniBlockIds {
         reader: &mut WireReader<'_>,
         row_count: usize,
         id_count: usize,
-        mut on_group: impl FnMut(usize, GroupKind, &[u32]) -> Result<(), CodecError>,
-    ) -> Result<Self, CodecError> {
+        mut on_group: impl FnMut(usize, GroupKind, &[u32]) -> Result<(), FrseError>,
+    ) -> Result<Self, FrseError> {
         let shape = MiniBlockShape::new(row_count, id_count);
         let parsed = parse_and_precheck_wire(reader, shape)?;
         if shape.width() == 8
@@ -840,7 +915,7 @@ impl MiniBlockIds {
                 .iter()
                 .any(|&byte| usize::from(byte) >= shape.id_count())
         {
-            return Err(CodecError::CorruptBlock {
+            return Err(FrseError::CorruptBlock {
                 detail: "mini-block packed ID out of anchor bounds",
             });
         }
@@ -849,7 +924,7 @@ impl MiniBlockIds {
 
         let packed_len = raw_packed.len();
         let packed_data = if packed_len > 0 {
-            let padded_len = packed_len.checked_add(8).ok_or(CodecError::CorruptBlock {
+            let padded_len = packed_len.checked_add(8).ok_or(FrseError::CorruptBlock {
                 detail: "mini-block padded payload overflow",
             })?;
             let mut buffer = Vec::with_capacity(padded_len);
@@ -876,7 +951,7 @@ impl MiniBlockIds {
         );
         let expected_rle = mini.rle_stream_len() < mini.flat_meta_len();
         if parsed.is_rle() != expected_rle {
-            return Err(CodecError::CorruptBlock {
+            return Err(FrseError::CorruptBlock {
                 detail: "non-canonical mini-block RLE encoding",
             });
         }
@@ -893,7 +968,7 @@ impl MiniBlockIds {
         reader: &mut WireReader<'_>,
         row_count: usize,
         id_count: usize,
-    ) -> Result<Self, CodecError> {
+    ) -> Result<Self, FrseError> {
         let shape = MiniBlockShape::new(row_count, id_count);
         let parsed = parse_and_precheck_wire(reader, shape)?;
         let tables = Self::read_wire_group_tables(&parsed, shape)?;
@@ -901,7 +976,7 @@ impl MiniBlockIds {
 
         let packed_len = raw_packed.len();
         let packed_data = if packed_len > 0 {
-            let padded_len = packed_len.checked_add(8).ok_or(CodecError::CorruptBlock {
+            let padded_len = packed_len.checked_add(8).ok_or(FrseError::CorruptBlock {
                 detail: "mini-block padded payload overflow",
             })?;
             let mut buffer = Vec::with_capacity(padded_len);
@@ -934,7 +1009,7 @@ impl MiniBlockIds {
         reader: &mut WireReader<'_>,
         row_count: usize,
         id_count: usize,
-    ) -> Result<Self, CodecError> {
+    ) -> Result<Self, FrseError> {
         Self::read_wire_with(reader, row_count, id_count, |_, _, _| Ok(()))
     }
 
@@ -945,7 +1020,7 @@ impl MiniBlockIds {
     fn read_wire_group_tables(
         parsed: &ParsedMiniBlockWire<'_>,
         shape: MiniBlockShape,
-    ) -> Result<GroupTablesBuilder, CodecError> {
+    ) -> Result<GroupTablesBuilder, FrseError> {
         let mut tables = GroupTablesBuilder::new(
             shape.group_count(),
             parsed.has_sparse,
@@ -964,7 +1039,7 @@ impl MiniBlockIds {
             }
         };
         if packed_offset != parsed.raw_packed.len() {
-            return Err(CodecError::CorruptBlock {
+            return Err(FrseError::CorruptBlock {
                 detail: "mini-block packed groups do not cover the packed payload",
             });
         }
@@ -978,8 +1053,8 @@ impl MiniBlockIds {
         reader: &mut WireReader<'_>,
         row_count: usize,
         id_count: usize,
-        mut anchor_len: impl FnMut(usize) -> Result<u32, CodecError>,
-    ) -> Result<u32, CodecError> {
+        mut anchor_len: impl FnMut(usize) -> Result<u32, FrseError>,
+    ) -> Result<u32, FrseError> {
         let shape = MiniBlockShape::new(row_count, id_count);
         let ParsedMiniBlockWire {
             has_sparse,
@@ -1009,8 +1084,8 @@ impl MiniBlockIds {
     fn validate_and_visit_groups(
         &self,
         shape: MiniBlockShape,
-        on_group: &mut impl FnMut(usize, GroupKind, &[u32]) -> Result<(), CodecError>,
-    ) -> Result<(), CodecError> {
+        on_group: &mut impl FnMut(usize, GroupKind, &[u32]) -> Result<(), FrseError>,
+    ) -> Result<(), FrseError> {
         let id_count = shape.id_count();
         assert_eq!(
             self.group_constant.len(),
@@ -1035,7 +1110,7 @@ impl MiniBlockIds {
                     if check_packed {
                         for &id in unpacked {
                             if (id as usize) >= id_count {
-                                return Err(CodecError::CorruptBlock {
+                                return Err(FrseError::CorruptBlock {
                                     detail: "mini-block packed ID out of anchor bounds",
                                 });
                             }
@@ -1052,12 +1127,12 @@ impl MiniBlockIds {
                     let exceptions = &group_buffer[..exception_count];
                     for &id in exceptions {
                         if check_packed && (id as usize) >= id_count {
-                            return Err(CodecError::CorruptBlock {
+                            return Err(FrseError::CorruptBlock {
                                 detail: "mini-block sparse exception ID out of anchor bounds",
                             });
                         }
                         if id == base_id {
-                            return Err(CodecError::CorruptBlock {
+                            return Err(FrseError::CorruptBlock {
                                 detail: "non-canonical mini-block sparse exception equals base_id",
                             });
                         }
@@ -1372,11 +1447,11 @@ fn write_rle_run_tag(tag_kind: u8, run_groups: usize, out: &mut impl WireSink) {
 }
 
 #[inline]
-fn read_rle_run_tag(reader: &mut WireReader<'_>) -> Result<(u8, usize), CodecError> {
+fn read_rle_run_tag(reader: &mut WireReader<'_>) -> Result<(u8, usize), FrseError> {
     let tag = reader.read_u8()?;
     let tag_kind = tag >> 6;
     if tag_kind > RLE_TAG_SPARSE {
-        return Err(CodecError::CorruptBlock {
+        return Err(FrseError::CorruptBlock {
             detail: "mini-block RLE stream contains reserved tag 3",
         });
     }
@@ -1385,7 +1460,7 @@ fn read_rle_run_tag(reader: &mut WireReader<'_>) -> Result<(u8, usize), CodecErr
         low + 1
     } else {
         let extra = reader.read_varint_u32()? as usize;
-        64usize.checked_add(extra).ok_or(CodecError::CorruptBlock {
+        64usize.checked_add(extra).ok_or(FrseError::CorruptBlock {
             detail: "mini-block RLE run length overflow",
         })?
     };
@@ -1484,24 +1559,24 @@ fn read_group_kind_tag(kind_bytes: &[u8], group_index: usize, has_sparse: bool) 
 fn parse_and_precheck_wire<'a>(
     reader: &mut WireReader<'a>,
     shape: MiniBlockShape,
-) -> Result<ParsedMiniBlockWire<'a>, CodecError> {
+) -> Result<ParsedMiniBlockWire<'a>, FrseError> {
     let raw_width = reader.read_u8()?;
     let has_sparse = (raw_width & SPARSE_MODE_FLAG) != 0;
     let has_rle = (raw_width & RLE_GROUPS_FLAG) != 0;
     if has_sparse && has_rle {
-        return Err(CodecError::CorruptBlock {
+        return Err(FrseError::CorruptBlock {
             detail: "mini-block SPARSE_MODE_FLAG and RLE_GROUPS_FLAG cannot both be set",
         });
     }
     let bit_width = raw_width & !(SPARSE_MODE_FLAG | RLE_GROUPS_FLAG);
     if bit_width != shape.bit_width {
-        return Err(CodecError::CorruptBlock {
+        return Err(FrseError::CorruptBlock {
             detail: "mini-block bit_width does not match the anchor count",
         });
     }
     let group_count = reader.read_u32_le()? as usize;
     if group_count != shape.group_count() {
-        return Err(CodecError::CorruptBlock {
+        return Err(FrseError::CorruptBlock {
             detail: "mini-block group count does not match num_rows",
         });
     }
@@ -1519,10 +1594,10 @@ fn precheck_rle_packed_run(
     run_groups: usize,
     next_group: usize,
     shape: MiniBlockShape,
-) -> Result<usize, CodecError> {
+) -> Result<usize, FrseError> {
     let width = shape.width();
     if width == 0 {
-        return Err(CodecError::CorruptBlock {
+        return Err(FrseError::CorruptBlock {
             detail: "packed mini-block group with zero bit_width",
         });
     }
@@ -1535,7 +1610,7 @@ fn precheck_rle_packed_run(
     };
     let full_bytes = full_count
         .checked_mul(packed_group_bytes(MINI_BLOCK_ROWS, width))
-        .ok_or(CodecError::CorruptBlock {
+        .ok_or(FrseError::CorruptBlock {
             detail: "mini-block packed size overflow",
         })?;
     let tail_bytes = if last_is_partial {
@@ -1545,7 +1620,7 @@ fn precheck_rle_packed_run(
     };
     full_bytes
         .checked_add(tail_bytes)
-        .ok_or(CodecError::CorruptBlock {
+        .ok_or(FrseError::CorruptBlock {
             detail: "mini-block packed size overflow",
         })
 }
@@ -1555,10 +1630,10 @@ fn precheck_rle_sparse_run(
     start_group: usize,
     run_groups: usize,
     shape: MiniBlockShape,
-) -> Result<(usize, usize), CodecError> {
+) -> Result<(usize, usize), FrseError> {
     let width = shape.width();
     if width == 0 {
-        return Err(CodecError::CorruptBlock {
+        return Err(FrseError::CorruptBlock {
             detail: "sparse mini-block mode with zero bit_width",
         });
     }
@@ -1571,32 +1646,32 @@ fn precheck_rle_sparse_run(
         let base_id = decode_le_id(reader.read_bytes(id_bytes)?);
         let exception_mask = reader.read_u64_le()?;
         if base_id == PACKED_GROUP || (base_id as usize) >= id_count {
-            return Err(CodecError::CorruptBlock {
+            return Err(FrseError::CorruptBlock {
                 detail: "mini-block sparse base ID out of anchor bounds",
             });
         }
         if group_row_count < MINI_BLOCK_ROWS && (exception_mask >> group_row_count) != 0 {
-            return Err(CodecError::CorruptBlock {
+            return Err(FrseError::CorruptBlock {
                 detail: "mini-block sparse exc_mask has out-of-range lane bits",
             });
         }
         let exception_count = exception_mask.count_ones() as usize;
         if exception_count == 0 || exception_count >= group_row_count {
-            return Err(CodecError::CorruptBlock {
+            return Err(FrseError::CorruptBlock {
                 detail: "non-canonical mini-block sparse exception count",
             });
         }
         let sparse_bytes = sparse_group_wire_len(exception_count, width, id_bytes);
         let dense_bytes = packed_group_bytes(group_row_count, width);
         if sparse_bytes >= dense_bytes {
-            return Err(CodecError::CorruptBlock {
+            return Err(FrseError::CorruptBlock {
                 detail: "non-canonical mini-block sparse group is not smaller than packed",
             });
         }
         run_savings += dense_bytes - sparse_bytes;
         run_packed = run_packed
             .checked_add(packed_group_bytes(exception_count, width))
-            .ok_or(CodecError::CorruptBlock {
+            .ok_or(FrseError::CorruptBlock {
                 detail: "mini-block packed size overflow",
             })?;
     }
@@ -1615,9 +1690,9 @@ struct RlePrecheckCounts {
 fn check_no_adjacent_rle_dup(
     prev: &mut Option<(u8, u32)>,
     cur: (u8, u32),
-) -> Result<(), CodecError> {
+) -> Result<(), FrseError> {
     if *prev == Some(cur) {
-        return Err(CodecError::CorruptBlock {
+        return Err(FrseError::CorruptBlock {
             detail: "non-canonical adjacent identical mini-block RLE runs",
         });
     }
@@ -1628,7 +1703,7 @@ fn check_no_adjacent_rle_dup(
 fn precheck_rle_stream(
     reader: &mut WireReader<'_>,
     shape: MiniBlockShape,
-) -> Result<RlePrecheckCounts, CodecError> {
+) -> Result<RlePrecheckCounts, FrseError> {
     let group_count = shape.group_count();
     let id_bytes = shape.id_bytes();
     let id_count = shape.id_count();
@@ -1641,14 +1716,14 @@ fn precheck_rle_stream(
         let next_group = group_index
             .checked_add(run_groups)
             .filter(|&n| n <= group_count)
-            .ok_or(CodecError::CorruptBlock {
+            .ok_or(FrseError::CorruptBlock {
                 detail: "mini-block RLE run exceeds group count",
             })?;
         match tag_kind {
             RLE_TAG_CONSTANT => {
                 let id = decode_le_id(reader.read_bytes(id_bytes)?);
                 if id == PACKED_GROUP || (id as usize) >= id_count {
-                    return Err(CodecError::CorruptBlock {
+                    return Err(FrseError::CorruptBlock {
                         detail: "mini-block constant ID out of anchor bounds",
                     });
                 }
@@ -1659,7 +1734,7 @@ fn precheck_rle_stream(
                 check_no_adjacent_rle_dup(&mut prev_run, (RLE_TAG_PACKED, 0))?;
                 let run_bytes = precheck_rle_packed_run(run_groups, next_group, shape)?;
                 counts.expected_packed = counts.expected_packed.checked_add(run_bytes).ok_or(
-                    CodecError::CorruptBlock {
+                    FrseError::CorruptBlock {
                         detail: "mini-block packed size overflow",
                     },
                 )?;
@@ -1671,7 +1746,7 @@ fn precheck_rle_stream(
                     precheck_rle_sparse_run(reader, group_index, run_groups, shape)?;
                 counts.total_sparse_savings += run_savings;
                 counts.expected_packed = counts.expected_packed.checked_add(run_packed).ok_or(
-                    CodecError::CorruptBlock {
+                    FrseError::CorruptBlock {
                         detail: "mini-block packed size overflow",
                     },
                 )?;
@@ -1687,7 +1762,7 @@ fn precheck_rle_stream(
 fn parse_rle_wire<'a>(
     reader: &mut WireReader<'a>,
     shape: MiniBlockShape,
-) -> Result<ParsedMiniBlockWire<'a>, CodecError> {
+) -> Result<ParsedMiniBlockWire<'a>, FrseError> {
     let group_count = shape.group_count();
     let id_bytes = shape.id_bytes();
     let rle_start = reader.position();
@@ -1696,7 +1771,7 @@ fn parse_rle_wire<'a>(
     if counts.sparse_groups > 0
         && counts.total_sparse_savings <= extra_kind_table_bytes(group_count)
     {
-        return Err(CodecError::CorruptBlock {
+        return Err(FrseError::CorruptBlock {
             detail: "non-canonical mini-block sparse layout does not save wire bytes",
         });
     }
@@ -1710,7 +1785,7 @@ fn parse_rle_wire<'a>(
         group_count.div_ceil(8) + counts.constant_groups * id_bytes
     };
     if rle_raw.len() >= flat_meta_len {
-        return Err(CodecError::CorruptBlock {
+        return Err(FrseError::CorruptBlock {
             detail: "non-canonical mini-block RLE encoding does not save wire bytes",
         });
     }
@@ -1730,7 +1805,7 @@ fn read_wire_group_tables_flat(
     has_sparse: bool,
     shape: MiniBlockShape,
     tables: &mut GroupTablesBuilder,
-) -> Result<usize, CodecError> {
+) -> Result<usize, FrseError> {
     let id_bytes = shape.id_bytes();
     let width = shape.width();
     let mut sparse_entries = flat.sparse_raw.chunks_exact(id_bytes + 8);
@@ -1774,7 +1849,7 @@ fn read_wire_group_tables_rle(
     raw_packed: &[u8],
     shape: MiniBlockShape,
     tables: &mut GroupTablesBuilder,
-) -> Result<usize, CodecError> {
+) -> Result<usize, FrseError> {
     let id_bytes = shape.id_bytes();
     let width = shape.width();
     let mut rle_reader = WireReader::new(rle_raw);
@@ -1829,9 +1904,9 @@ fn sum_wire_lengths_flat(
     raw_packed: &[u8],
     has_sparse: bool,
     shape: MiniBlockShape,
-    anchor_len: &mut impl FnMut(usize) -> Result<u32, CodecError>,
-) -> Result<(u32, usize), CodecError> {
-    const OVERFLOW: CodecError = CodecError::CorruptBlock {
+    anchor_len: &mut impl FnMut(usize) -> Result<u32, FrseError>,
+) -> Result<(u32, usize), FrseError> {
+    const OVERFLOW: FrseError = FrseError::CorruptBlock {
         detail: "WholeDictionary total uncompressed length overflow",
     };
     let id_bytes = shape.id_bytes();
@@ -1889,9 +1964,9 @@ fn sum_wire_lengths_rle(
     rle_raw: &[u8],
     raw_packed: &[u8],
     shape: MiniBlockShape,
-    anchor_len: &mut impl FnMut(usize) -> Result<u32, CodecError>,
-) -> Result<(u32, usize), CodecError> {
-    const OVERFLOW: CodecError = CodecError::CorruptBlock {
+    anchor_len: &mut impl FnMut(usize) -> Result<u32, FrseError>,
+) -> Result<(u32, usize), FrseError> {
+    const OVERFLOW: FrseError = FrseError::CorruptBlock {
         detail: "WholeDictionary total uncompressed length overflow",
     };
     let total_groups = shape.group_count();
@@ -1963,7 +2038,7 @@ fn sum_wire_lengths_rle(
 fn parse_classic_wire<'a>(
     reader: &mut WireReader<'a>,
     shape: MiniBlockShape,
-) -> Result<ParsedMiniBlockWire<'a>, CodecError> {
+) -> Result<ParsedMiniBlockWire<'a>, FrseError> {
     let width = shape.width();
     let group_count = shape.group_count();
     let constant_bitmap = reader.read_bytes(group_count.div_ceil(8))?;
@@ -1973,7 +2048,7 @@ fn parse_classic_wire<'a>(
             .last()
             .is_some_and(|&byte| byte >> tail_bits != 0)
     {
-        return Err(CodecError::CorruptBlock {
+        return Err(FrseError::CorruptBlock {
             detail: "mini-block bitmap has non-zero padding bits",
         });
     }
@@ -1987,7 +2062,7 @@ fn parse_classic_wire<'a>(
     );
     let packed_group_count = group_count - constant_group_count;
     if width == 0 && packed_group_count > 0 {
-        return Err(CodecError::CorruptBlock {
+        return Err(FrseError::CorruptBlock {
             detail: "packed mini-block group with zero bit_width",
         });
     }
@@ -1998,13 +2073,13 @@ fn parse_classic_wire<'a>(
     let constant_bytes =
         constant_group_count
             .checked_mul(shape.id_bytes())
-            .ok_or(CodecError::CorruptBlock {
+            .ok_or(FrseError::CorruptBlock {
                 detail: "mini-block wire size overflow",
             })?;
     let required_wire = constant_bytes
         .checked_add(4)
         .and_then(|bytes| bytes.checked_add(expected_packed))
-        .ok_or(CodecError::CorruptBlock {
+        .ok_or(FrseError::CorruptBlock {
             detail: "mini-block wire size overflow",
         })?;
     reader.ensure_remaining(required_wire)?;
@@ -2027,9 +2102,9 @@ fn parse_classic_wire<'a>(
 fn parse_sparse_wire<'a>(
     reader: &mut WireReader<'a>,
     shape: MiniBlockShape,
-) -> Result<ParsedMiniBlockWire<'a>, CodecError> {
+) -> Result<ParsedMiniBlockWire<'a>, FrseError> {
     if shape.width() == 0 {
-        return Err(CodecError::CorruptBlock {
+        return Err(FrseError::CorruptBlock {
             detail: "sparse mini-block mode with zero bit_width",
         });
     }
@@ -2042,7 +2117,7 @@ fn parse_sparse_wire<'a>(
             .last()
             .is_some_and(|&byte| byte >> tail_bits != 0)
     {
-        return Err(CodecError::CorruptBlock {
+        return Err(FrseError::CorruptBlock {
             detail: "mini-block kind table has non-zero padding bits",
         });
     }
@@ -2050,7 +2125,7 @@ fn parse_sparse_wire<'a>(
     let [packed_group_count, constant_group_count, sparse_group_count] =
         parse_sparse_wire_kind_counts(kind_bytes, group_count)?;
     if sparse_group_count == 0 {
-        return Err(CodecError::CorruptBlock {
+        return Err(FrseError::CorruptBlock {
             detail: "non-canonical sparse mini-block flag with zero sparse groups",
         });
     }
@@ -2058,20 +2133,20 @@ fn parse_sparse_wire<'a>(
     let constant_bytes =
         constant_group_count
             .checked_mul(id_bytes)
-            .ok_or(CodecError::CorruptBlock {
+            .ok_or(FrseError::CorruptBlock {
                 detail: "mini-block wire size overflow",
             })?;
     let sparse_entry_bytes = id_bytes + 8;
     let sparse_meta_bytes =
         sparse_group_count
             .checked_mul(sparse_entry_bytes)
-            .ok_or(CodecError::CorruptBlock {
+            .ok_or(FrseError::CorruptBlock {
                 detail: "mini-block wire size overflow",
             })?;
     let meta_wire = constant_bytes
         .checked_add(sparse_meta_bytes)
         .and_then(|bytes| bytes.checked_add(4))
-        .ok_or(CodecError::CorruptBlock {
+        .ok_or(FrseError::CorruptBlock {
             detail: "mini-block wire size overflow",
         })?;
     reader.ensure_remaining(meta_wire)?;
@@ -2101,7 +2176,7 @@ fn precheck_sparse_meta(
     kind_bytes: &[u8],
     sparse_raw: &[u8],
     shape: MiniBlockShape,
-) -> Result<usize, CodecError> {
+) -> Result<usize, FrseError> {
     let width = shape.width();
     let id_bytes = shape.id_bytes();
     let id_count = shape.id_count();
@@ -2115,7 +2190,7 @@ fn precheck_sparse_meta(
             GROUP_KIND_PACKED => {
                 expected_packed = expected_packed
                     .checked_add(packed_group_bytes(group_row_count, width))
-                    .ok_or(CodecError::CorruptBlock {
+                    .ok_or(FrseError::CorruptBlock {
                         detail: "mini-block packed size overflow",
                     })?;
             }
@@ -2126,32 +2201,32 @@ fn precheck_sparse_meta(
                     exception_mask,
                 } = SparseEntry::next(&mut sparse_entries, id_bytes);
                 if base_id == PACKED_GROUP || (base_id as usize) >= id_count {
-                    return Err(CodecError::CorruptBlock {
+                    return Err(FrseError::CorruptBlock {
                         detail: "mini-block sparse base ID out of anchor bounds",
                     });
                 }
                 if group_row_count < MINI_BLOCK_ROWS && (exception_mask >> group_row_count) != 0 {
-                    return Err(CodecError::CorruptBlock {
+                    return Err(FrseError::CorruptBlock {
                         detail: "mini-block sparse exc_mask has out-of-range lane bits",
                     });
                 }
                 let exception_count = exception_mask.count_ones() as usize;
                 if exception_count == 0 || exception_count >= group_row_count {
-                    return Err(CodecError::CorruptBlock {
+                    return Err(FrseError::CorruptBlock {
                         detail: "non-canonical mini-block sparse exception count",
                     });
                 }
                 let sparse_bytes = sparse_group_wire_len(exception_count, width, id_bytes);
                 let dense_bytes = packed_group_bytes(group_row_count, width);
                 if sparse_bytes >= dense_bytes {
-                    return Err(CodecError::CorruptBlock {
+                    return Err(FrseError::CorruptBlock {
                         detail: "non-canonical mini-block sparse group is not smaller than packed",
                     });
                 }
                 total_sparse_savings += dense_bytes - sparse_bytes;
                 expected_packed = expected_packed
                     .checked_add(packed_group_bytes(exception_count, width))
-                    .ok_or(CodecError::CorruptBlock {
+                    .ok_or(FrseError::CorruptBlock {
                         detail: "mini-block packed size overflow",
                     })?;
             }
@@ -2164,7 +2239,7 @@ fn precheck_sparse_meta(
         "parse_sparse_wire sized the sparse metadata to one entry per Sparse group"
     );
     if total_sparse_savings <= extra_kind_table_bytes(group_count) {
-        return Err(CodecError::CorruptBlock {
+        return Err(FrseError::CorruptBlock {
             detail: "non-canonical mini-block sparse layout does not save wire bytes",
         });
     }
@@ -2177,7 +2252,7 @@ fn parse_classic_wire_packed_len(
     constant_bitmap: &[u8],
     shape: MiniBlockShape,
     packed_group_count: usize,
-) -> Result<usize, CodecError> {
+) -> Result<usize, FrseError> {
     let width = shape.width();
     let group_count = shape.group_count();
     if packed_group_count == 0 {
@@ -2203,7 +2278,7 @@ fn parse_classic_wire_packed_len(
     full_packed
         .checked_mul(packed_group_bytes(MINI_BLOCK_ROWS, width))
         .and_then(|bytes| bytes.checked_add(last_bytes))
-        .ok_or(CodecError::CorruptBlock {
+        .ok_or(FrseError::CorruptBlock {
             detail: "mini-block packed size overflow",
         })
 }
@@ -2213,12 +2288,12 @@ fn parse_classic_wire_packed_len(
 fn parse_sparse_wire_kind_counts(
     kind_bytes: &[u8],
     group_count: usize,
-) -> Result<[usize; 3], CodecError> {
+) -> Result<[usize; 3], FrseError> {
     let mut counts = [0usize; 3];
     for group_index in 0..group_count {
         let tag = read_group_kind_tag(kind_bytes, group_index, true);
         let Some(count) = counts.get_mut(usize::from(tag)) else {
-            return Err(CodecError::CorruptBlock {
+            return Err(FrseError::CorruptBlock {
                 detail: "mini-block kind table contains reserved tag 3",
             });
         };
@@ -2237,10 +2312,10 @@ fn parse_sparse_wire_kind_counts(
 fn read_packed_payload<'a>(
     reader: &mut WireReader<'a>,
     expected_packed: usize,
-) -> Result<&'a [u8], CodecError> {
+) -> Result<&'a [u8], FrseError> {
     let packed_len = reader.read_u32_le()? as usize;
     if packed_len != expected_packed {
-        return Err(CodecError::CorruptBlock {
+        return Err(FrseError::CorruptBlock {
             detail: "mini-block packed payload length mismatch",
         });
     }
@@ -2255,12 +2330,12 @@ fn read_constant_id(
     constant_raw: &[u8],
     offset: &mut usize,
     shape: MiniBlockShape,
-) -> Result<u32, CodecError> {
+) -> Result<u32, FrseError> {
     let id_bytes = shape.id_bytes();
     let id = decode_le_id(&constant_raw[*offset..*offset + id_bytes]);
     *offset += id_bytes;
     if id == PACKED_GROUP || (id as usize) >= shape.id_count() {
-        return Err(CodecError::CorruptBlock {
+        return Err(FrseError::CorruptBlock {
             detail: "mini-block constant ID out of anchor bounds",
         });
     }
@@ -2268,8 +2343,8 @@ fn read_constant_id(
 }
 
 /// A group's packed payload offset as stored in the `u32` offset table.
-fn packed_offset_u32(packed_offset: usize) -> Result<u32, CodecError> {
-    u32::try_from(packed_offset).map_err(|_| CodecError::CorruptBlock {
+fn packed_offset_u32(packed_offset: usize) -> Result<u32, FrseError> {
+    u32::try_from(packed_offset).map_err(|_| FrseError::CorruptBlock {
         detail: "mini-block packed offset overflow",
     })
 }
@@ -2284,9 +2359,9 @@ fn sum_packed_slice_lengths(
     shape: MiniBlockShape,
     forbidden_base_id: Option<usize>,
     mut total_bytes: u32,
-    anchor_len: &mut impl FnMut(usize) -> Result<u32, CodecError>,
-) -> Result<u32, CodecError> {
-    const OVERFLOW: CodecError = CodecError::CorruptBlock {
+    anchor_len: &mut impl FnMut(usize) -> Result<u32, FrseError>,
+) -> Result<u32, FrseError> {
+    const OVERFLOW: FrseError = FrseError::CorruptBlock {
         detail: "WholeDictionary total uncompressed length overflow",
     };
     let width = shape.width();
@@ -2296,7 +2371,7 @@ fn sum_packed_slice_lengths(
         for &byte in group_slice {
             let id = usize::from(byte);
             if id >= id_count {
-                return Err(CodecError::CorruptBlock {
+                return Err(FrseError::CorruptBlock {
                     detail: if forbidden_base_id.is_some() {
                         "mini-block sparse exception ID out of anchor bounds"
                     } else {
@@ -2305,7 +2380,7 @@ fn sum_packed_slice_lengths(
                 });
             }
             if forbidden_base_id == Some(id) {
-                return Err(CodecError::CorruptBlock {
+                return Err(FrseError::CorruptBlock {
                     detail: "non-canonical mini-block sparse exception equals base_id",
                 });
             }
@@ -2320,7 +2395,7 @@ fn sum_packed_slice_lengths(
             .last()
             .is_some_and(|&byte| (byte >> trailing_bits) != 0)
     {
-        return Err(CodecError::CorruptBlock {
+        return Err(FrseError::CorruptBlock {
             detail: "mini-block packed group has non-zero padding bits",
         });
     }
@@ -2332,7 +2407,7 @@ fn sum_packed_slice_lengths(
     for &raw_id in target.iter() {
         let id = raw_id as usize;
         if id >= id_count {
-            return Err(CodecError::CorruptBlock {
+            return Err(FrseError::CorruptBlock {
                 detail: if forbidden_base_id.is_some() {
                     "mini-block sparse exception ID out of anchor bounds"
                 } else {
@@ -2341,7 +2416,7 @@ fn sum_packed_slice_lengths(
             });
         }
         if forbidden_base_id == Some(id) {
-            return Err(CodecError::CorruptBlock {
+            return Err(FrseError::CorruptBlock {
                 detail: "non-canonical mini-block sparse exception equals base_id",
             });
         }
@@ -2442,11 +2517,11 @@ fn check_packed_group_padding(
     group_offset: usize,
     count: usize,
     width: usize,
-) -> Result<usize, CodecError> {
+) -> Result<usize, FrseError> {
     let bytes = packed_group_bytes(count, width);
     let trailing_bits = (count * width) & BYTE_BIT_MASK;
     if trailing_bits != 0 && (raw_packed[group_offset + bytes - 1] >> trailing_bits) != 0 {
-        return Err(CodecError::CorruptBlock {
+        return Err(FrseError::CorruptBlock {
             detail: "mini-block packed group has non-zero padding bits",
         });
     }
@@ -2615,7 +2690,7 @@ mod tests {
 
     #[test]
     fn rejects_non_canonical_sparse_wire_variants() {
-        let err = |detail| Err(CodecError::CorruptBlock { detail });
+        let err = |detail| Err(FrseError::CorruptBlock { detail });
 
         // Build a valid 1-group sparse wire block: distinct=1000 (width=10, id_bytes=2),
         // 64 rows, base_id=0, 2 exceptions at lanes 1 and 2 with IDs 7 and 9.
@@ -2697,7 +2772,7 @@ mod tests {
 
     #[test]
     fn rejects_non_canonical_bit_width_and_oob_ids() {
-        let bad_width = |detail| Err(CodecError::CorruptBlock { detail });
+        let bad_width = |detail| Err(FrseError::CorruptBlock { detail });
 
         assert_eq!(
             MiniBlockIds::read_wire(
@@ -2754,7 +2829,7 @@ mod tests {
         let mut reader = WireReader::new(&wire);
         assert!(matches!(
             MiniBlockIds::read_wire(&mut reader, row_count, 1),
-            Err(CodecError::Truncated { .. })
+            Err(FrseError::Truncated { .. })
         ));
     }
 
@@ -2889,27 +2964,27 @@ mod tests {
         let both_flags = [4 | SPARSE_MODE_FLAG | RLE_GROUPS_FLAG, 1, 0, 0, 0];
         assert!(matches!(
             MiniBlockIds::read_wire(&mut WireReader::new(&both_flags), 64, 16),
-            Err(CodecError::CorruptBlock { .. })
+            Err(FrseError::CorruptBlock { .. })
         ));
         let bad_tag = [4 | RLE_GROUPS_FLAG, 10, 0, 0, 0, 0xC0];
         assert!(matches!(
             MiniBlockIds::read_wire(&mut WireReader::new(&bad_tag), 640, 16),
-            Err(CodecError::CorruptBlock { .. })
+            Err(FrseError::CorruptBlock { .. })
         ));
         let over_run = [4 | RLE_GROUPS_FLAG, 10, 0, 0, 0, 10, 0, 0, 0, 0, 0];
         assert!(matches!(
             MiniBlockIds::read_wire(&mut WireReader::new(&over_run), 640, 16),
-            Err(CodecError::CorruptBlock { .. })
+            Err(FrseError::CorruptBlock { .. })
         ));
         let adj_dup = [4 | RLE_GROUPS_FLAG, 10, 0, 0, 0, 4, 0, 4, 0, 0, 0, 0, 0];
         assert!(matches!(
             MiniBlockIds::read_wire(&mut WireReader::new(&adj_dup), 640, 16),
-            Err(CodecError::CorruptBlock { .. })
+            Err(FrseError::CorruptBlock { .. })
         ));
         let oob_id = [4 | RLE_GROUPS_FLAG, 10, 0, 0, 0, 9, 16, 0, 0, 0, 0];
         assert!(matches!(
             MiniBlockIds::read_wire(&mut WireReader::new(&oob_id), 640, 16),
-            Err(CodecError::CorruptBlock { .. })
+            Err(FrseError::CorruptBlock { .. })
         ));
     }
 

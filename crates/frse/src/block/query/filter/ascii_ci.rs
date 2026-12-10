@@ -9,7 +9,7 @@ use super::whole_dictionary::{
 };
 use crate::block::{BlockData, FrseBlock, ResidualData, raw_row_span, row_len};
 use crate::codecs::symbol::{SymbolStream, filter_contains_direct_symbol_ignore_ascii_case};
-use crate::errors::RowError;
+use crate::errors::FrseError;
 use crate::util::bitmap::{ActiveRows, set_bit};
 use crate::util::bytes::{
     PreparedAsciiCiNeedle, ascii_ends_with_ignore_case, ascii_eq_ignore_case,
@@ -23,14 +23,14 @@ impl FrseBlock {
     ///
     /// # Errors
     ///
-    /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(row_count / 64)`
+    /// [`FrseError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(row_count / 64)`
     /// words.
     pub(in crate::block) fn filter_eq_ignore_ascii_case_impl(
         &self,
         needle: &[u8],
         selection_mask: Option<&[u64]>,
         output_bitmap: &mut Vec<u64>,
-    ) -> Result<(), RowError> {
+    ) -> Result<(), FrseError> {
         let Some(active_rows) = self.begin_filter(selection_mask, output_bitmap)? else {
             return Ok(());
         };
@@ -103,14 +103,14 @@ impl FrseBlock {
     ///
     /// # Errors
     ///
-    /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(row_count / 64)`
+    /// [`FrseError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(row_count / 64)`
     /// words.
     pub(in crate::block) fn filter_starts_with_ignore_ascii_case_impl(
         &self,
         prefix_needle: &[u8],
         selection_mask: Option<&[u64]>,
         output_bitmap: &mut Vec<u64>,
-    ) -> Result<(), RowError> {
+    ) -> Result<(), FrseError> {
         let Some(active_rows) = self.begin_filter(selection_mask, output_bitmap)? else {
             return Ok(());
         };
@@ -189,14 +189,14 @@ impl FrseBlock {
     ///
     /// # Errors
     ///
-    /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(row_count / 64)`
+    /// [`FrseError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(row_count / 64)`
     /// words.
     pub(in crate::block) fn filter_ends_with_ignore_ascii_case_impl(
         &self,
         suffix_needle: &[u8],
         selection_mask: Option<&[u64]>,
         output_bitmap: &mut Vec<u64>,
-    ) -> Result<(), RowError> {
+    ) -> Result<(), FrseError> {
         let Some(active_rows) = self.begin_filter(selection_mask, output_bitmap)? else {
             return Ok(());
         };
@@ -267,14 +267,14 @@ impl FrseBlock {
     ///
     /// # Errors
     ///
-    /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(row_count / 64)`
+    /// [`FrseError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(row_count / 64)`
     /// words.
     pub(in crate::block) fn filter_contains_ignore_ascii_case_impl(
         &self,
         needle: &[u8],
         selection_mask: Option<&[u64]>,
         output_bitmap: &mut Vec<u64>,
-    ) -> Result<(), RowError> {
+    ) -> Result<(), FrseError> {
         let Some(active_rows) = self.begin_filter(selection_mask, output_bitmap)? else {
             return Ok(());
         };
@@ -419,7 +419,7 @@ fn filter_eq_ignore_ascii_case_direct(
 
 #[cfg(test)]
 mod tests {
-    use crate::{AnchorMode, EncodeInput, EncodeOptions, FrseCodec};
+    use crate::{AnchorMode, EncodeInput, FrseCodec};
 
     #[test]
     fn prefix_dictionary_ascii_ci_empty_exact_prefix_and_oversize_needles() {
@@ -448,10 +448,7 @@ mod tests {
             })
             .collect();
         let block = FrseCodec::default()
-            .encode_with(
-                EncodeInput::slices(&slices).with_validity(&val),
-                EncodeOptions::new(),
-            )
+            .encode_with(EncodeInput::slices(&slices).with_validity(&val))
             .expect("encode");
         assert_eq!(block.anchor_mode(), AnchorMode::PrefixDictionary);
 
@@ -464,23 +461,23 @@ mod tests {
             }
             out
         };
-        let ci = block.filter().ignore_ascii_case();
+        let f = block.filter();
         let long = b"https://alpha.example.com/v1/users/longer-than-every-row-in-block-123456";
         let mut bm = Vec::new();
         for n in [b"".as_slice(), b"HTTPS://ALPHA.EXAMPLE.COM/V1/USERS/", long] {
-            ci.eq(n, &mut bm).unwrap();
+            f.eq_ignore_ascii_case(n, &mut bm).unwrap();
             assert_eq!(bm, expect(&|r| r.eq_ignore_ascii_case(n)));
-            ci.starts_with(n, &mut bm).unwrap();
+            f.starts_with_ignore_ascii_case(n, &mut bm).unwrap();
             assert_eq!(
                 bm,
                 expect(&|r| r.len() >= n.len() && r[..n.len()].eq_ignore_ascii_case(n))
             );
-            ci.ends_with(n, &mut bm).unwrap();
+            f.ends_with_ignore_ascii_case(n, &mut bm).unwrap();
             assert_eq!(
                 bm,
                 expect(&|r| r.len() >= n.len() && r[r.len() - n.len()..].eq_ignore_ascii_case(n))
             );
-            ci.contains(n, &mut bm).unwrap();
+            f.contains_ignore_ascii_case(n, &mut bm).unwrap();
             assert_eq!(
                 bm,
                 expect(&|r| n.is_empty() || r.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n)))
@@ -521,10 +518,7 @@ mod tests {
                 })
                 .collect();
             let block = FrseCodec::default()
-                .encode_with(
-                    EncodeInput::slices(&slices).with_validity(&val),
-                    EncodeOptions::new(),
-                )
+                .encode_with(EncodeInput::slices(&slices).with_validity(&val))
                 .expect("encode");
             assert_eq!(block.anchor_mode(), expected_anchor);
             assert_eq!(block.residual_mode(), crate::ResidualMode::Symbol);
@@ -542,7 +536,7 @@ mod tests {
                     if let Some(m) = sel {
                         f = f.with_selection_mask(m);
                     }
-                    f.ignore_ascii_case().contains(needle, &mut bm).expect("ci");
+                    f.contains_ignore_ascii_case(needle, &mut bm).expect("ci");
                     let mut exp = vec![0u64; rows.len().div_ceil(64)];
                     for (i, r) in rows.iter().enumerate() {
                         let ok = sel.is_none_or(|m| (m[i / 64] >> (i % 64)) & 1 != 0);
@@ -583,16 +577,15 @@ mod tests {
             if let Some(m) = sel {
                 f = f.with_selection_mask(m);
             }
-            let ci = f.ignore_ascii_case();
             for &n in needles {
-                ci.eq(n, &mut bm).unwrap();
+                f.eq_ignore_ascii_case(n, &mut bm).unwrap();
                 assert_eq!(
                     bm,
                     expect(sel, &|r| r.eq_ignore_ascii_case(n)),
                     "eq needle={n:?} sel={}",
                     sel.is_some()
                 );
-                ci.starts_with(n, &mut bm).unwrap();
+                f.starts_with_ignore_ascii_case(n, &mut bm).unwrap();
                 assert_eq!(
                     bm,
                     expect(sel, &|r| r.len() >= n.len()
@@ -600,7 +593,7 @@ mod tests {
                     "starts_with needle={n:?} sel={}",
                     sel.is_some()
                 );
-                ci.ends_with(n, &mut bm).unwrap();
+                f.ends_with_ignore_ascii_case(n, &mut bm).unwrap();
                 assert_eq!(
                     bm,
                     expect(sel, &|r| r.len() >= n.len()
@@ -608,7 +601,7 @@ mod tests {
                     "ends_with needle={n:?} sel={}",
                     sel.is_some()
                 );
-                ci.contains(n, &mut bm).unwrap();
+                f.contains_ignore_ascii_case(n, &mut bm).unwrap();
                 assert_eq!(
                     bm,
                     expect(sel, &|r| n.is_empty()
@@ -634,10 +627,7 @@ mod tests {
             })
             .collect();
         FrseCodec::default()
-            .encode_with(
-                EncodeInput::slices(&slices).with_validity(&val),
-                EncodeOptions::new(),
-            )
+            .encode_with(EncodeInput::slices(&slices).with_validity(&val))
             .expect("encode")
     }
 

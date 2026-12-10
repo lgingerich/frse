@@ -17,7 +17,7 @@ use crate::codecs::symbol::{
     symbol_early_exit_ends_with, symbol_early_exit_ends_with_ignore_ascii_case,
     symbol_early_exit_starts_with, symbol_early_exit_starts_with_ignore_ascii_case,
 };
-use crate::errors::RowError;
+use crate::errors::FrseError;
 use crate::util::bitmap::{ActiveRows, BITMAP_WORD_BITS, set_bit};
 use crate::util::bytes::{ascii_starts_with_ignore_case, lcp_len, next_prefix_upper_bound};
 use crate::util::scratch::{with_query_scratch, with_scratch};
@@ -28,14 +28,14 @@ impl FrseBlock {
     ///
     /// # Errors
     ///
-    /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(row_count / 64)`
+    /// [`FrseError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(row_count / 64)`
     /// words.
     pub(in crate::block) fn filter_starts_with_impl(
         &self,
         prefix_needle: &[u8],
         selection_mask: Option<&[u64]>,
         output_bitmap: &mut Vec<u64>,
-    ) -> Result<(), RowError> {
+    ) -> Result<(), FrseError> {
         let Some(active_rows) = self.begin_filter(selection_mask, output_bitmap)? else {
             return Ok(());
         };
@@ -381,14 +381,14 @@ impl FrseBlock {
     ///
     /// # Errors
     ///
-    /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(row_count / 64)`
+    /// [`FrseError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(row_count / 64)`
     /// words.
     pub(in crate::block) fn filter_ends_with_impl(
         &self,
         suffix_needle: &[u8],
         selection_mask: Option<&[u64]>,
         output_bitmap: &mut Vec<u64>,
-    ) -> Result<(), RowError> {
+    ) -> Result<(), FrseError> {
         let Some(active_rows) = self.begin_filter(selection_mask, output_bitmap)? else {
             return Ok(());
         };

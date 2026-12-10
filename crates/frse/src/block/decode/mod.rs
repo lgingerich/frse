@@ -15,14 +15,14 @@ mod whole_dictionary;
 
 use fearless_simd::{Level, dispatch};
 
-pub(super) use framed::{PrefixDecodeScratchSlot, decode_framed, release_decode_thread_scratch};
+pub(super) use framed::decode_framed;
 
 use super::{
     AnchorTable, BlockData, FrseBlock, PrefixFrame, ResidualData, Sorted, raw_row_span, row_len,
 };
 use crate::codecs::mini_block::MiniBlockIds;
 use crate::config::DECODE_BUFFER_PADDING;
-use crate::errors::{CodecError, RowError};
+use crate::errors::FrseError;
 use crate::util::narrow;
 
 /// Ensure `buf` has at least `needed` elements, replacing an under-capacity buffer via
@@ -36,6 +36,30 @@ pub(super) fn ensure_decode_buf<T: Copy + Default>(buf: &mut Vec<T>, needed: usi
     } else if buf.len() < needed {
         buf.resize(needed, T::default());
     }
+}
+
+/// Ensure `buf` has at least `base + needed` bytes, preserving `buf[..base]`.
+///
+/// When `base == 0`, delegates to [`ensure_decode_buf`] so fresh large decode buffers allocate via
+/// `vec![0; needed]` (`calloc`) instead of an eager userspace `memset(0)` and stale-byte copy.
+/// When `base > 0`, grows `buf` in place so the existing prefix `buf[..base]` stays intact.
+#[inline]
+pub(super) fn ensure_append_decode_buf(
+    buf: &mut Vec<u8>,
+    base: usize,
+    needed: usize,
+) -> Result<(), FrseError> {
+    if base == 0 {
+        ensure_decode_buf(buf, needed);
+        return Ok(());
+    }
+    let target_len = base.checked_add(needed).ok_or(FrseError::LimitExceeded {
+        detail: "decoded output buffer length overflow",
+    })?;
+    if buf.len() < target_len {
+        buf.resize(target_len, 0);
+    }
+    Ok(())
 }
 
 /// Fill `row_offsets` with `len` zeros, using `vec![0u32; len]` (`calloc`) on under-capacity
@@ -85,14 +109,13 @@ impl FrseBlock {
         &self,
         output: &mut [u8],
         row_offsets: &mut [u32],
-        prefix_scratch: Option<&mut PrefixDecodeScratchSlot>,
-    ) -> Result<u32, CodecError> {
+    ) -> Result<u32, FrseError> {
         let row_count = self.row_count as usize;
-        let need_offsets = row_count.checked_add(1).ok_or(CodecError::LimitExceeded {
+        let need_offsets = row_count.checked_add(1).ok_or(FrseError::LimitExceeded {
             detail: "decoded row_offsets length overflow",
         })?;
         if row_offsets.len() < need_offsets {
-            return Err(RowError::buffer_too_small(need_offsets as u64).into());
+            return Err(FrseError::buffer_too_small(need_offsets as u64).into());
         }
         if row_count == 0 {
             row_offsets[0] = 0;
@@ -101,7 +124,7 @@ impl FrseBlock {
         let total_raw_bytes = self.total_raw_bytes();
         let total_raw = total_raw_bytes as usize;
         if output.len() < total_raw {
-            return Err(RowError::buffer_too_small(total_raw as u64).into());
+            return Err(FrseError::buffer_too_small(total_raw as u64).into());
         }
         let offsets_slice = &mut row_offsets[..need_offsets];
         if total_raw == 0 {
@@ -118,20 +141,15 @@ impl FrseBlock {
         {
             let mut saved_tail = [0u8; DECODE_BUFFER_PADDING as usize];
             saved_tail.copy_from_slice(&output[total_raw..need_padded]);
-            self.decode_all_into_slice(&mut output[..need_padded], offsets_slice, prefix_scratch);
+            self.decode_all_into_slice(&mut output[..need_padded], offsets_slice);
             output[total_raw..need_padded].copy_from_slice(&saved_tail);
         } else {
-            self.decode_all_into_slice(&mut output[..total_raw], offsets_slice, prefix_scratch);
+            self.decode_all_into_slice(&mut output[..total_raw], offsets_slice);
         }
         Ok(total_raw_bytes)
     }
 
-    fn decode_all_into_slice(
-        &self,
-        out_slice: &mut [u8],
-        offsets_slice: &mut [u32],
-        prefix_scratch: Option<&mut PrefixDecodeScratchSlot>,
-    ) {
+    fn decode_all_into_slice(&self, out_slice: &mut [u8], offsets_slice: &mut [u32]) {
         let row_count = self.row_count as usize;
         match &self.data {
             BlockData::WholeDictionary {
@@ -162,7 +180,6 @@ impl FrseBlock {
                     residuals,
                     0..row_count,
                     out_slice,
-                    prefix_scratch,
                 );
             }
         }
@@ -226,12 +243,7 @@ impl FrseBlock {
         Some((row_out_offsets, payload))
     }
 
-    pub(super) fn decode_all_impl(
-        &self,
-        output: &mut Vec<u8>,
-        row_offsets: &mut Vec<u32>,
-        prefix_scratch: Option<&mut PrefixDecodeScratchSlot>,
-    ) {
+    pub(super) fn decode_all_impl(&self, output: &mut Vec<u8>, row_offsets: &mut Vec<u32>) {
         if self.row_count == 0 {
             output.clear();
             row_offsets.clear();
@@ -256,7 +268,7 @@ impl FrseBlock {
         ensure_decode_buf(output, needed_bytes);
         ensure_decode_buf(row_offsets, self.row_count as usize + 1);
         row_offsets.truncate(self.row_count as usize + 1);
-        self.decode_all_into_slice(&mut output[..needed_bytes], row_offsets, prefix_scratch);
+        self.decode_all_into_slice(&mut output[..needed_bytes], row_offsets);
         output.truncate(total_raw);
     }
 
@@ -324,8 +336,8 @@ impl FrseBlock {
     /// the exact decoded byte length written into `output[..len]`.
     ///
     /// # Errors
-    /// Returns [`RowError::IdOutOfBounds`] if `row_id >= self.row_count()`, and
-    /// [`RowError::BufferTooSmall`] if `output.len() < self.byte_len(row_id)`.
+    /// Returns [`FrseError::IdOutOfBounds`] if `row_id >= self.row_count()`, and
+    /// [`FrseError::BufferTooSmall`] if `output.len() < self.byte_len(row_id)`.
     ///
     /// # Panics
     /// Panics only if an internal invariant is broken, which is a bug in this crate; never on
@@ -335,7 +347,7 @@ impl FrseBlock {
         &self,
         row_id: u32,
         output: &mut [u8],
-    ) -> Result<Option<u32>, RowError> {
+    ) -> Result<Option<u32>, FrseError> {
         if !self.is_valid(row_id)? {
             return Ok(None);
         }
@@ -345,7 +357,7 @@ impl FrseBlock {
                 let anchor_bytes = anchors.get().slice(ids.get(row_index) as usize);
                 let total_len = anchor_bytes.len();
                 if output.len() < total_len {
-                    return Err(RowError::buffer_too_small(total_len as u64));
+                    return Err(FrseError::buffer_too_small(total_len as u64));
                 }
                 if total_len > 0 {
                     output[..total_len].copy_from_slice(anchor_bytes);
@@ -359,7 +371,7 @@ impl FrseBlock {
             } => {
                 let total_len = row_len(row_out_offsets, row_index);
                 if output.len() < total_len {
-                    return Err(RowError::buffer_too_small(total_len as u64));
+                    return Err(FrseError::buffer_too_small(total_len as u64));
                 }
                 if total_len == 0 {
                     return Ok(Some(0));
@@ -394,13 +406,13 @@ impl FrseBlock {
     /// `row_id` is `NULL` (clearing `output`).
     ///
     /// # Errors
-    /// Returns [`RowError::IdOutOfBounds`] if `row_id >= self.row_count()`.
+    /// Returns [`FrseError::IdOutOfBounds`] if `row_id >= self.row_count()`.
     #[inline]
     pub(super) fn decode_row_impl(
         &self,
         row_id: u32,
         output: &mut Vec<u8>,
-    ) -> Result<bool, RowError> {
+    ) -> Result<bool, FrseError> {
         if !self.is_valid(row_id)? {
             output.clear();
             return Ok(false);
@@ -576,7 +588,7 @@ pub(super) fn copy_repeated_slice(slice: &[u8], count: usize, out: &mut [u8]) ->
 
 #[cfg(test)]
 mod tests {
-    use crate::{AnchorMode, CodecScratch, FrseBlock, FrseCodec, ReadOptions, ResidualMode};
+    use crate::{AnchorMode, DecodeOptions, FrseBlock, FrseCodec, ResidualMode};
 
     const SENTINEL: u8 = 0x5A;
     const OFF_SENTINEL: u32 = 0xDEAD_BEEF;
@@ -609,17 +621,6 @@ mod tests {
             assert!(buf[total..].iter().all(|&b| b == SENTINEL));
             assert!(off[n + 1..].iter().all(|&o| o == OFF_SENTINEL));
         }
-        let mut scratch = CodecScratch::new();
-        let (mut buf, mut off) = (vec![SENTINEL; total], vec![OFF_SENTINEL; n + 1]);
-        let w = block
-            .decode()
-            .with_scratch(&mut scratch)
-            .all_into(&mut buf, &mut off)
-            .expect("with_scratch");
-        assert_eq!(
-            (w as usize, &buf[..], &off[..]),
-            (total, &all_out[..], &all_off[..])
-        );
     }
 
     #[test]
@@ -681,7 +682,130 @@ mod tests {
             AnchorMode::Stride8Prefix | AnchorMode::PrefixDictionary
         ));
         assert_eq!(b.residual_mode(), ResidualMode::Symbol);
-        let reloaded = FrseBlock::from_bytes(&b.to_bytes(), &ReadOptions::default()).expect("wire");
+        let reloaded =
+            FrseBlock::from_bytes(&b.to_bytes(), &DecodeOptions::default()).expect("wire");
         check_all_into(&reloaded, &rows, "skewed_prefix_sym");
+    }
+
+    #[test]
+    fn append_range_preserves_prefix_across_framed_and_whole_dictionary() {
+        let codec = FrseCodec::default();
+        let enc = |rows: &[Vec<u8>]| {
+            let refs: Vec<&[u8]> = rows.iter().map(Vec::as_slice).collect();
+            codec.encode(&refs).expect("encode")
+        };
+
+        // 1. WholeDictionary spanning > 4 groups (exercises single-group, cold multi-group, and
+        //    warm SIMD paths) plus a constant group.
+        let wd_rows: Vec<Vec<u8>> = (0..640usize)
+            .map(|i| {
+                if i < 64 {
+                    b"constant-group-value".to_vec()
+                } else {
+                    match i % 4 {
+                        0 => b"alpha".to_vec(),
+                        1 => b"beta-longer-string".to_vec(),
+                        2 => Vec::new(),
+                        _ => b"gamma-entry".to_vec(),
+                    }
+                }
+            })
+            .collect();
+        let wd_block = enc(&wd_rows);
+        assert_eq!(wd_block.anchor_mode(), AnchorMode::WholeDictionary);
+
+        // 2. Framed (Prefix + Symbol).
+        let framed_rows: Vec<Vec<u8>> = (0..200usize)
+            .map(|i| {
+                format!(
+                    "https://cdn.example.internal/v2/assets/bucket-{:03}/item-{i:04}",
+                    i / 8
+                )
+                .into_bytes()
+            })
+            .collect();
+        let framed_block = enc(&framed_rows);
+        assert!(matches!(
+            framed_block.anchor_mode(),
+            AnchorMode::Stride8Prefix | AnchorMode::PrefixDictionary | AnchorMode::Direct
+        ));
+
+        // 3. Framed (Direct + Empty).
+        let empty_rows = vec![Vec::new(); 32];
+        let empty_block = enc(&empty_rows);
+        assert_eq!(
+            (empty_block.anchor_mode(), empty_block.residual_mode()),
+            (AnchorMode::Direct, ResidualMode::Empty)
+        );
+
+        let prefix = b"EXISTING_PREFIX_BYTES_1234567890";
+        for (label, block, rows) in [
+            ("whole_dict", &wd_block, &wd_rows),
+            ("framed", &framed_block, &framed_rows),
+            ("empty", &empty_block, &empty_rows),
+        ] {
+            let n = u32::try_from(rows.len()).expect("row count fits in u32");
+
+            // Empty range preserves prefix and emits `[0]`.
+            let mut out = prefix.to_vec();
+            let mut offsets = vec![99, 100];
+            block
+                .decode()
+                .append_range(0..0, &mut out, &mut offsets)
+                .expect("empty append_range");
+            assert_eq!(out, prefix, "{label}: empty range prefix");
+            assert_eq!(offsets, [0], "{label}: empty range offsets");
+
+            // Out-of-bounds range returns RangeOutOfBounds and preserves prefix.
+            let err = block
+                .decode()
+                .append_range(0..n + 1, &mut out, &mut offsets)
+                .expect_err("oob range");
+            assert!(
+                matches!(err, crate::FrseError::RangeOutOfBounds { .. }),
+                "{label}: expected RangeOutOfBounds, got {err:?}"
+            );
+            assert_eq!(out, prefix, "{label}: oob prefix");
+
+            // Multi-range appends covering the entire block (tiny, single-group, multi-group).
+            let mut chunked_out = prefix.to_vec();
+            let mut cursor = 0u32;
+            let step_sizes = [1u32, 3, 17, 64, 300];
+            let mut step_idx = 0usize;
+            while cursor < n {
+                let end = (cursor + step_sizes[step_idx % step_sizes.len()]).min(n);
+                step_idx += 1;
+                let base = chunked_out.len();
+                block
+                    .decode()
+                    .append_range(cursor..end, &mut chunked_out, &mut offsets)
+                    .expect("chunk append_range");
+                assert_eq!(&chunked_out[..prefix.len()], prefix, "{label}: prefix");
+                assert_eq!(
+                    offsets.len(),
+                    (end - cursor) as usize + 1,
+                    "{label}: offset count"
+                );
+                assert_eq!(offsets[0], 0, "{label}: relative start offset");
+                for (i, row_idx) in (cursor..end).enumerate() {
+                    let s = base + offsets[i] as usize;
+                    let e = base + offsets[i + 1] as usize;
+                    assert_eq!(
+                        &chunked_out[s..e],
+                        rows[row_idx as usize].as_slice(),
+                        "{label}: row {row_idx}"
+                    );
+                }
+                cursor = end;
+            }
+
+            // Full-block append_range onto non-empty buffer (`base > 0`, `range == 0..n`).
+            let mut full_out = prefix.to_vec();
+            block
+                .decode()
+                .append_range(0..n, &mut full_out, &mut offsets)
+                .expect("full append_range");
+            assert_eq!(full_out, chunked_out, "{label}: full vs chunked");
+        }
     }
 }

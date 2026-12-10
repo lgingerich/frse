@@ -20,7 +20,7 @@ use fearless_simd::{Level, Simd, dispatch, prelude::*, u8x16};
 
 use super::{PHRASE_LEN_MAX, SymbolTable, SymbolWidth, u12_byte_offset};
 use crate::config::RESIDUAL_PADDING_BYTES;
-use crate::errors::CodecError;
+use crate::errors::FrseError;
 use crate::util::u64_to_usize;
 
 // The `U12` fast paths read codes in 8-byte words; padding keeps a row's last word in the payload.
@@ -43,19 +43,19 @@ impl SymbolTable {
         compressed: &[u8],
         expected_len: usize,
         out: &mut [u8],
-    ) -> Result<(), CodecError> {
+    ) -> Result<(), FrseError> {
         if expected_len == 0 {
             return if compressed.is_empty() {
                 Ok(())
             } else {
-                Err(CodecError::CorruptBlock {
+                Err(FrseError::CorruptBlock {
                     detail: "non-empty symbol payload for empty residual",
                 })
             };
         }
         let symbol_count = usize::from(self.symbol_count);
         if symbol_count == 0 {
-            return Err(CodecError::CorruptBlock {
+            return Err(FrseError::CorruptBlock {
                 detail: "Symbol residual present with empty symbol dictionary",
             });
         }
@@ -72,7 +72,7 @@ impl SymbolTable {
                 for &code in compressed {
                     let symbol_index = usize::from(code);
                     if symbol_index >= symbol_count {
-                        return Err(CodecError::CorruptBlock {
+                        return Err(FrseError::CorruptBlock {
                             detail: "U8 symbol code out of dictionary bounds",
                         });
                     }
@@ -87,7 +87,7 @@ impl SymbolTable {
             "decode_checked rejects any phrase that runs past the row"
         );
         if pos != expected_len {
-            return Err(CodecError::CorruptBlock {
+            return Err(FrseError::CorruptBlock {
                 detail: "symbol payload decoded length does not match row length",
             });
         }
@@ -102,18 +102,18 @@ impl SymbolTable {
         compressed: &[u8],
         expected_len: usize,
         out: &mut [u8],
-    ) -> Result<(), CodecError> {
+    ) -> Result<(), FrseError> {
         if expected_len == 0 {
             return if compressed.is_empty() {
                 Ok(())
             } else {
-                Err(CodecError::CorruptBlock {
+                Err(FrseError::CorruptBlock {
                     detail: "non-empty symbol payload for empty residual",
                 })
             };
         }
         if self.symbol_count == 0 {
-            return Err(CodecError::CorruptBlock {
+            return Err(FrseError::CorruptBlock {
                 detail: "Symbol residual present with empty symbol dictionary",
             });
         }
@@ -126,7 +126,7 @@ impl SymbolTable {
             SymbolWidth::U12 => {
                 let rem = compressed.len() % 3;
                 if rem == 1 {
-                    return Err(CodecError::CorruptBlock {
+                    return Err(FrseError::CorruptBlock {
                         detail: "invalid byte length in U12 symbol payload",
                     });
                 }
@@ -143,7 +143,7 @@ impl SymbolTable {
             )
         });
         if decoded != expected_len {
-            return Err(CodecError::CorruptBlock {
+            return Err(FrseError::CorruptBlock {
                 detail: "symbol payload decoded length does not match row length",
             });
         }
@@ -158,12 +158,12 @@ impl SymbolTable {
         compressed: &[u8],
         target_len: usize,
         out: &mut [u8],
-    ) -> Result<(), CodecError> {
+    ) -> Result<(), FrseError> {
         if target_len == 0 {
             return Ok(());
         }
         if self.symbol_count == 0 {
-            return Err(CodecError::CorruptBlock {
+            return Err(FrseError::CorruptBlock {
                 detail: "Symbol residual present with empty symbol dictionary",
             });
         }
@@ -176,7 +176,7 @@ impl SymbolTable {
             SymbolWidth::U12 => {
                 let rem = compressed.len() % 3;
                 if rem == 1 {
-                    return Err(CodecError::CorruptBlock {
+                    return Err(FrseError::CorruptBlock {
                         detail: "invalid byte length in U12 symbol payload",
                     });
                 }
@@ -193,7 +193,7 @@ impl SymbolTable {
             )
         });
         if decoded < target_len {
-            return Err(CodecError::CorruptBlock {
+            return Err(FrseError::CorruptBlock {
                 detail: "symbol payload decoded length shorter than requested prefix",
             });
         }
@@ -609,7 +609,7 @@ fn decode_checked_u12(
     compressed: &[u8],
     out: &mut [u8],
     expected_len: usize,
-) -> Result<usize, CodecError> {
+) -> Result<usize, FrseError> {
     let symbol_count = table.len();
     assert_eq!(
         lens.len(),
@@ -617,7 +617,7 @@ fn decode_checked_u12(
         "lens and table share symbol_count"
     );
     if compressed.len() % 3 == 1 {
-        return Err(CodecError::CorruptBlock {
+        return Err(FrseError::CorruptBlock {
             detail: "invalid byte length in U12 symbol payload",
         });
     }
@@ -626,7 +626,7 @@ fn decode_checked_u12(
     for triple in triples {
         let (code0, code1) = unpack_u12_pair(*triple);
         if code0 >= symbol_count || code1 >= symbol_count {
-            return Err(CodecError::CorruptBlock {
+            return Err(FrseError::CorruptBlock {
                 detail: "U12 symbol code out of dictionary bounds",
             });
         }
@@ -634,7 +634,7 @@ fn decode_checked_u12(
         let len1 = usize::from(lens[code1]);
         let next = pos + len0 + len1;
         if next > expected_len {
-            return Err(CodecError::CorruptBlock {
+            return Err(FrseError::CorruptBlock {
                 detail: "symbol payload decoded length does not match row length",
             });
         }
@@ -649,13 +649,13 @@ fn decode_checked_u12(
     );
     if remainder.len() == 2 {
         if remainder[1] >> 4 != 0 {
-            return Err(CodecError::CorruptBlock {
+            return Err(FrseError::CorruptBlock {
                 detail: "non-zero padding nibble after trailing U12 symbol code",
             });
         }
         let code0 = usize::from(remainder[0]) | ((usize::from(remainder[1]) & 0x0F) << 8);
         if code0 >= symbol_count {
-            return Err(CodecError::CorruptBlock {
+            return Err(FrseError::CorruptBlock {
                 detail: "trailing U12 symbol code out of dictionary bounds",
             });
         }
@@ -674,11 +674,11 @@ fn decode_checked_phrase(
     out: &mut [u8],
     pos: &mut usize,
     expected_len: usize,
-) -> Result<(), CodecError> {
+) -> Result<(), FrseError> {
     let phrase_len = usize::from(lens[code]);
     let next = *pos + phrase_len;
     if next > expected_len {
-        return Err(CodecError::CorruptBlock {
+        return Err(FrseError::CorruptBlock {
             detail: "symbol payload decoded length does not match row length",
         });
     }

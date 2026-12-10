@@ -49,7 +49,6 @@ pub(in crate::block) fn decode_framed(
     residuals: &ResidualData,
     row_range: Range<usize>,
     out: &mut [u8],
-    prefix_scratch: Option<&mut PrefixDecodeScratchSlot>,
 ) {
     assert!(
         row_range.start <= row_range.end && row_range.end < row_out_offsets.len(),
@@ -66,14 +65,7 @@ pub(in crate::block) fn decode_framed(
     }
     match prefix {
         None => decode_framed_direct(row_out_offsets, residuals, row_range, out),
-        Some(frame) => decode_framed_prefix(
-            frame,
-            row_out_offsets,
-            residuals,
-            row_range,
-            out,
-            prefix_scratch,
-        ),
+        Some(frame) => decode_framed_prefix(frame, row_out_offsets, residuals, row_range, out),
     }
 }
 
@@ -342,7 +334,6 @@ fn decode_framed_prefix(
     residuals: &ResidualData,
     row_range: Range<usize>,
     out: &mut [u8],
-    prefix_scratch: Option<&mut PrefixDecodeScratchSlot>,
 ) {
     if row_range.len() < QUARTER_ROWS_MIN {
         decode_prefix_general_entry(prefix, row_out_offsets, residuals, row_range, out);
@@ -365,7 +356,6 @@ fn decode_framed_prefix(
                     SymbolStream::new(symbol_table, token_offsets, payload),
                     row_out_offsets,
                     quarters,
-                    prefix_scratch,
                 );
                 true
             }
@@ -465,9 +455,6 @@ pub(crate) struct PrefixDecodeScratch {
     buffers: Box<[[u8; PREFIX_SCRATCH_CAPACITY]; 4]>,
 }
 
-/// Lazy allocation slot holding a [`PrefixDecodeScratch`] workspace.
-pub(crate) type PrefixDecodeScratchSlot = Option<PrefixDecodeScratch>;
-
 impl PrefixDecodeScratch {
     /// Allocate the zeroed 32 KiB workspace directly on the heap, never as a stack temporary.
     pub(crate) fn new() -> Self {
@@ -485,17 +472,8 @@ thread_local! {
     static PREFIX_SYM_SCRATCH: Cell<Option<PrefixDecodeScratch>> = const { Cell::new(None) };
 }
 
-/// Release the current thread's lazily allocated `PrefixFrame + Symbol` decode scratch buffer.
-pub(crate) fn release_decode_thread_scratch() {
-    crate::util::scratch::release_lazy_scratch(&PREFIX_SYM_SCRATCH);
-}
-
-fn with_prefix_decode_scratch(
-    explicit: Option<&mut PrefixDecodeScratchSlot>,
-    func: impl FnOnce(&mut [[u8; PREFIX_SCRATCH_CAPACITY]; 4]),
-) {
+fn with_prefix_decode_scratch(func: impl FnOnce(&mut [[u8; PREFIX_SCRATCH_CAPACITY]; 4])) {
     crate::util::scratch::with_lazy_scratch(
-        explicit,
         &PREFIX_SYM_SCRATCH,
         PrefixDecodeScratch::new,
         |scratch| func(&mut scratch.buffers),
@@ -1276,9 +1254,8 @@ fn decode_prefix_symbol_batched_entry(
     stream: SymbolStream<'_>,
     row_out_offsets: &[u32],
     quarters: [Quarter<'_>; 4],
-    prefix_scratch: Option<&mut PrefixDecodeScratchSlot>,
 ) {
-    with_prefix_decode_scratch(prefix_scratch, |scratch| {
+    with_prefix_decode_scratch(|scratch| {
         dispatch!(Level::new(), simd => {
             dispatch_prefix_cursor!(simd, prefix, |cursor| {
                 decode_prefix_symbol_batched(

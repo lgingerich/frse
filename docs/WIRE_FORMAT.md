@@ -110,7 +110,8 @@ Additional header invariants:
 | `0` | `0x01` | `EXT_HAS_NULLS` | Validity bitmap follows header (`ceil(num_rows / 8)` bytes) |
 | `1` | `0x02` | `EXT_HAS_CHECKSUM` | Trailing 4-byte LE CRC32C checksum at end of block |
 | `2` | `0x04` | `EXT_ANCHOR_FRONT_CODED` | `WholeDictionary` `AnchorTable` wire payload is front-coded (§2.5); MUST be `0` for all other `AnchorMode`s |
-| `3..8` | `0xF8` | *reserved* | MUST be `0`; any non-zero bit rejects with `InvalidHeader` |
+| `3` | `0x08` | `EXT_ALL_ASCII` | Every valid (non-null) row consists solely of ASCII bytes (`<= 0x7F`); vacuously `1` for empty and all-`NULL` blocks |
+| `4..8` | `0xF0` | *reserved* | MUST be `0`; any non-zero bit rejects with `InvalidHeader` |
 
 > **Design note — Zone Maps & Self-Contained mmap Pages Tradeoff:**
 > `FRSE` v1 intentionally omits serialized `(min, max)` zone-map strings from the wire block header.
@@ -237,45 +238,45 @@ All vectors below are verified byte-for-byte by `tests/integration/wire_golden.r
 - Input: `[]` (`0` rows), default `CodecConfig`.
 - Hex:
   ```text
-  46525345 01 03 00 00000000
+  46525345 01 03 08 00000000
   ```
-- Breakdown: `FRSE` | `v1` | `flags=0x03 (Direct, Empty)` | `ext=0x00` | `num_rows=0` (`row_lens` = `0` bytes).
+- Breakdown: `FRSE` | `v1` | `flags=0x03 (Direct, Empty)` | `ext=0x08 (ALL_ASCII)` | `num_rows=0` (`row_lens` = `0` bytes).
 
 ### Vector 2 — `Direct + Raw` with `NULL`s & CRC32C (`28` bytes)
 
 - Input: `["hi", NULL, "bye"]` (`validity = [0b101]`), `checksum = true`.
 - Hex:
   ```text
-  46525345 01 53 03 03000000
+  46525345 01 53 0b 03000000
   01 05
   02 32
   05000000 6869627965
-  3a382dbf
+  622965c4
   ```
 - Breakdown:
-  - Header: `FRSE` | `v1` | `flags=0x53 (Direct, Raw)` | `ext=0x03 (HAS_NULLS|HAS_CHECKSUM)` | `num_rows=3`.
+  - Header: `FRSE` | `v1` | `flags=0x53 (Direct, Raw)` | `ext=0x0b (HAS_NULLS|HAS_CHECKSUM|ALL_ASCII)` | `num_rows=3`.
   - Validity: `01` (`VALIDITY_TAG_RAW`) + `05` (`0b0000_0101`: rows 0 and 2 valid, row 1 `NULL`).
   - `row_lens`: `packed_u32([2, 0, 3])` -> `hdr=0x02 (min_code=0, bw=2)`, `packed=0x32`.
   - Payload: `len=5`, `"hibye"`.
-  - Trailing CRC32C: `0xBF2D383A` (`3a382dbf` LE).
+  - Trailing CRC32C: `0xC4652962` (`622965c4` LE).
 
 ### Vector 3 — `WholeDictionary` Single Packed Group (`43` bytes)
 
 - Input: 16 alternating rows `["alpha", "beta", "alpha", "beta", ...]`.
 - Hex:
   ```text
-  46525345 01 00 00 10000000
+  46525345 01 00 08 10000000
   02000000 410401 09000000 616c70686162657461
   01 01000000 00 02000000 aaaa
   ```
-- Breakdown: `FRSE` | `v1` | `flags=0x00 (WholeDictionary, Empty)` | `num_rows=16` | `n_anc=2`, `packed_u32([5, 4])` (`hdr=0x41, min=4, deltas=[1, 0]=0x01`), `"alphabeta"` | `MiniBlockIds`: `bit_width=1`, `n_groups=1`, `is_const_bitmap=0x00` (group 0 packed), `const_ids=[]`, `packed_wire_len=2`, `packed_data=aaaa`.
+- Breakdown: `FRSE` | `v1` | `flags=0x00 (WholeDictionary, Empty)` | `ext=0x08 (ALL_ASCII)` | `num_rows=16` | `n_anc=2`, `packed_u32([5, 4])` (`hdr=0x41, min=4, deltas=[1, 0]=0x01`), `"alphabeta"` | `MiniBlockIds`: `bit_width=1`, `n_groups=1`, `is_const_bitmap=0x00` (group 0 packed), `const_ids=[]`, `packed_wire_len=2`, `packed_data=aaaa`.
 
 ### Vector 4 — `Direct + SkeletonNibble16` (`125` bytes)
 
 - Input: 10 rows `0123-abcd-0123-abcd`, `4567-ef01-4567-ef01`, ..., `8899-aabb-ccdd-eeff`.
 - Hex:
   ```text
-  46525345 01 13 00 0a000000
+  46525345 01 13 08 0a000000
   30313233343536373839616263646566
   13 1042000000000000 2d2d2d
   40 13
@@ -284,7 +285,7 @@ All vectors below are verified byte-for-byte by `tests/integration/wire_golden.r
   0123abcd0123abcd 4567ef014567ef01 89ab234589ab2345 cdef6789cdef6789
   0011223344556677 8899aabbccddeeff
   ```
-- Breakdown: `FRSE` | `v1` | `flags=0x13 (Direct, SkeletonNibble16)` | `num_rows=10` | `Alphabet16="0123456789abcdef"` | `total_len=19`, `const_mask=0x4210`, `const_bytes="---"` | `row_lens=packed_u32([19; 10])` (`hdr=0x40, min=19, bw=0`) | `payload_len=80` + packed LSB-first nibbles.
+- Breakdown: `FRSE` | `v1` | `flags=0x13 (Direct, SkeletonNibble16)` | `ext=0x08 (ALL_ASCII)` | `num_rows=10` | `Alphabet16="0123456789abcdef"` | `total_len=19`, `const_mask=0x4210`, `const_bytes="---"` | `row_lens=packed_u32([19; 10])` (`hdr=0x40, min=19, bw=0`) | `payload_len=80` + packed LSB-first nibbles.
 
 ### Vector 5 — `FSD1` Seed Dictionary & 128-Bit Fingerprint (`30` bytes)
 
@@ -300,8 +301,8 @@ All vectors below are verified byte-for-byte by `tests/integration/wire_golden.r
 - Input: `70` rows — rows `0..64` all `"alpha"`, rows `64..70` alternating `["alpha", "beta", "alpha", "beta", "alpha", "beta"]`.
 - Hex:
   ```text
-  46525345 01 00 00 46000000
+  46525345 01 00 08 46000000
   02000000 410401 09000000 616c70686162657461
   01 02000000 01 00 01000000 2a
   ```
-- Breakdown: `FRSE` | `v1` | `flags=0x00 (WholeDictionary, Empty)` | `num_rows=70 (0x46)` | `AnchorTable`: `n_anc=2`, `lens=[5, 4]`, `"alphabeta"` | `MiniBlockIds`: `bit_width=1`, `n_groups=2`, `is_const_bitmap=0x01` (group 0 constant, group 1 packed), `const_ids=[0x00]` (1 byte since `id_bytes=1`), `packed_wire_len=1`, `packed_data=[0x2a]` (`0b0010_1010`, top 2 pad bits `0`).
+- Breakdown: `FRSE` | `v1` | `flags=0x00 (WholeDictionary, Empty)` | `ext=0x08 (ALL_ASCII)` | `num_rows=70 (0x46)` | `AnchorTable`: `n_anc=2`, `lens=[5, 4]`, `"alphabeta"` | `MiniBlockIds`: `bit_width=1`, `n_groups=2`, `is_const_bitmap=0x01` (group 0 constant, group 1 packed), `const_ids=[0x00]` (1 byte since `id_bytes=1`), `packed_wire_len=1`, `packed_data=[0x2a]` (`0b0010_1010`, top 2 pad bits `0`).

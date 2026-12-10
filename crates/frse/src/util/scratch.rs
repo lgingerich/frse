@@ -4,8 +4,7 @@
 //! out, uses it, and puts it back. That keeps re-entrancy safe (a nested call on the same slot,
 //! e.g. from a user predicate or hasher, gets a fresh buffer instead of panicking) and unwind-safe
 //! (if the body panics, the half-mutated buffer is dropped instead of put back). A slot keeps the
-//! capacity of the largest use on its thread until
-//! [`release_thread_scratch`](crate::release_thread_scratch) frees it.
+//! capacity of the largest use on its thread for the lifetime of the thread.
 
 use std::cell::Cell;
 use std::thread::LocalKey;
@@ -13,8 +12,7 @@ use std::thread::LocalKey;
 /// A thread-local reusable `Vec` buffer slot.
 pub(crate) type ScratchSlot<T> = LocalKey<Cell<Vec<T>>>;
 
-/// A thread-local lazily initialized workspace slot (used for large encode/decode scratch structs
-/// that callers may also supply explicitly via [`CodecScratch`](crate::CodecScratch)).
+/// A thread-local lazily initialized workspace slot (used for large encode/decode scratch structs).
 pub(crate) type LazyScratchSlot<T> = LocalKey<Cell<Option<T>>>;
 
 /// All per-thread query scratch buffers grouped under one TLS key so releasing them is exhaustive.
@@ -47,6 +45,8 @@ pub(crate) struct QueryScratch {
     pub(crate) front_code_lcp: Cell<Vec<u32>>,
     /// Symbol-decompressed suffix bytes for front-coded `WholeDictionary` anchor reconstruction.
     pub(crate) front_code_suffixes: Cell<Vec<u8>>,
+    /// Block-aligned selection mask synthesized for `BlockFilter::with_row_range`.
+    pub(crate) range_mask: Cell<Vec<u64>>,
 }
 
 impl QueryScratch {
@@ -66,9 +66,11 @@ impl QueryScratch {
             nfa_start: Cell::new(Vec::new()),
             front_code_lcp: Cell::new(Vec::new()),
             front_code_suffixes: Cell::new(Vec::new()),
+            range_mask: Cell::new(Vec::new()),
         }
     }
 
+    #[cfg(test)]
     fn release(&self) {
         // Destructure all fields so adding a buffer without releasing it is a compile error.
         let Self {
@@ -86,6 +88,7 @@ impl QueryScratch {
             nfa_start,
             front_code_lcp,
             front_code_suffixes,
+            range_mask,
         } = self;
         drop(row.take());
         drop(pair_row.take());
@@ -101,6 +104,7 @@ impl QueryScratch {
         drop(nfa_start.take());
         drop(front_code_lcp.take());
         drop(front_code_suffixes.take());
+        drop(range_mask.take());
     }
 }
 
@@ -142,36 +146,26 @@ pub(crate) fn with_scratch<T: 'static, R>(
     result
 }
 
-/// Run `body` with either an explicit caller-owned `Option<T>` workspace (touching zero TLS and
-/// initializing lazily on first use) or the lazily initialized thread-local `slot` (taken out for
-/// the call and put back after, so re-entrant calls and unwinds never panic).
+/// Run `body` with the lazily initialized thread-local `slot` (taken out for the call and put back
+/// after, so re-entrant calls and unwinds never panic).
 #[inline]
 pub(crate) fn with_lazy_scratch<T: 'static, R>(
-    explicit: Option<&mut Option<T>>,
     slot: &'static LazyScratchSlot<T>,
     init: impl FnOnce() -> T,
     body: impl FnOnce(&mut T) -> R,
 ) -> R {
-    if let Some(caller_slot) = explicit {
-        return body(caller_slot.get_or_insert_with(init));
-    }
     let mut workspace = slot.take().unwrap_or_else(init);
     let result = body(&mut workspace);
     slot.set(Some(workspace));
     result
 }
 
-/// Free the buffer in `slot` on the calling thread.
-pub(crate) fn release_scratch<T: 'static>(slot: &'static ScratchSlot<T>) {
-    drop(slot.take());
-}
-
-/// Free the lazily initialized workspace in `slot` on the calling thread.
+#[cfg(test)]
 pub(crate) fn release_lazy_scratch<T: 'static>(slot: &'static LazyScratchSlot<T>) {
     drop(slot.take());
 }
 
-/// Free every query scratch buffer in this module on the calling thread.
+#[cfg(test)]
 pub(crate) fn release_query_thread_scratch() {
     QUERY_SCRATCH.with(QueryScratch::release);
 }
@@ -206,34 +200,19 @@ mod tests {
     }
 
     #[test]
-    fn lazy_scratch_reuses_tls_is_reentrant_and_respects_explicit_override() {
+    fn lazy_scratch_reuses_tls_and_is_reentrant() {
         thread_local! {
             static TEST_LAZY: Cell<Option<Vec<u8>>> = const { Cell::new(None) };
         }
         release_lazy_scratch(&TEST_LAZY);
 
-        let mut explicit = None;
-        with_lazy_scratch(
-            Some(&mut explicit),
-            &TEST_LAZY,
-            || vec![1, 2, 3],
-            |buf| {
-                buf.push(4);
-            },
-        );
-        assert_eq!(explicit.as_deref(), Some(&[1, 2, 3, 4][..]));
-        // Explicit override must not populate TLS.
-        assert!(TEST_LAZY.take().is_none());
-
         // TLS path initializes once, reuses, and handles re-entrancy without panicking.
         with_lazy_scratch(
-            None,
             &TEST_LAZY,
             || vec![10],
             |outer| {
                 outer.push(20);
                 with_lazy_scratch(
-                    None,
                     &TEST_LAZY,
                     || vec![99],
                     |inner| {
@@ -242,7 +221,7 @@ mod tests {
                 );
             },
         );
-        with_lazy_scratch(None, &TEST_LAZY, Vec::new, |reused| {
+        with_lazy_scratch(&TEST_LAZY, Vec::new, |reused| {
             assert_eq!(reused.as_slice(), &[10, 20]);
         });
         release_lazy_scratch(&TEST_LAZY);

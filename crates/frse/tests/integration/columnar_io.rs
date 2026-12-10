@@ -1,6 +1,6 @@
 type TestBlock = (&'static str, FrseBlock, Vec<Option<Vec<u8>>>);
 
-use frse::{AnchorMode, CodecConfig, CodecError, FrseBlock, FrseCodec, ResidualMode, RowError};
+use frse::{AnchorMode, CodecConfig, FrseBlock, FrseCodec, FrseError, ResidualMode};
 
 fn build_validity(mask: &[bool]) -> Vec<u8> {
     let mut bytes = vec![0u8; mask.len().div_ceil(8)];
@@ -48,10 +48,7 @@ fn flat_buffer_offsets_encode_i32_u32_i64_and_error_paths() {
     let codec = FrseCodec::with_config(CodecConfig::default().with_checksum(true));
     let expected_plain = codec.encode(&row_refs).unwrap().to_bytes();
     let expected_null = codec
-        .encode_with(
-            frse::EncodeInput::slices(&row_refs).with_validity(&validity),
-            frse::EncodeOptions::new(),
-        )
+        .encode_with(frse::EncodeInput::slices(&row_refs).with_validity(&validity))
         .unwrap()
         .to_bytes();
 
@@ -67,30 +64,21 @@ fn flat_buffer_offsets_encode_i32_u32_i64_and_error_paths() {
 
     assert_eq!(
         codec
-            .encode_with(
-                frse::EncodeInput::offsets(&data_i32, &offsets_i32),
-                frse::EncodeOptions::new()
-            )
+            .encode_with(frse::EncodeInput::offsets(&data_i32, &offsets_i32),)
             .unwrap()
             .to_bytes(),
         expected_plain
     );
     assert_eq!(
         codec
-            .encode_with(
-                frse::EncodeInput::offsets(&data_u32, &offsets_u32),
-                frse::EncodeOptions::new()
-            )
+            .encode_with(frse::EncodeInput::offsets(&data_u32, &offsets_u32),)
             .unwrap()
             .to_bytes(),
         expected_plain
     );
     assert_eq!(
         codec
-            .encode_with(
-                frse::EncodeInput::offsets(&data_i64, &offsets_i64),
-                frse::EncodeOptions::new()
-            )
+            .encode_with(frse::EncodeInput::offsets(&data_i64, &offsets_i64),)
             .unwrap()
             .to_bytes(),
         expected_plain
@@ -100,7 +88,6 @@ fn flat_buffer_offsets_encode_i32_u32_i64_and_error_paths() {
         codec
             .encode_with(
                 frse::EncodeInput::offsets(&data_i32, &offsets_i32).with_validity(&validity),
-                frse::EncodeOptions::new()
             )
             .unwrap()
             .to_bytes(),
@@ -110,7 +97,6 @@ fn flat_buffer_offsets_encode_i32_u32_i64_and_error_paths() {
         codec
             .encode_with(
                 frse::EncodeInput::offsets(&data_u32, &offsets_u32).with_validity(&validity),
-                frse::EncodeOptions::new()
             )
             .unwrap()
             .to_bytes(),
@@ -120,7 +106,6 @@ fn flat_buffer_offsets_encode_i32_u32_i64_and_error_paths() {
         codec
             .encode_with(
                 frse::EncodeInput::offsets(&data_i64, &offsets_i64).with_validity(&validity),
-                frse::EncodeOptions::new()
             )
             .unwrap()
             .to_bytes(),
@@ -130,53 +115,212 @@ fn flat_buffer_offsets_encode_i32_u32_i64_and_error_paths() {
     // Empty offsets array encodes 0 rows cleanly (same as &[0]).
     assert_eq!(
         codec
-            .encode_with(
-                frse::EncodeInput::offsets::<i32>(b"", &[]),
-                frse::EncodeOptions::new(),
-            )
+            .encode_with(frse::EncodeInput::offsets::<i32>(b"", &[]),)
             .unwrap()
             .row_count(),
         0
     );
     // Negative offset -> InvalidInput.
     assert!(matches!(
-        codec.encode_with(
-            frse::EncodeInput::offsets::<i32>(b"abc", &[-1, 2]),
-            frse::EncodeOptions::new(),
-        ),
-        Err(CodecError::InvalidInput { .. })
+        codec.encode_with(frse::EncodeInput::offsets::<i32>(b"abc", &[-1, 2]),),
+        Err(FrseError::InvalidInput { .. })
     ));
     assert!(matches!(
-        codec.encode_with(
-            frse::EncodeInput::offsets::<i64>(b"abc", &[0, -5]),
-            frse::EncodeOptions::new(),
-        ),
-        Err(CodecError::InvalidInput { .. })
+        codec.encode_with(frse::EncodeInput::offsets::<i64>(b"abc", &[0, -5]),),
+        Err(FrseError::InvalidInput { .. })
     ));
     // Decreasing (non-monotonic) offsets -> InvalidInput.
     assert!(matches!(
-        codec.encode_with(
-            frse::EncodeInput::offsets::<u32>(b"abcdef", &[0, 4, 2]),
-            frse::EncodeOptions::new(),
-        ),
-        Err(CodecError::InvalidInput { .. })
+        codec.encode_with(frse::EncodeInput::offsets::<u32>(b"abcdef", &[0, 4, 2]),),
+        Err(FrseError::InvalidInput { .. })
     ));
     // End offset beyond data.len() -> InvalidInput.
     assert!(matches!(
-        codec.encode_with(
-            frse::EncodeInput::offsets::<i32>(b"abc", &[0, 4]),
-            frse::EncodeOptions::new(),
-        ),
-        Err(CodecError::InvalidInput { .. })
+        codec.encode_with(frse::EncodeInput::offsets::<i32>(b"abc", &[0, 4]),),
+        Err(FrseError::InvalidInput { .. })
     ));
     // Single-element offsets [0] encodes 0 rows cleanly.
     let empty_block = codec
-        .encode_with(
-            frse::EncodeInput::offsets::<i32>(b"unused", &[0]),
-            frse::EncodeOptions::new(),
-        )
+        .encode_with(frse::EncodeInput::offsets::<i32>(b"unused", &[0]))
         .unwrap();
     assert_eq!(empty_block.row_count(), 0);
+}
+
+fn make_inline_view(bytes: &[u8]) -> [u8; 16] {
+    assert!(bytes.len() <= 12);
+    let mut raw = [0u8; 16];
+    let len = u32::try_from(bytes.len()).unwrap();
+    raw[0..4].copy_from_slice(&len.to_le_bytes());
+    raw[4..4 + bytes.len()].copy_from_slice(bytes);
+    raw
+}
+
+fn make_outline_view(prefix: [u8; 4], buf_idx: u32, offset: u32, len: u32) -> [u8; 16] {
+    assert!(len > 12);
+    let mut raw = [0u8; 16];
+    raw[0..4].copy_from_slice(&len.to_le_bytes());
+    raw[4..8].copy_from_slice(&prefix);
+    raw[8..12].copy_from_slice(&buf_idx.to_le_bytes());
+    raw[12..16].copy_from_slice(&offset.to_le_bytes());
+    raw
+}
+
+/// 16-byte German-string views (`EncodeInput::views`) produce bit-exact blocks identical to
+/// slice-of-slices encoding across inline-only, multi-buffer out-of-line, mixed, nullable (with
+/// garbage view bytes at NULL positions), and empty inputs, and reject corrupt views cleanly.
+#[test]
+fn german_string_views_encode_and_error_paths() {
+    let codec = FrseCodec::with_config(CodecConfig::default().with_checksum(true));
+
+    // 1. Empty views.
+    let empty_block = codec
+        .encode_with(frse::EncodeInput::views(&[], &[]))
+        .unwrap();
+    assert_eq!(empty_block.row_count(), 0);
+
+    // 2. Inline-only views (0B ..= 12B, no backing buffers needed).
+    let inline_rows: Vec<&[u8]> = vec![
+        b"",
+        b"a",
+        b"short",
+        b"123456789012", // exact 12B inline boundary
+        b"short",
+        b"",
+        b"abcdefghijkl",
+    ];
+    let inline_views: Vec<[u8; 16]> = inline_rows.iter().map(|r| make_inline_view(r)).collect();
+    assert_eq!(
+        codec
+            .encode_with(frse::EncodeInput::views(&inline_views, &[]))
+            .unwrap()
+            .to_bytes(),
+        codec.encode(&inline_rows).unwrap().to_bytes()
+    );
+
+    // 3. Multi-buffer out-of-line views + mixed inline/out-of-line.
+    let mut buf0 = b"IGNORED_HEAD".to_vec();
+    let mut buf1 = b"HEAD_BUF_1".to_vec();
+    let mut expected_rows: Vec<Vec<u8>> = Vec::new();
+    let mut mixed_views: Vec<[u8; 16]> = Vec::new();
+    for i in 0..120usize {
+        let s = match i % 4 {
+            0 => String::new(),
+            1 => format!("in_{i:04}"), // <= 12B inline
+            2 => format!("https://alpha.example.org/item/{i:05}/payload"),
+            _ => format!("https://beta.example.org/bucket/{}/row_{i:05}", i % 5),
+        };
+        let bytes = s.as_bytes();
+        let view = if bytes.len() <= 12 {
+            make_inline_view(bytes)
+        } else if i % 2 == 0 {
+            let offset = u32::try_from(buf0.len()).unwrap();
+            buf0.extend_from_slice(bytes);
+            make_outline_view(
+                bytes[0..4].try_into().unwrap(),
+                0,
+                offset,
+                u32::try_from(bytes.len()).unwrap(),
+            )
+        } else {
+            let offset = u32::try_from(buf1.len()).unwrap();
+            buf1.extend_from_slice(bytes);
+            make_outline_view(
+                bytes[0..4].try_into().unwrap(),
+                1,
+                offset,
+                u32::try_from(bytes.len()).unwrap(),
+            )
+        };
+        expected_rows.push(s.into_bytes());
+        mixed_views.push(view);
+    }
+    let expected_refs: Vec<&[u8]> = expected_rows.iter().map(Vec::as_slice).collect();
+    let buffers: [&[u8]; 2] = [&buf0, &buf1];
+
+    assert_eq!(
+        codec
+            .encode_with(frse::EncodeInput::views(&mixed_views, &buffers))
+            .unwrap()
+            .to_bytes(),
+        codec.encode(&expected_refs).unwrap().to_bytes()
+    );
+
+    // 4. Out-of-line-only across multiple buffers.
+    let ool_rows: Vec<&[u8]> = expected_refs
+        .iter()
+        .copied()
+        .filter(|r| r.len() > 12)
+        .collect();
+    let ool_views: Vec<[u8; 16]> = mixed_views
+        .iter()
+        .copied()
+        .filter(|v| u32::from_le_bytes([v[0], v[1], v[2], v[3]]) > 12)
+        .collect();
+    assert_eq!(
+        codec
+            .encode_with(frse::EncodeInput::views(&ool_views, &buffers))
+            .unwrap()
+            .to_bytes(),
+        codec.encode(&ool_rows).unwrap().to_bytes()
+    );
+
+    // 5. Nullable views with garbage/invalid view bytes at NULL positions (and unaligned offset).
+    let mask: Vec<bool> = (0..mixed_views.len()).map(|i| i % 5 != 0).collect();
+    let validity = build_validity(&mask);
+    let mut nullable_views = mixed_views.clone();
+    let garbage_view = make_outline_view(*b"XXXX", 9999, u32::MAX, 5000);
+    for (i, &valid) in mask.iter().enumerate() {
+        if !valid {
+            nullable_views[i] = garbage_view;
+        }
+    }
+    let expected_nullable = codec
+        .encode_with(frse::EncodeInput::slices(&expected_refs).with_validity(&validity))
+        .unwrap()
+        .to_bytes();
+    assert_eq!(
+        codec
+            .encode_with(
+                frse::EncodeInput::views(&nullable_views, &buffers).with_validity(&validity)
+            )
+            .unwrap()
+            .to_bytes(),
+        expected_nullable
+    );
+    // Also test non-byte-aligned `with_validity_at`.
+    let mut shifted_mask = vec![false, true, false];
+    shifted_mask.extend_from_slice(&mask);
+    let shifted_validity = build_validity(&shifted_mask);
+    assert_eq!(
+        codec
+            .encode_with(
+                frse::EncodeInput::views(&nullable_views, &buffers)
+                    .with_validity_at(&shifted_validity, 3),
+            )
+            .unwrap()
+            .to_bytes(),
+        expected_nullable
+    );
+
+    // 6. Error cases: out-of-bounds buffer_index, out-of-bounds offset + len, and overflow.
+    let bad_buf_idx = [make_outline_view(*b"abcd", 2, 0, 16)];
+    assert!(matches!(
+        codec.encode_with(frse::EncodeInput::views(&bad_buf_idx, &buffers)),
+        Err(FrseError::InvalidInput { .. })
+    ));
+
+    let small_buf: [&[u8]; 1] = [b"0123456789abcdef"];
+    let bad_range = [make_outline_view(*b"0123", 0, 4, 16)];
+    assert!(matches!(
+        codec.encode_with(frse::EncodeInput::views(&bad_range, &small_buf)),
+        Err(FrseError::InvalidInput { .. })
+    ));
+
+    let overflow_range = [make_outline_view(*b"0123", 0, u32::MAX, 16)];
+    assert!(matches!(
+        codec.encode_with(frse::EncodeInput::views(&overflow_range, &small_buf)),
+        Err(FrseError::InvalidInput { .. })
+    ));
 }
 
 /// Build representative blocks spanning all 4 AnchorModes and all 6 ResidualModes (with NULLs).
@@ -223,10 +367,7 @@ fn build_diverse_blocks() -> Vec<TestBlock> {
         }
         let validity = build_validity(&mask);
         let block = codec
-            .encode_with(
-                frse::EncodeInput::slices(&raw_rows).with_validity(&validity),
-                frse::EncodeOptions::new(),
-            )
+            .encode_with(frse::EncodeInput::slices(&raw_rows).with_validity(&validity))
             .unwrap();
         assert_eq!(block.anchor_mode(), AnchorMode::WholeDictionary);
         blocks.push(("WholeDictionary", block, expected));
@@ -258,10 +399,7 @@ fn build_diverse_blocks() -> Vec<TestBlock> {
         let row_refs: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
         let validity = build_validity(&mask);
         let block = codec
-            .encode_with(
-                frse::EncodeInput::slices(&row_refs).with_validity(&validity),
-                frse::EncodeOptions::new(),
-            )
+            .encode_with(frse::EncodeInput::slices(&row_refs).with_validity(&validity))
             .unwrap();
         assert_eq!(block.residual_mode(), ResidualMode::SkeletonNibble16);
         let expected = storage
@@ -281,10 +419,7 @@ fn build_diverse_blocks() -> Vec<TestBlock> {
         let row_refs: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
         let validity = build_validity(&mask);
         let block = codec
-            .encode_with(
-                frse::EncodeInput::slices(&row_refs).with_validity(&validity),
-                frse::EncodeOptions::new(),
-            )
+            .encode_with(frse::EncodeInput::slices(&row_refs).with_validity(&validity))
             .unwrap();
         assert_eq!(block.residual_mode(), ResidualMode::Nibble16);
         let expected = storage
@@ -331,10 +466,7 @@ fn build_diverse_blocks() -> Vec<TestBlock> {
         let row_refs: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
         let validity = build_validity(&mask);
         let block = codec
-            .encode_with(
-                frse::EncodeInput::slices(&row_refs).with_validity(&validity),
-                frse::EncodeOptions::new(),
-            )
+            .encode_with(frse::EncodeInput::slices(&row_refs).with_validity(&validity))
             .unwrap();
         assert_eq!(block.anchor_mode(), AnchorMode::PrefixDictionary);
         let expected = storage
@@ -363,10 +495,7 @@ fn build_diverse_blocks() -> Vec<TestBlock> {
         let row_refs: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
         let validity = build_validity(&mask);
         let block = codec
-            .encode_with(
-                frse::EncodeInput::slices(&row_refs).with_validity(&validity),
-                frse::EncodeOptions::new(),
-            )
+            .encode_with(frse::EncodeInput::slices(&row_refs).with_validity(&validity))
             .unwrap();
         assert_eq!(block.anchor_mode(), AnchorMode::Stride8Prefix);
         let expected = storage
@@ -514,10 +643,10 @@ fn columnar_decode_targets_range_indices_and_exact_ra() {
             block
                 .decode()
                 .range(0..(num_rows + 1), &mut Vec::new(), &mut Vec::new()),
-            Err(CodecError::Row(RowError::RangeOutOfBounds {
+            Err(FrseError::RangeOutOfBounds {
                 start: 0,
                 end: num_rows + 1
-            }))
+            })
         );
 
         // 4. decode_indices (empty, sorted, unsorted, heavily duplicated, OOB).
@@ -579,7 +708,7 @@ fn columnar_decode_targets_range_indices_and_exact_ra() {
             block
                 .decode()
                 .indices(&[num_rows], &mut Vec::new(), &mut Vec::new()),
-            Err(CodecError::Row(RowError::IdOutOfBounds { id: num_rows }))
+            Err(FrseError::IdOutOfBounds { id: num_rows })
         );
 
         // 5. decode_row_exact without +64B caller padding + error paths.
@@ -600,7 +729,7 @@ fn columnar_decode_targets_range_indices_and_exact_ra() {
                         let mut too_small = vec![0u8; expected_bytes.len() - 1];
                         assert_eq!(
                             block.decode().row_into(row_idx, &mut too_small),
-                            Err(RowError::BufferTooSmall {
+                            Err(FrseError::BufferTooSmall {
                                 required: expected_bytes.len() as u64
                             })
                         );
@@ -613,7 +742,7 @@ fn columnar_decode_targets_range_indices_and_exact_ra() {
         }
         assert_eq!(
             block.decode().row_into(num_rows, &mut []),
-            Err(RowError::IdOutOfBounds { id: num_rows })
+            Err(FrseError::IdOutOfBounds { id: num_rows })
         );
     }
 }
@@ -707,6 +836,228 @@ fn whole_dict_export_handles_constant_groups_across_bit_widths() {
     }
 }
 
+/// Tests `WholeDictionaryExport::unpack_ids_u8_range`, `unpack_ids_u16_range`, and
+/// `try_for_each_id_chunk` across `Constant`, `Sparse`, and `Packed` groups for bit widths
+/// `0`, `1`, `2..=8`, `9`, and `16`, including partial edge groups, empty ranges, early-exit
+/// `ControlFlow::Break`, and all typed error boundaries (`RangeOutOfBounds`, `BufferTooSmall`,
+/// `LimitExceeded`).
+#[test]
+fn whole_dict_export_narrow_unpack_and_chunk_iteration() {
+    use std::ops::ControlFlow;
+
+    let codec = FrseCodec::default();
+
+    // Build blocks exercising bit widths 0, 1, 2..=8, 9, and 16 with Constant, Sparse, and
+    // Packed 64-row groups plus a partial trailing group and > 1024 rows for chunking.
+    let mut cases: Vec<(&str, Vec<Vec<u8>>)> = Vec::new();
+
+    // Bit width 0: 1 distinct value, 1100 rows (> 1024, partial tail).
+    cases.push(("bw0", vec![b"only_value".to_vec(); 1100]));
+
+    // Bit widths 1..=8: distinct counts 2, 3, 5, 9, 17, 33, 65, 130.
+    // Mix Constant groups, Sparse groups (62 base + 2 exceptions), Packed groups, and partial tail.
+    for (label, dict_size) in [
+        ("bw1", 2usize),
+        ("bw2", 3),
+        ("bw3", 5),
+        ("bw4", 9),
+        ("bw5", 17),
+        ("bw6", 33),
+        ("bw7", 65),
+        ("bw8", 130),
+        ("bw9", 260),
+    ] {
+        let dict: Vec<Vec<u8>> = (0..dict_size)
+            .map(|i| format!("dict_entry_{label}_{i:04}").into_bytes())
+            .collect();
+        let mut rows: Vec<Vec<u8>> = Vec::with_capacity(1200);
+        // 2 Constant groups (128 rows).
+        rows.extend(std::iter::repeat_n(dict[0].clone(), 64));
+        rows.extend(std::iter::repeat_n(dict[dict_size - 1].clone(), 64));
+        // 8 Sparse groups (512 rows: 62 base + 2 exceptions each).
+        for g in 0..8usize {
+            let base = &dict[g % dict_size];
+            let exc_a = &dict[(g + 1) % dict_size];
+            let exc_b = &dict[(g + 2) % dict_size];
+            for lane in 0..64usize {
+                if lane == 5 {
+                    rows.push(exc_a.clone());
+                } else if lane == 59 {
+                    rows.push(exc_b.clone());
+                } else {
+                    rows.push(base.clone());
+                }
+            }
+        }
+        // Packed groups covering every dictionary entry + partial trailing group (533 rows).
+        for idx in 0..533usize {
+            rows.push(dict[idx % dict_size].clone());
+        }
+        cases.push((label, rows));
+    }
+
+    for (label, storage) in &cases {
+        let refs: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
+        let block = codec.encode(&refs).unwrap();
+        assert_eq!(block.anchor_mode(), AnchorMode::WholeDictionary, "{label}");
+        let export = block.as_whole_dictionary().expect("WholeDictionary export");
+        let num_rows = export.row_count();
+        let mut all_u32 = vec![u32::MAX; num_rows as usize];
+        export.unpack_ids(&mut all_u32).unwrap();
+
+        let ranges = [
+            0..0,
+            17..17,
+            num_rows..num_rows,
+            0..1,
+            0..64,
+            3..67,
+            5..1150.min(num_rows),
+            63..num_rows,
+            num_rows.saturating_sub(70)..num_rows,
+            0..num_rows,
+        ];
+
+        for range in ranges {
+            let expected = &all_u32[range.start as usize..range.end as usize];
+
+            // u8 narrow unpack.
+            let mut u8_out = vec![u8::MAX; range.len()];
+            if export.dictionary_count() <= 256 {
+                export
+                    .unpack_ids_u8_range(range.clone(), &mut u8_out)
+                    .unwrap();
+                let widened: Vec<u32> = u8_out.iter().copied().map(u32::from).collect();
+                assert_eq!(widened, expected, "{label}: u8 range {range:?}");
+            } else {
+                assert!(
+                    matches!(
+                        export.unpack_ids_u8_range(range.clone(), &mut u8_out),
+                        Err(FrseError::LimitExceeded { .. })
+                    ),
+                    "{label}: expected LimitExceeded for u8"
+                );
+            }
+
+            // u16 narrow unpack.
+            let mut u16_out = vec![u16::MAX; range.len()];
+            export
+                .unpack_ids_u16_range(range.clone(), &mut u16_out)
+                .unwrap();
+            let widened: Vec<u32> = u16_out.iter().copied().map(u32::from).collect();
+            assert_eq!(widened, expected, "{label}: u16 range {range:?}");
+
+            // try_for_each_id_chunk full traversal + alignment check.
+            let mut collected = Vec::with_capacity(range.len());
+            let mut chunk_starts = Vec::new();
+            let mut cursor = range.start;
+            let flow = export
+                .try_for_each_id_chunk(range.clone(), |chunk| {
+                    assert!(!chunk.is_empty() && chunk.len() <= 1024);
+                    chunk_starts.push(cursor);
+                    cursor += u32::try_from(chunk.len()).unwrap();
+                    collected.extend_from_slice(chunk);
+                    ControlFlow::<()>::Continue(())
+                })
+                .unwrap();
+            assert_eq!(flow, ControlFlow::Continue(()));
+            assert_eq!(collected, expected, "{label}: chunk range {range:?}");
+            // Every chunk after the first must start on a 64-row mini-block boundary.
+            for &start in chunk_starts.iter().skip(1) {
+                assert_eq!(start % 64, 0, "{label}: chunk start {start} not 64-aligned");
+            }
+        }
+
+        // Early exit via ControlFlow::Break.
+        let mut chunks_seen = 0usize;
+        let flow = export
+            .try_for_each_id_chunk(3..num_rows, |chunk| {
+                chunks_seen += 1;
+                ControlFlow::Break(chunk[0])
+            })
+            .unwrap();
+        assert_eq!(flow, ControlFlow::Break(all_u32[3]));
+        assert_eq!(
+            chunks_seen, 1,
+            "{label}: early break must stop after first chunk"
+        );
+
+        // Error boundaries: RangeOutOfBounds & BufferTooSmall.
+        #[expect(
+            clippy::reversed_empty_ranges,
+            reason = "a reversed range is the input under test"
+        )]
+        let reversed = 10..5;
+        let past_end = 0..num_rows + 1;
+        let mut small_u8 = [0u8; 4];
+        let mut small_u16 = [0u16; 4];
+        if export.dictionary_count() <= 256 {
+            assert!(matches!(
+                export.unpack_ids_u8_range(reversed.clone(), &mut small_u8),
+                Err(FrseError::RangeOutOfBounds { .. })
+            ));
+            assert!(matches!(
+                export.unpack_ids_u8_range(past_end.clone(), &mut small_u8),
+                Err(FrseError::RangeOutOfBounds { .. })
+            ));
+            assert_eq!(
+                export.unpack_ids_u8_range(0..5, &mut small_u8),
+                Err(FrseError::BufferTooSmall { required: 5 })
+            );
+        }
+        assert!(matches!(
+            export.unpack_ids_u16_range(reversed.clone(), &mut small_u16),
+            Err(FrseError::RangeOutOfBounds { .. })
+        ));
+        assert!(matches!(
+            export.unpack_ids_u16_range(past_end.clone(), &mut small_u16),
+            Err(FrseError::RangeOutOfBounds { .. })
+        ));
+        assert_eq!(
+            export.unpack_ids_u16_range(0..5, &mut small_u16),
+            Err(FrseError::BufferTooSmall { required: 5 })
+        );
+        assert!(matches!(
+            export.try_for_each_id_chunk(reversed, |_| ControlFlow::<()>::Continue(())),
+            Err(FrseError::RangeOutOfBounds { .. })
+        ));
+        assert!(matches!(
+            export.try_for_each_id_chunk(past_end, |_| ControlFlow::<()>::Continue(())),
+            Err(FrseError::RangeOutOfBounds { .. })
+        ));
+    }
+
+    // u16 LimitExceeded when dictionary_count > 65536 (bit_width = 17).
+    let wide_dict: Vec<[u8; 8]> = (0..65_537u32)
+        .map(|i| {
+            let mixed = i.wrapping_mul(0x9E37_79B9);
+            *format!("{mixed:08x}")
+                .as_bytes()
+                .first_chunk::<8>()
+                .unwrap()
+        })
+        .collect();
+    let mut wide_rows: Vec<&[u8]> = Vec::with_capacity(65_537 * 6);
+    for entry in &wide_dict {
+        wide_rows.extend(std::iter::repeat_n(entry.as_slice(), 6));
+    }
+    let wide_block = codec.encode(&wide_rows).unwrap();
+    let wide_export = wide_block
+        .as_whole_dictionary()
+        .expect("65537 distinct repeated strings encode as WholeDictionary");
+    assert!(wide_export.dictionary_count() > 65_536);
+    let mut out_u8 = [0u8; 4];
+    let mut out_u16 = [0u16; 4];
+    assert!(matches!(
+        wide_export.unpack_ids_u8_range(0..4, &mut out_u8),
+        Err(FrseError::LimitExceeded { .. })
+    ));
+    assert!(matches!(
+        wide_export.unpack_ids_u16_range(0..4, &mut out_u16),
+        Err(FrseError::LimitExceeded { .. })
+    ));
+}
+
 /// Regression test: `decode_row_exact` (on both `FrseBlock` and `FrseBlockRef`) must NEVER modify
 /// any byte past `dst[..len]` even when the caller passes a buffer with >= +64B slack.
 #[test]
@@ -715,7 +1066,7 @@ fn decode_row_exact_never_clobbers_trailing_canary_bytes() {
     for (name, block, expected) in build_diverse_blocks() {
         let wire = block.to_bytes();
         let block_ref =
-            frse::FrseBlockRef::from_bytes_trusted(&wire, &frse::ReadOptions::default()).unwrap();
+            frse::FrseBlockRef::from_bytes_trusted(&wire, &frse::DecodeOptions::default()).unwrap();
         let mat_block = block_ref.as_block().unwrap();
         let num_rows = u32::try_from(expected.len()).unwrap();
         for row_id in [0u32, 1, num_rows / 2, num_rows - 1] {
@@ -777,7 +1128,7 @@ fn decode_row_exact_never_clobbers_trailing_canary_bytes() {
 }
 
 /// Blocks whose total valid uncompressed byte length exceeds `BLOCK_UNCOMPRESSED_BYTES_MAX`
-/// (4 GiB) are cleanly rejected with [`CodecError::LimitExceeded`] without allocating 4 GiB, while
+/// (4 GiB) are cleanly rejected with [`FrseError::LimitExceeded`] without allocating 4 GiB, while
 /// `NULL` rows do not count toward the valid-byte cap.
 #[test]
 fn rejects_inputs_exceeding_4gib_with_limit_exceeded() {
@@ -792,11 +1143,11 @@ fn rejects_inputs_exceeding_4gib_with_limit_exceeded() {
 
     assert!(matches!(
         codec.encode(&rows),
-        Err(CodecError::LimitExceeded { .. })
+        Err(FrseError::LimitExceeded { .. })
     ));
     assert!(matches!(
-        codec.encode_with(frse::EncodeInput::slices(&rows), frse::EncodeOptions::new()),
-        Err(CodecError::LimitExceeded { .. })
+        codec.encode_with(frse::EncodeInput::slices(&rows)),
+        Err(FrseError::LimitExceeded { .. })
     ));
 
     // When only row 0 is valid and the remaining 4096 rows are NULL, total valid bytes is 1 MiB
@@ -804,10 +1155,7 @@ fn rejects_inputs_exceeding_4gib_with_limit_exceeded() {
     let mut validity = vec![0u8; rows.len().div_ceil(8)];
     validity[0] = 1;
     let block = codec
-        .encode_with(
-            frse::EncodeInput::slices(&rows).with_validity(&validity),
-            frse::EncodeOptions::new(),
-        )
+        .encode_with(frse::EncodeInput::slices(&rows).with_validity(&validity))
         .expect("nullable block with 1 MiB valid bytes must succeed");
     assert_eq!(block.row_count() as usize, over_limit_rows);
     assert_eq!(block.null_count() as usize, over_limit_rows - 1);
@@ -844,7 +1192,7 @@ fn decode_indices_leaves_buffers_untouched_when_an_index_is_out_of_bounds() {
             block
                 .decode()
                 .indices(&[0, 2, oob, 1], &mut output, &mut row_offsets),
-            Err(CodecError::Row(RowError::IdOutOfBounds { id: oob }))
+            Err(FrseError::IdOutOfBounds { id: oob })
         );
         assert_eq!(output, b"caller bytes");
         assert_eq!(row_offsets, [7, 8, 9]);
@@ -856,7 +1204,7 @@ fn decode_indices_leaves_buffers_untouched_when_an_index_is_out_of_bounds() {
             block
                 .decode()
                 .indices(&[0, 1, oob], &mut empty_output, &mut empty_offsets),
-            Err(CodecError::Row(RowError::IdOutOfBounds { id: oob }))
+            Err(FrseError::IdOutOfBounds { id: oob })
         );
         assert!(empty_output.is_empty());
         assert!(empty_offsets.is_empty());
@@ -999,9 +1347,9 @@ fn decode_mask_four_quarter_indices_and_dense_predicate_across_layouts() {
                 block
                     .decode()
                     .mask(&short_mask, &mut untouched_data, &mut untouched_offsets),
-                Err(CodecError::Row(RowError::BufferTooSmall {
+                Err(FrseError::BufferTooSmall {
                     required: word_count as u64
-                }))
+                })
             );
             assert_eq!(untouched_data, b"keep");
             assert_eq!(untouched_offsets, [42]);
@@ -1011,9 +1359,9 @@ fn decode_mask_four_quarter_indices_and_dense_predicate_across_layouts() {
                 block
                     .decode()
                     .validity_mask(&short_mask, &mut untouched_validity),
-                Err(CodecError::Row(RowError::BufferTooSmall {
+                Err(FrseError::BufferTooSmall {
                     required: word_count as u64
-                }))
+                })
             );
             assert_eq!(untouched_validity, [0xAA]);
         }
@@ -1077,7 +1425,7 @@ fn decode_range_whole_dictionary_widths_u12_and_pfor_prefix_frames() {
             Some(v) => frse::EncodeInput::slices(&refs).with_validity(v),
             None => frse::EncodeInput::slices(&refs),
         };
-        codec.encode_with(inp, frse::EncodeOptions::new()).unwrap()
+        codec.encode_with(inp).unwrap()
     };
 
     // 1. WholeDictionary: 720 rows (7 vs 8 interior full groups), <=16/<=32/<=64/>64 widths,
@@ -1113,10 +1461,7 @@ fn decode_range_whole_dictionary_widths_u12_and_pfor_prefix_frames() {
             .collect();
         let v = build_validity(&mask);
         let b = codec
-            .encode_with(
-                frse::EncodeInput::slices(&rows).with_validity(&v),
-                frse::EncodeOptions::new(),
-            )
+            .encode_with(frse::EncodeInput::slices(&rows).with_validity(&v))
             .unwrap();
         assert_eq!(b.anchor_mode(), AnchorMode::WholeDictionary, "{name}");
         check_ranges(name, &b, &wd_ranges);

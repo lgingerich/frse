@@ -385,6 +385,18 @@ impl FrseBlock {
         }
         true
     }
+
+    /// Block-level SQL `LIKE` pruning predicate with **zero false negatives**: returns `false`
+    /// only when no non-null row in this block can match `pattern`.
+    #[must_use]
+    pub(in crate::block) fn might_contain_like_impl(&self, pattern: &[u8]) -> bool {
+        super::LikePattern::parse(pattern).might_match(
+            self.valid_count() > 0,
+            |lit| self.might_contain_impl(lit),
+            |lit| self.might_contain_prefix_impl(lit),
+            |lit| self.might_contain_substring_impl(lit),
+        )
+    }
 }
 
 /// Whether no value can lie between `lower` and `upper`: `lower > upper`, or `lower == upper`
@@ -596,7 +608,7 @@ mod tests {
     use std::ops::Bound;
 
     use super::*;
-    use crate::{EncodeInput, EncodeOptions, FrseCodec};
+    use crate::{EncodeInput, FrseCodec};
 
     #[test]
     fn whole_dictionary_and_direct_empty_might_contain_lazy_zone_map() {
@@ -611,15 +623,12 @@ mod tests {
             })
             .collect();
         let block = FrseCodec::default()
-            .encode_with(
-                EncodeInput::slices(&rows).with_validity(&validity),
-                EncodeOptions::default(),
-            )
+            .encode_with(EncodeInput::slices(&rows).with_validity(&validity))
             .expect("encode");
         assert!(matches!(block.data, BlockData::WholeDictionary { .. }));
         assert!(block.zone_map.get().is_none());
 
-        let pruner = block.prune();
+        let pruner = &block;
         for (v, ok) in [
             (b"bravo".as_slice(), true),
             (b"echo", true),
@@ -679,7 +688,7 @@ mod tests {
                 ..
             }
         ));
-        let ep = empty.prune();
+        let ep = &empty;
         assert!(ep.might_contain(b"") && !ep.might_contain(b"a"));
         assert!(ep.might_contain_range(Bound::Included(b""), Bound::Included(b"")));
         assert!(!ep.might_contain_range(Bound::Excluded(b""), Bound::Unbounded));
@@ -726,7 +735,7 @@ mod tests {
             block.anchor_mode(),
             block.residual_mode()
         );
-        let pruner = block.prune();
+        let pruner = &block;
         // Neither lower (`>= "middle"`) nor upper (`< "middlf"`) alone rejects all symbols,
         // because `"zebra..." >= "middle"` and `"alpha..." < "middlf"`. Joint intersection
         // rejects in `O(|S|)` without populating the lazy zone map.
@@ -753,7 +762,7 @@ mod tests {
                 ..
             }
         ));
-        let pruner = block.prune();
+        let pruner = &block;
         assert!(pruner.might_contain_substring(b""));
         assert!(pruner.might_contain_substring(b"bravo"));
         assert!(pruner.might_contain_substring(b"item 00"));
@@ -798,8 +807,7 @@ mod tests {
             );
             block
                 .filter()
-                .ignore_ascii_case()
-                .contains(needle, &mut bm)
+                .contains_ignore_ascii_case(needle, &mut bm)
                 .expect("contains ci");
             assert_eq!(
                 bm,
@@ -831,7 +839,7 @@ mod tests {
         let rows: Vec<&[u8]> = rows_owned.iter().map(String::as_bytes).collect();
         let encoded = FrseCodec::default().encode(&rows).expect("encode");
         let roundtripped =
-            FrseBlock::from_bytes(&encoded.to_bytes(), &crate::ReadOptions::default())
+            FrseBlock::from_bytes(&encoded.to_bytes(), &crate::DecodeOptions::default())
                 .expect("roundtrip");
         check_direct_symbol_present_bytes(&encoded, &rows);
         check_direct_symbol_present_bytes(&roundtripped, &rows);

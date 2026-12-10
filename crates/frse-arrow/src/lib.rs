@@ -24,7 +24,7 @@
 #![warn(missing_docs)]
 
 use std::fmt;
-use std::ops::Range;
+use std::ops::{ControlFlow, Range};
 use std::sync::Arc;
 
 use arrow_array::types::{
@@ -36,10 +36,7 @@ use arrow_array::{
 };
 use arrow_buffer::{BooleanBuffer, Buffer, NullBuffer, OffsetBuffer, ScalarBuffer};
 use arrow_schema::ArrowError;
-use frse::{
-    CodecError, ColumnOffset, EncodeInput, EncodeOptions, FrseBlock, FrseCodec, RowError,
-    WholeDictionaryExport,
-};
+use frse::{EncodeInput, FrseBlock, FrseCodec, FrseError, WholeDictionaryExport};
 
 /// Error returned when converting an [`FrseBlock`] into an Arrow array.
 ///
@@ -51,7 +48,7 @@ use frse::{
 pub enum FrseArrowError {
     /// The FRSE codec rejected the call (for example, a row range out of bounds) or the decoded
     /// size exceeds an Arrow offset width.
-    Codec(CodecError),
+    Codec(FrseError),
     /// Arrow rejected the decoded buffers (for example, non-UTF-8 bytes in a `Utf8` array).
     Arrow(ArrowError),
 }
@@ -74,15 +71,9 @@ impl std::error::Error for FrseArrowError {
     }
 }
 
-impl From<CodecError> for FrseArrowError {
-    fn from(err: CodecError) -> Self {
+impl From<FrseError> for FrseArrowError {
+    fn from(err: FrseError) -> Self {
         Self::Codec(err)
-    }
-}
-
-impl From<RowError> for FrseArrowError {
-    fn from(err: RowError) -> Self {
-        Self::Codec(err.into())
     }
 }
 
@@ -93,90 +84,107 @@ impl From<ArrowError> for FrseArrowError {
 }
 
 mod sealed {
+    use frse::{FrseBlock, FrseCodec, FrseError};
+
     pub trait Sealed {}
     impl Sealed for arrow_array::StringArray {}
     impl Sealed for arrow_array::LargeStringArray {}
     impl Sealed for arrow_array::BinaryArray {}
     impl Sealed for arrow_array::LargeBinaryArray {}
+    impl Sealed for arrow_array::StringViewArray {}
+    impl Sealed for arrow_array::BinaryViewArray {}
     impl Sealed for frse::FrseCodec {}
     impl Sealed for frse::FrseBlock {}
+
+    pub trait ArrowEncodeInput: Sealed {
+        fn encode_with_codec(&self, codec: &FrseCodec) -> Result<FrseBlock, FrseError>;
+    }
 }
 
-/// Sealed trait unifying flat-buffer Arrow string and binary arrays ([`StringArray`],
-/// [`LargeStringArray`], [`BinaryArray`], [`LargeBinaryArray`]) for zero-staging encoding via
-/// [`FrseCodecArrowExt::encode_arrow`].
-pub trait ArrowByteArray: Array + sealed::Sealed {
-    /// Offset element type (`i32` for standard arrays, `i64` for large arrays).
-    type Offset: ColumnOffset;
-
-    /// Contiguous flat values buffer.
-    fn flat_values(&self) -> &[u8];
-
-    /// Monotonic offsets into [`Self::flat_values`], one more than [`Array::len`].
-    fn flat_offsets(&self) -> &[Self::Offset];
-}
+/// Sealed trait unifying Arrow string and binary arrays ([`StringArray`], [`LargeStringArray`],
+/// [`BinaryArray`], [`LargeBinaryArray`], [`StringViewArray`], [`BinaryViewArray`]) for
+/// zero-staging encoding via [`FrseCodecArrowExt::encode_arrow`].
+pub trait ArrowByteArray: Array + sealed::ArrowEncodeInput {}
 
 macro_rules! impl_arrow_byte_array {
-    ($array_type:ty, $offset_type:ty) => {
-        impl ArrowByteArray for $array_type {
-            type Offset = $offset_type;
-
+    ($array_type:ty) => {
+        impl sealed::ArrowEncodeInput for $array_type {
             #[inline]
-            fn flat_values(&self) -> &[u8] {
-                self.value_data()
-            }
-
-            #[inline]
-            fn flat_offsets(&self) -> &[Self::Offset] {
-                self.value_offsets()
+            fn encode_with_codec(&self, codec: &FrseCodec) -> Result<FrseBlock, FrseError> {
+                let mut input = EncodeInput::offsets(self.value_data(), self.value_offsets());
+                if let Some((validity, bit_offset)) =
+                    extract_arrow_validity(self.nulls(), self.len())
+                {
+                    input = input.with_validity_at(validity, bit_offset);
+                }
+                codec.encode_with(input)
             }
         }
+
+        impl ArrowByteArray for $array_type {}
     };
 }
 
-impl_arrow_byte_array!(StringArray, i32);
-impl_arrow_byte_array!(LargeStringArray, i64);
-impl_arrow_byte_array!(BinaryArray, i32);
-impl_arrow_byte_array!(LargeBinaryArray, i64);
+impl_arrow_byte_array!(StringArray);
+impl_arrow_byte_array!(LargeStringArray);
+impl_arrow_byte_array!(BinaryArray);
+impl_arrow_byte_array!(LargeBinaryArray);
+
+macro_rules! impl_arrow_byte_view_array {
+    ($array_type:ty) => {
+        impl sealed::ArrowEncodeInput for $array_type {
+            #[inline]
+            fn encode_with_codec(&self, codec: &FrseCodec) -> Result<FrseBlock, FrseError> {
+                let buffer_slices: Vec<&[u8]> =
+                    self.data_buffers().iter().map(Buffer::as_slice).collect();
+                #[cfg(target_endian = "little")]
+                let raw_views = {
+                    let (chunks, remainder) = self.views().inner().as_slice().as_chunks::<16>();
+                    assert!(
+                        remainder.is_empty(),
+                        "ScalarBuffer<u128> byte length must be a multiple of 16"
+                    );
+                    chunks
+                };
+                #[cfg(not(target_endian = "little"))]
+                let raw_views_owned: Vec<[u8; 16]> =
+                    self.views().iter().map(|view| view.to_le_bytes()).collect();
+                #[cfg(not(target_endian = "little"))]
+                let raw_views = raw_views_owned.as_slice();
+
+                let mut input = EncodeInput::views(raw_views, &buffer_slices);
+                if let Some((validity, bit_offset)) =
+                    extract_arrow_validity(self.nulls(), self.len())
+                {
+                    input = input.with_validity_at(validity, bit_offset);
+                }
+                codec.encode_with(input)
+            }
+        }
+
+        impl ArrowByteArray for $array_type {}
+    };
+}
+
+impl_arrow_byte_view_array!(StringViewArray);
+impl_arrow_byte_view_array!(BinaryViewArray);
 
 /// Extension trait adding direct zero-staging Arrow array encoding to [`FrseCodec`].
 pub trait FrseCodecArrowExt: sealed::Sealed {
-    /// Encode an Arrow [`StringArray`], [`LargeStringArray`], [`BinaryArray`], or
-    /// [`LargeBinaryArray`] directly from its flat values buffer, offsets, and null bitmap
-    /// (including sliced arrays with non-zero `NullBuffer` bit offsets).
+    /// Encode an Arrow [`StringArray`], [`LargeStringArray`], [`BinaryArray`],
+    /// [`LargeBinaryArray`], [`StringViewArray`], or [`BinaryViewArray`] directly from its
+    /// backing buffers and null bitmap (including sliced arrays with non-zero `NullBuffer` bit
+    /// offsets).
     ///
     /// # Errors
-    /// Returns [`CodecError`] if the array exceeds block limits (`> 4 GiB`) or has invalid
-    /// offsets.
-    fn encode_arrow<A: ArrowByteArray>(&self, array: &A) -> Result<FrseBlock, CodecError> {
-        self.encode_arrow_with_options(array, EncodeOptions::new())
-    }
-
-    /// [`Self::encode_arrow`] with an optional external
-    /// [`SeedDictionary`](frse::SeedDictionary) and [`CodecScratch`](frse::CodecScratch)
-    /// ([`EncodeOptions`]).
-    ///
-    /// # Errors
-    /// Returns [`CodecError`] if the array exceeds block limits (`> 4 GiB`) or has invalid
-    /// offsets.
-    fn encode_arrow_with_options<A: ArrowByteArray>(
-        &self,
-        array: &A,
-        options: EncodeOptions<'_>,
-    ) -> Result<FrseBlock, CodecError>;
+    /// Returns [`FrseError`] if the array exceeds block limits (`> 4 GiB`) or has invalid
+    /// offsets or views.
+    fn encode_arrow<A: ArrowByteArray>(&self, array: &A) -> Result<FrseBlock, FrseError>;
 }
 
 impl FrseCodecArrowExt for FrseCodec {
-    fn encode_arrow_with_options<A: ArrowByteArray>(
-        &self,
-        array: &A,
-        options: EncodeOptions<'_>,
-    ) -> Result<FrseBlock, CodecError> {
-        let mut input = EncodeInput::offsets(array.flat_values(), array.flat_offsets());
-        if let Some((validity, bit_offset)) = extract_arrow_validity(array.nulls(), array.len()) {
-            input = input.with_validity_at(validity, bit_offset);
-        }
-        self.encode_with(input, options)
+    fn encode_arrow<A: ArrowByteArray>(&self, array: &A) -> Result<FrseBlock, FrseError> {
+        array.encode_with_codec(self)
     }
 }
 
@@ -186,7 +194,7 @@ pub trait FrseBlockArrowExt: sealed::Sealed {
     /// Decode the block into an Arrow [`StringArray`] (`Utf8`), validating UTF-8 safely.
     ///
     /// # Errors
-    /// Returns [`FrseArrowError::Codec`] wrapping [`CodecError::OffsetOverflow`] if uncompressed
+    /// Returns [`FrseArrowError::Codec`] wrapping [`FrseError::OffsetOverflow`] if uncompressed
     /// size exceeds `i32::MAX`, or [`FrseArrowError::Arrow`] if decoded bytes are not valid UTF-8.
     fn to_string_array(&self) -> Result<StringArray, FrseArrowError>;
 
@@ -199,7 +207,7 @@ pub trait FrseBlockArrowExt: sealed::Sealed {
     /// Decode the block into an Arrow [`BinaryArray`].
     ///
     /// # Errors
-    /// Returns [`FrseArrowError::Codec`] wrapping [`CodecError::OffsetOverflow`] if uncompressed
+    /// Returns [`FrseArrowError::Codec`] wrapping [`FrseError::OffsetOverflow`] if uncompressed
     /// size exceeds `i32::MAX`, or [`FrseArrowError::Arrow`] if Arrow rejects the buffers.
     fn to_binary_array(&self) -> Result<BinaryArray, FrseArrowError>;
 
@@ -217,7 +225,7 @@ pub trait FrseBlockArrowExt: sealed::Sealed {
     /// decoded byte buffer.
     ///
     /// # Errors
-    /// Returns [`FrseArrowError::Codec`] wrapping [`CodecError::OffsetOverflow`] if the backing
+    /// Returns [`FrseArrowError::Codec`] wrapping [`FrseError::OffsetOverflow`] if the backing
     /// buffer exceeds `i32::MAX`, or [`FrseArrowError::Arrow`] if decoded bytes are not valid
     /// UTF-8.
     fn to_string_view_array(&self) -> Result<StringViewArray, FrseArrowError>;
@@ -225,7 +233,7 @@ pub trait FrseBlockArrowExt: sealed::Sealed {
     /// Decode the block into an Arrow [`BinaryViewArray`].
     ///
     /// # Errors
-    /// Returns [`FrseArrowError::Codec`] wrapping [`CodecError::OffsetOverflow`] if the backing
+    /// Returns [`FrseArrowError::Codec`] wrapping [`FrseError::OffsetOverflow`] if the backing
     /// buffer exceeds `i32::MAX`, or [`FrseArrowError::Arrow`] if Arrow rejects the views.
     fn to_binary_view_array(&self) -> Result<BinaryViewArray, FrseArrowError>;
 
@@ -235,7 +243,7 @@ pub trait FrseBlockArrowExt: sealed::Sealed {
     /// Returns `Ok(None)` if the block does not use [`frse::AnchorMode::WholeDictionary`].
     ///
     /// # Errors
-    /// Returns [`FrseArrowError::Codec`] wrapping [`CodecError::OffsetOverflow`] if dictionary
+    /// Returns [`FrseArrowError::Codec`] wrapping [`FrseError::OffsetOverflow`] if dictionary
     /// bytes exceed `i32::MAX`, or [`FrseArrowError::Arrow`] if dictionary values are not valid
     /// UTF-8.
     fn to_dictionary_array(&self) -> Result<Option<DictionaryArray<UInt32Type>>, FrseArrowError>;
@@ -243,8 +251,8 @@ pub trait FrseBlockArrowExt: sealed::Sealed {
     /// Decode a contiguous row `range` (e.g. 1024/2048-row batch) into an Arrow [`StringArray`].
     ///
     /// # Errors
-    /// Returns [`FrseArrowError::Codec`] wrapping [`CodecError::Row`] or
-    /// [`CodecError::OffsetOverflow`], or [`FrseArrowError::Arrow`] (invalid UTF-8).
+    /// Returns [`FrseArrowError::Codec`] wrapping [`FrseError`] or
+    /// [`FrseError::OffsetOverflow`], or [`FrseArrowError::Arrow`] (invalid UTF-8).
     fn range_to_string_array(&self, range: Range<u32>) -> Result<StringArray, FrseArrowError>;
 
     /// Decode a contiguous row `range` into an Arrow [`StringViewArray`]. For `WholeDictionary`,
@@ -253,8 +261,8 @@ pub trait FrseBlockArrowExt: sealed::Sealed {
     /// expanded. For other layouts, UTF-8 is validated once over the decoded byte buffer.
     ///
     /// # Errors
-    /// Returns [`FrseArrowError::Codec`] wrapping [`CodecError::Row`] or
-    /// [`CodecError::OffsetOverflow`], or [`FrseArrowError::Arrow`] (invalid UTF-8).
+    /// Returns [`FrseArrowError::Codec`] wrapping [`FrseError`] or
+    /// [`FrseError::OffsetOverflow`], or [`FrseArrowError::Arrow`] (invalid UTF-8).
     fn range_to_string_view_array(
         &self,
         range: Range<u32>,
@@ -263,8 +271,8 @@ pub trait FrseBlockArrowExt: sealed::Sealed {
     /// Vectorized late materialization (`take`) of `indices` into an Arrow [`StringArray`].
     ///
     /// # Errors
-    /// Returns [`FrseArrowError::Codec`] wrapping [`CodecError::Row`] or
-    /// [`CodecError::OffsetOverflow`], or [`FrseArrowError::Arrow`] (invalid UTF-8).
+    /// Returns [`FrseArrowError::Codec`] wrapping [`FrseError`] or
+    /// [`FrseError::OffsetOverflow`], or [`FrseArrowError::Arrow`] (invalid UTF-8).
     fn take_to_string_array(&self, indices: &[u32]) -> Result<StringArray, FrseArrowError>;
 
     /// Vectorized late materialization (`take`) of `indices` into an Arrow [`StringViewArray`].
@@ -274,8 +282,8 @@ pub trait FrseBlockArrowExt: sealed::Sealed {
     /// over the decoded byte buffer.
     ///
     /// # Errors
-    /// Returns [`FrseArrowError::Codec`] wrapping [`CodecError::Row`] or
-    /// [`CodecError::OffsetOverflow`], or [`FrseArrowError::Arrow`] (invalid UTF-8).
+    /// Returns [`FrseArrowError::Codec`] wrapping [`FrseError`] or
+    /// [`FrseError::OffsetOverflow`], or [`FrseArrowError::Arrow`] (invalid UTF-8).
     fn take_to_string_view_array(&self, indices: &[u32])
     -> Result<StringViewArray, FrseArrowError>;
 
@@ -286,9 +294,9 @@ pub trait FrseBlockArrowExt: sealed::Sealed {
     /// Bits past `self.row_count()` and trailing words past `ceil(row_count / 64)` are ignored.
     ///
     /// # Errors
-    /// Returns [`FrseArrowError::Codec`] wrapping [`CodecError::Row`]
-    /// ([`RowError::BufferTooSmall`]) if `mask` has fewer than `ceil(row_count / 64)` words, or
-    /// [`CodecError::OffsetOverflow`] if decoded bytes exceed `i32::MAX`.
+    /// Returns [`FrseArrowError::Codec`] wrapping [`FrseError`]
+    /// ([`FrseError::BufferTooSmall`]) if `mask` has fewer than `ceil(row_count / 64)` words, or
+    /// [`FrseError::OffsetOverflow`] if decoded bytes exceed `i32::MAX`.
     fn mask_to_binary_array(&self, mask: &[u64]) -> Result<BinaryArray, FrseArrowError>;
 
     /// Bitmap-native late materialization of rows selected by a 64-bit LSB-first `mask` into an
@@ -298,8 +306,8 @@ pub trait FrseBlockArrowExt: sealed::Sealed {
     /// Bits past `self.row_count()` and trailing words past `ceil(row_count / 64)` are ignored.
     ///
     /// # Errors
-    /// Returns [`FrseArrowError::Codec`] wrapping [`CodecError::Row`]
-    /// ([`RowError::BufferTooSmall`]) or [`CodecError::OffsetOverflow`], or
+    /// Returns [`FrseArrowError::Codec`] wrapping [`FrseError`]
+    /// ([`FrseError::BufferTooSmall`]) or [`FrseError::OffsetOverflow`], or
     /// [`FrseArrowError::Arrow`] if decoded bytes are not valid UTF-8.
     fn mask_to_string_array(&self, mask: &[u64]) -> Result<StringArray, FrseArrowError>;
 
@@ -310,8 +318,8 @@ pub trait FrseBlockArrowExt: sealed::Sealed {
     /// Bits past `self.row_count()` and trailing words past `ceil(row_count / 64)` are ignored.
     ///
     /// # Errors
-    /// Returns [`FrseArrowError::Codec`] wrapping [`CodecError::Row`]
-    /// ([`RowError::BufferTooSmall`]) or [`CodecError::OffsetOverflow`].
+    /// Returns [`FrseArrowError::Codec`] wrapping [`FrseError`]
+    /// ([`FrseError::BufferTooSmall`]) or [`FrseError::OffsetOverflow`].
     fn mask_to_binary_view_array(&self, mask: &[u64]) -> Result<BinaryViewArray, FrseArrowError>;
 
     /// Bitmap-native late materialization of rows selected by a 64-bit LSB-first `mask` into an
@@ -321,8 +329,8 @@ pub trait FrseBlockArrowExt: sealed::Sealed {
     /// Bits past `self.row_count()` and trailing words past `ceil(row_count / 64)` are ignored.
     ///
     /// # Errors
-    /// Returns [`FrseArrowError::Codec`] wrapping [`CodecError::Row`]
-    /// ([`RowError::BufferTooSmall`]) or [`CodecError::OffsetOverflow`], or
+    /// Returns [`FrseArrowError::Codec`] wrapping [`FrseError`]
+    /// ([`FrseError::BufferTooSmall`]) or [`FrseError::OffsetOverflow`], or
     /// [`FrseArrowError::Arrow`] if decoded bytes are not valid UTF-8.
     fn mask_to_string_view_array(&self, mask: &[u64]) -> Result<StringViewArray, FrseArrowError>;
 }
@@ -403,7 +411,7 @@ impl FrseBlockArrowExt for FrseBlock {
         // `whole_dictionary_range_views` and the zero-payload path index the range directly, so
         // check bounds first.
         if range.start > range.end || range.end > self.row_count() {
-            return Err(RowError::RangeOutOfBounds {
+            return Err(FrseError::RangeOutOfBounds {
                 start: range.start,
                 end: range.end,
             }
@@ -454,7 +462,7 @@ impl FrseBlockArrowExt for FrseBlock {
         let (raw_views, buffers) = if is_zero_payload(self) {
             for &row_id in indices {
                 if row_id >= self.row_count() {
-                    return Err(RowError::IdOutOfBounds { id: row_id }.into());
+                    return Err(FrseError::IdOutOfBounds { id: row_id }.into());
                 }
             }
             (vec![0u128; indices.len()], Vec::new())
@@ -642,7 +650,7 @@ const fn word_tail_mask(count: usize) -> u64 {
 fn validate_and_count_mask(mask: &[u64], row_count: usize) -> Result<usize, FrseArrowError> {
     let word_count = row_count.div_ceil(BITMAP_WORD_BITS);
     if mask.len() < word_count {
-        return Err(RowError::BufferTooSmall {
+        return Err(FrseError::BufferTooSmall {
             required: word_count as u64,
         }
         .into());
@@ -792,7 +800,7 @@ fn dictionary_view_parts<const VALIDATE_UTF8: bool>(
         return Ok((views, Vec::new()));
     }
     if dictionary_bytes.len() > i32::MAX as usize {
-        return Err(CodecError::OffsetOverflow {
+        return Err(FrseError::OffsetOverflow {
             detail: "Arrow ByteView dictionary buffer exceeds i32::MAX",
         }
         .into());
@@ -905,7 +913,7 @@ fn push_compacted_dictionary_view<const VALIDATE_UTF8: bool>(
         .checked_add(bytes.len())
         .is_none_or(|len| len > i32::MAX as usize)
     {
-        return Err(CodecError::OffsetOverflow {
+        return Err(FrseError::OffsetOverflow {
             detail: "Arrow ByteView buffer exceeds i32::MAX",
         }
         .into());
@@ -929,23 +937,15 @@ fn for_each_dictionary_id_in_range(
     range: Range<u32>,
     mut visit: impl FnMut(u32) -> Result<(), FrseArrowError>,
 ) -> Result<(), FrseArrowError> {
-    let mut id_chunk = [0u32; 1024];
-    let mut row_offset = range.start;
-    while row_offset < range.end {
-        // Align the first chunk to a 64-row mini-block boundary so every subsequent chunk starts
-        // at lane 0 and unpacks full groups directly into `id_chunk`.
-        let next_boundary = if (row_offset & 63) != 0 {
-            (row_offset & !63).saturating_add(64)
-        } else {
-            row_offset.saturating_add(1024)
-        };
-        let chunk_end = next_boundary.min(range.end);
-        let chunk_len = (chunk_end - row_offset) as usize;
-        export.unpack_ids_range(row_offset..chunk_end, &mut id_chunk[..chunk_len])?;
-        for &dictionary_id in &id_chunk[..chunk_len] {
-            visit(dictionary_id)?;
+    if let ControlFlow::Break(err) = export.try_for_each_id_chunk(range, |id_chunk| {
+        for &dictionary_id in id_chunk {
+            if let Err(err) = visit(dictionary_id) {
+                return ControlFlow::Break(err);
+            }
         }
-        row_offset = chunk_end;
+        ControlFlow::Continue(())
+    })? {
+        return Err(err);
     }
     Ok(())
 }
@@ -983,25 +983,15 @@ impl DictionaryIdSource for DictionaryIdRange<'_> {
         dictionary_views: &[u128],
         raw_views: &mut Vec<u128>,
     ) -> Result<(), FrseArrowError> {
-        let mut id_chunk = [0u32; 1024];
-        let mut row_offset = self.range.start;
-        while row_offset < self.range.end {
-            let next_boundary = if (row_offset & 63) != 0 {
-                (row_offset & !63).saturating_add(64)
-            } else {
-                row_offset.saturating_add(1024)
-            };
-            let chunk_end = next_boundary.min(self.range.end);
-            let chunk_len = (chunk_end - row_offset) as usize;
-            self.export
-                .unpack_ids_range(row_offset..chunk_end, &mut id_chunk[..chunk_len])?;
-            raw_views.extend(
-                id_chunk[..chunk_len]
-                    .iter()
-                    .map(|&dictionary_id| dictionary_views[dictionary_id as usize]),
-            );
-            row_offset = chunk_end;
-        }
+        let ControlFlow::Continue(()) =
+            self.export.try_for_each_id_chunk(self.range, |id_chunk| {
+                raw_views.extend(
+                    id_chunk
+                        .iter()
+                        .map(|&dictionary_id| dictionary_views[dictionary_id as usize]),
+                );
+                ControlFlow::<std::convert::Infallible>::Continue(())
+            })?;
         Ok(())
     }
 }
@@ -1189,7 +1179,7 @@ fn flat_views<const VALIDATE_UTF8: bool>(
         return Ok((raw_views, Vec::new()));
     }
     if data.len() > i32::MAX as usize {
-        return Err(CodecError::OffsetOverflow {
+        return Err(FrseError::OffsetOverflow {
             detail: "Arrow ByteView buffer exceeds i32::MAX",
         }
         .into());
@@ -1217,8 +1207,8 @@ fn extract_arrow_validity(nulls: Option<&NullBuffer>, len: usize) -> Option<(&[u
 /// bitmap, moved into the Arrow buffer, and reports whether any of them is NULL.
 fn exported_nulls(
     len: usize,
-    copy_validity: impl FnOnce(&mut Vec<u8>) -> Result<bool, CodecError>,
-) -> Result<Option<NullBuffer>, CodecError> {
+    copy_validity: impl FnOnce(&mut Vec<u8>) -> Result<bool, FrseError>,
+) -> Result<Option<NullBuffer>, FrseError> {
     let mut validity_bytes = Vec::new();
     let has_nulls = copy_validity(&mut validity_bytes)?;
     Ok(has_nulls.then(|| arrow_nulls(Buffer::from_vec(validity_bytes), len)))
@@ -1246,22 +1236,22 @@ trait ArrowByteOffset: OffsetSizeTrait {
     fn check_total_bytes(
         total_raw_bytes: u32,
         overflow_detail: &'static str,
-    ) -> Result<(), CodecError>;
+    ) -> Result<(), FrseError>;
 
     fn from_u32_offsets(
         byte_offsets: Vec<u32>,
         data_len: usize,
         overflow_detail: &'static str,
-    ) -> Result<OffsetBuffer<Self>, CodecError>;
+    ) -> Result<OffsetBuffer<Self>, FrseError>;
 }
 
 impl ArrowByteOffset for i32 {
     fn check_total_bytes(
         total_raw_bytes: u32,
         overflow_detail: &'static str,
-    ) -> Result<(), CodecError> {
+    ) -> Result<(), FrseError> {
         if total_raw_bytes as usize > i32::MAX as usize {
-            return Err(CodecError::OffsetOverflow {
+            return Err(FrseError::OffsetOverflow {
                 detail: overflow_detail,
             });
         }
@@ -1272,7 +1262,7 @@ impl ArrowByteOffset for i32 {
         byte_offsets: Vec<u32>,
         data_len: usize,
         overflow_detail: &'static str,
-    ) -> Result<OffsetBuffer<Self>, CodecError> {
+    ) -> Result<OffsetBuffer<Self>, FrseError> {
         u32_offsets_to_i32_owned(byte_offsets, data_len, overflow_detail)
     }
 }
@@ -1281,7 +1271,7 @@ impl ArrowByteOffset for i64 {
     fn check_total_bytes(
         _total_raw_bytes: u32,
         _overflow_detail: &'static str,
-    ) -> Result<(), CodecError> {
+    ) -> Result<(), FrseError> {
         Ok(())
     }
 
@@ -1289,7 +1279,7 @@ impl ArrowByteOffset for i64 {
         byte_offsets: Vec<u32>,
         data_len: usize,
         _overflow_detail: &'static str,
-    ) -> Result<OffsetBuffer<Self>, CodecError> {
+    ) -> Result<OffsetBuffer<Self>, FrseError> {
         Ok(u32_offsets_to_i64(&byte_offsets, data_len))
     }
 }
@@ -1387,7 +1377,7 @@ fn u32_offsets_to_i32_owned(
     byte_offsets: Vec<u32>,
     data_len: usize,
     overflow_detail: &'static str,
-) -> Result<OffsetBuffer<i32>, CodecError> {
+) -> Result<OffsetBuffer<i32>, FrseError> {
     // The `data_len <= i32::MAX` check below bounds every offset only if the offsets start at 0
     // and end at `data_len`, which the decoder guarantees.
     assert_eq!(
@@ -1401,7 +1391,7 @@ fn u32_offsets_to_i32_owned(
         "decoded offsets end at the decoded byte length"
     );
     if data_len > i32::MAX as usize {
-        return Err(CodecError::OffsetOverflow {
+        return Err(FrseError::OffsetOverflow {
             detail: overflow_detail,
         });
     }
@@ -1416,9 +1406,9 @@ fn u32_offsets_to_i32_slice(
     byte_offsets: &[u32],
     data_len: usize,
     overflow_detail: &'static str,
-) -> Result<OffsetBuffer<i32>, CodecError> {
+) -> Result<OffsetBuffer<i32>, FrseError> {
     if data_len > i32::MAX as usize {
-        return Err(CodecError::OffsetOverflow {
+        return Err(FrseError::OffsetOverflow {
             detail: overflow_detail,
         });
     }
@@ -1447,7 +1437,7 @@ fn u32_offsets_to_i64(byte_offsets: &[u32], data_len: usize) -> OffsetBuffer<i64
 mod tests {
     use arrow_array::cast::AsArray;
     use arrow_schema::ArrowError;
-    use frse::{AnchorMode, CodecScratch, EncodeOptions};
+    use frse::AnchorMode;
 
     use super::*;
 
@@ -1553,11 +1543,50 @@ mod tests {
         let binary_views = binary_block.to_binary_view_array().unwrap();
         assert!(binary_views.iter().eq(binary_values.iter().copied()));
 
-        let large_binary_input = LargeBinaryArray::from(binary_values);
+        let large_binary_input = LargeBinaryArray::from(binary_values.clone());
         let large_binary_block = codec.encode_arrow(&large_binary_input).unwrap();
         assert_eq!(
             large_binary_block.to_large_binary_array().unwrap(),
             large_binary_input
+        );
+
+        let binary_view_input = BinaryViewArray::from(binary_values.clone());
+        let binary_view_block = codec.encode_arrow(&binary_view_input).unwrap();
+        assert_eq!(
+            binary_view_block.to_bytes(),
+            binary_block.to_bytes(),
+            "BinaryViewArray encode_arrow must match BinaryArray bit-for-bit"
+        );
+        assert!(
+            binary_view_block
+                .to_binary_view_array()
+                .unwrap()
+                .iter()
+                .eq(binary_values.iter().copied())
+        );
+
+        // StringViewArray (full and sliced with unaligned null offset) roundtrip.
+        let base_values = sample_nullable_strings();
+        let full_views = StringViewArray::from(base_values.clone());
+        let full_strings = StringArray::from(base_values.clone());
+        assert_eq!(
+            codec.encode_arrow(&full_views).unwrap().to_bytes(),
+            codec.encode_arrow(&full_strings).unwrap().to_bytes(),
+            "StringViewArray encode_arrow must match StringArray bit-for-bit"
+        );
+        let sliced_views = full_views.slice(5, 100);
+        let sliced_strings = full_strings.slice(5, 100);
+        let sliced_block = codec.encode_arrow(&sliced_views).unwrap();
+        assert_eq!(
+            sliced_block.to_bytes(),
+            codec.encode_arrow(&sliced_strings).unwrap().to_bytes(),
+            "sliced StringViewArray encode_arrow must match sliced StringArray bit-for-bit"
+        );
+        let expected_sliced: Vec<Option<&str>> =
+            base_values[5..105].iter().map(Option::as_deref).collect();
+        assert_string_views_match(
+            &sliced_block.to_string_view_array().unwrap(),
+            &expected_sliced,
         );
     }
 
@@ -1673,13 +1702,10 @@ mod tests {
     #[test]
     fn empty_all_null_inline_cutoff_and_bounds_transitions() {
         let codec = FrseCodec::default();
-        let mut scratch = CodecScratch::new();
 
         // Empty array (0 rows) and empty range/take.
         let empty = StringArray::from(Vec::<Option<&str>>::new());
-        let empty_block = codec
-            .encode_arrow_with_options(&empty, EncodeOptions::new().with_scratch(&mut scratch))
-            .unwrap();
+        let empty_block = codec.encode_arrow(&empty).unwrap();
         assert_eq!(empty_block.to_string_array().unwrap().len(), 0);
         assert_eq!(empty_block.to_large_string_array().unwrap().len(), 0);
         assert_eq!(empty_block.to_binary_array().unwrap().len(), 0);
@@ -1722,7 +1748,7 @@ mod tests {
             .expect_err("index at row_count must be rejected");
         assert!(matches!(
             err,
-            FrseArrowError::Codec(CodecError::Row(RowError::IdOutOfBounds { id: 64 }))
+            FrseArrowError::Codec(FrseError::IdOutOfBounds { id: 64 })
         ));
     }
 
@@ -1900,7 +1926,7 @@ mod tests {
         let oob = big_b.row_count();
         assert!(matches!(
             big_b.take_to_string_view_array(&[0, oob]),
-            Err(FrseArrowError::Codec(CodecError::Row(RowError::IdOutOfBounds { id }))) if id == oob
+            Err(FrseArrowError::Codec(FrseError::IdOutOfBounds { id })) if id == oob
         ));
     }
 
@@ -1939,19 +1965,15 @@ mod tests {
             );
             assert!(matches!(
                 blk.range_to_string_array(0..n + 1),
-                Err(FrseArrowError::Codec(CodecError::Row(
-                    RowError::RangeOutOfBounds { .. }
-                )))
+                Err(FrseArrowError::Codec(FrseError::RangeOutOfBounds { .. }))
             ));
             assert!(matches!(
                 blk.range_to_string_view_array(Range { start: 10, end: 5 }),
-                Err(FrseArrowError::Codec(CodecError::Row(
-                    RowError::RangeOutOfBounds { .. }
-                )))
+                Err(FrseArrowError::Codec(FrseError::RangeOutOfBounds { .. }))
             ));
             assert!(matches!(
                 blk.take_to_string_array(&[0, n]),
-                Err(FrseArrowError::Codec(CodecError::Row(RowError::IdOutOfBounds { id }))) if id == n
+                Err(FrseArrowError::Codec(FrseError::IdOutOfBounds { id })) if id == n
             ));
         }
     }
@@ -2070,7 +2092,7 @@ mod tests {
             "{label}"
         );
         let wire = encoded.to_bytes();
-        let block = FrseBlock::from_bytes(&wire, &frse::ReadOptions::new()).unwrap();
+        let block = FrseBlock::from_bytes(&wire, &frse::DecodeOptions::new()).unwrap();
         assert_eq!(block.anchor_mode(), AnchorMode::Direct, "{label}");
         assert_eq!(block.total_raw_bytes(), 0, "{label}");
 
@@ -2217,9 +2239,9 @@ mod tests {
             ] {
                 assert!(matches!(
                     short_res,
-                    Err(FrseArrowError::Codec(CodecError::Row(
-                        RowError::BufferTooSmall { required: 4 }
-                    )))
+                    Err(FrseArrowError::Codec(FrseError::BufferTooSmall {
+                        required: 4
+                    }))
                 ));
             }
             for mask in &masks {

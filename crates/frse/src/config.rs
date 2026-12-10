@@ -2,7 +2,7 @@
 
 use std::ops::RangeInclusive;
 
-use crate::errors::CodecError;
+use crate::errors::FrseError;
 
 /// Maximum number of rows permitted in a single [`FrseBlock`](crate::FrseBlock) (`u32::MAX`).
 ///
@@ -40,7 +40,7 @@ pub(crate) const DECODE_BUFFER_PADDING: u32 = 64;
 ///     .with_checksum(true);
 /// assert_eq!(config.symbols_max(), 1024);
 /// assert!(CodecConfig::default().with_symbols_max(100).is_err());
-/// # Ok::<(), frse::CodecError>(())
+/// # Ok::<(), frse::FrseError>(())
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CodecConfig {
@@ -80,11 +80,11 @@ impl CodecConfig {
     /// Set the maximum symbol dictionary capacity.
     ///
     /// # Errors
-    /// Returns [`CodecError::InvalidConfig`] if `symbols_max` is outside
+    /// Returns [`FrseError::InvalidConfig`] if `symbols_max` is outside
     /// [`Self::SYMBOLS_MAX_RANGE`].
-    pub fn with_symbols_max(mut self, symbols_max: u16) -> Result<Self, CodecError> {
+    pub fn with_symbols_max(mut self, symbols_max: u16) -> Result<Self, FrseError> {
         if !Self::SYMBOLS_MAX_RANGE.contains(&symbols_max) {
-            return Err(CodecError::InvalidConfig {
+            return Err(FrseError::InvalidConfig {
                 field: "symbols_max",
                 min: u32::from(*Self::SYMBOLS_MAX_RANGE.start()),
                 max: u32::from(*Self::SYMBOLS_MAX_RANGE.end()),
@@ -98,11 +98,11 @@ impl CodecConfig {
     /// Set the number of pair-merge training rounds.
     ///
     /// # Errors
-    /// Returns [`CodecError::InvalidConfig`] if `train_rounds` is outside
+    /// Returns [`FrseError::InvalidConfig`] if `train_rounds` is outside
     /// [`Self::TRAIN_ROUNDS_RANGE`].
-    pub fn with_train_rounds(mut self, train_rounds: u8) -> Result<Self, CodecError> {
+    pub fn with_train_rounds(mut self, train_rounds: u8) -> Result<Self, FrseError> {
         if !Self::TRAIN_ROUNDS_RANGE.contains(&train_rounds) {
-            return Err(CodecError::InvalidConfig {
+            return Err(FrseError::InvalidConfig {
                 field: "train_rounds",
                 min: u32::from(*Self::TRAIN_ROUNDS_RANGE.start()),
                 max: u32::from(*Self::TRAIN_ROUNDS_RANGE.end()),
@@ -314,9 +314,7 @@ const _: () = assert!(TRAIN_ROUNDS_DEFAULT <= *CodecConfig::TRAIN_ROUNDS_RANGE.e
 
 #[cfg(test)]
 mod tests {
-    use crate::{
-        AnchorMode, CodecConfig, ColumnEncoder, EncodeInput, EncodeOptions, FrseCodec, ReadOptions,
-    };
+    use crate::{AnchorMode, CodecConfig, DecodeOptions, EncodeInput, FrseCodec};
 
     #[test]
     fn with_whole_dictionary_false_never_emits_whole_dictionary() {
@@ -325,7 +323,6 @@ mod tests {
         assert!(CodecConfig::default().whole_dictionary());
 
         let codec = FrseCodec::with_config(config);
-        let mut column = ColumnEncoder::with_codec(codec);
 
         let constant: Vec<&[u8]> = vec![b"CONSTANT_VALUE_0001"; 256];
         let enums: Vec<&[u8]> = (0..512)
@@ -338,22 +335,17 @@ mod tests {
             .collect();
 
         for rows in [&constant, &enums] {
-            for block in [
-                codec.encode(rows).expect("stateless encode"),
-                column.encode(rows).expect("column encode"),
-                column.encode(rows).expect("column encode hinted"),
-            ] {
-                assert_ne!(block.anchor_mode(), AnchorMode::WholeDictionary);
-                let decoded =
-                    crate::FrseBlock::from_bytes(&block.to_bytes(), &ReadOptions::new()).unwrap();
-                let (mut data, mut offsets) = (Vec::new(), Vec::new());
-                decoded.decode().all(&mut data, &mut offsets);
-                for (i, &expected) in rows.iter().enumerate() {
-                    assert_eq!(
-                        &data[offsets[i] as usize..offsets[i + 1] as usize],
-                        expected
-                    );
-                }
+            let block = codec.encode(rows).expect("stateless encode");
+            assert_ne!(block.anchor_mode(), AnchorMode::WholeDictionary);
+            let decoded =
+                crate::FrseBlock::from_bytes(&block.to_bytes(), &DecodeOptions::new()).unwrap();
+            let (mut data, mut offsets) = (Vec::new(), Vec::new());
+            decoded.decode().all(&mut data, &mut offsets);
+            for (i, &expected) in rows.iter().enumerate() {
+                assert_eq!(
+                    &data[offsets[i] as usize..offsets[i + 1] as usize],
+                    expected
+                );
             }
         }
 
@@ -361,10 +353,7 @@ mod tests {
         let empty_rows: Vec<&[u8]> = vec![b""; 64];
         let all_null_validity = [0u8; 8];
         let null_block = codec
-            .encode_with(
-                EncodeInput::slices(&empty_rows).with_validity(&all_null_validity),
-                EncodeOptions::new(),
-            )
+            .encode_with(EncodeInput::slices(&empty_rows).with_validity(&all_null_validity))
             .expect("all-null encode");
         assert_ne!(null_block.anchor_mode(), AnchorMode::WholeDictionary);
         assert_eq!(null_block.null_count(), 64);

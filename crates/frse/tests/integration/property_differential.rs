@@ -1,4 +1,4 @@
-use frse::{FrseBlock, FrseBlockRef, FrseCodec, ReadOptions, SeedDictionary};
+use frse::{DecodeOptions, FrseBlock, FrseBlockRef, FrseCodec};
 use proptest::prelude::*;
 
 fn build_validity(mask: &[bool]) -> Vec<u8> {
@@ -115,20 +115,18 @@ proptest! {
         if has_any_null {
             input = input.with_validity(validity_bytes.as_slice());
         }
-        let block = codec
-            .encode_with(input, frse::EncodeOptions::new())
-            .unwrap();
+        let block = codec.encode_with(input).unwrap();
 
         // 1. Wire roundtrip + exact accounting + framing + FrseBlockRef parity.
         let wire = block.to_bytes();
         prop_assert_eq!(block.compressed_bytes(), wire.len() as u64);
-        let roundtrip = FrseBlock::from_bytes(&wire, &ReadOptions::default()).unwrap();
+        let roundtrip = FrseBlock::from_bytes(&wire, &DecodeOptions::default()).unwrap();
         prop_assert_eq!(roundtrip.to_bytes(), wire.as_slice());
 
         let block_ref = if checksum {
-            FrseBlockRef::from_bytes_checksummed(&wire, &ReadOptions::default()).unwrap()
+            FrseBlockRef::from_bytes_checksummed(&wire, &DecodeOptions::default()).unwrap()
         } else {
-            FrseBlockRef::from_bytes_trusted(&wire, &ReadOptions::default()).unwrap()
+            FrseBlockRef::from_bytes_trusted(&wire, &DecodeOptions::default()).unwrap()
         };
         prop_assert_eq!(block_ref.row_count() as usize, column.len());
         prop_assert_eq!(
@@ -212,10 +210,10 @@ proptest! {
         // 3. Zone-map / pruning zero-false-negative invariant.
         let true_min = column.iter().filter_map(Option::as_deref).min();
         let true_max = column.iter().filter_map(Option::as_deref).max();
-        prop_assert_eq!(roundtrip.prune().value_min(), true_min);
-        prop_assert_eq!(roundtrip.prune().value_max(), true_max);
+        prop_assert_eq!(roundtrip.value_min(), true_min);
+        prop_assert_eq!(roundtrip.value_max(), true_max);
         for row in column.iter().filter_map(Option::as_deref) {
-            prop_assert!(roundtrip.prune().might_contain(row));
+            prop_assert!(roundtrip.might_contain(row));
             prop_assert!(block_ref.might_contain(row));
             prop_assert!(block_ref.might_contain_prefix(&row[..row.len() / 2]));
             prop_assert!(block_ref.might_contain_substring(&row[row.len() / 2..]));
@@ -323,9 +321,8 @@ proptest! {
     /// Arbitrary untrusted bytes must NEVER panic in any deserialization entry point.
     #[test]
     fn arbitrary_untrusted_bytes_never_panic(data in prop::collection::vec(any::<u8>(), 0..512)) {
-        let _ = FrseBlock::from_bytes(&data, &ReadOptions::default());
-        let _ = FrseBlockRef::from_bytes_trusted(&data, &ReadOptions::default());
-        let _ = FrseBlockRef::from_bytes_checksummed(&data, &ReadOptions::default());
-        let _ = SeedDictionary::from_bytes(&data);
+        let _ = FrseBlock::from_bytes(&data, &DecodeOptions::default());
+        let _ = FrseBlockRef::from_bytes_trusted(&data, &DecodeOptions::default());
+        let _ = FrseBlockRef::from_bytes_checksummed(&data, &DecodeOptions::default());
     }
 }

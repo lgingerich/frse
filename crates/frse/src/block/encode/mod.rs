@@ -14,11 +14,8 @@
 //!   MDL residual selection).
 
 mod anchor;
-mod column;
 mod residual;
 mod select;
-
-pub use column::ColumnEncoder;
 
 use std::sync::{Arc, OnceLock};
 
@@ -28,17 +25,14 @@ use select::{
     collect_anchor_sample, select_anchor_mode,
 };
 
-use super::{BlockData, EncodeOptions, FrseBlock, ResidualData};
+use super::{BlockData, FrseBlock, ResidualData};
 use crate::codecs::radix::RadixSample;
-use crate::codecs::symbol::{SeedDictionary, SymbolEncoder, SymbolScratchSlot, SymbolTable};
+use crate::codecs::symbol::SymbolTable;
 use crate::config::CodecConfig;
 use crate::util::input::RowSource;
 use crate::util::narrow;
 
-/// Wire bytes of the `u128` seed fingerprint a block writes in place of an inline `SymbolTable`.
-const SEED_FINGERPRINT_BYTES: usize = size_of::<u128>();
-
-/// Fewest anchor bytes worth training a per-block `SymbolTable` for (without a seed): below this,
+/// Fewest anchor bytes worth training a per-block `SymbolTable` for: below this,
 /// the trained table's wire overhead outweighs what it can save.
 const ANCHOR_TRAINING_BYTES_MIN: usize = 128;
 
@@ -46,17 +40,6 @@ const ANCHOR_TRAINING_BYTES_MIN: usize = 128;
 /// table that also gets a `SymbolTable`: the symbol table already folds shared prefixes into
 /// multi-byte phrases, so front coding only pays when the prefixes are long.
 const FRONT_CODING_SAVING_RATIO_MIN: usize = 3;
-
-/// Read-only encode settings threaded through anchor/residual selection and building: the codec
-/// configuration, an optional cross-page external symbol seed, and an optional cached
-/// [`SymbolEncoder`] reused across blocks of a [`ColumnEncoder`] while still writing each block's
-/// inline `SymbolTable` to wire.
-#[derive(Debug, Clone, Copy)]
-pub(super) struct EncodeSettings<'a> {
-    pub(super) config: &'a CodecConfig,
-    pub(super) seed: Option<&'a SeedDictionary>,
-    pub(super) cached_symbol: Option<&'a SymbolEncoder>,
-}
 
 /// Ownership helper to extract canonical validity bytes out of a validated `RowSource`.
 pub(super) trait OwnedRowSource<'a>: RowSource<'a> + Sized {
@@ -79,15 +62,15 @@ impl<'a, O: crate::util::input::ColumnOffset> OwnedRowSource<'a>
     }
 }
 
+impl<'a> OwnedRowSource<'a> for crate::util::input::ViewRows<'a> {
+    #[inline]
+    fn into_validity(self) -> (Option<Vec<u8>>, u32) {
+        self.take_validity()
+    }
+}
+
 impl FrseBlock {
-    pub(super) fn encode_source<'a, R: OwnedRowSource<'a>>(
-        rows: R,
-        config: &CodecConfig,
-        options: EncodeOptions<'_>,
-    ) -> Self {
-        let mut scratch = options
-            .scratch
-            .map(|codec_scratch| &mut codec_scratch.symbol);
+    pub(super) fn encode_source<'a, R: OwnedRowSource<'a>>(rows: R, config: &CodecConfig) -> Self {
         let row_count = rows.len();
 
         // Empty or all-NULL block: always encode as `Direct + Empty` (100% wire-compatible,
@@ -98,19 +81,13 @@ impl FrseBlock {
 
         let sample = collect_anchor_sample(&rows);
         let effective_config = effective_block_config(config, sample.estimated_total_raw_bytes());
-        let block_settings = EncodeSettings {
-            config: &effective_config,
-            seed: options.seed,
-            cached_symbol: None,
-        };
         let (rows, choice) = match select_anchor_mode(
             &sample,
-            block_settings,
-            scratch.as_deref_mut(),
+            &effective_config,
             WholeDictionaryCandidate::Included,
         ) {
             AnchorChoice::WholeDictionary { fallback } => {
-                match Self::encode_whole_dictionary(rows, block_settings, scratch.as_deref_mut()) {
+                match Self::encode_whole_dictionary(rows, &effective_config) {
                     Ok(block) => return block,
                     Err(rows) => {
                         // WholeDictionary aborted mid-encode (cardinality or byte budget exceeded);
@@ -120,8 +97,7 @@ impl FrseBlock {
                             Some(framed) => framed,
                             None => match select_anchor_mode(
                                 &sample,
-                                block_settings,
-                                scratch.as_deref_mut(),
+                                &effective_config,
                                 WholeDictionaryCandidate::Excluded,
                             ) {
                                 AnchorChoice::Framed(framed) => framed,
@@ -137,39 +113,33 @@ impl FrseBlock {
             AnchorChoice::Framed(framed) => (rows, framed),
         };
 
-        Self::encode_framed_choice(rows, choice, &sample.radix, block_settings, scratch)
+        Self::encode_framed_choice(rows, choice, &sample.radix, &effective_config)
     }
 
     fn encode_framed_choice<'a, R: OwnedRowSource<'a>>(
         rows: R,
         choice: FramedChoice<'_>,
         radix_sample: &RadixSample<'_>,
-        settings: EncodeSettings<'_>,
-        scratch: Option<&mut SymbolScratchSlot>,
+        config: &CodecConfig,
     ) -> Self {
         match choice {
-            FramedChoice::Stride8Prefix(trained_symbol) => Self::encode_stride8_prefix(
-                rows,
-                settings,
-                ResidualPlan::Auto(trained_symbol),
-                scratch,
-            ),
+            FramedChoice::Stride8Prefix(trained_symbol) => {
+                Self::encode_stride8_prefix(rows, config, ResidualPlan::Auto(trained_symbol))
+            }
             FramedChoice::PrefixDictionary {
                 prefixes,
                 trained_symbol,
             } => Self::encode_prefix_dictionary(
                 rows,
                 &prefixes,
-                settings,
+                config,
                 ResidualPlan::Auto(trained_symbol),
-                scratch,
             ),
             FramedChoice::Direct(trained_symbol) => Self::encode_direct(
                 rows,
                 Some(radix_sample),
-                settings,
+                config,
                 ResidualPlan::Auto(trained_symbol),
-                scratch,
             ),
         }
     }
@@ -180,14 +150,7 @@ impl FrseBlock {
         has_checksum: bool,
     ) -> Self {
         let row_out_offsets = vec![0u32; rows.len() + 1];
-        Self::finish_direct(
-            rows,
-            0,
-            has_checksum,
-            row_out_offsets,
-            ResidualData::Empty,
-            None,
-        )
+        Self::finish_direct(rows, 0, has_checksum, row_out_offsets, ResidualData::Empty)
     }
 
     /// The one constructor for encoded blocks: takes the validity bitmap from `rows` and
@@ -200,9 +163,9 @@ impl FrseBlock {
         let BlockContents {
             total_raw_bytes,
             symbol_table,
-            external_seed_fingerprint,
             data,
         } = contents;
+        let all_ascii = rows.all_ascii();
         let row_count = rows.len();
         let (validity, null_count) = rows.into_validity();
         assert!(
@@ -217,9 +180,9 @@ impl FrseBlock {
             validity,
             null_count,
             has_checksum,
+            all_ascii,
             zone_map: OnceLock::new(),
             symbol_table,
-            external_seed_fingerprint,
             data,
             wire_len: OnceLock::new(),
         }
@@ -231,8 +194,6 @@ impl FrseBlock {
 pub(super) struct BlockContents {
     pub(super) total_raw_bytes: u32,
     pub(super) symbol_table: Option<Arc<SymbolTable>>,
-    /// Set when `symbol_table` is the caller's seed dictionary.
-    pub(super) external_seed_fingerprint: Option<u128>,
     pub(super) data: BlockData,
 }
 
@@ -271,16 +232,11 @@ fn effective_block_config(config: &CodecConfig, estimated_raw_bytes: usize) -> C
 mod tests {
     use super::*;
     use crate::util::input::SliceRows;
-    use crate::{AnchorMode, FrseCodec, ReadOptions};
+    use crate::{AnchorMode, DecodeOptions, FrseCodec};
 
     #[test]
     fn whole_dictionary_abort_dispatches_tournament_and_prefilter_fallbacks() {
         let config = CodecConfig::default();
-        let settings = EncodeSettings {
-            config: &config,
-            seed: None,
-            cached_symbol: None,
-        };
         let codec = FrseCodec::with_config(config);
         let mk_row = |mut h: u64| -> Vec<u8> {
             (0..48)
@@ -318,13 +274,13 @@ mod tests {
             let refs: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
             let sample = collect_anchor_sample(&SliceRows::new(&refs, None).expect("rows"));
             assert!(matches!(
-                select_anchor_mode(&sample, settings, None, WholeDictionaryCandidate::Included),
+                select_anchor_mode(&sample, &config, WholeDictionaryCandidate::Included),
                 AnchorChoice::WholeDictionary { fallback } if fallback.is_some() == expect_fallback
             ));
             let block = codec.encode(&refs).expect("encode");
             assert_ne!(block.anchor_mode(), AnchorMode::WholeDictionary);
             let decoded =
-                FrseBlock::from_bytes(&block.to_bytes(), &ReadOptions::new()).expect("wire");
+                FrseBlock::from_bytes(&block.to_bytes(), &DecodeOptions::new()).expect("wire");
             let (mut bytes, mut offsets) = (Vec::new(), Vec::new());
             decoded.decode().all(&mut bytes, &mut offsets);
             for (i, &exp) in refs.iter().enumerate() {

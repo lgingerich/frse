@@ -2,7 +2,7 @@ type TestBlock = (&'static str, FrseBlock, Vec<Option<Vec<u8>>>);
 
 use std::ops::Bound;
 
-use frse::{AnchorMode, FrseBlock, FrseCodec, InSet, ResidualMode, RowError};
+use frse::{AnchorMode, FrseBlock, FrseCodec, FrseError, ResidualMode};
 
 fn build_validity(mask: &[bool]) -> Vec<u8> {
     let mut bytes = vec![0u8; mask.len().div_ceil(8)];
@@ -110,10 +110,7 @@ fn build_query_blocks() -> Vec<TestBlock> {
         }
         let validity = build_validity(&mask);
         let block = codec
-            .encode_with(
-                frse::EncodeInput::slices(&raw_rows).with_validity(&validity),
-                frse::EncodeOptions::new(),
-            )
+            .encode_with(frse::EncodeInput::slices(&raw_rows).with_validity(&validity))
             .unwrap();
         assert_eq!(block.anchor_mode(), AnchorMode::WholeDictionary);
         blocks.push(("WholeDictionary", block, expected));
@@ -140,10 +137,7 @@ fn build_query_blocks() -> Vec<TestBlock> {
         let refs: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
         let validity = build_validity(&mask);
         let block = codec
-            .encode_with(
-                frse::EncodeInput::slices(&refs).with_validity(&validity),
-                frse::EncodeOptions::new(),
-            )
+            .encode_with(frse::EncodeInput::slices(&refs).with_validity(&validity))
             .unwrap();
         assert_eq!(block.residual_mode(), ResidualMode::SkeletonNibble16);
         assert_eq!(block.radix_exception_count(), 0);
@@ -204,10 +198,7 @@ fn build_query_blocks() -> Vec<TestBlock> {
         let refs: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
         let validity = build_validity(&mask);
         let block = codec
-            .encode_with(
-                frse::EncodeInput::slices(&refs).with_validity(&validity),
-                frse::EncodeOptions::new(),
-            )
+            .encode_with(frse::EncodeInput::slices(&refs).with_validity(&validity))
             .unwrap();
         assert_eq!(block.anchor_mode(), AnchorMode::PrefixDictionary);
         let expected = storage
@@ -236,10 +227,7 @@ fn build_query_blocks() -> Vec<TestBlock> {
         let refs: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
         let validity = build_validity(&mask);
         let block = codec
-            .encode_with(
-                frse::EncodeInput::slices(&refs).with_validity(&validity),
-                frse::EncodeOptions::new(),
-            )
+            .encode_with(frse::EncodeInput::slices(&refs).with_validity(&validity))
             .unwrap();
         assert_eq!(block.anchor_mode(), AnchorMode::Stride8Prefix);
         let expected = storage
@@ -471,8 +459,7 @@ fn all_sql_filter_operators_and_in_mask_pushdown() {
                 .collect();
 
             filter
-                .ignore_ascii_case()
-                .eq(&upper_sample, &mut bitmap)
+                .eq_ignore_ascii_case(&upper_sample, &mut bitmap)
                 .expect("selection mask covers every row");
             assert_bitmap_masked(
                 &expected,
@@ -483,8 +470,7 @@ fn all_sql_filter_operators_and_in_mask_pushdown() {
             );
 
             filter
-                .ignore_ascii_case()
-                .starts_with(&lower_prefix, &mut bitmap)
+                .starts_with_ignore_ascii_case(&lower_prefix, &mut bitmap)
                 .expect("selection mask covers every row");
             assert_bitmap_masked(
                 &expected,
@@ -498,8 +484,7 @@ fn all_sql_filter_operators_and_in_mask_pushdown() {
             );
 
             filter
-                .ignore_ascii_case()
-                .ends_with(&upper_suffix, &mut bitmap)
+                .ends_with_ignore_ascii_case(&upper_suffix, &mut bitmap)
                 .expect("selection mask covers every row");
             assert_bitmap_masked(
                 &expected,
@@ -513,8 +498,7 @@ fn all_sql_filter_operators_and_in_mask_pushdown() {
             );
 
             filter
-                .ignore_ascii_case()
-                .contains(&upper_mid, &mut bitmap)
+                .contains_ignore_ascii_case(&upper_mid, &mut bitmap)
                 .expect("selection mask covers every row");
             assert_bitmap_masked(
                 &expected,
@@ -583,7 +567,7 @@ fn all_sql_filter_operators_and_in_mask_pushdown() {
     assert_eq!(bitmap, [0b000_111]);
     block
         .filter()
-        .predicate(|row| row.trim_ascii() >= b"beta", &mut bitmap)
+        .predicate(|row| row.trim_ascii() >= b"beta".as_slice(), &mut bitmap)
         .expect("selection mask covers every row");
     assert_eq!(bitmap, [0b111_000]);
 }
@@ -634,14 +618,11 @@ fn filter_in_agrees_across_needle_counts() {
     }
 }
 
-/// One [`InSet`] reused across every block layout matches `filter_in` on empty, singleton,
-/// duplicate, empty-byte, linear, sorted, and hash-tier needle lists, with and without a
-/// selection mask, and rejects a short selection mask with `RowError::BufferTooSmall`.
+/// `filter().in_values(...)` across every block layout on empty, singleton, duplicate, empty-byte,
+/// linear, sorted, and hash-tier needle lists, with and without a selection mask, and rejecting a
+/// short selection mask with `FrseError::BufferTooSmall`.
 #[test]
-fn filter_in_set_reused_across_layouts_matches_filter_in() {
-    fn assert_send_sync<T: Send + Sync>() {}
-    assert_send_sync::<InSet<'_>>();
-
+fn filter_in_values_across_layouts_all_tiers() {
     let blocks = build_query_blocks();
     let sample_rows: Vec<&[u8]> = blocks
         .iter()
@@ -669,34 +650,22 @@ fn filter_in_set_reused_across_layouts_matches_filter_in() {
         ("hash_220", &hash_tier_list),
     ];
 
-    let mut prepared_bitmap = Vec::new();
     let mut direct_bitmap = Vec::new();
     for (list_name, needles) in needle_lists {
-        let in_set = InSet::new(needles);
-        assert_eq!(in_set.needles(), needles);
-        // Reuse the same `InSet` across every block (including Symbol blocks, exercising the
-        // lazy `OnceLock<NeedleHeads>` cache).
         for (block_name, block, expected) in &blocks {
             let word_count = (block.row_count() as usize).div_ceil(64);
             let alternating_mask: Vec<u64> = vec![0x5555_5555_5555_5555u64; word_count];
             for selection_mask in [None, Some(alternating_mask.as_slice())] {
                 let filter = filter_with_mask(block, selection_mask);
                 filter
-                    .in_set(&in_set, &mut prepared_bitmap)
-                    .expect("selection mask covers every row");
-                filter
                     .in_values(needles, &mut direct_bitmap)
                     .expect("selection mask covers every row");
-                assert_eq!(
-                    prepared_bitmap, direct_bitmap,
-                    "{block_name}/{list_name}: filter_in_set disagrees with filter_in"
-                );
                 assert_bitmap_masked(
                     expected,
                     selection_mask,
-                    &prepared_bitmap,
+                    &direct_bitmap,
                     |row| needles.contains(&row),
-                    &format!("{block_name}/in_set/{list_name}"),
+                    &format!("{block_name}/in_values/{list_name}"),
                 );
             }
             if word_count > 0 {
@@ -704,9 +673,9 @@ fn filter_in_set_reused_across_layouts_matches_filter_in() {
                 let err = block
                     .filter()
                     .with_selection_mask(&short_mask)
-                    .in_set(&in_set, &mut prepared_bitmap)
+                    .in_values(needles, &mut direct_bitmap)
                     .expect_err("short selection mask must be rejected");
-                assert!(matches!(err, RowError::BufferTooSmall { .. }));
+                assert!(matches!(err, FrseError::BufferTooSmall { .. }));
             }
         }
     }
@@ -721,31 +690,27 @@ fn block_pruning_zone_maps_and_alphabet_rejection() {
         let valid_rows: Vec<&[u8]> = expected.iter().filter_map(Option::as_deref).collect();
         let true_min = valid_rows.iter().copied().min();
         let true_max = valid_rows.iter().copied().max();
-        assert_eq!(block.prune().value_min(), true_min, "{name}: value_min");
-        assert_eq!(block.prune().value_max(), true_max, "{name}: value_max");
+        assert_eq!(block.value_min(), true_min, "{name}: value_min");
+        assert_eq!(block.value_max(), true_max, "{name}: value_max");
 
         // Zero false negatives for every present row, prefix, substring, and enclosing range!
         for &row in &valid_rows {
             assert!(
-                block.prune().might_contain(row),
+                block.might_contain(row),
                 "{name}: false negative on might_contain"
             );
             assert!(
-                block
-                    .prune()
-                    .might_contain_range(Bound::Included(row), Bound::Included(row)),
+                block.might_contain_range(Bound::Included(row), Bound::Included(row)),
                 "{name}: false negative on point range"
             );
             if !row.is_empty() {
                 assert!(
-                    block.prune().might_contain_prefix(&row[..1]),
+                    block.might_contain_prefix(&row[..1]),
                     "{name}: false negative on prefix"
                 );
                 let mid = row.len() / 2;
                 assert!(
-                    block
-                        .prune()
-                        .might_contain_substring(&row[mid..(mid + 3).min(row.len())]),
+                    block.might_contain_substring(&row[mid..(mid + 3).min(row.len())]),
                     "{name}: false negative on substring"
                 );
             }
@@ -753,22 +718,22 @@ fn block_pruning_zone_maps_and_alphabet_rejection() {
 
         // Zone-map positive pruning: strictly below min or strictly above max must be pruned.
         assert!(
-            !block.prune().might_contain(b"\x00\x00_below_min"),
+            !block.might_contain(b"\x00\x00_below_min"),
             "{name}: below min should prune"
         );
         assert!(
-            !block.prune().might_contain(b"\xff\xff_above_max"),
+            !block.might_contain(b"\xff\xff_above_max"),
             "{name}: above max should prune"
         );
         assert!(
-            !block.prune().might_contain_range(
+            !block.might_contain_range(
                 Bound::Included(b"\xff\xfe".as_slice()),
                 Bound::Included(b"\xff\xff".as_slice())
             ),
             "{name}: out-of-range high should prune"
         );
         assert!(
-            !block.prune().might_contain_range(
+            !block.might_contain_range(
                 Bound::Included(b"zzz".as_slice()),
                 Bound::Included(b"aaa".as_slice())
             ),
@@ -778,25 +743,25 @@ fn block_pruning_zone_maps_and_alphabet_rejection() {
         // Clean radix alphabet pruning (even WITHOUT zone maps!).
         if name == "Direct/SkeletonNibble16/clean" {
             assert!(
-                !block.prune().might_contain_substring(b"Z"),
+                !block.might_contain_substring(b"Z"),
                 "clean hex UUID SkeletonNibble16 must reject non-alphabet char 'Z'"
             );
             assert!(
-                !block.prune().might_contain_prefix(b"00000000X"),
+                !block.might_contain_prefix(b"00000000X"),
                 "clean UUID SkeletonNibble16 must reject wrong delimiter 'X' at position 8"
             );
         }
         if name == "Direct/Nibble16/dirty" {
             // Dirty PFOR block contains "ZZ_EXCEPTION_TAIL", so 'Z' MUST NOT be rejected!
             assert!(
-                block.prune().might_contain_substring(b"ZZ_EXCEPTION"),
+                block.might_contain_substring(b"ZZ_EXCEPTION"),
                 "dirty PFOR Nibble16 must NOT false-negative on exception characters"
             );
-            assert!(block.prune().might_contain(b"ZZ_EXCEPTION_TAIL"));
+            assert!(block.might_contain(b"ZZ_EXCEPTION_TAIL"));
         }
         if name == "Direct/Radix64/clean" {
             assert!(
-                !block.prune().might_contain_substring(b"!"),
+                !block.might_contain_substring(b"!"),
                 "clean Base64url Radix64 must reject out-of-alphabet '!'"
             );
         }
@@ -878,10 +843,7 @@ fn hash_all_with_covers_empty_bitwidth8_and_multibatch_streaming() {
     let mask: Vec<bool> = (0..80).map(|i| i % 3 != 0).collect();
     let validity = build_validity(&mask);
     let direct_empty_nullable = no_wd_codec
-        .encode_with(
-            frse::EncodeInput::slices(&empty_rows).with_validity(&validity),
-            frse::EncodeOptions::new(),
-        )
+        .encode_with(frse::EncodeInput::slices(&empty_rows).with_validity(&validity))
         .unwrap();
     let expected_nullable: Vec<Option<&[u8]>> =
         mask.iter().map(|&v| v.then_some(b"".as_slice())).collect();
@@ -893,10 +855,7 @@ fn hash_all_with_covers_empty_bitwidth8_and_multibatch_streaming() {
 
     let all_null_validity = vec![0u8; 10];
     let direct_empty_all_null = no_wd_codec
-        .encode_with(
-            frse::EncodeInput::slices(&empty_rows).with_validity(&all_null_validity),
-            frse::EncodeOptions::new(),
-        )
+        .encode_with(frse::EncodeInput::slices(&empty_rows).with_validity(&all_null_validity))
         .unwrap();
     assert_hashes(
         "Direct+Empty/all-null",
@@ -919,10 +878,7 @@ fn hash_all_with_covers_empty_bitwidth8_and_multibatch_streaming() {
     let wd_mask: Vec<bool> = (0..wd_rows.len()).map(|i| i % 17 != 0).collect();
     let wd_validity = build_validity(&wd_mask);
     let wd_nullable = codec
-        .encode_with(
-            frse::EncodeInput::slices(&wd_rows).with_validity(&wd_validity),
-            frse::EncodeOptions::new(),
-        )
+        .encode_with(frse::EncodeInput::slices(&wd_rows).with_validity(&wd_validity))
         .unwrap();
     assert_eq!(wd_nullable.anchor_mode(), AnchorMode::WholeDictionary);
     let wd_expected_null: Vec<Option<&[u8]>> = wd_rows
@@ -960,10 +916,7 @@ fn hash_all_with_covers_empty_bitwidth8_and_multibatch_streaming() {
     let framed_mask: Vec<bool> = (0..framed_refs.len()).map(|i| i % 19 != 0).collect();
     let framed_validity = build_validity(&framed_mask);
     let framed_nullable = codec
-        .encode_with(
-            frse::EncodeInput::slices(&framed_refs).with_validity(&framed_validity),
-            frse::EncodeOptions::new(),
-        )
+        .encode_with(frse::EncodeInput::slices(&framed_refs).with_validity(&framed_validity))
         .unwrap();
     let framed_expected_null: Vec<Option<&[u8]>> = framed_refs
         .iter()
@@ -1001,10 +954,7 @@ fn whole_dictionary_sorted_anchors_pruning_and_range_queries() {
         }
     }
     let block = FrseCodec::default()
-        .encode_with(
-            frse::EncodeInput::slices(&rows).with_validity(&validity),
-            frse::EncodeOptions::new(),
-        )
+        .encode_with(frse::EncodeInput::slices(&rows).with_validity(&validity))
         .unwrap();
     assert_eq!(block.anchor_mode(), AnchorMode::WholeDictionary);
 
@@ -1019,19 +969,19 @@ fn whole_dictionary_sorted_anchors_pruning_and_range_queries() {
     }
 
     // NULL placeholder anchor ("") must not leak into value_min().
-    assert_eq!(block.prune().value_min(), Some(b"alpha".as_slice()));
-    assert_eq!(block.prune().value_max(), Some(b"\xFF\xFF_high".as_slice()));
+    assert_eq!(block.value_min(), Some(b"alpha".as_slice()));
+    assert_eq!(block.value_max(), Some(b"\xFF\xFF_high".as_slice()));
 
     // Exact O(log D) dictionary pruning rejects missing values strictly between min and max.
-    assert!(!block.prune().might_contain(b"charlie"));
-    assert!(!block.prune().might_contain_prefix(b"ch"));
-    assert!(!block.prune().might_contain_range(
+    assert!(!block.might_contain(b"charlie"));
+    assert!(!block.might_contain_prefix(b"ch"));
+    assert!(!block.might_contain_range(
         Bound::Included(b"beta_after".as_slice()),
         Bound::Excluded(b"delta".as_slice()),
     ));
-    assert!(block.prune().might_contain(b"delta"));
-    assert!(block.prune().might_contain_prefix(b"\xFF\xFF"));
-    assert!(block.prune().might_contain_range(
+    assert!(block.might_contain(b"delta"));
+    assert!(block.might_contain_prefix(b"\xFF\xFF"));
+    assert!(block.might_contain_range(
         Bound::Excluded(b"beta".as_slice()),
         Bound::Included(b"delta".as_slice()),
     ));
@@ -1071,7 +1021,7 @@ fn whole_dictionary_sorted_anchors_pruning_and_range_queries() {
     }
 }
 
-type FilterCall = fn(&FrseBlock, Option<&[u64]>, &mut Vec<u64>) -> Result<(), RowError>;
+type FilterCall = fn(&FrseBlock, Option<&[u64]>, &mut Vec<u64>) -> Result<(), FrseError>;
 
 /// A selection mask shorter than `ceil(num_rows / 64)` words used to deselect the missing rows
 /// silently. Every filter must reject it instead, and accept exact and longer masks.
@@ -1109,22 +1059,16 @@ fn every_filter_rejects_a_selection_mask_shorter_than_the_block() {
             filter_with_mask(b, m).contains(b"w-12", o)
         }),
         ("eq_ci", |b, m, o| {
-            filter_with_mask(b, m).ignore_ascii_case().eq(b"ROW-129", o)
+            filter_with_mask(b, m).eq_ignore_ascii_case(b"ROW-129", o)
         }),
         ("starts_with_ci", |b, m, o| {
-            filter_with_mask(b, m)
-                .ignore_ascii_case()
-                .starts_with(b"ROW-1", o)
+            filter_with_mask(b, m).starts_with_ignore_ascii_case(b"ROW-1", o)
         }),
         ("ends_with_ci", |b, m, o| {
-            filter_with_mask(b, m)
-                .ignore_ascii_case()
-                .ends_with(b"9", o)
+            filter_with_mask(b, m).ends_with_ignore_ascii_case(b"9", o)
         }),
         ("contains_ci", |b, m, o| {
-            filter_with_mask(b, m)
-                .ignore_ascii_case()
-                .contains(b"W-12", o)
+            filter_with_mask(b, m).contains_ignore_ascii_case(b"W-12", o)
         }),
         ("is_null", |b, m, o| filter_with_mask(b, m).is_null(o)),
         ("is_not_null", |b, m, o| {
@@ -1141,7 +1085,7 @@ fn every_filter_rejects_a_selection_mask_shorter_than_the_block() {
         let mut output = Vec::new();
         assert_eq!(
             filter(&block, Some(&short_mask), &mut output),
-            Err(RowError::BufferTooSmall { required: 3 }),
+            Err(FrseError::BufferTooSmall { required: 3 }),
             "{name}"
         );
         let mut unmasked = Vec::new();
@@ -1162,10 +1106,7 @@ fn encode_nullable_rows(codec: &FrseCodec, rows: &[Option<Vec<u8>>]) -> frse::Fr
         }
     }
     codec
-        .encode_with(
-            frse::EncodeInput::slices(&slices).with_validity(&val),
-            frse::EncodeOptions::default(),
-        )
+        .encode_with(frse::EncodeInput::slices(&slices).with_validity(&val))
         .expect("enc")
 }
 
@@ -1363,7 +1304,7 @@ fn compare_rows_and_contains_empty_and_proper_prefix_edge_cases() {
         }
         assert_eq!(
             blk.rows().compare(null_id, 999),
-            Err(RowError::IdOutOfBounds { id: 999 })
+            Err(FrseError::IdOutOfBounds { id: 999 })
         );
     };
 
@@ -1607,7 +1548,7 @@ fn bulk_byte_lengths_error_cases_and_empty_block() {
     assert_eq!(empty.rows().byte_lengths_range(0..0, &mut []), Ok(()));
     assert_eq!(
         empty.rows().byte_lengths_range(0..1, &mut [0]),
-        Err(RowError::RangeOutOfBounds { start: 0, end: 1 })
+        Err(FrseError::RangeOutOfBounds { start: 0, end: 1 })
     );
 
     // Non-empty block.
@@ -1615,25 +1556,25 @@ fn bulk_byte_lengths_error_cases_and_empty_block() {
     let block = codec.encode(&rows).unwrap();
     assert_eq!(
         block.rows().byte_lengths(&mut [0u32; 4]),
-        Err(RowError::BufferTooSmall { required: 5 })
+        Err(FrseError::BufferTooSmall { required: 5 })
     );
     assert_eq!(
         block.rows().byte_lengths_range(1..4, &mut [0u32; 2]),
-        Err(RowError::BufferTooSmall { required: 3 })
+        Err(FrseError::BufferTooSmall { required: 3 })
     );
     assert_eq!(
         block
             .rows()
             .byte_lengths_range(std::ops::Range { start: 4, end: 3 }, &mut [0u32; 5]),
-        Err(RowError::RangeOutOfBounds { start: 4, end: 3 })
+        Err(FrseError::RangeOutOfBounds { start: 4, end: 3 })
     );
     assert_eq!(
         block.rows().byte_lengths_range(0..6, &mut [0u32; 6]),
-        Err(RowError::RangeOutOfBounds { start: 0, end: 6 })
+        Err(FrseError::RangeOutOfBounds { start: 0, end: 6 })
     );
     assert_eq!(
         block.rows().byte_lengths_range(u32::MAX..u32::MAX, &mut []),
-        Err(RowError::RangeOutOfBounds {
+        Err(FrseError::RangeOutOfBounds {
             start: u32::MAX,
             end: u32::MAX
         })

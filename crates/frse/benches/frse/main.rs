@@ -21,7 +21,7 @@ use std::time::Instant;
 
 use crate::corpus::{Regime, generate_column};
 use fearless_simd::{Level, Simd, SimdBase, dispatch, u8x16};
-use frse::{CodecConfig, EncodeOptions, FrseBlock, FrseCodec, SeedDictionary};
+use frse::{CodecConfig, FrseBlock, FrseCodec};
 use official_baselines::{OfficialFsst8, OfficialOnPair, flatten_rows};
 
 fn main() {
@@ -358,50 +358,6 @@ fn run_configs() {
                 readback_gbps
             );
         }
-
-        let config = CodecConfig::default();
-        let train_start = Instant::now();
-        let seed = SeedDictionary::train(sample, &config);
-        let train_us = train_start.elapsed().as_micros();
-        let codec = FrseCodec::with_config(config);
-        let encode_start = Instant::now();
-        let encoded_blocks: Vec<_> = blocks_64k
-            .iter()
-            .map(|block| {
-                codec
-                    .encode_with(
-                        frse::EncodeInput::slices(block),
-                        EncodeOptions::new().with_seed(&seed),
-                    )
-                    .unwrap_or_else(|err| panic!("bench encode failed: {err}"))
-            })
-            .collect();
-        let encode_mb_per_sec = (raw_bytes as f64 / 1e6) / encode_start.elapsed().as_secs_f64();
-        let compressed_bytes: u64 = encoded_blocks
-            .iter()
-            .map(FrseBlock::compressed_bytes)
-            .sum::<u64>()
-            + seed.compressed_bytes();
-        let compression_factor = raw_bytes as f64 / compressed_bytes as f64;
-        let mut iters = 0usize;
-        let readback_start = Instant::now();
-        while iters < 5 || readback_start.elapsed().as_secs_f64() < 0.04 {
-            for block in &encoded_blocks {
-                block.decode().all(&mut out, &mut offsets);
-                checksum ^= simd_checksum(&out);
-            }
-            iters += 1;
-        }
-        let readback_gbps =
-            (raw_bytes as f64 * iters as f64) / readback_start.elapsed().as_secs_f64() / 1e9;
-        println!(
-            "| {} | default+Seed | {} | {:.2}x | {:.1} | {:.2} |",
-            regime.name(),
-            train_us,
-            compression_factor,
-            encode_mb_per_sec,
-            readback_gbps
-        );
     }
     black_box(checksum);
 }

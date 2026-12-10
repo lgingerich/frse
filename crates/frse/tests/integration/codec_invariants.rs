@@ -1,9 +1,5 @@
-use crate::corpus::{Regime, generate_column};
 use crate::roundtrip::verify_block_roundtrip_and_queries;
-use frse::{
-    AnchorMode, CodecConfig, CodecScratch, EncodeOptions, FrseBlock, FrseCodec, ResidualMode,
-    SeedDictionary, SymbolWidth, release_thread_scratch,
-};
+use frse::{AnchorMode, FrseBlock, FrseCodec, ResidualMode, SymbolWidth};
 
 /// 1.C: Wire accounting for `Symbol` vs `Raw` must include compact token-offset arrays and the
 /// exact inline/seed dictionary overhead, so short high-entropy strings never pay `Symbol`
@@ -40,7 +36,7 @@ fn short_high_entropy_rows_prefer_raw_over_inflated_sym() {
         "short incompressible rows bloated to {}B (raw={raw_bytes}B)",
         block.compressed_bytes()
     );
-    verify_block_roundtrip_and_queries(&block, &row_refs, None);
+    verify_block_roundtrip_and_queries(&block, &row_refs);
 }
 
 /// 1.C & 1.G: When a `PrefixFrame` block uses non-`Symbol` residuals (`Radix4`/`Radix64`/`Raw`),
@@ -75,343 +71,7 @@ fn prefix_frame_non_sym_residuals_skip_unprofitable_anchor_sym_dict() {
     ));
     // Must not have attached a SymbolTable just to compress 26 bytes of anchors.
     assert_eq!(block.symbol_count(), 0);
-    verify_block_roundtrip_and_queries(&block, &row_refs, None);
-}
-
-/// 1.D: A `U12` `SeedDictionary` trained on pure ASCII text includes all 256 single-byte fallback
-/// symbols so subsequent pages containing unseen binary / non-ASCII UTF-8 bytes still encode with
-/// the external seed and roundtrip cleanly (including after `SeedDictionary::from_bytes`).
-#[test]
-fn u12_seed_dictionary_covers_unseen_binary_bytes_on_future_pages() {
-    // Rich ASCII vocabulary (> 80 distinct printable ASCII chars, 500 distinct tokens across
-    // 4000 rows) so `Radix64` cannot apply and `SeedDictionary::train` selects `SymbolWidth::U12`
-    // while seeing only printable ASCII bytes `0x20..=0x7E`.
-    const ASCII: &[u8] = concat!(
-        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789",
-        "!@#$%^&*()-_=+[]{}|;:',.<>?/~`"
-    )
-    .as_bytes();
-    let vocab: Vec<String> = (0..500usize)
-        .map(|word_idx| {
-            let char0 = char::from(ASCII[(word_idx * 7) % ASCII.len()]);
-            let char1 = char::from(ASCII[(word_idx * 13 + 5) % ASCII.len()]);
-            let char2 = char::from(ASCII[(word_idx * 29 + 11) % ASCII.len()]);
-            let char3 = char::from(ASCII[(word_idx * 43 + 17) % ASCII.len()]);
-            format!("W{word_idx:03}{char0}{char1}{char2}{char3}")
-        })
-        .collect();
-    let mut rng_state = 0xCAFE_BABE_1234_5678u64;
-    let mut next_idx = || {
-        rng_state = rng_state
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1_442_695_040_888_963_407);
-        ((rng_state >> 32) as usize) % vocab.len()
-    };
-    let train_storage: Vec<Vec<u8>> = (0..4000usize)
-        .map(|_| {
-            format!(
-                "{} {} {} {} {} {}",
-                vocab[next_idx()],
-                vocab[next_idx()],
-                vocab[next_idx()],
-                vocab[next_idx()],
-                vocab[next_idx()],
-                vocab[next_idx()]
-            )
-            .into_bytes()
-        })
-        .collect();
-    let train_refs: Vec<&[u8]> = train_storage.iter().map(Vec::as_slice).collect();
-
-    let config = crate::test_config(2048, 4);
-    let seed = SeedDictionary::train(&train_refs, &config);
-    assert_eq!(seed.symbol_width(), SymbolWidth::U12);
-    assert!(seed.symbol_count() > 256);
-
-    // Roundtrip the seed through wire bytes (exercises lazy `OnceLock<SymbolEncoder>` init).
-    let seed_wire = seed.to_bytes();
-    let Ok(roundtrip_seed) = SeedDictionary::from_bytes(&seed_wire) else {
-        panic!("SeedDictionary::from_bytes must succeed");
-    };
-    assert_eq!(roundtrip_seed.fingerprint(), seed.fingerprint());
-
-    // Build a future page combining trained ASCII rows with unseen raw bytes (0x00, 0xFF, UTF-8).
-    let mut page_storage: Vec<Vec<u8>> = train_storage[..300].to_vec();
-    page_storage[0].extend_from_slice(&[0x00, 0x01, 0x7F, 0x80, 0xFE, 0xFF]);
-    page_storage[1].extend_from_slice(" — café naïve 日本語 🚀".as_bytes());
-    let page_refs: Vec<&[u8]> = page_storage.iter().map(Vec::as_slice).collect();
-
-    let codec = FrseCodec::with_config(config);
-    let block1 = codec
-        .encode_with(
-            frse::EncodeInput::slices(&page_refs),
-            EncodeOptions::new().with_seed(&seed),
-        )
-        .unwrap();
-    let block2 = codec
-        .encode_with(
-            frse::EncodeInput::slices(&page_refs),
-            EncodeOptions::new().with_seed(&roundtrip_seed),
-        )
-        .unwrap();
-    assert!(block1.uses_external_seed());
-    assert!(block2.uses_external_seed());
-    assert_eq!(block1.to_bytes(), block2.to_bytes());
-    verify_block_roundtrip_and_queries(&block1, &page_refs, Some(&roundtrip_seed));
-}
-
-/// 1.D: `WholeDictionary` can compress its anchor dictionary with an external `SeedDictionary` when
-/// profitable, eliminating the inline `SymbolTable` wire overhead on every page.
-#[test]
-fn whole_dict_uses_external_seed_dictionary_when_profitable() {
-    // 80 distinct long structured strings repeated across 2000 rows -> WholeDictionary + compressed
-    // anchors (~6 KB unique anchor bytes), where an external seed saves the inline SymbolTable.
-    let dict_values: Vec<Vec<u8>> = (0..80usize)
-        .map(|entry_idx| {
-            format!(
-                "{{\"service\":\"checkout-api-v2\",\"region\":\"us-east-1\",\
-                 \"endpoint\":\"/api/v2/orders/status\",\"status\":\"ok\",\
-                 \"shard\":\"shard-{entry_idx:03}\"}}"
-            )
-            .into_bytes()
-        })
-        .collect();
-    let rows_storage: Vec<Vec<u8>> = (0..2000usize)
-        .map(|row_idx| dict_values[(row_idx * 13 + 7) % dict_values.len()].clone())
-        .collect();
-    let row_refs: Vec<&[u8]> = rows_storage.iter().map(Vec::as_slice).collect();
-
-    let config = CodecConfig::default();
-    let seed = SeedDictionary::train(&row_refs, &config);
-    let codec = FrseCodec::with_config(config);
-    let block = codec
-        .encode_with(
-            frse::EncodeInput::slices(&row_refs),
-            EncodeOptions::new().with_seed(&seed),
-        )
-        .unwrap();
-
-    assert_eq!(block.anchor_mode(), AnchorMode::WholeDictionary);
-    assert!(block.uses_external_seed());
-    verify_block_roundtrip_and_queries(&block, &row_refs, Some(&seed));
-
-    // External seed must actually save wire bytes vs inline SymbolTable on the same WholeDictionary
-    // page.
-    let unseeded = codec.encode(&row_refs).unwrap();
-    assert_eq!(unseeded.anchor_mode(), AnchorMode::WholeDictionary);
-    assert!(
-        block.compressed_bytes() < unseeded.compressed_bytes(),
-        "seeded WholeDictionary ({}B) should beat unseeded ({}B)",
-        block.compressed_bytes(),
-        unseeded.compressed_bytes()
-    );
-}
-
-/// 1.F: Explicit `CodecScratch` (`EncodeOptions::with_scratch`, with and without a seed,
-/// `decode_all_with_scratch`) and `release_thread_scratch()` produce bit-exact results across
-/// every anchor mode.
-#[test]
-fn explicit_codec_scratch_and_tls_release_are_bit_exact() {
-    let mut scratch = CodecScratch::new();
-    let config = CodecConfig::default();
-    let codec = FrseCodec::with_config(config);
-
-    for regime in Regime::ALL {
-        let column = generate_column(regime, 64 * 1024);
-        let rows = column.rows();
-        let sample = &rows[..rows.len().min(400)];
-
-        let block_tls = codec.encode(sample).unwrap();
-        let block_explicit = codec
-            .encode_with(
-                frse::EncodeInput::slices(sample),
-                EncodeOptions::new().with_scratch(&mut scratch),
-            )
-            .unwrap();
-        assert_eq!(
-            block_tls.to_bytes(),
-            block_explicit.to_bytes(),
-            "{regime:?}: encode_with_options(scratch) must be bit-exact with encode"
-        );
-
-        let mut decoded_tls = Vec::new();
-        let mut offsets_tls = Vec::new();
-        block_tls.decode().all(&mut decoded_tls, &mut offsets_tls);
-
-        let mut decoded_scratch = Vec::new();
-        let mut offsets_scratch = Vec::new();
-        block_explicit
-            .decode()
-            .with_scratch(&mut scratch)
-            .all(&mut decoded_scratch, &mut offsets_scratch);
-        assert_eq!(decoded_tls, decoded_scratch);
-        assert_eq!(offsets_tls, offsets_scratch);
-
-        let seed = SeedDictionary::train(sample, &config);
-        let block_seed_tls = codec
-            .encode_with(
-                frse::EncodeInput::slices(sample),
-                EncodeOptions::new().with_seed(&seed),
-            )
-            .unwrap();
-        let block_seed_scratch = codec
-            .encode_with(
-                frse::EncodeInput::slices(sample),
-                EncodeOptions::new()
-                    .with_seed(&seed)
-                    .with_scratch(&mut scratch),
-            )
-            .unwrap();
-        assert_eq!(
-            block_seed_tls.to_bytes(),
-            block_seed_scratch.to_bytes(),
-            "{regime:?}: encode_with_options(seed, scratch) must be bit-exact"
-        );
-    }
-
-    // Releasing thread-local scratch must be safe and allow subsequent TLS encodes/decodes.
-    release_thread_scratch();
-    let column = generate_column(Regime::SortedUrls, 32 * 1024);
-    let rows = column.rows();
-    let block = codec.encode(&rows).unwrap();
-    verify_block_roundtrip_and_queries(&block, &rows, None);
-    release_thread_scratch();
-}
-
-/// 1.F (review fix): `CodecScratch` allocates its internal buffers lazily only when a `Symbol`
-/// encode or 2-pass `PrefixFrame + Symbol` decode actually runs.
-#[test]
-fn codec_scratch_allocates_lazily_only_on_first_use() {
-    let mut scratch = CodecScratch::new();
-    assert!(format!("{scratch:?}").contains("symbol_allocated: false"));
-    assert!(format!("{scratch:?}").contains("prefix_decode_allocated: false"));
-
-    let codec = FrseCodec::default();
-    let empty_block = codec
-        .encode_with(
-            frse::EncodeInput::slices(&[]),
-            EncodeOptions::new().with_scratch(&mut scratch),
-        )
-        .unwrap();
-    let mut decoded_data = Vec::new();
-    let mut offsets = Vec::new();
-    empty_block
-        .decode()
-        .with_scratch(&mut scratch)
-        .all(&mut decoded_data, &mut offsets);
-    assert!(format!("{scratch:?}").contains("symbol_allocated: false"));
-    assert!(format!("{scratch:?}").contains("prefix_decode_allocated: false"));
-
-    // Fast-path WholeDictionary (constant run) touches neither SymbolTrainScratch nor
-    // PrefixDecodeScratch.
-    let constant_rows = vec![b"steady_state_value".as_slice(); 512];
-    let whole_dict_block = codec
-        .encode_with(
-            frse::EncodeInput::slices(&constant_rows),
-            EncodeOptions::new().with_scratch(&mut scratch),
-        )
-        .unwrap();
-    assert_eq!(whole_dict_block.anchor_mode(), AnchorMode::WholeDictionary);
-    whole_dict_block
-        .decode()
-        .with_scratch(&mut scratch)
-        .all(&mut decoded_data, &mut offsets);
-    assert!(format!("{scratch:?}").contains("symbol_allocated: false"));
-    assert!(format!("{scratch:?}").contains("prefix_decode_allocated: false"));
-
-    // SortedUrls uses Stride8Prefix + Symbol -> lazily allocates both buffers on demand.
-    let urls = generate_column(Regime::SortedUrls, 64 * 1024);
-    let url_rows = urls.rows();
-    let url_block = codec
-        .encode_with(
-            frse::EncodeInput::slices(&url_rows),
-            EncodeOptions::new().with_scratch(&mut scratch),
-        )
-        .unwrap();
-    assert!(format!("{scratch:?}").contains("symbol_allocated: true"));
-    url_block
-        .decode()
-        .with_scratch(&mut scratch)
-        .all(&mut decoded_data, &mut offsets);
-    assert!(format!("{scratch:?}").contains("prefix_decode_allocated: true"));
-}
-
-#[test]
-fn decoder_with_scratch_matches_tls_across_all_decode_methods() {
-    let codec = FrseCodec::default();
-    let dict_rows: Vec<&[u8]> = (0..128)
-        .map(|i| [b"US".as_slice(), b"DE", b"JP", b"FR"][i % 4])
-        .collect();
-    let urls = generate_column(Regime::SortedUrls, 64 * 1024);
-    let cases = [
-        (
-            codec.encode(&dict_rows).unwrap(),
-            AnchorMode::WholeDictionary,
-        ),
-        (
-            codec.encode(&urls.rows()).unwrap(),
-            AnchorMode::Stride8Prefix,
-        ),
-    ];
-    let mut scratch = CodecScratch::new();
-    for (block, expected_mode) in cases {
-        assert_eq!(block.anchor_mode(), expected_mode);
-        let n = block.row_count();
-        let (mut d_tls, mut o_tls, mut d_scr, mut o_scr) = (vec![], vec![], vec![], vec![]);
-        block.decode().all(&mut d_tls, &mut o_tls);
-        block
-            .decode()
-            .with_scratch(&mut scratch)
-            .all(&mut d_scr, &mut o_scr);
-        assert_eq!((&d_tls, &o_tls), (&d_scr, &o_scr));
-
-        let (mut buf, mut off) = (
-            vec![0u8; block.total_raw_bytes() as usize],
-            vec![0u32; n as usize + 1],
-        );
-        assert_eq!(
-            block
-                .decode()
-                .with_scratch(&mut scratch)
-                .all_into(&mut buf, &mut off)
-                .unwrap(),
-            block.total_raw_bytes()
-        );
-        assert_eq!((&buf, &off), (&d_tls, &o_tls));
-
-        let range = 7..(n - 5);
-        block
-            .decode()
-            .range(range.clone(), &mut d_tls, &mut o_tls)
-            .unwrap();
-        block
-            .decode()
-            .with_scratch(&mut scratch)
-            .range(range, &mut d_scr, &mut o_scr)
-            .unwrap();
-        assert_eq!((&d_tls, &o_tls), (&d_scr, &o_scr));
-
-        let ids: Vec<u32> = (0..n).step_by(3).rev().collect();
-        block
-            .decode()
-            .indices(&ids, &mut d_tls, &mut o_tls)
-            .unwrap();
-        block
-            .decode()
-            .with_scratch(&mut scratch)
-            .indices(&ids, &mut d_scr, &mut o_scr)
-            .unwrap();
-        assert_eq!((&d_tls, &o_tls), (&d_scr, &o_scr));
-
-        let mask = vec![0x5555_5555_5555_5555u64; (n as usize).div_ceil(64)];
-        block.decode().mask(&mask, &mut d_tls, &mut o_tls).unwrap();
-        block
-            .decode()
-            .with_scratch(&mut scratch)
-            .mask(&mask, &mut d_scr, &mut o_scr)
-            .unwrap();
-        assert_eq!((&d_tls, &o_tls), (&d_scr, &o_scr));
-    }
+    verify_block_roundtrip_and_queries(&block, &row_refs);
 }
 
 /// Helper: assert a filter bitmap matches a brute-force predicate on every row (and has no dirty
@@ -505,7 +165,7 @@ fn skeleton_nibble16_simd_boundaries_with_and_without_pfor_exceptions() {
                     ResidualMode::SkeletonNibble16,
                     "{name} dirty={dirty} num_rows={num_rows} should pick SkeletonNibble16"
                 );
-                verify_block_roundtrip_and_queries(&block, &row_refs, None);
+                verify_block_roundtrip_and_queries(&block, &row_refs);
 
                 // Targeted filter checks on normal rows, delimiter-bearing needles, and exceptions.
                 let sample_row = row_refs[1];
@@ -621,7 +281,7 @@ fn nibble16_compressed_contains_across_odd_and_even_long_lengths() {
     let block = FrseCodec::default().encode(&row_refs).unwrap();
     assert_eq!(block.anchor_mode(), AnchorMode::Direct);
     assert_eq!(block.residual_mode(), ResidualMode::Nibble16);
-    verify_block_roundtrip_and_queries(&block, &row_refs, None);
+    verify_block_roundtrip_and_queries(&block, &row_refs);
 
     let mut bitmap = Vec::new();
     for needle in [
@@ -811,7 +471,7 @@ fn filter_lt_stride8_prefix_early_verdicts_and_edge_cases() {
     let row_refs: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
     let block = FrseCodec::default().encode(&row_refs).unwrap();
     assert_eq!(block.anchor_mode(), AnchorMode::Stride8Prefix);
-    verify_block_roundtrip_and_queries(&block, &row_refs, None);
+    verify_block_roundtrip_and_queries(&block, &row_refs);
 
     let mut bitmap = Vec::new();
     let bounds: &[&[u8]] = &[

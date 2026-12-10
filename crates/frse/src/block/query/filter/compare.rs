@@ -19,7 +19,7 @@ use crate::codecs::symbol::{
     SymbolStream, TokenVerdicts, VERDICT_SCRATCH, Verdict, scan_symbol_verdicts,
     symbol_early_exit_compare,
 };
-use crate::errors::RowError;
+use crate::errors::FrseError;
 use crate::util::bitmap::{ActiveRows, clear_bit, set_bit};
 use crate::util::bytes::lcp_len;
 use crate::util::narrow;
@@ -171,14 +171,14 @@ impl FrseBlock {
     ///
     /// # Errors
     ///
-    /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(row_count / 64)`
+    /// [`FrseError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(row_count / 64)`
     /// words.
     pub(in crate::block) fn filter_lt_impl(
         &self,
         bound: &[u8],
         selection_mask: Option<&[u64]>,
         output_bitmap: &mut Vec<u64>,
-    ) -> Result<(), RowError> {
+    ) -> Result<(), FrseError> {
         self.filter_compare_inner(
             RangeQuery {
                 op: RangeOp::Lt,
@@ -194,14 +194,14 @@ impl FrseBlock {
     ///
     /// # Errors
     ///
-    /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(row_count / 64)`
+    /// [`FrseError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(row_count / 64)`
     /// words.
     pub(in crate::block) fn filter_le_impl(
         &self,
         bound: &[u8],
         selection_mask: Option<&[u64]>,
         output_bitmap: &mut Vec<u64>,
-    ) -> Result<(), RowError> {
+    ) -> Result<(), FrseError> {
         self.filter_compare_inner(
             RangeQuery {
                 op: RangeOp::Le,
@@ -217,14 +217,14 @@ impl FrseBlock {
     ///
     /// # Errors
     ///
-    /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(row_count / 64)`
+    /// [`FrseError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(row_count / 64)`
     /// words.
     pub(in crate::block) fn filter_gt_impl(
         &self,
         bound: &[u8],
         selection_mask: Option<&[u64]>,
         output_bitmap: &mut Vec<u64>,
-    ) -> Result<(), RowError> {
+    ) -> Result<(), FrseError> {
         self.filter_compare_inner(
             RangeQuery {
                 op: RangeOp::Gt,
@@ -240,14 +240,14 @@ impl FrseBlock {
     ///
     /// # Errors
     ///
-    /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(row_count / 64)`
+    /// [`FrseError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(row_count / 64)`
     /// words.
     pub(in crate::block) fn filter_ge_impl(
         &self,
         bound: &[u8],
         selection_mask: Option<&[u64]>,
         output_bitmap: &mut Vec<u64>,
-    ) -> Result<(), RowError> {
+    ) -> Result<(), FrseError> {
         self.filter_compare_inner(
             RangeQuery {
                 op: RangeOp::Ge,
@@ -264,7 +264,7 @@ impl FrseBlock {
     ///
     /// # Errors
     ///
-    /// [`RowError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(row_count / 64)`
+    /// [`FrseError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(row_count / 64)`
     /// words.
     pub(in crate::block) fn filter_between_impl(
         &self,
@@ -272,7 +272,7 @@ impl FrseBlock {
         upper: Bound<&[u8]>,
         selection_mask: Option<&[u64]>,
         output_bitmap: &mut Vec<u64>,
-    ) -> Result<(), RowError> {
+    ) -> Result<(), FrseError> {
         let Some(active_rows) = self.begin_filter(selection_mask, output_bitmap)? else {
             return Ok(());
         };
@@ -450,7 +450,7 @@ impl FrseBlock {
         query: RangeQuery<'_>,
         selection_mask: Option<&[u64]>,
         output_bitmap: &mut Vec<u64>,
-    ) -> Result<(), RowError> {
+    ) -> Result<(), FrseError> {
         let RangeQuery { op, bound } = query;
         let Some(active_rows) = self.begin_filter(selection_mask, output_bitmap)? else {
             return Ok(());
@@ -1361,7 +1361,7 @@ fn filter_compare_direct_skeleton_constant_first(
 mod tests {
     use std::ops::Bound;
 
-    use crate::{AnchorMode, EncodeInput, EncodeOptions, FrseCodec, ResidualMode};
+    use crate::{AnchorMode, EncodeInput, FrseCodec, ResidualMode};
 
     fn xorshift(state: &mut u64) -> u64 {
         let mut x = *state;
@@ -1440,10 +1440,7 @@ mod tests {
             })
             .collect();
         FrseCodec::default()
-            .encode_with(
-                EncodeInput::slices(&slices).with_validity(&val),
-                EncodeOptions::new(),
-            )
+            .encode_with(EncodeInput::slices(&slices).with_validity(&val))
             .expect("encode")
     }
 

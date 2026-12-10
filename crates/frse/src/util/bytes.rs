@@ -6,6 +6,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 use fearless_simd::{Level, Simd, dispatch, mask8x16, prelude::*, u8x16};
 
 use crate::config::BLOCK_ROWS_MAX;
+#[cfg(test)]
 use crate::util::wire::WireSink;
 use crate::util::{narrow, u64_to_usize};
 
@@ -173,6 +174,7 @@ impl Hasher for FastHasher {
 /// [`BuildHasherDefault`] alias for [`FastHasher`].
 pub(crate) type FastBuildHasher = BuildHasherDefault<FastHasher>;
 
+#[cfg(test)]
 #[inline(always)]
 fn sipround(state0: &mut u64, state1: &mut u64, state2: &mut u64, state3: &mut u64) {
     *state0 = state0.wrapping_add(*state1);
@@ -193,6 +195,7 @@ fn sipround(state0: &mut u64, state1: &mut u64, state2: &mut u64, state3: &mut u
 
 /// Streaming keyed SipHash-2-4-128 (Aumasson & Bernstein 128-bit variant, little-endian `u128`)
 /// over bytes fed in any number of pieces, so a wire image can be hashed as it is written.
+#[cfg(test)]
 pub(crate) struct SipHasher24 {
     state: [u64; 4],
     /// Bytes of the current incomplete 8-byte word, little-endian from the low byte.
@@ -202,6 +205,7 @@ pub(crate) struct SipHasher24 {
     total_len: u64,
 }
 
+#[cfg(test)]
 impl SipHasher24 {
     pub(crate) fn new(key0: u64, key1: u64) -> Self {
         Self {
@@ -293,6 +297,7 @@ impl SipHasher24 {
     }
 }
 
+#[cfg(test)]
 impl WireSink for SipHasher24 {
     #[inline]
     fn push_byte(&mut self, byte: u8) {

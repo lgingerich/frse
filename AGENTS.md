@@ -6,7 +6,9 @@ Read `docs/ARCHITECTURE.md` before non-trivial changes.
 - Ask before assuming when requirements, architecture, or intent are unclear.
 - Think before coding on design or debugging; surface tradeoffs first.
 - Stay strictly in scope: only edit files required by the task. Mention unrelated follow-ups instead of making them.
-- Ask before restructuring code, changing public APIs, weakening lints/CI/profiles, adding dependencies, or running destructive actions.
+- **Pre-1.0 / breaking changes OK:** Breaking public API changes are fine—update callers directly instead of adding compatibility shims.
+- **Autonomy & scope:** No ceremony on local ops (tests, builds, dead-code cleanup). Ask only before weakening lints/CI/profiles, adding dependencies, or destructive actions.
+- **Small increments & doc hygiene:** Work in small chunks and commit per verified increment; delete completed temporary audit/plan `.md` files in the final commit.
 - Admit uncertainty instead of guessing.
 - No filler openers ("Great question", "Certainly"). Start with the answer or action; end with what changed and how it was verified.
 
@@ -51,6 +53,7 @@ cargo fmt --check
 CARGO_BUILD_WARNINGS=deny cargo clippy --workspace --all-targets --all-features -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
 cargo test --doc
+cargo check --release --all-features # when touching #[cfg(debug_assertions)] or hot paths
 cargo nextest run --all-targets --all-features --no-tests pass # or: cargo test --all-targets --all-features
 # --all-targets links the frse bench, which needs .bench_vendor/; without it use --lib --tests
 ```

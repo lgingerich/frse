@@ -17,7 +17,7 @@ use crate::codecs::symbol::{
     symbol_early_exit_eq_ignore_ascii_case, symbol_early_exit_starts_with,
     symbol_early_exit_starts_with_ignore_ascii_case, symbol_streams_cmp, symbol_streams_eq,
 };
-use crate::errors::RowError;
+use crate::errors::FrseError;
 use crate::util::bitmap::{is_valid_bit, validity_word, word_tail_mask};
 use crate::util::bytes::{ascii_eq_ignore_case, ascii_starts_with_ignore_case, slice_contains};
 use crate::util::narrow;
@@ -35,11 +35,11 @@ impl FrseBlock {
     /// Exact uncompressed byte length of `row_id` in strict `O(1)` time (`0` for `NULL` rows).
     ///
     /// # Errors
-    /// Returns [`RowError::IdOutOfBounds`] if `row_id >= self.row_count()`.
+    /// Returns [`FrseError::IdOutOfBounds`] if `row_id >= self.row_count()`.
     #[inline(always)]
-    pub(in crate::block) fn byte_len_impl(&self, row_id: u32) -> Result<u32, RowError> {
+    pub(in crate::block) fn byte_len_impl(&self, row_id: u32) -> Result<u32, FrseError> {
         if row_id >= self.row_count {
-            return Err(RowError::id_out_of_bounds(row_id));
+            return Err(FrseError::id_out_of_bounds(row_id));
         }
         Ok(narrow(self.row_byte_len(row_id as usize)))
     }
@@ -48,17 +48,17 @@ impl FrseBlock {
     /// `NULL` rows).
     ///
     /// # Errors
-    /// Returns [`RowError::RangeOutOfBounds`] if `range` is reversed or ends past
-    /// `self.row_count()`, or [`RowError::BufferTooSmall`] if `output.len() < range.len()`.
+    /// Returns [`FrseError::RangeOutOfBounds`] if `range` is reversed or ends past
+    /// `self.row_count()`, or [`FrseError::BufferTooSmall`] if `output.len() < range.len()`.
     pub(in crate::block) fn byte_lengths_range_impl(
         &self,
         range: Range<u32>,
         output: &mut [u32],
-    ) -> Result<(), RowError> {
-        RowError::check_range(&range, self.row_count)?;
+    ) -> Result<(), FrseError> {
+        FrseError::check_range(&range, self.row_count)?;
         let len = (range.end - range.start) as usize;
         if output.len() < len {
-            return Err(RowError::buffer_too_small(len as u64));
+            return Err(FrseError::buffer_too_small(len as u64));
         }
         if len == 0 {
             return Ok(());
@@ -111,9 +111,9 @@ impl FrseBlock {
     /// `NULL`), `O(1)` length reject, 1-hop anchor prefix short-circuit, and token early exit.
     ///
     /// # Errors
-    /// Returns [`RowError::IdOutOfBounds`] if `row_id >= self.row_count()`.
+    /// Returns [`FrseError::IdOutOfBounds`] if `row_id >= self.row_count()`.
     #[inline]
-    pub(in crate::block) fn eq_impl(&self, row_id: u32, needle: &[u8]) -> Result<bool, RowError> {
+    pub(in crate::block) fn eq_impl(&self, row_id: u32, needle: &[u8]) -> Result<bool, FrseError> {
         Ok(self.is_valid(row_id)? && self.eq_valid(row_id as usize, needle))
     }
 
@@ -121,9 +121,9 @@ impl FrseBlock {
     /// `NULL`).
     ///
     /// # Errors
-    /// Returns [`RowError::IdOutOfBounds`] if `row_id >= self.row_count()`.
+    /// Returns [`FrseError::IdOutOfBounds`] if `row_id >= self.row_count()`.
     #[inline]
-    pub(in crate::block) fn ne_impl(&self, row_id: u32, needle: &[u8]) -> Result<bool, RowError> {
+    pub(in crate::block) fn ne_impl(&self, row_id: u32, needle: &[u8]) -> Result<bool, FrseError> {
         Ok(self.is_valid(row_id)? && !self.eq_valid(row_id as usize, needle))
     }
 
@@ -237,14 +237,14 @@ impl FrseBlock {
     /// `right_row_id` is `NULL` (even when `left_row_id == right_row_id`).
     ///
     /// # Errors
-    /// Returns [`RowError::IdOutOfBounds`] if `left_row_id` or `right_row_id` is
+    /// Returns [`FrseError::IdOutOfBounds`] if `left_row_id` or `right_row_id` is
     /// `>= self.row_count()`.
     #[inline]
     pub(in crate::block) fn row_eq_impl(
         &self,
         left_row_id: u32,
         right_row_id: u32,
-    ) -> Result<bool, RowError> {
+    ) -> Result<bool, FrseError> {
         // `&`, not `&&`: both ids are bounds-checked even when the first row is `NULL`.
         let both_valid = self.is_valid(left_row_id)? & self.is_valid(right_row_id)?;
         Ok(both_valid
@@ -394,13 +394,13 @@ impl FrseBlock {
     /// is `NULL`), anchor short-circuit, and early exit.
     ///
     /// # Errors
-    /// Returns [`RowError::IdOutOfBounds`] if `row_id >= self.row_count()`.
+    /// Returns [`FrseError::IdOutOfBounds`] if `row_id >= self.row_count()`.
     #[inline]
     pub(in crate::block) fn starts_with_impl(
         &self,
         row_id: u32,
         prefix_needle: &[u8],
-    ) -> Result<bool, RowError> {
+    ) -> Result<bool, FrseError> {
         Ok(self.is_valid(row_id)? && self.starts_with_valid(row_id as usize, prefix_needle))
     }
 
@@ -514,13 +514,13 @@ impl FrseBlock {
     /// is `NULL`) and `O(|suffix|)` backward token early exit on `Symbol` blocks.
     ///
     /// # Errors
-    /// Returns [`RowError::IdOutOfBounds`] if `row_id >= self.row_count()`.
+    /// Returns [`FrseError::IdOutOfBounds`] if `row_id >= self.row_count()`.
     #[inline]
     pub(in crate::block) fn ends_with_impl(
         &self,
         row_id: u32,
         suffix_needle: &[u8],
-    ) -> Result<bool, RowError> {
+    ) -> Result<bool, FrseError> {
         Ok(self.is_valid(row_id)? && self.ends_with_valid(row_id as usize, suffix_needle))
     }
 
@@ -643,13 +643,13 @@ impl FrseBlock {
     /// anchor short-circuit and token early exit.
     ///
     /// # Errors
-    /// Returns [`RowError::IdOutOfBounds`] if `row_id >= self.row_count()`.
+    /// Returns [`FrseError::IdOutOfBounds`] if `row_id >= self.row_count()`.
     #[inline]
     pub(in crate::block) fn compare_bound_impl(
         &self,
         row_id: u32,
         bound: &[u8],
-    ) -> Result<Option<Ordering>, RowError> {
+    ) -> Result<Option<Ordering>, FrseError> {
         Ok(self
             .is_valid(row_id)?
             .then(|| self.compare_bound_valid(row_id as usize, bound)))
@@ -756,18 +756,18 @@ impl FrseBlock {
     /// Exact lexicographic less-than check `row < bound` (`false` if `NULL`).
     ///
     /// # Errors
-    /// Returns [`RowError::IdOutOfBounds`] if `row_id >= self.row_count()`.
+    /// Returns [`FrseError::IdOutOfBounds`] if `row_id >= self.row_count()`.
     #[inline]
-    pub(in crate::block) fn lt_impl(&self, row_id: u32, bound: &[u8]) -> Result<bool, RowError> {
+    pub(in crate::block) fn lt_impl(&self, row_id: u32, bound: &[u8]) -> Result<bool, FrseError> {
         Ok(self.compare_bound_impl(row_id, bound)? == Some(Ordering::Less))
     }
 
     /// Exact lexicographic less-than-or-equal check `row <= bound` (`false` if `NULL`).
     ///
     /// # Errors
-    /// Returns [`RowError::IdOutOfBounds`] if `row_id >= self.row_count()`.
+    /// Returns [`FrseError::IdOutOfBounds`] if `row_id >= self.row_count()`.
     #[inline]
-    pub(in crate::block) fn le_impl(&self, row_id: u32, bound: &[u8]) -> Result<bool, RowError> {
+    pub(in crate::block) fn le_impl(&self, row_id: u32, bound: &[u8]) -> Result<bool, FrseError> {
         Ok(matches!(
             self.compare_bound_impl(row_id, bound)?,
             Some(Ordering::Less | Ordering::Equal)
@@ -777,18 +777,18 @@ impl FrseBlock {
     /// Exact lexicographic greater-than check `row > bound` (`false` if `NULL`).
     ///
     /// # Errors
-    /// Returns [`RowError::IdOutOfBounds`] if `row_id >= self.row_count()`.
+    /// Returns [`FrseError::IdOutOfBounds`] if `row_id >= self.row_count()`.
     #[inline]
-    pub(in crate::block) fn gt_impl(&self, row_id: u32, bound: &[u8]) -> Result<bool, RowError> {
+    pub(in crate::block) fn gt_impl(&self, row_id: u32, bound: &[u8]) -> Result<bool, FrseError> {
         Ok(self.compare_bound_impl(row_id, bound)? == Some(Ordering::Greater))
     }
 
     /// Exact lexicographic greater-than-or-equal check `row >= bound` (`false` if `NULL`).
     ///
     /// # Errors
-    /// Returns [`RowError::IdOutOfBounds`] if `row_id >= self.row_count()`.
+    /// Returns [`FrseError::IdOutOfBounds`] if `row_id >= self.row_count()`.
     #[inline]
-    pub(in crate::block) fn ge_impl(&self, row_id: u32, bound: &[u8]) -> Result<bool, RowError> {
+    pub(in crate::block) fn ge_impl(&self, row_id: u32, bound: &[u8]) -> Result<bool, FrseError> {
         Ok(matches!(
             self.compare_bound_impl(row_id, bound)?,
             Some(Ordering::Greater | Ordering::Equal)
@@ -798,14 +798,14 @@ impl FrseBlock {
     /// Exact lexicographic comparison between two rows in this block (`None` if either is `NULL`).
     ///
     /// # Errors
-    /// Returns [`RowError::IdOutOfBounds`] if `left_row_id` or `right_row_id` is
+    /// Returns [`FrseError::IdOutOfBounds`] if `left_row_id` or `right_row_id` is
     /// `>= self.row_count()`.
     #[inline]
     pub(in crate::block) fn compare_rows_impl(
         &self,
         left_row_id: u32,
         right_row_id: u32,
-    ) -> Result<Option<Ordering>, RowError> {
+    ) -> Result<Option<Ordering>, FrseError> {
         // `&`, not `&&`: both ids are bounds-checked even when the first row is `NULL`.
         if !(self.is_valid(left_row_id)? & self.is_valid(right_row_id)?) {
             return Ok(None);
@@ -877,13 +877,13 @@ impl FrseBlock {
     /// Exact single-row substring check `row.contains(needle)` (`false` if `row_id` is `NULL`).
     ///
     /// # Errors
-    /// Returns [`RowError::IdOutOfBounds`] if `row_id >= self.row_count()`.
+    /// Returns [`FrseError::IdOutOfBounds`] if `row_id >= self.row_count()`.
     #[inline]
     pub(in crate::block) fn contains_impl(
         &self,
         row_id: u32,
         needle: &[u8],
-    ) -> Result<bool, RowError> {
+    ) -> Result<bool, FrseError> {
         if !self.is_valid(row_id)? {
             return Ok(false);
         }
@@ -1417,7 +1417,7 @@ fn compare_encoded_residuals(
 #[cfg(test)]
 mod tests {
     use crate::util::narrow;
-    use crate::{EncodeInput, EncodeOptions, FrseBlock, FrseCodec, ReadOptions};
+    use crate::{DecodeOptions, EncodeInput, FrseBlock, FrseCodec};
 
     fn build_narrow_dict_rows(bw: u8) -> (Vec<String>, Vec<usize>, Vec<u8>) {
         let distinct = if bw == 0 { 1usize } else { 1usize << bw };
@@ -1559,15 +1559,13 @@ mod tests {
                 } else {
                     EncodeInput::slices(&rows)
                 };
-                let block = codec
-                    .encode_with(input, EncodeOptions::new())
-                    .expect("encode");
+                let block = codec.encode_with(input).expect("encode");
                 assert!(
                     block.as_whole_dictionary().is_some(),
                     "expected WholeDictionary for bw={bw} nullable={nullable}"
                 );
                 let wire = block.to_bytes();
-                let lazy = FrseBlock::from_bytes_trusted(&wire, &ReadOptions::default())
+                let lazy = FrseBlock::from_bytes_trusted(&wire, &DecodeOptions::default())
                     .expect("trusted load");
                 assert_narrow_dict_block_parity(bw, nullable, &rows, &validity, &lazy);
             }

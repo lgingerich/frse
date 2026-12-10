@@ -13,20 +13,19 @@ use std::sync::{Arc, OnceLock};
 use super::assert_framed_totals;
 use super::residual::{
     FastResidual, ResidualFraming, ResidualPlan, SymbolChoice, encode_fast_residual,
-    encode_raw_residuals, encode_symbol_or_radix64_or_raw, select_symbol_table,
+    encode_symbol_or_radix64_or_raw, select_symbol_table,
 };
 use super::{
-    ANCHOR_TRAINING_BYTES_MIN, BlockContents, EncodeSettings, FRONT_CODING_SAVING_RATIO_MIN,
-    OwnedRowSource, SEED_FINGERPRINT_BYTES,
+    ANCHOR_TRAINING_BYTES_MIN, BlockContents, FRONT_CODING_SAVING_RATIO_MIN, OwnedRowSource,
 };
 use crate::block::{
     AnchorTable, AnchorWireState, BlockData, FrseBlock, PREFIX_DICTIONARY_PREFIXES_MAX,
     PrefixFrame, PrefixIndex, ResidualData, STRIDE8_ROWS, Sorted, Unsorted,
 };
 use crate::codecs::mini_block::{GroupKind, MINI_BLOCK_ROWS, MiniBlockIds};
-use crate::codecs::symbol::{SymbolScratchSlot, SymbolTable};
+use crate::codecs::symbol::SymbolTable;
 use crate::config::{
-    DECODE_BUFFER_PADDING, WHOLE_DICTIONARY_ANCHOR_BYTES_MAX,
+    CodecConfig, DECODE_BUFFER_PADDING, WHOLE_DICTIONARY_ANCHOR_BYTES_MAX,
     WHOLE_DICTIONARY_DISTINCT_PERCENT_MAX, WHOLE_DICTIONARY_FALLBACK_ROWS_MIN,
 };
 use crate::util::bytes::lcp_len;
@@ -122,8 +121,6 @@ struct PrefixFramePayload {
 struct AnchorCompression {
     wire_compressed: Option<Vec<u8>>,
     symbol_table: Option<Arc<SymbolTable>>,
-    /// Set when `symbol_table` is the caller's seed dictionary.
-    seed_fingerprint: Option<u128>,
 }
 
 struct WholeDictionaryDedup<'a> {
@@ -297,15 +294,14 @@ impl FrseBlock {
 
     pub(super) fn encode_whole_dictionary<'a, R: OwnedRowSource<'a>>(
         rows: R,
-        settings: EncodeSettings<'_>,
-        scratch: Option<&mut SymbolScratchSlot>,
+        config: &CodecConfig,
     ) -> Result<Self, R> {
         let row_count = rows.len();
         let Some(dedup) = Self::deduplicate_whole_dictionary_rows(&rows) else {
             return Err(rows);
         };
         if dedup.total_raw == 0 {
-            return Ok(Self::finish_zero_payload(rows, settings.config.checksum()));
+            return Ok(Self::finish_zero_payload(rows, config.checksum()));
         }
         let SortedWholeDictionaryAnchors {
             anchor_data,
@@ -344,7 +340,7 @@ impl FrseBlock {
         let WholeDictionaryAnchorCompression {
             compression,
             front_coded_lcp_wire,
-        } = compress_whole_dictionary_anchors(&anchor_data, &anchor_slices, settings, scratch);
+        } = compress_whole_dictionary_anchors(&anchor_data, &anchor_slices, config);
         drop(anchor_slices);
 
         let anchors = padded_sorted_anchor_table(
@@ -358,11 +354,10 @@ impl FrseBlock {
         );
         Ok(Self::assemble(
             rows,
-            settings.config.checksum(),
+            config.checksum(),
             BlockContents {
                 total_raw_bytes: total_raw,
                 symbol_table: compression.symbol_table,
-                external_seed_fingerprint: compression.seed_fingerprint,
                 data: BlockData::WholeDictionary {
                     anchors: crate::block::LazyAnchorTable::from_eager(anchors),
                     ids: mini_ids,
@@ -374,9 +369,8 @@ impl FrseBlock {
 
     pub(super) fn encode_stride8_prefix<'a, R: OwnedRowSource<'a>>(
         rows: R,
-        settings: EncodeSettings<'_>,
+        config: &CodecConfig,
         plan: ResidualPlan,
-        scratch: Option<&mut SymbolScratchSlot>,
     ) -> Self {
         let row_count = rows.len();
         let Stride8Anchors {
@@ -402,9 +396,8 @@ impl FrseBlock {
             },
             &residual_view,
             u64_to_usize(total_residual_bytes),
-            settings,
+            config,
             plan,
-            scratch,
         );
         let prefix = PrefixFrame {
             anchors: padded_unsorted_anchor_table(anchors, payload.anchors.wire_compressed),
@@ -413,11 +406,10 @@ impl FrseBlock {
         assert_framed_totals(&row_out_offsets, row_count, total_raw_bytes);
         Self::assemble(
             rows,
-            settings.config.checksum(),
+            config.checksum(),
             BlockContents {
                 total_raw_bytes: narrow(total_raw_bytes),
                 symbol_table: payload.anchors.symbol_table,
-                external_seed_fingerprint: payload.anchors.seed_fingerprint,
                 data: BlockData::Framed {
                     prefix: Some(prefix),
                     row_out_offsets,
@@ -430,9 +422,8 @@ impl FrseBlock {
     pub(super) fn encode_prefix_dictionary<'a, R: OwnedRowSource<'a>>(
         rows: R,
         sorted_prefixes: &[&[u8]],
-        settings: EncodeSettings<'_>,
+        config: &CodecConfig,
         plan: ResidualPlan,
-        scratch: Option<&mut SymbolScratchSlot>,
     ) -> Self {
         let row_count = rows.len();
         let anchor_bytes_total: usize = sorted_prefixes.iter().map(|prefix| prefix.len()).sum();
@@ -476,9 +467,8 @@ impl FrseBlock {
             },
             &residual_view,
             total_residual_bytes,
-            settings,
+            config,
             plan,
-            scratch,
         );
         let anchors = AnchorBytesOwned {
             data: anchor_data,
@@ -492,11 +482,10 @@ impl FrseBlock {
         assert_framed_totals(&row_out_offsets, row_count, total_raw_bytes);
         Self::assemble(
             rows,
-            settings.config.checksum(),
+            config.checksum(),
             BlockContents {
                 total_raw_bytes: narrow(total_raw_bytes),
                 symbol_table: payload.anchors.symbol_table,
-                external_seed_fingerprint: payload.anchors.seed_fingerprint,
                 data: BlockData::Framed {
                     prefix: Some(prefix),
                     row_out_offsets,
@@ -870,9 +859,8 @@ fn encode_prefix_frame_payload<'a, R: RowSource<'a>>(
     anchors: AnchorBytes<'a>,
     residuals: &R,
     total_residual_bytes: usize,
-    settings: EncodeSettings<'_>,
+    config: &CodecConfig,
     plan: ResidualPlan,
-    mut scratch: Option<&mut SymbolScratchSlot>,
 ) -> PrefixFramePayload {
     let anchor_data = anchors.data;
     assert_eq!(
@@ -884,48 +872,28 @@ fn encode_prefix_frame_payload<'a, R: RowSource<'a>>(
     if total_residual_bytes == 0 {
         return PrefixFramePayload {
             residuals: ResidualData::Empty,
-            anchors: compress_anchors_standalone(anchor_data, &anchors, settings, scratch),
+            anchors: compress_anchors_standalone(anchor_data, &anchors, config),
         };
     }
 
-    let (trained_symbol, deferred_radix64) = match plan {
-        ResidualPlan::Raw => {
-            return PrefixFramePayload {
-                residuals: encode_raw_residuals(
-                    residuals,
-                    total_residual_bytes,
-                    ResidualFraming::Prefixed,
-                ),
-                anchors: compress_anchors_standalone(anchor_data, &anchors, settings, scratch),
-            };
+    let ResidualPlan::Auto(trained_symbol) = plan;
+    let deferred_radix64 = if config.allow_radix() {
+        match encode_fast_residual(residuals, None, total_residual_bytes) {
+            FastResidual::Encoded(residual_data) => {
+                return PrefixFramePayload {
+                    residuals: residual_data,
+                    anchors: compress_anchors_standalone(anchor_data, &anchors, config),
+                };
+            }
+            FastResidual::Deferred(candidate) => candidate,
         }
-        ResidualPlan::Symbol => (None, None),
-        ResidualPlan::Auto(trained_symbol) => {
-            let deferred = if settings.config.allow_radix() {
-                match encode_fast_residual(residuals, None, total_residual_bytes) {
-                    FastResidual::Encoded(residual_data) => {
-                        return PrefixFramePayload {
-                            residuals: residual_data,
-                            anchors: compress_anchors_standalone(
-                                anchor_data,
-                                &anchors,
-                                settings,
-                                scratch,
-                            ),
-                        };
-                    }
-                    FastResidual::Deferred(candidate) => candidate,
-                }
-            } else {
-                None
-            };
-            (trained_symbol, deferred)
-        }
+    } else {
+        None
     };
 
     let choice = match trained_symbol {
         Some((symbol_table, encoder)) => SymbolChoice::Trained(symbol_table, encoder),
-        None => select_symbol_table(residuals, &anchors, settings, scratch.as_deref_mut()),
+        None => select_symbol_table(residuals, &anchors, config),
     };
     let residual_data = encode_symbol_or_radix64_or_raw(
         residuals,
@@ -933,12 +901,11 @@ fn encode_prefix_frame_payload<'a, R: RowSource<'a>>(
         &choice,
         deferred_radix64,
         ResidualFraming::Prefixed,
-        scratch.as_deref_mut(),
     );
     let residuals_use_symbol = matches!(residual_data, ResidualData::Symbol { .. });
     PrefixFramePayload {
         residuals: residual_data,
-        anchors: compress_anchors_with_choice(anchor_data, &choice, residuals_use_symbol, scratch),
+        anchors: compress_anchors_with_choice(anchor_data, &choice, residuals_use_symbol),
     }
 }
 
@@ -946,9 +913,8 @@ fn encode_prefix_frame_payload<'a, R: RowSource<'a>>(
 /// cost unless the residuals already pay it.
 fn compress_anchors_with_choice(
     anchor_data: &[u8],
-    choice: &SymbolChoice<'_>,
+    choice: &SymbolChoice,
     residuals_use_symbol: bool,
-    scratch: Option<&mut SymbolScratchSlot>,
 ) -> AnchorCompression {
     if residuals_use_symbol {
         assert!(
@@ -964,9 +930,7 @@ fn compress_anchors_with_choice(
     let anything_to_code = choice.symbol_table().symbol_count() > 0 && !anchor_data.is_empty();
     let wire_compressed = if anything_to_code && choice.encoder().covers_all_bytes(anchor_data) {
         let mut compressed = Vec::with_capacity(anchor_data.len());
-        choice
-            .encoder()
-            .encode_with_scratch(anchor_data, &mut compressed, scratch);
+        choice.encoder().encode(anchor_data, &mut compressed);
         if anchor_symbol_table_cost + compressed.len() < anchor_data.len() {
             shrink_if_oversized(&mut compressed);
             Some(compressed)
@@ -981,11 +945,6 @@ fn compress_anchors_with_choice(
     AnchorCompression {
         wire_compressed,
         symbol_table: uses_symbol.then(|| choice.symbol_table_arc()),
-        seed_fingerprint: if uses_symbol {
-            choice.seed_fingerprint()
-        } else {
-            None
-        },
     }
 }
 
@@ -1002,16 +961,15 @@ struct WholeDictionaryAnchorCompression {
 fn compress_whole_dictionary_anchors(
     anchor_data: &[u8],
     anchor_slices: &[&[u8]],
-    settings: EncodeSettings<'_>,
-    scratch: Option<&mut SymbolScratchSlot>,
+    config: &CodecConfig,
 ) -> WholeDictionaryAnchorCompression {
-    let standalone = |slot| WholeDictionaryAnchorCompression {
-        compression: compress_anchors_standalone(anchor_data, &anchor_slices, settings, slot),
+    let standalone = || WholeDictionaryAnchorCompression {
+        compression: compress_anchors_standalone(anchor_data, &anchor_slices, config),
         front_coded_lcp_wire: None,
     };
     let distinct = anchor_slices.len();
     if distinct < 2 || anchor_data.is_empty() {
-        return standalone(scratch);
+        return standalone();
     }
 
     let lcp_lens: Vec<u32> = anchor_slices
@@ -1021,7 +979,7 @@ fn compress_whole_dictionary_anchors(
     let total_lcp: usize = lcp_lens.iter().map(|&lcp| lcp as usize).sum();
     let lcp_wire_bytes = packed_u32_slice_wire_len(&lcp_lens);
     if total_lcp <= lcp_wire_bytes {
-        return standalone(scratch);
+        return standalone();
     }
     let encode_lcp_wire = |lens: &[u32]| {
         let mut buffer = Vec::with_capacity(lcp_wire_bytes);
@@ -1029,9 +987,9 @@ fn compress_whole_dictionary_anchors(
         buffer
     };
 
-    // When `SymbolTable` won't run on tiny unseeded tables, front-coding always wins here without
+    // When `SymbolTable` won't run on tiny tables, front-coding always wins here without
     // allocating suffix buffers.
-    let anchors_stay_raw = anchor_data.len() < ANCHOR_TRAINING_BYTES_MIN && settings.seed.is_none();
+    let anchors_stay_raw = anchor_data.len() < ANCHOR_TRAINING_BYTES_MIN;
     if anchors_stay_raw {
         return WholeDictionaryAnchorCompression {
             compression: AnchorCompression::default(),
@@ -1046,8 +1004,7 @@ fn compress_whole_dictionary_anchors(
             anchor_slices,
             &lcp_lens,
             anchor_data.len() - total_lcp,
-            settings,
-            scratch,
+            config,
         );
         return WholeDictionaryAnchorCompression {
             compression,
@@ -1059,16 +1016,12 @@ fn compress_whole_dictionary_anchors(
     // prefixes can fuse into multi-byte symbols; fall back to front-coded raw if plain `Symbol`
     // does not beat it.
     let front_coded_raw_wire = lcp_wire_bytes + (anchor_data.len() - total_lcp);
-    let plain = standalone(scratch);
+    let plain = standalone();
     if let (Some(compressed), Some(table)) = (
         &plain.compression.wire_compressed,
         &plain.compression.symbol_table,
     ) {
-        let symbol_table_overhead = if plain.compression.seed_fingerprint.is_some() {
-            SEED_FINGERPRINT_BYTES
-        } else {
-            table.wire_len()
-        };
+        let symbol_table_overhead = table.wire_len();
         if symbol_table_overhead + compressed.len() < front_coded_raw_wire {
             return plain;
         }
@@ -1084,8 +1037,7 @@ fn compress_front_coded_suffixes(
     anchor_slices: &[&[u8]],
     lcp_lens: &[u32],
     suffix_bytes: usize,
-    settings: EncodeSettings<'_>,
-    scratch: Option<&mut SymbolScratchSlot>,
+    config: &CodecConfig,
 ) -> AnchorCompression {
     let mut suffix_data = Vec::with_capacity(suffix_bytes);
     let suffix_slices: Vec<&[u8]> = anchor_slices
@@ -1101,55 +1053,25 @@ fn compress_front_coded_suffixes(
     for &suffix in &suffix_slices {
         suffix_data.extend_from_slice(suffix);
     }
-    compress_anchors_standalone(&suffix_data, &suffix_slices.as_slice(), settings, scratch)
+    compress_anchors_standalone(&suffix_data, &suffix_slices.as_slice(), config)
 }
 
 /// Compress standalone `anchor_data` (used by `WholeDictionary` and by `PrefixFrame` blocks whose
-/// residuals did not use `Symbol`), reusing `seed` if it covers `anchor_data` or training a
-/// per-block dictionary only when `anchor_data` is large enough to amortize it.
+/// residuals did not use `Symbol`), training a per-block dictionary only when `anchor_data` is
+/// large enough to amortize it.
 fn compress_anchors_standalone<'a, R: RowSource<'a>>(
     anchor_data: &[u8],
     anchors: &R,
-    settings: EncodeSettings<'_>,
-    scratch: Option<&mut SymbolScratchSlot>,
+    config: &CodecConfig,
 ) -> AnchorCompression {
-    if anchor_data.is_empty() {
+    if anchor_data.is_empty() || anchor_data.len() < ANCHOR_TRAINING_BYTES_MIN {
         return AnchorCompression::default();
     }
-    if let Some(seed_dictionary) = settings.seed
-        && seed_dictionary.symbol_table.symbol_count() > 0
-        && seed_dictionary.encoder().covers_all_bytes(anchor_data)
-    {
-        return compress_anchors_with_choice(
-            anchor_data,
-            &SymbolChoice::Seed(seed_dictionary),
-            false,
-            scratch,
-        );
-    }
-    if anchor_data.len() < ANCHOR_TRAINING_BYTES_MIN {
-        return AnchorCompression::default();
-    }
-    if settings.seed.is_none()
-        && let Some(cached) = settings.cached_symbol
-        && !cached.is_empty()
-        && cached.covers_all_bytes(anchor_data)
-    {
-        return compress_anchors_with_choice(
-            anchor_data,
-            &SymbolChoice::Cached(cached),
-            false,
-            scratch,
-        );
-    }
-    let mut scratch = scratch;
-    let (symbol_table, encoder) =
-        SymbolTable::train_scaled(anchors, 0, settings.config, scratch.as_deref_mut());
+    let (symbol_table, encoder) = SymbolTable::train_scaled(anchors, 0, config);
     compress_anchors_with_choice(
         anchor_data,
         &SymbolChoice::Trained(symbol_table, Box::new(encoder)),
         false,
-        scratch,
     )
 }
 
@@ -1225,13 +1147,8 @@ mod tests {
         assert!(padded[raw_len..].iter().all(|&b| b == 0));
 
         let config = CodecConfig::default();
-        let settings = EncodeSettings {
-            config: &config,
-            seed: None,
-            cached_symbol: None,
-        };
-        let block = FrseBlock::encode_whole_dictionary(src, settings, None)
-            .unwrap_or_else(|_| panic!("wd"));
+        let block =
+            FrseBlock::encode_whole_dictionary(src, &config).unwrap_or_else(|_| panic!("wd"));
         let (mut dec, mut off) = (Vec::new(), Vec::new());
         block.decode().all(&mut dec, &mut off);
         for (i, exp) in rows.iter().enumerate() {
@@ -1255,77 +1172,5 @@ mod tests {
             row_count: distinct * 2,
         };
         assert!(FrseBlock::deduplicate_whole_dictionary_rows(&big).is_none());
-    }
-
-    #[test]
-    fn explicit_codec_scratch_never_allocates_symbol_tls_on_anchor_paths() {
-        use crate::block::{AnchorMode, CodecScratch, EncodeInput, EncodeOptions, FrseCodec};
-        use crate::codecs::symbol::{SeedDictionary, has_symbol_train_thread_scratch};
-
-        let sorted_urls: Vec<String> = (0..1024)
-            .map(|i| {
-                format!(
-                    "org-{:03}.example.com/tenant-{:03}/service-{:03}/item-{:04}-payload-alpha-{:04}",
-                    i / 16,
-                    i / 8,
-                    i / 4,
-                    i,
-                    i * 7
-                )
-            })
-            .collect();
-        let unsorted_urls: Vec<String> = (0..512)
-            .map(|i| {
-                let prefix = [
-                    "https://cdn.example.net/assets/images/2026/",
-                    "https://api.example.org/v1/telemetry/events/",
-                    "https://storage.example.io/buckets/prod-us-east/",
-                    "https://auth.example.com/oauth2/sessions/tokens/",
-                ][i % 4];
-                format!("{prefix}item-{i:05}-hash-{:08x}", i * 2_654_435_761usize)
-            })
-            .collect();
-        let dict_entries: Vec<String> = (0..128)
-            .map(|i| {
-                format!(
-                    "arn:aws:s3:::prod-analytics-warehouse-bucket-us-east-1/partition-{i:03}/data.parquet"
-                )
-            })
-            .collect();
-        let unsorted_refs_seed: Vec<&[u8]> = unsorted_urls.iter().map(String::as_bytes).collect();
-        let seed = SeedDictionary::train(&unsorted_refs_seed, &CodecConfig::default());
-
-        std::thread::spawn(move || {
-            assert!(!has_symbol_train_thread_scratch());
-            let codec = FrseCodec::default();
-            let mut scratch = CodecScratch::new();
-            let sorted_refs: Vec<&[u8]> = sorted_urls.iter().map(String::as_bytes).collect();
-            let unsorted_refs: Vec<&[u8]> = unsorted_urls.iter().map(String::as_bytes).collect();
-            let wd_refs: Vec<&[u8]> = (0..1024)
-                .map(|i| dict_entries[i % dict_entries.len()].as_bytes())
-                .collect();
-
-            for (rows, expected, use_seed) in [
-                (&sorted_refs, AnchorMode::Stride8Prefix, false),
-                (&unsorted_refs, AnchorMode::PrefixDictionary, false),
-                (&wd_refs, AnchorMode::WholeDictionary, false),
-                (&unsorted_refs, AnchorMode::PrefixDictionary, true),
-            ] {
-                let mut opts = EncodeOptions::new().with_scratch(&mut scratch);
-                if use_seed {
-                    opts = opts.with_seed(&seed);
-                }
-                let block = codec
-                    .encode_with(EncodeInput::slices(rows), opts)
-                    .expect("encode");
-                assert_eq!(block.anchor_mode(), expected);
-                assert!(
-                    !has_symbol_train_thread_scratch(),
-                    "explicit CodecScratch leaked TLS SYM_SCRATCH on {expected:?} (seed={use_seed})"
-                );
-            }
-        })
-        .join()
-        .expect("worker thread panicked");
     }
 }
