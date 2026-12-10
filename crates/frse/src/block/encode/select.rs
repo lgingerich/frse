@@ -17,7 +17,7 @@ use crate::codecs::mini_block::{
 use crate::codecs::radix::{RADIX64_DISTINCT_BYTES_MAX, RadixSample, discover_radix64_sample};
 use crate::codecs::symbol::{SymbolEncoder, SymbolProbeResult, SymbolProbeTargets, SymbolTable};
 use crate::config::CodecConfig;
-use crate::util::bytes::{FIBONACCI_HASH_MULTIPLIER, FastBuildHasher, lcp_len, mask_popcount};
+use crate::util::bytes::{FIBONACCI_HASH_MULTIPLIER, lcp_len, mask_popcount};
 use crate::util::input::RowSource;
 use crate::util::wire::{
     estimate_packed_u32_lens_scaled, estimate_packed_u32_range, estimate_packed_u32_slice_scaled,
@@ -647,8 +647,9 @@ struct AnchorSampleTally<'a> {
     byte_mask_saturated: bool,
     length_histogram: [u16; 65],
     sampled_bytes: u32,
-    /// Distinct row -> (last chunk id, chunk incidence count).
-    unique_map: HashMap<&'a [u8], (u16, u16), FastBuildHasher>,
+    /// Distinct row -> (last chunk id, chunk incidence count). Uses randomized SipHash so
+    /// adversarial colliding rows cannot degrade sampling to `O(S^2 * L)`.
+    unique_map: HashMap<&'a [u8], (u16, u16)>,
     /// Distinct rows in first-seen order (never iterated from `unique_map`).
     unique_rows: Vec<&'a [u8]>,
     unique_bytes: u32,
@@ -676,10 +677,7 @@ impl<'a> AnchorSampleTally<'a> {
             byte_mask_saturated: false,
             length_histogram: [0; 65],
             sampled_bytes: 0,
-            unique_map: HashMap::with_capacity_and_hasher(
-                valid_capacity,
-                FastBuildHasher::default(),
-            ),
+            unique_map: HashMap::with_capacity(valid_capacity),
             unique_rows: Vec::with_capacity(valid_capacity),
             unique_bytes: 0,
             constant_chunks: 0,
@@ -781,7 +779,9 @@ impl<'a> AnchorSampleTally<'a> {
                     seen_anchor = true;
                     continue;
                 }
-                let prefix_len: u16 = narrow(lcp_len(anchor, row).min(usize::from(u16::MAX)));
+                let anchor_cap = &anchor[..anchor.len().min(usize::from(u16::MAX))];
+                let row_cap = &row[..row.len().min(usize::from(u16::MAX))];
+                let prefix_len: u16 = narrow(lcp_len(anchor_cap, row_cap));
                 self.stride8_non_anchor_lcp += u32::from(prefix_len);
                 self.stride8_prefix_len_max = self.stride8_prefix_len_max.max(prefix_len);
             }
@@ -1496,8 +1496,10 @@ fn estimate_stride8_wire(context: &MdlProbeContext<'_>) -> (usize, Option<Traine
         let anchor_prefix_len = anchor.len().min(usize::from(u16::MAX));
         prefix_lens.push(narrow(anchor_prefix_len));
         residuals.push(&anchor[anchor_prefix_len..]);
+        let anchor_cap = &anchor[..anchor_prefix_len];
         for &row in &group[1..] {
-            let prefix_len = lcp_len(anchor, row).min(usize::from(u16::MAX));
+            let row_cap = &row[..row.len().min(usize::from(u16::MAX))];
+            let prefix_len = lcp_len(anchor_cap, row_cap);
             prefix_lens.push(narrow(prefix_len));
             residuals.push(&row[prefix_len..]);
         }
@@ -1660,7 +1662,13 @@ pub(super) fn mine_frequent_prefixes<'a>(
         return None;
     }
 
-    let mut sorted = sample.to_vec();
+    // Truncate each sampled slice to `MINED_PREFIX_LEN_MAX` before sorting and computing LCPs so
+    // long rows sharing multi-MB prefixes stay `O(S log S * MINED_PREFIX_LEN_MAX)` instead of
+    // `O(S log S * L)`.
+    let mut sorted: Vec<&'a [u8]> = sample
+        .iter()
+        .map(|&row| &row[..row.len().min(MINED_PREFIX_LEN_MAX)])
+        .collect();
     sorted.sort_unstable();
     let candidates = mine_frequent_prefixes_lcp_intervals(&sorted, support_min);
     let selected = mine_frequent_prefixes_select(candidates);
@@ -1761,19 +1769,21 @@ fn mine_frequent_prefixes_select<'a>(mut candidates: Vec<(&'a [u8], usize)>) -> 
         if selected.len() >= PREFIX_DICTIONARY_PREFIXES_MAX {
             break;
         }
-        if selected
-            .iter()
-            .any(|&existing| existing.starts_with(prefix) || prefix.starts_with(existing))
+        // Maintain `selected` in sorted order: because it is prefix-free, a candidate can only
+        // conflict with its immediate predecessor or successor (`O(log P * L)` instead of
+        // `O(P * L)`).
+        let pos = selected.partition_point(|&existing| existing < prefix);
+        if (pos > 0 && prefix.starts_with(selected[pos - 1]))
+            || (pos < selected.len() && selected[pos].starts_with(prefix))
         {
             continue;
         }
-        selected.push(prefix);
+        selected.insert(pos, prefix);
     }
     assert!(
         selected.len() <= PREFIX_DICTIONARY_PREFIXES_MAX,
         "the selection loop stops at the PrefixDictionary capacity"
     );
-    selected.sort_unstable();
     selected
 }
 

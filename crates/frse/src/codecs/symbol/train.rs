@@ -563,7 +563,9 @@ impl FlatPhraseSet {
             self.touched.len() * 2 < self.hashes.len(),
             "round_capacity <= SYMBOLS_MAX keeps the phrase set under half full"
         );
-        let mut slot_index = u64_to_usize(hash & u64::from(self.mask));
+        // `fnv64_parts` sets bit 0 to 1, so shift right by 1 to use every bucket instead of only
+        // odd slots.
+        let mut slot_index = u64_to_usize((hash >> 1) & u64::from(self.mask));
         for _ in 0..self.hashes.len() {
             let existing_hash = self.hashes[slot_index];
             if existing_hash == 0 {

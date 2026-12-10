@@ -2402,6 +2402,12 @@ pub(super) fn read_sorted_anchor_table_inner<S: IntegrityChecked>(
         row_count,
         anchor_count,
     )?;
+    check_whole_dictionary_anchor_bounds(
+        anchor_count,
+        anchor_wire_compressed,
+        decoded_bytes_max,
+        reader.remaining(),
+    )?;
     let byte_offsets = read_packed_u32_lens(reader, anchor_count)?;
     let payload = resolve_anchor_payload_flags(anchor_wire_compressed, symbol_table)?;
     if anchor_front_coded {
@@ -2499,6 +2505,35 @@ fn read_unsorted_anchor_table<S: IntegrityChecked>(
         wire_state,
         narrow(len_max),
     ))
+}
+
+/// Validate `WholeDictionary` `anchor_count` against `decoded_bytes_max` and the remaining wire
+/// payload size (`O(1)`): because strictly sorted anchors contain at most one empty string,
+/// `anchor_count - 1` is a hard lower bound on both total decoded anchor bytes and total suffix
+/// bytes in the wire payload. Shared by [`FrseBlock::from_bytes`] and [`super::FrseBlockRef`].
+pub(super) fn check_whole_dictionary_anchor_bounds(
+    anchor_count: usize,
+    anchor_wire_compressed: bool,
+    decoded_bytes_max: usize,
+    wire_bytes_available: usize,
+) -> Result<(), FrseError> {
+    let min_anchor_bytes = anchor_count.saturating_sub(1);
+    if min_anchor_bytes > decoded_bytes_max {
+        return Err(FrseError::LimitExceeded {
+            detail: "WholeDictionary anchor count exceeds DecodeOptions::decoded_bytes_max",
+        });
+    }
+    let max_decoded_from_wire = if anchor_wire_compressed {
+        wire_bytes_available.saturating_mul(usize::from(crate::codecs::symbol::PHRASE_LEN_MAX))
+    } else {
+        wire_bytes_available
+    };
+    if min_anchor_bytes > max_decoded_from_wire {
+        return Err(FrseError::CorruptBlock {
+            detail: "WholeDictionary anchor count exceeds wire payload capacity",
+        });
+    }
+    Ok(())
 }
 
 /// Reject an anchor count that does not fit `anchor_mode`, `anchor_front_coded`, and `row_count`.
@@ -3812,5 +3847,35 @@ mod tests {
             FrseBlock::from_bytes_trusted(&framed.to_bytes(), &DecodeOptions::default())
                 .expect("trusted framed");
         assert_eq!(framed_trusted.whole_dictionary_count(), None);
+    }
+
+    #[test]
+    fn sorted_anchor_table_rejects_anchor_count_bomb_before_unpacking_lens() {
+        // Forged 4-byte buffer claiming `anchor_count = u32::MAX` with tight `decoded_bytes_max`:
+        // must fail with `LimitExceeded` before reading or allocating `anchor_lens`.
+        let forged = u32::MAX.to_le_bytes();
+        let err = read_sorted_anchor_table_inner::<Trusted>(
+            &mut WireReader::new(&forged),
+            false,
+            false,
+            1,
+            1024,
+            None,
+        )
+        .expect_err("anchor count bomb must be rejected");
+        assert!(matches!(err, FrseError::LimitExceeded { .. }));
+
+        // Even under default `decoded_bytes_max = u32::MAX`, `anchor_count = u32::MAX` on a tiny
+        // wire payload must fail with `CorruptBlock` before unpacking constant-run `anchor_lens`.
+        let err_default = read_sorted_anchor_table_inner::<Trusted>(
+            &mut WireReader::new(&forged),
+            false,
+            false,
+            1,
+            BLOCK_UNCOMPRESSED_BYTES_MAX as usize,
+            None,
+        )
+        .expect_err("default-options constant-run anchor bomb must be rejected");
+        assert!(matches!(err_default, FrseError::CorruptBlock { .. }));
     }
 }

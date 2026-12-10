@@ -1552,8 +1552,11 @@ impl<'a> BorrowedPackedU32<'a> {
     }
 
     /// Stream every group's unpacked values into `visit` with **zero heap allocation**.
-    pub(crate) fn for_each_group(&self, visit: impl FnMut(&[u32])) -> Result<(), FrseError> {
-        for_each_packed_group(self.raw, self.len(), PackedWidth::U32, visit)
+    pub(crate) fn for_each_group(&self, mut visit: impl FnMut(&[u32])) -> Result<(), FrseError> {
+        try_for_each_packed_group(self.raw, self.len(), PackedWidth::U32, |group| {
+            visit(group);
+            Ok(())
+        })
     }
 
     /// Unpack all elements into `out[..self.count]` with **zero heap allocation**, checking
@@ -1780,7 +1783,9 @@ impl<'a> BorrowedPackedU32<'a> {
     /// [`Self::unpack_group_at`].
     pub(crate) fn group_offsets(&self) -> Result<Vec<u32>, FrseError> {
         let group_count = self.len().div_ceil(PACKED_GROUP_SIZE);
-        let mut group_byte_offsets = Vec::with_capacity(group_count);
+        // Cap initial reservation to `raw.len()` so malformed tiny payloads with huge `count`
+        // fail in `parse_group` before allocating `O(count / 64)` memory.
+        let mut group_byte_offsets = Vec::with_capacity(group_count.min(self.raw.len()));
         let mut reader = WireReader::new(self.raw);
         let mut remaining = self.len();
         while remaining > 0 {
@@ -1826,13 +1831,13 @@ impl<'a> BorrowedPackedU32<'a> {
 }
 
 /// Walk all `count` packed elements in `raw`, unpacking each `1..=64`-element group into a stack
-/// buffer and passing it to `on_group`.
+/// buffer and passing it to `on_group` (short-circuiting on `Err`).
 #[inline]
-fn for_each_packed_group(
+fn try_for_each_packed_group(
     raw: &[u8],
     count: usize,
     width: PackedWidth,
-    mut on_group: impl FnMut(&[u32]),
+    mut on_group: impl FnMut(&[u32]) -> Result<(), FrseError>,
 ) -> Result<(), FrseError> {
     let mut inner = WireReader::new(raw);
     let mut remaining = count;
@@ -1846,16 +1851,28 @@ fn for_each_packed_group(
             group_buffer.fill(group.value_min);
             for _ in 0..run_groups {
                 let len = remaining.min(PACKED_GROUP_SIZE);
-                on_group(&group_buffer[..len]);
+                on_group(&group_buffer[..len])?;
                 remaining -= len;
             }
         } else {
             unpack_group_checked(group, group_len, width, &mut group_buffer)?;
-            on_group(&group_buffer[..group_len]);
+            on_group(&group_buffer[..group_len])?;
             remaining -= group_len;
         }
     }
     inner.finish()
+}
+
+/// Stream-read `count` `PackedU32` elements from `reader` group-by-group (`1..=64` values per
+/// callback), returning the raw payload length before unpacking and short-circuiting on any
+/// caller error so invalid constant runs fail in `O(1)` memory.
+pub(crate) fn try_for_each_packed_u32_group(
+    reader: &mut WireReader<'_>,
+    count: usize,
+    on_group: impl FnMut(&[u32]) -> Result<(), FrseError>,
+) -> Result<(), FrseError> {
+    let raw = borrow_packed_groups_raw(reader, count, PackedWidth::U32)?;
+    try_for_each_packed_group(raw, count, PackedWidth::U32, on_group)
 }
 
 /// Read `count` `PackedU16` values, validating bounds, canonical group encoding, and `u16` range
@@ -1865,11 +1882,13 @@ pub(crate) fn read_packed_u16_slice(
     count: usize,
 ) -> Result<Vec<u16>, FrseError> {
     let raw = borrow_packed_groups_raw(reader, count, PackedWidth::U16)?;
-    let mut values = Vec::with_capacity(count);
-    for_each_packed_group(raw, count, PackedWidth::U16, |group| {
+    let initial_cap = count.min(raw.len().saturating_mul(PACKED_GROUP_SIZE));
+    let mut values = Vec::with_capacity(initial_cap);
+    try_for_each_packed_group(raw, count, PackedWidth::U16, |group| {
         for &value in group {
             values.push(narrow(value));
         }
+        Ok(())
     })?;
     Ok(values)
 }
@@ -1883,13 +1902,16 @@ pub(crate) fn read_packed_u32_into(
 ) -> Result<(), FrseError> {
     let raw = borrow_packed_groups_raw(reader, count, PackedWidth::U32)?;
     out.clear();
-    out.reserve(count);
-    for_each_packed_group(raw, count, PackedWidth::U32, |group| {
+    let initial_cap = count.min(raw.len().saturating_mul(PACKED_GROUP_SIZE));
+    out.reserve(initial_cap);
+    try_for_each_packed_group(raw, count, PackedWidth::U32, |group| {
         out.extend_from_slice(group);
+        Ok(())
     })
 }
 
 /// Read `count` `PackedU32` values, validating bounds and canonical group encoding.
+#[cfg(test)]
 pub(crate) fn read_packed_u32_slice(
     reader: &mut WireReader<'_>,
     count: usize,
@@ -1909,7 +1931,12 @@ pub(crate) fn read_packed_u32_lens(
     let offset_count = count.checked_add(1).ok_or(FrseError::CorruptBlock {
         detail: "prefix-sum offset count overflow",
     })?;
-    let mut prefix_offsets = Vec::with_capacity(offset_count);
+    let initial_cap = offset_count.min(
+        raw.len()
+            .saturating_mul(PACKED_GROUP_SIZE)
+            .saturating_add(1),
+    );
+    let mut prefix_offsets = Vec::with_capacity(initial_cap);
     prefix_offsets.push(0u32);
     let mut running_offset = 0u32;
     let mut inner = WireReader::new(raw);
@@ -2539,5 +2566,18 @@ mod tests {
                 assert!(reader.finish().is_ok());
             }
         }
+    }
+
+    #[test]
+    fn packed_readers_reject_forged_huge_count_on_tiny_payload_without_oom() {
+        // 5-byte malformed payload (`payload_len = 1`, `raw = [0xFF]`) claiming 2B elements.
+        let forged = [1u8, 0, 0, 0, 0xFF];
+        let huge_count = 2_000_000_000usize;
+        assert!(read_packed_u16_slice(&mut WireReader::new(&forged), huge_count).is_err());
+        assert!(read_packed_u32_slice(&mut WireReader::new(&forged), huge_count).is_err());
+        assert!(read_packed_u32_lens(&mut WireReader::new(&forged), huge_count).is_err());
+        let borrowed = BorrowedPackedU32::borrow(&mut WireReader::new(&forged), narrow(huge_count))
+            .expect("borrow");
+        assert!(borrowed.group_offsets().is_err());
     }
 }

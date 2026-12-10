@@ -163,8 +163,13 @@ impl<'a> FrseBlockRef<'a> {
         let symbol_wire_bytes = symbol_before - reader.remaining();
 
         // 2. Borrowed metadata (`O(1)` zero-copy across all anchor modes).
-        let (metadata, radix_wire_bytes) =
-            parse_borrowed_metadata(reader, flags, row_count, anchor_front_coded)?;
+        let (metadata, radix_wire_bytes) = parse_borrowed_metadata(
+            reader,
+            flags,
+            row_count,
+            anchor_front_coded,
+            options.decoded_bytes_max as usize,
+        )?;
         let fixed_overhead_bytes = (WIRE_HEADER_BYTES
             + if has_checksum { WIRE_CHECKSUM_BYTES } else { 0 }
             + symbol_wire_bytes
@@ -256,9 +261,9 @@ impl<'a> FrseBlockRef<'a> {
     /// Returns [`FrseError`] if the borrowed wire stream is truncated, corrupt, or overflows the
     /// 32-bit uncompressed block length ceiling.
     pub fn total_raw_bytes(&self) -> Result<u32, FrseError> {
-        self.total_raw_bytes
+        *self
+            .total_raw_bytes
             .get_or_init(|| self.compute_total_raw_bytes_borrowed())
-            .clone()
     }
 
     fn compute_total_raw_bytes_borrowed(&self) -> Result<u32, FrseError> {
@@ -698,7 +703,7 @@ impl<'a> FrseBlockRef<'a> {
             .get_or_init(|| self.materialize_block().map(Box::new))
         {
             Ok(block) => Ok(block),
-            Err(err) => Err(err.clone()),
+            Err(err) => Err(*err),
         }
     }
 
@@ -707,7 +712,7 @@ impl<'a> FrseBlockRef<'a> {
         if let Some(cached) = self.owned.get() {
             return match cached {
                 Ok(block) => Ok((**block).clone()),
-                Err(err) => Err(err.clone()),
+                Err(err) => Err(*err),
             };
         }
         self.materialize_block()
@@ -790,6 +795,7 @@ fn parse_borrowed_metadata<'a>(
     flags: HeaderFlags,
     row_count: u32,
     anchor_front_coded: bool,
+    decoded_bytes_max: usize,
 ) -> Result<(BorrowedMetadata<'a>, usize), FrseError> {
     match flags.anchor_mode {
         AnchorMode::Direct => parse_direct_borrowed_metadata(reader, flags, row_count),
@@ -802,6 +808,7 @@ fn parse_borrowed_metadata<'a>(
                 flags,
                 row_count,
                 anchor_front_coded,
+                decoded_bytes_max,
             )?;
             Ok((metadata, 0))
         }
@@ -847,6 +854,7 @@ fn parse_whole_dictionary_borrowed_metadata<'a>(
     flags: HeaderFlags,
     row_count: u32,
     front_coded: bool,
+    decoded_bytes_max: usize,
 ) -> Result<BorrowedMetadata<'a>, FrseError> {
     let (anchor_count, anchor_lens, raw_wire) =
         super::wire::borrow_anchor_table_lens(&mut reader, front_coded)?;
@@ -855,6 +863,12 @@ fn parse_whole_dictionary_borrowed_metadata<'a>(
         front_coded,
         row_count as usize,
         anchor_count as usize,
+    )?;
+    super::wire::check_whole_dictionary_anchor_bounds(
+        anchor_count as usize,
+        flags.anchor_wire_compressed,
+        decoded_bytes_max,
+        raw_wire.len(),
     )?;
     let anchor_bounds = if anchor_count == 0 || flags.anchor_wire_compressed {
         BorrowedAnchorBounds::None

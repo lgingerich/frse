@@ -1626,8 +1626,8 @@ fn ext_all_ascii_roundtrip_and_corrupt_wire_rejection() {
     assert_eq!(non_ascii_symbol.residual_mode(), ResidualMode::Symbol);
     check_roundtrip(&non_ascii_symbol, false);
 
-    let mut non_ascii_radix_owned: Vec<String> = (0..64)
-        .map(|i| format!("{:016x}", (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)))
+    let mut non_ascii_radix_owned: Vec<String> = (0..64u64)
+        .map(|i| format!("{:016x}", i.wrapping_mul(0x9E37_79B9_7F4A_7C15)))
         .collect();
     non_ascii_radix_owned[3] = "café_exception!!".to_owned();
     let non_ascii_radix_rows: Vec<&[u8]> =

@@ -115,7 +115,7 @@ impl FrseBlock {
             detail: "decoded row_offsets length overflow",
         })?;
         if row_offsets.len() < need_offsets {
-            return Err(FrseError::buffer_too_small(need_offsets as u64).into());
+            return Err(FrseError::buffer_too_small(need_offsets as u64));
         }
         if row_count == 0 {
             row_offsets[0] = 0;
@@ -124,7 +124,7 @@ impl FrseBlock {
         let total_raw_bytes = self.total_raw_bytes();
         let total_raw = total_raw_bytes as usize;
         if output.len() < total_raw {
-            return Err(FrseError::buffer_too_small(total_raw as u64).into());
+            return Err(FrseError::buffer_too_small(total_raw as u64));
         }
         let offsets_slice = &mut row_offsets[..need_offsets];
         if total_raw == 0 {
@@ -688,6 +688,10 @@ mod tests {
     }
 
     #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "test verifies append_range prefix preservation across framed and whole-dictionary layouts"
+    )]
     fn append_range_preserves_prefix_across_framed_and_whole_dictionary() {
         let codec = FrseCodec::default();
         let enc = |rows: &[Vec<u8>]| {

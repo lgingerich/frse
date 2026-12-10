@@ -1271,68 +1271,90 @@ fn decode_prefix_symbol_batched_entry(
     });
 }
 
+/// Drain leading oversized rows (`batch_end == row`) across the 4 quarters without rescanning
+/// stationary quarters. Returns `(hit_end, rows, batch_ends, offsets)`.
+#[inline]
+fn drain_oversized_prefix_quarters<S: Simd>(
+    (simd, prefix, stream, row_out_offsets): (S, &PrefixFrame, SymbolStream<'_>, &[u32]),
+    (mut rows, safe_ends, mut batch_ends): ([usize; 4], [usize; 4], [usize; 4]),
+    (mut offsets, outputs): ([usize; 4], [&mut [u8]; 4]),
+) -> (bool, [usize; 4], [usize; 4], [usize; 4]) {
+    let mut hit_end = false;
+    for q in 0..4 {
+        while batch_ends[q] == rows[q] {
+            offsets[q] += decode_one_prefix_symbol_row(
+                simd,
+                prefix,
+                stream,
+                row_out_offsets,
+                rows[q],
+                &mut outputs[q][offsets[q]..],
+            );
+            rows[q] += 1;
+            if rows[q] >= safe_ends[q] {
+                hit_end = true;
+                break;
+            }
+            batch_ends[q] = next_prefix_batch_end(prefix, row_out_offsets, rows[q]..safe_ends[q]);
+        }
+    }
+    (hit_end, rows, batch_ends, offsets)
+}
+
 // Flat 4-quarter unrolled SIMD batch kernel: keeping all 4 quarter cursors in one function avoids
-// borrow/register splitting across the hot 2-pass loop. Only per-batch work (the two passes)
-// and the post-loop tail move to helpers. The cursors stay 12 named locals: per-lane arrays (as
-// in `decode_prefix_rows_four_quarter`) cost `1_LowCardEnums` `starts_with` 16-18% and `lt`
-// 4-8% across regimes through code layout in three A/B runs.
+// borrow/register splitting across the hot 2-pass loop. Only per-batch work (the two passes), the
+// cold oversized-row drain, and the post-loop tail move to helpers. The cursors stay 12 named
+// locals: per-lane arrays (as in `decode_prefix_rows_four_quarter`) cost `1_LowCardEnums`
+// `starts_with` 16-18% and `lt` 4-8% across regimes through code layout in three A/B runs.
 #[inline(always)]
 fn decode_prefix_symbol_batched<S: Simd, C: PrefixCursor<S>>(
     simd: S,
     (prefix, cursor): (&PrefixFrame, C),
     stream: SymbolStream<'_>,
     row_out_offsets: &[u32],
-    [quarter0, quarter1, quarter2, quarter3]: [Quarter<'_>; 4],
+    [q0, q1, q2, q3]: [Quarter<'_>; 4],
     scratch: &mut [[u8; PREFIX_SCRATCH_CAPACITY]; 4],
 ) {
-    let safe_end0 = quarter0.safe_end(row_out_offsets);
-    let safe_end1 = quarter1.safe_end(row_out_offsets);
-    let safe_end2 = quarter2.safe_end(row_out_offsets);
-    let safe_end3 = quarter3.safe_end(row_out_offsets);
-
-    let (mut row0, mut row1, mut row2, mut row3) = (
-        quarter0.rows().start,
-        quarter1.rows().start,
-        quarter2.rows().start,
-        quarter3.rows().start,
+    let se = [
+        q0.safe_end(row_out_offsets),
+        q1.safe_end(row_out_offsets),
+        q2.safe_end(row_out_offsets),
+        q3.safe_end(row_out_offsets),
+    ];
+    let [se0, se1, se2, se3] = se;
+    let (mut r0, mut r1, mut r2, mut r3) = (
+        q0.rows().start,
+        q1.rows().start,
+        q2.rows().start,
+        q3.rows().start,
     );
-    let (mut offset0, mut offset1, mut offset2, mut offset3) = (0usize, 0usize, 0usize, 0usize);
+    let (mut o0, mut o1, mut o2, mut o3) = (0usize, 0usize, 0usize, 0usize);
     let mut cursors = [cursor.clone(), cursor.clone(), cursor.clone(), cursor];
-    let decode_one = |row_index: usize, target: &mut [u8]| {
-        decode_one_prefix_symbol_row(simd, prefix, stream, row_out_offsets, row_index, target)
-    };
 
-    while row0 < safe_end0 && row1 < safe_end1 && row2 < safe_end2 && row3 < safe_end3 {
-        let batch_end0 = next_prefix_batch_end(prefix, row_out_offsets, row0..safe_end0);
-        let batch_end1 = next_prefix_batch_end(prefix, row_out_offsets, row1..safe_end1);
-        let batch_end2 = next_prefix_batch_end(prefix, row_out_offsets, row2..safe_end2);
-        let batch_end3 = next_prefix_batch_end(prefix, row_out_offsets, row3..safe_end3);
+    while r0 < se0 && r1 < se1 && r2 < se2 && r3 < se3 {
+        let mut b0 = next_prefix_batch_end(prefix, row_out_offsets, r0..se0);
+        let mut b1 = next_prefix_batch_end(prefix, row_out_offsets, r1..se1);
+        let mut b2 = next_prefix_batch_end(prefix, row_out_offsets, r2..se2);
+        let mut b3 = next_prefix_batch_end(prefix, row_out_offsets, r3..se3);
 
-        // Progress: `next_prefix_batch_end` returns `batch_end >= row`, so either some quarter
-        // takes the single-row path below or every quarter advances to a `batch_end > row`. Batch
-        // only when every quarter has a batch. The common all-batch case pays one combined test;
-        // the per-quarter tests below run only when some quarter needs a single row (setting a flag
-        // in each instead cost `2_SortedUrls` decode ~6%).
-        let any_single_row =
-            batch_end0 == row0 || batch_end1 == row1 || batch_end2 == row2 || batch_end3 == row3;
-        if any_single_row {
-            if batch_end0 == row0 {
-                offset0 += decode_one(row0, &mut quarter0.output[offset0..]);
-                row0 += 1;
+        if b0 == r0 || b1 == r1 || b2 == r2 || b3 == r3 {
+            let outs = [
+                &mut *q0.output,
+                &mut *q1.output,
+                &mut *q2.output,
+                &mut *q3.output,
+            ];
+            let (hit, nr, nb, no) = drain_oversized_prefix_quarters(
+                (simd, prefix, stream, row_out_offsets),
+                ([r0, r1, r2, r3], se, [b0, b1, b2, b3]),
+                ([o0, o1, o2, o3], outs),
+            );
+            [r0, r1, r2, r3] = nr;
+            [b0, b1, b2, b3] = nb;
+            [o0, o1, o2, o3] = no;
+            if hit {
+                break;
             }
-            if batch_end1 == row1 {
-                offset1 += decode_one(row1, &mut quarter1.output[offset1..]);
-                row1 += 1;
-            }
-            if batch_end2 == row2 {
-                offset2 += decode_one(row2, &mut quarter2.output[offset2..]);
-                row2 += 1;
-            }
-            if batch_end3 == row3 {
-                offset3 += decode_one(row3, &mut quarter3.output[offset3..]);
-                row3 += 1;
-            }
-            continue;
         }
 
         decode_prefix_symbol_batched_pass(
@@ -1342,26 +1364,26 @@ fn decode_prefix_symbol_batched<S: Simd, C: PrefixCursor<S>>(
             &mut cursors,
             scratch,
             [
-                (row0..batch_end0, &mut *quarter0.output, &mut offset0),
-                (row1..batch_end1, &mut *quarter1.output, &mut offset1),
-                (row2..batch_end2, &mut *quarter2.output, &mut offset2),
-                (row3..batch_end3, &mut *quarter3.output, &mut offset3),
+                (r0..b0, &mut *q0.output, &mut o0),
+                (r1..b1, &mut *q1.output, &mut o1),
+                (r2..b2, &mut *q2.output, &mut o2),
+                (r3..b3, &mut *q3.output, &mut o3),
             ],
         );
-        (row0, row1, row2, row3) = (batch_end0, batch_end1, batch_end2, batch_end3);
+        (r0, r1, r2, r3) = (b0, b1, b2, b3);
     }
 
-    let [cursor0, cursor1, cursor2, cursor3] = cursors;
+    let [c0, c1, c2, c3] = cursors;
     decode_prefix_symbol_batched_tail(
         simd,
         prefix,
         stream,
         row_out_offsets,
         [
-            (quarter0, row0, offset0, cursor0),
-            (quarter1, row1, offset1, cursor1),
-            (quarter2, row2, offset2, cursor2),
-            (quarter3, row3, offset3, cursor3),
+            (q0, r0, o0, c0),
+            (q1, r1, o1, c1),
+            (q2, r2, o2, c2),
+            (q3, r3, o3, c3),
         ],
         &mut scratch[0],
     );

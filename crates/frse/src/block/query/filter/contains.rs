@@ -879,7 +879,7 @@ fn filter_contains_direct_skeleton_scan(
                     variable_len,
                     needle_bytes,
                     alphabet,
-                    needle_simd,
+                    &needle_simd,
                 )
             {
                 return;
@@ -1044,7 +1044,7 @@ fn filter_contains_direct_nibble16(
                     row_byte_len,
                     needle_bytes,
                     alphabet,
-                    needle_simd,
+                    &needle_simd,
                 ) {
                     set_bit(output_bitmap, row_index);
                 }

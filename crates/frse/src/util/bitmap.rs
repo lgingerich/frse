@@ -1050,7 +1050,9 @@ fn encode_rle_bytes(raw: &[u8], out: &mut impl WireSink) {
 
 fn decode_rle_bytes(payload: &[u8], expected_len: usize) -> Result<Vec<u8>, FrseError> {
     let mut reader = WireReader::new(payload);
-    let mut out = Vec::with_capacity(expected_len);
+    // Cap initial reservation to `payload.len() * 8` so malformed tiny payloads fail before
+    // allocating `O(row_count / 8)` memory.
+    let mut out = Vec::with_capacity(expected_len.min(payload.len().saturating_mul(8)));
     while reader.remaining() > 0 {
         let ctrl = reader.read_u8()?;
         if (ctrl & 0x80) != 0 {
@@ -1234,6 +1236,12 @@ fn decode_sparse_indices(
     if count == 0 || count >= row_count {
         return Err(FrseError::CorruptBlock {
             detail: "invalid sparse validity index count",
+        });
+    }
+    // Each delta varint consumes at least 1 byte; reject truncated payloads before allocating.
+    if reader.remaining() < count {
+        return Err(FrseError::CorruptBlock {
+            detail: "truncated sparse validity payload",
         });
     }
     let raw_len = row_count.div_ceil(8);
@@ -1588,5 +1596,11 @@ mod tests {
             read_validity_wire(&mut WireReader::new(&overflow_rle), 64, true),
             Err(FrseError::CorruptBlock { .. })
         ));
+        // Forged 3-byte payloads claiming `u32::MAX` rows must fail before allocating 512 MiB.
+        let huge_rows = u32::MAX as usize;
+        let forged_rle = [VALIDITY_TAG_RLE, 1, 0xFF];
+        assert!(read_validity_wire(&mut WireReader::new(&forged_rle), huge_rows, true).is_err());
+        let forged_sparse = [VALIDITY_TAG_SPARSE_VALID, 1, 1];
+        assert!(read_validity_wire(&mut WireReader::new(&forged_sparse), huge_rows, true).is_err());
     }
 }

@@ -90,7 +90,7 @@ pub(super) const LEN_MASK: [u64; 9] = [
 pub(super) const SYMBOLS_MAX: usize = *CodecConfig::SYMBOLS_MAX_RANGE.end() as usize;
 
 /// Maximum byte length of a single phrase (`16` bytes -> single 128-bit `u8x16` load/store).
-pub(super) const PHRASE_LEN_MAX: u8 = 16;
+pub(crate) const PHRASE_LEN_MAX: u8 = 16;
 
 const _: () = assert!(SYMBOLS_MAX == (1usize << 12));
 const _: () = assert!(SYMBOLS_MAX.is_power_of_two());

@@ -6,6 +6,12 @@ use std::cmp::Reverse;
 use crate::block::{BlockData, FrseBlock};
 use crate::errors::FrseError;
 use crate::util::bitmap::init_bitmap;
+use crate::util::bytes::PreparedSubstring;
+use crate::util::{narrow, u64_to_usize};
+
+/// Maximum number of compressed-domain pre-filter passes chained in [`FrseBlock::filter_like_complex`]
+/// so patterns with many `%`-separated segments stay `O(B_raw)` instead of `O(S * B_raw)`.
+const LIKE_PREFILTER_STAGES_MAX: usize = 4;
 
 /// Necessary literal condition extracted from a complex SQL `LIKE` pattern.
 #[derive(Debug, PartialEq, Eq)]
@@ -161,12 +167,12 @@ fn build_prefilters(
     let mut contains: Vec<Vec<u8>> = Vec::with_capacity(middle_end - middle_start);
     for seg in &mut segments[middle_start..middle_end] {
         let lit = std::mem::take(seg);
-        let already_covered = prefilters.iter().any(|pf| pf.as_bytes() == lit.as_slice())
-            || contains.iter().any(|existing| existing == &lit);
-        if !already_covered {
+        if !prefilters.iter().any(|pf| pf.as_bytes() == lit.as_slice()) {
             contains.push(lit);
         }
     }
+    contains.sort_unstable();
+    contains.dedup();
     contains.sort_by_key(|seg| Reverse(seg.len()));
     prefilters.extend(contains.into_iter().map(LikePreFilter::Contains));
     prefilters
@@ -232,8 +238,119 @@ fn next_char_len(bytes: &[u8]) -> usize {
     }
 }
 
+/// Parsed `%`-only (underscore-free) SQL `LIKE` literal segments for `O(|haystack| + |pattern|)`
+/// exact matching via greedy earliest-match [`PreparedNeedle`] / [`PreparedAsciiCiNeedle`].
+struct LiteralSegments {
+    anchored_start: bool,
+    anchored_end: bool,
+    segments: Vec<Vec<u8>>,
+    min_len: u64,
+}
+
+impl LiteralSegments {
+    /// Returns `Some` when `pattern` contains no unescaped `_`, extracting the ordered literal
+    /// segments between `%` wildcards.
+    fn try_from_pattern(pattern: &[u8]) -> Option<Self> {
+        let mut segments = Vec::new();
+        let mut current = Vec::new();
+        let mut min_len = 0usize;
+        let mut leading_wildcard = false;
+        let mut trailing_wildcard = false;
+        let mut saw_any = false;
+        let mut bytes = pattern.iter().copied();
+        while let Some(byte) = bytes.next() {
+            match byte {
+                b'_' => return None,
+                b'%' => {
+                    if !saw_any {
+                        leading_wildcard = true;
+                    }
+                    saw_any = true;
+                    trailing_wildcard = true;
+                    if !current.is_empty() {
+                        segments.push(std::mem::take(&mut current));
+                    }
+                }
+                b'\\' => {
+                    saw_any = true;
+                    trailing_wildcard = false;
+                    current.push(bytes.next().unwrap_or(b'\\'));
+                    min_len += 1;
+                }
+                other => {
+                    saw_any = true;
+                    trailing_wildcard = false;
+                    current.push(other);
+                    min_len += 1;
+                }
+            }
+        }
+        if !current.is_empty() {
+            segments.push(current);
+        }
+        Some(Self {
+            anchored_start: !leading_wildcard,
+            anchored_end: !trailing_wildcard,
+            segments,
+            min_len: narrow(min_len),
+        })
+    }
+}
+
+/// Match `haystack` against `%`-separated literal segments in `O(|haystack| + |pattern|)` time
+/// using precomputed linear-time [`PreparedSubstring`] matchers.
+fn match_literal_segments<const IGNORE_ASCII_CASE: bool>(
+    haystack: &[u8],
+    anchored_start: bool,
+    anchored_end: bool,
+    matchers: &[PreparedSubstring<'_, IGNORE_ASCII_CASE>],
+) -> bool {
+    let slice_eq = |left: &[u8], right: &[u8]| {
+        if IGNORE_ASCII_CASE {
+            left.eq_ignore_ascii_case(right)
+        } else {
+            left == right
+        }
+    };
+    if matchers.is_empty() {
+        return !(anchored_start && anchored_end) || haystack.is_empty();
+    }
+    let mut start = 0usize;
+    let mut end = haystack.len();
+    let mut first_idx = 0usize;
+    let mut last_idx = matchers.len();
+
+    if anchored_start {
+        let lit = matchers[0].as_bytes();
+        if haystack.len() < lit.len() || !slice_eq(&haystack[..lit.len()], lit) {
+            return false;
+        }
+        start = lit.len();
+        first_idx = 1;
+    }
+    if anchored_end && last_idx > first_idx {
+        let lit = matchers[last_idx - 1].as_bytes();
+        if end - start < lit.len() || !slice_eq(&haystack[end - lit.len()..end], lit) {
+            return false;
+        }
+        end -= lit.len();
+        last_idx -= 1;
+    } else if anchored_end && first_idx == last_idx {
+        return start == end;
+    }
+
+    for matcher in &matchers[first_idx..last_idx] {
+        let Some(rel) = matcher.find(&haystack[start..end]) else {
+            return false;
+        };
+        start += rel + matcher.as_bytes().len();
+    }
+    true
+}
+
 /// Exact non-backtracking two-pointer SQL `LIKE` matcher (`O(|haystack| * |tokens|)` worst-case
-/// time, `O(1)` stack space, never exponential on `%a%a%a...%b`).
+/// time, `O(1)` stack space, never exponential on `%a%a%a...%b`). Used when the pattern contains
+/// `_` wildcards; underscore-free patterns use the linear-time [`LiteralSegments`] matcher.
 fn like_tokens_match<const IGNORE_ASCII_CASE: bool>(haystack: &[u8], tokens: &[LikeToken]) -> bool {
     let mut si = 0usize;
     let mut pi = 0usize;
@@ -269,7 +386,7 @@ fn like_tokens_match<const IGNORE_ASCII_CASE: bool>(haystack: &[u8], tokens: &[L
             }
         }
         if let Some(sp) = star_pi {
-            star_si += 1;
+            star_si += next_char_len(&haystack[star_si..]);
             si = star_si;
             pi = sp + 1;
         } else {
@@ -344,6 +461,35 @@ impl FrseBlock {
         }
     }
 
+    fn filter_like_verify<const IGNORE_ASCII_CASE: bool>(
+        &self,
+        pattern: &[u8],
+        active_rows: crate::util::bitmap::ActiveRows<'_>,
+        output_bitmap: &mut [u64],
+    ) {
+        if let Some(lit_segs) = LiteralSegments::try_from_pattern(pattern) {
+            let min_len = u64_to_usize(lit_segs.min_len);
+            let matchers: Vec<PreparedSubstring<'_, IGNORE_ASCII_CASE>> = lit_segs
+                .segments
+                .iter()
+                .map(|seg| PreparedSubstring::<IGNORE_ASCII_CASE>::new(seg))
+                .collect();
+            self.filter_predicate_rows(active_rows, min_len, output_bitmap, |row| {
+                match_literal_segments(
+                    row,
+                    lit_segs.anchored_start,
+                    lit_segs.anchored_end,
+                    &matchers,
+                )
+            });
+        } else {
+            let (tokens, min_len) = tokenize_like(pattern);
+            self.filter_predicate_rows(active_rows, min_len, output_bitmap, |row| {
+                like_tokens_match::<IGNORE_ASCII_CASE>(row, &tokens)
+            });
+        }
+    }
+
     fn filter_like_complex<const IGNORE_ASCII_CASE: bool>(
         &self,
         pattern: &[u8],
@@ -353,17 +499,18 @@ impl FrseBlock {
     ) -> Result<(), FrseError> {
         if matches!(self.data, BlockData::WholeDictionary { .. }) || prefilters.is_empty() {
             if let Some(active_rows) = self.begin_filter(selection_mask, output_bitmap)? {
-                let (tokens, min_len) = tokenize_like(pattern);
-                self.filter_predicate_rows(active_rows, min_len, output_bitmap, |row| {
-                    like_tokens_match::<IGNORE_ASCII_CASE>(row, &tokens)
-                });
+                self.filter_like_verify::<IGNORE_ASCII_CASE>(pattern, active_rows, output_bitmap);
             }
             return Ok(());
         }
 
         let mut candidates = Vec::new();
         let mut next = Vec::new();
-        for (stage, prefilter) in prefilters.iter().enumerate() {
+        for (stage, prefilter) in prefilters
+            .iter()
+            .take(LIKE_PREFILTER_STAGES_MAX)
+            .enumerate()
+        {
             let (mask, target) = if stage == 0 {
                 (selection_mask, &mut candidates)
             } else {
@@ -380,10 +527,7 @@ impl FrseBlock {
         }
 
         if let Some(active_rows) = self.begin_filter(Some(candidates.as_slice()), output_bitmap)? {
-            let (tokens, min_len) = tokenize_like(pattern);
-            self.filter_predicate_rows(active_rows, min_len, output_bitmap, |row| {
-                like_tokens_match::<IGNORE_ASCII_CASE>(row, &tokens)
-            });
+            self.filter_like_verify::<IGNORE_ASCII_CASE>(pattern, active_rows, output_bitmap);
         }
         Ok(())
     }
@@ -780,5 +924,60 @@ mod tests {
 
         assert_eq!(complex, vec![1u64]);
         assert_eq!(complex, ends_with);
+    }
+
+    #[test]
+    fn complex_like_linear_time_on_adversarial_repeating_segments() {
+        // Row 0 misses the middle segment `a^1000 + c`; row 1 matches.
+        let mut miss_row = Vec::with_capacity(4_002);
+        miss_row.push(b'x');
+        miss_row.resize(4_001, b'a');
+        miss_row.push(b'y');
+
+        let mut hit_row = Vec::with_capacity(4_003);
+        hit_row.push(b'x');
+        hit_row.resize(2_001, b'a');
+        hit_row.push(b'c');
+        hit_row.resize(4_002, b'a');
+        hit_row.push(b'y');
+
+        let rows = [miss_row.as_slice(), hit_row.as_slice()];
+        let block = FrseCodec::default().encode(&rows).expect("encode");
+
+        let mut pattern = Vec::with_capacity(1_006);
+        pattern.extend_from_slice(b"x%");
+        pattern.resize(1_002, b'a');
+        pattern.extend_from_slice(b"c%y");
+
+        let mut bitmap = Vec::new();
+        block.filter().like(&pattern, &mut bitmap).expect("like");
+        assert_eq!(bitmap, vec![0b10u64]);
+
+        let mut upper_pattern = pattern.clone();
+        for b in &mut upper_pattern {
+            *b = b.to_ascii_uppercase();
+        }
+        block
+            .filter()
+            .like_ignore_ascii_case(&upper_pattern, &mut bitmap)
+            .expect("ilike");
+        assert_eq!(bitmap, vec![0b10u64]);
+    }
+
+    #[test]
+    fn like_percent_backtracking_does_not_split_multibyte_utf8() {
+        // "€ab" has 3 UTF-8 characters (5 bytes); "%__a_" requires >= 4 characters.
+        let rows = ["€ab".as_bytes(), "€xab".as_bytes()];
+        let block = FrseCodec::default().encode(&rows).expect("encode");
+
+        let mut bitmap = Vec::new();
+        block.filter().like(b"%__a_", &mut bitmap).expect("like");
+        assert_eq!(bitmap, vec![0b10u64]);
+
+        block
+            .filter()
+            .like_ignore_ascii_case(b"%__A_", &mut bitmap)
+            .expect("ilike");
+        assert_eq!(bitmap, vec![0b10u64]);
     }
 }

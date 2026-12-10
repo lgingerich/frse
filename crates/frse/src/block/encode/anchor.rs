@@ -687,7 +687,9 @@ fn encode_stride8_prefix_anchors<'a, R: RowSource<'a>>(rows: &R) -> Stride8Ancho
             let prefix_len = if anchor_row_index == Some(row_index) {
                 anchor.len().min(usize::from(u16::MAX))
             } else {
-                lcp_len(anchor, row).min(usize::from(u16::MAX))
+                let anchor_cap = &anchor[..anchor.len().min(usize::from(u16::MAX))];
+                let row_cap = &row[..row.len().min(usize::from(u16::MAX))];
+                lcp_len(anchor_cap, row_cap)
             };
             prefix_lens.push(narrow(prefix_len));
             total_residual_bytes += row.len() - prefix_len;

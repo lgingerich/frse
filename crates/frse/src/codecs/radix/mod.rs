@@ -25,7 +25,7 @@ use crate::errors::FrseError;
 use crate::util::bitmap::{BYTE_BIT_MASK, BYTE_SHIFT};
 use crate::util::bytes::mask_popcount;
 use crate::util::wire::{
-    CountingSink, WireReader, WireSink, read_packed_u32_lens, read_packed_u32_slice,
+    CountingSink, WireReader, WireSink, read_packed_u32_lens, try_for_each_packed_u32_group,
     write_packed_u32_lens, write_packed_u32_slice,
 };
 use crate::util::{narrow, u64_to_usize};
@@ -582,18 +582,25 @@ impl RadixExceptions {
                 detail: "radix exception count must be in 1..=num_rows",
             });
         }
-        let row_ids = read_packed_u32_slice(reader, exception_count)?;
-        if row_ids.windows(2).any(|pair| pair[1] <= pair[0]) {
-            return Err(FrseError::CorruptBlock {
-                detail: "radix exception row_ids must be strictly ascending",
-            });
-        }
-        // Strictly ascending, so the last id bounds every other.
-        if row_ids[exception_count - 1] as usize >= row_count {
-            return Err(FrseError::CorruptBlock {
-                detail: "radix exception row_id out of bounds",
-            });
-        }
+        let mut row_ids = Vec::new();
+        let mut prev: Option<u32> = None;
+        try_for_each_packed_u32_group(reader, exception_count, |group| {
+            for &value in group {
+                if prev.is_some_and(|p| value <= p) {
+                    return Err(FrseError::CorruptBlock {
+                        detail: "radix exception row_ids must be strictly ascending",
+                    });
+                }
+                if value as usize >= row_count {
+                    return Err(FrseError::CorruptBlock {
+                        detail: "radix exception row_id out of bounds",
+                    });
+                }
+                prev = Some(value);
+            }
+            row_ids.extend_from_slice(group);
+            Ok(())
+        })?;
         let byte_offsets = read_packed_u32_lens(reader, exception_count)?;
         let total_bytes = byte_offsets[exception_count] as usize;
         let data = reader.read_bytes(total_bytes)?.to_vec();
@@ -1230,7 +1237,7 @@ mod tests {
                         row_len,
                         needle,
                         &alphabet,
-                        pattern,
+                        &pattern,
                     );
                     let want = slice_contains(row, needle);
                     assert_eq!(
@@ -1242,6 +1249,63 @@ mod tests {
                     );
                 }
             });
+        }
+    }
+
+    #[test]
+    fn nibble16_compressed_contains_simd_adversarial_long_needles_even_and_odd() {
+        let alphabet = Alphabet16::from_digit_bytes(*b"0123456789abcdef");
+
+        // Repetitive row that passes the 2-pair SIMD prefilter and triggers O(L*M) in naive code.
+        let mut row = vec![b'0'; 4_000];
+        row.extend_from_slice(b"01");
+        let mut packed = Vec::new();
+        alphabet.encode(&row, &mut packed);
+
+        for needle_len in [4usize, 5, 63, 64, 65, 500, 501] {
+            let mut miss_needle = vec![b'0'; needle_len - 1];
+            miss_needle.push(b'2');
+            dispatch!(Level::new(), simd => {
+                let pattern = NibbleNeedleSimd::prepare(simd, &miss_needle, &alphabet, true);
+                assert!(!nibble16_compressed_contains_simd(
+                    simd,
+                    &packed,
+                    row.len(),
+                    &miss_needle,
+                    &alphabet,
+                    &pattern,
+                ));
+            });
+
+            for offset in [
+                0usize,
+                1,
+                100,
+                101,
+                row.len() - needle_len - 1,
+                row.len() - needle_len,
+            ] {
+                let mut hit_row = row.clone();
+                let mut hit_needle = vec![b'0'; needle_len - 2];
+                hit_needle.extend_from_slice(b"ab");
+                hit_row[offset..offset + needle_len].copy_from_slice(&hit_needle);
+                let mut hit_packed = Vec::new();
+                alphabet.encode(&hit_row, &mut hit_packed);
+                dispatch!(Level::new(), simd => {
+                    let pattern = NibbleNeedleSimd::prepare(simd, &hit_needle, &alphabet, true);
+                    assert!(
+                        nibble16_compressed_contains_simd(
+                            simd,
+                            &hit_packed,
+                            hit_row.len(),
+                            &hit_needle,
+                            &alphabet,
+                            &pattern,
+                        ),
+                        "expected match at offset={offset} needle_len={needle_len}"
+                    );
+                });
+            }
         }
     }
 
@@ -1563,5 +1627,38 @@ mod tests {
                 assert!(!a64.is_canonical(&pack64(&bad), len, d64));
             }
         }
+    }
+
+    #[test]
+    fn radix_exceptions_rejects_constant_run_bomb_without_oom() {
+        // Forge `exception_count = u32::MAX` encoded as a tiny all-zero constant run:
+        // must fail immediately on group 0 without allocating 16 GiB.
+        let huge_count = u32::MAX as usize;
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&u32::MAX.to_le_bytes());
+        let mut body = Vec::new();
+        // `CONSTANT_RUN_BIT_WIDTH_TAG` (62), `extra_groups` varint for `ceil(u32::MAX / 64) - 2`,
+        // `value_min = 0`.
+        body.push(62u8);
+        let extra_groups = huge_count.div_ceil(64) - 2;
+        let mut v: u32 = narrow(extra_groups);
+        loop {
+            let mut b = (v & 0x7F) as u8;
+            v >>= 7;
+            if v != 0 {
+                b |= 0x80;
+            }
+            body.push(b);
+            if v == 0 {
+                break;
+            }
+        }
+        body.push(0u8);
+        wire.extend_from_slice(&narrow::<u32, _>(body.len()).to_le_bytes());
+        wire.extend_from_slice(&body);
+        assert!(matches!(
+            RadixExceptions::read_wire(&mut WireReader::new(&wire), huge_count),
+            Err(FrseError::CorruptBlock { .. })
+        ));
     }
 }

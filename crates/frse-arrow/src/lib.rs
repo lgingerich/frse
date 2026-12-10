@@ -808,11 +808,16 @@ fn dictionary_view_parts<const VALIDATE_UTF8: bool>(
     Ok((views, vec![Buffer::from_slice_ref(dictionary_bytes)]))
 }
 
+/// Maximum selected rows eligible for `CompactedViewCache`, keeping its load factor strictly
+/// below 50% at the `1 << 30` slot ceiling so linear probing never saturates or infinite-loops.
+const COMPACTED_VIEW_CACHE_ENTRIES_MAX: usize = 1 << 29;
+
 /// Compact selected rows into their own tight buffer instead of building all dictionary views and
 /// copying the entire dictionary when the selection is small relative to the dictionary size.
 #[inline]
 fn should_compact_dictionary_views(selected_len: usize, dictionary_count: u32) -> bool {
     selected_len < (dictionary_count as usize) / 2
+        && selected_len < COMPACTED_VIEW_CACHE_ENTRIES_MAX
 }
 
 /// Lightweight open-addressed cache mapping out-of-line `dictionary_id -> raw_views index`

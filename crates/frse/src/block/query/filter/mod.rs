@@ -452,6 +452,10 @@ mod tests {
     }
 
     #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "test verifies all direct-symbol reject verdicts and empty-row edge cases together"
+    )]
     fn direct_symbol_all_reject_verdicts_and_empty_row_semantics() {
         let rows: Vec<Option<Vec<u8>>> = (0..200usize)
             .map(|i| {

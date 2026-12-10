@@ -307,7 +307,7 @@ impl FrseBlock {
                 if row_out_offsets[self.row_count as usize] == 0 {
                     for &row_u32 in indices {
                         if row_u32 >= self.row_count {
-                            return Err(FrseError::id_out_of_bounds(row_u32).into());
+                            return Err(FrseError::id_out_of_bounds(row_u32));
                         }
                     }
                     output.clear();
@@ -420,7 +420,7 @@ impl FrseBlock {
         let row_count = self.row_count as usize;
         let word_count = row_count.div_ceil(BITMAP_WORD_BITS);
         if selection_mask.len() < word_count {
-            return Err(FrseError::buffer_too_small(word_count as u64).into());
+            return Err(FrseError::buffer_too_small(word_count as u64));
         }
         Ok(copy_validity_mask(
             self.validity.as_deref(),
@@ -445,7 +445,7 @@ impl FrseBlock {
     ) -> Result<bool, FrseError> {
         for &row_u32 in indices {
             if row_u32 >= self.row_count {
-                return Err(FrseError::id_out_of_bounds(row_u32).into());
+                return Err(FrseError::id_out_of_bounds(row_u32));
             }
         }
         Ok(copy_validity_indices(
@@ -1208,7 +1208,7 @@ fn decode_whole_dictionary_indices_sparse(
             resolved_ids.reserve(indices.len());
             for &row_u32 in indices {
                 if row_u32 >= dict.row_count {
-                    return Err(FrseError::id_out_of_bounds(row_u32).into());
+                    return Err(FrseError::id_out_of_bounds(row_u32));
                 }
                 resolved_ids.push(dict.ids.get(row_u32 as usize));
             }
@@ -1477,7 +1477,7 @@ fn decode_whole_dictionary_indices(
                     let mut total_u64 = 0u64;
                     for &row_u32 in indices {
                         if row_u32 >= row_count {
-                            return Err(FrseError::id_out_of_bounds(row_u32).into());
+                            return Err(FrseError::id_out_of_bounds(row_u32));
                         }
                         let anchor_id = ids.get(row_u32 as usize);
                         resolved_ids.push(anchor_id);
@@ -1582,7 +1582,7 @@ fn decode_framed_indices(
             let mut total_u64 = 0u64;
             for &row_u32 in indices {
                 if row_u32 >= framed.row_count {
-                    return Err(FrseError::id_out_of_bounds(row_u32).into());
+                    return Err(FrseError::id_out_of_bounds(row_u32));
                 }
                 total_u64 += row_len(framed.row_out_offsets, row_u32 as usize) as u64;
                 let Ok(running_offset) = u32::try_from(total_u64) else {
@@ -2078,6 +2078,10 @@ mod tests {
     use crate::codecs::mini_block::MiniBlockIds;
 
     #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "test verifies constant, sparse, and packed whole-dictionary mask paths together"
+    )]
     fn decode_whole_dictionary_mask_covers_constant_sparse_and_packed_paths() {
         let (mut data, mut off) = (Vec::new(), vec![0u32, 0]);
         for i in 1..300usize {
@@ -2375,6 +2379,10 @@ mod tests {
         );
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "test helper verifies sparse whole-dictionary variants across multiple access paths"
+    )]
     fn verify_sparse_whole_dict_variant(label: &str, wire: &[u8]) {
         let warm =
             FrseBlock::from_bytes(wire, &crate::DecodeOptions::default()).expect("from_bytes");
