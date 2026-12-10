@@ -2,49 +2,48 @@
 //! analytical engines and file formats.
 //!
 //! Strict `O(1)` random access, compressed-domain query execution, SQL `NULL` validity bitmaps,
-//! flat-buffer columnar I/O, optional CRC32C integrity checksums, zero-copy borrowed views, and
+//! flat-buffer columnar I/O, optional CRC32C integrity checksums, zero-copy borrowed pages, and
 //! portable SIMD via `fearless_simd`.
 //!
 //! # API Overview
 //!
 //! ## 1. Core Encode / Decode API
 //!
-//! Most callers only need [`FrseCodec`] (with optional [`CodecConfig`]), [`FrseBlock`],
-//! [`DecodeOptions`], and [`BlockDecoder`] (`block.decode()`):
+//! Most callers only need [`FrseCodec`] (with optional [`CodecConfig`]), [`FrseBuf`],
+//! [`FrsePage`], [`DecodeOptions`], and [`PageDecoder`] (`page.decode()`):
 //!
 //! ```
-//! use frse::{FrseBlock, FrseCodec, DecodeOptions};
+//! use frse::{DecodeOptions, FrseCodec, FrsePage};
 //!
 //! let rows: Vec<&[u8]> = vec![b"https://example.com/a", b"https://example.com/b"];
-//! let block = FrseCodec::default().encode(&rows)?;
-//! let wire = block.to_bytes();
-//! assert_eq!(wire.len() as u64, block.compressed_bytes());
+//! let buf = FrseCodec::default().encode(&rows)?;
+//! let wire = buf.as_bytes();
+//! assert_eq!(wire.len(), buf.compressed_bytes());
 //!
-//! let decoded = FrseBlock::from_bytes(&wire, &DecodeOptions::default())?;
+//! let page = FrsePage::open(wire, &DecodeOptions::default())?;
 //!
-//! // Full-block decode into reusable flat buffers.
+//! // Full-page decode into reusable flat buffers.
 //! let (mut data, mut offsets) = (Vec::new(), Vec::new());
-//! decoded.decode().all(&mut data, &mut offsets);
+//! page.decode().all(&mut data, &mut offsets);
 //! assert_eq!(&data[offsets[0] as usize..offsets[1] as usize], b"https://example.com/a");
 //!
 //! // Strict O(1) single-row random access.
 //! let mut row = Vec::new();
-//! assert!(decoded.decode().row(1, &mut row)?);
+//! assert!(page.decode().row(1, &mut row)?);
 //! assert_eq!(row, b"https://example.com/b");
 //! # Ok::<(), frse::FrseError>(())
 //! ```
 //!
 //! ## 2. Compressed-Domain Queries & Pruning
 //!
-//! Evaluate SQL predicates directly on compressed blocks without materializing columns:
-//! - [`BlockFilter`] (`block.filter()`): vectorized 64-bit bitmap filters (`eq`, `ne`, `lt`,
-//!   `le`, `gt`, `ge`, `between`, `in_values`, `starts_with`, `ends_with`, `contains`,
+//! Evaluate SQL predicates directly on zero-copy compressed pages without materializing columns:
+//! - [`PageFilter`] (`page.filter()`): vectorized 64-bit bitmap filters (`eq`, `ne`, `lt`, `le`,
+//!   `gt`, `ge`, `between`, `in_values`, `starts_with`, `ends_with`, `contains`, `like`,
 //!   `*_ignore_ascii_case`, `is_null`, `is_not_null`, `predicate`, plus `with_selection_mask`
 //!   pushdown).
-//! - [`FrseBlock`] pruning methods: lazy zone-map bounds (`value_min`, `value_max`) and
-//!   zero-false-negative block pruning (`might_contain*`).
-//! - [`RowQueries`] (`block.rows()`): `O(1)` / early-exit single-row predicates, row comparisons,
-//!   and custom batch hashing (`hash_all_with`).
+//! - [`PagePruner`] (`page.prune()`): strictly `O(1)` / `O(log D)` zero-false-negative page
+//!   pruning (`might_contain*`), plus explicit [`FrsePage::compute_min_max`].
+//! - [`PageRows`] (`page.rows()`): `O(1)` / early-exit single-row metadata and predicates.
 //!
 //! ```
 //! use frse::FrseCodec;
@@ -55,11 +54,12 @@
 //!     b"https://shop.example.com/products/4410",
 //!     b"https://shop.example.com/checkout/pay",
 //! ])?;
+//! let page = urls.as_page();
 //!
 //! let mut hits = Vec::new();
-//! urls.filter().starts_with(b"https://shop.example.com/checkout/", &mut hits)?;
+//! page.filter().starts_with(b"https://shop.example.com/checkout/", &mut hits)?;
 //! assert_eq!(hits[0], 0b101); // rows 0 and 2
-//! assert!(urls.rows().contains(2, b"/pay")?);
+//! assert!(page.rows().eq(2, b"https://shop.example.com/checkout/pay")?);
 //! # Ok::<(), frse::FrseError>(())
 //! ```
 //!
@@ -67,11 +67,12 @@
 //!
 //! For columnar engines (Arrow, Vortex, DuckDB, DataFusion) and `mmap` page caches:
 //! - [`EncodeInput`] + [`ColumnOffset`]: zero-staging encoding directly from Arrow/DuckDB flat
-//!   value + offset buffers (`i32`, `u32`, `i64`) and LSB-first validity bitmaps.
-//! - [`FrseBlockRef`]: zero-copy cold-page handle (`from_bytes_checksummed`, `from_bytes_trusted`)
-//!   for `O(1)` metadata, `total_raw_bytes`, and radix pruning before materializing via `as_block`.
-//! - [`WholeDictionaryExport`] (`block.as_whole_dictionary()`): zero-expansion dictionary export
-//!   for Arrow `DictionaryArray` / `StringViewArray` construction.
+//!   value + offset buffers (`i32`, `u32`, `i64`), 16-byte German-string views, and LSB-first
+//!   validity bitmaps.
+//! - [`FrseBuf<B>`] & [`FrsePage<'a>`]: zero-copy page handles (`open`, `open_trusted`,
+//!   `verify_checksum`) with `O(1)` trusted open and zero payload copies.
+//! - [`WholeDictView`] (`page.whole_dictionary()`): zero-expansion dictionary export for Arrow
+//!   `DictionaryArray` / `StringViewArray` construction and zero-copy buffer slicing.
 //!
 //! ## Limits & Errors
 //!
@@ -96,8 +97,8 @@ mod util;
 #[doc(hidden)]
 pub use block::{AnchorMode, ResidualMode};
 pub use block::{
-    BlockDecoder, BlockFilter, DecodeOptions, EncodeInput, FrseBlock, FrseBlockRef, FrseCodec,
-    RowQueries, WholeDictionaryExport,
+    DecodeOptions, EncodeInput, FrseBuf, FrseCodec, FrsePage, PageDecoder, PageFilter, PagePruner,
+    PageRows, WholeDictView,
 };
 #[doc(hidden)]
 pub use codecs::symbol::SymbolWidth;

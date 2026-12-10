@@ -109,6 +109,7 @@ impl SymbolEncoder {
 
     /// Encode a single contiguous slice `source` into `out` (clears `out` first), reusing the
     /// thread-local 64K 2-byte LUT with zero heap allocation.
+    #[cfg(test)]
     #[inline]
     pub(crate) fn encode(&self, source: &[u8], out: &mut Vec<u8>) {
         out.clear();

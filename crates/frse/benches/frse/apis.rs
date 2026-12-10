@@ -13,12 +13,11 @@
 //! layout still moves cells between builds (up to about ±9% on unchanged source), so compare two
 //! builds with interleaved runs of both binaries.
 
-use std::cmp::Ordering;
 use std::hint::black_box;
 use std::ops::Bound;
 use std::time::Instant;
 
-use frse::{FrseBlock, FrseCodec};
+use frse::{FrseBuf, FrseCodec};
 
 use crate::corpus::{Regime, generate_column};
 use crate::pick_query_probes;
@@ -38,7 +37,6 @@ struct Probes {
     eq: Vec<u8>,
     prefix: Vec<u8>,
     bound: Vec<u8>,
-    contains: Vec<u8>,
     /// `contains` in ASCII upper case, so the case-insensitive filter has to fold.
     contains_upper: Vec<u8>,
     /// The last (up to) 4 bytes of the `eq` row.
@@ -74,7 +72,6 @@ impl Probes {
             eq,
             prefix,
             bound,
-            contains,
             suffix,
             between,
             in_lists,
@@ -84,7 +81,7 @@ impl Probes {
 
 /// One regime's results: scalar calls in M calls/s, filters in effective GB/s.
 struct RegimeRates {
-    scalar: [f64; 6],
+    scalar: [f64; 4],
     filters: [f64; 6],
     filter_in: [f64; IN_NEEDLE_COUNTS.len()],
 }
@@ -111,7 +108,7 @@ pub fn run_apis(args: &[String]) {
         let column_rows = column.rows();
         let blocks = column.slice_blocks(block_kb * 1024);
         let probes = Probes::new(regime, &blocks[0], &column_rows);
-        let frse_blocks: Vec<FrseBlock> = blocks
+        let frse_blocks: Vec<FrseBuf<Vec<u8>>> = blocks
             .iter()
             .map(|block| {
                 codec
@@ -131,17 +128,15 @@ pub fn run_apis(args: &[String]) {
 
 fn print_tables(results: &[RegimeRates]) {
     println!("\nScalar calls (M calls/s; `might_contain_prefix` runs once per row)");
-    println!(
-        "| Regime | `eq` | `lt` | `contains` | `row_eq` | `compare_rows` | `might_contain_prefix` |"
-    );
-    println!("|---|---:|---:|---:|---:|---:|---:|");
+    println!("| Regime | `eq` | `ne` | `byte_len` | `might_contain_prefix` |");
+    println!("|---|---:|---:|---:|---:|");
     for (regime, rates) in Regime::ALL.iter().zip(results) {
         print_row(regime.name(), &rates.scalar);
     }
     println!("\nBlock filters (effective GB/s)");
     println!(
         "| Regime | `filter_eq` | `filter_starts_with` | `filter_ends_with` | `filter_between` | \
-         `filter_contains_ignore_ascii_case` | `hash_all_with` |"
+         `filter_contains_ignore_ascii_case` | `filter_lt` |"
     );
     println!("|---|---:|---:|---:|---:|---:|---:|");
     for (regime, rates) in Regime::ALL.iter().zip(results) {
@@ -194,15 +189,18 @@ fn best_rate(units: f64, mut pass: impl FnMut()) -> f64 {
 }
 
 /// M calls/s of `call(block, row_id)` over every row of every block.
-fn per_row_rate(blocks: &[FrseBlock], mut call: impl FnMut(&FrseBlock, u32) -> u64) -> f64 {
+fn per_row_rate(
+    blocks: &[FrseBuf<Vec<u8>>],
+    mut call: impl FnMut(&FrseBuf<Vec<u8>>, u32) -> u64,
+) -> f64 {
     let row_count: u64 = blocks
         .iter()
-        .map(|block| u64::from(block.row_count()))
+        .map(|block| u64::from(block.as_page().row_count()))
         .sum();
     let mut checksum = 0u64;
     let rate = best_rate(row_count as f64 / 1e6, || {
         for block in blocks {
-            for row_id in 0..block.row_count() {
+            for row_id in 0..block.as_page().row_count() {
                 checksum = checksum.wrapping_add(call(block, row_id));
             }
         }
@@ -211,48 +209,46 @@ fn per_row_rate(blocks: &[FrseBlock], mut call: impl FnMut(&FrseBlock, u32) -> u
     rate
 }
 
-fn scalar_rates(blocks: &[FrseBlock], probes: &Probes) -> [f64; 6] {
+fn scalar_rates(blocks: &[FrseBuf<Vec<u8>>], probes: &Probes) -> [f64; 4] {
     const IN_RANGE: &str = "row ids come from 0..row_count";
-    // `row_eq` and `compare_rows` pair each row with its mirror, so most pairs differ.
-    let mirror = |block: &FrseBlock, row_id: u32| block.row_count() - 1 - row_id;
     [
         per_row_rate(blocks, |block, row_id| {
-            u64::from(block.rows().eq(row_id, &probes.eq).expect(IN_RANGE))
-        }),
-        per_row_rate(blocks, |block, row_id| {
-            u64::from(block.rows().lt(row_id, &probes.bound).expect(IN_RANGE))
-        }),
-        per_row_rate(blocks, |block, row_id| {
             u64::from(
                 block
+                    .as_page()
                     .rows()
-                    .contains(row_id, &probes.contains)
+                    .eq(row_id, &probes.eq)
                     .expect(IN_RANGE),
             )
         }),
         per_row_rate(blocks, |block, row_id| {
             u64::from(
                 block
+                    .as_page()
                     .rows()
-                    .row_eq(row_id, mirror(block, row_id))
+                    .ne(row_id, &probes.eq)
                     .expect(IN_RANGE),
             )
         }),
         per_row_rate(blocks, |block, row_id| {
-            let ordering = block.rows().compare(row_id, mirror(block, row_id));
-            u64::from(ordering.expect(IN_RANGE) == Some(Ordering::Less))
+            u64::from(block.as_page().rows().byte_len(row_id).expect(IN_RANGE))
         }),
         per_row_rate(blocks, |block, _| {
-            u64::from(block.might_contain_prefix(black_box(&probes.prefix)))
+            u64::from(
+                block
+                    .as_page()
+                    .prune()
+                    .might_contain_prefix(black_box(&probes.prefix)),
+            )
         }),
     ]
 }
 
 /// Effective GB/s (raw column bytes per second) of `filter` over every block.
 fn filter_rate(
-    blocks: &[FrseBlock],
+    blocks: &[FrseBuf<Vec<u8>>],
     raw_gb: f64,
-    filter: impl Fn(&FrseBlock, &mut Vec<u64>),
+    filter: impl Fn(&FrseBuf<Vec<u8>>, &mut Vec<u64>),
 ) -> f64 {
     let mut output = Vec::new();
     let mut checksum = 0u64;
@@ -266,53 +262,59 @@ fn filter_rate(
     rate
 }
 
-fn filter_rates(blocks: &[FrseBlock], probes: &Probes, raw_gb: f64) -> [f64; 6] {
+fn filter_rates(blocks: &[FrseBuf<Vec<u8>>], probes: &Probes, raw_gb: f64) -> [f64; 6] {
     const MASK: &str = "no selection mask is passed";
     let (lower, upper) = (probes.between.0.as_slice(), probes.between.1.as_slice());
     [
         filter_rate(blocks, raw_gb, |block, output| {
-            block.filter().eq(&probes.eq, output).expect(MASK);
+            block
+                .as_page()
+                .filter()
+                .eq(&probes.eq, output)
+                .expect(MASK);
         }),
         filter_rate(blocks, raw_gb, |block, output| {
             block
+                .as_page()
                 .filter()
                 .starts_with(&probes.prefix, output)
                 .expect(MASK);
         }),
         filter_rate(blocks, raw_gb, |block, output| {
             block
+                .as_page()
                 .filter()
                 .ends_with(&probes.suffix, output)
                 .expect(MASK);
         }),
         filter_rate(blocks, raw_gb, |block, output| {
             block
+                .as_page()
                 .filter()
                 .between(Bound::Included(lower), Bound::Included(upper), output)
                 .expect(MASK);
         }),
         filter_rate(blocks, raw_gb, |block, output| {
             block
+                .as_page()
                 .filter()
-                .contains_ignore_ascii_case(&probes.contains_upper, output)
+                .ignore_ascii_case()
+                .contains(&probes.contains_upper, output)
                 .expect(MASK);
         }),
         filter_rate(blocks, raw_gb, |block, output| {
-            block.rows().hash_all_with(output, |row| {
-                let mut hash = 0xCBF2_9CE4_8422_2325u64;
-                for &byte in row {
-                    hash ^= u64::from(byte);
-                    hash = hash.wrapping_mul(0x0000_0100_0000_01B3);
-                }
-                hash
-            });
+            block
+                .as_page()
+                .filter()
+                .lt(&probes.bound, output)
+                .expect(MASK);
         }),
     ]
 }
 
 /// How a `filter_in` cell passes its needles.
 fn filter_in_rates(
-    blocks: &[FrseBlock],
+    blocks: &[FrseBuf<Vec<u8>>],
     probes: &Probes,
     raw_gb: f64,
 ) -> [f64; IN_NEEDLE_COUNTS.len()] {
@@ -321,7 +323,11 @@ fn filter_in_rates(
     for (rate, needles) in rates.iter_mut().zip(&probes.in_lists) {
         let needle_refs: Vec<&[u8]> = needles.iter().map(Vec::as_slice).collect();
         *rate = filter_rate(blocks, raw_gb, |block, output| {
-            block.filter().in_values(&needle_refs, output).expect(MASK);
+            block
+                .as_page()
+                .filter()
+                .in_values(&needle_refs, output)
+                .expect(MASK);
         });
     }
     rates

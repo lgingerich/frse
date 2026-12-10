@@ -18,8 +18,8 @@ use std::time::Instant;
 
 use arrow_array::{Array, BinaryArray};
 use corpus::{Regime, generate_column};
-use frse::{FrseBlock, FrseCodec};
-use frse_arrow::{FrseBlockArrowExt, FrseCodecArrowExt};
+use frse::{FrseBuf, FrseCodec};
+use frse_arrow::{FrseCodecArrowExt, FrsePageArrowExt};
 
 /// Timed rounds per cell; the cell reports the fastest.
 const ROUNDS: usize = 5;
@@ -112,9 +112,9 @@ fn best_rate(raw_gb: f64, mut pass: impl FnMut() -> u64) -> f64 {
 /// `StringArray` decode of rows that are not UTF-8, or a dictionary export of a block that is not
 /// `WholeDictionary`).
 fn decode_rate<T: Array>(
-    blocks: &[FrseBlock],
+    blocks: &[FrseBuf<Vec<u8>>],
     raw_gb: f64,
-    decode: impl Fn(usize, &FrseBlock) -> Option<T>,
+    decode: impl Fn(usize, &FrseBuf<Vec<u8>>) -> Option<T>,
 ) -> Option<f64> {
     let decode_all = || {
         blocks
@@ -145,14 +145,14 @@ fn regime_rates(arrays: &[BinaryArray], raw_gb: f64) -> [Option<f64>; COLUMNS.le
     };
     let encode_rate = best_rate(raw_gb, || {
         arrays.iter().fold(0u64, |sum, array| {
-            sum.wrapping_add(encode(array).compressed_bytes())
+            sum.wrapping_add(encode(array).compressed_bytes() as u64)
         })
     });
-    let blocks: Vec<FrseBlock> = arrays.iter().map(encode).collect();
+    let blocks: Vec<FrseBuf<Vec<u8>>> = arrays.iter().map(encode).collect();
     let (mut bytes, mut offsets) = (Vec::new(), Vec::new());
     let decode_all_rate = best_rate(raw_gb, || {
         blocks.iter().fold(0u64, |sum, block| {
-            block.decode().all(&mut bytes, &mut offsets);
+            block.as_page().decode().all(&mut bytes, &mut offsets);
             sum.wrapping_add(offsets.len() as u64)
         })
     });
@@ -160,11 +160,14 @@ fn regime_rates(arrays: &[BinaryArray], raw_gb: f64) -> [Option<f64>; COLUMNS.le
     // only the raw bytes of the rows they decode.
     let ranges: Vec<_> = blocks
         .iter()
-        .map(|block| block.row_count() / 4..block.row_count() * 3 / 4)
+        .map(|block| {
+            let rc = block.as_page().row_count();
+            rc / 4..rc * 3 / 4
+        })
         .collect();
     let take_indices: Vec<Vec<u32>> = blocks
         .iter()
-        .map(|block| (0..block.row_count()).step_by(16).collect())
+        .map(|block| (0..block.as_page().row_count()).step_by(16).collect())
         .collect();
     let range_gb: f64 = arrays
         .iter()
@@ -188,7 +191,7 @@ fn regime_rates(arrays: &[BinaryArray], raw_gb: f64) -> [Option<f64>; COLUMNS.le
             block.to_string_view_array().ok()
         }),
         decode_rate(&blocks, raw_gb, |_, block| {
-            block.to_dictionary_array().ok().flatten()
+            block.to_dictionary_string_array().ok().flatten()
         }),
         decode_rate(&blocks, range_gb, |index, block| {
             block.range_to_string_array(ranges[index].clone()).ok()

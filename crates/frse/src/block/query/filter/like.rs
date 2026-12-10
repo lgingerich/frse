@@ -3,15 +3,8 @@
 
 use std::cmp::Reverse;
 
-use crate::block::{BlockData, FrseBlock};
-use crate::errors::FrseError;
-use crate::util::bitmap::init_bitmap;
 use crate::util::bytes::PreparedSubstring;
 use crate::util::{narrow, u64_to_usize};
-
-/// Maximum number of compressed-domain pre-filter passes chained in [`FrseBlock::filter_like_complex`]
-/// so patterns with many `%`-separated segments stay `O(B_raw)` instead of `O(S * B_raw)`.
-const LIKE_PREFILTER_STAGES_MAX: usize = 4;
 
 /// Necessary literal condition extracted from a complex SQL `LIKE` pattern.
 #[derive(Debug, PartialEq, Eq)]
@@ -400,169 +393,80 @@ fn like_tokens_match<const IGNORE_ASCII_CASE: bool>(haystack: &[u8], tokens: &[L
     pi == tokens.len()
 }
 
-impl FrseBlock {
-    /// Vectorized SQL `LIKE` filter with fast-path dispatch, multi-segment compressed-domain
-    /// pre-filtering, and exact in-place candidate verification.
-    pub(in crate::block) fn filter_like_impl(
-        &self,
-        pattern: &[u8],
-        selection_mask: Option<&[u64]>,
-        output_bitmap: &mut Vec<u64>,
-    ) -> Result<(), FrseError> {
-        self.filter_like_inner::<false>(pattern, selection_mask, output_bitmap)
-    }
+/// Reusable compiled SQL `LIKE` / `ILIKE` matcher for exact row verification.
+pub(in crate::block) struct CompiledLikeMatcher<const IGNORE_ASCII_CASE: bool>(
+    CompiledLikeMatcherInner,
+);
 
-    /// Vectorized ASCII case-insensitive SQL `ILIKE` filter.
-    pub(in crate::block) fn filter_like_ignore_ascii_case_impl(
-        &self,
-        pattern: &[u8],
-        selection_mask: Option<&[u64]>,
-        output_bitmap: &mut Vec<u64>,
-    ) -> Result<(), FrseError> {
-        self.filter_like_inner::<true>(pattern, selection_mask, output_bitmap)
-    }
+enum CompiledLikeMatcherInner {
+    /// Underscore-free `%`-separated literal segments (`O(|haystack| + |pattern|)`).
+    Segments {
+        anchored_start: bool,
+        anchored_end: bool,
+        segments: Vec<Vec<u8>>,
+        min_len: usize,
+    },
+    /// General token matcher supporting `_` UTF-8 character wildcards.
+    Tokens {
+        tokens: Vec<LikeToken>,
+        min_len: usize,
+    },
+}
 
-    fn filter_like_inner<const IGNORE_ASCII_CASE: bool>(
-        &self,
-        pattern: &[u8],
-        selection_mask: Option<&[u64]>,
-        output_bitmap: &mut Vec<u64>,
-    ) -> Result<(), FrseError> {
-        match LikePattern::parse(pattern) {
-            LikePattern::Any => self.filter_is_not_null_impl(selection_mask, output_bitmap),
-            LikePattern::Equals(lit) => {
-                if IGNORE_ASCII_CASE {
-                    self.filter_eq_ignore_ascii_case_impl(&lit, selection_mask, output_bitmap)
-                } else {
-                    self.filter_eq_impl(&lit, selection_mask, output_bitmap)
-                }
-            }
-            LikePattern::StartsWith(lit) => self.run_like_prefilter::<IGNORE_ASCII_CASE>(
-                &LikePreFilter::StartsWith(lit),
-                selection_mask,
-                output_bitmap,
-            ),
-            LikePattern::EndsWith(lit) => self.run_like_prefilter::<IGNORE_ASCII_CASE>(
-                &LikePreFilter::EndsWith(lit),
-                selection_mask,
-                output_bitmap,
-            ),
-            LikePattern::Contains(lit) => self.run_like_prefilter::<IGNORE_ASCII_CASE>(
-                &LikePreFilter::Contains(lit),
-                selection_mask,
-                output_bitmap,
-            ),
-            LikePattern::Complex(prefilters) => self.filter_like_complex::<IGNORE_ASCII_CASE>(
-                pattern,
-                &prefilters,
-                selection_mask,
-                output_bitmap,
-            ),
-        }
-    }
-
-    fn filter_like_verify<const IGNORE_ASCII_CASE: bool>(
-        &self,
-        pattern: &[u8],
-        active_rows: crate::util::bitmap::ActiveRows<'_>,
-        output_bitmap: &mut [u64],
-    ) {
-        if let Some(lit_segs) = LiteralSegments::try_from_pattern(pattern) {
-            let min_len = u64_to_usize(lit_segs.min_len);
-            let matchers: Vec<PreparedSubstring<'_, IGNORE_ASCII_CASE>> = lit_segs
-                .segments
-                .iter()
-                .map(|seg| PreparedSubstring::<IGNORE_ASCII_CASE>::new(seg))
-                .collect();
-            self.filter_predicate_rows(active_rows, min_len, output_bitmap, |row| {
-                match_literal_segments(
-                    row,
-                    lit_segs.anchored_start,
-                    lit_segs.anchored_end,
-                    &matchers,
-                )
-            });
+impl<const IGNORE_ASCII_CASE: bool> CompiledLikeMatcher<IGNORE_ASCII_CASE> {
+    /// Compile `pattern` once for repeated row matching.
+    #[must_use]
+    pub(in crate::block) fn compile(pattern: &[u8]) -> Self {
+        if let Some(lit) = LiteralSegments::try_from_pattern(pattern) {
+            Self(CompiledLikeMatcherInner::Segments {
+                anchored_start: lit.anchored_start,
+                anchored_end: lit.anchored_end,
+                segments: lit.segments,
+                min_len: u64_to_usize(lit.min_len),
+            })
         } else {
             let (tokens, min_len) = tokenize_like(pattern);
-            self.filter_predicate_rows(active_rows, min_len, output_bitmap, |row| {
-                like_tokens_match::<IGNORE_ASCII_CASE>(row, &tokens)
-            });
+            Self(CompiledLikeMatcherInner::Tokens { tokens, min_len })
         }
     }
 
-    fn filter_like_complex<const IGNORE_ASCII_CASE: bool>(
-        &self,
-        pattern: &[u8],
-        prefilters: &[LikePreFilter],
-        selection_mask: Option<&[u64]>,
-        output_bitmap: &mut Vec<u64>,
-    ) -> Result<(), FrseError> {
-        if matches!(self.data, BlockData::WholeDictionary { .. }) || prefilters.is_empty() {
-            if let Some(active_rows) = self.begin_filter(selection_mask, output_bitmap)? {
-                self.filter_like_verify::<IGNORE_ASCII_CASE>(pattern, active_rows, output_bitmap);
-            }
-            return Ok(());
+    /// Minimum decoded byte length required for any row to match this pattern.
+    #[inline]
+    #[must_use]
+    pub(in crate::block) const fn min_len(&self) -> usize {
+        match &self.0 {
+            CompiledLikeMatcherInner::Segments { min_len, .. }
+            | CompiledLikeMatcherInner::Tokens { min_len, .. } => *min_len,
         }
-
-        let mut candidates = Vec::new();
-        let mut next = Vec::new();
-        for (stage, prefilter) in prefilters
-            .iter()
-            .take(LIKE_PREFILTER_STAGES_MAX)
-            .enumerate()
-        {
-            let (mask, target) = if stage == 0 {
-                (selection_mask, &mut candidates)
-            } else {
-                (Some(candidates.as_slice()), &mut next)
-            };
-            self.run_like_prefilter::<IGNORE_ASCII_CASE>(prefilter, mask, target)?;
-            if target.iter().all(|&word| word == 0) {
-                init_bitmap(output_bitmap, self.row_count as usize);
-                return Ok(());
-            }
-            if stage > 0 {
-                std::mem::swap(&mut candidates, &mut next);
-            }
-        }
-
-        if let Some(active_rows) = self.begin_filter(Some(candidates.as_slice()), output_bitmap)? {
-            self.filter_like_verify::<IGNORE_ASCII_CASE>(pattern, active_rows, output_bitmap);
-        }
-        Ok(())
     }
 
-    fn run_like_prefilter<const IGNORE_ASCII_CASE: bool>(
-        &self,
-        prefilter: &LikePreFilter,
-        selection_mask: Option<&[u64]>,
-        output_bitmap: &mut Vec<u64>,
-    ) -> Result<(), FrseError> {
-        if IGNORE_ASCII_CASE {
-            match prefilter {
-                LikePreFilter::StartsWith(lit) => self.filter_starts_with_ignore_ascii_case_impl(
-                    lit,
-                    selection_mask,
-                    output_bitmap,
-                ),
-                LikePreFilter::EndsWith(lit) => {
-                    self.filter_ends_with_ignore_ascii_case_impl(lit, selection_mask, output_bitmap)
-                }
-                LikePreFilter::Contains(lit) => {
-                    self.filter_contains_ignore_ascii_case_impl(lit, selection_mask, output_bitmap)
-                }
+    /// Test whether `haystack` matches the compiled SQL `LIKE` / `ILIKE` pattern.
+    #[inline]
+    #[must_use]
+    pub(in crate::block) fn matches(&self, haystack: &[u8]) -> bool {
+        if haystack.len() < self.min_len() {
+            return false;
+        }
+        match &self.0 {
+            CompiledLikeMatcherInner::Segments {
+                anchored_start,
+                anchored_end,
+                segments,
+                ..
+            } => {
+                let matchers: Vec<PreparedSubstring<'_, IGNORE_ASCII_CASE>> = segments
+                    .iter()
+                    .map(|seg| PreparedSubstring::new(seg.as_slice()))
+                    .collect();
+                match_literal_segments::<IGNORE_ASCII_CASE>(
+                    haystack,
+                    *anchored_start,
+                    *anchored_end,
+                    &matchers,
+                )
             }
-        } else {
-            match prefilter {
-                LikePreFilter::StartsWith(lit) => {
-                    self.filter_starts_with_impl(lit, selection_mask, output_bitmap)
-                }
-                LikePreFilter::EndsWith(lit) => {
-                    self.filter_ends_with_impl(lit, selection_mask, output_bitmap)
-                }
-                LikePreFilter::Contains(lit) => {
-                    self.filter_contains_impl(lit, selection_mask, output_bitmap)
-                }
+            CompiledLikeMatcherInner::Tokens { tokens, .. } => {
+                like_tokens_match::<IGNORE_ASCII_CASE>(haystack, tokens)
             }
         }
     }
@@ -571,9 +475,9 @@ impl FrseBlock {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{AnchorMode, DecodeOptions, EncodeInput, FrseBlockRef, FrseCodec};
+    use crate::{AnchorMode, DecodeOptions, EncodeInput, FrseBuf, FrseCodec, FrsePage};
 
-    fn encode_opt(rows: &[Option<&[u8]>]) -> FrseBlock {
+    fn encode_opt(rows: &[Option<&[u8]>]) -> FrseBuf<Vec<u8>> {
         let mut validity = vec![0u8; rows.len().div_ceil(8)];
         let slices: Vec<&[u8]> = rows
             .iter()
@@ -739,26 +643,25 @@ mod tests {
         assert!(like_tokens_match::<false>(&matching, &tokens));
     }
 
-    fn verify_block_like_patterns(
-        block: &FrseBlock,
+    fn verify_page_like_patterns(
+        buf: &FrseBuf<Vec<u8>>,
         rows: &[Option<&[u8]>],
         patterns: &[&[u8]],
         masks: &[Option<&[u64]>],
     ) {
-        let wire = block.to_bytes();
-        let block_ref =
-            FrseBlockRef::from_bytes_trusted(&wire, &DecodeOptions::default()).expect("ref");
+        let page = FrsePage::open(buf.as_bytes(), &DecodeOptions::default())
+            .expect("open_untrusted");
         let mut actual = Vec::new();
         for &pat in patterns {
             for &mask in masks {
                 for ci in [false, true] {
-                    let mut filter = block.filter();
+                    let mut filter = page.filter();
                     if let Some(m) = mask {
                         filter = filter.with_selection_mask(m);
                     }
                     if ci {
                         filter
-                            .like_ignore_ascii_case(pat, &mut actual)
+                            .ignore_ascii_case().like(pat, &mut actual)
                             .expect("ilike");
                     } else {
                         filter.like(pat, &mut actual).expect("like");
@@ -768,16 +671,12 @@ mod tests {
                         actual,
                         want,
                         "pat={pat:?} ci={ci} mode={:?}",
-                        block.anchor_mode()
+                        page.anchor_mode()
                     );
                     if !ci && mask.is_none() && want.iter().any(|&w| w != 0) {
                         assert!(
-                            block.might_contain_like(pat),
-                            "FrseBlock false negative for {pat:?}"
-                        );
-                        assert!(
-                            block_ref.might_contain_like(pat),
-                            "FrseBlockRef false negative for {pat:?}"
+                            page.prune().might_contain_like(pat),
+                            "FrsePage false negative for {pat:?}"
                         );
                     }
                 }
@@ -786,7 +685,7 @@ mod tests {
     }
 
     #[test]
-    fn block_like_filters_whole_dict_and_framed_with_nulls_and_masks() {
+    fn page_like_filters_whole_dict_and_framed_with_nulls_and_masks() {
         let dict_pool: &[Option<&[u8]>] = &[
             Some(b"alpha_100%_beta"),
             Some(b"ALPHA_100%_BETA"),
@@ -800,8 +699,8 @@ mod tests {
         ];
         let dict_rows: Vec<Option<&[u8]>> =
             (0..180).map(|i| dict_pool[i % dict_pool.len()]).collect();
-        let dict_block = encode_opt(&dict_rows);
-        assert_eq!(dict_block.anchor_mode(), AnchorMode::WholeDictionary);
+        let dict_buf = encode_opt(&dict_rows);
+        assert_eq!(dict_buf.as_page().anchor_mode(), AnchorMode::WholeDictionary);
 
         let framed_owned: Vec<Option<Vec<u8>>> = (0..180usize)
             .map(|i| {
@@ -817,8 +716,8 @@ mod tests {
             })
             .collect();
         let framed_rows: Vec<Option<&[u8]>> = framed_owned.iter().map(|r| r.as_deref()).collect();
-        let framed_block = encode_opt(&framed_rows);
-        assert_ne!(framed_block.anchor_mode(), AnchorMode::WholeDictionary);
+        let framed_buf = encode_opt(&framed_rows);
+        assert_ne!(framed_buf.as_page().anchor_mode(), AnchorMode::WholeDictionary);
 
         let mut sparse_mask = vec![0u64; 180usize.div_ceil(64)];
         for i in (0..180).step_by(3) {
@@ -850,30 +749,25 @@ mod tests {
             b"%NEVER_MATCHES%",
         ];
 
-        verify_block_like_patterns(&dict_block, &dict_rows, patterns, &masks);
-        verify_block_like_patterns(&framed_block, &framed_rows, patterns, &masks);
+        verify_page_like_patterns(&dict_buf, &dict_rows, patterns, &masks);
+        verify_page_like_patterns(&framed_buf, &framed_rows, patterns, &masks);
     }
 
     #[test]
-    fn might_contain_like_prunes_block_and_block_ref() {
-        // Hex-only Direct+Nibble16 block so both FrseBlock and FrseBlockRef can prune on alphabet.
+    fn might_contain_like_prunes_page() {
+        // Hex-only Direct+Nibble16 page so PagePruner can prune on alphabet.
         let owned: Vec<String> = (0u64..64)
             .map(|i| format!("{:016x}", i.wrapping_mul(0x9E37_79B9_7F4A_7C15)))
             .collect();
         let rows: Vec<&[u8]> = owned.iter().map(String::as_bytes).collect();
-        let block = FrseCodec::default().encode(&rows).expect("encode");
-        let wire = block.to_bytes();
-        let block_ref =
-            FrseBlockRef::from_bytes_trusted(&wire, &DecodeOptions::default()).expect("ref");
+        let buf = FrseCodec::default().encode(&rows).expect("encode");
+        let page = buf.as_page();
 
-        assert!(block.might_contain_like(b"%"));
-        assert!(block_ref.might_contain_like(b"%"));
-        assert!(block.might_contain_like(b"_"));
-        assert!(block_ref.might_contain_like(b"_"));
-        assert!(block.might_contain_like(b"0000%"));
-        assert!(block_ref.might_contain_like(b"0000%"));
+        assert!(page.prune().might_contain_like(b"%"));
+        assert!(page.prune().might_contain_like(b"_"));
+        assert!(page.prune().might_contain_like(b"0000%"));
 
-        // Non-hex characters must be pruned by both FrseBlock and FrseBlockRef.
+        // Non-hex characters must be pruned.
         for pruned in [
             b"zzz".as_slice(),
             b"zzz%",
@@ -883,42 +777,33 @@ mod tests {
             b"%00%zzz%ff%",
         ] {
             assert!(
-                !block.might_contain_like(pruned),
-                "block should prune {pruned:?}"
-            );
-            assert!(
-                !block_ref.might_contain_like(pruned),
-                "block_ref should prune {pruned:?}"
+                !page.prune().might_contain_like(pruned),
+                "page should prune {pruned:?}"
             );
         }
 
-        // All-NULL block must prune every LIKE pattern, including `%` and `_`.
+        // All-NULL page must prune every LIKE pattern, including `%` and `_`.
         let null_rows = [b"".as_slice(); 8];
         let all_null = FrseCodec::default()
             .encode_with(EncodeInput::slices(&null_rows).with_validity(&[0u8]))
             .expect("all null");
-        let null_wire = all_null.to_bytes();
-        let null_ref =
-            FrseBlockRef::from_bytes_trusted(&null_wire, &DecodeOptions::default()).expect("ref");
         for pat in [b"%".as_slice(), b"_", b"", b"a%b"] {
-            assert!(!all_null.might_contain_like(pat));
-            assert!(!null_ref.might_contain_like(pat));
+            assert!(!all_null.as_page().prune().might_contain_like(pat));
         }
     }
 
     #[test]
     fn like_percent_uses_byte_stride_consistently_with_ends_with() {
         let rows = ["aé".as_bytes()];
-        let block = FrseCodec::default().encode(&rows).expect("encode");
+        let buf = FrseCodec::default().encode(&rows).expect("encode");
+        let page = buf.as_page();
 
         let mut complex = Vec::new();
-        block
-            .filter()
+        page.filter()
             .like(&[b'a', b'%', 0xA9], &mut complex)
             .expect("like complex");
         let mut ends_with = Vec::new();
-        block
-            .filter()
+        page.filter()
             .like(&[b'%', 0xA9], &mut ends_with)
             .expect("like ends_with");
 
@@ -942,7 +827,8 @@ mod tests {
         hit_row.push(b'y');
 
         let rows = [miss_row.as_slice(), hit_row.as_slice()];
-        let block = FrseCodec::default().encode(&rows).expect("encode");
+        let buf = FrseCodec::default().encode(&rows).expect("encode");
+        let page = buf.as_page();
 
         let mut pattern = Vec::with_capacity(1_006);
         pattern.extend_from_slice(b"x%");
@@ -950,16 +836,15 @@ mod tests {
         pattern.extend_from_slice(b"c%y");
 
         let mut bitmap = Vec::new();
-        block.filter().like(&pattern, &mut bitmap).expect("like");
+        page.filter().like(&pattern, &mut bitmap).expect("like");
         assert_eq!(bitmap, vec![0b10u64]);
 
         let mut upper_pattern = pattern.clone();
         for b in &mut upper_pattern {
             *b = b.to_ascii_uppercase();
         }
-        block
-            .filter()
-            .like_ignore_ascii_case(&upper_pattern, &mut bitmap)
+        page.filter()
+            .ignore_ascii_case().like(&upper_pattern, &mut bitmap)
             .expect("ilike");
         assert_eq!(bitmap, vec![0b10u64]);
     }
@@ -968,15 +853,15 @@ mod tests {
     fn like_percent_backtracking_does_not_split_multibyte_utf8() {
         // "€ab" has 3 UTF-8 characters (5 bytes); "%__a_" requires >= 4 characters.
         let rows = ["€ab".as_bytes(), "€xab".as_bytes()];
-        let block = FrseCodec::default().encode(&rows).expect("encode");
+        let buf = FrseCodec::default().encode(&rows).expect("encode");
+        let page = buf.as_page();
 
         let mut bitmap = Vec::new();
-        block.filter().like(b"%__a_", &mut bitmap).expect("like");
+        page.filter().like(b"%__a_", &mut bitmap).expect("like");
         assert_eq!(bitmap, vec![0b10u64]);
 
-        block
-            .filter()
-            .like_ignore_ascii_case(b"%__A_", &mut bitmap)
+        page.filter()
+            .ignore_ascii_case().like(b"%__A_", &mut bitmap)
             .expect("ilike");
         assert_eq!(bitmap, vec![0b10u64]);
     }

@@ -60,12 +60,10 @@ use std::sync::OnceLock;
 
 pub(crate) use encode::SymbolEncoder;
 pub(crate) use query::{
-    NeedleHeads, TokenVerdicts, VERDICT_SCRATCH, Verdict, filter_contains_direct_symbol,
-    filter_contains_direct_symbol_ignore_ascii_case, scan_symbol_verdicts,
-    symbol_early_exit_compare, symbol_early_exit_ends_with,
+    NeedleHeads, VERDICT_SCRATCH, Verdict, symbol_early_exit_compare, symbol_early_exit_ends_with,
     symbol_early_exit_ends_with_ignore_ascii_case, symbol_early_exit_eq,
     symbol_early_exit_eq_ignore_ascii_case, symbol_early_exit_starts_with,
-    symbol_early_exit_starts_with_ignore_ascii_case, symbol_streams_cmp, symbol_streams_eq,
+    symbol_early_exit_starts_with_ignore_ascii_case,
 };
 pub(crate) use train::{SymbolProbeResult, SymbolProbeTargets};
 
@@ -207,32 +205,6 @@ impl PartialEq for SymbolTable {
 impl Eq for SymbolTable {}
 
 /// Borrowed compressed symbol token stream paired with its [`SymbolTable`] and per-row token
-/// offsets.
-///
-/// Holds plain `Copy` references (no `Arc`/`Vec` indirection) so hot filter and decode loops keep
-/// pointers in registers without aliasing reloads.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct SymbolStream<'a> {
-    pub(crate) symbol_table: &'a SymbolTable,
-    pub(crate) token_offsets: &'a [u32],
-    pub(crate) payload: &'a [u8],
-}
-
-impl<'a> SymbolStream<'a> {
-    #[inline(always)]
-    pub(crate) const fn new(
-        symbol_table: &'a SymbolTable,
-        token_offsets: &'a [u32],
-        payload: &'a [u8],
-    ) -> Self {
-        Self {
-            symbol_table,
-            token_offsets,
-            payload,
-        }
-    }
-}
-
 /// Byte offset of `U12` token `token_index` in a packed payload (12 bits per token).
 ///
 /// Floor division on purpose: an odd token starts at the high nibble of the byte this returns.
@@ -334,20 +306,6 @@ impl SymbolTable {
         }
     }
 
-    /// Tight `O(1)` upper bound on the number of raw bytes a compressed payload of `compressed_len`
-    /// bytes can expand to under this dictionary.
-    #[inline(always)]
-    #[must_use]
-    pub(crate) const fn decoded_bytes_max(&self, compressed_len: usize) -> u64 {
-        let tokens_max = match self.width {
-            SymbolWidth::U8 => compressed_len as u64,
-            // Floor: a trailing partial 12-bit slot is padding, not a token.
-            SymbolWidth::U12 => ((compressed_len as u64) * 2) / 3,
-        };
-        // Saturating keeps this an upper bound; only a payload near 2^60 bytes reaches it.
-        tokens_max.saturating_mul(self.len_max as u64)
-    }
-
     /// Fixed 256-entry padded decode tables for zero-bounds-check `U8` lookup (non-empty `U8`
     /// symbol table).
     #[inline(always)]
@@ -379,13 +337,45 @@ impl SymbolTable {
         &self.table16[symbol_index][..len]
     }
 
+    /// Exact byte length of symbol `symbol_index` (`symbol_index < self.symbol_count`) without
+    /// slicing into `table16`.
+    #[inline(always)]
+    #[must_use]
+    pub(crate) fn phrase_len(&self, symbol_index: usize) -> usize {
+        usize::from(self.lens_pad[symbol_index])
+    }
+
     /// True iff every byte across all active phrases in this dictionary is ASCII (`<= 0x7F`).
+    ///
+    /// Active entries zero-pad unused tail bytes in `table16`, so a single contiguous SIMD
+    /// `is_ascii()` scan over `table16[..symbol_count]` is exact.
     #[inline]
     #[must_use]
     pub(crate) fn is_ascii(&self) -> bool {
         self.table16[..usize::from(self.symbol_count)]
-            .iter()
-            .all(|entry| entry.is_ascii())
+            .as_flattened()
+            .is_ascii()
+    }
+
+    /// Alias for [`Self::is_ascii`]: true iff every byte in every active phrase is ASCII.
+    #[inline]
+    #[must_use]
+    pub(crate) fn all_phrases_ascii(&self) -> bool {
+        self.is_ascii()
+    }
+
+    /// Build a 4096-bit stack bitset where bit `code` is `1` iff active phrase `code` contains
+    /// any non-ASCII byte (`> 0x7F`).
+    #[must_use]
+    pub(crate) fn non_ascii_symbol_bitset(&self) -> [u64; 64] {
+        let mut bits = [0u64; 64];
+        let count = usize::from(self.symbol_count);
+        for (code, entry) in self.table16[..count].iter().enumerate() {
+            if !entry.is_ascii() {
+                bits[code >> 6] |= 1u64 << (code & 63);
+            }
+        }
+        bits
     }
 
     /// Lazily computed 256-bit presence bitmask of every byte appearing in at least one active

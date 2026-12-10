@@ -171,14 +171,9 @@ impl SymbolTable {
         }))
     }
 
-    /// Strictly validate and advance past a serialized dictionary in `reader` without allocating
-    /// any heap buffers. Returns the number of symbols (`0..=4096`).
-    pub(crate) fn skip_wire(reader: &mut WireReader<'_>) -> Result<usize, FrseError> {
-        Ok(Self::parse_wire_slices(reader)?.map_or(0, |slices| slices.lens.len()))
-    }
-
-    /// Deserialize and strictly validate a dictionary from `reader`.
-    pub(crate) fn read_wire(reader: &mut WireReader<'_>) -> Result<Self, FrseError> {
+    /// Deserialize and validate a dictionary from `reader` in-place, reusing `self`'s `lens_pad`
+    /// and `table16` buffers (zero heap allocation after warmup).
+    pub(crate) fn reload_from_wire(&mut self, reader: &mut WireReader<'_>) -> Result<(), FrseError> {
         let Some(WireSlices {
             width,
             len_max,
@@ -186,121 +181,81 @@ impl SymbolTable {
             phrases: raw_bytes,
         }) = Self::parse_wire_slices(reader)?
         else {
-            return Ok(Self::empty());
+            self.width = SymbolWidth::U8;
+            self.lens_pad.clear();
+            self.table16.clear();
+            self.symbol_count = 0;
+            self.len_max = 0;
+            self.present_bytes = std::sync::OnceLock::new();
+            return Ok(());
         };
         let symbol_count = raw_lens.len();
         let table_capacity = symbol_table_capacity(width, symbol_count);
-        let mut lens_pad = vec![0u8; table_capacity];
-        lens_pad[..symbol_count].copy_from_slice(raw_lens);
-        let mut table16 = vec![[0u8; 16]; table_capacity];
+        self.lens_pad.clear();
+        self.lens_pad.resize(table_capacity, 0);
+        self.lens_pad[..symbol_count].copy_from_slice(raw_lens);
+        self.table16.clear();
+        self.table16.resize(table_capacity, [0u8; 16]);
         let mut offset = 0usize;
         for symbol_index in 0..symbol_count {
-            let phrase_len = usize::from(lens_pad[symbol_index]);
-            table16[symbol_index][..phrase_len]
+            let phrase_len = usize::from(self.lens_pad[symbol_index]);
+            self.table16[symbol_index][..phrase_len]
                 .copy_from_slice(&raw_bytes[offset..offset + phrase_len]);
             offset += phrase_len;
         }
-        assert_eq!(
-            offset,
-            raw_bytes.len(),
-            "parse_wire_slices read exactly the sum of the phrase lengths"
-        );
-
-        Ok(Self::new(
-            width,
-            lens_pad,
-            table16,
-            narrow(symbol_count),
-            len_max,
-        ))
-    }
-
-    /// Validate a continuous per-row symbol stream (`offsets` holds token offsets) against every
-    /// row's expected residual length `residual_len(row_id)`, dictionary bounds, and canonical
-    /// `U12` tail padding. Caller has already verified
-    /// `payload.len() == self.payload_byte_len(total_tokens)`.
-    pub(crate) fn validate_rows_stream(
-        &self,
-        payload: &[u8],
-        token_offsets: &[u32],
-        row_count: usize,
-        residual_len: impl Fn(usize) -> usize,
-    ) -> Result<(), FrseError> {
-        let symbol_count = usize::from(self.symbol_count);
-        assert_eq!(
-            token_offsets.len(),
-            row_count + 1,
-            "token offsets hold a leading 0 plus one end per row"
-        );
-        let total_tokens = token_offsets[row_count] as usize;
-        assert_eq!(
-            payload.len(),
-            self.payload_byte_len(total_tokens),
-            "the caller verified the payload length against the token count"
-        );
-        if total_tokens > 0 && symbol_count == 0 {
-            return Err(FrseError::CorruptBlock {
-                detail: "Symbol residual present with empty symbol dictionary",
-            });
-        }
-        // An odd U12 token count leaves the last byte's high nibble as padding (the payload is
-        // non-empty then, so the last-byte index holds).
-        let u12_padding_nibble = self.width == SymbolWidth::U12 && (total_tokens & 1) == 1;
-        if u12_padding_nibble && (payload[payload.len() - 1] >> 4) != 0 {
-            return Err(FrseError::CorruptBlock {
-                detail: "non-zero padding nibble after trailing U12 symbol code",
-            });
-        }
-        for row_id in 0..row_count {
-            let expected = residual_len(row_id);
-            let tokens = token_offsets[row_id] as usize..token_offsets[row_id + 1] as usize;
-            if expected == 0 {
-                if !tokens.is_empty() {
-                    return Err(FrseError::CorruptBlock {
-                        detail: "non-empty symbol payload for empty residual",
-                    });
-                }
-                continue;
-            }
-            let decoded = match self.width {
-                SymbolWidth::U8 => self.validate_rows_stream_u8(&payload[tokens])?,
-                SymbolWidth::U12 => self.validate_rows_stream_u12(payload, tokens)?,
-            };
-            if decoded != expected as u64 {
-                return Err(FrseError::CorruptBlock {
-                    detail: "symbol payload decoded length does not match row length",
-                });
-            }
-        }
+        self.width = width;
+        self.symbol_count = narrow(symbol_count);
+        self.len_max = len_max;
+        self.present_bytes = std::sync::OnceLock::new();
         Ok(())
     }
 
-    /// Decoded length of one `U8` row's codes, rejecting codes outside the dictionary.
-    #[inline]
-    fn validate_rows_stream_u8(&self, compressed: &[u8]) -> Result<u64, FrseError> {
+    /// Validate a contiguous `U8` token slice against `symbol_count` and (when `CHECK_NON_ASCII`
+    /// is `true`) `non_ascii_bits`, returning the exact decoded byte length.
+    #[inline(always)]
+    pub(crate) fn validate_tokens_u8<const CHECK_NON_ASCII: bool>(
+        &self,
+        compressed: &[u8],
+        non_ascii_bits: &[u64; 64],
+    ) -> Result<u64, FrseError> {
         let symbol_count = usize::from(self.symbol_count);
+        if symbol_count == 256 && !CHECK_NON_ASCII {
+            let (_, lens) = self.tables_u8();
+            let mut decoded = 0u64;
+            for &code in compressed {
+                decoded += u64::from(lens[usize::from(code)]);
+            }
+            return Ok(decoded);
+        }
         let mut decoded = 0u64;
         for &code in compressed {
-            let symbol_index = usize::from(code);
-            if symbol_index >= symbol_count {
+            let idx = usize::from(code);
+            if idx >= symbol_count {
                 return Err(FrseError::CorruptBlock {
-                    detail: "U8 symbol code out of dictionary bounds",
+                    detail: "symbol code out of dictionary bounds",
                 });
             }
-            decoded += u64::from(self.lens_pad[symbol_index]);
+            if CHECK_NON_ASCII && (non_ascii_bits[idx >> 6] & (1u64 << (idx & 63))) != 0 {
+                return Err(FrseError::CorruptBlock {
+                    detail: "all_ascii flag set with non-ASCII symbol phrase",
+                });
+            }
+            decoded += self.phrase_len(idx) as u64;
         }
         Ok(decoded)
     }
 
-    /// Decoded length of one `U12` row's `tokens` (an odd leading token, whole pairs, then an
-    /// odd trailing token), rejecting codes outside the dictionary.
-    #[inline]
-    fn validate_rows_stream_u12(
+    /// Validate a `U12` token range `tokens` in `payload` against `symbol_count` and (when
+    /// `CHECK_NON_ASCII` is `true`) `non_ascii_bits`, returning the exact decoded byte length.
+    #[inline(always)]
+    pub(crate) fn validate_tokens_u12<const CHECK_NON_ASCII: bool>(
         &self,
         payload: &[u8],
         tokens: Range<usize>,
+        non_ascii_bits: &[u64; 64],
     ) -> Result<u64, FrseError> {
         let symbol_count = usize::from(self.symbol_count);
+        let lens = &self.lens_pad;
         let Range {
             start: mut token_index,
             end: token_end,
@@ -310,38 +265,87 @@ impl SymbolTable {
             let code = read_u12_token(payload, token_index);
             if code >= symbol_count {
                 return Err(FrseError::CorruptBlock {
-                    detail: "U12 symbol code out of dictionary bounds",
+                    detail: "symbol code out of dictionary bounds",
                 });
             }
-            decoded += u64::from(self.lens_pad[code]);
+            if CHECK_NON_ASCII && (non_ascii_bits[code >> 6] & (1u64 << (code & 63))) != 0 {
+                return Err(FrseError::CorruptBlock {
+                    detail: "all_ascii flag set with non-ASCII symbol phrase",
+                });
+            }
+            decoded += u64::from(lens[code]);
             token_index += 1;
         }
-        let mut byte_offset = u12_byte_offset(token_index);
-        while token_index + 2 <= token_end {
-            let (code0, code1) = unpack_u12_pair([
-                payload[byte_offset],
-                payload[byte_offset + 1],
-                payload[byte_offset + 2],
-            ]);
-            if code0 >= symbol_count || code1 >= symbol_count {
-                return Err(FrseError::CorruptBlock {
-                    detail: "U12 symbol code out of dictionary bounds",
-                });
+        let pairs = (token_end - token_index) / 2;
+        if pairs > 0 {
+            let byte_start = u12_byte_offset(token_index);
+            let (triples, _) = payload[byte_start..byte_start + pairs * 3].as_chunks::<3>();
+            for triple in triples {
+                let (code0, code1) = unpack_u12_pair(*triple);
+                if code0 >= symbol_count || code1 >= symbol_count {
+                    return Err(FrseError::CorruptBlock {
+                        detail: "symbol code out of dictionary bounds",
+                    });
+                }
+                if CHECK_NON_ASCII
+                    && (((non_ascii_bits[code0 >> 6] & (1u64 << (code0 & 63))) != 0)
+                        || ((non_ascii_bits[code1 >> 6] & (1u64 << (code1 & 63))) != 0))
+                {
+                    return Err(FrseError::CorruptBlock {
+                        detail: "all_ascii flag set with non-ASCII symbol phrase",
+                    });
+                }
+                decoded += u64::from(lens[code0]) + u64::from(lens[code1]);
             }
-            decoded += u64::from(self.lens_pad[code0]) + u64::from(self.lens_pad[code1]);
-            byte_offset += 3;
-            token_index += 2;
+            token_index += pairs * 2;
         }
         if token_index < token_end {
             let code = read_u12_token(payload, token_index);
             if code >= symbol_count {
                 return Err(FrseError::CorruptBlock {
-                    detail: "trailing U12 symbol code out of dictionary bounds",
+                    detail: "symbol code out of dictionary bounds",
                 });
             }
-            decoded += u64::from(self.lens_pad[code]);
+            if CHECK_NON_ASCII && (non_ascii_bits[code >> 6] & (1u64 << (code & 63))) != 0 {
+                return Err(FrseError::CorruptBlock {
+                    detail: "all_ascii flag set with non-ASCII symbol phrase",
+                });
+            }
+            decoded += u64::from(lens[code]);
         }
         Ok(decoded)
+    }
+
+    /// Validate that every code in `0..total_tokens` of `payload` is `< self.symbol_count` and
+    /// (when `non_ascii_bits` is `Some`) does not reference any non-ASCII symbol.
+    pub(crate) fn validate_all_stream_codes(
+        &self,
+        payload: &[u8],
+        total_tokens: usize,
+        non_ascii_bits: Option<&[u64; 64]>,
+    ) -> Result<(), FrseError> {
+        if total_tokens == 0 {
+            return Ok(());
+        }
+        const EMPTY_BITS: [u64; 64] = [0u64; 64];
+        match (self.width, non_ascii_bits) {
+            (SymbolWidth::U8, None) => {
+                if usize::from(self.symbol_count) == 256 {
+                    return Ok(());
+                }
+                let _ = self.validate_tokens_u8::<false>(&payload[..total_tokens], &EMPTY_BITS)?;
+            }
+            (SymbolWidth::U8, Some(bits)) => {
+                let _ = self.validate_tokens_u8::<true>(&payload[..total_tokens], bits)?;
+            }
+            (SymbolWidth::U12, None) => {
+                let _ = self.validate_tokens_u12::<false>(payload, 0..total_tokens, &EMPTY_BITS)?;
+            }
+            (SymbolWidth::U12, Some(bits)) => {
+                let _ = self.validate_tokens_u12::<true>(payload, 0..total_tokens, bits)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -359,31 +363,37 @@ struct WireSlices<'a> {
 mod tests {
     use super::*;
 
+    fn read_wire_for_test(bytes: &[u8]) -> Result<SymbolTable, FrseError> {
+        let mut t = SymbolTable::empty();
+        t.reload_from_wire(&mut WireReader::new(bytes))?;
+        Ok(t)
+    }
+
     #[test]
     fn read_wire_rejects_malformed_dictionaries() {
         // `symbol_count = 4097` (more than 4096).
         let mut buffer = (4097u16).to_le_bytes().to_vec();
         buffer.extend_from_slice(&[0, 1]);
         assert!(matches!(
-            SymbolTable::read_wire(&mut WireReader::new(&buffer)),
+            read_wire_for_test(&buffer),
             Err(FrseError::CorruptBlock { .. })
         ));
 
         // `len_max = 0` with `symbol_count = 1`.
         assert!(matches!(
-            SymbolTable::read_wire(&mut WireReader::new(&[1, 0, 0, 0, 1, b'a'])),
+            read_wire_for_test(&[1, 0, 0, 0, 1, b'a']),
             Err(FrseError::CorruptBlock { .. })
         ));
 
         // `len_max = 17` (more than 16).
         assert!(matches!(
-            SymbolTable::read_wire(&mut WireReader::new(&[1, 0, 0, 17, 1, b'a'])),
+            read_wire_for_test(&[1, 0, 0, 17, 1, b'a']),
             Err(FrseError::CorruptBlock { .. })
         ));
 
         // Non-canonical `len_max` (claims 8, but the longest phrase is 1).
         assert!(matches!(
-            SymbolTable::read_wire(&mut WireReader::new(&[1, 0, 0, 8, 1, b'a'])),
+            read_wire_for_test(&[1, 0, 0, 8, 1, b'a']),
             Err(FrseError::CorruptBlock {
                 detail: "symbol dictionary max_len does not match phrases"
             })
@@ -391,26 +401,21 @@ mod tests {
 
         // A symbol length of 0.
         assert!(matches!(
-            SymbolTable::read_wire(&mut WireReader::new(&[1, 0, 0, 8, 0])),
+            read_wire_for_test(&[1, 0, 0, 8, 0]),
             Err(FrseError::CorruptBlock { .. })
         ));
 
         // Invalid `width_tag = 2`.
         assert!(matches!(
-            SymbolTable::read_wire(&mut WireReader::new(&[1, 0, 2, 8, 1, b'a'])),
+            read_wire_for_test(&[1, 0, 2, 8, 1, b'a']),
             Err(FrseError::InvalidTag { tag: 2, .. })
         ));
 
         // 1-symbol U12 dictionary allocates only the smallest power-of-two tier (16 entries).
-        let symbol_table = SymbolTable::read_wire(&mut WireReader::new(&[1, 0, 1, 1, 1, b'a']))
+        let symbol_table = read_wire_for_test(&[1, 0, 1, 1, 1, b'a'])
             .expect("1-symbol U12 symbol table should parse");
         assert_eq!(symbol_table.width, SymbolWidth::U12);
         assert_eq!(symbol_table.table_capacity(), 16);
-        let mut skip_reader = WireReader::new(&[1, 0, 1, 1, 1, b'a']);
-        assert_eq!(
-            SymbolTable::skip_wire(&mut skip_reader).expect("skip_wire"),
-            1
-        );
     }
 
     #[test]
@@ -419,13 +424,10 @@ mod tests {
         use crate::util::wire::CountingSink;
 
         let empty = SymbolTable::empty();
-        let u8_table = SymbolTable::read_wire(&mut WireReader::new(&[
-            2, 0, 0, 3, 1, 3, b'x', b'a', b'b', b'c',
-        ]))
-        .expect("u8 table");
+        let u8_table =
+            read_wire_for_test(&[2, 0, 0, 3, 1, 3, b'x', b'a', b'b', b'c']).expect("u8 table");
         let u12_table =
-            SymbolTable::read_wire(&mut WireReader::new(&[2, 0, 1, 2, 2, 1, b'h', b'i', b'!']))
-                .expect("u12 table");
+            read_wire_for_test(&[2, 0, 1, 2, 2, 1, b'h', b'i', b'!']).expect("u12 table");
 
         for table in [&empty, &u8_table, &u12_table] {
             let mut wire = Vec::new();

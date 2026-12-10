@@ -96,6 +96,7 @@ impl SymbolTable {
     /// Train a zero-escape dictionary on `rows`, scaling symbol capacity and `U8` vs `U12` wire
     /// amortization to `target_raw_bytes` when `rows` is a subsample of a larger block.
     #[must_use]
+    #[cfg(test)]
     pub(crate) fn train_scaled<'a, R: RowSource<'a>>(
         rows: &R,
         target_raw_bytes: usize,

@@ -1,5 +1,5 @@
 use crate::roundtrip::verify_block_roundtrip_and_queries;
-use frse::{AnchorMode, FrseBlock, FrseCodec, ResidualMode, SymbolWidth};
+use frse::{AnchorMode, FrseBuf, FrseCodec, ResidualMode};
 
 /// 1.C: Wire accounting for `Symbol` vs `Raw` must include compact token-offset arrays and the
 /// exact inline/seed dictionary overhead, so short high-entropy strings never pay `Symbol`
@@ -29,10 +29,10 @@ fn short_high_entropy_rows_prefer_raw_over_inflated_sym() {
     let raw_bytes: usize = row_refs.iter().map(|row| row.len()).sum();
 
     let block = FrseCodec::default().encode(&row_refs).unwrap();
-    assert_eq!(block.residual_mode(), ResidualMode::Raw);
-    // 11B header + (1 + 256)B row_lens + 4B payload len + raw_bytes.
+    assert_eq!(block.as_page().residual_mode(), ResidualMode::Raw);
+    // 80B header + IndexedPackedU32 row_lens + raw_bytes.
     assert!(
-        block.compressed_bytes() <= raw_bytes as u64 + 300,
+        block.compressed_bytes() <= raw_bytes + 400,
         "short incompressible rows bloated to {}B (raw={raw_bytes}B)",
         block.compressed_bytes()
     );
@@ -64,13 +64,16 @@ fn prefix_frame_non_sym_residuals_skip_unprofitable_anchor_sym_dict() {
     let row_refs: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
 
     let block = FrseCodec::default().encode(&row_refs).unwrap();
-    assert_eq!(block.anchor_mode(), AnchorMode::PrefixDictionary);
+    let page = block.as_page();
+    assert_eq!(page.anchor_mode(), AnchorMode::PrefixDictionary);
     assert!(matches!(
-        block.residual_mode(),
+        page.residual_mode(),
         ResidualMode::Nibble16 | ResidualMode::SkeletonNibble16
     ));
-    // Must not have attached a SymbolTable just to compress 26 bytes of anchors.
-    assert_eq!(block.symbol_count(), 0);
+    // Must not have attached a SymbolTable ([1] SYMBOL_TABLE slot at bytes 24..32) just to
+    // compress 26 bytes of anchors.
+    let sym_slot_len = u32::from_le_bytes(block.as_bytes()[28..32].try_into().unwrap());
+    assert_eq!(sym_slot_len, 0);
     verify_block_roundtrip_and_queries(&block, &row_refs);
 }
 
@@ -160,8 +163,9 @@ fn skeleton_nibble16_simd_boundaries_with_and_without_pfor_exceptions() {
 
                 let row_refs: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
                 let block = codec.encode(&row_refs).unwrap();
+                let page = block.as_page();
                 assert_eq!(
-                    block.residual_mode(),
+                    page.residual_mode(),
                     ResidualMode::SkeletonNibble16,
                     "{name} dirty={dirty} num_rows={num_rows} should pick SkeletonNibble16"
                 );
@@ -176,8 +180,7 @@ fn skeleton_nibble16_simd_boundaries_with_and_without_pfor_exceptions() {
                     b"EXCEPTION_ROW_OUTSIDE_ALPHA".as_slice(),
                     b"zzzz-nonexistent".as_slice(),
                 ] {
-                    block
-                        .filter()
+                    page.filter()
                         .eq(probe, &mut bitmap)
                         .expect("selection mask covers every row");
                     assert_bitmap_matches(
@@ -193,8 +196,7 @@ fn skeleton_nibble16_simd_boundaries_with_and_without_pfor_exceptions() {
                     &sample_row[..total_len.min(20)],
                     b"EXC".as_slice(),
                 ] {
-                    block
-                        .filter()
+                    page.filter()
                         .starts_with(prefix, &mut bitmap)
                         .expect("selection mask covers every row");
                     assert_bitmap_matches(
@@ -210,8 +212,7 @@ fn skeleton_nibble16_simd_boundaries_with_and_without_pfor_exceptions() {
                     sample_row,
                     b"~".as_slice(),
                 ] {
-                    block
-                        .filter()
+                    page.filter()
                         .lt(bound, &mut bitmap)
                         .expect("selection mask covers every row");
                     assert_bitmap_matches(
@@ -228,8 +229,7 @@ fn skeleton_nibble16_simd_boundaries_with_and_without_pfor_exceptions() {
                     b"EXCEPTION".as_slice(),
                     b"000000".as_slice(),
                 ] {
-                    block
-                        .filter()
+                    page.filter()
                         .contains(needle, &mut bitmap)
                         .expect("selection mask covers every row");
                     assert_bitmap_matches(
@@ -279,8 +279,9 @@ fn nibble16_compressed_contains_across_odd_and_even_long_lengths() {
 
     let row_refs: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
     let block = FrseCodec::default().encode(&row_refs).unwrap();
-    assert_eq!(block.anchor_mode(), AnchorMode::Direct);
-    assert_eq!(block.residual_mode(), ResidualMode::Nibble16);
+    let page = block.as_page();
+    assert_eq!(page.anchor_mode(), AnchorMode::Direct);
+    assert_eq!(page.residual_mode(), ResidualMode::Nibble16);
     verify_block_roundtrip_and_queries(&block, &row_refs);
 
     let mut bitmap = Vec::new();
@@ -298,8 +299,7 @@ fn nibble16_compressed_contains_across_odd_and_even_long_lengths() {
         b"OUTLIER",
         b"ffffffeeee",
     ] {
-        block
-            .filter()
+        page.filter()
             .contains(needle, &mut bitmap)
             .expect("selection mask covers every row");
         assert_bitmap_matches(
@@ -341,8 +341,9 @@ fn filter_eq_prefix_dict_and_direct_sym_early_verdicts() {
     }
     let prefix_dict_refs: Vec<&[u8]> = prefix_dict_storage.iter().map(Vec::as_slice).collect();
     let prefix_dict_block = FrseCodec::default().encode(&prefix_dict_refs).unwrap();
+    let prefix_dict_page = prefix_dict_block.as_page();
     assert_eq!(
-        prefix_dict_block.anchor_mode(),
+        prefix_dict_page.anchor_mode(),
         AnchorMode::PrefixDictionary
     );
 
@@ -355,7 +356,7 @@ fn filter_eq_prefix_dict_and_direct_sym_early_verdicts() {
         format!("{}exact_mismt", prefixes[0]).as_bytes(), // same len, Undecided mismatch
         b"https://unknown.example.com/v9/",
     ] {
-        prefix_dict_block
+        prefix_dict_page
             .filter()
             .eq(probe, &mut bitmap)
             .expect("selection mask covers every row");
@@ -399,12 +400,12 @@ fn filter_eq_prefix_dict_and_direct_sym_early_verdicts() {
     }
     let sym_refs: Vec<&[u8]> = sym_storage.iter().map(Vec::as_slice).collect();
 
-    for (symbols_max, expected_width) in [(256u16, SymbolWidth::U8), (2048u16, SymbolWidth::U12)] {
+    for (symbols_max, label) in [(256u16, "U8"), (2048u16, "U12")] {
         let config = crate::test_config(symbols_max, 4);
         let block = FrseCodec::with_config(config).encode(&sym_refs).unwrap();
-        assert_eq!(block.anchor_mode(), AnchorMode::Direct);
-        assert_eq!(block.residual_mode(), ResidualMode::Symbol);
-        assert_eq!(block.symbol_width(), expected_width);
+        let page = block.as_page();
+        assert_eq!(page.anchor_mode(), AnchorMode::Direct);
+        assert_eq!(page.residual_mode(), ResidualMode::Symbol);
 
         for probe in [
             b"".as_slice(),
@@ -415,15 +416,14 @@ fn filter_eq_prefix_dict_and_direct_sym_early_verdicts() {
             sym_refs[10],
             b"\xff\xfe_never_in_dict", // all-Reject early return
         ] {
-            block
-                .filter()
+            page.filter()
                 .eq(probe, &mut bitmap)
                 .expect("selection mask covers every row");
             assert_bitmap_matches(
                 &sym_refs,
                 &bitmap,
                 |row| row == probe,
-                &format!("direct_sym_{expected_width:?}_eq"),
+                &format!("direct_sym_{label}_eq"),
             );
         }
     }
@@ -470,7 +470,8 @@ fn filter_lt_stride8_prefix_early_verdicts_and_edge_cases() {
 
     let row_refs: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
     let block = FrseCodec::default().encode(&row_refs).unwrap();
-    assert_eq!(block.anchor_mode(), AnchorMode::Stride8Prefix);
+    let page = block.as_page();
+    assert_eq!(page.anchor_mode(), AnchorMode::Stride8Prefix);
     verify_block_roundtrip_and_queries(&block, &row_refs);
 
     let mut bitmap = Vec::new();
@@ -493,8 +494,7 @@ fn filter_lt_stride8_prefix_early_verdicts_and_edge_cases() {
         b"\xff",
     ];
     for &bound in bounds {
-        block
-            .filter()
+        page.filter()
             .lt(bound, &mut bitmap)
             .expect("selection mask covers every row");
         assert_bitmap_matches(
@@ -540,14 +540,15 @@ fn bulk_decode_padding_holds_no_bytes_from_a_previous_block() {
     let encode = |owned: &[Vec<u8>]| {
         let rows: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
         let block = FrseCodec::default().encode(&rows).expect("encodable rows");
-        assert_eq!(block.anchor_mode(), AnchorMode::Stride8Prefix);
-        assert_eq!(block.residual_mode(), ResidualMode::Symbol);
+        assert_eq!(block.as_page().anchor_mode(), AnchorMode::Stride8Prefix);
+        assert_eq!(block.as_page().residual_mode(), ResidualMode::Symbol);
         block
     };
-    let decode = |block: &FrseBlock| {
-        let mut output = vec![0u8; block.total_raw_bytes() as usize + 64];
-        let mut row_offsets = vec![0u32; block.row_count() as usize + 1];
-        let written = block
+    let decode = |block: &FrseBuf<Vec<u8>>| {
+        let page = block.as_page();
+        let mut output = vec![0u8; page.total_raw_bytes() as usize + 64];
+        let mut row_offsets = vec![0u32; page.row_count() as usize + 1];
+        let written = page
             .decode()
             .all_into(&mut output, &mut row_offsets)
             .expect("decodes");

@@ -1,8 +1,6 @@
 //! Shared byte-slice utilities (`lcp_len`, `coprime_stride`, FNV-1a and SipHash-2-4-128 hashing,
 //! byte-mask popcount, linear-time Two-Way substring search, and ASCII case-insensitive helpers).
 
-use std::hash::{BuildHasherDefault, Hasher};
-
 use fearless_simd::{Level, Simd, dispatch, mask8x16, prelude::*, u8x16};
 
 use crate::config::BLOCK_ROWS_MAX;
@@ -106,73 +104,6 @@ pub(crate) fn fnv64_parts(parts: &[&[u8]]) -> u64 {
     }
     hash | 1
 }
-
-/// Non-cryptographic 64-bit word-wise multiplicative hasher for bounded internal sampling maps.
-#[derive(Default)]
-pub(crate) struct FastHasher {
-    state: u64,
-}
-
-impl FastHasher {
-    const K: u64 = 0x517c_c1b7_2722_0a95;
-
-    #[inline(always)]
-    fn mix(&mut self, word: u64) {
-        self.state = (self.state.rotate_left(5) ^ word).wrapping_mul(Self::K);
-    }
-}
-
-impl Hasher for FastHasher {
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.state
-    }
-
-    #[inline]
-    fn write(&mut self, bytes: &[u8]) {
-        let (quads, rest) = bytes.as_chunks::<32>();
-        if !quads.is_empty() {
-            let mut s0 = self.state;
-            let mut s1 = Self::K;
-            let mut s2 = Self::K.wrapping_mul(3);
-            let mut s3 = Self::K.wrapping_mul(5);
-            for quad in quads {
-                let (words, _) = quad.as_chunks::<8>();
-                s0 = (s0.rotate_left(5) ^ u64::from_le_bytes(words[0])).wrapping_mul(Self::K);
-                s1 = (s1.rotate_left(5) ^ u64::from_le_bytes(words[1])).wrapping_mul(Self::K);
-                s2 = (s2.rotate_left(5) ^ u64::from_le_bytes(words[2])).wrapping_mul(Self::K);
-                s3 = (s3.rotate_left(5) ^ u64::from_le_bytes(words[3])).wrapping_mul(Self::K);
-            }
-            self.state = s0;
-            self.mix(s1);
-            self.mix(s2);
-            self.mix(s3);
-        }
-        let (chunks, rem) = rest.as_chunks::<8>();
-        for &chunk in chunks {
-            self.mix(u64::from_le_bytes(chunk));
-        }
-        if !rem.is_empty() {
-            let mut tail = [0u8; 8];
-            tail[..rem.len()].copy_from_slice(rem);
-            self.mix(u64::from_le_bytes(tail));
-        }
-        self.mix(bytes.len() as u64);
-    }
-
-    #[inline]
-    fn write_usize(&mut self, i: usize) {
-        self.mix(i as u64);
-    }
-
-    #[inline]
-    fn write_u64(&mut self, i: u64) {
-        self.mix(i);
-    }
-}
-
-/// [`BuildHasherDefault`] alias for [`FastHasher`].
-pub(crate) type FastBuildHasher = BuildHasherDefault<FastHasher>;
 
 #[cfg(test)]
 #[inline(always)]
@@ -465,6 +396,7 @@ pub(crate) struct PreparedSubstring<'a, const IGNORE_ASCII_CASE: bool> {
 pub(crate) type PreparedNeedle<'a> = PreparedSubstring<'a, false>;
 
 /// ASCII case-insensitive [`PreparedSubstring`] matcher.
+#[cfg(test)]
 pub(crate) type PreparedAsciiCiNeedle<'a> = PreparedSubstring<'a, true>;
 
 impl<'a, const IGNORE_ASCII_CASE: bool> PreparedSubstring<'a, IGNORE_ASCII_CASE> {
@@ -669,6 +601,7 @@ impl<'a, S: Simd, const IGNORE_ASCII_CASE: bool> SimdSubstringScanner<'a, S, IGN
 
     /// Preload SIMD search registers for a non-empty `needle`.
     #[inline]
+    #[cfg(test)]
     pub(crate) fn prepare(simd: S, needle: &'a [u8]) -> Self {
         Self::from_plan(simd, needle, NeedlePlan::new::<IGNORE_ASCII_CASE>(needle))
     }
@@ -871,6 +804,7 @@ impl<'a, S: Simd, const IGNORE_ASCII_CASE: bool> SimdSubstringScanner<'a, S, IGN
 }
 
 /// First byte offset of `needle` inside `haystack`, or `None`.
+#[cfg(test)]
 #[inline]
 #[must_use]
 pub(crate) fn find_substring_position(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -884,6 +818,7 @@ pub(crate) fn find_substring_position(haystack: &[u8], needle: &[u8]) -> Option<
 }
 
 /// Returns `true` iff `needle` occurs anywhere inside `haystack`.
+#[cfg(test)]
 #[inline]
 #[must_use]
 pub(crate) fn slice_contains(haystack: &[u8], needle: &[u8]) -> bool {
@@ -895,21 +830,6 @@ pub(crate) fn slice_contains(haystack: &[u8], needle: &[u8]) -> bool {
 #[must_use]
 pub(crate) fn ascii_eq_ignore_case(left: &[u8], right: &[u8]) -> bool {
     left.eq_ignore_ascii_case(right)
-}
-
-/// ASCII case-insensitive prefix check.
-#[inline]
-#[must_use]
-pub(crate) fn ascii_starts_with_ignore_case(haystack: &[u8], prefix: &[u8]) -> bool {
-    haystack.len() >= prefix.len() && haystack[..prefix.len()].eq_ignore_ascii_case(prefix)
-}
-
-/// ASCII case-insensitive suffix check.
-#[inline]
-#[must_use]
-pub(crate) fn ascii_ends_with_ignore_case(haystack: &[u8], suffix: &[u8]) -> bool {
-    haystack.len() >= suffix.len()
-        && haystack[haystack.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
 }
 
 /// Compute the lexicographically smallest byte string strictly greater than every string starting

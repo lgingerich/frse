@@ -8,7 +8,8 @@ use super::residual::{
     RadixWireCount, SymbolChoice, count_radix4_wire, count_radix64_wire, select_symbol_table_scaled,
 };
 use super::{ANCHOR_TRAINING_BYTES_MIN, FRONT_CODING_SAVING_RATIO_MIN};
-use crate::block::wire::{ANCHOR_TABLE_HEADER_BYTES, PAYLOAD_LEN_BYTES};
+const PAYLOAD_LEN_BYTES: usize = size_of::<u32>();
+const ANCHOR_TABLE_HEADER_BYTES: usize = 2 * size_of::<u32>();
 use crate::block::{PREFIX_DICTIONARY_PREFIXES_MAX, STRIDE8_ROWS};
 use crate::codecs::mini_block::{
     MINI_BLOCK_ROWS, id_byte_width, packed_group_bytes, sparse_group_wire_len,
@@ -27,10 +28,10 @@ use crate::util::{f64_to_usize, narrow, u64_to_usize};
 
 /// Owned `(SymbolTable, SymbolEncoder)` trained during full-block MDL probing that can be reused
 /// directly by the final block encoder without re-training.
-pub(super) type TrainedSymbol = (Arc<SymbolTable>, Box<SymbolEncoder>);
+pub(in crate::block) type TrainedSymbol = (Arc<SymbolTable>, Box<SymbolEncoder>);
 
 /// Selected framed (non-`WholeDictionary`) anchor mode for a block.
-pub(super) enum FramedChoice<'a> {
+pub(in crate::block) enum FramedChoice<'a> {
     Stride8Prefix(Option<TrainedSymbol>),
     PrefixDictionary {
         prefixes: Vec<&'a [u8]>,
@@ -40,7 +41,7 @@ pub(super) enum FramedChoice<'a> {
 }
 
 /// Selected anchor framing mode for a block.
-pub(super) enum AnchorChoice<'a> {
+pub(in crate::block) enum AnchorChoice<'a> {
     WholeDictionary {
         /// Best framed mode from the MDL tournament when `WholeDictionary` won the tournament,
         /// or `None` when `WholeDictionary` took the prefilter fast-path.
@@ -51,7 +52,7 @@ pub(super) enum AnchorChoice<'a> {
 
 /// Whether [`select_anchor_mode`] may pick `WholeDictionary`.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum WholeDictionaryCandidate {
+pub(in crate::block) enum WholeDictionaryCandidate {
     Included,
     /// `WholeDictionary` already aborted mid-encode (cardinality or byte budget exceeded).
     Excluded,
@@ -60,8 +61,8 @@ pub(super) enum WholeDictionaryCandidate {
 /// Fused contiguous-block sample (up to `512` / `1024` / `2048` rows depending on block size,
 /// aligned to 8-row `Stride8` groups) feeding both anchor-frame MDL selection and `Direct` radix
 /// discovery in a single pass.
-pub(super) struct AnchorSample<'a> {
-    pub(super) radix: RadixSample<'a>,
+pub(in crate::block) struct AnchorSample<'a> {
+    pub(in crate::block) radix: RadixSample<'a>,
     /// Rows in the sampled block, including NULL rows.
     block_row_count: u32,
     /// Valid (non-null) rows in the sampled block.
@@ -109,7 +110,7 @@ impl AnchorSample<'_> {
     }
 
     /// Estimated total uncompressed byte volume of the sampled block.
-    pub(super) fn estimated_total_raw_bytes(&self) -> usize {
+    pub(in crate::block) fn estimated_total_raw_bytes(&self) -> usize {
         if self.sampled_slots == 0 {
             return 0;
         }
@@ -126,7 +127,7 @@ impl AnchorSample<'_> {
 /// `NULL` rows are excluded from `radix` (so sparse-NULL structured columns still discover
 /// `SkeletonNibble16`/`Nibble16`/`Radix64` cleanly) while preserving chunk alignment for
 /// `Stride8Prefix` and `WholeDictionary` cardinality estimation.
-pub(super) fn collect_anchor_sample<'a, R: RowSource<'a>>(rows: &R) -> AnchorSample<'a> {
+pub(in crate::block) fn collect_anchor_sample<'a, R: RowSource<'a>>(rows: &R) -> AnchorSample<'a> {
     let SampledChunks {
         slots: sample_slots,
         radix_rows,
@@ -188,7 +189,7 @@ pub(super) fn collect_anchor_sample<'a, R: RowSource<'a>>(rows: &R) -> AnchorSam
 
 /// Pick the anchor framing mode for a block from its sample: exact pre-filters first, then a
 /// holdout MDL tournament between `Direct` and every viable prefix or dictionary mode.
-pub(super) fn select_anchor_mode<'a>(
+pub(in crate::block) fn select_anchor_mode<'a>(
     sample: &AnchorSample<'a>,
     config: &CodecConfig,
     whole_dictionary: WholeDictionaryCandidate,
@@ -911,7 +912,7 @@ impl ResidualEstimate {
 }
 
 /// Estimate full-block residual wire bytes from a sample (`<= 512` rows) across `Radix4`,
-/// `Radix64`, `Symbol`, and `Raw`, matching [`FrseBlock::to_bytes`](crate::FrseBlock::to_bytes)
+/// `Radix64`, `Symbol`, and `Raw`, matching the serialized wire layout.
 /// byte-for-byte. Scales by `context.eval_scale` to `context.row_count` rows.
 fn estimate_framed_residuals_wire(
     residual_rows: &[&[u8]],
@@ -1889,7 +1890,7 @@ mod tests {
 
     #[test]
     fn byte_budgeted_sampling_caps_long_strings_and_roundtrips_small_and_large_rows() {
-        use crate::{DecodeOptions, FrseBlock, FrseCodec};
+        use crate::{DecodeOptions, FrseCodec, FrsePage};
 
         // 64 rows x 64 KiB = 4 MiB raw: sampling must respect SAMPLE_BYTES_MAX with SAMPLE_ROWS_MIN
         // floor, and cap_eval_slice must stay at a single STRIDE8_ROWS group.
@@ -1913,9 +1914,9 @@ mod tests {
         assert_eq!(cap_eval_slice(&long_sample.radix.rows).len(), STRIDE8_ROWS);
 
         let codec = FrseCodec::default();
-        let long_block = codec.encode(&long_refs).expect("long encode");
+        let long_buf = codec.encode(&long_refs).expect("long encode");
         let long_decoded =
-            FrseBlock::from_bytes(&long_block.to_bytes(), &DecodeOptions::new()).expect("wire");
+            FrsePage::open(long_buf.as_bytes(), &DecodeOptions::new()).expect("wire");
         let (mut data, mut offsets) = (Vec::new(), Vec::new());
         long_decoded.decode().all(&mut data, &mut offsets);
         for (i, &expected) in long_refs.iter().enumerate() {
@@ -1934,9 +1935,9 @@ mod tests {
             })
             .collect();
         let small_refs: Vec<&[u8]> = small_storage.iter().map(Vec::as_slice).collect();
-        let small_block = codec.encode(&small_refs).expect("small encode");
+        let small_buf = codec.encode(&small_refs).expect("small encode");
         let small_decoded =
-            FrseBlock::from_bytes(&small_block.to_bytes(), &DecodeOptions::new()).expect("wire");
+            FrsePage::open(small_buf.as_bytes(), &DecodeOptions::new()).expect("wire");
         data.clear();
         offsets.clear();
         small_decoded.decode().all(&mut data, &mut offsets);

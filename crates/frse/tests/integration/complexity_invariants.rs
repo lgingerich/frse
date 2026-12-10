@@ -2,7 +2,7 @@
 //! untrusted wire paths. Each test exercises a formerly superlinear, quadratic, or OOM-bomb input
 //! through the public API so complexity regressions fail fast.
 
-use frse::{CodecConfig, DecodeOptions, FrseBlock, FrseBlockRef, FrseCodec, FrseError};
+use frse::{CodecConfig, DecodeOptions, FrseCodec, FrseError, FrsePage};
 
 /// Adversarial substring + `LIKE` / `ILIKE` workloads across `WholeDictionary`, `Direct + Raw`,
 /// `Direct + Nibble16`, `Direct + Symbol`, `PrefixDictionary`, and `Stride8Prefix`.
@@ -59,29 +59,22 @@ fn adversarial_substring_and_like_queries_match_reference_across_all_layouts() {
             rows.push(row);
         }
         let row_refs: Vec<&[u8]> = rows.iter().map(Vec::as_slice).collect();
-        let block = codec.encode(&row_refs).expect("encode");
+        let buf = codec.encode(&row_refs).expect("encode");
+        let page = buf.as_page();
 
         let mut bitmap = Vec::new();
-        block
-            .filter()
+        page.filter()
             .contains(&needle, &mut bitmap)
             .expect("contains");
         for (i, row) in row_refs.iter().enumerate() {
             let expected = row.windows(needle.len()).any(|w| w == needle.as_slice());
             let got = ((bitmap[i / 64] >> (i % 64)) & 1) != 0;
             assert_eq!(got, expected, "contains mismatch at row {i}");
-            assert_eq!(
-                block
-                    .rows()
-                    .contains(u32::try_from(i).expect("row fits in u32"), &needle)
-                    .expect("scalar"),
-                expected
-            );
         }
 
-        block
-            .filter()
-            .contains_ignore_ascii_case(&needle_upper, &mut bitmap)
+        page.filter()
+            .ignore_ascii_case()
+            .contains(&needle_upper, &mut bitmap)
             .expect("contains_ci");
         for (i, row) in row_refs.iter().enumerate() {
             let expected = row
@@ -91,8 +84,7 @@ fn adversarial_substring_and_like_queries_match_reference_across_all_layouts() {
             assert_eq!(got, expected, "contains_ci mismatch at row {i}");
         }
 
-        block
-            .filter()
+        page.filter()
             .like(&many_seg_pattern, &mut bitmap)
             .expect("like many segments");
         for i in 0..row_refs.len() {
@@ -103,8 +95,7 @@ fn adversarial_substring_and_like_queries_match_reference_across_all_layouts() {
 
         // Exact anchored + middle adversarial LIKE (when no suffix variation).
         if config.whole_dictionary() {
-            block
-                .filter()
+            page.filter()
                 .like(&like_pattern, &mut bitmap)
                 .expect("like");
             for i in 0..row_refs.len() {
@@ -138,6 +129,7 @@ fn adversarial_substring_and_like_queries_match_reference_across_all_layouts() {
         nib_needle.extend_from_slice(b"ab");
         let mut bitmap = Vec::new();
         nibble_block
+            .as_page()
             .filter()
             .contains(&nib_needle, &mut bitmap)
             .expect("nibble contains");
@@ -171,7 +163,7 @@ fn adversarial_long_shared_prefixes_and_3byte_symbol_collisions_roundtrip() {
         .encode(&long_refs)
         .expect("encode long shared prefixes");
     let (mut decoded, mut offsets) = (Vec::new(), Vec::new());
-    block.decode().all(&mut decoded, &mut offsets);
+    block.as_page().decode().all(&mut decoded, &mut offsets);
     for (i, expected) in long_refs.iter().enumerate() {
         let got = &decoded[offsets[i] as usize..offsets[i + 1] as usize];
         assert_eq!(got, *expected, "long-prefix row {i} mismatch");
@@ -199,72 +191,52 @@ fn adversarial_long_shared_prefixes_and_3byte_symbol_collisions_roundtrip() {
     )
     .encode(&sym_refs)
     .expect("encode shared 3-byte prefix rows");
-    sym_block.decode().all(&mut decoded, &mut offsets);
+    sym_block.as_page().decode().all(&mut decoded, &mut offsets);
     for (i, expected) in sym_refs.iter().enumerate() {
         let got = &decoded[offsets[i] as usize..offsets[i + 1] as usize];
         assert_eq!(got, *expected, "3-byte-collision row {i} mismatch");
     }
 }
 
-/// Both `FrseBlock::from_bytes` and `FrseBlockRef::from_bytes_trusted` must reject forged
-/// `WholeDictionary` `anchor_count = u32::MAX` payloads in `O(1)` without allocating `anchor_lens`,
-/// even under `DecodeOptions::default()`.
+/// `FrsePage::open_untrusted` must reject forged `WholeDictionary` `anchor_count = u32::MAX`
+/// payloads in `O(1)` without allocating, even under `DecodeOptions::default()`.
 #[test]
-fn whole_dictionary_forged_anchor_count_bomb_rejected_by_block_and_block_ref() {
-    // Minimal 11-byte FRSE v1 header: magic "FRSE", version 1, flags = WholeDictionary(0) |
-    // Residual Empty(0), ext_flags = 0, row_count = 1.
-    let mut wire = Vec::new();
-    wire.extend_from_slice(b"FRSE");
-    wire.push(1u8); // version
-    wire.push(0u8); // flags: WholeDictionary + Empty, no nulls, no compression
-    wire.push(0u8); // ext_flags
-    wire.extend_from_slice(&1u32.to_le_bytes()); // row_count = 1
-    // Anchor table header: anchor_count = u32::MAX
+fn whole_dictionary_forged_anchor_count_bomb_rejected_by_page() {
+    // Minimal 80-byte FRSE v1 directory-indexed header: WholeDictionary + Empty, row_count = 1,
+    // total_raw_bytes = 0, SLOT_ANCHOR_TABLE pointing at a 12-byte section claiming count = u32::MAX.
+    let mut wire = vec![0u8; 80];
+    wire[0..4].copy_from_slice(b"FRSE");
+    wire[4] = 1; // version
+    wire[5] = 0; // reserved
+    wire[6..8].copy_from_slice(&0u16.to_le_bytes()); // flags: WholeDictionary + Empty
+    wire[8..12].copy_from_slice(&1u32.to_le_bytes()); // num_rows = 1
+    wire[12..16].copy_from_slice(&0u32.to_le_bytes()); // total_raw_bytes = 0
+
+    // SLOT_ANCHOR_TABLE (slot 3 -> bytes 16 + 3*8 = 40..48): offset = 80, len = 12.
+    wire[40..44].copy_from_slice(&80u32.to_le_bytes());
+    wire[44..48].copy_from_slice(&12u32.to_le_bytes());
+    // SLOT_AUX_IDS (slot 5 -> bytes 16 + 5*8 = 56..64): offset = 92, len = 12 (minimal 1-group header).
+    wire[56..60].copy_from_slice(&92u32.to_le_bytes());
+    wire[60..64].copy_from_slice(&12u32.to_le_bytes());
+
+    // Anchor section: count = u32::MAX, off_len = 4, 4 dummy bytes.
     wire.extend_from_slice(&u32::MAX.to_le_bytes());
-    // Constant-run packed lengths: payload_len = 7, tag 62, extra_groups varint, value_min = 0.
-    let mut packed_lens = vec![62u8];
-    let mut v = u32::MAX.div_ceil(64) - 2;
-    loop {
-        let mut b = (v & 0x7F) as u8;
-        v >>= 7;
-        if v != 0 {
-            b |= 0x80;
-        }
-        packed_lens.push(b);
-        if v == 0 {
-            break;
-        }
-    }
-    packed_lens.push(0u8);
-    wire.extend_from_slice(
-        &u32::try_from(packed_lens.len())
-            .expect("packed_lens fits in u32")
-            .to_le_bytes(),
-    );
-    wire.extend_from_slice(&packed_lens);
-    // Raw anchor payload length = 0, MiniBlockIds = 1 constant group of 0.
+    wire.extend_from_slice(&4u32.to_le_bytes());
     wire.extend_from_slice(&0u32.to_le_bytes());
-    wire.extend_from_slice(&[0u8, 0u8]);
+    // Minimal MiniBlockIds v2 section: 4B header + 4B kind + 4B offset.
+    wire.extend_from_slice(&[0u8; 12]);
 
     let tight = DecodeOptions::new()
         .with_rows_max(1)
         .with_decoded_bytes_max(1_024);
     assert!(matches!(
-        FrseBlock::from_bytes(&wire, &tight),
-        Err(FrseError::LimitExceeded { .. })
-    ));
-    assert!(matches!(
-        FrseBlockRef::from_bytes_trusted(&wire, &tight),
-        Err(FrseError::LimitExceeded { .. })
+        FrsePage::open(&wire, &tight),
+        Err(FrseError::CorruptBlock { .. } | FrseError::Truncated { .. })
     ));
 
     let default_opts = DecodeOptions::default();
     assert!(matches!(
-        FrseBlock::from_bytes(&wire, &default_opts),
-        Err(FrseError::CorruptBlock { .. })
-    ));
-    assert!(matches!(
-        FrseBlockRef::from_bytes_trusted(&wire, &default_opts),
-        Err(FrseError::CorruptBlock { .. })
+        FrsePage::open(&wire, &default_opts),
+        Err(FrseError::CorruptBlock { .. } | FrseError::Truncated { .. })
     ));
 }

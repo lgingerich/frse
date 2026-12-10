@@ -89,13 +89,6 @@ impl<const N: usize> Alphabet<N> {
         Self::from_parts(digit_bytes, inverse)
     }
 
-    /// Digit index -> byte.
-    #[inline(always)]
-    #[must_use]
-    pub(crate) const fn digit_bytes(&self) -> &[u8; N] {
-        &self.digit_bytes
-    }
-
     /// True iff every byte in this alphabet is ASCII (`<= 0x7F`).
     #[inline]
     #[must_use]
@@ -129,14 +122,6 @@ impl<const N: usize> Alphabet<N> {
         Self::from_parts(digit_bytes, inverse)
     }
 
-    /// True iff `byte` (or its opposite ASCII case) belongs to this alphabet.
-    #[inline(always)]
-    #[must_use]
-    pub(crate) fn contains_ignore_ascii_case(&self, byte: u8) -> bool {
-        self.inverse[usize::from(byte)] != NO_DIGIT
-            || (byte.is_ascii_alphabetic() && self.inverse[usize::from(byte ^ 0x20)] != NO_DIGIT)
-    }
-
     /// True iff every byte in `slice` belongs to this alphabet.
     #[inline]
     #[must_use]
@@ -144,16 +129,6 @@ impl<const N: usize> Alphabet<N> {
         slice
             .iter()
             .all(|&byte| self.inverse[usize::from(byte)] != NO_DIGIT)
-    }
-
-    /// True iff every byte in `slice` belongs to this alphabet, matching ASCII letters
-    /// case-insensitively.
-    #[inline]
-    #[must_use]
-    pub(crate) fn covers_ignore_ascii_case(&self, slice: &[u8]) -> bool {
-        slice
-            .iter()
-            .all(|&byte| self.contains_ignore_ascii_case(byte))
     }
 
     /// Leading run of pairwise-distinct entries in `digit_bytes` (number of canonical digits).
@@ -194,14 +169,6 @@ impl<const N: usize> Alphabet<N> {
             });
         }
         Ok((digits, mask))
-    }
-
-    /// Validate the canonical wire alphabet and return its 256-bit presence mask with zero heap
-    /// allocation.
-    pub(crate) fn read_wire_mask(reader: &mut WireReader<'_>) -> Result<[u64; 4], FrseError> {
-        let raw = reader.read_bytes(N)?;
-        let (_digits, mask) = Self::validate_wire_slice(raw)?;
-        Ok(mask)
     }
 
     pub(crate) fn read_wire(reader: &mut WireReader<'_>) -> Result<Self, FrseError> {
@@ -325,18 +292,8 @@ pub(crate) trait PackedAlphabet {
     /// Decode the single byte at logical character index `char_index` from a packed row payload.
     fn byte_at_index(&self, compressed: &[u8], char_index: usize) -> u8;
 
-    /// Decode the first logical byte directly from the first packed byte (`char_index == 0`).
-    fn first_decoded_byte(&self, first_packed_byte: u8) -> u8;
-
     /// Packed bytes holding the first `char_count` characters of a row.
     fn packed_len(char_count: usize) -> usize;
-
-    /// Leading run of pairwise-distinct entries in `digit_bytes` (number of canonical digits).
-    fn canonical_digits(&self) -> usize;
-
-    /// True iff `compressed` holds `decoded_len` canonical digits `< digits` with zero trailing
-    /// padding bits.
-    fn is_canonical_row(&self, compressed: &[u8], decoded_len: usize, digits: usize) -> bool;
 
     /// Pack `raw` into `out` if every byte belongs to this alphabet; returns `false` without
     /// writing if any byte is outside it.
@@ -350,23 +307,8 @@ impl PackedAlphabet for Alphabet16 {
     }
 
     #[inline(always)]
-    fn first_decoded_byte(&self, first_packed_byte: u8) -> u8 {
-        self.digit_bytes[usize::from(first_packed_byte & NIBBLE_DIGIT_MASK)]
-    }
-
-    #[inline(always)]
     fn packed_len(char_count: usize) -> usize {
         char_count.div_ceil(2)
-    }
-
-    #[inline]
-    fn canonical_digits(&self) -> usize {
-        self.digits()
-    }
-
-    #[inline]
-    fn is_canonical_row(&self, compressed: &[u8], decoded_len: usize, digits: usize) -> bool {
-        self.is_canonical(compressed, decoded_len, digits)
     }
 
     #[inline]
@@ -386,23 +328,8 @@ impl PackedAlphabet for Alphabet64 {
     }
 
     #[inline(always)]
-    fn first_decoded_byte(&self, first_packed_byte: u8) -> u8 {
-        self.digit_bytes[usize::from(first_packed_byte & RADIX64_DIGIT_MASK)]
-    }
-
-    #[inline(always)]
     fn packed_len(char_count: usize) -> usize {
         (char_count * 6).div_ceil(8)
-    }
-
-    #[inline]
-    fn canonical_digits(&self) -> usize {
-        self.digits()
-    }
-
-    #[inline]
-    fn is_canonical_row(&self, compressed: &[u8], decoded_len: usize, digits: usize) -> bool {
-        self.is_canonical(compressed, decoded_len, digits)
     }
 
     #[inline]
@@ -462,6 +389,7 @@ impl RadixExceptions {
     }
 
     /// Strictly ascending exception row ids.
+    #[cfg(test)]
     #[inline]
     #[must_use]
     pub(crate) fn row_ids(&self) -> &[u32] {
@@ -472,19 +400,6 @@ impl RadixExceptions {
     #[must_use]
     pub(crate) fn len(&self) -> usize {
         self.row_ids.len()
-    }
-
-    /// True iff every exception payload byte is ASCII (`<= 0x7F`).
-    #[inline]
-    #[must_use]
-    pub(crate) fn is_ascii(&self) -> bool {
-        self.data.is_ascii()
-    }
-
-    #[inline]
-    #[must_use]
-    pub(crate) fn len_of(&self, exception_index: usize) -> usize {
-        (self.byte_offsets[exception_index + 1] - self.byte_offsets[exception_index]) as usize
     }
 
     /// Raw residual of `row_id` if it is an exception row, or `None` if it is not (a miss is
@@ -507,33 +422,6 @@ impl RadixExceptions {
                 let start = self.byte_offsets[exception_index] as usize;
                 let end = self.byte_offsets[exception_index + 1] as usize;
                 (row_id as usize, &self.data[start..end])
-            })
-    }
-
-    /// Iterate `(row_id, raw_residual)` for all exception rows within `row_range`, using a single
-    /// binary search (`partition_point`) to jump to the first exception at or after
-    /// `row_range.start`.
-    #[inline]
-    pub(crate) fn iter_range(
-        &self,
-        row_range: std::ops::Range<usize>,
-    ) -> impl Iterator<Item = (usize, &[u8])> + '_ {
-        let start_idx = if row_range.start == 0 {
-            0
-        } else {
-            self.row_ids
-                .partition_point(|&id| (id as usize) < row_range.start)
-        };
-        let end = row_range.end;
-        self.row_ids[start_idx..]
-            .iter()
-            .enumerate()
-            .take_while(move |&(_, &row_id)| (row_id as usize) < end)
-            .map(move |(offset, &row_id)| {
-                let exception_index = start_idx + offset;
-                let byte_start = self.byte_offsets[exception_index] as usize;
-                let byte_end = self.byte_offsets[exception_index + 1] as usize;
-                (row_id as usize, &self.data[byte_start..byte_end])
             })
     }
 
@@ -690,14 +578,8 @@ impl SkeletonTemplate {
         self.total_len
     }
 
-    /// Template row: constant bytes at `constant_mask` positions, zero elsewhere.
-    #[inline(always)]
-    #[must_use]
-    pub(crate) const fn template_bytes(&self) -> &[u8; 64] {
-        &self.template_bytes
-    }
-
     /// One bit per row byte that is a constant delimiter.
+    #[cfg(test)]
     #[inline(always)]
     #[must_use]
     pub(crate) const fn constant_mask(&self) -> u64 {
@@ -755,6 +637,7 @@ impl SkeletonTemplate {
 
     /// Validate and skip a serialized `SkeletonTemplate` without constructing its SIMD scatter
     /// tables.
+    #[cfg(test)]
     pub(crate) fn skip_wire(reader: &mut WireReader<'_>) -> Result<(), FrseError> {
         let (_total_len, constant_mask) = Self::read_wire_header(reader)?;
         let constant_count = constant_mask.count_ones() as usize;
@@ -840,46 +723,6 @@ impl SkeletonTemplate {
         true
     }
 
-    /// True iff `suffix` can be a suffix of any row matching this skeleton and `alphabet`.
-    #[inline]
-    #[must_use]
-    pub(crate) fn matches_suffix(&self, suffix: &[u8], alphabet: &Alphabet16) -> bool {
-        let total_len = usize::from(self.total_len);
-        if suffix.len() > total_len {
-            return false;
-        }
-        let suffix_start = total_len - suffix.len();
-        for (offset, &byte) in suffix.iter().enumerate() {
-            let position = suffix_start + offset;
-            // A constant position must hold its template byte; a variable one, an alphabet byte.
-            let byte_allowed = if ((self.constant_mask >> position) & 1) != 0 {
-                self.template_bytes[position] == byte
-            } else {
-                alphabet.inverse[usize::from(byte)] != NO_DIGIT
-            };
-            if !byte_allowed {
-                return false;
-            }
-        }
-        true
-    }
-
-    /// True iff `byte` (or its opposite ASCII case) appears as one of this skeleton's constant
-    /// delimiter bytes.
-    #[inline]
-    #[must_use]
-    pub(crate) fn has_constant_byte_ignore_ascii_case(&self, byte: u8) -> bool {
-        let mut remaining_mask = self.constant_mask;
-        while remaining_mask != 0 {
-            let position = remaining_mask.trailing_zeros() as usize;
-            if self.template_bytes[position].eq_ignore_ascii_case(&byte) {
-                return true;
-            }
-            remaining_mask &= remaining_mask - 1;
-        }
-        false
-    }
-
     /// True iff `needle` can appear as a substring of any row matching this skeleton and
     /// `alphabet`.
     #[inline]
@@ -889,94 +732,6 @@ impl SkeletonTemplate {
             && needle.iter().all(|&byte| {
                 alphabet.inverse[usize::from(byte)] != NO_DIGIT || self.has_constant_byte(byte)
             })
-    }
-
-    /// True iff `needle` fits within this skeleton's row length and every byte matches `alphabet`
-    /// or one of this skeleton's constant bytes (case-insensitively for ASCII).
-    #[inline]
-    #[must_use]
-    pub(crate) fn covers_ignore_ascii_case(&self, needle: &[u8], alphabet: &Alphabet16) -> bool {
-        needle.len() <= usize::from(self.total_len)
-            && needle.iter().all(|&byte| {
-                alphabet.contains_ignore_ascii_case(byte)
-                    || self.has_constant_byte_ignore_ascii_case(byte)
-            })
-    }
-
-    /// True iff `row` can match this skeleton's length, constant delimiters, and `alphabet`
-    /// under ASCII case-insensitive comparison.
-    #[inline]
-    #[must_use]
-    pub(crate) fn matches_row_ignore_ascii_case(&self, row: &[u8], alphabet: &Alphabet16) -> bool {
-        if row.len() != usize::from(self.total_len) {
-            return false;
-        }
-        let mut remaining_mask = self.constant_mask;
-        while remaining_mask != 0 {
-            let position = remaining_mask.trailing_zeros() as usize;
-            if !row[position].eq_ignore_ascii_case(&self.template_bytes[position]) {
-                return false;
-            }
-            remaining_mask &= remaining_mask - 1;
-        }
-        self.variable_positions[..usize::from(self.variable_len)]
-            .iter()
-            .all(|&variable_position| {
-                alphabet.contains_ignore_ascii_case(row[usize::from(variable_position)])
-            })
-    }
-
-    /// True iff `prefix` can be an ASCII case-insensitive prefix of any row matching this
-    /// skeleton and `alphabet`.
-    #[inline]
-    #[must_use]
-    pub(crate) fn matches_prefix_ignore_ascii_case(
-        &self,
-        prefix: &[u8],
-        alphabet: &Alphabet16,
-    ) -> bool {
-        if prefix.len() > usize::from(self.total_len) {
-            return false;
-        }
-        for (position, &byte) in prefix.iter().enumerate() {
-            let byte_allowed = if ((self.constant_mask >> position) & 1) != 0 {
-                self.template_bytes[position].eq_ignore_ascii_case(&byte)
-            } else {
-                alphabet.contains_ignore_ascii_case(byte)
-            };
-            if !byte_allowed {
-                return false;
-            }
-        }
-        true
-    }
-
-    /// True iff `suffix` can be an ASCII case-insensitive suffix of any row matching this
-    /// skeleton and `alphabet`.
-    #[inline]
-    #[must_use]
-    pub(crate) fn matches_suffix_ignore_ascii_case(
-        &self,
-        suffix: &[u8],
-        alphabet: &Alphabet16,
-    ) -> bool {
-        let total_len = usize::from(self.total_len);
-        if suffix.len() > total_len {
-            return false;
-        }
-        let suffix_start = total_len - suffix.len();
-        for (offset, &byte) in suffix.iter().enumerate() {
-            let position = suffix_start + offset;
-            let byte_allowed = if ((self.constant_mask >> position) & 1) != 0 {
-                self.template_bytes[position].eq_ignore_ascii_case(&byte)
-            } else {
-                alphabet.contains_ignore_ascii_case(byte)
-            };
-            if !byte_allowed {
-                return false;
-            }
-        }
-        true
     }
 }
 

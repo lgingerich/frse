@@ -30,23 +30,6 @@ const CONSTANT_RUN_BIT_WIDTH_TAG: u8 = 62;
 /// mini-block.
 const SPARSE_GROUP_BIT_WIDTH_TAG: u8 = 63;
 
-/// Exact unsigned LEB128 wire byte count for `value` (`1..=5` bytes).
-#[inline]
-#[must_use]
-pub(crate) const fn varint_u32_len(value: u32) -> usize {
-    if value < (1 << 7) {
-        1
-    } else if value < (1 << 14) {
-        2
-    } else if value < (1 << 21) {
-        3
-    } else if value < (1 << 28) {
-        4
-    } else {
-        5
-    }
-}
-
 /// Byte sink shared by `to_bytes()` (`Vec<u8>`) and exact byte counting ([`CountingSink`]).
 pub(crate) trait WireSink {
     fn push_byte(&mut self, byte: u8);
@@ -856,7 +839,7 @@ fn write_const_run(value_min: u32, run_groups: usize, out: &mut impl WireSink) {
 
 /// Write a single canonical FOR mini-block group (`1 <= count <= 64`) from `values`,
 /// automatically selecting Sparse FOR whenever it is strictly smaller than Dense FOR.
-fn write_packed_group(values: &[u32], out: &mut impl WireSink) {
+pub(super) fn write_packed_group(values: &[u32], out: &mut impl WireSink) {
     let count = values.len();
     let stats = GroupStats::of(values);
     let GroupStats {
@@ -922,6 +905,7 @@ pub(crate) fn write_packed_u32_slice(values: &[u32], out: &mut impl WireSink) {
 }
 
 /// Write a slice of `u16` values using the canonical 64-element FOR mini-block format.
+#[cfg(test)]
 pub(crate) fn write_packed_u16_slice(values: &[u16], out: &mut impl WireSink) {
     write_packed(values, out);
 }
@@ -1018,22 +1002,22 @@ fn write_packed(values: &(impl PackedValues + ?Sized), out: &mut impl WireSink) 
 }
 
 /// Parsed single FOR mini-block group header (or constant-group run) and borrowed delta slice.
-struct ParsedGroup<'a> {
-    value_min: u32,
-    bit_width: u8,
+pub(super) struct ParsedGroup<'a> {
+    pub(super) value_min: u32,
+    pub(super) bit_width: u8,
     /// Number of consecutive groups covered (`1` for dense/sparse/single-constant, `>= 2` for a
     /// `CONSTANT_RUN_BIT_WIDTH_TAG` run).
-    run_groups: usize,
+    pub(super) run_groups: usize,
     /// `None` for dense FOR (`packed` has `group_len` deltas); `Some(indices)` for sparse FOR
     /// (`indices.len() == k` strictly ascending lane indices, `packed` has `k` non-zero deltas).
-    sparse_indices: Option<&'a [u8]>,
-    packed: &'a [u8],
+    pub(super) sparse_indices: Option<&'a [u8]>,
+    pub(super) packed: &'a [u8],
 }
 
 /// Element type of a packed integer array (`PackedU16` or `PackedU32`): bounds a group's delta
 /// bit width and decoded values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PackedWidth {
+pub(super) enum PackedWidth {
     U16,
     U32,
 }
@@ -1106,7 +1090,7 @@ fn read_canonical_value_min(
 /// validate structural bounds, canonical `value_min_code`, `bit_width <= width.bit_width_max()`,
 /// and canonical sparse-vs-dense / constant-run choice.
 #[inline]
-fn parse_group<'a>(
+pub(super) fn parse_group<'a>(
     reader: &mut WireReader<'a>,
     group_len: usize,
     remaining_groups: usize,
@@ -1385,7 +1369,7 @@ fn check_group_delta_max(
 
 /// Unpack and canonically validate one FOR mini-block group (`1 <= group_len <= 64`) into
 /// `out[..group_len]`.
-fn unpack_group_checked(
+pub(super) fn unpack_group_checked(
     group: ParsedGroup<'_>,
     group_len: usize,
     width: PackedWidth,
@@ -1491,12 +1475,14 @@ fn borrow_packed_groups_raw<'a>(
 /// Zero-copy borrowed view over a serialized `PackedU32` wire array (`O(1)` open, zero allocation
 /// for `sum()`/`unpack_into()`/`for_each_group()`, and optional `O(G)` [`Self::group_offsets`]
 /// indexing for `O(1)` group-level random access via [`Self::unpack_group_at`]).
+#[cfg(test)]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct BorrowedPackedU32<'a> {
     count: u32,
     raw: &'a [u8],
 }
 
+#[cfg(test)]
 impl<'a> BorrowedPackedU32<'a> {
     /// Borrow a `PackedU32` array of `count` elements from `reader` in strict `O(1)` time.
     pub(crate) fn borrow(reader: &mut WireReader<'a>, count: u32) -> Result<Self, FrseError> {
@@ -1574,123 +1560,6 @@ impl<'a> BorrowedPackedU32<'a> {
         })?;
         assert_eq!(offset, self.len(), "for_each_group visits every element");
         Ok(())
-    }
-
-    /// Unpack only the first `prefix_len` (`<= self.len()`) elements into `out`, stopping as soon
-    /// as `prefix_len` elements have been decoded.
-    pub(crate) fn unpack_prefix_into(
-        &self,
-        prefix_len: usize,
-        out: &mut Vec<u32>,
-    ) -> Result<(), FrseError> {
-        assert!(
-            prefix_len <= self.len(),
-            "prefix_len must not exceed packed element count"
-        );
-        out.clear();
-        if prefix_len == 0 {
-            return Ok(());
-        }
-        out.reserve(prefix_len);
-        let mut reader = WireReader::new(self.raw);
-        let mut remaining = self.len();
-        let mut group_buffer = [0u32; PACKED_GROUP_SIZE];
-        while remaining > 0 {
-            let remaining_groups = remaining.div_ceil(PACKED_GROUP_SIZE);
-            let group_len = remaining.min(PACKED_GROUP_SIZE);
-            let group = parse_group(&mut reader, group_len, remaining_groups, PackedWidth::U32)?;
-            if group.bit_width == 0 {
-                let run_elems = remaining.min(group.run_groups * PACKED_GROUP_SIZE);
-                let take = run_elems.min(prefix_len - out.len());
-                out.extend(std::iter::repeat_n(group.value_min, take));
-                if out.len() == prefix_len {
-                    return Ok(());
-                }
-                remaining -= run_elems;
-            } else {
-                unpack_group_checked(group, group_len, PackedWidth::U32, &mut group_buffer)?;
-                let take = group_len.min(prefix_len - out.len());
-                out.extend_from_slice(&group_buffer[..take]);
-                if out.len() == prefix_len {
-                    return Ok(());
-                }
-                remaining -= group_len;
-            }
-        }
-        Ok(())
-    }
-
-    /// Collect `(byte_offset, len)` spans for strictly ascending `sorted_indices` (all
-    /// `< self.len()`) by summing lengths only up to `sorted_indices.last()`, returning the
-    /// exclusive end byte offset of the last requested element.
-    pub(crate) fn collect_spans_at(
-        &self,
-        sorted_indices: &[u32],
-        out_spans: &mut Vec<(u32, u32)>,
-    ) -> Result<u32, FrseError> {
-        out_spans.clear();
-        if sorted_indices.is_empty() {
-            return Ok(0);
-        }
-        out_spans.reserve(sorted_indices.len());
-        let mut reader = WireReader::new(self.raw);
-        let mut remaining = self.len();
-        let mut elem_base = 0usize;
-        let mut running_offset = 0usize;
-        let mut uid_idx = 0usize;
-        let mut group_buffer = [0u32; PACKED_GROUP_SIZE];
-        while remaining > 0 {
-            let remaining_groups = remaining.div_ceil(PACKED_GROUP_SIZE);
-            let group_len = remaining.min(PACKED_GROUP_SIZE);
-            let group = parse_group(&mut reader, group_len, remaining_groups, PackedWidth::U32)?;
-            if group.bit_width == 0 {
-                let run_elems = remaining.min(group.run_groups * PACKED_GROUP_SIZE);
-                let step = group.value_min as usize;
-                let run_end = elem_base + run_elems;
-                while uid_idx < sorted_indices.len() && (sorted_indices[uid_idx] as usize) < run_end
-                {
-                    let idx = sorted_indices[uid_idx] as usize;
-                    let start = running_offset + (idx - elem_base) * step;
-                    out_spans.push((narrow(start), group.value_min));
-                    uid_idx += 1;
-                }
-                if uid_idx == sorted_indices.len() {
-                    let &(last_start, last_len) = out_spans
-                        .last()
-                        .expect("non-empty sorted_indices pushes at least one span");
-                    return Ok(last_start + last_len);
-                }
-                running_offset += run_elems * step;
-                elem_base = run_end;
-                remaining -= run_elems;
-            } else {
-                unpack_group_checked(group, group_len, PackedWidth::U32, &mut group_buffer)?;
-                let group_end = elem_base + group_len;
-                if (sorted_indices[uid_idx] as usize) >= group_end {
-                    running_offset += group_buffer[..group_len]
-                        .iter()
-                        .map(|&v| v as usize)
-                        .sum::<usize>();
-                } else {
-                    for (j, &len) in group_buffer[..group_len].iter().enumerate() {
-                        if elem_base + j == sorted_indices[uid_idx] as usize {
-                            let start: u32 = narrow(running_offset);
-                            out_spans.push((start, len));
-                            uid_idx += 1;
-                            if uid_idx == sorted_indices.len() {
-                                return Ok(start + len);
-                            }
-                        }
-                        running_offset += len as usize;
-                    }
-                }
-                elem_base = group_end;
-                remaining -= group_len;
-            }
-        }
-        Err(FrseError::CorruptBlock {
-            detail: "requested anchor index exceeds packed length table",
-        })
     }
 
     /// Read the first element in `O(1)` time with zero heap allocation (`None` if empty).
@@ -1877,6 +1746,7 @@ pub(crate) fn try_for_each_packed_u32_group(
 
 /// Read `count` `PackedU16` values, validating bounds, canonical group encoding, and `u16` range
 /// before/during decoding.
+#[cfg(test)]
 pub(crate) fn read_packed_u16_slice(
     reader: &mut WireReader<'_>,
     count: usize,
@@ -1895,6 +1765,7 @@ pub(crate) fn read_packed_u16_slice(
 
 /// Read `count` `PackedU32` values into `out` (replacing its contents), validating bounds and
 /// canonical group encoding.
+#[cfg(test)]
 pub(crate) fn read_packed_u32_into(
     reader: &mut WireReader<'_>,
     count: usize,

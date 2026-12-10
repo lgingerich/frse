@@ -10,13 +10,9 @@ use std::cmp::Ordering;
 use std::ops::{ControlFlow, Range};
 
 use super::decode::{read_u12_token, unpack_u12_pair};
-use super::{SymbolStream, SymbolTable, SymbolWidth, u12_byte_offset};
-use crate::config::DECODE_BUFFER_PADDING;
-use crate::util::bitmap::{ActiveRows, BITMAP_WORD_BITS, set_bit};
-use crate::util::bytes::{PreparedAsciiCiNeedle, PreparedNeedle, ascii_eq_ignore_case, lcp_len};
-use crate::util::narrow;
-use crate::util::scratch::with_query_scratch;
-use crate::util::u64_to_usize;
+use super::{SymbolTable, SymbolWidth, u12_byte_offset};
+use crate::util::bytes::ascii_eq_ignore_case;
+use crate::util::{narrow, u64_to_usize};
 
 thread_local! {
     /// One [`Verdict`] per symbol table slot, reused across filter calls on a thread (see
@@ -143,30 +139,12 @@ pub(crate) struct NfaFilter<'a> {
     /// Bytes of the tracked pattern: the needle's last `<= 16` bytes.
     pattern_len: u8,
     state_mask: u32,
-    is_exact: bool,
     /// True when no symbol in the table can start or contain the pattern (`emit == 0 && hit == 0`
     /// for every symbol), so any scan starting at `state == 0` is guaranteed to return `None`.
     no_start_symbols: bool,
-    /// Byte length of the whole needle: rows shorter than this cannot contain it.
-    needle_len: u64,
 }
 
 impl NfaFilter<'_> {
-    /// True iff `needle.len() <= 16` (meaning an NFA hit guarantees an exact match without
-    /// decoding).
-    #[inline(always)]
-    #[must_use]
-    pub(crate) const fn is_exact(&self) -> bool {
-        self.is_exact
-    }
-
-    /// Byte length of the needle this filter was built for.
-    #[inline(always)]
-    #[must_use]
-    pub(crate) fn needle_len(&self) -> usize {
-        u64_to_usize(self.needle_len)
-    }
-
     /// Compute the exact NFA state after `prefix`, which is known not to contain the pattern
     /// already (scans at most `NFA_PATTERN_LEN_MAX - 1` tail bytes).
     #[inline(always)]
@@ -453,6 +431,41 @@ impl NfaFilter<'_> {
         }
         None
     }
+    /// Scan compressed symbol token range `tokens` starting from `init_state` and return the
+    /// token offset of the first hit (relative to `payload` token 0), or `None` if no hit occurs.
+    #[inline]
+    #[must_use]
+    pub(crate) fn scan_tokens_find(
+        &self,
+        symbol_table: &SymbolTable,
+        payload: &[u8],
+        tokens: Range<usize>,
+        init_state: u32,
+    ) -> Option<usize> {
+        match symbol_table.width {
+            SymbolWidth::U8 => self
+                .scan_u8_find(&payload[tokens.start..tokens.end], init_state)
+                .map(|rel| tokens.start + rel),
+            SymbolWidth::U12 => dispatch_u12_tier!(symbol_table.table_capacity(), N => {
+                self.scan_u12_tier_find::<N>(payload, tokens, init_state)
+            }),
+        }
+    }
+
+    /// Return `true` iff the compressed symbol token range `tokens` triggers a match starting from
+    /// `init_state`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn scan_tokens(
+        &self,
+        symbol_table: &SymbolTable,
+        payload: &[u8],
+        tokens: Range<usize>,
+        init_state: u32,
+    ) -> bool {
+        self.scan_tokens_find(symbol_table, payload, tokens, init_state)
+            .is_some()
+    }
 }
 
 impl SymbolTable {
@@ -461,15 +474,6 @@ impl SymbolTable {
         buffer.clear();
         buffer.resize(self.table_capacity(), Verdict::Reject);
         buffer
-    }
-
-    /// True iff every active symbol (`0..self.symbol_count`) has [`Verdict::Reject`].
-    #[inline]
-    #[must_use]
-    pub(crate) fn all_verdicts_rejected(&self, verdicts: &[Verdict]) -> bool {
-        verdicts[..usize::from(self.symbol_count)]
-            .iter()
-            .all(|&verdict| verdict == Verdict::Reject)
     }
 
     /// Phrase `symbol_index` as a big-endian `u128`: its bytes from the top, then the table
@@ -867,7 +871,6 @@ impl SymbolTable {
         start_flags: &'a mut Vec<u8>,
     ) -> NfaFilter<'a> {
         let ignore_ascii_case = case == CaseMatch::AsciiInsensitive;
-        let needle_len = u64::try_from(needle.len()).expect("a slice length fits u64 on 64-bit");
         let capacity = self.table_capacity();
         nfa_masks.clear();
         nfa_masks.resize(capacity, 0);
@@ -877,7 +880,6 @@ impl SymbolTable {
         // that, and hits are verified on decoded rows); a shorter needle is used whole.
         let pattern = &needle[needle.len().saturating_sub(NFA_PATTERN_LEN_MAX)..];
         let pattern_len = pattern.len();
-        let is_exact = needle.len() <= NFA_PATTERN_LEN_MAX;
 
         let mut char_mask = [0u32; 256];
         for (bit_offset, &byte) in pattern.iter().enumerate() {
@@ -895,9 +897,7 @@ impl SymbolTable {
                 char_mask,
                 pattern_len: 0,
                 state_mask: 0,
-                is_exact: true,
                 no_start_symbols: false,
-                needle_len,
             };
         }
         let accept_bit = 1u32 << (pattern_len - 1);
@@ -924,9 +924,7 @@ impl SymbolTable {
             char_mask,
             pattern_len: narrow(pattern_len),
             state_mask,
-            is_exact,
             no_start_symbols: !any_start_symbol,
-            needle_len,
         }
     }
 }
@@ -989,581 +987,6 @@ enum CaseMatch {
     Exact,
     /// ASCII letters match either case; other bytes must be equal.
     AsciiInsensitive,
-}
-
-#[inline(always)]
-fn symbol_code_at(symbol_table: &SymbolTable, payload: &[u8], token_index: usize) -> usize {
-    match symbol_table.width {
-        SymbolWidth::U8 => usize::from(payload[token_index]),
-        SymbolWidth::U12 => read_u12_token(payload, token_index),
-    }
-}
-
-/// Which token of a row a verdict table judges.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ProbeToken {
-    /// The row's first token (equality, prefix, and range verdicts).
-    First,
-    /// The row's last token (suffix verdicts).
-    Last,
-}
-
-/// A per-symbol [`Verdict`] table paired with the row token it judges.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct TokenVerdicts<'a> {
-    verdicts: &'a [Verdict],
-    probe: ProbeToken,
-}
-
-impl<'a> TokenVerdicts<'a> {
-    /// Verdicts on each row's first token.
-    #[inline(always)]
-    pub(crate) const fn first(verdicts: &'a [Verdict]) -> Self {
-        Self {
-            verdicts,
-            probe: ProbeToken::First,
-        }
-    }
-
-    /// Verdicts on each row's last token.
-    #[inline(always)]
-    pub(crate) const fn last(verdicts: &'a [Verdict]) -> Self {
-        Self {
-            verdicts,
-            probe: ProbeToken::Last,
-        }
-    }
-}
-
-/// Shared first-token (or last-token, per `token_verdicts`) verdict scanner for `Direct + Symbol`
-/// filters, supporting active selection-mask pushdown and NULL exclusion. `check_undecided`
-/// receives the row's token range.
-#[inline(always)]
-pub(crate) fn scan_symbol_verdicts(
-    stream: SymbolStream<'_>,
-    token_verdicts: TokenVerdicts<'_>,
-    active_rows: ActiveRows<'_>,
-    output_bitmap: &mut [u64],
-    mut precheck: impl FnMut(usize) -> Option<bool>,
-    mut check_undecided: impl FnMut(Range<usize>) -> bool,
-) {
-    let row_count = active_rows.row_count();
-    if !active_rows.is_masked() {
-        // Zero-overhead fast path for dense non-nullable full scans: a flat loop with sparse
-        // `set_bit` avoids `ActiveRows::filter_into`'s per-word `bits` dependency chain and
-        // unconditional stores (25–60% faster on low-selectivity `Direct + Symbol` filters).
-        for row_id in 0..row_count {
-            if scan_symbol_verdicts_row(
-                stream,
-                token_verdicts,
-                row_id,
-                &mut precheck,
-                &mut check_undecided,
-            ) {
-                set_bit(output_bitmap, row_id);
-            }
-        }
-        return;
-    }
-
-    let word_count = row_count.div_ceil(BITMAP_WORD_BITS);
-    for (word_index, out_word) in output_bitmap.iter_mut().enumerate().take(word_count) {
-        let mut active = active_rows.word(word_index);
-        if active == 0 {
-            continue;
-        }
-        let base_row = word_index * BITMAP_WORD_BITS;
-        let mut bits = 0u64;
-        while active != 0 {
-            let bit = active.trailing_zeros() as usize;
-            active &= active - 1;
-            let row_id = base_row + bit;
-            if scan_symbol_verdicts_row(
-                stream,
-                token_verdicts,
-                row_id,
-                &mut precheck,
-                &mut check_undecided,
-            ) {
-                bits |= 1u64 << bit;
-            }
-        }
-        *out_word = bits;
-    }
-}
-
-/// One row of [`scan_symbol_verdicts`]: `precheck`, else the probe token's verdict, else
-/// `check_undecided` on the row's tokens.
-#[inline(always)]
-fn scan_symbol_verdicts_row(
-    stream: SymbolStream<'_>,
-    token_verdicts: TokenVerdicts<'_>,
-    row_id: usize,
-    precheck: &mut impl FnMut(usize) -> Option<bool>,
-    check_undecided: &mut impl FnMut(Range<usize>) -> bool,
-) -> bool {
-    let SymbolStream {
-        symbol_table,
-        token_offsets,
-        payload,
-    } = stream;
-    let TokenVerdicts { verdicts, probe } = token_verdicts;
-    if let Some(decided) = precheck(row_id) {
-        return decided;
-    }
-    let token_start = token_offsets[row_id] as usize;
-    let token_end = token_offsets[row_id + 1] as usize;
-    assert!(
-        token_start < token_end,
-        "precheck decides empty rows, so a scanned row has a token to probe"
-    );
-    let probe_index = match probe {
-        ProbeToken::First => token_start,
-        ProbeToken::Last => token_end - 1,
-    };
-    match verdicts[symbol_code_at(symbol_table, payload, probe_index)] {
-        Verdict::Reject => false,
-        Verdict::Accept => true,
-        Verdict::Undecided => check_undecided(token_start..token_end),
-    }
-}
-
-/// The phrase of the token at `*token_index`, advancing `*token_index` past it.
-#[inline(always)]
-fn next_phrase<'a>(
-    symbol_table: &'a SymbolTable,
-    payload: &[u8],
-    token_index: &mut usize,
-) -> &'a [u8] {
-    let phrase = symbol_table.phrase(symbol_code_at(symbol_table, payload, *token_index));
-    *token_index += 1;
-    phrase
-}
-
-/// Exact decoded-byte equality between two compressed `Symbol` token ranges `left` and `right`.
-///
-/// Fast-skips identical aligned tokens without dictionary lookups (preserving word-wise speed on
-/// canonically encoded rows) and resolves differing tokens by comparing decoded phrase slices
-/// without allocating, ensuring exactness even on non-greedy or adversarially crafted wires.
-#[inline]
-pub(crate) fn symbol_streams_eq(
-    symbol_table: &SymbolTable,
-    payload: &[u8],
-    left_tokens: Range<usize>,
-    right_tokens: Range<usize>,
-) -> bool {
-    symbol_streams_cmp(symbol_table, payload, left_tokens, right_tokens) == Ordering::Equal
-}
-
-/// Compressed-domain lexicographic comparison of two `Symbol` token ranges without decoding either
-/// full row, fast-skipping identical aligned tokens and resolving non-canonical tokenizations
-/// byte-by-byte across phrase boundaries.
-pub(crate) fn symbol_streams_cmp(
-    symbol_table: &SymbolTable,
-    payload: &[u8],
-    Range {
-        start: mut left_position,
-        end: left_end,
-    }: Range<usize>,
-    Range {
-        start: mut right_position,
-        end: right_end,
-    }: Range<usize>,
-) -> Ordering {
-    let mut left_phrase: &[u8] = &[];
-    let mut right_phrase: &[u8] = &[];
-    loop {
-        match (left_phrase.is_empty(), right_phrase.is_empty()) {
-            (true, true) => {
-                match symbol_table.width {
-                    SymbolWidth::U8 => {
-                        let skip = lcp_len(
-                            &payload[left_position..left_end],
-                            &payload[right_position..right_end],
-                        );
-                        left_position += skip;
-                        right_position += skip;
-                    }
-                    SymbolWidth::U12 => {
-                        while left_position < left_end && right_position < right_end {
-                            let left_code = read_u12_token(payload, left_position);
-                            let right_code = read_u12_token(payload, right_position);
-                            if left_code != right_code {
-                                left_phrase = symbol_table.phrase(left_code);
-                                right_phrase = symbol_table.phrase(right_code);
-                                left_position += 1;
-                                right_position += 1;
-                                break;
-                            }
-                            left_position += 1;
-                            right_position += 1;
-                        }
-                    }
-                }
-                if left_phrase.is_empty() && right_phrase.is_empty() {
-                    if left_position == left_end || right_position == right_end {
-                        return (left_position != left_end).cmp(&(right_position != right_end));
-                    }
-                    left_phrase = next_phrase(symbol_table, payload, &mut left_position);
-                    right_phrase = next_phrase(symbol_table, payload, &mut right_position);
-                }
-            }
-            (true, false) => {
-                if left_position == left_end {
-                    return Ordering::Less;
-                }
-                left_phrase = next_phrase(symbol_table, payload, &mut left_position);
-            }
-            (false, true) => {
-                if right_position == right_end {
-                    return Ordering::Greater;
-                }
-                right_phrase = next_phrase(symbol_table, payload, &mut right_position);
-            }
-            // Both phrases have bytes left: compare them below.
-            (false, false) => {}
-        }
-        let common_len = left_phrase.len().min(right_phrase.len());
-        // Each iteration must consume phrase bytes, or the loop would never end.
-        assert!(
-            common_len > 0,
-            "SymbolTable construction and wire validation reject zero-length phrases"
-        );
-        let order = left_phrase[..common_len].cmp(&right_phrase[..common_len]);
-        if order != Ordering::Equal {
-            return order;
-        }
-        left_phrase = &left_phrase[common_len..];
-        right_phrase = &right_phrase[common_len..];
-    }
-}
-
-/// Monomorphized compressed-token NFA scanner that hoists `SymbolWidth` and `U12` capacity-tier
-/// dispatch once per block instead of once per row.
-pub(crate) trait NfaRowScanner {
-    fn is_exact(&self) -> bool;
-    fn needle_len(&self) -> usize;
-    /// Monotonic super-block scan starting from `state = 0`, returning the first token index where
-    /// a hit occurred (`None` if no token in `tokens` can produce a match).
-    fn scan_super(&self, payload: &[u8], tokens: Range<usize>) -> Option<usize>;
-    fn scan_row(&self, payload: &[u8], tokens: Range<usize>, initial_state: u32) -> bool;
-}
-
-/// Visitor invoked with a statically monomorphized [`NfaRowScanner`] by [`dispatch_nfa_scanner`].
-pub(crate) trait NfaScanAction {
-    fn run<S: NfaRowScanner>(self, scanner: S);
-}
-
-struct EmptyNfaScanner<'a>(&'a NfaFilter<'a>);
-
-impl NfaRowScanner for EmptyNfaScanner<'_> {
-    #[inline(always)]
-    fn is_exact(&self) -> bool {
-        self.0.is_exact()
-    }
-
-    #[inline(always)]
-    fn needle_len(&self) -> usize {
-        self.0.needle_len()
-    }
-
-    #[inline(always)]
-    fn scan_super(&self, _payload: &[u8], tokens: Range<usize>) -> Option<usize> {
-        (self.0.pattern_len == 0).then_some(tokens.start)
-    }
-
-    #[inline(always)]
-    fn scan_row(&self, _payload: &[u8], _tokens: Range<usize>, _initial_state: u32) -> bool {
-        self.0.pattern_len == 0
-    }
-}
-
-struct U8NfaScanner<'a>(&'a NfaFilter<'a>);
-
-impl NfaRowScanner for U8NfaScanner<'_> {
-    #[inline(always)]
-    fn is_exact(&self) -> bool {
-        self.0.is_exact()
-    }
-
-    #[inline(always)]
-    fn needle_len(&self) -> usize {
-        self.0.needle_len()
-    }
-
-    #[inline(always)]
-    fn scan_super(&self, payload: &[u8], tokens: Range<usize>) -> Option<usize> {
-        let start = tokens.start;
-        self.0
-            .scan_u8_find(&payload[tokens], 0)
-            .map(|rel| start + rel)
-    }
-
-    #[inline(always)]
-    fn scan_row(&self, payload: &[u8], tokens: Range<usize>, initial_state: u32) -> bool {
-        self.0
-            .scan_u8_find(&payload[tokens], initial_state)
-            .is_some()
-    }
-}
-
-struct U12NfaScanner<'a, const N: usize>(&'a NfaFilter<'a>);
-
-impl<const N: usize> NfaRowScanner for U12NfaScanner<'_, N> {
-    #[inline(always)]
-    fn is_exact(&self) -> bool {
-        self.0.is_exact()
-    }
-
-    #[inline(always)]
-    fn needle_len(&self) -> usize {
-        self.0.needle_len()
-    }
-
-    #[inline(always)]
-    fn scan_super(&self, payload: &[u8], tokens: Range<usize>) -> Option<usize> {
-        self.0.scan_u12_tier_find::<N>(payload, tokens, 0)
-    }
-
-    #[inline(always)]
-    fn scan_row(&self, payload: &[u8], tokens: Range<usize>, initial_state: u32) -> bool {
-        self.0
-            .scan_u12_tier_find::<N>(payload, tokens, initial_state)
-            .is_some()
-    }
-}
-
-/// Dispatch `action` once per block with a monomorphized [`NfaRowScanner`] matching `width` and
-/// `filter`'s table capacity tier.
-#[inline(always)]
-pub(crate) fn dispatch_nfa_scanner(
-    width: SymbolWidth,
-    filter: &NfaFilter<'_>,
-    action: impl NfaScanAction,
-) {
-    if filter.nfa_masks.is_empty() {
-        action.run(EmptyNfaScanner(filter));
-        return;
-    }
-    match width {
-        SymbolWidth::U8 => action.run(U8NfaScanner(filter)),
-        SymbolWidth::U12 => dispatch_u12_tier!(
-            filter.nfa_masks.len(),
-            N => action.run(U12NfaScanner::<N>(filter))
-        ),
-    }
-}
-
-/// Shared 64-row super-block NFA `CONTAINS` driver parameterized by `(scanner, verify_decoded)`.
-#[inline(always)]
-fn filter_contains_direct_symbol_with<S: NfaRowScanner>(
-    stream: SymbolStream<'_>,
-    row_out_offsets: &[u32],
-    active_rows: ActiveRows<'_>,
-    output_bitmap: &mut [u64],
-    scanner: S,
-    mut verify_decoded: impl FnMut(&[u8]) -> bool,
-) {
-    if scanner.is_exact() {
-        filter_contains_direct_symbol_loop(
-            stream,
-            row_out_offsets,
-            active_rows,
-            output_bitmap,
-            scanner,
-            |_, _| true,
-        );
-    } else {
-        let SymbolStream {
-            symbol_table,
-            payload,
-            ..
-        } = stream;
-        with_query_scratch(
-            |scratch| &scratch.row,
-            |row_buffer| {
-                filter_contains_direct_symbol_loop(
-                    stream,
-                    row_out_offsets,
-                    active_rows,
-                    output_bitmap,
-                    scanner,
-                    |row_len, tokens| {
-                        // Cannot overflow: `row_len` is a `u32` difference (`config.rs` const
-                        // assert).
-                        let required = row_len + DECODE_BUFFER_PADDING as usize;
-                        if row_buffer.len() < required {
-                            row_buffer.resize(required, 0);
-                        }
-                        let decoded_len = symbol_table
-                            .decode_random_access_tokens::<false>(payload, tokens, row_buffer);
-                        verify_decoded(&row_buffer[..decoded_len])
-                    },
-                );
-            },
-        );
-    }
-}
-
-#[inline(always)]
-fn filter_contains_direct_symbol_loop<S: NfaRowScanner>(
-    stream: SymbolStream<'_>,
-    row_out_offsets: &[u32],
-    active_rows: ActiveRows<'_>,
-    output_bitmap: &mut [u64],
-    scanner: S,
-    mut confirm_hit: impl FnMut(usize, Range<usize>) -> bool,
-) {
-    let SymbolStream {
-        token_offsets,
-        payload,
-        ..
-    } = stream;
-    let needle_len = scanner.needle_len();
-    let row_count = active_rows.row_count();
-    let word_count = row_count.div_ceil(BITMAP_WORD_BITS);
-    for (group_index, out_word) in output_bitmap.iter_mut().enumerate().take(word_count) {
-        let mut active = active_rows.word(group_index);
-        if active == 0 {
-            continue;
-        }
-        let group_start = group_index * BITMAP_WORD_BITS;
-        let mut first_hit_token = 0usize;
-        // On sparse selection masks (<= 4 active rows in the 64-row group), scanning only the
-        // active rows avoids touching all 64 rows' tokens in `scan_super`.
-        if active.count_ones() > 4 {
-            let group_end = (group_start + BITMAP_WORD_BITS).min(row_count);
-            let (group_token_start, group_token_end) = (
-                token_offsets[group_start] as usize,
-                token_offsets[group_end] as usize,
-            );
-            if group_token_start == group_token_end {
-                continue;
-            }
-            let Some(hit_token) = scanner.scan_super(payload, group_token_start..group_token_end)
-            else {
-                continue;
-            };
-            first_hit_token = hit_token;
-        }
-        let mut bits = 0u64;
-        while active != 0 {
-            let bit = active.trailing_zeros() as usize;
-            active &= active - 1;
-            let row_id = group_start + bit;
-            let row_len = (row_out_offsets[row_id + 1] - row_out_offsets[row_id]) as usize;
-            if row_len < needle_len {
-                continue;
-            }
-            let (token_start, token_end) = (
-                token_offsets[row_id] as usize,
-                token_offsets[row_id + 1] as usize,
-            );
-            // Monotonicity: `scan_super` saw no hit before `first_hit_token` with state >= 0,
-            // so any row ending at or before `first_hit_token` cannot match.
-            if token_end <= first_hit_token {
-                continue;
-            }
-            if scanner.scan_row(payload, token_start..token_end, 0)
-                && confirm_hit(row_len, token_start..token_end)
-            {
-                bits |= 1u64 << bit;
-            }
-        }
-        *out_word = bits;
-    }
-}
-
-struct DirectSymbolNfaAction<'a, F> {
-    stream: SymbolStream<'a>,
-    row_out_offsets: &'a [u32],
-    active_rows: ActiveRows<'a>,
-    output_bitmap: &'a mut [u64],
-    verify_decoded: F,
-}
-
-impl<F: FnMut(&[u8]) -> bool> NfaScanAction for DirectSymbolNfaAction<'_, F> {
-    #[inline(always)]
-    fn run<S: NfaRowScanner>(self, scanner: S) {
-        filter_contains_direct_symbol_with(
-            self.stream,
-            self.row_out_offsets,
-            self.active_rows,
-            self.output_bitmap,
-            scanner,
-            self.verify_decoded,
-        );
-    }
-}
-
-#[inline(always)]
-fn filter_contains_direct_symbol_dispatch(
-    stream: SymbolStream<'_>,
-    filter: &NfaFilter<'_>,
-    row_out_offsets: &[u32],
-    active_rows: ActiveRows<'_>,
-    output_bitmap: &mut [u64],
-    verify_decoded: impl FnMut(&[u8]) -> bool,
-) {
-    dispatch_nfa_scanner(
-        stream.symbol_table.width,
-        filter,
-        DirectSymbolNfaAction {
-            stream,
-            row_out_offsets,
-            active_rows,
-            output_bitmap,
-            verify_decoded,
-        },
-    );
-}
-
-/// Vectorized `Direct + Symbol` `CONTAINS(needle)` filter with 64-row super-block NFA fast-skip.
-pub(crate) fn filter_contains_direct_symbol(
-    stream: SymbolStream<'_>,
-    filter: &NfaFilter<'_>,
-    row_out_offsets: &[u32],
-    needle: PreparedNeedle<'_>,
-    active_rows: ActiveRows<'_>,
-    output_bitmap: &mut [u64],
-) {
-    assert_eq!(
-        filter.needle_len(),
-        needle.as_ref().len(),
-        "callers build `filter` from `needle`"
-    );
-    filter_contains_direct_symbol_dispatch(
-        stream,
-        filter,
-        row_out_offsets,
-        active_rows,
-        output_bitmap,
-        |row| needle.contains(row),
-    );
-}
-
-/// Vectorized `Direct + Symbol` ASCII case-insensitive `CONTAINS(needle)` filter.
-pub(crate) fn filter_contains_direct_symbol_ignore_ascii_case(
-    stream: SymbolStream<'_>,
-    filter: &NfaFilter<'_>,
-    row_out_offsets: &[u32],
-    needle: PreparedAsciiCiNeedle<'_>,
-    active_rows: ActiveRows<'_>,
-    output_bitmap: &mut [u64],
-) {
-    assert_eq!(
-        filter.needle_len(),
-        needle.as_ref().len(),
-        "callers build `filter` from `needle`"
-    );
-    filter_contains_direct_symbol_dispatch(
-        stream,
-        filter,
-        row_out_offsets,
-        active_rows,
-        output_bitmap,
-        |row| needle.contains(row),
-    );
 }
 
 /// Iterate over decoded phrase slices in a `Symbol` token range `tokens` (`U8` or continuous

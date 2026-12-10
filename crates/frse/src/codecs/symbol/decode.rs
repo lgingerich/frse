@@ -16,12 +16,13 @@
 
 use std::ops::Range;
 
-use fearless_simd::{Level, Simd, dispatch, prelude::*, u8x16};
+use fearless_simd::{Simd, prelude::*, u8x16};
 
 use super::{PHRASE_LEN_MAX, SymbolTable, SymbolWidth, u12_byte_offset};
 use crate::config::RESIDUAL_PADDING_BYTES;
-use crate::errors::FrseError;
-use crate::util::u64_to_usize;
+use crate::util::indexed_packed::IndexedPackedU32;
+use crate::util::wire::PACKED_GROUP_SIZE;
+use crate::util::{narrow, u64_to_usize};
 
 // The `U12` fast paths read codes in 8-byte words; padding keeps a row's last word in the payload.
 const _: () = assert!(RESIDUAL_PADDING_BYTES >= size_of::<u64>());
@@ -35,171 +36,6 @@ const PHRASE_LEN_BOUND_MASK: u8 = 31;
 const _: () = assert!(PHRASE_LEN_MAX <= PHRASE_LEN_BOUND_MASK);
 
 impl SymbolTable {
-    /// Validate and decode a contiguous slice `compressed` into pre-sized `out`
-    /// (`out.len() >= expected_len + PHRASE_LEN_MAX`), verifying every symbol code, `U12`
-    /// framing, and that the decoded length equals `expected_len`.
-    pub(crate) fn decode_checked(
-        &self,
-        compressed: &[u8],
-        expected_len: usize,
-        out: &mut [u8],
-    ) -> Result<(), FrseError> {
-        if expected_len == 0 {
-            return if compressed.is_empty() {
-                Ok(())
-            } else {
-                Err(FrseError::CorruptBlock {
-                    detail: "non-empty symbol payload for empty residual",
-                })
-            };
-        }
-        let symbol_count = usize::from(self.symbol_count);
-        if symbol_count == 0 {
-            return Err(FrseError::CorruptBlock {
-                detail: "Symbol residual present with empty symbol dictionary",
-            });
-        }
-        assert!(
-            out.len() >= expected_len + usize::from(PHRASE_LEN_MAX),
-            "caller pre-sizes out with tail padding for 16-byte stores"
-        );
-        let out = &mut out[..expected_len + usize::from(PHRASE_LEN_MAX)];
-        let table = &self.table16[..symbol_count];
-        let lens = &self.lens_pad[..symbol_count];
-        let pos = match self.width {
-            SymbolWidth::U8 => {
-                let mut pos = 0usize;
-                for &code in compressed {
-                    let symbol_index = usize::from(code);
-                    if symbol_index >= symbol_count {
-                        return Err(FrseError::CorruptBlock {
-                            detail: "U8 symbol code out of dictionary bounds",
-                        });
-                    }
-                    decode_checked_phrase(table, lens, symbol_index, out, &mut pos, expected_len)?;
-                }
-                pos
-            }
-            SymbolWidth::U12 => decode_checked_u12(table, lens, compressed, out, expected_len)?,
-        };
-        assert!(
-            pos <= expected_len,
-            "decode_checked rejects any phrase that runs past the row"
-        );
-        if pos != expected_len {
-            return Err(FrseError::CorruptBlock {
-                detail: "symbol payload decoded length does not match row length",
-            });
-        }
-        Ok(())
-    }
-
-    /// Fast SIMD decode of a trusted contiguous slice `compressed` into pre-sized `out`
-    /// (`out.len() >= expected_len + PHRASE_LEN_MAX`), verifying that the decoded length equals
-    /// `expected_len`.
-    pub(crate) fn decode_trusted(
-        &self,
-        compressed: &[u8],
-        expected_len: usize,
-        out: &mut [u8],
-    ) -> Result<(), FrseError> {
-        if expected_len == 0 {
-            return if compressed.is_empty() {
-                Ok(())
-            } else {
-                Err(FrseError::CorruptBlock {
-                    detail: "non-empty symbol payload for empty residual",
-                })
-            };
-        }
-        if self.symbol_count == 0 {
-            return Err(FrseError::CorruptBlock {
-                detail: "Symbol residual present with empty symbol dictionary",
-            });
-        }
-        assert!(
-            out.len() >= expected_len + usize::from(PHRASE_LEN_MAX),
-            "caller pre-sizes out with tail padding for 16-byte stores"
-        );
-        let token_count = match self.width {
-            SymbolWidth::U8 => compressed.len(),
-            SymbolWidth::U12 => {
-                let rem = compressed.len() % 3;
-                if rem == 1 {
-                    return Err(FrseError::CorruptBlock {
-                        detail: "invalid byte length in U12 symbol payload",
-                    });
-                }
-                (compressed.len() / 3) * 2 + usize::from(rem == 2)
-            }
-        };
-        let decoded = dispatch!(Level::new(), simd => {
-            self.decode_stream::<false, false, _>(
-                SimdEmitter(simd),
-                compressed,
-                0..token_count,
-                0,
-                out,
-            )
-        });
-        if decoded != expected_len {
-            return Err(FrseError::CorruptBlock {
-                detail: "symbol payload decoded length does not match row length",
-            });
-        }
-        Ok(())
-    }
-
-    /// Fast SIMD prefix decode of a trusted contiguous slice `compressed` into pre-sized `out`
-    /// (`out.len() >= target_len + 128`), stopping as soon as at least `target_len` decoded bytes
-    /// have been written to `out[..target_len]`.
-    pub(crate) fn decode_trusted_prefix(
-        &self,
-        compressed: &[u8],
-        target_len: usize,
-        out: &mut [u8],
-    ) -> Result<(), FrseError> {
-        if target_len == 0 {
-            return Ok(());
-        }
-        if self.symbol_count == 0 {
-            return Err(FrseError::CorruptBlock {
-                detail: "Symbol residual present with empty symbol dictionary",
-            });
-        }
-        assert!(
-            out.len() >= target_len + 128,
-            "caller pre-sizes out with 128-byte tail slack for 4-token SIMD quad stores"
-        );
-        let token_count = match self.width {
-            SymbolWidth::U8 => compressed.len(),
-            SymbolWidth::U12 => {
-                let rem = compressed.len() % 3;
-                if rem == 1 {
-                    return Err(FrseError::CorruptBlock {
-                        detail: "invalid byte length in U12 symbol payload",
-                    });
-                }
-                (compressed.len() / 3) * 2 + usize::from(rem == 2)
-            }
-        };
-        let decoded = dispatch!(Level::new(), simd => {
-            self.decode_stream::<false, true, _>(
-                SimdEmitter(simd),
-                compressed,
-                0..token_count,
-                target_len,
-                out,
-            )
-        });
-        if decoded < target_len {
-            return Err(FrseError::CorruptBlock {
-                detail: "symbol payload decoded length shorter than requested prefix",
-            });
-        }
-        Ok(())
-    }
-
     /// Branchless single-row random-access decode of token range `tokens` directly into `target`
     /// with zero table bounds checks and zero parity branches.
     ///
@@ -249,6 +85,62 @@ impl SymbolTable {
         match self.width {
             SymbolWidth::U8 => usize::from(payload[token_index]),
             SymbolWidth::U12 => read_u12_token(payload, token_index),
+        }
+    }
+
+    /// Compute the exact decoded byte length of trusted token range `tokens` in `payload`,
+    /// specializing `U8` vs `U12` with zero per-token phrase slicing or table bounds checks.
+    #[inline]
+    #[must_use]
+    pub(crate) fn decoded_len_range(&self, payload: &[u8], tokens: Range<usize>) -> usize {
+        if tokens.is_empty() || self.symbol_count == 0 {
+            return 0;
+        }
+        match self.width {
+            SymbolWidth::U8 => {
+                let (_, lens) = self.tables_u8();
+                let mut total = 0usize;
+                for &code in &payload[tokens] {
+                    total += usize::from(lens[usize::from(code)]);
+                }
+                total
+            }
+            SymbolWidth::U12 => dispatch_u12_tier!(self.table_capacity(), N => {
+                let (_, lens) = self.tables_array::<N>();
+                sum_u12_lens::<N>(payload, lens, tokens)
+            }),
+        }
+    }
+
+    /// Compute per-entry decoded byte lengths (`CUMULATIVE = false`) or cumulative byte offsets
+    /// (`CUMULATIVE = true`, appended after caller's initial `0`) for all entries in `tok_counts`
+    /// over a trusted symbol `stream`.
+    ///
+    /// Specializes `U8` vs `U12` once outside the group loop and uses `lens_pad` LUT directly
+    /// without slicing `table16`.
+    pub(crate) fn compute_entry_lens<const CUMULATIVE: bool>(
+        &self,
+        tok_counts: IndexedPackedU32<'_>,
+        count: usize,
+        stream: &[u8],
+        out: &mut Vec<u32>,
+    ) {
+        if count == 0 {
+            return;
+        }
+        if self.symbol_count == 0 {
+            out.resize(out.len() + count, 0);
+            return;
+        }
+        match self.width {
+            SymbolWidth::U8 => {
+                let (_, lens) = self.tables_u8();
+                compute_entry_lens_u8::<CUMULATIVE>(tok_counts, stream, lens, out);
+            }
+            SymbolWidth::U12 => dispatch_u12_tier!(self.table_capacity(), N => {
+                let (_, lens) = self.tables_array::<N>();
+                compute_entry_lens_u12_tier::<N, CUMULATIVE>(tok_counts, stream, lens, out);
+            }),
         }
     }
 
@@ -575,116 +467,6 @@ impl SymbolTable {
         let _ = self.decode_u8_stream::<true, false, _>(SimdEmitter(simd), compressed, 0, target);
     }
 
-    /// Decode a `U12` token range from `payload` into `target` using 128B batched SIMD windows,
-    /// falling back to 16B stores and then exact copies near the end.
-    #[inline(always)]
-    pub(crate) fn decode_u12_simd<S: Simd>(
-        &self,
-        simd: S,
-        payload: &[u8],
-        tokens: Range<usize>,
-        target: &mut [u8],
-    ) {
-        if tokens.is_empty() || self.symbol_count == 0 {
-            return;
-        }
-        dispatch_u12_tier!(self.table_capacity(), N => {
-            self.decode_u12_stream_tier::<N, true, false, _>(
-                SimdEmitter(simd),
-                payload,
-                tokens,
-                0,
-                target,
-            );
-        });
-    }
-}
-
-/// [`SymbolTable::decode_checked`] for `U12` codes: validated code pairs, then an optional
-/// trailing code whose padding nibble must be zero.
-#[inline]
-fn decode_checked_u12(
-    table: &[[u8; 16]],
-    lens: &[u8],
-    compressed: &[u8],
-    out: &mut [u8],
-    expected_len: usize,
-) -> Result<usize, FrseError> {
-    let symbol_count = table.len();
-    assert_eq!(
-        lens.len(),
-        symbol_count,
-        "lens and table share symbol_count"
-    );
-    if compressed.len() % 3 == 1 {
-        return Err(FrseError::CorruptBlock {
-            detail: "invalid byte length in U12 symbol payload",
-        });
-    }
-    let mut pos = 0usize;
-    let (triples, remainder) = compressed.as_chunks::<3>();
-    for triple in triples {
-        let (code0, code1) = unpack_u12_pair(*triple);
-        if code0 >= symbol_count || code1 >= symbol_count {
-            return Err(FrseError::CorruptBlock {
-                detail: "U12 symbol code out of dictionary bounds",
-            });
-        }
-        let len0 = usize::from(lens[code0]);
-        let len1 = usize::from(lens[code1]);
-        let next = pos + len0 + len1;
-        if next > expected_len {
-            return Err(FrseError::CorruptBlock {
-                detail: "symbol payload decoded length does not match row length",
-            });
-        }
-        out[pos..pos + 16].copy_from_slice(&table[code0]);
-        out[pos + len0..pos + len0 + 16].copy_from_slice(&table[code1]);
-        pos = next;
-    }
-    assert_ne!(
-        remainder.len(),
-        1,
-        "a one-byte remainder (len % 3 == 1) was rejected above"
-    );
-    if remainder.len() == 2 {
-        if remainder[1] >> 4 != 0 {
-            return Err(FrseError::CorruptBlock {
-                detail: "non-zero padding nibble after trailing U12 symbol code",
-            });
-        }
-        let code0 = usize::from(remainder[0]) | ((usize::from(remainder[1]) & 0x0F) << 8);
-        if code0 >= symbol_count {
-            return Err(FrseError::CorruptBlock {
-                detail: "trailing U12 symbol code out of dictionary bounds",
-            });
-        }
-        decode_checked_phrase(table, lens, code0, out, &mut pos, expected_len)?;
-    }
-    Ok(pos)
-}
-
-/// Writes in-bounds symbol `code`'s 16-byte phrase slot into `out` at `*pos` and advances `*pos`
-/// by the phrase length, rejecting a phrase that would push `*pos` past `expected_len`.
-#[inline(always)]
-fn decode_checked_phrase(
-    table: &[[u8; 16]],
-    lens: &[u8],
-    code: usize,
-    out: &mut [u8],
-    pos: &mut usize,
-    expected_len: usize,
-) -> Result<(), FrseError> {
-    let phrase_len = usize::from(lens[code]);
-    let next = *pos + phrase_len;
-    if next > expected_len {
-        return Err(FrseError::CorruptBlock {
-            detail: "symbol payload decoded length does not match row length",
-        });
-    }
-    out[*pos..*pos + 16].copy_from_slice(&table[code]);
-    *pos = next;
-    Ok(())
 }
 
 /// Unpack 4 consecutive `U8` codes into `usize` table indices (`0..256`).
@@ -910,6 +692,90 @@ fn emit_four_tokens_four_quarter_128_simd<S: Simd, const N: usize>(
     [position0, position1, position2, position3]
 }
 
+/// Compute per-entry decoded lengths (or cumulative offsets) for a trusted `U8` stream.
+fn compute_entry_lens_u8<const CUMULATIVE: bool>(
+    tok_counts: IndexedPackedU32<'_>,
+    stream: &[u8],
+    lens: &[u8; 256],
+    out: &mut Vec<u32>,
+) {
+    let mut tcnt_buf = [0u32; PACKED_GROUP_SIZE];
+    let mut running = 0u32;
+    for g in 0..tok_counts.group_count() {
+        let glen = tok_counts.unpack_group(g, &mut tcnt_buf);
+        let mut tok_pos = tok_counts.group_cum(g) as usize;
+        for &cnt in &tcnt_buf[..glen] {
+            let tok_end = tok_pos + cnt as usize;
+            let mut entry_len = 0u32;
+            for &code in &stream[tok_pos..tok_end] {
+                entry_len += u32::from(lens[usize::from(code)]);
+            }
+            if CUMULATIVE {
+                running += entry_len;
+                out.push(running);
+            } else {
+                out.push(entry_len);
+            }
+            tok_pos = tok_end;
+        }
+    }
+}
+
+/// Compute per-entry decoded lengths (or cumulative offsets) for a trusted `U12` stream.
+fn compute_entry_lens_u12_tier<const N: usize, const CUMULATIVE: bool>(
+    tok_counts: IndexedPackedU32<'_>,
+    stream: &[u8],
+    lens: &[u8; N],
+    out: &mut Vec<u32>,
+) {
+    let mut tcnt_buf = [0u32; PACKED_GROUP_SIZE];
+    let mut running = 0u32;
+    for g in 0..tok_counts.group_count() {
+        let glen = tok_counts.unpack_group(g, &mut tcnt_buf);
+        let mut tok_pos = tok_counts.group_cum(g) as usize;
+        for &cnt in &tcnt_buf[..glen] {
+            let tok_end = tok_pos + cnt as usize;
+            let entry_len = narrow::<u32, _>(sum_u12_lens::<N>(stream, lens, tok_pos..tok_end));
+            if CUMULATIVE {
+                running += entry_len;
+                out.push(running);
+            } else {
+                out.push(entry_len);
+            }
+            tok_pos = tok_end;
+        }
+    }
+}
+
+/// Sum decoded phrase lengths for a trusted `U12` token range using zero-bounds-check tier LUT.
+#[inline(always)]
+fn sum_u12_lens<const N: usize>(payload: &[u8], lens: &[u8; N], tokens: Range<usize>) -> usize {
+    let mask = N - 1;
+    let Range {
+        start: mut token_index,
+        end: token_end,
+    } = tokens;
+    let mut total = 0usize;
+    if token_index < token_end && (token_index & 1) != 0 {
+        total += usize::from(lens[read_u12_token(payload, token_index) & mask]);
+        token_index += 1;
+    }
+    let pairs = (token_end - token_index) / 2;
+    if pairs > 0 {
+        let byte_start = u12_byte_offset(token_index);
+        let (triples, _) = payload[byte_start..byte_start + pairs * 3].as_chunks::<3>();
+        for triple in triples {
+            let (code0, code1) = unpack_u12_pair(*triple);
+            total += usize::from(lens[code0 & mask]) + usize::from(lens[code1 & mask]);
+        }
+        token_index += pairs * 2;
+    }
+    if token_index < token_end {
+        total += usize::from(lens[read_u12_token(payload, token_index) & mask]);
+    }
+    total
+}
+
 /// Branchless single 12-bit token read at arbitrary (even or odd) token index `token_index`.
 #[inline(always)]
 pub(super) fn read_u12_token(payload: &[u8], token_index: usize) -> usize {
@@ -933,6 +799,8 @@ pub(super) fn unpack_u12_pair(triple: [u8; 3]) -> (usize, usize) {
 
 #[cfg(test)]
 mod tests {
+    use fearless_simd::{Level, dispatch};
+
     use super::*;
     use crate::codecs::symbol::symbol_table_capacity;
     use crate::util::narrow;
@@ -1036,23 +904,9 @@ mod tests {
                     }
                 };
 
-                let mut checked = vec![0x55u8; expected.len() + usize::from(PHRASE_LEN_MAX)];
-                table
-                    .decode_checked(&compressed, expected.len(), &mut checked)
-                    .expect("decode_checked");
-                assert_eq!(&checked[..expected.len()], expected.as_slice());
-
-                let mut trusted = vec![0xAAu8; expected.len() + usize::from(PHRASE_LEN_MAX)];
-                table
-                    .decode_trusted(&compressed, expected.len(), &mut trusted)
-                    .expect("decode_trusted");
-                assert_eq!(&trusted[..expected.len()], expected.as_slice());
-            }
-
-            if width == SymbolWidth::U12 {
-                let mut out = vec![0u8; 32];
-                assert!(table.decode_trusted(&[0u8; 1], 1, &mut out).is_err());
-                assert!(table.decode_trusted(&[0u8; 4], 2, &mut out).is_err());
+                let mut out = vec![0xAAu8; expected.len()];
+                table.decode_random_access_tokens::<true>(&compressed, 0..count, &mut out);
+                assert_eq!(out, expected);
             }
         }
     }

@@ -87,7 +87,7 @@ Inside `src/`, all internal modules are crate-private (`lib.rs` re-exports the c
       - `filter/prefix_suffix.rs`: `starts_with`, `ends_with`.
       - `filter/contains.rs`: `contains`.
       - `filter/ascii_ci.rs`: `eq_ignore_ascii_case`, `starts_with_ignore_ascii_case`, `ends_with_ignore_ascii_case`, `contains_ignore_ascii_case`.
-      - `filter/like.rs`: SQL `LIKE` / `ILIKE` (`like`, `like_ignore_ascii_case`) and `might_contain_like`.
+      - `filter/like.rs`: SQL `LIKE` / `ILIKE` (`like` with `ignore_ascii_case`) and `might_contain_like`.
 
 ## Design Tradeoffs
 

@@ -7,11 +7,7 @@
 use std::sync::Arc;
 
 use super::select::TrainedSymbol;
-use super::{BlockContents, OwnedRowSource};
-use super::{assert_framed_totals, collect_row_offsets};
-use crate::block::{
-    BlockData, FrseBlock, PackedResidual, RadixResidual, ResidualData, SkeletonResidual,
-};
+use crate::block::{PackedResidual, RadixResidual, ResidualData, SkeletonResidual};
 use crate::codecs::radix::{
     Alphabet16, Alphabet64, PforCounted, PforSizes, Radix4Candidate, Radix64Candidate,
     RadixEncoded, RadixSample, count_with_pfor_exceptions, discover_radix64_sample,
@@ -24,13 +20,13 @@ use crate::util::wire::packed_u32_lens_wire_len;
 use crate::util::{narrow, shrink_if_oversized};
 
 /// Selected symbol dictionary & encoder (freshly trained per-block dictionary).
-pub(super) enum SymbolChoice {
+pub(in crate::block) enum SymbolChoice {
     Trained(Arc<SymbolTable>, Box<SymbolEncoder>),
 }
 
 impl SymbolChoice {
     #[inline]
-    pub(super) fn symbol_table(&self) -> &SymbolTable {
+    pub(in crate::block) fn symbol_table(&self) -> &SymbolTable {
         match self {
             Self::Trained(symbol_table, _) => symbol_table,
         }
@@ -44,7 +40,7 @@ impl SymbolChoice {
     }
 
     #[inline]
-    pub(super) fn encoder(&self) -> &SymbolEncoder {
+    pub(in crate::block) fn encoder(&self) -> &SymbolEncoder {
         match self {
             Self::Trained(_, encoder) => encoder,
         }
@@ -65,101 +61,7 @@ impl SymbolChoice {
     }
 }
 
-/// Stage 2 residual strategy passed to framed encoders.
-pub(super) enum ResidualPlan {
-    /// Run full Stage 2 selection (radix discovery, symbol training, and raw fallback), reusing
-    /// a `SymbolTable` already trained during full-block MDL probing when present.
-    Auto(Option<TrainedSymbol>),
-}
-
-impl FrseBlock {
-    pub(super) fn encode_direct<'a, R: OwnedRowSource<'a>>(
-        rows: R,
-        sample: Option<&RadixSample<'_>>,
-        config: &CodecConfig,
-        plan: ResidualPlan,
-    ) -> Self {
-        let (row_out_offsets, total_raw_bytes) = collect_row_offsets(&rows);
-        let finish = |source: R, residuals: ResidualData| {
-            Self::finish_direct(
-                source,
-                total_raw_bytes,
-                config.checksum(),
-                row_out_offsets,
-                residuals,
-            )
-        };
-        if total_raw_bytes == 0 {
-            return finish(rows, ResidualData::Empty);
-        }
-        let ResidualPlan::Auto(trained_symbol) = plan;
-        let deferred_radix64 = if config.allow_radix() {
-            match encode_fast_residual(&rows, sample, total_raw_bytes) {
-                FastResidual::Encoded(residuals) => return finish(rows, residuals),
-                FastResidual::Deferred(candidate) => candidate,
-            }
-        } else {
-            None
-        };
-
-        let choice = match trained_symbol {
-            Some((symbol_table, encoder)) => SymbolChoice::Trained(symbol_table, encoder),
-            None => {
-                let empty: &[&[u8]] = &[];
-                select_symbol_table(&rows, &empty, config)
-            }
-        };
-        let residual_data = encode_symbol_or_radix64_or_raw(
-            &rows,
-            total_raw_bytes,
-            &choice,
-            deferred_radix64,
-            ResidualFraming::Direct,
-        );
-        finish(rows, residual_data)
-    }
-
-    pub(super) fn finish_direct<'a, R: OwnedRowSource<'a>>(
-        rows: R,
-        total_raw_bytes: usize,
-        has_checksum: bool,
-        row_out_offsets: Vec<u32>,
-        residuals: ResidualData,
-    ) -> Self {
-        assert_framed_totals(&row_out_offsets, rows.len(), total_raw_bytes);
-        if total_raw_bytes == 0 {
-            assert!(
-                matches!(residuals, ResidualData::Empty),
-                "a block with no bytes has no residual stream to code"
-            );
-        }
-        if matches!(residuals, ResidualData::Empty) {
-            assert_eq!(
-                total_raw_bytes, 0,
-                "Empty residuals decode to no bytes, so the block must hold none"
-            );
-        }
-        let symbol_table = match &residuals {
-            ResidualData::Symbol { symbol_table, .. } => Some(Arc::clone(symbol_table)),
-            _ => None,
-        };
-        Self::assemble(
-            rows,
-            has_checksum,
-            BlockContents {
-                total_raw_bytes: narrow(total_raw_bytes),
-                symbol_table,
-                data: BlockData::Framed {
-                    prefix: None,
-                    row_out_offsets,
-                    residuals,
-                },
-            },
-        )
-    }
-}
-
-pub(super) fn select_symbol_table<'a, R: RowSource<'a>, E: RowSource<'a>>(
+pub(in crate::block) fn select_symbol_table<'a, R: RowSource<'a>, E: RowSource<'a>>(
     residuals: &R,
     extra: &E,
     config: &CodecConfig,
@@ -410,7 +312,7 @@ pub(super) fn count_radix64_wire<'a, R: RowSource<'a>>(
 }
 
 /// [`encode_fast_residual`] result.
-pub(super) enum FastResidual {
+pub(in crate::block) enum FastResidual {
     /// Residuals encoded without symbol training (`Empty`, `Radix4`, or high-entropy `Radix64`).
     Encoded(ResidualData),
     /// Residuals still to encode, with a `Radix64` candidate to weigh against `Symbol`.
@@ -420,7 +322,7 @@ pub(super) enum FastResidual {
 /// Encode `residuals` right away when they are empty, fit `Radix4`, or are high-entropy
 /// `Radix64` tokens; otherwise defer to `Symbol` training. Reuses `sample` when provided, or
 /// samples `residuals` on demand.
-pub(super) fn encode_fast_residual<'a, R: RowSource<'a>>(
+pub(in crate::block) fn encode_fast_residual<'a, R: RowSource<'a>>(
     residuals: &R,
     sample: Option<&RadixSample<'_>>,
     total_residual_bytes: usize,
@@ -458,7 +360,7 @@ pub(super) fn encode_fast_residual<'a, R: RowSource<'a>>(
 
 /// How residuals relate to their rows, which decides whether `Raw` residuals store offsets.
 #[derive(Clone, Copy)]
-pub(super) enum ResidualFraming {
+pub(in crate::block) enum ResidualFraming {
     /// Each residual is its whole row, so `Raw` reuses the block's `row_out_offsets`.
     Direct,
     /// Residuals follow a stripped anchor prefix, so `Raw` stores its own offsets.
@@ -467,7 +369,7 @@ pub(super) enum ResidualFraming {
 
 /// MDL residual selector across `Symbol` (with `choice`, whose table costs
 /// `choice.wire_overhead()` on the wire), deferred `Radix64`, and `Raw`.
-pub(super) fn encode_symbol_or_radix64_or_raw<'a, R: RowSource<'a>>(
+pub(in crate::block) fn encode_symbol_or_radix64_or_raw<'a, R: RowSource<'a>>(
     residuals: &R,
     total_residual_bytes: usize,
     choice: &SymbolChoice,

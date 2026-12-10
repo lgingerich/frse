@@ -4,7 +4,7 @@ use std::ops::RangeInclusive;
 
 use crate::errors::FrseError;
 
-/// Maximum number of rows permitted in a single [`FrseBlock`](crate::FrseBlock) (`u32::MAX`).
+/// Maximum number of rows permitted in a single [`FrsePage`](crate::FrsePage) (`u32::MAX`).
 ///
 /// Matches the 4-byte `num_rows: u32` wire header field and keeps in-memory row offsets at
 /// 4 bytes/row (`Vec<u32>`). Multi-gigabyte columns should be partitioned into standard
@@ -12,7 +12,7 @@ use crate::errors::FrseError;
 pub const BLOCK_ROWS_MAX: u32 = u32::MAX;
 
 /// Maximum total valid uncompressed byte length permitted in a single
-/// [`FrseBlock`](crate::FrseBlock) (`u32::MAX`, ~4 GiB).
+/// [`FrsePage`](crate::FrsePage) (`u32::MAX`, ~4 GiB).
 ///
 /// Keeps in-memory `row_out_offsets` and residual `offsets` at 4 bytes/row (`Vec<u32>`) instead
 /// of doubling offset metadata to `Vec<u64>`, while exceeding every mainstream columnar page
@@ -48,6 +48,7 @@ pub struct CodecConfig {
     train_rounds: u8,
     checksum: bool,
     whole_dictionary: bool,
+    store_validity: bool,
     #[cfg(feature = "ablation")]
     ablation_disable: u8,
 }
@@ -64,6 +65,7 @@ impl Default for CodecConfig {
             train_rounds: TRAIN_ROUNDS_DEFAULT,
             checksum: false,
             whole_dictionary: true,
+            store_validity: true,
             #[cfg(feature = "ablation")]
             ablation_disable: 0,
         }
@@ -132,6 +134,21 @@ impl CodecConfig {
         self
     }
 
+    /// Control whether `NULL` validity bitmaps are persisted inside the FRSE wire block
+    /// (default `true`).
+    ///
+    /// When `false`, `NULL` rows in [`EncodeInput`](crate::EncodeInput) are still excluded from
+    /// input decoding (avoiding reads of uninitialized null views/slices) and encoded as empty
+    /// strings without writing the `[0] VALIDITY` wire section. Container formats that already
+    /// persist their own validity bitmap or definition levels (such as Vortex and Parquet) can set
+    /// this to `false` to avoid duplicating null bitmaps on disk.
+    #[inline]
+    #[must_use]
+    pub const fn with_store_validity(mut self, store_validity: bool) -> Self {
+        self.store_validity = store_validity;
+        self
+    }
+
     /// Maximum symbol dictionary capacity (default `4096`).
     ///
     /// Values `<= 256` naturally stay in 8-bit (`SymbolWidth::U8`, `<= 4 KB` L1d-resident) and skip
@@ -154,9 +171,8 @@ impl CodecConfig {
     /// Whether serialized wire blocks carry a trailing 4-byte CRC32C integrity checksum (default
     /// `false`).
     ///
-    /// Enabled via `ext_flags` bit `1` (`EXT_HAS_CHECKSUM`), allowing zero-copy
-    /// [`FrseBlockRef::from_bytes_checksummed`](crate::FrseBlockRef::from_bytes_checksummed)
-    /// verification on cold/mmap storage pages.
+    /// Verified automatically by [`FrsePage::open`](crate::FrsePage::open) or explicitly via
+    /// [`FrsePage::verify_checksum`](crate::FrsePage::verify_checksum).
     #[must_use]
     pub const fn checksum(&self) -> bool {
         self.checksum
@@ -166,6 +182,12 @@ impl CodecConfig {
     #[must_use]
     pub const fn whole_dictionary(&self) -> bool {
         self.whole_dictionary
+    }
+
+    /// Whether `NULL` validity bitmaps are stored inside the FRSE wire block (default `true`).
+    #[must_use]
+    pub const fn store_validity(&self) -> bool {
+        self.store_validity
     }
 
     /// Enable or disable Stage 1 `WholeDictionary` selection (benchmark ablation alias for
@@ -277,8 +299,8 @@ pub(crate) const STREAM_BATCH_ROWS: usize = 2048;
 /// (`hash_all_with` and `compute_zone_map_framed`).
 pub(crate) const STREAM_BATCH_BYTES: usize = 65_536;
 
-/// Minimum byte slack tolerated before shrinking oversized `Vec` capacities retained inside a
-/// finished [`FrseBlock`](crate::FrseBlock).
+/// Minimum byte slack tolerated before shrinking oversized `Vec` capacities retained in
+/// finished [`FrseBuf`](crate::FrseBuf) / encoder buffers.
 pub(crate) const VEC_SHRINK_SLACK_BYTES: usize = 256;
 
 // The crate requires a 64-bit (or wider) `usize`; 32-bit targets such as `wasm32` are not
@@ -335,10 +357,10 @@ mod tests {
             .collect();
 
         for rows in [&constant, &enums] {
-            let block = codec.encode(rows).expect("stateless encode");
-            assert_ne!(block.anchor_mode(), AnchorMode::WholeDictionary);
+            let buf = codec.encode(rows).expect("stateless encode");
+            assert_ne!(buf.as_page().anchor_mode(), AnchorMode::WholeDictionary);
             let decoded =
-                crate::FrseBlock::from_bytes(&block.to_bytes(), &DecodeOptions::new()).unwrap();
+                crate::FrsePage::open(buf.as_bytes(), &DecodeOptions::new()).unwrap();
             let (mut data, mut offsets) = (Vec::new(), Vec::new());
             decoded.decode().all(&mut data, &mut offsets);
             for (i, &expected) in rows.iter().enumerate() {
@@ -352,11 +374,14 @@ mod tests {
         // All-NULL blocks (>= 16 rows) must also respect `with_whole_dictionary(false)`.
         let empty_rows: Vec<&[u8]> = vec![b""; 64];
         let all_null_validity = [0u8; 8];
-        let null_block = codec
+        let null_buf = codec
             .encode_with(EncodeInput::slices(&empty_rows).with_validity(&all_null_validity))
             .expect("all-null encode");
-        assert_ne!(null_block.anchor_mode(), AnchorMode::WholeDictionary);
-        assert_eq!(null_block.null_count(), 64);
+        assert_ne!(
+            null_buf.as_page().anchor_mode(),
+            AnchorMode::WholeDictionary
+        );
+        assert!(null_buf.as_page().all_null());
     }
 }
 
@@ -378,7 +403,10 @@ mod ablation_tests {
         let enum_block = FrseCodec::with_config(no_wd)
             .encode(&enums)
             .expect("encode");
-        assert_ne!(enum_block.anchor_mode(), AnchorMode::WholeDictionary);
+        assert_ne!(
+            enum_block.as_page().anchor_mode(),
+            AnchorMode::WholeDictionary
+        );
 
         // Shared-prefix URLs normally choose Stride8Prefix or PrefixDictionary.
         let urls: Vec<Vec<u8>> = (0..128)
@@ -391,7 +419,7 @@ mod ablation_tests {
         let url_block = FrseCodec::with_config(no_prefix)
             .encode(&url_slices)
             .expect("encode");
-        assert_eq!(url_block.anchor_mode(), AnchorMode::Direct);
+        assert_eq!(url_block.as_page().anchor_mode(), AnchorMode::Direct);
 
         // Fixed-shape hex strings normally choose SkeletonNibble16 or Nibble16.
         let hexes: Vec<Vec<u8>> = (0..128)
@@ -403,7 +431,7 @@ mod ablation_tests {
             .encode(&hex_slices)
             .expect("encode");
         assert!(!matches!(
-            hex_block.residual_mode(),
+            hex_block.as_page().residual_mode(),
             ResidualMode::SkeletonNibble16 | ResidualMode::Nibble16 | ResidualMode::Radix64
         ));
     }

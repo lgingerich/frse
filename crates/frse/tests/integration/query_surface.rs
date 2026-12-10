@@ -1,8 +1,8 @@
-type TestBlock = (&'static str, FrseBlock, Vec<Option<Vec<u8>>>);
+type TestBlock = (&'static str, FrseBuf<Vec<u8>>, Vec<Option<Vec<u8>>>);
 
 use std::ops::Bound;
 
-use frse::{AnchorMode, FrseBlock, FrseCodec, FrseError, ResidualMode};
+use frse::{AnchorMode, FrseBuf, FrseCodec, FrseError, FrsePage, PageFilter, ResidualMode};
 
 fn build_validity(mask: &[bool]) -> Vec<u8> {
     let mut bytes = vec![0u8; mask.len().div_ceil(8)];
@@ -18,12 +18,25 @@ fn bit_is_set(bitmap: &[u64], row: usize) -> bool {
     ((bitmap[row >> 6] >> (row & 63)) & 1) != 0
 }
 
-fn filter_with_mask<'a>(block: &'a FrseBlock, mask: Option<&'a [u64]>) -> frse::BlockFilter<'a> {
-    let filter = block.filter();
+fn filter_with_mask<'a>(page: FrsePage<'a>, mask: Option<&'a [u64]>) -> PageFilter<'a> {
+    let filter = page.filter();
     match mask {
         Some(m) => filter.with_selection_mask(m),
         None => filter,
     }
+}
+
+fn like_contains_pattern(needle: &[u8]) -> Vec<u8> {
+    let mut pat = Vec::with_capacity(needle.len() + 2);
+    pat.push(b'%');
+    for &b in needle {
+        if matches!(b, b'%' | b'_' | b'\\') {
+            pat.push(b'\\');
+        }
+        pat.push(b);
+    }
+    pat.push(b'%');
+    pat
 }
 
 fn mask_allows(selection_mask: Option<&[u64]>, row: usize) -> bool {
@@ -112,7 +125,7 @@ fn build_query_blocks() -> Vec<TestBlock> {
         let block = codec
             .encode_with(frse::EncodeInput::slices(&raw_rows).with_validity(&validity))
             .unwrap();
-        assert_eq!(block.anchor_mode(), AnchorMode::WholeDictionary);
+        assert_eq!(block.as_page().anchor_mode(), AnchorMode::WholeDictionary);
         blocks.push(("WholeDictionary", block, expected));
     }
 
@@ -139,8 +152,10 @@ fn build_query_blocks() -> Vec<TestBlock> {
         let block = codec
             .encode_with(frse::EncodeInput::slices(&refs).with_validity(&validity))
             .unwrap();
-        assert_eq!(block.residual_mode(), ResidualMode::SkeletonNibble16);
-        assert_eq!(block.radix_exception_count(), 0);
+        assert_eq!(
+            block.as_page().residual_mode(),
+            ResidualMode::SkeletonNibble16
+        );
         let expected = storage
             .into_iter()
             .zip(mask)
@@ -157,8 +172,7 @@ fn build_query_blocks() -> Vec<TestBlock> {
         storage[5] = b"ZZ_EXCEPTION_TAIL".to_vec();
         let refs: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
         let block = codec.encode(&refs).unwrap();
-        assert_eq!(block.residual_mode(), ResidualMode::Nibble16);
-        assert_eq!(block.radix_exception_count(), 1);
+        assert_eq!(block.as_page().residual_mode(), ResidualMode::Nibble16);
         let expected = storage.into_iter().map(Some).collect();
         blocks.push(("Direct/Nibble16/dirty", block, expected));
     }
@@ -174,7 +188,7 @@ fn build_query_blocks() -> Vec<TestBlock> {
             .collect();
         let refs: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
         let block = codec.encode(&refs).unwrap();
-        assert_eq!(block.residual_mode(), ResidualMode::Radix64);
+        assert_eq!(block.as_page().residual_mode(), ResidualMode::Radix64);
         let expected = storage.into_iter().map(Some).collect();
         blocks.push(("Direct/Radix64/clean", block, expected));
     }
@@ -200,7 +214,7 @@ fn build_query_blocks() -> Vec<TestBlock> {
         let block = codec
             .encode_with(frse::EncodeInput::slices(&refs).with_validity(&validity))
             .unwrap();
-        assert_eq!(block.anchor_mode(), AnchorMode::PrefixDictionary);
+        assert_eq!(block.as_page().anchor_mode(), AnchorMode::PrefixDictionary);
         let expected = storage
             .into_iter()
             .zip(mask)
@@ -229,7 +243,7 @@ fn build_query_blocks() -> Vec<TestBlock> {
         let block = codec
             .encode_with(frse::EncodeInput::slices(&refs).with_validity(&validity))
             .unwrap();
-        assert_eq!(block.anchor_mode(), AnchorMode::Stride8Prefix);
+        assert_eq!(block.as_page().anchor_mode(), AnchorMode::Stride8Prefix);
         let expected = storage
             .into_iter()
             .zip(mask)
@@ -255,8 +269,8 @@ fn build_query_blocks() -> Vec<TestBlock> {
             .collect();
         let refs: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
         let block = codec.encode(&refs).unwrap();
-        assert_eq!(block.anchor_mode(), AnchorMode::Direct);
-        assert_eq!(block.residual_mode(), ResidualMode::Symbol);
+        assert_eq!(block.as_page().anchor_mode(), AnchorMode::Direct);
+        assert_eq!(block.as_page().residual_mode(), ResidualMode::Symbol);
         let expected = storage.into_iter().map(Some).collect();
         blocks.push(("Direct/Sym", block, expected));
     }
@@ -293,9 +307,10 @@ fn all_sql_filter_operators_and_in_mask_pushdown() {
             ("zero", Some(&zero_mask)),
         ];
 
+        let page = block.as_page();
         let mut bitmap = Vec::new();
         for &(mask_label, selection_mask) in &masks {
-            let filter = filter_with_mask(&block, selection_mask);
+            let filter = filter_with_mask(page, selection_mask);
             // eq, ne, lt, le, gt, ge
             for probe in [b"".as_slice(), sample, sample2, b"~_high_probe"] {
                 filter
@@ -459,7 +474,8 @@ fn all_sql_filter_operators_and_in_mask_pushdown() {
                 .collect();
 
             filter
-                .eq_ignore_ascii_case(&upper_sample, &mut bitmap)
+                .ignore_ascii_case()
+                .eq(&upper_sample, &mut bitmap)
                 .expect("selection mask covers every row");
             assert_bitmap_masked(
                 &expected,
@@ -470,7 +486,8 @@ fn all_sql_filter_operators_and_in_mask_pushdown() {
             );
 
             filter
-                .starts_with_ignore_ascii_case(&lower_prefix, &mut bitmap)
+                .ignore_ascii_case()
+                .starts_with(&lower_prefix, &mut bitmap)
                 .expect("selection mask covers every row");
             assert_bitmap_masked(
                 &expected,
@@ -484,7 +501,8 @@ fn all_sql_filter_operators_and_in_mask_pushdown() {
             );
 
             filter
-                .ends_with_ignore_ascii_case(&upper_suffix, &mut bitmap)
+                .ignore_ascii_case()
+                .ends_with(&upper_suffix, &mut bitmap)
                 .expect("selection mask covers every row");
             assert_bitmap_masked(
                 &expected,
@@ -498,7 +516,8 @@ fn all_sql_filter_operators_and_in_mask_pushdown() {
             );
 
             filter
-                .contains_ignore_ascii_case(&upper_mid, &mut bitmap)
+                .ignore_ascii_case()
+                .contains(&upper_mid, &mut bitmap)
                 .expect("selection mask covers every row");
             assert_bitmap_masked(
                 &expected,
@@ -512,18 +531,6 @@ fn all_sql_filter_operators_and_in_mask_pushdown() {
                 },
                 &format!("{name}/{mask_label}/contains_ci"),
             );
-
-            // Generic predicate pushdown
-            filter
-                .predicate(|row| row.len() > 12 && row.contains(&b'.'), &mut bitmap)
-                .expect("selection mask covers every row");
-            assert_bitmap_masked(
-                &expected,
-                selection_mask,
-                &bitmap,
-                |row| row.len() > 12 && row.contains(&b'.'),
-                &format!("{name}/{mask_label}/predicate"),
-            );
         }
 
         // Conjunctive pipeline using previous output bitmap as selection_mask.
@@ -531,12 +538,10 @@ fn all_sql_filter_operators_and_in_mask_pushdown() {
         let mut stage2 = Vec::new();
         let prefix = &sample[..sample.len().min(4)];
         let suffix = &sample[sample.len().saturating_sub(3)..];
-        block
-            .filter()
+        page.filter()
             .starts_with(prefix, &mut stage1)
             .expect("selection mask covers every row");
-        block
-            .filter()
+        page.filter()
             .with_selection_mask(&stage1)
             .ends_with(suffix, &mut stage2)
             .expect("selection mask covers every row");
@@ -548,28 +553,6 @@ fn all_sql_filter_operators_and_in_mask_pushdown() {
             &format!("{name}/conjunctive_chain"),
         );
     }
-
-    // Custom caller-defined predicate test (e.g. engine-provided locale / trimmed comparison).
-    let padded_rows: Vec<&[u8]> = vec![
-        b"  alpha  ",
-        b"alpha",
-        b"\talpha\n",
-        b"  beta ",
-        b"beta",
-        b"gamma",
-    ];
-    let block = FrseCodec::default().encode(&padded_rows).unwrap();
-    let mut bitmap = Vec::new();
-    block
-        .filter()
-        .predicate(|row| row.trim_ascii() == b"alpha", &mut bitmap)
-        .expect("selection mask covers every row");
-    assert_eq!(bitmap, [0b000_111]);
-    block
-        .filter()
-        .predicate(|row| row.trim_ascii() >= b"beta".as_slice(), &mut bitmap)
-        .expect("selection mask covers every row");
-    assert_eq!(bitmap, [0b111_000]);
 }
 
 /// `filter_in` gives the same rows at every needle count, so its lookup tiers (a linear scan up
@@ -604,6 +587,7 @@ fn filter_in_agrees_across_needle_counts() {
                 })
                 .collect();
             block
+                .as_page()
                 .filter()
                 .in_values(&needles, &mut bitmap)
                 .expect("no selection mask is passed");
@@ -653,10 +637,11 @@ fn filter_in_values_across_layouts_all_tiers() {
     let mut direct_bitmap = Vec::new();
     for (list_name, needles) in needle_lists {
         for (block_name, block, expected) in &blocks {
-            let word_count = (block.row_count() as usize).div_ceil(64);
+            let page = block.as_page();
+            let word_count = (page.row_count() as usize).div_ceil(64);
             let alternating_mask: Vec<u64> = vec![0x5555_5555_5555_5555u64; word_count];
             for selection_mask in [None, Some(alternating_mask.as_slice())] {
-                let filter = filter_with_mask(block, selection_mask);
+                let filter = filter_with_mask(page, selection_mask);
                 filter
                     .in_values(needles, &mut direct_bitmap)
                     .expect("selection mask covers every row");
@@ -670,7 +655,7 @@ fn filter_in_values_across_layouts_all_tiers() {
             }
             if word_count > 0 {
                 let short_mask = vec![u64::MAX; word_count - 1];
-                let err = block
+                let err = page
                     .filter()
                     .with_selection_mask(&short_mask)
                     .in_values(needles, &mut direct_bitmap)
@@ -681,253 +666,107 @@ fn filter_in_values_across_layouts_all_tiers() {
     }
 }
 
-/// Block-level pruning (`value_min`, `value_max`, `might_contain*`): ZERO false negatives across
+/// Block-level pruning (`compute_min_max`, `prune().might_contain*`): ZERO false negatives across
 /// all blocks (including dirty PFOR radix and nullable blocks) plus verified positive pruning via
-/// zone maps and `Alphabet16`/`Alphabet64` character sets.
+/// dictionary binary search and `Alphabet16`/`Alphabet64` character sets.
 #[test]
 fn block_pruning_zone_maps_and_alphabet_rejection() {
     for (name, block, expected) in build_query_blocks() {
+        let page = block.as_page();
+        let pruner = page.prune();
         let valid_rows: Vec<&[u8]> = expected.iter().filter_map(Option::as_deref).collect();
         let true_min = valid_rows.iter().copied().min();
         let true_max = valid_rows.iter().copied().max();
-        assert_eq!(block.value_min(), true_min, "{name}: value_min");
-        assert_eq!(block.value_max(), true_max, "{name}: value_max");
+        let min_max = page.compute_min_max();
+        assert_eq!(
+            min_max.as_ref().map(|(lo, _)| lo.as_slice()),
+            true_min,
+            "{name}: compute_min_max min"
+        );
+        assert_eq!(
+            min_max.as_ref().map(|(_, hi)| hi.as_slice()),
+            true_max,
+            "{name}: compute_min_max max"
+        );
 
         // Zero false negatives for every present row, prefix, substring, and enclosing range!
         for &row in &valid_rows {
             assert!(
-                block.might_contain(row),
+                pruner.might_contain(row),
                 "{name}: false negative on might_contain"
             );
             assert!(
-                block.might_contain_range(Bound::Included(row), Bound::Included(row)),
+                pruner.might_contain_range(Bound::Included(row), Bound::Included(row)),
                 "{name}: false negative on point range"
             );
             if !row.is_empty() {
                 assert!(
-                    block.might_contain_prefix(&row[..1]),
+                    pruner.might_contain_prefix(&row[..1]),
                     "{name}: false negative on prefix"
                 );
                 let mid = row.len() / 2;
+                let sub_pat = like_contains_pattern(&row[mid..(mid + 3).min(row.len())]);
                 assert!(
-                    block.might_contain_substring(&row[mid..(mid + 3).min(row.len())]),
-                    "{name}: false negative on substring"
+                    pruner.might_contain_like(&sub_pat),
+                    "{name}: false negative on substring LIKE"
                 );
             }
         }
 
-        // Zone-map positive pruning: strictly below min or strictly above max must be pruned.
+        // Inverted range must always prune.
         assert!(
-            !block.might_contain(b"\x00\x00_below_min"),
-            "{name}: below min should prune"
-        );
-        assert!(
-            !block.might_contain(b"\xff\xff_above_max"),
-            "{name}: above max should prune"
-        );
-        assert!(
-            !block.might_contain_range(
-                Bound::Included(b"\xff\xfe".as_slice()),
-                Bound::Included(b"\xff\xff".as_slice())
-            ),
-            "{name}: out-of-range high should prune"
-        );
-        assert!(
-            !block.might_contain_range(
+            !pruner.might_contain_range(
                 Bound::Included(b"zzz".as_slice()),
                 Bound::Included(b"aaa".as_slice())
             ),
             "{name}: inverted range should prune"
         );
 
-        // Clean radix alphabet pruning (even WITHOUT zone maps!).
+        // WholeDictionary exact pruning: strictly below min or strictly above max must prune.
+        if page.anchor_mode() == AnchorMode::WholeDictionary {
+            assert!(
+                !pruner.might_contain(b"\x00\x00_below_min"),
+                "{name}: below min should prune"
+            );
+            assert!(
+                !pruner.might_contain(b"\xff\xff_above_max"),
+                "{name}: above max should prune"
+            );
+            assert!(
+                !pruner.might_contain_range(
+                    Bound::Included(b"\xff\xfe".as_slice()),
+                    Bound::Included(b"\xff\xff".as_slice())
+                ),
+                "{name}: out-of-range high should prune"
+            );
+        }
+
+        // Clean radix alphabet pruning.
         if name == "Direct/SkeletonNibble16/clean" {
             assert!(
-                !block.might_contain_substring(b"Z"),
+                !pruner.might_contain_like(b"%Z%"),
                 "clean hex UUID SkeletonNibble16 must reject non-alphabet char 'Z'"
             );
             assert!(
-                !block.might_contain_prefix(b"00000000X"),
+                !pruner.might_contain_prefix(b"00000000X"),
                 "clean UUID SkeletonNibble16 must reject wrong delimiter 'X' at position 8"
             );
         }
         if name == "Direct/Nibble16/dirty" {
             // Dirty PFOR block contains "ZZ_EXCEPTION_TAIL", so 'Z' MUST NOT be rejected!
             assert!(
-                block.might_contain_substring(b"ZZ_EXCEPTION"),
+                pruner.might_contain_like(&like_contains_pattern(b"ZZ_EXCEPTION")),
                 "dirty PFOR Nibble16 must NOT false-negative on exception characters"
             );
-            assert!(block.might_contain(b"ZZ_EXCEPTION_TAIL"));
+            assert!(pruner.might_contain(b"ZZ_EXCEPTION_TAIL"));
         }
         if name == "Direct/Radix64/clean" {
             assert!(
-                !block.might_contain_substring(b"!"),
+                !pruner.might_contain_like(b"%!%"),
                 "clean Base64url Radix64 must reject out-of-alphabet '!'"
             );
         }
     }
-}
-
-/// Pluggable & vectorized batch hashing (`hash_row`, `hash_all`, `hash_all_with`).
-#[test]
-fn batch_hashing_matches_row_hashing_and_custom_hasher() {
-    fn fnv1a_64(bytes: &[u8]) -> u64 {
-        let mut hash = 0xcbf2_9ce4_8422_2325u64;
-        for &byte in bytes {
-            hash ^= u64::from(byte);
-            hash = hash.wrapping_mul(0x0100_0000_01b3);
-        }
-        hash
-    }
-
-    for (name, block, expected) in build_query_blocks() {
-        let mut custom_hashes = Vec::new();
-        block.rows().hash_all_with(&mut custom_hashes, fnv1a_64);
-        assert_eq!(custom_hashes.len(), expected.len());
-        for (row_idx, maybe_row) in expected.iter().enumerate() {
-            match maybe_row {
-                Some(value) => assert_eq!(
-                    custom_hashes[row_idx],
-                    fnv1a_64(value),
-                    "{name}: hash_all_with row {row_idx}"
-                ),
-                None => assert_eq!(
-                    custom_hashes[row_idx], 0,
-                    "{name}: hash_all_with NULL row {row_idx}"
-                ),
-            }
-        }
-    }
-}
-
-/// `hash_all_with` parity on empty blocks, `Direct + Empty` (non-null, nullable, all-NULL),
-/// `WholeDictionary` with 8-bit packed IDs, and multi-batch framed streaming (`> 2048` rows and
-/// `> 64 KiB` raw bytes).
-#[test]
-fn hash_all_with_covers_empty_bitwidth8_and_multibatch_streaming() {
-    fn fnv1a_64(bytes: &[u8]) -> u64 {
-        let mut hash = 0xcbf2_9ce4_8422_2325u64;
-        for &byte in bytes {
-            hash ^= u64::from(byte);
-            hash = hash.wrapping_mul(0x0100_0000_01b3);
-        }
-        hash
-    }
-
-    let codec = FrseCodec::default();
-    let assert_hashes = |name: &str, block: &frse::FrseBlock, expected: &[Option<&[u8]>]| {
-        let mut hashes = vec![0xDEAD_BEEF_u64; 7];
-        block.rows().hash_all_with(&mut hashes, fnv1a_64);
-        assert_eq!(hashes.len(), expected.len(), "{name}: length mismatch");
-        for (idx, maybe_row) in expected.iter().enumerate() {
-            let want = maybe_row.map_or(0, fnv1a_64);
-            assert_eq!(hashes[idx], want, "{name}: row {idx}");
-        }
-    };
-
-    // Empty block (0 rows).
-    let empty_block = codec.encode(&[] as &[&[u8]]).unwrap();
-    assert_hashes("empty", &empty_block, &[]);
-
-    // Direct + Empty (all empty strings): non-null, nullable, and all-NULL.
-    let no_wd_codec =
-        FrseCodec::with_config(frse::CodecConfig::default().with_whole_dictionary(false));
-    let empty_rows = vec![b"".as_slice(); 80];
-    let direct_empty = no_wd_codec.encode(&empty_rows).unwrap();
-    assert_hashes(
-        "Direct+Empty/non-null",
-        &direct_empty,
-        &vec![Some(b"".as_slice()); 80],
-    );
-
-    let mask: Vec<bool> = (0..80).map(|i| i % 3 != 0).collect();
-    let validity = build_validity(&mask);
-    let direct_empty_nullable = no_wd_codec
-        .encode_with(frse::EncodeInput::slices(&empty_rows).with_validity(&validity))
-        .unwrap();
-    let expected_nullable: Vec<Option<&[u8]>> =
-        mask.iter().map(|&v| v.then_some(b"".as_slice())).collect();
-    assert_hashes(
-        "Direct+Empty/nullable",
-        &direct_empty_nullable,
-        &expected_nullable,
-    );
-
-    let all_null_validity = vec![0u8; 10];
-    let direct_empty_all_null = no_wd_codec
-        .encode_with(frse::EncodeInput::slices(&empty_rows).with_validity(&all_null_validity))
-        .unwrap();
-    assert_hashes(
-        "Direct+Empty/all-null",
-        &direct_empty_all_null,
-        &vec![None; 80],
-    );
-
-    // WholeDictionary with bit_width == 8 (200 distinct values -> 129..=256 anchors).
-    let vocab: Vec<Vec<u8>> = (0..200usize)
-        .map(|i| format!("dict_entry_{i:04}").into_bytes())
-        .collect();
-    let wd_rows: Vec<&[u8]> = (0..1024usize)
-        .map(|i| vocab[(i * 37) % vocab.len()].as_slice())
-        .collect();
-    let wd_non_null = codec.encode(&wd_rows).unwrap();
-    assert_eq!(wd_non_null.anchor_mode(), AnchorMode::WholeDictionary);
-    let wd_expected: Vec<Option<&[u8]>> = wd_rows.iter().copied().map(Some).collect();
-    assert_hashes("WholeDictionary/u8/non-null", &wd_non_null, &wd_expected);
-
-    let wd_mask: Vec<bool> = (0..wd_rows.len()).map(|i| i % 17 != 0).collect();
-    let wd_validity = build_validity(&wd_mask);
-    let wd_nullable = codec
-        .encode_with(frse::EncodeInput::slices(&wd_rows).with_validity(&wd_validity))
-        .unwrap();
-    assert_eq!(wd_nullable.anchor_mode(), AnchorMode::WholeDictionary);
-    let wd_expected_null: Vec<Option<&[u8]>> = wd_rows
-        .iter()
-        .zip(&wd_mask)
-        .map(|(&r, &v)| v.then_some(r))
-        .collect();
-    assert_hashes(
-        "WholeDictionary/u8/nullable",
-        &wd_nullable,
-        &wd_expected_null,
-    );
-
-    // Multi-batch framed streaming (> 2048 rows and > 64 KiB raw bytes, triggering both the
-    // row-limit and byte-limit binary-search paths in `stream_batch_end`).
-    let framed_storage: Vec<Vec<u8>> = (0..2500usize)
-        .map(|i| {
-            format!(
-                "https://cdn.example.com/assets/2026/shard-{:02}/object-{i:06}-payload-data",
-                i % 16
-            )
-            .into_bytes()
-        })
-        .collect();
-    let framed_refs: Vec<&[u8]> = framed_storage.iter().map(Vec::as_slice).collect();
-    let framed_non_null = codec.encode(&framed_refs).unwrap();
-    assert_ne!(framed_non_null.anchor_mode(), AnchorMode::WholeDictionary);
-    let framed_expected: Vec<Option<&[u8]>> = framed_refs.iter().copied().map(Some).collect();
-    assert_hashes(
-        "Framed/multibatch/non-null",
-        &framed_non_null,
-        &framed_expected,
-    );
-
-    let framed_mask: Vec<bool> = (0..framed_refs.len()).map(|i| i % 19 != 0).collect();
-    let framed_validity = build_validity(&framed_mask);
-    let framed_nullable = codec
-        .encode_with(frse::EncodeInput::slices(&framed_refs).with_validity(&framed_validity))
-        .unwrap();
-    let framed_expected_null: Vec<Option<&[u8]>> = framed_refs
-        .iter()
-        .zip(&framed_mask)
-        .map(|(&r, &v)| v.then_some(r))
-        .collect();
-    assert_hashes(
-        "Framed/multibatch/nullable",
-        &framed_nullable,
-        &framed_expected_null,
-    );
 }
 
 /// `WholeDictionary` stores anchors in strictly sorted unsigned byte order, enabling exact
@@ -956,32 +795,38 @@ fn whole_dictionary_sorted_anchors_pruning_and_range_queries() {
     let block = FrseCodec::default()
         .encode_with(frse::EncodeInput::slices(&rows).with_validity(&validity))
         .unwrap();
-    assert_eq!(block.anchor_mode(), AnchorMode::WholeDictionary);
+    let page = block.as_page();
+    assert_eq!(page.anchor_mode(), AnchorMode::WholeDictionary);
 
     // Exported dictionary entries must be strictly ascending.
-    let export = block.as_whole_dictionary().unwrap();
+    let export = page.whole_dictionary().unwrap();
     let dictionary_count = export.dictionary_count();
+    let mut prev = Vec::new();
+    let mut cur = Vec::new();
+    export.dictionary_entry_into(0, &mut prev).unwrap();
     for idx in 1..dictionary_count {
-        assert!(
-            export.value(idx - 1).unwrap() < export.value(idx).unwrap(),
-            "dictionary not strictly sorted at {idx}"
-        );
+        export.dictionary_entry_into(idx, &mut cur).unwrap();
+        assert!(prev < cur, "dictionary not strictly sorted at {idx}");
+        std::mem::swap(&mut prev, &mut cur);
     }
 
-    // NULL placeholder anchor ("") must not leak into value_min().
-    assert_eq!(block.value_min(), Some(b"alpha".as_slice()));
-    assert_eq!(block.value_max(), Some(b"\xFF\xFF_high".as_slice()));
+    // NULL placeholder anchor ("") must not leak into compute_min_max().
+    assert_eq!(
+        page.compute_min_max(),
+        Some((b"alpha".to_vec(), b"\xFF\xFF_high".to_vec()))
+    );
 
     // Exact O(log D) dictionary pruning rejects missing values strictly between min and max.
-    assert!(!block.might_contain(b"charlie"));
-    assert!(!block.might_contain_prefix(b"ch"));
-    assert!(!block.might_contain_range(
+    let pruner = page.prune();
+    assert!(!pruner.might_contain(b"charlie"));
+    assert!(!pruner.might_contain_prefix(b"ch"));
+    assert!(!pruner.might_contain_range(
         Bound::Included(b"beta_after".as_slice()),
         Bound::Excluded(b"delta".as_slice()),
     ));
-    assert!(block.might_contain(b"delta"));
-    assert!(block.might_contain_prefix(b"\xFF\xFF"));
-    assert!(block.might_contain_range(
+    assert!(pruner.might_contain(b"delta"));
+    assert!(pruner.might_contain_prefix(b"\xFF\xFF"));
+    assert!(pruner.might_contain_range(
         Bound::Excluded(b"beta".as_slice()),
         Bound::Included(b"delta".as_slice()),
     ));
@@ -993,8 +838,7 @@ fn whole_dictionary_sorted_anchors_pruning_and_range_queries() {
         b"\xFF\xFF".as_slice(),
         b"missing".as_slice(),
     ] {
-        block
-            .filter()
+        page.filter()
             .starts_with(prefix, &mut bitmap)
             .expect("selection mask covers every row");
         for row_idx in 0..rows.len() {
@@ -1004,8 +848,7 @@ fn whole_dictionary_sorted_anchors_pruning_and_range_queries() {
             assert_eq!(got, want, "starts_with({prefix:?}) mismatch at {row_idx}");
         }
     }
-    block
-        .filter()
+    page.filter()
         .between(
             Bound::Excluded(b"beta".as_slice()),
             Bound::Included(b"zeta".as_slice()),
@@ -1021,7 +864,7 @@ fn whole_dictionary_sorted_anchors_pruning_and_range_queries() {
     }
 }
 
-type FilterCall = fn(&FrseBlock, Option<&[u64]>, &mut Vec<u64>) -> Result<(), FrseError>;
+type FilterCall = fn(FrsePage<'_>, Option<&[u64]>, &mut Vec<u64>) -> Result<(), FrseError>;
 
 /// A selection mask shorter than `ceil(num_rows / 64)` words used to deselect the missing rows
 /// silently. Every filter must reject it instead, and accept exact and longer masks.
@@ -1032,7 +875,8 @@ fn every_filter_rejects_a_selection_mask_shorter_than_the_block() {
         .collect();
     let rows: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
     let block = FrseCodec::default().encode(&rows).expect("encodable rows");
-    let filters: [(&str, FilterCall); 18] = [
+    let page = block.as_page();
+    let filters: [(&str, FilterCall); 17] = [
         ("eq", |b, m, o| filter_with_mask(b, m).eq(b"row-129", o)),
         ("ne", |b, m, o| filter_with_mask(b, m).ne(b"row-129", o)),
         ("in", |b, m, o| {
@@ -1059,23 +903,28 @@ fn every_filter_rejects_a_selection_mask_shorter_than_the_block() {
             filter_with_mask(b, m).contains(b"w-12", o)
         }),
         ("eq_ci", |b, m, o| {
-            filter_with_mask(b, m).eq_ignore_ascii_case(b"ROW-129", o)
+            filter_with_mask(b, m)
+                .ignore_ascii_case()
+                .eq(b"ROW-129", o)
         }),
         ("starts_with_ci", |b, m, o| {
-            filter_with_mask(b, m).starts_with_ignore_ascii_case(b"ROW-1", o)
+            filter_with_mask(b, m)
+                .ignore_ascii_case()
+                .starts_with(b"ROW-1", o)
         }),
         ("ends_with_ci", |b, m, o| {
-            filter_with_mask(b, m).ends_with_ignore_ascii_case(b"9", o)
+            filter_with_mask(b, m)
+                .ignore_ascii_case()
+                .ends_with(b"9", o)
         }),
         ("contains_ci", |b, m, o| {
-            filter_with_mask(b, m).contains_ignore_ascii_case(b"W-12", o)
+            filter_with_mask(b, m)
+                .ignore_ascii_case()
+                .contains(b"W-12", o)
         }),
         ("is_null", |b, m, o| filter_with_mask(b, m).is_null(o)),
         ("is_not_null", |b, m, o| {
             filter_with_mask(b, m).is_not_null(o)
-        }),
-        ("predicate", |b, m, o| {
-            filter_with_mask(b, m).predicate(|row| row.ends_with(b"9"), o)
         }),
     ];
     let short_mask = [u64::MAX; 2];
@@ -1084,20 +933,20 @@ fn every_filter_rejects_a_selection_mask_shorter_than_the_block() {
     for (name, filter) in filters {
         let mut output = Vec::new();
         assert_eq!(
-            filter(&block, Some(&short_mask), &mut output),
+            filter(page, Some(&short_mask), &mut output),
             Err(FrseError::BufferTooSmall { required: 3 }),
             "{name}"
         );
         let mut unmasked = Vec::new();
-        filter(&block, None, &mut unmasked).expect("no mask");
+        filter(page, None, &mut unmasked).expect("no mask");
         for mask in [&exact_mask[..], &long_mask[..]] {
-            filter(&block, Some(mask), &mut output).expect("mask covers every row");
+            filter(page, Some(mask), &mut output).expect("mask covers every row");
             assert_eq!(output, unmasked, "{name}");
         }
     }
 }
 
-fn encode_nullable_rows(codec: &FrseCodec, rows: &[Option<Vec<u8>>]) -> frse::FrseBlock {
+fn encode_nullable_rows(codec: &FrseCodec, rows: &[Option<Vec<u8>>]) -> FrseBuf<Vec<u8>> {
     let slices: Vec<&[u8]> = rows.iter().map(|r| r.as_deref().unwrap_or(&[])).collect();
     let mut val = vec![0u8; rows.len().div_ceil(8)];
     for (i, r) in rows.iter().enumerate() {
@@ -1134,13 +983,14 @@ fn compressed_prefix_suffix_paths_on_dirty_radix_and_prefix_symbol() {
     odd_sk[9] = None;
     odd_sk[128] = None;
     let odd_b = encode_nullable_rows(&codec, &odd_sk);
+    let odd_p = odd_b.as_page();
     assert_eq!(
-        (odd_b.anchor_mode(), odd_b.residual_mode()),
+        (odd_p.anchor_mode(), odd_p.residual_mode()),
         (AnchorMode::Direct, ResidualMode::SkeletonNibble16)
     );
     let o1 = odd_sk[1].as_deref().unwrap();
     for m in [None, Some(sparse.as_slice())] {
-        let f = filter_with_mask(&odd_b, m);
+        let f = filter_with_mask(odd_p, m);
         for p in [b"ID".as_slice(), &o1[..5], o1, b"ID_ERR", b"NOPE"] {
             f.starts_with(p, &mut bm).unwrap();
             assert_bitmap_masked(&odd_sk, m, &bm, |r| r.starts_with(p), "odd_sw");
@@ -1168,13 +1018,14 @@ fn compressed_prefix_suffix_paths_on_dirty_radix_and_prefix_symbol() {
     r64[3] = Some(b"***err***".to_vec());
     r64[11] = None;
     let r64_b = encode_nullable_rows(&codec, &r64);
+    let r64_p = r64_b.as_page();
     assert_eq!(
-        (r64_b.anchor_mode(), r64_b.residual_mode()),
+        (r64_p.anchor_mode(), r64_p.residual_mode()),
         (AnchorMode::Direct, ResidualMode::Radix64)
     );
     let rs = r64[5].as_deref().unwrap();
     for m in [None, Some(sparse.as_slice())] {
-        let f = filter_with_mask(&r64_b, m);
+        let f = filter_with_mask(r64_p, m);
         for s in [&rs[rs.len() - 1..], &rs[rs.len() - 5..], rs, b"***"] {
             f.ends_with(s, &mut bm).unwrap();
             assert_bitmap_masked(&r64, m, &bm, |r| r.ends_with(s), "r64_ew");
@@ -1203,17 +1054,18 @@ fn compressed_prefix_suffix_paths_on_dirty_radix_and_prefix_symbol() {
         .collect();
     psym[15] = None;
     let psym_b = encode_nullable_rows(&codec, &psym);
+    let psym_p = psym_b.as_page();
     assert!(matches!(
-        psym_b.anchor_mode(),
+        psym_p.anchor_mode(),
         AnchorMode::Stride8Prefix | AnchorMode::PrefixDictionary
     ));
-    assert_eq!(psym_b.residual_mode(), ResidualMode::Symbol);
+    assert_eq!(psym_p.residual_mode(), ResidualMode::Symbol);
     let (probe, pfx) = (
         psym[2].as_deref().unwrap(),
         b"https://tenant-00@api.example.com/v1/resource/x",
     );
     for m in [None, Some(sparse.as_slice())] {
-        let f = filter_with_mask(&psym_b, m);
+        let f = filter_with_mask(psym_p, m);
         for s in [
             b"us-east-3".as_slice(),
             b"resource/",
@@ -1252,14 +1104,14 @@ fn between_empty_lower_mask_and_symbol_contains_long_needle_sparse_mask() {
     rows[0] = None;
     rows[19] = None;
     let block = encode_nullable_rows(&codec, &rows);
+    let page = block.as_page();
     assert_eq!(
-        (block.anchor_mode(), block.residual_mode()),
+        (page.anchor_mode(), page.residual_mode()),
         (AnchorMode::Direct, ResidualMode::Symbol)
     );
 
     let mut bm = vec![u64::MAX; 10];
-    block
-        .filter()
+    page.filter()
         .between(
             Bound::Included(b"zzzz_above_all".as_slice()),
             Bound::Included(b"zzzz_upper".as_slice()),
@@ -1276,7 +1128,7 @@ fn between_empty_lower_mask_and_symbol_contains_long_needle_sparse_mask() {
         0xFF,
     ];
     for m in [None, Some(sparse.as_slice()), Some(dense.as_slice())] {
-        filter_with_mask(&block, m)
+        filter_with_mask(page, m)
             .contains(needle, &mut bm)
             .unwrap();
         assert_bitmap_masked(
@@ -1289,82 +1141,9 @@ fn between_empty_lower_mask_and_symbol_contains_long_needle_sparse_mask() {
     }
 }
 
-#[test]
-fn compare_rows_and_contains_empty_and_proper_prefix_edge_cases() {
-    let codec = FrseCodec::default();
-    let check_cmp = |blk: &frse::FrseBlock, rows: &[Option<Vec<u8>>], limit: u32, null_id: u32| {
-        for l in 0..limit {
-            for r in 0..limit {
-                let want = rows[l as usize]
-                    .as_ref()
-                    .zip(rows[r as usize].as_ref())
-                    .map(|(a, b)| a.cmp(b));
-                assert_eq!(blk.rows().compare(l, r).unwrap(), want);
-            }
-        }
-        assert_eq!(
-            blk.rows().compare(null_id, 999),
-            Err(FrseError::IdOutOfBounds { id: 999 })
-        );
-    };
-
-    // 1. Direct + Empty
-    let empty: Vec<Option<Vec<u8>>> = vec![Some(vec![]), None, Some(vec![]), Some(vec![])];
-    let eb = encode_nullable_rows(&codec, &empty);
-    assert_eq!(
-        (eb.anchor_mode(), eb.residual_mode()),
-        (AnchorMode::Direct, ResidualMode::Empty)
-    );
-    check_cmp(&eb, &empty, 4, 1);
-    assert!(!eb.rows().contains(0, b"a").unwrap() && eb.rows().contains(0, b"").unwrap());
-
-    // 2. Stride8Prefix with proper-prefix pairs
-    let mut s8: Vec<Option<Vec<u8>>> = Vec::new();
-    for g in 0..20 {
-        let base = format!("https://sorted-host-{g:02}.example.com/path/to/item/");
-        for t in [
-            "abca-anchor",
-            "abca",
-            "abcd",
-            "abc",
-            "ab",
-            "abz",
-            "abca-anchor",
-        ] {
-            s8.push(Some(format!("{base}{t}").into_bytes()));
-        }
-        s8.push((g != 0).then(|| format!("{base}abca-tail-{g}").into_bytes()));
-    }
-    let s8b = encode_nullable_rows(&codec, &s8);
-    assert_eq!(s8b.anchor_mode(), AnchorMode::Stride8Prefix);
-    check_cmp(&s8b, &s8, 16, 7);
-
-    // 3. PrefixDictionary with proper-prefix anchors
-    let pfxs = [
-        "https://api.service.example.com/",
-        "https://api.service.example.com/v1/",
-        "https://cdn.static.example.org/assets/",
-    ];
-    let mut pd: Vec<Option<Vec<u8>>> = (0..150)
-        .map(|i| {
-            let tail = match i {
-                2 => String::new(),
-                _ if i % 4 == 0 => format!("zzz-{i:04}"),
-                _ if i % 4 == 1 => format!("aaa-{i:04}"),
-                _ => format!("res-{i:04}-payload"),
-            };
-            Some(format!("{}{tail}", pfxs[(i * 7) % 3]).into_bytes())
-        })
-        .collect();
-    pd[6] = None;
-    let pdb = encode_nullable_rows(&codec, &pd);
-    assert_eq!(pdb.anchor_mode(), AnchorMode::PrefixDictionary);
-    check_cmp(&pdb, &pd, 20, 6);
-}
-
-fn assert_byte_lengths_match_scalar(block: &FrseBlock, label: &str) {
-    let row_count = block.row_count();
-    let rows = block.rows();
+fn assert_byte_lengths_match_scalar(page: FrsePage<'_>, label: &str) {
+    let row_count = page.row_count();
+    let rows = page.rows();
     let expected: Vec<u32> = (0..row_count).map(|r| rows.byte_len(r).unwrap()).collect();
 
     // Full-block `byte_lengths` with trailing sentinel preserved.
@@ -1421,9 +1200,10 @@ fn assert_byte_lengths_match_scalar(block: &FrseBlock, label: &str) {
 #[test]
 fn bulk_byte_lengths_match_scalar_across_all_block_layouts() {
     for (label, block, expected) in build_query_blocks() {
-        assert_byte_lengths_match_scalar(&block, label);
-        let mut out = vec![0u32; block.row_count() as usize];
-        block.rows().byte_lengths(&mut out).unwrap();
+        let page = block.as_page();
+        assert_byte_lengths_match_scalar(page, label);
+        let mut out = vec![0u32; page.row_count() as usize];
+        page.rows().byte_lengths(&mut out).unwrap();
         for (idx, (got, maybe_row)) in out.iter().zip(&expected).enumerate() {
             let want = maybe_row
                 .as_ref()
@@ -1487,8 +1267,9 @@ fn bulk_byte_lengths_whole_dictionary_constant_sparse_packed_and_nullable() {
     }
 
     let block_mixed = encode_nullable_rows(&codec, &rows_mixed);
-    assert_eq!(block_mixed.anchor_mode(), AnchorMode::WholeDictionary);
-    assert_byte_lengths_match_scalar(&block_mixed, "WholeDictionary mixed");
+    let page_mixed = block_mixed.as_page();
+    assert_eq!(page_mixed.anchor_mode(), AnchorMode::WholeDictionary);
+    assert_byte_lengths_match_scalar(page_mixed, "WholeDictionary mixed");
 
     // Exhaustive sub-range check inside Sparse group 1 & 2 (every interesting lane window).
     for range in [
@@ -1506,12 +1287,12 @@ fn bulk_byte_lengths_whole_dictionary_constant_sparse_packed_and_nullable() {
     ] {
         let len = (range.end - range.start) as usize;
         let mut buf = vec![0u32; len];
-        block_mixed
+        page_mixed
             .rows()
             .byte_lengths_range(range.clone(), &mut buf)
             .unwrap();
         for (i, r) in range.enumerate() {
-            assert_eq!(buf[i], block_mixed.rows().byte_len(r).unwrap());
+            assert_eq!(buf[i], page_mixed.rows().byte_len(r).unwrap());
         }
     }
 
@@ -1523,8 +1304,8 @@ fn bulk_byte_lengths_whole_dictionary_constant_sparse_packed_and_nullable() {
         .map(|i| vocab_u8[(i * 37 + 3) % vocab_u8.len()].as_slice())
         .collect();
     let block_u8 = codec.encode(&rows_u8).unwrap();
-    assert_eq!(block_u8.anchor_mode(), AnchorMode::WholeDictionary);
-    assert_byte_lengths_match_scalar(&block_u8, "WholeDictionary u8");
+    assert_eq!(block_u8.as_page().anchor_mode(), AnchorMode::WholeDictionary);
+    assert_byte_lengths_match_scalar(block_u8.as_page(), "WholeDictionary u8");
 
     // 3. WholeDictionary with bit_width == 9 (300 distinct values) and partial tail.
     let vocab_u9: Vec<Vec<u8>> = (0..300usize)
@@ -1534,8 +1315,8 @@ fn bulk_byte_lengths_whole_dictionary_constant_sparse_packed_and_nullable() {
         .map(|i| vocab_u9[(i * 53 + 7) % vocab_u9.len()].as_slice())
         .collect();
     let block_u9 = codec.encode(&rows_u9).unwrap();
-    assert_eq!(block_u9.anchor_mode(), AnchorMode::WholeDictionary);
-    assert_byte_lengths_match_scalar(&block_u9, "WholeDictionary u9");
+    assert_eq!(block_u9.as_page().anchor_mode(), AnchorMode::WholeDictionary);
+    assert_byte_lengths_match_scalar(block_u9.as_page(), "WholeDictionary u9");
 }
 
 #[test]
@@ -1543,7 +1324,8 @@ fn bulk_byte_lengths_error_cases_and_empty_block() {
     let codec = FrseCodec::default();
 
     // Empty block.
-    let empty = codec.encode(&[]).unwrap();
+    let empty_buf = codec.encode(&[]).unwrap();
+    let empty = empty_buf.as_page();
     assert_eq!(empty.rows().byte_lengths(&mut []), Ok(()));
     assert_eq!(empty.rows().byte_lengths_range(0..0, &mut []), Ok(()));
     assert_eq!(
@@ -1553,7 +1335,8 @@ fn bulk_byte_lengths_error_cases_and_empty_block() {
 
     // Non-empty block.
     let rows: Vec<&[u8]> = vec![b"alpha", b"beta", b"gamma", b"delta", b"epsilon"];
-    let block = codec.encode(&rows).unwrap();
+    let block_buf = codec.encode(&rows).unwrap();
+    let block = block_buf.as_page();
     assert_eq!(
         block.rows().byte_lengths(&mut [0u32; 4]),
         Err(FrseError::BufferTooSmall { required: 5 })
