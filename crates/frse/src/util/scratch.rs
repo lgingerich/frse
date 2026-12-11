@@ -122,18 +122,19 @@ mod tests {
     #[test]
     fn scratch_is_reused_and_reentrant_use_gets_its_own_buffer() {
         release_query_thread_scratch();
-        with_query_scratch(|scratch| &scratch.packed_needle, |buffer| {
-            buffer.reserve(1024);
-        });
+        with_query_scratch(
+            |scratch| &scratch.packed_needle,
+            |buffer| {
+                buffer.reserve(1024);
+            },
+        );
         let reused_capacity = with_query_scratch(
             |scratch| &scratch.packed_needle,
             |outer| {
                 let capacity = outer.capacity();
                 // A nested use of the same slot sees an empty buffer, not the outer one.
-                let nested_capacity = with_query_scratch(
-                    |scratch| &scratch.packed_needle,
-                    |inner| inner.capacity(),
-                );
+                let nested_capacity =
+                    with_query_scratch(|scratch| &scratch.packed_needle, |inner| inner.capacity());
                 assert_eq!(nested_capacity, 0);
                 capacity
             },

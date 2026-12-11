@@ -76,8 +76,10 @@ impl<'a> PageRows<'a> {
             ValidatedLayout::Framed {
                 header, row_lens, ..
             } => {
-                let lens =
-                    IndexedPackedU32::open_trusted(row_lens.slice(self.page.bytes), header.num_rows)?;
+                let lens = IndexedPackedU32::open_trusted(
+                    row_lens.slice(self.page.bytes),
+                    header.num_rows,
+                )?;
                 Ok(lens.value_at(row_id as usize))
             }
         }
@@ -114,23 +116,42 @@ impl<'a> PageRows<'a> {
             return Ok(());
         }
         match self.page.layout {
-            ValidatedLayout::WholeDictionary { header, symbol_table, anchors, ids, .. } => {
-                let anchor_view = self.page.open_anchors(header.anchor_encoding(), symbol_table, anchors)?;
+            ValidatedLayout::WholeDictionary {
+                header,
+                symbol_table,
+                anchors,
+                ids,
+                ..
+            } => {
+                let anchor_view =
+                    self.page
+                        .open_anchors(header.anchor_encoding(), symbol_table, anchors)?;
                 let ids_view = MiniBlockIdsView::open_trusted(
-                    ids.slice(self.page.bytes), header.num_rows, anchor_view.len(),
+                    ids.slice(self.page.bytes),
+                    header.num_rows,
+                    anchor_view.len(),
                 )?;
                 let mut dict_lens = Vec::new();
-                let use_table = anchor_view.as_flat().is_none() && len >= anchor_view.len() as usize;
+                let use_table =
+                    anchor_view.as_flat().is_none() && len >= anchor_view.len() as usize;
                 if use_table {
                     anchor_view.materialize_lens(&mut dict_lens);
                 }
-                let (mut row, end, mut out_pos) = (range.start as usize, range.end as usize, 0usize);
+                let (mut row, end, mut out_pos) =
+                    (range.start as usize, range.end as usize, 0usize);
                 let mut id_buf = [0u32; MINI_BLOCK_ROWS];
                 while row < end {
                     let (g, lane) = (row >> 6, row & 63);
                     let take = (ids_view.unpack_group(g, &mut id_buf) - lane).min(end - row);
-                    for (dst, &id) in output[out_pos..out_pos + take].iter_mut().zip(&id_buf[lane..lane + take]) {
-                        *dst = if use_table { dict_lens[id as usize] } else { anchor_view.entry_len(id) };
+                    for (dst, &id) in output[out_pos..out_pos + take]
+                        .iter_mut()
+                        .zip(&id_buf[lane..lane + take])
+                    {
+                        *dst = if use_table {
+                            dict_lens[id as usize]
+                        } else {
+                            anchor_view.entry_len(id)
+                        };
                     }
                     row += take;
                     out_pos += take;
@@ -139,21 +160,11 @@ impl<'a> PageRows<'a> {
             ValidatedLayout::Framed {
                 header, row_lens, ..
             } => {
-                let lens =
-                    IndexedPackedU32::open_trusted(row_lens.slice(self.page.bytes), header.num_rows)?;
-                let mut row = range.start as usize;
-                let end = range.end as usize;
-                let mut out_pos = 0usize;
-                let mut len_buf = [0u32; PACKED_GROUP_SIZE];
-                while row < end {
-                    let g = row >> 6;
-                    let lane = row & 63;
-                    let glen = lens.unpack_group(g, &mut len_buf);
-                    let take = (glen - lane).min(end - row);
-                    output[out_pos..out_pos + take].copy_from_slice(&len_buf[lane..lane + take]);
-                    row += take;
-                    out_pos += take;
-                }
+                let lens = IndexedPackedU32::open_trusted(
+                    row_lens.slice(self.page.bytes),
+                    header.num_rows,
+                )?;
+                unpack_packed_u32_range(&lens, range.start as usize..range.end as usize, output);
             }
         }
         Ok(())
@@ -199,8 +210,10 @@ impl<'a> PageRows<'a> {
                 residuals,
                 ..
             } => {
-                let lens =
-                    IndexedPackedU32::open_trusted(row_lens.slice(self.page.bytes), header.num_rows)?;
+                let lens = IndexedPackedU32::open_trusted(
+                    row_lens.slice(self.page.bytes),
+                    header.num_rows,
+                )?;
                 let rlen = lens.value_at(row_idx) as usize;
                 if rlen != needle.len() {
                     return Ok(false);
@@ -217,14 +230,7 @@ impl<'a> PageRows<'a> {
                 if remaining.is_empty() {
                     return Ok(true);
                 }
-                eq_framed_residual(
-                    self.page,
-                    row_id,
-                    lens,
-                    prefix_view,
-                    residuals,
-                    remaining,
-                )
+                eq_framed_residual(self.page, row_id, lens, prefix_view, residuals, remaining)
             }
         }
     }
@@ -366,4 +372,20 @@ fn eq_framed_radix(
             }
         }
     })
+}
+
+fn unpack_packed_u32_range(lens: &IndexedPackedU32<'_>, range: Range<usize>, output: &mut [u32]) {
+    let mut row = range.start;
+    let end = range.end;
+    let mut out_pos = 0usize;
+    let mut len_buf = [0u32; PACKED_GROUP_SIZE];
+    while row < end {
+        let g = row >> 6;
+        let lane = row & 63;
+        let glen = lens.unpack_group(g, &mut len_buf);
+        let take = (glen - lane).min(end - row);
+        output[out_pos..out_pos + take].copy_from_slice(&len_buf[lane..lane + take]);
+        row += take;
+        out_pos += take;
+    }
 }

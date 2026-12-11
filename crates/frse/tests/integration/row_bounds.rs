@@ -306,9 +306,7 @@ fn batch_calls_report_the_same_row_error_wrapped() {
             "{label}"
         );
         assert!(
-            page.decode()
-                .all_into(&mut bytes, &mut row_offsets)
-                .is_ok(),
+            page.decode().all_into(&mut bytes, &mut row_offsets).is_ok(),
             "{label}"
         );
     }

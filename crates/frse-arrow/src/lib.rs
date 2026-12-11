@@ -1148,8 +1148,7 @@ fn page_finish_selected_string_array(
     nulls: Option<NullBuffer>,
 ) -> Result<StringArray, FrseArrowError> {
     let whole_dict_utf8_checked = page.whole_dictionary().is_some_and(|wd| {
-        wd.dictionary_data()
-            .is_some_and(|d| data.len() > d.len())
+        wd.dictionary_data().is_some_and(|d| data.len() > d.len())
             && validate_utf8_whole_dict(&wd).is_ok()
     });
     if !whole_dict_utf8_checked {
@@ -1234,7 +1233,9 @@ fn page_dictionary_view_parts<const VALIDATE_UTF8: bool>(
         let mut any_out_of_line = false;
         for id in 0..dict_count {
             let start = wd.dictionary_offset(id).expect("flat dictionary offset");
-            let end = wd.dictionary_offset(id + 1).expect("flat dictionary offset");
+            let end = wd
+                .dictionary_offset(id + 1)
+                .expect("flat dictionary offset");
             views.push(encode_byte_view(dictionary_bytes, start..end));
             any_out_of_line |= (end - start) as usize > VIEW_INLINE_LEN_MAX;
         }
@@ -1360,15 +1361,14 @@ impl DictionaryIdSource for PageDictIdRange<'_> {
         dictionary_views: &[u128],
         raw_views: &mut Vec<u128>,
     ) -> Result<(), FrseArrowError> {
-        let ControlFlow::Continue(()) =
-            self.wd.try_for_each_id_chunk(self.range, |id_chunk| {
-                raw_views.extend(
-                    id_chunk
-                        .iter()
-                        .map(|&dictionary_id| dictionary_views[dictionary_id as usize]),
-                );
-                ControlFlow::<std::convert::Infallible>::Continue(())
-            })?;
+        let ControlFlow::Continue(()) = self.wd.try_for_each_id_chunk(self.range, |id_chunk| {
+            raw_views.extend(
+                id_chunk
+                    .iter()
+                    .map(|&dictionary_id| dictionary_views[dictionary_id as usize]),
+            );
+            ControlFlow::<std::convert::Infallible>::Continue(())
+        })?;
         Ok(())
     }
 }
@@ -1818,7 +1818,10 @@ mod tests {
         let bin_block = codec
             .encode_arrow(&BinaryArray::from(bin_vals.clone()))
             .unwrap();
-        assert_eq!(bin_block.as_page().anchor_mode(), AnchorMode::WholeDictionary);
+        assert_eq!(
+            bin_block.as_page().anchor_mode(),
+            AnchorMode::WholeDictionary
+        );
         assert!(
             bin_block
                 .to_binary_view_array()
@@ -1874,7 +1877,10 @@ mod tests {
         let dict_block = codec
             .encode_arrow(&StringArray::from(vec!["same_long_value"; 64]))
             .unwrap();
-        assert_eq!(dict_block.as_page().anchor_mode(), AnchorMode::WholeDictionary);
+        assert_eq!(
+            dict_block.as_page().anchor_mode(),
+            AnchorMode::WholeDictionary
+        );
         let err = dict_block
             .take_to_string_view_array(&[64])
             .expect_err("index at row_count must be rejected");
@@ -1905,7 +1911,10 @@ mod tests {
         let framed_block = codec
             .encode_arrow(&BinaryArray::from(vec![Some(invalid), None]))
             .unwrap();
-        assert_ne!(framed_block.as_page().anchor_mode(), AnchorMode::WholeDictionary);
+        assert_ne!(
+            framed_block.as_page().anchor_mode(),
+            AnchorMode::WholeDictionary
+        );
 
         for block in [&whole_dictionary_block, &framed_block] {
             let results = [
@@ -1959,7 +1968,10 @@ mod tests {
         let framed_b = codec
             .encode_arrow(&StringArray::from(framed_owned.clone()))
             .unwrap();
-        assert_ne!(framed_b.as_page().anchor_mode(), AnchorMode::WholeDictionary);
+        assert_ne!(
+            framed_b.as_page().anchor_mode(),
+            AnchorMode::WholeDictionary
+        );
         for (b, exp) in [(&dict_b, &dict_vals), (&framed_b, &framed_vals)] {
             let full = b.to_string_view_array().unwrap();
             assert_string_views_match(&full, exp);
@@ -1986,6 +1998,26 @@ mod tests {
         }
     }
 
+    fn assert_empty_selection_has_no_buffers(blk: &FrseBuf<Vec<u8>>) {
+        assert!(
+            blk.range_to_string_view_array(5..5)
+                .unwrap()
+                .data_buffers()
+                .is_empty()
+        );
+        assert!(
+            blk.take_to_string_view_array(&[])
+                .unwrap()
+                .data_buffers()
+                .is_empty()
+        );
+        let oob = blk.as_page().row_count();
+        assert!(matches!(
+            blk.take_to_string_view_array(&[0, oob]),
+            Err(FrseArrowError::Codec(FrseError::IdOutOfBounds { id })) if id == oob
+        ));
+    }
+
     /// Small `range` and `take` selections on a large `WholeDictionary` compact referenced bytes
     /// (or retain zero buffers when all selected rows fit inline) and check bounds.
     #[test]
@@ -2007,7 +2039,15 @@ mod tests {
             .encode_arrow(&StringArray::from(big_exp.clone()))
             .unwrap();
         assert_eq!(big_b.as_page().anchor_mode(), AnchorMode::WholeDictionary);
-        let full_dict_bytes = { let (mut d, mut o) = (Vec::new(), Vec::new()); big_b.as_page().whole_dictionary().unwrap().materialize_dict(&mut d, &mut o); d.len() };
+        let full_dict_bytes = {
+            let (mut d, mut o) = (Vec::new(), Vec::new());
+            big_b
+                .as_page()
+                .whole_dictionary()
+                .unwrap()
+                .materialize_dict(&mut d, &mut o);
+            d.len()
+        };
 
         let sr = big_b.range_to_string_view_array(0..6).unwrap();
         assert_string_views_match(&sr, &big_exp[0..6]);
@@ -2041,25 +2081,7 @@ mod tests {
                 .data_buffers()
                 .is_empty()
         );
-        assert!(
-            big_b
-                .range_to_string_view_array(5..5)
-                .unwrap()
-                .data_buffers()
-                .is_empty()
-        );
-        assert!(
-            big_b
-                .take_to_string_view_array(&[])
-                .unwrap()
-                .data_buffers()
-                .is_empty()
-        );
-        let oob = big_b.as_page().row_count();
-        assert!(matches!(
-            big_b.take_to_string_view_array(&[0, oob]),
-            Err(FrseArrowError::Codec(FrseError::IdOutOfBounds { id })) if id == oob
-        ));
+        assert_empty_selection_has_no_buffers(&big_b);
     }
 
     /// Non-nullable `WholeDictionary` and `Framed` range/take preserve `nulls() == None` & bounds.
@@ -2110,6 +2132,25 @@ mod tests {
         }
     }
 
+    fn assert_all_string_decoders_reject_invalid_utf8(b: &FrseBuf<Vec<u8>>) {
+        for r in [
+            b.to_string_array().map(|_| ()),
+            b.to_large_string_array().map(|_| ()),
+            b.to_string_view_array().map(|_| ()),
+            b.range_to_string_array(0..2).map(|_| ()),
+            b.range_to_string_view_array(0..2).map(|_| ()),
+            b.take_to_string_array(&[0, 1]).map(|_| ()),
+            b.take_to_string_view_array(&[0, 1]).map(|_| ()),
+            b.mask_to_string_array(&[0b11, 0]).map(|_| ()),
+            b.mask_to_string_view_array(&[0b11, 0]).map(|_| ()),
+        ] {
+            assert!(matches!(
+                r,
+                Err(FrseArrowError::Arrow(ArrowError::InvalidArgumentError(_)))
+            ));
+        }
+    }
+
     /// Single-pass UTF-8 validation accepts multibyte UTF-8 and rejects invalid UTF-8 and split
     /// multibyte codepoints across `WholeDictionary` (full & compacted) and `Framed` blocks.
     #[test]
@@ -2134,7 +2175,10 @@ mod tests {
             let b = codec
                 .encode_arrow(&StringArray::from(vals.clone()))
                 .unwrap();
-            assert_eq!(b.as_page().anchor_mode() == AnchorMode::WholeDictionary, is_dict);
+            assert_eq!(
+                b.as_page().anchor_mode() == AnchorMode::WholeDictionary,
+                is_dict
+            );
             assert_string_views_match(&b.to_string_view_array().unwrap(), vals);
             assert_string_views_match(&b.range_to_string_view_array(0..3).unwrap(), &vals[0..3]);
             assert_string_views_match(
@@ -2160,25 +2204,16 @@ mod tests {
         let split_dict = codec
             .encode_arrow(&BinaryArray::from(split_dict_rows))
             .unwrap();
-        assert_ne!(split_framed.as_page().anchor_mode(), AnchorMode::WholeDictionary);
-        assert_eq!(split_dict.as_page().anchor_mode(), AnchorMode::WholeDictionary);
+        assert_ne!(
+            split_framed.as_page().anchor_mode(),
+            AnchorMode::WholeDictionary
+        );
+        assert_eq!(
+            split_dict.as_page().anchor_mode(),
+            AnchorMode::WholeDictionary
+        );
         for b in [&split_framed, &split_dict] {
-            for r in [
-                b.to_string_array().map(|_| ()),
-                b.to_large_string_array().map(|_| ()),
-                b.to_string_view_array().map(|_| ()),
-                b.range_to_string_array(0..2).map(|_| ()),
-                b.range_to_string_view_array(0..2).map(|_| ()),
-                b.take_to_string_array(&[0, 1]).map(|_| ()),
-                b.take_to_string_view_array(&[0, 1]).map(|_| ()),
-                b.mask_to_string_array(&[0b11, 0]).map(|_| ()),
-                b.mask_to_string_view_array(&[0b11, 0]).map(|_| ()),
-            ] {
-                assert!(matches!(
-                    r,
-                    Err(FrseArrowError::Arrow(ArrowError::InvalidArgumentError(_)))
-                ));
-            }
+            assert_all_string_decoders_reject_invalid_utf8(b);
         }
     }
 
@@ -2204,7 +2239,10 @@ mod tests {
             })
             .collect();
         let ool_dict = codec.encode_arrow(&BinaryArray::from(ool_rows)).unwrap();
-        assert_eq!(ool_dict.as_page().anchor_mode(), AnchorMode::WholeDictionary);
+        assert_eq!(
+            ool_dict.as_page().anchor_mode(),
+            AnchorMode::WholeDictionary
+        );
         assert!(matches!(
             ool_dict.take_to_string_view_array(&[0, 1]),
             Err(FrseArrowError::Arrow(ArrowError::InvalidArgumentError(_)))
@@ -2217,7 +2255,11 @@ mod tests {
 
     fn verify_zero_payload_block(codec: &FrseCodec, arr: &StringArray, label: &str) {
         let encoded = codec.encode_arrow(arr).unwrap();
-        assert_eq!(encoded.as_page().anchor_mode(), AnchorMode::Direct, "{label}");
+        assert_eq!(
+            encoded.as_page().anchor_mode(),
+            AnchorMode::Direct,
+            "{label}"
+        );
         assert_eq!(
             encoded.as_page().residual_mode(),
             frse::ResidualMode::Empty,
@@ -2271,7 +2313,11 @@ mod tests {
         verify_zero_payload_block(&codec, &mixed_arr, "mixed_null_empty");
     }
 
-    fn verify_mask_parity_on_block(block: &FrseBuf<Vec<u8>>, expected: &[Option<&str>], mask: &[u64]) {
+    fn verify_mask_parity_on_block(
+        block: &FrseBuf<Vec<u8>>,
+        expected: &[Option<&str>],
+        mask: &[u64],
+    ) {
         let mut indices = Vec::new();
         for row in 0..expected.len() {
             if (mask[row / 64] >> (row % 64)) & 1 != 0 {
@@ -2343,8 +2389,14 @@ mod tests {
         let framed_block = codec
             .encode_arrow(&StringArray::from(framed_refs.clone()))
             .unwrap();
-        assert_eq!(dict_block.as_page().anchor_mode(), AnchorMode::WholeDictionary);
-        assert_ne!(framed_block.as_page().anchor_mode(), AnchorMode::WholeDictionary);
+        assert_eq!(
+            dict_block.as_page().anchor_mode(),
+            AnchorMode::WholeDictionary
+        );
+        assert_ne!(
+            framed_block.as_page().anchor_mode(),
+            AnchorMode::WholeDictionary
+        );
 
         // 4 words cover 197 rows (last word has 5 valid bits + 59 ignored tail bits).
         let masks: Vec<Vec<u64>> = vec![
@@ -2436,7 +2488,10 @@ mod tests {
                 .iter()
                 .eq(range_expected.iter().copied())
         );
-        assert_string_views_match(&page.range_to_string_view_array(7..53).unwrap(), range_expected);
+        assert_string_views_match(
+            &page.range_to_string_view_array(7..53).unwrap(),
+            range_expected,
+        );
 
         let take_indices = [99u32, 0, 2, 7, 2, 50];
         let take_expected: Vec<Option<&str>> = take_indices

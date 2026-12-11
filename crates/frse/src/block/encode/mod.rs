@@ -133,8 +133,7 @@ mod tests {
             ));
             let buf = codec.encode(&refs).expect("encode");
             assert_ne!(buf.as_page().anchor_mode(), AnchorMode::WholeDictionary);
-            let decoded =
-                FrsePage::open(buf.as_bytes(), &DecodeOptions::new()).expect("wire");
+            let decoded = FrsePage::open(buf.as_bytes(), &DecodeOptions::new()).expect("wire");
             let (mut bytes, mut offsets) = (Vec::new(), Vec::new());
             decoded.decode().all(&mut bytes, &mut offsets);
             for (i, &exp) in refs.iter().enumerate() {

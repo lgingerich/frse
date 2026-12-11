@@ -342,10 +342,7 @@ fn filter_eq_prefix_dict_and_direct_sym_early_verdicts() {
     let prefix_dict_refs: Vec<&[u8]> = prefix_dict_storage.iter().map(Vec::as_slice).collect();
     let prefix_dict_block = FrseCodec::default().encode(&prefix_dict_refs).unwrap();
     let prefix_dict_page = prefix_dict_block.as_page();
-    assert_eq!(
-        prefix_dict_page.anchor_mode(),
-        AnchorMode::PrefixDictionary
-    );
+    assert_eq!(prefix_dict_page.anchor_mode(), AnchorMode::PrefixDictionary);
 
     let mut bitmap = Vec::new();
     for probe in [

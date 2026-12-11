@@ -4,7 +4,7 @@ use std::fmt;
 use std::ops::Range;
 
 /// Errors returned by [`FrseCodec`](crate::FrseCodec) encoding, wire deserialization of a
-/// [`FrseBlock`](crate::FrseBlock) / [`FrseBlockRef`](crate::FrseBlockRef), or checked
+/// [`FrseBuf`](crate::FrseBuf) / [`FrsePage`](crate::FrsePage), or checked
 /// decode/query/index operations.
 ///
 /// New variants may be added in minor releases, so a `match` on this type needs a wildcard arm.

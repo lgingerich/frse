@@ -20,7 +20,7 @@ use super::{
 };
 use crate::block::anchor_view::{AnchorView, FlatAnchorView};
 use crate::block::layout::{
-    AnchorEncoding, PrefixLayout, ResidualLayout, SectionSpan, ValidatedLayout,
+    AnchorEncoding, BlockHeader, PrefixLayout, ResidualLayout, SectionSpan, ValidatedLayout,
 };
 use crate::block::query::{CompiledLikeMatcher, LikePattern, LikePreFilter};
 use crate::codecs::mini_block::MiniBlockIdsView;
@@ -356,7 +356,9 @@ fn invert_within_active(page: FrsePage<'_>, selection_mask: Option<&[u64]>, out:
 
 #[inline(always)]
 fn active_word(page: FrsePage<'_>, selection_mask: Option<&[u64]>, word_idx: usize) -> u64 {
-    let valid = page.page_validity().word(word_idx, page.row_count() as usize);
+    let valid = page
+        .page_validity()
+        .word(word_idx, page.row_count() as usize);
     selection_mask.map_or(valid, |m| m[word_idx] & valid)
 }
 
@@ -376,7 +378,10 @@ fn prepare_output(
     Ok(row_count > 0 && !page.all_null())
 }
 
-#[expect(clippy::too_many_arguments, reason = "internal WholeDictionary anchor filter")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal WholeDictionary anchor filter"
+)]
 fn filter_whole_dict_by_anchor_pred(
     page: FrsePage<'_>,
     encoding: AnchorEncoding,
@@ -392,8 +397,11 @@ fn filter_whole_dict_by_anchor_pred(
         anchors_span.slice(page.bytes),
         symbol_table.map(|s| s.slice(page.bytes)),
     )?;
-    let ids =
-        MiniBlockIdsView::open_trusted(ids_span.slice(page.bytes), page.row_count(), anchors.len())?;
+    let ids = MiniBlockIdsView::open_trusted(
+        ids_span.slice(page.bytes),
+        page.row_count(),
+        anchors.len(),
+    )?;
     let mut hit_bits = vec![0u64; bitmap_words(anchors.len() as usize)];
     let mut any_hit = false;
     anchors.for_each_entry(|id, entry| {
@@ -518,6 +526,35 @@ fn filter_framed_eq_empty(
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal whole-dictionary exact equality filter"
+)]
+fn filter_whole_dict_eq(
+    page: FrsePage<'_>,
+    header: BlockHeader,
+    symbol_table: Option<SectionSpan>,
+    anchors: SectionSpan,
+    ids: SectionSpan,
+    needle: &[u8],
+    selection_mask: Option<&[u64]>,
+    out: &mut [u64],
+) -> Result<(), FrseError> {
+    let anchor_view = page.open_anchors(header.anchor_encoding(), symbol_table, anchors)?;
+    let Ok(target_id) = anchor_view.binary_search(needle) else {
+        return Ok(());
+    };
+    let ids_view =
+        MiniBlockIdsView::open_trusted(ids.slice(page.bytes), header.num_rows, anchor_view.len())?;
+    let active = ActiveRows::new(selection_mask, page.validity_bitmap(), header.num_rows)?;
+    ids_view.filter_id_eq(target_id, active, out);
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "layout dispatcher across WholeDictionary and Framed residual paths"
+)]
 fn filter_eq_exact(
     page: FrsePage<'_>,
     needle: &[u8],
@@ -528,24 +565,35 @@ fn filter_eq_exact(
         return Ok(());
     }
     match page.layout {
-        ValidatedLayout::WholeDictionary { header, symbol_table, anchors, ids, .. } => {
-            let anchor_view = page.open_anchors(header.anchor_encoding(), symbol_table, anchors)?;
-            let Ok(target_id) = anchor_view.binary_search(needle) else {
-                return Ok(());
-            };
-            let ids_view =
-                MiniBlockIdsView::open_trusted(ids.slice(page.bytes), header.num_rows, anchor_view.len())?;
-            let active = ActiveRows::new(selection_mask, page.validity_bitmap(), header.num_rows)?;
-            ids_view.filter_id_eq(target_id, active, out);
-            Ok(())
-        }
-        ValidatedLayout::Framed { header, row_lens, .. } if needle.is_empty() => {
+        ValidatedLayout::WholeDictionary {
+            header,
+            symbol_table,
+            anchors,
+            ids,
+            ..
+        } => filter_whole_dict_eq(
+            page,
+            header,
+            symbol_table,
+            anchors,
+            ids,
+            needle,
+            selection_mask,
+            out,
+        ),
+        ValidatedLayout::Framed {
+            header, row_lens, ..
+        } if needle.is_empty() => {
             filter_framed_eq_empty(page, header.num_rows, row_lens, selection_mask, out)
         }
         ValidatedLayout::Framed {
             prefix: None,
             row_lens,
-            residuals: ResidualLayout::Symbol { symbol_table, payload },
+            residuals:
+                ResidualLayout::Symbol {
+                    symbol_table,
+                    payload,
+                },
             ..
         } => {
             let Ok(target_len) = u32::try_from(needle.len()) else {
@@ -579,14 +627,25 @@ fn filter_eq_exact(
                 },
             ..
         } if !matches!(prefix, Some(PrefixLayout::PrefixDictionary { .. })) => filter_eq_radix(
-            page, header.num_rows, prefix, row_lens, mode, meta, exceptions, payload, needle,
-            selection_mask, out,
+            page,
+            header.num_rows,
+            prefix,
+            row_lens,
+            mode,
+            meta,
+            exceptions,
+            payload,
+            needle,
+            selection_mask,
+            out,
         ),
-        ValidatedLayout::Framed { .. } => {
-            filter_framed_rows(page, selection_mask, out, Some(needle.len()..needle.len() + 1), |row| {
-                row == needle
-            })
-        }
+        ValidatedLayout::Framed { .. } => filter_framed_rows(
+            page,
+            selection_mask,
+            out,
+            Some(needle.len()..needle.len() + 1),
+            |row| row == needle,
+        ),
     }
 }
 
@@ -616,13 +675,19 @@ fn filter_eq_ci(
             out,
             |entry| entry.len() == needle.len() && ascii_eq_ignore_case(entry, needle),
         ),
-        ValidatedLayout::Framed { header, row_lens, .. } if needle.is_empty() => {
+        ValidatedLayout::Framed {
+            header, row_lens, ..
+        } if needle.is_empty() => {
             filter_framed_eq_empty(page, header.num_rows, row_lens, selection_mask, out)
         }
         ValidatedLayout::Framed {
             prefix: None,
             row_lens,
-            residuals: ResidualLayout::Symbol { symbol_table, payload },
+            residuals:
+                ResidualLayout::Symbol {
+                    symbol_table,
+                    payload,
+                },
             ..
         } => {
             let Ok(target_len) = u32::try_from(needle.len()) else {
@@ -643,11 +708,13 @@ fn filter_eq_ci(
                 |t, s, _, toks| symbol_early_exit_eq_ignore_ascii_case(t, s, toks, needle),
             )
         }
-        ValidatedLayout::Framed { .. } => {
-            filter_framed_rows(page, selection_mask, out, Some(needle.len()..needle.len() + 1), |row| {
-                ascii_eq_ignore_case(row, needle)
-            })
-        }
+        ValidatedLayout::Framed { .. } => filter_framed_rows(
+            page,
+            selection_mask,
+            out,
+            Some(needle.len()..needle.len() + 1),
+            |row| ascii_eq_ignore_case(row, needle),
+        ),
     }
 }
 
@@ -670,6 +737,46 @@ fn matches_bounds(slice: &[u8], lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> boo
         }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal whole-dictionary range filter"
+)]
+fn filter_whole_dict_between(
+    page: FrsePage<'_>,
+    header: BlockHeader,
+    symbol_table: Option<SectionSpan>,
+    anchors: SectionSpan,
+    ids: SectionSpan,
+    lower: Bound<&[u8]>,
+    upper: Bound<&[u8]>,
+    selection_mask: Option<&[u64]>,
+    out: &mut [u64],
+) -> Result<(), FrseError> {
+    let anchor_view = AnchorView::open_trusted(
+        header.anchor_encoding(),
+        anchors.slice(page.bytes),
+        symbol_table.map(|s| s.slice(page.bytes)),
+    )?;
+    let start = match lower {
+        Bound::Unbounded => 0,
+        Bound::Included(lo) => anchor_view.partition_point(|e| e < lo),
+        Bound::Excluded(lo) => anchor_view.partition_point(|e| e <= lo),
+    };
+    let end = match upper {
+        Bound::Unbounded => anchor_view.len(),
+        Bound::Included(hi) => anchor_view.partition_point(|e| e <= hi),
+        Bound::Excluded(hi) => anchor_view.partition_point(|e| e < hi),
+    };
+    if start >= end {
+        return Ok(());
+    }
+    let ids_view =
+        MiniBlockIdsView::open_trusted(ids.slice(page.bytes), header.num_rows, anchor_view.len())?;
+    let active = ActiveRows::new(selection_mask, page.validity_bitmap(), header.num_rows)?;
+    ids_view.filter_id_range(start..end, active, out);
+    Ok(())
+}
+
 fn filter_between(
     page: FrsePage<'_>,
     lower: Bound<&[u8]>,
@@ -677,7 +784,8 @@ fn filter_between(
     selection_mask: Option<&[u64]>,
     out: &mut Vec<u64>,
 ) -> Result<(), FrseError> {
-    if !prepare_output(page, selection_mask, out)? || !page.prune().might_contain_range(lower, upper)
+    if !prepare_output(page, selection_mask, out)?
+        || !page.prune().might_contain_range(lower, upper)
     {
         return Ok(());
     }
@@ -688,35 +796,25 @@ fn filter_between(
             anchors,
             ids,
             ..
-        } => {
-            let anchor_view = AnchorView::open_trusted(
-                header.anchor_encoding(),
-                anchors.slice(page.bytes),
-                symbol_table.map(|s| s.slice(page.bytes)),
-            )?;
-            let start = match lower {
-                Bound::Unbounded => 0,
-                Bound::Included(lo) => anchor_view.partition_point(|e| e < lo),
-                Bound::Excluded(lo) => anchor_view.partition_point(|e| e <= lo),
-            };
-            let end = match upper {
-                Bound::Unbounded => anchor_view.len(),
-                Bound::Included(hi) => anchor_view.partition_point(|e| e <= hi),
-                Bound::Excluded(hi) => anchor_view.partition_point(|e| e < hi),
-            };
-            if start >= end {
-                return Ok(());
-            }
-            let ids_view =
-                MiniBlockIdsView::open_trusted(ids.slice(page.bytes), header.num_rows, anchor_view.len())?;
-            let active = ActiveRows::new(selection_mask, page.validity_bitmap(), header.num_rows)?;
-            ids_view.filter_id_range(start..end, active, out);
-            Ok(())
-        }
+        } => filter_whole_dict_between(
+            page,
+            header,
+            symbol_table,
+            anchors,
+            ids,
+            lower,
+            upper,
+            selection_mask,
+            out,
+        ),
         ValidatedLayout::Framed {
             prefix: None,
             row_lens,
-            residuals: ResidualLayout::Symbol { symbol_table, payload },
+            residuals:
+                ResidualLayout::Symbol {
+                    symbol_table,
+                    payload,
+                },
             ..
         } => {
             let empty_matches = matches_bounds(b"", lower, upper);
@@ -753,14 +851,22 @@ fn symbol_matches_bounds(
 ) -> bool {
     let lo_ok = match lower {
         Bound::Unbounded => true,
-        Bound::Included(lo) => symbol_early_exit_compare(table, stream, toks.clone(), lo) != Ordering::Less,
-        Bound::Excluded(lo) => symbol_early_exit_compare(table, stream, toks.clone(), lo) == Ordering::Greater,
+        Bound::Included(lo) => {
+            symbol_early_exit_compare(table, stream, toks.clone(), lo) != Ordering::Less
+        }
+        Bound::Excluded(lo) => {
+            symbol_early_exit_compare(table, stream, toks.clone(), lo) == Ordering::Greater
+        }
     };
     lo_ok
         && match upper {
             Bound::Unbounded => true,
-            Bound::Included(hi) => symbol_early_exit_compare(table, stream, toks, hi) != Ordering::Greater,
-            Bound::Excluded(hi) => symbol_early_exit_compare(table, stream, toks, hi) == Ordering::Less,
+            Bound::Included(hi) => {
+                symbol_early_exit_compare(table, stream, toks, hi) != Ordering::Greater
+            }
+            Bound::Excluded(hi) => {
+                symbol_early_exit_compare(table, stream, toks, hi) == Ordering::Less
+            }
         }
 }
 
@@ -807,6 +913,43 @@ fn build_between_verdicts<'v>(
 // IN values
 // ================================================================================================
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal whole-dictionary exact IN-set filter"
+)]
+fn filter_whole_dict_in_exact(
+    page: FrsePage<'_>,
+    header: BlockHeader,
+    symbol_table: Option<SectionSpan>,
+    anchors: SectionSpan,
+    ids: SectionSpan,
+    needles: &[&[u8]],
+    selection_mask: Option<&[u64]>,
+    out: &mut [u64],
+) -> Result<(), FrseError> {
+    let anchor_view = page.open_anchors(header.anchor_encoding(), symbol_table, anchors)?;
+    let mut hit_bits = vec![0u64; bitmap_words(anchor_view.len() as usize)];
+    let mut any = false;
+    for &needle in needles {
+        if let Ok(id) = anchor_view.binary_search(needle) {
+            set_bit(&mut hit_bits, id as usize);
+            any = true;
+        }
+    }
+    if !any {
+        return Ok(());
+    }
+    let ids_view =
+        MiniBlockIdsView::open_trusted(ids.slice(page.bytes), header.num_rows, anchor_view.len())?;
+    let active = ActiveRows::new(selection_mask, page.validity_bitmap(), header.num_rows)?;
+    ids_view.filter_hit_set(&hit_bits, active, out);
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "layout dispatcher across WholeDictionary and Framed residual paths"
+)]
 fn filter_in_values(
     page: FrsePage<'_>,
     needles: &[&[u8]],
@@ -825,41 +968,60 @@ fn filter_in_values(
         };
     }
     match page.layout {
-        ValidatedLayout::WholeDictionary { header, symbol_table, anchors, ids, .. }
-            if !ignore_ascii_case =>
-        {
-            let anchor_view = page.open_anchors(header.anchor_encoding(), symbol_table, anchors)?;
-            let mut hit_bits = vec![0u64; bitmap_words(anchor_view.len() as usize)];
-            let mut any = false;
-            for &needle in needles {
-                if let Ok(id) = anchor_view.binary_search(needle) {
-                    set_bit(&mut hit_bits, id as usize);
-                    any = true;
-                }
-            }
-            if !any {
-                return Ok(());
-            }
-            let ids_view =
-                MiniBlockIdsView::open_trusted(ids.slice(page.bytes), header.num_rows, anchor_view.len())?;
-            let active = ActiveRows::new(selection_mask, page.validity_bitmap(), header.num_rows)?;
-            ids_view.filter_hit_set(&hit_bits, active, out);
-            Ok(())
-        }
-        ValidatedLayout::WholeDictionary { header, symbol_table, anchors, ids, .. } => {
-            filter_whole_dict_by_anchor_pred(
-                page, header.anchor_encoding(), symbol_table, anchors, ids, selection_mask, out,
-                |entry| needles.iter().any(|&n| entry.len() == n.len() && ascii_eq_ignore_case(entry, n)),
-            )
-        }
+        ValidatedLayout::WholeDictionary {
+            header,
+            symbol_table,
+            anchors,
+            ids,
+            ..
+        } if !ignore_ascii_case => filter_whole_dict_in_exact(
+            page,
+            header,
+            symbol_table,
+            anchors,
+            ids,
+            needles,
+            selection_mask,
+            out,
+        ),
+        ValidatedLayout::WholeDictionary {
+            header,
+            symbol_table,
+            anchors,
+            ids,
+            ..
+        } => filter_whole_dict_by_anchor_pred(
+            page,
+            header.anchor_encoding(),
+            symbol_table,
+            anchors,
+            ids,
+            selection_mask,
+            out,
+            |entry| {
+                needles
+                    .iter()
+                    .any(|&n| entry.len() == n.len() && ascii_eq_ignore_case(entry, n))
+            },
+        ),
         ValidatedLayout::Framed {
             prefix: None,
             row_lens,
-            residuals: ResidualLayout::Symbol { symbol_table, payload },
+            residuals:
+                ResidualLayout::Symbol {
+                    symbol_table,
+                    payload,
+                },
             ..
-        } if !ignore_ascii_case => {
-            filter_in_direct_symbol(page, row_lens, symbol_table, payload, needles, selection_mask, out)
-        }
+        } if !ignore_ascii_case => filter_in_direct_symbol(
+            page,
+            row_lens,
+            symbol_table,
+            payload,
+            needles,
+            selection_mask,
+            out,
+        ),
         ValidatedLayout::Framed { .. } => {
             let min_len = needles.iter().map(|n| n.len()).min().unwrap_or(0);
             let max_len = needles.iter().map(|n| n.len()).max().unwrap_or(0);
@@ -882,7 +1044,10 @@ fn filter_in_values(
     }
 }
 
-#[expect(clippy::too_many_arguments, reason = "internal Direct+Symbol IN helper")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal Direct+Symbol IN helper"
+)]
 fn filter_in_direct_symbol(
     page: FrsePage<'_>,
     row_lens: SectionSpan,
@@ -938,6 +1103,41 @@ fn filter_in_direct_symbol(
 // Prefix / Suffix (`starts_with`, `ends_with`)
 // ================================================================================================
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal whole-dictionary prefix filter"
+)]
+fn filter_whole_dict_starts_with_exact(
+    page: FrsePage<'_>,
+    header: BlockHeader,
+    symbol_table: Option<SectionSpan>,
+    anchors: SectionSpan,
+    ids: SectionSpan,
+    prefix: &[u8],
+    selection_mask: Option<&[u64]>,
+    out: &mut [u64],
+) -> Result<(), FrseError> {
+    let anchor_view = page.open_anchors(header.anchor_encoding(), symbol_table, anchors)?;
+    let mut upper_buf = Vec::new();
+    let start = anchor_view.partition_point(|e| e < prefix);
+    let end = match next_prefix_upper_bound(prefix, &mut upper_buf) {
+        Some(hi) => anchor_view.partition_point(|e| e < hi),
+        None => anchor_view.len(),
+    };
+    if start >= end {
+        return Ok(());
+    }
+    let ids_view =
+        MiniBlockIdsView::open_trusted(ids.slice(page.bytes), header.num_rows, anchor_view.len())?;
+    let active = ActiveRows::new(selection_mask, page.validity_bitmap(), header.num_rows)?;
+    ids_view.filter_id_range(start..end, active, out);
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "layout dispatcher across WholeDictionary and Framed residual paths"
+)]
 fn filter_starts_with(
     page: FrsePage<'_>,
     prefix: &[u8],
@@ -955,35 +1155,48 @@ fn filter_starts_with(
         return Ok(());
     }
     match page.layout {
-        ValidatedLayout::WholeDictionary { header, symbol_table, anchors, ids, .. }
-            if !ignore_ascii_case =>
-        {
-            let anchor_view = page.open_anchors(header.anchor_encoding(), symbol_table, anchors)?;
-            let mut upper_buf = Vec::new();
-            let start = anchor_view.partition_point(|e| e < prefix);
-            let end = match next_prefix_upper_bound(prefix, &mut upper_buf) {
-                Some(hi) => anchor_view.partition_point(|e| e < hi),
-                None => anchor_view.len(),
-            };
-            if start >= end {
-                return Ok(());
-            }
-            let ids_view =
-                MiniBlockIdsView::open_trusted(ids.slice(page.bytes), header.num_rows, anchor_view.len())?;
-            let active = ActiveRows::new(selection_mask, page.validity_bitmap(), header.num_rows)?;
-            ids_view.filter_id_range(start..end, active, out);
-            Ok(())
-        }
-        ValidatedLayout::WholeDictionary { header, symbol_table, anchors, ids, .. } => {
-            filter_whole_dict_by_anchor_pred(
-                page, header.anchor_encoding(), symbol_table, anchors, ids, selection_mask, out,
-                |entry| entry.len() >= prefix.len() && ascii_eq_ignore_case(&entry[..prefix.len()], prefix),
-            )
-        }
+        ValidatedLayout::WholeDictionary {
+            header,
+            symbol_table,
+            anchors,
+            ids,
+            ..
+        } if !ignore_ascii_case => filter_whole_dict_starts_with_exact(
+            page,
+            header,
+            symbol_table,
+            anchors,
+            ids,
+            prefix,
+            selection_mask,
+            out,
+        ),
+        ValidatedLayout::WholeDictionary {
+            header,
+            symbol_table,
+            anchors,
+            ids,
+            ..
+        } => filter_whole_dict_by_anchor_pred(
+            page,
+            header.anchor_encoding(),
+            symbol_table,
+            anchors,
+            ids,
+            selection_mask,
+            out,
+            |entry| {
+                entry.len() >= prefix.len() && ascii_eq_ignore_case(&entry[..prefix.len()], prefix)
+            },
+        ),
         ValidatedLayout::Framed {
             prefix: None,
             row_lens,
-            residuals: ResidualLayout::Symbol { symbol_table, payload },
+            residuals:
+                ResidualLayout::Symbol {
+                    symbol_table,
+                    payload,
+                },
             ..
         } => filter_starts_with_direct_symbol(
             page,
@@ -995,19 +1208,26 @@ fn filter_starts_with(
             selection_mask,
             out,
         ),
-        ValidatedLayout::Framed { .. } => {
-            filter_framed_rows(page, selection_mask, out, Some(prefix.len()..usize::MAX), |row| {
+        ValidatedLayout::Framed { .. } => filter_framed_rows(
+            page,
+            selection_mask,
+            out,
+            Some(prefix.len()..usize::MAX),
+            |row| {
                 if ignore_ascii_case {
                     ascii_eq_ignore_case(&row[..prefix.len()], prefix)
                 } else {
                     row.starts_with(prefix)
                 }
-            })
-        }
+            },
+        ),
     }
 }
 
-#[expect(clippy::too_many_arguments, reason = "internal Direct+Symbol starts_with helper")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal Direct+Symbol starts_with helper"
+)]
 fn filter_starts_with_direct_symbol(
     page: FrsePage<'_>,
     row_lens: SectionSpan,
@@ -1047,6 +1267,49 @@ fn filter_starts_with_direct_symbol(
     )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal direct-symbol suffix filter"
+)]
+fn filter_ends_with_direct_symbol(
+    page: FrsePage<'_>,
+    row_lens: SectionSpan,
+    symbol_table: SectionSpan,
+    payload: SectionSpan,
+    suffix: &[u8],
+    ignore_ascii_case: bool,
+    selection_mask: Option<&[u64]>,
+    out: &mut [u64],
+) -> Result<(), FrseError> {
+    let Ok(min_len) = u32::try_from(suffix.len()) else {
+        return Ok(());
+    };
+    scan_direct_symbol_verdicts(
+        page,
+        row_lens,
+        symbol_table,
+        payload,
+        selection_mask,
+        out,
+        TokenProbe::Last,
+        |t, v| {
+            if ignore_ascii_case {
+                let _ = t.build_suffix_ignore_ascii_case_verdicts(suffix, v);
+            } else {
+                let _ = t.build_suffix_verdicts(suffix, v);
+            }
+        },
+        |rlen| (rlen < min_len).then_some(false),
+        |t, s, _, toks| {
+            if ignore_ascii_case {
+                symbol_early_exit_ends_with_ignore_ascii_case(t, s, toks, suffix)
+            } else {
+                symbol_early_exit_ends_with(t, s, toks, suffix)
+            }
+        },
+    )
+}
+
 fn filter_ends_with(
     page: FrsePage<'_>,
     suffix: &[u8],
@@ -1061,62 +1324,61 @@ fn filter_ends_with(
         return filter_all_active_valid(page, selection_mask, out);
     }
     match page.layout {
-        ValidatedLayout::WholeDictionary { header, symbol_table, anchors, ids, .. } => {
-            filter_whole_dict_by_anchor_pred(
-                page, header.anchor_encoding(), symbol_table, anchors, ids, selection_mask, out,
-                |entry| {
-                    entry.len() >= suffix.len()
-                        && if ignore_ascii_case {
-                            ascii_eq_ignore_case(&entry[entry.len() - suffix.len()..], suffix)
-                        } else {
-                            entry.ends_with(suffix)
-                        }
-                },
-            )
-        }
+        ValidatedLayout::WholeDictionary {
+            header,
+            symbol_table,
+            anchors,
+            ids,
+            ..
+        } => filter_whole_dict_by_anchor_pred(
+            page,
+            header.anchor_encoding(),
+            symbol_table,
+            anchors,
+            ids,
+            selection_mask,
+            out,
+            |entry| {
+                entry.len() >= suffix.len()
+                    && if ignore_ascii_case {
+                        ascii_eq_ignore_case(&entry[entry.len() - suffix.len()..], suffix)
+                    } else {
+                        entry.ends_with(suffix)
+                    }
+            },
+        ),
         ValidatedLayout::Framed {
             prefix: None,
             row_lens,
-            residuals: ResidualLayout::Symbol { symbol_table, payload },
+            residuals:
+                ResidualLayout::Symbol {
+                    symbol_table,
+                    payload,
+                },
             ..
-        } => {
-            let Ok(min_len) = u32::try_from(suffix.len()) else {
-                return Ok(());
-            };
-            scan_direct_symbol_verdicts(
-                page,
-                row_lens,
-                symbol_table,
-                payload,
-                selection_mask,
-                out,
-                TokenProbe::Last,
-                |t, v| {
-                    if ignore_ascii_case {
-                        let _ = t.build_suffix_ignore_ascii_case_verdicts(suffix, v);
-                    } else {
-                        let _ = t.build_suffix_verdicts(suffix, v);
-                    }
-                },
-                |rlen| (rlen < min_len).then_some(false),
-                |t, s, _, toks| {
-                    if ignore_ascii_case {
-                        symbol_early_exit_ends_with_ignore_ascii_case(t, s, toks, suffix)
-                    } else {
-                        symbol_early_exit_ends_with(t, s, toks, suffix)
-                    }
-                },
-            )
-        }
-        ValidatedLayout::Framed { .. } => {
-            filter_framed_rows(page, selection_mask, out, Some(suffix.len()..usize::MAX), |row| {
+        } => filter_ends_with_direct_symbol(
+            page,
+            row_lens,
+            symbol_table,
+            payload,
+            suffix,
+            ignore_ascii_case,
+            selection_mask,
+            out,
+        ),
+        ValidatedLayout::Framed { .. } => filter_framed_rows(
+            page,
+            selection_mask,
+            out,
+            Some(suffix.len()..usize::MAX),
+            |row| {
                 if ignore_ascii_case {
                     ascii_eq_ignore_case(&row[row.len() - suffix.len()..], suffix)
                 } else {
                     row.ends_with(suffix)
                 }
-            })
-        }
+            },
+        ),
     }
 }
 
@@ -1124,6 +1386,52 @@ fn filter_ends_with(
 // Substring `contains` (with unified > 16B `NfaFilter` 16-byte prefilter!)
 // ================================================================================================
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal whole-dictionary substring filter"
+)]
+fn filter_whole_dict_contains(
+    page: FrsePage<'_>,
+    encoding: AnchorEncoding,
+    symbol_table: Option<SectionSpan>,
+    anchors: SectionSpan,
+    ids: SectionSpan,
+    needle: &[u8],
+    ignore_ascii_case: bool,
+    selection_mask: Option<&[u64]>,
+    out: &mut [u64],
+) -> Result<(), FrseError> {
+    if ignore_ascii_case {
+        let finder = PreparedSubstring::<true>::new(needle);
+        filter_whole_dict_by_anchor_pred(
+            page,
+            encoding,
+            symbol_table,
+            anchors,
+            ids,
+            selection_mask,
+            out,
+            |e| finder.contains(e),
+        )
+    } else {
+        let finder = PreparedSubstring::<false>::new(needle);
+        filter_whole_dict_by_anchor_pred(
+            page,
+            encoding,
+            symbol_table,
+            anchors,
+            ids,
+            selection_mask,
+            out,
+            |e| finder.contains(e),
+        )
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "layout dispatcher across WholeDictionary and Framed residual paths"
+)]
 fn filter_contains(
     page: FrsePage<'_>,
     needle: &[u8],
@@ -1141,29 +1449,44 @@ fn filter_contains(
         return Ok(());
     }
     match page.layout {
-        ValidatedLayout::WholeDictionary { header, symbol_table, anchors, ids, .. } => {
-            let enc = header.anchor_encoding();
-            if ignore_ascii_case {
-                let finder = PreparedSubstring::<true>::new(needle);
-                filter_whole_dict_by_anchor_pred(
-                    page, enc, symbol_table, anchors, ids, selection_mask, out, |e| finder.contains(e),
-                )
-            } else {
-                let finder = PreparedSubstring::<false>::new(needle);
-                filter_whole_dict_by_anchor_pred(
-                    page, enc, symbol_table, anchors, ids, selection_mask, out, |e| finder.contains(e),
-                )
-            }
-        }
+        ValidatedLayout::WholeDictionary {
+            header,
+            symbol_table,
+            anchors,
+            ids,
+            ..
+        } => filter_whole_dict_contains(
+            page,
+            header.anchor_encoding(),
+            symbol_table,
+            anchors,
+            ids,
+            needle,
+            ignore_ascii_case,
+            selection_mask,
+            out,
+        ),
         ValidatedLayout::Framed {
             header,
             prefix,
             row_lens,
-            residuals: ResidualLayout::Symbol { symbol_table, payload },
+            residuals:
+                ResidualLayout::Symbol {
+                    symbol_table,
+                    payload,
+                },
             ..
         } => filter_contains_symbol_nfa(
-            page, header.num_rows, prefix, row_lens, symbol_table, payload, needle,
-            ignore_ascii_case, selection_mask, out,
+            page,
+            header.num_rows,
+            prefix,
+            row_lens,
+            symbol_table,
+            payload,
+            needle,
+            ignore_ascii_case,
+            selection_mask,
+            out,
         ),
         ValidatedLayout::Framed {
             header,
@@ -1181,22 +1504,38 @@ fn filter_contains(
             && !matches!(prefix, Some(PrefixLayout::PrefixDictionary { .. })) =>
         {
             filter_contains_radix(
-                page, header.num_rows, prefix, row_lens, mode, meta, exceptions, payload, needle,
-                selection_mask, out,
+                page,
+                header.num_rows,
+                prefix,
+                row_lens,
+                mode,
+                meta,
+                exceptions,
+                payload,
+                needle,
+                selection_mask,
+                out,
+            )
+        }
+        ValidatedLayout::Framed { .. } if ignore_ascii_case => {
+            let finder = PreparedSubstring::<true>::new(needle);
+            filter_framed_rows(
+                page,
+                selection_mask,
+                out,
+                Some(needle.len()..usize::MAX),
+                |row| finder.contains(row),
             )
         }
         ValidatedLayout::Framed { .. } => {
-            if ignore_ascii_case {
-                let finder = PreparedSubstring::<true>::new(needle);
-                filter_framed_rows(page, selection_mask, out, Some(needle.len()..usize::MAX), |row| {
-                    finder.contains(row)
-                })
-            } else {
-                let finder = PreparedSubstring::<false>::new(needle);
-                filter_framed_rows(page, selection_mask, out, Some(needle.len()..usize::MAX), |row| {
-                    finder.contains(row)
-                })
-            }
+            let finder = PreparedSubstring::<false>::new(needle);
+            filter_framed_rows(
+                page,
+                selection_mask,
+                out,
+                Some(needle.len()..usize::MAX),
+                |row| finder.contains(row),
+            )
         }
     }
 }
@@ -1233,7 +1572,10 @@ impl<'a> NfaVerifyCtx<'a> {
         }
     }
 
-    #[expect(clippy::too_many_arguments, reason = "internal NFA row verification helper")]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal NFA row verification helper"
+    )]
     #[inline]
     fn check_row(
         &self,
@@ -1257,18 +1599,18 @@ impl<'a> NfaVerifyCtx<'a> {
             } else {
                 self.exact_win.as_ref().is_some_and(|w| w.contains(pfx))
             };
-            pfx_hit
-                || nfa.scan_tokens(table, stream, toks.clone(), nfa.eval_tail_state(pfx))
+            pfx_hit || nfa.scan_tokens(table, stream, toks.clone(), nfa.eval_tail_state(pfx))
         };
         if !candidate {
             return false;
         }
-        self.verify_candidate(
-            table, stream, row_id, rlen, plen, toks, pfx_cursor, row_buf,
-        )
+        self.verify_candidate(table, stream, row_id, rlen, plen, toks, pfx_cursor, row_buf)
     }
 
-    #[expect(clippy::too_many_arguments, reason = "internal NFA full-row verification helper")]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal NFA full-row verification helper"
+    )]
     #[inline]
     fn verify_candidate(
         &self,
@@ -1291,12 +1633,15 @@ impl<'a> NfaVerifyCtx<'a> {
             row_buf[..plen].copy_from_slice(pfx);
         }
         if rlen > plen {
-            let _ = table.decode_random_access_tokens::<true>(stream, toks, &mut row_buf[plen..rlen]);
+            let _ =
+                table.decode_random_access_tokens::<true>(stream, toks, &mut row_buf[plen..rlen]);
         }
         if self.ignore_ascii_case {
             self.ci_full.as_ref().is_some_and(|f| f.contains(row_buf))
         } else {
-            self.exact_full.as_ref().is_some_and(|f| f.contains(row_buf))
+            self.exact_full
+                .as_ref()
+                .is_some_and(|f| f.contains(row_buf))
         }
     }
 }
@@ -1384,7 +1729,10 @@ impl<'a> PrefixDictNfaCache<'a> {
         dirty
     }
 
-    #[expect(clippy::too_many_arguments, reason = "internal PrefixDict NFA row check helper")]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal PrefixDict NFA row check helper"
+    )]
     #[inline]
     fn check_row(
         &self,
@@ -1508,7 +1856,10 @@ fn filter_contains_symbol_nfa(
 
 /// Prescan a 64-row NFA group, returning `Some((remaining_active, dirty_rows, first_hit_token))`
 /// or `None` if the entire group is eliminated.
-#[expect(clippy::too_many_arguments, reason = "internal NFA group prescan helper")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal NFA group prescan helper"
+)]
 #[inline]
 fn prescan_nfa_group(
     can_prescan: bool,
@@ -1546,10 +1897,54 @@ fn prescan_nfa_group(
     (dirty_rows != 0).then_some((dirty_rows, dirty_rows, 0))
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal 64-row NFA group loop"
-)]
+#[expect(clippy::too_many_arguments, reason = "internal NFA lane verifier")]
+#[inline(always)]
+fn check_nfa_lane(
+    ctx: &NfaVerifyCtx<'_>,
+    prefix_dict: Option<&PrefixDictNfaCache<'_>>,
+    table: &SymbolTable,
+    nfa: &NfaFilter<'_>,
+    stream: &[u8],
+    row_id: usize,
+    rlen: usize,
+    plen: usize,
+    toks: Range<usize>,
+    first_hit_token: usize,
+    is_dirty: bool,
+    pfx_cursor: &mut PrefixCursor,
+    row_buf: &mut Vec<u8>,
+) -> bool {
+    if let Some(cache) = prefix_dict {
+        cache.check_row(
+            ctx,
+            table,
+            nfa,
+            stream,
+            row_id,
+            rlen,
+            toks,
+            first_hit_token,
+            is_dirty,
+            pfx_cursor,
+            row_buf,
+        )
+    } else {
+        ctx.check_row(
+            table,
+            nfa,
+            stream,
+            row_id,
+            rlen,
+            plen,
+            toks,
+            first_hit_token,
+            pfx_cursor,
+            row_buf,
+        )
+    }
+}
+
+#[expect(clippy::too_many_arguments, reason = "internal 64-row NFA group loop")]
 fn run_nfa_group_loop(
     page: FrsePage<'_>,
     table: &SymbolTable,
@@ -1578,7 +1973,8 @@ fn run_nfa_group_loop(
         let group_start = g * PACKED_GROUP_SIZE;
         let glen = lens.unpack_group(g, &mut rlen_buf);
         if need_plen_buf {
-            ctx.prefix_view.unpack_group_prefix_lens(g, glen, &mut plen_buf);
+            ctx.prefix_view
+                .unpack_group_prefix_lens(g, glen, &mut plen_buf);
         }
         let _ = sym_view.tok_counts.unpack_group(g, &mut tcnt_buf);
         let mut tok_offsets = [0usize; PACKED_GROUP_SIZE + 1];
@@ -1587,7 +1983,13 @@ fn run_nfa_group_loop(
             tok_offsets[i + 1] = tok_offsets[i] + tcnt_buf[i] as usize;
         }
         let Some((mut active, dirty_rows, first_hit_token)) = prescan_nfa_group(
-            can_prescan, prefix_dict, table, nfa, sym_view.stream, group_start, active,
+            can_prescan,
+            prefix_dict,
+            table,
+            nfa,
+            sym_view.stream,
+            group_start,
+            active,
             tok_offsets[0]..tok_offsets[glen],
         ) else {
             continue;
@@ -1599,22 +2001,26 @@ fn run_nfa_group_loop(
             if rlen_buf[lane] < min_row_len {
                 continue;
             }
-            let row_id = group_start + lane;
-            let rlen = rlen_buf[lane] as usize;
-            let toks = tok_offsets[lane]..tok_offsets[lane + 1];
-            let matched = if let Some(cache) = prefix_dict {
-                cache.check_row(
-                    ctx, table, nfa, sym_view.stream, row_id, rlen, toks, first_hit_token,
-                    ((dirty_rows >> lane) & 1) != 0, &mut pfx_cursor, &mut row_buf,
-                )
+            let plen = if ctx.is_direct {
+                0
             } else {
-                let plen = if ctx.is_direct { 0 } else { plen_buf[lane] as usize };
-                ctx.check_row(
-                    table, nfa, sym_view.stream, row_id, rlen, plen, toks, first_hit_token,
-                    &mut pfx_cursor, &mut row_buf,
-                )
+                plen_buf[lane] as usize
             };
-            if matched {
+            if check_nfa_lane(
+                ctx,
+                prefix_dict,
+                table,
+                nfa,
+                sym_view.stream,
+                group_start + lane,
+                rlen_buf[lane] as usize,
+                plen,
+                tok_offsets[lane]..tok_offsets[lane + 1],
+                first_hit_token,
+                ((dirty_rows >> lane) & 1) != 0,
+                &mut pfx_cursor,
+                &mut row_buf,
+            ) {
                 bits |= 1u64 << lane;
             }
         }
@@ -1650,9 +2056,13 @@ fn filter_like<const IGNORE_ASCII_CASE: bool>(
         LikePattern::Contains(lit) => {
             filter_contains(page, &lit, IGNORE_ASCII_CASE, selection_mask, out)
         }
-        LikePattern::Complex(prefilters) => {
-            filter_like_complex::<IGNORE_ASCII_CASE>(page, pattern, &prefilters, selection_mask, out)
-        }
+        LikePattern::Complex(prefilters) => filter_like_complex::<IGNORE_ASCII_CASE>(
+            page,
+            pattern,
+            &prefilters,
+            selection_mask,
+            out,
+        ),
     }
 }
 
@@ -1722,6 +2132,7 @@ fn filter_like_complex<const IGNORE_ASCII_CASE: bool>(
 // General Framed row scanner split by residual kind
 // ================================================================================================
 
+#[expect(clippy::too_many_lines, reason = "4-arm residual kind dispatcher")]
 fn filter_framed_rows(
     page: FrsePage<'_>,
     selection_mask: Option<&[u64]>,
@@ -1743,7 +2154,15 @@ fn filter_framed_rows(
     let prefix_view = FramedPrefixView::open_trusted(prefix, page.bytes, header.num_rows);
     match residuals {
         ResidualLayout::Empty => {
-            filter_framed_empty(page, lens, prefix_view, selection_mask, out, len_filter, pred);
+            filter_framed_empty(
+                page,
+                lens,
+                prefix_view,
+                selection_mask,
+                out,
+                len_filter,
+                pred,
+            );
             Ok(())
         }
         ResidualLayout::Raw { payload } => {
@@ -1970,7 +2389,8 @@ fn filter_framed_symbol(
                 } else {
                     let plen = plen_buf[lane] as usize;
                     if plen > 0 {
-                        let pfx = pfx_cursor.row_prefix(prefix_view, base + lane, plen, Some(table));
+                        let pfx =
+                            pfx_cursor.row_prefix(prefix_view, base + lane, plen, Some(table));
                         row_buf[..plen].copy_from_slice(pfx);
                     }
                     plen
@@ -2070,7 +2490,10 @@ fn filter_framed_radix(
     })
 }
 
-#[expect(clippy::too_many_arguments, reason = "internal radix row scratch decoder")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal radix row scratch decoder"
+)]
 fn decode_radix_row_into_buf(
     ctx: RadixGroupCtx<'_>,
     prefix_view: FramedPrefixView<'_>,
@@ -2453,19 +2876,41 @@ fn filter_contains_direct_radix(
         ParsedRadixMeta::Nibble16 { alphabet } => {
             if alphabet.covers(needle) {
                 filter_contains_direct_nibble16(
-                    page, ctx, lens, alphabet, needle, min_len, selection_mask, out,
+                    page,
+                    ctx,
+                    lens,
+                    alphabet,
+                    needle,
+                    min_len,
+                    selection_mask,
+                    out,
                 );
             }
         }
         ParsedRadixMeta::SkeletonNibble16 { alphabet, skeleton } => {
             filter_contains_direct_skeleton(
-                page, ctx, lens, alphabet, skeleton, needle, finder, selection_mask, out,
+                page,
+                ctx,
+                lens,
+                alphabet,
+                skeleton,
+                needle,
+                finder,
+                selection_mask,
+                out,
             );
         }
         ParsedRadixMeta::Radix64 { alphabet } => {
             if alphabet.covers(needle) {
                 filter_contains_direct_radix64(
-                    page, ctx, lens, alphabet, finder, min_len, selection_mask, out,
+                    page,
+                    ctx,
+                    lens,
+                    alphabet,
+                    finder,
+                    min_len,
+                    selection_mask,
+                    out,
                 );
             }
         }

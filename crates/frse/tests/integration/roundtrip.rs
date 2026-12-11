@@ -324,7 +324,10 @@ fn prefix_dict_and_radix64_workloads_roundtrip_and_queries() {
     let base64_refs: Vec<&[u8]> = base64_storage.iter().map(Vec::as_slice).collect();
     let radix64_block = FrseCodec::default().encode(&base64_refs).unwrap();
     assert_eq!(radix64_block.as_page().anchor_mode(), AnchorMode::Direct);
-    assert_eq!(radix64_block.as_page().residual_mode(), ResidualMode::Radix64);
+    assert_eq!(
+        radix64_block.as_page().residual_mode(),
+        ResidualMode::Radix64
+    );
     verify_block_roundtrip_and_queries(&radix64_block, &base64_refs);
 
     // 2. Unsorted multi-tenant ARN/URL column -> PrefixDictionary + Radix64 / Sym.
@@ -350,7 +353,10 @@ fn prefix_dict_and_radix64_workloads_roundtrip_and_queries() {
         .collect();
     let pdict_radix64_refs: Vec<&[u8]> = pdict_radix64_storage.iter().map(Vec::as_slice).collect();
     let pdict_block = FrseCodec::default().encode(&pdict_radix64_refs).unwrap();
-    assert_eq!(pdict_block.as_page().anchor_mode(), AnchorMode::PrefixDictionary);
+    assert_eq!(
+        pdict_block.as_page().anchor_mode(),
+        AnchorMode::PrefixDictionary
+    );
     verify_block_roundtrip_and_queries(&pdict_block, &pdict_radix64_refs);
 
     // 3. Unsorted long prefixes + natural-text suffixes -> PrefixDictionary + Symbol.
@@ -366,8 +372,14 @@ fn prefix_dict_and_radix64_workloads_roundtrip_and_queries() {
         .collect();
     let pdict_sym_refs: Vec<&[u8]> = pdict_sym_storage.iter().map(Vec::as_slice).collect();
     let pdict_sym_block = FrseCodec::default().encode(&pdict_sym_refs).unwrap();
-    assert_eq!(pdict_sym_block.as_page().anchor_mode(), AnchorMode::PrefixDictionary);
-    assert_eq!(pdict_sym_block.as_page().residual_mode(), ResidualMode::Symbol);
+    assert_eq!(
+        pdict_sym_block.as_page().anchor_mode(),
+        AnchorMode::PrefixDictionary
+    );
+    assert_eq!(
+        pdict_sym_block.as_page().residual_mode(),
+        ResidualMode::Symbol
+    );
     verify_block_roundtrip_and_queries(&pdict_sym_block, &pdict_sym_refs);
 }
 
@@ -543,7 +555,10 @@ fn dirty_radix_pfor_exceptions_roundtrip_and_queries() {
     let hex_refs: Vec<&[u8]> = hex_storage.iter().map(Vec::as_slice).collect();
     let nibble_block = FrseCodec::default().encode(&hex_refs).unwrap();
     assert_eq!(nibble_block.as_page().anchor_mode(), AnchorMode::Direct);
-    assert_eq!(nibble_block.as_page().residual_mode(), ResidualMode::Nibble16);
+    assert_eq!(
+        nibble_block.as_page().residual_mode(),
+        ResidualMode::Nibble16
+    );
     assert!(has_radix_exceptions(&nibble_block));
     assert_exception_queries(&nibble_block, &hex_refs, &hex_exceptions);
 
@@ -571,7 +586,10 @@ fn dirty_radix_pfor_exceptions_roundtrip_and_queries() {
     let radix64_refs: Vec<&[u8]> = radix64_storage.iter().map(Vec::as_slice).collect();
     let radix64_block = FrseCodec::default().encode(&radix64_refs).unwrap();
     assert_eq!(radix64_block.as_page().anchor_mode(), AnchorMode::Direct);
-    assert_eq!(radix64_block.as_page().residual_mode(), ResidualMode::Radix64);
+    assert_eq!(
+        radix64_block.as_page().residual_mode(),
+        ResidualMode::Radix64
+    );
     assert!(has_radix_exceptions(&radix64_block));
     assert_exception_queries(&radix64_block, &radix64_refs, &radix64_exceptions);
 }
@@ -656,7 +674,10 @@ fn decode_strategies_agree_across_row_count_thresholds() {
             saw_expected_mode |= block.as_page().anchor_mode() == expected_mode;
             let mut decoded_data = Vec::new();
             let mut offsets = Vec::new();
-            block.as_page().decode().all(&mut decoded_data, &mut offsets);
+            block
+                .as_page()
+                .decode()
+                .all(&mut decoded_data, &mut offsets);
             let mut row_buf = Vec::new();
             for (row_idx, &want) in (0u32..).zip(slice) {
                 let row = row_idx as usize;
@@ -775,8 +796,14 @@ fn continuous_u12_odd_and_even_token_parity_roundtrip_and_queries() {
     let stride8_block = FrseCodec::with_config(crate::test_config(4096, 5))
         .encode(&url_refs)
         .unwrap();
-    assert_eq!(stride8_block.as_page().anchor_mode(), AnchorMode::Stride8Prefix);
-    assert_eq!(stride8_block.as_page().residual_mode(), ResidualMode::Symbol);
+    assert_eq!(
+        stride8_block.as_page().anchor_mode(),
+        AnchorMode::Stride8Prefix
+    );
+    assert_eq!(
+        stride8_block.as_page().residual_mode(),
+        ResidualMode::Symbol
+    );
     assert_eq!(symbol_info(&stride8_block).1, SymbolWidth::U12);
     verify_block_roundtrip_and_queries(&stride8_block, &url_refs);
     let stride8_page = stride8_block.as_page();
@@ -883,7 +910,10 @@ fn prefix_sym_batched_oversized_and_varied_prefix_tiers_roundtrip() {
         .collect();
     let pdict_refs: Vec<&[u8]> = pdict_storage.iter().map(Vec::as_slice).collect();
     let pdict_block = FrseCodec::default().encode(&pdict_refs).unwrap();
-    assert_eq!(pdict_block.as_page().anchor_mode(), AnchorMode::PrefixDictionary);
+    assert_eq!(
+        pdict_block.as_page().anchor_mode(),
+        AnchorMode::PrefixDictionary
+    );
     assert_eq!(pdict_block.as_page().residual_mode(), ResidualMode::Symbol);
     verify_block_roundtrip_and_queries(&pdict_block, &pdict_refs);
 }
@@ -1048,7 +1078,10 @@ fn u8_fallback_matches_u8_native_without_u12_pool_fragmentation() {
     let default_block = FrseCodec::default().encode(&rows).unwrap();
     assert_eq!(u8_only.as_page().residual_mode(), ResidualMode::Symbol);
     assert_eq!(symbol_info(&u8_only).1, SymbolWidth::U8);
-    assert_eq!(default_block.as_page().residual_mode(), ResidualMode::Symbol);
+    assert_eq!(
+        default_block.as_page().residual_mode(),
+        ResidualMode::Symbol
+    );
     assert_eq!(symbol_info(&default_block).1, SymbolWidth::U8);
     // Allow at most 2% sampling difference (val split vs full train), never the ~6-10% penalty of
     // slicing a fragmented U12 pool.

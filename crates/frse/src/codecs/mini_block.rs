@@ -5,7 +5,9 @@ use std::cmp::Ordering;
 use std::ops::Range;
 
 use crate::errors::FrseError;
-use crate::util::bitmap::{ActiveRows, BITMAP_WORD_BITS, BYTE_BIT_MASK, BYTE_SHIFT, word_tail_mask};
+use crate::util::bitmap::{
+    ActiveRows, BITMAP_WORD_BITS, BYTE_BIT_MASK, BYTE_SHIFT, word_tail_mask,
+};
 use crate::util::{low_u32, narrow, shrink_if_oversized};
 
 /// Number of rows per [`MiniBlockIds`] group (`2^MINI_BLOCK_ROW_SHIFT == 64`).
@@ -250,7 +252,6 @@ impl MiniBlockIds {
         };
         (plans, use_sparse, packed_bytes)
     }
-
 }
 
 #[inline]
@@ -1416,8 +1417,7 @@ mod tests {
 
         let row_count = narrow(ids.len());
         let dict_u32 = narrow(dict_count);
-        let validated =
-            MiniBlockIdsView::validate(&wire, row_count, dict_u32).expect("validate");
+        let validated = MiniBlockIdsView::validate(&wire, row_count, dict_u32).expect("validate");
         let trusted =
             MiniBlockIdsView::open_trusted(&wire, row_count, dict_u32).expect("open_trusted");
 

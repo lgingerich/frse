@@ -237,7 +237,8 @@ fn run_queries() {
             (raw_bytes as f64 * iters as f64) / start.elapsed().as_secs_f64() / 1e9
         };
 
-        let mut bench_query = |query_fn: &dyn Fn(&FrseBuf<Vec<u8>>, &mut Vec<u64>)| -> f64 {
+        type OwnedFrseBuf = FrseBuf<Vec<u8>>;
+        let mut bench_query = |query_fn: &dyn Fn(&OwnedFrseBuf, &mut Vec<u64>)| -> f64 {
             let mut iters = 0usize;
             let start = Instant::now();
             while iters < 5 || start.elapsed().as_secs_f64() < 0.04 {

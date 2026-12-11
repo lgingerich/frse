@@ -173,7 +173,10 @@ impl SymbolTable {
 
     /// Deserialize and validate a dictionary from `reader` in-place, reusing `self`'s `lens_pad`
     /// and `table16` buffers (zero heap allocation after warmup).
-    pub(crate) fn reload_from_wire(&mut self, reader: &mut WireReader<'_>) -> Result<(), FrseError> {
+    pub(crate) fn reload_from_wire(
+        &mut self,
+        reader: &mut WireReader<'_>,
+    ) -> Result<(), FrseError> {
         let Some(WireSlices {
             width,
             len_max,

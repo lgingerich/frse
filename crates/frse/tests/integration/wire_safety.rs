@@ -65,7 +65,10 @@ fn sample_wires(rows_per_block: usize) -> Vec<(String, Vec<u8>)> {
         .collect();
     let base64_refs: Vec<&[u8]> = base64_storage.iter().map(Vec::as_slice).collect();
     let radix64_block = FrseCodec::default().encode(&base64_refs).unwrap();
-    assert_eq!(radix64_block.as_page().residual_mode(), ResidualMode::Radix64);
+    assert_eq!(
+        radix64_block.as_page().residual_mode(),
+        ResidualMode::Radix64
+    );
     wires.push(("Direct/Radix64".to_string(), radix64_block.into_inner()));
 
     // Dirty SkeletonNibble16 (UUIDs with "N/A" and "" exceptions).
@@ -409,7 +412,11 @@ fn checksum_detects_single_bit_corruption() {
     assert_ne!(read_flags(wire) & FLAG_HAS_CHECKSUM, 0);
     let require_crc = DecodeOptions::new().with_require_checksum(true);
     assert!(FrsePage::open(wire, &require_crc).is_ok());
-    assert!(FrsePage::open_trusted(wire).and_then(|p| p.verify_checksum()).is_ok());
+    assert!(
+        FrsePage::open_trusted(wire)
+            .and_then(|p| p.verify_checksum())
+            .is_ok()
+    );
 
     for pos in (0..wire.len()).step_by(7) {
         let mut corrupted = wire.to_vec();
@@ -618,7 +625,10 @@ fn ext_all_ascii_roundtrip_and_corrupt_wire_rejection() {
     let ascii_wd = FrseCodec::with_config(CodecConfig::default().with_checksum(true))
         .encode(&ascii_wd_rows)
         .unwrap();
-    assert_eq!(ascii_wd.as_page().anchor_mode(), AnchorMode::WholeDictionary);
+    assert_eq!(
+        ascii_wd.as_page().anchor_mode(),
+        AnchorMode::WholeDictionary
+    );
     check_roundtrip(&ascii_wd, true);
 
     let ascii_framed_owned: Vec<String> = (0..128)

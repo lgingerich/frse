@@ -12,6 +12,7 @@ use super::{
     RadixPayloadView, RawPayloadView, SymbolPayloadView, compute_radix_group_spans,
     with_optional_page_symbol_table, with_page_radix_exceptions, with_page_symbol_table,
 };
+use crate::ResidualMode;
 use crate::block::anchor_view::{AnchorView, FlatAnchorView};
 use crate::block::layout::{
     AnchorEncoding, PrefixLayout, ResidualLayout, SectionSpan, ValidatedLayout,
@@ -177,7 +178,12 @@ impl<'a> PageDecoder<'a> {
         output: &mut Vec<u8>,
         row_offsets: &mut Vec<u32>,
     ) -> Result<(), FrseError> {
-        self.mask_range(0..self.page.row_count(), selection_mask, output, row_offsets)
+        self.mask_range(
+            0..self.page.row_count(),
+            selection_mask,
+            output,
+            row_offsets,
+        )
     }
 
     /// Gather-decode all rows within `range` selected by a range-relative 64-bit LSB-first
@@ -480,9 +486,11 @@ impl<'a> PageDecoder<'a> {
             ValidatedLayout::Framed {
                 header, row_lens, ..
             } => {
-                let row_lens =
-                    IndexedPackedU32::open_trusted(row_lens.slice(self.page.bytes), header.num_rows)
-                        .expect("trusted row_lens");
+                let row_lens = IndexedPackedU32::open_trusted(
+                    row_lens.slice(self.page.bytes),
+                    header.num_rows,
+                )
+                .expect("trusted row_lens");
                 (row_lens.offset_at(range.end as usize) - row_lens.offset_at(range.start as usize))
                     as usize
             }
@@ -581,9 +589,11 @@ impl<'a> PageDecoder<'a> {
                 if res_target.is_empty() {
                     return;
                 }
-                let row_lens =
-                    IndexedPackedU32::open_trusted(row_lens.slice(self.page.bytes), header.num_rows)
-                        .expect("trusted row_lens");
+                let row_lens = IndexedPackedU32::open_trusted(
+                    row_lens.slice(self.page.bytes),
+                    header.num_rows,
+                )
+                .expect("trusted row_lens");
                 decode_valid_framed_residual(
                     self.page,
                     row_id,
@@ -619,9 +629,8 @@ fn decode_valid_framed_residual(
             symbol_table,
             payload,
         } => {
-            let sym_view =
-                SymbolPayloadView::open_trusted(payload.slice(page.bytes), num_rows)
-                    .expect("trusted symbol payload");
+            let sym_view = SymbolPayloadView::open_trusted(payload.slice(page.bytes), num_rows)
+                .expect("trusted symbol payload");
             let tok_start = sym_view.tok_counts.offset_at(row_id) as usize;
             let tok_len = sym_view.tok_counts.value_at(row_id) as usize;
             with_page_symbol_table(symbol_table.slice(page.bytes), |table| {
@@ -638,7 +647,15 @@ fn decode_valid_framed_residual(
             exceptions,
             payload,
         } => decode_valid_radix_row(
-            page, row_id, row_lens, prefix_view, mode, meta, exceptions, payload, res_target,
+            page,
+            row_id,
+            row_lens,
+            prefix_view,
+            mode,
+            meta,
+            exceptions,
+            payload,
+            res_target,
         ),
     }
 }
@@ -716,12 +733,9 @@ fn decode_whole_dictionary_range(
         symbol_table.map(|s| s.slice(page.bytes)),
     )
     .expect("trusted anchors");
-    let ids = MiniBlockIdsView::open_trusted(
-        ids_span.slice(page.bytes),
-        page.row_count(),
-        anchors.len(),
-    )
-    .expect("trusted ids");
+    let ids =
+        MiniBlockIdsView::open_trusted(ids_span.slice(page.bytes), page.row_count(), anchors.len())
+            .expect("trusted ids");
     if let Some(flat) = anchors.as_flat() {
         return match flat.fast_copy_width() {
             16 => decode_whole_dictionary_range_width::<16>(flat, ids, range, output, row_offsets),
@@ -845,13 +859,22 @@ fn decode_framed_range(
 
     match residuals {
         ResidualLayout::Empty => Ok(decode_empty_residual_range(
-            row_lens, prefix_view, range_usize, output, row_offsets,
+            row_lens,
+            prefix_view,
+            range_usize,
+            output,
+            row_offsets,
         )),
         ResidualLayout::Raw { payload } => {
             let raw_view =
                 RawPayloadView::open_trusted(prefix_view, payload.slice(page.bytes), num_rows)?;
             Ok(decode_prefixed_raw_range(
-                raw_view, row_lens, prefix_view, range_usize, output, row_offsets,
+                raw_view,
+                row_lens,
+                prefix_view,
+                range_usize,
+                output,
+                row_offsets,
             ))
         }
         ResidualLayout::Symbol {
@@ -860,8 +883,13 @@ fn decode_framed_range(
         } => {
             let sym_view = SymbolPayloadView::open_trusted(payload.slice(page.bytes), num_rows)?;
             Ok(decode_symbol_range(
-                symbol_table.slice(page.bytes), sym_view, row_lens, prefix_view, range_usize,
-                output, row_offsets,
+                symbol_table.slice(page.bytes),
+                sym_view,
+                row_lens,
+                prefix_view,
+                range_usize,
+                output,
+                row_offsets,
             ))
         }
         ResidualLayout::Radix {
@@ -869,27 +897,57 @@ fn decode_framed_range(
             meta,
             exceptions,
             payload,
-        } => {
-            let parsed_meta = ParsedRadixMeta::parse(mode, meta.slice(page.bytes))?;
-            let radix_view = RadixPayloadView::open_trusted(payload.slice(page.bytes), num_rows)?;
-            with_page_radix_exceptions(exceptions, page.bytes, num_rows as usize, |exc| {
-                decode_radix_range(
-                    RadixGroupCtx {
-                        radix_view,
-                        meta: &parsed_meta,
-                        exceptions: exc,
-                        validity: page.page_validity(),
-                        row_count: num_rows as usize,
-                    },
-                    row_lens,
-                    prefix_view,
-                    range_usize,
-                    output,
-                    row_offsets,
-                )
-            })
-        }
+        } => decode_framed_radix_range(
+            page,
+            num_rows,
+            mode,
+            meta,
+            exceptions,
+            payload,
+            row_lens,
+            prefix_view,
+            range_usize,
+            output,
+            row_offsets,
+        ),
     }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal framed radix range decoder sharing layout parts"
+)]
+fn decode_framed_radix_range(
+    page: FrsePage<'_>,
+    num_rows: u32,
+    mode: ResidualMode,
+    meta: SectionSpan,
+    exceptions: Option<SectionSpan>,
+    payload: SectionSpan,
+    row_lens: IndexedPackedU32<'_>,
+    prefix_view: FramedPrefixView<'_>,
+    range: Range<usize>,
+    output: &mut [u8],
+    row_offsets: &mut [u32],
+) -> Result<u32, FrseError> {
+    let parsed_meta = ParsedRadixMeta::parse(mode, meta.slice(page.bytes))?;
+    let radix_view = RadixPayloadView::open_trusted(payload.slice(page.bytes), num_rows)?;
+    with_page_radix_exceptions(exceptions, page.bytes, num_rows as usize, |exc| {
+        decode_radix_range(
+            RadixGroupCtx {
+                radix_view,
+                meta: &parsed_meta,
+                exceptions: exc,
+                validity: page.page_validity(),
+                row_count: num_rows as usize,
+            },
+            row_lens,
+            prefix_view,
+            range,
+            output,
+            row_offsets,
+        )
+    })
 }
 
 fn decode_empty_residual_range(
@@ -1432,7 +1490,8 @@ fn decode_indices_whole_dict(
                 cached_group = g;
             }
             let dict_id = id_buf[row_idx & 63] as usize;
-            let entry = &dict_data[dict_offsets[dict_id] as usize..dict_offsets[dict_id + 1] as usize];
+            let entry =
+                &dict_data[dict_offsets[dict_id] as usize..dict_offsets[dict_id + 1] as usize];
             let next = checked_next_offset(output.len(), entry.len())?;
             output.extend_from_slice(entry);
             row_offsets.push(next);
@@ -1481,8 +1540,17 @@ fn decode_indices_framed(
             decode_indices_empty(validity, lens, prefix_view, row_ids, output, row_offsets)
         }
         ResidualLayout::Raw { payload } => {
-            let raw_view = RawPayloadView::open_trusted(prefix_view, payload.slice(bytes), num_rows)?;
-            decode_indices_raw(validity, lens, prefix_view, raw_view, row_ids, output, row_offsets)
+            let raw_view =
+                RawPayloadView::open_trusted(prefix_view, payload.slice(bytes), num_rows)?;
+            decode_indices_raw(
+                validity,
+                lens,
+                prefix_view,
+                raw_view,
+                row_ids,
+                output,
+                row_offsets,
+            )
         }
         ResidualLayout::Symbol {
             symbol_table,
@@ -1565,9 +1633,12 @@ fn decode_indices_empty(
             let plen = rlen_buf[row_idx & 63] as usize;
             let next = checked_next_offset(output.len(), plen)?;
             if plen > 0 {
-                output.extend_from_slice(
-                    pfx_cursor.row_prefix(prefix_view, row_idx, plen, sym_table),
-                );
+                output.extend_from_slice(pfx_cursor.row_prefix(
+                    prefix_view,
+                    row_idx,
+                    plen,
+                    sym_table,
+                ));
             }
             row_offsets.push(next);
         }
@@ -1623,9 +1694,12 @@ fn decode_indices_raw(
             let res_len = rlen - plen;
             let next = checked_next_offset(output.len(), rlen)?;
             if plen > 0 {
-                output.extend_from_slice(
-                    pfx_cursor.row_prefix(prefix_view, row_idx, plen, sym_table),
-                );
+                output.extend_from_slice(pfx_cursor.row_prefix(
+                    prefix_view,
+                    row_idx,
+                    plen,
+                    sym_table,
+                ));
             }
             if res_len > 0 {
                 let off = raw_offs[lane];
@@ -1703,8 +1777,12 @@ fn decode_indices_symbol(
         let lane = row_idx & 63;
         let plen = plen_buf[lane] as usize;
         if plen > 0 {
-            output[start..start + plen]
-                .copy_from_slice(pfx_cursor.row_prefix(prefix_view, row_idx, plen, Some(table)));
+            output[start..start + plen].copy_from_slice(pfx_cursor.row_prefix(
+                prefix_view,
+                row_idx,
+                plen,
+                Some(table),
+            ));
         }
         if end - start > plen {
             let _ = table.decode_random_access_tokens::<true>(
@@ -1756,9 +1834,12 @@ fn decode_indices_radix(
                 let base = output.len();
                 output.resize(base + rlen, 0);
                 if plen > 0 {
-                    output[base..base + plen].copy_from_slice(
-                        pfx_cursor.row_prefix(prefix_view, row_idx, plen, sym_table),
-                    );
+                    output[base..base + plen].copy_from_slice(pfx_cursor.row_prefix(
+                        prefix_view,
+                        row_idx,
+                        plen,
+                        sym_table,
+                    ));
                 }
                 if rlen > plen {
                     let (pstart, pend) = spans[lane];

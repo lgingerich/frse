@@ -139,10 +139,7 @@ enum IndexedMode<'a> {
     Empty,
     Constant(u32),
     SingleGroup(&'a [u8]),
-    Indexed {
-        dir: &'a [u8],
-        payload: &'a [u8],
-    },
+    Indexed { dir: &'a [u8], payload: &'a [u8] },
 }
 
 /// Zero-copy borrowed view over an [`IndexedPackedU32`] wire section (`O(1)` open, `Copy`, zero
@@ -394,10 +391,7 @@ fn open_constant_mode<'a>(bytes: &'a [u8]) -> Result<IndexedMode<'a>, FrseError>
 }
 
 #[inline(always)]
-fn open_single_group_mode<'a>(
-    bytes: &'a [u8],
-    count: u32,
-) -> Result<IndexedMode<'a>, FrseError> {
+fn open_single_group_mode<'a>(bytes: &'a [u8], count: u32) -> Result<IndexedMode<'a>, FrseError> {
     if (count as usize) > PACKED_GROUP_SIZE {
         return Err(FrseError::CorruptBlock {
             detail: "indexed packed u32 single-group mode exceeds 64 elements",

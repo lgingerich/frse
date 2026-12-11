@@ -267,11 +267,7 @@ fn filter_rates(blocks: &[FrseBuf<Vec<u8>>], probes: &Probes, raw_gb: f64) -> [f
     let (lower, upper) = (probes.between.0.as_slice(), probes.between.1.as_slice());
     [
         filter_rate(blocks, raw_gb, |block, output| {
-            block
-                .as_page()
-                .filter()
-                .eq(&probes.eq, output)
-                .expect(MASK);
+            block.as_page().filter().eq(&probes.eq, output).expect(MASK);
         }),
         filter_rate(blocks, raw_gb, |block, output| {
             block

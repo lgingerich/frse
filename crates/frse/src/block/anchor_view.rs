@@ -66,7 +66,10 @@ pub(crate) fn write_flat_anchors(anchors: &[&[u8]], out: &mut Vec<u8>) {
 /// # Panics
 /// Panics if `offsets` is empty, `offsets[0] != 0`, or `offsets.len() - 1 > u32::MAX`.
 pub(crate) fn write_flat_anchors_from_offsets(offsets: &[u32], data: &[u8], out: &mut Vec<u8>) {
-    assert!(!offsets.is_empty(), "offsets must contain at least offsets[0]");
+    assert!(
+        !offsets.is_empty(),
+        "offsets must contain at least offsets[0]"
+    );
     assert_eq!(offsets[0], 0, "flat anchor offsets must start at 0");
     let count = u32::try_from(offsets.len() - 1).expect("anchor count fits in u32");
     let total_bytes = *offsets.last().expect("non-empty offsets") as usize;
@@ -87,7 +90,10 @@ pub(crate) fn write_flat_anchors_from_offsets(offsets: &[u32], data: &[u8], out:
 /// # Panics
 /// Panics if `offsets` is empty, `offsets[0] != 0`, or total encoded bytes exceed `u32::MAX`.
 pub(crate) fn build_front_coded16_groups(offsets: &[u32], data: &[u8]) -> (Vec<u32>, Vec<u8>) {
-    assert!(!offsets.is_empty(), "offsets must contain at least offsets[0]");
+    assert!(
+        !offsets.is_empty(),
+        "offsets must contain at least offsets[0]"
+    );
     assert_eq!(offsets[0], 0, "anchor offsets must start at 0");
     let n_anchors = offsets.len() - 1;
     let n_groups = n_anchors.div_ceil(FRONT_CODE_GROUP_SIZE);
@@ -486,9 +492,14 @@ impl<'a> AnchorView<'a> {
     #[inline(always)]
     #[must_use]
     pub const fn group_size(&self) -> u32 {
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "FRONT_CODE_GROUP_SIZE is 16, which always fits in u32"
+        )]
+        const FC_GROUP_SIZE_U32: u32 = FRONT_CODE_GROUP_SIZE as u32;
         match *self {
             Self::Flat(_) | Self::SymbolFlat(_) => 1,
-            Self::FrontCoded16(_) | Self::FrontCodedSymbol16(_) => FRONT_CODE_GROUP_SIZE as u32,
+            Self::FrontCoded16(_) | Self::FrontCodedSymbol16(_) => FC_GROUP_SIZE_U32,
         }
     }
 
@@ -582,11 +593,12 @@ impl<'a> FlatAnchorView<'a> {
                 .ok_or(FrseError::CorruptBlock {
                     detail: "anchor offset table byte length overflow",
                 })?;
-        let bytes_start = size_of::<u32>()
-            .checked_add(offsets_bytes)
-            .ok_or(FrseError::CorruptBlock {
-                detail: "anchor section offset overflow",
-            })?;
+        let bytes_start =
+            size_of::<u32>()
+                .checked_add(offsets_bytes)
+                .ok_or(FrseError::CorruptBlock {
+                    detail: "anchor section offset overflow",
+                })?;
         if section.len() < bytes_start {
             return Err(FrseError::Truncated {
                 expected: bytes_start as u64,
@@ -763,24 +775,15 @@ impl<'a> FlatAnchorView<'a> {
         let len_usize = len as usize;
         let pos = write_offset as usize;
         match WIDTH {
-            16 if len_usize <= 16
-                && start + 16 <= self.bytes.len()
-                && pos + 16 <= target.len() =>
-            {
+            16 if len_usize <= 16 && start + 16 <= self.bytes.len() && pos + 16 <= target.len() => {
                 u8x16::from_slice(simd, &self.bytes[start..start + 16])
                     .store_slice(&mut target[pos..pos + 16]);
             }
-            32 if len_usize <= 32
-                && start + 32 <= self.bytes.len()
-                && pos + 32 <= target.len() =>
-            {
+            32 if len_usize <= 32 && start + 32 <= self.bytes.len() && pos + 32 <= target.len() => {
                 u8x32::from_slice(simd, &self.bytes[start..start + 32])
                     .store_slice(&mut target[pos..pos + 32]);
             }
-            64 if len_usize <= 64
-                && start + 64 <= self.bytes.len()
-                && pos + 64 <= target.len() =>
-            {
+            64 if len_usize <= 64 && start + 64 <= self.bytes.len() && pos + 64 <= target.len() => {
                 u8x32::from_slice(simd, &self.bytes[start..start + 32])
                     .store_slice(&mut target[pos..pos + 32]);
                 if len_usize > 32 {
@@ -789,8 +792,7 @@ impl<'a> FlatAnchorView<'a> {
                 }
             }
             _ => {
-                target[pos..pos + len_usize]
-                    .copy_from_slice(&self.bytes[start..start + len_usize]);
+                target[pos..pos + len_usize].copy_from_slice(&self.bytes[start..start + len_usize]);
             }
         }
         write_offset + narrow::<u32, _>(len_usize)
@@ -1092,11 +1094,12 @@ impl<'a> FrontCoded16AnchorView<'a> {
                 .ok_or(FrseError::CorruptBlock {
                     detail: "FrontCoded16 group offset table overflow",
                 })?;
-        let payload_start = size_of::<u32>()
-            .checked_add(offsets_bytes)
-            .ok_or(FrseError::CorruptBlock {
-                detail: "FrontCoded16 payload offset overflow",
-            })?;
+        let payload_start =
+            size_of::<u32>()
+                .checked_add(offsets_bytes)
+                .ok_or(FrseError::CorruptBlock {
+                    detail: "FrontCoded16 payload offset overflow",
+                })?;
         if section.len() < payload_start {
             return Err(FrseError::Truncated {
                 expected: payload_start as u64,
@@ -1290,7 +1293,8 @@ impl<'a> FrontCoded16AnchorView<'a> {
     fn materialize_all_into(&self, data: &mut Vec<u8>, offsets: &mut Vec<u32>) {
         data.reserve(self.payload.len().saturating_mul(2));
         for g in 0..self.n_groups {
-            let _ = fc_group_materialize_into(self.group_slice(g), self.group_len(g), data, offsets);
+            let _ =
+                fc_group_materialize_into(self.group_slice(g), self.group_len(g), data, offsets);
         }
     }
 
@@ -1340,8 +1344,7 @@ impl<'a> SymbolFlatAnchorView<'a> {
                 actual: section.len() as u64,
             });
         }
-        let tok_counts =
-            IndexedPackedU32::open_trusted(&section[header_len..stream_start], count)?;
+        let tok_counts = IndexedPackedU32::open_trusted(&section[header_len..stream_start], count)?;
         Ok(Self {
             count,
             tok_counts,
@@ -1378,11 +1381,8 @@ impl<'a> SymbolFlatAnchorView<'a> {
                 actual: section.len() as u64,
             });
         }
-        let (tok_counts, total_tokens) = IndexedPackedU32::validate(
-            &section[header_len..stream_start],
-            count,
-            u32::MAX,
-        )?;
+        let (tok_counts, total_tokens) =
+            IndexedPackedU32::validate(&section[header_len..stream_start], count, u32::MAX)?;
         let stream = &section[stream_start..];
         let expected_stream_bytes = sym_table.checked_payload_byte_len(total_tokens as usize)?;
         if stream.len() != expected_stream_bytes {
@@ -1580,7 +1580,12 @@ impl<'a> SymbolFlatAnchorView<'a> {
 
     fn materialize_lens(&self, lens: &mut Vec<u32>) {
         with_page_symbol_table(self.symbol_table_wire, |table| {
-            table.compute_entry_lens::<false>(self.tok_counts, self.count as usize, self.stream, lens);
+            table.compute_entry_lens::<false>(
+                self.tok_counts,
+                self.count as usize,
+                self.stream,
+                lens,
+            );
         });
     }
 }
@@ -1682,11 +1687,12 @@ impl<'a> FrontCodedSymbol16AnchorView<'a> {
                 .ok_or(FrseError::CorruptBlock {
                     detail: "FrontCodedSymbol16 group token offset table overflow",
                 })?;
-        let stream_start = FC_SYM16_HEADER_BYTES
-            .checked_add(offsets_bytes)
-            .ok_or(FrseError::CorruptBlock {
-                detail: "FrontCodedSymbol16 stream offset overflow",
-            })?;
+        let stream_start =
+            FC_SYM16_HEADER_BYTES
+                .checked_add(offsets_bytes)
+                .ok_or(FrseError::CorruptBlock {
+                    detail: "FrontCodedSymbol16 stream offset overflow",
+                })?;
         if section.len() < stream_start {
             return Err(FrseError::Truncated {
                 expected: stream_start as u64,
@@ -1704,22 +1710,15 @@ impl<'a> FrontCodedSymbol16AnchorView<'a> {
         })
     }
 
-    pub(crate) fn validate(
-        section: &'a [u8],
-        symbol_table_wire: &'a [u8],
-        sym_table: &SymbolTable,
-        require_sorted: bool,
-        check_ascii: bool,
-    ) -> Result<Self, FrseError> {
-        let view = Self::open_trusted(section, symbol_table_wire)?;
-        if view.group_tok_offset(0) != 0 {
+    fn validate_token_stream(&self, sym_table: &SymbolTable) -> Result<(), FrseError> {
+        if self.group_tok_offset(0) != 0 {
             return Err(FrseError::CorruptBlock {
                 detail: "FrontCodedSymbol16 first group token offset must be 0",
             });
         }
         let mut prev_tok = 0u32;
-        for g in 0..view.n_groups {
-            let next_tok = view.group_tok_offset(g + 1);
+        for g in 0..self.n_groups {
+            let next_tok = self.group_tok_offset(g + 1);
             if next_tok < prev_tok {
                 return Err(FrseError::CorruptBlock {
                     detail: "FrontCodedSymbol16 group token offsets are not monotonic",
@@ -1729,7 +1728,7 @@ impl<'a> FrontCodedSymbol16AnchorView<'a> {
         }
         let total_tokens = prev_tok;
         let expected_stream_bytes = sym_table.checked_payload_byte_len(total_tokens as usize)?;
-        if view.stream.len() != expected_stream_bytes {
+        if self.stream.len() != expected_stream_bytes {
             return Err(FrseError::CorruptBlock {
                 detail: "FrontCodedSymbol16 stream byte length does not match total token count",
             });
@@ -1741,14 +1740,24 @@ impl<'a> FrontCodedSymbol16AnchorView<'a> {
         }
         if sym_table.width() == SymbolWidth::U12
             && (total_tokens & 1) == 1
-            && (view.stream[view.stream.len() - 1] >> 4) != 0
+            && (self.stream[self.stream.len() - 1] >> 4) != 0
         {
             return Err(FrseError::CorruptBlock {
                 detail: "non-zero padding nibble after trailing U12 FrontCodedSymbol16 code",
             });
         }
+        sym_table.validate_all_stream_codes(self.stream, total_tokens as usize, None)
+    }
 
-        sym_table.validate_all_stream_codes(view.stream, total_tokens as usize, None)?;
+    pub(crate) fn validate(
+        section: &'a [u8],
+        symbol_table_wire: &'a [u8],
+        sym_table: &SymbolTable,
+        require_sorted: bool,
+        check_ascii: bool,
+    ) -> Result<Self, FrseError> {
+        let view = Self::open_trusted(section, symbol_table_wire)?;
+        view.validate_token_stream(sym_table)?;
         let fc_check_ascii = check_ascii && !sym_table.all_phrases_ascii();
         let mut group_buf = Vec::new();
         let mut has_prev = false;
@@ -1762,9 +1771,7 @@ impl<'a> FrontCodedSymbol16AnchorView<'a> {
         dispatch!(Level::new(), simd => {
             for g in 0..view.n_groups {
                 view.decode_group_into_simd(simd, sym_table, g, &mut group_buf);
-                let q = if view.n_groups < 4 {
-                    0
-                } else if g < g1 {
+                let q = if view.n_groups < 4 || g < g1 {
                     0
                 } else if g < g2 {
                     1
@@ -2177,22 +2184,28 @@ mod tests {
 
         let mut flat_wire = Vec::new();
         write_flat_anchors_from_offsets(&offsets, &data, &mut flat_wire);
-        let flat = AnchorView::validate(AnchorEncoding::Flat, &flat_wire, None, true, true)
-            .expect("flat");
+        let flat =
+            AnchorView::validate(AnchorEncoding::Flat, &flat_wire, None, true, true).expect("flat");
 
         let (fc_offsets, fc_payload) = build_front_coded16_groups(&offsets, &data);
         let mut fc_wire = Vec::new();
-        write_front_coded16_from_groups(narrow(entries.len()), &fc_offsets, &fc_payload, &mut fc_wire);
-        let fc =
-            AnchorView::validate(AnchorEncoding::FrontCoded16, &fc_wire, None, true, true)
-                .expect("fc16");
+        write_front_coded16_from_groups(
+            narrow(entries.len()),
+            &fc_offsets,
+            &fc_payload,
+            &mut fc_wire,
+        );
+        let fc = AnchorView::validate(AnchorEncoding::FrontCoded16, &fc_wire, None, true, true)
+            .expect("fc16");
 
         let flat_rows = FlatRows::new_at(&data, &offsets, None, 0).expect("flat_rows");
         let empty: &[&[u8]] = &[];
         let choice = select_symbol_table(&flat_rows, &empty, &cfg);
         let mut tok_offsets = Vec::new();
         let mut sym_stream = Vec::new();
-        choice.encoder().encode_rows_uniform(&flat_rows, &mut tok_offsets, &mut sym_stream);
+        choice
+            .encoder()
+            .encode_rows_uniform(&flat_rows, &mut tok_offsets, &mut sym_stream);
         let mut sym_table_wire = Vec::new();
         choice.symbol_table().write_wire(&mut sym_table_wire);
         let mut sym_flat_wire = Vec::new();
@@ -2210,7 +2223,9 @@ mod tests {
         let fc_choice = select_symbol_table(&fc_rows, &empty, &cfg);
         let mut fc_tok_offsets = Vec::new();
         let mut fc_sym_stream = Vec::new();
-        fc_choice.encoder().encode_rows_uniform(&fc_rows, &mut fc_tok_offsets, &mut fc_sym_stream);
+        fc_choice
+            .encoder()
+            .encode_rows_uniform(&fc_rows, &mut fc_tok_offsets, &mut fc_sym_stream);
         let mut fc_sym_table_wire = Vec::new();
         fc_choice.symbol_table().write_wire(&mut fc_sym_table_wire);
         let mut fc_sym_wire = Vec::new();
@@ -2409,6 +2424,36 @@ mod tests {
         }
     }
 
+    fn assert_anchor_view_parity(
+        view: AnchorView<'_>,
+        entries: &[&[u8]],
+        data: &[u8],
+        offsets: &[u32],
+    ) {
+        let mut mat_data = Vec::new();
+        let mut mat_offsets = Vec::new();
+        view.materialize_all(&mut mat_data, &mut mat_offsets);
+        assert_eq!(mat_data, data);
+        assert_eq!(mat_offsets, offsets);
+
+        let mut mat_lens = Vec::new();
+        view.materialize_lens(&mut mat_lens);
+        assert_eq!(mat_lens.len(), entries.len());
+        for (i, &expected) in entries.iter().enumerate() {
+            assert_eq!(mat_lens[i] as usize, expected.len());
+        }
+
+        let mut visited = Vec::with_capacity(entries.len());
+        view.for_each_entry(|id, bytes| {
+            assert_eq!(id as usize, visited.len());
+            visited.push(bytes.to_vec());
+        });
+        assert_eq!(visited.len(), entries.len());
+        for (got, &expected) in visited.iter().zip(entries) {
+            assert_eq!(got.as_slice(), expected);
+        }
+    }
+
     fn check_symbol_anchor_parity(entries: &[&[u8]], require_sorted: bool, check_ascii: bool) {
         let (offsets, data) = offsets_from_slices(entries);
         let cfg = CodecConfig::default();
@@ -2465,28 +2510,7 @@ mod tests {
         .expect("validate FrontCodedSymbol16");
 
         for view in [sym_flat, fc_sym] {
-            let mut mat_data = Vec::new();
-            let mut mat_offsets = Vec::new();
-            view.materialize_all(&mut mat_data, &mut mat_offsets);
-            assert_eq!(mat_data, data);
-            assert_eq!(mat_offsets, offsets);
-
-            let mut mat_lens = Vec::new();
-            view.materialize_lens(&mut mat_lens);
-            assert_eq!(mat_lens.len(), entries.len());
-            for (i, &expected) in entries.iter().enumerate() {
-                assert_eq!(mat_lens[i] as usize, expected.len());
-            }
-
-            let mut visited = Vec::with_capacity(entries.len());
-            view.for_each_entry(|id, bytes| {
-                assert_eq!(id as usize, visited.len());
-                visited.push(bytes.to_vec());
-            });
-            assert_eq!(visited.len(), entries.len());
-            for (got, &expected) in visited.iter().zip(entries) {
-                assert_eq!(got.as_slice(), expected);
-            }
+            assert_anchor_view_parity(view, entries, &data, &offsets);
         }
     }
 
@@ -2639,6 +2663,58 @@ mod tests {
         }
     }
 
+    fn assert_corrupt_fc_symbol16_header_rejected(
+        wire: &[u8],
+        sym_table_wire: &[u8],
+        sym_table: &SymbolTable,
+    ) {
+        // Truncated header (< 24 bytes) rejected.
+        assert!(matches!(
+            AnchorView::validate(
+                AnchorEncoding::FrontCodedSymbol16,
+                &wire[..FC_SYM16_HEADER_BYTES - 1],
+                Some((sym_table_wire, sym_table)),
+                true,
+                true,
+            ),
+            Err(FrseError::Truncated { .. })
+        ));
+
+        // Corrupt total_materialized_bytes (bytes 4..8) rejected.
+        let mut bad_mat = wire.to_vec();
+        let orig_mat = u32::from_le_bytes([bad_mat[4], bad_mat[5], bad_mat[6], bad_mat[7]]);
+        bad_mat[4..8].copy_from_slice(&(orig_mat + 1).to_le_bytes());
+        assert!(matches!(
+            AnchorView::validate(
+                AnchorEncoding::FrontCodedSymbol16,
+                &bad_mat,
+                Some((sym_table_wire, sym_table)),
+                true,
+                true,
+            ),
+            Err(FrseError::CorruptBlock { .. })
+        ));
+
+        // Corrupt each of quarter_fc_bytes[0..4] (bytes 8..24) rejected.
+        for q in 0..4usize {
+            let mut bad_q = wire.to_vec();
+            let off = 8 + q * 4;
+            let orig =
+                u32::from_le_bytes([bad_q[off], bad_q[off + 1], bad_q[off + 2], bad_q[off + 3]]);
+            bad_q[off..off + 4].copy_from_slice(&(orig + 1).to_le_bytes());
+            assert!(matches!(
+                AnchorView::validate(
+                    AnchorEncoding::FrontCodedSymbol16,
+                    &bad_q,
+                    Some((sym_table_wire, sym_table)),
+                    true,
+                    true,
+                ),
+                Err(FrseError::CorruptBlock { .. })
+            ));
+        }
+    }
+
     #[test]
     fn untrusted_rejects_corrupt_front_coded_symbol16_header_and_decode_group() {
         let cfg = CodecConfig::default();
@@ -2707,55 +2783,11 @@ mod tests {
                 Err(FrseError::IdOutOfBounds { .. })
             ));
 
-            // Truncated header (< 24 bytes) rejected.
-            assert!(matches!(
-                AnchorView::validate(
-                    AnchorEncoding::FrontCodedSymbol16,
-                    &wire[..FC_SYM16_HEADER_BYTES - 1],
-                    Some((&fc_sym_table_wire, fc_choice.symbol_table())),
-                    true,
-                    true,
-                ),
-                Err(FrseError::Truncated { .. })
-            ));
-
-            // Corrupt total_materialized_bytes (bytes 4..8) rejected.
-            let mut bad_mat = wire.clone();
-            let orig_mat = u32::from_le_bytes([bad_mat[4], bad_mat[5], bad_mat[6], bad_mat[7]]);
-            bad_mat[4..8].copy_from_slice(&(orig_mat + 1).to_le_bytes());
-            assert!(matches!(
-                AnchorView::validate(
-                    AnchorEncoding::FrontCodedSymbol16,
-                    &bad_mat,
-                    Some((&fc_sym_table_wire, fc_choice.symbol_table())),
-                    true,
-                    true,
-                ),
-                Err(FrseError::CorruptBlock { .. })
-            ));
-
-            // Corrupt each of quarter_fc_bytes[0..4] (bytes 8..24) rejected.
-            for q in 0..4usize {
-                let mut bad_q = wire.clone();
-                let off = 8 + q * 4;
-                let orig = u32::from_le_bytes([
-                    bad_q[off],
-                    bad_q[off + 1],
-                    bad_q[off + 2],
-                    bad_q[off + 3],
-                ]);
-                bad_q[off..off + 4].copy_from_slice(&(orig + 1).to_le_bytes());
-                assert!(matches!(
-                    AnchorView::validate(
-                        AnchorEncoding::FrontCodedSymbol16,
-                        &bad_q,
-                        Some((&fc_sym_table_wire, fc_choice.symbol_table())),
-                        true,
-                        true,
-                    ),
-                    Err(FrseError::CorruptBlock { .. })
-                ));
-            }
+            assert_corrupt_fc_symbol16_header_rejected(
+                &wire,
+                &fc_sym_table_wire,
+                fc_choice.symbol_table(),
+            );
         }
     }
 }

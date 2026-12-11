@@ -231,9 +231,7 @@ fn canonical_wire_vectors_are_deterministic_and_roundtrip() {
     let v6_buf = FrseCodec::default().encode(&v6_rows).unwrap();
     assert_eq!(v6_buf.as_page().anchor_mode(), AnchorMode::WholeDictionary);
     let v6_page = FrsePage::open(v6_buf.as_bytes(), &DecodeOptions::default()).unwrap();
-    let export = v6_page
-        .whole_dictionary()
-        .expect("WholeDictionary export");
+    let export = v6_page.whole_dictionary().expect("WholeDictionary export");
     let mut ids = vec![99u32; 70];
     export.unpack_ids(&mut ids).unwrap();
     assert!(ids[..64].iter().all(|&id| id == 0));

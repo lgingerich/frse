@@ -162,7 +162,6 @@ impl<'a> ActiveRows<'a> {
     pub(crate) const fn is_masked(self) -> bool {
         self.selection_mask.is_some() || self.validity.is_some()
     }
-
 }
 
 /// Validate and canonicalize a caller-supplied Arrow LSB-first validity bitmap starting at
@@ -310,7 +309,6 @@ fn normalize_validity(
     Ok((Some(bytes), null_count))
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -324,7 +322,6 @@ mod tests {
         }
         out
     }
-
 
     #[test]
     fn normalize_validity_at_handles_aligned_unaligned_and_short_buffers() {
@@ -365,5 +362,4 @@ mod tests {
             Err(FrseError::InvalidInput { .. })
         ));
     }
-
 }

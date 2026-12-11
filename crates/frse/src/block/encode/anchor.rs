@@ -177,77 +177,77 @@ fn whole_dictionary_distinct_max(row_count: usize) -> usize {
 pub(in crate::block) fn deduplicate_whole_dictionary_rows<'a, R: RowSource<'a>>(
     rows: &R,
 ) -> Option<WholeDictionaryDedup<'a>> {
-        let row_count = rows.len();
-        let distinct_max = whole_dictionary_distinct_max(row_count);
-        let mut unique_rows: Vec<&'a [u8]> = Vec::with_capacity(512);
-        let mut unique_bytes = 0usize;
-        let mut seen_values: HashMap<&'a [u8], u32> = HashMap::with_capacity(512);
-        let mut ids = Vec::with_capacity(row_count);
-        let mut total_raw = 0u32;
-        let mut empty_anchor_id: Option<u32> = None;
+    let row_count = rows.len();
+    let distinct_max = whole_dictionary_distinct_max(row_count);
+    let mut unique_rows: Vec<&'a [u8]> = Vec::with_capacity(512);
+    let mut unique_bytes = 0usize;
+    let mut seen_values: HashMap<&'a [u8], u32> = HashMap::with_capacity(512);
+    let mut ids = Vec::with_capacity(row_count);
+    let mut total_raw = 0u32;
+    let mut empty_anchor_id: Option<u32> = None;
 
-        for row_index in 0..row_count {
-            let Some(row) = rows.row_opt(row_index) else {
-                let anchor_id = match empty_anchor_id {
-                    Some(existing_id) => existing_id,
-                    None => {
-                        let resolved_id = match seen_values.entry(&b""[..]) {
-                            Entry::Occupied(entry) => *entry.get(),
-                            Entry::Vacant(entry) => {
-                                let next_distinct = unique_rows.len() + 1;
-                                if next_distinct > distinct_max {
-                                    return None;
-                                }
-                                let new_id: u32 = narrow(unique_rows.len());
-                                unique_rows.push(&b""[..]);
-                                entry.insert(new_id);
-                                new_id
+    for row_index in 0..row_count {
+        let Some(row) = rows.row_opt(row_index) else {
+            let anchor_id = match empty_anchor_id {
+                Some(existing_id) => existing_id,
+                None => {
+                    let resolved_id = match seen_values.entry(&b""[..]) {
+                        Entry::Occupied(entry) => *entry.get(),
+                        Entry::Vacant(entry) => {
+                            let next_distinct = unique_rows.len() + 1;
+                            if next_distinct > distinct_max {
+                                return None;
                             }
-                        };
-                        empty_anchor_id = Some(resolved_id);
-                        resolved_id
-                    }
-                };
-                ids.push(anchor_id);
-                continue;
-            };
-            // The source checked every row and their total against the `u32` block byte limit.
-            let row_len: u32 = narrow(row.len());
-            total_raw += row_len;
-            let anchor_id = match seen_values.entry(row) {
-                Entry::Occupied(entry) => *entry.get(),
-                Entry::Vacant(entry) => {
-                    let next_distinct = unique_rows.len() + 1;
-                    if next_distinct > distinct_max {
-                        return None;
-                    }
-                    // Past the fallback threshold, also give up once the anchor bytes outgrow the
-                    // cap. Cannot overflow: both lengths are within the `u32` block byte limit.
-                    let next_unique_bytes = unique_bytes + row.len();
-                    if next_distinct >= WHOLE_DICTIONARY_FALLBACK_ROWS_MIN
-                        && next_unique_bytes > WHOLE_DICTIONARY_ANCHOR_BYTES_MAX
-                    {
-                        return None;
-                    }
-                    let new_id: u32 = narrow(unique_rows.len());
-                    unique_rows.push(row);
-                    unique_bytes = next_unique_bytes;
-                    entry.insert(new_id);
-                    if row.is_empty() {
-                        empty_anchor_id = Some(new_id);
-                    }
-                    new_id
+                            let new_id: u32 = narrow(unique_rows.len());
+                            unique_rows.push(&b""[..]);
+                            entry.insert(new_id);
+                            new_id
+                        }
+                    };
+                    empty_anchor_id = Some(resolved_id);
+                    resolved_id
                 }
             };
             ids.push(anchor_id);
-        }
-        // `seen_values` drops on return, freeing dedup memory before MiniBlockIds / SymbolTable.
-        Some(WholeDictionaryDedup {
-            unique_rows,
-            unique_bytes: narrow(unique_bytes),
-            ids,
-            total_raw,
-        })
+            continue;
+        };
+        // The source checked every row and their total against the `u32` block byte limit.
+        let row_len: u32 = narrow(row.len());
+        total_raw += row_len;
+        let anchor_id = match seen_values.entry(row) {
+            Entry::Occupied(entry) => *entry.get(),
+            Entry::Vacant(entry) => {
+                let next_distinct = unique_rows.len() + 1;
+                if next_distinct > distinct_max {
+                    return None;
+                }
+                // Past the fallback threshold, also give up once the anchor bytes outgrow the
+                // cap. Cannot overflow: both lengths are within the `u32` block byte limit.
+                let next_unique_bytes = unique_bytes + row.len();
+                if next_distinct >= WHOLE_DICTIONARY_FALLBACK_ROWS_MIN
+                    && next_unique_bytes > WHOLE_DICTIONARY_ANCHOR_BYTES_MAX
+                {
+                    return None;
+                }
+                let new_id: u32 = narrow(unique_rows.len());
+                unique_rows.push(row);
+                unique_bytes = next_unique_bytes;
+                entry.insert(new_id);
+                if row.is_empty() {
+                    empty_anchor_id = Some(new_id);
+                }
+                new_id
+            }
+        };
+        ids.push(anchor_id);
+    }
+    // `seen_values` drops on return, freeing dedup memory before MiniBlockIds / SymbolTable.
+    Some(WholeDictionaryDedup {
+        unique_rows,
+        unique_bytes: narrow(unique_bytes),
+        ids,
+        total_raw,
+    })
 }
 
 /// Owned concatenated anchor bytes and their prefix-sum offsets.

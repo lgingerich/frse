@@ -736,7 +736,10 @@ mod tests {
         page.decode().all(&mut bytes, &mut offsets);
         assert_eq!(offsets.len(), refs.len() + 1);
         for (i, &expected) in refs.iter().enumerate() {
-            assert_eq!(&bytes[offsets[i] as usize..offsets[i + 1] as usize], expected);
+            assert_eq!(
+                &bytes[offsets[i] as usize..offsets[i + 1] as usize],
+                expected
+            );
         }
     }
 

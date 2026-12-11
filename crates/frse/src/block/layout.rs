@@ -645,12 +645,8 @@ fn parse_and_validate_dir(
     let header_end = narrow::<u32, _>(HEADER_AND_DIR_BYTES);
     for (slot, dst) in dir.iter_mut().enumerate() {
         let pos = WIRE_HEADER_LEN + slot * 8;
-        let offset = u32::from_le_bytes([
-            bytes[pos],
-            bytes[pos + 1],
-            bytes[pos + 2],
-            bytes[pos + 3],
-        ]);
+        let offset =
+            u32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]);
         let len = u32::from_le_bytes([
             bytes[pos + 4],
             bytes[pos + 5],
@@ -891,6 +887,40 @@ fn build_validated_layout(
     })
 }
 
+fn validate_symbol_residual_layout(
+    header: BlockHeader,
+    dir: &[SectionSpan; SECTION_SLOTS],
+) -> Result<ResidualLayout, FrseError> {
+    require_absent(
+        dir[SLOT_RADIX_META],
+        "Symbol residual cannot contain radix metadata",
+    )?;
+    require_absent(
+        dir[SLOT_EXCEPTIONS],
+        "Symbol residual cannot contain exceptions",
+    )?;
+    let symbol_table = require_present(
+        dir[SLOT_SYMBOL_TABLE],
+        "Symbol residual missing symbol table section",
+    )?;
+    let payload = if header.num_rows == 0 {
+        require_absent(
+            dir[SLOT_RESIDUALS],
+            "empty Symbol block cannot contain payload",
+        )?;
+        SectionSpan::EMPTY
+    } else {
+        require_present(
+            dir[SLOT_RESIDUALS],
+            "Symbol residual missing payload section",
+        )?
+    };
+    Ok(ResidualLayout::Symbol {
+        symbol_table,
+        payload,
+    })
+}
+
 fn validate_residual_layout(
     header: BlockHeader,
     dir: &[SectionSpan; SECTION_SLOTS],
@@ -922,27 +952,9 @@ fn validate_residual_layout(
                 payload: dir[SLOT_RESIDUALS],
             })
         }
-        ResidualMode::Symbol => {
-            require_absent(dir[SLOT_RADIX_META], "Symbol residual cannot contain radix metadata")?;
-            require_absent(dir[SLOT_EXCEPTIONS], "Symbol residual cannot contain exceptions")?;
-            let symbol_table = require_present(
-                dir[SLOT_SYMBOL_TABLE],
-                "Symbol residual missing symbol table section",
-            )?;
-            let payload = if header.num_rows == 0 {
-                require_absent(dir[SLOT_RESIDUALS], "empty Symbol block cannot contain payload")?;
-                SectionSpan::EMPTY
-            } else {
-                require_present(dir[SLOT_RESIDUALS], "Symbol residual missing payload section")?
-            };
-            Ok(ResidualLayout::Symbol {
-                symbol_table,
-                payload,
-            })
-        }
-        mode @ (ResidualMode::SkeletonNibble16
-        | ResidualMode::Nibble16
-        | ResidualMode::Radix64) => {
+        ResidualMode::Symbol => validate_symbol_residual_layout(header, dir),
+        mode
+        @ (ResidualMode::SkeletonNibble16 | ResidualMode::Nibble16 | ResidualMode::Radix64) => {
             if !header.anchor_symbol() {
                 require_absent(
                     dir[SLOT_SYMBOL_TABLE],
@@ -951,7 +963,10 @@ fn validate_residual_layout(
             }
             let meta = require_present(dir[SLOT_RADIX_META], "Radix residual missing metadata")?;
             let exceptions = if header.has_exceptions() {
-                Some(require_present(dir[SLOT_EXCEPTIONS], "missing exceptions section")?)
+                Some(require_present(
+                    dir[SLOT_EXCEPTIONS],
+                    "missing exceptions section",
+                )?)
             } else {
                 require_absent(dir[SLOT_EXCEPTIONS], "unexpected exceptions section")?;
                 None
@@ -1013,7 +1028,12 @@ impl WireBlockBuilder {
     /// Patch the 80-byte header + directory and append a trailing CRC32C if `header.has_checksum()`
     /// is set.
     pub(crate) fn finish(mut self, header: BlockHeader) -> Result<Vec<u8>, FrseError> {
-        let final_len = self.buf.len() + if header.has_checksum() { CHECKSUM_BYTES } else { 0 };
+        let final_len = self.buf.len()
+            + if header.has_checksum() {
+                CHECKSUM_BYTES
+            } else {
+                0
+            };
         if final_len > BLOCK_WIRE_BYTES_MAX as usize {
             return Err(FrseError::LimitExceeded {
                 detail: "wire block exceeds 4 GiB limit",
@@ -1357,7 +1377,10 @@ mod tests {
         );
         let wire = builder.finish(hdr).expect("finish");
         let layout = ValidatedLayout::parse(&wire).expect("parse");
-        assert_eq!(layout.header().anchor_encoding(), AnchorEncoding::FrontCodedSymbol16);
+        assert_eq!(
+            layout.header().anchor_encoding(),
+            AnchorEncoding::FrontCodedSymbol16
+        );
         assert_eq!(layout.total_section_bytes(), 6 + 7 + 3);
 
         // Missing SLOT_SYMBOL_TABLE when FLAG_ANCHOR_SYMBOL is set must fail.
@@ -1365,9 +1388,7 @@ mod tests {
         bad_builder
             .push_section(SLOT_ANCHOR_TABLE, b"anchors")
             .expect("anc");
-        bad_builder
-            .push_section(SLOT_AUX_IDS, b"ids")
-            .expect("ids");
+        bad_builder.push_section(SLOT_AUX_IDS, b"ids").expect("ids");
         let bad_wire = bad_builder.finish(hdr).expect("finish");
         assert!(matches!(
             ValidatedLayout::parse(&bad_wire),

@@ -5,7 +5,7 @@ use std::ops::Bound;
 
 use super::{FrsePage, ParsedRadixMeta, with_page_symbol_table};
 use crate::block::anchor_view::AnchorView;
-use crate::block::layout::{ResidualLayout, ValidatedLayout};
+use crate::block::layout::{AnchorEncoding, ResidualLayout, SectionSpan, ValidatedLayout};
 use crate::block::query::LikePattern;
 use crate::codecs::mini_block::{MINI_BLOCK_ROWS, MiniBlockIdsView};
 use crate::util::bitmap::is_valid_bit;
@@ -41,8 +41,16 @@ impl<'a> PagePruner<'a> {
             return false;
         }
         match self.page.layout {
-            ValidatedLayout::WholeDictionary { header, symbol_table, anchors, .. } => {
-                let Ok(view) = self.page.open_anchors(header.anchor_encoding(), symbol_table, anchors) else {
+            ValidatedLayout::WholeDictionary {
+                header,
+                symbol_table,
+                anchors,
+                ..
+            } => {
+                let Ok(view) =
+                    self.page
+                        .open_anchors(header.anchor_encoding(), symbol_table, anchors)
+                else {
                     return true;
                 };
                 if view.is_empty() {
@@ -102,8 +110,16 @@ impl<'a> PagePruner<'a> {
             return false;
         }
         match self.page.layout {
-            ValidatedLayout::WholeDictionary { header, symbol_table, anchors, .. } => {
-                let Ok(view) = self.page.open_anchors(header.anchor_encoding(), symbol_table, anchors) else {
+            ValidatedLayout::WholeDictionary {
+                header,
+                symbol_table,
+                anchors,
+                ..
+            } => {
+                let Ok(view) =
+                    self.page
+                        .open_anchors(header.anchor_encoding(), symbol_table, anchors)
+                else {
                     return true;
                 };
                 if view.is_empty() {
@@ -150,26 +166,17 @@ impl<'a> PagePruner<'a> {
             return false;
         }
         match self.page.layout {
-            ValidatedLayout::WholeDictionary { header, symbol_table, anchors, .. } => {
-                let Ok(view) = self.page.open_anchors(header.anchor_encoding(), symbol_table, anchors) else {
-                    return true;
-                };
-                if view.is_empty() {
-                    return false;
-                }
-                let mut upper_buf = Vec::new();
-                let upper = match next_prefix_upper_bound(prefix, &mut upper_buf) {
-                    Some(hi) => Bound::Excluded(hi),
-                    None => Bound::Unbounded,
-                };
-                let start = view.partition_point(|e| e < prefix);
-                let end = match upper {
-                    Bound::Unbounded => view.len(),
-                    Bound::Excluded(hi) => view.partition_point(|e| e < hi),
-                    Bound::Included(_) => unreachable!(),
-                };
-                start < end
-            }
+            ValidatedLayout::WholeDictionary {
+                header,
+                symbol_table,
+                anchors,
+                ..
+            } => self.whole_dict_might_contain_prefix(
+                header.anchor_encoding(),
+                symbol_table,
+                anchors,
+                prefix,
+            ),
             ValidatedLayout::Framed {
                 prefix: None,
                 residuals,
@@ -205,6 +212,33 @@ impl<'a> PagePruner<'a> {
                 prefix: Some(_), ..
             } => true,
         }
+    }
+
+    fn whole_dict_might_contain_prefix(
+        &self,
+        encoding: AnchorEncoding,
+        symbol_table: Option<SectionSpan>,
+        anchors: SectionSpan,
+        prefix: &[u8],
+    ) -> bool {
+        let Ok(view) = self.page.open_anchors(encoding, symbol_table, anchors) else {
+            return true;
+        };
+        if view.is_empty() {
+            return false;
+        }
+        let mut upper_buf = Vec::new();
+        let upper = match next_prefix_upper_bound(prefix, &mut upper_buf) {
+            Some(hi) => Bound::Excluded(hi),
+            None => Bound::Unbounded,
+        };
+        let start = view.partition_point(|e| e < prefix);
+        let end = match upper {
+            Bound::Unbounded => view.len(),
+            Bound::Excluded(hi) => view.partition_point(|e| e < hi),
+            Bound::Included(_) => unreachable!(),
+        };
+        start < end
     }
 
     /// Zero-false-negative substring pruning helper used by [`Self::might_contain_like`].

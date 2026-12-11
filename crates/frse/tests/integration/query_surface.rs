@@ -903,9 +903,7 @@ fn every_filter_rejects_a_selection_mask_shorter_than_the_block() {
             filter_with_mask(b, m).contains(b"w-12", o)
         }),
         ("eq_ci", |b, m, o| {
-            filter_with_mask(b, m)
-                .ignore_ascii_case()
-                .eq(b"ROW-129", o)
+            filter_with_mask(b, m).ignore_ascii_case().eq(b"ROW-129", o)
         }),
         ("starts_with_ci", |b, m, o| {
             filter_with_mask(b, m)
@@ -1128,9 +1126,7 @@ fn between_empty_lower_mask_and_symbol_contains_long_needle_sparse_mask() {
         0xFF,
     ];
     for m in [None, Some(sparse.as_slice()), Some(dense.as_slice())] {
-        filter_with_mask(page, m)
-            .contains(needle, &mut bm)
-            .unwrap();
+        filter_with_mask(page, m).contains(needle, &mut bm).unwrap();
         assert_bitmap_masked(
             &rows,
             m,
@@ -1304,7 +1300,10 @@ fn bulk_byte_lengths_whole_dictionary_constant_sparse_packed_and_nullable() {
         .map(|i| vocab_u8[(i * 37 + 3) % vocab_u8.len()].as_slice())
         .collect();
     let block_u8 = codec.encode(&rows_u8).unwrap();
-    assert_eq!(block_u8.as_page().anchor_mode(), AnchorMode::WholeDictionary);
+    assert_eq!(
+        block_u8.as_page().anchor_mode(),
+        AnchorMode::WholeDictionary
+    );
     assert_byte_lengths_match_scalar(block_u8.as_page(), "WholeDictionary u8");
 
     // 3. WholeDictionary with bit_width == 9 (300 distinct values) and partial tail.
@@ -1315,7 +1314,10 @@ fn bulk_byte_lengths_whole_dictionary_constant_sparse_packed_and_nullable() {
         .map(|i| vocab_u9[(i * 53 + 7) % vocab_u9.len()].as_slice())
         .collect();
     let block_u9 = codec.encode(&rows_u9).unwrap();
-    assert_eq!(block_u9.as_page().anchor_mode(), AnchorMode::WholeDictionary);
+    assert_eq!(
+        block_u9.as_page().anchor_mode(),
+        AnchorMode::WholeDictionary
+    );
     assert_byte_lengths_match_scalar(block_u9.as_page(), "WholeDictionary u9");
 }
 

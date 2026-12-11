@@ -402,7 +402,10 @@ fn build_diverse_blocks() -> Vec<TestBlock> {
         let block = codec
             .encode_with(frse::EncodeInput::slices(&row_refs).with_validity(&validity))
             .unwrap();
-        assert_eq!(block.as_page().residual_mode(), ResidualMode::SkeletonNibble16);
+        assert_eq!(
+            block.as_page().residual_mode(),
+            ResidualMode::SkeletonNibble16
+        );
         let expected = storage
             .into_iter()
             .zip(mask)
@@ -539,13 +542,20 @@ fn columnar_decode_targets_range_indices_and_exact_ra() {
         // 1. decode_all (`u32` offsets) and exact/slack `all_into` (0, 1, 64B tail sentinel).
         let mut decoded_data = Vec::new();
         let mut offsets = Vec::new();
-        block.as_page().decode().all(&mut decoded_data, &mut offsets);
+        block
+            .as_page()
+            .decode()
+            .all(&mut decoded_data, &mut offsets);
         assert_eq!(offsets.len(), num_rows as usize + 1);
         for extra in [0usize, 1, 64] {
             let total = decoded_data.len();
             let mut buf = vec![0x5Au8; total + extra];
             let mut off = vec![u32::MAX; num_rows as usize + 1];
-            let w = block.as_page().decode().all_into(&mut buf, &mut off).unwrap();
+            let w = block
+                .as_page()
+                .decode()
+                .all_into(&mut buf, &mut off)
+                .unwrap();
             assert_eq!(
                 (w as usize, &buf[..total], &off[..]),
                 (total, &decoded_data[..], &offsets[..]),
@@ -746,7 +756,10 @@ fn columnar_decode_targets_range_indices_and_exact_ra() {
                     }
                 }
                 None => {
-                    assert_eq!(block.as_page().decode().row_into(row_idx, &mut []).unwrap(), None);
+                    assert_eq!(
+                        block.as_page().decode().row_into(row_idx, &mut []).unwrap(),
+                        None
+                    );
                 }
             }
         }
@@ -804,8 +817,15 @@ fn whole_dict_export_handles_constant_groups_across_bit_widths() {
         ("bw9_const_and_packed", width9_rows),
     ] {
         let block = codec.encode(&rows).unwrap();
-        assert_eq!(block.as_page().anchor_mode(), AnchorMode::WholeDictionary, "{label}");
-        let export = block.as_page().whole_dictionary().expect("WholeDictionary export");
+        assert_eq!(
+            block.as_page().anchor_mode(),
+            AnchorMode::WholeDictionary,
+            "{label}"
+        );
+        let export = block
+            .as_page()
+            .whole_dictionary()
+            .expect("WholeDictionary export");
         let num_rows = u32::try_from(rows.len()).unwrap();
         assert_eq!(export.row_count(), num_rows);
 
@@ -911,8 +931,15 @@ fn whole_dict_export_narrow_unpack_and_chunk_iteration() {
     for (label, storage) in &cases {
         let refs: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
         let block = codec.encode(&refs).unwrap();
-        assert_eq!(block.as_page().anchor_mode(), AnchorMode::WholeDictionary, "{label}");
-        let export = block.as_page().whole_dictionary().expect("WholeDictionary export");
+        assert_eq!(
+            block.as_page().anchor_mode(),
+            AnchorMode::WholeDictionary,
+            "{label}"
+        );
+        let export = block
+            .as_page()
+            .whole_dictionary()
+            .expect("WholeDictionary export");
         let num_rows = export.row_count();
         let mut all_u32 = vec![u32::MAX; num_rows as usize];
         export.unpack_ids(&mut all_u32).unwrap();
@@ -1055,7 +1082,8 @@ fn whole_dict_export_narrow_unpack_and_chunk_iteration() {
     }
     let wide_block = codec.encode(&wide_rows).unwrap();
     let wide_export = wide_block
-        .as_page().whole_dictionary()
+        .as_page()
+        .whole_dictionary()
         .expect("65537 distinct repeated strings encode as WholeDictionary");
     assert!(wide_export.dictionary_count() > 65_536);
     let mut out_u8 = [0u8; 4];
@@ -1082,7 +1110,10 @@ fn decode_row_exact_never_clobbers_trailing_canary_bytes() {
         for row_id in [0u32, 1, num_rows / 2, num_rows - 1] {
             let Some(expected_bytes) = &expected[row_id as usize] else {
                 let mut buf = vec![CANARY; 80];
-                assert_eq!(block.as_page().decode().row_into(row_id, &mut buf).unwrap(), None);
+                assert_eq!(
+                    block.as_page().decode().row_into(row_id, &mut buf).unwrap(),
+                    None
+                );
                 assert!(
                     buf.iter().all(|&byte| byte == CANARY),
                     "{name}: NULL clobbered dst"
@@ -1186,13 +1217,19 @@ fn decode_indices_leaves_buffers_untouched_when_an_index_is_out_of_bounds() {
     let framed_block = FrseCodec::default()
         .encode(&framed_rows)
         .expect("encodable framed rows");
-    assert_ne!(framed_block.as_page().anchor_mode(), AnchorMode::WholeDictionary);
+    assert_ne!(
+        framed_block.as_page().anchor_mode(),
+        AnchorMode::WholeDictionary
+    );
 
     let dict_rows: Vec<&[u8]> = vec![b"repeated_dict_value"; 64];
     let dict_block = FrseCodec::default()
         .encode(&dict_rows)
         .expect("encodable dictionary rows");
-    assert_eq!(dict_block.as_page().anchor_mode(), AnchorMode::WholeDictionary);
+    assert_eq!(
+        dict_block.as_page().anchor_mode(),
+        AnchorMode::WholeDictionary
+    );
 
     for block in [&framed_block, &dict_block] {
         let oob = block.as_page().row_count();
@@ -1362,10 +1399,11 @@ fn decode_mask_four_quarter_indices_and_dense_predicate_across_layouts() {
             let mut untouched_data = b"keep".to_vec();
             let mut untouched_offsets = vec![42u32];
             assert_eq!(
-                block
-                    .as_page()
-                    .decode()
-                    .mask(&short_mask, &mut untouched_data, &mut untouched_offsets),
+                block.as_page().decode().mask(
+                    &short_mask,
+                    &mut untouched_data,
+                    &mut untouched_offsets
+                ),
                 Err(FrseError::BufferTooSmall {
                     required: word_count as u64
                 })
@@ -1426,7 +1464,11 @@ fn decode_range_whole_dictionary_widths_u12_and_pfor_prefix_frames() {
         block.as_page().decode().all(&mut all_data, &mut all_off);
         let (mut rd, mut ro) = (vec![0xDEu8; 257], vec![999u32; 17]);
         for r in ranges {
-            block.as_page().decode().range(r.clone(), &mut rd, &mut ro).unwrap();
+            block
+                .as_page()
+                .decode()
+                .range(r.clone(), &mut rd, &mut ro)
+                .unwrap();
             let (s, e) = (r.start as usize, r.end as usize);
             let base = all_off[s];
             let want_off: Vec<u32> = all_off[s..=e].iter().map(|&o| o - base).collect();
@@ -1482,7 +1524,11 @@ fn decode_range_whole_dictionary_widths_u12_and_pfor_prefix_frames() {
         let b = codec
             .encode_with(frse::EncodeInput::slices(&rows).with_validity(&v))
             .unwrap();
-        assert_eq!(b.as_page().anchor_mode(), AnchorMode::WholeDictionary, "{name}");
+        assert_eq!(
+            b.as_page().anchor_mode(),
+            AnchorMode::WholeDictionary,
+            "{name}"
+        );
         check_ranges(name, &b, &wd_ranges);
     }
 

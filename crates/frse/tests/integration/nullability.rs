@@ -596,7 +596,10 @@ fn nullable_all_anchor_and_residual_modes_and_null_vs_empty() {
         let block = codec
             .encode_with(frse::EncodeInput::slices(&row_refs).with_validity(&validity))
             .unwrap();
-        assert_eq!(block.as_page().residual_mode(), ResidualMode::SkeletonNibble16);
+        assert_eq!(
+            block.as_page().residual_mode(),
+            ResidualMode::SkeletonNibble16
+        );
         assert_eq!(
             u16::from_le_bytes([block.as_bytes()[6], block.as_bytes()[7]]) & (1 << 7),
             0,
@@ -617,7 +620,10 @@ fn nullable_all_anchor_and_residual_modes_and_null_vs_empty() {
         let dirty_block = codec
             .encode_with(frse::EncodeInput::slices(&dirty_refs).with_validity(&validity))
             .unwrap();
-        assert_eq!(dirty_block.as_page().residual_mode(), ResidualMode::SkeletonNibble16);
+        assert_eq!(
+            dirty_block.as_page().residual_mode(),
+            ResidualMode::SkeletonNibble16
+        );
         assert_ne!(
             u16::from_le_bytes([dirty_block.as_bytes()[6], dirty_block.as_bytes()[7]]) & (1 << 7),
             0

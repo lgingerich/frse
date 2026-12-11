@@ -16,10 +16,7 @@ use crate::util::indexed_packed::IndexedPackedU32;
 use crate::util::narrow;
 use crate::util::wire::{PACKED_GROUP_SIZE, WireReader};
 
-pub(super) fn open<'a>(
-    bytes: &'a [u8],
-    opts: &DecodeOptions,
-) -> Result<FrsePage<'a>, FrseError> {
+pub(super) fn open<'a>(bytes: &'a [u8], opts: &DecodeOptions) -> Result<FrsePage<'a>, FrseError> {
     let layout = ValidatedLayout::parse(bytes)?;
     let header = layout.header();
     if header.has_checksum() {
@@ -250,11 +247,8 @@ fn validate_framed_prefix<'a>(
                     detail: "Stride8Prefix anchor count does not match ceil(num_rows / 8)",
                 });
             }
-            let (prefix_lens, _) = IndexedPackedU32::validate(
-                prefix_lens.slice(bytes),
-                num_rows,
-                total_raw_bytes,
-            )?;
+            let (prefix_lens, _) =
+                IndexedPackedU32::validate(prefix_lens.slice(bytes), num_rows, total_raw_bytes)?;
             Ok(ValidatedPrefix::Stride8 {
                 anchors,
                 prefix_lens,
@@ -277,7 +271,10 @@ fn validate_framed_prefix<'a>(
                     detail: "PrefixDictionary row_anchors length does not match num_rows",
                 });
             }
-            if row_anchors.iter().any(|&aid| u32::from(aid) >= anchors.len()) {
+            if row_anchors
+                .iter()
+                .any(|&aid| u32::from(aid) >= anchors.len())
+            {
                 return Err(FrseError::CorruptBlock {
                     detail: "PrefixDictionary row anchor id out of bounds",
                 });
@@ -578,13 +575,23 @@ fn validate_symbol_rows(
     const EMPTY_BITS: [u64; 64] = [0u64; 64];
     match (sym_table.width(), non_ascii_bits.as_ref()) {
         (SymbolWidth::U8, None) => validate_symbol_rows_inner::<false, false>(
-            sym_table, tok_counts, stream, row_lens, prefix, &EMPTY_BITS,
+            sym_table,
+            tok_counts,
+            stream,
+            row_lens,
+            prefix,
+            &EMPTY_BITS,
         ),
         (SymbolWidth::U8, Some(bits)) => validate_symbol_rows_inner::<false, true>(
             sym_table, tok_counts, stream, row_lens, prefix, bits,
         ),
         (SymbolWidth::U12, None) => validate_symbol_rows_inner::<true, false>(
-            sym_table, tok_counts, stream, row_lens, prefix, &EMPTY_BITS,
+            sym_table,
+            tok_counts,
+            stream,
+            row_lens,
+            prefix,
+            &EMPTY_BITS,
         ),
         (SymbolWidth::U12, Some(bits)) => validate_symbol_rows_inner::<true, true>(
             sym_table, tok_counts, stream, row_lens, prefix, bits,
@@ -679,11 +686,8 @@ fn validate_symbol_residuals(
             actual: payload_section.len() as u64,
         });
     }
-    let (tok_counts, total_tokens) = IndexedPackedU32::validate(
-        &payload_section[4..stream_start],
-        num_rows,
-        u32::MAX,
-    )?;
+    let (tok_counts, total_tokens) =
+        IndexedPackedU32::validate(&payload_section[4..stream_start], num_rows, u32::MAX)?;
     let stream = &payload_section[stream_start..];
     let expected_stream_bytes = sym_table.checked_payload_byte_len(total_tokens as usize)?;
     if stream.len() != expected_stream_bytes {
@@ -704,7 +708,14 @@ fn validate_symbol_residuals(
             detail: "non-zero padding nibble after trailing U12 symbol code",
         });
     }
-    validate_symbol_rows(&sym_table, tok_counts, stream, row_lens, prefix, check_ascii)
+    validate_symbol_rows(
+        &sym_table,
+        tok_counts,
+        stream,
+        row_lens,
+        prefix,
+        check_ascii,
+    )
 }
 
 fn validate_radix_clean_row(
@@ -807,7 +818,13 @@ fn validate_radix_residuals(
                 continue;
             }
             saw_clean_row = true;
-            validate_radix_clean_row(&meta, digits, radix_view.payload, res_len, &mut running_packed)?;
+            validate_radix_clean_row(
+                &meta,
+                digits,
+                radix_view.payload,
+                res_len,
+                &mut running_packed,
+            )?;
         }
     }
 
@@ -941,16 +958,14 @@ mod tests {
             // row 0: 1 token [0], row 1: 0 tokens [], row 2: 2 tokens [1, 0] (odd total = 3)
             write_indexed_packed_u32_lens(&[0, 1, 1, 3], &mut tok_counts_wire);
             let (tok_counts, _) =
-                IndexedPackedU32::validate(&tok_counts_wire, 3, u32::MAX)
-                    .expect("tok_counts");
+                IndexedPackedU32::validate(&tok_counts_wire, 3, u32::MAX).expect("tok_counts");
 
             // 1. All-ASCII table -> accepted.
             let ascii_table = make_table(width, &[b"abc", b"de"]);
             let mut row_lens_wire_ok = Vec::new();
             write_indexed_packed_u32_lens(&[0, 3, 3, 8], &mut row_lens_wire_ok);
             let (row_lens_ok, _) =
-                IndexedPackedU32::validate(&row_lens_wire_ok, 3, u32::MAX)
-                    .expect("row_lens_ok");
+                IndexedPackedU32::validate(&row_lens_wire_ok, 3, u32::MAX).expect("row_lens_ok");
             let stream_ascii = pack_codes(width, &[0, 1, 0]);
             assert!(ascii_table.all_phrases_ascii());
             assert!(

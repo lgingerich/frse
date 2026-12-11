@@ -392,8 +392,7 @@ mod tests {
         for rows in [&constant, &enums] {
             let buf = codec.encode(rows).expect("stateless encode");
             assert_ne!(buf.as_page().anchor_mode(), AnchorMode::WholeDictionary);
-            let decoded =
-                crate::FrsePage::open(buf.as_bytes(), &DecodeOptions::new()).unwrap();
+            let decoded = crate::FrsePage::open(buf.as_bytes(), &DecodeOptions::new()).unwrap();
             let (mut data, mut offsets) = (Vec::new(), Vec::new());
             decoded.decode().all(&mut data, &mut offsets);
             for (i, &expected) in rows.iter().enumerate() {
@@ -420,8 +419,14 @@ mod tests {
     #[test]
     fn sample_scale_defaults_and_clamps_zero_to_one() {
         assert_eq!(CodecConfig::default().sample_scale(), 1);
-        assert_eq!(CodecConfig::default().with_sample_scale(0).sample_scale(), 1);
-        assert_eq!(CodecConfig::default().with_sample_scale(1).sample_scale(), 1);
+        assert_eq!(
+            CodecConfig::default().with_sample_scale(0).sample_scale(),
+            1
+        );
+        assert_eq!(
+            CodecConfig::default().with_sample_scale(1).sample_scale(),
+            1
+        );
         assert_eq!(
             CodecConfig::default().with_sample_scale(64).sample_scale(),
             64
@@ -512,10 +517,9 @@ mod tests {
 
         let page_default = buf_default.as_page();
         let page_scaled = buf_scaled.as_page();
-        let amortized_default = (buf_default.compressed_bytes()
-            - page_default.fixed_overhead_bytes())
-            * 64
-            + page_default.fixed_overhead_bytes();
+        let amortized_default =
+            (buf_default.compressed_bytes() - page_default.fixed_overhead_bytes()) * 64
+                + page_default.fixed_overhead_bytes();
         let amortized_scaled = (buf_scaled.compressed_bytes() - page_scaled.fixed_overhead_bytes())
             * 64
             + page_scaled.fixed_overhead_bytes();

@@ -322,9 +322,10 @@ fn select_anchor_mode_evaluate<'a>(
     candidates: AnchorCandidates<'a>,
 ) -> AnchorChoice<'a> {
     let row_count = sample.row_count();
-    let small_block =
-        sample.estimated_total_raw_bytes().saturating_mul(config.sample_scale())
-            < SMALL_BLOCK_BYTES_MAX;
+    let small_block = sample
+        .estimated_total_raw_bytes()
+        .saturating_mul(config.sample_scale())
+        < SMALL_BLOCK_BYTES_MAX;
     assert!(
         !eval_slice.is_empty(),
         "the eval rows are the non-empty sample, or odd chunks of a >= 128-row holdout split"
@@ -1194,7 +1195,9 @@ fn estimate_anchor_payload_wire(
             let extra = if residual_estimate.pays_symbol_table {
                 0
             } else {
-                context.config.amortize_fixed_bytes(*table_wire_len as usize)
+                context
+                    .config
+                    .amortize_fixed_bytes(*table_wire_len as usize)
             };
             let compressed_full = extra + scale_bytes(*anchor_payload_bytes as usize, anchor_scale);
             return compressed_full.min(raw_full);
@@ -1203,7 +1206,9 @@ fn estimate_anchor_payload_wire(
             let extra = if residual_estimate.pays_symbol_table {
                 0
             } else {
-                context.config.amortize_fixed_bytes(existing.wire_overhead())
+                context
+                    .config
+                    .amortize_fixed_bytes(existing.wire_overhead())
             };
             (existing, extra)
         }

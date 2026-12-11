@@ -466,7 +466,6 @@ impl SymbolTable {
     pub(crate) fn decode_u8_simd<S: Simd>(&self, simd: S, compressed: &[u8], target: &mut [u8]) {
         let _ = self.decode_u8_stream::<true, false, _>(SimdEmitter(simd), compressed, 0, target);
     }
-
 }
 
 /// Unpack 4 consecutive `U8` codes into `usize` table indices (`0..256`).

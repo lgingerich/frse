@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use super::FrseBuf;
 use crate::block::anchor_view::{
-    build_front_coded16_groups, write_flat_anchors_from_offsets, write_front_coded16_from_groups,
-    write_front_coded_symbol16_anchors, write_symbol_flat_anchors,
+    build_front_coded16_groups, write_flat_anchors_from_offsets,
+    write_front_coded_symbol16_anchors, write_front_coded16_from_groups, write_symbol_flat_anchors,
 };
 use crate::block::encode::anchor::{
     PrefixDictRowAnchors, PrefixDictionaryResiduals, SortedWholeDictionaryAnchors, Stride8Anchors,
@@ -336,7 +336,9 @@ fn select_whole_dict_symbol_candidate(
         if !choice.encoder().is_empty() {
             let mut tok_offsets = Vec::with_capacity(distinct + 1);
             let mut sym_stream = Vec::new();
-            choice.encoder().encode_rows_uniform(&flat_rows, &mut tok_offsets, &mut sym_stream);
+            choice
+                .encoder()
+                .encode_rows_uniform(&flat_rows, &mut tok_offsets, &mut sym_stream);
             let mut sym_table_wire = Vec::new();
             choice.symbol_table().write_wire(&mut sym_table_wire);
             let mut sym_flat_wire = Vec::new();
@@ -351,7 +353,11 @@ fn select_whole_dict_symbol_candidate(
         if !fc_choice.encoder().is_empty() {
             let mut fc_tok_offsets = Vec::with_capacity(fc_group_offsets.len());
             let mut fc_sym_stream = Vec::new();
-            fc_choice.encoder().encode_rows_uniform(&fc_rows, &mut fc_tok_offsets, &mut fc_sym_stream);
+            fc_choice.encoder().encode_rows_uniform(
+                &fc_rows,
+                &mut fc_tok_offsets,
+                &mut fc_sym_stream,
+            );
             let mut fc_sym_table_wire = Vec::new();
             fc_choice.symbol_table().write_wire(&mut fc_sym_table_wire);
             let mut fc_sym_wire = Vec::new();
@@ -411,7 +417,12 @@ fn select_whole_dict_anchor_wire(
             return (sym_flags, sym_wire, Some(sym_table_wire));
         }
         let mut fc_wire = Vec::with_capacity(fc_size);
-        write_front_coded16_from_groups(narrow(distinct), &fc_group_offsets, &fc_payload, &mut fc_wire);
+        write_front_coded16_from_groups(
+            narrow(distinct),
+            &fc_group_offsets,
+            &fc_payload,
+            &mut fc_wire,
+        );
         return (FLAG_ANCHOR_FRONT_CODED, fc_wire, None);
     }
 
@@ -457,9 +468,11 @@ fn select_stride8_anchor_wire(
                 if !choice.encoder().is_empty() {
                     let mut tok_offsets = Vec::with_capacity(anchor_offsets.len());
                     let mut sym_stream = Vec::new();
-                    choice
-                        .encoder()
-                        .encode_rows_uniform(&flat_rows, &mut tok_offsets, &mut sym_stream);
+                    choice.encoder().encode_rows_uniform(
+                        &flat_rows,
+                        &mut tok_offsets,
+                        &mut sym_stream,
+                    );
                     let mut sym_table_wire = Vec::new();
                     choice.symbol_table().write_wire(&mut sym_table_wire);
                     let mut sym_wire = Vec::new();
@@ -497,9 +510,8 @@ fn encode_stride8_prefix_buf<'a, R: OwnedRowSource<'a>>(
     let anchor_rows = (anchors.data.len() >= COMPACT_ANCHOR_MIN_BYTES)
         .then(|| FlatRows::new_at(&anchors.data, &anchors.byte_offsets, None, 0).ok())
         .flatten();
-    let trained_symbol = trained_symbol.filter(|(_, enc)| {
-        anchor_rows.is_none() || enc.covers_all_bytes(&anchors.data)
-    });
+    let trained_symbol = trained_symbol
+        .filter(|(_, enc)| anchor_rows.is_none() || enc.covers_all_bytes(&anchors.data));
     let residuals = if let Some(ref anchor_src) = anchor_rows {
         encode_framed_residuals(
             &residual_view,
@@ -735,7 +747,11 @@ fn emit_framed_buf<'a, R: OwnedRowSource<'a>>(
             byte_offsets,
             payload,
         } => emit_raw_section(
-            &mut builder, anchor_mode, byte_offsets.as_deref(), payload, row_count,
+            &mut builder,
+            anchor_mode,
+            byte_offsets.as_deref(),
+            payload,
+            row_count,
             total_residual_bytes,
         )?,
         ResidualData::Symbol {
@@ -902,7 +918,10 @@ fn base_flags(null_count: u32, row_count: usize, all_ascii: bool, has_checksum: 
     flags
 }
 
-fn finish_buf(builder: WireBlockBuilder, header: BlockHeader) -> Result<FrseBuf<Vec<u8>>, FrseError> {
+fn finish_buf(
+    builder: WireBlockBuilder,
+    header: BlockHeader,
+) -> Result<FrseBuf<Vec<u8>>, FrseError> {
     let wire = builder.finish(header)?;
     let layout = ValidatedLayout::parse(&wire)?;
     Ok(FrseBuf::from_validated(wire, layout))

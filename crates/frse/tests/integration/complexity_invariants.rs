@@ -34,6 +34,12 @@ fn adversarial_substring_and_like_queries_match_reference_across_all_layouts() {
     }
     many_seg_pattern.extend_from_slice(b"%cb%");
 
+    #[cfg(not(feature = "ablation"))]
+    let configs = [
+        CodecConfig::default(),
+        CodecConfig::default().with_whole_dictionary(false),
+    ];
+    #[cfg(feature = "ablation")]
     let configs = [
         CodecConfig::default(),
         CodecConfig::default().with_whole_dictionary(false),
@@ -107,11 +113,10 @@ fn adversarial_substring_and_like_queries_match_reference_across_all_layouts() {
     }
 
     // 2. Compressed `Nibble16` adversarial long needle (`> 64B` and `<= 64B`) on hex rows.
-    let codec = FrseCodec::with_config(
-        CodecConfig::default()
-            .with_whole_dictionary(false)
-            .with_prefix_framing_enabled(false),
-    );
+    let nibble_config = CodecConfig::default().with_whole_dictionary(false);
+    #[cfg(feature = "ablation")]
+    let nibble_config = nibble_config.with_prefix_framing_enabled(false);
+    let codec = FrseCodec::with_config(nibble_config);
     let mut nibble_rows: Vec<Vec<u8>> = Vec::with_capacity(64);
     for i in 0..64usize {
         let mut row = vec![b'0'; 1_000];
@@ -184,13 +189,12 @@ fn adversarial_long_shared_prefixes_and_3byte_symbol_collisions_roundtrip() {
         })
         .collect();
     let sym_refs: Vec<&[u8]> = sym_rows.iter().map(Vec::as_slice).collect();
-    let sym_block = FrseCodec::with_config(
-        CodecConfig::default()
-            .with_whole_dictionary(false)
-            .with_prefix_framing_enabled(false),
-    )
-    .encode(&sym_refs)
-    .expect("encode shared 3-byte prefix rows");
+    let sym_config = CodecConfig::default().with_whole_dictionary(false);
+    #[cfg(feature = "ablation")]
+    let sym_config = sym_config.with_prefix_framing_enabled(false);
+    let sym_block = FrseCodec::with_config(sym_config)
+        .encode(&sym_refs)
+        .expect("encode shared 3-byte prefix rows");
     sym_block.as_page().decode().all(&mut decoded, &mut offsets);
     for (i, expected) in sym_refs.iter().enumerate() {
         let got = &decoded[offsets[i] as usize..offsets[i + 1] as usize];

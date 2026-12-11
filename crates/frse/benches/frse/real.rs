@@ -302,6 +302,8 @@ fn gen_ra_ids(num_rows: usize, count: usize) -> Vec<u32> {
     ids
 }
 
+type FrseRealOutcome = (Metric, Vec<FrseBuf<Vec<u8>>>, String);
+
 #[expect(
     clippy::too_many_arguments,
     reason = "bench driver threads reusable scratch buffers and the checksum through each call"
@@ -315,7 +317,7 @@ fn bench_frse(
     offsets: &mut Vec<u32>,
     row_buf: &mut Vec<u8>,
     checksum: &mut u64,
-) -> Result<(Metric, Vec<FrseBuf<Vec<u8>>>, String), String> {
+) -> Result<FrseRealOutcome, String> {
     let codec = FrseCodec::with_config(config);
     let _ = use_seed;
 

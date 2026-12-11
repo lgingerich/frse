@@ -649,8 +649,8 @@ mod tests {
         patterns: &[&[u8]],
         masks: &[Option<&[u64]>],
     ) {
-        let page = FrsePage::open(buf.as_bytes(), &DecodeOptions::default())
-            .expect("open_untrusted");
+        let page =
+            FrsePage::open(buf.as_bytes(), &DecodeOptions::default()).expect("open_untrusted");
         let mut actual = Vec::new();
         for &pat in patterns {
             for &mask in masks {
@@ -661,7 +661,8 @@ mod tests {
                     }
                     if ci {
                         filter
-                            .ignore_ascii_case().like(pat, &mut actual)
+                            .ignore_ascii_case()
+                            .like(pat, &mut actual)
                             .expect("ilike");
                     } else {
                         filter.like(pat, &mut actual).expect("like");
@@ -700,7 +701,10 @@ mod tests {
         let dict_rows: Vec<Option<&[u8]>> =
             (0..180).map(|i| dict_pool[i % dict_pool.len()]).collect();
         let dict_buf = encode_opt(&dict_rows);
-        assert_eq!(dict_buf.as_page().anchor_mode(), AnchorMode::WholeDictionary);
+        assert_eq!(
+            dict_buf.as_page().anchor_mode(),
+            AnchorMode::WholeDictionary
+        );
 
         let framed_owned: Vec<Option<Vec<u8>>> = (0..180usize)
             .map(|i| {
@@ -717,7 +721,10 @@ mod tests {
             .collect();
         let framed_rows: Vec<Option<&[u8]>> = framed_owned.iter().map(|r| r.as_deref()).collect();
         let framed_buf = encode_opt(&framed_rows);
-        assert_ne!(framed_buf.as_page().anchor_mode(), AnchorMode::WholeDictionary);
+        assert_ne!(
+            framed_buf.as_page().anchor_mode(),
+            AnchorMode::WholeDictionary
+        );
 
         let mut sparse_mask = vec![0u64; 180usize.div_ceil(64)];
         for i in (0..180).step_by(3) {
@@ -844,7 +851,8 @@ mod tests {
             *b = b.to_ascii_uppercase();
         }
         page.filter()
-            .ignore_ascii_case().like(&upper_pattern, &mut bitmap)
+            .ignore_ascii_case()
+            .like(&upper_pattern, &mut bitmap)
             .expect("ilike");
         assert_eq!(bitmap, vec![0b10u64]);
     }
@@ -861,7 +869,8 @@ mod tests {
         assert_eq!(bitmap, vec![0b10u64]);
 
         page.filter()
-            .ignore_ascii_case().like(b"%__A_", &mut bitmap)
+            .ignore_ascii_case()
+            .like(b"%__A_", &mut bitmap)
             .expect("ilike");
         assert_eq!(bitmap, vec![0b10u64]);
     }

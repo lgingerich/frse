@@ -414,7 +414,10 @@ impl<'a> WholeDictView<'a> {
         match self.anchor_view.as_flat() {
             Some(flat) => {
                 let rel = flat.flat_bytes_offset_in_section();
-                Some((self.anchor_section_offset + rel.start)..(self.anchor_section_offset + rel.end))
+                Some(
+                    (self.anchor_section_offset + rel.start)
+                        ..(self.anchor_section_offset + rel.end),
+                )
             }
             None => None,
         }
@@ -549,7 +552,7 @@ impl<'a> WholeDictView<'a> {
                 let take = (group_len - lane).min(end - row);
                 for &id in &group_buf[lane..lane + take] {
                     let view = dict_views[id as usize];
-                    let patched = if (view as u32) > 12 {
+                    let patched = if (view & 0xffff_ffff) > 12 {
                         view | buf_patch
                     } else {
                         view
@@ -820,8 +823,7 @@ impl<'a> SymbolPayloadView<'a> {
                 actual: section.len() as u64,
             });
         }
-        let tok_len =
-            u32::from_le_bytes([section[0], section[1], section[2], section[3]]) as usize;
+        let tok_len = u32::from_le_bytes([section[0], section[1], section[2], section[3]]) as usize;
         let stream_start = size_of::<u32>() + tok_len;
         if section.len() < stream_start {
             return Err(FrseError::Truncated {
@@ -1064,10 +1066,7 @@ pub(super) fn with_page_radix_exceptions<R>(
 /// wire bytes (zero heap allocation and zero reload on repeat queries across up to 16 concurrent
 /// columns per worker thread) and run `f(&symbol_table)`.
 #[inline]
-pub(crate) fn with_page_symbol_table<R>(
-    section: &[u8],
-    f: impl FnOnce(&SymbolTable) -> R,
-) -> R {
+pub(crate) fn with_page_symbol_table<R>(section: &[u8], f: impl FnOnce(&SymbolTable) -> R) -> R {
     let mut cache = PAGE_SYMBOL_TABLE.take();
     let hit_idx = cache
         .iter()
@@ -1151,7 +1150,10 @@ pub(super) fn compute_radix_group_spans(
             spans[lane] = (pos, pos);
             continue;
         }
-        if ctx.exceptions.is_some_and(|ex| ex.get(narrow(row_id)).is_some()) {
+        if ctx
+            .exceptions
+            .is_some_and(|ex| ex.get(narrow(row_id)).is_some())
+        {
             spans[lane] = (pos, pos);
             continue;
         }
@@ -1255,11 +1257,8 @@ impl<'a> FramedPrefixView<'a> {
                         symbol_table.map(|s| s.slice(bytes)),
                     )
                     .expect("trusted or validated Stride8 anchors"),
-                    prefix_lens: IndexedPackedU32::open_trusted(
-                        prefix_lens.slice(bytes),
-                        num_rows,
-                    )
-                    .expect("trusted or validated Stride8 prefix_lens"),
+                    prefix_lens: IndexedPackedU32::open_trusted(prefix_lens.slice(bytes), num_rows)
+                        .expect("trusted or validated Stride8 prefix_lens"),
                 }
             }
             Some(PrefixLayout::PrefixDictionary {
