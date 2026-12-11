@@ -42,7 +42,7 @@ use crate::util::indexed_packed::IndexedPackedU32;
 use crate::util::narrow;
 use crate::util::wire::{PACKED_GROUP_SIZE, WireReader};
 
-const SYMBOL_TABLE_TLS_SLOTS: usize = 4;
+const SYMBOL_TABLE_TLS_SLOTS: usize = 16;
 
 struct SymbolTableCacheEntry {
     wire: Vec<u8>,
@@ -50,7 +50,7 @@ struct SymbolTableCacheEntry {
 }
 
 thread_local! {
-    /// Small 4-slot per-thread LRU cache of unpacked `SymbolTable`s keyed by `[1] SYMBOL_TABLE`
+    /// Small 16-slot per-thread LRU cache of unpacked `SymbolTable`s keyed by `[1] SYMBOL_TABLE`
     /// wire bytes (avoids multi-column thrashing when a worker thread scans several string columns
     /// concurrently; taken/returned via `Cell` so re-entrancy and unwinds stay safe).
     static PAGE_SYMBOL_TABLE: Cell<Vec<SymbolTableCacheEntry>> = const { Cell::new(Vec::new()) };
@@ -1060,8 +1060,8 @@ pub(super) fn with_page_radix_exceptions<R>(
     Ok(result)
 }
 
-/// Unpack `[1] SYMBOL_TABLE` into a reusable 4-slot per-thread LRU `SymbolTable` cache keyed by
-/// wire bytes (zero heap allocation and zero reload on repeat queries across up to 4 concurrent
+/// Unpack `[1] SYMBOL_TABLE` into a reusable 16-slot per-thread LRU `SymbolTable` cache keyed by
+/// wire bytes (zero heap allocation and zero reload on repeat queries across up to 16 concurrent
 /// columns per worker thread) and run `f(&symbol_table)`.
 #[inline]
 pub(crate) fn with_page_symbol_table<R>(

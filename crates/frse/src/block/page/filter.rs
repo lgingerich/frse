@@ -16,7 +16,7 @@ use fearless_simd::{Level, dispatch};
 use super::{
     FramedPrefixView, FrsePage, ParsedRadixMeta, PrefixCursor, RadixGroupCtx, RadixPayloadView,
     RawPayloadView, SymbolPayloadView, bitmap_words, compute_radix_group_spans,
-    with_page_radix_exceptions, with_page_symbol_table,
+    with_optional_page_symbol_table, with_page_radix_exceptions, with_page_symbol_table,
 };
 use crate::block::anchor_view::{AnchorView, FlatAnchorView};
 use crate::block::layout::{
@@ -1311,6 +1311,7 @@ struct PrefixDictNfaCache<'a> {
     row_anchors: &'a [u8],
     pfx_hit: [bool; 256],
     pfx_tail_state: [u32; 256],
+    dirty_mask: [u64; 4],
     any_pfx_hit: bool,
     any_pfx_tail_nonzero: bool,
 }
@@ -1324,6 +1325,7 @@ impl<'a> PrefixDictNfaCache<'a> {
     ) -> Self {
         let mut pfx_hit = [false; 256];
         let mut pfx_tail_state = [0u32; 256];
+        let mut dirty_mask = [0u64; 4];
         let mut any_pfx_hit = false;
         let mut any_pfx_tail_nonzero = false;
         let dict_len = (anchors.len() as usize).min(256);
@@ -1337,11 +1339,13 @@ impl<'a> PrefixDictNfaCache<'a> {
             pfx_hit[id] = hit;
             if hit {
                 any_pfx_hit = true;
+                dirty_mask[id >> 6] |= 1u64 << (id & 63);
             } else {
                 let tail = nfa.eval_tail_state(pfx);
                 pfx_tail_state[id] = tail;
                 if tail != 0 {
                     any_pfx_tail_nonzero = true;
+                    dirty_mask[id >> 6] |= 1u64 << (id & 63);
                 }
             }
         }
@@ -1350,6 +1354,7 @@ impl<'a> PrefixDictNfaCache<'a> {
             row_anchors,
             pfx_hit,
             pfx_tail_state,
+            dirty_mask,
             any_pfx_hit,
             any_pfx_tail_nonzero,
         }
@@ -1358,6 +1363,25 @@ impl<'a> PrefixDictNfaCache<'a> {
     #[inline(always)]
     const fn can_prescan_group(&self) -> bool {
         !self.any_pfx_hit && !self.any_pfx_tail_nonzero
+    }
+
+    #[inline(always)]
+    const fn is_dirty(&self, id: usize) -> bool {
+        (self.dirty_mask[id >> 6] >> (id & 63)) & 1 != 0
+    }
+
+    #[inline]
+    fn dirty_rows_mask(&self, group_start: usize, mut active: u64) -> u64 {
+        let mut dirty = 0u64;
+        while active != 0 {
+            let lane = active.trailing_zeros() as usize;
+            active &= active - 1;
+            let id = usize::from(self.row_anchors[group_start + lane]);
+            if self.is_dirty(id) {
+                dirty |= 1u64 << lane;
+            }
+        }
+        dirty
     }
 
     #[expect(clippy::too_many_arguments, reason = "internal PrefixDict NFA row check helper")]
@@ -1372,10 +1396,11 @@ impl<'a> PrefixDictNfaCache<'a> {
         rlen: usize,
         toks: Range<usize>,
         first_hit_token: usize,
+        is_dirty_row: bool,
         pfx_cursor: &mut PrefixCursor,
         row_buf: &mut Vec<u8>,
     ) -> bool {
-        let candidate = if self.can_prescan_group() {
+        let candidate = if !is_dirty_row {
             toks.end > first_hit_token && nfa.scan_tokens(table, stream, toks.clone(), 0)
         } else {
             let id = usize::from(self.row_anchors[row_id]);
@@ -1481,6 +1506,46 @@ fn filter_contains_symbol_nfa(
     Ok(())
 }
 
+/// Prescan a 64-row NFA group, returning `Some((remaining_active, dirty_rows, first_hit_token))`
+/// or `None` if the entire group is eliminated.
+#[expect(clippy::too_many_arguments, reason = "internal NFA group prescan helper")]
+#[inline]
+fn prescan_nfa_group(
+    can_prescan: bool,
+    prefix_dict: Option<&PrefixDictNfaCache<'_>>,
+    table: &SymbolTable,
+    nfa: &NfaFilter<'_>,
+    stream: &[u8],
+    group_start: usize,
+    active: u64,
+    group_tokens: Range<usize>,
+) -> Option<(u64, u64, usize)> {
+    if can_prescan {
+        if active.count_ones() <= 4 {
+            return Some((active, 0, 0));
+        }
+        if group_tokens.is_empty() {
+            return None;
+        }
+        let hit_tok = nfa.scan_tokens_find(table, stream, group_tokens, 0)?;
+        return Some((active, 0, hit_tok));
+    }
+    let Some(cache) = prefix_dict else {
+        return Some((active, 0, 0));
+    };
+    let dirty_rows = cache.dirty_rows_mask(group_start, active);
+    let clean_rows = active & !dirty_rows;
+    if clean_rows.count_ones() <= 4 {
+        return Some((active, dirty_rows, 0));
+    }
+    if !group_tokens.is_empty()
+        && let Some(hit_tok) = nfa.scan_tokens_find(table, stream, group_tokens, 0)
+    {
+        return Some((active, dirty_rows, hit_tok));
+    }
+    (dirty_rows != 0).then_some((dirty_rows, dirty_rows, 0))
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "internal 64-row NFA group loop"
@@ -1506,7 +1571,7 @@ fn run_nfa_group_loop(
     let mut pfx_cursor = PrefixCursor::new();
     let mut row_buf = Vec::new();
     for (g, out_word) in out.iter_mut().enumerate().take(lens.group_count()) {
-        let mut active = active_word(page, selection_mask, g);
+        let active = active_word(page, selection_mask, g);
         if active == 0 {
             continue;
         }
@@ -1521,17 +1586,12 @@ fn run_nfa_group_loop(
         for i in 0..glen {
             tok_offsets[i + 1] = tok_offsets[i] + tcnt_buf[i] as usize;
         }
-        let mut first_hit_token = 0usize;
-        if can_prescan && active.count_ones() > 4 {
-            let (gs, ge) = (tok_offsets[0], tok_offsets[glen]);
-            if gs == ge {
-                continue;
-            }
-            let Some(hit_tok) = nfa.scan_tokens_find(table, sym_view.stream, gs..ge, 0) else {
-                continue;
-            };
-            first_hit_token = hit_tok;
-        }
+        let Some((mut active, dirty_rows, first_hit_token)) = prescan_nfa_group(
+            can_prescan, prefix_dict, table, nfa, sym_view.stream, group_start, active,
+            tok_offsets[0]..tok_offsets[glen],
+        ) else {
+            continue;
+        };
         let mut bits = 0u64;
         while active != 0 {
             let lane = active.trailing_zeros() as usize;
@@ -1545,7 +1605,7 @@ fn run_nfa_group_loop(
             let matched = if let Some(cache) = prefix_dict {
                 cache.check_row(
                     ctx, table, nfa, sym_view.stream, row_id, rlen, toks, first_hit_token,
-                    &mut pfx_cursor, &mut row_buf,
+                    ((dirty_rows >> lane) & 1) != 0, &mut pfx_cursor, &mut row_buf,
                 )
             } else {
                 let plen = if ctx.is_direct { 0 } else { plen_buf[lane] as usize };
@@ -2259,68 +2319,70 @@ fn filter_eq_stride8_radix(
     let Ok(tlen) = u32::try_from(needle.len()) else {
         return;
     };
-    let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
-    let mut plen_buf = [0u32; PACKED_GROUP_SIZE];
-    let mut res_lens = [0u32; PACKED_GROUP_SIZE];
-    let mut spans = [(0usize, 0usize); PACKED_GROUP_SIZE];
-    let mut skel_packed = Vec::new();
-
-    for (g, out_word) in out.iter_mut().enumerate().take(lens.group_count()) {
-        let mut active = active_word(page, selection_mask, g);
-        if active == 0 {
-            continue;
-        }
-        let glen = lens.unpack_group(g, &mut rlen_buf);
-        let mut matching_len = 0u64;
-        while active != 0 {
-            let lane = active.trailing_zeros() as usize;
-            active &= active - 1;
-            if rlen_buf[lane] == tlen {
-                matching_len |= 1u64 << lane;
-            }
-        }
-        if matching_len == 0 {
-            continue;
-        }
-        prefix_view.unpack_group_prefix_lens(g, glen, &mut plen_buf);
-        for i in 0..glen {
-            res_lens[i] = rlen_buf[i] - plen_buf[i];
-        }
-        compute_radix_group_spans(ctx, g, &res_lens, &mut spans);
-        let base = g * PACKED_GROUP_SIZE;
-        let mut bits = 0u64;
+    with_optional_page_symbol_table(prefix_view.symbol_table_wire(), |sym_table| {
+        let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
+        let mut plen_buf = [0u32; PACKED_GROUP_SIZE];
+        let mut res_lens = [0u32; PACKED_GROUP_SIZE];
+        let mut spans = [(0usize, 0usize); PACKED_GROUP_SIZE];
         let mut pfx_cursor = PrefixCursor::new();
-        while matching_len != 0 {
-            let lane = matching_len.trailing_zeros() as usize;
-            matching_len &= matching_len - 1;
-            let row_id = base + lane;
-            let plen = plen_buf[lane] as usize;
-            let pfx = pfx_cursor.row_prefix(prefix_view, row_id, plen, None);
-            if !needle.starts_with(pfx) {
+        let mut skel_packed = Vec::new();
+
+        for (g, out_word) in out.iter_mut().enumerate().take(lens.group_count()) {
+            let mut active = active_word(page, selection_mask, g);
+            if active == 0 {
                 continue;
             }
-            let rem = &needle[plen..];
-            let (pstart, pend) = spans[lane];
-            let matched = if rem.is_empty() {
-                true
-            } else if pstart == pend {
-                ctx.exceptions
-                    .and_then(|e| e.get(narrow(row_id)))
-                    .is_some_and(|raw| raw == rem)
-            } else {
-                radix_clean_row_eq(
-                    ctx.meta,
-                    &ctx.radix_view.payload[pstart..pend],
-                    rem,
-                    &mut skel_packed,
-                )
-            };
-            if matched {
-                bits |= 1u64 << lane;
+            let glen = lens.unpack_group(g, &mut rlen_buf);
+            let mut matching_len = 0u64;
+            while active != 0 {
+                let lane = active.trailing_zeros() as usize;
+                active &= active - 1;
+                if rlen_buf[lane] == tlen {
+                    matching_len |= 1u64 << lane;
+                }
             }
+            if matching_len == 0 {
+                continue;
+            }
+            prefix_view.unpack_group_prefix_lens(g, glen, &mut plen_buf);
+            for i in 0..glen {
+                res_lens[i] = rlen_buf[i] - plen_buf[i];
+            }
+            compute_radix_group_spans(ctx, g, &res_lens, &mut spans);
+            let base = g * PACKED_GROUP_SIZE;
+            let mut bits = 0u64;
+            while matching_len != 0 {
+                let lane = matching_len.trailing_zeros() as usize;
+                matching_len &= matching_len - 1;
+                let row_id = base + lane;
+                let plen = plen_buf[lane] as usize;
+                let pfx = pfx_cursor.row_prefix(prefix_view, row_id, plen, sym_table);
+                if !needle.starts_with(pfx) {
+                    continue;
+                }
+                let rem = &needle[plen..];
+                let (pstart, pend) = spans[lane];
+                let matched = if rem.is_empty() {
+                    true
+                } else if pstart == pend {
+                    ctx.exceptions
+                        .and_then(|e| e.get(narrow(row_id)))
+                        .is_some_and(|raw| raw == rem)
+                } else {
+                    radix_clean_row_eq(
+                        ctx.meta,
+                        &ctx.radix_view.payload[pstart..pend],
+                        rem,
+                        &mut skel_packed,
+                    )
+                };
+                if matched {
+                    bits |= 1u64 << lane;
+                }
+            }
+            *out_word = bits;
         }
-        *out_word = bits;
-    }
+    });
 }
 
 #[expect(

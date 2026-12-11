@@ -1595,3 +1595,211 @@ fn decode_indices_symbol_sparse_dense_and_nulls() {
         assert_eq!((out, offs), ref_rows.decode_indices(&exp_dense));
     }
 }
+
+fn build_mixed_dirty_prefix_dict_rows() -> Vec<String> {
+    let p0 = "https://alpha.example.com/static/assets/dir/";
+    let p1 = "https://beta.example.com/static/assets/dir/";
+    let p2 = "https://gamma.example.com/static/assets/log";
+    let p3 = "https://google.example.com/static/assets/dir/";
+    let words = [
+        "alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "hotel", "india", "juliet",
+        "kilo", "lima", "mike", "november", "oscar", "papa", "quebec", "romeo", "sierra",
+        "tango", "uniform", "victor", "whiskey", "xray", "yankee", "zulu",
+    ];
+    (0..384usize)
+        .map(|i| {
+            let (g, lane) = (i / 64, i % 64);
+            let clean = if lane % 2 == 0 { p0 } else { p1 };
+            let (w1, w2) = (words[i % words.len()], words[(i * 7 + 3) % words.len()]);
+            match (g, lane) {
+                (1, 3) => format!("{p3}{w1}/row-{i}/prefix-only-hit-{w2}.html"),
+                (1, 11) => format!("{p2}oogle/{w1}/row-{i}/crossing-hit.html"),
+                (1, 19) => format!("{p2}/{w1}/row-{i}/dirty-tail-no-match.html"),
+                (2, 2) => format!("{p3}{w1}/row-{i}/early-prefix-hit.html"),
+                (2, 5) => format!("{p2}oogle/{w1}/row-{i}/early-crossing-hit.html"),
+                (2, 7) => format!("{p2}OOGLE/{w1}/row-{i}/early-ci-crossing-hit.html"),
+                (2, 50) => format!("{p0}{w1}/row-{i}/late-google-residual-hit-{w2}.html"),
+                (2, 55) => format!("{p1}{w1}/row-{i}/late-GoOgLe-ci-residual-hit-{w2}.html"),
+                (3, 4) => format!("{p2}oogle-long-needle-verify-12345/{w1}/row-{i}.html"),
+                (3, 48) => format!("{p0}{w1}/row-{i}/google-long-needle-verify-12345-{w2}.html"),
+                (4 | 5, 1) => format!("{p2}OoGlE/{w1}/row-{i}/mixed-case-cross.html"),
+                (4 | 5, 33) => format!("{p3}{w1}/row-{i}/prefix-hit-late-group-{w2}.html"),
+                (4 | 5, 60) => format!("{p1}{w1}/row-{i}/tail-google-hit-{w2}.html"),
+                _ => format!("{clean}{w1}/{i}/{w2}-clean-{lane}.html"),
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn prefix_dict_nfa_per_group_prescan_mixed_dirty_and_clean() {
+    let storage = build_mixed_dirty_prefix_dict_rows();
+    let rows: Vec<&[u8]> = storage.iter().map(String::as_bytes).collect();
+    let buf = FrseCodec::with_config(CodecConfig::default().with_whole_dictionary(false))
+        .encode(&rows)
+        .expect("encode PrefixDict+Symbol page");
+    let page = buf.as_page();
+    assert_eq!(page.anchor_mode(), AnchorMode::PrefixDictionary);
+    assert_eq!(page.residual_mode(), ResidualMode::Symbol);
+
+    let sel_mask: Vec<u64> = (0..rows.len().div_ceil(64))
+        .map(|g| if g % 2 == 0 { u64::MAX } else { 0xAAAA_AAAA_AAAA_AAAA })
+        .collect();
+    let needles: &[&[u8]] = &[
+        b"google",
+        b"GOOGLE",
+        b"GoOgLe",
+        b"google-long-needle-verify-12345",
+        b"never-present-token",
+    ];
+    let mut out = Vec::new();
+    for &needle in needles {
+        for ignore_case in [false, true] {
+            for mask_opt in [None, Some(sel_mask.as_slice())] {
+                let mut f = page.filter();
+                if ignore_case {
+                    f = f.ignore_ascii_case();
+                }
+                if let Some(m) = mask_opt {
+                    f = f.with_selection_mask(m);
+                }
+                f.contains(needle, &mut out).expect("contains");
+                let got = bitmap_to_vec(&out, rows.len());
+                for (i, &row) in rows.iter().enumerate() {
+                    let selected = mask_opt.is_none_or(|m| (m[i / 64] >> (i % 64)) & 1 != 0);
+                    let expected = selected
+                        && row.windows(needle.len()).any(|w| {
+                            if ignore_case { w.eq_ignore_ascii_case(needle) } else { w == needle }
+                        });
+                    assert_eq!(got[i], expected, "row {i} ignore_case={ignore_case}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn stride8_nibble16_eq_filter_parity() {
+    // Sorted strings where each 8-row stride has a distinct long prefix + hex suffix
+    // naturally select Stride8Prefix + Nibble16. Include a few exception rows containing 'Z'
+    // to also exercise exception equality.
+    let mut storage = Vec::with_capacity(512);
+    for i in 0..512usize {
+        let bucket = i / 8;
+        let mix = (i as u64)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            .wrapping_add(0x1234_5678_9ABC_DEF0);
+        let digits = format!("{mix:020}{:04}", (mix >> 17) % 10_000);
+        let len = 20 + (i % 5);
+        if i == 17 || i == 240 {
+            storage.push(format!(
+                "shard-{bucket:03}/partition-{bucket:04}/event-Z{}",
+                &digits[..len - 1]
+            ));
+        } else {
+            storage.push(format!(
+                "shard-{bucket:03}/partition-{bucket:04}/event-{}",
+                &digits[..len]
+            ));
+        }
+    }
+    storage.sort();
+    let rows: Vec<&[u8]> = storage.iter().map(String::as_bytes).collect();
+    let buf = FrseCodec::with_config(CodecConfig::default().with_whole_dictionary(false))
+        .encode(&rows)
+        .expect("encode Stride8+Nibble16 page");
+    let page = buf.as_page();
+    assert_eq!(page.anchor_mode(), AnchorMode::Stride8Prefix);
+    assert_eq!(page.residual_mode(), ResidualMode::Nibble16);
+
+    let sel_mask: Vec<u64> = vec![0x5555_5555_5555_5555; rows.len().div_ceil(64)];
+    let needles: Vec<&[u8]> = vec![
+        rows[0],
+        rows[42],
+        rows[511],
+        storage.iter().find(|s| s.contains('Z')).expect("exception row").as_bytes(),
+        b"shard-005/partition-0005/event-ffffffffffffffff",
+        b"other-005/partition-0005/event-000000000000002a",
+        b"short",
+        b"",
+    ];
+    let mut out = Vec::new();
+    for needle in needles {
+        for mask_opt in [None, Some(sel_mask.as_slice())] {
+            let mut f = page.filter();
+            if let Some(m) = mask_opt {
+                f = f.with_selection_mask(m);
+            }
+            f.eq(needle, &mut out).expect("eq");
+            let got = bitmap_to_vec(&out, rows.len());
+            for (i, &row) in rows.iter().enumerate() {
+                let selected = mask_opt.is_none_or(|m| (m[i / 64] >> (i % 64)) & 1 != 0);
+                assert_eq!(got[i], selected && row == needle, "mismatch at row {i}");
+            }
+        }
+    }
+}
+
+#[test]
+fn prefix_dict_and_stride8_symbol_chunked_decode_parity() {
+    let n = 600usize;
+    let mut validity = vec![0u8; n.div_ceil(8)];
+    let (mut pfx_dict_storage, mut stride8_storage) = (Vec::with_capacity(n), Vec::with_capacity(n));
+    let hosts = [
+        "https://cdn0.example.org/assets/v2/",
+        "https://cdn1.example.org/assets/v2/",
+        "https://api.service.internal/records/",
+        "https://media.static.net/images/2026/",
+    ];
+    for i in 0..n {
+        if i % 29 == 0 {
+            pfx_dict_storage.push(String::new());
+            stride8_storage.push(String::new());
+            continue;
+        }
+        validity[i / 8] |= 1u8 << (i % 8);
+        let (p_row, s_row) = if i % 31 == 0 {
+            (String::new(), String::new())
+        } else if i % 23 == 0 {
+            (hosts[i % hosts.len()].to_string(), format!("org/project/module-{:02}/", i / 100))
+        } else {
+            (
+                format!("{}bundle-{i:04}-chunk-payload-segment-{}.js?v={}", hosts[i % hosts.len()], i % 17, i % 7),
+                format!("org/project/module-{:02}/component-{:03}/handler_row_{i:04}_payload_ok", i / 100, (i / 8) % 25),
+            )
+        };
+        pfx_dict_storage.push(p_row);
+        stride8_storage.push(s_row);
+    }
+
+    for &(storage, expected_anchor) in &[
+        (pfx_dict_storage.as_slice(), AnchorMode::PrefixDictionary),
+        (stride8_storage.as_slice(), AnchorMode::Stride8Prefix),
+    ] {
+        let rows: Vec<&[u8]> = storage.iter().map(String::as_bytes).collect();
+        let ref_rows = RefRows { rows: &rows, validity: Some(&validity) };
+        let buf = FrseCodec::with_config(CodecConfig::default().with_whole_dictionary(false))
+            .encode_with(EncodeInput::slices(&rows).with_validity(&validity))
+            .expect("encode symbol page");
+        let page = buf.as_page();
+        assert_eq!(page.anchor_mode(), expected_anchor);
+        assert_eq!(page.residual_mode(), ResidualMode::Symbol);
+
+        let (mut out, mut offs) = (Vec::new(), Vec::new());
+        page.decode().all(&mut out, &mut offs);
+        assert_eq!((out.clone(), offs.clone()), ref_rows.decode_all());
+
+        let mut slice_out = vec![0u8; page.total_raw_bytes() as usize];
+        let mut slice_offs = vec![0u32; n + 1];
+        assert_eq!(
+            page.decode().all_into(&mut slice_out, &mut slice_offs).expect("all_into"),
+            page.total_raw_bytes(),
+        );
+        assert_eq!((slice_out, slice_offs), ref_rows.decode_all());
+
+        for r in [0..0u32, 100..100, 5..12, 250..260, 64..320, 37..543, 0..600] {
+            page.decode().range(r.clone(), &mut out, &mut offs).expect("range");
+            assert_eq!((out.clone(), offs.clone()), ref_rows.decode_range(r));
+        }
+    }
+}
