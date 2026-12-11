@@ -45,25 +45,8 @@ use crate::util::wire::{PACKED_GROUP_SIZE, WireReader};
 const SYMBOL_TABLE_TLS_SLOTS: usize = 4;
 
 struct SymbolTableCacheEntry {
-    hash: u64,
     wire: Vec<u8>,
     table: SymbolTable,
-}
-
-#[inline]
-fn hash_wire_bytes(bytes: &[u8]) -> u64 {
-    // Fast 64-bit FNV-1a over 8-byte chunks + tail for TLS cache pre-filtering.
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    let (chunks, tail) = bytes.as_chunks::<8>();
-    for chunk in chunks {
-        h ^= u64::from_le_bytes(*chunk);
-        h = h.wrapping_mul(0x0100_0000_01b3);
-    }
-    for &b in tail {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0100_0000_01b3);
-    }
-    h
 }
 
 thread_local! {
@@ -481,6 +464,102 @@ impl<'a> WholeDictView<'a> {
     #[inline]
     pub fn materialize_dict(&self, data: &mut Vec<u8>, offsets: &mut Vec<u32>) {
         self.anchor_view.materialize_all(data, offsets);
+    }
+
+    /// Restart group size for lazy per-group dictionary decoding (`16` for `FrontCoded16` and
+    /// `FrontCodedSymbol16`, `1` for `Flat` and `SymbolFlat`).
+    #[inline(always)]
+    #[must_use]
+    pub const fn group_size(&self) -> u32 {
+        self.anchor_view.group_size()
+    }
+
+    /// Decode a single restart group `group_index` into `out_data` and `out_offsets` (clearing
+    /// both buffers first, with `out_offsets[0] == 0`).
+    ///
+    /// For front-coded dictionaries (`group_size() == 16`), decodes up to 16 entries in that
+    /// restart group; for flat or symbol-flat dictionaries (`group_size() == 1`), decodes the
+    /// single entry `group_index`. Enables lazy per-group dictionary caching in Arrow/Vortex.
+    ///
+    /// # Errors
+    /// Returns [`FrseError::IdOutOfBounds`] if `group_index >= ceil(dictionary_count / group_size)`.
+    #[inline]
+    pub fn decode_group(
+        &self,
+        group_index: u32,
+        out_data: &mut Vec<u8>,
+        out_offsets: &mut Vec<u32>,
+    ) -> Result<(), FrseError> {
+        self.anchor_view
+            .decode_group(group_index, out_data, out_offsets)
+    }
+
+    /// Unpack dictionary IDs for `range` in stack chunks and append patched 16-byte German-string
+    /// `u128` views into `out_views`.
+    ///
+    /// Each entry in `dict_views` must use the little-endian Arrow `ByteView` / Vortex
+    /// `BinaryView` layout with `buffer_index == 0` for out-of-line (`len > 12`) entries:
+    /// - `len <= 12`: `[len: u32][bytes padded with 0 to 12 bytes]`
+    /// - `len > 12`: `[len: u32][prefix: 4B][buf_idx: u32][offset: u32]`
+    ///
+    /// When `buffer_id == 0`, views are copied directly from `dict_views`; otherwise out-of-line
+    /// views (`(view as u32) > 12`) have `buffer_id` OR'd into bits `64..96`.
+    ///
+    /// # Errors
+    /// Returns [`FrseError::RangeOutOfBounds`] if `range` is inverted or exceeds
+    /// `self.row_count()`, or [`FrseError::BufferTooSmall`] if `dict_views.len() <
+    /// self.dictionary_count()`.
+    pub fn gather_views_range(
+        &self,
+        range: Range<u32>,
+        dict_views: &[u128],
+        buffer_id: u32,
+        out_views: &mut Vec<u128>,
+    ) -> Result<(), FrseError> {
+        FrseError::check_range(&range, self.row_count)?;
+        let dict_count = self.dictionary_count() as usize;
+        if dict_views.len() < dict_count {
+            return Err(FrseError::buffer_too_small(dict_count as u64));
+        }
+        let len = (range.end - range.start) as usize;
+        if len == 0 {
+            return Ok(());
+        }
+        out_views.reserve(len);
+        let mut row = range.start as usize;
+        let end = range.end as usize;
+        let mut group_buf = [0u32; MINI_BLOCK_ROWS];
+        if buffer_id == 0 {
+            while row < end {
+                let group_index = row >> 6;
+                let lane = row & 63;
+                let group_len = self.ids.unpack_group(group_index, &mut group_buf);
+                let take = (group_len - lane).min(end - row);
+                for &id in &group_buf[lane..lane + take] {
+                    out_views.push(dict_views[id as usize]);
+                }
+                row += take;
+            }
+        } else {
+            let buf_patch = u128::from(buffer_id) << 64;
+            while row < end {
+                let group_index = row >> 6;
+                let lane = row & 63;
+                let group_len = self.ids.unpack_group(group_index, &mut group_buf);
+                let take = (group_len - lane).min(end - row);
+                for &id in &group_buf[lane..lane + take] {
+                    let view = dict_views[id as usize];
+                    let patched = if (view as u32) > 12 {
+                        view | buf_patch
+                    } else {
+                        view
+                    };
+                    out_views.push(patched);
+                }
+                row += take;
+            }
+        }
+        Ok(())
     }
 
     /// Decode dictionary entry `dictionary_id` into `buf` (clearing `buf` first).
@@ -989,17 +1068,15 @@ pub(crate) fn with_page_symbol_table<R>(
     section: &[u8],
     f: impl FnOnce(&SymbolTable) -> R,
 ) -> R {
-    let hash = hash_wire_bytes(section);
     let mut cache = PAGE_SYMBOL_TABLE.take();
     let hit_idx = cache
         .iter()
-        .position(|e| e.hash == hash && e.wire.len() == section.len() && e.wire.as_slice() == section);
+        .position(|e| e.wire.len() == section.len() && e.wire.as_slice() == section);
 
-    let idx = if let Some(pos) = hit_idx {
+    if let Some(pos) = hit_idx {
         if pos != 0 {
             cache[..=pos].rotate_right(1);
         }
-        0
     } else if cache.len() < SYMBOL_TABLE_TLS_SLOTS {
         let mut table = SymbolTable::empty();
         let mut reader = WireReader::new(section);
@@ -1009,12 +1086,10 @@ pub(crate) fn with_page_symbol_table<R>(
         cache.insert(
             0,
             SymbolTableCacheEntry {
-                hash,
                 wire: section.to_vec(),
                 table,
             },
         );
-        0
     } else {
         // Reuse the least-recently-used slot's allocations.
         let mut entry = cache.pop().expect("cache non-empty");
@@ -1023,14 +1098,12 @@ pub(crate) fn with_page_symbol_table<R>(
             .table
             .reload_from_wire(&mut reader)
             .expect("trusted or validated SymbolTable wire section");
-        entry.hash = hash;
         entry.wire.clear();
         entry.wire.extend_from_slice(section);
         cache.insert(0, entry);
-        0
-    };
+    }
 
-    let result = f(&cache[idx].table);
+    let result = f(&cache[0].table);
     PAGE_SYMBOL_TABLE.set(cache);
     result
 }

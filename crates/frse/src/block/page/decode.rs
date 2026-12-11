@@ -1208,30 +1208,28 @@ fn decode_radix_range(
     })
 }
 
-struct RadixRegs<S: fearless_simd::Simd> {
-    nibble: Option<NibbleSimdRegisters<S>>,
-    skel: Option<SkeletonSimdRegisters<S>>,
-    r64: Option<Radix64SimdRegisters<S>>,
+enum RadixRegs<S: fearless_simd::Simd> {
+    Nibble16(NibbleSimdRegisters<S>),
+    SkeletonNibble16 {
+        nibble: NibbleSimdRegisters<S>,
+        skel: SkeletonSimdRegisters<S>,
+    },
+    Radix64(Radix64SimdRegisters<S>),
 }
 
 impl<S: fearless_simd::Simd> RadixRegs<S> {
     fn load(simd: S, meta: &ParsedRadixMeta) -> Self {
         match meta {
-            ParsedRadixMeta::Nibble16 { alphabet } => Self {
-                nibble: Some(NibbleSimdRegisters::load(simd, alphabet)),
-                skel: None,
-                r64: None,
+            ParsedRadixMeta::Nibble16 { alphabet } => {
+                Self::Nibble16(NibbleSimdRegisters::load(simd, alphabet))
+            }
+            ParsedRadixMeta::SkeletonNibble16 { alphabet, skeleton } => Self::SkeletonNibble16 {
+                nibble: NibbleSimdRegisters::load(simd, alphabet),
+                skel: SkeletonSimdRegisters::load(simd, skeleton),
             },
-            ParsedRadixMeta::SkeletonNibble16 { alphabet, skeleton } => Self {
-                nibble: Some(NibbleSimdRegisters::load(simd, alphabet)),
-                skel: Some(SkeletonSimdRegisters::load(simd, skeleton)),
-                r64: None,
-            },
-            ParsedRadixMeta::Radix64 { alphabet } => Self {
-                nibble: None,
-                skel: None,
-                r64: Some(Radix64SimdRegisters::load(simd, alphabet)),
-            },
+            ParsedRadixMeta::Radix64 { alphabet } => {
+                Self::Radix64(Radix64SimdRegisters::load(simd, alphabet))
+            }
         }
     }
 }
@@ -1257,35 +1255,39 @@ fn decode_radix_row_dispatch<S: fearless_simd::Simd>(
         return;
     }
     if pstart + 64 <= ctx.radix_view.payload.len() && res_len + 64 <= target.len() {
-        match ctx.meta {
-            ParsedRadixMeta::Nibble16 { .. } => {
+        match (regs, ctx.meta) {
+            (&RadixRegs::Nibble16(nibble), _) => {
                 decode_nibble16_simd(
                     simd,
                     &ctx.radix_view.payload[pstart..],
                     res_len,
-                    regs.nibble.expect("nibble regs"),
+                    nibble,
                     target,
                 );
             }
-            ParsedRadixMeta::Radix64 { alphabet } => {
+            (&RadixRegs::Radix64(r64), ParsedRadixMeta::Radix64 { alphabet }) => {
                 decode_radix64_simd(
                     ctx.radix_view.payload,
                     pstart..pend,
                     res_len,
-                    regs.r64.expect("radix64 regs"),
+                    r64,
                     alphabet,
                     target,
                 );
             }
-            ParsedRadixMeta::SkeletonNibble16 { skeleton, .. } => {
+            (
+                &RadixRegs::SkeletonNibble16 { nibble, skel },
+                ParsedRadixMeta::SkeletonNibble16 { skeleton, .. },
+            ) => {
                 skeleton.decode_row_simd(
                     simd,
                     &ctx.radix_view.payload[pstart..],
-                    regs.nibble.expect("nibble regs"),
-                    regs.skel.expect("skeleton regs"),
+                    nibble,
+                    skel,
                     target,
                 );
             }
+            _ => unreachable!("RadixRegs::load always matches ctx.meta"),
         }
     } else {
         decode_radix_row_scalar(

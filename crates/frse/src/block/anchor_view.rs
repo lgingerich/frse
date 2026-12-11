@@ -9,6 +9,7 @@
 //! - [`SymbolFlatAnchorView`] (`10`): `n_anchors: u32 LE`, `tok_counts_wire_len: u32 LE`,
 //!   `IndexedPackedU32` token counts (`n_anchors` entries), `symbol_stream: [u8]`.
 //! - [`FrontCodedSymbol16AnchorView`] (`11`): `n_anchors: u32 LE`,
+//!   `total_materialized_bytes: u32 LE`, `quarter_fc_bytes: [u32 LE; 4]`,
 //!   `group_token_offsets: [u32 LE; n_groups + 1]`, `symbol_stream: [u8]`, where each 16-entry
 //!   group's `FrontCoded16` bytes are Symbol-encoded.
 
@@ -148,15 +149,47 @@ pub(crate) fn write_symbol_flat_anchors(
     out.extend_from_slice(symbol_stream);
 }
 
-/// Write a `FrontCodedSymbol16` anchor section from `n_anchors`, `group_token_offsets`
-/// (`n_groups + 1` entries), and packed `symbol_stream` bytes.
+/// Write a `FrontCodedSymbol16` anchor section from `n_anchors`, `total_materialized_bytes`,
+/// `fc_group_offsets` (`n_groups + 1` uncompressed front-coded group byte offsets),
+/// `group_token_offsets` (`n_groups + 1` entries), and packed `symbol_stream` bytes.
 pub(crate) fn write_front_coded_symbol16_anchors(
     n_anchors: u32,
+    total_materialized_bytes: u32,
+    fc_group_offsets: &[u32],
     group_token_offsets: &[u32],
     symbol_stream: &[u8],
     out: &mut Vec<u8>,
 ) {
+    let n_groups = (n_anchors as usize).div_ceil(FRONT_CODE_GROUP_SIZE);
+    assert_eq!(
+        fc_group_offsets.len(),
+        n_groups + 1,
+        "fc_group_offsets must have n_groups + 1 entries"
+    );
+    assert_eq!(
+        group_token_offsets.len(),
+        n_groups + 1,
+        "group_token_offsets must have n_groups + 1 entries"
+    );
+    let quarter_fc_bytes = if n_groups >= 4 {
+        let g1 = n_groups / 4;
+        let g2 = n_groups / 2;
+        let g3 = (n_groups * 3) / 4;
+        [
+            fc_group_offsets[g1],
+            fc_group_offsets[g2] - fc_group_offsets[g1],
+            fc_group_offsets[g3] - fc_group_offsets[g2],
+            fc_group_offsets[n_groups] - fc_group_offsets[g3],
+        ]
+    } else {
+        [fc_group_offsets[n_groups], 0, 0, 0]
+    };
+
     out.extend_from_slice(&n_anchors.to_le_bytes());
+    out.extend_from_slice(&total_materialized_bytes.to_le_bytes());
+    for q in quarter_fc_bytes {
+        out.extend_from_slice(&q.to_le_bytes());
+    }
     for &off in group_token_offsets {
         out.extend_from_slice(&off.to_le_bytes());
     }
@@ -446,6 +479,70 @@ impl<'a> AnchorView<'a> {
             Self::SymbolFlat(v) => Some(v.symbol_table_wire),
             Self::FrontCodedSymbol16(v) => Some(v.symbol_table_wire),
         }
+    }
+
+    /// Restart group size (`16` for `FrontCoded16` / `FrontCodedSymbol16`, `1` for `Flat` /
+    /// `SymbolFlat`).
+    #[inline(always)]
+    #[must_use]
+    pub const fn group_size(&self) -> u32 {
+        match *self {
+            Self::Flat(_) | Self::SymbolFlat(_) => 1,
+            Self::FrontCoded16(_) | Self::FrontCodedSymbol16(_) => FRONT_CODE_GROUP_SIZE as u32,
+        }
+    }
+
+    /// Number of restart groups in this anchor table.
+    #[inline(always)]
+    #[must_use]
+    pub const fn group_count(&self) -> u32 {
+        match *self {
+            Self::Flat(v) => v.len(),
+            Self::SymbolFlat(v) => v.len(),
+            Self::FrontCoded16(v) => v.n_groups,
+            Self::FrontCodedSymbol16(v) => v.n_groups,
+        }
+    }
+
+    /// Decode a single restart group `group_index` into `data` and `offsets` (clearing both first).
+    pub fn decode_group(
+        &self,
+        group_index: u32,
+        data: &mut Vec<u8>,
+        offsets: &mut Vec<u32>,
+    ) -> Result<(), FrseError> {
+        if group_index >= self.group_count() {
+            return Err(FrseError::id_out_of_bounds(group_index));
+        }
+        data.clear();
+        offsets.clear();
+        offsets.push(0);
+        match *self {
+            Self::Flat(v) => {
+                data.extend_from_slice(v.entry(group_index));
+                offsets.push(narrow(data.len()));
+            }
+            Self::SymbolFlat(v) => {
+                v.entry_into(group_index, data);
+                offsets.push(narrow(data.len()));
+            }
+            Self::FrontCoded16(v) => {
+                let group_len = v.group_len(group_index);
+                offsets.reserve(group_len);
+                let _ =
+                    fc_group_materialize_into(v.group_slice(group_index), group_len, data, offsets);
+            }
+            Self::FrontCodedSymbol16(v) => {
+                let group_len = v.group_len(group_index);
+                offsets.reserve(group_len);
+                with_page_symbol_table(v.symbol_table_wire, |table| {
+                    let mut group_buf = Vec::new();
+                    v.decode_group_into(table, group_index, &mut group_buf);
+                    let _ = fc_group_materialize_into(&group_buf, group_len, data, offsets);
+                });
+            }
+        }
+        Ok(())
     }
 }
 
@@ -896,7 +993,8 @@ fn fc_group_push_lens(group: &[u8], group_len: usize, lens: &mut Vec<u32>) -> us
     pos
 }
 
-/// Validate one untrusted `FrontCoded16` group, updating `prev_entry` for cross-group sorted checks.
+/// Validate one untrusted `FrontCoded16` group, updating `prev_entry` for cross-group sorted checks
+/// and returning the total materialized byte length of all entries in this group.
 #[expect(
     clippy::too_many_arguments,
     reason = "internal front-coded group validator reusing caller scratch buffers"
@@ -909,7 +1007,7 @@ fn validate_fc_group(
     has_prev: &mut bool,
     prev_entry: &mut Vec<u8>,
     cur_entry: &mut Vec<u8>,
-) -> Result<(), FrseError> {
+) -> Result<u64, FrseError> {
     let mut reader = WireReader::new(group);
     let leader_len = reader.read_varint_u32()? as usize;
     let leader = reader.read_bytes(leader_len)?;
@@ -926,6 +1024,7 @@ fn validate_fc_group(
     prev_entry.clear();
     prev_entry.extend_from_slice(leader);
     *has_prev = true;
+    let mut materialized_bytes = leader_len as u64;
 
     for _ in 1..group_len {
         let shared = reader.read_varint_u32()? as usize;
@@ -941,6 +1040,7 @@ fn validate_fc_group(
                 detail: "all_ascii flag set with non-ASCII FrontCoded16 suffix",
             });
         }
+        materialized_bytes += (shared + suffix_len) as u64;
         if require_sorted {
             cur_entry.clear();
             cur_entry.extend_from_slice(&prev_entry[..shared]);
@@ -957,7 +1057,7 @@ fn validate_fc_group(
         }
     }
     reader.finish()?;
-    Ok(())
+    Ok(materialized_bytes)
 }
 
 // ================================================================================================
@@ -1042,7 +1142,7 @@ impl<'a> FrontCoded16AnchorView<'a> {
                 });
             }
             let group_len = view.group_len(g);
-            validate_fc_group(
+            let _ = validate_fc_group(
                 &view.payload[start as usize..end as usize],
                 group_len,
                 require_sorted,
@@ -1537,11 +1637,17 @@ fn validate_symbol_flat_entries(
 // Variant 3 (11): FrontCodedSymbol16AnchorView
 // ================================================================================================
 
+/// Fixed header length in bytes for `FrontCodedSymbol16`:
+/// `n_anchors: u32` + `total_materialized_bytes: u32` + `quarter_fc_bytes: [u32; 4]`.
+const FC_SYM16_HEADER_BYTES: usize = size_of::<u32>() * 6;
+
 /// Zero-copy borrowed view over a `FrontCodedSymbol16` anchor table section (`O(1)` open, `Copy`).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct FrontCodedSymbol16AnchorView<'a> {
     count: u32,
     n_groups: u32,
+    total_materialized_bytes: u32,
+    quarter_fc_bytes: [u32; 4],
     group_tok_offsets_raw: &'a [u8],
     stream: &'a [u8],
     symbol_table_wire: &'a [u8],
@@ -1552,13 +1658,21 @@ impl<'a> FrontCodedSymbol16AnchorView<'a> {
         section: &'a [u8],
         symbol_table_wire: &'a [u8],
     ) -> Result<Self, FrseError> {
-        if section.len() < size_of::<u32>() {
+        if section.len() < FC_SYM16_HEADER_BYTES {
             return Err(FrseError::Truncated {
-                expected: size_of::<u32>() as u64,
+                expected: FC_SYM16_HEADER_BYTES as u64,
                 actual: section.len() as u64,
             });
         }
         let count = u32::from_le_bytes([section[0], section[1], section[2], section[3]]);
+        let total_materialized_bytes =
+            u32::from_le_bytes([section[4], section[5], section[6], section[7]]);
+        let quarter_fc_bytes = [
+            u32::from_le_bytes([section[8], section[9], section[10], section[11]]),
+            u32::from_le_bytes([section[12], section[13], section[14], section[15]]),
+            u32::from_le_bytes([section[16], section[17], section[18], section[19]]),
+            u32::from_le_bytes([section[20], section[21], section[22], section[23]]),
+        ];
         let n_groups_usize = (count as usize).div_ceil(FRONT_CODE_GROUP_SIZE);
         let n_groups = narrow::<u32, _>(n_groups_usize);
         let offsets_count = n_groups_usize + 1;
@@ -1568,7 +1682,7 @@ impl<'a> FrontCodedSymbol16AnchorView<'a> {
                 .ok_or(FrseError::CorruptBlock {
                     detail: "FrontCodedSymbol16 group token offset table overflow",
                 })?;
-        let stream_start = size_of::<u32>()
+        let stream_start = FC_SYM16_HEADER_BYTES
             .checked_add(offsets_bytes)
             .ok_or(FrseError::CorruptBlock {
                 detail: "FrontCodedSymbol16 stream offset overflow",
@@ -1582,7 +1696,9 @@ impl<'a> FrontCodedSymbol16AnchorView<'a> {
         Ok(Self {
             count,
             n_groups,
-            group_tok_offsets_raw: &section[size_of::<u32>()..stream_start],
+            total_materialized_bytes,
+            quarter_fc_bytes,
+            group_tok_offsets_raw: &section[FC_SYM16_HEADER_BYTES..stream_start],
             stream: &section[stream_start..],
             symbol_table_wire,
         })
@@ -1638,10 +1754,27 @@ impl<'a> FrontCodedSymbol16AnchorView<'a> {
         let mut has_prev = false;
         let mut prev_entry = Vec::new();
         let mut cur_entry = Vec::new();
+        let mut actual_materialized_bytes = 0u64;
+        let mut actual_quarter_fc_bytes = [0u64; 4];
+        let g1 = view.n_groups / 4;
+        let g2 = view.n_groups / 2;
+        let g3 = (view.n_groups * 3) / 4;
         dispatch!(Level::new(), simd => {
             for g in 0..view.n_groups {
                 view.decode_group_into_simd(simd, sym_table, g, &mut group_buf);
-                validate_fc_group(
+                let q = if view.n_groups < 4 {
+                    0
+                } else if g < g1 {
+                    0
+                } else if g < g2 {
+                    1
+                } else if g < g3 {
+                    2
+                } else {
+                    3
+                };
+                actual_quarter_fc_bytes[q] += group_buf.len() as u64;
+                actual_materialized_bytes += validate_fc_group(
                     &group_buf,
                     view.group_len(g),
                     require_sorted,
@@ -1653,6 +1786,18 @@ impl<'a> FrontCodedSymbol16AnchorView<'a> {
             }
             Ok::<(), FrseError>(())
         })?;
+        if actual_materialized_bytes != u64::from(view.total_materialized_bytes) {
+            return Err(FrseError::CorruptBlock {
+                detail: "FrontCodedSymbol16 total_materialized_bytes does not match decoded entries",
+            });
+        }
+        for q in 0..4 {
+            if actual_quarter_fc_bytes[q] != u64::from(view.quarter_fc_bytes[q]) {
+                return Err(FrseError::CorruptBlock {
+                    detail: "FrontCodedSymbol16 quarter_fc_bytes does not match decoded group lengths",
+                });
+            }
+        }
         Ok(view)
     }
 
@@ -1861,7 +2006,8 @@ impl<'a> FrontCodedSymbol16AnchorView<'a> {
     }
 
     /// Decode all `n_groups` symbol-encoded front-coded payloads into one contiguous buffer using
-    /// the 4-way interleaved SIMD path (`decode_four_quarter`) when large enough.
+    /// the 4-way interleaved SIMD path (`decode_four_quarter`) when large enough, using pre-stored
+    /// `quarter_fc_bytes` with zero `decoded_len_range` pre-passes.
     fn decode_all_groups(&self, table: &SymbolTable) -> Vec<u8> {
         let total_tokens = self.group_tok_offset(self.n_groups) as usize;
         if total_tokens == 0 {
@@ -1874,10 +2020,10 @@ impl<'a> FrontCodedSymbol16AnchorView<'a> {
             let t1 = self.group_tok_offset(g1) as usize;
             let t2 = self.group_tok_offset(g2) as usize;
             let t3 = self.group_tok_offset(g3) as usize;
-            let b0 = table.decoded_len_range(self.stream, 0..t1);
-            let b1 = table.decoded_len_range(self.stream, t1..t2);
-            let b2 = table.decoded_len_range(self.stream, t2..t3);
-            let b3 = table.decoded_len_range(self.stream, t3..total_tokens);
+            let b0 = self.quarter_fc_bytes[0] as usize;
+            let b1 = self.quarter_fc_bytes[1] as usize;
+            let b2 = self.quarter_fc_bytes[2] as usize;
+            let b3 = self.quarter_fc_bytes[3] as usize;
             let total_bytes = b0 + b1 + b2 + b3;
             let mut decoded = vec![0u8; total_bytes];
             if total_bytes >= 512 {
@@ -1903,7 +2049,7 @@ impl<'a> FrontCodedSymbol16AnchorView<'a> {
             }
             return decoded;
         }
-        let total_bytes = table.decoded_len_range(self.stream, 0..total_tokens);
+        let total_bytes = self.quarter_fc_bytes[0] as usize;
         let mut decoded = vec![0u8; total_bytes];
         if total_bytes > 0 {
             dispatch!(Level::new(), simd => {
@@ -1919,7 +2065,7 @@ impl<'a> FrontCodedSymbol16AnchorView<'a> {
         }
         with_page_symbol_table(self.symbol_table_wire, |table| {
             let decoded = self.decode_all_groups(table);
-            data.reserve(decoded.len().saturating_mul(2));
+            data.reserve(self.total_materialized_bytes as usize);
             let mut pos = 0usize;
             for g in 0..self.n_groups {
                 pos += fc_group_materialize_into(&decoded[pos..], self.group_len(g), data, offsets);
@@ -2068,7 +2214,14 @@ mod tests {
         let mut fc_sym_table_wire = Vec::new();
         fc_choice.symbol_table().write_wire(&mut fc_sym_table_wire);
         let mut fc_sym_wire = Vec::new();
-        write_front_coded_symbol16_anchors(narrow(entries.len()), &fc_tok_offsets, &fc_sym_stream, &mut fc_sym_wire);
+        write_front_coded_symbol16_anchors(
+            narrow(entries.len()),
+            narrow(data.len()),
+            &fc_offsets,
+            &fc_tok_offsets,
+            &fc_sym_stream,
+            &mut fc_sym_wire,
+        );
         let fc_sym = AnchorView::validate(
             AnchorEncoding::FrontCodedSymbol16,
             &fc_sym_wire,
@@ -2296,6 +2449,8 @@ mod tests {
         let mut fc_sym_wire = Vec::new();
         write_front_coded_symbol16_anchors(
             narrow(entries.len()),
+            narrow(data.len()),
+            &fc_offsets,
             &fc_tok_offsets,
             &fc_sym_stream,
             &mut fc_sym_wire,
@@ -2481,6 +2636,126 @@ mod tests {
                 )
                 .is_ok()
             );
+        }
+    }
+
+    #[test]
+    fn untrusted_rejects_corrupt_front_coded_symbol16_header_and_decode_group() {
+        let cfg = CodecConfig::default();
+        let empty: &[&[u8]] = &[];
+
+        for n_entries in [25usize, 73usize] {
+            let owned: Vec<String> = (0..n_entries)
+                .map(|i| format!("https://example.com/v1/resource/{i:04}/item?tag=alpha&k={i}"))
+                .collect();
+            let entries: Vec<&[u8]> = owned.iter().map(String::as_bytes).collect();
+            let (offsets, data) = offsets_from_slices(&entries);
+            let (fc_offsets, fc_payload) = build_front_coded16_groups(&offsets, &data);
+
+            let fc_rows = FlatRows::new_at(&fc_payload, &fc_offsets, None, 0).expect("fc_rows");
+            let fc_choice = select_symbol_table(&fc_rows, &empty, &cfg);
+            let mut fc_tok_offsets = Vec::new();
+            let mut fc_sym_stream = Vec::new();
+            fc_choice.encoder().encode_rows_uniform(
+                &fc_rows,
+                &mut fc_tok_offsets,
+                &mut fc_sym_stream,
+            );
+            let mut fc_sym_table_wire = Vec::new();
+            fc_choice.symbol_table().write_wire(&mut fc_sym_table_wire);
+
+            let mut wire = Vec::new();
+            write_front_coded_symbol16_anchors(
+                narrow(entries.len()),
+                narrow(data.len()),
+                &fc_offsets,
+                &fc_tok_offsets,
+                &fc_sym_stream,
+                &mut wire,
+            );
+
+            // Valid wire passes and decode_group matches every group.
+            let view = AnchorView::validate(
+                AnchorEncoding::FrontCodedSymbol16,
+                &wire,
+                Some((&fc_sym_table_wire, fc_choice.symbol_table())),
+                true,
+                true,
+            )
+            .expect("valid FrontCodedSymbol16");
+            assert_eq!(view.group_size(), 16);
+            let n_groups = n_entries.div_ceil(16);
+            assert_eq!(view.group_count() as usize, n_groups);
+
+            let mut g_data = Vec::new();
+            let mut g_offsets = Vec::new();
+            for g in 0..n_groups {
+                view.decode_group(narrow(g), &mut g_data, &mut g_offsets)
+                    .expect("decode_group");
+                let start_id = g * 16;
+                let end_id = (start_id + 16).min(n_entries);
+                assert_eq!(g_offsets.len(), (end_id - start_id) + 1);
+                assert_eq!(g_offsets[0], 0);
+                for (lane, id) in (start_id..end_id).enumerate() {
+                    let s = g_offsets[lane] as usize;
+                    let e = g_offsets[lane + 1] as usize;
+                    assert_eq!(&g_data[s..e], entries[id]);
+                }
+            }
+            assert!(matches!(
+                view.decode_group(narrow(n_groups), &mut g_data, &mut g_offsets),
+                Err(FrseError::IdOutOfBounds { .. })
+            ));
+
+            // Truncated header (< 24 bytes) rejected.
+            assert!(matches!(
+                AnchorView::validate(
+                    AnchorEncoding::FrontCodedSymbol16,
+                    &wire[..FC_SYM16_HEADER_BYTES - 1],
+                    Some((&fc_sym_table_wire, fc_choice.symbol_table())),
+                    true,
+                    true,
+                ),
+                Err(FrseError::Truncated { .. })
+            ));
+
+            // Corrupt total_materialized_bytes (bytes 4..8) rejected.
+            let mut bad_mat = wire.clone();
+            let orig_mat = u32::from_le_bytes([bad_mat[4], bad_mat[5], bad_mat[6], bad_mat[7]]);
+            bad_mat[4..8].copy_from_slice(&(orig_mat + 1).to_le_bytes());
+            assert!(matches!(
+                AnchorView::validate(
+                    AnchorEncoding::FrontCodedSymbol16,
+                    &bad_mat,
+                    Some((&fc_sym_table_wire, fc_choice.symbol_table())),
+                    true,
+                    true,
+                ),
+                Err(FrseError::CorruptBlock { .. })
+            ));
+
+            // Corrupt each of quarter_fc_bytes[0..4] (bytes 8..24) rejected.
+            for q in 0..4usize {
+                let mut bad_q = wire.clone();
+                let off = 8 + q * 4;
+                let orig = u32::from_le_bytes([
+                    bad_q[off],
+                    bad_q[off + 1],
+                    bad_q[off + 2],
+                    bad_q[off + 3],
+                ]);
+                bad_q[off..off + 4].copy_from_slice(&(orig + 1).to_le_bytes());
+                assert!(matches!(
+                    AnchorView::validate(
+                        AnchorEncoding::FrontCodedSymbol16,
+                        &bad_q,
+                        Some((&fc_sym_table_wire, fc_choice.symbol_table())),
+                        true,
+                        true,
+                    ),
+                    Err(FrseError::CorruptBlock { .. })
+                ));
+            }
         }
     }
 }

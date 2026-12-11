@@ -280,9 +280,6 @@ fn encode_whole_dictionary_buf<'a, R: OwnedRowSource<'a>>(
     let all_ascii = rows.all_ascii();
     let (validity, null_count) = rows.into_validity();
     let mut flags = base_flags(null_count, row_count, all_ascii, config.checksum());
-    if null_count > 0 && null_count as usize == row_count {
-        flags |= FLAG_ALL_NULL;
-    }
 
     let (anchor_flags, anchor_wire, sym_table_wire) =
         select_whole_dict_anchor_wire(&anchor_offsets, &anchor_data, config);
@@ -360,12 +357,16 @@ fn select_whole_dict_symbol_candidate(
             let mut fc_sym_wire = Vec::new();
             write_front_coded_symbol16_anchors(
                 narrow(distinct),
+                narrow(anchor_data.len()),
+                fc_group_offsets,
                 &fc_tok_offsets,
                 &fc_sym_stream,
                 &mut fc_sym_wire,
             );
             let total = fc_sym_wire.len() + fc_sym_table_wire.len();
-            if best.as_ref().is_none_or(|b| total < b.3) {
+            // Require FrontCodedSymbol16 to save at least 10% over SymbolFlat to justify
+            // two-stage front-code splicing overhead when SymbolFlat is within 10%.
+            if best.as_ref().is_none_or(|b| total * 100 <= b.3 * 90) {
                 best = Some((
                     FLAG_ANCHOR_FRONT_CODED | FLAG_ANCHOR_SYMBOL,
                     fc_sym_wire,

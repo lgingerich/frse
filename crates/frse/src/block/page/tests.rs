@@ -1178,3 +1178,141 @@ fn compact_whole_dictionary_with_nulls_and_non_ascii_and_stride8_symbol_anchors(
         "expected Stride8Prefix to enable FLAG_ANCHOR_SYMBOL on repetitive URL anchors"
     );
 }
+
+fn make_german_view(bytes: &[u8], buffer_index: u32, offset: u32) -> u128 {
+    let len = u32::try_from(bytes.len()).expect("len fits u32");
+    let mut raw = [0u8; 16];
+    raw[0..4].copy_from_slice(&len.to_le_bytes());
+    if bytes.len() <= 12 {
+        raw[4..4 + bytes.len()].copy_from_slice(bytes);
+    } else {
+        raw[4..8].copy_from_slice(&bytes[0..4]);
+        raw[8..12].copy_from_slice(&buffer_index.to_le_bytes());
+        raw[12..16].copy_from_slice(&offset.to_le_bytes());
+    }
+    u128::from_le_bytes(raw)
+}
+
+fn read_german_view(view: u128, expected_buffer_id: u32, data: &[u8]) -> Vec<u8> {
+    let raw = view.to_le_bytes();
+    let len = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
+    if len <= 12 {
+        // Inline padding bytes must be zero.
+        for &pad in &raw[4 + len..16] {
+            assert_eq!(pad, 0, "inline German-string view must be zero-padded");
+        }
+        raw[4..4 + len].to_vec()
+    } else {
+        let prefix = &raw[4..8];
+        let buf_idx = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
+        let offset = u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]) as usize;
+        assert_eq!(buf_idx, expected_buffer_id, "buffer_id mismatch");
+        let slice = &data[offset..offset + len];
+        assert_eq!(&slice[0..4], prefix, "4-byte prefix mismatch");
+        slice.to_vec()
+    }
+}
+
+#[test]
+fn german_string_views_gather_and_decode_group() {
+    // WholeDictionary with mixed <= 12B inline, > 12B out-of-line, empty, and NULL rows.
+    let mut dict_entries: Vec<String> = vec![
+        String::new(),
+        "a".to_string(),
+        "exact_12byte".to_string(),
+        "thirteen_byte".to_string(),
+    ];
+    for i in 0..48 {
+        if i % 3 == 0 {
+            dict_entries.push(format!("short_{i:02}"));
+        } else {
+            dict_entries.push(format!(
+                "https://cdn.example.com/assets/v2/item-{i:04}/payload.bin"
+            ));
+        }
+    }
+
+    let n_rows = 400usize;
+    let mut rows: Vec<&[u8]> = Vec::with_capacity(n_rows);
+    let mut validity = vec![0u8; n_rows.div_ceil(8)];
+    for i in 0..n_rows {
+        if i % 13 == 0 {
+            rows.push(b"");
+        } else {
+            rows.push(dict_entries[(i * 7) % dict_entries.len()].as_bytes());
+            validity[i / 8] |= 1u8 << (i % 8);
+        }
+    }
+
+    let wd_buf = FrseCodec::default()
+        .encode_with(
+            EncodeInput::slices(&rows).with_validity(&validity),
+        )
+        .expect("encode whole dict");
+    let wd_page = wd_buf.as_page();
+    assert_eq!(wd_page.anchor_mode(), AnchorMode::WholeDictionary);
+    let wd = wd_page.whole_dictionary().expect("whole_dictionary view");
+
+    // Verify group_size and decode_group across all groups.
+    let gsize = wd.group_size();
+    assert!(gsize == 1 || gsize == 16);
+    let mut full_dict_data = Vec::new();
+    let mut full_dict_offsets = Vec::new();
+    wd.materialize_dict(&mut full_dict_data, &mut full_dict_offsets);
+    let n_groups = wd.dictionary_count().div_ceil(gsize);
+    let mut g_data = Vec::new();
+    let mut g_offsets = Vec::new();
+    for g in 0..n_groups {
+        wd.decode_group(g, &mut g_data, &mut g_offsets)
+            .expect("decode_group");
+        let start_id = g * gsize;
+        let end_id = (start_id + gsize).min(wd.dictionary_count());
+        assert_eq!(g_offsets.len(), (end_id - start_id) as usize + 1);
+        for (lane, id) in (start_id..end_id).enumerate() {
+            let gs = g_offsets[lane] as usize;
+            let ge = g_offsets[lane + 1] as usize;
+            let fs = full_dict_offsets[id as usize] as usize;
+            let fe = full_dict_offsets[id as usize + 1] as usize;
+            assert_eq!(&g_data[gs..ge], &full_dict_data[fs..fe]);
+        }
+    }
+    assert!(matches!(
+        wd.decode_group(n_groups, &mut g_data, &mut g_offsets),
+        Err(FrseError::IdOutOfBounds { .. })
+    ));
+
+    // Build dict_views with buffer_index = 0 and test gather_views_range with buffer_id = 0 and 5.
+    let dict_views: Vec<u128> = (0..wd.dictionary_count() as usize)
+        .map(|id| {
+            let s = full_dict_offsets[id] as usize;
+            let e = full_dict_offsets[id + 1] as usize;
+            make_german_view(&full_dict_data[s..e], 0, s as u32)
+        })
+        .collect();
+
+    for buf_id in [0u32, 5u32] {
+        let mut views = Vec::new();
+        wd.gather_views_range(17..189, &dict_views, buf_id, &mut views)
+            .expect("gather_views_range first");
+        wd.gather_views_range(189..320, &dict_views, buf_id, &mut views)
+            .expect("gather_views_range second");
+        assert_eq!(views.len(), 320 - 17);
+        for (i, &v) in views.iter().enumerate() {
+            let row_idx = 17 + i;
+            let got = read_german_view(v, buf_id, &full_dict_data);
+            if row_idx % 13 == 0 {
+                assert_eq!(v, 0u128);
+            } else {
+                assert_eq!(got.as_slice(), rows[row_idx]);
+            }
+        }
+    }
+    assert!(matches!(
+        wd.gather_views_range(0..10, &dict_views[..1], 0, &mut Vec::new()),
+        Err(FrseError::BufferTooSmall { .. })
+    ));
+    assert!(matches!(
+        wd.gather_views_range(10..5, &dict_views, 0, &mut Vec::new()),
+        Err(FrseError::RangeOutOfBounds { .. })
+    ));
+}
