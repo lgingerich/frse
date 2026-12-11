@@ -22,9 +22,9 @@ use select::SMALL_BLOCK_BYTES_MAX;
 use crate::config::CodecConfig;
 use crate::util::input::RowSource;
 
-/// Fewest anchor bytes worth training a per-block `SymbolTable` for: below this,
-/// the trained table's wire overhead outweighs what it can save.
-pub(super) const ANCHOR_TRAINING_BYTES_MIN: usize = 128;
+/// Fewest anchor bytes worth attempting `FrontCoded16` / `SymbolFlat` / `FrontCodedSymbol16`
+/// compaction on `WholeDictionary` or `Stride8Prefix` anchors.
+pub(in crate::block) const COMPACT_ANCHOR_MIN_BYTES: usize = 512;
 
 /// How many times its own LCP-table wire bytes front coding must remove from a `WholeDictionary`
 /// table that also gets a `SymbolTable`: the symbol table already folds shared prefixes into
@@ -69,11 +69,8 @@ pub(in crate::block) fn effective_block_config(
     config: &CodecConfig,
     estimated_raw_bytes: usize,
 ) -> CodecConfig {
-    let projected_raw_bytes = estimated_raw_bytes.saturating_mul(config.sample_scale());
-    if projected_raw_bytes < SMALL_BLOCK_BYTES_MAX && config.train_rounds() > 2 {
-        config
-            .with_train_rounds(2)
-            .expect("2 is inside TRAIN_ROUNDS_RANGE")
+    if estimated_raw_bytes < SMALL_BLOCK_BYTES_MAX && config.train_rounds() > 2 {
+        config.with_probe_limits(config.symbols_max(), 2)
     } else {
         *config
     }

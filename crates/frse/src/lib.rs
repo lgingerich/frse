@@ -102,6 +102,6 @@ pub use block::{
 };
 #[doc(hidden)]
 pub use codecs::symbol::SymbolWidth;
-pub use config::{BLOCK_ROWS_MAX, BLOCK_UNCOMPRESSED_BYTES_MAX, CodecConfig};
+pub use config::{BLOCK_ROWS_MAX, BLOCK_UNCOMPRESSED_BYTES_MAX, CodecConfig, CompressionLevel};
 pub use errors::FrseError;
 pub use util::input::ColumnOffset;

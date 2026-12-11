@@ -20,6 +20,7 @@ mod layout;
 mod page;
 mod query;
 mod radix_residual;
+pub(crate) mod wire_cost;
 
 use std::sync::Arc;
 

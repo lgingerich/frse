@@ -230,8 +230,7 @@ fn run_training_and_select<'a, R: RowSource<'a>, E: RowSource<'a>, T>(
         return None;
     }
     let scanned_raw = u64_to_usize(scan.scanned_raw);
-    let projected_raw =
-        u64_to_usize(target_raw_bytes.max(scan.scanned_raw)).saturating_mul(config.sample_scale());
+    let projected_raw = u64_to_usize(target_raw_bytes.max(scan.scanned_raw));
     let distinct_bytes: usize = scan
         .present
         .iter()
@@ -1698,9 +1697,9 @@ fn validation_split_plan(
         return (0, 0, row_disjoint);
     }
     let validation_budget = if scanned_raw <= train_budget {
-        // Input is already smaller than the training budget (e.g. a `sample_scale > 1`
-        // subsample): keep validation compact (~1/12) so `U12` is not starved of training
-        // vocabulary while still gating overfitting on a row-disjoint holdout.
+        // Input is already smaller than the training budget: keep validation compact (~1/12) so
+        // `U12` is not starved of training vocabulary while still gating overfitting on a
+        // row-disjoint holdout.
         (scanned_raw / 12).clamp(2 * 1024, 16 * 1024)
     } else {
         (train_budget / 4).clamp(4 * 1024, 16 * 1024)

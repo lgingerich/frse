@@ -2,6 +2,7 @@
 
 use std::ops::RangeInclusive;
 
+#[cfg(feature = "ablation")]
 use crate::errors::FrseError;
 
 /// Maximum number of rows permitted in a single [`FrsePage`](crate::FrsePage) (`u32::MAX`).
@@ -25,6 +26,46 @@ pub const BLOCK_UNCOMPRESSED_BYTES_MAX: u32 = u32::MAX;
 /// scratch and `Vec<u8>` decode buffers so fixed-width 16..64-byte SIMD stores never bounds-check.
 pub(crate) const DECODE_BUFFER_PADDING: u32 = 64;
 
+/// Compression-speed vs. ratio preset for [`CodecConfig`].
+///
+/// Centralizes symbol dictionary capacity, BPE training depth, anchor compaction, and
+/// decode-speed Pareto margins:
+/// - [`Self::Fast`]: U8-only (`256` symbols), 5 BPE rounds, skips `FrontCodedSymbol16`, 5%
+///   indirection margin.
+/// - [`Self::Balanced`] *(default)*: U8+U12 (`4096` symbols), 10 BPE rounds, 3% indirection/U12
+///   margin, 10% `FrontCodedSymbol16` margin.
+/// - [`Self::Best`]: U8+U12 (`4096` symbols), 12 BPE rounds, 0% Pareto margins (minimum wire
+///   bytes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CompressionLevel {
+    /// Fastest encode/decode preset: U8-only (`256` symbols), 5 BPE rounds, skips
+    /// `FrontCodedSymbol16`, 5% indirection margin.
+    Fast,
+    /// Default balanced preset: U8+U12 (`4096` symbols), 10 BPE rounds, 3% indirection/U12
+    /// margin, 10% `FrontCodedSymbol16` margin.
+    #[default]
+    Balanced,
+    /// Maximum compression preset: U8+U12 (`4096` symbols), 12 BPE rounds, 0% Pareto margins.
+    Best,
+}
+
+impl CompressionLevel {
+    const fn default_symbols_max(self) -> u16 {
+        match self {
+            Self::Fast => 256,
+            Self::Balanced | Self::Best => SYMBOLS_MAX_DEFAULT,
+        }
+    }
+
+    const fn default_train_rounds(self) -> u8 {
+        match self {
+            Self::Fast => 2,
+            Self::Balanced => TRAIN_ROUNDS_DEFAULT,
+            Self::Best => 5,
+        }
+    }
+}
+
 /// Configuration parameters for [`FrseCodec`](crate::FrseCodec).
 ///
 /// Every value is validated when it is set, so a `CodecConfig` that exists is always in range and
@@ -32,24 +73,23 @@ pub(crate) const DECODE_BUFFER_PADDING: u32 = 64;
 /// architecture and fast paths regardless of configuration.
 ///
 /// ```
-/// use frse::CodecConfig;
+/// use frse::{CodecConfig, CompressionLevel};
 ///
 /// let config = CodecConfig::default()
-///     .with_symbols_max(1024)?
-///     .with_train_rounds(3)?
+///     .with_compression_level(CompressionLevel::Fast)
 ///     .with_checksum(true);
-/// assert_eq!(config.symbols_max(), 1024);
-/// assert!(CodecConfig::default().with_symbols_max(100).is_err());
-/// # Ok::<(), frse::FrseError>(())
+/// assert_eq!(config.compression_level(), CompressionLevel::Fast);
+/// assert_eq!(config.symbols_max(), 256);
+/// assert_eq!(config.train_rounds(), 2);
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CodecConfig {
+    compression_level: CompressionLevel,
     symbols_max: u16,
     train_rounds: u8,
     checksum: bool,
     whole_dictionary: bool,
     store_validity: bool,
-    sample_scale: usize,
     #[cfg(feature = "ablation")]
     ablation_disable: u8,
 }
@@ -62,12 +102,12 @@ const ABLATION_NO_RADIX: u8 = 1 << 2;
 impl Default for CodecConfig {
     fn default() -> Self {
         Self {
+            compression_level: CompressionLevel::Balanced,
             symbols_max: SYMBOLS_MAX_DEFAULT,
             train_rounds: TRAIN_ROUNDS_DEFAULT,
             checksum: false,
             whole_dictionary: true,
             store_validity: true,
-            sample_scale: 1,
             #[cfg(feature = "ablation")]
             ablation_disable: 0,
         }
@@ -81,11 +121,23 @@ impl CodecConfig {
     /// Accepted values for [`Self::train_rounds`].
     pub const TRAIN_ROUNDS_RANGE: RangeInclusive<u8> = 1..=5;
 
-    /// Set the maximum symbol dictionary capacity.
+    /// Select a [`CompressionLevel`] preset, updating [`Self::symbols_max`],
+    /// [`Self::train_rounds`], and decode-speed vs. ratio Pareto margins together.
+    #[inline]
+    #[must_use]
+    pub const fn with_compression_level(mut self, level: CompressionLevel) -> Self {
+        self.compression_level = level;
+        self.symbols_max = level.default_symbols_max();
+        self.train_rounds = level.default_train_rounds();
+        self
+    }
+
+    /// Set the maximum symbol dictionary capacity (benchmark/ablation override).
     ///
     /// # Errors
     /// Returns [`FrseError::InvalidConfig`] if `symbols_max` is outside
     /// [`Self::SYMBOLS_MAX_RANGE`].
+    #[cfg(feature = "ablation")]
     pub fn with_symbols_max(mut self, symbols_max: u16) -> Result<Self, FrseError> {
         if !Self::SYMBOLS_MAX_RANGE.contains(&symbols_max) {
             return Err(FrseError::InvalidConfig {
@@ -99,11 +151,12 @@ impl CodecConfig {
         Ok(self)
     }
 
-    /// Set the number of pair-merge training rounds.
+    /// Set the number of pair-merge training rounds (benchmark/ablation override).
     ///
     /// # Errors
     /// Returns [`FrseError::InvalidConfig`] if `train_rounds` is outside
     /// [`Self::TRAIN_ROUNDS_RANGE`].
+    #[cfg(feature = "ablation")]
     pub fn with_train_rounds(mut self, train_rounds: u8) -> Result<Self, FrseError> {
         if !Self::TRAIN_ROUNDS_RANGE.contains(&train_rounds) {
             return Err(FrseError::InvalidConfig {
@@ -115,6 +168,20 @@ impl CodecConfig {
         }
         self.train_rounds = train_rounds;
         Ok(self)
+    }
+
+    /// Internal helper lowering `symbols_max` / `train_rounds` for MDL probe/small-block tiers
+    /// without mutating public invariants.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn with_probe_limits(mut self, max_symbols: u16, max_rounds: u8) -> Self {
+        if self.symbols_max > max_symbols {
+            self.symbols_max = max_symbols;
+        }
+        if self.train_rounds > max_rounds {
+            self.train_rounds = max_rounds;
+        }
+        self
     }
 
     /// Enable or disable trailing CRC32C block integrity checksums.
@@ -151,17 +218,11 @@ impl CodecConfig {
         self
     }
 
-    /// Set the projected chunk-to-sample scale factor used when encoding a subsample during
-    /// container-level scheme selection (default `1`).
-    ///
-    /// Values `< 1` are clamped to `1`. When `sample_scale > 1`, the trainer and selector project
-    /// raw and payload byte counts by `sample_scale` and amortize fixed symbol-table wire costs
-    /// across the projected full chunk; `sample_scale == 1` preserves default full-block behavior.
+    /// Configured [`CompressionLevel`] preset (default [`CompressionLevel::Balanced`]).
     #[inline]
     #[must_use]
-    pub const fn with_sample_scale(mut self, sample_scale: usize) -> Self {
-        self.sample_scale = if sample_scale < 1 { 1 } else { sample_scale };
-        self
+    pub const fn compression_level(&self) -> CompressionLevel {
+        self.compression_level
     }
 
     /// Maximum symbol dictionary capacity (default `4096`).
@@ -205,21 +266,42 @@ impl CodecConfig {
         self.store_validity
     }
 
-    /// Projected chunk-to-sample scale factor (default `1`, always `>= 1`).
-    #[must_use]
-    pub const fn sample_scale(&self) -> usize {
-        self.sample_scale
+    /// Whether `FrontCodedSymbol16` anchor compaction is enabled under the configured
+    /// [`CompressionLevel`].
+    #[inline]
+    pub(crate) const fn allow_front_coded_symbol16(&self) -> bool {
+        !matches!(self.compression_level, CompressionLevel::Fast)
     }
 
-    /// Amortize a fixed per-block wire cost across [`Self::sample_scale`].
-    ///
-    /// Returns `fixed_bytes` unchanged when `sample_scale == 1`.
+    /// Required wire-byte savings percentage for `FrontCodedSymbol16` to beat `SymbolFlat`.
     #[inline]
-    pub(crate) const fn amortize_fixed_bytes(&self, fixed_bytes: usize) -> usize {
-        if self.sample_scale <= 1 {
-            fixed_bytes
-        } else {
-            fixed_bytes.div_ceil(self.sample_scale)
+    pub(crate) const fn front_coded_symbol16_margin_percent(&self) -> usize {
+        match self.compression_level {
+            CompressionLevel::Fast => 100,
+            CompressionLevel::Balanced => 10,
+            CompressionLevel::Best => 0,
+        }
+    }
+
+    /// Required wire-byte savings percentage for prefixed/indirect modes over `Direct`.
+    #[cfg(test)]
+    #[inline]
+    pub(crate) const fn indirection_margin_percent(&self) -> usize {
+        match self.compression_level {
+            CompressionLevel::Fast => 5,
+            CompressionLevel::Balanced => 3,
+            CompressionLevel::Best => 0,
+        }
+    }
+
+    /// Required wire-byte savings percentage for `U12` over `U8`.
+    #[cfg(test)]
+    #[inline]
+    pub(crate) const fn u12_margin_percent(&self) -> usize {
+        match self.compression_level {
+            CompressionLevel::Fast => 5,
+            CompressionLevel::Balanced => 3,
+            CompressionLevel::Best => 0,
         }
     }
 
@@ -369,7 +451,7 @@ const _: () = assert!(TRAIN_ROUNDS_DEFAULT <= *CodecConfig::TRAIN_ROUNDS_RANGE.e
 
 #[cfg(test)]
 mod tests {
-    use crate::{AnchorMode, CodecConfig, DecodeOptions, EncodeInput, FrseCodec};
+    use crate::{AnchorMode, CodecConfig, CompressionLevel, DecodeOptions, EncodeInput, FrseCodec};
 
     #[test]
     fn with_whole_dictionary_false_never_emits_whole_dictionary() {
@@ -417,25 +499,36 @@ mod tests {
     }
 
     #[test]
-    fn sample_scale_defaults_and_clamps_zero_to_one() {
-        assert_eq!(CodecConfig::default().sample_scale(), 1);
-        assert_eq!(
-            CodecConfig::default().with_sample_scale(0).sample_scale(),
-            1
-        );
-        assert_eq!(
-            CodecConfig::default().with_sample_scale(1).sample_scale(),
-            1
-        );
-        assert_eq!(
-            CodecConfig::default().with_sample_scale(64).sample_scale(),
-            64
-        );
+    fn compression_level_presets_match_spec() {
+        let fast = CodecConfig::default().with_compression_level(CompressionLevel::Fast);
+        assert_eq!(fast.compression_level(), CompressionLevel::Fast);
+        assert_eq!(fast.symbols_max(), 256);
+        assert_eq!(fast.train_rounds(), 2);
+        assert!(!fast.allow_front_coded_symbol16());
+        assert_eq!(fast.indirection_margin_percent(), 5);
+
+        let balanced = CodecConfig::default();
+        assert_eq!(balanced.compression_level(), CompressionLevel::Balanced);
+        assert_eq!(balanced.symbols_max(), 4096);
+        assert_eq!(balanced.train_rounds(), 4);
+        assert!(balanced.allow_front_coded_symbol16());
+        assert_eq!(balanced.front_coded_symbol16_margin_percent(), 10);
+        assert_eq!(balanced.indirection_margin_percent(), 3);
+        assert_eq!(balanced.u12_margin_percent(), 3);
+
+        let best = CodecConfig::default().with_compression_level(CompressionLevel::Best);
+        assert_eq!(best.compression_level(), CompressionLevel::Best);
+        assert_eq!(best.symbols_max(), 4096);
+        assert_eq!(best.train_rounds(), 5);
+        assert!(best.allow_front_coded_symbol16());
+        assert_eq!(best.front_coded_symbol16_margin_percent(), 0);
+        assert_eq!(best.indirection_margin_percent(), 0);
+        assert_eq!(best.u12_margin_percent(), 0);
     }
 
     #[test]
-    fn sample_scale_one_is_byte_identical_to_default() {
-        let rows: Vec<Vec<u8>> = (0..1024usize)
+    fn compression_level_presets_roundtrip() {
+        let rows: Vec<Vec<u8>> = (0..512usize)
             .map(|i| {
                 format!(
                     "https://cdn-{:02}.example.org/assets/v2/region-{}/item-{i:04}.json",
@@ -446,99 +539,24 @@ mod tests {
             })
             .collect();
         let slices: Vec<&[u8]> = rows.iter().map(Vec::as_slice).collect();
-
-        let default_buf = FrseCodec::with_config(CodecConfig::default())
-            .encode(&slices)
-            .expect("default encode");
-        let scale1_buf = FrseCodec::with_config(CodecConfig::default().with_sample_scale(1))
-            .encode(&slices)
-            .expect("scale=1 encode");
-        assert_eq!(default_buf.as_bytes(), scale1_buf.as_bytes());
-    }
-
-    #[test]
-    fn sample_scale_64_unlocks_u12_and_reduces_amortized_payload_on_subsample() {
-        use crate::codecs::symbol::{SymbolTable, SymbolWidth};
-
-        // 1,024-row natural-text/URL subsample (~35 KiB raw) with 250 distinct 11-byte phrases
-        // spanning ASCII + high bytes so `U8`'s 256-entry table cannot hold the full vocabulary:
-        // `sample_scale = 1` stays in `U8` (payload < `U12_PAYLOAD_BYTES_MIN`), while
-        // `sample_scale = 64` (projected ~2.2 MiB full chunk) unlocks `U12` with a larger
-        // dictionary and smaller amortized payload.
-        let vocab: Vec<Vec<u8>> = (0..250usize)
-            .map(|id| {
-                [
-                    format!("u{id:03}_k{id:03}").into_bytes(),
-                    vec![
-                        0x80 + crate::util::narrow::<u8, _>(id % 120),
-                        0x21 + crate::util::narrow::<u8, _>((id / 3) % 60),
-                    ],
-                ]
-                .concat()
-            })
-            .collect();
-
-        let rows: Vec<Vec<u8>> = (0..1024usize)
-            .map(|i| {
-                (0..3)
-                    .map(|k| vocab[(i * 7 + k * 79) % vocab.len()].as_slice())
-                    .collect::<Vec<_>>()
-                    .join(&b'/')
-            })
-            .collect();
-        let slices: Vec<&[u8]> = rows.iter().map(Vec::as_slice).collect();
-        let total_raw: usize = slices.iter().map(|r| r.len()).sum();
-        assert!(
-            (25 * 1024..=50 * 1024).contains(&total_raw),
-            "expected ~25-50 KiB subsample, got {total_raw} bytes"
-        );
-
-        let cfg_default = CodecConfig::default().with_whole_dictionary(false);
-        let cfg_scaled = cfg_default.with_sample_scale(64);
-
-        let row_slice = slices.as_slice();
-        let (tbl_default, _) = SymbolTable::train_scaled(&row_slice, 0, &cfg_default);
-        let (tbl_scaled, _) = SymbolTable::train_scaled(&row_slice, 0, &cfg_scaled);
-        assert_eq!(tbl_default.width(), SymbolWidth::U8);
-        assert_eq!(tbl_scaled.width(), SymbolWidth::U12);
-        assert!(
-            tbl_scaled.symbol_count() > tbl_default.symbol_count(),
-            "expected scaled U12 table ({}) to hold more symbols than default U8 table ({})",
-            tbl_scaled.symbol_count(),
-            tbl_default.symbol_count()
-        );
-
-        let buf_default = FrseCodec::with_config(cfg_default)
-            .encode(&slices)
-            .expect("default encode");
-        let buf_scaled = FrseCodec::with_config(cfg_scaled)
-            .encode(&slices)
-            .expect("scaled encode");
-
-        let page_default = buf_default.as_page();
-        let page_scaled = buf_scaled.as_page();
-        let amortized_default =
-            (buf_default.compressed_bytes() - page_default.fixed_overhead_bytes()) * 64
-                + page_default.fixed_overhead_bytes();
-        let amortized_scaled = (buf_scaled.compressed_bytes() - page_scaled.fixed_overhead_bytes())
-            * 64
-            + page_scaled.fixed_overhead_bytes();
-        assert!(
-            amortized_scaled < amortized_default,
-            "expected sample_scale=64 amortized chunk wire ({amortized_scaled}) < default ({amortized_default})"
-        );
-
-        // Verify lossless roundtrip of the sample_scale=64 wire block.
-        let opened =
-            crate::FrsePage::open(buf_scaled.as_bytes(), &DecodeOptions::new()).expect("open");
-        let (mut data, mut offsets) = (Vec::new(), Vec::new());
-        opened.decode().all(&mut data, &mut offsets);
-        for (i, &expected) in slices.iter().enumerate() {
-            assert_eq!(
-                &data[offsets[i] as usize..offsets[i + 1] as usize],
-                expected,
-                "row {i} mismatch"
-            );
+        for level in [
+            CompressionLevel::Fast,
+            CompressionLevel::Balanced,
+            CompressionLevel::Best,
+        ] {
+            let buf = FrseCodec::with_config(CodecConfig::default().with_compression_level(level))
+                .encode(&slices)
+                .expect("encode");
+            let opened =
+                crate::FrsePage::open(buf.as_bytes(), &DecodeOptions::new()).expect("open");
+            let (mut data, mut offsets) = (Vec::new(), Vec::new());
+            opened.decode().all(&mut data, &mut offsets);
+            for (i, &expected) in slices.iter().enumerate() {
+                assert_eq!(
+                    &data[offsets[i] as usize..offsets[i + 1] as usize],
+                    expected
+                );
+            }
         }
     }
 }

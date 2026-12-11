@@ -297,11 +297,24 @@ fn run_queries() {
 }
 
 /// Build a sweep [`CodecConfig`] from values known to be in range.
+#[cfg(feature = "ablation")]
 fn sweep_config(symbols_max: u16, train_rounds: u8) -> CodecConfig {
     CodecConfig::default()
         .with_symbols_max(symbols_max)
         .and_then(|config| config.with_train_rounds(train_rounds))
         .unwrap_or_else(|err| panic!("bench config out of range: {err}"))
+}
+
+#[cfg(not(feature = "ablation"))]
+fn sweep_config(symbols_max: u16, train_rounds: u8) -> CodecConfig {
+    let level = if symbols_max <= 256 {
+        frse::CompressionLevel::Fast
+    } else if train_rounds >= 5 {
+        frse::CompressionLevel::Best
+    } else {
+        frse::CompressionLevel::Balanced
+    };
+    CodecConfig::default().with_compression_level(level)
 }
 
 fn run_configs() {

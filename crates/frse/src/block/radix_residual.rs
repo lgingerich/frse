@@ -38,9 +38,8 @@ impl RadixResidual {
 pub(crate) struct SkeletonResidual {
     pub(crate) alphabet: Box<Alphabet16>,
     pub(crate) skeleton: Box<SkeletonTemplate>,
-    /// `None` when `exceptions.is_none()` and the block has no `NULL`s (constant packed stride
-    /// `ceil(variable_len / 2)`).
-    pub(crate) byte_offsets: Option<Vec<u32>>,
+    /// Per-row packed payload byte offsets (`len == row_count + 1`).
+    pub(crate) byte_offsets: Vec<u32>,
     /// 4-bit packed variable-position stream (padded `+32B` for SIMD loads).
     pub(crate) payload: Vec<u8>,
     /// Optional PFOR-style sparse exception patch table (`None` for clean blocks).

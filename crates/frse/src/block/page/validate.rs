@@ -669,26 +669,26 @@ fn validate_symbol_residuals(
             actual: payload_section.len() as u64,
         });
     }
-    let tok_len = u32::from_le_bytes([
+    let stream_len = u32::from_le_bytes([
         payload_section[0],
         payload_section[1],
         payload_section[2],
         payload_section[3],
     ]) as usize;
-    let stream_start = size_of::<u32>()
-        .checked_add(tok_len)
+    let tok_start = size_of::<u32>()
+        .checked_add(stream_len)
         .ok_or(FrseError::CorruptBlock {
-            detail: "Symbol tok_counts length overflow",
+            detail: "Symbol stream length overflow",
         })?;
-    if payload_section.len() < stream_start {
+    if payload_section.len() < tok_start {
         return Err(FrseError::Truncated {
-            expected: stream_start as u64,
+            expected: tok_start as u64,
             actual: payload_section.len() as u64,
         });
     }
+    let stream = &payload_section[size_of::<u32>()..tok_start];
     let (tok_counts, total_tokens) =
-        IndexedPackedU32::validate(&payload_section[4..stream_start], num_rows, u32::MAX)?;
-    let stream = &payload_section[stream_start..];
+        IndexedPackedU32::validate(&payload_section[tok_start..], num_rows, u32::MAX)?;
     let expected_stream_bytes = sym_table.checked_payload_byte_len(total_tokens as usize)?;
     if stream.len() != expected_stream_bytes {
         return Err(FrseError::CorruptBlock {
@@ -812,9 +812,7 @@ fn validate_radix_residuals(
                 validated_exceptions += 1;
                 continue;
             }
-            if !is_valid
-                || (res_len == 0 && !matches!(meta, ParsedRadixMeta::SkeletonNibble16 { .. }))
-            {
+            if !is_valid || res_len == 0 {
                 continue;
             }
             saw_clean_row = true;

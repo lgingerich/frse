@@ -7,23 +7,14 @@ use std::sync::Arc;
 use super::residual::{
     RadixWireCount, SymbolChoice, count_radix4_wire, count_radix64_wire, select_symbol_table_scaled,
 };
-use super::{ANCHOR_TRAINING_BYTES_MIN, FRONT_CODING_SAVING_RATIO_MIN};
-const PAYLOAD_LEN_BYTES: usize = size_of::<u32>();
-const ANCHOR_TABLE_HEADER_BYTES: usize = 2 * size_of::<u32>();
-use crate::block::{PREFIX_DICTIONARY_PREFIXES_MAX, STRIDE8_ROWS};
-use crate::codecs::mini_block::{
-    MINI_BLOCK_ROWS, id_byte_width, packed_group_bytes, sparse_group_wire_len,
-    sparse_wire_header_bytes,
-};
+use super::{COMPACT_ANCHOR_MIN_BYTES, FRONT_CODING_SAVING_RATIO_MIN};
+use crate::block::wire_cost;
+use crate::block::{AnchorMode, PREFIX_DICTIONARY_PREFIXES_MAX, STRIDE8_ROWS};
 use crate::codecs::radix::{RADIX64_DISTINCT_BYTES_MAX, RadixSample, discover_radix64_sample};
 use crate::codecs::symbol::{SymbolEncoder, SymbolProbeResult, SymbolProbeTargets, SymbolTable};
 use crate::config::CodecConfig;
 use crate::util::bytes::{FIBONACCI_HASH_MULTIPLIER, lcp_len, mask_popcount};
 use crate::util::input::RowSource;
-use crate::util::wire::{
-    estimate_packed_u32_lens_scaled, estimate_packed_u32_range, estimate_packed_u32_slice_scaled,
-    packed_u32_slice_wire_len,
-};
 use crate::util::{f64_to_usize, narrow, u64_to_usize};
 
 /// Owned `(SymbolTable, SymbolEncoder)` trained during full-block MDL probing that can be reused
@@ -296,9 +287,10 @@ fn select_anchor_mode_whole_dictionary_viable(
 /// and anchor-offset metadata.
 fn select_anchor_mode_stride8_viable(sample: &AnchorSample<'_>) -> bool {
     let stride8_prefix_len_max = u32::from(sample.stride8_prefix_len_max);
-    let stride8_sample_meta =
-        estimate_packed_u32_range(sample.sampled_slots as usize, 0..=stride8_prefix_len_max)
-            + sample.stride8_groups as usize * 4;
+    let stride8_sample_meta = wire_cost::estimate_indexed_packed_u32_range(
+        sample.sampled_slots as usize,
+        0..=stride8_prefix_len_max,
+    ) + sample.stride8_groups as usize * 4;
     sample.stride8_non_anchor_lcp as usize > stride8_sample_meta
 }
 
@@ -322,10 +314,7 @@ fn select_anchor_mode_evaluate<'a>(
     candidates: AnchorCandidates<'a>,
 ) -> AnchorChoice<'a> {
     let row_count = sample.row_count();
-    let small_block = sample
-        .estimated_total_raw_bytes()
-        .saturating_mul(config.sample_scale())
-        < SMALL_BLOCK_BYTES_MAX;
+    let small_block = sample.estimated_total_raw_bytes() < SMALL_BLOCK_BYTES_MAX;
     assert!(
         !eval_slice.is_empty(),
         "the eval rows are the non-empty sample, or odd chunks of a >= 128-row holdout split"
@@ -336,13 +325,10 @@ fn select_anchor_mode_evaluate<'a>(
     let probe_config = if full_block_eval {
         *config
     } else {
-        // Lowering an in-range value toward a bound inside the range keeps it in range.
-        config
-            .with_symbols_max(config.symbols_max().min(1024))
-            .and_then(|config| config.with_train_rounds(config.train_rounds().min(3)))
-            .expect("min(1024) and min(3) stay inside SYMBOLS_MAX_RANGE and TRAIN_ROUNDS_RANGE")
+        config.with_probe_limits(1024, 3)
     };
-    let row_lens_wire = estimate_packed_u32_slice_scaled(&sample.slot_lens, row_count);
+    let row_lens_wire =
+        wire_cost::estimate_indexed_packed_u32_slice_scaled(&sample.slot_lens, row_count);
     let context = MdlProbeContext {
         sample,
         eval_slice,
@@ -365,8 +351,13 @@ fn select_anchor_mode_tournament<'a>(
     direct_sample: Option<&RadixSample<'_>>,
 ) -> AnchorChoice<'a> {
     // --- Candidate 0: Direct ---
-    let direct_estimate =
-        estimate_framed_residuals_wire(context.eval_slice, &[], direct_sample, context);
+    let direct_estimate = estimate_framed_residuals_wire(
+        context.eval_slice,
+        &[],
+        direct_sample,
+        AnchorMode::Direct,
+        context,
+    );
     let direct_wire = u64_to_usize(context.row_lens_wire) + u64_to_usize(direct_estimate.wire_len);
     let direct_trained = if context.full_block_eval {
         direct_estimate.into_trained_symbol()
@@ -917,10 +908,52 @@ impl ResidualEstimate {
 /// Estimate full-block residual wire bytes from a sample (`<= 512` rows) across `Radix4`,
 /// `Radix64`, `Symbol`, and `Raw`, matching the serialized wire layout.
 /// byte-for-byte. Scales by `context.eval_scale` to `context.row_count` rows.
+fn estimate_framed_radix_best(
+    residual_rows: &[&[u8]],
+    radix_sample: &RadixSample<'_>,
+    total_sample_bytes: usize,
+    row_count: usize,
+    scale: f64,
+    best_wire: &mut usize,
+) -> Option<u64> {
+    if let Some((wire_estimate, high_entropy)) = estimate_framed_residuals_wire_radix4(
+        residual_rows,
+        radix_sample,
+        total_sample_bytes,
+        row_count,
+        scale,
+    ) && wire_estimate < *best_wire
+    {
+        if high_entropy {
+            return Some(wire_estimate as u64);
+        }
+        *best_wire = wire_estimate;
+    }
+
+    if let Some(Radix64Estimate {
+        wire_len,
+        high_entropy,
+    }) = estimate_framed_residuals_wire_radix64(
+        residual_rows,
+        radix_sample,
+        total_sample_bytes,
+        row_count,
+        scale,
+    ) && u64_to_usize(wire_len) < *best_wire
+    {
+        if high_entropy {
+            return Some(wire_len);
+        }
+        *best_wire = u64_to_usize(wire_len);
+    }
+    None
+}
+
 fn estimate_framed_residuals_wire(
     residual_rows: &[&[u8]],
     extra_anchors: &[&[u8]],
     precomputed_sample: Option<&RadixSample<'_>>,
+    anchor_mode: AnchorMode,
     context: &MdlProbeContext<'_>,
 ) -> ResidualEstimate {
     let scale = context.eval_scale;
@@ -938,45 +971,26 @@ fn estimate_framed_residuals_wire(
         }
     };
 
-    // 1. Raw baseline (length prefix + raw residual payload).
-    let mut best_wire = PAYLOAD_LEN_BYTES + scale_bytes(total_sample_bytes, scale);
+    // 1. Raw baseline (exact v2 `[7] RESIDUALS`: includes `4 * G` offsets for PrefixDictionary).
+    let mut best_wire = wire_cost::raw_residual_wire_len(
+        anchor_mode,
+        context.row_count as usize,
+        scale_bytes(total_sample_bytes, scale),
+    );
     let mut best_pays_symbol = false;
 
-    let allow_radix = context.config.allow_radix();
-
-    // 2. Radix4 (`SkeletonNibble16` / `Nibble16` + optional PFOR exceptions).
-    if allow_radix
-        && let Some((wire_estimate, high_entropy)) = estimate_framed_residuals_wire_radix4(
+    // 2 & 3. Radix4 (`SkeletonNibble16` / `Nibble16`) and Radix64 (`Alphabet64`).
+    if context.config.allow_radix()
+        && let Some(fast_radix_wire) = estimate_framed_radix_best(
             residual_rows,
             radix_sample,
             total_sample_bytes,
+            context.row_count as usize,
             scale,
+            &mut best_wire,
         )
-        && wire_estimate < best_wire
     {
-        if high_entropy {
-            return ResidualEstimate::without_symbol(wire_estimate as u64);
-        }
-        best_wire = wire_estimate;
-    }
-
-    // 3. Radix64 (`Alphabet64` + optional PFOR exceptions).
-    if allow_radix
-        && let Some(Radix64Estimate {
-            wire_len,
-            high_entropy,
-        }) = estimate_framed_residuals_wire_radix64(
-            residual_rows,
-            radix_sample,
-            total_sample_bytes,
-            scale,
-        )
-        && u64_to_usize(wire_len) < best_wire
-    {
-        if high_entropy {
-            return ResidualEstimate::without_symbol(wire_len);
-        }
-        best_wire = u64_to_usize(wire_len);
+        return ResidualEstimate::without_symbol(fast_radix_wire);
     }
 
     // 4. Symbol (`U8` / `U12` zero-escape dictionary + compact token offsets + payload), scaled to
@@ -1048,12 +1062,15 @@ fn estimate_framed_residuals_wire_symbol_stage(
     else {
         return (None, ResidualSymbol::None);
     };
-    let offsets_wire =
-        estimate_packed_u32_lens_scaled(&residual_token_offsets, context.row_count as usize);
-    let wire = context.config.amortize_fixed_bytes(table_wire_len as usize)
-        + offsets_wire
-        + PAYLOAD_LEN_BYTES
-        + scale_bytes(residual_payload_bytes as usize, context.eval_scale);
+    let offsets_wire = wire_cost::estimate_indexed_packed_u32_lens_scaled(
+        &residual_token_offsets,
+        context.row_count as usize,
+    );
+    let wire = wire_cost::symbol_residual_total_wire_len(
+        table_wire_len as usize,
+        scale_bytes(residual_payload_bytes as usize, context.eval_scale),
+        offsets_wire,
+    );
     (
         Some(wire),
         ResidualSymbol::Probed {
@@ -1069,6 +1086,7 @@ fn estimate_framed_residuals_wire_radix4(
     residual_rows: &[&[u8]],
     radix_sample: &RadixSample<'_>,
     total_sample_bytes: usize,
+    row_count: usize,
     scale: f64,
 ) -> Option<(usize, bool)> {
     let (
@@ -1080,11 +1098,11 @@ fn estimate_framed_residuals_wire_radix4(
         high_entropy,
     ) = count_radix4_wire(&residual_rows, radix_sample, total_sample_bytes)?;
     Some((
-        radix_wire_estimate(
+        wire_cost::radix_residual_wire_len(
+            row_count,
             meta_bytes as usize,
-            u64_to_usize(payload_bytes),
-            u64_to_usize(exception_wire_bytes),
-            scale,
+            scale_bytes(u64_to_usize(payload_bytes), scale),
+            scale_bytes(u64_to_usize(exception_wire_bytes), scale),
         ),
         high_entropy,
     ))
@@ -1104,6 +1122,7 @@ fn estimate_framed_residuals_wire_radix64(
     residual_rows: &[&[u8]],
     radix_sample: &RadixSample<'_>,
     total_sample_bytes: usize,
+    row_count: usize,
     scale: f64,
 ) -> Option<Radix64Estimate> {
     let candidate = discover_radix64_sample(radix_sample)?;
@@ -1119,11 +1138,11 @@ fn estimate_framed_residuals_wire_radix64(
         candidate,
     )?;
     Some(Radix64Estimate {
-        wire_len: radix_wire_estimate(
+        wire_len: wire_cost::radix_residual_wire_len(
+            row_count,
             meta_bytes as usize,
-            u64_to_usize(payload_bytes),
-            u64_to_usize(exception_wire_bytes),
-            scale,
+            scale_bytes(u64_to_usize(payload_bytes), scale),
+            scale_bytes(u64_to_usize(exception_wire_bytes), scale),
         ) as u64,
         high_entropy,
     })
@@ -1148,25 +1167,15 @@ fn estimate_framed_residuals_wire_symbol(
     let sample_payload = choice
         .symbol_table()
         .payload_byte_len(token_offsets[residual_rows.len()] as usize);
-    let symbol_table_wire = context.config.amortize_fixed_bytes(choice.wire_overhead());
-    let offsets_wire = estimate_packed_u32_lens_scaled(&token_offsets, context.row_count as usize);
-    Some(
-        symbol_table_wire
-            + offsets_wire
-            + PAYLOAD_LEN_BYTES
-            + scale_bytes(sample_payload, context.eval_scale),
-    )
-}
-
-/// Full-block wire estimate of a sampled radix residual: its metadata (counted from the
-/// writer), the payload length prefix, and the payload plus PFOR exceptions scaled by `scale`.
-fn radix_wire_estimate(
-    meta_bytes: usize,
-    payload_bytes: usize,
-    exception_bytes: usize,
-    scale: f64,
-) -> usize {
-    meta_bytes + PAYLOAD_LEN_BYTES + scale_bytes(payload_bytes + exception_bytes, scale)
+    let offsets_wire = wire_cost::estimate_indexed_packed_u32_lens_scaled(
+        &token_offsets,
+        context.row_count as usize,
+    );
+    Some(wire_cost::symbol_residual_total_wire_len(
+        choice.wire_overhead(),
+        scale_bytes(sample_payload, context.eval_scale),
+        offsets_wire,
+    ))
 }
 
 /// Estimate compressed wire bytes of an anchor payload (scaled by `anchor_scale`, `1.0` for
@@ -1195,9 +1204,7 @@ fn estimate_anchor_payload_wire(
             let extra = if residual_estimate.pays_symbol_table {
                 0
             } else {
-                context
-                    .config
-                    .amortize_fixed_bytes(*table_wire_len as usize)
+                *table_wire_len as usize
             };
             let compressed_full = extra + scale_bytes(*anchor_payload_bytes as usize, anchor_scale);
             return compressed_full.min(raw_full);
@@ -1206,9 +1213,7 @@ fn estimate_anchor_payload_wire(
             let extra = if residual_estimate.pays_symbol_table {
                 0
             } else {
-                context
-                    .config
-                    .amortize_fixed_bytes(existing.wire_overhead())
+                existing.wire_overhead()
             };
             (existing, extra)
         }
@@ -1244,7 +1249,7 @@ fn estimate_anchor_payload_wire_standalone(
     raw_full: usize,
     config: &CodecConfig,
 ) -> usize {
-    if raw_full.saturating_mul(config.sample_scale()) < ANCHOR_TRAINING_BYTES_MIN {
+    if raw_full < COMPACT_ANCHOR_MIN_BYTES {
         return raw_full;
     }
     match SymbolTable::probe_wire_sizes(
@@ -1262,8 +1267,8 @@ fn estimate_anchor_payload_wire_standalone(
             anchor_payload_bytes,
             ..
         }) => {
-            let compressed_full = config.amortize_fixed_bytes(table_wire_len as usize)
-                + scale_bytes(anchor_payload_bytes as usize, anchor_scale);
+            let compressed_full =
+                table_wire_len as usize + scale_bytes(anchor_payload_bytes as usize, anchor_scale);
             compressed_full.min(raw_full)
         }
         None => raw_full,
@@ -1368,6 +1373,11 @@ fn estimate_whole_dictionary_wire(
     let mini_ids_wire = u64_to_usize(prefilter.mini_ids_wire);
     let empty_residual = ResidualEstimate::without_symbol(0);
 
+    let flat_wire = wire_cost::flat_anchors_wire_len(distinct_estimate, unique_bytes_estimate);
+    if unique_bytes_estimate < COMPACT_ANCHOR_MIN_BYTES || distinct_estimate < 2 {
+        return flat_wire + mini_ids_wire;
+    }
+
     // Sort the unique sample (`<= 512` refs) to conservatively estimate front-coding LCP savings
     // (sample LCP is a lower bound on full-dictionary LCP since denser dictionaries share longer
     // adjacent prefixes).
@@ -1383,18 +1393,10 @@ fn estimate_whole_dictionary_wire(
         .map(|pair| narrow(lcp_len(pair[0], pair[1])))
         .collect();
     let sample_total_lcp: usize = sample_lcps.iter().map(|&lcp| lcp as usize).sum();
-    let sample_lcp_wire = packed_u32_slice_wire_len(&sample_lcps);
-    // A small table with no seed stays raw (`estimate_anchor_payload_wire` trains no symbol
-    // table), so front coding pays once the shared prefixes outweigh their LCP table. Otherwise
-    // the symbol table already shrinks those prefixes, and front coding must win
-    // `FRONT_CODING_SAVING_RATIO_MIN` to 1.
-    let anchors_stay_raw = unique_bytes_estimate < ANCHOR_TRAINING_BYTES_MIN;
-    let lcp_saving_min = if anchors_stay_raw {
-        sample_lcp_wire
-    } else {
-        sample_lcp_wire * FRONT_CODING_SAVING_RATIO_MIN
-    };
-    let use_front_coding = sample_distinct >= 2 && sample_total_lcp > lcp_saving_min;
+    // Each non-leader delta in FrontCoded16 pays ~2 varint bytes (shared_prefix + suffix_len).
+    let sample_fc_varint_overhead = sample_distinct * 2;
+    let use_front_coding = sample_distinct >= 2
+        && sample_total_lcp > sample_fc_varint_overhead * FRONT_CODING_SAVING_RATIO_MIN;
 
     let (probe_rows, probe_bytes) = estimate_whole_dictionary_wire_probe(
         &sorted_unique,
@@ -1405,16 +1407,9 @@ fn estimate_whole_dictionary_wire(
             context.sample,
             sample_total_lcp,
             unique_bytes_estimate,
-        )
+        ) + distinct_estimate * 2
     } else {
         unique_bytes_estimate
-    };
-    let lcp_meta_wire = if use_front_coding {
-        // `use_front_coding` needs `sample_distinct >= 2`, and
-        // `distinct_estimate >= sample_distinct`.
-        estimate_packed_u32_slice_scaled(&sample_lcps, distinct_estimate - 1)
-    } else {
-        0
     };
 
     let payload_scale = if probe_bytes > 0 {
@@ -1429,15 +1424,26 @@ fn estimate_whole_dictionary_wire(
         &empty_residual,
         context,
     );
-    let sample_anchor_lens: Vec<u32> = sorted_unique
-        .iter()
-        .map(|anchor| narrow(anchor.len()))
-        .collect();
-    let anchor_lens_wire_estimate =
-        estimate_packed_u32_slice_scaled(&sample_anchor_lens, distinct_estimate);
-    let anchor_table_wire =
-        ANCHOR_TABLE_HEADER_BYTES + anchor_lens_wire_estimate + lcp_meta_wire + anchor_payload_wire;
-    anchor_table_wire + mini_ids_wire
+    let compact_anchor_wire = if use_front_coding {
+        let fc = wire_cost::front_coded16_anchors_wire_len(distinct_estimate, target_payload_bytes);
+        let fc_sym = if context.config.allow_front_coded_symbol16() {
+            wire_cost::front_coded_symbol16_anchors_wire_len(distinct_estimate, anchor_payload_wire)
+        } else {
+            usize::MAX
+        };
+        fc.min(fc_sym)
+    } else {
+        let sample_anchor_lens: Vec<u32> = sorted_unique
+            .iter()
+            .map(|anchor| narrow(anchor.len()))
+            .collect();
+        let tok_counts_est = wire_cost::estimate_indexed_packed_u32_slice_scaled(
+            &sample_anchor_lens,
+            distinct_estimate,
+        );
+        wire_cost::symbol_flat_anchors_wire_len(tok_counts_est, anchor_payload_wire)
+    };
+    flat_wire.min(compact_anchor_wire) + mini_ids_wire
 }
 
 /// Probe rows for the anchor payload estimate: about 128 evenly strided rows of `sorted_unique`
@@ -1522,20 +1528,37 @@ fn estimate_stride8_wire(context: &MdlProbeContext<'_>) -> (usize, Option<Traine
         }
     }
 
-    let residual_estimate = estimate_framed_residuals_wire(&residuals, &anchors, None, context);
-    let anchor_payload_wire = estimate_anchor_payload_wire(
+    let residual_estimate = estimate_framed_residuals_wire(
+        &residuals,
         &anchors,
-        anchor_bytes,
-        context.eval_scale,
-        &residual_estimate,
+        None,
+        AnchorMode::Stride8Prefix,
         context,
     );
     let full_anchor_count = (context.row_count as usize).div_ceil(STRIDE8_ROWS);
-    let anchor_table_wire = ANCHOR_TABLE_HEADER_BYTES
-        + estimate_packed_u32_slice_scaled(&anchor_lens, full_anchor_count)
-        + anchor_payload_wire;
-    let prefix_lens_wire =
-        estimate_packed_u32_slice_scaled(&prefix_lens, context.row_count as usize);
+    let raw_anchor_full = scale_bytes(anchor_bytes, context.eval_scale);
+    let flat_anchor_wire = wire_cost::flat_anchors_wire_len(full_anchor_count, raw_anchor_full);
+    let anchor_table_wire = if raw_anchor_full >= COMPACT_ANCHOR_MIN_BYTES {
+        let anchor_payload_wire = estimate_anchor_payload_wire(
+            &anchors,
+            anchor_bytes,
+            context.eval_scale,
+            &residual_estimate,
+            context,
+        );
+        let tok_counts_est =
+            wire_cost::estimate_indexed_packed_u32_slice_scaled(&anchor_lens, full_anchor_count);
+        flat_anchor_wire.min(wire_cost::symbol_flat_anchors_wire_len(
+            tok_counts_est,
+            anchor_payload_wire,
+        ))
+    } else {
+        flat_anchor_wire
+    };
+    let prefix_lens_wire = wire_cost::estimate_indexed_packed_u32_slice_scaled(
+        &prefix_lens,
+        context.row_count as usize,
+    );
     let wire = u64_to_usize(context.row_lens_wire)
         + prefix_lens_wire
         + anchor_table_wire
@@ -1562,24 +1585,18 @@ fn estimate_prefix_dictionary_wire(
         }
     }
     let prefix_dictionary_raw_bytes: usize = prefixes.iter().map(|prefix| prefix.len()).sum();
-    // The longest of zero prefixes is 0 bytes (the identity for `max`).
-    let anchor_len_max = prefixes
-        .iter()
-        .map(|prefix| prefix.len())
-        .max()
-        .unwrap_or(0);
 
-    let residual_estimate = estimate_framed_residuals_wire(&residuals, prefixes, None, context);
-    let anchor_payload_wire = estimate_anchor_payload_wire(
-        prefixes,
-        prefix_dictionary_raw_bytes,
-        1.0,
-        &residual_estimate,
+    // `PrefixDictionary` always emits flat anchors (never symbol-compressed), so pass `&[]`
+    // rather than `prefixes` to avoid training on phantom anchor bytes.
+    let residual_estimate = estimate_framed_residuals_wire(
+        &residuals,
+        &[],
+        None,
+        AnchorMode::PrefixDictionary,
         context,
     );
-    let anchor_table_wire = ANCHOR_TABLE_HEADER_BYTES
-        + estimate_packed_u32_range(prefixes.len() + 1, 0..=narrow(anchor_len_max))
-        + anchor_payload_wire;
+    let anchor_table_wire =
+        wire_cost::flat_anchors_wire_len(prefixes.len() + 1, prefix_dictionary_raw_bytes);
     let wire = u64_to_usize(context.row_lens_wire)
         + context.row_count as usize
         + anchor_table_wire
@@ -1608,38 +1625,18 @@ fn estimate_whole_dictionary_prefilter(sample: &AnchorSample<'_>) -> WholeDictio
     let (distinct_raw_estimate, unique_bytes_estimate) =
         extrapolate_whole_dictionary_cardinality(sample);
     let distinct_estimate = distinct_raw_estimate + usize::from(sample.has_nulls());
-    let group_count = row_count.div_ceil(MINI_BLOCK_ROWS);
     let constant_fraction = (sample.constant_chunks as f64) / (sample.chunk_count as f64);
     let bit_width = if distinct_estimate <= 1 {
         0usize
     } else {
         (distinct_estimate - 1).ilog2() as usize + 1
     };
-    let id_bytes = id_byte_width(bit_width);
-    let dense_group_bytes = packed_group_bytes(MINI_BLOCK_ROWS, bit_width);
-    let nonconstant_bytes_average = if sample.chunk_exception_rates.is_empty() || bit_width == 0 {
-        dense_group_bytes as f64
-    } else {
-        let mut sum_bytes = 0.0f64;
-        for &exception_rate in &sample.chunk_exception_rates {
-            let exception_count = f64_to_usize(
-                ((MINI_BLOCK_ROWS as f64) * f64::from(exception_rate))
-                    .round()
-                    .clamp(1.0, (MINI_BLOCK_ROWS - 1) as f64),
-            );
-            let sparse_bytes = sparse_group_wire_len(exception_count, bit_width, id_bytes);
-            sum_bytes += dense_group_bytes.min(sparse_bytes) as f64;
-        }
-        sum_bytes / (sample.chunk_exception_rates.len() as f64)
-    };
-    let header_and_kinds = sparse_wire_header_bytes(group_count);
-    let mini_ids_wire = header_and_kinds
-        + f64_to_usize(
-            ((group_count as f64)
-                * (constant_fraction * (id_bytes as f64)
-                    + (1.0 - constant_fraction) * nonconstant_bytes_average))
-                .round(),
-        );
+    let mini_ids_wire = wire_cost::estimate_mini_block_ids_wire(
+        row_count,
+        bit_width,
+        constant_fraction,
+        &sample.chunk_exception_rates,
+    );
     WholeDictionaryPrefilter {
         distinct_estimate: narrow(distinct_estimate),
         unique_bytes_estimate: narrow(unique_bytes_estimate),

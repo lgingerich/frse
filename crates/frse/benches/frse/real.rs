@@ -1199,12 +1199,24 @@ pub fn run_real(args: &[String]) {
         .find(|p| p[0] == "--csv")
         .map(|p| p[1].clone());
 
+    #[cfg(feature = "ablation")]
     let Ok(mut config) = CodecConfig::default()
         .with_symbols_max(symbols_max)
         .and_then(|cfg| cfg.with_train_rounds(train_rounds))
     else {
         eprintln!("Invalid CodecConfig: symbols_max={symbols_max}, train_rounds={train_rounds}");
         return;
+    };
+    #[cfg(not(feature = "ablation"))]
+    let mut config = {
+        let level = if symbols_max <= 256 {
+            frse::CompressionLevel::Fast
+        } else if train_rounds >= 5 {
+            frse::CompressionLevel::Best
+        } else {
+            frse::CompressionLevel::Balanced
+        };
+        CodecConfig::default().with_compression_level(level)
     };
     config = config.with_checksum(use_checksum);
 

@@ -620,10 +620,11 @@ fn parity_direct_symbol_u8_u12_and_long_needle_nfa_prefilter() {
         .collect();
     let rows: Vec<&[u8]> = storage.iter().map(String::as_bytes).collect();
 
-    for symbols_max in [256u16, 1024u16] {
-        let cfg = CodecConfig::default()
-            .with_symbols_max(symbols_max)
-            .expect("symbols_max");
+    for level in [
+        crate::CompressionLevel::Fast,
+        crate::CompressionLevel::Balanced,
+    ] {
+        let cfg = CodecConfig::default().with_compression_level(level);
         let buf = assert_full_parity(
             &rows,
             None,
@@ -915,13 +916,13 @@ fn open_untrusted_rejects_corrupt_inner_sections() {
 }
 
 #[test]
-fn open_untrusted_rejects_skeleton_nibble16_valid_empty_clean_row() {
+fn open_untrusted_accepts_skeleton_nibble16_empty_row_and_rejects_bad_nonempty_len() {
     use crate::block::layout::{BlockHeader, SLOT_RADIX_META, WireBlockBuilder};
     use crate::codecs::radix::{Alphabet16, SkeletonTemplate};
     use crate::util::indexed_packed::write_indexed_packed_u32;
 
     // Craft a Direct + SkeletonNibble16 page with 2 valid rows:
-    // row 0 has length 4 ("a-00"), row 1 has length 0 (empty!) with NO exception.
+    // row 0 has length 4 ("a-00"), row 1 has length 0 (canonical empty row, NO exception).
     let alphabet = Alphabet16::from_digit_bytes(*b"0123456789abcdef");
     let mut template_bytes = [0u8; 64];
     template_bytes[0] = b'a';
@@ -957,8 +958,39 @@ fn open_untrusted_rejects_skeleton_nibble16_valid_empty_clean_row() {
         4,
     );
     let wire = builder.finish(header).expect("finish");
+    let page = FrsePage::open(&wire, &DecodeOptions::new())
+        .expect("canonical empty row in SkeletonNibble16 must validate");
+    let (mut data, mut offs) = (Vec::new(), Vec::new());
+    page.decode().all(&mut data, &mut offs);
+    assert_eq!(&data[offs[0] as usize..offs[1] as usize], b"a-00");
+    assert_eq!(&data[offs[1] as usize..offs[2] as usize], b"");
+
+    // Non-empty clean row whose length != template total_len (2 != 4) must still be rejected.
+    let mut bad_lens = Vec::new();
+    write_indexed_packed_u32(&[4, 2], &mut bad_lens);
+    let mut bad_res = Vec::new();
+    bad_res.extend_from_slice(&0u32.to_le_bytes());
+    bad_res.extend_from_slice(&[0x00, 0x00]);
+    let mut bad_builder = WireBlockBuilder::new(128);
+    bad_builder
+        .push_section(SLOT_RADIX_META, &meta_wire)
+        .expect("meta");
+    bad_builder
+        .push_section(SLOT_ROW_LENS, &bad_lens)
+        .expect("row_lens");
+    bad_builder
+        .push_section(SLOT_RESIDUALS, &bad_res)
+        .expect("residuals");
+    let bad_header = BlockHeader::new(
+        AnchorMode::Direct,
+        ResidualMode::SkeletonNibble16,
+        FLAG_ALL_ASCII,
+        2,
+        6,
+    );
+    let bad_wire = bad_builder.finish(bad_header).expect("finish");
     assert!(matches!(
-        FrsePage::open(&wire, &DecodeOptions::new()),
+        FrsePage::open(&bad_wire, &DecodeOptions::new()),
         Err(FrseError::CorruptBlock {
             detail: "SkeletonNibble16 clean row length does not match template total_len"
         })

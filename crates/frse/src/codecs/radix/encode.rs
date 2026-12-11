@@ -427,6 +427,9 @@ fn encode_pfor_with_sink<'a, R: RowSource<'a>, S: PforSink>(
         let Some(row) = rows.row_opt(row_index) else {
             continue;
         };
+        if row.is_empty() {
+            continue;
+        }
         if !try_encode_row(row, &mut sink) {
             if !budget.admits(exception_ids.len(), sink.exception_data_bytes(), row.len()) {
                 return None;

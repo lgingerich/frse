@@ -83,7 +83,7 @@ impl<'a> PagePruner<'a> {
                         ParsedRadixMeta::Nibble16 { alphabet } => alphabet.covers(needle),
                         ParsedRadixMeta::Radix64 { alphabet } => alphabet.covers(needle),
                         ParsedRadixMeta::SkeletonNibble16 { alphabet, skeleton } => {
-                            skeleton.matches_row(needle, alphabet)
+                            needle.is_empty() || skeleton.matches_row(needle, alphabet)
                         }
                     }
                 }

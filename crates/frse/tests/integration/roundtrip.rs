@@ -1,7 +1,6 @@
 use crate::corpus::{Regime, generate_column};
 use frse::{
-    AnchorMode, CodecConfig, DecodeOptions, FrseBuf, FrseCodec, FrseError, FrsePage, ResidualMode,
-    SymbolWidth,
+    AnchorMode, CodecConfig, DecodeOptions, FrseBuf, FrseCodec, FrsePage, ResidualMode, SymbolWidth,
 };
 
 fn has_radix_exceptions(buf: &FrseBuf<Vec<u8>>) -> bool {
@@ -1096,8 +1095,10 @@ fn u8_fallback_matches_u8_native_without_u12_pool_fragmentation() {
 
 /// Out-of-range `CodecConfig` values are rejected when set and never clamped; the boundary values
 /// are accepted and read back exactly as written.
+#[cfg(feature = "ablation")]
 #[test]
 fn codec_config_rejects_out_of_range_values_at_construction() {
+    use frse::FrseError;
     let base = CodecConfig::default();
     for invalid_max in [0u16, 255, 4097, u16::MAX] {
         assert_eq!(
