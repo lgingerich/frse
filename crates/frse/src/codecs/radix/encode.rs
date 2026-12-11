@@ -1358,6 +1358,7 @@ fn absorb_skeleton_variable_bytes<'a, R: RowSource<'a>>(
 /// bytes set, and their count.
 fn discover_skeleton_constants(matching_len: &[&[u8]], len: usize) -> (u64, [u8; 64], usize) {
     let constant_match_min = (matching_len.len() * SKELETON_CONSTANT_PERCENT_MIN).div_ceil(100);
+    let max_mismatches = matching_len.len() - constant_match_min;
     let mut constant_mask = 0u64;
     let mut template_bytes = [0u8; 64];
     let mut constant_count = 0usize;
@@ -1366,12 +1367,16 @@ fn discover_skeleton_constants(matching_len: &[&[u8]], len: usize) -> (u64, [u8;
         // row 0 never breaks delimiter detection.
         let found = matching_len.iter().take(3).find_map(|probe_row| {
             let candidate = probe_row[position];
-            (matching_len
-                .iter()
-                .filter(|row| row[position] == candidate)
-                .count()
-                >= constant_match_min)
-                .then_some(candidate)
+            let mut mismatches = 0usize;
+            for &row in matching_len {
+                if row[position] != candidate {
+                    mismatches += 1;
+                    if mismatches > max_mismatches {
+                        return None;
+                    }
+                }
+            }
+            Some(candidate)
         });
         if let Some(constant_byte) = found {
             constant_mask |= 1u64 << position;
