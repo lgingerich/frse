@@ -21,7 +21,7 @@ use std::time::Instant;
 
 use crate::corpus::{Regime, generate_column};
 use fearless_simd::{Level, Simd, SimdBase, dispatch, u8x16};
-use frse::{CodecConfig, EncodeOptions, FrseBlock, FrseCodec, SeedDictionary};
+use frse::{CodecConfig, FrseBuf, FrseCodec};
 use official_baselines::{OfficialFsst8, OfficialOnPair, flatten_rows};
 
 fn main() {
@@ -237,7 +237,8 @@ fn run_queries() {
             (raw_bytes as f64 * iters as f64) / start.elapsed().as_secs_f64() / 1e9
         };
 
-        let mut bench_query = |query_fn: &dyn Fn(&FrseBlock, &mut Vec<u64>)| -> f64 {
+        type OwnedFrseBuf = FrseBuf<Vec<u8>>;
+        let mut bench_query = |query_fn: &dyn Fn(&OwnedFrseBuf, &mut Vec<u64>)| -> f64 {
             let mut iters = 0usize;
             let start = Instant::now();
             while iters < 5 || start.elapsed().as_secs_f64() < 0.04 {
@@ -251,24 +252,28 @@ fn run_queries() {
         };
         let frse_eq_gbps = bench_query(&|block, output_bitmap| {
             block
+                .as_page()
                 .filter()
                 .eq(&eq_needle, output_bitmap)
                 .expect("selection mask covers every row");
         });
         let frse_starts_with_gbps = bench_query(&|block, output_bitmap| {
             block
+                .as_page()
                 .filter()
                 .starts_with(&prefix_needle, output_bitmap)
                 .expect("selection mask covers every row");
         });
         let frse_lt_gbps = bench_query(&|block, output_bitmap| {
             block
+                .as_page()
                 .filter()
                 .lt(&lt_bound, output_bitmap)
                 .expect("selection mask covers every row");
         });
         let frse_contains_gbps = bench_query(&|block, output_bitmap| {
             block
+                .as_page()
                 .filter()
                 .contains(&contains_needle, output_bitmap)
                 .expect("selection mask covers every row");
@@ -316,8 +321,6 @@ fn run_configs() {
         let column = generate_column(regime, 2 * 1024 * 1024);
         let blocks_64k = column.slice_blocks(64 * 1024);
         let raw_bytes = column.raw_bytes();
-        let all_rows = column.rows();
-        let sample = &all_rows[..all_rows.len().min(2048)];
 
         for (label, config) in [
             ("256s/2r (U8 fast)", sweep_config(256, 2)),
@@ -335,14 +338,14 @@ fn run_configs() {
                 })
                 .collect();
             let encode_mb_per_sec = (raw_bytes as f64 / 1e6) / encode_start.elapsed().as_secs_f64();
-            let compressed_bytes: u64 =
-                encoded_blocks.iter().map(FrseBlock::compressed_bytes).sum();
+            let compressed_bytes: usize =
+                encoded_blocks.iter().map(FrseBuf::compressed_bytes).sum();
             let compression_factor = raw_bytes as f64 / compressed_bytes as f64;
             let mut iters = 0usize;
             let readback_start = Instant::now();
             while iters < 5 || readback_start.elapsed().as_secs_f64() < 0.04 {
                 for block in &encoded_blocks {
-                    block.decode().all(&mut out, &mut offsets);
+                    block.as_page().decode().all(&mut out, &mut offsets);
                     checksum ^= simd_checksum(&out);
                 }
                 iters += 1;
@@ -358,50 +361,6 @@ fn run_configs() {
                 readback_gbps
             );
         }
-
-        let config = CodecConfig::default();
-        let train_start = Instant::now();
-        let seed = SeedDictionary::train(sample, &config);
-        let train_us = train_start.elapsed().as_micros();
-        let codec = FrseCodec::with_config(config);
-        let encode_start = Instant::now();
-        let encoded_blocks: Vec<_> = blocks_64k
-            .iter()
-            .map(|block| {
-                codec
-                    .encode_with(
-                        frse::EncodeInput::slices(block),
-                        EncodeOptions::new().with_seed(&seed),
-                    )
-                    .unwrap_or_else(|err| panic!("bench encode failed: {err}"))
-            })
-            .collect();
-        let encode_mb_per_sec = (raw_bytes as f64 / 1e6) / encode_start.elapsed().as_secs_f64();
-        let compressed_bytes: u64 = encoded_blocks
-            .iter()
-            .map(FrseBlock::compressed_bytes)
-            .sum::<u64>()
-            + seed.compressed_bytes();
-        let compression_factor = raw_bytes as f64 / compressed_bytes as f64;
-        let mut iters = 0usize;
-        let readback_start = Instant::now();
-        while iters < 5 || readback_start.elapsed().as_secs_f64() < 0.04 {
-            for block in &encoded_blocks {
-                block.decode().all(&mut out, &mut offsets);
-                checksum ^= simd_checksum(&out);
-            }
-            iters += 1;
-        }
-        let readback_gbps =
-            (raw_bytes as f64 * iters as f64) / readback_start.elapsed().as_secs_f64() / 1e9;
-        println!(
-            "| {} | default+Seed | {} | {:.2}x | {:.1} | {:.2} |",
-            regime.name(),
-            train_us,
-            compression_factor,
-            encode_mb_per_sec,
-            readback_gbps
-        );
     }
     black_box(checksum);
 }

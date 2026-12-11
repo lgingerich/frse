@@ -6,7 +6,9 @@ Read `docs/ARCHITECTURE.md` before non-trivial changes.
 - Ask before assuming when requirements, architecture, or intent are unclear.
 - Think before coding on design or debugging; surface tradeoffs first.
 - Stay strictly in scope: only edit files required by the task. Mention unrelated follow-ups instead of making them.
-- Ask before restructuring code, changing public APIs, weakening lints/CI/profiles, adding dependencies, or running destructive actions.
+- **Pre-1.0 / breaking changes OK:** Breaking public API changes are fine—update callers directly instead of adding compatibility shims.
+- **Autonomy & scope:** No ceremony on local ops (tests, builds, dead-code cleanup). Ask only before weakening lints/CI/profiles, adding dependencies, or destructive actions.
+- **Small increments & doc hygiene:** Work in small chunks and commit per verified increment; delete completed temporary audit/plan `.md` files in the final commit.
 - Admit uncertainty instead of guessing.
 - No filler openers ("Great question", "Certainly"). Start with the answer or action; end with what changed and how it was verified.
 
@@ -36,6 +38,7 @@ Understand the problem and trace the real flow first, then stop at the first run
 - **Assertions**: internal invariants (programmer errors) get always-on `assert!` or `.expect("why")` with a message saying why the property must hold; `.unwrap()` stays banned. Untrusted or caller input (wire bytes, encode input, row ids, output buffers) returns a typed error, never a panic. `debug_assert!` is only for checks that cost O(n) or more on a hot path, with a comment saying why it is debug-only. Don't paper over an invariant with `unwrap_or`, `saturating_*`, `.ok()`, `let _ =`, or `.max(1)`; any fallback that stays carries a comment saying why it is correct.
 - **Errors**: typed enums with hand-written `Display` and `std::error::Error` in libraries (no derive-macro dependency), `anyhow` in binaries/tests/examples, no `Box<dyn Error>`. Layer bottom-up with `From` impls (`leaf -> domain -> boundary`); leaf errors name the bad input/constraint. Avoid `map_err` unless injecting boundary-only context or crossing orphan-rule limits.
 - **Performance**: measure a release-with-symbols build before optimizing, and keep the benchmark justifying any custom hasher. Keep hot paths zero-allocation, bounded, contiguous, and statically dispatched (`dyn Trait`/`Arc`/`Box` at boundaries). Never add `unsafe` for speed without measurements and sign-off.
+- **Macro before micro**: profile cumulatively across representative workloads before tuning. When a hotspot appears, trace the full path into it and inspect surrounding/sibling code to ask *why* the work happens—prefer architectural fixes that eliminate work (zero-copy, lazy materialization, upstream selection/pushdown, or refactoring shared paths) over local micro-tweaks. Reserve local fixes for clear algorithmic wins (e.g., linear to binary search) or simple, contained improvements rather than layering micro-optimizations into spaghetti.
 
 ## Tests
 - Group integration tests under `tests/integration/main.rs` (plus `tests/live/main.rs` only for network/credentials) with submodules. Never place `.rs` files directly in `tests/` and never set `autotests = false`. Build fixture paths from `env!("CARGO_MANIFEST_DIR")`.
@@ -51,6 +54,7 @@ cargo fmt --check
 CARGO_BUILD_WARNINGS=deny cargo clippy --workspace --all-targets --all-features -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
 cargo test --doc
+cargo check --release --all-features # when touching #[cfg(debug_assertions)] or hot paths
 cargo nextest run --all-targets --all-features --no-tests pass # or: cargo test --all-targets --all-features
 # --all-targets links the frse bench, which needs .bench_vendor/; without it use --lib --tests
 ```

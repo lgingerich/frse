@@ -1,11 +1,10 @@
 //! Shared byte-slice utilities (`lcp_len`, `coprime_stride`, FNV-1a and SipHash-2-4-128 hashing,
 //! byte-mask popcount, linear-time Two-Way substring search, and ASCII case-insensitive helpers).
 
-use std::hash::{BuildHasherDefault, Hasher};
-
 use fearless_simd::{Level, Simd, dispatch, mask8x16, prelude::*, u8x16};
 
 use crate::config::BLOCK_ROWS_MAX;
+#[cfg(test)]
 use crate::util::wire::WireSink;
 use crate::util::{narrow, u64_to_usize};
 
@@ -106,73 +105,7 @@ pub(crate) fn fnv64_parts(parts: &[&[u8]]) -> u64 {
     hash | 1
 }
 
-/// Non-cryptographic 64-bit word-wise multiplicative hasher for bounded internal sampling maps.
-#[derive(Default)]
-pub(crate) struct FastHasher {
-    state: u64,
-}
-
-impl FastHasher {
-    const K: u64 = 0x517c_c1b7_2722_0a95;
-
-    #[inline(always)]
-    fn mix(&mut self, word: u64) {
-        self.state = (self.state.rotate_left(5) ^ word).wrapping_mul(Self::K);
-    }
-}
-
-impl Hasher for FastHasher {
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.state
-    }
-
-    #[inline]
-    fn write(&mut self, bytes: &[u8]) {
-        let (quads, rest) = bytes.as_chunks::<32>();
-        if !quads.is_empty() {
-            let mut s0 = self.state;
-            let mut s1 = Self::K;
-            let mut s2 = Self::K.wrapping_mul(3);
-            let mut s3 = Self::K.wrapping_mul(5);
-            for quad in quads {
-                let (words, _) = quad.as_chunks::<8>();
-                s0 = (s0.rotate_left(5) ^ u64::from_le_bytes(words[0])).wrapping_mul(Self::K);
-                s1 = (s1.rotate_left(5) ^ u64::from_le_bytes(words[1])).wrapping_mul(Self::K);
-                s2 = (s2.rotate_left(5) ^ u64::from_le_bytes(words[2])).wrapping_mul(Self::K);
-                s3 = (s3.rotate_left(5) ^ u64::from_le_bytes(words[3])).wrapping_mul(Self::K);
-            }
-            self.state = s0;
-            self.mix(s1);
-            self.mix(s2);
-            self.mix(s3);
-        }
-        let (chunks, rem) = rest.as_chunks::<8>();
-        for &chunk in chunks {
-            self.mix(u64::from_le_bytes(chunk));
-        }
-        if !rem.is_empty() {
-            let mut tail = [0u8; 8];
-            tail[..rem.len()].copy_from_slice(rem);
-            self.mix(u64::from_le_bytes(tail));
-        }
-        self.mix(bytes.len() as u64);
-    }
-
-    #[inline]
-    fn write_usize(&mut self, i: usize) {
-        self.mix(i as u64);
-    }
-
-    #[inline]
-    fn write_u64(&mut self, i: u64) {
-        self.mix(i);
-    }
-}
-
-/// [`BuildHasherDefault`] alias for [`FastHasher`].
-pub(crate) type FastBuildHasher = BuildHasherDefault<FastHasher>;
-
+#[cfg(test)]
 #[inline(always)]
 fn sipround(state0: &mut u64, state1: &mut u64, state2: &mut u64, state3: &mut u64) {
     *state0 = state0.wrapping_add(*state1);
@@ -193,6 +126,7 @@ fn sipround(state0: &mut u64, state1: &mut u64, state2: &mut u64, state3: &mut u
 
 /// Streaming keyed SipHash-2-4-128 (Aumasson & Bernstein 128-bit variant, little-endian `u128`)
 /// over bytes fed in any number of pieces, so a wire image can be hashed as it is written.
+#[cfg(test)]
 pub(crate) struct SipHasher24 {
     state: [u64; 4],
     /// Bytes of the current incomplete 8-byte word, little-endian from the low byte.
@@ -202,6 +136,7 @@ pub(crate) struct SipHasher24 {
     total_len: u64,
 }
 
+#[cfg(test)]
 impl SipHasher24 {
     pub(crate) fn new(key0: u64, key1: u64) -> Self {
         Self {
@@ -293,6 +228,7 @@ impl SipHasher24 {
     }
 }
 
+#[cfg(test)]
 impl WireSink for SipHasher24 {
     #[inline]
     fn push_byte(&mut self, byte: u8) {
@@ -392,23 +328,93 @@ fn find_byte_swar(haystack: &[u8], needle: u8) -> Option<usize> {
         .map(|rel| tail_offset + rel)
 }
 
-/// Stack-allocated exact substring matcher with precomputed Crochemore-Perrin Two-Way
-/// factorization (`O(n + m)` worst-case time, `O(1)` space, zero heap allocation).
+/// Compute the second prefilter byte offset for [`SimdSubstringScanner`] once per prepared needle.
+#[inline]
+fn simd_second_offset<const IGNORE_ASCII_CASE: bool>(needle: &[u8]) -> u64 {
+    if needle.len() <= 1 {
+        return 0;
+    }
+    let first = if IGNORE_ASCII_CASE {
+        needle[0].to_ascii_lowercase()
+    } else {
+        needle[0]
+    };
+    let offset = needle
+        .iter()
+        .rposition(|&b| {
+            let norm = if IGNORE_ASCII_CASE {
+                b.to_ascii_lowercase()
+            } else {
+                b
+            };
+            norm != first
+        })
+        .unwrap_or(needle.len() - 1);
+    narrow(offset)
+}
+
+/// Precomputed `O(1)`-copy search plan (`second_offset` + Crochemore-Perrin Two-Way factorization)
+/// that can be stored alongside an owned needle buffer without self-referential lifetimes.
 #[derive(Clone, Copy)]
-pub(crate) struct PreparedNeedle<'a> {
-    needle: &'a [u8],
+pub(crate) struct NeedlePlan {
+    second_offset: u64,
     strategy: TwoWayStrategy,
 }
 
-impl<'a> PreparedNeedle<'a> {
-    /// Prepare `needle` once for repeated exact substring searches.
+impl NeedlePlan {
+    /// Precompute the exact-match Two-Way + SIMD prefilter plan for `needle`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn exact(needle: &[u8]) -> Self {
+        Self::new::<false>(needle)
+    }
+
+    #[inline]
+    fn new<const IGNORE_ASCII_CASE: bool>(needle: &[u8]) -> Self {
+        let strategy = if IGNORE_ASCII_CASE {
+            TwoWayStrategy::new::<AsciiLowerByte>(needle, ASCII_CI_SUBSTRING_PREFILTER_LEN_MAX)
+        } else {
+            TwoWayStrategy::new::<ExactByte>(needle, SUBSTRING_PREFILTER_LEN_MAX)
+        };
+        Self {
+            second_offset: simd_second_offset::<IGNORE_ASCII_CASE>(needle),
+            strategy,
+        }
+    }
+}
+
+/// Stack-allocated substring matcher with precomputed Crochemore-Perrin Two-Way factorization
+/// (`O(n + m)` worst-case time, `O(1)` space, zero heap allocation). Parameterized by
+/// `IGNORE_ASCII_CASE` so exact and ASCII case-insensitive matchers share one canonical path.
+#[derive(Clone, Copy)]
+pub(crate) struct PreparedSubstring<'a, const IGNORE_ASCII_CASE: bool> {
+    needle: &'a [u8],
+    plan: NeedlePlan,
+}
+
+/// Exact-byte [`PreparedSubstring`] matcher.
+pub(crate) type PreparedNeedle<'a> = PreparedSubstring<'a, false>;
+
+/// ASCII case-insensitive [`PreparedSubstring`] matcher.
+#[cfg(test)]
+pub(crate) type PreparedAsciiCiNeedle<'a> = PreparedSubstring<'a, true>;
+
+impl<'a, const IGNORE_ASCII_CASE: bool> PreparedSubstring<'a, IGNORE_ASCII_CASE> {
+    /// Prepare `needle` once for repeated substring searches.
     #[inline]
     #[must_use]
     pub(crate) fn new(needle: &'a [u8]) -> Self {
         Self {
             needle,
-            strategy: TwoWayStrategy::new::<ExactByte>(needle, SUBSTRING_PREFILTER_LEN_MAX),
+            plan: NeedlePlan::new::<IGNORE_ASCII_CASE>(needle),
         }
+    }
+
+    /// Rebind a previously computed [`NeedlePlan`] to its `needle` bytes in `O(1)`.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn from_plan(needle: &'a [u8], plan: NeedlePlan) -> Self {
+        Self { needle, plan }
     }
 
     /// First byte offset of the prepared needle inside `haystack`, or `None`.
@@ -421,44 +427,15 @@ impl<'a> PreparedNeedle<'a> {
         }
         if haystack.len() >= SIMD_SUBSTRING_HAYSTACK_LEN_MIN && needle_len != 0 {
             return dispatch!(Level::new(), simd => {
-                SimdSubstringScanner::<_, false>::prepare(simd, self.needle).find(haystack)
+                SimdSubstringScanner::<_, IGNORE_ASCII_CASE>::from_plan(
+                    simd,
+                    self.needle,
+                    self.plan,
+                )
+                .find(haystack)
             });
         }
-        match self.strategy {
-            TwoWayStrategy::Empty => Some(0),
-            TwoWayStrategy::Single { byte } => find_byte_swar(haystack, byte),
-            TwoWayStrategy::Short { first, last } => {
-                let position_max = haystack.len() - needle_len;
-                let mut position = 0usize;
-                while position <= position_max {
-                    let rel = find_byte_swar(&haystack[position..=position_max], first)?;
-                    position += rel;
-                    if haystack[position + needle_len - 1] == last
-                        && haystack[position..position + needle_len] == *self.needle
-                    {
-                        return Some(position);
-                    }
-                    position += 1;
-                }
-                None
-            }
-            TwoWayStrategy::TwoWayPeriodic { split, period } => {
-                find_substring_two_way_periodic::<ExactByte>(
-                    haystack,
-                    self.needle,
-                    u64_to_usize(split),
-                    u64_to_usize(period),
-                )
-            }
-            TwoWayStrategy::TwoWayAperiodic { split, shift } => {
-                find_substring_two_way_aperiodic::<ExactByte>(
-                    haystack,
-                    self.needle,
-                    u64_to_usize(split),
-                    u64_to_usize(shift),
-                )
-            }
-        }
+        find_with_strategy::<IGNORE_ASCII_CASE>(haystack, self.needle, self.plan.strategy)
     }
 
     /// Returns `true` iff the prepared needle occurs anywhere inside `haystack`.
@@ -476,121 +453,127 @@ impl<'a> PreparedNeedle<'a> {
     }
 }
 
-impl AsRef<[u8]> for PreparedNeedle<'_> {
+impl<const IGNORE_ASCII_CASE: bool> AsRef<[u8]> for PreparedSubstring<'_, IGNORE_ASCII_CASE> {
     #[inline]
     fn as_ref(&self) -> &[u8] {
         self.needle
     }
 }
 
-/// Stack-allocated ASCII case-insensitive substring matcher with precomputed Crochemore-Perrin
-/// Two-Way factorization (`O(n + m)` worst-case time, `O(1)` space, zero heap allocation).
-#[derive(Clone, Copy)]
-pub(crate) struct PreparedAsciiCiNeedle<'a> {
-    needle: &'a [u8],
-    strategy: TwoWayStrategy,
-}
-
-impl<'a> PreparedAsciiCiNeedle<'a> {
-    /// Prepare `needle` once for repeated ASCII case-insensitive substring searches.
-    #[inline]
-    #[must_use]
-    pub(crate) fn new(needle: &'a [u8]) -> Self {
-        Self {
-            needle,
-            strategy: TwoWayStrategy::new::<AsciiLowerByte>(
-                needle,
-                ASCII_CI_SUBSTRING_PREFILTER_LEN_MAX,
-            ),
+#[inline]
+fn find_short_with_strategy<const IGNORE_ASCII_CASE: bool>(
+    haystack: &[u8],
+    needle: &[u8],
+    first: u8,
+    last: u8,
+) -> Option<usize> {
+    let needle_len = needle.len();
+    let position_max = haystack.len() - needle_len;
+    if IGNORE_ASCII_CASE {
+        for position in 0..=position_max {
+            // Deliberate short-circuit prefilter: the first and last bytes reject most
+            // positions before the full compare.
+            if haystack[position].to_ascii_lowercase() == first
+                && haystack[position + needle_len - 1].to_ascii_lowercase() == last
+                && haystack[position..position + needle_len].eq_ignore_ascii_case(needle)
+            {
+                return Some(position);
+            }
+        }
+    } else {
+        let mut position = 0usize;
+        while position <= position_max {
+            let rel = find_byte_swar(&haystack[position..=position_max], first)?;
+            position += rel;
+            if haystack[position + needle_len - 1] == last
+                && haystack[position..position + needle_len] == *needle
+            {
+                return Some(position);
+            }
+            position += 1;
         }
     }
+    None
+}
 
-    /// First byte offset of the prepared needle inside `haystack` (ASCII case-insensitive), or
-    /// `None`.
-    #[inline]
-    #[must_use]
-    pub(crate) fn find(&self, haystack: &[u8]) -> Option<usize> {
-        let needle_len = self.needle.len();
-        if needle_len > haystack.len() {
-            return None;
-        }
-        if haystack.len() >= SIMD_SUBSTRING_HAYSTACK_LEN_MIN && needle_len != 0 {
-            return dispatch!(Level::new(), simd => {
-                SimdSubstringScanner::<_, true>::prepare(simd, self.needle).find(haystack)
-            });
-        }
-        match self.strategy {
-            TwoWayStrategy::Empty => Some(0),
-            TwoWayStrategy::Single { byte } => haystack
-                .iter()
-                .position(|&candidate| candidate.to_ascii_lowercase() == byte),
-            TwoWayStrategy::Short { first, last } => {
-                let position_max = haystack.len() - needle_len;
-                for position in 0..=position_max {
-                    // Deliberate short-circuit prefilter: the first and last bytes reject most
-                    // positions before the full compare.
-                    if haystack[position].to_ascii_lowercase() == first
-                        && haystack[position + needle_len - 1].to_ascii_lowercase() == last
-                        && haystack[position..position + needle_len]
-                            .eq_ignore_ascii_case(self.needle)
-                    {
-                        return Some(position);
-                    }
-                }
-                None
+#[inline]
+fn find_with_strategy<const IGNORE_ASCII_CASE: bool>(
+    haystack: &[u8],
+    needle: &[u8],
+    strategy: TwoWayStrategy,
+) -> Option<usize> {
+    match strategy {
+        TwoWayStrategy::Empty => Some(0),
+        TwoWayStrategy::Single { byte } => {
+            if IGNORE_ASCII_CASE {
+                haystack
+                    .iter()
+                    .position(|&candidate| candidate.to_ascii_lowercase() == byte)
+            } else {
+                find_byte_swar(haystack, byte)
             }
-            TwoWayStrategy::TwoWayPeriodic { split, period } => {
+        }
+        TwoWayStrategy::Short { first, last } => {
+            find_short_with_strategy::<IGNORE_ASCII_CASE>(haystack, needle, first, last)
+        }
+        TwoWayStrategy::TwoWayPeriodic { split, period } => {
+            if IGNORE_ASCII_CASE {
                 find_substring_two_way_periodic::<AsciiLowerByte>(
                     haystack,
-                    self.needle,
+                    needle,
+                    u64_to_usize(split),
+                    u64_to_usize(period),
+                )
+            } else {
+                find_substring_two_way_periodic::<ExactByte>(
+                    haystack,
+                    needle,
                     u64_to_usize(split),
                     u64_to_usize(period),
                 )
             }
-            TwoWayStrategy::TwoWayAperiodic { split, shift } => {
+        }
+        TwoWayStrategy::TwoWayAperiodic { split, shift } => {
+            if IGNORE_ASCII_CASE {
                 find_substring_two_way_aperiodic::<AsciiLowerByte>(
                     haystack,
-                    self.needle,
+                    needle,
+                    u64_to_usize(split),
+                    u64_to_usize(shift),
+                )
+            } else {
+                find_substring_two_way_aperiodic::<ExactByte>(
+                    haystack,
+                    needle,
                     u64_to_usize(split),
                     u64_to_usize(shift),
                 )
             }
         }
     }
-
-    /// Returns `true` iff the prepared needle occurs anywhere inside `haystack` (ASCII
-    /// case-insensitive).
-    #[inline]
-    #[must_use]
-    pub(crate) fn contains(&self, haystack: &[u8]) -> bool {
-        self.find(haystack).is_some()
-    }
-
-    /// Borrow the underlying needle slice with its original lifetime.
-    #[inline]
-    #[must_use]
-    pub(crate) const fn as_bytes(self) -> &'a [u8] {
-        self.needle
-    }
 }
 
-impl AsRef<[u8]> for PreparedAsciiCiNeedle<'_> {
-    #[inline]
-    fn as_ref(&self) -> &[u8] {
-        self.needle
-    }
+/// Outcome of verifying candidate lanes in [`SimdSubstringScanner::verify_mask`].
+enum VerifyStep {
+    Found(usize),
+    Continue,
+    /// False-positive verification work exceeded the linear budget; fall back to `TwoWayStrategy`
+    /// starting at this haystack byte offset.
+    BudgetExhausted(usize),
 }
 
 /// Preloaded `fearless_simd` two-byte (or single-byte) substring scanner for large contiguous
 /// haystacks, parameterized by `IGNORE_ASCII_CASE` so exact and ASCII case-insensitive scans share
-/// one branchless 64B-unrolled kernel.
+/// one branchless 64B-unrolled kernel. Falls back to Crochemore-Perrin Two-Way if adversarial
+/// false-positive verifications exceed a linear budget, guaranteeing `O(n + m)` worst-case time.
 #[derive(Clone, Copy)]
 pub(crate) struct SimdSubstringScanner<'a, S: Simd, const IGNORE_ASCII_CASE: bool> {
     simd: S,
     needle: &'a [u8],
     first: u8,
     second: u8,
-    second_offset: usize,
+    second_offset: u64,
+    strategy: TwoWayStrategy,
     v_first: u8x16<S>,
     v_first_mask: u8x16<S>,
     v_second: u8x16<S>,
@@ -618,32 +601,40 @@ impl<'a, S: Simd, const IGNORE_ASCII_CASE: bool> SimdSubstringScanner<'a, S, IGN
 
     /// Preload SIMD search registers for a non-empty `needle`.
     #[inline]
+    #[cfg(test)]
     pub(crate) fn prepare(simd: S, needle: &'a [u8]) -> Self {
+        Self::from_plan(simd, needle, NeedlePlan::new::<IGNORE_ASCII_CASE>(needle))
+    }
+
+    /// Preload SIMD search registers reusing a precomputed [`NeedlePlan`].
+    #[inline]
+    fn from_plan(simd: S, needle: &'a [u8], plan: NeedlePlan) -> Self {
         assert!(
             !needle.is_empty(),
             "SimdSubstringScanner requires a non-empty needle"
         );
         let first = Self::normalize(needle[0]);
-        let second_offset = if needle.len() == 1 {
-            0
-        } else {
-            needle
-                .iter()
-                .rposition(|&b| Self::normalize(b) != first)
-                .unwrap_or(needle.len() - 1)
-        };
-        let second = Self::normalize(needle[second_offset]);
+        let second = Self::normalize(needle[u64_to_usize(plan.second_offset)]);
         Self {
             simd,
             needle,
             first,
             second,
-            second_offset,
+            second_offset: plan.second_offset,
+            strategy: plan.strategy,
             v_first: u8x16::splat(simd, first),
             v_first_mask: u8x16::splat(simd, Self::case_mask(first)),
             v_second: u8x16::splat(simd, second),
             v_second_mask: u8x16::splat(simd, Self::case_mask(second)),
         }
+    }
+
+    #[inline]
+    fn find_two_way(&self, haystack: &[u8]) -> Option<usize> {
+        if self.needle.len() > haystack.len() {
+            return None;
+        }
+        find_with_strategy::<IGNORE_ASCII_CASE>(haystack, self.needle, self.strategy)
     }
 
     /// First byte offset of the prepared needle inside `haystack`, or `None`.
@@ -681,7 +672,7 @@ impl<'a, S: Simd, const IGNORE_ASCII_CASE: bool> SimdSubstringScanner<'a, S, IGN
     #[inline(always)]
     fn chunk_pair_eq(&self, haystack: &[u8], pos: usize) -> mask8x16<S> {
         let first_eq = self.chunk_first_eq(haystack, pos);
-        let second_pos = pos + self.second_offset;
+        let second_pos = pos + u64_to_usize(self.second_offset);
         let second_eq = self.eq_vec(
             u8x16::from_slice(self.simd, &haystack[second_pos..second_pos + 16]),
             self.v_second,
@@ -700,17 +691,27 @@ impl<'a, S: Simd, const IGNORE_ASCII_CASE: bool> SimdSubstringScanner<'a, S, IGN
     }
 
     #[inline(always)]
-    fn verify_mask(&self, haystack: &[u8], base: usize, mut mask: u64) -> Option<usize> {
+    fn verify_mask(
+        &self,
+        haystack: &[u8],
+        base: usize,
+        mut mask: u64,
+        verify_budget: &mut usize,
+    ) -> VerifyStep {
         let needle_len = self.needle.len();
         while mask != 0 {
             let lane = mask.trailing_zeros() as usize;
             let cand = base + lane;
             if self.matches_full(&haystack[cand..cand + needle_len]) {
-                return Some(cand);
+                return VerifyStep::Found(cand);
+            }
+            *verify_budget = verify_budget.saturating_sub(needle_len);
+            if *verify_budget == 0 {
+                return VerifyStep::BudgetExhausted(cand + 1);
             }
             mask &= mask - 1;
         }
-        None
+        VerifyStep::Continue
     }
 
     fn find_single(&self, haystack: &[u8]) -> Option<usize> {
@@ -750,6 +751,10 @@ impl<'a, S: Simd, const IGNORE_ASCII_CASE: bool> SimdSubstringScanner<'a, S, IGN
     fn find_multi(&self, haystack: &[u8]) -> Option<usize> {
         let needle_len = self.needle.len();
         let num_positions = haystack.len() - needle_len + 1;
+        let second_offset = u64_to_usize(self.second_offset);
+        // Bound cumulative false-positive verification comparisons to `O(haystack.len())`; once
+        // exhausted, fall back to linear-time Two-Way on the remaining suffix.
+        let mut verify_budget = haystack.len().saturating_mul(2).max(512);
         let mut pos = 0usize;
         while pos + 64 <= num_positions {
             let eq0 = self.chunk_pair_eq(haystack, pos);
@@ -759,10 +764,14 @@ impl<'a, S: Simd, const IGNORE_ASCII_CASE: bool> SimdSubstringScanner<'a, S, IGN
             if (eq0 | eq1 | eq2 | eq3).to_bitmask() != 0 {
                 for (offset, eq) in [(0, eq0), (16, eq1), (32, eq2), (48, eq3)] {
                     let mask = eq.to_bitmask() & 0xFFFF;
-                    if mask != 0
-                        && let Some(hit) = self.verify_mask(haystack, pos + offset, mask)
-                    {
-                        return Some(hit);
+                    if mask != 0 {
+                        match self.verify_mask(haystack, pos + offset, mask, &mut verify_budget) {
+                            VerifyStep::Found(hit) => return Some(hit),
+                            VerifyStep::Continue => {}
+                            VerifyStep::BudgetExhausted(resume) => {
+                                return self.find_two_way(&haystack[resume..]).map(|r| resume + r);
+                            }
+                        }
                     }
                 }
             }
@@ -770,16 +779,20 @@ impl<'a, S: Simd, const IGNORE_ASCII_CASE: bool> SimdSubstringScanner<'a, S, IGN
         }
         while pos + 16 <= num_positions {
             let mask = self.chunk_pair_eq(haystack, pos).to_bitmask() & 0xFFFF;
-            if mask != 0
-                && let Some(hit) = self.verify_mask(haystack, pos, mask)
-            {
-                return Some(hit);
+            if mask != 0 {
+                match self.verify_mask(haystack, pos, mask, &mut verify_budget) {
+                    VerifyStep::Found(hit) => return Some(hit),
+                    VerifyStep::Continue => {}
+                    VerifyStep::BudgetExhausted(resume) => {
+                        return self.find_two_way(&haystack[resume..]).map(|r| resume + r);
+                    }
+                }
             }
             pos += 16;
         }
         while pos < num_positions {
             if Self::normalize(haystack[pos]) == self.first
-                && Self::normalize(haystack[pos + self.second_offset]) == self.second
+                && Self::normalize(haystack[pos + second_offset]) == self.second
                 && self.matches_full(&haystack[pos..pos + needle_len])
             {
                 return Some(pos);
@@ -791,6 +804,7 @@ impl<'a, S: Simd, const IGNORE_ASCII_CASE: bool> SimdSubstringScanner<'a, S, IGN
 }
 
 /// First byte offset of `needle` inside `haystack`, or `None`.
+#[cfg(test)]
 #[inline]
 #[must_use]
 pub(crate) fn find_substring_position(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -804,6 +818,7 @@ pub(crate) fn find_substring_position(haystack: &[u8], needle: &[u8]) -> Option<
 }
 
 /// Returns `true` iff `needle` occurs anywhere inside `haystack`.
+#[cfg(test)]
 #[inline]
 #[must_use]
 pub(crate) fn slice_contains(haystack: &[u8], needle: &[u8]) -> bool {
@@ -815,21 +830,6 @@ pub(crate) fn slice_contains(haystack: &[u8], needle: &[u8]) -> bool {
 #[must_use]
 pub(crate) fn ascii_eq_ignore_case(left: &[u8], right: &[u8]) -> bool {
     left.eq_ignore_ascii_case(right)
-}
-
-/// ASCII case-insensitive prefix check.
-#[inline]
-#[must_use]
-pub(crate) fn ascii_starts_with_ignore_case(haystack: &[u8], prefix: &[u8]) -> bool {
-    haystack.len() >= prefix.len() && haystack[..prefix.len()].eq_ignore_ascii_case(prefix)
-}
-
-/// ASCII case-insensitive suffix check.
-#[inline]
-#[must_use]
-pub(crate) fn ascii_ends_with_ignore_case(haystack: &[u8], suffix: &[u8]) -> bool {
-    haystack.len() >= suffix.len()
-        && haystack[haystack.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
 }
 
 /// Compute the lexicographically smallest byte string strictly greater than every string starting
@@ -1385,5 +1385,42 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn simd_substring_scanner_falls_back_to_two_way_on_adversarial_false_positives() {
+        // Adversarial pair-prefilter collision: every even offset matches both `first` ('a')
+        // and `second` ('b' at the final byte), forcing `O(N * M)` without a Two-Way fallback.
+        let half = 4_000usize;
+        let mut haystack = Vec::with_capacity(half * 2 + 8_000);
+        for _ in 0..half {
+            haystack.push(b'a');
+            haystack.push(b'b');
+        }
+        let mut needle = Vec::with_capacity(2_000);
+        for _ in 0..999 {
+            needle.push(b'a');
+            needle.push(b'b');
+        }
+        needle.push(b'c');
+        needle.push(b'b');
+
+        let exact = PreparedNeedle::new(&needle);
+        let ci = PreparedAsciiCiNeedle::new(&needle);
+        assert_eq!(exact.find(&haystack), None);
+        assert_eq!(ci.find(&haystack), None);
+
+        // Append an actual match at the end to verify the fallback returns the exact offset.
+        let match_pos = haystack.len();
+        haystack.extend_from_slice(&needle);
+        assert_eq!(exact.find(&haystack), Some(match_pos));
+        assert_eq!(ci.find(&haystack), Some(match_pos));
+
+        let mut upper_needle = needle.clone();
+        for b in &mut upper_needle {
+            *b = b.to_ascii_uppercase();
+        }
+        let ci_upper = PreparedAsciiCiNeedle::new(&upper_needle);
+        assert_eq!(ci_upper.find(&haystack), Some(match_pos));
     }
 }

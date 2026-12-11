@@ -3,12 +3,16 @@
 //! Used by both the multi-round trainer ([`super::train`]) and the production greedy encoder
 //! ([`super::encode`]) so phrase lookup logic exists in exactly one place.
 
-use std::cmp::Reverse;
+use std::cmp::{Ordering, Reverse};
 use std::ops::Range;
 
 use super::{LEN_MASK, SYMBOLS_MAX, SymbolTable};
 use crate::util::bytes::FIBONACCI_HASH_MULTIPLIER;
 use crate::util::narrow;
+
+/// Minimum overflow run length before [`PhraseIndex`] switches from a linear scan to per-length
+/// binary search (`O(log S)` instead of `O(S)` on shared 3-byte prefixes).
+const OVERFLOW_BINARY_SEARCH_MIN: usize = 16;
 
 /// Lossless 4-way cache-line hash-of-3-bytes (+ overflow) index for phrases of length `3..=16`.
 #[derive(Debug, Clone)]
@@ -98,7 +102,7 @@ impl PhraseIndex {
                 None,
             );
         }
-        builder.finish();
+        builder.finish(symbol_table.table16.as_slice());
         index
     }
 
@@ -160,7 +164,7 @@ impl PhraseIndex {
                 Some(&mut scratch.used3),
             );
         }
-        builder.finish();
+        builder.finish(table_bytes);
         assert!(
             scratch.used2.len() <= symbol_slices.len(),
             "each 2-byte phrase marks at most one short2 key"
@@ -185,6 +189,27 @@ impl PhraseIndex {
         }
     }
 
+    /// Binary-search `span` (sorted by `(Reverse(len), word)`) for a phrase of length
+    /// `target_len <= 8` matching `word & LEN_MASK[target_len]`.
+    #[inline(always)]
+    fn binary_search_overflow_short(
+        span: &[HashSlot],
+        target_len: usize,
+        word: u64,
+    ) -> Option<(usize, u16)> {
+        let target_len_u8: u8 = narrow(target_len);
+        let key_word = word & LEN_MASK[target_len];
+        let idx =
+            span.partition_point(|s| (Reverse(s.len), s.word) < (Reverse(target_len_u8), key_word));
+        if let Some(slot) = span.get(idx)
+            && slot.len == target_len_u8
+            && slot.word == key_word
+        {
+            return Some((target_len, slot.code));
+        }
+        None
+    }
+
     #[inline(never)]
     fn match_overflow_fast8<T: PhraseTail + ?Sized>(
         &self,
@@ -195,19 +220,52 @@ impl PhraseIndex {
         tails: &T,
     ) -> Option<(usize, u16)> {
         let remaining = source.len() - position;
-        for slot in &self.overflow[self.overflow_span[bucket].range()] {
-            let phrase_len = usize::from(slot.len);
-            let matched = if phrase_len <= 8 {
-                ((word ^ slot.word) & LEN_MASK[phrase_len]) == 0
+        let span = &self.overflow[self.overflow_span[bucket].range()];
+        if span.len() <= OVERFLOW_BINARY_SEARCH_MIN {
+            for slot in span {
+                let phrase_len = usize::from(slot.len);
+                let matched = if phrase_len <= 8 {
+                    ((word ^ slot.word) & LEN_MASK[phrase_len]) == 0
+                } else {
+                    // Deliberate short-circuit: the length check guards the tail slice, and the
+                    // first-word compare rejects most slots before the tail compare.
+                    phrase_len <= remaining
+                        && word == slot.word
+                        && tails.tail_eq(slot, &source[position + 8..position + phrase_len])
+                };
+                if matched {
+                    return Some((phrase_len, slot.code));
+                }
+            }
+            return None;
+        }
+        let max_len = remaining.min(usize::from(span[0].len));
+        let min_len = usize::from(span[span.len() - 1].len);
+        for target_len in (min_len..=max_len).rev() {
+            if target_len <= 8 {
+                if let Some(hit) = Self::binary_search_overflow_short(span, target_len, word) {
+                    return Some(hit);
+                }
             } else {
-                // Deliberate short-circuit: the length check guards the tail slice, and the
-                // first-word compare rejects most slots before the tail compare.
-                phrase_len <= remaining
-                    && word == slot.word
-                    && tails.tail_eq(slot, &source[position + 8..position + phrase_len])
-            };
-            if matched {
-                return Some((phrase_len, slot.code));
+                let target_len_u8: u8 = narrow(target_len);
+                let target_tail = &source[position + 8..position + target_len];
+                let idx = span.partition_point(|s| {
+                    match Reverse(s.len)
+                        .cmp(&Reverse(target_len_u8))
+                        .then_with(|| s.word.cmp(&word))
+                    {
+                        Ordering::Less => true,
+                        Ordering::Greater => false,
+                        Ordering::Equal => tails.tail_slice(s) < target_tail,
+                    }
+                });
+                if let Some(slot) = span.get(idx)
+                    && slot.len == target_len_u8
+                    && slot.word == word
+                    && tails.tail_eq(slot, target_tail)
+                {
+                    return Some((target_len, slot.code));
+                }
             }
         }
         None
@@ -220,10 +278,21 @@ impl PhraseIndex {
         word: u64,
         remaining: usize,
     ) -> Option<(usize, u16)> {
-        for slot in &self.overflow[self.overflow_span[bucket].range()] {
-            let phrase_len = usize::from(slot.len);
-            if phrase_len <= remaining && ((word ^ slot.word) & LEN_MASK[phrase_len]) == 0 {
-                return Some((phrase_len, slot.code));
+        let span = &self.overflow[self.overflow_span[bucket].range()];
+        if span.len() <= OVERFLOW_BINARY_SEARCH_MIN {
+            for slot in span {
+                let phrase_len = usize::from(slot.len);
+                if phrase_len <= remaining && ((word ^ slot.word) & LEN_MASK[phrase_len]) == 0 {
+                    return Some((phrase_len, slot.code));
+                }
+            }
+            return None;
+        }
+        let max_len = remaining.min(usize::from(span[0].len)).min(7);
+        let min_len = usize::from(span[span.len() - 1].len);
+        for target_len in (min_len..=max_len).rev() {
+            if let Some(hit) = Self::binary_search_overflow_short(span, target_len, word) {
+                return Some(hit);
             }
         }
         None
@@ -411,7 +480,7 @@ impl PhraseIndexBuilder<'_> {
         self.overflow_pending.push((narrow(bucket), entry));
     }
 
-    fn finish(self) {
+    fn finish<T: PhraseTail + ?Sized>(self, tails: &T) {
         if self.overflow_pending.is_empty() {
             return;
         }
@@ -419,6 +488,14 @@ impl PhraseIndexBuilder<'_> {
             left.0
                 .cmp(&right.0)
                 .then_with(|| right.1.len.cmp(&left.1.len))
+                .then_with(|| left.1.word.cmp(&right.1.word))
+                .then_with(|| {
+                    if left.1.len > 8 {
+                        tails.tail_slice(&left.1).cmp(tails.tail_slice(&right.1))
+                    } else {
+                        Ordering::Equal
+                    }
+                })
         });
         let mut index = 0usize;
         while index < self.overflow_pending.len() {
@@ -480,21 +557,26 @@ impl OverflowSpan {
 /// Zero-cost abstraction for comparing phrase tail bytes (`8..len`) against either a flat
 /// training buffer (`[u8]`) or a finalized dictionary's padded table (`[[u8; 16]]`).
 pub(super) trait PhraseTail {
-    fn tail_eq(&self, slot: &HashSlot, source_tail: &[u8]) -> bool;
+    fn tail_slice(&self, slot: &HashSlot) -> &[u8];
+
+    #[inline(always)]
+    fn tail_eq(&self, slot: &HashSlot, source_tail: &[u8]) -> bool {
+        self.tail_slice(slot) == source_tail
+    }
 }
 
 impl PhraseTail for [u8] {
     #[inline(always)]
-    fn tail_eq(&self, slot: &HashSlot, source_tail: &[u8]) -> bool {
+    fn tail_slice(&self, slot: &HashSlot) -> &[u8] {
         let offset = slot.offset as usize;
-        self[offset + 8..offset + usize::from(slot.len)] == *source_tail
+        &self[offset + 8..offset + usize::from(slot.len)]
     }
 }
 
 impl PhraseTail for [[u8; 16]] {
     #[inline(always)]
-    fn tail_eq(&self, slot: &HashSlot, source_tail: &[u8]) -> bool {
-        self[usize::from(slot.code)][8..usize::from(slot.len)] == *source_tail
+    fn tail_slice(&self, slot: &HashSlot) -> &[u8] {
+        &self[usize::from(slot.code)][8..usize::from(slot.len)]
     }
 }
 
@@ -619,5 +701,79 @@ impl IndexScratch {
             self.short2[usize::from(key)] = u16::MAX;
         }
         self.used2.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn phrase_index_large_overflow_binary_search_matches_longest_phrase() {
+        // Put > 100 phrases into one 3-byte bucket (`"aaa"`), covering lengths 3..=16 and
+        // shared 8-byte prefixes (`"aaaaaaaa"`), so both `match_overflow_fast8` and
+        // `match_overflow_tail` exercise the binary-search path.
+        let mut table_bytes = Vec::new();
+        let mut slices = Vec::new();
+        let mut push_phrase = |bytes: &[u8]| {
+            let offset = table_bytes.len();
+            table_bytes.extend_from_slice(bytes);
+            slices.push(PhraseSpan::new(offset, bytes.len()));
+        };
+        push_phrase(b"aaa");
+        for i in 0u8..40 {
+            let p4 = [b'a', b'a', b'a', b'0' + (i % 40)];
+            push_phrase(&p4);
+        }
+        for i in 0u8..40 {
+            let p8 = [b'a', b'a', b'a', b'a', b'a', b'a', b'a', b'0' + i];
+            push_phrase(&p8);
+        }
+        for i in 0u8..40 {
+            let mut p16 = [b'a'; 16];
+            p16[8] = b'0' + (i / 10);
+            p16[15] = b'0' + (i % 10);
+            push_phrase(&p16);
+        }
+
+        let mut index = PhraseIndex::with_buckets(64);
+        let mut scratch = IndexScratch::new();
+        index.rebuild_sparse(&mut scratch, &table_bytes, &slices);
+
+        // Exact 16-byte hit with shared 8-byte prefix.
+        let src16 = b"aaaaaaaa2aaaaaa7zzzz";
+        let w16 = read_le_prefix8(src16);
+        let (len16, code16) = index
+            .match_fast8(w16, src16, 0, table_bytes.as_slice())
+            .expect("16-byte match");
+        assert_eq!(len16, 16);
+        assert_eq!(
+            slices[usize::from(code16)].bytes(&table_bytes),
+            &src16[..16]
+        );
+
+        // Miss on 16-byte and 8-byte, falls back to 3-byte `"aaa"`.
+        let src_miss = b"aaaaaaaa99999999zzzz";
+        let w_miss = read_le_prefix8(src_miss);
+        let (len3, code3) = index
+            .match_fast8(w_miss, src_miss, 0, table_bytes.as_slice())
+            .expect("3-byte fallback");
+        assert_eq!(len3, 3);
+        assert_eq!(slices[usize::from(code3)].bytes(&table_bytes), b"aaa");
+
+        // Tail path (`remaining < 8`): 4-byte hit and 3-byte fallback.
+        let tail_hit = b"aaa5xx";
+        let (tlen4, tcode4) = index
+            .match_tail(read_le_prefix8(tail_hit), tail_hit.len())
+            .expect("tail 4-byte match");
+        assert_eq!(tlen4, 4);
+        assert_eq!(slices[usize::from(tcode4)].bytes(&table_bytes), b"aaa5");
+
+        let tail_miss = b"aaa~xx";
+        let (tlen3, tcode3) = index
+            .match_tail(read_le_prefix8(tail_miss), tail_miss.len())
+            .expect("tail 3-byte fallback");
+        assert_eq!(tlen3, 3);
+        assert_eq!(slices[usize::from(tcode3)].bytes(&table_bytes), b"aaa");
     }
 }

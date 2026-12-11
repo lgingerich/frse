@@ -21,11 +21,11 @@ pub(crate) use encode::{
 };
 pub(crate) use query::{NibbleNeedleSimd, nibble16_compressed_contains_simd};
 
-use crate::errors::CodecError;
+use crate::errors::FrseError;
 use crate::util::bitmap::{BYTE_BIT_MASK, BYTE_SHIFT};
 use crate::util::bytes::mask_popcount;
 use crate::util::wire::{
-    CountingSink, WireReader, WireSink, read_packed_u32_lens, read_packed_u32_slice,
+    CountingSink, WireReader, WireSink, read_packed_u32_lens, try_for_each_packed_u32_group,
     write_packed_u32_lens, write_packed_u32_slice,
 };
 use crate::util::{narrow, u64_to_usize};
@@ -89,11 +89,11 @@ impl<const N: usize> Alphabet<N> {
         Self::from_parts(digit_bytes, inverse)
     }
 
-    /// Digit index -> byte.
-    #[inline(always)]
+    /// True iff every byte in this alphabet is ASCII (`<= 0x7F`).
+    #[inline]
     #[must_use]
-    pub(crate) const fn digit_bytes(&self) -> &[u8; N] {
-        &self.digit_bytes
+    pub(crate) fn is_ascii(&self) -> bool {
+        self.digit_bytes.is_ascii()
     }
 
     /// Byte -> digit index ([`NO_DIGIT`] when the byte is not in the alphabet).
@@ -122,14 +122,6 @@ impl<const N: usize> Alphabet<N> {
         Self::from_parts(digit_bytes, inverse)
     }
 
-    /// True iff `byte` (or its opposite ASCII case) belongs to this alphabet.
-    #[inline(always)]
-    #[must_use]
-    pub(crate) fn contains_ignore_ascii_case(&self, byte: u8) -> bool {
-        self.inverse[usize::from(byte)] != NO_DIGIT
-            || (byte.is_ascii_alphabetic() && self.inverse[usize::from(byte ^ 0x20)] != NO_DIGIT)
-    }
-
     /// True iff every byte in `slice` belongs to this alphabet.
     #[inline]
     #[must_use]
@@ -137,16 +129,6 @@ impl<const N: usize> Alphabet<N> {
         slice
             .iter()
             .all(|&byte| self.inverse[usize::from(byte)] != NO_DIGIT)
-    }
-
-    /// True iff every byte in `slice` belongs to this alphabet, matching ASCII letters
-    /// case-insensitively.
-    #[inline]
-    #[must_use]
-    pub(crate) fn covers_ignore_ascii_case(&self, slice: &[u8]) -> bool {
-        slice
-            .iter()
-            .all(|&byte| self.contains_ignore_ascii_case(byte))
     }
 
     /// Leading run of pairwise-distinct entries in `digit_bytes` (number of canonical digits).
@@ -166,7 +148,7 @@ impl<const N: usize> Alphabet<N> {
     /// Validate `raw` (`raw.len() == N`) and return `(digits, byte_mask)` for the leading
     /// pairwise-distinct digits (`1..=N`), rejecting non-zero padding entries after the first
     /// duplicate.
-    fn validate_wire_slice(raw: &[u8]) -> Result<(usize, [u64; 4]), CodecError> {
+    fn validate_wire_slice(raw: &[u8]) -> Result<(usize, [u64; 4]), FrseError> {
         assert_eq!(raw.len(), N, "alphabet wire slice has exactly N bytes");
         let mut mask = [0u64; 4];
         let mut digits = 0usize;
@@ -182,22 +164,14 @@ impl<const N: usize> Alphabet<N> {
         }
         assert!(digits >= 1, "the first digit byte is never a duplicate");
         if raw[digits..].iter().any(|&byte| byte != 0) {
-            return Err(CodecError::CorruptBlock {
+            return Err(FrseError::CorruptBlock {
                 detail: "alphabet has non-zero entries after first duplicate",
             });
         }
         Ok((digits, mask))
     }
 
-    /// Validate the canonical wire alphabet and return its 256-bit presence mask with zero heap
-    /// allocation.
-    pub(crate) fn read_wire_mask(reader: &mut WireReader<'_>) -> Result<[u64; 4], CodecError> {
-        let raw = reader.read_bytes(N)?;
-        let (_digits, mask) = Self::validate_wire_slice(raw)?;
-        Ok(mask)
-    }
-
-    pub(crate) fn read_wire(reader: &mut WireReader<'_>) -> Result<Self, CodecError> {
+    pub(crate) fn read_wire(reader: &mut WireReader<'_>) -> Result<Self, FrseError> {
         let digit_bytes = reader.read_array::<N>()?;
         let _ = Self::validate_wire_slice(&digit_bytes)?;
         Ok(Self::from_digit_bytes(digit_bytes))
@@ -318,18 +292,8 @@ pub(crate) trait PackedAlphabet {
     /// Decode the single byte at logical character index `char_index` from a packed row payload.
     fn byte_at_index(&self, compressed: &[u8], char_index: usize) -> u8;
 
-    /// Decode the first logical byte directly from the first packed byte (`char_index == 0`).
-    fn first_decoded_byte(&self, first_packed_byte: u8) -> u8;
-
     /// Packed bytes holding the first `char_count` characters of a row.
     fn packed_len(char_count: usize) -> usize;
-
-    /// Leading run of pairwise-distinct entries in `digit_bytes` (number of canonical digits).
-    fn canonical_digits(&self) -> usize;
-
-    /// True iff `compressed` holds `decoded_len` canonical digits `< digits` with zero trailing
-    /// padding bits.
-    fn is_canonical_row(&self, compressed: &[u8], decoded_len: usize, digits: usize) -> bool;
 
     /// Pack `raw` into `out` if every byte belongs to this alphabet; returns `false` without
     /// writing if any byte is outside it.
@@ -343,23 +307,8 @@ impl PackedAlphabet for Alphabet16 {
     }
 
     #[inline(always)]
-    fn first_decoded_byte(&self, first_packed_byte: u8) -> u8 {
-        self.digit_bytes[usize::from(first_packed_byte & NIBBLE_DIGIT_MASK)]
-    }
-
-    #[inline(always)]
     fn packed_len(char_count: usize) -> usize {
         char_count.div_ceil(2)
-    }
-
-    #[inline]
-    fn canonical_digits(&self) -> usize {
-        self.digits()
-    }
-
-    #[inline]
-    fn is_canonical_row(&self, compressed: &[u8], decoded_len: usize, digits: usize) -> bool {
-        self.is_canonical(compressed, decoded_len, digits)
     }
 
     #[inline]
@@ -379,23 +328,8 @@ impl PackedAlphabet for Alphabet64 {
     }
 
     #[inline(always)]
-    fn first_decoded_byte(&self, first_packed_byte: u8) -> u8 {
-        self.digit_bytes[usize::from(first_packed_byte & RADIX64_DIGIT_MASK)]
-    }
-
-    #[inline(always)]
     fn packed_len(char_count: usize) -> usize {
         (char_count * 6).div_ceil(8)
-    }
-
-    #[inline]
-    fn canonical_digits(&self) -> usize {
-        self.digits()
-    }
-
-    #[inline]
-    fn is_canonical_row(&self, compressed: &[u8], decoded_len: usize, digits: usize) -> bool {
-        self.is_canonical(compressed, decoded_len, digits)
     }
 
     #[inline]
@@ -455,6 +389,7 @@ impl RadixExceptions {
     }
 
     /// Strictly ascending exception row ids.
+    #[cfg(test)]
     #[inline]
     #[must_use]
     pub(crate) fn row_ids(&self) -> &[u32] {
@@ -465,12 +400,6 @@ impl RadixExceptions {
     #[must_use]
     pub(crate) fn len(&self) -> usize {
         self.row_ids.len()
-    }
-
-    #[inline]
-    #[must_use]
-    pub(crate) fn len_of(&self, exception_index: usize) -> usize {
-        (self.byte_offsets[exception_index + 1] - self.byte_offsets[exception_index]) as usize
     }
 
     /// Raw residual of `row_id` if it is an exception row, or `None` if it is not (a miss is
@@ -493,33 +422,6 @@ impl RadixExceptions {
                 let start = self.byte_offsets[exception_index] as usize;
                 let end = self.byte_offsets[exception_index + 1] as usize;
                 (row_id as usize, &self.data[start..end])
-            })
-    }
-
-    /// Iterate `(row_id, raw_residual)` for all exception rows within `row_range`, using a single
-    /// binary search (`partition_point`) to jump to the first exception at or after
-    /// `row_range.start`.
-    #[inline]
-    pub(crate) fn iter_range(
-        &self,
-        row_range: std::ops::Range<usize>,
-    ) -> impl Iterator<Item = (usize, &[u8])> + '_ {
-        let start_idx = if row_range.start == 0 {
-            0
-        } else {
-            self.row_ids
-                .partition_point(|&id| (id as usize) < row_range.start)
-        };
-        let end = row_range.end;
-        self.row_ids[start_idx..]
-            .iter()
-            .enumerate()
-            .take_while(move |&(_, &row_id)| (row_id as usize) < end)
-            .map(move |(offset, &row_id)| {
-                let exception_index = start_idx + offset;
-                let byte_start = self.byte_offsets[exception_index] as usize;
-                let byte_end = self.byte_offsets[exception_index + 1] as usize;
-                (row_id as usize, &self.data[byte_start..byte_end])
             })
     }
 
@@ -561,25 +463,32 @@ impl RadixExceptions {
     pub(crate) fn read_wire(
         reader: &mut WireReader<'_>,
         row_count: usize,
-    ) -> Result<Self, CodecError> {
+    ) -> Result<Self, FrseError> {
         let exception_count = reader.read_u32_le()? as usize;
         if !(1..=row_count).contains(&exception_count) {
-            return Err(CodecError::CorruptBlock {
+            return Err(FrseError::CorruptBlock {
                 detail: "radix exception count must be in 1..=num_rows",
             });
         }
-        let row_ids = read_packed_u32_slice(reader, exception_count)?;
-        if row_ids.windows(2).any(|pair| pair[1] <= pair[0]) {
-            return Err(CodecError::CorruptBlock {
-                detail: "radix exception row_ids must be strictly ascending",
-            });
-        }
-        // Strictly ascending, so the last id bounds every other.
-        if row_ids[exception_count - 1] as usize >= row_count {
-            return Err(CodecError::CorruptBlock {
-                detail: "radix exception row_id out of bounds",
-            });
-        }
+        let mut row_ids = Vec::new();
+        let mut prev: Option<u32> = None;
+        try_for_each_packed_u32_group(reader, exception_count, |group| {
+            for &value in group {
+                if prev.is_some_and(|p| value <= p) {
+                    return Err(FrseError::CorruptBlock {
+                        detail: "radix exception row_ids must be strictly ascending",
+                    });
+                }
+                if value as usize >= row_count {
+                    return Err(FrseError::CorruptBlock {
+                        detail: "radix exception row_id out of bounds",
+                    });
+                }
+                prev = Some(value);
+            }
+            row_ids.extend_from_slice(group);
+            Ok(())
+        })?;
         let byte_offsets = read_packed_u32_lens(reader, exception_count)?;
         let total_bytes = byte_offsets[exception_count] as usize;
         let data = reader.read_bytes(total_bytes)?.to_vec();
@@ -669,14 +578,8 @@ impl SkeletonTemplate {
         self.total_len
     }
 
-    /// Template row: constant bytes at `constant_mask` positions, zero elsewhere.
-    #[inline(always)]
-    #[must_use]
-    pub(crate) const fn template_bytes(&self) -> &[u8; 64] {
-        &self.template_bytes
-    }
-
     /// One bit per row byte that is a constant delimiter.
+    #[cfg(test)]
     #[inline(always)]
     #[must_use]
     pub(crate) const fn constant_mask(&self) -> u64 {
@@ -711,21 +614,21 @@ impl SkeletonTemplate {
 
     /// Validate and read the `(total_len, constant_mask)` header shared by `read_wire` and
     /// `skip_wire`.
-    fn read_wire_header(reader: &mut WireReader<'_>) -> Result<(u8, u64), CodecError> {
+    fn read_wire_header(reader: &mut WireReader<'_>) -> Result<(u8, u64), FrseError> {
         let total_len = reader.read_u8()?;
         if !(1..=64).contains(&total_len) {
-            return Err(CodecError::CorruptBlock {
+            return Err(FrseError::CorruptBlock {
                 detail: "skeleton template total_len out of 1..=64 range",
             });
         }
         let constant_mask = reader.read_u64_le()?;
         if total_len < 64 && (constant_mask >> u32::from(total_len)) != 0 {
-            return Err(CodecError::CorruptBlock {
+            return Err(FrseError::CorruptBlock {
                 detail: "skeleton const_mask sets bits past total_len",
             });
         }
         if constant_mask.count_ones() == u32::from(total_len) {
-            return Err(CodecError::CorruptBlock {
+            return Err(FrseError::CorruptBlock {
                 detail: "skeleton template has zero variable positions",
             });
         }
@@ -734,14 +637,15 @@ impl SkeletonTemplate {
 
     /// Validate and skip a serialized `SkeletonTemplate` without constructing its SIMD scatter
     /// tables.
-    pub(crate) fn skip_wire(reader: &mut WireReader<'_>) -> Result<(), CodecError> {
+    #[cfg(test)]
+    pub(crate) fn skip_wire(reader: &mut WireReader<'_>) -> Result<(), FrseError> {
         let (_total_len, constant_mask) = Self::read_wire_header(reader)?;
         let constant_count = constant_mask.count_ones() as usize;
         let _ = reader.read_bytes(constant_count)?;
         Ok(())
     }
 
-    pub(crate) fn read_wire(reader: &mut WireReader<'_>) -> Result<Self, CodecError> {
+    pub(crate) fn read_wire(reader: &mut WireReader<'_>) -> Result<Self, FrseError> {
         let (total_len, constant_mask) = Self::read_wire_header(reader)?;
         let mut template_bytes = [0u8; 64];
         let mut remaining_mask = constant_mask;
@@ -751,6 +655,13 @@ impl SkeletonTemplate {
             remaining_mask &= remaining_mask - 1;
         }
         Ok(Self::from_parts(total_len, template_bytes, constant_mask))
+    }
+
+    /// True iff every constant delimiter byte in this skeleton is ASCII (`<= 0x7F`).
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_ascii(&self) -> bool {
+        self.template_bytes.is_ascii()
     }
 
     /// True iff `byte` appears as one of this skeleton's constant delimiter bytes.
@@ -812,46 +723,6 @@ impl SkeletonTemplate {
         true
     }
 
-    /// True iff `suffix` can be a suffix of any row matching this skeleton and `alphabet`.
-    #[inline]
-    #[must_use]
-    pub(crate) fn matches_suffix(&self, suffix: &[u8], alphabet: &Alphabet16) -> bool {
-        let total_len = usize::from(self.total_len);
-        if suffix.len() > total_len {
-            return false;
-        }
-        let suffix_start = total_len - suffix.len();
-        for (offset, &byte) in suffix.iter().enumerate() {
-            let position = suffix_start + offset;
-            // A constant position must hold its template byte; a variable one, an alphabet byte.
-            let byte_allowed = if ((self.constant_mask >> position) & 1) != 0 {
-                self.template_bytes[position] == byte
-            } else {
-                alphabet.inverse[usize::from(byte)] != NO_DIGIT
-            };
-            if !byte_allowed {
-                return false;
-            }
-        }
-        true
-    }
-
-    /// True iff `byte` (or its opposite ASCII case) appears as one of this skeleton's constant
-    /// delimiter bytes.
-    #[inline]
-    #[must_use]
-    pub(crate) fn has_constant_byte_ignore_ascii_case(&self, byte: u8) -> bool {
-        let mut remaining_mask = self.constant_mask;
-        while remaining_mask != 0 {
-            let position = remaining_mask.trailing_zeros() as usize;
-            if self.template_bytes[position].eq_ignore_ascii_case(&byte) {
-                return true;
-            }
-            remaining_mask &= remaining_mask - 1;
-        }
-        false
-    }
-
     /// True iff `needle` can appear as a substring of any row matching this skeleton and
     /// `alphabet`.
     #[inline]
@@ -861,94 +732,6 @@ impl SkeletonTemplate {
             && needle.iter().all(|&byte| {
                 alphabet.inverse[usize::from(byte)] != NO_DIGIT || self.has_constant_byte(byte)
             })
-    }
-
-    /// True iff `needle` fits within this skeleton's row length and every byte matches `alphabet`
-    /// or one of this skeleton's constant bytes (case-insensitively for ASCII).
-    #[inline]
-    #[must_use]
-    pub(crate) fn covers_ignore_ascii_case(&self, needle: &[u8], alphabet: &Alphabet16) -> bool {
-        needle.len() <= usize::from(self.total_len)
-            && needle.iter().all(|&byte| {
-                alphabet.contains_ignore_ascii_case(byte)
-                    || self.has_constant_byte_ignore_ascii_case(byte)
-            })
-    }
-
-    /// True iff `row` can match this skeleton's length, constant delimiters, and `alphabet`
-    /// under ASCII case-insensitive comparison.
-    #[inline]
-    #[must_use]
-    pub(crate) fn matches_row_ignore_ascii_case(&self, row: &[u8], alphabet: &Alphabet16) -> bool {
-        if row.len() != usize::from(self.total_len) {
-            return false;
-        }
-        let mut remaining_mask = self.constant_mask;
-        while remaining_mask != 0 {
-            let position = remaining_mask.trailing_zeros() as usize;
-            if !row[position].eq_ignore_ascii_case(&self.template_bytes[position]) {
-                return false;
-            }
-            remaining_mask &= remaining_mask - 1;
-        }
-        self.variable_positions[..usize::from(self.variable_len)]
-            .iter()
-            .all(|&variable_position| {
-                alphabet.contains_ignore_ascii_case(row[usize::from(variable_position)])
-            })
-    }
-
-    /// True iff `prefix` can be an ASCII case-insensitive prefix of any row matching this
-    /// skeleton and `alphabet`.
-    #[inline]
-    #[must_use]
-    pub(crate) fn matches_prefix_ignore_ascii_case(
-        &self,
-        prefix: &[u8],
-        alphabet: &Alphabet16,
-    ) -> bool {
-        if prefix.len() > usize::from(self.total_len) {
-            return false;
-        }
-        for (position, &byte) in prefix.iter().enumerate() {
-            let byte_allowed = if ((self.constant_mask >> position) & 1) != 0 {
-                self.template_bytes[position].eq_ignore_ascii_case(&byte)
-            } else {
-                alphabet.contains_ignore_ascii_case(byte)
-            };
-            if !byte_allowed {
-                return false;
-            }
-        }
-        true
-    }
-
-    /// True iff `suffix` can be an ASCII case-insensitive suffix of any row matching this
-    /// skeleton and `alphabet`.
-    #[inline]
-    #[must_use]
-    pub(crate) fn matches_suffix_ignore_ascii_case(
-        &self,
-        suffix: &[u8],
-        alphabet: &Alphabet16,
-    ) -> bool {
-        let total_len = usize::from(self.total_len);
-        if suffix.len() > total_len {
-            return false;
-        }
-        let suffix_start = total_len - suffix.len();
-        for (offset, &byte) in suffix.iter().enumerate() {
-            let position = suffix_start + offset;
-            let byte_allowed = if ((self.constant_mask >> position) & 1) != 0 {
-                self.template_bytes[position].eq_ignore_ascii_case(&byte)
-            } else {
-                alphabet.contains_ignore_ascii_case(byte)
-            };
-            if !byte_allowed {
-                return false;
-            }
-        }
-        true
     }
 }
 
@@ -1209,7 +992,7 @@ mod tests {
                         row_len,
                         needle,
                         &alphabet,
-                        pattern,
+                        &pattern,
                     );
                     let want = slice_contains(row, needle);
                     assert_eq!(
@@ -1221,6 +1004,63 @@ mod tests {
                     );
                 }
             });
+        }
+    }
+
+    #[test]
+    fn nibble16_compressed_contains_simd_adversarial_long_needles_even_and_odd() {
+        let alphabet = Alphabet16::from_digit_bytes(*b"0123456789abcdef");
+
+        // Repetitive row that passes the 2-pair SIMD prefilter and triggers O(L*M) in naive code.
+        let mut row = vec![b'0'; 4_000];
+        row.extend_from_slice(b"01");
+        let mut packed = Vec::new();
+        alphabet.encode(&row, &mut packed);
+
+        for needle_len in [4usize, 5, 63, 64, 65, 500, 501] {
+            let mut miss_needle = vec![b'0'; needle_len - 1];
+            miss_needle.push(b'2');
+            dispatch!(Level::new(), simd => {
+                let pattern = NibbleNeedleSimd::prepare(simd, &miss_needle, &alphabet, true);
+                assert!(!nibble16_compressed_contains_simd(
+                    simd,
+                    &packed,
+                    row.len(),
+                    &miss_needle,
+                    &alphabet,
+                    &pattern,
+                ));
+            });
+
+            for offset in [
+                0usize,
+                1,
+                100,
+                101,
+                row.len() - needle_len - 1,
+                row.len() - needle_len,
+            ] {
+                let mut hit_row = row.clone();
+                let mut hit_needle = vec![b'0'; needle_len - 2];
+                hit_needle.extend_from_slice(b"ab");
+                hit_row[offset..offset + needle_len].copy_from_slice(&hit_needle);
+                let mut hit_packed = Vec::new();
+                alphabet.encode(&hit_row, &mut hit_packed);
+                dispatch!(Level::new(), simd => {
+                    let pattern = NibbleNeedleSimd::prepare(simd, &hit_needle, &alphabet, true);
+                    assert!(
+                        nibble16_compressed_contains_simd(
+                            simd,
+                            &hit_packed,
+                            hit_row.len(),
+                            &hit_needle,
+                            &alphabet,
+                            &pattern,
+                        ),
+                        "expected match at offset={offset} needle_len={needle_len}"
+                    );
+                });
+            }
         }
     }
 
@@ -1314,11 +1154,11 @@ mod tests {
         for t in [0, 1, 8, 9, full.len() - 1] {
             assert!(matches!(
                 SkeletonTemplate::read_wire(&mut WireReader::new(&full[..t])),
-                Err(CodecError::Truncated { .. })
+                Err(FrseError::Truncated { .. })
             ));
             assert!(matches!(
                 SkeletonTemplate::skip_wire(&mut WireReader::new(&full[..t])),
-                Err(CodecError::Truncated { .. })
+                Err(FrseError::Truncated { .. })
             ));
         }
     }
@@ -1331,7 +1171,7 @@ mod tests {
         let mut reader = WireReader::new(&wire);
         assert!(matches!(
             SkeletonTemplate::read_wire(&mut reader),
-            Err(CodecError::CorruptBlock { .. })
+            Err(FrseError::CorruptBlock { .. })
         ));
     }
 
@@ -1359,7 +1199,7 @@ mod tests {
         let mut bad_reader = WireReader::new(&bad_wire);
         assert!(matches!(
             RadixExceptions::read_wire(&mut bad_reader, 64),
-            Err(CodecError::CorruptBlock { .. })
+            Err(FrseError::CorruptBlock { .. })
         ));
     }
 
@@ -1542,5 +1382,38 @@ mod tests {
                 assert!(!a64.is_canonical(&pack64(&bad), len, d64));
             }
         }
+    }
+
+    #[test]
+    fn radix_exceptions_rejects_constant_run_bomb_without_oom() {
+        // Forge `exception_count = u32::MAX` encoded as a tiny all-zero constant run:
+        // must fail immediately on group 0 without allocating 16 GiB.
+        let huge_count = u32::MAX as usize;
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&u32::MAX.to_le_bytes());
+        let mut body = Vec::new();
+        // `CONSTANT_RUN_BIT_WIDTH_TAG` (62), `extra_groups` varint for `ceil(u32::MAX / 64) - 2`,
+        // `value_min = 0`.
+        body.push(62u8);
+        let extra_groups = huge_count.div_ceil(64) - 2;
+        let mut v: u32 = narrow(extra_groups);
+        loop {
+            let mut b = (v & 0x7F) as u8;
+            v >>= 7;
+            if v != 0 {
+                b |= 0x80;
+            }
+            body.push(b);
+            if v == 0 {
+                break;
+            }
+        }
+        body.push(0u8);
+        wire.extend_from_slice(&narrow::<u32, _>(body.len()).to_le_bytes());
+        wire.extend_from_slice(&body);
+        assert!(matches!(
+            RadixExceptions::read_wire(&mut WireReader::new(&wire), huge_count),
+            Err(FrseError::CorruptBlock { .. })
+        ));
     }
 }

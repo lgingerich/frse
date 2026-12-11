@@ -4,13 +4,13 @@ use std::fmt;
 use std::ops::Range;
 
 /// Errors returned by [`FrseCodec`](crate::FrseCodec) encoding, wire deserialization of a
-/// [`FrseBlock`](crate::FrseBlock) / [`FrseBlockRef`](crate::FrseBlockRef) /
-/// [`SeedDictionary`](crate::SeedDictionary), or checked decode/index operations.
+/// [`FrseBuf`](crate::FrseBuf) / [`FrsePage`](crate::FrsePage), or checked
+/// decode/query/index operations.
 ///
 /// New variants may be added in minor releases, so a `match` on this type needs a wildcard arm.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum CodecError {
+pub enum FrseError {
     /// Input buffer is truncated or shorter than required by the wire stream.
     Truncated {
         /// Minimum total buffer length required to read the next field.
@@ -26,17 +26,6 @@ pub enum CodecError {
         field: &'static str,
         /// Raw tag byte encountered in the stream.
         tag: u8,
-    },
-    /// The block requires an externally supplied [`SeedDictionary`](crate::SeedDictionary),
-    /// but `None` was provided to deserialization.
-    MissingExternalSeed,
-    /// The supplied external [`SeedDictionary`](crate::SeedDictionary) does not match the
-    /// 128-bit fingerprint recorded in the block header.
-    SeedMismatch {
-        /// 128-bit fingerprint recorded in the block header.
-        expected: u128,
-        /// 128-bit fingerprint of the supplied seed dictionary.
-        actual: u128,
     },
     /// CRC32C integrity checksum verification failed.
     ChecksumMismatch {
@@ -85,80 +74,6 @@ pub enum CodecError {
         /// Human-readable description of the overflow.
         detail: &'static str,
     },
-    /// A row id, index list, row range, or output buffer was rejected. This is the only spelling
-    /// of those conditions: per-row calls return the [`RowError`] directly, and batch calls
-    /// return it wrapped here.
-    Row(RowError),
-}
-
-impl fmt::Display for CodecError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Truncated { expected, actual } => write!(
-                f,
-                "truncated compressed block: expected at least {expected} bytes, got {actual}"
-            ),
-            Self::InvalidHeader => f.write_str("invalid block magic or unsupported header"),
-            Self::InvalidTag { field, tag } => write!(f, "invalid tag {tag} in {field}"),
-            Self::MissingExternalSeed => {
-                f.write_str("block requires an external seed dictionary, but none was provided")
-            }
-            Self::SeedMismatch { expected, actual } => write!(
-                f,
-                "external seed dictionary fingerprint mismatch: \
-                 expected {expected:#034x}, got {actual:#034x}"
-            ),
-            Self::ChecksumMismatch { expected, actual } => write!(
-                f,
-                "block CRC32C checksum mismatch: expected {expected:#010x}, got {actual:#010x}"
-            ),
-            Self::MissingChecksum => f.write_str("block does not carry an integrity checksum"),
-            Self::CorruptBlock { detail } => write!(f, "corrupt compressed block: {detail}"),
-            Self::TrailingBytes { remaining } => {
-                write!(
-                    f,
-                    "unexpected {remaining} trailing bytes after compressed block"
-                )
-            }
-            Self::InvalidInput { detail } => write!(f, "invalid encoder input: {detail}"),
-            Self::InvalidConfig {
-                field,
-                min,
-                max,
-                actual,
-            } => write!(
-                f,
-                "invalid config: {field} must be in {min}..={max}, got {actual}"
-            ),
-            Self::LimitExceeded { detail } => write!(f, "block capacity limit exceeded: {detail}"),
-            Self::OffsetOverflow { detail } => write!(f, "decoded offset overflow: {detail}"),
-            Self::Row(err) => fmt::Display::fmt(err, f),
-        }
-    }
-}
-
-impl std::error::Error for CodecError {}
-
-impl From<RowError> for CodecError {
-    fn from(err: RowError) -> Self {
-        Self::Row(err)
-    }
-}
-
-/// A row id, index list, row range, or output buffer that a call on
-/// [`FrseBlock`](crate::FrseBlock), [`FrseBlockRef`](crate::FrseBlockRef), or
-/// [`WholeDictionaryExport`](crate::WholeDictionaryExport) rejected.
-///
-/// Per-row calls return it directly. Batch calls, which can fail in other ways too, return it
-/// wrapped in [`CodecError::Row`].
-///
-/// Each variant carries at most 8 bytes of payload, so `RowError` is two words and a
-/// per-row `Result<(), RowError>` fits in registers.
-///
-/// New variants may be added in minor releases, so a `match` on this type needs a wildcard arm.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum RowError {
     /// A row id or dictionary id was past the end of the block or dictionary.
     IdOutOfBounds {
         /// The rejected id.
@@ -181,25 +96,7 @@ pub enum RowError {
     },
 }
 
-// Per-row results must fit in registers; a larger payload would push them into memory.
-const _: () = assert!(size_of::<Result<Option<u32>, RowError>>() <= 2 * size_of::<u64>());
-const _: () = assert!(size_of::<Result<bool, RowError>>() <= 2 * size_of::<u64>());
-
-impl fmt::Display for RowError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::IdOutOfBounds { id } => write!(f, "row or dictionary id {id} out of bounds"),
-            Self::RangeOutOfBounds { start, end } => {
-                write!(f, "row range {start}..{end} out of bounds")
-            }
-            Self::BufferTooSmall { required } => {
-                write!(f, "output buffer too small: need at least {required}")
-            }
-        }
-    }
-}
-
-impl RowError {
+impl FrseError {
     pub(crate) const fn id_out_of_bounds(id: u32) -> Self {
         Self::IdOutOfBounds { id }
     }
@@ -225,4 +122,48 @@ impl RowError {
     }
 }
 
-impl std::error::Error for RowError {}
+impl fmt::Display for FrseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Truncated { expected, actual } => write!(
+                f,
+                "truncated compressed block: expected at least {expected} bytes, got {actual}"
+            ),
+            Self::InvalidHeader => f.write_str("invalid block magic or unsupported header"),
+            Self::InvalidTag { field, tag } => write!(f, "invalid tag {tag} in {field}"),
+            Self::ChecksumMismatch { expected, actual } => write!(
+                f,
+                "block CRC32C checksum mismatch: expected {expected:#010x}, got {actual:#010x}"
+            ),
+            Self::MissingChecksum => f.write_str("block does not carry an integrity checksum"),
+            Self::CorruptBlock { detail } => write!(f, "corrupt compressed block: {detail}"),
+            Self::TrailingBytes { remaining } => {
+                write!(
+                    f,
+                    "unexpected {remaining} trailing bytes after compressed block"
+                )
+            }
+            Self::InvalidInput { detail } => write!(f, "invalid encoder input: {detail}"),
+            Self::InvalidConfig {
+                field,
+                min,
+                max,
+                actual,
+            } => write!(
+                f,
+                "invalid config: {field} must be in {min}..={max}, got {actual}"
+            ),
+            Self::LimitExceeded { detail } => write!(f, "block capacity limit exceeded: {detail}"),
+            Self::OffsetOverflow { detail } => write!(f, "decoded offset overflow: {detail}"),
+            Self::IdOutOfBounds { id } => write!(f, "row or dictionary id {id} out of bounds"),
+            Self::RangeOutOfBounds { start, end } => {
+                write!(f, "row range {start}..{end} out of bounds")
+            }
+            Self::BufferTooSmall { required } => {
+                write!(f, "output buffer too small: need at least {required}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for FrseError {}

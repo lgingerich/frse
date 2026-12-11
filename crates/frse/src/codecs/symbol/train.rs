@@ -1,13 +1,14 @@
-//! Multi-round conflict-aware pair-merge symbol dictionary trainer and unified scratch workspace.
+//! Unified deterministic in-place token-BPE symbol dictionary trainer and reusable scratch
+//! workspace.
 //!
-//! Uses a reusable [`SymbolTrainScratch`] workspace (either caller-supplied or lazy, releasable
-//! TLS), shared [`PhraseIndex`], flat phrase deduplication, conflict-aware pruning with lazy
-//! max-heap revalidation, and out-of-sample total wire-byte gating comparing a clean `U8`-native
-//! candidate against a `U12` candidate.
+//! Uses a reusable [`SymbolTrainScratch`] workspace (lazy, releasable TLS), a `K`-proportional
+//! training sample (`64 * K` bytes: `16 KiB` for `U8`, up to `256 KiB` for `U12`), flat in-place
+//! token-stream BPE with automatic dead-stepping-stone reclamation, principled wire-cost pruning,
+//! and out-of-sample total wire-byte gating comparing a clean `U8`-native candidate against a
+//! `U12` candidate.
 
 use std::cell::Cell;
-use std::cmp::{Ordering, Reverse};
-use std::collections::BinaryHeap;
+use std::cmp::Reverse;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
@@ -19,45 +20,50 @@ use crate::util::bytes::{FIBONACCI_HASH_MULTIPLIER, coprime_stride, fnv64_parts}
 use crate::util::input::RowSource;
 use crate::util::{f64_to_usize, narrow, u64_to_usize};
 
-/// Slots in the open-addressed pair-count table: eight per possible `SYMBOLS_MAX` phrase, so
-/// probe runs stay short.
-const PAIR_TABLE_SIZE: usize = 32_768;
+/// Slots in the open-addressed pair-count and round-merge table (`131_072` slots).
+const PAIR_TABLE_SIZE: usize = 131_072;
 const PAIR_TABLE_MASK: usize = PAIR_TABLE_SIZE - 1;
 /// Right shift that keeps the top `log2(PAIR_TABLE_SIZE)` bits of a Fibonacci hash as the slot.
 const PAIR_TABLE_HASH_SHIFT: u32 = u32::BITS - PAIR_TABLE_SIZE.trailing_zeros();
 /// Linear-probe steps before a pair is left uncounted for this round. Pair counts only rank
 /// merge candidates, so a dropped pair costs at most one missed merge, never correctness.
-const PAIR_TABLE_PROBES_MAX: usize = 10;
+const PAIR_TABLE_PROBES_MAX: usize = 12;
 const _: () = assert!(PAIR_TABLE_SIZE.is_power_of_two());
 
-/// Wire bytes of the `U8` table holding all 256 single-byte phrases: the 4-byte header
-/// (`n_syms`, `width_tag`, `max_len`), 256 length bytes, and 256 phrase bytes.
-const U8_ALL_SINGLES_TABLE_WIRE_BYTES: usize = 4 + 256 + 256;
+/// Maximum cumulative symbols (including reclaimed dead stepping stones) materialized across BPE
+/// rounds before final pruning down to `<= final_cap <= SYMBOLS_MAX`.
+const POOL_CAP: usize = 16_384;
+/// Capacity of `FlatPhraseSet` (`2 * POOL_CAP`), keeping load factor strictly `< 50%`.
+const DEDUP_CAPACITY: usize = 2 * POOL_CAP;
+/// Row separator in the flat in-place token stream (disjoint from all symbol IDs `< POOL_CAP`).
+const TOKEN_SENTINEL: u16 = u16::MAX;
+const _: () = assert!(POOL_CAP < TOKEN_SENTINEL as usize);
+const _: () = assert!(DEDUP_CAPACITY.is_power_of_two());
 
-/// Estimated code bytes per kept phrase occurrence, between the 1-byte `U8` and 1.5-byte `U12`
-/// code widths, since the same final-round pruning serves both training stages.
-const CODE_BYTES_ESTIMATE: f64 = 1.2;
-/// Safety factor a final-round single phrase's estimated saving must clear over its
-/// `1 + len` table wire bytes, since the sample-scaled hit count is an estimate.
-const PHRASE_WIRE_COST_MARGIN: f64 = 1.2;
-/// Payload bytes one merge saves per occurrence: two codes become one, so it saves one code,
-/// taken at the wider `U12` width (1.5 bytes).
-const MERGE_SAVING_BYTES_PER_HIT: f64 = 1.5;
+/// Training sample bytes budgeted per target dictionary slot (`64 * K`: `16 KiB` for `U8`, up to
+/// `256 KiB` for `U12`).
+const BYTES_PER_SLOT: usize = 64;
+/// Minimum training sample budget (capped by available scanned raw bytes).
+const MIN_SAMPLE_BUDGET: usize = 4096;
+/// Minimum non-empty rows required for strictly row-disjoint train/validation splitting.
+/// Below this count (e.g. a few multi-kilobyte blobs), we fall back to tile-disjoint splitting so
+/// validation still receives slices.
+const ROW_DISJOINT_MIN_ROWS: usize = 8;
+/// Maximum bounded refill rounds after the scheduled `stage.rounds` to reclaim dictionary slots
+/// vacated by dead stepping stones or overlapping merges in the final round.
+const REFILL_ROUNDS_MAX: usize = 4;
+
 /// Wide-candidate (`U12`) code width in bytes: a kept phrase of `len` bytes saves `len - 1.5`
 /// bytes per hit.
 const U12_CODE_BYTES: f64 = 1.5;
 /// Lowest per-hit saving credited to a wide phrase, so a 2-byte phrase (`2 - 1.5`) is not
 /// pruned on a saving estimate that rounds to nothing.
 const U12_SAVING_BYTES_PER_HIT_MIN: f64 = 0.5;
-/// Sample-to-block scale from which wide-candidate pruning credits per-phrase savings
-/// (`len - 1.5`) and, with a holdout, keeps a phrase on a single training hit. Below it every
-/// phrase is credited the flat [`WIDE_SAVING_BYTES_PER_HIT_FLAT`] and needs two hits.
-const WIDE_PRUNE_SCALE_MIN: f64 = 6.0;
-/// Conservative per-hit saving credited to every wide phrase below [`WIDE_PRUNE_SCALE_MIN`].
-const WIDE_SAVING_BYTES_PER_HIT_FLAT: f64 = 1.5;
 /// Good-Turing-style discount on each training hit before scaling it to the block: phrases were
 /// merged because they were frequent in the training sample, which overstates their true rate.
 const TRAIN_HIT_DISCOUNT: f64 = 0.75;
+/// Scale threshold above which training counts are treated as subsampled for Good-Turing shrinkage.
+const SUBSAMPLE_SCALE_THRESHOLD: f64 = 1.05;
 
 /// Minimum target raw bytes before `SymbolWidth::U12` is eligible (`> 256`-entry dictionary plus
 /// 50% wider codes cannot amortize on smaller anchor tables or blocks).
@@ -67,6 +73,28 @@ const U12_RAW_BYTES_MIN: usize = 32 * 1024;
 /// large `1.7x` phrase-length jump over `U8` saves only `~12%` of payload after the `1.5x`
 /// code-width tax, which must still clear the `3%` decode margin plus extra dictionary bytes.
 const U12_PAYLOAD_BYTES_MIN: usize = 24 * 1024;
+
+/// Map `CodecConfig::train_rounds` (`1..=5`, default `4`) to the number of fast in-place token-BPE
+/// rounds (`default 4 -> 10` rounds, `small-block 2 -> 5` rounds, `probe 3 -> 8` rounds).
+#[inline]
+const fn bpe_rounds_for(train_rounds: u8) -> usize {
+    match train_rounds {
+        0 => 0,
+        1 => 3,
+        2 => 5,
+        3 => 8,
+        4 => 10,
+        _ => 12,
+    }
+}
+
+/// `K`-proportional sample byte budget (`64 * K`, capped by `scanned_raw`).
+#[inline]
+fn stage_sample_budget(final_cap: usize, scanned_raw: usize) -> usize {
+    (BYTES_PER_SLOT * final_cap)
+        .min(scanned_raw)
+        .max(MIN_SAMPLE_BUDGET.min(scanned_raw))
+}
 
 /// Target slices measured by [`SymbolTable::probe_wire_sizes`].
 #[derive(Clone, Copy)]
@@ -93,43 +121,25 @@ pub(crate) struct SymbolProbeResult {
 }
 
 impl SymbolTable {
-    /// Train a column-level seed dictionary (`U12` dictionaries automatically include all 256
-    /// single-byte fallback symbols so unseen bytes on future pages never break coverage).
-    #[must_use]
-    pub(crate) fn train_seed<'a, R: RowSource<'a>>(
-        rows: R,
-        config: &CodecConfig,
-    ) -> (Arc<Self>, SymbolEncoder) {
-        let empty: &[&'a [u8]] = &[];
-        let options = TrainOptions {
-            target_raw_bytes: 0,
-            config,
-            coverage: U12ByteCoverage::All,
-        };
-        Self::train_impl(&rows, &empty, options, None, None)
-    }
-
     /// Train a zero-escape dictionary on `rows`, scaling symbol capacity and `U8` vs `U12` wire
     /// amortization to `target_raw_bytes` when `rows` is a subsample of a larger block.
     #[must_use]
+    #[cfg(test)]
     pub(crate) fn train_scaled<'a, R: RowSource<'a>>(
         rows: &R,
         target_raw_bytes: usize,
         config: &CodecConfig,
-        scratch: Option<&mut SymbolScratchSlot>,
     ) -> (Arc<Self>, SymbolEncoder) {
         let empty: &[&'a [u8]] = &[];
         let options = TrainOptions {
             target_raw_bytes: target_raw_bytes as u64,
             config,
-            coverage: U12ByteCoverage::Present,
         };
-        Self::train_impl(rows, &empty, options, None, scratch)
+        Self::train_impl(rows, &empty, options, None)
     }
 
     /// Train a zero-escape dictionary covering both `rows` and `extra` without allocating a
-    /// combined `Vec<&[u8]>`, reusing `precomputed_scan` when a prior seed-coverage check already
-    /// scanned both inputs.
+    /// combined `Vec<&[u8]>`.
     #[must_use]
     pub(crate) fn train_scaled_with_extra<'a, R: RowSource<'a>, E: RowSource<'a>>(
         rows: &R,
@@ -137,14 +147,12 @@ impl SymbolTable {
         target_raw_bytes: usize,
         config: &CodecConfig,
         precomputed_scan: Option<ByteScan>,
-        scratch: Option<&mut SymbolScratchSlot>,
     ) -> (Arc<Self>, SymbolEncoder) {
         let options = TrainOptions {
             target_raw_bytes: target_raw_bytes as u64,
             config,
-            coverage: U12ByteCoverage::Present,
         };
-        Self::train_impl(rows, extra, options, precomputed_scan, scratch)
+        Self::train_impl(rows, extra, options, precomputed_scan)
     }
 
     /// Train a zero-escape dictionary directly inside [`SymbolTrainScratch`] and measure exact
@@ -160,21 +168,14 @@ impl SymbolTable {
         target_raw_bytes: usize,
         config: &CodecConfig,
         targets: SymbolProbeTargets<'_>,
-        scratch: Option<&mut SymbolScratchSlot>,
     ) -> Option<SymbolProbeResult> {
         let options = TrainOptions {
             target_raw_bytes: target_raw_bytes as u64,
             config,
-            coverage: U12ByteCoverage::Present,
         };
-        run_training_and_select(
-            rows,
-            &extra,
-            options,
-            None,
-            scratch,
-            |session, _context, winner| session.probe_winning_candidate(winner, targets),
-        )
+        run_training_and_select(rows, &extra, options, None, |session, _distinct, winner| {
+            session.probe_winning_candidate(winner, targets)
+        })
     }
 
     fn train_impl<'a, R: RowSource<'a>, E: RowSource<'a>>(
@@ -182,20 +183,16 @@ impl SymbolTable {
         extra: &E,
         options: TrainOptions<'_>,
         precomputed_scan: Option<ByteScan>,
-        scratch: Option<&mut SymbolScratchSlot>,
     ) -> (Arc<Self>, SymbolEncoder) {
-        let coverage = options.coverage;
         run_training_and_select(
             rows,
             extra,
             options,
             precomputed_scan,
-            scratch,
-            |session, context, winner| {
-                let (symbol_table, encoder) =
-                    session.materialize_winner(context, winner, coverage);
+            |session, distinct_bytes, winner| {
+                let (symbol_table, encoder) = session.materialize_winner(winner);
                 assert!(
-                    usize::from(symbol_table.symbol_count()) >= usize::from(context.distinct_bytes),
+                    usize::from(symbol_table.symbol_count()) >= distinct_bytes,
                     "every present byte keeps its single-byte fallback, so encoding needs no escapes"
                 );
                 (symbol_table, encoder)
@@ -214,111 +211,138 @@ enum WinningCandidate {
 }
 
 /// Shared training pipeline for [`SymbolTable::probe_wire_sizes`] and [`SymbolTable::train_impl`]:
-/// scans bytes, builds the split sample, runs Stage 1 (`U8`) and optional Stage 2 (`U12`)
-/// selection inside [`SymbolTrainScratch`], and hands the winning candidate to `finish`.
+/// scans bytes, runs Stage 1 (`U8`) on a `16 KiB` sample, optionally runs Stage 2 (`U12`) on a
+/// `K`-proportional sample (up to `256 KiB`) with out-of-sample gating, and hands the winner to
+/// `finish`.
 fn run_training_and_select<'a, R: RowSource<'a>, E: RowSource<'a>, T>(
     rows: &R,
     extra: &E,
     options: TrainOptions<'_>,
     precomputed_scan: Option<ByteScan>,
-    scratch: Option<&mut SymbolScratchSlot>,
-    finish: impl FnOnce(TrainingSession<'_, U8Trained>, &TrainContext<'_>, WinningCandidate) -> T,
+    finish: impl FnOnce(TrainingSession<'_, U8Trained>, usize, WinningCandidate) -> T,
 ) -> Option<T> {
     let TrainOptions {
         target_raw_bytes,
         config,
-        ..
     } = options;
-    let scan = match precomputed_scan {
-        Some(scan) => scan,
-        None => scan_present_bytes(rows, extra),
-    };
+    let scan = precomputed_scan.unwrap_or_else(|| scan_present_bytes(rows, extra));
     if scan.scanned_raw == 0 {
         return None;
     }
-    let present = scan.present;
-    let total_raw = u64_to_usize(target_raw_bytes.max(scan.scanned_raw));
-    let distinct_bytes: usize = present.iter().map(|word| word.count_ones() as usize).sum();
+    let scanned_raw = u64_to_usize(scan.scanned_raw);
+    let projected_raw =
+        u64_to_usize(target_raw_bytes.max(scan.scanned_raw)).saturating_mul(config.sample_scale());
+    let distinct_bytes: usize = scan
+        .present
+        .iter()
+        .map(|word| word.count_ones() as usize)
+        .sum();
     let symbols_max = usize::from(config.symbols_max());
-    let block_capacity = (total_raw / 40).clamp(256, SYMBOLS_MAX);
-    let allow_u12 = symbols_max > 256 && block_capacity > 256 && total_raw >= U12_RAW_BYTES_MIN;
-    let split_sample = collect_training_and_validation_samples(
-        rows,
-        extra,
-        &scan,
-        total_raw,
-        config.train_rounds(),
-        allow_u12,
-    );
-    let train_samples = &split_sample.train;
-    let train_scale = (total_raw as f64) / (split_sample.train_bytes as f64);
-    let (eval_samples, eval_scale, has_holdout) = split_sample.eval_samples(total_raw);
-    let u8_pool_capacity = (distinct_bytes + 512).min(768);
+    let block_capacity = (projected_raw / 40).clamp(256, SYMBOLS_MAX);
+    let allow_u12 = symbols_max > 256 && block_capacity > 256 && projected_raw >= U12_RAW_BYTES_MIN;
     let wide_capacity = symbols_max.min(block_capacity);
-    let train_context = TrainContext {
-        train_samples,
-        present,
-        distinct_bytes: narrow(distinct_bytes),
-        rounds: config.train_rounds(),
-        total_raw: total_raw as u64,
-        train_scale,
-        eval_samples,
-        eval_scale,
-        has_holdout,
+    let bpe_rounds = bpe_rounds_for(config.train_rounds());
+
+    let schedule = StageSchedule {
+        projected_raw,
+        distinct_bytes,
+        bpe_rounds,
+        allow_u12,
     };
 
-    Some(with_symbol_scratch(scratch, |symbol_scratch| {
-        // Scoped training session restores `index_scratch.short2` to all `u16::MAX` on drop
-        // (even on unwind) and enforces Stage 1 (`U8`) before Stage 2 (`U12`) or materialization.
-        let (mut session, u8_total_estimate) = symbol_scratch.start_training().train_u8_stage(
-            &train_context,
-            u8_pool_capacity,
+    Some(with_symbol_scratch(|symbol_scratch| {
+        let (mut session, try_u12) =
+            run_u8_stage_with_sample(symbol_scratch, rows, extra, &scan, schedule);
+        let winner = if try_u12 {
+            let u12_budget = stage_sample_budget(wide_capacity, scanned_raw);
+            let u12_split = collect_training_and_validation_samples(
+                rows,
+                extra,
+                &scan,
+                projected_raw,
+                u12_budget,
+                true,
+            );
+            let u12_train_scale = (projected_raw as f64) / f64::from(u12_split.train_bytes);
+            let (eval_samples, eval_scale, _has_holdout) = u12_split.eval_samples(projected_raw);
+            let stage = BpeStageParams {
+                train_samples: &u12_split.train,
+                present: scan.present,
+                distinct_bytes,
+                final_cap: wide_capacity,
+                rounds: bpe_rounds,
+                train_scale: u12_train_scale,
+                is_u12: true,
+            };
+            session.select_winner(&stage, eval_samples, eval_scale)
+        } else {
+            WinningCandidate::U8
+        };
+        finish(session, distinct_bytes, winner)
+    }))
+}
+
+#[derive(Clone, Copy)]
+struct StageSchedule {
+    projected_raw: usize,
+    distinct_bytes: usize,
+    bpe_rounds: usize,
+    allow_u12: bool,
+}
+
+fn run_u8_stage_with_sample<'a, 's, R: RowSource<'a>, E: RowSource<'a>>(
+    symbol_scratch: &'s mut SymbolTrainScratch,
+    rows: &R,
+    extra: &E,
+    scan: &ByteScan,
+    schedule: StageSchedule,
+) -> (TrainingSession<'s, U8Trained>, bool) {
+    let StageSchedule {
+        projected_raw,
+        distinct_bytes,
+        bpe_rounds,
+        allow_u12,
+    } = schedule;
+    if distinct_bytes == 256 {
+        return symbol_scratch.start_training().train_u8_all_singles(
+            scan.present,
+            projected_raw,
             allow_u12,
         );
-        let winner = session.select_winner(&train_context, wide_capacity, u8_total_estimate);
-        finish(session, &train_context, winner)
-    }))
+    }
+    let u8_budget = stage_sample_budget(256, u64_to_usize(scan.scanned_raw));
+    let u8_split =
+        collect_training_and_validation_samples(rows, extra, scan, projected_raw, u8_budget, false);
+    let u8_train_scale = (projected_raw as f64) / f64::from(u8_split.train_bytes);
+    let stage = BpeStageParams {
+        train_samples: &u8_split.train,
+        present: scan.present,
+        distinct_bytes,
+        final_cap: 256,
+        rounds: bpe_rounds,
+        train_scale: u8_train_scale,
+        is_u12: false,
+    };
+    symbol_scratch
+        .start_training()
+        .train_u8_stage(&stage, allow_u12)
 }
 
 /// Training policy parameters passed to [`SymbolTable::train_impl`].
 struct TrainOptions<'a> {
     target_raw_bytes: u64,
     config: &'a CodecConfig,
-    coverage: U12ByteCoverage,
 }
 
-/// Immutable sample statistics and schedule shared across Stage 1 (`U8`) and Stage 2 (`U12`)
-/// dictionary training.
-struct TrainContext<'a> {
+/// Immutable per-stage parameters for [`run_token_bpe`].
+struct BpeStageParams<'a> {
     train_samples: &'a [&'a [u8]],
     present: [u64; 4],
-    /// Distinct byte values in the sample (`<= 256`).
-    distinct_bytes: u16,
-    rounds: u8,
-    total_raw: u64,
+    distinct_bytes: usize,
+    final_cap: usize,
+    rounds: usize,
     train_scale: f64,
-    /// Rows that score candidate tables: the disjoint validation split when sampling held one
-    /// out (`has_holdout`), else `train_samples` again.
-    eval_samples: &'a [&'a [u8]],
-    eval_scale: f64,
-    has_holdout: bool,
-}
-
-/// Which single-byte phrases a trained `U12` table must hold.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum U12ByteCoverage {
-    /// Only the bytes present in the training rows (a per-block table).
-    Present,
-    /// All 256 byte values, so a seed dictionary covers bytes unseen in its sample.
-    All,
-}
-
-struct TrainingRoundParams {
-    /// Phrases the next generation may hold (at most `SYMBOLS_MAX`).
-    round_capacity: u32,
-    is_final_round: bool,
-    total_raw: u64,
-    scale: f64,
+    is_u12: bool,
 }
 
 /// RAII guard that restores `index_scratch.short2` to all `u16::MAX` when training ends, even on
@@ -348,24 +372,51 @@ struct TrainingSession<'a, S> {
 }
 
 impl<'a> TrainingSession<'a, Idle> {
-    /// Stage 1: Train a clean `U8`-native table (compact `<= 768` merge pool) so `U8` is never a
-    /// degraded top-256 slice of a fragmented 1,600–4,096-entry `U12` pool, and so `U12` competes
-    /// apples-to-apples against a real `U8` dictionary on `eval_samples`.
-    ///
-    /// Returns the transitioned [`U8Trained`] session plus `Some(u8_total_estimate)` when Stage 2
-    /// (`U12`) should compete against it, or `None` when the `U8` table should be emitted directly.
-    fn train_u8_stage(
+    /// Stage 1 fast path when all 256 byte values are present: `U8` has zero slots for multi-byte
+    /// phrases, so seed all 256 single bytes directly without sampling.
+    fn train_u8_all_singles(
         self,
-        context: &TrainContext<'_>,
-        u8_pool_capacity: usize,
+        present: [u64; 4],
+        projected_raw: usize,
         allow_u12: bool,
-    ) -> (TrainingSession<'a, U8Trained>, Option<usize>) {
-        let u8_estimate = train_u8_stage(self.guard.0, context, u8_pool_capacity, allow_u12);
+    ) -> (TrainingSession<'a, U8Trained>, bool) {
+        let scratch = &mut *self.guard.0;
+        seed_single_byte_symbols(scratch, present);
+        assert_eq!(
+            scratch.symbol_slices.len(),
+            256,
+            "all 256 bytes present seed exactly 256 single-byte phrases"
+        );
+        scratch.u8_bytes.clear();
+        scratch.u8_slices.clear();
+        scratch.u8_usage.clear();
+        scratch.u8_bytes.extend_from_slice(&scratch.table_bytes);
+        scratch.u8_slices.extend_from_slice(&scratch.symbol_slices);
+        scratch.u8_usage.resize(256, 1);
+        let try_u12 = allow_u12 && projected_raw >= U12_PAYLOAD_BYTES_MIN;
         let trained = TrainingSession {
             guard: self.guard,
             state: PhantomData::<U8Trained>,
         };
-        (trained, u8_estimate)
+        (trained, try_u12)
+    }
+
+    /// Stage 1: Train a clean `U8`-native table (`final_cap = 256`, `<= 16 KiB` sample) and stash
+    /// it in `scratch.u8_*`.
+    ///
+    /// Returns the transitioned [`U8Trained`] session plus `true` when Stage 2 (`U12`) should
+    /// compete against it, or `false` when the `U8` table should be emitted directly.
+    fn train_u8_stage(
+        self,
+        stage: &BpeStageParams<'_>,
+        allow_u12: bool,
+    ) -> (TrainingSession<'a, U8Trained>, bool) {
+        let try_u12 = train_u8_stage(self.guard.0, stage, allow_u12);
+        let trained = TrainingSession {
+            guard: self.guard,
+            state: PhantomData::<U8Trained>,
+        };
+        (trained, try_u12)
     }
 }
 
@@ -392,25 +443,25 @@ impl TrainingSession<'_, U8Trained> {
         )
     }
 
-    /// Stage 2: Train a dedicated `U12` table cleanly from single bytes when `u8_total_estimate`
-    /// is `Some` and accept it iff it beats the native `U8` candidate by `> 3%` out-of-sample
+    /// Stage 2: Train a dedicated `U12` table cleanly from single bytes on a `K`-proportional
+    /// sample and accept it iff it beats the native `U8` candidate by `> 3%` on `eval_samples`
     /// (amortizing `U12`'s slower 12-bit decode path and larger dictionary).
     fn select_winner(
         &mut self,
-        context: &TrainContext<'_>,
-        wide_capacity: usize,
-        u8_total_estimate: Option<usize>,
+        stage: &BpeStageParams<'_>,
+        eval_samples: &[&[u8]],
+        eval_scale: f64,
     ) -> WinningCandidate {
-        let Some(u8_total_estimate) = u8_total_estimate else {
-            return WinningCandidate::U8;
-        };
         let scratch = &mut *self.guard.0;
-        let wide_single = run_generation_rounds(scratch, context, wide_capacity);
-        let (active_wide_symbols, u12_total_estimate) =
-            measure_wide_candidate(scratch, context, &wide_single);
-        if active_wide_symbols.len() > 256
-            && (u8_total_estimate as f64) > (u12_total_estimate as f64) * 1.03
-        {
+        let (active_wide_symbols, _) = run_token_bpe(scratch, stage);
+        if active_wide_symbols.len() <= 256 {
+            return WinningCandidate::U8;
+        }
+        let u12_total_estimate =
+            evaluate_wide_candidate(scratch, &active_wide_symbols, eval_samples, eval_scale);
+        let u8_total_estimate =
+            evaluate_stashed_u8(scratch, stage.distinct_bytes, eval_samples, eval_scale);
+        if (u8_total_estimate as f64) > (u12_total_estimate as f64) * 1.03 {
             WinningCandidate::U12(active_wide_symbols)
         } else {
             WinningCandidate::U8
@@ -418,27 +469,18 @@ impl TrainingSession<'_, U8Trained> {
     }
 
     /// Materialize the winning `U8` or `U12` candidate as `(Arc<SymbolTable>, SymbolEncoder)`.
-    fn materialize_winner(
-        self,
-        context: &TrainContext<'_>,
-        winner: WinningCandidate,
-        coverage: U12ByteCoverage,
-    ) -> (Arc<SymbolTable>, SymbolEncoder) {
+    fn materialize_winner(self, winner: WinningCandidate) -> (Arc<SymbolTable>, SymbolEncoder) {
         match winner {
             WinningCandidate::U8 => self.into_u8_table(),
             WinningCandidate::U12(active_wide_symbols) => {
                 let scratch = &*self.guard.0;
-                let missing_singles = match coverage {
-                    U12ByteCoverage::All => Some(context.present),
-                    U12ByteCoverage::Present => None,
-                };
                 build_final_table(
                     &scratch.table_bytes,
                     &scratch.symbol_slices,
                     &scratch.usage,
                     active_wide_symbols,
                     SymbolWidth::U12,
-                    missing_singles,
+                    None,
                 )
             }
         }
@@ -559,37 +601,13 @@ thread_local! {
     static SYM_SCRATCH: Cell<Option<Box<SymbolTrainScratch>>> = const { Cell::new(None) };
 }
 
-/// Lazy allocation slot holding a [`SymbolTrainScratch`] workspace (allocated only on first
-/// `Symbol` use).
-pub(crate) type SymbolScratchSlot = Option<Box<SymbolTrainScratch>>;
-
-/// Run `callback` with either an explicit caller-owned [`SymbolScratchSlot`] (touching zero TLS and
-/// allocating lazily on first use) or the lazily allocated thread-local scratch.
-pub(crate) fn with_symbol_scratch<R>(
-    explicit: Option<&mut SymbolScratchSlot>,
-    callback: impl FnOnce(&mut SymbolTrainScratch) -> R,
-) -> R {
+/// Run `callback` with the lazily allocated thread-local [`SymbolTrainScratch`] workspace.
+pub(crate) fn with_symbol_scratch<R>(callback: impl FnOnce(&mut SymbolTrainScratch) -> R) -> R {
     crate::util::scratch::with_lazy_scratch(
-        explicit,
         &SYM_SCRATCH,
         || Box::new(SymbolTrainScratch::new()),
         |boxed| callback(boxed),
     )
-}
-
-/// Release the current thread's lazily allocated symbol training/encoding scratch buffer.
-pub(super) fn release_symbol_train_thread_scratch() {
-    crate::util::scratch::release_lazy_scratch(&SYM_SCRATCH);
-}
-
-#[cfg(test)]
-pub(crate) fn has_symbol_train_thread_scratch() -> bool {
-    SYM_SCRATCH.with(|cell| {
-        let slot = cell.take();
-        let present = slot.is_some();
-        cell.set(slot);
-        present
-    })
 }
 
 /// Open-addressed deduplication set of byte slices stored inside `(table_bytes, symbol_slices)`.
@@ -624,22 +642,24 @@ impl FlatPhraseSet {
     }
 
     #[inline]
-    fn insert_if_new(
+    fn insert_or_get(
         &mut self,
         hash: u64,
         parts: &[&[u8]],
         total_len: usize,
         table_bytes: &mut Vec<u8>,
         symbol_slices: &mut Vec<PhraseSpan>,
-    ) -> bool {
+    ) -> (u16, bool) {
         // Hash `0` marks an empty slot, so a phrase that hashes to `0` is stored as `1`;
         // colliding phrases are still told apart by the byte comparison below.
         let hash = if hash == 0 { 1 } else { hash };
         assert!(
             self.touched.len() * 2 < self.hashes.len(),
-            "round_capacity <= SYMBOLS_MAX keeps the phrase set under half full"
+            "POOL_CAP < DEDUP_CAPACITY / 2 keeps the phrase set under half full"
         );
-        let mut slot_index = u64_to_usize(hash & u64::from(self.mask));
+        // `fnv64_parts` sets bit 0 to 1, so shift right by 1 to use every bucket instead of only
+        // odd slots.
+        let mut slot_index = u64_to_usize((hash >> 1) & u64::from(self.mask));
         for _ in 0..self.hashes.len() {
             let existing_hash = self.hashes[slot_index];
             if existing_hash == 0 {
@@ -652,10 +672,11 @@ impl FlatPhraseSet {
                 self.hashes[slot_index] = hash;
                 self.ids[slot_index] = id;
                 self.touched.push(narrow(slot_index));
-                return true;
+                return (id, true);
             }
             if existing_hash == hash {
-                let span = symbol_slices[usize::from(self.ids[slot_index])];
+                let id = self.ids[slot_index];
+                let span = symbol_slices[usize::from(id)];
                 if span.len() == total_len {
                     let existing = span.bytes(table_bytes);
                     let mut matches = true;
@@ -668,7 +689,7 @@ impl FlatPhraseSet {
                         position += part.len();
                     }
                     if matches {
-                        return false;
+                        return (id, false);
                     }
                 }
             }
@@ -678,43 +699,18 @@ impl FlatPhraseSet {
     }
 }
 
-/// Candidate kind for conflict-aware pruning max-heap.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum CandidateKind {
-    Single(u16),
-    Pair(u16, u16, u32),
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct HeapCandidate {
-    gain: u64,
-    kind: CandidateKind,
-}
-
-impl Ord for HeapCandidate {
-    #[inline]
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.gain
-            .cmp(&other.gain)
-            .then_with(|| self.kind.cmp(&other.kind))
-    }
-}
-
-impl PartialOrd for HeapCandidate {
-    #[inline]
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
 /// Unified reusable scratch workspace shared by symbol dictionary training and batch encoding.
 pub(crate) struct SymbolTrainScratch {
     index: PhraseIndex,
     index_scratch: IndexScratch,
     pair_keys: Vec<u32>,
     pair_counts: Vec<u32>,
-    /// Occupied `pair_keys` slot indices, so `reset_counts` touches only those.
+    /// Merged symbol ID for pairs selected in the current BPE round (`TOKEN_SENTINEL` otherwise).
+    pair_merge_id: Vec<u16>,
+    /// Occupied `pair_keys` slot indices, so `reset_round_tables` touches only those.
     pair_touched: Vec<u32>,
+    /// Reusable per-round merge candidate list `(count, pair_slot)`.
+    pair_cands: Vec<(u64, u32)>,
     dedup: FlatPhraseSet,
     table_bytes: Vec<u8>,
     symbol_slices: Vec<PhraseSpan>,
@@ -723,10 +719,11 @@ pub(crate) struct SymbolTrainScratch {
     u8_bytes: Vec<u8>,
     u8_slices: Vec<PhraseSpan>,
     u8_usage: Vec<u64>,
+    /// Flat in-place token stream with [`TOKEN_SENTINEL`] row separators.
     token_buffer: Vec<u16>,
+    /// Per-symbol active token counts during each BPE round (`sym_used`).
     symbol_counts: Vec<u32>,
     usage: Vec<u64>,
-    heap: BinaryHeap<HeapCandidate>,
 }
 
 impl SymbolTrainScratch {
@@ -746,56 +743,86 @@ impl SymbolTrainScratch {
         self.index_scratch.load_short2(entries)
     }
 
-    /// Allocate the workspace. Most sizes only presize buffers that grow on demand; the fixed
-    /// ones are the phrase index (2048 4-way buckets hold twice `SYMBOLS_MAX` phrases before
-    /// overflowing, and overflow stays lossless), the dedup set (`4 * SYMBOLS_MAX` slots, so at
-    /// most a quarter fill), and the pair table ([`PAIR_TABLE_SIZE`]). The phrase-byte buffers
-    /// start at about 12 bytes per `SYMBOLS_MAX` phrase and the heap at two candidates per phrase.
+    /// Allocate the workspace. Fixed-size tables are the phrase index (2048 4-way buckets), the
+    /// dedup set ([`DEDUP_CAPACITY`]), and the pair/merge table ([`PAIR_TABLE_SIZE`]).
     pub(crate) fn new() -> Self {
         Self {
             index: PhraseIndex::with_buckets(2048),
             index_scratch: IndexScratch::new(),
             pair_keys: vec![u32::MAX; PAIR_TABLE_SIZE],
             pair_counts: vec![0u32; PAIR_TABLE_SIZE],
-            pair_touched: Vec::with_capacity(SYMBOLS_MAX),
-            dedup: FlatPhraseSet::new(4 * SYMBOLS_MAX),
-            table_bytes: Vec::with_capacity(48_000),
-            symbol_slices: Vec::with_capacity(SYMBOLS_MAX),
+            pair_merge_id: vec![TOKEN_SENTINEL; PAIR_TABLE_SIZE],
+            pair_touched: Vec::with_capacity(POOL_CAP),
+            pair_cands: Vec::with_capacity(POOL_CAP),
+            dedup: FlatPhraseSet::new(DEDUP_CAPACITY),
+            table_bytes: Vec::with_capacity(POOL_CAP * 8),
+            symbol_slices: Vec::with_capacity(POOL_CAP),
             next_bytes: Vec::with_capacity(48_000),
             next_slices: Vec::with_capacity(SYMBOLS_MAX),
             u8_bytes: Vec::with_capacity(256 * usize::from(PHRASE_LEN_MAX)),
             u8_slices: Vec::with_capacity(256),
             u8_usage: Vec::with_capacity(256),
-            token_buffer: Vec::with_capacity(TRAINING_SAMPLE_CHUNK_BYTES_MAX),
-            symbol_counts: Vec::with_capacity(SYMBOLS_MAX),
-            usage: Vec::with_capacity(SYMBOLS_MAX),
-            heap: BinaryHeap::with_capacity(2 * SYMBOLS_MAX),
+            token_buffer: Vec::with_capacity(BYTES_PER_SLOT * 256),
+            symbol_counts: Vec::with_capacity(POOL_CAP),
+            usage: Vec::with_capacity(POOL_CAP),
         }
     }
 
-    fn reset_counts(&mut self, symbol_count: usize) {
+    fn reset_round_tables(&mut self, symbol_count: usize) {
         assert!(
-            symbol_count <= SYMBOLS_MAX,
-            "a generation holds at most SYMBOLS_MAX phrases"
+            symbol_count <= POOL_CAP,
+            "the BPE symbol pool holds at most POOL_CAP phrases"
         );
         self.symbol_counts.clear();
         self.symbol_counts.resize(symbol_count, 0);
         for &slot in &self.pair_touched {
-            self.pair_keys[slot as usize] = u32::MAX;
-            self.pair_counts[slot as usize] = 0;
+            let slot_index = slot as usize;
+            self.pair_keys[slot_index] = u32::MAX;
+            self.pair_counts[slot_index] = 0;
+            self.pair_merge_id[slot_index] = TOKEN_SENTINEL;
         }
         self.pair_touched.clear();
     }
 
     #[inline(always)]
-    fn tokenize(&mut self, source: &[u8], single: &[u16; 256]) {
-        let table_bytes = self.table_bytes.as_slice();
-        let short2 = self.index_scratch.short2_lut();
-        self.token_buffer.clear();
-        self.index
-            .for_each_match(source, table_bytes, single, short2, |code| {
-                self.token_buffer.push(code);
-            });
+    fn inc_pair(&mut self, first: u16, second: u16) {
+        let pair_key = (u32::from(first) << 16) | u32::from(second);
+        let mut slot_index = (pair_key.wrapping_mul(FIBONACCI_HASH_MULTIPLIER)
+            >> PAIR_TABLE_HASH_SHIFT) as usize
+            & PAIR_TABLE_MASK;
+        for _ in 0..PAIR_TABLE_PROBES_MAX {
+            let existing_key = self.pair_keys[slot_index];
+            if existing_key == pair_key {
+                self.pair_counts[slot_index] += 1;
+                return;
+            }
+            if existing_key == u32::MAX {
+                self.pair_keys[slot_index] = pair_key;
+                self.pair_counts[slot_index] = 1;
+                self.pair_touched.push(narrow(slot_index));
+                return;
+            }
+            slot_index = (slot_index + 1) & PAIR_TABLE_MASK;
+        }
+    }
+
+    #[inline(always)]
+    fn lookup_pair_merge(&self, first: u16, second: u16) -> u16 {
+        let pair_key = (u32::from(first) << 16) | u32::from(second);
+        let mut slot_index = (pair_key.wrapping_mul(FIBONACCI_HASH_MULTIPLIER)
+            >> PAIR_TABLE_HASH_SHIFT) as usize
+            & PAIR_TABLE_MASK;
+        for _ in 0..PAIR_TABLE_PROBES_MAX {
+            let existing_key = self.pair_keys[slot_index];
+            if existing_key == pair_key {
+                return self.pair_merge_id[slot_index];
+            }
+            if existing_key == u32::MAX {
+                return TOKEN_SENTINEL;
+            }
+            slot_index = (slot_index + 1) & PAIR_TABLE_MASK;
+        }
+        TOKEN_SENTINEL
     }
 }
 
@@ -828,144 +855,476 @@ fn count_tokens_with(
 }
 
 /// Train the clean `U8`-native candidate into `symbol_scratch.u8_*`.
-/// Returns `Some(u8_total_estimate)` when Stage 2 (`U12`) should compete against it, or `None` when
+/// Returns `true` when Stage 2 (`U12`) should compete against it, or `false` when
 /// `symbol_scratch.u8_*` should be emitted immediately.
 fn train_u8_stage(
     symbol_scratch: &mut SymbolTrainScratch,
-    context: &TrainContext<'_>,
-    u8_pool_capacity: usize,
+    stage: &BpeStageParams<'_>,
     allow_u12: bool,
-) -> Option<usize> {
-    if context.distinct_bytes == 256 {
-        // All 256 byte values are present: `U8` has zero slots for multi-byte phrases.
-        seed_single_byte_symbols(symbol_scratch, context.present);
-        assert_eq!(
-            symbol_scratch.symbol_slices.len(),
-            256,
-            "all 256 bytes present seed exactly 256 single-byte phrases"
-        );
-        symbol_scratch.u8_bytes.clear();
-        symbol_scratch.u8_slices.clear();
-        symbol_scratch.u8_usage.clear();
+) -> bool {
+    let (u8_selected, u8_train_tokens) = run_token_bpe(symbol_scratch, stage);
+    assert!(u8_selected.len() <= 256, "U8 symbol codes are one byte");
+    symbol_scratch.u8_bytes.clear();
+    symbol_scratch.u8_slices.clear();
+    symbol_scratch.u8_usage.clear();
+    for &old_index in &u8_selected {
+        let span = symbol_scratch.symbol_slices[old_index];
+        let target_offset = symbol_scratch.u8_bytes.len();
         symbol_scratch
             .u8_bytes
-            .extend_from_slice(&symbol_scratch.table_bytes);
+            .extend_from_slice(span.bytes(&symbol_scratch.table_bytes));
         symbol_scratch
             .u8_slices
-            .extend_from_slice(&symbol_scratch.symbol_slices);
-        symbol_scratch.u8_usage.resize(256, 1);
-        if !allow_u12 || context.total_raw < U12_PAYLOAD_BYTES_MIN as u64 {
-            return None;
-        }
-        // The all-singles table plus one code byte per raw byte.
-        return Some(U8_ALL_SINGLES_TABLE_WIRE_BYTES + u64_to_usize(context.total_raw));
+            .push(PhraseSpan::new(target_offset, span.len()));
+        symbol_scratch
+            .u8_usage
+            .push(symbol_scratch.usage[old_index]);
     }
-
-    let u8_single = run_generation_rounds(symbol_scratch, context, u8_pool_capacity);
-    count_train_usage(symbol_scratch, context.train_samples, &u8_single);
-    let u8_selected = select_top_u8_symbols(
-        &symbol_scratch.symbol_slices,
-        &symbol_scratch.usage,
-        usize::from(context.distinct_bytes),
-        context.train_scale,
-    );
-    if !allow_u12 || u8_selected.len() < 256 {
-        symbol_scratch.u8_bytes.clear();
-        symbol_scratch.u8_slices.clear();
-        symbol_scratch.u8_usage.clear();
-        for &old_index in &u8_selected {
-            let span = symbol_scratch.symbol_slices[old_index];
-            let target_offset = symbol_scratch.u8_bytes.len();
-            symbol_scratch
-                .u8_bytes
-                .extend_from_slice(span.bytes(&symbol_scratch.table_bytes));
-            symbol_scratch
-                .u8_slices
-                .push(PhraseSpan::new(target_offset, span.len()));
-            symbol_scratch
-                .u8_usage
-                .push(symbol_scratch.usage[old_index]);
-        }
-        return None;
+    if !allow_u12 {
+        return false;
     }
-    let (payload_estimate, total_estimate) =
-        stash_and_evaluate_u8_candidate(symbol_scratch, &u8_selected, context);
-    if payload_estimate < U12_PAYLOAD_BYTES_MIN {
-        return None;
-    }
-    Some(total_estimate)
+    let u8_payload_estimate = f64_to_usize((u8_train_tokens as f64) * stage.train_scale);
+    u8_payload_estimate >= U12_PAYLOAD_BYTES_MIN
 }
 
-fn run_generation_rounds(
-    symbol_scratch: &mut SymbolTrainScratch,
-    context: &TrainContext<'_>,
-    symbol_table_entries_max: usize,
-) -> [u16; 256] {
-    let (mut single_code, present_bytes, present_count) =
-        init_single_byte_generation(symbol_scratch, context.present);
-    let distinct_bytes = usize::from(context.distinct_bytes);
+/// Unified deterministic in-place token-BPE trainer (`TokBPE-64B-10r-reclaim`) shared by both
+/// `U8` (`final_cap = 256`) and `U12` (`final_cap <= SYMBOLS_MAX`).
+///
+/// Populates `scratch.table_bytes`, `scratch.symbol_slices`, and `scratch.usage`, and returns
+/// `(selected_symbol_indices, final_token_count)` where `selected_symbol_indices.len() <= final_cap`.
+fn run_token_bpe(
+    scratch: &mut SymbolTrainScratch,
+    stage: &BpeStageParams<'_>,
+) -> (Vec<usize>, usize) {
     assert!(
-        symbol_table_entries_max <= SYMBOLS_MAX,
-        "round_capacity <= SYMBOLS_MAX keeps the dedup set under half full"
+        stage.final_cap <= SYMBOLS_MAX,
+        "final dictionary capacity fits within SYMBOLS_MAX"
     );
     assert!(
-        symbol_table_entries_max >= distinct_bytes,
-        "the mandatory single-byte phrases fit the table"
+        stage.final_cap >= stage.distinct_bytes,
+        "all mandatory single-byte fallback phrases fit in final_cap"
     );
-    for round in 0..context.rounds {
-        let round_capacity = if round == 0 {
-            symbol_table_entries_max.min(distinct_bytes + 1280)
-        } else if round == 1 && context.rounds >= 3 {
-            symbol_table_entries_max.min(distinct_bytes + 2560)
-        } else {
-            symbol_table_entries_max
-        };
-        let is_final_round = round + 1 == context.rounds;
 
-        let new_merges = run_generation_round(
-            symbol_scratch,
-            context.train_samples,
-            &mut single_code,
-            &present_bytes[..present_count],
-            TrainingRoundParams {
-                round_capacity: narrow(round_capacity),
-                is_final_round,
-                total_raw: context.total_raw,
-                scale: context.train_scale,
-            },
-        );
-        if new_merges == 0 {
+    seed_token_stream(
+        scratch,
+        stage.train_samples,
+        stage.present,
+        stage.distinct_bytes,
+    );
+
+    let code_bytes = if stage.is_u12 { U12_CODE_BYTES } else { 1.0 };
+    let max_rounds = if stage.rounds == 0 {
+        0
+    } else {
+        stage.rounds + REFILL_ROUNDS_MAX
+    };
+    for round in 0..max_rounds {
+        if scratch.token_buffer.len() < 2 || scratch.symbol_slices.len() >= POOL_CAP {
             break;
         }
+        let active_syms = count_active_and_pairs(scratch, stage);
+        let rem_slots = stage.final_cap.saturating_sub(active_syms);
+        if rem_slots == 0 {
+            break;
+        }
+        let add_budget = if round < stage.rounds {
+            rem_slots.div_ceil(stage.rounds - round)
+        } else {
+            rem_slots
+        };
+        let added =
+            select_and_materialize_merges(scratch, add_budget, code_bytes, stage.train_scale);
+        if added == 0 {
+            break;
+        }
+        rewrite_token_stream_in_place(scratch);
     }
-    assert!(
-        symbol_scratch.symbol_slices.len() <= symbol_table_entries_max,
-        "each round fills at most its capacity"
-    );
-    single_code
+
+    prune_token_bpe_symbols(scratch, stage)
 }
 
-fn count_train_usage(
+/// Seed mandatory single-byte symbols into `scratch` and build the flat token stream with
+/// [`TOKEN_SENTINEL`] row separators.
+fn seed_token_stream(
     scratch: &mut SymbolTrainScratch,
     train_samples: &[&[u8]],
-    single_code: &[u16; 256],
-) -> usize {
-    scratch.index.rebuild_sparse(
-        &mut scratch.index_scratch,
-        &scratch.table_bytes,
-        &scratch.symbol_slices,
-    );
-    scratch.usage.clear();
-    scratch.usage.resize(scratch.symbol_slices.len(), 0);
-    let mut train_tokens = 0usize;
-    for &row in train_samples {
-        scratch.tokenize(row, single_code);
-        train_tokens += scratch.token_buffer.len();
-        for &id in &scratch.token_buffer {
-            scratch.usage[usize::from(id)] += 1;
+    present: [u64; 4],
+    distinct_bytes: usize,
+) {
+    scratch.table_bytes.clear();
+    scratch.symbol_slices.clear();
+    scratch.dedup.clear();
+    let mut single_code = [TOKEN_SENTINEL; 256];
+    for byte in 0u8..=u8::MAX {
+        if ((present[usize::from(byte >> 6)] >> (byte & 63)) & 1) != 0 {
+            let hash = fnv64_parts(&[&[byte]]);
+            let (id, is_new) = scratch.dedup.insert_or_get(
+                hash,
+                &[&[byte]],
+                1,
+                &mut scratch.table_bytes,
+                &mut scratch.symbol_slices,
+            );
+            assert!(
+                is_new,
+                "single bytes are inserted once in ascending byte order"
+            );
+            single_code[usize::from(byte)] = id;
         }
     }
-    train_tokens
+    assert_eq!(
+        scratch.symbol_slices.len(),
+        distinct_bytes,
+        "one single-byte phrase per present byte"
+    );
+
+    scratch.token_buffer.clear();
+    for &row in train_samples {
+        if row.is_empty() {
+            continue;
+        }
+        for &byte in row {
+            let code = single_code[usize::from(byte)];
+            assert_ne!(
+                code, TOKEN_SENTINEL,
+                "every byte in training samples was scanned into present"
+            );
+            scratch.token_buffer.push(code);
+        }
+        scratch.token_buffer.push(TOKEN_SENTINEL);
+    }
+}
+
+/// Expected net wire bytes saved by keeping a multi-byte phrase of length `phrase_len` that
+/// occurred `hits` times in the training token stream, or `None` if it fails the minimum-hit or
+/// positive-net-gain gate.
+#[inline]
+fn multi_byte_net_gain(
+    hits: u64,
+    phrase_len: usize,
+    train_scale: f64,
+    subsampled: bool,
+    is_u12: bool,
+) -> Option<f64> {
+    let hits_min = if subsampled { 1 } else { 2 };
+    if hits < hits_min {
+        return None;
+    }
+    let expected = if subsampled {
+        (hits as f64) + ((hits as f64) - TRAIN_HIT_DISCOUNT).max(0.0) * (train_scale - 1.0)
+    } else {
+        (hits as f64) * train_scale
+    };
+    let saving_per_hit = if is_u12 {
+        ((phrase_len as f64) - U12_CODE_BYTES).max(U12_SAVING_BYTES_PER_HIT_MIN)
+    } else {
+        (phrase_len - 1) as f64
+    };
+    let wire_cost = (1 + phrase_len) as f64;
+    let net_gain = expected * saving_per_hit - wire_cost;
+    (net_gain > 0.0).then_some(net_gain)
+}
+
+/// Count profitable active symbols and adjacent pair frequencies (`len(a) + len(b) <= PHRASE_LEN_MAX`)
+/// in a single linear pass over `scratch.token_buffer`, returning `active_syms` (distinct bytes
+/// plus active multi-byte symbols that pass [`multi_byte_net_gain`]).
+fn count_active_and_pairs(scratch: &mut SymbolTrainScratch, stage: &BpeStageParams<'_>) -> usize {
+    let token_len = scratch.token_buffer.len();
+    let cur_syms = scratch.symbol_slices.len();
+    scratch.reset_round_tables(cur_syms);
+
+    let phrase_len_max = usize::from(PHRASE_LEN_MAX);
+    let mut i = 0usize;
+    while i + 1 < token_len {
+        let first = scratch.token_buffer[i];
+        if first == TOKEN_SENTINEL {
+            i += 1;
+            continue;
+        }
+        scratch.symbol_counts[usize::from(first)] += 1;
+        let second = scratch.token_buffer[i + 1];
+        if second == TOKEN_SENTINEL {
+            i += 2;
+            continue;
+        }
+        let merged_len = scratch.symbol_slices[usize::from(first)].len()
+            + scratch.symbol_slices[usize::from(second)].len();
+        if merged_len <= phrase_len_max {
+            scratch.inc_pair(first, second);
+        }
+        i += 1;
+    }
+    if scratch.token_buffer[token_len - 1] != TOKEN_SENTINEL {
+        let last = scratch.token_buffer[token_len - 1];
+        scratch.symbol_counts[usize::from(last)] += 1;
+    }
+
+    let subsampled = stage.train_scale > SUBSAMPLE_SCALE_THRESHOLD;
+    let mut active_syms = stage.distinct_bytes;
+    for id in stage.distinct_bytes..cur_syms {
+        let count = u64::from(scratch.symbol_counts[id]);
+        if count > 0
+            && multi_byte_net_gain(
+                count,
+                scratch.symbol_slices[id].len(),
+                stage.train_scale,
+                subsampled,
+                stage.is_u12,
+            )
+            .is_some()
+        {
+            active_syms += 1;
+        }
+    }
+    active_syms
+}
+
+/// Gate adjacent pairs by `count >= 2` and Good-Turing wire cost, rank by exact token savings
+/// (`count`, deterministic tie-break by pair key), and materialize up to `add_budget` new phrases.
+fn select_and_materialize_merges(
+    scratch: &mut SymbolTrainScratch,
+    add_budget: usize,
+    code_bytes: f64,
+    train_scale: f64,
+) -> usize {
+    let subsampled = train_scale > SUBSAMPLE_SCALE_THRESHOLD;
+    scratch.pair_cands.clear();
+    for &slot in &scratch.pair_touched {
+        let cnt = scratch.pair_counts[slot as usize];
+        if cnt < 2 {
+            continue;
+        }
+        let key = scratch.pair_keys[slot as usize];
+        let first = (key >> 16) as usize;
+        let second = (key & 0xFFFF) as usize;
+        let merged_len = scratch.symbol_slices[first].len() + scratch.symbol_slices[second].len();
+        let expected = if subsampled {
+            f64::from(cnt) + (f64::from(cnt) - TRAIN_HIT_DISCOUNT).max(0.0) * (train_scale - 1.0)
+        } else {
+            f64::from(cnt)
+        };
+        if expected * code_bytes <= (1 + merged_len) as f64 {
+            continue;
+        }
+        scratch.pair_cands.push((u64::from(cnt), slot));
+    }
+    if scratch.pair_cands.is_empty() {
+        return 0;
+    }
+
+    let pair_keys = &scratch.pair_keys;
+    let cmp_cands = |a: &(u64, u32), b: &(u64, u32)| {
+        b.0.cmp(&a.0)
+            .then_with(|| pair_keys[a.1 as usize].cmp(&pair_keys[b.1 as usize]))
+    };
+    let select_cap = add_budget.saturating_mul(2);
+    if scratch.pair_cands.len() > select_cap {
+        scratch
+            .pair_cands
+            .select_nth_unstable_by(select_cap, cmp_cands);
+        scratch.pair_cands.truncate(select_cap);
+    }
+    scratch.pair_cands.sort_unstable_by(cmp_cands);
+
+    let mut added = 0usize;
+    let mut tmp = [0u8; PHRASE_LEN_MAX as usize];
+    for cand_idx in 0..scratch.pair_cands.len() {
+        if added >= add_budget || scratch.symbol_slices.len() >= POOL_CAP {
+            break;
+        }
+        let slot = scratch.pair_cands[cand_idx].1 as usize;
+        let key = scratch.pair_keys[slot];
+        let first = (key >> 16) as usize;
+        let second = (key & 0xFFFF) as usize;
+        let first_span = scratch.symbol_slices[first];
+        let second_span = scratch.symbol_slices[second];
+        let first_len = first_span.len();
+        let merged_len = first_len + second_span.len();
+        tmp[..first_len].copy_from_slice(first_span.bytes(&scratch.table_bytes));
+        tmp[first_len..merged_len].copy_from_slice(second_span.bytes(&scratch.table_bytes));
+        let phrase = &tmp[..merged_len];
+        let hash = fnv64_parts(&[phrase]);
+        let (new_id, is_new) = scratch.dedup.insert_or_get(
+            hash,
+            &[phrase],
+            merged_len,
+            &mut scratch.table_bytes,
+            &mut scratch.symbol_slices,
+        );
+        scratch.pair_merge_id[slot] = new_id;
+        if is_new {
+            added += 1;
+        }
+    }
+    added
+}
+
+/// Linear in-place rewrite of `scratch.token_buffer`, replacing adjacent pairs selected in the
+/// current round with their merged symbol IDs.
+fn rewrite_token_stream_in_place(scratch: &mut SymbolTrainScratch) {
+    let token_len = scratch.token_buffer.len();
+    let mut read = 0usize;
+    let mut write = 0usize;
+    while read < token_len {
+        let first = scratch.token_buffer[read];
+        if first != TOKEN_SENTINEL && read + 1 < token_len {
+            let second = scratch.token_buffer[read + 1];
+            if second != TOKEN_SENTINEL {
+                let merged_id = scratch.lookup_pair_merge(first, second);
+                if merged_id != TOKEN_SENTINEL {
+                    scratch.token_buffer[write] = merged_id;
+                    write += 1;
+                    read += 2;
+                    continue;
+                }
+            }
+        }
+        scratch.token_buffer[write] = first;
+        write += 1;
+        read += 1;
+    }
+    scratch.token_buffer.truncate(write);
+}
+
+/// Count final token usage from `scratch.token_buffer` and prune active multi-byte symbols to
+/// `<= stage.final_cap` by net wire gain.
+fn prune_token_bpe_symbols(
+    scratch: &mut SymbolTrainScratch,
+    stage: &BpeStageParams<'_>,
+) -> (Vec<usize>, usize) {
+    scratch.usage.clear();
+    scratch.usage.resize(scratch.symbol_slices.len(), 0);
+    let mut final_tokens = 0usize;
+    for &token in &scratch.token_buffer {
+        if token != TOKEN_SENTINEL {
+            scratch.usage[usize::from(token)] += 1;
+            final_tokens += 1;
+        }
+    }
+
+    let subsampled = stage.train_scale > SUBSAMPLE_SCALE_THRESHOLD;
+    let mut singles = Vec::with_capacity(stage.distinct_bytes);
+    let mut multis: Vec<(usize, usize)> = Vec::with_capacity(scratch.symbol_slices.len());
+    for (id, span) in scratch.symbol_slices.iter().enumerate() {
+        let phrase_len = span.len();
+        if phrase_len == 1 {
+            singles.push(id);
+            continue;
+        }
+        let hits = scratch.usage[id];
+        if let Some(net_gain) = multi_byte_net_gain(
+            hits,
+            phrase_len,
+            stage.train_scale,
+            subsampled,
+            stage.is_u12,
+        ) {
+            multis.push((f64_to_usize(net_gain * 100.0), id));
+        }
+    }
+    assert_eq!(
+        singles.len(),
+        stage.distinct_bytes,
+        "every present byte keeps its single-byte fallback"
+    );
+    if singles.len() + multis.len() > stage.final_cap {
+        multis.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        multis.truncate(stage.final_cap - singles.len());
+    }
+
+    let mut selected = Vec::with_capacity(singles.len() + multis.len());
+    selected.extend_from_slice(&singles);
+    for &(_, id) in &multis {
+        selected.push(id);
+    }
+    assert!(
+        selected.len() <= stage.final_cap,
+        "pruned selection fits within final_cap"
+    );
+    (selected, final_tokens)
+}
+
+/// Evaluate the pruned `U12` candidate (`active_wide_symbols`) on `eval_samples` and return its
+/// estimated total wire bytes (table + projected 12-bit payload).
+fn evaluate_wide_candidate(
+    scratch: &mut SymbolTrainScratch,
+    active_wide_symbols: &[usize],
+    eval_samples: &[&[u8]],
+    eval_scale: f64,
+) -> usize {
+    scratch.next_bytes.clear();
+    scratch.next_slices.clear();
+    let mut wide_single = [u16::MAX; 256];
+    for (new_id, &old_index) in active_wide_symbols.iter().enumerate() {
+        let span = scratch.symbol_slices[old_index];
+        let phrase = span.bytes(&scratch.table_bytes);
+        let next_offset = scratch.next_bytes.len();
+        scratch.next_bytes.extend_from_slice(phrase);
+        scratch
+            .next_slices
+            .push(PhraseSpan::new(next_offset, span.len()));
+        if span.len() == 1 {
+            wide_single[usize::from(phrase[0])] = narrow(new_id);
+        }
+    }
+    scratch.index.rebuild_sparse(
+        &mut scratch.index_scratch,
+        &scratch.next_bytes,
+        &scratch.next_slices,
+    );
+    let mut eval_tokens = 0usize;
+    for &row in eval_samples {
+        eval_tokens += count_tokens_with(
+            &scratch.index,
+            &scratch.index_scratch,
+            row,
+            &scratch.next_bytes,
+            &wide_single,
+        );
+    }
+    let table_wire_bytes = 4 + scratch.next_slices.len() + scratch.next_bytes.len();
+    let payload_eval_bytes = (eval_tokens * 3).div_ceil(2);
+    table_wire_bytes + f64_to_usize((payload_eval_bytes as f64) * eval_scale)
+}
+
+/// Evaluate the stashed `U8` candidate (`scratch.u8_*`) on `eval_samples` and return its estimated
+/// total wire bytes (table + projected 8-bit payload).
+fn evaluate_stashed_u8(
+    scratch: &mut SymbolTrainScratch,
+    distinct_bytes: usize,
+    eval_samples: &[&[u8]],
+    eval_scale: f64,
+) -> usize {
+    let table_wire_bytes = 4 + scratch.u8_slices.len() + scratch.u8_bytes.len();
+    let eval_tokens = if distinct_bytes == 256 {
+        // All 256 single bytes only: every input byte emits exactly one U8 token.
+        eval_samples.iter().map(|row| row.len()).sum()
+    } else {
+        let mut u8_single = [u16::MAX; 256];
+        for (id, span) in scratch.u8_slices.iter().enumerate() {
+            if span.len() == 1 {
+                let byte = scratch.u8_bytes[span.offset()];
+                u8_single[usize::from(byte)] = narrow(id);
+            }
+        }
+        scratch.index.rebuild_sparse(
+            &mut scratch.index_scratch,
+            &scratch.u8_bytes,
+            &scratch.u8_slices,
+        );
+        let mut tokens = 0usize;
+        for &row in eval_samples {
+            tokens += count_tokens_with(
+                &scratch.index,
+                &scratch.index_scratch,
+                row,
+                &scratch.u8_bytes,
+                &u8_single,
+            );
+        }
+        tokens
+    };
+    table_wire_bytes + f64_to_usize((eval_tokens as f64) * eval_scale)
 }
 
 #[inline(always)]
@@ -991,15 +1350,6 @@ pub(crate) struct ByteScan {
     valid_nonempty: u64,
     /// 256-bit byte-presence bitmap.
     present: [u64; 4],
-}
-
-impl ByteScan {
-    /// 256-bit bitmap of byte values observed during the scan.
-    #[inline]
-    #[must_use]
-    pub(crate) const fn present(&self) -> [u64; 4] {
-        self.present
-    }
 }
 
 /// Single fused pass computing total raw bytes, non-empty valid item count, and a 256-bit
@@ -1095,21 +1445,30 @@ impl<'a> TrainingSplit<'a> {
     }
 }
 
-/// Accumulator building the disjoint train/validation tile split while tracking long rows for
+/// Accumulator building the disjoint train/validation split while tracking long rows for
 /// round-robin top-up.
 struct SampleCollector<'a> {
     split: TrainingSplit<'a>,
-    /// Rows longer than one tile, each with the tile index it was first sampled at.
-    long_rows: Vec<(&'a [u8], u32)>,
-    /// Tiles taken so far (bounded by the sampling budget, as each tile holds a byte or more).
+    /// Rows longer than one tile: `(row, init_tile, to_val)`.
+    long_rows: Vec<(&'a [u8], u32, bool)>,
+    /// Rows (when `row_disjoint`) or tiles (when `!row_disjoint`) taken so far.
     taken: u32,
-    want_value: bool,
+    /// Send every `val_stride`-th row/tile to `validation` (`0` disables validation splitting).
+    val_stride: usize,
+    /// When true, every row is assigned wholly to `train` or wholly to `validation` so
+    /// row-internal repeated patterns never leak across the split.
+    row_disjoint: bool,
 }
 
 impl<'a> SampleCollector<'a> {
     #[inline]
     fn total_bytes(&self) -> usize {
         self.split.total_bytes()
+    }
+
+    #[inline]
+    fn is_validation_tile(&self, tile_index: usize) -> bool {
+        self.val_stride > 0 && (tile_index % self.val_stride == self.val_stride - 1)
     }
 
     /// Samples every `stride`-th non-empty `extra` row's first tile until `hard_capacity` bytes.
@@ -1132,14 +1491,15 @@ impl<'a> SampleCollector<'a> {
     }
 
     /// Record one row's initial bounded (`<= TRAINING_SAMPLE_CHUNK_BYTES_MAX`) tile into `split`,
-    /// remembering long rows for optional round-robin tiling.
+    /// remembering long rows (and their train/validation assignment) for optional round-robin
+    /// tiling.
     #[inline]
     fn take_initial_row_tile(&mut self, row: &'a [u8]) {
         let current_taken = self.taken as usize;
         self.taken += 1;
-        let to_value = self.want_value && (current_taken % 4 == 3);
+        let to_val = self.is_validation_tile(current_taken);
         if row.len() <= TRAINING_SAMPLE_CHUNK_BYTES_MAX {
-            self.split.push_slice(row, to_value);
+            self.split.push_slice(row, to_val);
             return;
         }
         let tile_count = row.len() / TRAINING_SAMPLE_CHUNK_BYTES_MAX;
@@ -1148,31 +1508,32 @@ impl<'a> SampleCollector<'a> {
         } else {
             current_taken.wrapping_mul(7) % tile_count
         };
-        self.long_rows.push((row, narrow(init_tile)));
+        self.long_rows.push((row, narrow(init_tile), to_val));
         let start = init_tile * TRAINING_SAMPLE_CHUNK_BYTES_MAX;
-        self.split.push_slice(
-            &row[start..start + TRAINING_SAMPLE_CHUNK_BYTES_MAX],
-            to_value,
-        );
+        self.split
+            .push_slice(&row[start..start + TRAINING_SAMPLE_CHUNK_BYTES_MAX], to_val);
     }
 
     fn top_up_long_row_tiles(&mut self, combined_budget: usize) {
         let mut offset_step = 1usize;
         while self.split.total_bytes() < combined_budget {
             let mut added_any = false;
-            for &(row, init_tile) in &self.long_rows {
+            for &(row, init_tile, row_to_val) in &self.long_rows {
                 let tile_count = row.len() / TRAINING_SAMPLE_CHUNK_BYTES_MAX;
                 if offset_step >= tile_count {
                     continue;
                 }
                 let tile_index = (init_tile as usize + offset_step) % tile_count;
                 let start = tile_index * TRAINING_SAMPLE_CHUNK_BYTES_MAX;
-                let to_value = self.want_value && (self.taken % 4 == 3);
-                self.taken += 1;
-                self.split.push_slice(
-                    &row[start..start + TRAINING_SAMPLE_CHUNK_BYTES_MAX],
-                    to_value,
-                );
+                let to_val = if self.row_disjoint {
+                    row_to_val
+                } else {
+                    let tile_to_val = self.is_validation_tile(self.taken as usize);
+                    self.taken += 1;
+                    tile_to_val
+                };
+                self.split
+                    .push_slice(&row[start..start + TRAINING_SAMPLE_CHUNK_BYTES_MAX], to_val);
                 added_any = true;
                 if self.split.total_bytes() >= combined_budget {
                     break;
@@ -1320,44 +1681,62 @@ fn sample_valid_nonempty_rows<'a, R: RowSource<'a>>(
     }
 }
 
-/// Training sample byte budget for `rounds` training rounds over a `total_raw`-byte block.
-fn training_sample_budget(rounds: u8, total_raw: usize) -> usize {
-    match rounds {
-        0..=1 => 6 * 1024,
-        2 => 10 * 1024,
-        3 => 16 * 1024,
-        4 => {
-            if total_raw >= 256 * 1024 {
-                32 * 1024
-            } else {
-                18 * 1024
-            }
-        }
-        _ => 48 * 1024,
+/// Compute `(validation_budget, val_stride, row_disjoint)` for a training/validation split.
+fn validation_split_plan(
+    scanned_raw: usize,
+    valid_nonempty: usize,
+    projected_raw: usize,
+    train_budget: usize,
+    allow_validation: bool,
+) -> (usize, usize, bool) {
+    let needs_generalization = projected_raw > scanned_raw || scanned_raw > train_budget;
+    let want_val = allow_validation
+        && needs_generalization
+        && (valid_nonempty >= 6 || scanned_raw >= 4 * 1024);
+    let row_disjoint = valid_nonempty >= ROW_DISJOINT_MIN_ROWS;
+    if !want_val {
+        return (0, 0, row_disjoint);
     }
+    let validation_budget = if scanned_raw <= train_budget {
+        // Input is already smaller than the training budget (e.g. a `sample_scale > 1`
+        // subsample): keep validation compact (~1/12) so `U12` is not starved of training
+        // vocabulary while still gating overfitting on a row-disjoint holdout.
+        (scanned_raw / 12).clamp(2 * 1024, 16 * 1024)
+    } else {
+        (train_budget / 4).clamp(4 * 1024, 16 * 1024)
+    };
+    let combined_budget = train_budget + validation_budget;
+    let stride = coprime_stride((combined_budget / validation_budget).max(4));
+    let val_stride = if row_disjoint && stride > valid_nonempty {
+        // Ensure at least one row is assigned to validation when `valid_nonempty` is small
+        // (e.g. 8..16 long rows where `coprime_stride(17) = 17 > valid_nonempty`).
+        valid_nonempty
+    } else {
+        stride
+    };
+    (validation_budget, val_stride, row_disjoint)
 }
 
-/// Collect a chunk-aware coprime-strided training sample plus a strictly disjoint out-of-sample
-/// validation split whenever `allow_u12` is active and training subsamples the target block.
+/// Collect a chunk-aware coprime-strided training sample of `train_budget` bytes, plus a strictly
+/// disjoint out-of-sample validation split whenever `allow_validation` is true and training
+/// subsamples the target block.
 fn collect_training_and_validation_samples<'a, R: RowSource<'a>, E: RowSource<'a>>(
     rows: &R,
     extra: &E,
     scan: &ByteScan,
-    total_raw: usize,
-    rounds: u8,
-    allow_u12: bool,
+    projected_raw: usize,
+    train_budget: usize,
+    allow_validation: bool,
 ) -> TrainingSplit<'a> {
     let scanned_raw = u64_to_usize(scan.scanned_raw);
     let valid_nonempty = u64_to_usize(scan.valid_nonempty);
-    let train_budget = training_sample_budget(rounds, total_raw);
-    let needs_generalization = total_raw > scanned_raw || scanned_raw > train_budget;
-    let want_value =
-        allow_u12 && needs_generalization && (valid_nonempty >= 6 || scanned_raw >= 4 * 1024);
-    let validation_budget = if want_value {
-        (train_budget / 3).clamp(4 * 1024, 12 * 1024)
-    } else {
-        0
-    };
+    let (validation_budget, val_stride, row_disjoint) = validation_split_plan(
+        scanned_raw,
+        valid_nonempty,
+        projected_raw,
+        train_budget,
+        allow_validation,
+    );
     let combined_budget = train_budget + validation_budget;
     let hard_capacity = combined_budget + 4096;
 
@@ -1388,16 +1767,17 @@ fn collect_training_and_validation_samples<'a, R: RowSource<'a>, E: RowSource<'a
         split: TrainingSplit {
             train: Vec::with_capacity(target_items.min(SYMBOLS_MAX) + 16),
             train_bytes: 0,
-            validation: Vec::with_capacity(if want_value {
-                (target_items / 2).min(SYMBOLS_MAX) + 16
-            } else {
-                0
-            }),
+            validation: Vec::with_capacity(
+                target_items
+                    .checked_div(val_stride)
+                    .map_or(0, |n| n.min(SYMBOLS_MAX) + 16),
+            ),
             validation_bytes: 0,
         },
         long_rows: Vec::new(),
         taken: 0,
-        want_value,
+        val_stride,
+        row_disjoint,
     };
     sample_rows_strided(rows, domain, combined_budget, hard_capacity, &mut collector);
 
@@ -1439,623 +1819,6 @@ fn seed_single_byte_symbols(scratch: &mut SymbolTrainScratch, present: [u64; 4])
         present_count as usize,
         "one single-byte phrase per present byte"
     );
-}
-
-/// Seed the single-byte generation and return `(single_code, present_bytes, present_count)`:
-/// each present byte's symbol id (`u16::MAX` if absent) and the present bytes in order.
-fn init_single_byte_generation(
-    scratch: &mut SymbolTrainScratch,
-    present: [u64; 4],
-) -> ([u16; 256], [u8; 256], usize) {
-    seed_single_byte_symbols(scratch, present);
-    let mut single_code = [u16::MAX; 256];
-    let mut present_bytes = [0u8; 256];
-    let mut present_count = 0usize;
-    for span in &scratch.symbol_slices {
-        let byte = scratch.table_bytes[span.offset()];
-        single_code[usize::from(byte)] = narrow(present_count);
-        present_bytes[present_count] = byte;
-        present_count += 1;
-    }
-    (single_code, present_bytes, present_count)
-}
-
-/// Tokenize `samples` under the current generation and accumulate single-symbol and adjacent-pair
-/// frequencies into `scratch.symbol_counts` and `scratch.pair_*`.
-fn accumulate_sample_pair_counts_round0(
-    scratch: &mut SymbolTrainScratch,
-    samples: &[&[u8]],
-    single_code: &[u16; 256],
-) {
-    assert_eq!(
-        scratch.symbol_counts.len(),
-        scratch.symbol_slices.len(),
-        "reset_counts sizes symbol_counts to the generation"
-    );
-    for &row in samples {
-        let len = row.len();
-        if len == 0 {
-            continue;
-        }
-        let mut first = single_code[usize::from(row[0])];
-        scratch.symbol_counts[usize::from(first)] += 1;
-        for &next_byte in &row[1..] {
-            let second = single_code[usize::from(next_byte)];
-            scratch.symbol_counts[usize::from(second)] += 1;
-            let pair_key = (u32::from(first) << 16) | u32::from(second);
-            let mut slot_index = (pair_key.wrapping_mul(FIBONACCI_HASH_MULTIPLIER)
-                >> PAIR_TABLE_HASH_SHIFT) as usize
-                & PAIR_TABLE_MASK;
-            for _ in 0..PAIR_TABLE_PROBES_MAX {
-                let existing_key = scratch.pair_keys[slot_index];
-                if existing_key == pair_key {
-                    scratch.pair_counts[slot_index] += 1;
-                    break;
-                }
-                if existing_key == u32::MAX {
-                    scratch.pair_keys[slot_index] = pair_key;
-                    scratch.pair_counts[slot_index] = 1;
-                    scratch.pair_touched.push(narrow(slot_index));
-                    break;
-                }
-                slot_index = (slot_index + 1) & PAIR_TABLE_MASK;
-            }
-            first = second;
-        }
-    }
-}
-
-fn accumulate_sample_pair_counts(
-    scratch: &mut SymbolTrainScratch,
-    samples: &[&[u8]],
-    single_code: &[u16; 256],
-) {
-    assert_eq!(
-        scratch.symbol_counts.len(),
-        scratch.symbol_slices.len(),
-        "reset_counts sizes symbol_counts to the generation"
-    );
-    let phrase_len_max = usize::from(PHRASE_LEN_MAX);
-    for &row in samples {
-        scratch.tokenize(row, single_code);
-        let token_len = scratch.token_buffer.len();
-        for token_index in 0..token_len {
-            let first = scratch.token_buffer[token_index];
-            scratch.symbol_counts[usize::from(first)] += 1;
-            if token_index + 1 < token_len {
-                let second = scratch.token_buffer[token_index + 1];
-                let merged_len = scratch.symbol_slices[usize::from(first)].len()
-                    + scratch.symbol_slices[usize::from(second)].len();
-                if merged_len <= phrase_len_max {
-                    let pair_key = (u32::from(first) << 16) | u32::from(second);
-                    let mut slot_index = (pair_key.wrapping_mul(FIBONACCI_HASH_MULTIPLIER)
-                        >> PAIR_TABLE_HASH_SHIFT) as usize
-                        & PAIR_TABLE_MASK;
-                    for _ in 0..PAIR_TABLE_PROBES_MAX {
-                        let existing_key = scratch.pair_keys[slot_index];
-                        if existing_key == pair_key {
-                            scratch.pair_counts[slot_index] += 1;
-                            break;
-                        }
-                        if existing_key == u32::MAX {
-                            scratch.pair_keys[slot_index] = pair_key;
-                            scratch.pair_counts[slot_index] = 1;
-                            scratch.pair_touched.push(narrow(slot_index));
-                            break;
-                        }
-                        slot_index = (slot_index + 1) & PAIR_TABLE_MASK;
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Populate `scratch.heap` with single-symbol and pair-merge candidates for conflict-aware pruning.
-fn push_round_candidates(
-    scratch: &mut SymbolTrainScratch,
-    keep_count_min: u32,
-    merge_count_min: u32,
-) {
-    assert!(
-        keep_count_min >= 1,
-        "a phrase the samples never used earns no slot"
-    );
-    assert!(
-        merge_count_min >= 2,
-        "run_generation_round_keep_pair computes live_count - 1"
-    );
-    scratch.heap.clear();
-    for (id, &count) in scratch.symbol_counts.iter().enumerate() {
-        let phrase_len = scratch.symbol_slices[id].len();
-        if phrase_len >= 2 && count >= keep_count_min {
-            scratch.heap.push(HeapCandidate {
-                gain: u64::from(count) * (phrase_len as u64 - 1),
-                kind: CandidateKind::Single(narrow(id)),
-            });
-        }
-    }
-    for &slot in &scratch.pair_touched {
-        let count = scratch.pair_counts[slot as usize];
-        if count < merge_count_min {
-            continue;
-        }
-        let key = scratch.pair_keys[slot as usize];
-        let first = (key >> 16) as u16;
-        let second = (key & 0xFFFF) as u16;
-        let merged_len = scratch.symbol_slices[usize::from(first)].len()
-            + scratch.symbol_slices[usize::from(second)].len();
-        scratch.heap.push(HeapCandidate {
-            gain: u64::from(count) * (merged_len as u64 - 1),
-            kind: CandidateKind::Pair(first, second, slot),
-        });
-    }
-}
-
-fn run_generation_round(
-    scratch: &mut SymbolTrainScratch,
-    samples: &[&[u8]],
-    single_code: &mut [u16; 256],
-    present_bytes: &[u8],
-    params: TrainingRoundParams,
-) -> usize {
-    let round_capacity = params.round_capacity as usize;
-    assert!(
-        round_capacity <= SYMBOLS_MAX,
-        "round_capacity <= SYMBOLS_MAX keeps the dedup set under half full"
-    );
-    assert!(
-        present_bytes.len() <= round_capacity,
-        "the mandatory single-byte phrases fit the round"
-    );
-    scratch.reset_counts(scratch.symbol_slices.len());
-    if scratch.symbol_slices.len() == present_bytes.len() {
-        // Round 0 contains only 1-byte phrases (`hash3` and `short2` are empty): skip
-        // `rebuild_sparse`, `tokenize`, and `token_buffer` and count bytes/adjacent pairs directly.
-        accumulate_sample_pair_counts_round0(scratch, samples, single_code);
-    } else {
-        scratch.index.rebuild_sparse(
-            &mut scratch.index_scratch,
-            &scratch.table_bytes,
-            &scratch.symbol_slices,
-        );
-        accumulate_sample_pair_counts(scratch, samples, single_code);
-    }
-
-    let merge_count_min: u32 = 2;
-    let keep_count_min: u32 = if params.is_final_round && params.total_raw <= 128 * 1024 {
-        2
-    } else {
-        1
-    };
-    push_round_candidates(scratch, keep_count_min, merge_count_min);
-
-    // Build next generation starting with mandatory single bytes.
-    run_generation_round_seed_singles(scratch, single_code, present_bytes);
-
-    let mut new_merges = 0usize;
-    while scratch.next_slices.len() < round_capacity {
-        let Some(top) = scratch.heap.pop() else {
-            break;
-        };
-        match top.kind {
-            CandidateKind::Single(first) => {
-                scratch.run_generation_round_keep_single(first, top.gain, &params, keep_count_min);
-            }
-            CandidateKind::Pair(first, second, slot) => {
-                let pair = PairCandidate {
-                    first,
-                    second,
-                    slot,
-                    gain: top.gain,
-                };
-                if scratch.run_generation_round_keep_pair(pair, &params, merge_count_min) {
-                    new_merges += 1;
-                }
-            }
-        }
-    }
-
-    std::mem::swap(&mut scratch.table_bytes, &mut scratch.next_bytes);
-    std::mem::swap(&mut scratch.symbol_slices, &mut scratch.next_slices);
-    assert!(
-        scratch.symbol_slices.len() <= round_capacity,
-        "the loop stops adding phrases at round_capacity"
-    );
-    assert!(
-        new_merges <= scratch.symbol_slices.len() - present_bytes.len(),
-        "each merge adds one phrase beyond the single-byte seeds"
-    );
-    new_merges
-}
-
-/// Seeds the next generation with one single-byte phrase per present byte, recording each
-/// byte's new id in `single_code`.
-fn run_generation_round_seed_singles(
-    scratch: &mut SymbolTrainScratch,
-    single_code: &mut [u16; 256],
-    present_bytes: &[u8],
-) {
-    scratch.next_bytes.clear();
-    scratch.next_slices.clear();
-    scratch.dedup.clear();
-    for &byte in present_bytes {
-        let id: u16 = narrow(scratch.next_slices.len());
-        single_code[usize::from(byte)] = id;
-        let hash = fnv64_parts(&[&[byte]]);
-        let inserted = scratch.dedup.insert_if_new(
-            hash,
-            &[&[byte]],
-            1,
-            &mut scratch.next_bytes,
-            &mut scratch.next_slices,
-        );
-        assert!(
-            inserted,
-            "single bytes go first into a cleared set, and present_bytes has no duplicates"
-        );
-    }
-    assert_eq!(
-        scratch.next_slices.len(),
-        present_bytes.len(),
-        "the next generation starts with exactly the single-byte phrases"
-    );
-}
-
-/// A popped pair-merge heap candidate: the two symbols, their pair-count slot, and the gain it
-/// was pushed with.
-#[derive(Clone, Copy)]
-struct PairCandidate {
-    first: u16,
-    second: u16,
-    slot: u32,
-    gain: u64,
-}
-
-impl SymbolTrainScratch {
-    /// Keeps single symbol `first` in the next generation if its live count still earns its
-    /// `gain` (else re-queues it at its live gain) and, in the final round, pays for its wire
-    /// cost.
-    fn run_generation_round_keep_single(
-        &mut self,
-        first: u16,
-        gain: u64,
-        params: &TrainingRoundParams,
-        keep_count_min: u32,
-    ) {
-        let Self {
-            table_bytes,
-            symbol_slices,
-            next_bytes,
-            next_slices,
-            symbol_counts,
-            dedup,
-            heap,
-            ..
-        } = self;
-        let live_count = symbol_counts[usize::from(first)];
-        if live_count < keep_count_min {
-            return;
-        }
-        let first_span = symbol_slices[usize::from(first)];
-        let first_len = first_span.len();
-        let live_gain = u64::from(live_count) * (first_len as u64 - 1);
-        if live_gain < gain {
-            heap.push(HeapCandidate {
-                gain: live_gain,
-                kind: CandidateKind::Single(first),
-            });
-            return;
-        }
-        if params.is_final_round
-            && ((live_count as f64) * params.scale * ((first_len as f64) - CODE_BYTES_ESTIMATE)
-                <= ((1 + first_len) as f64) * PHRASE_WIRE_COST_MARGIN)
-        {
-            return;
-        }
-        let first_slice = first_span.bytes(table_bytes);
-        let hash = fnv64_parts(&[first_slice]);
-        // A phrase already kept this round (e.g. produced by an earlier merge) is not
-        // added twice, so a `false` (duplicate) result is intentionally ignored.
-        let _ = dedup.insert_if_new(hash, &[first_slice], first_len, next_bytes, next_slices);
-    }
-
-    /// Merges `pair` into the next generation if its live count still earns its gain (else
-    /// re-queues it at its live gain) and, in the final round, pays for its wire cost. Returns
-    /// whether a new phrase was added.
-    fn run_generation_round_keep_pair(
-        &mut self,
-        pair: PairCandidate,
-        params: &TrainingRoundParams,
-        merge_count_min: u32,
-    ) -> bool {
-        let Self {
-            table_bytes,
-            symbol_slices,
-            next_bytes,
-            next_slices,
-            symbol_counts,
-            pair_counts,
-            dedup,
-            heap,
-            ..
-        } = self;
-        let PairCandidate {
-            first,
-            second,
-            slot,
-            gain,
-        } = pair;
-        let live_count = pair_counts[slot as usize];
-        if live_count < merge_count_min {
-            return false;
-        }
-        let first_span = symbol_slices[usize::from(first)];
-        let second_span = symbol_slices[usize::from(second)];
-        let merged_len = first_span.len() + second_span.len();
-        let live_gain = u64::from(live_count) * (merged_len as u64 - 1);
-        if live_gain < gain {
-            heap.push(HeapCandidate {
-                gain: live_gain,
-                kind: CandidateKind::Pair(first, second, slot),
-            });
-            return false;
-        }
-        // `live_count >= merge_count_min` (2) here, so `live_count - 1` cannot underflow.
-        if params.is_final_round
-            && (((live_count - 1) as f64) * params.scale * MERGE_SAVING_BYTES_PER_HIT
-                <= (1 + merged_len) as f64)
-        {
-            return false;
-        }
-        let first_slice = first_span.bytes(table_bytes);
-        let second_slice = second_span.bytes(table_bytes);
-        let hash = fnv64_parts(&[first_slice, second_slice]);
-        if dedup.insert_if_new(
-            hash,
-            &[first_slice, second_slice],
-            merged_len,
-            next_bytes,
-            next_slices,
-        ) {
-            // Heuristic remaining-count estimate: one occurrence can sit in two merged
-            // pairs (as left and as right element), so the subtractions can exceed the
-            // count; saturating at 0 ("no occurrences left") is the intended floor.
-            symbol_counts[usize::from(first)] =
-                symbol_counts[usize::from(first)].saturating_sub(live_count);
-            symbol_counts[usize::from(second)] =
-                symbol_counts[usize::from(second)].saturating_sub(live_count);
-            return true;
-        }
-        false
-    }
-}
-
-/// The wide candidate's symbols worth keeping, judged on training usage only (zero validation
-/// leakage).
-fn measure_wide_candidate_active(
-    scratch: &SymbolTrainScratch,
-    train_scale: f64,
-    has_holdout: bool,
-) -> Vec<usize> {
-    // Prune the wide symbols strictly on training usage (`scratch.usage`, zero validation leakage):
-    // when subsampling (`has_holdout`), apply Good-Turing shrinkage for pair-merge selection bias
-    // and require each kept phrase's expected incremental savings to exceed its `1 + phrase_len`
-    // dictionary wire cost.
-    (0..scratch.symbol_slices.len())
-        .filter(|&symbol_index| {
-            let phrase_len = scratch.symbol_slices[symbol_index].len();
-            if phrase_len == 1 {
-                return true;
-            }
-            let hits = scratch.usage[symbol_index];
-            if hits == 0 {
-                return false;
-            }
-            let expected_hits = if has_holdout {
-                (hits as f64) + ((hits as f64) - TRAIN_HIT_DISCOUNT).max(0.0) * (train_scale - 1.0)
-            } else {
-                hits as f64
-            };
-            let hits_min = if has_holdout && train_scale >= WIDE_PRUNE_SCALE_MIN {
-                1
-            } else {
-                2
-            };
-            let gain_per_hit = if train_scale < WIDE_PRUNE_SCALE_MIN {
-                WIDE_SAVING_BYTES_PER_HIT_FLAT
-            } else {
-                ((phrase_len as f64) - U12_CODE_BYTES).max(U12_SAVING_BYTES_PER_HIT_MIN)
-            };
-            hits >= hits_min && expected_hits * gain_per_hit > (1 + phrase_len) as f64
-        })
-        .collect()
-}
-
-fn measure_wide_candidate(
-    scratch: &mut SymbolTrainScratch,
-    context: &TrainContext<'_>,
-    single_code: &[u16; 256],
-) -> (Vec<usize>, usize) {
-    let TrainContext {
-        train_samples,
-        train_scale,
-        eval_samples,
-        eval_scale,
-        has_holdout,
-        ..
-    } = *context;
-    let train_tokens_wide = count_train_usage(scratch, train_samples, single_code);
-
-    let active_wide_symbols = measure_wide_candidate_active(scratch, train_scale, has_holdout);
-
-    let wide_symbol_table_bytes: usize = 4 + active_wide_symbols
-        .iter()
-        .map(|&symbol_index| 1 + scratch.symbol_slices[symbol_index].len())
-        .sum::<usize>();
-
-    // Without a holdout, an unpruned table scores the same rows it trained on.
-    let reuse_train_tokens =
-        !has_holdout && active_wide_symbols.len() == scratch.symbol_slices.len();
-    let eval_tokens_wide = if reuse_train_tokens {
-        train_tokens_wide
-    } else {
-        // Measure the exact pruned `active_wide_symbols` table on `eval_samples` (disjoint
-        // holdout when subsampling) so `U12` vs `U8` gating is strictly out-of-sample.
-        scratch.next_bytes.clear();
-        scratch.next_slices.clear();
-        let mut wide_single = [u16::MAX; 256];
-        for (new_id, &old_index) in active_wide_symbols.iter().enumerate() {
-            let span = scratch.symbol_slices[old_index];
-            let phrase = span.bytes(&scratch.table_bytes);
-            let next_offset = scratch.next_bytes.len();
-            scratch.next_bytes.extend_from_slice(phrase);
-            scratch
-                .next_slices
-                .push(PhraseSpan::new(next_offset, span.len()));
-            if span.len() == 1 {
-                wide_single[usize::from(phrase[0])] = narrow(new_id);
-            }
-        }
-        scratch.index.rebuild_sparse(
-            &mut scratch.index_scratch,
-            &scratch.next_bytes,
-            &scratch.next_slices,
-        );
-        let mut tokens = 0usize;
-        for &row in eval_samples {
-            tokens += count_tokens_with(
-                &scratch.index,
-                &scratch.index_scratch,
-                row,
-                &scratch.next_bytes,
-                &wide_single,
-            );
-        }
-        tokens
-    };
-
-    let u12_eval_bytes = (eval_tokens_wide * 3).div_ceil(2);
-    let u12_total_estimate =
-        wide_symbol_table_bytes + f64_to_usize((u12_eval_bytes as f64) * eval_scale);
-    (active_wide_symbols, u12_total_estimate)
-}
-
-/// Select the top `<= 256` `U8` symbols, pruning multi-byte phrases whose expected payload savings
-/// do not pay for their `1 + phrase_len` dictionary wire cost.
-fn select_top_u8_symbols(
-    symbol_slices: &[PhraseSpan],
-    usage: &[u64],
-    distinct_bytes: usize,
-    train_scale: f64,
-) -> Vec<usize> {
-    assert_eq!(
-        usage.len(),
-        symbol_slices.len(),
-        "count_train_usage stores one usage count per phrase"
-    );
-    let subsampled = train_scale > 1.05;
-    let mut singles = Vec::with_capacity(distinct_bytes);
-    let mut multis: Vec<(u64, usize)> = Vec::with_capacity(symbol_slices.len());
-    for (symbol_index, span) in symbol_slices.iter().enumerate() {
-        let phrase_len = span.len();
-        if phrase_len == 1 {
-            singles.push(symbol_index);
-            continue;
-        }
-        let hits = usage[symbol_index];
-        if hits == 0 {
-            continue;
-        }
-        let expected_hits = if subsampled {
-            (hits as f64) + ((hits as f64) - 0.75).max(0.0) * (train_scale - 1.0)
-        } else {
-            (hits as f64) * train_scale
-        };
-        let hits_min = if subsampled { 1 } else { 2 };
-        if hits >= hits_min && expected_hits * ((phrase_len - 1) as f64) > (1 + phrase_len) as f64 {
-            multis.push((hits * (phrase_len as u64 - 1), symbol_index));
-        }
-    }
-    multis.sort_unstable_by_key(|entry| Reverse(entry.0));
-    assert_eq!(
-        singles.len(),
-        distinct_bytes,
-        "every generation seeds one single-byte phrase per present byte"
-    );
-
-    let mut u8_selected = Vec::with_capacity(256);
-    u8_selected.extend_from_slice(&singles);
-    assert!(
-        singles.len() <= 256,
-        "a table holds each single-byte symbol at most once"
-    );
-    let slots = 256 - singles.len();
-    for &(_, symbol_index) in multis.iter().take(slots) {
-        u8_selected.push(symbol_index);
-    }
-    assert!(u8_selected.len() <= 256, "U8 symbol codes are one byte");
-    u8_selected
-}
-
-/// Pack the clean `U8` candidate into `scratch.u8_*`, evaluate its exact out-of-sample wire cost
-/// on `eval_samples`, and return `(payload_bytes_estimate, total_bytes_estimate)`.
-fn stash_and_evaluate_u8_candidate(
-    scratch: &mut SymbolTrainScratch,
-    u8_selected: &[usize],
-    context: &TrainContext<'_>,
-) -> (usize, usize) {
-    let TrainContext {
-        eval_samples,
-        eval_scale,
-        ..
-    } = *context;
-    assert!(u8_selected.len() <= 256, "U8 symbol codes are one byte");
-    scratch.next_bytes.clear();
-    scratch.next_slices.clear();
-    scratch.u8_usage.clear();
-    let mut u8_single = [u16::MAX; 256];
-    for (new_id, &old_index) in u8_selected.iter().enumerate() {
-        let span = scratch.symbol_slices[old_index];
-        let phrase = span.bytes(&scratch.table_bytes);
-        let next_offset = scratch.next_bytes.len();
-        scratch.next_bytes.extend_from_slice(phrase);
-        scratch
-            .next_slices
-            .push(PhraseSpan::new(next_offset, span.len()));
-        scratch.u8_usage.push(scratch.usage[old_index]);
-        if span.len() == 1 {
-            u8_single[usize::from(phrase[0])] = narrow(new_id);
-        }
-    }
-    scratch.index.rebuild_sparse(
-        &mut scratch.index_scratch,
-        &scratch.next_bytes,
-        &scratch.next_slices,
-    );
-    let mut u8_tokens = 0usize;
-    for &row in eval_samples {
-        u8_tokens += count_tokens_with(
-            &scratch.index,
-            &scratch.index_scratch,
-            row,
-            &scratch.next_bytes,
-            &u8_single,
-        );
-    }
-    let u8_symbol_table_wire = 4 + scratch.next_slices.len() + scratch.next_bytes.len();
-    let u8_payload_estimate = f64_to_usize((u8_tokens as f64) * eval_scale);
-    std::mem::swap(&mut scratch.u8_bytes, &mut scratch.next_bytes);
-    std::mem::swap(&mut scratch.u8_slices, &mut scratch.next_slices);
-    assert_eq!(
-        scratch.u8_slices.len(),
-        u8_selected.len(),
-        "the stashed U8 table holds exactly the selected phrases"
-    );
-    (
-        u8_payload_estimate,
-        u8_symbol_table_wire + u8_payload_estimate,
-    )
 }
 
 /// Build the final table from the selected phrase indices in `ordered`, which this reorders by
@@ -2207,8 +1970,8 @@ mod tests {
     }
 
     #[test]
-    fn valid_nonempty_sampling_single_pass_determinism_and_skewed_fallback() {
-        // 1. Uniform nullable block: single pass, deterministic, disjoint train/val, spans block.
+    fn valid_nonempty_sampling_single_pass_determinism() {
+        // Uniform nullable block: single pass, deterministic, disjoint train/val, spans block.
         let s1: Vec<Vec<u8>> = (0..4000usize)
             .map(|i| {
                 format!("row-{i:05}-payload-abcdefghijklmnopqrstuvwxyz-0123456789").into_bytes()
@@ -2224,13 +1987,15 @@ mod tests {
         let scan = scan_present_bytes(&src, &empty);
         src.2.set(0);
         let raw = u64_to_usize(scan.scanned_raw);
-        let a = collect_training_and_validation_samples(&src, &empty, &scan, raw, 4, true);
+        let train_budget = 32 * 1024;
+        let a =
+            collect_training_and_validation_samples(&src, &empty, &scan, raw, train_budget, true);
         assert!(src.2.get() <= src.len());
-        let b = collect_training_and_validation_samples(&src, &empty, &scan, raw, 4, true);
+        let b =
+            collect_training_and_validation_samples(&src, &empty, &scan, raw, train_budget, true);
         assert_eq!((&a.train, &a.validation), (&b.train, &b.validation));
         assert!(a.train_bytes > 0 && a.validation_bytes > 0);
-        let bud = training_sample_budget(4, raw)
-            + (training_sample_budget(4, raw) / 3).clamp(4096, 12 * 1024);
+        let bud = train_budget + (train_budget / 4).clamp(4096, 16 * 1024);
         assert!(
             a.total_bytes() >= bud
                 && a.total_bytes() <= bud + 4096 + TRAINING_SAMPLE_CHUNK_BYTES_MAX
@@ -2255,8 +2020,12 @@ mod tests {
                 .chain(&a.validation)
                 .any(|r| r.starts_with(b"row-039"))
         );
+    }
 
-        // 2. 60% empty + skewed lengths: at most 2 passes, no duplicates, trained encoder covers all bytes.
+    #[test]
+    fn valid_nonempty_sampling_skewed_fallback() {
+        // 60% empty + skewed lengths: at most 2 passes, no duplicates, trained encoder covers all bytes.
+        let empty: &[&[u8]] = &[];
         let s2: Vec<Vec<u8>> = (0..5000usize)
             .map(|i| match i {
                 _ if i % 5 < 3 => Vec::new(),
@@ -2269,7 +2038,8 @@ mod tests {
         let scan2 = scan_present_bytes(&src2, &empty);
         src2.2.set(0);
         let raw2 = u64_to_usize(scan2.scanned_raw);
-        let sp = collect_training_and_validation_samples(&src2, &empty, &scan2, raw2, 3, true);
+        let sp =
+            collect_training_and_validation_samples(&src2, &empty, &scan2, raw2, 16 * 1024, true);
         assert!(src2.2.get() <= src2.len() * 2);
         let mut seen = HashSet::new();
         assert!(
@@ -2278,16 +2048,15 @@ mod tests {
                 .chain(&sp.validation)
                 .all(|&r| seen.insert(r))
         );
-        let (tbl, enc) = SymbolTable::train_scaled(&src2, raw2, &CodecConfig::default(), None);
+        let (tbl, enc) = SymbolTable::train_scaled(&src2, raw2, &CodecConfig::default());
         assert!(tbl.symbol_count() > 0 && s2.iter().all(|row| enc.covers_all_bytes(row)));
     }
 
     fn assert_probe_matches(rows: &[&[u8]], extra: &[&[u8]], target: usize, want_w: SymbolWidth) {
         let cfg = CodecConfig::default();
-        let (tbl, enc) =
-            SymbolTable::train_scaled_with_extra(&rows, &extra, target, &cfg, None, None);
+        let (tbl, enc) = SymbolTable::train_scaled_with_extra(&rows, &extra, target, &cfg, None);
         let (mut ref_off, mut ref_pay, mut ref_anc) = (Vec::new(), Vec::new(), Vec::new());
-        enc.encode_rows_uniform(&rows, &mut ref_off, &mut ref_pay, None);
+        enc.encode_rows_uniform(&rows, &mut ref_off, &mut ref_pay);
         let flat: Vec<u8> = extra.iter().flat_map(|s| s.iter().copied()).collect();
         if !flat.is_empty() {
             enc.encode(&flat, &mut ref_anc);
@@ -2301,7 +2070,6 @@ mod tests {
                 rows,
                 anchor_slices: extra,
             },
-            None,
         )
         .expect("probe");
         assert_eq!(
@@ -2381,9 +2149,195 @@ mod tests {
                     rows: empty,
                     anchor_slices: &[]
                 },
-                None
             )
             .is_none()
+        );
+    }
+
+    fn make_tagged_long_rows(row_count: usize, tiles_per_row: usize) -> Vec<Vec<u8>> {
+        (0..row_count)
+            .map(|row_id| {
+                let mut row = Vec::with_capacity(tiles_per_row * TRAINING_SAMPLE_CHUNK_BYTES_MAX);
+                for tile in 0..tiles_per_row {
+                    let tag = format!("R{row_id:04}:T{tile:03}:");
+                    row.extend_from_slice(tag.as_bytes());
+                    row.resize(
+                        (tile + 1) * TRAINING_SAMPLE_CHUNK_BYTES_MAX,
+                        b'a' + narrow::<u8, _>((row_id + tile) % 26),
+                    );
+                }
+                row
+            })
+            .collect()
+    }
+
+    fn tagged_tile_row_id(tile: &[u8]) -> usize {
+        assert_eq!(tile[0], b'R');
+        std::str::from_utf8(&tile[1..5])
+            .expect("ascii row id")
+            .parse()
+            .expect("numeric row id")
+    }
+
+    #[test]
+    fn train_validation_split_is_row_disjoint_for_long_rows_and_falls_back_below_eight() {
+        let empty: &[&[u8]] = &[];
+
+        // 1. 64 long rows (3,072 B each, 12 tiles/row, ~192 KiB total): top-up tiling runs and
+        //    every row lands wholly in train or wholly in validation (zero row leakage).
+        let long_owned = make_tagged_long_rows(64, 12);
+        let long_vec: Vec<&[u8]> = long_owned.iter().map(Vec::as_slice).collect();
+        let long_rows = long_vec.as_slice();
+        let scan = scan_present_bytes(&long_rows, &empty);
+        let raw = u64_to_usize(scan.scanned_raw);
+        let split = collect_training_and_validation_samples(
+            &long_rows,
+            &empty,
+            &scan,
+            raw * 16,
+            128 * 1024,
+            true,
+        );
+        assert!(split.train_bytes > 0 && split.validation_bytes > 0);
+        assert!(
+            split.train.len() + split.validation.len() > long_rows.len(),
+            "top_up_long_row_tiles should emit multiple tiles per row"
+        );
+        let train_rows: HashSet<usize> =
+            split.train.iter().map(|t| tagged_tile_row_id(t)).collect();
+        let val_rows: HashSet<usize> = split
+            .validation
+            .iter()
+            .map(|t| tagged_tile_row_id(t))
+            .collect();
+        assert!(
+            train_rows.is_disjoint(&val_rows),
+            "train and validation must be strictly row-disjoint when row_count >= {ROW_DISJOINT_MIN_ROWS}"
+        );
+
+        // 2. Small row count >= 8 (10 rows of 32 KiB each) where default `val_stride` (17)
+        //    exceeds `valid_nonempty`: still produces non-empty, strictly row-disjoint validation.
+        let ten_owned = make_tagged_long_rows(10, 128);
+        let ten_vec: Vec<&[u8]> = ten_owned.iter().map(Vec::as_slice).collect();
+        let ten_rows = ten_vec.as_slice();
+        let scan10 = scan_present_bytes(&ten_rows, &empty);
+        let raw10 = u64_to_usize(scan10.scanned_raw);
+        let split10 = collect_training_and_validation_samples(
+            &ten_rows,
+            &empty,
+            &scan10,
+            raw10,
+            256 * 1024,
+            true,
+        );
+        assert!(split10.train_bytes > 0 && split10.validation_bytes > 0);
+        let train10: HashSet<usize> = split10
+            .train
+            .iter()
+            .map(|t| tagged_tile_row_id(t))
+            .collect();
+        let val10: HashSet<usize> = split10
+            .validation
+            .iter()
+            .map(|t| tagged_tile_row_id(t))
+            .collect();
+        assert!(train10.is_disjoint(&val10));
+    }
+
+    #[test]
+    fn train_validation_split_falls_back_to_tile_disjoint_below_eight() {
+        // Fewer than 8 rows (4 rows of 40 KiB each): falls back to tile-disjoint splitting so
+        // validation still receives slices with no duplicate tiles across train/validation.
+        let empty: &[&[u8]] = &[];
+        let four_owned = make_tagged_long_rows(4, 160);
+        let four_vec: Vec<&[u8]> = four_owned.iter().map(Vec::as_slice).collect();
+        let four_rows = four_vec.as_slice();
+        let scan4 = scan_present_bytes(&four_rows, &empty);
+        let raw4 = u64_to_usize(scan4.scanned_raw);
+        let split4 = collect_training_and_validation_samples(
+            &four_rows,
+            &empty,
+            &scan4,
+            raw4,
+            96 * 1024,
+            true,
+        );
+        assert!(split4.train_bytes > 0 && split4.validation_bytes > 0);
+        let train_tiles: HashSet<&[u8]> = split4.train.iter().copied().collect();
+        let val_tiles: HashSet<&[u8]> = split4.validation.iter().copied().collect();
+        assert!(train_tiles.is_disjoint(&val_tiles));
+    }
+
+    #[test]
+    fn small_subsample_keeps_compact_row_disjoint_validation() {
+        let empty: &[&[u8]] = &[];
+        let small_owned: Vec<Vec<u8>> = (0..1024usize)
+            .map(|i| {
+                format!(
+                    "query-{i:04}-word-{:03}-extra-text-segment-payload-end",
+                    i % 197
+                )
+                .into_bytes()
+            })
+            .collect();
+        let small_vec: Vec<&[u8]> = small_owned.iter().map(Vec::as_slice).collect();
+        let small_rows = small_vec.as_slice();
+        let scan_small = scan_present_bytes(&small_rows, &empty);
+        let raw_small = u64_to_usize(scan_small.scanned_raw);
+        let split_small = collect_training_and_validation_samples(
+            &small_rows,
+            &empty,
+            &scan_small,
+            raw_small * 26,
+            stage_sample_budget(SYMBOLS_MAX, raw_small),
+            true,
+        );
+        assert!(split_small.validation_bytes > 0);
+        assert!(
+            (split_small.train_bytes as usize) * 10 >= raw_small * 9,
+            "expected >= 90% of small subsample in train, got {} / {raw_small}",
+            split_small.train_bytes
+        );
+        let small_train: HashSet<&[u8]> = split_small.train.iter().copied().collect();
+        let small_val: HashSet<&[u8]> = split_small.validation.iter().copied().collect();
+        assert!(small_train.is_disjoint(&small_val));
+    }
+
+    #[test]
+    fn token_bpe_u12_fills_close_to_final_cap_on_high_vocabulary_text() {
+        // Generate rich high-vocabulary text with ~3,600 distinct recurring 8-byte words across a
+        // 64-symbol alphabet so `U8` (256 slots) cannot cover the vocabulary while `U12` (4,096
+        // slots) has ample profitable merges to fill close to `SYMBOLS_MAX` instead of stopping at
+        // ~3,400.
+        let alphabet = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-";
+        let words: Vec<Vec<u8>> = (0..3600usize)
+            .map(|id| {
+                let mut x = (id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xA5A5_5A5A;
+                (0..8)
+                    .map(|_| {
+                        x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
+                        alphabet[((x >> 33) as usize) & 63]
+                    })
+                    .collect()
+            })
+            .collect();
+        let rows_owned: Vec<Vec<u8>> = (0..12_000usize)
+            .map(|i| {
+                (0..6)
+                    .map(|k| words[(i * 7 + k * 593) % words.len()].as_slice())
+                    .collect::<Vec<_>>()
+                    .join(&b'/')
+            })
+            .collect();
+        let rows_vec: Vec<&[u8]> = rows_owned.iter().map(Vec::as_slice).collect();
+        let rows = rows_vec.as_slice();
+        let total_raw: usize = rows.iter().map(|r| r.len()).sum();
+        let (tbl, _enc) = SymbolTable::train_scaled(&rows, total_raw * 4, &CodecConfig::default());
+        assert_eq!(tbl.width(), SymbolWidth::U12);
+        assert!(
+            usize::from(tbl.symbol_count()) >= 3900,
+            "expected U12 TokBPE to fill close to {SYMBOLS_MAX} slots, got {}",
+            tbl.symbol_count()
         );
     }
 }

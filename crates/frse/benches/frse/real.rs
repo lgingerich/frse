@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use arrow_array::{Array, LargeStringArray, StringArray, StringViewArray};
-use frse::{CodecConfig, EncodeOptions, FrseBlock, FrseCodec, SeedDictionary};
+use frse::{CodecConfig, FrseBuf, FrseCodec};
 use official_baselines::{OfficialFsst8, OfficialFsst12, OfficialOnPair, flatten_rows};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
@@ -302,6 +302,8 @@ fn gen_ra_ids(num_rows: usize, count: usize) -> Vec<u32> {
     ids
 }
 
+type FrseRealOutcome = (Metric, Vec<FrseBuf<Vec<u8>>>, String);
+
 #[expect(
     clippy::too_many_arguments,
     reason = "bench driver threads reusable scratch buffers and the checksum through each call"
@@ -315,53 +317,36 @@ fn bench_frse(
     offsets: &mut Vec<u32>,
     row_buf: &mut Vec<u8>,
     checksum: &mut u64,
-) -> Result<(Metric, Vec<FrseBlock>, String), String> {
+) -> Result<FrseRealOutcome, String> {
     let codec = FrseCodec::with_config(config);
-    let seed: Option<SeedDictionary> = if use_seed && blocks.len() >= 2 {
-        Some(SeedDictionary::train(&blocks[0].valid_rows, &config))
-    } else {
-        None
-    };
+    let _ = use_seed;
 
     let t0 = Instant::now();
     let mut encoded = Vec::with_capacity(blocks.len());
-    for (block_idx, blk) in blocks.iter().enumerate() {
+    for blk in blocks {
         let mut input = frse::EncodeInput::slices(&blk.rows);
         if let Some(validity) = blk.validity.as_deref() {
             input = input.with_validity(validity);
         }
-        let mut options = EncodeOptions::new();
-        if let Some(ref sd) = seed
-            && block_idx > 0
-        {
-            options = options.with_seed(sd);
-        }
         let enc = codec
-            .encode_with(input, options)
+            .encode_with(input)
             .map_err(|err| format!("FRSE encode failed: {err}"))?;
         encoded.push(enc);
     }
     let enc_sec = t0.elapsed().as_secs_f64();
 
-    let comp_bytes: usize = encoded
-        .iter()
-        .map(|block| usize::try_from(block.compressed_bytes()).expect("usize is 64 bits"))
-        .sum();
+    let comp_bytes: usize = encoded.iter().map(FrseBuf::compressed_bytes).sum();
     let mode_summary = encoded.first().map_or_else(
         || "Empty".to_string(),
         |blk| {
-            format!(
-                "{:?}/{:?}/{}",
-                blk.anchor_mode(),
-                blk.residual_mode(),
-                blk.symbol_count()
-            )
+            let page = blk.as_page();
+            format!("{:?}/{:?}", page.anchor_mode(), page.residual_mode())
         },
     );
 
     // Exact roundtrip check on block 0
     if let (Some(blk0), Some(enc0)) = (blocks.first(), encoded.first()) {
-        enc0.decode().all(out, offsets);
+        enc0.as_page().decode().all(out, offsets);
         for (row_idx, &expected) in blk0.rows.iter().enumerate() {
             let start = offsets[row_idx] as usize;
             let end = offsets[row_idx + 1] as usize;
@@ -381,19 +366,20 @@ fn bench_frse(
     let t1 = Instant::now();
     for _ in 0..rb_iters {
         for enc in &encoded {
-            enc.decode().all(out, offsets);
+            enc.as_page().decode().all(out, offsets);
             *checksum = checksum.wrapping_add(crate::simd_checksum(black_box(out.as_slice())));
         }
     }
     let rb_sec = t1.elapsed().as_secs_f64() / rb_iters as f64;
 
     let ra_ns = if let Some(enc0) = encoded.first() {
-        let ra_ids = gen_ra_ids(enc0.row_count() as usize, 4_000);
+        let page0 = enc0.as_page();
+        let ra_ids = gen_ra_ids(page0.row_count() as usize, 4_000);
         let ra_iters = 4usize;
         let t2 = Instant::now();
         for _ in 0..ra_iters {
             for &id in &ra_ids {
-                let _ = enc0.decode().row(id, row_buf);
+                let _ = page0.decode().row(id, row_buf);
                 *checksum = checksum.wrapping_add(black_box(row_buf.len() as u64));
             }
         }
@@ -781,7 +767,7 @@ fn run_query_and_take_suite(
             if let Some(validity) = blk.validity.as_deref() {
                 input = input.with_validity(validity);
             }
-            if let Ok(enc) = codec.encode_with(input, frse::EncodeOptions::new()) {
+            if let Ok(enc) = codec.encode_with(input) {
                 frse_blocks.push(enc);
             }
         }
@@ -797,19 +783,22 @@ fn run_query_and_take_suite(
                     match pred.op.as_str() {
                         "eq" => {
                             let needle = unescape_tsv(&pred.arg);
-                            enc.filter()
+                            enc.as_page()
+                                .filter()
                                 .eq(needle.as_bytes(), &mut bitmap)
                                 .expect("selection mask covers every row");
                         }
                         "starts_with" => {
                             let needle = unescape_tsv(&pred.arg);
-                            enc.filter()
+                            enc.as_page()
+                                .filter()
                                 .starts_with(needle.as_bytes(), &mut bitmap)
                                 .expect("selection mask covers every row");
                         }
                         "contains" => {
                             let needle = unescape_tsv(&pred.arg);
-                            enc.filter()
+                            enc.as_page()
+                                .filter()
                                 .contains(needle.as_bytes(), &mut bitmap)
                                 .expect("selection mask covers every row");
                         }
@@ -817,7 +806,8 @@ fn run_query_and_take_suite(
                             let owned: Vec<String> =
                                 pred.arg.split('|').map(unescape_tsv).collect();
                             let refs: Vec<&[u8]> = owned.iter().map(String::as_bytes).collect();
-                            enc.filter()
+                            enc.as_page()
+                                .filter()
                                 .in_values(&refs, &mut bitmap)
                                 .expect("selection mask covers every row");
                         }
@@ -837,7 +827,7 @@ fn run_query_and_take_suite(
             let t1 = Instant::now();
             for _ in 0..4 {
                 for enc in &frse_blocks {
-                    enc.decode().all(&mut out, &mut offsets);
+                    enc.as_page().decode().all(&mut out, &mut offsets);
                     *checksum = checksum.wrapping_add(offsets.len() as u64);
                 }
             }
@@ -902,7 +892,7 @@ fn run_query_and_take_suite(
             if let Some(validity) = blk0.validity.as_deref() {
                 input = input.with_validity(validity);
             }
-            let Ok(frse_blk) = codec.encode_with(input, frse::EncodeOptions::new()) else {
+            let Ok(frse_blk) = codec.encode_with(input) else {
                 continue;
             };
             let zstd_blk =
@@ -923,7 +913,10 @@ fn run_query_and_take_suite(
             // FRSE `decode_indices`
             let t0 = Instant::now();
             for _ in 0..5 {
-                let _ = frse_blk.decode().indices(&indices, &mut out, &mut offsets);
+                let _ = frse_blk
+                    .as_page()
+                    .decode()
+                    .indices(&indices, &mut out, &mut offsets);
                 *checksum = checksum.wrapping_add(out.len() as u64);
             }
             frse_us.push(t0.elapsed().as_secs_f64() * 1e6 / 5.0);

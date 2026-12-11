@@ -1,8 +1,9 @@
-//! Zero-copy columnar row input sources (`&[&[u8]]` and Arrow-style flat-buffer offset arrays
-//! over `i32`, `u32`, `i64` with optional LSB-first validity bitmaps).
+//! Zero-copy columnar row input sources (`&[&[u8]]`, Arrow-style flat-buffer offset arrays
+//! over `i32`, `u32`, `i64`, and 16-byte German-string views with optional LSB-first validity
+//! bitmaps).
 
 use crate::config::{BLOCK_ROWS_MAX, BLOCK_UNCOMPRESSED_BYTES_MAX};
-use crate::errors::CodecError;
+use crate::errors::FrseError;
 use crate::util::bitmap::{is_valid_bit, normalize_validity_at};
 use crate::util::narrow;
 
@@ -20,7 +21,7 @@ mod private {
         /// Convert this offset to `usize`, returning `None` if negative or out of `usize` range.
         ///
         /// The implementations map `try_from`'s error to `None` with `.ok()`: the only failure is
-        /// "does not fit", which `FlatRows::new` reports as [`CodecError::InvalidInput`].
+        /// "does not fit", which `FlatRows::new` reports as [`FrseError::InvalidInput`].
         fn to_usize_checked(self) -> Option<usize>;
     }
     impl Sealed for i32 {
@@ -105,6 +106,18 @@ pub(crate) trait RowSource<'a> {
         }
         (row_out_offsets, running_offset as usize)
     }
+
+    /// True iff every byte across all valid (non-null) rows is ASCII (`<= 0x7F`).
+    /// Empty and all-`NULL` inputs are vacuously `true`.
+    fn all_ascii(&self) -> bool {
+        if self.null_count() == self.len() {
+            return true;
+        }
+        if !self.has_nulls() {
+            return (0..self.len()).all(|i| self.row(i).is_ascii());
+        }
+        (0..self.len()).all(|i| self.row_opt(i).is_none_or(<[u8]>::is_ascii))
+    }
 }
 
 impl<'a> RowSource<'a> for &[&'a [u8]] {
@@ -136,8 +149,8 @@ impl<'a> RowSource<'a> for &[&'a [u8]] {
 
 /// Check a source's row count against [`BLOCK_ROWS_MAX`] and convert it to `u32` once, here at
 /// the encode boundary.
-fn checked_row_count(row_count: usize) -> Result<u32, CodecError> {
-    const LIMIT_EXCEEDED: CodecError = CodecError::LimitExceeded {
+fn checked_row_count(row_count: usize) -> Result<u32, FrseError> {
+    const LIMIT_EXCEEDED: FrseError = FrseError::LimitExceeded {
         detail: "block row count exceeds BLOCK_ROWS_MAX",
     };
     let row_count = u32::try_from(row_count).map_err(|_| LIMIT_EXCEEDED)?;
@@ -150,17 +163,17 @@ fn checked_row_count(row_count: usize) -> Result<u32, CodecError> {
 /// Add one valid row's `row_len` to the block's running `total_bytes`, rejecting a row or a block
 /// over [`BLOCK_UNCOMPRESSED_BYTES_MAX`].
 #[inline]
-fn add_row_len(total_bytes: u64, row_len: usize) -> Result<u64, CodecError> {
+fn add_row_len(total_bytes: u64, row_len: usize) -> Result<u64, FrseError> {
     let bytes_max = u64::from(BLOCK_UNCOMPRESSED_BYTES_MAX);
     if row_len as u64 > bytes_max {
-        return Err(CodecError::LimitExceeded {
+        return Err(FrseError::LimitExceeded {
             detail: "row byte length exceeds BLOCK_UNCOMPRESSED_BYTES_MAX",
         });
     }
     // Cannot overflow: both terms are at most `bytes_max` (a `u32`).
     let new_total = total_bytes + row_len as u64;
     if new_total > bytes_max {
-        return Err(CodecError::LimitExceeded {
+        return Err(FrseError::LimitExceeded {
             detail: "block uncompressed size exceeds BLOCK_UNCOMPRESSED_BYTES_MAX",
         });
     }
@@ -200,7 +213,7 @@ pub(crate) struct SliceRows<'a> {
 
 impl<'a> SliceRows<'a> {
     #[cfg(test)]
-    pub(crate) fn new(rows: &'a [&'a [u8]], validity: Option<&[u8]>) -> Result<Self, CodecError> {
+    pub(crate) fn new(rows: &'a [&'a [u8]], validity: Option<&[u8]>) -> Result<Self, FrseError> {
         Self::new_at(rows, validity, 0)
     }
 
@@ -208,7 +221,7 @@ impl<'a> SliceRows<'a> {
         rows: &'a [&'a [u8]],
         validity: Option<&[u8]>,
         validity_bit_offset: u64,
-    ) -> Result<Self, CodecError> {
+    ) -> Result<Self, FrseError> {
         let row_count = checked_row_count(rows.len())?;
         let (norm_validity, null_count) =
             normalize_validity_at(validity, validity_bit_offset, row_count)?;
@@ -280,7 +293,7 @@ impl<'a, O: ColumnOffset> FlatRows<'a, O> {
         data: &'a [u8],
         byte_offsets: &'a [O],
         validity: Option<&[u8]>,
-    ) -> Result<Self, CodecError> {
+    ) -> Result<Self, FrseError> {
         Self::new_at(data, byte_offsets, validity, 0)
     }
 
@@ -289,7 +302,7 @@ impl<'a, O: ColumnOffset> FlatRows<'a, O> {
         byte_offsets: &'a [O],
         validity: Option<&[u8]>,
         validity_bit_offset: u64,
-    ) -> Result<Self, CodecError> {
+    ) -> Result<Self, FrseError> {
         if byte_offsets.is_empty() {
             return Ok(Self {
                 data,
@@ -302,11 +315,11 @@ impl<'a, O: ColumnOffset> FlatRows<'a, O> {
         let row_count = checked_row_count(byte_offsets.len() - 1)?;
         let first = byte_offsets[0]
             .to_usize_checked()
-            .ok_or(CodecError::InvalidInput {
+            .ok_or(FrseError::InvalidInput {
                 detail: "negative or out-of-range offset",
             })?;
         if first > data.len() {
-            return Err(CodecError::InvalidInput {
+            return Err(FrseError::InvalidInput {
                 detail: "offset exceeds data buffer length",
             });
         }
@@ -352,6 +365,24 @@ impl<'a, O: ColumnOffset> RowSource<'a> for FlatRows<'a, O> {
     #[inline(always)]
     fn null_count(&self) -> usize {
         self.null_count as usize
+    }
+
+    #[inline]
+    fn all_ascii(&self) -> bool {
+        let len = self.len();
+        if len == 0 || self.null_count as usize == len {
+            return true;
+        }
+        if !self.has_nulls() {
+            let start = self.byte_offsets[0]
+                .to_usize_checked()
+                .expect("FlatRows::new_at validated every offset");
+            let end = self.byte_offsets[len]
+                .to_usize_checked()
+                .expect("FlatRows::new_at validated every offset");
+            return self.data[start..end].is_ascii();
+        }
+        (0..len).all(|i| self.row_opt(i).is_none_or(<[u8]>::is_ascii))
     }
 
     #[inline(always)]
@@ -413,21 +444,21 @@ fn validate_flat_offsets_nonnull<O: ColumnOffset>(
     data_len: usize,
     first: usize,
     tail_offsets: &[O],
-) -> Result<(usize, u64), CodecError> {
+) -> Result<(usize, u64), FrseError> {
     let mut previous_offset = first;
     for &offset in tail_offsets {
-        let current_offset = offset.to_usize_checked().ok_or(CodecError::InvalidInput {
+        let current_offset = offset.to_usize_checked().ok_or(FrseError::InvalidInput {
             detail: "negative or out-of-range offset",
         })?;
         if current_offset < previous_offset {
-            return Err(CodecError::InvalidInput {
+            return Err(FrseError::InvalidInput {
                 detail: "offsets must be monotonically non-decreasing",
             });
         }
         previous_offset = current_offset;
     }
     if previous_offset > data_len {
-        return Err(CodecError::InvalidInput {
+        return Err(FrseError::InvalidInput {
             detail: "offset exceeds data buffer length",
         });
     }
@@ -440,20 +471,20 @@ fn validate_flat_offsets_nullable<O: ColumnOffset>(
     first: usize,
     tail_offsets: &[O],
     validity_ref: Option<&[u8]>,
-) -> Result<(usize, u64), CodecError> {
+) -> Result<(usize, u64), FrseError> {
     let mut previous_offset = first;
     let mut total_bytes = 0u64;
     for (row_index, &offset) in tail_offsets.iter().enumerate() {
-        let current_offset = offset.to_usize_checked().ok_or(CodecError::InvalidInput {
+        let current_offset = offset.to_usize_checked().ok_or(FrseError::InvalidInput {
             detail: "negative or out-of-range offset",
         })?;
         if current_offset < previous_offset {
-            return Err(CodecError::InvalidInput {
+            return Err(FrseError::InvalidInput {
                 detail: "offsets must be monotonically non-decreasing",
             });
         }
         if current_offset > data_len {
-            return Err(CodecError::InvalidInput {
+            return Err(FrseError::InvalidInput {
                 detail: "offset exceeds data buffer length",
             });
         }
@@ -463,4 +494,111 @@ fn validate_flat_offsets_nullable<O: ColumnOffset>(
         previous_offset = current_offset;
     }
     Ok((previous_offset, total_bytes))
+}
+
+/// Maximum byte length stored inline in a 16-byte German-string view (`len <= 12`).
+const VIEW_INLINE_LEN_MAX: usize = 12;
+
+/// Zero-copy 16-byte German-string view row source (Apache Arrow / Vortex / DuckDB layout) with
+/// validated buffer bounds and canonical nullability.
+pub(crate) struct ViewRows<'a> {
+    views: &'a [[u8; 16]],
+    buffers: &'a [&'a [u8]],
+    validity: Option<Vec<u8>>,
+    null_count: u32,
+}
+
+impl<'a> ViewRows<'a> {
+    pub(crate) fn new_at(
+        views: &'a [[u8; 16]],
+        buffers: &'a [&'a [u8]],
+        validity: Option<&[u8]>,
+        validity_bit_offset: u64,
+    ) -> Result<Self, FrseError> {
+        let row_count = checked_row_count(views.len())?;
+        let (norm_validity, null_count) =
+            normalize_validity_at(validity, validity_bit_offset, row_count)?;
+        let validity_ref = norm_validity.as_deref();
+        let mut total_bytes = 0u64;
+        for (row_index, view) in views.iter().enumerate() {
+            if !is_valid_bit(validity_ref, row_index) {
+                continue;
+            }
+            let len = u32::from_le_bytes([view[0], view[1], view[2], view[3]]) as usize;
+            if len > VIEW_INLINE_LEN_MAX {
+                let buf_idx = u32::from_le_bytes([view[8], view[9], view[10], view[11]]) as usize;
+                let offset = u32::from_le_bytes([view[12], view[13], view[14], view[15]]) as usize;
+                let Some(buf) = buffers.get(buf_idx) else {
+                    return Err(FrseError::InvalidInput {
+                        detail: "view buffer_index out of bounds",
+                    });
+                };
+                let Some(end) = offset.checked_add(len) else {
+                    return Err(FrseError::InvalidInput {
+                        detail: "view offset + length overflows",
+                    });
+                };
+                if end > buf.len() {
+                    return Err(FrseError::InvalidInput {
+                        detail: "view range exceeds data buffer length",
+                    });
+                }
+            }
+            total_bytes = add_row_len(total_bytes, len)?;
+        }
+        assert_source_checked(total_bytes, row_count, null_count, validity_ref);
+        Ok(Self {
+            views,
+            buffers,
+            validity: norm_validity,
+            null_count,
+        })
+    }
+
+    #[inline]
+    pub(crate) fn take_validity(self) -> (Option<Vec<u8>>, u32) {
+        (self.validity, self.null_count)
+    }
+}
+
+impl<'a> RowSource<'a> for ViewRows<'a> {
+    #[inline(always)]
+    fn len(&self) -> usize {
+        self.views.len()
+    }
+
+    #[inline(always)]
+    fn has_nulls(&self) -> bool {
+        self.null_count > 0
+    }
+
+    #[inline(always)]
+    fn null_count(&self) -> usize {
+        self.null_count as usize
+    }
+
+    #[inline(always)]
+    fn row(&self, index: usize) -> &'a [u8] {
+        match self.row_opt(index) {
+            Some(row) => row,
+            None => &[],
+        }
+    }
+
+    #[inline(always)]
+    fn row_opt(&self, index: usize) -> Option<&'a [u8]> {
+        assert!(index < self.len(), "encoders only visit rows of the source");
+        if !is_valid_bit(self.validity.as_deref(), index) {
+            return None;
+        }
+        let view = &self.views[index];
+        let len = u32::from_le_bytes([view[0], view[1], view[2], view[3]]) as usize;
+        if len <= VIEW_INLINE_LEN_MAX {
+            Some(&view[4..4 + len])
+        } else {
+            let buf_idx = u32::from_le_bytes([view[8], view[9], view[10], view[11]]) as usize;
+            let offset = u32::from_le_bytes([view[12], view[13], view[14], view[15]]) as usize;
+            Some(&self.buffers[buf_idx][offset..offset + len])
+        }
+    }
 }

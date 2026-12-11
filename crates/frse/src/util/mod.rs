@@ -12,6 +12,7 @@
 pub(crate) mod bitmap;
 pub(crate) mod bytes;
 pub(crate) mod crc32c;
+pub(crate) mod indexed_packed;
 pub(crate) mod input;
 pub(crate) mod scratch;
 pub(crate) mod wire;

@@ -9,7 +9,7 @@
 use std::hint::black_box;
 use std::time::Instant;
 
-use frse::{FrseBlock, FrseCodec};
+use frse::{FrseBuf, FrseCodec};
 use official_baselines::{OfficialFsst8, OfficialOnPair, flatten_rows};
 
 use crate::corpus::{Regime, generate_column};
@@ -193,7 +193,7 @@ pub(crate) fn run_selectivity(args: &[String]) {
         let all_rows = column.rows();
         let total_rows = all_rows.len();
 
-        let frse_blocks: Vec<FrseBlock> = blocks
+        let frse_blocks: Vec<FrseBuf<Vec<u8>>> = blocks
             .iter()
             .map(|b| codec.encode(b).expect("bench encode failed"))
             .collect();
@@ -206,8 +206,8 @@ pub(crate) fn run_selectivity(args: &[String]) {
             .collect();
         let mode_label = format!(
             "{:?}+{:?}",
-            frse_blocks[0].anchor_mode(),
-            frse_blocks[0].residual_mode()
+            frse_blocks[0].as_page().anchor_mode(),
+            frse_blocks[0].as_page().residual_mode()
         );
 
         for &target_bps in &TARGET_SELECTIVITIES_BPS {
@@ -217,6 +217,7 @@ pub(crate) fn run_selectivity(args: &[String]) {
             let mut matched_rows = 0usize;
             for block in &frse_blocks {
                 block
+                    .as_page()
                     .filter()
                     .lt(&bound, &mut bitmap)
                     .expect("filter lt failed");
@@ -228,6 +229,7 @@ pub(crate) fn run_selectivity(args: &[String]) {
                 let mut acc = 0u64;
                 for block in &frse_blocks {
                     block
+                        .as_page()
                         .filter()
                         .lt(&bound, &mut bitmap)
                         .expect("filter lt failed");
@@ -240,12 +242,11 @@ pub(crate) fn run_selectivity(args: &[String]) {
             let (push_mat_gbps, c2) = bench_gbps(raw_bytes, || {
                 let mut acc = 0u64;
                 for block in &frse_blocks {
-                    block
-                        .filter()
+                    let page = block.as_page();
+                    page.filter()
                         .lt(&bound, &mut bitmap)
                         .expect("filter lt failed");
-                    block
-                        .decode()
+                    page.decode()
                         .mask(&bitmap, &mut mat_buf, &mut mat_offsets)
                         .expect("decode mask failed");
                     acc ^= mat_buf.len() as u64;
@@ -257,7 +258,7 @@ pub(crate) fn run_selectivity(args: &[String]) {
             let (dec_scan_gbps, c3) = bench_gbps(raw_bytes, || {
                 let mut acc = 0u64;
                 for block in &frse_blocks {
-                    block.decode().all(&mut dec_buf, &mut dec_offsets);
+                    block.as_page().decode().all(&mut dec_buf, &mut dec_offsets);
                     mat_buf.clear();
                     mat_offsets.clear();
                     mat_offsets.push(0);
@@ -330,7 +331,7 @@ pub(crate) fn run_selectivity(args: &[String]) {
             let raw_bytes: usize = owned_rows.iter().map(Vec::len).sum();
             let blocks = slice_owned_blocks(&owned_rows, block_bytes);
 
-            let frse_blocks: Vec<FrseBlock> = blocks
+            let frse_blocks: Vec<FrseBuf<Vec<u8>>> = blocks
                 .iter()
                 .map(|b| codec.encode(b).expect("bench encode failed"))
                 .collect();
@@ -347,13 +348,14 @@ pub(crate) fn run_selectivity(args: &[String]) {
                 .collect();
             let mode_label = format!(
                 "{:?}+{:?}",
-                frse_blocks[0].anchor_mode(),
-                frse_blocks[0].residual_mode()
+                frse_blocks[0].as_page().anchor_mode(),
+                frse_blocks[0].as_page().residual_mode()
             );
 
             let mut matched_rows = 0usize;
             for block in &frse_blocks {
                 block
+                    .as_page()
                     .filter()
                     .contains(needle, &mut bitmap)
                     .expect("filter contains failed");
@@ -365,6 +367,7 @@ pub(crate) fn run_selectivity(args: &[String]) {
                 let mut acc = 0u64;
                 for block in &frse_blocks {
                     block
+                        .as_page()
                         .filter()
                         .contains(needle, &mut bitmap)
                         .expect("filter contains failed");
@@ -377,12 +380,11 @@ pub(crate) fn run_selectivity(args: &[String]) {
             let (push_mat_gbps, c2) = bench_gbps(raw_bytes, || {
                 let mut acc = 0u64;
                 for block in &frse_blocks {
-                    block
-                        .filter()
+                    let page = block.as_page();
+                    page.filter()
                         .contains(needle, &mut bitmap)
                         .expect("filter contains failed");
-                    block
-                        .decode()
+                    page.decode()
                         .mask(&bitmap, &mut mat_buf, &mut mat_offsets)
                         .expect("decode mask failed");
                     acc ^= mat_buf.len() as u64;
@@ -394,7 +396,7 @@ pub(crate) fn run_selectivity(args: &[String]) {
             let (dec_scan_gbps, c3) = bench_gbps(raw_bytes, || {
                 let mut acc = 0u64;
                 for block in &frse_blocks {
-                    block.decode().all(&mut dec_buf, &mut dec_offsets);
+                    block.as_page().decode().all(&mut dec_buf, &mut dec_offsets);
                     mat_buf.clear();
                     mat_offsets.clear();
                     mat_offsets.push(0);

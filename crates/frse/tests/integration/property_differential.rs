@@ -1,4 +1,4 @@
-use frse::{FrseBlock, FrseBlockRef, FrseCodec, ReadOptions, SeedDictionary};
+use frse::{DecodeOptions, FrseCodec, FrsePage};
 use proptest::prelude::*;
 
 fn build_validity(mask: &[bool]) -> Vec<u8> {
@@ -115,26 +115,18 @@ proptest! {
         if has_any_null {
             input = input.with_validity(validity_bytes.as_slice());
         }
-        let block = codec
-            .encode_with(input, frse::EncodeOptions::new())
-            .unwrap();
+        let buf = codec.encode_with(input).unwrap();
 
-        // 1. Wire roundtrip + exact accounting + framing + FrseBlockRef parity.
-        let wire = block.to_bytes();
-        prop_assert_eq!(block.compressed_bytes(), wire.len() as u64);
-        let roundtrip = FrseBlock::from_bytes(&wire, &ReadOptions::default()).unwrap();
-        prop_assert_eq!(roundtrip.to_bytes(), wire.as_slice());
-
-        let block_ref = if checksum {
-            FrseBlockRef::from_bytes_checksummed(&wire, &ReadOptions::default()).unwrap()
-        } else {
-            FrseBlockRef::from_bytes_trusted(&wire, &ReadOptions::default()).unwrap()
-        };
-        prop_assert_eq!(block_ref.row_count() as usize, column.len());
-        prop_assert_eq!(
-            block_ref.null_count() as usize,
-            column.iter().filter(|opt| opt.is_none()).count()
-        );
+        // 1. Wire roundtrip + exact accounting + trusted/checksummed/untrusted parity.
+        let wire = buf.as_bytes();
+        prop_assert_eq!(buf.compressed_bytes(), wire.len());
+        let roundtrip = FrsePage::open(wire, &DecodeOptions::default()).unwrap();
+        let trusted = FrsePage::open_trusted(wire).unwrap();
+        if checksum {
+            trusted.verify_checksum().unwrap();
+        }
+        prop_assert_eq!(trusted.row_count() as usize, column.len());
+        prop_assert_eq!(trusted.has_nulls(), has_any_null);
 
         // 2. Sequential decode_all, range, indices, exact RA.
         let mut decoded_data = Vec::new();
@@ -144,19 +136,14 @@ proptest! {
 
         let mut row_buf = Vec::new();
         for (row_idx, expected_opt) in (0u32..).zip(&column) {
-            prop_assert_eq!(roundtrip.is_valid(row_idx).unwrap(), expected_opt.is_some());
+            prop_assert_eq!(roundtrip.rows().is_valid(row_idx).unwrap(), expected_opt.is_some());
             let row = row_idx as usize;
             let actual = &decoded_data[offsets[row] as usize..offsets[row + 1] as usize];
             let valid = roundtrip.decode().row(row_idx, &mut row_buf).unwrap();
             let mut exact_buf = vec![0u8; expected_opt.as_ref().map_or(0, Vec::len)];
             let exact_result = roundtrip.decode().row_into(row_idx, &mut exact_buf).unwrap();
             let mut ref_exact_buf = vec![0u8; expected_opt.as_ref().map_or(0, Vec::len)];
-            let ref_result = block_ref
-                .as_block()
-                .unwrap()
-                .decode()
-                .row_into(row_idx, &mut ref_exact_buf)
-                .unwrap();
+            let ref_result = trusted.decode().row_into(row_idx, &mut ref_exact_buf).unwrap();
             match expected_opt {
                 Some(expected_bytes) => {
                     prop_assert_eq!(actual, expected_bytes.as_slice());
@@ -212,13 +199,14 @@ proptest! {
         // 3. Zone-map / pruning zero-false-negative invariant.
         let true_min = column.iter().filter_map(Option::as_deref).min();
         let true_max = column.iter().filter_map(Option::as_deref).max();
-        prop_assert_eq!(roundtrip.prune().value_min(), true_min);
-        prop_assert_eq!(roundtrip.prune().value_max(), true_max);
+        let expected_mm = true_min
+            .zip(true_max)
+            .map(|(lo, hi)| (lo.to_vec(), hi.to_vec()));
+        prop_assert_eq!(roundtrip.compute_min_max(), expected_mm);
         for row in column.iter().filter_map(Option::as_deref) {
             prop_assert!(roundtrip.prune().might_contain(row));
-            prop_assert!(block_ref.might_contain(row));
-            prop_assert!(block_ref.might_contain_prefix(&row[..row.len() / 2]));
-            prop_assert!(block_ref.might_contain_substring(&row[row.len() / 2..]));
+            prop_assert!(trusted.prune().might_contain(row));
+            prop_assert!(trusted.prune().might_contain_prefix(&row[..row.len() / 2]));
         }
 
         // 4. Filter operators with & without selection_mask match naive ground truth.
@@ -323,9 +311,9 @@ proptest! {
     /// Arbitrary untrusted bytes must NEVER panic in any deserialization entry point.
     #[test]
     fn arbitrary_untrusted_bytes_never_panic(data in prop::collection::vec(any::<u8>(), 0..512)) {
-        let _ = FrseBlock::from_bytes(&data, &ReadOptions::default());
-        let _ = FrseBlockRef::from_bytes_trusted(&data, &ReadOptions::default());
-        let _ = FrseBlockRef::from_bytes_checksummed(&data, &ReadOptions::default());
-        let _ = SeedDictionary::from_bytes(&data);
+        let _ = FrsePage::open(&data, &DecodeOptions::default());
+        if let Ok(page) = FrsePage::open_trusted(&data) {
+            let _ = page.verify_checksum();
+        }
     }
 }
