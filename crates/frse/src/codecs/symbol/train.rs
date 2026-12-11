@@ -45,6 +45,13 @@ const _: () = assert!(DEDUP_CAPACITY.is_power_of_two());
 const BYTES_PER_SLOT: usize = 64;
 /// Minimum training sample budget (capped by available scanned raw bytes).
 const MIN_SAMPLE_BUDGET: usize = 4096;
+/// Minimum non-empty rows required for strictly row-disjoint train/validation splitting.
+/// Below this count (e.g. a few multi-kilobyte blobs), we fall back to tile-disjoint splitting so
+/// validation still receives slices.
+const ROW_DISJOINT_MIN_ROWS: usize = 8;
+/// Maximum bounded refill rounds after the scheduled `stage.rounds` to reclaim dictionary slots
+/// vacated by dead stepping stones or overlapping merges in the final round.
+const REFILL_ROUNDS_MAX: usize = 4;
 
 /// Wide-candidate (`U12`) code width in bytes: a kept phrase of `len` bytes saves `len - 1.5`
 /// bytes per hit.
@@ -901,16 +908,25 @@ fn run_token_bpe(
     seed_token_stream(scratch, stage.train_samples, stage.present, stage.distinct_bytes);
 
     let code_bytes = if stage.is_u12 { U12_CODE_BYTES } else { 1.0 };
-    for round in 0..stage.rounds {
-        if scratch.token_buffer.len() < 2 {
+    let max_rounds = if stage.rounds == 0 {
+        0
+    } else {
+        stage.rounds + REFILL_ROUNDS_MAX
+    };
+    for round in 0..max_rounds {
+        if scratch.token_buffer.len() < 2 || scratch.symbol_slices.len() >= POOL_CAP {
             break;
         }
-        let active_syms = count_active_and_pairs(scratch, stage.distinct_bytes);
+        let active_syms = count_active_and_pairs(scratch, stage);
         let rem_slots = stage.final_cap.saturating_sub(active_syms);
         if rem_slots == 0 {
             break;
         }
-        let add_budget = rem_slots.div_ceil(stage.rounds - round);
+        let add_budget = if round < stage.rounds {
+            rem_slots.div_ceil(stage.rounds - round)
+        } else {
+            rem_slots
+        };
         let added = select_and_materialize_merges(scratch, add_budget, code_bytes, stage.train_scale);
         if added == 0 {
             break;
@@ -973,10 +989,40 @@ fn seed_token_stream(
     }
 }
 
-/// Count active symbol occurrences and adjacent pair frequencies (`len(a) + len(b) <= PHRASE_LEN_MAX`)
+/// Expected net wire bytes saved by keeping a multi-byte phrase of length `phrase_len` that
+/// occurred `hits` times in the training token stream, or `None` if it fails the minimum-hit or
+/// positive-net-gain gate.
+#[inline]
+fn multi_byte_net_gain(
+    hits: u64,
+    phrase_len: usize,
+    train_scale: f64,
+    subsampled: bool,
+    is_u12: bool,
+) -> Option<f64> {
+    let hits_min = if subsampled { 1 } else { 2 };
+    if hits < hits_min {
+        return None;
+    }
+    let expected = if subsampled {
+        (hits as f64) + ((hits as f64) - TRAIN_HIT_DISCOUNT).max(0.0) * (train_scale - 1.0)
+    } else {
+        (hits as f64) * train_scale
+    };
+    let saving_per_hit = if is_u12 {
+        ((phrase_len as f64) - U12_CODE_BYTES).max(U12_SAVING_BYTES_PER_HIT_MIN)
+    } else {
+        (phrase_len - 1) as f64
+    };
+    let wire_cost = (1 + phrase_len) as f64;
+    let net_gain = expected * saving_per_hit - wire_cost;
+    (net_gain > 0.0).then_some(net_gain)
+}
+
+/// Count profitable active symbols and adjacent pair frequencies (`len(a) + len(b) <= PHRASE_LEN_MAX`)
 /// in a single linear pass over `scratch.token_buffer`, returning `active_syms` (distinct bytes
-/// plus active multi-byte symbols).
-fn count_active_and_pairs(scratch: &mut SymbolTrainScratch, distinct_bytes: usize) -> usize {
+/// plus active multi-byte symbols that pass [`multi_byte_net_gain`]).
+fn count_active_and_pairs(scratch: &mut SymbolTrainScratch, stage: &BpeStageParams<'_>) -> usize {
     let token_len = scratch.token_buffer.len();
     let cur_syms = scratch.symbol_slices.len();
     scratch.reset_round_tables(cur_syms);
@@ -1007,9 +1053,20 @@ fn count_active_and_pairs(scratch: &mut SymbolTrainScratch, distinct_bytes: usiz
         scratch.symbol_counts[usize::from(last)] += 1;
     }
 
-    let mut active_syms = distinct_bytes;
-    for &count in &scratch.symbol_counts[distinct_bytes..cur_syms] {
-        if count > 0 {
+    let subsampled = stage.train_scale > SUBSAMPLE_SCALE_THRESHOLD;
+    let mut active_syms = stage.distinct_bytes;
+    for id in stage.distinct_bytes..cur_syms {
+        let count = u64::from(scratch.symbol_counts[id]);
+        if count > 0
+            && multi_byte_net_gain(
+                count,
+                scratch.symbol_slices[id].len(),
+                stage.train_scale,
+                subsampled,
+                stage.is_u12,
+            )
+            .is_some()
+        {
             active_syms += 1;
         }
     }
@@ -1149,24 +1206,9 @@ fn prune_token_bpe_symbols(
             continue;
         }
         let hits = scratch.usage[id];
-        if hits == 0 {
-            continue;
-        }
-        let expected = if subsampled {
-            (hits as f64)
-                + ((hits as f64) - TRAIN_HIT_DISCOUNT).max(0.0) * (stage.train_scale - 1.0)
-        } else {
-            (hits as f64) * stage.train_scale
-        };
-        let saving_per_hit = if stage.is_u12 {
-            ((phrase_len as f64) - U12_CODE_BYTES).max(U12_SAVING_BYTES_PER_HIT_MIN)
-        } else {
-            (phrase_len - 1) as f64
-        };
-        let wire_cost = (1 + phrase_len) as f64;
-        let hits_min = if subsampled { 1 } else { 2 };
-        let net_gain = expected * saving_per_hit - wire_cost;
-        if hits >= hits_min && net_gain > 0.0 {
+        if let Some(net_gain) =
+            multi_byte_net_gain(hits, phrase_len, stage.train_scale, subsampled, stage.is_u12)
+        {
             multis.push((f64_to_usize(net_gain * 100.0), id));
         }
     }
@@ -1393,16 +1435,19 @@ impl<'a> TrainingSplit<'a> {
     }
 }
 
-/// Accumulator building the disjoint train/validation tile split while tracking long rows for
+/// Accumulator building the disjoint train/validation split while tracking long rows for
 /// round-robin top-up.
 struct SampleCollector<'a> {
     split: TrainingSplit<'a>,
-    /// Rows longer than one tile, each with the tile index it was first sampled at.
-    long_rows: Vec<(&'a [u8], u32)>,
-    /// Tiles taken so far (bounded by the sampling budget, as each tile holds a byte or more).
+    /// Rows longer than one tile: `(row, init_tile, to_val)`.
+    long_rows: Vec<(&'a [u8], u32, bool)>,
+    /// Rows (when `row_disjoint`) or tiles (when `!row_disjoint`) taken so far.
     taken: u32,
-    /// Send every `val_stride`-th tile to `validation` (`0` disables validation splitting).
+    /// Send every `val_stride`-th row/tile to `validation` (`0` disables validation splitting).
     val_stride: usize,
+    /// When true, every row is assigned wholly to `train` or wholly to `validation` so
+    /// row-internal repeated patterns never leak across the split.
+    row_disjoint: bool,
 }
 
 impl<'a> SampleCollector<'a> {
@@ -1436,14 +1481,15 @@ impl<'a> SampleCollector<'a> {
     }
 
     /// Record one row's initial bounded (`<= TRAINING_SAMPLE_CHUNK_BYTES_MAX`) tile into `split`,
-    /// remembering long rows for optional round-robin tiling.
+    /// remembering long rows (and their train/validation assignment) for optional round-robin
+    /// tiling.
     #[inline]
     fn take_initial_row_tile(&mut self, row: &'a [u8]) {
         let current_taken = self.taken as usize;
         self.taken += 1;
-        let to_value = self.is_validation_tile(current_taken);
+        let to_val = self.is_validation_tile(current_taken);
         if row.len() <= TRAINING_SAMPLE_CHUNK_BYTES_MAX {
-            self.split.push_slice(row, to_value);
+            self.split.push_slice(row, to_val);
             return;
         }
         let tile_count = row.len() / TRAINING_SAMPLE_CHUNK_BYTES_MAX;
@@ -1452,11 +1498,11 @@ impl<'a> SampleCollector<'a> {
         } else {
             current_taken.wrapping_mul(7) % tile_count
         };
-        self.long_rows.push((row, narrow(init_tile)));
+        self.long_rows.push((row, narrow(init_tile), to_val));
         let start = init_tile * TRAINING_SAMPLE_CHUNK_BYTES_MAX;
         self.split.push_slice(
             &row[start..start + TRAINING_SAMPLE_CHUNK_BYTES_MAX],
-            to_value,
+            to_val,
         );
     }
 
@@ -1464,18 +1510,23 @@ impl<'a> SampleCollector<'a> {
         let mut offset_step = 1usize;
         while self.split.total_bytes() < combined_budget {
             let mut added_any = false;
-            for &(row, init_tile) in &self.long_rows {
+            for &(row, init_tile, row_to_val) in &self.long_rows {
                 let tile_count = row.len() / TRAINING_SAMPLE_CHUNK_BYTES_MAX;
                 if offset_step >= tile_count {
                     continue;
                 }
                 let tile_index = (init_tile as usize + offset_step) % tile_count;
                 let start = tile_index * TRAINING_SAMPLE_CHUNK_BYTES_MAX;
-                let to_value = self.is_validation_tile(self.taken as usize);
-                self.taken += 1;
+                let to_val = if self.row_disjoint {
+                    row_to_val
+                } else {
+                    let tile_to_val = self.is_validation_tile(self.taken as usize);
+                    self.taken += 1;
+                    tile_to_val
+                };
                 self.split.push_slice(
                     &row[start..start + TRAINING_SAMPLE_CHUNK_BYTES_MAX],
-                    to_value,
+                    to_val,
                 );
                 added_any = true;
                 if self.split.total_bytes() >= combined_budget {
@@ -1624,6 +1675,41 @@ fn sample_valid_nonempty_rows<'a, R: RowSource<'a>>(
     }
 }
 
+/// Compute `(validation_budget, val_stride, row_disjoint)` for a training/validation split.
+fn validation_split_plan(
+    scanned_raw: usize,
+    valid_nonempty: usize,
+    projected_raw: usize,
+    train_budget: usize,
+    allow_validation: bool,
+) -> (usize, usize, bool) {
+    let needs_generalization = projected_raw > scanned_raw || scanned_raw > train_budget;
+    let want_val =
+        allow_validation && needs_generalization && (valid_nonempty >= 6 || scanned_raw >= 4 * 1024);
+    let row_disjoint = valid_nonempty >= ROW_DISJOINT_MIN_ROWS;
+    if !want_val {
+        return (0, 0, row_disjoint);
+    }
+    let validation_budget = if scanned_raw <= train_budget {
+        // Input is already smaller than the training budget (e.g. a `sample_scale > 1`
+        // subsample): keep validation compact (~1/12) so `U12` is not starved of training
+        // vocabulary while still gating overfitting on a row-disjoint holdout.
+        (scanned_raw / 12).clamp(2 * 1024, 16 * 1024)
+    } else {
+        (train_budget / 4).clamp(4 * 1024, 16 * 1024)
+    };
+    let combined_budget = train_budget + validation_budget;
+    let stride = coprime_stride((combined_budget / validation_budget).max(4));
+    let val_stride = if row_disjoint && stride > valid_nonempty {
+        // Ensure at least one row is assigned to validation when `valid_nonempty` is small
+        // (e.g. 8..16 long rows where `coprime_stride(17) = 17 > valid_nonempty`).
+        valid_nonempty
+    } else {
+        stride
+    };
+    (validation_budget, val_stride, row_disjoint)
+}
+
 /// Collect a chunk-aware coprime-strided training sample of `train_budget` bytes, plus a strictly
 /// disjoint out-of-sample validation split whenever `allow_validation` is true and training
 /// subsamples the target block.
@@ -1637,21 +1723,15 @@ fn collect_training_and_validation_samples<'a, R: RowSource<'a>, E: RowSource<'a
 ) -> TrainingSplit<'a> {
     let scanned_raw = u64_to_usize(scan.scanned_raw);
     let valid_nonempty = u64_to_usize(scan.valid_nonempty);
-    let needs_generalization = projected_raw > scanned_raw || scanned_raw > train_budget;
-    let want_value =
-        allow_validation && needs_generalization && (valid_nonempty >= 6 || scanned_raw >= 4 * 1024);
-    let validation_budget = if want_value {
-        (train_budget / 4).clamp(4 * 1024, 16 * 1024)
-    } else {
-        0
-    };
+    let (validation_budget, val_stride, row_disjoint) = validation_split_plan(
+        scanned_raw,
+        valid_nonempty,
+        projected_raw,
+        train_budget,
+        allow_validation,
+    );
     let combined_budget = train_budget + validation_budget;
     let hard_capacity = combined_budget + 4096;
-    let val_stride = if want_value {
-        coprime_stride((combined_budget / validation_budget).max(4))
-    } else {
-        0
-    };
 
     assert!(
         valid_nonempty > 0,
@@ -1680,16 +1760,17 @@ fn collect_training_and_validation_samples<'a, R: RowSource<'a>, E: RowSource<'a
         split: TrainingSplit {
             train: Vec::with_capacity(target_items.min(SYMBOLS_MAX) + 16),
             train_bytes: 0,
-            validation: Vec::with_capacity(if want_value {
-                (target_items / val_stride).min(SYMBOLS_MAX) + 16
-            } else {
-                0
-            }),
+            validation: Vec::with_capacity(
+                target_items
+                    .checked_div(val_stride)
+                    .map_or(0, |n| n.min(SYMBOLS_MAX) + 16),
+            ),
             validation_bytes: 0,
         },
         long_rows: Vec::new(),
         taken: 0,
         val_stride,
+        row_disjoint,
     };
     sample_rows_strided(rows, domain, combined_budget, hard_capacity, &mut collector);
 
@@ -2056,6 +2137,163 @@ mod tests {
                 },
             )
             .is_none()
+        );
+    }
+
+    #[test]
+    fn train_validation_split_is_row_disjoint_for_long_rows_and_falls_back_below_eight() {
+        let empty: &[&[u8]] = &[];
+        let make_tagged_long_rows = |row_count: usize, tiles_per_row: usize| -> Vec<Vec<u8>> {
+            (0..row_count)
+                .map(|row_id| {
+                    let mut row = Vec::with_capacity(tiles_per_row * TRAINING_SAMPLE_CHUNK_BYTES_MAX);
+                    for tile in 0..tiles_per_row {
+                        let tag = format!("R{row_id:04}:T{tile:03}:");
+                        row.extend_from_slice(tag.as_bytes());
+                        row.resize(
+                            (tile + 1) * TRAINING_SAMPLE_CHUNK_BYTES_MAX,
+                            b'a' + narrow::<u8, _>((row_id + tile) % 26),
+                        );
+                    }
+                    row
+                })
+                .collect()
+        };
+        let row_id_of = |tile: &[u8]| -> usize {
+            assert_eq!(tile[0], b'R');
+            std::str::from_utf8(&tile[1..5])
+                .expect("ascii row id")
+                .parse()
+                .expect("numeric row id")
+        };
+
+        // 1. 64 long rows (3,072 B each, 12 tiles/row, ~192 KiB total): top-up tiling runs and
+        //    every row lands wholly in train or wholly in validation (zero row leakage).
+        let long_owned = make_tagged_long_rows(64, 12);
+        let long_vec: Vec<&[u8]> = long_owned.iter().map(Vec::as_slice).collect();
+        let long_rows = long_vec.as_slice();
+        let scan = scan_present_bytes(&long_rows, &empty);
+        let raw = u64_to_usize(scan.scanned_raw);
+        let split =
+            collect_training_and_validation_samples(&long_rows, &empty, &scan, raw * 16, 128 * 1024, true);
+        assert!(split.train_bytes > 0 && split.validation_bytes > 0);
+        assert!(
+            split.train.len() + split.validation.len() > long_rows.len(),
+            "top_up_long_row_tiles should emit multiple tiles per row"
+        );
+        let train_rows: HashSet<usize> = split.train.iter().map(|t| row_id_of(t)).collect();
+        let val_rows: HashSet<usize> = split.validation.iter().map(|t| row_id_of(t)).collect();
+        assert!(
+            train_rows.is_disjoint(&val_rows),
+            "train and validation must be strictly row-disjoint when row_count >= {ROW_DISJOINT_MIN_ROWS}"
+        );
+
+        // 2. Small row count >= 8 (10 rows of 32 KiB each) where default `val_stride` (17)
+        //    exceeds `valid_nonempty`: still produces non-empty, strictly row-disjoint validation.
+        let ten_owned = make_tagged_long_rows(10, 128);
+        let ten_vec: Vec<&[u8]> = ten_owned.iter().map(Vec::as_slice).collect();
+        let ten_rows = ten_vec.as_slice();
+        let scan10 = scan_present_bytes(&ten_rows, &empty);
+        let raw10 = u64_to_usize(scan10.scanned_raw);
+        let split10 = collect_training_and_validation_samples(
+            &ten_rows,
+            &empty,
+            &scan10,
+            raw10,
+            256 * 1024,
+            true,
+        );
+        assert!(split10.train_bytes > 0 && split10.validation_bytes > 0);
+        let train10: HashSet<usize> = split10.train.iter().map(|t| row_id_of(t)).collect();
+        let val10: HashSet<usize> = split10.validation.iter().map(|t| row_id_of(t)).collect();
+        assert!(train10.is_disjoint(&val10));
+
+        // 3. Fewer than 8 rows (4 rows of 40 KiB each): falls back to tile-disjoint splitting so
+        //    validation still receives slices with no duplicate tiles across train/validation.
+        let four_owned = make_tagged_long_rows(4, 160);
+        let four_vec: Vec<&[u8]> = four_owned.iter().map(Vec::as_slice).collect();
+        let four_rows = four_vec.as_slice();
+        let scan4 = scan_present_bytes(&four_rows, &empty);
+        let raw4 = u64_to_usize(scan4.scanned_raw);
+        let split4 =
+            collect_training_and_validation_samples(&four_rows, &empty, &scan4, raw4, 96 * 1024, true);
+        assert!(split4.train_bytes > 0 && split4.validation_bytes > 0);
+        let train_tiles: HashSet<&[u8]> = split4.train.iter().copied().collect();
+        let val_tiles: HashSet<&[u8]> = split4.validation.iter().copied().collect();
+        assert!(train_tiles.is_disjoint(&val_tiles));
+    }
+
+    #[test]
+    fn small_subsample_keeps_compact_row_disjoint_validation() {
+        let empty: &[&[u8]] = &[];
+        let small_owned: Vec<Vec<u8>> = (0..1024usize)
+            .map(|i| {
+                format!(
+                    "query-{i:04}-word-{:03}-extra-text-segment-payload-end",
+                    i % 197
+                )
+                .into_bytes()
+            })
+            .collect();
+        let small_vec: Vec<&[u8]> = small_owned.iter().map(Vec::as_slice).collect();
+        let small_rows = small_vec.as_slice();
+        let scan_small = scan_present_bytes(&small_rows, &empty);
+        let raw_small = u64_to_usize(scan_small.scanned_raw);
+        let split_small = collect_training_and_validation_samples(
+            &small_rows,
+            &empty,
+            &scan_small,
+            raw_small * 26,
+            stage_sample_budget(SYMBOLS_MAX, raw_small),
+            true,
+        );
+        assert!(split_small.validation_bytes > 0);
+        assert!(
+            (split_small.train_bytes as usize) * 10 >= raw_small * 9,
+            "expected >= 90% of small subsample in train, got {} / {raw_small}",
+            split_small.train_bytes
+        );
+        let small_train: HashSet<&[u8]> = split_small.train.iter().copied().collect();
+        let small_val: HashSet<&[u8]> = split_small.validation.iter().copied().collect();
+        assert!(small_train.is_disjoint(&small_val));
+    }
+
+    #[test]
+    fn token_bpe_u12_fills_close_to_final_cap_on_high_vocabulary_text() {
+        // Generate rich high-vocabulary text with ~3,600 distinct recurring 8-byte words across a
+        // 64-symbol alphabet so `U8` (256 slots) cannot cover the vocabulary while `U12` (4,096
+        // slots) has ample profitable merges to fill close to `SYMBOLS_MAX` instead of stopping at
+        // ~3,400.
+        let alphabet = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-";
+        let words: Vec<Vec<u8>> = (0..3600usize)
+            .map(|id| {
+                let mut x = (id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xA5A5_5A5A;
+                (0..8)
+                    .map(|_| {
+                        x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
+                        alphabet[((x >> 33) as usize) & 63]
+                    })
+                    .collect()
+            })
+            .collect();
+        let rows_owned: Vec<Vec<u8>> = (0..12_000usize)
+            .map(|i| {
+                (0..6)
+                    .map(|k| words[(i * 7 + k * 593) % words.len()].as_slice())
+                    .collect::<Vec<_>>()
+                    .join(&b'/')
+            })
+            .collect();
+        let rows_vec: Vec<&[u8]> = rows_owned.iter().map(Vec::as_slice).collect();
+        let rows = rows_vec.as_slice();
+        let total_raw: usize = rows.iter().map(|r| r.len()).sum();
+        let (tbl, _enc) =
+            SymbolTable::train_scaled(&rows, total_raw * 4, &CodecConfig::default());
+        assert_eq!(tbl.width(), SymbolWidth::U12);
+        assert!(
+            usize::from(tbl.symbol_count()) >= 3900,
+            "expected U12 TokBPE to fill close to {SYMBOLS_MAX} slots, got {}",
+            tbl.symbol_count()
         );
     }
 }

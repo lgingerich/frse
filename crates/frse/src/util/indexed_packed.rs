@@ -156,6 +156,7 @@ pub(crate) struct IndexedPackedU32<'a> {
 impl<'a> IndexedPackedU32<'a> {
     /// Open an [`IndexedPackedU32`] section in strict `O(1)` time, checking only the mode tag and
     /// directory bounds (for trusted or CRC-verified wire buffers).
+    #[inline(always)]
     pub(crate) fn open_trusted(bytes: &'a [u8], count: u32) -> Result<Self, FrseError> {
         if count == 0 {
             if !bytes.is_empty() {
@@ -374,6 +375,7 @@ impl<'a> IndexedPackedU32<'a> {
     }
 }
 
+#[inline(always)]
 fn open_constant_mode<'a>(bytes: &'a [u8]) -> Result<IndexedMode<'a>, FrseError> {
     if bytes.len() < 5 {
         return Err(FrseError::Truncated {
@@ -391,6 +393,7 @@ fn open_constant_mode<'a>(bytes: &'a [u8]) -> Result<IndexedMode<'a>, FrseError>
     ])))
 }
 
+#[inline(always)]
 fn open_single_group_mode<'a>(
     bytes: &'a [u8],
     count: u32,
@@ -409,6 +412,7 @@ fn open_single_group_mode<'a>(
     Ok(IndexedMode::SingleGroup(&bytes[1..]))
 }
 
+#[inline(always)]
 fn open_indexed_mode<'a>(bytes: &'a [u8], count: u32) -> Result<IndexedMode<'a>, FrseError> {
     if (count as usize) <= PACKED_GROUP_SIZE {
         return Err(FrseError::CorruptBlock {

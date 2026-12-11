@@ -945,7 +945,7 @@ fn estimate_framed_residuals_wire(
 
     // 2. Radix4 (`SkeletonNibble16` / `Nibble16` + optional PFOR exceptions).
     if allow_radix
-        && let Some(wire_estimate) = estimate_framed_residuals_wire_radix4(
+        && let Some((wire_estimate, high_entropy)) = estimate_framed_residuals_wire_radix4(
             residual_rows,
             radix_sample,
             total_sample_bytes,
@@ -953,7 +953,10 @@ fn estimate_framed_residuals_wire(
         )
         && wire_estimate < best_wire
     {
-        return ResidualEstimate::without_symbol(wire_estimate as u64);
+        if high_entropy {
+            return ResidualEstimate::without_symbol(wire_estimate as u64);
+        }
+        best_wire = wire_estimate;
     }
 
     // 3. Radix64 (`Alphabet64` + optional PFOR exceptions).
@@ -1060,23 +1063,29 @@ fn estimate_framed_residuals_wire_symbol_stage(
 }
 
 /// Full-block wire estimate of the sample's `Radix4` residual, or `None` when the sample does
-/// not fit `SkeletonNibble16` / `Nibble16`.
+/// not fit `SkeletonNibble16` / `Nibble16`. Returns `(wire_estimate, high_entropy)`.
 fn estimate_framed_residuals_wire_radix4(
     residual_rows: &[&[u8]],
     radix_sample: &RadixSample<'_>,
     total_sample_bytes: usize,
     scale: f64,
-) -> Option<usize> {
-    let RadixWireCount {
-        meta_bytes,
-        payload_bytes,
-        exception_wire_bytes,
-    } = count_radix4_wire(&residual_rows, radix_sample, total_sample_bytes)?;
-    Some(radix_wire_estimate(
-        meta_bytes as usize,
-        u64_to_usize(payload_bytes),
-        u64_to_usize(exception_wire_bytes),
-        scale,
+) -> Option<(usize, bool)> {
+    let (
+        RadixWireCount {
+            meta_bytes,
+            payload_bytes,
+            exception_wire_bytes,
+        },
+        high_entropy,
+    ) = count_radix4_wire(&residual_rows, radix_sample, total_sample_bytes)?;
+    Some((
+        radix_wire_estimate(
+            meta_bytes as usize,
+            u64_to_usize(payload_bytes),
+            u64_to_usize(exception_wire_bytes),
+            scale,
+        ),
+        high_entropy,
     ))
 }
 

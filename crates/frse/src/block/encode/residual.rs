@@ -140,92 +140,149 @@ fn prepare_radix4<'a, R: RowSource<'a>>(
     Some((candidate, sizes))
 }
 
-/// Try uniform `SkeletonNibble16` or `Nibble16` encoding with optional PFOR sparse exceptions.
-/// Returns `Some(ResidualData)` only when exceptions stay within budget (`<= 6.25%` valid rows
-/// and `<= 10%` raw bytes) and total wire bytes strictly beat `Raw`.
-pub(super) fn try_encode_radix4<'a, R: RowSource<'a>>(
-    rows: &R,
-    sample: &RadixSample<'_>,
-    total_raw_bytes: usize,
-) -> Option<ResidualData> {
-    let (candidate, sizes) = prepare_radix4(rows, sample, total_raw_bytes)?;
-    match candidate {
-        Radix4Candidate::SkeletonNibble16 { alphabet, skeleton } => {
-            let RadixEncoded {
-                byte_offsets,
-                payload,
-                exceptions,
-            } = encode_with_pfor_exceptions(rows, &sizes, |row, sink| {
-                skeleton.try_encode_row(row, &alphabet, sink)
-            })?;
-            let optional_offsets =
-                (exceptions.is_some() || rows.has_nulls()).then_some(byte_offsets);
-            Some(ResidualData::Radix(RadixResidual::SkeletonNibble16(
-                SkeletonResidual {
-                    alphabet,
-                    skeleton,
-                    byte_offsets: optional_offsets,
-                    payload,
-                    exceptions,
-                },
-            )))
-        }
-        Radix4Candidate::Nibble16 {
-            alphabet, all_fit, ..
-        } => {
-            let RadixEncoded {
-                byte_offsets,
-                payload,
-                exceptions,
-            } = encode_with_pfor_exceptions(rows, &sizes, |row, sink| {
-                alphabet.try_encode_row(row, sink)
-            })?;
-            if all_fit {
-                assert!(
-                    exceptions.is_none(),
-                    "an exact full-block Nibble16 alphabet covers every valid row with no exceptions"
-                );
+/// Minimum per-character Shannon entropy (bits/char) for `Nibble16` (fixed 4.0 bits/char) to
+/// take the unconditional fast-path without competing against `Symbol`.
+///
+/// Below this threshold (e.g., base-10 decimals at `log2(10) ≈ 3.32` bits/char or skewed hex
+/// bloom filters at `~0.35` bits/char), `Symbol` phrase coding can beat 4.0 bits/char, so
+/// `Nibble16` is deferred and compared against `Symbol` by exact wire size.
+const NIBBLE16_FAST_PATH_ENTROPY_MIN: f64 = 3.65;
+
+/// Exact per-character Shannon entropy `H = -Σ (c_i / N) * log2(c_i / N)` (bits/char) over the
+/// `<= 16`-symbol alphabet on `sample.rows`.
+fn nibble16_sample_entropy(sample: &RadixSample<'_>, alphabet: &Alphabet16) -> f64 {
+    let inverse = alphabet.inverse();
+    let mut counts = [0u64; 16];
+    let mut total = 0u64;
+    for &row in &sample.rows {
+        for &byte in row {
+            let digit = inverse[usize::from(byte)];
+            if digit < 16 {
+                counts[usize::from(digit)] += 1;
+                total += 1;
             }
-            Some(ResidualData::Radix(RadixResidual::Nibble16(
-                PackedResidual {
-                    alphabet,
-                    byte_offsets,
-                    payload,
-                    exceptions,
-                },
-            )))
         }
     }
+    if total == 0 {
+        return 0.0;
+    }
+    let inv_total = 1.0 / (total as f64);
+    let mut entropy = 0.0f64;
+    for &count in &counts {
+        if count > 0 {
+            let p = (count as f64) * inv_total;
+            entropy -= p * p.log2();
+        }
+    }
+    entropy
+}
+
+/// Encode `rows` as uniform `Nibble16` with a pre-discovered [`Alphabet16`] alphabet.
+fn encode_nibble16_with_alphabet<'a, R: RowSource<'a>>(
+    rows: &R,
+    sizes: &PforSizes,
+    alphabet: Box<Alphabet16>,
+    all_fit: bool,
+) -> Option<ResidualData> {
+    let RadixEncoded {
+        byte_offsets,
+        payload,
+        exceptions,
+    } = encode_with_pfor_exceptions(rows, sizes, |row, sink| alphabet.try_encode_row(row, sink))?;
+    if all_fit {
+        assert!(
+            exceptions.is_none(),
+            "an exact full-block Nibble16 alphabet covers every valid row with no exceptions"
+        );
+    }
+    Some(ResidualData::Radix(RadixResidual::Nibble16(
+        PackedResidual {
+            alphabet,
+            byte_offsets,
+            payload,
+            exceptions,
+        },
+    )))
+}
+
+/// Exact zero-allocation wire-byte check determining whether `Nibble16` with `alphabet` fits
+/// within the PFOR exception budget and strictly beats `sizes.ceiling_bytes`.
+fn nibble16_beats_ceiling<'a, R: RowSource<'a>>(
+    rows: &R,
+    sizes: &PforSizes,
+    alphabet: &Alphabet16,
+) -> bool {
+    count_with_pfor_exceptions(rows, sizes, |row, sink| alphabet.try_encode_row(row, sink))
+        .is_some()
+}
+
+/// Encode `rows` as `SkeletonNibble16` with a pre-discovered alphabet and skeleton template.
+fn encode_skeleton_nibble16<'a, R: RowSource<'a>>(
+    rows: &R,
+    sizes: &PforSizes,
+    alphabet: Box<Alphabet16>,
+    skeleton: Box<crate::codecs::radix::SkeletonTemplate>,
+) -> Option<ResidualData> {
+    let RadixEncoded {
+        byte_offsets,
+        payload,
+        exceptions,
+    } = encode_with_pfor_exceptions(rows, sizes, |row, sink| {
+        skeleton.try_encode_row(row, &alphabet, sink)
+    })?;
+    let optional_offsets = (exceptions.is_some() || rows.has_nulls()).then_some(byte_offsets);
+    Some(ResidualData::Radix(RadixResidual::SkeletonNibble16(
+        SkeletonResidual {
+            alphabet,
+            skeleton,
+            byte_offsets: optional_offsets,
+            payload,
+            exceptions,
+        },
+    )))
 }
 
 /// Count-only counterpart of [`try_encode_radix4`] for MDL sample estimation (zero payload
 /// allocation, sharing the exact same PFOR budget and wire-length logic).
+/// Count the wire bytes of `Radix4` (`SkeletonNibble16` or `Nibble16`) on `rows` without
+/// allocating the payload, returning `(wire_count, high_entropy)` where `high_entropy` is true when
+/// `Radix4` takes the unconditional fast-path without competing against `Symbol`.
 pub(super) fn count_radix4_wire<'a, R: RowSource<'a>>(
     rows: &R,
     sample: &RadixSample<'_>,
     total_raw_bytes: usize,
-) -> Option<RadixWireCount> {
+) -> Option<(RadixWireCount, bool)> {
     let (candidate, sizes) = prepare_radix4(rows, sample, total_raw_bytes)?;
-    let PforCounted {
-        payload_bytes,
-        exception_wire_bytes,
-    } = match candidate {
-        Radix4Candidate::SkeletonNibble16 { alphabet, skeleton } => {
+    let (
+        PforCounted {
+            payload_bytes,
+            exception_wire_bytes,
+        },
+        high_entropy,
+    ) = match candidate {
+        Radix4Candidate::SkeletonNibble16 { alphabet, skeleton } => (
             count_with_pfor_exceptions(rows, &sizes, |row, sink| {
                 skeleton.try_encode_row(row, &alphabet, sink)
-            })?
-        }
+            })?,
+            true,
+        ),
         Radix4Candidate::Nibble16 { alphabet, .. } => {
-            count_with_pfor_exceptions(rows, &sizes, |row, sink| {
+            let high_entropy =
+                nibble16_sample_entropy(sample, &alphabet) >= NIBBLE16_FAST_PATH_ENTROPY_MIN;
+            let counted = count_with_pfor_exceptions(rows, &sizes, |row, sink| {
                 alphabet.try_encode_row(row, sink)
-            })?
+            })?;
+            (counted, high_entropy)
         }
     };
-    Some(RadixWireCount {
-        meta_bytes: narrow(sizes.meta_bytes),
-        payload_bytes,
-        exception_wire_bytes,
-    })
+    Some((
+        RadixWireCount {
+            meta_bytes: narrow(sizes.meta_bytes),
+            payload_bytes,
+            exception_wire_bytes,
+        },
+        high_entropy,
+    ))
 }
 
 /// Check the exact zero-false-negative Radix64 wire floor against `ceiling_bytes`, refine
@@ -311,17 +368,31 @@ pub(super) fn count_radix64_wire<'a, R: RowSource<'a>>(
     })
 }
 
-/// [`encode_fast_residual`] result.
-pub(in crate::block) enum FastResidual {
-    /// Residuals encoded without symbol training (`Empty`, `Radix4`, or high-entropy `Radix64`).
-    Encoded(ResidualData),
-    /// Residuals still to encode, with a `Radix64` candidate to weigh against `Symbol`.
-    Deferred(Option<Radix64Candidate>),
+/// A radix candidate deferred from [`encode_fast_residual`] to compete against `Symbol` by exact
+/// wire size in [`encode_symbol_or_radix64_or_raw`].
+pub(in crate::block) enum DeferredRadix {
+    /// Low-entropy `Nibble16` (`H < NIBBLE16_FAST_PATH_ENTROPY_MIN`) that may lose to `Symbol`.
+    Nibble16 {
+        alphabet: Box<Alphabet16>,
+        all_fit: bool,
+        sizes: PforSizes,
+    },
+    /// Low-entropy `Radix64` that may lose to `Symbol`.
+    Radix64(Radix64Candidate),
 }
 
-/// Encode `residuals` right away when they are empty, fit `Radix4`, or are high-entropy
-/// `Radix64` tokens; otherwise defer to `Symbol` training. Reuses `sample` when provided, or
-/// samples `residuals` on demand.
+/// [`encode_fast_residual`] result.
+pub(in crate::block) enum FastResidual {
+    /// Residuals encoded without symbol training (`Empty`, `SkeletonNibble16`, high-entropy
+    /// `Nibble16`, or high-entropy `Radix64`).
+    Encoded(ResidualData),
+    /// Residuals still to encode, with a deferred radix candidate to weigh against `Symbol`.
+    Deferred(Option<DeferredRadix>),
+}
+
+/// Encode `residuals` right away when they are empty, fit `SkeletonNibble16`, or are high-entropy
+/// `Nibble16` / `Radix64` tokens; otherwise defer to `Symbol` training. Reuses `sample` when
+/// provided, or samples `residuals` on demand.
 pub(in crate::block) fn encode_fast_residual<'a, R: RowSource<'a>>(
     residuals: &R,
     sample: Option<&RadixSample<'_>>,
@@ -338,14 +409,39 @@ pub(in crate::block) fn encode_fast_residual<'a, R: RowSource<'a>>(
             &owned_sample
         }
     };
-    if let Some(radix4_residuals) = try_encode_radix4(residuals, sample, total_residual_bytes) {
-        return FastResidual::Encoded(radix4_residuals);
+    if let Some((candidate, sizes)) = prepare_radix4(residuals, sample, total_residual_bytes) {
+        match candidate {
+            Radix4Candidate::SkeletonNibble16 { alphabet, skeleton } => {
+                if let Some(radix4_residuals) =
+                    encode_skeleton_nibble16(residuals, &sizes, alphabet, skeleton)
+                {
+                    return FastResidual::Encoded(radix4_residuals);
+                }
+            }
+            Radix4Candidate::Nibble16 {
+                alphabet, all_fit, ..
+            } => {
+                if nibble16_sample_entropy(sample, &alphabet) >= NIBBLE16_FAST_PATH_ENTROPY_MIN {
+                    if let Some(radix4_residuals) =
+                        encode_nibble16_with_alphabet(residuals, &sizes, alphabet, all_fit)
+                    {
+                        return FastResidual::Encoded(radix4_residuals);
+                    }
+                } else {
+                    return FastResidual::Deferred(Some(DeferredRadix::Nibble16 {
+                        alphabet,
+                        all_fit,
+                        sizes,
+                    }));
+                }
+            }
+        }
     }
     let Some(candidate) = discover_radix64_sample(sample) else {
         return FastResidual::Deferred(None);
     };
     if !candidate.high_entropy {
-        return FastResidual::Deferred(Some(candidate));
+        return FastResidual::Deferred(Some(DeferredRadix::Radix64(candidate)));
     }
     match try_encode_radix64(
         residuals,
@@ -367,13 +463,75 @@ pub(in crate::block) enum ResidualFraming {
     Prefixed,
 }
 
+/// Try a deferred `Nibble16` or `Radix64` candidate against `ceiling` (the best `Symbol` wire
+/// size, or `total_residual_bytes` when `best_symbol` is `None`), dropping `best_symbol` before
+/// allocating the winning radix buffers so both payloads are never live simultaneously.
+fn try_encode_deferred_radix<'a, R: RowSource<'a>>(
+    residuals: &R,
+    total_residual_bytes: usize,
+    ceiling: usize,
+    deferred_radix: DeferredRadix,
+    best_symbol: &mut Option<(usize, ResidualData)>,
+    config: &CodecConfig,
+) -> Option<ResidualData> {
+    match deferred_radix {
+        DeferredRadix::Nibble16 {
+            alphabet,
+            all_fit,
+            mut sizes,
+        } => {
+            // Exact zero-false-negative lower bound on Nibble16 wire cost: every covered row of
+            // length L packs to `ceil(L/2) >= L/2` bytes, every exception stores raw
+            // `L >= ceil(L/2)` bytes plus id/offset overhead, and
+            // `sum(ceil(L_i/2)) >= floor(sum(L_i) / 2)`.
+            let meta_bytes = config.amortize_fixed_bytes(Alphabet16::WIRE_LEN);
+            if (total_residual_bytes / 2) + meta_bytes >= ceiling {
+                return None;
+            }
+            sizes.meta_bytes = narrow(meta_bytes);
+            sizes.ceiling_bytes = narrow(ceiling);
+            if best_symbol.is_none() {
+                return encode_nibble16_with_alphabet(residuals, &sizes, alphabet, all_fit);
+            }
+            if nibble16_beats_ceiling(residuals, &sizes, &alphabet) {
+                *best_symbol = None;
+                return Some(
+                    encode_nibble16_with_alphabet(residuals, &sizes, alphabet, all_fit).expect(
+                        "nibble16_beats_ceiling computes the exact size encode_with_pfor_exceptions checks",
+                    ),
+                );
+            }
+            None
+        }
+        DeferredRadix::Radix64(candidate) => {
+            // Exact zero-false-negative lower bound on Radix64 wire cost: every covered row of
+            // length L packs to `ceil(6L/8) >= 6L/8` bytes, every exception stores raw
+            // `L >= ceil(6L/8)` bytes plus id/offset overhead, and
+            // `sum(ceil(6L_i/8)) >= floor(6 * sum(L_i) / 8)`. Skipping here avoids two full-block
+            // scans when `Symbol` already beat Radix64's mathematical floor.
+            let (alphabet, sizes) =
+                prepare_radix64(residuals, total_residual_bytes, ceiling, candidate)?;
+            if best_symbol.is_none() {
+                return encode_radix64_with_alphabet(residuals, &sizes, alphabet);
+            }
+            if radix64_beats_ceiling(residuals, &sizes, &alphabet) {
+                *best_symbol = None;
+                return Some(encode_radix64_with_alphabet(residuals, &sizes, alphabet).expect(
+                    "radix64_beats_ceiling computes the exact size encode_with_pfor_exceptions checks",
+                ));
+            }
+            None
+        }
+    }
+}
+
 /// MDL residual selector across `Symbol` (with `choice`, whose table costs
-/// `choice.wire_overhead()` on the wire), deferred `Radix64`, and `Raw`.
+/// `choice.wire_overhead()` on the wire), deferred `Nibble16` / `Radix64`, and `Raw`.
 pub(in crate::block) fn encode_symbol_or_radix64_or_raw<'a, R: RowSource<'a>>(
     residuals: &R,
     total_residual_bytes: usize,
     choice: &SymbolChoice,
-    radix64_candidate: Option<Radix64Candidate>,
+    deferred_radix: Option<DeferredRadix>,
     framing: ResidualFraming,
     config: &CodecConfig,
 ) -> ResidualData {
@@ -405,27 +563,17 @@ pub(in crate::block) fn encode_symbol_or_radix64_or_raw<'a, R: RowSource<'a>>(
         .as_ref()
         .map_or(total_residual_bytes, |(symbol_wire, _)| *symbol_wire);
     assert!(ceiling <= total_residual_bytes, "a kept Symbol beats Raw");
-    // Exact zero-false-negative lower bound on Radix64 wire cost: every covered row of length L
-    // packs to `ceil(6L/8) >= 6L/8` bytes, every exception stores raw `L >= ceil(6L/8)` bytes plus
-    // id/offset overhead, and `sum(ceil(6L_i/8)) >= floor(6 * sum(L_i) / 8)`. Skipping here avoids
-    // two full-block scans when `Symbol` already beat Radix64's mathematical floor.
-    if let Some(candidate) = radix64_candidate
-        && let Some((alphabet, sizes)) =
-            prepare_radix64(residuals, total_residual_bytes, ceiling, candidate)
+    if let Some(deferred) = deferred_radix
+        && let Some(radix) = try_encode_deferred_radix(
+            residuals,
+            total_residual_bytes,
+            ceiling,
+            deferred,
+            &mut best_symbol,
+            config,
+        )
     {
-        // Check exact Radix64 wire cost with zero allocations so we can drop `best_symbol` BEFORE
-        // allocating the winning Radix64 buffers (avoiding holding both payloads simultaneously).
-        if best_symbol.is_none() {
-            // No `Symbol` payload is live to drop first, so encode `Radix64` directly in one pass.
-            if let Some(radix64) = encode_radix64_with_alphabet(residuals, &sizes, alphabet) {
-                return radix64;
-            }
-        } else if radix64_beats_ceiling(residuals, &sizes, &alphabet) {
-            drop(best_symbol);
-            return encode_radix64_with_alphabet(residuals, &sizes, alphabet).expect(
-                "radix64_beats_ceiling computes the exact size encode_with_pfor_exceptions checks",
-            );
-        }
+        return radix;
     }
 
     if let Some((_, symbol_residuals)) = best_symbol {
@@ -572,5 +720,140 @@ mod tests {
         over[0] = b"!";
         over[1] = b"@";
         assert_beats_ceiling_agrees(&over, None, &alphabet, &[0, Alphabet64::WIRE_LEN, 100_000]);
+    }
+
+    fn splitmix64(state: &mut u64) -> u64 {
+        *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = *state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn assert_roundtrip(refs: &[&[u8]], wire: &[u8]) {
+        let page = crate::FrsePage::open(wire, &crate::DecodeOptions::new()).expect("valid page");
+        let (mut bytes, mut offsets) = (Vec::new(), Vec::new());
+        page.decode().all(&mut bytes, &mut offsets);
+        assert_eq!(offsets.len(), refs.len() + 1);
+        for (i, &expected) in refs.iter().enumerate() {
+            assert_eq!(&bytes[offsets[i] as usize..offsets[i + 1] as usize], expected);
+        }
+    }
+
+    #[test]
+    fn nibble16_entropy_gate_keeps_uniform_hex_on_fast_path() {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut rng = 0x1234_5678_9ABC_DEF0u64;
+        let rows: Vec<Vec<u8>> = (0..512)
+            .map(|_| {
+                (0..64)
+                    .map(|_| HEX[(splitmix64(&mut rng) & 0x0F) as usize])
+                    .collect()
+            })
+            .collect();
+        let refs: Vec<&[u8]> = rows.iter().map(Vec::as_slice).collect();
+        let src = SliceRows::new(&refs, None).expect("valid rows");
+        let total_raw: usize = refs.iter().map(|r| r.len()).sum();
+
+        let sample = RadixSample::from_source(&src);
+        let alphabet = Alphabet16::from_digit_bytes(*HEX);
+        let entropy = nibble16_sample_entropy(&sample, &alphabet);
+        assert!(
+            entropy >= NIBBLE16_FAST_PATH_ENTROPY_MIN,
+            "uniform hex entropy {entropy:.3} should be >= {NIBBLE16_FAST_PATH_ENTROPY_MIN}"
+        );
+        assert!(matches!(
+            encode_fast_residual(&src, Some(&sample), total_raw),
+            FastResidual::Encoded(ResidualData::Radix(RadixResidual::Nibble16(_)))
+        ));
+
+        let buf = crate::FrseCodec::default().encode(&refs).expect("encode");
+        assert_eq!(buf.as_page().residual_mode(), crate::ResidualMode::Nibble16);
+        assert_roundtrip(&refs, buf.as_bytes());
+    }
+
+    #[test]
+    fn nibble16_entropy_gate_lets_symbol_beat_nibble16_on_base10_decimals() {
+        const DIGITS: &[u8; 10] = b"0123456789";
+        let mut rng = 0xDEAD_BEEF_CAFE_BABEu64;
+        let rows: Vec<Vec<u8>> = (0..1024)
+            .map(|_| {
+                (0..76)
+                    .map(|_| DIGITS[(splitmix64(&mut rng) % 10) as usize])
+                    .collect()
+            })
+            .collect();
+        let refs: Vec<&[u8]> = rows.iter().map(Vec::as_slice).collect();
+        let src = SliceRows::new(&refs, None).expect("valid rows");
+        let total_raw: usize = refs.iter().map(|r| r.len()).sum();
+
+        let sample = RadixSample::from_source(&src);
+        let mut digit_bytes = [0u8; 16];
+        digit_bytes[..10].copy_from_slice(DIGITS);
+        let alphabet = Alphabet16::from_digit_bytes(digit_bytes);
+        let entropy = nibble16_sample_entropy(&sample, &alphabet);
+        assert!(
+            entropy < NIBBLE16_FAST_PATH_ENTROPY_MIN,
+            "base-10 decimal entropy {entropy:.3} should be < {NIBBLE16_FAST_PATH_ENTROPY_MIN}"
+        );
+        assert!(matches!(
+            encode_fast_residual(&src, Some(&sample), total_raw),
+            FastResidual::Deferred(Some(DeferredRadix::Nibble16 { .. }))
+        ));
+
+        let buf = crate::FrseCodec::default().encode(&refs).expect("encode");
+        assert_eq!(buf.as_page().residual_mode(), crate::ResidualMode::Symbol);
+        let nibble16_payload_floor = total_raw / 2 + Alphabet16::WIRE_LEN;
+        assert!(
+            buf.compressed_bytes() < nibble16_payload_floor,
+            "Symbol wire ({}) should beat Nibble16 floor ({nibble16_payload_floor})",
+            buf.compressed_bytes()
+        );
+        assert_roundtrip(&refs, buf.as_bytes());
+    }
+
+    #[test]
+    fn nibble16_entropy_gate_lets_symbol_beat_nibble16_on_skewed_hex_bloom_filters() {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut rng = 0xFEED_FACE_1234_5678u64;
+        let rows: Vec<Vec<u8>> = (0..128)
+            .map(|_| {
+                (0..512)
+                    .map(|_| {
+                        let r = splitmix64(&mut rng);
+                        if (r % 100) < 95 {
+                            b'0'
+                        } else {
+                            HEX[1 + ((r >> 8) as usize % 15)]
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        let refs: Vec<&[u8]> = rows.iter().map(Vec::as_slice).collect();
+        let src = SliceRows::new(&refs, None).expect("valid rows");
+        let total_raw: usize = refs.iter().map(|r| r.len()).sum();
+
+        let sample = RadixSample::from_source(&src);
+        let alphabet = Alphabet16::from_digit_bytes(*HEX);
+        let entropy = nibble16_sample_entropy(&sample, &alphabet);
+        assert!(
+            entropy < 1.0,
+            "95%-zero hex bloom entropy {entropy:.3} should be well below 1.0"
+        );
+        assert!(matches!(
+            encode_fast_residual(&src, Some(&sample), total_raw),
+            FastResidual::Deferred(Some(DeferredRadix::Nibble16 { .. }))
+        ));
+
+        let buf = crate::FrseCodec::default().encode(&refs).expect("encode");
+        assert_eq!(buf.as_page().residual_mode(), crate::ResidualMode::Symbol);
+        let nibble16_payload_floor = total_raw / 2 + Alphabet16::WIRE_LEN;
+        assert!(
+            buf.compressed_bytes() * 2 < nibble16_payload_floor,
+            "Symbol wire ({}) should be less than half of Nibble16 floor ({nibble16_payload_floor})",
+            buf.compressed_bytes()
+        );
+        assert_roundtrip(&refs, buf.as_bytes());
     }
 }
