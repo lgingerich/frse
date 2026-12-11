@@ -27,6 +27,17 @@ use crate::util::{f64_to_usize, narrow, u64_to_usize};
 
 /// Minimum training sample budget (capped by available scanned raw bytes).
 const MIN_SAMPLE_BUDGET: usize = 4096;
+/// Exact bigram sample size for the 8 KiB L1d incompressible-binary fast-reject.
+///
+/// Over `16_384` bigrams drawn from uniform 256-byte binary, `E[distinct] = 65536 * (1 - (1 - 1/65536)^16384) ≈ 14_496 ± 38`.
+/// Even a 3,000-token random 16-byte binary vocabulary yields `≈ 12_850` distinct bigrams (`43σ`
+/// lower), so `14_100` separates incompressible binary from structured binary vocabularies with
+/// negligible false-reject probability.
+const INCOMPRESSIBLE_BIGRAMS_TARGET: usize = 16_384;
+/// Minimum byte unigram Shannon entropy (bits/byte) required for incompressible fast-reject.
+const INCOMPRESSIBLE_H0_MIN: f64 = 7.85;
+/// Minimum distinct bigrams out of `INCOMPRESSIBLE_BIGRAMS_TARGET` required for fast-reject.
+const INCOMPRESSIBLE_DISTINCT_BIGRAMS_MIN: usize = 14_100;
 
 // `P_12_min` below divides `total_raw_bytes` by 16 because no phrase exceeds `PHRASE_LEN_MAX`.
 const _: () = assert!(PHRASE_LEN_MAX as u64 == 16);
@@ -335,6 +346,93 @@ fn run_training_and_select<'a, R: RowSource<'a>, E: RowSource<'a>, T>(
     ))
 }
 
+/// Golden-ratio step coprime to `n` (`n >= 1`) so visiting `(k * step) % n` covers `0..n`
+/// uniformly across start, middle, and end.
+const fn golden_coprime_step(n: usize) -> usize {
+    let mut step = ((n as u64).wrapping_mul(2_654_435_761) >> 32) as usize;
+    if step == 0 {
+        step = 1;
+    }
+    while {
+        let (mut a, mut b) = (step, n);
+        while b != 0 {
+            let r = a % b;
+            a = b;
+            b = r;
+        }
+        a != 1
+    } {
+        step = (step + 1) % n;
+        if step == 0 {
+            step = 1;
+        }
+    }
+    step
+}
+
+/// 8 KiB L1d-resident exact bigram + unigram entropy check that fast-rejects incompressible
+/// 256-byte binary (random/encrypted/compressed) before running 10–14 rounds of `U12` TokBPE.
+///
+/// Steps across `samples` with [`golden_coprime_step`] so start, middle, end, and `extra` slices
+/// are all represented (immune to distribution-shift blocks with a random prefix).
+fn is_incompressible_binary(samples: &[&[u8]]) -> bool {
+    if samples.is_empty() {
+        return false;
+    }
+    let n = samples.len();
+    let step = golden_coprime_step(n);
+
+    let mut bigram_bits = [0u64; 1024];
+    let mut byte_counts = [0u32; 256];
+    let mut bigrams_seen = 0usize;
+    let mut bytes_seen = 0usize;
+    let mut distinct_bigrams = 0usize;
+    let mut idx = 0usize;
+    'outer: for _ in 0..n {
+        let row = samples[idx];
+        idx += step;
+        if idx >= n {
+            idx -= n;
+        }
+        if row.len() < 2 {
+            continue;
+        }
+        let mut prev = row[0];
+        byte_counts[usize::from(prev)] += 1;
+        bytes_seen += 1;
+        for &next in &row[1..] {
+            byte_counts[usize::from(next)] += 1;
+            bytes_seen += 1;
+            let pair = (usize::from(prev) << 8) | usize::from(next);
+            let bit = 1u64 << (pair & 63);
+            let word = &mut bigram_bits[pair >> 6];
+            if (*word & bit) == 0 {
+                *word |= bit;
+                distinct_bigrams += 1;
+            }
+            prev = next;
+            bigrams_seen += 1;
+            if bigrams_seen == INCOMPRESSIBLE_BIGRAMS_TARGET {
+                break 'outer;
+            }
+        }
+    }
+    if bigrams_seen < INCOMPRESSIBLE_BIGRAMS_TARGET
+        || distinct_bigrams <= INCOMPRESSIBLE_DISTINCT_BIGRAMS_MIN
+    {
+        return false;
+    }
+    let inv_total = 1.0 / (bytes_seen as f64);
+    let mut h0 = 0.0f64;
+    for &count in &byte_counts {
+        if count > 0 {
+            let p = f64::from(count) * inv_total;
+            h0 -= p * p.log2();
+        }
+    }
+    h0 > INCOMPRESSIBLE_H0_MIN
+}
+
 fn train_and_select_winner<'a, R: RowSource<'a>, E: RowSource<'a>>(
     bpe: &mut BpeWorkspace,
     short2: &mut Short2Scratch,
@@ -364,6 +462,9 @@ fn train_and_select_winner<'a, R: RowSource<'a>, E: RowSource<'a>>(
             u12_budget,
             true,
         );
+        if is_incompressible_binary(&split.train) {
+            return WinningCandidate::U8;
+        }
         return run_u12_and_select(bpe, short2, &split, scan.present, schedule);
     }
 
@@ -481,16 +582,47 @@ fn evaluate_candidate(
     eval_scale: f64,
 ) -> u64 {
     bpe.ensure_loaded(candidate, short2);
-    let table = match candidate {
-        LoadedCandidate::U8 => &bpe.u8_stash,
-        LoadedCandidate::U12 => &bpe.active,
+    let mut eval_tokens = 0usize;
+    let table_wire = match candidate {
+        LoadedCandidate::U8 => {
+            for &row in eval_samples {
+                eval_tokens += count_tokens_with(
+                    &bpe.index,
+                    short2,
+                    row,
+                    &bpe.u8_stash.bytes,
+                    &bpe.loaded_single,
+                );
+            }
+            bpe.u8_stash.wire_len() as u64
+        }
+        LoadedCandidate::U12 => {
+            if !eval_samples.is_empty() {
+                // Record greedy hit counts during evaluation for free so `build_final_table`
+                // packs hot greedy phrases into the first cache lines of `table16`/`lens_pad`.
+                bpe.active.usage.fill(0);
+                for &row in eval_samples {
+                    bpe.index.for_each_match(
+                        row,
+                        bpe.active.bytes.as_slice(),
+                        &bpe.loaded_single,
+                        short2.lut(),
+                        |code| {
+                            assert_ne!(
+                                code,
+                                u16::MAX,
+                                "every byte in probed input has a single-byte fallback"
+                            );
+                            bpe.active.usage[usize::from(code)] += 1;
+                            eval_tokens += 1;
+                        },
+                    );
+                }
+            }
+            bpe.active.wire_len() as u64
+        }
         LoadedCandidate::None => unreachable!(),
     };
-    let mut eval_tokens = 0usize;
-    for &row in eval_samples {
-        eval_tokens += count_tokens_with(&bpe.index, short2, row, &table.bytes, &bpe.loaded_single);
-    }
-    let table_wire = table.wire_len() as u64;
     let payload_eval_bytes = match candidate {
         LoadedCandidate::U8 => eval_tokens as u64,
         LoadedCandidate::U12 => (eval_tokens as u64 * 3).div_ceil(2),
@@ -520,14 +652,48 @@ fn count_tokens_with(
     tokens
 }
 
+/// Exact wire-size probe for a single-byte-only `U8` table (1 token == 1 raw byte), avoiding
+/// `PhraseIndex` / `short2` setup entirely.
+fn measure_single_byte_probe_targets(
+    table_wire_len: usize,
+    targets: SymbolProbeTargets<'_>,
+) -> SymbolProbeResult {
+    let (residual_token_offsets, residual_payload_bytes) = if targets.rows.is_empty() {
+        (Vec::new(), 0u64)
+    } else {
+        let mut token_offsets = Vec::with_capacity(targets.rows.len() + 1);
+        let mut total_bytes = 0usize;
+        for &row in targets.rows {
+            token_offsets.push(narrow(total_bytes));
+            total_bytes += row.len();
+        }
+        token_offsets.push(narrow(total_bytes));
+        (token_offsets, total_bytes as u64)
+    };
+    let anchor_payload_bytes: u64 = targets
+        .anchor_slices
+        .iter()
+        .map(|slice| slice.len() as u64)
+        .sum();
+    SymbolProbeResult {
+        table_wire_len: narrow(table_wire_len),
+        residual_payload_bytes,
+        residual_token_offsets,
+        anchor_payload_bytes,
+    }
+}
+
 /// Measure exact wire sizes for `targets` directly in `bpe` + `short2`, skipping `PhraseIndex`
-/// rebuild when the winning candidate is already loaded.
+/// rebuild when the winning candidate is already loaded or has only single-byte phrases.
 fn measure_probe_targets(
     bpe: &mut BpeWorkspace,
     short2: &mut Short2Scratch,
     winner: WinningCandidate,
     targets: SymbolProbeTargets<'_>,
 ) -> SymbolProbeResult {
+    if winner == WinningCandidate::U8 && bpe.u8_stash.all_single_byte() {
+        return measure_single_byte_probe_targets(bpe.u8_stash.wire_len(), targets);
+    }
     let (candidate, winning_width) = match winner {
         WinningCandidate::U8 => (LoadedCandidate::U8, SymbolWidth::U8),
         WinningCandidate::U12 => (LoadedCandidate::U12, SymbolWidth::U12),
@@ -1247,5 +1413,104 @@ mod tests {
             "1 NULL in 10,000 rows must stay O(sample), but touched {} rows",
             src.2.get()
         );
+    }
+
+    fn splitmix64(state: &mut u64) -> u64 {
+        *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = *state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn make_random_binary_vocab_rows(vocab_size: usize, seed: u64, skewed: bool) -> Vec<Vec<u8>> {
+        let mut vrng = seed;
+        let vocab: Vec<[u8; 16]> = (0..vocab_size)
+            .map(|_| {
+                let mut tok = [0u8; 16];
+                for b in &mut tok {
+                    *b = (splitmix64(&mut vrng) >> 56) as u8;
+                }
+                tok
+            })
+            .collect();
+        (0..8_192usize)
+            .map(|_| {
+                let mut row = Vec::with_capacity(64);
+                for _ in 0..4usize {
+                    let u = u64_to_usize(splitmix64(&mut vrng)) % vocab_size;
+                    let tok_idx = if skewed { (u * u) / vocab_size } else { u };
+                    row.extend_from_slice(&vocab[tok_idx]);
+                }
+                row
+            })
+            .collect()
+    }
+
+    #[test]
+    fn incompressible_fast_reject_skips_u12_on_random_binary_but_keeps_3k_vocab() {
+        // 1. Pure random 256-byte binary must fast-reject U12 and encode as Raw.
+        let mut rng = 0xCAFE_BABE_1234_5678u64;
+        let random_owned: Vec<Vec<u8>> = (0..1024usize)
+            .map(|_| {
+                (0..64)
+                    .map(|_| (splitmix64(&mut rng) >> 56) as u8)
+                    .collect()
+            })
+            .collect();
+        let random_refs: Vec<&[u8]> = random_owned.iter().map(Vec::as_slice).collect();
+        assert!(is_incompressible_binary(&random_refs));
+        let mut scratch = EncodeScratch::default();
+        let random_raw: usize = random_refs.iter().map(|r| r.len()).sum();
+        let (random_tbl, _) = SymbolTable::train_scaled(
+            &random_refs.as_slice(),
+            random_raw,
+            &CodecConfig::default(),
+            &mut scratch,
+        );
+        assert_eq!(random_tbl.width(), SymbolWidth::U8);
+        assert!(!random_tbl.has_multi_byte_phrases());
+        let buf = crate::FrseCodec::default()
+            .encode(&random_refs)
+            .expect("encode random binary");
+        assert_eq!(buf.as_page().residual_mode(), crate::ResidualMode::Raw);
+
+        // 2. 1,000- and 3,000-token uniform random 16-byte binary vocabularies must pass the
+        //    8 KiB bigram gate (`distinct_bigrams <= 14_100`), and 1,000-token trains U12.
+        for vocab_size in [1_000usize, 3_000usize] {
+            let owned = make_random_binary_vocab_rows(
+                vocab_size,
+                0x1357_9BDF_2468_ACE0u64 ^ (vocab_size as u64),
+                false,
+            );
+            let refs: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
+            assert!(!is_incompressible_binary(&refs));
+            if vocab_size == 1_000 {
+                let raw: usize = refs.iter().map(|r| r.len()).sum();
+                let (tbl, _) = SymbolTable::train_scaled(
+                    &refs.as_slice(),
+                    raw,
+                    &CodecConfig::default(),
+                    &mut scratch,
+                );
+                assert_eq!(tbl.width(), SymbolWidth::U12);
+                assert!(tbl.has_multi_byte_phrases());
+            }
+        }
+
+        // 3. A 3,000-token skewed random 16-byte binary vocabulary (all 256 bytes present) must
+        //    both pass the bigram gate and train U12.
+        let skewed_owned = make_random_binary_vocab_rows(3_000, 0x2468_ACE0_1357_9BDFu64, true);
+        let skewed_refs: Vec<&[u8]> = skewed_owned.iter().map(Vec::as_slice).collect();
+        assert!(!is_incompressible_binary(&skewed_refs));
+        let skewed_raw: usize = skewed_refs.iter().map(|r| r.len()).sum();
+        let (skewed_tbl, _) = SymbolTable::train_scaled(
+            &skewed_refs.as_slice(),
+            skewed_raw * 4,
+            &CodecConfig::default(),
+            &mut scratch,
+        );
+        assert_eq!(skewed_tbl.width(), SymbolWidth::U12);
+        assert!(skewed_tbl.has_multi_byte_phrases());
     }
 }

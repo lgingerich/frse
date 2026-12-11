@@ -543,7 +543,8 @@ pub(in crate::block) fn encode_symbol_or_radix64_or_raw<'a, R: RowSource<'a>>(
         total_residual_bytes,
     );
     let mut best_symbol: Option<(usize, ResidualData)> = None;
-    if !encoder.is_empty() {
+    // An empty or single-byte-only symbol table can never shrink raw bytes.
+    if symbol_table.has_multi_byte_phrases() {
         let mut token_offsets = Vec::with_capacity(residuals.len() + 1);
         let mut payload = Vec::with_capacity(total_residual_bytes / 2 + 64);
         encoder.encode_rows_uniform(

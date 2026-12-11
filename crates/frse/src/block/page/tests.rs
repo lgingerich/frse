@@ -1461,6 +1461,12 @@ fn build_prefix_dict_nfa_fixture() -> (Vec<String>, Vec<u8>) {
         "http://alpha.beta.io/ab",
         "https://blog.example.com/posts/",
         "https://media.example.org/videos/",
+        "https://analytics-us-east-1.cloud.internal/v4/telemetry/events/ingest/cluster-alpha-09/shard-north-east/batch-stream/",
+        "https://warehouse-eu-west-2.storage.internal/v3/lakehouse/partitions/delta-table-42/snapshot-west-eu/compaction-run/",
+        "https://billing-ap-south-1.finance.internal/v2/invoices/reconciliation/ledger-entry-88/settlement-south/quarterly-tax/",
+        "https://identity-us-west-2.security.internal/v5/oauth2/sessions/audit/principal-key-71/revocation-west/token-refresh/",
+        "https://search-eu-central-1.discovery.internal/v1/shards/documents/inverted-index-53/ranking-central/query-rewrite/",
+        "https://messaging-ap-northeast-1.realtime.internal/v6/channels/dispatch/fanout-broker-17/delivery-tokyo/ack-pipeline/",
     ];
     let mut storage: Vec<String> = Vec::with_capacity(512);
     let mut validity = vec![0u8; 512 / 8];

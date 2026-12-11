@@ -82,6 +82,12 @@ impl CandidateTable {
         4 + self.spans.len() + self.bytes.len()
     }
 
+    /// `true` when every phrase in `self` is a 1-byte fallback (zero multi-byte phrases).
+    #[inline]
+    pub(super) fn all_single_byte(&self) -> bool {
+        self.bytes.len() == self.spans.len()
+    }
+
     /// Copy the phrases indexed by `selected` from `src` into `self` (replacing `self`).
     pub(super) fn copy_selected_from(&mut self, src: &Self, selected: &[usize]) {
         self.clear();

@@ -51,7 +51,11 @@ impl SymbolEncoder {
         let symbol_count = usize::from(symbol_table.symbol_count);
         let mut single = [u16::MAX; 256];
         let mut covered_mask = [0u64; 4];
-        let mut short2_entries: Vec<(u16, u16)> = Vec::with_capacity(symbol_count.min(512));
+        let mut short2_entries: Vec<(u16, u16)> = if symbol_table.has_multi_byte_phrases() {
+            Vec::with_capacity(symbol_count.min(512))
+        } else {
+            Vec::new()
+        };
 
         for symbol_id in 0..symbol_table.symbol_count {
             let len = symbol_table.lens_pad[usize::from(symbol_id)];
@@ -71,25 +75,33 @@ impl SymbolEncoder {
             }
         }
 
-        // About two 4-way buckets per phrase for small and medium tables and one for the largest,
-        // which keeps most phrases in their home bucket. Lookups stay lossless at any size
-        // (full buckets spill to `overflow`), so this only trades memory for probe length.
-        let bucket_count: usize = if symbol_table.symbol_count <= 256 {
-            512
-        } else if symbol_table.symbol_count <= 1024 {
-            2048
+        // Skip allocating and populating `PhraseIndex` when no 3+-byte phrases exist (including
+        // single-byte-only tables from the incompressible binary fast-reject).
+        let index = if symbol_table.len_max <= 2 {
+            PhraseIndex::empty()
         } else {
-            SYMBOLS_MAX
+            // About two 4-way buckets per phrase for small and medium tables and one for the
+            // largest, which keeps most phrases in their home bucket. Lookups stay lossless at
+            // any size (full buckets spill to `overflow`), so this only trades memory for probe
+            // length.
+            let bucket_count: usize = if symbol_table.symbol_count <= 256 {
+                512
+            } else if symbol_table.symbol_count <= 1024 {
+                2048
+            } else {
+                SYMBOLS_MAX
+            };
+            let mut index = PhraseIndex::with_buckets(bucket_count);
+            let mut build_scratch = IndexBuildScratch::with_capacity(symbol_count);
+            index.rebuild_from_phrases(
+                &mut build_scratch,
+                None,
+                (0..symbol_table.symbol_count)
+                    .map(|code| (code, 0u32, symbol_table.phrase(usize::from(code)))),
+                symbol_table.table16.as_slice(),
+            );
+            index
         };
-        let mut index = PhraseIndex::with_buckets(bucket_count);
-        let mut build_scratch = IndexBuildScratch::with_capacity(symbol_count);
-        index.rebuild_from_phrases(
-            &mut build_scratch,
-            None,
-            (0..symbol_table.symbol_count)
-                .map(|code| (code, 0u32, symbol_table.phrase(usize::from(code)))),
-            symbol_table.table16.as_slice(),
-        );
         Self {
             symbol_table,
             single,

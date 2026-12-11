@@ -768,15 +768,16 @@ mod tests {
         const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
         let no_wd = FrseCodec::with_config(CodecConfig::default().with_whole_dictionary(false));
 
-        let mut stride8_rows: Vec<Vec<u8>> = (0..512)
+        let mut stride8_rows: Vec<Vec<u8>> = (0..512u32)
             .map(|i| {
                 let mut tail = [0u8; 16];
                 for b in &mut tail {
                     *b = b"0123456789abcdef"[((lcg_next(rng) >> 60) as usize) & 15];
                 }
+                let g = i / 8;
+                let h = g.wrapping_mul(0x9e37_79b9);
                 format!(
-                    "/var/lib/warehouse/partition_{:05}/segment_2026_04_11/{}",
-                    i / 8,
+                    "/var/lib/warehouse/tenant-{g:04}-org-{h:08x}/segment-2026-{g:04}/{}",
                     std::str::from_utf8(&tail).expect("ascii")
                 )
                 .into_bytes()

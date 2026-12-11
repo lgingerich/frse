@@ -532,7 +532,7 @@ fn select_whole_dict_symbol_candidate(
 
     if let Ok(flat_rows) = FlatRows::new_at(anchor_data, anchor_offsets, None, 0) {
         let (sym_table, sym_encoder) = select_symbol_table(&flat_rows, &empty, config, scratch);
-        if !sym_encoder.is_empty() {
+        if !sym_encoder.is_empty() && sym_table.has_multi_byte_phrases() {
             let mut tok_offsets = Vec::with_capacity(distinct + 1);
             let mut sym_stream = Vec::new();
             sym_encoder.encode_rows_uniform(
@@ -554,7 +554,7 @@ fn select_whole_dict_symbol_candidate(
         && let Ok(fc_rows) = FlatRows::new_at(fc_payload, fc_group_offsets, None, 0)
     {
         let (fc_table, fc_encoder) = select_symbol_table(&fc_rows, &empty, config, scratch);
-        if !fc_encoder.is_empty() {
+        if !fc_encoder.is_empty() && fc_table.has_multi_byte_phrases() {
             let mut fc_tok_offsets = Vec::with_capacity(fc_group_offsets.len());
             let mut fc_sym_stream = Vec::new();
             fc_encoder.encode_rows_uniform(
@@ -681,7 +681,7 @@ fn select_stride8_anchor_wire(
                 let empty: &[&[u8]] = &[];
                 let (sym_table, sym_encoder) =
                     select_symbol_table(&flat_rows, &empty, config, scratch);
-                if !sym_encoder.is_empty() {
+                if !sym_encoder.is_empty() && sym_table.has_multi_byte_phrases() {
                     let mut tok_offsets = Vec::with_capacity(anchor_offsets.len());
                     let mut sym_stream = Vec::new();
                     sym_encoder.encode_rows_uniform(

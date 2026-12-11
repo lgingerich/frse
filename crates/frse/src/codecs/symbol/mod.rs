@@ -287,6 +287,16 @@ impl SymbolTable {
         self.symbol_count
     }
 
+    /// True iff this dictionary contains at least one multi-byte phrase (`len_max > 1`).
+    ///
+    /// An empty (`len_max == 0`) or single-byte-only (`len_max == 1`) dictionary can never shrink
+    /// raw bytes, so callers can skip symbol encoding immediately.
+    #[inline(always)]
+    #[must_use]
+    pub(crate) const fn has_multi_byte_phrases(&self) -> bool {
+        self.len_max > 1
+    }
+
     /// Allocated padded table capacity (`0` if empty, `256` for `U8`, or a power-of-two tier
     /// in `{16, 64, 256, 512, 1024, 2048, 4096}` for `U12`).
     #[inline(always)]

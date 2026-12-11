@@ -1354,7 +1354,7 @@ fn estimate_framed_residuals_wire_symbol(
     scratch: &mut EncodeScratch,
 ) -> Option<usize> {
     let (symbol_table, encoder) = trained;
-    if encoder.is_empty() {
+    if encoder.is_empty() || !symbol_table.has_multi_byte_phrases() {
         return None;
     }
     let mut token_offsets = Vec::with_capacity(residual_rows.len() + 1);
