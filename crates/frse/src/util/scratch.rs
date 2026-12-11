@@ -1,4 +1,4 @@
-//! Thread-local reusable buffers for encode, decode, and per-call query scratch.
+//! Thread-local reusable buffers for per-call query scratch.
 //!
 //! Every slot uses [`Cell::take`] / [`Cell::set`] rather than `RefCell`: a call takes the buffer
 //! out, uses it, and puts it back. That keeps re-entrancy safe (a nested call on the same slot,
@@ -11,9 +11,6 @@ use std::thread::LocalKey;
 
 /// A thread-local reusable `Vec` buffer slot.
 pub(crate) type ScratchSlot<T> = LocalKey<Cell<Vec<T>>>;
-
-/// A thread-local lazily initialized workspace slot (used for large encode/decode scratch structs).
-pub(crate) type LazyScratchSlot<T> = LocalKey<Cell<Option<T>>>;
 
 /// All per-thread query scratch buffers grouped under one TLS key so releasing them is exhaustive.
 pub(crate) struct QueryScratch {
@@ -91,25 +88,6 @@ pub(crate) fn with_scratch<T: 'static, R>(
     result
 }
 
-/// Run `body` with the lazily initialized thread-local `slot` (taken out for the call and put back
-/// after, so re-entrant calls and unwinds never panic).
-#[inline]
-pub(crate) fn with_lazy_scratch<T: 'static, R>(
-    slot: &'static LazyScratchSlot<T>,
-    init: impl FnOnce() -> T,
-    body: impl FnOnce(&mut T) -> R,
-) -> R {
-    let mut workspace = slot.take().unwrap_or_else(init);
-    let result = body(&mut workspace);
-    slot.set(Some(workspace));
-    result
-}
-
-#[cfg(test)]
-pub(crate) fn release_lazy_scratch<T: 'static>(slot: &'static LazyScratchSlot<T>) {
-    drop(slot.take());
-}
-
 #[cfg(test)]
 pub(crate) fn release_query_thread_scratch() {
     QUERY_SCRATCH.with(QueryScratch::release);
@@ -150,34 +128,5 @@ mod tests {
             with_query_scratch(|scratch| &scratch.packed_needle, |buffer| buffer.capacity()),
             0
         );
-    }
-
-    #[test]
-    fn lazy_scratch_reuses_tls_and_is_reentrant() {
-        thread_local! {
-            static TEST_LAZY: Cell<Option<Vec<u8>>> = const { Cell::new(None) };
-        }
-        release_lazy_scratch(&TEST_LAZY);
-
-        // TLS path initializes once, reuses, and handles re-entrancy without panicking.
-        with_lazy_scratch(
-            &TEST_LAZY,
-            || vec![10],
-            |outer| {
-                outer.push(20);
-                with_lazy_scratch(
-                    &TEST_LAZY,
-                    || vec![99],
-                    |inner| {
-                        assert_eq!(inner.as_slice(), &[99]);
-                    },
-                );
-            },
-        );
-        with_lazy_scratch(&TEST_LAZY, Vec::new, |reused| {
-            assert_eq!(reused.as_slice(), &[10, 20]);
-        });
-        release_lazy_scratch(&TEST_LAZY);
-        assert!(TEST_LAZY.take().is_none());
     }
 }

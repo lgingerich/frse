@@ -820,3 +820,71 @@ fn sparse_null_and_sparse_empty_columns_roundtrip_and_queries() {
     let block_direct = codec.encode(&empty_refs).unwrap();
     verify_block_roundtrip_and_queries(&block_direct, &empty_refs);
 }
+
+#[test]
+fn nullable_uuids_store_validity_false_uses_skeleton_nibble16_and_filters() {
+    use frse::{DecodeOptions, FrsePage, ResidualMode};
+
+    let num_rows = 512usize;
+    let mut storage = Vec::with_capacity(num_rows);
+    let mut valid_flags = Vec::with_capacity(num_rows);
+    for i in 0..512u16 {
+        if i % 5 == 0 {
+            // 20% NULLs — far above the 6.25% PFOR exception budget.
+            valid_flags.push(false);
+            storage.push(Vec::new());
+        } else {
+            valid_flags.push(true);
+            let a = u32::from(i).wrapping_mul(2_654_435_761);
+            let b = i.wrapping_mul(40_503);
+            let c = i.wrapping_mul(17_389) | 0x4000;
+            let d = i.wrapping_mul(9_973) | 0x8000;
+            let e = u64::from(i).wrapping_mul(0x9e37_79b9_7f4a_7c15) & 0x0000_ffff_ffff_ffff;
+            storage.push(format!("{a:08x}-{b:04x}-{c:04x}-{d:04x}-{e:012x}").into_bytes());
+        }
+    }
+    let refs: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
+    let validity = build_validity(&valid_flags);
+    let codec = FrseCodec::with_config(CodecConfig::default().with_store_validity(false));
+    let buf = codec
+        .encode_with(frse::EncodeInput::slices(&refs).with_validity(&validity))
+        .expect("encode nullable UUIDs with store_validity(false)");
+
+    let page = FrsePage::open(buf.as_bytes(), &DecodeOptions::default())
+        .expect("untrusted FrsePage::open must validate canonical empty SkeletonNibble16 rows");
+    assert_eq!(page.residual_mode(), ResidualMode::SkeletonNibble16);
+    assert!(!page.has_nulls());
+
+    // Decode roundtrip: NULL rows materialize as empty slices when store_validity(false).
+    let (mut decoded_data, mut decoded_offsets) = (Vec::new(), Vec::new());
+    page.decode().all(&mut decoded_data, &mut decoded_offsets);
+    for i in 0..num_rows {
+        let got = &decoded_data[decoded_offsets[i] as usize..decoded_offsets[i + 1] as usize];
+        let expected: &[u8] = if valid_flags[i] { &storage[i] } else { b"" };
+        assert_eq!(got, expected, "row {i} mismatch");
+    }
+
+    // Empty-string filter and pruning must match all externally-masked NULL rows.
+    assert!(page.prune().might_contain(b""));
+    let mut empty_mask = Vec::new();
+    page.filter()
+        .eq(b"", &mut empty_mask)
+        .expect("filter eq empty");
+    for (i, &is_valid) in valid_flags.iter().enumerate() {
+        let bit = ((empty_mask[i >> 6] >> (i & 63)) & 1) != 0;
+        assert_eq!(bit, !is_valid, "filter eq(b\"\") mismatch at row {i}");
+    }
+
+    // Non-empty UUID filter must match the exact row.
+    let target_row = 7usize;
+    let target = storage[target_row].as_slice();
+    assert!(page.prune().might_contain(target));
+    let mut target_mask = Vec::new();
+    page.filter()
+        .eq(target, &mut target_mask)
+        .expect("filter eq uuid");
+    for i in 0..num_rows {
+        let bit = ((target_mask[i >> 6] >> (i & 63)) & 1) != 0;
+        assert_eq!(bit, i == target_row, "filter eq(uuid) mismatch at row {i}");
+    }
+}

@@ -97,11 +97,11 @@ mod util;
 #[doc(hidden)]
 pub use block::{AnchorMode, ResidualMode};
 pub use block::{
-    DecodeOptions, EncodeInput, FrseBuf, FrseCodec, FrsePage, PageDecoder, PageFilter, PagePruner,
-    PageRows, WholeDictView,
+    DecodeOptions, EncodeInput, FrseBuf, FrseCodec, FrseEncoder, FrsePage, PageDecoder, PageFilter,
+    PagePruner, PageRows, SizeEstimate, WholeDictView,
 };
 #[doc(hidden)]
 pub use codecs::symbol::SymbolWidth;
-pub use config::{BLOCK_ROWS_MAX, BLOCK_UNCOMPRESSED_BYTES_MAX, CodecConfig};
+pub use config::{BLOCK_ROWS_MAX, BLOCK_UNCOMPRESSED_BYTES_MAX, CodecConfig, CompressionLevel};
 pub use errors::FrseError;
 pub use util::input::ColumnOffset;

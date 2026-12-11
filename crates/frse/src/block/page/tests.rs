@@ -620,10 +620,11 @@ fn parity_direct_symbol_u8_u12_and_long_needle_nfa_prefilter() {
         .collect();
     let rows: Vec<&[u8]> = storage.iter().map(String::as_bytes).collect();
 
-    for symbols_max in [256u16, 1024u16] {
-        let cfg = CodecConfig::default()
-            .with_symbols_max(symbols_max)
-            .expect("symbols_max");
+    for level in [
+        crate::CompressionLevel::Fast,
+        crate::CompressionLevel::Balanced,
+    ] {
+        let cfg = CodecConfig::default().with_compression_level(level);
         let buf = assert_full_parity(
             &rows,
             None,
@@ -915,13 +916,13 @@ fn open_untrusted_rejects_corrupt_inner_sections() {
 }
 
 #[test]
-fn open_untrusted_rejects_skeleton_nibble16_valid_empty_clean_row() {
+fn open_untrusted_accepts_skeleton_nibble16_empty_row_and_rejects_bad_nonempty_len() {
     use crate::block::layout::{BlockHeader, SLOT_RADIX_META, WireBlockBuilder};
     use crate::codecs::radix::{Alphabet16, SkeletonTemplate};
     use crate::util::indexed_packed::write_indexed_packed_u32;
 
     // Craft a Direct + SkeletonNibble16 page with 2 valid rows:
-    // row 0 has length 4 ("a-00"), row 1 has length 0 (empty!) with NO exception.
+    // row 0 has length 4 ("a-00"), row 1 has length 0 (canonical empty row, NO exception).
     let alphabet = Alphabet16::from_digit_bytes(*b"0123456789abcdef");
     let mut template_bytes = [0u8; 64];
     template_bytes[0] = b'a';
@@ -939,26 +940,39 @@ fn open_untrusted_rejects_skeleton_nibble16_valid_empty_clean_row() {
     res_wire.extend_from_slice(&0u32.to_le_bytes());
     res_wire.push(0x00);
 
-    let mut builder = WireBlockBuilder::new(128);
-    builder
-        .push_section(SLOT_RADIX_META, &meta_wire)
-        .expect("meta");
-    builder
-        .push_section(SLOT_ROW_LENS, &row_lens_wire)
-        .expect("row_lens");
-    builder
-        .push_section(SLOT_RESIDUALS, &res_wire)
-        .expect("residuals");
-    let header = BlockHeader::new(
-        AnchorMode::Direct,
-        ResidualMode::SkeletonNibble16,
-        FLAG_ALL_ASCII,
-        2,
-        4,
-    );
-    let wire = builder.finish(header).expect("finish");
+    let build_skel = |lens: &[u8], res: &[u8], raw_bytes: u32| {
+        let mut wire = Vec::new();
+        let mut b = WireBlockBuilder::new_in(&mut wire, 128);
+        b.push_section(SLOT_RADIX_META, &meta_wire).expect("meta");
+        b.push_section(SLOT_ROW_LENS, lens).expect("row_lens");
+        b.push_section(SLOT_RESIDUALS, res).expect("residuals");
+        b.finish(BlockHeader::new(
+            AnchorMode::Direct,
+            ResidualMode::SkeletonNibble16,
+            FLAG_ALL_ASCII,
+            2,
+            raw_bytes,
+        ))
+        .expect("finish");
+        wire
+    };
+    let wire = build_skel(&row_lens_wire, &res_wire, 4);
+    let page = FrsePage::open(&wire, &DecodeOptions::new())
+        .expect("canonical empty row in SkeletonNibble16 must validate");
+    let (mut data, mut offs) = (Vec::new(), Vec::new());
+    page.decode().all(&mut data, &mut offs);
+    assert_eq!(&data[offs[0] as usize..offs[1] as usize], b"a-00");
+    assert_eq!(&data[offs[1] as usize..offs[2] as usize], b"");
+
+    // Non-empty clean row whose length != template total_len (2 != 4) must still be rejected.
+    let mut bad_lens = Vec::new();
+    write_indexed_packed_u32(&[4, 2], &mut bad_lens);
+    let mut bad_res = Vec::new();
+    bad_res.extend_from_slice(&0u32.to_le_bytes());
+    bad_res.extend_from_slice(&[0x00, 0x00]);
+    let bad_wire = build_skel(&bad_lens, &bad_res, 6);
     assert!(matches!(
-        FrsePage::open(&wire, &DecodeOptions::new()),
+        FrsePage::open(&bad_wire, &DecodeOptions::new()),
         Err(FrseError::CorruptBlock {
             detail: "SkeletonNibble16 clean row length does not match template total_len"
         })
@@ -1447,6 +1461,12 @@ fn build_prefix_dict_nfa_fixture() -> (Vec<String>, Vec<u8>) {
         "http://alpha.beta.io/ab",
         "https://blog.example.com/posts/",
         "https://media.example.org/videos/",
+        "https://analytics-us-east-1.cloud.internal/v4/telemetry/events/ingest/cluster-alpha-09/shard-north-east/batch-stream/",
+        "https://warehouse-eu-west-2.storage.internal/v3/lakehouse/partitions/delta-table-42/snapshot-west-eu/compaction-run/",
+        "https://billing-ap-south-1.finance.internal/v2/invoices/reconciliation/ledger-entry-88/settlement-south/quarterly-tax/",
+        "https://identity-us-west-2.security.internal/v5/oauth2/sessions/audit/principal-key-71/revocation-west/token-refresh/",
+        "https://search-eu-central-1.discovery.internal/v1/shards/documents/inverted-index-53/ranking-central/query-rewrite/",
+        "https://messaging-ap-northeast-1.realtime.internal/v6/channels/dispatch/fanout-broker-17/delivery-tokyo/ack-pipeline/",
     ];
     let mut storage: Vec<String> = Vec::with_capacity(512);
     let mut validity = vec![0u8; 512 / 8];

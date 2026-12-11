@@ -26,6 +26,7 @@ use std::cell::Cell;
 use std::ops::{ControlFlow, Range};
 
 pub use decode::PageDecoder;
+pub use encode::{FrseEncoder, SizeEstimate};
 pub use filter::PageFilter;
 pub use prune::PagePruner;
 pub use rows::PageRows;
@@ -801,7 +802,7 @@ impl<'a> PageValidity<'a> {
 }
 
 /// Parsed `[7] RESIDUALS` layout for `ResidualMode::Symbol`:
-/// `tok_counts_wire_len: u32 LE` + `IndexedPackedU32` `tok_counts` + raw symbol stream.
+/// `stream_len: u32 LE` + raw symbol stream + `IndexedPackedU32` `tok_counts`.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct SymbolPayloadView<'a> {
     pub(super) tok_counts: IndexedPackedU32<'a>,
@@ -823,19 +824,18 @@ impl<'a> SymbolPayloadView<'a> {
                 actual: section.len() as u64,
             });
         }
-        let tok_len = u32::from_le_bytes([section[0], section[1], section[2], section[3]]) as usize;
-        let stream_start = size_of::<u32>() + tok_len;
-        if section.len() < stream_start {
+        let stream_len =
+            u32::from_le_bytes([section[0], section[1], section[2], section[3]]) as usize;
+        let tok_start = size_of::<u32>() + stream_len;
+        if section.len() < tok_start {
             return Err(FrseError::Truncated {
-                expected: stream_start as u64,
+                expected: tok_start as u64,
                 actual: section.len() as u64,
             });
         }
-        let tok_counts = IndexedPackedU32::open_trusted(&section[4..stream_start], num_rows)?;
-        Ok(Self {
-            tok_counts,
-            stream: &section[stream_start..],
-        })
+        let stream = &section[size_of::<u32>()..tok_start];
+        let tok_counts = IndexedPackedU32::open_trusted(&section[tok_start..], num_rows)?;
+        Ok(Self { tok_counts, stream })
     }
 }
 
@@ -999,6 +999,9 @@ impl ParsedRadixMeta {
 
     #[inline(always)]
     pub(super) fn packed_len_for_clean_row(&self, residual_len: usize) -> usize {
+        if residual_len == 0 {
+            return 0;
+        }
         match self {
             Self::Nibble16 { .. } => residual_len.div_ceil(2),
             Self::Radix64 { .. } => (residual_len * 6).div_ceil(8),

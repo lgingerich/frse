@@ -900,7 +900,7 @@ fn whole_dict_export_narrow_unpack_and_chunk_iteration() {
         ("bw9", 260),
     ] {
         let dict: Vec<Vec<u8>> = (0..dict_size)
-            .map(|i| format!("dict_entry_{label}_{i:04}").into_bytes())
+            .map(|i| format!("{i:04}_dict_entry_{label}_{i:04}").into_bytes())
             .collect();
         let mut rows: Vec<Vec<u8>> = Vec::with_capacity(1200);
         // 2 Constant groups (128 rows).
@@ -922,8 +922,10 @@ fn whole_dict_export_narrow_unpack_and_chunk_iteration() {
             }
         }
         // Packed groups covering every dictionary entry + partial trailing group (533 rows).
+        // Use a coprime stride (73) so packed rows are unsorted (true dictionary workload rather
+        // than sorted prefix runs where Stride8Prefix legitimately beats WholeDictionary).
         for idx in 0..533usize {
-            rows.push(dict[idx % dict_size].clone());
+            rows.push(dict[(idx * 73) % dict_size].clone());
         }
         cases.push((label, rows));
     }

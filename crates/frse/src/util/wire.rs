@@ -12,7 +12,7 @@ use std::ops::{Range, RangeInclusive};
 
 use crate::errors::FrseError;
 use crate::util::bitmap::BYTE_BIT_MASK;
-use crate::util::{f64_to_usize, low_u32, narrow, u64_to_usize};
+use crate::util::{low_u32, narrow, u64_to_usize};
 
 /// Number of integers per packed FOR mini-block group (`64`, matching `MINI_BLOCK_ROWS` and
 /// `BITMAP_WORD_BITS`).
@@ -376,7 +376,7 @@ const fn delta_bit_width(delta_max: u32) -> u32 {
 /// exactly `values` (the group's minimum and maximum).
 #[inline]
 #[must_use]
-const fn packed_group_wire_len(group_len: usize, values: RangeInclusive<u32>) -> usize {
+pub(crate) const fn packed_group_wire_len(group_len: usize, values: RangeInclusive<u32>) -> usize {
     assert!(group_len >= 1, "a packed group holds at least one value");
     assert!(
         group_len <= PACKED_GROUP_SIZE,
@@ -485,6 +485,7 @@ impl GroupStats {
 /// delta (`value_max - low`). Within one base-width tier the smallest `low` has the widest delta,
 /// so the worst case is at `value_min` or at a tier start (`1`, `256`, `65_536`) inside the range.
 /// Sparse FOR is only chosen when strictly smaller than dense, so the dense size bounds both.
+#[cfg(test)]
 const fn packed_group_wire_bytes_bound(group_len: usize, values: RangeInclusive<u32>) -> usize {
     const TIER_STARTS: [u32; 3] = [1, 256, 65_536];
     let value_min = *values.start();
@@ -510,6 +511,7 @@ const fn packed_group_wire_bytes_bound(group_len: usize, values: RangeInclusive<
 /// Tight: each 64-element group is charged the largest size a group in that range can take (see
 /// [`packed_group_wire_bytes_bound`]). A group of two or more values holding that worst-case `low`
 /// and `value_max` reaches it unless Sparse FOR is smaller.
+#[cfg(test)]
 #[inline]
 #[must_use]
 pub(crate) const fn estimate_packed_u32_range(count: usize, values: RangeInclusive<u32>) -> usize {
@@ -533,7 +535,7 @@ pub(crate) const fn estimate_packed_u32_range(count: usize, values: RangeInclusi
 
 /// Values a packed array stores, handed to the writers and estimators one group at a time as
 /// `u32`s, so the `u32`, `u16`, and length-of-offsets forms share one code path.
-trait PackedValues {
+pub(crate) trait PackedValues {
     /// Number of values.
     fn count(&self) -> usize;
 
@@ -579,12 +581,12 @@ impl PackedValues for [u16] {
 }
 
 /// Element lengths (`offsets[i + 1] - offsets[i]`) of a prefix-sum offsets array.
-struct PackedLens<'a> {
+pub(crate) struct PackedLens<'a> {
     prefix_offsets: &'a [u32],
 }
 
 impl<'a> PackedLens<'a> {
-    fn new(prefix_offsets: &'a [u32]) -> Self {
+    pub(crate) fn new(prefix_offsets: &'a [u32]) -> Self {
         assert!(
             !prefix_offsets.is_empty(),
             "a prefix-sum offsets array starts with offsets[0]"
@@ -623,90 +625,11 @@ fn group_ranges(count: usize) -> impl Iterator<Item = Range<usize>> {
         .map(move |start| start..count.min(start + PACKED_GROUP_SIZE))
 }
 
-/// Exact `PackedU32` wire byte count written by [`write_packed_u32_slice`] for `values`.
-#[must_use]
-pub(crate) fn packed_u32_slice_wire_len(values: &[u32]) -> usize {
-    packed_wire_len(values)
-}
-
-/// Exact `PackedU32` wire byte count written by [`write_packed_u32_lens`] for `offsets`.
-#[must_use]
-pub(crate) fn packed_u32_lens_wire_len(prefix_offsets: &[u32]) -> usize {
-    packed_wire_len(&PackedLens::new(prefix_offsets))
-}
-
-/// Exact wire byte count [`write_packed`] writes for `values`.
-fn packed_wire_len(values: &(impl PackedValues + ?Sized)) -> usize {
+#[cfg(test)]
+fn packed_u32_slice_wire_len(values: &[u32]) -> usize {
     let mut sink = CountingSink::default();
     write_packed(values, &mut sink);
     u64_to_usize(sink.written_bytes())
-}
-
-/// Estimate full-block `PackedU32` wire bytes for `full_count` lengths extrapolated from a sample
-/// prefix-sum `sample_offsets` array (exact when `sample_offsets.len() == full_count + 1`).
-#[must_use]
-pub(crate) fn estimate_packed_u32_lens_scaled(sample_offsets: &[u32], full_count: usize) -> usize {
-    estimate_packed_scaled(&PackedLens::new(sample_offsets), full_count)
-}
-
-/// Estimate full-block `PackedU32` wire bytes for `full_count` values extrapolated from a sample
-/// slice (exact when `sample_values.len() == full_count`).
-#[must_use]
-pub(crate) fn estimate_packed_u32_slice_scaled(sample_values: &[u32], full_count: usize) -> usize {
-    estimate_packed_scaled(sample_values, full_count)
-}
-
-/// Estimate the packed wire bytes of `full_count` values from a `sample` of them (exact when the
-/// sample is the whole array): each sample group is resized to a full-block group, keeping its
-/// value range and exception fraction, and the average group size is scaled to `full_count`.
-fn estimate_packed_scaled(sample: &(impl PackedValues + ?Sized), full_count: usize) -> usize {
-    let sample_count = sample.count();
-    if full_count == 0 {
-        return 0;
-    }
-    if sample_count == full_count {
-        return packed_wire_len(sample);
-    }
-    if sample_count == 0 {
-        return estimate_packed_u32_range(full_count, 0..=0);
-    }
-    let mut scratch = [0u32; PACKED_GROUP_SIZE];
-    let mut total_group_bytes = 0usize;
-    let mut group_count = 0usize;
-    for range in group_ranges(sample_count) {
-        let group = sample.group(range, &mut scratch);
-        let stats = GroupStats::of(group);
-        let target_len = if full_count > PACKED_GROUP_SIZE {
-            PACKED_GROUP_SIZE
-        } else {
-            group.len()
-        };
-        let projected_exception_count = if target_len == group.len() {
-            stats.exception_count
-        } else {
-            narrow(
-                (stats.exception_count as usize * target_len)
-                    .div_ceil(group.len())
-                    .min(target_len),
-            )
-        };
-        total_group_bytes += GroupStats {
-            exception_count: projected_exception_count,
-            ..stats
-        }
-        .wire_len(target_len);
-        group_count += 1;
-    }
-    let full_group_average = (total_group_bytes as f64) / (group_count as f64);
-    // One partial group is written in whole bytes, so its scaled size rounds up; many groups
-    // average out, so their total rounds to nearest.
-    if full_count <= PACKED_GROUP_SIZE {
-        return f64_to_usize(
-            ((full_group_average * (full_count as f64)) / (PACKED_GROUP_SIZE as f64)).ceil(),
-        );
-    }
-    let full_groups = (full_count as f64) / (PACKED_GROUP_SIZE as f64);
-    PACKED_PAYLOAD_LEN_BYTES + f64_to_usize((full_group_average * full_groups).round())
 }
 
 /// Bit-pack `deltas` (`0..=64` values, each fitting in `bit_width` bits) LSB-first into `out`.
@@ -839,7 +762,7 @@ fn write_const_run(value_min: u32, run_groups: usize, out: &mut impl WireSink) {
 
 /// Write a single canonical FOR mini-block group (`1 <= count <= 64`) from `values`,
 /// automatically selecting Sparse FOR whenever it is strictly smaller than Dense FOR.
-pub(super) fn write_packed_group(values: &[u32], out: &mut impl WireSink) {
+pub(crate) fn write_packed_group(values: &[u32], out: &mut impl WireSink) {
     let count = values.len();
     let stats = GroupStats::of(values);
     let GroupStats {

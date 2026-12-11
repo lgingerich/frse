@@ -6,7 +6,7 @@
 use std::cmp::{Ordering, Reverse};
 use std::ops::Range;
 
-use super::{LEN_MASK, SYMBOLS_MAX, SymbolTable};
+use super::{LEN_MASK, SYMBOLS_MAX};
 use crate::util::bytes::FIBONACCI_HASH_MULTIPLIER;
 use crate::util::narrow;
 
@@ -61,64 +61,26 @@ impl PhraseIndex {
         }
     }
 
-    /// Build a fresh `PhraseIndex` directly from a finalized [`SymbolTable`]'s `table16` entries.
-    pub(super) fn build_from_symbol_table(
-        symbol_table: &SymbolTable,
-        long_symbols: &mut [(u8, u16)],
-    ) -> Self {
-        assert!(
-            symbol_table.symbol_count > 0,
-            "SymbolEncoder::from_symbol_table returns early for an empty table"
-        );
-        assert!(
-            long_symbols.len() <= usize::from(symbol_table.symbol_count),
-            "long symbols are a subset of the table's symbols"
-        );
-        // About two 4-way buckets per phrase for small and medium tables and one for the largest,
-        // which keeps most phrases in their home bucket. Lookups stay lossless at any size
-        // (full buckets spill to `overflow`), so this only trades memory for probe length.
-        let bucket_count: usize = if symbol_table.symbol_count <= 256 {
-            512
-        } else if symbol_table.symbol_count <= 1024 {
-            2048
-        } else {
-            SYMBOLS_MAX
-        };
-        let mut index = Self::with_buckets(bucket_count);
-        let mut overflow_pending = Vec::new();
-        long_symbols.sort_unstable_by_key(|entry| Reverse(entry.0));
-        let mut builder = index.begin_build(&mut overflow_pending);
-        for &(len_u8, code) in long_symbols.iter() {
-            let phrase = symbol_table.phrase(usize::from(code));
-            let word = read_le_prefix8(phrase);
-            builder.insert_slot(
-                HashSlot {
-                    word,
-                    offset: 0,
-                    code,
-                    len: len_u8,
-                    has_overflow: false,
-                },
-                None,
-            );
-        }
-        builder.finish(symbol_table.table16.as_slice());
-        index
-    }
-
-    /// Sparse-clear and rebuild both `self` and `scratch.short2` from
-    /// `(table_bytes, symbol_slices)`.
-    pub(super) fn rebuild_sparse(
+    /// Sparse-clear and rebuild `self` (and optionally `short2`) from an iterator of
+    /// `(code, offset_in_tails, phrase_bytes)` entries.
+    ///
+    /// Shared by both [`super::encode::SymbolEncoder::from_symbol_table`] (with `short2 = None`)
+    /// and the trainer ([`super::train`], with `short2 = Some(&mut short2_scratch)`).
+    pub(super) fn rebuild_from_phrases<'a, T: PhraseTail + ?Sized>(
         &mut self,
-        scratch: &mut IndexScratch,
-        table_bytes: &[u8],
-        symbol_slices: &[PhraseSpan],
+        scratch: &mut IndexBuildScratch,
+        mut short2: Option<&mut Short2Scratch>,
+        phrases: impl ExactSizeIterator<Item = (u16, u32, &'a [u8])>,
+        tails: &T,
     ) {
+        let phrase_count = phrases.len();
         assert!(
-            symbol_slices.len() <= SYMBOLS_MAX,
-            "the trainer holds at most SYMBOLS_MAX phrases, so ids fit a 12-bit code"
+            phrase_count <= SYMBOLS_MAX,
+            "a symbol dictionary holds at most SYMBOLS_MAX phrases, so ids fit a 12-bit code"
         );
-        scratch.clear_short2();
+        if let Some(s2) = short2.as_deref_mut() {
+            s2.clear();
+        }
         for &bucket_u16 in &scratch.used3 {
             let bucket = usize::from(bucket_u16);
             self.hash3[bucket] = [HashSlot::default(); 4];
@@ -128,35 +90,31 @@ impl PhraseIndex {
         scratch.used3.clear();
         scratch.long_symbols.clear();
 
-        for (id, span) in symbol_slices.iter().enumerate() {
-            // The trainer holds at most `SYMBOLS_MAX` phrases, so ids fit a `u16` code.
-            let code: u16 = narrow(id);
-            match span.len {
+        for (code, offset, phrase) in phrases {
+            match phrase.len() {
                 // Single-byte phrases resolve through the direct byte table instead.
                 0 | 1 => {}
                 2 => {
-                    let phrase = span.bytes(table_bytes);
-                    let key = u16::from(phrase[0]) | (u16::from(phrase[1]) << 8);
-                    if scratch.short2[usize::from(key)] == u16::MAX {
-                        scratch.used2.push(key);
+                    if let Some(s2) = short2.as_deref_mut() {
+                        let key = u16::from(phrase[0]) | (u16::from(phrase[1]) << 8);
+                        s2.insert(key, code);
                     }
-                    scratch.short2[usize::from(key)] = code;
                 }
-                3.. => scratch.long_symbols.push((span.len, code, span.offset)),
+                len => {
+                    let word = read_le_prefix8(phrase);
+                    scratch.long_symbols.push((narrow(len), code, offset, word));
+                }
             }
         }
         scratch
             .long_symbols
             .sort_unstable_by_key(|entry| Reverse(entry.0));
         let mut builder = self.begin_build(&mut scratch.overflow_pending);
-        for &(len_u8, code, offset_u32) in &scratch.long_symbols {
-            let offset = offset_u32 as usize;
-            let len = usize::from(len_u8);
-            let word = read_le_prefix8(&table_bytes[offset..offset + len]);
+        for &(len_u8, code, offset, word) in &scratch.long_symbols {
             builder.insert_slot(
                 HashSlot {
                     word,
-                    offset: offset_u32,
+                    offset,
                     code,
                     len: len_u8,
                     has_overflow: false,
@@ -164,11 +122,13 @@ impl PhraseIndex {
                 Some(&mut scratch.used3),
             );
         }
-        builder.finish(table_bytes);
-        assert!(
-            scratch.used2.len() <= symbol_slices.len(),
-            "each 2-byte phrase marks at most one short2 key"
-        );
+        builder.finish(tails);
+        if let Some(s2) = short2 {
+            assert!(
+                s2.used2.len() <= phrase_count,
+                "each 2-byte phrase marks at most one short2 key"
+            );
+        }
         assert!(
             scratch.used3.len() <= scratch.long_symbols.len(),
             "each long phrase occupies at most one new hash3 bucket"
@@ -633,7 +593,7 @@ impl PhraseSpan {
     }
 }
 
-/// RAII guard returned by [`IndexScratch::load_short2`] that restores every loaded key back to
+/// RAII guard returned by [`Short2Scratch::load_short2`] that restores every loaded key back to
 /// `u16::MAX` on drop, even on unwind, so the shared 64K 2-byte LUT stays clean between uses.
 pub(super) struct Short2LutGuard<'a> {
     lut: &'a mut [u16],
@@ -656,37 +616,47 @@ impl Drop for Short2LutGuard<'_> {
     }
 }
 
-/// Reusable scratch buffers for sparse-clearing [`PhraseIndex`] across training rounds
-/// and sharing the 64K direct 2-byte LUT with batch row encoding.
-pub(super) struct IndexScratch {
+/// Reusable 64K direct 2-byte lookup table (`[u16; 65536]`, 128 KiB) shared between symbol
+/// training and batch row encoding, with sparse setup/teardown.
+#[derive(Debug)]
+pub(crate) struct Short2Scratch {
     short2: Vec<u16>,
     used2: Vec<u16>,
-    used3: Vec<u16>,
-    long_symbols: Vec<(u8, u16, u32)>,
-    overflow_pending: Vec<(u16, HashSlot)>,
 }
 
-impl IndexScratch {
-    pub(super) fn new() -> Self {
+impl Short2Scratch {
+    #[must_use]
+    pub(crate) fn new() -> Self {
         Self {
             short2: vec![u16::MAX; 65_536],
             used2: Vec::with_capacity(1024),
-            used3: Vec::with_capacity(2048),
-            long_symbols: Vec::with_capacity(SYMBOLS_MAX),
-            overflow_pending: Vec::with_capacity(512),
         }
     }
 
     /// Borrow the 64K 2-byte lookup table for read-only matching during training.
     #[inline(always)]
-    pub(super) fn short2_lut(&self) -> &[u16] {
+    pub(super) fn lut(&self) -> &[u16] {
         &self.short2
+    }
+
+    /// Insert one `(key, code)` entry during trainer `PhraseIndex` rebuilds, recording `key` for
+    /// sparse teardown.
+    #[inline(always)]
+    fn insert(&mut self, key: u16, code: u16) {
+        if self.short2[usize::from(key)] == u16::MAX {
+            self.used2.push(key);
+        }
+        self.short2[usize::from(key)] = code;
     }
 
     /// Populate `short2` with `entries` and return an RAII guard that resets them to `u16::MAX`
     /// when dropped.
     #[inline]
     pub(super) fn load_short2<'a>(&'a mut self, entries: &'a [(u16, u16)]) -> Short2LutGuard<'a> {
+        assert!(
+            self.used2.is_empty(),
+            "trainer sparse entries must be cleared before SymbolEncoder loads short2"
+        );
         let lut = &mut self.short2[..];
         for &(key, code) in entries {
             lut[usize::from(key)] = code;
@@ -696,11 +666,37 @@ impl IndexScratch {
 
     /// Sparse-reset `short2` back to all `u16::MAX` so batch encoding can safely reuse it.
     #[inline]
-    pub(super) fn clear_short2(&mut self) {
+    pub(super) fn clear(&mut self) {
         for &key in &self.used2 {
             self.short2[usize::from(key)] = u16::MAX;
         }
         self.used2.clear();
+    }
+}
+
+/// Reusable scratch buffers for sparse-clearing and rebuilding [`PhraseIndex`].
+#[derive(Debug)]
+pub(super) struct IndexBuildScratch {
+    used3: Vec<u16>,
+    long_symbols: Vec<(u8, u16, u32, u64)>,
+    overflow_pending: Vec<(u16, HashSlot)>,
+}
+
+impl IndexBuildScratch {
+    pub(super) fn new() -> Self {
+        Self {
+            used3: Vec::with_capacity(2048),
+            long_symbols: Vec::with_capacity(SYMBOLS_MAX),
+            overflow_pending: Vec::with_capacity(512),
+        }
+    }
+
+    pub(super) fn with_capacity(symbol_count: usize) -> Self {
+        Self {
+            used3: Vec::new(),
+            long_symbols: Vec::with_capacity(symbol_count),
+            overflow_pending: Vec::new(),
+        }
     }
 }
 
@@ -737,8 +733,17 @@ mod tests {
         }
 
         let mut index = PhraseIndex::with_buckets(64);
-        let mut scratch = IndexScratch::new();
-        index.rebuild_sparse(&mut scratch, &table_bytes, &slices);
+        let mut scratch = IndexBuildScratch::new();
+        let mut short2 = Short2Scratch::new();
+        index.rebuild_from_phrases(
+            &mut scratch,
+            Some(&mut short2),
+            slices
+                .iter()
+                .enumerate()
+                .map(|(id, span)| (narrow(id), narrow(span.offset()), span.bytes(&table_bytes))),
+            table_bytes.as_slice(),
+        );
 
         // Exact 16-byte hit with shared 8-byte prefix.
         let src16 = b"aaaaaaaa2aaaaaa7zzzz";

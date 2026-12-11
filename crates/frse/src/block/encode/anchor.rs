@@ -11,8 +11,7 @@ use std::collections::hash_map::Entry;
 
 use crate::block::{PREFIX_DICTIONARY_PREFIXES_MAX, STRIDE8_ROWS};
 use crate::config::{
-    DECODE_BUFFER_PADDING, WHOLE_DICTIONARY_ANCHOR_BYTES_MAX,
-    WHOLE_DICTIONARY_DISTINCT_PERCENT_MAX, WHOLE_DICTIONARY_FALLBACK_ROWS_MIN,
+    DECODE_BUFFER_PADDING, WHOLE_DICTIONARY_ANCHOR_BYTES_MAX, WHOLE_DICTIONARY_FALLBACK_ROWS_MIN,
 };
 use crate::util::bytes::lcp_len;
 use crate::util::input::RowSource;
@@ -53,6 +52,10 @@ where
         let row = self.rows.row_opt(index)?;
         Some(&row[usize::from(self.prefix_lens[index])..])
     }
+    #[inline(always)]
+    fn validity_bitmap(&self) -> Option<&[u8]> {
+        self.rows.validity_bitmap()
+    }
 }
 
 /// Zero-allocation `RowSource` view of `PrefixDictionary` residuals.
@@ -92,6 +95,10 @@ where
         let prefix_len =
             (self.anchor_offsets[anchor_id + 1] - self.anchor_offsets[anchor_id]) as usize;
         Some(&row[prefix_len..])
+    }
+    #[inline(always)]
+    fn validity_bitmap(&self) -> Option<&[u8]> {
+        self.rows.validity_bitmap()
     }
 }
 
@@ -164,68 +171,67 @@ impl<'a> WholeDictionaryDedup<'a> {
     }
 }
 
-/// Most distinct values a `WholeDictionary` block of `row_count` rows may hold before encode
-/// falls back to another mode: no cap below `WHOLE_DICTIONARY_FALLBACK_ROWS_MIN` rows.
-fn whole_dictionary_distinct_max(row_count: usize) -> usize {
-    if row_count >= WHOLE_DICTIONARY_FALLBACK_ROWS_MIN {
-        (row_count * WHOLE_DICTIONARY_DISTINCT_PERCENT_MAX) / 100
-    } else {
-        usize::MAX
+/// Check whether `WholeDictionary` has diverged past raw bytes on the prefix seen so far.
+///
+/// Triggers once at least [`WHOLE_DICTIONARY_FALLBACK_ROWS_MIN`] valid rows have been seen and
+/// `unique_bytes + mini_ids_floor >= seen_raw_bytes`, where `mini_ids_floor` lower-bounds the
+/// bit-packed ID stream over valid rows (`(seen_valid * ceil(log2(distinct))) / 8`).
+#[inline]
+fn whole_dictionary_wire_diverged(
+    seen_valid: usize,
+    distinct: usize,
+    unique_bytes: usize,
+    seen_raw_bytes: usize,
+) -> bool {
+    if seen_valid < WHOLE_DICTIONARY_FALLBACK_ROWS_MIN || seen_raw_bytes == 0 || distinct < 2 {
+        return false;
     }
+    let bit_width = (distinct - 1).ilog2() as usize + 1;
+    let mini_ids_floor = (seen_valid * bit_width) / 8;
+    unique_bytes + mini_ids_floor >= seen_raw_bytes
 }
 
 pub(in crate::block) fn deduplicate_whole_dictionary_rows<'a, R: RowSource<'a>>(
     rows: &R,
 ) -> Option<WholeDictionaryDedup<'a>> {
     let row_count = rows.len();
-    let distinct_max = whole_dictionary_distinct_max(row_count);
     let mut unique_rows: Vec<&'a [u8]> = Vec::with_capacity(512);
     let mut unique_bytes = 0usize;
     let mut seen_values: HashMap<&'a [u8], u32> = HashMap::with_capacity(512);
     let mut ids = Vec::with_capacity(row_count);
     let mut total_raw = 0u32;
+    let mut seen_valid = 0usize;
     let mut empty_anchor_id: Option<u32> = None;
 
     for row_index in 0..row_count {
         let Some(row) = rows.row_opt(row_index) else {
-            let anchor_id = match empty_anchor_id {
-                Some(existing_id) => existing_id,
-                None => {
-                    let resolved_id = match seen_values.entry(&b""[..]) {
-                        Entry::Occupied(entry) => *entry.get(),
-                        Entry::Vacant(entry) => {
-                            let next_distinct = unique_rows.len() + 1;
-                            if next_distinct > distinct_max {
-                                return None;
-                            }
-                            let new_id: u32 = narrow(unique_rows.len());
-                            unique_rows.push(&b""[..]);
-                            entry.insert(new_id);
-                            new_id
-                        }
-                    };
-                    empty_anchor_id = Some(resolved_id);
-                    resolved_id
-                }
-            };
+            let anchor_id = *empty_anchor_id.get_or_insert_with(|| {
+                *seen_values.entry(&b""[..]).or_insert_with(|| {
+                    let new_id: u32 = narrow(unique_rows.len());
+                    unique_rows.push(&b""[..]);
+                    new_id
+                })
+            });
             ids.push(anchor_id);
             continue;
         };
         // The source checked every row and their total against the `u32` block byte limit.
         let row_len: u32 = narrow(row.len());
         total_raw += row_len;
+        seen_valid += 1;
         let anchor_id = match seen_values.entry(row) {
             Entry::Occupied(entry) => *entry.get(),
             Entry::Vacant(entry) => {
-                let next_distinct = unique_rows.len() + 1;
-                if next_distinct > distinct_max {
-                    return None;
-                }
-                // Past the fallback threshold, also give up once the anchor bytes outgrow the
-                // cap. Cannot overflow: both lengths are within the `u32` block byte limit.
+                // Both lengths are within the `u32` block byte limit, so the sum cannot overflow.
                 let next_unique_bytes = unique_bytes + row.len();
-                if next_distinct >= WHOLE_DICTIONARY_FALLBACK_ROWS_MIN
-                    && next_unique_bytes > WHOLE_DICTIONARY_ANCHOR_BYTES_MAX
+                let next_distinct = unique_rows.len() + 1;
+                if next_unique_bytes > WHOLE_DICTIONARY_ANCHOR_BYTES_MAX
+                    || whole_dictionary_wire_diverged(
+                        seen_valid,
+                        next_distinct,
+                        next_unique_bytes,
+                        total_raw as usize,
+                    )
                 {
                     return None;
                 }
@@ -240,6 +246,17 @@ pub(in crate::block) fn deduplicate_whole_dictionary_rows<'a, R: RowSource<'a>>(
             }
         };
         ids.push(anchor_id);
+    }
+    // Catch small-block (`seen_valid < 512`) false positives where `SampleRowKey` long-row
+    // fingerprinting collided in the prefilter fast-path: abort if the exact dictionary already
+    // fails to beat raw bytes.
+    if seen_valid > 0
+        && total_raw > 0
+        && unique_rows.len() >= 2
+        && unique_bytes + (seen_valid * ((unique_rows.len() - 1).ilog2() as usize + 1)) / 8
+            >= total_raw as usize
+    {
+        return None;
     }
     // `seen_values` drops on return, freeing dedup memory before MiniBlockIds / SymbolTable.
     Some(WholeDictionaryDedup {
@@ -265,9 +282,11 @@ pub(in crate::block) struct Stride8Anchors {
     /// Prefix-sum decoded row output offsets (`row_count + 1`).
     pub(in crate::block) row_out_offsets: Vec<u32>,
     /// Total uncompressed row bytes (`row_out_offsets[row_count]`).
-    pub(in crate::block) total_raw_bytes: usize,
+    pub(in crate::block) total_raw_bytes: u64,
     /// Bytes left for the residuals after removing every row's shared prefix.
     pub(in crate::block) total_residual_bytes: u64,
+    /// True iff every byte across all valid rows is ASCII (`<= 0x7F`).
+    pub(in crate::block) all_ascii: bool,
 }
 
 /// Pick each 8-row group's anchor, every row's shared prefix length with it, and fused
@@ -285,6 +304,7 @@ pub(in crate::block) fn encode_stride8_prefix_anchors<'a, R: RowSource<'a>>(
     row_out_offsets.push(0u32);
     let mut running_offset = 0u32;
     let mut total_residual_bytes = 0usize;
+    let mut all_ascii = true;
 
     for group_index in 0..anchor_count {
         let base_row = group_index * STRIDE8_ROWS;
@@ -311,6 +331,9 @@ pub(in crate::block) fn encode_stride8_prefix_anchors<'a, R: RowSource<'a>>(
             };
             running_offset += narrow::<u32, _>(row.len());
             row_out_offsets.push(running_offset);
+            if all_ascii && !row.is_ascii() {
+                all_ascii = false;
+            }
             // Prefix lengths are stored as `u16`. Clamping is lossless: a shorter shared
             // prefix is still a prefix, and the remaining bytes go to the residual.
             let prefix_len = if anchor_row_index == Some(row_index) {
@@ -337,8 +360,9 @@ pub(in crate::block) fn encode_stride8_prefix_anchors<'a, R: RowSource<'a>>(
         },
         prefix_lens,
         row_out_offsets,
-        total_raw_bytes: running_offset as usize,
+        total_raw_bytes: u64::from(running_offset),
         total_residual_bytes: total_residual_bytes as u64,
+        all_ascii,
     }
 }
 
@@ -349,9 +373,11 @@ pub(in crate::block) struct PrefixDictRowAnchors {
     /// Prefix-sum decoded row output offsets (`row_count + 1`).
     pub(in crate::block) row_out_offsets: Vec<u32>,
     /// Total uncompressed row bytes (`row_out_offsets[row_count]`).
-    pub(in crate::block) total_raw_bytes: usize,
+    pub(in crate::block) total_raw_bytes: u64,
     /// Bytes left for the residuals after removing the matched prefixes.
-    pub(in crate::block) total_residual_bytes: usize,
+    pub(in crate::block) total_residual_bytes: u64,
+    /// True iff every byte across all valid rows is ASCII (`<= 0x7F`).
+    pub(in crate::block) all_ascii: bool,
 }
 
 /// Each row's `PrefixDictionary` anchor id (`0` = no prefix or NULL, `i + 1` =
@@ -368,6 +394,7 @@ pub(in crate::block) fn encode_prefix_dictionary_row_anchors<'a, R: RowSource<'a
     row_out_offsets.push(0u32);
     let mut running_offset = 0u32;
     let mut total_residual_bytes = 0usize;
+    let mut all_ascii = true;
     for row_index in 0..row_count {
         let Some(row) = rows.row_opt(row_index) else {
             row_anchors.push(0u8);
@@ -376,6 +403,9 @@ pub(in crate::block) fn encode_prefix_dictionary_row_anchors<'a, R: RowSource<'a
         };
         running_offset += narrow::<u32, _>(row.len());
         row_out_offsets.push(running_offset);
+        if all_ascii && !row.is_ascii() {
+            all_ascii = false;
+        }
         match encode_prefix_dictionary_match(row, sorted_prefixes, &buckets) {
             Some(prefix_index) => {
                 row_anchors.push(narrow(prefix_index + 1));
@@ -391,8 +421,9 @@ pub(in crate::block) fn encode_prefix_dictionary_row_anchors<'a, R: RowSource<'a
     PrefixDictRowAnchors {
         row_anchors,
         row_out_offsets,
-        total_raw_bytes: running_offset as usize,
-        total_residual_bytes,
+        total_raw_bytes: u64::from(running_offset),
+        total_residual_bytes: total_residual_bytes as u64,
+        all_ascii,
     }
 }
 

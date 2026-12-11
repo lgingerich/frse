@@ -6,7 +6,7 @@
 //!    bytes (`SkeletonNibble16`, `Nibble16`, `Radix64`, `Symbol`, `Raw`, or `Empty`).
 //!
 //! Submodules:
-//! - [`select`]: Contiguous 32-row chunk sampling, Chao2 cardinality extrapolation, prefix mining,
+//! - [`select`]: Contiguous 64-row chunk sampling, Chao2 cardinality extrapolation, prefix mining,
 //!   and holdout MDL selection across Stage 1 and Stage 2.
 //! - [`anchor`]: Stage 1 builders (`WholeDictionary` + front-coding, `Stride8Prefix`,
 //!   `PrefixDictionary`, and standalone anchor compression).
@@ -22,42 +22,14 @@ use select::SMALL_BLOCK_BYTES_MAX;
 use crate::config::CodecConfig;
 use crate::util::input::RowSource;
 
-/// Fewest anchor bytes worth training a per-block `SymbolTable` for: below this,
-/// the trained table's wire overhead outweighs what it can save.
-pub(super) const ANCHOR_TRAINING_BYTES_MIN: usize = 128;
+/// Fewest anchor bytes worth attempting `FrontCoded16` / `SymbolFlat` / `FrontCodedSymbol16`
+/// compaction on `WholeDictionary` or `Stride8Prefix` anchors.
+pub(in crate::block) const COMPACT_ANCHOR_MIN_BYTES: usize = 512;
 
 /// How many times its own LCP-table wire bytes front coding must remove from a `WholeDictionary`
 /// table that also gets a `SymbolTable`: the symbol table already folds shared prefixes into
 /// multi-byte phrases, so front coding only pays when the prefixes are long.
 pub(super) const FRONT_CODING_SAVING_RATIO_MIN: usize = 3;
-
-/// Ownership helper to extract canonical validity bytes out of a validated `RowSource`.
-pub(in crate::block) trait OwnedRowSource<'a>: RowSource<'a> + Sized {
-    fn into_validity(self) -> (Option<Vec<u8>>, u32);
-}
-
-impl<'a> OwnedRowSource<'a> for crate::util::input::SliceRows<'a> {
-    #[inline]
-    fn into_validity(self) -> (Option<Vec<u8>>, u32) {
-        self.take_validity()
-    }
-}
-
-impl<'a, O: crate::util::input::ColumnOffset> OwnedRowSource<'a>
-    for crate::util::input::FlatRows<'a, O>
-{
-    #[inline]
-    fn into_validity(self) -> (Option<Vec<u8>>, u32) {
-        self.take_validity()
-    }
-}
-
-impl<'a> OwnedRowSource<'a> for crate::util::input::ViewRows<'a> {
-    #[inline]
-    fn into_validity(self) -> (Option<Vec<u8>>, u32) {
-        self.take_validity()
-    }
-}
 
 pub(in crate::block) fn collect_row_offsets<'a, R: RowSource<'a>>(rows: &R) -> (Vec<u32>, usize) {
     rows.collect_row_offsets()
@@ -69,11 +41,8 @@ pub(in crate::block) fn effective_block_config(
     config: &CodecConfig,
     estimated_raw_bytes: usize,
 ) -> CodecConfig {
-    let projected_raw_bytes = estimated_raw_bytes.saturating_mul(config.sample_scale());
-    if projected_raw_bytes < SMALL_BLOCK_BYTES_MAX && config.train_rounds() > 2 {
-        config
-            .with_train_rounds(2)
-            .expect("2 is inside TRAIN_ROUNDS_RANGE")
+    if estimated_raw_bytes < SMALL_BLOCK_BYTES_MAX && config.train_rounds() > 2 {
+        config.with_probe_limits(config.symbols_max(), 2)
     } else {
         *config
     }
@@ -93,7 +62,7 @@ mod tests {
         let config = CodecConfig::default();
         let codec = FrseCodec::with_config(config);
         let mk_row = |mut h: u64| -> Vec<u8> {
-            (0..48)
+            (0..12)
                 .map(|_| {
                     h = h.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
                     33 + ((h >> 56) as u8 % 90)
@@ -103,13 +72,12 @@ mod tests {
 
         // Case 1: tournament-selected WholeDictionary (`fallback: Some(_)`).
         // Case 2: prefilter fast-path WholeDictionary (`fallback: None`).
-        for (row_count, pool, expect_fallback) in [(1024usize, 256usize, true), (4096, 4, false)] {
-            let max_g8 =
-                (row_count / crate::block::STRIDE8_ROWS) - (32 / crate::block::STRIDE8_ROWS);
+        for (row_count, pool, expect_fallback) in [(4096usize, 300usize, true), (4096, 4, false)] {
+            let c_eff = select::smooth_chunk_count(row_count, row_count, row_count * 12);
             let mut sampled = vec![false; row_count];
-            for c in 0..16usize {
-                let s = ((c * max_g8) / 15) * crate::block::STRIDE8_ROWS;
-                sampled[s..s + 32].fill(true);
+            for k in 0..c_eff {
+                let s = select::stratified_chunk_start(row_count, c_eff, k);
+                sampled[s..s + 64].fill(true);
             }
             let mut seq = 0usize;
             let storage: Vec<Vec<u8>> = sampled
@@ -127,8 +95,14 @@ mod tests {
                 .collect();
             let refs: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
             let sample = collect_anchor_sample(&SliceRows::new(&refs, None).expect("rows"));
+            let mut scratch = crate::codecs::symbol::EncodeScratch::default();
             assert!(matches!(
-                select_anchor_mode(&sample, &config, WholeDictionaryCandidate::Included),
+                select_anchor_mode(
+                    &sample,
+                    &config,
+                    WholeDictionaryCandidate::Included,
+                    &mut scratch,
+                ),
                 AnchorChoice::WholeDictionary { fallback } if fallback.is_some() == expect_fallback
             ));
             let buf = codec.encode(&refs).expect("encode");

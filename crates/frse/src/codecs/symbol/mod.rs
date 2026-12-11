@@ -65,7 +65,7 @@ pub(crate) use query::{
     symbol_early_exit_eq_ignore_ascii_case, symbol_early_exit_starts_with,
     symbol_early_exit_starts_with_ignore_ascii_case,
 };
-pub(crate) use train::{SymbolProbeResult, SymbolProbeTargets};
+pub(crate) use train::{EncodeScratch, SymbolProbeResult, SymbolProbeTargets};
 
 use crate::config::{CodecConfig, DECODE_BUFFER_PADDING};
 
@@ -285,6 +285,16 @@ impl SymbolTable {
     #[must_use]
     pub(crate) const fn symbol_count(&self) -> u16 {
         self.symbol_count
+    }
+
+    /// True iff this dictionary contains at least one multi-byte phrase (`len_max > 1`).
+    ///
+    /// An empty (`len_max == 0`) or single-byte-only (`len_max == 1`) dictionary can never shrink
+    /// raw bytes, so callers can skip symbol encoding immediately.
+    #[inline(always)]
+    #[must_use]
+    pub(crate) const fn has_multi_byte_phrases(&self) -> bool {
+        self.len_max > 1
     }
 
     /// Allocated padded table capacity (`0` if empty, `256` for `U8`, or a power-of-two tier

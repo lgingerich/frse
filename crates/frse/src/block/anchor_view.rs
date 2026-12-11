@@ -2198,36 +2198,34 @@ mod tests {
         let fc = AnchorView::validate(AnchorEncoding::FrontCoded16, &fc_wire, None, true, true)
             .expect("fc16");
 
-        let flat_rows = FlatRows::new_at(&data, &offsets, None, 0).expect("flat_rows");
         let empty: &[&[u8]] = &[];
-        let choice = select_symbol_table(&flat_rows, &empty, &cfg);
-        let mut tok_offsets = Vec::new();
-        let mut sym_stream = Vec::new();
-        choice
-            .encoder()
-            .encode_rows_uniform(&flat_rows, &mut tok_offsets, &mut sym_stream);
-        let mut sym_table_wire = Vec::new();
-        choice.symbol_table().write_wire(&mut sym_table_wire);
+        let build_sym_wire =
+            |rows: &FlatRows<'_, u32>, scratch: &mut crate::codecs::symbol::EncodeScratch| {
+                let (table, enc) = select_symbol_table(rows, &empty, &cfg, scratch);
+                let (mut offs, mut stream, mut tbl_wire) = (Vec::new(), Vec::new(), Vec::new());
+                enc.encode_rows_uniform(rows, scratch.short2_mut(), &mut offs, &mut stream);
+                table.write_wire(&mut tbl_wire);
+                (table, tbl_wire, offs, stream)
+            };
+
+        let flat_rows = FlatRows::new_at(&data, &offsets, None, 0).expect("flat_rows");
+        let mut scratch = crate::codecs::symbol::EncodeScratch::default();
+        let (sym_table, sym_table_wire, tok_offsets, sym_stream) =
+            build_sym_wire(&flat_rows, &mut scratch);
         let mut sym_flat_wire = Vec::new();
         write_symbol_flat_anchors(&tok_offsets, &sym_stream, &mut sym_flat_wire);
         let sym_flat = AnchorView::validate(
             AnchorEncoding::SymbolFlat,
             &sym_flat_wire,
-            Some((&sym_table_wire, choice.symbol_table())),
+            Some((&sym_table_wire, &sym_table)),
             true,
             true,
         )
         .expect("sym_flat");
 
         let fc_rows = FlatRows::new_at(&fc_payload, &fc_offsets, None, 0).expect("fc_rows");
-        let fc_choice = select_symbol_table(&fc_rows, &empty, &cfg);
-        let mut fc_tok_offsets = Vec::new();
-        let mut fc_sym_stream = Vec::new();
-        fc_choice
-            .encoder()
-            .encode_rows_uniform(&fc_rows, &mut fc_tok_offsets, &mut fc_sym_stream);
-        let mut fc_sym_table_wire = Vec::new();
-        fc_choice.symbol_table().write_wire(&mut fc_sym_table_wire);
+        let (fc_table, fc_sym_table_wire, fc_tok_offsets, fc_sym_stream) =
+            build_sym_wire(&fc_rows, &mut scratch);
         let mut fc_sym_wire = Vec::new();
         write_front_coded_symbol16_anchors(
             narrow(entries.len()),
@@ -2240,7 +2238,7 @@ mod tests {
         let fc_sym = AnchorView::validate(
             AnchorEncoding::FrontCodedSymbol16,
             &fc_sym_wire,
-            Some((&fc_sym_table_wire, fc_choice.symbol_table())),
+            Some((&fc_sym_table_wire, &fc_table)),
             true,
             true,
         )
@@ -2461,20 +2459,24 @@ mod tests {
         // SymbolFlat via trained encoder
         let flat_rows = FlatRows::new_at(&data, &offsets, None, 0).expect("flat_rows");
         let empty: &[&[u8]] = &[];
-        let choice = select_symbol_table(&flat_rows, &empty, &cfg);
+        let mut scratch = crate::codecs::symbol::EncodeScratch::default();
+        let (sym_table, sym_enc) = select_symbol_table(&flat_rows, &empty, &cfg, &mut scratch);
         let mut tok_offsets = Vec::new();
         let mut sym_stream = Vec::new();
-        choice
-            .encoder()
-            .encode_rows_uniform(&flat_rows, &mut tok_offsets, &mut sym_stream);
+        sym_enc.encode_rows_uniform(
+            &flat_rows,
+            scratch.short2_mut(),
+            &mut tok_offsets,
+            &mut sym_stream,
+        );
         let mut sym_table_wire = Vec::new();
-        choice.symbol_table().write_wire(&mut sym_table_wire);
+        sym_table.write_wire(&mut sym_table_wire);
         let mut sym_flat_wire = Vec::new();
         write_symbol_flat_anchors(&tok_offsets, &sym_stream, &mut sym_flat_wire);
         let sym_flat = AnchorView::validate(
             AnchorEncoding::SymbolFlat,
             &sym_flat_wire,
-            Some((&sym_table_wire, choice.symbol_table())),
+            Some((&sym_table_wire, &sym_table)),
             require_sorted,
             check_ascii,
         )
@@ -2483,14 +2485,17 @@ mod tests {
         // FrontCodedSymbol16 via trained encoder
         let (fc_offsets, fc_payload) = build_front_coded16_groups(&offsets, &data);
         let fc_rows = FlatRows::new_at(&fc_payload, &fc_offsets, None, 0).expect("fc_rows");
-        let fc_choice = select_symbol_table(&fc_rows, &empty, &cfg);
+        let (fc_table, fc_enc) = select_symbol_table(&fc_rows, &empty, &cfg, &mut scratch);
         let mut fc_tok_offsets = Vec::new();
         let mut fc_sym_stream = Vec::new();
-        fc_choice
-            .encoder()
-            .encode_rows_uniform(&fc_rows, &mut fc_tok_offsets, &mut fc_sym_stream);
+        fc_enc.encode_rows_uniform(
+            &fc_rows,
+            scratch.short2_mut(),
+            &mut fc_tok_offsets,
+            &mut fc_sym_stream,
+        );
         let mut fc_sym_table_wire = Vec::new();
-        fc_choice.symbol_table().write_wire(&mut fc_sym_table_wire);
+        fc_table.write_wire(&mut fc_sym_table_wire);
         let mut fc_sym_wire = Vec::new();
         write_front_coded_symbol16_anchors(
             narrow(entries.len()),
@@ -2503,7 +2508,7 @@ mod tests {
         let fc_sym = AnchorView::validate(
             AnchorEncoding::FrontCodedSymbol16,
             &fc_sym_wire,
-            Some((&fc_sym_table_wire, fc_choice.symbol_table())),
+            Some((&fc_sym_table_wire, &fc_table)),
             require_sorted,
             check_ascii,
         )
@@ -2729,16 +2734,18 @@ mod tests {
             let (fc_offsets, fc_payload) = build_front_coded16_groups(&offsets, &data);
 
             let fc_rows = FlatRows::new_at(&fc_payload, &fc_offsets, None, 0).expect("fc_rows");
-            let fc_choice = select_symbol_table(&fc_rows, &empty, &cfg);
+            let mut scratch = crate::codecs::symbol::EncodeScratch::default();
+            let (fc_table, fc_enc) = select_symbol_table(&fc_rows, &empty, &cfg, &mut scratch);
             let mut fc_tok_offsets = Vec::new();
             let mut fc_sym_stream = Vec::new();
-            fc_choice.encoder().encode_rows_uniform(
+            fc_enc.encode_rows_uniform(
                 &fc_rows,
+                scratch.short2_mut(),
                 &mut fc_tok_offsets,
                 &mut fc_sym_stream,
             );
             let mut fc_sym_table_wire = Vec::new();
-            fc_choice.symbol_table().write_wire(&mut fc_sym_table_wire);
+            fc_table.write_wire(&mut fc_sym_table_wire);
 
             let mut wire = Vec::new();
             write_front_coded_symbol16_anchors(
@@ -2754,7 +2761,7 @@ mod tests {
             let view = AnchorView::validate(
                 AnchorEncoding::FrontCodedSymbol16,
                 &wire,
-                Some((&fc_sym_table_wire, fc_choice.symbol_table())),
+                Some((&fc_sym_table_wire, &fc_table)),
                 true,
                 true,
             )
@@ -2783,11 +2790,7 @@ mod tests {
                 Err(FrseError::IdOutOfBounds { .. })
             ));
 
-            assert_corrupt_fc_symbol16_header_rejected(
-                &wire,
-                &fc_sym_table_wire,
-                fc_choice.symbol_table(),
-            );
+            assert_corrupt_fc_symbol16_header_rejected(&wire, &fc_sym_table_wire, &fc_table);
         }
     }
 }

@@ -2604,24 +2604,22 @@ fn filter_eq_direct_radix_empty(
     selection_mask: Option<&[u64]>,
     out: &mut [u64],
 ) {
-    if !matches!(ctx.meta, ParsedRadixMeta::SkeletonNibble16 { .. }) {
-        let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
-        for (g, out_word) in out.iter_mut().enumerate().take(lens.group_count()) {
-            let mut active = active_word(page, selection_mask, g);
-            if active == 0 {
-                continue;
-            }
-            let _ = lens.unpack_group(g, &mut rlen_buf);
-            let mut bits = 0u64;
-            while active != 0 {
-                let lane = active.trailing_zeros() as usize;
-                active &= active - 1;
-                if rlen_buf[lane] == 0 {
-                    bits |= 1u64 << lane;
-                }
-            }
-            *out_word = bits;
+    let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
+    for (g, out_word) in out.iter_mut().enumerate().take(lens.group_count()) {
+        let mut active = active_word(page, selection_mask, g);
+        if active == 0 {
+            continue;
         }
+        let _ = lens.unpack_group(g, &mut rlen_buf);
+        let mut bits = 0u64;
+        while active != 0 {
+            let lane = active.trailing_zeros() as usize;
+            active &= active - 1;
+            if rlen_buf[lane] == 0 {
+                bits |= 1u64 << lane;
+            }
+        }
+        *out_word = bits;
     }
     patch_page_exceptions(page, selection_mask, ctx.exceptions, out, |raw| {
         raw.is_empty()
