@@ -1,4 +1,4 @@
-//! Single-source-of-truth v2 wire-length and scaled-estimate functions shared by all mode
+//! Single-source-of-truth wire-length and scaled-estimate functions shared by all mode
 //! selectors, residual encoders, and emitters.
 //!
 //! Every formula here mirrors the exact `FRSE` (`version = 1`) directory-indexed wire layout in
@@ -62,10 +62,10 @@ pub(crate) const fn validity_wire_len(
 }
 
 // ================================================================================================
-// IndexedPackedU32 (v2 zero-copy directory-indexed 64-element FoR)
+// IndexedPackedU32 (zero-copy directory-indexed 64-element FoR)
 // ================================================================================================
 
-/// Exact v2 [`IndexedPackedU32`](crate::util::indexed_packed::IndexedPackedU32) wire length for
+/// Exact [`IndexedPackedU32`](crate::util::indexed_packed::IndexedPackedU32) wire length for
 /// `values` (zero heap allocations).
 #[must_use]
 pub(crate) fn indexed_packed_u32_wire_len(values: &[u32]) -> usize {
@@ -89,7 +89,7 @@ pub(crate) fn indexed_packed_u32_wire_len(values: &[u32]) -> usize {
     1 + group_count * INDEXED_PACKED_DIR_ENTRY_BYTES + u64_to_usize(sink.written_bytes())
 }
 
-/// Exact v2 [`IndexedPackedU32`](crate::util::indexed_packed::IndexedPackedU32) wire length for
+/// Exact [`IndexedPackedU32`](crate::util::indexed_packed::IndexedPackedU32) wire length for
 /// element lengths derived from monotonic prefix-sum `offsets` (`offsets.len() == count + 1`,
 /// zero heap allocations).
 #[must_use]
@@ -145,7 +145,7 @@ pub(crate) fn indexed_packed_u32_lens_wire_len(offsets: &[u32]) -> usize {
     1 + group_count * INDEXED_PACKED_DIR_ENTRY_BYTES + u64_to_usize(sink.written_bytes())
 }
 
-/// Scaled v2 `IndexedPackedU32` wire-length estimate for `full_count` values extrapolating from
+/// Scaled `IndexedPackedU32` wire-length estimate for `full_count` values extrapolating from
 /// `sample_values`. Returns the exact byte length when `sample_values.len() == full_count`.
 #[must_use]
 pub(crate) fn estimate_indexed_packed_u32_slice_scaled(
@@ -180,7 +180,7 @@ pub(crate) fn estimate_indexed_packed_u32_slice_scaled(
     }
 }
 
-/// Scaled v2 `IndexedPackedU32` wire-length estimate for `full_count` lengths extrapolating from
+/// Scaled `IndexedPackedU32` wire-length estimate for `full_count` lengths extrapolating from
 /// sample prefix-sum `sample_offsets`. Returns the exact byte length when
 /// `sample_offsets.len() == full_count + 1`.
 #[must_use]
@@ -233,7 +233,7 @@ pub(crate) fn estimate_indexed_packed_u32_lens_scaled(
     }
 }
 
-/// Upper-bound v2 `IndexedPackedU32` wire length for `count` values bounded by `values`.
+/// Upper-bound `IndexedPackedU32` wire length for `count` values bounded by `values`.
 #[must_use]
 pub(crate) const fn estimate_indexed_packed_u32_range(
     count: usize,
@@ -267,10 +267,10 @@ pub(crate) const fn estimate_indexed_packed_u32_range(
 }
 
 // ================================================================================================
-// MiniBlockIds (v2 inline-sparse indexed layout)
+// MiniBlockIds (inline-sparse indexed wire layout)
 // ================================================================================================
 
-/// Exact v2 `MiniBlockIds` wire length (`4 + 8 * G + packed_bytes`, where each Sparse group
+/// Exact `MiniBlockIds` wire length (`4 + 8 * G + packed_bytes`, where each Sparse group
 /// stores its 8-byte `u64` exception mask inline inside `packed_bytes`).
 #[cfg(test)]
 #[inline]
@@ -280,7 +280,7 @@ pub(crate) const fn mini_block_ids_wire_len(row_count: usize, packed_data_len: u
     MINI_BLOCK_HEADER_BYTES + group_count * (2 * size_of::<u32>()) + packed_data_len
 }
 
-/// Scaled v2 `MiniBlockIds` wire estimate for `WholeDictionary` pre-filtering.
+/// Scaled `MiniBlockIds` wire estimate for `WholeDictionary` pre-filtering.
 #[must_use]
 pub(crate) fn estimate_mini_block_ids_wire(
     row_count: usize,
@@ -319,7 +319,7 @@ pub(crate) fn estimate_mini_block_ids_wire(
 // AnchorTable layouts (all 4 AnchorEncoding variants)
 // ================================================================================================
 
-/// Exact v2 `Flat` (`00`) anchor section wire length:
+/// Exact `Flat` (`00`) anchor section wire length:
 /// `n_anchors (4) + offsets ((n_anchors + 1) * 4) + data_bytes`.
 #[inline]
 #[must_use]
@@ -327,7 +327,7 @@ pub(crate) const fn flat_anchors_wire_len(n_anchors: usize, data_bytes: usize) -
     size_of::<u32>() + (n_anchors + 1) * size_of::<u32>() + data_bytes
 }
 
-/// Exact v2 `FrontCoded16` (`01`) anchor section wire length:
+/// Exact `FrontCoded16` (`01`) anchor section wire length:
 /// `n_anchors (4) + group_offsets ((ceil(n_anchors / 16) + 1) * 4) + fc_payload_bytes`.
 #[inline]
 #[must_use]
@@ -339,7 +339,7 @@ pub(crate) const fn front_coded16_anchors_wire_len(
     size_of::<u32>() + (n_groups + 1) * size_of::<u32>() + fc_payload_bytes
 }
 
-/// Exact v2 `SymbolFlat` (`10`) anchor section wire length:
+/// Exact `SymbolFlat` (`10`) anchor section wire length:
 /// `n_anchors (4) + tok_counts_wire_len (4) + tok_counts_wire + symbol_stream_bytes`.
 #[inline]
 #[must_use]
@@ -350,7 +350,7 @@ pub(crate) const fn symbol_flat_anchors_wire_len(
     size_of::<u32>() + size_of::<u32>() + tok_counts_wire_len + symbol_stream_bytes
 }
 
-/// Exact v2 `FrontCodedSymbol16` (`11`) anchor section wire length:
+/// Exact `FrontCodedSymbol16` (`11`) anchor section wire length:
 /// `n_anchors (4) + total_materialized_bytes (4) + quarter_fc_bytes (16)
 /// + group_token_offsets ((ceil(n_anchors / 16) + 1) * 4) + symbol_stream_bytes`.
 #[inline]

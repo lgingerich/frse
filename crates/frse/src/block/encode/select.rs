@@ -1379,7 +1379,7 @@ fn estimate_framed_residuals_wire(
         }
     };
 
-    // 1. Raw baseline (exact v2 `[7] RESIDUALS`: includes `4 * G` offsets for PrefixDictionary).
+    // 1. Raw baseline (exact `[7] RESIDUALS`: includes `4 * G` offsets for PrefixDictionary).
     let mut best_wire = wire_cost::raw_residual_wire_len(
         anchor_mode,
         context.row_count as usize,

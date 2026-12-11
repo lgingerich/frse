@@ -126,7 +126,7 @@ pub(crate) struct MiniBlockIds {
     group_constant: Vec<u32>,
     /// Byte offsets into `packed_data` per group (empty when all groups are constant).
     group_offsets: Vec<u32>,
-    /// Exact v2 wire payload: for each Packed group, its bit-packed lanes; for each Sparse group,
+    /// Exact wire payload: for each Packed group, its bit-packed lanes; for each Sparse group,
     /// its 8-byte little-endian `u64` exception mask followed immediately by its bit-packed
     /// exception IDs.
     packed_data: Vec<u8>,
@@ -534,13 +534,13 @@ fn check_packed_group_padding(
 }
 
 // ================================================================================================
-// ZERO-COPY `MiniBlockIdsView<'a>` (v2 fixed-stride indexed wire format)
+// ZERO-COPY `MiniBlockIdsView<'a>` (fixed-stride indexed wire format)
 // ================================================================================================
 
 pub(crate) const INDEXED_HEADER_BYTES: usize = 4;
 
 impl MiniBlockIds {
-    /// Serialize this `MiniBlockIds` array in the zero-copy v2 fixed-stride indexed wire format:
+    /// Serialize this `MiniBlockIds` array in the zero-copy fixed-stride indexed wire format:
     /// `[bit_width: u8][0, 0, 0][group_constant: u32 * G][group_offsets: u32 * G][packed_data]`.
     ///
     /// Sparse groups set bit 31 (`SPARSE_FLAG`) in `group_constant[g]` and store their 8-byte
@@ -565,7 +565,7 @@ impl MiniBlockIds {
     }
 }
 
-/// Zero-copy borrowed view over a v2 fixed-stride indexed `MiniBlockIds` wire section.
+/// Zero-copy borrowed view over a fixed-stride indexed `MiniBlockIds` wire section.
 ///
 /// Opens in strict `O(1)` with zero heap allocations and requires NO `+8B` trailing padding on
 /// `packed_data`: any final-group 8-byte over-read falls back to a stack-allocated `[0u8; 8]`
@@ -581,7 +581,7 @@ pub(crate) struct MiniBlockIdsView<'a> {
 }
 
 impl<'a> MiniBlockIdsView<'a> {
-    /// Open a v2 indexed `MiniBlockIds` section in strict `O(1)` time (for trusted or CRC-verified
+    /// Open an indexed `MiniBlockIds` section in strict `O(1)` time (for trusted or CRC-verified
     /// wire buffers).
     pub(crate) fn open_trusted(
         bytes: &'a [u8],
@@ -597,7 +597,7 @@ impl<'a> MiniBlockIdsView<'a> {
         let bit_width = bytes[0];
         if bytes[1] != 0 || bytes[2] != 0 || bytes[3] != 0 {
             return Err(FrseError::CorruptBlock {
-                detail: "invalid mini-block v2 header flags",
+                detail: "invalid mini-block header flags",
             });
         }
         let expected_bw = id_bit_width(dict_count as usize);
@@ -628,7 +628,7 @@ impl<'a> MiniBlockIdsView<'a> {
         })
     }
 
-    /// Validate an untrusted v2 indexed `MiniBlockIds` section with zero heap allocations:
+    /// Validate an untrusted indexed `MiniBlockIds` section with zero heap allocations:
     /// checks header, directory offsets, inline sparse masks, zero trailing padding bits, exact
     /// packed payload coverage, and every dictionary ID `< dict_count`.
     pub(crate) fn validate(

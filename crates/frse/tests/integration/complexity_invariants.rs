@@ -227,7 +227,7 @@ fn whole_dictionary_forged_anchor_count_bomb_rejected_by_page() {
     wire.extend_from_slice(&u32::MAX.to_le_bytes());
     wire.extend_from_slice(&4u32.to_le_bytes());
     wire.extend_from_slice(&0u32.to_le_bytes());
-    // Minimal MiniBlockIds v2 section: 4B header + 4B kind + 4B offset.
+    // Minimal MiniBlockIds wire section: 4B header + 4B kind + 4B offset.
     wire.extend_from_slice(&[0u8; 12]);
 
     let tight = DecodeOptions::new()

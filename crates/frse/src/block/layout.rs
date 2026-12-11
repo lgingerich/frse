@@ -32,7 +32,7 @@
 //! │  32..40 [2] RADIX_META    Alphabet16/64 + optional SkeletonTemplate         │
 //! │  40..48 [3] ANCHOR_TABLE  AnchorView (Flat/FrontCoded16/Symbol/FC+Symbol)   │
 //! │  48..56 [4] ROW_LENS      IndexedPackedU32 (decoded byte lengths)           │
-//! │  56..64 [5] AUX_IDS       MiniBlockIds v2 / prefix_lens / row_anchors       │
+//! │  56..64 [5] AUX_IDS       MiniBlockIds / prefix_lens / row_anchors          │
 //! │  64..72 [6] EXCEPTIONS    RadixExceptions PFOR sidecar                      │
 //! │  72..80 [7] RESIDUALS     Per-group offsets + unpadded residual payload     │
 //! ├─────────────────────────────────────────────────────────────────────────────┤
