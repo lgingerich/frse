@@ -15,6 +15,7 @@ mod corpus;
 mod parquet_codecs;
 mod real;
 mod selectivity;
+mod stress_4d;
 
 use std::hint::black_box;
 use std::time::Instant;
@@ -45,6 +46,7 @@ fn main() {
         "configs" => run_configs(),
         "apis" => apis::run_apis(&args[1..]),
         "selectivity" => selectivity::run_selectivity(&args[1..]),
+        "stress_4d" => stress_4d::run_stress_4d(&args[1..]),
         "all" => {
             real::run_official_synth();
             println!();
@@ -79,6 +81,7 @@ fn print_usage() {
         "                          Predicate-pushdown selectivity sweep (0.1%..100%) vs Dec+Scan\n",
         "  configs                 CodecConfig & SeedDictionary @ 64 KB pages\n",
         "  apis [--block-kb N]     Scalar row APIs, filters, filter_in by needle count\n",
+        "  stress_4d [--csv path]  4D adversarial stress matrix (size, length, nulls, entropy, skew)\n",
         "  all                     Run official_synth, queries, selectivity, configs, and apis"
     ));
 }

@@ -12,6 +12,14 @@ Read `docs/ARCHITECTURE.md` before non-trivial changes.
 - Admit uncertainty instead of guessing.
 - No filler openers ("Great question", "Certainly"). Start with the answer or action; end with what changed and how it was verified.
 
+## Design Invariants: Full-Domain Robustness
+FRSE's singular goal is to be the best string encoding across **all** string workloads and **all** columnar file formats (Parquet, Vortex, Lance, DuckDB, Polars, Velox, Arrow). Never locally scope a design, sampler, heuristic, or optimization to one "typical" workload—stress-test every design against the full 4D domain:
+- **Block sizes:** 1 row / tiny blocks (< 256 B) → 4–64 KiB pages → 1 MiB Parquet pages → 122K-row DuckDB groups → multi-hundred-MiB / 4 GiB (`BLOCK_UNCOMPRESSED_BYTES_MAX`) arrays (watching peak RAM and per-thread TLS).
+- **Row lengths & skew:** 0 B all-empty → 1–3 B codes → 16–128 B strings → 64 KiB JSON/HTML → 10 MiB+ single blobs → bimodal mixtures (e.g., 99% 8 B + 1% 1 MiB outliers).
+- **Nullability:** 0% NULL → 1 NULL in 1M+ rows (must not degrade O(sample) to O(N)) → 50% scattered → 99.9% clustered at start/middle/end → 100% NULL, under both `store_validity(true)` and `store_validity(false)`.
+- **Distributions & entropy:** constant, low-cardinality enum, sorted/clustered runs, periodic (stride-8/32/64), bimodal (hot + unique), distribution shifts (first half ≠ second half), structured (UUID, URL, log, JSON, CJK/multibyte UTF-8), and high-entropy (hex, ULID/Base32, Base64, random/encrypted/compressed 256-byte binary).
+- **Derive thresholds, never guess:** Prefer algorithms that eliminate thresholds altogether. Where a bound is irreducible, derive it from wire-format break-even algebra, information theory, or cache geometry, document the derivation in a brief comment, and lock it with a test or `const`/`assert!` so it cannot drift.
+
 ## Minimum Code That Works
 Understand the problem and trace the real flow first, then stop at the first rung that holds:
 1. Does this need to be built at all? (YAGNI)
