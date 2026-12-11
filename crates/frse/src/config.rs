@@ -49,6 +49,7 @@ pub struct CodecConfig {
     checksum: bool,
     whole_dictionary: bool,
     store_validity: bool,
+    sample_scale: usize,
     #[cfg(feature = "ablation")]
     ablation_disable: u8,
 }
@@ -66,6 +67,7 @@ impl Default for CodecConfig {
             checksum: false,
             whole_dictionary: true,
             store_validity: true,
+            sample_scale: 1,
             #[cfg(feature = "ablation")]
             ablation_disable: 0,
         }
@@ -149,6 +151,19 @@ impl CodecConfig {
         self
     }
 
+    /// Set the projected chunk-to-sample scale factor used when encoding a subsample during
+    /// container-level scheme selection (default `1`).
+    ///
+    /// Values `< 1` are clamped to `1`. When `sample_scale > 1`, the trainer and selector project
+    /// raw and payload byte counts by `sample_scale` and amortize fixed symbol-table wire costs
+    /// across the projected full chunk; `sample_scale == 1` preserves default full-block behavior.
+    #[inline]
+    #[must_use]
+    pub const fn with_sample_scale(mut self, sample_scale: usize) -> Self {
+        self.sample_scale = if sample_scale < 1 { 1 } else { sample_scale };
+        self
+    }
+
     /// Maximum symbol dictionary capacity (default `4096`).
     ///
     /// Values `<= 256` naturally stay in 8-bit (`SymbolWidth::U8`, `<= 4 KB` L1d-resident) and skip
@@ -188,6 +203,24 @@ impl CodecConfig {
     #[must_use]
     pub const fn store_validity(&self) -> bool {
         self.store_validity
+    }
+
+    /// Projected chunk-to-sample scale factor (default `1`, always `>= 1`).
+    #[must_use]
+    pub const fn sample_scale(&self) -> usize {
+        self.sample_scale
+    }
+
+    /// Amortize a fixed per-block wire cost across [`Self::sample_scale`].
+    ///
+    /// Returns `fixed_bytes` unchanged when `sample_scale == 1`.
+    #[inline]
+    pub(crate) const fn amortize_fixed_bytes(&self, fixed_bytes: usize) -> usize {
+        if self.sample_scale <= 1 {
+            fixed_bytes
+        } else {
+            fixed_bytes.div_ceil(self.sample_scale)
+        }
     }
 
     /// Enable or disable Stage 1 `WholeDictionary` selection (benchmark ablation alias for
@@ -382,6 +415,127 @@ mod tests {
             AnchorMode::WholeDictionary
         );
         assert!(null_buf.as_page().all_null());
+    }
+
+    #[test]
+    fn sample_scale_defaults_and_clamps_zero_to_one() {
+        assert_eq!(CodecConfig::default().sample_scale(), 1);
+        assert_eq!(CodecConfig::default().with_sample_scale(0).sample_scale(), 1);
+        assert_eq!(CodecConfig::default().with_sample_scale(1).sample_scale(), 1);
+        assert_eq!(
+            CodecConfig::default().with_sample_scale(64).sample_scale(),
+            64
+        );
+    }
+
+    #[test]
+    fn sample_scale_one_is_byte_identical_to_default() {
+        let rows: Vec<Vec<u8>> = (0..1024usize)
+            .map(|i| {
+                format!(
+                    "https://cdn-{:02}.example.org/assets/v2/region-{}/item-{i:04}.json",
+                    i % 13,
+                    i % 7
+                )
+                .into_bytes()
+            })
+            .collect();
+        let slices: Vec<&[u8]> = rows.iter().map(Vec::as_slice).collect();
+
+        let default_buf = FrseCodec::with_config(CodecConfig::default())
+            .encode(&slices)
+            .expect("default encode");
+        let scale1_buf = FrseCodec::with_config(CodecConfig::default().with_sample_scale(1))
+            .encode(&slices)
+            .expect("scale=1 encode");
+        assert_eq!(default_buf.as_bytes(), scale1_buf.as_bytes());
+    }
+
+    #[test]
+    fn sample_scale_64_unlocks_u12_and_reduces_amortized_payload_on_subsample() {
+        use crate::codecs::symbol::{SymbolTable, SymbolWidth};
+
+        // 1,024-row natural-text/URL subsample (~35 KiB raw) with 250 distinct 11-byte phrases
+        // spanning ASCII + high bytes so `U8`'s 256-entry table cannot hold the full vocabulary:
+        // `sample_scale = 1` stays in `U8` (payload < `U12_PAYLOAD_BYTES_MIN`), while
+        // `sample_scale = 64` (projected ~2.2 MiB full chunk) unlocks `U12` with a larger
+        // dictionary and smaller amortized payload.
+        let vocab: Vec<Vec<u8>> = (0..250usize)
+            .map(|id| {
+                [
+                    format!("u{id:03}_k{id:03}").into_bytes(),
+                    vec![
+                        0x80 + crate::util::narrow::<u8, _>(id % 120),
+                        0x21 + crate::util::narrow::<u8, _>((id / 3) % 60),
+                    ],
+                ]
+                .concat()
+            })
+            .collect();
+
+        let rows: Vec<Vec<u8>> = (0..1024usize)
+            .map(|i| {
+                (0..3)
+                    .map(|k| vocab[(i * 7 + k * 79) % vocab.len()].as_slice())
+                    .collect::<Vec<_>>()
+                    .join(&b'/')
+            })
+            .collect();
+        let slices: Vec<&[u8]> = rows.iter().map(Vec::as_slice).collect();
+        let total_raw: usize = slices.iter().map(|r| r.len()).sum();
+        assert!(
+            (25 * 1024..=50 * 1024).contains(&total_raw),
+            "expected ~25-50 KiB subsample, got {total_raw} bytes"
+        );
+
+        let cfg_default = CodecConfig::default().with_whole_dictionary(false);
+        let cfg_scaled = cfg_default.with_sample_scale(64);
+
+        let row_slice = slices.as_slice();
+        let (tbl_default, _) = SymbolTable::train_scaled(&row_slice, 0, &cfg_default);
+        let (tbl_scaled, _) = SymbolTable::train_scaled(&row_slice, 0, &cfg_scaled);
+        assert_eq!(tbl_default.width(), SymbolWidth::U8);
+        assert_eq!(tbl_scaled.width(), SymbolWidth::U12);
+        assert!(
+            tbl_scaled.symbol_count() > tbl_default.symbol_count(),
+            "expected scaled U12 table ({}) to hold more symbols than default U8 table ({})",
+            tbl_scaled.symbol_count(),
+            tbl_default.symbol_count()
+        );
+
+        let buf_default = FrseCodec::with_config(cfg_default)
+            .encode(&slices)
+            .expect("default encode");
+        let buf_scaled = FrseCodec::with_config(cfg_scaled)
+            .encode(&slices)
+            .expect("scaled encode");
+
+        let page_default = buf_default.as_page();
+        let page_scaled = buf_scaled.as_page();
+        let amortized_default = (buf_default.compressed_bytes()
+            - page_default.fixed_overhead_bytes())
+            * 64
+            + page_default.fixed_overhead_bytes();
+        let amortized_scaled = (buf_scaled.compressed_bytes() - page_scaled.fixed_overhead_bytes())
+            * 64
+            + page_scaled.fixed_overhead_bytes();
+        assert!(
+            amortized_scaled < amortized_default,
+            "expected sample_scale=64 amortized chunk wire ({amortized_scaled}) < default ({amortized_default})"
+        );
+
+        // Verify lossless roundtrip of the sample_scale=64 wire block.
+        let opened =
+            crate::FrsePage::open(buf_scaled.as_bytes(), &DecodeOptions::new()).expect("open");
+        let (mut data, mut offsets) = (Vec::new(), Vec::new());
+        opened.decode().all(&mut data, &mut offsets);
+        for (i, &expected) in slices.iter().enumerate() {
+            assert_eq!(
+                &data[offsets[i] as usize..offsets[i + 1] as usize],
+                expected,
+                "row {i} mismatch"
+            );
+        }
     }
 }
 

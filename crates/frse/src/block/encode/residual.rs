@@ -375,6 +375,7 @@ pub(in crate::block) fn encode_symbol_or_radix64_or_raw<'a, R: RowSource<'a>>(
     choice: &SymbolChoice,
     radix64_candidate: Option<Radix64Candidate>,
     framing: ResidualFraming,
+    config: &CodecConfig,
 ) -> ResidualData {
     let mut best_symbol: Option<(usize, ResidualData)> = None;
     if !choice.encoder().is_empty() {
@@ -384,7 +385,8 @@ pub(in crate::block) fn encode_symbol_or_radix64_or_raw<'a, R: RowSource<'a>>(
             .encoder()
             .encode_rows_uniform(residuals, &mut token_offsets, &mut payload);
         let offsets_wire = packed_u32_lens_wire_len(&token_offsets);
-        let symbol_wire = payload.len() + offsets_wire + choice.wire_overhead();
+        let symbol_wire =
+            payload.len() + offsets_wire + config.amortize_fixed_bytes(choice.wire_overhead());
         if symbol_wire < total_residual_bytes {
             payload.resize(payload.len() + RESIDUAL_PADDING_BYTES, 0);
             shrink_if_oversized(&mut payload);

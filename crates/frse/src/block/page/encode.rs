@@ -341,7 +341,7 @@ fn select_whole_dict_symbol_candidate(
             choice.symbol_table().write_wire(&mut sym_table_wire);
             let mut sym_flat_wire = Vec::new();
             write_symbol_flat_anchors(&tok_offsets, &sym_stream, &mut sym_flat_wire);
-            let total = sym_flat_wire.len() + sym_table_wire.len();
+            let total = sym_flat_wire.len() + config.amortize_fixed_bytes(sym_table_wire.len());
             best = Some((FLAG_ANCHOR_SYMBOL, sym_flat_wire, sym_table_wire, total));
         }
     }
@@ -363,7 +363,7 @@ fn select_whole_dict_symbol_candidate(
                 &fc_sym_stream,
                 &mut fc_sym_wire,
             );
-            let total = fc_sym_wire.len() + fc_sym_table_wire.len();
+            let total = fc_sym_wire.len() + config.amortize_fixed_bytes(fc_sym_table_wire.len());
             // Require FrontCodedSymbol16 to save at least 10% over SymbolFlat to justify
             // two-stage front-code splicing overhead when SymbolFlat is within 10%.
             if best.as_ref().is_none_or(|b| total * 100 <= b.3 * 90) {
@@ -464,7 +464,7 @@ fn select_stride8_anchor_wire(
                     choice.symbol_table().write_wire(&mut sym_table_wire);
                     let mut sym_wire = Vec::new();
                     write_symbol_flat_anchors(&tok_offsets, &sym_stream, &mut sym_wire);
-                    let total = sym_wire.len() + sym_table_wire.len();
+                    let total = sym_wire.len() + config.amortize_fixed_bytes(sym_table_wire.len());
                     if total * 100 <= flat_size * 88 {
                         return (FLAG_ANCHOR_SYMBOL, sym_wire, Some(sym_table_wire));
                     }
@@ -667,6 +667,7 @@ fn encode_framed_residuals<'a, R: RowSource<'a>, E: RowSource<'a>>(
         &choice,
         deferred_radix64,
         framing,
+        config,
     )
 }
 

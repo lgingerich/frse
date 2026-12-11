@@ -322,7 +322,9 @@ fn select_anchor_mode_evaluate<'a>(
     candidates: AnchorCandidates<'a>,
 ) -> AnchorChoice<'a> {
     let row_count = sample.row_count();
-    let small_block = sample.estimated_total_raw_bytes() < SMALL_BLOCK_BYTES_MAX;
+    let small_block =
+        sample.estimated_total_raw_bytes().saturating_mul(config.sample_scale())
+            < SMALL_BLOCK_BYTES_MAX;
     assert!(
         !eval_slice.is_empty(),
         "the eval rows are the non-empty sample, or odd chunks of a >= 128-row holdout split"
@@ -1044,7 +1046,7 @@ fn estimate_framed_residuals_wire_symbol_stage(
     };
     let offsets_wire =
         estimate_packed_u32_lens_scaled(&residual_token_offsets, context.row_count as usize);
-    let wire = table_wire_len as usize
+    let wire = context.config.amortize_fixed_bytes(table_wire_len as usize)
         + offsets_wire
         + PAYLOAD_LEN_BYTES
         + scale_bytes(residual_payload_bytes as usize, context.eval_scale);
@@ -1136,7 +1138,7 @@ fn estimate_framed_residuals_wire_symbol(
     let sample_payload = choice
         .symbol_table()
         .payload_byte_len(token_offsets[residual_rows.len()] as usize);
-    let symbol_table_wire = choice.wire_overhead();
+    let symbol_table_wire = context.config.amortize_fixed_bytes(choice.wire_overhead());
     let offsets_wire = estimate_packed_u32_lens_scaled(&token_offsets, context.row_count as usize);
     Some(
         symbol_table_wire
@@ -1183,7 +1185,7 @@ fn estimate_anchor_payload_wire(
             let extra = if residual_estimate.pays_symbol_table {
                 0
             } else {
-                *table_wire_len as usize
+                context.config.amortize_fixed_bytes(*table_wire_len as usize)
             };
             let compressed_full = extra + scale_bytes(*anchor_payload_bytes as usize, anchor_scale);
             return compressed_full.min(raw_full);
@@ -1192,7 +1194,7 @@ fn estimate_anchor_payload_wire(
             let extra = if residual_estimate.pays_symbol_table {
                 0
             } else {
-                existing.wire_overhead()
+                context.config.amortize_fixed_bytes(existing.wire_overhead())
             };
             (existing, extra)
         }
@@ -1228,7 +1230,7 @@ fn estimate_anchor_payload_wire_standalone(
     raw_full: usize,
     config: &CodecConfig,
 ) -> usize {
-    if raw_full < ANCHOR_TRAINING_BYTES_MIN {
+    if raw_full.saturating_mul(config.sample_scale()) < ANCHOR_TRAINING_BYTES_MIN {
         return raw_full;
     }
     match SymbolTable::probe_wire_sizes(
@@ -1246,8 +1248,8 @@ fn estimate_anchor_payload_wire_standalone(
             anchor_payload_bytes,
             ..
         }) => {
-            let compressed_full =
-                table_wire_len as usize + scale_bytes(anchor_payload_bytes as usize, anchor_scale);
+            let compressed_full = config.amortize_fixed_bytes(table_wire_len as usize)
+                + scale_bytes(anchor_payload_bytes as usize, anchor_scale);
             compressed_full.min(raw_full)
         }
         None => raw_full,

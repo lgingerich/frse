@@ -435,11 +435,15 @@ fn filter_eq_prefix_dict_and_direct_sym_early_verdicts() {
 /// groups.
 #[test]
 fn filter_lt_stride8_prefix_early_verdicts_and_edge_cases() {
-    // Sorted deep hierarchical paths across 45 distinct groups (365 rows -> partial final group)
-    // so Stride8Prefix decisively beats PrefixDictionary.
-    let mut storage: Vec<Vec<u8>> = Vec::with_capacity(365);
+    // Sorted deep hierarchical paths across 45 distinct 8-row groups (371 rows -> 1 leading 8-row
+    // group, 45 aligned 8-row groups, and a 3-row partial trailing group) so Stride8Prefix
+    // decisively beats PrefixDictionary.
+    let mut storage: Vec<Vec<u8>> = Vec::with_capacity(371);
     storage.push(Vec::new()); // empty row
     storage.push(b"/".to_vec());
+    for pad in b'a'..=b'f' {
+        storage.push(vec![b'/', pad]);
+    }
     for group_idx in 0..45usize {
         let dir = format!(
             "/org/region_{:02}/cluster_{group_idx:03}/service/endpoint/partition_{:04}",

@@ -18,7 +18,7 @@ use super::{
     RawPayloadView, SymbolPayloadView, bitmap_words, compute_radix_group_spans,
     with_page_radix_exceptions, with_page_symbol_table,
 };
-use crate::block::anchor_view::AnchorView;
+use crate::block::anchor_view::{AnchorView, FlatAnchorView};
 use crate::block::layout::{
     AnchorEncoding, PrefixLayout, ResidualLayout, SectionSpan, ValidatedLayout,
 };
@@ -492,6 +492,32 @@ fn scan_direct_symbol_verdicts(
 // Equality (`eq` exact & ASCII CI)
 // ================================================================================================
 
+fn filter_framed_eq_empty(
+    page: FrsePage<'_>,
+    num_rows: u32,
+    row_lens: SectionSpan,
+    selection_mask: Option<&[u64]>,
+    out: &mut [u64],
+) -> Result<(), FrseError> {
+    let lens = IndexedPackedU32::open_trusted(row_lens.slice(page.bytes), num_rows)?;
+    let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
+    for (g, out_word) in out.iter_mut().enumerate().take(lens.group_count()) {
+        let active = active_word(page, selection_mask, g);
+        if active == 0 {
+            continue;
+        }
+        let glen = lens.unpack_group(g, &mut rlen_buf);
+        let mut bits = 0u64;
+        for (lane, &rlen) in rlen_buf[..glen].iter().enumerate() {
+            if rlen == 0 {
+                bits |= 1u64 << lane;
+            }
+        }
+        *out_word = bits & active;
+    }
+    Ok(())
+}
+
 fn filter_eq_exact(
     page: FrsePage<'_>,
     needle: &[u8],
@@ -513,12 +539,15 @@ fn filter_eq_exact(
             ids_view.filter_id_eq(target_id, active, out);
             Ok(())
         }
+        ValidatedLayout::Framed { header, row_lens, .. } if needle.is_empty() => {
+            filter_framed_eq_empty(page, header.num_rows, row_lens, selection_mask, out)
+        }
         ValidatedLayout::Framed {
             prefix: None,
             row_lens,
             residuals: ResidualLayout::Symbol { symbol_table, payload },
             ..
-        } if !needle.is_empty() => {
+        } => {
             let Ok(target_len) = u32::try_from(needle.len()) else {
                 return Ok(());
             };
@@ -587,12 +616,15 @@ fn filter_eq_ci(
             out,
             |entry| entry.len() == needle.len() && ascii_eq_ignore_case(entry, needle),
         ),
+        ValidatedLayout::Framed { header, row_lens, .. } if needle.is_empty() => {
+            filter_framed_eq_empty(page, header.num_rows, row_lens, selection_mask, out)
+        }
         ValidatedLayout::Framed {
             prefix: None,
             row_lens,
             residuals: ResidualLayout::Symbol { symbol_table, payload },
             ..
-        } if !needle.is_empty() => {
+        } => {
             let Ok(target_len) = u32::try_from(needle.len()) else {
                 return Ok(());
             };
@@ -1231,6 +1263,24 @@ impl<'a> NfaVerifyCtx<'a> {
         if !candidate {
             return false;
         }
+        self.verify_candidate(
+            table, stream, row_id, rlen, plen, toks, pfx_cursor, row_buf,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "internal NFA full-row verification helper")]
+    #[inline]
+    fn verify_candidate(
+        &self,
+        table: &SymbolTable,
+        stream: &[u8],
+        row_id: usize,
+        rlen: usize,
+        plen: usize,
+        toks: Range<usize>,
+        pfx_cursor: &mut PrefixCursor,
+        row_buf: &mut Vec<u8>,
+    ) -> bool {
         if self.is_exact {
             return true;
         }
@@ -1248,6 +1298,98 @@ impl<'a> NfaVerifyCtx<'a> {
         } else {
             self.exact_full.as_ref().is_some_and(|f| f.contains(row_buf))
         }
+    }
+}
+
+/// Precomputed per-entry NFA prefix summary for `PrefixDictionary` (at most 256 entries).
+///
+/// In `PrefixDictionary`, every row uses the full dictionary entry `anchors.entry(row_anchors[r])`
+/// without truncation (`plen == entry.len()`), so each entry's `pfx_hit` and `pfx_tail_state` are
+/// exact for every row referencing that entry.
+struct PrefixDictNfaCache<'a> {
+    anchors: FlatAnchorView<'a>,
+    row_anchors: &'a [u8],
+    pfx_hit: [bool; 256],
+    pfx_tail_state: [u32; 256],
+    any_pfx_hit: bool,
+    any_pfx_tail_nonzero: bool,
+}
+
+impl<'a> PrefixDictNfaCache<'a> {
+    fn new(
+        anchors: FlatAnchorView<'a>,
+        row_anchors: &'a [u8],
+        ctx: &NfaVerifyCtx<'_>,
+        nfa: &NfaFilter<'_>,
+    ) -> Self {
+        let mut pfx_hit = [false; 256];
+        let mut pfx_tail_state = [0u32; 256];
+        let mut any_pfx_hit = false;
+        let mut any_pfx_tail_nonzero = false;
+        let dict_len = (anchors.len() as usize).min(256);
+        for id in 0..dict_len {
+            let pfx = anchors.entry(narrow(id));
+            let hit = if ctx.ignore_ascii_case {
+                ctx.ci_win.as_ref().is_some_and(|w| w.contains(pfx))
+            } else {
+                ctx.exact_win.as_ref().is_some_and(|w| w.contains(pfx))
+            };
+            pfx_hit[id] = hit;
+            if hit {
+                any_pfx_hit = true;
+            } else {
+                let tail = nfa.eval_tail_state(pfx);
+                pfx_tail_state[id] = tail;
+                if tail != 0 {
+                    any_pfx_tail_nonzero = true;
+                }
+            }
+        }
+        Self {
+            anchors,
+            row_anchors,
+            pfx_hit,
+            pfx_tail_state,
+            any_pfx_hit,
+            any_pfx_tail_nonzero,
+        }
+    }
+
+    #[inline(always)]
+    const fn can_prescan_group(&self) -> bool {
+        !self.any_pfx_hit && !self.any_pfx_tail_nonzero
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "internal PrefixDict NFA row check helper")]
+    #[inline]
+    fn check_row(
+        &self,
+        ctx: &NfaVerifyCtx<'_>,
+        table: &SymbolTable,
+        nfa: &NfaFilter<'_>,
+        stream: &[u8],
+        row_id: usize,
+        rlen: usize,
+        toks: Range<usize>,
+        first_hit_token: usize,
+        pfx_cursor: &mut PrefixCursor,
+        row_buf: &mut Vec<u8>,
+    ) -> bool {
+        let candidate = if self.can_prescan_group() {
+            toks.end > first_hit_token && nfa.scan_tokens(table, stream, toks.clone(), 0)
+        } else {
+            let id = usize::from(self.row_anchors[row_id]);
+            self.pfx_hit[id]
+                || nfa.scan_tokens(table, stream, toks.clone(), self.pfx_tail_state[id])
+        };
+        if !candidate {
+            return false;
+        }
+        if ctx.is_exact {
+            return true;
+        }
+        let plen = self.anchors.entry_len(u32::from(self.row_anchors[row_id])) as usize;
+        ctx.verify_candidate(table, stream, row_id, rlen, plen, toks, pfx_cursor, row_buf)
     }
 }
 
@@ -1298,6 +1440,27 @@ fn filter_contains_symbol_nfa(
                         } else {
                             table.build_nfa_filter(nfa_window, masks, starts)
                         };
+                        let prefix_dict = match prefix_view {
+                            FramedPrefixView::PrefixDict {
+                                anchors,
+                                row_anchors,
+                            } => {
+                                let cache =
+                                    PrefixDictNfaCache::new(anchors, row_anchors, &ctx, &nfa);
+                                if cache.can_prescan_group() {
+                                    let bytes_ok = if ignore_ascii_case {
+                                        table.might_contain_bytes_ignore_ascii_case(needle)
+                                    } else {
+                                        table.might_contain_bytes(needle)
+                                    };
+                                    if !bytes_ok {
+                                        return;
+                                    }
+                                }
+                                Some(cache)
+                            }
+                            _ => None,
+                        };
                         run_nfa_group_loop(
                             page,
                             table,
@@ -1305,6 +1468,7 @@ fn filter_contains_symbol_nfa(
                             lens,
                             sym_view,
                             &ctx,
+                            prefix_dict.as_ref(),
                             min_row_len,
                             selection_mask,
                             out,
@@ -1328,10 +1492,14 @@ fn run_nfa_group_loop(
     lens: IndexedPackedU32<'_>,
     sym_view: SymbolPayloadView<'_>,
     ctx: &NfaVerifyCtx<'_>,
+    prefix_dict: Option<&PrefixDictNfaCache<'_>>,
     min_row_len: u32,
     selection_mask: Option<&[u64]>,
     out: &mut [u64],
 ) {
+    let can_prescan =
+        ctx.is_direct || prefix_dict.is_some_and(PrefixDictNfaCache::can_prescan_group);
+    let need_plen_buf = !ctx.is_direct && prefix_dict.is_none();
     let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
     let mut plen_buf = [0u32; PACKED_GROUP_SIZE];
     let mut tcnt_buf = [0u32; PACKED_GROUP_SIZE];
@@ -1344,7 +1512,7 @@ fn run_nfa_group_loop(
         }
         let group_start = g * PACKED_GROUP_SIZE;
         let glen = lens.unpack_group(g, &mut rlen_buf);
-        if !ctx.is_direct {
+        if need_plen_buf {
             ctx.prefix_view.unpack_group_prefix_lens(g, glen, &mut plen_buf);
         }
         let _ = sym_view.tok_counts.unpack_group(g, &mut tcnt_buf);
@@ -1354,7 +1522,7 @@ fn run_nfa_group_loop(
             tok_offsets[i + 1] = tok_offsets[i] + tcnt_buf[i] as usize;
         }
         let mut first_hit_token = 0usize;
-        if ctx.is_direct && active.count_ones() > 4 {
+        if can_prescan && active.count_ones() > 4 {
             let (gs, ge) = (tok_offsets[0], tok_offsets[glen]);
             if gs == ge {
                 continue;
@@ -1371,23 +1539,22 @@ fn run_nfa_group_loop(
             if rlen_buf[lane] < min_row_len {
                 continue;
             }
-            let plen = if ctx.is_direct {
-                0
+            let row_id = group_start + lane;
+            let rlen = rlen_buf[lane] as usize;
+            let toks = tok_offsets[lane]..tok_offsets[lane + 1];
+            let matched = if let Some(cache) = prefix_dict {
+                cache.check_row(
+                    ctx, table, nfa, sym_view.stream, row_id, rlen, toks, first_hit_token,
+                    &mut pfx_cursor, &mut row_buf,
+                )
             } else {
-                plen_buf[lane] as usize
+                let plen = if ctx.is_direct { 0 } else { plen_buf[lane] as usize };
+                ctx.check_row(
+                    table, nfa, sym_view.stream, row_id, rlen, plen, toks, first_hit_token,
+                    &mut pfx_cursor, &mut row_buf,
+                )
             };
-            if ctx.check_row(
-                table,
-                nfa,
-                sym_view.stream,
-                group_start + lane,
-                rlen_buf[lane] as usize,
-                plen,
-                tok_offsets[lane]..tok_offsets[lane + 1],
-                first_hit_token,
-                &mut pfx_cursor,
-                &mut row_buf,
-            ) {
+            if matched {
                 bits |= 1u64 << lane;
             }
         }

@@ -1651,23 +1651,49 @@ fn decode_indices_symbol(
     output: &mut Vec<u8>,
     row_offsets: &mut Vec<u32>,
 ) -> Result<(), FrseError> {
-    let mut cached_group = usize::MAX;
+    let base_len = output.len();
+    let offsets_start = row_offsets.len() - 1;
+    let mut pos = base_len;
+    let mut cached_len_group = usize::MAX;
     let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
+    for &id in row_ids {
+        let row_idx = id as usize;
+        if !is_row_valid_fast(validity, row_idx) {
+            row_offsets.push(narrow(pos));
+            continue;
+        }
+        let g = row_idx >> 6;
+        if g != cached_len_group {
+            let _ = lens.unpack_group(g, &mut rlen_buf);
+            cached_len_group = g;
+        }
+        let rlen = rlen_buf[row_idx & 63] as usize;
+        let next = checked_next_offset(pos, rlen)?;
+        pos = next as usize;
+        row_offsets.push(next);
+    }
+    let total_bytes = pos - base_len;
+    if total_bytes == 0 {
+        return Ok(());
+    }
+    output.resize(base_len + total_bytes, 0);
+
+    let mut cached_group = usize::MAX;
     let mut plen_buf = [0u32; PACKED_GROUP_SIZE];
     let mut tcnt_buf = [0u32; PACKED_GROUP_SIZE];
     let mut tok_offs = [0usize; PACKED_GROUP_SIZE + 1];
     let mut pfx_cursor = PrefixCursor::new();
-    for &id in row_ids {
-        let row_idx = id as usize;
-        if !is_row_valid_fast(validity, row_idx) {
-            row_offsets.push(narrow(output.len()));
+    for (idx, &id) in row_ids.iter().enumerate() {
+        let start = row_offsets[offsets_start + idx] as usize;
+        let end = row_offsets[offsets_start + idx + 1] as usize;
+        if start == end {
             continue;
         }
+        let row_idx = id as usize;
         let g = row_idx >> 6;
         if g != cached_group {
-            let glen = lens.unpack_group(g, &mut rlen_buf);
+            let glen = sym_view.tok_counts.unpack_group(g, &mut tcnt_buf);
             prefix_view.unpack_group_prefix_lens(g, glen, &mut plen_buf);
-            let _ = sym_view.tok_counts.unpack_group(g, &mut tcnt_buf);
             tok_offs[0] = sym_view.tok_counts.group_cum(g) as usize;
             for i in 0..glen {
                 tok_offs[i + 1] = tok_offs[i] + tcnt_buf[i] as usize;
@@ -1675,25 +1701,18 @@ fn decode_indices_symbol(
             cached_group = g;
         }
         let lane = row_idx & 63;
-        let rlen = rlen_buf[lane] as usize;
         let plen = plen_buf[lane] as usize;
-        let next = checked_next_offset(output.len(), rlen)?;
-        if rlen > 0 {
-            let base = output.len();
-            output.resize(base + rlen, 0);
-            if plen > 0 {
-                output[base..base + plen]
-                    .copy_from_slice(pfx_cursor.row_prefix(prefix_view, row_idx, plen, Some(table)));
-            }
-            if rlen > plen {
-                let _ = table.decode_random_access_tokens::<true>(
-                    sym_view.stream,
-                    tok_offs[lane]..tok_offs[lane + 1],
-                    &mut output[base + plen..base + rlen],
-                );
-            }
+        if plen > 0 {
+            output[start..start + plen]
+                .copy_from_slice(pfx_cursor.row_prefix(prefix_view, row_idx, plen, Some(table)));
         }
-        row_offsets.push(next);
+        if end - start > plen {
+            let _ = table.decode_random_access_tokens::<true>(
+                sym_view.stream,
+                tok_offs[lane]..tok_offs[lane + 1],
+                &mut output[start + plen..end],
+            );
+        }
     }
     Ok(())
 }

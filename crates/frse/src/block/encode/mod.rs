@@ -69,7 +69,8 @@ pub(in crate::block) fn effective_block_config(
     config: &CodecConfig,
     estimated_raw_bytes: usize,
 ) -> CodecConfig {
-    if estimated_raw_bytes < SMALL_BLOCK_BYTES_MAX && config.train_rounds() > 2 {
+    let projected_raw_bytes = estimated_raw_bytes.saturating_mul(config.sample_scale());
+    if projected_raw_bytes < SMALL_BLOCK_BYTES_MAX && config.train_rounds() > 2 {
         config
             .with_train_rounds(2)
             .expect("2 is inside TRAIN_ROUNDS_RANGE")
