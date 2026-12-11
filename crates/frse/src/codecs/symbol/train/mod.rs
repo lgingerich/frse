@@ -13,9 +13,9 @@ use std::cmp::Reverse;
 use std::sync::Arc;
 
 use bpe::{
-    BYTES_PER_SLOT, BpeStageParams, BpeWorkspace, CandidateTable, LoadedCandidate, run_token_bpe,
+    BYTES_PER_SLOT, BpeStageParams, BpeWorkspace, CandidateKind, CandidateTable, run_token_bpe,
 };
-pub(crate) use sample::{ByteScan, scan_present_bytes};
+use sample::{ByteScan, scan_present_bytes};
 use sample::{TrainingSplit, collect_training_and_validation_samples};
 
 use super::encode::SymbolEncoder;
@@ -167,7 +167,7 @@ impl SymbolTable {
             target_raw_bytes: target_raw_bytes as u64,
             config,
         };
-        Self::train_impl(rows, &empty, options, None, scratch)
+        Self::train_impl(rows, &empty, options, scratch)
     }
 
     /// Train a zero-escape dictionary covering both `rows` and `extra` without allocating a
@@ -178,14 +178,13 @@ impl SymbolTable {
         extra: &E,
         target_raw_bytes: usize,
         config: &CodecConfig,
-        precomputed_scan: Option<ByteScan>,
         scratch: &mut EncodeScratch,
     ) -> (Arc<Self>, SymbolEncoder) {
         let options = TrainOptions {
             target_raw_bytes: target_raw_bytes as u64,
             config,
         };
-        Self::train_impl(rows, extra, options, precomputed_scan, scratch)
+        Self::train_impl(rows, extra, options, scratch)
     }
 
     /// Train a zero-escape dictionary directly inside `scratch` and measure exact wire sizes for
@@ -211,7 +210,6 @@ impl SymbolTable {
             rows,
             &extra,
             options,
-            None,
             scratch,
             |bpe, short2, _distinct, winner| measure_probe_targets(bpe, short2, winner, targets),
         )
@@ -221,14 +219,12 @@ impl SymbolTable {
         rows: &R,
         extra: &E,
         options: TrainOptions<'_>,
-        precomputed_scan: Option<ByteScan>,
         scratch: &mut EncodeScratch,
     ) -> (Arc<Self>, SymbolEncoder) {
         run_training_and_select(
             rows,
             extra,
             options,
-            precomputed_scan,
             scratch,
             |bpe, _short2, distinct_bytes, winner| {
                 let (symbol_table, encoder) = materialize_winner(bpe, winner);
@@ -241,15 +237,6 @@ impl SymbolTable {
         )
         .unwrap_or_else(|| (Arc::new(Self::empty()), SymbolEncoder::empty()))
     }
-}
-
-/// Result of the two-stage `U8` vs `U12` training tournament inside [`BpeWorkspace`].
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum WinningCandidate {
-    /// Keep the `U8`-native table stashed in `bpe.u8_stash`.
-    U8,
-    /// Promote the compacted `U12` table in `bpe.active`.
-    U12,
 }
 
 /// Training policy parameters passed to [`run_training_and_select`].
@@ -271,8 +258,8 @@ struct StageSchedule {
     allow_u12: bool,
 }
 
-/// RAII guard restoring `short2` to all `u16::MAX` and `bpe.loaded = LoadedCandidate::None` when
-/// training ends, even on unwind.
+/// RAII guard restoring `short2` to all `u16::MAX` and `bpe.loaded = None` when training ends,
+/// even on unwind.
 struct TrainGuard<'a> {
     bpe: &'a mut BpeWorkspace,
     short2: &'a mut Short2Scratch,
@@ -282,7 +269,7 @@ impl Drop for TrainGuard<'_> {
     #[inline]
     fn drop(&mut self) {
         self.short2.clear();
-        self.bpe.loaded = LoadedCandidate::None;
+        self.bpe.loaded = None;
     }
 }
 
@@ -325,17 +312,16 @@ fn run_training_and_select<'a, R: RowSource<'a>, E: RowSource<'a>, T>(
     rows: &R,
     extra: &E,
     options: TrainOptions<'_>,
-    precomputed_scan: Option<ByteScan>,
     scratch: &mut EncodeScratch,
-    finish: impl FnOnce(&mut BpeWorkspace, &mut Short2Scratch, usize, WinningCandidate) -> T,
+    finish: impl FnOnce(&mut BpeWorkspace, &mut Short2Scratch, usize, CandidateKind) -> T,
 ) -> Option<T> {
-    let scan = precomputed_scan.unwrap_or_else(|| scan_present_bytes(rows, extra));
+    let scan = scan_present_bytes(rows, extra);
     if scan.scanned_raw() == 0 {
         return None;
     }
     let schedule = build_schedule(&scan, &options);
     let (bpe, short2) = scratch.bpe_and_short2_mut();
-    bpe.loaded = LoadedCandidate::None;
+    bpe.loaded = None;
     let guard = TrainGuard { bpe, short2 };
     let winner = train_and_select_winner(guard.bpe, guard.short2, rows, extra, &scan, schedule);
     Some(finish(
@@ -440,7 +426,7 @@ fn train_and_select_winner<'a, R: RowSource<'a>, E: RowSource<'a>>(
     extra: &E,
     scan: &ByteScan,
     schedule: StageSchedule,
-) -> WinningCandidate {
+) -> CandidateKind {
     let scanned_raw = u64_to_usize(schedule.scanned_raw);
     let projected_raw = u64_to_usize(schedule.projected_raw);
     let u8_budget = stage_sample_budget(256, scanned_raw);
@@ -451,7 +437,7 @@ fn train_and_select_winner<'a, R: RowSource<'a>, E: RowSource<'a>>(
         bpe.u8_stash
             .copy_selected_from(&bpe.active, &(0..256).collect::<Vec<_>>());
         if !schedule.allow_u12 {
-            return WinningCandidate::U8;
+            return CandidateKind::U8;
         }
         let u12_budget = stage_sample_budget(usize::from(schedule.symbols_max), scanned_raw);
         let split = collect_training_and_validation_samples(
@@ -463,7 +449,7 @@ fn train_and_select_winner<'a, R: RowSource<'a>, E: RowSource<'a>>(
             true,
         );
         if is_incompressible_binary(&split.train) {
-            return WinningCandidate::U8;
+            return CandidateKind::U8;
         }
         return run_u12_and_select(bpe, short2, &split, scan.present, schedule);
     }
@@ -478,7 +464,7 @@ fn train_and_select_winner<'a, R: RowSource<'a>, E: RowSource<'a>>(
             false,
         );
         let _ = run_u8_stage(bpe, &split.train, split.train_bytes, scan.present, schedule);
-        return WinningCandidate::U8;
+        return CandidateKind::U8;
     }
 
     // Single-pass sampling at the U12 budget; independently sub-stride `rows` and `extra` from
@@ -494,7 +480,7 @@ fn train_and_select_winner<'a, R: RowSource<'a>, E: RowSource<'a>>(
         schedule.u12_floor,
         usize::from(schedule.margin_percent),
     ) {
-        return WinningCandidate::U8;
+        return CandidateKind::U8;
     }
     run_u12_and_select(bpe, short2, &split, scan.present, schedule)
 }
@@ -534,7 +520,7 @@ fn run_u12_and_select(
     split: &TrainingSplit<'_>,
     present: [u64; 4],
     schedule: StageSchedule,
-) -> WinningCandidate {
+) -> CandidateKind {
     let projected_raw = u64_to_usize(schedule.projected_raw);
     let u12_train_scale = (schedule.projected_raw as f64) / f64::from(split.train_bytes);
     let stage = BpeStageParams {
@@ -548,43 +534,43 @@ fn run_u12_and_select(
     };
     let (mut active_wide_symbols, _) = run_token_bpe(bpe, &stage);
     if active_wide_symbols.len() <= 256 {
-        return WinningCandidate::U8;
+        return CandidateKind::U8;
     }
     active_wide_symbols.sort_unstable();
     bpe.active.compact_sorted(&active_wide_symbols);
-    bpe.loaded = LoadedCandidate::None;
+    bpe.loaded = None;
 
     let (eval_samples, eval_scale, _has_holdout) = split.eval_samples(projected_raw);
     let u12_total_est =
-        evaluate_candidate(bpe, short2, LoadedCandidate::U12, eval_samples, eval_scale);
+        evaluate_candidate(bpe, short2, CandidateKind::U12, eval_samples, eval_scale);
     let u8_total_est = if schedule.distinct_bytes == 256 {
         let eval_bytes: usize = eval_samples.iter().map(|row| row.len()).sum();
         (bpe.u8_stash.wire_len() as u64) + f64_to_usize((eval_bytes as f64) * eval_scale) as u64
     } else {
-        evaluate_candidate(bpe, short2, LoadedCandidate::U8, eval_samples, eval_scale)
+        evaluate_candidate(bpe, short2, CandidateKind::U8, eval_samples, eval_scale)
     };
     if u12_beats_margin(
         u8_total_est,
         u12_total_est,
         usize::from(schedule.margin_percent),
     ) {
-        WinningCandidate::U12
+        CandidateKind::U12
     } else {
-        WinningCandidate::U8
+        CandidateKind::U8
     }
 }
 
 fn evaluate_candidate(
     bpe: &mut BpeWorkspace,
     short2: &mut Short2Scratch,
-    candidate: LoadedCandidate,
+    candidate: CandidateKind,
     eval_samples: &[&[u8]],
     eval_scale: f64,
 ) -> u64 {
     bpe.ensure_loaded(candidate, short2);
     let mut eval_tokens = 0usize;
-    let table_wire = match candidate {
-        LoadedCandidate::U8 => {
+    match candidate {
+        CandidateKind::U8 => {
             for &row in eval_samples {
                 eval_tokens += count_tokens_with(
                     &bpe.index,
@@ -594,9 +580,8 @@ fn evaluate_candidate(
                     &bpe.loaded_single,
                 );
             }
-            bpe.u8_stash.wire_len() as u64
         }
-        LoadedCandidate::U12 => {
+        CandidateKind::U12 => {
             if !eval_samples.is_empty() {
                 // Record greedy hit counts during evaluation for free so `build_final_table`
                 // packs hot greedy phrases into the first cache lines of `table16`/`lens_pad`.
@@ -619,14 +604,12 @@ fn evaluate_candidate(
                     );
                 }
             }
-            bpe.active.wire_len() as u64
         }
-        LoadedCandidate::None => unreachable!(),
-    };
+    }
+    let table_wire = bpe.candidate_table(candidate).wire_len() as u64;
     let payload_eval_bytes = match candidate {
-        LoadedCandidate::U8 => eval_tokens as u64,
-        LoadedCandidate::U12 => (eval_tokens as u64 * 3).div_ceil(2),
-        LoadedCandidate::None => unreachable!(),
+        CandidateKind::U8 => eval_tokens as u64,
+        CandidateKind::U12 => (eval_tokens as u64 * 3).div_ceil(2),
     };
     table_wire + f64_to_usize((payload_eval_bytes as f64) * eval_scale) as u64
 }
@@ -688,22 +671,15 @@ fn measure_single_byte_probe_targets(
 fn measure_probe_targets(
     bpe: &mut BpeWorkspace,
     short2: &mut Short2Scratch,
-    winner: WinningCandidate,
+    winner: CandidateKind,
     targets: SymbolProbeTargets<'_>,
 ) -> SymbolProbeResult {
-    if winner == WinningCandidate::U8 && bpe.u8_stash.all_single_byte() {
+    if winner == CandidateKind::U8 && bpe.u8_stash.all_single_byte() {
         return measure_single_byte_probe_targets(bpe.u8_stash.wire_len(), targets);
     }
-    let (candidate, winning_width) = match winner {
-        WinningCandidate::U8 => (LoadedCandidate::U8, SymbolWidth::U8),
-        WinningCandidate::U12 => (LoadedCandidate::U12, SymbolWidth::U12),
-    };
-    bpe.ensure_loaded(candidate, short2);
-    let table = match candidate {
-        LoadedCandidate::U8 => &bpe.u8_stash,
-        LoadedCandidate::U12 => &bpe.active,
-        LoadedCandidate::None => unreachable!(),
-    };
+    let winning_width = winner.width();
+    bpe.ensure_loaded(winner, short2);
+    let table = bpe.candidate_table(winner);
     let table_wire_len = table.wire_len();
     let payload_bytes_for = |tokens: usize| -> u64 {
         let t = tokens as u64;
@@ -764,18 +740,13 @@ fn measure_probe_targets(
 /// Materialize the winning `U8` or `U12` candidate as `(Arc<SymbolTable>, SymbolEncoder)`.
 fn materialize_winner(
     bpe: &BpeWorkspace,
-    winner: WinningCandidate,
+    winner: CandidateKind,
 ) -> (Arc<SymbolTable>, SymbolEncoder) {
-    match winner {
-        WinningCandidate::U8 => {
-            assert!(
-                bpe.u8_stash.spans.len() <= 256,
-                "U8 symbol codes are one byte"
-            );
-            build_final_table(&bpe.u8_stash, SymbolWidth::U8)
-        }
-        WinningCandidate::U12 => build_final_table(&bpe.active, SymbolWidth::U12),
+    let table = bpe.candidate_table(winner);
+    if winner == CandidateKind::U8 {
+        assert!(table.spans.len() <= 256, "U8 symbol codes are one byte");
     }
+    build_final_table(table, winner.width())
 }
 
 /// Build the final `SymbolTable` and `SymbolEncoder` from `table`, ordering symbols by descending
@@ -949,7 +920,7 @@ mod tests {
         let cfg = CodecConfig::default();
         let mut scratch = EncodeScratch::default();
         let (tbl, enc) =
-            SymbolTable::train_scaled_with_extra(&rows, &extra, target, &cfg, None, &mut scratch);
+            SymbolTable::train_scaled_with_extra(&rows, &extra, target, &cfg, &mut scratch);
         let (mut ref_off, mut ref_pay, mut ref_anc) = (Vec::new(), Vec::new(), Vec::new());
         enc.encode_rows_uniform(&rows, scratch.short2_mut(), &mut ref_off, &mut ref_pay);
         let flat: Vec<u8> = extra.iter().flat_map(|s| s.iter().copied()).collect();

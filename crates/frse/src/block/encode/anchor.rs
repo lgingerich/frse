@@ -282,7 +282,7 @@ pub(in crate::block) struct Stride8Anchors {
     /// Prefix-sum decoded row output offsets (`row_count + 1`).
     pub(in crate::block) row_out_offsets: Vec<u32>,
     /// Total uncompressed row bytes (`row_out_offsets[row_count]`).
-    pub(in crate::block) total_raw_bytes: usize,
+    pub(in crate::block) total_raw_bytes: u64,
     /// Bytes left for the residuals after removing every row's shared prefix.
     pub(in crate::block) total_residual_bytes: u64,
     /// True iff every byte across all valid rows is ASCII (`<= 0x7F`).
@@ -360,7 +360,7 @@ pub(in crate::block) fn encode_stride8_prefix_anchors<'a, R: RowSource<'a>>(
         },
         prefix_lens,
         row_out_offsets,
-        total_raw_bytes: running_offset as usize,
+        total_raw_bytes: u64::from(running_offset),
         total_residual_bytes: total_residual_bytes as u64,
         all_ascii,
     }
@@ -373,9 +373,9 @@ pub(in crate::block) struct PrefixDictRowAnchors {
     /// Prefix-sum decoded row output offsets (`row_count + 1`).
     pub(in crate::block) row_out_offsets: Vec<u32>,
     /// Total uncompressed row bytes (`row_out_offsets[row_count]`).
-    pub(in crate::block) total_raw_bytes: usize,
+    pub(in crate::block) total_raw_bytes: u64,
     /// Bytes left for the residuals after removing the matched prefixes.
-    pub(in crate::block) total_residual_bytes: usize,
+    pub(in crate::block) total_residual_bytes: u64,
     /// True iff every byte across all valid rows is ASCII (`<= 0x7F`).
     pub(in crate::block) all_ascii: bool,
 }
@@ -421,8 +421,8 @@ pub(in crate::block) fn encode_prefix_dictionary_row_anchors<'a, R: RowSource<'a
     PrefixDictRowAnchors {
         row_anchors,
         row_out_offsets,
-        total_raw_bytes: running_offset as usize,
-        total_residual_bytes,
+        total_raw_bytes: u64::from(running_offset),
+        total_residual_bytes: total_residual_bytes as u64,
         all_ascii,
     }
 }

@@ -22,10 +22,9 @@ use crate::block::encode::select::{
 };
 use crate::block::encode::{COMPACT_ANCHOR_MIN_BYTES, collect_row_offsets, effective_block_config};
 use crate::block::layout::{
-    BlockHeader, CHECKSUM_BYTES, FLAG_ALL_ASCII, FLAG_ALL_NULL, FLAG_ANCHOR_FRONT_CODED,
-    FLAG_ANCHOR_SYMBOL, FLAG_HAS_CHECKSUM, FLAG_HAS_EXCEPTIONS, FLAG_HAS_NULLS,
-    HEADER_AND_DIR_BYTES, SLOT_ANCHOR_TABLE, SLOT_AUX_IDS, SLOT_ROW_LENS, SLOT_SYMBOL_TABLE,
-    SLOT_VALIDITY, ValidatedLayout, WireBlockBuilder,
+    BlockHeader, FLAG_ALL_ASCII, FLAG_ALL_NULL, FLAG_ANCHOR_FRONT_CODED, FLAG_ANCHOR_SYMBOL,
+    FLAG_HAS_CHECKSUM, FLAG_HAS_EXCEPTIONS, FLAG_HAS_NULLS, SLOT_ANCHOR_TABLE, SLOT_AUX_IDS,
+    SLOT_ROW_LENS, SLOT_SYMBOL_TABLE, SLOT_VALIDITY, ValidatedLayout, WireBlockBuilder,
 };
 use crate::block::wire_cost;
 use crate::block::{AnchorMode, EncodeInput, EncodeSource, FrseCodec, ResidualMode};
@@ -94,6 +93,41 @@ pub struct FrseEncoder {
     scratch: EncodeScratch,
 }
 
+macro_rules! dispatch_encode_input {
+    ($input:expr, |$rows_source:ident| $body:expr) => {{
+        let input = $input;
+        match input.source {
+            EncodeSource::Slices(rows) => {
+                let $rows_source =
+                    SliceRows::new_at(rows, input.validity, input.validity_bit_offset)?;
+                $body
+            }
+            EncodeSource::Offsets { data, byte_offsets } => match byte_offsets {
+                OffsetSlice::I32(offsets) => {
+                    let $rows_source =
+                        FlatRows::new_at(data, offsets, input.validity, input.validity_bit_offset)?;
+                    $body
+                }
+                OffsetSlice::U32(offsets) => {
+                    let $rows_source =
+                        FlatRows::new_at(data, offsets, input.validity, input.validity_bit_offset)?;
+                    $body
+                }
+                OffsetSlice::I64(offsets) => {
+                    let $rows_source =
+                        FlatRows::new_at(data, offsets, input.validity, input.validity_bit_offset)?;
+                    $body
+                }
+            },
+            EncodeSource::Views { views, buffers } => {
+                let $rows_source =
+                    ViewRows::new_at(views, buffers, input.validity, input.validity_bit_offset)?;
+                $body
+            }
+        }
+    }};
+}
+
 impl FrseEncoder {
     /// Create a reusable encoder with default [`CodecConfig`].
     #[inline]
@@ -158,55 +192,11 @@ impl FrseEncoder {
     /// Returns [`FrseError::InvalidInput`] if offsets, views, or validity bounds are invalid, or
     /// [`FrseError::LimitExceeded`] if block dimensions exceed wire limits.
     pub fn estimate(&mut self, input: EncodeInput<'_>) -> Result<SizeEstimate, FrseError> {
-        match input.source {
-            EncodeSource::Slices(rows) => {
-                let rows_source =
-                    SliceRows::new_at(rows, input.validity, input.validity_bit_offset)?;
-                Ok(estimate_source(
-                    &rows_source,
-                    &self.config,
-                    &mut self.scratch,
-                ))
-            }
-            EncodeSource::Offsets { data, byte_offsets } => match byte_offsets {
-                OffsetSlice::I32(offsets) => {
-                    let rows_source =
-                        FlatRows::new_at(data, offsets, input.validity, input.validity_bit_offset)?;
-                    Ok(estimate_source(
-                        &rows_source,
-                        &self.config,
-                        &mut self.scratch,
-                    ))
-                }
-                OffsetSlice::U32(offsets) => {
-                    let rows_source =
-                        FlatRows::new_at(data, offsets, input.validity, input.validity_bit_offset)?;
-                    Ok(estimate_source(
-                        &rows_source,
-                        &self.config,
-                        &mut self.scratch,
-                    ))
-                }
-                OffsetSlice::I64(offsets) => {
-                    let rows_source =
-                        FlatRows::new_at(data, offsets, input.validity, input.validity_bit_offset)?;
-                    Ok(estimate_source(
-                        &rows_source,
-                        &self.config,
-                        &mut self.scratch,
-                    ))
-                }
-            },
-            EncodeSource::Views { views, buffers } => {
-                let rows_source =
-                    ViewRows::new_at(views, buffers, input.validity, input.validity_bit_offset)?;
-                Ok(estimate_source(
-                    &rows_source,
-                    &self.config,
-                    &mut self.scratch,
-                ))
-            }
-        }
+        dispatch_encode_input!(input, |rows_source| Ok(estimate_source(
+            &rows_source,
+            &self.config,
+            &mut self.scratch,
+        )))
     }
 
     fn encode_into_vec(
@@ -214,35 +204,12 @@ impl FrseEncoder {
         input: EncodeInput<'_>,
         out: &mut Vec<u8>,
     ) -> Result<(), FrseError> {
-        match input.source {
-            EncodeSource::Slices(rows) => {
-                let rows_source =
-                    SliceRows::new_at(rows, input.validity, input.validity_bit_offset)?;
-                encode_source_into(rows_source, &self.config, &mut self.scratch, out)
-            }
-            EncodeSource::Offsets { data, byte_offsets } => match byte_offsets {
-                OffsetSlice::I32(offsets) => {
-                    let rows_source =
-                        FlatRows::new_at(data, offsets, input.validity, input.validity_bit_offset)?;
-                    encode_source_into(rows_source, &self.config, &mut self.scratch, out)
-                }
-                OffsetSlice::U32(offsets) => {
-                    let rows_source =
-                        FlatRows::new_at(data, offsets, input.validity, input.validity_bit_offset)?;
-                    encode_source_into(rows_source, &self.config, &mut self.scratch, out)
-                }
-                OffsetSlice::I64(offsets) => {
-                    let rows_source =
-                        FlatRows::new_at(data, offsets, input.validity, input.validity_bit_offset)?;
-                    encode_source_into(rows_source, &self.config, &mut self.scratch, out)
-                }
-            },
-            EncodeSource::Views { views, buffers } => {
-                let rows_source =
-                    ViewRows::new_at(views, buffers, input.validity, input.validity_bit_offset)?;
-                encode_source_into(rows_source, &self.config, &mut self.scratch, out)
-            }
-        }
+        dispatch_encode_input!(input, |rows_source| encode_source_into(
+            rows_source,
+            &self.config,
+            &mut self.scratch,
+            out,
+        ))
     }
 }
 
@@ -285,17 +252,9 @@ fn estimate_source<'a, R: RowSource<'a>>(
 ) -> SizeEstimate {
     let row_count = rows.len();
     let null_count = rows.null_count();
-    let checksum_bytes = if config.checksum() {
-        CHECKSUM_BYTES as u64
-    } else {
-        0
-    };
-    let validity_bytes = if config.store_validity() && null_count > 0 && null_count < row_count {
-        row_count.div_ceil(8) as u64
-    } else {
-        0
-    };
-    let framing_overhead = HEADER_AND_DIR_BYTES as u64 + validity_bytes + checksum_bytes;
+    let framing_overhead = (wire_cost::header_and_dir_wire_len()
+        + wire_cost::validity_wire_len(row_count, null_count, config.store_validity())
+        + wire_cost::checksum_wire_len(config.checksum())) as u64;
     if null_count == row_count {
         let row_lens_bytes = if row_count > 0 {
             wire_cost::estimate_indexed_packed_u32_range(row_count, 0..=0) as u64
@@ -533,6 +492,7 @@ fn probe_whole_dict_symbol_candidate(
     config: &CodecConfig,
     scratch: &mut EncodeScratch,
 ) -> Option<(WholeDictSymbolKind, usize)> {
+    let distinct = anchor_offsets.len() - 1;
     let mut best: Option<(WholeDictSymbolKind, usize)> = None;
 
     if let Ok(flat_rows) = FlatRows::new_at(anchor_data, anchor_offsets, None, 0) {
@@ -554,9 +514,10 @@ fn probe_whole_dict_symbol_candidate(
             let tok_wire =
                 wire_cost::indexed_packed_u32_lens_wire_len(&probe.residual_token_offsets);
             let total = probe.table_wire_len as usize
-                + 8
-                + tok_wire
-                + u64_to_usize(probe.residual_payload_bytes);
+                + wire_cost::symbol_flat_anchors_wire_len(
+                    tok_wire,
+                    u64_to_usize(probe.residual_payload_bytes),
+                );
             best = Some((WholeDictSymbolKind::SymbolFlat, total));
         }
     }
@@ -580,9 +541,10 @@ fn probe_whole_dict_symbol_candidate(
             scratch,
         ) {
             let total = probe.table_wire_len as usize
-                + 24
-                + fc_group_offsets.len() * 4
-                + u64_to_usize(probe.residual_payload_bytes);
+                + wire_cost::front_coded_symbol16_anchors_wire_len(
+                    distinct,
+                    u64_to_usize(probe.residual_payload_bytes),
+                );
             let fc_sym_max_pct = 100 - config.front_coded_symbol16_margin_percent();
             if best.is_none_or(|(_, prev)| total * 100 <= prev * fc_sym_max_pct) {
                 best = Some((WholeDictSymbolKind::FrontCodedSymbol16, total));
@@ -687,7 +649,7 @@ fn emit_whole_dict_anchors_into(
     }
 
     let (fc_group_offsets, fc_payload) = build_front_coded16_groups(anchor_offsets, anchor_data);
-    let fc_size = 4 + fc_group_offsets.len() * 4 + fc_payload.len();
+    let fc_size = wire_cost::front_coded16_anchors_wire_len(distinct, fc_payload.len());
     let fc_qualifies = fc_size * 100 <= flat_size * 88;
     let best_sym = probe_whole_dict_symbol_candidate(
         anchor_offsets,
@@ -907,9 +869,10 @@ fn encode_prefix_dictionary_into<'a, R: RowSource<'a>>(
         all_ascii,
     } = encode_prefix_dictionary_row_anchors(&rows, sorted_prefixes);
 
+    let total_res = u64_to_usize(total_residual_bytes);
     let mut builder = WireBlockBuilder::new_in(
         out,
-        128 + anchor_data.len() + row_anchors.len() + total_residual_bytes / 2,
+        128 + anchor_data.len() + row_anchors.len() + total_res / 2,
     );
     let null_count = push_optional_validity(&rows, config, &mut builder)?;
     let anc_start = builder.begin_section(SLOT_ANCHOR_TABLE);
@@ -928,7 +891,7 @@ fn encode_prefix_dictionary_into<'a, R: RowSource<'a>>(
         &residual_view,
         &empty,
         None,
-        total_residual_bytes,
+        total_res,
         config,
         trained_symbol,
         ResidualFraming::PrefixDictionary,
@@ -1061,6 +1024,7 @@ fn base_flags(null_count: u32, row_count: usize, all_ascii: bool, has_checksum: 
 mod tests {
     use super::*;
     use crate::DecodeOptions;
+    use crate::block::layout::HEADER_AND_DIR_BYTES;
 
     #[test]
     fn frse_encoder_encode_into_reuses_buffer_without_shrinking_and_matches_encode() {

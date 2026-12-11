@@ -6,7 +6,7 @@
 //!    bytes (`SkeletonNibble16`, `Nibble16`, `Radix64`, `Symbol`, `Raw`, or `Empty`).
 //!
 //! Submodules:
-//! - [`select`]: Contiguous 32-row chunk sampling, Chao2 cardinality extrapolation, prefix mining,
+//! - [`select`]: Contiguous 64-row chunk sampling, Chao2 cardinality extrapolation, prefix mining,
 //!   and holdout MDL selection across Stage 1 and Stage 2.
 //! - [`anchor`]: Stage 1 builders (`WholeDictionary` + front-coding, `Stride8Prefix`,
 //!   `PrefixDictionary`, and standalone anchor compression).

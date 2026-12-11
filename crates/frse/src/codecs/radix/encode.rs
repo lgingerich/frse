@@ -40,8 +40,9 @@ const RADIX4_DISTINCT_BYTES_MAX: u32 = 48;
 /// [`PFOR_COVERAGE_PERCENT_MIN`] of rows.
 pub(crate) const RADIX64_DISTINCT_BYTES_MAX: u32 = 96;
 /// [`ExceptionBudget::VALID_ROWS_DIVISOR`] for `usize` row counts: discovery allows at most
-/// `valid_count / PFOR_ROWS_DIVISOR` outliers, the same row budget `encode_with_pfor_exceptions`
-/// enforces, so PFOR alphabets need at least this many valid rows to admit one exception.
+/// `valid_count / PFOR_ROWS_DIVISOR` outliers, the same row budget
+/// [`encode_with_pfor_exceptions_into`] enforces, so PFOR alphabets need at least this many valid
+/// rows to admit one exception.
 const PFOR_ROWS_DIVISOR: usize = 16;
 const _: () = assert!(PFOR_ROWS_DIVISOR as u64 == ExceptionBudget::VALID_ROWS_DIVISOR);
 /// Share of sampled rows a top-K alphabet (or a skeleton with one) must cover when the sample
@@ -242,7 +243,7 @@ pub(crate) fn skeleton_entropy_stats(
 }
 
 /// Byte-stream sink for radix bit-packers, shared by [`Vec<u8>`] (single-needle encoding),
-/// [`AllocatingPforSink`] (full block encoding), and [`CountingPforSink`] (wire-size probing).
+/// [`DirectPforSink`] (full block encoding), and [`CountingPforSink`] (wire-size probing).
 pub(crate) trait PayloadSink {
     /// Current packed payload byte length.
     fn payload_len(&self) -> usize;
@@ -272,7 +273,7 @@ impl PayloadSink for Vec<u8> {
 }
 
 /// Zero-cost sink for [`encode_pfor_with_sink`], shared between full payload encoding
-/// ([`AllocatingPforSink`]) and zero-payload-allocation wire sizing ([`CountingPforSink`]).
+/// ([`DirectPforSink`]) and zero-payload-allocation wire sizing ([`CountingPforSink`]).
 pub(crate) trait PforSink: PayloadSink {
     /// Record the current payload offset at the start of a 64-row group (or final end offset).
     fn push_group_offset(&mut self);
@@ -578,7 +579,7 @@ pub(crate) struct RadixEncoded {
     pub(crate) exceptions: Option<Box<RadixExceptions>>,
 }
 
-/// Byte sizes that bound one [`encode_with_pfor_exceptions`] call.
+/// Byte sizes that bound one [`encode_with_pfor_exceptions_into`] call.
 pub(crate) struct PforSizes {
     /// Raw bytes of the valid rows; exceptions may hold at most a tenth of them.
     pub(crate) total_raw_bytes: u64,
@@ -634,7 +635,7 @@ struct PforSinkResult<S> {
 
 /// Single source of truth for PFOR radix encoding and count-only wire sizing.
 ///
-/// Both [`encode_with_pfor_exceptions`] and [`count_with_pfor_exceptions`] run this exact row
+/// Both [`encode_with_pfor_exceptions_into`] and [`count_with_pfor_exceptions`] run this exact row
 /// loop, `ExceptionBudget`, exception id/offset accumulation, monotonic early-exit ceiling check,
 /// and `RadixExceptions::wire_len_of` calculation so sizing can never drift from encoding.
 fn encode_pfor_with_sink<'a, R: RowSource<'a>, S: PforSink>(
@@ -718,7 +719,7 @@ fn encode_pfor_with_sink<'a, R: RowSource<'a>, S: PforSink>(
 
 /// Count exact payload and PFOR exception wire bytes without allocating the packed payload.
 ///
-/// Returns `Some` iff [`encode_with_pfor_exceptions`] with the same `rows`, `sizes`, and
+/// Returns `Some` iff [`encode_with_pfor_exceptions_into`] with the same `rows`, `sizes`, and
 /// `try_encode_row` returns `Some`.
 pub(crate) fn count_with_pfor_exceptions<'a, R: RowSource<'a>>(
     rows: &R,
@@ -743,7 +744,7 @@ pub(crate) fn count_with_pfor_exceptions<'a, R: RowSource<'a>>(
 /// Exact wire-byte check determining whether `Radix64` with `alphabet` fits within the PFOR
 /// exception budget and strictly beats `sizes.ceiling_bytes`, without allocating the payload.
 ///
-/// Returns `true` iff [`encode_with_pfor_exceptions`] with the same `rows` and `sizes`
+/// Returns `true` iff [`encode_with_pfor_exceptions_into`] with the same `rows` and `sizes`
 /// (`payload_estimate` only presizes, so it is ignored here) returns `Some`.
 pub(crate) fn radix64_beats_ceiling<'a, R: RowSource<'a>>(
     rows: &R,
@@ -873,7 +874,7 @@ struct RadixSampleBuilder<'a> {
     length_histogram: [u16; 65],
     byte_mask: [u64; 4],
     byte_mask_saturated: bool,
-    scanned_bytes: usize,
+    scanned_bytes: u32,
 }
 
 impl<'a> RadixSampleBuilder<'a> {
@@ -898,46 +899,24 @@ impl<'a> RadixSampleBuilder<'a> {
     #[inline]
     fn push(&mut self, row: &'a [u8]) {
         self.rows.push(row);
-        if row.len() <= 64 {
-            self.length_histogram[row.len()] += 1;
-        }
-        let scan_len = row.len().min(RADIX_SAMPLE_ROW_BYTES_MAX);
-        self.scanned_bytes += scan_len;
-        if !self.byte_mask_saturated {
-            for chunk in row[..scan_len].chunks(64) {
-                for &byte in chunk {
-                    self.byte_mask[usize::from(byte >> 6)] |= 1u64 << (byte & 63);
-                }
-                if mask_popcount(self.byte_mask) > RADIX64_DISTINCT_BYTES_MAX {
-                    self.byte_mask_saturated = true;
-                    break;
-                }
-            }
-        }
+        let scan_len = RadixSample::record_row_telemetry(
+            row,
+            RADIX_SAMPLE_ROW_BYTES_MAX,
+            RADIX64_DISTINCT_BYTES_MAX,
+            &mut self.byte_mask,
+            &mut self.byte_mask_saturated,
+            &mut self.length_histogram,
+        );
+        self.scanned_bytes += narrow::<u32, _>(scan_len);
     }
 
     #[inline]
     fn budget_exhausted(&self) -> bool {
-        !self.rows.is_empty() && self.scanned_bytes >= RADIX_SAMPLE_BYTES_MAX
+        !self.rows.is_empty() && (self.scanned_bytes as usize) >= RADIX_SAMPLE_BYTES_MAX
     }
 
     fn finish(self) -> RadixSample<'a> {
-        let distinct_bytes = mask_popcount(self.byte_mask);
-        let histogram_rows: usize = self
-            .length_histogram
-            .iter()
-            .map(|&count| usize::from(count))
-            .sum();
-        assert!(
-            histogram_rows <= self.rows.len(),
-            "each sampled row is counted in at most one length bucket"
-        );
-        RadixSample {
-            rows: self.rows,
-            byte_mask: self.byte_mask,
-            distinct_bytes,
-            length_histogram: self.length_histogram,
-        }
+        RadixSample::from_telemetry(self.rows, self.byte_mask, self.length_histogram)
     }
 }
 
@@ -1008,6 +987,60 @@ pub(crate) struct RadixSample<'a> {
 }
 
 impl<'a> RadixSample<'a> {
+    /// Update `byte_mask` (with 64-byte chunked saturation once distinct bytes exceed
+    /// `max_distinct`, capped at `max_row_bytes` per row) and `length_histogram` for one valid
+    /// row. Returns the number of bytes scanned.
+    #[inline]
+    pub(crate) fn record_row_telemetry(
+        row: &[u8],
+        max_row_bytes: usize,
+        max_distinct: u32,
+        byte_mask: &mut [u64; 4],
+        byte_mask_saturated: &mut bool,
+        length_histogram: &mut [u16; 65],
+    ) -> usize {
+        if row.len() <= 64 {
+            length_histogram[row.len()] += 1;
+        }
+        let scan_len = row.len().min(max_row_bytes);
+        if !*byte_mask_saturated {
+            for chunk in row[..scan_len].chunks(64) {
+                for &byte in chunk {
+                    byte_mask[usize::from(byte >> 6)] |= 1u64 << (byte & 63);
+                }
+                if mask_popcount(*byte_mask) > max_distinct {
+                    *byte_mask_saturated = true;
+                    break;
+                }
+            }
+        }
+        scan_len
+    }
+
+    /// Build a [`RadixSample`] from pre-accumulated row slices and telemetry.
+    #[must_use]
+    pub(crate) fn from_telemetry(
+        rows: Vec<&'a [u8]>,
+        byte_mask: [u64; 4],
+        length_histogram: [u16; 65],
+    ) -> Self {
+        let distinct_bytes = mask_popcount(byte_mask);
+        let histogram_rows: usize = length_histogram
+            .iter()
+            .map(|&count| usize::from(count))
+            .sum();
+        assert!(
+            histogram_rows <= rows.len(),
+            "each sampled row is counted in at most one length bucket"
+        );
+        Self {
+            rows,
+            byte_mask,
+            distinct_bytes,
+            length_histogram,
+        }
+    }
+
     /// Collect a byte-budgeted stratified sample of up to [`RADIX_SAMPLE_ROWS_MAX`] valid rows
     /// (capping per-row scanning at `512 B` and total scanned bytes at `128 KiB`).
     #[must_use]
@@ -1135,8 +1168,8 @@ impl Radix4Candidate {
 
         if sample.distinct_bytes == 16 {
             // The sample already fills all 16 nibble slots, so an exact scan cannot discover any
-            // new byte; let `encode_with_pfor_exceptions` handle clean and PFOR-dirty rows in one
-            // pass.
+            // new byte; let `encode_with_pfor_exceptions_into` handle clean and PFOR-dirty rows in
+            // one pass.
             return Some(Self::Nibble16 {
                 alphabet: Box::new(Alphabet16::from_mask(sample.byte_mask)),
                 all_fit: false,
@@ -1177,8 +1210,8 @@ fn discover_nibble16_exact<'a, R: RowSource<'a>>(
             return None;
         }
         if pop == 16 {
-            // All 16 nibble slots are full; let `encode_with_pfor_exceptions` verify remaining
-            // rows in one pass.
+            // All 16 nibble slots are full; let `encode_with_pfor_exceptions_into` verify
+            // remaining rows in one pass.
             return Some(Radix4Candidate::Nibble16 {
                 alphabet: Box::new(Alphabet16::from_mask(full_mask)),
                 all_fit: false,

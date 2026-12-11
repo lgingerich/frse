@@ -17,7 +17,7 @@ use crate::codecs::symbol::{
     EncodeScratch, SymbolEncoder, SymbolProbeResult, SymbolProbeTargets, SymbolTable,
 };
 use crate::config::CodecConfig;
-use crate::util::bytes::{FIBONACCI_HASH_MULTIPLIER, lcp_len, mask_popcount};
+use crate::util::bytes::{FIBONACCI_HASH_MULTIPLIER, lcp_len};
 use crate::util::input::RowSource;
 use crate::util::wire::PACKED_GROUP_SIZE;
 use crate::util::{f64_to_usize, narrow, u64_to_usize};
@@ -181,12 +181,7 @@ pub(in crate::block) fn collect_anchor_sample<'a, R: RowSource<'a>>(rows: &R) ->
     let radix = if rows.has_nulls() && sample_short_of_valid_rows {
         RadixSample::from_source(rows)
     } else {
-        RadixSample {
-            rows: radix_rows,
-            byte_mask: tally.byte_mask,
-            distinct_bytes: mask_popcount(tally.byte_mask),
-            length_histogram: tally.length_histogram,
-        }
+        RadixSample::from_telemetry(radix_rows, tally.byte_mask, tally.length_histogram)
     };
 
     AnchorSample {
@@ -200,7 +195,7 @@ pub(in crate::block) fn collect_anchor_sample<'a, R: RowSource<'a>>(rows: &R) ->
         slot_lens,
         sampled_bytes: tally.sampled_bytes,
         chunk_count: narrow(chunk_count),
-        population_chunks: narrow(population_chunks),
+        population_chunks,
         constant_chunks: tally.constant_chunks,
         chunk_exception_rates: tally.chunk_exception_rates,
         unique_rows: tally.unique_rows,
@@ -614,7 +609,7 @@ struct SampledChunks<'a> {
     radix_rows: Vec<&'a [u8]>,
     /// Total 64-row groups in the population `slots` was drawn from (`nonzero_groups` when
     /// bitmap-guided on sparse-NULL blocks, else `row_count.div_ceil(CHUNK_ROWS)`).
-    population_chunks: usize,
+    population_chunks: u32,
     /// Exact total raw bytes of the block when known in `O(1)`.
     exact_total_raw_bytes: Option<u32>,
 }
@@ -853,7 +848,7 @@ fn collect_bitmap_guided_chunks<'a, R: RowSource<'a>>(
     SampledChunks {
         slots,
         radix_rows,
-        population_chunks: nonzero_groups,
+        population_chunks: narrow(nonzero_groups),
         exact_total_raw_bytes,
     }
 }
@@ -875,7 +870,7 @@ fn collect_small_block_chunks<'a, R: RowSource<'a>>(
         return SampledChunks {
             slots,
             radix_rows,
-            population_chunks: row_count.div_ceil(CHUNK_ROWS),
+            population_chunks: narrow(row_count.div_ceil(CHUNK_ROWS)),
             exact_total_raw_bytes,
         };
     }
@@ -894,7 +889,7 @@ fn collect_small_block_chunks<'a, R: RowSource<'a>>(
     SampledChunks {
         slots,
         radix_rows,
-        population_chunks: row_count.div_ceil(CHUNK_ROWS),
+        population_chunks: narrow(row_count.div_ceil(CHUNK_ROWS)),
         exact_total_raw_bytes,
     }
 }
@@ -919,7 +914,7 @@ fn collect_aligned_chunks<'a, R: RowSource<'a>>(rows: &R) -> SampledChunks<'a> {
         return SampledChunks {
             slots,
             radix_rows,
-            population_chunks: row_count.div_ceil(CHUNK_ROWS),
+            population_chunks: narrow(row_count.div_ceil(CHUNK_ROWS)),
             exact_total_raw_bytes,
         };
     }
@@ -949,7 +944,7 @@ fn collect_aligned_chunks<'a, R: RowSource<'a>>(rows: &R) -> SampledChunks<'a> {
     SampledChunks {
         slots,
         radix_rows,
-        population_chunks: total_groups,
+        population_chunks: narrow(total_groups),
         exact_total_raw_bytes,
     }
 }
@@ -1121,21 +1116,14 @@ impl<'a> AnchorSampleTally<'a> {
     fn add_valid_row(&mut self, row: &'a [u8], chunk_id: u16) {
         let row_len: u32 = narrow(row.len());
         self.sampled_bytes += row_len;
-        if row.len() <= 64 {
-            self.length_histogram[row.len()] += 1;
-        }
-        if !self.byte_mask_saturated {
-            let scan_len = row.len().min(TILE_BYTES);
-            for chunk in row[..scan_len].chunks(64) {
-                for &byte in chunk {
-                    self.byte_mask[usize::from(byte >> 6)] |= 1u64 << (byte & 63);
-                }
-                if mask_popcount(self.byte_mask) > RADIX64_DISTINCT_BYTES_MAX {
-                    self.byte_mask_saturated = true;
-                    break;
-                }
-            }
-        }
+        RadixSample::record_row_telemetry(
+            row,
+            TILE_BYTES,
+            RADIX64_DISTINCT_BYTES_MAX,
+            &mut self.byte_mask,
+            &mut self.byte_mask_saturated,
+            &mut self.length_histogram,
+        );
         let key = SampleRowKey(row);
         match self.unique_map.get_mut(&key) {
             Some(entry) => {
@@ -1267,9 +1255,11 @@ fn extrapolate_whole_dictionary_cardinality(sample: &AnchorSample<'_>) -> (usize
 /// Symbol dictionary state carried out of [`estimate_framed_residuals_wire`] for anchor-payload
 /// estimation and optional `full_block_eval` reuse.
 enum ResidualSymbol {
-    /// Residuals short-circuited before symbol training (`Empty`, `Radix4`, or high-entropy
-    /// `Radix64`), or the trained table was empty.
-    None,
+    /// Residuals short-circuited on a high-entropy radix mode before symbol training.
+    ShortCircuitedHighEntropy,
+    /// Symbol training was not run (`Empty` residuals or `small_block`), or the trained table was
+    /// empty.
+    NotTrained,
     /// Materialized `full_block_eval` trained table.
     Trained(TrainedSymbol),
     /// Scratch-resident MDL probe result (no `SymbolTable` / `SymbolEncoder` allocated).
@@ -1285,34 +1275,45 @@ struct ResidualEstimate {
     wire_len: u64,
     /// Winning Stage 2 residual mode for this estimate.
     mode: ResidualMode,
-    /// `true` iff the winning residual representation already pays for `symbol_table` on the wire.
-    pays_symbol_table: bool,
     symbol: ResidualSymbol,
 }
 
 impl ResidualEstimate {
-    /// An estimate whose residuals carry no symbol table.
+    /// An estimate whose residuals carry no symbol table and did not short-circuit on high-entropy
+    /// radix.
     const fn without_symbol(wire_len: u64, mode: ResidualMode) -> Self {
         Self {
             wire_len,
             mode,
-            pays_symbol_table: false,
-            symbol: ResidualSymbol::None,
+            symbol: ResidualSymbol::NotTrained,
         }
+    }
+
+    /// An estimate that short-circuited on a high-entropy radix mode without symbol training.
+    const fn high_entropy_radix(wire_len: u64, mode: ResidualMode) -> Self {
+        Self {
+            wire_len,
+            mode,
+            symbol: ResidualSymbol::ShortCircuitedHighEntropy,
+        }
+    }
+
+    /// True iff the winning residual representation already pays for `symbol_table` on the wire.
+    const fn pays_symbol_table(&self) -> bool {
+        matches!(self.mode, ResidualMode::Symbol)
     }
 
     /// True when the estimate short-circuited on a high-entropy radix mode without symbol training.
     const fn is_high_entropy_radix(&self) -> bool {
-        matches!(
-            self.mode,
-            ResidualMode::SkeletonNibble16 | ResidualMode::Nibble16 | ResidualMode::Radix64
-        ) && matches!(self.symbol, ResidualSymbol::None)
+        matches!(self.symbol, ResidualSymbol::ShortCircuitedHighEntropy)
     }
 
     fn into_trained_symbol(self) -> Option<TrainedSymbol> {
         match self.symbol {
             ResidualSymbol::Trained(trained) => Some(trained),
-            ResidualSymbol::None | ResidualSymbol::Probed { .. } => None,
+            ResidualSymbol::ShortCircuitedHighEntropy
+            | ResidualSymbol::NotTrained
+            | ResidualSymbol::Probed { .. } => None,
         }
     }
 }
@@ -1398,7 +1399,6 @@ fn estimate_framed_residuals_wire(
         scale_bytes(total_sample_bytes, scale),
     );
     let mut best_mode = ResidualMode::Raw;
-    let mut best_pays_symbol = false;
 
     // 2 & 3. Radix4 (`SkeletonNibble16` / `Nibble16`) and Radix64 (`Alphabet64`).
     if context.config.allow_radix()
@@ -1412,7 +1412,7 @@ fn estimate_framed_residuals_wire(
             &mut best_mode,
         )
     {
-        return ResidualEstimate::without_symbol(fast_radix_wire, fast_radix_mode);
+        return ResidualEstimate::high_entropy_radix(fast_radix_wire, fast_radix_mode);
     }
 
     // 4. Symbol (`U8` / `U12` zero-escape dictionary + compact token offsets + payload), scaled to
@@ -1434,13 +1434,11 @@ fn estimate_framed_residuals_wire(
     {
         best_wire = symbol_estimate;
         best_mode = ResidualMode::Symbol;
-        best_pays_symbol = true;
     }
 
     ResidualEstimate {
         wire_len: best_wire as u64,
         mode: best_mode,
-        pays_symbol_table: best_pays_symbol,
         symbol,
     }
 }
@@ -1463,13 +1461,7 @@ fn estimate_framed_residuals_wire_symbol_stage(
             context.config,
             scratch,
         );
-        let wire = estimate_framed_residuals_wire_symbol(
-            residual_rows,
-            &trained,
-            total_sample_bytes,
-            context,
-            scratch,
-        );
+        let wire = estimate_framed_residuals_wire_symbol(residual_rows, &trained, context, scratch);
         return (wire, ResidualSymbol::Trained(trained));
     }
     let Some(SymbolProbeResult {
@@ -1489,7 +1481,7 @@ fn estimate_framed_residuals_wire_symbol_stage(
         scratch,
     )
     else {
-        return (None, ResidualSymbol::None);
+        return (None, ResidualSymbol::NotTrained);
     };
     let offsets_wire = wire_cost::estimate_indexed_packed_u32_lens_scaled(
         &residual_token_offsets,
@@ -1585,7 +1577,6 @@ fn estimate_framed_residuals_wire_radix64(
 fn estimate_framed_residuals_wire_symbol(
     residual_rows: &[&[u8]],
     trained: &TrainedSymbol,
-    total_sample_bytes: usize,
     context: &MdlProbeContext<'_>,
     scratch: &mut EncodeScratch,
 ) -> Option<usize> {
@@ -1595,7 +1586,6 @@ fn estimate_framed_residuals_wire_symbol(
     }
     let mut token_offsets = Vec::with_capacity(residual_rows.len() + 1);
     encoder.count_rows_uniform(&residual_rows, scratch.short2_mut(), &mut token_offsets);
-    let _ = total_sample_bytes;
     let sample_payload = symbol_table.payload_byte_len(token_offsets[residual_rows.len()] as usize);
     let offsets_wire = wire_cost::estimate_indexed_packed_u32_lens_scaled(
         &token_offsets,
@@ -1632,7 +1622,7 @@ fn estimate_anchor_payload_wire(
             table_wire_len,
             anchor_payload_bytes,
         } => {
-            let extra = if residual_estimate.pays_symbol_table {
+            let extra = if residual_estimate.pays_symbol_table() {
                 0
             } else {
                 *table_wire_len as usize
@@ -1642,17 +1632,16 @@ fn estimate_anchor_payload_wire(
             return compressed_full.min(raw_full);
         }
         ResidualSymbol::Trained(existing) => {
-            let extra = if residual_estimate.pays_symbol_table {
+            let extra = if residual_estimate.pays_symbol_table() {
                 0
             } else {
                 existing.0.wire_len()
             };
             (existing, extra)
         }
-        ResidualSymbol::None => {
+        ResidualSymbol::ShortCircuitedHighEntropy | ResidualSymbol::NotTrained => {
             return estimate_anchor_payload_wire_standalone(
                 anchor_slices,
-                raw_sample_bytes,
                 anchor_scale,
                 raw_full,
                 context.config,
@@ -1664,9 +1653,9 @@ fn estimate_anchor_payload_wire(
     encode_anchor_sample_with_choice(
         anchor_slices,
         AnchorSampleScale {
-            raw_sample_bytes,
+            raw_sample_bytes: narrow(raw_sample_bytes),
             anchor_scale,
-            raw_full,
+            raw_full: narrow(raw_full),
         },
         trained,
         symbol_table_extra,
@@ -1678,7 +1667,6 @@ fn estimate_anchor_payload_wire(
 /// modes where no residual symbol table exists).
 fn estimate_anchor_payload_wire_standalone(
     anchor_slices: &[&[u8]],
-    _raw_sample_bytes: usize,
     anchor_scale: f64,
     raw_full: usize,
     config: &CodecConfig,
@@ -1712,9 +1700,9 @@ fn estimate_anchor_payload_wire_standalone(
 }
 
 struct AnchorSampleScale {
-    raw_sample_bytes: usize,
+    raw_sample_bytes: u64,
     anchor_scale: f64,
-    raw_full: usize,
+    raw_full: u64,
 }
 
 fn encode_anchor_sample_with_choice(
@@ -1725,7 +1713,8 @@ fn encode_anchor_sample_with_choice(
     scratch: &mut EncodeScratch,
 ) -> usize {
     let (symbol_table, encoder) = trained;
-    let mut flat = Vec::with_capacity(scale.raw_sample_bytes);
+    let raw_full = u64_to_usize(scale.raw_full);
+    let mut flat = Vec::with_capacity(u64_to_usize(scale.raw_sample_bytes));
     for &anchor in anchor_slices {
         flat.extend_from_slice(anchor);
     }
@@ -1733,9 +1722,9 @@ fn encode_anchor_sample_with_choice(
         let token_count = encoder.count_slice_tokens(&flat, scratch.short2_mut());
         let compressed_len = symbol_table.payload_byte_len(token_count);
         let compressed_full = symbol_table_extra + scale_bytes(compressed_len, scale.anchor_scale);
-        compressed_full.min(scale.raw_full)
+        compressed_full.min(raw_full)
     } else {
-        scale.raw_full
+        raw_full
     }
 }
 
@@ -1999,7 +1988,7 @@ struct Stride8EvalSample<'a> {
     anchor_lens: Vec<u32>,
     prefix_lens: Vec<u32>,
     residuals: Vec<&'a [u8]>,
-    anchor_bytes: usize,
+    anchor_bytes: u64,
 }
 
 fn build_stride8_eval_sample<'a>(
@@ -2048,7 +2037,7 @@ fn build_stride8_eval_sample<'a>(
         anchor_lens,
         prefix_lens,
         residuals,
-        anchor_bytes,
+        anchor_bytes: narrow(anchor_bytes),
     }
 }
 
@@ -2063,6 +2052,7 @@ fn estimate_stride8_wire(
         residuals,
         anchor_bytes,
     } = build_stride8_eval_sample(context.eval_slots, context.eval_slice.len());
+    let anchor_bytes = u64_to_usize(anchor_bytes);
 
     // When the whole block's alphabet fits in 4-bit nibbles (`<= 16` bytes), reuse the full
     // `sample.radix` for bigram entropy so sparse non-empty Stride8 residuals don't suffer

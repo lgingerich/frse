@@ -10,14 +10,14 @@ use std::ops::RangeInclusive;
 
 use super::AnchorMode;
 use super::anchor_view::FRONT_CODE_GROUP_SIZE;
-#[cfg(test)]
 use super::layout::{CHECKSUM_BYTES, HEADER_AND_DIR_BYTES};
 use crate::codecs::mini_block::{
     INDEXED_HEADER_BYTES as MINI_BLOCK_HEADER_BYTES, MINI_BLOCK_ROWS, packed_group_bytes,
     sparse_group_wire_len,
 };
 use crate::util::wire::{
-    CountingSink, PACKED_GROUP_SIZE, WireSink, packed_group_wire_len, write_packed_group,
+    CountingSink, PACKED_GROUP_SIZE, PackedLens, PackedValues, WireSink, packed_group_wire_len,
+    write_packed_group,
 };
 use crate::util::{f64_to_usize, u64_to_usize};
 
@@ -27,7 +27,6 @@ const INDEXED_PACKED_CONSTANT_BYTES: usize = 1 + size_of::<u32>();
 const INDEXED_PACKED_DIR_ENTRY_BYTES: usize = 8;
 
 /// Exact wire bytes of the fixed 80-byte header + 8-slot section directory.
-#[cfg(test)]
 #[inline]
 #[must_use]
 pub(crate) const fn header_and_dir_wire_len() -> usize {
@@ -35,7 +34,6 @@ pub(crate) const fn header_and_dir_wire_len() -> usize {
 }
 
 /// Exact wire bytes of the optional trailing CRC32C checksum (`4` when enabled, `0` otherwise).
-#[cfg(test)]
 #[inline]
 #[must_use]
 pub(crate) const fn checksum_wire_len(has_checksum: bool) -> usize {
@@ -46,7 +44,6 @@ pub(crate) const fn checksum_wire_len(has_checksum: bool) -> usize {
 ///
 /// Empty when `!store_validity`, when there are no NULLs, or when every row is NULL
 /// (`FLAG_ALL_NULL` omits the bitmap).
-#[cfg(test)]
 #[inline]
 #[must_use]
 pub(crate) const fn validity_wire_len(
@@ -65,28 +62,53 @@ pub(crate) const fn validity_wire_len(
 // IndexedPackedU32 (zero-copy directory-indexed 64-element FoR)
 // ================================================================================================
 
-/// Exact [`IndexedPackedU32`](crate::util::indexed_packed::IndexedPackedU32) wire length for
-/// `values` (zero heap allocations).
-#[must_use]
-pub(crate) fn indexed_packed_u32_wire_len(values: &[u32]) -> usize {
-    let count = values.len();
-    if count == 0 {
+/// Exact or scaled [`IndexedPackedU32`](crate::util::indexed_packed::IndexedPackedU32) wire length
+/// for `full_count` values extrapolating from `values` (zero heap allocations). Returns the exact
+/// byte length when `values.count() == full_count`.
+fn estimate_indexed_packed_scaled(
+    values: &(impl PackedValues + ?Sized),
+    full_count: usize,
+) -> usize {
+    if full_count == 0 {
         return 0;
     }
-    let first = values[0];
-    if values.iter().all(|&v| v == first) {
+    let sample_count = values.count();
+    if sample_count == 0 {
         return INDEXED_PACKED_CONSTANT_BYTES;
     }
+    let mut scratch = [0u32; PACKED_GROUP_SIZE];
     let mut sink = CountingSink::default();
-    if count <= PACKED_GROUP_SIZE {
-        write_packed_group(values, &mut sink);
-        return 1 + u64_to_usize(sink.written_bytes());
+    let mut first_value: Option<u32> = None;
+    let mut all_equal = true;
+    let mut start = 0usize;
+    while start < sample_count {
+        let end = (start + PACKED_GROUP_SIZE).min(sample_count);
+        let group = values.group(start..end, &mut scratch);
+        if all_equal {
+            let first = *first_value.get_or_insert(group[0]);
+            if group.iter().any(|&v| v != first) {
+                all_equal = false;
+            }
+        }
+        write_packed_group(group, &mut sink);
+        start = end;
     }
-    let group_count = count.div_ceil(PACKED_GROUP_SIZE);
-    for chunk in values.chunks(PACKED_GROUP_SIZE) {
-        write_packed_group(chunk, &mut sink);
+    if all_equal {
+        return INDEXED_PACKED_CONSTANT_BYTES;
     }
-    1 + group_count * INDEXED_PACKED_DIR_ENTRY_BYTES + u64_to_usize(sink.written_bytes())
+    let group_bytes = if sample_count == full_count {
+        u64_to_usize(sink.written_bytes())
+    } else {
+        f64_to_usize(
+            ((sink.written_bytes() as f64) * (full_count as f64) / (sample_count as f64)).ceil(),
+        )
+    };
+    if full_count <= PACKED_GROUP_SIZE {
+        1 + group_bytes
+    } else {
+        let full_groups = full_count.div_ceil(PACKED_GROUP_SIZE);
+        1 + full_groups * INDEXED_PACKED_DIR_ENTRY_BYTES + group_bytes
+    }
 }
 
 /// Exact [`IndexedPackedU32`](crate::util::indexed_packed::IndexedPackedU32) wire length for
@@ -94,55 +116,8 @@ pub(crate) fn indexed_packed_u32_wire_len(values: &[u32]) -> usize {
 /// zero heap allocations).
 #[must_use]
 pub(crate) fn indexed_packed_u32_lens_wire_len(offsets: &[u32]) -> usize {
-    assert!(
-        !offsets.is_empty(),
-        "prefix-sum offsets must contain at least offsets[0]"
-    );
-    let count = offsets.len() - 1;
-    if count == 0 {
-        return 0;
-    }
-    let first_len = offsets[1]
-        .checked_sub(offsets[0])
-        .expect("prefix-sum offsets must be monotonic");
-    let mut all_equal = true;
-    for pair in offsets[1..].windows(2) {
-        let len = pair[1]
-            .checked_sub(pair[0])
-            .expect("prefix-sum offsets must be monotonic");
-        if len != first_len {
-            all_equal = false;
-            break;
-        }
-    }
-    if all_equal {
-        return INDEXED_PACKED_CONSTANT_BYTES;
-    }
-    let mut group_buf = [0u32; PACKED_GROUP_SIZE];
-    let mut sink = CountingSink::default();
-    if count <= PACKED_GROUP_SIZE {
-        for (dst, pair) in group_buf[..count].iter_mut().zip(offsets.windows(2)) {
-            *dst = pair[1] - pair[0];
-        }
-        write_packed_group(&group_buf[..count], &mut sink);
-        return 1 + u64_to_usize(sink.written_bytes());
-    }
-    let group_count = count.div_ceil(PACKED_GROUP_SIZE);
-    for group_index in 0..group_count {
-        let start = group_index * PACKED_GROUP_SIZE;
-        let end = (start + PACKED_GROUP_SIZE).min(count);
-        let group_len = end - start;
-        for (dst, pair) in group_buf[..group_len]
-            .iter_mut()
-            .zip(offsets[start..=end].windows(2))
-        {
-            *dst = pair[1]
-                .checked_sub(pair[0])
-                .expect("prefix-sum offsets must be monotonic");
-        }
-        write_packed_group(&group_buf[..group_len], &mut sink);
-    }
-    1 + group_count * INDEXED_PACKED_DIR_ENTRY_BYTES + u64_to_usize(sink.written_bytes())
+    let lens = PackedLens::new(offsets);
+    estimate_indexed_packed_scaled(&lens, lens.count())
 }
 
 /// Scaled `IndexedPackedU32` wire-length estimate for `full_count` values extrapolating from
@@ -152,32 +127,7 @@ pub(crate) fn estimate_indexed_packed_u32_slice_scaled(
     sample_values: &[u32],
     full_count: usize,
 ) -> usize {
-    if full_count == 0 {
-        return 0;
-    }
-    if sample_values.is_empty() {
-        return INDEXED_PACKED_CONSTANT_BYTES;
-    }
-    if sample_values.len() == full_count {
-        return indexed_packed_u32_wire_len(sample_values);
-    }
-    let first = sample_values[0];
-    if sample_values.iter().all(|&v| v == first) {
-        return INDEXED_PACKED_CONSTANT_BYTES;
-    }
-    let mut sink = CountingSink::default();
-    for chunk in sample_values.chunks(PACKED_GROUP_SIZE) {
-        write_packed_group(chunk, &mut sink);
-    }
-    let scaled_groups = f64_to_usize(
-        ((sink.written_bytes() as f64) * (full_count as f64) / (sample_values.len() as f64)).ceil(),
-    );
-    if full_count <= PACKED_GROUP_SIZE {
-        1 + scaled_groups
-    } else {
-        let full_groups = full_count.div_ceil(PACKED_GROUP_SIZE);
-        1 + full_groups * INDEXED_PACKED_DIR_ENTRY_BYTES + scaled_groups
-    }
+    estimate_indexed_packed_scaled(sample_values, full_count)
 }
 
 /// Scaled `IndexedPackedU32` wire-length estimate for `full_count` lengths extrapolating from
@@ -191,46 +141,10 @@ pub(crate) fn estimate_indexed_packed_u32_lens_scaled(
     if full_count == 0 {
         return 0;
     }
-    let sample_count = sample_offsets.len().saturating_sub(1);
-    if sample_count == 0 {
+    if sample_offsets.len() <= 1 {
         return INDEXED_PACKED_CONSTANT_BYTES;
     }
-    if sample_count == full_count {
-        return indexed_packed_u32_lens_wire_len(sample_offsets);
-    }
-    let first_len = sample_offsets[1]
-        .checked_sub(sample_offsets[0])
-        .expect("prefix-sum offsets must be monotonic");
-    if sample_offsets[1..]
-        .windows(2)
-        .all(|pair| pair[1] - pair[0] == first_len)
-    {
-        return INDEXED_PACKED_CONSTANT_BYTES;
-    }
-    let mut group_buf = [0u32; PACKED_GROUP_SIZE];
-    let mut sink = CountingSink::default();
-    let sample_groups = sample_count.div_ceil(PACKED_GROUP_SIZE);
-    for group_index in 0..sample_groups {
-        let start = group_index * PACKED_GROUP_SIZE;
-        let end = (start + PACKED_GROUP_SIZE).min(sample_count);
-        let group_len = end - start;
-        for (dst, pair) in group_buf[..group_len]
-            .iter_mut()
-            .zip(sample_offsets[start..=end].windows(2))
-        {
-            *dst = pair[1] - pair[0];
-        }
-        write_packed_group(&group_buf[..group_len], &mut sink);
-    }
-    let scaled_groups = f64_to_usize(
-        ((sink.written_bytes() as f64) * (full_count as f64) / (sample_count as f64)).ceil(),
-    );
-    if full_count <= PACKED_GROUP_SIZE {
-        1 + scaled_groups
-    } else {
-        let full_groups = full_count.div_ceil(PACKED_GROUP_SIZE);
-        1 + full_groups * INDEXED_PACKED_DIR_ENTRY_BYTES + scaled_groups
-    }
+    estimate_indexed_packed_scaled(&PackedLens::new(sample_offsets), full_count)
 }
 
 /// Upper-bound `IndexedPackedU32` wire length for `count` values bounded by `values`.

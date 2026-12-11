@@ -13,7 +13,7 @@ pub(super) const ROW_DISJOINT_MIN_ROWS: usize = 8;
 
 /// What one pass over the training input (`rows` + `extra`) found.
 #[derive(Clone, Copy)]
-pub(crate) struct ByteScan {
+pub(super) struct ByteScan {
     /// Raw bytes in valid `rows`.
     pub(super) rows_raw: u64,
     /// Valid non-empty `rows`.
@@ -55,7 +55,7 @@ fn accumulate_present(row: &[u8], total_raw: &mut usize, present: &mut [u64; 4])
 /// Single fused pass computing total raw bytes, non-empty valid item counts (separately for
 /// `rows` and `extra`), and a 256-bit byte-presence bitmap (guaranteeing zero escapes for every
 /// byte occurring in the block).
-pub(crate) fn scan_present_bytes<'a, R: RowSource<'a>, E: RowSource<'a>>(
+pub(super) fn scan_present_bytes<'a, R: RowSource<'a>, E: RowSource<'a>>(
     rows: &R,
     extra: &E,
 ) -> ByteScan {
@@ -405,12 +405,12 @@ enum StrideDomain {
     /// Coprime-strided scan over `0..source.len()`, skipping `None`/empty slots. Used whenever at
     /// least half the slots are valid non-empty rows (even if `has_nulls()` is true), avoiding an
     /// `O(N)` full scan on sparse-NULL blocks.
-    AllRows { stride: usize },
+    AllRows { stride: u32 },
     /// Deterministic Bresenham pass over valid non-empty rows (used when `< 50%` of slots are
     /// valid non-empty).
     ValidNonEmptyRows {
-        valid_nonempty: usize,
-        target_items: usize,
+        valid_nonempty: u32,
+        target_items: u32,
     },
 }
 
@@ -435,11 +435,13 @@ fn sample_source_into<'a, R: RowSource<'a>>(
         } else {
             coprime_stride(source.len() / target_items)
         };
-        StrideDomain::AllRows { stride }
+        StrideDomain::AllRows {
+            stride: narrow(stride),
+        }
     } else {
         StrideDomain::ValidNonEmptyRows {
-            valid_nonempty: source_valid_nonempty,
-            target_items,
+            valid_nonempty: narrow(source_valid_nonempty),
+            target_items: narrow(target_items),
         }
     };
     sample_rows_strided(source, domain, target_budget, hard_capacity, collector);
@@ -458,6 +460,7 @@ fn sample_rows_strided<'a, R: RowSource<'a>>(
     );
     match domain {
         StrideDomain::AllRows { stride } => {
+            let stride = stride as usize;
             assert!(stride >= 1, "coprime_stride returns at least 1");
             // Stepping through disjoint phases `p * (stride / 2) % stride` (guaranteed to visit
             // all residues since `gcd(2k + 1, k) == 1`) fills the budget evenly without ever
@@ -493,8 +496,8 @@ fn sample_rows_strided<'a, R: RowSource<'a>>(
         } => {
             sample_valid_nonempty_rows(
                 rows,
-                valid_nonempty,
-                target_items,
+                valid_nonempty as usize,
+                target_items as usize,
                 target_budget,
                 hard_capacity,
                 collector,

@@ -535,7 +535,7 @@ pub(crate) const fn estimate_packed_u32_range(count: usize, values: RangeInclusi
 
 /// Values a packed array stores, handed to the writers and estimators one group at a time as
 /// `u32`s, so the `u32`, `u16`, and length-of-offsets forms share one code path.
-trait PackedValues {
+pub(crate) trait PackedValues {
     /// Number of values.
     fn count(&self) -> usize;
 
@@ -581,12 +581,12 @@ impl PackedValues for [u16] {
 }
 
 /// Element lengths (`offsets[i + 1] - offsets[i]`) of a prefix-sum offsets array.
-struct PackedLens<'a> {
+pub(crate) struct PackedLens<'a> {
     prefix_offsets: &'a [u32],
 }
 
 impl<'a> PackedLens<'a> {
-    fn new(prefix_offsets: &'a [u32]) -> Self {
+    pub(crate) fn new(prefix_offsets: &'a [u32]) -> Self {
         assert!(
             !prefix_offsets.is_empty(),
             "a prefix-sum offsets array starts with offsets[0]"

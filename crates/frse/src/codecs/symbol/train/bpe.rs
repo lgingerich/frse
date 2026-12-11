@@ -2,7 +2,7 @@
 //! [`CandidateTable`] value type.
 
 use super::super::index::{IndexBuildScratch, PhraseIndex, PhraseSpan, Short2Scratch};
-use super::super::{PHRASE_LEN_MAX, SYMBOLS_MAX};
+use super::super::{PHRASE_LEN_MAX, SYMBOLS_MAX, SymbolWidth};
 use crate::util::bytes::{FIBONACCI_HASH_MULTIPLIER, fnv64_parts};
 use crate::util::{f64_to_usize, narrow, u64_to_usize};
 
@@ -49,12 +49,24 @@ const U12_CODE_BYTES: f64 = 1.5;
 /// merged because they were frequent in the training sample, which overstates their true rate.
 const TRAIN_HIT_DISCOUNT: f64 = 0.75;
 
-/// Which candidate dictionary is currently loaded in [`BpeWorkspace::index`] and `Short2Scratch`.
+/// Candidate dictionary (`U8` in [`BpeWorkspace::u8_stash`] or `U12` in [`BpeWorkspace::active`])
+/// being evaluated, loaded in [`BpeWorkspace::index`], or selected as the winner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum LoadedCandidate {
-    None,
+pub(super) enum CandidateKind {
+    /// Keep the `U8`-native table stashed in `bpe.u8_stash`.
     U8,
+    /// Promote the compacted `U12` table in `bpe.active`.
     U12,
+}
+
+impl CandidateKind {
+    #[inline]
+    pub(super) const fn width(self) -> SymbolWidth {
+        match self {
+            Self::U8 => SymbolWidth::U8,
+            Self::U12 => SymbolWidth::U12,
+        }
+    }
 }
 
 /// Self-contained candidate phrase dictionary stored as a flat byte arena, phrase spans, and
@@ -281,7 +293,7 @@ const _: () = assert!(size_of::<MergeSlot>() == 8);
 pub(crate) struct BpeWorkspace {
     pub(super) index: PhraseIndex,
     index_build: IndexBuildScratch,
-    pub(super) loaded: LoadedCandidate,
+    pub(super) loaded: Option<CandidateKind>,
     pub(super) loaded_single: [u16; 256],
     pair_slots: Vec<PairSlot>,
     /// Occupied `pair_slots` indices while sparse (`!pair_table_dense`), so `clear_pair_table`
@@ -323,7 +335,7 @@ impl BpeWorkspace {
         Self {
             index: PhraseIndex::with_buckets(2048),
             index_build: IndexBuildScratch::new(),
-            loaded: LoadedCandidate::None,
+            loaded: None,
             loaded_single: [u16::MAX; 256],
             pair_slots: vec![PairSlot::EMPTY; PAIR_TABLE_SIZE_U8],
             pair_touched: Vec::with_capacity(POOL_CAP),
@@ -345,21 +357,24 @@ impl BpeWorkspace {
         }
     }
 
+    /// Borrow the candidate table corresponding to `kind`.
+    #[inline]
+    pub(super) fn candidate_table(&self, kind: CandidateKind) -> &CandidateTable {
+        match kind {
+            CandidateKind::U8 => &self.u8_stash,
+            CandidateKind::U12 => &self.active,
+        }
+    }
+
     /// Ensure `self.index`, `self.loaded_single`, and `short2` hold `candidate`, skipping the
-    /// rebuild when `self.loaded == candidate`.
-    pub(super) fn ensure_loaded(&mut self, candidate: LoadedCandidate, short2: &mut Short2Scratch) {
-        assert_ne!(
-            candidate,
-            LoadedCandidate::None,
-            "ensure_loaded requires U8 or U12"
-        );
-        if self.loaded == candidate {
+    /// rebuild when `self.loaded == Some(candidate)`.
+    pub(super) fn ensure_loaded(&mut self, candidate: CandidateKind, short2: &mut Short2Scratch) {
+        if self.loaded == Some(candidate) {
             return;
         }
         let table = match candidate {
-            LoadedCandidate::U8 => &self.u8_stash,
-            LoadedCandidate::U12 => &self.active,
-            LoadedCandidate::None => unreachable!(),
+            CandidateKind::U8 => &self.u8_stash,
+            CandidateKind::U12 => &self.active,
         };
         table.populate_single(&mut self.loaded_single);
         self.index.rebuild_from_phrases(
@@ -372,7 +387,7 @@ impl BpeWorkspace {
                 .map(|(id, span)| (narrow(id), narrow(span.offset()), span.bytes(&table.bytes))),
             table.bytes.as_slice(),
         );
-        self.loaded = candidate;
+        self.loaded = Some(candidate);
     }
 
     /// Seed `self.active` with one single-byte symbol per present byte in ascending byte order.
