@@ -10,7 +10,7 @@ use fearless_simd::{Level, dispatch};
 use super::{
     FramedPrefixView, FrsePage, PageValidity, ParsedRadixMeta, PrefixCursor, RadixGroupCtx,
     RadixPayloadView, RawPayloadView, SymbolPayloadView, compute_radix_group_spans,
-    with_page_radix_exceptions, with_page_symbol_table,
+    with_optional_page_symbol_table, with_page_radix_exceptions, with_page_symbol_table,
 };
 use crate::block::anchor_view::{AnchorView, FlatAnchorView};
 use crate::block::layout::{
@@ -899,29 +899,31 @@ fn decode_empty_residual_range(
     output: &mut [u8],
     row_offsets: &mut [u32],
 ) -> u32 {
-    let mut write_off = 0usize;
-    let mut out_row = 0usize;
-    let mut row = range.start;
-    let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
-    let mut pfx_cursor = PrefixCursor::new();
-    while row < range.end {
-        let g = row >> 6;
-        let lane = row & 63;
-        let glen = row_lens.unpack_group(g, &mut rlen_buf);
-        let take = (glen - lane).min(range.end - row);
-        for offset in 0..take {
-            let plen = rlen_buf[lane + offset] as usize;
-            if plen > 0 {
-                let pfx = pfx_cursor.row_prefix(prefix_view, row + offset, plen, None);
-                output[write_off..write_off + plen].copy_from_slice(pfx);
-                write_off += plen;
+    with_optional_page_symbol_table(prefix_view.symbol_table_wire(), |sym_table| {
+        let mut write_off = 0usize;
+        let mut out_row = 0usize;
+        let mut row = range.start;
+        let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
+        let mut pfx_cursor = PrefixCursor::new();
+        while row < range.end {
+            let g = row >> 6;
+            let lane = row & 63;
+            let glen = row_lens.unpack_group(g, &mut rlen_buf);
+            let take = (glen - lane).min(range.end - row);
+            for offset in 0..take {
+                let plen = rlen_buf[lane + offset] as usize;
+                if plen > 0 {
+                    let pfx = pfx_cursor.row_prefix(prefix_view, row + offset, plen, sym_table);
+                    output[write_off..write_off + plen].copy_from_slice(pfx);
+                    write_off += plen;
+                }
+                out_row += 1;
+                row_offsets[out_row] = narrow(write_off);
             }
-            out_row += 1;
-            row_offsets[out_row] = narrow(write_off);
+            row += take;
         }
-        row += take;
-    }
-    narrow(write_off)
+        narrow(write_off)
+    })
 }
 
 fn decode_direct_raw_range(
@@ -961,42 +963,44 @@ fn decode_prefixed_raw_range(
     output: &mut [u8],
     row_offsets: &mut [u32],
 ) -> u32 {
-    let raw = raw_view.payload;
-    let mut raw_pos = raw_view.row_offset(row_lens, prefix_view, range.start);
-    let mut write_off = 0usize;
-    let mut out_row = 0usize;
-    let mut row = range.start;
-    let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
-    let mut plen_buf = [0u32; PACKED_GROUP_SIZE];
-    let mut pfx_cursor = PrefixCursor::new();
-    while row < range.end {
-        let g = row >> 6;
-        let lane = row & 63;
-        let glen = row_lens.unpack_group(g, &mut rlen_buf);
-        prefix_view.unpack_group_prefix_lens(g, glen, &mut plen_buf);
-        let take = (glen - lane).min(range.end - row);
-        for offset in 0..take {
-            let row_id = row + offset;
-            let rlen = rlen_buf[lane + offset] as usize;
-            let plen = plen_buf[lane + offset] as usize;
-            let res_len = rlen - plen;
-            if plen > 0 {
-                let pfx = pfx_cursor.row_prefix(prefix_view, row_id, plen, None);
-                output[write_off..write_off + plen].copy_from_slice(pfx);
-                write_off += plen;
+    with_optional_page_symbol_table(prefix_view.symbol_table_wire(), |sym_table| {
+        let raw = raw_view.payload;
+        let mut raw_pos = raw_view.row_offset(row_lens, prefix_view, range.start);
+        let mut write_off = 0usize;
+        let mut out_row = 0usize;
+        let mut row = range.start;
+        let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
+        let mut plen_buf = [0u32; PACKED_GROUP_SIZE];
+        let mut pfx_cursor = PrefixCursor::new();
+        while row < range.end {
+            let g = row >> 6;
+            let lane = row & 63;
+            let glen = row_lens.unpack_group(g, &mut rlen_buf);
+            prefix_view.unpack_group_prefix_lens(g, glen, &mut plen_buf);
+            let take = (glen - lane).min(range.end - row);
+            for offset in 0..take {
+                let row_id = row + offset;
+                let rlen = rlen_buf[lane + offset] as usize;
+                let plen = plen_buf[lane + offset] as usize;
+                let res_len = rlen - plen;
+                if plen > 0 {
+                    let pfx = pfx_cursor.row_prefix(prefix_view, row_id, plen, sym_table);
+                    output[write_off..write_off + plen].copy_from_slice(pfx);
+                    write_off += plen;
+                }
+                if res_len > 0 {
+                    output[write_off..write_off + res_len]
+                        .copy_from_slice(&raw[raw_pos..raw_pos + res_len]);
+                    raw_pos += res_len;
+                    write_off += res_len;
+                }
+                out_row += 1;
+                row_offsets[out_row] = narrow(write_off);
             }
-            if res_len > 0 {
-                output[write_off..write_off + res_len]
-                    .copy_from_slice(&raw[raw_pos..raw_pos + res_len]);
-                raw_pos += res_len;
-                write_off += res_len;
-            }
-            out_row += 1;
-            row_offsets[out_row] = narrow(write_off);
+            row += take;
         }
-        row += take;
-    }
-    narrow(write_off)
+        narrow(write_off)
+    })
 }
 
 #[expect(
@@ -1150,55 +1154,57 @@ fn decode_radix_range(
     output: &mut [u8],
     row_offsets: &mut [u32],
 ) -> u32 {
-    dispatch!(Level::new(), simd => {
-        let regs = RadixRegs::load(simd, ctx.meta);
-        let mut write_off = 0usize;
-        let mut out_row = 0usize;
-        let mut row = range.start;
-        let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
-        let mut plen_buf = [0u32; PACKED_GROUP_SIZE];
-        let mut res_lens = [0u32; PACKED_GROUP_SIZE];
-        let mut spans = [(0usize, 0usize); PACKED_GROUP_SIZE];
-        let mut pfx_cursor = PrefixCursor::new();
+    with_optional_page_symbol_table(prefix_view.symbol_table_wire(), |sym_table| {
+        dispatch!(Level::new(), simd => {
+            let regs = RadixRegs::load(simd, ctx.meta);
+            let mut write_off = 0usize;
+            let mut out_row = 0usize;
+            let mut row = range.start;
+            let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
+            let mut plen_buf = [0u32; PACKED_GROUP_SIZE];
+            let mut res_lens = [0u32; PACKED_GROUP_SIZE];
+            let mut spans = [(0usize, 0usize); PACKED_GROUP_SIZE];
+            let mut pfx_cursor = PrefixCursor::new();
 
-        while row < range.end {
-            let g = row >> 6;
-            let lane = row & 63;
-            let glen = row_lens.unpack_group(g, &mut rlen_buf);
-            prefix_view.unpack_group_prefix_lens(g, glen, &mut plen_buf);
-            for i in 0..glen {
-                res_lens[i] = rlen_buf[i] - plen_buf[i];
-            }
-            compute_radix_group_spans(ctx, g, &res_lens, &mut spans);
-            let take = (glen - lane).min(range.end - row);
-            for offset in 0..take {
-                let row_id = row + offset;
-                let idx = lane + offset;
-                let plen = plen_buf[idx] as usize;
-                let res_len = res_lens[idx] as usize;
-                if plen > 0 {
-                    let pfx = pfx_cursor.row_prefix(prefix_view, row_id, plen, None);
-                    output[write_off..write_off + plen].copy_from_slice(pfx);
-                    write_off += plen;
+            while row < range.end {
+                let g = row >> 6;
+                let lane = row & 63;
+                let glen = row_lens.unpack_group(g, &mut rlen_buf);
+                prefix_view.unpack_group_prefix_lens(g, glen, &mut plen_buf);
+                for i in 0..glen {
+                    res_lens[i] = rlen_buf[i] - plen_buf[i];
                 }
-                if res_len > 0 {
-                    decode_radix_row_dispatch(
-                        simd,
-                        ctx,
-                        &regs,
-                        row_id,
-                        spans[idx],
-                        res_len,
-                        &mut output[write_off..],
-                    );
-                    write_off += res_len;
+                compute_radix_group_spans(ctx, g, &res_lens, &mut spans);
+                let take = (glen - lane).min(range.end - row);
+                for offset in 0..take {
+                    let row_id = row + offset;
+                    let idx = lane + offset;
+                    let plen = plen_buf[idx] as usize;
+                    let res_len = res_lens[idx] as usize;
+                    if plen > 0 {
+                        let pfx = pfx_cursor.row_prefix(prefix_view, row_id, plen, sym_table);
+                        output[write_off..write_off + plen].copy_from_slice(pfx);
+                        write_off += plen;
+                    }
+                    if res_len > 0 {
+                        decode_radix_row_dispatch(
+                            simd,
+                            ctx,
+                            &regs,
+                            row_id,
+                            spans[idx],
+                            res_len,
+                            &mut output[write_off..],
+                        );
+                        write_off += res_len;
+                    }
+                    out_row += 1;
+                    row_offsets[out_row] = narrow(write_off);
                 }
-                out_row += 1;
-                row_offsets[out_row] = narrow(write_off);
+                row += take;
             }
-            row += take;
-        }
-        narrow(write_off)
+            narrow(write_off)
+        })
     })
 }
 
@@ -1539,28 +1545,32 @@ fn decode_indices_empty(
     output: &mut Vec<u8>,
     row_offsets: &mut Vec<u32>,
 ) -> Result<(), FrseError> {
-    let mut cached_group = usize::MAX;
-    let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
-    let mut pfx_cursor = PrefixCursor::new();
-    for &id in row_ids {
-        let row_idx = id as usize;
-        if !is_row_valid_fast(validity, row_idx) {
-            row_offsets.push(narrow(output.len()));
-            continue;
+    with_optional_page_symbol_table(prefix_view.symbol_table_wire(), |sym_table| {
+        let mut cached_group = usize::MAX;
+        let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
+        let mut pfx_cursor = PrefixCursor::new();
+        for &id in row_ids {
+            let row_idx = id as usize;
+            if !is_row_valid_fast(validity, row_idx) {
+                row_offsets.push(narrow(output.len()));
+                continue;
+            }
+            let g = row_idx >> 6;
+            if g != cached_group {
+                let _ = lens.unpack_group(g, &mut rlen_buf);
+                cached_group = g;
+            }
+            let plen = rlen_buf[row_idx & 63] as usize;
+            let next = checked_next_offset(output.len(), plen)?;
+            if plen > 0 {
+                output.extend_from_slice(
+                    pfx_cursor.row_prefix(prefix_view, row_idx, plen, sym_table),
+                );
+            }
+            row_offsets.push(next);
         }
-        let g = row_idx >> 6;
-        if g != cached_group {
-            let _ = lens.unpack_group(g, &mut rlen_buf);
-            cached_group = g;
-        }
-        let plen = rlen_buf[row_idx & 63] as usize;
-        let next = checked_next_offset(output.len(), plen)?;
-        if plen > 0 {
-            output.extend_from_slice(pfx_cursor.row_prefix(prefix_view, row_idx, plen, None));
-        }
-        row_offsets.push(next);
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 #[expect(
@@ -1576,49 +1586,53 @@ fn decode_indices_raw(
     output: &mut Vec<u8>,
     row_offsets: &mut Vec<u32>,
 ) -> Result<(), FrseError> {
-    let mut cached_group = usize::MAX;
-    let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
-    let mut plen_buf = [0u32; PACKED_GROUP_SIZE];
-    let mut raw_offs = [0usize; PACKED_GROUP_SIZE];
-    let mut pfx_cursor = PrefixCursor::new();
-    for &id in row_ids {
-        let row_idx = id as usize;
-        if !is_row_valid_fast(validity, row_idx) {
-            row_offsets.push(narrow(output.len()));
-            continue;
-        }
-        let g = row_idx >> 6;
-        if g != cached_group {
-            let glen = lens.unpack_group(g, &mut rlen_buf);
-            prefix_view.unpack_group_prefix_lens(g, glen, &mut plen_buf);
-            let mut pos = match prefix_view {
-                FramedPrefixView::Direct => lens.group_cum(g) as usize,
-                FramedPrefixView::Stride8 { prefix_lens, .. } => {
-                    (lens.group_cum(g) - prefix_lens.group_cum(g)) as usize
-                }
-                FramedPrefixView::PrefixDict { .. } => raw_view.group_raw_offset(g),
-            };
-            for lane in 0..glen {
-                raw_offs[lane] = pos;
-                pos += (rlen_buf[lane] - plen_buf[lane]) as usize;
+    with_optional_page_symbol_table(prefix_view.symbol_table_wire(), |sym_table| {
+        let mut cached_group = usize::MAX;
+        let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
+        let mut plen_buf = [0u32; PACKED_GROUP_SIZE];
+        let mut raw_offs = [0usize; PACKED_GROUP_SIZE];
+        let mut pfx_cursor = PrefixCursor::new();
+        for &id in row_ids {
+            let row_idx = id as usize;
+            if !is_row_valid_fast(validity, row_idx) {
+                row_offsets.push(narrow(output.len()));
+                continue;
             }
-            cached_group = g;
+            let g = row_idx >> 6;
+            if g != cached_group {
+                let glen = lens.unpack_group(g, &mut rlen_buf);
+                prefix_view.unpack_group_prefix_lens(g, glen, &mut plen_buf);
+                let mut pos = match prefix_view {
+                    FramedPrefixView::Direct => lens.group_cum(g) as usize,
+                    FramedPrefixView::Stride8 { prefix_lens, .. } => {
+                        (lens.group_cum(g) - prefix_lens.group_cum(g)) as usize
+                    }
+                    FramedPrefixView::PrefixDict { .. } => raw_view.group_raw_offset(g),
+                };
+                for lane in 0..glen {
+                    raw_offs[lane] = pos;
+                    pos += (rlen_buf[lane] - plen_buf[lane]) as usize;
+                }
+                cached_group = g;
+            }
+            let lane = row_idx & 63;
+            let rlen = rlen_buf[lane] as usize;
+            let plen = plen_buf[lane] as usize;
+            let res_len = rlen - plen;
+            let next = checked_next_offset(output.len(), rlen)?;
+            if plen > 0 {
+                output.extend_from_slice(
+                    pfx_cursor.row_prefix(prefix_view, row_idx, plen, sym_table),
+                );
+            }
+            if res_len > 0 {
+                let off = raw_offs[lane];
+                output.extend_from_slice(&raw_view.payload[off..off + res_len]);
+            }
+            row_offsets.push(next);
         }
-        let lane = row_idx & 63;
-        let rlen = rlen_buf[lane] as usize;
-        let plen = plen_buf[lane] as usize;
-        let res_len = rlen - plen;
-        let next = checked_next_offset(output.len(), rlen)?;
-        if plen > 0 {
-            output.extend_from_slice(pfx_cursor.row_prefix(prefix_view, row_idx, plen, None));
-        }
-        if res_len > 0 {
-            let off = raw_offs[lane];
-            output.extend_from_slice(&raw_view.payload[off..off + res_len]);
-        }
-        row_offsets.push(next);
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 #[expect(
@@ -1690,55 +1704,58 @@ fn decode_indices_radix(
     output: &mut Vec<u8>,
     row_offsets: &mut Vec<u32>,
 ) -> Result<(), FrseError> {
-    let mut cached_group = usize::MAX;
-    let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
-    let mut plen_buf = [0u32; PACKED_GROUP_SIZE];
-    let mut res_lens = [0u32; PACKED_GROUP_SIZE];
-    let mut spans = [(0usize, 0usize); PACKED_GROUP_SIZE];
-    let mut pfx_cursor = PrefixCursor::new();
-    for &id in row_ids {
-        let row_idx = id as usize;
-        if !is_row_valid_fast(ctx.validity, row_idx) {
-            row_offsets.push(narrow(output.len()));
-            continue;
-        }
-        let g = row_idx >> 6;
-        if g != cached_group {
-            let glen = lens.unpack_group(g, &mut rlen_buf);
-            prefix_view.unpack_group_prefix_lens(g, glen, &mut plen_buf);
-            for i in 0..glen {
-                res_lens[i] = rlen_buf[i] - plen_buf[i];
+    with_optional_page_symbol_table(prefix_view.symbol_table_wire(), |sym_table| {
+        let mut cached_group = usize::MAX;
+        let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
+        let mut plen_buf = [0u32; PACKED_GROUP_SIZE];
+        let mut res_lens = [0u32; PACKED_GROUP_SIZE];
+        let mut spans = [(0usize, 0usize); PACKED_GROUP_SIZE];
+        let mut pfx_cursor = PrefixCursor::new();
+        for &id in row_ids {
+            let row_idx = id as usize;
+            if !is_row_valid_fast(ctx.validity, row_idx) {
+                row_offsets.push(narrow(output.len()));
+                continue;
             }
-            compute_radix_group_spans(ctx, g, &res_lens, &mut spans);
-            cached_group = g;
-        }
-        let lane = row_idx & 63;
-        let rlen = rlen_buf[lane] as usize;
-        let plen = plen_buf[lane] as usize;
-        let next = checked_next_offset(output.len(), rlen)?;
-        if rlen > 0 {
-            let base = output.len();
-            output.resize(base + rlen, 0);
-            if plen > 0 {
-                output[base..base + plen]
-                    .copy_from_slice(pfx_cursor.row_prefix(prefix_view, row_idx, plen, None));
+            let g = row_idx >> 6;
+            if g != cached_group {
+                let glen = lens.unpack_group(g, &mut rlen_buf);
+                prefix_view.unpack_group_prefix_lens(g, glen, &mut plen_buf);
+                for i in 0..glen {
+                    res_lens[i] = rlen_buf[i] - plen_buf[i];
+                }
+                compute_radix_group_spans(ctx, g, &res_lens, &mut spans);
+                cached_group = g;
             }
-            if rlen > plen {
-                let (pstart, pend) = spans[lane];
-                if pstart == pend {
-                    if let Some(raw_exc) = ctx.exceptions.and_then(|e| e.get(id)) {
-                        output[base + plen..base + rlen].copy_from_slice(raw_exc);
-                    }
-                } else {
-                    decode_radix_row_scalar(
-                        ctx.meta,
-                        &ctx.radix_view.payload[pstart..pend],
-                        &mut output[base + plen..base + rlen],
+            let lane = row_idx & 63;
+            let rlen = rlen_buf[lane] as usize;
+            let plen = plen_buf[lane] as usize;
+            let next = checked_next_offset(output.len(), rlen)?;
+            if rlen > 0 {
+                let base = output.len();
+                output.resize(base + rlen, 0);
+                if plen > 0 {
+                    output[base..base + plen].copy_from_slice(
+                        pfx_cursor.row_prefix(prefix_view, row_idx, plen, sym_table),
                     );
                 }
+                if rlen > plen {
+                    let (pstart, pend) = spans[lane];
+                    if pstart == pend {
+                        if let Some(raw_exc) = ctx.exceptions.and_then(|e| e.get(id)) {
+                            output[base + plen..base + rlen].copy_from_slice(raw_exc);
+                        }
+                    } else {
+                        decode_radix_row_scalar(
+                            ctx.meta,
+                            &ctx.radix_view.payload[pstart..pend],
+                            &mut output[base + plen..base + rlen],
+                        );
+                    }
+                }
             }
+            row_offsets.push(next);
         }
-        row_offsets.push(next);
-    }
-    Ok(())
+        Ok(())
+    })
 }

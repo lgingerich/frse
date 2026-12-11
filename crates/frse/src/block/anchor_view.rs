@@ -437,6 +437,16 @@ impl<'a> AnchorView<'a> {
             Self::FrontCodedSymbol16(v) => v.materialize_lens(lens),
         }
     }
+
+    /// Returns the borrowed `[1] SYMBOL_TABLE` wire section if this anchor view uses symbol coding.
+    #[inline(always)]
+    pub const fn symbol_table_wire(&self) -> Option<&'a [u8]> {
+        match *self {
+            Self::Flat(_) | Self::FrontCoded16(_) => None,
+            Self::SymbolFlat(v) => Some(v.symbol_table_wire),
+            Self::FrontCodedSymbol16(v) => Some(v.symbol_table_wire),
+        }
+    }
 }
 
 // ================================================================================================
@@ -841,13 +851,13 @@ fn fc_group_for_each(
 }
 
 /// Reconstruct every entry in a trusted `FrontCoded16` group directly into `data` and `offsets`
-/// without an intermediate per-entry scratch copy.
+/// without an intermediate per-entry scratch copy, returning the number of group bytes consumed.
 fn fc_group_materialize_into(
     group: &[u8],
     group_len: usize,
     data: &mut Vec<u8>,
     offsets: &mut Vec<u32>,
-) {
+) -> usize {
     let mut pos = 0usize;
     let leader_len = read_varint_trusted(group, &mut pos);
     let mut prev_start = data.len();
@@ -866,10 +876,12 @@ fn fc_group_materialize_into(
         offsets.push(narrow(data.len()));
         prev_start = cur_start;
     }
+    pos
 }
 
-/// Push lengths of every entry in a trusted `FrontCoded16` group into `lens`.
-fn fc_group_push_lens(group: &[u8], group_len: usize, lens: &mut Vec<u32>) {
+/// Push lengths of every entry in a trusted `FrontCoded16` group into `lens`, returning the number
+/// of group bytes consumed.
+fn fc_group_push_lens(group: &[u8], group_len: usize, lens: &mut Vec<u32>) -> usize {
     let mut pos = 0usize;
     let mut cur_len = read_varint_trusted(group, &mut pos);
     pos += cur_len;
@@ -881,6 +893,7 @@ fn fc_group_push_lens(group: &[u8], group_len: usize, lens: &mut Vec<u32>) {
         cur_len = shared + suffix_len;
         lens.push(narrow(cur_len));
     }
+    pos
 }
 
 /// Validate one untrusted `FrontCoded16` group, updating `prev_entry` for cross-group sorted checks.
@@ -1175,14 +1188,15 @@ impl<'a> FrontCoded16AnchorView<'a> {
     }
 
     fn materialize_all_into(&self, data: &mut Vec<u8>, offsets: &mut Vec<u32>) {
+        data.reserve(self.payload.len().saturating_mul(2));
         for g in 0..self.n_groups {
-            fc_group_materialize_into(self.group_slice(g), self.group_len(g), data, offsets);
+            let _ = fc_group_materialize_into(self.group_slice(g), self.group_len(g), data, offsets);
         }
     }
 
     fn materialize_lens(&self, lens: &mut Vec<u32>) {
         for g in 0..self.n_groups {
-            fc_group_push_lens(self.group_slice(g), self.group_len(g), lens);
+            let _ = fc_group_push_lens(self.group_slice(g), self.group_len(g), lens);
         }
     }
 }
@@ -1846,18 +1860,71 @@ impl<'a> FrontCodedSymbol16AnchorView<'a> {
         });
     }
 
+    /// Decode all `n_groups` symbol-encoded front-coded payloads into one contiguous buffer using
+    /// the 4-way interleaved SIMD path (`decode_four_quarter`) when large enough.
+    fn decode_all_groups(&self, table: &SymbolTable) -> Vec<u8> {
+        let total_tokens = self.group_tok_offset(self.n_groups) as usize;
+        if total_tokens == 0 {
+            return Vec::new();
+        }
+        if self.n_groups >= 4 {
+            let g1 = self.n_groups / 4;
+            let g2 = self.n_groups / 2;
+            let g3 = (self.n_groups * 3) / 4;
+            let t1 = self.group_tok_offset(g1) as usize;
+            let t2 = self.group_tok_offset(g2) as usize;
+            let t3 = self.group_tok_offset(g3) as usize;
+            let b0 = table.decoded_len_range(self.stream, 0..t1);
+            let b1 = table.decoded_len_range(self.stream, t1..t2);
+            let b2 = table.decoded_len_range(self.stream, t2..t3);
+            let b3 = table.decoded_len_range(self.stream, t3..total_tokens);
+            let total_bytes = b0 + b1 + b2 + b3;
+            let mut decoded = vec![0u8; total_bytes];
+            if total_bytes >= 512 {
+                let (first_half, second_half) = decoded.split_at_mut(b0 + b1);
+                let (out0, out1) = first_half.split_at_mut(b0);
+                let (out2, out3) = second_half.split_at_mut(b2);
+                dispatch!(Level::new(), simd => {
+                    table.decode_four_quarter(
+                        simd,
+                        self.stream,
+                        [
+                            (0..t1, out0),
+                            (t1..t2, out1),
+                            (t2..t3, out2),
+                            (t3..total_tokens, out3),
+                        ],
+                    );
+                });
+            } else if total_bytes > 0 {
+                dispatch!(Level::new(), simd => {
+                    table.decode_tokens_simd(simd, self.stream, 0..total_tokens, &mut decoded);
+                });
+            }
+            return decoded;
+        }
+        let total_bytes = table.decoded_len_range(self.stream, 0..total_tokens);
+        let mut decoded = vec![0u8; total_bytes];
+        if total_bytes > 0 {
+            dispatch!(Level::new(), simd => {
+                table.decode_tokens_simd(simd, self.stream, 0..total_tokens, &mut decoded);
+            });
+        }
+        decoded
+    }
+
     fn materialize_all_into(&self, data: &mut Vec<u8>, offsets: &mut Vec<u32>) {
         if self.n_groups == 0 {
             return;
         }
         with_page_symbol_table(self.symbol_table_wire, |table| {
-            dispatch!(Level::new(), simd => {
-                let mut group_buf = Vec::new();
-                for g in 0..self.n_groups {
-                    self.decode_group_into_simd(simd, table, g, &mut group_buf);
-                    fc_group_materialize_into(&group_buf, self.group_len(g), data, offsets);
-                }
-            });
+            let decoded = self.decode_all_groups(table);
+            data.reserve(decoded.len().saturating_mul(2));
+            let mut pos = 0usize;
+            for g in 0..self.n_groups {
+                pos += fc_group_materialize_into(&decoded[pos..], self.group_len(g), data, offsets);
+            }
+            debug_assert_eq!(pos, decoded.len());
         });
     }
 
@@ -1866,13 +1933,12 @@ impl<'a> FrontCodedSymbol16AnchorView<'a> {
             return;
         }
         with_page_symbol_table(self.symbol_table_wire, |table| {
-            dispatch!(Level::new(), simd => {
-                let mut group_buf = Vec::new();
-                for g in 0..self.n_groups {
-                    self.decode_group_into_simd(simd, table, g, &mut group_buf);
-                    fc_group_push_lens(&group_buf, self.group_len(g), lens);
-                }
-            });
+            let decoded = self.decode_all_groups(table);
+            let mut pos = 0usize;
+            for g in 0..self.n_groups {
+                pos += fc_group_push_lens(&decoded[pos..], self.group_len(g), lens);
+            }
+            debug_assert_eq!(pos, decoded.len());
         });
     }
 }

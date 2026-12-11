@@ -42,11 +42,35 @@ use crate::util::indexed_packed::IndexedPackedU32;
 use crate::util::narrow;
 use crate::util::wire::{PACKED_GROUP_SIZE, WireReader};
 
+const SYMBOL_TABLE_TLS_SLOTS: usize = 4;
+
+struct SymbolTableCacheEntry {
+    hash: u64,
+    wire: Vec<u8>,
+    table: SymbolTable,
+}
+
+#[inline]
+fn hash_wire_bytes(bytes: &[u8]) -> u64 {
+    // Fast 64-bit FNV-1a over 8-byte chunks + tail for TLS cache pre-filtering.
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        h ^= u64::from_le_bytes(*chunk);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    for &b in tail {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
 thread_local! {
-    /// Reusable per-thread `SymbolTable` cached by `[1] SYMBOL_TABLE` wire bytes (zero heap
-    /// allocation and zero reload when querying the same page repeatedly; taken/returned via `Cell`
-    /// so re-entrancy and unwinds stay safe).
-    static PAGE_SYMBOL_TABLE: Cell<Option<(Vec<u8>, SymbolTable)>> = const { Cell::new(None) };
+    /// Small 4-slot per-thread LRU cache of unpacked `SymbolTable`s keyed by `[1] SYMBOL_TABLE`
+    /// wire bytes (avoids multi-column thrashing when a worker thread scans several string columns
+    /// concurrently; taken/returned via `Cell` so re-entrancy and unwinds stay safe).
+    static PAGE_SYMBOL_TABLE: Cell<Vec<SymbolTableCacheEntry>> = const { Cell::new(Vec::new()) };
     /// Reusable per-thread `RadixExceptions` cached by `[6] EXCEPTIONS` wire bytes.
     static PAGE_RADIX_EXCEPTIONS: Cell<Option<(Vec<u8>, RadixExceptions)>> =
         const { Cell::new(None) };
@@ -957,28 +981,71 @@ pub(super) fn with_page_radix_exceptions<R>(
     Ok(result)
 }
 
-/// Unpack `[1] SYMBOL_TABLE` into a reusable thread-local `SymbolTable` cached by wire bytes
-/// (zero heap allocation and zero reload on repeat queries against the same page) and run
-/// `f(&symbol_table)`.
+/// Unpack `[1] SYMBOL_TABLE` into a reusable 4-slot per-thread LRU `SymbolTable` cache keyed by
+/// wire bytes (zero heap allocation and zero reload on repeat queries across up to 4 concurrent
+/// columns per worker thread) and run `f(&symbol_table)`.
 #[inline]
 pub(crate) fn with_page_symbol_table<R>(
     section: &[u8],
     f: impl FnOnce(&SymbolTable) -> R,
 ) -> R {
-    let (mut cached_wire, mut table) = PAGE_SYMBOL_TABLE
-        .take()
-        .unwrap_or_else(|| (Vec::new(), SymbolTable::empty()));
-    if cached_wire.is_empty() || cached_wire.as_slice() != section {
+    let hash = hash_wire_bytes(section);
+    let mut cache = PAGE_SYMBOL_TABLE.take();
+    let hit_idx = cache
+        .iter()
+        .position(|e| e.hash == hash && e.wire.len() == section.len() && e.wire.as_slice() == section);
+
+    let idx = if let Some(pos) = hit_idx {
+        if pos != 0 {
+            cache[..=pos].rotate_right(1);
+        }
+        0
+    } else if cache.len() < SYMBOL_TABLE_TLS_SLOTS {
+        let mut table = SymbolTable::empty();
         let mut reader = WireReader::new(section);
         table
             .reload_from_wire(&mut reader)
             .expect("trusted or validated SymbolTable wire section");
-        cached_wire.clear();
-        cached_wire.extend_from_slice(section);
-    }
-    let result = f(&table);
-    PAGE_SYMBOL_TABLE.set(Some((cached_wire, table)));
+        cache.insert(
+            0,
+            SymbolTableCacheEntry {
+                hash,
+                wire: section.to_vec(),
+                table,
+            },
+        );
+        0
+    } else {
+        // Reuse the least-recently-used slot's allocations.
+        let mut entry = cache.pop().expect("cache non-empty");
+        let mut reader = WireReader::new(section);
+        entry
+            .table
+            .reload_from_wire(&mut reader)
+            .expect("trusted or validated SymbolTable wire section");
+        entry.hash = hash;
+        entry.wire.clear();
+        entry.wire.extend_from_slice(section);
+        cache.insert(0, entry);
+        0
+    };
+
+    let result = f(&cache[idx].table);
+    PAGE_SYMBOL_TABLE.set(cache);
     result
+}
+
+/// Hoist an optional `[1] SYMBOL_TABLE` lookup outside a decode loop, invoking `f(Some(table))`
+/// when `section` is `Some` and `f(None)` otherwise.
+#[inline]
+pub(super) fn with_optional_page_symbol_table<R>(
+    section: Option<&[u8]>,
+    f: impl FnOnce(Option<&SymbolTable>) -> R,
+) -> R {
+    match section {
+        Some(wire) => with_page_symbol_table(wire, |table| f(Some(table))),
+        None => f(None),
+    }
 }
 
 /// Borrowed context for computing per-row packed spans within a 64-row radix group.
@@ -1130,6 +1197,14 @@ impl<'a> FramedPrefixView<'a> {
                     .expect("trusted or validated PrefixDictionary anchors"),
                 row_anchors: row_anchors.slice(bytes),
             },
+        }
+    }
+
+    #[inline(always)]
+    pub(super) const fn symbol_table_wire(&self) -> Option<&'a [u8]> {
+        match *self {
+            Self::Stride8 { anchors, .. } => anchors.symbol_table_wire(),
+            Self::Direct | Self::PrefixDict { .. } => None,
         }
     }
 
