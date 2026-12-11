@@ -940,14 +940,15 @@ fn residual_mode_and_wire_hint(
             false,
         ),
         ResidualData::Radix(radix) => {
+            let group_count = row_count.div_ceil(PACKED_GROUP_SIZE);
             let payload_len = match radix {
-                RadixResidual::Nibble16(p) => p.byte_offsets[row_count] as usize,
-                RadixResidual::Radix64(p) => p.byte_offsets[row_count] as usize,
-                RadixResidual::SkeletonNibble16(s) => s.byte_offsets[row_count] as usize,
+                RadixResidual::Nibble16(p) => p.group_offsets[group_count] as usize,
+                RadixResidual::Radix64(p) => p.group_offsets[group_count] as usize,
+                RadixResidual::SkeletonNibble16(s) => s.group_offsets[group_count] as usize,
             };
             (
                 radix.mode(),
-                payload_len + row_count.div_ceil(PACKED_GROUP_SIZE) * 4 + 128,
+                payload_len + group_count * 4 + 128,
                 radix.exceptions().is_some(),
             )
         }
@@ -1104,7 +1105,7 @@ fn emit_radix_sections(
     match radix {
         RadixResidual::Nibble16(PackedResidual {
             alphabet,
-            byte_offsets,
+            group_offsets,
             payload,
             exceptions,
         }) => {
@@ -1112,11 +1113,11 @@ fn emit_radix_sections(
             if let Some(ex) = exceptions {
                 ex.write_wire(&mut exc_wire);
             }
-            push_radix_payload(byte_offsets, payload, row_count, group_count, &mut res_wire);
+            push_radix_payload(group_offsets, payload, group_count, &mut res_wire);
         }
         RadixResidual::Radix64(PackedResidual {
             alphabet,
-            byte_offsets,
+            group_offsets,
             payload,
             exceptions,
         }) => {
@@ -1124,12 +1125,12 @@ fn emit_radix_sections(
             if let Some(ex) = exceptions {
                 ex.write_wire(&mut exc_wire);
             }
-            push_radix_payload(byte_offsets, payload, row_count, group_count, &mut res_wire);
+            push_radix_payload(group_offsets, payload, group_count, &mut res_wire);
         }
         RadixResidual::SkeletonNibble16(SkeletonResidual {
             alphabet,
             skeleton,
-            byte_offsets,
+            group_offsets,
             payload,
             exceptions,
         }) => {
@@ -1138,7 +1139,7 @@ fn emit_radix_sections(
             if let Some(ex) = exceptions {
                 ex.write_wire(&mut exc_wire);
             }
-            push_radix_payload(byte_offsets, payload, row_count, group_count, &mut res_wire);
+            push_radix_payload(group_offsets, payload, group_count, &mut res_wire);
         }
     }
     builder.push_section(SLOT_RADIX_META, &meta_wire)?;
@@ -1149,16 +1150,15 @@ fn emit_radix_sections(
 }
 
 fn push_radix_payload(
-    byte_offsets: &[u32],
+    group_offsets: &[u32],
     payload: &[u8],
-    row_count: usize,
     group_count: usize,
     res_wire: &mut Vec<u8>,
 ) {
-    let wire_len = byte_offsets[row_count] as usize;
+    let wire_len = group_offsets[group_count] as usize;
     res_wire.reserve(group_count * 4 + wire_len);
-    for g in 0..group_count {
-        res_wire.extend_from_slice(&byte_offsets[g * PACKED_GROUP_SIZE].to_le_bytes());
+    for &off in &group_offsets[..group_count] {
+        res_wire.extend_from_slice(&off.to_le_bytes());
     }
     res_wire.extend_from_slice(&payload[..wire_len]);
 }

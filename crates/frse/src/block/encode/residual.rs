@@ -12,9 +12,10 @@ use crate::block::{
     AnchorMode, PackedResidual, RadixResidual, ResidualData, ResidualMode, SkeletonResidual,
 };
 use crate::codecs::radix::{
-    Alphabet16, Alphabet64, PforCounted, PforSizes, Radix4Candidate, Radix64Candidate,
-    RadixEncoded, RadixSample, count_with_pfor_exceptions, discover_radix64_sample,
-    encode_with_pfor_exceptions, radix64_beats_ceiling, refine_radix64_alphabet,
+    Alphabet16, Alphabet64, NIBBLE16_ENTROPY_BIGRAMS_MIN, NIBBLE16_ENTROPY_BPC_MIN, PforCounted,
+    PforSizes, Radix4Candidate, Radix64Candidate, RadixEncoded, RadixSample, SkeletonTemplate,
+    count_with_pfor_exceptions, discover_radix64_sample, encode_with_pfor_exceptions,
+    radix_entropy_stats, radix64_beats_ceiling, refine_radix64_alphabet, skeleton_entropy_stats,
 };
 use crate::codecs::symbol::{EncodeScratch, SymbolTable};
 use crate::config::{CodecConfig, RESIDUAL_PADDING_BYTES};
@@ -57,95 +58,72 @@ pub(super) struct RadixWireCount {
     pub(super) exception_wire_bytes: u64,
 }
 
-/// Count valid non-empty rows when `discover` did not already perform an exact full-block scan.
-fn resolve_nibble16_nonempty_count<'a, R: RowSource<'a>>(rows: &R, known: Option<u32>) -> usize {
-    if let Some(count) = known {
-        return count as usize;
-    }
-    let mut nonempty_count = 0usize;
-    for row_index in 0..rows.len() {
-        if let Some(row) = rows.row_opt(row_index)
-            && !row.is_empty()
-        {
-            nonempty_count += 1;
-        }
-    }
-    nonempty_count
+/// Exact algebraic byte savings for `Nibble16`: each row of length `L` packs to
+/// `ceil(L / 2) == L - floor(L / 2)`, saving `floor(L / 2)` bytes/row (`L <= 1` saves `0 B`).
+#[inline]
+fn exact_nibble16_saving<'a, R: RowSource<'a>>(rows: &R) -> usize {
+    (0..rows.len())
+        .filter_map(|i| rows.row_opt(i))
+        .map(|row| row.len() >> 1)
+        .sum()
 }
 
-/// Discover a viable `Radix4` candidate (`SkeletonNibble16` or `Nibble16`), enforce the Nibble16
-/// length guard, and build its [`PforSizes`], shared by [`try_encode_radix4`] and
-/// [`count_radix4_wire`].
+/// Exact algebraic byte savings for `Radix64`: each row of length `L` packs to
+/// `ceil(6L / 8) == L - floor(L / 4)`, saving `floor(L / 4)` bytes/row (`L <= 3` saves `0 B`).
+#[inline]
+fn exact_radix64_saving<'a, R: RowSource<'a>>(rows: &R) -> usize {
+    (0..rows.len())
+        .filter_map(|i| rows.row_opt(i))
+        .map(|row| row.len() >> 2)
+        .sum()
+}
+
+/// Discover a viable `Radix4` candidate (`SkeletonNibble16` or `Nibble16`), enforce the exact
+/// algebraic `Nibble16` floor, and build its [`PforSizes`], shared by [`encode_fast_residual`]
+/// and [`count_radix4_wire`].
 fn prepare_radix4<'a, R: RowSource<'a>>(
     rows: &R,
     sample: &RadixSample<'_>,
     total_raw_bytes: usize,
     ceiling_bytes: usize,
-) -> Option<(Radix4Candidate, PforSizes)> {
+) -> Option<(Radix4Candidate, PforSizes, usize)> {
     let candidate = Radix4Candidate::discover(sample, rows)?;
     let group_offsets = wire_cost::group_offsets_wire_len(rows.len());
-    let sizes = match &candidate {
+    let (sizes, max_saving) = match &candidate {
         Radix4Candidate::SkeletonNibble16 { skeleton, .. } => {
             let valid_count = rows.len() - rows.null_count();
             let per_row = usize::from(skeleton.variable_len()).div_ceil(2);
-            PforSizes {
-                total_raw_bytes: narrow(total_raw_bytes),
-                payload_estimate: narrow(valid_count * per_row),
-                meta_bytes: narrow(Alphabet16::WIRE_LEN + skeleton.wire_len() + group_offsets),
-                ceiling_bytes: narrow(ceiling_bytes),
-            }
+            (
+                PforSizes {
+                    total_raw_bytes: narrow(total_raw_bytes),
+                    payload_estimate: narrow(valid_count * per_row),
+                    meta_bytes: narrow(Alphabet16::WIRE_LEN + skeleton.wire_len() + group_offsets),
+                    ceiling_bytes: narrow(ceiling_bytes),
+                },
+                0,
+            )
         }
-        Radix4Candidate::Nibble16 { nonempty_count, .. } => {
-            let nonempty_count = resolve_nibble16_nonempty_count(rows, *nonempty_count);
-            if nonempty_count == 0 || total_raw_bytes < nonempty_count * 6 {
+        Radix4Candidate::Nibble16 { .. } => {
+            let max_saving = exact_nibble16_saving(rows);
+            let meta_bytes = Alphabet16::WIRE_LEN + group_offsets;
+            let min_payload = total_raw_bytes - max_saving;
+            // Exact algebraic viability: `sum(L / 2) > Alphabet16::WIRE_LEN + 4 * G` against raw
+            // (and `min_payload + meta_bytes < ceiling_bytes` against any tighter ceiling).
+            if max_saving <= Alphabet16::WIRE_LEN || min_payload + meta_bytes >= ceiling_bytes {
                 return None;
             }
-            PforSizes {
-                total_raw_bytes: narrow(total_raw_bytes),
-                payload_estimate: narrow(total_raw_bytes / 2),
-                meta_bytes: narrow(Alphabet16::WIRE_LEN + group_offsets),
-                ceiling_bytes: narrow(ceiling_bytes),
-            }
+            (
+                PforSizes {
+                    total_raw_bytes: narrow(total_raw_bytes),
+                    payload_estimate: narrow(min_payload),
+                    meta_bytes: narrow(meta_bytes),
+                    ceiling_bytes: narrow(ceiling_bytes),
+                },
+                max_saving,
+            )
         }
     };
-    Some((candidate, sizes))
-}
-
-/// Minimum per-character Shannon entropy (bits/char) for `Nibble16` (fixed 4.0 bits/char) to
-/// take the unconditional fast-path without competing against `Symbol`.
-///
-/// Below this threshold (e.g., base-10 decimals at `log2(10) ≈ 3.32` bits/char or skewed hex
-/// bloom filters at `~0.35` bits/char), `Symbol` phrase coding can beat 4.0 bits/char, so
-/// `Nibble16` is deferred and compared against `Symbol` by exact wire size.
-const NIBBLE16_FAST_PATH_ENTROPY_MIN: f64 = 3.65;
-
-/// Exact per-character Shannon entropy `H = -Σ (c_i / N) * log2(c_i / N)` (bits/char) over the
-/// `<= 16`-symbol alphabet on `sample.rows`.
-fn nibble16_sample_entropy(sample: &RadixSample<'_>, alphabet: &Alphabet16) -> f64 {
-    let inverse = alphabet.inverse();
-    let mut counts = [0u64; 16];
-    let mut total = 0u64;
-    for &row in &sample.rows {
-        for &byte in row {
-            let digit = inverse[usize::from(byte)];
-            if digit < 16 {
-                counts[usize::from(digit)] += 1;
-                total += 1;
-            }
-        }
-    }
-    if total == 0 {
-        return 0.0;
-    }
-    let inv_total = 1.0 / (total as f64);
-    let mut entropy = 0.0f64;
-    for &count in &counts {
-        if count > 0 {
-            let p = (count as f64) * inv_total;
-            entropy -= p * p.log2();
-        }
-    }
-    entropy
+    Some((candidate, sizes, max_saving))
 }
 
 /// Encode `rows` as uniform `Nibble16` with a pre-discovered [`Alphabet16`] alphabet.
@@ -156,7 +134,7 @@ fn encode_nibble16_with_alphabet<'a, R: RowSource<'a>>(
     all_fit: bool,
 ) -> Option<ResidualData> {
     let RadixEncoded {
-        byte_offsets,
+        group_offsets,
         payload,
         exceptions,
     } = encode_with_pfor_exceptions(rows, sizes, |row, sink| alphabet.try_encode_row(row, sink))?;
@@ -169,7 +147,7 @@ fn encode_nibble16_with_alphabet<'a, R: RowSource<'a>>(
     Some(ResidualData::Radix(RadixResidual::Nibble16(
         PackedResidual {
             alphabet,
-            byte_offsets,
+            group_offsets,
             payload,
             exceptions,
         },
@@ -187,15 +165,29 @@ fn nibble16_beats_ceiling<'a, R: RowSource<'a>>(
         .is_some()
 }
 
+/// Exact zero-allocation wire-byte check determining whether `SkeletonNibble16` fits within the
+/// PFOR exception budget and strictly beats `sizes.ceiling_bytes`.
+fn skeleton_beats_ceiling<'a, R: RowSource<'a>>(
+    rows: &R,
+    sizes: &PforSizes,
+    alphabet: &Alphabet16,
+    skeleton: &SkeletonTemplate,
+) -> bool {
+    count_with_pfor_exceptions(rows, sizes, |row, sink| {
+        skeleton.try_encode_row(row, alphabet, sink)
+    })
+    .is_some()
+}
+
 /// Encode `rows` as `SkeletonNibble16` with a pre-discovered alphabet and skeleton template.
 fn encode_skeleton_nibble16<'a, R: RowSource<'a>>(
     rows: &R,
     sizes: &PforSizes,
     alphabet: Box<Alphabet16>,
-    skeleton: Box<crate::codecs::radix::SkeletonTemplate>,
+    skeleton: Box<SkeletonTemplate>,
 ) -> Option<ResidualData> {
     let RadixEncoded {
-        byte_offsets,
+        group_offsets,
         payload,
         exceptions,
     } = encode_with_pfor_exceptions(rows, sizes, |row, sink| {
@@ -205,24 +197,21 @@ fn encode_skeleton_nibble16<'a, R: RowSource<'a>>(
         SkeletonResidual {
             alphabet,
             skeleton,
-            byte_offsets,
+            group_offsets,
             payload,
             exceptions,
         },
     )))
 }
 
-/// Count-only counterpart of [`try_encode_radix4`] for MDL sample estimation (zero payload
-/// allocation, sharing the exact same PFOR budget and wire-length logic).
-/// Count the wire bytes of `Radix4` (`SkeletonNibble16` or `Nibble16`) on `rows` without
-/// allocating the payload, returning `(wire_count, high_entropy)` where `high_entropy` is true when
-/// `Radix4` takes the unconditional fast-path without competing against `Symbol`.
+/// Count-only counterpart of [`encode_fast_residual`] for MDL sample estimation (zero payload
+/// allocation, sharing the exact same PFOR budget, algebraic floor, and Shannon bigram gate).
 pub(super) fn count_radix4_wire<'a, R: RowSource<'a>>(
     rows: &R,
     sample: &RadixSample<'_>,
     total_raw_bytes: usize,
 ) -> Option<(RadixWireCount, bool)> {
-    let (candidate, sizes) = prepare_radix4(
+    let (candidate, sizes, _) = prepare_radix4(
         rows,
         sample,
         total_raw_bytes,
@@ -242,15 +231,17 @@ pub(super) fn count_radix4_wire<'a, R: RowSource<'a>>(
         },
         high_entropy,
     ) = match candidate {
-        Radix4Candidate::SkeletonNibble16 { alphabet, skeleton } => (
-            count_with_pfor_exceptions(rows, &sizes, |row, sink| {
+        Radix4Candidate::SkeletonNibble16 { alphabet, skeleton } => {
+            let high_entropy = skeleton_entropy_stats(sample, &skeleton, &alphabet)
+                .is_high_entropy(NIBBLE16_ENTROPY_BIGRAMS_MIN, NIBBLE16_ENTROPY_BPC_MIN);
+            let counted = count_with_pfor_exceptions(rows, &sizes, |row, sink| {
                 skeleton.try_encode_row(row, &alphabet, sink)
-            })?,
-            true,
-        ),
+            })?;
+            (counted, high_entropy)
+        }
         Radix4Candidate::Nibble16 { alphabet, .. } => {
-            let high_entropy =
-                nibble16_sample_entropy(sample, &alphabet) >= NIBBLE16_FAST_PATH_ENTROPY_MIN;
+            let high_entropy = radix_entropy_stats(sample, alphabet.inverse())
+                .is_high_entropy(NIBBLE16_ENTROPY_BIGRAMS_MIN, NIBBLE16_ENTROPY_BPC_MIN);
             let counted = count_with_pfor_exceptions(rows, &sizes, |row, sink| {
                 alphabet.try_encode_row(row, sink)
             })?;
@@ -268,23 +259,26 @@ pub(super) fn count_radix4_wire<'a, R: RowSource<'a>>(
     ))
 }
 
-/// Check the exact zero-false-negative Radix64 wire floor against `ceiling_bytes`, refine
-/// `candidate` over `rows`, and build [`PforSizes`].
+/// Check the exact zero-false-negative Radix64 algebraic floor (`sum(L / 4)`) against
+/// `ceiling_bytes`, refine `candidate` over `rows`, and build [`PforSizes`].
 fn prepare_radix64<'a, R: RowSource<'a>>(
     rows: &R,
     total_raw_bytes: usize,
     ceiling_bytes: usize,
     candidate: Radix64Candidate,
 ) -> Option<(Box<Alphabet64>, PforSizes)> {
+    let max_saving = exact_radix64_saving(rows);
+    let min_payload = total_raw_bytes - max_saving;
     let meta_bytes = Alphabet64::WIRE_LEN + wire_cost::group_offsets_wire_len(rows.len());
-    // Exact zero-false-negative lower bound: `sum(ceil(6L_i/8)) >= floor(6 * sum(L_i) / 8)`.
-    if (total_raw_bytes * 6) / 8 + meta_bytes >= ceiling_bytes {
+    // Exact algebraic viability: `ceil(6L / 8) == L - floor(L / 4)`, so every valid row saves
+    // `floor(L / 4)` bytes (`L <= 3` saves `0 B`) and every exception saves `<= 0 B`.
+    if max_saving <= Alphabet64::WIRE_LEN || min_payload + meta_bytes >= ceiling_bytes {
         return None;
     }
     let alphabet = refine_radix64_alphabet(candidate, rows);
     let sizes = PforSizes {
         total_raw_bytes: narrow(total_raw_bytes),
-        payload_estimate: narrow((total_raw_bytes * 6).div_ceil(8)),
+        payload_estimate: narrow(min_payload),
         meta_bytes: narrow(meta_bytes),
         ceiling_bytes: narrow(ceiling_bytes),
     };
@@ -298,14 +292,14 @@ fn encode_radix64_with_alphabet<'a, R: RowSource<'a>>(
     alphabet: Box<Alphabet64>,
 ) -> Option<ResidualData> {
     let RadixEncoded {
-        byte_offsets,
+        group_offsets,
         payload,
         exceptions,
     } = encode_with_pfor_exceptions(rows, sizes, |row, sink| alphabet.try_encode_row(row, sink))?;
     Some(ResidualData::Radix(RadixResidual::Radix64(
         PackedResidual {
             alphabet,
-            byte_offsets,
+            group_offsets,
             payload,
             exceptions,
         },
@@ -361,10 +355,17 @@ pub(super) fn count_radix64_wire<'a, R: RowSource<'a>>(
 /// A radix candidate deferred from [`encode_fast_residual`] to compete against `Symbol` by exact
 /// wire size in [`encode_symbol_or_radix64_or_raw`].
 pub(in crate::block) enum DeferredRadix {
-    /// Low-entropy `Nibble16` (`H < NIBBLE16_FAST_PATH_ENTROPY_MIN`) that may lose to `Symbol`.
+    /// Low-entropy `SkeletonNibble16` whose variable digits may lose to `Symbol`.
+    SkeletonNibble16 {
+        alphabet: Box<Alphabet16>,
+        skeleton: Box<SkeletonTemplate>,
+        sizes: PforSizes,
+    },
+    /// Low-entropy `Nibble16` that may lose to `Symbol`.
     Nibble16 {
         alphabet: Box<Alphabet16>,
         all_fit: bool,
+        max_saving: u64,
         sizes: PforSizes,
     },
     /// Low-entropy `Radix64` that may lose to `Symbol`.
@@ -405,21 +406,31 @@ pub(in crate::block) fn encode_fast_residual<'a, R: RowSource<'a>>(
             &owned_sample
         }
     };
-    if let Some((candidate, sizes)) =
+    if let Some((candidate, sizes, max_saving)) =
         prepare_radix4(residuals, sample, total_residual_bytes, raw_wire)
     {
         match candidate {
             Radix4Candidate::SkeletonNibble16 { alphabet, skeleton } => {
-                if let Some(radix4_residuals) =
-                    encode_skeleton_nibble16(residuals, &sizes, alphabet, skeleton)
+                if skeleton_entropy_stats(sample, &skeleton, &alphabet)
+                    .is_high_entropy(NIBBLE16_ENTROPY_BIGRAMS_MIN, NIBBLE16_ENTROPY_BPC_MIN)
                 {
-                    return FastResidual::Encoded(radix4_residuals);
+                    if let Some(radix4_residuals) =
+                        encode_skeleton_nibble16(residuals, &sizes, alphabet, skeleton)
+                    {
+                        return FastResidual::Encoded(radix4_residuals);
+                    }
+                } else {
+                    return FastResidual::Deferred(Some(DeferredRadix::SkeletonNibble16 {
+                        alphabet,
+                        skeleton,
+                        sizes,
+                    }));
                 }
             }
-            Radix4Candidate::Nibble16 {
-                alphabet, all_fit, ..
-            } => {
-                if nibble16_sample_entropy(sample, &alphabet) >= NIBBLE16_FAST_PATH_ENTROPY_MIN {
+            Radix4Candidate::Nibble16 { alphabet, all_fit } => {
+                if radix_entropy_stats(sample, alphabet.inverse())
+                    .is_high_entropy(NIBBLE16_ENTROPY_BIGRAMS_MIN, NIBBLE16_ENTROPY_BPC_MIN)
+                {
                     if let Some(radix4_residuals) =
                         encode_nibble16_with_alphabet(residuals, &sizes, alphabet, all_fit)
                     {
@@ -429,6 +440,7 @@ pub(in crate::block) fn encode_fast_residual<'a, R: RowSource<'a>>(
                     return FastResidual::Deferred(Some(DeferredRadix::Nibble16 {
                         alphabet,
                         all_fit,
+                        max_saving: narrow(max_saving),
                         sizes,
                     }));
                 }
@@ -480,18 +492,42 @@ fn try_encode_deferred_radix<'a, R: RowSource<'a>>(
     best_symbol: &mut Option<(usize, ResidualData)>,
 ) -> Option<ResidualData> {
     match deferred_radix {
+        DeferredRadix::SkeletonNibble16 {
+            alphabet,
+            skeleton,
+            mut sizes,
+        } => {
+            let meta_bytes = Alphabet16::WIRE_LEN
+                + skeleton.wire_len()
+                + wire_cost::group_offsets_wire_len(residuals.len());
+            if meta_bytes >= ceiling {
+                return None;
+            }
+            sizes.meta_bytes = narrow(meta_bytes);
+            sizes.ceiling_bytes = narrow(ceiling);
+            if best_symbol.is_none() {
+                return encode_skeleton_nibble16(residuals, &sizes, alphabet, skeleton);
+            }
+            if skeleton_beats_ceiling(residuals, &sizes, &alphabet, &skeleton) {
+                *best_symbol = None;
+                return Some(
+                    encode_skeleton_nibble16(residuals, &sizes, alphabet, skeleton).expect(
+                        "skeleton_beats_ceiling computes the exact size encode_with_pfor_exceptions checks",
+                    ),
+                );
+            }
+            None
+        }
         DeferredRadix::Nibble16 {
             alphabet,
             all_fit,
+            max_saving,
             mut sizes,
         } => {
-            // Exact zero-false-negative lower bound on Nibble16 wire cost: every covered row of
-            // length L packs to `ceil(L/2) >= L/2` bytes, every exception stores raw
-            // `L >= ceil(L/2)` bytes plus id/offset overhead, and
-            // `sum(ceil(L_i/2)) >= floor(sum(L_i) / 2)`.
             let meta_bytes =
                 Alphabet16::WIRE_LEN + wire_cost::group_offsets_wire_len(residuals.len());
-            if (total_residual_bytes / 2) + meta_bytes >= ceiling {
+            let min_payload = total_residual_bytes - crate::util::u64_to_usize(max_saving);
+            if min_payload + meta_bytes >= ceiling {
                 return None;
             }
             sizes.meta_bytes = narrow(meta_bytes);
@@ -773,10 +809,11 @@ mod tests {
 
         let sample = RadixSample::from_source(&src);
         let alphabet = Alphabet16::from_digit_bytes(*HEX);
-        let entropy = nibble16_sample_entropy(&sample, &alphabet);
+        let stats = radix_entropy_stats(&sample, alphabet.inverse());
         assert!(
-            entropy >= NIBBLE16_FAST_PATH_ENTROPY_MIN,
-            "uniform hex entropy {entropy:.3} should be >= {NIBBLE16_FAST_PATH_ENTROPY_MIN}"
+            stats.is_high_entropy(NIBBLE16_ENTROPY_BIGRAMS_MIN, NIBBLE16_ENTROPY_BPC_MIN),
+            "uniform hex entropy {:.3} should pass >= {NIBBLE16_ENTROPY_BPC_MIN}",
+            stats.entropy_bpc
         );
         assert!(matches!(
             encode_fast_residual(&src, Some(&sample), total_raw, ResidualFraming::Direct),
@@ -807,10 +844,11 @@ mod tests {
         let mut digit_bytes = [0u8; 16];
         digit_bytes[..10].copy_from_slice(DIGITS);
         let alphabet = Alphabet16::from_digit_bytes(digit_bytes);
-        let entropy = nibble16_sample_entropy(&sample, &alphabet);
+        let stats = radix_entropy_stats(&sample, alphabet.inverse());
         assert!(
-            entropy < NIBBLE16_FAST_PATH_ENTROPY_MIN,
-            "base-10 decimal entropy {entropy:.3} should be < {NIBBLE16_FAST_PATH_ENTROPY_MIN}"
+            !stats.is_high_entropy(NIBBLE16_ENTROPY_BIGRAMS_MIN, NIBBLE16_ENTROPY_BPC_MIN),
+            "base-10 decimal entropy {:.3} should be < {NIBBLE16_ENTROPY_BPC_MIN}",
+            stats.entropy_bpc
         );
         assert!(matches!(
             encode_fast_residual(&src, Some(&sample), total_raw, ResidualFraming::Direct),
@@ -852,10 +890,11 @@ mod tests {
 
         let sample = RadixSample::from_source(&src);
         let alphabet = Alphabet16::from_digit_bytes(*HEX);
-        let entropy = nibble16_sample_entropy(&sample, &alphabet);
+        let stats = radix_entropy_stats(&sample, alphabet.inverse());
         assert!(
-            entropy < 1.0,
-            "95%-zero hex bloom entropy {entropy:.3} should be well below 1.0"
+            stats.entropy_bpc < 1.0,
+            "95%-zero hex bloom entropy {:.3} should be well below 1.0",
+            stats.entropy_bpc
         );
         assert!(matches!(
             encode_fast_residual(&src, Some(&sample), total_raw, ResidualFraming::Direct),
@@ -871,5 +910,238 @@ mod tests {
             buf.compressed_bytes()
         );
         assert_roundtrip(&refs, buf.as_bytes());
+    }
+
+    #[test]
+    fn algebraic_radix_saving_identities_hold_for_0_to_1024() {
+        for len in 0usize..=1024 {
+            let radix64_packed = (len * 6).div_ceil(8);
+            assert_eq!(
+                len - radix64_packed,
+                len / 4,
+                "Radix64 exact saving mismatch at len={len}"
+            );
+            let nibble16_packed = len.div_ceil(2);
+            assert_eq!(
+                len - nibble16_packed,
+                len / 2,
+                "Nibble16 exact saving mismatch at len={len}"
+            );
+        }
+    }
+
+    #[test]
+    fn shannon_bigram_and_8gram_gate_nibble16_cases() {
+        use crate::util::u64_to_usize;
+
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        const BASE10: &[u8; 10] = b"0123456789";
+
+        let mut rng = 0xCAFE_BABE_1234_5678u64;
+        let hex_alpha = Alphabet16::from_digit_bytes(*HEX);
+        let mut b10_bytes = [0u8; 16];
+        b10_bytes[..10].copy_from_slice(BASE10);
+        let b10_alpha = Alphabet16::from_digit_bytes(b10_bytes);
+
+        // 1. Random hex -> passes Nibble16 gate (~4.0 bpc).
+        let rand_hex: Vec<Vec<u8>> = (0..512)
+            .map(|_| {
+                (0..32)
+                    .map(|_| HEX[u64_to_usize(splitmix64(&mut rng) & 0xF)])
+                    .collect()
+            })
+            .collect();
+        let rand_refs: Vec<&[u8]> = rand_hex.iter().map(Vec::as_slice).collect();
+        let rand_st = radix_entropy_stats(&RadixSample::from_rows(&rand_refs), hex_alpha.inverse());
+        assert!(rand_st.is_high_entropy(NIBBLE16_ENTROPY_BIGRAMS_MIN, NIBBLE16_ENTROPY_BPC_MIN));
+
+        // 2. Zero-padded 16B hex ("00" + 14 random hex) -> passes Nibble16 gate.
+        let zero_pad: Vec<Vec<u8>> = (0..512)
+            .map(|_| {
+                let mut r = Vec::with_capacity(16);
+                r.extend_from_slice(b"00");
+                for _ in 0..14 {
+                    r.push(HEX[u64_to_usize(splitmix64(&mut rng) & 0xF)]);
+                }
+                r
+            })
+            .collect();
+        let zp_refs: Vec<&[u8]> = zero_pad.iter().map(Vec::as_slice).collect();
+        let zp_st = radix_entropy_stats(&RadixSample::from_rows(&zp_refs), hex_alpha.inverse());
+        assert!(zp_st.is_high_entropy(NIBBLE16_ENTROPY_BIGRAMS_MIN, NIBBLE16_ENTROPY_BPC_MIN));
+
+        // 3. Repeating "0123456789abcdef" -> ~2.0 bpc, blocked.
+        let rep_hex: Vec<&[u8]> = vec![b"0123456789abcdef0123456789abcdef"; 512];
+        let rep_st = radix_entropy_stats(&RadixSample::from_rows(&rep_hex), hex_alpha.inverse());
+        assert!(!rep_st.is_high_entropy(NIBBLE16_ENTROPY_BIGRAMS_MIN, NIBBLE16_ENTROPY_BPC_MIN));
+
+        // 4. hex_token_pairs_32B (100 random 16B hex tokens paired) -> blocked by 8-gram check.
+        let pool: Vec<Vec<u8>> = (0..100)
+            .map(|_| {
+                (0..16)
+                    .map(|_| HEX[u64_to_usize(splitmix64(&mut rng) & 0xF)])
+                    .collect()
+            })
+            .collect();
+        let tok_pairs: Vec<Vec<u8>> = (0..4096)
+            .map(|_| {
+                let a = &pool[u64_to_usize(splitmix64(&mut rng)) % pool.len()];
+                let b = &pool[u64_to_usize(splitmix64(&mut rng)) % pool.len()];
+                let mut r = Vec::with_capacity(32);
+                r.extend_from_slice(a);
+                r.extend_from_slice(b);
+                r
+            })
+            .collect();
+        let tok_refs: Vec<&[u8]> = tok_pairs.iter().map(Vec::as_slice).collect();
+        let tok_st = radix_entropy_stats(&RadixSample::from_rows(&tok_refs), hex_alpha.inverse());
+        assert!(!tok_st.is_high_entropy(NIBBLE16_ENTROPY_BIGRAMS_MIN, NIBBLE16_ENTROPY_BPC_MIN));
+        let tok_buf = crate::FrseCodec::default()
+            .encode(&tok_refs)
+            .expect("encode");
+        assert_eq!(tok_buf.as_page().residual_mode(), ResidualMode::Symbol);
+        assert_roundtrip(&tok_refs, tok_buf.as_bytes());
+
+        // 5. Base-10 decimals (~3.32 bpc) -> blocked.
+        let b10: Vec<Vec<u8>> = (0..512)
+            .map(|_| {
+                (0..32)
+                    .map(|_| BASE10[u64_to_usize(splitmix64(&mut rng)) % 10])
+                    .collect()
+            })
+            .collect();
+        let b10_refs: Vec<&[u8]> = b10.iter().map(Vec::as_slice).collect();
+        let b10_st = radix_entropy_stats(&RadixSample::from_rows(&b10_refs), b10_alpha.inverse());
+        assert!(!b10_st.is_high_entropy(NIBBLE16_ENTROPY_BIGRAMS_MIN, NIBBLE16_ENTROPY_BPC_MIN));
+    }
+
+    fn assert_radix64_fast_path(rows: &[Vec<u8>]) {
+        let refs: Vec<&[u8]> = rows.iter().map(Vec::as_slice).collect();
+        let cand = discover_radix64_sample(&RadixSample::from_rows(&refs)).expect("radix64");
+        assert!(cand.high_entropy, "expected Radix64 fast-path");
+        let buf = crate::FrseCodec::default().encode(&refs).expect("encode");
+        assert_eq!(buf.as_page().residual_mode(), ResidualMode::Radix64);
+        assert_roundtrip(&refs, buf.as_bytes());
+    }
+
+    #[test]
+    fn shannon_bigram_and_8gram_gate_radix64_cases() {
+        use crate::codecs::radix::{RADIX64_ENTROPY_BIGRAMS_MIN, RADIX64_ENTROPY_BPC_MIN};
+        use crate::util::u64_to_usize;
+
+        const BASE32: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+        const BASE36: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+
+        let mut rng = 0xBEEF_CAFE_8765_4321u64;
+
+        // 1. ULID/Base32 (26B) -> passes Radix64 fast-path (~5.0 bpc).
+        let ulids: Vec<Vec<u8>> = (0u64..1024)
+            .map(|_| {
+                (0..26)
+                    .map(|_| BASE32[u64_to_usize(splitmix64(&mut rng) & 31)])
+                    .collect()
+            })
+            .collect();
+        assert_radix64_fast_path(&ulids);
+
+        // 2. Base36 -> passes Radix64 gate (~5.17 bpc).
+        let b36: Vec<Vec<u8>> = (0..512)
+            .map(|_| {
+                (0..24)
+                    .map(|_| BASE36[u64_to_usize(splitmix64(&mut rng)) % 36])
+                    .collect()
+            })
+            .collect();
+        let b36_refs: Vec<&[u8]> = b36.iter().map(Vec::as_slice).collect();
+        assert!(
+            discover_radix64_sample(&RadixSample::from_rows(&b36_refs))
+                .expect("r64")
+                .high_entropy
+        );
+
+        // 3. 24B Base64 with "==" padding (63 data chars + '=' = 64 symbols) -> passes Radix64
+        //    fast-path (~5.8+ bpc, where Renyi H2 would collapse on the "==" spike).
+        const BASE64_EQ: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+=";
+        let b64_alpha = Alphabet64::from_digit_bytes(*BASE64_EQ);
+        let b64_eq: Vec<Vec<u8>> = (0..1024)
+            .map(|_| {
+                let mut r = Vec::with_capacity(24);
+                for _ in 0..22 {
+                    r.push(BASE64_EQ[u64_to_usize(splitmix64(&mut rng)) % 63]);
+                }
+                r.extend_from_slice(b"==");
+                r
+            })
+            .collect();
+        let b64_refs: Vec<&[u8]> = b64_eq.iter().map(Vec::as_slice).collect();
+        let b64_st = radix_entropy_stats(&RadixSample::from_rows(&b64_refs), b64_alpha.inverse());
+        assert!(b64_st.is_high_entropy(RADIX64_ENTROPY_BIGRAMS_MIN, RADIX64_ENTROPY_BPC_MIN));
+        assert_radix64_fast_path(&b64_eq);
+
+        // 4. English prose / JSON (<= 3.8 bpc) -> must NOT fast-path Radix64.
+        let prose: Vec<Vec<u8>> = (0..512)
+            .map(|i| {
+                format!(
+                    "the quick brown fox jumps over the lazy dog record {i} status active region east"
+                )
+                .into_bytes()
+            })
+            .collect();
+        let prose_refs: Vec<&[u8]> = prose.iter().map(Vec::as_slice).collect();
+        if let Some(prose_cand) = discover_radix64_sample(&RadixSample::from_rows(&prose_refs)) {
+            assert!(!prose_cand.high_entropy, "prose must not fast-path Radix64");
+        }
+    }
+
+    #[test]
+    fn algebraic_radix_floors_4b_hex_admitted_and_3b_base64_rejected() {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        const BASE64: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut rng = 0x1122_3344_5566_7788u64;
+
+        // 4B_hex_16k -> admitted by exact sum(L / 2) floor and compresses ~1.9x via Nibble16.
+        let hex4: Vec<Vec<u8>> = (0..16_384)
+            .map(|_| {
+                (0..4)
+                    .map(|_| HEX[(splitmix64(&mut rng) & 0xF) as usize])
+                    .collect()
+            })
+            .collect();
+        let hex4_refs: Vec<&[u8]> = hex4.iter().map(Vec::as_slice).collect();
+        let hex4_buf = crate::FrseCodec::default()
+            .encode(&hex4_refs)
+            .expect("encode 4B hex");
+        assert_eq!(hex4_buf.as_page().residual_mode(), ResidualMode::Nibble16);
+        assert!(
+            hex4_buf.compressed_bytes() * 17 < (16_384 * 4) * 10,
+            "4B_hex_16k should compress >1.7x via Nibble16, got {} B",
+            hex4_buf.compressed_bytes()
+        );
+        assert_roundtrip(&hex4_refs, hex4_buf.as_bytes());
+
+        // 3B_base64_16k -> sum(L / 4) == 0, so Radix64 rejects immediately.
+        let b64_3: Vec<Vec<u8>> = (0..16_384)
+            .map(|_| {
+                (0..3)
+                    .map(|_| BASE64[(splitmix64(&mut rng) & 63) as usize])
+                    .collect()
+            })
+            .collect();
+        let b64_3_refs: Vec<&[u8]> = b64_3.iter().map(Vec::as_slice).collect();
+        let src = SliceRows::new(&b64_3_refs, None).expect("rows");
+        let sample = RadixSample::from_source(&src);
+        if let Some(cand) = discover_radix64_sample(&sample) {
+            assert!(
+                try_encode_radix64(&src, 16_384 * 3, 16_384 * 3, cand).is_none(),
+                "3B_base64_16k must be rejected by exact sum(L/4) floor"
+            );
+        }
+        let b64_3_buf = crate::FrseCodec::default()
+            .encode(&b64_3_refs)
+            .expect("encode 3B base64");
+        assert_ne!(b64_3_buf.as_page().residual_mode(), ResidualMode::Radix64);
+        assert_roundtrip(&b64_3_refs, b64_3_buf.as_bytes());
     }
 }

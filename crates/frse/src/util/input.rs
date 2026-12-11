@@ -92,6 +92,16 @@ pub(crate) trait RowSource<'a> {
     /// validity once).
     fn row_opt(&self, index: usize) -> Option<&'a [u8]>;
 
+    /// Exact total uncompressed byte length across valid rows when already known in `O(1)`.
+    fn total_raw_bytes(&self) -> Option<u32> {
+        None
+    }
+
+    /// Borrow the normalized LSB-first validity bitmap (`1` = valid, `0` = `NULL`) when present.
+    fn validity_bitmap(&self) -> Option<&[u8]> {
+        None
+    }
+
     /// Materialize 0-based cumulative `u32` byte offsets (`len() + 1` entries) and total raw byte
     /// length across valid rows (`NULL` rows contribute length `0`).
     fn collect_row_offsets(&self) -> (Vec<u32>, usize) {
@@ -209,6 +219,7 @@ pub(crate) struct SliceRows<'a> {
     rows: &'a [&'a [u8]],
     validity: Option<Vec<u8>>,
     null_count: u32,
+    total_raw_bytes: u32,
 }
 
 impl<'a> SliceRows<'a> {
@@ -237,6 +248,7 @@ impl<'a> SliceRows<'a> {
             rows,
             validity: norm_validity,
             null_count,
+            total_raw_bytes: narrow(total_bytes),
         })
     }
 
@@ -275,6 +287,16 @@ impl<'a> RowSource<'a> for SliceRows<'a> {
         assert!(index < self.len(), "encoders only visit rows of the source");
         is_valid_bit(self.validity.as_deref(), index).then(|| self.rows[index])
     }
+
+    #[inline(always)]
+    fn total_raw_bytes(&self) -> Option<u32> {
+        Some(self.total_raw_bytes)
+    }
+
+    #[inline(always)]
+    fn validity_bitmap(&self) -> Option<&[u8]> {
+        self.validity.as_deref()
+    }
 }
 
 /// Zero-copy flat-buffer + offset-array row source (`i32` / `u32` / `i64`) with optional
@@ -285,6 +307,7 @@ pub(crate) struct FlatRows<'a, O: ColumnOffset> {
     row_count: u32,
     validity: Option<Vec<u8>>,
     null_count: u32,
+    total_raw_bytes: u32,
 }
 
 impl<'a, O: ColumnOffset> FlatRows<'a, O> {
@@ -310,6 +333,7 @@ impl<'a, O: ColumnOffset> FlatRows<'a, O> {
                 row_count: 0,
                 validity: None,
                 null_count: 0,
+                total_raw_bytes: 0,
             });
         }
         let row_count = checked_row_count(byte_offsets.len() - 1)?;
@@ -342,6 +366,7 @@ impl<'a, O: ColumnOffset> FlatRows<'a, O> {
             row_count,
             validity: norm_validity,
             null_count,
+            total_raw_bytes: narrow(total_bytes),
         })
     }
 
@@ -407,6 +432,16 @@ impl<'a, O: ColumnOffset> RowSource<'a> for FlatRows<'a, O> {
             .to_usize_checked()
             .expect(VALIDATED);
         Some(&self.data[start..end])
+    }
+
+    #[inline(always)]
+    fn total_raw_bytes(&self) -> Option<u32> {
+        Some(self.total_raw_bytes)
+    }
+
+    #[inline(always)]
+    fn validity_bitmap(&self) -> Option<&[u8]> {
+        self.validity.as_deref()
     }
 
     fn collect_row_offsets(&self) -> (Vec<u32>, usize) {
@@ -506,6 +541,7 @@ pub(crate) struct ViewRows<'a> {
     buffers: &'a [&'a [u8]],
     validity: Option<Vec<u8>>,
     null_count: u32,
+    total_raw_bytes: u32,
 }
 
 impl<'a> ViewRows<'a> {
@@ -552,6 +588,7 @@ impl<'a> ViewRows<'a> {
             buffers,
             validity: norm_validity,
             null_count,
+            total_raw_bytes: narrow(total_bytes),
         })
     }
 
@@ -600,5 +637,15 @@ impl<'a> RowSource<'a> for ViewRows<'a> {
             let offset = u32::from_le_bytes([view[12], view[13], view[14], view[15]]) as usize;
             Some(&self.buffers[buf_idx][offset..offset + len])
         }
+    }
+
+    #[inline(always)]
+    fn total_raw_bytes(&self) -> Option<u32> {
+        Some(self.total_raw_bytes)
+    }
+
+    #[inline(always)]
+    fn validity_bitmap(&self) -> Option<&[u8]> {
+        self.validity.as_deref()
     }
 }

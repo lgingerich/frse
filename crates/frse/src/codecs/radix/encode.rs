@@ -3,9 +3,11 @@
 
 use super::{Alphabet16, Alphabet64, NO_DIGIT, RadixExceptions, SkeletonTemplate};
 use crate::config::RESIDUAL_PADDING_BYTES;
-use crate::util::bytes::{coprime_stride, mask_popcount};
+use crate::util::bitmap::BITMAP_WORD_BITS;
+use crate::util::bytes::mask_popcount;
 use crate::util::input::RowSource;
 use crate::util::shrink_if_oversized;
+use crate::util::wire::PACKED_GROUP_SIZE;
 use crate::util::{narrow, u64_to_usize};
 
 // Discovery thresholds. Percentages compare `count * 100` against `total * PERCENT`.
@@ -45,25 +47,197 @@ const _: () = assert!(PFOR_ROWS_DIVISOR as u64 == ExceptionBudget::VALID_ROWS_DI
 /// 1/16 (6.25%) of valid rows, so 95% leaves a margin for sampling error.
 const PFOR_COVERAGE_PERCENT_MIN: usize = 95;
 
-// Bigram-entropy test that marks a `Radix64` candidate high-entropy (random-looking tokens such
-// as Base64, Base62, and ULIDs, which `Symbol` cannot beat), letting it skip `Symbol` training.
+// Unified uncorrected Shannon bigram entropy (`H1 / 2` bpc) + 8-gram uniqueness gate that marks
+// high-entropy radix candidates (random hex, UUIDs, ULID/Base32, Base36, Base64 with `"=="`) so
+// they fast-path without training `Symbol`, while low-entropy alphabets (base-10 decimals, skewed
+// hex, repeated hex tokens, English prose/JSON) compete against `Symbol` on exact wire size.
 
-/// Fewest alphabet bytes for the test: smaller alphabets have too few possible bigrams for the
-/// distinct-bigram share to separate random tokens from text.
-const HIGH_ENTROPY_ALPHABET_MIN: u32 = 24;
-/// Fewest sampled bigrams for the test to say anything.
-const HIGH_ENTROPY_BIGRAMS_MIN: usize = 256;
-/// Bigram count the distinct share is measured against at most. The 4096-bit filter saturates as
-/// the sample grows, so without a cap a large random sample could not reach the share.
-const HIGH_ENTROPY_BIGRAMS_CAP: usize = 3000;
-/// Share of the (capped) bigram count that must be distinct: random tokens over a wide alphabet
-/// rarely repeat a bigram, while text repeats its common ones.
-const HIGH_ENTROPY_DISTINCT_PERCENT_MIN: usize = 55;
-/// Odd multiplier that spreads a bigram's first byte across the filter's 12-bit index before the
-/// second byte is XORed in.
-const BIGRAM_HASH_MULTIPLIER: usize = 131;
-/// Bits in the hashed bigram filter (64 `u64` words).
-const BIGRAM_FILTER_BITS: usize = 4096;
+/// Maximum digit bigrams counted into the exact `[u16; 4096]` table.
+const ENTROPY_BIGRAMS_CAP: usize = 16_384;
+/// Maximum stride-4 8-grams collected for the multi-token repetition guard.
+const ENTROPY_8GRAMS_CAP: usize = 2_048;
+/// Minimum 8-grams required before enforcing the 8-gram distinctness floor (rows `< 8 B` skip it).
+const ENTROPY_8GRAMS_MIN: u32 = 128;
+/// Minimum percentage of distinct 8-grams required to fast-path (blocks `tok_A + tok_B` pools).
+const ENTROPY_8GRAM_DISTINCT_PERCENT_MIN: u64 = 75;
+/// Minimum digit bigrams for `Nibble16` / `SkeletonNibble16` fast-path.
+pub(crate) const NIBBLE16_ENTROPY_BIGRAMS_MIN: u32 = 256;
+/// Minimum uncorrected Shannon bigram entropy (bits/char) for `Nibble16` / `SkeletonNibble16`.
+pub(crate) const NIBBLE16_ENTROPY_BPC_MIN: f64 = 3.70;
+/// Minimum digit bigrams for `Radix64` fast-path.
+pub(crate) const RADIX64_ENTROPY_BIGRAMS_MIN: u32 = 2_048;
+/// Minimum uncorrected Shannon bigram entropy (bits/char) for `Radix64`.
+pub(crate) const RADIX64_ENTROPY_BPC_MIN: f64 = 4.75;
+/// Per-row byte cap for `RadixSample` byte-mask and entropy scanning (`TILE_BYTES`).
+const RADIX_SAMPLE_ROW_BYTES_MAX: usize = 512;
+/// Total scanned payload byte cap for `RadixSample::from_source` (`128 KiB`).
+const RADIX_SAMPLE_BYTES_MAX: usize = 128 * 1024;
+/// Target row count for `RadixSample::from_source`.
+const RADIX_SAMPLE_ROWS_MAX: usize = 512;
+const _: () = assert!(ENTROPY_BIGRAMS_CAP <= u16::MAX as usize);
+
+/// Uncorrected Shannon bigram entropy (`-0.5 * sum(p * log2(p))` bits/char) and 8-gram uniqueness
+/// telemetry over a radix sample.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RadixEntropyStats {
+    pub(crate) bigrams: u32,
+    pub(crate) entropy_bpc: f64,
+    pub(crate) eight_grams: u32,
+    pub(crate) distinct_eight_grams: u32,
+}
+
+impl RadixEntropyStats {
+    /// True iff bigram count, Shannon bigram entropy, and 8-gram uniqueness all clear the gate.
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_high_entropy(&self, min_bigrams: u32, min_bpc: f64) -> bool {
+        if self.bigrams < min_bigrams || self.entropy_bpc < min_bpc {
+            return false;
+        }
+        if self.eight_grams >= ENTROPY_8GRAMS_MIN {
+            return u64::from(self.distinct_eight_grams) * 100
+                >= u64::from(self.eight_grams) * ENTROPY_8GRAM_DISTINCT_PERCENT_MIN;
+        }
+        true
+    }
+}
+
+struct EntropyAccumulator {
+    bigram_counts: [u16; 4096],
+    bigrams: u32,
+    eight_grams: Vec<u64>,
+}
+
+impl EntropyAccumulator {
+    fn new() -> Self {
+        Self {
+            bigram_counts: [0u16; 4096],
+            bigrams: 0,
+            eight_grams: Vec::new(),
+        }
+    }
+
+    fn push_row(&mut self, row: &[u8], inverse: &[u8; 256]) {
+        let capped = &row[..row.len().min(RADIX_SAMPLE_ROW_BYTES_MAX)];
+        if (self.bigrams as usize) < ENTROPY_BIGRAMS_CAP {
+            let mut prev = NO_DIGIT;
+            for &byte in capped {
+                let d = inverse[usize::from(byte)];
+                if d == NO_DIGIT {
+                    prev = NO_DIGIT;
+                    continue;
+                }
+                if prev != NO_DIGIT {
+                    let idx = (usize::from(prev) << 6) | usize::from(d);
+                    self.bigram_counts[idx] += 1;
+                    self.bigrams += 1;
+                    if (self.bigrams as usize) >= ENTROPY_BIGRAMS_CAP {
+                        break;
+                    }
+                }
+                prev = d;
+            }
+        }
+        if self.eight_grams.len() < ENTROPY_8GRAMS_CAP && capped.len() >= 8 {
+            let mut pos = 0usize;
+            while pos + 8 <= capped.len() && self.eight_grams.len() < ENTROPY_8GRAMS_CAP {
+                let mut chunk = [0u8; 8];
+                chunk.copy_from_slice(&capped[pos..pos + 8]);
+                self.eight_grams.push(u64::from_le_bytes(chunk));
+                pos += 4;
+            }
+        }
+    }
+
+    fn finish(mut self) -> RadixEntropyStats {
+        let entropy_bpc = if self.bigrams == 0 {
+            0.0
+        } else {
+            let inv_total = 1.0 / f64::from(self.bigrams);
+            let mut h_bigram = 0.0f64;
+            for &count in &self.bigram_counts {
+                if count > 0 {
+                    let p = f64::from(count) * inv_total;
+                    h_bigram -= p * p.log2();
+                }
+            }
+            0.5 * h_bigram
+        };
+        let eight_grams: u32 = narrow(self.eight_grams.len());
+        self.eight_grams.sort_unstable();
+        self.eight_grams.dedup();
+        let distinct_eight_grams: u32 = narrow(self.eight_grams.len());
+        RadixEntropyStats {
+            bigrams: self.bigrams,
+            entropy_bpc,
+            eight_grams,
+            distinct_eight_grams,
+        }
+    }
+}
+
+/// Compute uncorrected Shannon bigram entropy (`H1 / 2` bpc) and 8-gram uniqueness over
+/// `sample.rows` mapped through `inverse` (`Alphabet16` or `Alphabet64`).
+#[must_use]
+pub(crate) fn radix_entropy_stats(
+    sample: &RadixSample<'_>,
+    inverse: &[u8; 256],
+) -> RadixEntropyStats {
+    let mut acc = EntropyAccumulator::new();
+    let mut prev_row: Option<&[u8]> = None;
+    for &row in &sample.rows {
+        // Skip consecutive whole-row repeats (Stage 1 WholeDictionary / RLE territory) so sorted
+        // runs of random tokens don't trip the 8-gram multi-token repetition guard.
+        if prev_row == Some(row) {
+            continue;
+        }
+        prev_row = Some(row);
+        acc.push_row(row, inverse);
+        if (acc.bigrams as usize) >= ENTROPY_BIGRAMS_CAP
+            && acc.eight_grams.len() >= ENTROPY_8GRAMS_CAP
+        {
+            break;
+        }
+    }
+    acc.finish()
+}
+
+/// Compute uncorrected Shannon bigram entropy (`H1 / 2` bpc) and 8-gram uniqueness over the
+/// extracted variable digits of skeleton-matching rows in `sample.rows`.
+#[must_use]
+pub(crate) fn skeleton_entropy_stats(
+    sample: &RadixSample<'_>,
+    skeleton: &SkeletonTemplate,
+    alphabet: &Alphabet16,
+) -> RadixEntropyStats {
+    let mut acc = EntropyAccumulator::new();
+    let total_len = usize::from(skeleton.total_len);
+    let var_positions = &skeleton.variable_positions[..usize::from(skeleton.variable_len)];
+    let mut var_buf = [0u8; 64];
+    let inverse = alphabet.inverse();
+    let mut prev_row: Option<&[u8]> = None;
+    for &row in &sample.rows {
+        if prev_row == Some(row) {
+            continue;
+        }
+        prev_row = Some(row);
+        if row.len() != total_len
+            || !matches_constant_mask(row, &skeleton.template_bytes, skeleton.constant_mask)
+        {
+            continue;
+        }
+        for (dst, &pos) in var_buf.iter_mut().zip(var_positions) {
+            *dst = row[usize::from(pos)];
+        }
+        acc.push_row(&var_buf[..var_positions.len()], inverse);
+        if (acc.bigrams as usize) >= ENTROPY_BIGRAMS_CAP
+            && acc.eight_grams.len() >= ENTROPY_8GRAMS_CAP
+        {
+            break;
+        }
+    }
+    acc.finish()
+}
 
 /// Byte-stream sink for radix bit-packers, shared by [`Vec<u8>`] (single-needle encoding),
 /// [`AllocatingPforSink`] (full block encoding), and [`CountingPforSink`] (wire-size probing).
@@ -98,8 +272,8 @@ impl PayloadSink for Vec<u8> {
 /// Zero-cost sink for [`encode_pfor_with_sink`], shared between full payload encoding
 /// ([`AllocatingPforSink`]) and zero-payload-allocation wire sizing ([`CountingPforSink`]).
 pub(crate) trait PforSink: PayloadSink {
-    /// Record the current payload offset at the start of a row (no-op when counting).
-    fn push_row_offset(&mut self);
+    /// Record the current payload offset at the start of a 64-row group (or final end offset).
+    fn push_group_offset(&mut self);
 
     /// Append raw bytes of an exception row.
     fn push_exception_bytes(&mut self, row: &[u8]);
@@ -108,9 +282,9 @@ pub(crate) trait PforSink: PayloadSink {
     fn exception_data_bytes(&self) -> usize;
 }
 
-/// [`PforSink`] that materializes packed payloads, row offsets, and raw exception bytes.
+/// [`PforSink`] that materializes packed payloads, 64-row group offsets, and raw exception bytes.
 pub(crate) struct AllocatingPforSink {
-    byte_offsets: Vec<u32>,
+    group_offsets: Vec<u32>,
     payload: Vec<u8>,
     exception_data: Vec<u8>,
 }
@@ -134,8 +308,8 @@ impl PayloadSink for AllocatingPforSink {
 
 impl PforSink for AllocatingPforSink {
     #[inline(always)]
-    fn push_row_offset(&mut self) {
-        self.byte_offsets.push(narrow(self.payload.len()));
+    fn push_group_offset(&mut self) {
+        self.group_offsets.push(narrow(self.payload.len()));
     }
 
     #[inline(always)]
@@ -174,7 +348,7 @@ impl PayloadSink for CountingPforSink {
 
 impl PforSink for CountingPforSink {
     #[inline(always)]
-    fn push_row_offset(&mut self) {}
+    fn push_group_offset(&mut self) {}
 
     #[inline(always)]
     fn push_exception_bytes(&mut self, row: &[u8]) {
@@ -340,9 +514,10 @@ impl SkeletonTemplate {
     }
 }
 
-/// Encoded radix row payload (`+32B` padded) plus optional PFOR sparse exception table.
+/// Encoded radix row payload (`+32B` padded), 64-row group offsets (`group_count + 1`), plus
+/// optional PFOR sparse exception table.
 pub(crate) struct RadixEncoded {
-    pub(crate) byte_offsets: Vec<u32>,
+    pub(crate) group_offsets: Vec<u32>,
     pub(crate) payload: Vec<u8>,
     pub(crate) exceptions: Option<Box<RadixExceptions>>,
 }
@@ -423,7 +598,9 @@ fn encode_pfor_with_sink<'a, R: RowSource<'a>, S: PforSink>(
     let mut exception_offsets = Vec::new();
 
     for row_index in 0..rows.len() {
-        sink.push_row_offset();
+        if row_index.is_multiple_of(PACKED_GROUP_SIZE) {
+            sink.push_group_offset();
+        }
         let Some(row) = rows.row_opt(row_index) else {
             continue;
         };
@@ -448,7 +625,7 @@ fn encode_pfor_with_sink<'a, R: RowSource<'a>, S: PforSink>(
             return None;
         }
     }
-    sink.push_row_offset();
+    sink.push_group_offset();
     assert!(
         narrow::<u64, _>(exception_ids.len()) <= budget.rows_max,
         "budget.admits caps the exception rows"
@@ -533,15 +710,16 @@ pub(crate) fn encode_with_pfor_exceptions<'a, R: RowSource<'a>>(
     sizes: &PforSizes,
     try_encode_row: impl FnMut(&[u8], &mut AllocatingPforSink) -> bool,
 ) -> Option<RadixEncoded> {
+    let group_count = rows.len().div_ceil(PACKED_GROUP_SIZE);
     let sink = AllocatingPforSink {
-        byte_offsets: Vec::with_capacity(rows.len() + 1),
+        group_offsets: Vec::with_capacity(group_count + 1),
         payload: Vec::with_capacity(u64_to_usize(sizes.payload_estimate) + RESIDUAL_PADDING_BYTES),
         exception_data: Vec::new(),
     };
     let PforSinkResult {
         sink:
             AllocatingPforSink {
-                byte_offsets,
+                group_offsets,
                 mut payload,
                 mut exception_data,
             },
@@ -550,9 +728,9 @@ pub(crate) fn encode_with_pfor_exceptions<'a, R: RowSource<'a>>(
         ..
     } = encode_pfor_with_sink(rows, sizes, sink, try_encode_row)?;
     assert_eq!(
-        byte_offsets.len(),
-        rows.len() + 1,
-        "one payload offset per row plus the end"
+        group_offsets.len(),
+        group_count + 1,
+        "one payload offset per 64-row group plus the end"
     );
 
     let exceptions = if exception_ids.is_empty() {
@@ -570,27 +748,139 @@ pub(crate) fn encode_with_pfor_exceptions<'a, R: RowSource<'a>>(
     payload.resize(payload.len() + RESIDUAL_PADDING_BYTES, 0);
     shrink_if_oversized(&mut payload);
     Some(RadixEncoded {
-        byte_offsets,
+        group_offsets,
         payload,
         exceptions,
     })
 }
 
-/// Add `row` to a [`RadixSample`] under construction: keep it, count its length (rows over 64
-/// bytes have no histogram bucket), and mark its bytes in the 256-bit presence mask.
-#[inline]
-fn push_sample<'a>(
-    row: &'a [u8],
-    sample_rows: &mut Vec<&'a [u8]>,
-    length_histogram: &mut [u16; 65],
-    byte_mask: &mut [u64; 4],
-) {
-    sample_rows.push(row);
-    if row.len() <= 64 {
-        length_histogram[row.len()] += 1;
+/// Running byte-budgeted state for [`RadixSample::from_source`].
+struct RadixSampleBuilder<'a> {
+    rows: Vec<&'a [u8]>,
+    length_histogram: [u16; 65],
+    byte_mask: [u64; 4],
+    byte_mask_saturated: bool,
+    scanned_bytes: usize,
+}
+
+impl<'a> RadixSampleBuilder<'a> {
+    fn new(capacity: usize) -> Self {
+        Self {
+            rows: Vec::with_capacity(capacity),
+            length_histogram: [0u16; 65],
+            byte_mask: [0u64; 4],
+            byte_mask_saturated: false,
+            scanned_bytes: 0,
+        }
     }
-    for &byte in row {
-        byte_mask[usize::from(byte >> 6)] |= 1u64 << (byte & 63);
+
+    fn reset(&mut self) {
+        self.rows.clear();
+        self.length_histogram = [0u16; 65];
+        self.byte_mask = [0u64; 4];
+        self.byte_mask_saturated = false;
+        self.scanned_bytes = 0;
+    }
+
+    #[inline]
+    fn push(&mut self, row: &'a [u8]) {
+        self.rows.push(row);
+        if row.len() <= 64 {
+            self.length_histogram[row.len()] += 1;
+        }
+        let scan_len = row.len().min(RADIX_SAMPLE_ROW_BYTES_MAX);
+        self.scanned_bytes += scan_len;
+        if !self.byte_mask_saturated {
+            for chunk in row[..scan_len].chunks(64) {
+                for &byte in chunk {
+                    self.byte_mask[usize::from(byte >> 6)] |= 1u64 << (byte & 63);
+                }
+                if mask_popcount(self.byte_mask) > RADIX64_DISTINCT_BYTES_MAX {
+                    self.byte_mask_saturated = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn budget_exhausted(&self) -> bool {
+        !self.rows.is_empty() && self.scanned_bytes >= RADIX_SAMPLE_BYTES_MAX
+    }
+
+    fn finish(self) -> RadixSample<'a> {
+        let distinct_bytes = mask_popcount(self.byte_mask);
+        let histogram_rows: usize = self
+            .length_histogram
+            .iter()
+            .map(|&count| usize::from(count))
+            .sum();
+        assert!(
+            histogram_rows <= self.rows.len(),
+            "each sampled row is counted in at most one length bucket"
+        );
+        RadixSample {
+            rows: self.rows,
+            byte_mask: self.byte_mask,
+            distinct_bytes,
+            length_histogram: self.length_histogram,
+        }
+    }
+}
+
+/// Sparse-NULL backfill skipping empty `""` rows, using the validity bitmap `u64` words when
+/// available so 99.9% NULL blocks avoid per-row null checks.
+fn backfill_sparse_radix_sample<'a, R: RowSource<'a>>(
+    rows: &R,
+    sample_target: usize,
+    valid_count: usize,
+    builder: &mut RadixSampleBuilder<'a>,
+) {
+    builder.reset();
+    let valid_stride = (valid_count / sample_target).max(1);
+    let mut seen_valid = 0usize;
+    if let Some(bitmap) = rows.validity_bitmap() {
+        let row_count = rows.len();
+        let word_count = row_count.div_ceil(BITMAP_WORD_BITS);
+        for word_idx in 0..word_count {
+            let mut word = crate::util::bitmap::validity_word(Some(bitmap), word_idx, row_count);
+            let base = word_idx * BITMAP_WORD_BITS;
+            while word != 0 {
+                let bit = word.trailing_zeros() as usize;
+                word &= word - 1;
+                let row_index = base + bit;
+                if row_index >= row_count {
+                    break;
+                }
+                let row = rows.row(row_index);
+                if row.is_empty() {
+                    continue;
+                }
+                if seen_valid.is_multiple_of(valid_stride) {
+                    builder.push(row);
+                    if builder.rows.len() >= sample_target || builder.budget_exhausted() {
+                        return;
+                    }
+                }
+                seen_valid += 1;
+            }
+        }
+        return;
+    }
+    for row_index in 0..rows.len() {
+        let Some(row) = rows.row_opt(row_index) else {
+            continue;
+        };
+        if row.is_empty() {
+            continue;
+        }
+        if seen_valid.is_multiple_of(valid_stride) {
+            builder.push(row);
+            if builder.rows.len() >= sample_target || builder.budget_exhausted() {
+                return;
+            }
+        }
+        seen_valid += 1;
     }
 }
 
@@ -605,11 +895,12 @@ pub(crate) struct RadixSample<'a> {
 }
 
 impl<'a> RadixSample<'a> {
-    /// Collect a coprime-strided sample of up to 512 valid rows with byte-presence and length
-    /// telemetry.
+    /// Collect a byte-budgeted stratified sample of up to [`RADIX_SAMPLE_ROWS_MAX`] valid rows
+    /// (capping per-row scanning at `512 B` and total scanned bytes at `128 KiB`).
     #[must_use]
     pub(crate) fn from_source<R: RowSource<'a>>(rows: &R) -> Self {
-        let valid_count = rows.len() - rows.null_count();
+        let row_count = rows.len();
+        let valid_count = row_count - rows.null_count();
         if valid_count == 0 {
             return Self {
                 rows: Vec::new(),
@@ -618,60 +909,42 @@ impl<'a> RadixSample<'a> {
                 length_histogram: [0u16; 65],
             };
         }
-        let sample_target = valid_count.min(512);
-        // `rows.len() >= valid_count >= sample_target >= 1`, so the quotient is at least 1.
-        let step = coprime_stride(rows.len() / sample_target);
-        let mut sample_rows = Vec::with_capacity(sample_target + 1);
-        let mut byte_mask = [0u64; 4];
-        let mut length_histogram = [0u16; 65];
-        for row_index in (0..rows.len()).step_by(step) {
-            if let Some(row) = rows.row_opt(row_index) {
-                push_sample(row, &mut sample_rows, &mut length_histogram, &mut byte_mask);
-            }
-        }
-        // On very sparse-valid blocks (>90% NULLs), the strided pass may hit mostly NULLs; fall
-        // back to scanning linearly for up to `sample_target` valid rows so discovery stays
-        // accurate.
-        let sample_short_of_valid_rows =
-            rows.has_nulls() && sample_rows.len() < sample_target.min(64);
-        if sample_rows.is_empty() || sample_short_of_valid_rows {
-            sample_rows.clear();
-            byte_mask = [0u64; 4];
-            length_histogram = [0u16; 65];
-            let valid_step = coprime_stride(valid_count / sample_target);
-            let mut seen_valid = 0usize;
-            for row_index in 0..rows.len() {
-                let Some(row) = rows.row_opt(row_index) else {
-                    continue;
-                };
-                if seen_valid.is_multiple_of(valid_step) {
-                    push_sample(row, &mut sample_rows, &mut length_histogram, &mut byte_mask);
-                    if sample_rows.len() >= sample_target {
+        let sample_target = valid_count.min(RADIX_SAMPLE_ROWS_MAX);
+        let mut builder = RadixSampleBuilder::new(sample_target);
+        if row_count <= RADIX_SAMPLE_ROWS_MAX {
+            for row_index in 0..row_count {
+                if let Some(row) = rows.row_opt(row_index) {
+                    builder.push(row);
+                    if builder.budget_exhausted() {
                         break;
                     }
                 }
-                seen_valid += 1;
+            }
+        } else {
+            // Smooth stratified sampling across `RADIX_SAMPLE_ROWS_MAX` disjoint strata with
+            // golden-ratio jitter: zero cliff at 1023 -> 1024 and immune to power-of-2 periodicity.
+            let strata = RADIX_SAMPLE_ROWS_MAX;
+            for k in 0..strata {
+                let lo = (k * row_count) / strata;
+                let hi = ((k + 1) * row_count) / strata;
+                let width = hi - lo;
+                let jitter =
+                    (((k as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize) % width;
+                if let Some(row) = rows.row_opt(lo + jitter) {
+                    builder.push(row);
+                    if builder.budget_exhausted() {
+                        break;
+                    }
+                }
             }
         }
-        assert!(
-            !sample_rows.is_empty(),
-            "the linear fallback samples the first valid row, and valid_count > 0"
-        );
-        let distinct_bytes = mask_popcount(byte_mask);
-        let histogram_rows: usize = length_histogram
-            .iter()
-            .map(|&count| usize::from(count))
-            .sum();
-        assert!(
-            histogram_rows <= sample_rows.len(),
-            "each sampled row is counted in at most one length bucket"
-        );
-        Self {
-            rows: sample_rows,
-            byte_mask,
-            distinct_bytes,
-            length_histogram,
+        // On sparse-valid blocks (>85% NULLs), backfill non-empty valid rows via bitmap/scan.
+        let sample_short_of_valid_rows =
+            rows.has_nulls() && builder.rows.len() < sample_target.min(64);
+        if builder.rows.is_empty() || sample_short_of_valid_rows {
+            backfill_sparse_radix_sample(rows, sample_target, valid_count, &mut builder);
         }
+        builder.finish()
     }
 
     /// Convenience wrapper for unit tests over non-null slices.
@@ -692,9 +965,6 @@ pub(crate) enum Radix4Candidate {
         alphabet: Box<Alphabet16>,
         /// True iff the exact full-block scan confirmed every valid row fits `alphabet`.
         all_fit: bool,
-        /// Exact count of valid non-empty rows collected during the exact full-block scan,
-        /// avoiding a second scan in `try_encode_radix4`.
-        nonempty_count: Option<u32>,
     },
 }
 
@@ -757,7 +1027,6 @@ impl Radix4Candidate {
             return Some(Self::Nibble16 {
                 alphabet: Box::new(Alphabet16::from_mask(sample.byte_mask)),
                 all_fit: false,
-                nonempty_count: None,
             });
         }
         if sample.distinct_bytes < 16
@@ -776,21 +1045,17 @@ impl Radix4Candidate {
     }
 }
 
-/// Exact full-block 4-bit alphabet scan: covers 100% of valid rows within `<= 16` distinct bytes
-/// while counting valid non-empty rows in the same pass, stopping early once all 16 slots fill.
+/// Exact full-block 4-bit alphabet scan: covers 100% of valid rows within `<= 16` distinct bytes,
+/// stopping early once all 16 slots fill.
 fn discover_nibble16_exact<'a, R: RowSource<'a>>(
     sample_mask: [u64; 4],
     rows: &R,
 ) -> Option<Radix4Candidate> {
     let mut full_mask = sample_mask;
-    let mut nonempty_count = 0u32;
     for row_index in 0..rows.len() {
         let Some(row) = rows.row_opt(row_index) else {
             continue;
         };
-        if !row.is_empty() {
-            nonempty_count += 1;
-        }
         for &byte in row {
             full_mask[usize::from(byte >> 6)] |= 1u64 << (byte & 63);
         }
@@ -804,14 +1069,12 @@ fn discover_nibble16_exact<'a, R: RowSource<'a>>(
             return Some(Radix4Candidate::Nibble16 {
                 alphabet: Box::new(Alphabet16::from_mask(full_mask)),
                 all_fit: false,
-                nonempty_count: None,
             });
         }
     }
     Some(Radix4Candidate::Nibble16 {
         alphabet: Box::new(Alphabet16::from_mask(full_mask)),
         all_fit: true,
-        nonempty_count: Some(nonempty_count),
     })
 }
 
@@ -819,7 +1082,7 @@ fn discover_nibble16_exact<'a, R: RowSource<'a>>(
 fn discover_nibble16_pfor(sample_rows: &[&[u8]]) -> Option<Radix4Candidate> {
     let mut counts = [0u32; 256];
     for &row in sample_rows {
-        for &byte in row {
+        for &byte in row.iter().take(RADIX_SAMPLE_ROW_BYTES_MAX) {
             counts[usize::from(byte)] += 1;
         }
     }
@@ -832,32 +1095,28 @@ fn discover_nibble16_pfor(sample_rows: &[&[u8]]) -> Option<Radix4Candidate> {
         Radix4Candidate::Nibble16 {
             alphabet: Box::new(alphabet),
             all_fit: false,
-            nonempty_count: None,
         }
     })
 }
 
 /// Sample-only `Radix64` discovery (zero full-block byte scan).
 ///
-/// Fast-rejects in `O(1)` when `sample.distinct_bytes > RADIX64_DISTINCT_BYTES_MAX`, estimates
-/// bigram entropy on the already-collected sample rows, and builds either an exact `<= 64`-byte
-/// alphabet or a PFOR top-64 alphabet covering `>= PFOR_COVERAGE_PERCENT_MIN` of sampled rows.
+/// Fast-rejects in `O(1)` when `sample.distinct_bytes > RADIX64_DISTINCT_BYTES_MAX`, evaluates the
+/// unified uncorrected Shannon bigram entropy + 8-gram uniqueness gate on the already-collected
+/// sample rows, and builds either an exact `<= 64`-byte alphabet or a PFOR top-64 alphabet
+/// covering `>= PFOR_COVERAGE_PERCENT_MIN` of sampled rows.
 #[must_use]
 pub(crate) fn discover_radix64_sample(sample: &RadixSample<'_>) -> Option<Radix64Candidate> {
     if sample.rows.is_empty() || sample.distinct_bytes > RADIX64_DISTINCT_BYTES_MAX {
         return None;
     }
 
-    let (alphabet, sample_exact, alphabet_size) = if sample.distinct_bytes <= 64 {
-        (
-            Alphabet64::from_mask(sample.byte_mask),
-            true,
-            sample.distinct_bytes,
-        )
+    let (alphabet, sample_exact) = if sample.distinct_bytes <= 64 {
+        (Alphabet64::from_mask(sample.byte_mask), true)
     } else {
         let mut counts = [0u32; 256];
         for &row in &sample.rows {
-            for &byte in row {
+            for &byte in row.iter().take(RADIX_SAMPLE_ROW_BYTES_MAX) {
                 counts[usize::from(byte)] += 1;
             }
         }
@@ -870,36 +1129,11 @@ pub(crate) fn discover_radix64_sample(sample: &RadixSample<'_>) -> Option<Radix6
         if covered * 100 < sample.rows.len() * PFOR_COVERAGE_PERCENT_MIN {
             return None;
         }
-        (alphabet, false, 64)
+        (alphabet, false)
     };
-    assert!(
-        alphabet_size <= 64,
-        "a Radix64 alphabet holds at most 64 digit bytes"
-    );
 
-    // 4096-bit hashed bigram bloom filter for entropy check (Base64/Base62/ULID vs ASCII prose).
-    let mut seen_bigrams = [0u64; BIGRAM_FILTER_BITS / 64];
-    let mut bigram_total = 0usize;
-    let mut bigram_distinct = 0usize;
-    for &row in &sample.rows {
-        for pair in row.windows(2) {
-            let hash = ((usize::from(pair[0]) * BIGRAM_HASH_MULTIPLIER) ^ usize::from(pair[1]))
-                & (BIGRAM_FILTER_BITS - 1);
-            let bit = 1u64 << (hash & 63);
-            if (seen_bigrams[hash >> 6] & bit) == 0 {
-                seen_bigrams[hash >> 6] |= bit;
-                bigram_distinct += 1;
-            }
-            bigram_total += 1;
-        }
-    }
-    if bigram_total == 0 {
-        return None;
-    }
-    let high_entropy = alphabet_size >= HIGH_ENTROPY_ALPHABET_MIN
-        && bigram_total >= HIGH_ENTROPY_BIGRAMS_MIN
-        && bigram_distinct * 100
-            >= bigram_total.min(HIGH_ENTROPY_BIGRAMS_CAP) * HIGH_ENTROPY_DISTINCT_PERCENT_MIN;
+    let stats = radix_entropy_stats(sample, alphabet.inverse());
+    let high_entropy = stats.is_high_entropy(RADIX64_ENTROPY_BIGRAMS_MIN, RADIX64_ENTROPY_BPC_MIN);
     Some(Radix64Candidate {
         alphabet: Box::new(alphabet),
         high_entropy,

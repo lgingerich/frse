@@ -284,7 +284,6 @@ impl CodecConfig {
     }
 
     /// Required wire-byte savings percentage for prefixed/indirect modes over `Direct`.
-    #[cfg(test)]
     #[inline]
     pub(crate) const fn indirection_margin_percent(&self) -> usize {
         match self.compression_level {
@@ -393,16 +392,10 @@ pub(crate) const RESIDUAL_PADDING_BYTES: usize = 32;
 /// bounded (`<= 1 KiB`) even when a column contains multi-megabyte blobs.
 pub(crate) const TRAINING_SAMPLE_CHUNK_BYTES_MAX: usize = 512;
 
-/// Minimum block row count before mid-encode `WholeDictionary` cardinality / byte-budget fallback
-/// activates.
-pub(crate) const WHOLE_DICTIONARY_FALLBACK_ROWS_MIN: usize = 256;
+/// Minimum valid rows seen before mid-encode `WholeDictionary` wire-divergence fallback activates.
+pub(crate) const WHOLE_DICTIONARY_FALLBACK_ROWS_MIN: usize = 512;
 
-/// Maximum distinct-value percentage of `num_rows` tolerated during `WholeDictionary` encoding
-/// before aborting and falling back to framed encoding (`65%`).
-pub(crate) const WHOLE_DICTIONARY_DISTINCT_PERCENT_MAX: usize = 65;
-
-/// Parquet-style dictionary byte ceiling (`16 MiB`) enforced during `WholeDictionary` encoding once
-/// distinct entries reach [`WHOLE_DICTIONARY_FALLBACK_ROWS_MIN`].
+/// Parquet-style dictionary byte ceiling (`16 MiB`) enforced during `WholeDictionary` encoding.
 pub(crate) const WHOLE_DICTIONARY_ANCHOR_BYTES_MAX: usize = 16 * 1024 * 1024;
 
 /// Maximum rows decoded per streaming scratch batch in internal scans (`hash_all_with` and
@@ -434,8 +427,6 @@ const _: () = assert!(
 // `block/decode/whole_dictionary.rs`).
 const _: () = assert!(STREAM_BATCH_ROWS > 0);
 const _: () = assert!(STREAM_BATCH_BYTES > 0);
-const _: () = assert!(WHOLE_DICTIONARY_DISTINCT_PERCENT_MAX > 0);
-const _: () = assert!(WHOLE_DICTIONARY_DISTINCT_PERCENT_MAX <= 100);
 const _: () = assert!(*CodecConfig::SYMBOLS_MAX_RANGE.start() >= 256);
 const _: () =
     assert!(*CodecConfig::SYMBOLS_MAX_RANGE.start() <= *CodecConfig::SYMBOLS_MAX_RANGE.end());

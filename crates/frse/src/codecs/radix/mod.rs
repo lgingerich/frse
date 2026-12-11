@@ -15,10 +15,13 @@ pub(crate) use decode::{
     decode_nibble16_simd, decode_radix64_scalar, decode_radix64_simd,
 };
 pub(crate) use encode::{
-    PforCounted, PforSizes, RADIX64_DISTINCT_BYTES_MAX, Radix4Candidate, Radix64Candidate,
-    RadixEncoded, RadixSample, count_with_pfor_exceptions, discover_radix64_sample,
-    encode_with_pfor_exceptions, radix64_beats_ceiling, refine_radix64_alphabet,
+    NIBBLE16_ENTROPY_BIGRAMS_MIN, NIBBLE16_ENTROPY_BPC_MIN, PforCounted, PforSizes,
+    RADIX64_DISTINCT_BYTES_MAX, Radix4Candidate, Radix64Candidate, RadixEncoded, RadixSample,
+    count_with_pfor_exceptions, discover_radix64_sample, encode_with_pfor_exceptions,
+    radix_entropy_stats, radix64_beats_ceiling, refine_radix64_alphabet, skeleton_entropy_stats,
 };
+#[cfg(test)]
+pub(crate) use encode::{RADIX64_ENTROPY_BIGRAMS_MIN, RADIX64_ENTROPY_BPC_MIN};
 pub(crate) use query::{NibbleNeedleSimd, nibble16_compressed_contains_simd};
 
 use crate::errors::FrseError;
@@ -1241,7 +1244,12 @@ mod tests {
         let enc = encode_with_pfor_exceptions(source, &sizes, try_alloc).expect("pfor");
         let cnt = count_with_pfor_exceptions(source, &sizes, try_count).expect("count");
         let exc = enc.exceptions.as_deref().expect("exceptions");
-        assert_eq!(enc.byte_offsets, ref_off);
+        let mut ref_group_off: Vec<u32> =
+            (0..source.len().div_ceil(crate::util::wire::PACKED_GROUP_SIZE))
+                .map(|g| ref_off[g * crate::util::wire::PACKED_GROUP_SIZE])
+                .collect();
+        ref_group_off.push(*ref_off.last().expect("final offset"));
+        assert_eq!(enc.group_offsets, ref_group_off);
         assert_eq!(
             &enc.payload[..enc.payload.len() - RESIDUAL_PADDING_BYTES],
             ref_pay.as_slice()

@@ -90,7 +90,7 @@ mod tests {
         let config = CodecConfig::default();
         let codec = FrseCodec::with_config(config);
         let mk_row = |mut h: u64| -> Vec<u8> {
-            (0..48)
+            (0..12)
                 .map(|_| {
                     h = h.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
                     33 + ((h >> 56) as u8 % 90)
@@ -100,13 +100,12 @@ mod tests {
 
         // Case 1: tournament-selected WholeDictionary (`fallback: Some(_)`).
         // Case 2: prefilter fast-path WholeDictionary (`fallback: None`).
-        for (row_count, pool, expect_fallback) in [(1024usize, 256usize, true), (4096, 4, false)] {
-            let max_g8 =
-                (row_count / crate::block::STRIDE8_ROWS) - (32 / crate::block::STRIDE8_ROWS);
+        for (row_count, pool, expect_fallback) in [(4096usize, 300usize, true), (4096, 4, false)] {
+            let c_eff = select::smooth_chunk_count(row_count, row_count, row_count * 12);
             let mut sampled = vec![false; row_count];
-            for c in 0..16usize {
-                let s = ((c * max_g8) / 15) * crate::block::STRIDE8_ROWS;
-                sampled[s..s + 32].fill(true);
+            for k in 0..c_eff {
+                let s = select::stratified_chunk_start(row_count, c_eff, k);
+                sampled[s..s + 64].fill(true);
             }
             let mut seq = 0usize;
             let storage: Vec<Vec<u8>> = sampled

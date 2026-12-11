@@ -38,8 +38,8 @@ impl RadixResidual {
 pub(crate) struct SkeletonResidual {
     pub(crate) alphabet: Box<Alphabet16>,
     pub(crate) skeleton: Box<SkeletonTemplate>,
-    /// Per-row packed payload byte offsets (`len == row_count + 1`).
-    pub(crate) byte_offsets: Vec<u32>,
+    /// 64-row packed payload group offsets (`len == group_count + 1`).
+    pub(crate) group_offsets: Vec<u32>,
     /// 4-bit packed variable-position stream (padded `+32B` for SIMD loads).
     pub(crate) payload: Vec<u8>,
     /// Optional PFOR-style sparse exception patch table (`None` for clean blocks).
@@ -51,7 +51,8 @@ pub(crate) struct SkeletonResidual {
 #[derive(Debug, Clone)]
 pub(crate) struct PackedResidual<A> {
     pub(crate) alphabet: Box<A>,
-    pub(crate) byte_offsets: Vec<u32>,
+    /// 64-row packed payload group offsets (`len == group_count + 1`).
+    pub(crate) group_offsets: Vec<u32>,
     /// Packed stream (padded `+32B` for SIMD loads).
     pub(crate) payload: Vec<u8>,
     /// Optional PFOR-style sparse exception patch table (`None` for clean blocks).
