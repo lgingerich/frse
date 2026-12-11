@@ -15,13 +15,15 @@ pub(crate) use decode::{
     decode_nibble16_simd, decode_radix64_scalar, decode_radix64_simd,
 };
 pub(crate) use encode::{
-    NIBBLE16_ENTROPY_BIGRAMS_MIN, NIBBLE16_ENTROPY_BPC_MIN, PforCounted, PforSizes,
-    RADIX64_DISTINCT_BYTES_MAX, Radix4Candidate, Radix64Candidate, RadixEncoded, RadixSample,
-    count_with_pfor_exceptions, discover_radix64_sample, encode_with_pfor_exceptions,
+    DirectPforSink, NIBBLE16_ENTROPY_BIGRAMS_MIN, NIBBLE16_ENTROPY_BPC_MIN, PforCounted, PforSizes,
+    RADIX64_DISTINCT_BYTES_MAX, Radix4Candidate, Radix64Candidate, RadixSample,
+    count_with_pfor_exceptions, discover_radix64_sample, encode_with_pfor_exceptions_into,
     radix_entropy_stats, radix64_beats_ceiling, refine_radix64_alphabet, skeleton_entropy_stats,
 };
 #[cfg(test)]
-pub(crate) use encode::{RADIX64_ENTROPY_BIGRAMS_MIN, RADIX64_ENTROPY_BPC_MIN};
+pub(crate) use encode::{
+    RADIX64_ENTROPY_BIGRAMS_MIN, RADIX64_ENTROPY_BPC_MIN, RadixEncoded, encode_with_pfor_exceptions,
+};
 pub(crate) use query::{NibbleNeedleSimd, nibble16_compressed_contains_simd};
 
 use crate::errors::FrseError;
@@ -440,6 +442,13 @@ impl RadixExceptions {
         let mut sink = CountingSink::default();
         Self::write_wire_parts(row_ids, byte_offsets, &mut sink);
         u64_to_usize(sink.written_bytes()) + data_len
+    }
+
+    /// True iff every byte across all exception rows is ASCII (`<= 0x7F`).
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_ascii(&self) -> bool {
+        self.data.is_ascii()
     }
 
     pub(crate) fn write_wire(&self, out: &mut impl WireSink) {

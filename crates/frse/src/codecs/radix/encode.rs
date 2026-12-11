@@ -2,10 +2,12 @@
 //! sparse exception collection.
 
 use super::{Alphabet16, Alphabet64, NO_DIGIT, RadixExceptions, SkeletonTemplate};
+#[cfg(test)]
 use crate::config::RESIDUAL_PADDING_BYTES;
 use crate::util::bitmap::BITMAP_WORD_BITS;
 use crate::util::bytes::mask_popcount;
 use crate::util::input::RowSource;
+#[cfg(test)]
 use crate::util::shrink_if_oversized;
 use crate::util::wire::PACKED_GROUP_SIZE;
 use crate::util::{narrow, u64_to_usize};
@@ -282,13 +284,65 @@ pub(crate) trait PforSink: PayloadSink {
     fn exception_data_bytes(&self) -> usize;
 }
 
+/// [`PforSink`] that writes `[group_offsets: [u32 LE; G]][packed_payload]` directly into a
+/// caller-owned wire buffer with zero intermediate payload copy and zero trailing SIMD padding.
+pub(crate) struct DirectPforSink<'a> {
+    out: &'a mut Vec<u8>,
+    dir_start: u64,
+    payload_start: u64,
+    group_count: u32,
+    next_group: u32,
+    exception_data: Vec<u8>,
+}
+
+impl PayloadSink for DirectPforSink<'_> {
+    #[inline(always)]
+    fn payload_len(&self) -> usize {
+        self.out.len() - u64_to_usize(self.payload_start)
+    }
+
+    #[inline(always)]
+    fn push_payload_byte(&mut self, byte: u8) {
+        self.out.push(byte);
+    }
+
+    #[inline(always)]
+    fn truncate_payload(&mut self, len: usize) {
+        self.out.truncate(u64_to_usize(self.payload_start) + len);
+    }
+}
+
+impl PforSink for DirectPforSink<'_> {
+    #[inline(always)]
+    fn push_group_offset(&mut self) {
+        if self.next_group < self.group_count {
+            let offset: u32 = narrow(self.payload_len());
+            let pos = u64_to_usize(self.dir_start) + (self.next_group as usize) * size_of::<u32>();
+            self.out[pos..pos + 4].copy_from_slice(&offset.to_le_bytes());
+            self.next_group += 1;
+        }
+    }
+
+    #[inline(always)]
+    fn push_exception_bytes(&mut self, row: &[u8]) {
+        self.exception_data.extend_from_slice(row);
+    }
+
+    #[inline(always)]
+    fn exception_data_bytes(&self) -> usize {
+        self.exception_data.len()
+    }
+}
+
 /// [`PforSink`] that materializes packed payloads, 64-row group offsets, and raw exception bytes.
+#[cfg(test)]
 pub(crate) struct AllocatingPforSink {
     group_offsets: Vec<u32>,
     payload: Vec<u8>,
     exception_data: Vec<u8>,
 }
 
+#[cfg(test)]
 impl PayloadSink for AllocatingPforSink {
     #[inline(always)]
     fn payload_len(&self) -> usize {
@@ -306,6 +360,7 @@ impl PayloadSink for AllocatingPforSink {
     }
 }
 
+#[cfg(test)]
 impl PforSink for AllocatingPforSink {
     #[inline(always)]
     fn push_group_offset(&mut self) {
@@ -516,6 +571,7 @@ impl SkeletonTemplate {
 
 /// Encoded radix row payload (`+32B` padded), 64-row group offsets (`group_count + 1`), plus
 /// optional PFOR sparse exception table.
+#[cfg(test)]
 pub(crate) struct RadixEncoded {
     pub(crate) group_offsets: Vec<u32>,
     pub(crate) payload: Vec<u8>,
@@ -698,6 +754,62 @@ pub(crate) fn radix64_beats_ceiling<'a, R: RowSource<'a>>(
         .is_some()
 }
 
+/// Encode `rows` directly into `out` as `[group_offsets: [u32 LE; G]][packed_payload]` (zero
+/// intermediate payload copy and zero trailing SIMD padding), returning `Some(exceptions)` if
+/// exceptions fit within the PFOR budget and total wire bytes strictly beat `sizes.ceiling_bytes`.
+///
+/// On `None`, `out` is truncated back to its original length.
+pub(crate) fn encode_with_pfor_exceptions_into<'a, R: RowSource<'a>>(
+    rows: &R,
+    sizes: &PforSizes,
+    out: &mut Vec<u8>,
+    try_encode_row: impl FnMut(&[u8], &mut DirectPforSink<'_>) -> bool,
+) -> Option<Option<Box<RadixExceptions>>> {
+    let dir_start = out.len();
+    let group_count = rows.len().div_ceil(PACKED_GROUP_SIZE);
+    let dir_bytes = group_count * size_of::<u32>();
+    out.reserve(dir_bytes + u64_to_usize(sizes.payload_estimate));
+    out.resize(dir_start + dir_bytes, 0);
+    let payload_start = out.len();
+    let sink = DirectPforSink {
+        out,
+        dir_start: narrow(dir_start),
+        payload_start: narrow(payload_start),
+        group_count: narrow(group_count),
+        next_group: 0,
+        exception_data: Vec::new(),
+    };
+    let Some(PforSinkResult {
+        sink:
+            DirectPforSink {
+                next_group,
+                exception_data,
+                ..
+            },
+        exception_ids,
+        exception_offsets,
+        ..
+    }) = encode_pfor_with_sink(rows, sizes, sink, try_encode_row)
+    else {
+        out.truncate(dir_start);
+        return None;
+    };
+    assert_eq!(
+        next_group as usize, group_count,
+        "every 64-row group offset must be written"
+    );
+    let exceptions = if exception_ids.is_empty() {
+        None
+    } else {
+        Some(Box::new(RadixExceptions::new(
+            exception_ids,
+            exception_offsets,
+            exception_data,
+        )))
+    };
+    Some(exceptions)
+}
+
 /// Encode `rows` into a uniform radix payload with optional PFOR sparse exceptions.
 ///
 /// `NULL` rows emit 0 payload bytes, are never placed in `RadixExceptions`, and never consume
@@ -705,6 +817,7 @@ pub(crate) fn radix64_beats_ceiling<'a, R: RowSource<'a>>(
 ///
 /// Returns `None` if exceptions exceed budget (`<= 6.25%` valid rows and `<= 10%` raw bytes) or if
 /// total wire bytes (`payload + meta_bytes + exceptions`) fail to strictly beat `ceiling_bytes`.
+#[cfg(test)]
 pub(crate) fn encode_with_pfor_exceptions<'a, R: RowSource<'a>>(
     rows: &R,
     sizes: &PforSizes,

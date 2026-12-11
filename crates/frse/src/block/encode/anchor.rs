@@ -285,6 +285,8 @@ pub(in crate::block) struct Stride8Anchors {
     pub(in crate::block) total_raw_bytes: usize,
     /// Bytes left for the residuals after removing every row's shared prefix.
     pub(in crate::block) total_residual_bytes: u64,
+    /// True iff every byte across all valid rows is ASCII (`<= 0x7F`).
+    pub(in crate::block) all_ascii: bool,
 }
 
 /// Pick each 8-row group's anchor, every row's shared prefix length with it, and fused
@@ -302,6 +304,7 @@ pub(in crate::block) fn encode_stride8_prefix_anchors<'a, R: RowSource<'a>>(
     row_out_offsets.push(0u32);
     let mut running_offset = 0u32;
     let mut total_residual_bytes = 0usize;
+    let mut all_ascii = true;
 
     for group_index in 0..anchor_count {
         let base_row = group_index * STRIDE8_ROWS;
@@ -328,6 +331,9 @@ pub(in crate::block) fn encode_stride8_prefix_anchors<'a, R: RowSource<'a>>(
             };
             running_offset += narrow::<u32, _>(row.len());
             row_out_offsets.push(running_offset);
+            if all_ascii && !row.is_ascii() {
+                all_ascii = false;
+            }
             // Prefix lengths are stored as `u16`. Clamping is lossless: a shorter shared
             // prefix is still a prefix, and the remaining bytes go to the residual.
             let prefix_len = if anchor_row_index == Some(row_index) {
@@ -356,6 +362,7 @@ pub(in crate::block) fn encode_stride8_prefix_anchors<'a, R: RowSource<'a>>(
         row_out_offsets,
         total_raw_bytes: running_offset as usize,
         total_residual_bytes: total_residual_bytes as u64,
+        all_ascii,
     }
 }
 
@@ -369,6 +376,8 @@ pub(in crate::block) struct PrefixDictRowAnchors {
     pub(in crate::block) total_raw_bytes: usize,
     /// Bytes left for the residuals after removing the matched prefixes.
     pub(in crate::block) total_residual_bytes: usize,
+    /// True iff every byte across all valid rows is ASCII (`<= 0x7F`).
+    pub(in crate::block) all_ascii: bool,
 }
 
 /// Each row's `PrefixDictionary` anchor id (`0` = no prefix or NULL, `i + 1` =
@@ -385,6 +394,7 @@ pub(in crate::block) fn encode_prefix_dictionary_row_anchors<'a, R: RowSource<'a
     row_out_offsets.push(0u32);
     let mut running_offset = 0u32;
     let mut total_residual_bytes = 0usize;
+    let mut all_ascii = true;
     for row_index in 0..row_count {
         let Some(row) = rows.row_opt(row_index) else {
             row_anchors.push(0u8);
@@ -393,6 +403,9 @@ pub(in crate::block) fn encode_prefix_dictionary_row_anchors<'a, R: RowSource<'a
         };
         running_offset += narrow::<u32, _>(row.len());
         row_out_offsets.push(running_offset);
+        if all_ascii && !row.is_ascii() {
+            all_ascii = false;
+        }
         match encode_prefix_dictionary_match(row, sorted_prefixes, &buckets) {
             Some(prefix_index) => {
                 row_anchors.push(narrow(prefix_index + 1));
@@ -410,6 +423,7 @@ pub(in crate::block) fn encode_prefix_dictionary_row_anchors<'a, R: RowSource<'a
         row_out_offsets,
         total_raw_bytes: running_offset as usize,
         total_residual_bytes,
+        all_ascii,
     }
 }
 

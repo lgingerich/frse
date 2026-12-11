@@ -228,27 +228,25 @@ impl SymbolEncoder {
         row_token_offsets: &mut Vec<u32>,
         payload: &mut Vec<u8>,
     ) {
-        // Offsets are computed from `payload.len()` (`U8`) or a token count starting at 0 (`U12`).
+        // Offsets are computed relative to `base_len` (`U8`) or a token count starting at 0 (`U12`),
+        // so callers may append directly into a non-empty wire buffer.
         assert!(
             row_token_offsets.is_empty(),
             "callers pass a fresh offsets buffer so offsets start at token 0"
         );
-        assert!(
-            payload.is_empty(),
-            "callers pass a fresh payload buffer so offsets count only this block's tokens"
-        );
+        let base_len = payload.len();
         // RAII guard populates and restores `short2` to all `u16::MAX` even if encoding unwinds.
         let guard = short2.load_short2(&self.short2_entries);
         let lut: &[u16] = guard.lut();
         match self.symbol_table.width {
             SymbolWidth::U8 => {
                 for row_index in 0..rows.len() {
-                    row_token_offsets.push(narrow(payload.len()));
+                    row_token_offsets.push(narrow(payload.len() - base_len));
                     if let Some(row) = rows.row_opt(row_index) {
                         self.encode_u8_with(row, lut, payload);
                     }
                 }
-                row_token_offsets.push(narrow(payload.len()));
+                row_token_offsets.push(narrow(payload.len() - base_len));
             }
             SymbolWidth::U12 => {
                 let mut pending = None;
@@ -272,7 +270,7 @@ impl SymbolEncoder {
         );
         let total_tokens = row_token_offsets[rows.len()] as usize;
         assert_eq!(
-            payload.len(),
+            payload.len() - base_len,
             self.symbol_table.payload_byte_len(total_tokens),
             "the payload holds exactly the packed tokens the end offset counts"
         );

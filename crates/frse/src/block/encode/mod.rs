@@ -31,34 +31,6 @@ pub(in crate::block) const COMPACT_ANCHOR_MIN_BYTES: usize = 512;
 /// multi-byte phrases, so front coding only pays when the prefixes are long.
 pub(super) const FRONT_CODING_SAVING_RATIO_MIN: usize = 3;
 
-/// Ownership helper to extract canonical validity bytes out of a validated `RowSource`.
-pub(in crate::block) trait OwnedRowSource<'a>: RowSource<'a> + Sized {
-    fn into_validity(self) -> (Option<Vec<u8>>, u32);
-}
-
-impl<'a> OwnedRowSource<'a> for crate::util::input::SliceRows<'a> {
-    #[inline]
-    fn into_validity(self) -> (Option<Vec<u8>>, u32) {
-        self.take_validity()
-    }
-}
-
-impl<'a, O: crate::util::input::ColumnOffset> OwnedRowSource<'a>
-    for crate::util::input::FlatRows<'a, O>
-{
-    #[inline]
-    fn into_validity(self) -> (Option<Vec<u8>>, u32) {
-        self.take_validity()
-    }
-}
-
-impl<'a> OwnedRowSource<'a> for crate::util::input::ViewRows<'a> {
-    #[inline]
-    fn into_validity(self) -> (Option<Vec<u8>>, u32) {
-        self.take_validity()
-    }
-}
-
 pub(in crate::block) fn collect_row_offsets<'a, R: RowSource<'a>>(rows: &R) -> (Vec<u32>, usize) {
     rows.collect_row_offsets()
 }

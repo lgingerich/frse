@@ -48,7 +48,7 @@ use super::{AnchorMode, ResidualMode, WIRE_MAGIC, WIRE_VERSION};
 use crate::config::{BLOCK_ROWS_MAX, BLOCK_UNCOMPRESSED_BYTES_MAX};
 use crate::errors::FrseError;
 use crate::util::crc32c::crc32c;
-use crate::util::narrow;
+use crate::util::{narrow, u64_to_usize};
 
 /// Options controlling validated deserialization ([`FrsePage::open`](crate::FrsePage::open)
 /// and [`FrseBuf::open`](crate::FrseBuf::open)).
@@ -981,6 +981,13 @@ fn validate_residual_layout(
     }
 }
 
+/// LIFO rollback snapshot of a [`WireBlockBuilder`]'s output length and section directory.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BuilderCheckpoint {
+    buf_len: u64,
+    dir: [SectionSpan; SECTION_SLOTS],
+}
+
 /// Incremental builder for an 80-byte-header `FRSE` (`version = 1`) wire block writing directly
 /// into a caller-supplied `Vec<u8>`.
 pub(crate) struct WireBlockBuilder<'a> {
@@ -1003,6 +1010,79 @@ impl<'a> WireBlockBuilder<'a> {
             buf: out,
             dir: [SectionSpan::EMPTY; SECTION_SLOTS],
         }
+    }
+
+    /// Capture a LIFO checkpoint of the builder's current buffer length and section directory.
+    #[inline]
+    #[must_use]
+    pub(crate) fn checkpoint(&self) -> BuilderCheckpoint {
+        BuilderCheckpoint {
+            buf_len: narrow(self.buf.len()),
+            dir: self.dir,
+        }
+    }
+
+    /// Roll back to `cp`, truncating the output buffer (while retaining capacity) and restoring
+    /// the section directory.
+    #[inline]
+    pub(crate) fn rollback(&mut self, cp: BuilderCheckpoint) {
+        let len = u64_to_usize(cp.buf_len);
+        assert!(
+            len <= self.buf.len(),
+            "checkpoint rollback target must not exceed current buffer length"
+        );
+        self.buf.truncate(len);
+        self.dir = cp.dir;
+    }
+
+    /// Start writing directly into `slot`, asserting that `slot` is in bounds and empty, and
+    /// returning the starting byte offset in [`Self::buf_mut`].
+    #[inline]
+    #[must_use]
+    pub(crate) fn begin_section(&mut self, slot: usize) -> usize {
+        assert!(slot < SECTION_SLOTS, "section slot out of range");
+        assert!(
+            self.dir[slot].is_empty(),
+            "section slot {slot} already populated"
+        );
+        self.buf.len()
+    }
+
+    /// Direct mutable access to the underlying wire buffer for zero-copy section emission.
+    #[inline]
+    pub(crate) fn buf_mut(&mut self) -> &mut Vec<u8> {
+        self.buf
+    }
+
+    /// Finalize a direct-written section in `slot` starting at `start`, checking `u32` bounds and
+    /// recording its [`SectionSpan`] (or leaving `(0, 0)` if zero bytes were written).
+    pub(crate) fn finish_section(&mut self, slot: usize, start: usize) -> Result<(), FrseError> {
+        assert!(slot < SECTION_SLOTS, "section slot out of range");
+        assert!(
+            self.dir[slot].is_empty(),
+            "section slot {slot} already populated"
+        );
+        assert!(
+            start <= self.buf.len(),
+            "section start must not exceed buffer length"
+        );
+        let written = self.buf.len() - start;
+        if written == 0 {
+            return Ok(());
+        }
+        let offset = u32::try_from(start).map_err(|_| FrseError::LimitExceeded {
+            detail: "wire block exceeds 4 GiB limit",
+        })?;
+        let len = u32::try_from(written).map_err(|_| FrseError::LimitExceeded {
+            detail: "wire section exceeds 4 GiB limit",
+        })?;
+        if offset.checked_add(len).is_none() {
+            return Err(FrseError::LimitExceeded {
+                detail: "wire block exceeds 4 GiB limit",
+            });
+        }
+        self.dir[slot] = SectionSpan { offset, len };
+        Ok(())
     }
 
     /// Append a non-empty section payload to `slot` (or record `(0, 0)` if `payload` is empty).
@@ -1429,5 +1509,69 @@ mod tests {
         .expect("finish");
         let s8_layout = ValidatedLayout::parse(&s8_wire).expect("parse");
         assert_eq!(s8_layout.total_section_bytes(), 9 + 5 + 5 + 5 + 3);
+    }
+
+    #[test]
+    fn builder_direct_sections_and_checkpoint_rollback() {
+        let mut out = Vec::with_capacity(256);
+        let initial_cap = out.capacity();
+        let mut builder = WireBlockBuilder::new_in(&mut out, 128);
+
+        let lens_start = builder.begin_section(SLOT_ROW_LENS);
+        builder.buf_mut().extend_from_slice(b"rowlens");
+        builder
+            .finish_section(SLOT_ROW_LENS, lens_start)
+            .expect("row_lens");
+
+        // Empty direct section records (0, 0) cleanly.
+        let empty_start = builder.begin_section(SLOT_EXCEPTIONS);
+        builder
+            .finish_section(SLOT_EXCEPTIONS, empty_start)
+            .expect("empty exceptions");
+        assert!(builder.dir[SLOT_EXCEPTIONS].is_empty());
+
+        // Write speculative Symbol sections, then roll back via checkpoint.
+        let cp = builder.checkpoint();
+        let sym_start = builder.begin_section(SLOT_SYMBOL_TABLE);
+        builder.buf_mut().extend_from_slice(b"speculative_symtab");
+        builder
+            .finish_section(SLOT_SYMBOL_TABLE, sym_start)
+            .expect("symtab");
+        let res_start = builder.begin_section(SLOT_RESIDUALS);
+        builder
+            .buf_mut()
+            .extend_from_slice(b"speculative_symbol_payload");
+        builder
+            .finish_section(SLOT_RESIDUALS, res_start)
+            .expect("sym residuals");
+
+        builder.rollback(cp);
+        assert!(builder.dir[SLOT_SYMBOL_TABLE].is_empty());
+        assert!(builder.dir[SLOT_RESIDUALS].is_empty());
+        assert_eq!(builder.buf_mut().len(), HEADER_AND_DIR_BYTES + 7);
+        assert!(builder.buf_mut().capacity() >= initial_cap);
+
+        // Emit winning Raw payload directly into SLOT_RESIDUALS.
+        let raw_start = builder.begin_section(SLOT_RESIDUALS);
+        builder.buf_mut().extend_from_slice(b"rawbytes");
+        builder
+            .finish_section(SLOT_RESIDUALS, raw_start)
+            .expect("raw residuals");
+
+        let hdr = BlockHeader::new(AnchorMode::Direct, ResidualMode::Raw, FLAG_ALL_ASCII, 2, 8);
+        builder.finish(hdr).expect("finish");
+
+        let layout = ValidatedLayout::parse(&out).expect("parse");
+        match layout {
+            ValidatedLayout::Framed {
+                row_lens,
+                residuals: ResidualLayout::Raw { payload },
+                ..
+            } => {
+                assert_eq!(row_lens.slice(&out), b"rowlens");
+                assert_eq!(payload.slice(&out), b"rawbytes");
+            }
+            _ => panic!("expected Direct + Raw framed layout"),
+        }
     }
 }

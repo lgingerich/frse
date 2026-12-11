@@ -10,8 +10,6 @@
 //! - [`encode`]: Two-stage block encoder (`select`, Stage 1 `anchor`, Stage 2 `residual`).
 //! - [`page`]: Zero-copy [`FrsePage`], generic buffer owner [`FrseBuf`], [`PageDecoder`],
 //!   [`PageFilter`], [`PagePruner`], [`PageRows`], and [`WholeDictView`].
-//! - [`radix_residual`]: Bounded-alphabet SIMD radix residual structs (`SkeletonNibble16`,
-//!   `Nibble16`, `Radix64`).
 //! - [`query`]: Shared SQL `LIKE` / `ILIKE` pattern parser and matcher.
 
 mod anchor_view;
@@ -19,10 +17,7 @@ mod encode;
 mod layout;
 mod page;
 mod query;
-mod radix_residual;
 pub(crate) mod wire_cost;
-
-use std::sync::Arc;
 
 pub use layout::DecodeOptions;
 pub use page::{
@@ -30,9 +25,6 @@ pub use page::{
     WholeDictView,
 };
 
-use radix_residual::{PackedResidual, RadixResidual, SkeletonResidual};
-
-use crate::codecs::symbol::SymbolTable;
 use crate::config::CodecConfig;
 use crate::errors::FrseError;
 use crate::util::input::{ColumnOffset, OffsetSlice, erase_offsets};
@@ -256,23 +248,4 @@ impl AnchorMode {
             }),
         }
     }
-}
-
-/// Typed uniform block-level residual payload produced by Stage 2 encoding before wire emission.
-#[derive(Debug, Clone)]
-pub(super) enum ResidualData {
-    Empty,
-    Radix(RadixResidual),
-    Symbol {
-        symbol_table: Arc<SymbolTable>,
-        token_offsets: Vec<u32>,
-        /// Compressed symbol stream (padded `+32B` for SIMD loads).
-        payload: Vec<u8>,
-    },
-    Raw {
-        /// `None` when `Direct` (reuses row lengths directly).
-        byte_offsets: Option<Vec<u32>>,
-        /// Raw literal bytes (padded `+32B`).
-        payload: Vec<u8>,
-    },
 }

@@ -116,18 +116,6 @@ pub(crate) trait RowSource<'a> {
         }
         (row_out_offsets, running_offset as usize)
     }
-
-    /// True iff every byte across all valid (non-null) rows is ASCII (`<= 0x7F`).
-    /// Empty and all-`NULL` inputs are vacuously `true`.
-    fn all_ascii(&self) -> bool {
-        if self.null_count() == self.len() {
-            return true;
-        }
-        if !self.has_nulls() {
-            return (0..self.len()).all(|i| self.row(i).is_ascii());
-        }
-        (0..self.len()).all(|i| self.row_opt(i).is_none_or(<[u8]>::is_ascii))
-    }
 }
 
 impl<'a> RowSource<'a> for &[&'a [u8]] {
@@ -251,11 +239,6 @@ impl<'a> SliceRows<'a> {
             total_raw_bytes: narrow(total_bytes),
         })
     }
-
-    #[inline]
-    pub(crate) fn take_validity(self) -> (Option<Vec<u8>>, u32) {
-        (self.validity, self.null_count)
-    }
 }
 
 impl<'a> RowSource<'a> for SliceRows<'a> {
@@ -369,11 +352,6 @@ impl<'a, O: ColumnOffset> FlatRows<'a, O> {
             total_raw_bytes: narrow(total_bytes),
         })
     }
-
-    #[inline]
-    pub(crate) fn take_validity(self) -> (Option<Vec<u8>>, u32) {
-        (self.validity, self.null_count)
-    }
 }
 
 impl<'a, O: ColumnOffset> RowSource<'a> for FlatRows<'a, O> {
@@ -390,24 +368,6 @@ impl<'a, O: ColumnOffset> RowSource<'a> for FlatRows<'a, O> {
     #[inline(always)]
     fn null_count(&self) -> usize {
         self.null_count as usize
-    }
-
-    #[inline]
-    fn all_ascii(&self) -> bool {
-        let len = self.len();
-        if len == 0 || self.null_count as usize == len {
-            return true;
-        }
-        if !self.has_nulls() {
-            let start = self.byte_offsets[0]
-                .to_usize_checked()
-                .expect("FlatRows::new_at validated every offset");
-            let end = self.byte_offsets[len]
-                .to_usize_checked()
-                .expect("FlatRows::new_at validated every offset");
-            return self.data[start..end].is_ascii();
-        }
-        (0..len).all(|i| self.row_opt(i).is_none_or(<[u8]>::is_ascii))
     }
 
     #[inline(always)]
@@ -590,11 +550,6 @@ impl<'a> ViewRows<'a> {
             null_count,
             total_raw_bytes: narrow(total_bytes),
         })
-    }
-
-    #[inline]
-    pub(crate) fn take_validity(self) -> (Option<Vec<u8>>, u32) {
-        (self.validity, self.null_count)
     }
 }
 
