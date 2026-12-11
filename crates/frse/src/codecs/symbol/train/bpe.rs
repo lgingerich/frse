@@ -6,6 +6,10 @@ use super::super::{PHRASE_LEN_MAX, SYMBOLS_MAX};
 use crate::util::bytes::{FIBONACCI_HASH_MULTIPLIER, fnv64_parts};
 use crate::util::{f64_to_usize, narrow, u64_to_usize};
 
+/// Empty-slot sentinel for [`PairSlot::key`] and [`MergeSlot::key`].
+const PAIR_EMPTY: u32 = u32::MAX;
+/// Initial L1d-resident merge-table slot count (`2048` slots = `16 KiB`).
+const MERGE_TABLE_INIT_SIZE: usize = 2_048;
 /// Pair-table slot count for `U8` training (`32_768` slots, L2-friendly).
 const PAIR_TABLE_SIZE_U8: usize = 32_768;
 /// Pair-table slot count for `U12` training (`131_072` slots).
@@ -13,6 +17,7 @@ const PAIR_TABLE_SIZE_U12: usize = 131_072;
 /// Linear-probe steps before a pair is left uncounted for this round. Pair counts only rank
 /// merge candidates, so a dropped pair costs at most one missed merge, never correctness.
 const PAIR_TABLE_PROBES_MAX: usize = 12;
+const _: () = assert!(MERGE_TABLE_INIT_SIZE.is_power_of_two());
 const _: () = assert!(PAIR_TABLE_SIZE_U8.is_power_of_two());
 const _: () = assert!(PAIR_TABLE_SIZE_U12.is_power_of_two());
 const _: () = assert!(PAIR_TABLE_SIZE_U8 <= PAIR_TABLE_SIZE_U12);
@@ -25,6 +30,7 @@ const DEDUP_CAPACITY: usize = 2 * POOL_CAP;
 /// Row separator in the flat in-place token stream (disjoint from all symbol IDs `< POOL_CAP`).
 const TOKEN_SENTINEL: u16 = u16::MAX;
 const _: () = assert!(POOL_CAP < TOKEN_SENTINEL as usize);
+const _: () = assert!(POOL_CAP.is_multiple_of(64));
 const _: () = assert!(DEDUP_CAPACITY.is_power_of_two());
 
 /// Training sample bytes budgeted per target dictionary slot (`64 * K`: `16 KiB` for `U8`, up to
@@ -239,6 +245,37 @@ impl FlatPhraseSet {
     }
 }
 
+/// Packed AoS pair-frequency hash slot (`8` bytes).
+#[derive(Debug, Clone, Copy)]
+struct PairSlot {
+    key: u32,
+    count: u32,
+}
+
+impl PairSlot {
+    const EMPTY: Self = Self {
+        key: PAIR_EMPTY,
+        count: 0,
+    };
+}
+
+/// Packed L1d-resident merge-lookup hash slot (`8` bytes).
+#[derive(Debug, Clone, Copy)]
+struct MergeSlot {
+    key: u32,
+    id: u16,
+}
+
+impl MergeSlot {
+    const EMPTY: Self = Self {
+        key: PAIR_EMPTY,
+        id: TOKEN_SENTINEL,
+    };
+}
+
+const _: () = assert!(size_of::<PairSlot>() == 8);
+const _: () = assert!(size_of::<MergeSlot>() == 8);
+
 /// Reusable BPE training workspace owned by [`super::EncodeScratch`].
 #[derive(Debug)]
 pub(crate) struct BpeWorkspace {
@@ -246,18 +283,31 @@ pub(crate) struct BpeWorkspace {
     index_build: IndexBuildScratch,
     pub(super) loaded: LoadedCandidate,
     pub(super) loaded_single: [u16; 256],
-    pair_keys: Vec<u32>,
-    pair_counts: Vec<u32>,
-    /// Merged symbol ID for pairs selected in the current BPE round (`TOKEN_SENTINEL` otherwise).
-    pair_merge_id: Vec<u16>,
-    /// Occupied `pair_keys` slot indices, so `clear_pair_table` touches only those.
+    pair_slots: Vec<PairSlot>,
+    /// Occupied `pair_slots` indices while sparse (`!pair_table_dense`), so `clear_pair_table`
+    /// and candidate collection touch only occupied slots.
     pair_touched: Vec<u32>,
-    /// Reusable per-round merge candidate list `(count, pair_slot)`.
-    pair_cands: Vec<(u64, u32)>,
+    /// Switches `clear_pair_table` and candidate collection to sequential scan/fill once
+    /// occupancy reaches `25%` of the active pair table.
+    pair_table_dense: bool,
+    /// Reusable per-round merge candidate list `(count, pair_key)`.
+    pair_cands: Vec<(u32, u32)>,
     pair_mask: u32,
     pair_hash_shift: u32,
+    /// Dedicated L1d-resident open-addressed merge lookup table for the current round.
+    merge_slots: Vec<MergeSlot>,
+    /// Occupied `merge_slots` indices, so `clear_merge_table` touches only those.
+    merge_touched: Vec<u32>,
+    /// Bitset (`POOL_CAP / 64` words = `2 KiB`) marking `first` symbols that participate in at
+    /// least one merge this round, letting `rewrite_token_stream_in_place` skip non-merging
+    /// tokens without touching `merge_slots`.
+    merge_first_bits: Vec<u64>,
+    merge_mask: u32,
+    merge_hash_shift: u32,
     dedup: FlatPhraseSet,
     pub(super) active: CandidateTable,
+    /// Compact per-symbol byte lengths mirroring `active.spans` during `run_token_bpe`.
+    active_lens: Vec<u8>,
     pub(super) u8_stash: CandidateTable,
     /// Flat in-place token stream with [`TOKEN_SENTINEL`] row separators.
     token_buffer: Vec<u16>,
@@ -275,15 +325,20 @@ impl BpeWorkspace {
             index_build: IndexBuildScratch::new(),
             loaded: LoadedCandidate::None,
             loaded_single: [u16::MAX; 256],
-            pair_keys: vec![u32::MAX; PAIR_TABLE_SIZE_U8],
-            pair_counts: vec![0u32; PAIR_TABLE_SIZE_U8],
-            pair_merge_id: vec![TOKEN_SENTINEL; PAIR_TABLE_SIZE_U8],
+            pair_slots: vec![PairSlot::EMPTY; PAIR_TABLE_SIZE_U8],
             pair_touched: Vec::with_capacity(POOL_CAP),
+            pair_table_dense: false,
             pair_cands: Vec::with_capacity(POOL_CAP),
             pair_mask: narrow(PAIR_TABLE_SIZE_U8 - 1),
             pair_hash_shift: u32::BITS - PAIR_TABLE_SIZE_U8.trailing_zeros(),
+            merge_slots: vec![MergeSlot::EMPTY; MERGE_TABLE_INIT_SIZE],
+            merge_touched: Vec::with_capacity(512),
+            merge_first_bits: vec![0u64; POOL_CAP / 64],
+            merge_mask: narrow(MERGE_TABLE_INIT_SIZE - 1),
+            merge_hash_shift: u32::BITS - MERGE_TABLE_INIT_SIZE.trailing_zeros(),
             dedup: FlatPhraseSet::new(DEDUP_CAPACITY),
             active: CandidateTable::with_capacity(POOL_CAP * 8, POOL_CAP),
+            active_lens: Vec::with_capacity(POOL_CAP),
             u8_stash: CandidateTable::with_capacity(256 * usize::from(PHRASE_LEN_MAX), 256),
             token_buffer: Vec::with_capacity(BYTES_PER_SLOT * 256),
             symbol_counts: Vec::with_capacity(POOL_CAP),
@@ -340,13 +395,17 @@ impl BpeWorkspace {
     }
 
     fn clear_pair_table(&mut self) {
-        for &slot in &self.pair_touched {
-            let slot_index = slot as usize;
-            self.pair_keys[slot_index] = u32::MAX;
-            self.pair_counts[slot_index] = 0;
-            self.pair_merge_id[slot_index] = TOKEN_SENTINEL;
+        if self.pair_table_dense {
+            let table_len = self.pair_mask as usize + 1;
+            self.pair_slots[..table_len].fill(PairSlot::EMPTY);
+            self.pair_touched.clear();
+            self.pair_table_dense = false;
+        } else {
+            for &slot in &self.pair_touched {
+                self.pair_slots[slot as usize] = PairSlot::EMPTY;
+            }
+            self.pair_touched.clear();
         }
-        self.pair_touched.clear();
     }
 
     fn prepare_pair_table(&mut self, is_u12: bool) {
@@ -356,13 +415,37 @@ impl BpeWorkspace {
         } else {
             PAIR_TABLE_SIZE_U8
         };
-        if self.pair_keys.len() < target_size {
-            self.pair_keys.resize(target_size, u32::MAX);
-            self.pair_counts.resize(target_size, 0);
-            self.pair_merge_id.resize(target_size, TOKEN_SENTINEL);
+        if self.pair_slots.len() < target_size {
+            self.pair_slots.resize(target_size, PairSlot::EMPTY);
         }
         self.pair_mask = narrow(target_size - 1);
         self.pair_hash_shift = u32::BITS - target_size.trailing_zeros();
+    }
+
+    fn clear_merge_table(&mut self) {
+        for &slot in &self.merge_touched {
+            let entry = &mut self.merge_slots[slot as usize];
+            let first = (entry.key >> 16) as usize;
+            self.merge_first_bits[first >> 6] = 0;
+            *entry = MergeSlot::EMPTY;
+        }
+        self.merge_touched.clear();
+    }
+
+    fn prepare_merge_table(&mut self, add_budget: usize, cand_count: usize) {
+        self.clear_merge_table();
+        // Size to >= 4x `add_budget` and >= 2x `cand_count` (power of two, min 64) so load factor
+        // stays <= 50% (typically <= 25%) and linear probing always terminates cleanly.
+        let target_size = add_budget
+            .saturating_mul(4)
+            .max(cand_count.saturating_mul(2))
+            .max(64)
+            .next_power_of_two();
+        if self.merge_slots.len() < target_size {
+            self.merge_slots.resize(target_size, MergeSlot::EMPTY);
+        }
+        self.merge_mask = narrow(target_size - 1);
+        self.merge_hash_shift = u32::BITS - target_size.trailing_zeros();
     }
 
     fn reset_round_tables(&mut self, symbol_count: usize) {
@@ -390,15 +473,20 @@ impl BpeWorkspace {
             >> self.pair_hash_shift) as usize
             & mask;
         for _ in 0..PAIR_TABLE_PROBES_MAX {
-            let existing_key = self.pair_keys[slot_index];
-            if existing_key == pair_key {
-                self.pair_counts[slot_index] += 1;
+            let slot = &mut self.pair_slots[slot_index];
+            if slot.key == pair_key {
+                slot.count += 1;
                 return;
             }
-            if existing_key == u32::MAX {
-                self.pair_keys[slot_index] = pair_key;
-                self.pair_counts[slot_index] = 1;
-                self.pair_touched.push(narrow(slot_index));
+            if slot.key == PAIR_EMPTY {
+                slot.key = pair_key;
+                slot.count = 1;
+                if !self.pair_table_dense {
+                    self.pair_touched.push(narrow(slot_index));
+                    if self.pair_touched.len() >= (mask + 1) / 4 {
+                        self.pair_table_dense = true;
+                    }
+                }
                 return;
             }
             slot_index = (slot_index + 1) & mask;
@@ -406,23 +494,46 @@ impl BpeWorkspace {
     }
 
     #[inline(always)]
+    fn insert_pair_merge(&mut self, pair_key: u32, new_id: u16) {
+        let first = (pair_key >> 16) as usize;
+        self.merge_first_bits[first >> 6] |= 1u64 << (first & 63);
+        let mask = self.merge_mask as usize;
+        let mut slot_index = (pair_key.wrapping_mul(FIBONACCI_HASH_MULTIPLIER)
+            >> self.merge_hash_shift) as usize
+            & mask;
+        loop {
+            let slot = &mut self.merge_slots[slot_index];
+            if slot.key == PAIR_EMPTY {
+                slot.key = pair_key;
+                slot.id = new_id;
+                self.merge_touched.push(narrow(slot_index));
+                return;
+            }
+            assert_ne!(
+                slot.key, pair_key,
+                "each selected pair key is materialized at most once per round"
+            );
+            slot_index = (slot_index + 1) & mask;
+        }
+    }
+
+    #[inline(always)]
     fn lookup_pair_merge(&self, first: u16, second: u16) -> u16 {
         let pair_key = (u32::from(first) << 16) | u32::from(second);
-        let mask = self.pair_mask as usize;
+        let mask = self.merge_mask as usize;
         let mut slot_index = (pair_key.wrapping_mul(FIBONACCI_HASH_MULTIPLIER)
-            >> self.pair_hash_shift) as usize
+            >> self.merge_hash_shift) as usize
             & mask;
-        for _ in 0..PAIR_TABLE_PROBES_MAX {
-            let existing_key = self.pair_keys[slot_index];
-            if existing_key == pair_key {
-                return self.pair_merge_id[slot_index];
+        loop {
+            let slot = self.merge_slots[slot_index];
+            if slot.key == pair_key {
+                return slot.id;
             }
-            if existing_key == u32::MAX {
+            if slot.key == PAIR_EMPTY {
                 return TOKEN_SENTINEL;
             }
             slot_index = (slot_index + 1) & mask;
         }
-        TOKEN_SENTINEL
     }
 }
 
@@ -523,6 +634,7 @@ fn seed_token_stream(
     distinct_bytes: usize,
 ) {
     bpe.active.clear();
+    bpe.active_lens.clear();
     bpe.dedup.clear();
     let mut single_code = [TOKEN_SENTINEL; 256];
     for byte in 0u8..=u8::MAX {
@@ -535,6 +647,7 @@ fn seed_token_stream(
                 is_new,
                 "single bytes are inserted once in ascending byte order"
             );
+            bpe.active_lens.push(1);
             single_code[usize::from(byte)] = id;
         }
     }
@@ -566,32 +679,30 @@ fn seed_token_stream(
 fn count_active_and_pairs(bpe: &mut BpeWorkspace, stage: &BpeStageParams<'_>) -> usize {
     let token_len = bpe.token_buffer.len();
     let cur_syms = bpe.active.spans.len();
+    assert_eq!(
+        bpe.active_lens.len(),
+        cur_syms,
+        "active_lens stays in sync with active.spans"
+    );
     bpe.reset_round_tables(cur_syms);
 
-    let phrase_len_max = usize::from(PHRASE_LEN_MAX);
-    let mut i = 0usize;
-    while i + 1 < token_len {
-        let first = bpe.token_buffer[i];
-        if first == TOKEN_SENTINEL {
-            i += 1;
+    let phrase_len_max = u16::from(PHRASE_LEN_MAX);
+    let mut prev = TOKEN_SENTINEL;
+    let mut prev_len = 0u8;
+    for i in 0..token_len {
+        let tok = bpe.token_buffer[i];
+        if tok == TOKEN_SENTINEL {
+            prev = TOKEN_SENTINEL;
             continue;
         }
-        bpe.symbol_counts[usize::from(first)] += 1;
-        let second = bpe.token_buffer[i + 1];
-        if second == TOKEN_SENTINEL {
-            i += 2;
-            continue;
+        let tok_idx = usize::from(tok);
+        bpe.symbol_counts[tok_idx] += 1;
+        let tok_len = bpe.active_lens[tok_idx];
+        if prev != TOKEN_SENTINEL && u16::from(prev_len) + u16::from(tok_len) <= phrase_len_max {
+            bpe.inc_pair(prev, tok);
         }
-        let merged_len = bpe.active.spans[usize::from(first)].len()
-            + bpe.active.spans[usize::from(second)].len();
-        if merged_len <= phrase_len_max {
-            bpe.inc_pair(first, second);
-        }
-        i += 1;
-    }
-    if bpe.token_buffer[token_len - 1] != TOKEN_SENTINEL {
-        let last = bpe.token_buffer[token_len - 1];
-        bpe.symbol_counts[usize::from(last)] += 1;
+        prev = tok;
+        prev_len = tok_len;
     }
 
     let distinct_bytes = usize::from(stage.distinct_bytes);
@@ -601,7 +712,7 @@ fn count_active_and_pairs(bpe: &mut BpeWorkspace, stage: &BpeStageParams<'_>) ->
         if count > 0
             && multi_byte_net_gain(
                 count,
-                bpe.active.spans[id].len(),
+                usize::from(bpe.active_lens[id]),
                 stage.train_scale,
                 stage.is_u12,
             )
@@ -622,32 +733,55 @@ fn select_and_materialize_merges(
     train_scale: f64,
 ) -> usize {
     let scale_extra = (train_scale - 1.0).max(0.0);
-    bpe.pair_cands.clear();
-    for &slot in &bpe.pair_touched {
-        let cnt = bpe.pair_counts[slot as usize];
-        if cnt < 2 {
-            continue;
+    // Exact integer lower bound on `cnt` required to pass `expected * code_bytes > 1 + 2 = 3.0`
+    // (the minimum possible merged length `2`). Because `code_bytes >= 1.0` and `scale_extra >= 0`,
+    // `cnt = 4` always passes (`expected >= 4.0 > 3.0`), so `min_cnt_len2` is in `2..=4`.
+    let mut min_cnt_len2: u32 = 2;
+    while min_cnt_len2 < 4 {
+        let c = f64::from(min_cnt_len2);
+        let expected = c + (c - TRAIN_HIT_DISCOUNT) * scale_extra;
+        if expected * code_bytes <= 3.0 {
+            min_cnt_len2 += 1;
+        } else {
+            break;
         }
-        let key = bpe.pair_keys[slot as usize];
+    }
+
+    bpe.pair_cands.clear();
+    let active_lens = &bpe.active_lens;
+    let pair_cands = &mut bpe.pair_cands;
+    let mut consider = |slot: PairSlot| {
+        let cnt = slot.count;
+        if cnt < min_cnt_len2 {
+            return;
+        }
+        let key = slot.key;
         let first = (key >> 16) as usize;
         let second = (key & 0xFFFF) as usize;
-        let merged_len = bpe.active.spans[first].len() + bpe.active.spans[second].len();
+        let merged_len = usize::from(active_lens[first]) + usize::from(active_lens[second]);
         let expected =
             f64::from(cnt) + (f64::from(cnt) - TRAIN_HIT_DISCOUNT).max(0.0) * scale_extra;
         if expected * code_bytes <= (1 + merged_len) as f64 {
-            continue;
+            return;
         }
-        bpe.pair_cands.push((u64::from(cnt), slot));
+        pair_cands.push((cnt, key));
+    };
+    if bpe.pair_table_dense {
+        let table_len = bpe.pair_mask as usize + 1;
+        for &slot in &bpe.pair_slots[..table_len] {
+            // `PairSlot::EMPTY` has `count == 0 < min_cnt_len2`, so `consider` skips it in one check.
+            consider(slot);
+        }
+    } else {
+        for &slot_idx in &bpe.pair_touched {
+            consider(bpe.pair_slots[slot_idx as usize]);
+        }
     }
     if bpe.pair_cands.is_empty() {
         return 0;
     }
 
-    let pair_keys = &bpe.pair_keys;
-    let cmp_cands = |a: &(u64, u32), b: &(u64, u32)| {
-        b.0.cmp(&a.0)
-            .then_with(|| pair_keys[a.1 as usize].cmp(&pair_keys[b.1 as usize]))
-    };
+    let cmp_cands = |a: &(u32, u32), b: &(u32, u32)| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1));
     let select_cap = add_budget.saturating_mul(2);
     if bpe.pair_cands.len() > select_cap {
         bpe.pair_cands.select_nth_unstable_by(select_cap, cmp_cands);
@@ -659,14 +793,14 @@ fn select_and_materialize_merges(
 }
 
 fn materialize_pair_merges(bpe: &mut BpeWorkspace, add_budget: usize) -> usize {
+    bpe.prepare_merge_table(add_budget, bpe.pair_cands.len());
     let mut added = 0usize;
     let mut tmp = [0u8; PHRASE_LEN_MAX as usize];
     for cand_idx in 0..bpe.pair_cands.len() {
         if added >= add_budget || bpe.active.spans.len() >= POOL_CAP {
             break;
         }
-        let slot = bpe.pair_cands[cand_idx].1 as usize;
-        let key = bpe.pair_keys[slot];
+        let key = bpe.pair_cands[cand_idx].1;
         let first = (key >> 16) as usize;
         let second = (key & 0xFFFF) as usize;
         let first_span = bpe.active.spans[first];
@@ -680,8 +814,9 @@ fn materialize_pair_merges(bpe: &mut BpeWorkspace, add_budget: usize) -> usize {
         let (new_id, is_new) =
             bpe.dedup
                 .insert_or_get(hash, &[phrase], merged_len, &mut bpe.active);
-        bpe.pair_merge_id[slot] = new_id;
+        bpe.insert_pair_merge(key, new_id);
         if is_new {
+            bpe.active_lens.push(narrow(merged_len));
             added += 1;
         }
     }
@@ -696,7 +831,10 @@ fn rewrite_token_stream_in_place(bpe: &mut BpeWorkspace) {
     let mut write = 0usize;
     while read < token_len {
         let first = bpe.token_buffer[read];
-        if first != TOKEN_SENTINEL && read + 1 < token_len {
+        if first != TOKEN_SENTINEL
+            && read + 1 < token_len
+            && ((bpe.merge_first_bits[usize::from(first >> 6)] >> (first & 63)) & 1) != 0
+        {
             let second = bpe.token_buffer[read + 1];
             if second != TOKEN_SENTINEL {
                 let merged_id = bpe.lookup_pair_merge(first, second);
