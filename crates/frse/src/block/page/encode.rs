@@ -1152,4 +1152,42 @@ mod tests {
             hex_est.estimated_bytes()
         );
     }
+
+    #[test]
+    fn frse_encoder_estimate_tracks_best_level_urls() {
+        // Large high-vocabulary URLs (~350 KiB) under CompressionLevel::Best -> estimate tracks
+        // full-config encode closely without artificial probe-limit handicapping.
+        let mut best_encoder = FrseEncoder::with_config(
+            CodecConfig::default()
+                .with_compression_level(crate::CompressionLevel::Best)
+                .with_whole_dictionary(false),
+        );
+        let urls: Vec<Vec<u8>> = (0..4096usize)
+            .map(|i| {
+                format!(
+                    "https://shop-{:02}.example.com/v2/catalog/item-{:03}/review/{:04x}?ref=campaign-{:02}",
+                    i % 19,
+                    (i * 7) % 311,
+                    (i * 31) & 0xffff,
+                    (i * 13) % 43
+                )
+                .into_bytes()
+            })
+            .collect();
+        let url_slices: Vec<&[u8]> = urls.iter().map(Vec::as_slice).collect();
+        let url_est = best_encoder
+            .estimate(EncodeInput::slices(&url_slices))
+            .expect("url est");
+        let url_buf = best_encoder
+            .encode(EncodeInput::slices(&url_slices))
+            .expect("url enc");
+        let url_actual = url_buf.compressed_bytes() as u64;
+        assert!(
+            url_est.estimated_bytes().abs_diff(url_actual) * 100 <= url_actual * 15,
+            "url estimate {} ({:?}/{:?}) should be within 15% of actual {url_actual}",
+            url_est.estimated_bytes(),
+            url_est.anchor_mode(),
+            url_est.residual_mode()
+        );
+    }
 }

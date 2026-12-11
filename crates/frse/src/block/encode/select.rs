@@ -296,6 +296,29 @@ fn prefilter_whole_dictionary(
     )
 }
 
+fn full_eval_window<'a>(sample: &'a AnchorSample<'a>) -> EvalWindow<'a> {
+    EvalWindow {
+        slots: &sample.sample_slots,
+        valid: &sample.radix.rows,
+    }
+}
+
+fn build_anchor_candidates<'a>(
+    sample: &AnchorSample<'a>,
+    config: &CodecConfig,
+    whole_dictionary: Option<WholeDictionaryPrefilter>,
+    mine_slice: &[&'a [u8]],
+) -> AnchorCandidates<'a> {
+    let allow_prefix = config.allow_prefix_framing();
+    AnchorCandidates {
+        whole_dictionary,
+        stride8: allow_prefix && select_anchor_mode_stride8_viable(sample),
+        prefix_dictionary: allow_prefix
+            .then(|| mine_frequent_prefixes(mine_slice, sample.valid_count(), sample.row_count()))
+            .flatten(),
+    }
+}
+
 fn select_or_estimate_anchor_mode<'a>(
     sample: &AnchorSample<'a>,
     config: &CodecConfig,
@@ -328,49 +351,49 @@ fn select_or_estimate_anchor_mode<'a>(
         }
     };
 
-    let allow_prefix = config.allow_prefix_framing();
     let holdout = (sample.chunk_count >= HOLDOUT_CHUNKS_MIN
         && sample_valid_len >= HOLDOUT_ROWS_MIN)
-        .then(|| split_holdout_chunks(&sample.sample_slots))
+        .then(|| split_holdout_chunks(&sample.sample_slots, !want_estimate))
         .filter(|h| !h.eval_valid.is_empty());
     let fallback_eval;
-    let (mine_slice, eval_window) = match &holdout {
-        Some(h) => (
+    let (mine_slice, eval_window) = if let Some(h) = &holdout {
+        (
             h.mine_rows.as_slice(),
             EvalWindow {
                 slots: &h.eval_slots,
                 valid: &h.eval_valid,
             },
-        ),
-        None => {
-            fallback_eval = cap_eval_slots(&sample.sample_slots);
-            (
-                sample.radix.rows.as_slice(),
-                EvalWindow {
-                    slots: fallback_eval.0,
-                    valid: &fallback_eval.1,
-                },
-            )
-        }
+        )
+    } else if want_estimate {
+        (sample.radix.rows.as_slice(), full_eval_window(sample))
+    } else {
+        fallback_eval = cap_eval_slots(&sample.sample_slots);
+        (
+            sample.radix.rows.as_slice(),
+            EvalWindow {
+                slots: fallback_eval.0,
+                valid: &fallback_eval.1,
+            },
+        )
     };
-    let candidates = AnchorCandidates {
-        whole_dictionary: whole_dictionary_candidate,
-        stride8: allow_prefix && select_anchor_mode_stride8_viable(sample),
-        prefix_dictionary: allow_prefix
-            .then(|| mine_frequent_prefixes(mine_slice, sample.valid_count(), row_count))
-            .flatten(),
-    };
+    let candidates =
+        build_anchor_candidates(sample, config, whole_dictionary_candidate, mine_slice);
     if !candidates.any() && !want_estimate {
         return (
             AnchorChoice::Framed(FramedChoice::Direct(None)),
             empty_estimate,
         );
     }
+    let (eval_window, use_holdout) = if want_estimate && !candidates.any() {
+        (full_eval_window(sample), false)
+    } else {
+        (eval_window, holdout.is_some())
+    };
     select_anchor_mode_evaluate(
         sample,
         config,
         eval_window,
-        EvalMode::new(want_estimate, holdout.is_some()),
+        EvalMode::new(want_estimate, use_holdout),
         candidates,
         scratch,
     )
@@ -383,19 +406,19 @@ fn estimate_whole_dictionary_fast_path(
     scratch: &mut EncodeScratch,
 ) -> ModeEstimate {
     let row_count = sample.row_count();
-    let (eval_slots, eval_valid) = cap_eval_slots(&sample.sample_slots);
+    let eval_slots = &sample.sample_slots;
+    let eval_valid = &sample.radix.rows;
     let eval_scale = (sample.valid_count() as f64) / (eval_valid.len().max(1) as f64);
-    let probe_config = config.with_probe_limits(1024, 3);
     let context = MdlProbeContext {
         sample,
         eval_slots,
-        eval_slice: &eval_valid,
+        eval_slice: eval_valid,
         row_count: narrow(row_count),
         eval_scale,
         row_lens_wire: 0,
         full_block_eval: false,
         small_block: sample.estimated_total_raw_bytes() < SMALL_BLOCK_BYTES_MAX,
-        config: &probe_config,
+        config,
     };
     let wd_wire = estimate_whole_dictionary_wire(&context, prefilter, usize::MAX, false, scratch);
     ModeEstimate {
@@ -497,11 +520,6 @@ fn select_anchor_mode_evaluate<'a>(
     let eval_scale = (sample.valid_count() as f64) / (eval.valid.len() as f64);
     let full_block_eval =
         !small_block && !use_holdout && !sample.has_nulls() && eval.valid.len() == row_count;
-    let probe_config = if full_block_eval {
-        *config
-    } else {
-        config.with_probe_limits(1024, 3)
-    };
     let row_lens_wire =
         wire_cost::estimate_indexed_packed_u32_slice_scaled(&sample.slot_lens, row_count);
     let context = MdlProbeContext {
@@ -513,7 +531,7 @@ fn select_anchor_mode_evaluate<'a>(
         row_lens_wire: row_lens_wire as u64,
         full_block_eval,
         small_block,
-        config: &probe_config,
+        config,
     };
     // Holdout split is strictly for `PrefixDictionary`; `Direct` always reuses the full
     // `sample.radix` (avoiding redundant re-sampling and small-sample bigram bias).
@@ -1755,15 +1773,26 @@ struct HoldoutSplit<'a> {
 }
 
 /// Split the NULL-aligned sample slots into `CHUNK_ROWS`-row chunks: even chunks mine prefixes
-/// (valid rows only), and up to [`HOLDOUT_EVAL_CHUNKS_MAX`] evenly spaced odd chunks score them
-/// (preserving 8-row `Stride8` group alignment and NULL slots).
-fn split_holdout_chunks<'a>(slots: &[SampleSlot<'a>]) -> HoldoutSplit<'a> {
+/// (valid rows only), and odd chunks score them (preserving 8-row `Stride8` group alignment and
+/// NULL slots). When `cap_eval` is `true` (internal anchor-mode tournament), odd chunks are capped
+/// to [`HOLDOUT_EVAL_CHUNKS_MAX`] / [`HOLDOUT_EVAL_BYTES_MAX`]; when `false` (`estimate()`), all
+/// odd chunks are kept so `U12` symbol probing sees the full holdout half of the `Inspect` sample.
+fn split_holdout_chunks<'a>(slots: &[SampleSlot<'a>], cap_eval: bool) -> HoldoutSplit<'a> {
     let total_chunks = slots.len().div_ceil(CHUNK_ROWS);
     let odd_chunks = total_chunks / 2;
-    let odd_stride = (odd_chunks / HOLDOUT_EVAL_CHUNKS_MAX).max(1);
+    let odd_stride = if cap_eval {
+        (odd_chunks / HOLDOUT_EVAL_CHUNKS_MAX).max(1)
+    } else {
+        1
+    };
     let mut mine_rows = Vec::with_capacity(slots.len() / 2);
-    let mut eval_slots = Vec::with_capacity(6 * HOLDOUT_EVAL_CHUNK_ROWS);
-    let mut eval_valid = Vec::with_capacity(6 * HOLDOUT_EVAL_CHUNK_ROWS);
+    let eval_cap = if cap_eval {
+        6 * HOLDOUT_EVAL_CHUNK_ROWS
+    } else {
+        slots.len() / 2
+    };
+    let mut eval_slots = Vec::with_capacity(eval_cap);
+    let mut eval_valid = Vec::with_capacity(eval_cap);
     let mut eval_bytes = 0usize;
     let mut eval_chunks_taken = 0usize;
     for (chunk_index, chunk) in slots.chunks(CHUNK_ROWS).enumerate() {
@@ -1774,21 +1803,28 @@ fn split_holdout_chunks<'a>(slots: &[SampleSlot<'a>]) -> HoldoutSplit<'a> {
                 }
             }
         } else {
-            let odd_index = chunk_index / 2;
-            if odd_index % odd_stride != 0 || eval_chunks_taken >= HOLDOUT_EVAL_CHUNKS_MAX {
-                continue;
+            if cap_eval {
+                let odd_index = chunk_index / 2;
+                if odd_index % odd_stride != 0 || eval_chunks_taken >= HOLDOUT_EVAL_CHUNKS_MAX {
+                    continue;
+                }
+                if eval_chunks_taken > 0 && eval_bytes >= HOLDOUT_EVAL_BYTES_MAX {
+                    continue;
+                }
             }
-            if eval_chunks_taken > 0 && eval_bytes >= HOLDOUT_EVAL_BYTES_MAX {
-                continue;
-            }
-            let take = if eval_bytes >= HOLDOUT_EVAL_BYTES_SOFT_MAX {
+            let take = if !cap_eval {
+                chunk.len()
+            } else if eval_bytes >= HOLDOUT_EVAL_BYTES_SOFT_MAX {
                 HOLDOUT_EVAL_CHUNK_ROWS_LATE.min(chunk.len())
             } else {
                 HOLDOUT_EVAL_CHUNK_ROWS.min(chunk.len())
             };
             let mut added_in_chunk = 0usize;
             for group in chunk[..take].chunks(STRIDE8_ROWS) {
-                if added_in_chunk >= STRIDE8_ROWS && eval_bytes >= HOLDOUT_EVAL_BYTES_MAX {
+                if cap_eval
+                    && added_in_chunk >= STRIDE8_ROWS
+                    && eval_bytes >= HOLDOUT_EVAL_BYTES_MAX
+                {
                     break;
                 }
                 for &(valid, row) in group {
@@ -2400,7 +2436,7 @@ mod tests {
             assert_eq!(sample.chunk_count as usize, expected_chunks);
             assert_eq!(sample.sampled_slots as usize, expected_chunks * CHUNK_ROWS);
 
-            let holdout = split_holdout_chunks(&sample.sample_slots);
+            let holdout = split_holdout_chunks(&sample.sample_slots, true);
             assert_eq!(holdout.mine_rows.len(), (expected_chunks / 2) * CHUNK_ROWS);
             assert!(
                 holdout.eval_slots.len() <= HOLDOUT_EVAL_CHUNKS_MAX * HOLDOUT_EVAL_CHUNK_ROWS,
