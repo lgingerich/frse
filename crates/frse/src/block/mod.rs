@@ -25,7 +25,10 @@ pub(crate) mod wire_cost;
 use std::sync::Arc;
 
 pub use layout::DecodeOptions;
-pub use page::{FrseBuf, FrsePage, PageDecoder, PageFilter, PagePruner, PageRows, WholeDictView};
+pub use page::{
+    FrseBuf, FrseEncoder, FrsePage, PageDecoder, PageFilter, PagePruner, PageRows, SizeEstimate,
+    WholeDictView,
+};
 
 use radix_residual::{PackedResidual, RadixResidual, SkeletonResidual};
 

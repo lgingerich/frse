@@ -1,9 +1,10 @@
-//! Direct encode-to-wire (`FrseCodec::encode` / `FrseCodec::encode_with`) emitting the
-//! 80-byte directory-indexed `FRSE` (`version = 1`) wire format directly into [`FrseBuf<Vec<u8>>`].
+//! Direct encode-to-wire ([`FrseEncoder`], [`FrseCodec::encode`], [`FrseCodec::encode_with`])
+//! emitting the 80-byte directory-indexed `FRSE` (`version = 1`) wire format directly into
+//! [`FrseBuf<Vec<u8>>`] or a caller-owned `Vec<u8>`.
 
 use std::sync::Arc;
 
-use super::FrseBuf;
+use super::{FrseBuf, FrsePage};
 use crate::block::anchor_view::{
     build_front_coded16_groups, write_flat_anchors_from_offsets,
     write_front_coded_symbol16_anchors, write_front_coded16_from_groups, write_symbol_flat_anchors,
@@ -14,21 +15,22 @@ use crate::block::encode::anchor::{
     encode_stride8_prefix_anchors,
 };
 use crate::block::encode::residual::{
-    FastResidual, ResidualFraming, SymbolChoice, encode_fast_residual,
-    encode_symbol_or_radix64_or_raw, select_symbol_table,
+    FastResidual, ResidualFraming, encode_fast_residual, encode_symbol_or_radix64_or_raw,
+    select_symbol_table,
 };
 use crate::block::encode::select::{
-    AnchorChoice, FramedChoice, TrainedSymbol, WholeDictionaryCandidate, collect_anchor_sample,
-    select_anchor_mode,
+    AnchorChoice, FramedChoice, ModeEstimate, TrainedSymbol, WholeDictionaryCandidate,
+    collect_anchor_sample, estimate_anchor_mode, select_anchor_mode,
 };
 use crate::block::encode::{
     COMPACT_ANCHOR_MIN_BYTES, OwnedRowSource, collect_row_offsets, effective_block_config,
 };
 use crate::block::layout::{
-    BlockHeader, FLAG_ALL_ASCII, FLAG_ALL_NULL, FLAG_ANCHOR_FRONT_CODED, FLAG_ANCHOR_SYMBOL,
-    FLAG_HAS_CHECKSUM, FLAG_HAS_EXCEPTIONS, FLAG_HAS_NULLS, SLOT_ANCHOR_TABLE, SLOT_AUX_IDS,
-    SLOT_EXCEPTIONS, SLOT_RADIX_META, SLOT_RESIDUALS, SLOT_ROW_LENS, SLOT_SYMBOL_TABLE,
-    SLOT_VALIDITY, ValidatedLayout, WireBlockBuilder,
+    BlockHeader, CHECKSUM_BYTES, FLAG_ALL_ASCII, FLAG_ALL_NULL, FLAG_ANCHOR_FRONT_CODED,
+    FLAG_ANCHOR_SYMBOL, FLAG_HAS_CHECKSUM, FLAG_HAS_EXCEPTIONS, FLAG_HAS_NULLS,
+    HEADER_AND_DIR_BYTES, SLOT_ANCHOR_TABLE, SLOT_AUX_IDS, SLOT_EXCEPTIONS, SLOT_RADIX_META,
+    SLOT_RESIDUALS, SLOT_ROW_LENS, SLOT_SYMBOL_TABLE, SLOT_VALIDITY, ValidatedLayout,
+    WireBlockBuilder,
 };
 use crate::block::wire_cost;
 use crate::block::{
@@ -37,20 +39,226 @@ use crate::block::{
 };
 use crate::codecs::mini_block::MiniBlockIds;
 use crate::codecs::radix::RadixSample;
-use crate::codecs::symbol::SymbolEncoder;
+use crate::codecs::symbol::{EncodeScratch, SymbolEncoder};
 use crate::config::CodecConfig;
 use crate::errors::FrseError;
 use crate::util::indexed_packed::{write_indexed_packed_u32, write_indexed_packed_u32_lens};
 use crate::util::input::{FlatRows, OffsetSlice, RowSource, SliceRows, ViewRows};
 use crate::util::wire::PACKED_GROUP_SIZE;
-use crate::util::{narrow, u64_to_usize};
+use crate::util::{narrow, shrink_if_oversized, u64_to_usize};
+
+/// Estimated wire size and winning stage modes returned by [`FrseEncoder::estimate`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SizeEstimate {
+    estimated_bytes: u64,
+    anchor_mode: AnchorMode,
+    residual_mode: ResidualMode,
+}
+
+impl SizeEstimate {
+    /// Estimated total serialized wire size in bytes (including header, directory, optional
+    /// validity bitmap, and optional trailing checksum).
+    #[inline]
+    #[must_use]
+    pub const fn estimated_bytes(&self) -> u64 {
+        self.estimated_bytes
+    }
+
+    /// Winning Stage 1 anchor framing mode selected by the planner.
+    #[inline]
+    #[must_use]
+    pub const fn anchor_mode(&self) -> AnchorMode {
+        self.anchor_mode
+    }
+
+    /// Winning Stage 2 residual coding mode selected by the planner.
+    #[inline]
+    #[must_use]
+    pub const fn residual_mode(&self) -> ResidualMode {
+        self.residual_mode
+    }
+}
+
+/// Reusable stateful FRSE page encoder owning [`CodecConfig`] and internal training/encoding
+/// scratch buffers with zero hidden thread-local storage.
+///
+/// Reuse a single `FrseEncoder` across pages on a worker thread to amortize symbol-trainer
+/// workspace allocation, and use [`Self::encode_into`] to reuse a caller-owned output `Vec<u8>`.
+///
+/// ```
+/// use frse::{EncodeInput, FrseEncoder};
+///
+/// let mut encoder = FrseEncoder::new();
+/// let rows = [b"alpha".as_slice(), b"beta"];
+/// let mut wire = Vec::new();
+/// let page = encoder.encode_into(EncodeInput::slices(&rows), &mut wire)?;
+/// assert_eq!(page.row_count(), 2);
+/// # Ok::<(), frse::FrseError>(())
+/// ```
+#[derive(Debug, Default)]
+pub struct FrseEncoder {
+    config: CodecConfig,
+    scratch: EncodeScratch,
+}
+
+impl FrseEncoder {
+    /// Create a reusable encoder with default [`CodecConfig`].
+    #[inline]
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Create a reusable encoder with explicit [`CodecConfig`].
+    #[inline]
+    #[must_use]
+    pub fn with_config(config: CodecConfig) -> Self {
+        Self {
+            config,
+            scratch: EncodeScratch::default(),
+        }
+    }
+
+    /// Return the active [`CodecConfig`].
+    #[inline]
+    #[must_use]
+    pub const fn config(&self) -> CodecConfig {
+        self.config
+    }
+
+    /// Encode `input` directly into a newly owned, right-sized [`FrseBuf<Vec<u8>>`].
+    ///
+    /// # Errors
+    /// Returns [`FrseError::InvalidInput`] if offsets, views, or validity bounds are invalid, or
+    /// [`FrseError::LimitExceeded`] if block dimensions exceed wire limits.
+    pub fn encode(&mut self, input: EncodeInput<'_>) -> Result<FrseBuf<Vec<u8>>, FrseError> {
+        let mut wire = Vec::new();
+        self.encode_into_vec(input, &mut wire)?;
+        shrink_if_oversized(&mut wire);
+        let layout = ValidatedLayout::parse(&wire)?;
+        Ok(FrseBuf::from_validated(wire, layout))
+    }
+
+    /// Clear `out`, encode `input` directly into `out` without shrinking `out`'s existing
+    /// capacity, and return a zero-copy [`FrsePage`] borrowing `out`.
+    ///
+    /// # Errors
+    /// Returns [`FrseError::InvalidInput`] if offsets, views, or validity bounds are invalid, or
+    /// [`FrseError::LimitExceeded`] if block dimensions exceed wire limits.
+    pub fn encode_into<'a>(
+        &mut self,
+        input: EncodeInput<'_>,
+        out: &'a mut Vec<u8>,
+    ) -> Result<FrsePage<'a>, FrseError> {
+        self.encode_into_vec(input, out)?;
+        let layout = ValidatedLayout::parse(out)?;
+        Ok(FrsePage {
+            bytes: out.as_slice(),
+            layout,
+        })
+    }
+
+    /// Estimate the compressed wire size and winning modes for `input` by running `Inspect + Plan`
+    /// on the full array without emitting payloads.
+    ///
+    /// # Errors
+    /// Returns [`FrseError::InvalidInput`] if offsets, views, or validity bounds are invalid, or
+    /// [`FrseError::LimitExceeded`] if block dimensions exceed wire limits.
+    pub fn estimate(&mut self, input: EncodeInput<'_>) -> Result<SizeEstimate, FrseError> {
+        match input.source {
+            EncodeSource::Slices(rows) => {
+                let rows_source =
+                    SliceRows::new_at(rows, input.validity, input.validity_bit_offset)?;
+                Ok(estimate_source(
+                    &rows_source,
+                    &self.config,
+                    &mut self.scratch,
+                ))
+            }
+            EncodeSource::Offsets { data, byte_offsets } => match byte_offsets {
+                OffsetSlice::I32(offsets) => {
+                    let rows_source =
+                        FlatRows::new_at(data, offsets, input.validity, input.validity_bit_offset)?;
+                    Ok(estimate_source(
+                        &rows_source,
+                        &self.config,
+                        &mut self.scratch,
+                    ))
+                }
+                OffsetSlice::U32(offsets) => {
+                    let rows_source =
+                        FlatRows::new_at(data, offsets, input.validity, input.validity_bit_offset)?;
+                    Ok(estimate_source(
+                        &rows_source,
+                        &self.config,
+                        &mut self.scratch,
+                    ))
+                }
+                OffsetSlice::I64(offsets) => {
+                    let rows_source =
+                        FlatRows::new_at(data, offsets, input.validity, input.validity_bit_offset)?;
+                    Ok(estimate_source(
+                        &rows_source,
+                        &self.config,
+                        &mut self.scratch,
+                    ))
+                }
+            },
+            EncodeSource::Views { views, buffers } => {
+                let rows_source =
+                    ViewRows::new_at(views, buffers, input.validity, input.validity_bit_offset)?;
+                Ok(estimate_source(
+                    &rows_source,
+                    &self.config,
+                    &mut self.scratch,
+                ))
+            }
+        }
+    }
+
+    fn encode_into_vec(
+        &mut self,
+        input: EncodeInput<'_>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), FrseError> {
+        match input.source {
+            EncodeSource::Slices(rows) => {
+                let rows_source =
+                    SliceRows::new_at(rows, input.validity, input.validity_bit_offset)?;
+                encode_source_into(rows_source, &self.config, &mut self.scratch, out)
+            }
+            EncodeSource::Offsets { data, byte_offsets } => match byte_offsets {
+                OffsetSlice::I32(offsets) => {
+                    let rows_source =
+                        FlatRows::new_at(data, offsets, input.validity, input.validity_bit_offset)?;
+                    encode_source_into(rows_source, &self.config, &mut self.scratch, out)
+                }
+                OffsetSlice::U32(offsets) => {
+                    let rows_source =
+                        FlatRows::new_at(data, offsets, input.validity, input.validity_bit_offset)?;
+                    encode_source_into(rows_source, &self.config, &mut self.scratch, out)
+                }
+                OffsetSlice::I64(offsets) => {
+                    let rows_source =
+                        FlatRows::new_at(data, offsets, input.validity, input.validity_bit_offset)?;
+                    encode_source_into(rows_source, &self.config, &mut self.scratch, out)
+                }
+            },
+            EncodeSource::Views { views, buffers } => {
+                let rows_source =
+                    ViewRows::new_at(views, buffers, input.validity, input.validity_bit_offset)?;
+                encode_source_into(rows_source, &self.config, &mut self.scratch, out)
+            }
+        }
+    }
+}
 
 impl FrseCodec {
     /// Encode a non-nullable slice of string rows using this codec's configuration into a
     /// zero-copy [`FrseBuf<Vec<u8>>`].
     ///
     /// For nullable inputs, flat-buffer offset arrays, or 16-byte German-string views, use
-    /// [`Self::encode_with`].
+    /// [`Self::encode_with`]. For reusable scratch across many pages, use [`FrseEncoder`].
     ///
     /// # Errors
     /// Returns [`FrseError::LimitExceeded`] if `rows.len()` exceeds
@@ -63,6 +271,8 @@ impl FrseCodec {
     /// Encode `input` (slices, flat offset buffer, or 16-byte German-string views, with optional
     /// SQL `NULL` validity bitmap) directly into a zero-copy [`FrseBuf<Vec<u8>>`].
     ///
+    /// Stateless convenience wrapper over [`FrseEncoder::with_config`].
+    ///
     /// # Errors
     /// Returns [`FrseError::InvalidInput`] if offsets are negative, non-monotonic, or out of
     /// bounds of `data`, if any valid out-of-line view references an out-of-bounds buffer or range,
@@ -71,45 +281,64 @@ impl FrseCodec {
     /// [`BLOCK_ROWS_MAX`](crate::BLOCK_ROWS_MAX) or
     /// [`BLOCK_UNCOMPRESSED_BYTES_MAX`](crate::BLOCK_UNCOMPRESSED_BYTES_MAX).
     pub fn encode_with(&self, input: EncodeInput<'_>) -> Result<FrseBuf<Vec<u8>>, FrseError> {
-        match input.source {
-            EncodeSource::Slices(rows) => {
-                let rows_source =
-                    SliceRows::new_at(rows, input.validity, input.validity_bit_offset)?;
-                encode_source_to_buf(rows_source, &self.config)
-            }
-            EncodeSource::Offsets { data, byte_offsets } => match byte_offsets {
-                OffsetSlice::I32(offsets) => {
-                    let rows_source =
-                        FlatRows::new_at(data, offsets, input.validity, input.validity_bit_offset)?;
-                    encode_source_to_buf(rows_source, &self.config)
-                }
-                OffsetSlice::U32(offsets) => {
-                    let rows_source =
-                        FlatRows::new_at(data, offsets, input.validity, input.validity_bit_offset)?;
-                    encode_source_to_buf(rows_source, &self.config)
-                }
-                OffsetSlice::I64(offsets) => {
-                    let rows_source =
-                        FlatRows::new_at(data, offsets, input.validity, input.validity_bit_offset)?;
-                    encode_source_to_buf(rows_source, &self.config)
-                }
-            },
-            EncodeSource::Views { views, buffers } => {
-                let rows_source =
-                    ViewRows::new_at(views, buffers, input.validity, input.validity_bit_offset)?;
-                encode_source_to_buf(rows_source, &self.config)
-            }
-        }
+        FrseEncoder::with_config(self.config).encode(input)
     }
 }
 
-fn encode_source_to_buf<'a, R: OwnedRowSource<'a>>(
+fn estimate_source<'a, R: RowSource<'a>>(
+    rows: &R,
+    config: &CodecConfig,
+    scratch: &mut EncodeScratch,
+) -> SizeEstimate {
+    let row_count = rows.len();
+    let null_count = rows.null_count();
+    let checksum_bytes = if config.checksum() {
+        CHECKSUM_BYTES as u64
+    } else {
+        0
+    };
+    let validity_bytes = if config.store_validity() && null_count > 0 && null_count < row_count {
+        row_count.div_ceil(8) as u64
+    } else {
+        0
+    };
+    let framing_overhead = HEADER_AND_DIR_BYTES as u64 + validity_bytes + checksum_bytes;
+    if null_count == row_count {
+        let row_lens_bytes = if row_count > 0 {
+            wire_cost::estimate_indexed_packed_u32_range(row_count, 0..=0) as u64
+        } else {
+            0
+        };
+        return SizeEstimate {
+            estimated_bytes: framing_overhead + row_lens_bytes,
+            anchor_mode: AnchorMode::Direct,
+            residual_mode: ResidualMode::Empty,
+        };
+    }
+
+    let sample = collect_anchor_sample(rows);
+    let effective_config = effective_block_config(config, sample.estimated_total_raw_bytes());
+    let ModeEstimate {
+        body_wire_bytes,
+        anchor_mode,
+        residual_mode,
+    } = estimate_anchor_mode(&sample, &effective_config, scratch);
+    SizeEstimate {
+        estimated_bytes: framing_overhead + body_wire_bytes,
+        anchor_mode,
+        residual_mode,
+    }
+}
+
+fn encode_source_into<'a, R: OwnedRowSource<'a>>(
     rows: R,
     config: &CodecConfig,
-) -> Result<FrseBuf<Vec<u8>>, FrseError> {
+    scratch: &mut EncodeScratch,
+    out: &mut Vec<u8>,
+) -> Result<(), FrseError> {
     let row_count = rows.len();
     if rows.null_count() == row_count {
-        return finish_zero_payload_buf(rows, config);
+        return finish_zero_payload_into(rows, config, out);
     }
 
     let sample = collect_anchor_sample(&rows);
@@ -118,10 +347,11 @@ fn encode_source_to_buf<'a, R: OwnedRowSource<'a>>(
         &sample,
         &effective_config,
         WholeDictionaryCandidate::Included,
+        scratch,
     ) {
         AnchorChoice::WholeDictionary { fallback } => {
-            match encode_whole_dictionary_buf(rows, &effective_config) {
-                Ok(buf) => return buf,
+            match encode_whole_dictionary_into(rows, &effective_config, scratch, out) {
+                Ok(res) => return res,
                 Err(rows) => {
                     let framed = match fallback {
                         Some(framed) => framed,
@@ -129,6 +359,7 @@ fn encode_source_to_buf<'a, R: OwnedRowSource<'a>>(
                             &sample,
                             &effective_config,
                             WholeDictionaryCandidate::Excluded,
+                            scratch,
                         ) {
                             AnchorChoice::Framed(framed) => framed,
                             AnchorChoice::WholeDictionary { .. } => {
@@ -145,22 +376,35 @@ fn encode_source_to_buf<'a, R: OwnedRowSource<'a>>(
 
     match choice {
         FramedChoice::Stride8Prefix(trained_symbol) => {
-            encode_stride8_prefix_buf(rows, &effective_config, trained_symbol)
+            encode_stride8_prefix_into(rows, &effective_config, trained_symbol, scratch, out)
         }
         FramedChoice::PrefixDictionary {
             prefixes,
             trained_symbol,
-        } => encode_prefix_dictionary_buf(rows, &prefixes, &effective_config, trained_symbol),
-        FramedChoice::Direct(trained_symbol) => {
-            encode_direct_buf(rows, Some(&sample.radix), &effective_config, trained_symbol)
-        }
+        } => encode_prefix_dictionary_into(
+            rows,
+            &prefixes,
+            &effective_config,
+            trained_symbol,
+            scratch,
+            out,
+        ),
+        FramedChoice::Direct(trained_symbol) => encode_direct_into(
+            rows,
+            Some(&sample.radix),
+            &effective_config,
+            trained_symbol,
+            scratch,
+            out,
+        ),
     }
 }
 
-fn finish_zero_payload_buf<'a, R: OwnedRowSource<'a>>(
+fn finish_zero_payload_into<'a, R: OwnedRowSource<'a>>(
     rows: R,
     config: &CodecConfig,
-) -> Result<FrseBuf<Vec<u8>>, FrseError> {
+    out: &mut Vec<u8>,
+) -> Result<(), FrseError> {
     let row_count = rows.len();
     let (validity, null_count) = if config.store_validity() {
         rows.into_validity()
@@ -179,7 +423,7 @@ fn finish_zero_payload_buf<'a, R: OwnedRowSource<'a>>(
     if config.checksum() {
         flags |= FLAG_HAS_CHECKSUM;
     }
-    let mut builder = WireBlockBuilder::new(96);
+    let mut builder = WireBlockBuilder::new_in(out, 96);
     if has_nulls
         && !all_null
         && let Some(bitmap) = validity.as_deref()
@@ -199,19 +443,21 @@ fn finish_zero_payload_buf<'a, R: OwnedRowSource<'a>>(
         narrow(row_count),
         0,
     );
-    finish_buf(builder, header)
+    builder.finish(header)
 }
 
-fn encode_whole_dictionary_buf<'a, R: OwnedRowSource<'a>>(
+fn encode_whole_dictionary_into<'a, R: OwnedRowSource<'a>>(
     rows: R,
     config: &CodecConfig,
-) -> Result<Result<FrseBuf<Vec<u8>>, FrseError>, R> {
+    scratch: &mut EncodeScratch,
+    out: &mut Vec<u8>,
+) -> Result<Result<(), FrseError>, R> {
     let row_count = rows.len();
     let Some(dedup) = deduplicate_whole_dictionary_rows(&rows) else {
         return Err(rows);
     };
     if dedup.total_raw == 0 {
-        return Ok(finish_zero_payload_buf(rows, config));
+        return Ok(finish_zero_payload_into(rows, config, out));
     }
     let SortedWholeDictionaryAnchors {
         anchor_data,
@@ -234,13 +480,14 @@ fn encode_whole_dictionary_buf<'a, R: OwnedRowSource<'a>>(
     let mut flags = base_flags(null_count, row_count, all_ascii, config.checksum());
 
     let (anchor_flags, anchor_wire, sym_table_wire) =
-        select_whole_dict_anchor_wire(&anchor_offsets, &anchor_data, config);
+        select_whole_dict_anchor_wire(&anchor_offsets, &anchor_data, config, scratch);
     flags |= anchor_flags;
     let mut ids_wire = Vec::new();
     mini_ids.write_indexed_wire(&mut ids_wire);
 
     let sym_len = sym_table_wire.as_ref().map_or(0, Vec::len);
-    let mut builder = WireBlockBuilder::new(96 + sym_len + anchor_wire.len() + ids_wire.len());
+    let mut builder =
+        WireBlockBuilder::new_in(out, 96 + sym_len + anchor_wire.len() + ids_wire.len());
     if let Some(bitmap) = validity.as_deref()
         && null_count > 0
         && (null_count as usize) < row_count
@@ -266,7 +513,7 @@ fn encode_whole_dictionary_buf<'a, R: OwnedRowSource<'a>>(
         narrow(row_count),
         total_raw,
     );
-    Ok(finish_buf(builder, header))
+    Ok(builder.finish(header))
 }
 
 const COMPACT_WHOLE_DICT_MIN_ENTRIES: usize = 16;
@@ -277,21 +524,25 @@ fn select_whole_dict_symbol_candidate(
     fc_group_offsets: &[u32],
     fc_payload: &[u8],
     config: &CodecConfig,
+    scratch: &mut EncodeScratch,
 ) -> Option<(u16, Vec<u8>, Vec<u8>, usize)> {
     let distinct = anchor_offsets.len() - 1;
     let empty: &[&[u8]] = &[];
     let mut best: Option<(u16, Vec<u8>, Vec<u8>, usize)> = None;
 
     if let Ok(flat_rows) = FlatRows::new_at(anchor_data, anchor_offsets, None, 0) {
-        let choice = select_symbol_table(&flat_rows, &empty, config);
-        if !choice.encoder().is_empty() {
+        let (sym_table, sym_encoder) = select_symbol_table(&flat_rows, &empty, config, scratch);
+        if !sym_encoder.is_empty() {
             let mut tok_offsets = Vec::with_capacity(distinct + 1);
             let mut sym_stream = Vec::new();
-            choice
-                .encoder()
-                .encode_rows_uniform(&flat_rows, &mut tok_offsets, &mut sym_stream);
+            sym_encoder.encode_rows_uniform(
+                &flat_rows,
+                scratch.short2_mut(),
+                &mut tok_offsets,
+                &mut sym_stream,
+            );
             let mut sym_table_wire = Vec::new();
-            choice.symbol_table().write_wire(&mut sym_table_wire);
+            sym_table.write_wire(&mut sym_table_wire);
             let mut sym_flat_wire = Vec::new();
             write_symbol_flat_anchors(&tok_offsets, &sym_stream, &mut sym_flat_wire);
             let total = sym_flat_wire.len() + sym_table_wire.len();
@@ -302,17 +553,18 @@ fn select_whole_dict_symbol_candidate(
     if config.allow_front_coded_symbol16()
         && let Ok(fc_rows) = FlatRows::new_at(fc_payload, fc_group_offsets, None, 0)
     {
-        let fc_choice = select_symbol_table(&fc_rows, &empty, config);
-        if !fc_choice.encoder().is_empty() {
+        let (fc_table, fc_encoder) = select_symbol_table(&fc_rows, &empty, config, scratch);
+        if !fc_encoder.is_empty() {
             let mut fc_tok_offsets = Vec::with_capacity(fc_group_offsets.len());
             let mut fc_sym_stream = Vec::new();
-            fc_choice.encoder().encode_rows_uniform(
+            fc_encoder.encode_rows_uniform(
                 &fc_rows,
+                scratch.short2_mut(),
                 &mut fc_tok_offsets,
                 &mut fc_sym_stream,
             );
             let mut fc_sym_table_wire = Vec::new();
-            fc_choice.symbol_table().write_wire(&mut fc_sym_table_wire);
+            fc_table.write_wire(&mut fc_sym_table_wire);
             let mut fc_sym_wire = Vec::new();
             write_front_coded_symbol16_anchors(
                 narrow(distinct),
@@ -344,6 +596,7 @@ fn select_whole_dict_anchor_wire(
     anchor_offsets: &[u32],
     anchor_data: &[u8],
     config: &CodecConfig,
+    scratch: &mut EncodeScratch,
 ) -> (u16, Vec<u8>, Option<Vec<u8>>) {
     let distinct = anchor_offsets.len() - 1;
     let flat_size = wire_cost::flat_anchors_wire_len(distinct, anchor_data.len());
@@ -363,6 +616,7 @@ fn select_whole_dict_anchor_wire(
         &fc_group_offsets,
         &fc_payload,
         config,
+        scratch,
     );
 
     if fc_qualifies {
@@ -397,6 +651,7 @@ fn select_stride8_anchor_wire(
     anchor_data: &[u8],
     residuals: &ResidualData,
     config: &CodecConfig,
+    scratch: &mut EncodeScratch,
 ) -> (u16, Vec<u8>, Option<Vec<u8>>) {
     let flat_size = wire_cost::flat_anchors_wire_len(anchor_offsets.len() - 1, anchor_data.len());
     if anchor_data.len() >= COMPACT_ANCHOR_MIN_BYTES
@@ -408,7 +663,12 @@ fn select_stride8_anchor_wire(
                 if !encoder.is_empty() && encoder.covers_all_bytes(anchor_data) {
                     let mut tok_offsets = Vec::with_capacity(anchor_offsets.len());
                     let mut sym_stream = Vec::new();
-                    encoder.encode_rows_uniform(&flat_rows, &mut tok_offsets, &mut sym_stream);
+                    encoder.encode_rows_uniform(
+                        &flat_rows,
+                        scratch.short2_mut(),
+                        &mut tok_offsets,
+                        &mut sym_stream,
+                    );
                     let mut sym_wire = Vec::new();
                     write_symbol_flat_anchors(&tok_offsets, &sym_stream, &mut sym_wire);
                     if sym_wire.len() * 100 <= flat_size * 88 {
@@ -419,17 +679,19 @@ fn select_stride8_anchor_wire(
             }
             _ => {
                 let empty: &[&[u8]] = &[];
-                let choice = select_symbol_table(&flat_rows, &empty, config);
-                if !choice.encoder().is_empty() {
+                let (sym_table, sym_encoder) =
+                    select_symbol_table(&flat_rows, &empty, config, scratch);
+                if !sym_encoder.is_empty() {
                     let mut tok_offsets = Vec::with_capacity(anchor_offsets.len());
                     let mut sym_stream = Vec::new();
-                    choice.encoder().encode_rows_uniform(
+                    sym_encoder.encode_rows_uniform(
                         &flat_rows,
+                        scratch.short2_mut(),
                         &mut tok_offsets,
                         &mut sym_stream,
                     );
                     let mut sym_table_wire = Vec::new();
-                    choice.symbol_table().write_wire(&mut sym_table_wire);
+                    sym_table.write_wire(&mut sym_table_wire);
                     let mut sym_wire = Vec::new();
                     write_symbol_flat_anchors(&tok_offsets, &sym_stream, &mut sym_wire);
                     let total = sym_wire.len() + sym_table_wire.len();
@@ -445,11 +707,13 @@ fn select_stride8_anchor_wire(
     (0, flat_wire, None)
 }
 
-fn encode_stride8_prefix_buf<'a, R: OwnedRowSource<'a>>(
+fn encode_stride8_prefix_into<'a, R: OwnedRowSource<'a>>(
     rows: R,
     config: &CodecConfig,
     trained_symbol: Option<TrainedSymbol>,
-) -> Result<FrseBuf<Vec<u8>>, FrseError> {
+    scratch: &mut EncodeScratch,
+    out: &mut Vec<u8>,
+) -> Result<(), FrseError> {
     let Stride8Anchors {
         anchors,
         prefix_lens,
@@ -476,6 +740,7 @@ fn encode_stride8_prefix_buf<'a, R: OwnedRowSource<'a>>(
             config,
             trained_symbol,
             ResidualFraming::Stride8Prefix,
+            scratch,
         )
     } else {
         let empty: &[&[u8]] = &[];
@@ -487,16 +752,22 @@ fn encode_stride8_prefix_buf<'a, R: OwnedRowSource<'a>>(
             config,
             trained_symbol,
             ResidualFraming::Stride8Prefix,
+            scratch,
         )
     };
 
-    let (anchor_flags, anchor_wire, anchor_sym_table_wire) =
-        select_stride8_anchor_wire(&anchors.byte_offsets, &anchors.data, &residuals, config);
+    let (anchor_flags, anchor_wire, anchor_sym_table_wire) = select_stride8_anchor_wire(
+        &anchors.byte_offsets,
+        &anchors.data,
+        &residuals,
+        config,
+        scratch,
+    );
     let prefix_lens_u32: Vec<u32> = prefix_lens.iter().map(|&v| u32::from(v)).collect();
     let mut prefix_lens_wire = Vec::new();
     write_indexed_packed_u32(&prefix_lens_u32, &mut prefix_lens_wire);
 
-    emit_framed_buf(
+    emit_framed_into(
         rows,
         AnchorMode::Stride8Prefix,
         anchor_flags,
@@ -507,15 +778,18 @@ fn encode_stride8_prefix_buf<'a, R: OwnedRowSource<'a>>(
         u64_to_usize(total_residual_bytes),
         &residuals,
         config,
+        out,
     )
 }
 
-fn encode_prefix_dictionary_buf<'a, R: OwnedRowSource<'a>>(
+fn encode_prefix_dictionary_into<'a, R: OwnedRowSource<'a>>(
     rows: R,
     sorted_prefixes: &[&[u8]],
     config: &CodecConfig,
     trained_symbol: Option<TrainedSymbol>,
-) -> Result<FrseBuf<Vec<u8>>, FrseError> {
+    scratch: &mut EncodeScratch,
+    out: &mut Vec<u8>,
+) -> Result<(), FrseError> {
     let anchor_bytes_total: usize = sorted_prefixes.iter().map(|p| p.len()).sum();
     let mut anchor_data = Vec::with_capacity(anchor_bytes_total);
     let mut anchor_offsets = Vec::with_capacity(sorted_prefixes.len() + 2);
@@ -547,6 +821,7 @@ fn encode_prefix_dictionary_buf<'a, R: OwnedRowSource<'a>>(
         config,
         trained_symbol,
         ResidualFraming::PrefixDictionary,
+        scratch,
     );
 
     let mut anchor_wire = Vec::with_capacity(wire_cost::flat_anchors_wire_len(
@@ -555,7 +830,7 @@ fn encode_prefix_dictionary_buf<'a, R: OwnedRowSource<'a>>(
     ));
     write_flat_anchors_from_offsets(&anchor_offsets, &anchor_data, &mut anchor_wire);
 
-    emit_framed_buf(
+    emit_framed_into(
         rows,
         AnchorMode::PrefixDictionary,
         0,
@@ -566,18 +841,21 @@ fn encode_prefix_dictionary_buf<'a, R: OwnedRowSource<'a>>(
         total_residual_bytes,
         &residuals,
         config,
+        out,
     )
 }
 
-fn encode_direct_buf<'a, R: OwnedRowSource<'a>>(
+fn encode_direct_into<'a, R: OwnedRowSource<'a>>(
     rows: R,
     sample: Option<&RadixSample<'_>>,
     config: &CodecConfig,
     trained_symbol: Option<TrainedSymbol>,
-) -> Result<FrseBuf<Vec<u8>>, FrseError> {
+    scratch: &mut EncodeScratch,
+    out: &mut Vec<u8>,
+) -> Result<(), FrseError> {
     let (row_out_offsets, total_raw_bytes) = collect_row_offsets(&rows);
     if total_raw_bytes == 0 {
-        return finish_zero_payload_buf(rows, config);
+        return finish_zero_payload_into(rows, config, out);
     }
     let empty: &[&[u8]] = &[];
     let residuals = encode_framed_residuals(
@@ -588,8 +866,9 @@ fn encode_direct_buf<'a, R: OwnedRowSource<'a>>(
         config,
         trained_symbol,
         ResidualFraming::Direct,
+        scratch,
     );
-    emit_framed_buf(
+    emit_framed_into(
         rows,
         AnchorMode::Direct,
         0,
@@ -600,12 +879,13 @@ fn encode_direct_buf<'a, R: OwnedRowSource<'a>>(
         total_raw_bytes,
         &residuals,
         config,
+        out,
     )
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "internal Stage 2 residual encoder sharing sample, extra anchors, and config"
+    reason = "internal Stage 2 residual encoder sharing sample, extra anchors, config, and scratch"
 )]
 fn encode_framed_residuals<'a, R: RowSource<'a>, E: RowSource<'a>>(
     residuals: &R,
@@ -615,6 +895,7 @@ fn encode_framed_residuals<'a, R: RowSource<'a>, E: RowSource<'a>>(
     config: &CodecConfig,
     trained_symbol: Option<TrainedSymbol>,
     framing: ResidualFraming,
+    scratch: &mut EncodeScratch,
 ) -> ResidualData {
     if total_residual_bytes == 0 {
         return ResidualData::Empty;
@@ -627,24 +908,57 @@ fn encode_framed_residuals<'a, R: RowSource<'a>, E: RowSource<'a>>(
     } else {
         None
     };
-    let choice = match trained_symbol {
-        Some((table, encoder)) => SymbolChoice::Trained(table, encoder),
-        None => select_symbol_table(residuals, extra, config),
+    let trained = match trained_symbol {
+        Some(trained) => trained,
+        None => select_symbol_table(residuals, extra, config, scratch),
     };
     encode_symbol_or_radix64_or_raw(
         residuals,
         total_residual_bytes,
-        &choice,
+        &trained,
         deferred_radix64,
         framing,
+        scratch,
     )
+}
+
+fn residual_mode_and_wire_hint(
+    residuals: &ResidualData,
+    row_count: usize,
+    total_residual_bytes: usize,
+) -> (ResidualMode, usize, bool) {
+    match residuals {
+        ResidualData::Empty => (ResidualMode::Empty, 0, false),
+        ResidualData::Raw { .. } => (ResidualMode::Raw, total_residual_bytes, false),
+        ResidualData::Symbol {
+            symbol_table,
+            payload,
+            ..
+        } => (
+            ResidualMode::Symbol,
+            symbol_table.wire_len() + payload.len() + row_count,
+            false,
+        ),
+        ResidualData::Radix(radix) => {
+            let payload_len = match radix {
+                RadixResidual::Nibble16(p) => p.byte_offsets[row_count] as usize,
+                RadixResidual::Radix64(p) => p.byte_offsets[row_count] as usize,
+                RadixResidual::SkeletonNibble16(s) => s.byte_offsets[row_count] as usize,
+            };
+            (
+                radix.mode(),
+                payload_len + row_count.div_ceil(PACKED_GROUP_SIZE) * 4 + 128,
+                radix.exceptions().is_some(),
+            )
+        }
+    }
 }
 
 #[expect(
     clippy::too_many_arguments,
     reason = "internal direct-to-wire framed emitter"
 )]
-fn emit_framed_buf<'a, R: OwnedRowSource<'a>>(
+fn emit_framed_into<'a, R: OwnedRowSource<'a>>(
     rows: R,
     anchor_mode: AnchorMode,
     anchor_flags: u16,
@@ -655,7 +969,8 @@ fn emit_framed_buf<'a, R: OwnedRowSource<'a>>(
     total_residual_bytes: usize,
     residuals: &ResidualData,
     config: &CodecConfig,
-) -> Result<FrseBuf<Vec<u8>>, FrseError> {
+    out: &mut Vec<u8>,
+) -> Result<(), FrseError> {
     let row_count = rows.len();
     let all_ascii = rows.all_ascii();
     let (validity, null_count) = if config.store_validity() {
@@ -665,20 +980,20 @@ fn emit_framed_buf<'a, R: OwnedRowSource<'a>>(
     };
     let mut flags = base_flags(null_count, row_count, all_ascii, config.checksum()) | anchor_flags;
 
-    let residual_mode = match residuals {
-        ResidualData::Empty => ResidualMode::Empty,
-        ResidualData::Raw { .. } => ResidualMode::Raw,
-        ResidualData::Symbol { .. } => ResidualMode::Symbol,
-        ResidualData::Radix(radix) => {
-            if radix.exceptions().is_some() {
-                flags |= FLAG_HAS_EXCEPTIONS;
-            }
-            radix.mode()
-        }
-    };
+    let (residual_mode, residual_hint, has_exceptions) =
+        residual_mode_and_wire_hint(residuals, row_count, total_residual_bytes);
+    if has_exceptions {
+        flags |= FLAG_HAS_EXCEPTIONS;
+    }
 
-    let mut builder = WireBlockBuilder::new(
-        128 + total_residual_bytes + anchor_sym_table_wire.map_or(0, <[u8]>::len),
+    let prefix_hint = prefix_sections.map_or(0, |(a, aux)| a.len() + aux.len());
+    let validity_hint = validity.as_ref().map_or(0, Vec::len);
+    let mut builder = WireBlockBuilder::new_in(
+        out,
+        128 + residual_hint
+            + prefix_hint
+            + validity_hint
+            + anchor_sym_table_wire.map_or(0, <[u8]>::len),
     );
     if let Some(bitmap) = validity.as_deref()
         && null_count > 0
@@ -730,11 +1045,11 @@ fn emit_framed_buf<'a, R: OwnedRowSource<'a>>(
         narrow(row_count),
         narrow(total_raw_bytes),
     );
-    finish_buf(builder, header)
+    builder.finish(header)
 }
 
 fn emit_symbol_sections(
-    builder: &mut WireBlockBuilder,
+    builder: &mut WireBlockBuilder<'_>,
     symbol_table: &crate::codecs::symbol::SymbolTable,
     token_offsets: &[u32],
     payload: &[u8],
@@ -755,7 +1070,7 @@ fn emit_symbol_sections(
 }
 
 fn emit_raw_section(
-    builder: &mut WireBlockBuilder,
+    builder: &mut WireBlockBuilder<'_>,
     anchor_mode: AnchorMode,
     byte_offsets: Option<&[u32]>,
     payload: &[u8],
@@ -778,7 +1093,7 @@ fn emit_raw_section(
 }
 
 fn emit_radix_sections(
-    builder: &mut WireBlockBuilder,
+    builder: &mut WireBlockBuilder<'_>,
     radix: &RadixResidual,
     row_count: usize,
 ) -> Result<(), FrseError> {
@@ -866,11 +1181,135 @@ fn base_flags(null_count: u32, row_count: usize, all_ascii: bool, has_checksum: 
     flags
 }
 
-fn finish_buf(
-    builder: WireBlockBuilder,
-    header: BlockHeader,
-) -> Result<FrseBuf<Vec<u8>>, FrseError> {
-    let wire = builder.finish(header)?;
-    let layout = ValidatedLayout::parse(&wire)?;
-    Ok(FrseBuf::from_validated(wire, layout))
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::DecodeOptions;
+
+    #[test]
+    fn frse_encoder_encode_into_reuses_buffer_without_shrinking_and_matches_encode() {
+        let mut encoder = FrseEncoder::with_config(CodecConfig::default().with_checksum(true));
+        assert!(encoder.config().checksum());
+
+        let rows1: Vec<Vec<u8>> = (0..256usize)
+            .map(|i| {
+                format!(
+                    "https://api.example.com/v2/region-{}/item-{i:04}?active=true",
+                    i % 5
+                )
+                .into_bytes()
+            })
+            .collect();
+        let slices1: Vec<&[u8]> = rows1.iter().map(Vec::as_slice).collect();
+        let rows2: Vec<&[u8]> = vec![b"const_enum_value"; 128];
+
+        let mut out = Vec::with_capacity(64 * 1024);
+        out.extend_from_slice(b"stale bytes that must be cleared");
+        let initial_cap = out.capacity();
+
+        let owned1 = encoder
+            .encode(EncodeInput::slices(&slices1))
+            .expect("encode 1");
+        let page1 = encoder
+            .encode_into(EncodeInput::slices(&slices1), &mut out)
+            .expect("encode_into 1");
+        assert_eq!(page1.wire_bytes(), owned1.as_bytes());
+        assert_eq!(
+            out.capacity(),
+            initial_cap,
+            "encode_into must not shrink caller buffer"
+        );
+        FrsePage::open(&out, &DecodeOptions::new().with_require_checksum(true))
+            .expect("valid checksummed page");
+
+        // Second encode into the same buffer overwrites cleanly and preserves capacity.
+        let owned2 = encoder
+            .encode(EncodeInput::slices(&rows2))
+            .expect("encode 2");
+        let page2 = encoder
+            .encode_into(EncodeInput::slices(&rows2), &mut out)
+            .expect("encode_into 2");
+        assert_eq!(page2.wire_bytes(), owned2.as_bytes());
+        assert_eq!(page2.anchor_mode(), AnchorMode::WholeDictionary);
+        assert_eq!(
+            out.capacity(),
+            initial_cap,
+            "encode_into must not shrink caller buffer"
+        );
+    }
+
+    #[test]
+    fn frse_encoder_estimate_reports_modes_and_reasonable_sizes() {
+        let mut encoder = FrseEncoder::new();
+
+        // Empty block.
+        let empty: &[&[u8]] = &[];
+        let empty_est = encoder.estimate(EncodeInput::slices(empty)).expect("empty");
+        assert_eq!(empty_est.anchor_mode(), AnchorMode::Direct);
+        assert_eq!(empty_est.residual_mode(), ResidualMode::Empty);
+        assert_eq!(empty_est.estimated_bytes(), HEADER_AND_DIR_BYTES as u64);
+
+        // All-NULL block.
+        let nulls_rows: Vec<&[u8]> = vec![b""; 64];
+        let all_null_bm = [0u8; 8];
+        let null_est = encoder
+            .estimate(EncodeInput::slices(&nulls_rows).with_validity(&all_null_bm))
+            .expect("all null");
+        assert_eq!(null_est.anchor_mode(), AnchorMode::Direct);
+        assert_eq!(null_est.residual_mode(), ResidualMode::Empty);
+        let null_buf = encoder
+            .encode(EncodeInput::slices(&nulls_rows).with_validity(&all_null_bm))
+            .expect("encode all null");
+        assert_eq!(
+            null_est.estimated_bytes(),
+            null_buf.compressed_bytes() as u64
+        );
+
+        // Low-cardinality enum -> WholeDictionary + Empty.
+        let enums: Vec<&[u8]> = (0..512)
+            .map(|i| match i % 4 {
+                0 => b"us-east-1-production".as_slice(),
+                1 => b"eu-west-1-production".as_slice(),
+                2 => b"ap-south-1-production".as_slice(),
+                _ => b"sa-east-1-production".as_slice(),
+            })
+            .collect();
+        let enum_est = encoder
+            .estimate(EncodeInput::slices(&enums))
+            .expect("enum est");
+        let enum_buf = encoder
+            .encode(EncodeInput::slices(&enums))
+            .expect("enum enc");
+        assert_eq!(enum_est.anchor_mode(), AnchorMode::WholeDictionary);
+        assert_eq!(enum_est.residual_mode(), ResidualMode::Empty);
+        assert!(enum_est.estimated_bytes() >= HEADER_AND_DIR_BYTES as u64);
+        assert_eq!(
+            enum_buf.as_page().anchor_mode(),
+            AnchorMode::WholeDictionary
+        );
+
+        // High-entropy hex -> Direct + Nibble16.
+        let hexes: Vec<Vec<u8>> = (0..512usize)
+            .map(|i| {
+                let x = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x1234_5678;
+                let y = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                format!("{x:016x}{y:016x}").into_bytes()
+            })
+            .collect();
+        let hex_slices: Vec<&[u8]> = hexes.iter().map(Vec::as_slice).collect();
+        let hex_est = encoder
+            .estimate(EncodeInput::slices(&hex_slices))
+            .expect("hex est");
+        assert_eq!(hex_est.anchor_mode(), AnchorMode::Direct);
+        assert_eq!(hex_est.residual_mode(), ResidualMode::Nibble16);
+        let hex_buf = encoder
+            .encode(EncodeInput::slices(&hex_slices))
+            .expect("hex enc");
+        let actual = hex_buf.compressed_bytes() as u64;
+        assert!(
+            hex_est.estimated_bytes().abs_diff(actual) * 10 <= actual,
+            "hex estimate {} should be within 10% of actual {actual}",
+            hex_est.estimated_bytes()
+        );
+    }
 }

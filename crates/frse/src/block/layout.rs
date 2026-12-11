@@ -981,20 +981,26 @@ fn validate_residual_layout(
     }
 }
 
-/// Incremental builder for an 80-byte-header `FRSE` (`version = 1`) wire block.
-pub(crate) struct WireBlockBuilder {
-    buf: Vec<u8>,
+/// Incremental builder for an 80-byte-header `FRSE` (`version = 1`) wire block writing directly
+/// into a caller-supplied `Vec<u8>`.
+pub(crate) struct WireBlockBuilder<'a> {
+    buf: &'a mut Vec<u8>,
     dir: [SectionSpan; SECTION_SLOTS],
 }
 
-impl WireBlockBuilder {
-    /// Reserve the 80-byte header + directory prefix at the start of a new buffer.
+impl<'a> WireBlockBuilder<'a> {
+    /// Clear `out` and reserve the 80-byte header + directory prefix at the start of `out`
+    /// without shrinking `out`'s existing capacity.
     #[must_use]
-    pub(crate) fn new(capacity_hint: usize) -> Self {
-        let mut buf = Vec::with_capacity(HEADER_AND_DIR_BYTES.max(capacity_hint));
-        buf.resize(HEADER_AND_DIR_BYTES, 0);
+    pub(crate) fn new_in(out: &'a mut Vec<u8>, capacity_hint: usize) -> Self {
+        out.clear();
+        let target_cap = HEADER_AND_DIR_BYTES.max(capacity_hint);
+        if out.capacity() < target_cap {
+            out.reserve(target_cap);
+        }
+        out.resize(HEADER_AND_DIR_BYTES, 0);
         Self {
-            buf,
+            buf: out,
             dir: [SectionSpan::EMPTY; SECTION_SLOTS],
         }
     }
@@ -1027,7 +1033,7 @@ impl WireBlockBuilder {
 
     /// Patch the 80-byte header + directory and append a trailing CRC32C if `header.has_checksum()`
     /// is set.
-    pub(crate) fn finish(mut self, header: BlockHeader) -> Result<Vec<u8>, FrseError> {
+    pub(crate) fn finish(self, header: BlockHeader) -> Result<(), FrseError> {
         let final_len = self.buf.len()
             + if header.has_checksum() {
                 CHECKSUM_BYTES
@@ -1043,10 +1049,25 @@ impl WireBlockBuilder {
         header.write_header_and_dir(&self.dir, &mut header_bytes);
         self.buf[..HEADER_AND_DIR_BYTES].copy_from_slice(&header_bytes);
         if header.has_checksum() {
-            let sum = crc32c(&self.buf);
+            let sum = crc32c(self.buf);
             self.buf.extend_from_slice(&sum.to_le_bytes());
         }
-        Ok(self.buf)
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+impl WireBlockBuilder<'_> {
+    fn build_vec(
+        capacity_hint: usize,
+        header: BlockHeader,
+        populate: impl FnOnce(&mut WireBlockBuilder<'_>) -> Result<(), FrseError>,
+    ) -> Result<Vec<u8>, FrseError> {
+        let mut out = Vec::new();
+        let mut builder = WireBlockBuilder::new_in(&mut out, capacity_hint);
+        populate(&mut builder)?;
+        builder.finish(header)?;
+        Ok(out)
     }
 }
 
@@ -1056,14 +1077,6 @@ mod tests {
 
     #[test]
     fn roundtrip_whole_dictionary_layout_and_checksum() {
-        let mut builder = WireBlockBuilder::new(128);
-        builder
-            .push_section(SLOT_VALIDITY, &[0xFF, 0x03])
-            .expect("val");
-        builder
-            .push_section(SLOT_ANCHOR_TABLE, b"anchors")
-            .expect("anc");
-        builder.push_section(SLOT_AUX_IDS, b"ids!").expect("ids");
         let hdr = BlockHeader::new(
             AnchorMode::WholeDictionary,
             ResidualMode::Empty,
@@ -1071,7 +1084,12 @@ mod tests {
             10,
             42,
         );
-        let wire = builder.finish(hdr).expect("finish");
+        let wire = WireBlockBuilder::build_vec(128, hdr, |builder| {
+            builder.push_section(SLOT_VALIDITY, &[0xFF, 0x03])?;
+            builder.push_section(SLOT_ANCHOR_TABLE, b"anchors")?;
+            builder.push_section(SLOT_AUX_IDS, b"ids!")
+        })
+        .expect("finish");
         let layout = ValidatedLayout::parse(&wire).expect("parse");
         ValidatedLayout::verify_checksum(&wire).expect("verify_checksum");
         match layout {
@@ -1101,17 +1119,6 @@ mod tests {
 
     #[test]
     fn roundtrip_framed_and_empty_layouts() {
-        let mut builder = WireBlockBuilder::new(128);
-        for (slot, data) in [
-            (SLOT_RADIX_META, b"alpha64".as_slice()),
-            (SLOT_ANCHOR_TABLE, b"prefixes"),
-            (SLOT_ROW_LENS, b"lens"),
-            (SLOT_AUX_IDS, b"plens"),
-            (SLOT_EXCEPTIONS, b"exc"),
-            (SLOT_RESIDUALS, b"res"),
-        ] {
-            builder.push_section(slot, data).expect("section");
-        }
         let hdr = BlockHeader::new(
             AnchorMode::Stride8Prefix,
             ResidualMode::Radix64,
@@ -1119,7 +1126,20 @@ mod tests {
             64,
             512,
         );
-        let wire = builder.finish(hdr).expect("finish");
+        let wire = WireBlockBuilder::build_vec(128, hdr, |builder| {
+            for (slot, data) in [
+                (SLOT_RADIX_META, b"alpha64".as_slice()),
+                (SLOT_ANCHOR_TABLE, b"prefixes"),
+                (SLOT_ROW_LENS, b"lens"),
+                (SLOT_AUX_IDS, b"plens"),
+                (SLOT_EXCEPTIONS, b"exc"),
+                (SLOT_RESIDUALS, b"res"),
+            ] {
+                builder.push_section(slot, data)?;
+            }
+            Ok(())
+        })
+        .expect("finish");
         let layout = ValidatedLayout::parse(&wire).expect("parse");
         match layout {
             ValidatedLayout::Framed {
@@ -1158,9 +1178,8 @@ mod tests {
             0,
             0,
         );
-        let empty_wire = WireBlockBuilder::new(80)
-            .finish(empty_hdr)
-            .expect("finish empty");
+        let empty_wire =
+            WireBlockBuilder::build_vec(80, empty_hdr, |_| Ok(())).expect("finish empty");
         assert_eq!(empty_wire.len(), HEADER_AND_DIR_BYTES);
         let empty_layout = ValidatedLayout::parse(&empty_wire).expect("parse empty");
         assert!(matches!(
@@ -1221,7 +1240,7 @@ mod tests {
                 FLAG_ANCHOR_FRONT_CODED | FLAG_ANCHOR_SYMBOL,
             ] {
                 let hdr = BlockHeader::new(mode, ResidualMode::Raw, flag, 10, 10);
-                let wire = WireBlockBuilder::new(80).finish(hdr).expect("finish");
+                let wire = WireBlockBuilder::build_vec(80, hdr, |_| Ok(())).expect("finish");
                 assert!(matches!(
                     ValidatedLayout::parse(&wire),
                     Err(FrseError::InvalidHeader)
@@ -1235,14 +1254,14 @@ mod tests {
             10,
             10,
         );
-        let s8_wire = WireBlockBuilder::new(80).finish(bad_s8).expect("finish");
+        let s8_wire = WireBlockBuilder::build_vec(80, bad_s8, |_| Ok(())).expect("finish");
         assert!(matches!(
             ValidatedLayout::parse(&s8_wire),
             Err(FrseError::InvalidHeader)
         ));
 
         let bad_wd = BlockHeader::new(AnchorMode::WholeDictionary, ResidualMode::Raw, 0, 10, 10);
-        let wd_wire = WireBlockBuilder::new(80).finish(bad_wd).expect("finish");
+        let wd_wire = WireBlockBuilder::build_vec(80, bad_wd, |_| Ok(())).expect("finish");
         assert!(matches!(
             ValidatedLayout::parse(&wd_wire),
             Err(FrseError::InvalidHeader)
@@ -1255,7 +1274,7 @@ mod tests {
             10,
             10,
         );
-        let exc_wire = WireBlockBuilder::new(80).finish(bad_exc).expect("finish");
+        let exc_wire = WireBlockBuilder::build_vec(80, bad_exc, |_| Ok(())).expect("finish");
         assert!(matches!(
             ValidatedLayout::parse(&exc_wire),
             Err(FrseError::InvalidHeader)
@@ -1360,14 +1379,6 @@ mod tests {
     #[test]
     fn anchor_compression_flags_and_shared_symbol_table_accounting() {
         // WholeDictionary + FLAG_ANCHOR_SYMBOL requires SLOT_SYMBOL_TABLE.
-        let mut builder = WireBlockBuilder::new(128);
-        builder
-            .push_section(SLOT_SYMBOL_TABLE, b"symtab")
-            .expect("sym");
-        builder
-            .push_section(SLOT_ANCHOR_TABLE, b"anchors")
-            .expect("anc");
-        builder.push_section(SLOT_AUX_IDS, b"ids").expect("ids");
         let hdr = BlockHeader::new(
             AnchorMode::WholeDictionary,
             ResidualMode::Empty,
@@ -1375,7 +1386,12 @@ mod tests {
             16,
             128,
         );
-        let wire = builder.finish(hdr).expect("finish");
+        let wire = WireBlockBuilder::build_vec(128, hdr, |builder| {
+            builder.push_section(SLOT_SYMBOL_TABLE, b"symtab")?;
+            builder.push_section(SLOT_ANCHOR_TABLE, b"anchors")?;
+            builder.push_section(SLOT_AUX_IDS, b"ids")
+        })
+        .expect("finish");
         let layout = ValidatedLayout::parse(&wire).expect("parse");
         assert_eq!(
             layout.header().anchor_encoding(),
@@ -1384,12 +1400,11 @@ mod tests {
         assert_eq!(layout.total_section_bytes(), 6 + 7 + 3);
 
         // Missing SLOT_SYMBOL_TABLE when FLAG_ANCHOR_SYMBOL is set must fail.
-        let mut bad_builder = WireBlockBuilder::new(128);
-        bad_builder
-            .push_section(SLOT_ANCHOR_TABLE, b"anchors")
-            .expect("anc");
-        bad_builder.push_section(SLOT_AUX_IDS, b"ids").expect("ids");
-        let bad_wire = bad_builder.finish(hdr).expect("finish");
+        let bad_wire = WireBlockBuilder::build_vec(128, hdr, |bad_builder| {
+            bad_builder.push_section(SLOT_ANCHOR_TABLE, b"anchors")?;
+            bad_builder.push_section(SLOT_AUX_IDS, b"ids")
+        })
+        .expect("finish");
         assert!(matches!(
             ValidatedLayout::parse(&bad_wire),
             Err(FrseError::CorruptBlock { .. })
@@ -1397,22 +1412,6 @@ mod tests {
 
         // Stride8Prefix + FLAG_ANCHOR_SYMBOL + ResidualMode::Symbol shares SLOT_SYMBOL_TABLE
         // without double-counting in total_section_bytes().
-        let mut s8_builder = WireBlockBuilder::new(128);
-        s8_builder
-            .push_section(SLOT_SYMBOL_TABLE, b"sharedsym")
-            .expect("sym");
-        s8_builder
-            .push_section(SLOT_ANCHOR_TABLE, b"s8anc")
-            .expect("anc");
-        s8_builder
-            .push_section(SLOT_ROW_LENS, b"rlens")
-            .expect("rlens");
-        s8_builder
-            .push_section(SLOT_AUX_IDS, b"plens")
-            .expect("plens");
-        s8_builder
-            .push_section(SLOT_RESIDUALS, b"res")
-            .expect("res");
         let s8_hdr = BlockHeader::new(
             AnchorMode::Stride8Prefix,
             ResidualMode::Symbol,
@@ -1420,7 +1419,14 @@ mod tests {
             32,
             256,
         );
-        let s8_wire = s8_builder.finish(s8_hdr).expect("finish");
+        let s8_wire = WireBlockBuilder::build_vec(128, s8_hdr, |s8_builder| {
+            s8_builder.push_section(SLOT_SYMBOL_TABLE, b"sharedsym")?;
+            s8_builder.push_section(SLOT_ANCHOR_TABLE, b"s8anc")?;
+            s8_builder.push_section(SLOT_ROW_LENS, b"rlens")?;
+            s8_builder.push_section(SLOT_AUX_IDS, b"plens")?;
+            s8_builder.push_section(SLOT_RESIDUALS, b"res")
+        })
+        .expect("finish");
         let s8_layout = ValidatedLayout::parse(&s8_wire).expect("parse");
         assert_eq!(s8_layout.total_section_bytes(), 9 + 5 + 5 + 5 + 3);
     }

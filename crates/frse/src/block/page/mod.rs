@@ -26,6 +26,7 @@ use std::cell::Cell;
 use std::ops::{ControlFlow, Range};
 
 pub use decode::PageDecoder;
+pub use encode::{FrseEncoder, SizeEstimate};
 pub use filter::PageFilter;
 pub use prune::PagePruner;
 pub use rows::PageRows;

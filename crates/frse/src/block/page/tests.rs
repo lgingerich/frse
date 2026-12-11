@@ -940,24 +940,23 @@ fn open_untrusted_accepts_skeleton_nibble16_empty_row_and_rejects_bad_nonempty_l
     res_wire.extend_from_slice(&0u32.to_le_bytes());
     res_wire.push(0x00);
 
-    let mut builder = WireBlockBuilder::new(128);
-    builder
-        .push_section(SLOT_RADIX_META, &meta_wire)
-        .expect("meta");
-    builder
-        .push_section(SLOT_ROW_LENS, &row_lens_wire)
-        .expect("row_lens");
-    builder
-        .push_section(SLOT_RESIDUALS, &res_wire)
-        .expect("residuals");
-    let header = BlockHeader::new(
-        AnchorMode::Direct,
-        ResidualMode::SkeletonNibble16,
-        FLAG_ALL_ASCII,
-        2,
-        4,
-    );
-    let wire = builder.finish(header).expect("finish");
+    let build_skel = |lens: &[u8], res: &[u8], raw_bytes: u32| {
+        let mut wire = Vec::new();
+        let mut b = WireBlockBuilder::new_in(&mut wire, 128);
+        b.push_section(SLOT_RADIX_META, &meta_wire).expect("meta");
+        b.push_section(SLOT_ROW_LENS, lens).expect("row_lens");
+        b.push_section(SLOT_RESIDUALS, res).expect("residuals");
+        b.finish(BlockHeader::new(
+            AnchorMode::Direct,
+            ResidualMode::SkeletonNibble16,
+            FLAG_ALL_ASCII,
+            2,
+            raw_bytes,
+        ))
+        .expect("finish");
+        wire
+    };
+    let wire = build_skel(&row_lens_wire, &res_wire, 4);
     let page = FrsePage::open(&wire, &DecodeOptions::new())
         .expect("canonical empty row in SkeletonNibble16 must validate");
     let (mut data, mut offs) = (Vec::new(), Vec::new());
@@ -971,24 +970,7 @@ fn open_untrusted_accepts_skeleton_nibble16_empty_row_and_rejects_bad_nonempty_l
     let mut bad_res = Vec::new();
     bad_res.extend_from_slice(&0u32.to_le_bytes());
     bad_res.extend_from_slice(&[0x00, 0x00]);
-    let mut bad_builder = WireBlockBuilder::new(128);
-    bad_builder
-        .push_section(SLOT_RADIX_META, &meta_wire)
-        .expect("meta");
-    bad_builder
-        .push_section(SLOT_ROW_LENS, &bad_lens)
-        .expect("row_lens");
-    bad_builder
-        .push_section(SLOT_RESIDUALS, &bad_res)
-        .expect("residuals");
-    let bad_header = BlockHeader::new(
-        AnchorMode::Direct,
-        ResidualMode::SkeletonNibble16,
-        FLAG_ALL_ASCII,
-        2,
-        6,
-    );
-    let bad_wire = bad_builder.finish(bad_header).expect("finish");
+    let bad_wire = build_skel(&bad_lens, &bad_res, 6);
     assert!(matches!(
         FrsePage::open(&bad_wire, &DecodeOptions::new()),
         Err(FrseError::CorruptBlock {

@@ -295,7 +295,6 @@ impl CodecConfig {
     }
 
     /// Required wire-byte savings percentage for `U12` over `U8`.
-    #[cfg(test)]
     #[inline]
     pub(crate) const fn u12_margin_percent(&self) -> usize {
         match self.compression_level {

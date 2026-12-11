@@ -5,8 +5,9 @@
 //!
 //! # Usage
 //!
-//! Import the extension traits [`FrseCodecArrowExt`] and [`FrsePageArrowExt`] to encode and
-//! decode Arrow arrays directly on [`FrseCodec`], [`FrseBuf`], and [`FrsePage`]:
+//! Import the extension traits [`FrseCodecArrowExt`], [`FrseEncoderArrowExt`], and
+//! [`FrsePageArrowExt`] to encode and decode Arrow arrays directly on [`FrseCodec`],
+//! [`FrseEncoder`], [`FrseBuf`], and [`FrsePage`]:
 //!
 //! ```
 //! use arrow_array::StringArray;
@@ -36,7 +37,9 @@ use arrow_array::{
 };
 use arrow_buffer::{BooleanBuffer, Buffer, NullBuffer, OffsetBuffer, ScalarBuffer};
 use arrow_schema::ArrowError;
-use frse::{EncodeInput, FrseBuf, FrseCodec, FrseError, FrsePage, WholeDictView};
+use frse::{
+    EncodeInput, FrseBuf, FrseCodec, FrseEncoder, FrseError, FrsePage, SizeEstimate, WholeDictView,
+};
 
 /// Error returned when converting an [`FrsePage`] or [`FrseBuf`] into an Arrow array.
 ///
@@ -84,7 +87,7 @@ impl From<ArrowError> for FrseArrowError {
 }
 
 mod sealed {
-    use frse::{FrseBuf, FrseCodec, FrseError, FrsePage};
+    use frse::{EncodeInput, FrseBuf, FrseCodec, FrseEncoder, FrsePage};
 
     pub trait Sealed {}
     impl Sealed for arrow_array::StringArray {}
@@ -93,32 +96,33 @@ mod sealed {
     impl Sealed for arrow_array::LargeBinaryArray {}
     impl Sealed for arrow_array::StringViewArray {}
     impl Sealed for arrow_array::BinaryViewArray {}
-    impl Sealed for frse::FrseCodec {}
+    impl Sealed for FrseCodec {}
+    impl Sealed for FrseEncoder {}
     impl Sealed for FrsePage<'_> {}
     impl<B: AsRef<[u8]>> Sealed for FrseBuf<B> {}
 
     pub trait ArrowEncodeInput: Sealed {
-        fn encode_with_codec(&self, codec: &FrseCodec) -> Result<FrseBuf<Vec<u8>>, FrseError>;
+        fn with_encode_input<R>(&self, f: impl FnOnce(EncodeInput<'_>) -> R) -> R;
     }
 }
 
 /// Sealed trait unifying Arrow string and binary arrays ([`StringArray`], [`LargeStringArray`],
 /// [`BinaryArray`], [`LargeBinaryArray`], [`StringViewArray`], [`BinaryViewArray`]) for
-/// zero-staging encoding via [`FrseCodecArrowExt::encode_arrow`].
+/// zero-staging encoding via [`FrseCodecArrowExt::encode_arrow`] and [`FrseEncoderArrowExt`].
 pub trait ArrowByteArray: Array + sealed::ArrowEncodeInput {}
 
 macro_rules! impl_arrow_byte_array {
     ($array_type:ty) => {
         impl sealed::ArrowEncodeInput for $array_type {
             #[inline]
-            fn encode_with_codec(&self, codec: &FrseCodec) -> Result<FrseBuf<Vec<u8>>, FrseError> {
+            fn with_encode_input<R>(&self, f: impl FnOnce(EncodeInput<'_>) -> R) -> R {
                 let mut input = EncodeInput::offsets(self.value_data(), self.value_offsets());
                 if let Some((validity, bit_offset)) =
                     extract_arrow_validity(self.nulls(), self.len())
                 {
                     input = input.with_validity_at(validity, bit_offset);
                 }
-                codec.encode_with(input)
+                f(input)
             }
         }
 
@@ -135,7 +139,7 @@ macro_rules! impl_arrow_byte_view_array {
     ($array_type:ty) => {
         impl sealed::ArrowEncodeInput for $array_type {
             #[inline]
-            fn encode_with_codec(&self, codec: &FrseCodec) -> Result<FrseBuf<Vec<u8>>, FrseError> {
+            fn with_encode_input<R>(&self, f: impl FnOnce(EncodeInput<'_>) -> R) -> R {
                 let buffer_slices: Vec<&[u8]> =
                     self.data_buffers().iter().map(Buffer::as_slice).collect();
                 #[cfg(target_endian = "little")]
@@ -159,7 +163,7 @@ macro_rules! impl_arrow_byte_view_array {
                 {
                     input = input.with_validity_at(validity, bit_offset);
                 }
-                codec.encode_with(input)
+                f(input)
             }
         }
 
@@ -181,30 +185,65 @@ pub trait FrseCodecArrowExt: sealed::Sealed {
     /// Returns [`FrseError`] if the array exceeds block limits (`> 4 GiB`) or has invalid
     /// offsets or views.
     fn encode_arrow<A: ArrowByteArray>(&self, array: &A) -> Result<FrseBuf<Vec<u8>>, FrseError>;
-
-    /// Encode an Arrow [`StringArray`], [`LargeStringArray`], [`BinaryArray`],
-    /// [`LargeBinaryArray`], [`StringViewArray`], or [`BinaryViewArray`] directly into a
-    /// zero-copy [`FrseBuf<Vec<u8>>`] wire buffer.
-    ///
-    /// # Errors
-    /// Returns [`FrseArrowError::Codec`] if the array exceeds block limits (`> 4 GiB`) or has
-    /// invalid offsets or views.
-    fn encode_arrow_buf<A: ArrowByteArray>(
-        &self,
-        array: &A,
-    ) -> Result<FrseBuf<Vec<u8>>, FrseArrowError>;
 }
 
 impl FrseCodecArrowExt for FrseCodec {
     fn encode_arrow<A: ArrowByteArray>(&self, array: &A) -> Result<FrseBuf<Vec<u8>>, FrseError> {
-        array.encode_with_codec(self)
+        array.with_encode_input(|input| self.encode_with(input))
+    }
+}
+
+/// Extension trait adding reusable, zero-TLS Arrow array encoding and size estimation to
+/// [`FrseEncoder`].
+pub trait FrseEncoderArrowExt: sealed::Sealed {
+    /// Encode an Arrow byte/string array into a newly owned, right-sized [`FrseBuf<Vec<u8>>`],
+    /// reusing this encoder's internal scratch workspace.
+    ///
+    /// # Errors
+    /// Returns [`FrseError`] if the array exceeds block limits (`> 4 GiB`) or has invalid
+    /// offsets or views.
+    fn encode_arrow<A: ArrowByteArray>(&mut self, array: &A)
+    -> Result<FrseBuf<Vec<u8>>, FrseError>;
+
+    /// Clear `out`, encode an Arrow byte/string array directly into `out` without shrinking
+    /// `out`'s existing capacity, and return a zero-copy [`FrsePage`] borrowing `out`.
+    ///
+    /// # Errors
+    /// Returns [`FrseError`] if the array exceeds block limits (`> 4 GiB`) or has invalid
+    /// offsets or views.
+    fn encode_arrow_into<'a, A: ArrowByteArray>(
+        &mut self,
+        array: &A,
+        out: &'a mut Vec<u8>,
+    ) -> Result<FrsePage<'a>, FrseError>;
+
+    /// Estimate the compressed wire size and winning modes for an Arrow byte/string array without
+    /// emitting payloads.
+    ///
+    /// # Errors
+    /// Returns [`FrseError`] if the array exceeds block limits (`> 4 GiB`) or has invalid
+    /// offsets or views.
+    fn estimate_arrow<A: ArrowByteArray>(&mut self, array: &A) -> Result<SizeEstimate, FrseError>;
+}
+
+impl FrseEncoderArrowExt for FrseEncoder {
+    fn encode_arrow<A: ArrowByteArray>(
+        &mut self,
+        array: &A,
+    ) -> Result<FrseBuf<Vec<u8>>, FrseError> {
+        array.with_encode_input(|input| self.encode(input))
     }
 
-    fn encode_arrow_buf<A: ArrowByteArray>(
-        &self,
+    fn encode_arrow_into<'a, A: ArrowByteArray>(
+        &mut self,
         array: &A,
-    ) -> Result<FrseBuf<Vec<u8>>, FrseArrowError> {
-        Ok(array.encode_with_codec(self)?)
+        out: &'a mut Vec<u8>,
+    ) -> Result<FrsePage<'a>, FrseError> {
+        array.with_encode_input(|input| self.encode_into(input, out))
+    }
+
+    fn estimate_arrow<A: ArrowByteArray>(&mut self, array: &A) -> Result<SizeEstimate, FrseError> {
+        array.with_encode_input(|input| self.estimate(input))
     }
 }
 /// Extension trait adding direct Apache Arrow decoding, late materialization, and
@@ -2433,7 +2472,7 @@ mod tests {
         }
     }
 
-    /// `encode_arrow_buf` + `FrsePageArrowExt` round-trips across `StringArray`,
+    /// `FrseEncoderArrowExt` + `FrsePageArrowExt` round-trips across `StringArray`,
     /// `LargeStringArray`, `StringViewArray`, `BinaryArray`, `LargeBinaryArray`,
     /// `BinaryViewArray`, `DictionaryArray` (string & binary), range/take/mask, and NULLs
     /// (both partial NULLs and all-NULL).
@@ -2443,8 +2482,8 @@ mod tests {
         clippy::too_many_lines,
         reason = "end-to-end Arrow roundtrip test covering all page array targets"
     )]
-    fn encode_arrow_buf_and_page_arrow_ext_roundtrip() {
-        let codec = FrseCodec::default();
+    fn encoder_arrow_and_page_arrow_ext_roundtrip() {
+        let mut encoder = FrseEncoder::new();
 
         // 1. Framed nullable StringArray (sliced with unaligned NullBuffer bit offset) +
         //    StringViewArray roundtrip, plus range / take / mask.
@@ -2454,7 +2493,17 @@ mod tests {
         let expected: Vec<Option<&str>> =
             base_values[5..105].iter().map(Option::as_deref).collect();
 
-        let buf = codec.encode_arrow_buf(&sliced_strings).unwrap();
+        let est = encoder.estimate_arrow(&sliced_strings).unwrap();
+        assert!(est.estimated_bytes() >= 80);
+
+        let buf = encoder.encode_arrow(&sliced_strings).unwrap();
+        let mut reused_wire = Vec::with_capacity(4096);
+        let cap_before = reused_wire.capacity();
+        let into_page = encoder
+            .encode_arrow_into(&sliced_strings, &mut reused_wire)
+            .unwrap();
+        assert_eq!(into_page.wire_bytes(), buf.as_bytes());
+        assert!(reused_wire.capacity() >= cap_before);
         let page = FrsePage::open(buf.as_bytes(), &frse::DecodeOptions::new()).unwrap();
 
         // Verify both FrseBuf forwarding and FrsePage direct methods.
@@ -2474,10 +2523,10 @@ mod tests {
         assert!(page.to_dictionary_string_array().unwrap().is_none());
         assert!(page.to_dictionary_binary_array().unwrap().is_none());
 
-        // StringViewArray encode_arrow_buf matches StringArray bit-for-bit.
+        // StringViewArray encode_arrow matches StringArray bit-for-bit.
         let full_views = StringViewArray::from(base_values.clone());
         let sliced_views = full_views.slice(5, 100);
-        let views_buf = codec.encode_arrow_buf(&sliced_views).unwrap();
+        let views_buf = encoder.encode_arrow(&sliced_views).unwrap();
         assert_eq!(views_buf.as_bytes(), buf.as_bytes());
 
         // Range, take, and mask on FrsePage.
@@ -2523,7 +2572,7 @@ mod tests {
             Some(b""),
         ];
         let binary_input = BinaryArray::from(binary_values.clone());
-        let bin_buf = codec.encode_arrow_buf(&binary_input).unwrap();
+        let bin_buf = encoder.encode_arrow(&binary_input).unwrap();
         let bin_page = FrsePage::open_trusted(bin_buf.as_bytes()).unwrap();
         assert_eq!(bin_page.to_binary_array().unwrap(), binary_input);
         assert_eq!(
@@ -2556,8 +2605,8 @@ mod tests {
                 _ => Some("short"),
             });
         }
-        let dict_buf = codec
-            .encode_arrow_buf(&StringArray::from(dict_vals.clone()))
+        let dict_buf = encoder
+            .encode_arrow(&StringArray::from(dict_vals.clone()))
             .unwrap();
         let dict_page = dict_buf.as_page();
         assert_eq!(dict_page.anchor_mode(), AnchorMode::WholeDictionary);
@@ -2612,7 +2661,7 @@ mod tests {
 
         // 4. All-NULL and empty pages preserve exact null buffers and zero data buffers.
         let all_null = StringArray::from(vec![Option::<&str>::None; 32]);
-        let null_buf = codec.encode_arrow_buf(&all_null).unwrap();
+        let null_buf = encoder.encode_arrow(&all_null).unwrap();
         assert!(null_buf.as_page().all_null());
         assert_eq!(
             FrsePageArrowExt::to_string_array(&null_buf).unwrap(),
@@ -2624,7 +2673,7 @@ mod tests {
         assert!(null_views.data_buffers().is_empty());
 
         let empty = StringArray::from(Vec::<Option<&str>>::new());
-        let empty_buf = codec.encode_arrow_buf(&empty).unwrap();
+        let empty_buf = encoder.encode_arrow(&empty).unwrap();
         assert_eq!(
             FrsePageArrowExt::to_string_array(&empty_buf).unwrap().len(),
             0

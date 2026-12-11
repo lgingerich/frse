@@ -8,65 +8,26 @@ use std::sync::Arc;
 
 use super::select::TrainedSymbol;
 use crate::block::wire_cost;
-use crate::block::{AnchorMode, PackedResidual, RadixResidual, ResidualData, SkeletonResidual};
+use crate::block::{
+    AnchorMode, PackedResidual, RadixResidual, ResidualData, ResidualMode, SkeletonResidual,
+};
 use crate::codecs::radix::{
     Alphabet16, Alphabet64, PforCounted, PforSizes, Radix4Candidate, Radix64Candidate,
     RadixEncoded, RadixSample, count_with_pfor_exceptions, discover_radix64_sample,
     encode_with_pfor_exceptions, radix64_beats_ceiling, refine_radix64_alphabet,
 };
-use crate::codecs::symbol::{SymbolEncoder, SymbolTable};
+use crate::codecs::symbol::{EncodeScratch, SymbolTable};
 use crate::config::{CodecConfig, RESIDUAL_PADDING_BYTES};
 use crate::util::input::RowSource;
 use crate::util::{narrow, shrink_if_oversized};
-
-/// Selected symbol dictionary & encoder (freshly trained per-block dictionary).
-pub(in crate::block) enum SymbolChoice {
-    Trained(Arc<SymbolTable>, Box<SymbolEncoder>),
-}
-
-impl SymbolChoice {
-    #[inline]
-    pub(in crate::block) fn symbol_table(&self) -> &SymbolTable {
-        match self {
-            Self::Trained(symbol_table, _) => symbol_table,
-        }
-    }
-
-    #[inline]
-    pub(super) fn symbol_table_arc(&self) -> Arc<SymbolTable> {
-        match self {
-            Self::Trained(symbol_table, _) => Arc::clone(symbol_table),
-        }
-    }
-
-    #[inline]
-    pub(in crate::block) fn encoder(&self) -> &SymbolEncoder {
-        match self {
-            Self::Trained(_, encoder) => encoder,
-        }
-    }
-
-    #[inline]
-    pub(super) fn wire_overhead(&self) -> usize {
-        match self {
-            Self::Trained(symbol_table, _) => symbol_table.wire_len(),
-        }
-    }
-
-    #[inline]
-    pub(super) fn into_trained(self) -> Option<TrainedSymbol> {
-        match self {
-            Self::Trained(symbol_table, encoder) => Some((symbol_table, encoder)),
-        }
-    }
-}
 
 pub(in crate::block) fn select_symbol_table<'a, R: RowSource<'a>, E: RowSource<'a>>(
     residuals: &R,
     extra: &E,
     config: &CodecConfig,
-) -> SymbolChoice {
-    select_symbol_table_scaled(residuals, extra, 0, config)
+    scratch: &mut EncodeScratch,
+) -> TrainedSymbol {
+    select_symbol_table_scaled(residuals, extra, 0, config, scratch)
 }
 
 pub(super) fn select_symbol_table_scaled<'a, R: RowSource<'a>, E: RowSource<'a>>(
@@ -74,15 +35,23 @@ pub(super) fn select_symbol_table_scaled<'a, R: RowSource<'a>, E: RowSource<'a>>
     extra: &E,
     target_raw_bytes: usize,
     config: &CodecConfig,
-) -> SymbolChoice {
-    let (symbol_table, encoder) =
-        SymbolTable::train_scaled_with_extra(residuals, extra, target_raw_bytes, config, None);
-    SymbolChoice::Trained(symbol_table, Box::new(encoder))
+    scratch: &mut EncodeScratch,
+) -> TrainedSymbol {
+    let (symbol_table, encoder) = SymbolTable::train_scaled_with_extra(
+        residuals,
+        extra,
+        target_raw_bytes,
+        config,
+        None,
+        scratch,
+    );
+    (symbol_table, Box::new(encoder))
 }
 
 /// Exact wire-byte components of a count-only radix sizing probe (no payload allocation).
 #[derive(Clone, Copy)]
 pub(super) struct RadixWireCount {
+    pub(super) mode: ResidualMode,
     pub(super) meta_bytes: u32,
     pub(super) payload_bytes: u64,
     pub(super) exception_wire_bytes: u64,
@@ -259,11 +228,12 @@ pub(super) fn count_radix4_wire<'a, R: RowSource<'a>>(
         total_raw_bytes,
         total_raw_bytes + wire_cost::group_offsets_wire_len(rows.len()),
     )?;
-    let fixed_meta = match &candidate {
-        Radix4Candidate::SkeletonNibble16 { skeleton, .. } => {
-            Alphabet16::WIRE_LEN + skeleton.wire_len()
-        }
-        Radix4Candidate::Nibble16 { .. } => Alphabet16::WIRE_LEN,
+    let (fixed_meta, mode) = match &candidate {
+        Radix4Candidate::SkeletonNibble16 { skeleton, .. } => (
+            Alphabet16::WIRE_LEN + skeleton.wire_len(),
+            ResidualMode::SkeletonNibble16,
+        ),
+        Radix4Candidate::Nibble16 { .. } => (Alphabet16::WIRE_LEN, ResidualMode::Nibble16),
     };
     let (
         PforCounted {
@@ -289,6 +259,7 @@ pub(super) fn count_radix4_wire<'a, R: RowSource<'a>>(
     };
     Some((
         RadixWireCount {
+            mode,
             meta_bytes: narrow(fixed_meta),
             payload_bytes,
             exception_wire_bytes,
@@ -380,6 +351,7 @@ pub(super) fn count_radix64_wire<'a, R: RowSource<'a>>(
         exception_wire_bytes,
     } = count_with_pfor_exceptions(rows, &sizes, |row, sink| alphabet.try_encode_row(row, sink))?;
     Some(RadixWireCount {
+        mode: ResidualMode::Radix64,
         meta_bytes: narrow(Alphabet64::WIRE_LEN),
         payload_bytes,
         exception_wire_bytes,
@@ -554,30 +526,35 @@ fn try_encode_deferred_radix<'a, R: RowSource<'a>>(
     }
 }
 
-/// MDL residual selector across `Symbol` (with `choice`, whose table costs
-/// `choice.wire_overhead()` on the wire), deferred `Nibble16` / `Radix64`, and `Raw`.
+/// MDL residual selector across `Symbol` (with `trained`, whose table costs
+/// `trained.0.wire_len()` on the wire), deferred `Nibble16` / `Radix64`, and `Raw`.
 pub(in crate::block) fn encode_symbol_or_radix64_or_raw<'a, R: RowSource<'a>>(
     residuals: &R,
     total_residual_bytes: usize,
-    choice: &SymbolChoice,
+    trained: &TrainedSymbol,
     deferred_radix: Option<DeferredRadix>,
     framing: ResidualFraming,
+    scratch: &mut EncodeScratch,
 ) -> ResidualData {
+    let (symbol_table, encoder) = trained;
     let raw_wire = wire_cost::raw_residual_wire_len(
         framing.anchor_mode(),
         residuals.len(),
         total_residual_bytes,
     );
     let mut best_symbol: Option<(usize, ResidualData)> = None;
-    if !choice.encoder().is_empty() {
+    if !encoder.is_empty() {
         let mut token_offsets = Vec::with_capacity(residuals.len() + 1);
         let mut payload = Vec::with_capacity(total_residual_bytes / 2 + 64);
-        choice
-            .encoder()
-            .encode_rows_uniform(residuals, &mut token_offsets, &mut payload);
+        encoder.encode_rows_uniform(
+            residuals,
+            scratch.short2_mut(),
+            &mut token_offsets,
+            &mut payload,
+        );
         let offsets_wire = wire_cost::indexed_packed_u32_lens_wire_len(&token_offsets);
         let symbol_wire = wire_cost::symbol_residual_total_wire_len(
-            choice.wire_overhead(),
+            symbol_table.wire_len(),
             payload.len(),
             offsets_wire,
         );
@@ -587,7 +564,7 @@ pub(in crate::block) fn encode_symbol_or_radix64_or_raw<'a, R: RowSource<'a>>(
             best_symbol = Some((
                 symbol_wire,
                 ResidualData::Symbol {
-                    symbol_table: choice.symbol_table_arc(),
+                    symbol_table: Arc::clone(symbol_table),
                     token_offsets,
                     payload,
                 },

@@ -124,8 +124,14 @@ mod tests {
                 .collect();
             let refs: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
             let sample = collect_anchor_sample(&SliceRows::new(&refs, None).expect("rows"));
+            let mut scratch = crate::codecs::symbol::EncodeScratch::default();
             assert!(matches!(
-                select_anchor_mode(&sample, &config, WholeDictionaryCandidate::Included),
+                select_anchor_mode(
+                    &sample,
+                    &config,
+                    WholeDictionaryCandidate::Included,
+                    &mut scratch,
+                ),
                 AnchorChoice::WholeDictionary { fallback } if fallback.is_some() == expect_fallback
             ));
             let buf = codec.encode(&refs).expect("encode");

@@ -97,8 +97,8 @@ mod util;
 #[doc(hidden)]
 pub use block::{AnchorMode, ResidualMode};
 pub use block::{
-    DecodeOptions, EncodeInput, FrseBuf, FrseCodec, FrsePage, PageDecoder, PageFilter, PagePruner,
-    PageRows, WholeDictView,
+    DecodeOptions, EncodeInput, FrseBuf, FrseCodec, FrseEncoder, FrsePage, PageDecoder, PageFilter,
+    PagePruner, PageRows, SizeEstimate, WholeDictView,
 };
 #[doc(hidden)]
 pub use codecs::symbol::SymbolWidth;

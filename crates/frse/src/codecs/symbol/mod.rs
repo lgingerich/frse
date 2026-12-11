@@ -65,7 +65,7 @@ pub(crate) use query::{
     symbol_early_exit_eq_ignore_ascii_case, symbol_early_exit_starts_with,
     symbol_early_exit_starts_with_ignore_ascii_case,
 };
-pub(crate) use train::{SymbolProbeResult, SymbolProbeTargets};
+pub(crate) use train::{EncodeScratch, SymbolProbeResult, SymbolProbeTargets};
 
 use crate::config::{CodecConfig, DECODE_BUFFER_PADDING};
 

@@ -5,13 +5,15 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::residual::{
-    RadixWireCount, SymbolChoice, count_radix4_wire, count_radix64_wire, select_symbol_table_scaled,
+    RadixWireCount, count_radix4_wire, count_radix64_wire, select_symbol_table_scaled,
 };
 use super::{COMPACT_ANCHOR_MIN_BYTES, FRONT_CODING_SAVING_RATIO_MIN};
 use crate::block::wire_cost;
-use crate::block::{AnchorMode, PREFIX_DICTIONARY_PREFIXES_MAX, STRIDE8_ROWS};
+use crate::block::{AnchorMode, PREFIX_DICTIONARY_PREFIXES_MAX, ResidualMode, STRIDE8_ROWS};
 use crate::codecs::radix::{RADIX64_DISTINCT_BYTES_MAX, RadixSample, discover_radix64_sample};
-use crate::codecs::symbol::{SymbolEncoder, SymbolProbeResult, SymbolProbeTargets, SymbolTable};
+use crate::codecs::symbol::{
+    EncodeScratch, SymbolEncoder, SymbolProbeResult, SymbolProbeTargets, SymbolTable,
+};
 use crate::config::CodecConfig;
 use crate::util::bytes::{FIBONACCI_HASH_MULTIPLIER, lcp_len, mask_popcount};
 use crate::util::input::RowSource;
@@ -47,6 +49,17 @@ pub(in crate::block) enum WholeDictionaryCandidate {
     Included,
     /// `WholeDictionary` already aborted mid-encode (cardinality or byte budget exceeded).
     Excluded,
+}
+
+/// Estimated compressed body wire size and winning modes produced by `Inspect + Plan` (without
+/// emitting payloads), powering [`FrseEncoder::estimate`](crate::FrseEncoder::estimate).
+#[derive(Debug, Clone, Copy)]
+pub(in crate::block) struct ModeEstimate {
+    /// Estimated section payload bytes excluding the 80-byte header/dir, validity bitmap, and
+    /// optional 4-byte CRC32C checksum.
+    pub(in crate::block) body_wire_bytes: u64,
+    pub(in crate::block) anchor_mode: AnchorMode,
+    pub(in crate::block) residual_mode: ResidualMode,
 }
 
 /// Fused contiguous-block sample (up to `512` / `1024` / `2048` rows depending on block size,
@@ -184,63 +197,143 @@ pub(in crate::block) fn select_anchor_mode<'a>(
     sample: &AnchorSample<'a>,
     config: &CodecConfig,
     whole_dictionary: WholeDictionaryCandidate,
+    scratch: &mut EncodeScratch,
 ) -> AnchorChoice<'a> {
+    select_or_estimate_anchor_mode(sample, config, whole_dictionary, false, scratch).0
+}
+
+/// Run `Inspect + Plan` on `sample` and return the estimated compressed body size and winning
+/// `(AnchorMode, ResidualMode)` without emitting payloads.
+pub(in crate::block) fn estimate_anchor_mode<'a>(
+    sample: &AnchorSample<'a>,
+    config: &CodecConfig,
+    scratch: &mut EncodeScratch,
+) -> ModeEstimate {
+    select_or_estimate_anchor_mode(
+        sample,
+        config,
+        WholeDictionaryCandidate::Included,
+        true,
+        scratch,
+    )
+    .1
+}
+
+impl ModeEstimate {
+    const fn new(
+        body_wire_bytes: u64,
+        anchor_mode: AnchorMode,
+        residual_mode: ResidualMode,
+    ) -> Self {
+        Self {
+            body_wire_bytes,
+            anchor_mode,
+            residual_mode,
+        }
+    }
+}
+
+fn empty_mode_estimate(row_count: usize) -> ModeEstimate {
+    let body = if row_count > 0 {
+        wire_cost::estimate_indexed_packed_u32_range(row_count, 0..=0) as u64
+    } else {
+        0
+    };
+    ModeEstimate::new(body, AnchorMode::Direct, ResidualMode::Empty)
+}
+
+fn prefilter_whole_dictionary(
+    sample: &AnchorSample<'_>,
+    config: &CodecConfig,
+    allow_whole_dictionary: bool,
+    want_estimate: bool,
+    scratch: &mut EncodeScratch,
+) -> Result<Option<WholeDictionaryPrefilter>, ModeEstimate> {
+    if !allow_whole_dictionary {
+        return Ok(None);
+    }
+    let total_raw_estimate = sample.estimated_total_raw_bytes();
+    let prefilter = estimate_whole_dictionary_prefilter(sample);
+    // Fast-path WholeDictionary only when the observed sample itself shows strong repetition
+    // (`<= 50%` distinct valid rows) and the extrapolated dictionary is at most a quarter of
+    // the raw bytes.
+    let sample_repeats_strongly =
+        sample.unique_rows.len() * 2 <= sample.sampled_valid_count as usize;
+    let dictionary_ram = u64_to_usize(prefilter.whole_dictionary_ram);
+    if sample_repeats_strongly && dictionary_ram * 4 <= total_raw_estimate {
+        let est = if want_estimate {
+            estimate_whole_dictionary_fast_path(sample, config, &prefilter, scratch)
+        } else {
+            ModeEstimate {
+                body_wire_bytes: prefilter.whole_dictionary_ram,
+                anchor_mode: AnchorMode::WholeDictionary,
+                residual_mode: ResidualMode::Empty,
+            }
+        };
+        return Err(est);
+    }
+    Ok(
+        select_anchor_mode_whole_dictionary_viable(sample, &prefilter, total_raw_estimate)
+            .then_some(prefilter),
+    )
+}
+
+fn select_or_estimate_anchor_mode<'a>(
+    sample: &AnchorSample<'a>,
+    config: &CodecConfig,
+    whole_dictionary: WholeDictionaryCandidate,
+    want_estimate: bool,
+    scratch: &mut EncodeScratch,
+) -> (AnchorChoice<'a>, ModeEstimate) {
     let row_count = sample.row_count();
     let allow_whole_dictionary =
         whole_dictionary == WholeDictionaryCandidate::Included && config.allow_whole_dictionary();
-    // The rows the MDL estimators mine and evaluate: the chunk sample's valid rows, or the
-    // whole-block backfill on >90%-NULL blocks. `sample.sampled_valid_count` instead counts the
-    // chunk rows that `unique_rows` is drawn from, and only pairs with it. The two differ after the
-    // backfill and are not interchangeable.
     let sample_valid_len = sample.radix.rows.len();
+    let empty_estimate = empty_mode_estimate(row_count);
+    if sample_valid_len == 0 || sample.estimated_total_raw_bytes() == 0 {
+        return (
+            AnchorChoice::Framed(FramedChoice::Direct(None)),
+            empty_estimate,
+        );
+    }
     if row_count < 16 {
-        return AnchorChoice::Framed(FramedChoice::Direct(None));
-    }
-    // The radix sample holds valid rows only, so this also returns for an all-NULL block.
-    if sample_valid_len == 0 {
-        return AnchorChoice::Framed(FramedChoice::Direct(None));
-    }
-
-    // `sampled_slots` is at most `CHUNK_ROWS * sample_chunks_target(row_count)`, and
-    // `row_count >= 16` here.
-    let total_raw_estimate = sample.estimated_total_raw_bytes();
-    if total_raw_estimate == 0 {
-        return AnchorChoice::Framed(FramedChoice::Direct(None));
-    }
-
-    // --- Exact zero-false-negative pre-filters ---
-    let whole_dictionary_candidate = if allow_whole_dictionary {
-        let prefilter = estimate_whole_dictionary_prefilter(sample);
-        // Fast-path WholeDictionary only when the observed sample itself shows strong repetition
-        // (`<= 50%` distinct valid rows) and the extrapolated dictionary is at most a quarter of
-        // the raw bytes. Requiring sample-level repetition prevents bimodal hot+unique columns
-        // (where Chao2's lower bound can under-estimate) from skipping the tournament and
-        // triggering a fallback-less mid-encode abort.
-        let sample_repeats_strongly =
-            sample.unique_rows.len() * 2 <= sample.sampled_valid_count as usize;
-        let dictionary_ram = u64_to_usize(prefilter.whole_dictionary_ram);
-        if sample_repeats_strongly && dictionary_ram * 4 <= total_raw_estimate {
-            return AnchorChoice::WholeDictionary { fallback: None };
+        if !want_estimate {
+            return (
+                AnchorChoice::Framed(FramedChoice::Direct(None)),
+                empty_estimate,
+            );
         }
-        select_anchor_mode_whole_dictionary_viable(sample, &prefilter, total_raw_estimate)
-            .then_some(prefilter)
-    } else {
-        None
+        let eval = cap_eval_slice(&sample.radix.rows);
+        return select_anchor_mode_evaluate(
+            sample,
+            config,
+            eval,
+            EvalMode::new(true, false),
+            AnchorCandidates::NONE,
+            scratch,
+        );
+    }
+
+    let whole_dictionary_candidate = match prefilter_whole_dictionary(
+        sample,
+        config,
+        allow_whole_dictionary,
+        want_estimate,
+        scratch,
+    ) {
+        Ok(candidate) => candidate,
+        Err(fast_est) => {
+            return (AnchorChoice::WholeDictionary { fallback: None }, fast_est);
+        }
     };
 
     let allow_prefix = config.allow_prefix_framing();
     let use_holdout =
         sample.chunk_count >= HOLDOUT_CHUNKS_MIN && sample_valid_len >= HOLDOUT_ROWS_MIN;
-    let (mine_rows, eval_rows) = if use_holdout {
-        split_holdout_chunks(&sample.radix.rows)
-    } else {
-        (Vec::new(), Vec::new())
-    };
-    let (mine_slice, eval_slice): (&[&'a [u8]], &[&'a [u8]]) = if use_holdout {
-        (&mine_rows, &eval_rows)
-    } else {
-        let eval = cap_eval_slice(&sample.radix.rows);
-        (&sample.radix.rows, eval)
+    let holdout = use_holdout.then(|| split_holdout_chunks(&sample.radix.rows));
+    let (mine_slice, eval_slice): (&[&'a [u8]], &[&'a [u8]]) = match &holdout {
+        Some((mine, eval)) => (mine, eval),
+        None => (&sample.radix.rows, cap_eval_slice(&sample.radix.rows)),
     };
 
     let candidates = AnchorCandidates {
@@ -250,13 +343,48 @@ pub(in crate::block) fn select_anchor_mode<'a>(
             .then(|| mine_frequent_prefixes(mine_slice, row_count))
             .flatten(),
     };
-    let any_candidate = candidates.whole_dictionary.is_some()
-        || candidates.stride8
-        || candidates.prefix_dictionary.is_some();
-    if !any_candidate {
-        return AnchorChoice::Framed(FramedChoice::Direct(None));
+    if !candidates.any() && !want_estimate {
+        return (
+            AnchorChoice::Framed(FramedChoice::Direct(None)),
+            empty_estimate,
+        );
     }
-    select_anchor_mode_evaluate(sample, config, eval_slice, use_holdout, candidates)
+    select_anchor_mode_evaluate(
+        sample,
+        config,
+        eval_slice,
+        EvalMode::new(want_estimate, use_holdout),
+        candidates,
+        scratch,
+    )
+}
+
+fn estimate_whole_dictionary_fast_path(
+    sample: &AnchorSample<'_>,
+    config: &CodecConfig,
+    prefilter: &WholeDictionaryPrefilter,
+    scratch: &mut EncodeScratch,
+) -> ModeEstimate {
+    let row_count = sample.row_count();
+    let eval_slice = cap_eval_slice(&sample.radix.rows);
+    let eval_scale = (sample.valid_count() as f64) / (eval_slice.len().max(1) as f64);
+    let probe_config = config.with_probe_limits(1024, 3);
+    let context = MdlProbeContext {
+        sample,
+        eval_slice,
+        row_count: narrow(row_count),
+        eval_scale,
+        row_lens_wire: 0,
+        full_block_eval: false,
+        small_block: sample.estimated_total_raw_bytes() < SMALL_BLOCK_BYTES_MAX,
+        config: &probe_config,
+    };
+    let wd_wire = estimate_whole_dictionary_wire(&context, prefilter, scratch);
+    ModeEstimate {
+        body_wire_bytes: wd_wire as u64,
+        anchor_mode: AnchorMode::WholeDictionary,
+        residual_mode: ResidualMode::Empty,
+    }
 }
 
 /// Keep WholeDictionary in the MDL tournament whenever deduplication OR front-coding could beat
@@ -303,6 +431,34 @@ struct AnchorCandidates<'a> {
     prefix_dictionary: Option<Vec<&'a [u8]>>,
 }
 
+impl AnchorCandidates<'_> {
+    const NONE: Self = Self {
+        whole_dictionary: None,
+        stride8: false,
+        prefix_dictionary: None,
+    };
+
+    const fn any(&self) -> bool {
+        self.whole_dictionary.is_some() || self.stride8 || self.prefix_dictionary.is_some()
+    }
+}
+
+#[derive(Clone, Copy)]
+enum EvalMode {
+    Select { use_holdout: bool },
+    Estimate { use_holdout: bool },
+}
+
+impl EvalMode {
+    const fn new(want_estimate: bool, use_holdout: bool) -> Self {
+        if want_estimate {
+            Self::Estimate { use_holdout }
+        } else {
+            Self::Select { use_holdout }
+        }
+    }
+}
+
 /// Build the MDL probe context over `eval_slice` and run the candidate tournament. A sample that
 /// covers the whole non-null block probes with the block's own config, so the `Direct` symbol
 /// table it trains can be reused by the encoder.
@@ -310,11 +466,18 @@ fn select_anchor_mode_evaluate<'a>(
     sample: &AnchorSample<'a>,
     config: &CodecConfig,
     eval_slice: &[&[u8]],
-    use_holdout: bool,
+    eval_mode: EvalMode,
     candidates: AnchorCandidates<'a>,
-) -> AnchorChoice<'a> {
+    scratch: &mut EncodeScratch,
+) -> (AnchorChoice<'a>, ModeEstimate) {
+    let (use_holdout, want_estimate) = match eval_mode {
+        EvalMode::Select { use_holdout } => (use_holdout, false),
+        EvalMode::Estimate { use_holdout } => (use_holdout, true),
+    };
     let row_count = sample.row_count();
-    let small_block = sample.estimated_total_raw_bytes() < SMALL_BLOCK_BYTES_MAX;
+    // During `estimate()`, never skip Symbol probing on small blocks — otherwise `< 16 KiB`
+    // compressible blocks report `Raw` (~uncompressed size) instead of their real `Symbol` size.
+    let small_block = !want_estimate && sample.estimated_total_raw_bytes() < SMALL_BLOCK_BYTES_MAX;
     assert!(
         !eval_slice.is_empty(),
         "the eval rows are the non-empty sample, or odd chunks of a >= 128-row holdout split"
@@ -340,7 +503,7 @@ fn select_anchor_mode_evaluate<'a>(
         config: &probe_config,
     };
     let direct_sample = (!use_holdout).then_some(&sample.radix);
-    select_anchor_mode_tournament(&context, candidates, direct_sample)
+    select_anchor_mode_tournament(&context, candidates, direct_sample, scratch)
 }
 
 /// The smallest estimated wire size among `Direct` and the viable `candidates`. Prefix modes
@@ -349,26 +512,26 @@ fn select_anchor_mode_tournament<'a>(
     context: &MdlProbeContext<'_>,
     candidates: AnchorCandidates<'a>,
     direct_sample: Option<&RadixSample<'_>>,
-) -> AnchorChoice<'a> {
-    // --- Candidate 0: Direct ---
+    scratch: &mut EncodeScratch,
+) -> (AnchorChoice<'a>, ModeEstimate) {
     let direct_estimate = estimate_framed_residuals_wire(
         context.eval_slice,
         &[],
         direct_sample,
         AnchorMode::Direct,
         context,
+        scratch,
     );
     let direct_wire = u64_to_usize(context.row_lens_wire) + u64_to_usize(direct_estimate.wire_len);
-    let direct_trained = if context.full_block_eval {
-        direct_estimate.into_trained_symbol()
-    } else {
-        None
-    };
+    let direct_residual_mode = direct_estimate.mode;
+    let direct_trained = context
+        .full_block_eval
+        .then(|| direct_estimate.into_trained_symbol())
+        .flatten();
 
     let mut best_framed = FramedChoice::Direct(direct_trained);
-    let mut best_framed_wire = direct_wire;
-    // A prefix frame must save at least 5% over `Direct` (or 20% when `small_block` skips trial
-    // symbol training, since `Symbol` already folds short shared prefixes).
+    let mut best_est =
+        ModeEstimate::new(direct_wire as u64, AnchorMode::Direct, direct_residual_mode);
     let prefix_percent_max = if context.small_block {
         SMALL_BLOCK_PREFIX_FRAME_WIRE_PERCENT_MAX
     } else {
@@ -376,25 +539,31 @@ fn select_anchor_mode_tournament<'a>(
     };
     let prefix_ceiling = (direct_wire * prefix_percent_max) / 100;
 
-    // --- Candidate 1: WholeDictionary ---
     let whole_dictionary_wire = candidates
         .whole_dictionary
-        .map(|prefilter| estimate_whole_dictionary_wire(context, &prefilter));
+        .map(|prefilter| estimate_whole_dictionary_wire(context, &prefilter, scratch));
 
-    // --- Candidate 2: Stride8Prefix ---
     if candidates.stride8 {
-        let (stride8_wire, trained) = estimate_stride8_wire(context);
-        if stride8_wire <= prefix_ceiling && stride8_wire < best_framed_wire {
-            best_framed_wire = stride8_wire;
+        let (stride8_wire, stride8_res_mode, trained) = estimate_stride8_wire(context, scratch);
+        if stride8_wire <= prefix_ceiling && (stride8_wire as u64) < best_est.body_wire_bytes {
+            best_est = ModeEstimate::new(
+                stride8_wire as u64,
+                AnchorMode::Stride8Prefix,
+                stride8_res_mode,
+            );
             best_framed = FramedChoice::Stride8Prefix(trained);
         }
     }
 
-    // --- Candidate 3: PrefixDictionary ---
     if let Some(prefixes) = candidates.prefix_dictionary {
-        let (prefix_dictionary_wire, trained) = estimate_prefix_dictionary_wire(context, &prefixes);
-        if prefix_dictionary_wire <= prefix_ceiling && prefix_dictionary_wire < best_framed_wire {
-            best_framed_wire = prefix_dictionary_wire;
+        let (prefix_wire, prefix_res_mode, trained) =
+            estimate_prefix_dictionary_wire(context, &prefixes, scratch);
+        if prefix_wire <= prefix_ceiling && (prefix_wire as u64) < best_est.body_wire_bytes {
+            best_est = ModeEstimate::new(
+                prefix_wire as u64,
+                AnchorMode::PrefixDictionary,
+                prefix_res_mode,
+            );
             best_framed = FramedChoice::PrefixDictionary {
                 prefixes,
                 trained_symbol: trained,
@@ -402,19 +571,23 @@ fn select_anchor_mode_tournament<'a>(
         }
     }
 
-    // `WholeDictionary` wins iff it strictly beats `Direct` and is at least as small as the best
-    // framed mode (matching the original sequential tournament tie-breaking). When it wins, carry
-    // `best_framed` as the fallback so a mid-encode abort skips re-running selection.
-    if let Some(whole_dictionary_wire) = whole_dictionary_wire
-        && whole_dictionary_wire < direct_wire
-        && whole_dictionary_wire <= best_framed_wire
+    if let Some(wd_wire) = whole_dictionary_wire
+        && wd_wire < direct_wire
+        && (wd_wire as u64) <= best_est.body_wire_bytes
     {
-        return AnchorChoice::WholeDictionary {
-            fallback: Some(best_framed),
-        };
+        return (
+            AnchorChoice::WholeDictionary {
+                fallback: Some(best_framed),
+            },
+            ModeEstimate::new(
+                wd_wire as u64,
+                AnchorMode::WholeDictionary,
+                ResidualMode::Empty,
+            ),
+        );
     }
 
-    AnchorChoice::Framed(best_framed)
+    (AnchorChoice::Framed(best_framed), best_est)
 }
 
 /// Rows sampled by [`collect_aligned_chunks`].
@@ -870,11 +1043,11 @@ enum ResidualSymbol {
     /// `Radix64`), or the trained table was empty.
     None,
     /// Materialized `full_block_eval` trained table.
-    Choice(SymbolChoice),
+    Trained(TrainedSymbol),
     /// Scratch-resident MDL probe result (no `SymbolTable` / `SymbolEncoder` allocated).
     Probed {
         table_wire_len: u32,
-        anchor_payload_bytes: u32,
+        anchor_payload_bytes: u64,
     },
 }
 
@@ -882,6 +1055,8 @@ enum ResidualSymbol {
 struct ResidualEstimate {
     /// Estimated full-block residual wire bytes (block wire sizes can exceed 4 GiB).
     wire_len: u64,
+    /// Winning Stage 2 residual mode for this estimate.
+    mode: ResidualMode,
     /// `true` iff the winning residual representation already pays for `symbol_table` on the wire.
     pays_symbol_table: bool,
     symbol: ResidualSymbol,
@@ -889,9 +1064,10 @@ struct ResidualEstimate {
 
 impl ResidualEstimate {
     /// An estimate whose residuals carry no symbol table.
-    const fn without_symbol(wire_len: u64) -> Self {
+    const fn without_symbol(wire_len: u64, mode: ResidualMode) -> Self {
         Self {
             wire_len,
+            mode,
             pays_symbol_table: false,
             symbol: ResidualSymbol::None,
         }
@@ -899,15 +1075,19 @@ impl ResidualEstimate {
 
     fn into_trained_symbol(self) -> Option<TrainedSymbol> {
         match self.symbol {
-            ResidualSymbol::Choice(choice) => choice.into_trained(),
+            ResidualSymbol::Trained(trained) => Some(trained),
             ResidualSymbol::None | ResidualSymbol::Probed { .. } => None,
         }
     }
 }
 
 /// Estimate full-block residual wire bytes from a sample (`<= 512` rows) across `Radix4`,
-/// `Radix64`, `Symbol`, and `Raw`, matching the serialized wire layout.
+/// `Radix64`, `Symbol`, and `Raw`, matching the serialized wire layout
 /// byte-for-byte. Scales by `context.eval_scale` to `context.row_count` rows.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal radix probe updating running best wire size and mode"
+)]
 fn estimate_framed_radix_best(
     residual_rows: &[&[u8]],
     radix_sample: &RadixSample<'_>,
@@ -915,8 +1095,9 @@ fn estimate_framed_radix_best(
     row_count: usize,
     scale: f64,
     best_wire: &mut usize,
-) -> Option<u64> {
-    if let Some((wire_estimate, high_entropy)) = estimate_framed_residuals_wire_radix4(
+    best_mode: &mut ResidualMode,
+) -> Option<(u64, ResidualMode)> {
+    if let Some((wire_estimate, mode, high_entropy)) = estimate_framed_residuals_wire_radix4(
         residual_rows,
         radix_sample,
         total_sample_bytes,
@@ -925,9 +1106,10 @@ fn estimate_framed_radix_best(
     ) && wire_estimate < *best_wire
     {
         if high_entropy {
-            return Some(wire_estimate as u64);
+            return Some((wire_estimate as u64, mode));
         }
         *best_wire = wire_estimate;
+        *best_mode = mode;
     }
 
     if let Some(Radix64Estimate {
@@ -942,9 +1124,10 @@ fn estimate_framed_radix_best(
     ) && u64_to_usize(wire_len) < *best_wire
     {
         if high_entropy {
-            return Some(wire_len);
+            return Some((wire_len, ResidualMode::Radix64));
         }
         *best_wire = u64_to_usize(wire_len);
+        *best_mode = ResidualMode::Radix64;
     }
     None
 }
@@ -955,11 +1138,12 @@ fn estimate_framed_residuals_wire(
     precomputed_sample: Option<&RadixSample<'_>>,
     anchor_mode: AnchorMode,
     context: &MdlProbeContext<'_>,
+    scratch: &mut EncodeScratch,
 ) -> ResidualEstimate {
     let scale = context.eval_scale;
     let total_sample_bytes: usize = residual_rows.iter().map(|row| row.len()).sum();
     if total_sample_bytes == 0 {
-        return ResidualEstimate::without_symbol(0);
+        return ResidualEstimate::without_symbol(0, ResidualMode::Empty);
     }
 
     let owned_sample;
@@ -977,20 +1161,22 @@ fn estimate_framed_residuals_wire(
         context.row_count as usize,
         scale_bytes(total_sample_bytes, scale),
     );
+    let mut best_mode = ResidualMode::Raw;
     let mut best_pays_symbol = false;
 
     // 2 & 3. Radix4 (`SkeletonNibble16` / `Nibble16`) and Radix64 (`Alphabet64`).
     if context.config.allow_radix()
-        && let Some(fast_radix_wire) = estimate_framed_radix_best(
+        && let Some((fast_radix_wire, fast_radix_mode)) = estimate_framed_radix_best(
             residual_rows,
             radix_sample,
             total_sample_bytes,
             context.row_count as usize,
             scale,
             &mut best_wire,
+            &mut best_mode,
         )
     {
-        return ResidualEstimate::without_symbol(fast_radix_wire);
+        return ResidualEstimate::without_symbol(fast_radix_wire, fast_radix_mode);
     }
 
     // 4. Symbol (`U8` / `U12` zero-escape dictionary + compact token offsets + payload), scaled to
@@ -998,23 +1184,26 @@ fn estimate_framed_residuals_wire(
     //    Small blocks (`< SMALL_BLOCK_BYTES_MAX`) skip trial symbol training during anchor
     //    selection and compare raw/radix wire sizes directly, training once on the winning mode.
     if context.small_block {
-        return ResidualEstimate::without_symbol(best_wire as u64);
+        return ResidualEstimate::without_symbol(best_wire as u64, best_mode);
     }
     let (symbol_wire, symbol) = estimate_framed_residuals_wire_symbol_stage(
         residual_rows,
         extra_anchors,
         total_sample_bytes,
         context,
+        scratch,
     );
     if let Some(symbol_estimate) = symbol_wire
         && symbol_estimate < best_wire
     {
         best_wire = symbol_estimate;
+        best_mode = ResidualMode::Symbol;
         best_pays_symbol = true;
     }
 
     ResidualEstimate {
         wire_len: best_wire as u64,
+        mode: best_mode,
         pays_symbol_table: best_pays_symbol,
         symbol,
     }
@@ -1027,22 +1216,25 @@ fn estimate_framed_residuals_wire_symbol_stage(
     extra_anchors: &[&[u8]],
     total_sample_bytes: usize,
     context: &MdlProbeContext<'_>,
+    scratch: &mut EncodeScratch,
 ) -> (Option<usize>, ResidualSymbol) {
     let target_residual_bytes = scale_bytes(total_sample_bytes, context.eval_scale);
     if context.full_block_eval {
-        let choice = select_symbol_table_scaled(
+        let trained = select_symbol_table_scaled(
             &residual_rows,
             &extra_anchors,
             target_residual_bytes,
             context.config,
+            scratch,
         );
         let wire = estimate_framed_residuals_wire_symbol(
             residual_rows,
-            &choice,
+            &trained,
             total_sample_bytes,
             context,
+            scratch,
         );
-        return (wire, ResidualSymbol::Choice(choice));
+        return (wire, ResidualSymbol::Trained(trained));
     }
     let Some(SymbolProbeResult {
         table_wire_len,
@@ -1058,6 +1250,7 @@ fn estimate_framed_residuals_wire_symbol_stage(
             rows: residual_rows,
             anchor_slices: extra_anchors,
         },
+        scratch,
     )
     else {
         return (None, ResidualSymbol::None);
@@ -1068,7 +1261,7 @@ fn estimate_framed_residuals_wire_symbol_stage(
     );
     let wire = wire_cost::symbol_residual_total_wire_len(
         table_wire_len as usize,
-        scale_bytes(residual_payload_bytes as usize, context.eval_scale),
+        scale_bytes(u64_to_usize(residual_payload_bytes), context.eval_scale),
         offsets_wire,
     );
     (
@@ -1081,16 +1274,17 @@ fn estimate_framed_residuals_wire_symbol_stage(
 }
 
 /// Full-block wire estimate of the sample's `Radix4` residual, or `None` when the sample does
-/// not fit `SkeletonNibble16` / `Nibble16`. Returns `(wire_estimate, high_entropy)`.
+/// not fit `SkeletonNibble16` / `Nibble16`. Returns `(wire_estimate, mode, high_entropy)`.
 fn estimate_framed_residuals_wire_radix4(
     residual_rows: &[&[u8]],
     radix_sample: &RadixSample<'_>,
     total_sample_bytes: usize,
     row_count: usize,
     scale: f64,
-) -> Option<(usize, bool)> {
+) -> Option<(usize, ResidualMode, bool)> {
     let (
         RadixWireCount {
+            mode,
             meta_bytes,
             payload_bytes,
             exception_wire_bytes,
@@ -1104,6 +1298,7 @@ fn estimate_framed_residuals_wire_radix4(
             scale_bytes(u64_to_usize(payload_bytes), scale),
             scale_bytes(u64_to_usize(exception_wire_bytes), scale),
         ),
+        mode,
         high_entropy,
     ))
 }
@@ -1131,6 +1326,7 @@ fn estimate_framed_residuals_wire_radix64(
         meta_bytes,
         payload_bytes,
         exception_wire_bytes,
+        ..
     } = count_radix64_wire(
         &residual_rows,
         total_sample_bytes,
@@ -1148,31 +1344,29 @@ fn estimate_framed_residuals_wire_radix64(
     })
 }
 
-/// Full-block wire estimate of the sample encoded with `choice`'s symbol table, or `None` when
+/// Full-block wire estimate of the sample encoded with `trained`'s symbol table, or `None` when
 /// the table is empty.
 fn estimate_framed_residuals_wire_symbol(
     residual_rows: &[&[u8]],
-    choice: &SymbolChoice,
+    trained: &TrainedSymbol,
     total_sample_bytes: usize,
     context: &MdlProbeContext<'_>,
+    scratch: &mut EncodeScratch,
 ) -> Option<usize> {
-    if choice.encoder().is_empty() {
+    let (symbol_table, encoder) = trained;
+    if encoder.is_empty() {
         return None;
     }
     let mut token_offsets = Vec::with_capacity(residual_rows.len() + 1);
-    choice
-        .encoder()
-        .count_rows_uniform(&residual_rows, &mut token_offsets);
+    encoder.count_rows_uniform(&residual_rows, scratch.short2_mut(), &mut token_offsets);
     let _ = total_sample_bytes;
-    let sample_payload = choice
-        .symbol_table()
-        .payload_byte_len(token_offsets[residual_rows.len()] as usize);
+    let sample_payload = symbol_table.payload_byte_len(token_offsets[residual_rows.len()] as usize);
     let offsets_wire = wire_cost::estimate_indexed_packed_u32_lens_scaled(
         &token_offsets,
         context.row_count as usize,
     );
     Some(wire_cost::symbol_residual_total_wire_len(
-        choice.wire_overhead(),
+        symbol_table.wire_len(),
         scale_bytes(sample_payload, context.eval_scale),
         offsets_wire,
     ))
@@ -1187,6 +1381,7 @@ fn estimate_anchor_payload_wire(
     anchor_scale: f64,
     residual_estimate: &ResidualEstimate,
     context: &MdlProbeContext<'_>,
+    scratch: &mut EncodeScratch,
 ) -> usize {
     if raw_sample_bytes == 0 {
         return 0;
@@ -1196,7 +1391,7 @@ fn estimate_anchor_payload_wire(
         return raw_full;
     }
 
-    let (choice, symbol_table_extra) = match &residual_estimate.symbol {
+    let (trained, symbol_table_extra) = match &residual_estimate.symbol {
         ResidualSymbol::Probed {
             table_wire_len,
             anchor_payload_bytes,
@@ -1206,14 +1401,15 @@ fn estimate_anchor_payload_wire(
             } else {
                 *table_wire_len as usize
             };
-            let compressed_full = extra + scale_bytes(*anchor_payload_bytes as usize, anchor_scale);
+            let compressed_full =
+                extra + scale_bytes(u64_to_usize(*anchor_payload_bytes), anchor_scale);
             return compressed_full.min(raw_full);
         }
-        ResidualSymbol::Choice(existing) => {
+        ResidualSymbol::Trained(existing) => {
             let extra = if residual_estimate.pays_symbol_table {
                 0
             } else {
-                existing.wire_overhead()
+                existing.0.wire_len()
             };
             (existing, extra)
         }
@@ -1224,6 +1420,7 @@ fn estimate_anchor_payload_wire(
                 anchor_scale,
                 raw_full,
                 context.config,
+                scratch,
             );
         }
     };
@@ -1235,8 +1432,9 @@ fn estimate_anchor_payload_wire(
             anchor_scale,
             raw_full,
         },
-        choice,
+        trained,
         symbol_table_extra,
+        scratch,
     )
 }
 
@@ -1248,6 +1446,7 @@ fn estimate_anchor_payload_wire_standalone(
     anchor_scale: f64,
     raw_full: usize,
     config: &CodecConfig,
+    scratch: &mut EncodeScratch,
 ) -> usize {
     if raw_full < COMPACT_ANCHOR_MIN_BYTES {
         return raw_full;
@@ -1261,14 +1460,15 @@ fn estimate_anchor_payload_wire_standalone(
             rows: &[],
             anchor_slices,
         },
+        scratch,
     ) {
         Some(SymbolProbeResult {
             table_wire_len,
             anchor_payload_bytes,
             ..
         }) => {
-            let compressed_full =
-                table_wire_len as usize + scale_bytes(anchor_payload_bytes as usize, anchor_scale);
+            let compressed_full = table_wire_len as usize
+                + scale_bytes(u64_to_usize(anchor_payload_bytes), anchor_scale);
             compressed_full.min(raw_full)
         }
         None => raw_full,
@@ -1284,16 +1484,18 @@ struct AnchorSampleScale {
 fn encode_anchor_sample_with_choice(
     anchor_slices: &[&[u8]],
     scale: AnchorSampleScale,
-    choice: &SymbolChoice,
+    trained: &TrainedSymbol,
     symbol_table_extra: usize,
+    scratch: &mut EncodeScratch,
 ) -> usize {
+    let (symbol_table, encoder) = trained;
     let mut flat = Vec::with_capacity(scale.raw_sample_bytes);
     for &anchor in anchor_slices {
         flat.extend_from_slice(anchor);
     }
-    if choice.symbol_table().symbol_count() > 0 && choice.encoder().covers_all_bytes(&flat) {
-        let token_count = choice.encoder().count_slice_tokens(&flat);
-        let compressed_len = choice.symbol_table().payload_byte_len(token_count);
+    if symbol_table.symbol_count() > 0 && encoder.covers_all_bytes(&flat) {
+        let token_count = encoder.count_slice_tokens(&flat, scratch.short2_mut());
+        let compressed_len = symbol_table.payload_byte_len(token_count);
         let compressed_full = symbol_table_extra + scale_bytes(compressed_len, scale.anchor_scale);
         compressed_full.min(scale.raw_full)
     } else {
@@ -1367,11 +1569,12 @@ fn split_holdout_chunks<'a>(rows: &[&'a [u8]]) -> (Vec<&'a [u8]>, Vec<&'a [u8]>)
 fn estimate_whole_dictionary_wire(
     context: &MdlProbeContext<'_>,
     prefilter: &WholeDictionaryPrefilter,
+    scratch: &mut EncodeScratch,
 ) -> usize {
     let distinct_estimate = u64_to_usize(prefilter.distinct_estimate);
     let unique_bytes_estimate = u64_to_usize(prefilter.unique_bytes_estimate);
     let mini_ids_wire = u64_to_usize(prefilter.mini_ids_wire);
-    let empty_residual = ResidualEstimate::without_symbol(0);
+    let empty_residual = ResidualEstimate::without_symbol(0, ResidualMode::Empty);
 
     let flat_wire = wire_cost::flat_anchors_wire_len(distinct_estimate, unique_bytes_estimate);
     if unique_bytes_estimate < COMPACT_ANCHOR_MIN_BYTES || distinct_estimate < 2 {
@@ -1423,6 +1626,7 @@ fn estimate_whole_dictionary_wire(
         payload_scale,
         &empty_residual,
         context,
+        scratch,
     );
     let compact_anchor_wire = if use_front_coding {
         let fc = wire_cost::front_coded16_anchors_wire_len(distinct_estimate, target_payload_bytes);
@@ -1501,7 +1705,10 @@ fn estimate_whole_dictionary_wire_suffix_bytes(
     )
 }
 
-fn estimate_stride8_wire(context: &MdlProbeContext<'_>) -> (usize, Option<TrainedSymbol>) {
+fn estimate_stride8_wire(
+    context: &MdlProbeContext<'_>,
+    scratch: &mut EncodeScratch,
+) -> (usize, ResidualMode, Option<TrainedSymbol>) {
     let eval_len = context.eval_slice.len();
     let mut anchors: Vec<&[u8]> = Vec::with_capacity(eval_len.div_ceil(STRIDE8_ROWS));
     let mut anchor_lens: Vec<u32> = Vec::with_capacity(eval_len.div_ceil(STRIDE8_ROWS));
@@ -1534,6 +1741,7 @@ fn estimate_stride8_wire(context: &MdlProbeContext<'_>) -> (usize, Option<Traine
         None,
         AnchorMode::Stride8Prefix,
         context,
+        scratch,
     );
     let full_anchor_count = (context.row_count as usize).div_ceil(STRIDE8_ROWS);
     let raw_anchor_full = scale_bytes(anchor_bytes, context.eval_scale);
@@ -1545,6 +1753,7 @@ fn estimate_stride8_wire(context: &MdlProbeContext<'_>) -> (usize, Option<Traine
             context.eval_scale,
             &residual_estimate,
             context,
+            scratch,
         );
         let tok_counts_est =
             wire_cost::estimate_indexed_packed_u32_slice_scaled(&anchor_lens, full_anchor_count);
@@ -1563,18 +1772,20 @@ fn estimate_stride8_wire(context: &MdlProbeContext<'_>) -> (usize, Option<Traine
         + prefix_lens_wire
         + anchor_table_wire
         + u64_to_usize(residual_estimate.wire_len);
+    let residual_mode = residual_estimate.mode;
     let trained = if context.full_block_eval {
         residual_estimate.into_trained_symbol()
     } else {
         None
     };
-    (wire, trained)
+    (wire, residual_mode, trained)
 }
 
 fn estimate_prefix_dictionary_wire(
     context: &MdlProbeContext<'_>,
     prefixes: &[&[u8]],
-) -> (usize, Option<TrainedSymbol>) {
+    scratch: &mut EncodeScratch,
+) -> (usize, ResidualMode, Option<TrainedSymbol>) {
     let mut residuals: Vec<&[u8]> = Vec::with_capacity(context.eval_slice.len());
     for &row in context.eval_slice {
         let index = prefixes.partition_point(|&prefix| prefix <= row);
@@ -1594,6 +1805,7 @@ fn estimate_prefix_dictionary_wire(
         None,
         AnchorMode::PrefixDictionary,
         context,
+        scratch,
     );
     let anchor_table_wire =
         wire_cost::flat_anchors_wire_len(prefixes.len() + 1, prefix_dictionary_raw_bytes);
@@ -1601,12 +1813,13 @@ fn estimate_prefix_dictionary_wire(
         + context.row_count as usize
         + anchor_table_wire
         + u64_to_usize(residual_estimate.wire_len);
+    let residual_mode = residual_estimate.mode;
     let trained = if context.full_block_eval {
         residual_estimate.into_trained_symbol()
     } else {
         None
     };
-    (wire, trained)
+    (wire, residual_mode, trained)
 }
 
 /// Extrapolated `WholeDictionary` size estimates for the encode-time pre-filters.
@@ -1894,7 +2107,13 @@ mod tests {
         let refs: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
         let sample = collect_anchor_sample(&SliceRows::new(&refs, None).expect("rows"));
         let config = CodecConfig::default();
-        let choice = select_anchor_mode(&sample, &config, WholeDictionaryCandidate::Included);
+        let mut scratch = EncodeScratch::default();
+        let choice = select_anchor_mode(
+            &sample,
+            &config,
+            WholeDictionaryCandidate::Included,
+            &mut scratch,
+        );
         assert!(
             !matches!(choice, AnchorChoice::WholeDictionary { fallback: None }),
             "mostly-unique bimodal sample must never take the fallback-less WholeDictionary fast-path"

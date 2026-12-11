@@ -27,7 +27,7 @@ use std::io::Write as _;
 use std::time::Instant;
 
 use frse::{
-    AnchorMode, CodecConfig, DecodeOptions, EncodeInput, FrseCodec, FrsePage, ResidualMode,
+    AnchorMode, CodecConfig, DecodeOptions, EncodeInput, FrseEncoder, FrsePage, ResidualMode,
 };
 
 /// Deterministic SplitMix64 PRNG so every sweep is 100% reproducible across runs and commits.
@@ -183,11 +183,11 @@ fn verify_roundtrip(col: &Column, bytes: &[u8], store_validity: bool) {
 }
 
 fn measure_case(spec: &CaseSpec) -> CaseResult {
-    let codec = FrseCodec::with_config(spec.config);
+    let mut encoder = FrseEncoder::with_config(spec.config);
     let input = spec.col.as_input();
 
     // Warmup + exact round-trip verification.
-    let first = codec.encode_with(input).expect("encode succeeds");
+    let first = encoder.encode(input).expect("encode succeeds");
     let mode = format!(
         "{}+{}",
         short_anchor(first.as_page().anchor_mode()),
@@ -213,7 +213,7 @@ fn measure_case(spec: &CaseSpec) -> CaseResult {
     let t0 = Instant::now();
     let mut iters = 0u32;
     while iters < min_iters || (t0.elapsed().as_millis() < 80 && iters < 200) {
-        let buf = codec.encode_with(input).expect("encode");
+        let buf = encoder.encode(input).expect("encode");
         black_box(buf.compressed_bytes());
         iters += 1;
     }
