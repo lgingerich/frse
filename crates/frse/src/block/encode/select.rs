@@ -417,7 +417,7 @@ fn estimate_whole_dictionary_fast_path(
         eval_scale,
         row_lens_wire: 0,
         full_block_eval: false,
-        small_block: sample.estimated_total_raw_bytes() < SMALL_BLOCK_BYTES_MAX,
+        small_block: false,
         config,
     };
     let wd_wire = estimate_whole_dictionary_wire(&context, prefilter, usize::MAX, false, scratch);
@@ -518,8 +518,16 @@ fn select_anchor_mode_evaluate<'a>(
         "the eval rows are the non-empty sample, or odd chunks of a >= 128-row holdout split"
     );
     let eval_scale = (sample.valid_count() as f64) / (eval.valid.len() as f64);
-    let full_block_eval =
-        !small_block && !use_holdout && !sample.has_nulls() && eval.valid.len() == row_count;
+    let full_block_eval = !want_estimate
+        && !small_block
+        && !use_holdout
+        && !sample.has_nulls()
+        && eval.valid.len() == row_count;
+    let probe_config = if want_estimate || full_block_eval {
+        *config
+    } else {
+        config.with_probe_limits(1024, 3)
+    };
     let row_lens_wire =
         wire_cost::estimate_indexed_packed_u32_slice_scaled(&sample.slot_lens, row_count);
     let context = MdlProbeContext {
@@ -531,7 +539,7 @@ fn select_anchor_mode_evaluate<'a>(
         row_lens_wire: row_lens_wire as u64,
         full_block_eval,
         small_block,
-        config,
+        config: &probe_config,
     };
     // Holdout split is strictly for `PrefixDictionary`; `Direct` always reuses the full
     // `sample.radix` (avoiding redundant re-sampling and small-sample bigram bias).
